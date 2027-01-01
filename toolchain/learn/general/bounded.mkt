@@ -1,0 +1,221 @@
+// Trees fitted directly to an error limit E. A leaf can serve rows whose
+// outputs span at most 2E, so one input needs a fewest number of intervals.
+// They are taken from the left, each as long as possible.
+use model::Models;
+use model::signed;
+use tree::Cells;
+
+// Match the largest tree of depth eight, and bound the search over pairs.
+const LEAVES: usize = 256;
+const VISITS: usize = 4194304;
+
+struct Pieces { first: Vec<i64>, last: Vec<i64>, low: Vec<i64>, high: Vec<i64>, size: usize }
+
+fn pieces() -> Pieces uses alloc {
+    let mut first: Vec<i64> = vec_new();
+    let mut last: Vec<i64> = vec_new();
+    let mut low: Vec<i64> = vec_new();
+    let mut high: Vec<i64> = vec_new();
+    assert vec_try_reserve(&mut first, LEAVES) && vec_try_reserve(&mut last, LEAVES);
+    assert vec_try_reserve(&mut low, LEAVES) && vec_try_reserve(&mut high, LEAVES);
+    for i in 0usize..LEAVES {
+        vec_push(&mut first, 0);
+        vec_push(&mut last, 0);
+        vec_push(&mut low, 0);
+        vec_push(&mut high, 0);
+    }
+    Pieces { first: first, last: last, low: low, high: high, size: 0 }
+}
+
+// The rows on one side of a threshold, or all of them.
+#[derive(Copy)]
+struct Side { all: bool, input: usize, threshold: i64, above: bool }
+
+fn inside(side: &Side, x: &[u64], at: usize) -> bool {
+    side.all || (signed(x[at + side.input]) > side.threshold) == side.above
+}
+
+// Every input sorted by itself: `order` has the rows by the first input,
+// then by the second and so on.
+struct Data { features: usize, rows: usize, width: i64, order: Vec<usize> }
+
+// The intervals of one input, or none when they are more than `limit` or
+// when equal inputs already have outputs too far apart.
+fn cover(d: &Data, x: &[u64], y: &[u64], input: usize, side: &Side, limit: usize, out: &mut Pieces) -> bool {
+    out.size = 0;
+    let base = input * d.rows;
+    let mut i = 0usize;
+    while i < d.rows {
+        let row = d.order[base + i];
+        i += 1;
+        if !inside(&side, &x, row * d.features) { continue; }
+        let value = x[row * d.features + input];
+        let mut low = signed(y[row]);
+        let mut high = low;
+        while i < d.rows && x[d.order[base + i] * d.features + input] == value {
+            let next = d.order[base + i];
+            i += 1;
+            if !inside(&side, &x, next * d.features) { continue; }
+            let label = signed(y[next]);
+            if label < low { low = label; }
+            if label > high { high = label; }
+        }
+        if high - low > d.width { return false; }
+        if out.size > 0 {
+            let k = out.size - 1;
+            let least = if out.low[k] < low { out.low[k] } else { low };
+            let most = if out.high[k] > high { out.high[k] } else { high };
+            if most - least <= d.width {
+                out.last[k] = signed(value);
+                out.low[k] = least;
+                out.high[k] = most;
+                continue;
+            }
+        }
+        if out.size == limit { return false; }
+        out.first[out.size] = signed(value);
+        out.last[out.size] = signed(value);
+        out.low[out.size] = low;
+        out.high[out.size] = high;
+        out.size += 1;
+    }
+    true
+}
+
+// The input that needs the fewest leaves, and the earliest of those.
+#[derive(Copy)]
+struct Choice { leaves: usize, input: usize }
+
+fn shortest(d: &Data, x: &[u64], y: &[u64], side: &Side, most: usize, scratch: &mut Pieces) -> Choice {
+    let mut best = Choice { leaves: 0, input: 0 };
+    let mut limit = most;
+    for j in 0usize..d.features {
+        if limit == 0 { break; }
+        if cover(&d, &x, &y, j, &side, limit, &mut scratch) {
+            best = Choice { leaves: scratch.size, input: j };
+            limit = scratch.size - 1;
+        }
+    }
+    best
+}
+
+fn balance(p: &Pieces, from: usize, to: usize, input: usize, levels: usize, out: &mut Cells) uses alloc
+    decreases levels
+{
+    if to - from == 1 || levels == 0 { tree::put(&mut out, 0, p.low[from] + (p.high[from] - p.low[from]) / 2); return; }
+    let middle = from + (to - from) / 2;
+    let last = p.last[middle - 1];
+    tree::put(&mut out, (input as i64) + 1, last + (p.first[middle] - last) / 2);
+    balance(&p, from, middle, input, levels - 1, &mut out);
+    balance(&p, middle, to, input, levels - 1, &mut out);
+}
+
+fn build(d: &Data, x: &[u64], y: &[u64], side: &Side, choice: &Choice, scratch: &mut Pieces, out: &mut Cells) uses alloc {
+    let again = cover(&d, &x, &y, choice.input, &side, choice.leaves, &mut scratch);
+    assert again;
+    balance(&scratch, 0, scratch.size, choice.input, 8, &mut out);
+}
+
+// A tree of depth two whose branches each use one more threshold at most.
+// Try every first cut if there are few enough. A skipped search proves
+// nothing about such trees.
+fn pairs(d: &Data, x: &[u64], y: &[u64], most: usize, scratch: &mut Pieces, out: &mut Cells) -> bool uses alloc {
+    let mut cuts = 0usize;
+    for j in 0usize..d.features {
+        for i in 1usize..d.rows {
+            if x[d.order[j * d.rows + i - 1] * d.features + j] != x[d.order[j * d.rows + i] * d.features + j] { cuts += 1; }
+        }
+    }
+    if cuts > VISITS / d.rows / d.features / 2 { return false; }
+    let mut leaves = most;
+    let mut found = false;
+    let mut kept = Side { all: false, input: 0, threshold: 0, above: false };
+    for j in 0usize..d.features {
+        for i in 1usize..d.rows {
+            if found && leaves == 3 { break; }
+            let a = signed(x[d.order[j * d.rows + i - 1] * d.features + j]);
+            let b = signed(x[d.order[j * d.rows + i] * d.features + j]);
+            if a == b { continue; }
+            let under = Side { all: false, input: j, threshold: a + (b - a) / 2, above: false };
+            let left = shortest(&d, &x, &y, &under, 2, &mut scratch);
+            if left.leaves == 0 { continue; }
+            let over = Side { all: false, input: j, threshold: under.threshold, above: true };
+            let right = shortest(&d, &x, &y, &over, 2, &mut scratch);
+            if right.leaves == 0 || left.leaves + right.leaves >= leaves { continue; }
+            leaves = left.leaves + right.leaves;
+            found = true;
+            kept = under;
+        }
+    }
+    if !found { return false; }
+    tree::put(&mut out, (kept.input as i64) + 1, kept.threshold);
+    for branch in 0usize..2 {
+        let side = Side { all: false, input: kept.input, threshold: kept.threshold, above: branch == 1 };
+        let choice = shortest(&d, &x, &y, &side, 2, &mut scratch);
+        build(&d, &x, &y, &side, &choice, &mut scratch, &mut out);
+    }
+    true
+}
+
+pub fn fit(x: &[u64], y: &[u64], features: usize, error: i64, out: &mut Models) uses alloc {
+    let rows = y.len();
+    let mut order: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut order, rows * features);
+    let mut one = tree::numbered(rows);
+    let mut keys = tree::room(rows);
+    for j in 0usize..features {
+        tree::sort(&mut one, &mut keys, 0, rows, &x, features, j);
+        for i in 0usize..rows { vec_push(&mut order, one[i]); }
+    }
+    let d = Data { features: features, rows: rows, width: 2 * error, order: order };
+    let everything = Side { all: true, input: 0, threshold: 0, above: false };
+    let mut scratch = pieces();
+    let best = shortest(&d, &x, &y, &everything, LEAVES, &mut scratch);
+    let mut tree = tree::cells();
+    let mut found = false;
+    if features > 1 && (best.leaves == 0 || best.leaves > 3) {
+        found = pairs(&d, &x, &y, if best.leaves == 0 { usize::MAX } else { best.leaves }, &mut scratch, &mut tree);
+    }
+    if !found && best.leaves > 0 {
+        build(&d, &x, &y, &everything, &best, &mut scratch, &mut tree);
+        found = true;
+    }
+    if found { tree::keep(&mut out, features, &tree); }
+    else {
+        let none: Vec<u64> = vec_new();
+        model::push(&mut out, &none);
+    }
+}
+
+// How many comparisons the longest path of a tree makes.
+pub fn depth(m: &[u64]) -> usize {
+    let mut open = [0usize; 9];
+    let mut level = 0usize;
+    let mut most = 0usize;
+    let mut p = model::NODES;
+    while p < m.len() {
+        if m[p] != 0 {
+            open[level] = 0;
+            level += 1;
+            if level > most { most = level; }
+        } else {
+            while level > 0 && open[level - 1] == 1 { level -= 1; }
+            if level > 0 { open[level - 1] = 1; }
+        }
+        p += 2;
+    }
+    most
+}
+
+#[test]
+fn intervals_are_as_long_as_the_limit_allows() uses alloc {
+    let x = [5u64, 1, 3, 9, 7];
+    let y = [4u64, 0, 2, 9, 6];
+    let mut out = model::empty();
+    fit(&x, &y, 1, 1, &mut out);
+    // Outputs 0 2 | 4 6 | 9 in the order of the inputs.
+    let expected = [8i64, 1, 1, 4, 0, 1, 1, 8, 0, 5, 0, 9];
+    let whole = model::listed(&expected);
+    assert model::same(&out.cells, &whole);
+    assert depth(&out.cells) == 2;
+}

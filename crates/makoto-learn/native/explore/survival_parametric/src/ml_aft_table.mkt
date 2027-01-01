@@ -1,0 +1,339 @@
+use ml_cox_columns::columns;
+use ml_log::{ln, log1p};
+use ml_matrix::is_valid;
+use ml_matrix_parts::{beside, take_columns, take_rows};
+use ml_real::{INFINITY, LARGEST, is_nan};
+use ml_vec::{filled, push};
+
+fn weight(s: &Spans, i: usize) -> f64 {
+    if i < s.weights.len() { s.weights[i] } else { 1.0 }
+}
+
+fn is_sound(low: f64, high: f64, w: f64) -> bool {
+    if is_nan(low) || is_nan(high) || low < 0.0 || low > LARGEST || low > high || high == 0.0 {
+        return false;
+    }
+    w == 0.0 || (w >= 1.0e-30 && w <= 1.0e30)
+}
+
+/// `ln(high / low)`.
+fn width_of(low: f64, high: f64) -> f64 {
+    let d = (high - low) / low;
+    if d < 0.5 { log1p(d) } else { ln(high) - ln(low) }
+}
+
+fn observation(i: usize, low: f64, high: f64, w: f64) -> Observation {
+    if low == high {
+        return Observation { row: i, known: Known::Exact, place: ln(low), width: 0.0, weight: w };
+    }
+    if high == INFINITY {
+        return Observation { row: i, known: Known::After, place: ln(low), width: 0.0, weight: w };
+    }
+    if low == 0.0 {
+        return Observation { row: i, known: Known::Before, place: ln(high), width: 0.0, weight: w };
+    }
+    Observation {
+        row: i,
+        known: Known::Between,
+        place: ln(low),
+        width: width_of(low, high),
+        weight: w,
+    }
+}
+
+pub fn observations(s: &Spans) -> Result<Vec<Observation>, Error> {
+    let n = s.low.len();
+    if s.high.len() != n || (s.weights.len() != n && s.weights.len() != 0) {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<Observation> = vec_new();
+    for i in 0..n {
+        let (low, high, w) = (s.low[i], s.high[i], weight(&s, i));
+        if !is_sound(low, high, w) {
+            return Err(Error::Domain);
+        }
+        if w > 0.0 && !(low == 0.0 && high == INFINITY) {
+            push(&mut out, observation(i, low, high, w))?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn same(o: &[Observation]) -> Result<Vec<Observation>, Error> {
+    let mut out: Vec<Observation> = vec_new();
+    for i in 0..o.len() {
+        push(&mut out, o[i])?;
+    }
+    Ok(out)
+}
+
+/// The bounds one after the other.
+struct Bounds {
+    rows: Vec<usize>,
+    first: Vec<usize>,
+    places: Vec<f64>,
+    sides: Vec<f64>,
+    roots: Vec<f64>,
+}
+
+fn add_bound(b: &mut Bounds, row: usize, place: f64, side: f64, w: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut b.rows, row)?;
+    push(&mut b.places, place)?;
+    push(&mut b.sides, side)?;
+    push(&mut b.roots, f64_sqrt(w))
+}
+
+fn bounds_of(o: &[Observation]) -> Result<Bounds, Error>
+    uses alloc
+{
+    let mut b = Bounds {
+        rows: vec_new(),
+        first: vec_new(),
+        places: vec_new(),
+        sides: vec_new(),
+        roots: vec_new(),
+    };
+    for i in 0..o.len() {
+        let x = o[i];
+        let at = b.rows.len();
+        push(&mut b.first, at)?;
+        let side = match x.known {
+            Known::Exact => 0.0,
+            Known::Before => 1.0,
+            _ => -1.0,
+        };
+        add_bound(&mut b, x.row, x.place, side, x.weight)?;
+        match x.known {
+            Known::Between => {
+                add_bound(&mut b, x.row, x.place + x.width, 1.0, x.weight)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(b)
+}
+
+fn norms(a: &Matrix, roots: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut w = ml_matrix::copied(&a)?;
+    ml_matrix_columns::scale_rows(&mut w, &roots)?;
+    ml_matrix_columns::column_norms(&w)
+}
+
+/// Try the simpler relation if a correction left only rounding noise in a
+/// factor. Accept removal only if every row has zero residual and every
+/// product and sum in the check is exact.
+fn exact_alias(a: &Matrix, col: usize, basis: &Matrix, simpler: &[f64]) -> bool {
+    if a.rows != basis.rows || basis.cols != simpler.len() {
+        return false;
+    }
+    for i in 0..a.rows {
+        let cell = i *% a.cols +% col;
+        if cell >= a.data.len() {
+            return false;
+        }
+        let mut r = a.data[cell];
+        for j in 0..simpler.len() {
+            let k = i *% basis.cols +% j;
+            if k >= basis.data.len() {
+                return false;
+            }
+            let x = basis.data[k];
+            let y = simpler[j];
+            if x != 0.0 && y != 0.0 {
+                let mut p = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+                ml_sum::accumulate_product(&mut p, x, y);
+                if p.lo != 0.0 || !(f64_abs(p.hi) >= 1.0e-250) {
+                    return false;
+                }
+                let q = r - p.hi;
+                if !ml_real::is_finite(q) {
+                    return false;
+                }
+                let exact = if f64_abs(r) >= f64_abs(p.hi) {
+                    q - r == 0.0 - p.hi
+                } else {
+                    q + p.hi == r
+                };
+                if !exact {
+                    return false;
+                }
+                r = q;
+            }
+        }
+        if r != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// One step of iterative refinement for the representation of dependent
+/// columns. Calculate the residual before multiplying by the square roots
+/// of the weights so that an exact dependence is not lost to that scaling.
+/// With G the inverse triangular factor, (A' W A)^-1 = G G'.
+fn refined_aliases(a: &Matrix, roots: &[f64], c: &ml_cox_columns::Columns) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut out = ml_matrix::copied(&c.aliases)?;
+    if c.aliased.len() == 0 || c.kept.len() == 0 {
+        return Ok(out);
+    }
+    let basis = take_columns(&a, &c.kept)?;
+    for h in 0..c.aliased.len() {
+        let col = c.aliased[h];
+        let mut residual: Vec<f64> = vec_new();
+        for i in 0..a.rows {
+            let cell = i *% a.cols +% col;
+            if cell >= a.data.len() || i >= roots.len() {
+                return Err(Error::Shape);
+            }
+            let mut r = ml_sum::Pair { hi: a.data[cell], lo: 0.0 };
+            for j in 0..basis.cols {
+                let u = h *% out.cols +% j;
+                let v = i *% basis.cols +% j;
+                if u < c.aliases.data.len() && v < basis.data.len() {
+                    ml_sum::accumulate_product(&mut r, 0.0 - c.aliases.data[u], basis.data[v]);
+                }
+            }
+            push(&mut residual, ml_sum::total(r) * roots[i] * roots[i])?;
+        }
+        let g = ml_matrix_product::multiply_transposed(&basis, &residual)?;
+        let y = ml_matrix_product::multiply_transposed(&c.root, &g)?;
+        let step = ml_matrix_product::multiply_vector(&c.root, &y)?;
+        let mut simpler: Vec<f64> = vec_new();
+        let mut changed = false;
+        for j in 0..step.len() {
+            if j >= step.len() {
+                return Err(Error::Shape);
+            }
+            let delta = step[j];
+            let u = h *% out.cols +% j;
+            if u < out.data.len() {
+                let value = out.data[u];
+                let refined = if f64_abs(delta) <= 1.0e-8 * (1.0 + f64_abs(value)) {
+                    value + delta
+                } else {
+                    value
+                };
+                out.data[u] = refined;
+                let remove = refined != 0.0 && f64_abs(refined) <= f64_abs(delta);
+                changed = changed || remove;
+                push(&mut simpler, if remove { 0.0 } else { refined })?;
+            }
+        }
+        if changed && exact_alias(&a, col, &basis, &simpler) {
+            for j in 0..simpler.len() {
+                let u = h *% out.cols +% j;
+                if u < out.data.len() {
+                    out.data[u] = simpler[j];
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn choose(design: &Matrix, o: &[Observation], tolerance: f64) -> Result<Kept, Error> {
+    let b = bounds_of(&o)?;
+    let a = take_rows(&design, &b.rows)?;
+    let sizes = norms(&a, &b.roots)?;
+    let c = columns(&a, &b.roots, &sizes, tolerance)?;
+    Ok(
+        Kept {
+            kept: ml_vec::copied(&c.kept)?,
+            aliased: ml_vec::copied(&c.aliased)?,
+            aliases: refined_aliases(&a, &b.roots, &c)?,
+        },
+    )
+}
+
+fn negate(x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = 0.0 - x[i];
+    }
+}
+
+fn weights_of(o: &[Observation], exact: bool) -> f64 {
+    let mut sum = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..o.len() {
+        let counts = match o[i].known {
+            Known::Exact => true,
+            _ => !exact,
+        };
+        if counts {
+            ml_sum::accumulate(&mut sum, o[i].weight);
+        }
+    }
+    ml_sum::total(sum)
+}
+
+fn are_one_sided(o: &[Observation]) -> bool {
+    let mut all = true;
+    for i in 0..o.len() {
+        let one = match o[i].known {
+            Known::After => true,
+            Known::Before => true,
+            _ => false,
+        };
+        all = all && one;
+    }
+    all
+}
+
+pub fn problem(
+    life: Life,
+    design: &Matrix,
+    kept: &[usize],
+    o: &[Observation],
+    tolerance: f64,
+) -> Result<Problem, Error> {
+    let b = bounds_of(&o)?;
+    let scaled = match life {
+        Life::Exponential => false,
+        _ => true,
+    };
+    let part = take_columns(&design, &kept)?;
+    let mut table = take_rows(&part, &b.rows)?;
+    negate(&mut table.data);
+    let count = b.rows.len();
+    let mut offset = filled(count, 0.0)?;
+    if scaled {
+        let places = ml_matrix::from_vec(ml_vec::copied(&b.places)?, count, 1)?;
+        let wider = beside(&table, &places)?;
+        table = wider;
+    } else {
+        offset = ml_vec::copied(&b.places)?;
+    }
+    if !is_valid(&table) {
+        return Err(Error::Shape);
+    }
+    let sizes = norms(&table, &b.roots)?;
+    let c = columns(&table, &b.roots, &sizes, tolerance)?;
+    if c.kept.len() != table.cols {
+        return Err(Error::Domain);
+    }
+    let turned = ml_matrix_product::multiply(&table, &c.root)?;
+    let own = same(&o)?;
+    Ok(
+        Problem {
+            life: life,
+            scaled: scaled,
+            observations: own,
+            first: ml_vec::copied(&b.first)?,
+            table: table,
+            offset: offset,
+            turned: turned,
+            root: ml_matrix::copied(&c.root)?,
+            sides: ml_vec::copied(&b.sides)?,
+            one_sided: are_one_sided(&o),
+            exact: weights_of(&o, true),
+            whole: weights_of(&o, false),
+        },
+    )
+}

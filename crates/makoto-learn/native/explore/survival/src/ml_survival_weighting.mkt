@@ -1,0 +1,113 @@
+use ml_extended::{exactly, exp_extended, ln_extended, times};
+use ml_real::power_of_two;
+use ml_stats_sums::ZERO;
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt};
+
+/// 2^-100 and 2^100.
+const SMALL: f64 = 7.888609052210118e-31;
+const LARGE: f64 = 1267650600228229401496703205376.0;
+
+/// The same number with a value of at least 2^-100, if it is not 0.
+fn lifted(p: Power) -> Power {
+    if p.value.hi > 0.0 && p.value.hi < SMALL {
+        return Power { value: times(p.value, LARGE), exponent: p.exponent -% 100 };
+    }
+    p
+}
+
+fn one() -> Power {
+    Power { value: exactly(1.0), exponent: 0 }
+}
+
+pub fn at_first() -> Common {
+    Common { survival: one(), gone: ZERO, peto: one() }
+}
+
+fn whole(n: u64) -> Pair {
+    exactly(n as% f64)
+}
+
+fn scaled(p: Power, share: Pair) -> Power {
+    lifted(Power { value: pair_mul(p.value, share), exponent: p.exponent })
+}
+
+pub fn with_events(c: Common, n: u64, d: u64) -> Common {
+    let share = pair_div(whole(n +% 1 -% d), whole(n +% 1));
+    Common { survival: c.survival, gone: c.gone, peto: scaled(c.peto, share) }
+}
+
+/// `p`, or 0 when it is far below the last digit of a pair of size 1.
+fn beside_one(p: Power) -> Pair {
+    if p.exponent < -300 { ZERO } else { times(p.value, power_of_two(p.exponent)) }
+}
+
+pub fn passed(c: Common, n: u64, d: u64) -> Common {
+    let lost = pair_mul(beside_one(c.survival), pair_div(whole(d), whole(n)));
+    let kept = scaled(c.survival, pair_div(whole(n -% d), whole(n)));
+    let gone = if kept.value.hi > 0.0 { pair_add(c.gone, lost) } else { exactly(1.0) };
+    Common { survival: kept, gone: gone, peto: c.peto }
+}
+
+/// The natural logarithm of a power above 0.
+fn log_of(p: Power) -> Pair {
+    let own = ln_extended(p.value);
+    if p.exponent == 0 {
+        return own;
+    }
+    pair_add(own, pair_mul(ln_extended(exactly(2.0)), exactly(p.exponent as f64)))
+}
+
+/// `s^a` for `s` from 0 to 1.
+fn power(s: Power, a: f64) -> Power {
+    if a == 0.0 {
+        return one();
+    }
+    if s.value.hi == 0.0 || a == 1.0 {
+        return s;
+    }
+    // Adjacent event times can have nearly equal weights. The last digits of their difference
+    // matter when the two score terms cancel. Keep the low part through the square root.
+    // The exponents from lifted are multiples of 100. Leave the logarithmic cutoff below in
+    // force for values so small that the weight vanishes.
+    if a == 0.5 && s.exponent >= -2000000 && s.exponent % 2 == 0 {
+        return Power { value: pair_sqrt(s.value), exponent: s.exponent / 2 };
+    }
+    if a == 2.0 {
+        return lifted(
+            Power { value: pair_mul(s.value, s.value), exponent: s.exponent +% s.exponent },
+        );
+    }
+    let e = pair_mul(log_of(s), exactly(a));
+    // Beyond this `exp_extended` has no exponent for the result.
+    exp_extended(if e.hi < -700000.0 { exactly(-700000.0) } else { e })
+}
+
+fn plain(value: Pair) -> Power {
+    Power { value: value, exponent: 0 }
+}
+
+pub fn weight_of(w: Weighting, c: Common, n: u64) -> Power {
+    match w {
+        Weighting::LogRank => one(),
+        Weighting::Gehan => plain(whole(n)),
+        Weighting::TaroneWare => plain(pair_sqrt(whole(n))),
+        Weighting::PetoPeto => c.peto,
+        Weighting::FlemingHarrington(a, b) => {
+            let first = power(c.survival, a);
+            let second = power(lifted(plain(c.gone)), b);
+            lifted(
+                Power {
+                    value: pair_mul(first.value, second.value),
+                    exponent: first.exponent +% second.exponent,
+                },
+            )
+        }
+    }
+}
+
+pub fn is_allowed(w: Weighting) -> bool {
+    match w {
+        Weighting::FlemingHarrington(a, b) => { a >= 0.0 && a <= 1000.0 && b >= 0.0 && b <= 1000.0 }
+        _ => true,
+    }
+}

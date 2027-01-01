@@ -1,0 +1,54 @@
+use learn_failure::plain;
+use ml_error::Error;
+use ml_vec::identity;
+
+/// Reproducible permutation used for training and validation partitions.
+fn shuffle(rows: &mut [usize]) {
+    // The products are shifts by 13 and 17 that drop the bits beyond the word.
+    let mut seed: u64 = 0x72616e6b73656564;
+    if rows.len() == 0 {
+        return;
+    }
+    for back in 1..rows.len() {
+        let i: usize = rows.len() - back;
+        seed = seed ^ (seed *% 8192);
+        seed = seed ^ (seed >> 7);
+        seed = seed ^ (seed *% 131072);
+        let k: usize = (seed % ((i as u64) + 1)) as usize;
+        if k < rows.len() {
+            let held: usize = rows[i];
+            rows[i] = rows[k];
+            rows[k] = held;
+        }
+    }
+}
+
+/// How many of `n` rows are for training.
+fn training(n: usize) -> usize
+    requires 0 < n && n <= 4096
+    ensures 0 < result && result <= n
+{
+    let fifth: usize = (n + 4) / 5;
+    if fifth > n - 1 {
+        return 1;
+    }
+    n - fifth
+}
+
+pub fn partition(count: usize) -> Result<Partition, Failure> {
+    if count == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut order = match identity(count) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    shuffle(&mut order);
+    if order.len() != count {
+        return Err(plain(Error::Shape));
+    }
+    let split = training(if count < 4096 { count } else { 4096 });
+    Ok(Partition { order: order, split: split })
+}

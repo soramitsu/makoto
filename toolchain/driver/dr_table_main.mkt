@@ -1,0 +1,106 @@
+// Print the record of a package that dr_table makes, for its tests.
+//   dr_table table LIBRARY PACKAGE     the record as canonical JSON
+//   dr_table review LIBRARY PACKAGE    what a reviewer of it would sign
+// LIBRARY is a directory with the standard library. The exit status is 1
+// after a report and 2 for a wrong call.
+use cert_text::List;
+use cert_value::NONE;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use src_object::Object;
+use std::file_args::path_argument;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn refuse(r: &mut Reporter, words: &[u8]) -> bool uses alloc,io { cmd_report::refuse(&mut r,b"K0003",&words); false }
+
+// Check one package of the graph. The last one is also shown.
+fn one(r: &mut Reporter, t: &Loaded, name: &[u8], carried: &Object, needed: &List, last: bool, whole: bool) -> Option<bool> uses alloc,io {
+    let n = src_graph::node(&t.g,&name);
+    let mut e = fr_state::env(fr_package::language_02(&t.g,n))?;
+    let mut list = diag::diagnostics();
+    let mut kept = fr_package::kept();
+    let good = fr_package::check_kept(&t.g,n,&carried,&needed,&mut e,&mut list,&mut kept);
+    if !good { cmd_report::diagnostics(&mut r,&list,&e.src); return Some(false); }
+    if !last { return Some(true); }
+    let mut d = cert_value::new();
+    let made = dr_table::table(&t,n,&needed,&mut e,&kept,&mut d,&mut list);
+    if made == NONE { cmd_report::diagnostics(&mut r,&list,&e.src); return Some(false); }
+    if whole {
+        let words = cert_value::canonical(&d,made);
+        print_bytes(&words);
+        print_bytes(b"\n");
+        return Some(true);
+    }
+    let words = rel_review::payload(&d,made,&mut list);
+    if words.len() == 0 { cmd_report::diagnostics(&mut r,&list,&e.src); return Some(false); }
+    print_bytes(&words);
+    Some(true)
+}
+
+fn library(from: &[u8], problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
+    let mut out = src_object::empty();
+    let found = src_object::read_tree(&from,&mut problem);
+    for i in 0usize..src_object::files(&found) {
+        let name = src_object::name(&found,i);
+        let data = src_object::contents(&found,i);
+        let path = src_object::below(b"std",&name);
+        src_object::add(&mut out,&path,&data,false);
+    }
+    out
+}
+
+fn run(r: &mut Reporter, from: &[u8], root: &[u8], whole: bool) -> Option<bool> uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = library(&from,&mut problem);
+    if problem.len() > 0 { return Some(refuse(&mut r,&problem)); }
+    let mut t = cmd_graph::loaded();
+    let mut asked = cert_value::new();
+    let none = cert_value::array(&mut asked);
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&root,&asked,none,&mut t,&mut list,&mut files);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !known { return Some(false); }
+    let needed = cmd_needs::carried_modules(&t.g,&carried);
+    let mut c = first(&t.g.d,t.g.order);
+    while c != NONE {
+        let name = text(&t.g.d,c);
+        c = next(&t.g.d,c);
+        let good = one(&mut r,&t,&name,&carried,&needed,c == NONE,whole)?;
+        if !good { return Some(false); }
+    }
+    Some(true)
+}
+
+fn answer(r: &mut Reporter, from: &[u8], root: &[u8], whole: bool) -> bool uses alloc,env,fs,io,time {
+    let done = match run(&mut r,&from,&root,whole) {
+        Some(good) => good,
+        None => { let _said = refuse(&mut r,b"the front end ran out of memory"); return false; },
+    };
+    done
+}
+
+fn words(i: usize) -> Vec<u8> uses alloc,env {
+    let word = match path_argument(i) { Some(v) => v, None => { return vec_new(); }, };
+    word
+}
+
+fn leave(status: i32) uses env,io { let _never = host_calls::sys_exit(status); }
+
+fn main() uses alloc,env,fs,io,time {
+    let command = words(1);
+    let from = words(2);
+    let root = words(3);
+    if from.len() == 0 || root.len() == 0 || (!is(&command,b"table") && !is(&command,b"review")) {
+        eprint_bytes(b"usage: dr_table table|review LIBRARY PACKAGE\n");
+        leave(2);
+        return;
+    }
+    let mut r = cmd_report::reporter(false,false);
+    let good = answer(&mut r,&from,&root,is(&command,b"table"));
+    if !good { leave(1); }
+}

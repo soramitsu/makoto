@@ -1,0 +1,90 @@
+// Appended to a private copy of the library to call the private readers. An
+// epoch is 242 bytes, the layout and roster extents as four little-endian
+// 32-bit offsets followed by the authorization fields in order.
+fn trial_offset(flat: &[u8; 242], at: usize) -> usize {
+    return flat[at] as usize + 256 * flat[at + 1] as usize + 65536 * flat[at + 2] as usize + 16777216 * flat[at + 3] as usize;
+}
+
+fn trial_long(flat: &[u8; 242], at: usize) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0usize..8 { value = value * 256 + flat[at + 7 - i] as u64; }
+    return value;
+}
+
+fn trial_bytes(flat: &[u8; 242], at: usize) -> [u8; 32] {
+    let mut out: [u8; 32] = [0; 32];
+    for i in 0usize..32 { out[i] = flat[at + i]; }
+    return out;
+}
+
+fn trial_record(flat: &[u8; 242]) -> Epoch {
+    let a: Authorization = Authorization {
+        epoch: trial_long(&flat, 16), first: trial_long(&flat, 24), last: trial_long(&flat, 32), generation: trial_long(&flat, 40),
+        network: trial_bytes(&flat, 48), authority: trial_bytes(&flat, 80), previous: trial_bytes(&flat, 112), transition: trial_bytes(&flat, 144),
+        decision: flat[176], installed: flat[177], session: trial_bytes(&flat, 178), transcript: trial_bytes(&flat, 210),
+    };
+    return Epoch {
+        authority: a,
+        layout: Span { start: trial_offset(&flat, 0), end: trial_offset(&flat, 4) },
+        roster: Span { start: trial_offset(&flat, 8), end: trial_offset(&flat, 12) },
+    };
+}
+
+// Return whether the reader accepts the extent and gives exactly this epoch.
+// The second result is true for a refusal.
+#[derive(Copy)]
+pub struct TrialAnswer {
+    pub equal: bool,
+    pub none: bool,
+}
+
+pub fn trial_epoch(d: &[u8], s: Span, flat: &[u8; 242]) -> TrialAnswer {
+    let want: Epoch = trial_record(&flat);
+    match epoch(&d, s) {
+        Some(found) => {
+            let a: Authorization = found.authority;
+            let b: Authorization = want.authority;
+            let equal: bool = a.epoch == b.epoch && a.first == b.first && a.last == b.last && a.generation == b.generation
+                && a.network == b.network && a.authority == b.authority && a.previous == b.previous
+                && a.transition == b.transition && a.decision == b.decision && a.installed == b.installed
+                && a.session == b.session && a.transcript == b.transcript
+                && found.layout.start == want.layout.start && found.layout.end == want.layout.end
+                && found.roster.start == want.roster.start && found.roster.end == want.roster.end;
+            return TrialAnswer { equal: equal, none: false };
+        }
+        None => { return TrialAnswer { equal: false, none: true }; }
+    }
+}
+
+pub fn trial_related(d: &[u8], a: &[u8; 242], b: &[u8; 242]) -> bool {
+    let one: Epoch = trial_record(&a);
+    let two: Epoch = trial_record(&b);
+    return related(&d, &one, &two);
+}
+
+pub fn trial_context(d: &[u8], s: Span) -> Option<[u8; 32]> {
+    return context_hash(&d, s);
+}
+
+// The members are 204 key bytes, 384 proof bytes and the committee root.
+pub fn trial_roster(d: &[u8], flat: &[u8; 242], members: &[u8]) -> TrialAnswer {
+    let e: Epoch = trial_record(&flat);
+    match roster(&d, &e) {
+        Some(found) => {
+            let mut equal: bool = members.len() == 620 && found.count == 4;
+            for i in 0usize..1554 {
+                let mut want: u8 = 0;
+                if i < 204 { want = members[i]; }
+                if found.keys[i] != want { equal = false; }
+            }
+            for i in 0usize..2976 {
+                let mut want: u8 = 0;
+                if i < 384 { want = members[204 + i]; }
+                if found.proofs[i] != want { equal = false; }
+            }
+            for i in 0usize..32 { if found.root[i] != members[588 + i] { equal = false; } }
+            return TrialAnswer { equal: equal, none: false };
+        }
+        None => { return TrialAnswer { equal: false, none: true }; }
+    }
+}

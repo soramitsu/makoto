@@ -1,6 +1,6 @@
 #!/bin/sh
 # Exercise both report outcomes and the full edit plan without compiling
-# a modified Rust observer. Keep every changed file in a fresh directory.
+# a modified observer. Keep every changed file in a fresh directory.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
@@ -30,20 +30,14 @@ while read -r id key file; do
     fi
     "$bin" patch "$id" "$file" >changed
     mv changed "$file"
-    case "$file" in
-        crates/ukehi/*) owner=crate ;;
-        *) owner=ukehi ;;
-    esac
-    grep -Fq "$owner::planted($id)" "$file"
+    grep -Fq "goal_places::planted($id)" "$file"
     cat "$root/$file" "$root/$file" >twice
     check 2 patch "$id" twice
     check 2 patch "$id" empty
     test -n "$key"
 done <plan.txt
-proof=crates/kamotsu/src/native_proof
-check 0 patch 0 "$root/$proof/derivation.rs"
-grep -Fq 'pub(super) fn normalize(' actual
-grep -Fq 'pub(super) fn expand(' actual
+check 2 patch 0 "$root/toolchain/nativeproof/np_goal.mkt"
+check 2 patch 32 "$root/toolchain/nativeproof/np_goal.mkt"
 printf '%s\n' '-1 -0001' '0 00000' '1 00001' >want
 check 0 seeds -1 2
 cmp actual want
@@ -51,20 +45,60 @@ check 0 seeds 2 1
 test ! -s actual
 check 2 seeds 0 9223372036854775808
 
-mkdir -p programs crates/kamotsu/tests
-printf '%s\n' 'r#"skipped"# r#"fn f() {}"#' 'r#"pub fn x() {{}}"#' >crates/kamotsu/tests/t.rs
-echo crates/kamotsu/tests/t.rs >list
+stored=formal/search/samples/kamotsu-tests
+mkdir -p programs "$stored/a"
+printf '%s\n' 'r#"skipped"# r#"fn f() {}"#' 'r#"pub fn x() {{}}"#' >"$stored/t.txt"
+echo "$stored/t.txt" >list
 check 0 samples list programs
 printf 'fn f() {}' >want
 cmp want programs/tests-t-01.mkt
 test "$(find programs -type f | wc -l)" -eq 1
 check 2 samples list programs
-printf '%s\n' '{"executable":null}' '{"target":{"name":"goal_claims"},"executable":"/my build/observer"}' >cargo.log
-check 0 harness cargo.log
-printf '/my build/observer' >want
-cmp want actual
-cat cargo.log cargo.log >twice
-check 2 harness twice
+echo "$stored/t.rs" >other
+cp "$stored/t.txt" "$stored/t.rs"
+check 2 samples other programs
+mkdir -p formal/search/goal_checks
+cp "$here/rare_goals.mkt" formal/search/goal_checks/
+echo formal/search/goal_checks/rare_goals.mkt >list
+check 0 samples list programs
+cmp "$here/rare_goals.mkt" programs/target-rare.mkt
+
+# The compiler of a control run gives the two marker functions their bodies.
+cat >marks.c <<'TEXT'
+#include <stdbool.h>
+#include <stdint.h>
+typedef bool m_bool;
+typedef uint64_t m_u64;
+m_bool f_12_planted(m_u64 v_number);
+m_bool f_12_planted(m_u64 v_number) {
+return v_number == 0;
+}
+m_bool f_13_reached(m_u64 v_number) {
+return v_number == 0;
+}
+int main(void) {
+    int n = f_13_reached(3);
+    n = n*2 + f_12_planted(3);
+    n = n*2 + f_12_planted(4);
+    n = n*2 + f_13_reached(3);
+    n = n*2 + f_13_reached(3);
+    return n*2 + f_13_reached(4);
+}
+TEXT
+sed 's/_reached(m_u64 v_number)/_reached(m_u64 v_n)/' marks.c >changed.c
+sh "$here/compile.sh" marks.c -o marks
+code=0
+./marks || code=$?
+test "$code" -eq 5
+code=0
+GOAL_DEFECT=3 ./marks || code=$?
+test "$code" -eq 21
+code=0
+GOAL_DEFECT=4 ./marks || code=$?
+test "$code" -eq 13
+code=0
+sh "$here/compile.sh" changed.c -o changed 2>/dev/null || code=$?
+test "$code" -ne 0
 
 # One source and two shares of one package. Keep the within-package
 # goal order even when the file name sorts before the source.

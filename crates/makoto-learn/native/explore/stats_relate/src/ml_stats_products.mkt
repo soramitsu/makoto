@@ -1,0 +1,233 @@
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column, strip_fits, write_column};
+use ml_real::{NAN, pair_ldexp, power_of_two};
+use ml_stats_moments::{Centre, centre};
+use ml_stats_pearson::{centred_ranks, coefficient};
+use ml_stats_sums::{deviation, number};
+use ml_sum::{Pair, fast_two_sum, pair_div, two_product, two_sum};
+use ml_vec::{filled, push, row_fits};
+
+/// The state of a column after centring.
+#[derive(Copy)]
+struct Column {
+    exponent: i32,
+    constant: bool,
+}
+
+/// Add the products of `d` with the elements of a row to running sums. `rest` and `lo` are the
+/// second parts of the pairs. The arithmetic is that of `ml_stats_pearson::product` and
+/// `ml_stats_sums::collect`, written for several elements at a time.
+fn collect_row(d: Pair, x: &[f64], rest: &[f64], hi: &mut [f64], lo: &mut [f64])
+    requires rest.len() == x.len() && hi.len() == x.len() && lo.len() == x.len()
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let n = x.len();
+    if rest.len() != n || hi.len() != n || lo.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let p = two_product(d.hi, x[j]);
+        let q = p.lo + (d.hi * rest[j] + d.lo * x[j]);
+        let t = two_sum(hi[j], p.hi);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + (t.lo + q);
+    }
+}
+
+/// Add the products of the elements of one observation, on and above the diagonal.
+fn collect_products(x: &[f64], rest: &[f64], hi: &mut [f64], lo: &mut [f64])
+    requires rest.len() == x.len() && hi.len() == x.len() * x.len() && lo.len() == hi.len()
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let n = x.len();
+    for j in 0..n {
+        proof {
+            strip_fits(j as int, n as int, n as int, j as int, n as int);
+        }
+        let from = j * n + j;
+        let end = j * n + n;
+        let d = Pair { hi: x[j], lo: rest[j] };
+        collect_row(d, &x[j..n], &rest[j..n], &mut hi[from..end], &mut lo[from..end]);
+    }
+}
+
+fn collect_rows(x: &[f64], rest: &[f64], rows: usize, cols: usize, hi: &mut [f64], lo: &mut [f64])
+    requires x.len() == rows * cols && rest.len() == rows * cols
+    requires hi.len() == cols * cols && lo.len() == cols * cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let from = i * cols;
+        let end = i * cols + cols;
+        collect_products(&x[from..end], &rest[from..end], &mut hi, &mut lo);
+    }
+}
+
+/// `x` and `rest` become the parts of the differences of `x` from the centre.
+fn centre_values(x: &mut [f64], rest: &mut [f64], c: Centre)
+    requires rest.len() == x.len()
+    ensures x.len() == old(x).len()
+    ensures rest.len() == old(rest).len()
+{
+    let factor = power_of_two(0 -% c.exponent);
+    for i in 0..x.len() {
+        let d = deviation(factor * x[i], c.mean);
+        x[i] = d.hi;
+        rest[i] = d.lo;
+    }
+}
+
+/// Centre every column of a table, or its ranks, and say what each column is like.
+fn centre_table(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    ranked: bool,
+    x: &mut [f64],
+    rest: &mut [f64],
+) -> Result<Vec<Column>, Error>
+    uses alloc
+    requires a.len() == rows * cols && x.len() == rows * cols && rest.len() == rows * cols
+    ensures x.len() == old(x).len()
+    ensures rest.len() == old(rest).len()
+{
+    let mut columns: Vec<Column> = vec_new();
+    for j in 0..cols
+        invariant x.len() == rows * cols
+        invariant rest.len() == rows * cols
+    {
+        let mut v = filled(rows, 0.0)?;
+        read_column(&a, rows, cols, j, &mut v);
+        if ranked {
+            v = centred_ranks(&v)?;
+        }
+        let c = centre(&v)?;
+        let mut second = filled(rows, 0.0)?;
+        store(&mut x, &mut rest, rows, cols, j, &mut v, &mut second, c);
+        push(&mut columns, Column { exponent: c.exponent, constant: c.low == c.high })?;
+    }
+    Ok(columns)
+}
+
+/// Centre `v` and write it to column `j` of the two tables.
+fn store(
+    x: &mut [f64],
+    rest: &mut [f64],
+    rows: usize,
+    cols: usize,
+    j: usize,
+    v: &mut [f64],
+    second: &mut [f64],
+    c: Centre,
+)
+    requires x.len() == rows * cols && rest.len() == rows * cols && j < cols
+    ensures x.len() == old(x).len()
+    ensures rest.len() == old(rest).len()
+{
+    if v.len() != rows || second.len() != rows {
+        return;
+    }
+    centre_values(&mut v, &mut second, c);
+    write_column(&mut x, rows, cols, j, &v);
+    write_column(&mut rest, rows, cols, j, &second);
+}
+
+/// The element for two centred columns from their running sums.
+fn element(s: &[Pair], columns: &[Column], j: usize, k: usize, rows: usize, what: Element) -> f64
+    requires s.len() == 3 && j < columns.len() && k < columns.len()
+{
+    match what {
+        Element::Coefficient(_) => {
+            if columns[j].constant || columns[k].constant {
+                return NAN;
+            }
+            if j == k { 1.0 } else { coefficient(s[0], s[1], s[2]) + 0.0 }
+        }
+        Element::Covariance(estimate) => {
+            let divisor: usize = match estimate {
+                Estimate::Sample => rows -% 1,
+                Estimate::Population => rows,
+            };
+            if divisor == 0 {
+                return NAN;
+            }
+            if columns[j].constant || columns[k].constant {
+                return 0.0;
+            }
+            let e = columns[j].exponent +% columns[k].exponent;
+            pair_ldexp(pair_div(s[0], number(divisor)), e) + 0.0
+        }
+    }
+}
+
+/// Turn the running sums on and above the diagonal into the elements of the result.
+fn finish(hi: &[f64], lo: &[f64], columns: &[Column], rows: usize, what: Element, out: &mut [f64])
+    requires hi.len() == columns.len() * columns.len() && lo.len() == hi.len()
+    requires out.len() == hi.len()
+    ensures out.len() == old(out).len()
+{
+    let n = columns.len();
+    for j in 0..n {
+        for k in 0..j + 1 {
+            proof {
+                cell_fits(k as int, j as int, n as int, n as int);
+                cell_fits(j as int, k as int, n as int, n as int);
+                cell_fits(k as int, k as int, n as int, n as int);
+                cell_fits(j as int, j as int, n as int, n as int);
+            }
+            let xy = fast_two_sum(hi[k * n + j], lo[k * n + j]);
+            let xx = fast_two_sum(hi[k * n + k], lo[k * n + k]);
+            let yy = fast_two_sum(hi[j * n + j], lo[j * n + j]);
+            let s = [xy, xx, yy];
+            let v = element(&s, &columns, k, j, rows, what);
+            put_twice(&mut out, n, j, k, v);
+        }
+    }
+}
+
+/// Moments of all pairs of columns of finite data in one pass over the rows.
+fn fill_products(m: &Matrix, ranked: bool, what: Element, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires shaped(m, m.rows as int, m.cols as int) && out.len() == m.cols * m.cols
+    ensures out.len() == old(out).len()
+{
+    let n = m.cols;
+    let mut x = zeros(m.rows, n)?;
+    let mut rest = zeros(m.rows, n)?;
+    let columns = centre_table(&m.data, m.rows, n, ranked, &mut x.data, &mut rest.data)?;
+    let mut hi = zeros(n, n)?;
+    let mut lo = zeros(n, n)?;
+    if columns.len() != n {
+        return Err(Error::Limit);
+    }
+    collect_rows(&x.data, &rest.data, m.rows, n, &mut hi.data, &mut lo.data);
+    finish(&hi.data, &lo.data, &columns, m.rows, what, &mut out);
+    Ok(())
+}
+
+pub fn put_twice(a: &mut [f64], n: usize, j: usize, k: usize, value: f64) {
+    proof {
+        cell_fits(k as int, j as int, n as int, n as int);
+        cell_fits(j as int, k as int, n as int, n as int);
+    }
+    a[j * n + k] = value;
+    a[k * n + j] = value;
+}
+
+pub fn by_products(m: &Matrix, ranked: bool, what: Element) -> Result<Matrix, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = zeros(m.cols, m.cols)?;
+    fill_products(&m, ranked, what, &mut out.data)?;
+    proof {
+        assert shaped(out, m.cols as int, m.cols as int);
+    }
+    Ok(out)
+}

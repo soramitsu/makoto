@@ -1,0 +1,217 @@
+use ml_fontfile_bytes::{i16_at, u32_at, u8_at};
+
+impl Stack {
+    pub fn new() -> Stack {
+        Stack {
+            waiting: [0.0; MOST_WAITING],
+            count: 0,
+            skip: 0,
+            first: true,
+            kept: [0.0; 32],
+            good: true,
+        }
+    }
+
+    pub fn fail(&mut self) {
+        self.good = false;
+    }
+
+    pub fn is_good(&self) -> bool {
+        self.good
+    }
+
+    pub fn waits(&self) -> usize {
+        self.count
+    }
+
+    pub fn operands(&self) -> usize {
+        if self.count <= MOST_WAITING && self.count >= self.skip {
+            self.count - self.skip
+        } else {
+            0
+        }
+    }
+
+    pub fn at(&self, i: usize) -> f64 {
+        let k = self.skip +% i;
+        if k < MOST_WAITING && k < self.count { self.waiting[k] } else { 0.0 }
+    }
+
+    pub fn push(&mut self, v: f64) {
+        // NaN fails this comparison too.
+        if self.count < MOST_WAITING && f64_abs(v) <= 65536.0 {
+            self.waiting[self.count] = v;
+            self.count = self.count + 1;
+        } else {
+            self.fail();
+        }
+    }
+
+    pub fn pop(&mut self) -> f64 {
+        if self.count == 0 || self.count > MOST_WAITING {
+            self.fail();
+            return 0.0;
+        }
+        self.count = self.count - 1;
+        self.waiting[self.count]
+    }
+
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.skip = 0;
+    }
+
+    pub fn number(&mut self, t: &[u8], at: usize) -> usize {
+        let b = u8_at(&t, at) as i32;
+        let next = u8_at(&t, at +% 1) as i32;
+        if b == 28 {
+            self.push(i16_at(&t, at +% 1) as f64);
+            return 3;
+        }
+        if b <= 246 {
+            self.push((b - 139) as f64);
+            return 1;
+        }
+        if b <= 250 {
+            self.push(((b - 247) * 256 + next + 108) as f64);
+            return 2;
+        }
+        if b <= 254 {
+            self.push(((251 - b) * 256 - next - 108) as f64);
+            return 2;
+        }
+        // 16 bits and 16 more behind the point.
+        let whole = i16_at(&t, at +% 1) as f64;
+        self.push(whole + (u32_at(&t, at +% 1) % 65536) as f64 / 65536.0);
+        5
+    }
+
+    pub fn width(&mut self, before: bool) {
+        self.skip = if self.first && before { 1 } else { 0 };
+        self.first = false;
+    }
+
+    pub fn reckon(&mut self, b: u8) {
+        if b == 3 || b == 4 || b == 10 || b == 11 || b == 12 || b == 15 || b == 24 {
+            let y = self.pop();
+            let x = self.pop();
+            self.pair(b, x, y);
+            return;
+        }
+        match b {
+            5 => {
+                let x = self.pop();
+                self.push(truth(x == 0.0));
+            }
+            9 => {
+                let x = self.pop();
+                self.push(f64_abs(x));
+            }
+            14 => {
+                let x = self.pop();
+                self.push(-x);
+            }
+            18 => {
+                let x = self.pop();
+            }
+            20 => {
+                let i_ = self.pop();
+                let i = i_ as% usize;
+                let x = self.pop();
+                if i < 32 {
+                    self.kept[i] = x;
+                } else {
+                    self.fail();
+                }
+            }
+            21 => {
+                let i_ = self.pop();
+                let i = i_ as% usize;
+                let x: f64 = if i < 32 { self.kept[i] } else { 0.0 };
+                self.push(x);
+            }
+            22 => {
+                let b2 = self.pop();
+                let b1 = self.pop();
+                let x2 = self.pop();
+                let x1 = self.pop();
+                self.push(if b1 <= b2 { x1 } else { x2 });
+            }
+            // A number that is random by the specification, and fixed here.
+            23 => self.push(1.0),
+            26 => {
+                let x = self.pop();
+                self.push(fine(f64_sqrt(x)));
+            }
+            27 => {
+                let x = self.pop();
+                self.push(x);
+                self.push(x);
+            }
+            28 => {
+                let y = self.pop();
+                let x = self.pop();
+                self.push(y);
+                self.push(x);
+            }
+            29 => {
+                let i_ = self.pop();
+                let i = i_ as% usize;
+                if i < self.count {
+                    let k = self.count - 1 - i;
+                    let p = if k < MOST_WAITING { self.waiting[k] } else { 0.0 };
+                    self.push(p);
+                } else {
+                    self.fail();
+                }
+            }
+            30 => self.roll(),
+            _ => self.fail(),
+        }
+    }
+
+    fn pair(&mut self, b: u8, x: f64, y: f64) {
+        match b {
+            3 => self.push(truth(x != 0.0 && y != 0.0)),
+            4 => self.push(truth(x != 0.0 || y != 0.0)),
+            10 => self.push(x + y),
+            11 => self.push(x - y),
+            // A division by 0 gives an infinity or NaN, which `push` refuses.
+            12 => self.push(fine(x / y)),
+            15 => self.push(truth(x == y)),
+            _ => self.push(fine(x * y)),
+        }
+    }
+
+    /// Turn the last `n` numbers around by `j` places.
+    fn roll(&mut self) {
+        let j = self.pop();
+        let n_ = self.pop();
+        let n = n_ as% usize;
+        if n == 0 || n > self.count || self.count > MOST_WAITING {
+            self.fail();
+            return;
+        }
+        let from = self.count - n;
+        let old_ = self.waiting;
+        // `j` places forward, counted from 0 to `n - 1`.
+        let turns = f64_floor(j / (n as% f64));
+        let shift = (f64_floor(j) - turns * (n as% f64)) as% usize;
+        for i in 0..n {
+            let to = from +% (i +% shift) % n;
+            let k = from +% i;
+            if to < MOST_WAITING && k < MOST_WAITING {
+                self.waiting[to] = old_[k];
+            }
+        }
+    }
+}
+
+fn truth(b: bool) -> f64 {
+    if b { 1.0 } else { 0.0 }
+}
+
+/// The nearest multiple of 1/65536.
+fn fine(x: f64) -> f64 {
+    f64_floor(x * 65536.0 + 0.5) / 65536.0
+}

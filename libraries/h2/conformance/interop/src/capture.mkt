@@ -1,0 +1,169 @@
+// Frames and header blocks written by curl. This side answers its requests
+// and keeps every byte. Then the library and the reference must read them
+// alike, and find the header fields that curl was given.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::bytes::append;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use lists::add;
+use lists::built;
+
+/// The bytes of the connection preface.
+const PREFACE: usize = 24;
+
+/// Answer a request with status 200 and a few bytes.
+fn answer(k: &Coder, table: &mut tables::Table, stream: u32, out: &mut Writer) uses alloc {
+    let mut unused = draws::random(0);
+    let mut list = writer();
+    add(&mut list, b":status", b"200");
+    add(&mut list, b"content-type", b"text/plain");
+    let fields = built(&mut list);
+    let block = headers::encode(&k, &mut table, &mut unused, false, &fields);
+    frames::write(&mut out, frames::HEADERS, frames::END_HEADERS, stream, &block);
+    frames::write(&mut out, frames::DATA, frames::END_STREAM, stream, b"ok\n");
+}
+
+/// Answer a frame. False for GOAWAY.
+fn reply(k: &Coder, table: &mut tables::Table, f: frames::Frame, payload: &[u8], out: &mut Writer) -> bool uses alloc {
+    if f.kind == frames::SETTINGS && f.flags % 2 == 0 { frames::write(&mut out, frames::SETTINGS, frames::ACK, 0, b""); }
+    else if f.kind == frames::PING && f.flags % 2 == 0 { frames::write(&mut out, frames::PING, frames::ACK, 0, &payload); }
+    else if (f.kind == frames::DATA || f.kind == frames::HEADERS) && f.flags % 2 == 1 {
+        answer(&k, &mut table, f.stream, &mut out);
+    }
+    f.kind != frames::GOAWAY
+}
+
+/// Serve one connection until it ends. Return all that it sent.
+fn serve(k: &Coder, handle: i64) -> Vec<u8> uses net, time, alloc {
+    let mut all: Vec<u8> = vec_new();
+    let mut table = tables::table(4096);
+    let mut at: usize = 0;
+    let deadline = link::after(60000);
+    let mut open = true;
+    while open {
+        let read = link::receive(handle, 10000);
+        let kept = append(&mut all, &read.bytes);
+        let late = link::passed(deadline);
+        open = kept && !read.closed && !late;
+        let mut out = writer();
+        if at == 0 && all.len() >= PREFACE {
+            frames::write(&mut out, frames::SETTINGS, 0, 0, b"");
+            at = PREFACE;
+        }
+        if at > 0 {
+            let mut f = frames::read(&all, at);
+            while f.ok
+                decreases all.len() - at
+            {
+                let more = reply(&k, &mut table, f, &all[f.start..f.end], &mut out);
+                if !more { open = false; }
+                at = f.end;
+                f = frames::read(&all, at);
+            }
+        }
+        let bytes = built(&mut out);
+        let sent = link::send(handle, &bytes);
+        if !sent { open = false; }
+    }
+    return all;
+}
+
+/// The header blocks of the capture, each with its length in two bytes before
+/// it.
+fn blocks(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let mut block = writer();
+    let mut f = frames::read(&data, 0);
+    while f.ok
+        decreases data.len() - f.start
+    {
+        if f.kind == frames::HEADERS || f.kind == frames::CONTINUATION {
+            let part = frames::body(f.kind, f.flags, &data[f.start..f.end]);
+            put(&mut block, &data[f.start + part.start..f.end - part.padding]);
+            if (f.flags & frames::END_HEADERS) != 0 {
+                let whole = built(&mut block);
+                add(&mut out, &whole, b"");
+            }
+        }
+        f = frames::read(&data, f.end);
+    }
+    built(&mut out)
+}
+
+/// Whether a list has a field with this name, and this value unless it is
+/// empty.
+fn has(list: &[u8], name: &[u8], value: &[u8]) -> bool { tables::find(&list, &name, &value, value.len() > 0) > 0 }
+
+/// Each line `name: value` of the file that curl read must be in the list.
+fn given(r: &mut Report, list: &[u8], lines: &[u8]) uses io {
+    let mut start: usize = 0;
+    while start < lines.len()
+        decreases lines.len() - start
+    {
+        let end = std::bytes::find(&lines, b"\n", start);
+        let colon = std::bytes::find(&lines, b": ", start);
+        let found = colon + 2 < end && has(&list, &lines[start..colon], &lines[colon + 2..end]);
+        check(&mut r, report::CURL_VALUES, found, b"a header field of curl is missing");
+        start = end + 1;
+    }
+    check(&mut r, report::CURL_VALUES, has(&list, b":path", b"") && has(&list, b"user-agent", b""),
+        b"no path or user agent");
+}
+
+/// Compare the readings of the capture. `lines` holds the header fields.
+fn compare(r: &mut Report, k: &Coder, all: &[u8], lines: &[u8]) uses io, alloc {
+    let started = std::bytes::starts_with(&all, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    check(&mut r, report::CURL_CAPTURE, started, b"no preface");
+    if !started { return; }
+    let want = frames::describe(&all[PREFACE..all.len()]);
+    let got = library::frames(&mut r, &all[PREFACE..all.len()]);
+    check(&mut r, report::CURL_FRAMES, equal(&want, &got), b"the frames differ");
+    let list = blocks(&all[PREFACE..all.len()]);
+    let mut ours = tables::table(4096);
+    let mut theirs = hpack::new_table(4096);
+    let mut count: usize = 0;
+    let mut start: usize = 0;
+    while start < list.len()
+        decreases list.len() - start
+    {
+        let f = lists::at(&list, start);
+        let read = headers::decode(&k, &mut ours, 1048576, &list[f.name..f.value]);
+        let answer = library::decode(&mut r, &mut theirs, &list[f.name..f.value]);
+        match read {
+            Some(fields) => {
+                let line = library::decoded(tables::size(&ours), &fields, &ours.entries);
+                check(&mut r, report::CURL_BLOCKS, equal(&line, &answer), b"a header block differs");
+                given(&mut r, &fields, &lines);
+            }
+            None => { check(&mut r, report::CURL_BLOCKS, false, b"the reference refuses a header block"); }
+        }
+        count += 1;
+        start = f.end;
+    }
+    check(&mut r, report::CURL_COUNT, count == 4, b"not four header blocks");
+}
+
+/// Listen, write the port to the new file `ready`, and serve one connection.
+pub fn run(r: &mut Report, k: &Coder, ready: &[u8], lines: &[u8]) -> bool uses io, fs, net, time, alloc {
+    let listener = os_listen(b"127.0.0.1", 9, 0, 1);
+    if listener < 0 { return false; }
+    let port = os_local_port(listener);
+    let mut text = writer();
+    std::byte_writer::integer(&mut text, port);
+    put(&mut text, b"\n");
+    let line = built(&mut text);
+    let written = std::fs::write_new(&ready, &line);
+    if port < 0 || written != Ok(()) { return false; }
+    let deadline = link::after(60000);
+    let handle = os_accept(listener, deadline);
+    if handle < 0 { return false; }
+    let all = serve(&k, handle);
+    let closed = os_net_close(handle);
+    let ended = os_net_close(listener);
+    compare(&mut r, &k, &all, &lines);
+    true
+}

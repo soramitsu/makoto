@@ -1,0 +1,146 @@
+// J has six hubs and a five-cycle. Vertex 11 is the prescribed high
+// vertex missed by a low vertex. Vertex 12 is the other high vertex.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn count(n:usize)->usize {
+    let mut rest=n;
+    let mut c=0usize;
+    while rest>0 {c+=1;rest=rest&(rest-1);}
+    c
+}
+fn available(n:usize,classes:&[usize])->usize {
+    let mut out=0usize;
+    for i in 0usize..9 {if (n&classes[i])==0 {out=out|bit(i);}}
+    out
+}
+fn colorings(p:usize,q:usize,joined:bool,items:&mut [usize],length:&mut [usize],common:&mut [usize])->bool {
+    let mut a=[0usize;9];
+    for i in 0usize..6 {a[i]=bit(i);}
+    for i in 0usize..5 {
+        a[6]=bit(6+i);
+        a[7]=bit(6+(i+1)%5)|bit(6+(i+3)%5);
+        a[8]=bit(6+(i+2)%5)|bit(6+(i+4)%5);
+        let x=available(p,&a);
+        let y=available(q,&a);
+        if x==0 || y==0 || (joined && x==y && count(x)==1){return false;}
+        for j in 0usize..9 {
+            if (x&bit(j))==0 {continue;}
+            for k in 0usize..9 {
+                if (y&bit(k))==0 || (joined && k==j) {continue;}
+                for h in 0usize..9 {
+                    let mut v=a[h];
+                    if h==j {v=v|bit(11);}
+                    if h==k {v=v|bit(12);}
+                    for r in 0usize..13 {
+                        if (v&bit(r))!=0 {
+                            common[r]=common[r]|v;
+                            assert length[r]<80;
+                            items[80*r+length[r]]=v;
+                            length[r]+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+// A low vertex must have a neighbor in every color class containing
+// a specified vertex. Branch on one uncovered class. Omit vertex 11.
+fn cover(items:&[usize],length:&[usize],f:usize,seen:usize,room:usize)->bool {
+    for r in 0usize..13 {
+        if (f&bit(r))==0 {continue;}
+        for i in 0usize..length[r] {
+            let m=items[80*r+i];
+            if (seen&m)!=0 {continue;}
+            if room==0 {return false;}
+            let mut allowed=m&6143;
+            while allowed!=0 {
+                let next=allowed&(allowed-1);
+                if cover(&items,&length,f,seen|(allowed^next),room-1){return true;}
+                allowed=next;
+            }
+            return false;
+        }
+    }
+    true
+}
+// Permute the six hubs so their four membership types are ordered.
+fn ordered(p:usize,q:usize)->bool {
+    let mut prev=0usize;
+    for i in 0usize..6 {
+        let mut kind=0usize;
+        if (p&bit(i))!=0 {kind+=1;}
+        if (q&bit(i))!=0 {kind+=2;}
+        if kind<prev{return false;}
+        prev=kind;
+    }
+    true
+}
+fn maximum_clique(n:usize)->usize {
+    let h=count(n&63);
+    if n== (n&63) {return h;}
+    for i in 0usize..5 {
+        if (n&bit(6+i))!=0 && (n&bit(6+(i+1)%5))!=0 {return h+2;}
+    }
+    h+1
+}
+fn check(p:usize,q:usize,b:usize,room:usize,c:&mut [usize]){
+    let mut items=[0usize;1040];
+    let mut length=[0usize;13];
+    let mut common=[0usize;13];
+    c[0]+=1;
+    let forbidden=maximum_clique(p)>=8 || maximum_clique(q)>=8 || (b==1 && maximum_clique(p&q)>=7);
+    let ok=colorings(p,q,b==1,&mut items,&mut length,&mut common);
+    assert forbidden || ok;
+    if !ok {return;}
+    if !forbidden {c[1]+=1;}
+    for i in 0usize..13 {
+        if (common[11]&bit(i))!=0 {continue;}
+        for j in i+1..13 {
+            if ((common[11]|common[i])&bit(j))!=0 {continue;}
+            let f=bit(11)|bit(i)|bit(j);
+            if !forbidden {c[2]+=1;}
+            if cover(&items,&length,f,0,room){
+                c[3]+=1;
+                if !forbidden {c[4]+=1;}
+            }
+        }
+    }
+}
+fn main()->u8 uses io {
+    let mut c=[0usize;5];
+    for p in 1usize..2048 {
+        let x=count(p);
+        if x<7 || x>9 {continue;}
+        for q in 1usize..2048 {
+            let y=count(q);
+            if y<7 || x+y>16 || !ordered(p,q){continue;}
+            for b in 0usize..2 {
+                if x+y+b<=16 {check(p,q,b,19usize-x-y-b,&mut c);}
+            }
+        }
+    }
+    for i in 0usize..5 {if i>0 {print_str(" ");}print_uint(c[i] as u64);}
+    println();
+    assert c[1]>0 && c[2]>0 && c[3]>0 && c[4]==0;
+    0
+}
+#[test]
+fn controls(){
+    assert maximum_clique(255)==8 && maximum_clique(383)==7;
+    assert maximum_clique(63)==6 && maximum_clique(1151)==8;
+    assert ordered(32,0) && !ordered(1,0);
+    let mut items=[0usize;1040];
+    let mut length=[0usize;13];
+    let mut common=[0usize;13];
+    // Six hubs and one cycle neighbor leave two colors in each row.
+    assert colorings(127,127,true,&mut items,&mut length,&mut common);
+    assert length[0]==10 && (common[11]&bit(12))==0;
+    assert cover(&items,&length,7,0,3);
+    assert !cover(&items,&length,7,0,2);
+    assert cover(&items,&length,bit(11),0,4);
+    assert !cover(&items,&length,bit(11),0,3);
+    let mut a=[0usize;13];
+    let mut c=[0usize;13];
+    assert !colorings(511,511,false,&mut items,&mut a,&mut c);
+}

@@ -1,0 +1,84 @@
+; At the end of an application prefix, a successful outer parse
+; must still have a run of the argument loop. The accumulator is
+; exactly the prefix tree, and the remaining arguments are unknown.
+(def IjRest (-> ByteStream BiI PsTree BiI PaCtx BiI KT BiI KT Prop)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx j BiI x KT e BiI y KT
+    (Pi p Prop (-> (Pi c BiI (-> (PsArgs s z R d L c j x e y) p)) p))))
+(def IjLoop ImForm
+  (fn A PaLeaf L PaCtx x KT s ByteStream z BiI i BiI j BiI
+    (let R (PsSyntax s z PkKey A)
+      (Pi d BiI f BiI w BiI h KT e BiI y KT
+        (-> (PsHead s z PkKey i f) (R (BiS d) L BiZ f w h) (PsArgs s z R d L BiZ w h e y)
+            (IjRest s z R d L j x e y))))))
+(def IjFirst (-> ByteStream BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI
+    (Pi p Prop (-> (Pi u BiI (-> (ImHead s z i u) p)) p))))
+(def IjChain ImForm
+  (fn A PaLeaf L PaCtx x KT s ByteStream z BiI i BiI j BiI
+    (And (IjFirst s z i) (IjLoop A L x s z i j))))
+(thm IjHead
+  (Pi s ByteStream z BiI i BiI f BiI
+    (-> (ImLead s i) (PsHead s z PkKey i f) (BiEq i f)))
+  (fn s ByteStream z BiI i BiI f BiI lead (ImLead s i) head (PsHead s z PkKey i f)
+    (let word (Pi p Prop (-> (Pi j BiI n MdName
+      (-> (BiNe (s i) BlOpen) (BlWord s z i f j) (BnSlice s f j n) (PkOther n) p)) p))
+      (head (BiEq i f)
+        (right (BiEq (s i) BlOpen) (BiEq i f))
+        (fn bare word
+          (bare (BiEq i f)
+            (fn j BiI n MdName letter (BiNe (s i) BlOpen) scan (BlWord s z i f j)
+                slice (BnSlice s f j n) other (PkOther n)
+              (IzStill s z i f (left (BlVisible (s i)) (BiNe (s i) BlClose) lead)
+                (left (BlSkip s z i f) (And (BlBody s z f j) (BiNe j f)) scan)))))))))
+(thm IjStart
+  (-> BiInj BiSep (Pi A PaLeaf L PaCtx x KT (IrMap (ImTerm A L x) (IjChain A L x))))
+  (fn inj BiInj sep BiSep A PaLeaf L PaCtx x KT s ByteStream z BiI i BiI j BiI
+      ni (BiNat i) nz (BiNat z) lt (BiLt i j) le (BiLe j z) term (ImTerm A L x s z i j)
+    (let R (PsSyntax s z PkKey A)
+      (term (IjChain A L x s z i j)
+        (fn begin (ImHead s z i j) predict (ImRead A L BiZ x s z i j)
+          (let lead (ImFirst inj sep s z i j begin)
+          (let at (ItAt s z i (left (BlVisible (s i)) (BiNe (s i) BlClose) lead))
+            (pair (IjFirst s z i) (IjLoop A L x s z i j)
+              (fn p Prop first (Pi u BiI (-> (ImHead s z i u) p)) (first j begin))
+              (fn d BiI f BiI w BiI h KT e BiI y KT
+                  head (PsHead s z PkKey i f) child (R (BiS d) L BiZ f w h)
+                  args (PsArgs s z R d L BiZ w h e y)
+                  p Prop give (Pi c BiI (-> (PsArgs s z R d L c j x e y) p))
+                (let exact (IjHead s z i f lead head)
+                (let rest (fn v BiI t KT (PsArgs s z R d L BiZ v t e y))
+                  (predict (BiS d) f w h (exact (fn u BiI (ItFocus s z u i)) at) child p
+                    (fn end (BiEq j w) value (McSame x h)
+                      (give BiZ (McReverse x h value (rest j)
+                        (BiSym j w end (fn v BiI (rest v h)) args))))))))))))))))
+
+; Each extra term consumes one space and one complete argument.
+; Neither the accumulator nor the argument is required to be atomic.
+(thm IjApply
+  (-> BiInj BiSep (Pi A PaLeaf L PaCtx x KT y KT
+    (IrMap (IrPair (IjChain A L x) (ImTerm A L y)) (IjChain A L (KApp x y)))))
+  (fn inj BiInj sep BiSep A PaLeaf L PaCtx x KT y KT s ByteStream z BiI i BiI j BiI
+      ni (BiNat i) nz (BiNat z) lt (BiLt i j) le (BiLe j z)
+      terms (IrPair (IjChain A L x) (ImTerm A L y) s z i j)
+    (let R (PsSyntax s z PkKey A)
+    (let result (IjChain A L (KApp x y) s z i j)
+      (terms result
+        (fn k BiI first (BiLt i k) space (BiEq (s k) BlSpace) last (BiLt (BiS k) j)
+            prefix (IjChain A L x s z i k) arg (ImTerm A L y s z (BiS k) j)
+          (let nk (BiTrans BiZ i k ni (BlBefore i k first))
+          (let kz (BiTrans (BiS k) j z (BlBefore (BiS k) j last) le)
+          (let begin (left (ImHead s z (BiS k) j) (ImRead A L BiZ y s z (BiS k) j) arg)
+          (let see (left (BlVisible (s (BiS k))) (BiNe (s (BiS k)) BlClose)
+            (ImFirst inj sep s z (BiS k) j begin))
+          (let focus (ItGap inj sep s z k nk kz space see)
+            (prefix result
+              (fn headSpan (IjFirst s z i) loop (IjLoop A L x s z i k)
+                (pair (IjFirst s z i) (IjLoop A L (KApp x y) s z i j) headSpan
+                  (fn d BiI f BiI w BiI h KT e BiI b KT head (PsHead s z PkKey i f)
+                      child (R (BiS d) L BiZ f w h) args (PsArgs s z R d L BiZ w h e b)
+                      p Prop give (Pi n BiI (-> (PsArgs s z R d L n j (KApp x y) e b) p))
+                    (loop d f w h e b head child args p
+                      (fn c BiI rest (PsArgs s z R d L c k x e b)
+                        (give (BiS c)
+                          (IjStep inj sep s z A d L c k (BiS k) j x y e b
+                            focus arg rest)))))))))))))))))))

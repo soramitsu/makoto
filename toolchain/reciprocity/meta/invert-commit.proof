@@ -1,0 +1,58 @@
+; The input is a bounded array and a consistent row layout. A
+; successful assignment has to supply the representation of its
+; actual output array in the post-state. These conditions contain
+; no inference, typing, logical lookup or preservation judgment.
+(def FgFrame (-> RwMemory MsState RwAddr JwIndex JfAddr BiI BiI RwAddr RwAddr Prop)
+  (fn m RwMemory S MsState word RwAddr idx JwIndex at JfAddr N BiI room BiI F RwAddr buf RwAddr
+    (Pi p Prop (-> (-> (JfStride at IaEight) (BiNat N) (JwRange word idx (at N BiZ))
+      (FvView m S word at N F) (NwVView buf (at N BiZ) F)
+      (BiNat room) (BiLe (at N BiZ) (FsSix room)) p) p))))
+(def FgImage (-> MsDecode RwMemory RwKey RwFlag RwAddr JfAddr BiI RwAddr MsState Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr at JfAddr N BiI out RwAddr U MsState
+    (Pi p Prop (-> (Pi G RwAddr (-> (FvView m U word at N G) (NwVView out (at N BiZ) G)
+      (McDecode d U) (RwView m (RwCompact key) U) (RwMemos m Rw5 Rw6 flag U) p)) p))))
+(def FgStored (-> KH MsDecode KsTable RwMemory RwKey RwFlag MsState MsState MsWord MsWord MsWord Prop)
+  (fn h KH d MsDecode T KsTable m RwMemory key RwKey flag RwFlag S MsState U MsState
+      t MsWord v MsWord reload MsWord
+    (And (IaLoad d m key flag S U) (And (IcClaim h d T S U t v)
+      (And (Not (McWordEq reload McZero)) (And (McWordEq reload v)
+        (IcClaim h d T U U t reload)))))))
+(thm FgStore
+  (Pi h KH d MsDecode T KsTable m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex
+      at JfAddr N BiI room BiI F RwAddr buf RwAddr out RwAddr S MsState U MsState t MsWord v MsWord
+    (-> (FsAccess h d m key flag word idx S t v)
+        (FgFrame m S word idx at N room F buf) (FgImage d m key flag word at N out U)
+        (MrReach (MbSmall (KsType h)) T) (RwMemos m Rw5 Rw6 flag S)
+        (Not (McWordEq v McZero)) (FgAssign word buf out (at N BiZ) (FsSix (idx t)) v)
+        (FgStored h d T m key flag S U t v (out (FsSix (idx t))))))
+  (fn h KH d MsDecode T KsTable m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex
+      at JfAddr N BiI room BiI F RwAddr buf RwAddr out RwAddr S MsState U MsState t MsWord v MsWord
+      access (FsAccess h d m key flag word idx S t v)
+      input (FgFrame m S word idx at N room F buf) output (FgImage d m key flag word at N out U)
+      seq (MrReach (MbSmall (KsType h)) T) before (RwMemos m Rw5 Rw6 flag S)
+      nz (Not (McWordEq v McZero)) assignment (FgAssign word buf out (at N BiZ) (FsSix (idx t)) v)
+    (let a (idx t) (let pos (FsSix a) (let len (at N BiZ)
+    (let safe (FsSafe word idx a len room)
+    (let goal (FgStored h d T m key flag S U t v (out pos))
+    (let run (Pi W MsState B KsTable G RwAddr z RwAddr
+          (-> (FvView m W word at N G) (NwVView z len G)
+              (McWordEq (z pos) v) (NwVDifferent buf len pos z)
+              (MrReach (MbSmall (KsType h)) B) (McDecode d W) (RwView m (RwCompact key) W)
+              (RwMemos m Rw5 Rw6 flag S) (RwMemos m Rw5 Rw6 flag W)
+              (Not (McWordEq v McZero)) (FgStored h d B m key flag S W t v (z pos))))
+      (input goal
+        (fn stride (JfStride at IaEight) size (BiNat N) range (JwRange word idx len)
+            pre (FvView m S word at N F) src (NwVView buf len F)
+            nat (BiNat room) bound (BiLe len (FsSix room))
+          (output goal
+            (fn G RwAddr post (FvView m U word at N G) dst (NwVView out len G)
+                dec (McDecode d U) view (RwView m (RwCompact key) U) after (RwMemos m Rw5 Rw6 flag U)
+              (access at N room F buf stride size range pre src nat bound goal
+                (fn good safe apply run
+                  (let fits (BiLt pos len) (let codec (JwFits word idx pos)
+                  (let hit (left fits codec
+                        (right (BiLe a room) (And fits codec)
+                          (right (BiLe Pk6 (FsSix room)) (And (BiLe a room) (And fits codec)) good)))
+                    (FgAssigned word idx buf out len pos v range hit assignment goal
+                      (fn wrote (McWordEq (out pos) v) keep (NwVDifferent buf len pos out)
+                        (apply U T G out post dst wrote keep seq dec view before after nz))))))))))))))))))))

@@ -12,11 +12,11 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from strict_scalar import (FLAGS, ROOT, SANITIZE, SEED, SELFHOST, bind, bind_clocks,
+from strict_scalar import (FLAGS, ROOT, SANITIZE, SEED, TOOLCHAIN, bind, bind_clocks,
                            bind_observe, run)
 
 KERNELS = ROOT / "crates/makoto-cgen/src"
-CATALOG = SELFHOST / "norito-pinned"
+CATALOG = TOOLCHAIN / "norito-pinned"
 # All 64 tag, body and checksum spellings, independently reproduced with
 # CRC-16/IBM-3740 over the UTF-8 prefix including the colon.
 VECTORS = "1bfcb7e36f34456e6c7e5b19ab74eaa6015e14ae4d6e7dfb0b57f545f041ab4a"
@@ -61,7 +61,7 @@ def build_source(tmp, seed, source_check):
     if source_check:
         group_recursion(local)
     source = subprocess.check_output([
-        "sh", SELFHOST / "maintainer/reference-input.sh", local / "literal_workload.mkt", tmp / "src",
+        "sh", TOOLCHAIN / "maintainer/reference-input.sh", local / "literal_workload.mkt", tmp / "src",
         "bytes", "decimal", "utf8", "--", "hooks", "timing", "literal_kernel",
         "reference_literals", "literal", "payload", "simdutf8", "client",
     ])

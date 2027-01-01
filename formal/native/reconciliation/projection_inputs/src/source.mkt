@@ -1,23 +1,18 @@
-// Preserve the slow checked Rust reference beside the matched, optimized
-// variant. The measured snapshot contains only capture_rows' five inputs.
+// Identify the sources behind the archived projection reports. The four
+// drivers and the kernel come from the measured snapshot. The slow checked
+// reference is extracted from the measured self-check, so its identity
+// stays separate from the optimized control. The optimized control, the
+// bounded caller and its entry points are retired sources. Their digests
+// were pinned when the archived programs were built.
 use std::bytes::equal;
 use std::bytes::copy;
-use std::bytes::find;
-use std::bytes::concat;
 use std::json_members::add;
 use std::json_members::object;
-use std::source_text::replace_unique;
-use std::source_text::replace_first;
 use std::source_text::replace_all;
-use std::source_text::replace_span;
 use std::sha256::hex;
 
-fn path(root:&[u8], name:&[u8]) -> Option<Vec<u8>> uses alloc {
-    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
-}
-
 fn read(root:&[u8], name:&[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
-    let from = path(&root,&name)?;
+    let from = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
     match std::file_snapshot::read(&from,16777216) {
         Ok(data) => Some(data),
         Err(_) => {
@@ -27,125 +22,43 @@ fn read(root:&[u8], name:&[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
     }
 }
 
-fn write(root:&[u8], name:&[u8], data:&[u8]) -> Option<()> uses alloc,io,fs {
-    let dest = path(&root,&name)?;
-    match std::fs::write_new(&dest,&data) { Ok(_) => Some(()), Err(_) => None, }
-}
-
-fn check(data:&[u8], pin:&[u8], name:&[u8]) -> Option<()> uses alloc,io {
+fn checked(data:&[u8]) -> Option<Vec<u8>> uses alloc,io {
     let digest = hex(&data);
-    if !equal(&digest,&pin) {
-        eprint_bytes(b"changed projection source "); eprint_bytes(&name); eprint_bytes(b"\n");
+    if !equal(&digest,b"d680abf27302fcf9a551956eec471f1c59278869020dc8859eb4e7e37371c4df") {
+        eprint_bytes(b"changed projection source selfcheck.rs\n");
         return None;
     }
-    Some(())
-}
-
-fn checked(data:&[u8]) -> Option<Vec<u8>> uses alloc {
     let section = std::source_text::section(&data,b"fn ref_code(",b"/// Totals of a prefix")?;
     let renamed = replace_all(&section,b"ref_record(",b"checked_record(")?;
     replace_all(&renamed,b"ref_code(",b"checked_code(")
 }
 
-pub fn reference(stage:&[u8], original:&[u8], bench:&[u8]) -> Option<Vec<u8>> {
-    if stage.len() == 0 || original.len() == 0 { return None; }
-    check(&original,b"d680abf27302fcf9a551956eec471f1c59278869020dc8859eb4e7e37371c4df",b"selfcheck.rs")?;
-    if equal(&stage,b"checked") { return checked(&original); }
-    let snippet = read(&bench,b"matched.rs")?;
-    let start = find(&original,b"fn ref_code(",0);
-    if start >= original.len() { return None; }
-    let end = find(&original,b"\n}\n",start);
-    if end > original.len() || original.len()-end < 3 { return None; }
-    let matched = replace_span(&original,start,end+3,&snippet)?;
-    check(&matched,b"a02855e57c0af25911333bdd61528c65216078d3827370ae3d94ccd47b6c5884",b"matched.rs")?;
-    if equal(&stage,b"matched") { return Some(matched); }
-    let room = read(&bench,b"room.rs")?;
-    let before = find(&matched,b"fn ref_record(",0);
-    if before >= matched.len() { return None; }
-    let at = find(&matched,b"    for i in 0..len {",before);
-    if at >= matched.len() { return None; }
-    let headroom = replace_span(&matched,at,at,&room)?;
-    check(&headroom,b"5421143c3b294257aa81896823704d0ea69f53a44693932f9029c43ae1de5ae8",b"room.rs")?;
-    if equal(&stage,b"headroom") { return Some(headroom); }
-    let wrapper = read(&bench,b"local_ref.rs.in")?;
-    let entry = concat(&wrapper,b"fn accumulate(")?;
-    let local = replace_unique(&headroom,b"fn ref_record(",&entry)?;
-    check(&local,b"681b3a87034dca3726ec756bb4078c6d2aa73d23a4e02562169d760c1f9d1a86",b"local_ref.rs.in")?;
-    if equal(&stage,b"local") { return Some(local); }
-    let difference = replace_first(&local,b"u128::from(c) + u128::from(w) != u128::from(s)",
-                                    b"c > s || s - c != w")?;
-    check(&difference,b"daf7111b9264c2aa776d48c627c2cc09eda4fd20ab6c43125f7659c212b8accb",b"maintenance difference")?;
-    if equal(&stage,b"difference") { return Some(difference); }
-    if !equal(&stage,b"delta") { return None; }
-    let replacement = read(&bench,b"delta.rs.in")?;
-    let delta = replace_unique(&difference,&room,&replacement)?;
-    check(&delta,b"ad6a94453f33f7cfb43b249a6881f3089f96d6b8b6fd8b588673344083c49311",b"delta.rs.in")?;
-    Some(delta)
-}
-
-fn pinned(root:&[u8], name:&[u8], pin:&[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
-    let data = read(&root,&name)?;
-    check(&data,&pin,&name)?;
-    Some(data)
-}
-
-fn program(stage:&[u8], bench:&[u8], audit:&[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
-    let driver = pinned(&bench,b"projection_run.rs",b"e02198e697f51dce3f18809687f54bd0171724b72156169ba0fd36c77e8fabb7")?;
-    if equal(&stage,b"boundary") { return Some(driver); }
-    if equal(&stage,b"allocation") {
-        return pinned(&audit,b"boundary_alloc.rs",b"6bd477140d015e7f823be9e805a7458cf98d370001720fe29b465a7df7785966");
-    }
-    if equal(&stage,b"bridge") {
-        return pinned(&audit,b"bridge_probe.rs",b"d51f0efcedf8f2c6000bee1e0c4bc0235fee1a9ca755e86aab5d19a0db70f6fd");
-    }
-    if equal(&stage,b"lifetime") {
-        return pinned(&audit,b"lifetime_probe.rs",b"326e0253bc7c9b54c27acbb69f10d981a5278c0889c5ac3cfe7a9cf190739c65");
-    }
+fn program(stage:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&stage,b"boundary") { return copy(b"e02198e697f51dce3f18809687f54bd0171724b72156169ba0fd36c77e8fabb7"); }
+    if equal(&stage,b"allocation") { return copy(b"6bd477140d015e7f823be9e805a7458cf98d370001720fe29b465a7df7785966"); }
+    if equal(&stage,b"bridge") { return copy(b"d51f0efcedf8f2c6000bee1e0c4bc0235fee1a9ca755e86aab5d19a0db70f6fd"); }
+    if equal(&stage,b"lifetime") { return copy(b"326e0253bc7c9b54c27acbb69f10d981a5278c0889c5ac3cfe7a9cf190739c65"); }
     None
 }
 
-fn publish(out:&mut Vec<u8>, root:&[u8], name:&[u8], data:&[u8]) -> Option<()> uses alloc,io,fs {
-    write(&root,&name,&data)?;
-    let digest = hex(&data);
-    add(&mut out,&name,&digest,true)
-}
-
-pub fn prepare(stage:&[u8], input:&[u8], bench:&[u8], audit:&[u8], dest:&[u8]) -> Option<Vec<u8>> {
-    if stage.len() == 0 || input.len() == 0 || dest.len() == 0 { return None; }
+// List the eight source digests in the order of the archived report.
+pub fn identities(stage:&[u8], input:&[u8]) -> Option<Vec<u8>> {
+    if stage.len() == 0 || input.len() == 0 { return None; }
+    let entry = program(&stage)?;
     let original = read(&input,b"selfcheck.rs")?;
-    let optimized = reference(b"delta",&original,&bench)?;
-    let baseline = checked(&original)?;
-    let projection = pinned(&bench,b"projection.rs",b"1a08152f18b79eb9deb1898c81c20925ee2e7af04a3e0113f1d60a40ee2be06b")?;
-    let main = program(&stage,&bench,&audit)?;
+    let reference = checked(&original)?;
     let names = b"[\"main.rs\",\"oracles.rs\",\"timing.rs\",\"kernel.c\"]";
     let mut out:Vec<u8> = vec_new();
     for i in 0usize..4usize {
         let name = std::json_value::string(&names,std::json::item(&names,0,i))?;
         let body = read(&input,&name)?;
-        publish(&mut out,&dest,&name,&body)?;
+        let digest = hex(&body);
+        add(&mut out,&name,&digest,true)?;
     }
-    publish(&mut out,&dest,b"selfcheck.rs",&optimized)?;
-    publish(&mut out,&dest,b"checked.rs",&baseline)?;
-    publish(&mut out,&dest,b"projection.rs",&projection)?;
-    publish(&mut out,&dest,b"projection_run.rs",&main)?;
+    add(&mut out,b"selfcheck.rs",b"ad6a94453f33f7cfb43b249a6881f3089f96d6b8b6fd8b588673344083c49311",true)?;
+    let slow = hex(&reference);
+    add(&mut out,b"checked.rs",&slow,true)?;
+    add(&mut out,b"projection.rs",b"1a08152f18b79eb9deb1898c81c20925ee2e7af04a3e0113f1d60a40ee2be06b",true)?;
+    add(&mut out,b"projection_run.rs",&entry,true)?;
     object(&out)
-}
-
-// Force exactly one of the eight reservations to see usize::MAX on
-// each pass. A ninth pass checks the unchanged success path.
-pub fn reserve(dest:&[u8], local:&[u8]) -> Option<Vec<u8>> {
-    if dest.len() == 0 || local.len() == 0 { return None; }
-    let mut src = pinned(&dest,b"projection.rs",b"1a08152f18b79eb9deb1898c81c20925ee2e7af04a3e0113f1d60a40ee2be06b")?;
-    let probe = pinned(&local,b"failure.rs",b"9cdea1ba61a4bcd316ede02528ce257311217ae7ad36ac361341736f9036368f")?;
-    let marker = b".try_reserve_exact(n)?";
-    for i in 0u64..8u64 {
-        let index = std::decimal::digits(i)?;
-        let expr = std::template::render_one(b".try_reserve_exact(if super::FAIL.load(std::sync::atomic::Ordering::SeqCst) == @0@ {usize::MAX} else {n})?",&index)?;
-        src = replace_first(&src,&marker,&expr)?;
-    }
-    if find(&src,&marker,0) < src.len() { return None; }
-    check(&src,b"520fa3184e812ed0f10e451df68552a390b29d84b543e0c5325605c776d7c73f",b"reserve.rs")?;
-    write(&dest,b"reserve.rs",&src)?;
-    write(&dest,b"failure.rs",&probe)?;
-    copy(b"8")
 }

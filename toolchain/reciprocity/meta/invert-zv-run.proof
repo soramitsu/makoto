@@ -1,0 +1,117 @@
+; Expose all three components of the starting descriptor before executing.
+(def ZvCall (-> (-> BiI Prop) RwAddr JwIndex PdUnary BiI (-> BiI PdUnary) PdUnary
+                CxMux BiI BiI BiI BiI BiI MsWord MsWord MsWord PdUnary BiI BiI CxCmd)
+  (fn live (-> BiI Prop) word RwAddr idx JwIndex ptr PdUnary L BiI places (-> BiI PdUnary) sizes PdUnary
+        pick CxMux max BiI limit BiI alpha BiI beta BiI cutoff BiI
+      k MsWord x MsWord y MsWord D PdUnary a BiI cap BiI
+    (let grow (fn q BiI (ZvInsert live word idx ptr L places sizes pick max limit k x y q a D cap))
+    (let miss (fn q BiI (CxIf (BiLt a cutoff) (grow q) CxNone))
+    (let next (fn q BiI (CxGet ptr L q (ZgLoop D a max idx k x y (miss q))))
+      (ZcProgram max alpha beta L idx k x y next))))))
+
+; Replay from the logical descriptor. Preserve the physical result on both branches.
+(thm ZvRun
+  (-> BiInj BiSep DzSplit
+    (Pi live (-> BiI Prop) word RwAddr idx JwIndex ptr PdUnary L BiI scan JzAddr
+        at JfAddr counts PdUnary places (-> BiI PdUnary) sizes PdUnary
+        pick CxMux max BiI limit BiI alpha BiI beta BiI cutoff BiI
+      k MsWord x MsWord y MsWord
+      F RwAddr G RwAddr fuel BiI ok CxEnd
+      (let last (fn X RwAddr (scan X L))
+      (let rows (fn X RwAddr (counts (last X)))
+      (let addr (fn X RwAddr (places (last X)))
+      (let len (fn X RwAddr (at (rows X) BiZ))
+      (let capacity (fn X RwAddr (sizes (last X)))
+      (let a (len G)
+      (-> (BiNat L)
+          (Pi v MsWord (BiNat (idx v)))
+          (ZoScan idx ptr scan)
+          (CxPick pick)
+          (FbBase ptr)
+          (JfStride at IaEight)
+          (ZpCount at counts)
+          (JwRange word idx (BiS max))
+          (BiLe limit max)
+          (ZpState at counts sizes limit (scan G L))
+          (BiNat max)
+          (Pi v MsWord (BiLe (idx v) max))
+          (Pi v MsWord (McWordEq (word (idx v)) v))
+          (ZuView live (addr G) a F G)
+          (Pi j BiI (-> (BiLt j L) (live (ptr j))))
+          (CxOk (ZvCall live word idx ptr L places sizes pick max limit alpha beta cutoff k x y (addr G) a (capacity G)) F fuel ok)
+          (Pi R Prop (-> (Pi H RwAddr U RwAddr b BiI v MsWord
+            (-> (ZpState at counts sizes limit (scan U L))
+                (ZuView live (addr U) (len U) H U) (ok H b v)
+                (ZtNode word idx ptr L scan at counts places sizes pick max limit alpha beta cutoff k x y G fuel U b v) R)) R)))))))))))
+  (fn inj BiInj sep BiSep split DzSplit live (-> BiI Prop) word RwAddr idx JwIndex ptr PdUnary L BiI scan JzAddr
+        at JfAddr counts PdUnary places (-> BiI PdUnary) sizes PdUnary
+        pick CxMux max BiI limit BiI alpha BiI beta BiI cutoff BiI
+      k MsWord x MsWord y MsWord
+      F RwAddr G RwAddr fuel BiI ok CxEnd
+      (let last (fn X RwAddr (scan X L))
+      (let rows (fn X RwAddr (counts (last X)))
+      (let addr (fn X RwAddr (places (last X)))
+      (let len (fn X RwAddr (at (rows X) BiZ))
+      (let capacity (fn X RwAddr (sizes (last X)))
+      (let a (len G)
+    (fn count (BiNat L)
+        natural (Pi v MsWord (BiNat (idx v)))
+        law (ZoScan idx ptr scan)
+        mux (CxPick pick)
+        slice (FbBase ptr)
+        stride (JfStride at IaEight)
+        schedule (ZpCount at counts)
+        range (JwRange word idx (BiS max))
+        ceiling (BiLe limit max)
+        state (ZpState at counts sizes limit (scan G L))
+        big (BiNat max)
+        bound (Pi v MsWord (BiLe (idx v) max))
+        back (Pi v MsWord (McWordEq (word (idx v)) v))
+        before (ZuView live (addr G) a F G)
+        heads (Pi j BiI (-> (BiLt j L) (live (ptr j))))
+        run (CxOk (ZvCall live word idx ptr L places sizes pick max limit alpha beta cutoff k x y (addr G) a (capacity G)) F fuel ok)
+      (fn R Prop give (Pi H RwAddr U RwAddr b BiI v MsWord
+            (-> (ZpState at counts sizes limit (scan U L))
+                (ZuView live (addr U) (len U) H U) (ok H b v)
+                (ZtNode word idx ptr L scan at counts places sizes pick max limit alpha beta cutoff k x y G fuel U b v) R))
+        (let D (addr G)
+        (let test (BiLt a cutoff)
+        (let grow (fn q BiI (ZvInsert live word idx ptr L places sizes pick max limit k x y q a (addr G) (capacity G)))
+        (let copy (fn q BiI (ZtInsert word idx ptr L places sizes pick max limit k x y q a (addr G) (capacity G)))
+        (let miss (fn q BiI (CxIf test (grow q) CxNone))
+        (let alt (fn q BiI (CxIf test (copy q) CxNone))
+        (let next (fn q BiI (CxGet ptr L q (ZgLoop D a max idx k x y (miss q))))
+          (before R
+            (fn cells (EzCopy (FbAt D F) a (FbAt D G)) frame (ZuOn live F G)
+              (ZsPrefix max alpha beta L idx k x y next F fuel ok run R
+                (fn q BiI b BiI
+                    head (CxOk (ZcProgram max alpha beta L idx k x y (ZhAt q b)) F fuel ok)
+                    search (CxOk (next q) F b ok)
+                  (let p (G (ptr q))
+                  (let hit (ZiHitPath D a max idx k x y G p)
+                  (let empty (ZiMissPath D a max idx k x y G p)
+                  (let finish (fn end CxEnd
+                        (ZvReturn inj sep max alpha beta L idx k x y F G fuel ok end D a ptr alt q b head))
+                    (ZvPath inj sep F G b ok D a max idx k x y (miss q) ptr L q cells
+                      (fn j BiI below (BiLt j L) (frame (ptr j) (heads j below))) search R
+                      (fn v MsWord found (hit v) done (ok F b v)
+                        (let end (CxExit G b v)
+                          (give F G b v state before done
+                            (finish end
+                              (fn P Prop yes (Pi w MsWord (-> (hit w) (end G b w) P))
+                                  no (-> empty (CxOk (alt q) G b end) P)
+                                (yes v found (fn T CxEnd here (T G b v) here)))))))
+                      (fn exhausted empty tail (CxOk (miss q) F b ok)
+                        (CxProceed test (grow q) F b ok tail R
+                          (fn low test body (CxOk (grow q) F b ok)
+                            (ZvMiss inj sep split live word idx ptr L scan at counts places sizes pick max limit
+                              k x y q F G b ok count natural law mux slice stride schedule range ceiling state big bound back before heads body R
+                              (fn H RwAddr U RwAddr after (ZpState at counts sizes limit (scan U L))
+                                  view (ZuView live (addr U) (len U) H U) done (ok H b (word a))
+                                  checked (CxOk (copy q) G b (CxExit U b (word a)))
+                                (let end (CxExit U b (word a))
+                                  (give H U b (word a) after view done
+                                    (finish end
+                                      (fn P Prop yes (Pi w MsWord (-> (hit w) (end G b w) P))
+                                          no (-> empty (CxOk (alt q) G b end) P)
+                                        (no exhausted (CxOkYes test (copy q) CxNone G b end low checked)))))))))))))))))))))))))))))))))))))

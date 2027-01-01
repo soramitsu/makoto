@@ -1,0 +1,454 @@
+// The value of closed subterms over the integers, without a limit of 128
+// bits. Only a term with values for its operands changes, and its new form
+// has the same value in the logic. So every assignment gives the goal the same
+// truth as before.
+//
+// A division by zero is never evaluated. A word operation is evaluated only
+// at a width that holds both operands exactly. A list read needs an index in
+// range. A call changes only when its declaration, with the test for its
+// domain, comes to a value. Everything else stays, also after a limit.
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::is_negative;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_POW2;
+use np_term::F_SOME;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::F_TOBOOL;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::binder_of;
+use np_term::conditional;
+use np_term::named;
+use np_term::operands;
+use np_term::slot;
+use ob_big::bits;
+use ob_big::limbs;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CTOR;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::num;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+// This holds the product of four operands with 16,384 bits.
+pub const MAX_BITS: u64 = 65536;
+const MAX_VISITS: usize = 262144;
+const MAX_CALL_VISITS: usize = 32768;
+const MAX_DEPTH: usize = 192;
+
+pub struct Exact {
+    visits: usize,
+    // The calls that did not come to a value.
+    stuck: Table,
+}
+pub fn new_exact() -> Exact uses alloc { let s = new_table(); let e = Exact { visits: MAX_VISITS, stuck: s }; e }
+
+// Whether a numeral has at most MAX_BITS bits. A limb has over 29 bits.
+pub fn fits(a: u64, t: &Terms) -> bool uses alloc { if limbs(a,&t) < 2184 { true } else { bits(a,&t) <= MAX_BITS } }
+
+// Whether a term has only literals and constructors.
+fn is_value(a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == INT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == UNIT || k == NONE || k == CTOR { return true; }
+    if k == LIST { for i in 1usize..count(&t,a) { if !is_value(arg(&t,a,i),&t) { return false; } } return true; }
+    if k == STRUCT {
+        let mut i = 2usize;
+        while i < count(&t,a) { if !is_value(arg(&t,a,i),&t) { return false; } i += 2; }
+        return true;
+    }
+    if applies(&t,a,1) == F_SOME { return is_value(arg(&t,a,1),&t); }
+    false
+}
+
+const UNKNOWN: u64 = 0;
+const DIFFERENT: u64 = 1;
+const SAME: u64 = 2;
+// Whether two values of one carrier are equal.
+fn equal(a: u64, b: u64, t: &Terms) -> u64 {
+    let k = kind(&t,a);
+    let j = kind(&t,b);
+    let same = if a == b { SAME } else { DIFFERENT };
+    if (k == INT && j == INT) || ((k == TRUE || k == FALSE) && (j == TRUE || j == FALSE)) || ((k == BTRUE || k == BFALSE) && (j == BTRUE || j == BFALSE)) || (k == UNIT && j == UNIT) { return same; }
+    if k == CTOR && j == CTOR { return if arg(&t,a,0) == arg(&t,b,0) && arg(&t,a,1) == arg(&t,b,1) { same } else { UNKNOWN }; }
+    if k == NONE && j == NONE { return if a == b { SAME } else { UNKNOWN }; }
+    if (k == NONE && j == APP) || (k == APP && j == NONE) { return DIFFERENT; }
+    if k == APP && j == APP { return if arg(&t,a,0) == arg(&t,b,0) && count(&t,a) == 2 && count(&t,b) == 2 { equal(arg(&t,a,1),arg(&t,b,1),&t) } else { UNKNOWN }; }
+    if k != j || (k != LIST && k != STRUCT) { return UNKNOWN; }
+    if arg(&t,a,0) != arg(&t,b,0) { return UNKNOWN; }
+    if count(&t,a) != count(&t,b) { return if k == LIST { DIFFERENT } else { UNKNOWN }; }
+    let step = if k == LIST { 1usize } else { 2usize };
+    let mut i = step;
+    if k == STRUCT { while i < count(&t,a) { if arg(&t,a,i-1) != arg(&t,b,i-1) { return UNKNOWN; } i += step; } i = step; }
+    let mut out = SAME;
+    while i < count(&t,a) {
+        let r = equal(arg(&t,a,i),arg(&t,b,i),&t);
+        if r == UNKNOWN { return UNKNOWN; }
+        if r == DIFFERENT { out = DIFFERENT; }
+        i += step;
+    }
+    out
+}
+
+fn truth(yes: bool, t: &mut Terms) -> u64 uses alloc { leaf(if yes { TRUE } else { FALSE },&mut t) }
+
+// The numeral of a width, or 0.
+fn width_of(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) == NAT {
+        // The term can spell a negative number, which is no natural number.
+        if is_negative(&t,a) { return 0; }
+        let digits = arg(&t,a,0);
+        return mk1(INT,digits,&mut t);
+    }
+    if kind(&t,a) != PROJ { return 0; }
+    let x = arg(&t,a,0);
+    if !named(&t,arg(&t,a,1),b"toNat") || kind(&t,x) != INT { return 0; }
+    if is_negative(&t,x) { return num(0,&mut t); }
+    x
+}
+// A signed word of width w holds a number with fewer than w bits, an unsigned
+// one a number that is not negative with at most w bits.
+fn holds(width: u64, signed: bool, x: u64, t: &mut Terms) -> bool uses alloc {
+    if !signed && is_negative(&t,x) { return false; }
+    let part1 = bits(x,&t); let n = num(part1,&mut t);
+    let o = ob_big::compare(n,width,&t);
+    if signed { o == 0 } else { o != 2 }
+}
+
+// An operation on two numerals, or 0.
+fn operation(op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    if op >= EQ && op <= GE { let part2 = ob_big::relation(op,x,y,&t) == 2; return truth(part2,&mut t); }
+    if op > MOD { return 0; }
+    if op == MUL && limbs(x,&t)+limbs(y,&t) >= 2184 { if bits(x,&t)+bits(y,&t) > MAX_BITS { return 0; } }
+    if (op == DIV || op == MOD) && ob_big::is_zero(y,&t) { return 0; }
+    let r = ob_big::arithmetic(op,x,y,&mut t);
+    if fits(r,&t) { r } else { 0 }
+}
+
+fn opposite(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) == TRUE { return leaf(FALSE,&mut t); }
+    if kind(&t,a) == FALSE { return leaf(TRUE,&mut t); }
+    ob_term::not(a,&mut t)
+}
+
+fn mentions(a: u64, id: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { return arg(&t,a,0) == id; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if mentions(arg(&t,a,at),id,&t) { return true; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+// The place of the first arm for a value, or 0.
+fn selected(a: u64, t: &Terms) -> usize {
+    let s = arg(&t,a,0);
+    let k = kind(&t,s);
+    if k != APP && k != NONE && k != CTOR { return 0; }
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        let p = arg(&t,a,i);
+        let c = kind(&t,p);
+        if c == P_WILD || (c == P_NONE && k == NONE) || (c == P_SOME && k == APP) { return i+1; }
+        if c == P_CTOR && k == CTOR { if arg(&t,p,0) == arg(&t,s,0) && arg(&t,p,1) == arg(&t,s,1) && arg(&t,p,2) == arg(&t,s,2) { return i+1; } }
+        i += 2;
+    }
+    0
+}
+
+// The variables in scope with their values, an identity and a value each.
+fn extended(env: &[u64], id: u64, v: u64) -> Vec<u64> uses alloc {
+    let mut out = np_goal::duplicate(&env);
+    push(&mut out,id);
+    push(&mut out,v);
+    out
+}
+
+// The term with its closed parts evaluated, or 0 at a limit.
+pub fn fold(e: &mut Exact, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let env: Vec<u64> = vec_new();
+    visit(&mut e,&d,a,&env,0,&mut t)
+}
+
+fn visit(e: &mut Exact, d: &Definitions, a: u64, env: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > MAX_DEPTH || e.visits == 0 { return 0; }
+    e.visits -= 1;
+    let n = depth+1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let mut i = env.len();
+        while i > 0 { i -= 2; if env[i] == arg(&t,a,0) { return env[i+1]; } }
+        return a;
+    }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let l = arg(&t,a,1);
+        let r = arg(&t,a,2);
+        let x = visit(&mut e,&d,l,&env,n,&mut t);
+        if x == 0 { return 0; }
+        if op == AND && kind(&t,x) == FALSE { return x; }
+        if op == OR && kind(&t,x) == TRUE { return x; }
+        if op == IMP && kind(&t,x) == FALSE { return leaf(TRUE,&mut t); }
+        let y = visit(&mut e,&d,r,&env,n,&mut t);
+        if y == 0 { return 0; }
+        if op >= AND { return connect(op,x,y,&mut t); }
+        let mut v = 0u64;
+        if kind(&t,x) == INT && kind(&t,y) == INT { v = operation(op,x,y,&mut t); }
+        else if (op == EQ || op == NE) && is_value(x,&t) && is_value(y,&t) {
+            let s = equal(x,y,&t);
+            if s != UNKNOWN { v = truth((s == SAME) == (op == EQ),&mut t); }
+        }
+        return if v != 0 { v } else { infix(op,x,y,&mut t) };
+    }
+    if k == NOT || k == NEG || k == BNOT {
+        let part = arg(&t,a,0);
+        let x = visit(&mut e,&d,part,&env,n,&mut t);
+        if x == 0 { return 0; }
+        if k == NOT { return opposite(x,&mut t); }
+        if k == NEG && kind(&t,x) == INT { return ob_big::negated(x,&mut t); }
+        if k == BNOT && kind(&t,x) == BTRUE { return leaf(BFALSE,&mut t); }
+        if k == BNOT && kind(&t,x) == BFALSE { return leaf(BTRUE,&mut t); }
+        return mk1(k,x,&mut t);
+    }
+    if conditional(k) != NO_SLOT {
+        let at = conditional(k);
+        let part = arg(&t,a,at);
+        let c = visit(&mut e,&d,part,&env,n,&mut t);
+        if c == 0 { return 0; }
+        let w = binder_of(&t,a);
+        let mut arm = 0u64;
+        if kind(&t,c) == TRUE { arm = arg(&t,a,at+1); }
+        if kind(&t,c) == FALSE { arm = arg(&t,a,at+2); }
+        // A dependent branch can still name the proof of its condition.
+        if arm != 0 && w != 0 { if mentions(arm,w,&t) { arm = 0; } }
+        if arm != 0 { return visit(&mut e,&d,arm,&env,n,&mut t); }
+        let mut xs = operands(&t,a);
+        xs[at] = c;
+        for i in 1usize..3 {
+            let side = xs[at+i];
+            let x = visit(&mut e,&d,side,&env,n,&mut t);
+            if x == 0 { return 0; }
+            xs[at+i] = x;
+        }
+        return mk(k,&xs,&mut t);
+    }
+    if k == LET || k == MATCH {
+        let from = if k == LET { 2usize } else { 0usize };
+        let part = arg(&t,a,from);
+        let v = visit(&mut e,&d,part,&env,n,&mut t);
+        if v == 0 { return 0; }
+        let mut xs = operands(&t,a);
+        xs[from] = v;
+        if is_value(v,&t) {
+            if k == LET { let own = extended(&env,xs[0],v); let body = xs[3]; return visit(&mut e,&d,body,&own,n,&mut t); }
+            let whole = mk(k,&xs,&mut t);
+            let at = selected(whole,&t);
+            if at != 0 {
+                let body = xs[at];
+                let b = np_term::pattern_binder(&t,xs[at-1]);
+                if b == 0 { return visit(&mut e,&d,body,&env,n,&mut t); }
+                let own = extended(&env,b,arg(&t,v,1));
+                return visit(&mut e,&d,body,&own,n,&mut t);
+            }
+        }
+        let mut i = from+if k == LET { 1usize } else { 2usize };
+        while i < xs.len() {
+            let body = xs[i];
+            let x = visit(&mut e,&d,body,&env,n,&mut t);
+            if x == 0 { return 0; }
+            xs[i] = x;
+            i += 2;
+        }
+        return mk(k,&xs,&mut t);
+    }
+    // The other terms: the parts, and then the value of an application, a
+    // field or a universal.
+    let mut xs = operands(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    let first = i;
+    let mut at = slot(k,xs.len(),i);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = visit(&mut e,&d,part,&env,n,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    if k == APP { return application(&mut e,&d,&xs,&env,n,&mut t); }
+    if i == first { return a; }
+    if k == FORALL && kind(&t,xs[2]) == TRUE { return xs[2]; }
+    if k == PROJ && kind(&t,xs[0]) == STRUCT {
+        let s = xs[0];
+        let mut j = 1usize;
+        while j+1 < count(&t,s) { if arg(&t,s,j) == xs[1] { return arg(&t,s,j+1); } j += 2; }
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn connect(op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let a = kind(&t,x);
+    let b = kind(&t,y);
+    if a == TRUE && op != OR { return y; }
+    if a == FALSE && op == OR { return y; }
+    if (op == AND || op == IFF) && b == TRUE { return x; }
+    if op == OR && b == FALSE { return x; }
+    if op == AND && b == FALSE { return y; }
+    if (op == OR || op == IMP) && b == TRUE { return y; }
+    if (op == IMP || op == IFF) && b == FALSE { return opposite(x,&mut t); }
+    if op == IFF && a == FALSE { return opposite(y,&mut t); }
+    infix(op,x,y,&mut t)
+}
+
+fn application(e: &mut Exact, d: &Definitions, xs: &[u64], env: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let a = mk(APP,&xs,&mut t);
+    let n = xs.len()-1;
+    if kind(&t,xs[0]) == SPECFN {
+        let mut ready = true;
+        for i in 1usize..n+1 { if !is_value(xs[i],&t) { ready = false; } }
+        if ready { return call(&mut e,&d,a,depth,&mut t); }
+    }
+    let v = evaluated(a,n,&mut t);
+    if v != 0 { return v; }
+    let head = visit(&mut e,&d,xs[0],&env,depth,&mut t);
+    if head == 0 { return 0; }
+    if head == xs[0] { return a; }
+    let mut ys = np_goal::duplicate(&xs);
+    ys[0] = head;
+    mk(APP,&ys,&mut t)
+}
+
+// The value of an application of a constant to values, or 0.
+fn evaluated(a: u64, n: usize, t: &mut Terms) -> u64 uses alloc {
+    let f = applies(&t,a,n);
+    if n == 1 {
+        let x = arg(&t,a,1);
+        let k = kind(&t,x);
+        if f == F_DECIDE || f == F_TOBOOL {
+            if k == TRUE { return leaf(BTRUE,&mut t); }
+            if k == FALSE { return leaf(BFALSE,&mut t); }
+        }
+        if f == F_LEN && k == LIST { let part3 = (count(&t,x)-1) as u64; return num(part3,&mut t); }
+        if f == F_POW2 && k == INT {
+            if is_negative(&t,x) { return num(1,&mut t); }
+            let p = int_value(&t,x);
+            if !p.good || p.v >= 65536 { return 0; }
+            let digits = ob_world::power_text(np_num::low(p.v));
+            return ob_term::int_text(&digits,&mut t);
+        }
+        return 0;
+    }
+    if n == 2 && (f == F_TDIV || f == F_TMOD) {
+        let x = arg(&t,a,1);
+        let y = arg(&t,a,2);
+        if kind(&t,x) != INT || kind(&t,y) != INT { return 0; }
+        if ob_big::is_zero(y,&t) { return 0; }
+        return ob_big::truncated(f == F_TMOD,x,y,&mut t);
+    }
+    if (n == 2 && f == F_GET) || (n == 3 && f == F_UPDATE) {
+        let s = arg(&t,a,1);
+        let i = int_value(&t,arg(&t,a,2));
+        if kind(&t,s) != LIST || !i.good { return 0; }
+        if i.v < 0 || i.v >= (count(&t,s)-1) as i128 { return 0; }
+        let at = (np_num::low(i.v) as usize)+1;
+        if f == F_GET { return arg(&t,s,at); }
+        let mut ys = operands(&t,s);
+        ys[at] = arg(&t,a,3);
+        return mk(LIST,&ys,&mut t);
+    }
+    if n == 4 && (f == F_BAND || f == F_BOR || f == F_BXOR) {
+        let sign = arg(&t,a,2);
+        let x = arg(&t,a,3);
+        let y = arg(&t,a,4);
+        if (kind(&t,sign) != BTRUE && kind(&t,sign) != BFALSE) || kind(&t,x) != INT || kind(&t,y) != INT { return 0; }
+        let w = arg(&t,a,1);
+        let width = width_of(w,&mut t);
+        if width == 0 { return 0; }
+        let signed = kind(&t,sign) == BTRUE;
+        if !holds(width,signed,x,&mut t) { return 0; }
+        if !holds(width,signed,y,&mut t) { return 0; }
+        let op = if f == F_BAND { ob_big::BIT_AND } else if f == F_BOR { ob_big::BIT_OR } else { ob_big::BIT_XOR };
+        return ob_big::bitwise(op,x,y,&mut t);
+    }
+    0
+}
+
+// The value of a declaration at values, or the call itself.
+fn call(e: &mut Exact, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if get(&e.stuck,a) != 0 { return a; }
+    let row = ob_bodies::body(&d.bodies,arg(&t,a,0));
+    if row != 0 {
+        let n = count(&t,a)-1;
+        if ob_bodies::arity(&d.bodies,row) == n {
+            let mut env: Vec<u64> = vec_new();
+            for i in 0usize..n { push(&mut env,ob_bodies::param(&d.bodies,row,i)); push(&mut env,arg(&t,a,i+1)); }
+            // A failed evaluation gives back what it did not use.
+            let own = if e.visits < MAX_CALL_VISITS { e.visits } else { MAX_CALL_VISITS };
+            let reserve = e.visits-own;
+            e.visits = own;
+            let v = visit(&mut e,&d,ob_bodies::body_term(&d.bodies,row),&env,depth+1,&mut t);
+            e.visits += reserve;
+            if v != 0 { if is_value(v,&t) { return v; } }
+        }
+    }
+    set(&mut e.stuck,a,1);
+    a
+}

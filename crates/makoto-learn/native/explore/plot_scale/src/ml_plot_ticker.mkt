@@ -1,0 +1,402 @@
+use ml_buffer::Buffer;
+use ml_label::{Label, font_for, plain_in};
+use ml_log::log10;
+use ml_markup::markup_in;
+use ml_plot_calendar::dates_in;
+use ml_plot_numbers::{decimal, form, write};
+use ml_plot_ruler::wanted;
+use ml_plot_scale::{Scale, bent, joined};
+use ml_plot_steps::{Steps, legible_in, tick};
+use ml_plot_ticks::{apart, mark, unmarked};
+use ml_vec::push;
+
+pub fn ticks(range: Range, held: Held, ruler: &Ruler) -> Result<Ticks, Error> {
+    let none: Vec<Loaded> = vec_new();
+    ticks_in(&none, range, held, &ruler)
+}
+
+pub fn ticks_in(fonts: &[Loaded], range: Range, held: Held, ruler: &Ruler) -> Result<Ticks, Error> {
+    match ruler.scale {
+        Scale::Log => decades(range, held, &fonts, &ruler, 0.0),
+        Scale::SymLog(c) => decades(range, held, &fonts, &ruler, c),
+        Scale::Date => dates_in(&fonts, range, &ruler),
+        _ => even(range, held, &fonts, &ruler),
+    }
+}
+
+/// Ticks at equal steps of the values.
+fn even(range: Range, held: Held, fonts: &[Loaded], ruler: &Ruler) -> Result<Ticks, Error>
+    uses alloc
+{
+    let s = legible_in(&fonts, range, held, &ruler)?;
+    if s.count == 0 {
+        return single(range, &fonts, &ruler);
+    }
+    let mut t = unmarked(joined(range, Range { low: tick(&s, 0), high: tick(&s, s.count -% 1) }));
+    let f = form(s.first, s.step, s.exponent, s.count);
+    for i in 0..s.count {
+        let x = tick(&s, i);
+        let l = number(x, f, &fonts, &ruler)?;
+        mark(&mut t, x, l)?;
+    }
+    t.power = f.power;
+    between(&mut t, &s)?;
+    Ok(t)
+}
+
+fn number(x: f64, f: ml_plot_numbers::Form, fonts: &[Loaded], ruler: &Ruler) -> Result<Label, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    write(&mut b, x, f);
+    let text = b.finish()?;
+    plain_in(&fonts, font_for(&fonts, ruler.face), ruler.size, &text, false)
+}
+
+/// The roundest number of a range as its only tick, if its label is not longer than the axis.
+fn single(range: Range, fonts: &[Loaded], ruler: &Ruler) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut t = unmarked(range);
+    let wide = range.high - range.low;
+    if !(wide > 0.0) {
+        return Ok(t);
+    }
+    let first: i32 = f64_ceil(log10(wide)) as% i32;
+    for down in 0..3i32 {
+        let unit = decimal(1, first -% down);
+        let n = f64_ceil(range.low / unit);
+        if f64_abs(n) < 1e15 && n * unit <= range.high {
+            let whole: i64 = n as% i64;
+            let f = form(whole, 1, first -% down, 1);
+            let x = decimal(whole, first -% down);
+            let l = number(x, f, &fonts, &ruler)?;
+            let long = if ruler.across { l.width } else { l.cap };
+            if long <= ruler.length {
+                t.power = f.power;
+                mark(&mut t, x, l)?;
+            }
+            return Ok(t);
+        }
+    }
+    Ok(t)
+}
+
+/// Into how many parts the smaller ticks divide a step.
+fn parts(step: i64) -> i64 {
+    let mut s: i64 = step;
+    for i in 0..18i32 {
+        if s % 10 != 0 || s == 0 {
+            break;
+        }
+        s = s / 10;
+    }
+    if s == 1 || s == 2 {
+        return 2;
+    }
+    if s == 4 || s == 8 || s == 12 {
+        return 4;
+    }
+    if s == 5 || s == 25 {
+        return 5;
+    }
+    if s == 3 || s == 6 || s == 15 || s == 9 || s == 75 { 3 } else { 1 }
+}
+
+/// Add the smaller ticks of equal steps.
+fn between(t: &mut Ticks, s: &Steps) -> Result<(), Error>
+    uses alloc
+{
+    let n = parts(s.step);
+    if n <= 1 || s.count > 1000 {
+        return Ok(());
+    }
+    // In hundredths of the unit, where every part is a whole number.
+    let step: i64 = s.step *% 100 / n;
+    let first: i64 = s.first *% 100;
+    let last: i64 = (s.count as% i64) *% n;
+    for i in 0..4000i64 {
+        // From one step before the first tick to one step after the last.
+        let k: i64 = i -% n;
+        if k > last {
+            break;
+        }
+        let x = decimal(first +% k *% step, s.exponent -% 2);
+        if k % n != 0 && x >= t.range.low && x <= t.range.high {
+            push(&mut t.minor, x)?;
+        }
+    }
+    Ok(())
+}
+
+/// `m * 10^k`, or its negative.
+#[derive(Copy)]
+struct Power {
+    negative: bool,
+    m: i64,
+    k: i32,
+}
+
+fn worth(p: Power) -> f64 {
+    decimal(if p.negative { 0 -% p.m } else { p.m }, p.k)
+}
+
+/// Ticks at powers of ten. `c` is the number of a `SymLog`, and 0 for a logarithmic axis.
+fn decades(range: Range, held: Held, fonts: &[Loaded], ruler: &Ruler, c: f64) -> Result<
+    Ticks,
+    Error,
+>
+    uses alloc
+{
+    let ends = rounded_out(range, held, ruler.scale, c);
+    let all = powers(ends, c, 1, 0, 1)?;
+    // A range of one or two decades can hold a single power of ten. The multiples of it below still mark such an axis.
+    let little = if c == 0.0 { !(ends.high / ends.low >= 10.0) } else { all.len() < 2 };
+    if little {
+        return even(range, held, &fonts, &ruler);
+    }
+    let most = wanted(&ruler) * 1.3 + 1.0;
+    if c == 0.0 && all.len() <= 3 {
+        let fine = powers(ends, c, 1, 0, 3)?;
+        if fine.len() as% f64 <= most {
+            let mut t = written(ends, &fine, &fonts, &ruler)?;
+            if apart(&t, &ruler) {
+                multiples(&mut t, &all, c)?;
+                return Ok(t);
+            }
+        }
+    }
+    if all.len() < 2 {
+        return even(range, held, &fonts, &ruler);
+    }
+    let long = f64_abs(bent(ruler.scale, ends.high) - bent(ruler.scale, ends.low));
+    let decade = ruler.length * 2.302585 / long;
+    let steps: [i32; 13] = [1, 2, 3, 4, 5, 10, 20, 25, 50, 100, 200, 300, 600];
+    for i in 0..13usize {
+        let every = steps[i];
+        // The first powers of a symmetric axis lie close to 0 and can do without labels.
+        for skip in 0..3i32 {
+            let some = powers(ends, c, every, skip, 1)?;
+            let fits = some.len() as% f64 <= most && (skip == 0 || c > 0.0 && some.len() > 1);
+            if fits {
+                let mut t = written(ends, &some, &fonts, &ruler)?;
+                if apart(&t, &ruler) {
+                    // Ticks closer than this would run into a black bar.
+                    if (every > 1 || skip > 0) && decade >= 2.5 {
+                        unlabelled(&mut t, &all)?;
+                    }
+                    if every == 1 && decade >= 18.0 {
+                        multiples(&mut t, &all, c)?;
+                    }
+                    return Ok(t);
+                }
+            }
+        }
+    }
+    single(ends, &fonts, &ruler)
+}
+
+/// The range with each end that is not held moved out to a power of ten, or to 2 or 5 times one
+/// where few decades are in sight, if that adds at most a tenth to the axis.
+fn rounded_out(range: Range, held: Held, scale: Scale, c: f64) -> Range {
+    let long = bent(scale, range.high) - bent(scale, range.low);
+    let mut out = range;
+    if !held.low {
+        out.low = moved(range.low, false, scale, c, 0.1 * long);
+    }
+    if !held.high {
+        out.high = moved(range.high, true, scale, c, 0.1 * long);
+    }
+    out
+}
+
+fn moved(x: f64, up: bool, scale: Scale, c: f64, most: f64) -> f64 {
+    let size = f64_abs(x);
+    if !(size > c) {
+        return x;
+    }
+    // Whether the end moves away from zero.
+    let away = up == (x > 0.0);
+    let k: i32 = f64_floor(log10(size)) as% i32;
+    let steps: [i64; 4] = [1, 2, 5, 10];
+    let mut best = x;
+    for i in 0..4usize {
+        // Nearest last, so that a power of ten is preferred if it is near enough.
+        let m = decimal(if away { steps[i] } else { steps[3 - i] }, k);
+        let y = if x < 0.0 { 0.0 - m } else { m };
+        let beyond = if up { y >= x } else { y <= x };
+        let far = f64_abs(bent(scale, y) - bent(scale, x));
+        let whole = steps[if away { i } else { 3 - i }] % 9 == 1;
+        if beyond && far <= most && (whole || best == x) {
+            best = y;
+        }
+    }
+    best
+}
+
+/// Every `every`-th power of ten within the range, in increasing order. `m` 3 adds 2 and 5 times
+/// each. With a `c`, these are zero and the powers from `c` on without the first `skip`, on both
+/// sides.
+fn powers(range: Range, c: f64, every: i32, skip: i32, m: usize) -> Result<Vec<Power>, Error>
+    uses alloc
+{
+    let mut out: Vec<Power> = vec_new();
+    let signed = c > 0.0;
+    let least = if signed { c } else { range.low };
+    let most = if signed && f64_abs(range.low) > range.high {
+        f64_abs(range.low)
+    } else {
+        range.high
+    };
+    if !(least > 0.0) || !(most > 0.0) {
+        return Ok(out);
+    }
+    let low: i32 = f64_floor(log10(least) + if signed { 0.9999 } else { 0.0 }) as% i32;
+    let high: i32 = f64_ceil(log10(most)) as% i32;
+    let n: i32 = if high < low {
+        0
+    } else {
+        if high -% low > 700 { 700 } else { high -% low +% 1 }
+    };
+    let every_: i32 = if every < 1 { 1 } else { every };
+    let count: i32 = if n < 0 { 0 } else { n };
+    if signed {
+        for i in 0..count {
+            let k: i32 = high -% i;
+            if k -% low >= skip && divides(k -% low -% skip, every_) {
+                keep(&mut out, range, Power { negative: true, m: 1, k: k })?;
+            }
+        }
+        keep(&mut out, range, Power { negative: false, m: 0, k: 0 })?;
+    }
+    let steps: [i64; 3] = [1, 2, 5];
+    for i in 0..count {
+        let k: i32 = low +% i;
+        // Counted from 10^0 on a logarithmic axis, so that equal axes agree.
+        if i >= skip && divides(if signed { i -% skip } else { k }, every_) {
+            for j in 0..3usize {
+                if j < m {
+                    keep(&mut out, range, Power { negative: false, m: steps[j], k: k })?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn divides(n: i32, every: i32) -> bool {
+    if every <= 0 {
+        return false;
+    }
+    n % every == 0
+}
+
+fn keep(out: &mut Vec<Power>, range: Range, p: Power) -> Result<(), Error>
+    uses alloc
+{
+    let x = worth(p);
+    if x >= range.low && x <= range.high {
+        push(&mut out, p)?;
+    }
+    Ok(())
+}
+
+/// The marking with labels at all of `some`: as plain numbers when none is longer than `10000`
+/// or `0.001`, and as powers of ten otherwise.
+fn written(range: Range, some: &[Power], fonts: &[Loaded], ruler: &Ruler) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut short = true;
+    for i in 0..some.len() {
+        if some[i].m != 0 && (some[i].k < -3 || some[i].k > 4) {
+            short = false;
+        }
+    }
+    let mut t = unmarked(range);
+    for i in 0..some.len() {
+        let p = some[i];
+        let mut b = Buffer::new();
+        if p.negative {
+            b.text("-");
+        }
+        if short || p.m == 0 {
+            let places: usize = if p.k < 0 && p.k > -10 { (0 - p.k) as usize } else { 0 };
+            let f = ml_plot_numbers::Form { power: 0, places: places };
+            write(&mut b, worth(Power { negative: false, m: p.m, k: p.k }), f);
+        } else {
+            if p.m != 1 {
+                b.sint(p.m);
+                b.text(" \\times ");
+            }
+            b.text("10^{");
+            b.sint(p.k as i64);
+            b.text("}");
+        }
+        let text = b.finish()?;
+        let l = markup_in(&fonts, font_for(&fonts, ruler.face), ruler.size, &text)?;
+        mark(&mut t, worth(p), l)?;
+    }
+    Ok(t)
+}
+
+/// Add the powers of ten that have no label.
+fn unlabelled(t: &mut Ticks, all: &[Power]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..all.len() {
+        let x = worth(all[i]);
+        let mut there = false;
+        for j in 0..t.ticks.len() {
+            if t.ticks[j].value == x {
+                there = true;
+            }
+        }
+        if !there {
+            push(&mut t.minor, x)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add the multiples from 2 to 9 of the powers of ten that are not ticks yet.
+fn multiples(t: &mut Ticks, all: &[Power], c: f64) -> Result<(), Error>
+    uses alloc
+{
+    if all.len() == 0 {
+        return Ok(());
+    }
+    // The decade before the first power is in sight too.
+    let first = all[0];
+    if !first.negative {
+        decade(&mut t, Power { negative: false, m: first.m, k: first.k -% 1 }, c)?;
+    }
+    for i in 0..all.len() {
+        decade(&mut t, all[i], c)?;
+    }
+    Ok(())
+}
+
+fn decade(t: &mut Ticks, p: Power, c: f64) -> Result<(), Error>
+    uses alloc
+{
+    if p.m == 0 {
+        return Ok(());
+    }
+    for m in 2..10i64 {
+        let x = worth(Power { negative: p.negative, m: m, k: p.k });
+        let known = value_there(&t.ticks, x);
+        if !known && f64_abs(x) >= c && x >= t.range.low && x <= t.range.high {
+            push(&mut t.minor, x)?;
+        }
+    }
+    Ok(())
+}
+
+fn value_there(ticks: &[ml_plot_ticks::Tick], x: f64) -> bool {
+    for j in 0..ticks.len() {
+        if ticks[j].value == x {
+            return true;
+        }
+    }
+    false
+}

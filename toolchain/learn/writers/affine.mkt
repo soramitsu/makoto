@@ -1,0 +1,209 @@
+// The enclosing writer validates the decoder and chooses the rollout.
+// The only names in these expressions are its local byte bindings.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn name(out: &mut Vec<u8>, prefix: &[u8], c: usize) -> bool uses alloc {
+    append(&mut out,&prefix) && append_decimal(&mut out,c as u64)
+}
+
+fn bind(out: &mut Vec<u8>, prefix: &[u8], c: usize) -> bool uses alloc {
+    append(&mut out,b"let ") && name(&mut out,&prefix,c) && append(&mut out,b" = ")
+}
+
+// A translated channel has just two inputs, its seed and the bounded
+// index. Ordinary heads read context, previous channels and position.
+fn operand(out: &mut Vec<u8>, model: &[u64], j: usize, seed: Option<usize>) -> bool uses alloc {
+    match seed {
+        Some(c) => {
+            if j == 0 { return name(&mut out,b"s",c); }
+        },
+        None => {
+            let width = model[0] as usize;
+            if j < width { return name(&mut out,b"x",j); }
+            if j-width < model[1] as usize { return name(&mut out,b"r",j-width); }
+        },
+    }
+    append(&mut out,b"phase")
+}
+
+fn magnitude(x: u64) -> u64 {
+    if x < 255 { 255-x } else { x-255 }
+}
+
+// Thirteen terms of size 2*255 or one translation of size 255*255 fit
+// in i32. Clip only after all signed products have been accumulated.
+fn sum(out: &mut Vec<u8>, model: &[u64], weights: &[u64], bias: u64,
+       seed: Option<usize>) -> bool uses alloc {
+    let mut started = bias != 255;
+    if started && ((bias < 255 && !append(&mut out,b"-")) || !append_decimal(&mut out,magnitude(bias))
+        || !append(&mut out,b"i32")) { return false; }
+    for j in 0usize..weights.len() {
+        let w = weights[j];
+        if w == 255 { continue; }
+        if w < 255 {
+            if !started && !append(&mut out,b"0i32") { return false; }
+            if !append(&mut out,b" - ") { return false; }
+        } else if started && !append(&mut out,b" + ") { return false; }
+        if !append(&mut out,b"(") || !operand(&mut out,&model,j,seed)
+            || !append(&mut out,b" as i32)") { return false; }
+        let scale = magnitude(w);
+        if scale != 1 && (!append(&mut out,b" * ") || !append_decimal(&mut out,scale)
+            || !append(&mut out,b"i32")) { return false; }
+        started = true;
+    }
+    true
+}
+
+fn head(out: &mut Vec<u8>, prefix: &[u8], c: usize, model: &[u64],
+        weights: &[u64], bias: u64, seed: Option<usize>) -> bool uses alloc {
+    let mut count = 0usize;
+    let mut first = 0usize;
+    let mut last = 0usize;
+    let mut signed = bias < 255;
+    for j in 0usize..weights.len() {
+        if weights[j] == 255 { continue; }
+        if count == 0 { first = j; }
+        last = j;
+        count += 1;
+        if weights[j] < 255 { signed = true; }
+    }
+    if count == 0 {
+        let value = if bias < 255 { 0u64 } else { bias-255 };
+        return bind(&mut out,&prefix,c) && append_decimal(&mut out,value) && append(&mut out,b"u8;\n");
+    }
+    if count == 1 && bias == 255 && weights[last] == 256 {
+        return bind(&mut out,&prefix,c) && operand(&mut out,&model,last,seed) && append(&mut out,b";\n");
+    }
+    if !append(&mut out,b"let t") || !name(&mut out,&prefix,c) || !append(&mut out,b" = ") { return false; }
+    if count == 2 && bias == 255 && weights[first] == 256 && weights[last] == 256 {
+        if !append(&mut out,b"(") || !operand(&mut out,&model,first,seed)
+            || !append(&mut out,b" as u16) + (") || !operand(&mut out,&model,last,seed)
+            || !append(&mut out,b" as u16)") { return false; }
+    } else if !sum(&mut out,&model,&weights,bias,seed) { return false; }
+    if !append(&mut out,b";\n") || !bind(&mut out,&prefix,c) { return false; }
+    if signed && (!append(&mut out,b"if t") || !name(&mut out,&prefix,c)
+        || !append(&mut out,b" < 0 { 0u8 } else ")) { return false; }
+    append(&mut out,b"if t") && name(&mut out,&prefix,c) && append(&mut out,b" > 255 { 255u8 } else { t")
+        && name(&mut out,&prefix,c) && append(&mut out,b" as u8 };\n")
+}
+
+pub fn length(out: &mut Vec<u8>, model: &[u64]) -> bool uses alloc {
+    head(&mut out,b"length",0,&model,&model[2..2+(model[0] as usize)],model[15],None)
+        && append(&mut out,b"let count = length0 as usize;\n")
+}
+
+pub fn initial(out: &mut Vec<u8>, model: &[u64]) -> bool uses alloc {
+    for c in 0usize..(model[1] as usize) {
+        let at = 16+14*c;
+        if !head(&mut out,b"s",c,&model,&model[at..at+(model[0] as usize)],model[at+13],None) { return false; }
+    }
+    true
+}
+
+fn unit_step(out: &mut Vec<u8>, c: usize, down: bool) -> bool uses alloc {
+    if !bind(&mut out,b"n",c) || !append(&mut out,b"if ") || !name(&mut out,b"r",c) { return false; }
+    if down {
+        return append(&mut out,b" > 0 { ") && name(&mut out,b"r",c)
+            && append(&mut out,b" - 1 } else { 0u8 };\n");
+    }
+    append(&mut out,b" < 255 { ") && name(&mut out,b"r",c)
+        && append(&mut out,b" + 1 } else { 255u8 };\n")
+}
+
+// Emit every next byte before the caller assigns any previous byte.
+pub fn next_row(out: &mut Vec<u8>, model: &[u64]) -> bool uses alloc {
+    let channels = model[1] as usize;
+    let position = (model[0] as usize)+channels;
+    let mut phase = false;
+    for c in 0usize..channels {
+        let at = 128+14*c;
+        if !phase && model[at+position] != 255 {
+            if !append(&mut out,b"let phase = (k + 1) as% u8;\n") { return false; }
+            phase = true;
+        }
+        let bias = model[at+13];
+        if (bias == 254 || bias == 256) && rollout::translation(&model,c) {
+            if !unit_step(&mut out,c,bias == 254) { return false; }
+        } else if !head(&mut out,b"n",c,&model,&model[at..at+position+1],bias,None) { return false; }
+    }
+    true
+}
+
+pub fn indexed(out: &mut Vec<u8>, model: &[u64], positional: bool) -> bool uses alloc {
+    let channels = model[1] as usize;
+    let position = (model[0] as usize)+channels;
+    let mut phase = false;
+    for c in 0usize..channels {
+        let at = 128+14*c;
+        let bias = model[at+13];
+        if positional {
+            if !phase && model[at+position] != 255 {
+                if !append(&mut out,b"let phase = k as% u8;\n") { return false; }
+                phase = true;
+            }
+            if !head(&mut out,b"r",c,&model,&model[at..at+position+1],bias,None) { return false; }
+        } else {
+            // After 255 steps every nonzero translation has saturated.
+            if !phase && bias != 255 {
+                if !append(&mut out,b"let phase = if k > 255 { 255u8 } else { k as u8 };\n") { return false; }
+                phase = true;
+            }
+            let terms = [256u64,bias];
+            if !head(&mut out,b"r",c,&model,&terms,255,Some(c)) { return false; }
+        }
+    }
+    true
+}
+
+#[test]
+fn relays_and_saturating_unit_steps() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[16] = 256;
+    m[43] = 0;
+    m[129] = 256;
+    m[144] = 256;
+    m[141] = 254;
+    m[155] = 256;
+    assert decoder::valid(&m,1);
+    let mut out: Vec<u8> = vec_new();
+    assert initial(&mut out,&m);
+    assert std::bytes::equal(&out,b"let s0 = x0;\nlet s1 = 0u8;\n");
+    let mut steps: Vec<u8> = vec_new();
+    assert next_row(&mut steps,&m);
+    assert std::bytes::equal(&steps,b"let n0 = if r0 > 0 { r0 - 1 } else { 0u8 };\nlet n1 = if r1 < 255 { r1 + 1 } else { 255u8 };\n");
+    m[129] = 255; m[144] = 255;
+    m[130] = 256; m[143] = 256;
+    m[141] = 255; m[155] = 255;
+    let mut swap: Vec<u8> = vec_new();
+    assert next_row(&mut swap,&m);
+    assert std::bytes::equal(&swap,b"let n0 = r1;\nlet n1 = r0;\n");
+    m[131] = 256;
+    let mut pair: Vec<u8> = vec_new();
+    assert next_row(&mut pair,&m);
+    assert std::bytes::starts_with(&pair,b"let phase = (k + 1) as% u8;\nlet tn0 = (r1 as u16) + (phase as u16);");
+    m[128] = 253;
+    let mut signed: Vec<u8> = vec_new();
+    assert next_row(&mut signed,&m);
+    assert std::bytes::starts_with(&signed,b"let phase = (k + 1) as% u8;\nlet tn0 = 0i32 - (x0 as i32) * 2i32");
+}
+
+#[test]
+fn wrapped_positions_and_bounded_offsets() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[130] = 256;
+    let mut pos: Vec<u8> = vec_new();
+    assert rollout::positional(&m) && indexed(&mut pos,&m,true);
+    assert std::bytes::equal(&pos,b"let phase = k as% u8;\nlet r0 = phase;\n");
+    let mut step: Vec<u8> = vec_new();
+    assert next_row(&mut step,&m);
+    assert std::bytes::equal(&step,b"let phase = (k + 1) as% u8;\nlet n0 = phase;\n");
+    m[130] = 255; m[129] = 256; m[141] = 0;
+    let mut down: Vec<u8> = vec_new();
+    assert decoder::indexable(&m) && indexed(&mut down,&m,false);
+    assert std::bytes::starts_with(&down,b"let phase = if k > 255 { 255u8 } else { k as u8 };\nlet tr0 = (s0 as i32) - (phase as i32) * 255i32;");
+}

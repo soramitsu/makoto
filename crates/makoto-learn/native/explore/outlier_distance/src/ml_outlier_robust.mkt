@@ -1,0 +1,219 @@
+use ml_chi_squared::{cdf, quantile};
+use ml_matrix_parts::take_rows;
+use ml_outlier::{Rule, above, complete_rows, listed, spread};
+use ml_outlier_distance::{distance_threshold, in_units, place_in_units};
+use ml_outlier_search::search;
+use ml_outlier_subsets::{Ellipsoid, ellipsoid, squared_distances};
+use ml_outlier_units::{prepared, separate};
+use ml_real::{LN_2, NAN};
+use ml_vec::filled;
+
+/// The share of normal rows that step 3 keeps.
+const KEPT: f64 = 0.975;
+
+pub fn consistency(share: f64, p: usize) -> f64 {
+    if share >= 1.0 {
+        return 1.0;
+    }
+    let k = p as% f64;
+    share / cdf(quantile(share, k), k + 2.0)
+}
+
+/// `sqrt(d[i] * by)`.
+fn roots(d: &mut [f64], times: f64)
+    ensures d.len() == old(d).len()
+{
+    for i in 0..d.len()
+        invariant d.len() == old(d).len()
+    {
+        d[i] = f64_sqrt(d[i] * times);
+    }
+}
+
+fn at_most(d: &[f64], limit: f64, out: &mut [bool]) {
+    for i in 0..out.len() {
+        out[i] = i < d.len() && d[i] <= limit;
+    }
+}
+
+/// The rows with `d <= limit`.
+fn near(d: &[f64], limit: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut marks = filled(d.len(), false)?;
+    at_most(&d, limit, &mut marks);
+    listed(&marks)
+}
+
+/// The sum of the exponents, which moves the logarithm of a determinant by `2 ln 2` each.
+fn total(exponents: &[i32]) -> f64 {
+    let mut s = 0.0;
+    for j in 0..exponents.len() {
+        s = s + exponents[j] as f64;
+    }
+    s
+}
+
+fn must(e: Option<Ellipsoid>) -> Result<Ellipsoid, Error> {
+    match e {
+        Some(one) => Ok(one),
+        None => Err(Error::Domain),
+    }
+}
+
+/// Everything but the flags. The scores go to `scores`.
+fn estimated(x: &Matrix, config: &Search, r: &mut Rng, scores: &mut Vec<f64>) -> Result<
+    Robust,
+    Error,
+>
+    uses alloc
+{
+    let n = x.rows;
+    let cols = x.cols;
+    let p = prepared(&x, true)?;
+    let sought = search(&p.z, &config, &mut r)?;
+    let found = match sought {
+        Some(f) => f,
+        None => {
+            return Err(Error::Domain);
+        }
+    };
+    // One wild row can make the columns of the whole table look dependent, but not these rows.
+    let core = take_rows(&p.z, &found.best.rows)?;
+    let determined = separate(&core)?;
+    if !determined {
+        return Err(Error::Domain);
+    }
+    let h = found.best.rows.len();
+    let raw_factor = consistency(h as% f64 / (n as% f64), cols);
+    let mut raw = squared_distances(&p.z, &found.best.fit.centre, &found.best.fit.factor)?;
+    roots(&mut raw, 1.0 / raw_factor);
+    let kept = near(&raw, f64_sqrt(quantile(KEPT, cols as% f64)))?;
+    let second = ellipsoid(&p.z, &kept)?;
+    let fit = must(second)?;
+    let m = kept.len() as% f64;
+    let factor = consistency(KEPT, cols);
+    // The covariance of `fit` has the divisor m.
+    let whole = factor * (m / (m - 1.0));
+    let mut own_scores = squared_distances(&p.z, &fit.centre, &fit.factor)?;
+    roots(&mut own_scores, 1.0 / whole);
+    scores = own_scores;
+    let none = above(Rule::RobustMahalanobis(h), vec_new(), Cut::At(0.0), 0.0, None)?;
+    let moved = 2.0 * LN_2 * total(&p.exponents);
+    let covariance = in_units(&fit.covariance, &p.exponents, whole)?;
+    let raw_covariance = in_units(&found.best.fit.covariance, &p.exponents, raw_factor)?;
+    let centre = place_in_units(&p.centres, &fit.centre, &p.exponents)?;
+    let raw_centre = place_in_units(&p.centres, &found.best.fit.centre, &p.exponents)?;
+    let mut own = found;
+    let rows = mem_replace(&mut own.best.rows, vec_new());
+    Ok(
+        Robust {
+            flagged: none,
+            centre: centre,
+            covariance: covariance,
+            kept: kept.len(),
+            raw_scores: raw,
+            raw_centre: raw_centre,
+            raw_covariance: raw_covariance,
+            subset: rows,
+            log_determinant: own.best.fit.log_determinant + moved,
+            raw_factor: raw_factor,
+            factor: factor,
+            followed: own.followed,
+            agreeing: own.agreeing,
+            steps: own.steps,
+            converged: own.converged,
+        },
+    )
+}
+
+fn joined(d: Robust, f: Flagged, n: usize) -> Robust
+    requires covers(f, n as int)
+    ensures covers(result.flagged, n as int)
+{
+    let mut own = d;
+    own.flagged = f;
+    own
+}
+
+/// `d` with the record for `scores`.
+fn labelled(d: Robust, scores: Vec<f64>, cut: Cut, rows: usize, cols: usize) -> Result<
+    Robust,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(e) => covers(e.flagged, rows as int),
+        Err(_) => true,
+    }
+{
+    if scores.len() != rows {
+        return Err(Error::Shape);
+    }
+    let t = distance_threshold(cut, &scores, cols)?;
+    match above(Rule::RobustMahalanobis(d.subset.len()), scores, cut, t, None) {
+        Ok(f) => Ok(joined(d, f, rows)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn robust(x: &Matrix, config: &Search, cut: Cut, r: &mut Rng) -> Result<Robust, Error> {
+    let mut scores: Vec<f64> = vec_new();
+    let d = estimated(&x, &config, &mut r, &mut scores);
+    match d {
+        Ok(e) => labelled(e, scores, cut, x.rows, x.cols),
+        Err(e) => Err(e),
+    }
+}
+
+/// `rows[i] = kept[rows[i]]`.
+fn rename(kept: &[usize], rows: &mut [usize]) {
+    for i in 0..rows.len() {
+        let k = rows[i];
+        if k < kept.len() {
+            rows[i] = kept[k];
+        }
+    }
+}
+
+fn scatter(from: &[f64], kept: &[usize], to: &mut [f64]) {
+    for i in 0..kept.len() {
+        if i < from.len() && kept[i] < to.len() {
+            to[kept[i]] = from[i];
+        }
+    }
+}
+
+/// `d`, which speaks about the rows `kept` of a table of `n`, laid over all rows.
+fn widened(d: Robust, kept: &[usize], n: usize) -> Result<Robust, Error>
+    uses alloc
+    ensures match result {
+        Ok(e) => covers(e.flagged, n as int),
+        Err(_) => true,
+    }
+{
+    match spread(&d.flagged, &kept, n) {
+        Ok(f) => Ok(joined(d, f, n)),
+        Err(e) => Err(e),
+    }
+}
+
+/// `d` with the raw distances laid over `n` rows and the subset in their numbers.
+fn renamed(d: Robust, kept: &[usize], n: usize) -> Result<Robust, Error>
+    uses alloc
+{
+    let mut raw = filled(n, NAN)?;
+    scatter(&d.raw_scores, &kept, &mut raw);
+    let mut own = d;
+    rename(&kept, &mut own.subset);
+    own.raw_scores = raw;
+    Ok(own)
+}
+
+pub fn robust_present(x: &Matrix, config: &Search, cut: Cut, r: &mut Rng) -> Result<Robust, Error> {
+    let kept = complete_rows(&x)?;
+    let part = take_rows(&x, &kept)?;
+    let d = robust(&part, &config, cut, &mut r)?;
+    let e = renamed(d, &kept, x.rows)?;
+    widened(e, &kept, x.rows)
+}

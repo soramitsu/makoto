@@ -1,0 +1,491 @@
+use learn_bit_tree::layout;
+use learn_failure::{made, plain, put, refuse};
+use learn_bits_words::{pack, tally, words};
+use ml_error::Error;
+use ml_set::insert;
+use ml_sort::run;
+use ml_vec::{identity, product, row_fits};
+
+const MAX_PARENTS: usize = 10;
+const MAX_SCANS: usize = 536870912;
+
+/// The rows of each cell and the subset with a set label, as bitmaps and as counts. There are
+/// `size` cells and `words` words in a bitmap.
+struct Cells {
+    size: usize,
+    words: usize,
+    all: Vec<u64>,
+    yes: Vec<u64>,
+    n: Vec<u64>,
+    p: Vec<u64>,
+}
+
+/// Count the rows of each cell.
+fn census(group: &[usize], labels: &[u64], output: u32, n: &mut [u64], p: &mut [u64])
+    requires group.len() == labels.len() && output < 64 && p.len() == n.len()
+    ensures n.len() == old(n).len() && p.len() == old(p).len()
+{
+    for i in 0..group.len()
+        invariant n.len() == old(n).len() && p.len() == old(p).len()
+    {
+        let g: usize = group[i];
+        if g < n.len() {
+            n[g] = n[g] +% 1;
+            p[g] = p[g] +% ((labels[i] >> output) & 1);
+        }
+    }
+}
+
+/// Set the bit of each row in the bitmap of its cell. With `positive`, only for a set label.
+fn collect(
+    group: &[usize],
+    labels: &[u64],
+    output: u32,
+    positive: bool,
+    size: usize,
+    words: usize,
+    out: &mut [u64],
+)
+    requires group.len() == labels.len() && labels.len() <= words * 64 && output < 64
+    requires out.len() == size * words
+    ensures out.len() == old(out).len()
+{
+    for i in 0..group.len()
+        invariant out.len() == old(out).len()
+    {
+        let g: usize = group[i];
+        let value: u64 = if positive { (labels[i] >> output) & 1 } else { 1 };
+        if g < size {
+            let at: usize = i / 64;
+            proof {
+                row_fits(g as int, size as int, words as int);
+            }
+            let k: usize = g * words + at;
+            out[k] = out[k] | (value <<% ((i % 64) as u32));
+        }
+    }
+}
+
+/// What splitting a cell of `n` rows, `p` of them positive, contributes when `high` rows and
+/// `hits` positive rows have the bit set: a gain and a balance.
+///
+/// Sample-weighted Gini reduction, omitting the common factor 2 / row_count. Use fixed point
+/// for deterministic ranking. No row count exceeds 2^16. So `d` is at most 2^32, its square
+/// with 48 more bits needs 112, and nothing wraps.
+fn term(n: u64, p: u64, high: u64, hits: u64) -> (u128, u64) {
+    if high == 0 || high >= n {
+        return (0, 0);
+    }
+    let a: u64 = n *% hits;
+    let b: u64 = p *% high;
+    let d: u64 = if a > b { a - b } else { b - a };
+    let split: u64 = high *% (n - high);
+    let den: u64 = n *% split;
+    if den == 0 {
+        return (0, 0);
+    }
+    let square: u128 = (d as u128) *% (d as u128);
+    ((square <<% 48) / (den as u128), split)
+}
+
+/// The rows of cell `g` that have the bit set, and the positive ones among them.
+fn share(feature: &[u64], all: &[u64], yes: &[u64], size: usize, w: usize, g: usize) -> (u64, u64)
+    requires feature.len() == w && all.len() == size * w && yes.len() == size * w && g < size
+{
+    proof {
+        row_fits(g as int, size as int, w as int);
+    }
+    tally(&feature, &all[g * w..g * w + w], &yes[g * w..g * w + w])
+}
+
+/// The gain and balance of one input bit over the mixed cells. There are at most 1024 cells,
+/// so the sums do not wrap either.
+fn score(feature: &[u64], cells: &Cells, size: usize, w: usize, live: &[usize]) -> (u128, u64)
+    requires feature.len() == w && cells.all.len() == size * w && cells.yes.len() == size * w
+    requires cells.n.len() == size && cells.p.len() == size
+{
+    let mut gain: u128 = 0;
+    let mut balance: u64 = 0;
+    for k in 0..live.len() {
+        let g: usize = live[k];
+        if g < size {
+            let (high, hits) = share(&feature, &cells.all, &cells.yes, size, w, g);
+            let (more, split) = term(cells.n[g], cells.p[g], high, hits);
+            gain = gain +% more;
+            balance = balance +% split;
+        }
+    }
+    (gain, balance)
+}
+
+/// The best next parent. Zero immediate gain can still reveal interactions. Require at least one
+/// real subdivision and prefer balanced splits on ties.
+fn choose(
+    columns: &[u64],
+    size: usize,
+    words: usize,
+    cells: &Cells,
+    count: usize,
+    live: &[usize],
+) -> Option<usize>
+    requires columns.len() == size * words
+    requires cells.all.len() == count * words && cells.yes.len() == count * words
+    requires cells.n.len() == count && cells.p.len() == count
+    ensures match result {
+        Some(j) => j < size,
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    let mut top: u128 = 0;
+    let mut even: u64 = 0;
+    for j in 0..size
+        invariant match best {
+            Some(k) => k < size,
+            None => true,
+        }
+    {
+        proof {
+            row_fits(j as int, size as int, words as int);
+        }
+        let (gain, balance) = score(
+            &columns[j * words..j * words + words],
+            &cells,
+            count,
+            words,
+            &live,
+        );
+        if balance > 0 && (best == None || gain > top || (gain == top && balance > even)) {
+            best = Some(j);
+            top = gain;
+            even = balance;
+        }
+    }
+    best
+}
+
+// A cell is unseen, or it has one label. The codes below stand for Rust's `Option<bool>`.
+const UNSEEN: u8 = 0;
+const LOW: u8 = 1;
+const HIGH: u8 = 2;
+
+/// Merge the pairs of cells that differ only in the bit worth `stride`. False when a pair has
+/// two labels. Preserve unseen cells when merging so missing evidence can't imply a value.
+fn merge(table: &[u8], stride: usize, out: &mut [u8]) -> bool {
+    if stride == 0 {
+        return false;
+    }
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let block: usize = i / stride;
+        let low: usize = block *% 2 *% stride +% (i % stride);
+        let high: usize = low +% stride;
+        if low >= table.len() || high >= table.len() {
+            return false;
+        }
+        let a: u8 = table[low];
+        let b: u8 = table[high];
+        if a != UNSEEN && b != UNSEEN && a != b {
+            return false;
+        }
+        out[i] = if a != UNSEEN { a } else { b };
+    }
+    true
+}
+
+/// A parent is redundant if merging its paired cells never mixes two labels.
+fn prune(parents: &[Bit], codes: Vec<u8>) -> Result<Vec<Bit>, Failure>
+    uses alloc
+{
+    let mut table = codes;
+    let mut kept: Vec<Bit> = vec_new();
+    for k in 0..parents.len()
+        invariant run(kept@, 0, kept.len())
+    {
+        let j: usize = parents.len() - 1 - k;
+        if j >= 32 {
+            return Err(plain(Error::Limit));
+        }
+        let mut merged = made(table.len() / 2, UNSEEN)?;
+        let same = merge(&table, 1usize <<% (j as u32), &mut merged);
+        if same {
+            table = merged;
+        } else {
+            let slot = insert(&mut kept, parents[j]);
+            match slot {
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(plain(e));
+                }
+            }
+        }
+    }
+    if !covered(&table) {
+        return Err(refuse(Error::Domain, "incomplete coverage of discovered parent assignments"));
+    }
+    Ok(kept)
+}
+
+/// Whether every cell has a label.
+fn covered(table: &[u8]) -> bool {
+    for i in 0..table.len() {
+        if table[i] == UNSEEN {
+            return false;
+        }
+    }
+    true
+}
+
+fn mixed(n: &[u64], p: &[u64]) -> Result<Vec<usize>, Failure>
+    uses alloc
+    requires p.len() == n.len()
+    ensures match result {
+        Ok(v) => v.len() <= n.len(),
+        Err(_) => true,
+    }
+{
+    let mut live: Vec<usize> = vec_new();
+    for g in 0..n.len()
+        invariant live.len() <= g
+    {
+        if p[g] != 0 && p[g] != n[g] {
+            put(&mut live, g)?;
+        }
+    }
+    Ok(live)
+}
+
+fn codes(n: &[u64], p: &[u64]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    requires p.len() == n.len()
+{
+    let mut table: Vec<u8> = vec_new();
+    for g in 0..n.len() {
+        put(&mut table, if n[g] == 0 { UNSEEN } else if p[g] > 0 { HIGH } else { LOW })?;
+    }
+    Ok(table)
+}
+
+/// Give each cell a child for a set bit of `feature`.
+fn refine(group: &mut [usize], feature: &[u64], level: usize)
+    requires group.len() <= feature.len() * 64 && level < 32
+    ensures group.len() == old(group).len()
+{
+    for i in 0..group.len()
+        invariant group.len() == old(group).len()
+    {
+        let value: u64 = (feature[i / 64] >> ((i % 64) as u32)) & 1;
+        if value != 0 {
+            group[i] = group[i] | (1usize <<% (level as u32));
+        }
+    }
+}
+
+/// The cells of `size` groups.
+fn divide(group: &[usize], labels: &[u64], output: u32, words: usize, size: usize) -> Result<
+    Cells,
+    Failure,
+>
+    uses alloc
+    requires group.len() == labels.len() && labels.len() <= words * 64 && output < 64
+    requires size <= 0xffffffff && words <= 0xffffffff
+{
+    let mut all = made(size * words, 0u64)?;
+    let mut yes = made(size * words, 0u64)?;
+    let mut n = made(size, 0u64)?;
+    let mut p = made(size, 0u64)?;
+    census(&group, &labels, output, &mut n, &mut p);
+    collect(&group, &labels, output, false, size, words, &mut all);
+    collect(&group, &labels, output, true, size, words, &mut yes);
+    Ok(Cells { size: size, words: words, all: all, yes: yes, n: n, p: p })
+}
+
+/// Whether the lists of `cells` have the lengths that their sizes give. They always have.
+fn regular(cells: &Cells, size: usize, words: usize) -> bool
+    requires size <= 0xffffffff && words <= 0xffffffff
+    ensures result ==> cells.all.len() == size * words && cells.yes.len() == size * words
+    ensures result ==> cells.n.len() == size && cells.p.len() == size
+{
+    let all: usize = size * words;
+    if cells.all.len() != all {
+        return false;
+    }
+    if cells.yes.len() != all {
+        return false;
+    }
+    if cells.n.len() != size {
+        return false;
+    }
+    cells.p.len() == size
+}
+
+/// What the choice of a next parent found.
+enum Step {
+    Done(Vec<Bit>),
+    Next(usize),
+}
+
+/// Refine once more: finish when no cell is mixed, or name the position of the next parent.
+fn advance(
+    columns: &[u64],
+    size: usize,
+    words: usize,
+    cells: &Cells,
+    count: usize,
+    found: &[Bit],
+    remaining: &mut usize,
+) -> Result<Step, Failure>
+    uses alloc
+    requires columns.len() == size * words && words <= 0xffffffff && count <= 0xffffffff
+    ensures match result {
+        Ok(Step::Next(j)) => j < size,
+        _ => true,
+    }
+{
+    if !regular(&cells, count, words) {
+        return Err(plain(Error::Shape));
+    }
+    let live = mixed(&cells.n, &cells.p)?;
+    if live.len() == 0 {
+        let kept = prune(&found, codes(&cells.n, &cells.p)?)?;
+        return Ok(Step::Done(kept));
+    }
+    if found.len() >= MAX_PARENTS {
+        return Err(refuse(Error::Limit, "discovery exceeded ten parents for a local map"));
+    }
+    let scans: usize = match product(columns.len(), live.len()) {
+        Some(n) => n,
+        None => usize::MAX,
+    };
+    if scans > remaining {
+        return Err(refuse(Error::Limit, "discovery exceeded the packed scan budget"));
+    }
+    remaining = remaining - scans;
+    match choose(&columns, size, words, &cells, count, &live) {
+        Some(j) => Ok(Step::Next(j)),
+        None => Err(refuse(Error::Domain, "identical input rows have conflicting outputs")),
+    }
+}
+
+/// The parents of one output bit.
+fn parents(
+    columns: &[u64],
+    bits: &[Bit],
+    size: usize,
+    words: usize,
+    labels: &[u64],
+    output: u32,
+    remaining: &mut usize,
+) -> Result<Vec<Bit>, Failure>
+    uses alloc
+    requires columns.len() == size * words && bits.len() == size
+    requires labels.len() <= words * 64 && output < 64 && words <= 0xffffffff
+{
+    let mut found: Vec<Bit> = vec_new();
+    let mut group = made(labels.len(), 0usize)?;
+    let mut count: usize = 1;
+    for level in 0..MAX_PARENTS + 1
+        invariant group.len() == labels.len() && count <= 2048
+    {
+        let cells = divide(&group, &labels, output, words, count)?;
+        let step = advance(&columns, size, words, &cells, count, &found, &mut remaining)?;
+        match step {
+            Step::Done(kept) => {
+                return Ok(kept);
+            }
+            Step::Next(j) => {
+                proof {
+                    row_fits(j as int, size as int, words as int);
+                }
+                refine(&mut group, &columns[j * words..j * words + words], level);
+                put(&mut found, bits[j])?;
+                count = if count > 1024 { 2048 } else { count * 2 };
+            }
+        }
+    }
+    Err(refuse(Error::Limit, "discovery exceeded ten parents for a local map"))
+}
+
+/// The parents of every output bit.
+fn every(
+    columns: &[u64],
+    bits: &[Bit],
+    size: usize,
+    words: usize,
+    labels: &[u64],
+    output_width: u32,
+) -> Result<Vec<Vec<Bit>>, Failure>
+    uses alloc
+    requires columns.len() == size * words && bits.len() == size
+    requires labels.len() <= words * 64 && output_width <= 64 && words <= 0xffffffff
+    ensures match result {
+        Ok(v) => v.len() == output_width,
+        Err(_) => true,
+    }
+{
+    let mut remaining: usize = MAX_SCANS;
+    let mut supports: Vec<Vec<Bit>> = vec_new();
+    for output in 0..output_width
+        invariant supports.len() == output
+    {
+        let found = parents(&columns, &bits, size, words, &labels, output, &mut remaining)?;
+        put(&mut supports, found)?;
+    }
+    Ok(supports)
+}
+
+pub fn infer(rows: &[Vec<u64>], widths: &[u32], labels: &[u64], output_width: u32) -> Result<
+    Vec<Vec<Bit>>,
+    Failure,
+> {
+    if rows.len() == 0 || rows.len() > 65536 {
+        return Err(plain(Error::Shape));
+    }
+    if labels.len() != rows.len() || output_width > 64 {
+        return Err(plain(Error::Shape));
+    }
+    let bits = layout(&widths)?;
+    let all = match identity(rows.len()) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    packed(&rows, &widths, &labels, output_width, &bits, &all)
+}
+
+/// `infer` once the bits of a record are known. `all` holds the row numbers.
+fn packed(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output_width: u32,
+    bits: &[Bit],
+    all: &[usize],
+) -> Result<Vec<Vec<Bit>>, Failure>
+    uses alloc
+    requires labels.len() <= 65536 && all.len() <= 65536 && output_width <= 64
+    requires labels.len() == all.len()
+    ensures match result {
+        Ok(v) => v.len() == output_width,
+        Err(_) => true,
+    }
+{
+    let w: usize = words(labels.len());
+    let size: usize = bits.len();
+    if size > 8388608 {
+        return Err(plain(Error::Shape));
+    }
+    let found = pack(&rows, &widths, &all, size, w)?;
+    match found {
+        Some(columns) => {
+            // Always equal. The proof does not carry the length over two layers of a match.
+            if columns.len() != size * w {
+                return Err(plain(Error::Shape));
+            }
+            every(&columns, &bits, size, w, &labels, output_width)
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}

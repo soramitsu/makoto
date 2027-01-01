@@ -1,0 +1,589 @@
+use learn_minimize_block_costs::{
+    at,
+    back,
+    below,
+    fourfold,
+    is_last,
+    less,
+    low,
+    max,
+    min,
+    records,
+    twice,
+    widest,
+};
+use learn_minimize_block_cycles::{
+    BLOCK,
+    DELAYED_REGROUP,
+    HALF_CYCLE,
+    LOCAL,
+    LONG_CYCLE,
+    PREVIEW_BATCH,
+    RECHECK,
+    RECOVERY,
+    RECOVERY_DIRECTIONS,
+    THIRD_WINDOW,
+    WIDE_HALF_CYCLE,
+    WIDTH,
+    WINDOW,
+    halfway,
+    moved,
+    turned,
+};
+use learn_minimize_block_model::midpoint;
+use learn_minimize_block_table::PROBES;
+
+/// Records in a window from this count on are frequent.
+const FEW: usize = 4;
+
+/// The largest distance of the first block of probes from the best corner.
+fn first_peak(costs: &[u128]) -> u128 {
+    widest(&costs, 3, 3 + BLOCK, low(&costs, 0, 3))
+}
+
+pub fn review_wait(costs: &[u128], best: usize) -> Option<Change> {
+    if best < RECHECK || best >= THIRD_WINDOW {
+        return None;
+    }
+    let prior: u128 = low(&costs, 0, RECHECK);
+    if less(prior, at(&costs, best)) >= first_peak(&costs) {
+        return None;
+    }
+    if records(&costs, RECHECK, THIRD_WINDOW, prior) < 2 {
+        return None;
+    }
+    if records(&costs, WINDOW, RECHECK, low(&costs, 0, WINDOW)) < FEW {
+        return None;
+    }
+    halfway(0, best, DELAYED_REGROUP)
+}
+
+/// The number of records in each window of 64 costs, and what they gained together.
+#[derive(Copy)]
+struct Progress {
+    wins: [usize; 6],
+    gains: [u128; 6],
+}
+
+fn progress(costs: &[u128]) -> Progress {
+    let mut p = Progress { wins: [0; 6], gains: [0; 6] };
+    let mut least: u128 = at(&costs, 0);
+    for i in 0..6usize {
+        let a: usize = i * WINDOW;
+        let b: usize = a + WINDOW;
+        if b <= costs.len() {
+            let after: u128 = min(least, low(&costs, a, b));
+            p.wins[i] = records(&costs, a, b, least);
+            p.gains[i] = less(least, after);
+            least = after;
+        }
+    }
+    p
+}
+
+fn plain_launch() -> Launch
+    ensures result.center == None
+{
+    Launch { center: None, cycle: None, tentative: false }
+}
+
+/// Keep the planned center.
+fn steered(radius: u32, stride: u32, period: usize) -> Launch
+    ensures result.center == None
+{
+    Launch {
+        center: None,
+        cycle: Some(Cycle { radius: radius, stride: stride, period: period }),
+        tentative: false,
+    }
+}
+
+/// Start halfway to the incumbent.
+fn half_launch(best: usize, cycle: Cycle) -> Launch {
+    Launch {
+        center: Some(Place { from: 0, to: best, halvings: 1 }),
+        cycle: Some(cycle),
+        tentative: false,
+    }
+}
+
+pub fn start_delayed(costs: &[u128], best: usize) -> Launch {
+    if costs.len() < RECOVERY {
+        return plain_launch();
+    }
+    let p: Progress = progress(&costs);
+    let peak: u128 = first_peak(&costs);
+    if costs.len() == RECOVERY {
+        return launch_early(&costs, best, p, peak);
+    }
+    launch_late(best, p, peak)
+}
+
+/// The start at 256 measurements.
+fn launch_early(costs: &[u128], best: usize, p: Progress, peak: u128) -> Launch {
+    let strong: u128 = twice(peak);
+    if p.wins[1] >= FEW && p.wins[2] >= p.wins[1] && p.gains[2] < p.gains[1] && p.wins[3] == 0 {
+        // Smaller gains despite sustained records, then a complete stop. Keep half the winning
+        // displacement for a long cycle.
+        return half_launch(best, LONG_CYCLE);
+    }
+    let gained: u128 = less(at(&costs, 0), low(&costs, 0, costs.len()));
+    let steady: bool = p.wins[0] >= FEW && p.wins[1] >= FEW && p.wins[2] >= FEW && p.wins[3] >= FEW;
+    if gained < twice(strong) && steady {
+        // A steady stream of small records favors keeping the same axis grouping longer.
+        return steered(45, 140, 32);
+    }
+    let initial: u128 = low(&costs, 0, 3);
+    let joint: u128 = min(at(&costs, 3 + BLOCK), at(&costs, 4 + BLOCK));
+    if less(initial, joint) > peak && p.gains[1] > 0 && p.gains[1] < peak / 2 {
+        if p.wins[2] >= FEW && p.gains[3] > strong {
+            // Keep the wider schedule if the second batch would put every probe back at its
+            // center.
+            return Launch { center: None, cycle: Some(LOCAL), tentative: true };
+        }
+    }
+    plain_launch()
+}
+
+/// The start at 384 measurements, by the first rules that need no totals.
+fn launch_late(best: usize, p: Progress, peak: u128) -> Launch {
+    // One isolated gain, then frequent records through the final three windows. Return to the
+    // midpoint and keep the same grouping for longer if progress had already recovered in window
+    // three.
+    if p.wins[1] == 1 && p.wins[3] >= FEW && p.wins[4] >= FEW && p.wins[5] >= FEW {
+        if p.wins[2] >= FEW {
+            return steered(50, 150, 64);
+        }
+        return Launch { center: None, cycle: Some(RECOVERY_DIRECTIONS), tentative: false };
+    }
+    // After frequent early records the last two productive windows can differ sharply in gain
+    // despite a declining record count. Keep half the displacement. When the larger gain came
+    // first, refresh the signs sooner to break the subsequent stall.
+    if p.wins[1] >= FEW && p.wins[3] >= FEW && p.wins[4] >= 2 && p.wins[4] < p.wins[3] {
+        let less_gain: u128 = min(p.gains[3], p.gains[4]);
+        let more_gain: u128 = max(p.gains[3], p.gains[4]);
+        if p.wins[5] == 0 && less_gain < peak / 2 && more_gain > peak {
+            let later: bool = p.gains[4] > peak;
+            return half_launch(best, if later { DELAYED_REGROUP } else { RECOVERY_DIRECTIONS });
+        }
+    }
+    launch_by_totals(best, p, trend(p, peak))
+}
+
+/// How the last four windows compare: the variables of Rust `start_delayed` with their names.
+#[derive(Copy)]
+struct Trend {
+    peak: u128,
+    strong: u128,
+    middle: u128,
+    recent: u128,
+    renewed: bool,
+    fading: bool,
+    slowed: bool,
+    sustained: bool,
+    stalled: bool,
+    isolated: bool,
+    rebound: bool,
+    stopped: bool,
+}
+
+/// `x + y`, or the greatest value when that is less. The gains of one search never add up to
+/// more than its first cost.
+fn sum(x: u128, y: u128) -> u128 {
+    if x > u128::MAX - y { u128::MAX } else { x + y }
+}
+
+fn trend(p: Progress, peak: u128) -> Trend {
+    let strong: u128 = twice(peak);
+    let middle: u128 = sum(p.gains[2], p.gains[3]);
+    let recent: u128 = sum(p.gains[4], p.gains[5]);
+    let slowed: bool = middle > strong && recent < middle;
+    Trend {
+        peak: peak,
+        strong: strong,
+        middle: middle,
+        recent: recent,
+        renewed: p.wins[1] < FEW && p.gains[4] / 2 >= peak,
+        fading: p.gains[3] < p.gains[2] && p.wins[4] >= 2 && p.wins[5] < p.wins[4],
+        slowed: slowed,
+        sustained: slowed && p.wins[2] >= FEW,
+        stalled: slowed && p.wins[3] >= FEW && p.wins[5] == 0,
+        isolated: p.wins[4] == 1 && p.wins[5] == 1,
+        // After a flat window, look for two bursts of records with a quieter window between
+        // them. One late win is insufficient.
+        rebound: p.wins[2] == 0 && p.wins[3] >= FEW && p.wins[4] < FEW && p.wins[5] >= FEW,
+        // Two adjacent windows can expose a stall hidden by the total gain. After two strong
+        // windows, a complete stop takes priority.
+        stopped: p.gains[3] > peak && p.gains[4] > peak && p.wins[5] == 0,
+    }
+}
+
+fn launch_by_totals(best: usize, p: Progress, t: Trend) -> Launch {
+    // More records after a long stall or more records for less gain after a strong window support
+    // a halfway restart. Use the longer step if progress resumed before the final pair.
+    let restarting: bool = p.wins[1] == 0
+        && p.wins[2] == 0
+        && t.middle < t.peak
+        && p.wins[5] >= FEW;
+    let shrinking: bool = p.gains[3] > t.strong && p.gains[5] < p.gains[4];
+    if p.wins[5] > p.wins[4] && (restarting || shrinking) {
+        let stride: u32 = if restarting && p.wins[3] > 0 { 140 } else { 125 };
+        return half_launch(best, Cycle { radius: 45, stride: stride, period: 32 });
+    }
+    // A recovery after a full stall followed by dwindling records calls for a local search at the
+    // measured incumbent.
+    if t.renewed && p.wins[2] == 0 && p.wins[3] >= FEW && p.wins[5] < FEW {
+        return Launch {
+            center: Some(Place { from: best, to: best, halvings: 0 }),
+            cycle: Some(Cycle { radius: 35, stride: 125, period: 16 }),
+            tentative: false,
+        };
+    }
+    match launch_cycle(p, t) {
+        Some(c) => {
+            // Even after sustained progress, favor the winner when the last two gains are
+            // isolated and the second one is larger.
+            let mut more: bool = true;
+            if !t.stopped {
+                if t.sustained {
+                    more = t.isolated && p.gains[5] > p.gains[4];
+                } else {
+                    // When already frequent records keep accelerating after a recovery, use the
+                    // wider halfway start for the joint search.
+                    let accelerating: bool = t.renewed
+                        && p.wins[4] >= 2 * FEW
+                        && p.wins[5] > p.wins[4];
+                    more = !t.fading && !accelerating;
+                }
+            }
+            let halvings: u32 = if more { 2 } else { 1 };
+            Launch {
+                center: Some(Place { from: 0, to: best, halvings: halvings }),
+                cycle: Some(c),
+                tentative: false,
+            }
+        }
+        None => launch_from_midpoint(p, t),
+    }
+}
+
+/// The cycle for a start near the incumbent, or none to keep the midpoint start.
+fn launch_cycle(p: Progress, t: Trend) -> Option<Cycle> {
+    if t.stopped {
+        return Some(LOCAL);
+    }
+    if t.sustained {
+        // Sustained mid-sweep progress followed by smaller gains.
+        return Some(Cycle { radius: 45, stride: 140, period: 64 });
+    }
+    if t.fading || t.renewed {
+        // A shrinking gain followed by fewer wins calls for a smaller stride. If substantial
+        // progress resumed after a slow start, retain more displacement and use a longer cycle of
+        // signs.
+        let period: usize = if t.fading { 32 } else { 64 };
+        return Some(Cycle { radius: 50, stride: 125, period: period });
+    }
+    if p.gains[1] > twice(t.strong) && t.middle < t.strong && t.recent < t.strong {
+        if p.wins[4] >= FEW && p.wins[5] >= FEW {
+            // Two pairs of windows gained less together than the second window alone. Frequent
+            // small records favor retaining more of the winner but refreshing the signs after
+            // half a cycle.
+            return Some(WIDE_HALF_CYCLE);
+        }
+    }
+    if t.slowed && p.gains[3] < p.gains[2] && t.isolated {
+        // Only isolated records in both final windows. Retain most of the incumbent displacement
+        // and regroup immediately.
+        return Some(DELAYED_REGROUP);
+    }
+    if t.stalled || t.rebound {
+        // Keep more of a late improvement with a smaller radius.
+        return Some(LOCAL);
+    }
+    if p.wins[1] >= FEW && p.wins[3] >= FEW && p.gains[3] > t.peak && t.middle <= t.strong {
+        if t.recent <= t.strong {
+            // Most of a modest middle gain came in the fourth window, with no strong recovery
+            // since. Keep three quarters of the displacement. If the fifth window already gained
+            // more than one probe response, progress has since slowed. Take the shorter step in
+            // that case and the longest on a rising gain.
+            let stride: u32 = if p.gains[4] > t.peak {
+                125
+            } else {
+                if p.gains[5] > p.gains[4] { 150 } else { 140 }
+            };
+            return Some(Cycle { radius: 40, stride: stride, period: 64 });
+        }
+    }
+    if t.slowed && p.wins[3] >= FEW && p.gains[3] > t.strong && t.recent > t.peak / 2 {
+        if p.gains[5] < t.peak {
+            // A strong fourth window slowed to less than one probe response in the final window.
+            // Take a longer step after an isolated win.
+            if p.wins[5] == 1 {
+                return Some(Cycle { radius: 40, stride: 140, period: 64 });
+            }
+            return Some(LOCAL);
+        }
+    }
+    if p.wins[2] >= 2 && p.wins[5] >= 2 && t.middle < t.strong && t.recent < t.peak {
+        // Repeated records with little overall progress.
+        return Some(LOCAL);
+    }
+    None
+}
+
+/// Keep the midpoint start. After a flat third window and several small late records, refresh the
+/// signs sooner. Frequent records throughout instead support a wider probe and the full cycle.
+/// Neither case moves the center.
+fn launch_from_midpoint(p: Progress, t: Trend) -> Launch {
+    if p.wins[2] == 0 && t.middle <= t.peak / 2 && t.recent < t.strong {
+        if p.wins[4] >= FEW || p.wins[5] >= FEW || p.wins[4] + p.wins[5] >= FEW {
+            return Launch { center: None, cycle: Some(WIDE_HALF_CYCLE), tentative: false };
+        }
+    }
+    if p.wins[1] >= FEW && p.wins[2] >= FEW && p.wins[3] >= FEW && p.wins[4] >= FEW {
+        if p.wins[5] >= FEW {
+            return steered(50, 125, 64);
+        }
+    }
+    plain_launch()
+}
+
+/// The least cost of the 16 probes before row `end`.
+fn least_before(costs: &[u128], end: usize) -> u128 {
+    low(&costs, back(end, PROBES), end)
+}
+
+/// How many of the 16 probes before row `end` beat the midpoint of the box.
+fn wins_before(costs: &[u128], end: usize) -> usize {
+    below(&costs, back(end, PROBES), end, at(&costs, 0))
+}
+
+fn waiting() -> Regroup
+    ensures result.change == None
+{
+    Regroup { change: None, extend: false }
+}
+
+fn answered(change: Option<Change>) -> Regroup
+    ensures result.change == change
+{
+    Regroup { change: change, extend: false }
+}
+
+pub fn regroup_delayed(
+    costs: &[u128],
+    s: State,
+    best: usize,
+    axes: usize,
+    period: usize,
+    extended: bool,
+) -> Regroup {
+    if costs.len() == 0 {
+        return waiting();
+    }
+    let random: bool = period == 0;
+    let local: bool = best < s.start;
+    if s.batch == 2
+        && local
+        && best >= back(s.start, PROBES)
+        && random
+        && retained(&costs, s, best) {
+        return answered(halfway(0, best, RECOVERY_DIRECTIONS));
+    }
+    if s.batch == PREVIEW_BATCH && local && random {
+        if overtaken(&costs, s) {
+            return answered(turned(RECOVERY_DIRECTIONS));
+        }
+        return waiting();
+    }
+    if s.batch == 4 && local {
+        return answered(fourth_batch(&costs, best, random));
+    }
+    if s.batch == 2 * PREVIEW_BATCH && local && period == WINDOW / 2 && crossed(&costs, s) {
+        return answered(turned(HALF_CYCLE));
+    }
+    let whole: bool = costs.len() == s.start + s.batch * WIDTH;
+    if s.batch == 8 && local && whole && approached(&costs, s, best) {
+        return answered(turned(Cycle { radius: 40, stride: 140, period: 64 }));
+    }
+    // Include a retraced third center, but leave longer cycles alone at the later review.
+    if !random && period != PROBES {
+        return waiting();
+    }
+    if s.batch == ceiling(axes, 4 * PROBES) && whole && is_last(&costs, best) {
+        // After a flat third window, wait for two successive measured centers to set records. At
+        // a quarter probe per axis we can keep the winning center and change signs without a
+        // restart.
+        let previous: usize = back(best, WIDTH);
+        if at(&costs, previous) < low(&costs, 0, previous) {
+            if low(&costs, RECHECK, THIRD_WINDOW) >= low(&costs, 0, RECHECK) {
+                return answered(turned(Cycle { radius: 35, stride: 90, period: 64 }));
+            }
+        }
+    }
+    let half: usize = ceiling(axes, 2 * PROBES);
+    if extended && s.batch >= 4 && s.batch - 4 == half {
+        // A winning center warrants a longer step at the same ratio of step to probe radius.
+        if is_last(&costs, best) {
+            return answered(turned(Cycle { radius: 60, stride: 150, period: 64 }));
+        }
+        return answered(turned(Cycle { radius: 40, stride: 100, period: 64 }));
+    }
+    // A deferred center (or a subsequent blend) changes row offsets.
+    if s.batch != half || !whole || local {
+        return waiting();
+    }
+    half_review(&costs, s, best)
+}
+
+/// `n / k`, rounded up.
+fn ceiling(n: usize, k: usize) -> usize
+    requires k > 0
+{
+    if n % k == 0 { n / k } else { n / k + 1 }
+}
+
+/// A late local record survived two full batches, and both fits improved but retained less than
+/// an eighth of the local gain. Recover halfway toward the winner and rebalance the axes.
+fn retained(costs: &[u128], s: State, best: usize) -> bool {
+    let center: u128 = at(&costs, 0);
+    let first: usize = s.start + PROBES;
+    let u: u128 = at(&costs, first);
+    let v: u128 = at(&costs, first + WIDTH);
+    if u >= center || v >= u || less(center, v) >= less(center, at(&costs, best)) / 8 {
+        return false;
+    }
+    wins_before(&costs, first) <= PROBES / 2
+}
+
+/// With three improving fits, keep the latest center if it finally beat the first probe winner,
+/// while the best probe itself retreated. All three fits still lost to their probes.
+fn overtaken(costs: &[u128], s: State) -> bool {
+    let first: usize = s.start + PROBES;
+    let second: usize = first + WIDTH;
+    let third: usize = second + WIDTH;
+    let u: u128 = at(&costs, first);
+    let v: u128 = at(&costs, second);
+    let w: u128 = at(&costs, third);
+    if v >= u || w >= v {
+        return false;
+    }
+    let a: u128 = least_before(&costs, first);
+    let c: u128 = least_before(&costs, third);
+    least_before(&costs, second) < c && c < w && w < a && a < v
+}
+
+/// Four complete batches after a delayed start, the incumbent can still be far ahead. Require the
+/// first three probe winners to improve in sequence before acting on a reversal.
+fn fourth_batch(costs: &[u128], best: usize, random: bool) -> Option<Change> {
+    let fourth: usize = back(costs.len(), 1);
+    let third: usize = back(fourth, WIDTH);
+    let second: usize = back(third, WIDTH);
+    let first: usize = back(second, WIDTH);
+    let latest: u128 = least_before(&costs, fourth);
+    let peak: u128 = least_before(&costs, third);
+    let prior: u128 = least_before(&costs, second);
+    if peak >= prior || prior >= least_before(&costs, first) {
+        return None;
+    }
+    let count: usize = wins_before(&costs, first);
+    let fit: u128 = at(&costs, fourth);
+    let before: u128 = at(&costs, third);
+    let mut cycle: Cycle = DELAYED_REGROUP;
+    if random && count >= PROBES / 2 {
+        // With broad and growing support, a reversal in either the fits or the best probes breaks
+        // the improving trend.
+        let next: usize = wins_before(&costs, second);
+        if count >= next
+            || next >= wins_before(&costs, third)
+            || (latest <= peak && fit <= before) {
+            return None;
+        }
+    } else {
+        // With sparse early wins, require a worse probe winner against an improving fit.
+        if count < 1 || count >= PROBES / 4 || latest <= peak || fit >= before {
+            return None;
+        }
+        cycle = Cycle { radius: 50, stride: 140, period: 64 };
+    }
+    if fit >= latest { moved(best, cycle) } else { turned(cycle) }
+}
+
+/// A fading sweep already uses balanced signs. If six improving centers still trail the local
+/// winner, narrow the radius when the latest fit overtakes its probes as their winner retreats.
+fn crossed(costs: &[u128], s: State) -> bool {
+    let latest: usize = back(costs.len(), 1);
+    let before: usize = back(latest, WIDTH);
+    if back(costs.len(), s.start) < 2 * WIDTH {
+        return false;
+    }
+    let winner: u128 = least_before(&costs, before);
+    if winner >= at(&costs, before) {
+        return false;
+    }
+    if least_before(&costs, latest) <= max(winner, at(&costs, latest)) {
+        return false;
+    }
+    let batches: usize = back(costs.len(), s.start) / WIDTH;
+    if batches == 0 || batches > 0x1000000 {
+        return false;
+    }
+    let mut row: usize = s.start + PROBES;
+    for k in 1..batches
+        invariant row <= s.start + WIDTH * k
+    {
+        if at(&costs, row) <= at(&costs, row + WIDTH) {
+            return false;
+        }
+        row = row + WIDTH;
+    }
+    true
+}
+
+/// A large gain before the switch can hide progress in the probes. Look for three improving probe
+/// winners, crossing halfway back to the incumbent on the third. If all three fits lost to their
+/// probes but both latest fits won, keep the latest center and start a fresh cycle of directions.
+fn approached(costs: &[u128], s: State, best: usize) -> bool {
+    let goal: u128 = midpoint(at(&costs, 0), at(&costs, best));
+    let first: usize = s.start + PROBES;
+    let second: usize = first + WIDTH;
+    let third: usize = second + WIDTH;
+    let a: u128 = least_before(&costs, first);
+    let b: u128 = least_before(&costs, second);
+    let c: u128 = least_before(&costs, third);
+    if c >= goal || b <= goal || a <= b {
+        return false;
+    }
+    if a >= at(&costs, first) || b >= at(&costs, second) || c >= at(&costs, third) {
+        return false;
+    }
+    let last: usize = back(costs.len(), 1);
+    let before: usize = back(last, WIDTH);
+    at(&costs, last) < least_before(&costs, last)
+        && at(&costs, before) < least_before(&costs, before)
+}
+
+/// The review at half a probe per axis. Allow two windows of four batches to recover the local
+/// winner. This requires an eighth of its gain per batch.
+fn half_review(costs: &[u128], s: State, best: usize) -> Regroup {
+    let n: usize = costs.len();
+    let prior: u128 = low(&costs, 0, s.start);
+    let seventh: usize = s.start + 6 * WIDTH;
+    let before: u128 = low(&costs, s.start, seventh);
+    let burst: u128 = low(&costs, seventh, seventh + WIDTH);
+    if before < prior || less(before, burst) <= less(at(&costs, 0), prior) / 8 {
+        return waiting();
+    }
+    if low(&costs, seventh + WIDTH, seventh + 2 * WIDTH) <= burst {
+        return waiting();
+    }
+    // Regroup promptly if progress has already more than halved. Otherwise finish one more window
+    // before changing directions.
+    let window: usize = back(n, 8 * WIDTH);
+    let a: u128 = low(&costs, 0, window);
+    let b: u128 = min(a, low(&costs, window, back(n, 4 * WIDTH)));
+    if twice(less(b, at(&costs, best))) >= less(a, b) {
+        return Regroup { change: None, extend: true };
+    }
+    answered(turned(Cycle { radius: 40, stride: 120, period: 16 }))
+}

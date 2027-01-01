@@ -1,0 +1,182 @@
+use ml_error::Error;
+use ml_paint::Rgba;
+use ml_plot_model::Mark;
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Pattern, Theme};
+use ml_shapes::Marker;
+
+/// Which panels have the same range on an axis. Shared axes show their numbers and their name only
+/// at the edge of the figure.
+#[derive(Copy)]
+pub enum Share {
+    Apart,
+    /// The x axes of a column of panels, or the y axes of a row.
+    Grid,
+    /// All panels.
+    All,
+}
+
+/// Where the names of the series stand.
+#[derive(Copy)]
+pub enum Place {
+    /// Within the panel where they cover no data, and beside or above it if there is no such
+    /// place. Nothing is shown for a single series, or if an earlier panel has shown all of them.
+    Auto,
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+    /// To the right of the panel.
+    Beside,
+    /// In rows above the panel.
+    Above,
+    /// Each name at the right end of its line.
+    Ends,
+    Hidden,
+}
+
+/// The settings of one axis.
+pub struct Axis {
+    /// The name in markup.
+    pub label: Vec<u8>,
+    pub scale: Scale,
+    /// Ends that the caller has chosen.
+    pub low: Option<f64>,
+    pub high: Option<f64>,
+    pub reversed: bool,
+    /// The names of categories, in markup.
+    pub names: Vec<Vec<u8>>,
+    /// Whether the caller has chosen the ticks, and which.
+    pub chosen: bool,
+    pub ticks: Vec<f64>,
+}
+
+/// One set of axes.
+pub struct Panel {
+    /// The place in the grid from the top left, and how many rows and columns it covers.
+    pub row: usize,
+    pub col: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub title: Vec<u8>,
+    pub x: Axis,
+    pub y: Axis,
+    /// The name of the colour bar.
+    pub values: Vec<u8>,
+    /// Whether there is a colour bar for marks whose colours stand for values.
+    pub bar: bool,
+    pub legend: Place,
+    /// Whether the x axis stands on the left side and the y axis lies below.
+    pub turned: bool,
+    /// Whether a unit is as long on both axes.
+    pub equal: bool,
+    /// Whether the lines of the axes and the frame are drawn.
+    pub lines: bool,
+}
+
+/// Marks that belong together, and the look that they share where it is not that of the theme.
+pub struct Series {
+    pub name: Vec<u8>,
+    /// The place in the order of colours and shapes.
+    pub slot: usize,
+    pub color: Option<Rgba>,
+    pub marker: Option<Marker>,
+    pub pattern: Option<Pattern>,
+}
+
+/// The series of a mark that has none, such as a reference line.
+pub const ALONE: usize = 1000000000;
+
+/// A figure under construction: a theme, a grid of panels, and marks in them. `drawn` and `scene`,
+/// which do not change it, lay it out and draw it.
+///
+/// The methods that add something return nothing. The first one that fails records the reason, which
+/// `drawn` returns: `Error::Shape` for columns whose lengths do not agree, `Error::Format` for a
+/// mistake in the markup of a text, `Error::Domain` for a number that makes no sense and
+/// `Error::Memory`. Missing and infinite values in data are no mistakes. They leave gaps,
+/// and a value between two gaps of a line is a dot.
+///
+/// Settings of axes and titles belong to the present panel, which is the one that `panel` named
+/// last. Settings of the look belong to the mark that was added last, or right after `series` to the
+/// whole series.
+pub struct Figure {
+    pub theme: Theme,
+    pub rows: usize,
+    pub cols: usize,
+    pub panels: Vec<Panel>,
+    pub marks: Vec<Mark>,
+    pub series: Vec<Series>,
+    /// The present panel, and the series that is open.
+    pub here: usize,
+    pub open: Option<usize>,
+    /// How many marks there were when the series was opened.
+    pub before: usize,
+    pub share_x: Share,
+    pub share_y: Share,
+    /// Whether panels are numbered by letters.
+    pub letters: bool,
+    pub heading: Vec<u8>,
+    pub title: Vec<u8>,
+    pub about: Vec<u8>,
+    pub fault: Option<Error>,
+}
+
+impl Figure {
+    /// A figure with one panel.
+    pub fn new(theme: Theme) -> Figure
+        uses alloc;
+
+    /// Divide the page into rows and columns. Call it before `panel`. More than 100 of either are
+    /// `Error::Limit`.
+    pub fn panels(&mut self, rows: usize, cols: usize);
+
+    /// Go to the panel in a row and a column from 0, at the top left, and close the series. A cell
+    /// that is never named stays empty. A place outside the grid is `Error::Domain`.
+    pub fn panel(&mut self, row: usize, col: usize)
+        uses alloc;
+
+    /// Let the panel cover several rows and columns, from its place to the right and down.
+    pub fn spanning(&mut self, rows: usize, cols: usize);
+
+    /// Let panels have the same range on their x axes, or on their y axes. Only the first of a row or the
+    /// lowest of a column shows the numbers, unless the plots are not in line.
+    pub fn share_x(&mut self, how: Share);
+    pub fn share_y(&mut self, how: Share);
+
+    /// Number the panels by bold letters, a, b and so on, in the order of their creation.
+    pub fn letters(&mut self);
+
+    /// A title over all panels, in markup.
+    pub fn heading(&mut self, text: &[u8])
+        uses alloc;
+
+    /// A title and a description for readers of the file, in UTF-8. They are not drawn, and not in
+    /// markup. A byte that is not UTF-8 becomes U+FFFD.
+    pub fn describe(&mut self, title: &[u8], about: &[u8])
+        uses alloc;
+
+    /// Begin a series, or continue the one of this name. All marks until the next `series` or
+    /// `panel` belong to it: they have its colour and shape, and one common entry in the legend. The
+    /// name is in markup. A name keeps its colour in every panel.
+    ///
+    /// A mark outside a series has a colour of its own. Errors, bands and
+    /// rugs without a series go with the mark before them or, if they come first, with the next. And all boxes, violins, strips and swarms of a panel go together.
+    pub fn series(&mut self, name: &[u8])
+        uses alloc;
+
+    /// Record a failure, unless there is one already.
+    pub fn failed(&mut self, e: Error);
+}
+
+/// An axis without settings.
+pub fn axis() -> Axis;
+
+/// A copy of a text in markup, or `Error::Format` for a mistake in it.
+pub fn checked(t: &Theme, text: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc;
+
+/// The first place in the order of colours for a new series of a panel, with a name or without.
+pub fn free_slot(series: &[Series], marks: &[Mark], panel: usize, named: bool) -> usize;
+
+/// A series that looks as the theme says.
+pub fn unstyled(name: Vec<u8>, slot: usize) -> Series;

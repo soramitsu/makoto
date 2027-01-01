@@ -1,0 +1,312 @@
+use ml_plot::{Place, Share};
+use ml_plot_gallery_data::{at, evenly, exponential, line_of, noisy, normals, summary};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Frame, Grid, Pattern, column, page, talk};
+use ml_random::{Rng, seeded};
+use ml_shapes::Marker;
+use ml_vec::push;
+
+/// Steps with a rug, and stems.
+pub fn survival() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(20);
+    let mut t = page();
+    t.height = 170.0;
+    let mut f = Figure::new(t);
+    f.panels(1, 2);
+    f.letters();
+    f.panel(0, 0);
+    for k in 0..2usize {
+        if k == 0 {
+            f.series("Standard care");
+        } else {
+            f.series("With exercise");
+        }
+        let mut x: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        push(&mut x, 0.0)?;
+        push(&mut y, 1.0)?;
+        let mut when: f64 = 0.0;
+        for i in 0..40usize {
+            let e = ml_draw::exponential(&mut g);
+            when += e * (0.55 + 0.35 * k as% f64);
+            push(&mut x, when)?;
+            push(&mut y, 1.0 - 0.02 * (i + 1) as% f64)?;
+        }
+        f.steps(&x, &y);
+        f.rug(&x);
+    }
+    f.y_range(0.0, 1.0);
+    f.x_label("Years since diagnosis");
+    f.y_label("Fraction alive");
+    f.panel(0, 1);
+    let n = evenly(0.0, 24.0, 25)?;
+    let mut h: Vec<f64> = vec_new();
+    for i in 0..25usize {
+        push(&mut h, ml_trig::cos(0.7 * i as% f64) * ml_exp::exp(-0.12 * i as% f64))?;
+    }
+    f.stems(&n, &h);
+    f.level(0.0);
+    f.x_label("Lag");
+    f.y_label("Autocorrelation");
+    Ok(f)
+}
+
+/// Bars of three series side by side with errors, and a stack.
+pub fn bars() -> Result<Figure, Error> {
+    let mut t = page();
+    t.height = 190.0;
+    let mut f = Figure::new(t);
+    f.panels(1, 2);
+    f.letters();
+    f.panel(0, 0);
+    let a = [4.1, 5.6, 3.2, 6.4];
+    let b = [5.0, 6.9, 4.6, 6.1];
+    let c = [6.2, 8.3, 4.4, 7.7];
+    let e = [0.4, 0.5, 0.35, 0.6];
+    let x = [0.0, 1.0, 2.0, 3.0];
+    f.series("2019");
+    f.bars(&a);
+    f.errors(&x, &a, &e);
+    let ink = f.theme.ink;
+    f.color(ink);
+    f.series("2020");
+    f.bars(&b);
+    f.errors(&x, &b, &e);
+    f.color(ink);
+    f.series("2021");
+    f.bars(&c);
+    f.errors(&x, &c, &e);
+    f.color(ink);
+    f.x_names("North|East|South|West");
+    f.y_label("Yield (t ha^-1)");
+    f.panel(0, 1);
+    f.series("Solar");
+    f.bars(&a);
+    f.series("Wind");
+    f.bars(&b);
+    f.stack();
+    f.series("Hydro");
+    f.bars(&c);
+    f.stack();
+    f.x_names("North|East|South|West");
+    f.y_label("Generation (TWh)");
+    Ok(f)
+}
+
+/// Lying bars of both signs with long names.
+pub fn lying() -> Result<Figure, Error> {
+    let mut f = Figure::new(column());
+    let gain = [0.42, 0.31, 0.12, -0.05, -0.18, -0.27];
+    f.bars(&gain);
+    f.sideways();
+    f.x_names(
+        "Mean radius of the cell nucleus|Texture|Perimeter|Smoothness|Compactness|Fractal dimension",
+    );
+    f.y_label("Change of log odds");
+    Ok(f)
+}
+
+/// Two distributions as histograms with their densities, in a frame.
+pub fn histograms() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(23);
+    let mut t = column();
+    t.frame = Frame::Box;
+    let mut f = Figure::new(t);
+    let edges = evenly(-4.0, 6.0, 41)?;
+    let grid = evenly(-4.0, 6.0, 201)?;
+    for k in 0..2usize {
+        if k == 0 {
+            f.series("Control");
+        } else {
+            f.series("Mutant");
+        }
+        let mean = 2.0 * k as% f64;
+        let x = normals(&mut g, 1500, mean, 1.0)?;
+        let mut counts: Vec<f64> = vec_new();
+        for i in 0..40usize {
+            let mut n: f64 = 0.0;
+            for j in 0..x.len() {
+                if at(&x, j) >= at(&edges, i) && at(&x, j) < at(&edges, i + 1) {
+                    n += 1.0;
+                }
+            }
+            push(&mut counts, n)?;
+        }
+        f.histogram(&edges, &counts);
+        let mut y: Vec<f64> = vec_new();
+        for i in 0..grid.len() {
+            let z = at(&grid, i) - mean;
+            push(&mut y, 1500.0 * 0.25 * 0.3989422804014327 * ml_exp::exp(-0.5 * z * z))?;
+        }
+        f.line(&grid, &y);
+    }
+    f.x_label("Expression (log_2 fold change)");
+    f.y_label("Cells");
+    Ok(f)
+}
+
+/// The same groups as boxes, violins, a strip and swarms.
+pub fn spreads() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(24);
+    let mut f = Figure::new(page());
+    f.panels(2, 2);
+    f.letters();
+    f.share_y(Share::Grid);
+    for p in 0..4usize {
+        f.panel(p / 2, p % 2);
+        for k in 0..4usize {
+            let mean = 10.0 + 2.0 * k as% f64;
+            let x = normals(&mut g, 60, mean, 1.0 + 0.6 * k as% f64)?;
+            let where_at = k as% f64;
+            let s = summary(&x)?;
+            match p {
+                0 => f.box_plot(where_at, &s.five, &s.outliers),
+                1 => {
+                    f.violin(where_at, &s.grid, &s.density);
+                    f.swarm(where_at, &x);
+                    f.size(1.6);
+                }
+                2 => f.strip(where_at, &x),
+                _ => f.swarm(where_at, &x),
+            }
+        }
+        f.x_names("Vehicle|1 mg|3 mg|10 mg");
+        f.y_label("Latency (s)");
+    }
+    Ok(f)
+}
+
+/// Axes on a symmetric logarithmic scale, a root scale and backwards.
+pub fn scales() -> Result<Figure, Error> {
+    let mut t = page();
+    t.height = 170.0;
+    let mut f = Figure::new(t);
+    f.panels(1, 3);
+    f.letters();
+    f.panel(0, 0);
+    let x = evenly(-3.0, 3.0, 121)?;
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut y, at(&x, i) * ml_exp::exp(2.5 * f64_abs(at(&x, i))))?;
+    }
+    f.line(&x, &y);
+    f.y_scale(Scale::SymLog(1.0));
+    f.x_label("Voltage (V)");
+    f.y_label("Current (nA)");
+    f.panel(0, 1);
+    let u = evenly(0.0, 50.0, 101)?;
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..u.len() {
+        push(&mut v, 90.0 * ml_exp::exp(-0.09 * at(&u, i)) + 0.5)?;
+    }
+    f.area(&u, &v);
+    f.y_scale(Scale::Sqrt);
+    f.x_label("Distance (\\mu m)");
+    f.y_label("Counts");
+    f.panel(0, 2);
+    let w = evenly(0.0, 4000.0, 81)?;
+    let c = line_of(&w, 28.0, -0.0061)?;
+    f.line(&c, &w);
+    f.y_range(4000.0, 0.0);
+    f.x_label("Temperature (\\degree C)");
+    f.y_label("Depth (m)");
+    Ok(f)
+}
+
+/// Spans, reference lines, notes and a line with gaps.
+pub fn spans() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(26);
+    let x = evenly(0.0, 100.0, 301)?;
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        let u = at(&x, i);
+        let mut v = 60.0 + 6.0 * ml_trig::sin(0.35 * u);
+        if u > 40.0 && u < 60.0 {
+            v += 14.0;
+        }
+        if u > 71.0 && u < 77.0 {
+            v = 0.0 / 0.0;
+        }
+        push(&mut y, v)?;
+    }
+    let z = noisy(&mut g, &y, 1.2, false)?;
+    let mut f = Figure::new(column());
+    f.upright_span(40.0, 60.0);
+    f.line(&x, &z);
+    f.level(80.0);
+    f.note(41.0, 92.0, "Stimulus");
+    f.pointer(74.0, 62.0, 4.0, -26.0, "Electrode lost");
+    f.y_range(45.0, 95.0);
+    f.x_label("Time (s)");
+    f.y_label("Heart rate (min^-1)");
+    Ok(f)
+}
+
+/// A slide.
+pub fn slide() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(27);
+    let mut f = Figure::new(talk());
+    let x = evenly(2012.0, 2024.0, 13)?;
+    for k in 0..3usize {
+        match k {
+            0 => f.series("Batteries"),
+            1 => f.series("Solar modules"),
+            _ => f.series("Wind turbines"),
+        }
+        let rate: f64 = match k {
+            0 => -0.16,
+            1 => -0.12,
+            _ => -0.03,
+        };
+        let since = line_of(&x, -2012.0, 1.0)?;
+        let y = exponential(&since, 100.0, rate)?;
+        let z = noisy(&mut g, &y, 0.04, true)?;
+        f.line(&x, &z);
+        f.scatter(&x, &z);
+    }
+    f.legend(Place::Ends);
+    f.title("Prices have fallen by up to 85% since 2012");
+    f.y_label("Price, 2012 = 100");
+    f.y_range(0.0, 0.0 / 0.0);
+    Ok(f)
+}
+
+/// A wide panel over two others, in a grid, with chosen looks.
+pub fn layout() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(28);
+    let mut t = page();
+    t.height = 280.0;
+    t.grid = Grid::Level;
+    let mut f = Figure::new(t);
+    f.panels(2, 3);
+    f.letters();
+    f.panel(0, 0);
+    f.spanning(1, 3);
+    let x = evenly(0.0, 30.0, 601)?;
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        let u = at(&x, i);
+        push(&mut y, ml_trig::sin(1.7 * u) + ml_trig::sin(1.9 * u))?;
+    }
+    f.title("Beats of two tones");
+    f.line(&x, &y);
+    f.width(0.75);
+    f.x_label("Time (s)");
+    f.y_label("Pressure (Pa)");
+    f.panel(1, 0);
+    f.spanning(1, 2);
+    let a = normals(&mut g, 40, 0.0, 1.0)?;
+    let b = noisy(&mut g, &a, 0.6, false)?;
+    f.scatter(&a, &b);
+    f.marker(Marker::Square);
+    f.hollow();
+    f.slope(0.0, 1.0);
+    f.x_label("Left ear");
+    f.y_label("Right ear");
+    f.panel(1, 2);
+    let n = [12.0, 19.0, 7.0];
+    f.bars(&n);
+    f.x_names("I|II|III");
+    f.y_label("Subjects");
+    Ok(f)
+}

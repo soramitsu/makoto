@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compare exact coverage, refusal controls and, when supplied, the five
-# inventories produced by the S1 Rust observer with --statements.
+# inventories produced by the S1 observer with --statements.
 set -eu
 export LC_ALL=C
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
@@ -166,10 +166,6 @@ test ! -e "$tmp/escaped.lean"
 printf '["y"]' >"$tmp/more"
 test "$("$driver" job-combine "$tmp/job.ids" "$tmp/more")" = '["x","y"]'
 bad_files job-combine "$tmp/job.ids" "$tmp/literal"
-"$driver" printer "$here/../data_goal.rs" >"$tmp/printer"
-grep -q '^fn carrier(' "$tmp/printer"
-cat "$here/../data_goal.rs" "$here/../data_goal.rs" >"$tmp/two"
-bad_files printer "$tmp/two"
 
 coverage=$tmp/coverage
 mkdir "$coverage"
@@ -195,7 +191,7 @@ printf '["echo"]' >"$coverage/echo.ids"
 jq '.toolchain.build="other"' "$coverage/gate.ofuda" >"$coverage/tls.ofuda"
 bad_files coverage "$tmp/unreported" "$coverage" "$tmp/invalid"
 test ! -e "$tmp/invalid"
-echo 'Checked proof staging, printer boundaries, ordered coverage, duplicate IDs and mixed compiler refusal.'
+echo 'Checked proof staging, ordered coverage, duplicate IDs and mixed compiler refusal.'
 
 [ -n "$source_dir" ] || exit 0
 

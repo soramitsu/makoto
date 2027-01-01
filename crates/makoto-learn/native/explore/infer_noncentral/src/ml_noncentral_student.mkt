@@ -1,0 +1,249 @@
+use ml_erf::normal_tail;
+use ml_extended::{complement, exactly, ln_extended, negated, over, rounded, times, value, whole};
+use ml_ibeta::share;
+use ml_noncentral_mixture::{Law, Weights, mixed, mixed_density};
+use ml_noncentral_root::{Curve, score, sides, solved};
+use ml_noncentral_scale::{Node, Rule, middle, node, rule};
+use ml_real::{INFINITY, NAN};
+use ml_special_tables::ROOT_TAU_INVERSE;
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+
+/// Below it `t` counts as 0.
+const NEAR: f64 = 1e-60;
+
+/// Above it the tail is a power of `t`.
+const FAR: f64 = 1e60;
+
+const MOST: f64 = 1e4;
+
+/// `2^-70`.
+const ENOUGH: f64 = 8.470329472543003e-22;
+
+fn valid(df: f64, delta: f64) -> bool {
+    (df >= 1.0 && df <= 1e15 || df == INFINITY) && f64_abs(delta) <= MOST
+}
+
+fn scaled(t: Tail, p: Pair) -> Tail {
+    Tail { log: t.log, factor: pair_mul(t.factor, p) }
+}
+
+/// `t` in units of `e^log`.
+fn relative(t: Tail, log: Pair) -> Pair {
+    value(Tail { log: pair_add(t.log, negated(log)), factor: t.factor })
+}
+
+fn sum_of(a: Tail, b: Tail) -> Tail {
+    if !(a.factor.hi > 0.0) {
+        return b;
+    }
+    if !(b.factor.hi > 0.0) {
+        return a;
+    }
+    let first: bool = a.log.hi > b.log.hi;
+    let l = if first { a } else { b };
+    let s = if first { b } else { a };
+    Tail { log: l.log, factor: pair_add(l.factor, relative(s, l.log)) }
+}
+
+fn normal_density(z: Pair) -> Tail {
+    Tail {
+        log: times(pair_mul(z, z), -0.5),
+        factor: Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+    }
+}
+
+/// The function under the integral at a node, with the weight of the node.
+fn term(n: Node, t: Pair, d: Pair, part: Part) -> Tail {
+    let z = pair_add(d, pair_mul(t, n.s));
+    let f = match part {
+        Part::Tail => normal_tail(z, true),
+        Part::Slope => normal_density(z),
+        Part::Density => scaled(normal_density(z), n.s),
+    };
+    Tail { log: pair_add(n.weight.log, f.log), factor: pair_mul(n.weight.factor, f.factor) }
+}
+
+/// The terms on one side of the centre, from the first node there outward.
+fn half_line(r: &Rule, t: Pair, d: Pair, part: Part, sign: f64, log: Pair, centre: Pair) -> Pair {
+    let mut sum = centre;
+    let mut last = centre.hi;
+    for k in 0..4000u32 {
+        let x = relative(term(node(&r, sign * ((k as f64) + 1.0)), t, d, part), log);
+        sum = pair_add(sum, x);
+        if !(x.hi >= ENOUGH * sum.hi || x.hi > last) {
+            break;
+        }
+        last = x.hi;
+    }
+    sum
+}
+
+pub fn opposite(t: Pair, df: f64, d: Pair, part: Part, fineness: f64) -> Tail {
+    let r = rule(df, df, middle(df, t.hi, d.hi), 1.0, fineness);
+    let c = term(node(&r, 0.0), t, d, part);
+    let left = half_line(&r, t, d, part, -1.0, c.log, c.factor);
+    Tail { log: c.log, factor: half_line(&r, t, d, part, 1.0, c.log, left) }
+}
+
+/// `t` times `(from / to)^c`.
+fn power(t: Tail, from: Pair, to: Pair, c: f64) -> Tail {
+    let l = pair_add(ln_extended(from), negated(ln_extended(to)));
+    Tail { log: pair_add(t.log, pair_mul(exactly(c), l)), factor: t.factor }
+}
+
+fn law(t: Pair, df: f64, a: f64) -> Law {
+    let s = share(pair_mul(t, t), exactly(df));
+    Law { beta: true, a: a, b: 0.5 * df, x: s.x, y: s.y }
+}
+
+/// For `t` from `NEAR` to `FAR` and `delta` of 0 or more.
+fn alike(t: Pair, df: f64, delta: Pair, upper: bool) -> Reading {
+    let mu = times(pair_mul(delta, delta), 0.5);
+    let l = law(t, df, 0.5);
+    let even = mixed(Weights { mu: mu, c: 0.0 }, l, upper);
+    let odd = mixed(Weights { mu: mu, c: 0.5 }, law(t, df, 1.0), upper);
+    let both = half_of(sum_of(even.sum, odd.sum));
+    // The derivative by `mu`, times `delta`, and the first term of the odd weights.
+    let inner = scaled(half_of(sum_of(even.slope, odd.slope)), delta);
+    let first = scaled(
+        Tail {
+            log: negated(mu),
+            factor: Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+        },
+        exactly(1.0),
+    );
+    let slope = sum_of(inner, power(first, l.y, exactly(1.0), 0.5 * df));
+    if upper {
+        return Reading { tail: both, slope: slope };
+    }
+    // The probability of a negative number.
+    Reading { tail: sum_of(both, normal_tail(delta, true)), slope: slope }
+}
+
+fn half_of(t: Tail) -> Tail {
+    Tail { log: t.log, factor: times(t.factor, 0.5) }
+}
+
+/// For `t` from `NEAR` to `FAR`.
+fn within(t: Pair, df: f64, delta: Pair, upper: bool) -> Reading {
+    if delta.hi >= 0.0 {
+        return alike(t, df, delta, upper);
+    }
+    let d = negated(delta);
+    let above = opposite(t, df, d, Part::Tail, 1.0);
+    let slope = opposite(t, df, d, Part::Slope, 1.0);
+    Reading { tail: if upper { above } else { complement(above) }, slope: slope }
+}
+
+/// For `t` of 0 or more.
+fn right(t: Pair, df: f64, delta: Pair, upper: bool) -> Reading {
+    if df == INFINITY {
+        let z = pair_add(t, negated(delta));
+        return Reading { tail: normal_tail(z, upper), slope: normal_density(z) };
+    }
+    if t.hi < NEAR {
+        return Reading { tail: normal_tail(delta, !upper), slope: normal_density(delta) };
+    }
+    if t.hi > FAR {
+        let r = within(exactly(FAR), df, delta, true);
+        let above = power(r.tail, exactly(FAR), t, df);
+        let slope = power(r.slope, exactly(FAR), t, df);
+        return Reading { tail: if upper { above } else { complement(above) }, slope: slope };
+    }
+    within(t, df, delta, upper)
+}
+
+pub fn reading(t: Pair, df: f64, delta: Pair, upper: bool) -> Reading {
+    if t.hi < 0.0 {
+        return right(negated(t), df, negated(delta), !upper);
+    }
+    right(t, df, delta, upper)
+}
+
+fn tail(t: f64, df: f64, delta: f64, upper: bool) -> f64 {
+    if t != t || !valid(df, delta) {
+        return NAN;
+    }
+    if f64_abs(t) == INFINITY {
+        return if (t > 0.0) == upper { 0.0 } else { 1.0 };
+    }
+    rounded(reading(exactly(t), df, exactly(delta), upper).tail)
+}
+
+pub fn cdf(t: f64, df: f64, delta: f64) -> f64 {
+    tail(t, df, delta, false)
+}
+
+pub fn sf(t: f64, df: f64, delta: f64) -> f64 {
+    tail(t, df, delta, true)
+}
+
+/// The density at `t` from `NEAR` to `FAR`.
+fn density(t: Pair, df: f64, delta: Pair) -> Tail {
+    if delta.hi < 0.0 {
+        return opposite(t, df, negated(delta), Part::Density, 1.0);
+    }
+    let mu = times(pair_mul(delta, delta), 0.5);
+    let even = mixed_density(Weights { mu: mu, c: 0.0 }, law(t, df, 0.5));
+    let odd = mixed_density(Weights { mu: mu, c: 0.5 }, law(t, df, 1.0));
+    let both = sum_of(even, odd);
+    Tail { log: both.log, factor: pair_div(both.factor, t) }
+}
+
+pub fn pdf(t: f64, df: f64, delta: f64) -> f64 {
+    if t != t || !valid(df, delta) {
+        return NAN;
+    }
+    if f64_abs(t) == INFINITY {
+        return 0.0;
+    }
+    let d = if t < 0.0 { -delta } else { delta };
+    let a = f64_abs(t);
+    if df == INFINITY {
+        return rounded(normal_density(two_sum(a, -d)));
+    }
+    if a > FAR {
+        let l = power(density(exactly(FAR), df, exactly(d)), exactly(FAR), exactly(a), df);
+        return rounded(over(scaled(l, exactly(FAR)), a));
+    }
+    rounded(density(exactly(if a < NEAR { NEAR } else { a }), df, exactly(d)))
+}
+
+struct Along {
+    t: Pair,
+    df: f64,
+    upper: bool,
+}
+
+impl Curve for Along {
+    fn read(&self, place: f64) -> Reading {
+        reading(self.t, self.df, exactly(place), self.upper)
+    }
+}
+
+pub fn noncentrality_pair(p: Pair, t: Pair, df: f64, upper: bool) -> Pair {
+    let s = sides(p);
+    let side: bool = upper == s.first;
+    let z = if side { score(s.small) } else { -score(s.small) };
+    let more = if df == INFINITY { 0.0 } else { 0.25 / df };
+    // The mean and the deviation of a normal number close to `t`.
+    let start = t.hi * (1.0 - more) - z * f64_sqrt(1.0 + 2.0 * more * t.hi * t.hi);
+    let curve = Along { t: t, df: df, upper: side };
+    solved(&curve, s.small, start, side, -MOST, MOST)
+}
+
+fn inverse(p: f64, t: f64, df: f64, upper: bool) -> f64 {
+    if !(p > 0.0 && p < 1.0 && f64_abs(t) < INFINITY && valid(df, 0.0)) {
+        return NAN;
+    }
+    let d = noncentrality_pair(exactly(p), exactly(t), df, upper);
+    d.hi + d.lo
+}
+
+pub fn noncentrality(p: f64, t: f64, df: f64) -> f64 {
+    inverse(p, t, df, false)
+}
+
+pub fn sf_noncentrality(q: f64, t: f64, df: f64) -> f64 {
+    inverse(q, t, df, true)
+}

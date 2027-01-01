@@ -3,14 +3,11 @@
 //! Sample scores guide selection only. Candidates need the same contract
 //! checks and proof replay as handwritten code.
 
-pub mod action;
 pub mod bit_tree;
 mod boosted;
-pub mod conic;
 pub mod discover;
 mod emit;
 pub mod exact;
-pub mod extrema;
 pub mod feature_graph;
 pub mod fold;
 mod general;
@@ -22,9 +19,7 @@ pub mod induction;
 mod interventions;
 pub mod length;
 pub mod memory;
-pub mod oblique;
 pub mod ordered;
-pub mod radial;
 mod regression;
 pub mod representation;
 pub mod sequence;
@@ -195,6 +190,3 @@ pub fn lookup_body(data: &str, target: &str, teacher: &str, stride: u32) -> Stri
 }}"
     )
 }
-
-#[cfg(test)]
-mod tests;

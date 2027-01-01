@@ -1,5 +1,6 @@
 #!/bin/sh
 # Stage the client and oracle separately. Only the client sees serde_json.
+# SANITIZE=1 adds AddressSanitizer and UndefinedBehaviorSanitizer.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd "$here/../.." && pwd)
@@ -21,6 +22,9 @@ compile() {
     else
         set -- -O2
     fi
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
     "${CC:-cc}" -std=c11 "$@" -Werror=return-type -Werror=incompatible-pointer-types \
         "$output.c" -o "$output"
 }
@@ -30,14 +34,14 @@ if [ "$mode" != tests ]; then
     mkdir "$client"
     cat "$here/client.mkt" "$here/receipt.mkt" > "$client/main.mkt"
     cp "$root"/libraries/serde_json/src/*.mkt "$client/"
-    sh "$root/selfhost/input.sh" "$client" json_scan json_read json_write json_float \
+    sh "$root/toolchain/input.sh" "$client" json_scan json_read json_write json_float \
         json_serde json_canon json_message json_debug > "$work/client.mkt"
     compile client
 fi
 
 for oracle in $oracles
 do
-    sh "$root/selfhost/maintainer/reference-input.sh" "$here/$oracle.mkt" "$work/$oracle-src" \
+    sh "$root/toolchain/maintainer/reference-input.sh" "$here/$oracle.mkt" "$work/$oracle-src" \
         bytes utf8 json_string json_text json decimal json_value byte_index json_object \
         hex little_endian byte_writer json_order -- wire > "$work/reference.mkt"
     compile reference

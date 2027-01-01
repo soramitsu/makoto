@@ -1,0 +1,258 @@
+// Find the C names in the Rust code generator that a generated family can
+// also produce. The 128-bit prelude once declared mk_s128, which is also the
+// name of the struct with Core type id 128, and clang refused every unit
+// that had both. Each name template must belong to a family listed here.
+// usage: fixed_names ROOT NAME...
+// Every NAME is an .rs, .c or .h file below ROOT. The rows can repeat.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::rust_tokens::scan;
+
+// Families with an index directly after the prefix, as in mk_s{N}.
+fn numbered() -> Option<Vec<u8>> uses alloc {
+    copy(b"mk_s mk_e mk_fn mk_reuse_fn mk_project_fn mk_const mk_table mk_task mk_task_entry mk_break_s mk_continue_s mk_a mk_bulk_map mk_pending_fault_ mk_pending_copy_ mk_pending_read_ mk_resume mk_device_ mk_batch mk_integer mk_limbs ")
+}
+
+// Families with a word from a fixed list, as in mk_bulk_{copy}{bits}.
+fn kinds() -> Option<Vec<u8>> uses alloc { copy(b"mk_bulk_ ") }
+
+// Families with the C name of a type, as in mk_vec_{type}.
+fn typed() -> Option<Vec<u8>> uses alloc {
+    copy(b"mk_slice_ mk_opt_ mk_box_ mk_vec_ mk_rc_ mk_shared_ mk_mutex_ mk_atomic_ mk_drop_ mk_dropv_ mk_keep_ ")
+}
+
+// Templates over closed sets, whose results are fixed names themselves.
+fn closed() -> Option<Vec<u8>> uses alloc { copy(b"mk_ mk_test_ mk_world_ mk_win_ ") }
+
+fn ident(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn starts(text: &[u8], part: &[u8]) -> bool {
+    text.len() >= part.len() && equal(&text[0..part.len()], &part)
+}
+
+fn ends(text: &[u8], part: &[u8]) -> bool {
+    text.len() >= part.len() && equal(&text[text.len()-part.len()..text.len()], &part)
+}
+
+// The next entry of a table. Every entry ends with one space.
+fn entry(table: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < table.len() && table[end] != 32 decreases table.len()-end { end += 1; }
+    end
+}
+
+fn listed(table: &[u8], name: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < table.len() decreases table.len()-at {
+        let end = entry(&table, at);
+        if equal(&table[at..end], &name) { return true; }
+        at = end + 1;
+    }
+    false
+}
+
+fn known(name: &[u8]) -> Option<bool> uses alloc {
+    let a = numbered()?;
+    let b = kinds()?;
+    let c = typed()?;
+    let d = closed()?;
+    Some(listed(&a, &name) || listed(&b, &name) || listed(&c, &name) || listed(&d, &name))
+}
+
+// Whether the C name of some type could be this text.
+fn type_name(rest: &[u8]) -> bool {
+    starts(&rest, b"mk_") || starts(&rest, b"__") || ends(&rest, b"_t")
+        || equal(&rest, b"bool") || equal(&rest, b"void") || equal(&rest, b"char")
+}
+
+fn produces(kind: u8, rest: &[u8]) -> bool {
+    if rest.len() == 0 { return false; }
+    if kind == 0 { return rest[0] >= 48 && rest[0] <= 57; }
+    kind == 1 || type_name(&rest)
+}
+
+// Name each family of one table that can produce this name.
+fn reach(out: &mut Writer, table: &[u8], kind: u8, name: &[u8], file: &[u8]) uses alloc {
+    let mut at = 0usize;
+    while at < table.len() decreases table.len()-at {
+        let end = entry(&table, at);
+        if starts(&name, &table[at..end]) && produces(kind, &name[end-at..name.len()]) {
+            put(&mut out, b"reachable: ");
+            put(&mut out, &name);
+            put(&mut out, b" (");
+            put(&mut out, &file);
+            put(&mut out, b") is a ");
+            put(&mut out, &table[at..end]);
+            if kind == 0 { put(&mut out, b"{N} name\n"); }
+            else if kind == 1 { put(&mut out, b"{kind}{bits} name\n"); }
+            else { put(&mut out, b"{type} name\n"); }
+        }
+        at = end + 1;
+    }
+}
+
+fn row(out: &mut Writer, label: &[u8], name: &[u8], file: &[u8]) uses alloc {
+    put(&mut out, &label);
+    put(&mut out, &name);
+    put(&mut out, b" ");
+    put(&mut out, &file);
+    put(&mut out, b"\n");
+}
+
+fn found(out: &mut Writer, name: &[u8], template: bool, file: &[u8]) -> Option<()> uses alloc {
+    let member = known(&name)?;
+    if template {
+        row(&mut out, b"template ", &name, &file);
+        if !member { row(&mut out, b"unknown template ", &name, &file); }
+        return Some(());
+    }
+    row(&mut out, b"fixed ", &name, &file);
+    // A bare prefix is used to build names.
+    if member { return Some(()); }
+    let a = numbered()?;
+    let b = kinds()?;
+    let c = typed()?;
+    reach(&mut out, &a, 0, &name, &file);
+    reach(&mut out, &b, 1, &name, &file);
+    reach(&mut out, &c, 2, &name, &file);
+    Some(())
+}
+
+// Report every mk_ name. In a Rust string, one followed by a single brace
+// is the prefix of a template. An escape separates words.
+fn words(out: &mut Writer, text: &[u8], start: usize, stop: usize, rust: bool, file: &[u8]) -> Option<()> uses alloc {
+    let mut at = start;
+    while at < stop decreases stop-at {
+        if ident(text[at]) {
+            let mut end = at;
+            while end < stop && ident(text[end]) decreases stop-end { end += 1; }
+            if starts(&text[at..end], b"mk_") {
+                let template = rust && end < stop && text[end] == 123 && !(end + 1 < stop && text[end+1] == 123);
+                found(&mut out, &text[at..end], template, &file)?;
+            }
+            at = end;
+        } else if rust && text[at] == 92 && stop - at >= 2 { at += 2; }
+        else { at += 1; }
+    }
+    Some(())
+}
+
+fn one(text: &[u8], start: usize, end: usize, want: u8) -> bool { end == start + 1 && text[start] == want }
+
+// #[test] or #[cfg(test)]. The compiler drops such an item from any build
+// that can emit C. Every other attribute can keep it.
+fn test_only(text: &[u8], start: usize) -> Option<bool> {
+    let hash = scan(&text, start)?;
+    if !one(&text, hash.start, hash.end, 35) { return Some(false); }
+    let open = scan(&text, hash.next)?;
+    if !one(&text, open.start, open.end, 91) { return Some(false); }
+    let word = scan(&text, open.next)?;
+    let after = scan(&text, word.next)?;
+    if equal(&text[word.start..word.end], b"test") { return Some(one(&text, after.start, after.end, 93)); }
+    if !equal(&text[word.start..word.end], b"cfg") || !one(&text, after.start, after.end, 40) { return Some(false); }
+    let flag = scan(&text, after.next)?;
+    let shut = scan(&text, flag.next)?;
+    let last = scan(&text, shut.next)?;
+    Some(equal(&text[flag.start..flag.end], b"test") && one(&text, shut.start, shut.end, 41) && one(&text, last.start, last.end, 93))
+}
+
+// Skip the attributes, then the item up to its semicolon or closing brace.
+fn skip_item(text: &[u8], start: usize) -> Option<usize> uses alloc {
+    let mut at = start;
+    while at < text.len() decreases text.len()-at {
+        let hash = scan(&text, at)?;
+        if !one(&text, hash.start, hash.end, 35) { break; }
+        let open = scan(&text, hash.next)?;
+        if !one(&text, open.start, open.end, 91) { break; }
+        let end = std::rust_tokens::closing(&text, open.start)?;
+        if end < at { return None; }
+        at = end + 1;
+    }
+    let mut depth = 0usize;
+    while at < text.len() decreases text.len()-at {
+        let t = scan(&text, at)?;
+        if t.start == text.len() { return None; }
+        at = t.next;
+        if one(&text, t.start, t.end, 59) && depth == 0 { return Some(at); }
+        if one(&text, t.start, t.end, 123) { depth += 1; }
+        if one(&text, t.start, t.end, 125) {
+            // An item cannot end the block around it.
+            if depth == 0 { return None; }
+            depth -= 1;
+            if depth == 0 { return Some(at); }
+        }
+    }
+    None
+}
+
+// Whether a token is a string. Raw ones start with r, br or cr. Their
+// prefixes, quotes and hashes hold no name, so callers read the whole token.
+fn string(text: &[u8], start: usize, stop: usize) -> bool {
+    let first = text[start];
+    let last = text[stop-1];
+    first == 34 || ((first == 114 || first == 98 || first == 99) && (last == 34 || last == 35))
+}
+
+fn rust_source(out: &mut Writer, text: &[u8], file: &[u8]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    while at < text.len() decreases text.len()-at {
+        let t = scan(&text, at)?;
+        if t.start == text.len() { break; }
+        let mut end = t.next;
+        if one(&text, t.start, t.end, 35) {
+            let hidden = test_only(&text, t.start)?;
+            if hidden { end = skip_item(&text, t.start)?; }
+        } else if string(&text, t.start, t.end) {
+            words(&mut out, &text, t.start, t.end, true, &file)?;
+        }
+        if end <= at { return None; }
+        at = end;
+    }
+    Some(())
+}
+
+fn examine(out: &mut Writer, base: &[u8], file: &[u8]) -> Option<()> uses alloc, fs {
+    let path = concat(&base, &file)?;
+    let text = match std::fs::read(&path, 16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    if !std::utf8::valid(&text) { return None; }
+    if ends(&file, b".rs") { return rust_source(&mut out, &text, &file); }
+    if !ends(&file, b".c") && !ends(&file, b".h") { return None; }
+    words(&mut out, &text, 0, text.len(), false, &file)
+}
+
+fn present(index: usize) -> bool uses env {
+    let mut byte = [0u8;1];
+    os_arg(index, &mut byte) != -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs, io {
+    let root = std::file_args::path_argument(1)?;
+    let base = concat(&root, b"/")?;
+    let mut out = std::byte_writer::writer();
+    let mut index = 2usize;
+    while present(index) {
+        let name = std::file_args::path_argument(index)?;
+        let done = match examine(&mut out, &base, &name) { Some(_) => true, None => false, };
+        if !done {
+            eprint_bytes(b"fixed_names: cannot scan ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        index += 1;
+    }
+    if index == 2 { return None; }
+    std::byte_writer::finish(out)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => 1,
+    }
+}

@@ -1,0 +1,398 @@
+use ml_json_text::{Scan, number_at, string_at};
+use ml_text::{is_digit, is_letter};
+
+pub fn limits() -> Limits {
+    Limits { depth: 512, extended: false }
+}
+
+pub fn walk(from: usize, limits: Limits) -> Walk {
+    Walk {
+        start: from,
+        end: from,
+        escaped: false,
+        stuck: false,
+        wrong: Wrong::Nothing,
+        place: 0,
+        at: from,
+        expects: Place::Value,
+        depth: 0,
+        open: [0; 16],
+        limits: limits,
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    b == 32 || b == 10 || b == 13 || b == 9
+}
+
+/// The first position at or after `from` that holds no space, tab or line end.
+fn past_blank(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+{
+    if from >= s.len() {
+        return from;
+    }
+    for i in from..s.len() {
+        if !is_blank(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn fault(w: &mut Walk, wrong: Wrong, place: usize) -> Piece {
+    w.stuck = true;
+    w.wrong = wrong;
+    w.place = place;
+    w.at = place;
+    Piece::Fault
+}
+
+/// Take the bytes from `from` to `to` as the token, and go on behind them.
+fn took(w: &mut Walk, from: usize, to: usize, next: usize) {
+    w.start = from;
+    w.end = to;
+    w.at = next;
+}
+
+/// What comes after a value.
+fn rest(w: &Walk) -> Place {
+    if w.depth == 0 { Place::Done } else { Place::After }
+}
+
+pub fn next(w: &mut Walk, s: &[u8]) -> Piece {
+    if w.stuck {
+        return Piece::Fault;
+    }
+    let i: usize = past_blank(&s, w.at);
+    if i >= s.len() {
+        return over(&mut w, s.len());
+    }
+    match w.expects {
+        Place::Value => value(&mut w, &s, i),
+        Place::FirstItem => {
+            if s[i] == 93 {
+                return close(&mut w, i);
+            }
+            value(&mut w, &s, i)
+        }
+        Place::FirstKey => {
+            if s[i] == 125 {
+                return close(&mut w, i);
+            }
+            key(&mut w, &s, i)
+        }
+        Place::Key => key(&mut w, &s, i),
+        Place::After => after(&mut w, &s, i),
+        Place::Done => fault(&mut w, Wrong::After, i),
+    }
+}
+
+/// Nothing is left of the text.
+fn over(w: &mut Walk, end: usize) -> Piece {
+    w.at = end;
+    match w.expects {
+        Place::Done => {
+            w.start = end;
+            w.end = end;
+            Piece::End
+        }
+        _ => fault(&mut w, Wrong::Ends, end),
+    }
+}
+
+/// Whether the innermost one that is open is an object.
+fn in_object(w: &Walk) -> bool {
+    if w.depth == 0 {
+        return false;
+    }
+    let k: usize = (w.depth -% 1) % 1024;
+    (w.open[k / 64] >> ((k % 64) as u32)) & 1 == 1
+}
+
+/// The bracket at `i` closes the innermost array or object.
+fn close(w: &mut Walk, i: usize) -> Piece {
+    let object = in_object(&w);
+    w.depth = if w.depth > 0 { w.depth - 1 } else { 0 };
+    w.expects = rest(&w);
+    took(&mut w, i, i +% 1, i +% 1);
+    if object { Piece::CloseObject } else { Piece::CloseArray }
+}
+
+/// A comma and what follows it, or a closing bracket.
+fn after(w: &mut Walk, s: &[u8], i: usize) -> Piece
+    requires i < s.len()
+{
+    let object = in_object(&w);
+    if s[i] == (if object { 125 } else { 93 }) {
+        return close(&mut w, i);
+    }
+    if s[i] != 44 {
+        return fault(&mut w, Wrong::Comma, i);
+    }
+    let k: usize = past_blank(&s, i + 1);
+    if k >= s.len() {
+        return fault(&mut w, Wrong::Ends, s.len());
+    }
+    if object { key(&mut w, &s, k) } else { value(&mut w, &s, k) }
+}
+
+fn failed(w: &mut Walk, r: Scan) -> Piece {
+    fault(&mut w, r.wrong, r.place)
+}
+
+fn is_sound(r: Scan) -> bool {
+    match r.wrong {
+        Wrong::Nothing => true,
+        _ => false,
+    }
+}
+
+/// A key at `i`, and its colon.
+fn key(w: &mut Walk, s: &[u8], i: usize) -> Piece
+    requires i < s.len()
+{
+    if s[i] != 34 {
+        return fault(&mut w, Wrong::Key, i);
+    }
+    let r = string_at(&s, i + 1);
+    if !is_sound(r) {
+        return failed(&mut w, r);
+    }
+    let colon: usize = past_blank(&s, r.end +% 1);
+    if colon >= s.len() {
+        return fault(&mut w, Wrong::Ends, s.len());
+    }
+    if s[colon] != 58 {
+        return fault(&mut w, Wrong::Colon, colon);
+    }
+    took(&mut w, i + 1, r.end, colon + 1);
+    w.escaped = r.escaped;
+    w.expects = Place::Value;
+    Piece::Key
+}
+
+/// A value at `i`.
+fn value(w: &mut Walk, s: &[u8], i: usize) -> Piece
+    requires i < s.len()
+{
+    let b: u8 = s[i];
+    if b == 123 || b == 91 {
+        return opened(&mut w, i, b == 123);
+    }
+    let after = rest(&w);
+    let t = simple(&mut w, &s, i);
+    if !w.stuck {
+        w.expects = after;
+    }
+    t
+}
+
+fn opened(w: &mut Walk, i: usize, object: bool) -> Piece {
+    if w.depth >= w.limits.depth || w.depth >= DEEPEST {
+        return fault(&mut w, Wrong::Deep, i);
+    }
+    let k: usize = w.depth % 1024;
+    let bit: u64 = 1 <<% ((k % 64) as u32);
+    w.open[k / 64] = if object { w.open[k / 64] | bit } else { w.open[k / 64] & !bit };
+    w.depth = w.depth +% 1;
+    took(&mut w, i, i +% 1, i +% 1);
+    w.expects = if object { Place::FirstKey } else { Place::FirstItem };
+    if object { Piece::OpenObject } else { Piece::OpenArray }
+}
+
+/// A string, a number or a word at `i`.
+fn simple(w: &mut Walk, s: &[u8], i: usize) -> Piece
+    requires i < s.len()
+{
+    let b: u8 = s[i];
+    if b == 34 {
+        let r = string_at(&s, i + 1);
+        if !is_sound(r) {
+            return failed(&mut w, r);
+        }
+        took(&mut w, i + 1, r.end, r.end +% 1);
+        w.escaped = r.escaped;
+        return Piece::Text;
+    }
+    if b == 45 && w.limits.extended && spells(&s, i + 1, "Infinity") {
+        took(&mut w, i, i +% 9, i +% 9);
+        return Piece::Special;
+    }
+    if is_digit(b) || b == 45 {
+        let r = number_at(&s, i);
+        if !is_sound(r) {
+            return failed(&mut w, r);
+        }
+        took(&mut w, i, r.end, r.end);
+        return Piece::Number;
+    }
+    word(&mut w, &s, i)
+}
+
+/// Whether `word` stands at `i` with nothing behind it that could belong to it.
+fn spells(s: &[u8], i: usize, word: &[u8]) -> bool {
+    if i > s.len() || s.len() - i < word.len() {
+        return false;
+    }
+    for k in 0..word.len() {
+        let j: usize = i +% k;
+        if j >= s.len() || s[j] != word[k] {
+            return false;
+        }
+    }
+    let end: usize = i +% word.len();
+    end >= s.len() || !(is_letter(s[end]) || is_digit(s[end]))
+}
+
+fn word(w: &mut Walk, s: &[u8], i: usize) -> Piece
+    requires i < s.len()
+{
+    let b: u8 = s[i];
+    if b == 116 && spells(&s, i, "true") {
+        took(&mut w, i, i +% 4, i +% 4);
+        return Piece::True;
+    }
+    if b == 102 && spells(&s, i, "false") {
+        took(&mut w, i, i +% 5, i +% 5);
+        return Piece::False;
+    }
+    if b == 110 && spells(&s, i, "null") {
+        took(&mut w, i, i +% 4, i +% 4);
+        return Piece::Null;
+    }
+    if w.limits.extended && b == 78 && spells(&s, i, "NaN") {
+        took(&mut w, i, i +% 3, i +% 3);
+        return Piece::Special;
+    }
+    if w.limits.extended && b == 73 && spells(&s, i, "Infinity") {
+        took(&mut w, i, i +% 8, i +% 8);
+        return Piece::Special;
+    }
+    if b == 43 || b == 46 {
+        return fault(&mut w, Wrong::Number, i);
+    }
+    fault(&mut w, if is_letter(b) { Wrong::Word } else { Wrong::Value }, i)
+}
+
+pub fn again(w: &mut Walk) {
+    match w.expects {
+        Place::Done => {
+            w.expects = Place::Value;
+        }
+        _ => {}
+    }
+}
+
+pub fn is_over(w: &Walk, s: &[u8]) -> bool {
+    w.at >= s.len() || past_blank(&s, w.at) >= s.len()
+}
+
+fn opens(t: Piece) -> bool {
+    match t {
+        Piece::OpenObject => true,
+        Piece::OpenArray => true,
+        _ => false,
+    }
+}
+
+fn stops(t: Piece) -> bool {
+    match t {
+        Piece::Fault => true,
+        Piece::End => true,
+        _ => false,
+    }
+}
+
+pub fn skip(w: &mut Walk, s: &[u8], t: Piece) -> Piece {
+    if !opens(t) || w.depth == 0 {
+        return t;
+    }
+    let level: usize = w.depth;
+    // Every token takes at least one byte.
+    for _i in 0..s.len() {
+        let u = next(&mut w, &s);
+        if stops(u) || w.depth < level {
+            return u;
+        }
+    }
+    Piece::Fault
+}
+
+pub fn skipped_mark(s: &[u8]) -> usize {
+    if s.len() >= 3 && s[0] == 239 && s[1] == 187 && s[2] == 191 { 3 } else { 0 }
+}
+
+pub fn is_wide(s: &[u8]) -> bool {
+    if s.len() < 2 {
+        return false;
+    }
+    s[0] == 0 || s[1] == 0 || s[0] == 255 && s[1] == 254 || s[0] == 254 && s[1] == 255
+}
+
+pub fn spot(s: &[u8], position: usize) -> Spot {
+    if position == 0 {
+        return Spot { line: 1, column: 1 };
+    }
+    let mut line: usize = 1;
+    let mut column: usize = 1;
+    let end: usize = if position < s.len() { position } else { s.len() };
+    for i in 0..end {
+        if s[i] == 10 {
+            line = line +% 1;
+            column = 1;
+        } else if s[i] & 0xc0 != 0x80 {
+            // The later bytes of a character do not count.
+            column = column +% 1;
+        }
+    }
+    Spot { line: line, column: column }
+}
+
+pub fn describe(b: &mut Buffer, wrong: Wrong) {
+    match wrong {
+        Wrong::Nothing => {}
+        Wrong::Ends => b.text("the text ends too early"),
+        Wrong::Value => b.text("a value has to stand here"),
+        Wrong::Word => b.text("a word that is not true, false or null"),
+        Wrong::Number => b.text("a number that JSON does not write so"),
+        Wrong::OpenString => b.text("a string is never closed"),
+        Wrong::Control => b.text("a string holds a control character that is not escaped"),
+        Wrong::Escape => b.text("an escape that JSON does not have"),
+        Wrong::Surrogate => b.text("half of a surrogate pair"),
+        Wrong::Utf8 => b.text("bytes that are not UTF-8"),
+        Wrong::Utf16 => b.text("the text is UTF-16 or UTF-32 and has to be converted to UTF-8"),
+        _ => describe_order(&mut b, wrong),
+    }
+}
+
+/// What is wrong with how values follow one another.
+fn describe_order(b: &mut Buffer, wrong: Wrong)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match wrong {
+        Wrong::Comma => b.text("a comma or a closing bracket has to stand here"),
+        Wrong::Key => b.text("a key in quotes has to stand here"),
+        Wrong::Colon => b.text("a key has no colon"),
+        Wrong::After => b.text("something follows the end"),
+        Wrong::Deep => b.text("arrays and objects are nested too deeply"),
+        Wrong::Repeated => b.text("an object has the same key twice"),
+        _ => describe_table(&mut b, wrong),
+    }
+}
+
+/// What is wrong with a table in a text that is JSON.
+fn describe_table(b: &mut Buffer, wrong: Wrong)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match wrong {
+        Wrong::Table => b.text("the value is no table of this shape"),
+        Wrong::Record => b.text("a record in braces has to stand here"),
+        Wrong::Array => b.text("an array of cells has to stand here"),
+        Wrong::Uneven => b.text("the number of cells differs from that before"),
+        Wrong::Absent => b.text("nothing is at the path in this value"),
+        _ => {}
+    }
+}

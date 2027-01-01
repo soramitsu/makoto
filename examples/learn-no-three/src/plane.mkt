@@ -1,0 +1,181 @@
+// Search-side geometry for an n by n grid with coordinates 0..n-1.
+// |cross product| <= 2*LIMIT^2 < 2^63, so i64 arithmetic is exact.
+pub const LIMIT: usize = 1048576;
+
+pub fn collinear(px: usize, py: usize, qx: usize, qy: usize, rx: usize, ry: usize) -> bool {
+    let ax = qx as i64-px as i64;
+    let ay = qy as i64-py as i64;
+    let bx = rx as i64-px as i64;
+    let cy = ry as i64-py as i64;
+    ax*cy == bx*ay
+}
+
+pub fn gcd(a: usize, b: usize) -> usize {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+// Check every triple directly. Bounds and duplicates are part of validity.
+pub fn valid(n: usize, xs: &[usize], ys: &[usize]) -> bool {
+    if n == 0 || n > LIMIT || xs.len() != ys.len() { return false; }
+    let side = n;
+    for i in 0usize..xs.len() {
+        if xs[i] >= side || ys[i] >= side { return false; }
+        for j in 0usize..i {
+            if xs[i] == xs[j] && ys[i] == ys[j] { return false; }
+        }
+    }
+    for i in 0usize..xs.len() {
+        for j in (i+1)..xs.len() {
+            for k in (j+1)..xs.len() {
+                if collinear(xs[i],ys[i],xs[j],ys[j],xs[k],ys[k]) { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn zeros(count: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut v,count);
+    for i in 0usize..count { vec_push(&mut v,0usize); }
+    v
+}
+
+// Differences from one base point, modulo 2^64. Two products of such
+// differences are equal modulo 2^64 exactly when they are equal, because
+// the true cross product is below 2^63 in magnitude (see LIMIT).
+fn offsets(xs: &[usize], base: usize, out: &mut [usize]) {
+    for i in 0usize..xs.len() { out[i] = xs[i] -% xs[base]; }
+}
+
+// Delete the point in the most surviving bad triples, first index on ties.
+// Then restore each deleted point, in index order, if it fits again.
+// alive[i] is 1 for the kept points. The input points must be distinct.
+pub fn prune(xs: &[usize], ys: &[usize], alive: &mut Vec<usize>) -> usize uses alloc {
+    let m = xs.len();
+    assert alive.len() == 0 && ys.len() == m && vec_try_reserve(&mut alive,m);
+    for i in 0usize..m {
+        assert xs[i] < LIMIT && ys[i] < LIMIT;
+        vec_push(&mut alive,1usize);
+    }
+    let mut degree = zeros(m);
+    let mut dx = zeros(m);
+    let mut dy = zeros(m);
+    for i in 0usize..m {
+        offsets(&xs,i,&mut dx);
+        offsets(&ys,i,&mut dy);
+        for j in (i+1)..m {
+            let ax = dx[j];
+            let ay = dy[j];
+            for k in (j+1)..m {
+                if ax *% dy[k] == ay *% dx[k] {
+                    degree[i] += 1;
+                    degree[j] += 1;
+                    degree[k] += 1;
+                }
+            }
+        }
+    }
+    let mut kept = m;
+    while kept > 0 {
+        let mut v = 0usize;
+        let mut top = 0usize;
+        for i in 0usize..m {
+            if alive[i] == 1 && degree[i] > top { top = degree[i]; v = i; }
+        }
+        if top == 0 { break; }
+        alive[v] = 0;
+        kept -= 1;
+        offsets(&xs,v,&mut dx);
+        offsets(&ys,v,&mut dy);
+        for i in 0usize..m {
+            if alive[i] == 0 { continue; }
+            let ax = dx[i];
+            let ay = dy[i];
+            for j in (i+1)..m {
+                if ax *% dy[j] == ay *% dx[j] && alive[j] == 1 {
+                    degree[i] -= 1;
+                    degree[j] -= 1;
+                }
+            }
+        }
+    }
+    for v in 0usize..m {
+        if alive[v] == 1 { continue; }
+        offsets(&xs,v,&mut dx);
+        offsets(&ys,v,&mut dy);
+        let mut fits = true;
+        for i in 0usize..m {
+            if alive[i] == 0 { continue; }
+            for j in (i+1)..m {
+                if alive[j] == 1 && dx[i] *% dy[j] == dy[i] *% dx[j] { fits = false; break; }
+            }
+            if !fits { break; }
+        }
+        if fits { alive[v] = 1; kept += 1; }
+    }
+    kept
+}
+
+pub fn select(values: &[usize], alive: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out,values.len());
+    for i in 0usize..values.len() {
+        if alive[i] == 1 { vec_push(&mut out,values[i]); }
+    }
+    out
+}
+
+fn gap(a: usize, b: usize) -> usize { if a < b { b-a } else { a-b } }
+
+// Mark each lattice point of the grid on the line through two points.
+fn draw(n: usize, blocked: &mut [usize], px: usize, py: usize, qx: usize, qy: usize) {
+    let g = gcd(gap(px,qx),gap(py,qy));
+    let dx = ((qx as i64)-(px as i64))/(g as i64);
+    let dy = ((qy as i64)-(py as i64))/(g as i64);
+    let side = n as i64;
+    for turn in 0usize..2 {
+        let sx = if turn == 0 { dx } else { -dx };
+        let sy = if turn == 0 { dy } else { -dy };
+        let mut x = px as i64;
+        let mut y = py as i64;
+        while x >= 0 && y >= 0 && x < side && y < side {
+            blocked[(y as usize)*n+(x as usize)] = 1;
+            x += sx;
+            y += sy;
+        }
+    }
+}
+
+// Append every grid point, in row order, that completes no triple.
+// This is a finite search and has no formula in n.
+pub fn fill(n: usize, xs: &mut Vec<usize>, ys: &mut Vec<usize>) -> usize uses alloc {
+    let mut blocked = zeros(n*n);
+    let start = xs.len();
+    assert vec_try_reserve(&mut xs,2*n) && vec_try_reserve(&mut ys,2*n);
+    for i in 0usize..start {
+        blocked[ys[i]*n+xs[i]] = 1;
+        for j in 0usize..i {
+            draw(n,&mut blocked,xs[i],ys[i],xs[j],ys[j]);
+        }
+    }
+    for y in 0usize..n {
+        for x in 0usize..n {
+            if blocked[y*n+x] != 0 { continue; }
+            blocked[y*n+x] = 1;
+            for j in 0usize..xs.len() {
+                draw(n,&mut blocked,x,y,xs[j],ys[j]);
+            }
+            vec_push(&mut xs,x);
+            vec_push(&mut ys,y);
+        }
+    }
+    xs.len()-start
+}

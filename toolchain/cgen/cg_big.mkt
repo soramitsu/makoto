@@ -1,0 +1,179 @@
+// Arbitrary-precision integers: static literals and calls of bigint.h.
+use image::Image;
+use cg_unit::Unit;
+use cg_unit::bad;
+use cg_unit::push;
+use cg_int::Operation;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+
+// The initializer of a literal from its decimal text, a C constant
+// expression. Values outside int64_t get static limbs, shared by magnitude.
+pub fn initializer(p: &Image, u: &mut Unit, id: u64) -> Option<u64> uses alloc {
+    let a = p.starts[id as usize];
+    let b = p.starts[(id as usize)+1];
+    let mut i = a;
+    let negative = a < b && p.bytes[a] == 45;
+    if a < b && (p.bytes[a] == 45 || p.bytes[a] == 43) { i += 1; }
+    if i == b { bad(&mut u,b"invalid integer constant"); return None; }
+    while i+1 < b && p.bytes[i] == 48 { i += 1; }
+    let mut limbs: Vec<u64> = vec_new();
+    for k in i..b {
+        let c = p.bytes[k];
+        if c < 48 || c > 57 { bad(&mut u,b"invalid integer constant"); return None; }
+        let mut carry = (c-48) as u128;
+        for j in 0usize..limbs.len() {
+            let n = (limbs[j] as u128)*10+carry;
+            limbs[j] = n as% u64;
+            carry = n >> 64;
+        }
+        if carry > 0 { push(&mut limbs,carry as u64); }
+    }
+    let low = if limbs.len() == 0 { 0u64 } else { limbs[0] };
+    let edge = 9223372036854775808u64;
+    if limbs.len() < 2 && (low < edge || (negative && low == edge)) {
+        if low == edge { return Some(lit(&mut u.t,b"{ .small = INT64_MIN }")); }
+        let n = num(&mut u.t,low);
+        if negative && low != 0 { return Some(f1(&mut u.t,b"{ .small = INT64_C(-#) }",n)); }
+        return Some(f1(&mut u.t,b"{ .small = INT64_C(#) }",n));
+    }
+    let magnitude = lit(&mut u.t,&p.bytes[i..b]);
+    let mut index = 0usize;
+    while index < u.extra.integers.len() && !cg_text::same(&u.t,u.extra.integers[index],magnitude) { index += 1; }
+    let slot = num(&mut u.t,index as u64);
+    if index == u.extra.integers.len() {
+        push(&mut u.extra.integers,magnitude);
+        let size = num(&mut u.t,limbs.len() as u64);
+        let head = f2(&mut u.t,b"static const uint64_t mk_limbs#[#] = {",slot,size);
+        cg_text::puts(&mut u.integer_text,&u.t,head);
+        for j in 0usize..limbs.len() {
+            if j % 4 == 0 { cg_text::put(&mut u.integer_text,b"\n   "); }
+            cg_text::put(&mut u.integer_text,b" UINT64_C(");
+            cg_text::put_num(&mut u.integer_text,limbs[j]);
+            cg_text::put(&mut u.integer_text,b"),");
+        }
+        let tail = f3(&mut u.t,b"\n};\nstatic const struct mk_big_value mk_integer# = { 0, #, mk_limbs# };\n",slot,size,slot);
+        cg_text::puts(&mut u.integer_text,&u.t,tail);
+    }
+    // The count is zero, so nothing writes through the pointer.
+    let small = cg_text::either(&mut u.t,negative,b"-1",b"1");
+    Some(f2(&mut u.t,b"{ .small = #, .p = (struct mk_big_value *)&mk_integer# }",small,slot))
+}
+
+pub fn value(p: &Image, u: &mut Unit, id: u64) -> Option<u64> uses alloc {
+    let text = initializer(&p,&mut u,id)?;
+    Some(f1(&mut u.t,b"(mk_big)#",text))
+}
+
+pub fn is_order(op: u64) -> bool { op >= BINOP_LT }
+
+// A result other than an order is an owned mk_big.
+pub fn binary(u: &mut Unit, op: u64, unsigned: bool, x: u64, y: u64) -> Option<Operation> uses alloc {
+    if is_order(op) {
+        let less = cg_text::either(&mut u.t,op == BINOP_LT,b"<",b"<=");
+        let more = cg_text::either(&mut u.t,op == BINOP_GT,b">",b">=");
+        let test = if op == BINOP_LT || op == BINOP_LE { less } else { more };
+        let order = f3(&mut u.t,b"(mk_big_cmp(#, #) # 0)",x,y,test);
+        return Some(Operation { value: order, class: 0, fails: 0, class2: 0, fails2: 0 });
+    }
+    let mut value = 0u64;
+    let mut class = 0u64;
+    let mut fails = 0u64;
+    if op == BINOP_ADD { value = f2(&mut u.t,b"mk_big_add(#, #)",x,y); }
+    else if op == BINOP_SUB {
+        value = f2(&mut u.t,b"mk_big_sub(#, #)",x,y);
+        if unsigned { class = cg_int::OVERFLOW; fails = f2(&mut u.t,b"mk_big_cmp(#, #) < 0",x,y); }
+    }
+    else if op == BINOP_MUL { value = f2(&mut u.t,b"mk_big_mul(#, #)",x,y); }
+    else if op == BINOP_DIV || op == BINOP_REM {
+        class = cg_int::DIV_ZERO;
+        fails = f1(&mut u.t,b"mk_big_is_zero(#)",y);
+        value = if op == BINOP_DIV { f2(&mut u.t,b"mk_big_div(#, #)",x,y) } else { f2(&mut u.t,b"mk_big_rem(#, #)",x,y) };
+    }
+    else if op == BINOP_BITAND { value = f2(&mut u.t,b"mk_big_and(#, #)",x,y); }
+    else if op == BINOP_BITOR { value = f2(&mut u.t,b"mk_big_or(#, #)",x,y); }
+    else if op == BINOP_BITXOR { value = f2(&mut u.t,b"mk_big_xor(#, #)",x,y); }
+    else if op == BINOP_SHL { value = f2(&mut u.t,b"mk_big_shl(#, #)",x,y); }
+    else if op == BINOP_SHR { value = f2(&mut u.t,b"mk_big_shr(#, #)",x,y); }
+    else { bad(&mut u,b"invalid arbitrary-precision operation"); return None; }
+    Some(Operation { value: value, class: class, fails: fails, class2: 0, fails2: 0 })
+}
+
+// The C carrier of a machine integer is unsigned, also for signed values.
+fn carrier(u: &mut Unit, ty: u64) -> u64 uses alloc {
+    if cg_types::is_wide(ty) { return lit(&mut u.t,b"mk_u128"); }
+    let bits = num(&mut u.t,cg_types::bits(ty));
+    f1(&mut u.t,b"uint#_t",bits)
+}
+
+pub fn negative(u: &mut Unit, from: u64, x: u64) -> u64 uses alloc {
+    let word = carrier(&mut u,from);
+    let top = num(&mut u.t,cg_types::bits(from)-1);
+    f3(&mut u.t,b"(((#)(#) >> #) != 0)",word,x,top)
+}
+
+pub fn widen(u: &mut Unit, from: u64, x: u64) -> u64 uses alloc {
+    let word = carrier(&mut u,from);
+    let sign = if cg_types::signed(from) { negative(&mut u,from,x) } else { lit(&mut u.t,b"0") };
+    // Negate in the unsigned carrier, including at the signed minimum.
+    let flipped = f3(&mut u.t,b"(#)(0 - (#)(#))",word,word,x);
+    let abs = f4(&mut u.t,b"(# ? # : (#)(#))",sign,flipped,word,x);
+    let high = if cg_types::is_wide(from) { f1(&mut u.t,b"(uint64_t)(# >> 64)",abs) } else { lit(&mut u.t,b"0") };
+    f3(&mut u.t,b"mk_big_from_words(#, (uint64_t)#, #)",high,abs,sign)
+}
+
+pub fn narrow(u: &mut Unit, to: u64, x: u64) -> Operation uses alloc {
+    let bits = num(&mut u.t,cg_types::bits(to));
+    let magnitude = if cg_types::is_wide(to) { f2(&mut u.t,b"(((mk_u128)mk_big_high(#) << 64) | mk_big_low(#))",x,x) }
+        else { f1(&mut u.t,b"mk_big_low(#)",x) };
+    let signed = f3(&mut u.t,b"(mk_big_negative(#) ? 0 - # : #)",x,magnitude,magnitude);
+    let value = if cg_types::is_wide(to) { signed } else { f2(&mut u.t,b"((uint#_t)#)",bits,signed) };
+    let flag = num(&mut u.t,if cg_types::signed(to) { 1 } else { 0 });
+    Operation { value: value, class: cg_int::OVERFLOW, fails: f3(&mut u.t,b"!mk_big_fits(#, #, #)",x,bits,flag), class2: 0, fails2: 0 }
+}
+
+// The value parameters whose slot needs its own count: one the body can
+// overwrite, and every managed one when an exclusive loan could reach the
+// caller's copy.
+pub fn kept_parameters(p: &Image, u: &mut Unit, f: u64, body: u64) uses alloc {
+    cg_text::cut(&mut u.cur.owned,0);
+    let mut lent = false;
+    for i in 0usize..cg_core::param_count(&p,f) {
+        let mode = cg_core::param_mode(&p,f,i);
+        if mode == PARAMMODE_REFMUT { lent = true; }
+        if mode != PARAMMODE_VALUE { continue; }
+        let id = cg_core::param_local(&p,f,i);
+        let t = cg_types::local(&mut u.ty,&p,f,id);
+        let is_managed = cg_own::managed(&p,&mut u.ty,t);
+        if is_managed { push(&mut u.cur.owned,id); }
+    }
+    if lent || u.cur.owned.len() == 0 { return; }
+    let mut written: Vec<u64> = vec_new();
+    let flat = cg_walk::flatten(&p,body);
+    for i in 0usize..flat.stmt.len() { cg_walk::outputs(&p,flat.stmt[i],&mut written); }
+    let mut kept = 0usize;
+    for i in 0usize..u.cur.owned.len() {
+        let id = u.cur.owned[i];
+        if cg_unit::has(&written,id) { u.cur.owned[kept] = id; kept += 1; }
+    }
+    cg_text::cut(&mut u.cur.owned,kept);
+}

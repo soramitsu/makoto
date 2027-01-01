@@ -1,0 +1,172 @@
+use ml_trees_bins::bins_of;
+use ml_trees_cells::{no_split, try_cells};
+use ml_vec::{filled, product, row_fits};
+
+const NOTHING: Cell = Cell { first: 0, second: 0, rows: 0 };
+
+fn clear(cells: &mut [Cell])
+    ensures cells.len() == old(cells).len()
+{
+    for i in 0..cells.len()
+        invariant cells.len() == old(cells).len()
+    {
+        cells[i] = NOTHING;
+    }
+}
+
+/// Add the entries to the bins that `codes` gives their rows.
+fn count(entries: &[Entry], codes: &[u8], cells: &mut [Cell])
+    requires cells.len() == 256
+    ensures cells.len() == old(cells).len()
+{
+    let rows = codes.len();
+    for i in 0..entries.len()
+        invariant cells.len() == 256
+    {
+        let e = entries[i];
+        let row = e.row as usize;
+        if row < rows {
+            let k = codes[row] as usize;
+            cells[k] = Cell {
+                first: cells[k].first +% e.first,
+                second: cells[k].second +% e.second,
+                rows: cells[k].rows +% 1,
+            };
+        }
+    }
+}
+
+/// Count the entries in every chosen column. `cells` holds 256 cells for each.
+fn count_all(b: &Bins, entries: &[Entry], chosen: &[usize], cells: &mut [Cell])
+    requires binned(b) && cells.len() == chosen.len() * 256
+    ensures cells.len() == old(cells).len()
+{
+    clear(&mut cells);
+    for q in 0..chosen.len()
+        invariant cells.len() == chosen.len() * 256
+        invariant cells.len() == old(cells).len()
+    {
+        let j = chosen[q];
+        if j < b.cols {
+            proof {
+                row_fits(j as int, b.cols as int, b.rows as int);
+            }
+            count(
+                &entries,
+                &b.codes[j * b.rows..j * b.rows + b.rows],
+                &mut cells[q * 256..q * 256 + 256],
+            );
+        }
+    }
+}
+
+/// The best split over the chosen columns.
+fn search_in(b: &Bins, chosen: &[usize], cells: &[Cell], whole: Cell, rules: &Rules) -> Split {
+    if cells.len() as u128 != (chosen.len() as u128) * 256 {
+        return no_split();
+    }
+    search(&b, &chosen, &cells, whole, &rules)
+}
+
+fn count_in(b: &Bins, entries: &[Entry], chosen: &[usize], cells: &mut [Cell])
+    requires binned(b)
+    ensures cells.len() == old(cells).len()
+{
+    if cells.len() as u128 == (chosen.len() as u128) * 256 {
+        count_all(&b, &entries, &chosen, &mut cells);
+    }
+}
+
+fn search(b: &Bins, chosen: &[usize], cells: &[Cell], whole: Cell, rules: &Rules) -> Split
+    requires cells.len() == chosen.len() * 256
+{
+    let mut best = no_split();
+    for q in 0..chosen.len() {
+        let j = chosen[q];
+        let n = bins_of(&b, j);
+        try_cells(&cells[q * 256..q * 256 + 256], n, j, whole, &rules, &mut best);
+    }
+    best
+}
+
+/// Take the cells from place `small` on off those from place `at` on.
+fn take_off(cells: &mut [Cell], at: usize, small: usize, width: usize)
+    requires at + width <= cells.len() && small + width <= cells.len()
+    ensures cells.len() == old(cells).len()
+{
+    for i in 0..width
+        invariant cells.len() == old(cells).len()
+    {
+        let a = cells[at + i];
+        let c = cells[small + i];
+        cells[at + i] = Cell {
+            first: a.first -% c.first,
+            second: a.second -% c.second,
+            rows: a.rows -% c.rows,
+        };
+    }
+}
+
+pub fn table_of(slots: usize, columns: usize) -> Result<Table, Error> {
+    let Some(width) = product(columns, 256) else {
+        return Err(Error::Limit);
+    };
+    let Some(n) = product(slots, width) else {
+        return Err(Error::Limit);
+    };
+    let cells = filled(n, NOTHING)?;
+    Ok(Table { cells: cells, width: width, slots: slots })
+}
+
+pub fn count_leaf(t: &mut Table, slot: usize, b: &Bins, entries: &[Entry], chosen: &[usize]) {
+    let width = t.width;
+    let slots = t.slots;
+    if slot >= slots {
+        return;
+    }
+    if t.cells.len() as u128 != (slots as u128) * (width as u128) {
+        return;
+    }
+    proof {
+        row_fits(slot as int, slots as int, width as int);
+    }
+    count_in(&b, &entries, &chosen, &mut t.cells[slot * width..slot * width + width]);
+}
+
+pub fn subtract(t: &mut Table, slot: usize, small: usize) {
+    let width = t.width;
+    let slots = t.slots;
+    if slot >= slots || small >= slots {
+        return;
+    }
+    if t.cells.len() as u128 != (slots as u128) * (width as u128) {
+        return;
+    }
+    proof {
+        row_fits(slot as int, slots as int, width as int);
+        row_fits(small as int, slots as int, width as int);
+    }
+    take_off(&mut t.cells, slot * width, small * width, width);
+}
+
+pub fn best_split(
+    t: &Table,
+    slot: usize,
+    b: &Bins,
+    chosen: &[usize],
+    whole: Cell,
+    rules: &Rules,
+) -> Split {
+    let width = t.width;
+    let slots = t.slots;
+    if slot >= slots {
+        return no_split();
+    }
+    if t.cells.len() as u128 != (slots as u128) * (width as u128) {
+        return no_split();
+    }
+    proof {
+        row_fits(slot as int, slots as int, width as int);
+    }
+    search_in(&b, &chosen, &t.cells[slot * width..slot * width + width], whole, &rules)
+}

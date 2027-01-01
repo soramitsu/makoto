@@ -1,0 +1,159 @@
+// Values as JSON text, as the Lean readers and the recorded runs write them:
+//   [0] unit, [1,BOOL], [2,"NUMBER",TYPE], [3,STRUCT,[...]], [4,[...]] array,
+//   [5,VALUE] box, [6] none, [7,VALUE] some, [8,ENUM,VARIANT,[...]]
+// The text has no spaces.
+use int_heap::Heap;
+use int_heap::V;
+use run_lab::number;
+use run_lab::put;
+
+pub const TYPES: [u8; 45] = b"U8 U16 U32 U64 Usize I8 I16 I32 I64 U128 I128";
+const COUNT: usize = 11;
+pub const DEPTH: usize = 64;
+
+// A reader of one text. `bad` is set at the first byte that does not fit.
+pub struct Reader { pub at: usize, pub bad: bool }
+
+pub fn next_is(text: &[u8], r: &mut Reader, c: u8) -> bool {
+    if r.bad || r.at >= text.len() || text[r.at] != c { return false; }
+    r.at += 1;
+    true
+}
+
+pub fn expect(text: &[u8], r: &mut Reader, c: u8) { if !next_is(&text,&mut r,c) { r.bad = true; } }
+
+fn word(text: &[u8], r: &mut Reader) -> u64 {
+    let mut n = 0u64;
+    let from = r.at;
+    while r.at < text.len() && r.at < from+9 && text[r.at] >= 48 && text[r.at] <= 57 {
+        n = n*10+(text[r.at]-48) as u64;
+        r.at += 1;
+    }
+    if r.at == from { r.bad = true; }
+    n
+}
+
+// The end of the string that starts at `r.at`, without its quotes.
+fn string_end(text: &[u8], r: &mut Reader) -> usize {
+    expect(&text,&mut r,34);
+    while r.at < text.len() && text[r.at] != 34 { r.at += 1; }
+    let end = r.at;
+    expect(&text,&mut r,34);
+    end
+}
+
+fn integer(h: &mut Heap, text: &[u8], r: &mut Reader) -> V uses alloc {
+    let from = r.at+1;
+    let to = string_end(&text,&mut r);
+    expect(&text,&mut r,44);
+    let name = r.at+1;
+    let end = string_end(&text,&mut r);
+    if r.bad { return int_heap::plain(0); }
+    let mut ty = 0u64;
+    match cert_text::word_index(&TYPES,&text[name..end]) {
+        Some(found) => { ty = found as u64; },
+        None => { r.bad = true; },
+    }
+    match int_heap::parse(&mut h,ty,&text[from..to]) {
+        Some(v) => { return v; },
+        None => { r.bad = true; },
+    }
+    int_heap::plain(0)
+}
+
+// Read a value and give it to the heap of an execution.
+pub fn read(h: &mut Heap, text: &[u8], r: &mut Reader, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    if fuel == 0 { r.bad = true; }
+    expect(&text,&mut r,91);
+    let kind = word(&text,&mut r);
+    if r.bad || kind > 8 { r.bad = true; return int_heap::plain(0); }
+    let mut made = int_heap::plain(if kind == 0 { int_heap::UNIT } else { int_heap::NONE });
+    if kind != 0 && kind != 6 { expect(&text,&mut r,44); }
+    if kind == 1 {
+        let yes = next_is(&text,&mut r,116);
+        r.at += if yes { 3usize } else { 5usize };
+        made = int_heap::boolean(yes);
+    } else if kind == 2 { made = integer(&mut h,&text,&mut r); }
+    else if kind == 5 || kind == 7 {
+        let inner = read(&mut h,&text,&mut r,fuel-1);
+        made = int_heap::wrap_one(&mut h,if kind == 5 { int_heap::BOXED } else { int_heap::SOME },inner);
+    } else if kind == 3 || kind == 4 || kind == 8 {
+        let mut id = 0u64;
+        let mut variant = 0u64;
+        if kind != 4 { id = word(&text,&mut r); expect(&text,&mut r,44); }
+        if kind == 8 { variant = word(&text,&mut r); expect(&text,&mut r,44); }
+        let mut parts: Vec<u64> = vec_new();
+        expect(&text,&mut r,91);
+        while !r.bad && !next_is(&text,&mut r,93) {
+            if parts.len() > 0 { expect(&text,&mut r,44); }
+            let v = read(&mut h,&text,&mut r,fuel-1);
+            let n = parts.len();
+            int_heap::widen(&mut parts,n+2);
+            parts[n] = v.t;
+            parts[n+1] = v.d;
+        }
+        let n = parts.len()/2;
+        let mut d = 0u64;
+        if n > 0 { d = int_heap::block(&mut h,2*n,n as u64); }
+        for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: parts[2*i], d: parts[2*i+1] }); }
+        if kind == 4 { made = V { t: int_heap::ARRAY, d: d }; }
+        else if kind == 3 { made = V { t: int_heap::STRUCT | (id << 32), d: d }; }
+        else if n == 0 { made = V { t: int_heap::ENUM | (id << 32), d: variant }; }
+        else {
+            h.cells[(d as usize)+int_heap::EXTRA] = variant;
+            made = V { t: int_heap::VARIANT | (id << 32), d: d };
+        }
+    }
+    expect(&text,&mut r,93);
+    made
+}
+
+// Write a value. False when these observations have no such value.
+pub fn show(h: &mut Heap, v: V, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    let k = int_heap::kind(v);
+    if k == int_heap::UNIT { put(&mut out,b"[0]"); return true; }
+    if k == int_heap::NONE { put(&mut out,b"[6]"); return true; }
+    if k == int_heap::BOOL {
+        if v.d == 1 { put(&mut out,b"[1,true]"); } else { put(&mut out,b"[1,false]"); }
+        return true;
+    }
+    if int_heap::is_int(v) {
+        let ty = int_heap::int_type(v);
+        if ty >= COUNT as u64 { return false; }
+        put(&mut out,b"[2,\"");
+        int_heap::put_int(&mut h,v,&mut out);
+        put(&mut out,b"\",\"");
+        core_types::put_word(&TYPES,ty,&mut out);
+        put(&mut out,b"\"]");
+        return true;
+    }
+    if k == int_heap::SOME || k == int_heap::BOXED {
+        if k == int_heap::SOME { put(&mut out,b"[7,"); } else { put(&mut out,b"[5,"); }
+        let inner = int_heap::at(&h,v.d,0);
+        let good = show(&mut h,inner,&mut out,fuel-1);
+        put(&mut out,b"]");
+        return good;
+    }
+    if k == int_heap::ARRAY { put(&mut out,b"[4,"); }
+    else if k == int_heap::STRUCT { put(&mut out,b"[3,"); }
+    else if k == int_heap::ENUM || k == int_heap::VARIANT { put(&mut out,b"[8,"); }
+    else { return false; }
+    if k != int_heap::ARRAY { number(&mut out,v.t >> 32); put(&mut out,b","); }
+    if k == int_heap::ENUM { number(&mut out,v.d); put(&mut out,b",[]]"); return true; }
+    if k == int_heap::VARIANT { number(&mut out,h.cells[(v.d as usize)+int_heap::EXTRA]); put(&mut out,b","); }
+    put(&mut out,b"[");
+    let mut good = true;
+    for i in 0usize..int_heap::len(&h,v.d) {
+        if i > 0 { put(&mut out,b","); }
+        let inner = int_heap::at(&h,v.d,i);
+        let fine = show(&mut h,inner,&mut out,fuel-1);
+        good = good && fine;
+    }
+    put(&mut out,b"]]");
+    good
+}

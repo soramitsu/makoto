@@ -1,0 +1,65 @@
+// saniwa check BASE_DIRECTORY GOAL_ID EVIDENCE_FILE
+//
+// Replay one evidence object against a base that a verifier on this
+// machine has built. It prints one JSON object and ends with 0 for an
+// accepted proof, 1 for a rejected one and 2 if the check could not finish.
+use cert_text::copy;
+use cert_text::put;
+use ln_verdict::Verdict;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return copy(b""); }
+    copy(&words[0..n as usize])
+}
+
+fn has(i: usize) -> bool uses env { let mut words = [0u8;4096]; os_arg(i,&mut words) >= 0 }
+
+// The first problem as a verdict. An absent or unprepared installation
+// says nothing about the proof.
+fn from(list: &diag::Diagnostics) -> Verdict uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    if diag::count(&list) == 0 { return ln_verdict::refused(b"W0009 could not open base"); }
+    diag::put_code(&mut words,&list,0);
+    cert_text::byte(&mut words,32);
+    diag::put_message(&mut words,&list,0);
+    if ln_process::has_code(&words,b"W0001") || ln_process::has_code(&words,b"W0002") { return ln_verdict::unfinished(&words); }
+    ln_verdict::refused(&words)
+}
+
+fn answer() -> Verdict uses alloc,env,fs,time {
+    if !has(4) || has(5) { return ln_verdict::refused(b"W0009 usage: saniwa check <base-dir> <goal-id> <evidence-file>"); }
+    let command = argument(1);
+    if !rc_base::is(&command,b"check") { return ln_verdict::refused(b"W0009 expected check subcommand"); }
+    let id = argument(3);
+    if !std::utf8::valid(&id) { return ln_verdict::refused(b"W0009 expected UTF-8 goal ID"); }
+    let path = argument(4);
+    let mut bytes: Vec<u8> = vec_new();
+    let wrong = ln_process::read_regular(&path,ln_evidence::LARGEST,&mut bytes);
+    if wrong.len() > 0 { return ln_verdict::refused(&wrong); }
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { return ln_verdict::unfinished(b"W0002 cannot locate the toolchain's Saniwa verifier files"); }
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::locate(&carried,&mut list);
+    if !t.good { return from(&list); }
+    let directory = argument(2);
+    let base = ln_base::open(&t,&directory,&mut list);
+    if !base.good { return from(&list); }
+    ln_driver::check(&t,&base,&id,&bytes)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let first = argument(1);
+    if rc_base::is(&first,&ln_measure::CHILD) {
+        let good = ln_measure::child();
+        let _end = host_calls::sys_exit(if good { 0i32 } else { 1i32 });
+        return;
+    }
+    let v = answer();
+    let mut line = ln_verdict::canonical(&v);
+    put(&mut line,b"\n");
+    print_bytes(&line);
+    let _end = host_calls::sys_exit(v.kind as i32);
+}

@@ -1,0 +1,201 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+
+// Which function calls which. A function may call itself when a clause says
+// what decreases. No other cycle is allowed, also not among lemmas,
+// functions of the specification and constants.
+
+// The item that a call reaches. A member of a trait is looked up in the
+// implementation when the call names the type.
+pub fn reached(m: &[usize], made: usize) -> usize {
+    let target: usize = get(&m, made, call::TARGET);
+    let owner: usize = get(&m, target, names::OWNER);
+    if get(&m, owner, names::KIND) != tree::TRAIT { return target; }
+    let through: usize = types::resolve(&m, get(&m, made, call::SELF));
+    let given_by: usize = names::find(&m, owner, through);
+    let member: usize = names::find(&m, given_by, get(&m, target, names::NAME));
+    return if member != 0 { member } else { target };
+}
+
+// Whether a call inside `item` passes on the type parameters of `item`.
+fn same(m: &mut Vec<usize>, item: usize, made: usize) -> bool uses alloc {
+    let mut param: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+    let mut at: usize = get(&m, made, call::ARGS);
+    let mut fuel: usize = 4096;
+    while param != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, param, tree::B);
+        let own: usize = types::make(&mut m, types::PARAM, item, name);
+        if types::resolve(&m, get(&m, at, types::A)) != own { return false; }
+        at = get(&m, at, types::B);
+        param = tree::next(&m, param);
+    }
+    return true;
+}
+
+fn header(m: &[usize], item: usize) -> usize {
+    let contract: usize = get(&m, item, names::CONTRACT);
+    return if contract != 0 { contract } else { get(&m, item, names::NODE) };
+}
+
+// A function of the specification has to be defined before it is used in its
+// own clauses or in the arguments of its own calls.
+fn nested(m: &[usize], item: usize, n: usize) -> bool {
+    let mut at: usize = tree::up(&m, n);
+    let mut fuel: usize = 65536;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, at);
+        if kind == tree::CLAUSES { return tree::kind(&m, tree::up(&m, at)) >= tree::FN; }
+        if kind >= tree::FN { return false; }
+        if kind == tree::CALL && reached(&m, get(&m, at, tree::INFO)) == item { return true; }
+        at = tree::up(&m, at);
+    }
+    return false;
+}
+
+fn called(m: &mut Vec<usize>, item: usize, n: usize) -> bool uses alloc {
+    let made: usize = get(&m, n, tree::INFO);
+    if get(&m, made, call::SORT) != meaning::FUNCTION { return false; }
+    let to: usize = reached(&m, made);
+    if to != item {
+        let part1: usize = get(&m, item, names::VERTEX);
+        let part2: usize = get(&m, to, names::VERTEX);
+        graph::edge(&mut m, part1, part2, n);
+        return false;
+    }
+    let alike: bool = same(&mut m, item, made);
+    if !alike { blame(&mut m, faults::GROWING, n); }
+    if get(&m, item, names::KIND) == tree::SPEC_FN && nested(&m, item, n) { blame(&mut m, faults::NESTED, n); }
+    if tree::part(&m, tree::part(&m, header(&m, item), tree::CLAUSES), tree::DECREASES) == 0 { blame(&mut m, faults::MEASURE, n); }
+    return true;
+}
+
+// A constant in the value of another one.
+fn mentioned(m: &mut Vec<usize>, item: usize, n: usize) uses alloc {
+    let to: usize = get(&m, n, tree::D);
+    if to == item { blame(&mut m, faults::CYCLE, n); return; }
+    let part1: usize = get(&m, item, names::VERTEX);
+    let part2: usize = get(&m, to, names::VERTEX);
+    graph::edge(&mut m, part1, part2, n);
+}
+
+// The conditions behind the type of a constant or an alias. `n` is where the
+// type stands.
+fn typed(m: &mut Vec<usize>, item: usize, t: usize, n: usize) uses alloc {
+    let from: usize = get(&m, item, names::VERTEX);
+    let mut at: usize = types::resolve(&m, t);
+    let mut fuel: usize = 4096;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let tag: usize = get(&m, at, types::TAG);
+        let first: usize = get(&m, at, types::A);
+        if tag == types::REFINED {
+            let to: usize = get(&m, first, names::VERTEX);
+            if first != item { graph::edge(&mut m, from, to, n); }
+            at = types::resolve(&m, get(&m, at, types::B));
+        } else {
+            if tag != types::ARRAY { return; }
+            at = types::resolve(&m, first);
+        }
+    }
+}
+
+// Visit every call below a declaration.
+fn calls(m: &mut Vec<usize>, item: usize, root: usize) -> bool uses alloc {
+    let mut n: usize = root;
+    let mut repeats: bool = false;
+    let mut fuel: usize = m.len();
+    while n != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, n);
+        if kind == tree::CALL || kind == tree::METHOD {
+            let own: bool = called(&mut m, item, n);
+            if own { repeats = true; }
+        }
+        if kind == tree::NAME && get(&m, n, tree::SORT) == meaning::CONSTANT && !callable(get(&m, item, names::KIND)) { mentioned(&mut m, item, n); }
+        n = tree::following(&m, n, root);
+    }
+    return repeats;
+}
+
+fn callable(kind: usize) -> bool { return kind >= tree::FN && kind <= tree::AXIOM; }
+
+// The result is a measure that nothing needs, or zero.
+fn function(m: &mut Vec<usize>, item: usize) -> usize uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let contract: usize = get(&m, item, names::CONTRACT);
+    let mut repeats: bool = calls(&mut m, item, node);
+    if contract != 0 {
+        let more: bool = calls(&mut m, item, contract);
+        if more { repeats = true; }
+    }
+    let measure: usize = tree::part(&m, tree::part(&m, header(&m, item), tree::CLAUSES), tree::DECREASES);
+    let bare: bool = tree::has(get(&m, node, tree::A), tree::CONTRACT_ONLY);
+    let inlined: bool = tree::has(get(&m, node, tree::A) | get(&m, contract, tree::A), tree::INLINED);
+    if inlined && (repeats || contract != 0 && tree::has(get(&m, contract, tree::A), tree::INLINED)) { tree::blame(&mut m, faults::ATTRIBUTE, node); }
+    return if !repeats && !bare && callable(get(&m, item, names::KIND)) { measure } else { 0 };
+}
+
+// A call in a specification may reach any implementation of a member.
+fn implemented(m: &mut Vec<usize>, item: usize) uses alloc {
+    let owner: usize = get(&m, item, names::OWNER);
+    let of: usize = get(&m, owner, names::TRAIT);
+    let member: usize = names::find(&m, of, get(&m, item, names::NAME));
+    if of == 0 || get(&m, item, names::KIND) == tree::FN { return; }
+    let part1: usize = get(&m, member, names::VERTEX);
+    let part2: usize = get(&m, item, names::VERTEX);
+    let node: usize = get(&m, item, names::NODE);
+    graph::edge(&mut m, part1, part2, node);
+}
+
+pub fn all(m: &mut Vec<usize>) {
+    let g: usize = graph::start(&mut m);
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut free: usize = 0;
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let v: usize = graph::vertex(&mut m, g, item);
+        put(&mut m, item, names::VERTEX, v);
+        item = get(&m, item, names::NEXT);
+    }
+    item = global(&m, arena::ITEMS);
+    while item != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = get(&m, item, names::KIND);
+        if callable(kind) { implemented(&mut m, item); }
+        if kind == tree::ALIAS || kind == tree::CONST {
+            let node: usize = get(&m, item, names::NODE);
+            let place: usize = if kind == tree::CONST { tree::first(&m, node) } else { tree::second(&m, node) };
+            let t: usize = get(&m, item, names::TYPE);
+            typed(&mut m, item, t, place);
+        }
+        if callable(kind) || kind == tree::ALIAS || kind == tree::CONST {
+            let idle: usize = function(&mut m, item);
+            if free == 0 { free = idle; }
+        }
+        item = get(&m, item, names::NEXT);
+    }
+    if arena::failed(&m) { return; }
+    let found: usize = graph::knot(&mut m, g);
+    if found == 0 && free != 0 { blame(&mut m, faults::FREE_MEASURE, free); }
+    if found == 0 { return; }
+    let kind: usize = tree::kind(&m, found);
+    let reason: usize = if kind == tree::NAME || kind <= tree::TYPE_TUPLE { faults::CYCLE } else { faults::MUTUAL };
+    blame(&mut m, reason, found);
+}

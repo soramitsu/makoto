@@ -48,7 +48,6 @@ printf '%s' 't.payment_collected.hi as int + rows' >contract
 printf 'CORE\000\377' >artifact
 printf '%s' '{"assumptions":[],"core":"sha256:abc","intrinsics":[],"obligations":[{"axioms":[],"depends_on":[],"evidence":"cert","goal":"digest","id":"N0","status":"proved"},{"axioms":[],"depends_on":[],"evidence":"cert","goal":"digest","id":"N1","status":"proved"}],"partial":[],"sources":{"files":[],"tree":"abc"},"summary":{"assumed":0,"open":0,"proved":2,"total":2}}' >receipt
 printf '%s' 'if s != c { if s != c {' >matched
-printf '%s' 't.6 += u128::from(coll[i])' >room.rs
 printf '%s' alternative >reference
 printf '%s' witness >witness
 printf '%s' kernel.c >kernel.c
@@ -115,7 +114,6 @@ golden 29301e9d0ecb8cfa189cb7a764e935e093be5765a178adef0c17776840123f59 project 
 reject 'invalid archive control inputs' project payment carry-source contract artifact carry-receipt
 reject 'invalid archive control inputs' project carry carry-source contract artifact receipt
 golden 457a7e80b6015395e689956b7fb417e76610494dd8638fb52a457e6c6cf529a6 payment receipt
-golden 921b2be1faae1a5a41593775b4e3783dec53480872e90ba2b4f7112e632f6a56 references matched room.rs
 golden 8e190cc36b6ab354f0eff2ca252f26d19623723077a4b9d51c1221b83fe28bf7 room room-image room-body kernel.c kernel.o matched
 golden 7aca48a1583f6b63d626f24f0656ca067dcb579bf02b992037777ab04ab2c170 grouped group-image group-body witness reference kernel.o package/file.evidence/0001
 golden 266c3f4e6292413c5640f376eb79d3dc35428c75d736114bfeb4020e33181f88 listing body llvm

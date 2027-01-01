@@ -1,0 +1,432 @@
+// Predictors for a search over wide integers, with their source text.
+//
+// Only the training rows decide. The inexpensive projections of the inputs
+// are kept next to the affine model with the smallest error, since that one
+// can need a costly multiplication or division.
+//
+// Interface
+//   source(domain, text, teacher, helper, big, problem) -> Source
+//                       what the texts of the predictors need. `text` is the
+//                       module with the search, `teacher` its name, `helper`
+//                       the name of the predictor. `big` tells whether the
+//                       language of the package has BigInt
+//   fit(seeds, s, nodes, terms, rows, labels, family, limit, problem)
+//                       fills in the predictors, best first. `rows` is row-major.
+//                       `family` is options::AUTO, CONSTANT or AFFINE.
+//                       `limit` is the largest error of a predictor on the
+//                       training rows. With a message in `problem` there are
+//                       none
+//   none()              no predictors, before they are fitted
+//   count(seeds)
+//   root, family, exact_rows, largest_error, total_error (seeds, rank)
+//                       the model of a rank and its errors on the training
+//                       rows, the last two as decimal numbers
+//   body(seeds, rank)   the body with its braces, and behind it the private
+//                       functions that it calls
+//   predict(seeds, nodes, terms, rank, x)
+//   describe(doc, seeds, nodes, terms, s, rank)
+//                       the member `seed` of the report
+//
+// The caller owns the models in `nodes` and `terms`, empty at the start.
+use cert_text::List;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use domain::Axis;
+use lwarm_domain::Domain;
+use lwarm_domain::U256;
+use lwarm_domain::digits;
+use models::Node;
+use models::Score;
+use models::Term;
+use search::Candidate;
+
+pub struct Source {
+    pub inputs: Vec<u64>,
+    pub output: u64,
+    names: List,
+    written: Vec<u8>,
+    helper: Vec<u8>,
+    taken: List,
+    big: bool,
+    range: Axis
+}
+
+pub struct Seeds {
+    roots: Vec<usize>,
+    families: Vec<usize>,
+    // The errors on the training rows, the last two as decimal numbers.
+    exact: Vec<usize>,
+    largest: List,
+    totals: List,
+    bodies: List,
+    // The number of the candidate of each rank.
+    order: Vec<usize>,
+    range: Axis
+}
+
+pub const NO_SEED: [u8; 85] = b"no wide seed met the training error budget for this architecture and language profile";
+const UNCLEAR: [u8; 39] = b"cannot write the predictor of this seed";
+
+pub fn source(d: &Domain, text: &[u8], teacher: &[u8], helper: &[u8], big: bool, problem: &mut Vec<u8>) -> Source uses alloc {
+    let own = cert_text::copy(&helper);
+    let range = lwarm_domain::axis(d.output);
+    let mut s = Source { inputs: vec_new(), output: d.output, names: cert_text::list(), written: vec_new(),
+                         helper: own, taken: cert_text::list(), big: big, range: range };
+    for i in 0usize..d.inputs.len() { core_types::append(&mut s.inputs,d.inputs[i]); }
+    let found = match lex_signature::of(&text,&teacher,&mut problem) { Some(f) => f, None => { return s; }, };
+    put(&mut s.written,&found.result_type);
+    for i in 0usize..cert_text::entries(&found.names) {
+        let one = entry(&found.names,i);
+        cert_text::push(&mut s.names,&one);
+    }
+    let all = match lex_signature::names(&text,b"",&mut problem) { Some(l) => l, None => { return s; }, };
+    for i in 0usize..cert_text::entries(&all) {
+        let one = entry(&all,i);
+        cert_text::push(&mut s.taken,&one);
+    }
+    s
+}
+
+// ---- Rows ---------------------------------------------------------------------
+
+fn power(i: usize) -> u64 { 1u64 << ((4*i) as u32) }
+
+fn projection(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, i: usize) -> Option<usize> uses alloc {
+    let powers = [0u64, power(i)];
+    let weights: [BigInt; 2] = [0, 1];
+    models::leaf(&mut nodes,&mut terms,&powers,&weights,1)
+}
+
+// x[i] - x[j]
+fn difference(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, i: usize, j: usize) -> Option<usize> uses alloc {
+    let powers = [0u64, power(i), power(j)];
+    let weights: [BigInt; 3] = [0, 1, -1];
+    models::leaf(&mut nodes,&mut terms,&powers,&weights,1)
+}
+
+#[derive(Copy)]
+struct Limit { some: bool, most: BigInt }
+
+// Keep a model once, and only within the error budget.
+fn add(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, all: &mut Seeds, family: usize, root: usize, code: &[u8], rows: &[BigInt], labels: &[BigInt], limit: Limit)
+        -> Option<()> uses alloc {
+    for k in 0usize..all.roots.len() {
+        if models::same(&nodes,&terms,all.roots[k],root) { return Some(()); }
+    }
+    let width = rows.len()/labels.len();
+    let score = models::score(&nodes,&terms,root,&rows,width,&labels,&all.range)?;
+    if limit.some && score.max_error > limit.most { return Some(()); }
+    let most = digits(score.max_error);
+    let total = digits(score.total_error);
+    cert_text::push(&mut all.largest,&most);
+    cert_text::push(&mut all.totals,&total);
+    cert_text::cell(&mut all.exact,score.exact);
+    cert_text::cell(&mut all.roots,root);
+    cert_text::cell(&mut all.families,family);
+    cert_text::push(&mut all.bodies,&code);
+    Some(())
+}
+
+// ---- The texts ----------------------------------------------------------------
+
+fn words(s: &Source, x: BigInt) -> Vec<u8> uses alloc {
+    let half = lwarm_domain::base();
+    let high = digits(x/half);
+    let low = digits(x%half);
+    fill(b"{} { hi: {}, lo: {} }",&s.written,&high,&low)
+}
+
+// An input as a value of the result's type, or nothing. An unsigned machine
+// integer widens at this place, so that a package without BigInt can also
+// learn a residual from a narrower threshold.
+fn direct(s: &Source, i: usize) -> Vec<u8> uses alloc {
+    let name = entry(&s.names,i);
+    let from = s.inputs[i];
+    let to = s.output;
+    if from == to { return name; }
+    if from >= leval_types::BIGINT || to >= leval_types::BIGINT { return vec_new(); }
+    if !lwarm_domain::is_unsigned(from) || !lwarm_domain::is_unsigned(to) { return vec_new(); }
+    if core_types::int_bits(from) > core_types::int_bits(to) { return vec_new(); }
+    let ty = leval_types::name(to);
+    fill(b"({} as {})",&name,&ty,b"")
+}
+
+fn block(code: &[u8]) -> Vec<u8> uses alloc { fill(b"{ {} }",&code,b"",b"") }
+
+// The affine model as an exact computation. A U256 is joined to a BigUint at
+// the start and split again at the end.
+fn exact(s: &Source, nodes: &[Node], terms: &[Term], root: usize) -> Option<Vec<u8>> uses alloc {
+    let half = digits(lwarm_domain::base());
+    let mut parameters = cert_text::list();
+    let mut paths = cert_text::list();
+    let mut types = cert_text::list();
+    for i in 0usize..s.inputs.len() {
+        let name = entry(&s.names,i);
+        cert_text::push(&mut parameters,&name);
+        if s.inputs[i] == U256 {
+            let whole = fill(b"(({}.hi as BigUint) * {}BigUint + ({}.lo as BigUint))",&name,&half,&name);
+            cert_text::push(&mut paths,&whole);
+        } else { cert_text::push(&mut paths,&name); }
+        let ty = leval_types::name(lwarm_domain::scalar(s.inputs[i]));
+        cert_text::push(&mut types,&ty);
+    }
+    let args = lex_render::Arguments { parameters: parameters, paths: paths, types: types };
+    let kind = lwarm_domain::scalar(s.output);
+    let ty = leval_types::name(kind);
+    let bounds = lwarm_domain::axis(kind);
+    let mut lib = lex_division::library(&s.helper,&s.taken);
+    let part = lex_render::output(&mut lib,&nodes,&terms,root,&args,&ty,&bounds)?;
+    let mut out = fill(b"{\n    {}\n}",&part.body,b"",b"");
+    if s.output == U256 {
+        let both = split(&s,&args.parameters,&out,&half);
+        cert_text::reset(&mut out,&both);
+    }
+    put(&mut out,&lib.helpers);
+    Some(out)
+}
+
+fn has(names: &List, word: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&names) { if cert_text::compare_entry(&names,i,&word) == 0 { return true; } }
+    false
+}
+
+// The two words of a number that a block computes.
+fn split(s: &Source, parameters: &List, block: &[u8], half: &[u8]) -> Vec<u8> uses alloc {
+    let mut name = cert_text::copy(b"predicted");
+    while has(&parameters,&name) { put(&mut name,b"_"); }
+    let mut out = fill(b"{\n    let {} = ",&name,b"",b"");
+    for i in 0usize..block.len() {
+        cert_text::byte(&mut out,block[i]);
+        if block[i] == 10 { put(&mut out,b"    "); }
+    }
+    let most = digits(s.range.hi);
+    let over = fill(b";\n    if {} > {} {\n        {} ",&name,&most,&s.written);
+    put(&mut out,&over);
+    let full = fill(b"{ hi: u128::MAX, lo: u128::MAX }\n    } else {\n        {} ",&s.written,b"",b"");
+    put(&mut out,&full);
+    let high = fill(b"{ hi: ({} / {}) as u128, ",&name,&half,b"");
+    put(&mut out,&high);
+    let low = fill(b"lo: ({} % {}) as u128 }\n    }\n}",&name,&half,b"");
+    put(&mut out,&low);
+    out
+}
+
+// ---- Candidates ---------------------------------------------------------------
+
+fn constant(s: &Source, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, all: &mut Seeds, rows: &[BigInt], labels: &[BigInt], limit: Limit) -> Option<()> uses alloc {
+    let mut low = labels[0];
+    let mut high = labels[0];
+    for i in 0usize..labels.len() {
+        if labels[i] < low { low = labels[i]; }
+        if labels[i] > high { high = labels[i]; }
+    }
+    let middle = low+(high-low)/2;
+    let root = models::constant(&mut nodes,&mut terms,middle)?;
+    let mut code = digits(middle);
+    if s.output == U256 {
+        let both = words(&s,middle);
+        cert_text::reset(&mut code,&both);
+    }
+    let body = block(&code);
+    add(&mut nodes,&mut terms,&mut all,options::CONSTANT,root,&body,&rows,&labels,limit)
+}
+
+// Two inputs of the result's type. A difference that stops at zero is a
+// common start for the threshold of a residual. Two ordered inputs often
+// bound the search, and one exact comparison chooses the end.
+fn pair(s: &Source, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, all: &mut Seeds, x: &List, rows: &[BigInt], labels: &[BigInt], automatic: bool, limit: Limit)
+        -> Option<()> uses alloc {
+    let wide = s.output == U256;
+    if s.range.lower && s.range.lo == 0 && !wide {
+        for i in 0usize..2 {
+            let root = difference(&mut nodes,&mut terms,i,1-i)?;
+            let a = entry(&x,i);
+            let b = entry(&x,1-i);
+            let mut code = fill(b"{ if {} > {} { ",&a,&b,b"");
+            let rest = fill(b"{} - {} } else { 0 } }",&a,&b,b"");
+            put(&mut code,&rest);
+            add(&mut nodes,&mut terms,&mut all,options::AFFINE,root,&code,&rows,&labels,limit)?;
+        }
+    }
+    if !automatic { return Some(()); }
+    let mut below = false;
+    let mut above = false;
+    let mut low = 0BigInt;
+    let mut high = 0BigInt;
+    for i in 0usize..labels.len() {
+        let distance = rows[2*i]-rows[2*i+1];
+        if distance < 0 {
+            if !below || distance > low { low = distance; }
+            below = true;
+        } else {
+            if !above || distance < high { high = distance; }
+            above = true;
+        }
+    }
+    if !below || !above { return Some(()); }
+    let a = entry(&x,0);
+    let b = entry(&x,1);
+    let mut less = fill(b"{} < {}",&a,&b,b"");
+    if wide {
+        let high_word = fill(b"{}.hi < {}.hi || ",&a,&b,b"");
+        cert_text::reset(&mut less,&high_word);
+        let same = fill(b"({}.hi == {}.hi && ",&a,&b,b"");
+        put(&mut less,&same);
+        let rest = fill(b"{}.lo < {}.lo)",&a,&b,b"");
+        put(&mut less,&rest);
+    }
+    let weights: [BigInt; 2] = [1, -1];
+    for i in 0usize..2 {
+        let first = projection(&mut nodes,&mut terms,i)?;
+        let second = projection(&mut nodes,&mut terms,1-i)?;
+        let root = models::split(&mut nodes,&mut terms,&weights,0,low,high,first,second)?;
+        let one = entry(&x,i);
+        let other = entry(&x,1-i);
+        let code = fill(b"{ if {} { {} } else { {} } }",&less,&one,&other);
+        add(&mut nodes,&mut terms,&mut all,options::PIECEWISE,root,&code,&rows,&labels,limit)?;
+    }
+    Some(())
+}
+
+fn affine(s: &Source, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, all: &mut Seeds, rows: &[BigInt], labels: &[BigInt], automatic: bool, limit: Limit)
+        -> Option<()> uses alloc {
+    let width = s.inputs.len();
+    let mut x = cert_text::list();
+    let mut every = true;
+    for i in 0usize..width {
+        let one = direct(&s,i);
+        cert_text::push(&mut x,&one);
+        if one.len() == 0 { every = false; continue; }
+        let root = projection(&mut nodes,&mut terms,i)?;
+        let body = block(&one);
+        add(&mut nodes,&mut terms,&mut all,options::AFFINE,root,&body,&rows,&labels,limit)?;
+    }
+    if width == 2 && every { pair(&s,&mut nodes,&mut terms,&mut all,&x,&rows,&labels,automatic,limit)?; }
+    if !s.big { return Some(()); }
+    let most = if limit.some { limit.most } else { 0BigInt };
+    let config = options::Config { family: options::AFFINE, range: s.range, max_error: most, accurate: true };
+    let mut found: Vec<Candidate> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,width,&labels,&config,&mut found,&mut missing)?;
+    for k in 0usize..found.len() {
+        let one = found[k];
+        let body = exact(&s,&nodes,&terms,one.root)?;
+        add(&mut nodes,&mut terms,&mut all,one.family,one.root,&body,&rows,&labels,limit)?;
+    }
+    Some(())
+}
+
+// By the total error, the largest error and the size of the text. Equal ones
+// stay in the order in which they were found.
+fn before(all: &Seeds, i: usize, j: usize) -> bool uses alloc {
+    let total = entry(&all.totals,i);
+    let other = entry(&all.totals,j);
+    let by_total = leval_types::compare(&total,&other);
+    if by_total != 0 { return by_total < 0; }
+    let most = entry(&all.largest,i);
+    let least = entry(&all.largest,j);
+    let by_most = leval_types::compare(&most,&least);
+    if by_most != 0 { return by_most < 0; }
+    let first = entry(&all.bodies,i);
+    let second = entry(&all.bodies,j);
+    first.len() < second.len()
+}
+
+fn rank(all: &mut Seeds) uses alloc {
+    for i in 0usize..all.roots.len() {
+        cert_text::cell(&mut all.order,i);
+        let mut k = i;
+        while k > 0 {
+            let above = all.order[k-1];
+            if !before(&all,i,above) { break; }
+            all.order[k] = above;
+            k -= 1;
+        }
+        all.order[k] = i;
+    }
+}
+
+pub fn none() -> Seeds uses alloc {
+    let open = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    Seeds { roots: vec_new(), families: vec_new(), exact: vec_new(), largest: cert_text::list(),
+            totals: cert_text::list(), bodies: cert_text::list(), order: vec_new(), range: open }
+}
+
+pub fn fit(all: &mut Seeds, s: &Source, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], labels: &[BigInt],
+           family: usize, limit: Option<BigInt>, problem: &mut Vec<u8>) uses alloc {
+    all.range = s.range;
+    if labels.len() == 0 || rows.len() != labels.len()*s.inputs.len() {
+        put(&mut problem,&UNCLEAR);
+        return;
+    }
+    let mut bound = Limit { some: false, most: 0 };
+    match limit { Some(most) => { bound = Limit { some: true, most: most }; }, None => {}, }
+    let mut done = true;
+    if family != options::AFFINE && constant(&s,&mut nodes,&mut terms,&mut all,&rows,&labels,bound) == None { done = false; }
+    if family != options::CONSTANT && affine(&s,&mut nodes,&mut terms,&mut all,&rows,&labels,family == options::AUTO,bound) == None { done = false; }
+    if !done { put(&mut problem,&UNCLEAR); return; }
+    if all.roots.len() == 0 { put(&mut problem,&NO_SEED); return; }
+    rank(&mut all);
+}
+
+// ---- Results ------------------------------------------------------------------
+
+pub fn count(all: &Seeds) -> usize { all.order.len() }
+
+pub fn root(all: &Seeds, rank: usize) -> usize { all.roots[all.order[rank]] }
+
+pub fn family(all: &Seeds, rank: usize) -> usize { all.families[all.order[rank]] }
+
+pub fn exact_rows(all: &Seeds, rank: usize) -> usize { all.exact[all.order[rank]] }
+
+pub fn largest_error(all: &Seeds, rank: usize) -> Vec<u8> uses alloc { entry(&all.largest,all.order[rank]) }
+
+pub fn total_error(all: &Seeds, rank: usize) -> Vec<u8> uses alloc { entry(&all.totals,all.order[rank]) }
+
+pub fn body(all: &Seeds, rank: usize) -> Vec<u8> uses alloc { entry(&all.bodies,all.order[rank]) }
+
+pub fn predict(all: &Seeds, nodes: &[Node], terms: &[Term], rank: usize, x: &[BigInt]) -> Option<BigInt> {
+    let raw = models::predict(&nodes,&terms,all.roots[all.order[rank]],&x)?;
+    Some(domain::clamp(&all.range,raw))
+}
+
+fn bound(d: &mut Doc, parent: usize, key: &[u8], there: bool, x: BigInt) uses alloc {
+    if there {
+        let text = digits(x);
+        cert_value::put_text(&mut d,parent,&key,&text);
+        return;
+    }
+    let empty = cert_value::null(&mut d);
+    cert_value::member(&mut d,parent,&key,empty);
+}
+
+pub fn describe(d: &mut Doc, all: &Seeds, nodes: &[Node], terms: &[Term], s: &Source, rank: usize) -> Option<usize> uses alloc {
+    // The writer of ordinary reports has this model as one member of a head.
+    let rows = leval_cells::cells();
+    let labels = leval_cells::cells();
+    let mut shape = leval_table::Examples { count: 0, width: s.inputs.len(), outputs: 1, inputs: vec_new(),
+                                            output: leval_types::NONE, rows: rows, labels: labels };
+    shape.output = lwarm_domain::scalar(s.output);
+    for i in 0usize..s.inputs.len() { core_types::append(&mut shape.inputs,lwarm_domain::scalar(s.inputs[i])); }
+    // Its errors stay out of the description.
+    let none = Score { exact: 0, max_error: 0, total_error: 0 };
+    let one = Candidate { root: root(&all,rank), family: family(&all,rank), score: none, size: 0 };
+    let holder = cert_value::table(&mut d);
+    let mut choices: Vec<Candidate> = vec_new();
+    if !vec_try_reserve(&mut choices,1) { return None; }
+    vec_push(&mut choices,one);
+    lex_heads::add(&mut d,holder,&shape,&nodes,&terms,&choices)?;
+    let heads = cert_value::find(&d,holder,b"models");
+    let head = cert_value::first(&d,heads);
+    let formula = cert_value::find(&d,head,b"formula");
+    cert_value::remove(&mut d,head,formula);
+    let out = cert_value::table(&mut d);
+    let family = lex_miss::family_name(family(&all,rank));
+    cert_value::put_text(&mut d,out,b"family",&family);
+    cert_value::member(&mut d,out,b"model",formula);
+    bound(&mut d,out,b"min",s.range.lower,s.range.lo);
+    bound(&mut d,out,b"max",s.range.upper,s.range.hi);
+    Some(out)
+}

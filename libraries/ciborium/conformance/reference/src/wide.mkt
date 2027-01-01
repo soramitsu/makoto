@@ -1,0 +1,66 @@
+// Maps with many entries, for the check for duplicate keys. It compares 64 keys
+// with all later ones in one pass.
+use answers::EXACT;
+use cbor_model::put_byte;
+use cbor_model::put_head;
+use cbor_model::put_wide;
+use job::Job;
+use job::add;
+use job::input;
+
+const COUNTS: [usize; 7] = [63, 64, 65, 128, 129, 200, 256];
+const FIRST: [usize; 8] = [0, 0, 0, 63, 64, 1, 64, 127];
+const SECOND: [usize; 8] = [1, 63, 64, 64, 65, 127, 128, 128];
+
+// The keys 0 to count - 1, each with the value 0. The key at `second` is that
+// at `first`.
+fn map(job: &mut Job, count: usize, first: usize, second: usize) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_wide(&mut data, 5, count as u64, 2);
+    for i in 0usize..count {
+        let key: usize = if i == second { first } else { i };
+        put_head(&mut data, 0, key as u64);
+        put_byte(&mut data, 0);
+    }
+    input(&mut job, &data);
+}
+
+/// Each size without a repeated key, then with one at chosen places.
+pub fn maps(job: &mut Job) uses io, alloc {
+    for n in 0usize..7 {
+        let count = COUNTS[n];
+        map(&mut job, count, 0, count);
+        for i in 0usize..8 {
+            if SECOND[i] < count { map(&mut job, count, FIRST[i], SECOND[i]); }
+        }
+        map(&mut job, count, 0, count - 1);
+        map(&mut job, count, count - 2, count - 1);
+    }
+}
+
+fn large(out: &mut Vec<u8>) uses alloc {
+    put_byte(&mut out, 0);
+    put_head(&mut out, 4, 50);
+    for _i in 0usize..50 {
+        put_head(&mut out, 4, 255);
+        for _k in 0usize..255 { put_byte(&mut out, 0); }
+    }
+}
+
+/// A map of 256 entries with its one large value in the first entry or in the
+/// last, 100 times. A repeated key makes it a refusal, so that the time goes to
+/// the check and not to the output.
+pub fn order(job: &mut Job, early: bool) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    let mut small: Vec<u8> = vec_new();
+    for i in 1u64..256 {
+        let key: u64 = if i == 255 { 1 } else { i };
+        put_head(&mut small, 0, key);
+        put_byte(&mut small, 0);
+    }
+    put_wide(&mut data, 5, 256, 2);
+    if early { large(&mut data); }
+    add(&mut data, &small);
+    if !early { large(&mut data); }
+    for _i in 0usize..100 { job::record(&mut job, &data, EXACT, 16, 256); }
+}

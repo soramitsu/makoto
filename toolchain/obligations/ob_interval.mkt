@@ -1,0 +1,309 @@
+// Integer declarations on inclusive intervals.
+//
+// Both possible branches of a conditional count. A recursive call evaluates
+// the admitted declaration again at its argument intervals. When a limit is
+// reached the caller gets no bound.
+use np_map::Table;
+use np_num::Num;
+use np_term::NO_SLOT;
+use np_term::conditional;
+use np_term::left;
+use np_term::right;
+use ob_bodies::Bodies;
+use ob_ground::int_of;
+use ob_ground::number;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::push;
+
+const MAX_CACHED: usize = 384;
+// Arguments that are intervals: the row of a function, then its bounds.
+const SPANS: u64 = 72;
+
+#[derive(Copy)]
+pub struct Span { pub good: bool, pub lo: i128, pub hi: i128 }
+fn unknown() -> Span { Span { good: false, lo: 0, hi: 0 } }
+pub fn span(lo: i128, hi: i128) -> Span { Span { good: true, lo: lo, hi: hi } }
+fn both(a: Num, b: Num) -> Span { if a.good && b.good { span(a.v,b.v) } else { unknown() } }
+
+struct Image { fuel: usize, cached: usize, cache: Table, env: Vec<u64>, base: usize }
+
+pub fn arithmetic(op: u64, a: Span, b: Span) -> Span {
+    if !a.good || !b.good { return unknown(); }
+    if op == ADD { return both(np_num::add(a.lo,b.lo),np_num::add(a.hi,b.hi)); }
+    if op == SUB { return both(np_num::sub(a.lo,b.hi),np_num::sub(a.hi,b.lo)); }
+    if op == MUL || op == DIV {
+        if op == DIV && b.lo <= 0 { return unknown(); }
+        let mut out = unknown();
+        for i in 0usize..4 {
+            let x = if i < 2 { a.lo } else { a.hi };
+            let y = if i % 2 == 0 { b.lo } else { b.hi };
+            let p = if op == MUL { np_num::mul(x,y) } else { np_num::div(x,y) };
+            if !p.good { return unknown(); }
+            let lo = if i > 0 && out.lo < p.v { out.lo } else { p.v };
+            let hi = if i > 0 && out.hi > p.v { out.hi } else { p.v };
+            out = span(lo,hi);
+        }
+        return out;
+    }
+    if op != MOD || b.lo <= 0 { return unknown(); }
+    if a.lo == a.hi && b.lo == b.hi { let r = np_num::rem(a.lo,b.lo); return span(r,r); }
+    if a.lo >= 0 && a.hi < b.lo { return a; }
+    span(0,b.hi-1)
+}
+
+fn known_span(m: &Image, id: u64, t: &Terms) -> Span {
+    let mut i = m.env.len();
+    while i > m.base {
+        i -= 3;
+        if m.env[i] == id { return span(int_of(m.env[i+1],&t),int_of(m.env[i+2],&t)); }
+    }
+    unknown()
+}
+fn bind(m: &mut Image, id: u64, s: Span, t: &mut Terms) uses alloc {
+    push(&mut m.env,id);
+    push(&mut m.env,number(s.lo,&mut t));
+    push(&mut m.env,number(s.hi,&mut t));
+}
+fn unbind(m: &mut Image, mark: usize) { while m.env.len() > mark { let gone = np_map::pop(&mut m.env); } }
+
+// Use a direct test on a variable. A contradiction keeps the old interval,
+// which only forgets the test.
+fn narrow(m: &mut Image, a: u64, yes: bool, t: &mut Terms) uses alloc {
+    if kind(&t,a) == NOT { let arg_part = arg(&t,a,0); narrow(&mut m,arg_part,!yes,&mut t); return; }
+    if kind(&t,a) != INFIX { return; }
+    let mut op = arg(&t,a,0);
+    let l = left(&t,a);
+    let r = right(&t,a);
+    if (op == AND && yes) || (op == OR && !yes) {
+        narrow(&mut m,l,yes,&mut t);
+        narrow(&mut m,r,yes,&mut t);
+        return;
+    }
+    let mut id = 0u64;
+    let mut n = np_num::none();
+    if kind(&t,l) == VAR && kind(&t,r) == INT { id = arg(&t,l,0); n = np_num::int_value(&t,r); }
+    else if kind(&t,l) == INT && kind(&t,r) == VAR {
+        id = arg(&t,r,0);
+        n = np_num::int_value(&t,l);
+        let from = op;
+        if from == LT { op = GT; }
+        if from == GT { op = LT; }
+        if from == LE { op = GE; }
+        if from == GE { op = LE; }
+    } else { return; }
+    let s = known_span(&m,id,&t);
+    if !s.good || !n.good { return; }
+    if !yes {
+        let from = op;
+        if from == EQ { op = NE; }
+        else if from == NE { op = EQ; }
+        else if from == LE { op = GT; }
+        else if from == GT { op = LE; }
+        else if from == GE { op = LT; }
+        else if from == LT { op = GE; }
+        else { return; }
+    }
+    let mut lo = s.lo;
+    let mut hi = s.hi;
+    let before = if n.v == np_num::MIN { n.v } else { n.v-1 };
+    let after = if n.v == np_num::MAX { n.v } else { n.v+1 };
+    if op == EQ || op == GE { if n.v > lo { lo = n.v; } }
+    if op == EQ || op == LE { if n.v < hi { hi = n.v; } }
+    if op == LT && before < hi { hi = before; }
+    if op == GT && after > lo { lo = after; }
+    if op == NE {
+        if s.lo == n.v { lo = after; }
+        else if s.hi == n.v { hi = before; }
+        else { return; }
+    }
+    if op < EQ || op > GE || lo > hi { return; }
+    bind(&mut m,id,span(lo,hi),&mut t);
+}
+
+fn tick(m: &mut Image, depth: usize) -> bool {
+    if depth > 100 || m.fuel == 0 { return false; }
+    m.fuel -= 1;
+    true
+}
+
+// 2 when a test holds for all values, 1 when it holds for none, else 0.
+fn test(m: &mut Image, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !tick(&mut m,depth) { return 0; }
+    let k = kind(&t,a);
+    if k == TRUE { return 2; }
+    if k == FALSE { return 1; }
+    if k == NOT { let arg_part = arg(&t,a,0); let r = test(&mut m,&b,arg_part,depth+1,&mut t); return if r == 0 { 0 } else { 3-r }; }
+    if k != INFIX { return 0; }
+    let op = arg(&t,a,0);
+    if op == AND || op == OR || op == IMP {
+        let left_part = left(&t,a);
+        let mut x = test(&mut m,&b,left_part,depth+1,&mut t);
+        let right_part = right(&t,a);
+        let y = test(&mut m,&b,right_part,depth+1,&mut t);
+        if op == AND {
+            if x == 1 || y == 1 { return 1; }
+            return if x == 0 || y == 0 { 0 } else { 2 };
+        }
+        if op == IMP && x != 0 { x = 3-x; }
+        if x == 2 || y == 2 { return 2; }
+        return if x == 0 || y == 0 { 0 } else { 1 };
+    }
+    let left_part_2 = left(&t,a);
+    let x = image_of(&mut m,&b,left_part_2,depth+1,&mut t);
+    if !x.good { return 0; }
+    let right_part_2 = right(&t,a);
+    let y = image_of(&mut m,&b,right_part_2,depth+1,&mut t);
+    if !y.good { return 0; }
+    let single = x.lo == x.hi && x.hi == y.lo && y.lo == y.hi;
+    let apart = x.hi < y.lo || y.hi < x.lo;
+    let mut yes = false;
+    let mut no = false;
+    if op == LE { yes = x.hi <= y.lo; no = x.lo > y.hi; }
+    else if op == LT { yes = x.hi < y.lo; no = x.lo >= y.hi; }
+    else if op == GE { yes = x.lo >= y.hi; no = x.hi < y.lo; }
+    else if op == GT { yes = x.lo > y.hi; no = x.hi <= y.lo; }
+    else if op == EQ { yes = single; no = apart; }
+    else if op == NE { yes = apart; no = single; }
+    if yes { 2 } else if no { 1 } else { 0 }
+}
+
+fn branch(m: &mut Image, b: &Bodies, a: u64, yes: bool, depth: usize, t: &mut Terms) -> Span uses alloc {
+    let at = conditional(kind(&t,a));
+    let mark = m.env.len();
+    let arg_part = arg(&t,a,at);
+    narrow(&mut m,arg_part,yes,&mut t);
+    let arg_part_2 = arg(&t,a,if yes { at+1 } else { at+2 });
+    let s = image_of(&mut m,&b,arg_part_2,depth,&mut t);
+    unbind(&mut m,mark);
+    s
+}
+
+fn image_of(m: &mut Image, b: &Bodies, a: u64, depth: usize, t: &mut Terms) -> Span uses alloc {
+    if !tick(&mut m,depth) { return unknown(); }
+    let k = kind(&t,a);
+    let n = depth+1;
+    if k == INT { let v = np_num::int_value(&t,a); return both(v,v); }
+    if k == VAR { return known_span(&m,arg(&t,a,0),&t); }
+    if k == NEG {
+        let arg_part = arg(&t,a,0);
+        let s = image_of(&mut m,&b,arg_part,n,&mut t);
+        return if s.good { both(np_num::neg(s.hi),np_num::neg(s.lo)) } else { s };
+    }
+    if k == INFIX {
+        let left_part = left(&t,a);
+        let x = image_of(&mut m,&b,left_part,n,&mut t);
+        if !x.good { return x; }
+        let right_part = right(&t,a);
+        let y = image_of(&mut m,&b,right_part,n,&mut t);
+        return arithmetic(arg(&t,a,0),x,y);
+    }
+    let at = conditional(k);
+    if at != NO_SLOT {
+        if (k == CITE || k == CDITE) && kind(&t,arg(&t,a,0)) != INT_C { return unknown(); }
+        let arg_part_2 = arg(&t,a,at);
+        let r = test(&mut m,&b,arg_part_2,n,&mut t);
+        if r != 0 { return branch(&mut m,&b,a,r == 2,n,&mut t); }
+        let x = branch(&mut m,&b,a,true,n,&mut t);
+        if !x.good { return x; }
+        let y = branch(&mut m,&b,a,false,n,&mut t);
+        if !y.good { return y; }
+        return span(if x.lo < y.lo { x.lo } else { y.lo },if x.hi > y.hi { x.hi } else { y.hi });
+    }
+    if k == LET {
+        if kind(&t,arg(&t,a,1)) != INT_C { return unknown(); }
+        let arg_part_3 = arg(&t,a,2);
+        let v = image_of(&mut m,&b,arg_part_3,n,&mut t);
+        let before = known_span(&m,arg(&t,a,0),&t);
+        if !v.good || before.good { return unknown(); }
+        let mark = m.env.len();
+        let arg_part_4 = arg(&t,a,0);
+        bind(&mut m,arg_part_4,v,&mut t);
+        let arg_part_5 = arg(&t,a,3);
+        let s = image_of(&mut m,&b,arg_part_5,n,&mut t);
+        unbind(&mut m,mark);
+        return s;
+    }
+    let mut key: Vec<u64> = vec_new();
+    if k == SPECFN { push(&mut key,ob_bodies::body(&b,a)); return enter(&mut m,&b,&key,n,&mut t); }
+    if k != APP || kind(&t,arg(&t,a,0)) != SPECFN { return unknown(); }
+    push(&mut key,ob_bodies::body(&b,arg(&t,a,0)));
+    for i in 1usize..count(&t,a) {
+        let arg_part_6 = arg(&t,a,i);
+        let s = image_of(&mut m,&b,arg_part_6,n,&mut t);
+        if !s.good { return s; }
+        push(&mut key,number(s.lo,&mut t));
+        push(&mut key,number(s.hi,&mut t));
+    }
+    enter(&mut m,&b,&key,n,&mut t)
+}
+
+fn enter(m: &mut Image, b: &Bodies, key: &[u64], depth: usize, t: &mut Terms) -> Span uses alloc {
+    let row = key[0];
+    let n = (key.len()-1)/2;
+    if !tick(&mut m,depth) || row == 0 || ob_bodies::arity(&b,row) != n || kind(&t,ob_bodies::result_carrier(&b,row)) != INT_C { return unknown(); }
+    for i in 0usize..n { if kind(&t,ob_bodies::param_carrier(&b,row,i)) != INT_C { return unknown(); } }
+    let own = mk(SPANS,&key,&mut t);
+    let known = np_map::get(&m.cache,own);
+    if known != 0 { return span(int_of(arg(&t,known,0),&t),int_of(arg(&t,known,1),&t)); }
+    let base = m.base;
+    let mark = m.env.len();
+    for i in 0usize..n { push(&mut m.env,ob_bodies::param(&b,row,i)); push(&mut m.env,key[2*i+1]); push(&mut m.env,key[2*i+2]); }
+    m.base = mark;
+    let s = image_of(&mut m,&b,ob_bodies::body_term(&b,row),depth+1,&mut t);
+    unbind(&mut m,mark);
+    m.base = base;
+    if s.good && m.cached < MAX_CACHED {
+        m.cached += 1;
+        let pair = [number(s.lo,&mut t), number(s.hi,&mut t)];
+        np_map::set(&mut m.cache,own,mk(SPANS,&pair,&mut t));
+    }
+    s
+}
+
+// The interval of a function at intervals. Each argument has its lower and
+// its upper bound, and each bound is the two words np_num::low and high.
+pub fn integer_image(b: &Bodies, f: u64, bounds: &[u64], t: &mut Terms) -> Span uses alloc {
+    if bounds.len() > 32 || bounds.len() % 4 != 0 { return unknown(); }
+    let mut key: Vec<u64> = vec_new();
+    push(&mut key,ob_bodies::body(&b,f));
+    for i in 0usize..bounds.len()/4 {
+        let lo = np_num::join(bounds[4*i],bounds[4*i+1]);
+        let hi = np_num::join(bounds[4*i+2],bounds[4*i+3]);
+        if lo > hi { return unknown(); }
+        push(&mut key,number(lo,&mut t));
+        push(&mut key,number(hi,&mut t));
+    }
+    let mut m = Image { fuel: 2048, cached: 0, cache: np_map::new_table(), env: vec_new(), base: 0 };
+    enter(&mut m,&b,&key,0,&mut t)
+}

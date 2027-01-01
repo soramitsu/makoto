@@ -1,0 +1,123 @@
+use ml_text::equal;
+use ml_texts::{append, none, span};
+use ml_vec::{filled, push};
+
+pub fn names() -> Names {
+    Names { owners: vec_new(), texts: none(), slots: vec_new(), hashes: vec_new(), patience: 4096 }
+}
+
+/// FNV-1a over the bytes and the number of the object, with its high bits mixed into the low ones.
+fn hash(owner: usize, s: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (owner as u64 *% 0x9e3779b97f4a7c15);
+    for i in 0..s.len() {
+        h = (h ^ (s[i] as u64)) *% 0x100000001b3;
+    }
+    h ^ (h >> 32)
+}
+
+/// Whether key `i` is this one.
+fn is_key(n: &Names, i: usize, h: u64, owner: usize, s: &[u8]) -> bool {
+    if i >= n.hashes.len() || i >= n.owners.len() || n.hashes[i] != h || n.owners[i] != owner {
+        return false;
+    }
+    let at = span(&n.texts, i);
+    equal(&n.texts.bytes[at.start..at.end], &s)
+}
+
+/// The slot where a search ended, what it holds, and the number of slots passed over.
+#[derive(Copy)]
+struct Probe {
+    at: usize,
+    held: u32,
+    steps: usize,
+}
+
+fn probe(n: &Names, h: u64, owner: usize, s: &[u8]) -> Probe
+    requires n.slots.len() > 0
+    ensures result.at < n.slots.len()
+{
+    let size: usize = n.slots.len();
+    let mut at: usize = (h % (size as u64)) as usize;
+    for k in 0..size
+        invariant at < size
+    {
+        let held: u32 = n.slots[at];
+        if held == 0 || is_key(&n, (held -% 1) as usize, h, owner, &s) {
+            return Probe { at: at, held: held, steps: k };
+        }
+        at = if at + 1 < size { at + 1 } else { 0 };
+    }
+    Probe { at: at, held: 0, steps: size }
+}
+
+/// Put all keys into empty slots.
+fn refill(slots: &mut [u32], hashes: &[u64])
+    requires slots.len() > 0
+{
+    let n: usize = slots.len();
+    for j in 0..hashes.len()
+        invariant slots.len() == n
+    {
+        let mut at: usize = (hashes[j] % (n as u64)) as usize;
+        for _k in 0..n
+            invariant at < n && slots.len() == n
+        {
+            if slots[at] == 0 {
+                break;
+            }
+            at = if at + 1 < n { at + 1 } else { 0 };
+        }
+        slots[at] = (j as% u32) +% 1;
+    }
+}
+
+fn occupy(slots: &mut [u32], at: usize, code: u32) {
+    if at < slots.len() {
+        slots[at] = code;
+    }
+}
+
+/// A table about four times as large as one of `size` slots, with all keys in it.
+fn grown(hashes: &[u64], size: usize) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    if size > usize::MAX / 4 {
+        return Err(Error::Limit);
+    }
+    let mut slots = filled(size * 4 +% 1, 0u32)?;
+    if slots.len() > 0 {
+        refill(&mut slots, &hashes);
+    }
+    Ok(slots)
+}
+
+pub fn enter(n: &mut Names, owner: usize, s: &[u8]) -> Result<Entry, Error> {
+    if n.slots.len() == 0 {
+        n.slots = grown(&n.hashes, 0)?;
+    }
+    if n.slots.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let h: u64 = hash(owner, &s);
+    let p = probe(&n, h, owner, &s);
+    if p.steps >= n.patience {
+        return Err(Error::Limit);
+    }
+    n.patience = (n.patience - p.steps) +% 16;
+    if p.held > 0 {
+        return Ok(Entry { number: (p.held - 1) as usize, added: false });
+    }
+    let count: usize = n.hashes.len();
+    if count >= 0xffffffff {
+        return Err(Error::Limit);
+    }
+    push(&mut n.hashes, h)?;
+    push(&mut n.owners, owner)?;
+    append(&mut n.texts, &s)?;
+    if count > n.slots.len() / 2 {
+        n.slots = grown(&n.hashes, n.slots.len())?;
+    } else {
+        occupy(&mut n.slots, p.at, count as% u32 +% 1);
+    }
+    Ok(Entry { number: count, added: true })
+}

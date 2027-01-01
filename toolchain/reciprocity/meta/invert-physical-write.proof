@@ -1,0 +1,31 @@
+; The physical assignment compares encoded addresses. Only
+; observations strictly inside the live buffer are constrained.
+(def FgAssign (-> RwAddr RwAddr RwAddr BiI BiI MsWord Prop)
+  (fn word RwAddr buf RwAddr out RwAddr len BiI pos BiI v MsWord
+    (Pi i BiI (-> (BiLt i len)
+      (Or (And (McWordEq (word i) (word pos)) (McWordEq (out i) v))
+          (And (Not (McWordEq (word i) (word pos))) (McWordEq (out i) (buf i))))))))
+
+; The written address compares equal to itself. For each other
+; live cell, decoding both addresses rules out an alias.
+(thm FgAssigned
+  (Pi word RwAddr idx JwIndex buf RwAddr out RwAddr len BiI pos BiI v MsWord
+    (-> (JwRange word idx len) (BiLt pos len) (FgAssign word buf out len pos v)
+        (And (McWordEq (out pos) v) (NwVDifferent buf len pos out))))
+  (fn word RwAddr idx JwIndex buf RwAddr out RwAddr len BiI pos BiI v MsWord
+      range (JwRange word idx len) hit (BiLt pos len) write (FgAssign word buf out len pos v)
+    (let same (fn i BiI (McWordEq (word i) (word pos)))
+    (let changed (fn i BiI (McWordEq (out i) v))
+    (let kept (fn i BiI (McWordEq (out i) (buf i)))
+      (pair (changed pos) (NwVDifferent buf len pos out)
+        (write pos hit (changed pos)
+          (right (same pos) (changed pos))
+          (fn miss (And (Not (same pos)) (kept pos))
+            (left (Not (same pos)) (kept pos) miss (RwId (word pos)) (changed pos))))
+        (fn i BiI live (BiLt i len) other (BiNe i pos)
+          (McBack (out i) (buf i)
+            (write i live (kept i)
+              (fn alias (And (same i) (changed i))
+                (other (JwInject word idx i pos (range i live) (range pos hit)
+                  (left (same i) (changed i) alias)) (kept i)))
+              (right (Not (same i)) (kept i)))))))))))

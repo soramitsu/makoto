@@ -1,0 +1,401 @@
+use ml_cholesky::{factor, solve};
+use ml_linalg::{divide, negate, points_down};
+use ml_manifold_graph::{Reach, joined};
+use ml_manifold_lanczos::{Effort, Operator, largest};
+use ml_manifold_spectrum::as_columns;
+use ml_matrix::{from_vec, is_valid};
+use ml_matrix_gram::row_gram;
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{build, choose, link, nearest_own};
+use ml_neighbors_metric::Metric;
+use ml_sum::{sum, sum_squares};
+use ml_vec::{extend, filled, product, push, row_fits};
+use ml_vector::norm;
+
+pub fn lle_default() -> LleConfig {
+    LleConfig { dims: 2, neighbours: 10, regularization: 1e-3, broken: Broken::Refuse }
+}
+
+/// Append `b - a`.
+fn append(out: &mut Vec<f64>, a: &[f64], b: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    for c in 0..a.len() {
+        if c < b.len() {
+            push(&mut out, b[c] - a[c])?;
+        }
+    }
+    Ok(())
+}
+
+/// The rows `x_j - x_i` for the neighbours `j`.
+fn differences(x: &Matrix, i: usize, list: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    if !is_valid(&x) || i >= x.rows {
+        return Err(Error::Shape);
+    }
+    let d = x.cols;
+    let mut out: Vec<f64> = vec_new();
+    for t in 0..list.len()
+        invariant x.data.len() == x.rows * x.cols && d == x.cols && i < x.rows
+    {
+        let j = list[t];
+        if j >= x.rows {
+            return Err(Error::Shape);
+        }
+        proof {
+            row_fits(i as int, x.rows as int, d as int);
+            row_fits(j as int, x.rows as int, d as int);
+        }
+        append(&mut out, &x.data[i * d..i * d + d], &x.data[j * d..j * d + d])?;
+    }
+    from_vec(out, list.len(), d)
+}
+
+/// Add `c` times the trace to the diagonal, or 1 when the trace is 0.
+fn regularize(g: &mut [f64], k: usize, c: f64)
+    ensures g.len() == old(g).len()
+{
+    let mut trace = 0.0;
+    for t in 0..k
+        invariant g.len() == old(g).len()
+    {
+        let at = t *% k +% t;
+        if at < g.len() {
+            trace = trace + g[at];
+        }
+    }
+    let more = if trace > 0.0 { c * trace } else { 1.0 };
+    for t in 0..k
+        invariant g.len() == old(g).len()
+    {
+        let at = t *% k +% t;
+        if at < g.len() {
+            g[at] = g[at] + more;
+        }
+    }
+}
+
+fn weights_of(x: &Matrix, i: usize, list: &[usize], c: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let z = differences(&x, i, &list)?;
+    let mut g = row_gram(&z)?;
+    regularize(&mut g.data, list.len(), c);
+    let l = factor(&g)?;
+    let ones = filled(list.len(), 1.0)?;
+    let mut w = solve(&l, &ones)?;
+    let whole = sum(&w);
+    if !(whole > 0.0) {
+        return Err(Error::Domain);
+    }
+    divide(&mut w, whole);
+    Ok(w)
+}
+
+pub fn reconstruction(x: &Matrix, near: &Nearest, regularization: f64) -> Result<Links, Error> {
+    if !(regularization > 0.0 && regularization < 1e300) {
+        return Err(Error::Domain);
+    }
+    let n = x.rows;
+    let k = near.k;
+    if near.rows != n || product(n, k) != Some(near.indices.len()) {
+        return Err(Error::Shape);
+    }
+    let mut offsets: Vec<usize> = vec_new();
+    let mut ws: Vec<f64> = vec_new();
+    push(&mut offsets, 0)?;
+    for i in 0..n
+        invariant near.indices.len() == n * k
+    {
+        proof {
+            row_fits(i as int, n as int, k as int);
+        }
+        if k > 0 {
+            let w = weights_of(&x, i, &near.indices[i * k..i * k + k], regularization)?;
+            extend(&mut ws, &w)?;
+        }
+        push(&mut offsets, ws.len())?;
+    }
+    let indices = ml_vec::copied::<usize>(&near.indices)?;
+    link(offsets, indices, ws, n, n)
+}
+
+/// Column and element number `e` of row `i` of `I - W`.
+fn element(i: usize, list: &[usize], ws: &[f64], e: usize) -> (usize, f64) {
+    if e == 0 {
+        return (i, 1.0);
+    }
+    let t = e - 1;
+    if t < list.len() && t < ws.len() { (list[t], -ws[t]) } else { (i, 0.0) }
+}
+
+/// Add the products of the elements of row `i` of `I - W` with each other to `m`.
+fn add_row(m: &mut [f64], n: usize, i: usize, list: &[usize], ws: &[f64])
+    ensures m.len() == old(m).len()
+{
+    let count = list.len() +% 1;
+    for e in 0..count
+        invariant m.len() == old(m).len()
+    {
+        let (a, u) = element(i, &list, &ws, e);
+        for h in 0..count
+            invariant m.len() == old(m).len()
+        {
+            let (b, v) = element(i, &list, &ws, h);
+            let at = a *% n +% b;
+            if at < m.len() {
+                m[at] = m[at] + u * v;
+            }
+        }
+    }
+}
+
+/// The bounds of list `i`, empty when they are not usable.
+fn bounds(w: &Links, i: usize) -> (usize, usize)
+    ensures result.0 <= result.1 && result.1 <= w.indices.len() && result.1 <= w.distances.len()
+{
+    if i < w.offsets.len() && w.offsets.len() - i > 1 {
+        let from = w.offsets[i];
+        let end = w.offsets[i + 1];
+        if from <= end && end <= w.indices.len() && end <= w.distances.len() {
+            return (from, end);
+        }
+    }
+    (0, 0)
+}
+
+/// `(I - W)^T (I - W)`.
+fn cost(w: &Links, n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = ml_matrix::zeros(n, n)?;
+    for i in 0..n {
+        let (from, end) = bounds(&w, i);
+        add_row(&mut m.data, n, i, &w.indices[from..end], &w.distances[from..end]);
+    }
+    Ok(m)
+}
+
+/// The inverse of a matrix with the factor `l`.
+struct Inverse {
+    l: Matrix,
+}
+
+impl Operator for Inverse {
+    fn apply(&self, x: &[f64], y: &mut [f64]) -> Result<(), Error>
+        uses alloc
+    {
+        let v = solve(&self.l, &x)?;
+        for i in 0..y.len()
+            invariant y.len() == old(y).len()
+        {
+            if i < v.len() {
+                y[i] = v[i];
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The factor of `M + s I`.
+fn shifted(m: &mut Matrix, n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut trace = 0.0;
+    for i in 0..n {
+        let at = i *% n +% i;
+        if at < m.data.len() {
+            trace = trace + m.data[at];
+        }
+    }
+    let least = (n as% f64) * 8.881784197001252e-16;
+    let share = if least > 1e-12 { least } else { 1e-12 };
+    let more = share * (trace / (n as% f64));
+    raise(&mut m.data, n, more);
+    factor(&m)
+}
+
+fn raise(m: &mut [f64], n: usize, more: f64)
+    ensures m.len() == old(m).len()
+{
+    for i in 0..n
+        invariant m.len() == old(m).len()
+    {
+        let at = i *% n +% i;
+        if at < m.len() {
+            m[at] = m[at] + more;
+        }
+    }
+}
+
+/// `v = (I - W) u`.
+fn left_over(w: &Links, u: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..u.len() {
+        let (from, end) = bounds(&w, i);
+        let mut s = u[i];
+        for t in from..end
+            invariant end <= w.indices.len() && end <= w.distances.len()
+        {
+            let j = w.indices[t];
+            if j < u.len() {
+                s = s - w.distances[t] * u[j];
+            }
+        }
+        push(&mut v, s)?;
+    }
+    Ok(v)
+}
+
+/// The norm of `(I - W)^T v - value u`.
+fn miss(w: &Links, u: &[f64], v: &[f64], value: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let mut out = ml_vec::copied::<f64>(&v)?;
+    for i in 0..v.len() {
+        let (from, end) = bounds(&w, i);
+        spread_back(&w.indices[from..end], &w.distances[from..end], v[i], &mut out);
+    }
+    subtract(&mut out, value, &u);
+    Ok(norm(&out))
+}
+
+fn subtract(out: &mut [f64], value: f64, u: &[f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < u.len() {
+            out[i] = out[i] - value * u[i];
+        }
+    }
+}
+
+fn spread_back(list: &[usize], ws: &[f64], v: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for t in 0..list.len()
+        invariant out.len() == old(out).len()
+    {
+        let j = list[t];
+        if t < ws.len() && j < out.len() {
+            out[j] = out[j] - ws[t] * v;
+        }
+    }
+}
+
+struct Axes {
+    values: Vec<f64>,
+    vectors: Vec<f64>,
+    residual: f64,
+    products: usize,
+    converged: bool,
+}
+
+/// `u` times the root of its length, with the largest component positive.
+fn scaled(u: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let size = f64_sqrt(u.len() as% f64);
+    let mut f: Vec<f64> = vec_new();
+    for i in 0..u.len() {
+        push(&mut f, size * u[i])?;
+    }
+    if points_down(&f) {
+        negate(&mut f);
+    }
+    Ok(f)
+}
+
+/// Vector `a` of length `n` from the table `v`.
+fn vector(v: &[f64], a: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let from = a *% n;
+    if from <= v.len() && n <= v.len() - from {
+        ml_vec::copied::<f64>(&v[from..from + n])
+    } else {
+        Err(Error::Shape)
+    }
+}
+
+fn axes(w: &Links, n: usize, count: usize, r: &mut Rng) -> Result<Axes, Error>
+    uses alloc
+{
+    let mut out = Axes {
+        values: vec_new(),
+        vectors: vec_new(),
+        residual: 0.0,
+        products: 0,
+        converged: true,
+    };
+    if n < 2 {
+        return Ok(out);
+    }
+    let mut m = cost(&w, n)?;
+    let l = shifted(&mut m, n)?;
+    let inverse = Inverse { l: l };
+    let known = filled(n, 1.0 / f64_sqrt(n as% f64))?;
+    let effort = Effort { tolerance: 1e-10, limit: 300, again: true };
+    let e = largest(&inverse, n, count, &known, effort, &mut r)?;
+    out.products = e.products;
+    out.converged = e.converged;
+    for a in 0..e.values.len() {
+        let u = vector(&e.vectors, a, n)?;
+        let v = left_over(&w, &u)?;
+        let value = sum_squares(&v);
+        let wrong = miss(&w, &u, &v, value)?;
+        if wrong > out.residual {
+            out.residual = wrong;
+        }
+        let f = scaled(&u)?;
+        push(&mut out.values, value)?;
+        extend(&mut out.vectors, &f)?;
+    }
+    Ok(out)
+}
+
+pub fn lle(x: &Matrix, c: &LleConfig, r: &mut Rng) -> Result<Lle, Error> {
+    if c.dims == 0 {
+        return Err(Error::Domain);
+    }
+    let plain = Metric::Euclidean;
+    let mut j = joined(&x, &plain, Reach::Nearest(c.neighbours), c.broken)?;
+    let n = j.rows.len();
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    // The neighbours of a point are in its part, so they are the same among the rows of the part.
+    let own = take_rows(&x, &j.rows)?;
+    let ix = build(&own, &plain, choose(own.rows, own.cols, &plain))?;
+    let near = nearest_own(&ix, c.neighbours, false)?;
+    let w = reconstruction(&own, &near, c.regularization)?;
+    let mut a = axes(&w, n, c.dims, &mut r)?;
+    let whole = n > 0 || x.rows == 0;
+    let points = as_columns(&a.vectors, n, c.dims)?;
+    let rows = mem_replace(&mut j.rows, vec_new());
+    let none = Parts { count: 0, part: vec_new(), sizes: vec_new() };
+    let parts = mem_replace(&mut j.parts, none);
+    let values = mem_replace(&mut a.values, vec_new());
+    Ok(
+        Lle {
+            embedding: Embedding {
+                points: points,
+                objective: vec_new(),
+                recorded: vec_new(),
+                iterations: a.products,
+                converged: a.converged && whole,
+            },
+            rows: rows,
+            parts: parts,
+            weights: w,
+            values: values,
+            residual: a.residual,
+        },
+    )
+}

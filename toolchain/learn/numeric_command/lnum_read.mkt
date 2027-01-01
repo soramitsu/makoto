@@ -1,0 +1,285 @@
+// The rows of --inputs: a JSON array of arrays of integers, read once from
+// the front. The first fault of the text or of a type counts.
+//
+// Interface
+//   file(path, problem)            the text, at most 16 MiB
+//   rows(text, m, problem)         false with the reason of a refusal
+//
+// A place in a message is a line and a column in bytes.
+use cert_text::fill;
+use cert_text::put;
+
+pub const MAX_BYTES: usize = 16777216;
+
+// Row i ends at the cell ends[i]. Numbers are kept by their bits.
+pub struct Matrix { pub cells: Vec<u64>, pub ends: Vec<usize> }
+
+pub fn matrix() -> Matrix uses alloc { Matrix { cells: vec_new(), ends: vec_new() } }
+
+const MESSAGES: [u8; 231] = b"\nEOF while parsing a value\nEOF while parsing a list\nexpected `,` or `]`\ninvalid number\ntrailing comma\ntrailing characters\ninvalid unicode code point\nnumber out of range\ncontrol character (\\u0000-\\u001F) found while parsing a string";
+const END_VALUE: usize = 1;
+const END_LIST: usize = 2;
+const COMMA: usize = 3;
+const NUMBER: usize = 4;
+const LAST_COMMA: usize = 5;
+const TRAILING: usize = 6;
+const UNICODE: usize = 7;
+const RANGE: usize = 8;
+const CONTROL: usize = 9;
+
+// `past` is the end of the digit that makes an exponent too large for 32
+// bits, or 0.
+struct Cursor { at: usize, bad: bool, past: usize }
+
+fn put_place(out: &mut Vec<u8>, s: &[u8], at: usize) uses alloc {
+    let mut line = 1u64;
+    let mut start = 0usize;
+    for i in 0usize..at { if s[i] == 10 { line += 1; start = i+1; } }
+    put(&mut out,b" at line ");
+    cert_text::number(&mut out,line);
+    put(&mut out,b" column ");
+    cert_text::number(&mut out,(at-start) as u64);
+}
+
+fn refuse(c: &mut Cursor, s: &[u8], fault: usize, at: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    c.bad = true;
+    let words = cert_text::line(&MESSAGES,fault);
+    put(&mut problem,&words);
+    put_place(&mut problem,&s,at);
+    false
+}
+
+// The next byte is wrong, but it is not consumed.
+fn refuse_next(c: &mut Cursor, s: &[u8], fault: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let at = if c.at < s.len() { c.at+1 } else { s.len() };
+    refuse(&mut c,&s,fault,at,&mut problem)
+}
+
+// The next byte after white space, or 0 at the end. A zero byte is no JSON.
+fn skip(c: &mut Cursor, s: &[u8]) -> u8 {
+    while c.at < s.len() && (s[c.at] == 32 || s[c.at] == 9 || s[c.at] == 10 || s[c.at] == 13) decreases s.len()-c.at { c.at += 1; }
+    if c.at < s.len() { s[c.at] } else { 0u8 }
+}
+
+fn digit(s: &[u8], at: usize) -> bool { at < s.len() && cert_text::is_digit(s[at]) }
+
+// Pass the fraction and the exponent. A number with one of them is never an
+// integer.
+fn fraction(c: &mut Cursor, s: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if c.at < s.len() && s[c.at] == 46 {
+        c.at += 1;
+        let fault = if c.at < s.len() { NUMBER } else { END_VALUE };
+        if !digit(&s,c.at) { return refuse_next(&mut c,&s,fault,&mut problem); }
+        while digit(&s,c.at) decreases s.len()-c.at { c.at += 1; }
+    }
+    if c.at == s.len() || (s[c.at] != 101 && s[c.at] != 69) { return true; }
+    c.at += 1;
+    if c.at < s.len() && (s[c.at] == 43 || s[c.at] == 45) { c.at += 1; }
+    if c.at == s.len() { let end = c.at; return refuse(&mut c,&s,END_VALUE,end,&mut problem); }
+    let good = digit(&s,c.at);
+    if !good { let end = c.at+1; return refuse(&mut c,&s,NUMBER,end,&mut problem); }
+    let mut n = 0i64;
+    while digit(&s,c.at) decreases s.len()-c.at {
+        if n <= 2147483647 { n = n*10+((s[c.at]-48) as i64); if n > 2147483647 { c.past = c.at+1; } }
+        c.at += 1;
+    }
+    true
+}
+
+fn mistyped(c: &mut Cursor, s: &[u8], from: usize, expected: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    c.bad = true;
+    let mut why: Vec<u8> = vec_new();
+    leval_json::mistyped(&s,0,leval_json::Span { start: from, end: c.at },&expected,&mut why);
+    let numeric = s[from] == 45 || cert_text::is_digit(s[from]);
+    if numeric && cert_text::has(&why,b"number out of range") {
+        let end = if c.past > 0 { c.past } else { c.at };
+        return refuse(&mut c,&s,RANGE,end,&mut problem);
+    }
+    put(&mut problem,&why);
+    false
+}
+
+// A number, where `whole` tells that an i64 belongs. Its bits go to `out`.
+fn number(c: &mut Cursor, s: &[u8], whole: bool, out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let from = c.at;
+    let below = s[from] == 45;
+    if below { c.at += 1; }
+    if c.at == s.len() { let end = c.at; return refuse(&mut c,&s,END_VALUE,end,&mut problem); }
+    let first = s[c.at];
+    if !cert_text::is_digit(first) { let end = c.at+1; return refuse(&mut c,&s,NUMBER,end,&mut problem); }
+    c.at += 1;
+    if first == 48 && digit(&s,c.at) { return refuse_next(&mut c,&s,NUMBER,&mut problem); }
+    // The magnitude stays below 2^64, or `big` is set.
+    let mut n = (first-48) as u64;
+    let mut big = false;
+    while digit(&s,c.at) decreases s.len()-c.at {
+        let d = (s[c.at]-48) as u64;
+        if n > (18446744073709551615-d)/10 { big = true; }
+        if !big { n = n*10+d; }
+        c.at += 1;
+    }
+    let end = c.at;
+    if !fraction(&mut c,&s,&mut problem) { return false; }
+    let most = 9223372036854775807u64;
+    let integer = c.at == end && !big && (if below { n > 0 && n <= most+1 } else { true });
+    if !whole { return mistyped(&mut c,&s,from,b"a sequence",&mut problem); }
+    if !integer { return mistyped(&mut c,&s,from,b"i64",&mut problem); }
+    if !below && n > most {
+        c.bad = true;
+        let words = fill(b"invalid value: integer `{}`, expected i64",&s[from..end],b"",b"");
+        put(&mut problem,&words);
+        put_place(&mut problem,&s,end);
+        return false;
+    }
+    core_types::append(&mut out,if below { 0-%n } else { n });
+    true
+}
+
+// The end of the value that starts at `from`, which is no number.
+fn scalar_end(s: &[u8], from: usize) -> usize {
+    if s[from] == 102 { return from+5; }
+    if s[from] != 34 { return from+4; }
+    let mut at = from+1;
+    while at < s.len() && s[at] != 34 { at += if s[at] == 92 { 2usize } else { 1usize }; }
+    at+1
+}
+
+// How many bytes a part of a string has without its escapes. The place of a
+// byte that is no UTF-8 is counted back from the closing quote with it.
+fn unescaped(s: &[u8], start: usize, end: usize) -> usize {
+    let mut at = start;
+    let mut n = 0usize;
+    while at < end decreases s.len()-at {
+        if s[at] != 92 { at += 1; n += 1; continue; }
+        if s[at+1] != 117 { at += 2; n += 1; continue; }
+        let mut v = 0u32;
+        for k in at+2..at+6 {
+            let d = if s[k] <= 57 { s[k]-48 } else { (s[k] | 32)-87 };
+            v = v*16+(d as u32);
+        }
+        at += 6;
+        if v < 128 { n += 1; } else if v < 2048 { n += 2; }
+        else if v >= 55296 && v < 57344 { n += 4; at += 6; } else { n += 3; }
+    }
+    n
+}
+
+// Another value, where a list or a number belongs. The rest of the text is
+// not looked at, so everything before the value is blank for the check.
+fn other(c: &mut Cursor, s: &[u8], expected: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let from = c.at;
+    if s[from] == 91 || s[from] == 123 { return mistyped(&mut c,&s,from,&expected,&mut problem); }
+    c.bad = true;
+    let mut text = cert_text::copy(&s);
+    for i in 0usize..from { if text[i] != 10 { text[i] = 32; } }
+    let mut why: Vec<u8> = vec_new();
+    if !leval_json::check(&text,&mut why) && !cert_text::has(&why,b"trailing characters") {
+        if cert_text::has(&why,b"control character") {
+            let mut end = from+1;
+            while end < s.len() && s[end-1] >= 32 { end += 1; }
+            return refuse(&mut c,&s,CONTROL,end,&mut problem);
+        }
+        put(&mut problem,&why);
+        return false;
+    }
+    c.at = scalar_end(&s,from);
+    let foreign = cert_json::utf8_problem(&s[from..c.at]);
+    if foreign.len() > 0 {
+        let strange = cert_text::fault(&s[from..c.at],0);
+        let end = c.at-unescaped(&s,from+strange.at,c.at-1);
+        return refuse(&mut c,&s,UNICODE,end,&mut problem);
+    }
+    mistyped(&mut c,&s,from,&expected,&mut problem)
+}
+
+// Go on to the next element of a list. False at its end and at a fault.
+fn more(c: &mut Cursor, s: &[u8], first: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    let b = skip(&mut c,&s);
+    if c.at == s.len() { return refuse_next(&mut c,&s,END_LIST,&mut problem); }
+    if b == 93 { c.at += 1; return false; }
+    if first { return true; }
+    if b != 44 { return refuse_next(&mut c,&s,COMMA,&mut problem); }
+    c.at += 1;
+    let next = skip(&mut c,&s);
+    if c.at == s.len() { return refuse_next(&mut c,&s,END_VALUE,&mut problem); }
+    if next == 93 { return refuse_next(&mut c,&s,LAST_COMMA,&mut problem); }
+    true
+}
+
+// Enter a list.
+fn open(c: &mut Cursor, s: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let b = skip(&mut c,&s);
+    if c.at == s.len() { return refuse_next(&mut c,&s,END_VALUE,&mut problem); }
+    if b == 91 { c.at += 1; return true; }
+    if b != 45 && !cert_text::is_digit(b) { return other(&mut c,&s,b"a sequence",&mut problem); }
+    let mut none: Vec<u64> = vec_new();
+    number(&mut c,&s,false,&mut none,&mut problem)
+}
+
+fn row(c: &mut Cursor, s: &[u8], m: &mut Matrix, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !open(&mut c,&s,&mut problem) { return false; }
+    let mut first = true;
+    while more(&mut c,&s,first,&mut problem) {
+        first = false;
+        let b = s[c.at];
+        let good = if b == 45 || cert_text::is_digit(b) { number(&mut c,&s,true,&mut m.cells,&mut problem) } else { other(&mut c,&s,b"i64",&mut problem) };
+        if !good { return false; }
+    }
+    if c.bad { return false; }
+    let end = m.cells.len();
+    core_types::append_index(&mut m.ends,end);
+    true
+}
+
+fn list(c: &mut Cursor, s: &[u8], m: &mut Matrix, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !open(&mut c,&s,&mut problem) { return false; }
+    let mut first = true;
+    while more(&mut c,&s,first,&mut problem) {
+        first = false;
+        if !row(&mut c,&s,&mut m,&mut problem) { return false; }
+    }
+    if c.bad { return false; }
+    let _next = skip(&mut c,&s);
+    if c.at < s.len() { return refuse_next(&mut c,&s,TRAILING,&mut problem); }
+    true
+}
+
+pub fn rows(text: &[u8], m: &mut Matrix, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let mut c = Cursor { at: 0, bad: false, past: 0 };
+    if list(&mut c,&text,&mut m,&mut why) { return true; }
+    let words = fill(b"--inputs expects a JSON array of integer rows: {}",&why,b"",b"");
+    put(&mut problem,&words);
+    false
+}
+
+// ---- The file ------------------------------------------------------------------
+
+fn unread(path: &[u8], code: i64, problem: &mut Vec<u8>) uses alloc,env {
+    if code == -27 { put(&mut problem,b"--inputs exceeds 16 MiB"); return; }
+    let why = host::message(code);
+    let words = fill(b"cannot read {}: {}",&path,&why,b"");
+    put(&mut problem,&words);
+}
+
+fn is_directory(path: &[u8]) -> bool uses fs {
+    match host::look(&path,true) { Ok(there) => there.kind == host::DIRECTORY, Err(_code) => false, }
+}
+
+// A path may be a link to the file. The runtime opens regular files alone.
+pub fn file(path: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let real = match host::canonical(&path) {
+        Ok(there) => there,
+        Err(code) => { unread(&path,code,&mut problem); return vec_new(); },
+    };
+    let text = match std::fs::read(&real,MAX_BYTES) {
+        Ok(data) => data,
+        Err(code) => {
+            let mut fault = code;
+            if fault == -22 && is_directory(&real) { fault = -21; }
+            unread(&path,fault,&mut problem);
+            return vec_new();
+        },
+    };
+    text
+}

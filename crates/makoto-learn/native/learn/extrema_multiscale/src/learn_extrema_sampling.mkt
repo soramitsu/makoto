@@ -1,0 +1,250 @@
+use learn_extrema_multiscale::row_level;
+use learn_extrema_places::{Places, holds, nowhere, place};
+use learn_extrema_series::{Goal, Strategy, begin_with, complete, follow, plan};
+use learn_extrema_types::lost;
+use learn_extrema_uniform::{draw, times};
+use learn_failure::put;
+use ml_exp::exp;
+use ml_log::ln;
+
+pub fn lag(k: usize) -> usize {
+    let lags = [1usize, 8, 64, 512, 2, 16, 128, 1024, 4, 32, 256, 2048];
+    lags[k % 12]
+}
+
+pub fn anchors(sampling: Sampling, pilot: usize) -> usize {
+    match sampling {
+        Sampling::Uniform => pilot,
+        Sampling::UniformLags => pilot,
+        Sampling::Paired => pilot - pilot / 2,
+        Sampling::Sparse => pilot - pilot / 4,
+    }
+}
+
+/// An unread row at distance `far` from row `i`, first to the right if `right`.
+fn beside(seen: &Places, len: usize, i: usize, far: usize, right: bool) -> Option<usize> {
+    let left: Option<usize> = if i >= far { Some(i - far) } else { None };
+    let after: Option<usize> = if i < len && far < len - i { Some(i + far) } else { None };
+    if let Some(j) = if right { after } else { left } {
+        if !holds(&seen, j) {
+            return Some(j);
+        }
+    }
+    if let Some(j) = if right { left } else { after } {
+        if !holds(&seen, j) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// An unread row beside one of `rows[from..to]`.
+fn along(
+    seen: &Places,
+    len: usize,
+    rows: &[usize],
+    from: usize,
+    to: usize,
+    far: usize,
+    right: bool,
+) -> Option<usize> {
+    for i in 0..to {
+        if i >= from && i < rows.len() {
+            let j = beside(&seen, len, rows[i], far, right);
+            if j != None {
+                return j;
+            }
+        }
+    }
+    None
+}
+
+/// The partner of anchor `k`. At a boundary or collision, preserve the lag by trying other anchors
+/// before falling back to a shorter distance.
+fn partner(
+    seen: &Places,
+    len: usize,
+    rows: &[usize],
+    anchors: usize,
+    k: usize,
+    right: bool,
+) -> Option<usize> {
+    let mut far: usize = lag(k);
+    for _ in 0..12usize {
+        let next = along(&seen, len, &rows, k, anchors, far, right);
+        if next != None {
+            return next;
+        }
+        let earlier = along(&seen, len, &rows, 0, k, far, right);
+        if earlier != None {
+            return earlier;
+        }
+        if far <= 1 {
+            break;
+        }
+        far = far / 2;
+    }
+    // A nonempty proper subset must have an unread neighbor.
+    along(&seen, len, &rows, anchors, rows.len(), 1, right)
+}
+
+fn note(seen: &mut Places, row: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let before = place(&mut seen, row, 0, usize::MAX)?;
+    Ok(())
+}
+
+fn uniform_rows(len: usize, n: usize, seed: u64) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut order = times(len, seed);
+    let mut rows: Vec<usize> = vec_new();
+    for _ in 0..n {
+        let row = draw(&mut order)?;
+        match row {
+            Some(r) => {
+                put(&mut rows, r)?;
+            }
+            None => {
+                return Err(lost());
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn add_partners(rows: &mut Vec<usize>, len: usize, pilot: usize, seed: u64) -> Result<(), Failure>
+    uses alloc
+{
+    let first: usize = rows.len();
+    let mut seen = nowhere();
+    for i in 0..first {
+        if i < rows.len() {
+            note(&mut seen, rows[i])?;
+        }
+    }
+    for k in 0..pilot -% first {
+        let right: bool = (seed ^ (k as u64)) & 1 == 0;
+        match partner(&seen, len, &rows, first, k, right) {
+            Some(j) => {
+                note(&mut seen, j)?;
+                put(&mut rows, j)?;
+            }
+            None => {
+                return Err(lost());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn positions(sampling: Sampling, len: usize, pilot: usize, seed: u64) -> Result<
+    Vec<usize>,
+    Failure,
+> {
+    if pilot > len {
+        return Err(lost());
+    }
+    let first: usize = anchors(sampling, pilot);
+    let mut rows = uniform_rows(len, first, seed)?;
+    if first < pilot {
+        add_partners(&mut rows, len, pilot, seed)?;
+    }
+    Ok(rows)
+}
+
+pub fn begin_fixed(
+    sampling: Sampling,
+    direction: Direction,
+    budget: usize,
+    stride: usize,
+    len: usize,
+    seed: Option<u64>,
+) -> Result<Run, Failure> {
+    let level = row_level(stride)?;
+    let cap: usize = if len < budget { len } else { budget };
+    let mut p = plan(direction, budget, Goal::Best);
+    p.seed = seed;
+    p.strategy = Strategy::Refined {
+        uniform_budget: cap / 4 +% (if cap % 4 == 0 { 0 } else { 1 }),
+    };
+    let mut run = begin_with(p, len, None, stride)?;
+    let rows = positions(sampling, len, run.pilot, run.state)?;
+    let first: usize = anchors(sampling, run.pilot);
+    follow(&mut run, rows, first)?;
+    Ok(run)
+}
+
+pub fn search_fixed<T: Rows>(
+    sampling: Sampling,
+    direction: Direction,
+    budget: usize,
+    stride: usize,
+    len: usize,
+    seed: Option<u64>,
+    rows: &mut T,
+) -> Result<Found, Failure> {
+    let mut run = begin_fixed(sampling, direction, budget, stride, len, seed)?;
+    complete(&mut run, &mut rows)
+}
+
+fn mean(window: &[Point]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..window.len() {
+        sum = sum + window[i].value;
+    }
+    sum / (window.len() as% f64)
+}
+
+fn level_values(window: &[Point]) -> bool {
+    for i in 0..window.len() {
+        if window[i].value != window[0].value {
+            return false;
+        }
+    }
+    true
+}
+
+/// The profile likelihood of one length, up to constants, or `None` without a positive residual.
+fn misfit(window: &[Point], center: f64, length: f64) -> Option<f64> {
+    if window.len() == 0 {
+        return None;
+    }
+    let first: f64 = window[0].value - center;
+    let mut a: f64 = 1.0;
+    let mut b: f64 = first;
+    let mut c: f64 = first * first;
+    let mut log_det: f64 = 0.0;
+    for i in 1..window.len() {
+        let delta: f64 = (window[i].row -% window[i - 1].row) as% f64;
+        let rho: f64 = exp(-delta / length);
+        let free: f64 = 1.0 - rho * rho;
+        let residual: f64 = (window[i].value - center) - rho * (window[i - 1].value - center);
+        a = a + (1.0 - rho) / (1.0 + rho);
+        b = b + residual / (1.0 + rho);
+        c = c + residual * residual / free;
+        log_det = log_det + ln(free);
+    }
+    let ss: f64 = c - b * b / a;
+    if ss > 0.0 { Some(log_det + (window.len() as% f64) * ln(ss)) } else { None }
+}
+
+pub fn estimate(window: &[Point]) -> Option<f64> {
+    if window.len() == 0 || level_values(&window) {
+        return None;
+    }
+    let center: f64 = mean(&window);
+    let mut best: Option<f64> = None;
+    let mut minimum: f64 = 1.0 / 0.0;
+    for level in 0..12u32 {
+        let length: f64 = (1u64 <<% level) as% f64;
+        if let Some(score) = misfit(&window, center, length) {
+            if score < minimum {
+                minimum = score;
+                best = Some(length);
+            }
+        }
+    }
+    best
+}

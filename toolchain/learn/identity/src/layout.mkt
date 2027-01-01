@@ -1,0 +1,137 @@
+// Serialized type layouts are rooted in executable locals and values.
+// Expanding a layout can discover new types, including the type itself.
+use ids::Table;
+use ids::comma;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json::is_value;
+use std::json::field;
+use std::json::only_member;
+use std::json_value::array_offsets;
+
+pub fn named(d: &[u8], p: usize, tag: &[u8], t: &mut Table, out: &mut Writer)
+    -> Option<()> uses alloc {
+    let id = ids::index(&d,p)?;
+    if id >= t.offsets.len() { return None; }
+    let def = only_member(&d,t.offsets[id])?;
+    if field(&d,t.offsets[id],&tag) != def.value { return None; }
+    ids::link(&d,p,&mut t,&mut out)
+}
+
+pub fn ty(d: &[u8], p: usize, t: &mut Table, out: &mut Writer, depth: usize)
+    -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if is_value(&d,p,b"\"Unit\"") || is_value(&d,p,b"\"Bool\"")
+        || is_value(&d,p,b"\"BigInt\"") || is_value(&d,p,b"\"BigUint\"") {
+        return put_json(&mut out,&d,p);
+    }
+    let m = only_member(&d,p)?;
+    let a = m.value;
+    put(&mut out,&d[p..a]);
+    if is_value(&d,m.key,b"\"Int\"") {
+        if !ids::word(&d,a) { return None; }
+        put_json(&mut out,&d,a)?;
+    } else if is_value(&d,m.key,b"\"Struct\"") {
+        named(&d,a,b"Struct",&mut t,&mut out)?;
+    } else if is_value(&d,m.key,b"\"Enum\"") {
+        named(&d,a,b"Enum",&mut t,&mut out)?;
+    } else if is_value(&d,m.key,b"\"Refined\"") {
+        named(&d,a,b"Refine",&mut t,&mut out)?;
+    } else if is_value(&d,m.key,b"\"Array\"") {
+        let pair = array_offsets(&d,a)?;
+        if pair.len() != 2 { return None; }
+        let len = ids::index(&d,pair[1])?;
+        put(&mut out,b"[");
+        ty(&d,pair[0],&mut t,&mut out,depth-1)?;
+        put(&mut out,b",");
+        std::byte_writer::number(&mut out,len as u64);
+        put(&mut out,b"]");
+    } else if is_value(&d,m.key,b"\"Slice\"") || is_value(&d,m.key,b"\"Option\"")
+        || is_value(&d,m.key,b"\"Vec\"") || is_value(&d,m.key,b"\"Box\"")
+        || is_value(&d,m.key,b"\"Shared\"") {
+        ty(&d,a,&mut t,&mut out,depth-1)?;
+    } else { return None; }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn structure(d: &[u8], p: usize, t: &mut Table, out: &mut Writer) -> Option<()> uses alloc {
+    let linear = ids::optional_bool(&d,field(&d,p,b"linear"))?;
+    let copyable = std::json_value::boolean(&d,field(&d,p,b"copy"))?;
+    let fields = array_offsets(&d,field(&d,p,b"fields"))?;
+    put(&mut out,b"{\"Struct\":{\"copy\":");
+    if copyable { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"fields\":[");
+    for i in 0usize..fields.len() {
+        let name = field(&d,fields[i],b"name");
+        if name >= d.len() || d[name] != 34 { return None; }
+        comma(&mut out,i);
+        put(&mut out,b"{\"name\":");
+        put_json(&mut out,&d,name)?;
+        put(&mut out,b",\"ty\":");
+        ty(&d,field(&d,fields[i],b"ty"),&mut t,&mut out,512)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"linear\":");
+    if linear { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b"}}");
+    Some(())
+}
+
+fn enumeration(d: &[u8], p: usize, t: &mut Table, out: &mut Writer) -> Option<()> uses alloc {
+    let variants = field(&d,p,b"variants");
+    let labels = array_offsets(&d,variants)?;
+    for i in 0usize..labels.len() {
+        if labels[i] >= d.len() || d[labels[i]] != 34 { return None; }
+    }
+    let payloads = field(&d,p,b"payloads");
+    put(&mut out,b"{\"Enum\":{\"payloads\":[");
+    // Legacy enum definitions omit the payload table when all arms
+    // are fieldless. The model always has a table, empty in that case.
+    if payloads != d.len() {
+        let rows = array_offsets(&d,payloads)?;
+        if rows.len() != 0 && rows.len() != labels.len() { return None; }
+        let mut used = false;
+        for i in 0usize..rows.len() {
+            if !is_value(&d,rows[i],b"[]") { used = true; }
+        }
+        if used {
+            for i in 0usize..rows.len() {
+                let values = array_offsets(&d,rows[i])?;
+                comma(&mut out,i);
+                put(&mut out,b"[");
+                for j in 0usize..values.len() {
+                    comma(&mut out,j);
+                    ty(&d,values[j],&mut t,&mut out,512)?;
+                }
+                put(&mut out,b"]");
+            }
+        }
+    }
+    put(&mut out,b"],\"variants\":");
+    put_json(&mut out,&d,variants)?;
+    put(&mut out,b"}}");
+    Some(())
+}
+
+pub fn definitions(d: &[u8], t: &mut Table, out: &mut Writer) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < t.used {
+        let m = only_member(&d,t.order[i])?;
+        comma(&mut out,i);
+        if is_value(&d,m.key,b"\"Struct\"") {
+            structure(&d,m.value,&mut t,&mut out)?;
+        } else if is_value(&d,m.key,b"\"Enum\"") {
+            enumeration(&d,m.value,&mut t,&mut out)?;
+        } else if is_value(&d,m.key,b"\"Refine\"") {
+            put(&mut out,b"{\"Refined\":");
+            ty(&d,field(&d,m.value,b"base"),&mut t,&mut out,512)?;
+            put(&mut out,b"}");
+        } else { return None; }
+        i += 1;
+    }
+    Some(())
+}

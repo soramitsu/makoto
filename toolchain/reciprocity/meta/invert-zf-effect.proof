@@ -1,0 +1,51 @@
+(def ZfApart (-> JzSafe JzAddr JzSize BiI BiI PdUnary Prop)
+  (fn safe JzSafe addr JzAddr len JzSize slot BiI L BiI ptr PdUnary
+    (Pi h RwAddr i BiI
+      (-> (safe h) (BiLt i (len h))
+          (And (BiNe slot (addr h i))
+               (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (addr h i)))))))))
+(def ZfEffect (-> DzRaw RwKey JwIndex CxView JzSafe BiI BiI PdUnary RwAddr RwAddr Prop)
+  (fn raw DzRaw key RwKey idx JwIndex view CxView safe JzSafe
+      slot BiI L BiI ptr PdUnary h RwAddr G RwAddr
+    (Pi R Prop
+      (-> (-> (safe G) (McWordEq (h slot) (G slot))
+              (ZcSame L (FbAt ptr h) (FbAt ptr G))
+              (EzEdit (DzMemory raw idx) key (view h) (view G))
+              (-> (ZfTyped (view h)) (ZfTyped (view G))) R) R))))
+
+; A checked data write cannot alter either the fresh counter or
+; any bucket head when their addresses are outside the live slice.
+(thm ZfOutside
+  (Pi raw DzRaw key RwKey idx JwIndex view CxView safe JzSafe
+      slot BiI L BiI ptr PdUnary pick CxMux addr JzAddr len JzSize
+      h RwAddr i BiI v MsWord
+    (let G (CxPut pick h (addr h i) v)
+      (-> (CxPick pick)
+          (ZfApart safe addr len slot L ptr)
+          (safe h)
+          (BiLt i (len h))
+          (safe G)
+          (EzEdit (DzMemory raw idx) key (view h) (view G))
+          (-> (ZfTyped (view h)) (ZfTyped (view G)))
+          (ZfEffect raw key idx view safe slot L ptr h G))))
+  (fn raw DzRaw key RwKey idx JwIndex view CxView safe JzSafe
+      slot BiI L BiI ptr PdUnary pick CxMux addr JzAddr len JzSize
+      h RwAddr i BiI v MsWord
+    (let G (CxPut pick h (addr h i) v)
+    (fn mux (CxPick pick)
+        apart (ZfApart safe addr len slot L ptr)
+        ready (safe h)
+        bound (BiLt i (len h))
+        after (safe G)
+        edit (EzEdit (DzMemory raw idx) key (view h) (view G))
+        keep (-> (ZfTyped (view h)) (ZfTyped (view G)))
+      (let read (CxReadOther pick h (addr h i) v)
+      (let heads (ZcSame L (FbAt ptr h) (FbAt ptr G))
+      (let stable (-> (ZfTyped (view h)) (ZfTyped (view G)))
+      (fn R Prop use (-> (safe G) (McWordEq (h slot) (G slot)) heads
+                         (EzEdit (DzMemory raw idx) key (view h) (view G)) stable R)
+        (apart h i ready bound R
+          (fn serial (BiNe slot (addr h i)) table (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (addr h i))))
+            (use after
+              (McBack (G slot) (h slot) (read slot mux serial))
+              (fn j BiI lt (BiLt j L) (read (ptr j) mux (table j lt))) edit keep)))))))))))

@@ -41,7 +41,7 @@ first fit had been used without measuring it. The search spent that
 call on a partial fit at 128, so the third fully measured center came
 at 132. It beat the preceding center and held the record.
 
-The [new review](../../../../selfhost/learn/early.mkt)
+The [new review](../../../../toolchain/learn/early.mkt)
 requires a new low in the last eight calls before the switch and
 equally sparse responses in both batches. It waits for three measured
 full centers and checks their progress as described above. It reuses
@@ -49,7 +49,7 @@ the best measured point and the existing balanced 64-batch sign cycle.
 No extra evaluations are needed. Both runs strictly improved the
 incumbent on **every call from 149 through 2,048**, with 148 ties beforehand.
 See the [algorithm](../../../../docs/learn-minimize.md) and
-[boundary tests](../../../../selfhost/learn/early.mkt).
+[boundary tests](../../../../toolchain/learn/early.mkt).
 
 ## Rejected alternatives
 
@@ -131,7 +131,7 @@ gain comes from ending the search sooner.
 
 ### Optimizer overhead
 
-The [permutation cache](../../../../selfhost/learn/blocks.mkt)
+The [permutation cache](../../../../toolchain/learn/blocks.mkt)
 stores initial permutations as 16-bit indices. It can retain six sizes
 through 1,024 axes and one larger size through 2,048 in the same 16 KiB
 per-thread index budget. Nearby sizes now reuse the shuffle. A hit
@@ -254,7 +254,7 @@ fixed and 214 scaled targets and tied on all 471,040 best values.
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `sweep` and `twins`.

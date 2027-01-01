@@ -1,0 +1,168 @@
+// Core's record, tuple and externally tagged union definitions. Resolve
+// the names in these fixed declarations once, before reading any input.
+// ?T is nullable, *T is a list. A choice without a payload is a string.
+// ~ declares an omissible field with default false, null or empty list.
+use std::byte_index::compare;
+
+pub const RECORD: usize = 1;
+pub const CHOICE: usize = 2;
+pub const TUPLE: usize = 3;
+pub const NUMBER: usize = 4;
+pub const BOOLEAN: usize = 5;
+pub const STRING: usize = 6;
+pub const OPTIONAL: usize = 1;
+pub const LIST: usize = 2;
+
+#[derive(Copy)]
+pub struct Type { pub id: usize, pub wrappers: usize }
+#[derive(Copy)]
+struct Pending { start: usize, end: usize, type_start: usize, type_end: usize }
+#[derive(Copy)]
+pub struct Slot { pub start: usize, pub end: usize, pub id: usize, wrappers: usize, pub omit: bool }
+#[derive(Copy)]
+pub struct Rule { a: usize, b: usize, pub form: usize, pub first: usize, pub end: usize, pub max: u64 }
+pub struct Schema { text: Vec<u8> }
+pub struct Layout { root_id: usize, pub text: Vec<u8>, pub rules: Vec<Rule>, pub slots: Vec<Slot> }
+
+fn declare(s: &mut Schema, form: usize, name: &[u8], fields: &[u8]) uses alloc {
+    let prefix = [form as u8];
+    let ok = std::bytes::append(&mut s.text,&prefix)
+        && std::bytes::append(&mut s.text,&name)
+        && std::bytes::append(&mut s.text,b" ")
+        && std::bytes::append(&mut s.text,&fields)
+        && std::bytes::append(&mut s.text,b"\n");
+    assert ok;
+}
+
+pub fn record(s: &mut Schema, name: &[u8], fields: &[u8]) uses alloc {
+    declare(&mut s,RECORD,&name,&fields);
+}
+pub fn choice(s: &mut Schema, name: &[u8], fields: &[u8]) uses alloc {
+    declare(&mut s,CHOICE,&name,&fields);
+}
+pub fn tuple(s: &mut Schema, name: &[u8], fields: &[u8]) uses alloc {
+    declare(&mut s,TUPLE,&name,&fields);
+}
+
+pub fn schema() -> Schema uses alloc {
+    let mut s = Schema { text: vec_new() };
+    // ID zero denotes the absence of a payload.
+    declare(&mut s,0,b"",b"");
+    declare(&mut s,NUMBER,b"u8",b"");
+    declare(&mut s,NUMBER,b"u32",b"");
+    declare(&mut s,BOOLEAN,b"bool",b"");
+    declare(&mut s,STRING,b"str",b"");
+    s
+}
+
+fn resolve(text: &[u8], rules: &[Rule], name: &[u8]) -> Option<Type> {
+    let mut i = 0usize;
+    let mut wrappers = 0usize;
+    while i < name.len() && (name[i] == 63 || name[i] == 42) {
+        if i >= 8 { return None; }
+        let flag = if name[i] == 63 { OPTIONAL } else { LIST };
+        wrappers += flag << ((2*i) as u32);
+        i += 1;
+    }
+    if i == name.len() { return None; }
+    for n in 1usize..rules.len() {
+        let k = rules[n];
+        if compare(&text[k.a..k.b],&name[i..name.len()]) == 0 {
+            return Some(Type { id: n, wrappers: wrappers });
+        }
+    }
+    None
+}
+
+pub fn link(s: &Schema) -> Option<Layout> uses alloc {
+    let text = std::bytes::copy(&s.text)?;
+    let mut rules: Vec<Rule> = vec_new();
+    let mut pending: Vec<Pending> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let form = text[pos] as usize;
+        let a = pos+1;
+        let mut b = a;
+        while b < text.len() && text[b] != 32 { b += 1; }
+        if b >= text.len() { return None; }
+        let first = pending.len();
+        pos = b+1;
+        while pos < text.len() && text[pos] != 10 {
+            let start = pos;
+            while pos < text.len() && text[pos] != 32 && text[pos] != 10 { pos += 1; }
+            if pos == start || pos == text.len() { return None; }
+            let mut end = start;
+            if form != TUPLE {
+                while end < pos && text[end] != 58 { end += 1; }
+                if start == end || (end == pos && form != CHOICE) { return None; }
+                for k in first..pending.len() {
+                    let prior = pending[k];
+                    let order = compare(&text[prior.start..prior.end],&text[start..end]);
+                    if order == 0 || (form == RECORD && order > 0) { return None; }
+                }
+            }
+            let mut rhs = end;
+            if rhs < pos && form != TUPLE { rhs += 1; if rhs == pos { return None; } }
+            let slot = Pending { start: start, end: end, type_start: rhs, type_end: pos };
+            if !vec_try_reserve(&mut pending,1) { return None; }
+            vec_push(&mut pending,slot);
+            if text[pos] == 32 { pos += 1; }
+        }
+        if pos == text.len() { return None; }
+        pos += 1;
+        let max = if compare(&text[a..b],b"u8") == 0 { 255u64 } else { 4294967295u64 };
+        let rule = Rule { a: a, b: b, form: form, first: first, end: pending.len(), max: max };
+        if !vec_try_reserve(&mut rules,1) { return None; }
+        vec_push(&mut rules,rule);
+    }
+    for i in 1usize..rules.len() {
+        let r = rules[i];
+        let own = resolve(&text,&rules,&text[r.a..r.b])?;
+        if own.id != i { return None; }
+    }
+    let mut slots: Vec<Slot> = vec_new();
+    if !vec_try_reserve(&mut slots,pending.len()) { return None; }
+    for i in 0usize..pending.len() {
+        let k = pending[i];
+        let mut ty = Type { id: 0, wrappers: 0 };
+        let omit = k.type_start < k.type_end && text[k.type_start] == 126;
+        let mut start = k.type_start;
+        if omit { start += 1; }
+        if start < k.type_end {
+            let found = resolve(&text,&rules,&text[start..k.type_end])?;
+            ty = found;
+        }
+        if omit && ty.wrappers == 0 && rules[ty.id].form != BOOLEAN { return None; }
+        let slot = Slot { start: k.start, end: k.end, id: ty.id, wrappers: ty.wrappers, omit: omit };
+        vec_push(&mut slots,slot);
+    }
+    let entry = resolve(&text,&rules,b"Program")?;
+    Some(Layout { root_id: entry.id, text: text, rules: rules, slots: slots })
+}
+
+pub fn root(s: &Layout) -> Type {
+    Type { id: s.root_id, wrappers: 0 }
+}
+
+pub fn child(slot: Slot) -> Type {
+    Type { id: slot.id, wrappers: slot.wrappers }
+}
+
+pub fn named(s: &Layout, name: &[u8]) -> Option<Type> {
+    for i in 1usize..s.rules.len() {
+        let r = s.rules[i];
+        if compare(&s.text[r.a..r.b],&name) == 0 {
+            return Some(Type { id: i, wrappers: 0 });
+        }
+    }
+    None
+}
+
+pub fn tag(s: &Layout, ty: Type, ordinal: u64, name: &[u8]) -> bool {
+    let r = s.rules[ty.id];
+    if r.form != CHOICE || ordinal >= (r.end-r.first) as u64 { return false; }
+    let entry = s.slots[r.first+ordinal as usize];
+    compare(&s.text[entry.start..entry.end],&name) == 0
+}
+
+

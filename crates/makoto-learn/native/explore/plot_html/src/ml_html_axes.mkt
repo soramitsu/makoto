@@ -1,0 +1,416 @@
+use ml_buffer::Buffer;
+use ml_font_face::Face;
+use ml_font_tables::{kern, metrics, width};
+use ml_html_asked::asked;
+use ml_label::standard;
+use ml_markup::markup;
+use ml_plot_plan::{Role, around, quad};
+use ml_plot_reach::{leader, setting, shares};
+use ml_plot_theme::face;
+use ml_real::{max, min};
+use ml_svg_text::{is_bold, is_slanted, put_family};
+use ml_vec::{copied, push};
+
+pub fn put_scale(j: &mut Json, scale: Scale) {
+    j.open(91);
+    match scale {
+        Scale::Linear => j.text("linear"),
+        Scale::Log => j.text("log"),
+        Scale::SymLog(c) => {
+            j.text("symlog");
+            j.number(c);
+        }
+        Scale::Sqrt => j.text("sqrt"),
+        Scale::Category => j.text("category"),
+        Scale::Date => j.text("date"),
+    }
+    j.close(93);
+}
+
+pub fn put_mapping(j: &mut Json, m: &Mapping) {
+    j.open(123);
+    j.name("scale");
+    put_scale(&mut j, m.scale);
+    j.name("from");
+    j.number(m.from);
+    j.name("to");
+    j.number(m.to);
+    j.name("start");
+    j.number(m.start);
+    j.name("length");
+    j.number(m.length);
+    j.name("shrink");
+    j.number(m.shrink);
+    j.close(125);
+}
+
+pub fn put_label(j: &mut Json, l: &Label) {
+    j.open(123);
+    j.name("width");
+    j.number(l.width);
+    j.name("ascent");
+    j.number(l.ascent);
+    j.name("descent");
+    j.number(l.descent);
+    j.name("cap");
+    j.number(l.cap);
+    j.name("runs");
+    j.open(91);
+    for i in 0..l.spans.len() {
+        let s = l.spans[i];
+        j.open(123);
+        j.name("size");
+        j.number(s.size);
+        j.name("x");
+        j.number(s.x);
+        j.name("y");
+        j.number(s.y);
+        j.name("width");
+        j.number(s.width);
+        // `ml_plot_html` refuses a figure with text in a loaded font before it comes here.
+        if let Some(face) = standard(s.font) {
+            put_face(&mut j, face);
+        }
+        j.name("text");
+        if s.from <= s.to && s.to <= l.text.len() {
+            j.text(&l.text[s.from..s.to]);
+        } else {
+            j.text("");
+        }
+        j.close(125);
+    }
+    j.close(93);
+    j.close(125);
+}
+
+fn put_face(j: &mut Json, face: Face)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_family(&mut b, face);
+    j.name("family");
+    j.text(&b.data);
+    if is_bold(face) {
+        j.name("bold");
+        j.truth(true);
+    }
+    if is_slanted(face) {
+        j.name("slanted");
+        j.truth(true);
+    }
+}
+
+pub fn spoken(l: &Label) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    let mut before: f64 = 0.0;
+    for i in 0..l.spans.len() {
+        let s = l.spans[i];
+        if s.y != before && s.y != 0.0 {
+            b.byte(if s.y > before { 94 } else { 95 });
+        }
+        before = s.y;
+        if s.from <= s.to && s.to <= l.text.len() {
+            b.text(&l.text[s.from..s.to]);
+        }
+    }
+    b.finish()
+}
+
+pub fn spoken_of(f: &Figure, text: &[u8]) -> Result<Vec<u8>, Error> {
+    let l = markup(face(&f.theme), f.theme.small, &text)?;
+    spoken(&l)
+}
+
+/// How far the numbers of an axis may reach from the plot before they touch its name or leave the page.
+fn room(f: &Figure, c: &Cell, upright: bool) -> f64 {
+    let own = if upright { Role::Beside } else { Role::Below };
+    let name = if upright { Role::NameBeside } else { Role::NameBelow };
+    let mut deep: f64 = 0.0;
+    let mut most: f64 = 1e300;
+    for i in 0..c.texts.len() {
+        let r = around(quad(&c.texts[i].label, c.texts[i].spot));
+        if c.texts[i].role == own {
+            deep = max(deep, if upright { c.plot.left - r.left } else { c.plot.bottom - r.bottom });
+        }
+        if c.texts[i].role == name {
+            let clear = if upright { c.plot.left - r.right } else { c.plot.bottom - r.top };
+            most = min(most, clear - 0.1 * f.theme.size);
+        }
+    }
+    if most < 1e300 { max(most, deep) } else { deep }
+}
+
+fn words(text: &[u8]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    // The spaces outside braces that do not just end a command and are not beside an equals sign, as
+    // `ml_plot_names` has them.
+    let mut out: Vec<usize> = vec_new();
+    let mut deep: i64 = 0;
+    let mut command: u8 = 0;
+    for i in 0..text.len() {
+        let b = text[i];
+        if b == 123 && command != 1 {
+            deep = deep +% 1;
+        }
+        if b == 125 && command != 1 {
+            deep = deep -% 1;
+        }
+        let bound = i > 0 && text[i - 1] == 61 || i + 1 < text.len() && text[i + 1] == 61;
+        if b == 32 && deep == 0 && command == 0 && !bound && out.len() < BREAKS {
+            push(&mut out, i)?;
+        }
+        let letter = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+        command = if command != 0 && letter {
+            2
+        } else {
+            if b == 92 && command != 1 { 1 } else { 0 }
+        };
+    }
+    Ok(out)
+}
+
+/// At how many spaces a page may break the name of a category.
+const BREAKS: usize = 6;
+
+/// Write a name with its label from each place where it may be broken to each later one.
+fn put_name(j: &mut Json, f: &Figure, text: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let cuts = words(&text)?;
+    // A name begins and may go on after each cut.
+    let places: usize = cuts.len() +% 1;
+    j.open(123);
+    j.name("text");
+    let all = spoken_of(&f, &text)?;
+    j.text(&all);
+    j.name("segments");
+    j.open(91);
+    for i in 0..places {
+        let from: usize = if i == 0 || i > cuts.len() { 0 } else { cuts[i - 1] +% 1 };
+        j.open(91);
+        for k in i..places {
+            let to: usize = if k < cuts.len() { cuts[k] } else { text.len() };
+            if from <= to && to <= text.len() && (from < to || k == cuts.len()) {
+                let l = markup(face(&f.theme), f.theme.small, &text[from..to])?;
+                put_label(&mut j, &l);
+            } else {
+                j.number(0.0);
+            }
+        }
+        j.close(93);
+    }
+    j.close(93);
+    j.close(125);
+    Ok(())
+}
+
+fn name_of(f: &Figure, panel: usize, y: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if panel >= f.panels.len() {
+        return Ok(vec_new());
+    }
+    if y {
+        return copied(&f.panels[panel].y.label);
+    }
+    copied(&f.panels[panel].x.label)
+}
+
+/// The name of an axis, or that of a panel that shares it.
+fn shared_name(f: &Figure, panel: usize, y: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let own = name_of(&f, panel, y)?;
+    if own.len() > 0 {
+        return Ok(own);
+    }
+    for i in 0..f.panels.len() {
+        if shares(&f, panel, i, y) {
+            let other = name_of(&f, i, y)?;
+            if other.len() > 0 {
+                return Ok(other);
+            }
+        }
+    }
+    Ok(own)
+}
+
+pub fn put_axis(j: &mut Json, f: &Figure, c: &Cell, y: bool, need: &Need) -> Result<(), Error> {
+    if y {
+        return put_side(&mut j, &f, &c, y, &need, &c.y);
+    }
+    put_side(&mut j, &f, &c, y, &need, &c.x)
+}
+
+fn put_side(j: &mut Json, f: &Figure, c: &Cell, y: bool, need: &Need, a: &Side) -> Result<(), Error>
+    uses alloc
+{
+    let s = setting(&f, c.panel, y);
+    let first = leader(&f, c.panel, y);
+    let length = if a.upright { c.plot.top - c.plot.bottom } else { c.plot.right - c.plot.left };
+    j.open(123);
+    j.name("name");
+    let name = shared_name(&f, c.panel, y)?;
+    let said = spoken_of(&f, &name)?;
+    j.text(&said);
+    j.name("map");
+    put_mapping(&mut j, &a.map);
+    j.name("upright");
+    j.truth(a.upright);
+    j.name("named");
+    j.truth(a.named);
+    j.name("gap");
+    j.number(a.gap);
+    j.name("group");
+    j.whole(first);
+    j.name("low");
+    j.number(a.ticks.range.low);
+    j.name("high");
+    j.number(a.ticks.range.high);
+    j.name("degrees");
+    j.number(a.ticks.degrees);
+    j.name("power");
+    j.number(a.ticks.power as f64);
+    let q = asked(&f, c.panel, y, &need, length, a.ticks.range);
+    j.name("asked");
+    j.open(91);
+    j.number(q.low);
+    j.number(q.high);
+    j.truth(q.held.low);
+    j.truth(q.held.high);
+    j.close(93);
+    let own = if a.upright { Role::Beside } else { Role::Below };
+    let mut shown = false;
+    for i in 0..c.texts.len() {
+        if c.texts[i].role == own {
+            shown = true;
+        }
+    }
+    j.name("shown");
+    j.truth(shown);
+    j.name("room");
+    j.number(room(&f, &c, a.upright));
+    j.name("ticks");
+    j.open(91);
+    for i in 0..a.ticks.ticks.len() {
+        j.number(a.ticks.ticks[i].value);
+    }
+    j.close(93);
+    j.name("minor");
+    j.open(91);
+    for i in 0..a.ticks.minor.len() {
+        j.number(a.ticks.minor[i]);
+    }
+    j.close(93);
+    if s.chosen && s.chief < f.panels.len() {
+        j.name("chosen");
+        if y {
+            put_numbers(&mut j, &f.panels[s.chief].y.ticks);
+        } else {
+            put_numbers(&mut j, &f.panels[s.chief].x.ticks);
+        }
+    }
+    if s.named && s.chief < f.panels.len() {
+        j.name("names");
+        j.open(91);
+        if y {
+            put_names(&mut j, &f, &f.panels[s.chief].y.names)?;
+        } else {
+            put_names(&mut j, &f, &f.panels[s.chief].x.names)?;
+        }
+        j.close(93);
+    }
+    j.close(125);
+    Ok(())
+}
+
+fn put_numbers(j: &mut Json, xs: &[f64])
+    uses alloc
+{
+    j.open(91);
+    for i in 0..xs.len() {
+        j.number(xs[i]);
+    }
+    j.close(93);
+}
+
+fn put_names(j: &mut Json, f: &Figure, names: &[Vec<u8>]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..names.len() {
+        put_name(&mut j, &f, &names[i])?;
+    }
+    Ok(())
+}
+
+pub fn put_font(j: &mut Json, f: &Figure) {
+    let own = face(&f.theme);
+    let m = metrics(own);
+    let signs = metrics(Face::Symbol);
+    j.open(123);
+    put_face(&mut j, own);
+    let mut b = Buffer::new();
+    put_family(&mut b, Face::Symbol);
+    j.name("signFamily");
+    j.text(&b.data);
+    j.name("ascent");
+    j.number(m.ascender as f64);
+    j.name("descent");
+    j.number(0.0 - m.descender as f64);
+    j.name("cap");
+    j.number(m.cap_height as f64);
+    j.name("signs");
+    j.open(91);
+    j.number(signs.ascender as f64);
+    j.number(0.0 - signs.descender as f64);
+    j.close(93);
+    // The minus sign of Symbol.
+    j.name("minus");
+    j.whole(width(Face::Symbol, 45) as usize);
+    j.name("widths");
+    j.open(91);
+    for i in 32..127u8 {
+        j.whole(width(own, i) as usize);
+    }
+    j.close(93);
+    j.name("others");
+    j.open(123);
+    j.name("×");
+    j.whole(width(own, 215) as usize);
+    j.close(125);
+    put_kerns(&mut j, own);
+    j.close(125);
+}
+
+/// Write the kerning between the signs of powers of ten: digits, a space and the sign for times.
+fn put_kerns(j: &mut Json, own: Face)
+    uses alloc
+{
+    let signs: [u8; 12] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 32, 215];
+    j.name("kerns");
+    j.open(123);
+    for i in 0..12usize {
+        for k in 0..12usize {
+            let d = kern(own, signs[i], signs[k]);
+            if d != 0 {
+                let mut b = Buffer::new();
+                put_sign(&mut b, signs[i]);
+                put_sign(&mut b, signs[k]);
+                j.name(&b.data);
+                j.number(d as f64);
+            }
+        }
+    }
+    j.close(125);
+}
+
+fn put_sign(b: &mut Buffer, code: u8)
+    uses alloc
+{
+    if code == 215 {
+        b.text("×");
+    } else {
+        b.byte(code);
+    }
+}

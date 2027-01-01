@@ -1,0 +1,1630 @@
+// Build a straight-line program backwards one target at a time. A zero bank
+// entry is undefined. The register ring may only evict unpinned operands.
+struct Machine {
+    bank: [u64;48],
+    cursor: usize,
+    pinned: u64,
+    first: [u64;4144],
+    code: [u8;16384],
+    size: usize,
+}
+
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn locate(m: &Machine, x: u64) -> usize {
+    for i in 0usize..48 { if m.bank[i] == x { return i; } }
+    48
+}
+
+fn cover(m: &mut Machine, targets: &[u64], x: u64) {
+    for i in 0usize..targets.len() {
+        if targets[i] == x {
+            if m.first[i] == 0 { m.first[i] = (m.size+1) as u64; }
+            return;
+        }
+        if targets[i] > x { return; }
+    }
+}
+
+fn emit(m: &mut Machine, targets: &[u64], op: u8, a: usize, b: usize, x: u64) -> Option<usize> {
+    if m.size == 4096 { return None; }
+    for i in 0usize..48 {
+        let d = (m.cursor+i)%48;
+        if (m.pinned & bit(d)) != 0 { continue; }
+        let p = 4*m.size;
+        m.code[p] = op;
+        m.code[p+1] = a as u8;
+        m.code[p+2] = b as u8;
+        m.code[p+3] = d as u8;
+        m.bank[d] = x;
+        m.cursor = (d+1)%48;
+        m.size += 1;
+        cover(&mut m,&targets,x);
+        return Some(d);
+    }
+    None
+}
+
+fn direct(m: &mut Machine, targets: &[u64], x: u64) -> Option<usize> {
+    let known = locate(&m,x);
+    if known < 48 { return Some(known); }
+    for i in 0usize..48 {
+        let a = m.bank[i];
+        if a == 0 { continue; }
+        for j in 0usize..48 {
+            let b = m.bank[j];
+            if b == 0 { continue; }
+            if a+b == x { return emit(&mut m,&targets,43,i,j,x); }
+            if a == x+b { return emit(&mut m,&targets,45,i,j,x); }
+            if (a as u128)*(b as u128) == x as u128 { return emit(&mut m,&targets,42,i,j,x); }
+            if (b as u128)*(x as u128) == a as u128 { return emit(&mut m,&targets,47,i,j,x); }
+        }
+    }
+    None
+}
+
+// Build the digit table once. Pruning later removes unused entries and
+// their exclusive dependencies. Prefer independent halves over a long chain.
+fn digits(m: &mut Machine, targets: &[u64], radix: u64) -> Option<()> {
+    for i in 1usize..((radix as usize)+1) {
+        let x = i as u64;
+        let mut d = locate(&m,x);
+        if d == 48 {
+            if i == 1 { d = emit(&mut m,&targets,47,0,0,1)?; }
+            else {
+                let a = locate(&m,x/2);
+                let b = locate(&m,x-x/2);
+                d = emit(&mut m,&targets,43,a,b,x)?;
+            }
+        }
+        m.pinned = m.pinned | bit(d);
+    }
+    Some(())
+}
+
+// Compare a radix step with a cached addend, difference or factor. In the
+// richer policy a multiplication may be followed by a small signed digit.
+// Requiring the intermediate to fit rules out illegal rounded-up products.
+struct Step { base: usize, next: u64, product: u64, op: u8 }
+
+// All legal register values fit below or at 10^18. Take the integer root
+// without converting through a floating point representation.
+fn root(x: u64) -> u64 {
+    let mut lo = 1u64;
+    let mut hi = 1000000001u64;
+    while hi-lo > 1 {
+        let mid = (hi+lo)/2;
+        if mid*mid <= x { lo = mid; } else { hi = mid; }
+    }
+    lo
+}
+
+fn reduce(m: &Machine, x: u64, radix: u64, limit: u64, policy: usize) -> Step {
+    let mut best = Step { base: locate(&m,radix), next: x/radix, product: x-x%radix, op: 42 };
+    if policy == 0 { return best; }
+    let mut threshold = if best.product == x { best.next/radix } else { best.next };
+    for i in 0usize..48 {
+        let v = m.bank[i];
+        if v <= 1 || v == x { continue; }
+        let gap = if v > x { v-x } else { x-v };
+        if gap <= threshold {
+            best = Step { base: i, next: gap, product: x, op: if v > x { 45u8 } else { 43u8 } };
+            threshold = gap-1;
+        }
+        if v > x { continue; }
+        let rem = x%v;
+        let q = x/v;
+        if rem == 0 {
+            if q < best.next || (best.product != x && q/radix < best.next) {
+                best = Step { base: i, next: q, product: x, op: 42 };
+                threshold = q/radix;
+            }
+        } else if policy >= 2 && q < threshold {
+            if rem <= radix || (policy == 3 && locate(&m,rem) < 48) {
+                best = Step { base: i, next: q, product: x-rem, op: 42 };
+                threshold = q;
+            } else if x+(v-rem) <= limit && q+1 < threshold &&
+                      (v-rem <= radix || (policy == 3 && locate(&m,v-rem) < 48)) {
+                best = Step { base: i, next: q+1, product: x+(v-rem), op: 42 };
+                threshold = q+1;
+            }
+        }
+    }
+    // Stack opcode 1 squares the running value, so it needs no additional
+    // register. Consider either a square or a square plus a cached digit.
+    if policy == 3 && x >= 4 {
+        let r = root(x);
+        if r*r == x {
+            if r < best.next || (best.product != x && r/radix < best.next) {
+                return Step { base: 0, next: r, product: x, op: 1 };
+            }
+        } else if r < threshold && locate(&m,x-r*r) < 48 {
+            return Step { base: 0, next: r, product: r*r, op: 1 };
+        } else if r+1 < threshold && (r+1)*(r+1) <= limit &&
+                  locate(&m,(r+1)*(r+1)-x) < 48 {
+            return Step { base: 0, next: r+1, product: (r+1)*(r+1), op: 1 };
+        }
+    }
+    best
+}
+
+fn build(m: &mut Machine, targets: &[u64], x: u64, radix: u64, limit: u64,
+         policy: usize) -> Option<()> {
+    let permanent = m.pinned;
+    let mut values = [0u64;128];
+    let mut ops = [0u8;128];
+    let mut args = [0u8;128];
+    let mut depth = 0usize;
+    let mut n = x;
+    let mut top = 48usize;
+    while depth < 126 {
+        top = locate(&m,n);
+        if top < 48 { break; }
+        if n < 4096 {
+            match direct(&mut m,&targets,n) {
+                Some(d) => { top = d; break; },
+                None => {}
+            }
+        }
+        // A base at least two halves the remaining magnitude. Each stack
+        // entry can pin at most one extra register. Leave space for the
+        // shared helper, a two-entry step, and one writable accumulator.
+        let choice = if depth+radix as usize < 45 { policy } else { 0usize };
+        let step = reduce(&m,n,radix,limit,choice);
+        if n != step.product {
+            let diff = if n > step.product { n-step.product } else { step.product-n };
+            ops[depth] = if n > step.product { 43u8 } else { 45u8 };
+            let digit = locate(&m,diff);
+            args[depth] = digit as u8;
+            m.pinned = m.pinned | bit(digit);
+            values[depth] = n;
+            depth += 1;
+        }
+        if step.op != 1 { m.pinned = m.pinned | bit(step.base); }
+        // 0 denotes reversed subtraction, used only inside this stack.
+        ops[depth] = if step.op == 45 { 0u8 } else { step.op };
+        args[depth] = step.base as u8;
+        values[depth] = step.product;
+        depth += 1;
+        n = step.next;
+    }
+    if top == 48 { return None; }
+    while depth > 0 {
+        depth -= 1;
+        let a = args[depth] as usize;
+        let v = values[depth];
+        let existing = locate(&m,v);
+        if existing < 48 { top = existing; }
+        else if ops[depth] == 0 { top = emit(&mut m,&targets,45,a,top,v)?; }
+        else if ops[depth] == 1 { top = emit(&mut m,&targets,42,top,top,v)?; }
+        else { top = emit(&mut m,&targets,ops[depth],top,a,v)?; }
+    }
+    m.pinned = permanent;
+    Some(())
+}
+
+// Keep the first producer of each target and the exact reaching definitions
+// of its operands. Register liveness transfers through an aliasing write.
+fn prune(m: &Machine, targets: &[u64], out: &mut [u8]) -> usize {
+    let mut keep = [0u8;4096];
+    for i in 0usize..targets.len() {
+        if m.first[i] > 1 { keep[(m.first[i] as usize)-2] = 1; }
+    }
+    let mut live = [0u8;48];
+    for k in 0usize..m.size {
+        let i = m.size-1-k;
+        let d = m.code[4*i+3] as usize;
+        if keep[i] != 0 || live[d] != 0 {
+            keep[i] = 1;
+            live[d] = 0;
+            live[m.code[4*i+1] as usize] = 1;
+            live[m.code[4*i+2] as usize] = 1;
+        }
+    }
+    let mut len = 0usize;
+    for i in 0usize..m.size {
+        if keep[i] != 0 {
+            for j in 0usize..4 { out[len+j] = m.code[4*i+j]; }
+            len += 4;
+        }
+    }
+    len
+}
+
+// Each dictionary write permanently pins its destination, so no slot is
+// written twice in this prefix. Walk the prefix backwards, reconstructing
+// the exact bank before each write. An equivalent one-instruction recipe
+// using only live values or original inputs adds no new dependencies.
+fn tighten(m: &mut Machine, start: &[u64], targets: &[u64], end: usize, bank: &mut [u64]) {
+    let mut keep = [0u8;4096];
+    for i in 0usize..targets.len() {
+        if m.first[i] > 1 { keep[(m.first[i] as usize)-2] = 1; }
+    }
+    let mut live = [0u8;48];
+    for k in 0usize..m.size {
+        let i = m.size-1-k;
+        let p = 4*i;
+        let d = m.code[p+3] as usize;
+        let x = bank[d];
+        if i < end { bank[d] = if d < start.len() { start[d] } else { 0u64 }; }
+        if keep[i] == 0 && live[d] == 0 { continue; }
+        live[d] = 0;
+        if i < end {
+            let mut found = false;
+            for a in 0usize..48 {
+                let u = bank[a];
+                if u == 0 || (live[a] == 0 && (a >= start.len() || u != start[a])) { continue; }
+                for b in 0usize..48 {
+                    let v = bank[b];
+                    if v == 0 || (live[b] == 0 && (b >= start.len() || v != start[b])) { continue; }
+                    let mut op = 0u8;
+                    if u+v == x { op = 43; }
+                    else if u == v+x { op = 45; }
+                    else if (u as u128)*(v as u128) == x as u128 { op = 42; }
+                    else if (v as u128)*(x as u128) == u as u128 { op = 47; }
+                    if op == 0 { continue; }
+                    m.code[p] = op;
+                    m.code[p+1] = a as u8;
+                    m.code[p+2] = b as u8;
+                    found = true;
+                    break;
+                }
+                if found { break; }
+            }
+        }
+        live[m.code[p+1] as usize] = 1;
+        live[m.code[p+2] as usize] = 1;
+    }
+}
+
+pub fn run(start: &[u64], targets: &[u64], limit: u64, radix: u64, policy: usize,
+           reverse: bool, out: &mut [u8]) -> Option<usize> {
+    if policy > 2 { return None; }
+    construct(&start,&targets,limit,radix,policy,reverse,0,&mut out)
+}
+
+pub fn shared(start: &[u64], targets: &[u64], limit: u64, radix: u64, reverse: bool,
+              helper: u64, out: &mut [u8]) -> Option<usize> {
+    construct(&start,&targets,limit,radix,3,reverse,helper,&mut out)
+}
+
+// The small digits are complemented by distinct products from consecutive
+// diagonals of the multiplication table. Each new entry costs one operation
+// before pruning. Preserve four registers for targets and the accumulator.
+fn dictionary(m: &mut Machine, targets: &[u64], base: u64, limit: u64, dense: bool) -> Option<()> {
+    digits(&mut m,&targets,base)?;
+    let mut count = base;
+    // Descending odd multipliers near base squared can be created from
+    // one anchor and the digits. Advance the anchor when the gap grows.
+    if dense && base >= 12 && base*base <= limit {
+        let mut value = base*base;
+        let mut anchor = direct(&mut m,&targets,value)?;
+        m.pinned = m.pinned | bit(anchor);
+        count += 1;
+        while count < 44 && value > base+1 {
+            value -= 1+value%2;
+            let mut slot = locate(&m,value);
+            if slot == 48 {
+                let delta = m.bank[anchor]-value;
+                let i = locate(&m,delta);
+                slot = emit(&mut m,&targets,45,anchor,i,value)?;
+            }
+            if m.bank[anchor]-value+2 > base { anchor = slot; }
+            m.pinned = m.pinned | bit(slot);
+            count += 1;
+        }
+        if count == 44 { return Some(()); }
+    }
+    for diagonal in 0usize..(base as usize) {
+        for j in 0usize..(diagonal/2+1) {
+            let a = base-(j as u64);
+            let b = base-((diagonal-j) as u64);
+            let x = a*b;
+            if x <= base || x > limit { continue; }
+            let mut slot = locate(&m,x);
+            if slot == 48 {
+                let i = locate(&m,a);
+                let k = locate(&m,b);
+                slot = emit(&mut m,&targets,42,i,k,x)?;
+            }
+            if (m.pinned & bit(slot)) != 0 { continue; }
+            m.pinned = m.pinned | bit(slot);
+            count += 1;
+            if count == 44 { return Some(()); }
+        }
+    }
+    Some(())
+}
+
+pub fn windows(start: &[u64], targets: &[u64], limit: u64, base: u64, reverse: bool,
+               out: &mut [u8]) -> Option<usize> {
+    let none = [0u64;3];
+    window_run(&start,&targets,limit,base,reverse,false,&none,&mut out)
+}
+
+// Select the shortest of a direct digit expansion, a nearby square with
+// an optional correction, or a gap from the last target. The last register
+// of a gap plan must be reserved until the final read.
+fn choose(m: &Machine, t: &window::Table, x: u64, limit: u64, previous: u64,
+          path: &mut [u8]) -> Option<usize> {
+    let mut len = window::plan(&t,x,limit,&mut path)?;
+    let mut other = [0u8;65];
+    let r = root(x);
+    for j in 0u64..2 {
+        let v = r+j;
+        let square = v*v;
+        if square > limit { continue; }
+        let diff = if square > x { square-x } else { x-square };
+        let correction = locate(&m,diff);
+        if diff > 0 && (correction >= 48 || (m.pinned & bit(correction)) == 0) { continue; }
+        let cost = if diff == 0 { 2usize } else { 4usize };
+        match window::plan(&t,v,limit,&mut other) {
+            Some(n) => {
+                if n+cost < len {
+                    for i in 0usize..n { path[i] = other[i]; }
+                    path[n] = 1; path[n+1] = 0;
+                    if cost == 4 {
+                        path[n+2] = if square > x { 45u8 } else { 43u8 };
+                        path[n+3] = correction as u8;
+                    }
+                    len = n+cost;
+                }
+            },
+            None => {}
+        }
+    }
+    let last = locate(&m,previous);
+    let gap = if previous > x { previous-x } else { x-previous };
+    if previous > 0 && last < 48 && gap <= x/8 {
+        match window::plan(&t,gap,limit,&mut other) {
+            Some(n) => {
+                if n+2 < len {
+                    for i in 0usize..n { path[i] = other[i]; }
+                    path[n] = if previous > x { 0u8 } else { 43u8 };
+                    path[n+1] = last as u8;
+                    len = n+2;
+                }
+            },
+            None => {}
+        }
+    }
+    Some(len)
+}
+
+pub fn window_run(start: &[u64], targets: &[u64], limit: u64, base: u64, reverse: bool,
+                  joint: bool, hints: &[u64], out: &mut [u8]) -> Option<usize> {
+    if base < 2 || base > 32 || base > limit || out.len() < 16384 ||
+       hints.len() != 3 || !replay::valid(&start,&targets,limit) { return None; }
+    for j in 0usize..3 { if hints[j] > limit { return None; } }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for i in 0usize..start.len() {
+        m.bank[i] = start[i];
+        cover(&mut m,&targets,start[i]);
+    }
+    dictionary(&mut m,&targets,base,limit,joint)?;
+    let end = m.size;
+    let mut snapshot = m.bank;
+    let t = window::table(&m.bank,m.pinned);
+    let mut path = [0u8;65];
+    let mut previous = 0u64;
+    let mut helpers = 0usize;
+    for k in 0usize..targets.len()+3 {
+        let mut x = 0u64;
+        if k < 3 {
+            if !joint || hints[k] == 0 || helpers == 2 { continue; }
+            x = hints[k];
+        } else {
+            let i = if reverse { targets.len()-1-(k-3) } else { k-3 };
+            if m.first[i] != 0 { continue; }
+            x = targets[i];
+        }
+        let mut top = 48usize;
+        match direct(&mut m,&targets,x) {
+            Some(d) => { top = d; },
+            None => {}
+        }
+        if top == 48 {
+            let n = if joint { choose(&m,&t,x,limit,previous,&mut path)? }
+                    else { window::plan(&t,x,limit,&mut path)? };
+            let fixed = m.pinned;
+            if n > 1 { m.pinned = m.pinned | bit(path[n-1] as usize); }
+            top = path[0] as usize;
+            for j in 0usize..(n/2) {
+                let op = path[2*j+1];
+                let rhs = path[2*j+2] as usize;
+                let a = m.bank[top];
+                let b = m.bank[rhs];
+                if op == 0 { top = emit(&mut m,&targets,45,rhs,top,b-a)?; }
+                else if op == 1 { top = emit(&mut m,&targets,42,top,top,a*a)?; }
+                else {
+                    let y = if op == 42 { a*b } else if op == 43 { a+b } else { a-b };
+                    top = emit(&mut m,&targets,op,top,rhs,y)?;
+                }
+            }
+            m.pinned = fixed;
+        }
+        assert m.bank[top] == x;
+        if k < 3 {
+            if (m.pinned & bit(top)) == 0 { m.pinned = m.pinned | bit(top); helpers += 1; }
+        } else { previous = x; }
+    }
+    if joint { tighten(&mut m,&start,&targets,end,&mut snapshot); }
+    Some(prune(&m,&targets,&mut out))
+}
+
+fn construct(start: &[u64], targets: &[u64], limit: u64, radix: u64, policy: usize,
+             reverse: bool, helper: u64, out: &mut [u8]) -> Option<usize> {
+    if radix < 2 || radix > 32 || helper > limit || out.len() < 16384 ||
+       !replay::valid(&start,&targets,limit) { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for i in 0usize..start.len() {
+        m.bank[i] = start[i];
+        cover(&mut m,&targets,start[i]);
+    }
+    let base = if radix < limit { radix } else { limit };
+    if helper != 0 {
+        digits(&mut m,&targets,base)?;
+        match direct(&mut m,&targets,helper) {
+            Some(_) => {},
+            None => { build(&mut m,&targets,helper,base,limit,policy)?; }
+        }
+        let h = locate(&m,helper);
+        if h >= 48 { return None; }
+        m.pinned = m.pinned | bit(h);
+    }
+    for j in 0usize..targets.len() {
+        let i = if reverse { targets.len()-1-j } else { j };
+        if m.first[i] != 0 { continue; }
+        let x = targets[i];
+        match direct(&mut m,&targets,x) {
+            Some(_) => { continue; },
+            None => {}
+        }
+        if m.pinned == 0 { digits(&mut m,&targets,base)?; }
+        if m.first[i] == 0 { build(&mut m,&targets,x,base,limit,policy)?; }
+    }
+    Some(prune(&m,&targets,&mut out))
+}
+
+// Build a spread of multipliers on several scales. Each new constant
+// must cost just one operation. Draw a desired value, then select the
+// closest available sum, difference or product not already in the bank.
+fn spread(m: &mut Machine, goals: &[u64], probe: usize, cap: usize, reuse: bool) -> Option<()> {
+    let widths = [1100u64,1650,850,1400,1200,1800,950,1550];
+    let width = widths[probe];
+    let mut rng = [5110159u64 + 10009*(probe as u64)];
+    let base = 8+probe%4;
+    digits(&mut m,&goals,base as u64)?;
+    let mut slots = [0usize;46];
+    let mut used = [0u8;4096];
+    for i in 0usize..base {
+        slots[i] = locate(&m,(i+1) as u64);
+        used[i+1] = 1;
+    }
+    let mut first = base;
+    if reuse {
+        for i in 0usize..48 {
+            let v = m.bank[i];
+            if v <= 50 || v >= 1600 || used[v as usize] != 0 { continue; }
+            slots[first] = i;
+            used[v as usize] = 1;
+            m.pinned = m.pinned | bit(i);
+            first += 1;
+            if first == base+6 { break; }
+        }
+    }
+    for i in first..cap {
+        let goal = if i < base+4 { 35+history::word(&mut rng)%300 }
+                   else { width/2+history::word(&mut rng)%width };
+        let mut best = 4096u64;
+        let mut pick = 0u64;
+        let mut a = 0usize;
+        let mut b = 0usize;
+        let mut op = 0u8;
+        for j in 0usize..i {
+            let x = m.bank[slots[j]];
+            for k in 0usize..i {
+                let y = m.bank[slots[k]];
+                if x < y { continue; }
+                let values = [x+y,x-y,x*y];
+                for p in 0usize..3 {
+                    let z = values[p];
+                    if z == 0 || z >= 4096 || used[z as usize] != 0 { continue; }
+                    let cost = if z >= goal { z-goal } else { goal-z };
+                    if cost >= best { continue; }
+                    best = cost;
+                    pick = z;
+                    a = slots[j];
+                    b = slots[k];
+                    op = if p == 0 { 43u8 } else if p == 1 { 45u8 } else { 42u8 };
+                }
+            }
+        }
+        if pick == 0 { return None; }
+        let mut d = locate(&m,pick);
+        if d == 48 { d = emit(&mut m,&goals,op,a,b,pick)?; }
+        slots[i] = d;
+        used[pick as usize] = 1;
+        m.pinned = m.pinned | bit(d);
+    }
+    Some(())
+}
+
+// Build a dictionary from one-operation extensions of the current
+// pinned numbers. Reward previously uncovered targets and gaps. Resolve
+// close choices by distance from a deterministic sample at this scale.
+fn guided(m: &mut Machine, goals: &[u64], limit: u64, probe: usize,
+          hits: &coverage::Hits, features: &[u64], cap: usize, affine: bool) -> Option<()> {
+    let widths = [1100u64,1600,850,1350,1250,1750,950,1500];
+    let mut rng = [6017397u64 + 19249*(probe as u64)];
+    let width = widths[probe];
+    let base = if affine { 8usize } else { 4+probe%3 };
+    digits(&mut m,&goals,base as u64)?;
+    let mut slots = [0usize;45];
+    let mut used = [false;3072];
+    for i in 0usize..base {
+        slots[i] = locate(&m,(i+1) as u64);
+        used[i+1] = true;
+    }
+    let mut n = base;
+    let free = if probe%2 == 0 { 12usize } else { 5usize };
+    for i in 0usize..48 {
+        let v = m.bank[i];
+        if v < 40 || v >= 2000 || used[v as usize] { continue; }
+        slots[n] = i;
+        used[v as usize] = true;
+        m.pinned = m.pinned | bit(i);
+        n += 1;
+        if n == base+free { break; }
+    }
+    let mut extra = coverage::Hits { direct: [0u64;6144], gaps: [0u64;6144], corrections: [0u64;256] };
+    let mut taken = [0u64;4];
+    let mut known = 0usize;
+    let mut lhs = [0usize;3072];
+    let mut rhs = [0usize;3072];
+    let mut ops = [0u8;3072];
+    let mut choices = [0usize;3072];
+    let mut count = 0usize;
+    let mut budget = [256usize];
+    while n < cap {
+        while known < n {
+            let newest = slots[known];
+            let v = m.bank[newest];
+            let k = v as usize;
+            for j in 0usize..2 {
+                let s = k+j*3072;
+                taken[2*j] = taken[2*j] | hits.direct[s] | extra.direct[s];
+                taken[2*j+1] = taken[2*j+1] | hits.gaps[s] | extra.gaps[s];
+            }
+            for j in 0usize..known+1 {
+                let other = slots[j];
+                let u = m.bank[other];
+                coverage::pair(&mut extra,&features,u*v,limit);
+                coverage::missing(&mut extra,&features,u,v,limit,&taken,&mut budget);
+                coverage::missing(&mut extra,&features,v,u,limit,&taken,&mut budget);
+                let a = if u > v { other } else { newest };
+                let b = if u > v { newest } else { other };
+                let values = [u+v,m.bank[a]-m.bank[b],u*v];
+                for t in 0usize..3 {
+                    let z = values[t] as usize;
+                    if z == 0 || z >= 3072 || used[z] || ops[z] != 0 { continue; }
+                    lhs[z] = a;
+                    rhs[z] = b;
+                    ops[z] = if t == 0 { 43u8 } else if t == 1 { 45u8 } else { 42u8 };
+                    choices[count] = z;
+                    count += 1;
+                }
+            }
+            known += 1;
+        }
+        let goal = width/2+history::word(&mut rng)%width;
+        let mut best = 0u64;
+        let mut pick = 0usize;
+        for i in 0usize..count {
+            let k = choices[i];
+            if used[k] { continue; }
+            let z = k as u64;
+            let distance = if z > goal { z-goal } else { goal-z };
+            let reward = coverage::reward(&hits,&extra,k,&taken,probe%3);
+            let score = 4096+reward-distance;
+            if score > best { best = score; pick = k; }
+        }
+        if pick == 0 { return None; }
+        let mut slot = locate(&m,pick as u64);
+        if slot == 48 { slot = emit(&mut m,&goals,ops[pick],lhs[pick],rhs[pick],pick as u64)?; }
+        slots[n] = slot;
+        used[pick] = true;
+        m.pinned = m.pinned | bit(slot);
+        n += 1;
+    }
+    Some(())
+}
+
+// Try the shared affine decomposition. A rounded-up product must fit
+// even if subtraction would bring its final value back into range.
+fn affine(m: &Machine, t: &residue::Index, x: u64, limit: u64, factor: u64,
+          path: &mut [u8], n: usize) -> usize {
+    if factor < 2 || x <= factor || n < 5 { return n; }
+    let f = locate(&m,factor);
+    if f >= 48 || (m.pinned & bit(f)) == 0 { return n; }
+    let r = x%factor;
+    let mut c = locate(&m,r);
+    let mut q = x/factor;
+    let mut op = 43u8;
+    if r != 0 && (c >= 48 || (m.pinned & bit(c)) == 0) {
+        c = locate(&m,factor-r);
+        if c >= 48 || (m.pinned & bit(c)) == 0 || x+(factor-r) > limit { return n; }
+        op = 45;
+        q += 1;
+    }
+    let extra = if r == 0 { 2usize } else { 4usize };
+    let mut other = [0u8;65];
+    match residue::plan(&t,q,limit,&mut other) {
+        Some(size) => {
+            if size+extra >= n { return n; }
+            for j in 0usize..size { path[j] = other[j]; }
+            path[size] = 42;
+            path[size+1] = f as u8;
+            if extra == 4 { path[size+2] = op; path[size+3] = c as u8; }
+            size+extra
+        },
+        None => n
+    }
+}
+
+pub fn indexed(start: &[u64], goals: &[u64], limit: u64, probe: usize, hints: &[u64],
+               out: &mut [u8]) -> Option<usize> {
+    if hints.len() != 2 { return None; }
+    recode(&start,&goals,limit,probe,&hints,false,false,&mut out)
+}
+
+fn execute_path(m: &mut Machine, goals: &[u64], path: &[u8]) -> Option<usize> {
+    let mut top = path[0] as usize;
+    for j in 0usize..path.len()/2 {
+        let op = path[2*j+1];
+        let rhs = path[2*j+2] as usize;
+        let a = m.bank[top];
+        let b = m.bank[rhs];
+        if op == 0 { top = emit(&mut m,&goals,45,rhs,top,b-a)?; }
+        else {
+            let v = if op == 42 { a*b } else if op == 43 { a+b } else if op == 45 { a-b } else { a/b };
+            top = emit(&mut m,&goals,op,top,rhs,v)?;
+        }
+    }
+    Some(top)
+}
+
+fn routes(t: &residue::Index, goals: &[u64], limit: u64,
+          paths: &mut [u8], size: &mut [usize]) -> Option<()> {
+    for i in 0usize..goals.len() {
+        let p = 130*i;
+        let x = goals[i];
+        let initial = residue::plan(&t,x,limit,&mut paths[p..p+65])?;
+        size[2*i] = initial;
+        if i > 0 {
+            let length = residue::plan(&t,x-goals[i-1],limit,&mut paths[p+65..p+130])?;
+            size[2*i+1] = length;
+        }
+    }
+    Some(())
+}
+
+// For a fixed dictionary, the gap along each edge costs the same in
+// either direction. Minimize the total cost of a partition into runs.
+// Each run pays for the cheapest root and all of its internal edges.
+// Three scratch slots suffice for the root, previous target, and gap.
+fn runs(m: &mut Machine, goals: &[u64], paths: &[u8], size: &[usize]) -> Option<()> {
+    let mut cost = [0usize;129];
+    let mut first = [0usize;129];
+    let mut root = [0usize;129];
+    for i in 0usize..goals.len() {
+        let mut gaps = 0usize;
+        let mut seed = i;
+        for k in 0usize..i+1 {
+            let j = i-k;
+            if size[2*j] < size[2*seed] { seed = j; }
+            let proposed = cost[j]+gaps+size[2*seed]/2;
+            if k == 0 || proposed < cost[i+1] {
+                cost[i+1] = proposed;
+                first[i+1] = j;
+                root[i+1] = seed;
+            }
+            gaps += size[2*j+1]/2+1;
+        }
+    }
+    let mut end = goals.len();
+    let fixed = m.pinned;
+    while end != 0 {
+        let r = root[end];
+        let p = 130*r;
+        let anchor = execute_path(&mut m,&goals,&paths[p..p+size[2*r]])?;
+        assert m.bank[anchor] == goals[r];
+        for side in 0usize..2 {
+            let count = if side == 0 { r-first[end] } else { end-r-1 };
+            let mut last = anchor;
+            for j in 0usize..count {
+                let index = if side == 0 { r-j } else { r+j+1 };
+                let offset = 130*index+65;
+                m.pinned = fixed | bit(last);
+                if side == 0 && r+1 < end { m.pinned = m.pinned | bit(anchor); }
+                let gap = execute_path(&mut m,&goals,&paths[offset..offset+size[2*index+1]])?;
+                if side == 0 {
+                    last = emit(&mut m,&goals,45,last,gap,goals[index-1])?;
+                } else {
+                    last = emit(&mut m,&goals,43,last,gap,goals[index])?;
+                }
+            }
+        }
+        m.pinned = fixed;
+        end = first[end];
+    }
+    Some(())
+}
+
+fn branches(m: &mut Machine, goals: &[u64], plan: &mut tree::Plan) -> Option<()> {
+    let empty = tree::Grafts { donor: [128usize;128], length: [0usize;128], fan: [0usize;128] };
+    stitched(&mut m,&goals,&mut plan,&empty)
+}
+
+// A lending chain has two available scratch slots. When a leaf
+// needs its current prefix, preserve the accumulator and run that
+// leaf immediately, then resume with the same register.
+fn root_path(m: &mut Machine, goals: &[u64], plan: &mut tree::Plan,
+             g: &tree::Grafts, i: usize) -> Option<usize> {
+    let p = 65*i;
+    if g.fan[i] == 0 { return execute_path(&mut m,&goals,&plan.paths[p..p+plan.sizes[i]]); }
+    let fixed = m.pinned;
+    let mut reg = plan.paths[p] as usize;
+    for k in 0usize..plan.sizes[i]/2 {
+        let atom = [reg as u8,plan.paths[p+2*k+1],plan.paths[p+2*k+2]];
+        reg = execute_path(&mut m,&goals,&atom)?;
+        m.pinned = fixed | bit(reg);
+        for j in 0usize..goals.len() {
+            if g.donor[j] != i || g.length[j] != 2*k+3 { continue; }
+            let q = 65*j;
+            plan.paths[q] = reg as u8;
+            let d = execute_path(&mut m,&goals,&plan.paths[q..q+plan.sizes[j]])?;
+            assert m.bank[d] == goals[j];
+        }
+        m.pinned = fixed;
+    }
+    Some(reg)
+}
+
+fn stitched(m: &mut Machine, goals: &[u64], plan: &mut tree::Plan,
+            g: &tree::Grafts) -> Option<()> {
+    let fixed = m.pinned;
+    let mut reg = [0usize;128];
+    for j in 0usize..goals.len() {
+        let i = plan.order[j];
+        if g.donor[i] != tree::ROOT { continue; }
+        let top = root_path(&mut m,&goals,&mut plan,&g,i)?;
+        let parent = plan.parent[i];
+        let mut slot = top;
+        if parent != tree::ROOT {
+            let a = reg[parent];
+            assert m.bank[a] == goals[parent] && plan.children[parent] > 0;
+            plan.children[parent] -= 1;
+            if plan.children[parent] == 0 { m.pinned = m.pinned-bit(a); }
+            let op = plan.op[i];
+            let y = m.bank[top];
+            let x = m.bank[a];
+            if op == 0 { slot = emit(&mut m,&goals,45,top,a,y-x)?; }
+            else {
+                let v = if op == 43 { x+y } else { x-y };
+                slot = emit(&mut m,&goals,op,a,top,v)?;
+            }
+        }
+        assert m.bank[slot] == goals[i];
+        reg[i] = slot;
+        if plan.children[i] != 0 { m.pinned = m.pinned | bit(slot); }
+    }
+    assert m.pinned == fixed;
+    Some(())
+}
+
+pub fn fused(start: &[u64], goals: &[u64], limit: u64, probe: usize, bound: usize,
+             hits: &coverage::Hits, out: &mut [u8]) -> Option<usize> {
+    expanded(&start,&goals,limit,probe,bound,&hits,false,&mut out)
+}
+
+pub fn expanded(start: &[u64], goals: &[u64], limit: u64, probe: usize, bound: usize,
+                hits: &coverage::Hits, wide: bool, out: &mut [u8]) -> Option<usize> {
+    sprinted(&start,&goals,limit,probe,bound,&hits,wide,false,&mut out)
+}
+
+pub fn sprinted(start: &[u64], goals: &[u64], limit: u64, probe: usize, bound: usize,
+                hits: &coverage::Hits, wide: bool, rapid: bool, out: &mut [u8]) -> Option<usize> {
+    spliced(&start,&goals,limit,probe,bound,&hits,wide,rapid,0,&mut out)
+}
+
+pub fn spliced(start: &[u64], goals: &[u64], limit: u64, probe: usize, bound: usize,
+               hits: &coverage::Hits, wide: bool, rapid: bool, style: usize, out: &mut [u8]) -> Option<usize> {
+    let mut empty = [0u8;1];
+    let lengths = paired(&start,&goals,limit,probe,bound,&hits,wide,rapid,style,&mut out,0,&mut empty)?;
+    Some(lengths[0])
+}
+
+// Keep a lender pinned only until its clients return. On the last
+// gap child the parent can be overwritten by the final combine.
+fn descend(m: &mut Machine, goals: &[u64], plan: &tree::Plan, g: &tree::Grafts, last: &[usize],
+           i: usize, from: usize, depth: usize) -> Option<()> decreases depth {
+    if depth == 0 { return None; }
+    let start = 65*i;
+    let mut reg = if g.donor[i] != tree::ROOT { from } else { plan.paths[start] as usize };
+    for k in 0usize..plan.sizes[i]/2 {
+        let atom = [reg as u8,plan.paths[start+2*k+1],plan.paths[start+2*k+2]];
+        reg = execute_path(&mut m,&goals,&atom)?;
+        if g.fan[i] == 0 { continue; }
+        let saved = m.pinned;
+        m.pinned = saved | bit(reg);
+        for j in 0usize..goals.len() {
+            if g.donor[j] == i && g.length[j] == 2*k+3 {
+                descend(&mut m,&goals,&plan,&g,&last,j,reg,depth-1)?;
+            }
+        }
+        m.pinned = saved;
+    }
+    let parent = plan.parent[i];
+    if parent != tree::ROOT {
+        if last[parent] == i { m.pinned = m.pinned-bit(from); }
+        let x = m.bank[from];
+        let y = m.bank[reg];
+        if plan.op[i] == 0 { reg = emit(&mut m,&goals,45,reg,from,y-x)?; }
+        else {
+            let v = if plan.op[i] == 43 { x+y } else { x-y };
+            reg = emit(&mut m,&goals,plan.op[i],from,reg,v)?;
+        }
+    }
+    if m.bank[reg] != goals[i] { return None; }
+    if last[i] != tree::ROOT {
+        m.pinned = m.pinned | bit(reg);
+        for j in 0usize..goals.len() {
+            if plan.parent[j] == i && j != last[i] {
+                descend(&mut m,&goals,&plan,&g,&last,j,reg,depth-1)?;
+            }
+        }
+        descend(&mut m,&goals,&plan,&g,&last,last[i],reg,depth-1)?;
+    }
+    Some(())
+}
+
+fn extend_schedule(seed: &Machine, start: &[u64], goals: &[u64], t: &mut residue::Index,
+                   plan: &tree::Plan, g: &tree::Grafts, relay: bool, out: &mut [u8]) -> Option<usize> {
+    let mut second = tree::Plan { parent: plan.parent, op: plan.op, paths: plan.paths,
+        sizes: plan.sizes, order: plan.order, children: plan.children };
+    let mut graft = tree::Grafts { fan: g.fan, length: g.length, donor: g.donor };
+    let mut last = [128usize;128];
+    if !tree::revise(&mut t,&goals,&mut second,&mut graft,relay,&mut last) { return None; }
+    let mut m = Machine { bank: seed.bank, cursor: seed.cursor, pinned: seed.pinned,
+        first: seed.first, code: seed.code, size: seed.size };
+    for i in 0usize..goals.len() {
+        if second.parent[i] == tree::ROOT && graft.donor[i] == tree::ROOT {
+            descend(&mut m,&goals,&second,&graft,&last,i,48,goals.len())?;
+        }
+    }
+    if m.pinned != seed.pinned { return None; }
+    let mut snapshot = seed.bank;
+    tighten(&mut m,&start,&goals,seed.size,&mut snapshot);
+    Some(prune(&m,&goals,&mut out))
+}
+
+pub fn paired(start: &[u64], goals: &[u64], limit: u64, probe: usize, bound: usize,
+              hits: &coverage::Hits, wide: bool, rapid: bool, style: usize, out: &mut [u8],
+              extra: usize, alternate: &mut [u8]) -> Option<[usize;2]> {
+    if extra > 2 || (extra != 0 && alternate.len() < 16384) { return None; }
+    if style > 2 || probe >= 8 || bound > 4096 || out.len() < 16384 ||
+       !replay::valid(&start,&goals,limit) || goals.len() > 128 || goals[0] <= 4096 ||
+       replay::missing(&start,&goals) != goals.len() { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..start.len() { m.bank[j] = start[j]; }
+    guided(&mut m,&goals,limit,probe,&hits,&goals,45,false)?;
+    let mut t = residue::index(&m.bank,m.pinned);
+    residue::extend(&mut t,limit,probe < 2);
+    if wide { residue::widen(&mut t); }
+    if rapid { residue::accelerate(&mut t); }
+    let end = m.size;
+    let mut paths = [0u8;16640];
+    let mut size = [0usize;256];
+    routes(&t,&goals,limit,&mut paths,&mut size)?;
+    let mut estimate = end;
+    for i in 0usize..goals.len() {
+        let direct = size[2*i]/2;
+        let gap = size[2*i+1]/2+1;
+        estimate += if i > 0 && gap < direct { gap } else { direct };
+    }
+    // If the direct estimate is unpromising, keep two merged searches
+    // over all later targets instead of turning pair search off.
+    let buckets = if estimate <= bound+goals.len()/3 { 4usize }
+                  else if rapid { 2usize } else { 0usize };
+    if rapid { t.buckets = buckets; }
+    let mut plan = tree::limited(&t,&goals,limit,&paths,&size,buckets);
+    let grafts = tree::splice(&mut t,&goals,&mut plan,style);
+    let mut second = 0usize;
+    if extra != 0 {
+        match extend_schedule(&m,&start,&goals,&mut t,&plan,&grafts,extra == 2,&mut alternate) {
+            None => {},
+            Some(bytes) => { second = bytes; }
+        }
+    }
+    let mut snapshot = m.bank;
+    stitched(&mut m,&goals,&mut plan,&grafts)?;
+    tighten(&mut m,&start,&goals,end,&mut snapshot);
+    Some([prune(&m,&goals,&mut out),second])
+}
+
+// The residue index references the fixed dictionary only. Arbitrary
+// additional registers are available as exact hits while they survive.
+fn obtain(m: &mut Machine, goals: &[u64], t: &residue::Index, x: u64,
+          limit: u64) -> Option<usize> {
+    let slot = locate(&m,x);
+    if slot < 48 { return Some(slot); }
+    let mut path = [0u8;65];
+    let n = residue::plan(&t,x,limit,&mut path)?;
+    execute_path(&mut m,&goals,&path[0..n])
+}
+
+pub fn has_value(xs: &[u64], x: u64) -> bool {
+    let mut lo = 0usize;
+    let mut hi = xs.len();
+    while lo < hi {
+        let i = (lo+hi)/2;
+        if xs[i] < x { lo = i+1; } else { hi = i; }
+    }
+    lo < xs.len() && xs[lo] == x
+}
+
+// A directed step graph is a disjoint union of paths because d > 0.
+// Hold the step and optional common scale while streaming one path.
+pub fn stepped(start: &[u64], goals: &[u64], limit: u64, probe: usize,
+               hits: &coverage::Hits, features: &[u64], roots: &[u64],
+               d: u64, scale: u64, out: &mut [u8]) -> Option<usize> {
+    if d == 0 || scale == 0 || probe >= 8 || out.len() < 16384 ||
+       !replay::valid(&start,&goals,limit) || goals.len() > 128 || roots.len() == 0 ||
+       !replay::valid(&start,&features,limit) || features.len() > 128 { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for i in 0usize..start.len() { m.bank[i] = start[i]; cover(&mut m,&goals,start[i]); }
+    guided(&mut m,&goals,limit,probe,&hits,&features,43,false)?;
+    let mut t = residue::index(&m.bank,m.pinned);
+    residue::extend(&mut t,limit,probe < 2);
+    let end = m.size;
+    let mut snapshot = m.bank;
+    let step = obtain(&mut m,&goals,&t,d,limit)?;
+    m.pinned = m.pinned | bit(step);
+    let mut fixed = 0usize;
+    if scale > 1 {
+        fixed = obtain(&mut m,&goals,&t,scale,limit)?;
+        m.pinned = m.pinned | bit(fixed);
+    }
+    for i in 0usize..roots.len() {
+        let mut value = roots[i];
+        if value == 0 || value > limit || value%scale != 0 { return None; }
+        let mut r = obtain(&mut m,&goals,&t,value/scale,limit)?;
+        if scale > 1 { r = emit(&mut m,&goals,42,r,fixed,value)?; }
+        while d <= limit-value && has_value(&goals,value+d) {
+            value += d;
+            r = emit(&mut m,&goals,43,r,step,value)?;
+        }
+    }
+    for i in 0usize..goals.len() { if m.first[i] == 0 { return None; } }
+    tighten(&mut m,&start,&goals,end,&mut snapshot);
+    Some(prune(&m,&goals,&mut out))
+}
+
+
+// Each arc costs 1..4 uses of a retained positive difference.
+// Edges go in either direction. A component requires one direct root.
+pub struct Forest {
+    // div = 0 denotes an additive step. Otherwise step / div is
+    // an increasing rational ratio, implemented by exact division first.
+    pub step: [u64;4], pub div: [u64;4], pub count: usize,
+    pub left: [usize;128], pub right: [usize;128], pub channel: [usize;128],
+    pub hops: [usize;128], pub links: usize, pub group: [usize;128],
+    pub cap: usize, pub value: usize,
+}
+
+// Orient each chosen tree at its cheapest direct construction. Process
+// the largest child last so that it can consume its parent's register.
+struct Branches {
+    parent: [usize;128], edge: [usize;128], last: [usize;128],
+    slots: [usize;4], divisors: [usize;4],
+}
+
+fn visit(m: &mut Machine, goals: &[u64], s: &Forest, b: &Branches,
+         i: usize, slot: usize) -> Option<()> {
+    if slot >= 48 || m.bank[slot] != goals[i] { return None; }
+    let saved = m.pinned;
+    for pass in 0usize..2 {
+        for j in 0usize..goals.len() {
+            if b.parent[j] != i || (b.last[i] == j) != (pass == 1) { continue; }
+            m.pinned = if pass == 0 { saved | bit(slot) } else { saved };
+            let link = b.edge[j];
+            let k = s.channel[link];
+            let d = s.step[k];
+            let mut r = slot;
+            let mut x = goals[i];
+            for hop in 0usize..s.hops[link] {
+                if s.div[k] != 0 {
+                    let up = goals[j] > goals[i];
+                    let den = if up { s.div[k] } else { d };
+                    let num = if up { d } else { s.div[k] };
+                    if den != 1 {
+                        if x%den != 0 { return None; }
+                        x = x/den;
+                        let src = if up { b.divisors[k] } else { b.slots[k] };
+                        r = emit(&mut m,&goals,47,r,src,x)?;
+                    }
+                    if num != 1 {
+                        if x > goals[goals.len()-1]/num { return None; }
+                        x *= num;
+                        let src = if up { b.slots[k] } else { b.divisors[k] };
+                        r = emit(&mut m,&goals,42,r,src,x)?;
+                    }
+                } else if goals[j] > goals[i] {
+                    x += d;
+                    r = emit(&mut m,&goals,43,r,b.slots[k],x)?;
+                } else {
+                    if x <= d { return None; }
+                    x -= d;
+                    r = emit(&mut m,&goals,45,r,b.slots[k],x)?;
+                }
+            }
+            visit(&mut m,&goals,&s,&b,j,r)?;
+        }
+    }
+    m.pinned = saved;
+    Some(())
+}
+
+// Return zero for a nonintegral or out-of-range endpoint.
+pub fn scaled(x: u64, num: u64, den: u64, hops: usize, limit: u64) -> u64 {
+    if den == 0 || num <= den || x == 0 || hops == 0 || hops > 4 { return 0; }
+    let mut v = x;
+    for h in 0usize..hops {
+        if v%den != 0 || v/den > limit/num { return 0; }
+        v = (v/den)*num;
+    }
+    v
+}
+
+pub fn branched(start: &[u64], goals: &[u64], limit: u64, probe: usize,
+                hits: &coverage::Hits, s: &Forest, out: &mut [u8]) -> Option<usize> {
+    if probe >= 8 || s.count == 0 || s.count > 4 || s.cap > 43 || s.cap < 36 ||
+       out.len() < 16384 || goals.len() > 128 || s.links >= goals.len() ||
+       !replay::valid(&start,&goals,limit) { return None; }
+    let n = goals.len();
+    for j in 0usize..n { if s.group[j] >= n { return None; } }
+    let mut need = s.count;
+    for k in 0usize..s.count {
+        if s.step[k] == 0 || s.step[k] > limit || s.div[k] >= s.step[k] { return None; }
+        if s.div[k] > 1 { need += 1; }
+    }
+    if need > 4 { return None; }
+    for l in 0usize..s.links {
+        let i = s.left[l];
+        let j = s.right[l];
+        if i >= j || j >= n || s.channel[l] >= s.count || s.hops[l] == 0 ||
+           s.hops[l] > 4 || s.group[i] != s.group[j] { return None; }
+        let k = s.channel[l];
+        if s.div[k] == 0 {
+            if goals[j]-goals[i] != (s.hops[l] as u64)*s.step[k] { return None; }
+        } else if scaled(goals[i],s.step[k],s.div[k],s.hops[l],limit) != goals[j] { return None; }
+    }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for i in 0usize..start.len() { m.bank[i] = start[i]; cover(&mut m,&goals,start[i]); }
+    guided(&mut m,&goals,limit,probe,&hits,&goals,s.cap,false)?;
+    let mut t = residue::index(&m.bank,m.pinned);
+    residue::extend(&mut t,limit,probe < 2);
+    let end = m.size;
+    let mut snapshot = m.bank;
+    let mut b = Branches { parent: [128usize;128], edge: [128usize;128],
+        last: [128usize;128], slots: [0usize;4], divisors: [48usize;4] };
+    for k in 0usize..s.count {
+        let step = obtain(&mut m,&goals,&t,s.step[k],limit)?;
+        b.slots[k] = step;
+        m.pinned = m.pinned | bit(b.slots[k]);
+        if s.div[k] > 1 {
+            let denominator = obtain(&mut m,&goals,&t,s.div[k],limit)?;
+            b.divisors[k] = denominator;
+            m.pinned = m.pinned | bit(denominator);
+        }
+    }
+    let mut roots = [128usize;128];
+    let mut cost = [66usize;128];
+    let mut path = [0u8;65];
+    for i in 0usize..n {
+        let g = s.group[i];
+        let mut bytes = 66usize;
+        if locate(&m,goals[i]) < 48 { bytes = 0; }
+        else {
+            match residue::plan(&t,goals[i],limit,&mut path) {
+                None => {},
+                Some(len) => { bytes = len; }
+            }
+        }
+        if bytes < cost[g] { cost[g] = bytes; roots[g] = i; }
+    }
+    let mut queue = [0usize;128];
+    let mut tail = 0usize;
+    let mut seen = [false;128];
+    for g in 0usize..n {
+        if roots[g] < n { queue[tail] = roots[g]; tail += 1; seen[roots[g]] = true; }
+    }
+    let trees = tail;
+    if trees+s.links != n { return None; }
+    let mut head = 0usize;
+    while head < tail {
+        let i = queue[head]; head += 1;
+        for l in 0usize..s.links {
+            if s.left[l] != i && s.right[l] != i { continue; }
+            let j = if s.left[l] == i { s.right[l] } else { s.left[l] };
+            if seen[j] { continue; }
+            seen[j] = true;
+            b.parent[j] = i; b.edge[j] = l;
+            queue[tail] = j; tail += 1;
+        }
+    }
+    if tail != n { return None; }
+    let mut weight = [1usize;128];
+    for k in 0usize..n-trees {
+        let j = queue[n-1-k];
+        let i = b.parent[j];
+        weight[i] += weight[j];
+        if b.last[i] == 128 || weight[b.last[i]] < weight[j] { b.last[i] = j; }
+    }
+    for k in 0usize..trees {
+        let root = queue[k];
+        let r = obtain(&mut m,&goals,&t,goals[root],limit)?;
+        visit(&mut m,&goals,&s,&b,root,r)?;
+    }
+    for i in 0usize..n { if m.first[i] == 0 { return None; } }
+    tighten(&mut m,&start,&goals,end,&mut snapshot);
+    Some(prune(&m,&goals,&mut out))
+}
+
+pub struct Groups {
+    pub f: [u64;40], pub c: [u64;40], pub n: usize,
+    pub label: [usize;128], pub last: [usize;40], pub peak: usize,
+    pub features: [u64;128], pub count: usize,
+}
+
+pub fn woven(start: &[u64], goals: &[u64], limit: u64, probe: usize, g: &Groups,
+             hits: &coverage::Hits, out: &mut [u8]) -> Option<usize> {
+    grouped(&start,&goals,limit,probe,&g,&hits,false,&mut out)
+}
+
+// A target may sit on either side of an intermediate. The upper product
+// is legal only when it too respects the row's limit.
+pub fn quotient(x: u64, f: u64, limit: u64) -> u64 {
+    if f < 1000000 || x < f || x > limit { return 0; }
+    let r = x%f;
+    if r <= 255 { return x/f; }
+    if f-r <= 255 && f-r <= limit-x { return x/f+1; }
+    0
+}
+
+pub fn grouped(start: &[u64], goals: &[u64], limit: u64, probe: usize, g: &Groups,
+             hits: &coverage::Hits, variable: bool, out: &mut [u8]) -> Option<usize> {
+    if probe >= 8 || out.len() < 16384 || g.n == 0 || g.n > 40 || g.peak > 29 ||
+       !replay::valid(&start,&goals,limit) || goals.len() > 128 || goals[0] <= 4096 ||
+       replay::missing(&start,&goals) != goals.len() { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..start.len() { m.bank[j] = start[j]; }
+    let cap = if variable && g.peak > 1 { 46-g.peak }
+              else if g.peak > 2 { 47-g.peak } else { 45usize };
+    guided(&mut m,&goals,limit,probe,&hits,&g.features[0..g.count],cap,variable)?;
+    let mut t = residue::index(&m.bank,m.pinned);
+    residue::extend(&mut t,limit,probe < 2);
+    let end = m.size;
+    let fixed = m.pinned;
+    let mut snapshot = m.bank;
+    let mut slots = [0usize;40];
+    for i in 0usize..g.n {
+        let f = g.f[i];
+        let c = g.c[i];
+        let a = obtain(&mut m,&goals,&t,f,limit)?;
+        slots[i] = a;
+        m.pinned = m.pinned | bit(a);
+        let mut b = 0usize;
+        if c != 0 {
+            b = obtain(&mut m,&goals,&t,c,limit)?;
+            m.pinned = m.pinned | bit(b);
+        }
+        for j in 0usize..goals.len() {
+            if g.label[j] != i+1 || m.first[j] != 0 { continue; }
+            let x = goals[j];
+            if variable {
+                let y = quotient(x,f,limit);
+                if y == 0 { return None; }
+                let q = obtain(&mut m,&goals,&t,y,limit)?;
+                let product = y*f;
+                let d = emit(&mut m,&goals,42,a,q,product)?;
+                if product != x {
+                    let hold = m.pinned;
+                    m.pinned = hold | bit(d);
+                    let plus = product < x;
+                    let delta = if plus { x-product } else { product-x };
+                    let r = obtain(&mut m,&goals,&t,delta,limit)?;
+                    m.pinned = hold;
+                    emit(&mut m,&goals,if plus { 43u8 } else { 45u8 },d,r,x)?;
+                }
+                continue;
+            }
+            if f == 0 || x < f || x%f != c { return None; }
+            let q = obtain(&mut m,&goals,&t,x/f,limit)?;
+            let d = emit(&mut m,&goals,42,a,q,x-c)?;
+            if c != 0 { emit(&mut m,&goals,43,d,b,x)?; }
+        }
+        m.pinned = fixed;
+        for j in 0usize..i+1 {
+            if g.last[j] > i { m.pinned = m.pinned | bit(slots[j]); }
+        }
+    }
+    // Use the original prefix-sharing construction on the residual
+    // subset, then remap its first producers to the full sorted row.
+    let mut sub = [0u64;128];
+    let mut at = [0usize;128];
+    let mut n = 0usize;
+    for j in 0usize..goals.len() {
+        if m.first[j] == 0 { sub[n] = goals[j]; at[n] = j; n += 1; }
+    }
+    if n != 0 {
+        let mut paths = [0u8;16640];
+        let mut sizes = [0usize;256];
+        routes(&t,&sub[0..n],limit,&mut paths,&mut sizes)?;
+        let mut plan = tree::limited(&t,&sub[0..n],limit,&paths,&sizes,4);
+        let grafts = tree::attach(&mut t,&sub[0..n],&mut plan);
+        let mut saved = m.first;
+        m.first = [0u64;4144];
+        stitched(&mut m,&sub[0..n],&mut plan,&grafts)?;
+        for j in 0usize..n { saved[at[j]] = m.first[j]; }
+        m.first = saved;
+    }
+    tighten(&mut m,&start,&goals,end,&mut snapshot);
+    Some(prune(&m,&goals,&mut out))
+}
+
+// The two constructions share all expensive direct and adjacent
+// searches. The first is the original run solution for this dictionary.
+pub fn linked(start: &[u64], goals: &[u64], limit: u64, probe: usize, cutoff: usize,
+              prior: &mut [u8], out: &mut [u8]) -> Option<[usize;2]> {
+    if probe >= 8 || out.len() < 16384 || prior.len() < 16384 ||
+       !replay::valid(&start,&goals,limit) || goals.len() > 128 || goals[0] <= 4096 ||
+       replay::missing(&start,&goals) != goals.len() { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..start.len() { m.bank[j] = start[j]; }
+    spread(&mut m,&goals,probe,45,probe%2 == 0)?;
+    finish_links(&mut m,&start,&goals,limit,probe,cutoff,&mut prior,&mut out)
+}
+
+// Interleave target selection with construction. A synthesized intermediate
+// is worth more if it joins several outstanding targets to the live bank.
+pub fn frontier_run(start: &[u64], goals: &[u64], limit: u64, probe: usize,
+                    out: &mut [u8]) -> Option<usize> {
+    if probe >= 8 || goals.len() > 128 || out.len() < 16384 || limit < 2 ||
+       !replay::valid(&start,&goals,limit) { return None; }
+    let radices = [3u64,9,5,12,14,7,18,4];
+    let base = if radices[probe] > limit { limit } else { radices[probe] };
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for i in 0usize..start.len() {
+        m.bank[i] = start[i];
+        cover(&mut m,&goals,start[i]);
+    }
+    digits(&mut m,&goals,base)?;
+    let fixed = m.pinned;
+    for step in 0usize..goals.len() {
+        let mut next = goals.len();
+        for j in 0usize..goals.len() {
+            let i = if probe%2 == 0 { j } else { goals.len()-1-j };
+            if m.first[i] == 0 { next = i; break; }
+        }
+        if next == goals.len() { break; }
+        let rule = frontier::choose(&m.bank,&goals,&m.first,limit,probe%2 == 1);
+        if rule[0] == 0 {
+            build(&mut m,&goals,goals[next],base,limit,3)?;
+            continue;
+        }
+        let c = rule[5] as usize;
+        if rule[4] != 0 { m.pinned = fixed | bit(c); }
+        let d = emit(&mut m,&goals,rule[0] as u8,rule[1] as usize,rule[2] as usize,rule[3])?;
+        m.pinned = fixed;
+        if rule[4] == 1 { emit(&mut m,&goals,45,c,d,rule[6])?; }
+        else if rule[4] == 2 { emit(&mut m,&goals,47,c,d,rule[6])?; }
+        else if rule[4] != 0 { emit(&mut m,&goals,rule[4] as u8,d,c,rule[6])?; }
+    }
+    Some(prune(&m,&goals,&mut out))
+}
+
+// More than three independent factor families may be present. Reserve
+// only their nonzero operands, leaving the usual three scratch slots.
+pub fn routed(start: &[u64], goals: &[u64], limit: u64, probe: usize, hints: &[u64],
+              hits: &coverage::Hits, features: &[u64], out: &mut [u8]) -> Option<usize> {
+    if probe >= 8 || out.len() < 16384 || limit < 4096 || goals.len() > 128 ||
+       hints.len() > 36 || hints.len()%2 != 0 || features.len() > 128 ||
+       !replay::valid(&start,&goals,limit) || !replay::valid(&start,&features,limit) { return None; }
+    let mut cap = 45usize;
+    for i in 0usize..hints.len() {
+        if hints[i] > limit { return None; }
+        if hints[i] != 0 { cap -= 1; }
+    }
+    if cap < 21 { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..start.len() {
+        m.bank[j] = start[j];
+        cover(&mut m,&goals,start[j]);
+    }
+    guided(&mut m,&goals,limit,probe,&hits,&features,cap,hints.len() != 0)?;
+    finish_indexed(&mut m,&start,&goals,limit,probe,&hints,true,false,hints.len() == 0,&mut out)
+}
+
+pub fn banked(start: &[u64], goals: &[u64], limit: u64, probe: usize, cutoff: usize,
+              hits: &coverage::Hits, features: &[u64], hints: &[u64],
+              prior: &mut [u8], out: &mut [u8]) -> Option<[usize;2]> {
+    if probe >= 8 || out.len() < 16384 || prior.len() < 16384 ||
+       !replay::valid(&start,&goals,limit) || goals.len() > 128 || goals[0] <= 4096 ||
+       replay::missing(&start,&goals) != goals.len() || hints.len() > 6 || hints.len()%2 != 0 ||
+       features.len() > 128 || !replay::valid(&start,&features,limit) { return None; }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..start.len() { m.bank[j] = start[j]; }
+    if hints.len() > 0 {
+        let mut cap = 45usize;
+        for j in 0usize..hints.len() {
+            if hints[j] > limit { return None; }
+            if hints[j] != 0 { cap -= 1; }
+        }
+        guided(&mut m,&goals,limit,probe,&hits,&features,cap,true)?;
+        let first = finish_indexed(&mut m,&start,&goals,limit,probe,&hints,true,false,false,&mut prior)?;
+        return Some([first,0]);
+    }
+    guided(&mut m,&goals,limit,probe,&hits,&features,45,false)?;
+    finish_links(&mut m,&start,&goals,limit,probe,cutoff,&mut prior,&mut out)
+}
+
+fn finish_links(m: &mut Machine, start: &[u64], goals: &[u64], limit: u64,
+                probe: usize, cutoff: usize, prior: &mut [u8], out: &mut [u8])
+                -> Option<[usize;2]> {
+    let mut t = residue::index(&m.bank,m.pinned);
+    residue::extend(&mut t,limit,probe < 2);
+    let end = m.size;
+    let mut paths = [0u8;16640];
+    let mut size = [0usize;256];
+    routes(&t,&goals,limit,&mut paths,&mut size)?;
+    let mut snapshot = m.bank;
+    let mut saved = Machine { bank: m.bank, cursor: m.cursor, pinned: m.pinned,
+        first: m.first, code: m.code, size: m.size };
+    runs(&mut saved,&goals,&paths,&size)?;
+    tighten(&mut saved,&start,&goals,end,&mut snapshot);
+    let baseline = prune(&saved,&goals,&mut prior);
+    if baseline/4 > cutoff { return Some([baseline,0]); }
+    let mut plan = tree::build(&t,&goals,limit,&paths,&size);
+    let mut before = m.bank;
+    match branches(&mut m,&goals,&mut plan) {
+        None => { return Some([baseline,0]); },
+        Some(_) => {}
+    }
+    tighten(&mut m,&start,&goals,end,&mut before);
+    let mixed = prune(&m,&goals,&mut out);
+    Some([baseline,mixed])
+}
+
+pub fn recode(start: &[u64], goals: &[u64], limit: u64, probe: usize, hints: &[u64],
+              extra: bool, grid: bool, out: &mut [u8]) -> Option<usize> {
+    if probe >= 8 || out.len() < 16384 || limit < 4096 ||
+            !replay::valid(&start,&goals,limit) || hints.len() > 20 ||
+            (!extra && hints.len() != 2) { return None; }
+    let route = extra && goals.len() <= 128 && hints.len() == 0 && goals[0] > 4096 &&
+                replay::missing(&start,&goals) == goals.len();
+    let mut cap = if route { 45usize } else if extra { 46usize } else { 44usize };
+    for j in 0usize..hints.len() {
+        if hints[j] > limit { return None; }
+        if extra && hints[j] != 0 { cap -= 1; }
+    }
+    let mut m = Machine { bank: [0u64;48], cursor: start.len()%48, pinned: 0,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..start.len() {
+        m.bank[j] = start[j];
+        cover(&mut m,&goals,start[j]);
+    }
+    spread(&mut m,&goals,probe,cap,extra && probe%2 == 0)?;
+    finish_indexed(&mut m,&start,&goals,limit,probe,&hints,extra,grid,route,&mut out)
+}
+
+fn finish_indexed(m: &mut Machine, start: &[u64], goals: &[u64], limit: u64, probe: usize,
+                  hints: &[u64], extra: bool, grid: bool, route: bool,
+                  out: &mut [u8]) -> Option<usize> {
+    let mut t = residue::index(&m.bank,m.pinned);
+    if extra { residue::extend(&mut t,limit,probe < 2); }
+    let end = m.size;
+    let mut snapshot = m.bank;
+    if route {
+        let mut paths = [0u8;16640];
+        let mut size = [0usize;256];
+        routes(&t,&goals,limit,&mut paths,&mut size)?;
+        runs(&mut m,&goals,&paths,&size)?;
+        tighten(&mut m,&start,&goals,end,&mut snapshot);
+        return Some(prune(&m,&goals,&mut out));
+    }
+    let mut previous = 0u64;
+    let mut path = [0u8;65];
+    let mut other = [0u8;65];
+    let h = hints.len();
+    for k in 0usize..goals.len()+h {
+        let mut goal = 0u64;
+        if k < h {
+            goal = hints[k];
+            if goal == 0 { continue; }
+        } else {
+            let i = if probe%2 == 0 { k-h } else { goals.len()-1-(k-h) };
+            if m.first[i] != 0 { continue; }
+            goal = goals[i];
+        }
+        if extra && h != 0 {
+            match direct(&mut m,&goals,goal) {
+                Some(slot) => {
+                    if k < h { m.pinned = m.pinned | bit(slot); }
+                    else { previous = goal; }
+                    continue;
+                },
+                None => {}
+            }
+        }
+        let fixed = m.pinned;
+        let mut n = residue::plan(&t,goal,limit,&mut path)?;
+        if k >= h && !grid {
+            for j in 0usize..h/2 {
+                n = affine(&m,&t,goal,limit,hints[2*j],&mut path,n);
+            }
+        }
+        if previous > 0 {
+            let gap = if previous > goal { previous-goal } else { goal-previous };
+            let last = locate(&m,previous);
+            if last < 48 && gap <= goal/8 {
+                match residue::plan(&t,gap,limit,&mut other) {
+                    Some(size) => {
+                        if size+2 < n {
+                            for j in 0usize..size { path[j] = other[j]; }
+                            path[size] = if previous > goal { 0u8 } else { 43u8 };
+                            path[size+1] = last as u8;
+                            m.pinned = fixed | bit(last);
+                            n = size+2;
+                        }
+                    },
+                    None => {}
+                }
+            }
+        }
+        let top = execute_path(&mut m,&goals,&path[0..n])?;
+        assert m.bank[top] == goal;
+        m.pinned = fixed;
+        if k < h { m.pinned = fixed | bit(top); }
+        else { previous = goal; }
+    }
+    tighten(&mut m,&start,&goals,end,&mut snapshot);
+    Some(prune(&m,&goals,&mut out))
+}
+
+#[test]
+fn refuse_invalid_settings() {
+    let one = [1u64];
+    let mut out = [0u8;16384];
+    assert run(&one,&one,1,2,0,false,&mut out) == Some(0usize);
+    assert run(&one,&one,1,0,0,false,&mut out) == None;
+    assert run(&one,&one,1,33,0,false,&mut out) == None;
+    assert run(&one,&one,1,2,3,false,&mut out) == None;
+    assert run(&one,&one,1,2,0,false,&mut out[0..16]) == None;
+}
+
+#[test]
+fn squares_and_overshoot_at_limit() {
+    assert root(1) == 1 && root(3) == 1 && root(4) == 2 && root(5) == 2;
+    assert root(999999999999999999) == 999999999;
+    assert root(1000000000000000000) == 1000000000;
+    let start = [2u64,3,7];
+    let goals = [999999999999999999u64];
+    let mut out = [0u8;16384];
+    assert shared(&start,&goals,goals[0],16,false,goals[0]+1,&mut out) == None;
+    // Squaring one billion then subtracting one is legal only in the
+    // larger domain. Both runs must respect the original puzzle.
+    for i in 0usize..2 {
+        let limit = goals[0]+(i as u64);
+        match shared(&start,&goals,limit,16,false,0,&mut out) {
+            Some(n) => {
+                assert replay::score(&start,&goals,limit,&out[0..n]) == Some(n/4);
+            },
+            None => { assert false; }
+        }
+    }
+}
+
+#[test]
+fn dictionary_costs_and_full_starting_banks() {
+    let mut start = [0u64;48];
+    let mut goals = [0u64;8];
+    let mut code = [0u8;16384];
+    let bases = [17u64,21,25,29];
+    let mut rng = [811909u64];
+    for i in 0usize..24 {
+        let range = 1u64 << ((32+i) as u32);
+        for j in 0usize..8 { goals[j] = (j as u64)*range + 1 + history::word(&mut rng)%range; }
+        let bound = goals[7];
+        for j in 0usize..48 { start[j] = 1+history::word(&mut rng)%bound; }
+        match windows(&start,&goals,bound,bases[i%4],i%2 == 0,&mut code) {
+            Some(n) => {
+                assert replay::score(&start,&goals,bound,&code[0..n]) == Some(n/4);
+                assert replay::score(&start,&goals,bound,&code[4..n]) == None;
+            },
+            None => { assert false; }
+        }
+    }
+    let one = [1u64];
+    assert windows(&one,&one,1,17,true,&mut code) == None;
+}
+
+#[test]
+fn joint_uses_one_accumulator_after_pinning_two_helpers_and_a_gap() {
+    let mut input = [0u64;48];
+    let mut code = [0u8;16384];
+    let mut rng = [819799u64];
+    let targets = [999999999998999u64,999999999999999,1000000000000000,
+                   999999999999990001,999999999999990103,1000000000000000000];
+    let limit = targets[5];
+    let hints = [491939u64,7219189,99191001];
+    for i in 0usize..12 {
+        for j in 0usize..48 { input[j] = 1+history::word(&mut rng)%limit; }
+        match window_run(&input,&targets,limit,(18+i) as u64,i%2 == 0,true,&hints,&mut code) {
+            Some(n) => { assert replay::score(&input,&targets,limit,&code[0..n]) == Some(n/4); },
+            None => { assert false; }
+        }
+    }
+    let bad = [0u64,0,limit+1];
+    assert window_run(&input,&targets,limit,18,true,true,&bad,&mut code) == None;
+    assert window_run(&input,&targets,limit,18,true,true,&hints[0..2],&mut code) == None;
+    assert window_run(&input,&targets,limit,18,true,true,&hints,&mut code[0..8]) == None;
+}
+
+#[test]
+fn nested_lenders_and_last_child_release() {
+    let starts = [2u64,3,5,7];
+    let goals = [30u64,47,126,133];
+    let mut plan = tree::Plan { parent: [128usize;128], op: [0u8;128], paths: [0u8;8320],
+        sizes: [0usize;128], order: [0usize;128], children: [0usize;128] };
+    let mut g = tree::Grafts { donor: [128usize;128], length: [0usize;128], fan: [0usize;128] };
+    // Keep 6 while producing 126. Keep 42 while producing 47.
+    // The last target uses the completed 126 and the dictionary's 7.
+    let head = [0u8,42,1,42,2];
+    let middle = [48u8,42,3,42,1];
+    for k in 0usize..5 { plan.paths[k] = head[k]; plan.paths[130+k] = middle[k]; }
+    plan.sizes[0] = 5; plan.sizes[2] = 5;
+    plan.paths[66] = 43; plan.paths[67] = 2; plan.sizes[1] = 3;
+    plan.paths[195] = 3; plan.sizes[3] = 1; plan.op[3] = 43;
+    g.donor[2] = 0; g.length[2] = 3; g.fan[0] = 1;
+    g.donor[1] = 2; g.length[1] = 3; g.fan[2] = 1;
+    plan.parent[3] = 2; plan.children[2] = 1;
+    let mut last = [128usize;128];
+    assert tree::fits(4,&plan,&g,&mut last) && last[2] == 3;
+    let pinned = (1u64 << 45)-1;
+    let mut m = Machine { bank: [0u64;48], cursor: 45, pinned: pinned,
+        first: [0u64;4144], code: [0u8;16384], size: 0 };
+    for j in 0usize..4 { m.bank[j] = starts[j]; }
+    assert descend(&mut m,&goals,&plan,&g,&last,0,48,4) == Some(());
+    assert m.size == 6 && m.pinned == pinned;
+    assert replay::score(&starts,&goals,133,&m.code[0..24]) == Some(6usize);
+    assert replay::score(&starts,&goals,133,&m.code[0..20]) == None;
+    // Four nested accumulators, a circular loan and a target cycle.
+    plan.parent[3] = 128; g.donor[3] = 1;
+    assert !tree::fits(4,&plan,&g,&mut last);
+    g.donor[3] = 128; g.donor[0] = 1;
+    assert !tree::fits(4,&plan,&g,&mut last);
+    g.donor[0] = 128; plan.parent[3] = 0; plan.parent[0] = 3;
+    assert !tree::fits(4,&plan,&g,&mut last);
+}

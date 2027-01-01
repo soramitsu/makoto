@@ -1,0 +1,143 @@
+use ml_model_family::{Family, Point, deviance, point, surplus, valid};
+use ml_model_likelihood::log_likelihood;
+use ml_model_limit::maximize;
+use ml_real::NAN;
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{copied, filled};
+
+/// The deviance when every linear predictor is that of its offset plus `u`, NaN when a mean is
+/// not allowed.
+fn deviance_of(t: &Task, u: f64) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..t.y.len() {
+        if i < t.weights.len() && i < t.offset.len() {
+            let v = u + t.offset[i];
+            let at = point(t.family, t.link, v);
+            if !valid(t.family, t.link, v, at) {
+                return NAN;
+            }
+            accumulate_product(&mut s, t.weights[i], deviance(t.family, t.y[i], at));
+        }
+    }
+    total(s)
+}
+
+/// The deviance of the best constant mean, which is the mean of the responses.
+fn deviance_of_mean(t: &Task) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut g = Pair { hi: 0.0, lo: 0.0 };
+    let mut n = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..t.y.len() {
+        if i < t.weights.len() {
+            accumulate_product(&mut s, t.weights[i], t.y[i]);
+            accumulate_product(&mut g, t.weights[i], 1.0 - t.y[i]);
+            accumulate(&mut n, t.weights[i]);
+        }
+    }
+    let at = Point { mean: total(s) / total(n), rest: total(g) / total(n), slope: 0.0 };
+    let mut d = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..t.y.len() {
+        if i < t.weights.len() && surplus(t.y[i], at) != 0.0 {
+            accumulate_product(&mut d, t.weights[i], deviance(t.family, t.y[i], at));
+        }
+    }
+    total(d)
+}
+
+fn all_zero(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if x[i] != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn null_deviance(f: &Frame, t: &Task, centred: bool) -> Result<f64, Error>
+    uses alloc
+{
+    if !centred {
+        return Ok(deviance_of(&t, 0.0));
+    }
+    if all_zero(&t.offset) {
+        return Ok(deviance_of_mean(&t));
+    }
+    let g = Frame {
+        a: ml_matrix::constant(f.a.rows, 1, 1.0)?,
+        b: copied(&f.b)?,
+        weights: copied(&f.weights)?,
+        roots: copied(&f.roots)?,
+        rows: copied(&f.rows)?,
+        exponents: filled(1, 0i32)?,
+        response_exponent: f.response_exponent,
+        weight_exponent: f.weight_exponent,
+    };
+    if !ml_model_frame::is_framed(&g) {
+        return Err(Error::Shape);
+    }
+    let l = maximize(&g, &t)?;
+    Ok(l.deviance)
+}
+
+fn dispersion_of(family: Family, kind: Dispersion, pearson: f64, df: f64) -> f64 {
+    let estimate = if df > 0.0 { pearson / df } else { NAN };
+    match kind {
+        Dispersion::Known(v) => v,
+        Dispersion::Pearson => estimate,
+        Dispersion::Usual => match family {
+            Family::Binomial => 1.0,
+            Family::Poisson => 1.0,
+            _ => estimate,
+        },
+    }
+}
+
+fn is_estimated(family: Family, kind: Dispersion) -> bool {
+    match kind {
+        Dispersion::Known(_) => false,
+        Dispersion::Pearson => true,
+        Dispersion::Usual => match family {
+            Family::Binomial => false,
+            Family::Poisson => false,
+            _ => true,
+        },
+    }
+}
+
+pub fn statistics(f: &Frame, t: &Task, l: &Limit, dispersion: Dispersion, pearson: f64) -> Result<
+    Statistics,
+    Error,
+> {
+    let (n, k) = (t.y.len(), l.whole_kept.len());
+    let df = if n >= k { (n - k) as% f64 } else { 0.0 };
+    let phi = dispersion_of(t.family, dispersion, pearson, df);
+    let scaled = match t.family {
+        Family::Gaussian => true,
+        Family::Gamma => true,
+        _ => false,
+    };
+    let known = if t.weights.len() == n {
+        log_likelihood(t.family, &t.y, &t.weights, l.deviance)
+    } else {
+        NAN
+    };
+    let ell = if scaled || phi == 1.0 { known } else { NAN };
+    let q = k as% f64 + if scaled { 1.0 } else { 0.0 };
+    Ok(
+        Statistics {
+            observations: n,
+            rank: k,
+            residual_df: df,
+            centred: l.centred,
+            deviance: l.deviance,
+            null_deviance: null_deviance(&f, &t, l.centred)?,
+            null_df: n as% f64 - if l.centred { 1.0 } else { 0.0 },
+            pearson: pearson,
+            dispersion: phi,
+            estimated: is_estimated(t.family, dispersion),
+            log_likelihood: ell,
+            aic: 2.0 * q - 2.0 * ell,
+            bic: ml_log::ln(n as% f64) * q - 2.0 * ell,
+        },
+    )
+}

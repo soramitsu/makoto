@@ -1,0 +1,496 @@
+// `kamotsu explain OBLIGATION` and `kamotsu proof-coverage`.
+//
+// The first shows an obligation in source terms with what the lock records
+// about it, and replays nothing. The second searches for a proof of every
+// obligation without the store of witnesses and changes no lock. It counts
+// the proofs by their translation and the work by generic item.
+//
+// Interface
+//   explain(r, root, f, id, carried)    the exit status
+//   coverage(r, root, f, carried)       the exit status
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use dr_load::Package;
+use src_object::Object;
+
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn loaded(r: &mut Reporter, root: &[u8], f: &Flags, command: &[u8], carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
+    let o = cmd_approval::operation(&command,cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused)
+}
+
+fn profile(p: &Package) -> Vec<u8> uses alloc {
+    let mut which = rel_profile::LINEAR;
+    if p.i.profile == cmd_inputs::LEAN { which = rel_profile::LEAN; }
+    rel_profile::name(&p.k,p.table,which,p.i.closed)
+}
+
+// A file that the proof program left. Empty without one.
+fn left(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = src_object::below(&dir,&name);
+    let bytes = match std::file_snapshot::read(&path,1073741824) { Ok(data) => data, Err(_) => { return vec_new(); }, };
+    bytes
+}
+
+// ---- One obligation --------------------------------------------------------
+
+fn listed(g: &Doc, goals: usize, id: &[u8]) -> usize {
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE {
+        if cert_value::text_is(&g,find(&g,n,b"id"),&id) { return n; }
+        n = next(&g,n);
+    }
+    NONE
+}
+
+// What the lock of the loaded package says about the goal.
+fn recorded(p: &Package, id: &[u8], goal: &[u8]) -> Vec<u8> uses alloc {
+    let none = b"not in the lock; run `kamotsu prove`";
+    let path = src_object::below(&p.i.root,b"Kamotsu.lock");
+    let i = match src_object::find(&p.t.g.files,&path) { Some(found) => found, None => { return copy(&none); }, };
+    let bytes = src_object::contents(&p.t.g.files,i);
+    let mut d = cert_value::new();
+    let mut unused = diag::diagnostics();
+    let lock = cert_lock::read(&bytes,0,&mut unused,&mut d);
+    if lock == NONE { return copy(&none); }
+    let row = cert_lock::entry(&d,lock,&id);
+    if row == NONE { return copy(&none); }
+    if !cert_value::text_is(&d,find(&d,row,b"goal"),&goal) { return copy(b"the lock entry was written for a different goal: stale; run `kamotsu prove`"); }
+    let way = find(&d,row,b"proof");
+    if way == NONE || cert_value::kind(&d,way) != cert_value::STRING { return copy(b"the lock records no accepted proof for this goal: open"); }
+    let name = text(&d,way);
+    fill(b"the lock records a proof by {} for this goal (explain replays nothing; `kamotsu prove` re-checks)",&name,b"",b"")
+}
+
+fn shown(r: &mut Reporter, p: &Package, dir: &[u8], id: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io {
+    let s = dr_stage::stages(&carried);
+    let mode = fill(b"--explain={}",&id,b"",b"");
+    let lean = dr_prove::is_lean(&p,cmd_inputs::ANY);
+    let code = dr_prove::answer(&mut r,&p,&s,&dir,b"",&mode,b"goals",false,lean);
+    if code != 0 { return code; }
+    let mut g = cert_value::new();
+    let goals = dr_prove::read(&mut r,&dir,b"goals/goals.json",&mut g);
+    if goals == NONE { return dr_stage::INFRASTRUCTURE; }
+    let row = listed(&g,goals,&id);
+    let mut words = left(&dir,b"goals/explained");
+    if row == NONE || words.len() == 0 {
+        let mut list = diag::diagnostics();
+        let line = fill(b"`{}` is not an obligation of this package",&id,b"",b"");
+        diag::error(&mut list,b"K0602",diag::generated(),&line);
+        diag::note(&mut list,b"`kamotsu prove` lists every obligation");
+        cmd_report::diagnostics(&mut r,&list,&p.e.src);
+        return FAILURE;
+    }
+    let goal = text(&g,find(&g,row,b"goal"));
+    let status = recorded(&p,&id,&goal);
+    let mut origin = left(&dir,b"goals/provenance");
+    if !lean {
+        let name = profile(&p);
+        let search = rel_profile::portfolio(&name);
+        let way = fill(b"native proof search (portfolio/{})",&search,b"",b"");
+        cert_text::reset(&mut origin,&way);
+    }
+    let end = fill(b"  status: {}\n  provenance: {}\n",&status,&origin,b"");
+    put(&mut words,&end);
+    cmd_report::text(&r,&words);
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"goal",&goal);
+    cert_value::put_text(&mut d,t,b"id",&id);
+    cert_value::put_text(&mut d,t,b"provenance",&origin);
+    cert_value::put_text(&mut d,t,b"status",&status);
+    cmd_report::record(&r,b"explain",&mut d,t);
+    0
+}
+
+pub fn explain(r: &mut Reporter, root: &[u8], f: &Flags, id: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let p = match loaded(&mut r,&root,&f,b"explain",&carried) { Some(made) => made, None => { return FAILURE; }, };
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() == 0 { return FAILURE; }
+    let code = shown(&mut r,&p,&dir,&id,&carried);
+    dr_stage::remove(&dir);
+    code
+}
+
+// ---- Generic items ---------------------------------------------------------
+
+// The work on the instances of the generic items, in the order of their
+// names. A row of `rows` has the place (three cells), the instances, the
+// searches, the replays, the proved goals and the microseconds.
+struct Items { names: List, rows: Vec<usize> }
+
+const ROW: usize = 8;
+// A space and the sign of a microsecond in UTF-8.
+const MICROSECONDS: [u8; 4] = [32u8,194,181,115];
+
+// The name of a generic item without the arguments of its instance. The
+// module or a receiver can have other separators, and an argument can itself
+// be generic. Zero for another item.
+pub fn template(item: &[u8]) -> usize {
+    if item.len() == 0 || item[item.len()-1] != 62 { return 0; }
+    let mut depth = 0usize;
+    let mut i = item.len()-1;
+    while i > 0 decreases i {
+        i -= 1;
+        if item[i] == 62 { depth += 1; }
+        if item[i] == 60 { if depth == 0 { return i; } depth -= 1; }
+    }
+    0
+}
+
+fn row_of(t: &Items, name: &[u8]) -> usize uses alloc {
+    for i in 0usize..cert_text::entries(&t.names) { let own = cert_text::entry(&t.names,i); if is(&own,&name) { return i; } }
+    NONE
+}
+
+fn instance(t: &mut Items, p: &Package, label: u64, span: u64) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    fr_state::put_core(&mut name,&p.e.img,fr_core::at(&p.e,label,core_ids::QNAME_NAME) as usize);
+    let end = template(&name);
+    if end == 0 { return; }
+    let mut whole: Vec<u8> = vec_new();
+    fr_state::put_core(&mut whole,&p.e.img,fr_core::at(&p.e,label,core_ids::QNAME_MODULE) as usize);
+    put(&mut whole,b"::");
+    put(&mut whole,&name[0..end]);
+    let mut i = row_of(&t,&whole);
+    if i == NONE {
+        i = cert_text::entries(&t.names);
+        cert_text::push(&mut t.names,&whole);
+        let place = fr_core::place_of(&p.e,span);
+        cert_text::cell(&mut t.rows,place.file);
+        cert_text::cell(&mut t.rows,place.lo);
+        cert_text::cell(&mut t.rows,place.hi);
+        for k in 3usize..ROW { cert_text::cell(&mut t.rows,0); }
+    }
+    t.rows[ROW*i+3] += 1;
+}
+
+fn instances(p: &Package) -> Items uses alloc {
+    let names = cert_text::list();
+    let mut t = Items { names: names, rows: vec_new() };
+    let program = p.e.img.root;
+    let fns = fr_core::at(&p.e,program,core_ids::PROGRAM_FNS);
+    for i in 0usize..fr_core::size(&p.e,fns) {
+        let n = fr_core::item(&p.e,fns,i);
+        if fr_core::at(&p.e,n,core_ids::FUNC_INTRINSIC) != 0 { continue; }
+        instance(&mut t,&p,fr_core::at(&p.e,n,core_ids::FUNC_NAME),fr_core::at(&p.e,n,core_ids::FUNC_SPAN));
+    }
+    let specs = fr_core::at(&p.e,program,core_ids::PROGRAM_SPEC_FNS);
+    for i in 0usize..fr_core::size(&p.e,specs) {
+        let n = fr_core::item(&p.e,specs,i);
+        instance(&mut t,&p,fr_core::at(&p.e,n,core_ids::SPECFN_NAME),fr_core::at(&p.e,n,core_ids::SPECFN_SPAN));
+    }
+    let lemmas = fr_core::at(&p.e,program,core_ids::PROGRAM_LEMMAS);
+    for i in 0usize..fr_core::size(&p.e,lemmas) {
+        let n = fr_core::item(&p.e,lemmas,i);
+        instance(&mut t,&p,fr_core::at(&p.e,n,core_ids::LEMMA_NAME),fr_core::at(&p.e,n,core_ids::LEMMA_SPAN));
+    }
+    t
+}
+
+fn worked(t: &mut Items, id: &[u8], proved: bool, replays: usize, micros: usize) uses alloc {
+    let end = template(&id[0..cert_names::id_item(&id)]);
+    if end == 0 { return; }
+    let i = row_of(&t,&id[0..end]);
+    if i == NONE { return; }
+    t.rows[ROW*i+4] += 1;
+    t.rows[ROW*i+5] += replays;
+    if proved { t.rows[ROW*i+6] += 1; }
+    t.rows[ROW*i+7] += micros;
+}
+
+fn told(r: &mut Reporter, p: &Package, t: &Items, d: &mut Doc, table: usize) uses alloc,io {
+    let list = cert_value::put_array(&mut d,table,b"generic_items");
+    let ranked = cert_text::sorted(&t.names);
+    for k in 0usize..cert_text::entries(&ranked) {
+        let name = cert_text::entry(&ranked,k);
+        let at = ROW*row_of(&t,&name);
+        let count = t.rows[at+3];
+        let mut size: Vec<u8> = vec_new();
+        cert_text::number(&mut size,count as u64);
+        if count > 32 {
+            let mut one = diag::diagnostics();
+            let words = fill(b"generic item `{}` has {} instances, which may increase proof time",&name,&size,b"");
+            diag::warning(&mut one,b"W0921",diag::span(t.rows[at],t.rows[at+1],t.rows[at+2]),&words);
+            cmd_report::diagnostics(&mut r,&one,&p.e.src);
+        }
+        if !r.json {
+            let mut words = fill(b"{}  instances {}  searches ",&name,&size,b"");
+            cert_text::number(&mut words,t.rows[at+4] as u64);
+            put(&mut words,b"  replays ");
+            cert_text::number(&mut words,t.rows[at+5] as u64);
+            put(&mut words,b"  closed ");
+            cert_text::number(&mut words,t.rows[at+6] as u64);
+            put(&mut words,b"/");
+            cert_text::number(&mut words,t.rows[at+4] as u64);
+            put(&mut words,b"  worker time ");
+            cert_text::number(&mut words,t.rows[at+7] as u64);
+            put(&mut words,&MICROSECONDS);
+            cmd_report::status(&r,b"Kamotsu",&words);
+        }
+        let row = cert_value::table(&mut d);
+        cert_value::put_integer(&mut d,row,b"elapsed_us",t.rows[at+7] as i64);
+        cert_value::put_integer(&mut d,row,b"instance_count",count as i64);
+        cert_value::put_text(&mut d,row,b"item",&name);
+        cert_value::put_integer(&mut d,row,b"open",(t.rows[at+4]-t.rows[at+6]) as i64);
+        cert_value::put_integer(&mut d,row,b"replayed",t.rows[at+6] as i64);
+        cert_value::put_integer(&mut d,row,b"replays",t.rows[at+5] as i64);
+        cert_value::put_integer(&mut d,row,b"searches",t.rows[at+4] as i64);
+        cert_value::push(&mut d,list,row);
+    }
+}
+
+// ---- Every obligation ------------------------------------------------------
+
+// Count a name in a table of numbers.
+fn counted(d: &mut Doc, table: usize, name: &[u8]) uses alloc {
+    let mut n: i64 = 1;
+    let before = find(&d,table,&name);
+    if before != NONE { n += cert_value::value(&d,before); }
+    let made = cert_value::integer(&mut d,n);
+    cert_value::set(&mut d,table,&name,made);
+}
+
+fn put_optional(d: &mut Doc, row: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,row,&name,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,row,&name,none);
+}
+
+// The word between the last two dots of an identity.
+fn class_of(id: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = id.len();
+    while end > 0 && id[end-1] != 46 decreases end { end -= 1; }
+    if end == 0 { return vec_new(); }
+    let mut from = end-1;
+    while from > 0 && id[from-1] != 46 decreases from { from -= 1; }
+    copy(&id[from..end-1])
+}
+
+// What accepted evidence names. `count` is the member test_reduction of the
+// receipt for a closed test, and NONE in other evidence.
+struct Rule { e: Doc, root: usize, count: usize }
+
+fn rule(b: &cert_evidence::Bundle, digest: &[u8]) -> Rule uses alloc {
+    let e = cert_value::new();
+    let mut found = Rule { e: e, root: NONE, count: NONE };
+    let i = match cert_evidence::find(&b,&digest) { Some(at) => at, None => { return found; }, };
+    let object = cert_evidence::object(&b,i);
+    let mut problem: Vec<u8> = vec_new();
+    found.root = cert_json::parse(&object,&mut found.e,&mut problem);
+    if found.root != NONE { found.count = find(&found.e,found.root,b"test_reduction"); }
+    found
+}
+
+fn named(u: &Rule, name: &[u8]) -> Vec<u8> uses alloc {
+    if u.root == NONE { return vec_new(); }
+    text(&u.e,find(&u.e,u.root,&name))
+}
+
+// The size of the run that proves the goal of a closed test.
+fn put_reduction(d: &mut Doc, row: usize, u: &Rule) uses alloc {
+    if u.count == NONE { return; }
+    let steps = cert_value::value(&u.e,find(&u.e,u.count,b"steps"));
+    let visits = cert_value::value(&u.e,find(&u.e,u.count,b"visits"));
+    let own = cert_value::put_table(&mut d,row,b"test_reduction");
+    cert_value::put_integer(&mut d,own,b"steps",steps);
+    cert_value::put_integer(&mut d,own,b"visits",visits);
+}
+
+// `m` is the proof report. It has the digest of the modular goal beside that
+// of the goal of a closed test.
+struct Answer { g: Doc, goals: usize, q: Doc, outcomes: usize, m: Doc, report: usize, b: cert_evidence::Bundle, spent: Vec<u8> }
+
+fn details(a: &Answer, t: &mut Items, d: &mut Doc, table: usize) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    let reasons = cert_value::put_table(&mut d,table,b"open_reasons");
+    let kinds = cert_value::put_table(&mut d,table,b"translation_counts");
+    let mut proved = 0usize;
+    let mut n = first(&a.g,find(&a.g,a.goals,b"obligations"));
+    let mut o = first(&a.q,a.outcomes);
+    let mut m = first(&a.m,find(&a.m,a.report,b"obligations"));
+    let mut line = 0usize;
+    while n != NONE && o != NONE {
+        let id = text(&a.g,find(&a.g,n,b"id"));
+        let goal = text(&a.g,find(&a.g,n,b"goal"));
+        let uses_line = cert_text::line(&a.spent,line);
+        line += 1;
+        let mut shape: Vec<u8> = vec_new();
+        let evidence = text(&a.q,find(&a.q,o,b"evidence"));
+        let used = rule(&a.b,&evidence);
+        let mut way: Vec<u8> = vec_new();
+        let mut why: Vec<u8> = vec_new();
+        if evidence.len() > 0 {
+            proved += 1;
+            let name = named(&used,b"profile");
+            put(&mut shape,&name);
+            let translation = named(&used,b"translation");
+            put(&mut way,&translation);
+            counted(&mut d,kinds,&way);
+        } else {
+            let said = text(&a.q,find(&a.q,o,b"message"));
+            put(&mut why,&said);
+            if why.len() == 0 { put(&mut why,b"no result"); }
+            counted(&mut d,reasons,&why);
+        }
+        let replays = dr_prove::number_at(&uses_line,5);
+        let micros = dr_prove::number_at(&uses_line,6);
+        worked(&mut t,&id,evidence.len() > 0,replays,micros);
+        let row = cert_value::table(&mut d);
+        let class = class_of(&id);
+        cert_value::put_text(&mut d,row,b"class",&class);
+        put_optional(&mut d,row,b"evidence_profile",&shape);
+        cert_value::put_text(&mut d,row,b"goal_digest",&goal);
+        cert_value::put_text(&mut d,row,b"id",&id);
+        if m != NONE && cert_value::text_is(&a.m,find(&a.m,m,b"id"),&id) {
+            let modular = text(&a.m,find(&a.m,m,b"modular_goal_digest"));
+            if modular.len() > 0 { cert_value::put_text(&mut d,row,b"modular_goal_digest",&modular); }
+        }
+        put_optional(&mut d,row,b"open_reason",&why);
+        cert_value::put_flag(&mut d,row,b"replayed",way.len() > 0);
+        put_reduction(&mut d,row,&used);
+        put_optional(&mut d,row,b"translation",&way);
+        cert_value::push(&mut d,list,row);
+        n = next(&a.g,n);
+        o = next(&a.q,o);
+        if m != NONE { m = next(&a.m,m); }
+    }
+    cert_value::member(&mut d,table,b"obligations",list);
+    src_strict::sort_names(&mut d,reasons);
+    src_strict::sort_names(&mut d,kinds);
+    proved
+}
+
+// The definitions that no schema admits, one `NAME: REASON` on each line.
+fn refused(name: &[u8], lines: &[u8], d: &mut Doc, table: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,table,b"unadmitted_definitions");
+    let mut why: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..lines.len() {
+        if lines[i] != 10 { continue; }
+        let mut end = from;
+        while end+1 < i && !(lines[end] == 58 && lines[end+1] == 32) decreases i-end { end += 1; }
+        let row = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,row,b"definition",&lines[from..end]);
+        if end+2 <= i { cert_value::put_text(&mut d,row,b"reason",&lines[end+2..i]); } else { cert_value::put_text(&mut d,row,b"reason",b""); }
+        cert_value::push(&mut d,list,row);
+        if why.len() == 0 && end+2 <= i {
+            let words = fill(b"{} cannot admit the recursive specification definition `{}`: {}",&name,&lines[from..end],&lines[end+2..i]);
+            put(&mut why,&words);
+        }
+        from = i+1;
+    }
+    put_optional(&mut d,table,b"definition_admission_error",&why);
+}
+
+fn replay_base(p: &Package, a: &Answer, name: &[u8], carried: &Object) -> Vec<u8> uses alloc,env {
+    let mut t = cert_value::new();
+    let tool = dr_tool::identity(&p,&carried,&mut t);
+    let mut d = cert_value::new();
+    let mut unused = diag::diagnostics();
+    let made = rel_profile::identity(&t,tool,&name,&mut d,&mut unused);
+    rel_profile::base(&d,made,&t,tool,&a.g,a.goals)
+}
+
+fn answered(r: &mut Reporter, p: &Package, dir: &[u8], carried: &Object) -> Option<Answer> uses alloc,env,fs,io {
+    let s = dr_stage::stages(&carried);
+    let code = dr_prove::answer(&mut r,&p,&s,&dir,b"",b"--coverage",b"proofs",false,false);
+    if code != 0 { return None; }
+    let g = cert_value::new();
+    let q = cert_value::new();
+    let m = cert_value::new();
+    let b = cert_evidence::bundle();
+    let spent = left(&dir,b"proofs/uses");
+    let mut a = Answer { g: g, goals: NONE, q: q, outcomes: NONE, m: m, report: NONE, b: b, spent: spent };
+    a.goals = dr_prove::read(&mut r,&dir,b"proofs/goals.json",&mut a.g);
+    if a.goals == NONE { return None; }
+    a.outcomes = dr_prove::read(&mut r,&dir,b"proofs/outcomes.json",&mut a.q);
+    if a.outcomes == NONE { return None; }
+    a.report = dr_prove::read(&mut r,&dir,b"proofs/report.json",&mut a.m);
+    if a.report == NONE { return None; }
+    let folder = src_object::below(&dir,b"proofs/evidence");
+    let mut list = diag::diagnostics();
+    let good = cert_evidence::read(&folder,&mut a.b,&mut list);
+    if !good { cmd_report::diagnostics(&mut r,&list,&p.e.src); return None; }
+    Some(a)
+}
+
+fn measured(r: &mut Reporter, p: &Package, dir: &[u8], path: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io {
+    let a = match answered(&mut r,&p,&dir,&carried) { Some(made) => made, None => { return FAILURE; }, };
+    let mut items = instances(&p);
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    // The search is that of the native checker, even if the lock names Lean.
+    let name = rel_profile::name(&p.k,p.table,rel_profile::LINEAR,p.i.closed);
+    let base = replay_base(&p,&a,&name,&carried);
+    let proved = details(&a,&mut items,&mut d,t);
+    let total = cert_value::size(&a.g,find(&a.g,a.goals,b"obligations"));
+    let lines = left(&dir,b"proofs/unadmitted");
+    refused(&name,&lines,&mut d,t);
+    told(&mut r,&p,&items,&mut d,t);
+    let own = text(&p.k,find(&p.k,p.table,b"name"));
+    let tree = text(&p.k,find(&p.k,p.table,b"tree"));
+    cert_value::put_text(&mut d,t,b"base",&base);
+    cert_value::put_integer(&mut d,t,b"open",(total-proved) as i64);
+    cert_value::put_text(&mut d,t,b"package",&own);
+    cert_value::put_text(&mut d,t,b"profile",&name);
+    cert_value::put_integer(&mut d,t,b"replayed",proved as i64);
+    cert_value::put_text(&mut d,t,b"source_tree",&tree);
+    cert_value::put_integer(&mut d,t,b"total",total as i64);
+    if path.len() > 0 {
+        let plain = cert_value::canonical(&d,t);
+        let mut bytes = pv_pretty::pretty(&plain);
+        put(&mut bytes,b"\n");
+        let rc = host::publish(&path,&bytes);
+        if rc < 0 {
+            let why = cmd_report::unwritten(rc);
+            let words = fill(b"could not write {}: {}",&path,&why,b"");
+            cmd_report::refuse(&mut r,b"K0002",&words);
+            return FAILURE;
+        }
+    }
+    let mut words = fill(b"{} replayed ",&name,b"",b"");
+    cert_text::number(&mut words,proved as u64);
+    put(&mut words,b"/");
+    cert_text::number(&mut words,total as u64);
+    put(&mut words,b" goals; ");
+    cert_text::number(&mut words,(total-proved) as u64);
+    put(&mut words,b" open (coverage only)");
+    cmd_report::status(&r,b"Saniwa",&words);
+    cmd_report::record(&r,b"proof-coverage",&mut d,t);
+    0
+}
+
+pub fn coverage(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let count = cert_text::entries(&f.rest);
+    let mut path: Vec<u8> = vec_new();
+    let mut good = count == 0;
+    if count == 2 {
+        let word = cert_text::entry(&f.rest,0);
+        let file = cert_text::entry(&f.rest,1);
+        good = is(&word,b"--report");
+        put(&mut path,&file);
+    }
+    if !good { cmd_help::usage(b"`kamotsu proof-coverage` takes [--report <file>]"); return USAGE; }
+    let p = match loaded(&mut r,&root,&f,b"proof-coverage",&carried) { Some(made) => made, None => { return FAILURE; }, };
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() == 0 { return FAILURE; }
+    let code = measured(&mut r,&p,&dir,&path,&carried);
+    dr_stage::remove(&dir);
+    code
+}

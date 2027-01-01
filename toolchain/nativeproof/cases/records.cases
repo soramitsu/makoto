@@ -1,0 +1,161 @@
+; Cases for the proof rules, moved from the tests in records.rs of crates/kamotsu/src/native_proof.
+; A case starts with == and a title, then a program in the notation of
+; toolchain/validate/val_asm.mkt, then these lines after a line --. A case
+; without a program uses the one before it. Terms are written as described in
+; toolchain/nativeproof/np_text.mkt.
+;   var x CARRIER         a variable of the goal
+;   free x CARRIER        a variable that the goal does not declare
+;   def NAME TERM         a name for a term
+;   hyp TERM              one more hypothesis
+;   no-hyp                drop the last hypothesis
+;   claim TERM            the claim; the goal starts again without any rule
+;   again                 start again
+;   run RULE...           apply rules, none of which refuses the goal
+;   refused RULE TEXT     the rule refuses the goal, and the reason holds TEXT
+;   settled RULE yes|no   whether a rule proves the goal alone
+;   proves yes|no         whether every branch of the arithmetic has weights
+;   proves refused        the arithmetic refuses the goal
+;   lowering TEXT         the arithmetic refuses the goal for this reason
+;   model N... yes|no     whether the values of the columns are a counterexample
+;   cuts N... yes|no      the same as proves, with selected prefixes
+;   by TRANSLATION ...    yes, no or refused TEXT for a whole translation
+;   branches N hyps N vars N changed unchanged claims T has T lacks T
+== projections track their record and updates keep other fields
+(package records)
+(struct test::Pair (x int) (y int))
+(enum test::Side Left Right)
+(spec test::opaque ((x int)) int (is 0))
+(spec test::add_pair ((x int) (y int)) int (is (+ x y)))
+--
+var a (T test Pair)
+var a$2 (T test Pair)
+def b a$2
+claim (= (. (upd a f_x 8) f_x) 8)
+run records closed
+proves yes
+claim (= (. (upd a f_x 8) f_y) (. a f_y))
+run records closed
+proves yes
+claim (= (. a f_x) (. b f_x))
+run records closed
+proves no
+hyp (= (. a f_x) (. b f_x))
+claim (= a b)
+run records closed
+proves no
+no-hyp
+claim (= (rec (T test Pair) f_x 7 f_y 0) (rec (T test Pair) f_x 7 f_y 1))
+run records closed
+proves no
+
+== a match on an enum uses only declared constructors
+--
+var x (T test Side)
+hyp (= x (v test Side Left))
+claim (match x (v test Side Left) True _ False)
+run records closed
+proves yes
+no-hyp
+hyp (= x (v test Side Right))
+claim (match x (v test Side Left) True _ False)
+run records closed
+proves no
+no-hyp
+claim (| (= x (v test Side Left)) (= x (v test Side Right)))
+run records closed
+proves yes
+
+== a match on an optional record keeps presence and payload
+--
+var v (Option (T test Pair))
+hyp (= v (some (rec (T test Pair) f_x 0 f_y 42)))
+claim (match v (some v$2) (= (. v$2 f_y) 42) none False)
+run records closed
+proves yes
+no-hyp
+hyp (= v (some (rec (T test Pair) f_x 0 f_y 41)))
+claim (match v (some v$2) (= (. v$2 f_y) 42) none False)
+run records closed
+proves no
+no-hyp
+hyp (= v (none (T test Pair)))
+claim (match v (some v$2) (= (. v$2 f_y) 42) none False)
+run records closed
+proves no
+no-hyp
+
+== a quantified payload uses presence and the actual payload
+--
+var x (Option (T test Pair))
+hyp (= x (none (T test Pair)))
+claim (all x$2 (T test Pair) (-> (= (some x$2) x) (= (. x$2 f_x) 7)))
+run records closed
+proves yes
+no-hyp
+hyp (= x (some (rec (T test Pair) f_x 7 f_y 0)))
+claim (all x$2 (T test Pair) (-> (= (some x$2) x) (= (. x$2 f_x) 7)))
+run records closed
+proves yes
+no-hyp
+hyp (= x (some (rec (T test Pair) f_x 8 f_y 0)))
+claim (all x$2 (T test Pair) (-> (= (some x$2) x) (= (. x$2 f_x) 7)))
+run records closed
+proves no
+no-hyp
+claim (all x$2 (T test Pair) (-> (= (some x$2) (some x$2)) (= (. x$2 f_x) 7)))
+run records closed
+proves refused
+
+== congruence of calls needs every argument
+--
+var x Int
+var y Int
+var x$2 Int
+var y$2 Int
+hyp (= x x$2)
+hyp (= y y$2)
+claim (= (fn test add_pair x y) (fn test add_pair x$2 y$2))
+run relational
+proves yes
+no-hyp
+no-hyp
+hyp (= x x$2)
+hyp (!= y y$2)
+claim (= (fn test add_pair x y) (fn test add_pair x$2 y$2))
+run relational
+proves no
+no-hyp
+no-hyp
+hyp (!= x x$2)
+hyp (= y y$2)
+claim (= (fn test add_pair x y) (fn test add_pair x$2 y$2))
+run relational
+proves no
+no-hyp
+no-hyp
+
+== opaque results are shared by identical calls only
+--
+var x Int
+var x$2 Int
+hyp (= (fn test opaque 1) 7)
+claim (= (fn test opaque 1) 7)
+run records closed
+proves yes
+no-hyp
+hyp (= (fn test opaque 1) 7)
+claim (= (fn test opaque 2) 7)
+run records closed
+proves no
+no-hyp
+hyp (= x x$2)
+claim (= (fn test opaque x) (fn test opaque x$2))
+run records closed
+proves yes
+no-hyp
+claim (= (fn test opaque x) (fn test opaque x$2))
+run records closed
+proves no
+claim (all x$3 Int (= (fn test opaque x$3) 7))
+run records
+unchanged

@@ -1,0 +1,55 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+use listing::Listing;
+
+/// The scratch cells of the model. Startup code creates each once, for one
+/// function. A cell has the number of its name in the pool. For each, the
+/// lists hold its Sail type, its function and its position there. Owned
+/// holds one more than the number of cells for a function with a startup
+/// function, and zero for the others.
+pub struct Cells {
+    pub names: Pool,
+    pub kinds: Pool,
+    pub kind: Vec<usize>,
+    pub owner: Vec<usize>,
+    pub place: Vec<usize>,
+    pub owned: Vec<usize>,
+}
+
+/// A listing without cells, for specification examples.
+pub spec fn empty_cells() -> Cells {
+    Cells { names:empty_pool(), kinds:empty_pool(), kind:[], owner:[], place:[], owned:[] }
+}
+
+/// Check that startup and teardown run unconditionally, in opposite
+/// orders, and that every function resets exactly its own cells.
+pub fn lifetimes(text: &[u8], funcs: &Listing) -> Option<Cells>
+    uses alloc,io
+    ensures match result {
+        Some(c) => c.kind.len() == c.owner.len() && c.place.len() == c.owner.len() &&
+            c.owned.len() == funcs.bodies.len(),
+        None => true,
+    };
+example lifetimes([],Listing { names:empty_pool(), bodies:[] }) admits None;
+example lifetimes([],Listing { names:empty_pool(), bodies:[] })
+    forbids Some(Cells { names:empty_pool(), kinds:empty_pool(), kind:[], owner:[], place:[], owned:[0] });
+
+/// Whether a function only creates or destroys cells.
+pub fn lifetime(name: &[u8]) -> bool
+    ensures result ==> name.len() >= 7;
+example lifetime(b"startup_zf") == true;
+example lifetime(b"finish_zf") == true;
+example lifetime(b"zf") == false;
+example lifetime(b"zf") != true;
+
+/// The parts of a call of an operation on one cell that starts at from.
+/// They are the range of the type name, the range of the cell name and the
+/// end of the call.
+pub fn cell_call(text: &[u8], from: usize, op: &[u8]) -> Option<[usize;5]>
+    ensures match result {
+        Some(r) => from < r[0] && r[0] < r[1] && r[1] < r[2] && r[2] < r[3] && r[3] < r[4] && r[4] <= text.len(),
+        None => true,
+    };
+example cell_call(b"  call void @kill_l(ptr noundef @zghz31)",0,b"kill_") == Some([18,19,38,39,40]);
+example cell_call(b"  call void @kill_l(ptr noundef @zghz3)",0,b"kill_") == None;
+example cell_call(b"  call void @kill_l(ptr noundef @zghz31)",0,b"kill_") != Some([18,18,38,39,40]);

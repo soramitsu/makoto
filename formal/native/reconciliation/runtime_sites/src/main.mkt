@@ -1,0 +1,317 @@
+// Bound the operands of the fixed-width runtime helpers in a generated
+// program, and compare them with the preconditions of the Lean theorems.
+//
+// runtime_sites rows MODEL prints every use with its finite set of
+// operand tuples. runtime_sites report MODEL SAIL... prints the settled
+// report. runtime_sites MODEL SAIL... prints the report and, on a second
+// line, the changed inputs that it refused. runtime_sites aliases MODEL
+// prints the helper calls whose theorem excludes a shared cell and, on a
+// second line, two changed calls that it has to count.
+mod text;
+mod words;
+mod stack;
+mod program;
+mod algebra;
+mod plan;
+mod trace;
+mod solve;
+mod calls;
+mod report;
+mod aliases;
+
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::json_string::encode;
+use std::signed_decimal::format_integer;
+use aliases::aliases;
+use aliases::shared;
+use calls::exceptional;
+use calls::updates;
+use program::helpers;
+use program::name;
+use program::program;
+use program::Program;
+use report::settle;
+use solve::joint;
+use solve::solve;
+use solve::uses_of;
+use solve::Sets;
+use solve::Tuples;
+use solve::Uses;
+use text::extend;
+use text::plain;
+use text::seek;
+use trace::state;
+use trace::State;
+use words::get;
+
+fn load(index: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = path_argument(index)?;
+    let data = match std::file_snapshot::read(&path,limit) { Ok(text) => text, Err(_) => { return None; }, };
+    Some(data)
+}
+
+fn tuples(out: &mut Writer, x: &Tuples) -> Option<()> uses alloc {
+    if !x.known { put(&mut out,b"null"); return Some(()); }
+    put(&mut out,b"[");
+    if x.width == 0 { put(&mut out,b"]"); return Some(()); }
+    let mut at = 0usize;
+    while at < x.words.len()
+        decreases x.words.len()-at
+    {
+        let start = at;
+        if at > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for k in 0usize..x.width {
+            if k > 0 { put(&mut out,b","); }
+            if at >= x.words.len() || x.words.len()-at < 2 { return None; }
+            let n = format_integer(algebra::whole(get(&x.words,at),get(&x.words,at+1)))?;
+            put(&mut out,&n);
+            at += 2;
+        }
+        if at <= start { return None; }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Every use with its tuples, in the order of the report.
+fn rows(p: &Program, s: &State, u: &Uses, sets: &Sets) -> Option<Vec<u8>> uses alloc {
+    let list = helpers()?;
+    let mut out = writer();
+    put(&mut out,b"{\"rows\":[");
+    for i in 0usize..u.rows.len()/4 {
+        if 4*i+3 >= u.rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let h = u.rows[4*i];
+        if h >= list.len() { return None; }
+        put(&mut out,b"[\"");
+        put(&mut out,&list[h]);
+        put(&mut out,b"\",\"");
+        let who = name(&p,u.rows[4*i+1])?;
+        put(&mut out,&who);
+        put(&mut out,b"\",");
+        let from = u.rows[4*i+2];
+        let count = u.rows[4*i+3];
+        if from > u.polys.len() || count > u.polys.len()-from { return None; }
+        let found = joint(&s.table,&sets,&u.polys[from..from+count])?;
+        tuples(&mut out,&found)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"solver\":[");
+    number(&mut out,sets.order.len() as u64);
+    put(&mut out,b",");
+    number(&mut out,sets.rounds as u64);
+    put(&mut out,b"]}\n");
+    finish(out)
+}
+
+fn plus(note: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+}
+
+// A control has to be refused with the message that names its change.
+fn refused(out: &mut Writer, note: &mut Vec<u8>, control: &[u8], message: &[u8], accepted: bool, reason: &[u8]) -> Option<()> uses alloc {
+    if accepted {
+        plus(&mut note,b"control accepted ");
+        plus(&mut note,&control);
+        return None;
+    }
+    if !starts_with(&reason,&message) {
+        plus(&mut note,b"control ");
+        plus(&mut note,&control);
+        plus(&mut note,b" failed elsewhere: ");
+        plus(&mut note,&reason);
+        return None;
+    }
+    put(&mut out,b"[");
+    let what = encode(&control)?;
+    put(&mut out,&what);
+    put(&mut out,b",");
+    let why = encode(&message)?;
+    put(&mut out,&why);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The Sail text without one assertion.
+fn without(sail: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < sail.len()
+        decreases sail.len()-at
+    {
+        let i = seek(&sail,&text,at);
+        if i < at { return None; }
+        let ok = extend(&mut out,&sail[at..i]);
+        if !ok { return None; }
+        if i >= sail.len() || text.len() > sail.len()-i || text.len() == 0 { break; }
+        at = i+text.len();
+    }
+    Some(out)
+}
+
+// The model whose first update_fbits call has index one.
+fn other_index(src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = seek(&src,b"update_fbits(",0);
+    if start >= src.len() { return None; }
+    let end = seek(&src,b";",start);
+    if end <= start || end >= src.len() { return None; }
+    let zero = seek(&src[start..end],b"INT64_C(0)",0);
+    if zero >= end-start || end-start-zero < 10 { return None; }
+    if seek(&src[start..end],b"INT64_C(0)",zero+1) < end-start { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let ok = extend(&mut out,&src[0..start+zero]);
+    if !ok { return None; }
+    let ok = extend(&mut out,b"INT64_C(1)");
+    if !ok { return None; }
+    let ok = extend(&mut out,&src[start+zero+10..src.len()]);
+    if !ok { return None; }
+    Some(out)
+}
+
+// The length of the report, without the report. None is a refusal.
+fn settled(p: &Program, s: &State, u: &Uses, sets: &Sets, sail: &[u8], narrow: bool, one: &[u8], two: &[u8], reason: &mut Vec<u8>)
+    -> Option<usize> uses alloc
+{
+    let text = settle(&p,&s,&u,&sets,&sail,narrow,&one,&two,&mut reason)?;
+    Some(text.len())
+}
+
+fn updated(src: &[u8], reason: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let text = updates(&src,&mut reason)?;
+    Some(text.len())
+}
+
+fn some(n: Option<usize>) -> bool {
+    match n { Some(k) => true, None => false, }
+}
+
+fn controls(p: &Program, src: &[u8], s: &State, u: &Uses, sets: &Sets, sail: &[u8], one: &[u8], two: &[u8], note: &mut Vec<u8>)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"[");
+    let less = without(&sail,b"assert(constraint('size - 1 < 32));")?;
+    let mut reason: Vec<u8> = vec_new();
+    let size = settled(&p,&s,&u,&sets,&less,false,&one,&two,&mut reason);
+    let accepted = some(size);
+    refused(&mut out,&mut note,b"precondition: removed Sail guard",
+            b"changed guard execute_aarch32_instrs_CRC32_Op_A_txt",accepted,&reason)?;
+    put(&mut out,b",");
+    let mut reason_two: Vec<u8> = vec_new();
+    let size_two = settled(&p,&s,&u,&sets,&sail,true,&one,&two,&mut reason_two);
+    let accepted = some(size_two);
+    refused(&mut out,&mut note,b"precondition: narrower shift",b"unsettled operands shl_mach_int",accepted,&reason_two)?;
+    put(&mut out,b",");
+    let changed = other_index(&src)?;
+    let mut reason_three: Vec<u8> = vec_new();
+    let size_three = updated(&changed,&mut reason_three);
+    let accepted = some(size_three);
+    refused(&mut out,&mut note,b"call site: other index",b"update operand or index",accepted,&reason_three)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The Sail sources of all remaining arguments, one line feed between them.
+fn sources(first_file: usize) -> Option<Vec<u8>> uses alloc,env,fs
+    requires first_file < 1000
+{
+    let mut sail: Vec<u8> = vec_new();
+    let first = load(first_file,16777216)?;
+    let ok = extend(&mut sail,&first);
+    if !ok { return None; }
+    for i in first_file+1..first_file+8
+    {
+        if !present(i) { break; }
+        let more = load(i,16777216)?;
+        let ok = extend(&mut sail,b"\n");
+        if !ok { return None; }
+        let ok = extend(&mut sail,&more);
+        if !ok { return None; }
+    }
+    Some(sail)
+}
+
+fn present(i: usize) -> bool uses alloc,env {
+    match path_argument(i) { Some(path) => true, None => false, }
+}
+
+// Append the output to out. The reason of a refusal goes to note, or
+// stays in the state if the trace found it.
+fn work(out: &mut Vec<u8>, note: &mut Vec<u8>) -> Option<()> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"aliases") {
+        let src = load(2,1073741824)?;
+        let text = aliases(&src,&mut note)?;
+        let tried = shared(&src,&mut note)?;
+        let ok = extend(&mut out,&text);
+        if !ok { return None; }
+        let ok = extend(&mut out,&tried);
+        if !ok { return None; }
+        return Some(());
+    }
+    let kind = if equal(&mode,b"rows") { 0u8 } else if equal(&mode,b"report") { 1u8 } else { 2u8 };
+    let src = load(if kind < 2 { 2usize } else { 1usize },1073741824)?;
+    if !plain(&src) { plus(&mut note,b"model alphabet"); return None; }
+    let p = program(&src)?;
+    let mut s = state(&p)?;
+    let done = examine(&p,&src,&mut s,&mut out,&mut note,kind);
+    if !some(done) && note.len() == 0 { plus(&mut note,&s.message); }
+    if !some(done) { return None; }
+    Some(())
+}
+
+fn examine(p: &Program, src: &[u8], s: &mut State, out: &mut Vec<u8>, note: &mut Vec<u8>, mode: u8)
+    -> Option<usize> uses alloc,env,fs
+{
+    let u = uses_of(&p,&src,&mut s)?;
+    let sets = solve(&p,&src,&mut s,&u)?;
+    if mode == 0 {
+        let text = rows(&p,&s,&u,&sets)?;
+        let ok = extend(&mut out,&text);
+        if !ok { return None; }
+        return Some(out.len());
+    }
+    let one = updates(&src,&mut note)?;
+    let two = exceptional(&p,&src,&mut s,&mut note)?;
+    let sail = sources(if mode == 1 { 3usize } else { 2usize })?;
+    let found = settle(&p,&s,&u,&sets,&sail,false,&one,&two,&mut note)?;
+    if mode == 1 {
+        let ok = extend(&mut out,&found);
+        if !ok { return None; }
+        let ok = extend(&mut out,b"\n");
+        if !ok { return None; }
+        return Some(out.len());
+    }
+    let tried = controls(&p,&src,&s,&u,&sets,&sail,&one,&two,&mut note)?;
+    let ok = extend(&mut out,&found);
+    if !ok { return None; }
+    let ok = extend(&mut out,b"\n");
+    if !ok { return None; }
+    let ok = extend(&mut out,&tried);
+    if !ok { return None; }
+    let ok = extend(&mut out,b"\n");
+    if !ok { return None; }
+    Some(out.len())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut note: Vec<u8> = vec_new();
+    let done = work(&mut out,&mut note);
+    let ok = match done { Some(_) => true, None => false, };
+    if ok { print_bytes(&out); return 0; }
+    if note.len() == 0 { plus(&mut note,b"unsupported model"); }
+    eprint_bytes(&note);
+    eprint_bytes(b"\n");
+    1
+}

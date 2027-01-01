@@ -1,0 +1,168 @@
+use ml_error::Error;
+use ml_vec::{distinct, within};
+
+/// A xoshiro256++ generator. The same seed gives the same sequence on every host. It is not
+/// suitable for keys or tokens.
+#[derive(Copy)]
+pub struct Rng {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+/// The SplitMix64 output function.
+pub spec fn mixed(state: u64) -> u64 {
+    let y = (state ^ (state >> 30)) *% 0xbf58476d1ce4e5b9;
+    let z = (y ^ (y >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+/// `x` rotated left by `k` bits.
+pub spec fn rotated(x: u64, k: u32) -> u64
+    requires 1 <= k && k <= 63
+{
+    (x <<% k) | (x >> ((64 - k) as u32))
+}
+
+/// The next SplitMix64 output. The checked cases are the first two outputs for the seed
+/// 1477776061723855037 in the vectors of the `rand_xoshiro` crate.
+#[contract_cases(
+    "(1477776061723855037) => (1985237415132408290,12878490881047053522)",
+    "(12878490881047053522) => (2979275885539914483,5832461626660700391)"
+)]
+pub fn split_mix(state: &mut u64) -> u64
+    ensures state == old(state) +% 0x9e3779b97f4a7c15
+    ensures result == mixed(state);
+
+example split_mix(1477776061723855037 => 12878490881047053522) == 1985237415132408290;
+example split_mix(1477776061723855037 => 12878490881047053522) != 0;
+
+/// A generator whose state is four SplitMix64 outputs for `seed`.
+#[contract_cases(
+    "(0) => ((16294208416658607535,7960286522194355700,487617019471545679,17909611376780542444))"
+)]
+pub fn seeded(seed: u64) -> Rng
+    ensures result.a == mixed(seed +% 0x9e3779b97f4a7c15);
+
+example seeded(0) == Rng {
+    a: 16294208416658607535,
+    b: 7960286522194355700,
+    c: 487617019471545679,
+    d: 17909611376780542444,
+};
+example seeded(0) != Rng { a: 0, b: 0, c: 0, d: 0 };
+
+/// The next 64 random bits. The checked cases are the first two outputs of the reference
+/// implementation for the state 1, 2, 3, 4.
+#[contract_cases(
+    "((1,2,3,4)) => (41943041,(7,0,262146,211106232532992))",
+    "((7,0,262146,211106232532992)) => (58720359,(211106232532999,262149,262149,402653184))"
+)]
+pub fn next(r: &mut Rng) -> u64
+    ensures result == rotated(old(r).a +% old(r).d, 23) +% old(r).a
+    ensures r.b == old(r).b ^ (old(r).c ^ old(r).a);
+
+example next(
+    Rng { a: 1, b: 2, c: 3, d: 4 } => Rng { a: 7, b: 0, c: 262146, d: 211106232532992 },
+) == 41943041;
+example next(
+    Rng { a: 1, b: 2, c: 3, d: 4 } => Rng { a: 7, b: 0, c: 262146, d: 211106232532992 },
+) != 0;
+
+/// A uniform value below `n`. Draws that would favour small values are rejected. After 128
+/// rejections, which has probability below 2^-128, the last draw is reduced instead.
+pub fn below(r: &mut Rng, n: u64) -> u64
+    requires n >= 1
+    ensures result < n;
+
+example below(
+    Rng { a: 1, b: 2, c: 3, d: 4 } => Rng { a: 7, b: 0, c: 262146, d: 211106232532992 },
+    10,
+) == 1;
+example below(
+    Rng { a: 1, b: 2, c: 3, d: 4 } => Rng { a: 7, b: 0, c: 262146, d: 211106232532992 },
+    10,
+) != 10;
+
+/// Put `v` in uniformly random order. `bound` names a limit on the entries that the shuffle
+/// keeps, such as the length of the table they index.
+pub fn shuffle(v: &mut [usize], r: &mut Rng, ghost bound: int)
+    requires within(v@, bound)
+    ensures v.len() == old(v).len()
+    ensures within(v@, bound)
+    ensures distinct(old(v)@) ==> distinct(v@);
+
+example shuffle(
+    [0, 1] => [1, 0],
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+    2,
+);
+example shuffle(
+    [0, 1] => [1, 1],
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+    2,
+) forbids ();
+
+/// A uniformly random order of `0, 1, .., n - 1`.
+pub fn permutation(n: usize, r: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, n as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => distinct(v@),
+        Err(_) => true,
+    };
+
+example permutation(
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok([1, 0]);
+example permutation(
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok([1, 1]);
+
+/// `count` different values below `n` in random order. Every subset is equally likely.
+pub fn sample(n: usize, count: usize, r: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires count <= n
+    ensures match result {
+        Ok(v) => v.len() == count,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, n as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => distinct(v@),
+        Err(_) => true,
+    };
+
+example sample(
+    3,
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng {
+        a: 211106232532999,
+        b: 262150,
+        c: 131077,
+        d: 105553518919680,
+    },
+) == Ok([1, 0]);
+example sample(
+    3,
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng {
+        a: 211106232532999,
+        b: 262150,
+        c: 131077,
+        d: 105553518919680,
+    },
+) != Ok([2, 2]);

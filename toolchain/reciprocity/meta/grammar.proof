@@ -1,0 +1,72 @@
+; Surface terms indexed by source interval, scope and mode. No arena
+; operations, handles or mutable state occur in this grammar. K assigns
+; the four keywords, and A describes atomic syntax in a local context.
+(type PsKeywords (-> MdName BiI Prop))
+(def PsTags (-> PsKeywords Prop)
+  (fn K PsKeywords (Pi n MdName k BiI (-> (K n k) (BpTag k)))))
+(def PsOther (-> PsKeywords MdName Prop)
+  (fn K PsKeywords n MdName (Pi tag BiI (Not (K n tag)))))
+(type PsTree (-> BiI PaCtx BiI BiI BiI KT Prop))
+(def PsEntry (-> ByteStream BiI BiI BiI BiI Prop)
+  (fn s ByteStream z BiI d BiI i BiI k BiI
+    (And (BiLe d BpCap) (And (BlSkip s z i k) (BiLt k z)))))
+(def PsHead (-> ByteStream BiI PsKeywords BiI BiI Prop)
+  (fn s ByteStream z BiI K PsKeywords v BiI f BiI
+    (Or (And (BiEq (s v) BlOpen) (BiEq v f))
+      (Pi p Prop (-> (Pi j BiI n MdName
+        (-> (BiNe (s v) BlOpen) (BlWord s z v f j) (BnSlice s f j n) (PsOther K n) p)) p)))))
+(def PsContinue (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI m BiI v BiI
+    (Or (BiEq m BpArrow) (And (BiEq m BpTail) (BpMiss s z v BlClose)))))
+; Left-associated application. At least one argument is mandatory.
+(type PsSpine (-> BiI BiI KT BiI KT Prop))
+(def PsArgs (-> ByteStream BiI PsTree BiI PaCtx PsSpine)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx n BiI i BiI x KT j BiI y KT
+    (Pi P PsSpine (-> (Pi c BiI k BiI h KT e BiI
+        (-> (BlAccept s z k BlClose e) (BiNe c BiZ) (P c k h e h)))
+      (Pi c BiI k BiI h KT u BiI v BiI a KT e BiI b KT
+        (-> (BlReject s z k BlClose u) (BiLt c BpCap) (R (BiS d) L BiZ u v a)
+          (P (BiS c) v (KApp h a) e b) (P c k h e b)))
+      (P n i x j y)))))
+(def PsAtom (-> ByteStream BiI PaLeaf PsTree Prop)
+  (fn s ByteStream z BiI A PaLeaf R PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI a BiI j BiI n MdName x KT
+      (-> (PsEntry s z d i k) (BlReject s z k BlOpen u) (BlWord s z u a j)
+        (BnSlice s a j n) (A L n x) (R d L BiZ i j x)))))
+(def PsKey (-> ByteStream BiI PsKeywords PsTree Prop)
+  (fn s ByteStream z BiI K PsKeywords R PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI x KT
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v)
+        (BiLt v z) (BiNe (s v) BlOpen) (BlWord s z v a b) (BnSlice s a b n) (K n tag)
+        (R (BiS d) L tag b w x) (BlAccept s z w BlClose j) (R d L BiZ i j x)))))
+(def PsApply (-> ByteStream BiI PsKeywords PsTree Prop)
+  (fn s ByteStream z BiI K PsKeywords R PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI x KT y KT
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v) (BiLt v z)
+        (PsHead s z K v f) (R (BiS d) L BiZ f w x) (PsArgs s z R d L BiZ w x j y)
+        (R d L BiZ i j y)))))
+(def PsFinal (-> ByteStream BiI PsTree Prop)
+  (fn s ByteStream z BiI R PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI j BiI x KT
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u x)
+        (BlSkip s z u j) (BpHit s z j BlClose) (R d L BpTail i j x)))))
+(def PsMore (-> ByteStream BiI PsTree Prop)
+  (fn s ByteStream z BiI R PsTree
+    (Pi d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI x KT y KT
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u x) (BlSkip s z u v)
+        (PsContinue s z m v) (R (BiS d) (PaPush L BnNil) BpTail v j y)
+        (R d L m i j (KPi x y))))))
+(def PsNamed (-> ByteStream BiI PsTree Prop)
+  (fn s ByteStream z BiI R PsTree
+    (Pi d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+        F PaCtor x KT y KT
+      (-> (PsEntry s z d i k) (BpBind m) (BlWord s z k a b) (BnSlice s a b n)
+        (R (BiS d) L BiZ b u x) (BlSkip s z u v) (BiLt v z) (BpNext s z m v next)
+        (R (BiS d) (PaPush L n) next v j y) (PaKind m F) (R d L m i j (F x y))))))
+(def PsRules (-> ByteStream BiI PsKeywords PaLeaf PsTree Prop)
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf R PsTree
+    (Pi p Prop (-> (-> (PsAtom s z A R) (PsKey s z K R) (PsApply s z K R)
+      (PsFinal s z R) (PsMore s z R) (PsNamed s z R) p) p))))
+(def PsSyntax (-> ByteStream BiI PsKeywords PaLeaf PsTree)
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf d BiI L PaCtx m BiI i BiI j BiI x KT
+    (Pi R PsTree (-> (PsRules s z K A R) (R d L m i j x)))))

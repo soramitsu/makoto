@@ -1,0 +1,256 @@
+// Exact scalar coordinates in parameter order. Never narrow a value
+// until it has passed the declared type's range check.
+use domain::Axis;
+use std::bytes::equal;
+use std::json_value::array_offsets;
+
+pub struct Signature {
+    pub inputs: Vec<u8>,
+    pub output_type: Vec<u8>,
+    booleans: Vec<u8>,
+    pub output: Axis,
+}
+
+fn range(name: &[u8]) -> Option<Axis> uses alloc {
+    if equal(&name,b"BigInt") || equal(&name,b"BigUint") {
+        return Some(Axis { lo: 0, hi: 0, lower: equal(&name,b"BigUint"), upper: false });
+    }
+    if equal(&name,b"bool") {
+        return Some(Axis { lo: 0, hi: 1, lower: true, upper: true });
+    }
+    if name.len() < 2 || (name[0] != 105 && name[0] != 117) { return None; }
+    let signed = name[0] == 105;
+    let mut bits = 64u32;
+    if !equal(&name,b"usize") {
+        let width = std::decimal::canonical_u64(&name[1..name.len()])?;
+        if width != 8 && width != 16 && width != 32 && width != 64 && width != 128 { return None; }
+        bits = width as u32;
+    }
+    if signed { bits -= 1; }
+    let limit = 1BigInt << bits;
+    let lo = if signed { -limit } else { 0BigInt };
+    Some(Axis { lo: lo, hi: limit-1, lower: true, upper: true })
+}
+
+// The identity keeps one type per parameter. Bounds and candidate rows
+// use one column per scalar, in parameter, field and array index order.
+// The adapter supplies both lists from the compiler's declarations.
+pub fn layout(inputs: &[u8], columns: &[u8], output_type: &[u8],
+              axes: &mut Vec<Axis>) -> Option<Signature> uses alloc {
+    if equal(&output_type,b"bool") { return None; }
+    let output = range(&output_type)?;
+    let name = std::bytes::copy(&output_type)?;
+    let doc = std::json_object::checked(&inputs)?;
+    let parameters = array_offsets(&doc,0)?;
+    let flat = std::json_object::checked(&columns)?;
+    let names = array_offsets(&flat,0)?;
+    if parameters.len() == 0 || parameters.len() > names.len() { return None; }
+    for i in 0usize..parameters.len() {
+        let ty = std::json_value::string(&doc,parameters[i])?;
+        if ty.len() == 0 { return None; }
+    }
+    let mut flags: Vec<u8> = vec_new();
+    if axes.len() != 0 || names.len() == 0 || names.len() > 256 || !vec_try_reserve(&mut axes,names.len())
+        || !vec_try_reserve(&mut flags,names.len()) { return None; }
+    for j in 0usize..names.len() {
+        let ty = std::json_value::string(&flat,names[j])?;
+        let axis = range(&ty)?;
+        vec_push(&mut axes,axis);
+        let flag = if equal(&ty,b"bool") { 1u8 } else { 0u8 };
+        vec_push(&mut flags,flag);
+    }
+    Some(Signature { inputs: doc, output_type: name, booleans: flags, output: output })
+}
+
+// Encoded arguments are reconstructed by index. They have no fixed axes.
+fn encoded(inputs: &[u8], output_type: &[u8], axes: &[Axis]) -> Option<Signature> uses alloc {
+    if axes.len() != 0 || equal(&output_type,b"bool") { return None; }
+    let output = range(&output_type)?;
+    let name = std::bytes::copy(&output_type)?;
+    let doc = std::bytes::copy(&inputs)?;
+    Some(Signature { inputs: doc, output_type: name, booleans: vec_new(), output: output })
+}
+
+pub fn byte_sequence(output_type: &[u8], axes: &mut Vec<Axis>) -> Option<Signature> uses alloc {
+    encoded(b"[\"[u8]\"]",&output_type,&axes)
+}
+
+pub fn signed_sequence(output_type: &[u8], axes: &mut Vec<Axis>) -> Option<Signature> uses alloc {
+    encoded(b"[\"Vec<i8>\"]",&output_type,&axes)
+}
+
+pub fn recursive_record(output_type: &[u8], axes: &mut Vec<Axis>) -> Option<Signature> uses alloc {
+    encoded(b"[\"Node\"]",&output_type,&axes)
+}
+
+pub fn graph(output_type: &[u8], axes: &mut Vec<Axis>) -> Option<Signature> uses alloc {
+    encoded(b"[\"[u8]\",\"[u32]\",\"[u32]\",\"u32\"]",&output_type,&axes)
+}
+
+// Command arguments may include a sign and leading zeroes. Saved
+// observations continue to require canonical decimal strings.
+pub fn normalize(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 { return None; }
+    let neg = text[0] == 45;
+    let mut start = if neg || text[0] == 43 { 1usize } else { 0usize };
+    while start+1 < text.len() && text[start] == 48 { start += 1; }
+    if start >= text.len() || text[start] < 48 || text[start] > 57 { return None; }
+    if neg && text[start] != 48 { return std::bytes::concat(b"-",&text[start..text.len()]); }
+    std::bytes::copy(&text[start..text.len()])
+}
+
+fn coordinate(doc: &[u8], pos: usize, boolean: bool) -> Option<Vec<u8>> uses alloc {
+    if doc[pos] == 34 {
+        let text = std::json_value::string(&doc,pos)?;
+        return normalize(&text);
+    }
+    if boolean {
+        if std::json::is_value(&doc,pos,b"false") { return std::bytes::copy(b"0"); }
+        if std::json::is_value(&doc,pos,b"true") { return std::bytes::copy(b"1"); }
+    }
+    let stop = std::json::end(&doc,pos);
+    // JSON numbers must fit the signed or unsigned integer token.
+    // Quoted coordinates have no machine-word limit.
+    if std::decimal::parse_i64(&doc[pos..stop]) == None && std::decimal::parse_u64(&doc[pos..stop]) == None {
+        return None;
+    }
+    std::bytes::copy(&doc[pos..stop])
+}
+
+// Append a row and its canonical duplicate key to the candidate buffers.
+// A comma separates columns so [1,23] and [12,3] stay distinct.
+pub fn row(sig: &Signature, axes: &[Axis], doc: &[u8], at: usize, rows: &mut Vec<BigInt>,
+           digits: &mut Vec<u8>) -> Option<()> uses alloc {
+    if axes.len() != sig.booleans.len() { return None; }
+    let cells = array_offsets(&doc,at)?;
+    if cells.len() != axes.len() || !vec_try_reserve(&mut rows,cells.len()) { return None; }
+    for j in 0usize..cells.len() {
+        let text = coordinate(&doc,cells[j],sig.booleans[j] != 0)?;
+        let x = saved::decimal(&text)?;
+        let axis = axes[j];
+        if !saved::within(&axis,x) || !std::bytes::append(&mut digits,&text)
+            || !std::bytes::append(&mut digits,b",") { return None; }
+        vec_push(&mut rows,x);
+    }
+    Some(())
+}
+
+// An omitted box inherits saved bounds on resume. Explicit nulls reset
+// individual endpoints to their type defaults, including open sides.
+pub fn bounds(sig: &Signature, axes: &[Axis], text: &[u8]) -> Option<Vec<Axis>> uses alloc {
+    if axes.len() != sig.booleans.len() { return None; }
+    let mut out: Vec<Axis> = vec_new();
+    if text.len() == 0 { return Some(out); }
+    let doc = std::json_object::checked(&text)?;
+    let pairs = array_offsets(&doc,0)?;
+    if pairs.len() != axes.len() || !vec_try_reserve(&mut out,axes.len()) { return None; }
+    for j in 0usize..axes.len() {
+        let pair = array_offsets(&doc,pairs[j])?;
+        if pair.len() != 2 { return None; }
+        let mut a = axes[j];
+        if !std::json::is_value(&doc,pair[0],b"null") {
+            let lo = coordinate(&doc,pair[0],sig.booleans[j] != 0)?;
+            a.lo = saved::decimal(&lo)?;
+            a.lower = true;
+        }
+        if !std::json::is_value(&doc,pair[1],b"null") {
+            let hi = coordinate(&doc,pair[1],sig.booleans[j] != 0)?;
+            a.hi = saved::decimal(&hi)?;
+            a.upper = true;
+        }
+        if !saved::fits(&axes[j],&a) { return None; }
+        vec_push(&mut out,a);
+    }
+    Some(out)
+}
+
+// A finite candidate list has a finite span even on an open type.
+// Box searches report the effective bounds after any resume.
+pub fn spans(bounds: &[Axis], rows: &[BigInt], d: usize) -> Option<Vec<u8>> uses alloc {
+    if d == 0 || rows.len()%d != 0 || (rows.len() == 0 && bounds.len() != d) { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for j in 0usize..d {
+        if j != 0 { std::byte_writer::put(&mut out,b","); }
+        let a = if rows.len() == 0 { bounds[j] } else { pool::extent(&rows,d,j) };
+        if a.lower && a.upper { recorder::decimal(&mut out,a.hi-a.lo)?; }
+        else { std::byte_writer::put(&mut out,b"null"); }
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+fn check_range(name: &[u8], lo: BigInt, hi: BigInt) uses alloc {
+    match range(&name) {
+        None => { assert false; },
+        Some(a) => {
+            assert a.lower && a.upper && a.lo == lo && a.hi == hi;
+            assert saved::within(&a,lo) && saved::within(&a,hi);
+            assert !saved::within(&a,lo-1) && !saved::within(&a,hi+1);
+        },
+    }
+}
+
+#[test]
+fn machine_endpoints() uses alloc {
+    check_range(b"bool",0,1);
+    check_range(b"u8",0,255);
+    check_range(b"i8",-128,127);
+    check_range(b"u16",0,65535);
+    check_range(b"i16",-32768,32767);
+    check_range(b"u32",0,4294967295);
+    check_range(b"i32",-2147483648,2147483647);
+    check_range(b"u64",0,18446744073709551615BigInt);
+    check_range(b"usize",0,18446744073709551615BigInt);
+    check_range(b"i64",-9223372036854775808BigInt,9223372036854775807BigInt);
+    check_range(b"u128",0,340282366920938463463374607431768211455BigInt);
+    check_range(b"i128",-170141183460469231731687303715884105728BigInt,170141183460469231731687303715884105727BigInt);
+}
+
+fn signature(inputs: &[u8], output_type: &[u8], axes: &mut Vec<Axis>) -> Option<Signature> uses alloc {
+    layout(&inputs,&inputs,&output_type,&mut axes)
+}
+
+fn mixed() -> Option<()> uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = signature(b"[\"bool\",\"i128\",\"BigUint\",\"BigInt\"]",b"i128",&mut axes)?;
+    assert axes.len() == 4 && sig.output.lo == axes[1].lo;
+    let limits = bounds(&sig,&axes,b"[[false,true],[null,0],[null,null],[null,\"+0007\"]]")?;
+    assert limits[0].lo == 0 && limits[0].hi == 1;
+    assert limits[1].lo == -(1BigInt << 127) && limits[1].hi == 0;
+    assert limits[2].lower && limits[2].lo == 0 && !limits[2].upper;
+    assert !limits[3].lower && limits[3].upper && limits[3].hi == 7;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut digits: Vec<u8> = vec_new();
+    row(&sig,&axes,b"[true,-9223372036854775808,18446744073709551615,\"-0007\"]",0,&mut rows,&mut digits)?;
+    assert rows[0] == 1 && rows[1] == -9223372036854775808BigInt;
+    assert rows[2] == 18446744073709551615BigInt && rows[3] == -7;
+    assert equal(&digits,b"1,-9223372036854775808,18446744073709551615,-7,");
+    assert row(&sig,&axes,b"[2,0,0,0]",0,&mut rows,&mut digits) == None;
+    assert row(&sig,&axes,b"[0,true,0,0]",0,&mut rows,&mut digits) == None;
+    assert row(&sig,&axes,b"[0,-9223372036854775809,0,0]",0,&mut rows,&mut digits) == None;
+    Some(())
+}
+
+#[test]
+fn boolean_and_open_coordinates() uses alloc {
+    assert mixed() == Some(());
+}
+
+fn accepted(inputs: &[u8], output_type: &[u8]) -> bool uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    match signature(&inputs,&output_type,&mut axes) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+#[test]
+fn reject_unknown_or_empty_signatures() uses alloc {
+    assert !accepted(b"[]",b"i32");
+    assert !accepted(b"[\"i8\"]",b"bool");
+    assert !accepted(b"[\"i08\"]",b"i16");
+    assert !accepted(b"[\"u256\"]",b"i64");
+    assert !accepted(b"[\"isize\"]",b"u64");
+    assert !accepted(b"[\"f32\"]",b"u64");
+}

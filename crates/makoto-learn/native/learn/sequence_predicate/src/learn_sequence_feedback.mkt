@@ -1,0 +1,688 @@
+use learn_failure::{cloned, put};
+use learn_sequence_checks::{Trees, check_graphs, check_labels, check_trees};
+use learn_sequence_decoder::Context;
+use learn_sequence_encoder::pools;
+use learn_sequence_proposals::{
+    GraphPlan,
+    TreePlan,
+    graph_network,
+    graph_plans,
+    tree_network,
+    tree_plans,
+};
+use learn_sequence_rows::rows;
+use learn_sequence_search::{Loss, WORST, contains};
+use learn_sequence_train::{Trials, compared, terminals, trials};
+
+impl Stopper for Always {
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+    {
+        Ok(Some(self.answer))
+    }
+}
+
+impl Judge for Always {
+    fn agrees(&mut self, run: &[u8], channels: usize, context: &[u8], ends: bool) -> Result<
+        bool,
+        Failure,
+    >
+        uses io, alloc
+    {
+        Ok(ends == self.answer && (!ends || run.len() == channels))
+    }
+}
+
+/// Ask about one row.
+fn asked<S: Stopper>(
+    stopper: &mut S,
+    row: Row,
+    context: Context,
+    width: usize,
+    index: usize,
+) -> Result<Option<bool>, Failure>
+    uses io, alloc
+{
+    if row.width > 8 || width > 4 {
+        return Ok(None);
+    }
+    stopper.stop(&row.bytes[0..row.width], &context[0..width], index)
+}
+
+pub fn next_until<S: Stopper>(
+    rows: &mut GuardedRows,
+    decoder: &Decoder,
+    context_width: usize,
+    stopper: &mut S,
+) -> Result<Option<Row>, Failure> {
+    if rows.done || rows.inner.remaining == 0 {
+        return Ok(None);
+    }
+    let row: Row = rows.inner.row;
+    let answer = asked(&mut stopper, row, rows.context, context_width, rows.index)?;
+    match answer {
+        Some(stop) => {
+            rows.done = stop;
+        }
+        None => {
+            rows.done = true;
+        }
+    }
+    if rows.done {
+        return Ok(None);
+    }
+    rows.index = rows.index +% 1;
+    let taken = rows.inner.next(&decoder);
+    Ok(taken)
+}
+
+/// Whether the function decides as observed.
+fn agrees<S: Stopper>(
+    stopper: &mut S,
+    row: Row,
+    context: Context,
+    width: usize,
+    index: usize,
+    stop: bool,
+) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let answer = asked(&mut stopper, row, context, width, index)?;
+    match answer {
+        Some(x) => Ok(x == stop),
+        None => Ok(false),
+    }
+}
+
+/// What a decoder has predicted so far, and its loss.
+struct Attempt {
+    predictions: Vec<Vec<u8>>,
+    loss: Loss,
+}
+
+/// Follow the decoder for one input. False once the loss is not below `best` or the function
+/// decides otherwise.
+fn follow<S: Stopper>(
+    all: &mut Attempt,
+    decoder: &Decoder,
+    ys: &[Vec<u8>],
+    terminal: bool,
+    context: Context,
+    width: usize,
+    best: Loss,
+    stopper: &mut S,
+) -> Result<bool, Failure>
+    uses io, alloc
+{
+    if width > 4 {
+        return Ok(false);
+    }
+    let n: usize = if terminal { ys.len() +% 1 } else { ys.len() };
+    let mut state: Rows = rows(&decoder, &context[0..width], n);
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0..ys.len() {
+        let one = state.next(&decoder);
+        match one {
+            Some(row) => {
+                all.loss = compared(row, &ys[i], all.loss);
+                if !all.loss.less(best) {
+                    return Ok(false);
+                }
+                let on = agrees(&mut stopper, row, context, width, i, false)?;
+                if !on {
+                    return Ok(false);
+                }
+                row.append(&mut bytes)?;
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    if terminal {
+        let last = state.next(&decoder);
+        match last {
+            Some(row) => {
+                let on = agrees(&mut stopper, row, context, width, ys.len(), true)?;
+                if !on {
+                    return Ok(false);
+                }
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    put(&mut all.predictions, bytes)?;
+    Ok(true)
+}
+
+fn attempt<S: Stopper>(
+    decoder: &Decoder,
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    contexts: &[Context],
+    width: usize,
+    best: Loss,
+    stopper: &mut S,
+) -> Result<Option<Attempt>, Failure>
+    uses io, alloc
+{
+    let mut out = Attempt { predictions: vec_new(), loss: Loss { max: 0, squared: 0 } };
+    for i in 0..labels.len() {
+        if i < terminal.len() && i < contexts.len() {
+            let on = follow(
+                &mut out,
+                &decoder,
+                &labels[i],
+                terminal[i],
+                contexts[i],
+                width,
+                best,
+                &mut stopper,
+            )?;
+            if !on {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Predict the rows of one input, and the state after them if it was observed. False once the loss
+/// is not below `best`.
+fn rolled(
+    all: &mut Attempt,
+    ends: &mut Vec<Row>,
+    decoder: &Decoder,
+    ys: &[Vec<u8>],
+    terminal: bool,
+    context: Context,
+    width: usize,
+    best: Loss,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    if width > 4 {
+        return Ok(false);
+    }
+    let n: usize = if terminal { ys.len() +% 1 } else { ys.len() };
+    let mut state: Rows = rows(&decoder, &context[0..width], n);
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0..ys.len() {
+        let one = state.next(&decoder);
+        match one {
+            Some(row) => {
+                all.loss = compared(row, &ys[i], all.loss);
+                if !all.loss.less(best) {
+                    return Ok(false);
+                }
+                row.append(&mut bytes)?;
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    put(&mut all.predictions, bytes)?;
+    let last = state.next(&decoder);
+    match last {
+        Some(row) => {
+            put(&mut ends, row)?;
+        }
+        None => {
+            put(&mut ends, NONE)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Predict all rows first, and then ask about one input after another.
+fn judged<J: Judge>(
+    decoder: &Decoder,
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+    best: Loss,
+    judge: &mut J,
+) -> Result<Option<Attempt>, Failure>
+    uses io, alloc
+{
+    let mut out = Attempt { predictions: vec_new(), loss: Loss { max: 0, squared: 0 } };
+    let mut ends: Vec<Row> = vec_new();
+    for i in 0..labels.len() {
+        if i < terminal.len() && i < contexts.len() {
+            let on = rolled(
+                &mut out,
+                &mut ends,
+                &decoder,
+                &labels[i],
+                terminal[i],
+                contexts[i],
+                width,
+                best,
+            )?;
+            if !on {
+                return Ok(None);
+            }
+        }
+    }
+    for i in 0..contexts.len() {
+        if i < terminal.len() && i < ends.len() && i < out.predictions.len() && width <= 4 {
+            let mut run = cloned(&out.predictions[i])?;
+            ends[i].append(&mut run)?;
+            // A truncated sequence without rows has no state to ask about.
+            if run.len() > 0 {
+                let context: Context = contexts[i];
+                let on = judge.agrees(&run, channels, &context[0..width], terminal[i])?;
+                if !on {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The candidates in their order, and the best one so far. The caller tries each decoder that it
+/// takes, and settles it before it takes the next one.
+struct Search {
+    width: usize,
+    channels: usize,
+    best_error: Loss,
+    /// The contexts of all encoders so far.
+    seen: Vec<Vec<Context>>,
+    /// The contexts of the current encoder, and the decoders that remain for them.
+    contexts: Vec<Context>,
+    proposals: Option<Trials>,
+    /// The number of encoders so far.
+    plan: usize,
+    best: Option<Decoder>,
+    /// The number of the best encoder.
+    chosen: usize,
+    predictions: Vec<Vec<u8>>,
+    /// Whether the best decoder has no error.
+    exact: bool,
+}
+
+fn search(width: usize, channels: usize) -> Search {
+    Search {
+        width: width,
+        channels: channels,
+        best_error: WORST,
+        seen: vec_new(),
+        contexts: vec_new(),
+        proposals: None,
+        plan: 0,
+        best: None,
+        chosen: 0,
+        predictions: vec_new(),
+        exact: false,
+    }
+}
+
+impl Search {
+    /// Go on with the contexts that the next encoder gives for the training inputs.
+    fn open(&mut self, labels: &[Vec<Vec<u8>>], contexts: Vec<Context>) -> Result<(), Failure>
+        uses alloc
+    {
+        self.plan = self.plan +% 1;
+        if contains(&self.seen, &contexts) {
+            return Ok(());
+        }
+        self.proposals = Some(trials(&labels, &contexts, self.width, self.channels)?);
+        self.contexts = contexts;
+        Ok(())
+    }
+
+    /// The next decoder for the current encoder.
+    fn take(&mut self, labels: &[Vec<Vec<u8>>]) -> Result<Option<Decoder>, Failure>
+        uses alloc
+    {
+        if self.exact {
+            return Ok(None);
+        }
+        let now = mem_replace(&mut self.proposals, None);
+        match now {
+            Some(t) => {
+                let mut own = t;
+                let one = own.next(&labels, &self.contexts)?;
+                match one {
+                    Some(decoder) => {
+                        self.proposals = Some(own);
+                        return Ok(Some(decoder));
+                    }
+                    None => {}
+                }
+                let contexts = mem_replace(&mut self.contexts, vec_new());
+                put(&mut self.seen, contexts)?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Keep a decoder that was accepted. Its error is less than that of the previous one.
+    fn settle(&mut self, decoder: Decoder, seen: Option<Attempt>) {
+        match seen {
+            Some(good) => {
+                self.best_error = good.loss;
+                self.exact = good.loss.max == 0;
+                self.best = Some(decoder);
+                self.chosen = self.plan -% 1;
+                let mut own = good;
+                self.predictions = mem_replace(&mut own.predictions, vec_new());
+            }
+            None => {}
+        }
+    }
+}
+
+/// The graph encoders.
+struct GraphPlans {
+    plans: Vec<GraphPlan>,
+    node_width: usize,
+    edge_width: usize,
+}
+
+/// The next decoder, and the next encoders as long as the current one has none.
+fn graph_decoder(
+    all: &mut Search,
+    input: &GraphPlans,
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+) -> Result<Option<Decoder>, Failure>
+    uses alloc
+{
+    for k in 0..input.plans.len() +% 1 {
+        let one = all.take(&labels)?;
+        match one {
+            Some(decoder) => {
+                return Ok(Some(decoder));
+            }
+            None => {}
+        }
+        let at: usize = all.plan;
+        if all.exact || at >= input.plans.len() {
+            return Ok(None);
+        }
+        let net = graph_network(input.plans[at], input.node_width, input.edge_width, all.width)?;
+        let contexts = pools(&net, &graphs)?;
+        all.open(&labels, contexts)?;
+    }
+    Ok(None)
+}
+
+/// An encoder has at most two transitions with five initial states each. One step more finds that
+/// there are no others.
+fn steps(plans: usize) -> usize {
+    plans *% 11 +% 1
+}
+
+/// Check the arguments and list the encoders.
+fn graph_input(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+) -> Result<GraphPlans, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result)
+{
+    check_labels(&labels, graphs.len(), width, channels, true)?;
+    check_graphs(&graphs, node_width, edge_width, max_hops)?;
+    let plans = graph_plans(node_width, edge_width, width, max_hops)?;
+    Ok(GraphPlans { plans: plans, node_width: node_width, edge_width: edge_width })
+}
+
+fn graph_fits(all: Search, input: &GraphPlans) -> Result<Vec<GraphFit>, Failure>
+    uses alloc
+{
+    let mut own = all;
+    let mut out: Vec<GraphFit> = vec_new();
+    let best = mem_replace(&mut own.best, None);
+    match best {
+        Some(decoder) => {
+            let at: usize = own.chosen;
+            if at < input.plans.len() {
+                let net = graph_network(
+                    input.plans[at],
+                    input.node_width,
+                    input.edge_width,
+                    own.width,
+                )?;
+                let predictions = mem_replace(&mut own.predictions, vec_new());
+                let fit = GraphFit { network: net, decoder: decoder, predictions: predictions };
+                put(&mut out, fit)?;
+            }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+pub fn fit_graph_until<S: Stopper>(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    stopper: &mut S,
+) -> Result<Vec<GraphFit>, Failure> {
+    let input = graph_input(&graphs, &labels, node_width, edge_width, max_hops, width, channels)?;
+    let terminal = terminals(&labels, &limits)?;
+    let mut all = search(width, channels);
+    for k in 0..steps(input.plans.len()) {
+        let next = graph_decoder(&mut all, &input, &graphs, &labels)?;
+        match next {
+            Some(decoder) => {
+                let seen = attempt(
+                    &decoder,
+                    &labels,
+                    &terminal,
+                    &all.contexts,
+                    width,
+                    all.best_error,
+                    &mut stopper,
+                )?;
+                all.settle(decoder, seen);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    graph_fits(all, &input)
+}
+
+pub fn fit_graph_runs<J: Judge>(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    judge: &mut J,
+) -> Result<Vec<GraphFit>, Failure> {
+    let input = graph_input(&graphs, &labels, node_width, edge_width, max_hops, width, channels)?;
+    let terminal = terminals(&labels, &limits)?;
+    let mut all = search(width, channels);
+    for k in 0..steps(input.plans.len()) {
+        let next = graph_decoder(&mut all, &input, &graphs, &labels)?;
+        match next {
+            Some(decoder) => {
+                let seen = judged(
+                    &decoder,
+                    &labels,
+                    &terminal,
+                    &all.contexts,
+                    width,
+                    channels,
+                    all.best_error,
+                    &mut judge,
+                )?;
+                all.settle(decoder, seen);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    graph_fits(all, &input)
+}
+
+/// The tree encoders, and the checked trees.
+struct TreePlans {
+    plans: Vec<TreePlan>,
+    trees: Trees,
+}
+
+/// The next decoder, and the next encoders as long as the current one has none.
+fn tree_decoder(
+    all: &mut Search,
+    input: &mut TreePlans,
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+) -> Result<Option<Decoder>, Failure>
+    uses alloc
+{
+    for k in 0..input.plans.len() +% 1 {
+        let one = all.take(&labels)?;
+        match one {
+            Some(decoder) => {
+                return Ok(Some(decoder));
+            }
+            None => {}
+        }
+        let at: usize = all.plan;
+        if all.exact || at >= input.plans.len() {
+            return Ok(None);
+        }
+        let plan: TreePlan = input.plans[at];
+        let net = tree_network(plan, input.trees.fields, input.trees.links, all.width)?;
+        let contexts = input.trees.forest.contexts(&net, &nodes, &roots)?;
+        all.open(&labels, contexts)?;
+    }
+    Ok(None)
+}
+
+/// Check the arguments and list the encoders.
+fn tree_input(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+) -> Result<TreePlans, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result)
+{
+    check_labels(&labels, roots.len(), width, channels, true)?;
+    let trees = check_trees(&nodes, &roots, width)?;
+    let plans = tree_plans(trees.fields, trees.links, width)?;
+    Ok(TreePlans { plans: plans, trees: trees })
+}
+
+fn tree_fits(all: Search, input: &TreePlans) -> Result<Vec<TreeFit>, Failure>
+    uses alloc
+{
+    let mut own = all;
+    let mut out: Vec<TreeFit> = vec_new();
+    let best = mem_replace(&mut own.best, None);
+    match best {
+        Some(decoder) => {
+            let at: usize = own.chosen;
+            if at < input.plans.len() {
+                let plan: TreePlan = input.plans[at];
+                let net = tree_network(plan, input.trees.fields, input.trees.links, own.width)?;
+                let predictions = mem_replace(&mut own.predictions, vec_new());
+                let fit = TreeFit { network: net, decoder: decoder, predictions: predictions };
+                put(&mut out, fit)?;
+            }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+pub fn fit_tree_until<S: Stopper>(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    stopper: &mut S,
+) -> Result<Vec<TreeFit>, Failure> {
+    let mut input = tree_input(&nodes, &roots, &labels, width, channels)?;
+    let terminal = terminals(&labels, &limits)?;
+    let mut all = search(width, channels);
+    for k in 0..steps(input.plans.len()) {
+        let next = tree_decoder(&mut all, &mut input, &nodes, &roots, &labels)?;
+        match next {
+            Some(decoder) => {
+                let seen = attempt(
+                    &decoder,
+                    &labels,
+                    &terminal,
+                    &all.contexts,
+                    width,
+                    all.best_error,
+                    &mut stopper,
+                )?;
+                all.settle(decoder, seen);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    tree_fits(all, &input)
+}
+
+pub fn fit_tree_runs<J: Judge>(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    judge: &mut J,
+) -> Result<Vec<TreeFit>, Failure> {
+    let mut input = tree_input(&nodes, &roots, &labels, width, channels)?;
+    let terminal = terminals(&labels, &limits)?;
+    let mut all = search(width, channels);
+    for k in 0..steps(input.plans.len()) {
+        let next = tree_decoder(&mut all, &mut input, &nodes, &roots, &labels)?;
+        match next {
+            Some(decoder) => {
+                let seen = judged(
+                    &decoder,
+                    &labels,
+                    &terminal,
+                    &all.contexts,
+                    width,
+                    channels,
+                    all.best_error,
+                    &mut judge,
+                )?;
+                all.settle(decoder, seen);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    tree_fits(all, &input)
+}

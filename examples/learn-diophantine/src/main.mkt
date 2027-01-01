@@ -1,0 +1,136 @@
+mod real;
+mod point;
+mod history;
+mod pool;
+mod fraction;
+mod families;
+mod extensions;
+mod study;
+mod wide;
+mod interpolate;
+mod triples;
+mod additional;
+mod fifths;
+mod sixths;
+mod parabola;
+mod cross;
+mod residues;
+mod quartic;
+mod twins;
+mod slopes;
+mod projective;
+mod powers;
+mod secants;
+mod joins;
+mod triangles;
+mod reseed;
+mod arrivals;
+mod further;
+mod pooled;
+mod frontier;
+mod cascade;
+mod fans;
+mod wedges;
+mod ratios;
+mod exchange;
+mod catalog;
+
+fn option(expected: &[u8]) -> bool uses env {
+    let mut buf = [0u8;16];
+    if os_arg(1,&mut buf) != expected.len() as i64 { return false; }
+    for i in 0usize..expected.len() { if buf[i] != expected[i] { return false; } }
+    true
+}
+
+fn main() -> u8 uses io, alloc, env {
+    let mut buf = [0u8;16];
+    let n = os_arg(1,&mut buf);
+    let extended = option(b"--wide");
+    let interpolate_mode = option(b"--triples");
+    let additional_mode = option(b"--families");
+    let sixth_mode = option(b"--sixths");
+    let cross_mode = option(b"--cross");
+    let residue_mode = option(b"--residues");
+    let quartic_mode = option(b"--quartic");
+    let twin_mode = option(b"--twins");
+    let slope_mode = option(b"--slopes");
+    let quartic_slope_mode = option(b"--quartic-slopes");
+    let local_mode = option(b"--local-powers");
+    if option(b"--secants") && os_arg(2,&mut buf) == -2 { secants::run(); return 0; }
+    if option(b"--joins") && os_arg(2,&mut buf) == -2 { joins::run(); return 0; }
+    if option(b"--triangles") && os_arg(2,&mut buf) == -2 { triangles::run(); return 0; }
+    if option(b"--reseed") && os_arg(2,&mut buf) == -2 { reseed::run(); return 0; }
+    if option(b"--arrivals") && os_arg(2,&mut buf) == -2 { arrivals::run(); return 0; }
+    if option(b"--further") && os_arg(2,&mut buf) == -2 { further::run(); return 0; }
+    if option(b"--frontier") && os_arg(2,&mut buf) == -2 { frontier::run(); return 0; }
+    if option(b"--cascade") && os_arg(2,&mut buf) == -2 { return cascade::run(false); }
+    if option(b"--fans") && os_arg(2,&mut buf) == -2 { return cascade::run(true); }
+    if option(b"--wedges") && os_arg(2,&mut buf) == -2 { return wedges::run(); }
+    if option(b"--ratios") && os_arg(2,&mut buf) == -2 { return ratios::run(); }
+    if option(b"--catalog") && os_arg(2,&mut buf) == -2 { return catalog::run(); }
+    if option(b"--exchange") && os_arg(2,&mut buf) == -2 { return exchange::run(); }
+    if n != -2 && ((!extended && !interpolate_mode && !additional_mode && !sixth_mode && !cross_mode && !residue_mode && !quartic_mode && !twin_mode && !slope_mode && !quartic_slope_mode && !local_mode) || os_arg(2,&mut buf) != -2) {
+        eprint_bytes(b"usage: diophantine [--wide | --triples | --families | --cross | --residues | --quartic | --twins | --slopes | --quartic-slopes | --local-powers | --secants | --joins | --triangles | --reseed | --arrivals | --further | --frontier | --cascade | --fans | --wedges | --ratios | --exchange | --catalog]\n");
+        return 2;
+    }
+    if local_mode { powers::run(); return 0; }
+    if quartic_slope_mode { slopes::quartic_run(); return 0; }
+    if slope_mode { slopes::run(); return 0; }
+    if twin_mode { twins::run(); return 0; }
+    if quartic_mode { quartic::run(); return 0; }
+    if residue_mode { residues::run(); return 0; }
+    if cross_mode { cross::run(); return 0; }
+    if sixth_mode { sixths::run(); return 0; }
+    if additional_mode { additional::run(); return 0; }
+    let mut seed = [0u64;12];
+    let mut summary = study::empty();
+    let k = wide::table(extended);
+    let mut totals = [0usize;4];
+    let mut counted = triples::empty();
+    if extended { print_str("family,parameter,denominators,signed_multiples,exact_checks,solution"); }
+    else if interpolate_mode { print_str("family,parameter,tried,eligible,above_million,twenty,twenty_value"); }
+    else { print_str("family,parameter,pool,learn32,random32,regular32,constructed,direct,direct_best,best,a,b,c,d,e,f,g,failed_with_g"); }
+    println();
+    for y in 1usize..65 {
+        for p in 0usize..129 {
+            let x = (p as i128)-64;
+            if fraction::gcd(x,y as i128) != 1 { continue; }
+            if !families::olive(x,y as i128,&mut seed) { continue; }
+            if fraction::replay(&seed) != -1 {
+                let t = fraction::reduced(x,y as i128);
+                if extended {
+                    if wide::run(&seed,&k,t,true,&mut totals) { return 0; }
+                } else if interpolate_mode {
+                    if triples::run(&seed,t,true,&mut counted) { return 0; }
+                } else { study::run(&seed,t,true,&mut summary); }
+            }
+        }
+    }
+    let end = if extended || interpolate_mode { 25usize } else { 13usize };
+    for x in 2usize..end {
+        for y in 1usize..x {
+            if fraction::gcd(x as i128,y as i128) != 1 { continue; }
+            families::piezas(x as i128,y as i128,&mut seed);
+            let score = fraction::replay(&seed);
+            if score != -1 {
+                let t = fraction::reduced(x as i128,y as i128);
+                if extended {
+                    if wide::run(&seed,&k,t,false,&mut totals) { return 0; }
+                } else if interpolate_mode {
+                    if triples::run(&seed,t,false,&mut counted) { return 0; }
+                } else { study::run(&seed,t,false,&mut summary); }
+            }
+        }
+    }
+    if extended {
+        print_str("# rows,denominators,signed_multiples,exact_checks,max_height,solutions");
+        println();
+        print_str("# ");
+        for i in 0usize..4 { print_uint(totals[i] as u64); print_str(","); }
+        print_uint((k.len()-1) as u64);
+        print_str(",0");
+        println();
+    } else if interpolate_mode { triples::report(&counted); }
+    else { study::report(&summary); }
+    0
+}

@@ -1,0 +1,154 @@
+fn bit(i:usize)->usize { 1usize << (i as u32) }
+fn size(src:usize)->usize { let mut a=src;
+    let mut n=0usize;
+    while a!=0 { n+=1; a=a&(a-1); }
+    n
+}
+fn add(g:&mut [usize],a:usize,b:usize){
+    g[a]=g[a]|bit(b);
+    g[b]=g[b]|bit(a);
+}
+fn matchable(g:&[usize],d:&mut [usize],s:usize)->bool{
+    if s==0 {return true;}
+    if d[s]>0 {return d[s]==2;}
+    let mut i=0usize;
+    while (bit(i)&s)==0 {i+=1;}
+    let rest=s^bit(i);
+    let mut js=rest&g[i];
+    while js>0 {
+        let j=js^(js&(js-1));
+        js=js^j;
+        if matchable(&g,&mut d,rest^j){ d[s]=2; return true; }
+    }
+    d[s]=1;
+    false
+}
+
+fn evaluate(g:&[usize],extra:usize,c:&mut [usize]) uses io {
+    for i in 0usize..13 {if size(g[i])>6 {return;}}
+    let mut d=[0usize;8192];
+    let mut masks=[0usize;169];
+    for i in 0usize..13 {
+        if !matchable(&g,&mut d,8191^bit(i)){return;}
+        for j in i+1..13 {
+            if (g[i]&bit(j))==0 {continue;}
+            let mut z=0usize;
+            for k in 0usize..13 {
+               if k!=i && k!=j && matchable(&g,&mut d,8191^bit(i)^bit(j)^bit(k)){z=z|bit(k);}
+            }
+            masks[i*13+j]=z; masks[j*13+i]=z;
+        }
+    }
+    c[0]+=1;
+    for x in 0usize..13 {
+      let mut f=g[x];
+      while f>0 {
+        if size(f)==3 {
+         for a in 0usize..13 {
+          if (f&bit(a))==0 {continue;}
+          for m in 0usize..13 {
+            if (g[a]&bit(m))==0 || m==x {continue;}
+            // h and y avoid exactly F+P and F+Q; no hubs in either.
+            let left=8191^f^bit(x)^bit(m);
+            let mut pm=left;
+            while pm>0 {
+               let p=pm|bit(x);
+               let nn=size(p);
+               if (nn==4 || (extra==1 && nn==3)) {
+                   let mut ban=0usize;
+                   for i in 0usize..13 {
+                     if ((p|f)&bit(i))==0 {continue;}
+                     for j in i+1..13 {
+                       if ((p|f)&bit(j))==0 {continue;}
+                       if (i==x && (f&bit(j))!=0) || (j==x && (f&bit(i))!=0){continue;}
+                       ban=ban|masks[i*13+j];
+                     }
+                   }
+                   if (ban&(f|bit(m)))==0 {
+                   let avail=(left^pm)&(8191^ban);
+                   let mut qm=avail;
+                   while qm>0 {
+                     let q=qm|bit(m);
+                     if size(q)+nn==8-extra {
+                       let mut ok=true;
+                       for i in 0usize..13 {
+                         if ((q|f)&bit(i))==0 {continue;}
+                         for j in i+1..13 {
+                           if ((q|f)&bit(j))==0 {continue;}
+                           if (i==a && j==m)||(i==m && j==a){continue;}
+                           if (masks[i*13+j]&(f|p))!=0 {ok=false;}
+                         }
+                       }
+                       if ok {
+                          c[1]+=1;
+                          if c[1]<=4 {
+                              print_uint(x as u64);print_str(" ");print_uint(f as u64);print_str(" ");print_uint(a as u64);print_str(" ");print_uint(m as u64);print_str(" ");print_uint(p as u64);print_str(" ");print_uint(q as u64);println();
+                              for i in 0usize..13 {print_uint(g[i] as u64);print_str(" ");}println();
+                          }
+                       }
+                     }
+                     qm=(qm-1)&avail;
+                   }
+                   }
+               }
+               pm=(pm-1)&left;
+            }
+          }
+         }
+        }
+        f=(f-1)&g[x];
+      }
+    }
+}
+fn labels(extra:usize,miss:usize,j:usize,s:&mut [usize],c:&mut [usize]) uses io {
+    if j==8 {
+       let mut g=[0usize;13];
+       for i in 0usize..5 {add(&mut g,i,(i+1)%5);}
+       for i in 0usize..8 {
+         for a in 0usize..5 { if (s[i]&bit(a))!=0 {add(&mut g,i+5,a);} }
+       }
+       for i in 0usize..4 {
+          for a in 4usize..8 {if miss==0 || i!=0 || a!=4 {add(&mut g,i+5,a+5);}}
+       }
+       evaluate(&g,if miss==0 && extra==1 {1usize}else{0usize},&mut c);
+       return;
+    }
+    for z in 1usize..32 {
+        let n=size(z);
+        if n>2 || (n==1 && extra==0) {continue;}
+        if (z&(z<<1u32))!=0 || (z&17)==17 {continue;}
+        if j%4>miss && z<s[j-1] {continue;}
+        let mut ok=true;
+        if j>=4 {for a in 0usize..4 {if (miss==0 || j!=4 || a!=0) && (z&s[a])!=0 {ok=false;}}}
+        if ok {s[j]=z; labels(extra+n-2,miss,j+1,&mut s,&mut c);}
+    }
+}
+fn main()->u8 uses io {
+   let mut c=[0usize;2];
+   let mut s=[0usize;8];
+   labels(1,0,0,&mut s,&mut c);
+   labels(0,1,0,&mut s,&mut c);
+   print_uint(c[0] as u64); print_str(" "); print_uint(c[1] as u64);println();
+   0
+}
+
+#[test]
+fn controls() {
+    let mut g=[0usize;13];
+    let mut d=[0usize;8192];
+    for i in 0usize..12 {add(&mut g,i,i+1);}
+    // A 13-vertex path has a perfect matching after deleting 0,
+    // but deleting 1 instead leaves 0 isolated.
+    assert matchable(&g,&mut d,8190);
+    assert !matchable(&g,&mut d,8189);
+    add(&mut g,12,0);
+    let mut cache=[0usize;8192];
+    for i in 0usize..13 {
+        assert matchable(&g,&mut cache,8191 ^ bit(i));
+    }
+    // A matching in C13 containing 01 can expose 2,4,...,12 only.
+    for k in 2usize..13 {
+        assert matchable(&g,&mut cache,8188 ^ bit(k)) == (k%2==0);
+    }
+    assert size(8191)==13 && size(0)==0;
+}

@@ -1,0 +1,121 @@
+// Local registry solver exercise. Build exactly as sources/main.mkt.
+// make STORE WIDTH > INDEX  (STORE is a fresh temporary directory)
+// solve STORE INDEX ROOT [PIN_NAME]  (an optional pin requires version 2.0.0)
+use cert_text::copy;
+use cert_text::put;
+use cert_text::fill;
+use cert_value::find;
+use cert_value::first;
+use cert_value::NONE;
+use std::byte_index::compare;
+
+fn arg(i: usize) -> Vec<u8> uses alloc,env {
+    let text = match std::file_args::path_argument(i) { Some(s) => s, None => { return copy(b""); }, };
+    text
+}
+
+fn numbered(prefix: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut out = copy(&prefix);
+    cert_text::number(&mut out,i as u64);
+    out
+}
+
+fn edge(out: &mut Vec<u8>, name: &[u8], registry: &[u8]) uses alloc {
+    let dep = fill(b"{} = { registry = \"{}\", version = \"^1\" }\n",&name,&registry,b"");
+    put(&mut out,&dep);
+}
+
+fn package(store: &[u8], name: &[u8], deps: &[u8]) uses alloc,env,fs,io {
+    let mut o = src_object::empty();
+    let mut manifest = fill(b"[package]\nname = \"{}\"\nversion = \"1.0.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.1.0\"\n\n[library]\nmodules = [\"{}\"]\n",&name,&name,b"");
+    if deps.len() > 0 { put(&mut manifest,b"\n[dependencies]\n"); put(&mut manifest,&deps); }
+    src_object::add(&mut o,b"Kamotsu.toml",&manifest,false);
+    let file = fill(b"src/{}.mkt",&name,b"",b"");
+    src_object::add(&mut o,&file,b"pub fn one() -> u32 { 1 }\n",false);
+    let sha = match src_object::digest(&o) { Some(value) => value, None => { assert false; return; }, };
+    let dir = src_object::below(&store,&sha);
+    let mut problem: Vec<u8> = vec_new();
+    let ok = src_object::write_to(&o,&dir,&mut problem);
+    assert ok;
+    let row = fill(b"\n[[packages]]\nname = \"{}\"\nversion = \"1.0.0\"\nurl = \"https://github.com/example/{}\"\nrevision = \"0123456789abcdef0123456789abcdef01234567\"\nsha256 = \"{}\"\n",&name,&name,&sha);
+    print_bytes(&row);
+}
+
+fn generate(store: &[u8], width: usize) uses alloc,env,fs,io {
+    print_bytes(b"format = 1\nregistry = \"examples\"\n");
+    let mut root: Vec<u8> = vec_new();
+    for i in 0usize..width {
+        let parent = numbered(b"group",100+i);
+        edge(&mut root,&parent,b"examples");
+        let mut deps: Vec<u8> = vec_new();
+        for j in 0usize..width {
+            let name = numbered(b"component",1000+j*width+i);
+            edge(&mut deps,&name,b"examples");
+            package(&store,&name,b"");
+        }
+        let next = numbered(b"component",1000+(i+1)%width);
+        edge(&mut deps,&next,b"examples");
+        package(&store,&parent,&deps);
+    }
+    package(&store,b"app",&root);
+    edge(&mut root,b"remote",b"second");
+    package(&store,b"foreign",&root);
+}
+
+fn solve(problem: &mut Vec<u8>) uses alloc,env,fs,io,time {
+    let store = arg(2);
+    let path = arg(3);
+    let root = arg(4);
+    let bad = arg(5);
+    let extra = arg(6);
+    assert store.len() > 0 && path.len() > 0 && root.len() > 0 && extra.len() == 0;
+    let mut m = cert_value::new();
+    let at = src_index::read(&path,&mut m,&mut problem);
+    if at == NONE { return; }
+    let mut request = cert_value::new();
+    let wants = src_fetch::request(&mut request);
+    if bad.len() > 0 { let pins = find(&request,wants,b"pins"); cert_value::put_text(&mut request,pins,&bad,b"2.0.0"); }
+    // Give the resolver matching pins, so each package can be read from
+    // its local content-addressed directory without repository checkouts.
+    let mut locked = cert_value::new();
+    let held = cert_value::table(&mut locked);
+    let mut p = first(&m,find(&m,at,b"packages"));
+    while p != NONE {
+        let name = cert_value::key(&m,p);
+        let r = first(&m,p);
+        let item = cert_value::put_table(&mut locked,held,&name);
+        let version = cert_value::text(&m,find(&m,r,b"version"));
+        cert_value::put_text(&mut locked,item,b"version",&version);
+        let pin = cert_value::graft(&mut locked,&m,find(&m,r,b"pin"));
+        cert_value::member(&mut locked,item,b"pin",pin);
+        p = cert_value::next(&m,p);
+    }
+    let folder = src_fetch::parent(&path);
+    let range = copy(b"*");
+    let t = src_solve::Task { index: m, at: at, locked: locked, held: held, request: request, wants: wants, root: root, range: range,
+        kind: src_solve::ROOT_RANGE, bounds: false, store: store, folder: folder, online: false, reviewed: vec_new() };
+    let mut d = cert_value::new();
+    let mut passed = cert_value::new();
+    let lock = src_fetch::resolve_registry(&t,&mut d,&mut passed,&mut problem);
+    if lock == NONE { assert problem.len() > 0; return; }
+    let bytes = src_lock::bytes(&d,lock);
+    print_bytes(&bytes);
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let mode = arg(1);
+    if compare(&mode,b"make") == 0 {
+        let folder = arg(2);
+        let size = arg(3);
+        let extra = arg(4);
+        assert folder.len() > 0 && extra.len() == 0;
+        let width = match std::decimal::parse_u64(&size) { Some(v) => v as usize, None => { assert false; return; }, };
+        assert width >= 2 && width <= 64;
+        generate(&folder,width);
+        return;
+    }
+    assert compare(&mode,b"solve") == 0;
+    let mut problem: Vec<u8> = vec_new();
+    solve(&mut problem);
+    if problem.len() > 0 { eprint_bytes(&problem); eprint_bytes(b"\n"); assert false; }
+}

@@ -1,0 +1,162 @@
+// Independent encoders for the host caller cases. Nothing here comes from
+// the libraries under test. A case generator uses this module and has no
+// dependency, so a library cannot supply its own expected answer.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::take;
+
+/// CRC-64/XZ, reflected, one bit at a time.
+pub fn crc64(data: &[u8]) -> u64 {
+    let mut crc: u64 = u64::MAX;
+    for i in 0usize..data.len() {
+        crc = crc ^ (data[i] as u64);
+        for bit in 0usize..8 {
+            let low = crc % 2;
+            crc = crc / 2;
+            if low == 1 { crc = crc ^ 0xc96c5795d7870f42; }
+        }
+    }
+    crc ^ u64::MAX
+}
+
+/// Append the low bytes of n, least significant first.
+pub fn little(out: &mut Writer, n: u64, width: usize) uses alloc {
+    let mut left: u64 = n;
+    for i in 0usize..width {
+        let byte = [(left % 256) as u8];
+        put(&mut out, &byte);
+        left = left / 256;
+    }
+}
+
+/// Append a compact length. Each byte holds seven bits, low bits first.
+pub fn compact(out: &mut Writer, n: u64) uses alloc {
+    let mut left: u64 = n;
+    while left >= 128
+        decreases left
+    {
+        let byte = [(128 + left % 128) as u8];
+        put(&mut out, &byte);
+        left = left / 128;
+    }
+    let last = [left as u8];
+    put(&mut out, &last);
+}
+
+/// Append hexadecimal digits, or a minus sign for no bytes.
+pub fn field(out: &mut Writer, data: &[u8]) uses alloc {
+    if data.len() == 0 { put(&mut out, b"-"); } else { hex_bytes(&mut out, &data, false); }
+}
+
+/// Print what the writer holds and empty it. A generator calls this after
+/// each line. A checked append reads the whole buffer, so a short buffer
+/// keeps the cost linear.
+pub fn flush(out: &mut Writer) -> bool uses io, alloc {
+    let done = take(&mut out);
+    match done {
+        Some(bytes) => {
+            print_bytes(&bytes);
+            true
+        },
+        None => false,
+    }
+}
+
+const IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+];
+
+const SIGMA: [u8; 160] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+];
+
+// The four words that each half round mixes.
+const LANES: [usize; 32] = [
+    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    0, 5, 10, 15, 1, 6, 11, 12, 2, 7, 8, 13, 3, 4, 9, 14,
+];
+
+fn turn(x: u64, n: u32) -> u64
+    requires n > 0 && n < 64
+{
+    (x >> n) | (x <<% (64 - n))
+}
+
+/// The chain of BLAKE2b with a 32-byte digest and no key, before any block.
+pub fn blake2b_start() -> [u64; 8] {
+    let mut h: [u64; 8] = IV;
+    h[0] = h[0] ^ 0x01010020;
+    h
+}
+
+/// The sixteen little-endian words at start. Bytes past the end are zero.
+pub fn blake2b_words(data: &[u8], start: usize) -> [u64; 16] {
+    let mut m = [0u64; 16];
+    for i in 0usize..128 {
+        if start + i < data.len() {
+            m[i / 8] = m[i / 8] | ((data[start + i] as u64) <<% ((i % 8 * 8) as u32));
+        }
+    }
+    m
+}
+
+/// One BLAKE2b compression from RFC 7693. The count seen includes this block.
+pub fn blake2b_block(h: &mut [u64; 8], m: &[u64; 16], seen: usize, last: bool) {
+    let mut v = [0u64; 16];
+    for i in 0usize..8 {
+        v[i] = h[i];
+        v[i + 8] = IV[i];
+    }
+    v[12] = v[12] ^ (seen as u64);
+    if last { v[14] = v[14] ^ u64::MAX; }
+    for round in 0usize..12 {
+        for mix in 0usize..8 {
+            let a = LANES[4 * mix];
+            let b = LANES[4 * mix + 1];
+            let c = LANES[4 * mix + 2];
+            let d = LANES[4 * mix + 3];
+            let x = SIGMA[16 * (round % 10) + 2 * mix] as usize;
+            let y = SIGMA[16 * (round % 10) + 2 * mix + 1] as usize;
+            v[a] = v[a] +% v[b] +% m[x];
+            v[d] = turn(v[d] ^ v[a], 32);
+            v[c] = v[c] +% v[d];
+            v[b] = turn(v[b] ^ v[c], 24);
+            v[a] = v[a] +% v[b] +% m[y];
+            v[d] = turn(v[d] ^ v[a], 16);
+            v[c] = v[c] +% v[d];
+            v[b] = turn(v[b] ^ v[c], 63);
+        }
+    }
+    for i in 0usize..8 { h[i] = h[i] ^ v[i] ^ v[i + 8]; }
+}
+
+/// BLAKE2b with a 32-byte digest and no key.
+pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
+    let mut h = blake2b_start();
+    let mut base: usize = 0;
+    while data.len() > base + 128
+        decreases data.len() - base
+    {
+        let m = blake2b_words(&data, base);
+        base += 128;
+        blake2b_block(&mut h, &m, base, false);
+    }
+    let last = blake2b_words(&data, base);
+    blake2b_block(&mut h, &last, data.len(), true);
+    let mut out = [0u8; 32];
+    for i in 0usize..32 {
+        out[i] = ((h[i / 8] >> ((i % 8 * 8) as u32)) % 256) as u8;
+    }
+    return out;
+}

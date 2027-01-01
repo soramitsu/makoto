@@ -1,0 +1,405 @@
+// C expressions for slots, operands and places of the current function,
+// and the ownership statements that surround them.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::bad;
+use cg_unit::unsupported;
+use cg_unit::line;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::named;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f5;
+use core_ids::CONSTBIGINT_UNSIGNED;
+use core_ids::CONSTBIGINT_VALUE;
+use core_ids::CONSTVAL_BIGINT;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::CONSTVAL_UNIT;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_NAME;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PROGRAM_FILES;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_OPTION;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_VEC;
+
+pub struct Value { pub ty: u64, pub text: u64 }
+
+pub fn slot(p: &Image, u: &mut Unit, id: u64) -> Option<Value> uses alloc {
+    let f = u.cur.f;
+    if id as usize >= cg_core::local_count(&p,f) || cg_core::is_ghost(&p,f,id) {
+        bad(&mut u,b"unknown or erased executable local");
+        return None;
+    }
+    let ty = cg_types::local(&mut u.ty,&p,f,id);
+    let table = u.cur.tables[id as usize];
+    let mode = cg_core::mode_of(&p,f,id);
+    let text = if table != 0 { named(&mut u.t,b"mk_table",table-1) }
+        else { if mode == PARAMMODE_REF || mode == PARAMMODE_REFMUT {
+            let n = num(&mut u.t,id);
+            f1(&mut u.t,b"(*v#)",n)
+        } else { named(&mut u.t,b"v",id) } };
+    Some(Value { ty: ty, text: text })
+}
+
+pub fn text_of(p: &Image, u: &mut Unit, id: u64) -> Option<u64> uses alloc {
+    let v = slot(&p,&mut u,id)?;
+    Some(v.text)
+}
+
+pub fn operand(p: &Image, u: &mut Unit, o: u64) -> Option<Value> uses alloc {
+    if cg_core::is_read(&p,o) { return slot(&p,&mut u,payload(&p,o)); }
+    let c = payload(&p,o);
+    let k = tag(&p,c);
+    if k == CONSTVAL_BOOL {
+        let ty = cg_types::boolean(&mut u.ty);
+        return Some(Value { ty: ty, text: num(&mut u.t,payload(&p,c)) });
+    }
+    if k == CONSTVAL_UNIT {
+        let ty = cg_types::unit(&mut u.ty);
+        return Some(Value { ty: ty, text: lit(&mut u.t,b"(mk_unit){0}") });
+    }
+    if k == CONSTVAL_BIGINT {
+        u.layout.big = true;
+        let big = payload(&p,c);
+        let ty = cg_types::make(&mut u.ty,if get(&p,big,CONSTBIGINT_UNSIGNED) == 1 { TY_BIGUINT } else { TY_BIGINT },0,0);
+        let text = cg_big::value(&p,&mut u,get(&p,big,CONSTBIGINT_VALUE))?;
+        return Some(Value { ty: ty, text: text });
+    }
+    if k == CONSTVAL_INT {
+        let i = cg_core::int_type(&p,o);
+        // A literal can need the wide carrier without a wide local.
+        if cg_types::is_wide(i) { u.layout.wide = true; }
+        let ty = cg_types::machine(&mut u.ty,i);
+        match cg_int::literal(&mut u.t,&p,i,cg_core::int_text(&p,o)) {
+            Some(text) => { return Some(Value { ty: ty, text: text }); },
+            None => {},
+        }
+        bad(&mut u,b"invalid integer constant");
+        return None;
+    }
+    bad(&mut u,b"byte literal outside print_str");
+    None
+}
+
+pub fn operand_text(p: &Image, u: &mut Unit, o: u64) -> Option<u64> uses alloc {
+    let v = operand(&p,&mut u,o)?;
+    Some(v.text)
+}
+
+fn descriptor(p: &Image, u: &mut Unit, element: u64, base: u64, lo: u64, hi: u64) -> Option<Value> uses alloc {
+    let ty = cg_types::slice(&mut u.ty,element);
+    let c = cg_layout::name(&p,&mut u,ty)?;
+    Some(Value { ty: ty, text: f5(&mut u.t,b"((#){ .data = (#) + (#), .len = (#) - (#) })",c,base,lo,hi,lo) })
+}
+
+// The element pointer of a vector, never null. The empty vector has no
+// storage, and a lent slice points at a live object even when it is empty.
+pub fn vector_data(u: &mut Unit, element: u64, vector: u64) -> u64 uses alloc {
+    f3(&mut u.t,b"((#).ptr ? (#).ptr : &(#){0})",vector,vector,element)
+}
+
+fn field_type(p: &Image, u: &mut Unit, id: u64, i: u64) -> Option<u64> uses alloc {
+    if cg_types::def_kind(&p,id) != TYPEDEF_STRUCT { bad(&mut u,b"field of unknown struct"); return None; }
+    let fields = get(&p,cg_types::def(&p,id),STRUCTDEF_FIELDS);
+    if i as usize >= len(&p,fields) { bad(&mut u,b"unknown field"); return None; }
+    Some(cg_types::at(&mut u.ty,&p,get(&p,item(&p,fields,i as usize),FIELDDEF_TY)))
+}
+
+// An empty element object. There is none inside a one-byte empty array, so
+// this is reached only outside the domain of a release.
+fn no_element(p: &Image, u: &mut Unit, element: u64) -> Option<u64> uses alloc {
+    let c = cg_layout::name(&p,&mut u,element)?;
+    Some(f1(&mut u.t,b"(#){0}",c))
+}
+
+pub fn place(p: &Image, u: &mut Unit, at: u64) -> Option<Value> uses alloc {
+    let root = slot(&p,&mut u,cg_core::place_local(&p,at))?;
+    let mut ty = root.ty;
+    let mut text = root.text;
+    let list = cg_core::projections(&p,at);
+    let mut i = 0usize;
+    while i < len(&p,list) {
+        let proj = item(&p,list,i);
+        i += 1;
+        let k = tag(&p,proj);
+        let shape = if u.profile_02 { cg_types::base(&mut u.ty,&p,ty) } else { ty };
+        let sk = cg_types::kind(&u.ty,shape);
+        let inner = cg_types::inner(&u.ty,shape);
+        if !u.profile_02 && k != PROJ_FIELD && k != PROJ_INDEX {
+            unsupported(&mut u,b"`Deref`, `Variant` and `Range` projections");
+            return None;
+        }
+        if k == PROJ_FIELD && sk == TY_STRUCT {
+            let n = payload(&p,proj);
+            ty = field_type(&p,&mut u,inner,n)?;
+            let digits = num(&mut u.t,n);
+            text = f2(&mut u.t,b"#.f#",text,digits);
+        } else if k == PROJ_INDEX && sk == TY_ARRAY && cg_types::count(&u.ty,shape) == 0 {
+            text = no_element(&p,&mut u,inner)?;
+            ty = inner;
+        } else if k == PROJ_INDEX && (sk == TY_ARRAY || sk == TY_SLICE || (sk == TY_VEC && u.profile_02)) {
+            let id = payload(&p,proj);
+            let fixed = if u.profile_02 { 0 } else { u.cur.fixed[id as usize] };
+            let index = if fixed != 0 { num(&mut u.t,fixed-1) } else { text_of(&p,&mut u,id)? };
+            text = if sk == TY_VEC { f2(&mut u.t,b"#.ptr[#]",text,index) } else { f2(&mut u.t,b"#.data[#]",text,index) };
+            ty = inner;
+        } else if k == PROJ_DEREF && sk == TY_BOX { text = f1(&mut u.t,b"(*#)",text); ty = inner; }
+        else if k == PROJ_DEREF && sk == TY_SHARED { text = f1(&mut u.t,b"(#)->value",text); ty = inner; }
+        else if k == PROJ_VARIANT && (sk == TY_ENUM || (sk == TY_OPTION && payload(&p,proj) == 1)) {
+            // A payload is addressed only through the field that follows.
+            let variant = payload(&p,proj);
+            if i == len(&p,list) || tag(&p,item(&p,list,i)) != PROJ_FIELD {
+                bad(&mut u,b"a payload record is addressed only through a field");
+                return None;
+            }
+            let n = payload(&p,item(&p,list,i));
+            i += 1;
+            if sk == TY_OPTION {
+                if n != 0 { bad(&mut u,b"the Some payload is field 0"); return None; }
+                let niche = cg_layout::niche(&p,&mut u,shape);
+                if !niche { text = f1(&mut u.t,b"#.value",text); }
+                ty = inner;
+            } else {
+                if cg_types::def_kind(&p,inner) != TYPEDEF_ENUM { bad(&mut u,b"variant of unknown enum"); return None; }
+                let fields = cg_types::payload_list(&p,inner,variant);
+                if n as usize >= len(&p,fields) { bad(&mut u,b"unknown payload field"); return None; }
+                ty = cg_types::at(&mut u.ty,&p,item(&p,fields,n as usize));
+                let a = num(&mut u.t,variant);
+                let b = num(&mut u.t,n);
+                text = f3(&mut u.t,b"#.u.v#.f#",text,a,b);
+            }
+        } else if k == PROJ_RANGE && (sk == TY_ARRAY || sk == TY_SLICE || sk == TY_VEC) {
+            // A range is not an lvalue but a slice descriptor value. The
+            // slice is named before its element, in the order of the layouts.
+            let slice = cg_types::slice(&mut u.ty,inner);
+            cg_layout::name(&p,&mut u,slice)?;
+            let element = cg_layout::name(&p,&mut u,inner)?;
+            let r = payload(&p,proj);
+            let lo = text_of(&p,&mut u,get(&p,r,PROJRANGE_0))?;
+            let hi = text_of(&p,&mut u,get(&p,r,PROJRANGE_1))?;
+            let base = if sk == TY_VEC { vector_data(&mut u,element,text) }
+                else { if sk == TY_SLICE { f1(&mut u.t,b"(#).data",text) }
+                else { if cg_types::count(&u.ty,shape) == 0 { f1(&mut u.t,b"&(#){0}",element) } else { f1(&mut u.t,b"#.data",text) } } };
+            let d = descriptor(&p,&mut u,inner,base,lo,hi)?;
+            ty = d.ty;
+            text = d.text;
+        } else { bad(&mut u,b"invalid place projection"); return None; }
+    }
+    Some(Value { ty: ty, text: text })
+}
+
+pub struct Length { pub text: u64, pub fixed: u64 }
+// The length of a place, and its value plus one when it is an array.
+pub fn length(p: &Image, u: &mut Unit, at: u64) -> Option<Length> uses alloc {
+    let v = place(&p,&mut u,at)?;
+    let shape = if u.profile_02 { cg_types::base(&mut u.ty,&p,v.ty) } else { v.ty };
+    let k = cg_types::kind(&u.ty,shape);
+    if k == TY_ARRAY {
+        let n = cg_types::count(&u.ty,shape);
+        let digits = num(&mut u.t,n);
+        return Some(Length { text: f1(&mut u.t,b"UINT64_C(#)",digits), fixed: n+1 });
+    }
+    if k == TY_SLICE || (k == TY_VEC && u.profile_02) {
+        let text = if u.profile_02 { f1(&mut u.t,b"(#).len",v.text) } else { f1(&mut u.t,b"#.len",v.text) };
+        return Some(Length { text: text, fixed: 0 });
+    }
+    bad(&mut u,b"expected array, slice or vector place");
+    None
+}
+
+pub struct Parts { pub ty: u64, pub data: u64, pub len: u64 }
+// The element type, element pointer and length of an array, slice or vector.
+pub fn slice_parts(p: &Image, u: &mut Unit, at: u64) -> Option<Parts> uses alloc {
+    let v = place(&p,&mut u,at)?;
+    let shape = cg_types::base(&mut u.ty,&p,v.ty);
+    let k = cg_types::kind(&u.ty,shape);
+    let inner = cg_types::inner(&u.ty,shape);
+    if k == TY_ARRAY {
+        let n = cg_types::count(&u.ty,shape);
+        let digits = num(&mut u.t,n);
+        let size = f1(&mut u.t,b"UINT64_C(#)",digits);
+        if n == 0 {
+            let c = cg_layout::name(&p,&mut u,inner)?;
+            return Some(Parts { ty: inner, data: f1(&mut u.t,b"&(#){0}",c), len: size });
+        }
+        return Some(Parts { ty: inner, data: f1(&mut u.t,b"#.data",v.text), len: size });
+    }
+    if k == TY_SLICE { return Some(Parts { ty: inner, data: f1(&mut u.t,b"(#).data",v.text), len: f1(&mut u.t,b"(#).len",v.text) }); }
+    if k == TY_VEC { return Some(Parts { ty: inner, data: f1(&mut u.t,b"(#).ptr",v.text), len: f1(&mut u.t,b"(#).len",v.text) }); }
+    bad(&mut u,b"expected an array, slice or vector place");
+    None
+}
+
+// Count the copy of a managed operand that a new slot is about to hold.
+pub fn own(p: &Image, u: &mut Unit, o: u64) -> Option<()> uses alloc {
+    if cg_core::is_const(&p,o) { return Some(()); }
+    let v = slot(&p,&mut u,payload(&p,o))?;
+    let keep = cg_own::keep(&p,&mut u,v.ty,v.text)?;
+    if keep != 0 { line(&mut u,keep); }
+    Some(())
+}
+
+// The operands' values, each owned by the aggregate they are about to form.
+pub fn owned_operands(p: &Image, u: &mut Unit, list: u64) -> Option<u64> uses alloc {
+    let mut out = lit(&mut u.t,b"");
+    for i in 0usize..len(&p,list) {
+        own(&p,&mut u,item(&p,list,i))?;
+        let v = operand_text(&p,&mut u,item(&p,list,i))?;
+        out = if i == 0 { v } else { f2(&mut u.t,b"#, #",out,v) };
+    }
+    Some(out)
+}
+
+// Release the value of a managed slot that the next store replaces.
+pub fn vacate(p: &Image, u: &mut Unit, ty: u64, text: u64) -> Option<()> uses alloc {
+    let is_managed = cg_own::managed(&p,&mut u.ty,ty);
+    if !is_managed { return Some(()); }
+    let release = cg_own::release(&p,&mut u,ty,text)?;
+    if release != 0 { line(&mut u,release); }
+    Some(())
+}
+
+// Store or discard an owned result. The target is 0 when it is discarded.
+// The expression can still read the old slot.
+pub fn deliver(p: &Image, u: &mut Unit, target: u64, ty: u64, value: u64) -> Option<()> uses alloc {
+    let is_managed = cg_own::managed(&p,&mut u.ty,ty);
+    if !is_managed {
+        let s = if target != 0 { f2(&mut u.t,b"# = #;",target,value) } else { f1(&mut u.t,b"(void)#;",value) };
+        line(&mut u,s);
+        return Some(());
+    }
+    let c = cg_layout::name(&p,&mut u,ty)?;
+    cg_unit::begin_text(&mut u,b"");
+    let s = f2(&mut u.t,b"# fresh = #;",c,value);
+    line(&mut u,s);
+    if target != 0 {
+        vacate(&p,&mut u,ty,target)?;
+        let store = f1(&mut u.t,b"# = fresh;",target);
+        line(&mut u,store);
+    } else {
+        let fresh = lit(&mut u.t,b"fresh");
+        vacate(&p,&mut u,ty,fresh)?;
+    }
+    cg_unit::end(&mut u);
+    Some(())
+}
+
+// Append bytes as a C string literal. Octal escapes of fixed width encode
+// every byte, whatever the execution character set.
+fn escape(t: &mut cg_text::Text, data: &[u8]) uses alloc {
+    let ok = vec_try_reserve(&mut t.d,data.len()*4);
+    assert ok;
+    for i in 0usize..data.len() {
+        let c = data[i];
+        vec_push(&mut t.d,92);
+        vec_push(&mut t.d,48+(c >> 6));
+        vec_push(&mut t.d,48+((c >> 3) & 7));
+        vec_push(&mut t.d,48+(c & 7));
+    }
+}
+pub fn c_bytes(t: &mut cg_text::Text, data: &[u8]) -> u64 uses alloc {
+    let from = t.d.len();
+    escape(&mut t,&data);
+    let body = cg_text::since(&t,from);
+    f1(&mut t,b"\"#\"",body)
+}
+
+fn class_name(class: u64, out: &mut Vec<u8>) uses alloc {
+    if class == cg_int::BOUNDS { cg_text::put(&mut out,b"bounds"); }
+    else if class == cg_int::OVERFLOW { cg_text::put(&mut out,b"overflow"); }
+    else if class == cg_int::DIV_ZERO { cg_text::put(&mut out,b"div_zero"); }
+    else if class == cg_int::SHIFT { cg_text::put(&mut out,b"shift"); }
+    else if class == cg_int::UNREACHABLE { cg_text::put(&mut out,b"unreachable"); }
+    else { cg_text::put(&mut out,b"variant"); }
+}
+
+// Append `file:lo..hi` of a span, or the place of generated code.
+pub fn location(p: &Image, span: u64, out: &mut Vec<u8>) -> bool uses alloc {
+    let file = get(&p,span,SPAN_FILE);
+    if file == 4294967295 { cg_text::put(&mut out,b"<generated>"); return true; }
+    let files = get(&p,p.root,PROGRAM_FILES);
+    if file as usize >= len(&p,files) { return false; }
+    let id = item(&p,files,file as usize) as usize;
+    cg_text::put(&mut out,&p.bytes[p.starts[id]..p.starts[id+1]]);
+    cg_text::put(&mut out,b":");
+    cg_text::put_num(&mut out,get(&p,span,SPAN_LO));
+    cg_text::put(&mut out,b"..");
+    cg_text::put_num(&mut out,get(&p,span,SPAN_HI));
+    true
+}
+
+fn put_text(p: &Image, out: &mut Vec<u8>, id: u64) uses alloc {
+    cg_text::put(&mut out,&p.bytes[p.starts[id as usize]..p.starts[(id as usize)+1]]);
+}
+
+// Stop the program at this statement when the predicate holds. 0 is always.
+pub fn fault(p: &Image, u: &mut Unit, s: u64, class: u64, predicate: u64) -> Option<()> uses alloc {
+    // Each statement raises at most one obligation of each fault class.
+    let mut message: Vec<u8> = vec_new();
+    let q = get(&p,u.cur.f,FUNC_NAME);
+    put_text(&p,&mut message,get(&p,q,QNAME_MODULE));
+    cg_text::put(&mut message,b"::");
+    put_text(&p,&mut message,get(&p,q,QNAME_NAME));
+    cg_text::put(&mut message,b"#s");
+    cg_text::put_num(&mut message,cg_core::site(&p,s));
+    cg_text::put(&mut message,b".");
+    class_name(class,&mut message);
+    cg_text::put(&mut message,b".1 ");
+    let known = location(&p,cg_core::span(&p,s),&mut message);
+    if !known { bad(&mut u,b"unknown span file"); return None; }
+    cg_text::put(&mut message,b"\n");
+    if predicate != 0 {
+        let test = f1(&mut u.t,b"if (#)",predicate);
+        cg_unit::begin(&mut u,test);
+    }
+    if u.cur.route != 0 { cg_unit::text(&mut u,b"mk_commit_copy(pending);"); }
+    u.checked_fault = true;
+    let bytes = c_bytes(&mut u.t,&message);
+    let size = num(&mut u.t,message.len() as u64);
+    let status = num(&mut u.t,100+class);
+    let call = f3(&mut u.t,b"mk_checked_fault(#, #, #);",bytes,size,status);
+    line(&mut u,call);
+    if predicate != 0 { cg_unit::end(&mut u); }
+    Some(())
+}
+
+// The value of an operation, after its fault tests in a checked build.
+pub fn operation(p: &Image, u: &mut Unit, s: u64, op: &cg_int::Operation) -> Option<u64> uses alloc {
+    if !u.release && !cg_unit::ranged(&u,cg_core::site(&p,s)) {
+        if op.class != 0 { fault(&p,&mut u,s,op.class,op.fails)?; }
+        if op.class2 != 0 { fault(&p,&mut u,s,op.class2,op.fails2)?; }
+    }
+    Some(op.value)
+}

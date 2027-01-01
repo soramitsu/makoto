@@ -1,0 +1,337 @@
+use learn_minimize_block_costs::{at, back, below, is_last, less, low, max, min, widest};
+use learn_minimize_block_cycles::{
+    BLOCK,
+    DELAYED_REGROUP,
+    FITTED,
+    LONG_CYCLE,
+    PREVIEW_BATCH,
+    PREVIEW_ROWS,
+    RECHECK,
+    RECOVERY_DIRECTIONS,
+    REGROUP,
+    REVIEW_BATCH,
+    WIDE_HALF_CYCLE,
+    WIDTH,
+    WINDOW,
+    halfway,
+    moved,
+    turned,
+};
+use learn_minimize_block_model::midpoint;
+use learn_minimize_block_table::PROBES;
+
+/// The cycle that a sparse start recovers with.
+const RECOVERED: Cycle = Cycle { radius: 45, stride: 140, period: 64 };
+
+/// Row `i` of the projection search is row `start + i` of the log.
+fn row(costs: &[u128], s: State, i: usize) -> u128
+    requires i <= 0x100000000000000
+{
+    at(&costs, s.start + i)
+}
+
+fn least(costs: &[u128], s: State, a: usize, b: usize) -> u128
+    requires a <= 0x100000000000000 && b <= 0x100000000000000
+{
+    low(&costs, s.start + a, s.start + b)
+}
+
+/// How many probes in a range of the projection search beat the midpoint of the box.
+fn wins(costs: &[u128], s: State, a: usize, b: usize) -> usize
+    requires a <= 0x100000000000000 && b <= 0x100000000000000
+    ensures result <= costs.len()
+{
+    below(&costs, s.start + a, s.start + b, at(&costs, 0))
+}
+
+pub fn review_early(costs: &[u128], s: State, best: usize) -> Option<Change> {
+    let n: usize = costs.len();
+    if n == 0 || n < s.start + PROBES {
+        return None;
+    }
+    if s.batch == 1 {
+        return first_batch(&costs, s, best);
+    }
+    let prior: u128 = if best < s.start { at(&costs, best) } else { low(&costs, 0, s.start) };
+    if s.batch == 2 {
+        return second_batch(&costs, s, best, prior);
+    }
+    if s.batch == 6 && drifted(&costs, s, prior) {
+        return moved(best, DELAYED_REGROUP);
+    }
+    let first_low: u128 = least(&costs, s, 0, PROBES);
+    let saved: usize = (if s.deferred { 1 } else { 0 }) + (if s.preview { 1 } else { 0 });
+    if first_low <= prior || first_low >= at(&costs, 0) {
+        return None;
+    }
+    let rows: usize = back(n, s.start);
+    let whole: usize = s.batch * WIDTH;
+    if rows > whole || whole - rows != saved {
+        return None;
+    }
+    if s.batch == 6 {
+        return sixth_batch(&costs, s, best, prior);
+    }
+    if s.deferred {
+        return None;
+    }
+    if s.batch == PREVIEW_BATCH + 1 && continued(&costs, s, prior) && is_last(&costs, best) {
+        return turned(DELAYED_REGROUP);
+    }
+    later(&costs, s, best, prior)
+}
+
+fn first_batch(costs: &[u128], s: State, best: usize) -> Option<Change> {
+    let last: usize = back(costs.len(), 1);
+    let fit: u128 = at(&costs, last);
+    let center: u128 = at(&costs, 0);
+    let first_low: u128 = least(&costs, s, 0, PROBES);
+    let recent: bool = best >= back(s.start, PROBES);
+    let initial: u128 = low(&costs, 0, 3);
+    let joint: u128 = low(&costs, 3 + BLOCK, FITTED);
+    // Both initial joint trials lost to every anchor, and even the fit beating all its probes
+    // lost to the midpoint. Restart around the recent local winner.
+    if first_low > fit && fit > center && recent && best < s.start && center == initial {
+        if joint > max(at(&costs, 1), at(&costs, 2)) {
+            return moved(best, REGROUP);
+        }
+    }
+    if first_low <= center {
+        return None;
+    }
+    // Despite an uphill batch the fit gained less than half as much as a recent local winner.
+    // Return to that point only after the fit confirmed the initial joint gain.
+    if fit < center && recent && fit > midpoint(center, at(&costs, best)) {
+        // If the last local trial set a record, the uphill probes give little support for leaving
+        // it altogether.
+        if s.start > 0 && best == s.start - 1 {
+            return halfway(last, best, REGROUP);
+        }
+        if fit < joint && widest(&costs, 3, 3 + BLOCK, initial) < less(initial, joint) {
+            return moved(best, Cycle { radius: 50, stride: 125, period: 64 });
+        }
+    }
+    // All probes lost to the midpoint despite a better corner and a subsequent local record. A
+    // fit near the top of this weak batch supports keeping half the local displacement.
+    if min(at(&costs, 1), at(&costs, 2)) < center && best >= FITTED {
+        let beaten: usize = below(&costs, s.start, s.start + PROBES, fit);
+        if beaten >= 1 && beaten < PROBES / 4 {
+            return halfway(0, best, REGROUP);
+        }
+    }
+    None
+}
+
+/// Very few local wins and a completely losing first batch. Retain the new record or move halfway
+/// back towards it.
+fn second_batch(costs: &[u128], s: State, best: usize, prior: u128) -> Option<Change> {
+    let last: usize = back(costs.len(), 1);
+    let fit: u128 = at(&costs, last);
+    let center: u128 = at(&costs, 0);
+    if back(costs.len(), s.start) != 2 * WIDTH || least(&costs, s, 0, PROBES) <= center {
+        return None;
+    }
+    if row(&costs, s, PROBES) <= center || fit >= center {
+        return None;
+    }
+    if below(&costs, FITTED, s.start, center) >= PROBES {
+        return None;
+    }
+    let second_low: u128 = least(&costs, s, WIDTH, 2 * WIDTH - 1);
+    let count: usize = wins(&costs, s, WIDTH, 2 * WIDTH - 1);
+    if second_low >= prior || count > PROBES / 4 {
+        return None;
+    }
+    if is_last(&costs, best) {
+        return turned(REGROUP);
+    }
+    if fit <= second_low || count < 3 {
+        return None;
+    }
+    halfway(last, best, RECOVERED)
+}
+
+/// If three entire batches lost to the midpoint while the second and third fits set records, the
+/// probes alone give poor guidance. On a later reversal, keep the measured winner.
+fn drifted(costs: &[u128], s: State, prior: u128) -> bool {
+    let center: u128 = at(&costs, 0);
+    let second: u128 = row(&costs, s, 2 * WIDTH - 1);
+    let third: u128 = row(&costs, s, 3 * WIDTH - 1);
+    if back(costs.len(), s.start) != 6 * WIDTH || least(&costs, s, 0, PROBES) <= center {
+        return false;
+    }
+    if row(&costs, s, PROBES) <= center || least(&costs, s, WIDTH, 2 * WIDTH - 1) <= center {
+        return false;
+    }
+    if least(&costs, s, 2 * WIDTH, 3 * WIDTH - 1) <= center {
+        return false;
+    }
+    second < prior
+        && third < second
+        && at(&costs, back(costs.len(), 1)) > row(&costs, s, 5 * WIDTH - 1)
+}
+
+/// The skipped first center shifts the second batch by one. The preview during the fourth batch
+/// uses that saved call.
+fn sixth_batch(costs: &[u128], s: State, best: usize, prior: u128) -> Option<Change> {
+    let last: usize = back(costs.len(), 1);
+    let fit: u128 = at(&costs, last);
+    let center: u128 = at(&costs, 0);
+    let first_low: u128 = least(&costs, s, 0, PROBES);
+    let second_low: u128 = least(&costs, s, PROBES, 2 * PROBES);
+    let fourth: usize = back(costs.len(), 2 * WIDTH + 1);
+    let preview: usize = back(fourth, PROBES - PREVIEW_ROWS + 1);
+    let fourth_fit: u128 = at(&costs, fourth);
+    let seen: u128 = at(&costs, preview);
+    let support: usize = wins(&costs, s, 0, PROBES);
+    // A lone useful probe led to a second-batch record and a winning preview. Recover if the
+    // sixth fit lost ground.
+    if !s.deferred && support == 1 && second_low < prior && fourth_fit < fit {
+        if seen < low(&costs, s.start, preview) && seen < low(&costs, preview + 1, fourth + 1) {
+            return halfway(last, best, DELAYED_REGROUP);
+        }
+    }
+    // Two sparse batches, weaker second probes, and a fourth fit worse than both its preview and
+    // the third fit. Wait for a center that recovers to within the first gain of the incumbent.
+    let useful: usize = below(&costs, s.start, s.start + 2 * PROBES, center);
+    if first_low >= second_low || useful > PROBES / 2 {
+        return None;
+    }
+    if fourth_fit <= max(at(&costs, back(fourth, WIDTH + 1)), seen) || fit >= first_low {
+        return None;
+    }
+    if fit <= prior || less(fit, prior) >= less(center, first_low) {
+        return None;
+    }
+    turned(RECOVERED)
+}
+
+/// The best probe weakened across two equally sparse batches. Trust the fits if the third beat
+/// all its probes and the preview and fourth fit continued the improvement.
+fn continued(costs: &[u128], s: State, prior: u128) -> bool {
+    let support: usize = wins(&costs, s, 0, PROBES);
+    let second: u128 = row(&costs, s, 2 * PROBES);
+    let third: u128 = row(&costs, s, 3 * PROBES + 1);
+    let preview: u128 = at(&costs, RECHECK - 1);
+    if least(&costs, s, PROBES, 2 * PROBES) <= least(&costs, s, 0, PROBES) || support > 2 {
+        return false;
+    }
+    if wins(&costs, s, PROBES, 2 * PROBES) != support || second >= prior || third >= second {
+        return false;
+    }
+    if third >= least(&costs, s, 2 * PROBES + 1, 3 * PROBES + 1) || preview >= third {
+        return false;
+    }
+    at(&costs, back(costs.len(), 1)) < preview
+}
+
+/// What the reviews from the third batch on read from the first three.
+#[derive(Copy)]
+struct Batches {
+    first_low: u128,
+    second_low: u128,
+    third_low: u128,
+    second_fit: u128,
+    third_fit: u128,
+    support: usize,
+    second_wins: usize,
+    third_wins: usize,
+}
+
+fn later(costs: &[u128], s: State, best: usize, prior: u128) -> Option<Change> {
+    let b = Batches {
+        first_low: least(&costs, s, 0, PROBES),
+        second_low: least(&costs, s, PROBES, 2 * PROBES),
+        third_low: least(&costs, s, 2 * PROBES + 1, 3 * PROBES + 1),
+        second_fit: row(&costs, s, 2 * PROBES),
+        third_fit: row(&costs, s, 3 * PROBES + 1),
+        support: wins(&costs, s, 0, PROBES),
+        second_wins: wins(&costs, s, PROBES, 2 * PROBES),
+        third_wins: wins(&costs, s, 2 * PROBES + 1, 3 * PROBES + 1),
+    };
+    if b.second_low >= b.first_low {
+        return None;
+    }
+    let newest: bool = is_last(&costs, best);
+    // After two equally sparse batches the best probe improved but still trailed the local
+    // winner. Regroup immediately on reversal, or keep a strong fit once it sets a new record.
+    if prior < b.second_low && b.support <= 2 && b.second_wins == b.support {
+        let center: u128 = at(&costs, 0);
+        if s.batch == PREVIEW_BATCH && b.third_low > b.second_low && b.second_fit < center {
+            if b.third_fit > center {
+                return turned(WIDE_HALF_CYCLE);
+            }
+        }
+        if s.batch == REVIEW_BATCH && b.second_fit < b.second_low && b.third_fit > b.second_fit {
+            if newest {
+                return turned(DELAYED_REGROUP);
+            }
+        }
+    }
+    if s.batch == PREVIEW_BATCH {
+        return third_batch(b, prior);
+    }
+    // Look for improving fits against worsening probe winners through the preview. Restart if the
+    // last record fit stalled.
+    if s.batch == PROBES && best == back(costs.len(), 1 + WIDTH) && b.support >= PROBES / 2 {
+        let fourth: u128 = row(&costs, s, 4 * WIDTH - 1);
+        let probes: u128 = least(&costs, s, 3 * WIDTH - 1, 4 * WIDTH - 1);
+        if b.second_low > prior && b.third_low > b.second_low && b.third_fit < b.second_fit {
+            if fourth < b.third_fit && probes > b.third_low {
+                return turned(WIDE_HALF_CYCLE);
+            }
+        }
+    }
+    if b.third_low >= b.second_low || b.second_fit >= b.first_low {
+        return None;
+    }
+    // Progressively better probe winners. For an early switch require the preview and full fit to
+    // confirm a third-fit record.
+    let ready: bool = if s.batch == 4 {
+        newest && at(&costs, RECHECK - 1) < b.third_fit && confirmed_early(b, prior)
+    } else {
+        sparse_later(b, prior, s.batch == REVIEW_BATCH, newest, best < back(costs.len(), 3 * WIDTH))
+    };
+    if ready { turned(DELAYED_REGROUP) } else { None }
+}
+
+/// Support grew after a sparse start. The second probes caught the local winner one batch before
+/// the fits did. Use a longer cycle if support is still sparse and the probes lead. Refresh sooner
+/// if the probes fall back.
+fn third_batch(b: Batches, prior: u128) -> Option<Change> {
+    if b.support >= PROBES / 4 || b.second_low >= prior || b.second_fit <= prior {
+        return None;
+    }
+    if b.third_fit >= prior || b.second_wins <= b.support || b.third_wins <= b.second_wins {
+        return None;
+    }
+    if b.third_wins <= PROBES / 4 && b.third_low < b.second_low && b.third_low < b.third_fit {
+        return turned(LONG_CYCLE);
+    }
+    if b.second_low < b.third_fit && b.third_fit < b.third_low {
+        return turned(RECOVERY_DIRECTIONS);
+    }
+    None
+}
+
+fn confirmed_early(b: Batches, prior: u128) -> bool {
+    if prior >= b.third_low || prior >= b.second_fit || b.second_fit >= b.second_low {
+        return false;
+    }
+    if b.third_fit >= prior || b.support >= PROBES / 2 {
+        return false;
+    }
+    b.support < b.second_wins && b.third_wins < b.second_wins
+}
+
+/// Revisit sparse starts after three stalled batches, or keep a winning fit when even a lone
+/// probe led to records.
+fn sparse_later(b: Batches, prior: u128, review: bool, newest: bool, stalled: bool) -> bool {
+    if b.third_low >= prior || b.support >= PROBES / 4 || b.second_wins >= PROBES / 2 {
+        return false;
+    }
+    if review {
+        return b.second_fit > prior && b.third_fit > b.first_low && stalled;
+    }
+    b.support == 1 && b.second_low < prior && b.third_fit < b.third_low && newest
+}

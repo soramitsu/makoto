@@ -1,0 +1,137 @@
+// The back end's own preludes at the start of a unit, each in its slot. The
+// cases are those of the Rust recipe. check.sh screens whole programs and
+// the forms that stand anywhere.
+use cert_text::copy;
+use cert_text::put;
+use rc_base::starts;
+
+const CLEARING: [u8; 98] = b"static __attribute__((noinline, disable_tail_calls, zero_call_used_regs(\"all\"))) int mk_fn5(void);";
+const MAIN: [u8; 29] = b"int main(void) { return 0; }\n";
+
+fn passes(text: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let good = rc_screen::check(&text,&mut list);
+    if good { return diag::count(&list) == 0; }
+    assert rc_stand_in_test::once(&list,b"C0712",b"unsupported compiler input in generated C");
+    false
+}
+
+// The files with these names, one after another. `|` is an empty line.
+fn text_of(names: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < 40 decreases 40-i {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        if name[0] == 124 { put(&mut out,b"\n"); } else {
+            let before = out.len();
+            cg_files::add(&mut out,&name);
+            assert out.len() > before;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn replaced(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut found = false;
+    while i < text.len() decreases text.len()-i {
+        if starts(&text[i..text.len()],&from) && from.len() > 0 { put(&mut out,&to); i += from.len(); found = true; continue; }
+        cert_text::byte(&mut out,text[i]);
+        i += 1;
+    }
+    assert found;
+    out
+}
+
+// The unit passes, and with one text of a prelude changed it does not.
+fn slot(names: &[u8], from: &[u8], to: &[u8]) -> bool uses alloc {
+    let head = text_of(b"header |");
+    let rest = text_of(&names);
+    let mut unit = copy(&head);
+    put(&mut unit,&rest);
+    put(&mut unit,b"\n");
+    if !passes(&unit) { return false; }
+    let other = replaced(&unit,&from,&to);
+    !passes(&other)
+}
+
+#[test]
+fn compiler_inputs_are_closed() uses alloc {
+    let lines = b"#include <time.h>\n#include \"other.h\"\n#define FLAG 1\nint foo(void) { return __LINE__; }\nvoid f(void) { asm(\"\"); }\n_Pragma(\"once\")\n#include_next <stdio.h>\n#embed \"data\"\n#pragma clang module import other\n#include <stdio.h> /* extra */";
+    for i in 0usize..10 { let line = cert_text::line(&lines,i); assert line.len() > 0 && !passes(&line); }
+    assert passes(b"#include <stdint.h>\nint main(void){ return 0; }");
+    // The two declarations with an attribute, in their exact form.
+    assert passes(b"static inline __attribute__((always_inline)) int mk_fn5(void);") && !passes(b"static inline __attribute__((constructor)) int mk_fn5(void);");
+    assert !passes(b"static inline __attribute__((always_inline)) __attribute__((constructor)) int mk_fn5(void);");
+    let fewer = replaced(&CLEARING,b"noinline, ",b"");
+    let used = replaced(&CLEARING,b"\"all\"",b"\"used\"");
+    assert passes(&CLEARING) && !passes(&fewer) && !passes(&used);
+}
+
+#[test]
+fn a_prelude_has_its_exact_bytes() uses alloc {
+    // The guard of the register clearing stands before the code it guards.
+    for i in 0usize..2 {
+        let names = rc_base::either(i == 0,b"header | atomic_prelude clear_registers_guard |",b"header | clear_registers_guard |");
+        let mut unit = text_of(&names);
+        put(&mut unit,&CLEARING);
+        let other = replaced(&unit,b"__aarch64__",b"__arm__");
+        assert passes(&unit) && !passes(&other);
+    }
+    let guard = text_of(b"clear_registers_guard");
+    let late = cert_text::fill(b"{}\n{}",&CLEARING,&guard,b"");
+    assert !passes(&late);
+    let prelude = b"utf8.c | crc64.c | parallel.c";
+    assert slot(&prelude,b"mk_utf8_scalar",b"other") && slot(&prelude,b"#define MK_CRC64_1",b"#define OTHER_1");
+    let head = text_of(b"header | utf8.c | crc64.c | parallel.c");
+    let more = cert_text::fill(b"{}\n#define EXTRA 1",&head,b"",b"");
+    assert passes(&head) && !passes(&more);
+    assert slot(b"| interleave_target",b"__arm64__",b"__OTHER__") && slot(b"| interleave_target parallel.c",b"__arm64__",b"__OTHER__");
+    assert slot(b"owned_stdin",b"flockfile(stdin)",b"flockfile(stdout)");
+    let tested = b"MK_SHA256_TEST_PORTABLE";
+    assert slot(b"sha256.c",&tested,b"MK_CHANGED") && slot(b"crc16.c sha256.c",&tested,b"MK_CHANGED");
+    assert slot(b"unroll.h",b"unroll(full)",b"unroll(disable)") && slot(b"sha256.c unroll.h",b"unroll(full)",b"unroll(disable)");
+    assert slot(b"checked_product.h",b"limit / left",b"left / limit");
+    assert slot(b"checked_sum.h",b"__builtin_sub_overflow",b"__builtin_trap") && slot(b"checked_product.h checked_sum.h",b"__builtin_sub_overflow",b"__builtin_trap");
+    let unused = b"((unused))";
+    assert slot(b"local_declarations",&unused,b"((constructor))") && slot(b"sha256.c local_declarations",&unused,b"((constructor))") && slot(b"unroll.h local_declarations",&unused,b"((constructor))");
+}
+
+#[test]
+fn checksums_share_a_unit_in_their_order() uses alloc {
+    for i in 0usize..12 {
+        let mut names = copy(b"header |");
+        if i%2 == 1 { put(&mut names,b" utf8.c"); }
+        put(&mut names,b" |");
+        if i/2%3 > 0 { put(&mut names,b" crc64.c"); }
+        if i/2%3 == 2 { put(&mut names,b" copy_crc.c"); }
+        if i > 5 { put(&mut names,b" crc16.c"); }
+        put(&mut names,b" | parallel.c");
+        let unit = text_of(&names);
+        assert passes(&unit);
+        if i > 5 { let other = replaced(&unit,b"#define MK_CCITT_B1",b"#define OTHER_B1"); assert !passes(&other); }
+    }
+}
+
+#[test]
+fn wide_integers_come_before_the_atomics() uses alloc {
+    let all = b"header | | wide_prelude atomic_prelude\nheader | | atomic_prelude wide_prelude\nheader | | wide_prelude atomic_prelude atomic_prelude\nheader | | wide_prelude atomic_prelude wide_prelude\nheader | | wide_prelude\nheader | | atomic_prelude";
+    for i in 0usize..6 {
+        let names = cert_text::line(&all,i);
+        let mut unit = text_of(&names);
+        put(&mut unit,&MAIN);
+        assert passes(&unit) == (i == 0 || i > 3);
+    }
+    // After the slot neither is a prelude.
+    for i in 0usize..2 {
+        let mut unit = text_of(b"header | | wide_prelude atomic_prelude");
+        put(&mut unit,&MAIN);
+        let name = rc_base::either(i == 0,b"wide_prelude",b"atomic_prelude");
+        let again = text_of(&name);
+        put(&mut unit,&again);
+        assert !passes(&unit);
+    }
+}

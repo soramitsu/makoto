@@ -1,0 +1,246 @@
+// A wire is a Boolean constant, an input (2 + 64*column + bit), or a
+// node index plus NODE. The input layout permits at most 131072 columns.
+pub const NODE: usize = 8388610;
+pub struct Graph {
+    pub tables: Vec<u8>, pub starts: Vec<usize>,
+    pub maps: Vec<usize>, pub pins: Vec<usize>, pub offsets: Vec<usize>,
+    pub roots: Vec<usize>, pub parents: Vec<usize>,
+}
+
+pub fn empty() -> Graph uses alloc {
+    let mut g = Graph { tables: vec_new(), starts: vec_new(), maps: vec_new(),
+        pins: vec_new(), offsets: vec_new(), roots: vec_new(), parents: vec_new() };
+    assert vec_try_reserve(&mut g.starts,1) && vec_try_reserve(&mut g.offsets,1);
+    vec_push(&mut g.starts,0usize);
+    vec_push(&mut g.offsets,0usize);
+    g
+}
+
+// Align pins by descending positive co-occurrence. Equal counts retain
+// their original order. Match both the table and the wiring before reusing
+// a node. Two nodes may share a table but have different inputs.
+fn intern(g: &mut Graph, pins: &[usize], table: &[u8]) -> Option<usize> uses alloc {
+    let mut weights = [0usize;10];
+    let mut order = [0usize;10];
+    for j in 0usize..pins.len() {
+        let bit = 1usize << (j as u32);
+        let mut weight = 0usize;
+        for i in 0usize..table.len() {
+            if i & bit != 0 && table[i] != 0 { weight += 1; }
+        }
+        let mut at = j;
+        while at > 0 && weights[at-1] < weight {
+            weights[at] = weights[at-1];
+            order[at] = order[at-1];
+            at -= 1;
+        }
+        weights[at] = weight;
+        order[at] = j;
+    }
+    let mut values = [0u8;1024];
+    for x in 0usize..table.len() {
+        let mut y = 0usize;
+        for j in 0usize..pins.len() {
+            y |= ((x >> (j as u32)) & 1) << (order[j] as u32);
+        }
+        values[x] = table[y];
+    }
+    let mut id = 0usize;
+    while id+1 < g.starts.len() {
+        if std::bytes::equal(&g.tables[g.starts[id]..g.starts[id+1]],&values[0..table.len()]) { break; }
+        id += 1;
+    }
+    if id+1 == g.starts.len() {
+        if !vec_try_reserve(&mut g.starts,1) || !std::bytes::append(&mut g.tables,&values[0..table.len()]) {
+            return None;
+        }
+        let end = g.tables.len();
+        vec_push(&mut g.starts,end);
+    } else {
+        for i in 0usize..g.maps.len() {
+            if g.maps[i] != id { continue; }
+            let mut same = true;
+            for j in 0usize..pins.len() {
+                if g.pins[g.offsets[i]+j] != pins[order[j]] { same = false; break; }
+            }
+            if same { return Some(NODE+i); }
+        }
+    }
+    if !vec_try_reserve(&mut g.maps,1) || !vec_try_reserve(&mut g.offsets,1)
+        || !vec_try_reserve(&mut g.pins,pins.len()) { return None; }
+    let index = g.maps.len();
+    for j in 0usize..pins.len() { vec_push(&mut g.pins,pins[order[j]]); }
+    let end = g.pins.len();
+    vec_push(&mut g.offsets,end);
+    vec_push(&mut g.maps,id);
+    Some(NODE+index)
+}
+
+fn build(g: &mut Graph, pins: &[usize], table: &[u8], fuel: usize) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if pins.len() == 0 { return Some(table[0] as usize); }
+    if pins.len() == 1 && table[0] == 0 && table[1] == 1 { return Some(pins[0]); }
+    if fuel == 0 { return None; }
+    let mut inner = [0u8;512];
+    let mut outer = [0u8;512];
+    let mask = factor::find(&table,&mut inner,&mut outer);
+    if mask == 0 { return intern(&mut g,&pins,&table); }
+    let mut first = [0usize;10];
+    let mut second = [0usize;10];
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for j in 0usize..pins.len() {
+        if (mask >> (j as u32)) & 1 != 0 { first[a] = pins[j]; a += 1; }
+        else { second[b] = pins[j]; b += 1; }
+    }
+    let n = 1usize << (a as u32);
+    let wire = build(&mut g,&first[0..a],&inner[0..n],fuel-1)?;
+    second[b] = wire;
+    build(&mut g,&second[0..b+1],&outer[0..2*table.len()/n],fuel-1)
+}
+
+pub fn valid(g: &Graph) -> bool {
+    let n = g.maps.len();
+    let width = g.roots.len();
+    // Each split replaces at least two pins with one. A ten-input tree
+    // has at most nine internal nodes, a unary map at most one.
+    if width == 0 || width > 64 || n > 9*width || g.parents.len() != width
+        || g.offsets.len() != n+1 || g.offsets[0] != 0 || g.offsets[n] != g.pins.len()
+        || g.starts.len() == 0 || g.starts.len() > n+1 || g.starts[0] != 0
+        || g.starts[g.starts.len()-1] != g.tables.len() { return false; }
+    for i in 1usize..g.starts.len() {
+        if g.starts[i] <= g.starts[i-1] || g.starts[i]-g.starts[i-1] > 1024 { return false; }
+    }
+    for i in 0usize..g.tables.len() { if g.tables[i] > 1 { return false; } }
+    for i in 0usize..n {
+        let a = g.offsets[i];
+        let b = g.offsets[i+1];
+        let id = g.maps[i];
+        if b <= a || b > g.pins.len() || b-a > 10 || id >= g.starts.len()-1
+            || g.starts[id+1]-g.starts[id] != 1usize << ((b-a) as u32) { return false; }
+        for j in a..b { if g.pins[j] >= NODE+i { return false; } }
+    }
+    for i in 0usize..width {
+        if g.roots[i] >= NODE+n || g.parents[i] > 10 { return false; }
+    }
+    true
+}
+
+fn read(wire: usize, row: &[u64], work: &[u64]) -> Option<u64> {
+    if wire < 2 { return Some(wire as u64); }
+    if wire >= NODE {
+        if wire-NODE >= work.len() { return None; }
+        return Some(work[wire-NODE]);
+    }
+    let col = (wire-2)/64;
+    if col >= row.len() { return None; }
+    Some((row[col] >> (((wire-2)%64) as u32)) & 1)
+}
+
+// A fitted graph is validated once before prediction. The caller shares
+// its scratch buffer across all rows and only earlier slots can be read.
+pub fn predict(g: &Graph, row: &[u64], work: &mut [u64]) -> Option<u64> {
+    if work.len() < g.maps.len() { return None; }
+    for i in 0usize..g.maps.len() {
+        let mut address = 0usize;
+        let start = g.offsets[i];
+        for j in start..g.offsets[i+1] {
+            let signal = read(g.pins[j],&row,&work[0..i])?;
+            address |= (signal as usize) << ((j-start) as u32);
+        }
+        work[i] = g.tables[g.starts[g.maps[i]]+address] as u64;
+    }
+    let mut value = 0u64;
+    for j in 0usize..g.roots.len() {
+        let bit = read(g.roots[j],&row,&work[0..g.maps.len()])?;
+        value |= bit << (j as u32);
+    }
+    Some(value)
+}
+
+pub fn depth(g: &Graph) -> usize uses alloc {
+    let mut levels: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut levels,g.maps.len());
+    let mut maximum = 0usize;
+    for i in 0usize..g.maps.len() {
+        let mut level = 1usize;
+        for j in g.offsets[i]..g.offsets[i+1] {
+            let pin = g.pins[j];
+            if pin >= NODE && levels[pin-NODE] >= level { level = levels[pin-NODE]+1; }
+        }
+        vec_push(&mut levels,level);
+        if level > maximum { maximum = level; }
+    }
+    maximum
+}
+
+pub fn active(g: &Graph) -> Vec<usize> uses alloc {
+    let mut bits: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut bits,g.roots.len()+g.pins.len());
+    for i in 0usize..g.roots.len()+g.pins.len() {
+        let wire = if i < g.roots.len() { g.roots[i] } else { g.pins[i-g.roots.len()] };
+        if wire < 2 || wire >= NODE { continue; }
+        let bit = wire-2;
+        let mut pos = 0usize;
+        let mut end = bits.len();
+        while pos < end {
+            let mid = (pos+end)/2;
+            if bits[mid] < bit { pos = mid+1; } else { end = mid; }
+        }
+        if pos < bits.len() && bits[pos] == bit { continue; }
+        let mut j = bits.len();
+        vec_push(&mut bits,bit);
+        while j > pos { bits[j] = bits[j-1]; j -= 1; }
+        bits[pos] = bit;
+    }
+    bits
+}
+
+// Only build tables after support inference has proved full coverage.
+// Re-evaluate the whole training set before exposing the fitted graph.
+pub fn fit(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+           g: &mut Graph) -> usize uses alloc {
+    if g.roots.len() != 0 || g.maps.len() != 0 || g.parents.len() != 0 || g.pins.len() != 0
+        || g.tables.len() != 0 || g.starts.len() != 1 || g.starts[0] != 0
+        || g.offsets.len() != 1 || g.offsets[0] != 0 { return forest::BUFFER; }
+    let mut s = support::empty();
+    let problem = support::infer(&rows,&widths,&labels,output,&mut s);
+    if problem != 0 { return problem; }
+    if !vec_try_reserve(&mut g.roots,output) || !vec_try_reserve(&mut g.parents,output) { return forest::SPACE; }
+    let mut table = [0u8;1024];
+    let mut wires = [0usize;10];
+    for bit in 0usize..output {
+        let count = s.offsets[bit+1]-s.offsets[bit];
+        for j in 0usize..count { wires[j] = 2+s.bits[s.offsets[bit]+j]; }
+        for i in 0usize..labels.len() {
+            let mut index = 0usize;
+            for j in 0usize..count {
+                let pin = wires[j]-2;
+                let value = rows[i*widths.len()+pin/64];
+                index |= (((value >> ((pin%64) as u32)) & 1) as usize) << (j as u32);
+            }
+            table[index] = ((labels[i] >> (bit as u32)) & 1) as u8;
+        }
+        let size = 1usize << (count as u32);
+        let root = match build(&mut g,&wires[0..count],&table[0..size],10) {
+            Some(w) => w, None => { return forest::SPACE; },
+        };
+        vec_push(&mut g.parents,count);
+        vec_push(&mut g.roots,root);
+    }
+    if !valid(&g) { return forest::BUFFER; }
+    let mut scratch = [0u64;576];
+    for i in 0usize..labels.len() {
+        let start = i*widths.len();
+        if predict(&g,&rows[start..start+widths.len()],&mut scratch) != Some(labels[i]) { return REPLAY; }
+    }
+    0
+}
+
+pub const REPLAY: usize = 14;
+
+pub fn diagnostic(code: usize) uses io {
+    if code == REPLAY { eprint_bytes(b"discovered network failed observation replay\n"); }
+    else { support::diagnostic(code); }
+}

@@ -111,9 +111,8 @@ v=target/services-02/7f2d9dfc-closure
 python3.12 -OB "$bench/count_runs.py" "$v/validation/count-run" --replay "$v/local" --markdown
 ```
 
-For a fresh Apple ARM64 run use `--out NEW_DIRECTORY` in place of
-`--replay "$v/local"`. The retained comparison exits 2 when
-`--require-faster` is added.
+The retained comparison exits 2 when `--require-faster` is added. For
+fresh timings use the [Makoto driver](README.md#reproduce-locally).
 
 ### Direct comparison with grouped Makoto
 
@@ -160,8 +159,7 @@ A quiet host and a native Linux service run remain open.
 
 ## Reproduce
 
-Use matching trusted tools from `7f2d9dfc`, fresh output names, and the
-same Apple ARM64 toolchain for new timings. The [task list](../../../../docs/native-proof-tasks.md#niuepay-count-first-reconciliation-on-2026-12-14)
+Use matching trusted tools from `7f2d9dfc` and fresh output names. The [task list](../../../../docs/native-proof-tasks.md#niuepay-count-first-reconciliation-on-2026-12-14)
 includes fresh proof and locked rebuild commands. The source generator
 writes only the specified output. New timing runs execute local code.
 
@@ -170,10 +168,9 @@ bench=crates/makoto-cgen/benchmarks/reconciliation
 v=target/services-02/7f2d9dfc-validation
 python3.12 -OB "$bench/count_first.py" "$v/run" count-package --mutants "$v/mutants.py"
 python3.12 -OB "$bench/run.py" count-package --tools "$TOOLS" \
-  --thread-cpu --samples 120 --mutations --archive count-run
-python3.12 -OB "$bench/count_runs.py" count-run --out trials > trials.json
-python3.12 -OB "$bench/seed_checks.py" count-run --count --out seeds --independent
-python3.12 -OB "$bench/count_pair.py" "$v" --out pair --markdown
+  --samples 120 --mutations --references "original difference" --out new-count
+sh "$bench/driver/study.sh" --references difference \
+  --against "$v/grouped-run/kernel.c" new-count/kernel.c new-pair
 python3.12 -OB "$bench/mixes_controls.py" "$v/count-run" \
   "$v/recheck/comparisons/difference/first" --count --difference
 ```

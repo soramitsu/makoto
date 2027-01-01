@@ -1,0 +1,259 @@
+// The contract cases and models of a program (kotowari/04-verification.md).
+// Every declaration is checked before any goal is made: a case by running the
+// function on it, a model by the digest of the function and of everything that
+// it calls. Then each closed test runs on those contracts alone, and the
+// states at its assertions become premises (ob_exec::projection). The
+// assertions take no part in the run.
+//
+// Interface
+//   check(w)     None when a contract does not hold, with the error in `w`.
+//                It comes before ob_items::enumerate, which refuses a program
+//                with contracts that were not checked. A program without
+//                contracts, or outside rules 2, is left as it is
+use core_ids::ARRAYTY_0;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CONTRACT_CASES;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::GHOSTASSERT_PROP;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::LOCALDECL_TY;
+use core_ids::PROGRAM_FNS;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPEC_KIND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::V;
+use int_state::Exec;
+use np_map::pop;
+use np_map::sort;
+use ob_render::carrier_of;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::LIST;
+use ob_term::NONE;
+use ob_term::STRUCT;
+use ob_term::UNIT;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::push;
+use ob_term::t1;
+use ob_term::t2;
+use ob_world::World;
+use ob_world::fail;
+use ob_world::shape;
+
+// The locals that a proposition reads, in ascending order.
+fn reads(p: &Image, prop: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,prop);
+    while todo.len() > 0 {
+        let e = pop(&mut todo);
+        let node = get(&p,e,SPEC_KIND);
+        if tag(&p,node) == SPECKIND_LOCAL {
+            let l = payload(&p,node);
+            let mut known = false;
+            for i in 0usize..out.len() { if out[i] == l { known = true; } }
+            if !known { push(&mut out,l); }
+        }
+        core_types::spec_children(&p,e,&mut todo);
+    }
+    sort(&mut out);
+    out
+}
+
+// Rows of the site of an assertion, a number of locals and the locals.
+fn assertions(p: &Image, f: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut blocks: Vec<u64> = vec_new();
+    let body = get(&p,f,FUNC_BODY);
+    if body == 0 { return out; }
+    push(&mut blocks,body-1);
+    while blocks.len() > 0 {
+        let b = pop(&mut blocks);
+        for i in 0usize..len(&p,b) {
+            let s = item(&p,b,i);
+            let node = get(&p,s,STMT_KIND);
+            let k = tag(&p,node);
+            let v = payload(&p,node);
+            if k == STMTKIND_IF { push(&mut blocks,get(&p,v,STMTIF_THEN_BLOCK)); push(&mut blocks,get(&p,v,STMTIF_ELSE_BLOCK)); }
+            if k == STMTKIND_WHILE { push(&mut blocks,get(&p,v,STMTWHILE_HEAD)); push(&mut blocks,get(&p,v,STMTWHILE_BODY)); }
+            if k == STMTKIND_SWITCH {
+                let arms = get(&p,v,STMTSWITCH_ARMS);
+                for j in 0usize..len(&p,arms) { push(&mut blocks,get(&p,item(&p,arms,j),SWITCHARM_BODY)); }
+            }
+            if k != STMTKIND_GHOST || tag(&p,v) != GHOSTKIND_ASSERT { continue; }
+            let locals = reads(&p,get(&p,payload(&p,v),GHOSTASSERT_PROP));
+            push(&mut out,get(&p,s,STMT_SITE));
+            push(&mut out,locals.len() as u64);
+            for j in 0usize..locals.len() { push(&mut out,locals[j]); }
+        }
+    }
+    out
+}
+
+fn alike(x: &mut Exec, v: V) -> bool uses alloc {
+    let first = int_heap::at(&x.h,v.d,0);
+    for i in 1usize..int_heap::len(&x.h,v.d) {
+        let one = int_heap::at(&x.h,v.d,i);
+        if !int_heap::same(&mut x.h,first,one) { return false; }
+    }
+    true
+}
+
+// The term of a value of a type. A value of any other shape is an error.
+fn literal(w: &mut World, x: &mut Exec, v: V, ty: u64, span: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    let own = core_types::base(&w.p,ty);
+    let g = tag(&w.p,own);
+    let a = payload(&w.p,own);
+    let k = int_heap::kind(v);
+    if fuel == 0 || !int_run::fits(&x.h,&w.p,v,ty) { shape(&mut w,span,b"unsupported contract case projection"); return None; }
+    if g == TY_UNIT { return Some(leaf(UNIT,&mut w.t)); }
+    if g == TY_BOOL { return Some(leaf(if v.d == 1 { BTRUE } else { BFALSE },&mut w.t)); }
+    if g == TY_INT || g == TY_BIGINT || g == TY_BIGUINT {
+        let mut digits: Vec<u8> = vec_new();
+        int_heap::put_int(&mut x.h,v,&mut digits);
+        return Some(ob_term::int_text(&digits,&mut w.t));
+    }
+    if g == TY_ARRAY || g == TY_SLICE {
+        let one = if g == TY_ARRAY { get(&w.p,a,ARRAYTY_0) } else { a };
+        let n = int_heap::len(&x.h,v.d);
+        if n >= 16 && alike(&mut x,v) {
+            let first = int_heap::at(&x.h,v.d,0);
+            let value = literal(&mut w,&mut x,first,one,span,fuel-1)?;
+            let count = ob_term::natural(n as u64,&mut w.t);
+            return Some(t2(b"(List.replicate $0 $1)",count,value,&mut w.t));
+        }
+        let mut parts: Vec<u64> = vec_new();
+        let c = carrier_of(&mut w,one,span)?;
+        push(&mut parts,c);
+        for i in 0usize..n {
+            let part = int_heap::at(&x.h,v.d,i);
+            let value = literal(&mut w,&mut x,part,one,span,fuel-1)?;
+            push(&mut parts,value);
+        }
+        return Some(mk(LIST,&parts,&mut w.t));
+    }
+    if g == TY_STRUCT {
+        let mut parts: Vec<u64> = vec_new();
+        let c = carrier_of(&mut w,ty,span)?;
+        push(&mut parts,c);
+        let fields = int_types::struct_fields(&w.p,a);
+        for i in 0usize..int_heap::len(&x.h,v.d) {
+            let label = ob_world::field_name(&mut w,a,i,span)?;
+            let part = int_heap::at(&x.h,v.d,i);
+            let one = int_types::field_type(&w.p,fields,i);
+            let value = literal(&mut w,&mut x,part,one,span,fuel-1)?;
+            push(&mut parts,label);
+            push(&mut parts,value);
+        }
+        return Some(mk(STRUCT,&parts,&mut w.t));
+    }
+    if g == TY_OPTION {
+        if k == int_heap::NONE { let c = carrier_of(&mut w,a,span)?; return Some(mk1(NONE,c,&mut w.t)); }
+        let part = int_heap::at(&x.h,v.d,0);
+        let value = literal(&mut w,&mut x,part,a,span,fuel-1)?;
+        return Some(t1(b"(some $0)",value,&mut w.t));
+    }
+    if g == TY_ENUM {
+        let variant = int_eval::tag_of(&x.h,v);
+        if k == int_heap::ENUM { return ob_render::variant_term(&mut w,a,variant,span); }
+        let types = int_types::variant_types(&w.p,a,variant);
+        let mut parts: Vec<u64> = vec_new();
+        for i in 0usize..int_heap::len(&x.h,v.d) {
+            let part = int_heap::at(&x.h,v.d,i);
+            let one = item(&w.p,types,i);
+            let value = literal(&mut w,&mut x,part,one,span,fuel-1)?;
+            push(&mut parts,value);
+        }
+        return ob_render::variant_value(&mut w,a,variant,&parts,span);
+    }
+    shape(&mut w,span,b"unsupported contract case projection");
+    None
+}
+
+// Write the entries of one test (see ob_exec::STATES).
+fn entries(w: &mut World, x: &mut Exec, id: u64, f: u64, wanted: &[u64], s: &int_contract::States) -> Option<()> uses alloc {
+    let locals = get(&w.p,f,FUNC_LOCALS);
+    let span = get(&w.p,f,FUNC_SPAN);
+    let mut k = 0usize;
+    while k < wanted.len() {
+        let site = wanted[k];
+        let n = wanted[k+1] as usize;
+        let at = w.projected.len();
+        let head = [0u64, id, site, if s.modeled { 1u64 } else { 0u64 }, 0u64, n as u64];
+        for i in 0usize..ob_exec::STATES { push(&mut w.projected,head[i]); }
+        for i in 0usize..n { push(&mut w.projected,wanted[k+2+i]); }
+        let mut r = 0usize;
+        while r < s.rows.len() {
+            let m = s.rows[r+1] as usize;
+            if s.rows[r] == site {
+                for i in 0usize..m {
+                    let ty = get(&w.p,item(&w.p,locals,s.rows[r+2+3*i] as usize),LOCALDECL_TY);
+                    let v = V { t: s.rows[r+3+3*i], d: s.rows[r+4+3*i] };
+                    let value = literal(&mut w,&mut x,v,ty,span,256)?;
+                    push(&mut w.projected,value);
+                }
+                w.projected[at+4] += 1;
+            }
+            r += 2+3*m;
+        }
+        w.projected[at] = (w.projected.len()-at) as u64;
+        k += 2+n;
+    }
+    Some(())
+}
+
+pub fn check(w: &mut World) -> Option<()> uses alloc,io {
+    if w.rules != 2 || w.contracts { return Some(()); }
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let mut declared = false;
+    for i in 0usize..len(&w.p,fns) { if len(&w.p,get(&w.p,item(&w.p,fns,i),FUNC_CONTRACT_CASES)) > 0 { declared = true; } }
+    if !declared { return Some(()); }
+    // An error of the rule set comes before one of a contract.
+    ob_items::admit(&mut w)?;
+    let mut x = int_state::exec(&w.p);
+    let cases = int_contract::check(&mut x,&w.p);
+    if cases.message.len() > 0 { fail(&mut w,b"U0009",cases.span,&cases.message); return None; }
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        if get(&w.p,f,FUNC_TEST) == 0 { continue; }
+        let wanted = assertions(&w.p,f);
+        if wanted.len() == 0 { continue; }
+        let states = int_contract::project(&mut x,&w.p,&cases,i as u64,&wanted);
+        if !states.known { continue; }
+        entries(&mut w,&mut x,i as u64,f,&wanted,&states)?;
+        int_contract::release(&mut x,&states);
+    }
+    w.contracts = true;
+    Some(())
+}

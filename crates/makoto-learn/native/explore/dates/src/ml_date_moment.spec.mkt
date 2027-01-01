@@ -1,0 +1,130 @@
+/// Times of the day, and counts of days, seconds or smaller units since 1 January 1970.
+///
+/// A minute has 60 seconds always, so a day has 86,400. Leap seconds are not counted. Nothing here
+/// knows time zones: a time is one of the clock that wrote it, and in UTC where a function says
+/// so.
+
+/// Billionths of a second in a day.
+pub const DAY: i64 = 86400000000000;
+
+/// A day and the time since its midnight. `nano` is in billionths of a second from 0 to below
+/// `DAY`.
+#[derive(Copy)]
+pub struct Moment {
+    pub day: i64,
+    pub nano: i64,
+}
+
+/// The time of day is one that a day has.
+pub spec fn clocked(m: Moment) -> bool {
+    0 <= m.nano && m.nano < 86400000000000
+}
+
+/// What the whole numbers of a column count, from midnight before 1 January 1970.
+#[derive(Copy)]
+pub enum Unit {
+    Day,
+    Second,
+    /// Thousandths, millionths and billionths of a second.
+    Milli,
+    Micro,
+    Nano,
+}
+
+/// How many units a day has.
+pub fn per_day(u: Unit) -> i64
+    ensures 1 <= result && result <= 86400000000000;
+
+example per_day(Unit::Second) == 86400;
+example per_day(Unit::Second) != 0;
+
+/// The moment `count` units after the beginning of 1970.
+pub fn moment(count: i64, u: Unit) -> Moment
+    ensures clocked(result);
+
+example moment(-1, Unit::Second) == Moment { day: -1, nano: 86399000000000 };
+example moment(-1, Unit::Second) != Moment { day: 0, nano: -1000000000 };
+
+/// The number of units from the beginning of 1970 to a moment. `None` when that is no whole
+/// number, when it does not fit, and when `nano` is no time of a day.
+pub fn count(m: Moment, u: Unit) -> Option<i64>
+    ensures match result {
+        Some(_) => clocked(m),
+        None => true,
+    };
+
+example count(Moment { day: 1, nano: 1000000000 }, Unit::Second) == Some(86401);
+example count(Moment { day: 1, nano: -1000000000 }, Unit::Second) != Some(86399);
+
+/// `count` with the time of day rounded down to whole units. `None` only when the number does not
+/// fit or `nano` is no time of a day.
+pub fn count_down(m: Moment, u: Unit) -> Option<i64>
+    ensures match result {
+        Some(_) => clocked(m),
+        None => true,
+    };
+
+example count_down(Moment { day: 1, nano: 1500000000 }, Unit::Second) == Some(86401);
+example count_down(Moment { day: 1, nano: -1000000000 }, Unit::Second) != Some(86399);
+
+/// The moment that many billionths of a second after `m`. `None` when the day does not fit an
+/// `i64`, and when `m.nano` is no time of a day.
+pub fn later(m: Moment, nanos: i64) -> Option<Moment>
+    ensures match result {
+        Some(n) => clocked(n),
+        None => true,
+    };
+
+example later(Moment { day: 0, nano: 0 }, -1) == Some(Moment { day: -1, nano: 86399999999999 });
+example later(Moment { day: 0, nano: 0 }, -1) != Some(Moment { day: 0, nano: -1 });
+
+/// The billionths of a second from `a` to `b`, which are negative when `b` is earlier. `None` when
+/// they do not fit: a little over 292 years do.
+pub fn between(a: Moment, b: Moment) -> Option<i64>
+    ensures !clocked(a) || !clocked(b) ==> result == None;
+
+example between(Moment { day: 0, nano: 5 }, Moment { day: 1, nano: 0 }) == Some(86399999999995);
+example between(Moment { day: 0, nano: -5 }, Moment { day: 1, nano: 0 }) != Some(86400000000005);
+
+/// Days with their fraction, as the date axes of figures take them: the `f64` nearest to `count /
+/// per_day(u)`, for a `count` up to 2^53 in magnitude. A larger count is rounded first, which can
+/// move the result by one unit in the last place.
+pub fn days(count: i64, u: Unit) -> f64;
+
+/// The nearest whole number of units to a number of days, ties to even. `None` for a NaN and
+/// beyond the range. For a `count` below 2^50 in magnitude it gives back what `days` was made
+/// from. Billionths of a second pass 2^50 after 13 days, so they do not survive as days.
+pub fn of_days(x: f64, u: Unit) -> Option<i64>;
+
+/// A time of day by its parts.
+#[derive(Copy)]
+pub struct Clock {
+    /// From 0 to 23.
+    pub hour: i64,
+    /// From 0 to 59.
+    pub minute: i64,
+    pub second: i64,
+    /// Billionths of a second.
+    pub nano: i64,
+}
+
+/// The parts of a time of day. A `nano` that is no time of a day counts as the nearest one.
+pub fn clock(nano: i64) -> Clock
+    ensures 0 <= result.hour && result.hour <= 23
+    ensures 0 <= result.minute && result.minute <= 59
+    ensures 0 <= result.second && result.second <= 59
+    ensures 0 <= result.nano && result.nano <= 999999999;
+
+example clock(3723000000004) == Clock { hour: 1, minute: 2, second: 3, nano: 4 };
+example clock(3723000000004) != Clock { hour: 24, minute: 2, second: 3, nano: 4 };
+
+/// The time of day with these parts, in billionths of a second. `None` when a part is beyond the
+/// range that `Clock` states.
+pub fn of_clock(c: Clock) -> Option<i64>
+    ensures match result {
+        Some(n) => 0 <= n && n < 86400000000000 && c.hour <= 23,
+        None => true,
+    };
+
+example of_clock(Clock { hour: 1, minute: 2, second: 3, nano: 4 }) == Some(3723000000004);
+example of_clock(Clock { hour: 24, minute: 0, second: 0, nano: 0 }) != Some(86400000000000);

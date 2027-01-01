@@ -1,0 +1,46 @@
+use ml_error::Error;
+use ml_sort::{Key, run};
+
+// An ordered set is a `Vec` in strictly increasing order, visited in order by index. An
+// ordered map is such a vector of keys beside a vector of values: put each value at the
+// position that `insert` gives for its key. An insertion moves the later elements, so build a
+// large set by sorting once.
+
+/// Where a key is.
+#[derive(Copy)]
+pub enum Slot {
+    /// It was already there.
+    Found(usize),
+    /// It is new.
+    Added(usize),
+}
+
+/// The position of `x` in a sorted slice, or `None`.
+pub fn position<T: Key>(set: &[T], x: &T) -> Option<usize>
+    requires run(set@, 0, set.len())
+    ensures match result {
+        Some(i) => i < set.len() && T::le(set[i], x) && T::le(x, set[i]),
+        None => true,
+    };
+
+example position([10u64, 20, 30], 20) == Some(1);
+example position([10u64, 20, 30], 20) != Some(2);
+
+/// Add `x` to a sorted vector that lacks it. The order is kept on failure too.
+pub fn insert<T: Copy + Key>(set: &mut Vec<T>, x: T) -> Result<Slot, Error>
+    uses alloc
+    requires run(set@, 0, set.len())
+    ensures run(set@, 0, set.len());
+
+example insert([10, 30] => [10, 20, 30], 20u64) == Ok(Slot::Added(1));
+example insert([10, 30] => [30, 10], 20u64) != Ok(Slot::Added(1));
+
+/// Put `x` at position `i` and move the elements from there on up by one.
+pub fn insert_at<T: Copy>(v: &mut Vec<T>, i: usize, x: T) -> Result<(), Error>
+    uses alloc
+    requires i <= v.len()
+    ensures is_ok(result) ==> v.len() == old(v).len() + 1 && v[i] == x
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example insert_at([10, 30] => [10, 20, 30], 1, 20u64) == Ok(());
+example insert_at([10, 30] => [10, 30, 20], 1, 20u64) != Ok(());

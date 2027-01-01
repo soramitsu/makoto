@@ -1,0 +1,632 @@
+use learn_extrema_calibration::{Tail, tail};
+use learn_extrema_types::{
+    Claim,
+    MAX_COUNT,
+    StopReason,
+    checked,
+    checked_read,
+    lost,
+    score,
+    seed_or,
+};
+use learn_extrema_uniform::{draw, times};
+use learn_failure::{cloned, made, plain, put, refuse};
+use ml_random::split_mix;
+use ml_real::order_key;
+use ml_sort::argsort;
+
+const FEATURES: usize = 6;
+
+/// The bins of all candidates together.
+const ALL_BINS: usize = 1440;
+
+pub fn bins(feature: RegionFeature) -> usize {
+    match feature {
+        RegionFeature::Position(n) => n,
+        RegionFeature::Phase(n) => n,
+    }
+}
+
+/// `floor(t * n / len)`, which is below `n`.
+fn position(t: usize, n: usize, len: usize) -> usize
+    requires t < len
+    ensures n > 0 ==> result < n
+{
+    if n == 0 {
+        return 0;
+    }
+    let at: u128 = (t as u128) * (n as u128) / (len as u128);
+    if at >= n as u128 { n - 1 } else { at as usize }
+}
+
+pub fn bin(feature: RegionFeature, t: usize, len: usize) -> usize {
+    match feature {
+        RegionFeature::Position(n) => position(t, n, len),
+        RegionFeature::Phase(n) => if n == 0 { 0 } else { t % n },
+    }
+}
+
+/// The first time of position bin `j` of `n`.
+fn edge(len: usize, n: usize, j: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let product: u128 = (len as u128) * (j as u128);
+    let whole: u128 = product / (n as u128);
+    let up: u128 = if product % (n as u128) == 0 { 0 } else { 1 };
+    (whole +% up) as% usize
+}
+
+pub fn times_of(feature: RegionFeature, i: usize, len: usize) -> Bin {
+    match feature {
+        RegionFeature::Position(n) => {
+            let start: usize = edge(len, n, i);
+            Bin { first: start, stride: 1, size: edge(len, n, i +% 1) -% start }
+        }
+        RegionFeature::Phase(n) => {
+            let rest: usize = if len > i { len - i } else { 0 };
+            let size: usize = if rest == 0 || n == 0 { 0 } else { (rest - 1) / n + 1 };
+            Bin { first: i, stride: n, size: size }
+        }
+    }
+}
+
+pub fn candidate(i: usize) -> RegionFeature {
+    if i == 0 {
+        return RegionFeature::Position(16);
+    }
+    if i == 1 {
+        return RegionFeature::Position(64);
+    }
+    if i == 2 {
+        return RegionFeature::Phase(16);
+    }
+    if i == 3 {
+        return RegionFeature::Phase(64);
+    }
+    if i == 4 {
+        return RegionFeature::Phase(256);
+    }
+    RegionFeature::Phase(1024)
+}
+
+pub fn allocation(cap: usize, size: usize, other: usize, eighths: usize) -> usize {
+    let product: u128 = (cap as u128) * (eighths as u128);
+    let planned: u128 = (product + 7) / 8;
+    let taken: usize = if planned < size as u128 { planned as% usize } else { size };
+    let least: usize = if cap > other { cap - other } else { 0 };
+    if taken > least { taken } else { least }
+}
+
+fn bad(text: &[u8]) -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, &text)
+}
+
+fn add(mass: &mut [f64], i: usize, x: f64) {
+    if i < mass.len() {
+        mass[i] = mass[i] + x;
+    }
+}
+
+/// Add the weight of a time to its bin in every candidate.
+fn spread(mass: &mut [f64], time: usize, len: usize, weight: f64)
+    requires time < len
+{
+    let mut offset: usize = 0;
+    for f in 0..FEATURES {
+        let feature = candidate(f);
+        add(&mut mass, offset +% bin(feature, time, len), weight);
+        offset = offset +% bins(feature);
+    }
+}
+
+fn divide(mass: &mut [f64], total: f64) {
+    for i in 0..mass.len() {
+        mass[i] = mass[i] / total;
+    }
+}
+
+/// The mass above a recording's own 99th percentile (including ties) in every bin of every
+/// candidate. An event exactly at the cutoff gets weight one. More extreme values get one extra
+/// unit per count. Equal recording weights prevent long rows dominating.
+fn profile(direction: Direction, row: &[u16]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let t: Tail = tail(direction, &row)?;
+    let mut mass = made(ALL_BINS, 0.0f64)?;
+    let mut total: f64 = 0.0;
+    for time in 0..row.len() {
+        if row[time] <= 256 {
+            let s: u16 = score(direction, row[time]);
+            if s >= t.cutoff {
+                let weight: f64 = (s - t.cutoff + 1) as f64;
+                total = total + weight;
+                spread(&mut mass, time, row.len(), weight);
+            }
+        }
+    }
+    divide(&mut mass, total);
+    Ok(mass)
+}
+
+/// The complement orders the total order of floats downward, and equal scores stay in place.
+fn downward(scores: &[f64], out: &mut [i64])
+    requires out.len() == scores.len()
+{
+    for i in 0..scores.len() {
+        out[i] = order_key(scores[i]) ^ -1;
+    }
+}
+
+fn mark(mask: &mut [bool], order: &[usize], n: usize) {
+    for j in 0..order.len() {
+        if j < n && order[j] < mask.len() {
+            mask[order[j]] = true;
+        }
+    }
+}
+
+fn top_quarter(scores: &[f64]) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut keys = made(scores.len(), 0i64)?;
+    downward(&scores, &mut keys);
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut mask = made(scores.len(), false)?;
+    mark(&mut mask, &order, scores.len() / 4);
+    Ok(mask)
+}
+
+/// What a recording has in each bin of a candidate beyond the share of its times.
+fn excess_of(mass: &[f64], offset: usize, feature: RegionFeature, len: usize, out: &mut [f64]) {
+    for i in 0..out.len() {
+        let share: f64 = (times_of(feature, i, len).size as% f64) / (len as% f64);
+        let at: usize = offset +% i;
+        out[i] = (if at < mass.len() { mass[at] } else { 0.0 }) - share;
+    }
+}
+
+fn accumulate(sum: &mut [f64], x: &[f64]) {
+    for i in 0..sum.len() {
+        if i < x.len() {
+            sum[i] = sum[i] + x[i];
+        }
+    }
+}
+
+/// Row `j - 1` of the suffix sums from row `j` and the excess of row `j`.
+fn extend_suffix(suffix: &mut [f64], excess: &[f64], n: usize, j: usize) {
+    for i in 0..n {
+        let from: usize = j *% n +% i;
+        if from < suffix.len() && from < excess.len() && from >= n {
+            suffix[from - n] = suffix[from] + excess[from];
+        }
+    }
+}
+
+fn sums(prefix: &[f64], suffix: &[f64], at: usize, out: &mut [f64]) {
+    for i in 0..out.len() {
+        let j: usize = at +% i;
+        if i < prefix.len() && j < suffix.len() {
+            out[i] = prefix[i] + suffix[j];
+        }
+    }
+}
+
+/// The sum of the marked numbers, from -0 as Rust sums.
+fn gained(held: &[f64], mask: &[bool]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..held.len() {
+        if i < mask.len() && mask[i] {
+            sum = sum + held[i];
+        }
+    }
+    sum
+}
+
+/// One recording of a fit.
+struct Fitted {
+    len: usize,
+    mass: Vec<f64>,
+}
+
+/// The excess of all recordings in the bins of one candidate, one after another.
+fn table(profiles: &[Fitted], feature: RegionFeature, offset: usize) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let n: usize = bins(feature);
+    let mut all: Vec<f64> = vec_new();
+    let mut row = made(n, 0.0f64)?;
+    for p in 0..profiles.len() {
+        excess_of(&profiles[p].mass, offset, feature, profiles[p].len, &mut row);
+        learn_failure::join(&mut all, &row)?;
+    }
+    Ok(all)
+}
+
+fn part(all: &[f64], from: usize, n: usize) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    if from > all.len() || n > all.len() - from {
+        return Err(lost());
+    }
+    cloned(&all[from..from + n])
+}
+
+fn judged(direction: Direction, feature: RegionFeature, excess: &[f64], rows: usize) -> Result<
+    Candidate,
+    Failure,
+>
+    uses alloc
+{
+    let n: usize = bins(feature);
+    let mut pooled = made(n, 0.0f64)?;
+    let mut suffix = made(excess.len(), 0.0f64)?;
+    // Prefix and suffix sums exclude the validation recording even when a rounding error could
+    // otherwise break a tie between bins.
+    for k in 0..rows {
+        let row = part(&excess, k *% n, n)?;
+        accumulate(&mut pooled, &row);
+        extend_suffix(&mut suffix, &excess, n, rows - k -% 1);
+    }
+    let mut prefix = made(n, 0.0f64)?;
+    let mut train = made(n, 0.0f64)?;
+    let mut gain: f64 = 0.0;
+    let mut omitted: Vec<Vec<bool>> = vec_new();
+    for k in 0..rows {
+        let held = part(&excess, k *% n, n)?;
+        sums(&prefix, &suffix, k *% n, &mut train);
+        let mask = top_quarter(&train)?;
+        gain = gain + gained(&held, &mask);
+        put(&mut omitted, mask)?;
+        accumulate(&mut prefix, &held);
+    }
+    let preferred = top_quarter(&pooled)?;
+    Ok(
+        Candidate {
+            model: RegionModel {
+                direction: direction,
+                feature: feature,
+                preferred: preferred,
+                validation_gain: gain / rows as% f64,
+                preferred_eighths: 4,
+            },
+            omitted: omitted,
+        },
+    )
+}
+
+pub fn candidates(direction: Direction, training: &[Vec<u16>], omit: usize) -> Result<
+    Vec<Candidate>,
+    Failure,
+> {
+    let rows: usize = if omit < training.len() { training.len() - 1 } else { training.len() };
+    if rows < 2 {
+        return Err(bad("region fitting needs at least two training recordings"));
+    }
+    let mut profiles: Vec<Fitted> = vec_new();
+    for k in 0..training.len() {
+        if k != omit {
+            let mass = profile(direction, &training[k])?;
+            put(&mut profiles, Fitted { len: training[k].len(), mass: mass })?;
+        }
+    }
+    let mut out: Vec<Candidate> = vec_new();
+    let mut offset: usize = 0;
+    for f in 0..FEATURES {
+        let feature = candidate(f);
+        let excess = table(&profiles, feature, offset)?;
+        let c = judged(direction, feature, &excess, rows)?;
+        put(&mut out, c)?;
+        offset = offset +% bins(feature);
+    }
+    Ok(out)
+}
+
+fn copy_marks(to: &mut [bool], from: &[bool]) {
+    for i in 0..to.len() {
+        if i < from.len() {
+            to[i] = from[i];
+        }
+    }
+}
+
+pub fn same_marks(mask: &[bool]) -> Result<Vec<bool>, Failure> {
+    // `cloned` does not go through for `bool`: the checker refuses a lemma of `ml_vec` there.
+    let mut out = made(mask.len(), false)?;
+    copy_marks(&mut out, &mask);
+    Ok(out)
+}
+
+/// Copies of all masks.
+fn same_masks(masks: &[Vec<bool>]) -> Result<Vec<Vec<bool>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<bool>> = vec_new();
+    for k in 0..masks.len() {
+        let mask = same_marks(&masks[k])?;
+        put(&mut out, mask)?;
+    }
+    Ok(out)
+}
+
+/// The model of candidate `at`.
+fn chosen(all: &[Candidate], at: usize) -> Result<RegionModel, Failure>
+    uses alloc
+{
+    if at >= all.len() {
+        return Err(lost());
+    }
+    let mask = same_marks(&all[at].model.preferred)?;
+    Ok(
+        RegionModel {
+            direction: all[at].model.direction,
+            feature: all[at].model.feature,
+            preferred: mask,
+            validation_gain: all[at].model.validation_gain,
+            preferred_eighths: all[at].model.preferred_eighths,
+        },
+    )
+}
+
+/// The position of a coordinate among the candidates.
+fn place(feature: RegionFeature) -> Option<usize> {
+    for f in 0..FEATURES {
+        if candidate(f) == feature {
+            return Some(f);
+        }
+    }
+    None
+}
+
+pub fn omitted_masks(direction: Direction, training: &[Vec<u16>], feature: RegionFeature) -> Result<
+    Vec<Vec<bool>>,
+    Failure,
+> {
+    let all = candidates(direction, &training, usize::MAX)?;
+    let at: usize = match place(feature) {
+        Some(f) => f,
+        None => {
+            return Err(bad("unsupported region feature"));
+        }
+    };
+    if training.len() < 2 || at >= all.len() {
+        return Err(lost());
+    }
+    same_masks(&all[at].omitted)
+}
+
+/// The number of times in the preferred bins.
+fn preferred_size(m: &RegionModel, len: usize) -> usize {
+    let mut size: usize = 0;
+    for i in 0..m.preferred.len() {
+        if m.preferred[i] {
+            size = size +% times_of(m.feature, i, len).size;
+        }
+    }
+    size
+}
+
+/// The bins whose mark is `take`, with `draws` draws from their times.
+fn stratum(m: &RegionModel, len: usize, take: bool, draws: usize, seed: u64) -> Result<
+    Stratum,
+    Failure,
+>
+    uses alloc
+{
+    let mut starts: Vec<usize> = vec_new();
+    let mut kept: Vec<Bin> = vec_new();
+    let mut size: usize = 0;
+    for i in 0..m.preferred.len() {
+        if m.preferred[i] == take {
+            let b: Bin = times_of(m.feature, i, len);
+            if b.size != 0 {
+                put(&mut starts, size)?;
+                put(&mut kept, b)?;
+                size = size +% b.size;
+            }
+        }
+    }
+    Ok(Stratum { starts: starts, bins: kept, times: times(size, seed), left: draws })
+}
+
+/// The time with this rank among those of a stratum, by a binary search over bin boundaries.
+fn time_at(s: &Stratum, rank: usize) -> Option<usize> {
+    let mut lo: usize = 0;
+    let mut hi: usize = s.starts.len();
+    while lo < hi
+        invariant lo <= hi && hi <= s.starts.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if s.starts[mid] <= rank {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 || lo > s.bins.len() || lo > s.starts.len() {
+        return None;
+    }
+    let b: Bin = s.bins[lo - 1];
+    Some(b.first +% (rank -% s.starts[lo - 1]) *% b.stride)
+}
+
+fn take_from(s: &mut Stratum) -> Result<usize, Failure>
+    uses alloc
+{
+    let rank = draw(&mut s.times)?;
+    s.left = s.left -% 1;
+    if let Some(r) = rank {
+        if let Some(t) = time_at(&s, r) {
+            return Ok(t);
+        }
+    }
+    Err(lost())
+}
+
+impl RegionModel {
+    pub fn fit(direction: Direction, training: &[Vec<u16>]) -> Result<RegionModel, Failure> {
+        let all = candidates(direction, &training, usize::MAX)?;
+        let mut best: usize = 0;
+        for i in 0..all.len() {
+            if best < all.len() && all[i].model.validation_gain > all[best].model.validation_gain {
+                best = i;
+            }
+        }
+        chosen(&all, best)
+    }
+
+    pub fn fit_feature(
+        direction: Direction,
+        training: &[Vec<u16>],
+        feature: RegionFeature,
+    ) -> Result<RegionModel, Failure> {
+        let at: usize = match place(feature) {
+            Some(f) => f,
+            None => {
+                return Err(bad("unsupported region feature"));
+            }
+        };
+        let all = candidates(direction, &training, usize::MAX)?;
+        chosen(&all, at)
+    }
+
+    pub fn prefers(&self, time: usize, len: usize) -> bool {
+        if time >= len {
+            return false;
+        }
+        let i: usize = bin(self.feature, time, len);
+        i < self.preferred.len() && self.preferred[i]
+    }
+
+    pub fn preferred_calls(&self, len: usize, budget: usize) -> usize {
+        let size: usize = preferred_size(&self, len);
+        let cap: usize = if budget < len { budget } else { len };
+        let eighths: usize = if self.preferred_eighths < 8 { self.preferred_eighths } else { 8 };
+        allocation(cap, size, len -% size, eighths)
+    }
+
+    pub fn begin(&self, len: usize, budget: usize, seed: Option<u64>) -> Result<
+        RegionRun,
+        Failure,
+    > {
+        if len == 0 || budget == 0 {
+            return Err(bad("region search needs a nonempty recording and a positive budget"));
+        }
+        let start: u64 = seed_or(seed);
+        let mut state: u64 = start;
+        let cap: usize = if budget < len { budget } else { len };
+        let preferred: usize = self.preferred_calls(len, cap);
+        let one: u64 = split_mix(&mut state);
+        let two: u64 = split_mix(&mut state);
+        let first = stratum(&self, len, true, preferred, one)?;
+        Ok(
+            RegionRun {
+                len: len,
+                seed: start,
+                stratum: first,
+                rest: cap -% preferred,
+                rest_seed: two,
+                best: Observation { time: 0, count: 0 },
+                calls: 0,
+                current: None,
+                halted: false,
+            },
+        )
+    }
+}
+
+pub fn search<T: Reader>(
+    model: &RegionModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Report, Failure> {
+    let mut run = model.begin(len, budget, seed)?;
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &model)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                let count = checked_read(&mut read, t)?;
+                let better = tell(&mut run, &model, count)?;
+            }
+        }
+    }
+    report(&run)
+}
+
+pub fn next(run: &mut RegionRun, model: &RegionModel) -> Result<Option<usize>, Failure> {
+    if run.halted || run.current != None {
+        return Ok(run.current);
+    }
+    if run.stratum.left == 0 && run.rest > 0 {
+        let other = stratum(&model, run.len, false, run.rest, run.rest_seed)?;
+        run.stratum = other;
+        run.rest = 0;
+    }
+    if run.stratum.left > 0 {
+        let t = take_from(&mut run.stratum)?;
+        run.current = Some(t);
+    }
+    Ok(run.current)
+}
+
+pub fn tell(run: &mut RegionRun, model: &RegionModel, count: u16) -> Result<bool, Failure> {
+    let time: usize = match run.current {
+        Some(t) => t,
+        None => {
+            return Err(lost());
+        }
+    };
+    let c = checked(count, time)?;
+    run.current = None;
+    let s: u16 = score(model.direction, c);
+    let top: u16 = if run.best.count <= 256 { score(model.direction, run.best.count) } else { 0 };
+    let better: bool = run.calls == 0 || s > top;
+    if better {
+        run.best = Observation { time: time, count: c };
+    }
+    run.calls = run.calls +% 1;
+    run.halted = s == MAX_COUNT;
+    Ok(better)
+}
+
+pub fn report(run: &RegionRun) -> Result<Report, Failure> {
+    if run.calls == 0 {
+        return Err(lost());
+    }
+    let stop: StopReason = if run.halted {
+        StopReason::PhysicalLimit
+    } else if run.calls == run.len {
+        StopReason::Exhausted
+    } else {
+        StopReason::BudgetReached
+    };
+    Ok(
+        Report {
+            best: run.best,
+            calls: run.calls,
+            uniform_calls: 0,
+            stop: stop,
+            threshold_hit: None,
+            claim: if stop == StopReason::BudgetReached {
+                Claim::Empirical
+            } else {
+                Claim::Deterministic { gap: 0 }
+            },
+            seed: Some(run.seed),
+        },
+    )
+}

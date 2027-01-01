@@ -1,0 +1,122 @@
+use learn_failure::{cloned, plain, put};
+use learn_minimize_block_number::{delta, shifted};
+use learn_minimize_neighbor::lost;
+use ml_real::compare;
+use ml_set::insert_at;
+
+const TRIALS: usize = 3;
+
+/// The differences of the coordinates of `a` and `b`.
+fn apart(a: &[u128], b: &[u128]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut step: Vec<f64> = vec_new();
+    for j in 0..a.len() {
+        if j < b.len() {
+            put(&mut step, delta(a[j], b[j]))?;
+        }
+    }
+    Ok(step)
+}
+
+/// How many trials have a smaller multiple than `t`.
+fn preceding(k: &[Trial], t: f64) -> usize
+    ensures result <= k.len()
+{
+    for i in 0..k.len() {
+        if !(k[i].multiple < t) {
+            return i;
+        }
+    }
+    k.len()
+}
+
+/// The first trial with the least cost.
+fn lowest(k: &[Trial]) -> usize
+    ensures k.len() > 0 ==> result < k.len()
+{
+    let mut best: usize = 0;
+    for i in 0..k.len()
+        invariant k.len() > 0 ==> best < k.len()
+    {
+        if compare(k[i].cost, k[best].cost) < 0 {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The multiple to try next.
+fn ahead(k: &[Trial]) -> Option<f64> {
+    let n: usize = k.len();
+    if n == 0 || n == 2 + TRIALS {
+        return None;
+    }
+    let i: usize = lowest(&k);
+    if i + 1 == n {
+        return Some(2.0 * k[i].multiple + 1.0);
+    }
+    if i == 0 || n > 2 + i {
+        // The bracket already contains a fitted point.
+        return None;
+    }
+    let a = k[i].multiple - k[i - 1].multiple;
+    let b = k[i + 1].multiple - k[i].multiple;
+    let l = (k[i - 1].cost - k[i].cost) / a;
+    let r = (k[i + 1].cost - k[i].cost) / b;
+    if l + r <= 0.0 {
+        return None;
+    }
+    Some(k[i].multiple + (l * b - r * a) / (2.0 * (l + r)))
+}
+
+/// Move every coordinate by `t` times its step.
+fn advance(x: &mut [u128], spans: &[u128], step: &[f64], t: f64) {
+    for j in 0..x.len() {
+        if j < spans.len() && j < step.len() {
+            x[j] = shifted(x[j], spans[j], t * step[j]);
+        }
+    }
+}
+
+impl Path {
+    pub fn new(model: &Surrogate, before: usize, origin: usize) -> Result<Path, Failure> {
+        let n: usize = model.observations.len();
+        if before >= n || origin >= n {
+            return Err(lost());
+        }
+        let step = apart(&model.observations[origin].input, &model.observations[before].input)?;
+        let back = delta(model.observations[before].value, model.observations[origin].value);
+        let mut trials: Vec<Trial> = vec_new();
+        put(&mut trials, Trial { multiple: -1.0, cost: back })?;
+        put(&mut trials, Trial { multiple: 0.0, cost: 0.0 })?;
+        Ok(Path { origin: origin, step: step, trials: trials, pending: None })
+    }
+
+    pub fn next(&mut self, model: &Surrogate) -> Result<Option<Vec<u128>>, Failure> {
+        let n: usize = model.observations.len();
+        if self.origin >= n {
+            return Err(lost());
+        }
+        let origin: usize = self.origin;
+        if let Some(t) = self.pending {
+            self.pending = None;
+            let cost = delta(model.observations[n - 1].value, model.observations[origin].value);
+            let i: usize = preceding(&self.trials, t);
+            let done = insert_at(&mut self.trials, i, Trial { multiple: t, cost: cost });
+            if let Err(e) = done {
+                return Err(plain(e));
+            }
+        }
+        let t = match ahead(&self.trials) {
+            Some(v) => v,
+            None => {
+                return Ok(None);
+            }
+        };
+        self.pending = Some(t);
+        let mut x = cloned(&model.observations[origin].input)?;
+        advance(&mut x, &model.spans, &self.step, t);
+        Ok(Some(x))
+    }
+}

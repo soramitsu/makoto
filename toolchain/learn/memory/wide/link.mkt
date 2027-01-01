@@ -1,0 +1,284 @@
+// Read exactly the source stream checked by the package compiler.
+// Add a typed adapter to the selected module for an isolated build or
+// replace just the target's body in its original, unframed source.
+mod columns;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+mod manifest;
+
+use lex::at;
+use lex::next;
+use std::bytes::equal;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+
+const LIMIT: usize = 16777216;
+
+fn marker(s: &[u8], p: usize) -> bool {
+    at(&s,p,b"#") && !at(&s,next(&s,p),b"[")
+}
+
+fn stop(s: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() && !marker(&s,p) { p = next(&s,p); }
+    p
+}
+
+fn after(s: &[u8], p: usize) -> usize { next(&s,next(&s,next(&s,p))) }
+
+fn frame(s: &[u8], kind: &[u8], module_name: &[u8]) -> usize {
+    let mut p = stop(&s,lex::skip(&s,0));
+    while p < s.len() {
+        let tag = next(&s,p);
+        if at(&s,tag,&kind) && at(&s,next(&s,tag),&module_name) { return p; }
+        p = stop(&s,after(&s,p));
+    }
+    s.len()
+}
+
+fn companions(s: &[u8], first: usize) -> usize {
+    let mut p = first;
+    while p < s.len() && at(&s,next(&s,p),b"file") { p = stop(&s,after(&s,p)); }
+    p
+}
+
+fn step(s: &[u8], p: usize) -> usize {
+    if tokens::opener(&s,p) { return next(&s,tokens::closing(&s,p)); }
+    next(&s,p)
+}
+
+fn function(s: &[u8], from: usize, to: usize, name: &[u8], public: bool) -> usize {
+    let mut p = from;
+    let mut previous = s.len();
+    let mut found = s.len();
+    let mut excluded = false;
+    while p < to {
+        if at(&s,p,b"partial") || at(&s,p,b"spec")
+            || (at(&s,p,b"[") && at(&s,next(&s,p),b"test")) { excluded = true; }
+        if at(&s,p,b"fn") {
+            let item = next(&s,p);
+            if at(&s,item,&name) {
+                if found < s.len() || excluded || (public && !at(&s,previous,b"pub")) { return s.len(); }
+                found = item;
+            }
+            excluded = false;
+        }
+        previous = p;
+        p = step(&s,p);
+    }
+    found
+}
+
+// Preconditions would make unrestricted sampling unsound. Check both
+// the implementation and its companion before calling either function.
+fn unrestricted(s: &[u8], item: usize, limit: usize) -> bool {
+    let mut p = next(&s,tokens::closing(&s,next(&s,item)));
+    while p < limit {
+        if at(&s,p,b"requires") || at(&s,p,b"uses") { return false; }
+        if at(&s,p,b";") || at(&s,p,b"{") { return true; }
+        p = step(&s,p);
+    }
+    false
+}
+
+fn admissible(s: &[u8], start: usize, companion: usize, name: &[u8]) -> Option<usize> {
+    let end = stop(&s,start);
+    let f = function(&s,start,end,&name,true);
+    if f >= end || !unrestricted(&s,f,end) || companion == s.len() { return None; }
+    let begin = after(&s,companion);
+    let last = stop(&s,begin);
+    let entry = function(&s,begin,last,&name,true);
+    if entry >= last || !unrestricted(&s,entry,last)
+        || !at(&s,symbols::clauses_start(&s,entry),b"ensures") { return None; }
+    Some(f)
+}
+
+// A target reached through an unobserved branch or helper can change
+// the teacher after publication even if every sampled answer is equal.
+// Walk the resolved calls on the original, independently checked stream.
+fn independent(s: &[u8], root: usize, forbidden: usize) -> bool uses alloc {
+    let empty = [0u64;1];
+    let mut queue: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut queue,1) { return false; }
+    vec_push(&mut queue,root);
+    let mut i = 0usize;
+    while i < queue.len() {
+        let f = queue[i];
+        if f >= s.len() || f == forbidden || symbols::function_effects(&empty[0..0],&s,f) != 0 {
+            return false;
+        }
+        let owner = modules::declaration_module(&empty[0..0],&s,f);
+        if owner >= s.len() { return false; }
+        let from = next(&s,owner);
+        if function(&s,from,stop(&s,from),&s[f..lex::end(&s,f)],false) != f { return false; }
+        let start = symbols::body_start(&s,f);
+        let close = tokens::body_close(&s,start);
+        if close == s.len() { return false; }
+        let mut previous = start;
+        let mut p = next(&s,start);
+        while p < close {
+            let mut member = p;
+            if lex::ident(&s,p) && at(&s,next(&s,p),b"::") { member = next(&s,next(&s,p)); }
+            if lex::ident(&s,member) && at(&s,next(&s,member),b"(") {
+                if at(&s,previous,b".") {
+                    if !at(&s,member,b"len") { return false; }
+                } else {
+                    let called = symbols::find_fn(&empty[0..0],&s,p);
+                    if called >= s.len() || called == forbidden { return false; }
+                    let mut seen = false;
+                    for j in 0usize..queue.len() {
+                        if queue[j] == called { seen = true; break; }
+                    }
+                    if !seen {
+                        if !vec_try_reserve(&mut queue,1) { return false; }
+                        vec_push(&mut queue,called);
+                    }
+                }
+            }
+            previous = member;
+            p = next(&s,member);
+        }
+        i += 1;
+    }
+    true
+}
+
+fn join(s: &[u8], runner: &[u8], owner: &[u8], teacher: &[u8], target: &[u8],
+        io_allowed: bool) -> Option<Vec<u8>> uses alloc {
+    let file = frame(&s,b"file",&owner);
+    let companion = frame(&s,b"spec",&owner);
+    if file == s.len() { return None; }
+    let start = after(&s,file);
+    let f = admissible(&s,start,companion,&teacher)?;
+    let g = admissible(&s,start,companion,&target)?;
+    if !independent(&s,f,g) || !independent(&s,g,s.len()) { return None; }
+    let mut layout = writer();
+    let mut bridge = writer();
+    columns::bridge(&s,f,g,&mut layout,&mut bridge)?;
+    let metadata = finish(layout)?;
+    let calls = finish(bridge)?;
+
+    let slot = frame(&runner,b"file",b"mw_oracle");
+    if slot >= runner.len() { return None; }
+    let insert = stop(&runner,after(&runner,slot));
+    let declarations = modules::root_items(&runner);
+    let body = modules::root_items(&s);
+    let tail = companions(&runner,stop(&runner,declarations));
+    let original = stop(&s,body);
+    let boundary = companions(&s,original);
+    let end = stop(&s,start);
+    let mut out = writer();
+    if io_allowed { put(&mut out,b"#io01\n"); }
+    put(&mut out,&runner[0..declarations]);
+    put(&mut out,&s[0..body]);
+    put(&mut out,b"\n");
+    put(&mut out,&runner[declarations..insert]);
+    put(&mut out,b"\n");
+    put(&mut out,&metadata);
+    put(&mut out,b"pub fn teacher(p: &[u64]) -> u64 { ");
+    put(&mut out,&owner);
+    put(&mut out,b"::memory_observe(&p, false) }\n");
+    put(&mut out,b"pub fn candidate(p: &[u64]) -> u64 { ");
+    put(&mut out,&owner);
+    put(&mut out,b"::memory_observe(&p, true) }\n");
+    put(&mut out,&runner[insert..tail]);
+    put(&mut out,b"\n");
+    put(&mut out,&s[original..end]);
+    put(&mut out,&calls);
+    put(&mut out,&s[end..boundary]);
+    put(&mut out,b"\n");
+    put(&mut out,&runner[tail..runner.len()]);
+    put(&mut out,b"\n");
+    put(&mut out,&s[boundary..s.len()]);
+    let n = std::byte_writer::length(&out)?;
+    if n > LIMIT { return None; }
+    finish(out)
+}
+
+fn replace(s: &[u8], target: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let f = function(&s,lex::skip(&s,0),s.len(),&target,true);
+    if f == s.len() || body.len() == 0 || body.len() > 262144 { return None; }
+    let args = tokens::closing(&s,next(&s,f));
+    let p = next(&s,next(&s,next(&s,args)));
+    // The unframed file may rely on parameter types in its companion.
+    let open = if at(&s,p,b"{") { p } else { symbols::body_start(&s,f) };
+    let close = tokens::closing(&s,open);
+    if !at(&s,open,b"{") || !at(&s,close,b"}") { return None; }
+    let mut out = writer();
+    put(&mut out,&s[0..open+1]);
+    put(&mut out,b"\n    ");
+    put(&mut out,&body);
+    put(&mut out,b"\n");
+    put(&mut out,&s[close..s.len()]);
+    finish(out)
+}
+
+fn input() -> Option<Vec<u8>> uses alloc, io {
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0usize..LIMIT+1 {
+        match read_byte() {
+            None => { return Some(bytes); },
+            Some(b) => {
+                if i == LIMIT || !vec_try_reserve(&mut bytes,1) { return None; }
+                vec_push(&mut bytes,b);
+            },
+        }
+    }
+    None
+}
+
+fn name(text: &[u8]) -> bool {
+    lex::ident(&text,0) && lex::end(&text,0) == text.len()
+}
+
+fn run(mode: &[u8], owner: &[u8], teacher: &[u8], target: &[u8], path: &[u8])
+    -> Option<Vec<u8>> uses alloc, io, fs {
+    if !name(&owner) || !name(&teacher) || !name(&target) || equal(&teacher,&target) { return None; }
+    let file = match std::fs::read(&path,LIMIT) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = input()?;
+    if equal(&mode,b"replace") {
+        if !lex::valid_source(&s) { return None; }
+        return replace(&s,&target,&file);
+    }
+    if !equal(&mode,b"join") { return None; }
+    let perm = std::bytes::starts_with(&s,b"#io01\n");
+    let start = if perm { 6usize } else { 0 };
+    if !lex::valid_source(&s[start..s.len()]) { return None; }
+    join(&s[start..s.len()],&file,&owner,&teacher,&target,perm)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;8];
+    let mut owner = [0u8;512];
+    let mut teacher = [0u8;512];
+    let mut target = [0u8;512];
+    let mut path = [0u8;4096];
+    let mut extra = [0u8;1];
+    let a = os_arg(1,&mut mode);
+    let b = os_arg(2,&mut owner);
+    // A copied library must be closed over the sources we publish.
+    if a == 8 && equal(&mode,b"manifest") && b == -2 {
+        let m = match input() { Some(bytes) => bytes, None => { return 1; }, };
+        if manifest::manifest_valid(&m) && manifest::manifest_module(&m,0) < m.len()
+            && manifest::manifest_dep_count(&m) == 0
+            && manifest::manifest_recipe(&m,b"tool",0) == m.len() { return 0; }
+        return 1;
+    }
+    let c = os_arg(3,&mut teacher);
+    let d = os_arg(4,&mut target);
+    let k = os_arg(5,&mut path);
+    if a <= 0 || a > mode.len() as i64 || b <= 0 || b > owner.len() as i64
+        || c <= 0 || c > teacher.len() as i64 || d <= 0 || d > target.len() as i64
+        || k <= 0 || k > path.len() as i64 || os_arg(6,&mut extra) != -2 { return 2; }
+    let output = run(&mode[0..a as usize],&owner[0..b as usize],&teacher[0..c as usize],
+                     &target[0..d as usize],&path[0..k as usize]);
+    match output {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"wide record: expected matching, unrestricted public unsigned functions with sealed postconditions and an independent teacher\n"); 1 },
+    }
+}

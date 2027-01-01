@@ -1,0 +1,495 @@
+use ml_matrix::{from_vec, is_valid};
+use ml_random::{below, next, seeded};
+use ml_real::NAN;
+use ml_sum::{Pair, accumulate, total};
+use ml_trees::{add_values, leaf_of};
+use ml_trees_columns::{Columns, ordered, positive, select, sort_columns};
+use ml_trees_grow::{NO_LIMIT, Plan, grow};
+use ml_trees_tally::{Tally, of_classes, of_values, reweigh};
+use ml_trees_units::whole_weights;
+use ml_vec::{copied, filled, product, push, row_fits};
+
+pub fn forest_default() -> ForestConfig {
+    ForestConfig {
+        trees: 100,
+        criterion: Criterion::Gini,
+        max_depth: NO_LIMIT,
+        min_split: 2,
+        min_leaf: 1,
+        min_decrease: 0.0,
+        tries: 0,
+        sampling: Sampling::Bootstrap,
+        draws: 0,
+        random_cuts: false,
+    }
+}
+
+pub fn extra_default() -> ForestConfig {
+    let mut c = forest_default();
+    c.sampling = Sampling::All;
+    c.random_cuts = true;
+    c
+}
+
+/// The largest `k` with `k k <= n`.
+fn root(n: usize) -> usize {
+    let mut k = f64_sqrt(n as% f64) as% usize;
+    if (k as u128) * (k as u128) > n as u128 && k > 0 {
+        k = k - 1;
+    }
+    k
+}
+
+fn plan_of(config: &ForestConfig, cols: usize, classes: bool) -> Plan {
+    let mut tries = config.tries;
+    if tries == 0 {
+        tries = if classes { root(cols) } else { cols / 3 };
+    }
+    if tries == 0 {
+        tries = 1;
+    }
+    Plan {
+        max_depth: config.max_depth,
+        min_split: config.min_split,
+        min_leaf: config.min_leaf,
+        min_decrease: config.min_decrease,
+        tries: tries,
+        random_cuts: config.random_cuts,
+    }
+}
+
+/// Count how often each row is drawn.
+fn draw(sampling: Sampling, draws: usize, list: &mut [usize], times: &mut [u64], r: &mut Rng)
+    ensures times.len() == old(times).len()
+    ensures list.len() == old(list).len()
+{
+    for i in 0..times.len()
+        invariant times.len() == old(times).len()
+    {
+        times[i] = 0;
+    }
+    let m = list.len();
+    let count = if draws == 0 || draws > m { m } else { draws };
+    for i in 0..count
+        invariant times.len() == old(times).len()
+        invariant list.len() == m
+    {
+        let mut row: usize = 0;
+        match sampling {
+            Sampling::All => {
+                row = list[i];
+            }
+            Sampling::Bootstrap => {
+                let k = below(&mut r, m as u64);
+                row = list[k as usize];
+            }
+            Sampling::Subset => {
+                let k = below(&mut r, (m - i) as u64);
+                let j = i + (k as usize);
+                row = list[j];
+                list[j] = list[i];
+                list[i] = row;
+            }
+        }
+        if row < times.len() {
+            times[row] = times[row] +% 1;
+        }
+    }
+}
+
+/// The weights of the rows for one tree. No product is above the bound of `ml_trees_units`.
+fn scale(units: &[u64], times: &[u64], out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    if units.len() != out.len() || times.len() != out.len() {
+        return;
+    }
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = units[i] *% times[i];
+    }
+}
+
+/// `to = to + from`, from place `at` of `from` on.
+fn add_from(from: &[f64], at: usize, to: &mut [f64]) {
+    let start = at as u128;
+    for c in 0..to.len() {
+        let k = start + (c as u128);
+        if k < from.len() as u128 {
+            to[c] = to[c] + from[k as usize];
+        }
+    }
+}
+
+/// Add the prediction of a tree for each row that was not drawn.
+fn add_absent(
+    t: &Tree,
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    times: &[u64],
+    absent: &mut [usize],
+    sums: &mut [f64],
+    outputs: usize,
+)
+    requires data.len() == rows * cols && times.len() == rows
+    requires absent.len() == rows && sums.len() == rows * outputs
+    ensures absent.len() == old(absent).len()
+    ensures sums.len() == old(sums).len()
+{
+    for i in 0..rows
+        invariant absent.len() == old(absent).len()
+        invariant sums.len() == old(sums).len()
+    {
+        if times[i] == 0 {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(i as int, rows as int, outputs as int);
+            }
+            let leaf = leaf_of(&t, &data[i * cols..i * cols + cols]);
+            add_from(&t.value, leaf *% outputs, &mut sums[i * outputs..i * outputs + outputs]);
+            absent[i] = absent[i] +% 1;
+        }
+    }
+}
+
+/// Turn sums into means, and into NaN where nothing was added.
+fn settle(absent: &[usize], sums: &mut [f64], rows: usize, outputs: usize)
+    requires absent.len() == rows && sums.len() == rows * outputs
+    ensures sums.len() == old(sums).len()
+{
+    for i in 0..rows
+        invariant sums.len() == rows * outputs
+        invariant sums.len() == old(sums).len()
+    {
+        for c in 0..outputs
+            invariant sums.len() == rows * outputs
+            invariant sums.len() == old(sums).len()
+        {
+            let at = i * outputs + c;
+            sums[at] = if absent[i] == 0 { NAN } else { sums[at] / (absent[i] as% f64) };
+        }
+    }
+}
+
+/// What the rows are for: labels, or targets when `outputs` stands for numbers.
+struct Aim {
+    labels: Vec<usize>,
+    y: Vec<f64>,
+    numbers: bool,
+}
+
+/// The loss of one prediction: whether the class is wrong, or the squared error.
+fn loss(aim: &Aim, i: usize, p: &[f64]) -> f64 {
+    if aim.numbers {
+        if i >= aim.y.len() || p.len() == 0 {
+            return 0.0;
+        }
+        let d = p[0] - aim.y[i];
+        return d * d;
+    }
+    let mut best: usize = 0;
+    for c in 0..p.len() {
+        if best < p.len() && p[c] > p[best] {
+            best = c;
+        }
+    }
+    if i < aim.labels.len() && aim.labels[i] == best { 0.0 } else { 1.0 }
+}
+
+fn error_of(
+    aim: &Aim,
+    absent: &[usize],
+    means: &[f64],
+    units: &[u64],
+    rows: usize,
+    outputs: usize,
+) -> f64
+    requires absent.len() == rows && means.len() == rows * outputs && units.len() == rows
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut w = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..rows {
+        if absent[i] > 0 && units[i] > 0 {
+            proof {
+                row_fits(i as int, rows as int, outputs as int);
+            }
+            let v = units[i] as% f64;
+            let one = loss(&aim, i, &means[i * outputs..i * outputs + outputs]);
+            accumulate(&mut s, v * one);
+            accumulate(&mut w, v);
+        }
+    }
+    total(s) / total(w)
+}
+
+/// Storage for the trees of a forest.
+struct Bag {
+    list: Vec<usize>,
+    times: Vec<u64>,
+    own: Vec<u64>,
+}
+
+/// Write the rows with a positive weight to `list` in increasing order. It has room for them.
+fn refill(list: &mut [usize], units: &[u64])
+    ensures list.len() == old(list).len()
+{
+    let mut k: usize = 0;
+    for i in 0..units.len()
+        invariant list.len() == old(list).len()
+        invariant k <= list.len()
+    {
+        if units[i] > 0 && k < list.len() {
+            list[k] = i;
+            k = k + 1;
+        }
+    }
+}
+
+fn bag(units: &[u64]) -> Result<Bag, Error>
+    uses alloc
+{
+    let list = filled(positive(&units), 0usize)?;
+    let times = filled(units.len(), 0u64)?;
+    let own = filled(units.len(), 0u64)?;
+    Ok(Bag { list: list, times: times, own: own })
+}
+
+/// Grow one tree. Its generator starts from the next number of the caller's.
+fn one(
+    c: &Columns,
+    units: &[u64],
+    t: &mut Tally,
+    plan: &Plan,
+    sampling: Sampling,
+    draws: usize,
+    b: &mut Bag,
+    r: &mut Rng,
+) -> Result<Tree, Error>
+    uses alloc
+    requires ordered(c)
+{
+    let seed = next(&mut r);
+    let mut own = seeded(seed);
+    refill(&mut b.list, &units);
+    draw(sampling, draws, &mut b.list, &mut b.times, &mut own);
+    scale(&units, &b.times, &mut b.own);
+    reweigh(&mut t, &b.own)?;
+    let kept = positive(&b.own);
+    let mut order = select(&c, &b.own, kept)?;
+    grow(&c, &mut order, kept, &mut t, &plan, &mut own)
+}
+
+/// Add the predictions of a tree for the rows that it did not see. Nothing is left out when
+/// every tree uses all rows.
+fn score_absent(t: &Tree, x: &Matrix, times: &[u64], absent: &mut [usize], sums: &mut [f64])
+    ensures absent.len() == old(absent).len()
+    ensures sums.len() == old(sums).len()
+{
+    // The lengths always agree here. The tests are for the checker.
+    if !is_valid(&x) || times.len() != x.rows || absent.len() != x.rows {
+        return;
+    }
+    if sums.len() as u128 != (x.rows as u128) * (t.outputs as u128) {
+        return;
+    }
+    add_absent(&t, &x.data, x.rows, x.cols, &times, &mut absent, &mut sums, t.outputs);
+}
+
+/// Grow the trees one by one.
+fn grow_all(
+    x: &Matrix,
+    c: &Columns,
+    units: &[u64],
+    t: &mut Tally,
+    plan: &Plan,
+    config: &ForestConfig,
+    absent: &mut [usize],
+    sums: &mut [f64],
+    r: &mut Rng,
+) -> Result<Vec<Tree>, Error>
+    uses alloc
+    requires ordered(c)
+    ensures absent.len() == old(absent).len()
+    ensures sums.len() == old(sums).len()
+{
+    let mut b = bag(&units)?;
+    let mut trees: Vec<Tree> = vec_new();
+    for k in 0..config.trees
+        invariant absent.len() == old(absent).len()
+        invariant sums.len() == old(sums).len()
+    {
+        let tree = one(&c, &units, &mut t, &plan, config.sampling, config.draws, &mut b, &mut r)?;
+        score_absent(&tree, &x, &b.times, &mut absent, &mut sums);
+        push(&mut trees, tree)?;
+    }
+    Ok(trees)
+}
+
+/// A table of zeros.
+fn table(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows * cols,
+        Err(_) => true,
+    }
+{
+    let Some(n) = product(rows, cols) else {
+        return Err(Error::Limit);
+    };
+    let v = filled(n, 0.0)?;
+    Ok(v)
+}
+
+/// Turn the sums into means and return their error.
+fn close(
+    aim: &Aim,
+    absent: &[usize],
+    sums: &mut [f64],
+    units: &[u64],
+    rows: usize,
+    outputs: usize,
+) -> f64 {
+    if sums.len() as u128 != (rows as u128) * (outputs as u128) {
+        return NAN;
+    }
+    if absent.len() != rows || units.len() != rows {
+        return NAN;
+    }
+    settle(&absent, &mut sums, rows, outputs);
+    error_of(&aim, &absent, &sums, &units, rows, outputs)
+}
+
+/// The forest for a tally, whose number of outputs is `outputs`.
+fn fit(
+    x: &Matrix,
+    units: &[u64],
+    t: &mut Tally,
+    outputs: usize,
+    aim: &Aim,
+    config: &ForestConfig,
+    r: &mut Rng,
+) -> Result<Forest, Error>
+    uses alloc
+    requires units.len() == x.rows
+{
+    if config.trees == 0 || outputs == 0 {
+        return Err(Error::Domain);
+    }
+    let c = sort_columns(&x)?;
+    let plan = plan_of(&config, x.cols, !aim.numbers);
+    let mut absent = filled(x.rows, 0usize)?;
+    let mut sums = table(x.rows, outputs)?;
+    let trees = grow_all(&x, &c, &units, &mut t, &plan, &config, &mut absent, &mut sums, &mut r)?;
+    let error = close(&aim, &absent, &mut sums, &units, x.rows, outputs);
+    Ok(
+        Forest {
+            features: x.cols,
+            outputs: outputs,
+            trees: trees,
+            absent: absent,
+            out_of_bag: sums,
+            error: error,
+        },
+    )
+}
+
+pub fn fit_classes(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    config: &ForestConfig,
+    r: &mut Rng,
+) -> Result<Forest, Error> {
+    if labels.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let w = whole_weights(&weights, x.rows)?;
+    let entropy = match config.criterion {
+        Criterion::Entropy => true,
+        Criterion::Gini => false,
+        Criterion::Squared => false,
+    };
+    let mut t = of_classes(&labels, classes, &w.units, w.exponent, entropy)?;
+    let aim = Aim { labels: copied(&labels)?, y: vec_new(), numbers: false };
+    fit(&x, &w.units, &mut t, classes, &aim, &config, &mut r)
+}
+
+pub fn fit_values(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    config: &ForestConfig,
+    r: &mut Rng,
+) -> Result<Forest, Error> {
+    if y.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let w = whole_weights(&weights, x.rows)?;
+    let mut t = of_values(&y, &w.units, w.exponent)?;
+    let aim = Aim { labels: vec_new(), y: copied(&y)?, numbers: true };
+    fit(&x, &w.units, &mut t, 1, &aim, &config, &mut r)
+}
+
+/// `x = x / divisor`.
+fn divide(x: &mut [f64], divisor: f64)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        x[i] = x[i] / divisor;
+    }
+}
+
+fn add_trees(trees: &[Tree], x: &Matrix, outputs: usize, sums: &mut [f64]) -> Result<(), Error>
+    ensures sums.len() == old(sums).len()
+{
+    for k in 0..trees.len()
+        invariant sums.len() == old(sums).len()
+    {
+        if trees[k].outputs != outputs {
+            return Err(Error::Shape);
+        }
+        add_values(&trees[k], &x, &mut sums)?;
+    }
+    Ok(())
+}
+
+pub fn predict(f: &Forest, x: &Matrix) -> Result<Matrix, Error> {
+    if f.trees.len() == 0 || x.cols != f.features {
+        return Err(Error::Shape);
+    }
+    let mut sums = table(x.rows, f.outputs)?;
+    add_trees(&f.trees, &x, f.outputs, &mut sums)?;
+    divide(&mut sums, f.trees.len() as% f64);
+    from_vec(sums, x.rows, f.outputs)
+}
+
+fn add(from: &[f64], to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        if j < from.len() {
+            to[j] = to[j] + from[j];
+        }
+    }
+}
+
+pub fn importance(f: &Forest) -> Result<Vec<f64>, Error> {
+    let mut out = filled(f.features, 0.0)?;
+    for k in 0..f.trees.len()
+        invariant out.len() == f.features
+    {
+        let one = ml_trees::importance(&f.trees[k])?;
+        add(&one, &mut out);
+    }
+    if f.trees.len() > 0 {
+        divide(&mut out, f.trees.len() as% f64);
+    }
+    Ok(out)
+}

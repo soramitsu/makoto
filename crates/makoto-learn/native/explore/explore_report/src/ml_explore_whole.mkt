@@ -1,0 +1,717 @@
+use ml_buffer::Buffer;
+use ml_explore_cloud::Cloud;
+use ml_explore_figures::{
+    HEAVIEST,
+    Naming,
+    Reading,
+    Weights,
+    of_choice,
+    of_numbers,
+    of_parts,
+    of_shares,
+    of_weights,
+};
+use ml_explore_grid::Grid;
+use ml_explore_groups::{Clumps, Components, Groups, Voices, search, voices};
+use ml_explore_strange::{AGREE, Odd, PLENTY, name_refusal, name_rule, verdict, voters};
+use ml_explore_view::named;
+use ml_explore_words::{count, counted, decimals, number, probability};
+use ml_matrix::get;
+use ml_real::{is_nan, order_key};
+use ml_sort::argsort;
+use ml_texts::{append, none};
+use ml_vec::{copied, filled, push};
+
+/// The number in the table of the row at a place of the sample.
+fn row_of(s: &Survey, place: usize) -> usize {
+    if place < s.rows.len() { s.rows[place] +% 1 } else { 0 }
+}
+
+fn column_of(s: &Survey, field: usize) -> usize {
+    if field < s.fields.fields.len() { s.fields.fields[field].column } else { 0 }
+}
+
+/// A share as a percentage with one decimal.
+fn part(m: &mut Buffer, x: f64)
+    uses alloc
+{
+    decimals(&mut m, 100.0 * x, 1);
+    m.text("%");
+}
+
+/// An empty cell for a number that is not there.
+fn cell(g: &mut Grid, x: f64, places: usize)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    if !is_nan(x) {
+        decimals(&mut m, x, places);
+    }
+    g.cell_from(m);
+}
+
+fn either(g: &mut Grid, yes: bool, a: &[u8], b: &[u8])
+    uses alloc
+{
+    if yes {
+        g.cell(&a);
+    } else {
+        g.cell(&b);
+    }
+}
+
+fn whole(g: &mut Grid, n: usize)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    count(&mut m, n);
+    g.cell_from(m);
+}
+
+/// What the rules look at: 0 to 2 at one column, the others at whole rows.
+fn alone(k: usize) -> bool {
+    k < 3
+}
+
+pub fn apart(b: &mut Book, t: &Table, s: &Survey) -> Result<(), Error> {
+    b.chapter("Rows that stand out", "rows");
+    let on = voters(&s.shape.strange);
+    if on == 0 {
+        b.text(
+            "No rule for outliers had a vote. They need a column of numbers with at least three different ones.",
+        );
+        return Ok(());
+    }
+    let n = s.shape.strange.rows.len();
+    let mut m = Buffer::new();
+    if n == 0 {
+        m.text("No row stands out from the others.");
+    } else {
+        counted(&mut m, n, "row");
+        m.text(" of ");
+        count(&mut m, s.rows.len());
+        if n == 1 {
+            m.text(" stands");
+        } else {
+            m.text(" stand");
+        }
+        m.text(
+            " out from the others. Such a row may be a mistake or the most interesting one of all, which the numbers cannot say.",
+        );
+    }
+    m.text(" A row is listed when at least ");
+    count(&mut m, AGREE);
+    m.text(
+        " of the rules below flag it and one of them is rule 3, 4 or 5, or when rule 4 or 5 and another rule on whole rows do and none on a single column. Each of these three flags anything in at most 5% of tables of normal numbers. The others flag some rows of any table, so one flag means little: ",
+    );
+    counted(&mut m, s.shape.strange.any, "row");
+    if s.shape.strange.any == 1 {
+        m.text(" has at least one.");
+    } else {
+        m.text(" have at least one.");
+    }
+    b.text_from(m);
+    if n > 0 {
+        flagged(&mut b, &t, &s)?;
+    }
+    rules(&mut b, &t, &s)?;
+    if n > 0 && s.shape.components.len() > 0 {
+        shown(&mut b, &s, &s.shape.components[0])?;
+    }
+    Ok(())
+}
+
+/// The seven rules, in a table.
+fn rules(b: &mut Book, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    b.section("The rules", "rules");
+    let mut g = Grid::new();
+    g.column("No.", true);
+    g.column("Rule", false);
+    g.column("Looks at", false);
+    g.column("Flags above", true);
+    g.column("Rows", true);
+    for k in 0..7usize {
+        let v = verdict(&s.shape.strange, k);
+        whole(&mut g, k +% 1);
+        let mut name = Buffer::new();
+        name_rule(&mut name, &s.shape.strange, k);
+        g.cell_from(name);
+        either(&mut g, alone(k), "single columns", "whole rows");
+        let mut far = Buffer::new();
+        if v.ran > 0 {
+            decimals(&mut far, v.least, 2);
+            if v.most > v.least {
+                far.text(" to ");
+                decimals(&mut far, v.most, 2);
+            }
+        }
+        g.cell_from(far);
+        let mut rows = Buffer::new();
+        if v.ran > 0 {
+            count(&mut rows, s.shape.strange.flagged[k]);
+        } else {
+            name_refusal(&mut rows, &s.shape.strange, k);
+        }
+        g.cell_from(rows);
+    }
+    b.table(&g);
+    remarks(&mut b, &t, &s)
+}
+
+/// Which rule had no vote, and which columns the distances left out.
+fn remarks(b: &mut Book, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    let mut m = Buffer::new();
+    m.text("The rules on one column looked at ");
+    counted(&mut m, s.shape.strange.fields.len(), "column");
+    m.text(", those on whole rows at ");
+    count(&mut m, s.shape.strange.whole.len());
+    m.text(" in ");
+    counted(&mut m, s.shape.strange.complete, "row");
+    m.text(" that have a value in all of these.");
+    if s.shape.strange.few && verdict(&s.shape.strange, 4).ran > 0 {
+        m.text(" Rule 5 has no vote, because it flags too many rows when there are fewer than ");
+        count(&mut m, PLENTY);
+        m.text(" for each column.");
+    }
+    if verdict(&s.shape.strange, 3).ran > 0 {
+        left(&mut m, &t, &s, &s.shape.strange.free, "Rule 4")?;
+    }
+    if verdict(&s.shape.strange, 4).ran > 0 {
+        left(&mut m, &t, &s, &s.shape.strange.spread, "Rule 5")?;
+    }
+    if s.shape.strange.infinite > 0 {
+        m.text(" Infinite numbers were left out: ");
+        count(&mut m, s.shape.strange.infinite);
+        m.text(".");
+    }
+    b.remark_from(m);
+    Ok(())
+}
+
+/// Name the columns of the rules on whole rows that a distance did not use.
+fn left(m: &mut Buffer, t: &Table, s: &Survey, used: &[usize], who: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut n: usize = 0;
+    for i in 0..s.shape.strange.whole.len() {
+        let c = s.shape.strange.whole[i];
+        let mut there = false;
+        for k in 0..used.len() {
+            there = there || used[k] == c;
+        }
+        if !there {
+            if n == 0 {
+                m.text(" ");
+                m.text(&who);
+                m.text(" left out ");
+            } else {
+                m.text(", ");
+            }
+            let name = named(&t, column_of(&s, c))?;
+            m.text(&name);
+            n = n +% 1;
+        }
+    }
+    if n > 0 {
+        if n == 1 {
+            m.text(", which follows from the others or is mostly one number.");
+        } else {
+            m.text(", which follow from the others or are mostly one number.");
+        }
+    }
+    Ok(())
+}
+
+fn flagged(b: &mut Book, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    b.section("The rows", "strange");
+    let mut g = Grid::new();
+    g.column("Row", true);
+    g.column("Rules", true);
+    for k in 0..7usize {
+        let mut m = Buffer::new();
+        count(&mut m, k +% 1);
+        let name = m.finish()?;
+        g.column(&name, false);
+    }
+    g.column("Columns", true);
+    g.column("Farthest in", false);
+    g.column("Value", true);
+    let all = s.shape.strange.rows.len();
+    for i in 0..all {
+        if i < LISTED && i < s.shape.strange.rows.len() {
+            line(&mut g, &t, &s, s.shape.strange.rows[i])?;
+        }
+    }
+    b.table(&g);
+    let mut m = Buffer::new();
+    if all > LISTED {
+        m.text("The first ");
+        count(&mut m, LISTED);
+        m.text(" of ");
+        counted(&mut m, all, "row");
+        m.text(". The file summary.json has up to 1,000 of them. ");
+    }
+    m.text(
+        "A cross says which rules flag the row. Columns counts those in which rule 1, 2 or 3 does, and the next cells have the one in which the number is farthest beyond a threshold.",
+    );
+    b.remark_from(m);
+    Ok(())
+}
+
+fn line(g: &mut Grid, t: &Table, s: &Survey, o: Odd) -> Result<(), Error>
+    uses alloc
+{
+    whole(&mut g, row_of(&s, o.row));
+    whole(&mut g, o.rules);
+    for k in 0..7usize {
+        either(&mut g, o.marks[k], "×", "");
+    }
+    whole(&mut g, o.columns);
+    if o.columns > 0 {
+        let name = named(&t, column_of(&s, o.field))?;
+        g.cell(&name);
+        let mut m = Buffer::new();
+        number(&mut m, o.value);
+        g.cell_from(m);
+    } else {
+        g.cell("");
+        g.cell("");
+    }
+    Ok(())
+}
+
+/// The rows by their scores on two components, with those that stand out marked.
+fn shown(b: &mut Book, s: &Survey, c: &Components) -> Result<(), Error>
+    uses alloc
+{
+    if c.pca.scores.cols < 2 {
+        return Ok(());
+    }
+    let x = score(&c, 0)?;
+    let y = score(&c, 1)?;
+    let mut names = none();
+    append(&mut names, "others")?;
+    append(&mut names, "stand out")?;
+    let mut codes: Vec<usize> = filled(s.rows.len(), 0usize)?;
+    mark(&mut codes, &s.shape.strange.rows);
+    let own = kept(&codes, &s.shape.wide)?;
+    let l = Naming { name: copied::<u8>("Rows")?, names: names, codes: own };
+    let drawing = of_parts(&x, &y, &l)?;
+    b.plot(
+        "apart",
+        &drawing,
+        "The rows by their scores on the first two principal components, which the next chapter explains. A row can stand out in a direction that this figure does not show.",
+    );
+    Ok(())
+}
+
+pub fn common(b: &mut Book, t: &Table, s: &Survey) -> Result<(), Error> {
+    b.chapter("What the numbers have in common", "common");
+    if s.shape.components.len() == 0 && s.shape.clumps.len() == 0 {
+        b.text(
+            "This needs two columns of numbers, three for components, and 20 rows that have a value in all of them.",
+        );
+        return Ok(());
+    }
+    for i in 0..s.shape.components.len() {
+        components(&mut b, &t, &s, &s.shape.components[i])?;
+    }
+    for i in 0..s.shape.clumps.len() {
+        clumps(&mut b, &t, &s, &s.shape.clumps[i])?;
+    }
+    if s.shape.components.len() > 0 {
+        scores(&mut b, &s, &s.shape.components[0])?;
+    }
+    Ok(())
+}
+
+fn components(b: &mut Book, t: &Table, s: &Survey, c: &Components) -> Result<(), Error>
+    uses alloc
+{
+    b.section("Components", "components");
+    let n = c.noise.count;
+    let p = s.shape.wide.fields.len();
+    let mut m = Buffer::new();
+    counted(&mut m, p, "column");
+    m.text(" of numbers, each divided by its standard deviation, in ");
+    counted(&mut m, s.shape.wide.rows.len(), "row");
+    m.text(" that have them all. ");
+    if n == 0 {
+        m.text(
+            "No principal component varies more than those of independent columns do, so nothing is gained by putting columns together.",
+        );
+    } else {
+        count(&mut m, n);
+        if n == 1 {
+            m.text(" principal component varies");
+        } else {
+            m.text(" principal components vary");
+        }
+        m.text(" more than in 95 of 100 tables of independent normal columns, and ");
+        if n == 1 {
+            m.text("it holds ");
+        } else {
+            m.text("they hold ");
+        }
+        if n <= c.pca.running.len() && n > 0 {
+            part(&mut m, c.pca.running[n - 1]);
+        }
+        m.text(" of the variance of all columns.");
+    }
+    b.text_from(m);
+    let mut g = Grid::new();
+    g.column("Component", true);
+    g.column("Variance", true);
+    g.column("Limit of noise", true);
+    g.column("Share", true);
+    g.column("Running share", true);
+    let rows = if n +% 2 < 5 { 5 } else if n +% 2 > 12 { 12 } else { n +% 2 };
+    for k in 0..c.pca.variances.len() {
+        if k < rows
+            && k < c.noise.limits.len()
+            && k < c.pca.ratios.len()
+            && k < c.pca.running.len() {
+            whole(&mut g, k +% 1);
+            cell(&mut g, c.pca.variances[k], 3);
+            cell(&mut g, c.noise.limits[k], 3);
+            let mut a = Buffer::new();
+            part(&mut a, c.pca.ratios[k]);
+            g.cell_from(a);
+            let mut r = Buffer::new();
+            part(&mut r, c.pca.running[k]);
+            g.cell_from(r);
+        }
+    }
+    b.table(&g);
+    if !c.pca.converged || !c.noise.converged {
+        b.remark(
+            "The iteration for these numbers stopped at its limit, so they are approximations.",
+        );
+    }
+    let drawing = of_shares(&c.pca.ratios)?;
+    b.plot(
+        "shares",
+        &drawing,
+        "The share of the variance of the columns that each component has, and the shares of the first ones together.",
+    );
+    let shown = if n < 2 { 2 } else if n > 5 { 5 } else { n };
+    loadings(&mut b, &t, &s, &c, shown)
+}
+
+fn loadings(b: &mut Book, t: &Table, s: &Survey, c: &Components, shown: usize) -> Result<(), Error>
+    uses alloc
+{
+    let parts = if shown < c.pca.ratios.len() { shown } else { c.pca.ratios.len() };
+    let mut w = Weights { rows: vec_new(), components: parts, values: vec_new() };
+    for i in 0..s.shape.wide.fields.len() {
+        let at = column_of(&s, s.shape.wide.fields[i]);
+        if at < t.columns.len() {
+            push(&mut w.rows, copied(&t.columns[at].name)?)?;
+            weights(&mut w.values, &c, i, parts)?;
+        }
+    }
+    let drawing = of_weights(&w)?;
+    let mut m = Buffer::new();
+    m.text(
+        "The weight of each column in the first components, by the component in which it weighs most. Columns with weights of one sign rise and fall together along a component. The sign of a whole component has no meaning.",
+    );
+    if w.rows.len() > HEAVIEST {
+        m.text(" These ");
+        count(&mut m, HEAVIEST);
+        m.text(" of ");
+        counted(&mut m, w.rows.len(), "column");
+        m.text(" have the largest weights.");
+    }
+    let text = m.finish()?;
+    b.plot("loadings", &drawing, &text);
+    Ok(())
+}
+
+fn weights(v: &mut Vec<f64>, c: &Components, i: usize, shown: usize) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..shown {
+        match get(&c.pca.loadings, i, k) {
+            Some(x) => push(&mut v, x)?,
+            None => push(&mut v, 0.0)?,
+        }
+    }
+    Ok(())
+}
+
+fn clumps(b: &mut Book, t: &Table, s: &Survey, c: &Clumps) -> Result<(), Error>
+    uses alloc
+{
+    b.section("Groups of rows", "groups");
+    let level = search().level;
+    let v = voices(&c, level);
+    let mut m = Buffer::new();
+    m.text("Three checks ask whether the rows have groups at all, by ");
+    counted(&mut m, s.shape.fine.fields.len(), "column");
+    m.text(" of numbers with few ties. ");
+    if c.groups.len() == 0 {
+        m.text("The dip test finds no second peak in the first components");
+        if v.gap {
+            m.text(", and the gap statistic alone is not enough");
+        }
+        m.text(
+            ". So no groups of rows are reported. A method that is told to find groups finds them in any table.",
+        );
+    } else {
+        m.text(
+            "The dip test finds more than one peak in the first components, so the rows have groups",
+        );
+        if v.gap {
+            m.text(", and the gap statistic agrees.");
+        } else if c.gaps.len() > 0 {
+            m.text(", but the gap statistic sees only one, so they are not well apart.");
+        } else {
+            m.text(".");
+        }
+    }
+    b.text_from(m);
+    checks(&mut b, &c, &v);
+    if c.gaps.len() > 0 && (v.gap || c.groups.len() > 0) {
+        let drawing = of_choice("Gap", 1, &c.gaps[0].gaps, &c.gaps[0].errors, c.gaps[0].count)?;
+        b.plot(
+            "gap",
+            &drawing,
+            "The gap statistic: how much closer together the rows of each number of groups are than those of uniform tables. The chosen number is the least one whose gap is no more than one standard error below that of the next number.",
+        );
+    }
+    for i in 0..c.groups.len() {
+        groups(&mut b, &t, &s, &c.groups[i])?;
+    }
+    Ok(())
+}
+
+/// The three checks in a table.
+fn checks(b: &mut Book, c: &Clumps, v: &Voices)
+    uses alloc
+{
+    let mut g = Grid::new();
+    g.column("Check", false);
+    g.column("Result", false);
+    g.column("Probability", true);
+    g.column("Speaks for groups", false);
+    let mut m = Buffer::new();
+    m.text("Dip test of Hartigan, ");
+    counted(&mut m, c.dips.len(), "component");
+    g.cell_from(m);
+    let mut n: usize = 0;
+    for i in 0..c.chances.len() {
+        if c.chances[i] * c.chances.len() as% f64 <= search().level {
+            n = n +% 1;
+        }
+    }
+    let mut r = Buffer::new();
+    if n == 0 {
+        r.text("one peak in each");
+    } else {
+        r.text("more peaks in ");
+        count(&mut r, n);
+    }
+    g.cell_from(r);
+    chance(&mut g, c.chance);
+    either(&mut g, v.dip, "yes", "no");
+    if let Some(h) = c.hopkins {
+        g.cell("Statistic of Hopkins");
+        cell(&mut g, h.statistic, 2);
+        chance(&mut g, h.p_value);
+        either(&mut g, v.hopkins, "yes", "no");
+    }
+    if c.gaps.len() > 0 {
+        g.cell("Gap statistic");
+        let mut k = Buffer::new();
+        counted(&mut k, c.gaps[0].count, "group");
+        g.cell_from(k);
+        g.cell("");
+        either(&mut g, v.gap, "yes", "no");
+    }
+    b.table(&g);
+    b.remark(
+        "The dip test decides. It is wrong in at most 5% of tables whose components have one peak each. Hopkins and the gap statistic compare the rows with uniform ones in a box, so the statistic of Hopkins, near 0.5 for uniform rows and near 1 for clumps, also rises when most rows lie in the middle or a few lie far away.",
+    );
+}
+
+fn chance(g: &mut Grid, p: f64)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    probability(&mut m, p);
+    g.cell_from(m);
+}
+
+/// The mean silhouettes, and the medians in each group of the columns that differ most.
+fn groups(b: &mut Book, t: &Table, s: &Survey, g: &Groups) -> Result<(), Error>
+    uses alloc
+{
+    let mut q = Buffer::new();
+    q.text("k-means gives the clearest groups, by the mean silhouette, when it makes ");
+    count(&mut q, g.count);
+    q.text(" of them:");
+    for i in 0..g.silhouettes.len() {
+        if !is_nan(g.silhouettes[i]) {
+            if i > 0 {
+                q.text(",");
+            }
+            q.text(" ");
+            decimals(&mut q, g.silhouettes[i], 2);
+            q.text(" for ");
+            count(&mut q, i +% 2);
+        }
+    }
+    q.text(".");
+    if g.drawn.len() < g.labels.len() {
+        q.text(" The groups are made from ");
+        counted(&mut q, g.drawn.len(), "row");
+        q.text(" drawn at random, and each of the others belongs to the nearest one.");
+    }
+    b.text_from(q);
+    let none: Vec<f64> = vec_new();
+    let drawing = of_choice("Mean silhouette", 2, &g.silhouettes, &none, g.count)?;
+    b.plot(
+        "silhouettes",
+        &drawing,
+        "How well the rows fit their groups for each number of groups. 1 is the best mean silhouette there can be, and near 0 the rows lie between groups.",
+    );
+    let order = differing(&g.between)?;
+    let mut d = Grid::new();
+    d.column("Group", true);
+    d.column("Rows", true);
+    for k in 0..order.len() {
+        if k < 6 && k < order.len() && order[k] < s.shape.fine.fields.len() {
+            let name = named(&t, column_of(&s, s.shape.fine.fields[order[k]]))?;
+            d.column(&name, true);
+        }
+    }
+    for i in 0..g.sizes.len() {
+        whole(&mut d, i +% 1);
+        whole(&mut d, g.sizes[i]);
+        medians(&mut d, &g, &order, i);
+    }
+    b.table(&d);
+    let mut m = Buffer::new();
+    m.text("The medians in each group");
+    if order.len() > 6 {
+        m.text(" of the 6 columns in which the groups differ most");
+    }
+    m.text(
+        ". The probabilities of tests between these groups would mean nothing, because the groups were made from the same numbers.",
+    );
+    b.remark_from(m);
+    Ok(())
+}
+
+fn medians(d: &mut Grid, g: &Groups, order: &[usize], i: usize)
+    uses alloc
+{
+    for k in 0..order.len() {
+        if k < 6 {
+            let mut m = Buffer::new();
+            if let Some(x) = get(&g.medians, i, order[k]) {
+                number(&mut m, x);
+            }
+            d.cell_from(m);
+        }
+    }
+}
+
+/// The places of the columns from the one whose variance lies most between the groups on.
+fn differing(between: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..between.len() {
+        push(&mut keys, order_key(0.0 - between[i]))?;
+    }
+    argsort(&keys)
+}
+
+/// A figure of the first two components, with the groups or the rows that stand out.
+fn scores(b: &mut Book, s: &Survey, c: &Components) -> Result<(), Error>
+    uses alloc
+{
+    if c.pca.scores.cols < 2 {
+        return Ok(());
+    }
+    let x = score(&c, 0)?;
+    let y = score(&c, 1)?;
+    let mut names = none();
+    let mut codes: Vec<usize> = filled(s.rows.len(), 0usize)?;
+    let mut title: Vec<u8> = vec_new();
+    let grouped = s.shape.clumps.len() > 0 && s.shape.clumps[0].groups.len() > 0;
+    if s.shape.clumps.len() > 0 && s.shape.clumps[0].groups.len() > 0 {
+        title = copied::<u8>("Group")?;
+        let n = s.shape.clumps[0].groups[0].count;
+        for k in 0..n {
+            let mut m = Buffer::new();
+            count(&mut m, k +% 1);
+            let own = m.finish()?;
+            append(&mut names, &own)?;
+        }
+        code(&mut codes, &s.shape.fine, &s.shape.clumps[0].groups[0].labels, n);
+    }
+    let own = kept(&codes, &s.shape.wide)?;
+    let l = Naming { name: title, names: names, codes: own };
+    let drawing = if grouped { of_parts(&x, &y, &l)? } else { of_numbers(&x, &y, false)? };
+    let mut m = Buffer::new();
+    m.text("Each row by its scores on the first two components, which hold ");
+    if c.pca.running.len() > 1 {
+        part(&mut m, c.pca.running[1]);
+    }
+    m.text(" of the variance.");
+    if grouped {
+        m.text(" The colours and shapes are the groups.");
+    }
+    let text = m.finish()?;
+    b.plot("scores", &drawing, &text);
+    Ok(())
+}
+
+fn score(c: &Components, k: usize) -> Result<Reading, Error>
+    uses alloc
+{
+    let v = ml_matrix::column(&c.pca.scores, k)?;
+    let mut m = Buffer::new();
+    m.text("Component ");
+    count(&mut m, k +% 1);
+    Ok(Reading { name: m.finish()?, values: v, dates: false })
+}
+
+/// Give each row of a cloud the code of its group. The other rows have none.
+fn code(codes: &mut [usize], on: &Cloud, labels: &[usize], n: usize) {
+    for i in 0..codes.len() {
+        codes[i] = n;
+    }
+    for i in 0..on.rows.len() {
+        if i < labels.len() && on.rows[i] < codes.len() {
+            codes[on.rows[i]] = labels[i];
+        }
+    }
+}
+
+fn mark(codes: &mut [usize], rows: &[Odd]) {
+    for i in 0..rows.len() {
+        if rows[i].row < codes.len() {
+            codes[rows[i].row] = 1;
+        }
+    }
+}
+
+/// The codes of the rows of a cloud.
+fn kept(codes: &[usize], on: &Cloud) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..on.rows.len() {
+        push(&mut v, if on.rows[i] < codes.len() { codes[on.rows[i]] } else { 0 })?;
+    }
+    Ok(v)
+}

@@ -1,0 +1,106 @@
+// Replay the fixed-width solver against measured objectives or a prescribed
+// sequence of costs. The caller owns the log, in low/high word pairs.
+pub struct Summary {
+    pub calls: usize,
+    pub best: usize,
+    pub stop: usize,
+}
+
+pub fn at(log: &[u64], d: usize, row: usize, j: usize) -> u128 {
+    assert j < d;
+    point::get(&log,row*d+j)
+}
+
+// A different filter from the solver's odd-weight sum. Never infer equality
+// from a tag: compare every coordinate on a collision.
+fn unique(points: &[u128], d: usize, tags: &mut Vec<u64>) uses alloc {
+    let start = points.len()-d;
+    let mut tag = 0u64;
+    for j in 0usize..d {
+        let x = points[start+j];
+        tag = (tag *% 31) +% (x as% u64);
+        tag = (tag *% 31) +% ((x >> 64) as u64);
+    }
+    for i in 0usize..tags.len() {
+        if tags[i] != tag { continue; }
+        let mut equal = true;
+        for j in 0usize..d {
+            if points[i*d+j] != points[start+j] { equal = false; break; }
+        }
+        assert !equal;
+    }
+    vec_push(&mut tags,tag);
+}
+
+pub fn measure(spans: &[u128], budget: usize, target: Option<u128>, kind: usize, script: &[u128], packed: bool,
+               log: &mut Vec<u64>, values: &mut Vec<u64>) -> Summary uses alloc {
+    let d = spans.len();
+    assert d > 0 && budget > 0 && log.len() == 0 && values.len() == 0;
+    assert kind != 0 || script.len() == budget;
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut words: Vec<u64> = vec_new();
+    let mut tags: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut points,d*budget) && vec_try_reserve(&mut costs,budget);
+    assert vec_try_reserve(&mut words,2*d) && vec_try_reserve(&mut tags,budget);
+    assert vec_try_reserve(&mut log,2*d*budget) && vec_try_reserve(&mut values,2*budget);
+    for k in 0usize..2*d { vec_push(&mut words,0u64); }
+    let mut solver = minimize::new(&spans);
+    if packed { minimize::enable_packed(&mut solver); }
+    let mut best = 0usize;
+    let mut stop = 0usize;
+    for i in 0usize..budget {
+        if !minimize::next(&mut solver,&spans,&points,&costs,&mut words) {
+            stop = 4;
+            break;
+        }
+        assert solver.best == best;
+        if packed && i == 64 { assert minimize::packed_row(&solver); }
+        for j in 0usize..d {
+            let v = point::get(&words,j);
+            assert v <= spans[j];
+            if i == 0 { assert v == spans[j]-spans[j]/2; }
+            vec_push(&mut points,v);
+            vec_push(&mut log,words[2*j]);
+            vec_push(&mut log,words[2*j+1]);
+        }
+        unique(&points,d,&mut tags);
+        let y = if kind == 0 { script[i] } else { sweep_cost::evaluate(kind,spans[0],&points[i*d..points.len()]) };
+        if i != 0 && y < costs[best] { best = i; }
+        vec_push(&mut costs,y);
+        vec_push(&mut values,y as% u64);
+        vec_push(&mut values,(y >> 64) as u64);
+        stop = minimize::stop(y,i+1,budget,target);
+        if stop != 0 { break; }
+    }
+    assert costs.len() > 0 && costs.len()*2*d == log.len();
+    assert values.len() == costs.len()*2 && stop != 0;
+    assert schedule::winner(&costs) == best;
+    Summary { calls: costs.len(), best: best, stop: stop }
+}
+
+pub fn run(spans: &[u128], costs: &[u128]) -> Vec<u64> uses alloc {
+    let mut log: Vec<u64> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let report = measure(&spans,costs.len(),None,0,&costs,false,&mut log,&mut values);
+    assert report.stop == 3 && report.calls == costs.len();
+    for i in 0usize..costs.len() { assert point::get(&values,i) == costs[i]; }
+    log
+}
+
+pub fn uniform(d: usize, span: u128, pinned: usize, costs: &[u128]) -> Vec<u64> uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans,d+pinned);
+    for j in 0usize..d { vec_push(&mut spans,span); }
+    for j in 0usize..pinned { vec_push(&mut spans,0u128); }
+    let full = run(&spans,&costs);
+    // Repeat the word-grid fixtures with the timing study's packed probes.
+    if pinned == 0 && span == (1u128 << 48)-1 && d == 320 {
+        let mut packed: Vec<u64> = vec_new();
+        let mut values: Vec<u64> = vec_new();
+        let report = measure(&spans,costs.len(),None,0,&costs,true,&mut packed,&mut values);
+        assert report.stop == 3 && report.calls == costs.len() && packed.len() == full.len();
+        for i in 0usize..full.len() { assert packed[i] == full[i]; }
+    }
+    full
+}

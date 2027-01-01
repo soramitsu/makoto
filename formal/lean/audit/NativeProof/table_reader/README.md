@@ -6,7 +6,7 @@ from the current checkout. The first command needs a C11 compiler, jq and
 shasum. The second also runs the C controls under sanitizers.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/lean/audit/NativeProof
 sh "$d/table_reader/test.sh" DIR/process.c
 bash "$d/table_c.sh" --c DIR/process.c --sanitize

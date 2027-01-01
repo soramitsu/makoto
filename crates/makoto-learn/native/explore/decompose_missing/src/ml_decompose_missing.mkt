@@ -1,0 +1,477 @@
+use ml_arrange::{opposite, raise, settle_columns, table_exponent};
+use ml_decompose_missing_step::{Model, expect};
+use ml_decompose_missing_update::maximize;
+use ml_decompose_svd::accurate;
+use ml_draw::fill_normal;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::scale_columns;
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_real::frexp;
+use ml_sum::{Pair, accumulate, sum, total};
+use ml_vec::{filled, push, row_fits};
+
+/// The natural logarithm of 2.
+const LOG_TWO: f64 = 0.6931471805599453;
+
+/// The part of the mean variance below which `noise` counts as 0, `2^-40`.
+const FLOOR: f64 = 9.094947017729282e-13;
+
+/// The part of the log likelihood that rounding can take away, `2^-44`.
+const ROUNDING: f64 = 5.684341886080802e-14;
+
+pub fn defaults(components: usize) -> Config {
+    Config { components: components, start: Start::Components, tolerance: 1e-12, limit: 5000 }
+}
+
+// Gaps and means
+
+/// Whether every number is finite or a NaN.
+fn usable(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if x[i] == ml_real::INFINITY || x[i] == -ml_real::INFINITY {
+            return false;
+        }
+    }
+    true
+}
+
+/// Put 0 in the gaps. Their number.
+fn close(x: &mut [f64]) -> usize
+    ensures x.len() == old(x).len()
+{
+    let mut gaps = 0usize;
+    for i in 0..x.len() {
+        if x[i] != x[i] {
+            x[i] = 0.0;
+            gaps = gaps +% 1;
+        }
+    }
+    gaps
+}
+
+fn add_row(x: &[f64], hi: &mut [f64], lo: &mut [f64], n: &mut [f64])
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+    ensures n.len() == old(n).len()
+{
+    let m = x.len();
+    if hi.len() != m || lo.len() != m || n.len() != m {
+        return;
+    }
+    for j in 0..m {
+        if x[j] == x[j] {
+            let mut s = Pair { hi: hi[j], lo: lo[j] };
+            accumulate(&mut s, x[j]);
+            hi[j] = s.hi;
+            lo[j] = s.lo;
+            n[j] = n[j] + 1.0;
+        }
+    }
+}
+
+fn add_rows(x: &[f64], rows: usize, cols: usize, hi: &mut [f64], lo: &mut [f64], n: &mut [f64])
+    requires x.len() == rows * cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+    ensures n.len() == old(n).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        add_row(&x[i * cols..i * cols + cols], &mut hi, &mut lo, &mut n);
+    }
+}
+
+/// `hi = (hi + lo) / n`. False when a column has no numbers.
+fn divide(hi: &mut [f64], lo: &[f64], n: &[f64]) -> bool
+    ensures hi.len() == old(hi).len()
+{
+    let m = hi.len();
+    if lo.len() != m || n.len() != m {
+        return false;
+    }
+    let mut every = true;
+    for j in 0..m {
+        if n[j] > 0.0 {
+            hi[j] = total(Pair { hi: hi[j], lo: lo[j] }) / n[j];
+        } else {
+            every = false;
+        }
+    }
+    every
+}
+
+/// The mean of the numbers of each column.
+fn seen_means(x: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut hi = filled(x.cols, 0.0)?;
+    let mut lo = filled(x.cols, 0.0)?;
+    let mut n = filled(x.cols, 0.0)?;
+    add_rows(&x.data, x.rows, x.cols, &mut hi, &mut lo, &mut n);
+    let every = divide(&mut hi, &lo, &n);
+    if !every {
+        return Err(Error::Domain);
+    }
+    Ok(hi)
+}
+
+// The start
+
+/// `sqrt(variance - noise)` for the first `q` variances.
+fn stretch(variances: &[f64], q: usize, noise: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(q, 0.0)?;
+    for k in 0..q {
+        if k < out.len() && k < variances.len() && variances[k] > noise {
+            out[k] = f64_sqrt(variances[k] - noise);
+        }
+    }
+    Ok(out)
+}
+
+/// The closed form for the data with zeros, the column means, in the gaps.
+fn from_components(t: &Matrix, q: usize) -> Result<First, Error>
+    uses alloc
+{
+    let mut table = copied(&t)?;
+    close(&mut table.data);
+    let mut o = ml_decompose::defaults();
+    o.population = true;
+    let mut p = ml_decompose::fit(&table, &o)?;
+    let all = p.variances.len();
+    if q >= all || q >= t.cols {
+        return Err(Error::Domain);
+    }
+    let noise = sum(&p.variances[q..all]) / ((t.cols - q) as% f64);
+    let size = stretch(&p.variances, q, noise)?;
+    let mut weights = block(&p.loadings, 0, 0, t.cols, q)?;
+    scale_columns(&mut weights, &size)?;
+    let mean = mem_replace(&mut p.centring.centre, vec_new());
+    let m = Model { weights: weights, mean: mean, noise: noise };
+    Ok(First { model: m, floor: 0.0, converged: p.converged })
+}
+
+/// The first model, and `2^-40` of the mean variance of a column.
+struct First {
+    model: Model,
+    floor: f64,
+    /// Whether the decomposition for the start converged.
+    converged: bool,
+}
+
+fn first(t: &Matrix, config: &Config, g: &mut Rng) -> Result<First, Error>
+    uses alloc
+{
+    let q = config.components;
+    let mut f = from_components(&t, q)?;
+    let mut m = mem_replace(&mut f.model, nothing()?);
+    let mut squares = Pair { hi: 0.0, lo: 0.0 };
+    ml_sum::accumulate(&mut squares, ml_sum::sum_squares(&m.weights.data));
+    let each = total(squares) / (t.cols as% f64) + m.noise;
+    match config.start {
+        Start::Components => {}
+        Start::Random => {
+            fill_normal(&mut m.weights.data, &mut g);
+            ml_vector::scale(f64_sqrt(0.5 * each / (q as% f64)), &mut m.weights.data);
+            m.noise = 0.5 * each;
+        }
+    }
+    f.model = m;
+    f.floor = FLOOR * each;
+    Ok(f)
+}
+
+// The iteration
+
+struct Climb {
+    model: Model,
+    trace: Vec<f64>,
+    fall: f64,
+    iterations: usize,
+    converged: bool,
+    bounded: bool,
+}
+
+/// What to do after an iteration.
+#[derive(Copy)]
+enum Turn {
+    Go,
+    Done,
+    Back,
+}
+
+/// Compare the log likelihood with that before. `seen` numbers are there.
+fn judge(now: f64, before: f64, seen: f64, tolerance: f64) -> Turn {
+    if now < before {
+        return Turn::Back;
+    }
+    if now - before < tolerance * seen { Turn::Done } else { Turn::Go }
+}
+
+fn climb(t: &Matrix, f: First, config: &Config) -> Result<Climb, Error>
+    uses alloc
+{
+    let mut own = f;
+    let mut c = Climb {
+        model: nothing()?,
+        trace: vec_new(),
+        fall: 0.0,
+        iterations: 0,
+        converged: false,
+        bounded: true,
+    };
+    let mut model = mem_replace(&mut own.model, nothing()?);
+    let mut before = 0.0;
+    for k in 0..config.limit {
+        let p = expect(&t, &model)?;
+        let now = total(p.likelihood);
+        if now != now {
+            return Err(Error::Domain);
+        }
+        push(&mut c.trace, now)?;
+        let seen = p.seen as% f64;
+        let turn = if k == 0 { Turn::Go } else { judge(now, before, seen, config.tolerance) };
+        match turn {
+            Turn::Go => {}
+            Turn::Done => {
+                c.converged = true;
+                c.model = model;
+                return Ok(c);
+            }
+            Turn::Back => {
+                // `c.model` still holds the model before.
+                c.fall = before - now;
+                c.converged = c.fall <= ROUNDING * (f64_abs(now) + seen);
+                return Ok(c);
+            }
+        }
+        before = now;
+        let next = maximize(&model, &p)?;
+        c.model = mem_replace(&mut model, next);
+        c.iterations = k +% 1;
+        if !(model.noise > own.floor) {
+            c.bounded = false;
+            return Ok(c);
+        }
+    }
+    let p = expect(&t, &model)?;
+    let now = total(p.likelihood);
+    push(&mut c.trace, now)?;
+    if now >= before {
+        c.model = model;
+    } else {
+        c.fall = before - now;
+    }
+    Ok(c)
+}
+
+fn nothing() -> Result<Model, Error>
+    uses alloc
+{
+    let w = zeros(0, 0)?;
+    let mean = filled(0, 0.0)?;
+    Ok(Model { weights: w, mean: mean, noise: 0.0 })
+}
+
+// The result
+
+/// `x` with `centre + (W z)` in the gaps. `rows` has the products `W z`.
+fn put_gaps(x: &mut [f64], made: &[f64], mean: &[f64])
+    ensures x.len() == old(x).len()
+{
+    let m = x.len();
+    if made.len() != m || mean.len() != m {
+        return;
+    }
+    for j in 0..m {
+        if x[j] != x[j] {
+            x[j] = made[j] + mean[j];
+        }
+    }
+}
+
+fn put_rows(x: &mut [f64], made: &[f64], rows: usize, cols: usize, mean: &[f64])
+    requires x.len() == rows * cols && made.len() == rows * cols
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        put_gaps(&mut x[i * cols..i * cols + cols], &made[i * cols..i * cols + cols], &mean);
+    }
+}
+
+/// `x` with the expectations `latent W^T + mean` in its gaps.
+fn completed(x: &Matrix, latent: &Matrix, weights: &Matrix, mean: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let t = transposed(&weights)?;
+    let made = multiply(&latent, &t)?;
+    let mut out = copied(&x)?;
+    if !is_valid(&out) || !is_valid(&made) || made.rows != out.rows || made.cols != out.cols {
+        return Err(Error::Shape);
+    }
+    let (rows, cols) = (out.rows, out.cols);
+    put_rows(&mut out.data, &made.data, rows, cols, &mean);
+    Ok(out)
+}
+
+/// `values[k]^2 + noise`.
+fn along(values: &[f64], noise: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(values.len(), 0.0)?;
+    for k in 0..values.len() {
+        if k < out.len() {
+            out[k] = values[k] * values[k] + noise;
+        }
+    }
+    Ok(out)
+}
+
+/// Undo the scaling of the data by `2^-exponent` for `n` numbers.
+fn lift(trace: &mut [f64], n: f64, exponent: i32) {
+    let less = n * (exponent as% f64) * LOG_TWO;
+    for i in 0..trace.len() {
+        trace[i] = trace[i] - less;
+    }
+}
+
+/// `x - mean`, scaled by `2^-exponent`.
+struct Ready {
+    table: Matrix,
+    mean: Vec<f64>,
+    exponent: i32,
+    gaps: usize,
+}
+
+fn subtract_rows(x: &mut [f64], rows: usize, cols: usize, mean: &[f64])
+    requires x.len() == rows * cols && mean.len() == cols
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        ml_vector::add_scaled(-1.0, &mean, &mut x[i * cols..i * cols + cols]);
+    }
+}
+
+fn ready(x: &Matrix) -> Result<Ready, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if x.rows == 0 || x.cols == 0 || !usable(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut shown = copied(&x)?;
+    let gaps = close(&mut shown.data);
+    let exponent = table_exponent(&shown.data)?;
+    let mut t = copied(&x)?;
+    raise(&mut t.data, opposite(exponent));
+    let mean = seen_means(&t)?;
+    if !is_valid(&t) || mean.len() != t.cols {
+        return Err(Error::Shape);
+    }
+    let (rows, cols) = (t.rows, t.cols);
+    subtract_rows(&mut t.data, rows, cols, &mean);
+    Ok(Ready { table: t, mean: mean, exponent: exponent, gaps: gaps })
+}
+
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Fit, Error> {
+    if config.components == 0 || !(config.tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut r = ready(&x)?;
+    let start = first(&r.table, &config, &mut g)?;
+    let started = start.converged;
+    let mut c = climb(&r.table, start, &config)?;
+    // Turn the weights so that their columns are orthogonal.
+    let mut s = accurate(&c.model.weights, ROUNDING)?;
+    settle_columns(&mut s.u, &mut s.v)?;
+    let mut weights = copied(&s.u)?;
+    scale_columns(&mut weights, &s.values)?;
+    let mean = mem_replace(&mut c.model.mean, vec_new());
+    let model = Model { weights: weights, mean: mean, noise: c.model.noise };
+    let p = expect(&r.table, &model)?;
+    let numbers = p.seen as% f64;
+    let mut sizes = mem_replace(&mut s.values, vec_new());
+    raise(&mut sizes, r.exponent);
+    let mut centre = mem_replace(&mut r.mean, vec_new());
+    if centre.len() != model.mean.len() {
+        return Err(Error::Shape);
+    }
+    ml_vector::add_scaled(1.0, &model.mean, &mut centre);
+    raise(&mut centre, r.exponent);
+    let mut noise = [c.model.noise];
+    raise(&mut noise, r.exponent);
+    raise(&mut noise, r.exponent);
+    let variances = along(&sizes, noise[0])?;
+    let mut trace = mem_replace(&mut c.trace, vec_new());
+    lift(&mut trace, numbers, r.exponent);
+    let loadings = copied(&s.u)?;
+    let mut large = copied(&loadings)?;
+    scale_columns(&mut large, &sizes)?;
+    let full = completed(&x, &p.latent, &large, &centre)?;
+    let latent = copied(&p.latent)?;
+    Ok(
+        Fit {
+            mean: centre,
+            loadings: loadings,
+            sizes: sizes,
+            variances: variances,
+            noise: noise[0],
+            latent: latent,
+            filled: full,
+            gaps: r.gaps,
+            likelihood: trace,
+            fall: c.fall,
+            iterations: c.iterations,
+            converged: c.converged && started && s.converged,
+            bounded: c.bounded,
+        },
+    )
+}
+
+pub fn transform(f: &Fit, x: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) || x.cols != f.mean.len() {
+        return Err(Error::Shape);
+    }
+    if !usable(&x.data) {
+        return Err(Error::Domain);
+    }
+    // The numbers are divided by a power of two near the standard deviation of the noise.
+    let e = opposite(frexp(f64_sqrt(f.noise)).exponent);
+    let mut t = copied(&x)?;
+    raise(&mut t.data, e);
+    let mut sizes = ml_vec::copied::<f64>(&f.sizes)?;
+    raise(&mut sizes, e);
+    let mut mean = ml_vec::copied::<f64>(&f.mean)?;
+    raise(&mut mean, e);
+    let mut noise = [f.noise];
+    raise(&mut noise, e);
+    raise(&mut noise, e);
+    let mut weights = copied(&f.loadings)?;
+    scale_columns(&mut weights, &sizes)?;
+    let model = Model { weights: weights, mean: mean, noise: noise[0] };
+    let mut p = expect(&t, &model)?;
+    let latent = mem_replace(&mut p.latent, ml_matrix::assemble(vec_new(), 0, 0));
+    Ok(latent)
+}
+
+pub fn fill_gaps(f: &Fit, x: &Matrix) -> Result<Matrix, Error> {
+    let z = transform(&f, &x)?;
+    let mut weights = copied(&f.loadings)?;
+    scale_columns(&mut weights, &f.sizes)?;
+    completed(&x, &z, &weights, &f.mean)
+}

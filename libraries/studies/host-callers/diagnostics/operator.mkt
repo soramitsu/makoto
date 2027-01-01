@@ -1,0 +1,297 @@
+// Apply operator settings from every spelling of a path and compare the
+// selected policy with classifications written here. The first unsupported
+// policy must stay recorded across later sources.
+// packages: iroha_config norito
+// plain: toml_reader operator_profile
+// public: operator_profile::Settings operator_profile::initial operator_profile::overlay
+// append: operator_profile operator_access
+mod probe;
+use payload::Span;
+use operator_profile::Settings;
+use probe::Calls;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+
+// Positions in a row. Each field below is followed by its default.
+const ACCEPTED: usize = 0; // 1
+const ISSUE: usize = 1; // Known
+const DISCRIMINANT: usize = 2; // 753
+const MAXIMUM: usize = 3; // 32
+const PUBLIC: usize = 4; // stake_elected
+const RESTRICTED: usize = 5; // admin_managed
+const WINDOW: usize = 6; // 2
+const DRAIN: usize = 7; // 5000
+const TRUST: usize = 8; // 1
+const HANDSHAKE: usize = 9; // 1
+const PREVIEW: usize = 10; // 0
+const SLOT: usize = 11; // 1
+const SKEW: usize = 12; // 0
+const CACHE: usize = 13; // 1
+const RETENTION: usize = 14; // 128
+const COMPLIANCE: usize = 15; // 0
+const AUDIT: usize = 16; // 1
+
+const KNOWN: u64 = 0;
+const CATALOG: u64 = 1;
+const REGISTRY: u64 = 2;
+const COMPLIANCE_POLICY: u64 = 3;
+const CRYPTO: u64 = 4;
+const STAKING: u64 = 5;
+const ROUTING: u64 = 6;
+const GOVERNANCE: u64 = 7;
+const FUSION: u64 = 8;
+const AUTOSCALE: u64 = 9;
+const COMMIT: u64 = 10;
+const AVAILABILITY: u64 = 11;
+const ENDORSEMENT: u64 = 12;
+const SHARED_LEASES: u64 = 13;
+const SETTINGS: u64 = 14;
+const AXT: u64 = 15;
+const ADDRESS: u64 = 16;
+
+struct Tally {
+    calls: Calls,
+    scenarios: u64,
+    issues: [bool; 17],
+    // The first row found, for the check of the comparison itself.
+    first: [u64; 17],
+}
+
+fn defaults() -> [u64; 17] {
+    [1, KNOWN, 753, 32, 0, 1, 2, 5000, 1, 1, 0, 1, 0, 1, 128, 0, 1]
+}
+
+fn with(field: usize, value: u64) -> [u64; 17] {
+    let mut row = defaults();
+    row[field] = value;
+    row
+}
+
+fn same(a: &[u64; 17], b: &[u64; 17]) -> bool {
+    for i in 0usize..17 { if a[i] != b[i] { return false; } }
+    true
+}
+
+// The text lies between bytes that are not UTF-8.
+fn apply(t: &mut Tally, s: &mut Settings, index: usize, text: &[u8], expected: [u64; 17]) {
+    let mut data = [255u8; 272];
+    for i in 0usize..text.len() { data[7 + i] = text[i]; }
+    let accepted = operator_profile::overlay(&data, Span { start: 7, end: 7 + text.len() }, index, &mut s);
+    let mut found = operator_profile::observe(&s);
+    if accepted { found[ACCEPTED] = 1; }
+    if probe::count(&t.calls) == 0 { t.first = found; }
+    probe::record(&mut t.calls, same(&found, &expected));
+    t.issues[expected[ISSUE] as usize] = true;
+}
+
+fn single(t: &mut Tally, text: &[u8], expected: [u64; 17]) {
+    let pin = [0u8; 48];
+    let mut s = operator_profile::initial(&pin);
+    apply(&mut t, &mut s, 0, &text, expected);
+    t.scenarios += 1;
+}
+
+// The writer is empty again afterwards.
+fn written(t: &mut Tally, out: &mut Writer, expected: [u64; 17]) uses alloc {
+    let done = take(&mut out);
+    let text: Vec<u8> = match done { Some(v) => v, None => { return; } };
+    single(&mut t, &text, expected);
+}
+
+// A dotted assignment, the same with quoted keys and a comment, and a table
+// section with the last key alone.
+fn spellings(t: &mut Tally, path: &[u8], value: &[u8], expected: [u64; 17]) uses alloc {
+    let mut out = writer();
+    put(&mut out, &path);
+    put(&mut out, b"=");
+    put(&mut out, &value);
+    written(&mut t, &mut out, expected);
+    let mut last: usize = 0;
+    put(&mut out, b"\"");
+    for i in 0usize..path.len() {
+        if path[i] == 46 {
+            last = i;
+            put(&mut out, b"\" . \"");
+        } else {
+            put(&mut out, &path[i..i + 1]);
+        }
+    }
+    put(&mut out, b"\" = ");
+    put(&mut out, &value);
+    put(&mut out, b" # tail\r\n");
+    written(&mut t, &mut out, expected);
+    if last > 0 {
+        put(&mut out, b"[");
+        put(&mut out, &path[0..last]);
+        put(&mut out, b"]\n");
+        put(&mut out, &path[last + 1..path.len()]);
+        put(&mut out, b" = ");
+        put(&mut out, &value);
+        put(&mut out, b"\n");
+        written(&mut t, &mut out, expected);
+    }
+}
+
+fn decimal(n: u64) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    number(&mut out, n);
+    let done = take(&mut out);
+    let text: Vec<u8> = match done { Some(v) => v, None => { return vec_new(); } };
+    return text;
+}
+
+fn ranged(t: &mut Tally, path: &[u8], field: usize, low: u64, high: u64, issue: u64) uses alloc {
+    let values = [0u64, 1, 8, 127, 128, 129, 65534, 65535, 65536, 4294967296, 9223372036854775807];
+    let refused = with(ISSUE, issue);
+    for i in 0usize..11 {
+        let n = values[i];
+        let text = decimal(n);
+        let expected = if low <= n && n <= high { with(field, n) } else { refused };
+        spellings(&mut t, &path, &text, expected);
+    }
+    spellings(&mut t, &path, b"-1", refused);
+    spellings(&mut t, &path, b"'5'", refused);
+    spellings(&mut t, &path, b"false", refused);
+    spellings(&mut t, &path, b"[5]", refused);
+}
+
+fn mode(t: &mut Tally, path: &[u8], field: usize) uses alloc {
+    let refused = with(ISSUE, STAKING);
+    spellings(&mut t, &path, b"'stake_elected'", with(field, 0));
+    spellings(&mut t, &path, b"\"admin_managed\"", with(field, 1));
+    spellings(&mut t, &path, b"'other'", refused);
+    spellings(&mut t, &path, b"'ADMIN_MANAGED'", refused);
+    spellings(&mut t, &path, b"1", refused);
+}
+
+// A wrong type is a policy issue for some switches and an error for others.
+fn switch(t: &mut Tally, path: &[u8], field: usize, refused: [u64; 17]) uses alloc {
+    spellings(&mut t, &path, b"true", with(field, 1));
+    spellings(&mut t, &path, b"false", with(field, 0));
+    spellings(&mut t, &path, b"1", refused);
+    spellings(&mut t, &path, b"'true'", refused);
+}
+
+fn controls(t: &mut Tally) uses alloc {
+    let most: u64 = 9223372036854775807;
+    ranged(&mut t, b"chain_discriminant", DISCRIMINANT, 0, 65535, ADDRESS);
+    ranged(&mut t, b"nexus.staking.max_validators", MAXIMUM, 1, 128, STAKING);
+    ranged(&mut t, b"nexus.commit.window_slots", WINDOW, 1, 65535, COMMIT);
+    ranged(&mut t, b"nexus.hf_shared_leases.drain_grace_ms", DRAIN, 0, most, SHARED_LEASES);
+    ranged(&mut t, b"nexus.axt.slot_length_ms", SLOT, 0, most, AXT);
+    ranged(&mut t, b"nexus.axt.max_clock_skew_ms", SKEW, 0, most, AXT);
+    ranged(&mut t, b"nexus.axt.proof_cache_ttl_slots", CACHE, 0, most, AXT);
+    ranged(&mut t, b"nexus.axt.replay_retention_slots", RETENTION, 0, most, AXT);
+    mode(&mut t, b"nexus.staking.public_validator_mode", PUBLIC);
+    mode(&mut t, b"nexus.staking.restricted_validator_mode", RESTRICTED);
+    let policy = with(ISSUE, COMPLIANCE_POLICY);
+    let malformed = with(ACCEPTED, 0);
+    switch(&mut t, b"nexus.compliance.enabled", COMPLIANCE, policy);
+    switch(&mut t, b"nexus.compliance.audit_only", AUDIT, policy);
+    switch(&mut t, b"network.trust_gossip", TRUST, malformed);
+    switch(&mut t, b"network.soranet_handshake.trust_gossip", HANDSHAKE, malformed);
+    switch(&mut t, b"crypto.enable_sm_openssl_preview", PREVIEW, malformed);
+}
+
+fn class(t: &mut Tally, path: &[u8], issue: u64) uses alloc {
+    spellings(&mut t, &path, b"2", with(ISSUE, issue));
+}
+
+fn classes(t: &mut Tally) uses alloc {
+    class(&mut t, b"nexus.lane_count", CATALOG);
+    class(&mut t, b"nexus.lane_catalog.x", CATALOG);
+    class(&mut t, b"nexus.dataspace_catalog.x", CATALOG);
+    class(&mut t, b"nexus.registry.x", REGISTRY);
+    class(&mut t, b"crypto.curves.allowed_curve_ids", CRYPTO);
+    class(&mut t, b"crypto.allowed_signing", CRYPTO);
+    class(&mut t, b"nexus.staking.x", STAKING);
+    class(&mut t, b"nexus.routing_policy.x", ROUTING);
+    class(&mut t, b"nexus.governance.x", GOVERNANCE);
+    class(&mut t, b"nexus.fusion.x", FUSION);
+    class(&mut t, b"nexus.autoscale.x", AUTOSCALE);
+    class(&mut t, b"nexus.commit.x", COMMIT);
+    class(&mut t, b"nexus.da.x", AVAILABILITY);
+    class(&mut t, b"nexus.endorsement.x", ENDORSEMENT);
+    class(&mut t, b"nexus.hf_shared_leases.x", SHARED_LEASES);
+    class(&mut t, b"nexus.unknown", SETTINGS);
+    class(&mut t, b"nexus.axt.x", AXT);
+    class(&mut t, b"nexus.staking_notes", SETTINGS);
+    class(&mut t, b"nexus_notes", KNOWN);
+    class(&mut t, b"nexus.storage.x", KNOWN);
+    class(&mut t, b"nexus.atomic_private_settlement.x", KNOWN);
+    class(&mut t, b"nexus.registry.poll_interval_ms", KNOWN);
+    class(&mut t, b"nexus.compliance.policy_dir", KNOWN);
+    // Two unsupported policies report the first one.
+    single(&mut t, b"nexus.lane_count=1", defaults());
+    single(&mut t, b"[[nexus.lane_catalog]]", with(ISSUE, CATALOG));
+    single(&mut t, b"[[nexus.dataspace_catalog]]", with(ISSUE, CATALOG));
+    single(&mut t, b"nexus.staking={max_validators=8}", with(ISSUE, STAKING));
+    single(&mut t, b"nexus.hf_shared_leases={drain_grace_ms=1}", with(ISSUE, SHARED_LEASES));
+    single(&mut t, b"[nexus.staking]\nmax_validators=0\n[nexus.commit]\nwindow_slots=0", with(ISSUE, STAKING));
+    single(&mut t, b"[nexus.commit]\nwindow_slots=0\n[nexus.staking]\nmax_validators=0", with(ISSUE, COMMIT));
+}
+
+fn refusals(t: &mut Tally) {
+    let refused = with(ACCEPTED, 0);
+    single(&mut t, b"network={trust_gossip=false}", refused);
+    single(&mut t, b"[[network]]\ntrust_gossip=false", refused);
+    single(&mut t, b"profile=1", refused);
+    single(&mut t, b"profile.path='other'", refused);
+    single(&mut t, b"network.trust_gossip=1", refused);
+    single(&mut t, b"[network", refused);
+    single(&mut t, b"network.trust_gossip=", refused);
+    single(&mut t, b"broken=['x'", refused);
+    single(&mut t, b"x=01", refused);
+    single(&mut t, b"x='\xff'", refused);
+}
+
+// Five sources in a row. Later ones replace values but not the first issue.
+fn sequence(t: &mut Tally, maximum: u64) uses alloc {
+    let pin = [0u8; 48];
+    let mut s = operator_profile::initial(&pin);
+    let mut row = defaults();
+    row[TRUST] = 0;
+    row[DISCRIMINANT] = 42;
+    apply(&mut t, &mut s, 0, b"network.trust_gossip=false\nchain_discriminant=42", row);
+    let mut out = writer();
+    put(&mut out, b"nexus.staking.max_validators=");
+    number(&mut out, maximum);
+    let done = take(&mut out);
+    let text: Vec<u8> = match done { Some(v) => v, None => { return; } };
+    row[MAXIMUM] = maximum;
+    apply(&mut t, &mut s, 1, &text, row);
+    row[TRUST] = 1;
+    row[DISCRIMINANT] = 41;
+    apply(&mut t, &mut s, 2, b"chain_discriminant=41\nnetwork.trust_gossip=true", row);
+    row[ISSUE] = COMMIT;
+    apply(&mut t, &mut s, 3, b"nexus.commit.window_slots=0", row);
+    apply(&mut t, &mut s, 4, b"nexus.staking.max_validators=129", row);
+    t.scenarios += 1;
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Tally { calls: probe::calls(), scenarios: 0, issues: [false; 17], first: [0u64; 17] };
+    controls(&mut t);
+    classes(&mut t);
+    refusals(&mut t);
+    let limits = [1u64, 7, 63, 127, 128];
+    for i in 0usize..5 { sequence(&mut t, limits[i]); }
+    let mut classes_seen: u64 = 0;
+    for i in 0usize..17 { if t.issues[i] { classes_seen += 1; } }
+    let mut altered = probe::calls();
+    for i in 0usize..17 {
+        let mut row = t.first;
+        row[i] = row[i] ^ 1;
+        probe::record(&mut altered, !same(&row, &t.first));
+    }
+    let a = probe::plain_report(&t.calls, b"operator_profile::overlay");
+    print_uint(t.scenarios);
+    print_bytes(b" scenarios covered ");
+    print_uint(classes_seen);
+    print_bytes(b" issue classes\n");
+    let b = probe::plain_report(&altered, b"Altered result fields");
+    if a && b { 0 } else { 1 }
+}

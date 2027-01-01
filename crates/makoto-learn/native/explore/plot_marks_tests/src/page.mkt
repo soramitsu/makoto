@@ -1,0 +1,124 @@
+use ml_files::write_file;
+use ml_geometry::rect;
+use ml_paint::rgb;
+use ml_plot_scale::mapping;
+use ml_plot_theme::{Pattern, column};
+use ml_scene::Scene;
+use ml_shapes::Marker;
+
+pub fn axis_of(i: usize) -> Result<Mapping, Error> {
+    if i == 0 {
+        return axis(Scale::Linear, -1.0, 9.0);
+    }
+    if i == 1 {
+        return axis(Scale::Log, 0.05, 10.0);
+    }
+    if i == 2 { axis(Scale::Log, 12.0, 0.5) } else { axis(Scale::SymLog(0.5), -2.0, 12.0) }
+}
+
+pub fn axis(scale: Scale, from: f64, to: f64) -> Result<Mapping, Error> {
+    match mapping(scale, from, to) {
+        Some(m) => Ok(m),
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn stage(turned: bool, x: Mapping, y: Mapping) -> Stage {
+    Stage {
+        plot: rect(20.0, 20.0, 220.0, 140.0),
+        x: x,
+        y: y,
+        turned: turned,
+        color: rgb(0.0, 0.0, 1.0),
+        marker: Marker::Circle,
+        pattern: Pattern::Solid,
+        shift: 0.0,
+        room: 10.0,
+        peak: 0.0,
+        low: 0.0,
+        high: 1.0,
+    }
+}
+
+fn put(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.hex(f64_to_bits(x), 16);
+}
+
+fn column_of(b: &mut Buffer, name: &[u8], xs: &[f64])
+    uses alloc
+{
+    b.text(&name);
+    for i in 0..xs.len() {
+        put(&mut b, xs[i]);
+    }
+}
+
+/// The name of a scale, with its number, and the ends of the axis.
+fn describe(b: &mut Buffer, m: &Mapping)
+    uses alloc
+{
+    match m.scale {
+        Scale::Log => b.text(" log"),
+        Scale::SymLog(c) => {
+            b.text(" symlog:");
+            b.hex(f64_to_bits(c), 16);
+        }
+        Scale::Sqrt => b.text(" sqrt"),
+        _ => b.text(" linear"),
+    }
+    put(&mut b, m.from);
+    put(&mut b, m.to);
+}
+
+pub fn tell(b: &mut Buffer, i: usize, m: &Mark, on: &Stage) {
+    b.uint(i as u64);
+    if on.turned {
+        b.text(" turned");
+    } else {
+        b.text(" upright");
+    }
+    describe(&mut b, &on.x);
+    describe(&mut b, &on.y);
+    put(
+        &mut b,
+        match m.look.width {
+            Some(w) => w,
+            None => 0.0,
+        },
+    );
+    column_of(&mut b, " x", &m.x);
+    column_of(&mut b, " y", &m.y);
+    column_of(&mut b, " u", &m.u);
+    column_of(&mut b, " v", &m.v);
+    column_of(&mut b, " z", &m.z);
+    b.byte(10);
+}
+
+pub fn draw(folder: &[u8], name: &[u8], i: usize, m: &Mark, on: &Stage) -> Result<(), Error> {
+    let mut s = Scene::new(240.0, 160.0);
+    let t = column();
+    ml_plot_marks::draw(&mut s, &m, &on, &t, false)?;
+    let choice = ml_svg::options();
+    let d = ml_svg::write(&s, &choice)?;
+    let mut ending = Buffer::new();
+    ending.byte(45);
+    ending.padded(i as u64, 3);
+    ending.text(".svg");
+    save(&folder, &name, &ending.data, &d.bytes)
+}
+
+fn save(folder: &[u8], name: &[u8], ending: &[u8], data: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.text(&ending);
+    let path = b.finish()?;
+    write_file(&path, &data)?;
+    Ok(())
+}

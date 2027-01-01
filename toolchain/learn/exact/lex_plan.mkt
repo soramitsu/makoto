@@ -1,0 +1,93 @@
+// Build a fresh standalone candidate from the table, retaining the row
+// order and the exact fitted models through proof selection and replay.
+use cert_text::put;
+use lex_request::Request;
+use leval_table::Examples;
+use lex_probe::Proposal;
+use lex_observed::Fit;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+pub struct Plan {
+    pub destination: Vec<u8>,
+    pub module: Vec<u8>,
+    pub digest: Vec<u8>,
+    pub data: Examples,
+    pub fitted: Fit,
+    pub proposed: Proposal,
+    pub base: Version,
+}
+
+fn destination(root: &[u8], request: &Request, problem: &mut Vec<u8>)
+        -> Option<Vec<u8>> uses alloc,env,fs {
+    let at = std::bytes::find(&request.target,b"::",0);
+    if at == 0 || at == request.target.len() { return None; }
+    let mut path = cert_text::copy(&request.out);
+    if path.len() == 0 {
+        let default_path = lpkg_publish::destination(&root,&request.target[0..at],
+            &request.target[at+2..request.target.len()]);
+        put(&mut path,&default_path);
+    }
+    let why = lpkg_publish::output_problem(&root,&path);
+    if why.len() > 0 {
+        let message = lpkg_publish::invalid(&path,&why);
+        put(&mut problem,&message);
+        return None;
+    }
+    Some(path)
+}
+
+// For untyped tables keep the original input hint alongside the exact
+// reader's explanation of a non-integral number.
+fn decode(table: &leval_table::Table, problem: &mut Vec<u8>) -> Option<Examples> uses alloc {
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() == 0 { return Some(e); }
+    if !table.typed && !table.labeled && std::bytes::find(&problem,b", input ",0) < problem.len()
+        && std::bytes::find(&problem,b" is not an exact integer.",0) < problem.len() {
+        put(&mut problem,b". At this input, expected an integer or boolean");
+    }
+    None
+}
+
+pub fn prepare(root: &[u8], request: &lex_request::Request, files: &mut Object, nodes: &mut Vec<Node>,
+               terms: &mut Vec<Term>, winners: &mut Vec<Candidate>, problem: &mut Vec<u8>)
+        -> Option<Plan> uses alloc,env,fs,time {
+    let dest = destination(&root,&request,&mut problem)?;
+    let table = leval_table::read(&request.examples,&mut problem);
+    if problem.len() > 0 { return None; }
+    let at = std::bytes::find(&request.target,b"::",0);
+    let module = cert_text::copy(&request.target[0..at]);
+    if !lpkg_scratch::standalone(&root,&module,request.implicit_target,&mut problem) {
+        // A named target in an existing package must belong to that
+        // package. Only an implicit target may create a separate library.
+        if problem.len() == 0 && !request.implicit_target
+            && lpkg_scratch::standalone(&root,&module,true,&mut problem) {
+            put(&mut problem,b"the target module must belong to this package");
+        }
+        if problem.len() == 0 { put(&mut problem,b"learning into an existing module is not part of this program yet"); }
+        return None;
+    }
+    let e = decode(&table,&mut problem)?;
+    let declared: Vec<u64> = vec_new();
+    let mut policy = options::defaults();
+    policy.family = request.family;
+    policy.accurate = request.accurate;
+    policy.max_error = request.max_error;
+    let fitted = lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+    let proposed = lex_probe::propose(&request.target[at+2..request.target.len()],&e,&fitted,&nodes,&terms,&winners)?;
+    let all = lex_probe::all(&proposed);
+    let base = lex_package::fresh(&mut files,&module,&proposed.draft.code,&all,&mut problem)?;
+    let digest = cert_text::copy(&table.digest);
+    let p = Plan { destination: dest, module: module, digest: digest, data: e, fitted: fitted,
+                   proposed: proposed, base: base };
+    Some(p)
+}
+
+pub fn revise(files: &mut Object, p: &Plan, chosen: &lex_select::Selection, problem: &mut Vec<u8>)
+        -> Option<Version> uses alloc {
+    let reduced = lex_probe::selected(&p.proposed,&chosen);
+    lex_package::revised(&mut files,&p.base,&p.module,&reduced,&mut problem)
+}

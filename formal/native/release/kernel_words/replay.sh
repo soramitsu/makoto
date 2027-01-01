@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rebuild the exact reverse import closure of the five replacements.
 set -euo pipefail
-[[ $# = 3 ]]
+[[ $# = 3 ]] || exit 1
 destination=$3
 # shellcheck source=formal/native/release/entry_archive/imports.sh
 . "$(dirname "$0")/../entry_archive/imports.sh"
@@ -30,11 +30,11 @@ compile() {
     sh "$release/guard_observer/compile.sh" "$1/$2.lean" "$1" "$3"
 }
 while IFS=$'\t' read -r module recipe; do
-    [[ $module =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]]
+    [[ $module =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]] || exit 1
     source=$(jq -er --arg name "$module" '.sources[$name]' "$work/closure")
     hash=$(jq -er --arg name "$module" '.objects[$name].source_sha256' "$work/closure")
     cp "$source" "$work/source"
-    "$suite" check-hash "$work/source" "$hash" >/dev/null
+    confirm "$suite" check-hash "$work/source" "$hash"
     if [[ $recipe = refute ]]; then
         trial=$stage/refutations/$module
         mkdir -p "$trial"
@@ -45,7 +45,7 @@ while IFS=$'\t' read -r module recipe; do
     else
         template=$work/empty
         if [[ $recipe != import ]]; then
-            [[ $recipe =~ ^[a-z0-9_]+$ ]]
+            [[ $recipe =~ ^[a-z0-9_]+$ ]] || exit 1
             template=$release/$recipe.lean.inc
         fi
         "$checker" rewrite "$module" "$work/source" "$template" >"$stage/$module.lean"

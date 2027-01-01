@@ -1,0 +1,290 @@
+// Clauses that the seed checks when a program runs: specification
+// expressions over the locals of a function. Machine integers are lifted
+// to ints before they are compared or combined.
+use core::Core;
+use core::NONE;
+use layout::Layout;
+use layout::RAW;
+use lex::at;
+use lex::ch;
+use lex::digit;
+use lex::ident;
+use lex::next;
+use number::number_value;
+use scan::pivot;
+use scope::Scope;
+use scope::before;
+use scope::find_local;
+use scope::literal_type;
+use scope::refuse;
+use scope::shut;
+use scope::type_at;
+use value::binary;
+use value::fits;
+use value::unsigned;
+
+// Read a condition. The result is false after a refusal, and otherwise the
+// expression is in b.value.
+pub fn predicate(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize) -> bool uses alloc {
+    let kind = logic(&mut c, &mut y, &mut b, &s, first, limit, value::DEEP);
+    if kind == 0 { return false; }
+    if kind != core::BOOL { return refuse(&mut b, first, scope::CLAUSE) != 0; }
+    return true;
+}
+
+// Read the measure of a loop as an int.
+pub fn measure(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize) -> bool uses alloc {
+    let kind = logic(&mut c, &mut y, &mut b, &s, first, limit, value::DEEP);
+    if kind == 0 { return false; }
+    if kind != core::INT && !unsigned(kind) { return refuse(&mut b, first, scope::CLAUSE) != 0; }
+    b.value = lifted(&mut c, &mut y, b.value);
+    return true;
+}
+
+// The measure name, name.field or name - other of a function.
+pub fn function_measure(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize) -> bool uses alloc {
+    let l = find_local(&b, &s, first);
+    let op = next(&s, first);
+    if l == NONE { return refuse(&mut b, first, scope::UNKNOWN) != 0; }
+    if !unsigned(core::local_type(&c, b.owner, l)) { return refuse(&mut b, first, scope::CLAUSE) != 0; }
+    let mut e = name(&mut c, &mut y, &b, &s, l, first, op);
+    e = lifted(&mut c, &mut y, e);
+    if op != limit {
+        let other = next(&s, op);
+        let r = find_local(&b, &s, other);
+        if !at(&s, op, b"-") || next(&s, other) != limit { return refuse(&mut b, op, scope::CLAUSE) != 0; }
+        if r == NONE { return refuse(&mut b, other, scope::UNKNOWN) != 0; }
+        if !unsigned(core::local_type(&c, b.owner, r)) { return refuse(&mut b, other, scope::CLAUSE) != 0; }
+        let mut right = name(&mut c, &mut y, &b, &s, r, other, limit);
+        right = lifted(&mut c, &mut y, right);
+        e = term(&mut c, &mut y, &b, &s, core::SPEC_BINARY, core::INT, e, right, core::SUB, first, limit, core::INT);
+    }
+    b.value = e;
+    return true;
+}
+
+fn name(c: &mut Core, y: &mut Layout, b: &Scope, s: &[u8], l: usize, first: usize, limit: usize) -> usize uses alloc {
+    let ty = core::local_type(&c, b.owner, l);
+    return term(&mut c, &mut y, &b, &s, core::SPEC_LOCAL, ty, l, NONE, NONE, first, limit, ty);
+}
+
+// Read [first, limit) into b.value. The result is the type the seed
+// computes it at: bool, a machine type, OPEN for a literal, or INT once
+// arithmetic has made it a mathematical integer.
+fn logic(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize, fuel: usize) -> usize uses alloc {
+    if first >= limit { return refuse(&mut b, first, scope::SYNTAX); }
+    if fuel == 0 { return refuse(&mut b, first, scope::DEPTH); }
+    let depth = fuel - 1;
+    let rest = next(&s, first);
+    if rest == limit { return atom(&mut c, &mut y, &mut b, &s, first, limit); }
+    let op = pivot(&s, first, limit);
+    if op == first { return refuse(&mut b, first, scope::CLAUSE); }
+    if op < limit { return operation(&mut c, &mut y, &mut b, &s, first, op, limit, depth); }
+    if at(&s, first, b"(") && next(&s, shut(&b, &s, first)) == limit {
+        let close = shut(&b, &s, first);
+        let ty = logic(&mut c, &mut y, &mut b, &s, rest, close, depth);
+        if ty != 0 { layout::add_term_group(&mut y, b.value, first, limit); }
+        return ty;
+    }
+    if at(&s, first, b"!") {
+        let ty = logic(&mut c, &mut y, &mut b, &s, rest, limit, depth);
+        if ty == 0 { return 0; }
+        if ty != core::BOOL { return refuse(&mut b, first, scope::CLAUSE); }
+        let arg = b.value;
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_NOT, core::BOOL, arg, NONE, NONE, first, limit, core::BOOL);
+        return core::BOOL;
+    }
+    if at(&s, first, b"-") {
+        let ty = logic(&mut c, &mut y, &mut b, &s, rest, limit, depth);
+        if ty == 0 { return 0; }
+        if !number(ty) { return refuse(&mut b, first, scope::CLAUSE); }
+        let arg = lifted(&mut c, &mut y, b.value);
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_NEG, core::INT, arg, NONE, NONE, first, limit, core::INT);
+        return core::INT;
+    }
+    if !ident(&s, first) && type_at(&s, first) == 0 { return refuse(&mut b, first, scope::CLAUSE); }
+    if at(&s, rest, b"::") {
+        if items::after_path(&s, first) != limit { return refuse(&mut b, first, scope::CLAUSE); }
+        return constant(&mut c, &mut y, &mut b, &s, first, limit);
+    }
+    return part(&mut c, &mut y, &mut b, &s, first, limit, depth);
+}
+
+// A conversion or an operation on two terms.
+fn operation(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, op: usize, limit: usize, depth: usize) -> usize uses alloc {
+    if at(&s, op, b"as") {
+        let target = type_at(&s, next(&s, op));
+        if next(&s, next(&s, op)) != limit || !core::integer(target) { return refuse(&mut b, op, scope::CLAUSE); }
+        let base = logic(&mut c, &mut y, &mut b, &s, first, op, depth);
+        if base == 0 { return 0; }
+        if !core::integer(base) { return refuse(&mut b, op, scope::CLAUSE); }
+        let arg = lifted(&mut c, &mut y, b.value);
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_CAST, target, arg, NONE, NONE, first, limit, target);
+        return target;
+    }
+    if at(&s, op, b"&&") || at(&s, op, b"||") { return connected(&mut c, &mut y, &mut b, &s, first, op, limit, depth); }
+    let what = binary(&s, op);
+    let compares = what >= core::EQ && what <= core::GE;
+    if !compares && what != core::ADD && what != core::SUB && what != core::MUL { return refuse(&mut b, op, scope::CLAUSE); }
+    let one = logic(&mut c, &mut y, &mut b, &s, first, op, depth);
+    if one == 0 { return 0; }
+    let left = b.value;
+    let two = logic(&mut c, &mut y, &mut b, &s, next(&s, op), limit, depth);
+    if two == 0 { return 0; }
+    let right = b.value;
+    if !number(one) || !number(two) { return refuse(&mut b, op, scope::CLAUSE); }
+    let l = lifted(&mut c, &mut y, left);
+    let r = lifted(&mut c, &mut y, right);
+    let ty = if compares { core::BOOL } else { core::INT };
+    b.value = term(&mut c, &mut y, &b, &s, core::SPEC_BINARY, ty, l, r, what, first, limit, ty);
+    return ty;
+}
+
+fn number(kind: usize) -> bool { return kind == core::INT || kind == scope::OPEN || core::integer(kind); }
+
+// A name, a literal or the result of the function.
+fn atom(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize) -> usize uses alloc {
+    if digit(ch(&s, first)) {
+        let ty = literal_type(&s, first);
+        let value = number_value(&s, first);
+        if ty == 0 || (ty != scope::OPEN && !fits(value, ty)) { return refuse(&mut b, first, scope::RANGE); }
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_INT, core::INT, value as usize, NONE, NONE, first, limit, ty);
+        return ty;
+    }
+    if at(&s, first, b"true") || at(&s, first, b"false") {
+        let value: usize = if at(&s, first, b"true") { 1 } else { 0 };
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_BOOL, core::BOOL, value, NONE, NONE, first, limit, core::BOOL);
+        return core::BOOL;
+    }
+    if at(&s, first, b"result") {
+        let ty = core::func_ret(&c, b.owner);
+        if !b.answered || core::composite(ty) || ty == core::UNIT { return refuse(&mut b, first, scope::CLAUSE); }
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_RESULT, ty, NONE, NONE, NONE, first, limit, ty);
+        return ty;
+    }
+    let l = find_local(&b, &s, first);
+    if l == NONE { return constant(&mut c, &mut y, &mut b, &s, first, limit); }
+    let ty = core::local_type(&c, b.owner, l);
+    if core::composite(ty) { return refuse(&mut b, first, scope::CLAUSE); }
+    // The value of a changing parameter may be meant on entry.
+    if b.answered && l < core::param_count(&c, b.owner) && core::param_mode(&c, b.owner, l) != core::VALUE {
+        return refuse(&mut b, first, scope::CLAUSE);
+    }
+    b.value = name(&mut c, &mut y, &b, &s, l, first, limit);
+    return ty;
+}
+
+// A constant, or the least or greatest value of a type. A negative one is
+// the negation of a literal that C does not name.
+fn constant(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize) -> usize uses alloc {
+    let mut ty = type_at(&s, first);
+    let mut value: u64 = 0;
+    let mut source = first;
+    if ty != 0 {
+        let bound = next(&s, next(&s, first));
+        if !core::integer(ty) || (!at(&s, bound, b"MAX") && !at(&s, bound, b"MIN")) { return refuse(&mut b, first, scope::CONSTANT); }
+        value = items::literal_value(&s, first, ty);
+    } else {
+        let decl = items::find_constant(&mut b, &s, first);
+        if decl == NONE { return refuse(&mut b, first, scope::UNKNOWN); }
+        ty = items::constant_type(&s, decl);
+        if ty == 0 { return refuse(&mut b, first, scope::CONSTANT); }
+        source = items::constant_literal(&s, decl);
+        value = items::constant_value(&s, decl, ty);
+    }
+    if ty == core::BOOL {
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_BOOL, ty, value as usize, NONE, NONE, first, limit, ty);
+        return ty;
+    }
+    let base = if at(&s, next(&s, source), b"::") { layout::LIMITED } else { layout::NAMED };
+    if core::signed(ty) && value > core::maximum(ty) {
+        let size = 0u64 -% value;
+        let whole = term(&mut c, &mut y, &b, &s, core::SPEC_INT, core::INT, size as usize, NONE, NONE, NONE, limit, NONE);
+        core::set_spec_span(&mut c, whole, first, before(&b, &s, limit));
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_NEG, core::INT, whole, NONE, NONE, first, limit, base + ty);
+    } else {
+        b.value = term(&mut c, &mut y, &b, &s, core::SPEC_INT, core::INT, value as usize, NONE, NONE, first, limit, base + ty);
+    }
+    return ty;
+}
+
+// A field, an element or a length, which starts with a name.
+fn part(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize, depth: usize) -> usize uses alloc {
+    let l = find_local(&b, &s, first);
+    if l == NONE { return refuse(&mut b, first, scope::UNKNOWN); }
+    // The value of a changing parameter may be meant on entry.
+    if b.answered && l < core::param_count(&c, b.owner) && core::param_mode(&c, b.owner, l) == core::REF_MUT {
+        return refuse(&mut b, first, scope::CLAUSE);
+    }
+    let mut ty = core::local_type(&c, b.owner, l);
+    let mut p = next(&s, first);
+    let mut e = name(&mut c, &mut y, &b, &s, l, first, p);
+    while p < limit
+        decreases limit - p
+    {
+        let prior = p;
+        let q = next(&s, p);
+        if at(&s, p, b"[") {
+            let close = shut(&b, &s, p);
+            if !typing::indexed(&c, ty) || next(&s, close) != limit { return refuse(&mut b, p, scope::CLAUSE); }
+            let item = core::element(&c, ty);
+            if !unsigned(item) { return refuse(&mut b, first, scope::CLAUSE); }
+            let kind = logic(&mut c, &mut y, &mut b, &s, q, close, depth);
+            if kind == 0 { return 0; }
+            if !number(kind) { return refuse(&mut b, q, scope::CLAUSE); }
+            let index = lifted(&mut c, &mut y, b.value);
+            b.value = term(&mut c, &mut y, &b, &s, core::SPEC_INDEX, item, e, index, NONE, first, limit, item);
+            return item;
+        }
+        if !at(&s, p, b".") { return refuse(&mut b, p, scope::CLAUSE); }
+        p = next(&s, q);
+        if at(&s, q, b"len") && at(&s, p, b"(") {
+            if !typing::indexed(&c, ty) || next(&s, next(&s, p)) != limit { return refuse(&mut b, q, scope::CLAUSE); }
+            b.value = term(&mut c, &mut y, &b, &s, core::SPEC_LEN, core::INT, e, NONE, NONE, first, limit, core::USIZE);
+            return core::USIZE;
+        }
+        let i = typing::field_index(&c, &b, &s, ty, q);
+        if i == NONE { return refuse(&mut b, q, scope::UNKNOWN); }
+        ty = core::field_type(&c, core::definition(&c, ty), i);
+        e = term(&mut c, &mut y, &b, &s, core::SPEC_FIELD, ty, e, NONE, i, first, p, ty);
+        if p <= prior { return refuse(&mut b, prior, scope::SYNTAX); }
+    }
+    if core::composite(ty) { return refuse(&mut b, first, scope::CLAUSE); }
+    b.value = e;
+    return ty;
+}
+
+// The right side of && and || is evaluated only if it is needed.
+fn connected(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, op: usize, limit: usize, depth: usize) -> usize uses alloc {
+    let one = logic(&mut c, &mut y, &mut b, &s, first, op, depth);
+    if one == 0 { return 0; }
+    let left = b.value;
+    let two = logic(&mut c, &mut y, &mut b, &s, next(&s, op), limit, depth);
+    if two == 0 { return 0; }
+    if one != core::BOOL || two != core::BOOL { return refuse(&mut b, op, scope::CLAUSE); }
+    let what = if at(&s, op, b"&&") { core::AND } else { core::OR };
+    b.value = term(&mut c, &mut y, &b, &s, core::SPEC_BINARY, core::BOOL, left, b.value, what, first, limit, core::BOOL);
+    return core::BOOL;
+}
+
+fn term(c: &mut Core, y: &mut Layout, b: &Scope, s: &[u8], what: usize, ty: usize, a: usize, right: usize, op: usize, first: usize, limit: usize, carrier: usize) -> usize uses alloc {
+    let mut held = carrier;
+    if carrier == scope::OPEN { held = RAW; }
+    if carrier == ty { held = NONE; }
+    layout::add_name(&mut y.terms, first, limit, held);
+    let e = core::add_spec(&mut c, what, ty, a, right, op);
+    core::set_spec_span(&mut c, e, first, before(&b, &s, limit));
+    return e;
+}
+
+// The mathematical value of a machine term. The seed writes nothing for
+// it, so its row of names stands for that of its argument.
+fn lifted(c: &mut Core, y: &mut Layout, e: usize) -> usize uses alloc {
+    if core::spec_type(&c, e) == core::INT { return e; }
+    let first = core::spec_first(&c, e);
+    let limit = core::spec_limit(&c, e);
+    layout::add_name(&mut y.terms, NONE, NONE, NONE);
+    let l = core::add_spec(&mut c, core::SPEC_LIFT, core::INT, e, NONE, NONE);
+    core::set_spec_span(&mut c, l, first, limit);
+    return l;
+}

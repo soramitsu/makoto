@@ -1,0 +1,228 @@
+// Independent decimal fixtures for the standalone Learn command. Neither
+// the generator nor the expected answers use the fitted model or its printer.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+
+// The largest fixture, 2^9000, has 2710 decimal digits.
+fn write(out: &mut Vec<u8>, n: BigInt) uses alloc {
+    if n == 0 { put(&mut out,b"0"); return; }
+    let mut value = n;
+    if value < 0 {
+        put(&mut out,b"-");
+        value = -value;
+    }
+    // Extract 30 bits at a time. Accumulate the decimal digits with
+    // machine-word operations instead of dividing a BigInt for each digit.
+    let mut chunks = [0u32;301];
+    let mut count = 0usize;
+    while value > 0 decreases value {
+        let high = value >> 30;
+        chunks[count] = (value-(high << 30)) as u32;
+        count += 1;
+        value = high;
+    }
+    let mut digits = [0u8;2710];
+    let mut start = digits.len();
+    for j in 0usize..count {
+        let mut carry = chunks[count-1-j] as u64;
+        let mut pos = digits.len();
+        while pos > start decreases pos {
+            pos -= 1;
+            let part = ((digits[pos] as u64) << 30)+carry;
+            digits[pos] = (part%10) as u8;
+            carry = part/10;
+        }
+        while carry > 0 decreases carry {
+            start -= 1;
+            digits[start] = (carry%10) as u8;
+            carry /= 10;
+        }
+    }
+    for i in start..digits.len() { digits[i] += 48; }
+    put(&mut out,&digits[start..digits.len()]);
+}
+
+fn decimal(n: BigInt) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    write(&mut out,n);
+    out
+}
+
+fn slope() -> BigInt { (1BigInt << 70)+1 }
+fn constant() -> BigInt { -((1BigInt << 512)+3) }
+fn affine(input: BigInt) -> BigInt { slope()*input+constant() }
+
+pub fn mixed() -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"[");
+    for i in 0usize..12 {
+        let input = (1BigInt << ((66+3*i) as u32))+(i as BigInt);
+        if i != 0 { put(&mut out,b",\n"); }
+        if i%2 == 0 {
+            put(&mut out,b"[");
+            write(&mut out,input);
+            put(&mut out,b", ");
+            write(&mut out,affine(input));
+            put(&mut out,b"]");
+        } else {
+            put(&mut out,b"{\"input\": \"");
+            write(&mut out,input);
+            put(&mut out,b"\", \"output\": \"");
+            write(&mut out,affine(input));
+            put(&mut out,b"\"}");
+        }
+    }
+    put(&mut out,b"]");
+    out
+}
+
+pub fn x() -> Vec<u8> uses alloc { decimal((1BigInt << 5000)+1) }
+pub fn y() -> Vec<u8> uses alloc { decimal(affine((1BigInt << 5000)+1)) }
+
+pub fn scale() -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"{\"input_types\": [\"BigInt\"], \"output_type\": \"u64\", \"examples\": [");
+    for i in 0usize..10 {
+        let n = i as BigInt;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        write(&mut out,n);
+        put(&mut out,b"\", \"");
+        write(&mut out,n << 20);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]}");
+    out
+}
+
+pub fn limits() -> Vec<u8> uses alloc {
+    let inputs: [BigInt;4] = [-(1BigInt << 300),1BigInt << 43,1BigInt << 44,1BigInt << 9000];
+    let mut out = cert_text::copy(b"[");
+    for i in 0usize..inputs.len() {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        write(&mut out,inputs[i]);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]");
+    out
+}
+
+pub fn large() -> Vec<u8> uses alloc {
+    let bias = (1BigInt << 300)+7;
+    let mut out = cert_text::copy(b"[");
+    for i in 0usize..12 {
+        let n = i as BigInt;
+        let input = (1BigInt << 80)*(n*n-9)+n;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"input\":\"");
+        write(&mut out,input);
+        put(&mut out,b"\",\"output\":[\"");
+        write(&mut out,input+bias);
+        put(&mut out,b"\",\"");
+        write(&mut out,3*input-bias);
+        put(&mut out,b"\"]}");
+    }
+    put(&mut out,b"]");
+    out
+}
+
+fn first(d: &Doc, parent: usize, key: &[u8]) -> usize {
+    let array = find(&d,parent,&key);
+    if array == NONE || kind(&d,array) != cert_value::ARRAY { return NONE; }
+    cert_value::first(&d,array)
+}
+
+fn count(d: &Doc, panel: usize, part: &[u8], expected: i64) -> bool {
+    let n = find(&d,find(&d,panel,&part),b"inputs");
+    n != NONE && kind(&d,n) == cert_value::INTEGER && cert_value::value(&d,n) == expected
+}
+
+// Exercise both ends of the u128 and i128 domains without machine casts.
+fn unsigned_value(i: usize) -> BigInt {
+    if i == 0 { return (1BigInt << 128)-1; }
+    if i == 1 { return 0; }
+    if i == 2 { return 1; }
+    if i == 3 { return 7; }
+    if i == 4 { return 1BigInt << 64; }
+    if i == 5 { return 1BigInt << 90; }
+    if i == 6 { return 3BigInt << 100; }
+    if i == 7 { return 12345; }
+    if i == 8 { return 99; }
+    1BigInt << 127
+}
+
+fn signed_value(i: usize) -> BigInt {
+    if i == 0 { return -(1BigInt << 127); }
+    if i == 1 { return 5; }
+    if i == 2 { return -1; }
+    if i == 3 { return 0; }
+    if i == 4 { return (1BigInt << 127)-1; }
+    if i == 5 { return 1BigInt << 90; }
+    if i == 6 { return -9; }
+    if i == 7 { return 77; }
+    if i == 8 { return -(1BigInt << 70); }
+    2
+}
+
+pub fn widths() -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"{\"examples\":[");
+    for i in 0usize..10 {
+        let a = unsigned_value(i);
+        let b = signed_value(i);
+        if i != 0 { put(&mut out,b","); }
+        let left = decimal(a);
+        let right = decimal(b);
+        let label = decimal(3*a-b);
+        let row = cert_text::fill(b"{\"inputs\":[\"{}\",\"{}\"],\"output\":\"{}\"}",&left,&right,&label);
+        put(&mut out,&row);
+    }
+    put(&mut out,b"],\"input_types\":[\"u128\",\"i128\"]}");
+    out
+}
+
+fn number(d: &Doc, parent: usize, name: &[u8]) -> i64 {
+    let row = find(&d,parent,&name);
+    if row == NONE || kind(&d,row) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,row)
+}
+
+pub fn widths_report(d: &Doc, root: usize) -> bool {
+    let types = find(&d,root,b"input_types");
+    let a = first(&d,root,b"input_types");
+    if !text_is(&d,find(&d,root,b"as"),b"model::predict") || a == NONE
+        || cert_value::size(&d,types) != 2 || !text_is(&d,a,b"u128")
+        || !text_is(&d,cert_value::next(&d,a),b"i128") { return false; }
+    let training = find(&d,find(&d,root,b"empirical"),b"training");
+    let rows = number(&d,training,b"inputs");
+    let examples = find(&d,find(&d,root,b"formally_established"),b"examples");
+    let kept = number(&d,examples,b"kept");
+    let proposed = number(&d,examples,b"candidates");
+    let failed = find(&d,examples,b"not_proved");
+    rows > 0 && rows == number(&d,training,b"exact")
+        && text_is(&d,find(&d,training,b"total_error"),b"0")
+        && text_is(&d,find(&d,training,b"max_error"),b"0")
+        && failed != NONE && kind(&d,failed) == cert_value::ARRAY
+        && kept >= 2 && proposed >= kept && cert_value::size(&d,failed) <= (proposed-kept) as usize
+}
+
+pub fn mixed_report(d: &Doc, root: usize) -> bool uses alloc {
+    if root >= cert_value::count(&d) || !text_is(&d,find(&d,root,b"as"),b"model::predict") {
+        return false;
+    }
+    let item = find(&d,root,b"item");
+    let established = find(&d,root,b"formally_established");
+    let bound = find(&d,established,b"error_bound");
+    let panel = find(&d,root,b"empirical");
+    if item == NONE || kind(&d,item) != cert_value::NULL
+        || bound == NONE || kind(&d,bound) != cert_value::NULL
+        || !count(&d,panel,b"training",10) || !count(&d,panel,b"holdout",2) { return false; }
+    let model = first(&d,root,b"models");
+    let formula = find(&d,model,b"formula");
+    let term = first(&d,formula,b"terms");
+    let k = decimal(slope());
+    let b = decimal(constant());
+    text_is(&d,find(&d,term,b"coefficient"),&k) && text_is(&d,find(&d,formula,b"constant"),&b)
+}

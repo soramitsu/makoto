@@ -1,0 +1,365 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{plain_name, tell, tell_all, y_label_from};
+use ml_charts_text::{counted, number};
+use ml_plot::{Place, Share};
+use ml_plot_theme::{Pattern, hue};
+use ml_real::{INFINITY, NAN, max, min};
+use ml_series_chart_parts::{check_chart, course, has_values, place, places};
+use ml_shapes::Marker;
+use ml_vec::push;
+
+/// The present panel gets the names of its axes. Empty ones are left out.
+fn named(f: &mut Figure, name: &[u8], time: &[u8])
+    uses alloc
+{
+    if name.len() > 0 {
+        f.y_label(&name);
+    }
+    if time.len() > 0 {
+        f.x_label(&time);
+    }
+}
+
+// Parts
+
+struct Ends {
+    low: f64,
+    high: f64,
+}
+
+fn ends(xs: &[f64]) -> Ends {
+    let mut low = INFINITY;
+    let mut high = 0.0 - INFINITY;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            low = min(low, xs[i]);
+            high = max(high, xs[i]);
+        }
+    }
+    Ends { low: low, high: high }
+}
+
+/// The extent of a part in the unit of the values. Season and rest are drawn around 0.
+fn extent(xs: &[f64], based: bool) -> f64 {
+    let e = ends(&xs);
+    if based { max(e.high, 0.0) - min(e.low, 0.0) } else { e.high - e.low }
+}
+
+/// A grey bar of the height `size` right of the data, around the middle of a part.
+fn gauge(f: &mut Figure, xs: &[f64], based: bool, size: f64, at: f64)
+    uses alloc
+{
+    let e = ends(&xs);
+    if !(e.low <= e.high) || !(size > 0.0) {
+        return;
+    }
+    let low = if based { min(e.low, 0.0) } else { e.low };
+    let high = if based { max(e.high, 0.0) } else { e.high };
+    let middle = 0.5 * low + 0.5 * high;
+    let t = f.theme;
+    let x = [at];
+    let y0 = [middle - 0.5 * size];
+    let y1 = [middle + 0.5 * size];
+    f.segments(&x, &y0, &x, &y1);
+    f.color(t.quiet);
+    f.width(4.0 * t.line);
+}
+
+/// Rings around the values of `xs` whose weight is 0.
+fn rings(f: &mut Figure, xs: &[f64], weights: &[f64], o: SeriesChart) -> Result<usize, Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < weights.len() && xs[i] == xs[i] && weights[i] == 0.0 {
+            push(&mut x, place(o, i))?;
+            push(&mut y, xs[i])?;
+        }
+    }
+    if x.len() > 0 {
+        let t = f.theme;
+        f.scatter(&x, &y);
+        f.color(hue(&t, 1));
+        f.marker(Marker::Circle);
+        f.hollow();
+        f.size(0.8 * t.marker);
+    }
+    Ok(x.len())
+}
+
+pub fn decomposition(xs: &[f64], p: &Parted, name: &[u8], time: &[u8], o: SeriesChart) -> Result<
+    Figure,
+    Error,
+> {
+    check_chart(o)?;
+    let n = xs.len();
+    if p.trend.len() != n || p.rest.len() != n {
+        return Err(Error::Shape);
+    }
+    if !has_values(&xs) {
+        return Err(Error::Domain);
+    }
+    let rows = 3 +% p.seasons.len();
+    let mut t = o.theme;
+    // The page of the theme has room for about three panels.
+    t.height = t.height * (0.4 + 0.28 * rows as% f64);
+    let mut f = Figure::new(t);
+    f.panels(rows, 1);
+    f.share_x(Share::Grid);
+    let mut size = min(extent(&xs, false), extent(&p.trend, false));
+    if !(size > 0.0) {
+        size = extent(&xs, false);
+    }
+    for k in 0..p.seasons.len() {
+        let e = extent(&p.seasons[k], true);
+        if e > 0.0 {
+            size = min(size, e);
+        }
+    }
+    let last = extent(&p.rest, true);
+    if last > 0.0 {
+        size = min(size, last);
+    }
+    // A part of the length of a bar would fill its panel.
+    size = 0.8 * size;
+    let end = place(o, n) + 0.015 * o.step * n as% f64;
+    let bars = !p.product;
+    let mut out: usize = 0;
+    for r in 0..rows {
+        f.panel(r, 0);
+        if r == 0 {
+            f.y_label(&name);
+            course(&mut f, &xs, 0, 0, o);
+            let _k = rings(&mut f, &xs, &p.weights, o)?;
+            if bars {
+                gauge(&mut f, &xs, false, size, end);
+            }
+        } else {
+            if r == 1 {
+                f.y_label("Trend");
+                course(&mut f, &p.trend, 0, 0, o);
+                if bars {
+                    gauge(&mut f, &p.trend, false, size, end);
+                }
+            } else {
+                let base = if p.product { 1.0 } else { 0.0 };
+                if r +% 1 < rows {
+                    season_panel(&mut f, &p, r -% 2, o);
+                    if bars && r -% 2 < p.seasons.len() {
+                        gauge(&mut f, &p.seasons[r -% 2], true, size, end);
+                    }
+                } else {
+                    f.y_label("Rest");
+                    f.x_label(&time);
+                    course(&mut f, &p.rest, 0, 0, o);
+                    out = rings(&mut f, &p.rest, &p.weights, o)?;
+                    if bars {
+                        gauge(&mut f, &p.rest, true, size, end);
+                    }
+                }
+                f.level(base);
+                f.color(t.ink);
+                f.dash(Pattern::Solid);
+                f.width(t.axis);
+            }
+        }
+    }
+    say_parts(&mut f, &name, n, &p, out);
+    Ok(f)
+}
+
+fn season_panel(f: &mut Figure, p: &Parted, k: usize, o: SeriesChart)
+    uses alloc
+{
+    if k >= p.seasons.len() {
+        return;
+    }
+    let mut b = Buffer::new();
+    b.text("Season");
+    if p.seasons.len() > 1 && k < p.periods.len() {
+        b.text(" of ");
+        number(&mut b, p.periods[k] as% f64 * o.step, 3);
+    }
+    y_label_from(&mut f, b);
+    course(&mut f, &p.seasons[k], 0, 0, o);
+}
+
+fn say_parts(f: &mut Figure, name: &[u8], n: usize, p: &Parted, out: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("The parts of ");
+    plain_name(&mut b, &name);
+    b.text(" over ");
+    counted(&mut b, n, "step");
+    b.text(": the values, the trend, the season with the period of ");
+    for k in 0..p.periods.len() {
+        if k > 0 {
+            b.text(" and of ");
+        }
+        counted(&mut b, p.periods[k], "step");
+    }
+    if p.product {
+        b.text(", and the rest, whose product is the series.");
+    } else {
+        b.text(", and the rest, whose sum is the series. Each panel has its own scale.");
+        b.text(" The grey bars at the right are equally long in the unit of the values.");
+    }
+    tell_all(&mut f, b);
+    if out > 0 {
+        let mut c = Buffer::new();
+        c.text("Rings mark ");
+        counted(&mut c, out, "value");
+        c.text(" that the robust fit left out.");
+        tell_all(&mut f, c);
+    }
+}
+
+// Changes
+
+pub fn changes_on(f: &mut Figure, xs: &[f64], s: &Segments, o: SeriesChart) -> Result<(), Error> {
+    check_chart(o)?;
+    if !has_values(&xs) {
+        return Err(Error::Domain);
+    }
+    let t = f.theme;
+    let mut x: Vec<f64> = vec_new();
+    let mut low: Vec<f64> = vec_new();
+    let mut high: Vec<f64> = vec_new();
+    let mut from: Vec<f64> = vec_new();
+    let mut to: Vec<f64> = vec_new();
+    let mut mean: Vec<f64> = vec_new();
+    for k in 0..s.segments.len() {
+        let g = s.segments[k];
+        if g.end > xs.len() || g.start >= g.end {
+            return Err(Error::Shape);
+        }
+        let a = place(o, g.start) - 0.5 * o.step;
+        let b = place(o, g.end) - 0.5 * o.step;
+        push(&mut from, a)?;
+        push(&mut to, b)?;
+        push(&mut mean, g.mean)?;
+        for i in 0..3usize {
+            push(&mut x, if i == 0 { a } else { b })?;
+            push(&mut low, if i == 2 { NAN } else { g.mean - g.deviation })?;
+            push(&mut high, if i == 2 { NAN } else { g.mean + g.deviation })?;
+        }
+    }
+    course(&mut f, &xs, 0, 0, o);
+    f.series("Mean and standard deviation");
+    f.color(hue(&t, 1));
+    f.band(&x, &low, &high);
+    f.segments(&from, &mean, &to, &mean);
+    f.width(1.5 * t.line);
+    for k in 0..from.len() {
+        if k > 0 {
+            f.upright(from[k]);
+        }
+    }
+    Ok(())
+}
+
+pub fn change_chart(xs: &[f64], s: &Segments, name: &[u8], time: &[u8], o: SeriesChart) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    named(&mut f, &name, &time);
+    changes_on(&mut f, &xs, &s, o)?;
+    f.legend(Place::Above);
+    let mut b = Buffer::new();
+    plain_name(&mut b, &name);
+    b.text(" over ");
+    counted(&mut b, xs.len(), "step");
+    b.text(" in ");
+    counted(&mut b, s.segments.len(), "segment");
+    b.text(", with the mean and one standard deviation of each.");
+    for k in 0..s.segments.len() {
+        // The changes themselves, as far as a reader wants to hear them.
+        if k > 0 && k <= 10 {
+            if k == 1 {
+                b.text(" A new segment begins at ");
+            } else {
+                b.text(", ");
+            }
+            number(&mut b, place(o, s.segments[k].start), 6);
+        }
+    }
+    if s.segments.len() > 11 {
+        b.text(" and further places");
+    }
+    if s.segments.len() > 1 {
+        b.text(".");
+    }
+    tell_all(&mut f, b);
+    Ok(f)
+}
+
+// Forecasts
+
+pub fn forecasts_on(
+    f: &mut Figure,
+    xs: &[f64],
+    p: &Forecast,
+    level: f64,
+    shown: usize,
+    o: SeriesChart,
+) -> Result<(), Error> {
+    check_chart(o)?;
+    let n = xs.len();
+    if p.low.len() != p.middle.len() || p.high.len() != p.middle.len() {
+        return Err(Error::Shape);
+    }
+    if !has_values(&xs) || !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let from = if shown == 0 || shown > n { 0 } else { n - shown };
+    let mut own: Vec<f64> = vec_new();
+    for i in 0..n {
+        if i >= from {
+            push(&mut own, xs[i])?;
+        }
+    }
+    course(&mut f, &own, from, 0, o);
+    let t = f.theme;
+    let x = places(o, n, p.middle.len())?;
+    let mut b = Buffer::new();
+    b.text("Forecast with intervals of ");
+    number(&mut b, 100.0 * level, 3);
+    b.text("%");
+    let text = b.finish()?;
+    f.series(&text);
+    f.color(hue(&t, 1));
+    f.band(&x, &p.low, &p.high);
+    f.line(&x, &p.middle);
+    Ok(())
+}
+
+pub fn forecast_chart(
+    xs: &[f64],
+    p: &Forecast,
+    level: f64,
+    shown: usize,
+    name: &[u8],
+    time: &[u8],
+    o: SeriesChart,
+) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    named(&mut f, &name, &time);
+    forecasts_on(&mut f, &xs, &p, level, shown, o)?;
+    f.legend(Place::Above);
+    let mut b = Buffer::new();
+    b.text("Forecasts of ");
+    plain_name(&mut b, &name);
+    b.text(" for ");
+    counted(&mut b, p.middle.len(), "step");
+    b.text(" after ");
+    counted(&mut b, xs.len(), "step");
+    b.text(", with intervals that should contain each value with a probability of ");
+    number(&mut b, 100.0 * level, 3);
+    b.text("%.");
+    tell_all(&mut f, b);
+    tell(&mut f, "They take the fitted weights as known, and are too narrow for short series.");
+    Ok(f)
+}

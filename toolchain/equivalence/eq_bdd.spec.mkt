@@ -1,0 +1,104 @@
+// `var` holds the complement of the position above the coordinate, so that
+// variables are ordered as numbers.
+#[derive(Copy)]
+struct Node { var: u64, low: usize, high: usize }
+
+// One input bit that a witness sets. All others are zero.
+#[derive(Copy)]
+pub struct Assigned { pub slot: u64, pub bit: usize }
+
+pub struct Bdd {
+    // Three columns of the nodes.
+    vars: Vec<u64>,
+    lows: Vec<usize>,
+    highs: Vec<usize>,
+    // Open addressing over node numbers plus one.
+    unique: Vec<usize>,
+    // Open addressing over applications. A key holds the operation and both
+    // operands, each in its own bits. Zero is a free place: an application
+    // with ZERO as its first operand is answered without the table.
+    keys: Vec<u64>,
+    values: Vec<usize>,
+    stored: usize,
+}
+
+// The lengths of the tables. They are what the bounds in the body rest on.
+// The nodes, and the numbers in the tables, are checked where they are used.
+spec fn shaped(b: Bdd) -> bool {
+    b.lows.len() == b.vars.len() && b.highs.len() == b.vars.len() && b.vars.len() <= 65536
+        && b.unique.len() >= 256 && b.unique.len() <= 262144
+        && b.values.len() == b.keys.len() && b.keys.len() >= 256 && b.keys.len() <= 1048576
+}
+
+fn sound(b: &Bdd) -> bool
+    ensures result == shaped(b);
+
+fn node_at(b: &Bdd, id: usize) -> Node
+    requires shaped(b)
+    requires id >= 2 && id < b.vars.len()+2;
+
+fn numbers(size: usize) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(v) => v.len() == size, None => true, };
+
+fn words(size: usize) -> Option<Vec<u64>> uses alloc
+    ensures match result { Some(v) => v.len() == size, None => true, };
+
+fn variable_of(slot: u64, bit: usize) -> u64
+    requires slot <= 4294967295 && bit <= 4294967295;
+
+fn place(key: u64, size: usize) -> usize
+    requires size > 0
+    ensures result < size;
+
+fn after(at: usize, size: usize) -> usize
+    requires at < size
+    ensures result < size;
+
+fn find_node(b: &Bdd, n: Node) -> usize
+    requires shaped(b)
+    ensures result < b.unique.len();
+
+fn grow_nodes(b: &mut Bdd) -> Option<()> uses alloc
+    requires shaped(b)
+    requires b.vars.len()*2 > b.unique.len()
+    ensures match result { Some(_) => shaped(b), None => true, };
+
+fn node(b: &mut Bdd, v: u64, low: usize, high: usize) -> Option<usize> uses alloc
+    requires shaped(b)
+    ensures match result { Some(_) => shaped(b), None => true, };
+
+// The three parts of a key do not overlap.
+fn application(op: u64, x: usize, y: usize) -> u64
+    requires op <= 2 && x <= 65537 && y <= 65537;
+
+fn find_entry(keys: &[u64], key: u64) -> usize
+    requires keys.len() > 0
+    ensures result < keys.len();
+
+// Twice as many places, for at most MAX_APPLICATIONS applications.
+fn grow_entries(b: &mut Bdd) -> Option<()> uses alloc
+    requires shaped(b)
+    requires b.keys.len() <= 524288
+    ensures match result { Some(_) => shaped(b) && b.stored == old(b).stored, None => true, };
+
+fn enter(b: &mut Bdd, at: usize, key: u64, value: usize)
+    requires shaped(b)
+    requires at < b.keys.len()
+    ensures shaped(b);
+
+fn remember(b: &mut Bdd, key: u64, value: usize) -> Option<()> uses alloc
+    requires shaped(b)
+    ensures match result { Some(_) => shaped(b), None => true, };
+
+fn known(b: &Bdd, op: u64, x: usize, y: usize) -> Option<usize>
+    requires shaped(b)
+    requires op <= 2 && x <= 65537 && y <= 65537;
+
+pub fn apply(b: &mut Bdd, op: u64, left: usize, right: usize) -> Option<usize> uses alloc
+    ensures match result { Some(_) => shaped(b), None => true, };
+
+pub fn project(b: &mut Bdd, formula: usize, inputs: u64, universal: bool) -> Option<usize> uses alloc
+    ensures match result { Some(_) => shaped(b), None => true, };
+
+pub fn first_of(bits: &[Assigned], slot: u64) -> usize
+    ensures result <= bits.len();

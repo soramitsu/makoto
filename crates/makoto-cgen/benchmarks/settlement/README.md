@@ -10,12 +10,12 @@ for both arguments. The exact answer is
 ## Runtime control
 
 Run from the repository root on macOS or Linux with Python 3 and a C11
-compiler. The [bootstrap](../../../../selfhost/README.md#start-without-rust)
+compiler. The [bootstrap](../../../../toolchain/README.md#start-without-rust)
 is needed only once. Pass `--seed PATH` to the driver to use an existing
 Makoto seed executable instead.
 
 ```sh
-PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
 python3 crates/makoto-cgen/benchmarks/settlement/run.py
 ```
 

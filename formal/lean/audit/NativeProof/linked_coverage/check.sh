@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pass observed inputs to two independent readers. The schema reader sees
-# the Rust implementations. The coverage reader sees the generated report.
+# the implementations. The coverage reader sees the generated report.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)

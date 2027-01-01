@@ -1,0 +1,192 @@
+use learn_failure::made;
+use learn_minimize_block_number::{delta, magnitude, shifted};
+use ml_real::{max, signum};
+
+fn butterfly(left: &mut [f64], right: &mut [f64])
+    requires left.len() == right.len()
+    ensures left.len() == old(left).len()
+    ensures right.len() == old(right).len()
+{
+    for i in 0..left.len()
+        invariant left.len() == old(left).len()
+        invariant right.len() == old(right).len()
+        invariant left.len() == right.len()
+    {
+        let a = left[i];
+        let b = right[i];
+        left[i] = a + b;
+        right[i] = a - b;
+    }
+}
+
+pub fn transform(values: &mut [f64]) {
+    let n: usize = values.len();
+    if n < 2 {
+        return;
+    }
+    let half: usize = n / 2;
+    transform(&mut values[0..half]);
+    transform(&mut values[half..2 * half]);
+    butterfly(&mut values[0..half], &mut values[half..2 * half]);
+}
+
+pub fn walsh(values: &mut [f64], costs: &[u128]) {
+    for i in 0..values.len()
+        invariant values.len() == old(values).len()
+    {
+        if i < costs.len() {
+            values[i] = delta(costs[i], costs[0]);
+        }
+    }
+    transform(&mut values);
+}
+
+pub fn root_mean_square(v: &[f64], n: usize) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..v.len() {
+        sum = sum + v[i] * v[i];
+    }
+    f64_sqrt(sum / (n as% f64))
+}
+
+/// Whether an even number of bits is set.
+fn even(x: usize) -> bool {
+    let mut odd: bool = false;
+    let mut rest: usize = x;
+    for _bit in 0..64u32 {
+        if rest == 0 {
+            break;
+        }
+        if rest % 2 == 1 {
+            odd = !odd;
+        }
+        rest = rest / 2;
+    }
+    !odd
+}
+
+/// `2^level` for a level of at most 30.
+fn power(level: usize) -> f64 {
+    let k: u32 = if level < 30 { level as u32 } else { 30 };
+    let p: u64 = 1 <<% k;
+    p as% f64
+}
+
+pub fn orthogonal(
+    x: &mut [u128],
+    axes: &[usize],
+    spans: &[u128],
+    probes: &[u128],
+    rows: usize,
+    level: usize,
+    sweep: bool,
+) -> bool {
+    let depth: usize = if level < 15 { level } else { 15 };
+    let scale = if sweep { 0.45 } else { 0.25 / power(2 * depth) };
+    if probes.len() < rows {
+        for k in 0..axes.len()
+            invariant x.len() == old(x).len()
+        {
+            let j: usize = axes[k];
+            if j < x.len() && j < spans.len() {
+                let step = scale * magnitude(spans[j]);
+                let positive: bool = even(probes.len() & (k + 1));
+                x[j] = shifted(x[j], spans[j], if positive { step } else { -step });
+            }
+        }
+        return true;
+    }
+    let mut values = [0.0; 128];
+    if rows > 128 || axes.len() >= rows {
+        return false;
+    }
+    walsh(&mut values[0..rows], &probes);
+    contrast(&mut x, &axes, &spans, &values[1..axes.len() + 1], scale, sweep)
+}
+
+/// Step against the contrasts, one for each axis.
+fn contrast(
+    x: &mut [u128],
+    axes: &[usize],
+    spans: &[u128],
+    contrasts: &[f64],
+    scale: f64,
+    sweep: bool,
+) -> bool
+    requires contrasts.len() == axes.len()
+    ensures x.len() == old(x).len()
+{
+    let rms = root_mean_square(&contrasts, axes.len());
+    if rms == 0.0 {
+        return false;
+    }
+    for k in 0..axes.len()
+        invariant x.len() == old(x).len()
+    {
+        let v = contrasts[k];
+        // Shrink noisy contrast magnitudes toward an equal-size step.
+        let step = if sweep && v != 0.0 {
+            -0.125 * (0.2 * v / rms + 0.8 * signum(v))
+        } else {
+            -(v / rms) * (scale * 0.5)
+        };
+        let j: usize = axes[k];
+        if j < x.len() && j < spans.len() {
+            x[j] = shifted(x[j], spans[j], step * magnitude(spans[j]));
+        }
+    }
+    true
+}
+
+/// The slope along each axis times its span, and the largest magnitude of them.
+fn slopes(
+    axes: &[usize],
+    spans: &[u128],
+    probes: &[Observation],
+    origin: &[u128],
+    value: u128,
+    g: &mut [f64],
+) -> f64
+    requires g.len() == axes.len()
+    ensures g.len() == old(g).len()
+{
+    let mut norm = 0.0;
+    for k in 0..axes.len()
+        invariant g.len() == axes.len()
+    {
+        let j: usize = axes[k];
+        if k < probes.len() && j < spans.len() && j < origin.len() && j < probes[k].input.len() {
+            let change = delta(probes[k].value, value);
+            let moved = delta(probes[k].input[j], origin[j]);
+            g[k] = change * magnitude(spans[j]) / moved;
+            norm = max(norm, f64_abs(g[k]));
+        }
+    }
+    norm
+}
+
+fn divide(v: &mut [f64], by_what: f64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        v[i] = v[i] / by_what;
+    }
+}
+
+pub fn direction(
+    axes: &[usize],
+    spans: &[u128],
+    probes: &[Observation],
+    origin: &[u128],
+    value: u128,
+) -> Result<Option<Vec<f64>>, Failure> {
+    let mut g = made(axes.len(), 0.0)?;
+    let norm = slopes(&axes, &spans, &probes, &origin, value, &mut g);
+    if norm == 0.0 {
+        return Ok(None);
+    }
+    divide(&mut g, norm);
+    Ok(Some(g))
+}

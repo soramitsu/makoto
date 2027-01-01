@@ -1,0 +1,114 @@
+use ml_exp::{exp_pair, expm1_pair};
+use ml_log::{ln_pair, log1p_pair};
+use ml_real::{INFINITY, NAN, copy_sign, is_finite};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_square, two_sum};
+
+/// `2^-27`. Below it every odd function here is within a fifth of a unit of `x`.
+const TINY: f64 = 7.450580596923828e-9;
+
+/// `2^28`. Above it 1 is negligible beside `x^2`.
+const LARGE: f64 = 268435456.0;
+
+const LN2: f64 = 0.6931471805599453;
+const LN2_REST: f64 = 2.3190468138462996e-17;
+
+const ONE: Pair = Pair { hi: 1.0, lo: 0.0 };
+const TWO: Pair = Pair { hi: 2.0, lo: 0.0 };
+
+fn half(p: Pair) -> f64 {
+    0.5 * (p.hi + p.lo)
+}
+
+/// `e^a / 2`, for an `a` so large that `e^-a` is negligible beside it.
+fn half_exp(a: f64) -> f64 {
+    if a > 711.0 {
+        return INFINITY;
+    }
+    exp_pair(pair_add(Pair { hi: a, lo: 0.0 }, Pair { hi: -LN2, lo: -LN2_REST }))
+}
+
+pub fn sinh(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if x != x || a < TINY {
+        return x;
+    }
+    if a > 40.0 {
+        return copy_sign(half_exp(a), x);
+    }
+    // With p = e^a - 1 the difference e^a - e^-a is p + p / (1 + p).
+    let p = expm1_pair(a);
+    copy_sign(half(pair_add(p, pair_div(p, pair_add(ONE, p)))), x)
+}
+
+pub fn cosh(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if x != x {
+        return x;
+    }
+    if a > 40.0 {
+        return half_exp(a);
+    }
+    let e = pair_add(ONE, expm1_pair(a));
+    half(pair_add(e, pair_div(ONE, e)))
+}
+
+pub fn tanh(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if x != x || a < TINY {
+        return x;
+    }
+    if a > 20.0 {
+        return copy_sign(1.0, x);
+    }
+    let p = expm1_pair(2.0 * a);
+    let q = pair_div(p, pair_add(TWO, p));
+    copy_sign(q.hi + q.lo, x)
+}
+
+/// `ln(2 a)` for `a` at or above `2^28`, where `asinh` and `acosh` equal it.
+fn ln_double(a: f64) -> f64 {
+    let p = pair_add(ln_pair(a), Pair { hi: LN2, lo: LN2_REST });
+    p.hi + p.lo
+}
+
+pub fn asinh(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if !is_finite(x) || a < TINY {
+        return x;
+    }
+    if a > LARGE {
+        return copy_sign(ln_double(a), x);
+    }
+    let s = two_square(a);
+    let root = pair_sqrt(pair_add(s, ONE));
+    let u = pair_add(Pair { hi: a, lo: 0.0 }, pair_div(s, pair_add(root, ONE)));
+    let p = log1p_pair(u);
+    copy_sign(p.hi + p.lo, x)
+}
+
+pub fn acosh(x: f64) -> f64 {
+    if !(x >= 1.0) {
+        return NAN;
+    }
+    if x == INFINITY {
+        return x;
+    }
+    if x > LARGE {
+        return ln_double(x);
+    }
+    let t = two_sum(x, -1.0);
+    let p = log1p_pair(pair_add(t, pair_sqrt(pair_mul(t, pair_add(t, TWO)))));
+    p.hi + p.lo
+}
+
+pub fn atanh(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a < TINY {
+        return x;
+    }
+    if !(a < 1.0) {
+        return if a == 1.0 { copy_sign(INFINITY, x) } else { NAN };
+    }
+    let u = pair_div(Pair { hi: 2.0 * a, lo: 0.0 }, two_sum(1.0, -a));
+    copy_sign(half(log1p_pair(u)), x)
+}

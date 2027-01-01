@@ -27,6 +27,14 @@ theorem normalize_sound (op : Relation) (a b : Int) (truth : Bool)
     (h : hasTruth (holds op a b) truth) : (fact op a b truth).valid := by
   cases op <;> cases truth <;> simp [hasTruth, fact, Fact.valid, normalize, holds] at * <;> omega
 
+/-- The relations that a guard can leave behind. -/
+def kept (r : Relation) : Prop := ∃ op truth, (normalize op truth).1 = r
+
+theorem kept_cases {r : Relation} (h : kept r) :
+    r = .le ∨ r = .lt ∨ r = .equal ∨ r = .unequal := by
+  obtain ⟨op, truth, rfl⟩ := h
+  cases op <;> cases truth <;> simp [normalize]
+
 inductive Guard
   | compare (op : Relation) (a b : Int)
   | neg (g : Guard)

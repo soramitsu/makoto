@@ -1,0 +1,241 @@
+use learn_failure::Failure;
+use ml_error::Error;
+use ml_sort::run;
+
+// Exact binary decision trees over unsigned observations. Every output bit can read every bit
+// of every input. No field names or source code enter fit.
+
+/// One bit of one input column. Bits are ordered by column, then by position.
+#[derive(Copy)]
+pub struct Bit {
+    pub column: usize,
+    pub bit: u32,
+}
+
+example Bit::at_most(Bit { column: 0, bit: 9 }, Bit { column: 1, bit: 0 }) == true;
+example Bit::at_most(Bit { column: 1, bit: 0 }, Bit { column: 0, bit: 9 }) != true;
+
+/// One node of a tree. `low` and `high` are the positions of the two children, and `low` is the
+/// one that a zero bit selects.
+#[derive(Copy)]
+pub enum TreeNode {
+    Leaf(bool),
+    Split { test: Bit, low: usize, high: usize },
+}
+
+/// A tree is the list of its nodes, because the proof checker has no recursive enums. Node 0 is
+/// the root. A parent is followed by all nodes of its low child, then by all nodes of its high
+/// child. Every tree here has this order, so two trees are equal exactly when their lists are.
+pub struct Tree {
+    pub nodes: Vec<TreeNode>,
+}
+
+pub struct Forest {
+    /// Least significant output bit first.
+    pub trees: Vec<Tree>,
+}
+
+impl Tree {
+    /// The tree that tests one bit and goes on with one of two trees. A list without nodes is not
+    /// a tree, and is an `Error::Shape` without a message.
+    pub fn split(test: Bit, low: &Tree, high: &Tree) -> Result<Tree, Failure>
+        uses alloc
+        ensures match result {
+            Ok(t) => t.nodes.len() == low.nodes.len() + high.nodes.len() + 1,
+            Err(_) => true,
+        };
+
+    /// Whether two trees are the same.
+    pub fn same(&self, other: &Tree) -> bool
+        ensures self.nodes.len() != other.nodes.len() ==> !result
+        ensures self.nodes.len() == 0 && other.nodes.len() == 0 ==> result;
+
+    /// A copy.
+    pub fn copied(&self) -> Result<Tree, Failure>
+        uses alloc
+        ensures match result {
+            Ok(t) => t.nodes.len() == self.nodes.len(),
+            Err(_) => self.nodes.len() > 0,
+        };
+}
+
+example Tree::split(Bit { column: 0, bit: 3 }, Tree { nodes: [] }, Tree { nodes: [] }) == Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example Tree::split(Bit { column: 0, bit: 3 }, Tree { nodes: [] }, Tree { nodes: [] }) != Ok(
+    Tree { nodes: [] },
+);
+example Tree::same(Tree { nodes: [] }, Tree { nodes: [] }) == true;
+example Tree::same(Tree { nodes: [] }, Tree { nodes: [] }) != false;
+example Tree::copied(Tree { nodes: [] }) == Ok(Tree { nodes: [] });
+example Tree::copied(Tree { nodes: [] }) != Err(Failure { kind: Error::Memory, text: [] });
+
+impl Forest {
+    /// The number whose bit `i` is the value of tree `i`. `None` unless there are 1..=64 trees
+    /// and `row` has every column that the followed paths test.
+    pub fn predict(&self, row: &[u64]) -> Option<u64>
+        ensures self.trees.len() == 0 ==> result == None;
+
+    /// Every bit that some tree tests, in order and once each.
+    pub fn active(&self) -> Result<Vec<Bit>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => run(v@, 0, v.len()),
+            Err(_) => true,
+        };
+
+    /// Whether two forests have the same trees.
+    pub fn same(&self, other: &Forest) -> bool
+        ensures self.trees.len() != other.trees.len() ==> !result;
+
+    /// A copy.
+    pub fn copied(&self) -> Result<Forest, Failure>
+        uses alloc
+        ensures match result {
+            Ok(f) => f.trees.len() == self.trees.len(),
+            Err(_) => true,
+        };
+}
+
+// A value with a leaf in it cannot be proved well formed in a positive example.
+example Forest::predict(Forest { trees: [] }, [1]) == None;
+example Forest::predict(Forest { trees: [] }, [1]) != Some(1);
+example Forest::active(Forest { trees: [] }) == Ok([]);
+example Forest::active(Forest { trees: [] }) != Ok(
+    [Bit { column: 1, bit: 0 }, Bit { column: 0, bit: 0 }],
+);
+example Forest::same(Forest { trees: [] }, Forest { trees: [] }) == true;
+example Forest::same(Forest { trees: [Tree { nodes: [] }] }, Forest { trees: [] }) != true;
+example Forest::copied(Forest { trees: [] }) == Ok(Forest { trees: [] });
+example Forest::copied(Forest { trees: [Tree { nodes: [] }] }) != Ok(Forest { trees: [] });
+
+/// Fit every supplied observation exactly or return an error. The additional guarantees for
+/// unseen inputs come from the caller's validation and proofs. That each observation is fitted
+/// is tested, and not part of the contract.
+///
+/// There are 1..=65536 rows, each with one value per width, and widths in 1..=64. A tree has at
+/// most 32 levels. All trees together have at most 4096 splits and read at most 2^30 words of
+/// packed columns.
+pub fn fit(rows: &[Vec<u64>], widths: &[u32], outputs: &[u64], output_width: u32) -> Result<
+    Forest,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.trees.len() == output_width,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(_) => rows.len() >= 1 && outputs.len() == rows.len() && widths.len() >= 1,
+        Err(_) => true,
+    };
+
+example fit([], [1], [], 1) == Err(
+    Failure {
+        kind: Error::Shape,
+        text: [
+            98,
+            105,
+            116,
+            32,
+            116,
+            114,
+            101,
+            101,
+            115,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            114,
+            111,
+            119,
+            115,
+            32,
+            97,
+            110,
+            100,
+            32,
+            119,
+            105,
+            100,
+            116,
+            104,
+            115,
+            32,
+            105,
+            110,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            52,
+        ],
+    },
+);
+example fit([[0]], [1], [1], 1) != Ok(Forest { trees: [] });
+
+/// Validate once before any data-dependent screening or candidate fits. `fit_checked` and the
+/// other learners rely on what this establishes.
+pub fn check(rows: &[Vec<u64>], widths: &[u32], outputs: &[u64], output_width: u32) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    ensures is_ok(result) ==> rows.len() >= 1 && rows.len() <= 65536
+    ensures is_ok(result) ==> outputs.len() == rows.len()
+    ensures is_ok(result) ==> widths.len() >= 1 && widths.len() <= 131072
+    ensures is_ok(result) ==> output_width >= 1 && output_width <= 64;
+
+example check([[0]], [1], [1], 1) == Ok(());
+example check([], [1], [], 1) != Ok(());
+
+/// `fit` on the rows that `indices` names, for observations that `check` has accepted. An
+/// index out of range, no index at all or more than 65536 of them is an `Error::Shape` without a
+/// message.
+pub fn fit_checked(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    indices: &[usize],
+) -> Result<Forest, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.trees.len() == output_width,
+        Err(_) => true,
+    };
+
+example fit_checked([], [1], [], 1, []) == Err(Failure { kind: Error::Shape, text: [] });
+example fit_checked([[0]], [1], [1], 1, [0]) != Ok(Forest { trees: [] });
+
+/// The column and position of every input bit, in the order of the bitmaps that `pack` makes.
+pub fn layout(widths: &[u32]) -> Result<Vec<Bit>, Failure>
+    uses alloc
+    ensures widths.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example layout([1, 2]) == Ok(
+    [Bit { column: 0, bit: 0 }, Bit { column: 1, bit: 0 }, Bit { column: 1, bit: 1 }],
+);
+example layout([]) != Ok([Bit { column: 0, bit: 0 }]);

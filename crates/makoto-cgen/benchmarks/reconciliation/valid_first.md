@@ -23,7 +23,7 @@ Makoto led on all nine. The two comparisons answer different questions.
 
 On an Apple M1 Ultra with Apple Clang 21.0.0 and rustc 1.97.1, Makoto
 passed **36 of 36 elapsed-time comparisons** against the same
-[deferred Rust implementation](delta.rs.in). Each of two builds ran
+deferred Rust implementation. Each of two builds ran
 the seven input mixes and two chained trials twice. Each comparison
 used 120 paired samples, with one million synthetic input rows per
 sample. No samples were removed.
@@ -46,8 +46,8 @@ carry no statistical confidence level.
 | Chained first | 0.9324–0.9366 (91–104) | 0.9326–0.9370 (100–111) |
 | Chained repeat | 0.9316–0.9365 (98–108) | 0.9331–0.9369 (100–113) |
 
-The [seven mixes](mixes.rs) start each batch independently and rotate
-the two implementations through four positions. The [chain](main.rs)
+The seven mixes start each batch independently and rotate
+the two implementations through four positions. The chain
 carries balances across batches and rotates three implementations
 through six orders. Its Rust columns arm is the comparison here. The
 separate Rust receipts arm also runs in those trials.
@@ -63,7 +63,7 @@ implementations and do not establish a language-wide advantage.
 
 ## Rust with the same algorithm
 
-The [second control](valid_first_rust.rs.in) gives safe Rust both the
+The second control gives safe Rust both the
 same selector and the same order of row checks. This changes the
 performance conclusion. **Makoto passed 4 of 18 comparisons**. Both
 elapsed time and thread CPU time favored Makoto on 95% maintenance
@@ -87,15 +87,12 @@ gives the first and repeat median across 120 paired observations.
 The [matched reader](valid_first_rust.py) checks identical Makoto
 instructions, the new Rust loops, selector and boundary cases, and
 unchanged call ranges. It reads all 18 timing blocks. The independent
-replay exits successfully when the data agree, including losses. A
-fresh measurement returns status 2 when any elapsed gate is missed.
+replay exits successfully when the data agree, including losses.
 
 ```sh
 b=crates/makoto-cgen/benchmarks/reconciliation
 e=target/services-02
 python3.12 -OB "$b/valid_first_rust.py" --replay "$e/niuepay-valid-first-rust"
-python3.12 -OB "$b/valid_first_rust.py" --measure "$(mktemp -d)/matched" \
-  --base "$e/niuepay-valid-first"
 ```
 
 
@@ -143,13 +140,11 @@ python3.12 -OB "$b/valid_first_checks.py" \
 python3.12 -OB "$b/paired_stats_test.py"
 ```
 
-To generate a new package and repeat the measurements, use the matching
-Apple ARM64 compilers, the original delta archive and a trusted matching
-Makoto tool pair. Set `tools` to the directory containing that pair.
-The measured guarded emitter had build fingerprint `6f6c74ec`. Use a
-fresh directory for each study. A measurement exits with status 2 if
-any elapsed comparison misses the gate. Keep the resulting data in
-either case.
+To generate a new package and time it with the
+[Makoto driver](README.md#reproduce-locally), use the original delta archive
+and a trusted matching Makoto tool pair. Set `tools` to the directory
+containing that pair. The measured guarded emitter had build fingerprint
+`6f6c74ec`. Use a fresh directory for each study.
 
 ```sh
 base="$e/niuepay-range-checks/base"
@@ -159,6 +154,5 @@ python3.12 -OB "$b/valid_first.py" "$base" "$work/package"
 artifact="$work/package/target/release/niue_fee_reconciliation"
 "$tools/kamotsu" --package "$work/package" verify --unreviewed "$artifact.ofuda" "$artifact"
 "$tools/makotoc" emit-c --library --release "$work/package" > "$work/kernel.c"
-python3.12 -OB "$b/valid_first_checks.py" --measure "$work/study" \
-  --base "$base" --kernel "$work/kernel.c"
+sh "$b/driver/study.sh" --references "delta valid-first" "$work/kernel.c" "$work/study"
 ```

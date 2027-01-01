@@ -1,0 +1,179 @@
+use cmd_integer::decimal;
+use cmd_options::{qualified, value};
+use cmd_value::{after, count, tag};
+use ml_text::equal;
+
+/// The values in the text of `--bounds`.
+const VALUES: usize = 1048576;
+/// The most new measurements, and those of a command that does not say.
+const MOST: usize = 1024;
+const PROBES: usize = 64;
+
+pub fn traced(g: &Goal) -> bool {
+    g.guide != 0 || g.save != 0 || g.resume != 0
+}
+
+fn is(args: &[Vec<u8>], i: usize, s: &[u8]) -> bool {
+    i < args.len() && equal(&args[i], &s)
+}
+
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+/// Whether a text is a JSON list of pairs.
+fn pairs(s: &[u8]) -> bool
+    uses alloc
+{
+    match cmd_json::parse(&s, VALUES) {
+        Ok(v) => {
+            if tag(&v, 0) != 7 {
+                return false;
+            }
+            let mut at: usize = 1;
+            for i in 0..count(&v, 0) {
+                if tag(&v, at) != 7 || count(&v, at) != 2 {
+                    return false;
+                }
+                at = after(&v, at);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The value of `--probes`.
+fn number(s: &[u8]) -> Option<usize> {
+    if s.len() == 0 || s[0] == 45 {
+        return None;
+    }
+    match decimal(&s) {
+        Some(n) => if n >= 1 && n <= MOST as BigInt { Some(n as usize) } else { None },
+        None => None,
+    }
+}
+
+/// Take the option at `f`, whose value is at `v`.
+fn option(args: &[Vec<u8>], f: usize, v: usize, g: &mut Goal, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if is(&args, f, "--item") {
+        g.item = v;
+        return qualified(&args, v, &mut why);
+    }
+    if is(&args, f, "--guide") {
+        g.guide = v;
+        return qualified(&args, v, &mut why);
+    }
+    if is(&args, f, "--inputs") {
+        g.inputs = v;
+        return true;
+    }
+    if is(&args, f, "--save") {
+        g.save = v;
+        return true;
+    }
+    if is(&args, f, "--resume") {
+        g.resume = v;
+        return true;
+    }
+    if v >= args.len() {
+        return false;
+    }
+    if is(&args, f, "--bounds") {
+        g.bounds = v;
+        if pairs(&args[v]) {
+            return true;
+        }
+        why.text("--bounds expects a JSON array of [min, max] pairs");
+        return false;
+    }
+    if is(&args, f, "--probes") {
+        match number(&args[v]) {
+            Some(n) => {
+                g.probes = n;
+                return true;
+            }
+            None => {
+                why.text("--minimize --probes takes 1..=1024");
+                return false;
+            }
+        }
+    }
+    g.at_most = decimal(&args[v]);
+    if g.at_most == None {
+        why.text("--at-most takes a Makoto integer in decimal");
+        return false;
+    }
+    true
+}
+
+/// Whether argument `f` is an option that has not been given.
+fn fresh(args: &[Vec<u8>], f: usize, g: &Goal) -> bool {
+    let free = g.inputs == 0 && g.bounds == 0;
+    (is(&args, f, "--item") && g.item == 0)
+        || (is(&args, f, "--guide") && g.guide == 0)
+        || (is(&args, f, "--inputs") && free)
+        || (is(&args, f, "--bounds") && free)
+        || (is(&args, f, "--save") && g.save == 0)
+        || (is(&args, f, "--resume") && g.resume == 0)
+        || (is(&args, f, "--probes") && g.probes == 0)
+        || (is(&args, f, "--at-most") && g.at_most == None)
+}
+
+pub fn parse(args: &[Vec<u8>], why: &mut Buffer) -> Option<Goal> {
+    if args.len() == 0 {
+        return None;
+    }
+    let mut g = Goal {
+        item: 0,
+        guide: 0,
+        inputs: 0,
+        bounds: 0,
+        save: 0,
+        resume: 0,
+        at_most: None,
+        probes: 0,
+    };
+    let mut chosen = false;
+    let mut i: usize = 0;
+    while i < args.len()
+        decreases args.len() - i
+    {
+        if is(&args, i, "--minimize") && !chosen {
+            chosen = true;
+            i += 1;
+        } else {
+            if !fresh(&args, i, &g) {
+                why.text("unexpected or repeated minimization option `");
+                put_argument(&args, i, &mut why);
+                why.byte(96);
+                return None;
+            }
+            if args.len() - i < 2 || !value(&args, i + 1) {
+                why.text("expected a value after `");
+                put_argument(&args, i, &mut why);
+                why.byte(96);
+                return None;
+            }
+            let fine = option(&args, i, i + 1, &mut g, &mut why);
+            if !fine {
+                return None;
+            }
+            i += 2;
+        }
+    }
+    if g.item == 0 {
+        why.text("--minimize requires --item MODULE::FN");
+        return None;
+    }
+    if g.probes == 0 {
+        g.probes = PROBES;
+    }
+    Some(g)
+}

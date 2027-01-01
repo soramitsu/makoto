@@ -1,0 +1,351 @@
+// The comparison of two functions on every input of a finite set. Both run
+// in the interpreter with all contract checks, so the answer rests on
+// neither the training rows nor the learner. Without "allocation": "all"
+// every allocation succeeds. With it each input is also run for every way in
+// which the allocations of both functions can fail.
+//
+// Interface
+//   prove(p, h, original, candidate, text, d, problem) -> usize
+//                              the proof, or NONE with the reason. `text` is
+//                              the set as JSON
+//
+// The number of inputs, of runs and of steps is limited. A comparison that
+// reaches a limit is refused.
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use lcmp_cases::Plan;
+use lcmp_finite::Domain;
+use lcmp_model::Heap;
+use lcmp_rows::Rows;
+
+const STEPS: u64 = 100000000;
+const PATHS: u64 = 1000000;
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn decimal(n: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,n);
+    out
+}
+
+// ---- One run ------------------------------------------------------------------------------------
+
+// Why a run did not return.
+fn put_end(x: &Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    if x.stop == int_state::FAULTED { put(&mut out,b"Fault "); int_run::put_fault(&x,&p,&mut out); return; }
+    if x.stop == int_state::INCONCLUSIVE {
+        put(&mut out,b"Inconclusive(\"");
+        cert_text::put_escaped(&mut out,&x.stop_text);
+        put(&mut out,b"\")");
+        return;
+    }
+    put(&mut out,b"ResourceLimit(");
+    if x.stop == int_state::STEPS { put(&mut out,b"Steps("); number(&mut out,x.max_steps); }
+    if x.stop == int_state::CALL_DEPTH { put(&mut out,b"CallDepth("); number(&mut out,x.max_call_depth); }
+    if x.stop == int_state::OUTPUT { put(&mut out,b"Output("); number(&mut out,x.max_output); }
+    if x.stop == int_state::WORKSPACE { put(&mut out,b"Workspace("); number(&mut out,x.max_workspace); }
+    put(&mut out,b"))");
+}
+
+// Run a function. False when the interpreter itself fails.
+fn run(x: &mut Exec, p: &Image, f: usize, args: &[u64], problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let none: [u64; 0] = [];
+    let frame = int_run::prepare(&mut x,&p,f as u64,&args,&none,&mut problem);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop == int_state::INTERNAL { let words = fill(b"internal interpreter error: {}",&x.stop_text,b"",b""); return fail(&mut problem,&words); }
+    if x.stop == int_state::IO { let words = fill(b"console I/O: {}",&x.stop_text,b"",b""); return fail(&mut problem,&words); }
+    true
+}
+
+// What the last run returned, still owned by it: the rows, or EMPTY with the
+// reason. Only with `fails` may the result be the error of an allocation,
+// which is UNIT here.
+fn answer(x: &Exec, p: &Image, r: Rows, fails: bool, why: &mut Vec<u8>) -> V uses alloc {
+    let none = int_heap::plain(int_heap::EMPTY);
+    let clean = int_run::contracts_ok(&x) && x.undecided.len() == 0 && x.conformance.len() == 0 && x.dropped == 0
+        && x.unknown == 0 && x.unexplored == 0 && x.out.len() == 0 && x.err.len() == 0 && x.s.spawned == 0;
+    if !clean { put(&mut why,b"failed, unknown or incomplete interpreter checks"); return none; }
+    if x.stop != int_state::RUNNING {
+        put(&mut why,b"did not return normally (");
+        put_end(&x,&p,&mut why);
+        put(&mut why,b")");
+        return none;
+    }
+    let mut v = x.returned;
+    if r.fallible != 0 {
+        let whole = int_heap::kind(v) == int_heap::VARIANT && v.t >> 32 == r.fallible-1;
+        let variant = if whole { int_eval::tag_of(&x.h,v) } else { 2u64 };
+        if fails && variant == 1 && int_heap::len(&x.h,v.d) == 1 { return int_heap::plain(int_heap::UNIT); }
+        if variant != 0 || int_heap::len(&x.h,v.d) != 1 { put(&mut why,b"node output allocation failed"); return none; }
+        v = int_heap::at(&x.h,v.d,0);
+    }
+    if int_heap::kind(v) != int_heap::VECTOR { put(&mut why,b"expected a vector result"); return none; }
+    v
+}
+
+// ---- Two results --------------------------------------------------------------------------------
+
+// A row as the messages show it.
+fn put_value(h: &int_heap::Heap, v: V, out: &mut Vec<u8>) uses alloc {
+    if int_heap::kind(v) == int_heap::ARRAY {
+        put(&mut out,b"Array([");
+        for i in 0usize..int_heap::len(&h,v.d) {
+            if i > 0 { put(&mut out,b", "); }
+            put(&mut out,b"Int(");
+            number(&mut out,int_heap::at(&h,v.d,i).d);
+            put(&mut out,b", U8)");
+        }
+        put(&mut out,b"])");
+        return;
+    }
+    put(&mut out,b"Int(");
+    number(&mut out,v.d);
+    put(&mut out,b", U8)");
+}
+
+// The first row that differs, or the number of rows that both have.
+fn difference(h: &mut int_heap::Heap, a: V, b: V) -> usize uses alloc {
+    let n = int_heap::len(&h,a.d);
+    let m = int_heap::len(&h,b.d);
+    let both = if n < m { n } else { m };
+    for i in 0usize..both {
+        let one = int_heap::at(&h,a.d,i);
+        let two = int_heap::at(&h,b.d,i);
+        if !int_heap::same(&mut h,one,two) { return i; }
+    }
+    both
+}
+
+struct Totals {
+    left: u64, right: u64, rows: u64,
+    paths: u64, multiple: u64, queries: u64, errors: u64
+}
+
+fn put_input(x: &Exec, p: &Image, s: &Domain, a: &Plan, args: &[u64], out: &mut Vec<u8>) uses alloc {
+    lcmp_cases::describe(&x.h,&p,&s,&a,&args,&mut out);
+    if !s.fails { return; }
+    put(&mut out,b" with zero-based allocation failures [");
+    for i in 0usize..x.alloc_positions.len() {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,x.alloc_positions[i]);
+    }
+    put(&mut out,b"]");
+}
+
+fn blamed(side: &[u8], why: &[u8], input: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let words = fill(b"{} {} on {}",&side,&why,&input);
+    fail(&mut problem,&words)
+}
+
+// The words for two answers that differ, or nothing.
+fn compared(x: &mut Exec, fails: bool, a: V, b: V, input: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let first = int_heap::kind(a) == int_heap::UNIT;
+    let second = int_heap::kind(b) == int_heap::UNIT;
+    if first && second { return true; }
+    if first || second {
+        let mut side = cert_text::copy(b"candidate");
+        if first { cert_text::reset(&mut side,b"teacher"); }
+        let words = fill(b"equivalence counterexample {}: only {} returned AllocError",&input,&side,b"");
+        return fail(&mut problem,&words);
+    }
+    let n = int_heap::len(&x.h,a.d);
+    let m = int_heap::len(&x.h,b.d);
+    let at = difference(&mut x.h,a,b);
+    if n == m && at == n { return true; }
+    let place = decimal(at as u64);
+    let one = decimal(n as u64);
+    let two = decimal(m as u64);
+    let sizes = fill(b"teacher returned {} rows, candidate returned {}",&one,&two,b"");
+    if fails {
+        let words = fill(b"equivalence counterexample {} at row {}: {}",&input,&place,&sizes);
+        return fail(&mut problem,&words);
+    }
+    if n != m { let words = fill(b"equivalence counterexample {}: {}",&input,&sizes,b""); return fail(&mut problem,&words); }
+    let mut left: Vec<u8> = vec_new();
+    let mut right: Vec<u8> = vec_new();
+    put_value(&x.h,int_heap::at(&x.h,a.d,at),&mut left);
+    put_value(&x.h,int_heap::at(&x.h,b.d,at),&mut right);
+    let values = fill(b"teacher {}, candidate {}",&left,&right,b"");
+    let words = fill(b"equivalence counterexample {} at row {}: {}",&input,&place,&values);
+    fail(&mut problem,&words)
+}
+
+// Run both functions on one input and one series of failures. The number of
+// allocations that the longer run asks for goes to `asked`.
+fn pair(x: &mut Exec, p: &Image, s: &Domain, a: &Plan, r: Rows, original: usize, candidate: usize, args: &[u64], t: &mut Totals, asked: &mut u64, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut one: Vec<u8> = vec_new();
+    let mut two: Vec<u8> = vec_new();
+    if !run(&mut x,&p,original,&args,&mut problem) { return false; }
+    let left = answer(&x,&p,r,s.fails,&mut one);
+    int_heap::retain(&mut x.h,left);
+    t.left = t.left+x.steps;
+    asked = x.allocations;
+    let good = run(&mut x,&p,candidate,&args,&mut problem);
+    if !good { int_heap::release(&mut x.h,left); return false; }
+    let right = answer(&x,&p,r,s.fails,&mut two);
+    t.right = t.right+x.steps;
+    if x.allocations > asked { asked = x.allocations; }
+    let mut input: Vec<u8> = vec_new();
+    let mut same = false;
+    if t.left+t.right > STEPS { same = fail(&mut problem,b"equivalence exceeds 100000000 combined interpreter steps"); }
+    else {
+        put_input(&x,&p,&s,&a,&args,&mut input);
+        if one.len() > 0 { same = blamed(b"teacher",&one,&input,&mut problem); }
+        else if two.len() > 0 { same = blamed(b"candidate",&two,&input,&mut problem); }
+        else { same = compared(&mut x,s.fails,left,right,&input,&mut problem); }
+    }
+    if same && int_heap::kind(left) == int_heap::UNIT { t.errors = t.errors+1; }
+    else if same { t.rows = t.rows+int_heap::len(&x.h,left.d) as u64; }
+    int_heap::release(&mut x.h,left);
+    same
+}
+
+// ---- Failures -----------------------------------------------------------------------------------
+
+fn append(out: &mut Vec<u64>, value: u64) uses alloc {
+    let grown = vec_try_reserve(&mut out,1);
+    assert grown;
+    vec_push(&mut out,value);
+}
+
+// Every run takes the failures of a list and success after them. Two series
+// of outcomes that differ have a first place where one fails after this
+// list, before at least one of the runs ends. So the search goes on with
+// each allocation after the last failure. Outcomes after both ends change
+// nothing.
+fn failing(x: &mut Exec, p: &Image, s: &Domain, a: &Plan, r: Rows, original: usize, candidate: usize, args: &[u64], t: &mut Totals, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    x.alloc_mode = int_state::FAILS_AT_THESE;
+    lcmp_code::truncate(&mut x.alloc_positions,0);
+    // For each failure in the list, the first and the last place to try.
+    let mut next: Vec<u64> = vec_new();
+    let mut ends: Vec<u64> = vec_new();
+    let mut more = true;
+    while more {
+        t.paths = t.paths+1;
+        if t.paths > PATHS { return fail(&mut problem,b"allocation equivalence exceeds 1000000 path pairs"); }
+        let mut asked = 0u64;
+        if !pair(&mut x,&p,&s,&a,r,original,candidate,&args,&mut t,&mut asked,&mut problem) { return false; }
+        let depth = x.alloc_positions.len();
+        if depth > 1 { t.multiple = t.multiple+1; }
+        if asked > t.queries { t.queries = asked; }
+        let start = if depth == 0 { 0u64 } else { x.alloc_positions[depth-1]+1 };
+        if asked < start { return fail(&mut problem,b"inconsistent allocation prefix"); }
+        append(&mut next,start);
+        append(&mut ends,asked);
+        more = false;
+        while next.len() > 0 && !more {
+            let top = next.len()-1;
+            if next[top] < ends[top] {
+                append(&mut x.alloc_positions,next[top]);
+                next[top] = next[top]+1;
+                more = true;
+            } else {
+                lcmp_code::truncate(&mut next,top);
+                lcmp_code::truncate(&mut ends,top);
+                let kept = x.alloc_positions.len();
+                if kept > 0 { lcmp_code::truncate(&mut x.alloc_positions,kept-1); }
+            }
+        }
+    }
+    true
+}
+
+// ---- The proof ----------------------------------------------------------------------------------
+
+fn put_words(d: &mut Doc, n: usize, name: &[u8], words: &[u8]) uses alloc { cert_value::put_text(&mut d,n,&name,&words); }
+fn put_count(d: &mut Doc, n: usize, name: &[u8], value: u64) uses alloc { lbench_json::put_count(&mut d,n,&name,value); }
+
+fn proven(d: &mut Doc, s: &Domain, inputs: usize, width: usize, t: &Totals) -> usize uses alloc {
+    let n = cert_value::table(&mut d);
+    put_words(&mut d,n,b"status",b"proved");
+    if s.fails {
+        put_words(&mut d,n,b"method",b"exhaustive-allocations-v1");
+        put_words(&mut d,n,b"scope",b"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain");
+        put_words(&mut d,n,b"allocation",b"all");
+        put_words(&mut d,n,b"observations",b"returned-values-excluding-capacity");
+        put_count(&mut d,n,b"paths",t.paths);
+        put_count(&mut d,n,b"multiple_failure_paths",t.multiple);
+        put_count(&mut d,n,b"max_queries",t.queries);
+        put_count(&mut d,n,b"allocation_errors",t.errors);
+    } else {
+        put_words(&mut d,n,b"method",b"exhaustive-interpreter-v1");
+        put_words(&mut d,n,b"scope",b"returned row count, order and contents on the declared finite domain");
+        put_words(&mut d,n,b"allocation",b"no injected failures, successful results only, capacity ignored");
+    }
+    put_count(&mut d,n,b"inputs",inputs as u64);
+    put_count(&mut d,n,b"teacher_steps",t.left);
+    put_count(&mut d,n,b"candidate_steps",t.right);
+    put_count(&mut d,n,b"output_rows",t.rows);
+    put_count(&mut d,n,b"coordinates",t.rows*width as u64);
+    n
+}
+
+// Why the two functions or the set cannot be compared, or nothing.
+fn unfit(p: &Image, h: &Heap, original: usize, candidate: usize) -> Vec<u8> uses alloc {
+    if original == candidate { return cert_text::copy(b"equivalence needs two distinct functions"); }
+    let mut out = lcmp_prove::signature(&h,original,candidate);
+    if out.len() == 0 && lcmp_prove::lent(&p,candidate) {
+        put(&mut out,b"learning accepts only values and shared references in this mode. For mutable transitions use learn --synthesize with --equivalence full-state or --equivalence lean-full-state");
+    }
+    out
+}
+
+fn constant(x: &mut Exec, p: &Image) -> bool uses alloc {
+    let c = int_run::check_constants(&mut x,&p);
+    c.bad.len() == 0 && c.undecided.len() == 0
+}
+
+fn every(x: &mut Exec, p: &Image, s: &Domain, a: &Plan, r: Rows, original: usize, candidate: usize, t: &mut Totals, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    for k in 0usize..a.count {
+        let mut args: Vec<u64> = vec_new();
+        lcmp_cases::make(&mut x.h,&p,&s,&a,k,&mut args);
+        let mut same = false;
+        let mut asked = 0u64;
+        if s.fails { same = failing(&mut x,&p,&s,&a,r,original,candidate,&args,&mut t,&mut problem); }
+        else { same = pair(&mut x,&p,&s,&a,r,original,candidate,&args,&mut t,&mut asked,&mut problem); }
+        lcmp_cases::release(&mut x.h,&args);
+        if !same { return false; }
+    }
+    true
+}
+
+pub fn prove(p: &Image, h: &mut Heap, original: usize, candidate: usize, text: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,io {
+    let reason = unfit(&p,&h,original,candidate);
+    if reason.len() > 0 { put(&mut problem,&reason); return NONE; }
+    let r = match lcmp_rows::read(&p,lcmp_prove::returns(&p,original)) { Some(found) => found, None => {
+        put(&mut problem,b"equivalence requires a byte vector or a vector of byte arrays");
+        return NONE;
+    }, };
+    let one = lcmp_digest::teacher(&mut h,original);
+    let first = match one { Some(found) => found, None => { put(&mut problem,b"unsupported equivalence call graph"); return NONE; }, };
+    let two = lcmp_digest::teacher(&mut h,candidate);
+    let second = match two { Some(found) => found, None => { put(&mut problem,b"unsupported equivalence call graph"); return NONE; }, };
+    let mut s = lcmp_finite::domain();
+    if !lcmp_finite::parse(&text,&mut s,false,&mut problem) { return NONE; }
+    let a = lcmp_cases::plan(&p,original,&s,&mut problem);
+    if a.count == 0 || !int_admit::admitted(&p,&mut problem) { return NONE; }
+    let mut x = int_state::exec(&p);
+    x.max_steps = 1000000;
+    x.max_records = 8;
+    if !constant(&mut x,&p) { put(&mut problem,b"constant checking failed or was inconclusive"); return NONE; }
+    let mut t = Totals { left: 0, right: 0, rows: 0, paths: 0, multiple: 0, queries: 0, errors: 0 };
+    if !every(&mut x,&p,&s,&a,r,original,candidate,&mut t,&mut problem) { return NONE; }
+    let n = proven(&mut d,&s,a.count,r.width,&t);
+    let domain = cert_json::any(&text,&mut d,&mut problem);
+    if domain == NONE { return NONE; }
+    cert_value::set(&mut d,n,b"domain",domain);
+    let left = cert_value::string(&mut d,&first);
+    cert_value::set(&mut d,n,b"teacher_digest",left);
+    let right = cert_value::string(&mut d,&second);
+    cert_value::set(&mut d,n,b"candidate_digest",right);
+    n
+}

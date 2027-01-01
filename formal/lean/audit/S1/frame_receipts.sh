@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare Rust's actual direct verifier inputs with the independent
+# Compare the actual direct verifier inputs of production with the independent
 # package replay. Every trace is untrusted input to the Lean program.
 set -euo pipefail
 set -f
@@ -9,7 +9,7 @@ here=$root/formal/lean/audit/NativeProof
 pkg=$root/formal/native/s1_package
 usage() {
     echo "usage: $0 --work NEW --release entry|structured PACKAGE CORE OFUDA"
-    echo "          [--checked FRAME_OBJECTS] [--observer LIBTEST] [--runner AUDIT_EXE]"
+    echo "          [--checked FRAME_OBJECTS] [--observer PROOF_OBSERVE] [--runner AUDIT_EXE]"
     echo "Use --checked with a trusted frame_raw.sh --scalar lean tree for faster replay."
 }
 fail() { echo "$*" >&2; exit 2; }
@@ -53,11 +53,16 @@ if [[ -z ${KERNEL_MODEL:-} ]]; then
 fi
 select_runner
 if [[ -z $observer ]]; then
-    observer=$(cd "$root" && cargo test --locked --offline -p kamotsu --lib --no-run \
-        --message-format=json-render-diagnostics | jq -ser '
-          [.[] | select(.target.name == "kamotsu" and .profile.test and .executable) | .executable]
-          | if length == 1 then .[0] else error("missing unique test observer") end')
+    observer=$work/proof-observe
+    MAKOTO_SEED=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed} \
+        sh "$root/toolchain/nativeproof/observe/build.sh" "$observer" >&2
 fi
+# The front end that emits the Core of the package, beside the release tool.
+if [[ -z ${MAKOTOC:-} ]]; then
+    MAKOTOC=$(dirname "$(command -v "${KAMOTSU:-kamotsu}")")/makotoc
+fi
+[[ -x $MAKOTOC ]] || fail "missing makotoc, set MAKOTOC"
+export MAKOTOC
 if [[ -z $checked ]]; then
     S1_PACKAGE="$S1_PACKAGE" KERNEL_MODEL="$KERNEL_MODEL" bash "$s1/frame_raw.sh" \
         --work "$work/frame" --scalar --runner "$runner"
@@ -72,9 +77,9 @@ collect() {
     cp "$s1/frame_receipt_events.lean.inc" "$dest/FrameReceiptEvents.lean"
     cp "$s1/frame_raw_release.lean.inc" "$dest/FrameRawRelease.lean"
     cp "$s1/frame_raw_header.lean.inc" "$dest/header"
-    cp "$root/crates/kamotsu/src/native_proof/kernel.rs" "$dest/kernel.rs"
+    cp "$root/toolchain/nativeproof/np_audited.mkt" "$dest/np_audited.mkt"
     "$runner" --core > "$dest/frame"
-    "$KERNEL_MODEL" pinned "$dest/frame" "$dest/kernel.rs" "$dest/header" "$dest"
+    "$KERNEL_MODEL" pinned "$dest/frame" "$dest/np_audited.mkt" "$dest/header" "$dest"
     cat "$dest/Matched.lean" "$s1/frame_raw_kernel.lean.inc" > "$dest/FrameRawPinned.lean"
     cp "$root/formal/lean/Makoto/Prelude.lean" "$dest/prelude"
     cp "$core" "$dest/core"
@@ -105,7 +110,6 @@ echo "Trusting $(wc -l < "$logs/parents") checked prerequisites with matching so
 sh "$pkg/replay.sh" "$tree" "$logs" 1
 cat "$logs/audit"
 
-export MAKOTO_AUDIT_PACKAGE=$package
 mkdir "$logs/observations"
 jq -er '
   if (.obligations | type == "array" and length > 0) then .obligations[]
@@ -120,20 +124,21 @@ while IFS= read -r id; do
     file=$input/evidence/${digest#sha256:}
     [[ -f $file ]] || fail "missing evidence for $id"
     output=$logs/observations/$count.json
-    MAKOTO_AUDIT_EVIDENCE="$file" MAKOTO_AUDIT_TRACE="$output" MAKOTO_AUDIT_GOAL="$id" \
-      "$observer" --exact --ignored native_proof::audit::export >> "$logs/observer.log" 2>&1 ||
-      { tail -n 24 "$logs/observer.log" >&2; fail "Rust replay refused $id"; }
+    PROOF_OBSERVE=$observer sh "$root/toolchain/nativeproof/observe/observe.sh" replay --output "$output" \
+      --package "$package" --goal "$id" --evidence "$file" --archive "$input/ofuda" \
+      </dev/null >> "$logs/observer.log" 2>&1 ||
+      { tail -n 24 "$logs/observer.log" >&2; fail "the replay refused $id"; }
     [[ -s $output ]] || fail "missing trace for $id"
     count=$((count + 1))
 done < "$logs/index"
 (( count > 0 )) || fail "no traces"
-echo "Rust replay exported $count direct receipts."
+echo "The replay exported $count direct receipts."
 LEAN_PATH="$tree" lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$input/read.lean" \
     "$route" "$input" "$logs/observations" "$count" "$input/frame" > "$logs/pairs"
 awk 'NR % 2' "$logs/pairs" > "$logs/requests"
 awk '!(NR % 2)' "$logs/pairs" > "$logs/expected"
 calls=$(wc -l < "$logs/requests")
-[[ $calls -gt 0 && $(wc -l < "$logs/expected") -eq $calls ]]
+[[ $calls -gt 0 && $(wc -l < "$logs/expected") -eq $calls ]] || exit 1
 "$runner" < "$logs/requests" > "$logs/observed"
 cmp "$logs/expected" "$logs/observed"
 
@@ -148,4 +153,4 @@ while IFS= read -r level; do
         cmp "$tree/$file" "$job/after/$file"
     done
 done < "$logs/all"
-echo "Matched $count Rust receipts and $calls ordered calls, including arguments, verdicts and statement counts."
+echo "Matched $count receipts and $calls ordered calls, including arguments, verdicts and statement counts."

@@ -1,0 +1,235 @@
+// A recursive predicate at the arguments that a premise has. Every
+// arithmetic condition that joins the context has branches of its own.
+use np_frame_parts::is_spec;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::settled;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CITE;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROP_C;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::not;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+// Write conditions with a constant arm as connectives. Each step is an
+// identity of truth values. The rest of a large term stays as it is.
+pub fn logical(a: u64, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return a; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == ITE || (k == CITE && kind(&t,arg(&t,a,0)) == PROP_C) {
+        let at = choice(k);
+        let mut xs = np_term::operands(&t,a);
+        for i in at..at+3 { let x = logical(xs[i],&mut room,&mut t); xs[i] = x; }
+        let c = xs[at];
+        let y = xs[at+1];
+        let n = xs[at+2];
+        if kind(&t,n) == FALSE { return infix(AND,c,y,&mut t); }
+        if kind(&t,n) == TRUE { return infix(IMP,c,y,&mut t); }
+        if kind(&t,y) == TRUE { return infix(OR,c,n,&mut t); }
+        if kind(&t,y) == FALSE { let without = not(c,&mut t); return infix(AND,without,n,&mut t); }
+        return mk(k,&xs,&mut t);
+    }
+    if k != INFIX && k != NOT && k != FORALL { return a; }
+    let mut xs = np_term::operands(&t,a);
+    let from = if k == INFIX { 1usize } else if k == NOT { 0usize } else { 2usize };
+    for i in from..xs.len() { let x = logical(xs[i],&mut room,&mut t); xs[i] = x; }
+    mk(k,&xs,&mut t)
+}
+
+// The parts outside of all binders in their order.
+fn visit(a: u64, room: &mut usize, out: &mut Vec<u64>, t: &Terms) uses alloc {
+    if room == 0 { return; }
+    room -= 1;
+    push(&mut out,a);
+    let k = kind(&t,a);
+    if k == APP || k == INFIX { for i in 1usize..count(&t,a) { visit(arg(&t,a,i),&mut room,&mut out,&t); } }
+    if k == ITE || k == CITE { let at = choice(k); for i in at..at+3 { visit(arg(&t,a,i),&mut room,&mut out,&t); } }
+    if k == NOT { visit(arg(&t,a,0),&mut room,&mut out,&t); }
+}
+
+fn is_guard(a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != INFIX { return false; }
+    let op = arg(&t,a,0);
+    op == LE || op == LT || op == GE || op == GT || op == EQ
+}
+fn is_plain(d: &Definitions, a: u64, t: &mut Terms) -> bool uses alloc {
+    if !is_spec(a,&t) { return false; }
+    let part1 = arg(&t,a,0); ob_unfold::recursive_refusal(&d,part1,&mut t) != 0
+}
+
+struct Found { guards: Vec<u64>, splits: Vec<u64> }
+
+// The comparisons of a small helper that classifies numbers. The program can
+// have the same comparison in another place.
+fn classes(from: u64, out: &mut Vec<u64>, t: &Terms) uses alloc {
+    let mut a = from;
+    while kind(&t,a) == ITE || (kind(&t,a) == CITE && kind(&t,arg(&t,a,0)) == INT_C) {
+        let at = choice(kind(&t,a));
+        let c = arg(&t,a,at);
+        if out.len() == 2 || kind(&t,arg(&t,a,at+1)) != INT || !is_guard(c,&t) || is_op(&t,c,EQ) { return; }
+        push(&mut out,c);
+        a = arg(&t,a,at+2);
+    }
+}
+
+// Add the equation of a call and of the functions in its body.
+fn extend(p: &mut Goal, d: &Definitions, outer: &Table, call: u64, q: &mut Found, t: &mut Terms) -> bool uses alloc {
+    let body = ob_copy::observed_body(&d.bodies,call,&outer,&mut t);
+    if body == 0 { return false; }
+    let mut room = 4096usize;
+    let value = logical(body,&mut room,&mut t);
+    let mut parts: Vec<u64> = vec_new();
+    let mut helpers: Vec<u64> = vec_new();
+    room = 2048;
+    visit(value,&mut room,&mut parts,&t);
+    for i in 0usize..parts.len() {
+        let a = parts[i];
+        if helpers.len() < 8 && !contains(&helpers,a) { if is_plain(&d,a,&mut t) { push(&mut helpers,a); } }
+        if q.guards.len() < 48 && is_guard(a,&t) && !contains(&q.guards,a) { push(&mut q.guards,a); }
+    }
+    for i in 0usize..helpers.len() {
+        let h = helpers[i];
+        let f = arg(&t,h,0);
+        if np_defs::arity(&d,f) == np_defs::NONE { return false; }
+        let sort = kind(&t,np_defs::result_carrier(&d,f));
+        if sort != PROP_C && sort != INT_C { continue; }
+        let own = ob_copy::observed_body(&d.bodies,h,&outer,&mut t);
+        if own == 0 { continue; }
+        room = 256;
+        let known = logical(own,&mut room,&mut t);
+        if sort == INT_C && q.splits.len() == 0 { classes(known,&mut q.splits,&t); }
+        push(&mut p.hyps,infix(if sort == PROP_C { IFF } else { EQ },h,known,&mut t));
+    }
+    push(&mut p.hyps,infix(IFF,call,value,&mut t));
+    true
+}
+
+pub fn classified(d: &Definitions, g: &Goal, splits: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if splits.len() == 0 || splits.len() > 2 { return false; }
+    let all = if splits.len() == 1 { 2u64 } else { 4u64 };
+    let mut rows = no_branches();
+    for mask in 0u64..all {
+        let mut one_case = copy_goal(&g);
+        for i in 0usize..splits.len() {
+            let bit = if i == 0 { mask & 1 } else { mask & 2 };
+            push(&mut one_case.hyps,if bit == 0 { not(splits[i],&mut t) } else { splits[i] });
+        }
+        if np_congruence::ordered(&one_case,&mut t) { let done = settled(&mut rows); }
+        else if !np_arithmetic_classes::matrices(&d,&one_case,false,&mut rows,&mut t) { return false; }
+        if branch_count(&rows) > 96 { return false; }
+    }
+    add_branches(&mut out,&rows);
+    true
+}
+
+// The calls of recursive predicates that the premises define, the last first.
+fn observed(d: &Definitions, g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut calls: Vec<u64> = vec_new();
+    let mut i = g.hyps.len();
+    while i > 0 {
+        i -= 1;
+        let h = g.hyps[i];
+        if !is_op(&t,h,IFF) { continue; }
+        for side in 0usize..2 {
+            let a = arg(&t,h,2-side);
+            if !is_spec(a,&t) || calls.len() >= 4 || contains(&calls,a) { continue; }
+            let f = arg(&t,a,0);
+            if ob_unfold::recursive_refusal(&d,f,&mut t) != 0 || np_defs::arity(&d,f) == np_defs::NONE { continue; }
+            if kind(&t,np_defs::result_carrier(&d,f)) == PROP_C { push(&mut calls,a); }
+        }
+    }
+    calls
+}
+
+// Add the guards that have branches of their own to the context.
+fn guarded(g: &Goal, guards: &[u64], part: &mut Goal, rows: &mut Branches, t: &mut Terms) uses alloc {
+    let mut trial = copy_goal(&g);
+    for i in 0usize..guards.len() {
+        if branch_count(&rows) > 32 { return; }
+        for side in 0usize..2 {
+            let a = if side == 0 { guards[i] } else { not(guards[i],&mut t) };
+            trial.claim = a;
+            if np_linear_slice::branches(&trial,&mut rows,&mut t) { push(&mut part.hyps,a); break; }
+        }
+    }
+}
+
+pub fn matrices(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if from.hyps.len() > 384 || binder_count(&from) > 4096 || !is_op(&t,from.claim,IFF) { return false; }
+    let calls = observed(&d,&from,&mut t);
+    if calls.len() == 0 { return false; }
+    let outer = outer_table(&from);
+    let mut g = copy_goal(&from);
+    let a = right(&t,g.claim);
+    let plain = is_plain(&d,a,&mut t);
+    if plain {
+        let body = ob_copy::observed_body(&d.bodies,a,&outer,&mut t);
+        if body != 0 {
+            let mut room = 4096usize;
+            let value = logical(body,&mut room,&mut t);
+            let first = left(&t,g.claim);
+            g.claim = infix(IFF,first,value,&mut t);
+        }
+    }
+    if !np_instantiate::bounded_endpoints(&mut g,&mut t) { return false; }
+    if np_congruence::ordered(&g,&mut t) { return settled(&mut out); }
+    for i in 0usize..calls.len() {
+        let mut part = copy_goal(&g);
+        let mut q = Found { guards: vec_new(), splits: vec_new() };
+        if !extend(&mut part,&d,&outer,calls[i],&mut q,&mut t) { continue; }
+        if !np_instantiate::bounded_endpoints(&mut part,&mut t) { return false; }
+        let mut rows = no_branches();
+        guarded(&g,&q.guards,&mut part,&mut rows,&mut t);
+        if np_congruence::ordered(&part,&mut t) {
+            let done = settled(&mut rows);
+            add_branches(&mut out,&rows);
+            return true;
+        }
+        let mut own = no_branches();
+        if np_arithmetic_classes::matrices(&d,&part,false,&mut own,&mut t) {
+            add_branches(&mut rows,&own);
+            if branch_count(&rows) <= 128 { add_branches(&mut out,&rows); return true; }
+            continue;
+        }
+        if !classified(&d,&part,&q.splits,&mut rows,&mut t) { continue; }
+        if branch_count(&rows) <= 128 { add_branches(&mut out,&rows); return true; }
+    }
+    false
+}

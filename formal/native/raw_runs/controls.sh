@@ -5,6 +5,7 @@ assets=$1 bin=$2 work=$3
 tree=$work/lean
 export LEAN_NUM_THREADS=1
 lean_run() { lean -j1 -s131072 -M6800 "$@"; }
+ulimit -s "$(ulimit -H -s)"
 compare() {
     label=$1
     cases=$2
@@ -16,8 +17,7 @@ compare() {
     "$bin" "$log" compared "$label" "$cases" >>"$tree/compared.log" ||
         { tail -c 1800 "$log" >&2; exit 1; }
 }
-while read -r label unused cases; do
-    test -n "$unused"
+while read -r label cases; do
     compare "$label" "$cases" </dev/null
 done <"$assets/full.runs"
 compare SwappedArms option_take

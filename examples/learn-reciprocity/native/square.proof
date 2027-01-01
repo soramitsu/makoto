@@ -1,0 +1,1914 @@
+; Signed quadratic root classification. Z and I stand for zero and one.
+; A and M are addition and multiplication, N is additive inverse.
+
+(def sqCast (Pi F Type (-> F F (-> F F F) Nat F))
+  (fn F Type Z F I F A (-> F F F) n Nat
+    (rec (fn k Nat F) Z (fn k Nat v F (A v I)) n)))
+
+(def sqPower (Pi F Type (-> F (-> F F F) F Nat F))
+  (fn F Type I F M (-> F F F) x F n Nat
+    (rec (fn k Nat F) I (fn k Nat v F (M v x)) n)))
+
+; All n P means forall 0 <= i < n, P i.
+(def sqAll (-> Nat (-> Nat Prop) Prop)
+  (fn n Nat P (-> Nat Prop)
+    (rec (fn k Nat Prop)
+         (Pi a Prop (-> a a))
+         (fn k Nat old Prop (And old (P k)))
+         n)))
+
+(thm sqTabulate
+  (Pi n Nat P (-> Nat Prop) (-> (Pi i Nat (P i)) (sqAll n P)))
+  (fn n Nat P (-> Nat Prop) h (Pi i Nat (P i))
+    (ind (fn k Nat (sqAll k P))
+         (fn a Prop v a v)
+         (fn k Nat old (sqAll k P) (pair (sqAll k P) (P k) old (h k)))
+         n)))
+
+(thm sqMap
+  (Pi n Nat P (-> Nat Prop) Q (-> Nat Prop)
+      (-> (sqAll n P) (sqAll n (fn i Nat (-> (P i) (Q i)))) (sqAll n Q)))
+  (fn n Nat P (-> Nat Prop) Q (-> Nat Prop)
+    (let f (fn i Nat (-> (P i) (Q i)))
+    (ind
+      (fn k Nat (-> (sqAll k P) (sqAll k f) (sqAll k Q)))
+      (fn x (sqAll 0 P) y (sqAll 0 f) (fn a Prop v a v))
+      (fn k Nat ih (-> (sqAll k P) (sqAll k f) (sqAll k Q))
+          x (sqAll (succ k) P) y (sqAll (succ k) f)
+        (pair (sqAll k Q) (Q k)
+          (ih (left (sqAll k P) (P k) x) (left (sqAll k f) (f k) y))
+          ((right (sqAll k f) (f k) y) (right (sqAll k P) (P k) x))))
+      n))))
+
+; A monic polynomial of degree 0 is constantly one.
+; At positive degree the Horner decomposition f = X*g + c is a witness.
+(def sqMonic
+  (Pi F Type (-> F (-> F F F) (-> F F F) Nat (-> F F) Prop))
+  (fn F Type I F A (-> F F F) M (-> F F F) n Nat
+    (let Fun (-> F F)
+    (rec (fn k Nat (-> Fun Prop))
+      (fn f Fun (Pi x F (Eq F (f x) I)))
+      (fn k Nat old (-> Fun Prop) f Fun
+        (Pi P Prop
+          (-> (Pi g Fun c F (-> (old g) (Pi x F (Eq F (f x) (A (M x (g x)) c))) P)) P)))
+      n))))
+
+(def sqDistinct (Pi F Type (-> (-> Nat F) Nat Prop))
+  (fn F Type cast (-> Nat F) n Nat
+    (sqAll n (fn k Nat (sqAll k (fn j Nat (Not (Eq F (cast j) (cast k)))))))))
+
+(def sqNatural (Pi F Type (-> (-> Nat F) F Prop))
+  (fn F Type cast (-> Nat F) x F (Exists Nat (fn n Nat (Eq F x (cast n))))))
+
+(def sqFixed (Pi F Type (-> F (-> F F F) Nat F Prop))
+  (fn F Type I F M (-> F F F) p Nat x F
+    (Eq F (sqPower F I M x p) x)))
+
+; A field element is in the prime subfield when it is a natural multiple of I.
+(def sqRoot
+  (Pi F Type (-> F F (-> F F F) (-> F F F) F Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) x F
+    (let cast (sqCast F Z I A)
+      (And (sqNatural F cast x) (Eq F (M x x) (cast 3))))))
+
+(def sqNone (Pi F Type (-> (-> F Prop) Prop))
+  (fn F Type R (-> F Prop) (Pi x F (Not (R x)))))
+(def sqOne (Pi F Type (-> (-> F Prop) Prop))
+  (fn F Type R (-> F Prop)
+    (Exists F (fn x F (And (R x) (Pi y F (-> (R y) (Eq F y x))))))))
+(def sqTwo (Pi F Type (-> (-> F Prop) Prop))
+  (fn F Type R (-> F Prop)
+    (Exists F (fn x F (Exists F (fn y F
+      (And (Not (Eq F x y)) (And (R x) (And (R y)
+        (Pi t F (-> (R t) (Or (Eq F t x) (Eq F t y)))))))))))))
+
+; Pointwise congruence and a commutative semigroup rearrangement.
+(thm sqZip
+  (Pi F Type op (-> F F F) a F b F c F d F
+    (-> (Eq F a c) (Eq F b d) (Eq F (op a b) (op c d))))
+  (fn F Type op (-> F F F) a F b F c F d F h (Eq F a c) k (Eq F b d)
+    (trans F (op a b) (op c b) (op c d)
+      (cong F F (fn x F (op x b)) a c h)
+      (cong F F (op c) b d k))))
+
+(thm sqSwap
+  (Pi F Type op (-> F F F)
+      comm (Pi x F y F (Eq F (op x y) (op y x)))
+      assoc (Pi x F y F z F (Eq F (op (op x y) z) (op x (op y z))))
+      a F b F c F (Eq F (op a (op b c)) (op b (op a c))))
+  (fn F Type op (-> F F F)
+      comm (Pi x F y F (Eq F (op x y) (op y x)))
+      assoc (Pi x F y F z F (Eq F (op (op x y) z) (op x (op y z))))
+      a F b F c F
+    (trans F (op a (op b c)) (op (op a b) c) (op b (op a c))
+      (symm F (op (op a b) c) (op a (op b c)) (assoc a b c))
+      (trans F (op (op a b) c) (op (op b a) c) (op b (op a c))
+        (cong F F (fn x F (op x c)) (op a b) (op b a) (comm a b))
+        (assoc b a c)))))
+
+; Subtracting f(a) from f(x) produces (x-a)q(x) for monic q of
+; one smaller degree. Keep the quotient witness and its leading coefficient.
+(def sqDivision
+  (Pi F Type (-> F (-> F F F) (-> F F F) (-> F F F) Nat Prop))
+  (fn F Type I F A (-> F F F) M (-> F F F) B (-> F F F) n Nat
+    (let mon (sqMonic F I A M)
+    (let Fun (-> F F)
+      (Pi f Fun hf (mon (succ n) f) a F Q Prop
+        (-> (Pi q Fun (-> (mon n q)
+          (Pi x F (Eq F (f x) (A (M (B x a) (q x)) (f a)))) Q)) Q))))))
+
+(thm sqDivide
+  (Pi F Type I F A (-> F F F) M (-> F F F) B (-> F F F)
+      (-> (Pi x F y F z F (Eq F (A (A x y) z) (A x (A y z))))
+          (Pi x F y F z F (Eq F (M x (M y z)) (M y (M x z))))
+          (Pi x F y F z F (Eq F (M x (A y z)) (A (M x y) (M x z))))
+          (Pi x F a F y F (Eq F (M x y) (A (M (B x a) y) (M a y))))
+          (Pi n Nat (sqDivision F I A M B n))))
+  (fn F Type I F A (-> F F F) M (-> F F F) B (-> F F F)
+      assoc (Pi x F y F z F (Eq F (A (A x y) z) (A x (A y z))))
+      swap (Pi x F y F z F (Eq F (M x (M y z)) (M y (M x z))))
+      dist (Pi x F y F z F (Eq F (M x (A y z)) (A (M x y) (M x z))))
+      split (Pi x F a F y F (Eq F (M x y) (A (M (B x a) y) (M a y))))
+      n Nat
+    (let E (Eq F)
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let Fun (-> F F)
+    (let mon (sqMonic F I A M)
+    (let division (sqDivision F I A M B)
+    (let base (fn x F a F y F c F
+      (via (A (M x y) c) (A (A (M (B x a) y) (M a y)) c)
+           (A (M (B x a) y) (A (M a y) c))
+        (ap (fn u F (A u c)) (M x y) (A (M (B x a) y) (M a y)) (split x a y))
+        (assoc (M (B x a) y) (M a y) c)))
+    (ind division
+      (fn f Fun hf (mon 1 f) a F Q Prop
+          finish (Pi q Fun (-> (mon 0 q) (Pi x F (E (f x) (A (M (B x a) (q x)) (f a)))) Q))
+        (hf Q
+          (fn g Fun c F hg (mon 0 g) eq (Pi x F (E (f x) (A (M x (g x)) c)))
+            (let form (fn x F
+              (via (f x) (A (M x (g x)) c) (A (M x I) c) (eq x)
+                (ap (fn t F (A (M x t) c)) (g x) I (hg x))))
+            (finish (fn u F I) (fn u F (refl F I))
+              (fn x F
+                (via (f x) (A (M x I) c) (A (M (B x a) I) (f a)) (form x)
+                  (via (A (M x I) c) (A (M (B x a) I) (A (M a I) c)) (A (M (B x a) I) (f a))
+                    (base x a I c)
+                    (ap (A (M (B x a) I)) (A (M a I) c) (f a)
+                      (rev (f a) (A (M a I) c) (form a)))))))))))
+      (fn k Nat ih (division k)
+          f Fun hf (mon (succ (succ k)) f) a F Q Prop
+          finish (Pi q Fun (-> (mon (succ k) q) (Pi x F (E (f x) (A (M (B x a) (q x)) (f a)))) Q))
+        (hf Q
+          (fn g Fun c F hg (mon (succ k) g) eq (Pi x F (E (f x) (A (M x (g x)) c)))
+            (ih g hg a Q
+              (fn h Fun hh (mon k h) eg (Pi x F (E (g x) (A (M (B x a) (h x)) (g a))))
+                (let q (fn x F (A (M x (h x)) (g a)))
+                (finish q
+                  (fn P Prop cont (Pi t Fun b F (-> (mon k t)
+                                  (Pi x F (E (q x) (A (M x (t x)) b))) P))
+                    (cont h (g a) hh (fn x F (refl F (q x)))))
+                  (fn x F
+                    (let d (B x a)
+                    (let u (M d (M x (h x)))
+                    (let v (M d (g a))
+                    (let w (M x (g a))
+                    (let ew
+                      (via (A w c) (A v (A (M a (g a)) c)) (A v (f a)) (base x a (g a) c)
+                        (ap (A v) (A (M a (g a)) c) (f a)
+                          (rev (f a) (A (M a (g a)) c) (eq a))))
+                    (let first
+                      (via (M x (g x)) (M x (A (M d (h x)) (g a))) (A u w)
+                        (ap (M x) (g x) (A (M d (h x)) (g a)) (eg x))
+                        (via (M x (A (M d (h x)) (g a))) (A (M x (M d (h x))) w) (A u w)
+                          (dist x (M d (h x)) (g a))
+                          (ap (fn t F (A t w)) (M x (M d (h x))) u (swap x d (h x)))))
+                    (let second
+                      (via (A (A u w) c) (A u (A w c)) (A u (A v (f a)))
+                        (assoc u w c) (ap (A u) (A w c) (A v (f a)) ew))
+                    (let last
+                      (via (A (M d (q x)) (f a)) (A (A u v) (f a)) (A u (A v (f a)))
+                        (ap (fn t F (A t (f a))) (M d (q x)) (A u v)
+                          (dist d (M x (h x)) (g a))) (assoc u v (f a)))
+                    (via (f x) (A (M x (g x)) c) (A (M d (q x)) (f a)) (eq x)
+                      (via (A (M x (g x)) c) (A (A u w) c) (A (M d (q x)) (f a))
+                        (ap (fn t F (A t c)) (M x (g x)) (A u w) first)
+                        (via (A (A u w) c) (A u (A v (f a))) (A (M d (q x)) (f a))
+                          second (rev (A (M d (q x)) (f a)) (A u (A v (f a))) last))))))))))))))))))))
+      n)))))))))))
+
+; If c(0), ..., c(n-1) are distinct roots of monic f of degree n then any
+; root is a c(i). Remove c(n-1) and apply the hypothesis to the quotient.
+(def sqCovered
+  (Pi F Type (-> (-> Nat F) Nat F Prop))
+  (fn F Type c (-> Nat F) n Nat x F
+    (Pi P Prop (-> (sqAll n (fn i Nat (-> (Eq F (c i) x) P))) P))))
+
+(def sqExhaust
+  (Pi F Type (-> F F (-> F F F) (-> F F F) (-> Nat F) Nat Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) c (-> Nat F) n Nat
+    (Pi f (-> F F)
+      (-> (sqDistinct F c n)
+          (sqMonic F I A M n f)
+          (sqAll n (fn j Nat (Eq F (f (c j)) Z)))
+          (Pi x F (-> (Eq F (f x) Z) (sqCovered F c n x)))))))
+
+(thm sqRootBound
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) B (-> F F F) c (-> Nat F)
+      (-> (Not (Eq F I Z))
+          (Pi a F (Eq F (A a Z) a))
+          (Pi x F y F z F (-> (Eq F (M (B x y) z) Z) (Or (Eq F x y) (Eq F z Z))))
+          (Pi n Nat (sqDivision F I A M B n))
+          (Pi n Nat (sqExhaust F Z I A M c n))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) B (-> F F F) c (-> Nat F)
+      nonzero (Not (Eq F I Z))
+      az (Pi a F (Eq F (A a Z) a))
+      zeroFactor (Pi x F y F z F (-> (Eq F (M (B x y) z) Z) (Or (Eq F x y) (Eq F z Z))))
+      divide (Pi n Nat (sqDivision F I A M B n))
+      n Nat
+    (let E (Eq F)
+    (let via (trans F)
+    (let rev (symm F)
+    (let Fun (-> F F)
+    (let mon (sqMonic F I A M)
+    (let exhaust (sqExhaust F Z I A M c)
+    (let distinct (sqDistinct F c)
+    (let covered (sqCovered F c)
+    (let first (fn k Nat (sqAll k (fn j Nat (Not (E (c j) (c k))))))
+    (let hits (fn f Fun j Nat (E (f (c j)) Z))
+    (ind exhaust
+      (fn f Fun d (distinct 0) h (mon 0 f) ys (sqAll 0 (hits f)) x F hx (E (f x) Z)
+        (absurd (covered 0 x) (nonzero (via I (f x) Z (rev (f x) I (h x)) hx))))
+      (fn k Nat ih (exhaust k)
+          f Fun d (distinct (succ k)) h (mon (succ k) f) ys (sqAll (succ k) (hits f))
+          x F hx (E (f x) Z)
+        (let a (c k)
+        (let fa (right (sqAll k (hits f)) (hits f k) ys)
+        (divide k f h a (covered (succ k) x)
+          (fn q Fun hq (mon k q) eq (Pi y F (E (f y) (A (M (B y a) (q y)) (f a))))
+            (let either (fn y F hy (E (f y) Z)
+              (let t (M (B y a) (q y))
+              (zeroFactor y a (q y)
+                (via t (A t Z) Z (rev (A t Z) t (az t))
+                  (via (A t Z) (A t (f a)) Z
+                    (cong F F (A t) Z (f a) (rev (f a) Z fa))
+                    (via (A t (f a)) (f y) Z (rev (f y) (A t (f a)) (eq y)) hy))))))
+            (let neq (fn j Nat (Not (E (c j) a)))
+            (let implies (fn j Nat (-> (hits f j) (hits q j)))
+            (let restrict
+              (sqMap k neq implies (right (sqAll k first) (first k) d)
+                (sqTabulate k (fn j Nat (-> (neq j) (implies j)))
+                  (fn j Nat ne (neq j) hit (hits f j)
+                    ((either (c j) hit) (hits q j)
+                      (fn same (E (c j) a) (absurd (hits q j) (ne same)))
+                      (fn done (hits q j) done)))))
+            (let rest
+              (sqMap k (hits f) (hits q) (left (sqAll k (hits f)) (hits f k) ys) restrict)
+            (fn P Prop
+              (let casesX (fn j Nat (-> (E (c j) x) P))
+              (fn steps (sqAll (succ k) casesX)
+                ((either x hx) P
+                  (fn same (E x a)
+                    ((right (sqAll k casesX) (casesX k) steps) (rev x a same)))
+                  (fn zeroQ (E (q x) Z)
+                    (ih q (left (sqAll k first) (first k) d) hq rest x zeroQ P
+                      (left (sqAll k casesX) (casesX k) steps)))))))))))))))))
+      n)))))))))))))
+
+(def sqFrobSucc
+  (Pi F Type (-> F (-> F F F) (-> F F F) Nat Prop))
+  (fn F Type I F A (-> F F F) M (-> F F F) p Nat
+    (let T (fn x F (sqPower F I M x p))
+      (Pi x F (Eq F (T (A x I)) (A (T x) (T I)))))))
+
+(def sqPrimeField
+  (Pi F Type (-> F F (-> F F F) (-> F F F) Nat Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) p Nat
+    (let C (sqNatural F (sqCast F Z I A))
+    (let T (sqFixed F I M p)
+      (Pi x F (And (-> (C x) (T x)) (-> (T x) (C x))))))))
+
+(thm sqPowerMonic
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F)
+    (-> (Pi x F (Eq F (A x Z) x))
+        (Pi x F y F (Eq F (M x y) (M y x)))
+        (Pi n Nat (sqMonic F I A M n (fn x F (sqPower F I M x n))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F)
+      az (Pi x F (Eq F (A x Z) x)) mc (Pi x F y F (Eq F (M x y) (M y x)))
+    (let X (fn k Nat x F (sqPower F I M x k))
+    (let mon (sqMonic F I A M)
+    (ind (fn k Nat (mon k (X k))) (fn x F (refl F I))
+      (fn k Nat ih (mon k (X k)) P Prop
+          cont (Pi u (-> F F) d F (-> (mon k u)
+            (Pi x F (Eq F (X (succ k) x) (A (M x (u x)) d))) P))
+        (cont (X k) Z ih
+          (fn x F
+            (let y (X k x)
+              (trans F (M y x) (M x y) (A (M x y) Z) (mc y x)
+                (symm F (A (M x y) Z) (M x y) (az (M x y)))))))))))))
+
+; Natural multiples are fixed by repeated additivity. For the converse
+; use the n+2 distinct roots 0,...,n+1 of X^(n+2)-X. Construct its Horner
+; witnesses explicitly. Here B is subtraction and J stands for -1.
+(thm sqFixedPoints
+  (Pi F Type Z F I F J F A (-> F F F) M (-> F F F) B (-> F F F) n Nat
+    (let p (succ (succ n))
+    (let cast (sqCast F Z I A)
+    (let E (Eq F)
+      (-> (Pi x F (E (A x Z) x))
+          (Pi x F (E (M x Z) Z))
+          (Pi x F (E (M x I) x))
+          (Pi x F y F (E (M x y) (M y x)))
+          (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+          (Pi x F y F (E (B x y) (A x (M y J))))
+          (Pi x F (E (B x x) Z))
+          (sqFrobSucc F I A M p)
+          (sqDistinct F cast p)
+          (sqExhaust F Z I A M cast p)
+          (sqPrimeField F Z I A M p))))))
+  (fn F Type Z F I F J F A (-> F F F) M (-> F F F) B (-> F F F) n Nat
+    (let p (succ (succ n))
+    (let cast (sqCast F Z I A)
+    (let E (Eq F)
+    (fn az (Pi x F (E (A x Z) x))
+        mz (Pi x F (E (M x Z) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        dist (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        minus (Pi x F y F (E (B x y) (A x (M y J))))
+        zero (Pi x F (E (B x x) Z))
+        frob (sqFrobSucc F I A M p)
+        distinct (sqDistinct F cast p)
+        exhaust (sqExhaust F Z I A M cast p)
+    (let natural (sqNatural F cast)
+    (let fixed (sqFixed F I M p)
+    (let power (sqPower F I M)
+    (let T (fn x F (power x p))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let atI
+      (ind (fn k Nat (E (power I k) I)) (refl F I)
+        (fn k Nat h (E (power I k) I)
+          (via (M (power I k) I) (power I k) I (mi (power I k)) h)) p)
+    (let fixes
+      (fn i Nat
+        (ind (fn k Nat (fixed (cast k)))
+             (mz (power Z (succ n)))
+             (fn k Nat h (fixed (cast k))
+               (via (T (cast (succ k))) (A (T (cast k)) (T I)) (cast (succ k))
+                 (frob (cast k))
+                 (sqZip F A (T (cast k)) (T I) (cast k) I h atI))) i))
+    (let Fun (-> F F)
+    (let mon (sqMonic F I A M)
+    (let X (fn k Nat x F (power x k))
+    (let monX (sqPowerMonic F Z I A M az mc n)
+    (let lower (fn x F (A (M x (power x n)) J))
+    (let polynomial (fn x F (B (T x) x))
+    (let leading
+      (fn P Prop cont (Pi g Fun b F (-> (mon n g) (Pi x F (E (lower x) (A (M x (g x)) b))) P))
+        (cont (X n) J monX (fn x F (refl F (lower x)))))
+    (let horner
+      (fn x F
+        (let u (power x (succ n))
+        (let v (M x (power x n))
+        (let expand
+          (via (T x) (M x u) (M x v) (mc u x) (ap (M x) u v (mc (power x n) x)))
+        (via (polynomial x) (A (T x) (M x J)) (A (M x (lower x)) Z)
+          (minus (T x) x)
+          (via (A (T x) (M x J)) (A (M x v) (M x J)) (A (M x (lower x)) Z)
+            (ap (fn r F (A r (M x J))) (T x) (M x v) expand)
+            (via (A (M x v) (M x J)) (M x (lower x)) (A (M x (lower x)) Z)
+              (rev (M x (lower x)) (A (M x v) (M x J)) (dist x v J))
+              (rev (A (M x (lower x)) Z) (M x (lower x)) (az (M x (lower x)))))))))))
+    (let monic
+      (fn P Prop cont (Pi g Fun b F (-> (mon (succ n) g)
+                        (Pi x F (E (polynomial x) (A (M x (g x)) b))) P))
+        (cont lower Z leading horner))
+    (let vanishes (fn x F h (fixed x)
+      (via (polynomial x) (B x x) Z (ap (fn y F (B y x)) (T x) x h) (zero x)))
+    (let roots
+      (sqTabulate p (fn i Nat (E (polynomial (cast i)) Z))
+        (fn i Nat (vanishes (cast i) (fixes i))))
+    (fn x F
+      (pair (-> (natural x) (fixed x)) (-> (fixed x) (natural x))
+        (fn represented (natural x)
+          (represented (fixed x)
+            (fn i Nat ei (E x (cast i))
+              (subst F (cast i) x fixed (rev x (cast i) ei) (fixes i)))))
+        (fn h (fixed x)
+          (exhaust polynomial distinct monic roots x (vanishes x h) (natural x)
+            (sqTabulate p (fn i Nat (-> (E (cast i) x) (natural x)))
+              (fn i Nat eq (E (cast i) x)
+                (witness Nat (fn j Nat (E x (cast j))) i (rev (cast i) x eq))))))))))))))))))))))))))))))))))
+
+; Nontrivial commutative integral domain with characteristic p.
+; Multiplication, addition and inverse are M, A and N respectively.
+(def sqRing
+  (Pi F Type (-> F F (-> F F F) (-> F F F) (-> F F) Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F)
+    (let E (Eq F)
+    (Pi P Prop
+      (-> (Pi az (Pi x F (E (A x Z) x))
+              ac (Pi x F y F (E (A x y) (A y x)))
+              aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+              an (Pi x F (E (A x (N x)) Z))
+              mi (Pi x F (E (M x I) x))
+              mc (Pi x F y F (E (M x y) (M y x)))
+              ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+              md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+              nz (Not (E I Z))
+              nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+              P) P)))))
+
+(def sqChar
+  (Pi F Type (-> F F (-> F F F) Nat Prop))
+  (fn F Type Z F I F A (-> F F F) p Nat
+    (let c (sqCast F Z I A)
+      (And (Eq F (c p) Z) (sqDistinct F c p)))))
+
+(thm sqUncons
+  (Pi n Nat P (-> Nat Prop)
+    (-> (sqAll (succ n) P) (And (P 0) (sqAll n (fn i Nat (P (succ i)))))))
+  (fn n Nat P (-> Nat Prop)
+    (let Q (fn i Nat (P (succ i)))
+    (let what (fn k Nat (-> (sqAll (succ k) P) (And (P 0) (sqAll k Q))))
+    (ind what
+      (fn h (sqAll 1 P)
+        (pair (P 0) (sqAll 0 Q) (right (sqAll 0 P) (P 0) h) (fn R Prop hR R hR)))
+      (fn k Nat ih (what k) h (sqAll (succ (succ k)) P)
+        (let prev (ih (left (sqAll (succ k) P) (Q k) h))
+          (pair (P 0) (sqAll (succ k) Q)
+            (left (P 0) (sqAll k Q) prev)
+            (pair (sqAll k Q) (Q k) (right (P 0) (sqAll k Q) prev)
+                (right (sqAll (succ k) P) (Q k) h)))))
+      n)))))
+
+; The action of a row of Pascal's triangle on an arbitrary sequence.
+(def sqShift (Pi F Type (-> (-> Nat F) Nat F))
+  (fn F Type f (-> Nat F) i Nat (f (succ i))))
+(def sqPascal (Pi F Type (-> (-> F F F) Nat (-> Nat F) F))
+  (fn F Type A (-> F F F)
+    (let S (-> Nat F)
+      (rec (fn n Nat (-> S F))
+        (fn f S (f 0))
+        (fn n Nat old (-> S F) f S (A (old f) (old (sqShift F f))))))))
+
+(def sqLinear
+  (Pi F Type (-> (-> F F F) (-> F F F) Nat Prop))
+  (fn F Type A (-> F F F) M (-> F F F) n Nat
+    (let P (sqPascal F A n)
+    (let S (-> Nat F)
+      (And (Pi f S g S (Eq F (P (fn i Nat (A (f i) (g i)))) (A (P f) (P g))))
+           (Pi x F f S (Eq F (P (fn i Nat (M x (f i)))) (M x (P f)))))))))
+
+(thm sqShuffle
+  (Pi F Type A (-> F F F)
+    (-> (Pi x F y F (Eq F (A x y) (A y x)))
+        (Pi x F y F z F (Eq F (A (A x y) z) (A x (A y z))))
+        (Pi a F b F c F d F (Eq F (A (A a b) (A c d)) (A (A a c) (A b d))))))
+  (fn F Type A (-> F F F)
+      ac (Pi x F y F (Eq F (A x y) (A y x)))
+      aa (Pi x F y F z F (Eq F (A (A x y) z) (A x (A y z))))
+      a F b F c F d F
+    (trans F (A (A a b) (A c d)) (A a (A b (A c d))) (A (A a c) (A b d))
+      (aa a b (A c d))
+      (trans F (A a (A b (A c d))) (A a (A c (A b d))) (A (A a c) (A b d))
+        (cong F F (A a) (A b (A c d)) (A c (A b d)) (sqSwap F A ac aa b c d))
+        (symm F (A (A a c) (A b d)) (A a (A c (A b d))) (aa a c (A b d)))))))
+
+(thm sqPascalLinear
+  (Pi F Type A (-> F F F) M (-> F F F)
+    (-> (Pi x F y F (Eq F (A x y) (A y x)))
+        (Pi x F y F z F (Eq F (A (A x y) z) (A x (A y z))))
+        (Pi x F y F z F (Eq F (M x (A y z)) (A (M x y) (M x z))))
+        (Pi n Nat (sqLinear F A M n))))
+  (fn F Type A (-> F F F) M (-> F F F)
+      ac (Pi x F y F (Eq F (A x y) (A y x)))
+      aa (Pi x F y F z F (Eq F (A (A x y) z) (A x (A y z))))
+      md (Pi x F y F z F (Eq F (M x (A y z)) (A (M x y) (M x z))))
+      n Nat
+    (let E (Eq F)
+    (let S (-> Nat F)
+    (let shift (sqShift F)
+    (let plus (fn f S g S i Nat (A (f i) (g i)))
+    (let scale (fn x F f S i Nat (M x (f i)))
+    (let P (sqPascal F A)
+    (let lin (sqLinear F A M)
+    (let additive (fn k Nat (Pi f S g S (E (P k (plus f g)) (A (P k f) (P k g)))))
+    (let scalar (fn k Nat (Pi x F f S (E (P k (scale x f)) (M x (P k f)))))
+    (ind lin
+      (pair (additive 0) (scalar 0)
+        (fn f S g S (refl F (A (f 0) (g 0))))
+        (fn x F f S (refl F (M x (f 0)))))
+      (fn k Nat ih (lin k)
+        (let L (left (additive k) (scalar k) ih)
+        (let R (right (additive k) (scalar k) ih)
+        (let U (P k)
+        (let V (P (succ k))
+        (pair (additive (succ k)) (scalar (succ k))
+          (fn f S g S
+            (let a (U f)
+            (let b (U g)
+            (let c (U (shift f))
+            (let d (U (shift g))
+              (trans F (V (plus f g)) (A (A a b) (A c d)) (A (V f) (V g))
+                (sqZip F A (U (plus f g)) (U (plus (shift f) (shift g))) (A a b) (A c d)
+                    (L f g) (L (shift f) (shift g)))
+                (sqShuffle F A ac aa a b c d)))))))
+          (fn x F f S
+            (let a (U f)
+            (let b (U (shift f))
+              (trans F (V (scale x f)) (A (M x a) (M x b)) (M x (V f))
+                (sqZip F A (U (scale x f)) (U (scale x (shift f))) (M x a) (M x b)
+                  (R x f) (R x (shift f)))
+                (symm F (M x (V f)) (A (M x a) (M x b)) (md x a b))))))))))))
+      n
+))))))))))))
+
+(thm sqPascalExt
+  (Pi F Type A (-> F F F) k Nat f (-> Nat F) g (-> Nat F)
+    (-> (Pi i Nat (Eq F (f i) (g i))) (Eq F (sqPascal F A k f) (sqPascal F A k g))))
+  (fn F Type A (-> F F F)
+    (let S (-> Nat F)
+    (let shift (sqShift F)
+    (let P (sqPascal F A)
+    (let claim (fn k Nat (Pi f S g S (-> (Pi i Nat (Eq F (f i) (g i))) (Eq F (P k f) (P k g)))))
+    (ind claim
+      (fn f S g S h (Pi i Nat (Eq F (f i) (g i))) (h 0))
+      (fn k Nat ih (claim k) f S g S h (Pi i Nat (Eq F (f i) (g i)))
+        (sqZip F A (P k f) (P k (shift f)) (P k g) (P k (shift g))
+          (ih f g h) (ih (shift f) (shift g) (fn i Nat (h (succ i)))))))))))))
+
+; Weighted row identity. Writing P_n(f) for the sum with coefficients
+; from row n of Pascal's triangle and Wf(i)=i f(i),
+; P_(n+1)(Wf)=(n+1)P_n(shift f). No division or factorials.
+(thm sqWeight
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F)
+    (let E (Eq F)
+    (let c (sqCast F Z I A)
+    (let P (sqPascal F A)
+      (-> (Pi x F (E (A Z x) x))
+          (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+          (Pi x F (E (M Z x) Z))
+          (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+          (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+          (Pi n Nat (sqLinear F A M n))
+          (Pi n Nat f (-> Nat F)
+            (E (P (succ n) (fn i Nat (M (c i) (f i))))
+               (M (c (succ n)) (P n (sqShift F f))))))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F)
+    (let E (Eq F)
+    (let c (sqCast F Z I A)
+    (let P (sqPascal F A)
+    (fn za (Pi x F (E (A Z x) x))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        zm (Pi x F (E (M Z x) Z))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        linear (Pi n Nat (sqLinear F A M n))
+    (let S (-> Nat F)
+    (let shift (sqShift F)
+    (let plus (fn f S g S i Nat (A (f i) (g i)))
+    (let scale (fn x F f S i Nat (M x (f i)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let W (fn f S i Nat (M (c i) (f i)))
+    (let claim (fn n Nat (Pi f S (E (P (succ n) (W f)) (M (c (succ n)) (P n (shift f))))))
+    (ind claim
+      (fn f S
+        (let u (M (c 1) (f 1))
+          (via (P 1 (W f)) (A Z u) u
+            (cong F F (fn t F (A t u)) (M Z (f 0)) Z (zm (f 0))) (za u))))
+      (fn n Nat ih (claim n) f S
+        (let k (succ n)
+        (let r (c k)
+        (let g (shift f)
+        (let L
+          (left (Pi h S t S (E (P k (plus h t)) (A (P k h) (P k t))))
+                (Pi a F h S (E (P k (scale a h)) (M a (P k h)))) (linear k))
+        (let d (P n g)
+        (let e (P n (shift g))
+        (let w (P k g)
+        (let shifted
+          (via (P k (shift (W f))) (P k (plus (W g) g)) (A (M r e) w)
+            (sqPascalExt F A k (shift (W f)) (plus (W g) g) (fn i Nat (ms i (g i))))
+            (via (P k (plus (W g) g)) (A (P k (W g)) w) (A (M r e) w)
+              (L (W g) g)
+              (cong F F (fn t F (A t w)) (P k (W g)) (M r e) (ih g))))
+        (let u (M r d)
+        (let v (M r e)
+        (via (P (succ k) (W f)) (A u (A v w)) (M (c (succ k)) w)
+          (sqZip F A (P k (W f)) (P k (shift (W f))) u (A v w) (ih f) shifted)
+          (via (A u (A v w)) (A (A u v) w) (M (c (succ k)) w)
+            (rev (A (A u v) w) (A u (A v w)) (aa u v w))
+            (via (A (A u v) w) (A (M r w) w) (M (c (succ k)) w)
+              (cong F F (fn t F (A t w)) (A u v) (M r w)
+                (rev (M r w) (A u v) (md r d e)))
+              (rev (M (c (succ k)) w) (A (M r w) w) (ms k w))))))
+)))))))))))))))))))))))))
+
+(thm sqBoundary
+  (Pi F Type Z F A (-> F F F)
+    (-> (Pi x F (Eq F (A Z x) x))
+        (Pi x F (Eq F (A x Z) x))
+        (Pi n Nat f (-> Nat F)
+          (-> (sqAll n (fn j Nat (Eq F (f (succ j)) Z)))
+              (Eq F (sqPascal F A (succ n) f) (A (f 0) (f (succ n))))))))
+  (fn F Type Z F A (-> F F F)
+      za (Pi x F (Eq F (A Z x) x)) az (Pi x F (Eq F (A x Z) x))
+    (let S (-> Nat F)
+    (let E (Eq F)
+    (let P (sqPascal F A)
+    (let zero (fn f S j Nat (E (f (succ j)) Z))
+    (let claim (fn n Nat
+      (Pi f S (-> (sqAll n (zero f))
+                  (E (P (succ n) f) (A (f 0) (f (succ n)))))))
+    (ind claim
+      (fn f S h (sqAll 0 (zero f)) (refl F (A (f 0) (f 1))))
+      (fn k Nat ih (claim k) f S h (sqAll (succ k) (zero f))
+        (let n (succ k)
+        (let g (sqShift F f)
+        (let shifted (sqUncons k (zero f) h)
+        (let start (left (zero f 0) (sqAll k (zero g)) shifted)
+        (let end (right (sqAll k (zero f)) (zero f k) h)
+        (let via (trans F)
+        (let ap (cong F F)
+        (sqZip F A (P n f) (P n g) (f 0) (g n)
+          (via (P n f) (A (f 0) (f n)) (f 0)
+            (ih f (left (sqAll k (zero f)) (zero f k) h))
+            (via (A (f 0) (f n)) (A (f 0) Z) (f 0)
+              (ap (A (f 0)) (f n) Z end) (az (f 0))))
+          (via (P n g) (A (g 0) (g n)) (g n)
+            (ih g (right (zero f 0) (sqAll k (zero g)) shifted))
+            (via (A (g 0) (g n)) (A Z (g n)) (g n)
+              (ap (fn u F (A u (g n))) (g 0) Z start) (za (g n))))
+)))))))))))))))))
+
+(def sqEndpoint
+  (Pi F Type (-> (-> F F F) Nat Prop))
+  (fn F Type A (-> F F F) p Nat
+    (Pi f (-> Nat F) (Eq F (sqPascal F A p f) (A (f 0) (f p))))))
+
+; From P_p(Wf)=0 remove one interior slot at a time. If the endpoint
+; identity is known whenever slots 1 through j vanish, apply it to
+; g(i)=j*f(i)-i*f(i). Then cancel the nonzero scalar j.
+(thm sqEndpoints
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) B (-> F F F) n Nat
+    (let p (succ n)
+    (let c (sqCast F Z I A)
+    (let E (Eq F)
+      (-> (Pi x F (E (A Z x) x))
+          (Pi x F (E (A x Z) x))
+          (Pi x F (E (M x Z) Z))
+          (Pi x F (E (M Z x) Z))
+          (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+          (Pi x F y F (E (A (B x y) y) x))
+          (Pi x F (E (B x x) Z))
+          (Pi x F (E (B x Z) x))
+          (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+          (sqLinear F A M p)
+          (E (c p) Z)
+          (sqAll n (fn k Nat (Not (E (c (succ k)) Z))))
+          (Pi f (-> Nat F) (E (sqPascal F A p (fn i Nat (M (c i) (f i)))) Z))
+          (sqEndpoint F A p))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) B (-> F F F) n Nat
+    (let p (succ n)
+    (let c (sqCast F Z I A)
+    (let E (Eq F)
+    (fn za (Pi x F (E (A Z x) x))
+        az (Pi x F (E (A x Z) x))
+        mz (Pi x F (E (M x Z) Z))
+        zm (Pi x F (E (M Z x) Z))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        same (Pi x F (E (B x x) Z))
+        minusZero (Pi x F (E (B x Z) x))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+        linear (sqLinear F A M p)
+        cp (E (c p) Z)
+        nz (sqAll n (fn k Nat (Not (E (c (succ k)) Z))))
+        annihilate (Pi f (-> Nat F) (E (sqPascal F A p (fn i Nat (M (c i) (f i)))) Z))
+    (let S (-> Nat F)
+    (let P (sqPascal F A p)
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let plus (fn f S g S i Nat (A (f i) (g i)))
+    (let scale (fn x F f S i Nat (M x (f i)))
+    (let W (fn f S i Nat (M (c i) (f i)))
+    (let additivity (Pi f S g S (E (P (plus f g)) (A (P f) (P g))))
+    (let scaling (Pi x F f S (E (P (scale x f)) (M x (P f))))
+    (let L (left additivity scaling linear)
+    (let R (right additivity scaling linear)
+    (let regular (fn k Nat (Not (E (c (succ k)) Z)))
+    (let zero (fn f S j Nat (E (f (succ j)) Z))
+    (let good (fn k Nat (Pi f S (-> (sqAll k (zero f)) (E (P f) (A (f 0) (f p))))))
+    (let advance
+      (fn k Nat nonzero (regular k) prev (good (succ k)) f S h (sqAll k (zero f))
+        (let r (c (succ k))
+        (let u (scale r f)
+        (let w (W f)
+        (let g (fn i Nat (B (u i) (w i)))
+        (let preserves
+          (fn j Nat hj (zero f j)
+            (let i (succ j)
+            (let both (fn x F
+              (via (M x (f i)) (M x Z) Z (ap (M x) (f i) Z hj) (mz x)))
+            (via (g i) (B Z Z) Z
+              (sqZip F B (u i) (w i) Z Z (both r) (both (c i))) (same Z)))))
+        (let interior
+          (pair (sqAll k (zero g)) (zero g k)
+            (sqMap k (zero f) (zero g) h
+              (sqTabulate k (fn j Nat (-> (zero f j) (zero g j))) preserves))
+            (same (u (succ k))))
+        (let rhs (A (f 0) (f p))
+        (let at (fn i Nat eq (E (c i) Z)
+          (let wi (via (w i) (M Z (f i)) Z
+                      (ap (fn v F (M v (f i))) (c i) Z eq) (zm (f i)))
+            (via (g i) (B (u i) Z) (u i) (ap (B (u i)) (w i) Z wi) (minusZero (u i)))))
+        (let rhsEq
+          (via (P g) (A (g 0) (g p)) (M r rhs) (prev g interior)
+            (via (A (g 0) (g p)) (A (u 0) (u p)) (M r rhs)
+              (sqZip F A (g 0) (g p) (u 0) (u p) (at 0 (refl F Z)) (at p cp))
+              (rev (M r rhs) (A (u 0) (u p)) (md r (f 0) (f p)))))
+        (let lhsEq
+          (via (P u) (P (plus g w)) (P g)
+            (rev (P (plus g w)) (P u)
+              (sqPascalExt F A p (plus g w) u (fn i Nat (restore (u i) (w i)))))
+            (via (P (plus g w)) (A (P g) (P w)) (P g) (L g w)
+              (via (A (P g) (P w)) (A (P g) Z) (P g)
+                (ap (A (P g)) (P w) Z (annihilate f)) (az (P g)))))
+        (cancel r (P f) rhs nonzero
+          (via (M r (P f)) (P u) (M r rhs)
+            (rev (P u) (M r (P f)) (R r f))
+            (via (P u) (P g) (M r rhs) lhsEq rhsEq))))))))))))))
+    (let claim (fn k Nat (-> (sqAll k regular) (good k) (sqEndpoint F A p)))
+    (ind claim
+      (fn none (sqAll 0 regular) base (good 0) f S (base f (fn T Prop h T h)))
+      (fn k Nat ih (claim k) neq (sqAll (succ k) regular) prev (good (succ k))
+        (ih (left (sqAll k regular) (regular k) neq)
+          (advance k (right (sqAll k regular) (regular k) neq) prev)))
+      n nz (sqBoundary F Z A za az n)
+))))))))))))))))))))))))
+
+; Derived identities for a commutative integral domain.
+(thm sqRules
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F)
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+      (Pi domain (sqRing F Z I A M N) P Prop
+        (-> (Pi az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+        P) P))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F)
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (fn domain (sqRing F Z I A M N) P Prop
+      done (Pi az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+        P)
+    (domain P (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (let za (fn x F (via (A Z x) (A x Z) x (ac Z x) (az x)))
+    (let im (fn x F (via (M I x) (M x I) x (mc I x) (mi x)))
+    (let am (fn x F y F z F
+      (via (M (A x y) z) (M z (A x y)) (A (M x z) (M y z)) (mc (A x y) z)
+        (via (M z (A x y)) (A (M z x) (M z y)) (A (M x z) (M y z))
+          (md z x y) (zip A (M z x) (M z y) (M x z) (M y z) (mc z x) (mc z y)))))
+    (let restore (fn x F y F
+      (via (A (B x y) y) (A x (A (N y) y)) x (aa x (N y) y)
+        (via (A x (A (N y) y)) (A x Z) x
+          (ap (A x) (A (N y) y) Z (via (A (N y) y) (A y (N y)) Z (ac (N y) y) (an y)))
+          (az x))))
+    (let remove (fn x F y F
+      (via (B (A x y) y) (A x (B y y)) x (aa x y (N y))
+        (via (A x (B y y)) (A x Z) x (ap (A x) (B y y) Z (an y)) (az x))))
+    (let unique (fn x F y F h (E (A x y) Z)
+      (via x (B (A x y) y) (N y) (rev (B (A x y) y) x (remove x y))
+        (via (B (A x y) y) (B Z y) (N y)
+          (ap (fn t F (B t y)) (A x y) Z h) (za (N y)))))
+    (let nn (fn x F (rev x (N (N x)) (unique x (N x) (an x))))
+    (let zn (rev Z (N Z) (unique Z Z (az Z)))
+    (let minusZero (fn x F
+      (via (B x Z) (A x Z) x (ap (A x) (N Z) Z zn) (az x)))
+    (let equals (fn x F y F e (E (B x y) Z)
+      (via x (A (B x y) y) y (rev (A (B x y) y) x (restore x y))
+        (via (A (B x y) y) (A Z y) y (ap (fn t F (A t y)) (B x y) Z e) (za y))))
+    (let mz (fn x F
+      (let r (M x Z)
+      (let h (via (A r r) (M x (A Z Z)) r
+               (rev (M x (A Z Z)) (A r r) (md x Z Z)) (ap (M x) (A Z Z) Z (az Z)))
+      (via r (B (A r r) r) Z (rev (B (A r r) r) r (remove r r))
+        (via (B (A r r) r) (B r r) Z (ap (fn t F (B t r)) (A r r) r h) (an r))))))
+    (let zm (fn x F (via (M Z x) (M x Z) Z (mc Z x) (mz x)))
+    (let ms (fn j Nat x F
+      (via (M (c (succ j)) x) (A (M (c j) x) (M I x)) (A (M (c j) x) x)
+        (am (c j) I x) (ap (A (M (c j) x)) (M I x) x (im x))))
+    (let neg (fn x F y F
+      (let r (M x y)
+      (let s (M x (N y))
+      (unique s r
+        (via (A s r) (A r s) Z (ac s r)
+          (via (A r s) (M x (B y y)) Z (rev (M x (B y y)) (A r s) (md x y (N y)))
+            (via (M x (B y y)) (M x Z) Z (ap (M x) (B y y) Z (an y)) (mz x))))))))
+    (let split (fn x F a F y F
+      (via (M x y) (M (A (B x a) a) y) (A (M (B x a) y) (M a y))
+        (ap (fn t F (M t y)) x (A (B x a) a) (rev (A (B x a) a) x (restore x a)))
+        (am (B x a) a y)))
+    (let factor (fn x F y F z F h (E (M (B x y) z) Z)
+      ((nd (B x y) z h) (Or (E x y) (E z Z))
+        (fn eq (E (B x y) Z) (inl (E x y) (E z Z) (equals x y eq)))
+        (fn eq (E z Z) (inr (E x y) (E z Z) eq))))
+    (let cancel (fn r F a F b F reg (Not (E r Z)) h (E (M r a) (M r b))
+      (let u (M r a)
+      (let v (M r b)
+      (let equal
+        (via (M (B a b) r) (M r (B a b)) Z (mc (B a b) r)
+          (via (M r (B a b)) (A u (M r (N b))) Z (md r a (N b))
+            (via (A u (M r (N b))) (B v v) Z
+              (zip A u (M r (N b)) v (N v) h (neg r b)) (an v))))
+      ((factor a b r equal) (E a b) (fn e (E a b) e)
+         (fn e (E r Z) (absurd (E a b) (reg e))))))))
+    (done az ac aa an mi mc ma md nz nd za im am zm mz ms restore minusZero neg nn unique factor split cancel)
+))))))))))))))))))))))))))))))
+
+; Apply the endpoint formula to the geometric progression 1,x,x^2,...
+; This gives (x+1)^p = x^p + 1^p without assuming Fermat's theorem.
+(thm sqSuccessor
+  (Pi F Type I F A (-> F F F) M (-> F F F) p Nat
+    (let E (Eq F)
+      (-> (Pi x F y F (E (A x y) (A y x)))
+          (Pi x F (E (M x I) x))
+          (Pi x F y F (E (M x y) (M y x)))
+          (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+          (Pi k Nat (sqLinear F A M k))
+          (sqEndpoint F A p)
+          (sqFrobSucc F I A M p))))
+  (fn F Type I F A (-> F F F) M (-> F F F) p Nat
+    (let E (Eq F)
+    (fn ac (Pi x F y F (E (A x y) (A y x)))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        linear (Pi k Nat (sqLinear F A M k))
+        endpoint (sqEndpoint F A p)
+        x F
+    (let P (sqPascal F A)
+    (let power (sqPower F I M)
+    (let f (power x)
+    (let S (-> Nat F)
+    (let shift (sqShift F f)
+    (let u (A x I)
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let atI
+      (ind (fn k Nat (E (power I k) I)) (refl F I)
+        (fn k Nat h (E (power I k) I)
+          (via (M (power I k) I) (power I k) I (mi (power I k)) h)) p)
+    (let geometric
+      (ind (fn k Nat (E (power u k) (P k f))) (refl F I)
+        (fn k Nat ih (E (power u k) (P k f))
+          (let U (P k)
+          (let a (U f)
+          (let g (fn i Nat (M x (f i)))
+          (let R
+            (right (Pi h S t S (E (U (fn i Nat (A (h i) (t i)))) (A (U h) (U t))))
+                (Pi z F h S (E (U (fn i Nat (M z (h i)))) (M z (U h)))) (linear k))
+          (let scaled (via (M a x) (M x a) (U shift) (mc a x)
+            (via (M x a) (U g) (U shift) (rev (U g) (M x a) (R x f))
+              (sqPascalExt F A k g shift (fn i Nat (mc x (f i))))))
+          (via (power u (succ k)) (M a u) (P (succ k) f)
+            (ap (fn v F (M v u)) (power u k) a ih)
+            (via (M a u) (A (M a x) (M a I)) (P (succ k) f) (md a x I)
+              (via (A (M a x) (M a I)) (A (U shift) a) (P (succ k) f)
+                (sqZip F A (M a x) (M a I) (U shift) a scaled (mi a))
+                (ac (U shift) a))))))))))
+        p)
+    (via (power u p) (P p f) (A (f p) (power I p)) geometric
+      (via (P p f) (A I (f p)) (A (f p) (power I p)) (endpoint f)
+        (via (A I (f p)) (A (f p) I) (A (f p) (power I p)) (ac I (f p))
+          (ap (A (f p)) I (power I p) (rev (power I p) I atI)))))
+)))))))))))))))
+
+; In characteristic p the nonzero indices strictly below p act
+; injectively by multiplication.
+(thm sqNonzero
+  (Pi F Type c (-> Nat F) n Nat
+    (-> (sqDistinct F c (succ n))
+        (sqAll n (fn k Nat (Not (Eq F (c (succ k)) (c 0)))))))
+  (fn F Type c (-> Nat F) n Nat
+    (let E (Eq F)
+    (let before (fn k Nat i Nat (Not (E (c i) (c k))))
+    (let distinct (fn k Nat (sqAll k (before k)))
+    (let positive (fn j Nat (Not (E (c (succ j)) (c 0))))
+    (let tail (fn k Nat (distinct (succ k)))
+    (fn d (sqDistinct F c (succ n))
+      (sqMap n tail positive
+        (right (distinct 0) (sqAll n tail) (sqUncons n distinct d))
+        (sqTabulate n (fn j Nat (-> (tail j) (positive j)))
+          (fn j Nat hj (tail j) e (E (c (succ j)) (c 0))
+            (let Q (before (succ j))
+            ((left (Q 0) (sqAll j (fn i Nat (Q (succ i))))
+                   (sqUncons j Q hj))
+             (symm F (c (succ j)) (c 0) e))))))))))))))
+
+; All material assumptions in the Pascal and fixed-point arguments
+; now follow from the integral-domain and characteristic hypotheses.
+(thm sqArithmetic
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) n Nat
+    (let p (succ (succ n))
+      (-> (sqRing F Z I A M N) (sqChar F Z I A p)
+          (And (sqEndpoint F A p) (sqPrimeField F Z I A M p)))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) n Nat
+    (let k (succ n)
+    (let p (succ k)
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (fn domain (sqRing F Z I A M N) char (sqChar F Z I A p)
+    (let goal (And (sqEndpoint F A p) (sqPrimeField F Z I A M p))
+    (sqRules F Z I A M N domain goal
+      (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (let cp (left (E (c p) Z) (sqDistinct F c p) char)
+    (let d (right (E (c p) Z) (sqDistinct F c p) char)
+    (let linear (sqPascalLinear F A M ac aa md)
+    (let weight (sqWeight F Z I A M za aa zm md ms linear k)
+    (let annihilate (fn f (-> Nat F)
+      (let u (sqPascal F A k (sqShift F f))
+        (via (sqPascal F A p (fn i Nat (M (c i) (f i)))) (M (c p) u) Z (weight f)
+          (via (M (c p) u) (M Z u) Z (ap (fn t F (M t u)) (c p) Z cp) (zm u)))))
+    (let endpoint
+      (sqEndpoints F Z I A M B k za az mz zm md restore an minusZero cancel
+        (linear p) cp (sqNonzero F c k d) annihilate)
+    (let succPower (sqSuccessor F I A M p ac mi mc md linear endpoint)
+    (let divide (sqDivide F I A M B aa (sqSwap F M mc ma) md split)
+    (let bounds (sqRootBound F Z I A M B c nz az factor divide p)
+    (let minus (fn x F y F
+      (ap (A x) (N y) (M y (N I))
+        (rev (M y (N I)) (N y)
+          (via (M y (N I)) (N (M y I)) (N y) (neg y I) (ap N (M y I) y (mi y))))))
+    (pair (sqEndpoint F A p) (sqPrimeField F Z I A M p) endpoint
+      (sqFixedPoints F Z I (N I) A M B n az mz mi mc md minus an succPower d bounds))
+))))))))))))))))))))))))))
+
+; A six-cycle obtained by rotating a tuple. The period is definitional.
+(def sqRotate
+  (Pi F Type (-> Nat F F F F F F F))
+  (fn F Type
+    (rec (fn k Nat (-> F F F F F F F)) (fn a F b F c F d F e F f F a)
+      (fn k Nat prev (-> F F F F F F F) a F b F c F d F e F f F
+        (prev b c d e f a)))))
+
+(def sqSequence
+  (Pi F Type (-> F F (-> F F) Nat F))
+  (fn F Type Z F I F N (-> F F) k Nat (sqRotate F k I Z (N I) (N I) Z I)))
+
+(def sqRecurrence (Pi F Type (-> (-> F F F) (-> Nat F) Prop))
+  (fn F Type A (-> F F F) f (-> Nat F)
+    (Pi i Nat (Eq F (A (f i) (f (succ (succ i)))) (f (succ i))))))
+
+(def sqPeriodic (Pi F Type (-> (-> Nat F) Prop))
+  (fn F Type f (-> Nat F) (Pi i Nat (Eq F (f (add i 6)) (f i)))))
+
+(thm sqRecurs
+  (Pi F Type Z F I F A (-> F F F) N (-> F F)
+    (let E (Eq F)
+      (-> (Pi x F (E (A x Z) x))
+          (Pi x F (E (A Z x) x))
+          (Pi x F y F (E (A x y) (A y x)))
+          (Pi x F (E (A x (N x)) Z))
+          (sqRecurrence F A (sqSequence F Z I N)))))
+  (fn F Type Z F I F A (-> F F F) N (-> F F)
+    (let E (Eq F)
+    (fn az (Pi x F (E (A x Z) x))
+        za (Pi x F (E (A Z x) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        an (Pi x F (E (A x (N x)) Z))
+        n Nat
+      (let step (fn a F b F c F (E (A a c) b))
+      (let rot (sqRotate F)
+      (let claim (fn i Nat
+        (Pi a F b F c F d F e F f F
+          (-> (step a b c) (step b c d) (step c d e) (step d e f) (step e f a) (step f a b)
+            (step (rot i a b c d e f) (rot i b c d e f a) (rot i c d e f a b)))))
+      (let J (N I)
+      ((ind claim
+        (fn a F b F c F d F e F f F
+            u (step a b c) v (step b c d) w (step c d e)
+            x (step d e f) y (step e f a) z (step f a b) u)
+        (fn k Nat ih (claim k) a F b F c F d F e F f F
+            u (step a b c) v (step b c d) w (step c d e)
+            x (step d e f) y (step e f a) z (step f a b)
+          (ih b c d e f a v w x y z u))
+        n)
+        I Z J J Z I (an I) (za J) (az J)
+        (trans F (A J I) (A I J) Z (ac J I) (an I)) (za I) (az I)
+)))))))))
+
+; Two Pascal steps carry an adjacent sum of this sequence to three
+; times the next adjacent sum.
+; More explicitly (x+y)+(y+z) = y+y+y when x+z=y.
+(thm sqOddPascal
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F)
+    (-> (sqRing F Z I A M N)
+      (Pi q Nat f (-> Nat F)
+        (-> (sqRecurrence F A f)
+          (Eq F (sqPascal F A (succ (mul 2 q)) f)
+             (M (sqPower F I M (sqCast F Z I A 3) q) (A (f q) (f (succ q)))))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) domain (sqRing F Z I A M N)
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (let S (-> Nat F)
+    (let shift (sqShift F)
+    (let P (sqPascal F A)
+    (let power (sqPower F I M (c 3))
+    (let adjacent (fn f S q Nat (A (f q) (f (succ q))))
+    (let step (sqRecurrence F A)
+    (let claim (fn q Nat (Pi f S
+        (-> (step f) (E (P (succ (mul 2 q)) f) (M (power q) (adjacent f q))))))
+    (let goal (Pi q Nat (claim q))
+    (sqRules F Z I A M N domain goal
+      (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (let three
+      (fn y F
+        (via (M (c 3) y) (A (M (c 2) y) y) (A (A y y) y) (ms 2 y)
+          (ap (fn t F (A t y)) (M (c 2) y) (A y y)
+            (via (M (c 2) y) (A (M (c 1) y) y) (A y y) (ms 1 y)
+              (ap (fn t F (A t y)) (M (c 1) y) y
+                (via (M (c 1) y) (M I y) y (ap (fn t F (M t y)) (c 1) I (za I)) (im y)))))))
+    (let shuffle (sqShuffle F A ac aa)
+    (let triple
+      (fn x F y F z F h (E (A x z) y)
+        (via (A (A x y) (A y z)) (A (A x y) (A z y)) (M (c 3) y)
+          (ap (A (A x y)) (A y z) (A z y) (ac y z))
+          (via (A (A x y) (A z y)) (A (A x z) (A y y)) (M (c 3) y) (shuffle x y z y)
+            (via (A (A x z) (A y y)) (A y (A y y)) (M (c 3) y)
+              (ap (fn t F (A t (A y y))) (A x z) y h)
+              (via (A y (A y y)) (A (A y y) y) (M (c 3) y) (ac y (A y y))
+                (rev (M (c 3) y) (A (A y y) y) (three y)))))))
+    (ind claim
+      (fn f S h (step f) (rev (M I (adjacent f 0)) (adjacent f 0) (im (adjacent f 0))))
+      (fn k Nat ih (claim k) f S h (step f)
+        (let g (shift f)
+        (let u (shift g)
+        (let ph (fn i Nat (h (succ i)))
+        (let qh (fn i Nat (ph (succ i)))
+        (let a (adjacent f k)
+        (let b (adjacent g k)
+        (let d (adjacent u k)
+        (let recurs (via (A a d) (A (A (f k) (u k)) (A (g k) (u (succ k)))) b
+          (shuffle (f k) (g k) (u k) (u (succ k)))
+          (zip A (A (f k) (u k)) (A (g k) (u (succ k))) (g k) (u k) (h k) (ph k)))
+        (let r (power k)
+        (let V (P (succ (mul 2 k)))
+        (let combined
+          (via (A (V f) (V u)) (A (M r a) (M r d)) (V g)
+            (zip A (V f) (V u) (M r a) (M r d) (ih f h) (ih u qh))
+            (via (A (M r a) (M r d)) (M r (A a d)) (V g)
+              (rev (M r (A a d)) (A (M r a) (M r d)) (md r a d))
+              (via (M r (A a d)) (M r b) (V g)
+                (ap (M r) (A a d) b recurs) (rev (V g) (M r b) (ih g ph)))))
+        (via (P (succ (mul 2 (succ k))) f) (M (c 3) (V g)) (M (power (succ k)) b)
+          (triple (V f) (V g) (V u) combined)
+          (via (M (c 3) (V g)) (M (c 3) (M r b)) (M (M r (c 3)) b)
+            (ap (M (c 3)) (V g) (M r b) (ih g ph))
+            (via (M (c 3) (M r b)) (M r (M (c 3) b)) (M (M r (c 3)) b)
+              (sqSwap F M mc ma (c 3) r b)
+              (rev (M (M r (c 3)) b) (M r (M (c 3) b)) (ma r (c 3) b)))))
+))))))))))))))))))))))))))))))))))))
+
+(def sqOutcome
+  (Pi F Type (-> F F (-> F F F) (-> F F F) Nat Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) p Nat
+    (let root (sqRoot F Z I A M)
+      (And (-> (Or (Residue p 1) (Residue p 11)) (sqTwo F root))
+           (-> (Or (Residue p 5) (Residue p 7)) (sqNone F root))))))
+
+(thm sqExceptional2 (SquareExact 2) (refl Nat 1))
+(thm sqExceptional3 (SquareExact 3) (refl Nat 1))
+
+; Remove arbitrarily many blocks of six from an index.
+(thm sqPeriod
+  (Pi F Type f (-> Nat F) (-> (sqPeriodic F f)
+    (Pi a Nat h Nat (Eq F (f (add (mul 6 a) h)) (f h)))))
+  (fn F Type f (-> Nat F) period (sqPeriodic F f) a Nat h Nat
+    (let index (fn k Nat (add (mul 6 k) h))
+    (ind (fn k Nat (Eq F (f (index k)) (f h)))
+      (cong Nat F f (add 0 h) h (plusLeft h))
+      (fn k Nat ih (Eq F (f (index k)) (f h))
+        (trans F (f (index (succ k))) (f (add (index k) 6)) (f h)
+          (cong Nat F f (index (succ k)) (add (index k) 6) (plusSwap (mul 6 k) 6 h))
+          (trans F (f (add (index k) 6)) (f (index k)) (f h)
+            (period (index k)) ih)))
+      a))))
+
+; Compare the endpoint formula at p=12a+2h+1 with the odd-row
+; formula at 2(6a+h)+1. Both f and its shift are available.
+(thm sqCompare
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat a Nat h Nat f (-> Nat F)
+    (let q (add (mul 6 a) h)
+    (let r (succ (mul 2 h))
+      (-> (sqRing F Z I A M N)
+          (sqEndpoint F A p)
+          (sqRecurrence F A f)
+          (sqPeriodic F f)
+          (Eq Nat p (add (mul 12 a) r))
+          (Eq F (M (sqPower F I M (sqCast F Z I A 3) q)
+                   (A (f h) (f (succ h)))) (A (f 0) (f r)))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat a Nat h Nat f (-> Nat F)
+    (let q (add (mul 6 a) h)
+    (let r (succ (mul 2 h))
+    (let s (succ (mul 2 q))
+    (let V (sqPower F I M (sqCast F Z I A 3) q)
+    (let P (fn i Nat (sqPascal F A i f))
+    (let adj (fn i Nat (A (f i) (f (succ i))))
+    (fn ring (sqRing F Z I A M N)
+        endpoint (sqEndpoint F A p)
+        recurrence (sqRecurrence F A f)
+        period (sqPeriodic F f)
+        e (Eq Nat p (add (mul 12 a) r))
+      (let reduce (sqPeriod F f period)
+      (let smaller (sqZip F A (f q) (f (succ q)) (f h) (f (succ h))
+                     (reduce a h) (reduce a (succ h)))
+      (let larger
+        (trans F (f p) (f (add (mul 6 (mul 2 a)) r)) (f r)
+          (cong Nat F f p (add (mul 6 (mul 2 a)) r)
+            (T p (add (mul 12 a) r) (add (mul 6 (mul 2 a)) r) e
+              (C (fn i Nat (add i r)) (mul 12 a) (mul 6 (mul 2 a)) (timesAssoc 6 2 a))))
+          (reduce (mul 2 a) r))
+      (let via (trans F)
+      (let rev (symm F)
+      (let ap (cong F F)
+      (let sign (sqOddPascal F Z I A M N ring q f recurrence)
+      (via (M V (adj h)) (M V (adj q)) (A (f 0) (f r))
+        (ap (M V) (adj h) (adj q) (rev (adj q) (adj h) smaller))
+        (via (M V (adj q)) (P s) (A (f 0) (f r)) (rev (P s) (M V (adj q)) sign)
+          (via (P s) (P p) (A (f 0) (f r))
+            (cong Nat F P s p (S p s (T p (add (mul 12 a) r) s e (halfResidue a h))))
+            (via (P p) (A (f 0) (f p)) (A (f 0) (f r)) (endpoint f)
+              (ap (A (f 0)) (f p) (f r) larger)))))
+))))))))))))))))
+
+(def sqSign
+  (Pi F Type (-> F F (-> F F F) (-> F F F) F Nat Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) sign F p Nat
+    (Exists Nat (fn q Nat
+      (And (Eq Nat p (succ (mul 2 q)))
+           (Eq F (sqPower F I M (sqCast F Z I A 3) q) sign))))))
+
+(def sqEuler
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) (-> Nat Prop))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+    (let sign (sqSign F Z I A M)
+    (And (-> (Or (Residue p 1) (Residue p 11)) (sign I p))
+         (-> (Or (Residue p 5) (Residue p 7)) (sign (N I) p))))))
+
+(thm sqEulerSigns
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+    (-> (sqRing F Z I A M N) (sqEndpoint F A p)
+        (sqEuler F Z I A M N p)))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat domain (sqRing F Z I A M N) endpoint (sqEndpoint F A p)
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (let goal (sqEuler F Z I A M N p)
+    (sqRules F Z I A M N domain goal
+      (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (let f (sqSequence F Z I N)
+    (let g (sqShift F f)
+    (let per (fn i Nat (same (f i)))
+    (let pg (fn i Nat (same (g i)))
+    (let step (sqRecurs F Z I A N az za ac an)
+    (let stepG (fn i Nat (step (succ i)))
+    (let J (N I)
+    (let power (sqPower F I M (c 3))
+    (let sign (fn x F (sqSign F Z I A M x p))
+    (let odd (fn q Nat (Eq Nat p (succ (mul 2 q))))
+    (let make (fn x F a Nat h Nat e (Eq Nat p (add (mul 12 a) (succ (mul 2 h))))
+                  valueProof (E (power (add (mul 6 a) h)) x)
+      (let q (add (mul 6 a) h)
+        (witness Nat (fn j Nat (And (odd j) (E (power j) x))) q
+          (pair (odd q) (E (power q) x)
+            (T p (add (mul 12 a) (succ (mul 2 h))) (succ (mul 2 q)) e (halfResidue a h))
+            valueProof))))
+    (let simplify (fn v F t F y F h (E (M v (A t Z)) y) yI (E y I)
+      (via (M v t) (M v (A t Z)) I (ap (M v) t (A t Z) (rev (A t Z) t (az t)))
+        (via (M v (A t Z)) y I h yI)))
+    (let positive (fn v F y F h (E (M v (A I Z)) y) yI (E y I)
+      (via v (M v I) I (rev (M v I) v (mi v)) (simplify v I y h yI)))
+    (let negative (fn v F y F h (E (M v (A J Z)) y) yI (E y I)
+      (let nv (via (N v) (M v J) I
+                 (rev (M v J) (N v)
+                   (via (M v J) (N (M v I)) (N v) (neg v I) (ap N (M v I) v (mi v))))
+                 (simplify v J y h yI))
+        (via v (N (N v)) J (rev (N (N v)) v (nn v)) (ap N (N v) I nv))))
+    (let compare (sqCompare F Z I A M N p)
+    (pair (-> (Or (Residue p 1) (Residue p 11)) (sign I))
+          (-> (Or (Residue p 5) (Residue p 7)) (sign J))
+      (fn splitCase (Or (Residue p 1) (Residue p 11))
+        (splitCase (sign I)
+          (fn r (Residue p 1)
+            (r (sign I) (fn a Nat e (Eq Nat p (add (mul 12 a) 1))
+              (make I a 0 e
+                (positive (power (mul 6 a)) (A I Z)
+                  (compare a 0 f domain endpoint step per e) (az I))))))
+          (fn r (Residue p 11)
+            (r (sign I) (fn a Nat e (Eq Nat p (add (mul 12 a) 11))
+              (make I a 5 e
+                (positive (power (add (mul 6 a) 5)) (A Z I)
+                  (compare a 5 g domain endpoint stepG pg e) (za I))))))))
+      (fn inertCase (Or (Residue p 5) (Residue p 7))
+        (inertCase (sign J)
+          (fn r (Residue p 5)
+            (r (sign J) (fn a Nat e (Eq Nat p (add (mul 12 a) 5))
+              (make J a 2 e
+                (negative (power (add (mul 6 a) 2)) (A Z I)
+                  (compare a 2 g domain endpoint stepG pg e) (za I))))))
+          (fn r (Residue p 7)
+            (r (sign J) (fn a Nat e (Eq Nat p (add (mul 12 a) 7))
+              (make J a 3 e
+                (negative (power (add (mul 6 a) 3)) (A I Z)
+                  (compare a 3 f domain endpoint step per e) (az I))))))))
+)))))))))))))))))))))))))))))
+
+; A monic degree-n polynomial cannot vanish at the first n+1
+; distinct scalars. Search the disjunction at every index constructively.
+(thm sqAlternatives
+  (Pi n Nat P Prop R (-> Nat Prop)
+    (-> (Pi i Nat (Or P (R i))) (Or P (sqAll n R))))
+  (fn n Nat P Prop R (-> Nat Prop) h (Pi i Nat (Or P (R i)))
+    (ind (fn k Nat (Or P (sqAll k R)))
+      (inr P (sqAll 0 R) (fn Q Prop q Q q))
+      (fn k Nat ih (Or P (sqAll k R))
+        (let result (Or P (sqAll (succ k) R))
+        (let found (inl P (sqAll (succ k) R))
+        (ih result found (fn rest (sqAll k R)
+          ((h k) result found (fn last (R k)
+            (inr P (sqAll (succ k) R) (pair (sqAll k R) (R k) rest last)))))))))
+      n)))
+
+(thm sqNonRoot
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) c (-> Nat F) k Nat P Prop f (-> F F)
+    (-> (sqExhaust F Z I A M c k)
+        (sqDistinct F c (succ k))
+        (sqMonic F I A M k f)
+        (Pi i Nat (Or P (Eq F (f (c i)) Z))) P))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) c (-> Nat F) k Nat P Prop f (-> F F)
+      bound (sqExhaust F Z I A M c k)
+      d (sqDistinct F c (succ k))
+      monic (sqMonic F I A M k f)
+      h (Pi i Nat (Or P (Eq F (f (c i)) Z)))
+    (let hit (fn i Nat (Eq F (f (c i)) Z))
+    (let previous (fn i Nat (sqAll i (fn j Nat (Not (Eq F (c j) (c i))))))
+    ((sqAlternatives (succ k) P hit h) P (fn x P x)
+      (fn all (sqAll (succ k) hit)
+        (absurd P
+          (bound f (left (sqAll k previous) (previous k) d) monic
+            (left (sqAll k hit) (hit k) all) (c k)
+            (right (sqAll k hit) (hit k) all) False
+            (right (sqAll k previous) (previous k) d)))))))))
+
+; Building monic polynomials from X*g+c and from a square substitution.
+(thm sqNext
+  (Pi F Type I F A (-> F F F) M (-> F F F) n Nat g (-> F F) b F
+    (-> (sqMonic F I A M n g)
+        (sqMonic F I A M (succ n) (fn x F (A (M x (g x)) b)))))
+  (fn F Type I F A (-> F F F) M (-> F F F) n Nat g (-> F F) b F
+      hg (sqMonic F I A M n g)
+      P Prop cont (Pi h (-> F F) d F (-> (sqMonic F I A M n h)
+        (Pi x F (Eq F (A (M x (g x)) b) (A (M x (h x)) d))) P))
+    (cont g b hg (fn x F (refl F (A (M x (g x)) b))))))
+
+(thm sqTimesX
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F)
+    (-> (Pi x F (Eq F (A x Z) x))
+        (Pi n Nat g (-> F F)
+          (-> (sqMonic F I A M n g)
+              (sqMonic F I A M (succ n) (fn x F (M x (g x))))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F)
+      az (Pi x F (Eq F (A x Z) x))
+      n Nat g (-> F F) hg (sqMonic F I A M n g)
+      P Prop cont (Pi h (-> F F) d F (-> (sqMonic F I A M n h)
+        (Pi x F (Eq F (M x (g x)) (A (M x (h x)) d))) P))
+    (cont g Z hg (fn x F (symm F (A (M x (g x)) Z) (M x (g x)) (az (M x (g x))))))))
+
+(thm sqCompose
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F)
+    (-> (Pi x F (Eq F (A x Z) x))
+        (Pi x F y F z F (Eq F (M (M x y) z) (M x (M y z))))
+        (Pi n Nat g (-> F F)
+          (-> (sqMonic F I A M n g)
+              (sqMonic F I A M (mul 2 n) (fn x F (g (M x x))))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F)
+      az (Pi x F (Eq F (A x Z) x))
+      ma (Pi x F y F z F (Eq F (M (M x y) z) (M x (M y z))))
+    (let Fun (-> F F)
+    (let E (Eq F)
+    (let mon (sqMonic F I A M)
+    (let comp (fn f Fun x F (f (M x x)))
+    (let claim (fn n Nat (Pi g Fun (-> (mon n g) (mon (mul 2 n) (comp g)))))
+    (ind claim
+      (fn g Fun h (mon 0 g) x F (h (M x x)))
+      (fn n Nat ih (claim n) g Fun hg (mon (succ n) g)
+        (let k (mul 2 n)
+        (hg (mon (succ (succ k)) (comp g))
+          (fn h Fun b F hh (mon n h) eq (Pi y F (E (g y) (A (M y (h y)) b)))
+            (fn P Prop cont (Pi u Fun d F (-> (mon (succ k) u)
+                 (Pi x F (E (comp g x) (A (M x (u x)) d))) P))
+            (let v (comp h)
+            (let u (fn x F (M x (v x)))
+              (cont u b (sqTimesX F Z I A M az k v (ih h hh))
+                (fn x F
+                  (trans F (comp g x) (A (M (M x x) (v x)) b) (A (M x (u x)) b)
+                    (eq (M x x))
+                    (cong F F (fn t F (A t b)) (M (M x x) (v x)) (M x (u x))
+                      (ma x x (v x)))))))))))
+))))))))))
+
+; The exponent identity x^(2n)=(x^2)^n.
+(thm sqEven
+  (Pi F Type I F M (-> F F F)
+    (-> (Pi x F y F z F (Eq F (M (M x y) z) (M x (M y z))))
+        (Pi x F n Nat (Eq F (sqPower F I M x (mul 2 n)) (sqPower F I M (M x x) n)))))
+  (fn F Type I F M (-> F F F)
+      ma (Pi x F y F z F (Eq F (M (M x y) z) (M x (M y z))))
+      x F
+    (let X (sqPower F I M x)
+    (let Y (sqPower F I M (M x x))
+    (ind (fn k Nat (Eq F (X (mul 2 k)) (Y k))) (refl F I)
+      (fn k Nat ih (Eq F (X (mul 2 k)) (Y k))
+        (let u (X (mul 2 k))
+        (trans F (M (M u x) x) (M u (M x x)) (Y (succ k))
+          (ma u x x) (cong F F (fn v F (M v (M x x))) u (Y k) ih)))))))))
+
+; Equality of products with the same factor.
+(thm sqCancelOr
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F)
+    (-> (sqRing F Z I A M N)
+        (Pi x F y F z F
+          (-> (Eq F (M x z) (M y z)) (Or (Eq F x y) (Eq F z Z))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) domain (sqRing F Z I A M N)
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (let goal (Pi x F y F z F (-> (E (M x z) (M y z)) (Or (E x y) (E z Z))))
+    (sqRules F Z I A M N domain goal
+      (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (fn x F y F z F h (E (M x z) (M y z))
+      (let a (M x z)
+      (let b (M y z)
+      (let u (M (B x y) z)
+      (let plus (via (A u b) a b (rev a (A u b) (split x y z)) h)
+      (let drop (via (B (A u b) b) (A u (B b b)) u (aa u b (N b))
+                   (via (A u (B b b)) (A u Z) u (ap (A u) (B b b) Z (an b)) (az u)))
+      (factor x y z
+        (via u (B (A u b) b) Z (rev (B (A u b) b) u drop)
+          (via (B (A u b) b) (B b b) Z
+            (ap (fn t F (B t b)) (A u b) b plus) (an b)))))
+))))))))))))))))))
+
+; Suppose p=2q+1, q=n+1, and 3^q=1. Divide Y^q-1 by Y-3 to
+; get monic g of degree n. At any prime-field element x, Fermat gives
+; x=0 or (x^2)^q=1, so x^2=3 or x*x*g(x*x)=0. The latter polynomial is
+; monic of degree p-1 and cannot vanish at all p distinct elements.
+(thm sqExist
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) n Nat
+    (let q (succ n)
+    (let p (succ (mul 2 q))
+      (-> (sqRing F Z I A M N) (sqChar F Z I A p)
+          (sqPrimeField F Z I A M p)
+          (Eq F (sqPower F I M (sqCast F Z I A 3) q) I)
+          (Exists F (sqRoot F Z I A M))))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) n Nat
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (let q (succ n)
+    (let k (mul 2 q)
+    (let p (succ k)
+    (let D (c 3)
+    (let powers (sqPower F I M)
+    (let Y (fn y F (powers y q))
+    (fn domain (sqRing F Z I A M N) char (sqChar F Z I A p)
+        primeField (sqPrimeField F Z I A M p)
+        sign (E (Y D) I)
+    (let root (sqRoot F Z I A M)
+    (let goal (Exists F root)
+    (sqRules F Z I A M N domain goal
+      (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (let mon (sqMonic F I A M)
+    (let natural (sqNatural F c)
+    (let fixed (sqFixed F I M p)
+    (let divide (sqDivide F I A M B aa (sqSwap F M mc ma) md split)
+    (let bound (sqRootBound F Z I A M B c nz az factor divide k)
+    (let distinct (right (E (c p) Z) (sqDistinct F c p) char)
+    (let diff (fn y F (A (M y (powers y n)) (N I)))
+    (let zero (fn y F hy (E (Y y) I)
+      (via (diff y) (B I I) Z
+        (ap (fn t F (B t I)) (M y (powers y n)) I
+          (via (M y (powers y n)) (Y y) I (mc y (powers y n)) hy))
+        (an I)))
+    (let polynomial
+      (sqNext F I A M n (fn y F (powers y n)) (N I)
+        (sqPowerMonic F Z I A M az mc n))
+    (divide n diff polynomial D goal
+      (fn g (-> F F) hg (mon n g)
+          division (Pi y F (E (diff y) (A (M (B y D) (g y)) (diff D))))
+      (let valueD (zero D sign)
+      (let test
+        (fn y F hy (E (Y y) I)
+          (let u (M (B y D) (g y))
+            (factor y D (g y)
+              (via u (A u Z) Z (rev (A u Z) u (az u))
+                (via (A u Z) (A u (diff D)) Z
+                  (ap (A u) Z (diff D) (rev (diff D) Z valueD))
+                  (via (A u (diff D)) (diff y) Z
+                    (rev (diff y) (A u (diff D)) (division y)) (zero y hy)))))))
+      (let square (fn x F (M x x))
+      (let s (fn x F (g (square x)))
+      (let t (fn x F (M x (s x)))
+      (let h (fn x F (M x (t x)))
+      (let degS (sqCompose F Z I A M az ma n g hg)
+      (let degT (sqTimesX F Z I A M az (mul 2 n) s degS)
+      (let degH (sqTimesX F Z I A M az (succ (mul 2 n)) t degT)
+      (sqNonRoot F Z I A M c k goal h bound distinct degH
+        (fn i Nat
+          (let x (c i)
+          (let y (square x)
+          (let done (Or goal (E (h x) Z))
+          (let represented (witness Nat (fn j Nat (E x (c j))) i (same x))
+          (let atX ((left (-> (natural x) (fixed x)) (-> (fixed x) (natural x))
+                           (primeField x)) represented)
+          (let eq
+            (via (M (Y y) x) (powers x p) (M I x)
+              (ap (fn r F (M r x)) (Y y) (powers x k)
+                 (rev (powers x k) (Y y) (sqEven F I M ma x q)))
+              (via (powers x p) x (M I x) atX (rev (M I x) x (im x))))
+          (let hit (inr goal (E (h x) Z))
+          ((sqCancelOr F Z I A M N domain (Y y) I x eq) done
+            (fn yes (E (Y y) I)
+              ((test y yes) done
+                (fn squareD (E y D)
+                  (inl goal (E (h x) Z)
+                    (witness F root x (pair (natural x) (E y D) represented squareD))))
+                (fn gzero (E (g y) Z)
+                  (let tzero (via (t x) (M x Z) Z (ap (M x) (s x) Z gzero) (mz x))
+                    (hit (via (h x) (M x Z) Z (ap (M x) (t x) Z tzero) (mz x)))))))
+            (fn xzero (E x Z)
+              (hit (via (h x) (M Z (t x)) Z
+                (ap (fn r F (M r (t x))) x Z xzero) (zm (t x))))))
+))))))))))))))))))))))))))))))))))))))))))))))))))
+
+; A square root x of 3 obeys x^p = sign * x where p = 2q + 1
+; and sign = 3^q. This does not presuppose that x is a scalar.
+(thm sqPowerAt
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) p Nat sign F x F
+    (-> (Pi a F b F d F (Eq F (M (M a b) d) (M a (M b d))))
+        (sqSign F Z I A M sign p)
+        (Eq F (M x x) (sqCast F Z I A 3))
+        (Eq F (sqPower F I M x p) (M sign x))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) p Nat sign F x F
+      ma (Pi a F b F d F (Eq F (M (M a b) d) (M a (M b d))))
+      hs (sqSign F Z I A M sign p)
+      hx (Eq F (M x x) (sqCast F Z I A 3))
+    (let E (Eq F)
+    (let via (trans F)
+    (let Y (sqPower F I M)
+    (let X (Y x)
+    (let D (sqCast F Z I A 3)
+    (hs (E (X p) (M sign x))
+      (fn q Nat h (And (Eq Nat p (succ (mul 2 q))) (E (Y D q) sign))
+        (h (E (X p) (M sign x))
+          (fn odd (Eq Nat p (succ (mul 2 q))) value (E (Y D q) sign)
+            (let k (mul 2 q)
+            (via (X p) (X (succ k)) (M sign x)
+              (cong Nat F X p (succ k) odd)
+              (cong F F (fn u F (M u x)) (X k) sign
+                (via (X k) (Y (M x x) q) sign (sqEven F I M ma x q)
+                  (via (Y (M x x) q) (Y D q) sign
+                    (cong F F (fn u F (Y u q)) (M x x) D hx) value))))
+))))))))))))
+
+; The positive sign forces a root for any p different from 1.
+(thm sqExistFromSign
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+    (-> (sqRing F Z I A M N) (sqChar F Z I A p)
+        (sqPrimeField F Z I A M p)
+        (Not (Eq Nat p 1)) (sqSign F Z I A M I p)
+        (Exists F (sqRoot F Z I A M))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+      domain (sqRing F Z I A M N) char (sqChar F Z I A p)
+      primeField (sqPrimeField F Z I A M p)
+      n1 (Not (Eq Nat p 1)) hs (sqSign F Z I A M I p)
+    (let goal (Exists F (sqRoot F Z I A M))
+    (let odd (fn q Nat (Eq Nat p (succ (mul 2 q))))
+    (let law (fn q Nat (Eq F (sqPower F I M (sqCast F Z I A 3) q) I))
+    (hs goal
+      (cases (fn q Nat (-> (And (odd q) (law q)) goal))
+        (fn h (And (odd 0) (law 0))
+          (absurd goal (n1 (left (odd 0) (law 0) h))))
+        (fn n Nat h (And (odd (succ n)) (law (succ n)))
+          (let q (succ n)
+          (let r (succ (mul 2 q))
+          (let e (left (odd q) (law q) h)
+            (sqExist F Z I A M N n domain
+              (subst Nat p r (sqChar F Z I A) e char)
+              (subst Nat p r (sqPrimeField F Z I A M) e primeField)
+              (right (odd q) (law q) h)))))))))))))
+
+(thm sqBuildTwo
+  (Pi F Type R (-> F Prop) x F y F
+    (-> (Not (Eq F x y)) (R x) (R y)
+        (Pi t F (-> (R t) (Or (Eq F t x) (Eq F t y))))
+        (sqTwo F R)))
+  (fn F Type R (-> F Prop) x F y F
+      ne (Not (Eq F x y)) rx (R x) ry (R y)
+      all (Pi t F (-> (R t) (Or (Eq F t x) (Eq F t y))))
+    (let diff (fn a F b F (Not (Eq F a b)))
+    (let covers (fn a F b F (Pi t F (-> (R t) (Or (Eq F t a) (Eq F t b)))))
+    (let data (fn a F b F
+      (And (diff a b) (And (R a) (And (R b) (covers a b)))))
+    (witness F (fn a F (Exists F (data a))) x
+      (witness F (data x) y
+        (pair (diff x y) (And (R x) (And (R y) (covers x y))) ne
+          (pair (R x) (And (R y) (covers x y)) rx
+            (pair (R y) (covers x y) ry all))))))))))
+
+; In characteristic distinct from 2 and 3 the two signs determine the
+; exact counts. A root cannot coincide with its negative. On the plus
+; branch both are fixed by Frobenius, and equality of squares leaves
+; no further possibilities. On the minus branch no root can be fixed.
+(thm sqCounts
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+    (let c (sqCast F Z I A)
+      (-> (sqRing F Z I A M N) (sqChar F Z I A p)
+          (Not (Eq Nat p 1)) (Not (Eq F (c 2) Z)) (Not (Eq F (c 3) Z))
+          (sqPrimeField F Z I A M p) (sqEuler F Z I A M N p)
+          (sqOutcome F Z I A M p))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+    (let E (Eq F)
+    (let B (fn x F y F (A x (N y)))
+    (let c (sqCast F Z I A)
+    (fn domain (sqRing F Z I A M N) char (sqChar F Z I A p)
+        n1 (Not (Eq Nat p 1)) two (Not (E (c 2) Z)) three (Not (E (c 3) Z))
+        primeField (sqPrimeField F Z I A M p) signs (sqEuler F Z I A M N p)
+    (let goal (sqOutcome F Z I A M p)
+    (sqRules F Z I A M N domain goal
+      (fn az (Pi x F (E (A x Z) x))
+        ac (Pi x F y F (E (A x y) (A y x)))
+        aa (Pi x F y F z F (E (A (A x y) z) (A x (A y z))))
+        an (Pi x F (E (A x (N x)) Z))
+        mi (Pi x F (E (M x I) x))
+        mc (Pi x F y F (E (M x y) (M y x)))
+        ma (Pi x F y F z F (E (M (M x y) z) (M x (M y z))))
+        md (Pi x F y F z F (E (M x (A y z)) (A (M x y) (M x z))))
+        nz (Not (E I Z))
+        nd (Pi x F y F (-> (E (M x y) Z) (Or (E x Z) (E y Z))))
+        za (Pi x F (E (A Z x) x))
+        im (Pi x F (E (M I x) x))
+        am (Pi x F y F z F (E (M (A x y) z) (A (M x z) (M y z))))
+        zm (Pi x F (E (M Z x) Z))
+        mz (Pi x F (E (M x Z) Z))
+        ms (Pi j Nat x F (E (M (c (succ j)) x) (A (M (c j) x) x)))
+        restore (Pi x F y F (E (A (B x y) y) x))
+        minusZero (Pi x F (E (B x Z) x))
+        neg (Pi x F y F (E (M x (N y)) (N (M x y))))
+        nn (Pi x F (E (N (N x)) x))
+        unique (Pi x F y F (-> (E (A x y) Z) (E x (N y))))
+        factor (Pi x F y F z F (-> (E (M (B x y) z) Z) (Or (E x y) (E z Z))))
+        split (Pi x F a F y F (E (M x y) (A (M (B x a) y) (M a y))))
+        cancel (Pi r F a F b F (-> (Not (E r Z)) (E (M r a) (M r b)) (E a b)))
+    (let via (trans F)
+    (let rev (symm F)
+    (let ap (cong F F)
+    (let zip (sqZip F)
+    (let same (refl F)
+    (let D (c 3)
+    (let natural (sqNatural F c)
+    (let fixed (sqFixed F I M p)
+    (let T (fn x F (sqPower F I M x p))
+    (let R (sqRoot F Z I A M)
+    (let square (fn x F (E (M x x) D))
+    (let extract (fn x F (right (natural x) (square x)))
+    (let separate
+      (fn x F hx (square x) sameSign (E x (N x))
+        (let twice
+          (via (M (c 2) x) (A (M (c 1) x) x) Z (ms 1 x)
+            (via (A (M (c 1) x) x) (A x (N x)) Z
+              (zip A (M (c 1) x) x x (N x)
+                (via (M (c 1) x) (M I x) x
+                  (ap (fn t F (M t x)) (c 1) I (za I)) (im x))
+                sameSign) (an x)))
+          ((nd (c 2) x twice) False two
+            (fn zero (E x Z)
+              (three (via D (M x x) Z (rev (M x x) D hx)
+                (via (M x x) (M x Z) Z (ap (M x) x Z zero) (mz x))))))))
+    (let squareNeg
+      (fn x F hx (square x)
+        (via (M (N x) (N x)) (N (M (N x) x)) D (neg (N x) x)
+          (via (N (M (N x) x)) (N (N (M x x))) D
+            (ap N (M (N x) x) (N (M x x))
+              (via (M (N x) x) (M x (N x)) (N (M x x)) (mc (N x) x) (neg x x)))
+            (via (N (N (M x x))) (M x x) D (nn (M x x)) hx))))
+    (let all
+      (fn x F hx (square x) z F rz (R z)
+        (let s (A z x)
+        (let hz (extract z rz)
+        (let eq
+          (via (M z s) (A (M z z) (M z x)) (M x s) (md z z x)
+            (via (A (M z z) (M z x)) (A (M x x) (M x z)) (M x s)
+              (zip A (M z z) (M z x) (M x x) (M x z)
+                (via (M z z) D (M x x) hz (rev (M x x) D hx)) (mc z x))
+              (via (A (M x x) (M x z)) (A (M x z) (M x x)) (M x s)
+                (ac (M x x) (M x z)) (rev (M x s) (A (M x z) (M x x)) (md x z x)))))
+          ((sqCancelOr F Z I A M N domain z x s eq) (Or (E z x) (E z (N x)))
+            (inl (E z x) (E z (N x)))
+            (fn zero (E s Z) (inr (E z x) (E z (N x)) (unique z x zero))))))))
+    (let plus (Or (Residue p 1) (Residue p 11))
+    (let minus (Or (Residue p 5) (Residue p 7))
+    (let yes (-> plus (sqSign F Z I A M I p))
+    (let no (-> minus (sqSign F Z I A M (N I) p))
+    (let at (sqPowerAt F Z I A M p)
+    (pair (-> plus (sqTwo F R)) (-> minus (sqNone F R))
+      (fn good plus
+        (let hs ((left yes no signs) good)
+          ((sqExistFromSign F Z I A M N p domain char primeField n1 hs)
+            (sqTwo F R)
+            (fn x F rx (R x)
+              (let hx (extract x rx)
+              (let y (N x)
+              (let hy (squareNeg x hx)
+              (let fix (via (T y) (M I y) y (at I y ma hs hy) (im y))
+              (let scalar ((right (-> (natural y) (fixed y)) (-> (fixed y) (natural y))
+                                   (primeField y)) fix)
+                (sqBuildTwo F R x y (separate x hx) rx
+                  (pair (natural y) (square y) scalar hy) (all x hx)))))))))))
+      (fn bad minus x F rx (R x)
+        (let hs ((right yes no signs) bad)
+        (let hx (extract x rx)
+        (let fix ((left (-> (natural x) (fixed x)) (-> (fixed x) (natural x))
+                        (primeField x)) (left (natural x) (square x) rx))
+          (separate x hx
+            (via x (T x) (N x) (rev (T x) x fix)
+              (via (T x) (M (N I) x) (N x) (at (N I) x ma hs hx)
+                (via (M (N I) x) (M x (N I)) (N x) (mc (N I) x)
+                  (via (M x (N I)) (N (M x I)) (N x)
+                    (neg x I) (ap N (M x I) x (mi x))))))))))
+)))))))))))))))))))))))))))))))
+
+; Extract distinctness from zero of the second and third positive
+; scalars from the characteristic condition for p >= 4.
+(thm sqLarge
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) k Nat
+    (let p (succ (succ (succ (succ k))))
+      (-> (sqRing F Z I A M N) (sqChar F Z I A p) (sqOutcome F Z I A M p))))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) k Nat
+    (let i (succ k)
+    (let j (succ i)
+    (let n (succ j)
+    (let p (succ n)
+    (fn domain (sqRing F Z I A M N) char (sqChar F Z I A p)
+    (let c (sqCast F Z I A)
+    (let distinct (right (Eq F (c p) Z) (sqDistinct F c p) char)
+    (let nz (sqNonzero F c n distinct)
+    (let Q (fn m Nat (Not (Eq F (c (succ m)) Z)))
+    (let U (fn m Nat (Q (succ m)))
+    (let V (fn m Nat (U (succ m)))
+    (let W (fn m Nat (V (succ m)))
+    (let t (right (Q 0) (sqAll j U) (sqUncons j Q nz))
+    (let b (sqUncons i U t)
+    (let two (left (U 0) (sqAll i V) b)
+    (let three (left (V 0) (sqAll k W) (sqUncons k V (right (U 0) (sqAll i V) b)))
+    (let n1 (fn h (Eq Nat p 1) (posNotZero j (injectSucc n 0 h)))
+    ((sqArithmetic F Z I A M N j domain char) (sqOutcome F Z I A M p)
+      (fn endpoints (sqEndpoint F A p) field (sqPrimeField F Z I A M p)
+        (sqCounts F Z I A M N p domain char n1 two three field
+          (sqEulerSigns F Z I A M N p domain endpoints))))
+)))))))))))))))))))
+
+; The abstract classification. Instantiating the domain and characteristic
+; at the actual residue ring still requires proof of both hypotheses.
+(thm sqClassification
+  (Pi F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+    (-> (Prime p) (Not (Eq Nat p 2)) (Not (Eq Nat p 3))
+        (sqRing F Z I A M N) (sqChar F Z I A p) (sqOutcome F Z I A M p)))
+  (fn F Type Z F I F A (-> F F F) M (-> F F F) N (-> F F) p Nat
+      hp (Prime p) n2 (Not (Eq Nat p 2)) n3 (Not (Eq Nat p 3))
+      domain (sqRing F Z I A M N) char (sqChar F Z I A p)
+    (let R (sqOutcome F Z I A M)
+    (let goal (R p)
+    ((ltSplit 1 p (primeLarge p hp)) goal
+      (fn h (Eq Nat p 2) (absurd goal (n2 h)))
+      (fn t (Lt 2 p)
+        ((ltSplit 2 p t) goal
+          (fn h (Eq Nat p 3) (absurd goal (n3 h)))
+          (fn v (Lt 3 p)
+            (v goal
+              (fn k Nat e (Eq Nat p (succ (add k 3)))
+                (let q (succ (add k 3))
+                (subst Nat q p R (symm Nat p q e)
+                  (sqLarge F Z I A M N k domain
+                    (subst Nat p q (sqChar F Z I A) e char))))))))))))))

@@ -14,7 +14,7 @@ renders 264 observations in 17 Lean theorems. The application submits
 the first 1,536 programs to both profiles and the other 2,112 only to
 the constrained profile.
 
-The [process host](../integrated_proof.py) runs the clean and monitored
+The [process host](../integrated_proof.sh) runs the clean and monitored
 executables for each request. It returns three byte strings per request
 in schedule order, each prefixed by its little-endian 64-bit length.
 Both state strings must equal the interpreter's states. The third string
@@ -45,7 +45,7 @@ exercises the choice receipt on a small synthetic module inventory.
 It rejects 27 edits. For production commands, see the [memory
 qualification](../integrated-memory.md) and [load-pair
 experiment](../semantics_choices.md). Both use
-`integrated_proof.py --run-memory`.
+`integrated_proof.sh --run-memory`.
 
 ## Local comparison
 

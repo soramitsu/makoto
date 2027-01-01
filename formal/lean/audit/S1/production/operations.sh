@@ -23,28 +23,34 @@ compiler_digest() {
     printf '%s\n' "${result%% *}"
 }
 
+# The self-hosted compiler starts the stages in libexec/makoto beside its own
+# directory. It holds their digests, so its digest covers them.
 freeze_compiler() {
-    cp "$KAMOTSU" "$work/kamotsu"
-    chmod 0555 "$work/kamotsu"
-    KAMOTSU="$work/kamotsu"
+    local from
+    from=$(cd "$(dirname "$KAMOTSU")/.." && pwd -P)
+    mkdir -p "$work/frozen/bin"
+    cp "$KAMOTSU" "$work/frozen/bin/kamotsu"
+    chmod 0555 "$work/frozen/bin/kamotsu"
+    if [[ -d $from/libexec/makoto ]]; then
+        mkdir "$work/frozen/libexec"
+        cp -R "$from/libexec/makoto" "$work/frozen/libexec/"
+        cp "$from/bin/makotoc" "$work/frozen/bin/"
+    fi
+    KAMOTSU="$work/frozen/bin/kamotsu"
     export KAMOTSU
     digest=$(compiler_digest)
     [[ $digest =~ ^[a-f0-9]{64}$ ]]
 }
 
+# Build one of the observers of the production modules in observers/. The
+# compiler is the self-hosted one. Without a release build the C compiler
+# does not optimize the program.
 compile_observer() {
-    local source=$1 output=$2 cargo_root=$3 release=$4 mode=$5
-    local flags=(-p makoto-front -p ukehi)
-    case "$mode" in
-        linked) flags+=(-p makoto-interp -p makoto-cgen) ;;
-        production) ;;
-        *) return 2 ;;
-    esac
-    if [[ $release == 1 ]]; then flags+=(--release); fi
-    (cd "$cargo_root" && cargo build --locked --offline --message-format=json "${flags[@]}") \
-        > "$work/artifacts"
-    (cd "$cargo_root" && sh "$s1/../NativeProof/interpreter_driver.sh" \
-        "--$mode" "$work/artifacts" "$source" "$output")
+    local name=$1 output=$2 release=$3
+    local level=-O2
+    if [[ $release != 1 ]]; then level=-O0; fi
+    OPTIMIZE=${OPTIMIZE:-$level} sh "$s1/observers/build.sh" \
+        "${MAKOTO_SEED:-$s1/../../../../target/toolchain/makoto-seed}" "$output" "$name"
 }
 
 observe_case() {

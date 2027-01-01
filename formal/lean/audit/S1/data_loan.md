@@ -9,8 +9,8 @@ cover slices and ranges, which have [their own packet](data_slice.md).
 
 ## What a loan does
 
-The machine follows `bind_args` and the write-back in
-`crates/makoto-interp/src/exec.rs`.
+The machine follows `bind` and the write-back of `complete` in
+`toolchain/interp/int_exec.mkt`.
 
 * `Arg::Shared` lends the value at a place. The callee can read it and cannot
   move or change it. The box identities still belong to the caller. The
@@ -30,7 +30,7 @@ The machine follows `bind_args` and the write-back in
 
 `l[i]` and `l[j]` are different places if `i ≠ j`. Core does not decide this.
 Ukehi emits a goal of the class `disjoint` for it, in `disjoint` of
-`crates/ukehi/src/symex.rs`. For each pair of loans of one local with an
+`toolchain/obligations/ob_call.mkt`. For each pair of loans of one local with an
 exclusive one it looks at the first projection where the paths differ.
 
 | First difference | Ukehi | Here |
@@ -104,20 +104,21 @@ The validator judges every loan in the state before the call, and so does
 
 ## What is tested
 
-[data_loan.rs](data_loan.rs) adds to the programs of
-[data_call.rs](data_call.rs) directed cases for loans, and a generator that lends
+[The generator](../../../native/raw_runs/generate/calls.mkt) adds to the programs of
+[data_call](data_call.md) directed cases for loans, and seeded programs that lend
 whole locals, fields and checked elements of any depth. It records the verdict of
 the unmodified validator and the runs of the unmodified interpreter.
-[data_duty.rs](data_duty.rs) runs Ukehi on each accepted program and records the
-function, the statement and the index locals of every `disjoint` goal.
+[duty](../../../native/raw_runs/generate/duty.mkt) runs Ukehi on each accepted
+program and records the function, the statement and the index locals of every
+`disjoint` goal. All of them come from the Makoto toolchain.
 [DataLoanVM](DataLoanVM.lean) reads the same Core bytes, runs `accepts places`
 and the machine, and tests the obligation at each call that a run reaches. It
 fails if
 
 * the goals of Ukehi and `duties` differ in number, order, place or index locals
 * a run of an accepted program is ill-formed and no obligation was broken before
-* a well-formed run differs from Rust in value, fault, site or step count
-* Rust reports an internal error where Lean does not reach `invalid`
+* a well-formed run differs from the interpreter in value, fault, site or step count
+* the interpreter reports an internal error where Lean does not reach `invalid`
 * a box is lost or repeated.
 
 The corpus has 410 groups with 1200 functions. Rust accepts 236 groups, and the
@@ -161,7 +162,7 @@ validator, the interpreter or Ukehi.
   named theorem. They include a loan that stays with the caller, a skipped
   write-back, equal places, an index read from a lent local, a byte constant
   accepted as a slice of 16-bit integers, and a missing proof obligation.
-* Four changes to the Rust validator make it accept directed programs with an
+* Four changes to the Makoto validator make it accept directed programs with an
   ill-formed run. The comparison must report each of them. The changes remove the
   conflict rule, keep the variant facts after an exclusive loan, lend a place with
   a dropped part, and return an exclusive loan that is not whole.
@@ -174,32 +175,40 @@ validator, the interpreter or Ukehi.
 * Loans that enter from outside. The entry function has value parameters.
 * The proof of a `disjoint` goal, and the step from it to the premise `side`
 * Intrinsics, heap operations, tasks and ghost code other than `Assert`
-* The Rust validator, interpreter, Ukehi and compiler
+* The validator, interpreter, Ukehi and compiler
 * Termination
 
 ## Reproduction
 
 Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
 selects the comparison plan and generates the changes to the Lean proofs,
-Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
-and `leanchecker` on the path.
+[Makoto validator](../../../../toolchain/validate/val_body.mkt) and recorded
+observations. A fresh replay needs Lean 4.30.0 and `leanchecker` on the path,
+and builds the generator with `makoto-seed` from the directory `MAKOTO_TOOLS`, by
+default `target/toolchain`.
 
 ```sh
 cd formal/lean/audit/S1
-sh data_call.sh --snapshot --family loans --work /path/to/new/folder --jobs 1
-sh data_call.sh --snapshot --family loans --archive /path/to/new/folder
+sh data_call.sh --family loans --work /path/to/new/folder --jobs 1
+sh data_call.sh --family loans --archive /path/to/new/folder
 ```
 
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
-the original logs and constructs the complete report. `--snapshot`
-exports the sources from `99ee3e40` and the control plan from `64e4720f`.
-The loans report has SHA-256
-`f81cf35a43da8acd3e22122dfd0b7e40f739774aa74432a5b2541d4c08769dd8`.
-For the published archive omit `--snapshot` and supply its matching
-source tree with `--sources ROOT`. The two digests are checked separately.
+the original logs and constructs the complete report. The digests of the
+generator, the interpreter and the validator stand beside the report.
+
+A Rust generator wrote these programs first. Its report on the proofs of
+`99ee3e40` with the plan of `64e4720f` has SHA-256
+`f81cf35a43da8acd3e22122dfd0b7e40f739774aa74432a5b2541d4c08769dd8`
+and contains a digest of each generated file. On 2027-01-01 the files of the
+Makoto generator gave the same report. That comparison took over the lines on
+the rejected proofs, which were not run again, and did not run `leanchecker`.
+[counts.txt](../../../native/raw_runs/generate/counts.txt) and
+[controls.txt](../../../native/raw_runs/generate/controls.txt) keep digests of
+these files, and [the test](../../../native/raw_runs/generate/test.sh) compares them.
 
 `--work` replays all modules, also those of `data_call`, and runs the comparisons
-and all controls. `--archive` needs neither Rust nor Lean.
+and all controls. `--archive` needs no Lean.
 
 The historical report digest applies to its original source and controls.
 The current proof controls include the new byte-constant test. See the

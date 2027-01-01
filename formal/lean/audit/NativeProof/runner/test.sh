@@ -86,57 +86,53 @@ bash "$here/lowering.sh" field_slice --mutations
 bash "$here/lowering.sh" intern_cases --mutations
 bash "$here/lowering.sh" scoped_render
 
-# Both tables come from live Rust methods. Refuse recursive assignment,
-# reading an unrelated gate, a new state field or a changed fork sequence.
+# Both tables come from the live expansion. Refuse a recursive assignment,
+# reading an unrelated gate, another queue or a changed sequence of a split.
 bash "$here/lowering.sh" worklist_table
 bash "$here/lowering.sh" scheduler
-lower="$here/../../../../crates/kamotsu/src/native_proof/lower.rs"
-for edit in 's/self.changed.push(id);/self.assign(id, value);/' \
-            's/match formulas\[id\]/match formulas[a]/' \
-            's/self.changed.push(id);/self.other.push(id);/' \
-            's/cases.push(other);/cases.push(case);/'; do
-    sed "$edit" "$lower" > lower.rs
+expand="$here/../../../../toolchain/nativeproof/np_expand.mkt"
+for edit in 's/push(&mut c.changed,id);/let _again = assign(\&mut c,id,value);/' \
+            's/let k = f.list\[at\];/let k = f.list[f.list[at+1] as usize];/' \
+            's/push(&mut c.changed,id);/push(\&mut c.rows,id);/' \
+            's/            save(&c,&mut stack);/            c.known[a as usize] = first; save(\&c,\&mut stack);/'; do
+    sed "$edit" "$expand" > np_expand.mkt
+    if cmp -s "$expand" np_expand.mkt; then echo "The change $edit has no effect" >&2; exit 1; fi
+    # Only the digests refuse the copy, since the tables have valid shapes.
+    for file in base neg iff fork; do
+        { for i in {1..30}; do echo '[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]'; done
+          echo '[0, 0, 0, 0, 0, 0]'; } > "$file"
+    done
     reject "$NATIVE_PROOF_AUDIT" worklist 0 0
 done
+cp "$expand" np_expand.mkt
+"$NATIVE_PROOF_AUDIT" worklist 0 0 > /dev/null
 
 # The slice model must be derived from the operands. Change one comparison
 # and require a corresponding change to the disposable Lean definition.
-crates="$here/../../../../crates"
-native="$crates/kamotsu/src/native_proof"
-cp "$native/linear4.rs" "$crates/ukehi/src/term.rs" "$here/VectorSlice.lean" .
-cp "$here/runner/constructors.txt" "$here/runner/vector_slice."{txt,tsv} .
-sed 's/lt(lo.clone(), hi.clone())/le(lo.clone(), hi.clone())/' \
-    "$native/linear4/vector_slice.rs" > vector_slice.rs
+toolchain="$here/../../../../toolchain"
+native="$toolchain/nativeproof"
+cp "$native/"np_{goal,prep,term,num}.mkt "$toolchain/obligations/ob_term.mkt" .
+cp "$here/VectorSlice.lean" "$here/runner/"{reviewed,vector_slice}.tsv .
+sed 's/(< $1 $2)/(<= $1 $2)/' "$native/np_windows.mkt" > np_windows.mkt
 reject "$NATIVE_PROOF_AUDIT" vector_slice 0
 sed 's/(lo < hi)/(lo ≤ hi)/' "$here/VectorSlice.lean" > VectorSlice.lean
 "$NATIVE_PROOF_AUDIT" vector_slice 0
-sed 's/lt(lo.clone(), hi.clone())/le(lo.clone(), hi.clone(), int(0))/' \
-    "$native/linear4/vector_slice.rs" > vector_slice.rs
+sed 's/(< $1 $2)/(<= $1 $2 $0)/' "$native/np_windows.mkt" > np_windows.mkt
+reject "$NATIVE_PROOF_AUDIT" vector_slice 0
+# A constructor behind the rule is part of the reviewed text.
+cp "$native/np_windows.mkt" "$here/VectorSlice.lean" .
+"$NATIVE_PROOF_AUDIT" vector_slice 0
+sed 's/assert parts.len() == 3; return mk(INFIX/return mk(INFIX/' \
+    "$toolchain/obligations/ob_term.mkt" > ob_term.mkt
 reject "$NATIVE_PROOF_AUDIT" vector_slice 0
 
 # A renderer change outside the four choices must also be detected.
-cp "$here/ScopedRender.lean" "$here/runner/renderer.txt" "$here/runner/scoped_render.tsv" .
-sed 's/self.env.bound.get(\&b.0)/self.env.bound.get(\&b.1)/' "$crates/ukehi/src/render.rs" > render.rs
+cp "$here/ScopedRender.lean" "$toolchain/obligations/"ob_{term,world,render}.mkt .
+"$NATIVE_PROOF_AUDIT" scoped_render 0 > /dev/null
+sed 's/if e.ids\[i\] == id {/if e.ids[i] <= id {/' "$toolchain/obligations/ob_render.mkt" > ob_render.mkt
 reject "$NATIVE_PROOF_AUDIT" scoped_render 0
 
-# A writer probe alone cannot reveal a changed digest field or a truncated
-# observation table. Exercise the digest constants, encoder and each caller.
-base="$here/../../../../crates/makoto-base/src"
-cp "$base/canon.rs" "$base/digest.rs" "$here/runner/paths.txt" .
-"$NATIVE_PROOF_AUDIT" writer 0 > writer.rs
-for edit in 's/b"sha256:"/b"sha257:"/' \
-            's/PREFIX.len() + 64/PREFIX.len() + 63/' \
-            's/0123456789abcdef/0123456789ABCDEF/' \
-            's/\[PREFIX.len()\.\./[0../' \
-            's/f\.write_str(self\.render.*$/f.write_str(\&self.to_hex())/' \
-            's/s\.serialize_str(self\.render.*$/s.serialize_str(\&self.to_hex())/'; do
-    sed "$edit" "$base/digest.rs" > digest.rs
-    if cmp -s "$base/digest.rs" digest.rs; then
-        echo "Digest writer mutation did not apply: $edit" >&2
-        exit 1
-    fi
-    reject "$NATIVE_PROOF_AUDIT" writer 0
-done
+# A truncated observation of the string writer is no table.
 printf '0 5c7530303030\ncount 1112064\n' > observed
 reject "$NATIVE_PROOF_AUDIT" table
 

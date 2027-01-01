@@ -1,0 +1,485 @@
+// Checks of `ml_outlier_near`: the local outlier factor and the distance to a neighbour. The
+// program draws grids with many equal distances and equal rows, and writes the data with every
+// result to `near.txt` in the directory named by argument 1. `verify.py` follows the definition
+// over all pairs of rows. Each case runs with the three search methods, which must agree to the
+// bit. Properties that need no reference are checked here.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_outlier;
+mod ml_outlier_near;
+mod ml_outlier_reach;
+mod ml_outlier_samples;
+mod ml_outlier_tables;
+mod ml_outlier_text;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_files::write_file;
+use ml_matrix::Matrix;
+use ml_neighbors::Method;
+use ml_neighbors_metric::Metric;
+use ml_outlier::{Cut, Flagged, spread};
+use ml_outlier_near::{
+    Local,
+    distance_cut_default,
+    factor_cut_default,
+    local_outlier_factor,
+    local_outlier_factor_present,
+    neighbour_distance,
+    neighbour_distance_present,
+};
+use ml_outlier_samples::pick;
+use ml_outlier_tables::{reordered, table};
+use ml_outlier_text::{counts, floats, record, same_counts, same_floats, same_record, steps_apart};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut b = Buffer::new();
+    for k in 0..1200usize {
+        near_case(&mut r, &mut b, k, 2 + (k *% 11) % 39)?;
+    }
+    let text = b.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, "/near.txt")?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    for k in 0..8usize {
+        large_case(&mut r, k)?;
+    }
+    for k in 0..200usize {
+        properties(&mut r, k)?;
+    }
+    refusals(&mut r)?;
+    copies(&mut r)?;
+    two_densities(&mut r)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..10usize {
+        near_case(&mut r, &mut b, k, 4 + k)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)?;
+    copies(&mut r)
+}
+
+// ---- Tables ----
+
+fn fill_grid(x: &mut [f64], wide: usize, parts: f64, r: &mut Rng) {
+    for i in 0..x.len() {
+        let k = pick(&mut r, wide);
+        x[i] = k as% f64 / parts;
+    }
+}
+
+/// Points of a grid with `wide` steps in each direction, so that many are equal.
+fn grid(rows: usize, cols: usize, wide: usize, parts: f64, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = ml_matrix::zeros(rows, cols)?;
+    fill_grid(&mut m.data, wide, parts, &mut r);
+    Ok(m)
+}
+
+/// Kinds 0 to 3 are grids of 2, 3, 5 and 40 steps, kind 4 one of 9 steps of 1/8, and kind 5
+/// normal numbers.
+fn drawn(kind: usize, rows: usize, cols: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let steps = [2usize, 3, 5, 40, 9];
+    if kind < 5 {
+        let parts = if kind == 4 { 8.0 } else { 1.0 };
+        return grid(rows, cols, steps[kind], parts, &mut r);
+    }
+    table(0, rows, cols, &mut r)
+}
+
+fn metric_of(k: usize) -> Metric {
+    if k == 1 {
+        return Metric::Manhattan;
+    }
+    if k == 2 {
+        return Metric::Chebyshev;
+    }
+    Metric::Euclidean
+}
+
+// ---- Cases for the script ----
+
+fn same_result(a: &Result<Local, Error>, b: &Result<Local, Error>) -> bool {
+    match a {
+        Ok(s) => match b {
+            Ok(t) => same_record(&s.flagged, &t.flagged)
+                && same_floats(&s.reach, &t.reach)
+                && same_floats(&s.density, &t.density)
+                && same_counts(&s.neighbours, &t.neighbours),
+            Err(_) => false,
+        },
+        Err(_) => match b {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    }
+}
+
+fn chosen_cut(r: &mut Rng) -> Cut {
+    let k = pick(&mut r, 4);
+    if k == 0 {
+        return Cut::Share(0.1);
+    }
+    if k == 1 {
+        return Cut::At(1.0);
+    }
+    factor_cut_default()
+}
+
+fn write_cut(b: &mut Buffer, cut: Cut)
+    uses alloc
+{
+    let v = match cut {
+        Cut::At(t) => [0.0, t],
+        Cut::Each(p) => [1.0, p],
+        Cut::Any(p) => [2.0, p],
+        Cut::Share(p) => [3.0, p],
+    };
+    floats(&mut b, "cut", &v);
+}
+
+fn near_case(r: &mut Report, b: &mut Buffer, k: usize, rows: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 300);
+    let kind = k % 6;
+    let cols = 1 + (k / 6) % 3;
+    let way = (k / 18) % 3;
+    let x = drawn(kind, rows, cols, &mut g)?;
+    let more = pick(&mut g, if rows > 9 { 9 } else { rows });
+    let near = more +% 1;
+    let head = [k, kind, rows, cols, near, way];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &x.data);
+    let cut = chosen_cut(&mut g);
+    write_cut(&mut b, cut);
+    let m = metric_of(way);
+    let one = local_outlier_factor(&x, near, &m, Method::Brute, cut);
+    let two = local_outlier_factor(&x, near, &m, Method::KdTree, cut);
+    let three = local_outlier_factor(&x, near, &m, Method::BallTree, cut);
+    r.expect("a k-d tree gives the bits of brute force", same_result(&one, &two));
+    r.expect("a ball tree gives the bits of brute force", same_result(&one, &three));
+    match one {
+        Ok(l) => {
+            let good = [1usize];
+            counts(&mut b, "result", &good);
+            record(&mut b, &l.flagged);
+            floats(&mut b, "reach", &l.reach);
+            floats(&mut b, "density", &l.density);
+            counts(&mut b, "neighbours", &l.neighbours);
+            let d = neighbour_distance(&x, near, &m, Method::KdTree, Cut::Share(0.2))?;
+            r.expect("the score is the k-distance", same_floats(&d.scores, &l.reach));
+            counts(&mut b, "far_rows", &d.rows);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, "result", &bad);
+        }
+    }
+    Ok(())
+}
+
+/// Tables with thousands of rows, where trees have several levels.
+fn large_case(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 9000);
+    let steps = [6usize, 12, 40, 400];
+    let x = if k < 4 {
+        grid(3000, 3, steps[k % 4], 1.0, &mut g)?
+    } else {
+        table(1, 3000, 2 +% k, &mut g)?
+    };
+    let m = metric_of(k % 3);
+    let cut = factor_cut_default();
+    let one = local_outlier_factor(&x, 20, &m, Method::Brute, cut);
+    let two = local_outlier_factor(&x, 20, &m, Method::KdTree, cut);
+    let three = local_outlier_factor(&x, 20, &m, Method::BallTree, cut);
+    r.expect("3000 rows, k-d tree", same_result(&one, &two));
+    r.expect("3000 rows, ball tree", same_result(&one, &three));
+    Ok(())
+}
+
+// ---- Properties ----
+
+fn change(x: &mut [f64], times: f64, plus: f64) {
+    for i in 0..x.len() {
+        x[i] = x[i] * times + plus;
+    }
+}
+
+fn gather(xs: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < xs.len() {
+            out[i] = xs[order[i]];
+        }
+    }
+}
+
+fn scatter_rows(x: &Matrix, rows: &[usize], n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut wide = ml_matrix::constant(n, x.cols, NAN)?;
+    for i in 0..rows.len() {
+        if i < x.rows {
+            let row = ml_matrix::row(&x, i)?;
+            ml_matrix_parts::put_row(&mut wide, rows[i], &row)?;
+        }
+    }
+    Ok(wide)
+}
+
+fn properties(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 50000);
+    let more = pick(&mut g, 60);
+    let rows = more +% 12;
+    let x = drawn(k % 5, rows, 1 + k % 3, &mut g)?;
+    let m = Metric::Euclidean;
+    let cut = factor_cut_default();
+    let how = Method::KdTree;
+    let a = local_outlier_factor(&x, 5, &m, how, cut)?;
+    let mut y = ml_matrix::copied(&x)?;
+    change(&mut y.data, 4.0, 0.0);
+    let b = local_outlier_factor(&y, 5, &m, how, cut)?;
+    r.expect("four times the data", same_record(&a.flagged, &b.flagged));
+    let mut z = ml_matrix::copied(&x)?;
+    change(&mut z.data, 1.0, 1000.0);
+    let c = local_outlier_factor(&z, 5, &m, how, cut)?;
+    r.expect("shifted data", same_record(&a.flagged, &c.flagged));
+    let order = permutation(rows, &mut g)?;
+    let mixed = reordered(&x, &order)?;
+    let d = local_outlier_factor(&mixed, 5, &m, how, cut)?;
+    let mut wanted = filled(rows, 0.0)?;
+    gather(&a.flagged.scores, &order, &mut wanted);
+    r.expect("rows in another order", steps_apart(&wanted, &d.flagged.scores) <= 2);
+    // Every second row of a longer table is missing.
+    let n = rows *% 2;
+    let mut places: Vec<usize> = vec_new();
+    for i in 0..rows {
+        push(&mut places, i *% 2)?;
+    }
+    let wide = scatter_rows(&x, &places, n)?;
+    let e = local_outlier_factor_present(&wide, 5, &m, how, cut)?;
+    let s = spread(&a.flagged, &places, n)?;
+    r.expect("missing rows", same_record(&s, &e.flagged) && e.flagged.missing == rows);
+    let one = distance_cut_default();
+    let f = neighbour_distance(&x, 5, &m, how, one)?;
+    let h = neighbour_distance_present(&wide, 5, &m, how, one)?;
+    let t = spread(&f, &places, n)?;
+    r.expect("missing rows of the distance", same_record(&t, &h));
+    Ok(())
+}
+
+fn refuses(x: &Matrix, k: usize, cut: Cut) -> bool
+    uses alloc
+{
+    let m = Metric::Euclidean;
+    let a = match local_outlier_factor(&x, k, &m, Method::Brute, cut) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    let b = match neighbour_distance(&x, k, &m, Method::Brute, cut) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    a && b
+}
+
+/// Put a number in a cell that exists.
+fn set(m: &mut Matrix, i: usize, j: usize, v: f64) {
+    if ml_matrix::is_valid(&m) && i < m.rows && j < m.cols {
+        ml_matrix::put(&mut m, i, j, v);
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1);
+    let mut x = grid(6, 2, 5, 1.0, &mut g)?;
+    let at = Cut::At(1.5);
+    r.expect("no neighbours", refuses(&x, 0, at));
+    r.expect("as many neighbours as rows", refuses(&x, 6, at));
+    r.expect("one neighbour less than rows", !refuses(&x, 5, at));
+    r.expect("no test at a level", refuses(&x, 2, Cut::Each(0.05)));
+    r.expect("no test for all rows", refuses(&x, 2, Cut::Any(0.05)));
+    r.expect("a negative threshold", refuses(&x, 2, Cut::At(-1.0)));
+    let single = grid(1, 2, 5, 1.0, &mut g)?;
+    r.expect("a single row", refuses(&single, 1, at));
+    set(&mut x, 2, 0, 1e308);
+    set(&mut x, 3, 0, -1e308);
+    r.expect("a distance that overflows", refuses(&x, 5, at));
+    set(&mut x, 3, 0, INFINITY);
+    r.expect("an infinity", refuses(&x, 2, at));
+    set(&mut x, 3, 0, NAN);
+    r.expect("a missing number", refuses(&x, 2, at));
+    Ok(())
+}
+
+/// Six equal rows, and three more: the density of the six is infinite for up to 5 neighbours.
+fn copies(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut x = ml_matrix::constant(9, 1, 2.0)?;
+    ml_matrix::put(&mut x, 6, 0, 3.0);
+    ml_matrix::put(&mut x, 7, 0, 7.0);
+    ml_matrix::put(&mut x, 8, 0, 8.0);
+    let m = Metric::Euclidean;
+    let l = local_outlier_factor(&x, 2, &m, Method::Brute, Cut::At(1.5))?;
+    // Row 7 has the neighbours 8 and 6, row 8 has 7 and 6, and row 6 has the six equal ones.
+    let reach = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 4.0, 5.0];
+    r.expect("distances with equal rows", same_floats(&l.reach, &reach));
+    let sizes = [5usize, 5, 5, 5, 5, 5, 6, 2, 2];
+    r.expect("neighbours with equal rows", same_counts(&l.neighbours, &sizes));
+    // m is 0 for the six, 1 for row 6, (5 + 4) / 2 for row 7 and (4 + 5) / 2 for row 8.
+    let scores = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, INFINITY, 2.75, 2.75];
+    r.expect("factors with equal rows", same_floats(&l.flagged.scores, &scores));
+    let still = ml_matrix::constant(5, 3, 2.0)?;
+    let s = local_outlier_factor(&still, 2, &m, Method::KdTree, Cut::At(1.0))?;
+    let ones = [1.0, 1.0, 1.0, 1.0, 1.0];
+    r.expect("all rows equal", same_floats(&s.flagged.scores, &ones) && s.flagged.rows.len() == 0);
+    Ok(())
+}
+
+fn rank_of(scores: &[f64], row: usize) -> usize {
+    let mut n: usize = 0;
+    if row < scores.len() {
+        for i in 0..scores.len() {
+            if scores[i] > scores[row] {
+                n = n +% 1;
+            }
+        }
+    }
+    n +% 1
+}
+
+fn say_ranks(k: usize, factor: usize, distance: usize)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("a row beside a dense group, set ");
+    b.uint(k as u64);
+    b.text(": rank by the factor ");
+    b.uint(factor as u64);
+    b.text(", by the distance ");
+    b.uint(distance as u64);
+    b.byte(10);
+    match b.finish() {
+        Ok(text) => print_bytes(&text),
+        Err(_) => {}
+    }
+}
+
+/// A dense group of 100 rows with one row beside it, and a loose group of 100 rows. The distance
+/// to a neighbour is larger in the loose group, and the factor finds the single row.
+fn two_densities(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..5usize {
+        let mut g = seeded(k as u64 +% 77);
+        let mut x = table(0, 201, 2, &mut g)?;
+        shrink_group(&mut x.data);
+        let m = Metric::Euclidean;
+        let l = local_outlier_factor(&x, 10, &m, Method::KdTree, factor_cut_default())?;
+        let d: Flagged = neighbour_distance(&x, 10, &m, Method::KdTree, Cut::Share(0.05))?;
+        let a = rank_of(&l.flagged.scores, 200);
+        let b = rank_of(&d.scores, 200);
+        say_ranks(k, a, b);
+        r.expect("the factor puts the row first", a == 1 && b > 10);
+    }
+    Ok(())
+}
+
+/// Rows 0 to 99 become a dense group at 0, rows 100 to 199 a loose one at 100, and row 200 stands
+/// half a unit from the dense group.
+fn shrink_group(x: &mut [f64]) {
+    for i in 0..x.len() {
+        let row = i / 2;
+        if row < 100 {
+            x[i] = x[i] * 0.02;
+        } else {
+            if row < 200 {
+                x[i] = x[i] * 4.0 + 100.0;
+            } else {
+                x[i] = 0.35;
+            }
+        }
+    }
+}

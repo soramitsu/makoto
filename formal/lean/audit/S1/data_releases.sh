@@ -1,31 +1,24 @@
 #!/usr/bin/env bash
 # Process boundary for the three direct-certificate releases. The original
 # Ofuda determines which evidence is passed to the independent observer.
-data_inventory() {
-    local source=$1 dest=$2
-    (
-        cd "$source"
-        find Cargo.toml Cargo.lock crates std formal/lean formal/saniwa \
-            -name '.*' -prune -o -type f -print0
-    ) >"$job/files"
-    "$S1_DATA" versioned "$source" "$job/files" "$job/version" >"$dest"
-}
 
+# Freeze the sources of the toolchain and build it there. The two parts of the
+# audits hold the Core of the arithmetic checker and the build of the observer.
 build_tools() (
+    seed=$(production_compiler)
     mkdir -p "$compiler"
     (
         cd "$source_root"
-        tar --exclude=.git --exclude=target --exclude=.lake --exclude=audit \
-            -cf - Cargo.toml Cargo.lock crates std examples formal/lean formal/saniwa
+        tool_sources "$source_root" >"$job/listed"
+        {
+            grep -v '^toolchain/\|^std/' "$job/listed"
+            printf '%s\n' std toolchain formal/lean/audit/NativeProof/production \
+                formal/lean/audit/NativeProof/scalar_sources/fixture/core.json
+        } >"$job/copied"
+        tar -cf - -T "$job/copied"
     ) | (cd "$compiler" && tar -xf -)
     cd "$compiler"
-    mkdir -p crates/ukehi/examples
-    cp "$here/data_goal.rs" crates/ukehi/examples/
-    export CARGO_TARGET_DIR=$compiler/target
-    cargo build -q -j2 --release --locked --offline -p kamotsu --bin kamotsu
-    cargo build -q -j2 --release --locked --offline -p makotoc --bin makotoc
-    cargo test -q -j2 --release --locked --offline -p kamotsu --lib --no-run
-    cargo build -q -j2 --release --locked --offline -p ukehi --example data_goal
+    JOBS=2 sh toolchain/driver/build.sh "$seed" "$compiler/target/release"
 )
 
 release_data() {
@@ -41,6 +34,7 @@ release_data() {
     "$S1_DATA" emitted "$logs/emitted" >"$out/core.json"
     cp "$folder/$name.ofuda" "$out/ofuda.json"
     "$S1_DATA" released "$folder/$name.evidence" "$out" >"$logs/ids"
+    same_build "$pkg/Kamotsu.lock" "$archive/toolchain.json"
     export_traces "$pkg" "$out" "$logs/ids"
 }
 
@@ -54,21 +48,22 @@ false_contract() {
 }
 
 capture_data() {
-    local name harness release
-    printf '%s' "$(rustc -vV)" >"$job/version"
+    local name release
     mkdir -p "$archive/corpus"
-    data_inventory "$source_root" "$archive/toolchain.json"
+    tool_inventory "$source_root" "$archive/toolchain.json"
     if [[ ! $compiler ]]; then compiler=$work/source; build_tools; fi
     compiler=$(cd "$compiler" && pwd -P)
-    release=$compiler/target/release
-    cmp "$compiler/crates/ukehi/examples/data_goal.rs" "$here/data_goal.rs"
+    release=$compiler/target/release/bin
     source_inventory "$compiler" "$archive/toolchain.json" "$job/compiler"
-    select_harness "$release"
+    build_replay
     for name in steps product chain; do release_data "$name"; done
     false_contract twice main::twice#s8.postcondition.1
     false_contract product main::product#s13.postcondition.1
     false_contract next main::next#s0.overflow.1
-    (cd "$work" && "$release/examples/data_goal" "$archive/corpus")
+    # The corpus has the obligations of the Makoto modules of the same tree.
+    OPTIMIZE=${OPTIMIZE:--O2} sh "$here/observers/build.sh" \
+        "$(production_compiler)" "$job/programs" programs "$source_root"
+    "$job/programs" "$archive/corpus" "$here/observers/programs.txt"
 }
 
 steps_sources() {

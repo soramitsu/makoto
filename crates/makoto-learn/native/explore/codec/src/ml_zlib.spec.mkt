@@ -1,0 +1,49 @@
+use ml_buffer::Buffer;
+use ml_deflate::Level;
+use ml_error::Error;
+
+/// Append a zlib stream (RFC 1950) of `data` to `out`: a header of two bytes, the DEFLATE
+/// stream and the Adler-32. A PDF stream with the filter `FlateDecode` and the image data of
+/// a PNG file have this form. A refused allocation sets `out.full`.
+pub fn append(out: &mut Buffer, data: &[u8], level: Level)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example append(
+    Buffer { data: [], full: false } => Buffer { data: [120, 156, 3, 0, 0, 0, 0, 1], full: false },
+    [],
+    Level::Default,
+);
+example append(
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+    [],
+    Level::Default,
+) forbids ();
+
+/// The zlib stream of `data`.
+pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 2,
+        Err(_) => true,
+    };
+
+example compress([], Level::Default) == Ok([120, 156, 3, 0, 0, 0, 0, 1]);
+example compress([], Level::Default) != Ok([]);
+
+/// Decode a zlib stream that fills `data`. `limit` bounds the length of the result.
+///
+/// `Error::Format` holds the position of what is wrong: the header, the DEFLATE stream, a
+/// checksum that does not match, or bytes behind the checksum. It is `data.len()` for a
+/// stream that ends too early. A stream that needs a preset dictionary is refused at position
+/// 1. `Error::Limit` means that the result is longer than `limit`.
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= limit,
+        Err(_) => true,
+    }
+    ensures data.len() < 7 ==> is_err(result);
+
+example decompress([120, 156, 115, 4, 0, 0, 66, 0, 66], 10) == Ok([65]);
+example decompress([120, 156, 3, 0, 0, 0], 10) != Ok([]);

@@ -1,0 +1,589 @@
+// Fuse adjacent reductions, and an array producer with its reduction.
+//
+// Every dimension runs its index from zero to the same length by one. An
+// independent reduction writes only locals of its own and one accumulator.
+// In a producer the write of element i comes before all reads at i, and the
+// later iterations write other elements. Grouping by the index thus keeps
+// the order within each traversal, also for an empty dimension.
+//
+// Arithmetic must be total. Reads use the current index into the source of
+// the length or into fixed arrays. All loops of a group have the same first
+// possible fault of an index, so the first loop still reaches it first. No
+// contract and no bound of the length takes part.
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_INDEX;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::TY_ARRAY;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_model::Heap;
+use lcmp_model::Ids;
+use lcmp_model::FUEL;
+use lcmp_control::Skeleton;
+use lcmp_code::cell;
+use lcmp_code::kind;
+use lcmp_code::body;
+use lcmp_code::rebuild;
+use lcmp_code::zeros;
+
+// A rewrite is a row of numbers. LIMIT is stored plus one.
+pub const FUNCTION: usize = 0;
+pub const FIRST: usize = 1;
+pub const DEPTH: usize = 2;
+pub const LEVELS: usize = 3;
+pub const COUNT: usize = 4;
+pub const SUMS: usize = 5;
+pub const LINKS: usize = 6;
+pub const CHECKS: usize = 7;
+pub const LIMIT: usize = 8;
+pub const ROW: usize = 9;
+
+const BUDGET: usize = 4000000;
+
+pub struct Fusion { pub rest: Skeleton, pub rows: Vec<u64>, pub reservations: usize }
+
+// A dimension: its index, the source of its length and three locals that
+// only its guard and its increment use.
+const INDEX: usize = 0;
+const SOURCE: usize = 1;
+const OWN: usize = 2;
+const AXIS: usize = 5;
+
+// A loop nest that can take part, a row of numbers. It writes the local
+// TARGET, one element of it at a time if ELEMENT is one.
+const AXES: usize = 0;
+const RANK: usize = 1;
+const ELEMENT: usize = 2;
+const TARGET: usize = 3;
+const TESTED: usize = 4;
+const BOUND: usize = 5;
+const LANE: usize = 6;
+
+// Groups of one block: the first statement, the ordinal of its loop, the
+// first lane and the number of lanes.
+const GROUP: usize = 4;
+
+struct Pass {
+    ids: Ids, total: Vec<u64>, f: u64, locals: u64, function: usize, budget: usize, rows: Vec<u64>,
+    // All dimensions, all lanes, and for each lane the uses of every local
+    // and whether an element of it is read.
+    axes: Vec<u64>, lanes: Vec<u64>, touches: Vec<u64>, loads: Vec<u64>,
+}
+
+// The intervals of one iteration that starts with any accumulator. They
+// hold only for new scalar locals, and nothing else changes before the store.
+// The greatest value of a known local is in two words.
+struct Check { defined: Vec<u64>, known: Vec<u64>, high: Vec<u64>, low: Vec<u64>, checked: Vec<u64>, loads: Vec<u64>, limit: u64, from: usize }
+
+fn bound(c: &Check, id: usize) -> u128 { ((c.high[id] as u128) << 64)+(c.low[id] as u128) }
+fn keep(c: &mut Check, id: usize, value: u128) {
+    c.high[id] = (value >> 64) as u64;
+    c.low[id] = (value & (u64::MAX as u128)) as u64;
+}
+
+fn axis_field(w: &Pass, i: usize, field: usize) -> u64 { w.axes[i*AXIS+field] }
+fn lane(w: &Pass, i: usize, field: usize) -> u64 { w.lanes[i*LANE+field] }
+
+// Recognize `let i: usize = 0; while i < source.len() { ...; i = i+1; }`.
+// The increment cannot overflow after a true test. The steps are all but the
+// last two statements of the body.
+fn axis(q: &Image, locals: u64, first: u64, second: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    let rv = lcmp_code::let_rv(&q,first);
+    if rv == 0 || tag(&q,rv) != RVALUE_USE || kind(&q,second) != STMTKIND_WHILE { return false; }
+    let index = lcmp_code::let_dst(&q,first);
+    let zero = match lcmp_code::unsigned(&q,payload(&q,rv)) { Some(v) => v, None => 1u128 };
+    let ty = item(&q,locals,index as usize);
+    if zero != 0 || tag(&q,ty) != TY_INT || payload(&q,ty) != INTTY_USIZE { return false; }
+    let a = body(&q,second);
+    let head = get(&q,a,STMTWHILE_HEAD);
+    let code = get(&q,a,STMTWHILE_BODY);
+    let cond = get(&q,a,STMTWHILE_COND);
+    if len(&q,head) != 2 || len(&q,code) < 4 { return false; }
+    let measured = lcmp_code::let_rv(&q,item(&q,head,0));
+    let compared = lcmp_code::let_rv(&q,item(&q,head,1));
+    if measured == 0 || compared == 0 || tag(&q,measured) != RVALUE_LEN || tag(&q,compared) != RVALUE_BINARY { return false; }
+    let length = lcmp_code::let_dst(&q,item(&q,head,0));
+    let flag = lcmp_code::let_dst(&q,item(&q,head,1));
+    let source = lcmp_code::whole(&q,payload(&q,measured));
+    if source == 0 { return false; }
+    let base = tag(&q,item(&q,locals,(source-1) as usize));
+    let b = payload(&q,compared);
+    if (base != TY_ARRAY && base != TY_SLICE) || get(&q,b,RVBINARY_OP) != BINOP_LT || !lcmp_code::copies(&q,get(&q,b,RVBINARY_LHS),index)
+        || !lcmp_code::copies(&q,get(&q,b,RVBINARY_RHS),length) || !lcmp_code::copies(&q,cond,flag) { return false; }
+    let n = len(&q,code);
+    let add = item(&q,code,n-2);
+    let advance = item(&q,code,n-1);
+    let sum = lcmp_code::let_rv(&q,add);
+    if sum == 0 || tag(&q,sum) != RVALUE_BINARY || kind(&q,advance) != STMTKIND_ASSIGN { return false; }
+    let next = lcmp_code::let_dst(&q,add);
+    let s = payload(&q,sum);
+    let one = match lcmp_code::unsigned(&q,get(&q,s,RVBINARY_RHS)) { Some(v) => v, None => 0u128 };
+    if get(&q,s,RVBINARY_OP) != BINOP_ADD || !lcmp_code::copies(&q,get(&q,s,RVBINARY_LHS),index) || one != 1 { return false; }
+    let c = body(&q,advance);
+    if lcmp_code::whole(&q,get(&q,c,STMTASSIGN_PLACE)) != index+1 || !lcmp_code::copies(&q,get(&q,c,STMTASSIGN_SRC),next) { return false; }
+    append(&mut out,index);
+    append(&mut out,source-1);
+    append(&mut out,length);
+    append(&mut out,flag);
+    append(&mut out,next);
+    true
+}
+
+fn greatest(q: &Image, locals: u64, id: u64) -> Option<u128> {
+    let t = item(&q,locals,id as usize);
+    if tag(&q,t) != TY_INT || core_types::int_signed(payload(&q,t)) { return None; }
+    Some(u128::MAX >> (128-core_types::int_bits(payload(&q,t))))
+}
+
+fn upper(q: &Image, locals: u64, c: &Check, o: u64) -> Option<u128> {
+    if !lcmp_code::is_copy(&q,o) { return lcmp_code::unsigned(&q,o); }
+    let id = payload(&q,o);
+    if c.known[id as usize] == 1 { return Some(bound(&c,id as usize)); }
+    greatest(&q,locals,id)
+}
+
+fn assign(q: &Image, locals: u64, c: &mut Check, dst: u64, rv: u64) -> Option<bool> {
+    c.defined[dst as usize] = 1;
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    let mut high = 0u128;
+    if k == RVALUE_USE { high = upper(&q,locals,&c,a)?; }
+    else if k == RVALUE_LOAD {
+        let proj = get(&q,a,PLACE_PROJ);
+        let base = get(&q,a,PLACE_LOCAL);
+        if len(&q,proj) != 1 || tag(&q,item(&q,proj,0)) != PROJ_INDEX { return None; }
+        if c.checked[payload(&q,item(&q,proj,0)) as usize] != base+1 { return None; }
+        c.loads[base as usize] = 1;
+        high = greatest(&q,locals,dst)?;
+    }
+    else if k == RVALUE_CAST {
+        high = upper(&q,locals,&c,get(&q,a,RVCAST_ARG))?;
+        if get(&q,a,RVCAST_WRAPPING) == 1 { high = greatest(&q,locals,dst)?; }
+    }
+    else if k == RVALUE_BINARY {
+        let x = upper(&q,locals,&c,get(&q,a,RVBINARY_LHS))?;
+        let y = upper(&q,locals,&c,get(&q,a,RVBINARY_RHS))?;
+        let op = get(&q,a,RVBINARY_OP);
+        if op == BINOP_ADD { if x > u128::MAX-y { return None; } high = x+y; }
+        else if op == BINOP_MUL { if y != 0 && x > u128::MAX/y { return None; } high = x*y; }
+        else if op == BINOP_ADDWRAP || op == BINOP_SUBWRAP || op == BINOP_MULWRAP || op == BINOP_BITAND || op == BINOP_BITOR || op == BINOP_BITXOR {
+            high = greatest(&q,locals,dst)?;
+        }
+        else if op >= BINOP_EQ && op <= BINOP_GE { return Some(true); }
+        else { return None; }
+    }
+    else { return None; }
+    let most = greatest(&q,locals,dst)?;
+    if high > most { return None; }
+    c.known[dst as usize] = 1;
+    keep(&mut c,dst as usize,high);
+    Some(true)
+}
+
+// Narrow the compared local in one arm of a test. An arm can introduce
+// values and cannot change those from before it.
+fn arm(q: &Image, locals: u64, c: &mut Check, previous: u64, cond: u64, code: u64, yes: bool) -> Option<bool> {
+    let rv = lcmp_code::let_rv(&q,previous);
+    if rv == 0 || tag(&q,rv) != RVALUE_BINARY || lcmp_code::let_dst(&q,previous) != cond { return None; }
+    let b = payload(&q,rv);
+    let left = get(&q,b,RVBINARY_LHS);
+    if !lcmp_code::is_copy(&q,left) { return None; }
+    let id = payload(&q,left) as usize;
+    let op = get(&q,b,RVBINARY_OP);
+    let was_known = c.known[id];
+    let was = bound(&c,id);
+    match lcmp_code::unsigned(&q,get(&q,b,RVBINARY_RHS)) {
+        Some(v) => {
+            let mut high = v;
+            let mut narrows = if yes { op == BINOP_LE || op == BINOP_EQ } else { op == BINOP_GT || op == BINOP_NE };
+            if (yes && op == BINOP_LT) || (!yes && op == BINOP_GE) { narrows = true; high = if v > 0 { v-1 } else { 0u128 }; }
+            if narrows {
+                let now = upper(&q,locals,&c,left)?;
+                c.known[id] = 1;
+                keep(&mut c,id,if high < now { high } else { now });
+            }
+        },
+        None => {},
+    }
+    for i in 0usize..len(&q,code) {
+        let s = item(&q,code,i);
+        let value = lcmp_code::let_rv(&q,s);
+        if value == 0 { return None; }
+        let done = assign(&q,locals,&mut c,lcmp_code::let_dst(&q,s),value)?;
+        if !done { return None; }
+    }
+    // After the join the values of an arm have the range of their type.
+    for i in 0usize..len(&q,code) { c.known[lcmp_code::let_dst(&q,item(&q,code,i)) as usize] = 0; }
+    c.known[id] = was_known;
+    keep(&mut c,id,was);
+    Some(true)
+}
+
+// The steps of the innermost loop without the final store.
+fn compute(q: &Image, w: &Pass, c: &mut Check, code: u64, count: usize) -> Option<bool> {
+    let axes = w.axes.len()/AXIS;
+    for i in 0usize..count {
+        let s = item(&q,code,i);
+        let k = kind(&q,s);
+        let a = body(&q,s);
+        if k == STMTKIND_LET {
+            let done = assign(&q,w.locals,&mut c,lcmp_code::let_dst(&q,s),lcmp_code::let_rv(&q,s))?;
+            if !done { return None; }
+        } else if k == STMTKIND_BOUNDSCHECK {
+            let o = get(&q,a,STMTBOUNDSCHECK_INDEX);
+            let place = lcmp_code::whole(&q,get(&q,a,STMTBOUNDSCHECK_PLACE));
+            if !lcmp_code::is_copy(&q,o) || place == 0 { return None; }
+            let j = payload(&q,o);
+            let mut at = c.from;
+            while at < axes && axis_field(&w,at,INDEX) != j { at += 1; }
+            if at == axes { return None; }
+            if place-1 != axis_field(&w,at,SOURCE) {
+                // Another fixed array only along the innermost dimension. All
+                // first faults then have the position (0, ..., limit).
+                if j != axis_field(&w,axes-1,INDEX) { return None; }
+                let t = item(&q,w.locals,(place-1) as usize);
+                if tag(&q,t) != TY_ARRAY { return None; }
+                let size = get(&q,payload(&q,t),ARRAYTY_1)+1;
+                if c.limit == 0 || size < c.limit { c.limit = size; }
+            }
+            let dst = get(&q,a,STMTBOUNDSCHECK_DST) as usize;
+            c.defined[dst] = 1;
+            c.checked[dst] = place;
+        } else if k == STMTKIND_IF {
+            let cond = get(&q,a,STMTIF_COND);
+            if !lcmp_code::is_copy(&q,cond) || i == 0 { return None; }
+            let previous = item(&q,code,i-1);
+            let one = arm(&q,w.locals,&mut c,previous,payload(&q,cond),get(&q,a,STMTIF_THEN_BLOCK),true)?;
+            let two = arm(&q,w.locals,&mut c,previous,payload(&q,cond),get(&q,a,STMTIF_ELSE_BLOCK),false)?;
+            if !one || !two { return None; }
+        } else { return None; }
+    }
+    Some(true)
+}
+
+fn blank(n: usize, from: usize) -> Check uses alloc {
+    let defined = zeros(n);
+    let known = zeros(n);
+    let checked = zeros(n);
+    let loads = zeros(n);
+    let high = zeros(n);
+    let low = zeros(n);
+    Check { defined: defined, known: known, high: high, low: low, checked: checked, loads: loads, limit: 0, from: from }
+}
+
+// Add the loop nest at two statements as a lane. The dimensions of a nest
+// that does not qualify are left behind and dropped by the caller.
+fn analyze(h: &mut Heap, w: &mut Pass, first: u64, second: u64) -> Option<bool> uses alloc {
+    let n = w.total.len();
+    let from = w.axes.len()/AXIS;
+    let mut c = blank(n,from);
+    let mut one = first;
+    let mut two = second;
+    let mut code = 0u64;
+    let mut steps = 0usize;
+    while steps == 0 {
+        if !axis(&h.q,w.locals,one,two,&mut w.axes) { return None; }
+        let at = w.axes.len()-AXIS;
+        for i in 0usize..AXIS {
+            if i == SOURCE { continue; }
+            let id = w.axes[at+i] as usize;
+            if c.defined[id] == 1 { return None; }
+            c.defined[id] = 1;
+        }
+        code = get(&h.q,body(&h.q,two),STMTWHILE_BODY);
+        steps = len(&h.q,code)-2;
+        // No other store, computed bound or partial tail around a loop.
+        if steps == 2 && kind(&h.q,item(&h.q,code,1)) == STMTKIND_WHILE {
+            one = item(&h.q,code,0);
+            two = item(&h.q,code,1);
+            steps = 0;
+        }
+    }
+    let axes = w.axes.len()/AXIS-from;
+    let store = item(&h.q,code,steps-1);
+    if kind(&h.q,store) != STMTKIND_ASSIGN { return None; }
+    let a = body(&h.q,store);
+    let place = get(&h.q,a,STMTASSIGN_PLACE);
+    let target = get(&h.q,place,PLACE_LOCAL);
+    let params = get(&h.q,w.f,lcmp_model::PARAMS);
+    for i in 0usize..len(&h.q,params) { if get(&h.q,item(&h.q,params,i),PARAM_LOCAL) == target { return None; } }
+    let done = compute(&h.q,&w,&mut c,code,steps-1)?;
+    let mut tested = 0u64;
+    for i in 0usize..n { if c.checked[i] != 0 { tested += 1; } }
+    if !done || c.defined[target as usize] == 1 || tested == 0 { return None; }
+    let stored = upper(&h.q,w.locals,&c,get(&h.q,a,STMTASSIGN_SRC))?;
+    let proj = get(&h.q,place,PLACE_PROJ);
+    let mut element = 0u64;
+    if len(&h.q,proj) > 0 {
+        // In a shared outer loop this holds for each run of the pair. Two
+        // whole nests whose outer steps write the same elements never fuse.
+        let p = item(&h.q,proj,0);
+        let t = item(&h.q,w.locals,target as usize);
+        if len(&h.q,proj) != 1 || tag(&h.q,p) != PROJ_INDEX || axes != 1 || axis_field(&w,from,SOURCE) == target
+            || c.checked[payload(&h.q,p) as usize] != target+1 || tag(&h.q,t) != TY_ARRAY { return None; }
+        let of = get(&h.q,payload(&h.q,t),ARRAYTY_0);
+        if tag(&h.q,of) != TY_INT || payload(&h.q,of) != INTTY_U8 { return None; }
+        element = 1;
+    }
+    // Everything that starts inside the loop must be private to it.
+    let pair = [first,second];
+    let list = image::list(&mut h.q,&pair)?;
+    let holder = image::block(&mut h.q,1)?;
+    h.q.cells[holder] = list;
+    let mut seen = lcmp_model::identity(n,true);
+    if !lcmp_model::block(&mut h.q,&mut w.ids,&mut seen,holder as u64,0,FUEL) { return None; }
+    let mut touches = zeros(n);
+    for i in 0usize..seen.trace.len() { touches[seen.trace[i] as usize] += 1; }
+    // The guard of a later loop and the increment of an earlier one go. No
+    // operation that stays may read their results.
+    for i in from..from+axes { for j in 0usize..3 { if touches[axis_field(&w,i,OWN+j) as usize] != 2 { return None; } } }
+    for i in 0usize..n { if c.defined[i] == 1 && touches[i] != w.total[i] { return None; } }
+    append(&mut w.lanes,from as u64);
+    append(&mut w.lanes,axes as u64);
+    append(&mut w.lanes,element);
+    append(&mut w.lanes,target);
+    append(&mut w.lanes,tested);
+    append(&mut w.lanes,c.limit);
+    for i in 0usize..n { append(&mut w.touches,touches[i]); append(&mut w.loads,c.loads[i]); }
+    Some(true)
+}
+
+fn touched(w: &Pass, i: usize, id: u64) -> u64 { w.touches[i*w.total.len()+id as usize] }
+
+fn same_shape(w: &Pass, i: usize, j: usize) -> bool {
+    let rank = lane(&w,i,RANK);
+    if lane(&w,i,BOUND) != lane(&w,j,BOUND) || rank != lane(&w,j,RANK) { return false; }
+    let a = lane(&w,i,AXES) as usize;
+    let b = lane(&w,j,AXES) as usize;
+    for k in 0usize..rank as usize { if axis_field(&w,a+k,SOURCE) != axis_field(&w,b+k,SOURCE) { return false; } }
+    true
+}
+
+// Whether a reduction can join a group of reductions right before it.
+fn accepts(w: &Pass, first: usize, count: usize, next: usize) -> bool {
+    if lane(&w,next,ELEMENT) == 1 { return false; }
+    let b = lane(&w,next,TARGET);
+    for i in first..first+count {
+        if lane(&w,i,ELEMENT) == 1 || !same_shape(&w,i,next) || touched(&w,i,b) > 0 || touched(&w,next,lane(&w,i,TARGET)) > 0 { return false; }
+    }
+    true
+}
+
+// Whether the second lane only consumes what the first one writes. The array
+// is no parameter, and its first value is its only other use. A producer that
+// reads the accumulator would close a cycle.
+fn feeds(w: &Pass, i: usize, j: usize) -> bool {
+    if lane(&w,i,ELEMENT) == 0 || lane(&w,j,ELEMENT) == 1 { return false; }
+    let buffer = lane(&w,i,TARGET);
+    let writes = touched(&w,i,buffer);
+    let reads = touched(&w,j,buffer);
+    writes == 2 && reads > 0 && same_shape(&w,i,j) && touched(&w,i,lane(&w,j,TARGET)) == 0
+        && w.loads[j*w.total.len()+buffer as usize] == 1 && w.total[buffer as usize] == 1+writes+reads
+}
+
+fn loop_cell(q: &Image, s: u64) -> usize { if kind(&q,s) == STMTKIND_WHILE { cell(body(&q,s),STMTWHILE_BODY) } else { 0 } }
+
+// Put the steps of the right loop after those of the left. Each outer
+// dimension keeps the last increment, which follows all updates inside it.
+fn merge(h: &mut Heap, first: usize, second: usize, levels: usize) -> bool uses alloc {
+    let mut left = first;
+    let mut right = second;
+    for i in 0usize..levels {
+        if left == 0 || right == 0 { return false; }
+        let mut a = lcmp_code::items(&h.q,h.q.cells[left]);
+        let b = lcmp_code::items(&h.q,h.q.cells[right]);
+        if a.len() < 2 || b.len() < 2 { return false; }
+        let keep = a.len()-2;
+        lcmp_code::truncate(&mut a,keep);
+        let from = if i+1 == levels { 0usize } else { b.len()-2 };
+        for j in from..b.len() { append(&mut a,b[j]); }
+        if !rebuild(&mut h,left,&a) || !rebuild(&mut h,right,&b[0..from]) { return false; }
+        if i+1 == levels { return true; }
+        if a.len() < 2 || from < 2 { return false; }
+        left = loop_cell(&h.q,a[1]);
+        right = loop_cell(&h.q,b[1]);
+    }
+    false
+}
+
+fn join(h: &mut Heap, w: &mut Pass, code: &[u64], start: usize, first: usize, count: usize) -> bool uses alloc {
+    let into = loop_cell(&h.q,code[start+1]);
+    let levels = lane(&w,first,RANK) as usize;
+    let a = lane(&w,first,AXES) as usize;
+    for i in 1usize..count {
+        let step = loop_cell(&h.q,code[start+2*i+1]);
+        if step == 0 { return false; }
+        let mut names = lcmp_model::identity(w.total.len(),false);
+        let b = lane(&w,first+i,AXES) as usize;
+        for k in 0usize..levels {
+            let old_index = axis_field(&w,b+k,INDEX) as usize;
+            names.map[old_index] = axis_field(&w,a+k,INDEX)+1;
+        }
+        if !lcmp_model::block(&mut h.q,&mut w.ids,&mut names,step as u64,0,FUEL) { return false; }
+        if !merge(&mut h,into,step,levels) { return false; }
+    }
+    true
+}
+
+// Match on the original block. A lane has one child at each level but the
+// last, so rewrites at different places do not meet.
+fn fuse(h: &mut Heap, w: &mut Pass, at: usize, outer: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let code = lcmp_code::items(&h.q,list);
+    let mut groups: Vec<u64> = vec_new();
+    let mut ordinal = 0usize;
+    for i in 0usize..code.len() {
+        if kind(&h.q,code[i]) != STMTKIND_WHILE { continue; }
+        let index = ordinal;
+        ordinal += 1;
+        let followed = i+2 < code.len() && kind(&h.q,code[i+2]) == STMTKIND_WHILE;
+        let preceded = i >= 3 && kind(&h.q,code[i-2]) == STMTKIND_WHILE;
+        if i == 0 || (!preceded && !followed) || kind(&h.q,code[i-1]) != STMTKIND_LET { continue; }
+        let cost = w.total.len()+1;
+        if w.budget < cost { return false; }
+        w.budget -= cost;
+        let axes = w.axes.len();
+        let next = w.lanes.len()/LANE;
+        let found = match analyze(&mut h,&mut w,code[i-1],code[i]) { Some(b) => b, None => false };
+        if !found { lcmp_code::truncate(&mut w.axes,axes); continue; }
+        let g = groups.len();
+        if g > 0 {
+            let start = groups[g-GROUP] as usize;
+            let first = groups[g-2] as usize;
+            let count = groups[g-1] as usize;
+            if start+2*count == i-1 && accepts(&w,first,count,next) { groups[g-1] = (count+1) as u64; continue; }
+        }
+        append(&mut groups,(i-1) as u64);
+        append(&mut groups,index as u64);
+        append(&mut groups,next as u64);
+        append(&mut groups,1);
+    }
+    for i in 0usize..code.len() {
+        let k = kind(&h.q,code[i]);
+        if k == STMTKIND_WHILE {
+            let below = loop_cell(&h.q,code[i]);
+            if !fuse(&mut h,&mut w,below,outer+1,fuel-1) { return false; }
+            continue;
+        }
+        let inner = lcmp_code::blocks(&h.q,code[i]);
+        for j in 0usize..inner.len() { if !fuse(&mut h,&mut w,inner[j] as usize,outer,fuel-1) { return false; } }
+    }
+    // Only neighbours that stayed alone can form a dependent pair.
+    let mut gone = zeros(code.len());
+    let mut changed = false;
+    let mut g = 0usize;
+    while g < groups.len() {
+        let start = groups[g] as usize;
+        let ordinal_first = groups[g+1];
+        let first = groups[g+2] as usize;
+        let mut count = groups[g+3] as usize;
+        let mut links = 0usize;
+        g += GROUP;
+        if count == 1 && g < groups.len() && groups[g+3] == 1 && start+2 == groups[g] as usize {
+            if feeds(&w,first,groups[g+2] as usize) { links = 1; count = 2; g += GROUP; }
+        }
+        if count < 2 { continue; }
+        if !join(&mut h,&mut w,&code,start,first,count) { return false; }
+        for i in start+2..start+2*count { gone[i] = 1; }
+        changed = true;
+        let levels = lane(&w,first,RANK);
+        let mut tested = 0u64;
+        for i in first..first+count { tested += lane(&w,i,TESTED); }
+        append(&mut w.rows,w.function as u64);
+        append(&mut w.rows,ordinal_first);
+        append(&mut w.rows,(outer as u64)+levels);
+        append(&mut w.rows,levels);
+        append(&mut w.rows,count as u64);
+        append(&mut w.rows,(count-links) as u64);
+        append(&mut w.rows,links as u64);
+        append(&mut w.rows,tested);
+        let limit = lane(&w,first,BOUND);
+        append(&mut w.rows,limit);
+    }
+    if !changed { return true; }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..code.len() { if gone[i] == 0 { append(&mut out,code[i]); } }
+    rebuild(&mut h,at,&out)
+}
+
+// `failures` keeps every outcome of an allocation. Without it the claim is
+// about executions in which all reservations of both functions succeed, and
+// `exact` keeps all reservations.
+pub fn fusion(h: &mut Heap, root: usize, failures: bool, exact: bool) -> Option<Fusion> uses alloc {
+    let mut format: Vec<u8> = vec_new();
+    if failures || exact { core_types::put(&mut format,b"makoto.fusion-skeleton.v1"); }
+    else { core_types::put(&mut format,b"makoto.successful-fusion-skeleton.v1"); }
+    let mut m = lcmp_model::build(&mut h,root,&format)?;
+    let mut dropped = 0usize;
+    if !exact { dropped = lcmp_reserve::simplify(&mut h,&mut m,failures)?; }
+    let mut rows: Vec<u64> = vec_new();
+    let mut budget = BUDGET;
+    for i in 0usize..m.fns.len() {
+        let f = m.fns[i];
+        let mut ids = lcmp_model::preserving();
+        let total = lcmp_loops::uses_of(&mut h,&mut ids,f)?;
+        let mut w = Pass {
+            ids: ids, total: total, f: f, locals: get(&h.q,f,lcmp_model::LOCALS), function: i, budget: budget, rows: vec_new(),
+            axes: vec_new(), lanes: vec_new(), touches: vec_new(), loads: vec_new(),
+        };
+        if !fuse(&mut h,&mut w,cell(f,lcmp_model::BODY),0,FUEL) { return None; }
+        budget = w.budget;
+        for j in 0usize..w.rows.len() { append(&mut rows,w.rows[j]); }
+    }
+    let rest = lcmp_control::factor(&mut h,&m)?;
+    let out = Fusion { rest: rest, rows: rows, reservations: dropped };
+    Some(out)
+}

@@ -40,9 +40,9 @@ if [[ $mode == payment ]]; then [[ $carry ]] || bad; else [[ ! $carry ]] || bad;
 batch_init
 bundle=$work/releases
 dir=$work/proof
-mkdir "$out" "$bundle" "$work/tools"
+mkdir "$out" "$bundle"
 out=$(cd "$out" && pwd -P)
-cp "$tools/kamotsu" "$tools/makotoc" "$work/tools/"
+copy_tools "$tools" "$work/tools"
 private_copy "$original" "$bundle/run"
 if [[ $mode == payment ]]; then
     private_copy "$carry" "$bundle/carry"

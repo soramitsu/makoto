@@ -1,0 +1,262 @@
+// The digests of many files. The pinned Lean distribution has 2.5 GB, so
+// this program starts itself several times and gives each part of the list.
+//
+// Interface
+//   listed(root, folders, names, problem)   every file, by name below root
+//   hashes(root, names, problem)            64 digits for each name, in order
+//   child()                                 the part of a started program
+//   CHILD                                   the only argument of that program
+//   hash_file(path, kind, out)              the tagged digest of one file,
+//                                           which is copied to a handle
+use cert_text::List;
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::put;
+use host::Command;
+use std::byte_index::compare;
+use std::little_endian::load64;
+
+pub const CHILD: [u8; 27] = b"--measure-lean-installation";
+const WORKERS: usize = 6;
+const ACCESS: [u8; 58] = b"W0009 could not access a required verifier file or process";
+
+fn say(problem: &mut Vec<u8>, words: &[u8]) uses alloc { if problem.len() == 0 { put(&mut problem,&words); } }
+
+// Whether a canonical path is this directory or below it.
+fn contained(path: &[u8], root: &[u8]) -> bool {
+    if path.len() < root.len() || compare(&path[0..root.len()],&root) != 0 { return false; }
+    path.len() == root.len() || path[root.len()] == 47
+}
+
+fn real(path: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(_) => { say(&mut problem,&ACCESS); return copy(b""); }, };
+    whole
+}
+
+fn joined(folder: &[u8], name: &[u8]) -> Vec<u8> uses alloc { if folder.len() == 0 { return copy(&name); } src_object::below(&folder,&name) }
+
+// Every file below `folder`, as a path below the canonical `root`. A link
+// must lead to a file inside the root, and a directory may not be a link.
+fn walk(root: &[u8], folder: &[u8], names: &mut List, problem: &mut Vec<u8>, depth: usize) uses alloc,fs decreases depth {
+    if depth == 0 { say(&mut problem,b"W0011 unexpected toolchain directory"); return; }
+    let path = joined(&root,&folder);
+    let whole = real(&path,&mut problem);
+    if problem.len() > 0 { return; }
+    if !contained(&whole,&root) { say(&mut problem,b"W0011 unexpected toolchain directory"); return; }
+    let inside = match std::directory::names(&path,1048576) { Ok(all) => all, Err(_) => { say(&mut problem,&ACCESS); return; }, };
+    let mut i = 0usize;
+    while i < inside.len() && problem.len() == 0 decreases inside.len()-i {
+        let name = joined(&folder,&inside[i]);
+        i += 1;
+        let one = src_object::below(&root,&name);
+        let file = match host::look(&one,false) { Ok(f) => f, Err(_) => { say(&mut problem,&ACCESS); return; }, };
+        if file.kind == host::DIRECTORY { walk(&root,&name,&mut names,&mut problem,depth-1); continue; }
+        if file.kind == host::LINK {
+            let target = real(&one,&mut problem);
+            if problem.len() > 0 { return; }
+            let there = match host::look(&target,false) { Ok(f) => f, Err(_) => { say(&mut problem,&ACCESS); return; }, };
+            if !contained(&target,&root) || there.kind != host::REGULAR { say(&mut problem,b"W0011 unexpected toolchain entry"); return; }
+        }
+        else if file.kind != host::REGULAR { say(&mut problem,b"W0011 unexpected toolchain entry"); return; }
+        cert_text::push(&mut names,&name);
+    }
+}
+
+// `folders` are words, or nothing for the whole root. In the order of bytes.
+pub fn listed(root: &[u8], folders: &[u8], problem: &mut Vec<u8>) -> List uses alloc,fs {
+    let mut names = cert_text::list();
+    if folders.len() == 0 { walk(&root,b"",&mut names,&mut problem,64); }
+    let mut i = 0usize;
+    while folders.len() > 0 {
+        let folder = cert_text::word(&folders,i);
+        if folder.len() == 0 { break; }
+        walk(&root,&folder,&mut names,&mut problem,64);
+        i += 1;
+    }
+    cert_text::sorted(&names)
+}
+
+// The name in the list is the original one. What is read is the resolved
+// target inside the root. No digest is ever kept from an earlier time.
+fn measured(root: &[u8], name: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = src_object::below(&root,&name);
+    let target = match host::canonical(&path) { Ok(p) => p, Err(_) => { return copy(b""); }, };
+    if !contained(&target,&root) { return copy(b""); }
+    let there = match host::look(&target,false) { Ok(f) => f, Err(_) => { return copy(b""); }, };
+    if there.kind != host::REGULAR { return copy(b""); }
+    match std::file_snapshot::digest(&target,1099511627776) {
+        Ok(d) => { if d.size != there.size { return copy(b""); } return copy(&d.hash); },
+        Err(_) => { return copy(b""); },
+    }
+}
+
+pub fn input() -> Vec<u8> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut more = true;
+    while more { match read_byte() { Some(b) => { byte(&mut out,b); }, None => { more = false; }, } }
+    out
+}
+
+// Standard input holds the root and the names, each before a NUL byte.
+pub fn child() -> bool uses alloc,fs,io {
+    let all = input();
+    let mut root: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < all.len() decreases all.len()-at {
+        let mut end = at;
+        while end < all.len() && all[end] != 0 decreases all.len()-end { end += 1; }
+        if end == all.len() { return false; }
+        if root.len() == 0 { put(&mut root,&all[at..end]); }
+        else {
+            let hash = measured(&root,&all[at..end]);
+            if hash.len() != 64 { return false; }
+            print_bytes(&hash);
+            println();
+        }
+        at = end+1;
+    }
+    true
+}
+
+fn here(root: &[u8], names: &List, problem: &mut Vec<u8>) -> List uses alloc,fs {
+    let mut out = cert_text::list();
+    for i in 0usize..cert_text::entries(&names) {
+        let name = cert_text::entry(&names,i);
+        let hash = measured(&root,&name);
+        if hash.len() != 64 { say(&mut problem,b"W0011 a toolchain file could not be measured"); }
+        cert_text::push(&mut out,&hash);
+    }
+    out
+}
+
+fn size_of(root: &[u8], name: &[u8]) -> usize uses alloc,fs {
+    let path = src_object::below(&root,&name);
+    match host::look(&path,true) { Ok(f) => f.size as usize+4096, Err(_) => 4096, }
+}
+
+// The worker of every name: each goes to the one with the least to read.
+fn shares(root: &[u8], names: &List) -> Vec<usize> uses alloc,fs {
+    let mut out: Vec<usize> = vec_new();
+    let mut load = [0usize;6];
+    for i in 0usize..cert_text::entries(&names) {
+        let name = cert_text::entry(&names,i);
+        let mut least = 0usize;
+        for w in 1usize..WORKERS { if load[w] < load[least] { least = w; } }
+        load[least] += size_of(&root,&name);
+        cell(&mut out,least);
+    }
+    out
+}
+
+fn request(root: &[u8], names: &List, share: &[usize], worker: usize) -> i64 uses alloc,fs {
+    let h = os_tempfile();
+    if h < 0 { return h; }
+    let mut all = copy(&root);
+    byte(&mut all,0);
+    for i in 0usize..share.len() {
+        if share[i] == worker { let name = cert_text::entry(&names,i); put(&mut all,&name); byte(&mut all,0); }
+    }
+    let mut at = 0usize;
+    while at < all.len() decreases all.len()-at {
+        let n = os_write(h,&all,at,all.len()-at);
+        if n <= 0 { let _shut = os_close(h); return 0-5; }
+        at += n as usize;
+    }
+    let back = host_calls::sys_rewind(h);
+    if back < 0 { let _shut = os_close(h); return back; }
+    h
+}
+
+fn printed(h: i64) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let mut part = [0u8;32768];
+    while true {
+        let n = os_read_at(h,&mut part,0,32768,out.len());
+        if n <= 0 { return out; }
+        put(&mut out,&part[0..n as usize]);
+    }
+    out
+}
+
+fn is_hash(words: &[u8]) -> bool {
+    if words.len() != 64 { return false; }
+    for i in 0usize..64 { if !cert_text::is_digit(words[i]) && !(words[i] >= 97 && words[i] <= 102) { return false; } }
+    true
+}
+
+pub fn hashes(root: &[u8], names: &List, problem: &mut Vec<u8>) -> List uses alloc,env,fs,time {
+    let count = cert_text::entries(&names);
+    let mut path = [0u8;4096];
+    let size = host_calls::sys_program(&mut path);
+    if count < 64 || size <= 0 { return here(&root,&names,&mut problem); }
+    let share = shares(&root,&names);
+    let mut c = host::command(&path[0..size as usize]);
+    host::arg(&mut c,&CHILD);
+    let mut pids = [0i64;6];
+    let mut outs = [0i64;6];
+    let mut good = true;
+    for w in 0usize..WORKERS {
+        let source = request(&root,&names,&share,w);
+        let out = os_tempfile();
+        outs[w] = out;
+        pids[w] = if source > 0 && out > 0 { host::start(&c,source,out,0) } else { 0i64-1 };
+        if pids[w] < 0 { good = false; }
+        if source > 0 { let _shut = os_close(source); }
+    }
+    // Each worker prints one line for each of its names, and no more.
+    let mut text: Vec<u8> = vec_new();
+    let mut next = [0usize;6];
+    let mut ends = [0usize;6];
+    for w in 0usize..WORKERS {
+        if pids[w] > 0 { let status = host_calls::sys_wait(pids[w],host::FOREVER); if status != 0 { good = false; } }
+        next[w] = text.len();
+        if outs[w] > 0 { let part = printed(outs[w]); put(&mut text,&part); let _shut = os_close(outs[w]); }
+        ends[w] = text.len();
+    }
+    let mut out = cert_text::list();
+    for i in 0usize..count {
+        let w = share[i];
+        let at = next[w];
+        if !good || ends[w]-at < 65 { good = false; break; }
+        if !is_hash(&text[at..at+64]) || text[at+64] != 10 { good = false; break; }
+        cert_text::push(&mut out,&text[at..at+64]);
+        next[w] = at+65;
+    }
+    for w in 0usize..WORKERS { if next[w] != ends[w] { good = false; } }
+    if !good { say(&mut problem,b"W0011 a toolchain file could not be measured"); }
+    out
+}
+
+// The digest that names contents of a kind, or nothing. The bytes also go
+// to `output` if that is a handle. A file whose size changes is refused.
+pub fn hash_file(path: &[u8], kind: &[u8], output: i64) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let there = match host::look(&path,false) { Ok(f) => f, Err(_) => { return out; }, };
+    if there.kind != host::REGULAR { return out; }
+    let h = os_open(&path,path.len(),0);
+    if h < 0 { return out; }
+    let mut state = std::sha256::stream();
+    let a = std::sha256::update(&mut state,b"makoto.");
+    let b = std::sha256::update(&mut state,&kind);
+    let c = std::sha256::update(&mut state,b".v1\0");
+    let mut good = a && b && c;
+    let mut part = [0u8;32768];
+    let mut size = 0u64;
+    while good {
+        let n = os_read(h,&mut part,0,32768);
+        if n < 0 { good = false; }
+        if n <= 0 { break; }
+        size += n as u64;
+        good = std::sha256::update(&mut state,&part[0..n as usize]);
+        let mut at = 0i64;
+        while good && output >= 0 && at < n {
+            let w = os_write(output,&part,at as usize,(n-at) as usize);
+            if w <= 0 { good = false; } else { at += w; }
+        }
+    }
+    let _shut = os_close(h);
+    if !good || size != there.size { return out; }
+    match std::sha256::finalize(&state) { Some(hex) => { put(&mut out,b"sha256:"); put(&mut out,&hex); }, None => {}, }
+    out
+}

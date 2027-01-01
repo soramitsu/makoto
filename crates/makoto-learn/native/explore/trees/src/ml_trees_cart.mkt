@@ -1,0 +1,70 @@
+use ml_random::seeded;
+use ml_trees_columns::{positive, select, sort_columns};
+use ml_trees_grow::{NO_LIMIT, Plan, grow};
+use ml_trees_tally::{Tally, of_classes, of_values};
+use ml_trees_units::whole_weights;
+
+pub fn tree_default() -> TreeConfig {
+    TreeConfig {
+        criterion: Criterion::Gini,
+        max_depth: NO_LIMIT,
+        min_split: 2,
+        min_leaf: 1,
+        min_decrease: 0.0,
+    }
+}
+
+fn plan_of(config: &TreeConfig) -> Plan {
+    Plan {
+        max_depth: config.max_depth,
+        min_split: config.min_split,
+        min_leaf: config.min_leaf,
+        min_decrease: config.min_decrease,
+        tries: NO_LIMIT,
+        random_cuts: false,
+    }
+}
+
+fn grown(x: &Matrix, units: &[u64], t: &mut Tally, config: &TreeConfig) -> Result<Tree, Error>
+    uses alloc
+{
+    let c = sort_columns(&x)?;
+    let kept = positive(&units);
+    let mut order = select(&c, &units, kept)?;
+    // Every column is tried, so nothing is drawn.
+    let mut r = seeded(0);
+    let plan = plan_of(&config);
+    grow(&c, &mut order, kept, &mut t, &plan, &mut r)
+}
+
+pub fn fit_classes(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    config: &TreeConfig,
+) -> Result<Tree, Error> {
+    if labels.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let w = whole_weights(&weights, x.rows)?;
+    let entropy = match config.criterion {
+        Criterion::Entropy => true,
+        Criterion::Gini => false,
+        Criterion::Squared => false,
+    };
+    let mut t = of_classes(&labels, classes, &w.units, w.exponent, entropy)?;
+    grown(&x, &w.units, &mut t, &config)
+}
+
+pub fn fit_values(x: &Matrix, y: &[f64], weights: &[f64], config: &TreeConfig) -> Result<
+    Tree,
+    Error,
+> {
+    if y.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let w = whole_weights(&weights, x.rows)?;
+    let mut t = of_values(&y, &w.units, w.exponent)?;
+    grown(&x, &w.units, &mut t, &config)
+}

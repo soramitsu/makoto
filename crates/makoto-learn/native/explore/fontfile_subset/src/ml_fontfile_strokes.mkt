@@ -1,0 +1,229 @@
+use ml_path::Verb;
+
+/// Operators of charstrings.
+const VERTICAL_MOVE: u8 = 4;
+const LINE: u8 = 5;
+const LEVEL_LINE: u8 = 6;
+const UPRIGHT_LINE: u8 = 7;
+const CURVE: u8 = 8;
+const END: u8 = 14;
+const MOVE: u8 = 21;
+const LEVEL_MOVE: u8 = 22;
+/// Curves whose first and last steps are both upright, both level, or one of each.
+const UPRIGHT_CURVE: u8 = 26;
+const LEVEL_CURVE: u8 = 27;
+const RISING_CURVE: u8 = 30;
+const FALLING_CURVE: u8 = 31;
+
+/// The most numbers that may precede an operator.
+const MOST: usize = 48;
+
+/// The operator that waits for its place behind its numbers, which are written already. Steps of
+/// the same kind can share one.
+struct Writer {
+    /// The operator, or 0 for none, and the operator of the last step under it.
+    first: u8,
+    last: u8,
+    /// How many numbers there are.
+    count: usize,
+    good: bool,
+}
+
+pub fn add_charstring(b: &mut Buffer, p: &Path, width: u16) -> bool {
+    let mut w = Writer { first: 0, last: 0, count: 0, good: true };
+    let mut x: f64 = 0.0;
+    let mut y: f64 = 0.0;
+    // The width stands before the numbers of the first operator.
+    w.number(&mut b, width as f64);
+    let mut k: usize = 0;
+    let mut begun = false;
+    for i in 0..p.verbs.len() {
+        match p.verbs[i] {
+            Verb::Move => {
+                if k < p.points.len() {
+                    let q = p.points[k];
+                    w.go(&mut b, q.x - x, q.y - y);
+                    x = q.x;
+                    y = q.y;
+                }
+                begun = true;
+                k = k +% 1;
+            }
+            Verb::Line => {
+                if k < p.points.len() {
+                    let q = p.points[k];
+                    w.line(&mut b, q.x - x, q.y - y);
+                    x = q.x;
+                    y = q.y;
+                }
+                k = k +% 1;
+            }
+            Verb::Curve => {
+                if k < p.points.len() && p.points.len() - k > 2 {
+                    let q = p.points[k];
+                    let r = p.points[k + 1];
+                    let s = p.points[k + 2];
+                    let steps: [f64; 6] = [
+                        q.x - x,
+                        q.y - y,
+                        r.x - q.x,
+                        r.y - q.y,
+                        s.x - r.x,
+                        s.y - r.y,
+                    ];
+                    w.curve(&mut b, &steps);
+                    x = s.x;
+                    y = s.y;
+                }
+                k = k +% 3;
+            }
+            // Contours close by themselves.
+            Verb::Close => {}
+        }
+        if !begun {
+            w.good = false;
+        }
+    }
+    w.flush(&mut b);
+    b.byte(END);
+    w.good
+}
+
+/// Whether a step of the kind `next` can follow one of the kind `last` under one operator.
+fn follows(last: u8, next: u8) -> bool {
+    if next == LINE || next == CURVE || next == UPRIGHT_CURVE || next == LEVEL_CURVE {
+        return last == next;
+    }
+    // These take turns.
+    (next == LEVEL_LINE && last == UPRIGHT_LINE)
+        || (next == UPRIGHT_LINE && last == LEVEL_LINE)
+        || (next == RISING_CURVE && last == FALLING_CURVE)
+        || (next == FALLING_CURVE && last == RISING_CURVE)
+}
+
+impl Writer {
+    /// Write the operator that waits.
+    fn flush(&mut self, b: &mut Buffer)
+        uses alloc
+    {
+        if self.first != 0 {
+            b.byte(self.first);
+            self.count = 0;
+        }
+        self.first = 0;
+        self.last = 0;
+    }
+
+    /// Make ready for the `n` numbers of a step.
+    fn begin(&mut self, b: &mut Buffer, operator: u8, n: usize)
+        uses alloc
+    {
+        if !follows(self.last, operator) || self.count > MOST || n > MOST - self.count {
+            self.flush(&mut b);
+            self.first = operator;
+        }
+        self.last = operator;
+        self.count = self.count +% n;
+    }
+
+    fn number(&mut self, b: &mut Buffer, v: f64)
+        uses alloc
+    {
+        if !(v > -32768.0 && v < 32768.0) {
+            self.good = false;
+            return;
+        }
+        let whole = f64_floor(v);
+        if whole != v {
+            // 16 bits and 16 more behind the point.
+            let n = (v * 65536.0) as% i64;
+            let bits = n as% u32;
+            b.byte(255);
+            b.byte((bits / 0x1000000) as u8);
+            b.byte((bits / 0x10000 % 256) as u8);
+            b.byte((bits / 0x100 % 256) as u8);
+            b.byte((bits % 256) as u8);
+            return;
+        }
+        let n = whole as% i32;
+        if n >= -107 && n <= 107 {
+            b.byte((n + 139) as u8);
+        } else if n >= 108 && n <= 1131 {
+            b.byte((247 + (n - 108) / 256) as u8);
+            b.byte(((n - 108) % 256) as u8);
+        } else if n >= -1131 && n <= -108 {
+            b.byte((251 + (-n - 108) / 256) as u8);
+            b.byte(((-n - 108) % 256) as u8);
+        } else {
+            let bits = n as% u16;
+            b.byte(28);
+            b.byte((bits / 256) as u8);
+            b.byte((bits % 256) as u8);
+        }
+    }
+
+    fn go(&mut self, b: &mut Buffer, dx: f64, dy: f64)
+        uses alloc
+    {
+        if dy == 0.0 {
+            self.begin(&mut b, LEVEL_MOVE, 1);
+            self.number(&mut b, dx);
+        } else if dx == 0.0 {
+            self.begin(&mut b, VERTICAL_MOVE, 1);
+            self.number(&mut b, dy);
+        } else {
+            self.begin(&mut b, MOVE, 2);
+            self.number(&mut b, dx);
+            self.number(&mut b, dy);
+        }
+    }
+
+    fn line(&mut self, b: &mut Buffer, dx: f64, dy: f64)
+        uses alloc
+    {
+        if dy == 0.0 {
+            self.begin(&mut b, LEVEL_LINE, 1);
+            self.number(&mut b, dx);
+        } else if dx == 0.0 {
+            self.begin(&mut b, UPRIGHT_LINE, 1);
+            self.number(&mut b, dy);
+        } else {
+            self.begin(&mut b, LINE, 2);
+            self.number(&mut b, dx);
+            self.number(&mut b, dy);
+        }
+    }
+
+    /// A curve by the steps from each of its points to the next. Steps of 0 that an operator
+    /// implies are left out.
+    fn curve(&mut self, b: &mut Buffer, s: &[f64; 6])
+        uses alloc
+    {
+        let level = s[1] == 0.0;
+        let upright = s[0] == 0.0;
+        if level && s[4] == 0.0 {
+            self.four(&mut b, FALLING_CURVE, s[0], s[2], s[3], s[5]);
+        } else if upright && s[5] == 0.0 {
+            self.four(&mut b, RISING_CURVE, s[1], s[2], s[3], s[4]);
+        } else if level && s[5] == 0.0 {
+            self.four(&mut b, LEVEL_CURVE, s[0], s[2], s[3], s[4]);
+        } else if upright && s[4] == 0.0 {
+            self.four(&mut b, UPRIGHT_CURVE, s[1], s[2], s[3], s[5]);
+        } else {
+            self.begin(&mut b, CURVE, 6);
+            for i in 0..6usize {
+                self.number(&mut b, s[i]);
+            }
+        }
+    }
+
+    fn four(&mut self, b: &mut Buffer, operator: u8, p: f64, q: f64, r: f64, s: f64)
+        uses alloc
+    {
+        self.begin(&mut b, operator, 4);
+        self.number(&mut b, p);
+        self.number(&mut b, q);
+        self.number(&mut b, r);
+        self.number(&mut b, s);
+    }
+}

@@ -1,0 +1,448 @@
+// The checked specification of a helper in place of its opaque answer.
+//
+// The caller has proved the program without assumptions, and the helper is
+// pure and total. Its body is never read here. A specification that does not
+// give every output exactly leaves the call to the comparison of both sides.
+use bdd::ONE;
+use bdd::ZERO;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CALLEE_FN;
+use core_ids::CLAUSE_PROP;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_I128;
+use core_ids::MACHINEOP_ADDWRAP;
+use core_ids::MACHINEOP_BITAND;
+use core_ids::MACHINEOP_BITNOT;
+use core_ids::MACHINEOP_BITOR;
+use core_ids::MACHINEOP_BITXOR;
+use core_ids::MACHINEOP_CAST;
+use core_ids::MACHINEOP_CASTWRAP;
+use core_ids::MACHINEOP_MULWRAP;
+use core_ids::MACHINEOP_SHL;
+use core_ids::MACHINEOP_SHLWRAP;
+use core_ids::MACHINEOP_SHR;
+use core_ids::MACHINEOP_SUBWRAP;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECBINOP_EQ;
+use core_ids::SPECBINOP_GE;
+use core_ids::SPECBINOP_GT;
+use core_ids::SPECBINOP_IFF;
+use core_ids::SPECBINOP_IMPLIES;
+use core_ids::SPECBINOP_LE;
+use core_ids::SPECBINOP_LT;
+use core_ids::SPECBINOP_MUL;
+use core_ids::SPECBINOP_NE;
+use core_ids::SPECBINOP_OR;
+use core_ids::SPECBINOP_SUB;
+use core_ids::SPECFIELD_0;
+use core_ids::SPECFIELD_1;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_NEG;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_NOT;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_RESULT;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECMACHINE_0;
+use core_ids::SPECMACHINE_1;
+use core_ids::SPECMACHINE_2;
+use core_ids::SPECSTRUCT_1;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPECVARIANT_1;
+use core_ids::SPECVARIANT_2;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTKIND_CALL;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_UNIT;
+use core_ids::UNOP_NEG;
+use core_ids::UNOP_NOT;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lcmp_sym::Cx;
+use lcmp_sym::Frame;
+use word::Computed;
+use word::Word;
+
+const DEPTH: usize = 49;
+
+// The values of a call. An output that no clause has given yet is 0, others
+// are the value plus one.
+struct Call { params: u64, before: Vec<u64>, post: Vec<u64>, answer: u64, missing: usize }
+
+fn mode(q: &Image, e: &Call, i: usize) -> u64 { get(&q,item(&q,e.params,i),PARAM_MODE) }
+
+fn checked(c: &mut Cx, live: usize, done: &Computed) -> Option<u64> uses alloc {
+    let fault = bdd::band(&mut c.b,live,done.fault)?;
+    if fault != ZERO { return None; }
+    Some(lcmp_sym::bits(&mut c,&done.word))
+}
+
+// Mathematical integers are words of 128 bits as long as every intermediate
+// result is exact there. Nothing is reduced silently.
+fn integer(c: &mut Cx, q: &Image, s: u64, text: u64) -> Option<u64> uses alloc {
+    let t = get(&q,s,SPEC_TY);
+    let k = tag(&q,t);
+    let mut ty = INTTY_I128;
+    if k == TY_INT { ty = payload(&q,t); } else if k != TY_MATHINT && k != TY_MATHNAT { return None; }
+    let id = text as usize;
+    let w = word::literal(&q.bytes[q.starts[id]..q.starts[id+1]],core_types::int_bits(ty) as usize,core_types::int_signed(ty))?;
+    Some(lcmp_sym::bits(&mut c,&w))
+}
+
+fn bound(c: &mut Cx, ty: u64, most: bool) -> Option<u64> uses alloc {
+    let raw = if most { core_types::int_max(ty) } else { core_types::int_min(ty) as% u128 };
+    let w = word::constant(raw,core_types::int_bits(ty) as usize,core_types::int_signed(ty))?;
+    Some(lcmp_sym::bits(&mut c,&w))
+}
+
+const NO_OPERATION: u64 = 99;
+
+fn operation(op: u64) -> u64 {
+    if op == SPECBINOP_ADD { return BINOP_ADD; }
+    if op == SPECBINOP_SUB { return BINOP_SUB; }
+    if op == SPECBINOP_MUL { return BINOP_MUL; }
+    if op == SPECBINOP_EQ || op == SPECBINOP_IFF { return BINOP_EQ; }
+    if op == SPECBINOP_NE { return BINOP_NE; }
+    if op == SPECBINOP_LT { return BINOP_LT; }
+    if op == SPECBINOP_LE { return BINOP_LE; }
+    if op == SPECBINOP_GT { return BINOP_GT; }
+    if op == SPECBINOP_GE { return BINOP_GE; }
+    if op == SPECBINOP_AND { return BINOP_BITAND; }
+    if op == SPECBINOP_OR || op == SPECBINOP_IMPLIES { return BINOP_BITOR; }
+    NO_OPERATION
+}
+
+fn machine(op: u64) -> u64 {
+    if op == MACHINEOP_BITAND { return BINOP_BITAND; }
+    if op == MACHINEOP_BITOR { return BINOP_BITOR; }
+    if op == MACHINEOP_BITXOR { return BINOP_BITXOR; }
+    if op == MACHINEOP_SHL { return BINOP_SHL; }
+    if op == MACHINEOP_SHLWRAP { return BINOP_SHLWRAP; }
+    if op == MACHINEOP_SHR { return BINOP_SHR; }
+    if op == MACHINEOP_ADDWRAP { return BINOP_ADDWRAP; }
+    if op == MACHINEOP_SUBWRAP { return BINOP_SUBWRAP; }
+    if op == MACHINEOP_MULWRAP { return BINOP_MULWRAP; }
+    NO_OPERATION
+}
+
+fn unary(c: &mut Cx, q: &Image, live: usize, op: u64, v: u64) -> Option<u64> uses alloc {
+    let x = lcmp_sym::word_of(&mut c,&q,v)?;
+    let done = word::unary(&mut c.b,op as usize,&x)?;
+    checked(&mut c,live,&done)
+}
+
+fn cast(c: &mut Cx, q: &Image, live: usize, v: u64, ty: u64, wrapping: bool) -> Option<u64> uses alloc {
+    let x = lcmp_sym::word_of(&mut c,&q,v)?;
+    let done = word::cast(&mut c.b,&x,core_types::int_bits(ty) as usize,core_types::int_signed(ty),wrapping)?;
+    checked(&mut c,live,&done)
+}
+
+fn binary(c: &mut Cx, q: &Image, live: usize, op: u64, implies: bool, a: u64, b: u64) -> Option<u64> uses alloc {
+    let x = lcmp_sym::word_of(&mut c,&q,a)?;
+    let y = lcmp_sym::word_of(&mut c,&q,b)?;
+    if op == NO_OPERATION { return None; }
+    if !implies {
+        let done = word::binary(&mut c.b,op as usize,&x,&y)?;
+        return checked(&mut c,live,&done);
+    }
+    let not = word::unary(&mut c.b,UNOP_NOT as usize,&x)?;
+    let done = word::binary(&mut c.b,op as usize,&not.word,&y)?;
+    checked(&mut c,live,&done)
+}
+
+// One word from two that count for different inputs.
+fn joined(c: &mut Cx, q: &Image, take: usize, skip: usize, a: u64, b: u64) -> Option<u64> uses alloc {
+    let x = lcmp_sym::word_of(&mut c,&q,a)?;
+    let y = lcmp_sym::word_of(&mut c,&q,b)?;
+    if x.width != y.width { return None; }
+    let mut out = lcmp_words::copy(&x);
+    for i in 0usize..x.width {
+        let yes = bdd::band(&mut c.b,take,x.bits[i])?;
+        let no = bdd::band(&mut c.b,skip,y.bits[i])?;
+        let one = bdd::bor(&mut c.b,yes,no)?;
+        out.bits[i] = one;
+    }
+    Some(lcmp_sym::bits(&mut c,&out))
+}
+
+fn fields(c: &mut Cx, q: &Image, e: &Call, live: usize, all: u64, earlier: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 || !lcmp_sym::charge(&mut c,len(&q,all)) { return None; }
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,all) {
+        let v = expression(&mut c,&q,&e,live,item(&q,all,i),earlier,fuel-1)?;
+        append(&mut items,v);
+    }
+    Some(lcmp_sym::list(&mut c,&items))
+}
+
+fn conditional(c: &mut Cx, q: &Image, e: &Call, live: usize, a: u64, earlier: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let t = expression(&mut c,&q,&e,live,get(&q,a,SPECTRIPLE_0),earlier,fuel-1)?;
+    let test = lcmp_sym::condition(&mut c,&q,t)?;
+    let take = bdd::band(&mut c.b,live,test)?;
+    if take == ZERO { return expression(&mut c,&q,&e,live,get(&q,a,SPECTRIPLE_2),earlier,fuel-1); }
+    if take == live { return expression(&mut c,&q,&e,live,get(&q,a,SPECTRIPLE_1),earlier,fuel-1); }
+    let skip = bdd::bxor(&mut c.b,live,take)?;
+    let x = expression(&mut c,&q,&e,take,get(&q,a,SPECTRIPLE_1),earlier,fuel-1)?;
+    // Its bits come first, as they would without this split.
+    let first = lcmp_sym::word_of(&mut c,&q,x)?;
+    let y = expression(&mut c,&q,&e,skip,get(&q,a,SPECTRIPLE_2),earlier,fuel-1)?;
+    let kept = lcmp_sym::bits(&mut c,&first);
+    joined(&mut c,&q,take,skip,kept,y)
+}
+
+fn machined(c: &mut Cx, q: &Image, e: &Call, live: usize, a: u64, earlier: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    let op = get(&q,a,SPECMACHINE_0);
+    let all = get(&q,a,SPECMACHINE_2);
+    if fuel == 0 || len(&q,all) == 0 { return None; }
+    let x = expression(&mut c,&q,&e,live,item(&q,all,0),earlier,fuel-1)?;
+    if op == MACHINEOP_CAST || op == MACHINEOP_CASTWRAP { return cast(&mut c,&q,live,x,get(&q,a,SPECMACHINE_1),op == MACHINEOP_CASTWRAP); }
+    if op == MACHINEOP_BITNOT { return unary(&mut c,&q,live,UNOP_NOT,x); }
+    if len(&q,all) < 2 { return None; }
+    let first = lcmp_sym::word_of(&mut c,&q,x)?;
+    let y = expression(&mut c,&q,&e,live,item(&q,all,1),earlier,fuel-1)?;
+    let kept = lcmp_sym::bits(&mut c,&first);
+    binary(&mut c,&q,live,machine(op),false,kept,y)
+}
+
+// A value of a specification for the inputs in `live`. `earlier` asks for
+// the state before the call. `fuel` is 49 less the depth.
+fn expression(c: &mut Cx, q: &Image, e: &Call, live: usize, s: u64, earlier: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if !lcmp_sym::charge(&mut c,1) || fuel == 0 { return None; }
+    let kind = get(&q,s,SPEC_KIND);
+    let k = tag(&q,kind);
+    let a = payload(&q,kind);
+    if k == SPECKIND_LOCAL {
+        if a >= e.before.len() as u64 { return None; }
+        let i = a as usize;
+        if earlier || mode(&q,&e,i) != PARAMMODE_REFMUT { return Some(e.before[i]); }
+        if e.post[i] == 0 { return None; }
+        return Some(e.post[i]-1);
+    }
+    if k == SPECKIND_RESULT {
+        if earlier || e.answer == 0 { return None; }
+        return Some(e.answer-1);
+    }
+    if k == SPECKIND_OLD { return expression(&mut c,&q,&e,live,a,true,fuel-1); }
+    if k == SPECKIND_UNIT { return Some(lcmp_sym::UNIT); }
+    if k == SPECKIND_BOOL { return Some(lcmp_sym::flag(&mut c,a == 1)); }
+    if k == SPECKIND_INT { return integer(&mut c,&q,s,a); }
+    if k == SPECKIND_INTMIN || k == SPECKIND_INTMAX { return bound(&mut c,a,k == SPECKIND_INTMAX); }
+    if k == SPECKIND_LIFT || k == SPECKIND_NEG || k == SPECKIND_NOT || k == SPECKIND_SOME || k == SPECKIND_FIELD {
+        let inner = if k == SPECKIND_FIELD { get(&q,a,SPECFIELD_0) } else { a };
+        let v = expression(&mut c,&q,&e,live,inner,earlier,fuel-1)?;
+        if k == SPECKIND_LIFT { return cast(&mut c,&q,live,v,INTTY_I128,false); }
+        if k == SPECKIND_SOME { return Some(lcmp_sym::value(&mut c,lcmp_sym::MAYBE,ONE as u64,v+1)); }
+        if k != SPECKIND_FIELD { return unary(&mut c,&q,live,if k == SPECKIND_NEG { UNOP_NEG } else { UNOP_NOT },v); }
+        if lcmp_sym::form(&c,v) != lcmp_sym::PARTS { return None; }
+        let l = lcmp_sym::first(&c,v);
+        let i = get(&q,a,SPECFIELD_1);
+        if i >= lcmp_sym::size(&c,l) as u64 { return None; }
+        return Some(lcmp_sym::entry(&c,l,i as usize));
+    }
+    if k == SPECKIND_NONE { return Some(lcmp_sym::value(&mut c,lcmp_sym::MAYBE,ZERO as u64,0)); }
+    if k == SPECKIND_MACHINE { return machined(&mut c,&q,&e,live,a,earlier,fuel); }
+    if k == SPECKIND_BINARY {
+        let op = get(&q,a,SPECBINARY_0);
+        let x = expression(&mut c,&q,&e,live,get(&q,a,SPECBINARY_1),earlier,fuel-1)?;
+        let first = lcmp_sym::word_of(&mut c,&q,x)?;
+        let y = expression(&mut c,&q,&e,live,get(&q,a,SPECBINARY_2),earlier,fuel-1)?;
+        let kept = lcmp_sym::bits(&mut c,&first);
+        return binary(&mut c,&q,live,operation(op),op == SPECBINOP_IMPLIES,kept,y);
+    }
+    if k == SPECKIND_IF { return conditional(&mut c,&q,&e,live,a,earlier,fuel); }
+    if k == SPECKIND_VARIANT {
+        let l = fields(&mut c,&q,&e,live,get(&q,a,SPECVARIANT_2),earlier,fuel)?;
+        return Some(lcmp_sym::value(&mut c,lcmp_sym::VARIANT,get(&q,a,SPECVARIANT_1),l));
+    }
+    if k == SPECKIND_STRUCT || k == SPECKIND_ARRAY {
+        let all = if k == SPECKIND_STRUCT { get(&q,a,SPECSTRUCT_1) } else { a };
+        let l = fields(&mut c,&q,&e,live,all,earlier,fuel)?;
+        return Some(lcmp_sym::value(&mut c,lcmp_sym::PARTS,l,0));
+    }
+    None
+}
+
+// The output that an equation could give: 0 for none, 1 for the result and
+// i+2 for the final value of parameter i. A local that is no parameter ends
+// the attempt.
+fn output(q: &Image, e: &Call, s: u64) -> Option<usize> {
+    let kind = get(&q,s,SPEC_KIND);
+    let k = tag(&q,kind);
+    if k == SPECKIND_RESULT && e.answer == 0 { return Some(1); }
+    if k != SPECKIND_LOCAL { return Some(0); }
+    let i = payload(&q,kind);
+    if i >= e.before.len() as u64 { return None; }
+    if mode(&q,&e,i as usize) == PARAMMODE_REFMUT && e.post[i as usize] == 0 { return Some(i as usize+2); }
+    Some(0)
+}
+
+fn equation(c: &mut Cx, q: &Image, e: &mut Call, live: usize, lhs: u64, rhs: u64) -> bool uses alloc {
+    let kind = get(&q,lhs,SPEC_KIND);
+    let lifted = tag(&q,kind) == SPECKIND_LIFT;
+    let target = if lifted { payload(&q,kind) } else { lhs };
+    let slot = match output(&q,&e,target) { Some(n) => n, None => { return false; } };
+    if slot == 0 { return true; }
+    let mut v = match expression(&mut c,&q,&e,live,rhs,false,DEPTH) { Some(n) => n, None => { return true; } };
+    if lifted {
+        let t = get(&q,target,SPEC_TY);
+        if tag(&q,t) != TY_INT { return false; }
+        v = match cast(&mut c,&q,live,v,payload(&q,t),false) { Some(n) => n, None => { return false; } };
+    }
+    if slot == 1 { e.answer = v+1; } else { e.post[slot-2] = v+1; }
+    e.missing -= 1;
+    true
+}
+
+// Only a conjunct that always holds can give an equation. The consequent of
+// a conditional clause does not.
+fn learn(c: &mut Cx, q: &Image, e: &mut Call, live: usize, s: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if !lcmp_sym::charge(&mut c,1) || fuel == 0 { return false; }
+    let kind = get(&q,s,SPEC_KIND);
+    if tag(&q,kind) != SPECKIND_BINARY { return true; }
+    let a = payload(&q,kind);
+    let op = get(&q,a,SPECBINARY_0);
+    let x = get(&q,a,SPECBINARY_1);
+    let y = get(&q,a,SPECBINARY_2);
+    if op == SPECBINOP_AND { return learn(&mut c,&q,&mut e,live,x,fuel-1) && learn(&mut c,&q,&mut e,live,y,fuel-1); }
+    if op != SPECBINOP_EQ && op != SPECBINOP_IFF { return true; }
+    equation(&mut c,&q,&mut e,live,x,y) && equation(&mut c,&q,&mut e,live,y,x)
+}
+
+fn solve(c: &mut Cx, q: &Image, f: &Frame, func: u64, live: usize, args: u64) -> Option<Call> uses alloc {
+    let params = get(&q,func,FUNC_PARAMS);
+    let promises = get(&q,func,FUNC_ENSURES);
+    let n = len(&q,args);
+    if get(&q,func,FUNC_PARTIAL) != 0 || get(&q,func,FUNC_INTRINSIC) != 0 || len(&q,get(&q,func,FUNC_EFFECTS)) != 0
+        || len(&q,promises) == 0 || n != len(&q,params) || !lcmp_sym::charge(&mut c,n) { return None; }
+    let mut before: Vec<u64> = vec_new();
+    let mut post: Vec<u64> = vec_new();
+    let plain = tag(&q,get(&q,func,FUNC_RET)) == TY_UNIT;
+    let mut missing = if plain { 0usize } else { 1usize };
+    for i in 0usize..n {
+        let one = item(&q,params,i);
+        let how = get(&q,one,PARAM_MODE);
+        let arg = item(&q,args,i);
+        let k = tag(&q,arg);
+        if get(&q,one,PARAM_LOCAL) != i as u64 { return None; }
+        if how == PARAMMODE_REFMUT && k == ARG_MUT { missing += 1; }
+        else if !(how == PARAMMODE_VALUE && k == ARG_VALUE) && !(how == PARAMMODE_REF && k == ARG_SHARED) { return None; }
+        let v = lcmp_sym::argument(&mut c,&q,&f,arg)?;
+        append(&mut before,v);
+        append(&mut post,0);
+    }
+    let mut e = Call { params: params, before: before, post: post, answer: if plain { lcmp_sym::UNIT+1 } else { 0 }, missing: missing };
+    // The inputs are never narrowed to make a precondition true.
+    let needs = get(&q,func,FUNC_REQUIRES);
+    for i in 0usize..len(&q,needs) {
+        let v = expression(&mut c,&q,&e,live,get(&q,item(&q,needs,i),CLAUSE_PROP),true,DEPTH)?;
+        let on = lcmp_sym::condition(&mut c,&q,v)?;
+        let met = bdd::band(&mut c.b,live,on)?;
+        if met != live { return None; }
+    }
+    while e.missing > 0 {
+        let previous = e.missing;
+        for i in 0usize..len(&q,promises) {
+            if !learn(&mut c,&q,&mut e,live,get(&q,item(&q,promises,i),CLAUSE_PROP),DEPTH) { return None; }
+        }
+        if e.missing == previous { return None; }
+    }
+    Some(e)
+}
+
+fn write(c: &mut Cx, q: &Image, f: &mut Frame, e: &Call, call: u64) -> bool uses alloc {
+    let args = get(&q,call,STMTCALL_ARGS);
+    for i in 0usize..len(&q,args) {
+        let arg = item(&q,args,i);
+        if tag(&q,arg) != ARG_MUT { continue; }
+        if e.post[i] == 0 || !lcmp_sym::write(&mut c,&q,&f,payload(&q,arg),e.post[i]-1) { return false; }
+    }
+    let dst = get(&q,call,STMTCALL_DST);
+    if dst != 0 { if e.answer == 0 || !lcmp_sym::set(&mut c,&f,dst-1,e.answer-1) { return false; } }
+    lcmp_sym::consume(&mut c,&mut f);
+    true
+}
+
+fn finish(c: &mut Cx, q: &Image, f: &mut Frame, e: &Call, call: u64, id: u64) -> Option<bool> uses alloc {
+    if !write(&mut c,&q,&mut f,&e,call) { return None; }
+    for i in 0usize..c.contracts.len() { if c.contracts[i] == id { return Some(true); } }
+    append(&mut c.contracts,id);
+    Some(true)
+}
+
+// Whether the statement was a call that its specification decides. Nothing
+// when a decided call could not be carried out.
+pub fn apply(c: &mut Cx, q: &Image, f: &mut Frame, live: usize, s: u64) -> Option<bool> uses alloc {
+    if lcmp_code::kind(&q,s) != STMTKIND_CALL { return Some(false); }
+    let call = lcmp_code::body(&q,s);
+    let callee = get(&q,call,STMTCALL_CALLEE);
+    if tag(&q,callee) != CALLEE_FN { return Some(false); }
+    let id = payload(&q,callee);
+    if len(&q,get(&q,call,STMTCALL_GHOST_ARGS)) != 0 { return Some(false); }
+    let func = item(&q,get(&q,q.root,PROGRAM_FNS),id as usize);
+    let answer = solve(&mut c,&q,&f,func,live,get(&q,call,STMTCALL_ARGS));
+    match answer { Some(e) => finish(&mut c,&q,&mut f,&e,call,id), None => Some(false) }
+}

@@ -1,0 +1,130 @@
+use ml_plot::ALONE;
+use ml_plot_model::in_lanes;
+use ml_vec::{copied, push};
+
+pub fn is_reference(kind: Kind) -> bool {
+    match kind {
+        Kind::Level => true,
+        Kind::Upright => true,
+        Kind::Slope => true,
+        Kind::LevelSpan => true,
+        Kind::UprightSpan => true,
+        Kind::Note => true,
+        Kind::Heat => true,
+        Kind::Regions => true,
+        Kind::Contours => true,
+        Kind::Hexagons => true,
+        Kind::Arrows => true,
+        _ => false,
+    }
+}
+
+/// Whether a mark goes with another one of its panel.
+fn is_follower(kind: Kind) -> bool {
+    match kind {
+        Kind::Errors => true,
+        Kind::ErrorsAcross => true,
+        Kind::Band => true,
+        Kind::Rug => true,
+        _ => false,
+    }
+}
+
+/// The series of the last mark of a panel, if it only has bands and errors that wait for the mark
+/// which they go with.
+fn awaited(marks: &[Mark], panel: usize) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for i in 0..marks.len() {
+        if marks[i].panel == panel && marks[i].series != ALONE {
+            found = if is_follower(marks[i].kind) { Some(marks[i].series) } else { None };
+        }
+    }
+    if let Some(n) = found {
+        for i in 0..marks.len() {
+            if marks[i].panel == panel && marks[i].series == n && !is_follower(marks[i].kind) {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+pub fn companion(marks: &[Mark], panel: usize, kind: Kind) -> Option<usize> {
+    let follows = is_follower(kind);
+    let crowd = in_lanes(kind) && kind != Kind::Bars;
+    if !follows && !crowd {
+        return awaited(&marks, panel);
+    }
+    for back in 0..marks.len() {
+        let i: usize = marks.len() - 1 - back;
+        if marks[i].panel == panel && marks[i].series != ALONE {
+            let k = marks[i].kind;
+            if follows || in_lanes(k) && k != Kind::Bars {
+                return Some(marks[i].series);
+            }
+        }
+    }
+    None
+}
+
+pub fn held(m: &mut Mark, x: &[f64], y: &[f64], u: &[f64], v: &[f64]) -> Result<(), Error> {
+    m.x = copied(&x)?;
+    m.y = copied(&y)?;
+    m.u = copied(&u)?;
+    m.v = copied(&v)?;
+    Ok(())
+}
+
+pub fn grid(m: &mut Mark, x: &[f64], y: &[f64], u: &[f64], z: &[f64]) -> Result<(), Error> {
+    m.x = copied(&x)?;
+    m.y = copied(&y)?;
+    m.u = copied(&u)?;
+    m.z = copied(&z)?;
+    Ok(())
+}
+
+pub fn cells(m: &mut Mark, rows: usize, cols: usize, z: &[f64]) -> Result<(), Error> {
+    for i in 0..cols {
+        push(&mut m.x, i as% f64 - 0.5)?;
+    }
+    push(&mut m.x, cols as% f64 - 0.5)?;
+    for i in 0..rows {
+        push(&mut m.y, i as% f64 - 0.5)?;
+    }
+    push(&mut m.y, rows as% f64 - 0.5)?;
+    m.z = copied(&z)?;
+    Ok(())
+}
+
+pub fn around(m: &mut Mark, x: &[f64], y: &[f64], half: &[f64]) -> Result<(), Error> {
+    m.x = copied(&x)?;
+    if y.len() != half.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..y.len() {
+        let d = f64_abs(half[i]);
+        push(&mut m.u, y[i] - d)?;
+        push(&mut m.v, y[i] + d)?;
+    }
+    Ok(())
+}
+
+pub fn counted(m: &mut Mark, y: &[f64]) -> Result<(), Error> {
+    m.y = copied(&y)?;
+    for i in 0..y.len() {
+        push(&mut m.x, i as% f64)?;
+    }
+    Ok(())
+}
+
+pub fn rising(xs: &[f64]) -> bool {
+    if xs.len() < 2 {
+        return true;
+    }
+    for i in 1..xs.len() {
+        if !(xs[i] > xs[i - 1]) {
+            return false;
+        }
+    }
+    true
+}

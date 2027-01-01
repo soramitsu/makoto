@@ -31,5 +31,5 @@ cp "$history"/{table_cases.json,payload_owners.json,process.c} "$work/bad/"
 printf '\n' >> "$work/bad/process.c"
 rc=0
 bash "$here/local_c_preservation.sh" --history "$work/bad" > "$work/out" 2> "$work/err" || rc=$?
-[[ $rc == 1 && ! -s $work/out ]]
+[[ $rc == 1 && ! -s $work/out ]] || exit 1
 echo 'Rejected a changed production process before simulation.'

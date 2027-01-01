@@ -1,0 +1,343 @@
+use cases_draw::below;
+use cases_draw::broken;
+use cases_draw::model_text;
+use cases_draw::next;
+use cases_draw::text;
+use learn_config::Score;
+use learn_failure::cloned;
+use learn_failure::hushed;
+use learn_failure::made;
+use learn_failure::put;
+use learn_general::Search;
+use learn_general::search;
+
+fn score_text(out: &mut Buffer, score: Option<Score>)
+    uses alloc
+{
+    match score {
+        Some(s) => {
+            out.text(" ");
+            out.uint(s.max_error);
+            out.text("/");
+            out.uint(s.total_error);
+            out.text("/");
+            out.uint(s.exact as u64);
+        }
+        None => out.text(" -"),
+    }
+}
+
+fn count_text(out: &mut Buffer, n: Option<usize>)
+    uses alloc
+{
+    match n {
+        Some(v) => {
+            out.text(" ");
+            out.uint(v as u64);
+        }
+        None => out.text(" -"),
+    }
+}
+
+fn found_text(out: &mut Buffer, found: &Search)
+    uses alloc
+{
+    out.text(" ");
+    out.uint(found.training_rows as u64);
+    out.text(" ");
+    out.uint(found.validation_rows as u64);
+    out.text(" ");
+    out.uint(found.refit_rows as u64);
+    for i in 0..found.trials.len() {
+        let t = found.trials[i];
+        out.text("; ");
+        t.architecture.name(&mut out);
+        out.text(" ");
+        out.uint(t.capacity as u64);
+        score_text(&mut out, t.validation);
+        score_text(&mut out, t.score);
+        count_text(&mut out, t.cost);
+        count_text(&mut out, t.size);
+        out.text(" ");
+        match t.rejection {
+            Some(r) => r.name(&mut out),
+            None => out.text("kept"),
+        }
+    }
+    for i in 0..found.ranked.len() {
+        out.text("; ");
+        out.uint(found.ranked[i].trial as u64);
+        let mut m = Buffer::new();
+        model_text(&mut m, &found.ranked[i].model);
+        text(&mut out, &m.data);
+        if m.full {
+            out.full = true;
+        }
+    }
+}
+
+pub fn search_text(
+    out: &mut Buffer,
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+) {
+    let mut own = Buffer::new();
+    match search(&rows, &inputs, output, config) {
+        Ok(found) => found_text(&mut own, &found),
+        Err(e) => text(&mut own, &e.text),
+    }
+    own.text("\n");
+    out.text(&own.data);
+    if own.full {
+        out.full = true;
+    }
+}
+
+/// The label of a row under one of six rules, wrapped into the output range.
+fn label(rule: u64, x: &[i64], noise: i64, output: Bounds) -> Result<i64, Failure> {
+    if x.len() == 0 || output.min < -2147483648 || output.max > 4294967295 {
+        return Err(broken());
+    }
+    let first: i64 = x[0];
+    let last: i64 = x[x.len() - 1];
+    if first < -2147483648 || first > 4294967295 || last < -2147483648 || last > 4294967295 {
+        return Err(broken());
+    }
+    if noise < 0 || noise > 4294967295 {
+        return Err(broken());
+    }
+    let raw: i64 = match rule {
+        0 => noise,
+        1 => if first > last { 1 } else { 0 },
+        2 => first * 73 + 41,
+        3 => first / 3 - last,
+        4 => if odd(first) != odd(last) { 1 } else { 0 },
+        _ => if first < 10 { 5 } else { 7 },
+    };
+    wrapped(raw, output)
+}
+
+fn odd(n: i64) -> bool {
+    n % 2 != 0
+}
+
+/// `raw` moved into the range by a multiple of its width.
+fn wrapped(raw: i64, output: Bounds) -> Result<i64, Failure>
+    requires output.min >= -2147483648 && output.max <= 4294967295
+{
+    if output.max < output.min || raw < -1000000000000 || raw > 1000000000000 {
+        return Err(broken());
+    }
+    let width: i64 = output.max - output.min + 1;
+    let rest: i64 = (raw - output.min) % width;
+    if rest < 0 {
+        return Ok(output.min + rest + width);
+    }
+    Ok(output.min + rest)
+}
+
+fn input(architecture: Architecture, low: u64, width: u64) -> Bounds {
+    if architecture == Architecture::Scale {
+        return Bounds { min: 0, max: 65535 };
+    }
+    let min: i64 = if low == 0 { 0 } else if low == 1 { -20 } else { -2147483648 };
+    let more: i64 = if width == 0 { 1 } else if width == 1 { 40 } else { 255 };
+    Bounds { min: min, max: min + more }
+}
+
+fn outputs(architecture: Architecture, k: u64) -> Bounds {
+    if architecture == Architecture::Scale || k == 0 {
+        return Bounds { min: 0, max: 255 };
+    }
+    if k == 1 {
+        return Bounds { min: -7, max: 9 };
+    }
+    Bounds { min: -2147483648, max: 4294967295 }
+}
+
+/// Draw the cells of one row.
+fn cells(state: &mut u64, inputs: &[Bounds]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut x: Vec<i64> = vec_new();
+    for i in 0..inputs.len() {
+        let b = inputs[i];
+        if b.min < -2147483648 || b.max > 65535 || b.max < b.min {
+            return Err(broken());
+        }
+        let v = below(&mut state, (b.max - b.min + 1) as u64);
+        put(&mut x, b.min + ((v % 65536) as i64))?;
+    }
+    Ok(x)
+}
+
+/// Draw one row and its label.
+fn drawn(
+    state: &mut u64,
+    architecture: Architecture,
+    inputs: &[Bounds],
+    output: Bounds,
+    rule: u64,
+    scale: i64,
+) -> Result<Sample, Failure>
+    uses alloc
+    requires scale > 0
+{
+    let x = cells(&mut state, &inputs)?;
+    let noise = next(&mut state);
+    if architecture == Architecture::Scale {
+        if x.len() == 0 {
+            return Err(broken());
+        }
+        let quotient: i64 = x[0] / scale;
+        return Ok(Sample { x: x, y: if quotient < 255 { quotient } else { 255 } });
+    }
+    let y = label(rule, &x, noise as i64, output)?;
+    Ok(Sample { x: x, y: y })
+}
+
+fn ranges(state: &mut u64, architecture: Architecture) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let mut cols: u64 = 1;
+    if architecture != Architecture::Scale {
+        let more = below(&mut state, 4);
+        cols = 1 + more;
+    }
+    let mut inputs: Vec<Bounds> = vec_new();
+    for i in 0..cols {
+        let low = below(&mut state, 3);
+        let width = below(&mut state, 3);
+        put(&mut inputs, input(architecture, low, width))?;
+    }
+    Ok(inputs)
+}
+
+fn searched(
+    out: &mut Buffer,
+    state: &mut u64,
+    architecture: Architecture,
+    wanted: Architecture,
+    count: u64,
+    most: u64,
+) -> Result<(), Failure>
+    uses alloc
+    requires most > 0
+{
+    for i in 0..count {
+        let inputs = ranges(&mut state, architecture)?;
+        let k = below(&mut state, 3);
+        let output = outputs(architecture, k);
+        let rule = below(&mut state, 6);
+        let fewer = below(&mut state, most);
+        let extra = below(&mut state, 2000);
+        let mut rows: Vec<Sample> = vec_new();
+        for j in 0..fewer + 1 {
+            let row = drawn(&mut state, architecture, &inputs, output, rule, 256 + (extra as i64))?;
+            put(&mut rows, row)?;
+        }
+        let o = below(&mut state, 3);
+        let e = below(&mut state, 4);
+        let config = Config {
+            architecture: wanted,
+            objective: match o {
+                0 => Objective::Latency,
+                1 => Objective::Accuracy,
+                _ => Objective::Size,
+            },
+            max_error: match e {
+                0 => 0,
+                1 => 1,
+                2 => 40,
+                _ => u32::MAX,
+            },
+        };
+        wanted.name(&mut out);
+        out.text(" ");
+        out.uint(i);
+        search_text(&mut out, &rows, &inputs, output, config);
+    }
+    Ok(())
+}
+
+/// One refusal, or the acceptance next to it: `count` equal rows of `cells` cells.
+fn refusal(
+    out: &mut Buffer,
+    i: u64,
+    count: usize,
+    row: (usize, i64, i64),
+    input: (usize, Bounds),
+    output: Bounds,
+    architecture: Architecture,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let x = made(row.0, row.1)?;
+    let mut rows: Vec<Sample> = vec_new();
+    for j in 0..count {
+        let own = cloned(&x)?;
+        put(&mut rows, Sample { x: own, y: row.2 })?;
+    }
+    let mut inputs: Vec<Bounds> = vec_new();
+    for j in 0..input.0 {
+        put(&mut inputs, input.1)?;
+    }
+    out.text("refusal ");
+    out.uint(i);
+    let config = Config { architecture: architecture, objective: Objective::Latency, max_error: 0 };
+    search_text(&mut out, &rows, &inputs, output, config);
+    Ok(())
+}
+
+fn refused(out: &mut Buffer, all: bool) -> Result<(), Failure>
+    uses alloc
+{
+    if !all {
+        return Ok(());
+    }
+    let bit = Bounds { min: 0, max: 1 };
+    let constant = Architecture::Constant;
+    let tree = Architecture::Tree;
+    refusal(&mut out, 0, 0, (1, 0, 0), (1, bit), bit, constant)?;
+    refusal(&mut out, 1, 1, (1, 0, 0), (0, bit), bit, constant)?;
+    refusal(&mut out, 2, 1, (0, 0, 0), (0, bit), bit, tree)?;
+    refusal(&mut out, 3, 1, (17, 0, 0), (17, bit), bit, tree)?;
+    refusal(&mut out, 4, 1, (16, 0, 0), (16, bit), bit, tree)?;
+    refusal(&mut out, 5, 1, (1, 0, 2), (1, bit), bit, tree)?;
+    refusal(&mut out, 6, 1, (1, 0, -1), (1, bit), bit, tree)?;
+    refusal(&mut out, 7, 1, (1, 2, 0), (1, bit), bit, tree)?;
+    refusal(&mut out, 8, 1, (2, 0, 0), (1, bit), bit, tree)?;
+    refusal(&mut out, 9, 1, (1, 0, 0), (2, bit), bit, tree)?;
+    refusal(&mut out, 10, 1, (1, 0, 0), (1, Bounds { min: 1, max: 0 }), bit, tree)?;
+    refusal(&mut out, 11, 1, (1, 0, 0), (1, Bounds { min: -2147483649, max: 0 }), bit, tree)?;
+    refusal(&mut out, 12, 1, (1, 0, 0), (1, bit), Bounds { min: 0, max: 4294967296 }, tree)?;
+    refusal(&mut out, 13, 65537, (1, 0, 0), (1, bit), bit, constant)?;
+    refusal(&mut out, 14, 65536, (1, 0, 0), (1, bit), bit, constant)?;
+    refusal(&mut out, 15, 1, (1, 0, 0), (1, bit), bit, Architecture::Scale)?;
+    Ok(())
+}
+
+pub fn refusals(out: &mut Buffer, all: bool) -> Result<(), Failure> {
+    let done = refused(&mut out, all);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+pub fn searches(
+    out: &mut Buffer,
+    state: &mut u64,
+    architecture: Architecture,
+    wanted: Architecture,
+    count: u64,
+    most: u64,
+) -> Result<(), Failure> {
+    let done = searched(&mut out, &mut state, architecture, wanted, count, most);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}

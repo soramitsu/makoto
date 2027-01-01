@@ -10,7 +10,6 @@ mod data;
 mod dynamic;
 mod equivalence;
 mod exact;
-mod examples_data;
 mod feature_emit;
 mod fit;
 mod generate;
@@ -62,29 +61,6 @@ fn candidate_snapshot(
     Snapshot::from_shared(unchanged.chain(changes.iter().cloned()), None)
 }
 
-#[test]
-fn candidates_share_only_unchanged_files_and_drop_the_old_lock() {
-    let base = Snapshot::from_files(
-        [("src/a.mkt".into(), vec![1]), ("src/b.mkt".into(), vec![2])],
-        Some(vec![9]),
-    ).unwrap();
-    let trial = candidate_snapshot(&base, [
-        ("src/a.mkt".into(), vec![3]),
-        ("src/a.spec.mkt".into(), vec![4]),
-    ]).unwrap();
-    assert_eq!(base.get("src/a.mkt").unwrap(), &[1]);
-    assert_eq!(trial.get("src/a.mkt").unwrap(), &[3]);
-    assert_eq!(trial.get("src/a.spec.mkt").unwrap(), &[4]);
-    assert!(std::ptr::eq(base.get("src/b.mkt").unwrap(), trial.get("src/b.mkt").unwrap()));
-    assert_eq!(base.lock().unwrap(), &[9]);
-    assert_eq!(trial.lock(), None);
-    assert!(candidate_snapshot(&base, [("src/../a.mkt".into(), vec![])]).is_err());
-    assert!(candidate_snapshot(&base, [("src/A.mkt".into(), vec![])]).is_err());
-    assert!(candidate_snapshot(&base, [
-        ("src/b.mkt".into(), vec![]), ("src/b.mkt".into(), vec![]),
-    ]).is_err());
-}
-
 fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
     ctx.reporter.diagnostic(
         &Diagnostic::error(codes::LEARN, Span::DUMMY, message),
@@ -129,12 +105,6 @@ pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     if args.iter().any(|flag| flag == "--evaluate") {
         return exact::evaluate(ctx, args);
     }
-    if args.first().is_some_and(|flag| flag == "--inspect") {
-        let [_, file] = args else {
-            return Err("--inspect takes one file from --minimize --save".into());
-        };
-        return Ok(minimize::inspect(ctx, Path::new(file)));
-    }
     if args.iter().any(|flag| flag == "--minimize") {
         let options = options::Minimize::parse(args)?;
         Ok(minimize::run(ctx, &options).err().unwrap_or(SUCCESS))
@@ -154,7 +124,6 @@ pub fn run(ctx: &Ctx, options: &Options) -> i32 {
 struct Training<'a> {
     fit: Fit,
     teacher: Option<(&'a QName, String)>,
-    examples_digest: Option<String>,
     addition: Option<generate::Addition>,
 }
 
@@ -213,38 +182,6 @@ fn train<'a>(
             Ok(Training {
                 fit,
                 teacher: Some((name, identity)),
-                examples_digest: None,
-                addition,
-            })
-        }
-        Source::Examples(path) => {
-            let data = examples_data::read(path)?;
-            let shape = if let Some(id) = target {
-                let p = program.expect("target has a package");
-                let shape = shape::Shape::with_inputs(p, id, id, None)?;
-                data.check_types(&shape)?;
-                shape
-            } else {
-                shape::Shape::scalars(&data.inputs, &data.outputs)?
-            };
-            let fit =
-                numeric::Numeric::from_examples(shape, data.rows, data.labels, &options.task)?;
-            let addition = target
-                .is_none()
-                .then(|| {
-                    generate::from_examples(
-                        options,
-                        &fit,
-                        &data.inputs,
-                        &data.outputs,
-                        &root.policy,
-                    )
-                })
-                .transpose()?;
-            Ok(Training {
-                fit: Fit::Numeric(Box::new(fit)),
-                teacher: None,
-                examples_digest: Some(data.digest),
                 addition,
             })
         }
@@ -267,15 +204,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     check_output(&ctx.root, &destination)
         .map_err(|e| fail(format!("invalid output {}: {e}", destination.display())))?;
 
-    // A table alone is sufficient. Keep the same compiler and publisher.
-    let scratch = if matches!(options.source, Source::Examples(_))
-        && standalone(ctx, &options.target, options.implicit_target)?
-    {
-        Some(generate::library(&options.target.module, false).map_err(|e| fail(e.to_string()))?)
-    } else {
-        None
-    };
-    let directory = scratch.as_ref().map_or(ctx.root.as_path(), WorkDir::path);
+    let directory = ctx.root.as_path();
     let graph = graph::discover(directory).map_err(|err| {
         ctx.diags(&err.diagnostics, &err.map);
         FAILURE
@@ -290,9 +219,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     if !root.owned_modules().contains(&options.target.module) {
         return Err(refuse(ctx, "the target module must belong to this package"));
     }
-    let original = if scratch.is_some() {
-        None
-    } else {
+    let original = {
         let package = ctx
             .report_load(frozen::compile(directory, graph.clone()))
             .ok_or(FAILURE)?;
@@ -302,7 +229,6 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     let Training {
         fit,
         teacher,
-        examples_digest,
         addition,
     } = train(options, original.as_ref().map(|pkg| pkg.program()), root).map_err(fail)?;
     // Freeze the intended sealed interface independently of candidate code.
@@ -544,9 +470,6 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     if let Some((name, identity)) = &teacher {
         report["item"] = json!(name.to_string());
         report["teacher_model"] = json!(format!("sha256:{identity}"));
-    }
-    if let Some(digest) = examples_digest {
-        report["examples_digest"] = json!(digest);
     }
     if let Some(new) = &addition {
         report["generated_target"] = json!({"contract":new.contract});

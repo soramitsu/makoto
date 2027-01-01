@@ -1,0 +1,354 @@
+// Timed comparisons. Every measured pass repeats fixed work and is compared
+// with a prediction made before the first clock. Files and text stay outside
+// the timed intervals. The clocks arrive from host.c.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Sums;
+use mix::Block;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+// The arm that runs a second compiled kernel in place of the reference.
+pub const SECOND: u64 = 7;
+
+#[derive(Copy)]
+struct Clock { wall: u64, cpu: u64 }
+
+// Sixteen independent batches from their own opening totals.
+fn native_pass(c: &Columns, blocks: &[Block], out: &mut [Block]) {
+    for i in 0usize..mix::BLOCKS {
+        let b = blocks[i];
+        let mut t = native::totals(&b.before);
+        let got = native::record(&mut t, &c, b.lo, b.hi);
+        out[i] = Block { lo: b.lo, hi: b.hi, accepted: got.accepted, code: got.code, before: b.before,
+                         after: native::sums(&t) };
+    }
+}
+
+fn second_pass(c: &Columns, blocks: &[Block], out: &mut [Block]) {
+    for i in 0usize..mix::BLOCKS {
+        let b = blocks[i];
+        let mut t = native::totals(&b.before);
+        let got = native::second(&mut t, &c, b.lo, b.hi);
+        out[i] = Block { lo: b.lo, hi: b.hi, accepted: got.accepted, code: got.code, before: b.before,
+                         after: native::sums(&t) };
+    }
+}
+
+fn reference_pass(which: u64, c: &Columns, blocks: &[Block], out: &mut [Block]) {
+    for i in 0usize..mix::BLOCKS {
+        let b = blocks[i];
+        let mut t = corpus::snapshot(&b.before);
+        let got = reference::record(which, &mut t, &c, b.lo, b.hi);
+        out[i] = Block { lo: b.lo, hi: b.hi, accepted: got.accepted, code: got.code, before: b.before,
+                         after: corpus::snapshot(&t) };
+    }
+}
+
+fn pass(makoto: bool, which: u64, c: &Columns, blocks: &[Block], out: &mut [Block]) {
+    if makoto { native_pass(&c, &blocks, &mut out); }
+    else if which == SECOND { second_pass(&c, &blocks, &mut out); }
+    else { reference_pass(which, &c, &blocks, &mut out); }
+}
+
+fn agree(a: &[Block], b: &[Block]) -> bool {
+    for i in 0usize..mix::BLOCKS {
+        let x = a[i];
+        let y = b[i];
+        if x.accepted != y.accepted || x.code != y.code || !corpus::same(&x.after, &y.after) { return false; }
+    }
+    true
+}
+
+fn say(out: &mut Writer) uses alloc, io {
+    let shown = mix::show(&mut out);
+    assert shown;
+}
+
+fn save(path: &[u8], out: &mut Writer) uses alloc, fs {
+    let saved = mix::save(&path, &mut out);
+    assert saved;
+}
+
+fn stop(what: &[u8], name: u64) uses alloc, io {
+    let mut out = std::byte_writer::writer();
+    put(&mut out, &what);
+    put(&mut out, b" for ");
+    mix::name(&mut out, name);
+    put(&mut out, b"\n");
+    let shown = mix::warn(&mut out);
+    assert false;
+}
+
+// Four trials form a cycle. Each arm sees both positions twice.
+fn native_first(i: usize) -> bool { i % 4 == 0 || i % 4 == 3 }
+
+fn exercise(name: u64, seed: u64, labelled: bool, samples: usize, which: u64,
+            proofs: &mut Writer, times: &mut Writer) uses alloc, io {
+    let mut rng = corpus::seeded(seed);
+    let mut cols = corpus::empty();
+    let mut rows: Vec<Receipt> = vec_new();
+    let mut blocks: Vec<Block> = vec_new();
+    let mut seen: Vec<Block> = vec_new();
+    assert vec_try_reserve(&mut blocks, mix::BLOCKS);
+    assert vec_try_reserve(&mut seen, mix::BLOCKS);
+    for i in 0usize..mix::BLOCKS {
+        let lo = i * mix::CHUNK;
+        let mut last = mix::CHUNK - 1;
+        if mix::ROWS - lo < mix::CHUNK { last = mix::ROWS - lo - 1; }
+        let b = mix::block(name, &mut rng, &mut cols, lo, last, &mut rows);
+        vec_push(&mut blocks, b);
+        vec_push(&mut seen, b);
+        if b.code != 0 {
+            // The accepted prefix and the refused row, each on its own.
+            for arm in 0u64..2 {
+                let mut t = native::totals(&b.before);
+                let mut r = corpus::snapshot(&b.before);
+                if arm == 0 {
+                    let prefix = native::record(&mut t, &cols, b.lo, b.hi - 1);
+                    let sums = native::sums(&t);
+                    if prefix.accepted != b.accepted || prefix.code != 0 || !corpus::same(&sums, &b.after) { stop(b"wrong prefix", name); }
+                    let end = native::record(&mut t, &cols, b.hi - 1, b.hi);
+                    let kept = native::sums(&t);
+                    if end.accepted != 0 || end.code != b.code || !corpus::same(&kept, &b.after) { stop(b"wrong refusal", name); }
+                } else if which != SECOND {
+                    let prefix = reference::record(which, &mut r, &cols, b.lo, b.hi - 1);
+                    if prefix.accepted != b.accepted || prefix.code != 0 || !corpus::same(&r, &b.after) { stop(b"wrong reference prefix", name); }
+                    let end = reference::record(which, &mut r, &cols, b.hi - 1, b.hi);
+                    if end.accepted != 0 || end.code != b.code || !corpus::same(&r, &b.after) { stop(b"wrong reference refusal", name); }
+                }
+            }
+        }
+        mix::name(&mut proofs, name);
+        if labelled { put(&mut proofs, b","); number(&mut proofs, seed); }
+        put(&mut proofs, b",");
+        number(&mut proofs, b.lo as u64);
+        put(&mut proofs, b",");
+        number(&mut proofs, b.hi as u64);
+        put(&mut proofs, b",");
+        number(&mut proofs, b.accepted as u64);
+        put(&mut proofs, b",");
+        number(&mut proofs, b.code as u64);
+        put(&mut proofs, b",");
+        std::byte_writer::number128(&mut proofs, b.before.fees);
+        put(&mut proofs, b",");
+        mix::totals(&mut proofs, &b.after);
+        put(&mut proofs, b"\n");
+    }
+    for arm in 0u64..2 {
+        pass(arm == 0, which, &cols, &blocks, &mut seen);
+        if !agree(&seen, &blocks) { stop(b"prefix mismatch", name); }
+    }
+    for i in 0usize..samples + 4 {
+        let mut makoto = Clock { wall: 0, cpu: 0 };
+        let mut other = Clock { wall: 0, cpu: 0 };
+        for position in 0u64..2 {
+            let mine = native_first(i) == (position == 0);
+            let before = native::thread_ns();
+            let start = native::wall_ns();
+            pass(mine, which, &cols, &blocks, &mut seen);
+            let finish = native::wall_ns();
+            let after = native::thread_ns();
+            if !agree(&seen, &blocks) { stop(b"changed snapshot", name); }
+            assert before > 0 && after > before && finish > start;
+            if mine { makoto = Clock { wall: finish - start, cpu: after - before }; }
+            else { other = Clock { wall: finish - start, cpu: after - before }; }
+        }
+        if i >= 4 {
+            mix::name(&mut times, name);
+            if labelled { put(&mut times, b","); number(&mut times, seed); }
+            put(&mut times, b",");
+            number(&mut times, (i - 3) as u64);
+            if native_first(i) { put(&mut times, b",MR,"); } else { put(&mut times, b",RM,"); }
+            number(&mut times, makoto.wall);
+            put(&mut times, b",");
+            number(&mut times, other.wall);
+            put(&mut times, b",");
+            number(&mut times, makoto.cpu);
+            put(&mut times, b",");
+            number(&mut times, other.cpu);
+            put(&mut times, b"\n");
+        }
+    }
+    let mut line = std::byte_writer::writer();
+    mix::name(&mut line, name);
+    if labelled { put(&mut line, b" "); number(&mut line, seed); }
+    put(&mut line, b" ");
+    number(&mut line, samples as u64);
+    put(&mut line, b" pairs, 16 batches per arm, all snapshots agree\n");
+    say(&mut line);
+}
+
+// The seven distributions, each from the original benchmark seed.
+pub fn mixes(samples: usize, which: u64, prefixes: &[u8], trials: &[u8]) uses alloc, fs, io {
+    let mut proofs = std::byte_writer::writer();
+    let mut times = std::byte_writer::writer();
+    put(&mut proofs, b"mix,lo,hi,accepted,code,initial_fees,maintenance,scheduled,collected,waived,payments,qualifying,fees\n");
+    put(&mut times, b"mix,trial,order,makoto_ns,reference_ns,makoto_cpu_ns,reference_cpu_ns\n");
+    for name in 0u64..mix::MIXES {
+        exercise(name, 0x0123456789abcdef, false, samples, which, &mut proofs, &mut times);
+    }
+    save(&prefixes, &mut proofs);
+    save(&trials, &mut times);
+}
+
+// Fifteen fresh ledgers. The distribution order rotates between rounds.
+pub fn seeds(samples: usize, which: u64, prefixes: &[u8], trials: &[u8]) -> bool uses alloc, fs, io {
+    let mut proofs = std::byte_writer::writer();
+    let mut times = std::byte_writer::writer();
+    put(&mut proofs, b"mix,seed,lo,hi,accepted,code,initial_fees,maintenance,scheduled,collected,waived,payments,qualifying,fees\n");
+    put(&mut times, b"mix,seed,trial,order,makoto_ns,reference_ns,makoto_cpu_ns,reference_cpu_ns\n");
+    for round in 0u64..3 {
+        for i in 0u64..5 {
+            let name = (2 * round + i) % 5;
+            let seed = match mix::seed(name, round) { Some(value) => value, None => { return false; }, };
+            exercise(name, seed, true, samples, which, &mut proofs, &mut times);
+        }
+    }
+    save(&prefixes, &mut proofs);
+    save(&trials, &mut times);
+    true
+}
+
+// Sixteen chained batches over one ledger.
+fn chained(arm: u64, which: u64, c: &Columns, rows: &[Receipt]) -> Sums {
+    let zero = corpus::zero();
+    let mut words = native::totals(&zero);
+    let mut sums = corpus::zero();
+    let mut lo = 0usize;
+    while lo < mix::ROWS decreases mix::ROWS - lo {
+        let mut hi = mix::ROWS;
+        if mix::ROWS - lo > mix::CHUNK { hi = lo + mix::CHUNK; }
+        if arm == 0 {
+            let got = native::record(&mut words, &c, lo, hi);
+            assert got.accepted == hi - lo && got.code == 0;
+        } else if arm == 1 {
+            let got = reference::record(which, &mut sums, &c, lo, hi);
+            assert got.accepted == hi - lo && got.code == 0;
+        } else {
+            let got = port::record(&mut sums, &rows[lo..hi]);
+            assert got.accepted == hi - lo && got.code == 0;
+        }
+        lo = hi;
+    }
+    if arm == 0 { return native::sums(&words); }
+    sums
+}
+
+// All six permutations balance position and the preceding arm.
+fn permutation(i: usize) -> [u64; 3] {
+    let k = i % 6;
+    if k == 0 { return [0, 1, 2]; }
+    if k == 1 { return [1, 2, 0]; }
+    if k == 2 { return [2, 0, 1]; }
+    if k == 3 { return [0, 2, 1]; }
+    if k == 4 { return [2, 1, 0]; }
+    [1, 0, 2]
+}
+
+fn letters(out: &mut Writer, order: &[u64]) uses alloc {
+    for i in 0usize..3 {
+        if order[i] == 0 { put(&mut out, b"M"); }
+        if order[i] == 1 { put(&mut out, b"C"); }
+        if order[i] == 2 { put(&mut out, b"R"); }
+    }
+}
+
+pub fn retail_ledger(rows: &mut Vec<Receipt>) uses alloc {
+    let mut rng = corpus::seeded(0x0123456789abcdef);
+    assert vec_try_reserve(&mut rows, mix::ROWS);
+    for i in 0usize..mix::ROWS { vec_push(&mut rows, corpus::retail(&mut rng)); }
+}
+
+fn tuple(out: &mut Writer, t: &Sums) uses alloc {
+    put(&mut out, b"(");
+    number(&mut out, t.maintenance);
+    put(&mut out, b", ");
+    std::byte_writer::number128(&mut out, t.scheduled);
+    put(&mut out, b", ");
+    std::byte_writer::number128(&mut out, t.collected);
+    put(&mut out, b", ");
+    std::byte_writer::number128(&mut out, t.waived);
+    put(&mut out, b", ");
+    number(&mut out, t.payments);
+    put(&mut out, b", ");
+    std::byte_writer::number128(&mut out, t.qualifying);
+    put(&mut out, b", ");
+    std::byte_writer::number128(&mut out, t.fees);
+    put(&mut out, b")");
+}
+
+pub fn chain(samples: usize, which: u64, trials: &[u8]) uses alloc, fs, io {
+    let mut rows: Vec<Receipt> = vec_new();
+    retail_ledger(&mut rows);
+    let cols = corpus::columns(&rows);
+    let expected = corpus::prefix(&rows, mix::ROWS);
+    let mut times = std::byte_writer::writer();
+    put(&mut times, b"trial,order,receipts,makoto_ns,reference_columns_ns,reference_receipts_ns,makoto_cpu_ns,reference_columns_cpu_ns,reference_receipts_cpu_ns\n");
+    for i in 0usize..samples + 6 {
+        let order = permutation(i);
+        let mut wall = [0u64; 3];
+        let mut cpu = [0u64; 3];
+        for j in 0usize..3 {
+            let arm = order[j];
+            let before = native::thread_ns();
+            let start = native::wall_ns();
+            let got = chained(arm, which, &cols, &rows);
+            let end = native::wall_ns();
+            let after = native::thread_ns();
+            assert corpus::same(&got, &expected);
+            assert before > 0 && after > before && end > start;
+            wall[arm as usize] = end - start;
+            cpu[arm as usize] = after - before;
+        }
+        if i >= 6 {
+            number(&mut times, (i - 5) as u64);
+            put(&mut times, b",");
+            letters(&mut times, &order);
+            put(&mut times, b",1000000");
+            for j in 0usize..3 { put(&mut times, b","); number(&mut times, wall[j]); }
+            for j in 0usize..3 { put(&mut times, b","); number(&mut times, cpu[j]); }
+            put(&mut times, b"\n");
+        }
+    }
+    save(&trials, &mut times);
+    let mut line = std::byte_writer::writer();
+    number(&mut line, samples as u64);
+    put(&mut line, b" samples x 1000000 receipts, 65535 rows per full chunk\nall seven totals agree: ");
+    tuple(&mut line, &expected);
+    put(&mut line, b"\n");
+    say(&mut line);
+}
+
+// The million-row ledger once, compared after every batch.
+pub fn million() uses alloc, io {
+    let mut rows: Vec<Receipt> = vec_new();
+    retail_ledger(&mut rows);
+    let cols = corpus::columns(&rows);
+    let zero = corpus::zero();
+    let mut words = native::totals(&zero);
+    let mut sums = corpus::zero();
+    let mut book = corpus::zero();
+    let mut lo = 0usize;
+    while lo < mix::ROWS decreases mix::ROWS - lo {
+        let mut hi = mix::ROWS;
+        if mix::ROWS - lo > mix::CHUNK { hi = lo + mix::CHUNK; }
+        let a = native::record(&mut words, &cols, lo, hi);
+        let b = reference::record(reference::ORIGINAL, &mut sums, &cols, lo, hi);
+        let c = port::record(&mut book, &rows[lo..hi]);
+        assert a.accepted == hi - lo && a.code == 0;
+        assert b.accepted == hi - lo && b.code == 0;
+        assert c.accepted == hi - lo && c.code == 0;
+        let mk = native::sums(&words);
+        assert corpus::same(&mk, &sums) && corpus::same(&mk, &book);
+        lo = hi;
+    }
+    let expected = corpus::prefix(&rows, mix::ROWS);
+    assert corpus::same(&sums, &expected);
+    let mut line = std::byte_writer::writer();
+    put(&mut line, b"record_batch 1000000 rows ");
+    tuple(&mut line, &expected);
+    put(&mut line, b"\n");
+    say(&mut line);
+}

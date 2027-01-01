@@ -1,0 +1,444 @@
+use ml_depend_centred::{centred, complete};
+use ml_depend_partial::from_coefficient;
+use ml_depend_weight::{Rule, Target};
+use ml_infer_adjust::adjusted_present;
+use ml_matrix::{at, copied, identity, is_valid, transposed, zeros};
+use ml_matrix_cells::{cell_fits, read_column, write_column};
+use ml_matrix_gram::fill_gram;
+use ml_matrix_parts::take_rows;
+use ml_matrix_triangular::{Triangle, solve_many};
+use ml_real::NAN;
+use ml_stats_order::order;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::{norm, scale};
+
+/// `2^-13`.
+const CLEAR: f64 = 1.220703125e-4;
+
+pub fn basis_default() -> Basis {
+    Basis::Automatic(Shrinkage { target: Target::Identity, rule: Rule::Oracle, standardized: true })
+}
+
+/// Divide every column by its length. Returns whether there was one of the length 0.
+fn to_units(z: &mut [f64], n: usize, p: usize) -> Result<bool, Error>
+    uses alloc
+    requires z.len() == n * p
+    ensures z.len() == old(z).len()
+{
+    let mut w = filled(n, 0.0)?;
+    let mut flat = false;
+    for j in 0..p
+        invariant z.len() == n * p
+        invariant w.len() == n
+    {
+        read_column(&z, n, p, j, &mut w);
+        let size = norm(&w);
+        if size > 0.0 {
+            scale(1.0 / size, &mut w);
+            write_column(&mut z, n, p, j, &w);
+        } else {
+            flat = true;
+        }
+    }
+    Ok(flat)
+}
+
+/// The table with columns of the mean 0 and the length 1. `Error::Domain` for a constant one.
+fn scaled(x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(z) => shaped(z, x.rows as int, x.cols as int),
+        Err(_) => true,
+    }
+{
+    let c = centred(&x)?;
+    let (n, p) = (x.rows, x.cols);
+    let mut z = copied(&c.z)?;
+    let flat = to_units(&mut z.data, n, p)?;
+    if flat {
+        return Err(Error::Domain);
+    }
+    proof {
+        assert shaped(z, n as int, p as int);
+    }
+    Ok(z)
+}
+
+/// A triangle whose square is the matrix of correlations, and where it comes from.
+struct Rooted {
+    /// A lower triangle.
+    triangle: Matrix,
+    source: Source,
+    reciprocal: f64,
+    shrinkage: f64,
+}
+
+/// Cholesky's factorization of the correlations `g`, when they are far from singular.
+fn from_products(g: &Matrix) -> Result<Option<Rooted>, Error>
+    uses alloc
+{
+    match ml_cholesky::factor(&g) {
+        Ok(l) => {
+            let c = ml_cholesky::reciprocal_condition(&g, &l)?;
+            if c > CLEAR {
+                let r = Rooted {
+                    triangle: l,
+                    source: Source::Products,
+                    reciprocal: c,
+                    shrinkage: 0.0,
+                };
+                return Ok(Some(r));
+            }
+            Ok(None)
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(None) },
+    }
+}
+
+fn from_reflections(z: &Matrix, g: &Matrix) -> Result<Option<Rooted>, Error>
+    uses alloc
+{
+    let f = ml_qr::factor(&z)?;
+    if !ml_qr::independent(&f)? {
+        return Ok(None);
+    }
+    let r = ml_qr::upper(&f)?;
+    let l = transposed(&r)?;
+    let c = ml_cholesky::reciprocal_condition(&g, &l)?;
+    let own = Rooted { triangle: l, source: Source::Reflections, reciprocal: c, shrinkage: 0.0 };
+    Ok(Some(own))
+}
+
+fn from_shrunk(x: &Matrix, o: Shrinkage) -> Result<Rooted, Error>
+    uses alloc
+{
+    let c = ml_depend_covariance::correlation(&x, o)?;
+    let l = ml_cholesky::factor(&c.values)?;
+    let e = ml_cholesky::reciprocal_condition(&c.values, &l)?;
+    Ok(Rooted { triangle: l, source: Source::Shrunk, reciprocal: e, shrinkage: c.shrinkage })
+}
+
+fn from_sample(x: &Matrix) -> Result<Option<Rooted>, Error>
+    uses alloc
+{
+    let z = scaled(&x)?;
+    if z.rows <= z.cols {
+        return Ok(None);
+    }
+    let mut g = zeros(x.cols, x.cols)?;
+    fill_gram(&z.data, x.rows, x.cols, &mut g.data);
+    match from_products(&g)? {
+        Some(r) => Ok(Some(r)),
+        None => from_reflections(&z, &g),
+    }
+}
+
+fn rooted(x: &Matrix, basis: Basis) -> Result<Rooted, Error>
+    uses alloc
+{
+    match basis {
+        Basis::Shrunk(o) => from_shrunk(&x, o),
+        Basis::Sample => match from_sample(&x)? {
+            Some(r) => Ok(r),
+            None => Err(Error::Domain),
+        },
+        Basis::Automatic(o) => match from_sample(&x)? {
+            Some(r) => Ok(r),
+            None => from_shrunk(&x, o),
+        },
+    }
+}
+
+/// Divide the columns of `y` by their lengths, whose squares go to `sizes`.
+fn normalized(y: &mut [f64], n: usize, sizes: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires y.len() == n * n && sizes.len() == n
+    ensures y.len() == old(y).len()
+    ensures sizes.len() == old(sizes).len()
+{
+    let mut w = filled(n, 0.0)?;
+    for j in 0..n
+        invariant y.len() == n * n
+        invariant w.len() == n && sizes.len() == n
+    {
+        read_column(&y, n, n, j, &mut w);
+        let size = norm(&w);
+        scale(1.0 / size, &mut w);
+        write_column(&mut y, n, n, j, &w);
+        sizes[j] = size * size;
+    }
+    Ok(())
+}
+
+/// Turn the cosines into partial correlations.
+fn turned(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * n
+    {
+        for j in 0..n
+            invariant a.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let v = 0.0 - a[i * n + j];
+            a[i * n + j] = if i == j { 1.0 } else { ml_real::clamp(v, -1.0, 1.0) };
+        }
+    }
+}
+
+/// The squared length of `a - c b`, for unit vectors with the product `c`: the squared sine of the angle.
+fn left(a: &[f64], b: &[f64], c: f64) -> f64
+    requires a.len() == b.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for k in 0..a.len() {
+        let d = a[k] - c * b[k];
+        accumulate(&mut s, d * d);
+    }
+    total(s)
+}
+
+/// `1 - r^2` for each partial correlation. Row `i` of `u` is the unit vector of column `i`.
+fn shares_left(u: &[f64], values: &[f64], n: usize, out: &mut [f64])
+    requires u.len() == n * n && values.len() == n * n && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n * n
+    {
+        for j in 0..n
+            invariant out.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                row_fits(i as int, n as int, n as int);
+                row_fits(j as int, n as int, n as int);
+            }
+            let r = values[i * n + j];
+            let mut v = (1.0 - r) * (1.0 + r);
+            if r * r > 0.5 && i < j {
+                v = left(&u[i * n..i * n + n], &u[j * n..j * n + n], 0.0 - r);
+            }
+            if r * r > 0.5 && j < i {
+                v = left(&u[j * n..j * n + n], &u[i * n..i * n + n], 0.0 - r);
+            }
+            out[i * n + j] = v;
+        }
+    }
+}
+
+fn joined(
+    values: Matrix,
+    rest: Matrix,
+    sizes: Vec<f64>,
+    r: Rooted,
+    used: usize,
+    missing: usize,
+    n: usize,
+) -> Partials
+    requires shaped(values, n as int, n as int) && shaped(rest, n as int, n as int)
+    requires sizes.len() == n
+    ensures partials_of(result, n as int)
+{
+    Partials {
+        values: values,
+        rest: rest,
+        inflation: sizes,
+        source: r.source,
+        shrinkage: r.shrinkage,
+        reciprocal: r.reciprocal,
+        used: used,
+        missing: missing,
+    }
+}
+
+/// The inverse of a triangle with its columns divided by their lengths, whose squares go to `sizes`.
+fn directions(l: &Matrix, n: usize, sizes: &mut [f64]) -> Result<Matrix, Error>
+    uses alloc
+    requires sizes.len() == n
+    ensures match result {
+        Ok(m) => shaped(m, n as int, n as int),
+        Err(_) => true,
+    }
+    ensures sizes.len() == old(sizes).len()
+{
+    let one = identity(n)?;
+    let kind = Triangle { lower: true, transposed: false, unit: false };
+    let mut y = solve_many(&l, kind, &one)?;
+    if y.rows != n || y.cols != n || !is_valid(&y) {
+        return Err(Error::Shape);
+    }
+    normalized(&mut y.data, n, &mut sizes)?;
+    proof {
+        assert shaped(y, n as int, n as int);
+    }
+    Ok(y)
+}
+
+/// The partial correlations from the unit vectors in the columns of `y`.
+fn cosines(y: &Matrix, n: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires shaped(y, n as int, n as int)
+    ensures match result {
+        Ok(m) => shaped(m, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut out = zeros(n, n)?;
+    fill_gram(&y.data, n, n, &mut out.data);
+    turned(&mut out.data, n);
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(out)
+}
+
+/// `1 - r^2` for each of them.
+fn squares_left(y: &Matrix, values: &Matrix, n: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires shaped(y, n as int, n as int) && shaped(values, n as int, n as int)
+    ensures match result {
+        Ok(m) => shaped(m, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let u = transposed(&y)?;
+    let mut out = zeros(n, n)?;
+    shares_left(&u.data, &values.data, n, &mut out.data);
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(out)
+}
+
+/// The partial correlations of a table without a missing value.
+fn found(x: &Matrix, basis: Basis, missing: usize, n: usize) -> Result<Partials, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => partials_of(p, n as int),
+        Err(_) => true,
+    }
+{
+    let r = rooted(&x, basis)?;
+    let mut sizes = filled(n, 0.0)?;
+    let y = directions(&r.triangle, n, &mut sizes)?;
+    let values = cosines(&y, n)?;
+    let rest = squares_left(&y, &values, n)?;
+    Ok(joined(values, rest, sizes, r, x.rows, missing, n))
+}
+
+pub fn partials(x: &Matrix, basis: Basis) -> Result<Partials, Error> {
+    found(&x, basis, 0, x.cols)
+}
+
+pub fn partials_present(x: &Matrix, basis: Basis) -> Result<Partials, Error> {
+    let kept = complete(&x)?;
+    let part = take_rows(&x, &kept)?;
+    found(&part, basis, x.rows -% kept.len(), x.cols)
+}
+
+fn is_shrunk(s: Source) -> bool {
+    match s {
+        Source::Shrunk => true,
+        _ => false,
+    }
+}
+
+pub fn test_at(p: &Partials, i: usize, j: usize, o: Options) -> Result<Test, Error> {
+    if !is_valid(&p.values) || i >= p.values.rows || j >= p.values.cols {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&p.rest) || i >= p.rest.rows || j >= p.rest.cols {
+        return Err(Error::Shape);
+    }
+    if is_shrunk(p.source) || i == j || p.values.cols < 2 {
+        return Err(Error::Domain);
+    }
+    let r = at(&p.values, i, j);
+    let mut t = from_coefficient(r, at(&p.rest, i, j), p.used, p.values.cols - 2, o)?;
+    t.missing = p.missing;
+    Ok(t)
+}
+
+fn semipartial(values: &[f64], rest: &[f64], inflation: &[f64], n: usize, out: &mut [f64])
+    requires values.len() == n * n && rest.len() == n * n
+    requires inflation.len() == n && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n * n
+    {
+        for j in 0..n
+            invariant out.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let r = values[i * n + j];
+            let v = if i == j { 1.0 } else { r / f64_sqrt(inflation[i] * rest[i * n + j]) };
+            out[i * n + j] = v;
+        }
+    }
+}
+
+pub fn semipartials(p: &Partials) -> Result<Matrix, Error> {
+    let n = p.values.rows;
+    if !is_valid(&p.values) || p.values.cols != n || p.inflation.len() != n {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&p.rest) || p.rest.rows != n || p.rest.cols != n {
+        return Err(Error::Shape);
+    }
+    let mut out = zeros(n, n)?;
+    semipartial(&p.values.data, &p.rest.data, &p.inflation, n, &mut out.data);
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(out)
+}
+
+fn relation(p: &Partials, i: usize, j: usize, o: Options) -> Relation {
+    let r = if is_valid(&p.values) && i < p.values.rows && j < p.values.cols {
+        at(&p.values, i, j)
+    } else {
+        NAN
+    };
+    let q = match test_at(&p, i, j, o) {
+        Ok(t) => t.p_value,
+        Err(_) => NAN,
+    };
+    Relation { first: i, second: j, coefficient: r, p_value: q, adjusted: NAN }
+}
+
+pub fn relations(p: &Partials, how: Adjustment) -> Result<Vec<Relation>, Error> {
+    let o = ml_infer::options();
+    let n = p.values.rows;
+    let mut all: Vec<Relation> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    let mut ps: Vec<f64> = vec_new();
+    for j in 0..n {
+        for i in 0..j {
+            let r = relation(&p, i, j, o);
+            push(&mut all, r)?;
+            push(&mut sizes, -f64_abs(r.coefficient))?;
+            push(&mut ps, r.p_value)?;
+        }
+    }
+    let q = adjusted_present(&ps, how)?;
+    let places = order(&sizes)?;
+    let mut out: Vec<Relation> = vec_new();
+    for k in 0..places.len() {
+        let i = if k < places.len() { places[k] } else { all.len() };
+        if i < all.len() && i < q.len() {
+            let mut r = all[i];
+            r.adjusted = q[i];
+            push(&mut out, r)?;
+        }
+    }
+    Ok(out)
+}

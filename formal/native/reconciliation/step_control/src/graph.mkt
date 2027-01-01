@@ -1,0 +1,330 @@
+// Read a wrapper and lower its handlers and branches to rows with
+// explicit successors. Each row is a term, and the code holds their IDs.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::integer;
+use std::json_pool::length;
+use std::sail_syntax::block;
+use std::sail_syntax::complete;
+use std::sail_syntax::expect;
+use std::sail_syntax::flatten;
+use std::sail_syntax::identifier;
+use std::sail_syntax::optional;
+use std::sail_syntax::refuse;
+use terms::extended2;
+use terms::index;
+use terms::node2;
+use terms::node;
+use terms::spelling;
+use terms::word;
+
+fn push(ids: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    Some(())
+}
+
+fn store(rows: &mut Vec<Vec<u8>>, row: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+// A type is a name, a tagged name or a pointer to either.
+fn kind(p: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    let mut out = identifier(&mut p)?;
+    if equal(&out,b"enum") || equal(&out,b"struct") {
+        let own = identifier(&mut p)?;
+        let head = concat(&out,b" ")?;
+        out = concat(&head,&own)?;
+    }
+    let pointer = optional(&mut p,b"*");
+    if pointer { out = concat(&out,b"*")?; }
+    Some(out)
+}
+
+pub fn heading(p: &mut Reader) -> Option<Heading> {
+    let result_kind = kind(&mut p)?;
+    let name = identifier(&mut p)?;
+    expect(&mut p,b"(")?;
+    let mut kinds: Vec<Vec<u8>> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    store(&mut kinds,result_kind)?;
+    let done = optional(&mut p,b")");
+    if !done {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let ty = kind(&mut p)?;
+            let key = identifier(&mut p)?;
+            store(&mut kinds,ty)?;
+            store(&mut names,key)?;
+            let more = optional(&mut p,b",");
+            if !more { break; }
+        }
+        expect(&mut p,b")")?;
+    }
+    if kinds.len() == 0 || kinds.len()-1 != names.len() { return None; }
+    let mut out = Heading { name: vec_new(), kinds: vec_new(), names: vec_new() };
+    out.name = name;
+    out.kinds = kinds;
+    out.names = names;
+    Some(out)
+}
+
+pub fn agrees(h: &Heading, wanted: &[Vec<u8>]) -> bool {
+    if h.kinds.len() != wanted.len() { return false; }
+    for i in 0usize..wanted.len() {
+        if i >= h.kinds.len() || !equal(&h.kinds[i],&wanted[i]) { return false; }
+    }
+    true
+}
+
+fn source_heading(p: &mut Reader, names: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> uses alloc {
+    expect(&mut p,b"function")?;
+    let name = identifier(&mut p)?;
+    let open = optional(&mut p,b"(");
+    if !open {
+        let key = identifier(&mut p)?;
+        store(&mut names,key)?;
+    } else {
+        let done = optional(&mut p,b")");
+        if !done {
+            let mut fuel = p.words.len();
+            while fuel > 0
+                decreases fuel
+            {
+                fuel -= 1;
+                let key = identifier(&mut p)?;
+                store(&mut names,key)?;
+                let more = optional(&mut p,b",");
+                if !more { break; }
+            }
+            expect(&mut p,b")")?;
+        }
+    }
+    expect(&mut p,b"=")?;
+    Some(name)
+}
+
+fn number(p: &mut Reader, n: usize) -> Option<usize> uses alloc {
+    integer(&mut p.terms,n as BigInt)
+}
+
+fn add(p: &mut Reader, graph: &mut Vec<usize>, tag: &[u8], args: [usize;3], n: usize,
+       edges: [usize;3], m: usize) -> Option<usize> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..3 { if i < n { push(&mut ids,args[i])?; } }
+    for i in 0usize..3 {
+        if i < m {
+            let id = number(&mut p,edges[i])?;
+            push(&mut ids,id)?;
+        }
+    }
+    let row = node(&mut p,&tag,&ids)?;
+    let at = graph.len();
+    push(&mut graph,row)?;
+    Some(at)
+}
+
+// The complete patterns of the two enumerations and the option.
+fn covered(p: &Reader, arms: usize, wanted: &[u8]) -> bool uses alloc {
+    let n = match length(&p.terms,arms) { Some(k) => k, None => { return false; }, };
+    let mut i = 0usize;
+    for j in 0usize..n {
+        let end = std::bytes::find(&wanted,b" ",i);
+        if i >= wanted.len() || end <= i || end > wanted.len() { return false; }
+        let key = match pattern(&p,arms,j) { Some(k) => k, None => { return false; }, };
+        if !equal(&key,&wanted[i..end]) { return false; }
+        i = if end == wanted.len() { end } else { end+1 };
+    }
+    i == wanted.len()
+}
+
+fn pattern(p: &Reader, arms: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let arm = get(&p.terms,arms,j)?;
+    let key = get(&p.terms,arm,0)?;
+    spelling(&p,key)
+}
+
+fn var(p: &mut Reader, name: &[u8]) -> Option<usize> uses alloc {
+    let id = word(&mut p,&name)?;
+    let args = [id];
+    node(&mut p,b"var",&args)
+}
+
+// A handler falls back to the outer destination. Destinations are built
+// before the statements that reach them.
+fn sequence(p: &mut Reader, graph: &mut Vec<usize>, body: usize, normal: usize, thrown: usize,
+            top: bool, depth: usize) -> Option<usize>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 { return refuse(&mut p,b"nested source limit"); }
+    let mut k = normal;
+    let mut i = length(&p.terms,body)?;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let s = get(&p.terms,body,i)?;
+        if has_tag(&p.terms,s,b"if") {
+            let test = get(&p.terms,s,1)?;
+            let first = get(&p.terms,s,2)?;
+            let second = get(&p.terms,s,3)?;
+            let yes = sequence(&mut p,&mut graph,first,k,thrown,top,depth-1)?;
+            let no = sequence(&mut p,&mut graph,second,k,thrown,top,depth-1)?;
+            k = add(&mut p,&mut graph,b"branch",[test,0,0],1,[yes,no,thrown],3)?;
+        } else if has_tag(&p.terms,s,b"try") {
+            let inner = get(&p.terms,s,1)?;
+            let handlers = get(&p.terms,s,2)?;
+            let mut other = thrown;
+            if top { other = add(&mut p,&mut graph,b"unmatched",[0,0,0],0,[thrown,0,0],1)?; }
+            let n = length(&p.terms,handlers)?;
+            let mut j = n;
+            while j > 0
+                decreases j
+            {
+                j -= 1;
+                let handler = get(&p.terms,handlers,j)?;
+                let bindings = get(&p.terms,handler,0)?;
+                let test = get(&p.terms,handler,1)?;
+                let arm = get(&p.terms,handler,2)?;
+                let dest = sequence(&mut p,&mut graph,arm,k,thrown,top,depth-1)?;
+                let null = std::json_pool::load(&mut p.terms,b"null")?;
+                if test == null {
+                    if j+1 != n { return refuse(&mut p,b"unreachable catch arm"); }
+                    other = dest;
+                } else { other = add(&mut p,&mut graph,b"branch",[test,0,0],1,[dest,other,thrown],3)?; }
+                let count = length(&p.terms,bindings)?;
+                for b in 0usize..count {
+                    let row = get(&p.terms,bindings,b)?;
+                    let key = get(&p.terms,row,0)?;
+                    let value = get(&p.terms,row,1)?;
+                    let local = std::json_pool::load(&mut p.terms,b"false")?;
+                    other = add(&mut p,&mut graph,b"assign",[key,value,local],3,[other,thrown,0],2)?;
+                }
+            }
+            k = sequence(&mut p,&mut graph,inner,k,other,top,depth-1)?;
+        } else if has_tag(&p.terms,s,b"match") {
+            let subject = get(&p.terms,s,1)?;
+            let arms = get(&p.terms,s,2)?;
+            if !covered(&p,arms,b"__A64 __A32 __T16 __T32") && !covered(&p,arms,b"__A32 __T16 __T32 _")
+                && !covered(&p,arms,b"Some None") {
+                return refuse(&mut p,b"incomplete match");
+            }
+            let mut j = length(&p.terms,arms)?;
+            if j == 0 { return None; }
+            j -= 1;
+            let last = get(&p.terms,arms,j)?;
+            let body_id = get(&p.terms,last,1)?;
+            let mut fallback = sequence(&mut p,&mut graph,body_id,k,thrown,top,depth-1)?;
+            while j > 0
+                decreases j
+            {
+                j -= 1;
+                let arm = get(&p.terms,arms,j)?;
+                let inner = get(&p.terms,arm,1)?;
+                let mut taken = sequence(&mut p,&mut graph,inner,k,thrown,top,depth-1)?;
+                let key = pattern(&p,arms,j)?;
+                let mut test = 0usize;
+                if equal(&key,b"Some") {
+                    let option = var(&mut p,b"__emulator_termination_opcode")?;
+                    if option != subject { return refuse(&mut p,b"option"); }
+                    let magic = word(&mut p,b"magic")?;
+                    let value = var(&mut p,b"magicValue")?;
+                    let local = std::json_pool::load(&mut p.terms,b"false")?;
+                    taken = add(&mut p,&mut graph,b"assign",[magic,value,local],3,[taken,thrown,0],2)?;
+                    test = var(&mut p,b"opcodePresent")?;
+                } else {
+                    let wanted = var(&mut p,&key)?;
+                    test = node2(&mut p,b"==",subject,wanted)?;
+                }
+                fallback = add(&mut p,&mut graph,b"branch",[test,0,0],1,[taken,fallback,thrown],3)?;
+            }
+            k = fallback;
+        } else {
+            let next = number(&mut p,k)?;
+            let raised = number(&mut p,thrown)?;
+            let row = extended2(&mut p,s,next,raised)?;
+            k = graph.len();
+            push(&mut graph,row)?;
+        }
+    }
+    Some(k)
+}
+
+fn distinct(names: &[Vec<u8>]) -> bool {
+    for i in 0usize..names.len() {
+        for j in 0usize..i {
+            if j < names.len() && equal(&names[i],&names[j]) { return false; }
+        }
+    }
+    true
+}
+
+fn fail(p: &mut Reader, reason: &[u8], name: &[u8]) -> Option<Function> uses alloc
+    ensures match result { Some(_) => false, None => true, }
+{
+    let text = concat(&reason,&name)?;
+    refuse(&mut p,&text);
+    None
+}
+
+pub fn function(p: &mut Reader, name: &[u8], wanted: &[Vec<u8>]) -> Option<Function> {
+    let mut parameters: Vec<Vec<u8>> = vec_new();
+    if p.c {
+        let head = heading(&mut p)?;
+        if !agrees(&head,&wanted) { return fail(&mut p,b"changed ABI ",&name); }
+        for i in 0usize..head.names.len() {
+            if i < head.names.len() && i+1 < head.kinds.len() && !equal(&head.kinds[i+1],b"unit") {
+                let key = std::bytes::copy(&head.names[i])?;
+                store(&mut parameters,key)?;
+            }
+        }
+        let expected = concat(b"z",&name)?;
+        if !equal(&expected,&head.name) { return fail(&mut p,b"wrong definition",b""); }
+    } else {
+        let actual = source_heading(&mut p,&mut parameters)?;
+        if !equal(&actual,&name) { return fail(&mut p,b"wrong definition",b""); }
+    }
+    if !distinct(&parameters) { return fail(&mut p,b"duplicate argument",b""); }
+    let body = block(&mut p)?;
+    if !complete(&p) { return fail(&mut p,b"trailing content ",&name); }
+    let mut code: Vec<usize> = vec_new();
+    let mut entry = 0usize;
+    if p.c {
+        let rows = flatten(&mut p,body)?;
+        let n = length(&p.terms,rows)?;
+        for i in 0usize..n {
+            let row = get(&p.terms,rows,i)?;
+            if has_tag(&p.terms,row,b"jump") {
+                let to = get(&p.terms,row,1)?;
+                if index(&p,to)? <= i { return fail(&mut p,b"backwards goto",b""); }
+            }
+            push(&mut code,row)?;
+        }
+    } else {
+        let zero = leaf_zero(&mut p)?;
+        let normal = add(&mut p,&mut code,b"return",[zero,0,0],1,[0,0,0],0)?;
+        let thrown = add(&mut p,&mut code,b"propagate",[0,0,0],0,[0,0,0],0)?;
+        entry = sequence(&mut p,&mut code,body,normal,thrown,equal(&name,b"__InstructionExecute"),400)?;
+    }
+    if entry > code.len() { return None; }
+    let mut out = Function { parameters: vec_new(), code: vec_new(), entry: entry };
+    out.parameters = parameters;
+    out.code = code;
+    Some(out)
+}
+
+fn leaf_zero(p: &mut Reader) -> Option<usize> uses alloc {
+    let id = word(&mut p,b"0")?;
+    let args = [id];
+    node(&mut p,b"lit",&args)
+}

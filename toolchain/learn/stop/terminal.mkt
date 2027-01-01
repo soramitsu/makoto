@@ -1,0 +1,327 @@
+// Learn a stop condition on the decoder's own trajectory. Rows before
+// the stop must be emitted. Only an uncapped example provides evidence
+// about the first omitted row, including when the example is empty.
+use fit::Best;
+
+struct Rules {
+    stop_max: [usize;8],
+    stop_min: [usize;8],
+    visible_min: [usize;8],
+    visible_after_max: [usize;8],
+    comparisons: [u64;8],
+}
+
+// The two low bits for each right operand encode <= and >=. Try other
+// channels first, then context columns. Exclude self-comparisons.
+fn begin(width: usize, channels: usize) -> Rules {
+    let mut rules = Rules {
+        stop_max: [0usize;8],
+        stop_min: [255usize;8],
+        visible_min: [256usize;8],
+        visible_after_max: [0usize;8],
+        comparisons: [0u64;8],
+    };
+    let mask = (1u64 << ((2*(channels+width)) as u32))-1;
+    for c in 0usize..channels {
+        rules.comparisons[c] = mask - (3u64 << ((2*c) as u32));
+    }
+    rules
+}
+
+// Every comparison must be true on terminal states and false on all
+// visible ones. Elimination is permanent, so stop early if no rule lives.
+fn observe(rules: &mut Rules, row: &[u8], ctx: &[u8], terminal: bool) -> bool {
+    let mut possible = false;
+    for c in 0usize..row.len() {
+        let v = row[c] as usize;
+        if terminal {
+            if v > rules.stop_max[c] { rules.stop_max[c] = v; }
+            if v < rules.stop_min[c] { rules.stop_min[c] = v; }
+        } else {
+            if v < rules.visible_min[c] { rules.visible_min[c] = v; }
+            if v+1 > rules.visible_after_max[c] { rules.visible_after_max[c] = v+1; }
+        }
+        if rules.stop_max[c] < rules.visible_min[c]
+            || rules.visible_after_max[c] <= rules.stop_min[c] { possible = true; }
+        let mask = rules.comparisons[c];
+        if mask == 0 { continue; }
+        let mut keep = 0u64;
+        for j in 0usize..(row.len()+ctx.len()) {
+            let shift = (2*j) as u32;
+            let pair = (mask >> shift) & 3;
+            if pair == 0 { continue; }
+            let rhs = if j < row.len() { row[j] } else { ctx[j-row.len()] };
+            if (row[c] <= rhs) == terminal { keep = keep | ((pair & 1) << shift); }
+            if (row[c] >= rhs) == terminal { keep = keep | ((pair & 2) << shift); }
+        }
+        rules.comparisons[c] = keep;
+        if keep != 0 { possible = true; }
+    }
+    possible
+}
+
+fn record(rule: &mut [u64], channel: usize, op: usize, kind: u64, rhs: usize) -> bool {
+    rule[0] = channel as u64;
+    rule[1] = op as u64;
+    rule[2] = kind;
+    rule[3] = rhs as u64;
+    true
+}
+
+// All constant thresholds precede comparisons. When the observations
+// leave a gap, choose its terminal endpoint.
+fn select(rules: &Rules, width: usize, channels: usize, rule: &mut [u64]) -> bool {
+    for c in 0usize..channels {
+        if rules.stop_max[c] < rules.visible_min[c] {
+            return record(&mut rule,c,0,0,rules.stop_max[c]);
+        }
+        if rules.visible_after_max[c] <= rules.stop_min[c] {
+            return record(&mut rule,c,1,0,rules.stop_min[c]);
+        }
+    }
+    for c in 0usize..channels {
+        for j in 0usize..(channels+width) {
+            for op in 0usize..2 {
+                let bit = 1u64 << ((2*j+op) as u32);
+                if (rules.comparisons[c] & bit) == 0 { continue; }
+                if j < channels { return record(&mut rule,c,op,1,j); }
+                return record(&mut rule,c,op,2,j-channels);
+            }
+        }
+    }
+    false
+}
+
+fn score(ctx: &[u8], labels: &[u8], lengths: &[usize], model: &[u64], limits: &[usize],
+         threshold: u128, rule: &mut [u64]) -> Option<u128> {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    let mut rules = begin(width,channels);
+    let mut state = [0u64;86];
+    let mut row = [0u8;8];
+    let mut at = 0usize;
+    let mut loss = 0u128;
+    let mut terminal = false;
+    for i in 0usize..lengths.len() {
+        let cap = if limits.len() == 0 { 4096usize } else { limits[i] };
+        let mut n = lengths[i];
+        if n < cap { n += 1; }
+        let start = i*width;
+        if !rows::new(&model,&ctx[start..start+width],n,&mut state) { return None; }
+        for j in 0usize..lengths[i] {
+            if !rows::next(&mut state,&mut row) { return None; }
+            loss = fit::compare(&row[0..channels],&labels[at..at+channels],loss);
+            if loss >= threshold { return None; }
+            if !observe(&mut rules,&row[0..channels],&ctx[start..start+width],false) { return None; }
+            at += channels;
+        }
+        if lengths[i] < cap {
+            terminal = true;
+            if !rows::next(&mut state,&mut row)
+                || !observe(&mut rules,&row[0..channels],&ctx[start..start+width],true) { return None; }
+        }
+    }
+    if !terminal || loss >= threshold || !select(&rules,width,channels,&mut rule) { return None; }
+    Some(loss)
+}
+
+// A fitted constant initial head can tie a projection on every visible
+// first row. Empty examples can distinguish them. Each offset starts
+// from the original fitted heads, including any incompatible channels.
+pub fn project(ctx: &[u8], labels: &[u8], lengths: &[usize], initial: &[u64], offset: usize,
+           model: &mut [u64]) -> bool {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    let mut changed = false;
+    for c in 0usize..channels {
+        let j = (c+offset-1)%width;
+        let mut at = 0usize;
+        let mut agrees = true;
+        for i in 0usize..lengths.len() {
+            if lengths[i] != 0 && labels[at+c] != ctx[i*width+j] {
+                agrees = false;
+                break;
+            }
+            at += lengths[i]*channels;
+        }
+        let head = 16+14*c;
+        for k in 0usize..14 {
+            let mut value = initial[head+k];
+            if agrees { value = if k == j { 256u64 } else { 255u64 }; }
+            if value != initial[head+k] { changed = true; }
+            model[head+k] = value;
+        }
+    }
+    changed
+}
+
+// Both comparison and Boolean guards try the recurrent model first,
+// followed by the alternative without feedback if it changes a head.
+pub fn transition(ctx: &[u8], labels: &[u8], lengths: &[usize], first: &[u64],
+                  stable: bool, model: &mut [u64]) -> Option<bool> uses alloc {
+    for i in 0usize..decoder::WORDS { model[i] = first[i]; }
+    if !stable { return Some(true); }
+    if !fit::train_rows(&ctx,&labels,&lengths,&mut model,false,false) { return None; }
+    for i in 128usize..decoder::WORDS {
+        if model[i] != first[i] { return Some(true); }
+    }
+    Some(false)
+}
+
+// The caller validates shapes, per-example limits and terminal evidence.
+// Return whether this encoder improved the best feasible rollout.
+pub fn consider(ctx: &[u8], labels: &[u8], lengths: &[usize], width: usize, channels: usize,
+                seen: &mut Vec<u8>, best: &mut Best, limits: &[usize], rule: &mut [u64])
+                -> Option<bool> uses alloc {
+    if rule.len() != 4 || ctx.len() == 0 || ctx.len() != lengths.len()*width
+        || (limits.len() != 0 && limits.len() != lengths.len()) { return None; }
+    if fit::known(&ctx,&seen) { return Some(false); }
+    let mut first = [255u64;240];
+    first[0] = width as u64;
+    first[1] = channels as u64;
+    if !fit::train_rows(&ctx,&labels,&lengths,&mut first,true,false)
+        || !fit::train_rows(&ctx,&labels,&lengths,&mut first,false,true) { return None; }
+    let before = best.loss;
+    let mut model = [255u64;240];
+    for mode in 0usize..2 {
+        let distinct = transition(&ctx,&labels,&lengths,&first,mode == 1,&mut model)?;
+        if !distinct { continue; }
+        for offset in 0usize..(width+1) {
+            if offset != 0 && !project(&ctx,&labels,&lengths,&first,offset,&mut model) { continue; }
+            match score(&ctx,&labels,&lengths,&model,&limits,best.loss,&mut rule) {
+                Some(loss) => {
+                    best.loss = loss;
+                    for i in 0usize..decoder::WORDS { best.model[i] = model[i]; }
+                    if loss == 0 { return Some(true); }
+                },
+                None => {},
+            }
+        }
+    }
+    if !vec_try_reserve(&mut seen,ctx.len()) { return None; }
+    for i in 0usize..ctx.len() { vec_push(&mut seen,ctx[i]); }
+    Some(best.loss < before)
+}
+
+#[test]
+fn countdown_with_censored_endings() uses alloc {
+    let ctx = [0u8,1,2,3,4,5,10,15,15,15,15,255];
+    let limits = [16usize,16,16,16,16,16,16,16,0,1,2,257];
+    let mut lengths = [0usize;12];
+    let mut labels: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut labels,12*255);
+    for i in 0usize..ctx.len() {
+        let mut n = ctx[i];
+        while n > 3 && lengths[i] < limits[i] {
+            vec_push(&mut labels,n);
+            lengths[i] += 1;
+            n -= 1;
+        }
+    }
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [u64::MAX;4];
+    assert consider(&ctx,&labels,&lengths,1,1,&mut seen,&mut best,&limits,&mut rule) == Some(true);
+    assert best.loss == 0 && best.model[16] == 256 && best.model[129] == 256 && best.model[141] == 254;
+    assert rule[0] == 0 && rule[1] == 0 && rule[2] == 0 && rule[3] == 3;
+}
+
+#[test]
+fn channel_crossing_precedes_equivalent_reverse_test() uses alloc {
+    let ctx = [0u8,0, 1,1, 7,8, 254,255, 1,0, 9,7, 10,7, 8,2, 12,3,
+               21,8, 239,220, 250,245, 21,8, 21,8, 21,8];
+    let limits = [24usize,24,24,24,24,24,24,24,24,24,24,24,0,1,2];
+    let mut lengths = [0usize;15];
+    let mut labels: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut labels,15*24*2);
+    for i in 0usize..lengths.len() {
+        let mut a = ctx[2*i];
+        let mut b = ctx[2*i+1];
+        while a > b && lengths[i] < limits[i] {
+            vec_push(&mut labels,a);
+            vec_push(&mut labels,b);
+            lengths[i] += 1;
+            a -= 1;
+            b += 1;
+        }
+    }
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [u64::MAX;4];
+    assert consider(&ctx,&labels,&lengths,2,2,&mut seen,&mut best,&limits,&mut rule) == Some(true);
+    assert best.loss == 0 && rule[0] == 0 && rule[1] == 0 && rule[2] == 1 && rule[3] == 1;
+}
+
+#[test]
+fn endpoint_comes_from_context() uses alloc {
+    let ctx = [0u8,5, 8,3, 1,3, 0,11, 50,59, 10,11, 255,255];
+    let mut lengths = [0usize;7];
+    let mut labels: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut labels,7*255);
+    for i in 0usize..lengths.len() {
+        for v in (ctx[2*i] as usize)..(ctx[2*i+1] as usize) {
+            vec_push(&mut labels,v as u8);
+            lengths[i] += 1;
+        }
+    }
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [u64::MAX;4];
+    assert consider(&ctx,&labels,&lengths,2,1,&mut seen,&mut best,&lengths[0..0],&mut rule) == Some(true);
+    assert best.loss == 0 && rule[0] == 0 && rule[1] == 1 && rule[2] == 2 && rule[3] == 1;
+}
+
+#[test]
+fn empty_examples_disambiguate_the_initial_projection() uses alloc {
+    // Only column one explains both the visible four and the three
+    // omitted initial states. Fitting first rows alone returns four.
+    let ctx = [9u8,0, 9,2, 9,3, 9,4];
+    let lengths = [0usize,0,0,1];
+    let labels = [4u8;1];
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [u64::MAX;4];
+    assert consider(&ctx,&labels,&lengths,2,1,&mut seen,&mut best,&lengths[0..0],&mut rule) == Some(true);
+    assert best.loss == 0 && best.model[16] == 255 && best.model[17] == 256 && best.model[29] == 255;
+    assert rule[0] == 0 && rule[1] == 0 && rule[2] == 0 && rule[3] == 3;
+}
+
+#[test]
+fn repeated_context_requires_a_consistent_boundary() uses alloc {
+    let ctx = [3u8,3];
+    let labels = [3u8;1];
+    let lengths = [0usize,1];
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [u64::MAX;4];
+    for pass in 0usize..2 {
+        assert consider(&ctx,&labels,&lengths,1,1,&mut seen,&mut best,&lengths[0..0],&mut rule) == Some(false);
+        assert best.loss == u128::MAX && rule[0] == u64::MAX && seen.len() == 2;
+    }
+    let mut other: Vec<u8> = vec_new();
+    assert consider(&ctx,&labels,&lengths,1,1,&mut other,&mut best,&lengths,&mut rule) == Some(false);
+    let empty = [0usize;2];
+    let mut all_empty: Vec<u8> = vec_new();
+    assert consider(&ctx,&labels[0..0],&empty,1,2,&mut all_empty,&mut best,&empty[0..0],&mut rule) == Some(true);
+    assert best.loss == 0 && rule[0] == 0 && rule[1] == 0 && rule[2] == 0 && rule[3] == 0;
+}
+
+#[test]
+fn stable_transition_replaces_a_drifting_candidate() uses alloc {
+    // The best feedback decrements at every step. Repeated observations
+    // make its final prediction too small by two. The position-only fit
+    // stays within one and first omits byte one.
+    let ctx = [12u8;1];
+    let labels = [12u8,11,10,10,9,8,7,7,6,5,4,3];
+    let lengths = [12usize;1];
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [u64::MAX;4];
+    assert consider(&ctx,&labels,&lengths,1,1,&mut seen,&mut best,&lengths[0..0],&mut rule) == Some(true);
+    assert best.loss == (1u128 << 80)+7 && best.model[129] == 255 && best.model[130] == 254;
+    assert rule[0] == 0 && rule[1] == 0 && rule[2] == 0 && rule[3] == 1;
+    let mut other: Vec<u8> = vec_new();
+    let mut untouched = [u64::MAX;4];
+    assert consider(&ctx,&labels,&lengths,1,1,&mut other,&mut best,&lengths[0..0],&mut untouched) == Some(false);
+    assert untouched[0] == u64::MAX;
+}

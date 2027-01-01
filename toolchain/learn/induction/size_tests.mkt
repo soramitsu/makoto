@@ -1,0 +1,243 @@
+// Answer each new request once. Replaying a prefix must not call the
+// teacher again, even when several requests have the same coordinates.
+use program::Step;
+use search::Stats;
+
+const SUM: usize = 0;
+const MINIMUM: usize = 1;
+const DIVIDE: usize = 2;
+const COLUMN: usize = 3;
+const CONSTANT: usize = 4;
+const HALF: usize = 5;
+
+fn label(task: usize, row: &[u64]) -> u64 {
+    if task == SUM { return (row[0]+row[1])%256; }
+    if task == MINIMUM { return if row[1] < row[2] { row[1] } else { row[2] }; }
+    if task == DIVIDE {
+        if row[1] == 0 { return 0; }
+        return row[0]/row[1];
+    }
+    if task == COLUMN { return row[1]; }
+    if task == CONSTANT { return u64::MAX; }
+    assert task == HALF;
+    row[0]/2
+}
+
+fn fit(task: usize, rows: &[u64], widths: &[usize], output: usize,
+       code: &mut Vec<Step>) -> Stats uses alloc {
+    let n = widths.len();
+    let count = rows.len()/n;
+    let mut labels = [0u64;256];
+    for i in 0usize..count { labels[i] = label(task,&rows[i*n..(i+1)*n]); }
+    let mut answers = [0u64;778];
+    let mut trace: Vec<u64> = vec_new();
+    let mut stats = search::zero();
+    let mut calls = 0usize;
+    while true {
+        let status = interventions::resume_size(&rows,&labels[0..count],&widths,output,
+                             &answers[0..calls],&mut trace,&mut stats,&mut code);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && code.len() == 0;
+        assert trace.len() == (calls+1)*n && calls < answers.len();
+        answers[calls] = label(task,&trace[calls*n..trace.len()]);
+        calls += 1;
+    }
+    assert stats.selected == 1 && stats.queries == calls && trace.len() == n*calls;
+    assert stats.work == stats.size_work && stats.fallbacks == 0;
+    for i in 0usize..count {
+        assert program::predict(&code,&rows[i*n..(i+1)*n]) == labels[i] as u128;
+    }
+    for i in 0usize..calls {
+        assert program::predict(&code,&trace[i*n..(i+1)*n]) == answers[i] as u128;
+    }
+    stats
+}
+
+#[test]
+fn later_overflow_requires_wrapping_addition() uses alloc {
+    let rows = [21u64,34, 231,89, 120,10, 0,2, 255,255];
+    let widths = [8usize,8];
+    let mut code: Vec<Step> = vec_new();
+    let stats = fit(SUM,&rows,&widths,8,&mut code);
+    assert stats.rounds > 1 && code[code.len()-1].op == program::ADD_WRAP;
+    let mut row = [0u64;2];
+    for a in 0usize..256 {
+        row[0] = a as u64;
+        for b in 0usize..256 {
+            row[1] = b as u64;
+            assert program::predict(&code,&row) == ((a+b)%256) as u128;
+        }
+    }
+}
+
+#[test]
+fn an_order_test_controls_the_word() uses alloc {
+    let widths = [8usize;3];
+    let mut rows = [0u64;384];
+    for i in 0usize..128 {
+        rows[3*i] = i as u64;
+        rows[3*i+1] = ((i*37)%256) as u64;
+        rows[3*i+2] = ((i*17+2)%256) as u64;
+    }
+    let mut code: Vec<Step> = vec_new();
+    let stats = fit(MINIMUM,&rows,&widths,8,&mut code);
+    assert stats.queries > 0 && code[code.len()-1].op == program::IF;
+    let mut row = [17u64,0,0];
+    for a in 0usize..256 {
+        row[1] = a as u64;
+        for b in 0usize..256 {
+            row[2] = b as u64;
+            let expected = if a < b { a } else { b };
+            assert program::predict(&code,&row) == expected as u128;
+        }
+    }
+}
+
+#[test]
+fn division_faults_only_in_the_selected_arm() uses alloc {
+    let widths = [8usize,8];
+    let mut rows = [0u64;256];
+    for i in 0usize..128 {
+        rows[2*i] = ((i*13+1)%256) as u64;
+        rows[2*i+1] = (i%13) as u64;
+    }
+    let mut code: Vec<Step> = vec_new();
+    let stats = fit(DIVIDE,&rows,&widths,8,&mut code);
+    assert stats.queries > 0;
+    let mut row = [255u64,0];
+    for b in 0usize..256 {
+        row[1] = b as u64;
+        let expected = if b == 0 { 0usize } else { 255usize/b };
+        assert program::predict(&code,&row) == expected as u128;
+    }
+}
+
+#[test]
+fn mixed_widths_keep_the_declared_types() uses alloc {
+    let widths = [64usize,8];
+    let mut rows = [0u64,34, 5,2, 8,255, 7,1];
+    rows[0] = u64::MAX;
+    let mut field: Vec<Step> = vec_new();
+    let stats = fit(COLUMN,&rows,&widths,32,&mut field);
+    assert stats.queries == 10;
+    let valid = [0u64,198];
+    let invalid = [0u64,256];
+    assert program::predict(&field,&valid) == 198;
+    assert program::predict(&field,&invalid) == program::FAULT;
+    let mut constant: Vec<Step> = vec_new();
+    let single = fit(CONSTANT,&rows,&widths,64,&mut constant);
+    let zero = [0u64,0];
+    assert single.queries == 1 && program::predict(&constant,&zero) == u64::MAX as u128;
+}
+
+#[test]
+fn contradictory_rows_invalid_values_and_empty_work() uses alloc {
+    let rows = [5u64,5];
+    let conflict = [5u64,6];
+    let widths = [8usize];
+    let bits = [1usize];
+    let answers = [0u64];
+    let mut trace: Vec<u64> = vec_new();
+    let mut stats = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    assert interventions::resume_size(&rows,&rows,&bits,8,&answers[0..0],&mut trace,
+                                      &mut stats,&mut code) == bank::INVALID;
+    assert interventions::resume_size(&rows,&rows,&widths,0,&answers[0..0],&mut trace,
+                                      &mut stats,&mut code) == bank::INVALID;
+    assert trace.len() == 0;
+    assert interventions::resume_size(&rows,&conflict,&widths,8,&answers[0..0],&mut trace,
+                                      &mut stats,&mut code) == bank::OPEN;
+    assert trace.len() == 1 && trace[0] == 0;
+    assert interventions::resume_size(&rows,&conflict,&widths,8,&answers,&mut trace,
+                                      &mut stats,&mut code) == bank::INVALID;
+    let too_large = [256u64];
+    assert interventions::resume_size(&rows,&rows,&widths,8,&too_large,&mut trace,
+                                      &mut stats,&mut code) == bank::INVALID;
+    assert trace.len() == 1 && code.len() == 0;
+    let x = [7u64];
+    let y = [9u64];
+    let ids = [0usize];
+    let mut empty = search::zero();
+    assert search::solve(&x,&y,&widths,8,&ids,&ids[0..0],false,0,&mut empty,&mut code) == bank::WORK;
+    assert empty.work == 0 && code.len() == 0;
+}
+
+#[test]
+fn byte_shift_uses_a_word_count() uses alloc {
+    let widths = [8usize];
+    let mut rows = [0u64;256];
+    for i in 0usize..256 { rows[i] = i as u64; }
+    let mut code: Vec<Step> = vec_new();
+    let stats = fit(HALF,&rows,&widths,8,&mut code);
+    assert stats.queries == 1;
+    let step = code[code.len()-1];
+    assert step.op == program::SHR && code[step.b].width == 32;
+}
+
+#[test]
+fn external_panels_retain_their_own_limits() uses alloc {
+    let widths = [8usize];
+    let rows = [0u64;257];
+    let table = [1usize;600];
+    let mut trace: Vec<u64> = vec_new();
+    let mut code: Vec<Step> = vec_new();
+    let mut stats = search::zero();
+    assert interventions::resume_size(&rows,&rows,&widths,8,&rows[0..0],&mut trace,
+                                      &mut stats,&mut code) == bank::INVALID;
+    assert interventions::resume(&rows[0..65],&rows[0..65],&widths,8,&table,&rows[0..0],
+                                 &mut trace,&mut stats,&mut code) == bank::INVALID;
+    assert trace.len() == 0 && code.len() == 0;
+}
+
+#[test]
+fn four_witnessed_fields_cannot_be_silently_truncated() uses alloc {
+    let rows = [1u64,1,1,1, 0,0,0,0];
+    let labels = [4u64,0];
+    let widths = [8usize;4];
+    let table = [1usize;600];
+    let mut stats = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    let mut trace: Vec<u64> = vec_new();
+    let mut answers = [0u64;32];
+    assert interventions::resume(&rows,&labels,&widths,8,&table,&answers[0..0],
+                                 &mut trace,&mut stats,&mut code) == bank::INVALID;
+    assert trace.len() == 0;
+    for i in 0usize..32 {
+        let status = interventions::resume_size(&rows,&labels,&widths,8,&answers[0..i],
+                                                 &mut trace,&mut stats,&mut code);
+        assert code.len() == 0;
+        if status == bank::SPACE {
+            assert stats.queries == i && i > 0 && stats.work == 0;
+            return;
+        }
+        assert status == bank::OPEN && trace.len() == 4*(i+1);
+        for j in 0usize..4 { answers[i] += trace[4*i+j]; }
+    }
+    assert false;
+}
+
+fn refused(code: &[Step], names: &[u8], offsets: &[usize]) -> bool uses alloc {
+    let value = patches::expression(&code,&names,&offsets);
+    match value { Some(_) => false, None => true }
+}
+
+#[test]
+fn field_paths_are_bounded_and_complete() uses alloc {
+    let field = Step { op: program::FIELD, width: 8, a: 1, b: 0, c: 0 };
+    let code = [field;1];
+    let paths = [0usize,1,5];
+    let empty = [0usize,1,1];
+    let backwards = [0usize,6,5];
+    assert refused(&code,b"alpha",&paths[0..0]);
+    assert refused(&code,b"a",&paths[0..2]);
+    assert refused(&code,b"a",&empty);
+    assert refused(&code,b"alpha",&backwards);
+    assert refused(&code,b"alph",&paths);
+    let value = patches::expression(&code,b"xrate",&paths);
+    match value {
+        Some(text) => {
+            assert text.len() == 4 && text[0] == 114 && text[1] == 97 && text[2] == 116 && text[3] == 101;
+        },
+        None => { assert false; },
+    }
+}

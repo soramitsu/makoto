@@ -1,0 +1,385 @@
+// The policy of a directed comparison, as the command line gives it and as a
+// proof records it.
+//
+// Interface
+//   request()                    nothing asked for
+//   option(r, key, words, problem)     one option with its value
+//   requested(r)                 whether any option was given
+//   validate(r, problem)         whether the parts fit together. A cost
+//                                without a metric counts the steps
+//   node(r, d)                   the object that the proof records
+//   recorded(d, n, r)            the opposite. False for any other shape
+//   same(a, b)                   the pin of a policy does not count
+//
+// An object may only have the members that are known here. A record with
+// another member asks for more than this version can check.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::kind;
+
+pub const METRICS: [u8; 67] = b"steps branches writes nanoseconds memory_bytes allocations io_bytes";
+const LAWS: [u8; 54] = b"none preorder partial-order total-preorder total-order";
+const GOALS: [u8; 12] = b"meet improve";
+const LARGEST_MODEL: usize = 1048576;
+
+pub struct Request {
+    // Absent texts are empty. A mode of no letters was given if `moded`.
+    pub mode: Vec<u8>, pub moded: bool,
+    pub predicates: List,
+    pub metrics: Vec<usize>,
+    pub timed: bool, pub deadline: Vec<u8>,
+    // A parameter and its predicate.
+    pub places: List, pub states: List,
+    pub via: List,
+    // Absent, or one more than the place in the table.
+    pub laws: usize,
+    pub goal: usize,
+    // The JSON text of the prices, or nothing.
+    pub resources: Vec<u8>,
+    pub contracts: bool,
+    pub pin: Vec<u8>
+}
+
+pub fn request() -> Request uses alloc {
+    let a = cert_text::list();
+    let b = cert_text::list();
+    let c = cert_text::list();
+    let e = cert_text::list();
+    Request { mode: vec_new(), moded: false, predicates: a, metrics: vec_new(), timed: false, deadline: vec_new(), places: b, states: c, via: e,
+        laws: 0, goal: 0, resources: vec_new(), contracts: false, pin: vec_new() }
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn told(problem: &mut Vec<u8>, template: &[u8], a: &[u8]) -> bool uses alloc {
+    let words = fill(&template,&a,b"",b"");
+    fail(&mut problem,&words)
+}
+
+fn index(table: &[u8], words: &[u8]) -> usize {
+    if words.len() == 0 { return NONE; }
+    match cert_text::word_index(&table,&words) { Some(i) => i, None => NONE }
+}
+
+// ---- Options ------------------------------------------------------------------------------------
+
+// The digits of an unsigned 64-bit number without a plus sign and leading
+// zeros, or nothing.
+pub fn digits(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    if words.len() > 1 && words[0] == 43 { i = 1; }
+    if i == words.len() { return out; }
+    let mut n = 0u64;
+    while i < words.len() {
+        if !cert_text::is_digit(words[i]) { return out; }
+        let digit = (words[i]-48) as u64;
+        if n > (18446744073709551615-digit)/10 { return out; }
+        n = n*10+digit;
+        i += 1;
+    }
+    cert_text::number(&mut out,n);
+    out
+}
+
+pub fn name(words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if leval_options::qualified(&words) { return true; }
+    told(&mut problem,b"expected MODULE::FN, got `{}`",&words)
+}
+
+fn state(r: &mut Request, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let cut = std::bytes::find(&words,b"=",0);
+    if cut == words.len() { return fail(&mut problem,b"expected --state-predicate INDEX=MODULE::FN"); }
+    let place = digits(&words[0..cut]);
+    if place.len() == 0 { return fail(&mut problem,b"invalid parameter index"); }
+    let function = cert_text::copy(&words[cut+1..words.len()]);
+    if !name(&function,&mut problem) { return false; }
+    cert_text::push(&mut r.places,&place);
+    cert_text::push(&mut r.states,&function);
+    true
+}
+
+fn pin(r: &mut Request, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut from = 0usize;
+    if words.len() >= 7 && is(&words[0..7],b"sha256:") { from = 7; }
+    let mut hex: Vec<u8> = vec_new();
+    for i in from..words.len() {
+        let b = words[i];
+        let mut c = b;
+        if b >= 65 && b <= 70 { c = b+32; }
+        if !cert_text::is_digit(c) && (c < 97 || c > 102) { return fail(&mut problem,b"expected 64 hex digits for --expect-policy"); }
+        cert_text::byte(&mut hex,c);
+    }
+    if hex.len() != 64 { return fail(&mut problem,b"expected 64 hex digits for --expect-policy"); }
+    put(&mut r.pin,&hex);
+    true
+}
+
+fn prices(r: &mut Request, path: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let text = match std::fs::read(&path,LARGEST_MODEL) { Ok(found) => found, Err(e) => {
+        if e == -27 { return told(&mut problem,b"{} exceeds 1048576 bytes",&path); }
+        let words = lmin_json::problem_of(e);
+        let why = fill(b"cannot read {}: {}",&path,&words,b"");
+        return fail(&mut problem,&why);
+    }, };
+    let mut why: Vec<u8> = vec_new();
+    if lcmp_prices::read(&text,&mut r.resources,&mut why) { return true; }
+    told(&mut problem,b"invalid resource model: {}",&why)
+}
+
+fn unexpected(problem: &mut Vec<u8>, key: &[u8]) -> bool uses alloc { told(&mut problem,b"unexpected or repeated refinement option {}",&key) }
+
+pub fn option(r: &mut Request, key: &[u8], words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    if is(&key,b"--prove-refinement") && !r.moded { r.moded = true; put(&mut r.mode,&words); return true; }
+    if is(&key,b"--predicate") {
+        if !name(&words,&mut problem) { return false; }
+        cert_text::push(&mut r.predicates,&words);
+        return true;
+    }
+    if is(&key,b"--via") {
+        if !name(&words,&mut problem) { return false; }
+        cert_text::push(&mut r.via,&words);
+        return true;
+    }
+    if is(&key,b"--state-predicate") { return state(&mut r,&words,&mut problem); }
+    if is(&key,b"--use-contracts") && !r.contracts { r.contracts = true; return true; }
+    if is(&key,b"--expect-policy") && r.pin.len() == 0 { return pin(&mut r,&words,&mut problem); }
+    if is(&key,b"--resources") && r.resources.len() == 0 { return prices(&mut r,&words,&mut problem); }
+    if is(&key,b"--laws") && r.laws == 0 {
+        let i = index(&LAWS,&words);
+        if i == 0 || i == NONE { return fail(&mut problem,b"expected --laws preorder|total-preorder|partial-order|total-order"); }
+        r.laws = i+1;
+        return true;
+    }
+    if is(&key,b"--deadline-policy") && r.goal == 0 {
+        let i = index(&GOALS,&words);
+        if i == NONE { return fail(&mut problem,b"expected --deadline-policy meet|improve"); }
+        r.goal = i+1;
+        return true;
+    }
+    if is(&key,b"--metric") {
+        let i = index(&METRICS,&words);
+        if i == NONE { return fail(&mut problem,b"unknown refinement metric"); }
+        cell(&mut r.metrics,i);
+        return true;
+    }
+    if is(&key,b"--deadline") && !r.timed {
+        let n = digits(&words);
+        if n.len() == 0 { return fail(&mut problem,b"expected a positive Core step deadline"); }
+        r.timed = true;
+        put(&mut r.deadline,&n);
+        return true;
+    }
+    unexpected(&mut problem,&key)
+}
+
+pub fn requested(r: &Request) -> bool {
+    r.moded || r.timed || r.contracts || r.laws != 0 || r.goal != 0 || r.resources.len() > 0 || r.pin.len() > 0 || r.metrics.len() > 0
+        || entries(&r.predicates)+entries(&r.states)+entries(&r.via) > 0
+}
+
+pub fn validate(r: &mut Request, problem: &mut Vec<u8>) -> bool uses alloc {
+    if r.timed && is(&r.deadline,b"0") || r.goal != 0 && !r.timed { return fail(&mut problem,b"expected a positive --deadline"); }
+    let p = entries(&r.predicates);
+    let s = entries(&r.states);
+    let cost = r.moded && is(&r.mode,b"cost");
+    if cost && r.metrics.len() == 0 { cell(&mut r.metrics,0); }
+    let m = r.metrics.len();
+    if (is(&r.mode,b"behavioral") || is(&r.mode,b"strict")) && p <= 1 && m == 0 && p+s > 0 { return true; }
+    if cost && p == 0 && m == 1 { return true; }
+    if is(&r.mode,b"timed") && p <= 1 && m == 0 && r.timed { return true; }
+    if is(&r.mode,b"pareto") && p+m+s >= 2 { return true; }
+    fail(&mut problem,b"expected behavioral or strict with a result or state predicate, cost with an optional metric, timed with a deadline, or pareto with at least two objectives")
+}
+
+// ---- Records ------------------------------------------------------------------------------------
+
+fn digits_node(d: &mut Doc, words: &[u8]) -> usize uses alloc {
+    let mut n = 0u64;
+    for i in 0usize..words.len() { n = n*10+(words[i]-48) as u64; }
+    lbench_json::count(&mut d,n)
+}
+
+fn put_node(d: &mut Doc, parent: usize, name: &[u8], n: usize) uses alloc {
+    let mut one = n;
+    if n == NONE { one = cert_value::null(&mut d); }
+    cert_value::set(&mut d,parent,&name,one);
+}
+
+fn put_word(d: &mut Doc, parent: usize, name: &[u8], table: &[u8], i: usize) uses alloc {
+    let mut n = NONE;
+    if i > 0 { let words = cert_text::word(&table,i-1); n = cert_value::string(&mut d,&words); }
+    put_node(&mut d,parent,&name,n);
+}
+
+pub fn node(r: &Request, d: &mut Doc) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    let mut n = NONE;
+    if r.timed { n = digits_node(&mut d,&r.deadline); }
+    put_node(&mut d,t,b"deadline",n);
+    put_word(&mut d,t,b"deadline_policy",&GOALS,r.goal);
+    put_word(&mut d,t,b"laws",&LAWS,r.laws);
+    let metrics = cert_value::put_array(&mut d,t,b"metrics");
+    for i in 0usize..r.metrics.len() {
+        let words = cert_text::word(&METRICS,r.metrics[i]);
+        cert_value::push_text(&mut d,metrics,&words);
+    }
+    n = NONE;
+    if r.moded { n = cert_value::string(&mut d,&r.mode); }
+    put_node(&mut d,t,b"mode",n);
+    lbench_json::put_list(&mut d,t,b"predicates",&r.predicates);
+    n = NONE;
+    if r.resources.len() > 0 {
+        let mut why: Vec<u8> = vec_new();
+        n = cert_json::any(&r.resources,&mut d,&mut why);
+    }
+    put_node(&mut d,t,b"resources",n);
+    let states = cert_value::put_array(&mut d,t,b"states");
+    for i in 0usize..entries(&r.states) {
+        let pair = cert_value::array(&mut d);
+        let place = entry(&r.places,i);
+        let function = entry(&r.states,i);
+        let at = digits_node(&mut d,&place);
+        cert_value::push(&mut d,pair,at);
+        cert_value::push_text(&mut d,pair,&function);
+        cert_value::push(&mut d,states,pair);
+    }
+    cert_value::put_flag(&mut d,t,b"use_contracts",r.contracts);
+    lbench_json::put_list(&mut d,t,b"via",&r.via);
+    t
+}
+
+fn absent(d: &Doc, n: usize) -> bool { n == NONE || kind(&d,n) == cert_value::NULL }
+
+fn read_list(d: &Doc, n: usize, out: &mut List) -> bool uses alloc {
+    if n == NONE || kind(&d,n) != cert_value::ARRAY { return false; }
+    let all = cert_value::children(&d,n);
+    for i in 0usize..all.len() {
+        if kind(&d,all[i]) != cert_value::STRING { return false; }
+        let words = cert_value::text(&d,all[i]);
+        cert_text::push(&mut out,&words);
+    }
+    true
+}
+
+// A word of the table, absent as 0. False for anything else.
+fn read_word(d: &Doc, n: usize, table: &[u8], out: &mut usize) -> bool uses alloc {
+    out = 0;
+    if absent(&d,n) { return true; }
+    if kind(&d,n) != cert_value::STRING { return false; }
+    let words = cert_value::text(&d,n);
+    let i = index(&table,&words);
+    if i == NONE { return false; }
+    out = i+1;
+    true
+}
+
+fn read_number(d: &Doc, n: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    let v = match lmin_json::unsigned(&d,n) { Some(found) => found, None => { return false; }, };
+    cert_text::number(&mut out,v);
+    true
+}
+
+fn read_metrics(d: &Doc, n: usize, r: &mut Request) -> bool uses alloc {
+    if n == NONE || kind(&d,n) != cert_value::ARRAY { return false; }
+    let all = cert_value::children(&d,n);
+    for i in 0usize..all.len() {
+        let mut one = 0usize;
+        if !read_word(&d,all[i],&METRICS,&mut one) || one == 0 { return false; }
+        cell(&mut r.metrics,one-1);
+    }
+    true
+}
+
+fn read_states(d: &Doc, n: usize, r: &mut Request) -> bool uses alloc {
+    if n == NONE || kind(&d,n) != cert_value::ARRAY { return false; }
+    let all = cert_value::children(&d,n);
+    for i in 0usize..all.len() {
+        if kind(&d,all[i]) != cert_value::ARRAY || cert_value::size(&d,all[i]) != 2 { return false; }
+        let mut place: Vec<u8> = vec_new();
+        let second = cert_value::nth(&d,all[i],1);
+        if !read_number(&d,cert_value::nth(&d,all[i],0),&mut place) || kind(&d,second) != cert_value::STRING { return false; }
+        let function = cert_value::text(&d,second);
+        cert_text::push(&mut r.places,&place);
+        cert_text::push(&mut r.states,&function);
+    }
+    true
+}
+
+pub fn recorded(d: &Doc, n: usize, r: &mut Request) -> bool uses alloc {
+    if n == NONE || kind(&d,n) != cert_value::TABLE { return false; }
+    let all = cert_value::children(&d,n);
+    for i in 0usize..all.len() {
+        let name = cert_value::key(&d,all[i]);
+        if index(b"deadline deadline_policy laws metrics mode predicates resources states use_contracts via",&name) == NONE { return false; }
+    }
+    let mode = find(&d,n,b"mode");
+    if !absent(&d,mode) {
+        if kind(&d,mode) != cert_value::STRING { return false; }
+        let words = cert_value::text(&d,mode);
+        put(&mut r.mode,&words);
+        r.moded = true;
+    }
+    let deadline = find(&d,n,b"deadline");
+    if !absent(&d,deadline) {
+        if !read_number(&d,deadline,&mut r.deadline) { return false; }
+        r.timed = true;
+    }
+    let mut goal = 0usize;
+    let mut laws = 0usize;
+    if !read_word(&d,find(&d,n,b"deadline_policy"),&GOALS,&mut goal) || !read_word(&d,find(&d,n,b"laws"),&LAWS,&mut laws) { return false; }
+    r.goal = goal;
+    r.laws = laws;
+    if !read_metrics(&d,find(&d,n,b"metrics"),&mut r) || !read_states(&d,find(&d,n,b"states"),&mut r) { return false; }
+    if !read_list(&d,find(&d,n,b"predicates"),&mut r.predicates) || !read_list(&d,find(&d,n,b"via"),&mut r.via) { return false; }
+    let contracts = find(&d,n,b"use_contracts");
+    if contracts == NONE || kind(&d,contracts) != cert_value::BOOL { return false; }
+    r.contracts = cert_value::is_true(&d,contracts);
+    let resources = find(&d,n,b"resources");
+    if absent(&d,resources) { return true; }
+    let text = lbench_json::text(&d,resources);
+    let mut why: Vec<u8> = vec_new();
+    lcmp_prices::read(&text,&mut r.resources,&mut why)
+}
+
+pub fn text(r: &Request) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = node(&r,&mut d);
+    lbench_json::text(&d,n)
+}
+
+pub fn same(a: &Request, b: &Request) -> bool uses alloc {
+    let one = text(&a);
+    let two = text(&b);
+    is(&one,&two)
+}
+
+#[test]
+fn policy_options_agree_with_their_record() uses alloc,env,fs {
+    let mut r = request();
+    let mut why: Vec<u8> = vec_new();
+    let taken = option(&mut r,b"--prove-refinement",b"cost",&mut why);
+    let valid = validate(&mut r,&mut why);
+    assert taken && valid && why.len() == 0;
+    let one = text(&r);
+    assert is(&one,b"{\"deadline\":null,\"deadline_policy\":null,\"laws\":null,\"metrics\":[\"steps\"],\"mode\":\"cost\",\"predicates\":[],\"resources\":null,\"states\":[],\"use_contracts\":false,\"via\":[]}");
+    let mut d = cert_value::new();
+    let n = node(&r,&mut d);
+    let mut again = request();
+    let known = recorded(&d,n,&mut again);
+    assert known && same(&r,&again);
+    let more = option(&mut again,b"--state-predicate",b"2=m::f",&mut why);
+    assert more && !same(&r,&again);
+    cert_value::put_flag(&mut d,n,b"other",true);
+    let mut third = request();
+    let foreign = recorded(&d,n,&mut third);
+    assert !foreign;
+}

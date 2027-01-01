@@ -256,7 +256,7 @@ pub fn seed(raw:&[u8], controls:bool) -> Option<u64> {
         let extra = std::bytes::concat(&raw,&raw[0..4])?;
         if seed_error(&raw[0..528],&expected) != 1 || seed_error(&extra,&expected) != 2 { return None; }
         let pcs = [13usize,12,16,43,66,80,116,117];
-        let edits = [load32(&raw,52) | (4 <<% 16), (load32(&raw,20) & 0xffffffe0) | 3,
+        let edits: [u32;8] = [load32(&raw,52) | (4 <<% 16), (load32(&raw,20) & 0xffffffe0) | 3,
                      load32(&raw,64) +% 32, mul(6,5,11,true), memory(25,21,0,8,false),
                      load32(&raw,324), edge(0x54000009,116,124), edge(0xb4000006,117,124)];
         let causes = [4usize,3,5,3,3,3,6,6];
@@ -351,7 +351,7 @@ fn field(out:&mut std::byte_writer::Writer, fields:&mut std::byte_writer::Writer
 
 fn full(out:&mut std::byte_writer::Writer, col:u32, reg:u32) -> Option<()> uses alloc {
     if col > 7 { return None; }
-    let words = [memory(reg,31,col*24+16,8,true),memory(8,31,col*24,8,true),compare(reg,8)];
+    let words: [u32;3] = [memory(reg,31,col*24+16,8,true),memory(8,31,col*24,8,true),compare(reg,8)];
     encode(&mut out,&words)
 }
 
@@ -359,10 +359,11 @@ fn grow(out:&mut std::byte_writer::Writer, col:u32, start:u64, byte:u64, word:u6
     if col > 7 { return None; }
     let target = if col == 0 || col == 7 { byte } else { word };
     let base = if col == 0 { 31u32 } else { 21u32 };
-    let reg = [add(0,base,24*col)];
+    let reg: [u32;1] = [add(0,base,24*col)];
     encode(&mut out,&reg)?;
     let pc = index(&out)?;
-    let branch = [call(start,pc,target)?];
+    let instruction = call(start,pc,target)?;
+    let branch = [instruction];
     encode(&mut out,&branch)?;
     Some(pc)
 }
@@ -372,7 +373,7 @@ fn push(out:&mut std::byte_writer::Writer, col:u32, reg:u32, value:u32) -> Optio
     let op = if col == 0 || col == 7 { 0x38206800u32 } else { 0xf8207800u32 };
     let at = index(&out)?;
     if at > 174 { return None; }
-    let words = [memory(8,31,24*col+8,8,true),op | (reg <<% 16) | (8 <<% 5) | value,
+    let words: [u32;4] = [memory(8,31,24*col+8,8,true),op | (reg <<% 16) | (8 <<% 5) | value,
                  add(8,reg,1),memory(8,31,24*col+16,8,false)];
     encode(&mut out,&words)?;
     Some(at+1)
@@ -393,25 +394,25 @@ pub fn columns(raw:&[u8], start:u64, byte:u64, word:u64) -> Option<Vec<u8>> {
     let first = [0xd10483ffu32];
     encode(&mut out,&first)?;
     for i in 0usize..6usize {
-        let pair = [saves(i,false)];
+        let pair: [u32;1] = [saves(i,false)];
         encode(&mut out,&pair)?;
     }
-    let frame = [add(29,31,272),mov(19,0),immediate(8,1,0,false)];
+    let frame: [u32;3] = [add(29,31,272),mov(19,0),immediate(8,1,0,false)];
     encode(&mut out,&frame)?;
     for i in 0usize..12usize {
         if i >= 12 { return None; }
         if i == 2 {
-            let reg = [immediate(20,8,0,false)];
+            let reg: [u32;1] = [immediate(20,8,0,false)];
             encode(&mut out,&reg)?;
         }
-        let item = [pair(empty(2*i),empty(2*i+1),31,16*(i as u32),false,false)];
+        let item: [u32;1] = [pair(empty(2*i),empty(2*i+1),31,16*(i as u32),false,false)];
         encode(&mut out,&item)?;
     }
-    let begin = [edge(0xb4000002,23,155),add(21,31,0),0x8b020848,0xd37be916,
+    let begin: [u32;6] = [edge(0xb4000002,23,155),add(21,31,0),0x8b020848,0xd37be916,
                  add(23,1,64),edge(0x14000000,28,36)];
     encode(&mut out,&begin)?;
     let flags = push(&mut out,7,25,24)?;
-    let advance = [add(23,23,160),0xf10282d6,edge(0x54000000,35,155)];
+    let advance: [u32;3] = [add(23,23,160),0xf10282d6,edge(0x54000000,35,155)];
     encode(&mut out,&advance)?;
     let names = b"[\"kind\",\"scheduled\",\"collected\",\"waived\",\"count\",\"assessed_count\",\"assessed_fee\"]";
     let pos = [120u32,88,96,104,112,48,56];
@@ -433,13 +434,13 @@ pub fn columns(raw:&[u8], start:u64, byte:u64, word:u64) -> Option<Vec<u8>> {
             value = 26;
         }
         full(&mut out,col,reg)?;
-        let skip = [edge(0x54000001,0,3)];
+        let skip: [u32;1] = [edge(0x54000001,0,3)];
         encode(&mut out,&skip)?;
         let call_at = grow(&mut out,col,start,byte,word)?;
         let store_at = push(&mut out,col,reg,value)?;
         site(&mut pushes,col,call_at,store_at);
     }
-    let absent = [edge(0x34000018,118,141)];
+    let absent: [u32;1] = [edge(0x34000018,118,141)];
     encode(&mut out,&absent)?;
     let axes = b"[\"account\",\"month\",\"revision\"]";
     for i in 0usize..3usize {
@@ -449,7 +450,7 @@ pub fn columns(raw:&[u8], start:u64, byte:u64, word:u64) -> Option<Vec<u8>> {
         field(&mut out,&mut fields,&assessed,8,24+8*(i as u32),8)?;
         field(&mut out,&mut fields,&name,9,64+8*(i as u32),8)?;
         if i < 2 {
-            let mismatch = [compare(8,9),edge(0x54000001,122+4*(i as u32),143)];
+            let mismatch: [u32;2] = [compare(8,9),edge(0x54000001,122+4*(i as u32),143)];
             encode(&mut out,&mismatch)?;
         }
     }
@@ -458,7 +459,7 @@ pub fn columns(raw:&[u8], start:u64, byte:u64, word:u64) -> Option<Vec<u8>> {
     let matching = [0x2a0b094au32,compare(8,9),0x1a9f0288,0x2a080148,0x321f0118];
     encode(&mut out,&matching)?;
     full(&mut out,7,25)?;
-    let missing = [edge(0x54000001,139,29),edge(0x14000000,140,152),immediate(8,0,0,false),
+    let missing: [u32;5] = [edge(0x54000001,139,29),edge(0x14000000,140,152),immediate(8,0,0,false),
                    edge(0x14000000,142,144),immediate(8,2,0,false)];
     encode(&mut out,&missing)?;
     field(&mut out,&mut fields,b"hash",9,121,1)?;
@@ -468,24 +469,24 @@ pub fn columns(raw:&[u8], start:u64, byte:u64, word:u64) -> Option<Vec<u8>> {
     let effective = [0x2a090918u32];
     encode(&mut out,&effective)?;
     full(&mut out,7,25)?;
-    let ready = [edge(0x54000001,151,29)];
+    let ready: [u32;1] = [edge(0x54000001,151,29)];
     encode(&mut out,&ready)?;
     let last = grow(&mut out,7,start,byte,word)?;
     site(&mut pushes,7,last,flags);
-    let back = [edge(0x14000000,154,29)];
+    let back: [u32;1] = [edge(0x14000000,154,29)];
     encode(&mut out,&back)?;
     let copy = [128u32,160,64,96,0,32];
     for i in 0usize..6usize {
         if i >= 6 { return None; }
-        let words = [pair(0,1,31,copy[i],true,true),pair(0,1,19,copy[i],false,true)];
+        let words: [u32;2] = [pair(0,1,31,copy[i],true,true),pair(0,1,19,copy[i],false,true)];
         encode(&mut out,&words)?;
     }
     for i in 0usize..6usize {
         if i >= 6 { return None; }
-        let restore = [saves(5-i,true)];
+        let restore: [u32;1] = [saves(5-i,true)];
         encode(&mut out,&restore)?;
     }
-    let ret = [add(31,31,288),0xd65f03c0];
+    let ret: [u32;2] = [add(31,31,288),0xd65f03c0];
     encode(&mut out,&ret)?;
     let expected = finish(out)?;
     let bits = reject_bits(&raw,&expected)?;
@@ -504,11 +505,13 @@ pub fn handoff(raw:&[u8], columns:u64, prefix:u64) -> Option<u64> {
     if raw.len() != 112 { return None; }
     let pc = 0x1000039b4u64;
     let mut out = writer();
-    let first = [pair(8,22,31,152,false,false),memory(8,31,168,8,false),
+    let build = call(pc,7,columns)?;
+    let verify = call(pc,10,prefix)?;
+    let first: [u32;14] = [pair(8,22,31,152,false,false),memory(8,31,168,8,false),
                  add(19,31,176),add(0,31,176),mov(1,22),
                  immediate(2,1000000,0,false),immediate(2,1000000,1,false),
-                 call(pc,7,columns)?,pair(1,2,31,160,true,false),add(0,31,368),
-                 call(pc,10,prefix)?,pair(19,19,31,472,false,false),
+                 build,pair(1,2,31,160,true,false),add(0,31,368),
+                 verify,pair(19,19,31,472,false,false),
                  add(8,31,152),memory(8,31,488,8,false)];
     encode(&mut out,&first)?;
     for arm in 0u32..3u32 {
@@ -517,13 +520,13 @@ pub fn handoff(raw:&[u8], columns:u64, prefix:u64) -> Option<u64> {
         let slot = 496+16*arm;
         let i = index(&out)?;
         if i >= 28 { return None; }
-        let entry = [add(8,31,472+8*arm),page(9,pc+4*(i+1),table),add(9,9,(table & 4095) as u32)];
+        let entry: [u32;3] = [add(8,31,472+8*arm),page(9,pc+4*(i+1),table),add(9,9,(table & 4095) as u32)];
         encode(&mut out,&entry)?;
         if arm == 0 {
-            let combined = [pair(8,9,31,slot,false,false)];
+            let combined: [u32;1] = [pair(8,9,31,slot,false,false)];
             encode(&mut out,&combined)?;
         } else {
-            let separate = [memory(8,31,slot,8,false),memory(9,31,slot+8,8,false)];
+            let separate: [u32;2] = [memory(8,31,slot,8,false),memory(9,31,slot+8,8,false)];
             encode(&mut out,&separate)?;
         }
     }
@@ -554,14 +557,15 @@ fn block(raw:&[u8], at:usize, words:&[u32]) -> Option<()> {
 pub fn receipt(raw:&[u8], stub:&[u8]) -> Option<Vec<u8>> {
     if raw.len() != 6256 || stub.len() != 12 { return None; }
     let allocator = 0x100048b3cu64;
-    let steps = [page(16,allocator,0x100060128),memory(16,16,0x128,8,true),0xd61f0200];
+    let steps: [u32;3] = [page(16,allocator,0x100060128),memory(16,16,0x128,8,true),0xd61f0200];
     block(&stub,0,&steps)?;
-    let alloc_call = [immediate(0,160000000,0,false),immediate(0,160000000,1,false),
-                      call(0x100003790,2,allocator)?,edge(0xb4000000,3,(0x49c8-0x3790)/4),mov(22,0)];
+    let allocate = call(0x100003790,2,allocator)?;
+    let alloc_call: [u32;5] = [immediate(0,160000000,0,false),immediate(0,160000000,1,false),
+                      allocate,edge(0xb4000000,3,(0x49c8-0x3790)/4),mov(22,0)];
     block(&raw,0x3790-0x3650,&alloc_call)?;
-    let count = [immediate(8,1000000,0,false),immediate(8,1000000,1,false),add(10,0,122)];
+    let count: [u32;3] = [immediate(8,1000000,0,false),immediate(8,1000000,1,false),add(10,0,122)];
     block(&raw,0x37b8-0x3650,&count)?;
-    let repeat = [immediate(2,1000000,0,false),immediate(2,1000000,1,false),
+    let repeat: [u32;3] = [immediate(2,1000000,0,false),immediate(2,1000000,1,false),
                   edge(0x14000000,2,(0x3908-0x3828)/4)];
     block(&raw,0x3828-0x3650,&repeat)?;
     stores(&raw[620..696])
@@ -573,7 +577,7 @@ pub fn trials(raw:&[u8], constants:&[u8]) -> Option<Vec<u8>> {
     if raw.len() != 6256 || constants.len() != 80 { return None; }
     let pc = 0x100003a40u64;
     let base = 0x10004a700u64;
-    let words = [
+    let words: [u32;15] = [
         page(8,pc,base),memory(0,8,0x700,16,true),
         page(8,pc+8,base+16),memory(1,8,0x710,16,true),pair(0,1,31,688,false,true),
         page(8,pc+20,base+32),memory(2,8,0x720,16,true),pair(2,2,31,720,false,true),

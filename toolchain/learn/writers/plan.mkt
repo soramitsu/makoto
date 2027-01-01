@@ -1,0 +1,144 @@
+// A unit step cannot skip an equality target. For <= the channel
+// must move down on the left or up on the right of the comparison.
+fn unit_hit(test: &[u64], model: &[u64]) -> bool {
+    if test[0] == 4 { return false; }
+    let reverse = test[1] >= 16;
+    let channel = if reverse { test[2] } else { test[1] };
+    let literal = if reverse { test[1] } else { test[2] };
+    if channel >= model[1] || literal < 16 { return false; }
+    let bias = model[141+14*(channel as usize)];
+    if bias != 254 && bias != 256 { return false; }
+    test[0] == 3 || reverse == (bias == 256)
+}
+
+// Only a positive disjunction ending in false admits the minimum of
+// the event times. A table instead uses all channels as part of its key.
+pub fn indexed(tree: &[u64], model: &[u64], full: bool) -> bool {
+    if model.len() != decoder::WORDS || model[0] > 4 { return false; }
+    let width = model[0] as usize;
+    if full {
+        if !decoder::valid(&model,width) || !program::valid(&tree,width,model[1] as usize) {
+            return false;
+        }
+        if tree[0] == 10 {
+            for c in 0usize..(model[1] as usize) {
+                if !program::fixed(&model,width,c) { return false; }
+            }
+            return true;
+        }
+    } else if !decoder::indexable(&model) || !decision::valid(&tree,width,model[1] as usize) {
+        return false;
+    }
+    let stride = if full { 5usize } else { 4usize };
+    let mut at = 0usize;
+    while tree[at] > 1 {
+        let yes = at+stride;
+        if tree[yes] != 1 { return false; }
+        if full {
+            if !program::can_precompute(&tree[at..yes],&model,width) { return false; }
+        } else if !unit_hit(&tree[at..yes],&model) { return false; }
+        // Validation established that the no subtree follows the yes leaf.
+        at = yes+stride;
+    }
+    tree[at] == 0
+}
+
+#[test]
+fn boolean_first_hits_require_unit_steps_and_positive_leaves() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[129] = 256;
+    m[141] = 254;
+    let eq = [3u64,0,19,2, 1,0,0,0, 0,0,0,0];
+    assert indexed(&eq,&m,false);
+    assert indexed(&eq[8..12],&m,false) && !indexed(&eq[4..8],&m,false);
+    let nested = [3u64,0,19,4, 3,0,19,3, 1,0,0,0, 0,0,0,0, 0,0,0,0];
+    assert !indexed(&nested,&m,false);
+    let mut chain = [2u64,23,0,2, 1,0,0,0, 3,0,19,4, 1,0,0,0, 0,0,0,0];
+    assert !indexed(&chain,&m,false);
+    m[141] = 256;
+    assert indexed(&chain,&m,false);
+    chain[1] = 0;
+    chain[2] = 23;
+    assert !indexed(&chain,&m,false);
+    m[141] = 254;
+    assert indexed(&chain,&m,false);
+    chain[0] = 3;
+    chain[2] = 8;
+    assert !indexed(&chain,&m,false);
+    chain[0] = 4;
+    chain[1] = 12;
+    chain[2] = 1;
+    assert !indexed(&chain,&m,false);
+    let reversed = [3u64,19,0,2, 1,0,0,0, 0,0,0,0];
+    for step in 253usize..258 {
+        m[141] = step as u64;
+        assert indexed(&reversed,&m,false) == (step == 254 || step == 256);
+    }
+}
+
+#[test]
+fn full_position_uses_only_the_referenced_channels() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[16] = 256;
+    m[129] = 256;
+    // Channel one uses both previous bytes and the position.
+    m[143] = 256;
+    m[144] = 256;
+    m[145] = 256;
+    let mut modulo = [5u64,0,7,2,3, 1,0,0,0,0, 0,0,0,0,0];
+    let mut deadline = [6u64,263,3u64 << 56,2,2u64 << 56, 1,0,0,0,0, 0,0,0,0,0];
+    let mut threshold = [7u64,12,257,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    assert indexed(&modulo,&m,true) && indexed(&deadline,&m,true);
+    assert !indexed(&threshold,&m,true);
+    threshold[1] = 8;
+    assert indexed(&threshold,&m,true);
+    modulo[1] = 1;
+    deadline[2] = 3u64 << 48;
+    assert !indexed(&modulo,&m,true) && !indexed(&deadline,&m,true);
+    modulo[1] = 0;
+    deadline[2] = 3u64 << 56;
+    m[141] = 256;
+    assert !indexed(&modulo,&m,true) && !indexed(&deadline,&m,true);
+    let events = [9u64,8,0,2,0, 1,0,0,0,0, 8,300,0,4,0, 1,0,0,0,0, 0,0,0,0,0];
+    assert indexed(&events,&m,true);
+}
+
+#[test]
+fn validate_keys_branches_and_decoder_before_planning() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[129] = 256;
+    let keys = [10u64,1,1, 2,4u64 << 56,1u64 << 56, 300,4u64 << 56,1u64 << 56];
+    assert indexed(&keys,&m,true);
+    assert !indexed(&keys[0..8],&m,true);
+    assert !indexed(&keys,&m[0..239],true);
+    m[141] = 256;
+    assert !indexed(&keys,&m,true);
+    m[141] = 255;
+    m[1] = 2;
+    m[144] = 256;
+    assert !indexed(&keys,&m,true);
+    let pair = [10u64,2,1, 2,0,0];
+    assert indexed(&pair,&m,true);
+    m[155] = 254;
+    assert !indexed(&pair,&m,true);
+    let second = [3u64,1,19,2, 1,0,0,0, 0,0,0,0];
+    assert indexed(&second,&m,false);
+    m[128] = 256;
+    assert !indexed(&second,&m,false);
+    m[128] = 255;
+    m[144] = 255;
+    m[155] = 255;
+    m[1] = 1;
+    assert !indexed(&second,&m,false);
+    let bad = [8u64,2,0,2,0, 1,0,0,0,0, 0,1,0,0,0];
+    assert !indexed(&bad,&m,true);
+    assert !indexed(&bad[0..0],&m,true);
+    m[1] = u64::MAX;
+    assert !indexed(&keys,&m,true) && !indexed(&second,&m,false);
+}

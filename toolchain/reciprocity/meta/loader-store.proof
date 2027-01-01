@@ -1,0 +1,114 @@
+; One handle appended to a vector of machine words. max denotes
+; SIZE_MAX / sizeof(m_usize) and counts words, as do n, cap and next.
+; Under n <= cap <= max the test 1 > max - n fails exactly when n < max,
+; and cap <= max / 2 compares the mathematical double of cap with max.
+; An allocation failure returns false and has no successful transition.
+; Only initialized cells in both allocations have observable values.
+(def IlCopy (-> RwAddr BiI BiI RwAddr BiI Prop)
+  (fn A RwAddr n BiI cap BiI moved RwAddr size BiI
+    (Pi j BiI (-> (BiLt j n) (BiLt j cap) (BiLt j size) (McWordEq (A j) (moved j))))))
+(type IlReady (-> RwAddr BiI Prop))
+(def IlRealloc (-> RwAddr BiI BiI IlReady BiI Prop)
+  (fn A RwAddr n BiI cap BiI K IlReady size BiI
+    (Pi p Prop (-> (Pi moved RwAddr
+      (-> (IlCopy A n cap moved size) (K moved size) p)) p))))
+(def IlGrow (-> RwAddr BiI BiI BiI IlReady Prop)
+  (fn A RwAddr n BiI cap BiI max BiI K IlReady
+    (Pi p Prop (-> (Pi twice BiI
+      (-> (PdPlus cap cap twice)
+          (HvPick (BiS n) twice max (IlRealloc A n cap K)) p)) p))))
+(def IlReserve (-> RwAddr BiI BiI BiI IlReady Prop)
+  (fn A RwAddr n BiI cap BiI max BiI K IlReady
+    (And (BiLt n max)
+      (Or (And (BiLe (BiS n) cap) (K A cap))
+          (And (BiLt cap (BiS n)) (IlGrow A n cap max K))))))
+(thm IlReadyAfter
+  (Pi A RwAddr n BiI cap BiI max BiI K IlReady
+    (-> (HvValid n cap max) (IlReserve A n cap max K)
+      (Pi p Prop (-> (Pi moved RwAddr size BiI
+        (-> (HvValid (BiS n) size max)
+            (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+            (K moved size) p)) p))))
+  (fn A RwAddr n BiI cap BiI max BiI K IlReady
+      valid (HvValid n cap max) reserve (IlReserve A n cap max K)
+      p Prop use (Pi moved RwAddr size BiI
+        (-> (HvValid (BiS n) size max)
+            (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+            (K moved size) p))
+    (let need (BiS n)
+    (let reuse (And (BiLe need cap) (K A cap))
+    (let grow (And (BiLt cap need) (IlGrow A n cap max K))
+      (reserve p (fn fits (BiLt n max) choice (Or reuse grow)
+        (choice p
+          (fn same reuse (same p (fn enough (BiLe need cap) ready (K A cap)
+            (use A cap (pair (BiLe need cap) (BiLe cap max) enough
+                (right (BiLe n cap) (BiLe cap max) valid))
+              (fn j BiI lt (BiLt j n) (RwId (A j))) ready))))
+          (fn realloc grow
+            (right (BiLt cap need) (IlGrow A n cap max K) realloc p
+              (fn twice BiI double (PdPlus cap cap twice)
+                  picked (HvPick need twice max (IlRealloc A n cap K))
+                (HvChoice need twice max (IlRealloc A n cap K) fits picked p
+                  (fn size BiI bound (HvValid need size max) ok (IlRealloc A n cap K size)
+                    (ok p (fn moved RwAddr copy (IlCopy A n cap moved size) ready (K moved size)
+                      (use moved size bound
+                        (fn j BiI lt (BiLt j n)
+                          (copy j lt
+                            (BiTrans (BiS j) n cap lt (left (BiLe n cap) (BiLe cap max) valid))
+                            (BiTrans (BiS j) need size (BiNext (BiS j) n lt)
+                              (left (BiLe need size) (BiLe size max) bound))))
+                        ready))))))))))))))))
+; The checked push. The guard and the index are the ones read from the
+; emitted function. Every other initialized cell keeps its value, and
+; the vector still owns the allocation of size words.
+(def IlStore (-> BiI MsWord RwAddr BiI IlReady)
+  (fn n BiI x MsWord B RwAddr next BiI moved RwAddr size BiI
+    (And (IaRoom n size)
+      (And (BiEq size next)
+        (And (McWordEq x (B (IaAt n)))
+          (Pi j BiI (-> (BiLt j n) (BiLt j size) (BiNe j (IaAt n))
+            (McWordEq (moved j) (B j)))))))))
+(thm IlStored
+  (-> BiInj BiSep (Pi A RwAddr n BiI x MsWord B RwAddr next BiI moved RwAddr size BiI
+    (-> (BiNat n) (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+        (IlStore n x B next moved size)
+        (And (McWordEq x (B n)) (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (B j))))))))
+  (fn inj BiInj sep BiSep A RwAddr n BiI x MsWord B RwAddr next BiI moved RwAddr size BiI
+      nat (BiNat n) copy (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+      store (IlStore n x B next moved size)
+    (let cell (McWordEq x (B n))
+    (let keep (Pi j BiI (-> (BiLt j n) (BiLt j size) (BiNe j n) (McWordEq (moved j) (B j))))
+    (let old (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (B j))))
+      (store (And cell old) (fn room (BiLt n size) rest (And (BiEq size next) (And cell keep))
+        (right (BiEq size next) (And cell keep) rest (And cell old)
+          (fn at cell prev keep
+            (pair cell old at
+              (fn j BiI lt (BiLt j n)
+                (RwTrans (A j) (moved j) (B j) (copy j lt)
+                  (prev j lt (BbAdvance j n size lt room)
+                    (BiDifferent inj sep j n nat lt))))))))))))))
+; Reservation for one additional word followed by its push. A is the
+; old contents, B the new contents and next the new capacity.
+(def IlPush (-> RwAddr BiI BiI BiI MsWord RwAddr BiI Prop)
+  (fn A RwAddr n BiI cap BiI max BiI x MsWord B RwAddr next BiI
+    (IlReserve A n cap max (IlStore n x B next))))
+(thm IlPushed
+  (-> BiInj BiSep (Pi A RwAddr n BiI cap BiI max BiI x MsWord B RwAddr next BiI
+    (-> (BiNat n) (HvValid n cap max) (IlPush A n cap max x B next)
+      (And (HvValid (BiS n) next max)
+        (And (McWordEq x (B n)) (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (B j)))))))))
+  (fn inj BiInj sep BiSep A RwAddr n BiI cap BiI max BiI x MsWord B RwAddr next BiI
+      nat (BiNat n) valid (HvValid n cap max) push (IlPush A n cap max x B next)
+    (let bound (HvValid (BiS n) next max)
+    (let data (And (McWordEq x (B n)) (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (B j)))))
+      (IlReadyAfter A n cap max (IlStore n x B next) valid push (And bound data)
+        (fn moved RwAddr size BiI fits (HvValid (BiS n) size max)
+            copy (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+            store (IlStore n x B next moved size)
+          (let cells (And (McWordEq x (B n))
+              (Pi j BiI (-> (BiLt j n) (BiLt j size) (BiNe j n) (McWordEq (moved j) (B j)))))
+          (let eq (left (BiEq size next) cells
+              (right (IaRoom n size) (And (BiEq size next) cells) store))
+            (pair bound data
+              (eq (fn c BiI (HvValid (BiS n) c max)) fits)
+              (IlStored inj sep A n x B next moved size nat copy store))))))))))

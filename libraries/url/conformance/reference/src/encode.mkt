@@ -1,0 +1,118 @@
+// The percent-encode sets of url 2.5.9 (parser.rs), and forms as
+// form_urlencoded 1.2.3 reads and writes them.
+use text::add;
+use text::byte;
+use text::escape;
+use text::find;
+
+/// Is the byte in the list?
+pub fn among(c: u8, list: &[u8]) -> bool { find(&list, c) < list.len() }
+
+pub fn letter_or_digit(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn hex_digit(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+/// Is there a percent escape at `i`?
+pub fn escape_at(data: &[u8], i: usize) -> bool {
+    if i >= data.len() || data.len() - i < 3 { return false; }
+    data[i] == 37 && hex_digit(data[i + 1]) && hex_digit(data[i + 2])
+}
+
+fn always_escaped(c: u8) -> bool { c < 32 || c > 126 }
+
+/// The query of an http or https URL. Tabs and line ends are dropped.
+pub fn query(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() {
+        let c = data[i];
+        if c == 9 || c == 10 || c == 13 { continue; }
+        if always_escaped(c) || among(c, b" \x22#<>'") { escape(&mut out, c, true); } else { byte(&mut out, c); }
+    }
+}
+
+/// One segment of the path of an http or https URL.
+pub fn segment(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() {
+        let c = data[i];
+        if always_escaped(c) || among(c, b" \x22#<>?^`{}/%\x5c") { escape(&mut out, c, true); } else { byte(&mut out, c); }
+    }
+}
+
+pub fn form(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() {
+        let c = data[i];
+        if letter_or_digit(c) || among(c, b"*-._") { byte(&mut out, c); }
+        else if c == 32 { byte(&mut out, 43); }
+        else { escape(&mut out, c, true); }
+    }
+}
+
+fn hex_value(c: u8) -> u8 {
+    if c <= 57 { c - 48 } else if c <= 70 { c - 55 } else { c - 87 }
+}
+
+fn unescaped(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if escape_at(&text, i) {
+            byte(&mut out, hex_value(text[i + 1]) * 16 + hex_value(text[i + 2]));
+            i += 3;
+        } else {
+            let c: u8 = if text[i] == 43 { 32 } else { text[i] };
+            byte(&mut out, c);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// How many bytes from `i` on a UTF-8 character needs, and how many of them are
+// right. A byte that starts no character needs 1 and has 0.
+fn character(data: &[u8], i: usize) -> [usize; 2] {
+    let c = data[i];
+    let mut found = [1usize, 0];
+    if c < 128 { found[1] = 1; }
+    if c < 194 || c > 244 { return found; }
+    found[0] = if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
+    // The second byte has a smaller range after E0, ED, F0 and F4.
+    let mut low: u8 = 128;
+    let mut high: u8 = 191;
+    if c == 224 { low = 160; }
+    if c == 237 { high = 159; }
+    if c == 240 { low = 144; }
+    if c == 244 { high = 143; }
+    found[1] = 1;
+    while found[1] < found[0] && i + found[1] < data.len()
+        decreases found[0] - found[1]
+    {
+        let next = data[i + found[1]];
+        if next < low || next > high { return found; }
+        low = 128;
+        high = 191;
+        found[1] = found[1] + 1;
+    }
+    return found;
+}
+
+/// The text of a form's name or value. U+FFFD replaces what is not UTF-8, once
+/// for each longest start of a character.
+pub fn form_text(text: &[u8]) -> Vec<u8> uses alloc {
+    let data = unescaped(&text);
+    let mut out: Vec<u8> = vec_new();
+    let mut i: usize = 0;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        let found = character(&data, i);
+        if found[0] == found[1] { add(&mut out, &data[i..i + found[1]]); } else { add(&mut out, b"\xef\xbf\xbd"); }
+        let used: usize = if found[1] == 0 { 1 } else { found[1] };
+        i += used;
+    }
+    return out;
+}

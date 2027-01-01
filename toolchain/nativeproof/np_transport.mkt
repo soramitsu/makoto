@@ -1,0 +1,432 @@
+// Two calls of one function with different lists have the same value when all
+// cells that the function reads agree. Which cells it reads comes from its
+// checked definition.
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_frame_parts::element_bounds;
+use np_frame_parts::is_bounded;
+use np_frame_parts::is_spec;
+use np_frame_parts::nodes;
+use np_frame_parts::shifted;
+use np_frames::bounded;
+use np_frames::case;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::outer_table;
+use np_map::append;
+use np_map::contains;
+use np_map::pop;
+use np_num::is_int;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_scalar_rows::scalar_rows;
+use np_term::NO_SLOT;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_footprint::Fold;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST_C;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+
+fn nothing(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"no matching read footprint",&mut t) }
+
+// Add a condition unless a premise has it. A bound on the elements of a list
+// needs a premise that is at least as strong. False when a condition cannot
+// be met, or for more than 80.
+pub fn require(a: u64, g: &Goal, guards: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    if is_op(&t,a,AND) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if !require(x,&g,&mut guards,&mut t) { return false; }
+        return require(y,&g,&mut guards,&mut t);
+    }
+    if kind(&t,a) == TRUE || contains(&g.hyps,a) || contains(&guards,a) { return true; }
+    let mut own: Vec<u64> = vec_new();
+    let s = ob_footprint::element_range(a,&mut own,&mut t);
+    if s != 0 {
+        let known = element_bounds(&g,&mut t);
+        return is_bounded(&known,s,ob_ground::int_of(own[0],&t),ob_ground::int_of(own[1],&t),&t);
+    }
+    if guards.len() >= 80 { return false; }
+    push(&mut guards,a);
+    true
+}
+
+fn with_claim(g: &Goal, claim: u64) -> Goal uses alloc {
+    let mut out = copy_goal(&g);
+    out.claim = claim;
+    out
+}
+pub fn equal(g: &Goal, a: u64, b: u64, t: &mut Terms) -> bool uses alloc {
+    let own = with_claim(&g,eq(a,b,&mut t));
+    np_congruence::establish(&own,&mut t)
+}
+
+fn check(r: &Rules, g: &Goal, claim: u64, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut own = with_claim(&g,claim);
+    if contains(&own.hyps,claim) { return settled(&mut out); }
+    if np_congruence::ordered(&own,&mut t) { return settled(&mut out); }
+    case(&r,&mut own,&mut out,&mut t)
+}
+
+// ---- A fold that does not depend on positions ----------------------------------------------------
+
+// The start and the length of a range. The call can have another name for
+// the start than its end has. The spelling of the end is used only when both
+// are equal in this context.
+struct Range { from: u64, size: u64 }
+fn range_of(g: &Goal, from: u64, end: u64, t: &mut Terms) -> Range uses alloc {
+    if is_op(&t,end,ADD) {
+        for side in 1usize..3 {
+            let x = arg(&t,end,side);
+            let same = from == x || equal(&g,from,x,&mut t);
+            if same { return Range { from: x, size: arg(&t,end,3-side) }; }
+        }
+    }
+    if is_int(&t,from,0) { return Range { from: from, size: end }; }
+    Range { from: from, size: infix(SUB,end,from,&mut t) }
+}
+
+fn moved(r: &Rules, g: &Goal, x: u64, y: u64, ranges: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if count(&t,x) != 4 { return nothing(&mut out,&mut t); }
+    let xs = arg(&t,x,1);
+    let ys = arg(&t,y,1);
+    let b = arg(&t,x,3);
+    let d = arg(&t,y,3);
+    let part1 = arg(&t,x,2); let first = range_of(&g,part1,b,&mut t);
+    let part2 = arg(&t,y,2); let second = range_of(&g,part2,d,&mut t);
+    let zero = num(0,&mut t);
+    let n = seq_len(xs,&mut t);
+    let m = seq_len(ys,&mut t);
+    let guards = [le(zero,first.from,&mut t), le(first.from,b,&mut t), le(b,n,&mut t), le(zero,second.from,&mut t), le(second.from,d,&mut t), le(d,m,&mut t), eq(first.size,second.size,&mut t)];
+    let mut sub = copy_goal(&g);
+    for i in 0usize..7 {
+        let own = with_claim(&g,guards[i]);
+        if np_congruence::ordered(&own,&mut t) { let done = settled(&mut out); }
+        else {
+            let mut rows = no_branches();
+            if np_arithmetic_classes::matrices(&r.d,&own,true,&mut rows,&mut t) { add_branches(&mut out,&rows); }
+            else if !scalar_rows(&r.d,&own,&mut out,&mut t) { return false; }
+        }
+        // Every row of this condition is in the same evidence. The cells can
+        // use it.
+        push(&mut sub.hyps,guards[i]);
+    }
+    if !ranged(&g,xs,&ranges,&mut t) || !ranged(&g,ys,&ranges,&mut t) { return nothing(&mut out,&mut t); }
+    let j = ob_term::binder(b"relative_index",&mut t);
+    let at = var(j,&mut t);
+    let i1 = shifted(first.from,at,&mut t);
+    let i2 = shifted(second.from,at,&mut t);
+    let u = seq_get(xs,i1,&mut t);
+    let v = seq_get(ys,i2,&mut t);
+    let cells = eq(u,v,&mut t);
+    let low = le(zero,at,&mut t);
+    let high = lt(at,second.size,&mut t);
+    sub.claim = every(j,low,high,cells,&mut t);
+    np_observations::shift(&r,&sub,&mut out,&mut t)
+}
+fn every(j: u64, low: u64, high: u64, body: u64, t: &mut Terms) -> u64 uses alloc {
+    let both = ob_term::and(low,high,&mut t);
+    let whole = imp(both,body,&mut t);
+    let c = leaf(INT_C,&mut t);
+    mk3(FORALL,j,c,whole,&mut t)
+}
+// Whether the premises have the bounds that a function tests on a list.
+fn ranged(g: &Goal, s: u64, ranges: &[u64], t: &mut Terms) -> bool uses alloc {
+    let known = element_bounds(&g,&mut t);
+    let mut i = 0usize;
+    while i < ranges.len() {
+        if !is_bounded(&known,s,ob_ground::int_of(ranges[i],&t),ob_ground::int_of(ranges[i+1],&t),&t) { return false; }
+        i += 2;
+    }
+    true
+}
+
+// ---- Equal calls -----------------------------------------------------------------------------------
+
+fn is_int_list(c: u64, t: &Terms) -> bool { if kind(&t,c) != LIST_C { return false; } kind(&t,arg(&t,c,0)) == INT_C }
+
+// The reads that two calls have in common: conditions on the arguments and
+// equations of cells.
+struct Reads { guards: Vec<u64>, cells: Vec<u64>, ranges: Vec<u64> }
+
+fn window(q: &mut Reads, s: u64, r: u64, from: u64, to: u64, text: &[u8], t: &mut Terms) uses alloc {
+    let j = ob_term::binder(&text,&mut t);
+    let at = var(j,&mut t);
+    let u = seq_get(s,at,&mut t);
+    let v = seq_get(r,at,&mut t);
+    let same = eq(u,v,&mut t);
+    let low = le(from,at,&mut t);
+    let high = lt(at,to,&mut t);
+    push(&mut q.cells,every(j,low,high,same,&mut t));
+}
+
+fn reads(r: &Rules, x: u64, p: usize, fold: &Fold, q: &mut Reads, s: u64, other: u64, t: &mut Terms) -> bool uses alloc {
+    let f = arg(&t,x,0);
+    let zero = num(0,&mut t);
+    let n = seq_len(s,&mut t);
+    if fold.good {
+        if fold.list != p { return false; }
+        let start = arg(&t,x,fold.start+1);
+        let end = arg(&t,x,fold.end+1);
+        push(&mut q.guards,le(zero,start,&mut t));
+        push(&mut q.guards,le(start,end,&mut t));
+        push(&mut q.guards,le(end,n,&mut t));
+        window(&mut q,s,other,start,end,b"fold_index",&mut t);
+        append(&mut q.ranges,&fold.ranges);
+        return true;
+    }
+    let mut ranges: Vec<u64> = vec_new();
+    if ob_footprint::fixed_width_ranges(&r.d,f,&mut ranges,&mut t) {
+        if p != 0 || count(&t,x) != 4 { return false; }
+        let start = arg(&t,x,2);
+        let width = arg(&t,x,3);
+        let end = infix(ADD,start,width,&mut t);
+        push(&mut q.guards,le(zero,start,&mut t));
+        push(&mut q.guards,le(zero,width,&mut t));
+        push(&mut q.guards,le(end,n,&mut t));
+        window(&mut q,s,other,start,end,b"word_index",&mut t);
+        append(&mut q.ranges,&ranges);
+        return true;
+    }
+    let from = ob_footprint::uniform_read_window(&r.d,f,&mut t);
+    if from.good {
+        if p != 0 || count(&t,x) != 3 { return false; }
+        let start = np_num::lit(from.v,&mut t);
+        let part3 = arg(&t,x,2); window(&mut q,s,other,start,part3,b"required_cell",&mut t);
+        return true;
+    }
+    // An unknown argument stands for all its values, which both calls share.
+    let fp = ob_footprint::list_footprint(&r.d,x,p,&mut t);
+    if !fp.good || fp.indices.len() > 48 { return false; }
+    for i in 0usize..fp.indices.len() {
+        let part4 = ob_ground::int_of(fp.indices[i],&t); let at = np_num::lit(part4,&mut t);
+        let u = seq_get(s,at,&mut t);
+        let v = seq_get(other,at,&mut t);
+        push(&mut q.cells,eq(u,v,&mut t));
+    }
+    append(&mut q.ranges,&fp.ranges);
+    true
+}
+
+// The conditions under which two calls are equal.
+pub fn same(r: &Rules, g: &Goal, x: u64, y: u64, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !is_spec(x,&t) || !is_spec(y,&t) || x == y { return nothing(&mut out,&mut t); }
+    let f = arg(&t,x,0);
+    let n = count(&t,x)-1;
+    if f != arg(&t,y,0) || count(&t,y)-1 != n || n > 8 || np_defs::arity(&r.d,f) != n { return nothing(&mut out,&mut t); }
+    let mut p = n;
+    for i in 0usize..n { if p == n && arg(&t,x,i+1) != arg(&t,y,i+1) && is_int_list(np_defs::param_carrier(&r.d,f,i),&t) { p = i; } }
+    let outer = outer_table(&g);
+    if p == n || !is_closed(x,&outer,256,&t) || !is_closed(y,&outer,256,&t) { return nothing(&mut out,&mut t); }
+    let fold = ob_footprint::fold_footprint(&r.d,f,&mut t);
+    if fold.good && fold.shifted && p == fold.list {
+        let a = arg(&t,x,fold.start+1);
+        let b = arg(&t,y,fold.start+1);
+        if a != b { if !equal(&g,a,b,&mut t) { return moved(&r,&g,x,y,&fold.ranges,&mut out,&mut t); } }
+    }
+    let s = arg(&t,x,p+1);
+    let other = arg(&t,y,p+1);
+    let mut q = Reads { guards: vec_new(), cells: vec_new(), ranges: vec_new() };
+    let u = seq_len(s,&mut t);
+    let v = seq_len(other,&mut t);
+    push(&mut q.guards,eq(u,v,&mut t));
+    for i in 0usize..n {
+        let a = arg(&t,x,i+1);
+        let b = arg(&t,y,i+1);
+        if i != p && a != b { push(&mut q.guards,eq(a,b,&mut t)); }
+    }
+    if !reads(&r,x,p,&fold,&mut q,s,other,&mut t) { return nothing(&mut out,&mut t); }
+    if !ranged(&g,s,&q.ranges,&mut t) || !ranged(&g,other,&q.ranges,&mut t) { return nothing(&mut out,&mut t); }
+    let mut keep: Vec<u64> = vec_new();
+    for i in 0usize..q.guards.len() { if !require(q.guards[i],&g,&mut keep,&mut t) { return nothing(&mut out,&mut t); } }
+    let before = branch_count(&out);
+    for i in 0usize..keep.len() { if !check(&r,&g,keep[i],&mut out,&mut t) { return false; } }
+    for i in 0usize..q.cells.len() {
+        let mut own = with_claim(&g,q.cells[i]);
+        if np_read_chain::conditions(&r,&mut own,&mut t) == np_read_chain::REFUSED { return refuse_with(&mut out,own.why); }
+        let mut todo: Vec<u64> = vec_new();
+        push(&mut todo,own.claim);
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); continue; }
+            if !check(&r,&own,a,&mut out,&mut t) { return false; }
+        }
+        if branch_count(&out)-before > 512 { return nothing(&mut out,&mut t); }
+    }
+    if branch_count(&out) == before { return settled(&mut out); }
+    true
+}
+
+pub fn matrices(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if binder_count(&g) > 256 || g.hyps.len() > 256 { return nothing(&mut out,&mut t); }
+    let mut room = 65536usize;
+    if !bounded(g.claim,&mut room,0,&t) { return nothing(&mut out,&mut t); }
+    for i in 0usize..g.hyps.len() { if !bounded(g.hyps[i],&mut room,0,&t) { return nothing(&mut out,&mut t); } }
+    if !is_op(&t,g.claim,EQ) && !is_op(&t,g.claim,IFF) { return nothing(&mut out,&mut t); }
+    let x = left(&t,g.claim);
+    let y = right(&t,g.claim);
+    same(&r,&g,x,y,&mut out,&mut t)
+}
+
+// ---- The known value of a call --------------------------------------------------------------------
+
+// Whether all arguments that are no lists are the same.
+fn aligned(r: &Rules, g: &Goal, x: u64, y: u64, t: &mut Terms) -> bool uses alloc {
+    let f = arg(&t,x,0);
+    for i in 1usize..count(&t,x) {
+        let a = arg(&t,x,i);
+        let b = arg(&t,y,i);
+        if kind(&t,np_defs::param_carrier(&r.d,f,i-1)) == LIST_C || a == b { continue; }
+        if !equal(&g,a,b,&mut t) { return false; }
+    }
+    true
+}
+
+// A call whose value a premise gives for another list.
+pub fn value(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !is_op(&t,from.claim,EQ) || from.hyps.len() > 256 { return nothing(&mut out,&mut t); }
+    let mut target = left(&t,from.claim);
+    let mut outcome = right(&t,from.claim);
+    if !is_spec(target,&t) { let x = target; target = outcome; outcome = x; }
+    if !is_spec(target,&t) { return nothing(&mut out,&mut t); }
+    let f = arg(&t,target,0);
+    let n = count(&t,target)-1;
+    let outer = outer_table(&from);
+    if np_defs::arity(&r.d,f) != n || n > 8 || !is_closed(target,&outer,256,&t) { return nothing(&mut out,&mut t); }
+    // Only parts without a condition. A value in a guarded contract counts
+    // after its condition is proved.
+    let mut facts: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    let mut i = from.hyps.len();
+    while i > 0 { i -= 1; push(&mut todo,from.hyps[i]); }
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if todo.len()+facts.len() > 1024 { return nothing(&mut out,&mut t); }
+        if is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); } else { push(&mut facts,a); }
+    }
+    let mut g = copy_goal(&from);
+    g.hyps = facts;
+    let mut k = g.hyps.len();
+    while k > 0 {
+        k -= 1;
+        let h = g.hyps[k];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            let known = arg(&t,h,side);
+            if !is_spec(known,&t) || arg(&t,h,3-side) != outcome || known == target { continue; }
+            if arg(&t,known,0) != f || count(&t,known)-1 != n { continue; }
+            if !aligned(&r,&g,target,known,&mut t) { continue; }
+            let mut own = no_branches();
+            if same(&r,&g,target,known,&mut own,&mut t) { add_branches(&mut out,&own); return true; }
+        }
+    }
+    nothing(&mut out,&mut t)
+}
+
+// ---- Calls in a conclusion -------------------------------------------------------------------------
+
+struct Visit { sources: Vec<u64>, room: usize, rows: usize }
+
+// A known call that this one is equal to, with its conditions in `out`, or
+// the call itself.
+fn known_call(r: &Rules, g: &Goal, a: u64, p: &mut Visit, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    let f = arg(&t,a,0);
+    let n = count(&t,a)-1;
+    if p.rows >= 512 || contains(&p.sources,a) || np_defs::arity(&r.d,f) != n { return a; }
+    let fold = ob_footprint::fold_footprint(&r.d,f,&mut t);
+    for i in 0usize..p.sources.len() {
+        let b = p.sources[i];
+        if arg(&t,b,0) != f || count(&t,b)-1 != n { continue; }
+        let mut lists = 0usize;
+        let mut fits = true;
+        for k in 0usize..n {
+            let x = arg(&t,a,k+1);
+            let y = arg(&t,b,k+1);
+            if !fits || x == y { continue; }
+            if kind(&t,np_defs::param_carrier(&r.d,f,k)) == LIST_C { lists += 1; continue; }
+            if fold.good && fold.shifted && (k == fold.start || k == fold.end) { continue; }
+            if kind(&t,x) == INT && kind(&t,y) == INT { fits = false; continue; }
+            if !equal(&g,x,y,&mut t) { fits = false; }
+        }
+        if !fits || lists != 1 { continue; }
+        let mut own = no_branches();
+        if same(&r,&g,a,b,&mut own,&mut t) {
+            add_branches(&mut out,&own);
+            p.rows += branch_count(&own);
+            return b;
+        }
+    }
+    a
+}
+
+fn visit(r: &Rules, g: &Goal, a: u64, p: &mut Visit, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if p.room == 0 { return 0; }
+    p.room -= 1;
+    let k = kind(&t,a);
+    if k != INFIX && k != NOT && k != BNOT && k != NEG && k != PROJ && k != APP { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        if k == APP && at == 0 { continue; }
+        let x = visit(&r,&g,xs[at],&mut p,&mut out,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if !is_spec(b,&t) { return b; }
+    known_call(&r,&g,b,&mut p,&mut out,&mut t)
+}
+
+// Replace calls by calls of the premises that have the same value. 0 at a
+// limit.
+pub fn rewrite(r: &Rules, g: &Goal, a: u64, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    let mut p = Visit { sources: vec_new(), room: 1024, rows: 0 };
+    for i in 0usize..g.hyps.len() {
+        let mut all: Vec<u64> = vec_new();
+        let complete = nodes(g.hyps[i],192,&mut all,&t);
+        for j in 0usize..all.len() { if p.sources.len() < 96 && is_spec(all[j],&t) { if !contains(&p.sources,all[j]) { push(&mut p.sources,all[j]); } } }
+    }
+    visit(&r,&g,a,&mut p,&mut out,&mut t)
+}

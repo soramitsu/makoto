@@ -1,0 +1,383 @@
+// Fixed-order 10-critical graph search. Minimum degree nine is necessary
+// for vertex-criticality, but a ten-color lower bound still needs proof.
+const N: usize = 28;
+const SIDE: usize = 784;
+const STARTS: usize = 32;
+const STEPS: usize = 256;
+const POLICIES: usize = 5;
+
+fn eligible(g: &[u64]) -> bool {
+    let mut arcs = 0usize;
+    for i in 0usize..N {
+        let d = color::size(g[i]);
+        if d < 9 { return false; }
+        arcs += d;
+    }
+    arcs == 312
+}
+
+// Given an exact coloring of the current union, remember all pairs
+// that use one color. The lowest bit refers to the current coloring.
+fn remember(g: &[u64], colors: &[usize], equal: &mut [u64]) -> [u64;2] {
+    let mut once = 0u64;
+    let mut many = 0u64;
+    for x in 0usize..N {
+        for y in x+1..N {
+            let i = x*N+y;
+            let same = if colors[x] == colors[y] { 1u64 } else { 0u64 };
+            equal[i] = (equal[i] <<% 1) | same;
+            if (g[x]&color::bit(y)) != 0 {
+                many = many | (once & equal[i]);
+                once = once | equal[i];
+            }
+        }
+    }
+    [once,many]
+}
+
+// A single deletion can repair exactly the stored colorings with one
+// conflict on that edge. The new edge breaks every coloring it crosses.
+fn blocked(once: u64, many: u64, removed: u64, added: u64) -> u64 {
+    (once & (u64::MAX ^ removed)) | many | added
+}
+
+fn induced(g: &[u64], set: u64) -> usize {
+    let mut arcs = 0usize;
+    for i in 0usize..N {
+        if (set & color::bit(i)) != 0 { arcs += color::size(g[i]&set); }
+    }
+    arcs/2
+}
+
+fn move_score(policy: usize, g: &[u64], x: usize, y: usize, a: usize, b: usize,
+              broken: u64) -> usize {
+    if policy == 0 { return 0; }
+    let gain = color::size(g[a] & g[b]);
+    let loss = color::size(g[x] & g[y]);
+    let delta = N+gain-loss;
+    if policy == 1 { return delta; }
+    if policy == 3 || policy == 4 {
+        // x and y are both common neighbors of a and b, but their
+        // mutual edge disappears before a-b can complete a K4.
+        let created = induced(&g,g[a]&g[b])-1;
+        let lost = induced(&g,g[x]&g[y]);
+        if policy == 4 { return (SIDE+created-lost)*8192+color::size(broken)*64+delta; }
+        return (SIDE+created-lost)*64+delta;
+    }
+    color::size(broken)*64+delta
+}
+
+// All policies use the same legal moves, reversal ban and uniform tie
+// breaking. If no move avoids a recent reversal, take a legal move.
+fn advance(t: &mut [usize], g: &[u64], colors: &[usize], policy: usize, step: usize,
+           held: &mut [usize], equal: &mut [u64], rng: &mut [u64]) -> bool {
+    let masks = remember(&g,&colors,&mut equal);
+    let mut best = 0usize;
+    let mut ties = 0u64;
+    let mut cut = 0usize;
+    let mut insert = 0usize;
+    let mut offset = 0usize;
+    for pass in 0usize..2 {
+        for x in 0usize..N {
+            if color::size(g[x]) <= 9 { continue; }
+            for y in x+1..N {
+                let e = x*N+y;
+                if (g[x]&color::bit(y)) == 0 || color::size(g[y]) <= 9 { continue; }
+                if pass == 0 && held[e] > step { continue; }
+                let p = if t[e] != 0 { 0usize } else { SIDE };
+                let a = t[p+e]-1;
+                let b = t[p+y*N+x]-1;
+                if a == b || (g[a] & color::bit(b)) != 0 { continue; }
+                let f = if a < b { a*N+b } else { b*N+a };
+                let broken = blocked(masks[0],masks[1],equal[e],equal[f]);
+                let score = move_score(policy,&g,x,y,a,b,broken);
+                if ties == 0 || score > best { ties = 0; best = score; }
+                if score == best {
+                    ties += 1;
+                    if history::word(&mut rng)%ties == 0 { cut = e; insert = f; offset = p; }
+                }
+            }
+        }
+        if ties > 0 { break; }
+    }
+    if ties == 0 { return false; }
+    held[insert] = step+9;
+    let changed = maps::exchange(&mut t[offset..offset+SIDE],cut,insert);
+    assert changed;
+    true
+}
+
+fn name(policy: usize) uses io {
+    if policy == 0 { print_str("random"); }
+    if policy == 1 { print_str("triangles"); }
+    if policy == 2 { print_str("history"); }
+    if policy == 3 { print_str("K4"); }
+    if policy == 4 { print_str("K4-history"); }
+}
+
+// Greedily delete vertices without changing the number. Once deleting a
+// vertex lowers k, it still lowers k in every subsequent induced subgraph.
+// This gives a vertex-critical subgraph, with no minimum-size claim.
+fn reduce(g: &[u64], k: usize) -> u64 {
+    let mut live = color::bit(N)-1;
+    let mut sub = [0u64;28];
+    let mut labels = [0usize;28];
+    for v in 0usize..N {
+        let trial = live ^ color::bit(v);
+        for u in 0usize..N {
+            sub[u] = if (trial & color::bit(u)) == 0 { 0u64 } else { g[u] & trial };
+        }
+        // Isolated vertices do not change k for a graph with an edge.
+        if color::exact(&sub,&mut labels) == k { live = trial; }
+    }
+    live
+}
+
+pub fn study(base: u64, winner: &mut [usize], labels: &mut [usize], json: bool) -> usize uses io {
+    let mut start = [0usize;1568];
+    let mut t = [0usize;1568];
+    let mut g = [0u64;28];
+    let mut colors = [0usize;28];
+    let mut peak = 0usize;
+    let mut best_seed = 0u64;
+    let mut best_policy = 0usize;
+    let mut best_step = 0usize;
+    let mut hist = [0usize;65];
+    let mut stalled = [0usize;5];
+    let mut copies = [0usize;5];
+    let mut starts_nine = [0usize;5];
+    let mut rejected = 0usize;
+    for j in 0usize..STARTS {
+        let seed = base+(j as u64);
+        let mut sampler = [seed];
+        let mut found = false;
+        for attempt in 0usize..64 {
+            maps::full_order(&mut start,&mut sampler);
+            maps::graph(&start,&mut g);
+            if eligible(&g) { found = true; break; }
+            rejected += 1;
+        }
+        assert found;
+        for policy in 0usize..POLICIES {
+            for i in 0usize..2*SIDE { t[i] = start[i]; }
+            let mut rng = [seed ^ 0xd1342543de82ef95];
+            let mut held = [0usize;784];
+            let mut equal = [0u64;784];
+            let mut reached = false;
+            for step in 0usize..STEPS {
+                maps::graph(&t,&mut g);
+                assert eligible(&g);
+                let k = color::exact(&g,&mut colors);
+                assert k > 0 && k <= 12;
+                hist[13*policy+k] += 1;
+                if k >= 9 {
+                    assert verify::exact(&t,&colors,k);
+                    if !reached { starts_nine[policy] += 1; reached = true; }
+                    if color::sulanke(&g) { copies[policy] += 1; }
+                }
+                if k > peak {
+                    peak = k;
+                    best_seed = seed;
+                    best_policy = policy;
+                    best_step = step;
+                    for i in 0usize..2*SIDE { winner[i] = t[i]; }
+                }
+                if step+1 == STEPS { break; }
+                if !advance(&mut t,&g,&colors,policy,step,&mut held,&mut equal,&mut rng) {
+                    stalled[policy] += 1;
+                    break;
+                }
+            }
+        }
+    }
+    maps::graph(&winner,&mut g);
+    let k = color::exact(&g,&mut labels);
+    assert k == peak && color::proper(&g,&labels,k) && verify::exact(&winner,&labels,k);
+    if !json {
+        print_str("critical first_seed="); print_uint(base); print_str(" starts="); print_uint(STARTS as u64);
+        print_str(" rejected="); print_uint(rejected as u64); println();
+        for p in 0usize..POLICIES {
+            name(p); print_str(" stalls="); print_uint(stalled[p] as u64);
+            print_str(" starts_ge9="); print_uint(starts_nine[p] as u64);
+            print_str(" sulanke_ge9="); print_uint(copies[p] as u64);
+            for c in 0usize..13 {
+                if hist[13*p+c] > 0 {
+                    print_str(" k"); print_uint(c as u64); print_str("="); print_uint(hist[13*p+c] as u64);
+                }
+            }
+            println();
+        }
+        print_str("best seed="); print_uint(best_seed); print_str(" policy="); name(best_policy);
+        print_str(" step="); print_uint(best_step as u64); print_str(" exact_k="); print_uint(k as u64); println();
+        let live = reduce(&g,k);
+        print_str("vertex_critical order="); print_uint(color::size(live) as u64);
+        print_str(" vertices=");
+        for v in 0usize..N { if (live & color::bit(v)) != 0 { print_str(" "); print_uint(v as u64); } }
+        println();
+    }
+    k
+}
+
+fn fours(g: &[u64]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..N {
+        for j in i+1..N {
+            if (g[i]&color::bit(j)) == 0 { continue; }
+            for u in j+1..N {
+                if (g[i]&g[j]&color::bit(u)) == 0 { continue; }
+                for v in u+1..N {
+                    if (g[i]&g[j]&g[u]&color::bit(v)) != 0 { n += 1; }
+                }
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn move_scores_match_direct_recounts() {
+    let mut t = [0usize;1568];
+    let mut g = [0u64;28];
+    let mut labels = [0usize;28];
+    let mut rng = [32u64];
+    maps::full_order(&mut t,&mut rng);
+    maps::graph(&t,&mut g);
+    assert eligible(&g);
+    let mut held = [0usize;784];
+    let mut equal = [0u64;784];
+    let mut history_rows = [0usize;224];
+    let mut before = [0u64;28];
+    for step in 0usize..8 {
+        let k = color::exact(&g,&mut labels);
+        assert color::proper(&g,&labels,k);
+        for i in 0usize..N {
+            before[i] = g[i];
+            history_rows[step*N+i] = labels[i];
+        }
+        let mut copy = [0u64;784];
+        for i in 0usize..SIDE { copy[i] = equal[i]; }
+        let prior = remember(&g,&labels,&mut copy);
+        assert advance(&mut t,&g,&labels,4,step,&mut held,&mut equal,&mut rng);
+        maps::graph(&t,&mut g);
+        assert eligible(&g);
+        let mut removed = SIDE;
+        let mut added = SIDE;
+        for i in 0usize..N {
+            for j in i+1..N {
+                if ((before[i]^g[i])&color::bit(j)) == 0 { continue; }
+                if (before[i]&color::bit(j)) != 0 { removed = i*N+j; }
+                else { added = i*N+j; }
+            }
+        }
+        assert removed < SIDE && added < SIDE;
+        let predicted = blocked(prior[0],prior[1],equal[removed],equal[added]);
+        let mut counted = 0u64;
+        for row in 0usize..step+1 {
+            for i in 0usize..N {
+                for j in i+1..N {
+                    if (g[i]&color::bit(j)) != 0 && history_rows[row*N+i] == history_rows[row*N+j] {
+                        counted = counted | color::bit(step-row);
+                    }
+                }
+            }
+        }
+        assert counted == predicted;
+        let score = move_score(3,&before,removed/N,removed%N,added/N,added%N,predicted);
+        assert score/64+fours(&before) == SIDE+fours(&g);
+    }
+}
+
+#[test]
+fn deficient_degree_cannot_enter_walk() {
+    let mut g = [0u64;28];
+    assert !eligible(&g);
+    // A disconnected vertex is rejected even at the required total.
+    for i in 0usize..26 {
+        for j in 1usize..7 {
+            let v = (i+j)%26;
+            g[i] = g[i] | color::bit(v);
+            g[v] = g[v] | color::bit(i);
+        }
+    }
+    assert !eligible(&g);
+}
+
+pub fn witness(t: &mut [usize], fixed: &mut [u64]) -> u64 {
+    let mut g = [0u64;28];
+    let mut labels = [0usize;28];
+    let mut sampler = [32u64];
+    maps::full_order(&mut t,&mut sampler);
+    let mut rng = [32u64 ^ 0xd1342543de82ef95];
+    let mut held = [0usize;784];
+    let mut equal = [0u64;784];
+    for step in 0usize..205 {
+        maps::graph(&t,&mut g);
+        assert color::exact(&g,&mut labels) > 0;
+        assert advance(&mut t,&g,&labels,3,step,&mut held,&mut equal,&mut rng);
+    }
+    maps::graph(&t,&mut g);
+    assert eligible(&g) && !color::sulanke(&g);
+    assert color::exact(&g,&mut labels) == 9 && verify::exact(&t,&labels,9);
+    let clique = [5usize,7,10,18];
+    let rest = [3usize,9,12,13,16,19,21,22,25];
+    let mut live = 0u64;
+    for i in 0usize..4 { live = live | color::bit(clique[i]); }
+    for i in 0usize..9 { live = live | color::bit(rest[i]); }
+    assert reduce(&g,9) == live;
+    for i in 0usize..4 {
+        let v = clique[i];
+        assert (g[v]&live) == (live ^ color::bit(v));
+    }
+    // Every triple among the remaining vertices contains an edge.
+    let mut pairs = [0u64;36];
+    let mut total = 0usize;
+    for i in 0usize..9 {
+        for j in 0usize..i {
+            if (g[rest[i]]&color::bit(rest[j])) == 0 {
+                pairs[total] = color::bit(rest[i]) | color::bit(rest[j]);
+                total += 1;
+            }
+            for h in 0usize..j {
+                assert (g[rest[i]]&color::bit(rest[j])) != 0 ||
+                       ((g[rest[i]]|g[rest[j]])&color::bit(rest[h])) != 0;
+            }
+        }
+    }
+    // A nine-color partition of the core has four disjoint nonedges
+    // among the nine, the unmatched vertex, and four clique singletons.
+    assert total == 13;
+    let mut partitions = 0usize;
+    for a in 0usize..total {
+        for b in 0usize..a {
+            for c in 0usize..b {
+                for d in 0usize..c {
+                    if color::size(pairs[a]|pairs[b]|pairs[c]|pairs[d]) == 8 {
+                        let mut single = live;
+                        for k in 0usize..4 {
+                            fixed[9*partitions+k] = color::bit(clique[k]);
+                            single = single ^ color::bit(clique[k]);
+                        }
+                        fixed[9*partitions+4] = pairs[a];
+                        fixed[9*partitions+5] = pairs[b];
+                        fixed[9*partitions+6] = pairs[c];
+                        fixed[9*partitions+7] = pairs[d];
+                        fixed[9*partitions+8] = single ^ pairs[a] ^ pairs[b] ^ pairs[c] ^ pairs[d];
+                        partitions += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert partitions == 19;
+    let independent = color::bit(0) | color::bit(2) | color::bit(7) | color::bit(27);
+    assert ((g[0]|g[2]|g[7]|g[27])&independent) == 0;
+    live
+}
+
+#[test]
+fn unplanted_thirteen_vertex_witness() {
+    let mut t = [0usize;1568];
+    let mut fixed = [0u64;171];
+    let live = witness(&mut t,&mut fixed);
+    assert color::size(live) == 13;
+}

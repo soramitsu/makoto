@@ -1,0 +1,58 @@
+; Successful reserve carries its continuation on the chosen buffer.
+; The bucket read takes place after reserve and before the pushes.
+(def ZgReserve (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView BiI PdUnary CxMux MsWord MsWord MsWord BiI
+                   BiI PdUnary BiI BiI CxCmd)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI data PdUnary cap BiI limit BiI h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (let a (at n BiZ) (let end (at (BiS n) BiZ)
+      (Pi R Prop (-> (-> (JwRange word idx end) (HvValid a cap limit)
+              (EzReserve (FbAt data h) a end cap limit
+                (fn H RwAddr actual BiI
+                  (CxGet ptr L q (ZgPush raw key flag word at view L ptr pick k x y q n H actual) h b ok no trap))) R)
+          (-> (no h b) R) (-> trap R) R))))))
+(def ZgMiss (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView BiI PdUnary CxMux MsWord MsWord MsWord BiI
+                BiI PdUnary BiI BiI BiI CxCmd)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI data PdUnary cap BiI limit BiI cutoff BiI
+    (CxIf (BiLt (at n BiZ) cutoff) (ZgReserve raw key flag word idx at view L ptr pick k x y q n data cap limit) CxNone)))
+
+; The guard and the successful reserve both follow from the miss.
+(thm ZgMissed
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI data PdUnary cap BiI limit BiI cutoff BiI h RwAddr b BiI ok CxEnd
+    (let S (view h) (let F (FbAt data h) (let a (at n BiZ) (let end (at (BiS n) BiZ)
+    (let reserve (ZgReserve raw key flag word idx at view L ptr pick k x y q n data cap limit)
+      (-> (CxPick pick)
+          (JfStride at IaEight)
+          (BiNat n)
+          (DzRange raw key flag word at n F S)
+          (CxOk (ZgMiss raw key flag word idx at view L ptr pick k x y q n data cap limit cutoff) h b ok)
+          (Pi R Prop (-> (-> (BiLt a cutoff) (ZgAddCase raw key flag word idx at view L ptr pick k x y q h b ok R)) R)))))))))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI data PdUnary cap BiI limit BiI cutoff BiI h RwAddr b BiI ok CxEnd
+    (let S (view h) (let F (FbAt data h) (let a (at n BiZ) (let end (at (BiS n) BiZ)
+    (let reserve (ZgReserve raw key flag word idx at view L ptr pick k x y q n data cap limit)
+    (fn mux (CxPick pick)
+        stride (JfStride at IaEight)
+        count (BiNat n)
+        pre (DzRange raw key flag word at n F S)
+        run (CxOk (ZgMiss raw key flag word idx at view L ptr pick k x y q n data cap limit cutoff) h b ok)
+      (fn R Prop give (-> (BiLt a cutoff) (ZgAddCase raw key flag word idx at view L ptr pick k x y q h b ok R))
+      (let K (fn H RwAddr actual BiI
+            (CxOk (CxGet ptr L q (ZgPush raw key flag word at view L ptr pick k x y q n H actual)) h b ok))
+        (CxProceed (BiLt a cutoff) reserve h b ok run R
+          (fn small (BiLt a cutoff) ready (CxOk reserve h b ok)
+            (ready R
+              (fn range (JwRange word idx end) valid (HvValid a cap limit)
+                  space (EzReserve F a end cap limit K)
+                (ZgReserved F a end cap limit K space R
+                  (fn H RwAddr actual BiI start (K H actual)
+                      keep (Pi Q IlReady (-> (Q H actual) (EzReserve F a end cap limit Q)))
+                    (ZgPushed raw key flag word idx at view L ptr pick k x y q
+                      n data cap limit H actual h b ok mux stride count pre
+                      range valid keep start R (give small)))))
+              (fn failed False (failed R)) (fn trap False (trap R)))))))))))))))

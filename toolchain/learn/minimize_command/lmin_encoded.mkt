@@ -1,0 +1,518 @@
+// Pools of sequences, directed graphs and recursive records. The original
+// argument of a candidate is kept for each call. The search only sees a row
+// of features, which may be equal for different candidates.
+//
+// Interface
+//   form(p, fid, problem)     the kind of encoding that the parameters have,
+//                             or NONE for plain coordinates
+//   load(b, out, h, p, fid, form, path, args, problem)
+//                             read the candidates into the domain and their
+//                             features into `out`. `args`
+//                             receives two cells for each argument, held for
+//                             the caller.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::kind;
+use cert_value::children;
+use lmin_rows::Domain;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use int_heap::Heap;
+use int_heap::V;
+use core_ids::INTTY_U32;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::FIELDDEF_NAME;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_VEC;
+
+pub const NONE: usize = 0;
+pub const SEQUENCE: usize = 1;
+pub const GRAPH: usize = 2;
+pub const DIRECT: usize = 3;
+pub const BOXED: usize = 4;
+pub const OPTIONAL: usize = 5;
+
+const MOST_LENGTH: usize = 4096;
+const MOST_VALUES: usize = 262144;
+// Coordinates over all paths of a recursive record.
+const MOST_COLUMNS: usize = 16;
+const NO_LINK: u64 = 18446744073709551615;
+
+// Elements are bool or integers of at most 32 bits.
+fn narrow(p: &Image, ty: u64) -> bool {
+    tag(&p,ty) == TY_BOOL || tag(&p,ty) == TY_INT && core_types::int_bits(payload(&p,ty)) <= 32
+}
+
+fn least(p: &Image, ty: u64) -> i64 { if tag(&p,ty) == TY_BOOL { 0 } else { core_types::int_min(payload(&p,ty)) as i64 } }
+fn most(p: &Image, ty: u64) -> i64 { if tag(&p,ty) == TY_BOOL { 1 } else { core_types::int_max(payload(&p,ty)) as i64 } }
+
+fn value(h: &mut Heap, p: &Image, ty: u64, x: i64) -> V uses alloc {
+    if tag(&p,ty) == TY_BOOL { return int_heap::boolean(x != 0); }
+    int_heap::integer(&mut h,payload(&p,ty),x as i128)
+}
+
+fn boxed(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != TY_BOX || tag(&p,payload(&p,ty)) != TY_STRUCT { return NO_LINK; }
+    payload(&p,payload(&p,ty))
+}
+
+fn fields(p: &Image, id: u64) -> u64 { get(&p,payload(&p,core_types::type_def(&p,id)),STRUCTDEF_FIELDS) }
+
+fn link(p: &Image, ty: u64, id: u64) -> bool { tag(&p,ty) == TY_OPTION && boxed(&p,payload(&p,ty)) == id }
+
+// The record of a parameter that holds it directly, in a box or in an
+// optional box, and which of these it is.
+fn record(p: &Image, ty: u64) -> (u64, usize) {
+    if tag(&p,ty) == TY_STRUCT { return (payload(&p,ty),DIRECT); }
+    if tag(&p,ty) == TY_OPTION { return (boxed(&p,payload(&p,ty)),OPTIONAL); }
+    (boxed(&p,ty),BOXED)
+}
+
+fn recursive(p: &Image, ty: u64) -> usize {
+    let (id,form) = record(&p,ty);
+    if id == NO_LINK || tag(&p,core_types::type_def(&p,id)) != TYPEDEF_STRUCT { return NONE; }
+    let all = fields(&p,id);
+    let mut links = 0usize;
+    for i in 0usize..len(&p,all) { if link(&p,int_types::field_type(&p,all,i),id) { links += 1; } }
+    if links == 0 || links > 2 { return NONE; }
+    form
+}
+
+pub fn form(p: &Image, fid: usize, problem: &mut Vec<u8>) -> usize uses alloc {
+    let n = lmin_shape::arity(&p,fid);
+    if n == 0 || lmin_shape::mode(&p,fid,0) != PARAMMODE_REF { return NONE; }
+    let first = lmin_shape::parameter(&p,fid,0);
+    let slice = tag(&p,first) == TY_SLICE;
+    let mut found = NONE;
+    if n == 1 && (slice || tag(&p,first) == TY_VEC) { found = SEQUENCE; }
+    if n == 4 && slice && lmin_shape::mode(&p,fid,1) == PARAMMODE_REF && lmin_shape::mode(&p,fid,2) == PARAMMODE_REF
+        && lmin_shape::mode(&p,fid,3) == PARAMMODE_VALUE {
+        let from = lmin_shape::parameter(&p,fid,1);
+        let to = lmin_shape::parameter(&p,fid,2);
+        if tag(&p,from) == TY_SLICE && tag(&p,to) == TY_SLICE && core_types::is_int(&p,payload(&p,from),INTTY_U32)
+            && core_types::is_int(&p,payload(&p,to),INTTY_U32) && core_types::is_int(&p,lmin_shape::parameter(&p,fid,3),INTTY_U32) { found = GRAPH; }
+    }
+    if found != NONE {
+        if !narrow(&p,payload(&p,first)) { put(&mut problem,b"elements must be boolean or 8/16/32-bit integers"); }
+        return found;
+    }
+    if n == 1 { return recursive(&p,first); }
+    NONE
+}
+
+// ---- Features -----------------------------------------------------------------------
+
+fn column(b: &mut Domain, name: &[u8], low: i64) uses alloc {
+    cert_text::push(&mut b.names,&name);
+    let room = vec_try_reserve(&mut b.least,1);
+    assert room;
+    vec_push(&mut b.least,low);
+}
+
+// Distances are measured from the least value that a column can have.
+fn feature(out: &mut Vec<BigInt>, b: &Domain, j: usize, x: i64) uses alloc {
+    let low = b.least[j];
+    lmin_rows::keep(&mut out,(x-low) as BigInt);
+}
+
+fn pass(args: &mut Vec<u64>, v: V) uses alloc {
+    core_types::append(&mut args,v.t);
+    core_types::append(&mut args,v.d);
+}
+
+fn columns(b: &mut Domain, words: &[u8], low: &[i64]) uses alloc {
+    let mut start = 0usize;
+    for j in 0usize..low.len() {
+        let end = std::bytes::find(&words,b" ",start);
+        column(&mut b,&words[start..end],low[j]);
+        start = end+1;
+    }
+}
+
+// Whether the sum of a full row stays within 32 bits.
+fn summed(p: &Image, ty: u64) -> bool {
+    least(&p,ty)*(MOST_LENGTH as i64) >= -2147483648 && most(&p,ty)*(MOST_LENGTH as i64) <= 2147483647
+}
+
+// ---- Sequences ----------------------------------------------------------------------
+
+struct Values { list: Vec<u64>, left: usize }
+
+fn number(values: &Values, i: usize) -> i64 { ((values.list[i] as i128)-2147483648) as i64 }
+
+// Read one list of elements. They are kept above the least 32-bit number.
+fn elements(d: &Doc, n: usize, p: &Image, ty: u64, out: &mut Values, problem: &mut Vec<u8>) -> bool uses alloc {
+    int_heap::drain(&mut out.list);
+    if n == cert_value::NONE || kind(&d,n) != cert_value::ARRAY { put(&mut problem,b"expected an array of scalar values"); return false; }
+    let count = cert_value::size(&d,n);
+    if count > MOST_LENGTH || count > out.left {
+        put(&mut problem,b"maximum length 4096, maximum of 262144 elements across all rows");
+        return false;
+    }
+    out.left -= count;
+    let mut c = cert_value::first(&d,n);
+    while c != cert_value::NONE {
+        let mut x = 0i64;
+        let mut good = false;
+        if tag(&p,ty) == TY_BOOL && kind(&d,c) == cert_value::BOOL { good = true; if cert_value::is_true(&d,c) { x = 1; } }
+        else { match lmin_json::signed(&d,c) { Some(v) => { x = v; good = v >= least(&p,ty) && v <= most(&p,ty); }, None => {}, } }
+        if !good {
+            put(&mut problem,b"expected an element in ");
+            cert_text::signed(&mut problem,least(&p,ty));
+            put(&mut problem,b"..=");
+            cert_text::signed(&mut problem,most(&p,ty));
+            return false;
+        }
+        core_types::append(&mut out.list,((x as i128)+2147483648) as u64);
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+fn list(h: &mut Heap, p: &Image, ty: u64, values: &Values, vector: bool) -> V uses alloc {
+    let n = values.list.len();
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n {
+        let v = value(&mut h,&p,ty,number(&values,i));
+        int_heap::set(&mut h,d,i,v);
+    }
+    if vector { h.cells[(d as usize)+int_heap::EXTRA] = n as u64; }
+    V { t: if vector { int_heap::VECTOR } else { int_heap::ARRAY }, d: d }
+}
+
+fn sequences(b: &mut Domain, out: &mut Vec<BigInt>, h: &mut Heap, p: &Image, ty: u64, d: &Doc, rows: &[usize], args: &mut Vec<u64>, problem: &mut Vec<u8>) uses alloc {
+    let inner = payload(&p,ty);
+    let low = least(&p,inner);
+    let sum = summed(&p,inner);
+    let lows = [0i64,low,low,low,low,0i64];
+    columns(&mut b,b"length first last min max nonzero ",&lows);
+    if sum { column(&mut b,b"sum",low*(MOST_LENGTH as i64)); }
+    let mut values = Values { list: vec_new(), left: MOST_VALUES };
+    for i in 0usize..rows.len() {
+        if !elements(&d,rows[i],&p,inner,&mut values,&mut problem) { return; }
+        let n = values.list.len();
+        let mut row = [0i64;7];
+        row[0] = n as i64;
+        if n > 0 {
+            row[1] = number(&values,0);
+            row[2] = number(&values,n-1);
+            row[3] = row[1];
+            row[4] = row[1];
+        }
+        for j in 0usize..n {
+            let x = number(&values,j);
+            if x < row[3] { row[3] = x; }
+            if x > row[4] { row[4] = x; }
+            if x != 0 { row[5] += 1; }
+            if sum { row[6] += x; }
+        }
+        for j in 0usize..cert_text::entries(&b.names) { feature(&mut out,&b,j,row[j]); }
+        let v = list(&mut h,&p,inner,&values,tag(&p,ty) == TY_VEC);
+        pass(&mut args,v);
+    }
+}
+
+// ---- Graphs --------------------------------------------------------------------------
+
+fn at_row(words: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&words);
+    put(&mut out,b" on graph row ");
+    cert_text::number(&mut out,i as u64);
+    out
+}
+
+fn vertex(d: &Doc, n: usize, count: usize, i: usize, problem: &mut Vec<u8>) -> usize uses alloc {
+    match lmin_json::unsigned(&d,n) { Some(v) => { if v < count as u64 { return v as usize; } }, None => {}, }
+    let why = at_row(b"invalid vertex",i);
+    put(&mut problem,&why);
+    0
+}
+
+// Of a repeated name the last member counts.
+fn named(d: &Doc, all: &[usize], name: &[u8]) -> usize {
+    for i in 0usize..all.len() { if cert_value::key_is(&d,all[i],&name) { return all[i]; } }
+    cert_value::NONE
+}
+
+struct Edges { from: Values, to: Values }
+
+fn graph(b: &Domain, out: &mut Vec<BigInt>, h: &mut Heap, p: &Image, inner: u64, d: &Doc, n: usize, i: usize, nodes: &mut Values,
+         edges: &mut Edges, args: &mut Vec<u64>, problem: &mut Vec<u8>) uses alloc {
+    let all = cert_value::last_members(&d,n);
+    if kind(&d,n) != cert_value::TABLE || all.len() != 3 {
+        let why = at_row(b"expected nodes, edges and root",i);
+        put(&mut problem,&why);
+        return;
+    }
+    if !elements(&d,named(&d,&all,b"nodes"),&p,inner,&mut nodes,&mut problem) { return; }
+    let count = nodes.list.len();
+    let root = vertex(&d,named(&d,&all,b"root"),count,i,&mut problem);
+    if problem.len() > 0 { return; }
+    let pairs = named(&d,&all,b"edges");
+    if pairs == cert_value::NONE || kind(&d,pairs) != cert_value::ARRAY { put(&mut problem,b"expected an array of directed edges"); return; }
+    let size = cert_value::size(&d,pairs);
+    if size > MOST_LENGTH || size*2 > nodes.left { put(&mut problem,b"graph exceeds edge or total input limit"); return; }
+    nodes.left -= 2*size;
+    let mut row = [0i64;8];
+    row[0] = count as i64;
+    row[1] = size as i64;
+    row[2] = number(&nodes,root);
+    int_heap::drain(&mut edges.from.list);
+    int_heap::drain(&mut edges.to.list);
+    let mut c = cert_value::first(&d,pairs);
+    while c != cert_value::NONE {
+        if kind(&d,c) != cert_value::ARRAY || cert_value::size(&d,c) != 2 { put(&mut problem,b"expected [source, destination] for each edge"); return; }
+        let u = vertex(&d,cert_value::nth(&d,c,0),count,i,&mut problem);
+        if problem.len() > 0 { return; }
+        let v = vertex(&d,cert_value::nth(&d,c,1),count,i,&mut problem);
+        if problem.len() > 0 { return; }
+        core_types::append(&mut edges.from.list,(u as u64)+2147483648);
+        core_types::append(&mut edges.to.list,(v as u64)+2147483648);
+        if u == root { row[3] += 1; row[6] += number(&nodes,v); }
+        if v == root { row[4] += 1; row[7] += number(&nodes,u); }
+        if u == root && v == root { row[5] += 1; }
+        c = cert_value::next(&d,c);
+    }
+    for j in 0usize..cert_text::entries(&b.names) { feature(&mut out,&b,j,row[j]); }
+    let points = list(&mut h,&p,inner,&nodes,false);
+    pass(&mut args,points);
+    for side in 0usize..2 {
+        let size = edges.from.list.len();
+        let cells = int_heap::block(&mut h,2*size,size as u64);
+        for j in 0usize..size {
+            let x = if side == 0 { number(&edges.from,j) } else { number(&edges.to,j) };
+            int_heap::set(&mut h,cells,j,int_heap::number(INTTY_U32,x as u64));
+        }
+        pass(&mut args,V { t: int_heap::ARRAY, d: cells });
+    }
+    pass(&mut args,int_heap::number(INTTY_U32,root as u64));
+}
+
+fn graphs(b: &mut Domain, out: &mut Vec<BigInt>, h: &mut Heap, p: &Image, inner: u64, d: &Doc, rows: &[usize], args: &mut Vec<u64>, problem: &mut Vec<u8>) uses alloc {
+    let lows = [0i64,0i64,least(&p,inner),0i64,0i64,0i64];
+    columns(&mut b,b"node_count edge_count root_value out_degree in_degree self_loops ",&lows);
+    if summed(&p,inner) {
+        let low = least(&p,inner)*(MOST_LENGTH as i64);
+        let sums = [low,low];
+        columns(&mut b,b"out_sum in_sum ",&sums);
+    }
+    let mut nodes = Values { list: vec_new(), left: MOST_VALUES };
+    let from = Values { list: vec_new(), left: 0 };
+    let to = Values { list: vec_new(), left: 0 };
+    let mut edges = Edges { from: from, to: to };
+    for i in 0usize..rows.len() {
+        graph(&b,&mut out,&mut h,&p,inner,&d,rows[i],i,&mut nodes,&mut edges,&mut args,&mut problem);
+        if problem.len() > 0 { return; }
+    }
+}
+
+// ---- Recursive records ---------------------------------------------------------------
+
+// A route names the links from the root to a node, two bytes for each. In
+// the order of these bytes a node comes before the nodes below it.
+struct Tree {
+    id: u64, form: usize, width: usize,
+    // The nodes of all rows. A payload has `width` cells. The nodes of the
+    // present row start at `first`, and `ends` has the end of each row.
+    routes: List, payloads: Vec<i64>, first: usize, ends: Vec<usize>
+}
+
+fn cell(list: &mut Vec<i64>, x: i64) uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,x);
+}
+
+fn known(all: &List, route: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&all) { if cert_text::compare_entry(&all,i,&route) == 0 { return true; } }
+    false
+}
+
+fn is_optional(t: &Tree, route: &[u8]) -> bool { route.len() > 0 || t.form == OPTIONAL }
+
+// Every node has one bit for its presence besides its fields, so a record
+// of links alone has a limited depth too.
+fn wide(t: &Tree, nodes: usize) -> bool {
+    let limit = if t.form == OPTIONAL { MOST_COLUMNS } else { MOST_COLUMNS+1 };
+    nodes*(t.width+1) > limit
+}
+
+const TOO_WIDE: [u8; 67] = b"recursive records exceed 16 coordinates across their observed paths";
+
+fn refused(problem: &mut Vec<u8>, words: &[u8], name: &[u8]) -> V uses alloc {
+    put(&mut problem,&words);
+    put(&mut problem,&name);
+    int_heap::plain(int_heap::NONE)
+}
+
+fn mismatch(problem: &mut Vec<u8>, p: &Image, ty: u64, name: &[u8]) -> V uses alloc {
+    let mut wanted: Vec<u8> = vec_new();
+    core_types::display(&p,ty,&mut wanted);
+    let why = fill(b"expected {} for field ",&wanted,b"",b"");
+    refused(&mut problem,&why,&name)
+}
+
+fn node(t: &mut Tree, h: &mut Heap, p: &Image, d: &Doc, n: usize, route: &[u8], problem: &mut Vec<u8>, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let optional = is_optional(&t,&route);
+    if optional && kind(&d,n) == cert_value::NULL { return int_heap::plain(int_heap::NONE); }
+    if wide(&t,cert_text::entries(&t.routes)-t.first+1) { return refused(&mut problem,&TOO_WIDE,b""); }
+    if kind(&d,n) != cert_value::TABLE { return refused(&mut problem,b"expected a node object",b""); }
+    let given = cert_value::last_members(&d,n);
+    let all = fields(&p,t.id);
+    if given.len() != len(&p,all) { return refused(&mut problem,b"wrong number of node fields",b""); }
+    cert_text::push(&mut t.routes,&route);
+    let base = t.payloads.len();
+    for i in 0usize..t.width { cell(&mut t.payloads,0i64); }
+    let block = int_heap::block(&mut h,2*len(&p,all),len(&p,all) as u64);
+    for i in 0usize..len(&p,all) { int_heap::set(&mut h,block,i,V { t: 0, d: 0 }); }
+    let mut at = base;
+    for i in 0usize..len(&p,all) {
+        let ty = int_types::field_type(&p,all,i);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,item(&p,all,i),FIELDDEF_NAME),&mut name);
+        let input = named(&d,&given,&name);
+        if input == cert_value::NONE { return refused(&mut problem,b"missing field ",&name); }
+        if link(&p,ty,t.id) {
+            let mut below = cert_text::copy(&route);
+            cert_text::byte(&mut below,(i/256) as u8);
+            cert_text::byte(&mut below,(i%256) as u8);
+            let v = node(&mut t,&mut h,&p,&d,input,&below,&mut problem,fuel-1);
+            if problem.len() > 0 { return v; }
+            int_heap::set(&mut h,block,i,v);
+            continue;
+        }
+        let mut x = 0i64;
+        if tag(&p,ty) == TY_BOOL {
+            if kind(&d,input) != cert_value::BOOL { return mismatch(&mut problem,&p,ty,&name); }
+            if cert_value::is_true(&d,input) { x = 1; }
+        } else {
+            let mut good = false;
+            match lmin_json::signed(&d,input) { Some(v) => { x = v; good = v >= least(&p,ty) && v <= most(&p,ty); }, None => {}, }
+            if !good { return mismatch(&mut problem,&p,ty,&name); }
+        }
+        t.payloads[at] = x;
+        at += 1;
+        let v = value(&mut h,&p,ty,x);
+        int_heap::set(&mut h,block,i,v);
+    }
+    let made = V { t: int_heap::STRUCT | (t.id << 32), d: block };
+    if !optional && t.form == DIRECT { return made; }
+    let owned = int_heap::wrap_one(&mut h,int_heap::BOXED,made);
+    if optional { return int_heap::wrap_one(&mut h,int_heap::SOME,owned); }
+    owned
+}
+
+fn note(b: &mut Domain, t: &Tree, p: &Image, route: &[u8]) uses alloc {
+    let all = fields(&p,t.id);
+    let mut path = cert_text::copy(b"root");
+    let mut i = 0usize;
+    while i+1 < route.len() {
+        put(&mut path,b".");
+        core_types::put_text(&p,get(&p,item(&p,all,(route[i] as usize)*256+(route[i+1] as usize)),FIELDDEF_NAME),&mut path);
+        i += 2;
+    }
+    if is_optional(&t,&route) {
+        let present = fill(b"{}?",&path,b"",b"");
+        column(&mut b,&present,0);
+    }
+    for j in 0usize..len(&p,all) {
+        let ty = int_types::field_type(&p,all,j);
+        if link(&p,ty,t.id) { continue; }
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,item(&p,all,j),FIELDDEF_NAME),&mut name);
+        let full = fill(b"{}.{}",&path,&name,b"");
+        column(&mut b,&full,least(&p,ty));
+    }
+}
+
+// The features of a row over the paths of all rows. A node that the row does
+// not have counts as zeros.
+fn spread(b: &Domain, out: &mut Vec<BigInt>, t: &Tree, paths: &List, first: usize, end: usize) uses alloc {
+    let mut j = 0usize;
+    for i in 0usize..cert_text::entries(&paths) {
+        let route = cert_text::entry(&paths,i);
+        let mut at = end;
+        for k in first..end { if cert_text::compare_entry(&t.routes,k,&route) == 0 { at = k; } }
+        if is_optional(&t,&route) { feature(&mut out,&b,j,if at < end { 1i64 } else { 0i64 }); j += 1; }
+        for k in 0usize..t.width { feature(&mut out,&b,j,if at < end { t.payloads[at*t.width+k] } else { 0i64 }); j += 1; }
+    }
+}
+
+fn records(b: &mut Domain, out: &mut Vec<BigInt>, h: &mut Heap, p: &Image, ty: u64, form: usize, d: &Doc, rows: &[usize], args: &mut Vec<u64>, problem: &mut Vec<u8>) uses alloc {
+    let (id,_form) = record(&p,ty);
+    let all = fields(&p,id);
+    let mut links = 0usize;
+    for i in 0usize..len(&p,all) {
+        let inner = int_types::field_type(&p,all,i);
+        if link(&p,inner,id) { links += 1; continue; }
+        if narrow(&p,inner) { continue; }
+        put(&mut problem,b"recursive field ");
+        core_types::put_text(&p,get(&p,item(&p,all,i),FIELDDEF_NAME),&mut problem);
+        put(&mut problem,b" must be bool or an 8/16/32-bit integer");
+        return;
+    }
+    let routes = cert_text::list();
+    let mut t = Tree { id: id, form: form, width: len(&p,all)-links, routes: routes, payloads: vec_new(), first: 0, ends: vec_new() };
+    let mut paths = cert_text::list();
+    for i in 0usize..rows.len() {
+        t.first = cert_text::entries(&t.routes);
+        let mut why: Vec<u8> = vec_new();
+        let v = node(&mut t,&mut h,&p,&d,rows[i],b"",&mut why,MOST_COLUMNS+3);
+        if why.len() > 0 {
+            put(&mut problem,b"recursive input row ");
+            cert_text::number(&mut problem,i as u64);
+            put(&mut problem,b": ");
+            put(&mut problem,&why);
+            return;
+        }
+        let end = cert_text::entries(&t.routes);
+        for k in t.first..end {
+            let route = cert_text::entry(&t.routes,k);
+            if !known(&paths,&route) { cert_text::push(&mut paths,&route); }
+        }
+        cert_text::cell(&mut t.ends,end);
+        if wide(&t,cert_text::entries(&paths)) { put(&mut problem,&TOO_WIDE); return; }
+        pass(&mut args,v);
+    }
+    let ordered = cert_text::sorted(&paths);
+    for i in 0usize..cert_text::entries(&ordered) { let route = cert_text::entry(&ordered,i); note(&mut b,&t,&p,&route); }
+    if cert_text::entries(&b.names) == 0 { put(&mut problem,b"recursive samples expose no fields"); return; }
+    let mut first = 0usize;
+    for i in 0usize..rows.len() { let end = t.ends[i]; spread(&b,&mut out,&t,&ordered,first,end); first = end; }
+}
+
+pub fn load(b: &mut Domain, out: &mut Vec<BigInt>, h: &mut Heap, p: &Image, fid: usize, form: usize, path: &[u8], args: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let root = lmin_json::rows(&path,&mut d,&mut problem);
+    if root == cert_value::NONE { return false; }
+    let rows = children(&d,root);
+    let ty = lmin_shape::parameter(&p,fid,0);
+    if form == SEQUENCE { put(&mut b.shape,b"sequence"); sequences(&mut b,&mut out,&mut h,&p,ty,&d,&rows,&mut args,&mut problem); }
+    else if form == GRAPH { put(&mut b.shape,b"graph"); graphs(&mut b,&mut out,&mut h,&p,payload(&p,ty),&d,&rows,&mut args,&mut problem); }
+    else { put(&mut b.shape,b"recursive"); records(&mut b,&mut out,&mut h,&p,ty,form,&d,&rows,&mut args,&mut problem); }
+    if problem.len() > 0 { return false; }
+    b.form = lmin_rows::ENCODED;
+    b.width = cert_text::entries(&b.names);
+    if b.width == 0 || b.width > MOST_COLUMNS { put(&mut problem,b"invalid dynamic feature dimensions"); return false; }
+    b.count = rows.len();
+    let digest = lmin_rows::digest(&d,root);
+    put(&mut b.digest,&digest);
+    true
+}

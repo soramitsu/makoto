@@ -1,0 +1,70 @@
+use learn_minimize_big_path::Path;
+use learn_minimize_big_run::{Run, astray, idle};
+use learn_minimize_big_shared::Halt;
+use learn_minimize_big_types::{Constant, Objective};
+
+/// Axes handled by one joint model. Its cross terms cost one call per pair.
+pub const BLOCK: usize = 8;
+
+/// Coordinates that models treat together.
+pub struct Block {
+    pub axes: Vec<usize>,
+    /// One line per axis through the best input, once joint moves have shown that the axes
+    /// contribute separate terms. Some knots are predictions.
+    pub lines: Option<Vec<Path>>,
+    /// A convex model confirmed this observation as its minimum.
+    pub settled: Option<usize>,
+    /// Whether opposed moves from this observation showed an interaction.
+    pub opposed: Option<(usize, bool)>,
+}
+
+/// A block without coordinates or history, for examples.
+pub spec fn bare() -> Block {
+    Block { axes: [], lines: None, settled: None, opposed: None }
+}
+
+/// Descend within a block from the best input.
+pub fn settle<O: Objective>(r: &mut Run, o: &mut O, b: &mut Block) -> Result<(), Halt>
+    uses io, alloc
+    ensures old(b).axes.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example settle(
+    idle() => idle(),
+    Constant { value: 5 } => Constant { value: 5 },
+    bare() => bare(),
+) == Ok(());
+example settle(
+    idle() => astray(),
+    Constant { value: 5 } => Constant { value: 5 },
+    bare() => bare(),
+) != Ok(());
+
+/// A corner test sees only one side of a kink such as |x + y|, where the axes look separate.
+/// Before giving up on a point, repeat the test with some of the moves reversed. Every pair of
+/// axes meets in both relative directions after one test per bit of an axis number. True if the
+/// axes interact.
+pub fn oppose<O: Objective>(r: &mut Run, o: &mut O, b: &mut Block) -> Result<bool, Halt>
+    uses io, alloc
+    ensures old(b).axes.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example oppose(
+    idle() => idle(),
+    Constant { value: 5 } => Constant { value: 5 },
+    bare() => bare(),
+) == Ok(false);
+example oppose(
+    idle() => astray(),
+    Constant { value: 5 } => Constant { value: 5 },
+    bare() => bare(),
+) != Ok(false);
+
+/// At a sharp ridge every single coordinate makes things worse. Displace one of them anyway and
+/// let the others make up for it. If that lowers the cost, continue in the same direction. The
+/// displacement grows each time this fails at the same point, because rounding can hide a slight
+/// slope from short moves.
+pub fn ridge<O: Objective>(r: &mut Run, o: &mut O, axes: &[usize]) -> Result<(), Halt>
+    uses io, alloc
+    ensures axes.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example ridge(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) == Ok(());
+example ridge(idle() => astray(), Constant { value: 5 } => Constant { value: 5 }, []) != Ok(());

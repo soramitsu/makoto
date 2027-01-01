@@ -1,0 +1,323 @@
+use ml_error::Error;
+use ml_plot_model::Kind;
+use ml_polar::{Course, Trace};
+use ml_vec::{copied, push};
+
+fn course(trace: Trace, mark: usize) -> Course {
+    Course {
+        trace: trace,
+        mark: mark,
+        angle: vec_new(),
+        radius: vec_new(),
+        inner: vec_new(),
+        wide: 0.0,
+        bent: false,
+        again: false,
+    }
+}
+
+fn is_bars(t: Trace) -> bool {
+    match t {
+        Trace::Bars => true,
+        _ => false,
+    }
+}
+
+fn is_points(t: Trace) -> bool {
+    match t {
+        Trace::Points => true,
+        _ => false,
+    }
+}
+
+fn held(c: &mut Course, angle: &[f64], radius: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    c.angle = copied(&angle)?;
+    c.radius = copied(&radius)?;
+    Ok(())
+}
+
+fn last(all: &[Course]) -> Option<usize>
+    ensures match result {
+        Some(n) => n < all.len(),
+        None => true,
+    }
+{
+    if all.len() == 0 { None } else { Some(all.len() - 1) }
+}
+
+/// The sums of two columns.
+fn added(a: &[f64], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..a.len() {
+        push(&mut out, a[i] + if i < b.len() { b[i] } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+impl Polar {
+    /// Add a mark of a kind to the flat figure, which finds its series, and return its number.
+    fn carrier(&mut self, kind: Kind) -> Option<usize>
+        uses alloc
+    {
+        let n = self.flat.marks.len();
+        let none: [f64; 0] = [];
+        self.flat.scatter(&none, &none);
+        if self.flat.marks.len() <= n {
+            return None;
+        }
+        self.flat.marks[n].kind = kind;
+        Some(n)
+    }
+
+    fn put(&mut self, c: Course, done: Result<(), Error>)
+        uses alloc
+    {
+        if let Err(e) = done {
+            self.failed(e);
+            return;
+        }
+        let kept = push(&mut self.courses, c);
+        if let Err(e) = kept {
+            self.failed(e);
+        }
+    }
+
+    fn trace(&mut self, trace: Trace, kind: Kind, angle: &[f64], radius: &[f64], wide: f64)
+        uses alloc
+    {
+        if angle.len() != radius.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let mark = self.carrier(kind);
+        if let Some(n) = mark {
+            let mut c = course(trace, n);
+            c.wide = wide;
+            let done = held(&mut c, &angle, &radius);
+            self.put(c, done);
+        }
+    }
+
+    pub fn line(&mut self, angle: &[f64], radius: &[f64]) {
+        self.trace(Trace::Line, Kind::Line, &angle, &radius, 0.0);
+    }
+
+    pub fn scatter(&mut self, angle: &[f64], radius: &[f64]) {
+        self.trace(Trace::Points, Kind::Scatter, &angle, &radius, 0.0);
+    }
+
+    pub fn bars(&mut self, angle: &[f64], radius: &[f64], wide: f64) {
+        if !(wide > 0.0) || !(wide <= self.circle) {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.trace(Trace::Bars, Kind::Bars, &angle, &radius, wide);
+    }
+
+    pub fn stack(&mut self, more: &[f64]) {
+        let place = last(&self.courses);
+        match place {
+            Some(n) => self.stacked(n, &more),
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    fn stacked(&mut self, n: usize, more: &[f64])
+        uses alloc
+    {
+        if n >= self.courses.len() {
+            return;
+        }
+        if !is_bars(self.courses[n].trace) {
+            self.failed(Error::Domain);
+            return;
+        }
+        if self.courses[n].radius.len() != more.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let wide = self.courses[n].wide;
+        let angle = copied(&self.courses[n].angle);
+        let below = copied(&self.courses[n].radius);
+        let above = added(&self.courses[n].radius, &more);
+        let mark = self.carrier(Kind::Bars);
+        if let Some(k) = mark {
+            let mut c = course(Trace::Bars, k);
+            c.wide = wide;
+            if let Ok(v) = angle {
+                c.angle = v;
+            }
+            if let Ok(v) = below {
+                c.inner = v;
+            }
+            if let Ok(v) = above {
+                c.radius = v;
+            }
+            let whole = c.angle.len() == more.len()
+                && c.inner.len() == more.len()
+                && c.radius.len() == more.len();
+            self.put(c, if whole { Ok(()) } else { Err(Error::Memory) });
+        }
+    }
+
+    pub fn area(&mut self, angle: &[f64], radius: &[f64]) {
+        self.trace(Trace::Area, Kind::Polygon, &angle, &radius, 0.0);
+    }
+
+    /// Take the points of the last course for those of the one before.
+    fn repeated(&mut self) {
+        let n = self.courses.len();
+        if n > 0 {
+            self.courses[n - 1].again = true;
+        }
+    }
+
+    pub fn radar(&mut self, values: &[f64]) {
+        if values.len() != self.names.len() || !self.web {
+            self.failed(Error::Shape);
+            return;
+        }
+        let mut angle: Vec<f64> = vec_new();
+        for i in 0..values.len() {
+            let done = push(&mut angle, i as% f64);
+            if let Err(e) = done {
+                self.failed(e);
+            }
+        }
+        self.area(&angle, &values);
+        self.flat.fade(0.18);
+        let first = self.flat.marks.len();
+        self.scatter(&angle, &values);
+        let second = self.flat.marks.len();
+        self.repeated();
+        // The marks at the corners go with the area.
+        if second == first +% 1 {
+            self.joined(first -% 1, second -% 1);
+        }
+    }
+
+    /// Put a mark into the series of another one.
+    fn joined(&mut self, with: usize, mark: usize) {
+        if with >= self.flat.marks.len() || mark >= self.flat.marks.len() {
+            return;
+        }
+        let own = self.flat.marks[with].series;
+        if mark < self.flat.marks.len() {
+            self.flat.marks[mark].series = own;
+        }
+    }
+
+    pub fn bent(&mut self) {
+        let place = last(&self.courses);
+        match place {
+            Some(n) => {
+                if n < self.courses.len() {
+                    self.courses[n].bent = true;
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    pub fn values(&mut self, values: &[f64]) {
+        let place = last(&self.courses);
+        let copy = copied(&values);
+        let Some(n) = place else {
+            self.failed(Error::Domain);
+            return;
+        };
+        if n >= self.courses.len() {
+            return;
+        }
+        let k = self.courses[n].mark;
+        let points = is_points(self.courses[n].trace);
+        if self.courses[n].radius.len() != values.len() || k >= self.flat.marks.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        if !points && !is_bars(self.courses[n].trace) {
+            self.failed(Error::Domain);
+            return;
+        }
+        match copy {
+            Ok(v) => {
+                self.flat.marks[k].z = v;
+                if !points {
+                    self.flat.marks[k].kind = Kind::Heat;
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn sizes(&mut self, sizes: &[f64]) {
+        let place = last(&self.courses);
+        let copy = copied(&sizes);
+        let Some(n) = place else {
+            self.failed(Error::Domain);
+            return;
+        };
+        if n >= self.courses.len() {
+            return;
+        }
+        let k = self.courses[n].mark;
+        if self.courses[n].radius.len() != sizes.len() || k >= self.flat.marks.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        if !is_points(self.courses[n].trace) {
+            self.failed(Error::Domain);
+            return;
+        }
+        match copy {
+            Ok(v) => {
+                self.flat.marks[k].u = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn color(&mut self, color: Rgba) {
+        self.flat.color(color);
+    }
+
+    pub fn fade(&mut self, weight: f64) {
+        self.flat.fade(weight);
+    }
+
+    pub fn width(&mut self, points: f64) {
+        self.flat.width(points);
+    }
+
+    pub fn dash(&mut self, pattern: Pattern) {
+        self.flat.dash(pattern);
+    }
+
+    pub fn marker(&mut self, marker: Marker) {
+        self.flat.marker(marker);
+    }
+
+    pub fn size(&mut self, points: f64) {
+        self.flat.size(points);
+    }
+
+    pub fn hollow(&mut self) {
+        self.flat.hollow();
+    }
+
+    pub fn map(&mut self, map: Map) {
+        self.flat.map(map);
+    }
+
+    pub fn map_range(&mut self, low: f64, high: f64) {
+        self.flat.map_range(low, high);
+    }
+
+    pub fn map_reversed(&mut self) {
+        self.flat.map_reversed();
+    }
+}

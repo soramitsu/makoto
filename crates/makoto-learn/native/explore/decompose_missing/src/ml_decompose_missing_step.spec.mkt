@@ -1,0 +1,71 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_sum::Pair;
+
+/// The model and the first half of an iteration of the EM algorithm behind `ml_decompose_missing`.
+/// The model is `x = W z + mean + e` with `z` normal with the covariance `I` and `e` normal with the
+/// covariance `noise I`. A gap in the data is a NaN. Only `z` is treated as unobserved, so a gap
+/// has no part in any sum.
+
+pub struct Model {
+    /// `W`, a row for each column of the data and a column for each component.
+    pub weights: Matrix,
+    pub mean: Vec<f64>,
+    pub noise: f64,
+}
+
+pub spec fn model_of(m: Model, cols: int, q: int) -> bool {
+    shaped(m.weights, cols, q) && m.mean.len() == cols
+}
+
+/// Sums over the rows with at least one number. `y` is `z` with a 1 after it, and `E` is the
+/// expectation given the numbers of the row under the model.
+pub struct Pass {
+    /// The sum of `E[y y^T]` over the rows without gaps.
+    pub full: Vec<f64>,
+    /// The same over all rows.
+    pub all: Vec<f64>,
+    /// Row `j`: the same over the rows with gaps that have column `j`.
+    pub own: Matrix,
+    /// Row `j`: the sum of `E[y e_j]` with the residual `e_j = x_j - (W z + mean)_j`.
+    pub cross: Matrix,
+    /// The sum of `E[e_j^2]`.
+    pub rest: Vec<f64>,
+    /// The expectation of `z` for every row, and 0 for a row of gaps.
+    pub latent: Matrix,
+    /// The log likelihood of the numbers that are there.
+    pub likelihood: Pair,
+    /// The rows with at least one number, those of them without gaps, and all numbers.
+    pub used: usize,
+    pub complete: usize,
+    pub seen: usize,
+}
+
+/// The expectations under `model`. `Error::Shape` when the sizes do not fit.
+pub fn expect(x: &Matrix, model: &Model) -> Result<Pass, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => shaped(p.latent, x.rows as int, model.weights.cols as int),
+        Err(_) => true,
+    };
+
+/// The parts of `p` have the sizes for `rows` rows, `cols` columns and `q` components.
+pub spec fn pass_for(p: Pass, rows: int, cols: int, q: int) -> bool {
+    p.full.len() == (q + 1) * (q + 1)
+        && p.all.len() == (q + 1) * (q + 1)
+        && shaped(p.own, cols, (q + 1) * (q + 1))
+        && shaped(p.cross, cols, q + 1)
+        && p.rest.len() == cols
+        && shaped(p.latent, rows, q)
+}
+
+/// Whether `m` is a table of this size.
+pub fn fits(m: &Matrix, rows: usize, cols: usize) -> bool
+    ensures result ==> shaped(m, rows as int, cols as int);
+
+pub fn pass_fits(s: &Pass, rows: usize, cols: usize, q: usize) -> bool
+    requires q < 1000000000
+    ensures result ==> pass_for(s, rows as int, cols as int, q as int);
+
+pub fn model_fits(m: &Model, cols: usize, q: usize) -> bool
+    ensures result ==> model_of(m, cols as int, q as int);

@@ -1,0 +1,446 @@
+use ml_exp::exp;
+use ml_log::ln;
+use ml_real::{NAN, is_infinite};
+use ml_series::Measure;
+use ml_series_local::fit_places;
+use ml_series_windows::{Side, Window, rolling};
+use ml_stats_quantile::median_in_place;
+use ml_vec::{copied, filled, push};
+
+fn odd_from(x: usize) -> usize {
+    if x % 2 == 0 { x +% 1 } else { x }
+}
+
+pub fn advised(period: usize, season: Season, robust: bool) -> Options {
+    // The smallest whole number from 3 period span / (2 span - 3) on.
+    let span = match season {
+        Season::Fixed => (3 *% period +% 1) / 2,
+        Season::Span(s) => if s < 2 {
+            3 *% period
+        } else {
+            let part = 2 *% s -% 3;
+            if part == 0 { 0 } else { (3 *% period *% s +% part -% 1) / part }
+        },
+    };
+    Options {
+        season: season,
+        trend: Local { span: odd_from(span), line: true },
+        filter: Local { span: odd_from(period), line: true },
+        inner: if robust { 1 } else { 2 },
+        robust: if robust { 15 } else { 0 },
+        reach: 6.0,
+        product: false,
+    }
+}
+
+/// The values at one place of the period: their periods, themselves and their weights.
+struct Own {
+    at: Vec<i64>,
+    ys: Vec<f64>,
+    ws: Vec<f64>,
+}
+
+/// The present values of `xs - less` at the steps `place, place + period, ..`.
+fn gather(xs: &[f64], less: &[f64], weights: &[f64], place: usize, period: usize) -> Result<
+    Own,
+    Error,
+>
+    uses alloc
+{
+    let mut o = Own { at: vec_new(), ys: vec_new(), ws: vec_new() };
+    let mut i = place;
+    for c in 0..xs.len() {
+        if i >= xs.len() || i >= less.len() {
+            break;
+        }
+        if xs[i] == xs[i] {
+            push(&mut o.at, c as% i64)?;
+            push(&mut o.ys, xs[i] - less[i])?;
+            push(&mut o.ws, if i < weights.len() { weights[i] } else { 1.0 })?;
+        }
+        i = i +% period;
+        if i < period {
+            break;
+        }
+    }
+    Ok(o)
+}
+
+/// The weighted mean, or the plain one when all weights are 0.
+fn middle(ys: &[f64], ws: &[f64]) -> f64 {
+    let mut w = 0.0;
+    let mut s = 0.0;
+    let mut all = 0.0;
+    for i in 0..ys.len() {
+        if i < ws.len() {
+            w = w + ws[i];
+            s = s + ws[i] * ys[i];
+        }
+        all = all + ys[i];
+    }
+    if w > 0.0 { s / w } else { all / ys.len() as% f64 }
+}
+
+/// `out[place + i period] = own[i]`.
+fn scatter(out: &mut [f64], own: &[f64], place: usize, period: usize)
+    ensures out.len() == old(out).len()
+{
+    let mut i = place;
+    for c in 0..own.len()
+        invariant out.len() == old(out).len()
+    {
+        if i >= out.len() {
+            break;
+        }
+        out[i] = own[c];
+        i = i +% period;
+        if i < period {
+            break;
+        }
+    }
+}
+
+fn set_all(out: &mut [f64], x: f64)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        out[i] = x;
+    }
+}
+
+/// Smooth the series of each place, with one more period at both ends.
+fn smooth_places(
+    xs: &[f64],
+    trend: &[f64],
+    weights: &[f64],
+    period: usize,
+    season: Season,
+    out: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires period > 0
+    ensures out.len() == old(out).len()
+{
+    let n = xs.len();
+    for place in 0..period
+        invariant period > 0
+        invariant out.len() == old(out).len()
+    {
+        let o = gather(&xs, &trend, &weights, place, period)?;
+        if o.at.len() == 0 {
+            return Err(Error::Domain);
+        }
+        let mut own = filled((n +% period -% 1 -% place) / period +% 2, 0.0)?;
+        match season {
+            Season::Fixed => {
+                let m = middle(&o.ys, &o.ws);
+                set_all(&mut own, m);
+            },
+            Season::Span(s) => {
+                fit_places(&o.at, &o.ys, &o.ws, Local { span: s, line: true }, -1, &mut own)?;
+            },
+        }
+        scatter(&mut out, &own, place, period);
+    }
+    Ok(())
+}
+
+fn whole_places(n: usize) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..n {
+        push(&mut out, i as% i64)?;
+    }
+    Ok(out)
+}
+
+fn first_values(xs: &[f64], n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, if i < xs.len() { xs[i] } else { NAN })?;
+    }
+    Ok(out)
+}
+
+/// The slow part of the smoothed places, for the `n` steps of the series.
+fn slow(c: &[f64], n: usize, period: usize, filter: Local) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let wide = Window { width: period, side: Side::Ahead, least: period };
+    let once = rolling(&c, wide, Measure::Mean)?;
+    let twice = rolling(&once, wide, Measure::Mean)?;
+    let third = rolling(&twice, Window { width: 3, side: Side::Ahead, least: 3 }, Measure::Mean)?;
+    let ys = first_values(&third, n)?;
+    let at = whole_places(n)?;
+    let mut out = filled(n, 0.0)?;
+    let none: [f64; 0] = [];
+    fit_places(&at, &ys, &none, filter, 0, &mut out)?;
+    Ok(out)
+}
+
+/// `season[i] = c[i + period] - low[i]`.
+fn take_season(season: &mut [f64], c: &[f64], low: &[f64], period: usize)
+    ensures season.len() == old(season).len()
+{
+    for i in 0..season.len() {
+        let j = i +% period;
+        if j < c.len() && i < low.len() {
+            season[i] = c[j] - low[i];
+        }
+    }
+}
+
+/// One pass: a new season and a new trend.
+fn pass(
+    xs: &[f64],
+    weights: &[f64],
+    period: usize,
+    o: Options,
+    trend: &mut [f64],
+    season: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires period > 0
+    ensures trend.len() == old(trend).len()
+    ensures season.len() == old(season).len()
+{
+    let n = xs.len();
+    let mut c = filled(n +% 2 *% period, 0.0)?;
+    smooth_places(&xs, &trend, &weights, period, o.season, &mut c)?;
+    let low = slow(&c, n, period, o.filter)?;
+    take_season(&mut season, &c, &low, period);
+    let own = gather(&xs, &season, &weights, 0, 1)?;
+    fit_places(&own.at, &own.ys, &own.ws, o.trend, 0, &mut trend)
+}
+
+/// `out = xs - trend - season`.
+fn leave(out: &mut [f64], xs: &[f64], trend: &[f64], season: &[f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < xs.len() && i < trend.len() && i < season.len() {
+            out[i] = xs[i] - trend[i] - season[i];
+        }
+    }
+}
+
+fn magnitudes(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            push(&mut out, f64_abs(xs[i]))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The largest magnitude among present values.
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..xs.len() {
+        let x = f64_abs(xs[i]);
+        if x > m {
+            m = x;
+        }
+    }
+    m
+}
+
+/// A rest of `nothing` or less is rounding and counts as 0.
+fn weigh(weights: &mut [f64], rest: &[f64], limit: f64, nothing: f64)
+    ensures weights.len() == old(weights).len()
+{
+    for i in 0..weights.len() {
+        if i < rest.len() {
+            let r = f64_abs(rest[i]);
+            // A gap compares false.
+            weights[i] = if r <= nothing {
+                1.0
+            } else {
+                let u = r / limit;
+                if u < 1.0 { (1.0 - u * u) * (1.0 - u * u) } else { 0.0 }
+            };
+        }
+    }
+}
+
+fn exponentials(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = exp(xs[i]);
+    }
+}
+
+/// The logarithms, or an error for what has none.
+fn logarithms(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] <= 0.0 {
+            return Err(Error::Domain);
+        }
+        push(&mut out, ln(xs[i]))?;
+    }
+    Ok(out)
+}
+
+fn some_infinite(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if is_infinite(xs[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn start_weights(weights: &mut [f64], xs: &[f64])
+    ensures weights.len() == old(weights).len()
+{
+    for i in 0..weights.len() {
+        if i < xs.len() && xs[i] != xs[i] {
+            weights[i] = 0.0;
+        }
+    }
+}
+
+fn suits(period: usize, o: Options) -> bool {
+    let season = match o.season {
+        Season::Fixed => true,
+        Season::Span(s) => s >= 3,
+    };
+    season && o.reach > 0.0 && period >= 2 && o.inner > 0 && o.trend.span > 0 && o.filter.span > 0
+}
+
+/// The parts of `ys`, not as factors.
+fn decompose(ys: &[f64], period: usize, o: Options) -> Result<Parted, Error>
+    uses alloc
+    requires period > 0
+{
+    let n = ys.len();
+    let mut trend = filled(n, 0.0)?;
+    let mut season = filled(n, 0.0)?;
+    let mut rest = filled(n, 0.0)?;
+    let mut weights = filled(n, 1.0)?;
+    start_weights(&mut weights, &ys);
+    let nothing = largest(&ys) * 9.094947017729282e-13;
+    for round in 0..o.robust +% 1
+        invariant period > 0
+    {
+        if round > 0 {
+            leave(&mut rest, &ys, &trend, &season);
+            let mut sizes = magnitudes(&rest)?;
+            let m = median_in_place(&mut sizes)?;
+            weigh(&mut weights, &rest, o.reach * m, nothing);
+        }
+        for _k in 0..o.inner
+            invariant period > 0
+        {
+            pass(&ys, &weights, period, o, &mut trend, &mut season)?;
+        }
+    }
+    leave(&mut rest, &ys, &trend, &season);
+    let mut seasons: Vec<Vec<f64>> = vec_new();
+    push(&mut seasons, season)?;
+    let mut periods: Vec<usize> = vec_new();
+    push(&mut periods, period)?;
+    Ok(
+        Parted {
+            trend: trend,
+            seasons: seasons,
+            rest: rest,
+            weights: weights,
+            periods: periods,
+            product: false,
+        },
+    )
+}
+
+pub fn stl(xs: &[f64], period: usize, o: Options) -> Result<Parted, Error> {
+    if !suits(period, o) || xs.len() / 2 < period || some_infinite(&xs) || period == 0 {
+        return Err(Error::Domain);
+    }
+    if !o.product {
+        return decompose(&xs, period, o);
+    }
+    let ys = logarithms(&xs)?;
+    let mut p = decompose(&ys, period, o)?;
+    exponentials(&mut p.trend);
+    exponentials(&mut p.rest);
+    if p.seasons.len() > 0 {
+        exponentials(&mut p.seasons[0]);
+    }
+    p.product = true;
+    Ok(p)
+}
+
+/// `out[i] += sign xs[i]`.
+fn add(out: &mut [f64], xs: &[f64], sign: f64)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < xs.len() {
+            out[i] = out[i] + sign * xs[i];
+        }
+    }
+}
+
+fn increase(periods: &[usize]) -> bool {
+    for i in 0..periods.len() {
+        if i > 0 && periods[i] <= periods[i - 1] {
+            return false;
+        }
+    }
+    periods.len() > 0
+}
+
+pub fn several(
+    xs: &[f64],
+    periods: &[usize],
+    season: Season,
+    robust: bool,
+    rounds: usize,
+) -> Result<Parted, Error> {
+    if !increase(&periods) || rounds == 0 {
+        return Err(Error::Domain);
+    }
+    let mut left = copied(&xs)?;
+    let mut seasons: Vec<Vec<f64>> = vec_new();
+    let mut out = Parted {
+        trend: vec_new(),
+        seasons: vec_new(),
+        rest: vec_new(),
+        weights: vec_new(),
+        periods: copied(&periods)?,
+        product: false,
+    };
+    for _k in 0..rounds {
+        for i in 0..periods.len() {
+            if i < seasons.len() {
+                add(&mut left, &seasons[i], 1.0);
+            }
+            let mut p = stl(&left, periods[i], advised(periods[i], season, robust))?;
+            if p.seasons.len() == 0 {
+                return Err(Error::Shape);
+            }
+            let own = mem_replace(&mut p.seasons[0], vec_new());
+            add(&mut left, &own, -1.0);
+            if i < seasons.len() {
+                seasons[i] = own;
+            } else {
+                push(&mut seasons, own)?;
+            }
+            out.trend = mem_replace(&mut p.trend, vec_new());
+            out.rest = mem_replace(&mut p.rest, vec_new());
+            out.weights = mem_replace(&mut p.weights, vec_new());
+        }
+    }
+    out.seasons = seasons;
+    Ok(out)
+}

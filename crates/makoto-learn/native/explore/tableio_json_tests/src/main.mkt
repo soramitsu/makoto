@@ -1,0 +1,288 @@
+// Checks of `ml_tableio_json`.
+//
+//     tableio_json_tests DIRECTORY                 read DIRECTORY/requests.txt and write answers.txt
+//     tableio_json_tests DIRECTORY time SHAPE N    write a table of N rows and 10 columns to
+//                                                  DIRECTORY/time.json and read it back
+//     tableio_json_tests                           answer the requests below, which the interpreter
+//                                                  can do too
+
+mod ml_buffer;
+mod ml_category;
+mod ml_check;
+mod ml_column_build;
+mod ml_delimited_cells;
+mod ml_error;
+mod ml_files;
+mod ml_json;
+mod ml_json_scan;
+mod ml_json_table;
+mod ml_json_text;
+mod ml_json_write;
+mod ml_table;
+mod ml_text;
+mod ml_texts;
+mod ml_vec;
+mod serve;
+
+use ml_buffer::Buffer;
+use ml_category::Category;
+use ml_check::Report;
+use ml_error::Error;
+use ml_files::{argument, read_file, write_file};
+use ml_json_table::Shape;
+use ml_table::{Column, Table, Values, sealed};
+use ml_texts::none;
+use ml_vec::push;
+use serve::answers;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    match argument(1) {
+        Ok(directory) => {
+            match argument(4) {
+                Ok(rows) => {
+                    let shape = argument(3)?;
+                    return timed(&mut r, &directory, &shape, &rows);
+                }
+                Err(_) => {}
+            }
+            let path = joined(&directory, "requests.txt")?;
+            match read_file(&path) {
+                Ok(requests) => {
+                    let out = answers(&requests)?;
+                    let to = joined(&directory, "answers.txt")?;
+                    let _n = write_file(&to, &out)?;
+                    Ok(())
+                }
+                Err(_) => small(&mut r),
+            }
+        }
+        Err(_) => small(&mut r),
+    }
+}
+
+fn joined(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&name);
+    b.finish()
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    // [1,-2.5e3,"\u00e9\n",{"a":null}] and the same without its last bracket
+    b.text("doc 512 0 5b312c2d322e3565332c225c75303065395c6e222c7b2261223a6e756c6c7d5d\n");
+    b.text("doc 512 0 5b312c2d322e3565332c225c75303065395c6e222c7b2261223a6e756c6c7d\n");
+    b.text("lay 2 1 5b312c2d322e3565332c225c75303065395c6e222c7b2261223a6e756c6c7d5d\n");
+    b.text("find 2f332f61 5b312c2d322e3565332c225c75303065395c6e222c7b2261223a6e756c6c7d5d\n");
+    // [{"a":1,"b":{"c":"x"}},{"b":{"c":null},"a":2.5}]
+    b.text("table 0 0 0 1 1000 512 0 - - ");
+    b.text("5b7b2261223a312c2262223a7b2263223a2278227d7d2c");
+    b.text("7b2262223a7b2263223a6e756c6c7d2c2261223a322e357d5d\n");
+    // {"a":[1,null],"b":["x","y"]}
+    b.text("write 1 0 0 7b2261223a5b312c6e756c6c5d2c2262223a5b2278222c2279225d7d\n");
+    let requests = b.finish()?;
+    let out = answers(&requests)?;
+    r.expect("answers", out.len() > 0);
+    print_bytes(&out);
+    Ok(())
+}
+
+fn uneven(i: usize, k: usize) -> i64 {
+    ((i as u64 *% 2654435761 +% k as u64 *% 40503) % 1000003) as i64
+}
+
+/// Four columns of integers, three of reals, a category, texts and truth values. One cell in 50 is
+/// missing.
+fn sample(rows: usize) -> Result<Table, Error>
+    uses alloc
+{
+    let mut columns: Vec<Column> = vec_new();
+    for k in 0..10usize {
+        let mut valid: Vec<bool> = vec_new();
+        for i in 0..rows {
+            push(&mut valid, uneven(i, k) % 50 != 7)?;
+        }
+        let mut name = Buffer::new();
+        name.text("column_");
+        name.uint(k as u64);
+        push(
+            &mut columns,
+            Column { name: name.finish()?, values: sample_values(rows, k)?, valid: valid },
+        )?;
+    }
+    sealed(Table { rows: rows, columns: columns })
+}
+
+fn sample_values(rows: usize, k: usize) -> Result<Values, Error>
+    uses alloc
+{
+    if k < 4 {
+        let mut x: Vec<i64> = vec_new();
+        for i in 0..rows {
+            push(&mut x, uneven(i, k) -% 500000)?;
+        }
+        return Ok(Values::Integer(x));
+    }
+    if k < 7 {
+        let mut x: Vec<f64> = vec_new();
+        for i in 0..rows {
+            push(&mut x, (uneven(i, k) % 1000003) as f64 / 997.0)?;
+        }
+        return Ok(Values::Real(x));
+    }
+    if k == 7 {
+        let mut labels = none();
+        for i in 0..20usize {
+            let mut b = Buffer::new();
+            b.text("group ");
+            b.uint(i as u64);
+            let name = b.finish()?;
+            ml_texts::append(&mut labels, &name)?;
+        }
+        let mut codes: Vec<u32> = vec_new();
+        for i in 0..rows {
+            push(&mut codes, (uneven(i, k) % 20) as% u32)?;
+        }
+        return Ok(Values::Category(Category { labels: labels, codes: codes }));
+    }
+    if k == 8 {
+        let mut x = none();
+        for i in 0..rows {
+            let mut b = Buffer::new();
+            b.text("item ");
+            b.uint(i as u64);
+            let name = b.finish()?;
+            ml_texts::append(&mut x, &name)?;
+        }
+        return Ok(Values::Text(x));
+    }
+    let mut x: Vec<bool> = vec_new();
+    for i in 0..rows {
+        push(&mut x, uneven(i, k) % 2 == 0)?;
+    }
+    Ok(Values::Boolean(x))
+}
+
+fn shape_of(name: &[u8]) -> Shape {
+    if name.len() == 0 {
+        return Shape::Records;
+    }
+    if name[0] == 108 {
+        return Shape::Lines;
+    }
+    if name[0] == 99 {
+        return Shape::Columns;
+    }
+    if name[0] == 114 && name.len() == 4 { Shape::Rows } else { Shape::Records }
+}
+
+/// The number of cells that differ. Texts are compared by their total length only.
+fn different(a: &Table, b: &Table) -> usize {
+    if a.columns.len() != b.columns.len() || a.rows != b.rows {
+        return 1;
+    }
+    let mut n: usize = 0;
+    for c in 0..a.columns.len() {
+        if c < b.columns.len() {
+            n = n +% differing(&a.columns[c], &b.columns[c]);
+        }
+    }
+    n
+}
+
+fn differing(a: &Column, b: &Column) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.valid.len() {
+        if i >= b.valid.len() || a.valid[i] != b.valid[i] {
+            n = n +% 1;
+        } else if a.valid[i] && !same_cell(&a.values, &b.values, i) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn same_cell(a: &Values, b: &Values, i: usize) -> bool {
+    match a {
+        Values::Real(x) => match b {
+            Values::Real(y) => i < x.len() && i < y.len() && x[i] == y[i],
+            _ => false,
+        },
+        Values::Integer(x) => match b {
+            Values::Integer(y) => i < x.len() && i < y.len() && x[i] == y[i],
+            _ => false,
+        },
+        Values::Boolean(x) => match b {
+            Values::Boolean(y) => i < x.len() && i < y.len() && x[i] == y[i],
+            _ => false,
+        },
+        Values::Text(x) => match b {
+            Values::Text(y) => ml_texts::same(&x, i, &y, i),
+            _ => false,
+        },
+        Values::Category(x) => match b {
+            Values::Category(y) => {
+                i < x.codes.len()
+                    && i < y.codes.len()
+                    && ml_texts::same(
+                        &x.labels,
+                        x.codes[i] as usize,
+                        &y.labels,
+                        y.codes[i] as usize,
+                    )
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Write and read a table. `SHAPE` is `records`, `lines`, `columns` or `rows`, or one of these
+/// with a `+` behind it to read the file that is there already, for the time that reading alone
+/// takes.
+fn timed(r: &mut Report, directory: &[u8], name: &[u8], rows: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let n: u64 = ml_text::parse_uint(&rows)?;
+    if n > 100000000 {
+        return Err(Error::Limit);
+    }
+    let path = joined(&directory, "time.json")?;
+    let shape = shape_of(&name);
+    let mut o = ml_json_table::options();
+    o.shape = shape;
+    o.header = true;
+    let mut found = ml_json_table::report();
+    if name.len() > 0 && name[name.len() - 1] == 43 {
+        let data = read_file(&path)?;
+        let t = ml_json_table::read(&data, &o, &mut found)?;
+        r.expect("rows", t.rows == n as usize);
+        return Ok(());
+    }
+    let t = sample(n as usize)?;
+    let mut l = ml_json_write::layout();
+    l.shape = shape;
+    let out = ml_json_write::write(&t, &l)?;
+    let _n = write_file(&path, &out)?;
+    let u = ml_json_table::read(&out, &o, &mut found)?;
+    r.expect("the same cells", different(&t, &u) == 0);
+    Ok(())
+}

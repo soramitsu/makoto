@@ -1,0 +1,118 @@
+use cmd_end::reason;
+use cmd_fields::kind_at;
+use cmd_types::{Group, Parts, eligible, head, parts, put_debug};
+use cmd_value::{after, contents, count, field};
+use learn_failure::{plain, put, refuse};
+use ml_buffer::Buffer;
+
+/// The most scalars of the arguments.
+const MOST: usize = 256;
+/// Types inside each other, the outermost included.
+const LEVELS: usize = 33;
+
+pub fn suitable(v: &Value, f: usize) -> Result<(), Failure> {
+    if f >= v.nodes.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut why = Buffer::new();
+    let fine = eligible(&v, f, &mut why);
+    if fine {
+        return Ok(());
+    }
+    Err(reason(why))
+}
+
+/// The message for a struct that is not made of its fields alone.
+fn opaque(v: &Value, d: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("learning requires a nonempty named Copy struct, got ");
+    let name = match field(&v, d, "name") {
+        Some(k) => contents(&v, k),
+        None => None,
+    };
+    match name {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+    reason(b)
+}
+
+/// The message for a type without numbers of its own.
+fn unsupported(v: &Value, types: usize, k: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("unsupported type ");
+    put_debug(&v, types, k, &mut b);
+    b.text(", expected bool, an integer, a nonempty fixed array or a Copy struct");
+    reason(b)
+}
+
+fn walk(v: &Value, types: usize, k: usize, fuel: usize, out: &mut Vec<Kind>) -> Result<(), Failure>
+    uses alloc
+    decreases fuel
+{
+    if out.len() >= MOST {
+        let e = refuse(Error::Domain, "minimization supports at most 256 input coordinates");
+        return Err(e);
+    }
+    if fuel == 0 {
+        let e = refuse(Error::Domain, "learning supports up to 32 levels of nesting");
+        return Err(e);
+    }
+    match kind_at(&v, k) {
+        Some(kind) => {
+            put(&mut out, kind)?;
+            return Ok(());
+        }
+        None => {}
+    }
+    match parts(&v, types, k) {
+        Parts::Group(g) => {
+            let mut at = g.first;
+            for i in 0..g.count {
+                // A field is a list of its name and its type.
+                let inner = if g.definition == 0 { at } else { after(&v, head(at)) };
+                walk(&v, types, inner, fuel - 1, &mut out)?;
+                if g.definition != 0 {
+                    at = after(&v, at);
+                }
+            }
+            Ok(())
+        }
+        Parts::Struct(d) => {
+            let e = opaque(&v, d);
+            Err(e)
+        }
+        Parts::Other => {
+            let e = unsupported(&v, types, k);
+            Err(e)
+        }
+    }
+}
+
+fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, Failure> {
+    match field(&v, k, &key) {
+        Some(i) => Ok(i),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+pub fn axes(v: &Value, f: usize) -> Result<Vec<Kind>, Failure> {
+    if f >= v.nodes.len() {
+        return Err(plain(Error::Shape));
+    }
+    suitable(&v, f)?;
+    let params = need(&v, f, "params")?;
+    let types = need(&v, f, "types")?;
+    let mut out: Vec<Kind> = vec_new();
+    let mut at = head(params);
+    for i in 0..count(&v, params) {
+        let k = need(&v, at, "type")?;
+        walk(&v, types, k, LEVELS, &mut out)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}

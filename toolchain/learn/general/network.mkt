@@ -1,0 +1,246 @@
+// Affine functions and networks of units max(0, w*x + b). Every added unit
+// refits the weights of all the others and of the inputs.
+use fit::Fit;
+use fit::Knot;
+use model::Models;
+use model::bits;
+use model::signed;
+
+// A direction A*x[i] + B*x[j], plus H times the unit before it.
+#[derive(Copy)]
+struct Direction { i: usize, a: i64, j: usize, b: i64, h: i64 }
+
+fn numbers(count: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn push(out: &mut Vec<u64>, value: i64) uses alloc {
+    assert vec_try_reserve(&mut out, 1);
+    vec_push(&mut out, bits(value));
+}
+
+fn copy(out: &mut Vec<u64>, values: &[i64]) uses alloc {
+    assert vec_try_reserve(&mut out, values.len());
+    for i in 0usize..values.len() { vec_push(&mut out, bits(values[i])); }
+}
+
+// The value of one direction before its threshold.
+fn projected(s: &Fit, x: &[u64], d: &Direction, row: usize) -> i64 {
+    let mut out = d.a * signed(x[row * s.features + d.i]) + d.b * signed(x[row * s.features + d.j]);
+    if d.h != 0 { out += d.h * signed(s.raw[(s.rank - 1) * s.rows + row]); }
+    out
+}
+
+// Sweep one direction and keep its best threshold.
+fn consider(s: &Fit, x: &[u64], d: &Direction, zero: bool, keys: &mut [u64], best: &mut Knot, kept: &mut Direction) {
+    for row in 0usize..s.rows { keys[row] = fit::key(projected(&s, &x, &d, row), row); }
+    heap::sort(&mut keys);
+    let one = fit::knot(&s, &keys, best.gain, zero);
+    if one.found {
+        best.found = true;
+        best.gain = one.gain;
+        best.at = one.at;
+        kept.i = d.i;
+        kept.a = d.a;
+        kept.j = d.j;
+        kept.b = d.b;
+        kept.h = d.h;
+    }
+}
+
+fn aim(i: usize, a: i64, j: usize, b: i64, h: i64) -> Direction { Direction { i: i, a: a, j: j, b: b, h: h } }
+
+// The unit that lowers the squared error most. The first layer looks at one
+// input, or a sum or difference of two. A later layer adds the unit before
+// it. The opposite of a direction adds nothing in the first layer, because
+// the inputs have weights of their own.
+fn choose(s: &Fit, x: &[u64], later: bool, zero: bool, early: bool, kept: &mut Direction) -> Knot uses alloc {
+    let loss = fit::loss(&s);
+    let mut best = Knot { found: false, gain: 0, at: 0 };
+    if fit::done(loss) { return best; }
+    best.gain = fit::least(loss);
+    let mut keys = numbers(s.rows);
+    for i in 0usize..s.features {
+        for side in 0usize..2 {
+            let a = if side == 0 && later { -1i64 } else { 1 };
+            if side == 1 && !later { break; }
+            let h = if later { 1i64 } else { 0 };
+            let alone = aim(i, a, i, 0, h);
+            consider(&s, &x, &alone, zero, &mut keys, &mut best, &mut kept);
+            if early && best.found && fit::enough(loss, best.gain) { return best; }
+            if later {
+                let twice = aim(i, a, i, 0, 2);
+                consider(&s, &x, &twice, zero, &mut keys, &mut best, &mut kept);
+            }
+            for j in i + 1..s.features {
+                for sign in 0usize..2 {
+                    let pair = aim(i, a, j, if sign == 0 { -1 } else { 1 }, h);
+                    consider(&s, &x, &pair, zero, &mut keys, &mut best, &mut kept);
+                    if early && best.found && fit::enough(loss, best.gain) { return best; }
+                }
+            }
+        }
+    }
+    best
+}
+
+// The unit as a bias and one weight for each input and earlier unit.
+fn unit(d: &Direction, at: i64, last: usize, out: &mut [i64]) {
+    for k in 0usize..out.len() { out[k] = 0; }
+    out[0] = -at;
+    out[1 + d.i] = d.a;
+    out[1 + d.j] += d.b;
+    if d.h != 0 { out[last] = d.h; }
+}
+
+// The values of a unit on every row.
+fn active(s: &Fit, x: &[u64], d: &Direction, at: i64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, s.rows);
+    for row in 0usize..s.rows {
+        let v = projected(&s, &x, &d, row) - at;
+        vec_push(&mut out, if v > 0 { v as u64 } else { 0 });
+    }
+    out
+}
+
+// Finish a model from the weights of the inputs and the units.
+fn quantize(s: &Fit, units: &[i64], count: usize, out: &mut Vec<u64>) uses alloc {
+    let d = s.features;
+    let mut w = [0i64; 25];
+    let divisor = fit::readout(&s, &mut w);
+    if divisor == 0 { return; }
+    let mut used = 0i64;
+    for k in 0usize..count { if w[1 + d + k] != 0 { used += 1; } }
+    if count > 0 && used == 0 { return; }
+    push(&mut out, model::NETWORK);
+    push(&mut out, d as i64);
+    push(&mut out, divisor);
+    push(&mut out, used);
+    copy(&mut out, &w[0..1 + d]);
+    for k in 0usize..count {
+        if w[1 + d + k] == 0 { continue; }
+        push(&mut out, w[1 + d + k]);
+        copy(&mut out, &units[k * (1 + d)..(k + 1) * (1 + d)]);
+    }
+}
+
+pub fn affine(x: &[u64], y: &[u64], features: usize, low: i64, high: i64, out: &mut Vec<u64>) uses alloc {
+    // No observations means no candidate, just like a failed readout.
+    if y.len() == 0 { return; }
+    let s = fit::start(&x, &y, features, low, high);
+    let none = [0i64; 1];
+    quantize(&s, &none, 0, &mut out);
+}
+
+// Networks with one layer of 1, 2, 4 and 8 units, grown in one pass. The
+// growth ends at a perfect fit, and wider networks then repeat the last.
+pub fn shallow(x: &[u64], y: &[u64], features: usize, low: i64, high: i64, out: &mut Models) uses alloc {
+    let mut s = fit::start(&x, &y, features, low, high);
+    let mut units = [0i64; 136];
+    let mut count = 0usize;
+    let mut growing = true;
+    for step in 0usize..4 {
+        let width = 1usize << (step as u32);
+        while growing && count < width {
+            let mut d = aim(0, 0, 0, 0, 0);
+            let best = choose(&s, &x, false, false, true, &mut d);
+            growing = best.found;
+            if growing {
+                let values = active(&s, &x, &d, best.at);
+                growing = fit::grow(&mut s, &values, features + count);
+            }
+            if growing {
+                let from = count * (1 + features);
+                unit(&d, best.at, 0, &mut units[from..from + 1 + features]);
+                count += 1;
+            }
+        }
+        let mut one: Vec<u64> = vec_new();
+        if count > 0 { quantize(&s, &units, count, &mut one); }
+        model::push(&mut out, &one);
+    }
+}
+
+// How the units of a deep network choose their thresholds. The first way
+// keeps them at zero, which preserves equalities when an order matters. The
+// last puts the first unit in the middle of a single input.
+const ZERO: usize = 0;
+const FREE: usize = 1;
+const CENTRAL: usize = 2;
+const DEEPEST: usize = 4;
+// A bias, sixteen inputs and four units.
+const WIDE: usize = 21;
+
+// Add one unit at a time on top of the last. Models of two to four layers
+// go into `out`, empty where there is none, with their errors.
+fn chain(x: &[u64], y: &[u64], features: usize, low: i64, high: i64, way: usize, middle: i64, out: &mut Models, errors: &mut [u64]) uses alloc {
+    let rows = y.len();
+    let mut full = fit::start(&x, &y, features, low, high);
+    // Fewer rows choose the directions, and all of them refit the weights.
+    let probed = if rows < 8192 / features { rows } else { 8192 / features };
+    let mut part = fit::start(&x[0..probed * features], &y[0..probed], features, low, high);
+    let mut units = [0i64; 84];
+    let mut growing = true;
+    for depth in 1usize..DEEPEST + 1 {
+        let mut one: Vec<u64> = vec_new();
+        let mut valid = false;
+        let slot = features + depth - 1;
+        if growing {
+            let mut d = aim(0, 1, 0, 0, 0);
+            let mut best = Knot { found: !fit::done(fit::loss(&part)), gain: 0, at: middle };
+            if depth > 1 || way != CENTRAL { best = choose(&part, &x, depth > 1, way == ZERO, false, &mut d); }
+            growing = best.found;
+            if growing {
+                let values = active(&full, &x, &d, best.at);
+                growing = fit::grow(&mut part, &values[0..probed], slot) && fit::grow(&mut full, &values, slot);
+                let from = (depth - 1) * WIDE;
+                unit(&d, best.at, slot, &mut units[from..from + WIDE]);
+            }
+        }
+        if growing && depth > 1 {
+            let mut w = [0i64; 25];
+            let divisor = fit::readout(&full, &mut w);
+            // Without its last unit the network would be a shallower one.
+            if divisor != 0 && w[1 + slot] != 0 {
+                push(&mut one, model::DEEP);
+                push(&mut one, features as i64);
+                push(&mut one, divisor);
+                push(&mut one, depth as i64);
+                copy(&mut one, &w[0..2 + slot]);
+                for k in 0usize..depth { copy(&mut one, &units[k * WIDE..k * WIDE + 1 + features + k]); }
+                let error = model::score(&one, &x, &y, features, low, high);
+                valid = error.valid;
+                if valid {
+                    errors[2 * model::count(&out)] = error.most;
+                    errors[2 * model::count(&out) + 1] = error.total;
+                    growing = error.most > 0;
+                }
+            }
+        }
+        if depth > 1 { model::push(&mut out, &one[0..if valid { one.len() } else { 0 }]); }
+    }
+}
+
+pub fn deep(x: &[u64], y: &[u64], features: usize, low: i64, high: i64, middle: i64, out: &mut Models) uses alloc {
+    let mut tried = model::empty();
+    let mut errors = [0u64; 18];
+    chain(&x, &y, features, low, high, ZERO, 0, &mut tried, &mut errors);
+    chain(&x, &y, features, low, high, FREE, 0, &mut tried, &mut errors);
+    // A symmetric function hardly follows its first fold at all, so try the
+    // center of a single input as well.
+    if features == 1 { chain(&x, &y, features, low, high, CENTRAL, middle, &mut tried, &mut errors); }
+    for depth in 0usize..DEEPEST - 1 {
+        let mut best = depth;
+        for k in 1usize..model::count(&tried) / 3 {
+            let one = 3 * k + depth;
+            if model::size(&tried, one) == 0 { continue; }
+            let less = errors[2 * one] < errors[2 * best] || (errors[2 * one] == errors[2 * best] && errors[2 * one + 1] < errors[2 * best + 1]);
+            if model::size(&tried, best) == 0 || less { best = one; }
+        }
+        model::push(&mut out, &tried.cells[model::first(&tried, best)..tried.ends[best]]);
+    }
+}

@@ -1,0 +1,104 @@
+use ml_exp::exp;
+use ml_extended::{Tail, whole};
+use ml_infer::{Alternative, Effect, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_odds::{Totals, both_tails, likely_odds, odds_with_tail, tail, totals};
+use ml_infer_tail::{next_to_one, put, put_rest};
+use ml_log::ln;
+use ml_normal::sf_quantile;
+use ml_real::INFINITY;
+use ml_stats_category::is_table;
+use ml_sum::{pair_div, two_product};
+
+/// The largest number of observations plus 1.
+const LIMIT: usize = 0x100000000;
+
+/// The ends of the usual interval for the logarithm of the ratio, with half an observation added
+/// to every cell. The searches start here.
+struct Guess {
+    centre: f64,
+    margin: f64,
+}
+
+fn guess(a: usize, b: usize, c: usize, d: usize, q: f64) -> Guess {
+    let w = a as% f64 + 0.5;
+    let x = b as% f64 + 0.5;
+    let y = c as% f64 + 0.5;
+    let z = d as% f64 + 0.5;
+    let error = f64_sqrt(1.0 / w + 1.0 / x + 1.0 / y + 1.0 / z);
+    Guess { centre: ln(w) - ln(x) - ln(y) + ln(z), margin: sf_quantile(q) * error }
+}
+
+pub fn fisher_exact(a: usize, b: usize, c: usize, d: usize, o: Options) -> Result<Test, Error> {
+    let mut plain = options();
+    plain.level = o.level;
+    plain.alternative = o.alternative;
+    check_options(plain)?;
+    if a >= LIMIT || b >= LIMIT || c >= LIMIT || d >= LIMIT {
+        return Err(Error::Limit);
+    }
+    let n = a +% b +% c +% d;
+    if n >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let t = totals(a as% u64, b as% u64, c as% u64, d as% u64);
+    let mut r = blank(Kind::FisherExact, plain);
+    r.reference = Reference::Exact;
+    r.statistic = a as% f64;
+    r.first = n;
+    r.groups = 4;
+    r.effect_kind = Effect::OddsRatio;
+    let ratio = pair_div(two_product(a as% f64, d as% f64), two_product(b as% f64, c as% f64));
+    r.effect = if b > 0 && c > 0 { ratio.hi + ratio.lo } else { a as% f64 * (d as% f64) / 0.0 };
+    let k = a as% u64;
+    let g = guess(a, b, c, d, left_out(plain));
+    r.estimate = likely_odds(&t, k, exp(g.centre));
+    r.low = 0.0;
+    r.high = INFINITY;
+    ends(&mut r, &t, k, &g, left_out(plain));
+    Ok(r)
+}
+
+fn ends(r: &mut Test, t: &Totals, k: u64, g: &Guess, q: f64) {
+    let lower = match r.alternative {
+        Alternative::Less => false,
+        _ => true,
+    };
+    let upper = match r.alternative {
+        Alternative::Greater => false,
+        _ => true,
+    };
+    if lower {
+        r.low = odds_with_tail(&t, k, true, q, exp(g.centre - g.margin));
+    }
+    if upper {
+        r.high = odds_with_tail(&t, k, false, q, exp(g.centre + g.margin));
+    }
+    if lower && upper {
+        put(&mut r, both_tails(&t, k));
+        return;
+    }
+    put(&mut r, tail(&t, 1.0, k, lower));
+    if next_to_one(&r) {
+        put_rest(&mut r, other_tail(&t, k, lower));
+    }
+}
+
+/// 1 less the probability of a count of at least `k`, or of at most `k`.
+fn other_tail(t: &Totals, k: u64, upper: bool) -> Tail {
+    if upper {
+        return if k <= t.low { whole(false) } else { tail(&t, 1.0, k -% 1, false) };
+    }
+    if k >= t.high { whole(false) } else { tail(&t, 1.0, k +% 1, true) }
+}
+
+pub fn fisher_of_table(t: &Contingency, o: Options) -> Result<Test, Error> {
+    if !is_table(&t) || t.rows != 2 || t.cols != 2 || t.counts.len() != 4 {
+        return Err(Error::Shape);
+    }
+    let mut r = fisher_exact(t.counts[0], t.counts[1], t.counts[2], t.counts[3], o)?;
+    r.missing = t.missing;
+    Ok(r)
+}

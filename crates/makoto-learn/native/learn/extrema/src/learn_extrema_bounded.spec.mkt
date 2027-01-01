@@ -1,0 +1,78 @@
+use learn_extrema_heap::Above;
+use learn_extrema_types::{Claim, Direction, Level, Observation, Reader, Report, StopReason};
+use learn_failure::Failure;
+
+// Branch and bound under an instrument-supplied limit on change per tick.
+
+/// A measured time with its score, so that minima are reflected into maxima.
+#[derive(Copy)]
+pub struct Point {
+    pub time: usize,
+    pub score: u16,
+}
+
+/// Unread times between two readings. The queue orders intervals by attainable score, preferring
+/// wider intervals on ties and later ones after that. Consistency makes the nearest reading on each
+/// side sufficient: any more distant reading gives an equal or looser bound.
+#[derive(Copy)]
+pub struct Interval {
+    /// The best score that the interval can hold.
+    pub upper: u16,
+    pub width: usize,
+    /// The time where it can hold that.
+    pub time: usize,
+    pub left: Option<Point>,
+    pub right: Option<Point>,
+}
+
+example Interval::above(
+    Interval { upper: 9, width: 3, time: 1, left: None, right: None },
+    Interval { upper: 9, width: 2, time: 7, left: None, right: None },
+) == true;
+example Interval::above(
+    Interval { upper: 9, width: 3, time: 1, left: None, right: None },
+    Interval { upper: 9, width: 2, time: 7, left: None, right: None },
+) != false;
+
+/// The unread times between two readings of a recording of `len` times, or `None` if there are
+/// none. An absent neighbor imposes only the physical ceiling.
+pub fn interval(
+    len: usize,
+    change: u16,
+    left: Option<Point>,
+    right: Option<Point>,
+) -> Option<Interval>
+    requires change <= 256
+    ensures match result {
+        Some(i) => i.upper <= 256 && i.width > 0,
+        None => true,
+    };
+
+example interval(7, 1, None, None) == Some(Interval {
+    upper: 256,
+    width: 7,
+    time: 3,
+    left: None,
+    right: None,
+});
+example interval(7, 1, None, None) != Some(Interval {
+    upper: 257,
+    width: 7,
+    time: 3,
+    left: None,
+    right: None,
+});
+
+/// Search a recording in which adjacent counts differ by at most `max_change`, until no unread
+/// count can beat the best one by more than `gap`. The claim holds under that limit. Two readings
+/// that break it end the search with a failure.
+pub fn search<T: Reader>(
+    len: usize,
+    direction: Direction,
+    budget: usize,
+    max_change: u16,
+    gap: u16,
+    read: &mut T,
+) -> Result<Report, Failure>
+    uses io, alloc
+    requires len > 0 && max_change <= 256;

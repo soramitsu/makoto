@@ -1,0 +1,132 @@
+// The input is a checked program. Emit the complete declaration of each
+// reachable Copy record, including fields that a selected body never loads.
+// Dependencies precede users here. Rooted model order is a separate pass.
+use lex::at;
+use lex::next;
+use items::Scope;
+use items::Reader;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn scalar(s: &[u8], p: usize, out: &mut Writer) -> bool uses alloc {
+    if at(&s,p,b"bool") { put(&mut out,b"\"Bool\""); return true; }
+    if !(at(&s,p,b"u8") || at(&s,p,b"u16") || at(&s,p,b"u32") || at(&s,p,b"u64")
+        || at(&s,p,b"usize") || at(&s,p,b"u128") || at(&s,p,b"i8") || at(&s,p,b"i16")
+        || at(&s,p,b"i32") || at(&s,p,b"i64") || at(&s,p,b"i128")) { return false; }
+    if s[p] == 117 { put(&mut out,b"{\"Int\":\"U"); }
+    else { put(&mut out,b"{\"Int\":\"I"); }
+    put(&mut out,&s[p+1..lex::end(&s,p)]);
+    put(&mut out,b"\"}");
+    true
+}
+
+fn reference(id: usize, out: &mut Writer) uses alloc {
+    put(&mut out,b"{\"Struct\":");
+    number(&mut out,id as u64);
+    put(&mut out,b"}");
+}
+
+pub fn annotation(s: &[u8], m: &Scope, ann: usize, depth: usize,
+                  ids: &mut Vec<usize>, defs: &mut Writer, ty: &mut Writer)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 || ann >= s.len() { return None; }
+    if scalar(&s,ann,&mut ty) { return Some(next(&s,ann)); }
+    if at(&s,ann,b"[") {
+        let elem = next(&s,ann);
+        let semi = next(&s,elem);
+        let size = symbols::array_len(&s,ann);
+        let close = next(&s,next(&s,semi));
+        put(&mut ty,b"{\"Array\":[");
+        if size == 0 || !at(&s,semi,b";") || !at(&s,close,b"]")
+            || !scalar(&s,elem,&mut ty) { return None; }
+        put(&mut ty,b",");
+        number(&mut ty,size);
+        put(&mut ty,b"]}");
+        return Some(next(&s,close));
+    }
+    if at(&s,ann,b"Option") {
+        let left = next(&s,ann);
+        if !at(&s,left,b"<") { return None; }
+        put(&mut ty,b"{\"Option\":");
+        let right = annotation(&s,&m,next(&s,left),depth-1,&mut ids,&mut defs,&mut ty)?;
+        if !at(&s,right,b">") { return None; }
+        put(&mut ty,b"}");
+        return Some(next(&s,right));
+    }
+    let key = items::record(&s,&m,ann)?;
+    for i in 0usize..ids.len() {
+        if ids[i] == key { reference(i,&mut ty); return Some(next(&s,ann)); }
+    }
+    let mut fields = writer();
+    let mut p = next(&s,next(&s,key));
+    let mut total = 0usize;
+    while p < s.len() && !at(&s,p,b"}") {
+        if at(&s,p,b"pub") { p = next(&s,p); }
+        if !lex::ident(&s,p) || !at(&s,next(&s,p),b":") || total >= 1024
+            || symbols::record_field(&s,key+100,p) != p { return None; }
+        if total != 0 { put(&mut fields,b","); }
+        put(&mut fields,b"{\"name\":\"");
+        put(&mut fields,&s[p..lex::end(&s,p)]);
+        put(&mut fields,b"\",\"ty\":");
+        let field = next(&s,next(&s,p));
+        p = annotation(&s,&m,field,depth-1,&mut ids,&mut defs,&mut fields)?;
+        put(&mut fields,b"}");
+        if at(&s,p,b",") { p = next(&s,p); }
+        else if !at(&s,p,b"}") { return None; }
+        total += 1;
+    }
+    if total == 0 || p >= s.len() || ids.len() >= 1024 || !vec_try_reserve(&mut ids,1) {
+        return None;
+    }
+    let contents = finish(fields)?;
+    if ids.len() != 0 { put(&mut defs,b","); }
+    put(&mut defs,b"{\"Struct\":{\"copy\":true,\"linear\":false,\"fields\":[");
+    put(&mut defs,&contents);
+    put(&mut defs,b"]}}");
+    reference(ids.len(),&mut ty);
+    vec_push(&mut ids,key);
+    Some(next(&s,ann))
+}
+
+// Resolve each projection by declaration identity and retain its ordinal.
+pub fn place(s: &[u8], m: &Scope, f: &Reader, root: usize, limit: usize,
+             out: &mut Writer) -> Option<usize> uses alloc {
+    if !lex::same_token(&s,root,f.arg) { return None; }
+    let mut p = next(&s,root);
+    let mut ann = f.ann;
+    put(&mut out,b"{\"local\":0,\"proj\":[");
+    let mut depth = 0usize;
+    while p < limit {
+        if !at(&s,p,b".") || depth >= 32 { return None; }
+        let name = next(&s,p);
+        let key = items::record(&s,&m,ann)?;
+        let field = symbols::record_field(&s,key+100,name);
+        if field >= s.len() { return None; }
+        let mut j = next(&s,next(&s,key));
+        let mut index = 0usize;
+        while j < field {
+            if at(&s,j,b"pub") { j = next(&s,j); }
+            if j == field { break; }
+            let end = symbols::after_type(&s,next(&s,next(&s,j)));
+            if end <= j || !at(&s,end,b",") { return None; }
+            j = next(&s,end);
+            index += 1;
+        }
+        if j != field { return None; }
+        if depth != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"Field\":");
+        number(&mut out,index as u64);
+        put(&mut out,b"}");
+        depth += 1;
+        ann = next(&s,next(&s,field));
+        p = next(&s,name);
+    }
+    if p != limit { return None; }
+    put(&mut out,b"]}");
+    Some(ann)
+}

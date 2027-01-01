@@ -1,0 +1,344 @@
+// M occupies 0..6. Each extra triangle is stored by the three sorted
+// seven-bit masks of its neighbors in M.
+fn bit(i: usize) -> usize { 1usize << (i as u32) }
+fn size(mask: usize) -> usize {
+    let mut s = mask;
+    let mut n = 0usize;
+    while s != 0 { n += 1; s = s & (s-1); }
+    n
+}
+fn first(s: usize) -> usize {
+    let mut i = 0usize;
+    while (s & bit(i)) == 0 { i += 1; }
+    i
+}
+fn add(g: &mut [usize], i: usize, j: usize) {
+    g[i] = g[i] | bit(j);
+    g[j] = g[j] | bit(i);
+}
+fn clique(g: &[usize], mask: usize) -> bool {
+    let mut s = mask;
+    while s != 0 {
+        let i = first(s);
+        s = s ^ bit(i);
+        if (s & g[i]) != s { return false; }
+    }
+    true
+}
+
+// Choose the class of the first vertex, including the singleton.
+fn cover(g: &[usize], s: usize, k: usize) -> bool {
+    if s == 0 { return true; }
+    if k == 0 { return false; }
+    if k == 1 { return clique(&g,s); }
+    if size(s) <= k { return true; }
+    let i = first(s);
+    let rest = s ^ bit(i);
+    let nbr = rest & g[i];
+    let mut a = nbr;
+    while a != 0 {
+        if clique(&g,a) && cover(&g,rest^a,k-1) { return true; }
+        a = (a-1) & nbr;
+    }
+    cover(&g,rest,k-1)
+}
+
+// Every triangle meets a vertex >= 7, since M is triangle-free.
+fn packing(g: &[usize], s: usize, k: usize) -> bool {
+    if k == 0 { return true; }
+    for i in 7usize..13 {
+        if (s & bit(i)) == 0 { continue; }
+        let nbr = g[i] & s & (bit(i)-1);
+        let mut js = nbr;
+        while js != 0 {
+            let j = first(js);
+            js = js ^ bit(j);
+            let mut ls = js & g[j];
+            if k == 1 && ls != 0 { return true; }
+            while ls != 0 {
+                let b = ls ^ (ls & (ls-1));
+                if packing(&g,s^bit(i)^bit(j)^b,k-1) { return true; }
+                ls = ls ^ b;
+            }
+        }
+    }
+    false
+}
+
+fn triangle(g: &mut [usize], i: usize, a: usize, b: usize, c: usize) {
+    add(&mut g,i,i+1);
+    add(&mut g,i+1,i+2);
+    add(&mut g,i,i+2);
+    let masks = [a,b,c];
+    for j in 0usize..3 {
+        g[i+j] = g[i+j] | masks[j];
+        for u in 0usize..7 {
+            if (masks[j] & bit(u)) != 0 { g[u] = g[u] | bit(i+j); }
+        }
+    }
+}
+
+// The first triangle has lexicographically least triple among all
+// permutations of the vertices of M with equal open neighborhoods.
+// A necessary condition sorts those vertices' incidence columns.
+fn canonical(g: &[usize;13], a: usize, b: usize, c: usize) -> bool {
+    for i in 0usize..7 {
+        for j in i+1..7 {
+            if g[i] != g[j] { continue; }
+            let pair = bit(i)|bit(j);
+            let diff = if (a & pair) == bit(i) || (a & pair) == bit(j) { a }
+                       else if (b & pair) == bit(i) || (b & pair) == bit(j) { b }
+                       else { c };
+            if (diff & pair) == bit(j) { return false; }
+        }
+    }
+    true
+}
+
+// Each independent five-set in M forces pairs of untouched vertices
+// from opposite triangles to be adjacent. A six-set must touch all six.
+fn force(g: &mut [usize], sets: &[usize]) -> bool {
+    for l in 0usize..sets.len() {
+        let s = sets[l];
+        let mut nbr = 0usize;
+        for i in 0usize..7 {
+            if (bit(i) & s) != 0 { nbr = nbr | g[i]; }
+        }
+        if size(s) == 6 && (nbr & 8064) != 8064 { return false; }
+        if size(s) != 5 { continue; }
+        for i in 7usize..10 {
+            if (nbr & bit(i)) != 0 { continue; }
+            for j in 10usize..13 {
+                if (nbr & bit(j)) == 0 { add(&mut g,i,j); }
+            }
+        }
+    }
+    true
+}
+
+fn extend(g: &[usize;13], count: &mut [usize]) uses io {
+    let mut edges = 0usize;
+    for i in 0usize..13 { edges += size(g[i]); }
+    edges = edges/2;
+    for mask in 0usize..512 {
+        let e = edges+size(mask);
+        if e < 34 { continue; }
+        let mut h = [0usize;13];
+        for i in 0usize..13 { h[i] = g[i]; }
+        let mut ok = true;
+        for i in 0usize..9 {
+            if (bit(i)&mask) == 0 { continue; }
+            let u = 7+i/3;
+            let v = 10+i%3;
+            if (g[u]&bit(v)) != 0 { ok = false; break; }
+            add(&mut h,u,v);
+            if size(h[u]) > 6 || size(h[v]) > 6 { ok = false; break; }
+        }
+        if !ok { continue; }
+        count[7] += 1;
+        if cover(&h,8191,6) { continue; }
+        count[8] += 1;
+        if count[8] <= 2 { print_str("unresolved"); show(&h); }
+    }
+}
+
+fn pairs(base: &[usize;13], list: &[usize], count: &mut [usize]) uses io {
+    let mut independent = [0usize;128];
+    let mut n = 0usize;
+    for s in 1usize..128 {
+        if size(s) < 5 { continue; }
+        let mut ok = true;
+        for i in 0usize..7 {
+            if (bit(i) & s) != 0 && (base[i] & s) != 0 { ok = false; }
+        }
+        if ok { independent[n] = s; n += 1; }
+    }
+    for h in 0usize..list.len() {
+        let u = list[h];
+        let a = u & 127;
+        let b = (u >> 7u32) & 127;
+        let c = u >> 14u32;
+        if !canonical(&base,a,b,c) { continue; }
+        count[4] += 1;
+        let mut left = [0usize;13];
+        for i in 0usize..7 { left[i] = base[i]; }
+        triangle(&mut left,7,a,b,c);
+        for l in 0usize..list.len() {
+            let v = list[l];
+            let mut g = left;
+            triangle(&mut g,10,v & 127,(v >> 7u32) & 127,v >> 14u32);
+            let mut ok = true;
+            for i in 0usize..7 { if size(g[i]) > 6 { ok = false; break; } }
+            if !ok { continue; }
+            if !force(&mut g,&independent[0..n]) { continue; }
+            for i in 7usize..13 { if size(g[i]) > 6 { ok = false; break; } }
+            if !ok { continue; }
+            count[5] += 1;
+            if cover(&g,8191,6) { continue; }
+            count[6] += 1;
+            extend(&g,&mut count);
+        }
+    }
+}
+
+fn halves(base: &[usize;13], m: usize, count: &mut [usize]) uses io {
+    let mut masks = [0usize;128];
+    let mut n = 0usize;
+    for i in 0usize..128 {
+        if size(i) <= 4 { masks[n] = i; n += 1; }
+    }
+    let mut list = [0usize;16384];
+    for i in 0usize..n {
+        let a = masks[i];
+        for j in i..n {
+            let b = masks[j];
+            for l in j..n {
+                let c = masks[l];
+                let loss = 12-size(a)-size(b)-size(c);
+                if loss > m-4 { continue; }
+                count[0] += 1;
+                let mut g = [0usize;13];
+                for u in 0usize..7 { g[u] = base[u]; }
+                triangle(&mut g,7,a,b,c);
+                let mut ok = true;
+                for u in 0usize..7 { if size(g[u]) > 6 { ok = false; } }
+                if !ok { continue; }
+                count[1] += 1;
+                if packing(&g,1023,2) { continue; }
+                count[2] += 1;
+                if cover(&g,1023,5) { continue; }
+                assert count[3] < list.len();
+                list[count[3]] = a | (b << 7u32) | (c << 14u32);
+                count[3] += 1;
+            }
+        }
+    }
+    let length = count[3];
+    pairs(&base,&list[0..length],&mut count);
+}
+
+fn show(data: &[usize]) uses io {
+    for i in 0usize..data.len() { print_str(" "); print_uint(data[i] as u64); }
+    println();
+}
+
+fn evaluate(g: &[usize;13], m: usize, id: usize, totals: &mut [usize]) uses io {
+    let mut count = [0usize;9];
+    halves(&g,m,&mut count);
+    print_uint(id as u64); print_str(" "); print_uint(m as u64); show(&count);
+    for i in 0usize..count.len() { totals[i] += count[i]; }
+}
+
+fn main() -> u8 uses io {
+    print_str("type m halves degrees packing partition first pairs partial completed unresolved\n");
+    let mut totals = [0usize;9];
+    let mut cycle = [0usize;13];
+    for i in 0usize..5 { add(&mut cycle,i,(i+1)%5); }
+    evaluate(&cycle,5,0,&mut totals);
+    for a in 0usize..6 {
+        for b in 0usize..a+1 {
+            for c in 0usize..6 {
+                if a+b+c > 5 { continue; }
+                for d in 0usize..2 {
+                    if d == 1 && c != 0 { continue; }
+                    let m = a+b+2*c+d;
+                    if m < 4 { continue; }
+                    let mut g = [0usize;13];
+                    for i in 0usize..a { add(&mut g,i,5); }
+                    for i in a..a+b { add(&mut g,i,6); }
+                    for i in a+b..a+b+c { add(&mut g,i,5); add(&mut g,i,6); }
+                    if d == 1 { add(&mut g,5,6); }
+                    evaluate(&g,m,1000*a+100*b+10*c+d,&mut totals);
+                }
+            }
+        }
+    }
+    print_str("total"); show(&totals);
+    if totals[8] == 0 { 0u8 } else { 1u8 }
+}
+
+// A second, test-only algorithm directly colors the complement.
+fn paint(g: &[usize], colors: &mut [usize], i: usize, k: usize) -> bool {
+    if i == g.len() { return true; }
+    for c in 0usize..k {
+        let mut ok = true;
+        for j in 0usize..i {
+            if colors[j] == c && (g[i] & bit(j)) == 0 { ok = false; break; }
+        }
+        if !ok { continue; }
+        colors[i] = c;
+        if paint(&g,&mut colors,i+1,k) { return true; }
+    }
+    false
+}
+
+#[test]
+fn all_five_vertex_graphs() {
+    let mut colors = [0usize;5];
+    for mask in 0usize..1024 {
+        let mut g = [0usize;5];
+        let mut p = 0usize;
+        for i in 0usize..5 {
+            for j in 0usize..i {
+                if (mask & bit(p)) != 0 { add(&mut g,i,j); }
+                p += 1;
+            }
+        }
+        for k in 0usize..6 {
+            assert cover(&g,31,k) == paint(&g,&mut colors,0,k);
+        }
+    }
+}
+
+#[test]
+fn forcing_and_completion() uses io {
+    let mut g = [0usize;13];
+    for i in 0usize..5 { add(&mut g,i,5); add(&mut g,i,6); }
+    assert canonical(&g,3,28,32);
+    assert !canonical(&g,5,26,32);
+    triangle(&mut g,7,3,28,32);
+    triangle(&mut g,10,3,28,64);
+    let set = [31usize];
+    assert force(&mut g,&set);
+    assert (g[9] & 7168) == bit(12) && (g[12] & 896) == bit(9);
+    assert (g[7] & 7168) == 0 && (g[8] & 7168) == 0;
+    let mut colors = [0usize;13];
+    assert !cover(&g,8191,6);
+    assert !paint(&g,&mut colors,0,6);
+    let mut count = [0usize;9];
+    extend(&g,&mut count);
+    assert count[7] == 1 && count[8] == 0;
+    add(&mut g,7,10);
+    add(&mut g,7,12);
+    add(&mut g,8,12);
+    add(&mut g,9,10);
+    add(&mut g,9,11);
+    let mut degree = 0usize;
+    for i in 0usize..13 { assert size(g[i]) <= 6; degree += size(g[i]); }
+    assert degree == 68;
+    assert cover(&g,8191,6);
+    assert paint(&g,&mut colors,0,6);
+    // Direct certificate: 0,7,10 / 1,5 / 2,6 / 3,8 / 4,11 / 9,12.
+    let witness = [1153usize,34,68,264,2064,4608];
+    let mut used = 0usize;
+    for i in 0usize..6 {
+        assert clique(&g,witness[i]) && (used & witness[i]) == 0;
+        used = used | witness[i];
+    }
+    assert used == 8191;
+}
+
+#[test]
+fn disjoint_triangles_and_six_set() {
+    let mut g = [0usize;13];
+    triangle(&mut g,7,3,12,0);
+    triangle(&mut g,10,0,0,0);
+    assert packing(&g,8191,2) && !packing(&g,8191,3);
+    let s = [63usize];
+    assert !force(&mut g,&s);
+    add(&mut g,0,1);
+    assert !packing(&g,8191,3);
+    add(&mut g,2,3);
+    assert packing(&g,8191,3);
+    assert packing(&g,1023,2);
+}

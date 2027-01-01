@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Replay a single store from the original and altered linked instruction streams.
 set -euo pipefail
-[[ $# = 6 ]]
+[[ $# = 6 ]] || exit 1
 mode=$1
 case $mode in
     header) name=HeaderWordStore; template=header_word_store_kernel; receipt=fixed-header-word.json ;;
@@ -25,6 +25,8 @@ archive=$(realpath "$4")
 cp "$archive" "$work/source"
 reader=${MAKOTO_IMAGE_READER:-$(literal_build image)}
 project=${MAKOTO_TERM_PROJECTION:-$(literal_build release/term_projection)}
+MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(literal_build core_observer)}
+export MAKOTO_CORE_OBSERVER
 "$reader" ranges "$work/image" "$work/core" >"$work/ranges"
 "$checker" routine "$mode" "$work/image" "$work/core" "$work/ranges" >"$work/routine"
 head -n 1 "$work/routine" >"$work/layout"
@@ -37,7 +39,7 @@ tail -n +2 "$work/packet" >"$stage/changed-store.macho"
 # The independent interpreter supplies terms for each image. Both the
 # original source and the wrong-store theorem are checked by Makoto.
 observe() {
-    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-frame "$mode-store" "$1" "$work/core" >"$work/terms"
+    MAKOTO_IMAGE_READER=$reader sh "$native/core_observe.sh" frame "$mode-store" "$1" "$work/core" >"$work/terms"
     jq -acjS --rawfile audit "$native/core_axioms.lean.inc" '.+{$audit}' "$work/terms" >"$work/request"
     "$project" word "$work/request"
 }
@@ -74,6 +76,6 @@ jq -ascS --slurpfile mutation "$work/mutation" --slurpfile binding "$work/bindin
     '{modules:add,mutation:$mutation[0],binding:$binding[0]}' "$work/modules" >"$work/observations"
 "$checker" report "$mode" "$work/observations" "$work/source" "$work/code" "$stage/$name.olean" >"$work/result"
 jq -aS . "$work/result" >"$work/$receipt"
-[[ ! -d $out/$receipt ]]
+[[ ! -d $out/$receipt ]] || exit 1
 cp -R "$stage/." "$out/"
 mv -f "$work/$receipt" "$out/$receipt"

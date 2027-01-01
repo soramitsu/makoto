@@ -1,0 +1,221 @@
+// The records of the driver, and changed copies of DER and PEM.
+use answer::DECODE;
+use armor::ALPHABET;
+use armor::framed;
+use armor::lines;
+use armor::sextet;
+use der::add;
+use der::byte;
+use der::joined;
+use random::Random;
+use random::below;
+use random::chance;
+use std::bytes::equal;
+
+fn short(out: &mut Vec<u8>, value: usize) uses alloc {
+    byte(&mut out, (value / 256 % 256) as u8);
+    byte(&mut out, (value % 256) as u8);
+}
+
+/// Write a record: the operation, the label, the capacity and the data.
+pub fn record(op: u8, label: &[u8], capacity: usize, data: &[u8]) uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    byte(&mut out, op);
+    byte(&mut out, label.len() as u8);
+    add(&mut out, &label);
+    short(&mut out, capacity);
+    short(&mut out, data.len());
+    add(&mut out, &data);
+    print_bytes(&out);
+}
+
+/// A record with room for the answer.
+pub fn plain(op: u8, data: &[u8]) uses io, alloc { record(op, b"", 8192, &data); }
+
+// The data with `new` in place of data[start..end].
+fn spliced(data: &[u8], start: usize, end: usize, new: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &data[0..start]);
+    add(&mut out, &new);
+    add(&mut out, &data[end..data.len()]);
+    return out;
+}
+
+fn drawn_byte(r: &mut Random) -> u8 { below(&mut r, 256) as u8 }
+
+/// Records with DER that differs in one byte, is cut or longer, and `count`
+/// with one to three random bytes.
+pub fn der(r: &mut Random, op: u8, d: &[u8], count: usize) uses io, alloc {
+    for i in 0usize..d.len() {
+        let c = d[i];
+        let others: [u8; 6] = [0u8, 255, c ^ 1, c +% 1, c -% 1, c ^ 128];
+        for k in 0usize..6 {
+            let changed = spliced(&d, i, i + 1, &others[k..k + 1]);
+            plain(op, &changed);
+        }
+        let less = spliced(&d, i, i + 1, b"");
+        plain(op, &less);
+        let drawn = drawn_byte(&mut r);
+        let added: [u8; 1] = [drawn];
+        let more = spliced(&d, i, i, &added);
+        plain(op, &more);
+    }
+    for n in 0usize..d.len() { plain(op, &d[0..n]); }
+    let zero = joined(&d, b"\x00");
+    let null = joined(&d, b"\x05\x00");
+    let sequence = joined(&d, b"\x30\x00");
+    let high = joined(&d, b"\xff\xff\xff");
+    plain(op, &zero);
+    plain(op, &null);
+    plain(op, &sequence);
+    plain(op, &high);
+    for _i in 0usize..count {
+        let mut changed: Vec<u8> = vec_new();
+        add(&mut changed, &d);
+        let n = 1 + below(&mut r, 3);
+        for _k in 0usize..n {
+            let c = drawn_byte(&mut r);
+            let at = below(&mut r, d.len());
+            changed[at] = c;
+        }
+        plain(op, &changed);
+    }
+}
+
+// Replace every `from`, or only the first.
+fn replaced(text: &[u8], from: &[u8], to: &[u8], all: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i: usize = 0;
+    let mut done = false;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if !done && text.len() - i >= from.len() && from.len() > 0 && equal(&text[i..i + from.len()], &from) {
+            add(&mut out, &to);
+            i += from.len();
+            done = !all;
+        } else {
+            byte(&mut out, text[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn lowercase(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c >= 65 && c <= 90 { byte(&mut out, c + 32); } else { byte(&mut out, c); }
+    }
+    return out;
+}
+
+/// Where the changed texts go: to an operation on a key, or to `decode` with
+/// the label, or to both.
+pub struct Target {
+    pub op: u8,
+    pub decoded: bool,
+}
+
+fn changed(t: &Target, label: &[u8], text: &[u8]) uses io, alloc {
+    if t.op != DECODE { plain(t.op, &text); }
+    if t.decoded { record(DECODE, &label, 8192, &text); }
+}
+
+// The delimiters around the characters of the body and `end`.
+fn body_with(t: &Target, label: &[u8], body: &[u8], end: &[u8]) uses io, alloc {
+    let inside = joined(&body, &end);
+    let text = framed(&label, &inside);
+    changed(&t, &label, &text);
+}
+
+fn around(t: &Target, label: &[u8], text: &[u8]) uses io, alloc {
+    let small = lowercase(&label);
+    let begin_end = joined(b"-----END ", &label);
+    let other_end = joined(b"-----END X", &label);
+    let first = replaced(&text, b"\n", b"\r\n", true);
+    changed(&t, &label, &first);
+    changed(&t, &label, &text[0..text.len() - 1]);
+    let line_after = joined(&text, b"\n");
+    changed(&t, &label, &line_after);
+    let space_before = joined(b" ", &text);
+    changed(&t, &label, &space_before);
+    let line_before = joined(b"\n", &text);
+    changed(&t, &label, &line_before);
+    let letter_after = joined(&text, b"x");
+    changed(&t, &label, &letter_after);
+    let two_spaces = replaced(&text, b"-----BEGIN ", b"-----BEGIN  ", true);
+    changed(&t, &label, &two_spaces);
+    let all_small = lowercase(&text);
+    changed(&t, &label, &all_small);
+    let small_label = replaced(&text, &label, &small, true);
+    changed(&t, &label, &small_label);
+    let headers = replaced(&text, b"-----\n", b"-----\nProc-Type: 4,ENCRYPTED\n\n", false);
+    changed(&t, &label, &headers);
+    let empty_line = replaced(&text, b"-----END", b"\n-----END", true);
+    changed(&t, &label, &empty_line);
+    let mismatched = replaced(&text, &begin_end, &other_end, true);
+    changed(&t, &label, &mismatched);
+    let twice = joined(&text, &text);
+    changed(&t, &label, &twice);
+}
+
+fn bodies(t: &Target, label: &[u8], text: &[u8]) uses io, alloc {
+    let body = replaced(&text[17 + label.len()..text.len() - 15 - label.len()], b"\n", b"", true);
+    let mut data = body.len();
+    while data > 0 && body[data - 1] == 61
+        decreases data
+    { data -= 1; }
+    let wrapped = lines(&body, 64);
+    body_with(&t, &label, &wrapped[0..wrapped.len() - 1], b" \n");
+    body_with(&t, &label, &body[0..data], b"\n");
+    body_with(&t, &label, &body, b"=\n");
+    body_with(&t, &label, b"", b"\n");
+    let hyphens = replaced(&body, b"+", b"-", true);
+    let url_safe = replaced(&hyphens, b"/", b"_", true);
+    body_with(&t, &label, &url_safe, b"\n");
+    let widths = [63usize, 65, 76, 16, 4];
+    for i in 0usize..5 {
+        let other = lines(&body, widths[i]);
+        body_with(&t, &label, &other, b"");
+    }
+    if body.len() > 64 { body_with(&t, &label, &body, b"\n"); }
+    // Set an unused bit of the last character.
+    let padding = body.len() - data;
+    if padding == 0 { return; }
+    let last = sextet(body[data - 1]);
+    let unused: usize = if padding == 1 { 2 } else { 4 };
+    for bit in 0usize..unused {
+        let c = ALPHABET[last | (1usize << (bit as u32))];
+        let digit: [u8; 1] = [c];
+        let other = spliced(&body, data - 1, data, &digit);
+        let broken = lines(&other, 64);
+        body_with(&t, &label, &broken, b"");
+    }
+}
+
+/// Records with changed copies of a text of the profile, `count` of them with
+/// one random byte.
+pub fn pem(r: &mut Random, t: &Target, label: &[u8], text: &[u8], count: usize) uses io, alloc {
+    around(&t, &label, &text);
+    bodies(&t, &label, &text);
+    let others = b"\n= A\r-\x00\xc3";
+    for i in 0usize..text.len() {
+        if chance(&mut r, 25) {
+            for k in 0usize..others.len() {
+                let other = spliced(&text, i, i + 1, &others[k..k + 1]);
+                changed(&t, &label, &other);
+            }
+            let less = spliced(&text, i, i + 1, b"");
+            changed(&t, &label, &less);
+        }
+    }
+    for _i in 0usize..count {
+        let drawn = drawn_byte(&mut r);
+        let c: [u8; 1] = [drawn];
+        let at = below(&mut r, text.len());
+        let other = spliced(&text, at, at + 1, &c);
+        changed(&t, &label, &other);
+    }
+}

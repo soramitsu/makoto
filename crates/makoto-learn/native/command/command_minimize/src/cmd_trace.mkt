@@ -1,0 +1,878 @@
+use cmd_json::{member, put};
+use cmd_order::{same, sorted};
+use cmd_value::{
+    after,
+    contents,
+    count,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_text,
+    put_uint,
+    tag,
+    unsigned,
+};
+use ml_text::{before, equal, is_digit};
+use ml_vec::{extend, push};
+
+const NOWHERE: Span = Span { start: 0, end: 0 };
+
+/// Where a search looks. A box has a list of lower and one of upper ends, and a pool has a
+/// number of rows.
+#[derive(Copy)]
+struct Domain {
+    pool: bool,
+    size: u64,
+    min: usize,
+    max: usize,
+}
+
+fn text_at(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match contents(&v, k) {
+        Some(x) => {
+            b.text(&v.bytes[x.start..x.end]);
+        }
+        None => {}
+    }
+}
+
+/// Append a message in which `name` stands between back quotes.
+fn quote(prefix: &[u8], name: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    b.text(&prefix);
+    b.text(" `");
+    b.text(&name);
+    b.byte(96);
+}
+
+/// The text of the entry `key` of node `k`.
+fn text_member(v: &Value, k: usize, key: &[u8]) -> Option<Span> {
+    match member(&v, k, &key) {
+        Some(i) => if tag(&v, i) == 6 { contents(&v, i) } else { None },
+        None => None,
+    }
+}
+
+fn says(v: &Value, k: usize, key: &[u8], text: &[u8]) -> bool {
+    match text_member(&v, k, &key) {
+        Some(x) => {
+            x.start <= x.end && x.end <= v.bytes.len() && equal(&v.bytes[x.start..x.end], &text)
+        }
+        None => false,
+    }
+}
+
+fn is_field(key: &[u8], row: bool) -> bool {
+    if row {
+        return equal(&key, "index") || equal(&key, "input") || equal(&key, "value");
+    }
+    if equal(&key, "schema") || equal(&key, "item") || equal(&key, "teacher_model") {
+        return true;
+    }
+    if equal(&key, "input_types") || equal(&key, "output_type") || equal(&key, "guide") {
+        return true;
+    }
+    equal(&key, "domain") || equal(&key, "observations") || equal(&key, "outside_domain")
+}
+
+/// Refuse the first key in byte order that a map of this kind does not have.
+fn familiar(v: &Value, k: usize, row: bool, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut worst: Option<Span> = None;
+    let mut i = k +% 1;
+    for entry in 0..count(&v, k) {
+        let x = if i < v.nodes.len() { v.nodes[i].key } else { NOWHERE };
+        if x.start <= x.end && x.end <= v.bytes.len() {
+            let known = is_field(&v.bytes[x.start..x.end], row);
+            if !known && earlier(&v, x, worst) {
+                worst = Some(x);
+            }
+        }
+        i = after(&v, i);
+    }
+    match worst {
+        None => true,
+        Some(x) => {
+            if x.start <= x.end && x.end <= v.bytes.len() {
+                quote("unknown field", &v.bytes[x.start..x.end], &mut why);
+            }
+            false
+        }
+    }
+}
+
+fn earlier(v: &Value, x: Span, y: Option<Span>) -> bool {
+    let n = v.bytes.len();
+    match y {
+        None => true,
+        Some(z) => {
+            if x.start > x.end || x.end > n || z.start > z.end || z.end > n {
+                return false;
+            }
+            before(&v.bytes[x.start..x.end], &v.bytes[z.start..z.end])
+        }
+    }
+}
+
+/// Whether `s` spells an integer as the language prints it: no plus sign, no leading zero and no
+/// minus zero.
+fn plain(s: &[u8]) -> bool {
+    let n: usize = s.len();
+    if n == 0 {
+        return false;
+    }
+    let from: usize = if s[0] == 45 { 1 } else { 0 };
+    if from == n || (s[from] == 48 && n > 1) {
+        return false;
+    }
+    for i in from..n {
+        if !is_digit(s[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The spelling of the integer at node `k`.
+fn integer(v: &Value, k: usize) -> Option<Span> {
+    if tag(&v, k) != 6 {
+        return None;
+    }
+    match contents(&v, k) {
+        Some(x) => {
+            if x.start <= x.end && x.end <= v.bytes.len() && plain(&v.bytes[x.start..x.end]) {
+                return Some(x);
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+/// Whether the integer `a` is above the integer `b`, both spelled plainly.
+fn above(a: &[u8], b: &[u8]) -> bool {
+    let negative = a.len() > 0 && a[0] == 45;
+    if negative != (b.len() > 0 && b[0] == 45) {
+        return !negative;
+    }
+    if a.len() != b.len() {
+        return (a.len() > b.len()) != negative;
+    }
+    if negative { before(&a, &b) } else { before(&b, &a) }
+}
+
+fn exceeds(v: &Value, a: Span, b: Span) -> bool {
+    let n = v.bytes.len();
+    if a.start > a.end || a.end > n || b.start > b.end || b.end > n {
+        return false;
+    }
+    above(&v.bytes[a.start..a.end], &v.bytes[b.start..b.end])
+}
+
+/// Whether the integer at node `i` is above the one at node `j`. A null is an open end.
+fn beyond(v: &Value, i: usize, j: usize) -> bool {
+    match integer(&v, i) {
+        None => false,
+        Some(a) => match integer(&v, j) {
+            None => false,
+            Some(b) => exceeds(&v, a, b),
+        },
+    }
+}
+
+/// Whether node `k` is a list of integers, or of integers and nulls.
+fn integers(v: &Value, k: usize, open: bool) -> bool {
+    if tag(&v, k) != 7 {
+        return false;
+    }
+    let mut i = k +% 1;
+    for entry in 0..count(&v, k) {
+        let null = open && i < v.nodes.len() && tag(&v, i) == 0;
+        if !null && integer(&v, i) == None {
+            return false;
+        }
+        i = after(&v, i);
+    }
+    true
+}
+
+/// The domain at node `k`, or none if the file does not describe one.
+fn domain(v: &Value, k: usize) -> Option<Domain> {
+    if says(&v, k, "kind", "box") {
+        return intervals(&v, k);
+    }
+    if text_member(&v, k, "kind") == None || text_member(&v, k, "digest") == None {
+        return None;
+    }
+    let size = match member(&v, k, "rows") {
+        Some(i) => if tag(&v, i) == 4 { unsigned(&v, i) } else { None },
+        None => None,
+    };
+    match size {
+        Some(n) => Some(Domain { pool: true, size: n, min: 0, max: 0 }),
+        None => None,
+    }
+}
+
+fn intervals(v: &Value, k: usize) -> Option<Domain> {
+    let min = match member(&v, k, "min") {
+        Some(i) => i,
+        None => {
+            return None;
+        }
+    };
+    let max = match member(&v, k, "max") {
+        Some(i) => i,
+        None => {
+            return None;
+        }
+    };
+    let n = count(&v, min);
+    if n == 0 || n != count(&v, max) || !integers(&v, min, true) || !integers(&v, max, true) {
+        return None;
+    }
+    // Every entry is one node.
+    for i in 0..n {
+        if beyond(&v, min +% 1 +% i, max +% 1 +% i) {
+            return None;
+        }
+    }
+    Some(Domain { pool: false, size: 0, min: min, max: max })
+}
+
+fn covers(v: &Value, d: Domain, input: usize) -> bool {
+    for i in 0..count(&v, input) {
+        let x = input +% 1 +% i;
+        if beyond(&v, d.min +% 1 +% i, x) || beyond(&v, x, d.max +% 1 +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Refuse a file in which the entry `key` is not a text.
+fn texts(v: &Value, key: &[u8], why: &mut Buffer) -> bool
+    uses alloc
+{
+    if text_member(&v, 0, &key) == None {
+        quote("invalid", &key, &mut why);
+        return false;
+    }
+    true
+}
+
+fn typed(v: &Value, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let good = match member(&v, 0, "input_types") {
+        Some(k) => all_texts(&v, k),
+        None => false,
+    };
+    if !good {
+        why.text("invalid `input_types`");
+    }
+    good
+}
+
+fn all_texts(v: &Value, k: usize) -> bool {
+    if tag(&v, k) != 7 {
+        return false;
+    }
+    let mut i = k +% 1;
+    for entry in 0..count(&v, k) {
+        if tag(&v, i) != 6 {
+            return false;
+        }
+        i = after(&v, i);
+    }
+    true
+}
+
+/// Whether the guide is missing or null.
+fn unguided(v: &Value) -> bool {
+    match member(&v, 0, "guide") {
+        Some(k) => tag(&v, k) == 0,
+        None => true,
+    }
+}
+
+/// Check everything but the rows.
+fn heading(v: &Value, why: &mut Buffer) -> Option<Domain>
+    uses alloc
+{
+    if tag(&v, 0) != 8 {
+        why.text("not a saved search");
+        return None;
+    }
+    if !says(&v, 0, "schema", "makoto.learn.observations.v1") {
+        why.text("expected the schema makoto.learn.observations.v1");
+        return None;
+    }
+    let fine = familiar(&v, 0, false, &mut why);
+    if !fine {
+        return None;
+    }
+    if !unguided(&v) {
+        let guided = texts(&v, "guide", &mut why);
+        if !guided {
+            return None;
+        }
+    }
+    let place = match member(&v, 0, "domain") {
+        Some(k) => domain(&v, k),
+        None => None,
+    };
+    if place == None {
+        why.text("invalid `domain`");
+        return None;
+    }
+    let named = signature(&v, &mut why);
+    if !named {
+        return None;
+    }
+    place
+}
+
+fn signature(v: &Value, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let item = texts(&v, "item", &mut why);
+    if !item {
+        return false;
+    }
+    let model = texts(&v, "teacher_model", &mut why);
+    if !model {
+        return false;
+    }
+    let inputs = typed(&v, &mut why);
+    if !inputs {
+        return false;
+    }
+    texts(&v, "output_type", &mut why)
+}
+
+/// Read a row. Whether an earlier row has the same input is tested later.
+fn row(v: &Value, k: usize, d: Domain, within: bool, why: &mut Buffer) -> Option<Row>
+    uses alloc
+{
+    if tag(&v, k) != 8 {
+        why.text("expected an object");
+        return None;
+    }
+    let fine = familiar(&v, k, true, &mut why);
+    if !fine {
+        return None;
+    }
+    let value = match member(&v, k, "value") {
+        Some(i) => integer(&v, i),
+        None => None,
+    };
+    let mut out = Row { index: None, input: 0, value: NOWHERE };
+    match value {
+        Some(x) => {
+            out.value = x;
+        }
+        None => {
+            why.text("the value needs a plain decimal string");
+            return None;
+        }
+    }
+    match member(&v, k, "input") {
+        Some(i) => {
+            if !integers(&v, i, false) {
+                why.text("the input needs plain decimal strings");
+                return None;
+            }
+            out.input = i;
+        }
+        None => {}
+    }
+    match member(&v, k, "index") {
+        Some(i) => {
+            out.index = unsigned(&v, i);
+            if out.index == None {
+                why.text("the index needs a nonnegative integer");
+                return None;
+            }
+        }
+        None => {}
+    }
+    let placed = belongs(&v, out, d, within, &mut why);
+    if placed { Some(out) } else { None }
+}
+
+/// Whether a row is on its side of the domain.
+fn belongs(v: &Value, x: Row, d: Domain, within: bool, why: &mut Buffer) -> bool
+    uses alloc
+{
+    match x.index {
+        Some(i) => {
+            if !d.pool || !within {
+                why.text("the row does not match the kind of domain");
+                return false;
+            }
+            if i >= d.size {
+                why.text("the index is outside the pool");
+                return false;
+            }
+            true
+        }
+        None => {
+            if d.pool || x.input == 0 {
+                why.text("the row does not match the kind of domain");
+                return false;
+            }
+            let n = count(&v, d.min);
+            if count(&v, x.input) != n {
+                why.text("expected ");
+                why.uint(n as u64);
+                why.text(" coordinates");
+                return false;
+            }
+            if covers(&v, d, x.input) != within {
+                why.text("the input is ");
+                if within {
+                    why.text("outside");
+                } else {
+                    why.text("inside");
+                }
+                why.text(" the saved domain");
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Start the message about row `i`.
+fn locate(within: bool, i: usize, why: &mut Buffer)
+    uses alloc
+{
+    if within {
+        why.text("observations");
+    } else {
+        why.text("outside_domain");
+    }
+    why.text(" row ");
+    why.uint(i as u64);
+    why.text(": ");
+}
+
+/// Read one of the two lists of rows.
+fn gather(v: &Value, d: Domain, within: bool, rows: &mut Vec<Row>, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let found = if within {
+        member(&v, 0, "observations")
+    } else {
+        member(&v, 0, "outside_domain")
+    };
+    let k = match found {
+        Some(i) => i,
+        None => 0,
+    };
+    if tag(&v, k) != 7 {
+        if within {
+            why.text("invalid `observations`");
+        } else {
+            why.text("invalid `outside_domain`");
+        }
+        return false;
+    }
+    let mut i = k +% 1;
+    for n in 0..count(&v, k) {
+        let mut problem = Buffer::new();
+        let next = row(&v, i, d, within, &mut problem);
+        match next {
+            Some(x) => {
+                let done = push(&mut rows, x);
+                if done != Ok(()) {
+                    why.full = true;
+                    return false;
+                }
+            }
+            None => {
+                locate(within, n, &mut why);
+                why.text(&problem.data);
+                return false;
+            }
+        }
+        i = after(&v, i);
+    }
+    true
+}
+
+/// What tells two rows apart. An index identifies a row of a pool even when its features repeat.
+fn identity(v: &Value, x: Row, b: &mut Buffer)
+    uses alloc
+{
+    match x.index {
+        Some(i) => {
+            b.uint(i);
+        }
+        None => {
+            for i in 0..count(&v, x.input) {
+                text_at(&v, x.input +% 1 +% i, &mut b);
+                b.byte(44);
+            }
+        }
+    }
+}
+
+/// The first row that measured the input of an earlier one, or the number of rows.
+fn repeated(v: &Value, rows: &[Row]) -> Result<usize, Error>
+    uses alloc
+{
+    let mut keys = Buffer::new();
+    let mut spans: Vec<Span> = vec_new();
+    for i in 0..rows.len() {
+        let start = keys.data.len();
+        identity(&v, rows[i], &mut keys);
+        push(&mut spans, Span { start: start, end: keys.data.len() })?;
+    }
+    let bytes = keys.finish()?;
+    let order = sorted(&bytes, &spans)?;
+    // Equal keys keep their order, so the second of them is the first repetition.
+    let mut first = rows.len();
+    for i in 0..order.len() {
+        if i > 0 {
+            let a = order[i - 1];
+            let b = order[i];
+            if b < first && a < spans.len() && b < spans.len() && same(&bytes, spans[a], spans[b]) {
+                first = b;
+            }
+        }
+    }
+    Ok(first)
+}
+
+fn lowest(v: &Value, rows: &[Row], n: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for i in 0..rows.len() {
+        if i < n {
+            match best {
+                None => {
+                    best = Some(i);
+                }
+                Some(j) => {
+                    if j < rows.len() && exceeds(&v, rows[j].value, rows[i].value) {
+                        best = Some(i);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn collect(v: &Value, why: &mut Buffer) -> Option<Trace> {
+    if v.nodes.len() == 0 {
+        return None;
+    }
+    let found = heading(&v, &mut why);
+    let d = match found {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let mut rows: Vec<Row> = vec_new();
+    let mut problem = Buffer::new();
+    let mut good = gather(&v, d, true, &mut rows, &mut problem);
+    let inside = rows.len();
+    if good {
+        good = gather(&v, d, false, &mut rows, &mut problem);
+    }
+    // The rows before a refused one were tested first.
+    let twice = repeated(&v, &rows);
+    match twice {
+        Ok(i) => {
+            if i < rows.len() {
+                locate(i < inside, if i < inside { i } else { i -% inside }, &mut why);
+                why.text("the input was already measured in an earlier row");
+                return None;
+            }
+        }
+        Err(_) => {
+            why.full = true;
+            return None;
+        }
+    }
+    if !good {
+        why.text(&problem.data);
+        why.full = why.full || problem.full;
+        return None;
+    }
+    let best = lowest(&v, &rows, inside);
+    Some(Trace { rows: rows, inside: inside, best: best })
+}
+
+/// The texts of a list with a comma and a space between them.
+fn join(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut i = k +% 1;
+    for entry in 0..count(&v, k)
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if entry > 0 {
+            b.text(", ");
+        }
+        text_at(&v, i, &mut b);
+        i = after(&v, i);
+    }
+}
+
+/// Where a row was measured.
+fn spot(v: &Value, x: Row, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match x.index {
+        Some(i) => {
+            b.text("input row ");
+            b.uint(i);
+        }
+        None => {}
+    }
+    if x.input == 0 {
+        return;
+    }
+    if x.index != None {
+        b.byte(32);
+    }
+    b.byte(91);
+    join(&v, x.input, &mut b);
+    b.byte(93);
+}
+
+fn span(v: &Value, x: Span, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if x.start <= x.end && x.end <= v.bytes.len() {
+        b.text(&v.bytes[x.start..x.end]);
+    }
+}
+
+fn member_text(v: &Value, key: &[u8], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match member(&v, 0, &key) {
+        Some(k) => text_at(&v, k, &mut b),
+        None => {}
+    }
+}
+
+fn title(v: &Value, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    member_text(&v, "item", &mut b);
+    b.byte(40);
+    match member(&v, 0, "input_types") {
+        Some(k) => join(&v, k, &mut b),
+        None => {}
+    }
+    b.text(") -> ");
+    member_text(&v, "output_type", &mut b);
+    b.byte(10);
+}
+
+/// Append what a part holds. Parts keep the copies of the interpreter small, which copies the
+/// contents of a buffer each time it grows.
+fn flush(out: &mut Vec<u8>, part: Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let s = part.finish()?;
+    extend(&mut out, &s)
+}
+
+pub fn table(v: &Value, t: &Trace) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = vec_new();
+    let done = tell(&v, &t, &mut out);
+    match done {
+        Ok(_) => Ok(out),
+        // Only a reservation can fail.
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn tell(v: &Value, t: &Trace, out: &mut Vec<u8>) -> Result<(), Error>
+    uses alloc
+{
+    let mut head = Buffer::new();
+    title(&v, &mut head);
+    flush(&mut out, head)?;
+    for i in 0..t.rows.len() {
+        let mut part = Buffer::new();
+        line(&v, i, t.rows[i], i < t.inside, t.best == Some(i), &mut part);
+        flush(&mut out, part)?;
+    }
+    let mut end = Buffer::new();
+    match t.best {
+        Some(i) => {
+            if i < t.rows.len() {
+                summary(&v, i, t.rows[i], t.inside, &mut end);
+            }
+        }
+        None => end.text("No measurements in the domain.\n"),
+    }
+    flush(&mut out, end)?;
+    Ok(())
+}
+
+fn line(v: &Value, i: usize, x: Row, inside: bool, best: bool, b: &mut Buffer)
+    uses alloc
+{
+    if inside {
+        b.byte(if best { 42 } else { 32 });
+        b.aligned((i +% 1) as u64, 5);
+        b.text("  ");
+    } else {
+        b.text("outside ");
+    }
+    spot(&v, x, &mut b);
+    b.text(" -> ");
+    span(&v, x.value, &mut b);
+    b.byte(10);
+}
+
+fn summary(v: &Value, i: usize, x: Row, n: usize, b: &mut Buffer)
+    uses alloc
+{
+    b.text("Best measured output ");
+    span(&v, x.value, &mut b);
+    b.text(" at ");
+    spot(&v, x, &mut b);
+    b.text(", evaluation ");
+    b.uint((i +% 1) as u64);
+    b.text(" of ");
+    b.uint(n as u64);
+    b.text(".\n");
+}
+
+/// Encode a row, with its place among the evaluations when `evaluation` is one.
+fn measurement(v: &Value, x: Row, evaluation: Option<usize>, b: &mut Buffer)
+    uses alloc
+{
+    let optional: usize = (if x.index == None { 0usize } else { 1 })
+        + (if x.input == 0 { 0usize } else { 1 })
+        + (if evaluation == None { 0usize } else { 1 });
+    put_map(&mut b, optional + 1);
+    match evaluation {
+        Some(i) => {
+            put_key(&mut b, "evaluation");
+            put_uint(&mut b, i as u64);
+        }
+        None => {}
+    }
+    match x.index {
+        Some(i) => {
+            put_key(&mut b, "index");
+            put_uint(&mut b, i);
+        }
+        None => {}
+    }
+    if x.input != 0 {
+        put_key(&mut b, "input");
+        put(&v, x.input, &mut b);
+    }
+    put_key(&mut b, "value");
+    if x.value.start <= x.value.end && x.value.end <= v.bytes.len() {
+        put_text(&mut b, &v.bytes[x.value.start..x.value.end]);
+    }
+}
+
+/// Append the entry `key` with a list of the rows from `from` up to `to`.
+fn measurements(
+    v: &Value,
+    rows: &[Row],
+    key: &[u8],
+    from: usize,
+    to: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut head = Buffer::new();
+    put_key(&mut head, &key);
+    if from > to || to > rows.len() {
+        put_list(&mut head, 0);
+        return flush(&mut out, head);
+    }
+    put_list(&mut head, to - from);
+    flush(&mut out, head)?;
+    for i in from..to
+        invariant to <= rows.len()
+    {
+        let mut part = Buffer::new();
+        measurement(&v, rows[i], None, &mut part);
+        flush(&mut out, part)?;
+    }
+    Ok(())
+}
+
+/// Write an entry of the file as it is.
+fn same_entry(v: &Value, key: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    match member(&v, 0, &key) {
+        Some(k) => put(&v, k, &mut b),
+        None => put_null(&mut b),
+    }
+}
+
+pub fn report(v: &Value, t: &Trace) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = vec_new();
+    let done = encode(&v, &t, &mut out);
+    match done {
+        Ok(_) => Ok(out),
+        // Only a reservation can fail.
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn encode(v: &Value, t: &Trace, out: &mut Vec<u8>) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "report");
+    put_map(&mut b, 11);
+    put_key(&mut b, "best");
+    match t.best {
+        Some(i) => {
+            if i < t.rows.len() {
+                measurement(&v, t.rows[i], Some(i), &mut b);
+            }
+        }
+        None => put_null(&mut b),
+    }
+    same_entry(&v, "domain", &mut b);
+    put_key(&mut b, "evaluations");
+    put_uint(&mut b, t.inside as u64);
+    same_entry(&v, "guide", &mut b);
+    same_entry(&v, "input_types", &mut b);
+    same_entry(&v, "item", &mut b);
+    flush(&mut out, b)?;
+    measurements(&v, &t.rows, "observations", 0, t.inside, &mut out)?;
+    let mut middle = Buffer::new();
+    same_entry(&v, "output_type", &mut middle);
+    flush(&mut out, middle)?;
+    measurements(&v, &t.rows, "outside_domain", t.inside, t.rows.len(), &mut out)?;
+    let mut end = Buffer::new();
+    same_entry(&v, "schema", &mut end);
+    same_entry(&v, "teacher_model", &mut end);
+    flush(&mut out, end)?;
+    Ok(())
+}

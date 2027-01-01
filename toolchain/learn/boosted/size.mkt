@@ -1,0 +1,92 @@
+// Count the standardized Makoto expression with x0..x5 and prefix v.
+// Every node in a fitted tree is live. Sum the text of both arms and
+// charge three operations on the longer execution path per branch.
+#[derive(Copy)]
+struct Expression {
+    bytes: usize,
+    low: i64,
+    high: i64,
+}
+
+fn expression(tree: &[u64], offset: u8) -> Expression {
+    let mut text = Expression { bytes: 0, low: i64::MAX, high: i64::MIN };
+    for i in 0usize..(tree[0] as usize) {
+        let at = 1+4*i;
+        let value = tree[at+1] as% i64;
+        if tree[at] == 255 {
+            let leaf = value-(offset as i64);
+            text.bytes += cost::literal(leaf);
+            if leaf < text.low { text.low = leaf; }
+            if leaf > text.high { text.high = leaf; }
+        } else {
+            // if xN <= Ti64 { A } else { B }
+            assert tree[at] < 6;
+            text.bytes += 24+cost::literal(value);
+        }
+    }
+    text
+}
+
+pub fn single(tree: &[u64], offset: u8) -> u64 {
+    let text = expression(&tree,offset);
+    cost::finish(text.bytes,3*nodes::depth(&tree),text.low,text.high,offset)
+}
+
+pub fn depth(model: &[u64]) -> usize {
+    let mut deepest = 0usize;
+    for i in 0usize..(model[1] as usize) {
+        let at = 2+29*i;
+        let d = nodes::depth(&model[at..at+29]);
+        if d > deepest { deepest = d; }
+    }
+    deepest
+}
+
+// The leaves are signed corrections even on unsigned tasks. Allow
+// cancellation only after checking each intermediate sum in order.
+pub fn boosted(model: &[u64], offset: u8) -> Option<u64> {
+    let bias = model[0] as% i64;
+    let mut low = bias as i128;
+    let mut high = low;
+    let mut latency = 0usize;
+    let mut bytes = 0usize;
+    if bias != 0 || model[1] == 0 { bytes = cost::literal(bias); }
+    for i in 0usize..(model[1] as usize) {
+        let at = 2+29*i;
+        let text = expression(&model[at..at+29],0);
+        low += text.low as i128;
+        high += text.high as i128;
+        if low < i64::MIN as i128 || high > i64::MAX as i128 { return None; }
+        if bytes != 0 { bytes += 3; latency += 1; }
+        bytes += 2+text.bytes;
+        latency += 3*nodes::depth(&model[at..at+29]);
+    }
+    Some(cost::finish(bytes,latency,low as i64,high as i64,offset))
+}
+
+#[test]
+fn literal_arms_bias_and_partial_sum_checks() {
+    let mut tree = [0u64;29];
+    nodes::leaf(&mut tree,125);
+    nodes::leaf(&mut tree,129);
+    nodes::branch(&mut tree,5,1,0,1);
+    // if x5 <= 1i64 { -3i64 } else { 1i64 }
+    assert single(&tree,128) == (37u64 << 32)+3;
+    let mut model = [0u64;234];
+    assert boosted(&model,0) == Some(4u64 << 32);
+    model[1] = 6;
+    tree[2] = 0;
+    tree[6] = 1;
+    for i in 0usize..6 {
+        tree[9] = i as u64;
+        for j in 0usize..29 { model[2+29*i+j] = tree[j]; }
+    }
+    // Six 38-byte parenthesized stumps and five " + " separators.
+    assert boosted(&model,0) == Some((243u64 << 32)+23);
+    assert depth(&model) == 1;
+    model[0] = (-2i64) as% u64;
+    assert boosted(&model,128) == Some((251u64 << 32)+24);
+    assert boosted(&model,0) == Some((303u64 << 32)+26);
+    model[0] = i64::MAX as u64;
+    assert boosted(&model,0) == None;
+}

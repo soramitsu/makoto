@@ -1,0 +1,93 @@
+// Shared package loop for teacher-based learning. Reports are made from
+// the winning attempt, even if the final trial was a different version.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use lpkg_options::Options;
+use lref_trial::refuse;
+use ltrain_attempt::Winner;
+use ltrain_package::Plan;
+use ltrain_selection::Trials;
+use src_object::Object;
+use models::Node;
+use models::Term;
+
+fn publish(r: &mut Reporter, destination: &[u8], o: &Options, t: &Loaded, plan: &Plan,
+           nodes: &[Node], terms: &[Term], d: &mut Doc, trials: &Trials, w: &mut Winner) -> i32 uses alloc,env,fs,io {
+    let ranks = ltrain_selection::ranks(&trials,trials.winner);
+    w.checked.model = ltrain_fit::model(&mut d,&plan.fit,&nodes,&terms,&ranks);
+    let mut problem: Vec<u8> = vec_new();
+    let report = ltrain_report::make(&mut d,&o,&trials,&w.checked,
+                                    &plan.origin.model,&plan.contract,&mut problem);
+    if report == NONE { return refuse(&mut r,&problem); }
+    let mut description: Vec<u8> = vec_new();
+    if w.checked.equivalence != NONE {
+        let desc = lcmp_claim::description(&d,w.checked.equivalence); put(&mut description,&desc);
+    }
+    let mut ns: Vec<u8> = vec_new();
+    let mut speedup: Vec<u8> = vec_new();
+    if trials.native {
+        let ratio = cert_value::find(&d,w.timing,b"speedup");
+        let bits = match ltrain_selection::time_of(&d,ratio) { Some(value) => value, None => 0u64, };
+        let duration = lref_measure::fixed(trials.best,3); put(&mut ns,&duration);
+        let gain = lref_measure::fixed(bits,2); put(&mut speedup,&gain);
+    }
+    let summary = match ltrain_summary::human(&d,report,&destination,&description,&ns,&speedup) {
+        Some(words) => words,
+        None => { return refuse(&mut r,b"incomplete Learn report"); },
+    };
+    let saved = ltrain_report::saved(&d,report);
+    let why = lpkg_publish::publish(&plan.origin.root,&destination,&t.g.files,&w.version,&saved,b"",b"");
+    if why.len() > 0 {
+        let message = lpkg_publish::unpublished(&destination,&why);
+        return refuse(&mut r,&message);
+    }
+    if r.json {
+        let record = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,record,b"output",&destination);
+        cert_value::member(&mut d,record,b"report",report);
+        lref_output::record(&r,&mut d,b"learn",record);
+    } else { cmd_report::text(&r,&summary); }
+    0
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let o = lpkg_options::parse(&f.rest);
+    if o.problem.len() != 0 { cmd_help::usage(&o.problem); return 2; }
+    let mut problem: Vec<u8> = vec_new();
+    let mut claim = lcmp_claim::claim();
+    if o.equivalence.len() != 0 && !lcmp_options::scope(&o.equivalence,&mut claim,&mut problem) {
+        return refuse(&mut r,&problem);
+    }
+    let mut destination = cert_text::copy(&o.out);
+    if destination.len() == 0 {
+        let default_dir = lpkg_publish::destination(&root,&o.target_module,&o.target); put(&mut destination,&default_dir);
+    }
+    let why = lpkg_publish::output_problem(&root,&destination);
+    if why.len() != 0 {
+        let words = lpkg_publish::invalid(&destination,&why);
+        return refuse(&mut r,&words);
+    }
+    let mut t = cmd_graph::loaded();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut code = 1usize;
+    let plan = match ltrain_package::prepare(&mut r,&root,&f,&carried,&o,&mut t,&mut nodes,&mut terms,&mut code,&mut problem) {
+        Some(value) => value,
+        None => { if problem.len() > 0 { return refuse(&mut r,&problem); } return code as i32; },
+    };
+    let mut d = cert_value::new();
+    let mut trials = ltrain_fit::trials(&mut d,&plan.fit,&o);
+    let mut w = match ltrain_attempt::search(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&nodes,&terms,
+                                            &mut d,&mut trials,&mut code,&mut problem) {
+        Some(value) => value,
+        None => {
+            if problem.len() > 0 { let _reported = refuse(&mut r,&problem); }
+            return code as i32;
+        },
+    };
+    publish(&mut r,&destination,&o,&t,&plan,&nodes,&terms,&mut d,&trials,&mut w)
+}

@@ -1,0 +1,659 @@
+use ml_bounds::{bounds_of, grown, mapped};
+use ml_error::Error;
+use ml_font_face::{Face, put_name};
+use ml_geometry::{compose, inverse, swing, unmoved};
+use ml_label::{Font, Glyph, Span};
+use ml_paint::{Rule, Style};
+use ml_path::Verb;
+use ml_pdf_canvas::{decimals, magnification, put_box, put_length, put_number, unknown};
+use ml_pdf_file::put_reference;
+use ml_pdf_image::embed;
+use ml_pdf_press::press;
+use ml_pdf_resource::{FONT, OBJECT, STATE, put_blending, put_resource_name, put_resources};
+use ml_pdf_style::{LEAST, is_faint, mode_code, mode_of, reach_of, shows, steps_of};
+use ml_scene::{Device, Group, Image, Lost, Page, Text, origin, paint_mark};
+use ml_typeface::Run;
+use ml_vec::{copied, filled, push};
+
+/// Opacities from 0 to 1 in steps of 1/10000.
+const STEPS: usize = 10001;
+
+pub fn blank(places: usize, level: Level) -> Writer {
+    let mut file = File::new();
+    let catalog = file.reserve();
+    let tree = file.reserve();
+    let fonts = filled(13, 0usize);
+    let alphas = filled(20002, 0usize);
+    let mut w = Writer {
+        file: file,
+        pages: vec_new(),
+        tree: tree,
+        lost: vec_new(),
+        title: vec_new(),
+        about: vec_new(),
+        press: press(),
+        places: places,
+        level: level,
+        canvas: Canvas::new(places),
+        used: vec_new(),
+        frames: vec_new(),
+        map: unmoved(),
+        scale: 1.0,
+        sheet: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+        hidden: 0,
+        blends: false,
+        shapes: vec_new(),
+        forms: vec_new(),
+        fonts: vec_new(),
+        alphas: vec_new(),
+        origin: Point { x: 0.0, y: 0.0 },
+        first: true,
+    };
+    match fonts {
+        Ok(v) => {
+            w.fonts = v;
+        }
+        Err(_) => w.fail(),
+    }
+    match alphas {
+        Ok(v) => {
+            w.alphas = v;
+        }
+        Err(_) => w.fail(),
+    }
+    w
+}
+
+/// The entry of a table, or 0.
+fn entry(table: &[usize], i: usize) -> usize {
+    if i < table.len() { table[i] } else { 0 }
+}
+
+fn set_entry(table: &mut [usize], i: usize, x: usize) {
+    if i < table.len() {
+        table[i] = x;
+    }
+}
+
+impl Writer {
+    /// Note a refused allocation.
+    fn fail(&mut self) {
+        self.file.out.full = true;
+    }
+
+    fn check(&mut self, done: Result<(), Error>) {
+        if let Err(_) = done {
+            self.fail();
+        }
+    }
+
+    fn lose(&mut self, item: usize, what: Lost)
+        uses alloc
+    {
+        let done = push(&mut self.lost, Loss { item: item, what: what });
+        if let Err(_) = done {
+            self.fail();
+        }
+    }
+
+    /// Append the name of a resource and note its use. The number of its object is its name.
+    fn name(&mut self, kind: u64, n: usize)
+        uses alloc
+    {
+        put_resource_name(&mut self.canvas.body, kind, n);
+        self.canvas.body.byte(32);
+        let done = push(&mut self.used, (kind <<% 48) | (n as u64));
+        if let Err(_) = done {
+            self.fail();
+        }
+    }
+
+    /// Set the opacity of areas, or of lines.
+    fn alpha(&mut self, a: f64, line: bool)
+        uses alloc
+    {
+        let k = steps_of(a);
+        if k == (if line { self.canvas.now.line_alpha } else { self.canvas.now.area_alpha }) {
+            return;
+        }
+        if line {
+            self.canvas.now.line_alpha = k;
+        } else {
+            self.canvas.now.area_alpha = k;
+        }
+        if k < 10000 {
+            self.blends = true;
+        }
+        let row: usize = if line { k +% STEPS } else { k };
+        let mut n = entry(&self.alphas, row);
+        if n == 0 {
+            n = self.file.reserve();
+            set_entry(&mut self.alphas, row, n);
+            self.file.begin(n);
+            self.file.out.text("<< /Type /ExtGState ");
+            if line {
+                self.file.out.text("/CA ");
+            } else {
+                self.file.out.text("/ca ");
+            }
+            put_number(&mut self.file.out, k as% f64 / 10000.0, 4);
+            self.file.out.text(">>");
+            self.file.end();
+        }
+        self.name(STATE, n);
+        self.canvas.body.text("gs\n");
+    }
+
+    fn area(&mut self, c: Rgba)
+        uses alloc
+    {
+        self.canvas.color_area(c);
+        self.alpha(c.a, false);
+    }
+
+    /// The colours of a style, and not the rest of its line.
+    fn colors(&mut self, s: &Style)
+        uses alloc
+    {
+        if let Some(f) = s.fill {
+            self.area(f.color);
+        }
+        if let Some(t) = s.stroke {
+            self.canvas.color_line(t.color);
+            self.alpha(t.color.a, true);
+        }
+    }
+
+    fn style(&mut self, s: &Style)
+        uses alloc
+    {
+        self.colors(&s);
+        if let Some(t) = s.stroke {
+            self.canvas.set_line(&t);
+        }
+    }
+
+    fn font(&mut self, face: Face) -> usize
+        uses alloc
+    {
+        let k = rank(face);
+        let old_ = entry(&self.fonts, k);
+        if old_ != 0 {
+            return old_;
+        }
+        let n = self.file.reserve();
+        set_entry(&mut self.fonts, k, n);
+        self.file.begin(n);
+        self.file.out.text("<< /Type /Font /Subtype /Type1 /BaseFont /");
+        put_name(&mut self.file.out, face);
+        // Symbol keeps its own encoding.
+        if face != Face::Symbol {
+            self.file.out.text(" /Encoding /WinAnsiEncoding");
+        }
+        self.file.out.text(" >>");
+        self.file.end();
+        n
+    }
+
+    /// The object of the loaded font of a run.
+    fn loaded(&mut self, run: &Run) -> usize
+        uses alloc
+    {
+        let found = self.press.object(&run, &mut self.file);
+        match found {
+            Ok(n) => n,
+            Err(_) => {
+                self.fail();
+                0
+            }
+        }
+    }
+
+    /// The object of a symbol for one way of painting, or 0 for a symbol without a path.
+    fn form(&mut self, symbol: usize, mode: Mode, reach: f64) -> usize
+        uses alloc
+    {
+        for i in 0..self.forms.len() {
+            let f = self.forms[i];
+            if f.symbol == symbol && mode_code(f.mode) == mode_code(mode) && f.reach >= reach {
+                return f.object;
+            }
+        }
+        if symbol >= self.shapes.len() {
+            return 0;
+        }
+        let Some(around) = self.shapes[symbol].around else {
+            return 0;
+        };
+        // Runs with lines of nearly one width share an object.
+        let mut room: f64 = 1.0;
+        for i in 0..20usize {
+            if room < reach {
+                room = room * 2.0;
+            }
+        }
+        let mut c = Canvas::new(self.places);
+        c.paint(&self.shapes[symbol].steps, mode);
+        let mut d = Buffer::new();
+        d.text("/Type /XObject /Subtype /Form /BBox [");
+        put_box(&mut d, grown(around, room), 3);
+        d.text(" /Resources << >>");
+        let n = self.file.reserve();
+        let body = mem_replace(&mut c.body, Buffer::new());
+        self.write_stream(n, d, body);
+        let made = Form { symbol: symbol, mode: mode, reach: room, object: n };
+        let done = push(&mut self.forms, made);
+        if let Err(_) = done {
+            self.fail();
+        }
+        n
+    }
+
+    fn write_stream(&mut self, n: usize, entries: Buffer, body: Buffer)
+        uses alloc
+    {
+        if entries.full || body.full {
+            self.fail();
+            return;
+        }
+        self.file.stream(n, &entries.data, &body.data, self.level);
+    }
+
+    /// Draw the object of a symbol at one place.
+    fn mark(&mut self, form: usize, at: Point, size: f64, style: &Style)
+        uses alloc
+    {
+        self.canvas.body.text("q ");
+        if size == 1.0 {
+            self.canvas.body.text("1 0 0 1 ");
+            self.canvas.at(at.x, at.y);
+            self.canvas.body.text("cm ");
+        } else {
+            put_number(&mut self.canvas.body, size, 9);
+            self.canvas.body.text("0 0 ");
+            put_number(&mut self.canvas.body, size, 9);
+            self.canvas.at(at.x, at.y);
+            self.canvas.body.text("cm ");
+            if let Some(t) = style.stroke {
+                // The size multiplies the line too, which it must not.
+                let digits = decimals(self.places, self.scale * size);
+                self.canvas.thin_line(&t, size, digits);
+            }
+        }
+        put_resource_name(&mut self.canvas.body, OBJECT, form);
+        self.canvas.body.text(" Do Q\n");
+    }
+
+    /// The page in the present coordinates.
+    fn view(&self) -> Rect {
+        match inverse(self.map) {
+            Some(back) => mapped(self.sheet, back),
+            None => self.sheet,
+        }
+    }
+}
+
+impl Device for Writer {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        self.canvas = Canvas::new(self.places);
+        self.used = vec_new();
+        self.frames = vec_new();
+        self.lost = vec_new();
+        self.shapes = vec_new();
+        self.forms = vec_new();
+        self.map = unmoved();
+        self.scale = 1.0;
+        self.hidden = 0;
+        self.blends = false;
+        self.sheet = Rect { left: 0.0, bottom: 0.0, right: page.width, top: page.height };
+        let named = copied(&title);
+        match named {
+            Ok(v) => {
+                self.title = v;
+            }
+            Err(_) => self.fail(),
+        }
+        let told = copied(&about);
+        match told {
+            Ok(v) => {
+                self.about = v;
+            }
+            Err(_) => self.fail(),
+        }
+        if let Some(c) = page.background {
+            self.area(c);
+            self.canvas.body.text("0 0 ");
+            self.canvas.at(page.width, page.height);
+            self.canvas.body.text("re f\n");
+        }
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        // A mark may be many times as large as its symbol.
+        let mut c = Canvas::new(self.places +% 2);
+        c.steps(&verbs, &points);
+        let body = mem_replace(&mut c.body, Buffer::new());
+        match body.finish() {
+            Ok(steps) => {
+                let shape = Shape { steps: steps, around: bounds_of(&verbs, &points) };
+                let done = push(&mut self.shapes, shape);
+                if let Err(_) = done {
+                    self.fail();
+                }
+            }
+            Err(_) => self.fail(),
+        }
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        self.style(&style);
+        let mode = mode_of(&style, false);
+        // A path that is painted twice is written once and copied.
+        let mut c = Canvas::new(self.canvas.digits);
+        c.steps(&verbs, &points);
+        if c.body.full {
+            self.fail();
+        }
+        self.canvas.paint(&c.body.data, mode);
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        let mode = mode_of(&style, is_faint(&colors));
+        let form = self.form(symbol, mode, reach_of(&style, &sizes));
+        if form == 0 {
+            return;
+        }
+        if let Some(t) = style.stroke {
+            self.canvas.set_line(&t);
+        }
+        if colors.len() == 0 {
+            self.colors(&style);
+        }
+        let done = push(&mut self.used, (OBJECT <<% 48) | (form as u64));
+        if let Err(_) = done {
+            self.fail();
+        }
+        for i in 0..at.len() {
+            let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+            if size >= LEAST {
+                if i < colors.len() {
+                    let own = paint_mark(&style, colors[i]);
+                    self.colors(&own);
+                }
+                self.mark(form, at[i], size, &style);
+            }
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        // The standard asks viewers to show samples as they are, and lets them smooth or not
+        // where the file wishes it.
+        if image.smooth {
+            self.lose(item, Lost::Smoothing);
+        }
+        let made = embed(&mut self.file, &image, &samples, self.level);
+        match made {
+            Ok(m) => {
+                if m.masked {
+                    self.blends = true;
+                }
+                let r = image.place;
+                self.alpha(1.0, false);
+                self.canvas.body.text("q ");
+                self.canvas.at(r.right - r.left, 0.0);
+                self.canvas.at(0.0, r.top - r.bottom);
+                self.canvas.at(r.left, r.bottom);
+                self.canvas.body.text("cm ");
+                self.name(OBJECT, m.object);
+                self.canvas.body.text("Do Q\n");
+            }
+            // The scene has checked the size, so memory is what is left to fail.
+            Err(_) => self.fail(),
+        }
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.press.begin(item);
+        if self.hidden > 0 {
+            return;
+        }
+        if text.missing > 0 {
+            self.lose(item, Lost::Glyph);
+        }
+        self.area(text.color);
+        self.canvas.body.text("BT\n");
+        self.origin = origin(&text);
+        self.first = true;
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let run = self.press.take();
+        if self.hidden > 0 {
+            return;
+        }
+        let mut from = span.x;
+        let mut font: usize = 0;
+        if run.font > 0 {
+            font = self.loaded(&run);
+            from = from + self.press.shift(&run) * span.size;
+        } else {
+            match span.font {
+                Font::Standard(face) => {
+                    font = self.font(face);
+                    let noted = self.press.name(&run, face, glyphs.len());
+                    self.check(noted);
+                }
+                // `ml_typeface::cast` has made a run of it.
+                Font::Loaded(_) => self.fail(),
+            }
+        }
+        if font != self.canvas.now.font || span.size != self.canvas.now.size {
+            self.canvas.now.font = font;
+            self.canvas.now.size = span.size;
+            self.name(FONT, font);
+            put_length(&mut self.canvas.body, span.size, self.canvas.digits);
+            self.canvas.body.text("Tf\n");
+        }
+        let t = text.turn;
+        let step = swing(t, from, span.y);
+        let x = self.origin.x + step.x;
+        let y = self.origin.y + step.y;
+        if self.first && t.cos == 1.0 && t.sin == 0.0 {
+            self.canvas.at(x, y);
+            self.canvas.body.text("Td\n");
+        } else {
+            put_number(&mut self.canvas.body, t.cos, 9);
+            put_number(&mut self.canvas.body, t.sin, 9);
+            put_number(&mut self.canvas.body, -t.sin, 9);
+            put_number(&mut self.canvas.body, t.cos, 9);
+            self.canvas.at(x, y);
+            self.canvas.body.text("Tm\n");
+        }
+        self.first = false;
+        if run.font > 0 {
+            let shown = self.press.show(&run, &mut self.canvas.body);
+            self.check(shown);
+            return;
+        }
+        self.canvas.show(&glyphs);
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        if self.hidden == 0 {
+            self.canvas.body.text("ET\n");
+        }
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            self.hidden = self.hidden +% 1;
+            return;
+        }
+        let map = compose(group.transform, self.map);
+        if !shows(&group, map, &points) {
+            self.hidden = 1;
+            return;
+        }
+        let own = steps_of(group.opacity) < 10000;
+        let mut body = Buffer::new();
+        let mut used: Vec<u64> = vec_new();
+        let now = self.canvas.now;
+        if own {
+            body = mem_replace(&mut self.canvas.body, Buffer::new());
+            used = mem_replace(&mut self.used, vec_new());
+            self.canvas.now = unknown();
+        } else {
+            self.canvas.body.text("q\n");
+        }
+        let frame = Frame {
+            own: own,
+            opacity: group.opacity,
+            body: body,
+            used: used,
+            now: now,
+            digits: self.canvas.digits,
+            map: self.map,
+            scale: self.scale,
+        };
+        let done = push(&mut self.frames, frame);
+        if let Err(_) = done {
+            self.fail();
+        }
+        self.canvas.concat(&group.transform);
+        self.map = map;
+        self.scale = self.scale * magnification(&group.transform);
+        self.canvas.digits = decimals(self.places, self.scale);
+        if let Some(rule) = group.clip {
+            self.canvas.steps(&verbs, &points);
+            if rule == Rule::EvenOdd {
+                self.canvas.body.text("W* n\n");
+            } else {
+                self.canvas.body.text("W n\n");
+            }
+        }
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        if self.hidden > 0 {
+            self.hidden = self.hidden - 1;
+            return;
+        }
+        let n = self.frames.len();
+        if n == 0 {
+            return;
+        }
+        let mut f = vec_remove(&mut self.frames, n - 1);
+        self.map = f.map;
+        self.scale = f.scale;
+        self.canvas.digits = f.digits;
+        self.canvas.now = f.now;
+        if !f.own {
+            self.canvas.body.text("Q\n");
+            return;
+        }
+        let around = mem_replace(&mut f.body, Buffer::new());
+        let body = mem_replace(&mut self.canvas.body, around);
+        let before = mem_replace(&mut f.used, vec_new());
+        let used = mem_replace(&mut self.used, before);
+        let mut d = Buffer::new();
+        d.text("/Type /XObject /Subtype /Form /BBox [");
+        put_box(&mut d, self.view(), self.canvas.digits);
+        d.byte(32);
+        put_blending(&mut d);
+        put_resources(&mut d, used);
+        let k = self.file.reserve();
+        self.write_stream(k, d, body);
+        self.alpha(f.opacity, false);
+        self.name(OBJECT, k);
+        self.canvas.body.text("Do\n");
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {
+        let body = mem_replace(&mut self.canvas.body, Buffer::new());
+        let used = mem_replace(&mut self.used, vec_new());
+        let contents = self.file.reserve();
+        self.write_stream(contents, Buffer::new(), body);
+        let mut d = Buffer::new();
+        d.text("<< /Type /Page /Parent ");
+        put_reference(&mut d, self.tree);
+        d.text(" /MediaBox [");
+        put_box(&mut d, self.sheet, self.places);
+        d.text(" /Contents ");
+        put_reference(&mut d, contents);
+        d.byte(32);
+        if self.blends {
+            put_blending(&mut d);
+        }
+        put_resources(&mut d, used);
+        d.text(" >>");
+        if d.full {
+            self.fail();
+        }
+        let n = self.file.reserve();
+        self.file.begin(n);
+        self.file.out.text(&d.data);
+        self.file.end();
+        let done = push(&mut self.pages, n);
+        if let Err(_) = done {
+            self.fail();
+        }
+    }
+}
+
+/// The place of a face in its declaration.
+fn rank(face: Face) -> usize {
+    match face {
+        Face::Helvetica => 0,
+        Face::HelveticaBold => 1,
+        Face::HelveticaOblique => 2,
+        Face::HelveticaBoldOblique => 3,
+        Face::TimesRoman => 4,
+        Face::TimesBold => 5,
+        Face::TimesItalic => 6,
+        Face::TimesBoldItalic => 7,
+        Face::Courier => 8,
+        Face::CourierBold => 9,
+        Face::CourierOblique => 10,
+        Face::CourierBoldOblique => 11,
+        Face::Symbol => 12,
+    }
+}

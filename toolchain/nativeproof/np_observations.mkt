@@ -1,0 +1,754 @@
+// Observed cells and calls that a write leaves alone. Equations of the
+// premises and the reads after a write are links between observations. A
+// conclusion is rewritten along a path of links, and the condition of every
+// link becomes a conclusion of its own.
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_frame_parts::is_spec;
+use np_frame_parts::nodes;
+use np_frames::affine;
+use np_frames::bounded;
+use np_frames::case;
+use np_frames::lengths;
+use np_frames::predicate_body;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::outer_table;
+use np_instantiate::Work;
+use np_instantiate::instance;
+use np_instantiate::one;
+use np_instantiate::spend;
+use np_instantiate::stopped;
+use np_instantiate::work_left;
+use np_instantiate::work_of;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::pop;
+use np_map::set;
+use np_num::int_value;
+use np_num::is_int;
+use np_num::lit;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_scalar_rows::scalar_rows;
+use np_term::F_GET;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::head;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::BNOT;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::NAMED_C;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_unfold::Definitions;
+
+const MAX_LINKS: usize = 384;
+
+fn nothing(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"no applicable guarded cell observations",&mut t) }
+
+// A term without goal variables' values, in its simplest form, or 0.
+pub fn norm(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut room = 8192usize;
+    let x = lengths(a,&mut room,0,&mut t);
+    if x == 0 { return 0; }
+    let mut g = np_goal::new_goal(x);
+    if !np_closed::simplify(&mut g,&mut t) { return 0; }
+    g.claim
+}
+
+// ---- Links ----------------------------------------------------------------------------------------
+
+// The conditions of link i start at `from[i]`. `known` has the pairs without
+// conditions, `norms` the simplest form of a term.
+struct Graph { a: Vec<u64>, b: Vec<u64>, from: Vec<u64>, pre: Vec<u64>, known: Table, norms: Table, w: Work }
+
+fn observed(a: u64, t: &Terms) -> bool { is_spec(a,&t) || head(&t,a) == F_GET }
+
+fn simple(g: &mut Graph, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let known = get(&g.norms,a);
+    if known != 0 { return known; }
+    let x = norm(a,&mut t);
+    if x != 0 { set(&mut g.norms,a,x); }
+    x
+}
+
+// Add a link. False when a term has no simplest form.
+fn add(g: &mut Graph, x: u64, y: u64, pre: &[u64], t: &mut Terms) -> bool uses alloc {
+    if g.a.len() >= MAX_LINKS || x == y { return true; }
+    let a = simple(&mut g,x,&mut t);
+    if a == 0 { return false; }
+    let b = simple(&mut g,y,&mut t);
+    if b == 0 { return false; }
+    if a == b { return true; }
+    let mut guards: Vec<u64> = vec_new();
+    for i in 0usize..pre.len() {
+        let p = simple(&mut g,pre[i],&mut t);
+        if p == 0 { return false; }
+        if kind(&t,p) == FALSE { return true; }
+        if kind(&t,p) != TRUE { push(&mut guards,p); }
+    }
+    // Links with different conditions between two terms all stay.
+    if get(&g.known,pair(a,b)) != 0 { return true; }
+    if guards.len() == 0 { set(&mut g.known,pair(a,b),1); }
+    push(&mut g.a,a);
+    push(&mut g.b,b);
+    push(&mut g.from,g.pre.len() as u64);
+    append(&mut g.pre,&guards);
+    true
+}
+
+fn instances(g: &mut Graph, a: u64, indexes: &[u64], outer: &Table, t: &mut Terms) -> bool uses alloc {
+    let j = arg(&t,a,0);
+    let mut inner = arg(&t,a,2);
+    let mut pres: Vec<u64> = vec_new();
+    while is_op(&t,inner,IMP) {
+        if pres.len() == 5 { return true; }
+        push(&mut pres,left(&t,inner));
+        inner = right(&t,inner);
+    }
+    if !is_op(&t,inner,EQ) { return true; }
+    let u = left(&t,inner);
+    let v = right(&t,inner);
+    if !observed(u,&t) && !observed(v,&t) { return true; }
+    for i in 0usize..indexes.len() {
+        let value = one(j,indexes[i]);
+        let x = instance(u,value,&outer,0,&mut g.w,&mut t);
+        if x == 0 && stopped(&g.w) { return false; }
+        let y = instance(v,value,&outer,0,&mut g.w,&mut t);
+        if y == 0 && stopped(&g.w) { return false; }
+        if x == 0 || y == 0 { continue; }
+        let mut pre: Vec<u64> = vec_new();
+        let mut complete = true;
+        for k in 0usize..pres.len() {
+            if !complete { continue; }
+            let p = instance(pres[k],value,&outer,0,&mut g.w,&mut t);
+            if p == 0 { if stopped(&g.w) { return false; } complete = false; } else { push(&mut pre,p); }
+        }
+        if complete { if !add(&mut g,x,y,&pre,&mut t) { return false; } }
+    }
+    true
+}
+
+fn collect(g: &mut Graph, a: u64, indexes: &[u64], outer: &Table, t: &mut Terms) -> bool uses alloc {
+    if g.a.len() >= MAX_LINKS || work_left(&g.w) == 0 { return true; }
+    let used = spend(&mut g.w);
+    if is_op(&t,a,AND) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if !collect(&mut g,x,&indexes,&outer,&mut t) { return false; }
+        return collect(&mut g,y,&indexes,&outer,&mut t);
+    }
+    if kind(&t,a) == FORALL { if kind(&t,arg(&t,a,1)) == INT_C && get(&outer,arg(&t,a,0)) == 0 { return instances(&mut g,a,&indexes,&outer,&mut t); } return true; }
+    let mut b = a;
+    let mut pre: Vec<u64> = vec_new();
+    while is_op(&t,b,IMP) {
+        if pre.len() == 5 { return true; }
+        push(&mut pre,left(&t,b));
+        b = right(&t,b);
+    }
+    if !is_op(&t,b,EQ) { return true; }
+    let x = left(&t,b);
+    let y = right(&t,b);
+    if (!observed(x,&t) && !observed(y,&t)) || !is_closed(x,&outer,192,&t) || !is_closed(y,&outer,192,&t) { return true; }
+    add(&mut g,x,y,&pre,&mut t)
+}
+
+// The reads of a list before its last writes.
+fn stores(g: &mut Graph, a: u64, t: &mut Terms) -> bool uses alloc {
+    if applies(&t,a,2) != F_GET { return true; }
+    let i = arg(&t,a,2);
+    let mut list = arg(&t,a,1);
+    for step in 0usize..12 {
+        if applies(&t,list,3) != F_UPDATE { return true; }
+        let base = arg(&t,list,1);
+        let k = arg(&t,list,2);
+        let v = arg(&t,list,3);
+        let read = seq_get(list,i,&mut t);
+        // The written value is used only where both indexes are the same.
+        // Otherwise a value of unrelated writes would connect their lists.
+        let m = simple(&mut g,i,&mut t);
+        if m == 0 { return false; }
+        let n = simple(&mut g,k,&mut t);
+        if n == 0 { return false; }
+        if m == n {
+            let zero = num(0,&mut t);
+            let size = seq_len(base,&mut t);
+            let low = le(zero,k,&mut t);
+            let high = lt(k,size,&mut t);
+            let inside = and(low,high,&mut t);
+            let same = eq(i,k,&mut t);
+            let hit = [same,inside];
+            if !add(&mut g,read,v,&hit,&mut t) { return false; }
+        }
+        let before = seq_get(base,i,&mut t);
+        let miss = [infix(NE,i,k,&mut t)];
+        if !add(&mut g,read,before,&miss,&mut t) { return false; }
+        list = base;
+    }
+    true
+}
+
+fn is_value(a: u64, t: &Terms) -> bool { let k = kind(&t,a); k == INT || k == VAR || k == CTOR || choice(k) != NO_SLOT }
+
+// A shortest path of at most ten links to a term, or to the first value for
+// 0. Returns the end and adds the conditions of the path. 0 without one.
+fn route(g: &Graph, from: u64, to: u64, out: &mut Vec<u64>, t: &Terms) -> u64 uses alloc {
+    let mut at: Vec<u64> = vec_new();
+    let mut before: Vec<u64> = vec_new();
+    let mut link: Vec<u64> = vec_new();
+    let mut far: Vec<u64> = vec_new();
+    let mut seen = new_table();
+    push(&mut at,from);
+    push(&mut before,0);
+    push(&mut link,0);
+    push(&mut far,0);
+    set(&mut seen,from,1);
+    let mut i = 0usize;
+    while i < at.len() {
+        let x = at[i];
+        let end = if to == 0 { i != 0 && is_value(x,&t) } else { x == to };
+        if end {
+            let mut steps: Vec<u64> = vec_new();
+            let mut j = i;
+            while j != 0 { push(&mut steps,link[j]); j = before[j] as usize; }
+            let mut k = steps.len();
+            while k > 0 {
+                k -= 1;
+                let e = steps[k] as usize;
+                let last = if e+1 < g.from.len() { g.from[e+1] as usize } else { g.pre.len() };
+                for p in g.from[e] as usize..last { push(&mut out,g.pre[p]); }
+            }
+            return x;
+        }
+        if far[i] < 10 {
+            for e in 0usize..g.a.len() {
+                let y = if g.a[e] == x { g.b[e] } else if g.b[e] == x { g.a[e] } else { 0u64 };
+                if y == 0 { continue; }
+                if get(&seen,y) != 0 { continue; }
+                set(&mut seen,y,1);
+                push(&mut at,y);
+                push(&mut before,i as u64);
+                push(&mut link,e as u64);
+                let next = far[i]+1;
+                push(&mut far,next);
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+// Replace equations and observations by the end of a path. 0 at a limit.
+fn rewrite(g: &Graph, a: u64, checks: &mut Vec<u64>, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    if is_op(&t,a,EQ) { if route(&g,left(&t,a),right(&t,a),&mut checks,&t) != 0 { return leaf(TRUE,&mut t); } }
+    if observed(a,&t) { let x = route(&g,a,0,&mut checks,&t); if x != 0 { return x; } }
+    let k = kind(&t,a);
+    if k != INFIX && k != NOT && k != BNOT && k != NEG && choice(k) == NO_SLOT { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let p = slot(k,xs.len(),i);
+        let x = rewrite(&g,xs[p],&mut checks,&mut room,&mut t);
+        if x == 0 { return 0; }
+        xs[p] = x;
+        i += 1;
+    }
+    mk(k,&xs,&mut t)
+}
+
+// Open the definitions of calls that are parts of propositions, as far as
+// the bound allows. 0 at a limit.
+pub fn expand(d: &Definitions, a: u64, room: &mut usize, why: &mut u64, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    if is_spec(a,&t) {
+        let body = ob_unfold::unfold_head(&d,a,&mut why,&mut t);
+        if why != 0 { return 0; }
+        if body != 0 { return expand(&d,body,&mut room,&mut why,&mut t); }
+    }
+    let k = kind(&t,a);
+    if k != INFIX && choice(k) == NO_SLOT { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let p = slot(k,xs.len(),i);
+        let x = expand(&d,xs[p],&mut room,&mut why,&mut t);
+        if x == 0 { return 0; }
+        xs[p] = x;
+        i += 1;
+    }
+    mk(k,&xs,&mut t)
+}
+
+// ---- Equal sums of indices ----------------------------------------------------------------------
+
+// The constant of a sum and the count of each other term, by its address in
+// ascending order. Terms in `zeros` do not count.
+struct Shape { good: bool, c: i128, atoms: Vec<u64>, counts: Vec<u64> }
+
+fn shape(a: u64, zeros: &[u64], t: &Terms) -> Shape uses alloc {
+    let mut out = Shape { good: false, c: 0, atoms: vec_new(), counts: vec_new() };
+    // A term with 1 for plus and 0 for minus.
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,a);
+    push(&mut todo,1);
+    let mut steps = 0usize;
+    while todo.len() > 0 {
+        let sign = pop(&mut todo);
+        let x = pop(&mut todo);
+        steps += 1;
+        if steps > 192 { return out; }
+        if contains(&zeros,x) { continue; }
+        if is_op(&t,x,ADD) || is_op(&t,x,SUB) {
+            push(&mut todo,left(&t,x));
+            push(&mut todo,sign);
+            push(&mut todo,right(&t,x));
+            push(&mut todo,if is_op(&t,x,ADD) { sign } else { 1-sign });
+            continue;
+        }
+        if kind(&t,x) == NEG { push(&mut todo,arg(&t,x,0)); push(&mut todo,1-sign); continue; }
+        if kind(&t,x) == INT {
+            let v = int_value(&t,x);
+            if !v.good { return out; }
+            let n = if sign == 1 { np_num::some(v.v) } else { np_num::neg(v.v) };
+            if !n.good { return out; }
+            let sum = np_num::add(out.c,n.v);
+            if !sum.good { return out; }
+            out.c = sum.v;
+            continue;
+        }
+        let mut i = 0usize;
+        while i < out.atoms.len() && out.atoms[i] < x { i += 1; }
+        let found = i < out.atoms.len() && out.atoms[i] == x;
+        if !found {
+            push(&mut out.atoms,x);
+            push(&mut out.counts,0);
+            let mut j = out.atoms.len()-1;
+            while j > i {
+                out.atoms[j] = out.atoms[j-1];
+                out.counts[j] = out.counts[j-1];
+                j -= 1;
+            }
+            out.atoms[i] = x;
+            out.counts[i] = 0;
+        }
+        // Counts are at most 192 and wrap below zero.
+        out.counts[i] = if sign == 1 { out.counts[i] +% 1 } else { out.counts[i] -% 1 };
+    }
+    let mut n = 0usize;
+    for i in 0usize..out.atoms.len() {
+        if out.counts[i] == 0 { continue; }
+        out.atoms[n] = out.atoms[i];
+        out.counts[n] = out.counts[i];
+        n += 1;
+    }
+    while out.atoms.len() > n { let gone = pop(&mut out.atoms); let count = pop(&mut out.counts); }
+    out.good = true;
+    out
+}
+fn same_shape(a: &Shape, b: &Shape) -> bool {
+    if !a.good || !b.good || a.c != b.c || a.atoms.len() != b.atoms.len() { return false; }
+    for i in 0usize..a.atoms.len() { if a.atoms[i] != b.atoms[i] || a.counts[i] != b.counts[i] { return false; } }
+    true
+}
+
+pub fn same_sum(a: u64, b: u64, t: &mut Terms) -> bool uses alloc {
+    let x = norm(a,&mut t);
+    if x == 0 { return false; }
+    let y = norm(b,&mut t);
+    if y == 0 { return false; }
+    let none: Vec<u64> = vec_new();
+    let u = shape(x,&none,&t);
+    let v = shape(y,&none,&t);
+    same_shape(&u,&v)
+}
+
+// Link reads of one list whose indexes are the same sum. The equation of the
+// indexes stays a condition.
+fn bridge(from: &Goal, list: &[u64], g: &mut Graph, t: &mut Terms) -> bool uses alloc {
+    let mut zeros: Vec<u64> = vec_new();
+    for i in 0usize..from.hyps.len() {
+        let mut h = from.hyps[i];
+        if kind(&t,h) == NOT { h = arg(&t,h,0); if !is_op(&t,h,NE) { continue; } }
+        else if !is_op(&t,h,EQ) { continue; }
+        let x = left(&t,h);
+        let y = right(&t,h);
+        let a = if is_int(&t,x,0) { y } else if is_int(&t,y,0) { x } else { 0u64 };
+        if a == 0 || zeros.len() >= 32 { continue; }
+        let z = simple(&mut g,a,&mut t);
+        if z == 0 { return false; }
+        push(&mut zeros,z);
+    }
+    let mut firsts: Vec<u64> = vec_new();
+    for i in 0usize..list.len() {
+        if i == 256 { break; }
+        let read = list[i];
+        if applies(&t,read,2) != F_GET { continue; }
+        let own = shape(arg(&t,read,2),&zeros,&t);
+        if !own.good { continue; }
+        let mut first = 0u64;
+        for j in 0usize..firsts.len() {
+            if first != 0 || arg(&t,firsts[j],1) != arg(&t,read,1) { continue; }
+            let other = shape(arg(&t,firsts[j],2),&zeros,&t);
+            if same_shape(&own,&other) { first = firsts[j]; }
+        }
+        if first == 0 { push(&mut firsts,read); continue; }
+        let x = arg(&t,first,2);
+        let y = arg(&t,read,2);
+        if x == y { continue; }
+        let pre = [eq(x,y,&mut t)];
+        if !add(&mut g,first,read,&pre,&mut t) { return false; }
+    }
+    true
+}
+
+// The links for the reads of the conclusion. False when a rule has a limit.
+fn observe(r: &Rules, own: &Goal, joined: bool, g: &mut Graph, t: &mut Terms) -> bool uses alloc {
+    let outer = outer_table(&own);
+    let mut list: Vec<u64> = vec_new();
+    let mut indexes: Vec<u64> = vec_new();
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(own.claim,512,&mut all,&t);
+    for i in 0usize..all.len() {
+        let a = all[i];
+        if applies(&t,a,2) != F_GET || !is_closed(a,&outer,400,&t) { continue; }
+        if list.len() < 32 { push(&mut list,a); }
+        let x = arg(&t,a,2);
+        if indexes.len() < 16 && !contains(&indexes,x) { push(&mut indexes,x); }
+        if !is_op(&t,x,ADD) { continue; }
+        for side in 1usize..3 { if indexes.len() < 16 && !contains(&indexes,arg(&t,x,side)) { push(&mut indexes,arg(&t,x,side)); } }
+    }
+    let mut ranges: Vec<u64> = vec_new();
+    for i in 0usize..own.hyps.len() {
+        let h = own.hyps[i];
+        if !collect(&mut g,h,&indexes,&outer,&mut t) { return false; }
+        let body = predicate_body(&r.d,h,&mut t);
+        if body != 0 { if !collect(&mut g,body,&indexes,&outer,&mut t) { return false; } }
+        let mut bounds: Vec<u64> = vec_new();
+        let s = ob_footprint::element_range(h,&mut bounds,&mut t);
+        if s != 0 { push(&mut ranges,s); append(&mut ranges,&bounds); }
+    }
+    let mut kept: Vec<u64> = vec_new();
+    let mut attempts = 24usize;
+    np_frame_parts::footprints(&r.d,own.claim,&ranges,&mut kept,&mut attempts,&mut t);
+    for i in 0usize..kept.len() { if !collect(&mut g,kept[i],&indexes,&outer,&mut t) { return false; } }
+    for i in 0usize..g.a.len() {
+        for side in 0usize..2 {
+            let x = if side == 0 { g.a[i] } else { g.b[i] };
+            if head(&t,x) == F_GET && list.len() < 256 && !contains(&list,x) { push(&mut list,x); }
+        }
+    }
+    if joined { if !bridge(&own,&list,&mut g,&mut t) { return false; } }
+    for i in 0usize..list.len() { if !stores(&mut g,list[i],&mut t) { return false; } }
+    true
+}
+fn new_graph() -> Graph uses alloc {
+    let k = new_table();
+    let n = new_table();
+    let g = Graph { a: vec_new(), b: vec_new(), from: vec_new(), pre: vec_new(), known: k, norms: n, w: work_of(65536) };
+    g
+}
+
+// ---- Conclusions -----------------------------------------------------------------------------------
+
+// Two sums with a common term: the other terms.
+struct Rest { good: bool, x: u64, y: u64 }
+fn common(a: u64, b: u64, t: &Terms) -> Rest {
+    let miss = Rest { good: false, x: 0, y: 0 };
+    if !is_op(&t,a,ADD) || !is_op(&t,b,ADD) { return miss; }
+    for i in 1usize..3 { for j in 1usize..3 { if arg(&t,a,i) == arg(&t,b,j) { return Rest { good: true, x: arg(&t,a,3-i), y: arg(&t,b,3-j) }; } } }
+    miss
+}
+
+const NONE: u64 = 0;
+const DONE: u64 = 1;
+const FAILED: u64 = 2;
+fn state(ok: bool) -> u64 { if ok { DONE } else { FAILED } }
+
+// Both cases of a read after a write: at the written index and elsewhere. At
+// the index the write has to be inside of the list. A common term of both
+// indexes can be cancelled, for equality and for difference.
+fn store_cases(r: &Rules, g: &Goal, left_over: usize, copied: bool, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if left_over == 0 || !is_op(&t,g.claim,EQ) { return NONE; }
+    for side in 1usize..3 {
+        let read = arg(&t,g.claim,side);
+        let other = arg(&t,g.claim,3-side);
+        if applies(&t,read,2) != F_GET { continue; }
+        let list = arg(&t,read,1);
+        let i = arg(&t,read,2);
+        if applies(&t,list,3) != F_UPDATE { continue; }
+        let s = arg(&t,list,1);
+        let k = arg(&t,list,2);
+        let v = arg(&t,list,3);
+        if i == k || (head(&t,other) == F_GET) != copied { continue; }
+        let rest = common(i,k,&t);
+        let mut p = rest.x;
+        let mut q = rest.y;
+        if !rest.good {
+            if !copied { continue; }
+            if head(&t,v) != F_GET { return NONE; }
+            if applies(&t,other,2) != F_GET || applies(&t,v,2) != F_GET { continue; }
+            p = arg(&t,other,2);
+            q = arg(&t,v,2);
+            let u1 = infix(SUB,i,k,&mut t);
+            let u2 = infix(SUB,p,q,&mut t);
+            let actual = affine(u1,&mut t);
+            let expected = affine(u2,&mut t);
+            if actual == 0 || actual != expected { continue; }
+        }
+        let mut hit = copy_goal(&g);
+        let mut miss = copy_goal(&g);
+        push(&mut hit.hyps,infix(EQ,i,k,&mut t));
+        push(&mut hit.hyps,infix(EQ,p,q,&mut t));
+        push(&mut miss.hyps,infix(NE,i,k,&mut t));
+        push(&mut miss.hyps,infix(NE,p,q,&mut t));
+        hit.claim = eq(v,other,&mut t);
+        let before = seq_get(s,i,&mut t);
+        miss.claim = eq(before,other,&mut t);
+        let mut bounds = copy_goal(&hit);
+        let zero = num(0,&mut t);
+        let size = seq_len(s,&mut t);
+        let low = le(zero,k,&mut t);
+        let high = lt(k,size,&mut t);
+        bounds.claim = and(low,high,&mut t);
+        if !checked(&r,&mut bounds,copied,&mut out,&mut t) { return FAILED; }
+        let none: Vec<u64> = vec_new();
+        if !np_cases::simplify(&mut hit,&none,&mut t) { return state(refuse_with(&mut out,hit.why)); }
+        if !np_context::simplify(&mut hit,&mut t) { return state(refuse_with(&mut out,hit.why)); }
+        if np_congruence::establish(&hit,&mut t) { let done = settled(&mut out); }
+        else {
+            if copied { if np_read_chain::conditions(&r,&mut hit,&mut t) == np_read_chain::REFUSED { return state(refuse_with(&mut out,hit.why)); } }
+            if !checked(&r,&mut hit,copied,&mut out,&mut t) { return FAILED; }
+        }
+        return state(leaf_at(&r,&mut miss,left_over-1,copied,&mut out,&mut t));
+    }
+    NONE
+}
+// The branches of a condition by numbers alone or with the frame rules.
+fn checked(r: &Rules, g: &mut Goal, numbers: bool, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if numbers { return scalar_rows(&r.d,&g,&mut out,&mut t); }
+    case(&r,&mut g,&mut out,&mut t)
+}
+
+fn normal(g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !np_open::open_frames(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let claim = norm(g.claim,&mut t);
+    if claim == 0 { return nothing(&mut out,&mut t); }
+    g.claim = claim;
+    true
+}
+
+fn leaf_at(r: &Rules, g: &mut Goal, left_over: usize, copied: bool, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !normal(&mut g,&mut out,&mut t) { return false; }
+    let first = store_cases(&r,&g,left_over,copied,&mut out,&mut t);
+    if first != NONE { return first == DONE; }
+    let mut graph = new_graph();
+    if !observe(&r,&g,false,&mut graph,&mut t) { return nothing(&mut out,&mut t); }
+    let mut checks: Vec<u64> = vec_new();
+    let mut room = 512usize;
+    let claim = rewrite(&graph,g.claim,&mut checks,&mut room,&mut t);
+    if claim == 0 { return nothing(&mut out,&mut t); }
+    g.claim = claim;
+    let mut distinct: Vec<u64> = vec_new();
+    for i in 0usize..checks.len() { if !contains(&distinct,checks[i]) { push(&mut distinct,checks[i]); } }
+    if distinct.len() > 96 { return nothing(&mut out,&mut t); }
+    if distinct.len() > 0 {
+        let mut guards = copy_goal(&g);
+        guards.claim = conj(&distinct,&mut t);
+        if !checked(&r,&mut guards,copied,&mut out,&mut t) { return false; }
+    }
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut g,&none,&mut t) { return refuse_with(&mut out,g.why); }
+    if !np_closed::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if np_congruence::establish(&g,&mut t) { return settled(&mut out); }
+    case(&r,&mut g,&mut out,&mut t)
+}
+pub fn leaf_rows(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&from);
+    leaf_at(&r,&mut g,2,false,&mut out,&mut t)
+}
+
+// An equation of cells at any index by one path of links. Every condition is
+// proved apart from the others in the same context.
+fn pointwise_at(r: &Rules, from: &Goal, joined: bool, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&from);
+    if !normal(&mut g,&mut out,&mut t) { return false; }
+    if !is_op(&t,g.claim,EQ) { return nothing(&mut out,&mut t); }
+    let x = left(&t,g.claim);
+    let y = right(&t,g.claim);
+    if head(&t,x) != F_GET && head(&t,y) != F_GET { return nothing(&mut out,&mut t); }
+    let mut graph = new_graph();
+    if !observe(&r,&g,joined,&mut graph,&mut t) { return nothing(&mut out,&mut t); }
+    let mut todo: Vec<u64> = vec_new();
+    if route(&graph,x,y,&mut todo,&t) == 0 { return nothing(&mut out,&mut t); }
+    let mut seen = new_table();
+    let before = branch_count(&out);
+    while todo.len() > 0 {
+        let p = pop(&mut todo);
+        if get(&seen,p) != 0 { continue; }
+        set(&mut seen,p,1);
+        if is_op(&t,p,AND) { push(&mut todo,left(&t,p)); push(&mut todo,right(&t,p)); }
+        else {
+            g.claim = p;
+            if np_congruence::ordered(&g,&mut t) { let done = settled(&mut out); }
+            else if !scalar_rows(&r.d,&g,&mut out,&mut t) { return false; }
+        }
+        if branch_count(&out)-before > 256 { return nothing(&mut out,&mut t); }
+    }
+    if branch_count(&out) == before { return settled(&mut out); }
+    true
+}
+pub fn pointwise(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc { pointwise_at(&r,&from,false,&mut out,&mut t) }
+// The same with links between equal sums of indexes, or the general rule.
+pub fn shift(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut own = no_branches();
+    if pointwise_at(&r,&from,true,&mut own,&mut t) { add_branches(&mut out,&own); return true; }
+    leaf_rows(&r,&from,&mut out,&mut t)
+}
+
+fn part(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let mut room = 512usize;
+    let mut why = 0u64;
+    let claim = expand(&r.d,g.claim,&mut room,&mut why,&mut t);
+    if claim == 0 { if why != 0 { return refuse_with(&mut out,why); } return nothing(&mut out,&mut t); }
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,claim);
+    let before = branch_count(&out);
+    let mut parts = 0usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        parts += 1;
+        if parts > 48 { return nothing(&mut out,&mut t); }
+        if is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); }
+        else {
+            g.claim = a;
+            if !leaf_rows(&r,&g,&mut out,&mut t) { return false; }
+        }
+        if branch_count(&out)-before > 1024 { return nothing(&mut out,&mut t); }
+    }
+    true
+}
+
+fn fits(g: &Goal, t: &Terms) -> bool {
+    if binder_count(&g) > 256 || g.hyps.len() > 256 { return false; }
+    let mut room = 65536usize;
+    if !bounded(g.claim,&mut room,0,&t) { return false; }
+    for i in 0usize..g.hyps.len() { if !bounded(g.hyps[i],&mut room,0,&t) { return false; } }
+    true
+}
+
+// One step of a copy within a list. The new cell and the cells of the steps
+// before have proofs of their own, and every index is in one of both cases.
+pub fn copy_step(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,g.claim) != FORALL { return nothing(&mut out,&mut t); }
+    if kind(&t,arg(&t,g.claim,1)) != INT_C || !fits(&g,&t) { return nothing(&mut out,&mut t); }
+    if !np_open::open_frames(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let claim = norm(g.claim,&mut t);
+    if claim == 0 { return nothing(&mut out,&mut t); }
+    g.claim = claim;
+    let done = store_cases(&r,&g,2,true,&mut out,&mut t);
+    if done == NONE { return nothing(&mut out,&mut t); }
+    done == DONE
+}
+
+pub fn matrices(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !fits(&g,&t) { return nothing(&mut out,&mut t); }
+    let mut shape_of = g.claim;
+    for i in 0usize..32 {
+        if kind(&t,shape_of) == FORALL { shape_of = arg(&t,shape_of,2); }
+        else if is_op(&t,shape_of,IMP) { shape_of = right(&t,shape_of); }
+        else { break; }
+    }
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(shape_of,512,&mut all,&t);
+    let mut seen = false;
+    let mut writes = false;
+    let mut ids: Vec<u64> = vec_new();
+    for i in 0usize..all.len() {
+        if observed(all[i],&t) { seen = true; }
+        if head(&t,all[i]) == F_UPDATE { writes = true; }
+        if kind(&t,all[i]) == VAR { if !contains(&ids,arg(&t,all[i],0)) { push(&mut ids,arg(&t,all[i],0)); } }
+    }
+    if !seen { return nothing(&mut out,&mut t); }
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            let x = arg(&t,h,side);
+            if kind(&t,x) != VAR || head(&t,arg(&t,h,3-side)) != F_UPDATE { continue; }
+            if contains(&ids,arg(&t,x,0)) { writes = true; }
+        }
+    }
+    if !writes { return nothing(&mut out,&mut t); }
+    for i in 0usize..ids.len() {
+        let mut c = 0u64;
+        for j in 0usize..binder_count(&g) { if c == 0 && g.binders[BIND*j] == ids[i] { c = g.binders[BIND*j+1]; } }
+        if c == 0 { continue; }
+        if kind(&t,c) != NAMED_C { continue; }
+        let n = np_defs::variant_count(&r.d,c);
+        if n == np_defs::NONE || n == 0 || n > 6 { continue; }
+        for j in 0usize..n {
+            let mut branch = copy_goal(&g);
+            np_guards::simplify(&mut branch,&mut t);
+            let x = ob_term::var(ids[i],&mut t);
+            let v = np_defs::variant(&r.d,c,j);
+            let fact = [eq(x,v,&mut t)];
+            if !np_cases::simplify(&mut branch,&fact,&mut t) { return refuse_with(&mut out,branch.why); }
+            if !part(&r,&mut branch,&mut out,&mut t) { return false; }
+        }
+        return true;
+    }
+    part(&r,&mut g,&mut out,&mut t)
+}

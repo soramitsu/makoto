@@ -1,0 +1,518 @@
+// Checks of `ml_series_decompose`. With an argument the program runs its own checks: refusals, and how
+// well planted trends and seasons come back. Without one it answers the requests of `verify.py`.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_log;
+mod ml_random;
+mod ml_real;
+mod ml_series;
+mod ml_series_blocks;
+mod ml_series_classical;
+mod ml_series_local;
+mod ml_series_parted;
+mod ml_series_stl;
+mod ml_series_testing;
+mod ml_series_windows;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_quantile;
+mod ml_sum;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, normal};
+use ml_error::Error;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN, max};
+use ml_series_classical::classical;
+use ml_series_local::{Local, fit_places};
+use ml_series_parted::{Parted, adjusted, strength};
+use ml_series_stl::{Options, Season, advised, several, stl};
+use ml_series_testing::{
+    Request,
+    at_end,
+    count_of,
+    number_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_number,
+    show_numbers,
+    take_request,
+};
+use ml_trig::sin;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        let done = answer(&mut b, &q);
+        match done {
+            Ok(_) => print_line(b)?,
+            Err(e) => {
+                let mut c = Buffer::new();
+                show_error(&mut c, e);
+                print_line(c)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Requests
+
+fn season_of(k: usize) -> Season {
+    if k == 0 { Season::Fixed } else { Season::Span(k) }
+}
+
+fn show_parted(b: &mut Buffer, p: &Parted) -> Result<(), Error>
+    uses alloc
+{
+    show_numbers(&mut b, &p.trend);
+    for k in 0..p.seasons.len() {
+        show_numbers(&mut b, &p.seasons[k]);
+    }
+    show_numbers(&mut b, &p.rest);
+    show_numbers(&mut b, &p.weights);
+    let whole = adjusted(&p)?;
+    show_numbers(&mut b, &whole);
+    let s = strength(&p);
+    match s {
+        Ok(v) => {
+            show_number(&mut b, v.trend);
+            show_numbers(&mut b, &v.seasons);
+        }
+        Err(_) => {
+            show_number(&mut b, NAN);
+            show_number(&mut b, NAN);
+        }
+    }
+    Ok(())
+}
+
+fn from_place(xs: &[usize], from: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..xs.len() {
+        if k >= from {
+            push(&mut out, xs[k])?;
+        }
+    }
+    Ok(out)
+}
+
+fn signed(xs: &[usize]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for k in 0..xs.len() {
+        push(&mut out, xs[k] as% i64)?;
+    }
+    Ok(out)
+}
+
+fn answer(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let c0 = count_of(&q, 0);
+    let c1 = count_of(&q, 1);
+    let which = q.which;
+    if which == 1 {
+        let l = Local { span: c0, line: c1 == 1 };
+        let mut out = filled(count_of(&q, 3), 0.0)?;
+        let places = from_place(&q.counts, 4)?;
+        let at = signed(&places)?;
+        fit_places(&at, &q.first, &q.second, l, count_of(&q, 2) as% i64, &mut out)?;
+        show_numbers(&mut b, &out);
+        return Ok(());
+    }
+    if which == 2 {
+        let p = classical(&q.first, c0, c1 == 1)?;
+        return show_parted(&mut b, &p);
+    }
+    if which == 3 {
+        let o = Options {
+            season: season_of(c1),
+            inner: count_of(&q, 2),
+            robust: count_of(&q, 3),
+            product: count_of(&q, 4) == 1,
+            trend: Local { span: count_of(&q, 5), line: count_of(&q, 6) == 1 },
+            filter: Local { span: count_of(&q, 7), line: count_of(&q, 8) == 1 },
+            reach: number_of(&q, 0),
+        };
+        let p = stl(&q.first, c0, o)?;
+        return show_parted(&mut b, &p);
+    }
+    if which == 4 {
+        let periods = from_place(&q.counts, 3)?;
+        let p = several(&q.first, &periods, season_of(c0), c1 == 1, count_of(&q, 2))?;
+        return show_parted(&mut b, &p);
+    }
+    let o = advised(c0, season_of(c1), count_of(&q, 2) == 1);
+    let v = [o.trend.span, o.filter.span, o.inner, o.robust];
+    show_counts(&mut b, &v);
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0, 2.5, 1.0, 0.5, 2.0, 3.0];
+    let gap = [1.0, NAN, 4.0, 3.0, 2.5, 1.0, 0.5, 2.0, 3.0];
+    let empty = [1.0, NAN, 4.0, 3.0, NAN, 1.0, 0.5, NAN, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0, 2.5, 1.0, 0.5, 2.0, 3.0];
+    let zero = [1.0, 2.0, 0.0, 3.0, 2.5, 1.0, 0.5, 2.0, 3.0];
+    let o = advised(3, Season::Span(7), false);
+    r.expect("a period of 1", code(classical(&good, 1, false)) == 1);
+    r.expect("less than two periods", code(classical(&good, 5, false)) == 1);
+    r.expect("two periods", code(classical(&good, 4, false)) == 0);
+    r.expect("a zero in a product", code(classical(&zero, 3, true)) == 1);
+    r.expect("an infinity", code(classical(&infinite, 3, false)) == 1);
+    r.expect("a place without a value", code(classical(&empty, 3, false)) == 1);
+    r.expect("a decomposition", code(stl(&good, 3, o)) == 0);
+    r.expect("a decomposition with a gap", code(stl(&gap, 3, o)) == 0);
+    r.expect("a period of 1", code(stl(&good, 1, o)) == 1);
+    r.expect("less than two periods", code(stl(&good, 5, o)) == 1);
+    r.expect("an infinity", code(stl(&infinite, 3, o)) == 1);
+    r.expect("a place without a value", code(stl(&empty, 3, o)) == 1);
+    let mut bad = advised(3, Season::Span(2), false);
+    r.expect("a seasonal span of 2", code(stl(&good, 3, bad)) == 1);
+    bad = o;
+    bad.inner = 0;
+    r.expect("no pass", code(stl(&good, 3, bad)) == 1);
+    bad = o;
+    bad.trend.span = 0;
+    r.expect("a trend without a span", code(stl(&good, 3, bad)) == 1);
+    bad = o;
+    bad.reach = NAN;
+    r.expect("a reach of NaN", code(stl(&good, 3, bad)) == 1);
+    bad = o;
+    bad.product = true;
+    r.expect("a zero in a product", code(stl(&zero, 3, bad)) == 1);
+    let none: [usize; 0] = [];
+    let same = [3usize, 3];
+    let one = [3usize];
+    r.expect("no period", code(several(&good, &none, Season::Fixed, false, 2)) == 1);
+    r.expect("a period twice", code(several(&good, &same, Season::Fixed, false, 2)) == 1);
+    r.expect("no round", code(several(&good, &one, Season::Fixed, false, 0)) == 1);
+    r.expect("one period", code(several(&good, &one, Season::Fixed, false, 1)) == 0);
+    let at = [0i64, 1];
+    let mut out = [0.0; 3];
+    let l = Local { span: 0, line: true };
+    let two = [1.0, 2.0];
+    let ones = [1.0, 1.0];
+    let done = fit_places(&at, &two, &ones, l, 0, &mut out);
+    r.expect("a fit without a span", code(done) == 1);
+    Ok(())
+}
+
+// Planted parts
+
+/// Print a name and a share or another number with four decimals.
+fn tell(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(32);
+    b.fixed(f64_floor(x * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+const TURN: f64 = 6.283185307179586;
+
+/// A trend, a season with the period 12 that can change, normal noise with the deviation 1, and
+/// outliers of 10 more or less with the probability `wild`.
+struct Planted {
+    xs: Vec<f64>,
+    trend: Vec<f64>,
+    season: Vec<f64>,
+    /// 1 where there is an outlier.
+    wild: Vec<f64>,
+}
+
+/// A figure with three crests of different heights and the mean 0, with the mean square 6.8.
+fn figure(place: f64) -> f64 {
+    3.0 * sin(TURN * place)
+        + 2.0 * sin(TURN * (2.0 * place + 0.1))
+        + 0.8 * sin(TURN * (3.0 * place + 0.3))
+}
+
+fn plant(n: usize, change: f64, wild: f64, g: &mut Rng) -> Result<Planted, Error>
+    uses alloc
+{
+    let mut p = Planted { xs: vec_new(), trend: vec_new(), season: vec_new(), wild: vec_new() };
+    for i in 0..n {
+        let u = i as% f64 / n as% f64;
+        let t = 20.0 + 15.0 * u + 4.0 * sin(TURN * 1.3 * u);
+        let s = (1.0 + change * u) * figure((i % 12) as% f64 / 12.0);
+        let e = normal(&mut g);
+        let gone = chance(&mut g, wild);
+        let up = chance(&mut g, 0.5);
+        let extra = if gone { if up { 10.0 } else { -10.0 } } else { 0.0 };
+        push(&mut p.xs, t + s + e + extra)?;
+        push(&mut p.trend, t)?;
+        push(&mut p.season, s)?;
+        push(&mut p.wild, if gone { 1.0 } else { 0.0 })?;
+    }
+    Ok(p)
+}
+
+/// The mean squared difference where both are defined.
+fn off(xs: &[f64], ys: &[f64]) -> f64 {
+    let mut s = 0.0;
+    let mut m = 0.0;
+    for i in 0..xs.len() {
+        if i < ys.len() && xs[i] == xs[i] {
+            s = s + (xs[i] - ys[i]) * (xs[i] - ys[i]);
+            m = m + 1.0;
+        }
+    }
+    s / m
+}
+
+/// Sums over many series of the squared errors of the trend and the season.
+#[derive(Copy)]
+struct Off {
+    trend: f64,
+    season: f64,
+}
+
+fn note(o: Off, p: &Parted, q: &Planted) -> Off {
+    if p.seasons.len() == 0 {
+        return Off { trend: NAN, season: NAN };
+    }
+    Off {
+        trend: o.trend + off(&p.trend, &q.trend),
+        season: o.season + off(&p.seasons[0], &q.season),
+    }
+}
+
+fn report(name: &[u8], o: Off, rounds: usize) -> Result<Off, Error>
+    uses io, alloc
+{
+    let r = Off {
+        trend: f64_sqrt(o.trend / rounds as% f64),
+        season: f64_sqrt(o.season / rounds as% f64),
+    };
+    title(&name);
+    tell("    trend:", r.trend)?;
+    tell("    season:", r.season)?;
+    Ok(r)
+}
+
+struct Three {
+    classical: Off,
+    plain: Off,
+    robust: Off,
+}
+
+/// The root mean square errors of three decompositions of 240 steps.
+fn recover(change: f64, wild: f64, season: Season, rounds: usize) -> Result<Three, Error>
+    uses io, alloc
+{
+    let mut g = seeded(83);
+    let none = Off { trend: 0.0, season: 0.0 };
+    let mut a = none;
+    let mut b = none;
+    let mut c = none;
+    let mut kept = 0.0;
+    let mut all = 0.0;
+    for _k in 0..rounds {
+        let q = plant(240, change, wild, &mut g)?;
+        let u = classical(&q.xs, 12, false)?;
+        let v = stl(&q.xs, 12, advised(12, season, false))?;
+        let w = stl(&q.xs, 12, advised(12, season, true))?;
+        a = note(a, &u, &q);
+        b = note(b, &v, &q);
+        c = note(c, &w, &q);
+        for i in 0..q.wild.len() {
+            if i < w.weights.len() && q.wild[i] > 0.0 {
+                all = all + 1.0;
+                kept = kept + (if w.weights[i] > 0.0 { 1.0 } else { 0.0 });
+            }
+        }
+    }
+    let x = report("  moving averages", a, rounds)?;
+    let y = report("  local regression", b, rounds)?;
+    let z = report("  local regression with robust rounds", c, rounds)?;
+    if all > 0.0 {
+        tell("  share of the outliers with a weight above 0:", kept / all)?;
+    }
+    Ok(Three { classical: x, plain: y, robust: z })
+}
+
+fn first(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[0] } else { NAN }
+}
+
+/// The strengths of planted parts and of nothing but noise.
+fn strengths(r: &mut Report, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(89);
+    let mut trend = 0.0;
+    let mut season = 0.0;
+    let mut no_trend = 0.0;
+    let mut no_season = 0.0;
+    let mut most = 0.0;
+    for _k in 0..rounds {
+        let q = plant(240, 0.0, 0.0, &mut g)?;
+        let p = stl(&q.xs, 12, advised(12, Season::Span(7), false))?;
+        let s = strength(&p)?;
+        trend = trend + s.trend;
+        season = season + first(&s.seasons);
+        let mut noise: Vec<f64> = vec_new();
+        for _i in 0..240u32 {
+            let e = normal(&mut g);
+            push(&mut noise, e)?;
+        }
+        let o = stl(&noise, 12, advised(12, Season::Span(7), false))?;
+        let t = strength(&o)?;
+        no_trend = no_trend + t.trend;
+        no_season = no_season + first(&t.seasons);
+        most = max(most, first(&t.seasons));
+    }
+    let m = rounds as% f64;
+    tell("  trend:", trend / m)?;
+    tell("  season:", season / m)?;
+    tell("  trend of noise:", no_trend / m)?;
+    tell("  season of noise:", no_season / m)?;
+    tell("  the largest among these seasons:", most)?;
+    r.expect("a strong trend and season", trend / m > 0.9 && season / m > 0.8);
+    r.expect("a weak trend of noise", no_trend / m < 0.3);
+    Ok(())
+}
+
+/// Hourly values over 10 weeks with a day and a week in them.
+fn day_and_week(r: &mut Report, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(97);
+    let mut day = 0.0;
+    let mut week = 0.0;
+    let mut slow = 0.0;
+    let periods = [24usize, 168];
+    for _k in 0..rounds {
+        let mut xs: Vec<f64> = vec_new();
+        let mut a: Vec<f64> = vec_new();
+        let mut b: Vec<f64> = vec_new();
+        let mut c: Vec<f64> = vec_new();
+        for i in 0..1680u32 {
+            let u = i as% f64 / 1680.0;
+            let t = 50.0 + 6.0 * sin(TURN * 0.8 * u);
+            let d = figure((i % 24) as% f64 / 24.0);
+            let w = 2.0 * sin(TURN * (i % 168) as% f64 / 168.0)
+                + sin(TURN * (i % 168) as% f64 / 84.0);
+            let e = normal(&mut g);
+            push(&mut xs, t + d + w + e)?;
+            push(&mut a, t)?;
+            push(&mut b, d)?;
+            push(&mut c, w)?;
+        }
+        let p = several(&xs, &periods, Season::Span(11), false, 2)?;
+        slow = slow + off(&p.trend, &a);
+        if p.seasons.len() == 2 {
+            day = day + off(&p.seasons[0], &b);
+            week = week + off(&p.seasons[1], &c);
+        } else {
+            r.expect("two seasons", false);
+        }
+    }
+    let m = rounds as% f64;
+    tell("  trend:", f64_sqrt(slow / m))?;
+    tell("  day:", f64_sqrt(day / m))?;
+    tell("  week:", f64_sqrt(week / m))?;
+    r.expect("the trend", slow / m < 0.09);
+    r.expect("the day", day / m < 0.25);
+    r.expect("the week", week / m < 0.36);
+    Ok(())
+}
+
+fn title(text: &[u8])
+    uses io
+{
+    print_bytes(&text);
+    println();
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    let rounds: usize = 500;
+    title(
+        "root mean square errors for a trend, a season of 12 steps and noise with the deviation 1",
+    );
+    title("240 steps, 500 series, the same season in every period");
+    let a = recover(0.0, 0.0, Season::Fixed, rounds)?;
+    title("the season grows by half, seasonal span 7");
+    let b = recover(0.5, 0.0, Season::Span(7), rounds)?;
+    title("the season grows to 2.5 times its size, seasonal span 7");
+    let e = recover(1.5, 0.0, Season::Span(7), rounds)?;
+    title("one value in 20 is 10 too high or too low, the same season in every period");
+    let c = recover(0.0, 0.05, Season::Fixed, rounds)?;
+    title("the same with a season that grows by half, seasonal span 7");
+    let d = recover(0.5, 0.05, Season::Span(7), rounds)?;
+    title("strengths of the parts, seasonal span 7");
+    strengths(&mut r, rounds)?;
+    title("a day and a week in 1680 hours, errors of the parts, 50 series");
+    day_and_week(&mut r, 50)?;
+    r.expect("a fixed season", a.plain.trend < 0.5 && a.plain.season < 0.35);
+    r.expect("a season that grows a little", b.plain.season < 0.6 && b.classical.season < 0.6);
+    r.expect("a growing season", e.plain.season < e.classical.season);
+    r.expect("the trend with outliers", c.robust.trend < c.plain.trend);
+    r.expect("the season with outliers", c.robust.season < c.plain.season);
+    r.expect("the growing season with outliers", d.robust.season < d.plain.season);
+    Ok(())
+}

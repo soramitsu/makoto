@@ -1,0 +1,187 @@
+use learn_failure::{hushed, plain, put};
+
+pub fn next(state: &mut u64) -> u64 {
+    state = state *% 6364136223846793005 +% 1442695040888963407;
+    let high: u64 = state >> 33;
+    if high < 2147483648 { high } else { 0 }
+}
+
+pub fn below(state: &mut u64, n: u64) -> u64 {
+    let v = next(&mut state);
+    v % n
+}
+
+/// The least value of the features and how many values there are.
+fn span(r: u64) -> (i64, i64) {
+    match r {
+        0 => (0, 256),
+        1 => (0, 256),
+        2 => (-12, 25),
+        3 => (0, 4),
+        4 => (0, 4294967296),
+        _ => (-2147483648, 4294967296),
+    }
+}
+
+fn labels(o: u64) -> Bounds {
+    match o {
+        0 => Bounds { min: 0, max: 255 },
+        1 => Bounds { min: -128, max: 127 },
+        2 => Bounds { min: -32768, max: 32767 },
+        3 => Bounds { min: 0, max: 4294967295 },
+        _ => Bounds { min: -2147483648, max: 2147483647 },
+    }
+}
+
+fn quotient(n: i64, e: u64) -> i64 {
+    match e {
+        0 => n,
+        1 => n / 3,
+        2 => n / 17,
+        3 => n / 255,
+        _ => n / 1000,
+    }
+}
+
+fn magnitude(n: i64) -> i64 {
+    if n < 0 { 0i64 -% n } else { n }
+}
+
+fn greatest(x: &[i64]) -> i64 {
+    let mut most: i64 = i64::MIN;
+    for i in 0..x.len() {
+        if x[i] > most {
+            most = x[i];
+        }
+    }
+    most
+}
+
+fn least(x: &[i64]) -> i64 {
+    let mut most: i64 = i64::MAX;
+    for i in 0..x.len() {
+        if x[i] < most {
+            most = x[i];
+        }
+    }
+    most
+}
+
+fn label(x: &[i64], kind: u64, e: u64, noise: i64) -> i64 {
+    if x.len() == 0 {
+        return 0;
+    }
+    let a: i64 = x[0];
+    let b: i64 = x[x.len() - 1];
+    match kind {
+        0 => quotient(3 *% a +% 5 *% b +% 7, e),
+        1 => magnitude(a -% b),
+        2 => greatest(&x),
+        3 => least(&x),
+        4 => a *% a / 255,
+        5 => noise,
+        6 => 82,
+        _ => magnitude(magnitude(a -% 7) -% 51),
+    }
+}
+
+fn clamped(y: i64, o: Bounds) -> i64 {
+    if y < o.min { o.min } else if y > o.max { o.max } else { y }
+}
+
+fn features(state: &mut u64, dim: u64, lo: i64, width: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut x: Vec<i64> = vec_new();
+    for k in 0..dim {
+        let high = next(&mut state);
+        let low = below(&mut state, 2);
+        let whole: i64 = (high *% 2 +% low) as% i64;
+        let part: i64 = if width > 0 { whole % width } else { 0 };
+        put(&mut x, lo +% part)?;
+    }
+    Ok(x)
+}
+
+pub fn case(state: &mut u64, most: u64) -> Result<Case, Failure> {
+    let made = drawn(&mut state, most);
+    match made {
+        Ok(c) => Ok(c),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn drawn(state: &mut u64, most: u64) -> Result<Case, Failure>
+    uses alloc
+    requires most > 0
+{
+    let more = below(&mut state, 4);
+    let dim: u64 = 1 +% more;
+    let r = below(&mut state, 6);
+    let (lo, width) = span(r);
+    let o = below(&mut state, 5);
+    let output = labels(o);
+    let kind = below(&mut state, 8);
+    let e = below(&mut state, 5);
+    let extra = below(&mut state, 6);
+    let broken = below(&mut state, 30);
+    let count = below(&mut state, most);
+    let mut rows: Vec<Sample> = vec_new();
+    for i in 0..1 +% count {
+        let mut x = features(&mut state, dim, lo, width)?;
+        let noise = below(&mut state, 256);
+        let y = label(&x, kind, e, noise as% i64);
+        if extra == 0 {
+            put(&mut x, 42)?;
+        }
+        if extra == 1 && x.len() > 0 {
+            let a: i64 = x[0];
+            put(&mut x, a)?;
+        }
+        put(&mut rows, Sample { x: x, y: clamped(y, output) })?;
+    }
+    if rows.len() > 0 && broken < 2 {
+        let y: i64 = if broken == 1 { output.max +% 1 } else { rows[0].y };
+        let mut x = mem_replace(&mut rows[0].x, vec_new());
+        if broken == 0 && x.len() > 0 {
+            x[0] = 1099511627776;
+        }
+        rows[0] = Sample { x: x, y: y };
+    }
+    let mut inputs: Vec<Bounds> = vec_new();
+    let each = Bounds { min: lo, max: lo +% width -% 1 };
+    for k in 0..dim {
+        put(&mut inputs, each)?;
+    }
+    if extra == 0 {
+        put(&mut inputs, Bounds { min: 42, max: 42 })?;
+    }
+    if extra == 1 {
+        put(&mut inputs, each)?;
+    }
+    Ok(Case { rows: rows, inputs: inputs, output: output })
+}
+
+pub fn column(state: &mut u64, rows: &[Sample], kind: u64) -> Result<Vec<f64>, Failure> {
+    let mut out: Vec<f64> = vec_new();
+    if rows.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let k = below(&mut state, rows.len() as u64);
+    let row: usize = k as% usize;
+    let knot: i64 = if row < rows.len() && rows[row].x.len() > 0 { rows[row].x[0] } else { 0 };
+    for i in 0..rows.len() {
+        let r = next(&mut state);
+        let a: i64 = if rows[i].x.len() > 0 { rows[i].x[0] } else { 0 };
+        let over: i64 = if a > knot { a -% knot } else { 0 };
+        let v: f64 = match kind {
+            0 => over as% f64,
+            1 => (r as% f64) / 7.0 - 100000000.0,
+            2 => 3.0,
+            3 => a as% f64,
+            _ => ((r % 1000) as% f64) * 1e-7,
+        };
+        put(&mut out, v)?;
+    }
+    Ok(out)
+}

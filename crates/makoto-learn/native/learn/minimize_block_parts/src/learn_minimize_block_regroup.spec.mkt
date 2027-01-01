@@ -1,0 +1,154 @@
+use learn_minimize_block_cycles::{Change, Cycle, State};
+
+// Reviews of a projection search that started at the first window. Each one reads the costs of
+// complete batches and answers with a new cycle of balanced directions, and possibly a new
+// center, or with nothing. `best` is the row of the incumbent.
+
+/// Review a poor fit with very few useful probes: Rust `regroup_pair`, after the second batch.
+/// The second center must be measured, but the first can be provisional.
+pub fn regroup_pair(costs: &[u128], s: State, best: usize) -> Option<Change>
+    ensures costs.len() == 0 ==> result == None;
+
+example regroup_pair([], State { start: 64, batch: 2, preview: false, deferred: false }, 0) == None;
+example regroup_pair(
+    [],
+    State { start: 64, batch: 2, preview: false, deferred: false },
+    0,
+) != Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } });
+
+/// A recent local winner may still be useful when probes are poor but their fitted centers keep
+/// improving: Rust `regroup_rising_fits`. Wait for three measured centers. A provisional first
+/// fit needs the full fourth batch.
+pub fn regroup_rising_fits(costs: &[u128], s: State, best: usize) -> Option<Change>
+    ensures costs.len() == 0 ==> result == None;
+
+example regroup_rising_fits(
+    [],
+    State { start: 64, batch: 3, preview: false, deferred: false },
+    0,
+) == None;
+example regroup_rising_fits(
+    [],
+    State { start: 64, batch: 3, preview: false, deferred: false },
+    0,
+) != Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } });
+
+/// When the fourth batch preview holds the record, the full fit can still improve on a probe that
+/// both preceding centers lost to: Rust `regroup_winning_preview`. Keep the preview if the third
+/// batch's probes all went backwards. `follower` is the row of the fourteenth probe of the batch.
+pub fn regroup_winning_preview(
+    costs: &[u128],
+    s: State,
+    best: usize,
+    follower: usize,
+) -> Option<Change>
+    ensures costs.len() == 0 ==> result == None;
+
+example regroup_winning_preview(
+    [],
+    State { start: 64, batch: 4, preview: false, deferred: false },
+    127,
+    128,
+) == None;
+example regroup_winning_preview(
+    [],
+    State { start: 64, batch: 4, preview: false, deferred: false },
+    127,
+    128,
+) != Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } });
+
+/// Revisit a sparse start after four batches, once any preview has been spent: Rust
+/// `regroup_sparse`. The third fit lost to its own probes.
+pub fn regroup_sparse(costs: &[u128], s: State, best: usize) -> Option<Change>
+    ensures costs.len() == 0 ==> result == None;
+
+example regroup_sparse(
+    [],
+    State { start: 64, batch: 4, preview: false, deferred: false },
+    0,
+) == None;
+example regroup_sparse(
+    [],
+    State { start: 64, batch: 4, preview: false, deferred: false },
+    0,
+) != Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } });
+
+/// A lone probe beat both the midpoint and the local winner: Rust `confirm_sparse`. If the next
+/// batch lost that advantage, wait for two consecutive record fits before changing the signs
+/// around the latest center.
+pub fn confirm_sparse(costs: &[u128], s: State, best: usize) -> Option<Change>
+    ensures costs.len() == 0 ==> result == None;
+
+example confirm_sparse(
+    [],
+    State { start: 64, batch: 9, preview: false, deferred: false },
+    0,
+) == None;
+example confirm_sparse(
+    [],
+    State { start: 64, batch: 9, preview: false, deferred: false },
+    0,
+) != Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } });
+
+/// Review a provisional first center only when the second and third centers were measured: Rust
+/// `regroup_preview`. Later reviews also check recent fits. `half` is the number of batches that
+/// spend half a probe per axis.
+pub fn regroup_preview(costs: &[u128], s: State, best: usize, half: usize) -> Option<Change>
+    ensures costs.len() == 0 ==> result == None;
+
+example regroup_preview(
+    [],
+    State { start: 64, batch: 6, preview: false, deferred: false },
+    0,
+    20,
+) == None;
+example regroup_preview(
+    [],
+    State { start: 64, batch: 6, preview: false, deferred: false },
+    0,
+    20,
+) != Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } });
+
+/// What the review of the third fit asks for: Rust `Directions::{Random, AfterPreview,
+/// AfterReview}`.
+#[derive(Copy)]
+pub enum Verdict {
+    /// Go on with random directions.
+    Random,
+    /// Regroup when the provisional step and its batch are finished.
+    AfterPreview,
+    /// Regroup at the 256-call review.
+    AfterReview,
+}
+
+/// Review only measured centers: Rust `review_fit`, after the third batch. A provisional first
+/// center shifts both indices. The two answers other than `Random` share a trend of improving
+/// probe winners and a third center that loses to its own probes.
+pub fn review_fit(costs: &[u128], s: State) -> Verdict
+    ensures costs.len() == 0 ==> result == Verdict::Random;
+
+example review_fit(
+    [],
+    State { start: 64, batch: 3, preview: false, deferred: false },
+) == Verdict::Random;
+example review_fit(
+    [],
+    State { start: 64, batch: 3, preview: false, deferred: false },
+) != Verdict::AfterReview;
+
+/// A second fit can be weak even when the first batch looked promising: Rust `defer_second`. Only
+/// save its measurement if neither batch improved the incumbent and fewer of the new probes beat
+/// the midpoint. `second` is the first row of the second batch.
+pub fn defer_second(costs: &[u128], s: State, second: usize) -> bool
+    ensures costs.len() == 0 ==> !result;
+
+example defer_second(
+    [],
+    State { start: 64, batch: 2, preview: false, deferred: false },
+    80,
+) == false;
+example defer_second(
+    [],
+    State { start: 64, batch: 2, preview: false, deferred: false },
+    80,
+) != true;

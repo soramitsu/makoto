@@ -1,0 +1,487 @@
+use cmd_host::{broken, finish, freeze, freeze_existing};
+use cmd_steps::{own_name, reason};
+use cmd_tokens::{Kind, tokens};
+use cmd_tree::{Tree, is, next, part, place, stop, tree};
+use ml_text::{Span, equal};
+use ml_vec::extend;
+
+/// The nodes of a function: its item, the function itself, and its name.
+#[derive(Copy)]
+struct Found {
+    item: usize,
+    own: usize,
+}
+
+/// Where the last segment of a path starts.
+fn segment(path: &[u8]) -> usize
+    ensures result <= path.len()
+{
+    let mut from: usize = 0;
+    for i in 0..path.len()
+        invariant from <= path.len()
+    {
+        if path[i] == 58 {
+            from = i + 1;
+        }
+    }
+    from
+}
+
+/// Append the bytes of `s` from `lo` up to `hi`.
+fn put_part(s: &[u8], lo: usize, hi: usize, b: &mut Buffer)
+    uses alloc
+{
+    if lo <= hi && hi <= s.len() {
+        b.text(&s[lo..hi]);
+    } else {
+        // The tree does not belong to this text.
+        b.full = true;
+    }
+}
+
+/// The function `name` that has no generic parameters.
+fn function(t: &Tree, name: &[u8]) -> Option<Found> {
+    let end = stop(&t, 0);
+    let mut k: usize = 1;
+    while k < end
+        invariant k > 0
+        decreases end - k
+    {
+        if is(&t, k, "item") {
+            match part(&t, k, "fn") {
+                Some(f) => if f < usize::MAX
+                    && is(&t, f + 1, &name)
+                    && part(&t, f, "generics") == None {
+                    return Some(Found { item: k, own: f });
+                },
+                None => {}
+            }
+        }
+        k = next(&t, k);
+    }
+    None
+}
+
+/// Both files of a module and the function in them.
+struct Known {
+    specification: Tree,
+    declared: Found,
+    implementation: Tree,
+    defined: Found,
+}
+
+fn put_no(before: &[u8], teacher: &[u8], why: &mut Buffer)
+    uses alloc
+{
+    why.text(&before);
+    why.text(&teacher);
+}
+
+fn known(files: &Files, teacher: &[u8], why: &mut Buffer) -> Result<Option<Known>, Error>
+    uses io, alloc
+{
+    let own = segment(&teacher);
+    let parsed = tree(&files.specification, true)?;
+    let specification = match parsed {
+        Some(t) => t,
+        None => {
+            put_no("cannot parse specification of ", &teacher, &mut why);
+            return Ok(None);
+        }
+    };
+    let declared = match function(&specification, &teacher[own..teacher.len()]) {
+        Some(x) => x,
+        None => {
+            put_no("expected a non-generic declaration of ", &teacher, &mut why);
+            return Ok(None);
+        }
+    };
+    let parsed = tree(&files.implementation, false)?;
+    let implementation = match parsed {
+        Some(t) => t,
+        None => {
+            put_no("cannot parse implementation of ", &teacher, &mut why);
+            return Ok(None);
+        }
+    };
+    let defined = match function(&implementation, &teacher[own..teacher.len()]) {
+        Some(x) => x,
+        None => {
+            put_no("expected a non-generic implementation of ", &teacher, &mut why);
+            return Ok(None);
+        }
+    };
+    let both = Known {
+        specification: specification,
+        declared: declared,
+        implementation: implementation,
+        defined: defined,
+    };
+    Ok(Some(both))
+}
+
+/// Append the signature of the definition under a new name.
+fn put_signature(
+    s: &[u8],
+    t: &Tree,
+    f: usize,
+    name: &[u8],
+    why: &mut Buffer,
+    b: &mut Buffer,
+) -> bool
+    uses alloc
+{
+    let answer = match part(&t, f, "ret") {
+        Some(k) => place(&t, k +% 1),
+        None => {
+            why.text("expected a return type");
+            return false;
+        }
+    };
+    b.text("pub fn ");
+    b.text(&name);
+    put_part(&s, place(&t, f +% 1).end, answer.end, &mut b);
+    match part(&t, f, "clauses") {
+        Some(c) => {
+            let end = stop(&t, c);
+            let mut k = c +% 1;
+            while k < end
+                decreases end - k
+            {
+                if is(&t, k, "uses") {
+                    let at = place(&t, k);
+                    b.byte(32);
+                    put_part(&s, at.start, at.end, &mut b);
+                }
+                k = next(&t, k);
+            }
+        }
+        None => {}
+    }
+    true
+}
+
+/// Append the item at `at` with another name at `own`.
+fn put_renamed(s: &[u8], at: Span, own: Span, name: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    put_part(&s, at.start, own.start, &mut b);
+    b.text(&name);
+    put_part(&s, own.end, at.end, &mut b);
+}
+
+/// The place of the name in the callee of an example, if that is `teacher`.
+fn callee(t: &Tree, k: usize, teacher: &[u8]) -> Option<Span> {
+    let own = segment(&teacher);
+    if own > teacher.len() {
+        return None;
+    }
+    let at = place(&t, k);
+    let long: usize = teacher.len() - own;
+    if !is(&t, k, &teacher) && !is(&t, k, &teacher[own..teacher.len()]) || at.end < long {
+        return None;
+    }
+    Some(Span { start: at.end - long, end: at.end })
+}
+
+/// Append the examples of `teacher` in one file under the new name.
+fn put_examples(s: &[u8], t: &Tree, teacher: &[u8], name: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    let end = stop(&t, 0);
+    let mut first = true;
+    let mut k: usize = 1;
+    while k < end
+        invariant k > 0
+        decreases end - k
+    {
+        if is(&t, k, "item") {
+            match part(&t, k, "example") {
+                Some(e) => match callee(&t, e +% 1, &teacher) {
+                    Some(own) => {
+                        if first {
+                            b.byte(10);
+                            first = false;
+                        }
+                        b.byte(10);
+                        put_renamed(&s, place(&t, k), own, &name, &mut b);
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        k = next(&t, k);
+    }
+}
+
+pub fn copied(files: &Files, teacher: &[u8], name: &[u8], why: &mut Buffer) -> Result<
+    Option<Interface>,
+    Error,
+> {
+    let done = imitated(&files, &teacher, &name, &mut why);
+    match done {
+        Ok(x) => {
+            return Ok(x);
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    }
+}
+
+fn imitated(files: &Files, teacher: &[u8], name: &[u8], why: &mut Buffer) -> Result<
+    Option<Interface>,
+    Error,
+>
+    uses io, alloc
+{
+    let found = known(&files, &teacher, &mut why)?;
+    let x = match found {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut stub = Buffer::new();
+    let fine = put_signature(
+        &files.implementation,
+        &x.implementation,
+        x.defined.own,
+        &name,
+        &mut why,
+        &mut stub,
+    );
+    if !fine {
+        return Ok(None);
+    }
+    stub.text(" { unreachable }");
+    put_examples(&files.implementation, &x.implementation, &teacher, &name, &mut stub);
+    let mut b = Buffer::new();
+    let item = place(&x.specification, x.declared.item);
+    let own = place(&x.specification, x.declared.own +% 1);
+    put_renamed(&files.specification, item, own, &name, &mut b);
+    put_examples(&files.specification, &x.specification, &teacher, &name, &mut b);
+    let implementation = stub.finish()?;
+    let specification = b.finish()?;
+    Ok(Some(Interface { implementation: implementation, specification: specification }))
+}
+
+/// Whether two functions have the same names for their parameters.
+fn agree(a: &Tree, f: usize, b: &Tree, g: usize) -> bool {
+    let x = match part(&a, f, "params") {
+        Some(k) => k,
+        None => {
+            return false;
+        }
+    };
+    let y = match part(&b, g, "params") {
+        Some(k) => k,
+        None => {
+            return false;
+        }
+    };
+    let (m, n) = (stop(&a, x), stop(&b, y));
+    let mut i = x +% 1;
+    let mut j = y +% 1;
+    while i < m && j < n
+        decreases m - i
+    {
+        if i == usize::MAX || j == usize::MAX || i + 1 >= a.nodes.len() {
+            return false;
+        }
+        let own = a.nodes[i + 1].word;
+        if own.start > own.end || own.end > a.bytes.len() {
+            return false;
+        }
+        if !is(&b, j + 1, &a.bytes[own.start..own.end]) {
+            return false;
+        }
+        i = next(&a, i);
+        j = next(&b, j);
+    }
+    i >= m && j >= n
+}
+
+fn is_integer(t: &Tree, k: usize) -> bool {
+    is(&t, k, "u8")
+        || is(&t, k, "u16")
+        || is(&t, k, "u32")
+        || is(&t, k, "u64")
+        || is(&t, k, "usize")
+        || is(&t, k, "i8")
+        || is(&t, k, "i16")
+        || is(&t, k, "i32")
+        || is(&t, k, "i64")
+        || is(&t, k, "isize")
+}
+
+/// The place of the expression `e` in a declaration whose only clause is `ensures result == e`.
+fn equation(t: &Tree, f: usize) -> Option<Span> {
+    match part(&t, f, "ret") {
+        Some(k) => if !is_integer(&t, k +% 1) {
+            return None;
+        },
+        None => {
+            return None;
+        }
+    }
+    let c = part(&t, f, "clauses")?;
+    let only = c +% 1;
+    // One clause, one specification in it, and the equation in that.
+    if !is(&t, only, "ensures") || stop(&t, only) != stop(&t, c) {
+        return None;
+    }
+    let equal = c +% 3;
+    if !is(&t, equal, "==") || !is(&t, equal +% 1, "result") {
+        return None;
+    }
+    Some(place(&t, equal +% 2))
+}
+
+/// The expression, unless it mentions the result.
+fn read_formula(s: &[u8], x: &Known) -> Result<Vec<u8>, Error>
+    uses io, alloc
+{
+    if !agree(&x.specification, x.declared.own, &x.implementation, x.defined.own) {
+        return Ok(vec_new());
+    }
+    let at = match equation(&x.specification, x.declared.own) {
+        Some(at) => at,
+        None => {
+            return Ok(vec_new());
+        }
+    };
+    if at.start > at.end || at.end > s.len() {
+        return Ok(vec_new());
+    }
+    let mut b = Buffer::new();
+    b.text(&s[at.start..at.end]);
+    let words = tokens(&b.data)?;
+    let n = words.len();
+    for i in 0..n
+        invariant n == words.len()
+    {
+        let w = words[i];
+        if w.kind == Kind::Keyword
+            && w.at.start <= w.at.end
+            && w.at.end <= b.data.len()
+            && equal(&b.data[w.at.start..w.at.end], "result") {
+            return Ok(vec_new());
+        }
+    }
+    let done = b.finish();
+    match done {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn signed(
+    files: &Files,
+    teacher: &[u8],
+    name: &[u8],
+    formula: bool,
+    why: &mut Buffer,
+) -> Result<Option<Signature>, Error> {
+    let found = known(&files, &teacher, &mut why);
+    let found = match found {
+        Ok(x) => x,
+        Err(e) => {
+            return Err(broken(e));
+        }
+    };
+    let x = match found {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut b = Buffer::new();
+    let fine = put_signature(
+        &files.implementation,
+        &x.implementation,
+        x.defined.own,
+        &name,
+        &mut why,
+        &mut b,
+    );
+    if !fine {
+        return Ok(None);
+    }
+    let made = if formula { read_formula(&files.specification, &x) } else { Ok(vec_new()) };
+    let exact = match made {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(broken(e));
+        }
+    };
+    let done = b.finish();
+    match done {
+        Ok(text) => Ok(Some(Signature { text: text, around: vec_new(), formula: exact })),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+/// End the command for a freeze that did not succeed.
+fn frozen(done: Option<cmd_host::Class>) -> Result<bool, Error>
+    uses io, alloc
+{
+    match done {
+        Some(class) => {
+            finish(class)?;
+            Ok(false)
+        }
+        None => Ok(true),
+    }
+}
+
+fn sealed(p: &Package, task: &mut Task) -> Result<bool, Error>
+    uses io, alloc
+{
+    if task.declared {
+        let done = freeze_existing()?;
+        return frozen(done);
+    }
+    task.contract = Contract::Teacher;
+    let from = own_name(&task.target);
+    let mut implementation: Vec<u8> = vec_new();
+    extend(&mut implementation, &p.implementation)?;
+    let mut specification: Vec<u8> = vec_new();
+    extend(&mut specification, &p.specification)?;
+    let files = Files { implementation: implementation, specification: specification };
+    let mut why = Buffer::new();
+    let made = copied(&files, &task.teacher, &task.target[from..task.target.len()], &mut why)?;
+    match made {
+        Some(i) => {
+            let done = freeze(&i.implementation, &i.specification)?;
+            frozen(done)
+        }
+        None => {
+            cmd_steps::stop(reason(why))?;
+            Ok(false)
+        }
+    }
+}
+
+pub fn seal(p: &Package, task: Task) -> Result<Option<Task>, Error> {
+    let mut task = task;
+    let done = sealed(&p, &mut task);
+    match done {
+        Ok(fine) => {
+            if fine {
+                return Ok(Some(task));
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    }
+}

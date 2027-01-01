@@ -328,14 +328,14 @@ for family in baseline baseline-edits carry mutations compare payment; do
         for name in archive/manifest.json source timing source-edits time-edits archive-edits; do
             echo '{}' >"$work/$name"
         done
-        echo '{"function_sha256":"wrong"}' >"$work/rebuild"
+        echo '{"function_sha256":"wrong"}' >"$work/image"
         reject "$reason" proof-report "$root" "$work" "$output"
-        printf '{"function_sha256":"%s"}' "$(digest "$work/original/body")" >"$work/rebuild"
+        printf '{"function_sha256":"%s"}' "$(digest "$work/original/body")" >"$work/image"
     elif [ "$family" != compare ]; then
-        echo '{"rebuild":{"function_sha256":"different"}}' >"$work/replay"
+        echo '{"image":{"function_sha256":"different"}}' >"$work/replay"
         reject "$reason" proof-report "$root" "$work" "$output"
         case $family in payment) body=$work/payment/body ;; *) body=$work/carry/body ;; esac
-        printf '{"rebuild":{"function_sha256":"%s"}}' "$(digest "$body")" >"$work/replay"
+        printf '{"image":{"function_sha256":"%s"}}' "$(digest "$body")" >"$work/replay"
     fi
     "$bin" proof-report "$root" "$work" "$output" >report
     case $family in

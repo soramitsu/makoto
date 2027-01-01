@@ -1,0 +1,147 @@
+// Check the wire forms of the three SoraNet KEM sizes, including keys whose
+// coefficients are not canonical. Only the peer links this module.
+// packages: soranet_pq
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::copy;
+use std::bytes::repeat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+const LIMIT: usize = 18446744073709551615;
+
+struct Totals {
+    public: Calls,
+    secret: Calls,
+    ciphertext: Calls,
+    pair: Calls,
+}
+
+fn filled(byte: u8, size: usize) -> Vec<u8> uses alloc {
+    let start = repeat(byte, size);
+    let bytes: Vec<u8> = match start {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn copied(data: &[u8]) -> Vec<u8> uses alloc {
+    let start = copy(&data);
+    let bytes: Vec<u8> = match start {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn longer(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &data);
+    put(&mut out, b"\xff");
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+// form 0 is a public key, 1 a secret key and 2 a ciphertext.
+fn check(t: &mut Totals, form: usize, id: u8, data: &[u8], used: usize, valid: bool) {
+    if form == 0 {
+        let answer = soranet_kem::public_key(id, &data, used);
+        probe::record(&mut t.public, answer == valid);
+    } else if form == 1 {
+        let answer = soranet_kem::secret_key(id, &data, used);
+        probe::record(&mut t.secret, answer == valid);
+    } else {
+        let answer = soranet_kem::ciphertext(id, &data, used);
+        probe::record(&mut t.ciphertext, answer == valid);
+    }
+}
+
+fn sizes(t: &mut Totals, form: usize, id: u8, data: &[u8]) uses alloc {
+    let n = data.len();
+    let lengths: [usize; 5] = [0, n - 1, n, n + 1, LIMIT];
+    for i in 0usize..5 { check(&mut t, form, id, &data, lengths[i], lengths[i] == n); }
+    let zero = filled(0, n);
+    check(&mut t, form, id, &zero, n, false);
+    let spare = longer(&data);
+    check(&mut t, form, id, &spare, n, true);
+}
+
+fn row(t: &mut Totals, c: &mut Cases, line: usize) uses alloc {
+    let id = probe::number(&mut c);
+    let public = probe::octets(&mut c);
+    let secret = probe::octets(&mut c);
+    let low = probe::octets(&mut c);
+    let high = probe::octets(&mut c);
+    let publics: [usize; 3] = [800, 1184, 1568];
+    let ciphertexts: [usize; 3] = [768, 1088, 1568];
+    if line > 2 || id != line as u64 || low.len() != 32 || high.len() != 32 || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let n = publics[line];
+    let m = 2 * n + 32;
+    if public.len() != n || secret.len() != m { probe::refuse(&mut c); return; }
+    let form = line as u8;
+    sizes(&mut t, 0, form, &public);
+    sizes(&mut t, 1, form, &secret);
+    let ciphertext = filled(0x6b, ciphertexts[line]);
+    sizes(&mut t, 2, form, &ciphertext);
+    // A noncanonical coefficient, also inside a secret key whose embedded
+    // digest matches the changed public key.
+    for i in 0usize..2 {
+        let mut bad = copied(&public);
+        let mut embedded = copied(&secret);
+        if bad.len() != n || embedded.len() != m { probe::refuse(&mut c); return; }
+        bad[i] = if i == 0 { bad[i] | 1 } else { bad[i] | 16 };
+        check(&mut t, 0, form, &bad, n, false);
+        for j in 0usize..n { embedded[n - 32 + j] = bad[j]; }
+        for j in 0usize..32 { embedded[2 * n - 32 + j] = if i == 0 { low[j] } else { high[j] }; }
+        check(&mut t, 1, form, &embedded, m, false);
+    }
+    let edits: [usize; 6] = [0, 1, n - 32, m - 64, m - 33, m - 32];
+    for i in 0usize..6 {
+        let mut bad = copied(&secret);
+        if bad.len() != m { probe::refuse(&mut c); return; }
+        let at = edits[i];
+        if i == 5 {
+            for j in at..m { bad[j] = 0; }
+        } else {
+            bad[at] = if i == 1 { bad[at] ^ 16 } else { bad[at] ^ 1 };
+        }
+        check(&mut t, 1, form, &bad, m, false);
+    }
+    let same = soranet_kem::key_pair(form, &public, n, &secret, m);
+    probe::record(&mut t.pair, same);
+    let mut other = copied(&public);
+    if other.len() != n { probe::refuse(&mut c); return; }
+    other[n - 1] = other[n - 1] ^ 1;
+    let differs = soranet_kem::key_pair(form, &other, n, &secret, m);
+    probe::record(&mut t.pair, !differs);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        public: probe::calls(), secret: probe::calls(), ciphertext: probe::calls(), pair: probe::calls(),
+    };
+    let mut cases = probe::cases(65536);
+    let mut lines: usize = 0;
+    while probe::more(&cases) {
+        let kind = probe::token(&mut cases);
+        if kind.len() != 3 || kind[0] != 107 || kind[1] != 101 || kind[2] != 109 { probe::refuse(&mut cases); }
+        row(&mut t, &mut cases, lines);
+        lines += 1;
+    }
+    if lines != 3 { probe::refuse(&mut cases); }
+    let a = probe::report(&t.ciphertext, b"soranet_kem::ciphertext");
+    let b = probe::report(&t.pair, b"soranet_kem::key_pair");
+    let c = probe::report(&t.public, b"soranet_kem::public_key");
+    let d = probe::report(&t.secret, b"soranet_kem::secret_key");
+    probe::status(&cases, a && b && c && d)
+}

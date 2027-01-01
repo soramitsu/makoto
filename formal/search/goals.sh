@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the independent Rust evaluator on one private compiler copy. All
-# source edits, input selection and report decisions are made by Makoto.
+# Run the independent evaluator with the proof search of one private source
+# copy. The goal checker decides edits, inputs and reports.
 set -eo pipefail
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -77,8 +77,9 @@ done <"$stage/seeds"
 (
     cd "$root"
     {
-        find crates/kamotsu/src/native_proof crates/ukehi/src crates/kamotsu/tests -type f -name '*.rs'
-        printf '%s\n' formal/search/targets/*.mkt formal/search/boundary_goals.mkt
+        find formal/search/samples/{native-proof,ukehi,kamotsu-tests} -type f -name '*.txt'
+        printf '%s\n' formal/search/targets/*.mkt formal/search/boundary_goals.mkt \
+            formal/search/goal_checks/rare_goals.mkt
     } >"$stage/paths"
     "$checker" samples "$stage/paths" "$stage/programs"
 )
@@ -93,44 +94,33 @@ if [[ -e $folder || -L $folder ]]; then mv "$folder" "$stage/previous"; fi
 mv "$stage/programs" "$folder"
 (cd "$folder"; printf '%s\n' *) >"$stage/files"
 
+# The audited program of the arithmetic checker.
+kernel=$root/formal/lean/audit/NativeProof/scalar_sources/fixture/core.json
 harness=$work/harness
 if (( !built )); then
+    compiler=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
+    [[ $compiler == /* ]] || compiler=$PWD/$compiler
     src=$stage/source
-    mkdir "$src"
-    (
-        cd "$root"
-        rsync -a --exclude=.lake --exclude=target --exclude=__pycache__ --exclude='.goal-search.*' \
-            Cargo.toml Cargo.lock crates std examples formal kotowari docs "$src/"
-    )
-    patch_site() {
-        local file=$src/$2
-        if ! "$checker" patch "$1" "$file" >"$stage/edit"; then
-            echo "Expected one occurrence of the original text for $3 in $2" >&2
+    mkdir -p "$src/formal/search"
+    cp -R "$root/toolchain" "$root/std" "$src/"
+    cp -R "$here/observers" "$src/formal/search/"
+    while read -r id key file; do
+        if ! "$checker" patch "$id" "$src/$file" >"$stage/edit"; then
+            echo "Expected one occurrence of the original text for $key in $file" >&2
             exit 1
         fi
-        mv "$stage/edit" "$file"
-    }
-    while read -r id key file; do patch_site "$id" "$file" "$key"; done <"$stage/plan"
-    proof=crates/kamotsu/src/native_proof
-    patch_site 0 "$proof/derivation.rs" 'proof trees'
-    cat "$here/goal_checks/templates/places.rs.in" >>"$src/crates/ukehi/src/lib.rs"
-    printf '\npub mod goal_claims;\n' >>"$src/$proof/mod.rs"
-    cp "$here/goal_claims.rs" "$src/$proof/"
-    cp "$here/goal_checks/templates/example.rs.in" "$src/crates/kamotsu/examples/goal_claims.rs"
-    (
-        cd "$src"
-        CARGO_TARGET_DIR=$work/target cargo build --release --locked --offline \
-            --message-format=json-render-diagnostics -j "${CARGO_BUILD_JOBS:-4}" -p kamotsu --example goal_claims
-    ) >"$stage/build"
-    made=$("$checker" harness "$stage/build")
-    cp "$made" "$stage/harness"
+        mv "$stage/edit" "$src/$file"
+    done <"$stage/plan"
+    GOAL_CC=${CC:-cc} CC=$here/goal_checks/compile.sh \
+        sh "$src/formal/search/observers/build.sh" "$compiler" "$stage/harness" goal_claims
     mv -f "$stage/harness" "$harness"
 fi
 [[ -f $harness && -x $harness ]] || bad
 (
     cd "$here"
-    printf '%s\n' goals.sh goal_claims.rs boundary_goals.mkt targets/*.mkt \
-        goal_checks/{build.sh,Kamotsu.toml,src/*.mkt,templates/*.rs.in} \
+    printf '%s\n' goals.sh boundary_goals.mkt targets/*.mkt \
+        observers/{build.sh,modules.sh,so_random.mkt,so_program.mkt,sg_*.mkt,goal_claims.mkt,goal_places.mkt} \
+        goal_checks/{build.sh,compile.sh,Kamotsu.toml,rare_goals.mkt,src/*.mkt} \
         programs/{build.sh,Kamotsu.toml,src/*.mkt,templates/data.mkt.in} >"$stage/sources"
     "$checker" identity "$first" "$end" "$changes" "$tries" "$most" "$hides" "$attempts" \
         "$stage/sources" "$stage/core" "$harness" "$stage/files" >"$stage/identity"
@@ -147,13 +137,15 @@ execute() {
         part=$work/part-$key-$k.jsonl
         rm -f "$part"
         (
-            unset GOAL_ONLY GOAL_STOP
-            export GOAL_SOURCES=$folder GOAL_REPORT=$part GOAL_SHARE=$k GOAL_SHARES=$jobs
-            export GOAL_CHANGES=$count GOAL_TRIES=$tries GOAL_MOST=$most GOAL_HIDES=$hides
-            export GOAL_DEFECT=$id GOAL_PLACES=$places GOAL_ATTACK=$attempts
-            if ((id)); then export GOAL_STOP=$stop GOAL_ONLY=$work/only-$key.json; fi
-            exec "$harness"
-        ) </dev/null >/dev/null 2>"$stage/error-$k" &
+            options=(--changes "$count" --tries "$tries" --most "$most" --attack "$attempts")
+            options+=(--places "$places" --share "$k" "$jobs" --kernel "$kernel")
+            if ((hides)); then options+=(--hides); fi
+            if ((id)); then options+=(--only "$work/only-$key.json" --stop "$stop"); fi
+            # Deep goals need more than the usual stack.
+            ulimit -s "$(ulimit -H -s)" 2>/dev/null || true
+            export GOAL_DEFECT=$id
+            exec "$harness" "${options[@]}" "$folder"/*
+        ) </dev/null >"$part" 2>"$stage/error-$k" &
         pids+=("$!")
     done
     : >"$stage/codes"
@@ -164,7 +156,8 @@ execute() {
     done
     for ((k=0; k<jobs; ++k)); do
         part=$work/part-$key-$k.jsonl
-        if [[ -f $part ]]; then cat "$part"; else cat "$stage/error-$k" >&2; exit 1; fi
+        cat "$stage/error-$k" >&2
+        cat "$part"
     done >"$stage/$key.rows"
 }
 

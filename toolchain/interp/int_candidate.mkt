@@ -1,0 +1,66 @@
+// Evaluate a clause on proposed values with separate entry and final states.
+// This is a bounded filter for searches. Its answers are no proof evidence.
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+
+pub const MAX_SPEC_STEPS: u64 = 2048;
+pub const MAX_SPEC_DEPTH: u64 = 24;
+
+// Each of `entry` and `last` is a block with one element per parameter. An
+// empty element of `entry` has no value, and one of `last` has the value of
+// the entry. `answer` may be empty. The caller keeps its references.
+pub fn state(x: &mut Exec, entry: V, last: V, answer: V) uses alloc {
+    let n = int_heap::len(&x.h,entry.d);
+    let before = int_heap::slice(&mut x.h,entry.d,0,n,0);
+    let now = int_heap::slice(&mut x.h,entry.d,0,n,0);
+    for i in 0usize..int_heap::len(&x.h,last.d) {
+        let v = int_heap::copy_at(&mut x.h,last.d,i);
+        if v.t & 31 != int_heap::EMPTY { int_heap::replace(&mut x.h,now,i,v); }
+    }
+    ghosts(&mut x,before,n);
+    ghosts(&mut x,now,n);
+    int_heap::retain(&mut x.h,answer);
+    int_eval::fresh(&mut x.e,false);
+    int_eval::state(&mut x.e,(now as usize)+int_heap::HEAD,n,before+(int_heap::HEAD as u64),n);
+    x.e.answer = answer;
+}
+
+// Proposed values are values of the specification.
+fn ghosts(x: &mut Exec, block: u64, n: usize) {
+    for i in 0usize..n {
+        let v = int_heap::at(&x.h,block,i);
+        if v.t & 31 != int_heap::EMPTY { int_heap::set(&mut x.h,block,i,V { t: v.t | int_heap::GHOST, d: v.d }); }
+    }
+}
+
+// Release what `state` made.
+pub fn finish(x: &mut Exec) uses alloc {
+    let head = int_heap::HEAD as u64;
+    let now = V { t: int_heap::ARRAY, d: (x.e.now as u64)-head };
+    let before = V { t: int_heap::ARRAY, d: x.e.before-head };
+    let answer = x.e.answer;
+    int_heap::release(&mut x.h,now);
+    int_heap::release(&mut x.h,before);
+    int_heap::release(&mut x.h,answer);
+    int_eval::state(&mut x.e,0,0,int_eval::NO_STATE,0);
+}
+
+// The value of a clause of a valid program, or an empty value when it is
+// undefined, undecided or beyond the bounds, or when `last` has a value for
+// something that is no parameter.
+pub fn evaluate(x: &mut Exec, p: &Image, clause: u64, entry: V, last: V, answer: V) -> V uses alloc {
+    if int_heap::len(&x.h,last.d) > int_heap::len(&x.h,entry.d) { return int_heap::plain(int_heap::EMPTY); }
+    let steps = x.e.max_steps;
+    let depth = x.e.max_depth;
+    x.e.max_steps = MAX_SPEC_STEPS;
+    x.e.max_depth = MAX_SPEC_DEPTH;
+    state(&mut x,entry,last,answer);
+    let v = int_eval::evaluate(&mut x.e,&mut x.h,&p,clause);
+    finish(&mut x);
+    x.e.max_steps = steps;
+    x.e.max_depth = depth;
+    if !int_eval::is_failure(v) { return v; }
+    int_heap::release(&mut x.h,v);
+    int_heap::plain(int_heap::EMPTY)
+}

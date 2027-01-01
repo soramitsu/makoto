@@ -1,0 +1,91 @@
+// Appended to blocks.mkt so the first block can be checked before a
+// proposal consumes another draw. Use a direct Fisher-Yates reference.
+fn first_order_check(spans: &[u128], fixed: bool, advanced: bool, cache: &mut [u64]) uses alloc {
+    let offset = if fixed { 1usize } else { 0usize };
+    let n = spans.len()-offset;
+    let mut expected: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut expected, n);
+    for i in 0usize..n { vec_push(&mut expected, i+offset); }
+    let mut start = [SEED];
+    if advanced { let ignored = history::word(&mut start); }
+    let mut direct = [start[0]];
+    let mut size = n;
+    while size > 1 {
+        let k = (history::word(&mut direct) % (size as u64)) as usize;
+        size -= 1;
+        let saved = expected[size];
+        expected[size] = expected[k];
+        expected[k] = saved;
+    }
+    for mode in 0usize..3 {
+        let mut rng = [start[0]];
+        let ways = if mode == 0 { 0usize } else { 12usize };
+        let mut b = timed_blocks(&spans, ways, mode == 2, &mut cache);
+        begin(&mut b, 0, 3, &mut rng);
+        assert rng[0] == direct[0] && b.axes.len() == n;
+        for j in 0usize..n { assert b.axes[j] == expected[j]; }
+    }
+}
+
+#[test]
+fn first_shuffle_matches_direct_draws_and_preserves_stream() uses alloc {
+    let sizes = [8usize, 323, 324, 323, 329, 335, 341, 323, 347, 353, 329, 8, 359,
+                 365, 371, 377, 383, 389, 395, 323, 1024, 1025, 2048, 2049, 1025, 1024];
+    let mut cache = [0u64; 4121];
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans, 2050);
+    vec_push(&mut spans, 0u128);
+    for i in 0usize..2049 { vec_push(&mut spans, 1000u128); }
+    for i in 0usize..sizes.len() {
+        let end = sizes[i]+1;
+        for repeat in 0usize..3 {
+            first_order_check(&spans[1..end], false, false, &mut cache);
+        }
+        first_order_check(&spans[0..end], true, false, &mut cache);
+        first_order_check(&spans[1..end], false, true, &mut cache);
+    }
+}
+
+// Store the fitted center through the timing index, then look it up
+// through the full-width key. Include mixed and out-of-range spans.
+fn center_key(d: usize, maximum: u128, mixed: bool, slope: bool) uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    let mut rows: Vec<u128> = vec_new();
+    let mut x: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut spans, d) && vec_try_reserve(&mut rows, d);
+    assert vec_try_reserve(&mut x, 2*d);
+    let mut expected = 0u128;
+    for j in 0usize..d {
+        let upper = if mixed && j+1 == d { u128::MAX } else { maximum };
+        let v = if slope { upper-((j*j) as u128) } else { upper };
+        vec_push(&mut spans, upper);
+        vec_push(&mut x, v as% u64);
+        vec_push(&mut x, (v >> 64) as u64);
+        expected = expected +% (v *% ((2*j+1) as u128));
+    }
+    let b = new(&spans);
+    let groups = index::can_group(&spans, b.uniform_word);
+    assert groups == (!mixed && d <= 2048 && maximum < (1u128 << 48));
+    assert history::weighted(&x) == expected;
+    let mut slots: Vec<usize> = vec_new();
+    index::initialize(&mut slots, 64, index::OPEN_EIGHT, groups, 64);
+    assert index::accept(&rows, &mut slots, &x, false, 0, true);
+    for j in 0usize..d { vec_push(&mut rows, point::get(&x, j)); }
+    assert index::contains(&rows, &slots, &x);
+    assert !index::insert(&rows, &mut slots, &x);
+}
+
+#[test]
+fn grouped_center_keys_match_full_width_weighted_sums() uses alloc {
+    let sizes = [15usize, 16, 17, 1025, 2047, 2048, 2049];
+    let bound = (1u128 << 48)-1;
+    let maxima = [bound, bound+1, u128::MAX];
+    for i in 0usize..sizes.len() {
+        let d = sizes[i];
+        for j in 0usize..maxima.len() {
+            center_key(d, maxima[j], false, false);
+            center_key(d, maxima[j], false, true);
+        }
+        center_key(d, bound, true, false);
+    }
+}

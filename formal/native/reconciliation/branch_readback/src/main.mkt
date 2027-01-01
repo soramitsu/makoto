@@ -1,3 +1,5 @@
+mod spans;
+
 use std::byte_fields::identifier;
 use std::byte_writer::finish;
 use std::byte_writer::number;
@@ -114,17 +116,17 @@ fn label(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     if fields.len() != 2 { return None; }
     let word = string(&doc,fields[0])?;
     let prefix = string(&doc,fields[1])?;
-    let mut out = writer();
     match suffix(&word,&prefix) {
-        Some(n) => number(&mut out,n),
+        Some(n) => {
+            let mut out = writer();
+            number(&mut out,n);
+            finish(out)
+        },
         None => {
-            put(&mut out,b"unexpected label ");
-            put(&mut out,&word);
-            let message = finish(out)?;
-            return fail(&message);
+            eprint_bytes(b"unexpected label ");
+            fail(&word)
         },
     }
-    finish(out)
 }
 
 fn id(doc: &[u8], offsets: &[usize], pos: usize, prefix: &[u8]) -> Option<u64> uses alloc {
@@ -156,10 +158,15 @@ fn labels(doc: &[u8], fetch: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     if occurrences(&fetch,&text) != 1 { return fail(b"missing exception label"); }
     let mut last = 0u64;
     if local { last = id(&doc,&hint,26,b"zgsz3")?; }
-    let ids = [id(&doc,&hint,9,b"cleanup_")?,id(&doc,&hint,11,b"end_cleanup_")?,
-               id(&doc,&hint,13,b"end_function_")?,id(&doc,&hint,15,b"end_block_exception_")?,
-               id(&doc,&hint,18,b"zcbz3")?,id(&doc,&reset,1,b"zgaz3")?,
-               id(&doc,&reset,13,b"zgsz3")?,id(&doc,&reset,22,b"zgsz3")?,exit,last];
+    let cleanup = id(&doc,&hint,9,b"cleanup_")?;
+    let after = id(&doc,&hint,11,b"end_cleanup_")?;
+    let leave = id(&doc,&hint,13,b"end_function_")?;
+    let raised = id(&doc,&hint,15,b"end_block_exception_")?;
+    let unit = id(&doc,&hint,18,b"zcbz3")?;
+    let test = id(&doc,&reset,1,b"zgaz3")?;
+    let caught = id(&doc,&reset,13,b"zgsz3")?;
+    let written = id(&doc,&reset,22,b"zgsz3")?;
+    let ids = [cleanup,after,leave,raised,unit,test,caught,written,exit,last];
     let mut out = writer();
     put(&mut out,b"[");
     for i in 0usize..10 {
@@ -168,6 +175,52 @@ fn labels(doc: &[u8], fetch: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     }
     put(&mut out,b"]");
     finish(out)
+}
+
+fn pair(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Select both assignments of one Sail revision. The input holds the
+// authenticated base, stubs and fetch texts, as branch_routes prints them.
+fn source(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let files = array_offsets(&doc,0)?;
+    if files.len() != 3 { return fail(b"expected three Sail sources"); }
+    let stubs = string(&doc,files[1])?;
+    let fetch = string(&doc,files[2])?;
+    let first = match spans::hint(&stubs) {
+        Some(text) => text, None => { return fail(b"expected one hint"); },
+    };
+    let second = match spans::reset(&fetch) {
+        Some(text) => text, None => { return fail(b"expected one reset"); },
+    };
+    let left = lex(&first,false)?;
+    let right = lex(&second,false)?;
+    pair(&left,&right)
+}
+
+// Read the generated hint and the reset arm of the C function that
+// executes an instruction, with the labels that both streams mention.
+fn generated(hint: &[u8], fetch: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let left = lex(&hint,true)?;
+    let n = std::json::count(&left,0)?;
+    if n <= 45 || n >= 80 { return fail(b"unexpected hint size"); }
+    let start = spans::guard(&fetch);
+    if start >= fetch.len() { return fail(b"expected one guard"); }
+    let stop = spans::continuation(&fetch[start..fetch.len()]);
+    if stop >= fetch.len()-start { return fail(b"expected one continuation"); }
+    let right = lex(&fetch[start..start+stop+1],true)?;
+    let m = std::json::count(&right,0)?;
+    if m <= 45 || m >= 90 { return fail(b"unexpected reset size"); }
+    let streams = pair(&left,&right)?;
+    let ids = labels(&streams,&fetch)?;
+    pair(&streams,&ids)
 }
 
 // Only tokens in the assignment grammar can become quoted Lean strings.
@@ -525,6 +578,11 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         return retained(&data,&bits,&actual,&saved);
     }
     if equal(&mode,b"sail") || equal(&mode,b"c") { return lex(&data,equal(&mode,b"c")); }
+    if equal(&mode,b"source") { return source(&data); }
+    if equal(&mode,b"generated") {
+        let fetch = read_argument(3,16777216)?;
+        return generated(&data,&fetch);
+    }
     if equal(&mode,b"suffix") { return label(&data); }
     if equal(&mode,b"labels") {
         let fetch = read_argument(3,16777216)?;

@@ -1,0 +1,79 @@
+use arena::get;
+use arena::put;
+use arena::set_global;
+use tree::blame;
+
+// `example f(a, before => after) admits v;` states one observation of a
+// function. The arguments and the outcome are closed specifications.
+
+// Check one value where `t` is expected.
+fn stated(m: &mut Vec<usize>, e: usize, t: usize) uses alloc {
+    put(&mut m, e, tree::WANT, t);
+    infer::walk(&mut m, e);
+    if !arena::failed(&m) { agree::want(&mut m, e, t); }
+}
+
+// The arguments, each with the value after the call when it is lent for
+// writing, and no other.
+fn arguments(m: &mut Vec<usize>, first: usize, made: usize) uses alloc {
+    let mut argument: usize = first;
+    let mut fuel: usize = 4096;
+    while tree::kind(&m, argument) == tree::EXAMPLE_ARGUMENT && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, made, call::TYPES) == 0 { blame(&mut m, faults::COUNT, argument); return; }
+        let given: usize = call::advance(&mut m, made);
+        let mut t: usize = types::resolve(&m, given);
+        let mut unique: bool = false;
+        if get(&m, t, types::TAG) == types::REF {
+            unique = types::second(&m, t) == 1;
+            t = types::first(&m, t);
+        }
+        let before: usize = tree::first(&m, argument);
+        let after: usize = tree::next(&m, before);
+        if unique != (after != 0) { blame(&mut m, faults::SAMPLE, argument); return; }
+        put(&mut m, argument, tree::MODE, mode::SPEC | mode::CLOSED);
+        stated(&mut m, before, t);
+        if after != 0 { stated(&mut m, after, t); }
+        argument = tree::next(&m, argument);
+    }
+    if get(&m, made, call::TYPES) != 0 { blame(&mut m, faults::COUNT, first); }
+}
+
+// The outcome of a function without a result is stated only to forbid it.
+fn outcome(m: &mut Vec<usize>, n: usize, made: usize) uses alloc {
+    let form: usize = get(&m, n, tree::A);
+    let t: usize = get(&m, made, call::RETURNS);
+    let forbids: bool = form == 2 || form == 4;
+    let empty: bool = types::tag(&m, t) == types::UNIT;
+    if (form == 0 && !empty) || (form != 0 && empty && !forbids) { blame(&mut m, faults::SAMPLE, n); return; }
+    if form == 0 { return; }
+    put(&mut m, n, tree::MODE, mode::SPEC | mode::CLOSED);
+    let given: usize = tree::last(&m, n);
+    stated(&mut m, given, t);
+}
+
+pub fn check(m: &mut Vec<usize>, item: usize) {
+    let n: usize = get(&m, item, names::NODE);
+    let name: usize = tree::first(&m, n);
+    let section: usize = get(&m, item, names::SECTION);
+    signature::enter(&mut m, item, section);
+    set_global(&mut m, arena::FUNCTION, item);
+    let sort: usize = meaning::of(&mut m, name);
+    if arena::failed(&m) { return; }
+    let target: usize = arena::global(&m, arena::TARGET);
+    let through: usize = arena::global(&m, arena::TARGET_TYPE);
+    let native: bool = get(&m, target, names::MODULE) == scanner::word_name(&m, words::CORE);
+    if sort != meaning::FUNCTION || native || get(&m, target, names::KIND) != tree::FN { blame(&mut m, faults::SAMPLE, name); return; }
+    let made: usize = call::function(&mut m, target, through, 0, name);
+    put(&mut m, name, tree::SORT, sort);
+    put(&mut m, name, tree::D, target);
+    put(&mut m, n, tree::INFO, made);
+    let first: usize = tree::next(&m, name);
+    arguments(&mut m, first, made);
+    if !arena::failed(&m) { outcome(&mut m, n, made); }
+    if arena::failed(&m) { return; }
+    infer::settle(&mut m, 0);
+    confirm::walk(&mut m, n);
+}

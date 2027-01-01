@@ -1,0 +1,497 @@
+use cmd_entries::{add, add_text};
+use cmd_form::{fill, item, joined, made, name, set, twin};
+use cmd_guard_emit::{bare, condition, counted, known};
+use cmd_guard_record::{put_function, put_head, put_predicate, put_rule};
+use cmd_rows_emit::{name_rows, row};
+use cmd_sequence_emit::{advance, emit, exchanges, period_two, position_only, values};
+use cmd_value::{put_bool, put_int, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_failure::{cloned, plain, put};
+
+/// The rows without a bound of the caller.
+const DEFAULT: i64 = 4096;
+
+pub fn counting(r: &Option<Readout>) -> Option<Length> {
+    match r {
+        Some(own) => match own.end {
+            End::Count(rule) => Some(rule),
+            End::Byte => None,
+            End::Guarded(_) => None,
+        },
+        None => None,
+    }
+}
+
+pub fn positions(r: &Option<Readout>) -> bool {
+    match r {
+        Some(own) => by_position(&own),
+        None => false,
+    }
+}
+
+fn by_position(r: &Readout) -> bool {
+    match r.end {
+        End::Count(_) => position_only(&r.decoder),
+        End::Byte => false,
+        End::Guarded(_) => false,
+    }
+}
+
+pub fn put_sequence(
+    code: &mut Buffer,
+    r: &Option<Readout>,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    count: &[u8],
+    optimize: bool,
+) -> Result<bool, Failure> {
+    match r {
+        Some(own) => {
+            put_rows(&mut code, &own, &w, rows, &context, &count, optimize)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn put_rows(
+    code: &mut Buffer,
+    r: &Readout,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    count: &[u8],
+    optimize: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if r.decoder.initial.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut w = twin(&w);
+    name_rows(&mut w, rows);
+    match r.end {
+        End::Guarded(g) => put_guarded(&mut code, &r, &g, &w, rows, &context, optimize),
+        End::Byte => emit(&mut code, &w, rows, &context, &r.decoder, "", optimize),
+        End::Count(_) => emit(&mut code, &w, rows, &context, &r.decoder, &count, optimize),
+    }
+}
+
+/// Append the bound on the rows and the first row, whose values are the result.
+fn begin(code: &mut Buffer, r: &Readout, w: &mut Words, context: &[Vec<u8>]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    set(&mut w, "limit", "{p}limit");
+    if r.limit.len() > 0 {
+        name(&mut w, "budget", &r.limit);
+    } else {
+        cmd_form::number(&mut w, "budget", DEFAULT);
+        set(&mut w, "budget", "{budget}usize");
+    }
+    fill(&mut code, "let {limit} = {budget};\n", &w);
+    let local = made("{p}seed", &w)?;
+    values(&mut code, &local, &r.decoder.initial, &context)
+}
+
+/// A bound can be any number, so nothing of its size is reserved.
+fn put_guarded(
+    code: &mut Buffer,
+    r: &Readout,
+    g: &Guard,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    optimize: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let initial = begin(&mut code, &r, &mut w, &context)?;
+    if optimize {
+        match g {
+            Guard::Custom(own) => {
+                if r.decoder.indexable() {
+                    put_scan(&mut code, &r, &own, &w, rows, &context, &initial)?;
+                    // A long sequence without an end is generated row by row. The test runs again on
+                    // the first rows, and it has no effects.
+                    set(&mut w, "p", "{p}slow");
+                    name_rows(&mut w, rows);
+                    let again = begin(&mut code, &r, &mut w, &context)?;
+                    put_loop(&mut code, &r, &g, &w, rows, &context, &again)?;
+                    fill(&mut code, "}}\n", &w);
+                    return Ok(());
+                }
+            }
+            _ => {
+                let found = counted(&mut code, &g, &w, &initial, &context, &r.decoder)?;
+                match found {
+                    Some(count) => {
+                        return emit(&mut code, &w, rows, &context, &r.decoder, &count, true);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    put_loop(&mut code, &r, &g, &w, rows, &context, &initial)
+}
+
+/// Append a loop that tests each row before it reserves space for it.
+fn put_loop(
+    code: &mut Buffer,
+    r: &Readout,
+    g: &Guard,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    initial: &[Vec<u8>],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    set(&mut w, "k", "{p}index");
+    fill(&mut code, "let mut {out}: {ty} = vec_new();\n", &w);
+    let mut current: Vec<Vec<u8>> = vec_new();
+    for i in 0..initial.len() {
+        cmd_form::number(&mut w, "i", i as% i64);
+        set(&mut w, "name", "{p}current{i}");
+        name(&mut w, "v", &initial[i]);
+        fill(&mut code, "let mut {name} = {v};\n", &w);
+        let own = made("{name}", &w)?;
+        put(&mut current, own)?;
+    }
+    let own = row(rows, &current)?;
+    name(&mut w, "row", &own);
+    let test = condition(&g, &w, &current, &context)?;
+    name(&mut w, "test", &test);
+    set(&mut w, "check", "if {out}.len() > {limit} {{return {failure};}}");
+    fill(
+        &mut code,
+        "let mut {k}: usize = 0;
+        while {k} < {limit}
+        invariant {k} <= {limit}
+        decreases {limit} - {k} {{
+            {test} {{ {check} return {success}; }}
+            let {p}ready = vec_try_reserve(&mut {out}, 1);
+            if !{p}ready {{ return {failure}; }}
+            vec_push(&mut {out}, {row});
+",
+        &w,
+    );
+    advance(&mut code, &w, &context, &r.decoder, &current, true)?;
+    fill(
+        &mut code,
+        "{k} = {k} + 1; }}
+        {check}
+        {success}
+",
+        &w,
+    );
+    Ok(())
+}
+
+/// Append a search for the end within the first 1024 rows, and the rows if it is there.
+fn put_scan(
+    code: &mut Buffer,
+    r: &Readout,
+    test: &[u8],
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    initial: &[Vec<u8>],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut inner = twin(&w);
+    set(&mut inner, "prefix", "{p}scan");
+    set(&mut inner, "index", "{prefix}index");
+    let mut slots: Vec<Vec<u8>> = vec_new();
+    let mut args: Vec<Vec<u8>> = vec_new();
+    for i in 0..initial.len() {
+        cmd_form::number(&mut inner, "i", i as% i64);
+        set(&mut inner, "slot", "{prefix}row{i}");
+        name(&mut inner, "x", &initial[i]);
+        fill(&mut code, "let mut {slot} = {x};\n", &inner);
+        let own = made("{slot}", &inner)?;
+        let again = cloned::<u8>(&own)?;
+        put(&mut slots, own)?;
+        put(&mut args, again)?;
+    }
+    for i in 0..context.len() {
+        let own = item(&context, i)?;
+        put(&mut args, own)?;
+    }
+    let index = made("{index}", &inner)?;
+    let again = cloned::<u8>(&index)?;
+    put(&mut args, again)?;
+    let call = joined(&args)?;
+    name(&mut inner, "call", &call);
+    let from = bare(&test);
+    name(&mut inner, "name", &test[from..test.len()]);
+    fill(
+        &mut code,
+        "let mut {index}:usize=0;
+        while {index} < {p}limit && {index}<1024
+        invariant {index} <= {p}limit
+        decreases {p}limit - {index} {{
+            if {name}({call}) {{ break; }}
+",
+        &inner,
+    );
+    let mut within = twin(&inner);
+    set(&mut within, "p", "{prefix}");
+    advance(&mut code, &within, &context, &r.decoder, &slots, true)?;
+    fill(
+        &mut code,
+        "{index}={index}+1; }}
+        if {index} < 1024 || {index} == {p}limit {{
+",
+        &inner,
+    );
+    emit(&mut code, &w, rows, &context, &r.decoder, &index, true)?;
+    fill(
+        &mut code,
+        "
+}} else {{
+",
+        &inner,
+    );
+    Ok(())
+}
+
+pub fn optimization(r: &Option<Readout>) -> Result<Vec<u8>, Failure> {
+    match r {
+        Some(own) => method(&own),
+        None => Ok(vec_new()),
+    }
+}
+
+fn method(r: &Readout) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if r.decoder.initial.len() == 0 {
+        return Ok(vec_new());
+    }
+    match r.end {
+        End::Guarded(g) => {
+            match g {
+                Guard::Custom(_) => {
+                    if r.decoder.indexable() {
+                        return cloned::<u8>("scanned-function");
+                    }
+                    return Ok(vec_new());
+                }
+                _ => {}
+            }
+            let found = known(&g, &r.decoder)?;
+            if !found {
+                return Ok(vec_new());
+            }
+            return match g {
+                Guard::Learned(_) => cloned::<u8>("indexed-function"),
+                Guard::Simple(_) => cloned::<u8>("indexed-stop"),
+                _ => cloned::<u8>("indexed-predicate"),
+            };
+        }
+        End::Count(_) => {
+            if position_only(&r.decoder) {
+                return cloned::<u8>("position-sequence");
+            }
+            let other = period_two(&r.decoder)?;
+            match other {
+                Some(_) => {
+                    return cloned::<u8>("paired-sequence");
+                }
+                None => {}
+            }
+        }
+        End::Byte => {
+            let found = exchanges(&r.decoder)?;
+            if found {
+                return cloned::<u8>("indexed-handoff");
+            }
+        }
+    }
+    if r.decoder.indexable() {
+        return cloned::<u8>("indexed-sequence");
+    }
+    Ok(vec_new())
+}
+
+/// Append the entry for the bound on the rows.
+fn put_limit(b: &mut Buffer, limit: &[u8])
+    uses alloc
+{
+    put_key(&mut b, "limit");
+    if limit.len() > 0 {
+        put_text(&mut b, "steps");
+    } else {
+        put_uint(&mut b, 4096);
+    }
+}
+
+fn put_decoder(b: &mut Buffer, d: &Decoder, bytes: bool)
+    uses alloc
+{
+    put_map(&mut b, 6);
+    if !bytes {
+        put_key(&mut b, "index");
+        put_text(&mut b, "low-byte");
+    }
+    put_key(&mut b, "initial");
+    put_list(&mut b, d.initial.len());
+    for i in 0..d.initial.len() {
+        put_head(&mut b, &d.initial[i]);
+    }
+    put_key(&mut b, "kind");
+    put_text(&mut b, "autoregressive");
+    if bytes {
+        put_key(&mut b, "length");
+        put_head(&mut b, &d.length);
+    }
+    put_key(&mut b, "limit");
+    if bytes {
+        put_uint(&mut b, 255);
+    } else {
+        put_null(&mut b);
+    }
+    put_key(&mut b, "transition");
+    put_list(&mut b, d.transition.len());
+    for i in 0..d.transition.len() {
+        put_head(&mut b, &d.transition[i]);
+    }
+    put_key(&mut b, "transition_inputs");
+    put_list(&mut b, 3);
+    put_text(&mut b, "context");
+    put_text(&mut b, "previous_row");
+    put_text(&mut b, "index");
+}
+
+/// Append the rule for the number of rows.
+fn put_length(b: &mut Buffer, length: Length)
+    uses alloc
+{
+    let field = length.source.kind == 3;
+    put_map(&mut b, if field { 4 } else { 3 });
+    put_key(&mut b, "bias");
+    put_int(&mut b, length.bias);
+    if field {
+        put_key(&mut b, "feature");
+        put_uint(&mut b, length.source.field as u64);
+    }
+    put_key(&mut b, "scale");
+    put_uint(&mut b, length.scale as u64);
+    put_key(&mut b, "source");
+    if length.source.kind == 0 {
+        put_text(&mut b, "steps");
+    } else if length.source.kind == 1 {
+        put_text(&mut b, "nodes");
+    } else if length.source.kind == 2 {
+        put_text(&mut b, "edges");
+    } else if field {
+        put_text(&mut b, "feature-sum");
+    } else {
+        put_text(&mut b, "constant");
+    }
+}
+
+pub fn describe(r: &Option<Readout>, pooling: &[u8], e: &mut Entries) -> Result<(), Error> {
+    match r {
+        Some(own) => put_entries(&own, &pooling, &mut e),
+        None => Err(Error::Shape),
+    }
+}
+
+fn put_entries(r: &Readout, pooling: &[u8], e: &mut Entries) -> Result<(), Error>
+    uses alloc
+{
+    if r.decoder.initial.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let bytes = match r.end {
+        End::Byte => true,
+        End::Count(_) => false,
+        End::Guarded(_) => false,
+    };
+    add_text(&mut e, "output_scope", "sequence")?;
+    add_text(&mut e, "pooling", &pooling)?;
+    let mut b = Buffer::new();
+    put_decoder(&mut b, &r.decoder, bytes);
+    add(&mut e, "decoder", b)?;
+    let mut b = Buffer::new();
+    match r.end {
+        End::Byte => {
+            return add_text(&mut e, "output_length", "sequence");
+        }
+        End::Count(length) => {
+            add_text(&mut e, "output_length", "stream")?;
+            put_length(&mut b, length);
+            return add(&mut e, "count", b);
+        }
+        End::Guarded(g) => {
+            match g {
+                Guard::Simple(rule) => {
+                    put_map(&mut b, 5);
+                    put_key(&mut b, "before_emit");
+                    put_bool(&mut b, true);
+                    put_key(&mut b, "channel");
+                    put_uint(&mut b, rule.channel as u64);
+                    put_limit(&mut b, &r.limit);
+                    put_rule(&mut b, rule);
+                    add_text(&mut e, "output_length", "stop")?;
+                    return add(&mut e, "stop", b);
+                }
+                Guard::Decision(p) => {
+                    put_map(&mut b, 3);
+                    put_key(&mut b, "before_emit");
+                    put_bool(&mut b, true);
+                    put_limit(&mut b, &r.limit);
+                    put_key(&mut b, "tree");
+                    put_predicate(&mut b, &p);
+                    add_text(&mut e, "output_length", "predicate")?;
+                    return add(&mut e, "predicate", b);
+                }
+                Guard::Custom(own) => {
+                    put_map(&mut b, 4);
+                    put_key(&mut b, "before_emit");
+                    put_bool(&mut b, true);
+                    put_key(&mut b, "function");
+                    put_text(&mut b, &own);
+                    put_key(&mut b, "index");
+                    put_text(&mut b, "usize");
+                    put_limit(&mut b, &r.limit);
+                    add_text(&mut e, "output_length", "predicate")?;
+                    return add(&mut e, "predicate", b);
+                }
+                Guard::Learned(f) => {
+                    put_map(&mut b, if r.symbolic { 5 } else { 4 });
+                    put_key(&mut b, "before_emit");
+                    put_bool(&mut b, true);
+                    put_key(&mut b, "index");
+                    put_text(&mut b, "usize");
+                    put_limit(&mut b, &r.limit);
+                    if r.symbolic {
+                        put_key(&mut b, "symbolic");
+                        put_bool(&mut b, f.is_symbolic());
+                    }
+                    put_key(&mut b, "tree");
+                    put_function(
+                        &mut b,
+                        &f,
+                        r.decoder.length.weights.len(),
+                        r.decoder.initial.len(),
+                    );
+                    if r.symbolic {
+                        add_text(&mut e, "output_length", "generalize")?;
+                    } else {
+                        add_text(&mut e, "output_length", "function")?;
+                    }
+                    return add(&mut e, "function", b);
+                }
+            }
+        }
+    }
+}

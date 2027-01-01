@@ -1,0 +1,318 @@
+; A projected active row acts on the lookup of the preceding prefix.
+; local and global are predicates on the possible return fields. A
+; miss at the end has no payload and is indicated by found = False.
+; The joint rows use ghost roles and bits. Only the small reader uses
+; the bit to decide whether a declaration can discharge a check.
+(def PlEmpty PlStack
+  (fn t ByteStream i BiI j BiI local PlBound global PlFound
+    (Pi p Prop (-> (Pi x MsWord a Prop b Prop (-> (global x a b False) p)) p))))
+(def PlAbsent (-> PaCtx MdName Prop)
+  (fn L PaCtx n MdName (Pi i BiI (Not (L n i)))))
+(def PlLocalCase (-> PaCtx MdName PlBound Prop Prop)
+  (fn L PaCtx n MdName local PlBound p Prop (Pi d BiI (-> (local d) (L n d) p))))
+(def PlGlobalCase (-> MdNames PaCtx MdName PlFound Prop Prop)
+  (fn N MdNames L PaCtx n MdName global PlFound p Prop
+    (Pi x MsWord a Prop b Prop found Prop
+      (-> (global x a b found) (PlAbsent L n) (MnScan N n x a b found) p))))
+(def PlGood (-> PlStack MdNames PaCtx Prop)
+  (fn T PlStack N MdNames L PaCtx
+    (Pi t ByteStream i BiI j BiI n MdName local PlBound global PlFound
+      (-> (BiNat i) (BnSlice t i j n) (T t i j local global)
+        (Pi p Prop (-> (PlLocalCase L n local p) (PlGlobalCase N L n global p) p))))))
+(thm PlNone (Pi n MdName (PlAbsent PaEmpty n))
+  (fn n MdName d BiI h False h))
+(thm PlStart (PlGood PlEmpty MdEmpty PaEmpty)
+  (fn t ByteStream i BiI j BiI n MdName local PlBound global PlFound
+      ni (BiNat i) q (BnSlice t i j n) run (PlEmpty t i j local global)
+      p Prop bound (PlLocalCase PaEmpty n local p) free (PlGlobalCase MdEmpty PaEmpty n global p)
+    (run p (fn x MsWord a Prop b Prop miss (global x a b False)
+      (free x a b False miss (PlNone n) (MnEndScan n x a b))))))
+
+; The logical index counts failed comparisons with local rows. The
+; newest row has index zero. Fallback requires absence at every depth.
+(def PlOlder (-> PaCtx MdName BiI Prop)
+  (fn L PaCtx n MdName i BiI
+    (Pi p Prop (-> (Pi j BiI (-> (L n j) (BiEq (BiS j) i) p)) p))))
+(thm PlZero
+  (Pi L PaCtx m MdName n MdName (-> (MnEq m n) (PaPush L m n BiZ)))
+  (fn L PaCtx m MdName n MdName e (MnEq m n)
+    (inl (And (MnEq m n) (BiEq BiZ BiZ)) (And (Not (MnEq m n)) (PlOlder L n BiZ))
+      (pair (MnEq m n) (BiEq BiZ BiZ) e (BiRefl BiZ)))))
+(thm PlSucc
+  (Pi L PaCtx m MdName n MdName d BiI
+    (-> (Not (MnEq m n)) (L n d) (PaPush L m n (BiS d))))
+  (fn L PaCtx m MdName n MdName d BiI ne (Not (MnEq m n)) h (L n d)
+    (inr (And (MnEq m n) (BiEq BiZ (BiS d))) (And (Not (MnEq m n)) (PlOlder L n (BiS d)))
+      (pair (Not (MnEq m n)) (PlOlder L n (BiS d)) ne
+        (fn p Prop use (Pi j BiI (-> (L n j) (BiEq (BiS j) (BiS d)) p))
+          (use d h (BiRefl (BiS d))))))))
+(thm PlSkip
+  (Pi L PaCtx m MdName n MdName
+    (-> (Not (MnEq m n)) (PlAbsent L n) (PlAbsent (PaPush L m) n)))
+  (fn L PaCtx m MdName n MdName ne (Not (MnEq m n)) none (PlAbsent L n)
+      d BiI h (PaPush L m n d)
+    (h False
+      (fn hit (And (MnEq m n) (BiEq BiZ d)) (ne (left (MnEq m n) (BiEq BiZ d) hit)))
+      (fn old (And (Not (MnEq m n)) (PlOlder L n d))
+        (right (Not (MnEq m n)) (PlOlder L n d) old False
+          (fn j BiI found (L n j) eq (BiEq (BiS j) d) (none j found)))))))
+(thm PlSmallCompare
+  (-> BiInj BiSep BiKeys
+    (Pi s ByteStream a BiI b BiI t ByteStream i BiI j BiI m MdName n MdName
+      (-> (BiNat a) (BiNat i) (BnSlice s a b m) (BnSlice t i j n)
+        (Iff (PlSmallTest s a b t i j) (MnEq m n)))))
+  (fn inj BiInj sep BiSep keys BiKeys
+      s ByteStream a BiI b BiI t ByteStream i BiI j BiI m MdName n MdName
+      na (BiNat a) ni (BiNat i) row (BnSlice s a b m) q (BnSlice t i j n)
+    (let test (PlSmallTest s a b t i j)
+      (pair (-> test (MnEq m n)) (-> (MnEq m n) test)
+        (fn h test (BnSmallSameSound inj sep s a b t i j m n na ni h row q))
+        (BnSmallSameComplete keys s a b t i j m n row q)))))
+(thm PlJointCompare
+  (-> BiInj BiSep BiKeys
+    (Pi s ByteStream a BiI b BiI t ByteStream i BiI j BiI m MdName n MdName
+      (-> (BiNat a) (BiNat i) (BnSlice s a b m) (BnSlice t i j n)
+        (Iff (PlJointTest s a b t i j) (MnEq m n)))))
+  PlSmallCompare)
+
+; A declaration is appended only to a globals-only prefix. On a
+; miss MnContinue reads the older row with the very same query.
+(thm PlSmallDeclare
+  (-> BiInj BiSep BiKeys (Pi T PlStack N MdNames s ByteStream a BiI b BiI m MdName x MsWord r Prop
+    (-> (PlGood T N PaEmpty) (BiNat a) (BnSlice s a b m)
+        (PlGood (PlSmallGlobal s a b x r T) (MdNew N m x r) PaEmpty))))
+  (fn inj BiInj sep BiSep keys BiKeys T PlStack N MdNames s ByteStream a BiI b BiI m MdName x MsWord r Prop
+      good (PlGood T N PaEmpty) na (BiNat a) row (BnSlice s a b m)
+      t ByteStream i BiI j BiI n MdName local PlBound global PlFound
+      ni (BiNat i) q (BnSlice t i j n) run (PlSmallGlobal s a b x r T t i j local global)
+      p Prop bound (PlLocalCase PaEmpty n local p) free (PlGlobalCase (MdNew N m x r) PaEmpty n global p)
+    (let test (PlSmallTest s a b t i j)
+    (let cmp (PlSmallCompare inj sep keys s a b t i j m n na ni row q)
+      (run p
+        (fn yes (And test (global x r (MdWrite r) MdTrue))
+          (yes p (fn hit test ret (global x r (MdWrite r) MdTrue)
+            (free x r (MdWrite r) MdTrue ret (PlNone n)
+              (mp test (MnEq m n) cmp hit
+                (fn k MdName (MnScan (MdNew N m x r) k x r (MdWrite r) MdTrue))
+                (MnHereScan N m x r))))))
+        (fn no (And (Not test) (T t i j local global))
+          (no p (fn miss (Not test) prev (T t i j local global)
+            (good t i j n local global ni q prev p bound
+              (fn y MsWord c Prop d Prop f Prop ret (global y c d f)
+                  absent (PlAbsent PaEmpty n) scan (MnScan N n y c d f)
+                (free y c d f ret absent
+                  (MnContinue N m x r n y c d f
+                    (fn e (MnEq m n) (miss (mpr test (MnEq m n) cmp e))) scan))))))))))))
+(thm PlJointDeclare
+  (-> BiInj BiSep BiKeys (Pi T PlStack N MdNames s ByteStream a BiI b BiI m MdName x MsWord r Prop
+    (-> (PlGood T N PaEmpty) (BiNat a) (BnSlice s a b m)
+        (PlGood (PlJointGlobal s a b x r T) (MdNew N m x r) PaEmpty))))
+  PlSmallDeclare)
+
+(thm PlSmallPush
+  (-> BiInj BiSep BiKeys (Pi T PlStack N MdNames L PaCtx s ByteStream a BiI b BiI m MdName
+    (-> (PlGood T N L) (BiNat a) (BnSlice s a b m)
+        (PlGood (PlSmallBind s a b T) N (PaPush L m)))))
+  (fn inj BiInj sep BiSep keys BiKeys T PlStack N MdNames L PaCtx s ByteStream a BiI b BiI m MdName
+      good (PlGood T N L) na (BiNat a) row (BnSlice s a b m)
+      t ByteStream i BiI j BiI n MdName local PlBound global PlFound
+      ni (BiNat i) q (BnSlice t i j n) run (PlSmallBind s a b T t i j local global)
+      p Prop bound (PlLocalCase (PaPush L m) n local p) free (PlGlobalCase N (PaPush L m) n global p)
+    (let test (PlSmallTest s a b t i j)
+    (let cmp (PlSmallCompare inj sep keys s a b t i j m n na ni row q)
+    (let deeper (fn d BiI (local (BiS d)))
+      (run p
+        (fn yes (And test (local BiZ))
+          (yes p (fn hit test ret (local BiZ)
+            (bound BiZ ret (PlZero L m n (mp test (MnEq m n) cmp hit))))))
+        (fn no (And (Not test) (T t i j deeper global))
+          (no p (fn miss (Not test) prev (T t i j deeper global)
+            (let ne (fn e (MnEq m n) (miss (mpr test (MnEq m n) cmp e)))
+              (good t i j n deeper global ni q prev p
+                (fn d BiI ret (deeper d) h (L n d) (bound (BiS d) ret (PlSucc L m n d ne h)))
+                (fn x MsWord c Prop b0 Prop f Prop ret (global x c b0 f)
+                    none (PlAbsent L n) scan (MnScan N n x c b0 f)
+                  (free x c b0 f ret (PlSkip L m n ne none) scan)))))))))))))
+(thm PlJointPush
+  (-> BiInj BiSep BiKeys (Pi T PlStack N MdNames L PaCtx s ByteStream a BiI b BiI m MdName
+    (-> (PlGood T N L) (BiNat a) (BnSlice s a b m)
+        (PlGood (PlJointBind s a b T) N (PaPush L m)))))
+  PlSmallPush)
+
+; A nameless arrow pushes an empty slice, increasing the indices
+; without being able to match a nonempty word at any cursor.
+(thm PlSmallAnon
+  (-> BiInj BiSep BiKeys (Pi T PlStack N MdNames L PaCtx s ByteStream
+    (-> (PlGood T N L) (PlGood (PlSmallArrow s T) N (PaPush L BnNil)))))
+  (fn inj BiInj sep BiSep keys BiKeys T PlStack N MdNames L PaCtx s ByteStream good (PlGood T N L)
+    (PlSmallPush inj sep keys T N L s BiZ BiZ BnNil good (BiSelf BiZ) (BnStart s BiZ))))
+(thm PlJointAnon
+  (-> BiInj BiSep BiKeys (Pi T PlStack N MdNames L PaCtx s ByteStream
+    (-> (PlGood T N L) (PlGood (PlJointArrow s T) N (PaPush L BnNil)))))
+  PlSmallAnon)
+(thm PlAnonymous
+  (-> BiInj BiSep BiKeys (Pi s ByteStream i BiI j BiI n MdName
+    (-> (BiNat i) (BiLt i j) (BnSlice s i j n) (Not (MnEq BnNil n)))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream i BiI j BiI n MdName
+      ni (BiNat i) lt (BiLt i j) word (BnSlice s i j n) eq (MnEq BnNil n)
+    (let back (BnEndUnique keys s s i j i n word (eq (BnSlice s i i) (BnStart s i)))
+      (BiStrict inj sep i ni (back (BiLt i) lt)))))
+
+; Observe a particular lookup result. A local cannot fall through to
+; a global; conversely the global case rules out *every* local depth.
+(def PlLocal (-> PlStack ByteStream BiI BiI BiI Prop)
+  (fn T PlStack s ByteStream i BiI j BiI d BiI
+    (T s i j (fn k BiI (BiEq k d)) (fn x MsWord a Prop b Prop f Prop False))))
+(def PlGlobal (-> PlStack ByteStream BiI BiI MsWord Prop Prop Prop Prop)
+  (fn T PlStack s ByteStream i BiI j BiI x MsWord a Prop b Prop f Prop
+    (T s i j (fn k BiI False) (fn y MsWord c Prop e Prop g Prop
+      (Pi P PlFound (-> (P y c e g) (P x a b f)))))))
+(thm PlNearest
+  (Pi T PlStack N MdNames L PaCtx s ByteStream i BiI j BiI n MdName d BiI
+    (-> (PlGood T N L) (BiNat i) (BnSlice s i j n) (PlLocal T s i j d) (L n d)))
+  (fn T PlStack N MdNames L PaCtx s ByteStream i BiI j BiI n MdName d BiI
+      good (PlGood T N L) ni (BiNat i) word (BnSlice s i j n) run (PlLocal T s i j d)
+    (good s i j n (fn k BiI (BiEq k d)) (fn x MsWord a Prop b Prop f Prop False)
+      ni word run (L n d)
+      (fn k BiI e (BiEq k d) h (L n k) (e (L n) h))
+      (fn x MsWord a Prop b Prop f Prop bad False none (PlAbsent L n)
+          scan (MnScan N n x a b f) (bad (L n d))))))
+(thm PlFallback
+  (Pi T PlStack N MdNames L PaCtx s ByteStream i BiI j BiI n MdName x MsWord a Prop b Prop f Prop
+    (-> (PlGood T N L) (BiNat i) (BnSlice s i j n) (PlGlobal T s i j x a b f)
+        (And (PlAbsent L n) (MnScan N n x a b f))))
+  (fn T PlStack N MdNames L PaCtx s ByteStream i BiI j BiI n MdName x MsWord a Prop b Prop f Prop
+      good (PlGood T N L) ni (BiNat i) word (BnSlice s i j n) run (PlGlobal T s i j x a b f)
+    (let G (And (PlAbsent L n) (MnScan N n x a b f))
+    (let tag (fn y MsWord c Prop e Prop g Prop (Pi P PlFound (-> (P y c e g) (P x a b f))))
+      (good s i j n (fn k BiI False) tag ni word run G
+        (fn k BiI bad False h (L n k) (bad G))
+        (fn y MsWord c Prop e Prop g Prop ret (tag y c e g) none (PlAbsent L n)
+            scan (MnScan N n y c e g)
+          (pair (PlAbsent L n) (MnScan N n x a b f) none (ret (MnScan N n) scan))))))))
+; Shadowing is deterministic even if the same spelling is pushed
+; repeatedly. No uniqueness condition is imposed on binder names.
+(def PlUnique (-> PaCtx Prop)
+  (fn L PaCtx (Pi n MdName i BiI j BiI (-> (L n i) (L n j) (BiEq i j)))))
+(thm PlEmptyUnique (PlUnique PaEmpty)
+  (fn n MdName i BiI j BiI h False k False (h (BiEq i j))))
+(thm PlNextUnique
+  (Pi L PaCtx m MdName (-> (PlUnique L) (PlUnique (PaPush L m))))
+  (fn L PaCtx m MdName un (PlUnique L) n MdName i BiI j BiI
+      a (PaPush L m n i) b (PaPush L m n j)
+    (let G (BiEq i j)
+    (let E (MnEq m n)
+      (a G
+        (fn u (And E (BiEq BiZ i))
+          (u G (fn eq E l (BiEq BiZ i)
+            (b G
+              (fn v (And E (BiEq BiZ j))
+                (l (fn k BiI (BiEq k j)) (right E (BiEq BiZ j) v)))
+              (fn v (And (Not E) (PlOlder L n j)) (left (Not E) (PlOlder L n j) v eq G))))))
+        (fn u (And (Not E) (PlOlder L n i))
+          (u G (fn ne (Not E) l (PlOlder L n i)
+            (b G
+              (fn v (And E (BiEq BiZ j)) (ne (left E (BiEq BiZ j) v) G))
+              (fn v (And (Not E) (PlOlder L n j))
+                (l G (fn r BiI hr (L n r) er (BiEq (BiS r) i)
+                  (right (Not E) (PlOlder L n j) v G
+                    (fn t BiI ht (L n t) et (BiEq (BiS t) j)
+                      (er (fn k BiI (BiEq k j))
+                        (et (BiEq (BiS r)) (BiSuccEq r t (un n r t hr ht))))))))))))))))))
+
+; A table maps row indices (not byte offsets) to the lookup actions
+; stored there. The generated actions already project the slot reads at
+; stride four or three. Only cells below used participate in the fold.
+; A write at used can append or overwrite an arbitrarily stale cell.
+(type PlTable (-> BiI PlCell Prop))
+(type PlFold (-> BiI PlStack Prop))
+(def PlCellEq (-> PlCell PlCell Prop)
+  (fn c PlCell d PlCell (Pi P (-> PlCell Prop) (-> (P c) (P d)))))
+(def PlWrite (-> PlTable BiI PlCell PlTable)
+  (fn A PlTable u BiI c PlCell i BiI d PlCell
+    (Or (And (BiEq u i) (PlCellEq c d)) (And (BiNe u i) (A i d)))))
+(def PlExtend (-> PlTable PlFold Prop)
+  (fn A PlTable F PlFold (Pi u BiI T PlStack c PlCell
+    (-> (F u T) (A u c) (F (BiS u) (c T))))))
+(def PlRows (-> PlTable PlFold)
+  (fn A PlTable u BiI T PlStack (Pi F PlFold (-> (F BiZ PlEmpty) (PlExtend A F) (F u T)))))
+(thm PlRowsStart (Pi A PlTable (PlRows A BiZ PlEmpty))
+  (fn A PlTable F PlFold base (F BiZ PlEmpty) step (PlExtend A F) base))
+(thm PlRowsNext (Pi A PlTable (PlExtend A (PlRows A)))
+  (fn A PlTable u BiI T PlStack c PlCell prev (PlRows A u T) get (A u c)
+      F PlFold base (F BiZ PlEmpty) step (PlExtend A F)
+    (step u T c (prev F base step) get)))
+(thm PlRowsNat
+  (Pi A PlTable u BiI T PlStack (-> (PlRows A u T) (BiNat u)))
+  (fn A PlTable u BiI T PlStack rows (PlRows A u T)
+    (rows (fn i BiI t PlStack (BiNat i)) (BiSelf BiZ)
+      (fn i BiI t PlStack c PlCell ni (BiNat i) h (A i c) (BiNext BiZ i ni)))))
+(def PlKeep (-> PlTable PlTable BiI Prop)
+  (fn A PlTable B PlTable u BiI (Pi i BiI c PlCell (-> (BiLt i u) (A i c) (B i c)))))
+(thm PlPreserve
+  (Pi A PlTable B PlTable u BiI T PlStack
+    (-> (PlRows A u T) (PlKeep A B u) (PlRows B u T)))
+  (fn A PlTable B PlTable u BiI T PlStack rows (PlRows A u T)
+    (rows (fn j BiI S PlStack (-> (PlKeep A B j) (PlRows B j S)))
+      (fn k (PlKeep A B BiZ) (PlRowsStart B))
+      (fn j BiI S PlStack c PlCell ih (-> (PlKeep A B j) (PlRows B j S))
+          get (A j c) k (PlKeep A B (BiS j))
+        (PlRowsNext B j S c
+          (ih (fn i BiI d PlCell lt (BiLt i j) (k i d (BiNext (BiS i) j lt))))
+          (k j c (BiSelf (BiS j)) get))))))
+(thm PlWriteTop
+  (Pi A PlTable u BiI c PlCell (PlWrite A u c u c))
+  (fn A PlTable u BiI c PlCell
+    (inl (And (BiEq u u) (PlCellEq c c)) (And (BiNe u u) (A u c))
+      (pair (BiEq u u) (PlCellEq c c) (BiRefl u) (fn P (-> PlCell Prop) h (P c) h)))))
+(thm PlWriteLower
+  (-> BiInj BiSep (Pi A PlTable u BiI c PlCell
+    (-> (BiNat u) (PlKeep A (PlWrite A u c) u))))
+  (fn inj BiInj sep BiSep A PlTable u BiI c PlCell nu (BiNat u) i BiI d PlCell
+      lt (BiLt i u) old (A i d)
+    (inr (And (BiEq u i) (PlCellEq c d)) (And (BiNe u i) (A i d))
+      (pair (BiNe u i) (A i d)
+        (fn e (BiEq u i) (BiDifferent inj sep i u nu lt (BiSym u i e))) old))))
+(thm PlInstall
+  (-> BiInj BiSep (Pi A PlTable u BiI T PlStack c PlCell
+    (-> (PlRows A u T) (PlRows (PlWrite A u c) (BiS u) (c T)))))
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack c PlCell before (PlRows A u T)
+    (PlRowsNext (PlWrite A u c) u T c
+      (PlPreserve A (PlWrite A u c) u T before
+        (PlWriteLower inj sep A u c (PlRowsNat A u T before)))
+      (PlWriteTop A u c))))
+
+; The body may create and pop arbitrarily many nested binders. Model
+; every write at an index >= its entry depth, including repeated use
+; of the very same slot for adjacent subexpressions.
+(def PlUpdates (-> BiI PlTable PlTable Prop)
+  (fn u BiI A PlTable B PlTable (Pi P (-> PlTable Prop)
+    (-> (P A)
+        (Pi C PlTable i BiI c PlCell (-> (P C) (BiLe u i) (P (PlWrite C i c))))
+        (P B)))))
+(thm PlNested
+  (-> BiInj BiSep (Pi u BiI A PlTable B PlTable
+    (-> (BiNat u) (PlUpdates u A B) (PlKeep A B u))))
+  (fn inj BiInj sep BiSep u BiI A PlTable B PlTable nu (BiNat u) updates (PlUpdates u A B)
+    (updates (fn C PlTable (PlKeep A C u))
+      (fn i BiI d PlCell lt (BiLt i u) hit (A i d) hit)
+      (fn C PlTable i BiI c PlCell ih (PlKeep A C u) le (BiLe u i)
+          j BiI d PlCell lt (BiLt j u) hit (A j d)
+        (PlWriteLower inj sep C i c (BiTrans BiZ u i nu le)
+          j d (BiTrans (BiS j) u i lt le) (ih j d lt hit))))))
+(def PlRestore (-> (-> BiI BiI) Prop)
+  (fn pop (-> BiI BiI)
+    (-> BiInj BiSep (Pi A PlTable u BiI T PlStack c PlCell B PlTable
+      (-> (PlRows A u T) (PlUpdates (BiS u) (PlWrite A u c) B)
+          (PlRows B (pop u) T))))))
+(thm PlSmallRestore (PlRestore PlSmallPop)
+  (fn inj BiInj sep BiSep A PlTable u BiI T PlStack c PlCell B PlTable
+      before (PlRows A u T) updates (PlUpdates (BiS u) (PlWrite A u c) B)
+    (let nu (PlRowsNat A u T before)
+    (let keep (PlNested inj sep (BiS u) (PlWrite A u c) B (BiNext BiZ u nu) updates)
+      (PlPreserve A B u T before
+        (fn i BiI d PlCell lt (BiLt i u) get (A i d)
+          (keep i d (BiNext (BiS i) u lt) (PlWriteLower inj sep A u c nu i d lt get))))))))
+(thm PlJointRestore (PlRestore PlJointPop) PlSmallRestore)
+(thm PlSmallArrowRestore (PlRestore PlSmallArrowPop) PlSmallRestore)
+(thm PlJointArrowRestore (PlRestore PlJointArrowPop) PlSmallRestore)

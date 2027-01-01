@@ -1,0 +1,65 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_neighbors::Index;
+
+/// Classes and numbers from the nearest rows.
+///
+/// The index of `ml_neighbors::build` over the training rows is the model, together with their
+/// labels or targets. The `k` neighbours of a query are those of `ml_neighbors::nearest`:
+/// ordered by distance, and by row number at equal distances. So a tie for the last place goes
+/// to the row that comes first in the training data. When there are fewer than `k` points, all
+/// of them count.
+///
+/// `Error::Shape` stands for a number of labels or targets that is not that of the points, or
+/// queries with other columns, and `Error::Domain` for no points, a `k` of 0, a label that is
+/// not below `classes`, and a target that is not finite.
+
+/// How much a neighbour counts.
+#[derive(Copy)]
+pub enum Votes {
+    /// 1.
+    Equal,
+    /// The reciprocal of its distance. When a neighbour has the distance 0, all those with the
+    /// distance 0 count equally, and the others do not count.
+    Inverse,
+}
+
+/// The share of the votes for each class, a row for each query. `ml_trees::largest` gives the
+/// class with the most votes, the lowest one of a tie.
+pub fn near_classes(
+    ix: &Index,
+    labels: &[usize],
+    classes: usize,
+    queries: &Matrix,
+    k: usize,
+    votes: Votes,
+) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => shaped(p, queries.rows as int, classes as int),
+        Err(_) => true,
+    };
+
+/// The mean of the targets of the neighbours, weighted by their votes, for each query.
+pub fn near_values(ix: &Index, y: &[f64], queries: &Matrix, k: usize, votes: Votes) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc;
+
+/// `near_classes` for the points themselves, each without its own vote. The errors of these
+/// predictions are what leaving one row out gives, and help to choose `k`. `Error::Domain` for
+/// fewer than two points.
+pub fn own_classes(ix: &Index, labels: &[usize], classes: usize, k: usize, votes: Votes) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(p) => shaped(p, ix.store.count as int, classes as int),
+        Err(_) => true,
+    };
+
+/// `near_values` for the points themselves, each without its own target.
+pub fn own_values(ix: &Index, y: &[f64], k: usize, votes: Votes) -> Result<Vec<f64>, Error>
+    uses alloc;

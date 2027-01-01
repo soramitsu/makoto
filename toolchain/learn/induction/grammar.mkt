@@ -1,0 +1,81 @@
+// Group productions by root cost, then input width. Keep the order
+// of Core operators within each group, including both casts in order
+// of target width. A shift always has a u32 right operand.
+pub struct Grammar {
+    pub words: [usize;5],
+    pub n: usize,
+    pub groups: usize,
+    pub unary: [usize;180],
+    pub unary_count: [usize;20],
+    pub binary: [usize;400],
+    pub binary_count: [usize;20],
+    pub conditional: [bool;20],
+    pub any_if: [bool;4],
+}
+
+pub fn shift(op: usize) -> bool { op >= program::SHL && op <= program::SHR }
+
+fn add(g: &mut Grammar, table: &[usize], op: usize, word: usize, out: usize) {
+    let cost = costs::get(&table,op,word,out);
+    assert cost >= 1 && cost <= 4;
+    if cost > g.groups { g.groups = cost; }
+    let group = 5*(cost-1)+costs::slot(word);
+    if op == program::IF {
+        g.conditional[group] = true;
+        g.any_if[cost-1] = true;
+    } else if op >= program::ADD {
+        g.binary[20*group+g.binary_count[group]] = op;
+        g.binary_count[group] += 1;
+    } else {
+        g.unary[9*group+g.unary_count[group]] = 128*op+out;
+        g.unary_count[group] += 1;
+    }
+}
+
+pub fn build(widths: &[usize], output: usize, table: &[usize]) -> Grammar {
+    let mut g = Grammar { words: [0usize;5], n: 0, groups: 0,
+        unary: [0usize;180], unary_count: [0usize;20],
+        binary: [0usize;400], binary_count: [0usize;20],
+        conditional: [false;20], any_if: [false;4] };
+    let types = [1usize,8,16,32,64];
+    for i in 0usize..5 {
+        let word = types[i];
+        let mut keep = word == 1 || word == output || word == 32;
+        for j in 0usize..widths.len() {
+            if word == widths[j] { keep = true; }
+        }
+        if keep { g.words[g.n] = word; g.n += 1; }
+    }
+    for i in 0usize..g.n {
+        let w = g.words[i];
+        add(&mut g,&table,program::NOT,w,w);
+        if w != 1 {
+            for j in 0usize..g.n {
+                let to = g.words[j];
+                if to == 1 || to == w { continue; }
+                add(&mut g,&table,program::CAST,w,to);
+                add(&mut g,&table,program::WRAP,w,to);
+            }
+        }
+        for op in program::ADD..program::IF {
+            if w == 1 && op != program::EQ && op != program::NE { continue; }
+            let out = if op >= program::EQ { 1usize } else { w };
+            add(&mut g,&table,op,w,out);
+        }
+        add(&mut g,&table,program::IF,w,w);
+    }
+    g
+}
+
+#[test]
+fn boolean_subset_and_cast_order() {
+    let widths = [8usize,64];
+    let costs = [1usize;1];
+    let g = build(&widths,16,&costs[0..0]);
+    assert g.groups == 1 && g.n == 5;
+    assert g.binary_count[0] == 2 && g.binary[0] == program::EQ && g.binary[1] == program::NE;
+    assert g.unary_count[1] == 7 && g.binary_count[1] == 20;
+    assert g.unary[10] == 128*program::CAST+16 && g.unary[11] == 128*program::WRAP+16;
+    assert g.unary[12] == 128*program::CAST+32 && g.unary[15] == 128*program::WRAP+64;
+    assert g.conditional[0] && g.conditional[4];
+}

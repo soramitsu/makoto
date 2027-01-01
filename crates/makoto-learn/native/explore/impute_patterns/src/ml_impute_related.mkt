@@ -1,0 +1,233 @@
+use ml_impute_data::check;
+use ml_infer::{Caution, Kind, Options, blank, check_options, options};
+use ml_infer_adjust::adjusted_present;
+use ml_infer_chi::independence;
+use ml_infer_fisher::fisher_of_table;
+use ml_infer_mann_whitney::mann_whitney;
+use ml_infer_t::welch;
+use ml_matrix_cells::read_column;
+use ml_stats_category::{Contingency, contingency_present};
+use ml_vec::{filled, push};
+
+pub fn related_options() -> RelatedOptions {
+    RelatedOptions { comparison: Comparison::Means, adjustment: Adjustment::Holm, level: 0.95 }
+}
+
+/// The values in the rows where `at` is missing, or where it is not.
+fn chosen(at: &[f64], values: &[f64], missing: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        if i < values.len() {
+            let v = values[i];
+            if (at[i] != at[i]) == missing && v == v {
+                push(&mut out, v)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compared(at: &[f64], values: &[f64], how: Comparison, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    let without = chosen(&at, &values, true)?;
+    let having = chosen(&at, &values, false)?;
+    let kind = match how {
+        Comparison::Means => Kind::WelchT,
+        Comparison::Ranks => Kind::MannWhitney,
+    };
+    let r = match how {
+        Comparison::Means => welch(&without, &having, o),
+        Comparison::Ranks => mann_whitney(&without, &having, o),
+    };
+    or_blank(r, kind, o, without.len(), having.len())
+}
+
+/// A test, or one without numbers when the data do not define it.
+fn or_blank(r: Result<Test, Error>, kind: Kind, o: Options, first: usize, second: usize) -> Result<
+    Test,
+    Error,
+> {
+    match r {
+        Ok(t) => Ok(t),
+        Err(e) => match e {
+            Error::Domain => {
+                let mut b = blank(kind, o);
+                b.first = first;
+                b.second = second;
+                Ok(b)
+            }
+            _ => Err(e),
+        },
+    }
+}
+
+/// 0 for a row that misses the column, and 1 for one that has it.
+fn put_presence(at: &[f64], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < at.len() {
+            out[i] = if at[i] == at[i] { 1 } else { 0 };
+        }
+    }
+}
+
+/// The classes as codes, and `levels` for a missing one.
+fn put_codes(values: &[f64], levels: usize, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < values.len() {
+            let v = values[i];
+            out[i] = if v == v { v as% usize } else { levels };
+        }
+    }
+}
+
+fn is_small(c: Caution) -> bool {
+    match c {
+        Caution::SmallExpected => true,
+        _ => false,
+    }
+}
+
+fn tabled(t: &Contingency, o: Options) -> Result<Test, Error> {
+    let r = independence(&t, false);
+    match r {
+        Ok(x) => if is_small(x.caution) && t.cols == 2 { fisher_of_table(&t, o) } else { Ok(x) },
+        Err(e) => Err(e),
+    }
+}
+
+fn crossed(at: &[f64], values: &[f64], levels: usize, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    let n = at.len();
+    let mut a = filled(n, 0usize)?;
+    let mut b = filled(n, 0usize)?;
+    put_presence(&at, &mut a);
+    put_codes(&values, levels, &mut b);
+    let t = contingency_present(&a, 2, &b, levels)?;
+    let r = tabled(&t, o);
+    or_blank(r, Kind::ChiSquaredIndependence, o, t.used, 0)
+}
+
+fn has_holes(at: &[f64]) -> bool {
+    for i in 0..at.len() {
+        if at[i] != at[i] {
+            return true;
+        }
+    }
+    false
+}
+
+struct List {
+    holes: Vec<usize>,
+    values: Vec<usize>,
+    tests: Vec<Test>,
+    chances: Vec<f64>,
+}
+
+/// Compare every other column between the rows that miss column `i` and those that have it.
+fn compare_all(
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    levels: &[usize],
+    i: usize,
+    how: Comparison,
+    o: Options,
+    l: &mut List,
+) -> Result<(), Error>
+    uses alloc
+    requires x.len() == rows * cols && levels.len() == cols && i < cols
+{
+    let mut at = filled(rows, 0.0)?;
+    let mut values = filled(rows, 0.0)?;
+    read_column(&x, rows, cols, i, &mut at);
+    if !has_holes(&at) {
+        return Ok(());
+    }
+    for j in 0..cols
+        invariant values.len() == rows
+    {
+        if j != i {
+            read_column(&x, rows, cols, j, &mut values);
+            let k = levels[j];
+            let r = if k == 0 {
+                compared(&at, &values, how, o)
+            } else {
+                crossed(&at, &values, k, o)
+            };
+            let mut t = r?;
+            t.missing = rows -% t.first -% t.second;
+            push(&mut l.holes, i)?;
+            push(&mut l.values, j)?;
+            push(&mut l.chances, t.p_value)?;
+            push(&mut l.tests, t)?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_columns(d: &Data, how: Comparison, o: Options, l: &mut List) -> Result<(), Error>
+    uses alloc
+{
+    check(&d)?;
+    for i in 0..d.x.cols {
+        compare_all(&d.x.data, d.x.rows, d.x.cols, &d.levels, i, how, o, &mut l)?;
+    }
+    Ok(())
+}
+
+fn count_missing(xs: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] != xs[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The record after a test of its lengths.
+fn joined(holes: Vec<usize>, values: Vec<usize>, tests: Vec<Test>, adjusted: Vec<f64>) -> Result<
+    Related,
+    Error,
+>
+    ensures match result {
+        Ok(r) => paired(r),
+        Err(_) => true,
+    }
+{
+    let n = holes.len();
+    if values.len() != n || tests.len() != n || adjusted.len() != n {
+        return Err(Error::Shape);
+    }
+    let untested = count_missing(&adjusted);
+    Ok(
+        Related {
+            holes: holes,
+            values: values,
+            tests: tests,
+            untested: untested,
+            adjusted: adjusted,
+        },
+    )
+}
+
+pub fn related(d: &Data, o: RelatedOptions) -> Result<Related, Error> {
+    let mut each = options();
+    each.level = o.level;
+    check_options(each)?;
+    let mut l = List { holes: vec_new(), values: vec_new(), tests: vec_new(), chances: vec_new() };
+    compare_columns(&d, o.comparison, each, &mut l)?;
+    let adjusted = adjusted_present(&l.chances, o.adjustment)?;
+    let holes = mem_replace(&mut l.holes, vec_new());
+    let values = mem_replace(&mut l.values, vec_new());
+    let tests = mem_replace(&mut l.tests, vec_new());
+    joined(holes, values, tests, adjusted)
+}

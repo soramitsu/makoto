@@ -1,0 +1,565 @@
+use learn_failure::{made, plain, put};
+use learn_graph_layer::clip;
+use learn_sequence_decoder::Inputs;
+use ml_error::Error;
+
+/// The features of one observation and the byte that a head should give for them.
+#[derive(Copy)]
+struct Row {
+    x: Inputs,
+    y: u8,
+}
+
+fn observed(context: Context, y: u8) -> Row {
+    let mut x: Inputs = [0; 13];
+    for i in 0..4usize {
+        x[i] = context[i];
+    }
+    Row { x: x, y: y }
+}
+
+/// The place of a feature among the inputs.
+type Slot = usize where self < 13;
+
+/// Up to four features with a coefficient each, zero for those not in use.
+#[derive(Copy)]
+struct Terms {
+    slot: [Slot; 4],
+    weight: [i32; 4],
+}
+
+const NO_TERMS: Terms = Terms { slot: [0, 0, 0, 0], weight: [0, 0, 0, 0] };
+
+fn dot(t: &Terms, x: &Inputs) -> i32 {
+    t.weight[0] *% (x[t.slot[0]] as i32)
+        +% t.weight[1] *% (x[t.slot[1]] as i32)
+        +% t.weight[2] *% (x[t.slot[2]] as i32)
+        +% t.weight[3] *% (x[t.slot[3]] as i32)
+}
+
+/// The biases that agree with some observations.
+#[derive(Copy)]
+struct Span {
+    lo: i32,
+    hi: i32,
+}
+
+const ALL: Span = Span { lo: -255, hi: 255 };
+
+// An interior target fixes the bias. Clipped endpoints only constrain one side of its feasible
+// interval. An empty intersection is a counterexample.
+fn constrained(t: &Terms, row: &Row, span: Span) -> Span {
+    let b: i32 = (row.y as i32) -% dot(&t, &row.x);
+    let mut out: Span = span;
+    if row.y > 0 && b > out.lo {
+        out.lo = b;
+    }
+    if row.y < 255 && b < out.hi {
+        out.hi = b;
+    }
+    out
+}
+
+/// The features that a head may use, in the order of the search.
+#[derive(Copy)]
+struct Order {
+    slot: [Slot; 13],
+    len: usize,
+}
+
+fn add(order: &mut Order, slot: usize) {
+    if slot < 13 && order.len < 13 {
+        order.slot[order.len] = slot;
+        order.len = order.len + 1;
+    }
+}
+
+fn plain_order(features: usize) -> Order {
+    let mut out = Order { slot: [0; 13], len: 0 };
+    for i in 0..features {
+        add(&mut out, i);
+    }
+    out
+}
+
+/// The order for a transition of `channel`. Prefer feedback from this channel when the training
+/// set cannot distinguish two equally sparse coefficients.
+fn transition_order(width: usize, channels: usize, channel: usize, recurrent: bool) -> Order {
+    let mut out = Order { slot: [0; 13], len: 0 };
+    if recurrent {
+        add(&mut out, width +% channel);
+        for i in 0..channels {
+            if i != channel {
+                add(&mut out, width +% i);
+            }
+        }
+    }
+    for i in 0..width {
+        add(&mut out, i);
+    }
+    add(&mut out, width +% channels);
+    out
+}
+
+/// A choice of `size` features with one of four coefficients each. `at` has increasing places in
+/// an order. The next choice changes the last coefficient first.
+#[derive(Copy)]
+struct Choice {
+    size: usize,
+    at: [usize; 4],
+    weight: [usize; 4],
+}
+
+fn first_choice(size: usize) -> Choice {
+    Choice { size: size, at: [0, 1, 2, 3], weight: [0, 0, 0, 0] }
+}
+
+/// Go to the next choice among `n` features. False after the last one.
+fn advance(c: &mut Choice, n: usize) -> bool {
+    let mut k: usize = c.size;
+    while k > 0
+        decreases k
+    {
+        k = k - 1;
+        if k < 4 {
+            if c.weight[k] < 3 {
+                c.weight[k] = c.weight[k] + 1;
+                restart(&mut c, k);
+                return true;
+            }
+            if c.at[k] +% (c.size -% k) < n {
+                c.at[k] = c.at[k] +% 1;
+                c.weight[k] = 0;
+                restart(&mut c, k);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Set the places after `k` to the lowest ones.
+fn restart(c: &mut Choice, k: usize) {
+    for j in 1..4usize {
+        if j > k {
+            c.at[j] = c.at[j - 1] +% 1;
+            c.weight[j] = 0;
+        }
+    }
+}
+
+const COEFFICIENTS: [i32; 4] = [1, -1, 2, -2];
+
+fn terms(c: &Choice, order: &Order) -> Terms {
+    let mut out: Terms = NO_TERMS;
+    for k in 0..4usize {
+        if k < c.size && c.at[k] < 13 && c.weight[k] < 4 {
+            out.slot[k] = order.slot[c.at[k]];
+            out.weight[k] = COEFFICIENTS[c.weight[k]];
+        }
+    }
+    out
+}
+
+fn head(t: &Terms, features: usize, bias: i32) -> Result<Head, Failure>
+    uses alloc
+    ensures match result {
+        Ok(h) => h.weights.len() == features,
+        Err(_) => true,
+    }
+{
+    let mut weights = made(features, 0i32)?;
+    spread(&mut weights, &t);
+    Ok(Head { weights: weights, bias: bias })
+}
+
+fn spread(weights: &mut [i32], t: &Terms)
+    ensures weights.len() == old(weights).len()
+{
+    for k in 0..4usize
+        invariant weights.len() == old(weights).len()
+    {
+        if t.weight[k] != 0 && t.slot[k] < weights.len() {
+            weights[t.slot[k]] = t.weight[k];
+        }
+    }
+}
+
+/// The result of checking a choice against some rows. `failed` is the first row that leaves no
+/// bias, or the number of rows.
+#[derive(Copy)]
+struct Check {
+    span: Span,
+    failed: usize,
+}
+
+fn check(t: &Terms, rows: &[Row], from: usize, span: Span) -> Check {
+    let mut now: Span = span;
+    let mut i: usize = from;
+    while i < rows.len()
+        decreases rows.len() - i
+    {
+        now = constrained(&t, &rows[i], now);
+        if now.lo > now.hi {
+            return Check { span: now, failed: i };
+        }
+        i = i + 1;
+    }
+    Check { span: now, failed: rows.len() }
+}
+
+fn clamped(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi { hi } else { x }
+}
+
+/// The bias for a choice that agrees with every row. Similar choices fail early, without another
+/// scan of a long sequence, on the late rows that `checks` keeps.
+fn exact_bias(t: &Terms, rows: &[Row], checks: &mut Vec<Row>) -> Result<Option<i32>, Failure>
+    uses alloc
+{
+    let quick = check(&t, &checks, 0, ALL);
+    if quick.span.lo > quick.span.hi {
+        return Ok(None);
+    }
+    let full = check(&t, &rows, 8, quick.span);
+    if full.span.lo > full.span.hi {
+        if checks.len() < 64 && full.failed < rows.len() {
+            put(&mut checks, rows[full.failed])?;
+        }
+        return Ok(None);
+    }
+    Ok(Some(clamped(0, full.span.lo, full.span.hi)))
+}
+
+/// A choice of coefficients and a bias.
+#[derive(Copy)]
+struct Found {
+    terms: Terms,
+    bias: i32,
+}
+
+/// The first head that agrees with every row.
+fn exact(rows: &[Row], order: &Order) -> Result<Option<Found>, Failure>
+    uses alloc
+{
+    // Start with a few constraints.
+    let mut checks: Vec<Row> = vec_new();
+    for i in 0..rows.len() {
+        if i < 8 {
+            put(&mut checks, rows[i])?;
+        }
+    }
+    let limit: usize = if order.len <= 4 { order.len } else { 3 };
+    for size in 0..limit + 1 {
+        let hit = exact_of(&rows, &order, size, &mut checks)?;
+        match hit {
+            Some(one) => {
+                return Ok(Some(one));
+            }
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
+/// More than all choices of up to four of 13 features with four coefficients each.
+const CHOICES: u32 = 1000000;
+
+/// `exact` for heads with `size` coefficients.
+fn exact_of(rows: &[Row], order: &Order, size: usize, checks: &mut Vec<Row>) -> Result<
+    Option<Found>,
+    Failure,
+>
+    uses alloc
+{
+    let mut choice: Choice = first_choice(size);
+    let mut more: bool = true;
+    let mut tries: u32 = 0;
+    while more && tries < CHOICES
+        decreases CHOICES - tries
+    {
+        let t: Terms = terms(&choice, &order);
+        let bias = exact_bias(&t, &rows, &mut checks)?;
+        match bias {
+            Some(b) => {
+                return Ok(Some(Found { terms: t, bias: b }));
+            }
+            None => {}
+        }
+        more = advance(&mut choice, order.len);
+        tries = tries + 1;
+    }
+    Ok(None)
+}
+
+/// The greatest error of a byte, then the sum of the squares.
+#[derive(Copy)]
+struct Loss {
+    max: u8,
+    squared: u64,
+}
+
+fn less(a: Loss, b: Loss) -> bool {
+    if a.max != b.max {
+        return a.max < b.max;
+    }
+    a.squared < b.squared
+}
+
+fn apart(x: u8, y: u8) -> u8 {
+    if x > y { x - y } else { y - x }
+}
+
+/// The loss of a choice, or a loss that is not less than `best`.
+fn loss(t: &Terms, bias: i32, sample: &[Row], best: Loss) -> Loss {
+    let mut out = Loss { max: 0, squared: 0 };
+    for i in 0..sample.len() {
+        let d: u8 = apart(clip(dot(&t, &sample[i].x) +% bias), sample[i].y);
+        if d > out.max {
+            out.max = d;
+        }
+        out.squared = out.squared +% (d as u64) *% (d as u64);
+        if !less(out, best) {
+            return out;
+        }
+    }
+    out
+}
+
+/// Half of a number, rounded down.
+fn half(x: i32) -> i32 {
+    let q: i32 = x / 2;
+    if x % 2 < 0 { q -% 1 } else { q }
+}
+
+/// The three biases to try for a choice.
+fn proposals(t: &Terms, sample: &[Row]) -> [i32; 3] {
+    let mut span: Span = ALL;
+    for i in 0..sample.len() {
+        span = constrained(&t, &sample[i], span);
+    }
+    let mid: i32 = half(span.lo +% span.hi);
+    [clamped(mid, -255, 255), clamped(mid +% 1, -255, 255), 0]
+}
+
+/// The best head so far. `found` has no meaning while the loss is the greatest one.
+#[derive(Copy)]
+struct Best {
+    loss: Loss,
+    found: Found,
+}
+
+/// Compare all heads with `size` coefficients with the best one.
+fn approach(sample: &[Row], order: &Order, size: usize, best: Best) -> Best {
+    let mut out: Best = best;
+    let mut choice: Choice = first_choice(size);
+    let mut more: bool = true;
+    let mut tries: u32 = 0;
+    while more && tries < CHOICES
+        decreases CHOICES - tries
+    {
+        let t: Terms = terms(&choice, &order);
+        let biases: [i32; 3] = proposals(&t, &sample);
+        for k in 0..3usize {
+            let one: Loss = loss(&t, biases[k], &sample, out.loss);
+            if less(one, out.loss) {
+                out = Best { loss: one, found: Found { terms: t, bias: biases[k] } };
+            }
+        }
+        more = advance(&mut choice, order.len);
+        tries = tries + 1;
+    }
+    out
+}
+
+/// At most 64 rows at equal distances, from the first on.
+fn sampled(rows: &[Row]) -> Result<Vec<Row>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Row> = vec_new();
+    let mut step: usize = rows.len() / 64;
+    if rows.len() % 64 != 0 {
+        step = step +% 1;
+    }
+    if step == 0 {
+        return Ok(out);
+    }
+    for i in 0..rows.len() {
+        if i % step == 0 {
+            put(&mut out, rows[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The best approximate head. Constant, unary and binary maps compete on maximum byte error then
+/// sum of squared errors, over a bounded, evenly spaced sample. Complete rollouts are always
+/// checked on all inputs.
+fn near(rows: &[Row], order: &Order) -> Result<Found, Failure>
+    uses alloc
+{
+    let sample = sampled(&rows)?;
+    let mut best = Best {
+        loss: Loss { max: 255, squared: 18446744073709551615 },
+        found: Found { terms: NO_TERMS, bias: 0 },
+    };
+    for size in 0..3usize {
+        if size <= order.len {
+            best = approach(&sample, &order, size, best);
+        }
+    }
+    Ok(best.found)
+}
+
+/// Enumerate sparse affine maps by number of nonzero coefficients, with every combination on a
+/// hidden vector and up to three inputs on wider transitions, and settle for the nearest map if
+/// none agrees with all rows.
+fn fitted(rows: &[Row], order: &Order, features: usize) -> Result<Head, Failure>
+    uses alloc
+{
+    match exact(&rows, &order)? {
+        Some(one) => head(&one.terms, features, one.bias),
+        None => {
+            let one = near(&rows, &order)?;
+            head(&one.terms, features, one.bias)
+        }
+    }
+}
+
+pub fn lengths(labels: &[Vec<Vec<u8>>], contexts: &[Context], width: usize) -> Result<
+    Option<Head>,
+    Failure,
+> {
+    let mut rows: Vec<Row> = vec_new();
+    for i in 0..labels.len() {
+        if i < contexts.len() {
+            put(&mut rows, observed(contexts[i], labels[i].len() as% u8))?;
+        }
+    }
+    let order = plain_order(width);
+    match exact(&rows, &order)? {
+        Some(one) => {
+            let out = head(&one.terms, width, one.bias)?;
+            Ok(Some(out))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The observations of the first row, without a target.
+fn openings(labels: &[Vec<Vec<u8>>], contexts: &[Context], channel: usize) -> Result<
+    Vec<Row>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<Row> = vec_new();
+    for i in 0..labels.len() {
+        if i < contexts.len() && labels[i].len() > 0 {
+            put(&mut out, observed(contexts[i], byte(&labels[i][0], channel)))?;
+        }
+    }
+    Ok(out)
+}
+
+fn byte(row: &[u8], channel: usize) -> u8 {
+    if channel < row.len() { row[channel] } else { 0 }
+}
+
+pub fn first_rows(
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+) -> Result<Vec<Head>, Failure> {
+    let order = plain_order(width);
+    let mut out: Vec<Head> = vec_new();
+    for c in 0..channels
+        invariant out.len() == c
+    {
+        let rows = openings(&labels, &contexts, c)?;
+        let one = fitted(&rows, &order, width)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// The inputs for row `i` after `previous`.
+fn following(context: Context, previous: &[u8], width: usize, i: usize) -> Inputs {
+    let start: Row = observed(context, 0);
+    let mut x: Inputs = start.x;
+    for c in 0..previous.len() {
+        let at: usize = width +% c;
+        if at < 13 {
+            x[at] = previous[c];
+        }
+    }
+    let end: usize = width +% previous.len();
+    if end < 13 {
+        x[end] = i as% u8;
+    }
+    x
+}
+
+/// The transitions of one sequence, without a target.
+fn append(out: &mut Vec<Row>, ys: &[Vec<u8>], context: Context, width: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..ys.len() {
+        if i > 0 {
+            put(&mut out, Row { x: following(context, &ys[i - 1], width, i), y: 0 })?;
+        }
+    }
+    Ok(())
+}
+
+/// Set the targets of all transitions to one channel.
+fn aim(rows: &mut [Row], labels: &[Vec<Vec<u8>>], contexts: &[Context], channel: usize) {
+    let mut at: usize = 0;
+    for i in 0..labels.len() {
+        if i < contexts.len() {
+            at = aim_one(&mut rows, &labels[i], at, channel);
+        }
+    }
+}
+
+fn aim_one(rows: &mut [Row], ys: &[Vec<u8>], from: usize, channel: usize) -> usize {
+    let mut at: usize = from;
+    for i in 0..ys.len() {
+        if i > 0 {
+            if at < rows.len() {
+                rows[at].y = byte(&ys[i], channel);
+            }
+            at = at +% 1;
+        }
+    }
+    at
+}
+
+pub fn steps(
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+    recurrent: bool,
+) -> Result<Vec<Head>, Failure> {
+    let mut rows: Vec<Row> = vec_new();
+    for i in 0..labels.len() {
+        if i < contexts.len() {
+            append(&mut rows, &labels[i], contexts[i], width)?;
+        }
+    }
+    let mut out: Vec<Head> = vec_new();
+    for c in 0..channels
+        invariant out.len() == c
+    {
+        aim(&mut rows, &labels, &contexts, c);
+        let order = transition_order(width, channels, c, recurrent);
+        let one = fitted(&rows, &order, width +% channels +% 1)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}

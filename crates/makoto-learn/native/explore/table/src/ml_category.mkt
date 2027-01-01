@@ -1,0 +1,398 @@
+use ml_texts::{append, none, picked, precedes, same, span};
+use ml_vec::{filled, identity, push};
+
+/// Whether every code of a row that is not missing is below `labels`.
+fn in_range(codes: &[u32], valid: &[bool], labels: usize) -> bool
+    requires codes.len() == valid.len()
+    ensures result ==> coded(codes@, valid@, labels as int)
+{
+    for i in 0..codes.len()
+        invariant forall |k in 0..i| named(codes[k], valid[k], labels as int)
+    {
+        if valid[i] && codes[i] as usize >= labels {
+            return false;
+        }
+        proof {
+            named_next(codes@, valid@, labels as int, i as int);
+        }
+    }
+    true
+}
+
+pub fn checked(k: &Category, valid: &[bool]) -> bool {
+    if k.codes.len() != valid.len() || !ml_texts::checked(&k.labels) {
+        return false;
+    }
+    in_range(&k.codes, &valid, k.labels.spans.len())
+}
+
+/// Whether every entry of `v` is below `n`.
+fn bounded(v: &[usize], n: usize) -> bool
+    ensures result ==> within(v@, n as int)
+{
+    for i in 0..v.len()
+        invariant forall |k in 0..i| v[k] < n
+    {
+        if v[i] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge(t: &Texts, a: &[usize], out: &mut [usize], lo: usize, mid: usize, hi: usize)
+    requires lo <= mid && mid <= hi && hi <= a.len() && a.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    let mut i: usize = lo;
+    let mut j: usize = mid;
+    for k in lo..hi
+        invariant lo <= i && i <= mid && mid <= j && j <= hi && k - lo == (i - lo) + (j - mid)
+        invariant out.len() == old(out).len()
+    {
+        if j >= hi || (i < mid && !precedes(&t, a[j], a[i])) {
+            out[k] = a[i];
+            i = i + 1;
+        } else {
+            out[k] = a[j];
+            j = j + 1;
+        }
+    }
+}
+
+fn restore(a: &mut [usize], from: &[usize], lo: usize, hi: usize)
+    requires lo <= hi && hi <= a.len() && a.len() == from.len()
+    ensures a.len() == old(a).len()
+{
+    for i in lo..hi
+        invariant a.len() == old(a).len()
+    {
+        a[i] = from[i];
+    }
+}
+
+/// Merge sort of `a[lo..hi]` by the texts that its entries name.
+fn sort_range(t: &Texts, a: &mut [usize], spare: &mut [usize], lo: usize, hi: usize)
+    requires a.len() == spare.len() && lo <= hi && hi <= a.len()
+    ensures a.len() == old(a).len() && spare.len() == old(spare).len()
+    decreases hi - lo
+{
+    if hi - lo < 2 {
+        return;
+    }
+    let mid: usize = lo + (hi - lo) / 2;
+    sort_range(&t, &mut a, &mut spare, lo, mid);
+    sort_range(&t, &mut a, &mut spare, mid, hi);
+    if !precedes(&t, a[mid], a[mid - 1]) {
+        return;
+    }
+    merge(&t, &a, &mut spare, lo, mid, hi);
+    restore(&mut a, &spare, lo, hi);
+}
+
+pub fn sorted(t: &Texts) -> Result<Vec<usize>, Error> {
+    let n: usize = t.spans.len();
+    let mut order = identity(n)?;
+    let mut spare = filled(n, 0usize)?;
+    arrange(&t, &mut order, &mut spare);
+    kept(order, n)
+}
+
+fn arrange(t: &Texts, a: &mut [usize], spare: &mut [usize])
+    ensures a.len() == old(a).len()
+{
+    if a.len() == spare.len() {
+        let n: usize = a.len();
+        sort_range(&t, &mut a, &mut spare, 0, n);
+    }
+}
+
+/// `order` itself. The test cannot fail, and spares every sort step a proof about the entries.
+fn kept(order: Vec<usize>, n: usize) -> Result<Vec<usize>, Error>
+    ensures match result {
+        Ok(v) => v.len() == order.len() && within(v@, n as int),
+        Err(_) => true,
+    }
+{
+    if bounded(&order, n) { Ok(order) } else { Err(Error::Shape) }
+}
+
+/// A hash of `s`: FNV-1a with its high bits mixed into the low ones.
+fn hash(s: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..s.len() {
+        h = (h ^ (s[i] as u64)) *% 0x100000001b3;
+    }
+    h ^ (h >> 32)
+}
+
+/// A hash table of labels. A slot holds 0 or one more than the number of a label.
+struct Index {
+    slots: Vec<u32>,
+    hashes: Vec<u64>,
+    labels: Texts,
+}
+
+/// The slot where a search ended, what it holds, and the number of slots passed over.
+#[derive(Copy)]
+struct Probe {
+    at: usize,
+    held: u32,
+    steps: usize,
+}
+
+/// Search for text `i` of `t`, whose hash is `h`.
+fn probe(slots: &[u32], hashes: &[u64], labels: &Texts, t: &Texts, i: usize, h: u64) -> Probe
+    requires slots.len() > 0
+    ensures result.at < slots.len()
+{
+    let n: usize = slots.len();
+    let mut at: usize = (h % (n as u64)) as usize;
+    for k in 0..n
+        invariant at < n
+    {
+        let held: u32 = slots[at];
+        if held == 0 {
+            return Probe { at: at, held: 0, steps: k };
+        }
+        let j: usize = (held - 1) as usize;
+        if j < hashes.len() && hashes[j] == h && same(&labels, j, &t, i) {
+            return Probe { at: at, held: held, steps: k };
+        }
+        at = if at + 1 < n { at + 1 } else { 0 };
+    }
+    Probe { at: at, held: 0, steps: n }
+}
+
+/// Put the labels with these hashes into empty slots.
+fn refill(slots: &mut [u32], hashes: &[u64])
+    requires slots.len() > 0
+{
+    let n: usize = slots.len();
+    for j in 0..hashes.len()
+        invariant slots.len() == n
+    {
+        let mut at: usize = (hashes[j] % (n as u64)) as usize;
+        for k in 0..n
+            invariant at < n && slots.len() == n
+        {
+            if slots[at] == 0 {
+                break;
+            }
+            at = if at + 1 < n { at + 1 } else { 0 };
+        }
+        slots[at] = (j as% u32) +% 1;
+    }
+}
+
+/// The codes in the order of first appearance, or `None` when the texts collide too often.
+/// Counting stops when there are more than `limit` labels.
+fn by_hash(t: &Texts, valid: &[bool], limit: usize) -> Result<Option<Category>, Error>
+    uses alloc
+{
+    let n: usize = valid.len();
+    let mut codes = filled(n, 0u32)?;
+    let mut index = Index { slots: filled(64, 0u32)?, hashes: vec_new(), labels: none() };
+    let mut budget: usize = 1024;
+    for i in 0..n {
+        if valid[i] {
+            let code = number(&mut index, &t, i, &mut budget)?;
+            if budget == 0 {
+                return Ok(None);
+            }
+            put(&mut codes, i, code);
+            if index.hashes.len() > limit {
+                break;
+            }
+        }
+    }
+    let labels = mem_replace(&mut index.labels, none());
+    Ok(Some(Category { codes: codes, labels: labels }))
+}
+
+fn put(codes: &mut [u32], i: usize, code: u32) {
+    if i < codes.len() {
+        codes[i] = code;
+    }
+}
+
+/// The number of text `i`, which is a new one when the text is. Every call adds 8 to `budget`
+/// and takes out the slots passed over. At 0 the hash has failed.
+fn number(index: &mut Index, t: &Texts, i: usize, budget: &mut usize) -> Result<u32, Error>
+    uses alloc
+{
+    let at = span(&t, i);
+    let h = hash(&t.bytes[at.start..at.end]);
+    if index.slots.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let found = probe(&index.slots, &index.hashes, &index.labels, &t, i, h);
+    if found.steps >= budget {
+        budget = 0;
+        return Ok(0);
+    }
+    budget = (budget - found.steps) +% 8;
+    if found.held > 0 {
+        return Ok(found.held - 1);
+    }
+    let count: usize = index.hashes.len();
+    if count >= 0xffffffff {
+        return Err(Error::Limit);
+    }
+    push(&mut index.hashes, h)?;
+    append(&mut index.labels, &t.bytes[at.start..at.end])?;
+    if count > index.slots.len() / 2 {
+        let size: usize = index.slots.len();
+        if size > usize::MAX / 4 {
+            return Err(Error::Limit);
+        }
+        index.slots = filled(size * 4, 0u32)?;
+        rebuild(&mut index);
+    } else {
+        occupy(&mut index.slots, found.at, count as% u32);
+    }
+    Ok(count as u32)
+}
+
+fn occupy(slots: &mut [u32], at: usize, code: u32) {
+    if at < slots.len() {
+        slots[at] = code +% 1;
+    }
+}
+
+fn rebuild(index: &mut Index) {
+    if index.slots.len() > 0 {
+        refill(&mut index.slots, &index.hashes);
+    }
+}
+
+/// The codes by sorting all the texts.
+fn by_order(t: &Texts, valid: &[bool], limit: usize) -> Result<Category, Error>
+    uses alloc
+{
+    let order = sorted(&t)?;
+    let mut codes = filled(valid.len(), 0u32)?;
+    let mut labels = none();
+    walk(&t, &valid, &order, limit, &mut codes, &mut labels)?;
+    Ok(Category { codes: codes, labels: labels })
+}
+
+/// Number the different texts along `order`, in which equal ones are neighbours.
+fn walk(
+    t: &Texts,
+    valid: &[bool],
+    order: &[usize],
+    limit: usize,
+    codes: &mut [u32],
+    labels: &mut Texts,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut last: usize = 0;
+    for k in 0..order.len() {
+        let i: usize = order[k];
+        if i < valid.len() && valid[i] {
+            let count: usize = labels.spans.len();
+            if count == 0 || !same(&t, last, &t, i) {
+                if count >= 0xffffffff {
+                    return Err(Error::Limit);
+                }
+                let at = span(&t, i);
+                append(&mut labels, &t.bytes[at.start..at.end])?;
+            }
+            put(&mut codes, i, (labels.spans.len() as% u32) -% 1);
+            last = i;
+            if labels.spans.len() > limit {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `rank[order[k]] = k`.
+fn invert(order: &[usize], rank: &mut [u32]) {
+    for k in 0..order.len() {
+        if order[k] < rank.len() {
+            rank[order[k]] = k as% u32;
+        }
+    }
+}
+
+/// Replace each code by its rank. Rows without a value get 0.
+fn relabel(codes: &mut [u32], valid: &[bool], rank: &[u32])
+    ensures codes.len() == old(codes).len()
+{
+    for i in 0..codes.len()
+        invariant codes.len() == old(codes).len()
+    {
+        let c: usize = codes[i] as usize;
+        codes[i] = if i < valid.len() && valid[i] && c < rank.len() { rank[c] } else { 0 };
+    }
+}
+
+/// `k` with its labels in byte order.
+fn arranged(k: Category, valid: &[bool]) -> Result<Category, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.codes.len() == k.codes.len() && readable(r.labels),
+        Err(_) => true,
+    }
+{
+    let order = sorted(&k.labels)?;
+    let mut rank = filled(order.len(), 0u32)?;
+    invert(&order, &mut rank);
+    let labels = picked(&k.labels, &order)?;
+    let mut codes = ml_vec::copied(&k.codes)?;
+    relabel(&mut codes, &valid, &rank);
+    Ok(Category { codes: codes, labels: labels })
+}
+
+/// The category with its labels in any order. It has more than `limit` labels when the texts do.
+fn numbered(t: &Texts, valid: &[bool], limit: usize) -> Result<Category, Error>
+    uses alloc
+{
+    if t.spans.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    match by_hash(&t, &valid, limit)? {
+        Some(k) => Ok(k),
+        None => by_order(&t, &valid, limit),
+    }
+}
+
+pub fn encode(t: &Texts, valid: &[bool]) -> Result<Category, Error> {
+    let k = arranged(numbered(&t, &valid, usize::MAX)?, &valid)?;
+    tested(k, &valid)
+}
+
+pub fn encode_within(t: &Texts, valid: &[bool], limit: usize) -> Result<Option<Category>, Error> {
+    let first = numbered(&t, &valid, limit)?;
+    if first.labels.spans.len() > limit {
+        return Ok(None);
+    }
+    let k = arranged(first, &valid)?;
+    optional(k, &valid)
+}
+
+fn optional(k: Category, valid: &[bool]) -> Result<Option<Category>, Error>
+    ensures match result {
+        Ok(o) => match o {
+            Some(j) => consistent(j, valid@),
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if checked(&k, &valid) { Ok(Some(k)) } else { Err(Error::Shape) }
+}
+
+/// `k` itself. The test cannot fail, and stands for a proof about every step above.
+fn tested(k: Category, valid: &[bool]) -> Result<Category, Error>
+    ensures match result {
+        Ok(r) => consistent(r, valid@),
+        Err(_) => true,
+    }
+{
+    if checked(&k, &valid) { Ok(k) } else { Err(Error::Shape) }
+}

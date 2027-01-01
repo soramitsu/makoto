@@ -1,6 +1,5 @@
 #!/bin/sh
 # The checked replay owns the input snapshots and publishes one archive.
-# Only the remaining symbolic interpreters are called through Python.
 set -eu
 [ "$#" = 1 ] || { echo 'usage: run.sh JOB' >&2; exit 2; }
 job=$(CDPATH='' cd -- "$1" && pwd -P)
@@ -22,7 +21,6 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # shellcheck source=../release/literal_tools.sh
 . "$native/release/literal_tools.sh"
-py=${PYTHON:-python3}
 image=$job/candidate.dylib
 core=$job/rebuild/library.core.json
 artifact=$job/source/norito.core
@@ -52,8 +50,7 @@ MAKOTO_LENGTH_READ=${MAKOTO_LENGTH_READ:-$(literal_build length_read)}
 MAKOTO_LENGTH_WRITE=${MAKOTO_LENGTH_WRITE:-$(literal_build length_write)}
 MAKOTO_FIELD_TRACE=${MAKOTO_FIELD_TRACE:-$(literal_build release/field_trace)}
 MAKOTO_UNIT_PROOFS=${MAKOTO_UNIT_PROOFS:-$(literal_build unit_proofs)}
-MACHO_IMAGE=$MAKOTO_IMAGE_READER
-export MAKOTO_IMAGE_READER MAKOTO_CHECKED_WORKERS MAKOTO_CORE_TABLES MACHO_IMAGE
+export MAKOTO_IMAGE_READER MAKOTO_CHECKED_WORKERS MAKOTO_CORE_TABLES
 export MAKOTO_CHECKED_CALLS MAKOTO_CHECKED_BUFFERS MAKOTO_TEXT_COPY
 export MAKOTO_LENGTH_READ MAKOTO_LENGTH_WRITE MAKOTO_FIELD_TRACE MAKOTO_UNIT_PROOFS
 ccitt_prepare "$image" "$core"
@@ -72,7 +69,7 @@ flow_pid=$!
 if [ -n "$bench" ]; then
     set --
     if [ -n "$frame" ]; then set -- "$frame"; fi
-    "$py" -IB "$native/prepared_frame.py" --observe-checked "$bench" "$job/prepared-frame" "$work/timed-frame" \
+    sh "$native/encoder_frame.sh" --observe-checked "$bench" "$job/prepared-frame" "$work/timed-frame" \
         "$core" "$job/preflight" "$work/preflight" "$@" >&2 &
     timed_pid=$!
 fi
@@ -82,8 +79,8 @@ set --
 if [ -n "$replay" ]; then set -- --replay "$replay"; fi
 (
     cd "$root"
-    "$py" -IB "$native/core_verify.py" --core "$core" --object "$image" --output "$job/core-proofs" "$@"
-    "$py" -IB "$native/utf8.py" --core "$core" --output "$job/utf8-block"
+    bash "$native/core_verify.sh" --core "$core" --object "$image" --output "$job/core-proofs" "$@"
+    sh "$native/utf8_core.sh" "$core" --output "$job/utf8-block"
     sh "$root/formal/lean/audit/check_norito_crc16.sh" --package "$package"
 ) >"$job/native-checks.log" 2>&1
 cp "$job/core-proofs/core-results.json" "$work/scalar"
@@ -140,7 +137,9 @@ bounded=$(assemble reader)
 if [ "$bounded" = false ]; then frame_entry inspect_header frame-read/inspect_header inspect_header; fi
 frame_entry open_frame frame-read/open_frame open_frame
 assemble closed >"$work/loans"
-"$py" -IB "$native/core_closed.py" --observe-checked "$image" "$core" "$job/closed-core" "$work/loans" "$work/closed-core" >&2
+MAKOTO_CLOSED_FIXTURES=${MAKOTO_CLOSED_FIXTURES:-$(literal_build closed_fixtures)}
+export MAKOTO_CLOSED_FIXTURES
+bash "$native/core_closed.sh" checked "$image" "$core" "$job/closed-core" "$work/loans" "$work/closed-core" >&2
 sh "$native/crc64_contract.sh" --package "$package" >"$work/correspondence"
 if [ -n "$bench" ]; then
     sh "$native/crc64_edges.sh" --image "$bench" --symbol _mk_crc64_update --receipt "$work/timed-crc" --mutations >&2
@@ -158,7 +157,7 @@ for leaf in parse format; do
 done
 sh "$native/literal_io.sh" "$image" "$core" --entry cache --output "$job/literal-cache" >"$work/literal-cache"
 assemble fixtures >"$work/groups"
-"$py" -IB "$native/package_closed.py" --observe-checked "$image" "$core" "$job" "$work/groups" "$work/package-closed" >&2
+bash "$native/core_closed.sh" package "$image" "$core" "$job" "$work/groups" "$work/package-closed" >&2
 linked entry_adapter entry-adapter entry-adapter
 wait "$portable_pid"
 portable_pid=

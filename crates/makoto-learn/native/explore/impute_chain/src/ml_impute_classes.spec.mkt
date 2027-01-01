@@ -1,0 +1,50 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// A multinomial logistic regression whose coefficients are drawn from what the data leave open. With two
+/// classes it is logistic regression.
+///
+/// The probability of class `c` is proportional to `exp(x b_c)`, where `b` is 0 for the most frequent class.
+/// A class that no row has gets the probability 0. The prior of each coefficient but the intercepts is normal
+/// with the mean 0 and the variance `1 / PRIOR`, a standard deviation of 5. In the units of the design
+/// that is weak: it allows a change of the odds by a factor of 150 for one standard deviation of a
+/// predictor. It keeps the coefficients finite where a predictor tells the classes apart without error.
+///
+/// The coefficients are drawn from the normal distribution about the greatest posterior density with the inverse
+/// of its second derivatives as the covariance. That is a limit for many rows. With few rows in a class the true
+/// distribution is skewed.
+
+pub const PRIOR: f64 = 0.04;
+
+pub struct Classes {
+    pub levels: usize,
+    /// The most frequent class, and of several equally frequent ones the first.
+    pub base: usize,
+    /// The other classes that some row has, in increasing order.
+    pub others: Vec<usize>,
+    /// The number of predictors.
+    pub predictors: usize,
+    /// The coefficients of the first of `others`, then of the next.
+    pub estimates: Vec<f64>,
+    /// The lower triangle `L` for which `L L^T` holds the negative second derivatives.
+    pub lower: Matrix,
+    pub iterations: usize,
+}
+
+/// Fit the classes in `codes` with the columns of `x`, whose first column is 1.
+///
+/// Newton's method, with steps halved until the posterior density does not fall. It ends after a step that is
+/// shorter than `2^-26` standard errors, so the error left is about the square of that. `Error::Limit` for more
+/// than 2000 coefficients, and after 100 steps. `Error::Domain` for a code that is no class below `levels` and
+/// without rows. `Error::Shape` when the lengths differ.
+pub fn fit_classes(x: &Matrix, codes: &[f64], levels: usize) -> Result<Classes, Error>
+    uses alloc;
+
+/// Drawn coefficients: `estimates + L^-T z`, where `z` are the first of `normals`, one for each coefficient.
+pub fn draw_classes(c: &Classes, normals: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// The class of a row `x` for a number `chance` from 0 up to but not including 1: the first class whose
+/// cumulative probability is above it.
+pub fn class_of(c: &Classes, coefficients: &[f64], x: &[f64], chance: f64) -> Result<usize, Error>
+    uses alloc;

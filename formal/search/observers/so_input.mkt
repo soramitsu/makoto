@@ -1,0 +1,541 @@
+// Random inputs for calls. A value is one of the interpreter's own, in the
+// heap of the state that will run it, and owned by the caller. The draws and
+// their order are part of the search: a seed always gives the same calls.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::FIELDDEF_TY;
+use core_ids::INTTY_U128;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_types::base;
+use core_types::int_bits;
+use core_types::int_signed;
+use core_types::int_wide;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use int_heap::Heap;
+use int_heap::V;
+use so_random::Random;
+use so_random::below;
+use so_random::chance;
+use so_random::next;
+
+pub const LENGTHS: [usize; 33] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 20, 31, 32, 33, 47, 63, 64, 65, 80, 100, 127, 128, 129, 191, 200, 255, 256, 257, 300, 520];
+
+// Below this many pointers a recursive value ends as soon as its type allows.
+const DEPTH: usize = 5;
+// More nested values and types than any program of the corpus has. A type
+// can contain itself, so each walk over one has a limit.
+pub const FUEL: usize = 65536;
+
+pub struct Input {
+    pub r: Random,
+    // `near` has the slice lengths, `model` the last elements and `window`
+    // the limits that the next index arguments take. Only the low 64 bits of
+    // an element count, because no wide integer takes part.
+    pub near: Vec<u64>,
+    pub size: usize,
+    pub model: Vec<u64>,
+    pub window: Vec<u64>,
+    depth: usize,
+    // The depth that one path of a recursive value goes on to, and whether an
+    // argument of this function was one that can be so deep.
+    pub spine: usize,
+    pub nested: bool,
+}
+
+pub fn input(seed: u64) -> Input uses alloc {
+    Input { r: Random { s: seed }, near: vec_new(), size: 0, model: vec_new(), window: vec_new(), depth: 0, spine: 0, nested: false }
+}
+
+// ---- Draws -------------------------------------------------------------------
+
+pub fn pick(r: &mut Random, from: &[usize]) -> usize {
+    let k = below(&mut r,from.len());
+    from[k]
+}
+
+fn draw(g: &mut Input, n: usize) -> usize { below(&mut g.r,n) }
+
+fn draw_wide(g: &mut Input, n: usize) -> u128 { let k = below(&mut g.r,n); k as u128 }
+
+pub fn clear(v: &mut Vec<u64>) {
+    let mut n = v.len();
+    while n > 0 { n -= 1; let gone = vec_remove(&mut v,n); }
+}
+
+// Append a text to a list.
+pub fn keep(v: &mut Vec<Vec<u8>>, x: &[u8]) uses alloc {
+    let mut own: Vec<u8> = vec_new();
+    core_types::put(&mut own,&x);
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,own);
+}
+
+pub fn push(v: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,x);
+}
+
+// ---- Types -------------------------------------------------------------------
+
+fn fields(p: &Image, id: u64) -> u64 { int_types::struct_fields(&p,id) }
+
+// Whether a value of the type owns storage on the heap.
+pub fn owns(p: &Image, ty: u64, fuel: usize) -> bool
+    decreases fuel
+{
+    if fuel == 0 { return true; }
+    let t = base(&p,ty);
+    let k = tag(&p,t);
+    if k == TY_BOX || k == TY_VEC { return true; }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_OPTION { return owns(&p,ty_child(&p,t),fuel-1); }
+    if k == TY_STRUCT {
+        let list = fields(&p,payload(&p,t));
+        for i in 0usize..len(&p,list) { if owns(&p,get(&p,item(&p,list,i),FIELDDEF_TY),fuel-1) { return true; } }
+    }
+    if k == TY_ENUM {
+        for a in 0usize..int_types::variant_count(&p,payload(&p,t)) {
+            let types = int_types::variant_types(&p,payload(&p,t),a as u64);
+            for i in 0usize..len(&p,types) { if owns(&p,item(&p,types,i),fuel-1) { return true; } }
+        }
+    }
+    false
+}
+
+// Whether a value of the type can be made and printed here: no shared, task
+// or specification type is. A recursive type passes when its other parts do.
+// `seen` has the definitions that this question went through.
+pub fn plain(p: &Image, ty: u64, seen: &mut Vec<u64>, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    let k = tag(&p,ty);
+    if k == TY_UNIT || k == TY_BOOL || k == TY_INT { return true; }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_OPTION || k == TY_BOX || k == TY_VEC { return plain(&p,ty_child(&p,ty),&mut seen,fuel-1); }
+    if k != TY_STRUCT && k != TY_ENUM && k != TY_REFINED { return false; }
+    let id = payload(&p,ty);
+    if cg_unit::has(&seen,id) { return true; }
+    push(&mut seen,id);
+    if k == TY_REFINED { return plain(&p,base(&p,ty),&mut seen,fuel-1); }
+    if k == TY_STRUCT {
+        let list = fields(&p,id);
+        for i in 0usize..len(&p,list) {
+            let good = plain(&p,get(&p,item(&p,list,i),FIELDDEF_TY),&mut seen,fuel-1);
+            if !good { return false; }
+        }
+        return true;
+    }
+    for a in 0usize..int_types::variant_count(&p,id) {
+        let types = int_types::variant_types(&p,id,a as u64);
+        for i in 0usize..len(&p,types) {
+            let good = plain(&p,item(&p,types,i),&mut seen,fuel-1);
+            if !good { return false; }
+        }
+    }
+    true
+}
+
+// How many boxes the smallest value of a type needs, or a large number after
+// `fuel` steps.
+fn height(p: &Image, ty: u64, fuel: usize) -> usize
+    decreases fuel
+{
+    if fuel == 0 { return 1000; }
+    let t = base(&p,ty);
+    let k = tag(&p,t);
+    if k == TY_BOX { return 1+height(&p,ty_child(&p,t),fuel-1); }
+    if k == TY_ARRAY && ty_ordinal(&p,t) > 0 { return height(&p,ty_child(&p,t),fuel-1); }
+    let mut most = 0usize;
+    if k == TY_STRUCT {
+        let list = fields(&p,payload(&p,t));
+        for i in 0usize..len(&p,list) {
+            let one = height(&p,get(&p,item(&p,list,i),FIELDDEF_TY),fuel-1);
+            if one > most { most = one; }
+        }
+    }
+    if k == TY_ENUM {
+        for a in 0usize..int_types::variant_count(&p,payload(&p,t)) {
+            let types = int_types::variant_types(&p,payload(&p,t),a as u64);
+            let mut one = 0usize;
+            for i in 0usize..len(&p,types) {
+                let part = height(&p,item(&p,types,i),fuel-1);
+                if part > one { one = part; }
+            }
+            if a == 0 || one < most { most = one; }
+        }
+    }
+    most
+}
+
+// The first of the variants that need the fewest boxes.
+fn smallest(p: &Image, id: u64) -> usize {
+    let mut found = 0usize;
+    let mut least = 0usize;
+    for a in 0usize..int_types::variant_count(&p,id) {
+        let types = int_types::variant_types(&p,id,a as u64);
+        let mut one = 0usize;
+        for i in 0usize..len(&p,types) {
+            let part = height(&p,item(&p,types,i),20);
+            if part > one { one = part; }
+        }
+        if a == 0 || one < least { found = a; least = one; }
+    }
+    found
+}
+
+// An optional box is one pointer.
+pub fn is_pointer(p: &Image, ty: u64) -> bool { tag(&p,base(&p,ty)) == TY_BOX }
+
+// ---- Integers ----------------------------------------------------------------
+
+fn mask(ty: u64) -> u128 {
+    let width = int_bits(ty);
+    if width == 128 { return 340282366920938463463374607431768211455; }
+    (1u128 << width)-1
+}
+
+// The integer of a type with these low bits.
+pub fn from_bits(h: &mut Heap, ty: u64, bits: u128) -> V uses alloc {
+    let m = bits & mask(ty);
+    if int_signed(ty) && (m >> (int_bits(ty)-1)) == 1 {
+        return int_heap::from_magnitude(&mut h,ty,true,(0u128 -% m) & mask(ty));
+    }
+    int_heap::from_magnitude(&mut h,ty,false,m)
+}
+
+fn largest(ty: u64) -> u128 { if int_signed(ty) { mask(ty) >> 1 } else { mask(ty) } }
+
+fn least(ty: u64) -> u128 { if int_signed(ty) { 1u128 << (int_bits(ty)-1) } else { 0u128 } }
+
+fn integer_u128(g: &mut Input) -> u128 {
+    let how = draw(&mut g,5);
+    if how == 0 { return draw_wide(&mut g,20); }
+    if how == 1 { let k = draw_wide(&mut g,3); return 340282366920938463463374607431768211455-k; }
+    if how == 2 { let k = draw(&mut g,128); return 1u128 << (k as u32); }
+    let high = next(&mut g.r);
+    let low = next(&mut g.r);
+    ((high as u128) << 64) | (low as u128)
+}
+
+// Steps from a slice length, as numbers modulo 2^128.
+fn step(k: usize) -> u128 {
+    if k == 3 { return 1; }
+    if k == 4 { return 0u128 -% 1; }
+    if k == 5 { return 2; }
+    if k == 6 { return 0u128 -% 2; }
+    if k == 7 { return 8; }
+    if k == 8 { return 0u128 -% 8; }
+    0
+}
+
+fn integer_bits(g: &mut Input, ty: u64) -> u128 {
+    if ty == INTTY_U128 { return integer_u128(&mut g); }
+    let width = int_bits(ty);
+    if width == 64 && !int_signed(ty) && g.window.len() > 0 { let w = vec_remove(&mut g.window,0); return w as u128; }
+    // A searched value is one that a slice has.
+    let known = g.model.len();
+    if width < 64 && known > 0 && chance(&mut g.r,40) {
+        let k = draw(&mut g,known);
+        return g.model[k] as u128;
+    }
+    let high = next(&mut g.r);
+    let low = next(&mut g.r);
+    let how = draw(&mut g,12);
+    let lengths = g.near.len();
+    if how <= 3 && lengths > 0 {
+        let k = draw(&mut g,lengths);
+        let turn = draw(&mut g,9);
+        return (g.near[k] as u128) +% step(turn);
+    }
+    if how <= 1 { return draw_wide(&mut g,18); }
+    if how == 2 { let k = draw_wide(&mut g,3); return largest(ty)-k; }
+    if how == 3 { let k = draw_wide(&mut g,3); return least(ty)+k; }
+    if how == 4 {
+        let k = draw(&mut g,(width as usize)-1);
+        let back = draw_wide(&mut g,3);
+        return ((1u128 << (k as u32)) +% 1) -% back;
+    }
+    if how == 5 || how == 6 { return draw_wide(&mut g,12); }
+    if how == 7 { let back = draw_wide(&mut g,5); return 0u128 -% back; }
+    if how == 8 { return draw_wide(&mut g,300); }
+    ((high as u128) << 64) | (low as u128)
+}
+
+fn integer(g: &mut Input, h: &mut Heap, ty: u64) -> V uses alloc {
+    let bits = integer_bits(&mut g,ty);
+    from_bits(&mut h,ty,bits)
+}
+
+// ---- Elements ----------------------------------------------------------------
+
+// The UTF-8 form of one of the characters that text elements are made of:
+// ordinary ones, those that JSON escapes, and the first and the last ones of
+// each length.
+fn character(k: usize, out: &mut [u8]) -> usize {
+    let points = [97u32, 32, 48, 34, 92, 10, 0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff];
+    let c = points[k];
+    if c < 128 { out[0] = c as u8; return 1; }
+    if c < 2048 { out[0] = (192+c/64) as u8; out[1] = (128+c%64) as u8; return 2; }
+    if c < 65536 {
+        out[0] = (224+c/4096) as u8;
+        out[1] = (128+c/64%64) as u8;
+        out[2] = (128+c%64) as u8;
+        return 3;
+    }
+    out[0] = (240+c/262144) as u8;
+    out[1] = (128+c/4096%64) as u8;
+    out[2] = (128+c/64%64) as u8;
+    out[3] = (128+c%64) as u8;
+    4
+}
+
+fn characters(g: &mut Input, n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut form = [0u8;4];
+    while out.len() < n {
+        let k = draw(&mut g,16);
+        let size = character(k,&mut form);
+        if out.len()+size > n { push(&mut out,122); continue; }
+        for i in 0usize..size { push(&mut out,form[i] as u64); }
+    }
+    if n > 0 && chance(&mut g.r,40) {
+        let k = draw(&mut g,n);
+        let x = next(&mut g.r);
+        out[k] = x & 255;
+    }
+    out
+}
+
+fn filled(g: &mut Input, n: usize) -> Vec<u64> uses alloc {
+    let common = [0usize, 1, 32, 48, 65, 97, 127, 128, 255];
+    let rare = [0usize, 1, 9, 10, 34, 92, 47, 128, 200, 255];
+    let c = pick(&mut g.r,&common);
+    let d = pick(&mut g.r,&rare);
+    let mut out: Vec<u64> = vec_new();
+    let mut left = n;
+    while left > 0 { push(&mut out,c as u64); left -= 1; }
+    let mut turns = draw(&mut g,3);
+    while turns > 0 {
+        turns -= 1;
+        if n > 0 { let k = draw(&mut g,n); out[k] = d as u64; }
+    }
+    out
+}
+
+fn modeled(g: &mut Input, n: usize) -> Vec<u64> uses alloc {
+    let size = g.model.len();
+    let k = draw(&mut g,size);
+    let from = if g.r.s % 2 == 0 { 0usize } else { k };
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut out,g.model[(from+i)%size]); }
+    if n > 0 && chance(&mut g.r,60) {
+        let k = draw(&mut g,n);
+        let bit = draw(&mut g,8);
+        out[k] = out[k] ^ (1u64 << (bit as u32));
+    }
+    out
+}
+
+fn numbers(g: &mut Input, n: usize) -> Vec<u64> uses alloc {
+    let mut style = 7usize;
+    if g.model.len() == 0 || !chance(&mut g.r,30) { style = draw(&mut g,9); }
+    if style == 1 || style == 2 { return filled(&mut g,n); }
+    if style == 4 { return characters(&mut g,n); }
+    if style == 7 && g.model.len() > 0 { return modeled(&mut g,n); }
+    let mut out: Vec<u64> = vec_new();
+    let mut c = 0u64;
+    if style == 0 && !chance(&mut g.r,50) { c = next(&mut g.r); }
+    for i in 0usize..n {
+        if style == 0 { push(&mut out,c); }
+        else if style == 3 { let k = draw(&mut g,95); push(&mut out,32+(k as u64)); }
+        else if style == 5 { let k = draw(&mut g,4); push(&mut out,k as u64); }
+        else if style == 6 { push(&mut out,i as u64); }
+        else { let x = next(&mut g.r); push(&mut out,x); }
+    }
+    out
+}
+
+// A block of `n` elements of an array, a slice or a vector.
+fn elements(g: &mut Input, h: &mut Heap, p: &Image, ty: u64, n: usize, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let t = base(&p,ty);
+    let mut out: Vec<u64> = vec_new();
+    if tag(&p,t) != TY_INT || int_wide(payload(&p,t)) {
+        for i in 0usize..n {
+            let mut v = int_heap::plain(int_heap::UNIT);
+            if tag(&p,t) == TY_INT { v = integer(&mut g,&mut h,payload(&p,t)); } else { v = value(&mut g,&mut h,&p,ty,fuel-1); }
+            push(&mut out,v.t);
+            push(&mut out,v.d);
+        }
+        return row(&mut h,&out);
+    }
+    let kind = payload(&p,t);
+    let drawn = numbers(&mut g,n);
+    clear(&mut g.model);
+    for i in 0usize..n {
+        let v = from_bits(&mut h,kind,drawn[i] as u128);
+        push(&mut out,v.t);
+        push(&mut out,v.d);
+        push(&mut g.model,v.d);
+    }
+    row(&mut h,&out)
+}
+
+// A block with these elements, which gives up no reference.
+fn row(h: &mut Heap, cells: &[u64]) -> u64 uses alloc {
+    let n = cells.len()/2;
+    if n == 0 { return 0; }
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: cells[2*i], d: cells[2*i+1] }); }
+    d
+}
+
+// ---- Values ------------------------------------------------------------------
+
+fn vector(g: &mut Input, h: &mut Heap, p: &Image, ty: u64, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let one = ty_child(&p,ty);
+    let mut n = 0usize;
+    if g.depth >= DEPTH {}
+    else if g.depth > 0 || owns(&p,one,FUEL) { n = draw(&mut g,4); }
+    else if chance(&mut g.r,50) { n = draw(&mut g,5); }
+    else if chance(&mut g.r,50) { n = if g.size < 520 { g.size } else { 520 }; }
+    else { n = pick(&mut g.r,&LENGTHS); }
+    if g.depth == 0 { push(&mut g.near,n as u64); }
+    g.depth += 1;
+    let mut d = elements(&mut g,&mut h,&p,one,n,fuel-1);
+    g.depth -= 1;
+    let spare = [0usize, 0, 1, 3, n];
+    let more = pick(&mut g.r,&spare);
+    let room = n+more;
+    // The capacity is part of the value.
+    if d == 0 && room != 0 { d = int_heap::block(&mut h,0,0); }
+    if d != 0 { h.cells[(d as usize)+int_heap::EXTRA] = room as u64; }
+    V { t: int_heap::VECTOR, d: d }
+}
+
+fn record(g: &mut Input, h: &mut Heap, p: &Image, id: u64, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    // The limits are for arguments. An index inside a record is often zero.
+    let mut window: Vec<u64> = vec_new();
+    for i in 0usize..g.window.len() { push(&mut window,g.window[i]); }
+    clear(&mut g.window);
+    let zero = window.len() > 0 && chance(&mut g.r,50);
+    let list = fields(&p,id);
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,list) {
+        let ty = get(&p,item(&p,list,i),FIELDDEF_TY);
+        let mut v = int_heap::plain(int_heap::UNIT);
+        if zero && tag(&p,ty) == TY_INT { v = int_heap::number(payload(&p,ty),0); }
+        else { v = value(&mut g,&mut h,&p,ty,fuel-1); }
+        push(&mut out,v.t);
+        push(&mut out,v.d);
+    }
+    clear(&mut g.window);
+    for i in 0usize..window.len() { push(&mut g.window,window[i]); }
+    let d = row(&mut h,&out);
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}
+
+fn choice(g: &mut Input, h: &mut Heap, p: &Image, id: u64, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut k = 0usize;
+    if g.depth < DEPTH { k = draw(&mut g,int_types::variant_count(&p,id)); } else { k = smallest(&p,id); }
+    let types = int_types::variant_types(&p,id,k as u64);
+    // The interpreter has another form for a variant without a payload.
+    if len(&p,types) == 0 { return V { t: int_heap::ENUM | (id << 32), d: k as u64 }; }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,types) {
+        let v = value(&mut g,&mut h,&p,item(&p,types,i),fuel-1);
+        push(&mut out,v.t);
+        push(&mut out,v.d);
+    }
+    let d = row(&mut h,&out);
+    h.cells[(d as usize)+int_heap::EXTRA] = k as u64;
+    V { t: int_heap::VARIANT | (id << 32), d: d }
+}
+
+fn optional(g: &mut Input, h: &mut Heap, p: &Image, one: u64, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    // The first path takes the whole depth. The others end early.
+    if g.depth < g.spine && is_pointer(&p,one) {
+        let deeper = chance(&mut g.r,98);
+        if !deeper { return int_heap::plain(int_heap::NONE); }
+        let x = value(&mut g,&mut h,&p,one,fuel-1);
+        g.spine = 0;
+        return int_heap::wrap_one(&mut h,int_heap::SOME,x);
+    }
+    if g.depth >= DEPTH {
+        if is_pointer(&p,one) { g.nested = true; }
+        return int_heap::plain(int_heap::NONE);
+    }
+    let on = chance(&mut g.r,65);
+    if !on { return int_heap::plain(int_heap::NONE); }
+    let x = value(&mut g,&mut h,&p,one,fuel-1);
+    int_heap::wrap_one(&mut h,int_heap::SOME,x)
+}
+
+pub fn value(g: &mut Input, h: &mut Heap, p: &Image, ty: u64, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let t = base(&p,ty);
+    let k = tag(&p,t);
+    if k == TY_UNIT { return int_heap::plain(int_heap::UNIT); }
+    if k == TY_BOOL { let b = chance(&mut g.r,50); return int_heap::boolean(b); }
+    if k == TY_INT { return integer(&mut g,&mut h,payload(&p,t)); }
+    if k == TY_ARRAY {
+        let d = elements(&mut g,&mut h,&p,ty_child(&p,t),ty_ordinal(&p,t) as usize,fuel-1);
+        return V { t: int_heap::ARRAY, d: d };
+    }
+    if k == TY_SLICE {
+        let one = ty_child(&p,t);
+        if !chance(&mut g.r,60) {
+            // The largest one makes the bulk maps use several threads.
+            if chance(&mut g.r,2) { g.size = 4500; } else { g.size = pick(&mut g.r,&LENGTHS); }
+        }
+        let mut n = g.size;
+        if owns(&p,one,FUEL) { n = draw(&mut g,5); }
+        push(&mut g.near,n as u64);
+        let d = elements(&mut g,&mut h,&p,one,n,fuel-1);
+        return V { t: int_heap::ARRAY, d: d };
+    }
+    if k == TY_OPTION { return optional(&mut g,&mut h,&p,ty_child(&p,t),fuel-1); }
+    if k == TY_BOX {
+        g.depth += 1;
+        let x = value(&mut g,&mut h,&p,ty_child(&p,t),fuel-1);
+        g.depth -= 1;
+        return int_heap::wrap_one(&mut h,int_heap::BOXED,x);
+    }
+    if k == TY_VEC { return vector(&mut g,&mut h,&p,t,fuel-1); }
+    if k == TY_STRUCT { return record(&mut g,&mut h,&p,payload(&p,t),fuel-1); }
+    // The caller lets no other type through.
+    assert k == TY_ENUM;
+    choice(&mut g,&mut h,&p,payload(&p,t),fuel-1)
+}

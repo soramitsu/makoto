@@ -1,0 +1,277 @@
+// How the commands describe the outcome of runs, tests and examples.
+use image::Image;
+use image::get;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::QNAME_NAME;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_NAME;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::SOURCEORIGIN_NAME;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::FUNC_LOCALS;
+use core_types::put;
+use core_types::put_text;
+use core_types::put_name;
+use core_types::put_word;
+use core_types::type_def;
+use core_types::type_name;
+use core_types::def_name;
+use int_heap::V;
+use int_report::Sources;
+use int_report::Notes;
+use int_report::Report;
+use int_run::Example;
+use int_state::Exec;
+
+pub const CONTRACT_VIOLATION: [u8; 5] = b"K0502";
+pub const FAULT: [u8; 5] = b"K0501";
+pub const TEST_FAILED: [u8; 5] = b"K0503";
+pub const EXAMPLE_FAILED: [u8; 5] = b"K0504";
+pub const INTERPRETER: [u8; 5] = b"K0507";
+
+fn reason(x: &Exec, d: u64, out: &mut Vec<u8>) uses alloc { int_heap::put_text(&x.h,d,&mut out); }
+
+fn item_reason(x: &Exec, p: &Image, before: &[u8], row: &[u64], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&before);
+    put_name(&p,row[int_state::R_ITEM],&mut out);
+    put(&mut out,b"`: ");
+    reason(&x,row[int_state::R_REASON],&mut out);
+}
+
+fn failed_check(p: &Image, row: &[u64], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"contract check `");
+    int_run::put_check(&p,&row,&mut out);
+    put(&mut out,b"` failed");
+}
+
+// One error for each failed check of a run.
+pub fn violations(r: &mut Report, x: &Exec, p: &Image, s: &Sources) uses alloc {
+    let none = int_report::notes();
+    let mut k = 0usize;
+    while k < x.violations.len() {
+        let mut text: Vec<u8> = vec_new();
+        failed_check(&p,&x.violations[k..k+int_state::RECORD],&mut text);
+        int_report::diagnostic(&mut r,&p,&s,&CONTRACT_VIOLATION,x.violations[k+int_state::R_SPAN],&text,&none);
+        k += int_state::RECORD;
+    }
+    k = 0;
+    while k < x.domain.len() {
+        let mut text: Vec<u8> = vec_new();
+        item_reason(&x,&p,b"specification evaluated outside its domain in `",&x.domain[k..k+int_state::RECORD],&mut text);
+        int_report::diagnostic(&mut r,&p,&s,&CONTRACT_VIOLATION,x.domain[k+int_state::R_SPAN],&text,&none);
+        k += int_state::RECORD;
+    }
+    k = 0;
+    while k < x.conformance.len() {
+        let mut text: Vec<u8> = vec_new();
+        item_reason(&x,&p,b"Core conformance failure in `",&x.conformance[k..k+int_state::RECORD],&mut text);
+        int_report::diagnostic(&mut r,&p,&s,&INTERPRETER,x.conformance[k+int_state::R_SPAN],&text,&none);
+        k += int_state::RECORD;
+    }
+}
+
+pub fn put_internal(x: &Exec, out: &mut Vec<u8>) uses alloc {
+    if x.stop == int_state::IO { put(&mut out,b"console I/O: "); } else { put(&mut out,b"internal interpreter error: "); }
+    put(&mut out,&x.stop_text);
+}
+
+// Whether the run ended with an error of the interpreter and has no outcome.
+pub fn is_broken(x: &Exec) -> bool { x.stop == int_state::INTERNAL || x.stop == int_state::IO }
+
+pub fn is_inconclusive(x: &Exec) -> bool { x.stop == int_state::INCONCLUSIVE || x.conformance.len() != 0 }
+
+// Why a run did not return, and the first five records of each kind.
+pub fn annotate(x: &Exec, p: &Image, n: &mut Notes) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    if x.stop == int_state::FAULTED {
+        put(&mut text,b"faulted: `");
+        int_run::put_fault(&x,&p,&mut text);
+        put(&mut text,b"`");
+    }
+    else if x.stop == int_state::INCONCLUSIVE { put(&mut text,b"inconclusive: "); put(&mut text,&x.stop_text); }
+    else if x.stop != int_state::RUNNING { int_run::put_limit(&x,&mut text); }
+    if text.len() > 0 { int_report::add_note(&mut n,&text); }
+    let five = 5*int_state::RECORD;
+    let mut k = 0usize;
+    while k < x.conformance.len() && k < five {
+        let mut line: Vec<u8> = vec_new();
+        item_reason(&x,&p,b"Core conformance failure in `",&x.conformance[k..k+int_state::RECORD],&mut line);
+        int_report::add_note(&mut n,&line);
+        k += int_state::RECORD;
+    }
+    k = 0;
+    while k < x.violations.len() && k < five {
+        let mut line: Vec<u8> = vec_new();
+        failed_check(&p,&x.violations[k..k+int_state::RECORD],&mut line);
+        int_report::add_note(&mut n,&line);
+        k += int_state::RECORD;
+    }
+    k = 0;
+    while k < x.domain.len() && k < five {
+        let mut line: Vec<u8> = vec_new();
+        item_reason(&x,&p,b"ill-defined specification in `",&x.domain[k..k+int_state::RECORD],&mut line);
+        int_report::add_note(&mut n,&line);
+        k += int_state::RECORD;
+    }
+}
+
+// Text between quotes with escapes.
+fn put_byte(out: &mut Vec<u8>, c: u8) uses alloc {
+    let one = [c];
+    put(&mut out,&one);
+}
+
+fn quote(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c == 34 || c == 92 { put(&mut out,b"\\"); put_byte(&mut out,c); }
+        else if c == 10 { put(&mut out,b"\\n"); }
+        else if c == 13 { put(&mut out,b"\\r"); }
+        else if c == 9 { put(&mut out,b"\\t"); }
+        else if c == 0 { put(&mut out,b"\\0"); }
+        else { put_byte(&mut out,c); }
+    }
+    put(&mut out,b"\"");
+}
+
+// A note for each obligation of an example that does not hold.
+pub fn example_notes(p: &Image, name: u64, e: &Example, n: &mut Notes) uses alloc {
+    let mut at = 0usize;
+    let mut k = 0usize;
+    while k < e.checks.len() {
+        let end = e.checks[k+2] as usize;
+        let verdict = e.checks[k+1];
+        if verdict != int_state::HOLDS {
+            let mut line: Vec<u8> = vec_new();
+            put_name(&p,name,&mut line);
+            put(&mut line,b"#d.example.");
+            int_heap::put_word(&mut line,(k/3+1) as u64);
+            put(&mut line,b": ");
+            if verdict == int_state::FAILS { put(&mut line,b"Fails"); }
+            else {
+                if verdict == int_state::UNDECIDED { put(&mut line,b"Unknown("); } else { put(&mut line,b"IllDefined("); }
+                quote(&mut line,&e.text[at..end]);
+                put(&mut line,b")");
+            }
+            int_report::add_note(&mut n,&line);
+        }
+        at = end;
+        k += 3;
+    }
+}
+
+// ---- Differences of examples ------------------------------------------------------------------
+
+fn is_sequence(k: u64) -> bool { k == int_heap::ARRAY || k == int_heap::VECTOR }
+
+// A short description of a value. Large values are named by their size.
+fn put_value(x: &mut Exec, p: &Image, value: V, out: &mut Vec<u8>) uses alloc {
+    let mut v = int_heap::inside(&x.h,value);
+    let mut depth = 0usize;
+    while v.t & 31 == int_heap::SOME {
+        put(&mut out,b"Some(");
+        depth += 1;
+        let one = int_heap::at(&x.h,v.d,0);
+        v = int_heap::inside(&x.h,one);
+    }
+    let k = v.t & 31;
+    if k == int_heap::UNIT { put(&mut out,b"()"); }
+    else if k == int_heap::BOOL { if v.d == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); } }
+    else if int_heap::is_int(v) { int_heap::put_int(&mut x.h,v,&mut out); }
+    else if k == int_heap::NONE { put(&mut out,b"None"); }
+    else if k == int_heap::ENUM || k == int_heap::VARIANT {
+        let def = type_def(&p,v.t >> 32);
+        put_text(&p,get(&p,def_name(&p,def),QNAME_NAME),&mut out);
+        put(&mut out,b"::");
+        put_text(&p,item(&p,get(&p,payload(&p,def),ENUMDEF_VARIANTS),int_eval::tag_of(&x.h,v) as usize),&mut out);
+    }
+    else if k == int_heap::STRUCT { put_name(&p,type_name(&p,v.t >> 32),&mut out); }
+    else if k == int_heap::MUTEX || k == int_heap::ATOMIC || k == int_heap::TASK {
+        put_word(b"Mutex Atomic Task",k-int_heap::MUTEX,&mut out);
+        put(&mut out,b"(");
+        int_heap::put_word(&mut out,v.d);
+        put(&mut out,b")");
+    }
+    else {
+        let n = int_heap::len(&x.h,v.d);
+        if k == int_heap::MAP { put(&mut out,b"map of size "); int_heap::put_word(&mut out,(n/2) as u64); }
+        else {
+            if k == int_heap::SET { put(&mut out,b"set of size "); } else { put(&mut out,b"sequence of length "); }
+            int_heap::put_word(&mut out,n as u64);
+        }
+    }
+    for i in 0usize..depth { put(&mut out,b")"); }
+}
+
+pub struct Difference { pub path: Vec<u8>, pub stated: Vec<u8>, pub observed: Vec<u8> }
+
+// The innermost component in which the stated outcome of an example and the
+// observed one differ.
+pub fn difference(x: &mut Exec, p: &Image, func: u64, e: &Example) -> Difference uses alloc {
+    let mut r = Difference { path: vec_new(), stated: vec_new(), observed: vec_new() };
+    if e.differs == 1 { put(&mut r.path,b"result"); }
+    else {
+        let i = e.differs-2;
+        put(&mut r.path,b"final ");
+        let origin = get(&p,item(&p,get(&p,func,FUNC_LOCALS),i as usize),LOCALDECL_ORIGIN);
+        if tag(&p,origin) == LOCALORIGIN_SOURCE { put_text(&p,get(&p,payload(&p,origin),SOURCEORIGIN_NAME),&mut r.path); }
+        else { put(&mut r.path,b"argument "); int_heap::put_word(&mut r.path,i+1); }
+    }
+    if e.observed.t == 0 {
+        put_value(&mut x,&p,e.stated,&mut r.stated);
+        put(&mut r.observed,b"missing referent");
+        return r;
+    }
+    let mut a = int_heap::inside(&x.h,e.stated);
+    let mut b = int_heap::inside(&x.h,e.observed);
+    while true {
+        let k = a.t & 31;
+        let l = b.t & 31;
+        if k == int_heap::SOME && l == int_heap::SOME {
+            let c = int_heap::inside(&x.h,int_heap::at(&x.h,a.d,0));
+            let d = int_heap::inside(&x.h,int_heap::at(&x.h,b.d,0));
+            let m = c.t & 31;
+            if !is_sequence(m) && m != int_heap::STRUCT && m != int_heap::VARIANT && m != int_heap::SOME && m != int_heap::NONE { break; }
+            put(&mut r.path,b".Some");
+            a = c;
+            b = d;
+            continue;
+        }
+        let sequences = is_sequence(k) && is_sequence(l);
+        let variants = k == int_heap::VARIANT && l == int_heap::VARIANT && int_eval::tag_of(&x.h,a) == int_eval::tag_of(&x.h,b);
+        if !sequences && !variants && !(k == int_heap::STRUCT && l == int_heap::STRUCT) { break; }
+        let n = int_heap::len(&x.h,a.d);
+        let m = int_heap::len(&x.h,b.d);
+        if sequences && n != m {
+            put(&mut r.path,b".len()");
+            int_heap::put_word(&mut r.stated,n as u64);
+            int_heap::put_word(&mut r.observed,m as u64);
+            return r;
+        }
+        let mut i = 0usize;
+        let mut found = false;
+        while i < n && i < m && !found {
+            let c = int_heap::at(&x.h,a.d,i);
+            let d = int_heap::at(&x.h,b.d,i);
+            if int_heap::same(&mut x.h,c,d) { i += 1; } else { found = true; }
+        }
+        if !found { break; }
+        if k == int_heap::STRUCT {
+            let fields = int_types::struct_fields(&p,a.t >> 32);
+            put(&mut r.path,b".");
+            put_text(&p,get(&p,item(&p,fields,i),FIELDDEF_NAME),&mut r.path);
+        } else {
+            put(&mut r.path,b"[");
+            int_heap::put_word(&mut r.path,i as u64);
+            put(&mut r.path,b"]");
+        }
+        a = int_heap::inside(&x.h,int_heap::at(&x.h,a.d,i));
+        b = int_heap::inside(&x.h,int_heap::at(&x.h,b.d,i));
+    }
+    put_value(&mut x,&p,a,&mut r.stated);
+    put_value(&mut x,&p,b,&mut r.observed);
+    r
+}

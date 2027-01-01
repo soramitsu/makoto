@@ -1,0 +1,203 @@
+// Share fit calibration, replay, timed inference and reports across the
+// full-position and generalization studies. Keep the expected outputs
+// and held-out formulas outside both the learner and the timed regions.
+fn train(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+         lengths: &[usize], limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    if kind == workloads::GRAPH {
+        return function::fit_graph(&inputs,&labels,&lengths,1,0,1,1,1,&limits);
+    }
+    if kind == workloads::TREE {
+        return function::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits);
+    }
+    if kind == holdouts::GRAPH {
+        return function::fit_graph_generalizing(&inputs,&labels,&lengths,1,0,1,1,1,&limits);
+    }
+    if kind == holdouts::TREE {
+        return function::fit_tree_generalizing(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits);
+    }
+    let mut guard: Vec<u64> = vec_new();
+    let symbolic = kind == holdouts::PERIOD || kind == holdouts::AFFINE;
+    let width = if symbolic { 1usize } else { 0usize };
+    let accepted = rules::fit(&inputs,width,1,symbolic,&mut guard)?;
+    if !accepted { return None; }
+    Some(guard)
+}
+
+fn elapsed(start: i64) -> u64 uses time {
+    let end = os_steady_ns();
+    assert start >= 0 && end >= start;
+    (end-start) as u64
+}
+
+fn fit_batch(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+             lengths: &[usize], limits: &[usize], n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let model = train(kind,&inputs,&roots,&labels,&lengths,&limits)?;
+        if model.len() == 0 { return None; }
+    }
+    Some(elapsed(start))
+}
+
+fn same(a: &[u8], b: &[u8]) {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { assert a[i] == b[i]; }
+}
+
+fn verify(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+          lengths: &[usize], limits: &[usize], model: &[u64]) -> Option<()> uses alloc {
+    if kind == workloads::GRAPH {
+        assert model[0] == sequence::GRAPH as u64;
+        let mut at = 0usize;
+        let mut pos = 0usize;
+        for i in 0usize..lengths.len() {
+            let end = at+data::length(&inputs,at);
+            let out = function::predict(&inputs[at..end],&model,Some(limits[i]),true,0)?;
+            same(&out,&labels[pos..pos+lengths[i]]);
+            pos += lengths[i];
+            at = end;
+        }
+        assert pos == labels.len() && at == inputs.len();
+    } else if kind == workloads::TREE {
+        assert model[0] == sequence::TREE as u64;
+        let mut offsets = [0usize;11];
+        let out = function::predict_forest(&inputs,&roots,&model,&limits,&mut offsets)?;
+        same(&out,&labels);
+        assert offsets[0] == 0;
+        for i in 0usize..lengths.len() {
+            assert offsets[i+1] == offsets[i]+2*lengths[i];
+        }
+    } else {
+        // Only parity should need the table representation. Replay each
+        // position, including all eight repetitions of its low byte.
+        assert (model[0] == 10) == (kind == workloads::PARITY);
+        let row = [0u8;1];
+        assert inputs.len() == 4*2048;
+        for i in 0usize..2048 {
+            assert inputs[4*i] == i as u64;
+            let expected = inputs[4*i+3] != 0;
+            assert program::evaluate(&model,&row,&row[0..0],i) == Some(expected);
+        }
+    }
+    Some(())
+}
+
+fn fit_case(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize],
+            limits: &[usize], json: bool) -> Option<Vec<u64>> uses alloc, time, io {
+    let model = train(kind,&inputs,&roots,&labels,&lengths,&limits)?;
+    assert model.len() > 0;
+    let mut n = 1usize;
+    while n < 32768 {
+        let ns = fit_batch(kind,&inputs,&roots,&labels,&lengths,&limits,n)?;
+        if ns >= 1000000 { break; }
+        n *= 2;
+    }
+    let mut times = [0u64;16];
+    for i in 0usize..16 {
+        times[i] = fit_batch(kind,&inputs,&roots,&labels,&lengths,&limits,n)?;
+    }
+    let again = train(kind,&inputs,&roots,&labels,&lengths,&limits)?;
+    assert again.len() == model.len();
+    for i in 0usize..model.len() { assert again[i] == model[i]; }
+    if kind >= holdouts::GRAPH { holdouts::verify(kind,&model)?; }
+    else { verify(kind,&inputs,&roots,&labels,&lengths,&limits,&model)?; }
+    report::training(kind,n,&times,json);
+    Some(model)
+}
+
+pub fn learn(kind: usize, json: bool) -> Option<Vec<u64>> uses alloc, time, io {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;16];
+    let mut lengths = [0usize;16];
+    let mut limits = [0usize;16];
+    let mut n = 0usize;
+    if kind == workloads::GRAPH || kind == workloads::TREE {
+        n = workloads::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+    } else if kind == holdouts::GRAPH || kind == holdouts::TREE {
+        n = holdouts::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+    } else if kind >= holdouts::GRAPH {
+        holdouts::examples(kind,&mut inputs);
+    } else {
+        workloads::examples(kind,&mut inputs);
+    }
+    let capped = if kind == workloads::TREE { 0usize } else { n };
+    fit_case(kind,&inputs,&roots[0..n],&labels,&lengths[0..n],&limits[0..capped],json)
+}
+
+fn zero_cap(input: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let table = function::predict_rows(&input,&model,Some(0usize))?;
+    Some(table.len())
+}
+
+fn check(input: &[u64], model: &[u64], limit: Option<usize>,
+         expected: &[u8], channels: usize) -> Option<()> uses alloc {
+    let individual = function::predict(&input,&model,limit,false,expected.len())?;
+    let flat = function::predict(&input,&model,limit,true,0)?;
+    same(&individual,&expected);
+    same(&flat,&expected);
+    let table = function::predict_rows(&input,&model,limit)?;
+    assert table.len()*channels == expected.len();
+    for i in 0usize..table.len() {
+        same(&table[i],&expected[i*channels..(i+1)*channels]);
+    }
+    // A zero cap skips every emission but still validates both inputs.
+    assert zero_cap(&input,&model) == Some(0usize);
+    assert zero_cap(&input[0..0],&model) == None;
+    assert zero_cap(&input,&model[0..0]) == None;
+    Some(())
+}
+
+fn batch(input: &[u64], model: &[u64], limit: Option<usize>, bulk: bool,
+         reserve: usize, n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let bytes = function::predict(&input,&model,limit,bulk,reserve)?;
+    }
+    Some(elapsed(start))
+}
+
+fn calibrate(input: &[u64], model: &[u64], limit: Option<usize>,
+             bulk: bool, reserve: usize) -> Option<usize> uses alloc, time {
+    let mut n = 1usize;
+    while n < 32768 {
+        let ns = batch(&input,&model,limit,bulk,reserve,n)?;
+        if ns >= 1000000 { break; }
+        n *= 2;
+    }
+    Some(n)
+}
+
+pub fn measure(kind: usize, model: &[u64], depth: usize, a: u8, b: u8,
+               cap: usize, json: bool) -> Option<()> uses alloc, time, io {
+    let mut input: Vec<u64> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    if kind >= holdouts::GRAPH {
+        holdouts::append(kind,depth,a,b,cap,&mut input,&mut expected);
+    } else {
+        workloads::append(kind,depth,a,b,cap,&mut input,&mut expected);
+    }
+    let graph = kind == workloads::GRAPH || kind == holdouts::GRAPH;
+    let limit = if graph { Some(cap) } else { None };
+    let bytes = expected.len();
+    let channels = if graph { 1usize } else { 2usize };
+    check(&input,&model,limit,&expected,channels)?;
+    let fast_count = calibrate(&input,&model,limit,true,0)?;
+    let ref_count = calibrate(&input,&model,limit,false,bytes)?;
+    let n = if fast_count < 8*ref_count { fast_count } else { 8*ref_count };
+    let mut reference = [0u64;16];
+    let mut fast = [0u64;16];
+    for i in 0usize..16 {
+        if i%2 == 0 {
+            reference[i] = batch(&input,&model,limit,false,bytes,n)?;
+            fast[i] = batch(&input,&model,limit,true,0,n)?;
+        } else {
+            fast[i] = batch(&input,&model,limit,true,0,n)?;
+            reference[i] = batch(&input,&model,limit,false,bytes,n)?;
+        }
+    }
+    check(&input,&model,limit,&expected,channels)?;
+    let size = if graph { a as usize } else { depth };
+    report::prediction_with_input(kind,size,a,b,bytes,n,&reference,&fast,json);
+    Some(())
+}

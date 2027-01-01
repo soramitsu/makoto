@@ -13,8 +13,7 @@ Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamo
 |---|---|---|
 | proofs | `$K --package libraries/data_encoding check` | passed: 857 obligations (makoto-linear/4), 25 functions, 38 spec functions, 15 lemmas, 25 examples |
 | native | `$K --package libraries/data_encoding test --native` | 25 agree with the interpreter, 0 disagree, exit 0 |
-| harness build | `$K --package libraries/data_encoding/conformance build` | passed, 905 obligations, binary `conformance/target/debug/data_encoding_vectors` |
-| conformance | `/opt/homebrew/bin/python3.12 -I libraries/data_encoding/conformance/compare.py` | 0 failures (counts below) |
+| conformance | `sh libraries/data_encoding/conformance/compare.sh` | plain build and build with contracts checked: 0 failures (counts below) |
 
 ## Used surface (ripgrep over niue-payments `*.rs`)
 
@@ -90,26 +89,38 @@ then `Symbol`, then `Trailing` at the block's last symbol.
 ## Conformance
 
 `conformance/` is a binary package (`data_encoding_vectors`) that reads
-`[mode][len][bytes]` records and prints encodings and decode results;
-`compare.py` compares it with a line-by-line transcription of
-data-encoding's `decode_base_mut` / `decode_pad_mut` / `check_pad` /
-`check_trail` (exact results, bytes, error kinds and positions) and with
-Python 3.12 `base64.b32encode` / `b32decode` (encodings identical; accept and
-reject agree except the counted deliberate differences: Python ignores
-non-zero trailing bits, refuses concatenated padded blocks, and the
-unpadded Python reference refuses `=` by rule).
+`[mode][len][bytes]` records and prints encodings and decode results. The
+[reference](conformance/reference/src/main.mkt) compares it with an RFC 4648
+encoder and a line-by-line transcription of data-encoding's
+`decode_base_mut` / `decode_pad_mut` / `check_pad` / `check_trail` (exact
+results, bytes, error kinds and positions). It also compares that decoder with
+a transcription of Python 3.12 `b32decode`. Accept and reject agree except for
+the counted deliberate differences: Python ignores non-zero trailing bits,
+refuses concatenated padded blocks, and would read `=` where the unpadded
+alphabet refuses it.
 
-```
-$K --package libraries/data_encoding/conformance build
-/opt/homebrew/bin/python3.12 -I libraries/data_encoding/conformance/compare.py [--quick]
+```sh
+sh libraries/data_encoding/conformance/compare.sh
 ```
 
-Full run (seed 20261218): 20,256 encode records (every length 0..255 plus
+The script needs the [self-hosted tools](../../toolchain/README.md) and a C11
+compiler. `BIN` selects the tools, by default `target/toolchain`. The script
+pins the SHA-256 of the records and of the expected lines. Both digests were
+computed with Python 3.12.16 from `corpus`, `expected_encode` and
+`expected_decode` of `conformance/compare.py` at revision `924fb0a69`.
+
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every
+build. With `SAMPLE=N` as well, only one more build has them. It reads every
+Nth record of each kind, the last and the longest ones, which the shared
+[sampler](../conformance/sample/src/main.mkt) chooses. `SAMPLE=10` ran here:
+14,501 records, 10,936 of them refusals.
+
+Each run (seed 20261218): 20,256 encode records (every length 0..255 plus
 random), 124,602 decode records (valid encodings, single and double
 mutations, concatenations, every padding shape, every byte in two
 positions). Unpadded accepted/refused 38,401/86,201; padded 34,583/90,019.
 Deliberate differences: trailing 11,855, concatenated 1,420, nopad-equals
-19,895. Failures 0. `--quick`: 3,256 + 19,202 records, 0 failures.
+19,895. Failures 0.
 
 ## Missing compared with data-encoding
 

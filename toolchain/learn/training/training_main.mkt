@@ -1,0 +1,68 @@
+// Exercise the same training command as the package driver, with the
+// public command line and a private copy of the proof and test stages.
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+
+fn usage(message: &[u8]) -> i32 uses alloc,io { cmd_help::usage(&message); 2 }
+
+fn argument(i: usize, out: &mut Vec<u8>) -> bool uses alloc,env {
+    let mut buf = [0u8;4096];
+    let n = os_arg(i,&mut buf);
+    if n < 0 { return false; }
+    cert_text::put(&mut out,&buf[0..n as usize]);
+    true
+}
+
+fn run() -> i32 uses alloc,env,fs,io,time {
+    let mut package = cert_text::copy(b".");
+    let mut args = cert_text::list();
+    let mut json = false;
+    let mut learn = false;
+    let mut i = 1usize;
+    while true {
+        let mut arg: Vec<u8> = vec_new();
+        if !argument(i,&mut arg) { break; }
+        i += 1;
+        if is(&arg,b"--package") {
+            let mut path: Vec<u8> = vec_new();
+            if !argument(i,&mut path) { return usage(b"--package takes a directory"); }
+            let dir = host::slashes(&path);
+            cert_text::reset(&mut package,&dir);
+            i += 1;
+        } else if is(&arg,b"--message-format") {
+            let mut value: Vec<u8> = vec_new();
+            if !argument(i,&mut value) || !is(&value,b"json") && !is(&value,b"human") {
+                return usage(b"--message-format takes `human` or `json`");
+            }
+            json = is(&value,b"json");
+            i += 1;
+        } else if !learn {
+            if !is(&arg,b"learn") { return usage(b"expected `kamotsu learn`"); }
+            learn = true;
+        } else {
+            let word = host::slashes(&arg);
+            cert_text::push(&mut args,&word);
+        }
+    }
+    if !learn { return usage(b"no command given"); }
+    let mut f = cmd_flags::flags();
+    let message = cmd_flags::separate(&mut f,b"learn",&args);
+    if message.len() > 0 { return usage(&message); }
+    let conflict = cmd_flags::check(&f,b"learn");
+    if conflict.len() > 0 { return usage(&conflict); }
+    let mut r = cmd_report::reporter(json,false);
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return 1; }
+    let root = match host::canonical(&package) { Ok(p) => p, Err(_) => { return usage(b"cannot find the package directory"); }, };
+    ltrain_command::run(&mut r,&root,&f,&carried)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let mut first: Vec<u8> = vec_new();
+    if argument(1,&mut first) && is(&first,&ln_measure::CHILD) {
+        if !ln_measure::child() { let _never = host_calls::sys_exit(1); }
+        return;
+    }
+    let status = run();
+    if status != 0 { let _never = host_calls::sys_exit(status); }
+}

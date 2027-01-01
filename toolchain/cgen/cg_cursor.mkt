@@ -1,0 +1,495 @@
+// Check the slice accesses of a loop once, before its first iteration.
+//
+// This covers subscripts whose checks depend on data of earlier iterations.
+// The middle of a halved search interval stays below the end of that
+// interval. A cursor that never advances further than the cursors of the
+// head stays within their distance to the limits. A subscript that only
+// counts iterations keeps its check, because the processor predicts it.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_sym::Pool;
+use cg_text::num;
+use cg_text::f2;
+use cg_text::f3;
+use core_ids::ARG_MUT;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_SOME;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TY_SLICE;
+
+const MAX_PATHS: usize = 32;
+const MAX_STATEMENTS: usize = 400;
+
+// Every subscript of a borrowed slice on every path: its site, the place of
+// the slice, its sum plus one or 0, and the tests that hold there.
+const SUBSCRIPT: usize = 4;
+struct Walk { list: Vec<u64>, statements: usize }
+
+// A borrowed slice keeps its data pointer and length for the whole call.
+fn borrowed_slice(p: &Image, f: u64, id: u64) -> bool {
+    cg_sym::by_reference(&p,f,id) && tag(&p,cg_core::local_type(&p,f,id)) == TY_SLICE
+}
+
+// Whether the function alone can change this sum. A foreign caller could
+// make a reference overlap a stored element.
+fn unaliased(p: &Image, q: &Pool, s: u64, fuel: usize) -> bool
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    for i in 0usize..cg_sym::size(&q,s) {
+        let t = cg_sym::term_at(&q,s,i);
+        let k = cg_sym::term_kind(&q,t);
+        let a = cg_sym::term_part(&q,t);
+        if k == cg_sym::MIDDLE {
+            if !unaliased(&p,&q,a,fuel-1) || !unaliased(&p,&q,cg_sym::term_other(&q,t),fuel-1) { return false; }
+            continue;
+        }
+        let id = if k == cg_sym::LOCAL { a } else { cg_core::place_local(&p,a) };
+        if cg_sym::by_reference(&p,q.f,id) && !(k == cg_sym::LENGTH && borrowed_slice(&p,q.f,id)) { return false; }
+    }
+    true
+}
+
+// ---- Paths -----------------------------------------------------------------
+
+// Append the path at `at` of `from` with this outcome of a condition, unless
+// the outcome cannot occur there.
+fn follow(p: &Image, q: &mut Pool, from: &[u64], at: usize, cond: u64, taken: bool, out: &mut Vec<u64>) uses alloc {
+    let to = out.len();
+    for i in 0usize..cg_sym::stride(&q) { push(&mut out,from[at+i]); }
+    let v = cg_sym::operand(&p,&mut q,&mut out,to,cond);
+    let k = cg_sym::value_kind(v);
+    let part = cg_sym::value_part(v);
+    let bit = if taken { 1u64 } else { 0u64 };
+    if k == cg_sym::TRUTH && part != bit { cg_text::cut(&mut out,to); return; }
+    if k == cg_sym::TEST && part % 2 == bit {
+        let before = out[to+cg_sym::FACTS];
+        out[to+cg_sym::FACTS] = cg_sym::cons(&mut q,part/2,before);
+    }
+    if k == cg_sym::ORDERED {
+        let r = part as usize;
+        let x = q.d[r];
+        let y = q.d[r+1];
+        let mut set = if taken { q.d[r+2] } else { 7-q.d[r+2] };
+        // A later entry for the same pair replaces an earlier one.
+        let mut before = out[to+cg_sym::ORDERS];
+        while before != 0 {
+            let e = cg_sym::first(&q,before) as usize;
+            if q.d[e] == x && q.d[e+1] == y { set = both(q.d[e+2],set); break; }
+            if q.d[e] == y && q.d[e+1] == x { set = both(cg_sym::reversed(q.d[e+2]),set); break; }
+            before = cg_sym::rest(&q,before);
+        }
+        if set == 0 { cg_text::cut(&mut out,to); return; }
+        let e = q.d.len() as u64;
+        push(&mut q.d,x);
+        push(&mut q.d,y);
+        push(&mut q.d,set);
+        let all = out[to+cg_sym::ORDERS];
+        out[to+cg_sym::ORDERS] = cg_sym::cons(&mut q,e,all);
+    }
+    // The local that holds the condition keeps this value until it is
+    // written again.
+    if cg_core::is_copy(&p,cond) && cg_sym::held(&out,to,payload(&p,cond)) != 0 {
+        cg_sym::set(&mut out,to,payload(&p,cond),cg_sym::value(cg_sym::TRUTH,bit));
+    }
+}
+// The orders in both sets.
+fn both(a: u64, b: u64) -> u64 {
+    let mut out = 0u64;
+    if a % 2 == 1 && b % 2 == 1 { out += 1; }
+    if a / 2 % 2 == 1 && b / 2 % 2 == 1 { out += 2; }
+    if a / 4 == 1 && b / 4 == 1 { out += 4; }
+    out
+}
+
+fn copied(from: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..from.len() { push(&mut out,from[i]); }
+    out
+}
+fn append(out: &mut Vec<u64>, from: &[u64]) uses alloc { for i in 0usize..from.len() { push(&mut out,from[i]); } }
+
+// The paths that reach the end of the block, or None for a loop that the
+// analysis does not support.
+fn walk(p: &Image, q: &mut Pool, w: &mut Walk, start: &[u64], list: u64, fuel: usize) -> Option<Vec<u64>>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = cg_sym::stride(&q);
+    let mut paths = copied(&start);
+    for i in 0usize..len(&p,list) {
+        let s = item(&p,list,i);
+        let count = paths.len()/n;
+        w.statements += count;
+        if count > MAX_PATHS || w.statements > MAX_STATEMENTS { return None; }
+        let k = cg_core::kind(&p,s);
+        let r = cg_core::part(&p,s);
+        if k == STMTKIND_GHOST { continue; }
+        if k == STMTKIND_LET {
+            for j in 0usize..count { let done = cg_sym::step(&p,&mut q,&mut paths,j*n,s); if !done { return None; } }
+        } else if k == STMTKIND_BOUNDSCHECK {
+            let place = get(&p,r,STMTBOUNDSCHECK_PLACE);
+            let direct = cg_core::is_whole(&p,place) && borrowed_slice(&p,q.f,cg_core::place_local(&p,place));
+            for j in 0usize..count {
+                let v = cg_sym::operand(&p,&mut q,&mut paths,j*n,get(&p,r,STMTBOUNDSCHECK_INDEX));
+                if direct {
+                    push(&mut w.list,cg_core::site(&p,s));
+                    push(&mut w.list,place);
+                    push(&mut w.list,if cg_sym::value_kind(v) == cg_sym::SUM { cg_sym::value_part(v)+1 } else { 0 });
+                    push(&mut w.list,paths[j*n+cg_sym::FACTS]);
+                }
+                let done = cg_sym::step(&p,&mut q,&mut paths,j*n,s);
+                if !done { return None; }
+            }
+        } else if k == STMTKIND_ASSIGN {
+            let place = get(&p,r,STMTASSIGN_PLACE);
+            let id = cg_core::place_local(&p,place);
+            for j in 0usize..count {
+                if cg_core::is_whole(&p,place) {
+                    let done = cg_sym::step(&p,&mut q,&mut paths,j*n,s);
+                    if !done { return None; }
+                } else if !borrowed_slice(&p,q.f,id) { cg_sym::assign(&q,&mut paths,j*n,id,cg_sym::OTHER); }
+            }
+        } else if k == STMTKIND_CALL {
+            let args = cg_core::args(&p,s);
+            let id = cg_core::call_dst(&p,s);
+            for j in 0usize..count {
+                for a in 0usize..len(&p,args) {
+                    if tag(&p,item(&p,args,a)) != ARG_MUT { continue; }
+                    let root = cg_core::place_local(&p,payload(&p,item(&p,args,a)));
+                    if !borrowed_slice(&p,q.f,root) { cg_sym::assign(&q,&mut paths,j*n,root,cg_sym::OTHER); }
+                }
+                if id != 0 { cg_sym::bind(&q,&mut paths,j*n,id-1,cg_sym::OTHER); }
+            }
+        } else if k == STMTKIND_IF {
+            let mut after: Vec<u64> = vec_new();
+            for turn in 0usize..2 {
+                let mut arrivals: Vec<u64> = vec_new();
+                for j in 0usize..count { follow(&p,&mut q,&paths,j*n,get(&p,r,STMTIF_COND),turn == 0,&mut arrivals); }
+                let arm = if turn == 0 { get(&p,r,STMTIF_THEN_BLOCK) } else { get(&p,r,STMTIF_ELSE_BLOCK) };
+                let ends = walk(&p,&mut q,&mut w,&arrivals,arm,fuel-1)?;
+                append(&mut after,&ends);
+            }
+            paths = after;
+        } else if k == STMTKIND_SWITCH {
+            let arms = get(&p,r,STMTSWITCH_ARMS);
+            let mut after: Vec<u64> = vec_new();
+            for a in 0usize..len(&p,arms) {
+                let pattern = get(&p,item(&p,arms,a),SWITCHARM_PATTERN);
+                if tag(&p,pattern) == PATTERN_BIND { return None; }
+                let mut arrivals = copied(&paths);
+                if tag(&p,pattern) == PATTERN_SOME && payload(&p,pattern) != 0 {
+                    for j in 0usize..count { cg_sym::bind(&q,&mut arrivals,j*n,payload(&p,pattern)-1,cg_sym::OTHER); }
+                }
+                let ends = walk(&p,&mut q,&mut w,&arrivals,get(&p,item(&p,arms,a),SWITCHARM_BODY),fuel-1)?;
+                append(&mut after,&ends);
+            }
+            paths = after;
+        } else if k == STMTKIND_RETURN || k == STMTKIND_UNREACHABLE {
+            let none: Vec<u64> = vec_new();
+            return Some(none);
+        } else { return None; }
+    }
+    Some(paths)
+}
+
+// ---- Bounds ----------------------------------------------------------------
+
+// Whether every iteration sees the value that the sum has at the entry.
+fn fixed(p: &Image, q: &Pool, ends: &[u64], s: u64) -> bool {
+    if !unaliased(&p,&q,s,64) { return false; }
+    for i in 0usize..cg_sym::size(&q,s) { if !fixed_term(&p,&q,&ends,cg_sym::term_at(&q,s,i)) { return false; } }
+    true
+}
+fn fixed_term(p: &Image, q: &Pool, ends: &[u64], t: u64) -> bool {
+    let k = cg_sym::term_kind(&q,t);
+    if k == cg_sym::MIDDLE { return false; }
+    let a = cg_sym::term_part(&q,t);
+    let root = if k == cg_sym::LOCAL { a } else { cg_core::place_local(&p,a) };
+    if k == cg_sym::LENGTH && borrowed_slice(&p,q.f,root) { return true; }
+    let n = cg_sym::stride(&q);
+    for j in 0usize..ends.len()/n {
+        if cg_sym::marked(&q,&ends,j*n,root,cg_sym::CARRIED) || cg_sym::marked(&q,&ends,j*n,root,cg_sym::BOUND) { return false; }
+    }
+    true
+}
+
+// Whether no iteration raises this limit above its value at the entry. The
+// end of a halved interval stays or becomes the middle, which is below it.
+fn never_rises(p: &Image, q: &Pool, ends: &[u64], limits: &[u64], high: u64) -> bool {
+    if fixed(&p,&q,&ends,high) { return true; }
+    let root = cg_sym::local_of(&q,high);
+    if root == 0 || cg_sym::by_reference(&p,q.f,root-1) { return false; }
+    let id = root-1;
+    let n = cg_sym::stride(&q);
+    for j in 0usize..ends.len()/n {
+        if cg_sym::marked(&q,&ends,j*n,id,cg_sym::BOUND) { return false; }
+        let v = cg_sym::held(&ends,j*n,id);
+        if v == 0 { continue; }
+        if cg_sym::value_kind(v) != cg_sym::SUM { return false; }
+        let next = cg_sym::value_part(v);
+        if cg_sym::same_sum(&q,next,high) { continue; }
+        let mut inside = false;
+        for i in 0usize..limits.len() {
+            if cg_sym::same_sum(&q,cg_sym::high(&q,limits[i]),high) && cg_sym::is_middle_of(&q,next,limits[i]) { inside = true; }
+        }
+        if !inside { return false; }
+    }
+    true
+}
+
+// Append the advance of a cursor on every path, if it is at most one
+// everywhere. Otherwise append nothing and return false.
+fn steps(p: &Image, q: &mut Pool, ends: &[u64], id: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    if cg_sym::by_reference(&p,q.f,id) { return false; }
+    let from = out.len();
+    let n = cg_sym::stride(&q);
+    let before = cg_sym::local_sum(&p,&mut q,id);
+    for j in 0usize..ends.len()/n {
+        let v = cg_sym::held(&ends,j*n,id);
+        let mut moved = 0u64;
+        let mut known = !cg_sym::marked(&q,&ends,j*n,id,cg_sym::BOUND);
+        if known && v != 0 {
+            known = cg_sym::value_kind(v) == cg_sym::SUM;
+            if known {
+                let d = cg_sym::minus(&mut q,cg_sym::value_part(v),before);
+                moved = cg_sym::constant(&q,d);
+                known = cg_sym::size(&q,d) == 0 && moved <= 1;
+            }
+        }
+        if !known { cg_text::cut(&mut out,from); return false; }
+        push(&mut out,moved);
+    }
+    true
+}
+
+// Whether a cursor never advances further than the counters together. Each
+// counter is a limit and its steps. `only` selects one of them, or all.
+fn within(own: &[u64], counters: &[u64], only: usize, count: usize) -> bool {
+    let row = own.len()+1;
+    for i in 0usize..own.len() {
+        let mut total = 0u64;
+        for c in 0usize..count { if only == count || only == c { total += counters[c*row+1+i]; } }
+        if own[i] > total { return false; }
+    }
+    true
+}
+
+// Results for one subscript. TESTED means that the head or an earlier test
+// is already a check of it.
+const UNKNOWN: u64 = 0;
+const TESTED: u64 = 1;
+// offset + scale*middle, with the middle below the limit.
+const BELOW: u64 = 2;
+// The start advances at most as far as the lower sides of the limits.
+const BEHIND: u64 = 3;
+struct Bound { kind: u64, place: u64, start: u64, scale: u64, limit: u64, limits: Vec<u64> }
+fn bound(kind: u64, place: u64, start: u64, scale: u64, limit: u64) -> Bound uses alloc {
+    Bound { kind: kind, place: place, start: start, scale: scale, limit: limit, limits: vec_new() }
+}
+
+fn classify(p: &Image, q: &mut Pool, ends: &[u64], limits: &[u64], counters: &[u64], w: &[u64]) -> Bound uses alloc {
+    let place = w[1];
+    let facts = w[3];
+    if w[2] == 0 { return bound(UNKNOWN,0,0,0,0); }
+    let index = w[2]-1;
+    if !unaliased(&p,&q,index,64) { return bound(UNKNOWN,0,0,0,0); }
+    let t = cg_sym::term(&p,&mut q,cg_sym::LENGTH,place,0);
+    let size = cg_sym::term_sum(&mut q,t);
+    let whole = cg_sym::limit(&mut q,index,size,true);
+    if cg_sym::has_limit(&q,facts,whole) { return bound(TESTED,0,0,0,0); }
+    let mut found = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..cg_sym::size(&q,index) {
+        if !fixed_term(&p,&q,&ends,cg_sym::term_at(&q,index,i)) { found += 1; at = i; }
+    }
+    if found != 1 { return bound(UNKNOWN,0,0,0,0); }
+    let moving = cg_sym::term_at(&q,index,at);
+    let scale = cg_sym::factor_at(&q,index,at);
+    let cursor = cg_sym::term_sum(&mut q,moving);
+    let part = cg_sym::scaled(&mut q,cursor,scale);
+    let offset = cg_sym::minus(&mut q,index,part);
+    // A negative scale or distance never passes the test at the entry.
+    // Neither does a fixed distance beyond a limit that is the length.
+    if scale > 4294967295 || cg_sym::constant(&q,offset) > 9223372036854775807 { return bound(UNKNOWN,0,0,0,0); }
+    if cg_sym::term_kind(&q,moving) == cg_sym::MIDDLE {
+        // A test on this path holds before the subscript, even in the head.
+        let known = cg_sym::sequence(&q,facts);
+        for i in 0usize..known.len() {
+            let high = cg_sym::high(&q,known[i]);
+            if !cg_sym::is_middle_of(&q,cursor,known[i]) || !never_rises(&p,&q,&ends,&limits,high) { continue; }
+            if scale == 1 && cg_sym::size(&q,offset) == 0 && cg_sym::constant(&q,offset) != 0 { return bound(UNKNOWN,0,0,0,0); }
+            return bound(BELOW,place,offset,scale,high);
+        }
+        return bound(UNKNOWN,0,0,0,0);
+    }
+    if cg_sym::term_kind(&q,moving) != cg_sym::LOCAL || scale != 1 { return bound(UNKNOWN,0,0,0,0); }
+    let id = cg_sym::term_part(&q,moving);
+    let row = ends.len()/cg_sym::stride(&q)+1;
+    let count = counters.len()/row;
+    // The head tests its own cursors in every iteration.
+    for c in 0usize..count { if cg_sym::local_of(&q,cg_sym::low(&q,counters[c*row])) == id+1 { return bound(UNKNOWN,0,0,0,0); } }
+    let mut own: Vec<u64> = vec_new();
+    let steady = steps(&p,&mut q,&ends,id,&mut own);
+    if !steady { return bound(UNKNOWN,0,0,0,0); }
+    let mut only = 0usize;
+    while only < count && !within(&own,&counters,only,count) { only += 1; }
+    // Before the head has tested one of them, all distances can be zero.
+    let mut entered = false;
+    let mut out = bound(BEHIND,place,index,0,0);
+    for c in 0usize..count {
+        if only != count && only != c { continue; }
+        if cg_sym::has_limit(&q,facts,counters[c*row]) { entered = true; }
+        push(&mut out.limits,counters[c*row]);
+    }
+    if !entered || !within(&own,&counters,only,count) { return bound(UNKNOWN,0,0,0,0); }
+    out
+}
+
+// ---- The condition ---------------------------------------------------------
+
+// A condition at the loop entry, or 0, and the sites that it keeps in range.
+pub struct Checks { pub guard: u64, pub sites: Vec<u64> }
+fn no_checks() -> Checks uses alloc { Checks { guard: 0, sites: vec_new() } }
+
+struct Guards { list: Vec<u64> }
+fn add(u: &Unit, g: &mut Guards, s: u64) uses alloc { if !cg_unit::listed(&u.t,&g.list,s) { push(&mut g.list,s); } }
+
+fn conditions(p: &Image, u: &mut Unit, q: &mut Pool, b: &Bound, g: &mut Guards) -> Option<()> uses alloc {
+    if b.kind == TESTED { return Some(()); }
+    let length = cg_expr::length(&p,&mut u,b.place)?;
+    let size = length.text;
+    if b.kind == BEHIND {
+        let start = cg_sym::sum_text(&p,&mut u,&q,b.start)?;
+        let begins = f2(&mut u.t,b"# <= #",start,size);
+        add(&u,&mut g,begins);
+        let mut room = f2(&mut u.t,b"# - #",size,start);
+        // Subtract the distances in turn so that their sum cannot wrap.
+        for i in 0usize..b.limits.len() {
+            let low = cg_sym::sum_text(&p,&mut u,&q,cg_sym::low(&q,b.limits[i]))?;
+            let high = cg_sym::sum_text(&p,&mut u,&q,cg_sym::high(&q,b.limits[i]))?;
+            let filled = f2(&mut u.t,b"# < #",low,high);
+            add(&u,&mut g,filled);
+            let fits = f3(&mut u.t,b"# - # <= #",high,low,room);
+            add(&u,&mut g,fits);
+            room = f3(&mut u.t,b"# - (# - #)",room,high,low);
+        }
+        return Some(());
+    }
+    let none = cg_sym::is_zero(&q,b.start);
+    let t = cg_sym::term(&p,&mut q,cg_sym::LENGTH,b.place,0);
+    let own = cg_sym::term_sum(&mut q,t);
+    if none && b.scale == 1 && cg_sym::same_sum(&q,b.limit,own) { return Some(()); }
+    let end = cg_sym::sum_text(&p,&mut u,&q,b.limit)?;
+    if b.scale == 1 {
+        if none { let fits = f2(&mut u.t,b"# <= #",end,size); add(&u,&mut g,fits); return Some(()); }
+        let offset = cg_sym::sum_text(&p,&mut u,&q,b.start)?;
+        let begins = f2(&mut u.t,b"# <= #",offset,size);
+        add(&u,&mut g,begins);
+        let fits = f3(&mut u.t,b"# <= # - #",end,size,offset);
+        add(&u,&mut g,fits);
+        return Some(());
+    }
+    // The largest cursor is one below the limit.
+    let mut offset = num(&mut u.t,0);
+    if !none { offset = cg_sym::sum_text(&p,&mut u,&q,b.start)?; }
+    let begins = f2(&mut u.t,b"# < #",offset,size);
+    add(&u,&mut g,begins);
+    let factor = num(&mut u.t,b.scale);
+    let last = f3(&mut u.t,b"(# - 1 - #) / #",size,offset,factor);
+    let fits = f2(&mut u.t,b"# - 1 <= #",end,last);
+    add(&u,&mut g,fits);
+    Some(())
+}
+
+// `covered` lists the sites that another guard already proves. None means
+// that the unit has failed.
+pub fn analyze(p: &Image, u: &mut Unit, s: u64, covered: &[u64]) -> Option<Checks> uses alloc {
+    let found = inspect(&p,&mut u,s,&covered);
+    match found { Some(c) => { return Some(c); }, None => {}, }
+    if u.code_number != 0 { return None; }
+    let none = no_checks();
+    Some(none)
+}
+
+// None also stands for a loop that the analysis does not support.
+fn inspect(p: &Image, u: &mut Unit, s: u64, covered: &[u64]) -> Option<Checks> uses alloc {
+    let mut q = cg_sym::pool(&p,u.cur.f);
+    let mut w = Walk { list: vec_new(), statements: 0 };
+    let mut start: Vec<u64> = vec_new();
+    cg_sym::fresh(&q,&mut start,0,true);
+    let n = cg_sym::stride(&q);
+    let tested = walk(&p,&mut q,&mut w,&start,cg_core::head(&p,s),64)?;
+    let mut entries: Vec<u64> = vec_new();
+    for j in 0usize..tested.len()/n { follow(&p,&mut q,&tested,j*n,cg_core::cond(&p,s),true,&mut entries); }
+    if entries.len() == 0 { return None; }
+    // The tests that every entry into the body passes.
+    let known = cg_sym::sequence(&q,entries[cg_sym::FACTS]);
+    let mut limits: Vec<u64> = vec_new();
+    for i in 0usize..known.len() {
+        let mut everywhere = cg_sym::ordered(&q,known[i]);
+        for j in 1usize..entries.len()/n { if !cg_sym::has_limit(&q,entries[j*n+cg_sym::FACTS],known[i]) { everywhere = false; } }
+        if everywhere { push(&mut limits,known[i]); }
+    }
+    let ends = walk(&p,&mut q,&mut w,&entries,cg_core::loop_body(&p,s),64)?;
+    // c < end with a step of at most one and a fixed end counts the
+    // iterations that advance c.
+    let mut counters: Vec<u64> = vec_new();
+    for i in 0usize..limits.len() {
+        let id = cg_sym::local_of(&q,cg_sym::low(&q,limits[i]));
+        if id == 0 || !fixed(&p,&q,&ends,cg_sym::high(&q,limits[i])) { continue; }
+        push(&mut counters,limits[i]);
+        let steady = steps(&p,&mut q,&ends,id-1,&mut counters);
+        if !steady { cg_unit::pop(&mut counters); }
+    }
+    // Paths can reach one site with different subscripts. All must qualify.
+    let mut proved: Vec<u64> = vec_new();
+    let mut unknown: Vec<u64> = vec_new();
+    for i in 0usize..w.list.len()/SUBSCRIPT {
+        let row = i*SUBSCRIPT;
+        let site = w.list[row];
+        if cg_unit::has(&covered,site) { continue; }
+        let b = classify(&p,&mut q,&ends,&limits,&counters,&w.list[row..row+SUBSCRIPT]);
+        if b.kind == UNKNOWN { push(&mut unknown,site); }
+        else if b.kind != TESTED { push(&mut proved,site); }
+    }
+    let mut out = no_checks();
+    for i in 0usize..proved.len() {
+        if !cg_unit::has(&unknown,proved[i]) && !cg_unit::has(&out.sites,proved[i]) { push(&mut out.sites,proved[i]); }
+    }
+    if out.sites.len() == 0 { return Some(out); }
+    let mut g = Guards { list: vec_new() };
+    for i in 0usize..w.list.len()/SUBSCRIPT {
+        let row = i*SUBSCRIPT;
+        if !cg_unit::has(&out.sites,w.list[row]) { continue; }
+        let b = classify(&p,&mut q,&ends,&limits,&counters,&w.list[row..row+SUBSCRIPT]);
+        conditions(&p,&mut u,&mut q,&b,&mut g)?;
+    }
+    // Without a condition the C compiler already sees every test.
+    for i in 0usize..g.list.len() { out.guard = if i == 0 { g.list[i] } else { f2(&mut u.t,b"# && #",out.guard,g.list[i]) }; }
+    Some(out)
+}

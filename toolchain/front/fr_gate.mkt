@@ -1,0 +1,218 @@
+// The parser accepts all of 0.2. This front end does not check all of it, and
+// it is trusted, so a file with a construct that it does not check is refused
+// here before any name is resolved. A feature that is ported loses its entry
+// here and nothing else.
+use diag::Diagnostics;
+use diag::Span;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+
+fn refuse(found: &mut Diagnostics, code: usize, place: Span, what: &[u8]) uses alloc {
+    let mut said: Vec<u8> = vec_new();
+    fr_state::put(&mut said, b"not yet supported by this 0.2 front end: ");
+    if what.len() > 0 { fr_state::put(&mut said, &what); } else { fr_codes::feature(code, &mut said); }
+    let digits = [69u8, 48 + (code / 1000 % 10) as u8, 48 + (code / 100 % 10) as u8, 48 + (code / 10 % 10) as u8, 48 + (code % 10) as u8];
+    diag::error(&mut found, &digits, place, &said);
+}
+
+fn plain_bound(a: &Ast, b: usize) -> bool { kind(&a, b) == syn_ast::TRAIT_REF && get(&a, b, syn_ast::TRAIT_REF_ARGS) == 0 }
+
+fn each(found: &mut Diagnostics, a: &Ast, list: usize) uses alloc {
+    let mut i = 0usize;
+    while i < len(&a, list) { visit(&mut found, &a, item(&a, list, i)); i += 1; }
+}
+fn one(found: &mut Diagnostics, a: &Ast, n: usize) uses alloc { if n != 0 { visit(&mut found, &a, n); } }
+
+// A path as an expression: `Option::map` and `bool::x` are not checked.
+fn path(found: &mut Diagnostics, a: &Ast, p: usize) uses alloc {
+    let prefix = get(&a, p, syn_ast::PATH_PREFIX);
+    if prefix == 0 { return; }
+    let place = syn_ast::span(&a, prefix);
+    if syn_ast::named(&a, prefix, b"bool") { refuse(&mut found, fr_codes::METHODS, place, b"associated functions of the built-in type `bool`"); }
+    if syn_ast::named(&a, prefix, b"Option") { refuse(&mut found, fr_codes::METHODS, place, b"associated functions of the built-in type `Option`"); }
+}
+
+fn generics(found: &mut Diagnostics, a: &Ast, g: usize) uses alloc {
+    if g != 0 { refuse(&mut found, fr_codes::GENERICS, syn_ast::span(&a, g), b""); }
+}
+fn bounds(found: &mut Diagnostics, a: &Ast, g: usize) uses alloc {
+    if g == 0 { return; }
+    let params = get(&a, g, syn_ast::GENERICS_PARAMS);
+    let mut i = 0usize;
+    while i < len(&a, params) {
+        let p = item(&a, params, i);
+        i += 1;
+        if kind(&a, p) != syn_ast::TYPE_PARAM { continue; }
+        let list = get(&a, p, syn_ast::TYPE_PARAM_BOUNDS);
+        let mut j = 0usize;
+        while j < len(&a, list) {
+            let b = item(&a, list, j);
+            if !plain_bound(&a, b) { refuse(&mut found, fr_codes::TRAITS, syn_ast::span(&a, b), b""); }
+            j += 1;
+        }
+    }
+}
+
+fn attributes(found: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    let attrs = get(&a, n, syn_ast::ITEM_ATTRS);
+    let mut i = 0usize;
+    while i < len(&a, attrs) {
+        let at = item(&a, attrs, i);
+        i += 1;
+        if !syn_ast::named(&a, get(&a, at, syn_ast::ATTR_NAME), b"derive") { continue; }
+        let args = get(&a, at, syn_ast::ATTR_ARGS);
+        let mut j = 0usize;
+        while j < len(&a, args) {
+            let x = item(&a, args, j);
+            j += 1;
+            if syn_ast::named(&a, x, b"Copy") || syn_ast::named(&a, x, b"Clone") || syn_ast::named(&a, x, b"Eq") { continue; }
+            let mut what: Vec<u8> = vec_new();
+            fr_state::put(&mut what, b"`#[derive(");
+            fr_state::put_text(&mut what, &a, syn_ast::name(&a, x));
+            fr_state::put(&mut what, b")]`");
+            refuse(&mut found, syn_codes::BAD_ATTRIBUTE, syn_ast::span(&a, x), &what);
+        }
+    }
+}
+
+fn trait_item(found: &mut Diagnostics, a: &Ast, t: usize) uses alloc {
+    let supers = get(&a, t, syn_ast::TRAIT_BOUNDS);
+    let mut plain = get(&a, t, syn_ast::ITEM_GENERICS) == 0;
+    let mut i = 0usize;
+    while i < len(&a, supers) { if !plain_bound(&a, item(&a, supers, i)) { plain = false; } i += 1; }
+    if !plain { refuse(&mut found, fr_codes::TRAITS, syn_ast::span(&a, t), b""); }
+    let members = get(&a, t, syn_ast::TRAIT_ITEMS);
+    i = 0;
+    while i < len(&a, members) {
+        let m = item(&a, members, i);
+        i += 1;
+        let k = kind(&a, m);
+        let bare = (k == syn_ast::SPEC_FN_ITEM || k == syn_ast::LEMMA_ITEM) && get(&a, m, syn_ast::FN_SELF) == 0 && get(&a, m, syn_ast::FN_BODY) == 0;
+        let closed = get(&a, m, syn_ast::ITEM_GENERICS) == 0;
+        if closed && (k == syn_ast::FN_ITEM || (k == syn_ast::LEMMA_ITEM && bare)) { visit(&mut found, &a, m); continue; }
+        if closed && bare && get(&a, m, syn_ast::FN_CLAUSES) == 0 {
+            each(&mut found, &a, get(&a, m, syn_ast::FN_PARAMS));
+            one(&mut found, &a, get(&a, m, syn_ast::FN_RET));
+            continue;
+        }
+        refuse(&mut found, fr_codes::TRAITS, syn_ast::span(&a, m), b"");
+    }
+}
+
+// One concrete impl may specialize a record of types (`collect_records`).
+fn record_generics(found: &mut Diagnostics, a: &Ast, s: usize) uses alloc {
+    let g = get(&a, s, syn_ast::ITEM_GENERICS);
+    if g == 0 { return; }
+    let mut plain = get(&a, s, syn_ast::STRUCT_PREDICATE) == 0 && get(&a, s, syn_ast::ITEM_ATTRS) == 0;
+    let params = get(&a, g, syn_ast::GENERICS_PARAMS);
+    let mut i = 0usize;
+    while i < len(&a, params) {
+        let p = item(&a, params, i);
+        if kind(&a, p) != syn_ast::TYPE_PARAM || get(&a, p, syn_ast::TYPE_PARAM_BOUNDS) != 0 { plain = false; }
+        i += 1;
+    }
+    if !plain { generics(&mut found, &a, g); }
+}
+
+fn effects(found: &mut Diagnostics, a: &Ast, clause: usize) uses alloc {
+    let names = get(&a, clause, syn_ast::CLAUSE_LIST);
+    let mut i = 0usize;
+    while i < len(&a, names) {
+        let x = item(&a, names, i);
+        i += 1;
+        if fr_state::effect_bit(&a, syn_ast::name(&a, x)) != 0 { continue; }
+        let mut what: Vec<u8> = vec_new();
+        fr_state::put(&mut what, b"the effect `");
+        fr_state::put_text(&mut what, &a, syn_ast::name(&a, x));
+        fr_state::put(&mut what, b"`");
+        refuse(&mut found, fr_codes::EFFECT, syn_ast::span(&a, x), &what);
+    }
+}
+
+// Whether field `i` of a kind, counted from its first, holds names and types
+// rather than expressions, so that a path in it is not an expression.
+fn not_code(k: usize, i: usize) -> bool {
+    if k >= syn_ast::PAT_WILDCARD { return true; }
+    if k == syn_ast::TY_ARRAY { return i == 0; }
+    if k >= syn_ast::TY_BOOL && k <= syn_ast::FN_TYPE_PARAM { return true; }
+    if k == syn_ast::CONST_ITEM || k == syn_ast::TYPE_ITEM { return i == 5; }
+    if k >= syn_ast::FN_ITEM && k <= syn_ast::IMPL_ITEM { return k != syn_ast::EXAMPLE_ITEM; }
+    if k == syn_ast::LET || k == syn_ast::GHOST_LET || k == syn_ast::PROOF_LET || k == syn_ast::LET_PATTERN { return i == 2; }
+    if k == syn_ast::CAST || k == syn_ast::TYPED_BINDER { return i == 1; }
+    if k == syn_ast::STRUCT_LIT || k == syn_ast::PROOF_CALL { return i == 0; }
+    k == syn_ast::HINT_UNFOLD || k == syn_ast::GENERIC_ARGS || k == syn_ast::TRAIT_REF || k == syn_ast::PARAM || k == syn_ast::FIELD_DECL || k == syn_ast::VARIANT
+}
+
+fn visit(found: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    let place = syn_ast::span(&a, n);
+    if k == syn_ast::IDENT || k == syn_ast::MARK || k == syn_ast::DOC || k == syn_ast::ATTR || k == syn_ast::TRAIT_REF || k == syn_ast::PATH { return; }
+    if syn_ast::is_item(k) {
+        if k == syn_ast::USE_ITEM || k == syn_ast::MOD_ITEM { attributes(&mut found, &a, n); return; }
+        attributes(&mut found, &a, n);
+        if k == syn_ast::TRAIT_ITEM { trait_item(&mut found, &a, n); return; }
+        let g = get(&a, n, syn_ast::ITEM_GENERICS);
+        if k == syn_ast::FN_ITEM || k == syn_ast::SPEC_FN_ITEM || k == syn_ast::LEMMA_ITEM { bounds(&mut found, &a, g); }
+        else if k == syn_ast::STRUCT_ITEM { record_generics(&mut found, &a, n); }
+        else { generics(&mut found, &a, g); }
+        if k == syn_ast::SPEC_FN_ITEM && get(&a, n, syn_ast::FN_BODY) == 0 {
+            refuse(&mut found, syn_codes::UNEXPECTED_TOKEN, syn_ast::span(&a, get(&a, n, syn_ast::ITEM_NAME)), b"spec functions without a body");
+        }
+        if k == syn_ast::TYPE_ITEM && get(&a, n, syn_ast::ALIAS_CLAUSES) != 0 {
+            refuse(&mut found, fr_codes::CLOSURES, syn_ast::span(&a, item(&a, get(&a, n, syn_ast::ALIAS_CLAUSES), 0)), b"");
+        }
+        if k == syn_ast::IMPL_ITEM {
+            let t = get(&a, n, syn_ast::IMPL_TRAIT);
+            if t != 0 && !plain_bound(&a, t) { refuse(&mut found, fr_codes::TRAITS, syn_ast::span(&a, t), b""); }
+        }
+    }
+    if k == syn_ast::GENERICS || k == syn_ast::SELF_PARAM { return; }
+    if k == syn_ast::USES { effects(&mut found, &a, n); return; }
+    if k == syn_ast::WRITES { refuse(&mut found, syn_codes::UNEXPECTED_TOKEN, place, b"`writes` clauses"); }
+    if k == syn_ast::TY_FN { refuse(&mut found, fr_codes::CLOSURES, place, b""); }
+    if k == syn_ast::CLOSURE {
+        refuse(&mut found, fr_codes::CLOSURES, place, b"");
+        child(&mut found, &a, get(&a, n, syn_ast::CLOSURE_BODY));
+        return;
+    }
+    if k == syn_ast::CALL {
+        let g = get(&a, n, syn_ast::CALL_GENERICS);
+        let callee = get(&a, n, syn_ast::CALL_CALLEE);
+        let scratch = get(&a, callee, syn_ast::PATH_PREFIX) == 0 && syn_ast::named(&a, get(&a, callee, syn_ast::PATH_NAME), b"scratch_bytes");
+        if scratch { generics(&mut found, &a, g); }
+    }
+    if k == syn_ast::METHOD_CALL { generics(&mut found, &a, get(&a, n, syn_ast::METHOD_GENERICS)); }
+    if k == syn_ast::STRUCT_LIT {
+        let base = get(&a, n, syn_ast::STRUCT_LIT_BASE);
+        if base != 0 { refuse(&mut found, syn_codes::UNEXPECTED_TOKEN, syn_ast::span(&a, base), b"functional struct update `..base`"); }
+    }
+    let mut i = 0usize;
+    while syn_ast::layout(k, i) != 0 {
+        let holds = syn_ast::layout(k, i);
+        let x = get(&a, n, i + syn_ast::HEADER);
+        let names = not_code(k, i);
+        if (holds == 110 || holds == 111) && x != 0 { if names { visit(&mut found, &a, x); } else { child(&mut found, &a, x); } }
+        if holds == 108 {
+            let mut j = 0usize;
+            while j < len(&a, x) {
+                if names { visit(&mut found, &a, item(&a, x, j)); } else { child(&mut found, &a, item(&a, x, j)); }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+// A node where a path is an expression.
+fn child(found: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    if kind(&a, n) == syn_ast::PATH { path(&mut found, &a, n); } else { visit(&mut found, &a, n); }
+}
+
+// Every construct of a FILE of a 0.2 package that is refused.
+pub fn unchecked(a: &Ast, file: usize) -> Diagnostics uses alloc {
+    let mut found = diag::diagnostics();
+    each(&mut found, &a, get(&a, file, syn_ast::FILE_ITEMS));
+    found
+}

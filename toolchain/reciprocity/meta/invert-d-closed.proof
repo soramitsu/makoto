@@ -1,0 +1,81 @@
+; Closure concerns every child slot of a live row.
+(def DzClosed (-> MsState Prop)
+  (fn S MsState (Pi x MsWord (-> (McLive S x) (McOlder S (McRow S x))))))
+(thm DzCarry
+  (Pi S MsState U MsState k McKey
+    (-> (McPrefix S U) (McOlder S k) (McOlder U k)))
+  (fn S MsState U MsState k McKey prefix (McPrefix S U) old (McOlder S k)
+    (let keep (McKeep S U prefix)
+    (let rest (fn T MsState (And (McLive T (McR k)) (McLive T (McB k))))
+      (old (McOlder U k)
+        (fn l (McLive S (McL k)) rb (rest S)
+          (pair (McLive U (McL k)) (rest U) (keep (McL k) l)
+            (rb (rest U) (fn r (McLive S (McR k)) b (McLive S (McB k))
+              (pair (McLive U (McR k)) (McLive U (McB k))
+                (keep (McR k) r) (keep (McB k) b)))))))))))
+; Existing handles retain their keys. A newly allocated row
+; already has all its children in the previous state.
+(thm DzCases
+  (Pi S MsState U MsState x MsWord
+    (-> (McExtend S U) (McLive U x)
+        (Or (McLive S x) (McOlder S (McRow U x)))))
+  (fn S MsState U MsState x MsWord step (McExtend S U) live (McLive U x)
+    (right (McPrefix S U)
+      (Pi y MsWord (-> (McLive U y) (Or (McLive S y) (McOlder S (McRow U y)))))
+      step x live)))
+(thm DzRetain
+  (Pi S MsState U MsState x MsWord
+    (-> (McPrefix S U) (McLive S x) (McOlder S (McRow S x)) (McOlder S (McRow U x))))
+  (fn S MsState U MsState x MsWord prefix (McPrefix S U) old (McLive S x)
+    (RwBack (McRow U x) (McRow S x) (McKeyKeep S U prefix x old) (McOlder S))))
+(thm DzOlder
+  (Pi S MsState U MsState
+    (-> (DzClosed S) (McExtend S U)
+        (Pi x MsWord (-> (McLive U x) (McOlder S (McRow U x))))))
+  (fn S MsState U MsState closed (DzClosed S) step (McExtend S U)
+      x MsWord live (McLive U x)
+    (let children (McOlder S (McRow U x))
+      (DzCases S U x step live children
+        (fn old (McLive S x) (DzRetain S U x (McOld S U step) old (closed x old)))
+        (fn added children added)))))
+(thm DzGrow
+  (Pi S MsState U MsState (-> (DzClosed S) (McExtend S U) (DzClosed U)))
+  (fn S MsState U MsState closed (DzClosed S) step (McExtend S U)
+      x MsWord live (McLive U x)
+    (DzCarry S U (McRow U x) (McOld S U step) (DzOlder S U closed step x live))))
+; The initial state identifies every live handle with zero but
+; supplies no facts about zero's children. Keep that exception
+; until the final state, where the premise for zero applies.
+(def DzExcept (-> MsState Prop)
+  (fn S MsState (Pi x MsWord (-> (McLive S x)
+    (Or (McWordEq McZero x) (McOlder S (McRow S x)))))))
+(thm DzNext
+  (Pi S MsState U MsState (-> (DzExcept S) (McExtend S U) (DzExcept U)))
+  (fn S MsState U MsState prev (DzExcept S) step (McExtend S U)
+      x MsWord live (McLive U x)
+    (let prefix (McOld S U step)
+    (let zero (McWordEq McZero x)
+    (let children (McOlder U (McRow U x))
+    (let add (fn prior (McOlder S (McRow U x))
+          (inr zero children (DzCarry S U (McRow U x) prefix prior)))
+      (DzCases S U x step live (Or zero children)
+        (fn old (McLive S x)
+          (prev x old (Or zero children) (inl zero children)
+            (fn known (McOlder S (McRow S x)) (add (DzRetain S U x prefix old known)))))
+        add)))))))
+(thm DzReached
+  (Pi d MsDecode S MsState
+    (-> (PnReach d S) (McOlder S (McRow S McZero)) (DzClosed S)))
+  (fn d MsDecode S MsState reach (PnReach d S) sentinel (McOlder S (McRow S McZero))
+      x MsWord live (McLive S x)
+    (let children (fn y MsWord (McOlder S (McRow S y)))
+      (reach DzExcept
+        (fn T MsState read (McDecode d T)
+            only (Pi z MsWord (-> (McLive T z) (McWordEq McZero z)))
+            y MsWord exists (McLive T y)
+          (inl (McWordEq McZero y) (McOlder T (McRow T y)) (only y exists)))
+        (fn T MsState U MsState prev (DzExcept T) step (McExtend T U) read (McDecode d U)
+          (DzNext T U prev step))
+        x live (children x)
+        (fn eq (McWordEq McZero x) (eq children sentinel))
+        (fn known (children x) known)))))

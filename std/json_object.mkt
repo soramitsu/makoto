@@ -3,11 +3,12 @@ use std::byte_index::sort_unique;
 use std::bytes::append;
 use std::json::end;
 use std::json::member;
+use std::json_string::decode;
 use std::json_value::string;
 
 pub fn checked(data: &[u8]) -> Option<Vec<u8>> {
     let doc = std::json_text::compact(&data)?;
-    if !unique_names(&doc) { return None; }
+    if !nested(&doc) { return None; }
     Some(doc)
 }
 
@@ -83,10 +84,75 @@ pub fn take(cursor: &mut Cursor, name: &[u8]) -> Option<usize> {
     None
 }
 
+// A token holding a quote or an opening bracket is not a JSON scalar.
+fn scalar(doc: &[u8], pos: usize) -> usize {
+    let next = end(&doc, pos);
+    if next <= pos || next > doc.len() { return pos; }
+    for i in pos..next {
+        let c = doc[i];
+        if c == 34 || c == 91 || c == 123 { return pos; }
+    }
+    next
+}
+
+// Check the names in one compact value and return the offset after it.
+// Each object keeps its own names while its values are checked, so the
+// depth of a document does not multiply the work.
+fn distinct(doc: &[u8], pos: usize, fuel: usize) -> Option<usize>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || pos >= doc.len() { return None; }
+    let open = doc[pos];
+    if open == 34 { return Some(end(&doc, pos)); }
+    if open != 91 && open != 123 { return Some(scalar(&doc, pos)); }
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    let mut at = pos + 1;
+    while at < doc.len()
+        decreases doc.len() - at
+    {
+        // The closing bracket is two above the opening one.
+        if at == pos + 1 && doc[at] == open + 2 { return Some(at + 1); }
+        let mut value = at;
+        if open == 123 {
+            value = end(&doc, at);
+            if value <= at || value >= doc.len() || doc[value] != 58 { return None; }
+            let key = decode(&doc[at..value])?;
+            // append would prove its result against a copy of all names.
+            let start = names.len();
+            let room = vec_try_reserve(&mut names, key.len());
+            let ready = vec_try_reserve(&mut keys, 1);
+            if !room || !ready { return None; }
+            vec_extend_from_slice(&mut names, &key);
+            vec_push(&mut keys, Key { start: start, end: names.len(), value: at });
+            value += 1;
+        }
+        let next = distinct(&doc, value, fuel - 1)?;
+        if next <= value || next >= doc.len() { return None; }
+        if doc[next] == open + 2 {
+            let sorted = sort_unique(&names, &mut keys);
+            if !sorted { return None; }
+            return Some(next + 1);
+        }
+        if doc[next] != 44 { return None; }
+        at = next + 1;
+    }
+    None
+}
+
+// Report whether doc is one compact value with unique names. compact
+// accepts at most 512 containers. Allow a final scalar.
+fn nested(doc: &[u8]) -> bool uses alloc {
+    match distinct(&doc, 0, 513) { Some(next) => next == doc.len(), None => false, }
+}
+
 pub fn unique_names(doc: &[u8]) -> bool {
     if doc.len() == 0 { return false; }
-    // An object index covers its direct members. Continue into their
-    // values to check nested objects, skipping each quoted token whole.
+    if nested(&doc) { return true; }
+    // Decide every other input as before. An object index covers its
+    // direct members. Continue into their values to check nested
+    // objects, skipping each quoted token whole.
     let mut at = 0usize;
     while at < doc.len()
         decreases doc.len() - at

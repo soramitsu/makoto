@@ -1,0 +1,191 @@
+
+// The cases of ../runner/prefix.sh, appended to a copy of np_expand.mkt
+// together with the reduction of a row and the projection of the columns.
+// Each case prints one matrix. The copy records why a case ended in the
+// term arena: 0 opposite bounds, 1 no split is left, 2 a selected split,
+// 3 a cycle of differences. No term is read from there.
+
+struct Columns { columns: Vec<u64> }
+const SEE_ANY: u64 = 4;
+fn see_exit(k: u64, t: &mut Terms) uses alloc { push(&mut t.cells,k); }
+
+fn see_number(v: i128) uses io {
+    if v < 0 { print_str("-"); }
+    let mut m = np_num::magnitude(v);
+    let mut digits = [0u8; 40];
+    let mut n = 0usize;
+    while n == 0 || m > 0 { digits[n] = 48+((m%10) as u8); m = m/10; n += 1; }
+    for i in 0usize..n { print_bytes(&digits[n-1-i..n-i]); }
+}
+fn see_rows(b: &Branches, i: usize) uses io {
+    print_str("[");
+    for r in 0usize..b.list[np_rows::BRANCH*i+1] as usize {
+        if r > 0 { print_str(", "); }
+        print_str("[");
+        for c in 0usize..b.list[np_rows::BRANCH*i+2] as usize {
+            if c > 0 { print_str(", "); }
+            see_number(np_rows::cell(&b,i,r,c));
+        }
+        print_str("]");
+    }
+    print_str("]");
+}
+fn see_branches(b: &Branches) uses io {
+    print_str("[");
+    for i in 0usize..np_rows::branch_count(&b) { if i > 0 { print_str(", "); } see_rows(&b,i); }
+    print_str("]\n");
+}
+
+// Signed decimal numbers with one space between them, as pairs of words.
+fn see_cells(text: &[u8], out: &mut Vec<u64>) uses alloc {
+    let mut at = 0usize;
+    while at < text.len() {
+        let negative = text[at] == 45;
+        if negative { at += 1; }
+        // The negative side holds every value.
+        let mut v = 0i128;
+        while at < text.len() && text[at] != 32 {
+            assert text[at] >= 48 && text[at] <= 57;
+            let next = np_num::mul(v,10);
+            let sum = np_num::sub(next.v,(text[at]-48) as i128);
+            assert next.good && sum.good;
+            v = sum.v;
+            at += 1;
+        }
+        if !negative { let own = neg(v); assert own.good; v = own.v; }
+        push(&mut out,low(v));
+        push(&mut out,high(v));
+        at += 1;
+    }
+}
+
+fn see_new(width: usize) -> Formulas uses alloc { let f = Formulas { list: vec_new(), cells: vec_new(), width: width }; f }
+fn see_node(f: &mut Formulas, k: u64, a: u64, b: u64) uses alloc { push(&mut f.list,k); push(&mut f.list,a); push(&mut f.list,b); }
+fn see_atom(f: &mut Formulas, text: &[u8]) uses alloc {
+    let row = f.cells.len()/(2*f.width);
+    see_cells(&text,&mut f.cells);
+    assert f.cells.len() == 2*f.width*(row+1);
+    see_node(&mut f,INEQUALITY,row as u64,0);
+}
+fn see_run(f: &Formulas, pending: &[u64], at: &[u64], reason: u64, t: &mut Terms) uses alloc, io {
+    let selected = np_goal::duplicate(&at);
+    let mut cuts = Cuts { at: selected, used: 0, from: 0, found: 0 };
+    let mut out = np_rows::no_branches();
+    let from = t.cells.len();
+    let ok = expand(&f,&pending,&mut cuts,&mut out,&mut t);
+    assert ok && cuts.used == at.len();
+    let mut seen = reason == SEE_ANY;
+    for i in from..t.cells.len() { if t.cells[i] == reason { seen = true; } }
+    assert seen;
+    see_branches(&out);
+}
+
+// A chain of three differences and a disjunction of two more variables.
+fn see_chain(first: &[u8], second: &[u8], third: &[u8]) -> Formulas uses alloc {
+    let mut f = see_new(6);
+    see_atom(&mut f,&first);
+    see_atom(&mut f,&second);
+    see_atom(&mut f,&third);
+    see_atom(&mut f,b"0 0 0 0 1 0");
+    see_atom(&mut f,b"0 0 0 0 0 1");
+    see_node(&mut f,DISJUNCTION,3,4);
+    f
+}
+fn see_gcd() uses alloc, io {
+    let mut cells: Vec<u64> = vec_new();
+    see_cells(b"-1 2 -4 0 0 0 -3 6 5",&mut cells);
+    see_cells(b"170141183460469231731687303715884105727 -170141183460469231731687303715884105728 0",&mut cells);
+    see_cells(b"-170141183460469231731687303715884105728 0 -170141183460469231731687303715884105728",&mut cells);
+    assert cells.len() == 30;
+    for r in 0usize..5 { see_reduce(&mut cells,6*r,3); }
+    print_str("[");
+    for r in 0usize..5 {
+        if r > 0 { print_str(", "); }
+        print_str("[");
+        for c in 0usize..3 {
+            if c > 0 { print_str(", "); }
+            see_number(join(cells[6*r+2*c],cells[6*r+2*c+1]));
+        }
+        print_str("]");
+    }
+    print_str("]\n");
+}
+// The binders 2 and 7 have the columns 2 and 1, the third column is unused.
+fn see_projections() uses alloc, io {
+    let mut s = Columns { columns: vec_new() };
+    for i in 0usize..8 { push(&mut s.columns,if i == 2 { 2u64 } else if i == 7 { 1u64 } else { 0u64 }); }
+    let mut wide = np_rows::no_branches();
+    open_branch(&mut wide,1,4);
+    see_cells(b"5 2 -3 0",&mut wide.cells);
+    let mut out = np_rows::no_branches();
+    let one = see_project(&s,8,&wide,&mut out);
+    see_branches(&out);
+    let none = np_rows::no_branches();
+    let mut last = np_rows::no_branches();
+    let two = see_project(&s,8,&none,&mut last);
+    assert one && two;
+    see_branches(&last);
+}
+
+pub fn see_cases(t: &mut Terms) uses alloc, io {
+    let none: Vec<u64> = vec_new();
+    let first = [1u64];
+    let mut f = see_new(2);
+    see_atom(&mut f,b"0 1");
+    see_atom(&mut f,b"-1 -1");
+    let both = [0u64,1,1,1];
+    see_run(&f,&both,&none,0,&mut t);
+
+    let mut g = see_new(3);
+    see_atom(&mut g,b"3 2 -3");
+    see_atom(&mut g,b"-4 1 2");
+    let signs = [0u64,0,1,1];
+    see_run(&g,&signs,&none,1,&mut t);
+
+    let mut h = see_new(3);
+    see_atom(&mut h,b"0 1 0");
+    see_atom(&mut h,b"0 0 1");
+    see_node(&mut h,DISJUNCTION,0,1);
+    see_atom(&mut h,b"2 0 1");
+    let split = [2u64,1,3,1];
+    see_run(&h,&split,&first,2,&mut t);
+
+    let cycle = see_chain(b"0 1 -1 0 0 0",b"0 0 1 -1 0 0",b"-1 -1 0 1 0 0");
+    let chain = [5u64,1,0,1,1,1,2,1];
+    see_run(&cycle,&chain,&none,3,&mut t);
+
+    // The opposite of the least coefficient does not exist.
+    let mut extreme = see_new(2);
+    see_atom(&mut extreme,b"-170141183460469231731687303715884105728 -170141183460469231731687303715884105728");
+    let negative = [0u64,0];
+    let mut cuts = Cuts { at: vec_new(), used: 0, from: 0, found: 0 };
+    let mut out = np_rows::no_branches();
+    let refused = !expand(&extreme,&negative,&mut cuts,&mut out,&mut t);
+    assert refused && out.why != 0;
+
+    // A selected split can also come before any inequality is known.
+    let mut e = see_new(3);
+    see_atom(&mut e,b"0 1 0");
+    see_atom(&mut e,b"0 0 1");
+    see_node(&mut e,DISJUNCTION,0,1);
+    let gate = [2u64,1];
+    see_run(&e,&gate,&first,2,&mut t);
+
+    see_gcd();
+    see_projections();
+
+    let feasible = see_chain(b"-1 1 -1 0 0 0",b"0 0 1 -1 0 0",b"0 0 0 1 0 0");
+    see_run(&feasible,&chain,&none,SEE_ANY,&mut t);
+
+    // Constants and gates without an inequality.
+    let mut constants = see_new(2);
+    see_node(&mut constants,CONSTANT,1,0);
+    see_node(&mut constants,NEGATION,0,0);
+    see_node(&mut constants,CONJUNCTION,0,1);
+    see_node(&mut constants,EQUIVALENCE,0,1);
+    let denied = [1u64,0];
+    let mut every = Cuts { at: vec_new(), used: 0, from: 0, found: 0 };
+    let mut rest = np_rows::no_branches();
+    let ok = expand(&constants,&denied,&mut every,&mut rest,&mut t);
+    assert ok && np_rows::branch_count(&rest) == 1;
+}

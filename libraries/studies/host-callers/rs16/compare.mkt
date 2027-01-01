@@ -1,0 +1,855 @@
+// Compare the RS16 library with pinned Rust vectors and an independent encoder.
+//   compare VECTORS
+// VECTORS is conformance/rs16_vectors.txt of iroha_primitives. It prints the
+// number of checks of each kind as JSON. Exit status 1 reports a difference, a
+// missing check or other vectors and 2 a wrong command.
+use reference::Field;
+use reference::Layout;
+use reference::encode;
+use reference::layout;
+use rs16::RecoveryPlan;
+use rs16::Row;
+use rs16::Shape;
+use rs16::SystematicParity;
+use std::bytes::append;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::sha256::hex;
+
+const VECTORS: [u8; 64] = b"f6122cd1ead8aa1829b52e5393bb1911fcd3943dfb437c3c6ad12e9fa2f0ae91";
+const MAX: usize = 18446744073709551615;
+const GUARD: [u8; 4] = [139, 149, 242, 20];
+
+// ---- Checks -----------------------------------------------------------------
+
+const VECTOR: usize = 0;
+const ALL_ROWS: usize = 1;
+const CHECK: usize = 2;
+const CODEWORD: usize = 3;
+const COLUMN_BYTES: usize = 4;
+const COLUMN_TAIL: usize = 5;
+const COMPACT_MASKS: usize = 6;
+const CORRUPT_SURPLUS: usize = 7;
+const EXCESS_MASK: usize = 8;
+const INVALID_RECOVERY: usize = 9;
+const INVALID_SHAPE: usize = 10;
+const INVALID_SYSTEMATIC: usize = 11;
+const NEAR_LIMIT: usize = 12;
+const PADDING_PLAN: usize = 13;
+const PAYLOAD: usize = 14;
+const PAYLOAD_TAIL: usize = 15;
+const RANGE_STATUS: usize = 16;
+const RANGE_VALUES: usize = 17;
+const RECEIVED_FLAGS: usize = 18;
+const RECONSTRUCT: usize = 19;
+const RECOVER: usize = 20;
+const RECOVERY_MASKS: usize = 21;
+const RECOVERY_PLAN: usize = 22;
+const LARGE_FACTORS: usize = 23;
+const SHAPE_STATUS: usize = 24;
+const SHAPE_VALUES: usize = 25;
+const SYSTEMATIC: usize = 26;
+const DIMENSIONS: usize = 27;
+const WIDE_MASKS: usize = 28;
+const WORD_TAIL: usize = 29;
+const WORKSPACE_TAIL: usize = 30;
+
+const EXPECTED: [u64; 31] = [
+    5, 15, 362, 106, 1470, 1894, 190, 364, 9, 5, 3260, 5, 155, 1, 106, 226, 9478, 7106, 226, 226,
+    1532, 1279, 728, 108, 3053, 815, 10, 256, 320, 226, 226,
+];
+
+fn print_label(at: usize) uses io {
+    match at {
+        0 => { print_bytes(b"Rust vectors"); }
+        1 => { print_bytes(b"all rows"); }
+        2 => { print_bytes(b"check"); }
+        3 => { print_bytes(b"codeword"); }
+        4 => { print_bytes(b"column bytes"); }
+        5 => { print_bytes(b"column tail"); }
+        6 => { print_bytes(b"compact masks"); }
+        7 => { print_bytes(b"corrupt surplus"); }
+        8 => { print_bytes(b"excess mask"); }
+        9 => { print_bytes(b"invalid recovery"); }
+        10 => { print_bytes(b"invalid shape"); }
+        11 => { print_bytes(b"invalid systematic"); }
+        12 => { print_bytes(b"near-limit encodings"); }
+        13 => { print_bytes(b"padding plan"); }
+        14 => { print_bytes(b"payload"); }
+        15 => { print_bytes(b"payload tail"); }
+        16 => { print_bytes(b"range status"); }
+        17 => { print_bytes(b"range values"); }
+        18 => { print_bytes(b"received flags"); }
+        19 => { print_bytes(b"reconstruct"); }
+        20 => { print_bytes(b"recover"); }
+        21 => { print_bytes(b"recovery masks"); }
+        22 => { print_bytes(b"recovery plan"); }
+        23 => { print_bytes(b"rejected large factors"); }
+        24 => { print_bytes(b"shape status"); }
+        25 => { print_bytes(b"shape values"); }
+        26 => { print_bytes(b"systematic"); }
+        27 => { print_bytes(b"systematic dimensions"); }
+        28 => { print_bytes(b"wide masks"); }
+        29 => { print_bytes(b"word tail"); }
+        _ => { print_bytes(b"workspace tail"); }
+    }
+}
+
+struct Tally {
+    count: [u64; 31],
+    failed: bool,
+}
+
+// Count one check. Name the first that differs with the numbers of its case.
+fn expect(t: &mut Tally, label: usize, same: bool, case: &[usize]) uses io {
+    t.count[label] = t.count[label] + 1;
+    if !same && !t.failed {
+        t.failed = true;
+        print_label(label);
+        print_bytes(b" differs in");
+        for i in 0usize..case.len() {
+            print_bytes(b" ");
+            print_uint(case[i] as u64);
+        }
+        print_bytes(b"\n");
+    }
+}
+
+fn note(t: &mut Tally, label: usize) {
+    t.count[label] = t.count[label] + 1;
+}
+
+fn report(t: &Tally) -> bool uses io {
+    if t.failed { return false; }
+    let mut same = true;
+    for i in 0usize..31 {
+        if t.count[i] != EXPECTED[i] {
+            same = false;
+            print_bytes(b"Expected ");
+            print_uint(EXPECTED[i]);
+            print_bytes(b" checks of ");
+            print_label(i);
+            print_bytes(b", ran ");
+            print_uint(t.count[i]);
+            print_bytes(b"\n");
+        }
+    }
+    if !same { return false; }
+    for i in 0usize..31 {
+        if i == 0 { print_bytes(b"{\""); } else { print_bytes(b", \""); }
+        print_label(i);
+        print_bytes(b"\": ");
+        print_uint(t.count[i]);
+    }
+    print_bytes(b"}\n");
+    true
+}
+
+// ---- Calls ------------------------------------------------------------------
+
+// The latest plan of each kind serves the calls that follow it.
+struct Plans {
+    systematic: SystematicParity,
+    recovery: RecoveryPlan,
+    checks: bool,
+    recovers: bool,
+}
+
+fn shape_call(payload: usize, k: usize, m: usize, row: usize) -> Option<Shape> {
+    rs16::shape(payload, k, m, row)
+}
+
+fn range_call(s: &Shape, index: usize) -> Option<Row> {
+    rs16::chunk_range(&s, index)
+}
+
+fn systematic_call(p: &mut Plans, k: usize, m: usize) -> bool {
+    let found = rs16::systematic(k, m);
+    match found {
+        Some(plan) => { p.systematic = plan; p.checks = true; }
+        None => { p.checks = false; }
+    }
+    p.checks
+}
+
+fn recovery_call(p: &mut Plans, k: usize, m: usize, mask: u32) -> bool {
+    let found = rs16::recovery(k, m, mask);
+    match found {
+        Some(plan) => { p.recovery = plan; p.recovers = true; }
+        None => { p.recovers = false; }
+    }
+    p.recovers
+}
+
+fn columns_call(p: &Plans, recover: bool, data: &mut [u8], width: usize) -> bool {
+    if recover {
+        assert p.recovers;
+        let done = rs16::recover_columns(&p.recovery, &mut data, width);
+        return done;
+    }
+    assert p.checks;
+    rs16::check_columns(&p.systematic, &data, width)
+}
+
+fn reconstruct_call(
+    s: &Shape,
+    word: &mut [u8],
+    present: &[u8],
+    payload: &mut [u8],
+    work: &mut [u16],
+) -> bool {
+    let done = rs16::reconstruct(&s, &mut word, &present, &mut payload, &mut work);
+    return done;
+}
+
+// ---- Buffers ----------------------------------------------------------------
+
+// std::bytes::equal checks its whole prefix again at every byte.
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    return a == b;
+}
+
+fn put(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = append(&mut out, &data);
+    assert done;
+}
+
+fn fill(out: &mut Vec<u8>, count: usize, byte: u8) uses alloc {
+    let room = vec_try_reserve(&mut out, count);
+    assert room;
+    for i in 0..count { vec_push(&mut out, byte); }
+}
+
+// The bytes from start up to the guard keep their values, and so does the guard.
+fn tail_kept(after: &[u8], before: &[u8], start: usize) -> bool {
+    let end = before.len();
+    if after.len() != end + 4 { return false; }
+    let same = equal(&after[start..end], &before[start..end]);
+    let guarded = equal(&after[end..end + 4], &GUARD);
+    same && guarded
+}
+
+fn smaller(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+fn ones(mask: usize) -> usize {
+    let mut left = mask;
+    let mut count: usize = 0;
+    while left > 0
+        decreases left
+    {
+        count += left % 2;
+        left = left / 2;
+    }
+    count
+}
+
+// ---- Geometry ---------------------------------------------------------------
+
+fn shape_of(s: &Layout) -> Shape {
+    Shape {
+        payload: s.payload,
+        k: s.k,
+        m: s.m,
+        maximum_row: s.row,
+        stripes: s.stripes,
+        terminal_row: s.last,
+        chunks: s.chunks,
+        encoded: s.encoded,
+    }
+}
+
+// Insert four numbers into rows of four in ascending order, once.
+fn insert(rows: &mut Vec<u64>, row: &[u64; 4]) uses alloc {
+    let mut low: usize = 0;
+    let mut high = rows.len() / 4;
+    while low < high
+        decreases high - low
+    {
+        let middle = low + (high - low) / 2;
+        let mut order: u8 = 1;
+        let mut i: usize = 0;
+        while i < 4 && order == 1
+            decreases 4 - i
+        {
+            if rows[4 * middle + i] < row[i] { order = 0; }
+            if rows[4 * middle + i] > row[i] { order = 2; }
+            i += 1;
+        }
+        if order == 1 { return; }
+        if order == 0 { low = middle + 1; } else { high = middle; }
+    }
+    let room = vec_try_reserve(&mut rows, 4);
+    assert room;
+    for i in 0usize..4 { vec_push(&mut rows, 0u64); }
+    let mut at = rows.len();
+    while at > 4 * low + 4
+        decreases at
+    {
+        at -= 1;
+        rows[at] = rows[at - 4];
+    }
+    for i in 0usize..4 { rows[4 * low + i] = row[i]; }
+}
+
+const SIZES: [u64; 12] = [
+    0, 1, 2, 3, 4, 65534, 4294967294, 4294967296, 4294967298, 9223372036854775808,
+    18446744073709551614, 18446744073709551615,
+];
+
+// Data and parity counts in pairs.
+const DIMENSION: [u64; 32] = [
+    0, 1, 1, 0, 1, 1, 2, 2, 3, 2, 4, 2, 16, 16, 1, 65534, 65534, 1, 65535, 1, 65534, 2,
+    18446744073709551615, 1, 1, 18446744073709551615, 4294967297, 1, 1, 4294967297,
+    4294967297, 4294967297,
+];
+
+// Row widths around the word sizes and around the largest one for k or k + m rows.
+fn width_case(at: usize, k: u128, m: u128) -> u128 {
+    let max: u128 = 18446744073709551615;
+    if at < 5 { return SIZES_OF_ROWS[at] as u128; }
+    if at == 5 { return max - 1; }
+    let divisor = if at < 9 { k } else { k + m };
+    max / divisor / 2 * 2 + 2 * ((at % 3) as u128) - 2
+}
+
+const SIZES_OF_ROWS: [u64; 5] = [2, 262144, 4294967294, 4294967296, 4294967298];
+
+// Lengths at one and two full stripes, at the largest encoding and at the ends.
+fn center_case(at: usize, k: u128, m: u128, width: u128) -> u128 {
+    let max: u128 = 18446744073709551615;
+    if at == 0 { return 1; }
+    if at == 1 { return k * width; }
+    if at == 2 { return 2 * k * width; }
+    if at == 3 { return max / (2 * (k + m)) * (2 * k); }
+    max
+}
+
+// Every size with every dimension, then both sides of the largest legal stripe
+// and encoded byte counts. The wide values stay below 2^82.
+fn shape_cases() -> Vec<u64> uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    let max: u128 = 18446744073709551615;
+    for i in 0usize..12 {
+        for d in 0usize..16 {
+            for j in 0usize..12 {
+                let row: [u64; 4] = [SIZES[i], DIMENSION[2 * d], DIMENSION[2 * d + 1], SIZES[j]];
+                insert(&mut rows, &row);
+            }
+        }
+    }
+    for d in 0usize..16 {
+        let k = DIMENSION[2 * d] as u128;
+        let m = DIMENSION[2 * d + 1] as u128;
+        if k > 0 && m > 0 && k + m <= 65535 {
+            for i in 0usize..12 {
+                let width = width_case(i, k, m);
+                if width <= max {
+                    for j in 0usize..15 {
+                        let length = center_case(j / 3, k, m, width) + (j % 3) as u128 - 1;
+                        if length <= max {
+                            let row: [u64; 4] = [length as u64, k as u64, m as u64, width as u64];
+                            insert(&mut rows, &row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return rows;
+}
+
+// Add a number to an ascending list, once.
+fn add_index(list: &mut Vec<u64>, n: usize) uses alloc {
+    let mut at: usize = 0;
+    while at < list.len() && list[at] < n as u64
+        decreases list.len() - at
+    {
+        at += 1;
+    }
+    if at < list.len() && list[at] == n as u64 { return; }
+    let room = vec_try_reserve(&mut list, 1);
+    assert room;
+    vec_push(&mut list, n as u64);
+    let mut last = list.len() - 1;
+    while last > at
+        decreases last
+    {
+        list[last] = list[last - 1];
+        last -= 1;
+    }
+    list[at] = n as u64;
+}
+
+fn range_tests(t: &mut Tally, s: &Layout) uses io, alloc {
+    let shape = shape_of(&s);
+    let n = s.k + s.m;
+    let mut list: Vec<u64> = vec_new();
+    let picked: [usize; 9] = [0, n - 1, n, s.chunks / 2, s.chunks - n, s.chunks - 1, s.chunks, 4294967297, MAX];
+    for i in 0usize..9 { add_index(&mut list, picked[i]); }
+    if s.chunks <= 64 {
+        for i in 0..s.chunks { add_index(&mut list, i); }
+    }
+    for i in 0usize..list.len() {
+        let index = list[i] as usize;
+        let found = range_call(&shape, index);
+        let case: [usize; 5] = [s.payload, s.k, s.m, s.row, index];
+        let present = match found { Some(r) => true, None => false };
+        expect(&mut t, RANGE_STATUS, present == (index < s.chunks), &case);
+        if index < s.chunks {
+            let stripe = index / n;
+            let size = if stripe + 1 == s.stripes { s.last } else { s.row };
+            let start = stripe * n * s.row + index % n * size;
+            let right = match found { Some(r) => r.start == start && r.end == start + size, None => false };
+            expect(&mut t, RANGE_VALUES, right, &case);
+        }
+    }
+    // One changed bit in each value that follows from the other four.
+    for field in 0usize..4 {
+        let mut changed = shape;
+        if field == 0 { changed.stripes = changed.stripes ^ 1; }
+        if field == 1 { changed.terminal_row = changed.terminal_row ^ 1; }
+        if field == 2 { changed.chunks = changed.chunks ^ 1; }
+        if field == 3 { changed.encoded = changed.encoded ^ 1; }
+        let found = range_call(&changed, 0);
+        let refused = match found { Some(r) => false, None => true };
+        let case: [usize; 5] = [s.payload, s.k, s.m, s.row, 4 + field];
+        expect(&mut t, INVALID_SHAPE, refused, &case);
+    }
+}
+
+fn shape_tests(t: &mut Tally) uses io, alloc {
+    let rows = shape_cases();
+    for i in 0usize..rows.len() / 4 {
+        let case: [usize; 4] = [
+            rows[4 * i] as usize, rows[4 * i + 1] as usize, rows[4 * i + 2] as usize, rows[4 * i + 3] as usize,
+        ];
+        let wanted = layout(case[0], case[1], case[2], case[3]);
+        let found = shape_call(case[0], case[1], case[2], case[3]);
+        let present = match found { Some(s) => true, None => false };
+        match wanted {
+            Some(s) => {
+                expect(&mut t, SHAPE_STATUS, present, &case);
+                if s.encoded > MAX - 131070 { note(&mut t, NEAR_LIMIT); }
+                let right = match found { Some(x) => x == shape_of(&s), None => false };
+                expect(&mut t, SHAPE_VALUES, right, &case);
+                range_tests(&mut t, &s);
+            }
+            None => {
+                expect(&mut t, SHAPE_STATUS, !present, &case);
+                if case[1] > 4294967296 && case[3] > 4294967296 && case[3] % 2 == 0 {
+                    note(&mut t, LARGE_FACTORS);
+                }
+            }
+        }
+    }
+}
+
+// ---- Columns ----------------------------------------------------------------
+
+const WHOLE: usize = 0;
+const SHORT: usize = 1;
+const EXTRA: usize = 2;
+
+// Check or recover one stripe. EXTENT leaves out the last byte or passes the
+// guard bytes too. An accepted recovery gives the bytes of WANTED.
+fn columns(
+    t: &mut Tally,
+    p: &Plans,
+    data: &[u8],
+    width: usize,
+    recover: bool,
+    accepted: bool,
+    wanted: &[u8],
+    extent: usize,
+    case: &[usize],
+) uses io, alloc {
+    let mut buffer: Vec<u8> = vec_new();
+    put(&mut buffer, &data);
+    put(&mut buffer, &GUARD);
+    let size = data.len();
+    let mut length = size;
+    if extent == SHORT { length = size - 1; }
+    if extent == EXTRA { length = size + 4; }
+    let status = columns_call(&p, recover, &mut buffer[0..length], width);
+    let label = if recover { RECOVER } else { CHECK };
+    expect(&mut t, label, status == accepted, &case);
+    let end = smaller(length, size);
+    expect(&mut t, COLUMN_TAIL, tail_kept(&buffer, &data, end), &case);
+    if recover && accepted {
+        let same = equal(&buffer[0..size], &wanted);
+        expect(&mut t, COLUMN_BYTES, same, &case);
+    }
+    if !recover {
+        let same = equal(&buffer[0..size], &data);
+        expect(&mut t, COLUMN_BYTES, same, &case);
+    }
+}
+
+// Reconstruct a whole codeword. SHORT is the argument that is one too small, 4
+// for none or 5 to pass the guards of all of them.
+fn rebuild(
+    t: &mut Tally,
+    s: &Layout,
+    data: &[u8],
+    present: &[u8],
+    accepted: bool,
+    payload: &[u8],
+    full: &[u8],
+    short: usize,
+) uses io, alloc {
+    let mut word: Vec<u8> = vec_new();
+    put(&mut word, &data);
+    put(&mut word, &GUARD);
+    let mut received: Vec<u8> = vec_new();
+    put(&mut received, &present);
+    put(&mut received, &GUARD);
+    let mut blank: Vec<u8> = vec_new();
+    fill(&mut blank, s.payload, 165);
+    let mut output: Vec<u8> = vec_new();
+    put(&mut output, &blank);
+    put(&mut output, &GUARD);
+    // At most 16 data rows need four words each. One more word is the guard.
+    let mut work = [0u16; 65];
+    let words = 4 * s.k;
+    assert words <= 64;
+    work[words] = 43605;
+    let mut lengths: [usize; 4] = [data.len(), present.len(), s.payload, words];
+    if short < 4 { lengths[short] = lengths[short] - 1; }
+    if short == 5 { lengths = [word.len(), received.len(), output.len(), words + 1]; }
+    let shape = shape_of(&s);
+    let status = reconstruct_call(
+        &shape,
+        &mut word[0..lengths[0]],
+        &received[0..lengths[1]],
+        &mut output[0..lengths[2]],
+        &mut work[0..lengths[3]],
+    );
+    let case: [usize; 6] = [s.payload, s.k, s.m, s.row, short, ones_in(&present)];
+    expect(&mut t, RECONSTRUCT, status == accepted, &case);
+    expect(&mut t, RECEIVED_FLAGS, tail_kept(&received, &present, 0), &case);
+    expect(&mut t, WORD_TAIL, tail_kept(&word, &data, smaller(data.len(), lengths[0])), &case);
+    expect(&mut t, PAYLOAD_TAIL, tail_kept(&output, &blank, smaller(s.payload, lengths[2])), &case);
+    let mut kept = work[words] == 43605;
+    if lengths[3] < words && work[lengths[3]] != 0 { kept = false; }
+    expect(&mut t, WORKSPACE_TAIL, kept, &case);
+    if accepted {
+        let paid = equal(&output[0..s.payload], &payload);
+        expect(&mut t, PAYLOAD, paid, &case);
+        let coded = equal(&word[0..data.len()], &full);
+        expect(&mut t, CODEWORD, coded, &case);
+    }
+}
+
+fn ones_in(present: &[u8]) -> usize {
+    let mut count: usize = 0;
+    for i in 0usize..present.len() { if present[i] == 1 { count += 1; } }
+    count
+}
+
+fn erase(data: &mut [u8], start: usize, end: usize, byte: u8) {
+    for i in start..end { data[i] = byte; }
+}
+
+// Check both ends of the source index range for every supported layout. Two
+// field symbols per row compare each plan without reading its private table.
+fn plan_tests(t: &mut Tally, p: &mut Plans, f: &Field) uses io, alloc {
+    let width: usize = 4;
+    for k in 1usize..17 {
+        for m in 1usize..17 {
+            let n = k + m;
+            let mut payload: Vec<u8> = vec_new();
+            for i in 0..k * width {
+                let byte: [u8; 1] = [((17 * k + 29 * m + 73 * i) % 256) as u8];
+                put(&mut payload, &byte);
+            }
+            let mut stripe: Vec<u8> = vec_new();
+            let encoded = encode(&f, &payload, k, m, width, &mut stripe);
+            let case: [usize; 2] = [k, m];
+            let planned = systematic_call(&mut p, k, m);
+            expect(&mut t, DIMENSIONS, encoded && planned, &case);
+            columns(&mut t, &p, &stripe, width, false, true, &stripe, WHOLE, &case);
+            let first = (1usize << (k as u32)) - 1;
+            let last = first << (m as u32);
+            let mut masks: [usize; 5] = [first, last, (1usize << (n as u32)) - 1, last & (last - 1), 0];
+            let mut count: usize = 4;
+            if n < 32 {
+                masks[4] = first | (1usize << (n as u32));
+                count = 5;
+            }
+            for i in 0..count {
+                let mask = masks[i];
+                let valid = mask >> (n as u32) == 0 && ones(mask) >= k;
+                let masked: [usize; 3] = [k, m, mask];
+                let accepted = recovery_call(&mut p, k, m, mask as u32);
+                expect(&mut t, RECOVERY_MASKS, accepted == valid, &masked);
+                if valid {
+                    let mut data: Vec<u8> = vec_new();
+                    put(&mut data, &stripe);
+                    for row in 0..n {
+                        if (mask >> (row as u32)) & 1 == 0 {
+                            erase(&mut data, row * width, (row + 1) * width, 237);
+                        }
+                    }
+                    columns(&mut t, &p, &data, width, true, true, &stripe, WHOLE, &masked);
+                }
+            }
+        }
+    }
+}
+
+const MASKS: [usize; 10] = [
+    0, 0x7fff, 0xfffe0000, 0xffff, 0xffff0000, 0x80007fff, 0xaaaaaaaa, 0x55555555, 0x0f0f0f0f, 0xffffffff,
+];
+
+// Exercise every stripe of a codeword. A compact one has a payload to rebuild.
+fn exercise(
+    t: &mut Tally,
+    p: &mut Plans,
+    s: &Layout,
+    full: &[u8],
+    compact: bool,
+    payload: &[u8],
+) uses io, alloc {
+    let k = s.k;
+    let m = s.m;
+    let n = k + m;
+    let size: [usize; 2] = [k, m];
+    let planned = systematic_call(&mut p, k, m);
+    expect(&mut t, SYSTEMATIC, planned, &size);
+    if n < 32 {
+        let excess = recovery_call(&mut p, k, m, ((1usize << ((n + 1) as u32)) - 1) as u32);
+        expect(&mut t, EXCESS_MASK, !excess, &size);
+    }
+    for i in 0..s.stripes {
+        let width = if i + 1 == s.stripes { s.last } else { s.row };
+        let base = i * n * s.row;
+        let mut stripe: Vec<u8> = vec_new();
+        put(&mut stripe, &full[base..base + n * width]);
+        let case: [usize; 4] = [k, m, width, i];
+        columns(&mut t, &p, &stripe, width, false, true, &stripe, WHOLE, &case);
+        let mut damaged: Vec<u8> = vec_new();
+        put(&mut damaged, &stripe);
+        damaged[n * width - 1] = damaged[n * width - 1] ^ 1;
+        columns(&mut t, &p, &damaged, width, false, false, b"", WHOLE, &case);
+        let ready = recovery_call(&mut p, k, m, ((1usize << (n as u32)) - 1) as u32);
+        expect(&mut t, ALL_ROWS, ready, &case);
+        for kind in 0usize..2 {
+            let recover = kind == 1;
+            let widths: [usize; 3] = [0, width - 1, MAX - 1];
+            for j in 0usize..3 {
+                let invalid: [usize; 5] = [k, m, width, i, widths[j]];
+                columns(&mut t, &p, &stripe, widths[j], recover, false, b"", WHOLE, &invalid);
+            }
+            columns(&mut t, &p, &stripe, width, recover, false, b"", SHORT, &case);
+            columns(&mut t, &p, &stripe, width, recover, true, &stripe, EXTRA, &case);
+        }
+    }
+    let count = if n < 32 { 1usize << (n as u32) } else { 10usize };
+    for at in 0..count {
+        let mut mask = at;
+        if n == 32 { mask = MASKS[at]; }
+        let enough = ones(mask) >= k;
+        let mut present: Vec<u8> = vec_new();
+        let mut word: Vec<u8> = vec_new();
+        for i in 0..s.stripes {
+            let width = if i + 1 == s.stripes { s.last } else { s.row };
+            let base = i * n * s.row;
+            let mut stripe: Vec<u8> = vec_new();
+            put(&mut stripe, &full[base..base + n * width]);
+            let mut data: Vec<u8> = vec_new();
+            put(&mut data, &stripe);
+            // Rotate the available set independently in each compact stripe.
+            let mut available: usize = 0;
+            for r in 0..n {
+                let keep = (mask >> (((r + i) % n) as u32)) & 1;
+                available = available | (keep << (r as u32));
+                let flag: [u8; 1] = [keep as u8];
+                put(&mut present, &flag);
+                if keep == 0 { erase(&mut data, r * width, (r + 1) * width, 239); }
+            }
+            put(&mut word, &data);
+            let case: [usize; 5] = [k, m, width, i, available];
+            let planned = recovery_call(&mut p, k, m, available as u32);
+            expect(&mut t, RECOVERY_PLAN, planned == enough, &case);
+            if enough {
+                columns(&mut t, &p, &data, width, true, true, &stripe, WHOLE, &case);
+                // Change each surplus row at its first and last byte in turn.
+                let mut seen: usize = 0;
+                for r in 0..n {
+                    let kept = (available >> (r as u32)) & 1 == 1;
+                    if kept { seen += 1; }
+                    if kept && seen > k {
+                        for side in 0usize..2 {
+                            let offset = if side == 0 { r * width } else { (r + 1) * width - 1 };
+                            data[offset] = data[offset] ^ 1;
+                            let changed: [usize; 6] = [k, m, width, i, available, offset];
+                            columns(&mut t, &p, &data, width, true, false, b"", WHOLE, &changed);
+                            data[offset] = data[offset] ^ 1;
+                            note(&mut t, CORRUPT_SURPLUS);
+                        }
+                    }
+                }
+            }
+        }
+        if compact {
+            rebuild(&mut t, &s, &word, &present, enough, &payload, &full, 4);
+            note(&mut t, COMPACT_MASKS);
+        } else {
+            note(&mut t, WIDE_MASKS);
+        }
+    }
+}
+
+// ---- Vectors ----------------------------------------------------------------
+
+fn space(text: &[u8], start: usize, byte: u8) -> usize {
+    let mut at = start;
+    while at < text.len() && text[at] != byte
+        decreases text.len() - at
+    {
+        at += 1;
+    }
+    at
+}
+
+// One vector has a payload length, both row counts, the row width and the codeword.
+fn vector(t: &mut Tally, p: &mut Plans, f: &Field, line: &[u8]) -> bool uses io, alloc {
+    let mut numbers: [usize; 4] = [0; 4];
+    let mut at: usize = 0;
+    for i in 0usize..4 {
+        let end = space(&line, at, 32);
+        if end == line.len() { return false; }
+        let value = canonical_u64(&line[at..end]);
+        match value { Some(n) => { numbers[i] = n as usize; } None => { return false; } }
+        at = end + 1;
+    }
+    let decoded = decode(&line[at..line.len()]);
+    let expected: Vec<u8> = match decoded { Some(bytes) => bytes, None => { return false; } };
+    let shaped = layout(numbers[0], numbers[1], numbers[2], numbers[3]);
+    let s = match shaped { Some(found) => found, None => { return false; } };
+    if s.payload > 4096 || s.k > 16 || s.m > 16 { return false; }
+    let mut payload: Vec<u8> = vec_new();
+    for i in 0..s.payload {
+        let byte: [u8; 1] = [((19 + i * 73) % 256) as u8];
+        put(&mut payload, &byte);
+    }
+    let mut full: Vec<u8> = vec_new();
+    for i in 0..s.stripes {
+        let width = if i + 1 == s.stripes { s.last } else { s.row };
+        let start = i * s.k * s.row;
+        let end = smaller(start + s.k * s.row, s.payload);
+        let done = encode(&f, &payload[start..end], s.k, s.m, width, &mut full);
+        if !done { return false; }
+    }
+    let same = equal(&full, &expected);
+    expect(&mut t, VECTOR, same, &numbers);
+    exercise(&mut t, &mut p, &s, &full, true, &payload);
+    let mut present: Vec<u8> = vec_new();
+    fill(&mut present, s.chunks, 1);
+    rebuild(&mut t, &s, &full, &present, true, &payload, &full, 5);
+    for short in 0usize..4 { rebuild(&mut t, &s, &full, &present, false, b"", b"", short); }
+    present[s.chunks - 1] = 2;
+    rebuild(&mut t, &s, &full, &present, false, b"", b"", 4);
+    present[s.chunks - 1] = 1;
+    let mut damaged: Vec<u8> = vec_new();
+    put(&mut damaged, &full);
+    damaged[s.encoded - 1] = damaged[s.encoded - 1] ^ 1;
+    rebuild(&mut t, &s, &damaged, &present, false, b"", b"", 4);
+    true
+}
+
+const REFUSED: [usize; 10] = [0, 1, 1, 0, 17, 1, 1, 17, 18446744073709551615, 18446744073709551615];
+
+fn run(t: &mut Tally, p: &mut Plans, f: &Field, vectors: &[u8]) -> bool uses io, alloc {
+    shape_tests(&mut t);
+    plan_tests(&mut t, &mut p, &f);
+    for i in 0usize..5 {
+        let case: [usize; 2] = [REFUSED[2 * i], REFUSED[2 * i + 1]];
+        let first = systematic_call(&mut p, case[0], case[1]);
+        expect(&mut t, INVALID_SYSTEMATIC, !first, &case);
+        let second = recovery_call(&mut p, case[0], case[1], 4294967295);
+        expect(&mut t, INVALID_RECOVERY, !second, &case);
+    }
+    let mut at: usize = 0;
+    while at < vectors.len()
+        decreases vectors.len() - at
+    {
+        let end = space(&vectors, at, 10);
+        let read = vector(&mut t, &mut p, &f, &vectors[at..end]);
+        if !read { return false; }
+        if end == vectors.len() { at = end; } else { at = end + 1; }
+    }
+    // Keep parity consistent while violating the terminal zero-padding rule.
+    let case: [usize; 2] = [1, 1];
+    let mut padded: Vec<u8> = vec_new();
+    let small = encode(&f, b"\x13\x01", 1, 1, 2, &mut padded);
+    let planned = systematic_call(&mut p, 1, 1);
+    expect(&mut t, PADDING_PLAN, small && planned, &case);
+    columns(&mut t, &p, &padded, 2, false, true, &padded, WHOLE, &case);
+    let one = layout(1, 1, 1, 4);
+    match one {
+        Some(s) => { rebuild(&mut t, &s, &padded, b"\x01\x01", false, b"", b"", 4); }
+        None => { return false; }
+    }
+    let maximum: usize = 262144;
+    let mut payload: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut payload, 4 * maximum);
+    if !room { return false; }
+    for i in 0..4 * maximum { vec_push(&mut payload, ((19 + 73 * i + i / 4093) % 256) as u8); }
+    let mut wide: Vec<u8> = vec_new();
+    let encoded = encode(&f, &payload, 4, 2, maximum, &mut wide);
+    if !encoded { return false; }
+    let widths: [usize; 5] = [2, 8190, 8192, 8194, maximum];
+    for i in 0usize..5 {
+        let width = widths[i];
+        let mut window: Vec<u8> = vec_new();
+        for row in 0usize..6 { put(&mut window, &wide[row * maximum..row * maximum + width]); }
+        let shaped = layout(4 * width, 4, 2, width);
+        match shaped {
+            Some(s) => { exercise(&mut t, &mut p, &s, &window, false, b""); }
+            None => { return false; }
+        }
+    }
+    true
+}
+
+fn main() -> u8 uses io, alloc, env, fs {
+    let mut spare = [0u8; 8];
+    if os_arg(2, &mut spare) != -2 {
+        print_bytes(b"usage: compare VECTORS\n");
+        return 2;
+    }
+    let given = read_argument(1, 65536);
+    let vectors: Vec<u8> = match given {
+        Some(data) => data,
+        None => {
+            print_bytes(b"usage: compare VECTORS\n");
+            return 2;
+        }
+    };
+    let digest = hex(&vectors);
+    let pinned = equal(&digest, &VECTORS);
+    if !pinned {
+        print_bytes(b"Expected the pinned conformance/rs16_vectors.txt\n");
+        return 1;
+    }
+    let f = reference::field();
+    if !f.ok {
+        print_bytes(b"Expected a generator of the nonzero field elements\n");
+        return 1;
+    }
+    let mut t = Tally { count: [0; 31], failed: false };
+    let checks = match rs16::systematic(1, 1) { Some(plan) => plan, None => { return 1; } };
+    let recovers = match rs16::recovery(1, 1, 1) { Some(plan) => plan, None => { return 1; } };
+    let mut p = Plans { systematic: checks, recovery: recovers, checks: false, recovers: false };
+    let done = run(&mut t, &mut p, &f, &vectors);
+    if !done {
+        print_bytes(b"The comparison did not finish\n");
+        return 1;
+    }
+    let same = report(&t);
+    if same { 0 } else { 1 }
+}

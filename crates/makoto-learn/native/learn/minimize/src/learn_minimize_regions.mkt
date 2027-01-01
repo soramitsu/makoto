@@ -1,0 +1,595 @@
+use learn_failure::{cloned, put};
+use learn_minimize_block::Probe;
+use learn_minimize_block_costs::{at, high, low};
+use learn_minimize_block_number::{delta, magnitude};
+use learn_minimize_block_table::lowered;
+use learn_minimize_block_visited::point;
+use learn_minimize_neighbor::lost;
+use learn_minimize_proposal::perturb;
+use learn_minimize_regions_profile::Knot;
+use ml_real::{INFINITY, NAN, compare, is_nan, max};
+
+/// Up to this many axes, search each one before the first descent. That finds the better wells
+/// early. In larger boxes it delays the descent too long if the cost is smooth.
+const OPENING: usize = 16;
+
+/// `x`, unless it was measured before.
+fn fresh(model: &Surrogate, seen: &Visited, x: Vec<u128>) -> Option<Point> {
+    let p = point(x);
+    if seen.contains(&model.observations, &p.input, p.key) {
+        return None;
+    }
+    Some(p)
+}
+
+/// Coordinate `j` of row `i`. Outside the log it is 0.
+fn coordinate(model: &Surrogate, i: usize, j: usize) -> u128 {
+    if i < model.observations.len() && j < model.observations[i].input.len() {
+        return model.observations[i].input[j];
+    }
+    0
+}
+
+/// The gain of a turn and its gain per call.
+#[derive(Copy)]
+struct Yield {
+    gain: f64,
+    rate: f64,
+}
+
+/// A profile and the point to measure for it.
+struct Choice {
+    profile: usize,
+    point: Point,
+}
+
+/// The slope of an axis that the block fit measured, or a NaN.
+fn slope_of(slopes: &[f64], axis: usize) -> f64 {
+    if axis < slopes.len() { slopes[axis] } else { NAN }
+}
+
+/// Keep at least half of the slope known before. A NaN stands for none.
+fn steepen(slopes: &mut [f64], j: usize, slope: f64) {
+    if j < slopes.len() {
+        slopes[j] = max(slope, 0.5 * slopes[j]);
+    }
+}
+
+/// Bring every profile up to date with the incumbent `home`.
+fn refresh(
+    profiles: &mut [Profile],
+    model: &Surrogate,
+    slopes: &[f64],
+    moved: bool,
+    home: usize,
+    line: usize,
+    range: f64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..profiles.len() {
+        let axis: usize = profiles[i].axis;
+        if moved {
+            profiles[i].rebase(coordinate(&model, home, axis), line)?;
+        }
+        let known = slope_of(&slopes, axis);
+        profiles[i].slope = if !is_nan(known) {
+            known
+        } else if profiles[i].knots.len() > 1 {
+            0.0
+        } else {
+            range / magnitude(profiles[i].max)
+        };
+        profiles[i].plan();
+    }
+    Ok(())
+}
+
+/// Enter the measurement of the axis that profile `p` chose.
+fn enter(p: &mut Profile, known: f64, at: u128, cost: f64, line: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if is_nan(known) {
+        // The profile now has a measured slope of its own.
+        p.slope = 0.0;
+    }
+    p.learn(Knot { at: at, cost: cost, line: line })
+}
+
+/// Express the knots relative to a new incumbent on the same axis. Only this axis moved, so its
+/// own knots stay on the same line, which has a new number.
+fn relocate(knots: &mut [Knot], cost: f64, line: usize) {
+    for i in 0..knots.len() {
+        knots[i].cost = knots[i].cost - cost;
+        if knots[i].line == line {
+            knots[i].line = line +% 1;
+        }
+    }
+}
+
+/// The first profile with the largest gain above `least`.
+fn richest(profiles: &[Profile], least: f64) -> Option<usize>
+    ensures match result {
+        Some(i) => i < profiles.len(),
+        None => true,
+    }
+{
+    let mut best: usize = profiles.len();
+    let mut gain = 0.0;
+    for i in 0..profiles.len()
+        invariant best <= profiles.len()
+    {
+        let g = profiles[i].gain;
+        if g > least && (best == profiles.len() || compare(g, gain) > 0) {
+            best = i;
+            gain = g;
+        }
+    }
+    if best < profiles.len() { Some(best) } else { None }
+}
+
+/// Move coordinate `axis` to `to`.
+fn shift(x: &mut [u128], axis: usize, to: u128) {
+    if axis < x.len() {
+        x[axis] = to;
+    }
+}
+
+/// Forget the offer of a profile until it changes.
+fn dismiss(profiles: &mut [Profile], i: usize) {
+    if i < profiles.len() {
+        profiles[i].gain = 0.0;
+    }
+}
+
+/// The most promising point on any axis through `home` that was not measured before.
+fn offered(
+    profiles: &mut [Profile],
+    model: &Surrogate,
+    home: usize,
+    least: f64,
+    seen: &Visited,
+) -> Result<Option<Choice>, Failure>
+    uses alloc
+{
+    if home >= model.observations.len() {
+        return Err(lost());
+    }
+    for _again in 0..profiles.len() {
+        let found: Option<usize> = richest(&profiles, least);
+        let i: usize = match found {
+            Some(k) => k,
+            None => {
+                return Ok(None);
+            }
+        };
+        if i >= profiles.len() {
+            return Err(lost());
+        }
+        let mut x = cloned(&model.observations[home].input)?;
+        shift(&mut x, profiles[i].axis, profiles[i].next);
+        let p = fresh(&model, &seen, x);
+        if let Some(q) = p {
+            return Ok(Some(Choice { profile: i, point: q }));
+        }
+        // Already measured. Wait for this profile to change.
+        dismiss(&mut profiles, i);
+    }
+    Ok(None)
+}
+
+impl Regions {
+    pub fn new() -> Regions {
+        Regions {
+            turn: Turn::Descend,
+            path: None,
+            chosen: None,
+            home: 0,
+            opened: 0,
+            begin: 0,
+            review: 0,
+            reference: None,
+            alternate: false,
+            arriving: false,
+            pass: 0,
+            first: 0,
+            from: 0,
+            descent: 0.0,
+            lines: None,
+            running: false,
+            trail: vec_new(),
+            slopes: vec_new(),
+            profiles: vec_new(),
+            origin: None,
+            line: 0,
+        }
+    }
+
+    /// Start counting progress from this incumbent.
+    fn arrive(&mut self, model: &Surrogate, opened: usize, home: usize, axes: usize) -> Result<
+        (),
+        Failure,
+    >
+        uses alloc
+    {
+        self.opened = opened;
+        self.home = home;
+        self.begin = model.costs.len();
+        self.review = axes *% 2;
+        self.reference = None;
+        self.first = self.begin;
+        self.from = at(&model.costs, home);
+        self.lines = None;
+        self.running = false;
+        let mut trail: Vec<usize> = vec_new();
+        put(&mut trail, home)?;
+        self.trail = trail;
+        if axes > OPENING {
+            self.turn = Turn::Descend;
+            return Ok(());
+        }
+        // Nothing to beat yet, so stop at the end of the trial.
+        self.descent = INFINITY;
+        self.prepare(&model)?;
+        self.chosen = None;
+        self.turn = Turn::Axes;
+        Ok(())
+    }
+
+    /// Compare the region's cost when its call count doubles. Close it if the latest half
+    /// contributed less than 1% of its improvement.
+    fn exhausted(&mut self, costs: &[u128]) -> bool {
+        let calls: usize = costs.len() -% self.begin;
+        if calls < self.review {
+            return false;
+        }
+        self.review = calls *% 2;
+        let now: u128 = at(&costs, self.home);
+        let total: u128 = lowered(at(&costs, self.opened), now);
+        let before: Option<u128> = self.reference;
+        self.reference = Some(now);
+        match before {
+            Some(b) => magnitude(lowered(b, now)) <= 0.01 * magnitude(total),
+            None => false,
+        }
+    }
+
+    /// Gain per call since the turn began, then restart the count.
+    fn settle(&mut self, costs: &[u128]) -> Yield {
+        let count: usize = costs.len();
+        let now: u128 = at(&costs, self.home);
+        let gain = magnitude(lowered(self.from, now));
+        let calls: usize = count -% self.first;
+        self.first = count;
+        self.from = now;
+        Yield { gain: gain, rate: gain / ((if calls < 1 { 1 } else { calls }) as% f64) }
+    }
+
+    /// The improvement of the region since its first observation.
+    fn total(&self, costs: &[u128]) -> u128 {
+        lowered(at(&costs, self.opened), at(&costs, self.home))
+    }
+
+    /// The block fit measures one axis at a time from a common anchor. Keep the slopes so that
+    /// axes without a response never cost a line search.
+    fn note(&mut self, blocks: &Blocks, model: &Surrogate) -> Result<(), Failure>
+        uses alloc
+    {
+        let n: usize = model.costs.len();
+        let probed: Option<Probe> = blocks.probed(n, self.home);
+        let p: Probe = match probed {
+            Some(q) => q,
+            None => {
+                return Ok(());
+            }
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let x: u128 = coordinate(&model, p.anchor, p.axis);
+        let y: u128 = coordinate(&model, n - 1, p.axis);
+        if x != y {
+            if self.slopes.len() != model.spans.len() {
+                self.slopes = learn_failure::made(model.spans.len(), NAN)?;
+            }
+            let rise = delta(at(&model.costs, n - 1), at(&model.costs, p.anchor));
+            steepen(&mut self.slopes, p.axis, f64_abs(rise / delta(y, x)));
+        }
+        Ok(())
+    }
+
+    /// Bring the profiles up to date before a search along single axes.
+    fn prepare(&mut self, model: &Surrogate) -> Result<(), Failure>
+        uses alloc
+    {
+        if self.profiles.len() == 0 {
+            for j in 0..model.spans.len() {
+                if model.spans[j] != 0 {
+                    let p = Profile {
+                        axis: j,
+                        max: model.spans[j],
+                        home: 0,
+                        knots: vec_new(),
+                        slope: 0.0,
+                        gain: 0.0,
+                        next: 0,
+                    };
+                    put(&mut self.profiles, p)?;
+                }
+            }
+        }
+        let moved: bool = self.origin != Some(self.home);
+        self.origin = Some(self.home);
+        if moved {
+            self.line = self.line +% 1;
+        }
+        // Before any probe of an axis, let it explain the first differences.
+        let range = magnitude(lowered(high(&model.costs, 0, 3), low(&model.costs, 0, 3)));
+        refresh(&mut self.profiles, &model, &self.slopes, moved, self.home, self.line, range)
+    }
+
+    /// Learn from the last measurement, which profile `i` asked for.
+    fn absorb(&mut self, model: &Surrogate, i: usize) -> Result<(), Failure>
+        uses alloc
+    {
+        let n: usize = model.costs.len();
+        let origin: usize = match self.origin {
+            Some(o) => o,
+            None => {
+                return Err(lost());
+            }
+        };
+        if n == 0 || i >= self.profiles.len() {
+            return Err(lost());
+        }
+        let axis: usize = self.profiles[i].axis;
+        let to: u128 = coordinate(&model, n - 1, axis);
+        let cost = delta(at(&model.costs, n - 1), at(&model.costs, origin));
+        let known = slope_of(&self.slopes, axis);
+        let line: usize = self.line;
+        let moved: bool = self.home != origin;
+        absorbed(&mut self.profiles, i, known, to, cost, line, moved)?;
+        if moved {
+            self.line = line +% 1;
+            self.origin = Some(self.home);
+        }
+        Ok(())
+    }
+
+    /// Spend each call on the axis that promises the largest improvement.
+    fn probe(&mut self, model: &Surrogate, axes: usize, seen: &Visited) -> Result<
+        Option<Choice>,
+        Failure,
+    >
+        uses alloc
+    {
+        let used: usize = model.costs.len() -% self.first;
+        let gain = magnitude(lowered(self.from, at(&model.costs, self.home)));
+        // After about two probes per axis, continue only while this beats the last descent.
+        let trial: usize = (axes +% 1) *% 2;
+        if used >= trial *% 2 || (used >= trial && gain <= self.descent * (used as% f64)) {
+            return Ok(None);
+        }
+        let total: u128 = self.total(&model.costs);
+        let least = 0.0005 * magnitude(if total < 1 { 1 } else { total });
+        offered(&mut self.profiles, &model, self.home, least, &seen)
+    }
+
+    /// The next point along the path, unless it was measured before.
+    fn follow(&mut self, model: &Surrogate, seen: &Visited) -> Result<Option<Point>, Failure>
+        uses alloc
+    {
+        let taken = mem_replace(&mut self.path, None);
+        match taken {
+            None => Ok(None),
+            Some(p) => {
+                let mut own = p;
+                let found = own.next(&model)?;
+                self.path = Some(own);
+                match found {
+                    Some(x) => Ok(fresh(&model, &seen, x)),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
+    /// Choose what follows the extension of a path.
+    fn after_path(&mut self, model: &Surrogate) -> Result<(), Failure>
+        uses alloc
+    {
+        self.path = None;
+        let y: Yield = self.settle(&model.costs);
+        self.descent = y.rate;
+        // Keep descending while it beats the axis search. Before trying one, wait for a pass to
+        // add little.
+        let productive: bool = match self.lines {
+            Some(r) => y.rate > r,
+            None => y.gain > 0.125 * magnitude(self.total(&model.costs)),
+        };
+        if productive {
+            self.turn = Turn::Descend;
+            return Ok(());
+        }
+        self.prepare(&model)?;
+        self.chosen = None;
+        self.turn = Turn::Axes;
+        Ok(())
+    }
+
+    /// One step of a descent by blocks, up to the end of a sweep.
+    fn descend(
+        &mut self,
+        blocks: &mut Blocks,
+        model: &Surrogate,
+        best: usize,
+        rng: &mut u64,
+        seen: &Visited,
+    ) -> Result<Step, Failure>
+        uses alloc
+    {
+        if !(self.running && blocks.pass_over()) {
+            self.running = true;
+            let found = blocks.next(&model, self.home, &mut rng, &seen)?;
+            if let Some(p) = found {
+                if !seen.contains(&model.observations, &p.input, p.key) {
+                    return Ok(Step::Measure(p));
+                }
+            }
+            // A flat or repeated group has nothing new to measure.
+            blocks.restart();
+            return Ok(Step::Again);
+        }
+        self.running = false;
+        // Judge the last group before another search measures.
+        blocks.review(&model, self.home);
+        let over: bool = self.exhausted(&model.costs);
+        if over {
+            self.alternate = !self.alternate;
+            if self.alternate {
+                // Leave the best region for a point elsewhere.
+                let pass: usize = blocks.reopen(0);
+                self.pass = pass;
+                self.arriving = true;
+                let x = perturb(&model, best, &mut rng, false)?;
+                return match fresh(&model, &seen, x) {
+                    Some(p) => Ok(Step::Measure(p)),
+                    None => Ok(Step::Sample),
+                };
+            }
+            blocks.reopen(self.pass);
+            self.arrive(&model, best, best, blocks.count())?;
+            return Ok(Step::Again);
+        }
+        let middle: usize = self.trail.len() / 2;
+        if middle >= self.trail.len() {
+            return Err(lost());
+        }
+        let earlier: usize = self.trail[middle];
+        put(&mut self.trail, self.home)?;
+        self.path = None;
+        if earlier != self.home {
+            let path = Path::new(&model, earlier, self.home)?;
+            self.path = Some(path);
+        }
+        self.turn = Turn::Follow;
+        Ok(Step::Again)
+    }
+
+    /// One step of a search along single axes.
+    fn along_axes(&mut self, model: &Surrogate, axes: usize, seen: &Visited) -> Result<
+        Step,
+        Failure,
+    >
+        uses alloc
+    {
+        let chosen: Option<usize> = self.chosen;
+        self.chosen = None;
+        if let Some(i) = chosen {
+            self.absorb(&model, i)?;
+        }
+        let found = self.probe(&model, axes, &seen)?;
+        if let Some(c) = found {
+            self.chosen = Some(c.profile);
+            let mut own = c;
+            let p = mem_replace(&mut own.point, Point { input: vec_new(), key: 0 });
+            return Ok(Step::Measure(p));
+        }
+        let idle: bool = model.costs.len() == self.first;
+        let y: Yield = self.settle(&model.costs);
+        self.lines = Some(y.rate);
+        if y.rate <= self.descent {
+            self.turn = Turn::Descend;
+        }
+        // Neither search has anything to try from here.
+        if idle { Ok(Step::Sample) } else { Ok(Step::Again) }
+    }
+
+    pub fn next(
+        &mut self,
+        blocks: &mut Blocks,
+        model: &Surrogate,
+        best: usize,
+        rng: &mut u64,
+        seen: &Visited,
+    ) -> Result<Option<Point>, Failure> {
+        let n: usize = model.costs.len();
+        if n == 0 || model.observations.len() != n {
+            return Err(lost());
+        }
+        let last: usize = n - 1;
+        let axes: usize = blocks.count();
+        if self.trail.len() == 0 {
+            self.arrive(&model, 0, best, axes)?;
+        } else if self.arriving {
+            self.arriving = false;
+            self.arrive(&model, last, last, axes)?;
+        } else {
+            if self.turn == Turn::Descend {
+                self.note(&blocks, &model)?;
+            }
+            if at(&model.costs, last) < at(&model.costs, self.home) {
+                self.home = last;
+            }
+        }
+        for _step in 0..usize::MAX {
+            let turn: Turn = self.turn;
+            let step = match turn {
+                Turn::Descend => self.descend(&mut blocks, &model, best, &mut rng, &seen)?,
+                Turn::Follow => {
+                    let found = self.follow(&model, &seen)?;
+                    match found {
+                        Some(p) => Step::Measure(p),
+                        None => {
+                            self.after_path(&model)?;
+                            Step::Again
+                        }
+                    }
+                }
+                Turn::Axes => self.along_axes(&model, axes, &seen)?,
+            };
+            match step {
+                Step::Measure(p) => {
+                    return Ok(Some(p));
+                }
+                Step::Sample => {
+                    return Ok(None);
+                }
+                Step::Again => {}
+            }
+        }
+        Err(lost())
+    }
+}
+
+/// What a step of a turn found.
+enum Step {
+    Measure(Point),
+    /// Ask the caller for a sample from the whole box.
+    Sample,
+    Again,
+}
+
+/// `enter`, `relocate` when the incumbent moved, and a new plan for profile `i`.
+fn absorbed(
+    profiles: &mut [Profile],
+    i: usize,
+    known: f64,
+    to: u128,
+    cost: f64,
+    line: usize,
+    moved: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if i >= profiles.len() {
+        return Err(lost());
+    }
+    enter(&mut profiles[i], known, to, cost, line)?;
+    if moved {
+        relocate(&mut profiles[i].knots, cost, line);
+        profiles[i].home = to;
+    }
+    profiles[i].plan();
+    Ok(())
+}

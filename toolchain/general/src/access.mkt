@@ -1,0 +1,222 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+
+// Every use of a variable in executable code, in evaluation order. A call
+// looks back at the uses since its first argument, and an assignment at the
+// uses since its place was named.
+
+pub const ROOT: usize = 0;
+pub const PATH: usize = 1;
+pub const SORT: usize = 2;
+pub const NODE: usize = 3;
+pub const VIA: usize = 4;
+pub const UNDER: usize = 5;
+const ACCESS_SIZE: usize = 6;
+
+// A read inside an index or a bound comes before all loans of a call.
+pub const EARLY: usize = 1;
+pub const READ: usize = 2;
+pub const SHARED: usize = 3;
+pub const UNIQUE: usize = 4;
+pub const WRITE: usize = 5;
+pub const MOVE: usize = 6;
+
+// A pair of loans that have to be kept apart when the program runs, because
+// they agree up to a position. SIDE is one when the loan is a range whose
+// elements count, and zero when the place itself counts.
+pub const LEFT: usize = 0;
+pub const LEFT_SIDE: usize = 1;
+pub const RIGHT: usize = 2;
+pub const RIGHT_SIDE: usize = 3;
+pub const NEXT: usize = 4;
+const PAIR_SIZE: usize = 5;
+
+pub fn mark(m: &[usize]) -> usize { return global(&m, arena::ACCESSES); }
+
+// The name of a part of a place whose storage may be gone.
+fn loosen(m: &mut Vec<usize>, root: usize, path: usize, via: usize) uses alloc {
+    let mut at: usize = global(&m, arena::ACTIVE);
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let variable: usize = get(&m, at, VIA);
+        if get(&m, at, ROOT) == root && variable != via && route::loosens(&m, path, get(&m, at, PATH)) { track::add(&mut m, variable, track::STALE); }
+        at = get(&m, at, UNDER);
+    }
+}
+
+// Remember a name that stands for a part of a place.
+pub fn activate(m: &mut Vec<usize>, variable: usize) {
+    let made: usize = take(&mut m, ACCESS_SIZE);
+    let under: usize = global(&m, arena::ACTIVE);
+    let path: usize = route::alias(&mut m, variable);
+    let source: usize = get(&m, variable, local::SOURCE);
+    let root: usize = route::root(&m, source);
+    put(&mut m, made, ROOT, root);
+    put(&mut m, made, PATH, path);
+    put(&mut m, made, VIA, variable);
+    put(&mut m, made, UNDER, under);
+    set_global(&mut m, arena::ACTIVE, made);
+}
+
+pub fn changes(sort: usize) -> bool { return sort == UNIQUE || sort == WRITE || sort == MOVE; }
+
+pub fn note(m: &mut Vec<usize>, place: usize, sort: usize, node: usize) {
+    let via: usize = route::named(&m, place);
+    if via == 0 { return; }
+    let made: usize = take(&mut m, ACCESS_SIZE);
+    let root: usize = route::root(&m, place);
+    let under: usize = global(&m, arena::ACCESSES);
+    let path: usize = route::of(&mut m, place);
+    put(&mut m, made, ROOT, root);
+    put(&mut m, made, PATH, path);
+    put(&mut m, made, SORT, sort);
+    put(&mut m, made, NODE, node);
+    put(&mut m, made, VIA, via);
+    put(&mut m, made, UNDER, under);
+    set_global(&mut m, arena::ACCESSES, made);
+    if changes(sort) && sort != WRITE { loosen(&mut m, root, path, via); }
+}
+
+// The value of the place of an assignment is replaced after its right side.
+pub fn replaced(m: &mut Vec<usize>, place: usize) {
+    let via: usize = route::named(&m, place);
+    let root: usize = route::root(&m, place);
+    let path: usize = route::of(&mut m, place);
+    loosen(&mut m, root, path, via);
+}
+
+// The reads since `from` belong to an index or a bound.
+pub fn early(m: &mut [usize], from: usize) {
+    let mut at: usize = global(&m, arena::ACCESSES);
+    let mut fuel: usize = m.len();
+    while at != from && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, at, SORT) == READ { put(&mut m, at, SORT, EARLY); }
+        at = get(&m, at, UNDER);
+    }
+}
+
+// Whether something since `from` may have taken the storage of the place.
+pub fn lapsed(m: &mut Vec<usize>, place: usize, from: usize) -> bool {
+    let root: usize = route::root(&m, place);
+    let path: usize = route::of(&mut m, place);
+    let mut at: usize = global(&m, arena::ACCESSES);
+    let mut fuel: usize = m.len();
+    while at != from && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, at, ROOT) == root && changes(get(&m, at, SORT)) && route::loosens(&m, get(&m, at, PATH), path) { return true; }
+        at = get(&m, at, UNDER);
+    }
+    return false;
+}
+
+fn exclude(a: usize, b: usize) -> bool {
+    if a == SHARED { return changes(b); }
+    return a == UNIQUE || a == MOVE;
+}
+
+fn direct(m: &[usize], call: usize, at: usize) -> bool { return tree::up(&m, get(&m, at, NODE)) == call; }
+
+// Two loans of one call that agree up to a position. What lies behind that in
+// the longer path has to be a part of the same storage, so that comparing
+// addresses decides whether the loans overlap.
+fn guard(m: &mut Vec<usize>, made: usize, a: usize, b: usize) uses alloc {
+    let first: usize = get(&m, a, PATH);
+    let second: usize = get(&m, b, PATH);
+    let longer: bool = route::length(&m, first) > route::length(&m, second);
+    let rest: usize = if longer { route::remains(&m, second, first) } else { route::remains(&m, first, second) };
+    let hidden: bool = route::leaves(&m, rest, true);
+    if hidden { let node: usize = get(&m, a, NODE); blame(&mut m, faults::OVERLAP, node); return; }
+    let pair: usize = take(&mut m, PAIR_SIZE);
+    let next: usize = get(&m, made, call::APART);
+    let one: usize = get(&m, a, NODE);
+    let other: usize = get(&m, b, NODE);
+    put(&mut m, pair, LEFT, one);
+    let part1: usize = if route::ranged(&m, first) { 1 } else { 0 };
+    put(&mut m, pair, LEFT_SIDE, part1);
+    put(&mut m, pair, RIGHT, other);
+    let part2: usize = if route::ranged(&m, second) { 1 } else { 0 };
+    put(&mut m, pair, RIGHT_SIDE, part2);
+    put(&mut m, pair, NEXT, next);
+    put(&mut m, made, call::APART, pair);
+    let part1: usize = get(&m, one, tree::NOTE) | 4;
+    put(&mut m, one, tree::NOTE, part1);
+    let part2: usize = get(&m, other, tree::NOTE) | 4;
+    put(&mut m, other, tree::NOTE, part2);
+}
+
+// One loan or move against every other use in the arguments of a call.
+fn against(m: &mut Vec<usize>, n: usize, a: usize, from: usize) uses alloc {
+    let sort: usize = get(&m, a, SORT);
+    let root: usize = get(&m, a, ROOT);
+    let made: usize = get(&m, n, tree::INFO);
+    let mut b: usize = global(&m, arena::ACCESSES);
+    let mut later: bool = true;
+    let mut fuel: usize = m.len();
+    while b != from && b != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let other: usize = get(&m, b, SORT);
+        if a == b { later = false; }
+        if a != b && get(&m, b, ROOT) == root && other != EARLY && exclude(sort, other) {
+            let how: usize = route::meet(&m, get(&m, a, PATH), get(&m, b, PATH));
+            let loans: bool = other == SHARED || other == UNIQUE;
+            if how == route::OVER || (how == route::MAYBE && sort == MOVE) { let node: usize = get(&m, a, NODE); blame(&mut m, faults::CONFLICT, node); return; }
+            // Two exclusive loans exclude each other. One pair is enough.
+            let twice: bool = other == UNIQUE && later;
+            if how == route::MAYBE && sort == UNIQUE && !twice {
+                if loans && direct(&m, n, a) && direct(&m, n, b) { guard(&mut m, made, a, b); }
+                else { let node: usize = get(&m, a, NODE); blame(&mut m, faults::OVERLAP, node); return; }
+            }
+        }
+        b = get(&m, b, UNDER);
+    }
+}
+
+// The rule of ch. 01 4.3 and 8.10 for the arguments of the call `n`, whose
+// uses are those since `from`.
+pub fn arguments(m: &mut Vec<usize>, n: usize, from: usize) {
+    let mut a: usize = global(&m, arena::ACCESSES);
+    let mut fuel: usize = m.len();
+    while a != from && a != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let sort: usize = get(&m, a, SORT);
+        if sort == SHARED || sort == UNIQUE || sort == MOVE { against(&mut m, n, a, from); }
+        a = get(&m, a, UNDER);
+    }
+}
+
+// The loan of a loop over a place lasts for the whole loop. Only the name of
+// the element reaches into the place.
+pub fn lasting(m: &mut Vec<usize>, place: usize, name: usize, from: usize, unique: bool) {
+    let root: usize = route::root(&m, place);
+    let path: usize = route::of(&mut m, place);
+    let mut at: usize = global(&m, arena::ACCESSES);
+    let mut fuel: usize = m.len();
+    while at != from && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let inside: bool = route::through(&m, get(&m, at, VIA), name);
+        let harmful: bool = unique || changes(get(&m, at, SORT));
+        if get(&m, at, ROOT) == root && harmful && !inside && route::meet(&m, path, get(&m, at, PATH)) != route::APART {
+            let node: usize = get(&m, at, NODE);
+            blame(&mut m, faults::CONFLICT, node);
+        }
+        at = get(&m, at, UNDER);
+    }
+}

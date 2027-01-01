@@ -1,0 +1,202 @@
+use cmd_form::{fill, item, made, name, number, set, twin};
+use cmd_table::Type;
+use learn_failure::plain;
+
+/// Append the statements for the scale and the bias of the rule, on top of the statistic `x`.
+fn scaled(code: &mut Buffer, w: &Words, rule: Length, x: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    if rule.source.kind == 4 {
+        number(&mut w, "bias", rule.bias);
+        return made("{bias}usize", &w);
+    }
+    name(&mut w, "x", &x);
+    if rule.scale > 1 {
+        number(&mut w, "factor", rule.scale as% i64);
+        fill(
+            &mut code,
+            "if {x} > usize::MAX / {factor}usize {{return {fail};}}
+            let {p}scaled = {x} * {factor}usize;
+",
+            &w,
+        );
+        set(&mut w, "x", "{p}scaled");
+    }
+    number(&mut w, "shift", if rule.bias < 0 { 0 -% rule.bias } else { rule.bias });
+    if rule.bias > 0 {
+        fill(&mut code, "if {x} > usize::MAX - {shift}usize {{return {fail};}}\n", &w);
+        return made("{x} + {shift}usize", &w);
+    }
+    if rule.bias < 0 {
+        return made("if {x} >= {shift}usize {{ {x} - {shift}usize }} else {{0usize}}", &w);
+    }
+    made("{x}", &w)
+}
+
+pub fn graph_count(
+    code: &mut Buffer,
+    w: &Words,
+    rule: Length,
+    nodes: &[Vec<u8>],
+    src: &[u8],
+    steps: &[u8],
+) -> Result<Vec<u8>, Failure> {
+    if nodes.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut w = twin(&w);
+    let kind = rule.source.kind;
+    name(&mut w, "steps", &steps);
+    name(&mut w, "src", &src);
+    name(&mut w, "node", &nodes[0]);
+    if kind == 0 {
+        set(&mut w, "x", "{steps}");
+    } else if kind == 1 {
+        set(&mut w, "x", "{node}.len()");
+    } else if kind == 2 {
+        set(&mut w, "x", "{src}.len()");
+    } else if kind == 3 {
+        let field = item(&nodes, rule.source.field)?;
+        name(&mut w, "field", &field);
+        set(&mut w, "n", "{p}units");
+        set(&mut w, "j", "{p}vertex");
+        fill(
+            &mut code,
+            "let mut {n}=0usize;
+                let mut {j}=0usize;
+                while {j} < {field}.len()
+                invariant {j} <= {field}.len()
+                decreases {field}.len()-{j} {{
+                let {p}unit={field}[{j}] as usize;
+                if {p}unit > usize::MAX - {n} {{return {fail};}}
+                {n}={n}+{p}unit;
+                {j}={j}+1;
+                }}
+",
+            &w,
+        );
+        set(&mut w, "x", "{n}");
+    } else {
+        name(&mut w, "x", "");
+    }
+    let x = made("{x}", &w)?;
+    scaled(&mut code, &w, rule, &x)
+}
+
+fn signed(t: Option<Type>) -> bool {
+    match t {
+        Some(x) => x == Type::I8 || x == Type::I16 || x == Type::I32,
+        None => false,
+    }
+}
+
+/// The place of the payload field `i`, which counts no links, or the number of fields.
+fn payload(fields: &[Field], i: usize) -> usize {
+    let mut seen: usize = 0;
+    for k in 0..fields.len() {
+        if !fields[k].link {
+            if seen == i {
+                return k;
+            }
+            seen = seen +% 1;
+        }
+    }
+    fields.len()
+}
+
+pub fn tree_count(
+    code: &mut Buffer,
+    helper: &mut Buffer,
+    w: &Words,
+    rule: Length,
+    args: &[Vec<u8>],
+    fields: &[Field],
+    ty: &[u8],
+) -> Result<Vec<u8>, Failure> {
+    if args.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut w = twin(&w);
+    let kind = rule.source.kind;
+    if kind == 4 {
+        return scaled(&mut code, &w, rule, "");
+    }
+    if kind == 0 {
+        let steps = item(&args, 1)?;
+        return scaled(&mut code, &w, rule, &steps);
+    }
+    name(&mut w, "record", &ty);
+    name(&mut w, "root", &args[0]);
+    fill(
+        &mut helper,
+        "fn {p}size(node:&{record}, remaining:u64)->usize decreases remaining {{
+                if remaining==0 {{return usize::MAX;}}
+",
+        &w,
+    );
+    let mut links: i64 = 0;
+    for k in 0..fields.len() {
+        if fields[k].link {
+            number(&mut w, "j", links);
+            name(&mut w, "field", &fields[k].name);
+            fill(
+                &mut helper,
+                "let sub{j}=match node.{field} {{
+                    Some(child)=>{p}size(&(*child),remaining-1),
+                    None=>0usize,
+                }};
+",
+                &w,
+            );
+            links = links +% 1;
+        }
+    }
+    if kind == 3 {
+        let k = payload(&fields, rule.source.field);
+        if k >= fields.len() {
+            return Err(plain(Error::Shape));
+        }
+        name(&mut w, "field", &fields[k].name);
+        if fields[k].kind == Some(Type::Bool) {
+            set(&mut w, "unit", "if node.{field} {{1usize}} else {{0usize}}");
+        } else {
+            if signed(fields[k].kind) {
+                fill(&mut helper, "if node.{field}<0 {{return usize::MAX;}}\n", &w);
+            }
+            set(&mut w, "unit", "node.{field} as usize");
+        }
+    } else {
+        name(&mut w, "unit", "1usize");
+    }
+    // Every partial sum has a name of its own, since an assignment would keep the function off that
+    // stack.
+    fill(&mut helper, "let n0={unit};\n", &w);
+    let mut j: i64 = 0;
+    for k in 0..fields.len() {
+        if fields[k].link {
+            number(&mut w, "j", j);
+            j = j +% 1;
+            number(&mut w, "next", j);
+            fill(
+                &mut helper,
+                "if sub{j}>usize::MAX-n{j} {{return usize::MAX;}}
+                    let n{next}=n{j}+sub{j};
+",
+                &w,
+            );
+        }
+    }
+    number(&mut w, "links", links);
+    fill(&mut helper, "n{links} }}\n", &w);
+    set(&mut w, "n", "{p}units");
+    fill(
+        &mut code,
+        "let {n}={p}size(&{root},u64::MAX);
+                if {n}==usize::MAX {{return {fail};}}
+",
+        &w,
+    );
+    let x = made("{n}", &w)?;
+    scaled(&mut code, &w, rule, &x)
+}

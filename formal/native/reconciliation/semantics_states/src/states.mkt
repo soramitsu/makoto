@@ -1,0 +1,356 @@
+// The stream and the order of every draw are those of Python's random
+// module with the seed 20261222. Recorded reports pin the resulting text.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::mt19937::below;
+use std::mt19937::fraction53;
+use std::mt19937::next_word;
+use std::mt19937::seed;
+
+struct Stream {
+    state: [u32;624],
+    cursor: [usize;1],
+}
+
+fn stream() -> Stream {
+    let mut state = [0u32;624];
+    seed(&mut state,20261222);
+    Stream { state: state, cursor: [0] }
+}
+
+fn word(r: &mut Stream) -> u32 {
+    let i = r.cursor[0] % 624;
+    let x = next_word(&mut r.state,i);
+    r.cursor[0] = (i+1) % 624;
+    x
+}
+
+// Up to 32 bits come from the top of one word.
+fn bits(r: &mut Stream, count: u32) -> u64 {
+    let x = word(&mut r);
+    if count == 0 || count > 32 { return 0; }
+    (x >> (32-count)) as u64
+}
+
+// The first word is the low half.
+fn wide(r: &mut Stream) -> u64 {
+    let low = word(&mut r);
+    let high = word(&mut r);
+    ((high as u64) <<% 32) | (low as u64)
+}
+
+fn pick(r: &mut Stream, count: usize) -> usize
+    ensures count > 0 ==> result < count
+{
+    let n = below(&mut r.state,&mut r.cursor,count);
+    if n >= count { return 0; }
+    n
+}
+
+fn item(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b" ");
+    number(&mut out,n);
+}
+
+fn bit(n: u64, at: u32) -> u64 {
+    if at > 63 { return 0; }
+    (n >> at) & 1
+}
+
+fn arbitrary(r: &mut Stream) -> u64 {
+    let a = wide(&mut r);
+    let b = bits(&mut r,2);
+    let k = pick(&mut r,4);
+    if k == 0 { a } else if k == 1 { b } else if k == 2 { u64::MAX } else { 0 }
+}
+
+fn fixed_case(out: &mut Writer, f: u64, n: u64) uses alloc {
+    number(&mut out,f);
+    item(&mut out,bit(n,5));
+    item(&mut out,bit(n,0));
+    item(&mut out,bit(n,1));
+    item(&mut out,bit(n,2));
+    item(&mut out,bit(n,3));
+    item(&mut out,(n & 3) *% 7 & 3);
+    item(&mut out,0);
+    item(&mut out,bit(n,4));
+    item(&mut out,bit(n,5));
+    item(&mut out,n & 15);
+    put(&mut out,b"\n");
+}
+
+fn random_case(out: &mut Writer, r: &mut Stream, f: u64) uses alloc {
+    let mut row = [0u64;10];
+    for i in 0usize..10usize {
+        let x = arbitrary(&mut r);
+        row[i] = x;
+    }
+    // Three tenths of the cases repeat the exception level. The bound is
+    // the nearest double to .3, scaled by 2 to the power 53.
+    let share = fraction53(&mut r.state,&mut r.cursor);
+    if share <= 2702159776422297 { row[6] = row[5]; }
+    number(&mut out,f);
+    for i in 0usize..10usize { item(&mut out,row[i]); }
+    put(&mut out,b"\n");
+}
+
+fn decoder_case(out: &mut Writer, r: &mut Stream, f: u64, n: u64, fifteen: bool) uses alloc {
+    let mut x = 15usize;
+    if !fifteen { x = pick(&mut r,15); }
+    number(&mut out,f);
+    item(&mut out,x as u64);
+    item(&mut out,bit(n,1));
+    item(&mut out,bit(n,2));
+    item(&mut out,bit(n,0));
+    item(&mut out,bit(n,3));
+    for i in 0usize..4usize {
+        let y = wide(&mut r);
+        item(&mut out,y);
+    }
+    item(&mut out,n >> 4);
+    put(&mut out,b"\n");
+}
+
+pub fn body_states() -> Option<Vec<u8>> {
+    let mut r = stream();
+    let mut out = writer();
+    for f in 0u64..5u64 {
+        for n in 0u64..64u64 { fixed_case(&mut out,f,n); }
+        for i in 0u64..200u64 { random_case(&mut out,&mut r,f); }
+    }
+    for n in 0u64..256u64 {
+        decoder_case(&mut out,&mut r,5,n,true);
+        decoder_case(&mut out,&mut r,5,n,false);
+    }
+    for f in 6u64..8u64 {
+        for n in 0u64..256u64 { decoder_case(&mut out,&mut r,f,n,false); }
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// Values that a case fixes. A field at its limit is drawn instead.
+struct Case {
+    f: usize,
+    on: u8,
+    x: u64,
+    tag: u64,
+    pending: u64,
+    el: u64,
+    it: u64,
+    t: u64,
+    nrw: u64,
+    arm: usize,
+    bytes: bool,
+}
+
+const DRAWN: u64 = 1000;
+
+fn case(f: usize, on: u8) -> Case {
+    Case { f: f, on: on, x: DRAWN, tag: DRAWN, pending: DRAWN, el: DRAWN, it: DRAWN, t: DRAWN, nrw: DRAWN,
+           arm: 9, bytes: false }
+}
+
+fn chosen(r: &mut Stream, fixed: u64, count: u32) -> u64 {
+    if fixed == DRAWN { return bits(&mut r,count); }
+    fixed
+}
+
+// The feature that each decoder checks.
+fn gate(f: usize) -> usize
+    ensures result < 258
+{
+    if f == 0 { 108 } else if f < 3 { 131 } else { 51 }
+}
+
+// Six choices for the four features of the AArch64 exception levels.
+fn levels(arm: usize, k: usize) -> u8 {
+    if arm == 5 { return 49; }
+    if arm > 0 && arm-1 == k { 49 } else { 48 }
+}
+
+// A signed integer of up to 200 bits in decimal.
+fn scratch(out: &mut Writer, r: &mut Stream, size: u32, negative: bool) uses alloc {
+    let mut limbs = [0u64;7];
+    let mut left = size;
+    for i in 0usize..7usize {
+        if left > 0 {
+            let part = if left > 32 { 32u32 } else { left };
+            let x = bits(&mut r,part);
+            limbs[i] = x & 4294967295;
+            left = if left > 32 { left-32 } else { 0u32 };
+        }
+    }
+    let mut digits = [48u8;64];
+    let mut first = 63usize;
+    let mut at = 64usize;
+    while at > 0
+        invariant at <= 64
+        decreases at
+    {
+        at -= 1;
+        let mut rest = 0u64;
+        let mut k = 7usize;
+        while k > 0
+            invariant rest < 10 && k <= 7
+            decreases k
+        {
+            k -= 1;
+            let value = rest*4294967296+(limbs[k] & 4294967295);
+            limbs[k] = value/10;
+            rest = value%10;
+        }
+        digits[at] = 48+(rest as u8);
+        if rest != 0 { first = at; }
+    }
+    if first > 63 { return; }
+    if negative && (first != 63 || digits[63] != 48) { put(&mut out,b"-"); }
+    put(&mut out,&digits[first..64]);
+}
+
+const SIZES: [u32;8] = [0,1,31,32,33,63,64,200];
+
+fn add(out: &mut Writer, r: &mut Stream, c: &Case) uses alloc {
+    let mut features = [48u8;258];
+    for i in 0usize..258usize {
+        let b = bits(&mut r,1);
+        features[i] = if b == 1 { 49u8 } else { 48u8 };
+    }
+    features[gate(c.f)] = 48+(c.on & 1);
+    if c.arm < 6 {
+        for k in 0usize..4usize { features[4+k] = levels(c.arm,k); }
+    } else if features[4] == 48 && features[5] == 48 && features[6] == 48 && features[7] == 48 {
+        let k = pick(&mut r,4);
+        features[4+k] = 49;
+    }
+    let k = pick(&mut r,8);
+    let mut size = SIZES[k];
+    if c.bytes && size > 64 { size = 64; }
+    let mut number_text = writer();
+    if size == 0 { put(&mut number_text,b"0"); }
+    else {
+        let sign = pick(&mut r,2);
+        scratch(&mut number_text,&mut r,size,sign == 1);
+    }
+    let x = if c.x != DRAWN { c.x } else if c.f > 2 { bits(&mut r,1) } else { wide(&mut r) };
+    let mut flags = [0u64;4];
+    for i in 0usize..4usize {
+        let b = bits(&mut r,1);
+        flags[i] = b;
+    }
+    number(&mut out,c.f as u64);
+    item(&mut out,x);
+    item(&mut out,if c.bytes { 1u64 } else { 0u64 });
+    let known = bits(&mut r,1);
+    item(&mut out,known);
+    for i in 0usize..4usize { item(&mut out,flags[i]); }
+    let el = chosen(&mut r,c.el,2);
+    item(&mut out,el);
+    let pan = bits(&mut r,1);
+    item(&mut out,pan);
+    let event = bits(&mut r,1);
+    item(&mut out,event);
+    let cond = bits(&mut r,4);
+    item(&mut out,cond);
+    let it = chosen(&mut r,c.it,8);
+    item(&mut out,it);
+    let t = chosen(&mut r,c.t,1);
+    item(&mut out,t);
+    let nrw = chosen(&mut r,c.nrw,1);
+    item(&mut out,nrw);
+    let pending = chosen(&mut r,c.pending,1);
+    item(&mut out,pending);
+    let tag = chosen(&mut r,c.tag,3);
+    item(&mut out,tag);
+    put(&mut out,b" ");
+    match finish(number_text) { Some(text) => { put(&mut out,&text); }, None => (), }
+    put(&mut out,b" ");
+    put(&mut out,&features);
+    put(&mut out,b"\n");
+}
+
+fn common(out: &mut Writer, r: &mut Stream, f: usize) uses alloc {
+    for on in 0u8..2u8 {
+        for tag in 0u64..8u64 {
+            for pending in 0u64..2u64 {
+                let mut c = case(f,on);
+                c.tag = tag;
+                c.pending = pending;
+                add(&mut out,&mut r,&c);
+            }
+        }
+    }
+    for i in 0usize..30usize {
+        let on = bits(&mut r,1);
+        let c = case(f,(on & 1) as u8);
+        add(&mut out,&mut r,&c);
+    }
+    // The same decoders on bytes.
+    let tags = [2u64,5u64,6u64];
+    for on in 0u8..2u8 {
+        for k in 0usize..3usize {
+            let mut c = case(f,on);
+            c.tag = tags[k];
+            c.bytes = true;
+            add(&mut out,&mut r,&c);
+        }
+    }
+}
+
+fn levels_of_pan(out: &mut Writer, r: &mut Stream, f: usize) uses alloc {
+    for el in 0u64..4u64 {
+        for x in 0u64..2u64 {
+            for on in 0u8..2u8 {
+                let mut c = case(f,on);
+                c.x = x;
+                c.el = el;
+                c.t = 0;
+                add(&mut out,&mut r,&c);
+            }
+        }
+    }
+}
+
+const BLOCKS: [u64;6] = [0,1,8,16,240,255];
+
+fn thumb(out: &mut Writer, r: &mut Stream, nrw: u64, t: u64) uses alloc {
+    for i in 0usize..6usize {
+        for arm in 0usize..6usize {
+            for on in 0u8..2u8 {
+                let mut c = case(4,on);
+                c.it = BLOCKS[i];
+                c.t = t;
+                c.nrw = nrw;
+                c.arm = arm;
+                add(&mut out,&mut r,&c);
+            }
+        }
+    }
+    let arms = [0usize,4usize];
+    for k in 0usize..2usize {
+        let mut c = case(4,1);
+        c.it = 255;
+        c.t = t;
+        c.nrw = nrw;
+        c.arm = arms[k];
+        c.bytes = true;
+        add(&mut out,&mut r,&c);
+    }
+}
+
+pub fn flag_states() -> Option<Vec<u8>> {
+    let mut r = stream();
+    let mut out = writer();
+    for f in 0usize..5usize { common(&mut out,&mut r,f); }
+    for f in 3usize..5usize { levels_of_pan(&mut out,&mut r,f); }
+    for nrw in 0u64..2u64 {
+        for t in 0u64..2u64 { thumb(&mut out,&mut r,nrw,t); }
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

@@ -1,0 +1,331 @@
+// Comparison of a regenerated Ofuda with a presented one
+// (kotowari/05-toolchain.md section 6.3). Every normative field that differs
+// is listed. The only field that is not normative is obligations[].evidence,
+// which names the evidence that was selected.
+//
+// Interface
+//   compare(a, i, b, j, parts) -> Differences    a regenerated, b presented
+//   count, part, field, regenerated, presented   read one difference
+//   code(found, i)                               its diagnostic code
+//   report(found, i, list)                       it as a diagnostic
+//   ALL                                          every part in order
+//
+// The fields are grouped by the step of verification that can regenerate
+// them, so that no status is compared before replay and no artifact before
+// the rebuild. parts names groups by their letters, in the order wanted.
+//   S  step 4: ofuda, edition, stage, package, entry_points, toolchain,
+//      sources, interfaces, core, definitions, base, capabilities,
+//      intrinsics, partial, runtime, assumptions, examples, environment,
+//      codegen.evidence_kind, codegen.target, and the goal list
+//   R  step 5: obligations[].status, .axioms, .depends_on, summary
+//   N  step 7: the other codegen fields, artifact
+//   P  step 6: package_policy
+//
+// Entries of a list are matched by their key, so a missing, an extra, a
+// changed and a moved entry are each reported as such. The differences of a
+// part come in the fixed order of its fields.
+
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::children;
+use cert_value::find;
+use cert_value::same;
+use diag::Diagnostics;
+
+pub const ALL: [u8; 4] = b"SRNP";
+const DIFFERS: usize = 0;
+const MISSING: usize = 1;
+const EXTRA: usize = 2;
+const ORDER: usize = 3;
+const DEPTH: usize = 130;
+
+// One text for each difference. A value that is absent is empty text, which
+// is never canonical JSON.
+pub struct Differences { parts: Vec<u8>, codes: Vec<usize>, fields: List, left: List, right: List }
+
+pub fn count(f: &Differences) -> usize { f.parts.len() }
+pub fn part(f: &Differences, i: usize) -> u8 { f.parts[i] }
+pub fn field(f: &Differences, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&f.fields,i) }
+pub fn regenerated(f: &Differences, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&f.left,i) }
+pub fn presented(f: &Differences, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&f.right,i) }
+
+pub fn code(f: &Differences, i: usize) -> Vec<u8> uses alloc {
+    let k = f.codes[i];
+    if k == MISSING { return copy(&cert_codes::ENTRY_MISSING); }
+    if k == EXTRA { return copy(&cert_codes::ENTRY_EXTRA); }
+    if k == ORDER { return copy(&cert_codes::ORDER_DIFFERS); }
+    copy(&cert_codes::FIELD_DIFFERS)
+}
+
+fn put_value(out: &mut Vec<u8>, value: &[u8]) uses alloc {
+    if value.len() == 0 { put(&mut out,b"absent"); } else { put(&mut out,&value); }
+}
+
+pub fn report(f: &Differences, i: usize, list: &mut Diagnostics) uses alloc {
+    let k = f.codes[i];
+    let name = field(&f,i);
+    let mut words = fill(b"Ofuda field `{}` ",&name,b"",b"");
+    if k == MISSING { put(&mut words,b"is missing from the presented Ofuda"); }
+    else if k == EXTRA { put(&mut words,b"is in the presented Ofuda but was not regenerated"); }
+    else if k == ORDER { put(&mut words,b"is in a different order"); }
+    else { put(&mut words,b"differs from what was regenerated"); }
+    let name_of_code = code(&f,i);
+    diag::error(&mut list,&name_of_code,diag::generated(),&words);
+    let a = regenerated(&f,i);
+    let b = presented(&f,i);
+    let mut left = copy(b"regenerated: ");
+    put_value(&mut left,&a);
+    diag::note(&mut list,&left);
+    let mut right = copy(b"presented:   ");
+    put_value(&mut right,&b);
+    diag::note(&mut list,&right);
+}
+
+fn add(f: &mut Differences, part: u8, code: usize, name: &[u8], left: &[u8], right: &[u8]) uses alloc {
+    byte(&mut f.parts,part);
+    cert_text::cell(&mut f.codes,code);
+    cert_text::push(&mut f.fields,&name);
+    cert_text::push(&mut f.left,&left);
+    cert_text::push(&mut f.right,&right);
+}
+
+// A field that a certificate does not have counts as null.
+fn shown(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if n == NONE { return copy(b"null"); }
+    cert_value::canonical(&d,n)
+}
+
+fn same_names(a: &Doc, x: &[usize], b: &Doc, y: &[usize]) -> bool {
+    if x.len() != y.len() { return false; }
+    for i in 0usize..x.len() { if cert_value::compare_keys(&a,x[i],&b,y[i]) != 0 { return false; } }
+    true
+}
+
+// Two objects with the same keys are compared member by member, down to the
+// values that differ. Anything else is compared as a whole.
+fn descend(f: &mut Differences, part: u8, name: &[u8], a: &Doc, i: usize, b: &Doc, j: usize, depth: usize) uses alloc decreases depth {
+    if same(&a,i,&b,j) { return; }
+    if depth > 0 && i != NONE && j != NONE && cert_value::kind(&a,i) == cert_value::TABLE && cert_value::kind(&b,j) == cert_value::TABLE {
+        let x = cert_value::members(&a,i);
+        let y = cert_value::members(&b,j);
+        if same_names(&a,&x,&b,&y) {
+            for k in 0usize..x.len() {
+                let key = cert_value::key(&a,x[k]);
+                let below = fill(b"{}.{}",&name,&key,b"");
+                descend(&mut f,part,&below,&a,x[k],&b,y[k],depth-1);
+            }
+            return;
+        }
+    }
+    let left = shown(&a,i);
+    let right = shown(&b,j);
+    if std::byte_index::compare(&left,&right) == 0 { return; }
+    add(&mut f,part,DIFFERS,&name,&left,&right);
+}
+
+fn diff(f: &mut Differences, part: u8, name: &[u8], a: &Doc, i: usize, b: &Doc, j: usize) uses alloc {
+    descend(&mut f,part,&name,&a,i,&b,j,DEPTH);
+}
+
+// The same path on both sides.
+fn diff_at(f: &mut Differences, part: u8, path: &[u8], a: &Doc, i: usize, b: &Doc, j: usize) uses alloc {
+    diff(&mut f,part,&path,&a,at(&a,i,&path),&b,at(&b,j,&path));
+}
+
+fn diff_each(f: &mut Differences, part: u8, paths: &[u8], a: &Doc, i: usize, b: &Doc, j: usize) uses alloc {
+    let mut k = 0usize;
+    while true {
+        let path = cert_text::word(&paths,k);
+        if path.len() == 0 { return; }
+        diff_at(&mut f,part,&path,&a,i,&b,j);
+        k += 1;
+    }
+}
+
+// The key of each element, or the elements themselves for a list of names.
+fn keys_of(d: &Doc, nodes: &[usize], key: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() { cert_text::cell(&mut out,if key.len() == 0 { nodes[i] } else { find(&d,nodes[i],&key) }); }
+    out
+}
+
+// For each key of a, in list order, the index of the first equal key of b.
+fn mates(a: &Doc, x: &[usize], b: &Doc, y: &[usize]) -> Vec<usize> uses alloc {
+    let first = cert_value::text_order(&a,&x);
+    let second = cert_value::text_order(&b,&y);
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..x.len() { cert_text::cell(&mut out,NONE); }
+    let mut k = 0usize;
+    for i in 0usize..first.len() {
+        while k < second.len() && cert_value::compare_text(&b,y[second[k]],&a,x[first[i]]) < 0 { k += 1; }
+        if k < second.len() && cert_value::compare_text(&b,y[second[k]],&a,x[first[i]]) == 0 { out[first[i]] = second[k]; }
+    }
+    out
+}
+
+// The indices in the order of keys, only the first one of each key.
+fn distinct(d: &Doc, keys: &[usize]) -> Vec<usize> uses alloc {
+    let order = cert_value::text_order(&d,&keys);
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..order.len() {
+        if i > 0 && cert_value::compare_text(&d,keys[order[i-1]],&d,keys[order[i]]) == 0 { continue; }
+        cert_text::cell(&mut out,order[i]);
+    }
+    out
+}
+
+fn entry_name(name: &[u8], d: &Doc, key: usize) -> Vec<u8> uses alloc {
+    let words = cert_value::text(&d,key);
+    fill(b"{}[{}]",&name,&words,b"")
+}
+
+// The keys that the other side has too, as a JSON array.
+fn common(d: &Doc, keys: &[usize], mate: &[usize]) -> Vec<u8> uses alloc {
+    let mut out = copy(b"[");
+    for i in 0usize..keys.len() {
+        if mate[i] == NONE { continue; }
+        if out.len() > 1 { byte(&mut out,44); }
+        let words = cert_value::text(&d,keys[i]);
+        diag::put_json_string(&mut out,&words);
+    }
+    byte(&mut out,93);
+    out
+}
+
+fn check_order(f: &mut Differences, part: u8, name: &[u8], a: &Doc, x: &[usize], xm: &[usize], b: &Doc, y: &[usize], ym: &[usize]) uses alloc {
+    let left = common(&a,&x,&xm);
+    let right = common(&b,&y,&ym);
+    if std::byte_index::compare(&left,&right) != 0 { add(&mut f,part,ORDER,&name,&left,&right); }
+}
+
+// A list of records with a unique key: missing and extra entries, a changed
+// order where it matters, then the fields of common entries. No fields means
+// all of them.
+fn keyed(f: &mut Differences, part: u8, name: &[u8], a: &Doc, i: usize, b: &Doc, j: usize, key: &[u8], fields: &[u8], ordered: bool) uses alloc {
+    if same(&a,i,&b,j) { return; }
+    let r = children(&a,i);
+    let p = children(&b,j);
+    let x = keys_of(&a,&r,&key);
+    let y = keys_of(&b,&p,&key);
+    let xm = mates(&a,&x,&b,&y);
+    let ym = mates(&b,&y,&a,&x);
+    let first = distinct(&a,&x);
+    let second = distinct(&b,&y);
+    for k in 0usize..first.len() {
+        if xm[first[k]] != NONE { continue; }
+        let full = entry_name(&name,&a,x[first[k]]);
+        let value = cert_value::canonical(&a,r[first[k]]);
+        add(&mut f,part,MISSING,&full,&value,b"");
+    }
+    for k in 0usize..second.len() {
+        if ym[second[k]] != NONE { continue; }
+        let full = entry_name(&name,&b,y[second[k]]);
+        let value = cert_value::canonical(&b,p[second[k]]);
+        add(&mut f,part,EXTRA,&full,b"",&value);
+    }
+    if ordered { check_order(&mut f,part,&name,&a,&x,&xm,&b,&y,&ym); }
+    changed(&mut f,part,&name,&a,&r,&x,&xm,&b,&p,&fields);
+}
+
+// The given fields of the entries that both sides have, in the order of keys.
+fn changed(f: &mut Differences, part: u8, name: &[u8], a: &Doc, r: &[usize], x: &[usize], xm: &[usize], b: &Doc, p: &[usize], fields: &[u8]) uses alloc {
+    let first = distinct(&a,&x);
+    for k in 0usize..first.len() {
+        let mate = xm[first[k]];
+        if mate == NONE { continue; }
+        let left = r[first[k]];
+        let right = p[mate];
+        let full = entry_name(&name,&a,x[first[k]]);
+        if fields.len() == 0 { diff(&mut f,part,&full,&a,left,&b,right); continue; }
+        let mut w = 0usize;
+        while true {
+            let inner = cert_text::word(&fields,w);
+            if inner.len() == 0 { break; }
+            let u = find(&a,left,&inner);
+            let v = find(&b,right,&inner);
+            if !same(&a,u,&b,v) {
+                let below = fill(b"{}.{}",&full,&inner,b"");
+                diff(&mut f,part,&below,&a,u,&b,v);
+            }
+            w += 1;
+        }
+    }
+}
+
+// A list of unique names whose order is normative. Missing and extra names
+// are listed in the order of the list.
+fn names(f: &mut Differences, part: u8, name: &[u8], a: &Doc, i: usize, b: &Doc, j: usize) uses alloc {
+    if same(&a,i,&b,j) { return; }
+    let x = children(&a,i);
+    let y = children(&b,j);
+    let xm = mates(&a,&x,&b,&y);
+    let ym = mates(&b,&y,&a,&x);
+    for k in 0usize..x.len() {
+        if xm[k] != NONE { continue; }
+        let full = entry_name(&name,&a,x[k]);
+        let value = cert_value::canonical(&a,x[k]);
+        add(&mut f,part,MISSING,&full,&value,b"");
+    }
+    for k in 0usize..y.len() {
+        if ym[k] != NONE { continue; }
+        let full = entry_name(&name,&b,y[k]);
+        let value = cert_value::canonical(&b,y[k]);
+        add(&mut f,part,EXTRA,&full,b"",&value);
+    }
+    check_order(&mut f,part,&name,&a,&x,&xm,&b,&y,&ym);
+}
+
+fn keyed_at(f: &mut Differences, path: &[u8], a: &Doc, i: usize, b: &Doc, j: usize, key: &[u8], fields: &[u8], ordered: bool) uses alloc {
+    keyed(&mut f,83,&path,&a,at(&a,i,&path),&b,at(&b,j,&path),&key,&fields,ordered);
+}
+
+fn source_fields(f: &mut Differences, a: &Doc, i: usize, b: &Doc, j: usize) uses alloc {
+    diff_each(&mut f,83,b"ofuda edition stage package entry_points toolchain sources.tree sources.lock",&a,i,&b,j);
+    keyed_at(&mut f,b"sources.files",&a,i,&b,j,b"path",b"",false);
+    keyed_at(&mut f,b"interfaces",&a,i,&b,j,b"module",b"",false);
+    diff_each(&mut f,83,b"core definitions base capabilities",&a,i,&b,j);
+    keyed_at(&mut f,b"intrinsics",&a,i,&b,j,b"name",b"",false);
+    names(&mut f,83,b"partial",&a,find(&a,i,b"partial"),&b,find(&b,j,b"partial"));
+    if find(&a,i,b"runtime") != NONE && find(&b,j,b"runtime") != NONE {
+        diff_each(&mut f,83,b"runtime.workers runtime.task_stack_kib runtime.max_handles",&a,i,&b,j);
+        keyed_at(&mut f,b"runtime.components",&a,i,&b,j,b"id",b"",false);
+    } else { diff_at(&mut f,83,b"runtime",&a,i,&b,j); }
+    keyed_at(&mut f,b"obligations",&a,i,&b,j,b"id",b"class span goal",true);
+    keyed_at(&mut f,b"assumptions",&a,i,&b,j,b"id",b"",true);
+    keyed_at(&mut f,b"examples",&a,i,&b,j,b"function",b"",false);
+    diff_each(&mut f,83,b"environment codegen.evidence_kind codegen.target",&a,i,&b,j);
+}
+
+// Presence and order of obligations belong to the source part.
+fn replay_fields(f: &mut Differences, a: &Doc, i: usize, b: &Doc, j: usize) uses alloc {
+    let r = children(&a,find(&a,i,b"obligations"));
+    let p = children(&b,find(&b,j,b"obligations"));
+    let x = keys_of(&a,&r,b"id");
+    let y = keys_of(&b,&p,b"id");
+    let xm = mates(&a,&x,&b,&y);
+    changed(&mut f,82,b"obligations",&a,&r,&x,&xm,&b,&p,b"status axioms depends_on");
+    diff_at(&mut f,82,b"summary",&a,i,&b,j);
+}
+
+pub fn compare(a: &Doc, i: usize, b: &Doc, j: usize, parts: &[u8]) -> Differences uses alloc {
+    let fields = cert_text::list();
+    let left = cert_text::list();
+    let right = cert_text::list();
+    let mut f = Differences { parts: vec_new(), codes: vec_new(), fields: fields, left: left, right: right };
+    for k in 0usize..parts.len() {
+        if parts[k] == 83 { source_fields(&mut f,&a,i,&b,j); }
+        else if parts[k] == 82 { replay_fields(&mut f,&a,i,&b,j); }
+        else if parts[k] == 78 { diff_each(&mut f,78,b"codegen.generated_c codegen.recipe codegen.tools codegen.reproducible artifact",&a,i,&b,j); }
+        else {
+            assert parts[k] == 80;
+            diff_at(&mut f,80,b"package_policy",&a,i,&b,j);
+        }
+    }
+    f
+}

@@ -1,0 +1,107 @@
+// A coordinate of scale p is affine while F(q*p) - F(0) equals
+// q * (F(p) - F(0)). A break at q suggests the next scale q*p.
+use model::Model;
+use oracle::Teacher;
+use probes::Tape;
+
+#[derive(Copy)]
+struct Line {
+    base: i128,
+    delta: i128,
+}
+
+fn agrees(line: Line, answer: i128, q: u64) -> bool {
+    let change = match model::minus(answer,line.base) {
+        Some(v) => v, None => { return false; },
+    };
+    model::times(line.delta,q) == Some(change)
+}
+
+// Two units already agree. Check nearby multiples, the rounded sample
+// and the endpoint. Bisect the first observed discrepancy. Intermittent
+// discrepancies can escape this search, so the caller replays the fit.
+// Zero means no break in this context. A failed query aborts inference.
+fn breakpoint(field: usize, p: u64, limit: u64, line: Line, row: &mut [u64],
+              t: &mut Teacher, log: &mut Tape, frozen: &Model) -> Option<u64> uses alloc {
+    let trials = [3u64,4u64,row[field]/p,limit];
+    let mut low = 2u64;
+    for i in 0usize..trials.len() {
+        let mut high = trials[i];
+        if high <= low || high > limit { continue; }
+        row[field] = p*high;
+        let y = probes::ask(&mut t,&mut log,&frozen,&row)?;
+        if agrees(line,y,high) { low = high; continue; }
+        while high-low > 1 {
+            let mid = low+(high-low)/2;
+            row[field] = p*mid;
+            let value = probes::ask(&mut t,&mut log,&frozen,&row)?;
+            if agrees(line,value,mid) { low = mid; }
+            else { high = mid; }
+        }
+        return Some(high);
+    }
+    Some(0u64)
+}
+
+pub fn infer(field: usize, maximum: u64, rows: &[u64], width: usize,
+             t: &mut Teacher, log: &mut Tape, frozen: &Model) -> Option<Vec<u64>> uses alloc {
+    if field >= width || rows.len() == 0 || rows.len()%width != 0 { return None; }
+    let count = rows.len()/width;
+    if count > 32 { return None; }
+    for i in 0usize..count {
+        if rows[i*width+field] > maximum { return None; }
+    }
+    let mut scales: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut scales,1) { return None; }
+    vec_push(&mut scales,1u64);
+    if maximum < 2 { return Some(scales); }
+    let mut lines: Vec<Line> = vec_new();
+    let mut row: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut lines,count) || !vec_try_reserve(&mut row,width) { return None; }
+    for j in 0usize..width { vec_push(&mut row,0u64); }
+    let mut p = 1u64;
+    while maximum/p >= 2 {
+        // Visit the earliest possible break in every context first.
+        // Cache each origin when that context is first reached.
+        let mut radix = 0u64;
+        for i in 0usize..count {
+            for j in 0usize..width { row[j] = rows[i*width+j]; }
+            if i == lines.len() {
+                row[field] = 0;
+                let origin = probes::ask(&mut t,&mut log,&frozen,&row)?;
+                vec_push(&mut lines,Line { base: origin, delta: 0 });
+            }
+            let base = lines[i].base;
+            row[field] = p;
+            let one = probes::ask(&mut t,&mut log,&frozen,&row)?;
+            row[field] = 2*p;
+            let two = probes::ask(&mut t,&mut log,&frozen,&row)?;
+            match model::minus(one,base) {
+                Some(step) => {
+                    let line = Line { base: base, delta: step };
+                    if agrees(line,two,2) { lines[i] = line; continue; }
+                },
+                None => {},
+            }
+            radix = 2;
+            break;
+        }
+        if radix == 0 {
+            let mut limit = maximum/p;
+            for i in 0usize..count {
+                for j in 0usize..width { row[j] = rows[i*width+j]; }
+                let q = breakpoint(field,p,limit,lines[i],&mut row,&mut t,&mut log,&frozen)?;
+                if q != 0 {
+                    radix = q;
+                    if q == 3 { break; }
+                    limit = q-1;
+                }
+            }
+        }
+        if radix == 0 { break; }
+        p *= radix;
+        if !vec_try_reserve(&mut scales,1) { return None; }
+        vec_push(&mut scales,p);
+    }
+    Some(scales)
+}

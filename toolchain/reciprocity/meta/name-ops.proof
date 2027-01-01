@@ -1,0 +1,168 @@
+; The layout and reserve counts are separate observations. The source
+; reader also checks the number of writes in each branch independently.
+(thm NwSmallLayout
+  (And (BiEq NwSmallWidth MaFour) (BiEq NwSmallReserve MaFour))
+  (pair (BiEq NwSmallWidth MaFour) (BiEq NwSmallReserve MaFour)
+    (BiRefl MaFour) (BiRefl MaFour)))
+(thm NwJointLayout
+  (And (BiEq NwJointWidth MaThree) (BiEq NwJointReserve MaThree))
+  (pair (BiEq NwJointWidth MaThree) (BiEq NwJointReserve MaThree)
+    (BiRefl MaThree) (BiRefl MaThree)))
+
+; Five decimal shifts after the leading two. The bound is on the
+; active row count before the increment, independent of vector length.
+(def NwRoom (-> BiI Prop)
+  (fn n BiI (Pi p Prop (-> (Pi a BiI b BiI c BiI d BiI cap BiI
+    (-> (PdScale Pk2 a) (PdScale a b) (PdScale b c) (PdScale c d) (PdScale d cap)
+        (BiLt n cap) p)) p))))
+(thm NwSmallLimit
+  (Pi n BiI (-> (NwSmallGate n) (NwRoom n)))
+  (fn n BiI gate (NwSmallGate n) gate))
+(thm NwJointLimit
+  (Pi n BiI (-> (NwJointGate n) (NwRoom n)))
+  (fn n BiI gate (NwJointGate n) gate))
+
+; The append starts at the old length. Only in this branch does the
+; guard let us replace that length by the first address of row n.
+(def NwChoice (-> BiI BiI (-> BiI Prop) Prop)
+  (fn pos BiI len BiI writes (-> BiI Prop)
+    (Or (And (BiEq pos len) (writes len))
+        (And (BiNe pos len) (writes pos)))))
+(thm NwChosen
+  (Pi pos BiI len BiI writes (-> BiI Prop)
+    (-> (NwChoice pos len writes) (writes pos)))
+  (fn pos BiI len BiI writes (-> BiI Prop) cases (NwChoice pos len writes)
+    (cases (writes pos)
+      (fn grow (And (BiEq pos len) (writes len))
+        (grow (writes pos) (fn eq (BiEq pos len) run (writes len)
+          (BiSym pos len eq writes run))))
+      (right (BiNe pos len) (writes pos)))))
+
+; Flat update traces, with neither lookup nor logical binding as a
+; premise. Each address after the first is its predecessor's successor.
+(def NwFlat3 (-> RwAddr MsWord MsWord MsWord RwAddr BiI Prop)
+  (fn F RwAddr a MsWord b MsWord x MsWord G RwAddr pos BiI
+    (Pi p Prop (-> (Pi H RwAddr I RwAddr
+      (-> (JfPush F pos a H) (JfPush H (BiS pos) b I)
+          (JfPush I (BiS (BiS pos)) x G) p)) p))))
+(def NwFlat4 (-> RwAddr MsWord MsWord MsWord MsWord RwAddr BiI Prop)
+  (fn F RwAddr a MsWord b MsWord x MsWord flag MsWord G RwAddr pos BiI
+    (Pi p Prop (-> (Pi H RwAddr I RwAddr J RwAddr
+      (-> (JfPush F pos a H) (JfPush H (BiS pos) b I)
+          (JfPush I (BiS (BiS pos)) x J)
+          (JfPush J (BiS (BiS (BiS pos))) flag G) p)) p))))
+(thm NwNextCol
+  (Pi at JfAddr n BiI i BiI pos BiI
+    (-> (JfCols at) (BiEq pos (at n i)) (BiEq (BiS pos) (at n (BiS i)))))
+  (fn at JfAddr n BiI i BiI pos BiI cols (JfCols at) eq (BiEq pos (at n i))
+    (BiSym (at n (BiS i)) (BiS (at n i)) (cols n i)
+      (BiEq (BiS pos)) (BiSuccEq pos (at n i) eq))))
+(thm NwColumns
+  (Pi at JfAddr w BiI (-> (JfStride at w) (JfCols at)))
+  (fn at JfAddr w BiI stride (JfStride at w)
+    (stride (JfCols at)
+      (fn nw (BiNat w) start (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w) col))))
+(thm NwToRow3
+  (Pi at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord G RwAddr
+    (-> (JfCols at) (NwFlat3 F a b x G (at n BiZ)) (NrWrite3 at F n a b x G)))
+  (fn at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord G RwAddr
+      cols (JfCols at) run (NwFlat3 F a b x G (at n BiZ))
+      p Prop use (Pi H RwAddr I RwAddr (-> (JfPush F (at n BiZ) a H)
+        (JfPush H (at n MaOne) b I) (JfPush I (at n Pk2) x G) p))
+    (let pos (at n BiZ)
+    (let e1 (NwNextCol at n BiZ pos cols (BiRefl pos))
+    (let e2 (NwNextCol at n MaOne (BiS pos) cols e1)
+      (run p (fn H RwAddr I RwAddr f (JfPush F pos a H)
+          g (JfPush H (BiS pos) b I) h (JfPush I (BiS (BiS pos)) x G)
+        (use H I f (e1 (fn i BiI (JfPush H i b I)) g)
+                   (e2 (fn i BiI (JfPush I i x G)) h)))))))))
+(thm NwToRow4
+  (Pi at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord flag MsWord G RwAddr
+    (-> (JfCols at) (NwFlat4 F a b x flag G (at n BiZ)) (NrWrite4 at F n a b x flag G)))
+  (fn at JfAddr F RwAddr n BiI a MsWord b MsWord x MsWord flag MsWord G RwAddr
+      cols (JfCols at) run (NwFlat4 F a b x flag G (at n BiZ))
+      p Prop use (Pi H RwAddr I RwAddr J RwAddr (-> (JfPush F (at n BiZ) a H)
+        (JfPush H (at n MaOne) b I) (JfPush I (at n Pk2) x J)
+        (JfPush J (at n MaThree) flag G) p))
+    (let pos (at n BiZ)
+    (let e1 (NwNextCol at n BiZ pos cols (BiRefl pos))
+    (let e2 (NwNextCol at n MaOne (BiS pos) cols e1)
+    (let e3 (NwNextCol at n Pk2 (BiS (BiS pos)) cols e2)
+      (run p (fn H RwAddr I RwAddr J RwAddr f (JfPush F pos a H)
+          g (JfPush H (BiS pos) b I) h (JfPush I (BiS (BiS pos)) x J)
+          k (JfPush J (BiS (BiS (BiS pos))) flag G)
+        (use H I J f (e1 (fn i BiI (JfPush H i b I)) g)
+                     (e2 (fn i BiI (JfPush I i x J)) h)
+                     (e3 (fn i BiI (JfPush J i flag G)) k))))))))))
+
+; Both the growing and the stale-row case supply the same row writes.
+; For the four-word kernel the selected flag is the word actually
+; written, with its correspondence to the input role retained.
+(thm NwSmallStep
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord role Prop G RwAddr next BiI
+    (-> (NwSmall word at F len n b c x role G next)
+      (And (BiEq next (BiS n)) (Pi p Prop (-> (Pi flag MsWord
+        (-> (NrBit word role flag) (NrWrite4 at F n (word b) (word c) x flag G) p)) p)))))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord role Prop G RwAddr next BiI
+      raw (NwSmall word at F len n b c x role G next)
+    (let done (Pi p Prop (-> (Pi flag MsWord
+          (-> (NrBit word role flag) (NrWrite4 at F n (word b) (word c) x flag G) p)) p))
+      (raw (And (BiEq next (BiS n)) done)
+        (fn flag MsWord stride (JfStride at MaFour) gate (NwSmallGate n)
+            inc (BiEq next (BiS n)) bit (NrBit word role flag)
+            cases (NwChoice (at n BiZ) len (NwFlat4 F (word b) (word c) x flag G))
+          (let run (NwChosen (at n BiZ) len (NwFlat4 F (word b) (word c) x flag G) cases)
+            (pair (BiEq next (BiS n)) done inc
+              (fn p Prop use (Pi v MsWord
+                  (-> (NrBit word role v) (NrWrite4 at F n (word b) (word c) x v G) p))
+                (use flag bit (NwToRow4 at F n (word b) (word c) x flag G
+                  (NwColumns at MaFour stride) run))))))))))
+(thm NwJointStep
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord G RwAddr next BiI
+    (-> (NwJoint word at F len n b c x G next)
+      (And (BiEq next (BiS n)) (NrWrite3 at F n (word b) (word c) x G))))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord G RwAddr next BiI
+      raw (NwJoint word at F len n b c x G next)
+    (let done (NrWrite3 at F n (word b) (word c) x G)
+      (raw (And (BiEq next (BiS n)) done)
+        (fn stride (JfStride at MaThree) gate (NwJointGate n) inc (BiEq next (BiS n))
+            cases (NwChoice (at n BiZ) len (NwFlat3 F (word b) (word c) x G))
+          (let run (NwChosen (at n BiZ) len (NwFlat3 F (word b) (word c) x G) cases)
+            (pair (BiEq next (BiS n)) done inc (NwToRow3 at F n (word b) (word c) x G
+              (NwColumns at MaThree stride) run))))))))
+(thm NwSmallStride
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord role Prop G RwAddr next BiI
+    (-> (NwSmall word at F len n b c x role G next) (JfStride at MaFour)))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord role Prop G RwAddr next BiI
+      raw (NwSmall word at F len n b c x role G next)
+    (raw (JfStride at MaFour)
+      (fn flag MsWord stride (JfStride at MaFour) gate (NwSmallGate n)
+          inc (BiEq next (BiS n)) bit (NrBit word role flag)
+          cases (NwChoice (at n BiZ) len (NwFlat4 F (word b) (word c) x flag G)) stride))))
+(thm NwJointStride
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord G RwAddr next BiI
+    (-> (NwJoint word at F len n b c x G next) (JfStride at MaThree)))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord G RwAddr next BiI
+      raw (NwJoint word at F len n b c x G next)
+    (raw (JfStride at MaThree)
+      (fn stride (JfStride at MaThree) gate (NwJointGate n) inc (BiEq next (BiS n))
+          cases (NwChoice (at n BiZ) len (NwFlat3 F (word b) (word c) x G)) stride))))
+(thm NwSmallRoom
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord role Prop G RwAddr next BiI
+    (-> (NwSmall word at F len n b c x role G next) (NwRoom n)))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord role Prop G RwAddr next BiI
+      raw (NwSmall word at F len n b c x role G next)
+    (raw (NwRoom n)
+      (fn flag MsWord stride (JfStride at MaFour) gate (NwSmallGate n)
+          inc (BiEq next (BiS n)) bit (NrBit word role flag)
+          cases (NwChoice (at n BiZ) len (NwFlat4 F (word b) (word c) x flag G))
+        (NwSmallLimit n gate)))))
+(thm NwJointRoom
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord G RwAddr next BiI
+    (-> (NwJoint word at F len n b c x G next) (NwRoom n)))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI b BiI c BiI x MsWord G RwAddr next BiI
+      raw (NwJoint word at F len n b c x G next)
+    (raw (NwRoom n)
+      (fn stride (JfStride at MaThree) gate (NwJointGate n) inc (BiEq next (BiS n))
+          cases (NwChoice (at n BiZ) len (NwFlat3 F (word b) (word c) x G))
+        (NwJointLimit n gate)))))

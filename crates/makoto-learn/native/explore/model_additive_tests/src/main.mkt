@@ -1,0 +1,313 @@
+// Checks of `ml_model_additive`.
+//
+// The program prints small problems with everything that the package says about them, and
+// `verify.py` computes the same from the definitions with 60 digits. With a directory as its argument
+// it goes on to trials with planted curves, 40 of each kind or as many as a second argument says.
+// With four arguments, `bench KIND ROWS CURVES`, it fits one model, for measuring the time. With a KIND of
+// 10 or more, `level KIND ROWS RUNS`, it measures how often the test by simulation finds a part.
+// `trend ROWS RUNS SEED` compares the penalties on the same planted binomial data.
+// `adjust ROWS RUNS SEED` compares ordinary and bias-corrected regression splines.
+// `fixed ROWS RUNS SEED` checks the library's fixed basis alongside REML.
+
+mod additive_bench;
+mod additive_data;
+mod additive_levels;
+mod additive_ranks;
+mod additive_show;
+mod additive_trials;
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_chi_squared;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_fisher;
+mod ml_gamma;
+mod ml_gamma_distribution;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_model_additive;
+mod ml_model_additive_dependence;
+mod ml_model_additive_drawn;
+mod ml_model_additive_effects;
+mod ml_model_additive_random;
+mod ml_model_additive_rank;
+mod ml_model_additive_rows;
+mod ml_model_additive_search;
+mod ml_model_additive_slopes;
+mod ml_model_additive_state;
+mod ml_model_additive_sums;
+mod ml_model_choice;
+mod ml_model_columns;
+mod ml_model_curvature;
+mod ml_model_family;
+mod ml_model_segments;
+mod ml_model_terms;
+mod ml_model_terms_basis;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_student;
+mod ml_sum;
+mod ml_svd;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use additive_bench::bench;
+use additive_data::{CATEGORY, drawn};
+use additive_levels::{level, nulls, numbers};
+use additive_ranks::ranks;
+use additive_show::{show_data, show_fit};
+use additive_trials::{adjusted, fixed_comparison, sensitivity, trial};
+use ml_error::Error;
+use ml_model_additive::{Options, defaults};
+use ml_model_family::{Family, Link};
+use ml_model_terms::{Grid, Part};
+use ml_real::INFINITY;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let mut second = [0u8; 1024];
+    let mut third = [0u8; 1024];
+    let mut fourth = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let more = os_arg(2, &mut second);
+    let last = os_arg(3, &mut third);
+    let end = os_arg(4, &mut fourth);
+    let done = if more > 0 && last > 0 && end > 0 {
+        if length == 5
+            && text[0] == 116
+            && text[1] == 114
+            && text[2] == 101
+            && text[3] == 110
+            && text[4] == 100 {
+            sensitivity(number(&second), number(&third), number(&fourth) as u64)
+        } else if length == 6
+            && text[0] == 97
+            && text[1] == 100
+            && text[2] == 106
+            && text[3] == 117
+            && text[4] == 115
+            && text[5] == 116 {
+            adjusted(number(&second), number(&third), number(&fourth) as u64)
+        } else if length == 5
+            && text[0] == 102
+            && text[1] == 105
+            && text[2] == 120
+            && text[3] == 101
+            && text[4] == 100 {
+            fixed_comparison(number(&second), number(&third), number(&fourth) as u64)
+        } else if number(&second) >= 10 {
+            levels(number(&second) -% 10, number(&third), number(&fourth))
+        } else {
+            bench(number(&second), number(&third), number(&fourth), 0.3)
+        }
+    } else {
+        all(length > 0, if more > 0 { number(&second) } else { 40 })
+    };
+    match done {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+/// The kinds 0 to 3 are the families with a part that does nothing, and 4 to 7 those with a weak effect.
+fn levels(kind: usize, rows: usize, runs: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let family = match kind % 4 {
+        0 => Family::Gaussian,
+        1 => Family::Binomial,
+        2 => Family::Poisson,
+        _ => Family::Gamma,
+    };
+    level(family, rows, 1.0, if kind < 4 { 0.0 } else { 0.4 }, runs, 99, 100 +% kind as u64)
+}
+
+/// The digits at the start of an argument.
+fn number(text: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..text.len() {
+        if text[i] < 48 || text[i] > 57 {
+            break;
+        }
+        n = n *% 10 +% (text[i] - 48) as usize;
+    }
+    n
+}
+
+/// The small problems, and with a directory as the argument the trials.
+fn all(more: bool, runs: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    small()?;
+    if more {
+        ranks(if runs > 100 { 500 } else { 100 }, 1.0)?;
+        trial(Family::Gaussian, 60, 0.3, runs, 1)?;
+        trial(Family::Gaussian, 200, 0.3, runs, 2)?;
+        trial(Family::Gaussian, 200, 1.0, runs, 3)?;
+        trial(Family::Gaussian, 1000, 1.0, runs, 4)?;
+        trial(Family::Binomial, 200, 0.0, runs, 5)?;
+        trial(Family::Binomial, 1000, 0.0, runs, 6)?;
+        trial(Family::Poisson, 200, 0.0, runs, 7)?;
+        trial(Family::Gamma, 200, 0.0, runs, 8)?;
+        numbers(20000, 1.0)?;
+        nulls(Family::Gaussian, 60, 0.3, runs, 11)?;
+        nulls(Family::Gaussian, 200, 1.0, runs, 12)?;
+        nulls(Family::Binomial, 200, 0.0, runs, 13)?;
+        nulls(Family::Poisson, 200, 0.0, runs, 14)?;
+        nulls(Family::Gamma, 200, 0.0, runs, 15)?;
+        level(Family::Gaussian, 60, 0.3, 0.0, 10, 39, 21)?;
+        level(Family::Poisson, 60, 0.0, 2.0, 5, 39, 22)?;
+    }
+    Ok(())
+}
+
+fn options(family: Family, link: Link) -> Options {
+    let mut o = defaults(family);
+    o.link = link;
+    o.grid = Grid { segments: 4, sides: 2, degree: 3, order: 2 };
+    o
+}
+
+/// Several models for one set of data, with given and with chosen penalties.
+fn models(id: usize, n: usize, weighing: usize, o: Options) -> Result<(), Error>
+    uses io, alloc
+{
+    let d = drawn(n, o.family, weighing, id as u64)?;
+    show_data(id, &d)?;
+    let none: [f64; 0] = [];
+    let one = [Part::Curve(1)];
+    let penalties = [0.7];
+    show_fit(id, &d, &one, &penalties, &o, true)?;
+    show_fit(id, &d, &one, &none, &o, true)?;
+    let two = [Part::Line(0), Part::Curve(1), Part::Curve(2)];
+    let penalties = [0.03, 20.0];
+    show_fit(id, &d, &two, &penalties, &o, true)?;
+    let penalties = [INFINITY, 1.0];
+    show_fit(id, &d, &two, &penalties, &o, true)?;
+    show_fit(id, &d, &two, &none, &o, true)?;
+    if id == 3 {
+        let mut cubic = o;
+        cubic.grid.order = 4;
+        show_fit(id, &d, &two, &penalties, &cubic, true)?;
+        show_fit(id, &d, &two, &none, &cubic, true)?;
+        let fixed = [0.0, 0.0];
+        show_fit(id, &d, &two, &fixed, &o, true)?;
+    }
+    let groups = [Part::Groups(CATEGORY), Part::Curves(1, CATEGORY), Part::Line(0)];
+    let penalties = [0.1, 1.0, 10.0];
+    show_fit(id, &d, &groups, &penalties, &o, true)?;
+    show_fit(id, &d, &groups, &none, &o, true)?;
+    let whole = [Part::Surface(1, 2), Part::Line(0)];
+    let penalties = [0.5, 2.0];
+    show_fit(id, &d, &whole, &penalties, &o, true)?;
+    let penalties = [INFINITY, 2.0];
+    show_fit(id, &d, &whole, &penalties, &o, true)?;
+    show_fit(id, &d, &whole, &none, &o, true)?;
+    let split = [Part::Curve(1), Part::Curve(2), Part::Interaction(1, 2)];
+    let penalties = [1.0, 0.2, 3.0, 5.0];
+    show_fit(id, &d, &split, &penalties, &o, true)?;
+    show_fit(id, &d, &split, &none, &o, false)?;
+    let plain = [Part::Line(0), Part::Groups(CATEGORY)];
+    show_fit(id, &d, &plain, &none, &o, true)?;
+    // The curve holds the line.
+    let doubled = [Part::Line(1), Part::Curve(1)];
+    show_fit(id, &d, &doubled, &none, &o, false)
+}
+
+fn small() -> Result<(), Error>
+    uses io, alloc
+{
+    models(1, 40, 0, options(Family::Gaussian, Link::Identity))?;
+    models(2, 45, 1, options(Family::Gaussian, Link::Identity))?;
+    models(3, 60, 2, options(Family::Binomial, Link::Logit))?;
+    models(4, 50, 0, options(Family::Poisson, Link::Log))?;
+    models(5, 50, 2, options(Family::Gamma, Link::Log))?;
+    models(6, 60, 1, options(Family::Binomial, Link::Cloglog))?;
+
+    // A large offset at a success makes the displayed probability one.
+    // Its complement is positive, just as the probability at the failure is.
+    let mut d = drawn(120, Family::Binomial, 2, 7)?;
+    if d.y.len() < 2 || d.offset.len() < 2 {
+        return Err(Error::Shape);
+    }
+    d.y[0] = 1.0;
+    d.offset[0] = 50.0;
+    if d.y.len() < 2 || d.offset.len() < 2 {
+        return Err(Error::Shape);
+    }
+    d.y[1] = 0.0;
+    d.offset[1] = -50.0;
+    show_data(7, &d)?;
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2)];
+    let fixed = [0.0, 0.0];
+    let o = options(Family::Binomial, Link::Logit);
+    show_fit(7, &d, &parts, &fixed, &o, true)?;
+    weak_information(&o)
+}
+
+/// Draw 92 of the 200-row experiment with seed 20261230. In a sparse
+/// tail even the fourth-root basis has a poorly determined coefficient.
+fn weak_information(o: &Options) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = ml_random::seeded(20261230);
+    for _draw in 0..91000usize {
+        let _previous = ml_draw::uniform(&mut g);
+    }
+    let mut xs: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    for _i in 0..200usize {
+        let a = ml_draw::uniform(&mut g);
+        let b = ml_draw::uniform(&mut g);
+        let c = ml_draw::uniform(&mut g);
+        let d = ml_draw::uniform(&mut g);
+        let rise = 2.0 / (1.0 + ml_exp::exp(-(c - 0.5) * 16.0)) - 1.0;
+        let u = a + 6.0 * (b - 0.5) * (b - 0.5) + rise - 0.5;
+        let p = 1.0 / (1.0 + ml_exp::exp(-u));
+        let draw = ml_draw::uniform(&mut g);
+        ml_vec::push(&mut xs, a)?;
+        ml_vec::push(&mut xs, b)?;
+        ml_vec::push(&mut xs, c)?;
+        ml_vec::push(&mut xs, d)?;
+        ml_vec::push(&mut ys, if draw < p { 1.0 } else { 0.0 })?;
+    }
+    let d = additive_data::Data {
+        x: ml_matrix::from_vec(xs, 200, 4)?,
+        y: ys,
+        weights: vec_new(),
+        offset: vec_new(),
+    };
+    show_data(8, &d)?;
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2), Part::Curve(3)];
+    let fixed = [0.0, 0.0, 0.0];
+    show_fit(8, &d, &parts, &fixed, &o, true)
+}

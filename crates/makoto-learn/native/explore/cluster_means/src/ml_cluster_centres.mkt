@@ -1,0 +1,209 @@
+use ml_cluster_frame::add_row;
+use ml_cluster_lanes::squared;
+use ml_real::INFINITY;
+use ml_vec::{fill, row_fits};
+
+pub fn touch(touched: &mut [bool], j: usize) {
+    if j < touched.len() {
+        touched[j] = true;
+    }
+}
+
+pub fn own_squares(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    centres: &[f64],
+    count: usize,
+    labels: &[usize],
+    out: &mut [f64],
+) {
+    for i in 0..rows
+        invariant out.len() == rows
+    {
+        let j = labels[i];
+        if j < count {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(j as int, count as int, cols as int);
+            }
+            out[i] = squared(&centres[j * cols..j * cols + cols], &data[i * cols..i * cols + cols]);
+        }
+    }
+}
+
+/// The row that is farthest from its centre, of those in clusters of more than one row.
+fn farthest(far: &[f64], labels: &[usize], sizes: &[usize]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < far.len() && i < labels.len() && labels[i] < sizes.len(),
+        None => true,
+    }
+{
+    let mut at: Option<usize> = None;
+    let mut most: f64 = 0.0;
+    for i in 0..far.len()
+        invariant match at {
+            Some(k) => k < far.len() && k < labels.len() && labels[k] < sizes.len(),
+            None => true,
+        }
+    {
+        if i < labels.len() && far[i] > most {
+            let j = labels[i];
+            if j < sizes.len() && sizes[j] > 1 {
+                most = far[i];
+                at = Some(i);
+            }
+        }
+    }
+    at
+}
+
+pub fn fill_empty(
+    far: &mut [f64],
+    labels: &mut [usize],
+    sizes: &mut [usize],
+    upper: &mut [f64],
+    lower: &mut [f64],
+    touched: &mut [bool],
+) -> usize {
+    let mut taken: usize = 0;
+    for j in 0..sizes.len()
+        invariant far.len() == old(far).len()
+        invariant labels.len() == old(labels).len()
+        invariant sizes.len() == old(sizes).len()
+        invariant upper.len() == old(upper).len()
+        invariant lower.len() == old(lower).len()
+        invariant touched.len() == old(touched).len()
+    {
+        if sizes[j] == 0 {
+            match farthest(&far, &labels, &sizes) {
+                Some(i) => {
+                    let from = labels[i];
+                    sizes[from] = sizes[from] -% 1;
+                    sizes[j] = 1;
+                    labels[i] = j;
+                    far[i] = 0.0;
+                    touch(&mut touched, from);
+                    touch(&mut touched, j);
+                    // Nothing is known of this row, so the next step looks at all centres.
+                    if i < upper.len() && i < lower.len() {
+                        upper[i] = INFINITY;
+                        lower[i] = 0.0;
+                    }
+                    taken = taken +% 1;
+                }
+                None => {}
+            }
+        }
+    }
+    taken
+}
+
+/// Set the marked centres that have rows to 0.
+fn clear(centres: &mut [f64], count: usize, cols: usize, sizes: &[usize], touched: &[bool])
+    requires centres.len() == count * cols && sizes.len() == count && touched.len() == count
+    ensures centres.len() == old(centres).len()
+{
+    for j in 0..count
+        invariant centres.len() == count * cols
+    {
+        if touched[j] && sizes[j] > 0 {
+            proof {
+                row_fits(j as int, count as int, cols as int);
+            }
+            fill(&mut centres[j * cols..j * cols + cols], 0.0);
+        }
+    }
+}
+
+/// Add the rows to the sums of their marked clusters.
+fn add_rows(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    labels: &[usize],
+    touched: &[bool],
+    centres: &mut [f64],
+    low: &mut [f64],
+    count: usize,
+)
+    requires data.len() == rows * cols && labels.len() == rows && touched.len() == count
+    requires centres.len() == count * cols && low.len() == count * cols
+    ensures centres.len() == old(centres).len()
+    ensures low.len() == old(low).len()
+{
+    for i in 0..rows
+        invariant centres.len() == count * cols
+        invariant low.len() == count * cols
+    {
+        let j = labels[i];
+        if j < count && touched[j] {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(j as int, count as int, cols as int);
+            }
+            add_row(
+                &mut centres[j * cols..j * cols + cols],
+                &mut low[j * cols..j * cols + cols],
+                &data[i * cols..i * cols + cols],
+            );
+        }
+    }
+}
+
+fn divide(hi: &mut [f64], lo: &[f64], n: f64)
+    requires hi.len() == lo.len()
+    ensures hi.len() == old(hi).len()
+{
+    for t in 0..lo.len()
+        invariant hi.len() == lo.len()
+    {
+        hi[t] = (hi[t] + lo[t]) / n;
+    }
+}
+
+/// Turn the sums of the marked clusters into means.
+fn finish_means(
+    centres: &mut [f64],
+    low: &[f64],
+    count: usize,
+    cols: usize,
+    sizes: &[usize],
+    touched: &[bool],
+)
+    requires centres.len() == count * cols && low.len() == count * cols
+    requires sizes.len() == count && touched.len() == count
+    ensures centres.len() == old(centres).len()
+{
+    for j in 0..count
+        invariant centres.len() == count * cols
+    {
+        if touched[j] && sizes[j] > 0 {
+            proof {
+                row_fits(j as int, count as int, cols as int);
+            }
+            divide(
+                &mut centres[j * cols..j * cols + cols],
+                &low[j * cols..j * cols + cols],
+                sizes[j] as% f64,
+            );
+        }
+    }
+}
+
+pub fn move_centres(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    labels: &[usize],
+    sizes: &[usize],
+    touched: &[bool],
+    centres: &mut [f64],
+    low: &mut [f64],
+    count: usize,
+) {
+    fill(&mut low, 0.0);
+    clear(&mut centres, count, cols, &sizes, &touched);
+    add_rows(&data, rows, cols, &labels, &touched, &mut centres, &mut low, count);
+    finish_means(&mut centres, &low, count, cols, &sizes, &touched);
+}

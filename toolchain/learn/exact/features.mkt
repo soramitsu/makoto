@@ -1,0 +1,170 @@
+// A monomial stores the exponent of axis j in the four bits at 4*j.
+// The exact learner caps the full basis at 45 columns, including 1.
+pub fn max_degree(arity: usize) -> usize {
+    if arity == 0 || arity > 16 { return 0; }
+    if arity == 1 { return 6; }
+    if arity == 2 { return 4; }
+    if arity == 3 { return 3; }
+    if arity <= 8 { return 2; }
+    1
+}
+
+// Visit degrees in order. Within a degree the exponents are descending
+// lexicographically, so earlier axes are preferred on dependent inputs.
+pub fn terms(arity: usize, degree: usize) -> Option<Vec<u64>> uses alloc {
+    let limit = max_degree(arity);
+    if limit == 0 || degree > limit { return None; }
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,45) { return None; }
+    vec_push(&mut out,0);
+    let mut start = 0usize;
+    for level in 0usize..degree {
+        let end = out.len();
+        for i in start..end {
+            let base = out[i];
+            // Append a factor on or after the last occupied axis. Each
+            // monomial then has exactly one parent in the preceding degree.
+            let mut high = base;
+            let mut first = 0usize;
+            while high > 15
+                decreases high
+            {
+                high >>= 4;
+                first += 1;
+            }
+            for j in first..arity {
+                let term = base+(1u64 << ((4*j) as u32));
+                vec_push(&mut out,term);
+            }
+        }
+        start = end;
+    }
+    Some(out)
+}
+
+// Evaluate a term of the given row's arity by repeated squaring.
+pub fn value(term: u64, row: &[BigInt]) -> BigInt {
+    let mut product = 1BigInt;
+    let mut rest = term;
+    let mut axis = 0usize;
+    while rest != 0
+        decreases rest
+    {
+        let mut power = rest & 15;
+        if power != 0 {
+            let mut factor = row[axis];
+            if factor == 0 { return 0; }
+            while power != 0
+                decreases power
+            {
+                if (power & 1) != 0 { product = product*factor; }
+                power >>= 1;
+                if power != 0 { factor = factor*factor; }
+            }
+        }
+        axis += 1;
+        rest >>= 4;
+    }
+    product
+}
+
+// Input and output are row-major. Keep the supplied column order when
+// evaluating a subset of the basis selected by elimination.
+pub fn matrix(rows: &[BigInt], d: usize, terms: &[u64]) -> Option<Vec<BigInt>> uses alloc {
+    let limit = max_degree(d);
+    if limit == 0 || rows.len() == 0 || rows.len()%d != 0 || terms.len() == 0 { return None; }
+    let n = rows.len()/d;
+    if n > usize::MAX/terms.len() { return None; }
+    for i in 0usize..terms.len() {
+        let mut rest = terms[i];
+        let mut degree = 0usize;
+        for axis in 0usize..d {
+            degree += (rest & 15) as usize;
+            rest >>= 4;
+        }
+        if rest != 0 || degree > limit { return None; }
+    }
+    let mut out: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut out,n*terms.len()) { return None; }
+    for i in 0usize..n {
+        for j in 0usize..terms.len() {
+            let x = value(terms[j],&rows[i*d..(i+1)*d]);
+            vec_push(&mut out,x);
+        }
+    }
+    Some(out)
+}
+
+fn basis_checks() -> Option<()> uses alloc {
+    let counts = [7usize,15,20,15,21,28,36,45,10,11,12,13,14,15,16,17];
+    for d in 1usize..17 {
+        let constant = terms(d,0)?;
+        assert constant.len() == 1 && constant[0] == 0;
+        let all = terms(d,max_degree(d))?;
+        assert all.len() == counts[d-1];
+        for j in 0usize..d { assert all[1+j] == (1u64 << ((4*j) as u32)); }
+    }
+    let cubic = terms(3,3)?;
+    let wanted = [0u64,1,16,256, 2,17,257,32,272,512,
+                  3,18,258,33,273,513,48,288,528,768];
+    for i in 0usize..wanted.len() { assert cubic[i] == wanted[i]; }
+    Some(())
+}
+
+#[test]
+fn ordered_monomials_through_each_degree_limit() uses alloc {
+    assert basis_checks() == Some(());
+}
+
+fn table_checks() -> Option<()> uses alloc {
+    let rows: [BigInt;4] = [-3,2, 4,0];
+    let quadratic = terms(2,2)?;
+    let table = matrix(&rows,2,&quadratic)?;
+    let expected: [BigInt;12] = [1,-3,2,9,-6,4, 1,4,0,16,0,0];
+    assert table.len() == expected.len();
+    for i in 0usize..table.len() { assert table[i] == expected[i]; }
+    let wide = (1BigInt << 300)+7;
+    let pair: [BigInt;2] = [-wide,3];
+    assert value(0x13,&pair) == -(wide*wide*wide*3);
+    let single: [BigInt;1] = [-wide];
+    let cube = wide*wide*wide;
+    assert value(6,&single) == cube*cube;
+    let last: [BigInt;16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,-wide];
+    assert value(1u64 << 60,&last) == -wide;
+    Some(())
+}
+
+#[test]
+fn exact_design_matrix_and_large_powers() uses alloc {
+    assert table_checks() == Some(());
+}
+
+fn term_count(d: usize, degree: usize) -> Option<usize> uses alloc {
+    let columns = terms(d,degree)?;
+    Some(columns.len())
+}
+
+fn cells(rows: &[BigInt], d: usize, columns: &[u64]) -> Option<usize> uses alloc {
+    let entries = matrix(&rows,d,&columns)?;
+    Some(entries.len())
+}
+
+fn invalid(rows: &[BigInt], d: usize, columns: &[u64]) -> bool uses alloc {
+    cells(&rows,d,&columns) == None
+}
+
+#[test]
+fn malformed_feature_requests() uses alloc {
+    assert max_degree(0) == 0 && max_degree(17) == 0;
+    assert term_count(0,0) == None;
+    assert term_count(17,1) == None;
+    assert term_count(2,5) == None;
+    let rows: [BigInt;2] = [1,2];
+    let columns = [0u64,1];
+    let missing_axis = [0u64,256];
+    let excessive = [0u64,0x32];
+    let empty: Vec<BigInt> = vec_new();
+    assert invalid(&rows,0,&columns) && invalid(&rows,3,&columns);
+    assert invalid(&empty,2,&columns) && invalid(&rows,2,&columns[0..0]);
+    assert invalid(&rows,2,&missing_axis) && invalid(&rows,2,&excessive);
+}

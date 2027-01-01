@@ -1,0 +1,92 @@
+use learn_graph_layer::clip;
+
+// The absolute dot product is at most 8 × 255 × 2. Even a vertex with
+// 4096 incoming edges receives a sum of at most 4096 × 255.
+fn project(weights: &[i32], row: &[u8]) -> i32 {
+    let mut sum: i32 = 0;
+    for j in 0..weights.len() {
+        if j < row.len() {
+            sum = sum +% weights[j] *% (row[j] as i32);
+        }
+    }
+    sum
+}
+
+fn start(states: &mut [u8], nodes: &[Vec<u8>], weights: &[i32]) {
+    for i in 0..states.len() {
+        if i < nodes.len() {
+            states[i] = clip(project(&weights, &nodes[i]));
+        }
+    }
+}
+
+/// The signed offset of each edge, zero for an edge without features.
+fn shift(offsets: &mut [i32], features: &[Vec<u8>], weights: &[i32]) {
+    for i in 0..offsets.len() {
+        offsets[i] = if i < features.len() { project(&weights, &features[i]) } else { 0 };
+    }
+}
+
+fn message(state: u8, offset: i32) -> i32 {
+    clip((state as i32) +% offset) as i32
+}
+
+/// Finish the entire scatter before updating any vertex.
+fn scatter(sums: &mut [i32], states: &[u8], offsets: &[i32], edges: &[[usize; 2]]) {
+    for i in 0..sums.len() {
+        sums[i] = 0;
+    }
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        let v: usize = edges[i][1];
+        if u < states.len() && v < sums.len() && i < offsets.len() {
+            sums[v] = sums[v] +% message(states[u], offsets[i]);
+        }
+    }
+}
+
+fn update(states: &mut [u8], sums: &[i32], layer: Layer) {
+    for i in 0..states.len() {
+        if i < sums.len() {
+            states[i] = layer.activate(states[i], sums[i]);
+        }
+    }
+}
+
+/// Only the designated root needs a final update.
+fn gathered(states: &[u8], offsets: &[i32], edges: &[[usize; 2]], root: usize) -> i32 {
+    let mut total: i32 = 0;
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        if edges[i][1] == root && u < states.len() && i < offsets.len() {
+            total = total +% message(states[u], offsets[i]);
+        }
+    }
+    total
+}
+
+pub fn root_input(
+    states: &mut [u8],
+    offsets: &mut [i32],
+    sums: &mut [i32],
+    nodes: &[Vec<u8>],
+    edges: &[[usize; 2]],
+    edge_features: &[Vec<u8>],
+    root: usize,
+    node_weights: &[i32],
+    edge_weights: &[i32],
+    layers: &[Layer],
+) -> Input {
+    if root >= states.len() {
+        return Input { own: 0, incoming: 0 };
+    }
+    start(&mut states, &nodes, &node_weights);
+    shift(&mut offsets, &edge_features, &edge_weights);
+    for k in 0..layers.len() {
+        if k + 1 < layers.len() {
+            scatter(&mut sums, &states, &offsets, &edges);
+            update(&mut states, &sums, layers[k]);
+        }
+    }
+    Input { own: states[root], incoming: gathered(&states, &offsets, &edges, root) }
+}

@@ -1,0 +1,106 @@
+use cert_text::compare_entry;
+use cert_text::entries;
+use cert_text::list;
+use cert_text::push;
+use std::bytes::equal;
+
+fn source_slices() -> Option<()> uses alloc {
+    let source = b"// π\r\nfn f<T>(x: T) -> T { x }\r\npub fn f /* call */(\r\n    values: &[u8; 2], extra: u8\r\n) /* end */ -> /* result */ [u8 /* width */; 2] /* body */ { [values[0], extra] }";
+    let interface = b"pub fn f(values: &[u8; 2], extra: u8) -> [u8; 2] requires extra > 0 ensures result[1] == /* keep */ extra;\nexample f([2, 3], 1) admits [2, 1];";
+    let mut problem = cert_text::copy(b"previous error");
+    let sig = lex_signature::of(&source,b"f",&mut problem)?;
+    assert problem.len() == 0;
+    assert equal(&sig.parameters,b" /* call */(\r\n    values: &[u8; 2], extra: u8\r\n) /* end */ -> /* result */ ");
+    assert equal(&sig.result_type,b"[u8 /* width */; 2]");
+    assert entries(&sig.names) == 2;
+    assert compare_entry(&sig.names,0,b"values") == 0;
+    assert compare_entry(&sig.names,1,b"extra") == 0;
+    let mut declared = lex_decl::empty();
+    assert lex_decl::read(&interface,&source,b"m",b"f",&mut declared,&mut problem);
+    assert compare_entry(&declared.preconditions,0,b"extra > 0") == 0;
+    assert compare_entry(&declared.postconditions,0,b"result[1] == /* keep */ extra") == 0;
+    assert compare_entry(&declared.examples,0,b"([2, 3], 1) admits [2, 1];") == 0;
+    Some(())
+}
+
+#[test]
+fn implementation_keeps_parameter_and_result_spelling_separate_from_the_contract() uses alloc {
+    assert source_slices() == Some(());
+}
+
+fn no_arguments() -> Option<()> uses alloc {
+    let source = b"fn enabled() -> bool ensures result == true { true }";
+    let mut problem: Vec<u8> = vec_new();
+    let sig = lex_signature::of(&source,b"enabled",&mut problem)?;
+    assert entries(&sig.names) == 0 && equal(&sig.parameters,b"() -> ");
+    assert equal(&sig.result_type,b"bool");
+    let mut declared = lex_decl::empty();
+    assert lex_decl::read(b"",&source,b"m",b"enabled",&mut declared,&mut problem);
+    assert compare_entry(&declared.postconditions,0,b"result == true") == 0;
+    Some(())
+}
+
+#[test]
+fn a_private_signature_stops_before_inline_clauses() uses alloc {
+    assert no_arguments() == Some(());
+}
+
+fn collisions() -> Option<()> uses alloc {
+    let source = b"// f_quotient3\nfn f(value: i32) -> i32 { let f_quotient = value; f_quotient }\nfn g() { let s = b\"value_\\\"f_quotient3\"; }";
+    let interface = b"/* ignored */ pub fn f(value: i32) -> i32 ensures result == value;\npub fn f_quotient2() -> i32;";
+    let mut problem = cert_text::copy(b"stale");
+    let taken = lex_signature::names(&source,&interface,&mut problem)?;
+    assert problem.len() == 0 && entries(&taken) == 6;
+    assert compare_entry(&taken,0,b"f") == 0 && compare_entry(&taken,1,b"f_quotient") == 0;
+    assert compare_entry(&taken,2,b"f_quotient2") == 0 && compare_entry(&taken,3,b"g") == 0;
+    assert compare_entry(&taken,4,b"s") == 0 && compare_entry(&taken,5,b"value") == 0;
+    let sig = lex_signature::of(&source,b"f",&mut problem)?;
+    let mut parameters = list();
+    let mut paths = list();
+    let name = cert_text::entry(&sig.names,0);
+    push(&mut parameters,&name);
+    push(&mut paths,&name);
+    let mut types = list();
+    push(&mut types,b"i32");
+    let args = lex_render::Arguments { parameters: parameters, paths: paths, types: types };
+    let mut lib = lex_division::library(b"f",&taken);
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let powers = [0u64,1];
+    let coefficients: [BigInt;2] = [-1,2];
+    let id = models::leaf(&mut nodes,&mut terms,&powers,&coefficients,3)?;
+    let bounds = domain::Axis { lo: -2147483648, hi: 2147483647, lower: true, upper: true };
+    let output = lex_render::output(&mut lib,&nodes,&terms,id,&args,&sig.result_type,&bounds)?;
+    assert cert_text::has(&output.body,b"let value_ = f_quotient3(2 * (value as BigInt) - 1);");
+    assert entries(&lib.names) == 1 && compare_entry(&lib.names,0,b"f_quotient3") == 0;
+    Some(())
+}
+
+#[test]
+fn helper_names_reserve_identifiers_in_both_files_and_ignore_comments_and_literals() uses alloc {
+    assert collisions() == Some(());
+}
+
+fn refused(source: &[u8], expected: &[u8]) -> bool uses alloc {
+    let mut problem = cert_text::copy(b"old error");
+    match lex_signature::of(&source,b"f",&mut problem) {
+        Some(_) => false,
+        None => equal(&problem,&expected),
+    }
+}
+
+#[test]
+fn missing_generic_and_malformed_implementations_have_distinct_refusals() uses alloc {
+    let missing = b"expected a non-generic implementation of f";
+    let broken = b"cannot parse the package source";
+    assert refused(b"fn f<T>(x: T) -> T { x }",&missing);
+    assert refused(b"fn other() -> bool { false }",&missing);
+    assert refused(b"fn f() {}",b"expected a result type");
+    assert refused(b"fn f(x: u8) -> u8 { x } fn wrong( {",&broken);
+    assert refused(b"// \xff\nfn f() -> u8 { 1 }",&broken);
+    let mut problem: Vec<u8> = vec_new();
+    match lex_signature::names(b"fn valid() {}",b"// \xff",&mut problem) {
+        Some(_) => { assert false; },
+        None => { assert equal(&problem,&broken); },
+    }
+}

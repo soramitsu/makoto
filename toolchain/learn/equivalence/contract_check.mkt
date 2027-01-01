@@ -1,0 +1,136 @@
+// Exercise real Core call sites independently of helper execution. The
+// separately compiled fixtures give concrete operations for comparison.
+mod bdd;
+mod word;
+mod values;
+mod core_integer;
+mod contract_ops;
+mod contract_places;
+mod contract_id;
+mod contracts;
+mod contract_calls;
+mod contract_tests;
+
+use values::Context;
+use contract_calls::Evidence;
+use std::json::field;
+use std::json::is_value;
+use std::json::element;
+
+fn first(d: &[u8], name: &[u8]) -> Option<usize> {
+    let functions = field(&d,0,b"fns");
+    let n = contracts::size(&d,functions)?;
+    let mut pos = functions+1;
+    for j in 0usize..n {
+        let f = element(&d,pos)?;
+        let q = field(&d,pos,b"name");
+        if is_value(&d,field(&d,q,b"module"),b"\"main\"") && is_value(&d,field(&d,q,b"name"),&name) {
+            let body = field(&d,pos,b"body");
+            let pc = std::json::item(&d,body,0);
+            if field(&d,field(&d,pc,b"kind"),b"Call") == d.len() { return None; }
+            return Some(pc);
+        }
+        pos = f.next;
+    }
+    None
+}
+
+fn returned(d: &[u8], pc: usize) -> bool {
+    let ret = field(&d,field(&d,pc,b"kind"),b"Return");
+    is_value(&d,field(&d,ret,b"value"),b"{\"Copy\":1}")
+}
+
+fn exchange(cx: &mut Context, d: &[u8], pc: usize, log: &mut Evidence, pending: bool) -> Option<()> uses alloc {
+    let x = values::input(&mut cx,0,8,false)?;
+    let y = values::input(&mut cx,1,8,false)?;
+    let keep = values::input(&mut cx,2,8,false)?;
+    let parts = [x,y,keep];
+    let pair = values::aggregate(&mut cx,values::PARTS,0,&parts)?;
+    let mut slots = [pair,values::MISSING];
+    let mut next = pc;
+    let done = contract_calls::apply(&mut cx,&d,bdd::ONE,&mut next,&mut slots,&mut log)?;
+    if pending {
+        if done || next != pc || slots[0] != pair || slots[1] != values::MISSING { return None; }
+        return Some(());
+    }
+    // The two final handles must be exactly the opposite pre-call handles.
+    if !done || !returned(&d,next) || slots[1] != y || values::get(&cx,slots[0],0) != Some(y)
+        || values::get(&cx,slots[0],1) != Some(x) || values::get(&cx,slots[0],2) != Some(keep)
+        || values::get(&cx,pair,0) != Some(x) || values::get(&cx,pair,1) != Some(y) { return None; }
+    Some(())
+}
+
+fn increment(cx: &mut Context, d: &[u8], pc: usize, log: &mut Evidence, pending: bool) -> Option<()> uses alloc {
+    let x = values::input(&mut cx,0,8,false)?;
+    let mut slots = [x,values::MISSING];
+    let mut next = pc;
+    let done = contract_calls::apply(&mut cx,&d,bdd::ONE,&mut next,&mut slots,&mut log)?;
+    if pending {
+        if done || next != pc || slots[0] != x || slots[1] != values::MISSING { return None; }
+        return Some(());
+    }
+    if !done || !returned(&d,next) { return None; }
+    for index in 0usize..2 {
+        let w = values::word(&mut cx,slots[index])?;
+        if w.width != 8 || w.signed { return None; }
+        for i in 0usize..256 {
+            let input = [i as u8];
+            let mut value = 0usize;
+            for j in 0usize..8 {
+                let bit = bdd::evaluate(&cx.b,w.bits[j],&input);
+                if bit > 1 { return None; }
+                value += bit << (j as u32);
+            }
+            if value != (i+1)%256 { return None; }
+        }
+    }
+    Some(())
+}
+
+fn check(d: &[u8], pending: bool) -> Option<()> uses alloc {
+    let mut cx = values::new();
+    let mut log = contract_calls::empty();
+    let swap = first(&d,b"\"exchange\"")?;
+    let add = first(&d,b"\"increment\"")?;
+    if !pending {
+        // Stage both writes successfully and then discover that the
+        // destination slot cannot be addressed. Neither store may leak.
+        let x = values::input(&mut cx,0,8,false)?;
+        let y = values::input(&mut cx,1,8,false)?;
+        let parts = [x,y,x];
+        let pair = values::aggregate(&mut cx,values::PARTS,0,&parts)?;
+        let mut short = [pair];
+        let mut pc = swap;
+        if contract_calls::apply(&mut cx,&d,bdd::ONE,&mut pc,&mut short,&mut log) != None
+            || short[0] != pair || pc != swap || log.functions.len() != 0 { return None; }
+    }
+    for i in 0usize..2 {
+        exchange(&mut cx,&d,swap,&mut log,pending)?;
+        increment(&mut cx,&d,add,&mut log,pending)?;
+    }
+    let expected = if pending { 0usize } else { 2usize };
+    if log.functions.len() != expected || log.digests.len() != 64*expected { return None; }
+    for i in 0usize..expected {
+        let digest = contract_id::digest(&d,log.functions[i])?;
+        if !std::bytes::equal(&digest,&log.digests[64*i..64*(i+1)]) { return None; }
+    }
+    Some(())
+}
+
+fn main() -> u8 uses alloc, io, env {
+    let mut arg = [0u8;16];
+    let n = os_arg(1,&mut arg);
+    let pending = n == 9 && std::bytes::equal(&arg[0..9],b"--pending");
+    if n != -2 && (!pending || os_arg(2,&mut arg) != -2) { return 2; }
+    let mut image: Vec<u8> = vec_new();
+    while true {
+        let byte = match read_byte() { Some(v) => v, None => { break; }, };
+        if image.len() == 1048576 || !vec_try_reserve(&mut image,1) { return 1; }
+        vec_push(&mut image,byte);
+    }
+    if check(&image,pending) == None {
+        eprint_bytes(b"unexpected helper summary or writeback\n");
+        return 1;
+    }
+    0
+}

@@ -1,0 +1,85 @@
+// Project a node as a + 2*b and an edge as 2*c - d. The model stores
+// signed weights and biases with an offset of 255.
+fn projection() -> [u64;43] {
+    let mut m = [255u64;43];
+    m[0] = 256; m[1] = 257;
+    m[8] = 257; m[9] = 254;
+    m[16] = 256; m[17] = 256;
+    m[40] = 2; m[41] = 2; m[42] = 1;
+    m
+}
+
+#[test]
+fn a_negative_edge_offset_precedes_the_root_update() uses alloc {
+    let g = [2u64,1,1,0, 4+256,2, 65536,3+8*256];
+    let m = projection();
+    // The sender starts at six. The edge subtracts two before the
+    // residual layer adds the root's own two.
+    let expected = beam::activate(beam::layer(1,1,0),2,6+2*3-8);
+    assert expected == 6 && attributes::predict(&g,&m) == Some(expected);
+}
+
+fn fitted(g: &[u64]) -> Option<usize> uses alloc {
+    let models = attributes::fit(&g,2,2,1)?;
+    Some(models.len())
+}
+
+fn reject(g: &[u64], m: &[u64]) uses alloc {
+    assert fitted(&g) == None && attributes::predict(&g,&m) == None;
+}
+
+#[test]
+fn graph_rows_and_all_active_parameters_are_checked() uses alloc {
+    let mut m = projection();
+    m[16] = 255; m[20] = 256; m[42] = 2;
+    let mut g = [3u64,2,2,11, 1+2*256,6+9*256,1+3*256, 65536,3+4*256, 131073,5+6*256];
+    assert attributes::predict(&g,&m) == Some(11u8);
+    assert fitted(&g) == Some(attributes::WORDS);
+    let empty = [0u64;4];
+    reject(&empty,&m);
+    // The header holds exactly one label. Missing it, adding a second
+    // label or dropping an edge feature changes the record length.
+    let missing = [3u64,2,2, 1+2*256,6+9*256,1+3*256, 65536,3+4*256, 131073,5+6*256];
+    let extra = [3u64,2,2,11, 1+2*256,6+9*256,1+3*256, 65536,3+4*256, 131073,5+6*256,11];
+    reject(&missing,&m);
+    reject(&extra,&m);
+    reject(&g[0..10],&m);
+    // Each feature word has exactly two byte slots, including zeros.
+    let positions = [2usize,3,3,4,7,9,10];
+    let bad = [3u64,u64::MAX,256,65536,3*65536,3+2*65536,65536];
+    for i in 0usize..positions.len() {
+        let at = positions[i];
+        let saved = g[at];
+        g[at] = bad[i];
+        reject(&g,&m);
+        g[at] = saved;
+    }
+    // Both i32 extremes, a zero or excessive depth and an out-of-range
+    // bias in the second layer. Each must fail before propagation.
+    let fields = [0usize,8,42,42,21];
+    let invalid = [2147483902u64,(-2147483393i64) as% u64,0,9,511];
+    for i in 0usize..fields.len() {
+        let at = fields[i];
+        let saved = m[at];
+        m[at] = invalid[i];
+        assert attributes::predict(&g,&m) == None;
+        m[at] = saved;
+    }
+}
+
+#[test]
+fn complete_records_at_the_vertex_and_edge_limits() uses alloc {
+    let mut g = [0u64;12294];
+    g[0] = 4096; g[1] = 4096; g[4] = 255;
+    let mut m = projection();
+    m[16] = 257; m[17] = 254; m[18] = 510;
+    // Every self-loop sends 255. Clipping their sum too early would
+    // give 255 instead of zero after applying the negative coefficient.
+    let expected = beam::activate(beam::layer(2,-1,255),255,4096*255);
+    assert expected == 0 && attributes::predict(&g[0..12292],&m) == Some(expected);
+    assert fitted(&g[0..12292]) == Some(attributes::WORDS);
+    g[0] = 4097;
+    reject(&g[0..12293],&m);
+    g[0] = 4096; g[1] = 4097;
+    reject(&g,&m);
+}

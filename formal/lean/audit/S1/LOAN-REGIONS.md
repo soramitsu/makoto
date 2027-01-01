@@ -5,7 +5,7 @@ Run the standalone audit from the repository root with the
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 \
   --kamotsu "$KAMOTSU"
 ```
@@ -79,7 +79,7 @@ calls have the same instruction sequence.
 | Fixed array | 9,061 | `2033f10878427d38f51b89688da243d09762ee78cfde02e197f5701544a9fa7d` |
 | Vector | 9,498 | `f97f007dfe69710920b5cf83f3da0997cd8ca4320290ada553bc3909d8212230` |
 
-For each version the [observer](production.rs) exports the checked
+For each version the [observer](observers/production.mkt) exports the checked
 Core, raw rule-2 terms, statements and goal identities for the baseline
 and two source edits. The audit pins all six inventories. Lean checks
 the full canonical Core bytes, the caller's argument modes and local
@@ -140,7 +140,7 @@ from the repository root.
 ```sh
 bash formal/lean/audit/NativeProof/lowering.sh vector_slice --mutations
 bash formal/lean/audit/NativeProof/vector_slice_receipt.sh \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [receipt check](../NativeProof/vector_slice_receipt.sh) builds a

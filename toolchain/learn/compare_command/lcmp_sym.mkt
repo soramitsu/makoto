@@ -1,0 +1,687 @@
+// Values and local state of a paired symbolic execution.
+//
+// Each scalar leaf of an input has its own number. Its bits come into being
+// only when an operation needs them. A copied aggregate shares its list, and
+// a write below it makes new lists on the path to the changed field, so an
+// equal list number means an equal value. Nothing is ever changed in place
+// but the slots of a frame, which belong to that frame alone.
+use bdd::Bdd;
+use bdd::ONE;
+use bdd::ZERO;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CONSTVAL_UNIT;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_INDEX;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STRUCTDEF_COPY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lcmp_words::Bank;
+use word::Word;
+
+// The forms of a value and its two fields. Lists are numbers in `lists`.
+pub const NOTHING: u64 = 0;      // the only value of the unit type
+pub const INPUT: u64 = 1;        // number, type or FLAG
+pub const BITS: u64 = 2;         // stored word
+pub const PARTS: u64 = 3;        // list of the fields or elements
+pub const MAYBE: u64 = 4;        // condition of its presence, value+1 or 0
+pub const VARIANT: u64 = 5;      // ordinal, list
+pub const CHOICE: u64 = 6;       // list of conditions and lists
+pub const UNIT: u64 = 0;
+const FLAG: u64 = 18446744073709551615;
+
+// The work of one proof. Every value, slot and statement costs one or more.
+pub const BUDGET: usize = 262144;
+// Values below 33 levels only. Built ones have a deeper bound.
+pub const TYPES: usize = 33;
+pub const NESTING: usize = 512;
+
+pub struct Cx {
+    pub b: Bdd,
+    pub words: Bank,
+    values: Vec<u64>,
+    lists: Vec<u64>,
+    slots: Vec<u64>,
+    stacks: Vec<u64>,
+    pub inputs: usize,
+    pub left: usize,
+    pub coordinates: usize,
+    pub paths: usize,
+    pub calls: usize,
+    pub loops: usize,
+    pub counted: usize,
+    pub depth: usize,
+    pub helpers: Vec<u64>,
+    pub contracts: Vec<u64>,
+}
+
+pub fn context() -> Cx uses alloc {
+    let b = bdd::new();
+    let words = lcmp_words::bank();
+    let mut c = Cx {
+        b: b, words: words, values: vec_new(), lists: vec_new(), slots: vec_new(), stacks: vec_new(),
+        inputs: 0, left: BUDGET, coordinates: 0, paths: 0, calls: 0, loops: 0, counted: 0, depth: 0,
+        helpers: vec_new(), contracts: vec_new(),
+    };
+    let _unit = value(&mut c,NOTHING,0,0);
+    c
+}
+
+// Bound work and storage apart from the limits of the diagrams.
+pub fn charge(c: &mut Cx, n: usize) -> bool {
+    if c.left < n { return false; }
+    c.left -= n;
+    true
+}
+
+pub fn value(c: &mut Cx, form: u64, a: u64, b: u64) -> u64 uses alloc {
+    let id = (c.values.len()/3) as u64;
+    append(&mut c.values,form);
+    append(&mut c.values,a);
+    append(&mut c.values,b);
+    id
+}
+pub fn form(c: &Cx, v: u64) -> u64 { c.values[v as usize*3] }
+pub fn first(c: &Cx, v: u64) -> u64 { c.values[v as usize*3+1] }
+pub fn second(c: &Cx, v: u64) -> u64 { c.values[v as usize*3+2] }
+
+pub fn list(c: &mut Cx, items: &[u64]) -> u64 uses alloc {
+    let id = c.lists.len() as u64;
+    append(&mut c.lists,items.len() as u64);
+    for i in 0usize..items.len() { append(&mut c.lists,items[i]); }
+    id
+}
+pub fn size(c: &Cx, l: u64) -> usize { c.lists[l as usize] as usize }
+pub fn entry(c: &Cx, l: u64, i: usize) -> u64 { c.lists[l as usize+1+i] }
+
+pub fn bits(c: &mut Cx, w: &Word) -> u64 uses alloc {
+    let id = lcmp_words::store(&mut c.words,&w);
+    value(&mut c,BITS,id as u64,0)
+}
+pub fn flag(c: &mut Cx, on: bool) -> u64 uses alloc {
+    let w = lcmp_words::boolean(on);
+    bits(&mut c,&w)
+}
+pub fn number(c: &mut Cx, n: usize) -> Option<u64> uses alloc {
+    let w = word::constant(n as u128,64,false)?;
+    Some(bits(&mut c,&w))
+}
+
+fn input(c: &mut Cx, t: u64) -> u64 uses alloc {
+    let id = c.inputs as u64;
+    c.inputs += 1;
+    value(&mut c,INPUT,id,t)
+}
+
+pub fn is_flag(c: &Cx, q: &Image, v: u64) -> bool { second(&c,v) == FLAG || tag(&q,second(&c,v)) == TY_BOOL }
+
+// The bits of a scalar.
+pub fn word_of(c: &mut Cx, q: &Image, v: u64) -> Option<Word> uses alloc {
+    let k = form(&c,v);
+    let a = first(&c,v);
+    if k == BITS { return Some(lcmp_words::load(&c.words,a as usize)); }
+    if k != INPUT { return None; }
+    let t = second(&c,v);
+    if t == FLAG { return word::input(&mut c.b,a as usize,1,false); }
+    lcmp_words::input(&mut c.b,&q,a,t)
+}
+
+pub fn condition(c: &mut Cx, q: &Image, v: u64) -> Option<usize> uses alloc {
+    let w = word_of(&mut c,&q,v)?;
+    if w.width != 1 { return None; }
+    Some(w.bits[0])
+}
+
+// A scalar whose bits are all known.
+pub fn known(c: &Cx, v: u64) -> Option<usize> {
+    if form(&c,v) != BITS { return None; }
+    let id = first(&c,v) as usize;
+    let n = lcmp_words::width(&c.words,id);
+    let mut out = 0usize;
+    for i in 0usize..n {
+        let b = lcmp_words::bit(&c.words,id,n-1-i);
+        if b > ONE || out > 9223372036854775807 { return None; }
+        out = out*2+b;
+    }
+    Some(out)
+}
+
+fn fresh_flag(c: &mut Cx, q: &Image, fuel: usize) -> Option<usize> uses alloc {
+    if fuel == 0 || !charge(&mut c,1) { return None; }
+    let v = input(&mut c,FLAG);
+    condition(&mut c,&q,v)
+}
+
+fn fresh_fields(c: &mut Cx, q: &Image, types: u64, record: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,types) {
+        let one = item(&q,types,i);
+        let t = if record { get(&q,one,FIELDDEF_TY) } else { one };
+        let v = fresh(&mut c,&q,t,fuel-1)?;
+        append(&mut items,v);
+    }
+    Some(list(&mut c,&items))
+}
+
+fn fresh_choice(c: &mut Cx, q: &Image, def: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    let n = len(&q,get(&q,def,ENUMDEF_VARIANTS));
+    if fuel == 0 || n == 0 || !charge(&mut c,n) { return None; }
+    let mut rest = ONE;
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let mut on = rest;
+        if i+1 < n {
+            let chosen = fresh_flag(&mut c,&q,(fuel-1)/2)?;
+            on = bdd::band(&mut c.b,rest,chosen)?;
+            rest = bdd::bxor(&mut c.b,rest,on)?;
+        }
+        let fields = fresh_fields(&mut c,&q,core_types::payload_list(&q,def,i as u64),false,fuel-1)?;
+        append(&mut items,on as u64);
+        append(&mut items,fields);
+    }
+    let l = list(&mut c,&items);
+    Some(value(&mut c,CHOICE,l,0))
+}
+
+// An arbitrary value of an executable type that can be copied. `fuel` falls
+// by two for each level.
+fn fresh(c: &mut Cx, q: &Image, t: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel < 2 || !charge(&mut c,1) { return None; }
+    let k = tag(&q,t);
+    if k == TY_UNIT { return Some(UNIT); }
+    if k == TY_BOOL || k == TY_INT { return Some(input(&mut c,t)); }
+    if k == TY_ARRAY {
+        let one = core_types::ty_child(&q,t);
+        let n = core_types::ty_ordinal(&q,t);
+        let mut items: Vec<u64> = vec_new();
+        for i in 0u64..n { let v = fresh(&mut c,&q,one,fuel-2)?; append(&mut items,v); }
+        let l = list(&mut c,&items);
+        return Some(value(&mut c,PARTS,l,0));
+    }
+    if k == TY_OPTION {
+        if fuel < 4 || !charge(&mut c,1) { return None; }
+        let there = input(&mut c,FLAG);
+        let v = fresh(&mut c,&q,core_types::ty_child(&q,t),fuel-2)?;
+        let on = condition(&mut c,&q,there)?;
+        return Some(value(&mut c,MAYBE,on as u64,v+1));
+    }
+    if k != TY_STRUCT && k != TY_ENUM { return None; }
+    let def = core_types::type_def(&q,payload(&q,t));
+    let body = payload(&q,def);
+    if k == TY_STRUCT {
+        if tag(&q,def) != TYPEDEF_STRUCT || get(&q,body,STRUCTDEF_COPY) == 0 { return None; }
+        let l = fresh_fields(&mut c,&q,get(&q,body,STRUCTDEF_FIELDS),true,fuel-1)?;
+        return Some(value(&mut c,PARTS,l,0));
+    }
+    if tag(&q,def) != TYPEDEF_ENUM { return None; }
+    fresh_choice(&mut c,&q,body,fuel)
+}
+
+pub fn arbitrary(c: &mut Cx, q: &Image, t: u64) -> Option<u64> uses alloc { fresh(&mut c,&q,t,2*TYPES) }
+
+// ---- Equality -----------------------------------------------------------------------------------
+
+fn same_bits(c: &mut Cx, q: &Image, live: usize, a: u64, b: u64) -> Option<usize> uses alloc {
+    let x = word_of(&mut c,&q,a)?;
+    let y = word_of(&mut c,&q,b)?;
+    if x.width != y.width { return None; }
+    let mut out = live;
+    for i in 0usize..x.width {
+        let differ = bdd::bxor(&mut c.b,x.bits[i],y.bits[i])?;
+        let same = bdd::invert(&mut c.b,differ)?;
+        out = bdd::band(&mut c.b,out,same)?;
+    }
+    Some(out)
+}
+
+fn equal_lists(c: &mut Cx, q: &Image, live: usize, x: u64, y: u64, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 || size(&c,x) != size(&c,y) { return None; }
+    let mut out = live;
+    if x == y { return Some(out); }
+    for i in 0usize..size(&c,x) {
+        let u = entry(&c,x,i);
+        let v = entry(&c,y,i);
+        out = equal_guard(&mut c,&q,out,u,v,fuel-1)?;
+    }
+    Some(out)
+}
+
+// The same with the cost of a comparison of two aggregates.
+fn equal_fields(c: &mut Cx, q: &Image, live: usize, x: u64, y: u64, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 || !charge(&mut c,1) { return None; }
+    if live == ZERO { return Some(ZERO); }
+    equal_lists(&mut c,&q,live,x,y,fuel-1)
+}
+
+fn equal_maybe(c: &mut Cx, q: &Image, live: usize, a: u64, b: u64, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    let x = first(&c,a) as usize;
+    let y = first(&c,b) as usize;
+    let present = bdd::band(&mut c.b,x,y)?;
+    let both = bdd::band(&mut c.b,live,present)?;
+    let either = bdd::bor(&mut c.b,x,y)?;
+    let neither = bdd::invert(&mut c.b,either)?;
+    let absent = bdd::band(&mut c.b,live,neither)?;
+    if both == ZERO { return Some(absent); }
+    let u = second(&c,a);
+    let v = second(&c,b);
+    if fuel == 0 || u == 0 || v == 0 { return None; }
+    let same = equal_guard(&mut c,&q,both,u-1,v-1,fuel-1)?;
+    bdd::bor(&mut c.b,absent,same)
+}
+
+fn equal_choices(c: &mut Cx, q: &Image, live: usize, x: u64, y: u64, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 || size(&c,x) != size(&c,y) { return None; }
+    if x == y { return Some(live); }
+    let mut out = ZERO;
+    for i in 0usize..size(&c,x)/2 {
+        let on = entry(&c,x,2*i) as usize;
+        let other = entry(&c,y,2*i) as usize;
+        let pair = bdd::band(&mut c.b,on,other)?;
+        let hit = bdd::band(&mut c.b,live,pair)?;
+        let u = entry(&c,x,2*i+1);
+        let v = entry(&c,y,2*i+1);
+        let fields = equal_fields(&mut c,&q,hit,u,v,fuel-1)?;
+        out = bdd::bor(&mut c.b,out,fields)?;
+    }
+    Some(out)
+}
+
+fn equal_chosen(c: &mut Cx, q: &Image, live: usize, choice: u64, one: u64, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    let l = first(&c,choice);
+    let i = first(&c,one) as usize;
+    if fuel == 0 || i >= size(&c,l)/2 { return None; }
+    let on = entry(&c,l,2*i) as usize;
+    let hit = bdd::band(&mut c.b,live,on)?;
+    let u = entry(&c,l,2*i+1);
+    let v = second(&c,one);
+    equal_fields(&mut c,&q,hit,u,v,fuel-1)
+}
+
+// Exactly the part of `live` with equal values. The fields of a variant that
+// is not selected do not count.
+pub fn equal_guard(c: &mut Cx, q: &Image, live: usize, a: u64, b: u64, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 || !charge(&mut c,1) { return None; }
+    if live == ZERO { return Some(ZERO); }
+    let x = form(&c,a);
+    let y = form(&c,b);
+    let u = first(&c,a);
+    let v = first(&c,b);
+    if x == NOTHING && y == NOTHING { return Some(live); }
+    if x == INPUT && y == INPUT && u == v { return Some(live); }
+    if (x == INPUT || x == BITS) && (y == INPUT || y == BITS) { return same_bits(&mut c,&q,live,a,b); }
+    if x == MAYBE && y == MAYBE { return equal_maybe(&mut c,&q,live,a,b,fuel-1); }
+    if x == VARIANT && y == VARIANT {
+        if u != v { return Some(ZERO); }
+        let left = second(&c,a);
+        let right = second(&c,b);
+        return equal_lists(&mut c,&q,live,left,right,fuel-1);
+    }
+    if x == PARTS && y == PARTS { return equal_lists(&mut c,&q,live,u,v,fuel-1); }
+    if x == CHOICE && y == CHOICE { return equal_choices(&mut c,&q,live,u,v,fuel-1); }
+    if x == CHOICE && y == VARIANT { return equal_chosen(&mut c,&q,live,a,b,fuel-1); }
+    if x == VARIANT && y == CHOICE { return equal_chosen(&mut c,&q,live,b,a,fuel-1); }
+    None
+}
+
+fn same_bit(c: &mut Cx, live: usize, a: usize, b: usize) -> bool uses alloc {
+    let differ = match bdd::bxor(&mut c.b,a,b) { Some(n) => n, None => { return false; } };
+    match bdd::band(&mut c.b,live,differ) { Some(n) => n == ZERO, None => false }
+}
+
+fn same_words(c: &mut Cx, q: &Image, live: usize, a: u64, b: u64) -> bool uses alloc {
+    let x = match word_of(&mut c,&q,a) { Some(w) => w, None => { return false; } };
+    let y = match word_of(&mut c,&q,b) { Some(w) => w, None => { return false; } };
+    if x.width != y.width { return false; }
+    for i in 0usize..x.width { if !same_bit(&mut c,live,x.bits[i],y.bits[i]) { return false; } }
+    true
+}
+
+// Whether two values are equal on all of `live`. The payload of an absent
+// value cannot be observed, not even by a helper.
+pub fn equal(c: &mut Cx, q: &Image, live: usize, a: u64, b: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || !charge(&mut c,1) { return false; }
+    let x = form(&c,a);
+    let y = form(&c,b);
+    if x == NOTHING && y == NOTHING { return true; }
+    if x == INPUT && y == INPUT { if first(&c,a) == first(&c,b) { return true; } }
+    if (x == INPUT || x == BITS) && (y == INPUT || y == BITS) { return same_words(&mut c,&q,live,a,b); }
+    if x == MAYBE && y == MAYBE {
+        let on = first(&c,a) as usize;
+        let other = first(&c,b) as usize;
+        if !same_bit(&mut c,live,on,other) { return false; }
+        let present = match bdd::band(&mut c.b,live,on) { Some(n) => n, None => { return false; } };
+        if present == ZERO { return true; }
+        let u = second(&c,a);
+        let v = second(&c,b);
+        if u == 0 || v == 0 { return false; }
+        return equal(&mut c,&q,present,u-1,v-1,fuel-1);
+    }
+    if x == CHOICE || y == CHOICE {
+        return match equal_guard(&mut c,&q,live,a,b,fuel-1) { Some(n) => n == live, None => false };
+    }
+    let mut u = 0u64;
+    let mut v = 0u64;
+    if x == PARTS && y == PARTS { u = first(&c,a); v = first(&c,b); }
+    else if x == VARIANT && y == VARIANT && first(&c,a) == first(&c,b) { u = second(&c,a); v = second(&c,b); }
+    else { return false; }
+    if size(&c,u) != size(&c,v) { return false; }
+    if u == v { return true; }
+    for i in 0usize..size(&c,u) {
+        let left = entry(&c,u,i);
+        let right = entry(&c,v,i);
+        if !equal(&mut c,&q,live,left,right,fuel-1) { return false; }
+    }
+    true
+}
+
+// ---- Frames -------------------------------------------------------------------------------------
+
+// The slots of one function and the rest of each block that it is in.
+#[derive(Copy)]
+pub struct Frame { base: usize, pub count: usize, stack: usize, deep: usize, pub locals: u64 }
+
+const STACK: usize = 3;
+// The cells of a stored frame.
+pub const PACKED: usize = 5;
+
+pub fn unpack(cells: &[u64]) -> Frame {
+    Frame { base: cells[0] as usize, count: cells[1] as usize, stack: cells[2] as usize, deep: cells[3] as usize, locals: cells[4] }
+}
+
+pub fn pack(f: &Frame, cells: &mut [u64], at: usize) {
+    cells[at] = f.base as u64;
+    cells[at+1] = f.count as u64;
+    cells[at+2] = f.stack as u64;
+    cells[at+3] = f.deep as u64;
+    cells[at+4] = f.locals;
+}
+
+pub fn frame(c: &mut Cx, q: &Image, f: u64) -> Option<Frame> uses alloc {
+    let locals = get(&q,f,FUNC_LOCALS);
+    let n = len(&q,locals);
+    let body = get(&q,f,FUNC_BODY);
+    if !charge(&mut c,n) || body == 0 { return None; }
+    let base = c.slots.len();
+    for i in 0usize..n { append(&mut c.slots,0); }
+    let mut out = Frame { base: base, count: n, stack: 0, deep: 0, locals: locals };
+    enter(&mut c,&mut out,body-1);
+    Some(out)
+}
+
+pub fn weight(f: &Frame) -> usize { f.count+f.deep }
+
+// A frame of its own with the same content. The caller pays its weight.
+pub fn copy(c: &mut Cx, f: Frame) -> Frame uses alloc {
+    let base = c.slots.len();
+    for i in 0usize..f.count { let v = c.slots[f.base+i]; append(&mut c.slots,v); }
+    Frame { base: base, count: f.count, stack: f.stack, deep: f.deep, locals: f.locals }
+}
+
+pub fn enter(c: &mut Cx, f: &mut Frame, block: u64) uses alloc {
+    let below = f.stack as u64;
+    append(&mut c.stacks,block);
+    append(&mut c.stacks,0);
+    append(&mut c.stacks,below);
+    f.stack = c.stacks.len()/STACK;
+    f.deep += 1;
+}
+
+pub fn clear(f: &mut Frame) { f.stack = 0; f.deep = 0; }
+
+// The statement to run now, or 0. Finished blocks are left.
+pub fn next(c: &Cx, q: &Image, f: &mut Frame) -> u64 {
+    while f.stack > 0 {
+        let at = (f.stack-1)*STACK;
+        let block = c.stacks[at];
+        let i = c.stacks[at+1] as usize;
+        if i < len(&q,block) { return item(&q,block,i); }
+        f.stack = c.stacks[at+2] as usize;
+        f.deep -= 1;
+    }
+    0
+}
+
+pub fn consume(c: &mut Cx, f: &mut Frame) uses alloc {
+    let at = (f.stack-1)*STACK;
+    let block = c.stacks[at];
+    let i = c.stacks[at+1];
+    let below = c.stacks[at+2];
+    append(&mut c.stacks,block);
+    append(&mut c.stacks,i+1);
+    append(&mut c.stacks,below);
+    f.stack = c.stacks.len()/STACK;
+}
+
+pub fn slot(c: &Cx, f: &Frame, id: u64) -> Option<u64> {
+    if id >= f.count as u64 { return None; }
+    let v = c.slots[f.base+id as usize];
+    if v == 0 { return None; }
+    Some(v-1)
+}
+
+pub fn set(c: &mut Cx, f: &Frame, id: u64, v: u64) -> bool {
+    if id >= f.count as u64 { return false; }
+    let at = f.base+id as usize;
+    c.slots[at] = v+1;
+    true
+}
+
+pub fn type_of(q: &Image, f: &Frame, id: u64) -> u64 { get(&q,item(&q,f.locals,id as usize),core_ids::LOCALDECL_TY) }
+
+fn projection(c: &Cx, q: &Image, f: &Frame, step: u64) -> Option<usize> {
+    let k = tag(&q,step);
+    if k == PROJ_FIELD { return Some(payload(&q,step) as usize); }
+    if k != PROJ_INDEX { return None; }
+    let v = slot(&c,&f,payload(&q,step))?;
+    known(&c,v)
+}
+
+pub fn load(c: &Cx, q: &Image, f: &Frame, place: u64) -> Option<u64> {
+    let mut v = slot(&c,&f,get(&q,place,PLACE_LOCAL))?;
+    let steps = get(&q,place,PLACE_PROJ);
+    for i in 0usize..len(&q,steps) {
+        if form(&c,v) != PARTS { return None; }
+        let l = first(&c,v);
+        let at = projection(&c,&q,&f,item(&q,steps,i))?;
+        if at >= size(&c,l) { return None; }
+        v = entry(&c,l,at);
+    }
+    Some(v)
+}
+
+fn replaced(c: &mut Cx, l: u64, at: usize, v: u64) -> u64 uses alloc {
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..size(&c,l) { append(&mut items,if i == at { v } else { entry(&c,l,i) }); }
+    let out = list(&mut c,&items);
+    value(&mut c,PARTS,out,0)
+}
+
+pub fn write(c: &mut Cx, q: &Image, f: &Frame, place: u64, v: u64) -> bool uses alloc {
+    let local = get(&q,place,PLACE_LOCAL);
+    let steps = get(&q,place,PLACE_PROJ);
+    let n = len(&q,steps);
+    if n == 0 { return set(&mut c,&f,local,v); }
+    let mut at = match slot(&c,&f,local) { Some(x) => x, None => { return false; } };
+    let mut path: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        if form(&c,at) != PARTS { return false; }
+        let l = first(&c,at);
+        let width = size(&c,l);
+        if !charge(&mut c,width) { return false; }
+        let k = match projection(&c,&q,&f,item(&q,steps,i)) { Some(x) => x, None => { return false; } };
+        if k >= width { return false; }
+        append(&mut path,l);
+        append(&mut path,k as u64);
+        at = entry(&c,l,k);
+    }
+    let mut out = v;
+    for i in 0usize..n {
+        let j = 2*(n-1-i);
+        out = replaced(&mut c,path[j],path[j+1] as usize,out);
+    }
+    set(&mut c,&f,local,out)
+}
+
+pub fn read(c: &mut Cx, q: &Image, f: &Frame, o: u64) -> Option<u64> uses alloc {
+    let k = tag(&q,o);
+    let a = payload(&q,o);
+    if k == OPERAND_COPY { return slot(&c,&f,a); }
+    if k != OPERAND_CONST { return None; }
+    if tag(&q,a) == CONSTVAL_UNIT { return Some(UNIT); }
+    let w = lcmp_words::constant(&q,a)?;
+    Some(bits(&mut c,&w))
+}
+
+pub fn argument(c: &mut Cx, q: &Image, f: &Frame, arg: u64) -> Option<u64> uses alloc {
+    let k = tag(&q,arg);
+    let a = payload(&q,arg);
+    if k == ARG_VALUE { return read(&mut c,&q,&f,a); }
+    if k == ARG_SHARED || k == ARG_MUT { return load(&c,&q,&f,a); }
+    None
+}
+
+fn operands(c: &mut Cx, q: &Image, f: &Frame, args: u64) -> Option<u64> uses alloc {
+    if !charge(&mut c,len(&q,args)) { return None; }
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,args) { let v = read(&mut c,&q,&f,item(&q,args,i))?; append(&mut items,v); }
+    Some(list(&mut c,&items))
+}
+
+fn operand_word(c: &mut Cx, q: &Image, f: &Frame, o: u64) -> Option<Word> uses alloc {
+    let v = read(&mut c,&q,&f,o)?;
+    word_of(&mut c,&q,v)
+}
+
+fn scalar(c: &mut Cx, q: &Image, f: &Frame, live: usize, rv: u64) -> Option<u64> uses alloc {
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    let mut left = 0u64;
+    if k == RVALUE_UNARY { left = get(&q,a,RVUNARY_ARG); }
+    else if k == RVALUE_CAST { left = get(&q,a,RVCAST_ARG); }
+    else if k == RVALUE_BINARY { left = get(&q,a,RVBINARY_LHS); }
+    else { return None; }
+    let x = operand_word(&mut c,&q,&f,left)?;
+    let right = if k == RVALUE_BINARY { get(&q,a,RVBINARY_RHS) } else { left };
+    let y = operand_word(&mut c,&q,&f,right)?;
+    let done = lcmp_words::apply(&mut c.b,&q,rv,&x,&y)?;
+    let fault = bdd::band(&mut c.b,live,done.fault)?;
+    // An overflow that some input can reach ends the proof.
+    if fault != ZERO { return None; }
+    Some(bits(&mut c,&done.word))
+}
+
+fn evaluate(c: &mut Cx, q: &Image, f: &Frame, live: usize, rv: u64) -> Option<u64> uses alloc {
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    if k == RVALUE_USE { return read(&mut c,&q,&f,a); }
+    if k == RVALUE_LOAD { return load(&c,&q,&f,a); }
+    if k == RVALUE_LEN {
+        let v = load(&c,&q,&f,a)?;
+        if form(&c,v) != PARTS { return None; }
+        let n = size(&c,first(&c,v));
+        return number(&mut c,n);
+    }
+    if k == RVALUE_SOME {
+        let v = read(&mut c,&q,&f,a)?;
+        return Some(value(&mut c,MAYBE,ONE as u64,v+1));
+    }
+    if k == RVALUE_NONE { return Some(value(&mut c,MAYBE,ZERO as u64,0)); }
+    if k == RVALUE_VARIANT {
+        let l = operands(&mut c,&q,&f,get(&q,a,RVVARIANT_FIELDS))?;
+        return Some(value(&mut c,VARIANT,get(&q,a,RVVARIANT_INDEX),l));
+    }
+    if k == RVALUE_STRUCT || k == RVALUE_ARRAY {
+        let l = operands(&mut c,&q,&f,if k == RVALUE_STRUCT { get(&q,a,RVSTRUCT_FIELDS) } else { a })?;
+        return Some(value(&mut c,PARTS,l,0));
+    }
+    if k == RVALUE_REPEAT {
+        let n = get(&q,a,RVREPEAT_LEN) as usize;
+        if !charge(&mut c,n) { return None; }
+        let v = read(&mut c,&q,&f,get(&q,a,RVREPEAT_ELEM))?;
+        let mut items: Vec<u64> = vec_new();
+        for i in 0usize..n { append(&mut items,v); }
+        let l = list(&mut c,&items);
+        return Some(value(&mut c,PARTS,l,0));
+    }
+    scalar(&mut c,&q,&f,live,rv)
+}
+
+// Run a statement that neither branches nor leaves the function.
+pub fn step(c: &mut Cx, q: &Image, f: &Frame, live: usize, s: u64) -> bool uses alloc {
+    let k = lcmp_code::kind(&q,s);
+    let a = lcmp_code::body(&q,s);
+    if k == STMTKIND_LET {
+        let v = match evaluate(&mut c,&q,&f,live,get(&q,a,STMTLET_RV)) { Some(x) => x, None => { return false; } };
+        return set(&mut c,&f,get(&q,a,STMTLET_DST),v);
+    }
+    if k == STMTKIND_ASSIGN {
+        let v = match read(&mut c,&q,&f,get(&q,a,STMTASSIGN_SRC)) { Some(x) => x, None => { return false; } };
+        return write(&mut c,&q,&f,get(&q,a,STMTASSIGN_PLACE),v);
+    }
+    if k == STMTKIND_BOUNDSCHECK {
+        let v = match read(&mut c,&q,&f,get(&q,a,STMTBOUNDSCHECK_INDEX)) { Some(x) => x, None => { return false; } };
+        let all = match load(&c,&q,&f,get(&q,a,STMTBOUNDSCHECK_PLACE)) { Some(x) => x, None => { return false; } };
+        if form(&c,all) != PARTS { return false; }
+        let i = match known(&c,v) { Some(x) => x, None => { return false; } };
+        if i >= size(&c,first(&c,all)) { return false; }
+        return set(&mut c,&f,get(&q,a,STMTBOUNDSCHECK_DST),v);
+    }
+    k == STMTKIND_GHOST
+}

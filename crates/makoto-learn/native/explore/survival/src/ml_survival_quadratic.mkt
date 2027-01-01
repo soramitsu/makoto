@@ -1,0 +1,268 @@
+use ml_real::max;
+use ml_stats_sums::{ZERO, difference};
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+use ml_vec::filled;
+
+/// Scores that cancel leave the rounding of their terms behind, about 2^-104 of the size of a term. What
+/// is left is refused when its variance is below this share, 2^-80, of that of a term: its standard
+/// deviation is then below 2^-40 of a term. What passes is close to right and not always to the last
+/// place: the greatest error found is 6.7 units, for a trend over four groups that only observations of the
+/// weight 1 link in pairs, beside others with weights of about 2^40.
+const LEAST: f64 = 8.271806125530277e-25;
+
+fn cell(a: &[Pair], i: usize) -> Pair {
+    if i < a.len() { a[i] } else { ZERO }
+}
+
+fn set(a: &mut [Pair], i: usize, p: Pair)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = p;
+    }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn is_open(open: &[bool], k: usize) -> bool {
+    k < open.len() && open[k]
+}
+
+/// How many levels do not stand for their part.
+fn count_free(part: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for k in 0..part.len() {
+        if part[k] != k {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The links between levels: the covariances with the opposite sign, and 0 on the diagonal. Each is a sum of
+/// positive terms, so it has all its digits however small it is beside the others.
+fn links_of(t: &Tally) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut out = filled(t.covariance.len(), ZERO)?;
+    for i in 0..t.levels {
+        for j in 0..t.levels {
+            if i != j {
+                let at = i *% t.levels +% j;
+                set(&mut out, at, difference(ZERO, cell(&t.covariance, at)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The sum of the links of level `k` to the others that are open: the variance of its score that is left
+/// when the scores of the closed ones are known.
+fn left_of(g: &[Pair], open: &[bool], k: usize) -> Pair {
+    let levels = open.len();
+    let mut out = ZERO;
+    for j in 0..levels {
+        if j != k && open[j] {
+            out = pair_add(out, cell(&g, k *% levels +% j));
+        }
+    }
+    out
+}
+
+/// The open level with the least variance above 0, or `levels`. Loosely linked levels go first, before the
+/// scores of others are added to theirs.
+fn next_of(g: &[Pair], open: &[bool]) -> usize {
+    let mut best = open.len();
+    let mut least = 1.0 / 0.0;
+    for k in 0..open.len() {
+        if open[k] {
+            let v = left_of(&g, &open, k).hi;
+            if v > 0.0 && v < least {
+                least = v;
+                best = k;
+            }
+        }
+    }
+    best
+}
+
+/// Close level `k`: its links pass to the others in proportion to theirs with it, and so does its score.
+/// Nothing is subtracted, so the links keep their digits.
+fn close(
+    g: &mut [Pair],
+    u: &mut [Pair],
+    sizes: &mut [f64],
+    open: &mut [bool],
+    k: usize,
+    whole: Pair,
+)
+    ensures open.len() == old(open).len()
+{
+    let levels = open.len();
+    if k < levels {
+        open[k] = false;
+    }
+    for i in 0..levels
+        invariant open.len() == levels
+    {
+        if open[i] {
+            let f = pair_div(cell(&g, i *% levels +% k), whole);
+            for j in 0..levels
+                invariant open.len() == levels
+            {
+                if j != i && open[j] {
+                    let at = i *% levels +% j;
+                    let more = pair_mul(f, cell(&g, k *% levels +% j));
+                    let sum = pair_add(cell(&g, at), more);
+                    set(&mut g, at, sum);
+                }
+            }
+            let score = pair_add(cell(&u, i), pair_mul(f, cell(&u, k)));
+            set(&mut u, i, score);
+            if i < sizes.len() {
+                sizes[i] = max(sizes[i], f.hi * f.hi * number(&sizes, k));
+            }
+        }
+    }
+}
+
+/// The sum of the squares of the scores over their variances, closing `count` levels one after the other.
+fn reduce(
+    g: &mut [Pair],
+    u: &mut [Pair],
+    sizes: &mut [f64],
+    open: &mut [bool],
+    count: usize,
+) -> Option<Pair> {
+    let mut value = ZERO;
+    for _step in 0..count {
+        let k = next_of(&g, &open);
+        if k >= open.len() {
+            return None;
+        }
+        let whole = left_of(&g, &open, k);
+        if !(whole.hi > LEAST * number(&sizes, k)) {
+            return None;
+        }
+        let own = cell(&u, k);
+        value = pair_add(value, pair_mul(own, pair_div(own, whole)));
+        close(&mut g, &mut u, &mut sizes, &mut open, k, whole);
+    }
+    Some(value)
+}
+
+fn diagonal(a: &[Pair], levels: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        out[k] = cell(&a, k *% levels +% k).hi;
+    }
+}
+
+/// The variances of the scores.
+fn variances(t: &Tally) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(t.levels, 0.0)?;
+    diagonal(&t.covariance, t.levels, &mut out);
+    Ok(out)
+}
+
+fn scores_of(t: &Tally) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut out = filled(t.score.len(), ZERO)?;
+    for k in 0..t.score.len() {
+        set(&mut out, k, t.score[k]);
+    }
+    Ok(out)
+}
+
+pub fn quadratic(t: &Tally) -> Result<Quadratic, Error> {
+    let m = count_free(&t.part);
+    if m == 0 {
+        return Err(Error::Domain);
+    }
+    let mut g = links_of(&t)?;
+    let mut u = scores_of(&t)?;
+    let mut sizes = variances(&t)?;
+    let mut open = filled(t.levels, true)?;
+    let value = reduce(&mut g, &mut u, &mut sizes, &mut open, m);
+    match value {
+        Some(v) => Ok(Quadratic { value: v, df: m }),
+        None => Err(Error::Domain),
+    }
+}
+
+/// For each part the level whose score has the greatest variance, at the place of the level that stands for
+/// the part.
+fn bases(t: &Tally, sizes: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = ml_vec::identity(t.levels)?;
+    for k in 0..t.part.len() {
+        let p = t.part[k];
+        if p < out.len() && number(&sizes, k) > number(&sizes, out[p]) {
+            out[p] = k;
+        }
+    }
+    Ok(out)
+}
+
+/// `xs[k]` less the number of the base of the part of `k`.
+fn relative(xs: &[f64], part: &[usize], base: &[usize], out: &mut [Pair]) -> bool
+    ensures out.len() == old(out).len()
+{
+    let mut some = false;
+    for k in 0..out.len() {
+        if k < xs.len() && k < part.len() && part[k] < base.len() {
+            let d = two_sum(xs[k], -number(&xs, base[part[k]]));
+            if d.hi != 0.0 {
+                some = true;
+            }
+            out[k] = d;
+        }
+    }
+    some
+}
+
+/// The variance is the sum over the pairs of levels of their link times the square of the difference of their
+/// numbers.
+fn form(x: &[Pair], t: &Tally) -> Along {
+    let mut r = Along { score: ZERO, variance: ZERO };
+    for i in 0..x.len() {
+        r.score = pair_add(r.score, pair_mul(x[i], cell(&t.score, i)));
+        for j in 0..i {
+            if j < x.len() {
+                let link = difference(ZERO, cell(&t.covariance, i *% t.levels +% j));
+                let d = difference(x[i], x[j]);
+                r.variance = pair_add(r.variance, pair_mul(pair_mul(link, d), d));
+            }
+        }
+    }
+    r
+}
+
+pub fn along(t: &Tally, xs: &[f64]) -> Result<Along, Error> {
+    if xs.len() != t.levels {
+        return Err(Error::Shape);
+    }
+    let sizes = variances(&t)?;
+    let base = bases(&t, &sizes)?;
+    let mut x = filled(t.levels, ZERO)?;
+    let known = relative(&xs, &t.part, &base, &mut x);
+    if !known {
+        return Err(Error::Domain);
+    }
+    let r = form(&x, &t);
+    let mut most: f64 = 0.0;
+    for k in 0..x.len() {
+        most = max(most, x[k].hi * x[k].hi * number(&sizes, k));
+    }
+    if !(r.variance.hi > LEAST * most) {
+        return Err(Error::Domain);
+    }
+    Ok(r)
+}

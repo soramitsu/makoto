@@ -1,0 +1,170 @@
+// Graphs over finished parts of a program.
+use fr_state::cell;
+use fr_state::cut;
+
+// Edges of a graph on 0..n, collected in the order of their source: call
+// `begin` for each vertex, then `edge` for each of its edges.
+pub struct Graph { starts: Vec<usize>, targets: Vec<usize> }
+pub fn graph() -> Graph { Graph { starts: vec_new(), targets: vec_new() } }
+pub fn begin(g: &mut Graph) uses alloc { let n = g.targets.len(); cell(&mut g.starts, n); }
+pub fn edge(g: &mut Graph, to: usize) uses alloc { cell(&mut g.targets, to); }
+fn end(g: &Graph, v: usize) -> usize { if v + 1 < g.starts.len() { g.starts[v + 1] } else { g.targets.len() } }
+
+// The strongly connected components, dependencies first, as [size, members..]
+// one after the other. Edges to missing vertices are ignored. The traversal is
+// iterative, because a chain of calls can be long.
+pub fn components(g: &Graph) -> Vec<usize> uses alloc {
+    let n = g.starts.len();
+    let mut out: Vec<usize> = vec_new();
+    // Order of discovery plus one, the low link, and whether it is active.
+    let mut index: Vec<usize> = vec_new();
+    let mut low: Vec<usize> = vec_new();
+    let mut on: Vec<usize> = vec_new();
+    let mut active: Vec<usize> = vec_new();
+    let mut frames: Vec<usize> = vec_new(); // vertex, next edge
+    let mut i = 0usize;
+    while i < n { cell(&mut index, 0); cell(&mut low, 0); cell(&mut on, 0); i += 1; }
+    let mut count = 0usize;
+    let mut top = 0usize;
+    while top < n {
+        if index[top] == 0 { cell(&mut frames, top); cell(&mut frames, g.starts[top]); }
+        top += 1;
+        while frames.len() > 0 {
+            let f = frames.len() - 2;
+            let v = frames[f];
+            let next = frames[f + 1];
+            if index[v] == 0 {
+                count += 1;
+                index[v] = count;
+                low[v] = count;
+                cell(&mut active, v);
+                on[v] = 1;
+            }
+            if next < end(&g, v) {
+                frames[f + 1] = next + 1;
+                let w = g.targets[next];
+                if w >= n { continue; }
+                if index[w] == 0 { cell(&mut frames, w); cell(&mut frames, g.starts[w]); continue; }
+                if on[w] != 0 && index[w] < low[v] { low[v] = index[w]; }
+                continue;
+            }
+            cut(&mut frames, f);
+            if f > 0 {
+                let parent = frames[f - 2];
+                if low[v] < low[parent] { low[parent] = low[v]; }
+            }
+            if low[v] != index[v] { continue; }
+            let mut first = active.len() - 1;
+            while active[first] != v { first -= 1; }
+            cell(&mut out, active.len() - first);
+            i = first;
+            while i < active.len() { cell(&mut out, active[i]); on[active[i]] = 0; i += 1; }
+            cut(&mut active, first);
+        }
+    }
+    out
+}
+
+// Insertion sort only short runs. Long runs already in order need no writes.
+fn small_or_ordered(items: &mut Vec<usize>, lo: usize, hi: usize) -> bool {
+    let mut i = lo + 1;
+    while i < hi {
+        let x = items[i];
+        if items[i - 1] <= x { i += 1; continue; }
+        if hi - lo > 32 { return false; }
+        let mut j = i;
+        while j > lo && items[j - 1] > x { items[j] = items[j - 1]; j -= 1; }
+        items[j] = x;
+        i += 1;
+    }
+    true
+}
+
+// Reuse the components buffer: n vertex slots followed by one size per
+// component. Zero denotes an omitted singleton, other owners are one-based.
+fn order_by_vertex(out: &mut Vec<usize>, owner: &mut Vec<usize>, cursor: &mut Vec<usize>, n: usize) {
+    let mut v = 0usize;
+    while v < n { owner[v] = 0; v += 1; }
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < cursor.len() {
+        let size = out[at];
+        owner[n + i] = size;
+        cursor[i] = 0;
+        let mut k = 1usize;
+        while k <= size { owner[out[at + k]] = i + 1; k += 1; }
+        at += 1 + size;
+        i += 1;
+    }
+    // The first vertex encountered opens its cycle at the end of the
+    // preceding cycles. Later members fill that cycle in ascending order.
+    at = 0;
+    v = 0;
+    while v < n {
+        if owner[v] != 0 {
+            let id = owner[v] - 1;
+            if cursor[id] == 0 {
+                let size = owner[n + id];
+                out[at] = size;
+                cursor[id] = at + 1;
+                at += 1 + size;
+            }
+            out[cursor[id]] = v;
+            cursor[id] += 1;
+        }
+        v += 1;
+    }
+}
+
+// The components of two or more, each ascending, by their first member.
+pub fn cycles(g: &Graph) -> Vec<usize> uses alloc {
+    let mut all = components(&g);
+    let mut firsts: Vec<usize> = vec_new(); // first member * 2^32 + position
+    let mut ordered = true;
+    let mut at = 0usize;
+    while at < all.len() {
+        let size = all[at];
+        if size > 1 {
+            if ordered { ordered = small_or_ordered(&mut all, at + 1, at + 1 + size); }
+            cell(&mut firsts, all[at + 1] * 4294967296 + at);
+        }
+        at += 1 + size;
+    }
+    let count = firsts.len();
+    if ordered { ordered = small_or_ordered(&mut firsts, 0, count); }
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count {
+        at = firsts[i] % 4294967296;
+        let mut k = 0usize;
+        while k <= all[at] { cell(&mut out, all[at + k]); k += 1; }
+        i += 1;
+    }
+    if !ordered { order_by_vertex(&mut out, &mut all, &mut firsts, g.starts.len()); }
+    out
+}
+
+#[test]
+fn interleaved_cycles_in_reverse_order() uses alloc {
+    // Two long descending rings, then 64 pairs. Each ring depends on
+    // the next, so components emits the last one first. Vertex 0 is alone.
+    let counts = [2usize, 64];
+    for c in 0usize..2 {
+        let groups = counts[c];
+        let mut g = graph();
+        begin(&mut g);
+        for i in 0usize..128 {
+            begin(&mut g);
+            edge(&mut g, 1 + (i + 128 - groups) % 128);
+            if i + 1 < groups { edge(&mut g, i + 2); }
+        }
+        let found = cycles(&g);
+        let size = 128 / groups;
+        assert found.len() == 128 + groups;
+        for i in 0usize..groups {
+            let at = i * (size + 1);
+            assert found[at] == size;
+            for k in 0usize..size { assert found[at + k + 1] == 1 + i + groups * k; }
+        }
+    }
+}

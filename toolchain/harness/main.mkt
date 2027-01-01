@@ -1,0 +1,131 @@
+// core-tests: the harness of a native test suite.
+//
+//   core-tests FILE DIR [options]
+//
+// FILE is a Core program and DIR a directory without the files below. Every
+// #[test] function and example runs in the interpreter, and each gets a
+// function that runs it again when compiled and prints its result:
+//   DIR/cases.json   what each case has to show natively (th_cases)
+//   DIR/ids          the numbers of the harness functions, one on a line
+//   DIR/suite.json   the program with those functions. There is none if no
+//                    case can run natively, and `ids` is then empty.
+// Options besides those of int_options:
+//   --platform macos|linux|windows   where the suite will run. The default
+//                                    is a POSIX system.
+//
+// Status: 0 when the files are written, whatever the cases show, 1 for an
+// ill-formed program or files that cannot be written, 2 for a wrong command
+// line or an unreadable program, 3 when the interpreter gave no verdict on a
+// case. No comparison is possible then, and nothing is written.
+use image::Image;
+use core_types::put;
+use int_options::Options;
+use std::file_args::path_argument;
+
+const FAILURE: u8 = 1;
+const USAGE: u8 = 2;
+const INCOMPLETE: u8 = 3;
+
+struct Command {
+    file: Vec<u8>,
+    dir: Vec<u8>,
+    windows: bool,
+    options: Options,
+    // The command line was refused with a message of its own.
+    told: bool,
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn complain(a: &[u8], b: &[u8]) uses io {
+    eprint_bytes(b"core-tests: ");
+    eprint_bytes(&a);
+    eprint_bytes(&b);
+    eprint_bytes(b"\n");
+}
+
+fn read_command(c: &mut Command) -> bool uses alloc, env, fs, io {
+    let file = match path_argument(1) { Some(s) => s, None => { return false; }, };
+    let dir = match path_argument(2) { Some(s) => s, None => { return false; }, };
+    put(&mut c.file,&file);
+    put(&mut c.dir,&dir);
+    let mut i = 3usize;
+    while true {
+        let mut tail = [0u8;1];
+        if os_arg(i,&mut tail) == -2 { break; }
+        let flag = match path_argument(i) { Some(s) => s, None => { return false; }, };
+        let length = os_arg(i+1,&mut tail);
+        let mut value: Vec<u8> = vec_new();
+        if length != -2 && length != 0 { let given = match path_argument(i+1) { Some(s) => s, None => { return false; }, }; put(&mut value,&given); }
+        i += 2;
+        let how = int_options::accept(&mut c.options,&flag,&value);
+        if how == int_options::REFUSED {
+            eprint_bytes(b"error[K0001]: ");
+            eprint_bytes(&c.options.message);
+            eprint_bytes(b"\n");
+            c.told = true;
+            return false;
+        }
+        if how == int_options::ACCEPTED { continue; }
+        let known = is(&value,b"macos") || is(&value,b"linux") || is(&value,b"windows");
+        if !is(&flag,b"--platform") || !known { complain(b"unknown option ",&flag); return false; }
+        c.windows = is(&value,b"windows");
+    }
+    true
+}
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&input)
+}
+
+fn core_text(p: &Image) -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::encode(&s,ty,&p,p.root)
+}
+
+fn save(c: &Command, name: &[u8], text: &[u8]) -> bool uses alloc, fs, io {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path,&c.dir);
+    put(&mut path,b"/");
+    put(&mut path,&name);
+    let good = match std::fs::write_new(&path,&text) { Ok(_) => true, Err(_) => false, };
+    if !good { complain(b"cannot write ",&path); }
+    good
+}
+
+fn work(c: &Command, p: &mut Image) -> u8 uses alloc, env, fs, io {
+    let mut ill: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut ill) { complain(&ill,b""); return FAILURE; }
+    let mut x = int_state::exec(&p);
+    // The system's own number for a buffer that is too small tells which it is.
+    let mut tail = [0u8;1];
+    x.linux = os_arg(0,&mut tail) == -105;
+    int_options::apply(&c.options,&mut x);
+    let mut g = th_build::gen(&mut p,!c.windows);
+    let cases = th_cases::all(&mut x,&mut p,&mut g);
+    if cases.broken || cases.incomplete { complain(&cases.message,b""); return INCOMPLETE; }
+    let mut ids: Vec<u8> = vec_new();
+    if cases.built.len() > 0 {
+        let mut numbers: Vec<u64> = vec_new();
+        th_suite::insert(&g,&mut p,&cases.built,&mut numbers);
+        for i in 0usize..numbers.len() { core_types::put_number(numbers[i],&mut ids); put(&mut ids,b"\n"); }
+        let text = match core_text(&p) { Some(t) => t, None => { complain(b"the suite has no Core text",b""); return FAILURE; }, };
+        if !save(&c,b"suite.json",&text) { return FAILURE; }
+    }
+    if !save(&c,b"ids",&ids) || !save(&c,b"cases.json",&cases.json) { return FAILURE; }
+    0
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut c = Command { file: vec_new(), dir: vec_new(), windows: false, options: int_options::options(), told: false };
+    if !read_command(&mut c) {
+        if !c.told { complain(b"usage: core-tests FILE DIR [options]",b""); }
+        return USAGE;
+    }
+    let mut p = match load(&c.file) { Some(p) => p, None => { complain(b"not a Core program: ",&c.file); return USAGE; }, };
+    work(&c,&mut p)
+}

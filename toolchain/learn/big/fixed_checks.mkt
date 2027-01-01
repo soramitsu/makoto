@@ -1,0 +1,177 @@
+// Drive the linked fixed-width adapter. Decode the actual serialized
+// observations before comparing budgets, identities and stopping points.
+use domain::Axis;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::byte_writer::put;
+
+pub struct Trial {
+    // The seed stores owned 128-bit coordinates as pairs of words.
+    pub points: Vec<u64>,
+    pub costs: Vec<u64>,
+    pub winner: Vec<u64>,
+    pub ids: Vec<usize>,
+    pub best: usize,
+    pub stop: usize,
+}
+
+fn push(words: &mut Vec<u64>, v: u128) uses alloc {
+    vec_push(&mut words,v as% u64);
+    vec_push(&mut words,(v >> 64) as u64);
+}
+
+fn whole(x: u128) -> Axis {
+    Axis { lo: 0, hi: x as BigInt, lower: true, upper: true }
+}
+
+fn cell(doc: &[u8], pos: usize) -> Option<u128> uses alloc {
+    let text = std::json_value::string(&doc,pos)?;
+    std::decimal::parse_u128(&text)
+}
+
+fn read(raw: &[u8], found: &fixed::Found, winner: &[BigInt], axes: &[Axis],
+        features: &[BigInt], kind: usize, data: &[BigInt]) -> Option<Trial> uses alloc, time, io {
+    let doc = std::json_object::checked(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    let d = axes.len();
+    assert rows.len() == found.calls && rows.len() != 0 && d > 0 && winner.len() == d;
+    let mut t = Trial { points: vec_new(), costs: vec_new(), winner: vec_new(),
+                        ids: vec_new(), best: 0, stop: found.stop };
+    assert vec_try_reserve(&mut t.points,2*d*rows.len()) && vec_try_reserve(&mut t.winner,2*d);
+    assert vec_try_reserve(&mut t.costs,2*rows.len()) && vec_try_reserve(&mut t.ids,rows.len());
+    let mut x: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,d);
+    for j in 0usize..d { vec_push(&mut x,0BigInt); }
+    let mut oracle = score::new(kind);
+    oracle.prefix = data.len();
+    let table = score::Inputs { width: d };
+    for i in 0usize..rows.len() {
+        let row = index(&doc,rows[i])?;
+        let at = get(&row,b"input")?;
+        let fields = array_offsets(&doc,at)?;
+        let id = get(&row,b"index")?;
+        let value = get(&row,b"value")?;
+        let cost = cell(&doc,value)?;
+        assert fields.len() == d;
+        for j in 0usize..d {
+            let v = cell(&doc,fields[j])?;
+            assert (v as BigInt) <= axes[j].hi;
+            push(&mut t.points,v);
+            x[j] = v as BigInt;
+        }
+        if features.len() == 0 {
+            assert std::json::is_value(&doc,id,b"null");
+            for p in 0usize..i {
+                let mut same = true;
+                for j in 0usize..d {
+                    if point::get(&t.points,p*d+j) != point::get(&t.points,i*d+j) { same = false; break; }
+                }
+                assert !same;
+            }
+            assert score::observe(&mut oracle,&axes,&data,&x,data.len()) == Some(cost as BigInt);
+        } else {
+            let label = std::json_value::unsigned(&doc,id)?;
+            let k = label as usize;
+            assert k < features.len()/d;
+            for p in 0usize..i { assert t.ids[p] != k; }
+            for j in 0usize..d { assert x[j] == features[k*d+j]; }
+            assert score::measure(&mut oracle,&axes,&data,&x,&table,k) == Some(cost as BigInt);
+            vec_push(&mut t.ids,k);
+        }
+        if i == 0 || cost < point::get(&t.costs,t.best) { t.best = i; }
+        push(&mut t.costs,cost);
+    }
+    assert found.value == (point::get(&t.costs,t.best) as BigInt);
+    if features.len() != 0 { assert found.index == Some(t.ids[t.best]); }
+    else { assert found.index == None; }
+    for j in 0usize..d {
+        let v = point::get(&t.points,t.best*d+j);
+        assert winner[j] == (v as BigInt);
+        push(&mut t.winner,v);
+    }
+    Some(t)
+}
+
+fn exercise(s: &mut score::Source, spans: &[u128], budget: usize, target: Option<u128>,
+            params: &[u128], pool: bool, rows: &[u128], width: usize,
+            refusal: bool) -> Option<Trial> uses alloc, time, io {
+    let mut axes: Vec<Axis> = vec_new();
+    let mut data: Vec<BigInt> = vec_new();
+    let mut features: Vec<BigInt> = vec_new();
+    let mut winner: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut axes,spans.len()) && vec_try_reserve(&mut data,params.len());
+    assert vec_try_reserve(&mut features,rows.len());
+    for j in 0usize..spans.len() { vec_push(&mut axes,whole(spans[j])); }
+    for j in 0usize..params.len() { vec_push(&mut data,params[j] as BigInt); }
+    for j in 0usize..rows.len() { vec_push(&mut features,rows[j] as BigInt); }
+    s.prefix = data.len();
+    let mut limit: Option<BigInt> = None;
+    match target {
+        Some(x) => { limit = Some(x as BigInt); },
+        None => {},
+    }
+    let output = whole(u128::MAX);
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[");
+    // The interrupted projection discards 74 rows of 640 coordinates.
+    // Check the callback error in summary mode and require an empty log.
+    let detailed = !refusal || s.kind != score::PROBE;
+    let report = if pool {
+        let table = score::Inputs { width: width };
+        fixed::pool(&mut s,&axes,&output,&features,width,&table,budget,limit,&data,&mut winner,true,&mut out)
+    } else {
+        fixed::search(&mut s,&axes,&output,budget,limit,&data,&mut winner,detailed,&mut out)
+    };
+    if !detailed { assert std::byte_writer::length(&out) == Some(1usize); }
+    match report {
+        Some(found) => {
+            // A broken report must never count as an expected refusal.
+            assert !refusal;
+            assert s.calls == found.calls && found.calls <= budget;
+            put(&mut out,b"]");
+            let bytes = std::byte_writer::finish(out)?;
+            return read(&bytes,&found,&winner,&axes,&features,s.kind,&data);
+        },
+        None => {},
+    }
+    None
+}
+
+pub fn search(spans: &[u128], kind: usize, budget: usize, target: Option<u128>,
+              data: &[u128]) -> Option<Trial> uses alloc, time, io {
+    let mut s = score::new(kind);
+    exercise(&mut s,&spans,budget,target,&data,false,&spans[0..0],0,false)
+}
+
+pub fn reject(spans: &[u128], kind: usize, budget: usize, data: &[u128],
+              calls: usize, message: &[u8]) -> bool uses alloc, time, io {
+    let mut s = score::new(kind);
+    let trial = exercise(&mut s,&spans,budget,None,&data,false,&spans[0..0],0,true);
+    match trial {
+        Some(_) => false,
+        None => {
+            if s.calls != calls || message.len() > 18 { return false; }
+            for i in 0usize..18 {
+                let expected = if i < message.len() { message[i] } else { 0u8 };
+                if s.error[i] != expected { return false; }
+            }
+            true
+        },
+    }
+}
+
+pub fn pool(spans: &[u128], rows: &[u128], kind: usize, budget: usize, target: u128)
+            -> Option<Trial> uses alloc, time, io {
+    let mut s = score::new(kind);
+    exercise(&mut s,&spans,budget,Some(target),&spans[0..0],true,&rows,spans.len(),false)
+}
+
+pub fn reject_pool(spans: &[u128], rows: &[u128], width: usize, budget: usize) -> bool uses alloc, time, io {
+    let mut s = score::new(score::OFFSET);
+    let trial = exercise(&mut s,&spans,budget,None,&spans[0..0],true,&rows,width,true);
+    match trial {
+        Some(_) => false,
+        None => s.calls == 0,
+    }
+}

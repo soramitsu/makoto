@@ -1,0 +1,378 @@
+use ml_log_sum::log_sum_exp;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, product, row_fits};
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn zeros_for(n: usize, ghost size: int) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires n == size
+    ensures match result {
+        Ok(v) => v.len() == size,
+        Err(_) => true,
+    }
+{
+    let v = filled(n, 0.0)?;
+    Ok(v)
+}
+
+fn table(count: usize, size: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == count * size,
+        Err(_) => true,
+    }
+{
+    match product(count, size) {
+        Some(n) => zeros_for(n, count * size),
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn panels(data: &[f64], rows: usize, cols: usize) -> Result<Panels, Error> {
+    if cols > 0x1000000 {
+        return Err(Error::Limit);
+    }
+    let count = if rows % 8 == 0 { rows / 8 } else { rows / 8 + 1 };
+    let mut out = table(count, 8 * cols)?;
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        for j in 0..cols {
+            put(&mut out, (i / 8) *% (8 *% cols) +% 8 *% j +% i % 8, data[i * cols + j]);
+        }
+    }
+    Ok(Panels { rows: rows, cols: cols, count: count, data: out })
+}
+
+/// `t = x - m` for eight rows.
+fn off(t: &mut [f64], x: &[f64], m: f64)
+    requires t.len() == 8 && x.len() == 8
+    ensures t.len() == old(t).len()
+{
+    for b in 0..8usize
+        invariant t.len() == 8
+    {
+        t[b] = x[b] - m;
+    }
+}
+
+/// `t = t - l z`.
+fn less(t: &mut [f64], l: f64, z: &[f64])
+    requires t.len() == 8 && z.len() == 8
+    ensures t.len() == old(t).len()
+{
+    for b in 0..8usize
+        invariant t.len() == 8
+    {
+        t[b] = t[b] - l * z[b];
+    }
+}
+
+/// `z = t / d` and `s = s + z^2`.
+fn finish(z: &mut [f64], t: &[f64], d: f64, s: &mut [f64])
+    requires z.len() == 8 && t.len() == 8 && s.len() == 8
+    ensures z.len() == old(z).len()
+    ensures s.len() == old(s).len()
+{
+    for b in 0..8usize
+        invariant z.len() == 8
+        invariant s.len() == 8
+    {
+        let x = t[b] / d;
+        z[b] = x;
+        s[b] = s[b] + x * x;
+    }
+}
+
+/// The squared lengths of `L^-1 (x - mean)` for the rows of a panel. `z` is room for the solution.
+fn squares_full(panel: &[f64], mean: &[f64], l: &[f64], cols: usize, z: &mut [f64], s: &mut [f64])
+    requires panel.len() == 8 * cols
+    requires mean.len() == cols
+    requires l.len() == cols * cols
+    requires z.len() == 8 * cols && s.len() == 8
+    ensures z.len() == old(z).len()
+    ensures s.len() == old(s).len()
+{
+    let mut sums: [f64; 8] = [0.0; 8];
+    for a in 0..cols
+        invariant z.len() == 8 * cols
+    {
+        let mut t: [f64; 8] = [0.0; 8];
+        off(&mut t, &panel[8 * a..8 * a + 8], mean[a]);
+        proof {
+            row_fits(a as int, cols as int, cols as int);
+        }
+        for b in 0..a
+            invariant z.len() == 8 * cols
+        {
+            less(&mut t, l[a * cols + b], &z[8 * b..8 * b + 8]);
+        }
+        finish(&mut z[8 * a..8 * a + 8], &t, l[a * cols + a], &mut sums);
+    }
+    ml_matrix_cells::copy(&sums, &mut s);
+}
+
+/// The same for standard deviations.
+fn squares_diagonal(panel: &[f64], mean: &[f64], sd: &[f64], cols: usize, s: &mut [f64])
+    requires panel.len() == 8 * cols
+    requires mean.len() == cols
+    requires sd.len() == cols
+    requires s.len() == 8
+    ensures s.len() == old(s).len()
+{
+    let mut sums: [f64; 8] = [0.0; 8];
+    let mut z: [f64; 8] = [0.0; 8];
+    for a in 0..cols {
+        let mut t: [f64; 8] = [0.0; 8];
+        off(&mut t, &panel[8 * a..8 * a + 8], mean[a]);
+        finish(&mut z, &t, sd[a], &mut sums);
+    }
+    ml_matrix_cells::copy(&sums, &mut s);
+}
+
+/// Write the logarithms of the weighted densities of a panel into `out`.
+fn log_densities(
+    panel: &[f64],
+    means: &[f64],
+    factors: &[f64],
+    peaks: &[f64],
+    full: bool,
+    size: usize,
+    cols: usize,
+    z: &mut [f64],
+    out: &mut [f64],
+)
+    requires panel.len() == 8 * cols && z.len() == 8 * cols
+    requires means.len() == peaks.len() * cols && factors.len() == peaks.len() * size
+    requires full ==> size == cols * cols
+    requires !full ==> size == cols
+    requires out.len() == 8 * peaks.len()
+    ensures z.len() == old(z).len()
+    ensures out.len() == old(out).len()
+{
+    let count = peaks.len();
+    let mut s: [f64; 8] = [0.0; 8];
+    for c in 0..count
+        invariant z.len() == 8 * cols
+        invariant out.len() == 8 * count
+    {
+        proof {
+            row_fits(c as int, count as int, cols as int);
+            row_fits(c as int, count as int, size as int);
+        }
+        if full {
+            squares_full(
+                &panel,
+                &means[c * cols..c * cols + cols],
+                &factors[c * size..c * size + size],
+                cols,
+                &mut z,
+                &mut s,
+            );
+        } else {
+            squares_diagonal(
+                &panel,
+                &means[c * cols..c * cols + cols],
+                &factors[c * size..c * size + size],
+                cols,
+                &mut s,
+            );
+        }
+        let peak = peaks[c];
+        for b in 0..8usize
+            invariant out.len() == 8 * count
+        {
+            out[8 * c + b] = peak - 0.5 * s[b];
+        }
+    }
+}
+
+/// Turn the logarithms of row `b` of a panel into shares, and return the logarithm of their sum.
+fn share(out: &mut [f64], count: usize, b: usize, row: &mut [f64]) -> f64
+    requires out.len() == 8 * count && row.len() == count && b < 8
+    ensures out.len() == old(out).len()
+    ensures row.len() == old(row).len()
+{
+    for c in 0..count
+        invariant row.len() == count
+    {
+        row[c] = out[8 * c + b];
+    }
+    let whole = log_sum_exp(&row);
+    for c in 0..count
+        invariant out.len() == 8 * count
+    {
+        out[8 * c + b] = ml_exp::exp(row[c] - whole);
+    }
+    whole
+}
+
+/// Set the shares of a place without a row to 0.
+fn erase(out: &mut [f64], count: usize, b: usize)
+    requires out.len() == 8 * count && b < 8
+    ensures out.len() == old(out).len()
+{
+    for c in 0..count
+        invariant out.len() == 8 * count
+    {
+        out[8 * c + b] = 0.0;
+    }
+}
+
+/// The same for all panels and rows. Return the sum of the logarithms.
+fn expect_all(
+    data: &[f64],
+    rows: usize,
+    panels: usize,
+    means: &[f64],
+    factors: &[f64],
+    peaks: &[f64],
+    full: bool,
+    size: usize,
+    cols: usize,
+    z: &mut [f64],
+    row: &mut [f64],
+    shares: &mut [f64],
+    logs: &mut [f64],
+) -> f64
+    requires data.len() == panels * (8 * cols) && z.len() == 8 * cols
+    requires means.len() == peaks.len() * cols && factors.len() == peaks.len() * size
+    requires full ==> size == cols * cols
+    requires !full ==> size == cols
+    requires row.len() == peaks.len() && peaks.len() <= 0x1000000
+    requires shares.len() == panels * (8 * peaks.len())
+    ensures shares.len() == old(shares).len()
+    ensures logs.len() == old(logs).len()
+{
+    let count = peaks.len();
+    let wide = 8 * cols;
+    let parts = 8 * count;
+    let mut sum = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..panels
+        invariant z.len() == 8 * cols && row.len() == count
+        invariant shares.len() == panels * parts
+        invariant logs.len() == old(logs).len()
+    {
+        proof {
+            row_fits(i as int, panels as int, wide as int);
+            row_fits(i as int, panels as int, parts as int);
+        }
+        log_densities(
+            &data[i * wide..i * wide + wide],
+            &means,
+            &factors,
+            &peaks,
+            full,
+            size,
+            cols,
+            &mut z,
+            &mut shares[i * parts..i * parts + parts],
+        );
+        for b in 0..8usize
+            invariant row.len() == count
+            invariant shares.len() == panels * parts
+            invariant logs.len() == old(logs).len()
+        {
+            if 8 *% i +% b < rows {
+                let l = share(&mut shares[i * parts..i * parts + parts], count, b, &mut row);
+                put(&mut logs, 8 *% i +% b, l);
+                accumulate(&mut sum, l);
+            } else {
+                erase(&mut shares[i * parts..i * parts + parts], count, b);
+            }
+        }
+    }
+    total(sum)
+}
+
+fn is_table(size: usize, count: usize, cols: usize) -> bool
+    ensures result ==> size == count * cols
+{
+    match product(count, cols) {
+        Some(n) => n == size,
+        None => false,
+    }
+}
+
+/// Whether `size` is that of a factor.
+fn is_size(size: usize, full: bool, cols: usize) -> bool
+    ensures result ==> (full ==> size == cols * cols)
+    ensures result ==> (!full ==> size == cols)
+{
+    if full {
+        return is_table(size, cols, cols);
+    }
+    size == cols
+}
+
+/// Whether the lengths agree.
+fn agree(p: &Panels, m: &Ready, size: usize, shares: &[f64]) -> bool
+    ensures result ==> p.cols <= 0x1000000 && m.peaks.len() <= 0x1000000
+    ensures result ==> p.data.len() == p.count * (8 * p.cols)
+    ensures result ==> m.means.len() == m.peaks.len() * p.cols
+    ensures result ==> m.factors.len() == m.peaks.len() * size
+    ensures result ==> shares.len() == p.count * (8 * m.peaks.len())
+{
+    if p.cols > 0x1000000 || m.peaks.len() > 0x1000000 {
+        return false;
+    }
+    is_table(p.data.len(), p.count, 8 * p.cols)
+        && is_table(m.means.len(), m.peaks.len(), p.cols)
+        && is_table(m.factors.len(), m.peaks.len(), size)
+        && is_table(shares.len(), p.count, 8 * m.peaks.len())
+}
+
+fn expect_with(p: &Panels, m: &Ready, size: usize, shares: &mut [f64], logs: &mut [f64]) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+    requires p.cols <= 0x1000000 && m.peaks.len() <= 0x1000000
+    requires p.data.len() == p.count * (8 * p.cols)
+    requires m.means.len() == m.peaks.len() * p.cols
+    requires m.factors.len() == m.peaks.len() * size
+    requires m.full ==> size == p.cols * p.cols
+    requires !m.full ==> size == p.cols
+    requires shares.len() == p.count * (8 * m.peaks.len())
+    ensures shares.len() == old(shares).len()
+    ensures logs.len() == old(logs).len()
+{
+    let mut z = filled(8 * p.cols, 0.0)?;
+    let mut row = filled(m.peaks.len(), 0.0)?;
+    let sum = expect_all(
+        &p.data,
+        p.rows,
+        p.count,
+        &m.means,
+        &m.factors,
+        &m.peaks,
+        m.full,
+        size,
+        p.cols,
+        &mut z,
+        &mut row,
+        &mut shares,
+        &mut logs,
+    );
+    if ml_real::is_finite(sum) { Ok(sum) } else { Err(Error::Domain) }
+}
+
+pub fn expect(p: &Panels, m: &Ready, shares: &mut [f64], logs: &mut [f64]) -> Result<f64, Error> {
+    let size = if m.full { p.cols *% p.cols } else { p.cols };
+    if !is_size(size, m.full, p.cols) {
+        return Err(Error::Shape);
+    }
+    if !agree(&p, &m, size, &shares) {
+        return Err(Error::Shape);
+    }
+    let r = expect_with(&p, &m, size, &mut shares, &mut logs);
+    r
+}

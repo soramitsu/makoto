@@ -1,0 +1,105 @@
+// Resolve the actual record from Core. The postorder tree checker sees
+// the original typed payloads and child indices, never a padded fit row.
+use image::Image;
+use image::get;
+use image::tag;
+use image::item;
+use image::len;
+use image::payload;
+use core_types::ty_child;
+use int_heap::V;
+
+fn field(p: &Image, ty: u64) -> Option<u64> {
+    if tag(&p,ty) == core_ids::TY_OPTION { return Some(branches::LINK); }
+    if tag(&p,ty) == core_ids::TY_BOOL { return Some(branches::BOOL); }
+    if tag(&p,ty) != core_ids::TY_INT { return None; }
+    let k = payload(&p,ty);
+    if k == core_ids::INTTY_I8 { return Some(branches::I8); }
+    if k == core_ids::INTTY_U8 { return Some(branches::U8); }
+    if k == core_ids::INTTY_I16 { return Some(branches::I16); }
+    if k == core_ids::INTTY_U16 { return Some(branches::U16); }
+    if k == core_ids::INTTY_I32 { return Some(branches::I32); }
+    if k == core_ids::INTTY_U32 { return Some(branches::U32); }
+    None
+}
+
+pub fn parameter(p: &Image, f: u64) -> Option<u64> {
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    if len(&p,params) != 1 || len(&p,locals) == 0 { return None; }
+    let first = item(&p,params,0);
+    if get(&p,first,core_ids::PARAM_LOCAL) != 0
+        || get(&p,first,core_ids::PARAM_MODE) != core_ids::PARAMMODE_REF { return None; }
+    Some(get(&p,item(&p,locals,0),core_ids::LOCALDECL_TY))
+}
+
+pub fn resolve(p: &Image, ty: u64, s: &mut branches::Schema) -> Option<u64> uses alloc {
+    let mut root = branches::DIRECT;
+    let mut ty_id = ty;
+    if tag(&p,ty) == core_ids::TY_OPTION {
+        root = branches::OPTIONAL;
+        ty_id = ty_child(&p,ty);
+        if tag(&p,ty_id) != core_ids::TY_BOX { return None; }
+    }
+    if tag(&p,ty_id) == core_ids::TY_BOX {
+        if root == branches::DIRECT { root = branches::BOXED; }
+        ty_id = ty_child(&p,ty_id);
+    }
+    if tag(&p,ty_id) != core_ids::TY_STRUCT { return None; }
+    let id = payload(&p,ty_id);
+    let r = tree_input::shape(&p,id)?;
+    s.root = root;
+    for j in 0usize..len(&p,r.members) {
+        let key = get(&p,item(&p,r.members,j),core_ids::FIELDDEF_NAME) as usize;
+        let k = field(&p,tree_input::field(&p,r.members,j))?;
+        if !branches::add(&mut s,&p.bytes[p.starts[key]..p.starts[key+1]],k) { return None; }
+    }
+    if !branches::valid(&s) { return None; }
+    Some(id)
+}
+
+fn argument(h: &mut int_heap::Heap, p: &Image, root: usize, record_id: u64, nodes: &[u64]) -> Option<V> uses alloc {
+    if root == branches::OPTIONAL && nodes.len() == 0 {
+        return Some(int_heap::plain(int_heap::NONE));
+    }
+    let node = tree_input::materialize(&mut h,&p,record_id,&nodes)?;
+    if root == branches::DIRECT { return Some(node); }
+    let boxed = int_heap::wrap_one(&mut h,int_heap::BOXED,node);
+    if root == branches::BOXED { return Some(boxed); }
+    Some(int_heap::wrap_one(&mut h,int_heap::SOME,boxed))
+}
+
+pub fn run(x: &mut int_state::Exec, p: &Image, id: usize, root: usize, record_id: u64, t: &panel::Table, row: usize)
+    -> Option<V> uses alloc, io {
+    if row >= t.ends.len() { return None; }
+    let first = if row == 0 { 0usize } else { t.ends[row-1] };
+    let end = t.ends[row];
+    if end < first || end > t.nodes.len() { return None; }
+    let v = argument(&mut x.h,&p,root,record_id,&t.nodes[first..end])?;
+    let args = [v.t,v.d];
+    let ok = observe::run(&mut x,&p,id,&args);
+    int_heap::release(&mut x.h,v);
+    if !ok { return None; }
+    Some(x.returned)
+}
+
+// The independent emission fixtures return weighted sums or a fixed
+// teacher sentinel. These observations include paths absent in training.
+pub fn probe(p: &Image, id: usize, data: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    if !core_types::is_int(&p,get(&p,f,core_ids::FUNC_RET),core_ids::INTTY_I64)
+        || get(&p,f,core_ids::FUNC_INTRINSIC) != 0 || get(&p,f,core_ids::FUNC_PARTIAL) != 0 { return None; }
+    let mut s = branches::start(branches::DIRECT);
+    let ty = parameter(&p,f)?;
+    let record_id = resolve(&p,ty,&mut s)?;
+    let t = panel::arguments(&s,&data)?;
+    let mut x = observe::session(&p)?;
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..t.ends.len() {
+        let v = run(&mut x,&p,id,s.root,record_id,&t,i)?;
+        if int_heap::kind(v) != int_heap::INT || int_heap::int_type(v) != core_ids::INTTY_I64 { return None; }
+        std::byte_writer::integer(&mut out,int_heap::small(v) as i64);
+        std::byte_writer::put(&mut out,b"\n");
+    }
+    std::byte_writer::finish(out)
+}

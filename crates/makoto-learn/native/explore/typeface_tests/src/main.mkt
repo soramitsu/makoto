@@ -1,0 +1,409 @@
+mod identity;
+mod ml_buffer;
+mod ml_check;
+mod ml_eps;
+mod ml_error;
+mod ml_files;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_paint;
+mod ml_pdf;
+mod ml_samples;
+mod ml_scene;
+mod ml_svg;
+mod ml_text;
+mod ml_typeface;
+mod ml_typeface_load;
+mod ml_vec;
+
+use identity::{attempts, changes, drawing};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_font_face::{Family, put_name};
+use ml_label_fonts::Loaded;
+use ml_samples::{COUNT, build};
+use ml_pdf::Document;
+use ml_scene::{Lost, Scene};
+use ml_svg::Letters;
+use ml_text::{Span, equal, parse_uint, split};
+use ml_typeface::{Edition, Outcome};
+use ml_typeface_load::{follow, load, relate, replace_family};
+use ml_vec::{copied, extend, push};
+
+/// Without a font at hand, check what needs none. `verify.py` finds fonts and starts the program
+/// again with `serve` as argument 2, to carry out the lines of `requests.txt` in the directory of
+/// argument 1. Each line is a command and its operands, with tabs between them. Fonts that one line
+/// loads are there for the next.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    if asked()? {
+        print_str("requests for fonts");
+        println();
+        let d = argument(1)?;
+        return serve(&d);
+    }
+    print_str("checks without a font");
+    println();
+    let none: Vec<Loaded> = vec_new();
+    let equal_ = compare(&none, false)?;
+    r.expect("the same files without fonts", equal_);
+    check_refusals(&mut r)
+}
+
+/// Whether argument 2 asks for requests. Only a missing argument means no.
+fn asked() -> Result<bool, Error>
+    uses env, alloc
+{
+    match argument(2) {
+        Ok(mode) => if equal(&mode, "serve") { Ok(true) } else { Err(Error::Domain) },
+        Err(e) => {
+            match e {
+                Error::Io(n) => if n == -2 { Ok(false) } else { Err(Error::Io(n)) },
+                _ => Err(e),
+            }
+        }
+    }
+}
+
+fn check_refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let text = copied::<u8>("this is not a font file")?;
+    let read = match load(text, 0) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    r.expect("text is not a font", !read);
+    let mut none: Vec<Loaded> = vec_new();
+    let a = relate(&mut none, [0, 0, 0, 0]);
+    r.expect("a family of no fonts", refused(a));
+    let b = follow(&mut none, 0, 0);
+    r.expect("a chain of no fonts", refused(b));
+    let c = replace_family(&mut none, Family::Times, 0);
+    r.expect("no font in place of another", refused(c));
+    Ok(())
+}
+
+fn refused(done: Result<(), Error>) -> bool {
+    match done {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// The four kinds of files.
+const KINDS: usize = 4;
+
+fn write_in(s: &Scene, fonts: &[Loaded], kind: usize) -> Result<Edition, Error>
+    uses alloc
+{
+    match kind {
+        0 => {
+            let choice = ml_pdf::options();
+            ml_pdf::write_in(&s, &fonts, &choice)
+        }
+        1 => {
+            let choice = ml_eps::options();
+            ml_eps::write_in(&s, &fonts, &choice)
+        }
+        2 => {
+            let choice = ml_svg::options();
+            ml_svg::write_in(&s, &fonts, Letters::Shapes, &choice)
+        }
+        _ => {
+            let choice = ml_svg::options();
+            ml_svg::write_in(&s, &fonts, Letters::Embedded, &choice)
+        }
+    }
+}
+
+/// The file that names its fonts.
+fn plain(s: &Scene, kind: usize) -> Result<Edition, Error>
+    uses alloc
+{
+    let mut d = match kind {
+        0 => {
+            let choice = ml_pdf::options();
+            ml_pdf::write(&s, &choice)?
+        }
+        1 => {
+            let choice = ml_eps::options();
+            ml_eps::write(&s, &choice)?
+        }
+        _ => {
+            let choice = ml_svg::options();
+            ml_svg::write(&s, &choice)?
+        }
+    };
+    let bytes = mem_replace(&mut d.bytes, vec_new());
+    let lost = mem_replace(&mut d.lost, vec_new());
+    Ok(Edition { bytes: bytes, outcome: Outcome { lost: lost, named: vec_new() } })
+}
+
+/// Whether every sample gives the same file with these fonts as without. `told` prints a line for
+/// each file, with whether it does and which faces the file names.
+fn compare(fonts: &[Loaded], told: bool) -> Result<bool, Error>
+    uses io, alloc
+{
+    let mut all_ = true;
+    for n in 0..COUNT {
+        let s = build(n)?;
+        for kind in 0..KINDS {
+            let old_ = plain(&s, kind)?;
+            let new_ = write_in(&s, &fonts, kind)?;
+            let same = equal(&old_.bytes, &new_.bytes)
+                && old_.outcome.lost.len() == new_.outcome.lost.len();
+            all_ = all_ && same;
+            if told {
+                print_str("== ");
+                print_uint(n as u64);
+                print_str(" ");
+                print_uint(kind as u64);
+                if same {
+                    print_str(" same");
+                } else {
+                    print_str(" other");
+                }
+                println();
+            }
+        }
+    }
+    Ok(all_)
+}
+
+/// Carry out each line of `requests.txt`.
+fn serve(directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let path = joined(&directory, "requests.txt")?;
+    let text = read_file(&path)?;
+    let lines = split(&text, 10)?;
+    obey_all(&directory, &text, &lines)
+}
+
+fn joined(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut path = copied(&directory)?;
+    push(&mut path, 47)?;
+    extend(&mut path, &name)?;
+    Ok(path)
+}
+
+fn obey_all(directory: &[u8], text: &[u8], lines: &[Span]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut fonts: Vec<Loaded> = vec_new();
+    for i in 0..lines.len() {
+        let line = lines[i];
+        if line.start < line.end && line.end <= text.len() {
+            let words = words_of(&text[line.start..line.end])?;
+            if words.len() == 1 && equal(&words[0], "clear") {
+                fonts = vec_new();
+            } else if words.len() == 3 && equal(&words[0], "load") {
+                let k = parse_uint(&words[2])? as% usize;
+                let data = read_file(&words[1])?;
+                let f = load(data, k)?;
+                show_font(&f, fonts.len());
+                push(&mut fonts, f)?;
+            } else {
+                obey(&directory, &words, &mut fonts)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn show_font(f: &Loaded, k: usize)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("== font ");
+    b.uint(k as u64);
+    b.byte(32);
+    b.sint(f.ascent as i64);
+    b.byte(32);
+    b.sint(f.descent as i64);
+    b.byte(32);
+    b.sint(f.cap as i64);
+    b.byte(32);
+    b.uint(f.file.units as u64);
+    b.byte(32);
+    b.text(&f.file.name);
+    print_bytes(&b.data);
+    println();
+}
+
+fn number(words: &[Vec<u8>], i: usize) -> Result<u16, Error> {
+    if i >= words.len() {
+        return Err(Error::Shape);
+    }
+    Ok((parse_uint(&words[i])? % 65536) as u16)
+}
+
+fn obey(directory: &[u8], words: &[Vec<u8>], fonts: &mut [Loaded]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    if words.len() == 1 && equal(&words[0], "same") {
+        let same = compare(&fonts, true)?;
+        return Ok(());
+    }
+    if words.len() == 5 && equal(&words[0], "family") {
+        let family: [u16; 4] = [
+            number(&words, 1)?,
+            number(&words, 2)?,
+            number(&words, 3)?,
+            number(&words, 4)?,
+        ];
+        return relate(&mut fonts, family);
+    }
+    if words.len() == 3 && equal(&words[0], "follow") {
+        let a = number(&words, 1)?;
+        let b = number(&words, 2)?;
+        return follow(&mut fonts, a, b);
+    }
+    if words.len() == 3 && equal(&words[0], "replace") {
+        let k = number(&words, 2)?;
+        let family = if equal(&words[1], "helvetica") {
+            Family::Helvetica
+        } else if equal(&words[1], "times") {
+            Family::Times
+        } else {
+            Family::Courier
+        };
+        return replace_family(&mut fonts, family, k);
+    }
+    if words.len() == 4 && equal(&words[0], "identity") {
+        let a = read_file(&words[1])?;
+        let b = read_file(&words[2])?;
+        attempts(&a, &b)?;
+        return changes(&a, number(&words, 3)? as usize);
+    }
+    if words.len() == 4 && equal(&words[0], "text") {
+        let s = drawing(&fonts, &words[2])?;
+        let e = write_in(&s, &fonts, number(&words, 3)? as usize)?;
+        return save(&directory, &words[1], &e);
+    }
+    if words.len() == 2 && equal(&words[0], "document") {
+        return document(&directory, &words[1], &fonts);
+    }
+    if words.len() == 4 && equal(&words[0], "draw") {
+        let n = number(&words, 2)? as usize;
+        let kind = number(&words, 3)? as usize;
+        let s = build(n)?;
+        let e = write_in(&s, &fonts, kind)?;
+        return save(&directory, &words[1], &e);
+    }
+    if words.len() == 4 && equal(&words[0], "plain") {
+        let n = number(&words, 2)? as usize;
+        let kind = number(&words, 3)? as usize;
+        let s = build(n)?;
+        let e = plain(&s, kind)?;
+        return save(&directory, &words[1], &e);
+    }
+    Err(Error::Domain)
+}
+
+/// All samples as the pages of one file.
+fn document(directory: &[u8], name: &[u8], fonts: &[Loaded]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let choice = ml_pdf::options();
+    let mut d = Document::new(&choice);
+    let mut outcome = Outcome { lost: vec_new(), named: vec_new() };
+    for n in 0..COUNT {
+        let s = build(n)?;
+        outcome = d.add_in(&s, &fonts)?;
+    }
+    let bytes = d.finish_in(&fonts)?;
+    let e = Edition { bytes: bytes, outcome: outcome };
+    save(&directory, &name, &e)
+}
+
+/// Write a file, and a line that says how it differs from the scene.
+fn save(directory: &[u8], name: &[u8], e: &Edition) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let path = joined(&directory, &name)?;
+    let written = write_file(&path, &e.bytes)?;
+    let mut b = Buffer::new();
+    b.text("== file ");
+    b.text(&name);
+    b.byte(32);
+    b.uint(e.bytes.len() as u64);
+    for i in 0..e.outcome.lost.len() {
+        let l = e.outcome.lost[i];
+        b.text(" lost:");
+        b.uint(l.item as u64);
+        match l.what {
+            Lost::Opacity => b.text(":opacity"),
+            Lost::Glyph => b.text(":glyph"),
+            Lost::Smoothing => b.text(":smoothing"),
+        }
+    }
+    for i in 0..e.outcome.named.len() {
+        let n = e.outcome.named[i];
+        b.text(" named:");
+        b.uint(n.item as u64);
+        b.byte(58);
+        put_name(&mut b, n.face);
+        b.byte(58);
+        b.uint(n.characters as u64);
+        b.byte(58);
+        b.uint(n.lacks as u64);
+    }
+    if b.full {
+        return Err(Error::Memory);
+    }
+    print_bytes(&b.data);
+    println();
+    Ok(())
+}
+
+fn words_of(line: &[u8]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let parts = split(&line, 9)?;
+    cut(&line, &parts)
+}
+
+fn cut(s: &[u8], parts: &[Span]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut words: Vec<Vec<u8>> = vec_new();
+    for i in 0..parts.len() {
+        let w = word(&s, parts[i])?;
+        push(&mut words, w)?;
+    }
+    Ok(words)
+}
+
+fn word(s: &[u8], at: Span) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if at.start > at.end || at.end > s.len() {
+        return Err(Error::Shape);
+    }
+    copied::<u8>(&s[at.start..at.end])
+}

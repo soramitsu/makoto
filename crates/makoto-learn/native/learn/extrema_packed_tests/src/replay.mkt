@@ -1,0 +1,308 @@
+use learn_extrema_cases::chained;
+use learn_extrema_code::{feature, gap};
+use learn_extrema_key::Key;
+use learn_extrema_lines::{
+    direction,
+    is,
+    put_failure,
+    put_outcome,
+    put_real,
+    put_whole,
+    real,
+    whole,
+    words,
+};
+use learn_extrema_packed::{PackedModel, Strategy, begin};
+use learn_extrema_phase::{Phases, Weight, draw_start, phases, starts};
+use learn_extrema_phase_weights::{draw_weighted, uneven, weighted_starts};
+use learn_extrema_series::Found;
+use learn_extrema_tune::{Pilot, TunedPlan, fit_for_budgets};
+use learn_failure::put;
+use ml_text::Span;
+use unit_data::{Walk, reading, recording, walk};
+
+fn at(line: &[u8], f: &[Span], i: usize) -> usize {
+    whole(&line, &f, i) as usize
+}
+
+fn code_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses alloc
+{
+    let d: u64 = whole(&line, &f, 1);
+    let x = reading(whole(&line, &f, 2), whole(&line, &f, 3), at(&line, &f, 4), d == 1);
+    put_whole(&mut out, feature(direction(d), &x) as u64);
+    put_real(&mut out, gap(direction(d), &x));
+}
+
+/// The first times of a search that prefers these phases.
+fn times_of(p: &Phases, len: usize, seed: u64, count: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut times: Vec<usize> = vec_new();
+    if uneven(&p) {
+        let mut s = weighted_starts(&p, len, seed)?;
+        for _ in 0..count {
+            let t = draw_weighted(&mut s)?;
+            match t {
+                Some(x) => {
+                    put(&mut times, x)?;
+                }
+                None => {
+                    return Ok(times);
+                }
+            }
+        }
+        return Ok(times);
+    }
+    let mut s = starts(&p, len, seed);
+    for _ in 0..count {
+        let t = draw_start(&mut s, &p)?;
+        match t {
+            Some(x) => {
+                put(&mut times, x)?;
+            }
+            None => {
+                return Ok(times);
+            }
+        }
+    }
+    Ok(times)
+}
+
+fn starts_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let mut positions: Vec<usize> = vec_new();
+    let mut weights: Vec<Weight> = vec_new();
+    for i in 0..at(&line, &f, 6) {
+        let phase: usize = at(&line, &f, 7 +% 2 *% i);
+        put(&mut positions, phase)?;
+        put(&mut weights, Weight { phase: phase, weight: real(&line, &f, 8 +% 2 *% i) })?;
+    }
+    let mut p = phases(at(&line, &f, 1), &positions, 8, 1.0)?;
+    if whole(&line, &f, 2) == 1 {
+        p.weights = weights;
+    }
+    let times = times_of(&p, at(&line, &f, 3), whole(&line, &f, 4), at(&line, &f, 5))?;
+    let mut d: u64 = 0;
+    for i in 0..times.len() {
+        d = chained(d, times[i] as u64);
+    }
+    put_whole(&mut out, times.len() as u64);
+    put_whole(&mut out, d);
+    Ok(())
+}
+
+/// The recordings whose number is word `from`, each a kind, a seed and a length.
+fn recordings(line: &[u8], f: &[Span], from: usize, flip: bool) -> Result<
+    Vec<Vec<[u8; 32]>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut rows: Vec<Vec<[u8; 32]>> = vec_new();
+    for i in 0..at(&line, &f, from) {
+        let k: usize = from +% 1 +% i *% 3;
+        let row = recording(
+            whole(&line, &f, k),
+            whole(&line, &f, k +% 1),
+            at(&line, &f, k +% 2),
+            flip,
+        )?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+fn put_half(out: &mut Buffer, x: u128)
+    uses alloc
+{
+    out.hex((x >> 64) as% u64, 16);
+    out.hex(x as% u64, 16);
+}
+
+fn put_walk(out: &mut Buffer, w: &Result<Walk, Failure>)
+    uses alloc
+{
+    match w {
+        Ok(x) => {
+            put_whole(&mut out, x.digest);
+            put_whole(&mut out, x.found.index as u64);
+            out.text(" ");
+            put_half(&mut out, x.found.key.high);
+            put_half(&mut out, x.found.key.low);
+            put_outcome(
+                &mut out,
+                x.found.calls,
+                x.found.uniform_calls,
+                x.found.stop,
+                x.found.threshold_hit,
+                x.found.claim,
+                x.found.seed,
+            );
+        }
+        Err(e) => {
+            // A search fails before its first read.
+            put_whole(&mut out, 0);
+            put_failure(&mut out, &e);
+        }
+    }
+}
+
+fn strategy(n: u64) -> Strategy {
+    if n == 0 {
+        return Strategy::Region;
+    }
+    if n == 1 {
+        return Strategy::Lag;
+    }
+    if n == 2 {
+        return Strategy::Combined;
+    }
+    if n == 3 {
+        return Strategy::Tiebreak;
+    }
+    if n == 4 { Strategy::Weighted } else { Strategy::HalfLag }
+}
+
+fn packed(line: &[u8], f: &[Span]) -> Result<Walk, Failure>
+    uses alloc
+{
+    let d: u64 = whole(&line, &f, 2);
+    let rows = recordings(&line, &f, 8, d == 1)?;
+    let model = PackedModel::fit(direction(d), &rows)?;
+    let mut run = begin(
+        &model,
+        strategy(whole(&line, &f, 1)),
+        at(&line, &f, 4),
+        at(&line, &f, 3),
+        Some(whole(&line, &f, 7)),
+    )?;
+    walk(&mut run, &model, whole(&line, &f, 5), whole(&line, &f, 6), d == 1)
+}
+
+fn put_sum(out: &mut Buffer, x: f64)
+    uses alloc
+{
+    out.text(" ^");
+    out.hex(f64_to_bits(x), 16);
+}
+
+fn put_settings(out: &mut Buffer, p: &TunedPlan) -> Result<(), Failure>
+    uses alloc
+{
+    let long: usize = 1099511627776;
+    let s = p.phase_settings();
+    put_whole(&mut out, p.pilot_calls(long) as u64);
+    put_whole(&mut out, p.allocation.bonus as u64);
+    put_sum(&mut out, p.score);
+    put_whole(&mut out, s.period as u64);
+    put_whole(&mut out, s.preferred as u64);
+    put_sum(&mut out, s.score);
+    put_whole(&mut out, p.phased_uniform_calls(long) as u64);
+    put_whole(&mut out, p.learned_uniform_calls(long) as u64);
+    let weights = p.phase_weights()?;
+    put_whole(&mut out, weights.len() as u64);
+    for i in 0..weights.len() {
+        put_whole(&mut out, weights[i].phase as u64);
+        put_sum(&mut out, weights[i].weight);
+    }
+    Ok(())
+}
+
+fn pilot(n: usize) -> Pilot {
+    if n == 0 {
+        return Pilot::Uniform;
+    }
+    if n == 1 {
+        return Pilot::Phased;
+    }
+    if n == 2 { Pilot::Learned } else { Pilot::Weighted }
+}
+
+fn tuned_walk(line: &[u8], f: &[Span], p: &TunedPlan, way: usize) -> Result<Walk, Failure>
+    uses alloc
+{
+    let mut run = p.begin(pilot(way), at(&line, &f, 2), Some(whole(&line, &f, 5)))?;
+    walk(&mut run, &p.model, whole(&line, &f, 3), whole(&line, &f, 4), whole(&line, &f, 1) == 1)
+}
+
+fn plans_of(line: &[u8], f: &[Span]) -> Result<Vec<TunedPlan>, Failure>
+    uses alloc
+{
+    let d: u64 = whole(&line, &f, 1);
+    let mut budgets: Vec<usize> = vec_new();
+    for i in 0..at(&line, &f, 6) {
+        put(&mut budgets, at(&line, &f, 7 +% i))?;
+    }
+    let rows = recordings(&line, &f, 7 +% budgets.len(), d == 1)?;
+    fit_for_budgets(direction(d), &rows, &budgets)
+}
+
+fn put_plans(out: &mut Buffer, line: &[u8], f: &[Span], plans: &[TunedPlan]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..plans.len() {
+        put_settings(&mut out, &plans[i])?;
+        for way in 0..4usize {
+            let w = tuned_walk(&line, &f, &plans[i], way);
+            put_walk(&mut out, &w);
+        }
+    }
+    Ok(())
+}
+
+fn tuned_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let got = plans_of(&line, &f);
+    match got {
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+        Ok(plans) => {
+            put_plans(&mut out, &line, &f, &plans)?;
+        }
+    }
+    Ok(())
+}
+
+fn answer(line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+    uses io, alloc
+    ensures line.len() == 0
+        ==> match result {
+            Ok(known) => !known,
+            Err(_) => true,
+        }
+{
+    if line.len() == 0 {
+        return Ok(false);
+    }
+    let f = words(&line)?;
+    if is(&line, &f, 0, "code") {
+        code_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "starts") {
+        starts_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "packed") {
+        let w = packed(&line, &f);
+        put_walk(&mut out, &w);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "tuned") {
+        tuned_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+impl Answers for Packed {
+    fn answer(&mut self, line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+        uses io, alloc
+    {
+        answer(&line, &mut out)
+    }
+}

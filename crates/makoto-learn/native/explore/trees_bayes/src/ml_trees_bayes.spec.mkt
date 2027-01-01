@@ -1,0 +1,101 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Naive Bayes: the columns are taken as independent of each other within a class.
+///
+/// Each kind has a fitted record with plain tables, a row for each class, and a function for
+/// scores. `ml_trees_classes::probabilities` turns scores into probabilities, and
+/// `ml_trees::largest` turns either into classes. Labels, weights and errors are those of
+/// `ml_trees_classes::check`, and there are no missing values. Sums over rows do not depend on
+/// their order.
+///
+/// The probabilities are often too close to 0 and 1, because columns that say the same thing
+/// are counted as separate evidence. Their order is more reliable than their size.
+
+/// Every column has a normal distribution in every class.
+pub struct Gaussian {
+    pub log_share: Vec<f64>,
+    /// The weighted mean of each column in each class, and the mean squared deviation from it
+    /// (the divisor is the weight of the class) plus `added`. NaN for a class without rows.
+    pub mean: Matrix,
+    pub variance: Matrix,
+    /// `smoothing` times the largest variance of a column over all rows.
+    pub added: f64,
+}
+
+/// `smoothing`, such as 1e-9, keeps the variances above 0. `Error::Domain` when it is negative
+/// or a variance is 0 all the same.
+pub fn fit_gaussian(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    smoothing: f64,
+) -> Result<Gaussian, Error>
+    uses alloc;
+
+/// `ln s_k - (sum over j of ln(2 pi v_kj) + (x_j - m_kj)^2 / v_kj) / 2`.
+pub fn gaussian_scores(m: &Gaussian, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => shaped(s, x.rows as int, m.log_share.len() as int),
+        Err(_) => true,
+    };
+
+/// A row holds counts, or other amounts that are not negative, such as those of words in a
+/// text. Every unit of a row falls on column `j` with the probability `t_kj` of its class.
+pub struct Multinomial {
+    pub log_share: Vec<f64>,
+    /// `ln t_kj` with `t_kj = (N_kj + alpha) / (N_k + alpha p)`, for the weighted sum `N_kj` of
+    /// column `j` in class `k`, the sum `N_k` of these over the `p` columns.
+    pub log_rate: Matrix,
+}
+
+/// `alpha` is above 0. 1 is Laplace's rule. `Error::Domain` also for a negative value.
+pub fn fit_multinomial(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    alpha: f64,
+) -> Result<Multinomial, Error>
+    uses alloc;
+
+/// `ln s_k + sum over j of x_j ln t_kj`. The coefficient that counts the orders of the units
+/// is left out, because it is the same for all classes.
+pub fn multinomial_scores(m: &Multinomial, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => shaped(s, x.rows as int, m.log_share.len() as int),
+        Err(_) => true,
+    };
+
+/// Only whether a value is above a threshold counts. It is with the probability `q_kj`.
+pub struct Bernoulli {
+    pub log_share: Vec<f64>,
+    /// `ln q_kj` and `ln(1 - q_kj)` with `q_kj = (N_kj + alpha) / (N_k + 2 alpha)`, for the
+    /// weight `N_k` of class `k` and that of its rows with a value above the threshold, `N_kj`.
+    pub log_above: Matrix,
+    pub log_below: Matrix,
+    pub threshold: f64,
+}
+
+/// `alpha` is above 0, and the threshold, often 0, is not NaN.
+pub fn fit_bernoulli(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    alpha: f64,
+    threshold: f64,
+) -> Result<Bernoulli, Error>
+    uses alloc;
+
+/// `ln s_k` plus, for each column, `ln q_kj` for a value above the threshold and
+/// `ln(1 - q_kj)` for another one.
+pub fn bernoulli_scores(m: &Bernoulli, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => shaped(s, x.rows as int, m.log_share.len() as int),
+        Err(_) => true,
+    };

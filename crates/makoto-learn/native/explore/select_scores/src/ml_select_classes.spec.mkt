@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_select_confusion::{Confusion, square};
+
+/// Scores of predicted classes, from their confusion matrix.
+///
+/// Every one is a ratio of whole numbers, or the square root of one, and is returned within
+/// 0.501 units in the last place of its exact value. A ratio whose denominator is zero has no
+/// value and is a NaN. The averages below say where such a ratio counts as 0 instead.
+///
+/// In the definitions `n` is the number of rows, `t(k)` the number of rows of class `k`, `p(k)`
+/// the number of rows predicted as class `k` and `h(k)` the number of rows that are both.
+
+/// How the scores of several classes become one number.
+///
+/// A class occurs when it is the true or the predicted class of a row. Class numbers that do not
+/// occur take no part.
+#[derive(Copy)]
+pub enum Average {
+    /// No average: the score of this class against all the others, for two classes usually
+    /// `Class(1)`. NaN when its denominator is zero.
+    Class(usize),
+    /// The ratio of the sums of the numerators and of the denominators over all classes. With
+    /// one class for each row, as here, precision, recall and every F-measure are then the
+    /// accuracy.
+    Micro,
+    /// The plain mean over the classes that occur. A ratio with the denominator zero counts as
+    /// 0: a class that is never predicted has the precision 0, and a class that is predicted
+    /// without being there has the recall 0.
+    Macro,
+    /// The mean weighted by `t(k)`. A ratio with the denominator zero counts as 0.
+    Weighted,
+}
+
+/// The fraction of rows with the right class, `sum h(k) / n`. NaN without rows.
+pub fn accuracy(c: &Confusion) -> f64;
+
+/// The mean of the recalls `h(k) / t(k)` over the classes with `t(k) > 0`. It differs from
+/// `recall(c, Average::Macro)` when a class is predicted that has no rows. NaN without rows.
+pub fn balanced_accuracy(c: &Confusion) -> f64;
+
+/// `h(k) / p(k)`: how many of the rows predicted as the class belong to it.
+pub fn precision(c: &Confusion, over: Average) -> f64;
+
+/// `h(k) / t(k)`: how many of the rows of the class were found.
+pub fn recall(c: &Confusion, over: Average) -> f64;
+
+/// `(1 + b^2) h(k) / (b^2 t(k) + p(k))` with `b = beta`, the weighted harmonic mean of precision
+/// and recall. `beta = 1` is the F1 score, and a larger `beta` gives recall more weight. NaN for a
+/// `beta` that is negative, a NaN or above 1e15.
+pub fn f_measure(c: &Confusion, beta: f64, over: Average) -> f64;
+
+/// The Matthews correlation coefficient,
+/// `(n H - S) / sqrt((n^2 - sum p(k)^2) (n^2 - sum t(k)^2))` with `H = sum h(k)` and
+/// `S = sum t(k) p(k)`. For two classes it is the correlation of two indicator variables, and
+/// for more the form of Gorodkin. From -1 to 1. NaN when all rows have one true class or one
+/// predicted class, where it is 0 by convention elsewhere.
+pub fn matthews(c: &Confusion) -> f64;
+
+/// Cohen's kappa, `(n H - S) / (n^2 - S)` with the sums of `matthews`: the agreement beyond that
+/// expected of independent labels, as a part of the largest possible. NaN when `S = n^2`, that is
+/// when all rows have the same true class and it is the only one predicted.
+pub fn kappa(c: &Confusion) -> f64;
+
+/// The scores of each class, in the order of the classes. NaN where a denominator is zero.
+pub struct PerClass {
+    pub precision: Vec<f64>,
+    pub recall: Vec<f64>,
+    /// The F-measure with `beta = 1`.
+    pub f1: Vec<f64>,
+    /// `t(k)`, the number of rows of each class.
+    pub rows: Vec<u64>,
+    /// `p(k)`, the number of rows predicted as each class.
+    pub predicted: Vec<u64>,
+}
+
+/// Precision, recall and F1 of every class.
+pub fn per_class(c: &Confusion) -> Result<PerClass, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.precision.len() == c.classes && r.recall.len() == c.classes,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.f1.len() == c.classes,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.rows.len() == c.classes && r.predicted.len() == c.classes,
+        Err(_) => true,
+    };

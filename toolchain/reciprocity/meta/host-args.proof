@@ -1,0 +1,229 @@
+; Completed calls of f_os_arg in the generated C, for the option buffer
+; of kernel.mkt::main:
+;   if(i>=(m_usize)m_argc)return -ENOENT;
+;   size_t n=strlen(m_argv[i]);if(n>out.len)return -ENOBUFS;
+;   if(n)memcpy(out.data,m_argv[i],n);return (m_i64)n;
+; Index zero of the snapshot is the result as encoded by entry.proof:
+; -ENOENT is zero, -ENOBUFS is one and a length n is n+2. Index j+1 is
+; byte j of the buffer, and s j is byte j of argv[i]. Nothing is said
+; about the buffer after an error, or about bytes beyond the copy.
+; i, argc and n are unsigned machine words, so they are finite counts.
+; Without that a failed comparison would not give the opposite order.
+(def HaCopied (-> BiI ByteStream EcArg Prop)
+  (fn count BiI s ByteStream a EcArg
+    (Pi j BiI (-> (BiLt j count) (BiEq (a (BiS j)) (s j))))))
+(def HaFound (-> BiI ByteStream EcArg Prop)
+  (fn n BiI s ByteStream a EcArg
+    (Or (And (HcLong n HmSize) (BiEq (a BiZ) Pk1))
+        (And (Not (HcLong n HmSize))
+          (And (BiEq (a BiZ) (BiS (BiS n))) (HaCopied (HcCopy n) s a))))))
+(def HaCall (-> BiI BiI BiI ByteStream EcArg Prop)
+  (fn i BiI argc BiI n BiI s ByteStream a EcArg
+    (And (BiNat i) (And (BiNat argc)
+      (Or (And (HcAbsent i argc) (BiEq (a BiZ) BiZ))
+          (And (Not (HcAbsent i argc)) (And (BiNat n) (HaFound n s a))))))))
+(def HaCert (-> BiI ByteStream Prop)
+  (fn n BiI s ByteStream
+    (And (BiEq n Pk4)
+      (And (BiEq (s BiZ) Bn99) (And (BiEq (s Pk1) Bn101)
+        (And (BiEq (s Pk2) Pk114) (BiEq (s Pk3) Bn116)))))))
+
+(thm HaTotal
+  (Pi i BiI j BiI (-> (BiNat i) (BiNat j) (Or (BiLe j i) (BiLt i j))))
+  (fn i BiI j BiI hi (BiNat i) hj (BiNat j)
+    (hj (fn k BiI (Or (BiLe k i) (BiLt i k)))
+      (inl (BiLe BiZ i) (BiLt i BiZ) hi)
+      (fn k BiI prior (Or (BiLe k i) (BiLt i k))
+        (let goal (Or (BiLe (BiS k) i) (BiLt i (BiS k)))
+          (prior goal
+            (fn le (BiLe k i)
+              (RwSplit k i le goal
+                (fn same (BiEq k i)
+                  (inr (BiLe (BiS k) i) (BiLt i (BiS k))
+                    (same (fn m BiI (BiLe (BiS m) (BiS k))) (BiSelf (BiS k)))))
+                (inl (BiLe (BiS k) i) (BiLt i (BiS k)))))
+            (fn lt (BiLt i k)
+              (inr (BiLe (BiS k) i) (BiLt i (BiS k)) (BiNext (BiS i) k lt)))))))))
+(thm HaBelow
+  (Pi i BiI j BiI (-> (BiNat i) (BiNat j) (Not (BiLe j i)) (BiLt i j)))
+  (fn i BiI j BiI hi (BiNat i) hj (BiNat j) no (Not (BiLe j i))
+    (HaTotal i j hi hj (BiLt i j)
+      (fn le (BiLe j i) (no le (BiLt i j))) (fn lt (BiLt i j) lt))))
+(thm HaWithin
+  (Pi i BiI j BiI (-> (BiNat i) (BiNat j) (Not (BiLt i j)) (BiLe j i)))
+  (fn i BiI j BiI hi (BiNat i) hj (BiNat j) no (Not (BiLt i j))
+    (HaTotal i j hi hj (BiLe j i)
+      (fn le (BiLe j i) le) (fn lt (BiLt i j) (no lt (BiLe j i))))))
+(thm HaEight (BiNat (BiS (BiS Pk6)))
+  (fn P (-> BiI Prop) z (P BiZ) s (Pi k BiI (-> (P k) (P (BiS k))))
+    (s (BiS Pk6) (s Pk6 (s Pk5 (s Pk4 (s Pk3 (s Pk2 (s Pk1 (s BiZ z))))))))))
+
+; The three returns, with each failed test turned into its order. In
+; particular memcpy never writes past the eight bytes of the buffer.
+(thm HaCases
+  (Pi i BiI argc BiI n BiI s ByteStream a EcArg
+    (-> (HaCall i argc n s a)
+      (Pi g Prop
+        (-> (-> (BiLe argc i) (BiEq (a BiZ) BiZ) g)
+            (-> (BiLt i argc) (BiLt (BiS (BiS Pk6)) n) (BiEq (a BiZ) Pk1) g)
+            (-> (BiLt i argc) (BiLe n (BiS (BiS Pk6)))
+                (BiEq (a BiZ) (BiS (BiS n))) (HaCopied n s a) g)
+            g))))
+  (fn i BiI argc BiI n BiI s ByteStream a EcArg call (HaCall i argc n s a) g Prop
+      missing (-> (BiLe argc i) (BiEq (a BiZ) BiZ) g)
+      refused (-> (BiLt i argc) (BiLt (BiS (BiS Pk6)) n) (BiEq (a BiZ) Pk1) g)
+      read (-> (BiLt i argc) (BiLe n (BiS (BiS Pk6)))
+               (BiEq (a BiZ) (BiS (BiS n))) (HaCopied n s a) g)
+    (let miss (And (HcAbsent i argc) (BiEq (a BiZ) BiZ))
+    (let body (And (BiNat n) (HaFound n s a))
+    (let found (And (Not (HcAbsent i argc)) body)
+    (let data (And (BiEq (a BiZ) (BiS (BiS n))) (HaCopied (HcCopy n) s a))
+      (call g (fn hi (BiNat i) more (And (BiNat argc) (Or miss found))
+        (more g (fn ha (BiNat argc) which (Or miss found)
+          (which g
+            (fn none miss (none g missing))
+            (fn some found
+              (some g (fn present (Not (HcAbsent i argc)) rest body
+                (let lt (HaBelow i argc hi ha present)
+                  (rest g (fn hn (BiNat n) result (HaFound n s a)
+                    (result g
+                      (fn big (And (HcLong n HmSize) (BiEq (a BiZ) Pk1)) (big g (refused lt)))
+                      (fn fits (And (Not (HcLong n HmSize)) data)
+                        (fits g (fn small (Not (HcLong n HmSize)) copied data
+                          (copied g (read lt (HaWithin HmSize n HaEight hn small))))))))))))))))))))))))
+
+(thm HaMissing
+  (-> BiSep (Pi i BiI argc BiI n BiI s ByteStream a EcArg
+    (-> (HaCall i argc n s a) (EcAbsent a) (BiLe argc i))))
+  (fn sep BiSep i BiI argc BiI n BiI s ByteStream a EcArg
+      call (HaCall i argc n s a) code (EcAbsent a)
+    (let goal (BiLe argc i)
+      (HaCases i argc n s a call goal
+        (fn absent goal z (BiEq (a BiZ) BiZ) absent)
+        (fn lt (BiLt i argc) big (BiLt (BiS (BiS Pk6)) n) one (BiEq (a BiZ) Pk1)
+          (sep BiZ (one (fn k BiI (BiEq k BiZ)) code) goal))
+        (fn lt (BiLt i argc) fits (BiLe n (BiS (BiS Pk6)))
+            size (BiEq (a BiZ) (BiS (BiS n))) copy (HaCopied n s a)
+          (sep (BiS n) (size (fn k BiI (BiEq k BiZ)) code) goal))))))
+
+(thm HaRefused
+  (-> BiInj BiSep (Pi i BiI argc BiI n BiI s ByteStream a EcArg
+    (-> (HaCall i argc n s a) (BiEq (a BiZ) Pk1)
+      (And (BiLt i argc) (BiLt (BiS (BiS Pk6)) n)))))
+  (fn inj BiInj sep BiSep i BiI argc BiI n BiI s ByteStream a EcArg
+      call (HaCall i argc n s a) code (BiEq (a BiZ) Pk1)
+    (let goal (And (BiLt i argc) (BiLt (BiS (BiS Pk6)) n))
+      (HaCases i argc n s a call goal
+        (fn absent (BiLe argc i) z (BiEq (a BiZ) BiZ)
+          (sep BiZ (code (fn k BiI (BiEq k BiZ)) z) goal))
+        (fn lt (BiLt i argc) big (BiLt (BiS (BiS Pk6)) n) one (BiEq (a BiZ) Pk1)
+          (pair (BiLt i argc) (BiLt (BiS (BiS Pk6)) n) lt big))
+        (fn lt (BiLt i argc) fits (BiLe n (BiS (BiS Pk6)))
+            size (BiEq (a BiZ) (BiS (BiS n))) copy (HaCopied n s a)
+          (sep n (inj (BiS n) BiZ (size (fn k BiI (BiEq k Pk1)) code)) goal))))))
+
+; A nonnegative result fixes the length and every byte below it.
+(thm HaRead
+  (-> BiInj BiSep (Pi i BiI argc BiI n BiI s ByteStream a EcArg m BiI
+    (-> (HaCall i argc n s a) (BiEq (a BiZ) (BiS (BiS m)))
+      (And (BiLt i argc) (And (BiEq n m)
+        (And (BiLe m (BiS (BiS Pk6))) (HaCopied m s a)))))))
+  (fn inj BiInj sep BiSep i BiI argc BiI n BiI s ByteStream a EcArg m BiI
+      call (HaCall i argc n s a) code (BiEq (a BiZ) (BiS (BiS m)))
+    (let bytes (And (BiLe m (BiS (BiS Pk6))) (HaCopied m s a))
+    (let goal (And (BiLt i argc) (And (BiEq n m) bytes))
+      (HaCases i argc n s a call goal
+        (fn absent (BiLe argc i) z (BiEq (a BiZ) BiZ)
+          (sep (BiS m) (code (fn k BiI (BiEq k BiZ)) z) goal))
+        (fn lt (BiLt i argc) big (BiLt (BiS (BiS Pk6)) n) one (BiEq (a BiZ) Pk1)
+          (sep m (inj (BiS m) BiZ (code (fn k BiI (BiEq k Pk1)) one)) goal))
+        (fn lt (BiLt i argc) fits (BiLe n (BiS (BiS Pk6)))
+            size (BiEq (a BiZ) (BiS (BiS n))) copy (HaCopied n s a)
+          (let same (inj n m (inj (BiS n) (BiS m)
+              (size (fn k BiI (BiEq k (BiS (BiS m)))) code)))
+            (pair (BiLt i argc) (And (BiEq n m) bytes) lt
+              (pair (BiEq n m) bytes same
+                (pair (BiLe m (BiS (BiS Pk6))) (HaCopied m s a)
+                  (same (fn k BiI (BiLe k (BiS (BiS Pk6)))) fits)
+                  (same (fn k BiI (HaCopied k s a)) copy)))))))))))
+
+(thm HaKeyword
+  (-> BiInj BiSep (Pi i BiI argc BiI n BiI s ByteStream a EcArg
+    (-> (HaCall i argc n s a) (EcCert a)
+      (And (BiLt i argc) (HaCert n s)))))
+  (fn inj BiInj sep BiSep i BiI argc BiI n BiI s ByteStream a EcArg
+      call (HaCall i argc n s a) cert (EcCert a)
+    (let goal (And (BiLt i argc) (HaCert n s))
+    (let t (BiEq (a Pk4) Bn116)
+    (let r (And (BiEq (a Pk3) Pk114) t)
+    (let e (And (BiEq (a Pk2) Bn101) r)
+    (let c (And (BiEq (a Pk1) Bn99) e)
+    (let t0 (BiEq (s Pk3) Bn116)
+    (let r0 (And (BiEq (s Pk2) Pk114) t0)
+    (let e0 (And (BiEq (s Pk1) Bn101) r0)
+    (let c0 (And (BiEq (s BiZ) Bn99) e0)
+      (cert goal (fn code (BiEq (a BiZ) (BiS (BiS Pk4))) hc c
+        (hc goal (fn a1 (BiEq (a Pk1) Bn99) he e
+        (he goal (fn a2 (BiEq (a Pk2) Bn101) hr r
+        (hr goal (fn a3 (BiEq (a Pk3) Pk114) a4 t
+          (let bytes (And (BiLe Pk4 (BiS (BiS Pk6))) (HaCopied Pk4 s a))
+            (HaRead inj sep i argc n s a Pk4 call code goal
+              (fn lt (BiLt i argc) rest (And (BiEq n Pk4) bytes)
+                (rest goal (fn four (BiEq n Pk4) body bytes
+                  (let copy (right (BiLe Pk4 (BiS (BiS Pk6))) (HaCopied Pk4 s a) body)
+                    (pair (BiLt i argc) (HaCert n s) lt
+                      (pair (BiEq n Pk4) c0 four
+                        (pair (BiEq (s BiZ) Bn99) e0
+                          (copy BiZ (BiNext Pk1 Pk3 (BiNext Pk1 Pk2 (BiNext Pk1 Pk1 (BiSelf Pk1))))
+                            (fn k BiI (BiEq k Bn99)) a1)
+                          (pair (BiEq (s Pk1) Bn101) r0
+                            (copy Pk1 (BiNext Pk2 Pk3 (BiNext Pk2 Pk2 (BiSelf Pk2)))
+                              (fn k BiI (BiEq k Bn101)) a2)
+                            (pair (BiEq (s Pk2) Pk114) t0
+                              (copy Pk2 (BiNext Pk3 Pk3 (BiSelf Pk3))
+                                (fn k BiI (BiEq k Pk114)) a3)
+                              (copy Pk3 (BiSelf Pk4)
+                                (fn k BiI (BiEq k Bn116)) a4)))))))))))))))))))))))))))))))
+
+; Conversely every argument that fits produces a call, so the premises
+; above can be met. The last theorem does this for each cert snapshot.
+(thm HaAccept
+  (-> BiInj BiSep (Pi i BiI argc BiI n BiI s ByteStream a EcArg
+    (-> (BiNat i) (BiNat argc) (BiNat n) (BiLt i argc) (BiLe n (BiS (BiS Pk6)))
+        (BiEq (a BiZ) (BiS (BiS n))) (HaCopied n s a) (HaCall i argc n s a))))
+  (fn inj BiInj sep BiSep i BiI argc BiI n BiI s ByteStream a EcArg
+      hi (BiNat i) ha (BiNat argc) hn (BiNat n)
+      lt (BiLt i argc) fits (BiLe n (BiS (BiS Pk6)))
+      size (BiEq (a BiZ) (BiS (BiS n))) copy (HaCopied n s a)
+    (let miss (And (HcAbsent i argc) (BiEq (a BiZ) BiZ))
+    (let body (And (BiNat n) (HaFound n s a))
+    (let found (And (Not (HcAbsent i argc)) body)
+    (let big (And (HcLong n HmSize) (BiEq (a BiZ) Pk1))
+    (let data (And (BiEq (a BiZ) (BiS (BiS n))) (HaCopied (HcCopy n) s a))
+      (pair (BiNat i) (And (BiNat argc) (Or miss found)) hi
+        (pair (BiNat argc) (Or miss found) ha
+          (inr miss found
+            (pair (Not (HcAbsent i argc)) body
+              (fn le (HcAbsent i argc) (BiStrict inj sep i hi (BiTrans (BiS i) argc i lt le)))
+              (pair (BiNat n) (HaFound n s a) hn
+                (inr big (And (Not (HcLong n HmSize)) data)
+                  (pair (Not (HcLong n HmSize)) data
+                    (fn long (HcLong n HmSize)
+                      (BiStrict inj sep HmSize HaEight
+                        (BiTrans (BiS HmSize) n HmSize long fits)))
+                    (pair (BiEq (a BiZ) (BiS (BiS n))) (HaCopied (HcCopy n) s a)
+                      size copy)))))))))))))))
+(thm HaNamed
+  (-> BiInj BiSep (Pi i BiI argc BiI a EcArg
+    (-> (BiNat i) (BiNat argc) (BiLt i argc) (EcCert a)
+        (HaCall i argc Pk4 (fn j BiI (a (BiS j))) a))))
+  (fn inj BiInj sep BiSep i BiI argc BiI a EcArg
+      hi (BiNat i) ha (BiNat argc) lt (BiLt i argc) cert (EcCert a)
+    (HaAccept inj sep i argc Pk4 (fn j BiI (a (BiS j))) a hi ha
+      (BiNext BiZ Pk3 (BiNext BiZ Pk2 (BiNext BiZ Pk1 (BiNext BiZ BiZ (BiSelf BiZ)))))
+      lt
+      (BiNext Pk4 (BiS Pk6) (BiNext Pk4 Pk6 (BiNext Pk4 Pk5 (BiNext Pk4 Pk4 (BiSelf Pk4)))))
+      (left (BiEq (a BiZ) (BiS (BiS Pk4)))
+        (And (BiEq (a Pk1) Bn99) (And (BiEq (a Pk2) Bn101)
+          (And (BiEq (a Pk3) Pk114) (BiEq (a Pk4) Bn116)))) cert)
+      (fn j BiI inside (BiLt j Pk4) (BiRefl (a (BiS j)))))))

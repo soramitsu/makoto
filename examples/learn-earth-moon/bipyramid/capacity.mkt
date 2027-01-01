@@ -1,0 +1,289 @@
+// Remove vertex 5 from the two spheres in faces.txt. Triangulate
+// its former links, then decide which layer drops each duplicate edge.
+// A new vertex occupies one face of each layer, with disjoint rims.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(s:usize)->usize {
+    let mut t=s;
+    let mut n=0usize;
+    while t!=0 {n+=1; t=t&(t-1);}
+    n
+}
+fn tri(a:usize,b:usize,c:usize)->usize {bit(a)|bit(b)|bit(c)}
+fn base(red:&mut [usize],blue:&mut [usize],a:usize,b:usize) {
+    red[0]=tri(0,1,6);
+    red[1]=tri(0,1,7);
+    red[2]=tri(0,6,10);
+    red[3]=tri(0,7,10);
+    red[4]=tri(1,6,11);
+    red[5]=tri(1,7,11);
+    red[6]=tri(2,3,9);
+    red[7]=tri(2,3,11);
+    red[8]=tri(2,6,9);
+    red[9]=tri(2,6,11);
+    red[10]=tri(3,8,10);
+    red[11]=tri(3,9,10);
+    red[12]=tri(4,8,10);
+    red[13]=tri(4,10,11);
+    red[14]=tri(6,9,10);
+    red[15]=tri(7,10,11);
+    blue[0]=tri(0,4,6);
+    blue[1]=tri(0,4,9);
+    blue[2]=tri(0,6,8);
+    blue[3]=tri(0,8,11);
+    blue[4]=tri(0,9,11);
+    blue[5]=tri(1,2,8);
+    blue[6]=tri(1,2,10);
+    blue[7]=tri(1,8,9);
+    blue[8]=tri(2,7,8);
+    blue[9]=tri(3,4,6);
+    blue[10]=tri(3,4,7);
+    blue[11]=tri(3,6,7);
+    blue[12]=tri(4,7,9);
+    blue[13]=tri(6,7,8);
+    blue[14]=tri(8,9,11);
+    let u=[3usize,8,4,11];
+    let v=[1usize,9,7,2,10];
+    for i in 0usize..2 {red[16+i]=tri(u[a],u[(a+i+1)%4],u[(a+i+2)%4]);}
+    for i in 0usize..3 {blue[15+i]=tri(v[b],v[(b+i+1)%5],v[(b+i+2)%5]);}
+}
+fn times(f:&[usize],e:usize)->usize {
+    let mut n=0usize;
+    for i in 0usize..f.len() {if (f[i]&e)==e {n+=1;}}
+    n
+}
+fn shared(r:&[usize],b:&[usize],dup:&mut [usize])->bool {
+    let mut n=0usize;
+    for i in 0usize..12 {
+        for j in i+1..12 {
+            if i==5 || j==5 {continue;}
+            let e=bit(i)|bit(j);
+            let s=times(&r,e);
+            let t=times(&b,e);
+            if (s!=0 && s!=2) || (t!=0 && t!=2) {return false;}
+            let required=j>=6 || (j==i+1 || (i==0 && j==4));
+            if required!=(s+t>0) {return false;}
+            if s>0 && t>0 {
+                if n>=4 {return false;}
+                dup[n]=e;n+=1;
+            }
+        }
+    }
+    n==4
+}
+// A region is represented by a mask of its original triangular faces.
+fn boundary(f:&[usize],g:usize)->usize {
+    let mut rim=0usize;
+    for i in 0usize..18 {if (g&bit(i))!=0 {rim=rim|f[i];}}
+    rim
+}
+fn parts(f:&[usize],dup:&[usize],drop:usize,p:&mut [usize])->bool {
+    for i in 0usize..18 {p[i]=bit(i);}
+    for k in 0usize..4 {
+        if (drop&bit(k))==0 {continue;}
+        let mut pair=0usize;
+        for i in 0usize..18 {if (f[i]&dup[k])==dup[k] {pair=pair|bit(i);}}
+        if size(pair)!=2 {return false;}
+        let mut into=18usize;
+        for i in 0usize..18 {
+            if (p[i]&pair)==0 {continue;}
+            if into==18 {into=i;}
+            else {
+                p[into]=p[into]|p[i];
+                p[i]=0;
+            }
+        }
+    }
+    for i in 0usize..18 {
+        if p[i]!=0 && size(boundary(&f,p[i]))!=2+size(p[i]) {return false;}
+    }
+    true
+}
+fn select(r:&[usize],b:&[usize],p:&[usize],q:&[usize],want:&[usize],
+          i:usize,x:usize,y:usize,answer:&mut [usize])->bool {
+    if i==want.len() {return true;}
+    for j in 0usize..18 {
+        if p[j]==0 || (p[j]&x)!=0 {continue;}
+        let left=boundary(&r,p[j]);
+        for k in 0usize..18 {
+            if q[k]==0 || (q[k]&y)!=0 || 4+size(p[j])+size(q[k])!=want[i] {continue;}
+            if (left&boundary(&b,q[k]))!=0 {continue;}
+            answer[i]=p[j];answer[i+4]=q[k];
+            if select(&r,&b,&p,&q,&want,i+1,x|p[j],y|q[k],&mut answer) {return true;}
+        }
+    }
+    false
+}
+fn emit(t:usize) uses io {
+    assert size(t)==3;
+    let mut first=true;
+    for i in 0usize..15 {
+        if (t&bit(i))==0 {continue;}
+        if !first {print_str(" ");}
+        print_uint(i as u64); first=false;
+    }
+    println();
+}
+fn expand(f:&[usize],groups:&[usize],out:&mut [usize]) {
+    let labels=[5usize,12,13,14];
+    let mut used=0usize;
+    let mut t=0usize;
+    for k in 0usize..groups.len() {
+        let mask=groups[k];
+        assert (used&mask)==0;
+        used=used|mask;
+        for i in 0usize..12 {
+            for j in i+1..12 {
+                let e=bit(i)|bit(j);
+                let mut n=0usize;
+                for a in 0usize..18 {
+                    if (mask&bit(a))!=0 && (f[a]&e)==e {n+=1;}
+                }
+                if n==1 {out[t]=e|bit(labels[k]);t+=1;}
+            }
+        }
+    }
+    for i in 0usize..18 {if (used&bit(i))==0 {out[t]=f[i];t+=1;}}
+    assert t==out.len();
+}
+// Track the multiplicity of each edge across the two triangulations.
+fn penalty(e:usize,n:usize,adjacent:bool)->usize {
+    if e==4128 && adjacent {return if n==1 {0usize} else {2usize};}
+    if size(e&12320)==2 {return 3*n;}
+    if (e&12320)!=0 {return if n>1 {2usize} else {0usize};}
+    if e<32 && e!=3 && e!=6 && e!=12 && e!=24 && e!=17 {return 3*n;}
+    if n==1 {0usize} else {2usize}
+}
+fn gap(d:usize,t:usize)->usize {if d>=t {d-t} else {t-d}}
+fn rng(x:&mut [usize])->usize {
+    x[0]=x[0]*48271%2147483647;
+    x[0]
+}
+// Families 2, 5 and 6 begin with a verified degree pattern. Each
+// move replaces a diagonal of a quadrilateral by its other diagonal.
+// A zero penalty requires the core exactly once, no repeated edge,
+// the requested outsider edge, and each requested total degree.
+fn rebalance(seed:&[usize],family:usize)->bool uses io {
+    let adjacent=family>=5;
+    let target=if family==5 {9usize} else {8usize};
+    let n=seed.len()/2;
+    let order=if family==6 {14usize} else {13usize};
+    let mut x=[1745usize];
+    let mut f=[0usize;48];
+    let mut counts=[0usize;16384];
+    for restart in 0usize..100 {
+        for i in 0usize..16384 {counts[i]=0;}
+        for i in 0usize..seed.len() {
+            f[i]=seed[i];
+            for k in 0usize..order {if (f[i]&bit(k))!=0 {counts[f[i]^bit(k)]+=1;}}
+        }
+        for i in 0usize..16384 {counts[i]=counts[i]/2;}
+        let mut d=0usize;
+        let mut h=0usize;
+        let mut third=if order==14 {0usize} else {7usize};
+        let mut loss=0usize;
+        for i in 0usize..order {
+            for j in i+1..order {
+                let e=bit(i)|bit(j);
+                if (e&32)!=0 {d+=counts[e];}
+                if (e&4096)!=0 {h+=counts[e];}
+                if (e&8192)!=0 {third+=counts[e];}
+                loss+=penalty(e,counts[e],adjacent);
+            }
+        }
+        loss+=gap(d,target)+gap(h,8)+gap(third,7);
+        assert (adjacent && loss==3) || (!adjacent && loss==2);
+        for step in 0usize..1000000 {
+            let i=rng(&mut x)%seed.len();
+            let skip=rng(&mut x)%3;
+            let mut z=f[i];
+            for k in 0usize..skip {z=z&(z-1);}
+            let e=f[i]^(z^(z&(z-1)));
+            let start=(i/n)*n;
+            let mut j=start;
+            while j<start+n {if j!=i && (f[j]&e)==e {break;} j+=1;}
+            assert j<start+n;
+            let q=f[i]^f[j];
+            if counts[q]>0 && times(&f[start..start+n],q)!=0 {continue;}
+            let a=d+size(q&32)-size(e&32);
+            let b=h+size(q&4096)-size(e&4096);
+            let c=third+size(q&8192)-size(e&8192);
+            let left=penalty(e,counts[e],adjacent)+penalty(q,counts[q],adjacent)+gap(d,target)+gap(h,8)+gap(third,7);
+            let right=penalty(e,counts[e]-1,adjacent)+penalty(q,counts[q]+1,adjacent)+gap(a,target)+gap(b,8)+gap(c,7);
+            if right>left {
+                let heat=if step%50000<6000 {9usize} else {24usize};
+                let mut accept=true;
+                for k in 0usize..(right-left+1)/2 {
+                    if rng(&mut x)%heat!=0 {accept=false;break;}
+                }
+                if !accept {continue;}
+            }
+            let low=e^(e&(e-1));
+            f[i]=q|low;
+            f[j]=q|(e^low);
+            counts[e]-=1;counts[q]+=1;
+            d=a;h=b;third=c;loss=loss+right-left;
+            if loss==0 {
+                for k in 0usize..seed.len() {emit(f[k]);}
+                return true;
+            }
+        }
+    }
+    false
+}
+fn seek(want:&[usize],family:usize)->bool uses io {
+    let mut red=[0usize;18];
+    let mut blue=[0usize;18];
+    let mut dup=[0usize;4];
+    let mut p=[0usize;18];
+    let mut q=[0usize;18];
+    let mut answer=[0usize;8];
+    let mut f=[0usize;52];
+    let n=18+2*want.len();
+    for a in 0usize..2 {
+        for b in 0usize..5 {
+            base(&mut red,&mut blue,a,b);
+            if !shared(&red,&blue,&mut dup) {continue;}
+            for drop in 0usize..16 {
+                if !parts(&red,&dup,drop,&mut p) || !parts(&blue,&dup,15^drop,&mut q) {continue;}
+                if select(&red,&blue,&p,&q,&want,0,0,0,&mut answer) {
+                    expand(&red,&answer[0..want.len()],&mut f[0..n]);
+                    expand(&blue,&answer[4..4+want.len()],&mut f[n..2*n]);
+                    if family==2 || family>=5 {return rebalance(&f[0..2*n],family);}
+                    for i in 0usize..2*n {emit(f[i]);}
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+fn main()->u8 uses io {
+    let a=[9usize,7];
+    let c=[8usize,7,7];
+    let d=[7usize,7,7,7];
+    if !seek(&a,1) {return 1;}
+    if !seek(&a,2) {return 2;}
+    if !seek(&c,3) {return 3;}
+    if !seek(&d,4) {return 4;}
+    if !seek(&a,5) {return 5;}
+    if !seek(&c,6) {return 6;}
+    0
+}
+#[test]
+fn controls(){
+    let mut r=[0usize;18];
+    let mut b=[0usize;18];
+    let mut dup=[0usize;4];
+    let mut p=[0usize;18];
+    base(&mut r,&mut b,0,1);
+    assert shared(&r,&b,&mut dup);
+    assert parts(&r,&dup,1,&mut p);
+    assert size(boundary(&r,p[0]))==4;
+    assert penalty(4128,1,true)==0 && penalty(4128,0,true)>0;
+    assert penalty(4128,1,false)>0 && penalty(4128,0,false)==0;
+    assert penalty(5,1,false)>0 && penalty(3,1,false)==0;
+    assert penalty(65,0,true)>0 && penalty(65,2,false)>0;
+    assert gap(7,8)==1 && gap(9,8)==1 && gap(8,8)==0;
+    r[0]=r[1];
+    assert !shared(&r,&b,&mut dup);
+}

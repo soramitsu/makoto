@@ -1,0 +1,66 @@
+use ml_error::Error;
+
+/// Symmetric tridiagonal matrices: the reduction to one, and its eigenvalues. `ml_eigen` is
+/// made of these functions.
+
+/// Reduce the symmetric matrix in the lower triangle of the `n` by `n` table `a` to
+/// `T = Q^T A Q` with the diagonal `d` and the elements `e` beside it, `n - 1` of them.
+///
+/// Step `j` reflects column `j` below the diagonal with `ml_reflect::reflection`, which gives
+/// `v` and `tau`, and then changes the rest of the lower triangle, `B`:
+///
+/// 1. `p = B v`. Row `i` adds `v[i] b[i][l]` to `p[l]` for every `l` before the diagonal, and
+///    sets `p[i]` to the sum of `b[i][l] v[l]` for these `l`, in the lanes of `ml_vector`, plus
+///    `b[i][i] v[i]`.
+/// 2. `w = tau p + h v` with `h = -tau (tau p . v) / 2`, a sum in lanes.
+/// 3. `b[i][l] = (b[i][l] - v[i] w[l]) - w[i] v[l]` on and below the diagonal.
+///
+/// The vectors are left below the diagonal of `a`: from row 1 on it is a table that
+/// `ml_reflect` understands, with the factors `taus`. Nothing above the diagonal is read or
+/// changed.
+pub fn reduce(a: &mut [f64], n: usize, d: &mut [f64], e: &mut [f64], taus: &mut [f64]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    requires a.len() == n * n && d.len() == n && e.len() + 1 == n && taus.len() + 1 == n
+    ensures a.len() == old(a).len()
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+    ensures taus.len() == old(taus).len();
+
+/// How an iteration went.
+#[derive(Copy)]
+pub struct Progress {
+    pub sweeps: usize,
+    pub converged: bool,
+    /// The norm of the elements that are left beside the diagonal, relative to that of the whole
+    /// matrix. See `share`.
+    pub off_diagonal: f64,
+}
+
+/// `beside / hypot(diagonal, beside)`, and 0 when `beside` is 0.
+pub fn share(diagonal: f64, beside: f64) -> f64;
+
+/// Turn the tridiagonal matrix with the diagonal `d` and the elements `e` beside it into a
+/// diagonal one, with implicit QL and QR sweeps. The eigenvalues are left in `d`, in no
+/// particular order.
+///
+/// An element `e[i]` counts as zero when `e[i]^2` is at most `2^-106 |d[i]| |d[i + 1]|` plus the
+/// least normal number, and is then set to zero. The first run of elements that do not count as
+/// zero gets a sweep with Wilkinson's shift, which is the eigenvalue of the 2 by 2 matrix at the
+/// end where it converges that is closer to the corner. That end is the one whose diagonal
+/// element is smaller in magnitude when the run begins, the first for equal ones, and it is
+/// chosen again when the run changes. The iteration stops after `30 n` sweeps.
+///
+/// The rotations are applied to the rows of the `n` by `cols` table `z`: with `Q^T` in it at the
+/// start, row `i` is the eigenvector for `d[i]` at the end. For the eigenvalues alone pass a
+/// table without columns. They are the same to the bit.
+pub fn diagonalize(d: &mut [f64], e: &mut [f64], z: &mut [f64], cols: usize) -> Result<
+    Progress,
+    Error,
+>
+    uses alloc
+    requires e.len() + 1 == d.len() && z.len() == d.len() * cols
+    ensures d.len() == old(d).len()
+    ensures z.len() == old(z).len();

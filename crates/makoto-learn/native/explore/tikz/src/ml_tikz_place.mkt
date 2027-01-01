@@ -1,0 +1,194 @@
+use ml_geometry::{apply, inverse, unmoved};
+use ml_paint::{Cap, Join};
+
+pub fn stretch(m: &Affine) -> Option<f64> {
+    let long = f64_abs(m.a) + f64_abs(m.b) + f64_abs(m.c) + f64_abs(m.d);
+    let least = 1e-9 * long;
+    let turned = f64_abs(m.a - m.d) + f64_abs(m.b + m.c);
+    let mirrored = f64_abs(m.a + m.d) + f64_abs(m.b - m.c);
+    if turned <= least || mirrored <= least {
+        return Some(f64_sqrt(m.a * m.a + m.b * m.b));
+    }
+    None
+}
+
+pub fn magnification(m: &Affine) -> f64 {
+    let x = f64_sqrt(m.a * m.a + m.b * m.b);
+    let y = f64_sqrt(m.c * m.c + m.d * m.d);
+    match stretch(&m) {
+        Some(s) => s,
+        None => x + y,
+    }
+}
+
+pub fn frame_of(map: &Affine, points: &[Point], line: f64) -> Frame {
+    let even = stretch(&map);
+    match even {
+        Some(s) => level_frame(&map, &points, line, s),
+        None => {
+            if line > 0.0 {
+                skew_frame(&map, &points, line)
+            } else {
+                level_frame(&map, &points, line, 1.0)
+            }
+        }
+    }
+}
+
+/// Coordinates of the page, or of a page that is a power of ten smaller.
+fn level_frame(map: &Affine, points: &[Point], line: f64, scale: f64) -> Frame {
+    let r = reach_of(&map, &points);
+    let far = farthest(&r, line * scale);
+    if far <= REACH {
+        return Frame { outer: unmoved(), inner: map, plain: true, scale: scale };
+    }
+    let k = power(far);
+    Frame { outer: enlarged(k), inner: shrunk(&map, k), plain: false, scale: scale / k }
+}
+
+/// The coordinates of the shape itself, measured from its first point so that they are small.
+fn skew_frame(map: &Affine, points: &[Point], line: f64) -> Frame {
+    let s = magnification(&map);
+    let first = if points.len() > 0 { points[0] } else { Point { x: 0.0, y: 0.0 } };
+    let origin = apply(map, first);
+    let near = Affine { a: s, b: 0.0, c: 0.0, d: s, e: -s * first.x, f: -s * first.y };
+    let r = reach_of(&near, &points);
+    let far = farthest(&r, line * s);
+    let k: f64 = if far <= REACH { 1.0 } else { power(far) };
+    let outer = Affine {
+        a: map.a / s * k,
+        b: map.b / s * k,
+        c: map.c / s * k,
+        d: map.d / s * k,
+        e: origin.x,
+        f: origin.y,
+    };
+    Frame { outer: outer, inner: shrunk(&near, k), plain: false, scale: s / k }
+}
+
+/// The largest of the coordinates and the width.
+fn farthest(r: &Rect, width: f64) -> f64 {
+    let mut most = width;
+    let sides = [r.left, r.bottom, r.right, r.top];
+    for i in 0..4usize {
+        if f64_abs(sides[i]) > most {
+            most = f64_abs(sides[i]);
+        }
+    }
+    most
+}
+
+/// The least power of ten that brings `far` to `REACH`.
+fn power(far: f64) -> f64 {
+    let mut k: f64 = 1.0;
+    for i in 0..300usize {
+        if far > REACH * k {
+            k = k * 10.0;
+        }
+    }
+    k
+}
+
+fn enlarged(k: f64) -> Affine {
+    Affine { a: k, b: 0.0, c: 0.0, d: k, e: 0.0, f: 0.0 }
+}
+
+fn shrunk(m: &Affine, k: f64) -> Affine {
+    Affine { a: m.a / k, b: m.b / k, c: m.c / k, d: m.d / k, e: m.e / k, f: m.f / k }
+}
+
+pub fn reach_of(map: &Affine, points: &[Point]) -> Rect {
+    if points.len() == 0 {
+        return Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+    }
+    let p = apply(map, points[0]);
+    let mut r = Rect { left: p.x, bottom: p.y, right: p.x, top: p.y };
+    for i in 0..points.len() {
+        let q = apply(map, points[i]);
+        if q.x < r.left {
+            r.left = q.x;
+        }
+        if q.x > r.right {
+            r.right = q.x;
+        }
+        if q.y < r.bottom {
+            r.bottom = q.y;
+        }
+        if q.y > r.top {
+            r.top = q.y;
+        }
+    }
+    r
+}
+
+pub fn margin_of(line: &Stroke, map: &Affine) -> f64 {
+    let mut tip: f64 = 1.0;
+    if line.cap == Cap::Square {
+        tip = 1.5;
+    }
+    if line.join == Join::Miter && line.miter > tip {
+        tip = line.miter;
+    }
+    0.5 * line.width * tip * magnification(&map)
+}
+
+pub fn has_area(points: &[Point]) -> bool {
+    if points.len() == 0 {
+        return false;
+    }
+    let first = points[0];
+    let mut far = first;
+    let mut most: f64 = 0.0;
+    for i in 0..points.len() {
+        let away = length_of(points[i], first);
+        if away > most {
+            most = away;
+            far = points[i];
+        }
+    }
+    let least = most * most * 1e-9;
+    for i in 0..points.len() {
+        let p = points[i];
+        let twice = (far.x - first.x) * (p.y - first.y) - (far.y - first.y) * (p.x - first.x);
+        if twice > least || -twice > least {
+            return true;
+        }
+    }
+    false
+}
+
+fn length_of(p: Point, q: Point) -> f64 {
+    let x = p.x - q.x;
+    let y = p.y - q.y;
+    f64_sqrt(x * x + y * y)
+}
+
+pub fn meets(a: &Rect, b: &Rect) -> bool {
+    a.left <= b.right && b.left <= a.right && a.bottom <= b.top && b.bottom <= a.top
+}
+
+pub fn within(a: &Rect, b: &Rect) -> bool {
+    a.left >= b.left - 1e-6
+        && a.right <= b.right + 1e-6
+        && a.bottom >= b.bottom - 1e-6
+        && a.top <= b.top + 1e-6
+}
+
+pub fn font_size(size: f64) -> f64 {
+    let made: [f64; 12] = [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.95, 12.0, 14.4, 17.28, 20.74, 24.88];
+    let mut best: f64 = 5.0;
+    let mut least = ratio(size, best);
+    for i in 0..12usize {
+        let r = ratio(size, made[i]);
+        if r < least {
+            least = r;
+            best = made[i];
+        }
+    }
+    best
+}
+
+/// The larger of two positive numbers over the smaller.
+fn ratio(x: f64, y: f64) -> f64 {
+    if x < y { y / x } else { x / y }
+}

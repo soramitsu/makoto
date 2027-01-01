@@ -1,0 +1,2274 @@
+use symbols::record_field;
+use symbols::record_name;
+use symbols::enum_code;
+use symbols::is_enum;
+use symbols::variant;
+use symbols::variant_type;
+use symbols::lookup;
+use symbols::same_module;
+use affine::sa_signed_input;
+use lex::end;
+use number::number_value;
+use number::number_type;
+use modules::spec_target;
+use affine::sa_input;
+use affine::sa_words;
+use affine::sa_word_change;
+use sequence::seq_update_lemma;
+use affine::sa_pair_input;
+use affine::sa_high;
+use symbols::param_type;
+use affine::sa_option;
+use formula::sa_arms;
+use formula::sa_post;
+use ordering::order_pre;
+use affine::sa_bit;
+use affine::sa_constant;
+use affine::sa_arbitrary_buffer;
+use affine::sa_write;
+use affine::sa_same_buffer;
+use formula::sa_vector;
+use formula::sa_property;
+use symbols::array_len;
+use affine::sa_kind;
+use affine::sa_truth;
+use affine::sa_assume;
+use affine::sa_claim;
+use affine::sa_eq;
+use affine::sa_ge;
+use affine::sa_gate;
+use affine::sa_unit;
+use affine::sa_checked;
+use formula::formula;
+use formula::sa_bind;
+use formula::sa_lookup;
+use formula::sa_as;
+use lex::at;
+use lex::ident;
+use lex::skip;
+use lex::next;
+use lex::same_token;
+use modules::visible;
+use modules::lemma_target;
+use affine::sa_literal;
+use affine::sa_sum;
+use modules::qualified;
+use scan::loans;
+use symbols::type_code;
+use symbols::after_type;
+use symbols::param_annotation;
+use symbols::result_type;
+use symbols::function_effects;
+use symbols::find_fn;
+use symbols::body_start;
+use symbols::clauses_start;
+use tokens::closing;
+use tokens::boundary;
+
+// Entry mode 0 checks the complete function over fresh arguments, 1 is
+// a call executed in a caller's frame and 2 is a companion example.
+// The profile covers finite, straight-line scalar code and early exits.
+// Any failed lookup, unsupported step or exhausted bound rejects the item.
+fn sa_contract(s: &[u8], name: usize, first: usize) -> usize {
+    if name >= first { return name; }
+    let mut p: usize = first;
+    let mut decl: usize = name;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q: usize = next(&s, p);
+        if q <= p { return 0; }
+        if at(&s, p, b"fn") && same_token(&s, name, q) {
+            if decl != name { return 0; }
+            decl = q;
+        }
+        p = q;
+    }
+    return decl;
+}
+
+fn sa_clause_end(s: &[u8], p: usize) -> usize {
+    let mut q: usize = next(&s, p);
+    while q < s.len()
+        decreases s.len() - q
+    {
+        if at(&s, q, b"requires") || at(&s, q, b"ensures") || at(&s, q, b"{") || at(&s, q, b";") { return q; }
+        if at(&s, q, b"match") { q = closing(&s, next(&s, next(&s, q))); }
+        let step: usize = next(&s, q);
+        if step <= q { return s.len(); }
+        q = step;
+    }
+    return s.len();
+}
+
+// Bind only the explicit assumptions of a universally checked function.
+// Every invocation must discharge the very same precondition, including
+// concrete examples. Validate arithmetic in executable contracts too.
+fn sa_entry(s: &[u8], w: &mut [u64; 65535], name: usize, mode: usize, test: bool) -> usize {
+    if param_type(&s, name, 0) == 29 { return sa_integer_entry(&s, &mut w, name, mode); }
+    let decl: usize = sa_contract(&s, name, w[7] as usize);
+    if decl == 0 { return 0; }
+    w[13] = decl as u64;
+    let mut q: usize = clauses_start(&s, decl);
+    while q < s.len() && at(&s, q, b"requires")
+        decreases s.len() - q
+    {
+        if test || at(&s, name, b"main") { return 0; }
+        let end: usize = sa_clause_end(&s, q);
+        if end <= q || end >= s.len() { return 0; }
+        let first: usize = next(&s, q);
+        let mut pred: usize = 0;
+        if at(&s, next(&s, first), b"(") && ident(&s, first) {
+            pred = order_pre(&s, &mut w, decl, first, end, mode);
+        } else {
+            pred = formula(&s, &mut w, first, end, 2, 1, 64);
+            let runtime: usize = formula(&s, &mut w, first, end, 2, 0, 64);
+            if runtime == 0 { return 0; }
+        }
+        if pred == 0 { return 0; }
+        let mut ok: bool = false;
+        if mode == 0 { ok = sa_assume(&mut w, pred); }
+        else { ok = sa_claim(&mut w, q, 1, pred); }
+        if !ok { return 0; }
+        q = end;
+    }
+    w[13] = name as u64;
+    return q;
+}
+
+// Called at each reachable return, with that path's final bindings.
+fn sa_exit(s: &[u8], w: &mut [u64; 65535], name: usize, post: usize, x: usize) -> usize {
+    if x == 0 || sa_kind(&w, x) != result_type(&s, name) { return 0; }
+    w[6] = x as u64;
+    if post >= w[7] as usize && at(&s, post, b"ensures") {
+        let contract: usize = sa_contract(&s, name, w[7] as usize);
+        if contract == 0 { return 0; }
+        w[13] = contract as u64;
+    }
+    let mut p: usize = post;
+    while p < s.len() && at(&s, p, b"ensures")
+        decreases s.len() - p
+    {
+        let end: usize = sa_clause_end(&s, p);
+        if end <= p || end >= s.len() { return 0; }
+        // An inlined array call executes on exact values. Its pointwise
+        // guarantees are checked once over the universal declaration.
+        if w[10] == 0 || (!at(&s, next(&s, p), b"forall") && !at(&s, next(&s, p), b"match")) {
+            let pred: usize = sa_post(&s, &mut w, next(&s, p), end);
+            let ok: bool = sa_claim(&mut w, p, 2, pred);
+            if !ok { return 0; }
+        }
+        if p < w[7] as usize {
+            // Inline conditions are emitted at runtime by the compiler.
+            // Mode 3 permits result and checks machine arithmetic.
+            let executable: usize = formula(&s, &mut w, next(&s, p), end, 2, 3, 64);
+            if executable == 0 { return 0; }
+        }
+        p = end;
+    }
+    if p < w[7] as usize {
+        if p != body_start(&s, name) { return 0; }
+    } else if name >= w[7] as usize {
+        if p != body_start(&s, name) { return 0; }
+    } else if !at(&s, p, b";") { return 0; }
+    w[13] = name as u64;
+    return x;
+}
+
+// Arguments are evaluated before entering the callee scope. Four words
+// per parameter hold its name, entry value, reborrow target and expected
+// final value (only for the mutable arguments of an example). This binds
+// parameter n and returns false if it is refused. The end of its argument
+// goes to next_actual[0]. A type in next_actual[1] asks the caller for the
+// value of a scalar argument.
+fn sa_param(s: &[u8], w: &mut [u64; 65535], name: usize, param: usize, actual: usize, end: usize, mode: usize,
+    n: usize, args: &mut [u64; 64], next_actual: &mut [u64; 2]) -> bool
+{
+    next_actual[0] = end as u64;
+    next_actual[1] = 0;
+    if n >= 16 || !at(&s, next(&s, param), b":") { return false; }
+    let ann: usize = param_annotation(&s, param);
+    let mut ty: usize = type_code(&s, ann);
+    let array: bool = ty == 20 || ty == 21 || ty == 33;
+    let loan: bool = ty == 33 || ty == 21 || (ty >= 22 && ty <= 26);
+    if ty == 33 { ty = 12; }
+    else if array { ty = 19; }
+    else if loan { ty -= 20; }
+    if ty == 8 && array_len(&s, ann) != 2 { return false; }
+    if ty == 29 && (name < w[7] as usize || param_type(&s, name, 0) != 29) { return false; }
+    if !array && ty != 46 && ty != 68 && ty != 28 && ty != 27 && ty != 8 && ty != 29 && (ty < 2 || ty > 6) { return false; }
+    let slot: usize = 4 * n;
+    args[slot] = param as u64;
+    let mut x: usize = 0;
+    if mode == 0 {
+        if ty == 8 || ty == 27 || ty == 29 {
+            let mut narrow: bool = false;
+            if ty == 29 {
+                let bound: usize = sa_integer_limit(&s, name, param);
+                if bound == 0 { return false; }
+                narrow = bound == 256;
+            }
+            x = sa_pair_input(&mut w, ty, narrow);
+        } else if ty == 46 || ty == 68 {
+            let mut value: usize = 0;
+            if w[12] == 1 {
+                value = sa_input(&mut w, ty - 40);
+                if value == 0 { return false; }
+            }
+            x = sa_option(&mut w, ty, value);
+        } else if ty == 12 {
+            let length: usize = sa_input(&mut w, 6);
+            x = sa_words(&mut w, length, true);
+        } else if array { x = sa_arbitrary_buffer(&mut w, 0); }
+        else { x = sa_input(&mut w, ty); }
+    } else {
+        let stop: usize = boundary(&s, actual, end);
+        if stop <= actual || stop > end || (stop < end && !at(&s, stop, b",")) { return false; }
+        if (loan || array) && mode == 1 {
+            let prefix: usize = next(&s, actual);
+            let mut var: usize = prefix;
+            if loan {
+                if !at(&s, prefix, b"mut") { return false; }
+                var = next(&s, prefix);
+            }
+            if !at(&s, actual, b"&") || next(&s, var) != stop { return false; }
+            let dest: usize = sa_lookup(&s, &w, var);
+            if dest == 0 || (loan && w[dest + 3] != 1) || w[dest + 5] != ty as u64 { return false; }
+            if loan { args[slot + 2] = dest as u64; }
+            x = w[dest + 1] as usize;
+            if array && w[4096 + 64 * x + 3] != 0 { return false; }
+        } else if loan {
+            let mut arrow: usize = actual;
+            while arrow < stop && !at(&s, arrow, b"=>")
+                decreases stop - arrow
+            {
+                let step: usize = next(&s, arrow);
+                if step <= arrow { return false; }
+                arrow = step;
+            }
+            if arrow >= stop { return false; }
+            let mut expected: usize = 0;
+            if array {
+                x = sa_vector(&s, &mut w, actual, arrow, ty);
+                expected = sa_vector(&s, &mut w, next(&s, arrow), stop, ty);
+            } else {
+                x = formula(&s, &mut w, actual, arrow, ty, 0, 64);
+                expected = formula(&s, &mut w, next(&s, arrow), stop, ty, 0, 64);
+            }
+            if expected == 0 { return false; }
+            args[slot + 3] = expected as u64;
+        } else if !array && mode == 1 {
+            // The caller evaluates an ordinary scalar argument.
+            next_actual[1] = ty as u64;
+        } else if array {
+            x = sa_vector(&s, &mut w, actual, stop, ty);
+        } else {
+            x = formula(&s, &mut w, actual, stop, ty, 0, 64);
+        }
+        next_actual[0] = stop as u64;
+    }
+    args[slot + 1] = x as u64;
+    return x != 0 || next_actual[1] != 0;
+}
+
+// The parameter after this one, or its closing parenthesis.
+fn sa_param_after(s: &[u8], param: usize) -> usize {
+    let step: usize = after_type(&s, param_annotation(&s, param));
+    if at(&s, step, b",") { return next(&s, step); }
+    if at(&s, step, b")") { return step; }
+    return 0;
+}
+
+// Check a printing call except for its scalar argument. The result is 0 for
+// a refusal, 1 if nothing is left and otherwise the type of the argument.
+fn sa_builtin(s: &[u8], w: &mut [u64; 65535], owner: usize, name: usize, close: usize) -> usize {
+    let empty: [u64; 1] = [0; 1];
+    if (function_effects(&empty[0..0], &s, owner) & 1) == 0 { return 0; }
+    let first: usize = next(&s, next(&s, name));
+    if at(&s, name, b"println") {
+        if first != close { return 0; }
+    } else if at(&s, name, b"print_int") {
+        let cast: usize = next(&s, first);
+        let ty: usize = next(&s, cast);
+        if !at(&s, cast, b"as") || !at(&s, ty, b"i64") || next(&s, ty) != close { return 0; }
+        let x: usize = formula(&s, &mut w, first, cast, 28, 0, 64);
+        if x == 0 { return 0; }
+    } else if at(&s, name, b"print_str") {
+        if first >= close || s[first] != 34 || next(&s, first) != close { return 0; }
+    } else {
+        let mut ty: usize = 5;
+        if at(&s, name, b"print_bool") { ty = 2; }
+        else if !at(&s, name, b"print_uint") { return 0; }
+        return ty;
+    }
+    return 1;
+}
+
+// Execute a statement up to the value it needs. The result is 0 for a
+// refusal and 1 for a finished statement. Otherwise the caller evaluates the
+// expression at need[0] with type need[1] and passes it to sa_store with the
+// result: 2 binds the name need[2], writable if need[3] is set, 3 assigns
+// to the binding need[2] and 4 is a call.
+fn sa_statement(s: &[u8], w: &mut [u64; 65535], owner: usize, p: usize, end: usize, need: &mut [u64; 4]) -> usize {
+    let q: usize = next(&s, p);
+    if at(&s, p, b"assert") {
+        let mut stop: usize = end;
+        if owner >= w[7] as usize {
+            let mut pos: usize = q;
+            while pos < end
+                decreases end - pos
+            {
+                if at(&s, pos, b"by") {
+                    let rule: usize = next(&s, pos);
+                    let arithmetic: bool = (param_type(&s, owner, 0) == 29 || param_type(&s, owner, 0) == 28);
+                    if (arithmetic && !at(&s, rule, b"arith")) || (!arithmetic && !at(&s, rule, b"bits"))
+                        || next(&s, rule) != end { return 0; }
+                    stop = pos;
+                }
+                let after: usize = next(&s, pos);
+                if after <= pos { return 0; }
+                pos = after;
+            }
+        }
+        let mut eval_mode: usize = 0;
+        if owner >= w[7] as usize && (param_type(&s, owner, 0) == 29 || param_type(&s, owner, 0) == 28) { eval_mode = 1; }
+        let goal: usize = formula(&s, &mut w, q, stop, 2, eval_mode, 64);
+        if !sa_claim(&mut w, p, 0, goal) { return 0; }
+        return 1;
+    }
+    if at(&s, p, b"ghost") {
+        let name: usize = next(&s, q);
+        let eq: usize = next(&s, name);
+        let array: usize = next(&s, eq);
+        if !at(&s, q, b"let") || !at(&s, eq, b"=") || next(&s, array) != end { return 0; }
+        let slot: usize = sa_lookup(&s, &w, array);
+        if slot == 0 || w[slot + 5] != 12 { return 0; }
+        let id: usize = w[slot + 1] as usize;
+        let ok: bool = sa_bind(&s, &mut w, name, id, false, false, 0);
+        if !ok { return 0; }
+        // Snapshot names are inaccessible to ordinary executable terms.
+        w[32 + 6 * (w[4] as usize - 1) + 5] = 34;
+        return 1;
+    }
+    if at(&s, p, b"let") {
+        let change: bool = at(&s, q, b"mut");
+        let mut name: usize = q;
+        if change { name = next(&s, q); }
+        let mut eq: usize = next(&s, name);
+        let mut ty: usize = 0;
+        if at(&s, eq, b":") {
+            let ann: usize = next(&s, eq);
+            ty = type_code(&s, ann);
+            eq = after_type(&s, ann);
+            if ty == 19 || ty == 12 {
+                if !at(&s, eq, b"=") { return 0; }
+                let vector: usize = sa_vector(&s, &mut w, next(&s, eq), end, ty);
+                if vector == 0 { return 0; }
+                let length: usize = w[4096 + vector * 64 + 2] as usize;
+                if sa_constant(&w, length) as u64 != array_len(&s, ann) { return 0; }
+                if !sa_bind(&s, &mut w, name, vector, false, change, 0) { return 0; }
+                return 1;
+            }
+            if ty != 46 && ty != 68 && ty != 28 && ty != 27 && (ty < 2 || ty > 6) { return 0; }
+        }
+        if !at(&s, eq, b"=") { return 0; }
+        need[0] = next(&s, eq) as u64;
+        need[1] = ty as u64;
+        need[2] = name as u64;
+        need[3] = 0;
+        if change { need[3] = 1; }
+        return 2;
+    }
+    if at(&s, q, b"[") {
+        let dest: usize = sa_lookup(&s, &w, p);
+        if dest == 0 || w[dest + 3] == 0 || (w[dest + 5] != 19 && w[dest + 5] != 12) { return 0; }
+        let close: usize = closing(&s, q);
+        let eq: usize = next(&s, close);
+        if w[dest + 5] == 12 {
+            if close >= end || (!at(&s, eq, b"+=") && !at(&s, eq, b"-=")) { return 0; }
+            let index: usize = formula(&s, &mut w, next(&s, q), close, 6, 0, 64);
+            let change: usize = formula(&s, &mut w, next(&s, eq), end, 5, 0, 64);
+            let array: usize = w[dest + 1] as usize;
+            let result_id: usize = sa_word_change(&mut w, array, index, change, at(&s, eq, b"-="), q);
+            if result_id == 0 { return 0; }
+            w[dest + 1] = result_id as u64;
+            return 1;
+        }
+        if close >= end || !at(&s, eq, b"=") { return 0; }
+        let pos: usize = formula(&s, &mut w, next(&s, q), close, 6, 0, 64);
+        let value: usize = formula(&s, &mut w, next(&s, eq), end, 4, 0, 64);
+        let prior: usize = w[dest + 1] as usize;
+        let updated: usize = sa_write(&mut w, prior, pos, value, q);
+        if updated == 0 { return 0; }
+        w[dest + 1] = updated as u64;
+        return 1;
+    }
+    if at(&s, q, b"=") || at(&s, q, b"+=") || at(&s, q, b"-=") {
+        let dest: usize = sa_lookup(&s, &w, p);
+        if dest == 0 || w[dest + 3] == 0 || w[dest + 5] == 19 || w[dest + 5] == 12 { return 0; }
+        let ty: usize = w[dest + 5] as usize;
+        if at(&s, q, b"=") {
+            need[0] = next(&s, q) as u64;
+            need[1] = ty as u64;
+            need[2] = dest as u64;
+            return 3;
+        }
+        if ty < 3 { return 0; }
+        let a: usize = w[dest + 1] as usize;
+        let b: usize = formula(&s, &mut w, next(&s, q), end, ty, 0, 64);
+        let x: usize = sa_checked(&mut w, a, b, at(&s, q, b"-="), ty, q);
+        if x == 0 { return 0; }
+        w[dest + 1] = x as u64;
+        return 1;
+    }
+    need[0] = p as u64;
+    need[1] = 1;
+    return 4;
+}
+
+fn sa_store(s: &[u8], w: &mut [u64; 65535], kind: usize, need: &[u64], x: usize) -> bool {
+    if kind == 2 { return sa_bind(&s, &mut w, need[2] as usize, x, false, need[3] != 0, 0); }
+    if x == 0 { return false; }
+    if kind == 3 { w[need[2] as usize + 1] = x as u64; }
+    return true;
+}
+
+// A preservation check can reuse loop-local slots for quantifier
+// binders. Restore entire records, including names and loan targets,
+// before exploring a sibling path. Keep every allocated goal and node.
+fn sa_save(w: &[u64], snapshot: &mut [u64; 960]) {
+    let mut i: usize = 6 * w[5] as usize;
+    let end: usize = 6 * w[4] as usize;
+    while i < end
+        decreases end - i
+    {
+        snapshot[i] = w[32 + i];
+        i += 1;
+    }
+}
+
+fn sa_restore(w: &mut [u64; 65535], snapshot: &[u64], path: u64, count: usize) {
+    w[2] = path;
+    w[4] = count as u64;
+    w[6] = 0;
+    let mut i: usize = 6 * w[5] as usize;
+    let end: usize = 6 * count;
+    while i < end
+        decreases end - i
+    {
+        w[32 + i] = snapshot[i];
+        i += 1;
+    }
+}
+
+// Bind the arguments in the new scope and check the preconditions. The
+// result is the start of the postconditions, or 0 for a refusal.
+fn sa_enter(s: &[u8], w: &mut [u64; 65535], name: usize, mode: usize, test: bool, n: usize, args: &[u64]) -> usize {
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let param: usize = args[4 * i] as usize;
+        let param_ty: usize = type_code(&s, param_annotation(&s, param));
+        let change: bool = (param_ty >= 21 && param_ty <= 26) || param_ty == 33;
+        let bound: bool = sa_bind(&s, &mut w, param, args[4 * i + 1] as usize, true, change, args[4 * i + 2] as usize);
+        if !bound { return 0; }
+        i += 1;
+    }
+    return sa_entry(&s, &mut w, name, mode, test);
+}
+
+// Write the final values of a call back to the caller. Example mode also
+// claims its expected result and final values.
+fn sa_leave(s: &[u8], w: &mut [u64; 65535], name: usize, open: usize, mode: usize, start: usize, n: usize,
+    args: &[u64], x: usize) -> bool
+{
+    let mut matched: usize = 0;
+    if mode == 2 {
+        let op: usize = next(&s, closing(&s, open));
+        let end: usize = boundary(&s, op, s.len());
+        if !at(&s, end, b";") { return false; }
+        let ty: usize = result_type(&s, name);
+        if op != end && !at(&s, op, b"==") && !at(&s, op, b"!=") { return false; }
+        if ty == 1 {
+            let unit: usize = next(&s, op);
+            if op != end && (!at(&s, unit, b"(") || !at(&s, next(&s, unit), b")")
+                || next(&s, next(&s, unit)) != end) { return false; }
+            matched = sa_bit(&mut w, true);
+        } else {
+            if op == end { return false; }
+            let expected: usize = formula(&s, &mut w, next(&s, op), end, ty, 0, 64);
+            if expected == 0 { return false; }
+            matched = sa_eq(&mut w, x, expected);
+        }
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let slot: usize = 32 + 6 * (start + i);
+        let dest: usize = w[slot + 4] as usize;
+        let last: usize = w[slot + 1] as usize;
+        if dest != 0 { w[dest + 1] = last as u64; }
+        let expected: usize = args[4 * i + 3] as usize;
+        if expected != 0 {
+            let mut equal: usize = 0;
+            if sa_kind(&w, last) == 19 || sa_kind(&w, last) == 12 { equal = sa_same_buffer(&mut w, last, expected); }
+            else { equal = sa_eq(&mut w, last, expected); }
+            matched = sa_gate(&mut w, 3, matched, equal);
+        }
+        i += 1;
+    }
+    if mode == 2 {
+        let op: usize = next(&s, closing(&s, open));
+        if at(&s, op, b"!=") { matched = sa_gate(&mut w, 2, matched, 0); }
+        let ok: bool = sa_claim(&mut w, op, 5, matched);
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// The symbolic loop rule generalizes every writable binding. This is
+// conservative for unchanged variables, and avoids relying on an incomplete
+// write-set analysis. The entry obligations use the original state. The
+// preservation and exit checks see only the invariant at the arbitrary
+// head, with the guard's appropriate polarity.
+fn sa_invariants(s: &[u8], w: &mut [u64; 65535], first: usize, measure: usize, class: u64) -> bool {
+    let mut p: usize = first;
+    while p < measure
+        decreases measure - p
+    {
+        if !at(&s, p, b"invariant") { return false; }
+        let start: usize = next(&s, p);
+        let stop: usize = boundary(&s, start, measure);
+        if stop <= start || stop > measure { return false; }
+        let pred: usize = sa_property(&s, &mut w, start, stop, 4);
+        let mut ok: bool = false;
+        if class == 0 { ok = sa_assume(&mut w, pred); }
+        else { ok = sa_claim(&mut w, p, class, pred); }
+        if !ok { return false; }
+        p = stop;
+    }
+    return p == measure;
+}
+
+// Read the clauses of a loop. The result is the end of its body, or 0. The
+// measure goes to info[4] and the start of the body to info[6].
+fn sa_loop_head(s: &[u8], first: usize, limit: usize, info: &mut [u64; 7]) -> usize {
+    if !at(&s, first, b"invariant") { return 0; }
+    let mut measure: usize = first;
+    while measure < limit && at(&s, measure, b"invariant")
+        decreases limit - measure
+    {
+        let step: usize = boundary(&s, next(&s, measure), limit);
+        if step <= measure || step >= limit { return 0; }
+        measure = step;
+    }
+    if !at(&s, measure, b"decreases") { return 0; }
+    let weight: usize = next(&s, measure);
+    let open: usize = boundary(&s, weight, limit);
+    let close: usize = closing(&s, open);
+    if !at(&s, open, b"{") || close >= limit { return 0; }
+    info[4] = measure as u64;
+    info[6] = open as u64;
+    return close;
+}
+
+// Replace every writable binding by an arbitrary value of its type.
+fn sa_generalize(w: &mut [u64; 65535]) -> bool {
+    let start: usize = w[5] as usize;
+    let count: usize = w[4] as usize;
+    let mut i: usize = start;
+    while i < count
+        decreases count - i
+    {
+        let slot: usize = 32 + 6 * i;
+        if w[slot + 3] != 0 {
+            let ty: usize = w[slot + 5] as usize;
+            let mut fresh: usize = 0;
+            if ty == 19 {
+                let prior: usize = w[slot + 1] as usize;
+                fresh = sa_arbitrary_buffer(&mut w, prior);
+            } else { fresh = sa_input(&mut w, ty); }
+            if fresh == 0 { return false; }
+            w[slot + 1] = fresh as u64;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// A finished iteration drops its own bindings. The inductive check then
+// proves the invariants again and a strict decrease of the measure.
+fn sa_iterated(s: &[u8], w: &mut [u64; 65535], info: &[u64]) -> bool {
+    w[4] = info[2];
+    if info[0] == 0 { return true; }
+    let measure: usize = info[4] as usize;
+    let before: usize = info[5] as usize;
+    let preserved: bool = sa_invariants(&s, &mut w, info[3] as usize, measure, 7);
+    if !preserved { return false; }
+    let measure_ty: usize = sa_kind(&w, before);
+    let after: usize = formula(&s, &mut w, next(&s, measure), info[6] as usize, measure_ty, 0, 64);
+    let ge: usize = sa_ge(&mut w, after, before);
+    let less: usize = sa_gate(&mut w, 2, ge, 0);
+    return sa_claim(&mut w, measure, 8, less);
+}
+
+// One recursive function executes values, calls, blocks, loops and proof
+// blocks. op selects the construct and gives the arguments their meaning:
+//
+//   op             owner     first    end    x     y       flag
+//   1 value        caller    start    stop   type
+//   2 call         callee    open            mode  caller  test
+//   3 block        function  open            post  nested  universal
+//   4 loop         function  clauses  limit  post  site    universal
+//   5 iteration    function  start    stop
+//   6 proof block  function  open     end
+//
+// An iteration reads the description of its loop from info. The result is a
+// node for 1 to 3, the end of the body for 4, 1 for 5 and 6, and 0 for any
+// refusal. A block of an inlined call returns early through w[6].
+//
+// fuel bounds the nesting of source constructs. A returned value and the
+// value of a statement spend none, so fuel is no measure of the recursion.
+// depth is, and sa_invoke starts it high enough that fuel runs out first.
+fn sa_run(s: &[u8], w: &mut [u64; 65535], op: usize, owner: usize, first: usize, end: usize,
+    x: usize, y: usize, flag: bool, info: &[u64], fuel: usize, depth: usize) -> usize
+{
+    let empty: [u64; 1] = [0; 1];
+    if depth == 0 { return 0; }
+    if op == 1 {
+        if fuel == 0 || first >= end { return 0; }
+        if at(&s, first, b"Some") { return formula(&s, &mut w, first, end, x, 0, 64); }
+        let mut name: usize = first;
+        let sep: usize = next(&s, first);
+        if at(&s, sep, b"::") { name = next(&s, sep); }
+        let open: usize = next(&s, name);
+        if !ident(&s, name) || !at(&s, open, b"(") { return formula(&s, &mut w, first, end, x, 0, 64); }
+        let close: usize = closing(&s, open);
+        let cast: usize = next(&s, close);
+        if cast < end && at(&s, cast, b"as") && at(&s, next(&s, cast), b"u64")
+            && next(&s, next(&s, cast)) == end && x == 5 {
+            let term: usize = sa_run(&s, &mut w, 1, owner, first, cast, 4, 0, false, &empty, fuel - 1, depth - 1);
+            let zero: usize = sa_literal(&mut w, 0, 5);
+            return sa_sum(&mut w, term, zero, false, 5);
+        }
+        if close >= end || cast != end { return 0; }
+        let decl: usize = find_fn(&empty[0..0], &s, name);
+        if decl >= s.len() {
+            if first != name || x != 1 { return 0; }
+            let ty: usize = sa_builtin(&s, &mut w, owner, name, close);
+            if ty == 0 { return 0; }
+            if ty != 1 {
+                let printed: usize = sa_run(&s, &mut w, 1, owner, next(&s, open), close, ty, 0, false, &empty, fuel - 1, depth - 1);
+                if printed == 0 { return 0; }
+            }
+            return sa_unit(&mut w);
+        }
+        if name == first {
+            if !visible(&empty[0..0], &s, owner, decl) { return 0; }
+        } else if !qualified(&empty[0..0], &s, owner, first, decl) { return 0; }
+        let effects: usize = function_effects(&empty[0..0], &s, decl);
+        if (function_effects(&empty[0..0], &s, owner) & effects) != effects { return 0; }
+        let called: usize = sa_run(&s, &mut w, 2, decl, open, 0, 1, owner, false, &empty, fuel - 1, depth - 1);
+        return sa_as(&mut w, called, x);
+    }
+    if op == 2 {
+        if fuel == 0 || owner >= s.len() || function_effects(&empty[0..0], &s, owner) > 1 { return 0; }
+        let mut args: [u64; 64] = [0; 64];
+        let mut after: [u64; 2] = [0; 2];
+        let mut param: usize = next(&s, next(&s, owner));
+        let mut actual: usize = next(&s, first);
+        let close: usize = closing(&s, first);
+        if x != 0 && (close >= s.len() || !loans(&s, actual, close)) { return 0; }
+        let mut n: usize = 0;
+        while param < s.len() && !at(&s, param, b")")
+            decreases s.len() - param
+        {
+            let accepted: bool = sa_param(&s, &mut w, owner, param, actual, close, x, n, &mut args, &mut after);
+            if !accepted || n >= 16 { return 0; }
+            if after[1] != 0 {
+                let stop: usize = after[0] as usize;
+                let ty: usize = after[1] as usize;
+                let value: usize = sa_run(&s, &mut w, 1, y, actual, stop, ty, 0, false, &empty, fuel - 1, depth - 1);
+                if value == 0 { return 0; }
+                args[4 * n + 1] = value as u64;
+            }
+            actual = after[0] as usize;
+            if actual < close { actual = next(&s, actual); }
+            n += 1;
+            let step: usize = sa_param_after(&s, param);
+            if step <= param { return 0; }
+            param = step;
+        }
+        if param >= s.len() || (x != 0 && actual != close) { return 0; }
+        let start: usize = w[4] as usize;
+        let parent: u64 = w[5];
+        let returned: u64 = w[6];
+        // Lookup follows the declaring function even inside a nested call.
+        // The token naming a model is not its enclosing declaration.
+        let previous_owner: u64 = w[13];
+        w[13] = owner as u64;
+        let outer_mode: u64 = w[10];
+        w[10] = x as u64;
+        w[5] = start as u64;
+        w[6] = 0;
+        let post: usize = sa_enter(&s, &mut w, owner, x, flag, n, &args);
+        if post == 0 { return 0; }
+        let body: usize = body_start(&s, owner);
+        let answer: usize = sa_run(&s, &mut w, 3, owner, body, 0, post, 0, x == 0, &empty, fuel - 1, depth - 1);
+        if answer == 0 { return 0; }
+        w[4] = start as u64;
+        w[5] = parent;
+        w[6] = returned;
+        w[13] = previous_owner;
+        w[10] = outer_mode;
+        if !sa_leave(&s, &mut w, owner, first, x, start, n, &args, answer) { return 0; }
+        return answer;
+    }
+    if op == 3 {
+        // Split a universal path at a guarded early return. The taken branch
+        // must terminate inside its block. Restore just the live locals for
+        // the continuation, retaining all nodes and obligations from the
+        // first path. An inlined call must have a determinate return and
+        // final reborrows.
+        if fuel == 0 || !at(&s, first, b"{") { return 0; }
+        let nested: bool = y != 0;
+        let close: usize = closing(&s, first);
+        if close >= s.len() { return 0; }
+        let ty: usize = result_type(&s, owner);
+        let mut p: usize = next(&s, first);
+        while p < close
+            decreases close - p
+        {
+            let before: usize = p;
+            let stop: usize = boundary(&s, p, close);
+            if stop <= p || stop > close { return 0; }
+            if at(&s, p, b"proof") {
+                let finish: usize = closing(&s, stop);
+                if !at(&s, stop, b"{") || finish >= close || owner >= w[7] as usize { return 0; }
+                let valid: usize = sa_run(&s, &mut w, 6, owner, stop, finish, 0, 0, false, &empty, fuel - 1, depth - 1);
+                if valid == 0 { return 0; }
+                p = next(&s, finish);
+            } else if at(&s, p, b"while") {
+                let loop_end: usize = sa_run(&s, &mut w, 4, owner, stop, close, x, p, flag, &empty, fuel - 1, depth - 1);
+                if loop_end == 0 { return 0; }
+                if !flag && w[6] != 0 { return w[6] as usize; }
+                p = next(&s, loop_end);
+            } else if at(&s, p, b"match") {
+                let finish: usize = closing(&s, stop);
+                if finish >= close { return 0; }
+                let value: usize = sa_run(&s, &mut w, 1, owner, next(&s, p), stop, 0, 0, false, &empty, fuel - 1, depth - 1);
+                if sa_kind(&w, value) != 46 && sa_kind(&w, value) != 68 { return 0; }
+                let mut arms: [u64; 5] = [0; 5];
+                let ok: bool = sa_arms(&s, stop, &mut arms);
+                if !ok { return 0; }
+                let payload: usize = w[4096 + 64 * value + 2] as usize;
+                let saved: u64 = w[4];
+                let mut arm: usize = 0;
+                if payload != 0 {
+                    arm = 2;
+                    let bound: bool = sa_bind(&s, &mut w, arms[4] as usize, payload, false, false, 0);
+                    if !bound { return 0; }
+                }
+                let from: usize = arms[arm] as usize;
+                let last: usize = arms[arm + 1] as usize;
+                let tail: bool = next(&s, finish) == close && ty != 1 && !nested;
+                if at(&s, from, b"{") {
+                    if !tail { return 0; }
+                    return sa_run(&s, &mut w, 3, owner, from, 0, x, 0, flag, &empty, fuel - 1, depth - 1);
+                }
+                let mut want: usize = 1;
+                if tail { want = ty; }
+                let result_value: usize = sa_run(&s, &mut w, 1, owner, from, last, want, 0, false, &empty, fuel - 1, depth - 1);
+                if result_value == 0 { return 0; }
+                w[4] = saved;
+                if tail { return sa_exit(&s, &mut w, owner, x, result_value); }
+                p = next(&s, finish);
+            } else if at(&s, p, b"if") {
+                let brace: usize = closing(&s, stop);
+                if !at(&s, stop, b"{") || brace >= close { return 0; }
+                let guard: usize = formula(&s, &mut w, next(&s, p), stop, 2, 0, 64);
+                if guard == 0 { return 0; }
+                let otherwise: usize = next(&s, brace);
+                if at(&s, otherwise, b"else") {
+                    let alt: usize = next(&s, otherwise);
+                    let finish: usize = closing(&s, alt);
+                    if nested || !at(&s, alt, b"{") || finish >= close || next(&s, finish) != close { return 0; }
+                    if !flag {
+                        let known: usize = sa_truth(&w, guard);
+                        if known == 0 { return 0; }
+                        let mut chosen: usize = stop;
+                        if known == 1 { chosen = alt; }
+                        return sa_run(&s, &mut w, 3, owner, chosen, 0, x, 0, false, &empty, fuel - 1, depth - 1);
+                    }
+                    let parent: u64 = w[2];
+                    let scope: usize = w[4] as usize;
+                    let mut saved_state: [u64; 960] = [0; 960];
+                    sa_save(&w, &mut saved_state);
+                    let then_ok: bool = sa_assume(&mut w, guard);
+                    if !then_ok { return 0; }
+                    let first_value: usize = sa_run(&s, &mut w, 3, owner, stop, 0, x, 0, true, &empty, fuel - 1, depth - 1);
+                    if first_value == 0 { return 0; }
+                    sa_restore(&mut w, &saved_state, parent, scope);
+                    let negated: usize = sa_gate(&mut w, 2, guard, 0);
+                    let else_ok: bool = sa_assume(&mut w, negated);
+                    if !else_ok { return 0; }
+                    return sa_run(&s, &mut w, 3, owner, alt, 0, x, 0, true, &empty, fuel - 1, depth - 1);
+                }
+                if flag {
+                    let path: u64 = w[2];
+                    let count: usize = w[4] as usize;
+                    let mut snapshot: [u64; 960] = [0; 960];
+                    sa_save(&w, &mut snapshot);
+                    let taken: bool = sa_assume(&mut w, guard);
+                    if !taken { return 0; }
+                    let early: usize = sa_run(&s, &mut w, 3, owner, stop, 0, x, 1, true, &empty, fuel - 1, depth - 1);
+                    if early == 0 { return 0; }
+                    sa_restore(&mut w, &snapshot, path, count);
+                    let neg: usize = sa_gate(&mut w, 2, guard, 0);
+                    let continued: bool = sa_assume(&mut w, neg);
+                    if !continued { return 0; }
+                } else {
+                    let truth: usize = sa_truth(&w, guard);
+                    if truth == 0 { return 0; }
+                    if truth == 2 { return sa_run(&s, &mut w, 3, owner, stop, 0, x, 1, false, &empty, fuel - 1, depth - 1); }
+                }
+                p = next(&s, brace);
+            } else if at(&s, p, b"return") || stop == close {
+                let mut from: usize = p;
+                if at(&s, p, b"return") {
+                    if !at(&s, stop, b";") || next(&s, stop) != close { return 0; }
+                    from = next(&s, p);
+                } else if nested { return 0; }
+                let mut value: usize = 0;
+                if from == stop { value = sa_unit(&mut w); }
+                else { value = sa_run(&s, &mut w, 1, owner, from, stop, ty, 0, false, &empty, fuel, depth - 1); }
+                return sa_exit(&s, &mut w, owner, x, value);
+            } else {
+                if !at(&s, stop, b";") { return 0; }
+                let mut need: [u64; 4] = [0; 4];
+                let kind: usize = sa_statement(&s, &mut w, owner, p, stop, &mut need);
+                if kind == 0 { return 0; }
+                if kind != 1 {
+                    let value: usize = sa_run(&s, &mut w, 1, owner, need[0] as usize, stop, need[1] as usize, 0, false, &empty, fuel, depth - 1);
+                    if !sa_store(&s, &mut w, kind, &need, value) { return 0; }
+                }
+                p = next(&s, stop);
+            }
+            if p <= before { return 0; }
+        }
+        if nested || ty != 1 || p != close { return 0; }
+        let unit: usize = sa_unit(&mut w);
+        return sa_exit(&s, &mut w, owner, x, unit);
+    }
+    if op == 4 {
+        let mut shape: [u64; 7] = [0; 7];
+        if fuel == 0 { return 0; }
+        let close: usize = sa_loop_head(&s, first, end, &mut shape);
+        if close == 0 { return 0; }
+        shape[1] = x as u64;
+        shape[2] = w[4];
+        shape[3] = first as u64;
+        let measure: usize = shape[4] as usize;
+        let open: usize = shape[6] as usize;
+        let weight: usize = next(&s, measure);
+        let condition: usize = next(&s, y);
+        // When every term is concrete, check the actual finite trace.
+        // Entry and each iteration still prove the invariant and decrease.
+        if flag && w[1] == 0 {
+            if !sa_invariants(&s, &mut w, first, measure, 6) { return 0; }
+            let mut steps: usize = 33;
+            while steps > 0
+                decreases steps
+            {
+                let test: usize = formula(&s, &mut w, condition, first, 2, 0, 64);
+                let truth: usize = sa_truth(&w, test);
+                if truth == 1 { return close; }
+                if truth != 2 || steps == 1 { return 0; }
+                let before: usize = formula(&s, &mut w, weight, open, 0, 0, 64);
+                let ty: usize = sa_kind(&w, before);
+                if ty < 3 || ty > 6 { return 0; }
+                shape[5] = before as u64;
+                let ran: usize = sa_run(&s, &mut w, 5, owner, next(&s, open), close, 0, 0, false, &shape, fuel - 1, depth - 1);
+                if ran == 0 { return 0; }
+                if w[6] != 0 { return 0; }
+                if !sa_invariants(&s, &mut w, first, measure, 7) { return 0; }
+                let after: usize = formula(&s, &mut w, weight, open, ty, 0, 64);
+                let ge: usize = sa_ge(&mut w, after, before);
+                let less: usize = sa_gate(&mut w, 2, ge, 0);
+                if !sa_claim(&mut w, measure, 8, less) { return 0; }
+                steps -= 1;
+            }
+            return 0;
+        }
+        if !flag {
+            // Inlining only follows a determinate trace. The declaration is
+            // independently checked by induction, including the zero-step case.
+            let mut left: usize = 33;
+            while left > 0
+                decreases left
+            {
+                let test: usize = formula(&s, &mut w, condition, first, 2, 0, 64);
+                let truth: usize = sa_truth(&w, test);
+                if truth == 1 { return close; }
+                if truth != 2 || left == 1 { return 0; }
+                let ran: usize = sa_run(&s, &mut w, 5, owner, next(&s, open), close, 0, 0, false, &shape, fuel - 1, depth - 1);
+                if ran == 0 { return 0; }
+                if w[6] != 0 { return close; }
+                left -= 1;
+            }
+            return 0;
+        }
+        let entry: bool = sa_invariants(&s, &mut w, first, measure, 6);
+        if !entry { return 0; }
+        let general: bool = sa_generalize(&mut w);
+        if !general { return 0; }
+        let count: usize = w[4] as usize;
+        let mut snapshot: [u64; 960] = [0; 960];
+        sa_save(&w, &mut snapshot);
+        let assumed: bool = sa_invariants(&s, &mut w, first, measure, 0);
+        if !assumed { return 0; }
+        let before: usize = formula(&s, &mut w, weight, open, 0, 0, 64);
+        let ty: usize = sa_kind(&w, before);
+        if ty < 3 || ty > 6 { return 0; }
+        let guard: usize = formula(&s, &mut w, condition, first, 2, 0, 64);
+        let path: u64 = w[2];
+        let taken: bool = sa_assume(&mut w, guard);
+        if !taken { return 0; }
+        shape[0] = 1;
+        shape[5] = before as u64;
+        let ran: usize = sa_run(&s, &mut w, 5, owner, next(&s, open), close, 0, 0, false, &shape, fuel - 1, depth - 1);
+        if ran == 0 { return 0; }
+        sa_restore(&mut w, &snapshot, path, count);
+        let neg: usize = sa_gate(&mut w, 2, guard, 0);
+        let exited: bool = sa_assume(&mut w, neg);
+        if !exited { return 0; }
+        return close;
+    }
+    if op == 5 {
+        // A loop iteration may end in an assignment block, a chain of
+        // branches or an explicit function return. Every continuing path has
+        // its own preservation and strict decrease goals. An early return
+        // must establish the function postcondition under the same guard.
+        if fuel == 0 || info.len() < 7 { return 0; }
+        let mut p: usize = first;
+        while p < end
+            decreases end - p
+        {
+            let semi: usize = boundary(&s, p, end);
+            if semi <= p || semi >= end { return 0; }
+            if at(&s, p, b"if") {
+                if !at(&s, semi, b"{") { return 0; }
+                let brace: usize = closing(&s, semi);
+                let other: usize = next(&s, brace);
+                if brace >= end || !at(&s, other, b"else") { return 0; }
+                let mut rest: usize = next(&s, other);
+                let mut limit: usize = end;
+                if at(&s, rest, b"{") {
+                    limit = closing(&s, rest);
+                    if limit >= end || next(&s, limit) != end { return 0; }
+                    rest = next(&s, rest);
+                } else if !at(&s, rest, b"if") { return 0; }
+                let test: usize = formula(&s, &mut w, next(&s, p), semi, 2, 0, 64);
+                if test == 0 { return 0; }
+                if info[0] == 0 {
+                    let truth: usize = sa_truth(&w, test);
+                    if truth == 2 { return sa_run(&s, &mut w, 5, owner, next(&s, semi), brace, 0, 0, false, &info, fuel - 1, depth - 1); }
+                    if truth == 1 { return sa_run(&s, &mut w, 5, owner, rest, limit, 0, 0, false, &info, fuel - 1, depth - 1); }
+                    return 0;
+                }
+                let path: u64 = w[2];
+                let count: usize = w[4] as usize;
+                let mut snapshot: [u64; 960] = [0; 960];
+                sa_save(&w, &mut snapshot);
+                let entered: bool = sa_assume(&mut w, test);
+                if !entered { return 0; }
+                let checked: usize = sa_run(&s, &mut w, 5, owner, next(&s, semi), brace, 0, 0, false, &info, fuel - 1, depth - 1);
+                if checked == 0 { return 0; }
+                sa_restore(&mut w, &snapshot, path, count);
+                let neg: usize = sa_gate(&mut w, 2, test, 0);
+                let entered_else: bool = sa_assume(&mut w, neg);
+                if !entered_else { return 0; }
+                return sa_run(&s, &mut w, 5, owner, rest, limit, 0, 0, false, &info, fuel - 1, depth - 1);
+            }
+            if !at(&s, semi, b";") { return 0; }
+            if at(&s, p, b"return") {
+                if next(&s, semi) != end { return 0; }
+                let ty: usize = result_type(&s, owner);
+                let value: usize = sa_run(&s, &mut w, 1, owner, next(&s, p), semi, ty, 0, false, &empty, fuel - 1, depth - 1);
+                let done: usize = sa_exit(&s, &mut w, owner, info[1] as usize, value);
+                if done == 0 { return 0; }
+                return 1;
+            }
+            let mut need: [u64; 4] = [0; 4];
+            let kind: usize = sa_statement(&s, &mut w, owner, p, semi, &mut need);
+            if kind == 0 { return 0; }
+            if kind != 1 {
+                let value: usize = sa_run(&s, &mut w, 1, owner, need[0] as usize, semi, need[1] as usize, 0, false, &empty, fuel, depth - 1);
+                if !sa_store(&s, &mut w, kind, &need, value) { return 0; }
+            }
+            p = next(&s, semi);
+        }
+        if p != end || !sa_iterated(&s, &mut w, &info) { return 0; }
+        return 1;
+    }
+    if op == 6 {
+        // Proof blocks call pure lemmas with word arguments. Check every call
+        // and check every lemma again at arbitrary inputs. No assertion
+        // becomes a premise, and rule annotations cannot cause a proof to be
+        // skipped.
+        let mut p: usize = next(&s, first);
+        if p >= end || fuel == 0 { return 0; }
+        while p < end
+            decreases end - p
+        {
+            let decl: usize = lemma_target(&empty[0..0], &s, owner, p, s.len());
+            if decl >= s.len() || function_effects(&empty[0..0], &s, decl) != 0 { return 0; }
+            let open: usize = next(&s, p);
+            let semi: usize = next(&s, closing(&s, open));
+            if !at(&s, open, b"(") || semi >= end || !at(&s, semi, b";") { return 0; }
+            if param_type(&s, decl, 0) == 34 {
+                if !seq_update_lemma(&s, decl) || !sa_update_call(&s, &mut w, open) { return 0; }
+            } else {
+                let r: usize = sa_run(&s, &mut w, 2, decl, open, 0, 1, owner, false, &empty, fuel - 1, depth - 1);
+                if sa_kind(&w, r) != 1 { return 0; }
+            }
+            p = next(&s, semi);
+        }
+        if p != end { return 0; }
+        return 1;
+    }
+    return 0;
+}
+
+// Every value entered at the same fuel spends some before the next one, so
+// at most two calls share a fuel level and depth cannot run out first.
+pub fn sa_invoke(s: &[u8], w: &mut [u64; 65535], name: usize, open: usize,
+    mode: usize, test: bool, caller: usize, fuel: usize) -> usize
+{
+    let empty: [u64; 1] = [0; 1];
+    if fuel > 1024 { return 0; }
+    return sa_run(&s, &mut w, 2, name, open, 0, mode, caller, test, &empty, fuel, 2 * fuel + 2);
+}
+
+// Mathematical parameters may be represented as one or two bytes only
+// after validating the complete range contract of the lemma. Surjectivity
+// follows from n = (n mod 256) + 256 * floor(n / 256) on [0,65536).
+fn sa_integer_limit(s: &[u8], name: usize, wanted: usize) -> usize {
+    let clause: usize = clauses_start(&s, name);
+    if !at(&s, clause, b"requires") { return 0; }
+    let mut p: usize = next(&s, clause);
+    let mut arg: usize = next(&s, next(&s, name));
+    let mut result_bound: usize = 0;
+    let mut left: usize = 2;
+    while left > 0
+        decreases left
+    {
+        let le: usize = next(&s, p);
+        let x: usize = next(&s, le);
+        let lt: usize = next(&s, x);
+        let limit: usize = next(&s, lt);
+        if !at(&s, p, b"0") || !at(&s, le, b"<=") || !same_token(&s, x, arg)
+            || !at(&s, lt, b"<") || type_code(&s, param_annotation(&s, arg)) != 29 { return 0; }
+        let mut bound: usize = 256;
+        if at(&s, limit, b"65536") { bound = 65536; }
+        else if !at(&s, limit, b"256") { return 0; }
+        if wanted == arg { result_bound = bound; }
+        let next_arg: usize = after_type(&s, param_annotation(&s, arg));
+        let sep: usize = next(&s, limit);
+        if at(&s, next_arg, b")") {
+            if !at(&s, sep, b"ensures") { return 0; }
+            return result_bound;
+        }
+        if !at(&s, next_arg, b",") || !at(&s, sep, b"&&") { return 0; }
+        arg = next(&s, next_arg);
+        p = next(&s, sep);
+        left -= 1;
+    }
+    return 0;
+}
+
+fn sa_integer_entry(s: &[u8], w: &mut [u64; 65535], name: usize, mode: usize) -> usize {
+    let mut i: usize = w[5] as usize;
+    if name < w[7] as usize || i >= w[4] as usize { return 0; }
+    while i < w[4] as usize
+        decreases w[4] as usize - i
+    {
+        let slot: usize = 32 + 6 * i;
+        let arg: usize = w[slot] as usize;
+        let x: usize = w[slot + 1] as usize;
+        let bound: usize = sa_integer_limit(&s, name, arg);
+        if bound == 0 || sa_kind(&w, x) != 29 { return 0; }
+        if mode != 0 {
+            let mut goal: usize = sa_bit(&mut w, true);
+            if bound == 256 {
+                let hi: usize = sa_high(&w, x);
+                let zero: usize = sa_literal(&mut w, 0, 3);
+                goal = sa_eq(&mut w, hi, zero);
+            }
+            let ok: bool = sa_claim(&mut w, arg, 1, goal);
+            if !ok { return 0; }
+        }
+        i += 1;
+    }
+    return sa_clause_end(&s, clauses_start(&s, name));
+}
+
+// A sum-update call must describe an actual immutable store event. The
+// value argument reads the new version at precisely the updated index.
+fn sa_update_call(s: &[u8], w: &mut [u64; 65535], args: usize) -> bool {
+    let before: usize = next(&s, args);
+    let comma: usize = next(&s, before);
+    let index: usize = next(&s, comma);
+    let cast: usize = next(&s, index);
+    let ty: usize = next(&s, cast);
+    let separator: usize = next(&s, ty);
+    let after: usize = next(&s, separator);
+    let open: usize = next(&s, after);
+    let key: usize = next(&s, open);
+    let close: usize = next(&s, key);
+    if !at(&s, comma, b",") || !at(&s, cast, b"as") || !at(&s, ty, b"int")
+        || !at(&s, separator, b",") || !at(&s, open, b"[") || !same_token(&s, index, key)
+        || !at(&s, close, b"]") || next(&s, close) != closing(&s, args) { return false; }
+    let a: usize = sa_lookup(&s, &w, before);
+    let b: usize = sa_lookup(&s, &w, after);
+    let i: usize = sa_lookup(&s, &w, index);
+    if a == 0 || b == 0 || i == 0 || w[a + 5] != 34 || (w[b + 5] != 34 && w[b + 5] != 12)
+        || w[i + 5] != 6 { return false; }
+    let version: usize = 4096 + 64 * w[b + 1] as usize;
+    let pos: usize = w[i + 1] as usize;
+    if w[version + 24] != w[a + 1] || w[version + 25] != pos as u64 { return false; }
+    let length: usize = w[version + 2] as usize;
+    let beyond: usize = sa_ge(&mut w, pos, length);
+    let valid: usize = sa_gate(&mut w, 2, beyond, 0);
+    if !sa_claim(&mut w, args, 1, valid) { return false; }
+    w[version + 62] = 1;
+    return true;
+}
+
+// One scalar nibble extraction, checked as a whole declaration only.
+// Capture the exact source tokens on each side, allowing alpha-renaming
+// and independent byte-sized branch constants. The caller supplies zeroes.
+// 0..4 word, index, shift, masked value, model name. 5..7 guard and bases.
+// 8..15 source offsets of subtraction, shift cast, product, shift, byte
+// cast, true addition, false addition and the original ensures clause.
+fn nibble_pattern(s: &[u8], name: usize, pattern: &[u8], slots: &mut [u64; 16]) -> bool {
+    let brace: usize = body_start(&s, name);
+    if brace >= s.len() || !at(&s, brace, b"{") { return false; }
+    let close: usize = closing(&s, brace);
+    if close >= s.len() { return false; }
+    let mut p: usize = next(&s, name);
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p > close { return false; }
+        let mut key: usize = 8;
+        if at(&pattern, q, b"W") { key = 0; }
+        else if at(&pattern, q, b"I") { key = 1; }
+        else if at(&pattern, q, b"S") { key = 2; }
+        else if at(&pattern, q, b"N") { key = 3; }
+        else if at(&pattern, q, b"M") { key = 4; }
+        else if at(&pattern, q, b"G") { key = 5; }
+        else if at(&pattern, q, b"L") { key = 6; }
+        else if at(&pattern, q, b"H") { key = 7; }
+        if key < 5 {
+            if !ident(&s, p) || same_token(&s, p, name) { return false; }
+            if slots[key] == 0 {
+                for j in 0..5 {
+                    if slots[j] != 0 && same_token(&s, p, slots[j] as usize) { return false; }
+                }
+                slots[key] = p as u64;
+            } else if !same_token(&s, p, slots[key] as usize) { return false; }
+        } else if key < 8 {
+            if number_type(&s, p) != 9 || number_value(&s, p) > 255 { return false; }
+            slots[key] = p as u64;
+        } else {
+            if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+            if at(&s, p, b"-") { slots[8] = p as u64; }
+            if at(&s, p, b"as") && at(&s, next(&s, p), b"u32") { slots[9] = p as u64; }
+            if at(&s, p, b"*") { slots[10] = p as u64; }
+            if at(&s, p, b">>") { slots[11] = p as u64; }
+            if at(&s, p, b"as") && at(&s, next(&s, p), b"u8") { slots[12] = p as u64; }
+            if at(&s, p, b"+") {
+                if slots[13] == 0 { slots[13] = p as u64; }
+                else { slots[14] = p as u64; }
+            }
+            if at(&s, p, b"ensures") { slots[15] = p as u64; }
+        }
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        if step == pattern.len() { return p == close; }
+        let after: usize = next(&s, p);
+        if after <= p { return false; }
+        p = after;
+        q = step;
+    }
+    return false;
+}
+
+// Both heads, both entire contracts and the full bodies must match.
+// No arbitrary caller or unrecognized invocation inherits this rule.
+pub fn nibble_shape(s: &[u8], name: usize, model: bool, slots: &mut [u64; 16]) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if name >= s.len() || !ident(&s, name) || param_type(&s, name, 0) != 27
+        || param_type(&s, name, 2) != 0 || function_effects(&empty[0..0], &s, name) != 0 {
+        return false;
+    }
+    if model {
+        if param_type(&s, name, 1) != 29 || result_type(&s, name) != 29 { return false; }
+        return nibble_pattern(&s, name,
+            b"(W: u16, I: int) -> int requires 0 <= I < 4 { let N = (W >> (((3 - I) * 4) as u32)) & 15; if N < G { L + N } else { H + N } }", &mut slots);
+    }
+    if param_type(&s, name, 1) != 6 || result_type(&s, name) != 3 { return false; }
+    return nibble_pattern(&s, name,
+        b"(W: u16, I: usize) -> u8 requires I < 4 ensures result == M(W, I as int) { let S = ((3 - I) as u32) * 4; let N = ((W >> S) & 15) as u8; if N < G { L + N } else { H + N } }", &mut slots);
+}
+
+fn nibble_range(w: &mut [u64; 65535], x: usize, width: u64, site: usize, class: u64) -> bool {
+    let zero: usize = sa_literal(&mut w, 0, 6);
+    let high: usize = sa_literal(&mut w, width, 6);
+    let lo: usize = sa_ge(&mut w, x, zero);
+    let hi: usize = sa_ge(&mut w, high, x);
+    let both: usize = sa_gate(&mut w, 3, lo, hi);
+    return sa_claim(&mut w, site, class, both);
+}
+
+// The machine expression subtracts in usize, narrows to u32, then
+// multiplies by four. The model casts only after the integer product.
+// Doubling twice is the exact linear row for multiplication by four.
+fn nibble_shifts(w: &mut [u64; 65535], x: usize, code: &[u64], spec_item: &[u64]) -> bool {
+    let pre: bool = nibble_range(&mut w, x, 3, code[4] as usize, 1);
+    if !pre { return false; }
+    let three: usize = sa_literal(&mut w, 3, 6);
+    let delta: usize = sa_checked(&mut w, three, x, true, 6, code[8] as usize);
+    let fits: bool = nibble_range(&mut w, delta, 4294967295, code[9] as usize, 11);
+    if !fits { return false; }
+    let twice: usize = sa_sum(&mut w, delta, delta, false, 4);
+    let shift: usize = sa_checked(&mut w, twice, twice, false, 4, code[10] as usize);
+    let legal: bool = nibble_range(&mut w, shift, 15, code[11] as usize, 24);
+    if !legal { return false; }
+    let difference: usize = sa_sum(&mut w, three, x, true, 9);
+    let doubled: usize = sa_sum(&mut w, difference, difference, false, 9);
+    let full: usize = sa_sum(&mut w, doubled, doubled, false, 9);
+    let cast: bool = nibble_range(&mut w, full, 4294967295, spec_item[9] as usize, 11);
+    let defined: bool = nibble_range(&mut w, full, 15, spec_item[11] as usize, 24);
+    if !cast || !defined { return false; }
+    let equal: usize = sa_eq(&mut w, shift, full);
+    return sa_claim(&mut w, code[11] as usize, 26, equal);
+}
+
+// For each implementation arm, check machine addition and the exact
+// piecewise model. The model's threshold and bases are independent.
+// The two implications cover both possible values of its Boolean guard.
+fn nibble_arm(s: &[u8], w: &mut [u64; 65535], code: &[u64], spec_item: &[u64],
+    n: usize, arm: usize, guard: usize) -> bool
+{
+    let path: u64 = w[2];
+    let reached: bool = sa_assume(&mut w, guard);
+    if !reached { return false; }
+    let base: usize = sa_literal(&mut w, number_value(&s, code[6 + arm] as usize), 3);
+    let x: usize = sa_checked(&mut w, base, n, false, 3, code[13 + arm] as usize);
+    if x == 0 { return false; }
+    let limit: usize = sa_literal(&mut w, number_value(&s, spec_item[5] as usize), 6);
+    let upper: usize = sa_ge(&mut w, n, limit);
+    let lower: usize = sa_gate(&mut w, 2, upper, 0);
+    let low_base: usize = sa_literal(&mut w, number_value(&s, spec_item[6] as usize), 6);
+    let high_base: usize = sa_literal(&mut w, number_value(&s, spec_item[7] as usize), 6);
+    let low_value: usize = sa_sum(&mut w, low_base, n, false, 9);
+    let high_value: usize = sa_sum(&mut w, high_base, n, false, 9);
+    let low_eq: usize = sa_eq(&mut w, x, low_value);
+    let high_eq: usize = sa_eq(&mut w, x, high_value);
+    let on_low: usize = sa_gate(&mut w, 4, upper, low_eq);
+    let on_high: usize = sa_gate(&mut w, 4, lower, high_eq);
+    let both: usize = sa_gate(&mut w, 3, on_low, on_high);
+    let ok: bool = sa_claim(&mut w, code[15] as usize, 2, both);
+    w[2] = path;
+    return ok;
+}
+
+pub fn nibble_goals(s: &[u8], w: &mut [u64; 65535], name: usize, code: &[u64]) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    let call: usize = code[4] as usize;
+    let decl: usize = spec_target(&empty[0..0], &s, name, call);
+    let mut spec_item: [u64; 16] = [0; 16];
+    if decl < w[7] as usize || !nibble_shape(&s, decl, true, &mut spec_item)
+        || sa_contract(&s, name, w[7] as usize) != name { return false; }
+    let x: usize = sa_input(&mut w, 6);
+    let bound: bool = sa_bind(&s, &mut w, code[1] as usize, x, true, false, 0);
+    if !bound { return false; }
+    let post: usize = sa_entry(&s, &mut w, name, 0, false);
+    if post == 0 || post != code[15] as usize { return false; }
+    let shifts: bool = nibble_shifts(&mut w, x, &code, &spec_item);
+    if !shifts { return false; }
+    // Both exact templates apply (word >> shift) & 15 to the same u16.
+    // For every input word and equal valid counts their common value
+    // is in 0..15. Quantifying an arbitrary such value forgets the word
+    // entirely. No property of the result or any other bits is assumed.
+    let n: usize = sa_input(&mut w, 6);
+    let mask: usize = sa_literal(&mut w, 15, 6);
+    let masked: usize = sa_ge(&mut w, mask, n);
+    let bounded: bool = sa_assume(&mut w, masked);
+    if !bounded { return false; }
+    let cast: bool = nibble_range(&mut w, n, 255, code[12] as usize, 11);
+    if !cast { return false; }
+    let limit: usize = sa_literal(&mut w, number_value(&s, code[5] as usize), 6);
+    let high: usize = sa_ge(&mut w, n, limit);
+    let low: usize = sa_gate(&mut w, 2, high, 0);
+    let a: bool = nibble_arm(&s, &mut w, &code, &spec_item, n, 0, low);
+    let b: bool = nibble_arm(&s, &mut w, &code, &spec_item, n, 1, high);
+    return a && b;
+}
+
+pub fn nibble_model(s: &[u8], decl: usize) -> bool {
+    let mut slots: [u64; 16] = [0; 16];
+    return nibble_shape(&s, decl, true, &mut slots);
+}
+
+// The scalar base-128 loop and its recursive specification. Match the
+// complete token streams and resolve the calls at their actual sites.
+// 0..3 bind the input, remaining word, counter and model. 4 is the
+// resolved declaration. 5..15 record the proof sites and the count of
+// invariant clauses. No spelling of a function name selects this rule.
+fn width_shape(s: &[u8], name: usize, pattern: &[u8], a: &mut [u64; 16], model: bool) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if name >= s.len() || !ident(&s, name) || param_type(&s, name, 1) != 0
+        || function_effects(&empty[0..0], &s, name) != 0 { return false; }
+    let brace: usize = body_start(&s, name);
+    if brace >= s.len() || !at(&s, brace, b"{") { return false; }
+    let close: usize = closing(&s, brace);
+    if close >= s.len() { return false; }
+    let mut p: usize = next(&s, name);
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p > close { return false; }
+        let mut k: usize = 4;
+        if at(&pattern, q, b"X") { k = 0; }
+        else if at(&pattern, q, b"R") { k = 1; }
+        else if at(&pattern, q, b"N") { k = 2; }
+        else if at(&pattern, q, b"M") { k = 3; }
+        if k < 4 {
+            if !ident(&s, p) || at(&s, p, b"result") || at(&s, p, b"_") { return false; }
+            if same_token(&s, p, name) != (model && k == 3) { return false; }
+            if a[k] == 0 {
+                for j in 0..4 {
+                    if a[j] != 0 && same_token(&s, p, a[j] as usize) { return false; }
+                }
+                a[k] = p as u64;
+            } else if !same_token(&s, p, a[k] as usize) { return false; }
+            if k == 3 {
+                let target: usize = spec_target(&empty[0..0], &s, name, p);
+                if target >= s.len() || (model && target != name)
+                    || (a[4] != 0 && a[4] as usize != target) { return false; }
+                a[4] = target as u64;
+            }
+        } else {
+            if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+            if at(&s, p, b"ensures") || at(&s, p, b"requires") { a[5] = p as u64; }
+            if at(&s, p, b"while") || at(&s, p, b"if") { a[6] = p as u64; }
+            if at(&s, p, b"invariant") {
+                if a[15] >= 3 { return false; }
+                let pos: usize = 7 + a[15] as usize;
+                a[pos] = p as u64;
+                a[15] = a[15] + 1;
+            }
+            if at(&s, p, b"decreases") { a[10] = p as u64; }
+            if at(&s, p, b">>") || at(&s, p, b"/") { a[11] = p as u64; }
+            if at(&s, p, b"+=") || at(&s, p, b"+") { a[12] = p as u64; }
+        }
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        if step == pattern.len() { return p == close; }
+        let after: usize = next(&s, p);
+        if after <= p { return false; }
+        p = after;
+        q = step;
+    }
+    return false;
+}
+
+pub fn width_model(s: &[u8], name: usize, a: &mut [u64; 16]) -> bool {
+    if name >= s.len() || param_type(&s, name, 0) != 29 || result_type(&s, name) != 29 { return false; }
+    return width_shape(&s, name,
+        b"(X: int) -> int requires X >= 0 decreases X { if X < 128 { 1 } else { 1 + M(X / 128) } }",
+        &mut a, true);
+}
+
+pub fn width_code(s: &[u8], name: usize, a: &mut [u64; 16]) -> bool {
+    if name >= s.len() || param_type(&s, name, 0) != 5 || result_type(&s, name) != 6 { return false; }
+    return width_shape(&s, name,
+        b"(X: u64) -> usize ensures 1 <= result <= 10 && result == M(X as int) { let mut R = X; let mut N: usize = 1; while R >= 128 invariant 1 <= N <= 10 invariant 1 <= M(R as int) <= 11 - N invariant N + M(R as int) == M(X as int) + 1 decreases R { R = R >> 7; N += 1; } N }",
+        &mut a, false);
+}
+
+fn width_between(w: &mut [u64; 65535], lo: usize, x: usize, hi: usize) -> usize {
+    let lower: usize = sa_ge(&mut w, x, lo);
+    let upper: usize = sa_ge(&mut w, hi, x);
+    return sa_gate(&mut w, 3, lower, upper);
+}
+
+// For a nonnegative dividend this is exactly the graph of division by
+// 128, also the graph of the logical shift by seven on unsigned words.
+// Use a fresh unbounded integer, never a choice supplied by a witness.
+fn width_quotient(w: &mut [u64; 65535], x: usize) -> usize {
+    let q: usize = sa_signed_input(&mut w, false);
+    let mut product: usize = q;
+    for i in 0..7 {
+        product = sa_sum(&mut w, product, product, false, 9);
+    }
+    let tail: usize = sa_literal(&mut w, 127, 9);
+    let top: usize = sa_sum(&mut w, product, tail, false, 9);
+    let equation: usize = width_between(&mut w, product, x, top);
+    if !sa_assume(&mut w, equation) { return 0; }
+    return q;
+}
+
+// Induct on the number of groups. Below 128 the answer is one. With
+// one extra group the largest domain grows from h to 128*h+127,
+// capped at u64::MAX for the tenth step. Prove the smaller argument is
+// in the preceding domain before applying its induction hypothesis.
+pub fn width_induction(w: &mut [u64; 65535], a: &[u64]) -> bool {
+    let x: usize = sa_signed_input(&mut w, false);
+    let zero: usize = sa_literal(&mut w, 0, 9);
+    let one: usize = sa_literal(&mut w, 1, 9);
+    let radix: usize = sa_literal(&mut w, 128, 9);
+    let pre: usize = sa_ge(&mut w, x, zero);
+    if !sa_assume(&mut w, pre) { return false; }
+    let high: usize = sa_ge(&mut w, x, radix);
+    let low: usize = sa_gate(&mut w, 2, high, 0);
+    let before: u64 = w[2];
+    if !sa_assume(&mut w, low) { return false; }
+    let base: usize = width_between(&mut w, one, one, one);
+    if !sa_claim(&mut w, a[6] as usize, 27, base) { return false; }
+    w[2] = before;
+    if !sa_assume(&mut w, high) { return false; }
+    let q: usize = width_quotient(&mut w, x);
+    if q == 0 { return false; }
+    let domain: usize = sa_ge(&mut w, q, zero);
+    let next_q: usize = sa_sum(&mut w, q, one, false, 9);
+    let smaller: usize = sa_ge(&mut w, x, next_q);
+    if !sa_claim(&mut w, a[3] as usize, 1, domain) || !sa_claim(&mut w, a[10] as usize, 8, smaller) { return false; }
+    let g: usize = sa_signed_input(&mut w, false);
+    let expanded_count: usize = sa_sum(&mut w, one, g, false, 9);
+    let path: u64 = w[2];
+    let mut h: u64 = 127;
+    let mut count: u64 = 1;
+    while count < 10
+        decreases 10 - count
+    {
+        w[2] = path;
+        let prior: usize = sa_literal(&mut w, h, 9);
+        if count < 9 { h = h * 128 + 127; }
+        else { h = 18446744073709551615u64; }
+        let limit: usize = sa_literal(&mut w, h, 9);
+        let dividend: usize = sa_ge(&mut w, limit, x);
+        if !sa_assume(&mut w, dividend) { return false; }
+        let smaller_domain: usize = sa_ge(&mut w, prior, q);
+        if !sa_claim(&mut w, a[11] as usize, 28, smaller_domain) { return false; }
+        let prior_count: usize = sa_literal(&mut w, count, 9);
+        let ih: usize = width_between(&mut w, one, g, prior_count);
+        if !sa_assume(&mut w, ih) { return false; }
+        count += 1;
+        let bound: usize = sa_literal(&mut w, count, 9);
+        let valid: usize = width_between(&mut w, one, expanded_count, bound);
+        if !sa_claim(&mut w, a[12] as usize, 29, valid) { return false; }
+    }
+    return h == 18446744073709551615u64;
+}
+
+// n, remaining group count, and original group count. Arithmetical
+// clauses use mathematical addition, including n + groups(rest).
+fn width_invariants(w: &mut [u64; 65535], a: &[u64], n: usize, remaining: usize, total: usize, class: u64) -> bool {
+    let one: usize = sa_literal(&mut w, 1, 9);
+    let ten: usize = sa_literal(&mut w, 10, 9);
+    let eleven: usize = sa_literal(&mut w, 11, 9);
+    let cap: usize = sa_sum(&mut w, eleven, n, true, 9);
+    let lhs: usize = sa_sum(&mut w, n, remaining, false, 9);
+    let rhs: usize = sa_sum(&mut w, total, one, false, 9);
+    let first: usize = width_between(&mut w, one, n, ten);
+    let second: usize = width_between(&mut w, one, remaining, cap);
+    let third: usize = sa_eq(&mut w, lhs, rhs);
+    if class == 0 {
+        return sa_assume(&mut w, first) && sa_assume(&mut w, second) && sa_assume(&mut w, third);
+    }
+    return sa_claim(&mut w, a[7] as usize, class, first)
+        && sa_claim(&mut w, a[8] as usize, class, second)
+        && sa_claim(&mut w, a[9] as usize, class, third);
+}
+
+// The matching model declaration separately proves its domain, decrease
+// and the ten-step bound. All paths use a distinct arbitrary value for
+// each model application except equality by identical arguments or the
+// definition itself. No state is carried from step to exit.
+pub fn width_goals(s: &[u8], w: &mut [u64; 65535], name: usize, a: &[u64]) -> bool {
+    let mut model: [u64; 16] = [0; 16];
+    if a[4] < w[7] || !width_model(&s, a[4] as usize, &mut model)
+        || sa_contract(&s, name, w[7] as usize) != name { return false; }
+    let zero: usize = sa_literal(&mut w, 0, 9);
+    let one: usize = sa_literal(&mut w, 1, 6);
+    let ten: usize = sa_literal(&mut w, 10, 9);
+    let radix: usize = sa_literal(&mut w, 128, 5);
+    let x: usize = sa_input(&mut w, 5);
+    let domain: usize = sa_ge(&mut w, x, zero);
+    if !sa_claim(&mut w, a[3] as usize, 1, domain) { return false; }
+    let total: usize = sa_signed_input(&mut w, false);
+    let bound: usize = width_between(&mut w, one, total, ten);
+    if !sa_assume(&mut w, bound) { return false; }
+    if !width_invariants(&mut w, &a, one, total, total, 6) { return false; }
+
+    let rest: usize = sa_input(&mut w, 5);
+    let n: usize = sa_input(&mut w, 6);
+    let nonnegative: usize = sa_ge(&mut w, rest, zero);
+    if !sa_claim(&mut w, a[8] as usize, 1, nonnegative) { return false; }
+    let remaining: usize = sa_signed_input(&mut w, false);
+    if !width_invariants(&mut w, &a, n, remaining, total, 0) { return false; }
+    let before: u64 = w[2];
+    let guard: usize = sa_ge(&mut w, rest, radix);
+    if !sa_assume(&mut w, guard) { return false; }
+    let count: usize = sa_literal(&mut w, 7, 4);
+    let legal: bool = nibble_range(&mut w, count, 63, a[11] as usize, 24);
+    if !legal { return false; }
+    let q: usize = width_quotient(&mut w, rest);
+    if q == 0 { return false; }
+    let fits: bool = nibble_range(&mut w, q, 18446744073709551615u64, a[11] as usize, 11);
+    if !fits { return false; }
+    let plus_one: usize = sa_sum(&mut w, q, one, false, 9);
+    let decreases_ok: usize = sa_ge(&mut w, rest, plus_one);
+    if !sa_claim(&mut w, a[10] as usize, 8, decreases_ok) { return false; }
+    // groups(rest) = 1 + groups(q) in the reached branch, with
+    // 1 <= groups(q) <= 10 by the separately checked domain lemma.
+    let tail: usize = sa_signed_input(&mut w, false);
+    let tail_range: usize = width_between(&mut w, one, tail, ten);
+    let expanded: usize = sa_sum(&mut w, one, tail, false, 9);
+    let definition: usize = sa_eq(&mut w, remaining, expanded);
+    if !sa_assume(&mut w, tail_range) || !sa_assume(&mut w, definition) { return false; }
+    let advanced: usize = sa_checked(&mut w, n, one, false, 6, a[12] as usize);
+    if advanced == 0 || !width_invariants(&mut w, &a, advanced, tail, total, 7) { return false; }
+
+    w[2] = before;
+    let stop: usize = sa_gate(&mut w, 2, guard, 0);
+    let terminal: usize = sa_eq(&mut w, remaining, one);
+    if !sa_assume(&mut w, stop) || !sa_assume(&mut w, terminal) { return false; }
+    let legal_result: usize = width_between(&mut w, one, n, ten);
+    let correct: usize = sa_eq(&mut w, n, total);
+    let post: usize = sa_gate(&mut w, 3, legal_result, correct);
+    return sa_claim(&mut w, a[5] as usize, 2, post);
+}
+
+// Only two parameters and two calls occur in the complete prefix wrapper.
+// Slots 0..3 record the selector, word, model call and executable call.
+// Slots 4..5 record the two clauses. Both branches must use the original
+// bindings. In particular no local, renamed constant or qualified function
+// can stand in for either argument or declaration.
+fn prefix_pattern(s: &[u8], name: usize, pattern: &[u8], a: &mut [u64; 6]) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if name >= s.len() || !ident(&s, name) || param_type(&s, name, 0) != 2
+        || param_type(&s, name, 1) != 5 || param_type(&s, name, 2) != 0
+        || result_type(&s, name) != 6 || function_effects(&empty[0..0], &s, name) != 0 { return false; }
+    let brace: usize = body_start(&s, name);
+    if brace >= s.len() || !at(&s, brace, b"{") { return false; }
+    let close: usize = closing(&s, brace);
+    if close >= s.len() { return false; }
+    let mut p: usize = next(&s, name);
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p > close { return false; }
+        let mut k: usize = 4;
+        if at(&pattern, q, b"B") { k = 0; }
+        else if at(&pattern, q, b"X") { k = 1; }
+        else if at(&pattern, q, b"M") { k = 2; }
+        else if at(&pattern, q, b"C") { k = 3; }
+        if k < 4 {
+            if !ident(&s, p) || same_token(&s, p, name) { return false; }
+            if a[k] == 0 {
+                for j in 0..4 {
+                    if a[j] != 0 && same_token(&s, p, a[j] as usize) { return false; }
+                }
+                if k >= 2 && lookup(&s, name, p, p) < s.len() { return false; }
+                a[k] = p as u64;
+            } else if k >= 2 || !same_token(&s, p, a[k] as usize)
+                || lookup(&s, name, p, p) != a[k] as usize { return false; }
+        } else {
+            if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+            if at(&s, p, b"ensures") {
+                if a[4] == 0 { a[4] = p as u64; }
+                else { a[5] = p as u64; }
+            }
+        }
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        if step == pattern.len() { return p == close && a[5] != 0; }
+        let after: usize = next(&s, p);
+        if after <= p { return false; }
+        p = after;
+        q = step;
+    }
+    return false;
+}
+
+pub fn prefix_shape(s: &[u8], name: usize, a: &mut [u64; 6]) -> bool {
+    return prefix_pattern(&s, name,
+        b"(B: bool, X: u64) -> usize ensures 1 <= result <= 10 ensures result == (if B { M(X as int) } else { 8 }) { if B { C(X) } else { 8 } }",
+        &mut a);
+}
+
+// The driver records the declaration offset only after all width goals
+// succeeded in this source traversal. Recheck the entire target, and
+// require the very same model declaration for the wrapper and the loop.
+// The subsequent model induction remains mandatory for the whole program.
+pub fn prefix_goals(s: &[u8], w: &mut [u64; 65535], name: usize, prior: usize, a: &[u64]) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    let specs: usize = w[7] as usize;
+    if prior == 0 || prior >= name || name >= specs || a.len() != 6
+        || find_fn(&empty[0..0], &s, a[3] as usize) != prior
+        || !same_module(&empty[0..0], &s, name, prior)
+        || !visible(&empty[0..0], &s, name, prior)
+        || sa_contract(&s, name, specs) != name || sa_contract(&s, prior, specs) != prior { return false; }
+    let mut code: [u64; 16] = [0; 16];
+    let mut model: [u64; 16] = [0; 16];
+    let decl: usize = spec_target(&empty[0..0], &s, name, a[2] as usize);
+    if decl < specs || decl >= s.len() || !width_code(&s, prior, &mut code)
+        || code[4] as usize != decl || !width_model(&s, decl, &mut model) { return false; }
+
+    let flag: usize = sa_input(&mut w, 2);
+    let x: usize = sa_input(&mut w, 5);
+    let one: usize = sa_literal(&mut w, 1, 9);
+    let ten: usize = sa_literal(&mut w, 10, 9);
+    let before: u64 = w[2];
+    if !sa_assume(&mut w, flag) { return false; }
+    if !nibble_range(&mut w, x, 18446744073709551615u64, a[3] as usize, 1) { return false; }
+    let zero: usize = sa_literal(&mut w, 0, 9);
+    let defined: usize = sa_ge(&mut w, x, zero);
+    if !sa_claim(&mut w, a[2] as usize, 1, defined) { return false; }
+
+    // An arbitrary machine result and mathematical model value subject
+    // only to the already checked postcondition for this very argument.
+    let returned: usize = sa_input(&mut w, 6);
+    let total: usize = sa_signed_input(&mut w, false);
+    let bound: usize = width_between(&mut w, one, returned, ten);
+    let agrees: usize = sa_eq(&mut w, returned, total);
+    if !sa_assume(&mut w, bound) || !sa_assume(&mut w, agrees) { return false; }
+    let legal: usize = width_between(&mut w, one, returned, ten);
+    let answer: usize = sa_eq(&mut w, returned, total);
+    if !sa_claim(&mut w, a[4] as usize, 2, legal) || !sa_claim(&mut w, a[5] as usize, 2, answer) { return false; }
+
+    // No model, executable call or hypothesis from the true arm is
+    // evaluated when the selector is false.
+    w[2] = before;
+    let fixed: usize = sa_gate(&mut w, 2, flag, 0);
+    if !sa_assume(&mut w, fixed) { return false; }
+    let eight: usize = sa_literal(&mut w, 8, 6);
+    let fallback: usize = sa_literal(&mut w, 8, 9);
+    let bounded: usize = width_between(&mut w, one, eight, ten);
+    let exact: usize = sa_eq(&mut w, eight, fallback);
+    return sa_claim(&mut w, a[4] as usize, 2, bounded) && sa_claim(&mut w, a[5] as usize, 2, exact);
+}
+
+// The profile admits only local unit variants. A declaration has no
+// obligations of its own. Check its entire body before advancing over it.
+// Zero means unsupported, including a payload, missing comma or 17th arm.
+pub fn unit_count(s: &[u8], decl: usize) -> usize {
+    if decl >= s.len() || !ident(&s, decl) { return 0; }
+    let open: usize = next(&s, decl);
+    if !at(&s, open, b"{") { return 0; }
+    let code: usize = enum_code(&s, decl);
+    if !is_enum(code) { return 0; }
+    let mut p: usize = next(&s, open);
+    let mut count: usize = 0;
+    while p < s.len() && !at(&s, p, b"}")
+        decreases s.len() - p
+    {
+        if count == 16 || !ident(&s, p) || variant(&s, code, p) != count + 1
+            || variant_type(&s, code, p) != 1 { return 0; }
+        let comma: usize = next(&s, p);
+        if !at(&s, comma, b",") { return 0; }
+        let step: usize = next(&s, comma);
+        if step <= p { return 0; }
+        p = step;
+        count += 1;
+    }
+    if p >= s.len() || closing(&s, open) != p { return 0; }
+    return count;
+}
+
+// Read one match independently. Store literal positions by constructor,
+// not by position in the arm list. Require a complete disjoint partition.
+fn unit_answers(s: &[u8], owner: usize, first: usize, arg: usize, code: usize, count: usize,
+    answers: &mut [u64; 16]) -> usize
+{
+    let key: usize = next(&s, first);
+    let open: usize = next(&s, key);
+    if !at(&s, first, b"match") || !same_token(&s, key, arg) || lookup(&s, owner, key, key) != arg
+        || !at(&s, open, b"{") || count == 0 || count > 16 { return 0; }
+    let mut p: usize = next(&s, open);
+    for i in 0..count {
+        if !is_enum(code) || p >= s.len() || !same_token(&s, p, code - 20000100) { return 0; }
+        let sep: usize = next(&s, p);
+        let item: usize = next(&s, sep);
+        let arrow: usize = next(&s, item);
+        let value: usize = next(&s, arrow);
+        let comma: usize = next(&s, value);
+        if !at(&s, sep, b"::") || !ident(&s, item) || !at(&s, arrow, b"=>")
+            || number_type(&s, value) != 9 || !at(&s, comma, b",") { return 0; }
+        let tag: usize = variant(&s, code, item);
+        if tag == 0 || tag > count || answers[tag - 1] != 0 { return 0; }
+        answers[tag - 1] = value as u64;
+        p = next(&s, comma);
+    }
+    if p >= s.len() || !at(&s, p, b"}") || closing(&s, open) != p { return 0; }
+    return next(&s, p);
+}
+
+// A pure, unary function returning a literal usize by exhaustive match.
+// Each constructor contributes the original postcondition specialized
+// to that constructor. Never assume that the executable table agrees
+// with the independently parsed mathematical table.
+pub fn unit_goals(s: &[u8], w: &mut [u64; 65535], name: usize, specs: usize, code: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if !is_enum(code) || name >= specs || sa_contract(&s, name, specs) != name
+        || function_effects(&empty[0..0], &s, name) != 0 { return false; }
+    let decl: usize = code - 20000100;
+    if decl < specs || decl >= s.len() || !same_module(&empty[0..0], &s, name, decl) { return false; }
+    let count: usize = unit_count(&s, decl);
+    if count == 0 || count > 16 { return false; }
+    let open: usize = next(&s, name);
+    let arg: usize = next(&s, open);
+    let colon: usize = next(&s, arg);
+    let ty: usize = next(&s, colon);
+    let close: usize = next(&s, ty);
+    let arrow: usize = next(&s, close);
+    let ret: usize = next(&s, arrow);
+    let clause: usize = next(&s, ret);
+    let result_name: usize = next(&s, clause);
+    let eq: usize = next(&s, result_name);
+    if !at(&s, open, b"(") || !ident(&s, arg) || at(&s, arg, b"result")
+        || !at(&s, colon, b":") || !same_token(&s, ty, decl) || type_code(&s, ty) != code
+        || !at(&s, close, b")") || !at(&s, arrow, b"->") || !at(&s, ret, b"usize")
+        || !at(&s, clause, b"ensures") || !at(&s, result_name, b"result") || !at(&s, eq, b"==") { return false; }
+    let mut expected: [u64; 16] = [0; 16];
+    let mut actual: [u64; 16] = [0; 16];
+    let brace: usize = unit_answers(&s, name, next(&s, eq), arg, code, count, &mut expected);
+    if brace == 0 || brace != body_start(&s, name) || !at(&s, brace, b"{") { return false; }
+    let stop: usize = unit_answers(&s, name, next(&s, brace), arg, code, count, &mut actual);
+    if stop == 0 || stop != closing(&s, brace) || stop >= specs { return false; }
+    for i in 0..count {
+        if actual[i] == 0 || expected[i] == 0 { return false; }
+        let returned: usize = sa_literal(&mut w, number_value(&s, actual[i] as usize), 6);
+        let required: usize = sa_literal(&mut w, number_value(&s, expected[i] as usize), 9);
+        let exact: usize = sa_eq(&mut w, returned, required);
+        if !sa_claim(&mut w, expected[i] as usize, 2, exact) { return false; }
+    }
+    return true;
+}
+
+// Match the public definition and its companion separately. L and X
+// are the two parameters of this declaration. E and V are a local
+// fieldless enum and one of its constructors. F is the only call.
+// Keep the selected tag and the postcondition sites in each frame.
+fn layout_form(s: &[u8], name: usize, code: usize, pattern: &[u8], a: &mut [u64; 6]) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if !is_enum(code) || param_type(&s, name, 0) != code || param_type(&s, name, 1) != 5
+        || param_type(&s, name, 2) != 0 || result_type(&s, name) != 6
+        || function_effects(&empty[0..0], &s, name) != 0 { return false; }
+    let item: usize = code - 20000100;
+    let mut p: usize = next(&s, name);
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p >= s.len() { return false; }
+        if at(&pattern, q, b"L") || at(&pattern, q, b"X") {
+            let mut slot: usize = 0;
+            if at(&pattern, q, b"X") { slot = 1; }
+            if !ident(&s, p) || at(&s, p, b"result") || same_token(&s, p, name) || same_token(&s, p, item) { return false; }
+            if a[slot] == 0 { a[slot] = p as u64; }
+            else if !same_token(&s, p, a[slot] as usize) || lookup(&s, name, p, p) != a[slot] as usize { return false; }
+        } else if at(&pattern, q, b"E") {
+            if !same_token(&s, p, item) || type_code(&s, p) != code { return false; }
+        } else if at(&pattern, q, b"V") {
+            let tag: usize = variant(&s, code, p);
+            if !ident(&s, p) || tag == 0 || variant_type(&s, code, p) != 1 { return false; }
+            a[2] = tag as u64;
+        } else if at(&pattern, q, b"F") {
+            if !ident(&s, p) || same_token(&s, p, name) || lookup(&s, name, p, p) < s.len() { return false; }
+            a[3] = p as u64;
+        } else {
+            if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+            if at(&s, p, b"ensures") {
+                if a[4] == 0 { a[4] = p as u64; }
+                else { a[5] = p as u64; }
+            }
+        }
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        if step == pattern.len() {
+            if a[0] == 0 || a[1] == 0 || a[2] == 0 || a[3] == 0 || same_token(&s, a[0] as usize, a[1] as usize) { return false; }
+            if at(&s, p, b";") { return a[5] != 0; }
+            return at(&s, p, b"}") && closing(&s, body_start(&s, name)) == p;
+        }
+        let following: usize = next(&s, p);
+        if following <= p { return false; }
+        p = following;
+        q = step;
+    }
+    return false;
+}
+
+// Specialize the already verified prefix contract to each constructor.
+// The actual selector and the expected selector come from different
+// declarations. Equality with the model uses the same u64 operand and
+// the same model definition. Restore the hypotheses after each tag.
+fn layout_cases(w: &mut [u64; 65535], count: usize, body: &[u64], post: &[u64]) -> bool {
+    if count == 0 || count > 16 || body.len() != 6 || post.len() != 6
+        || body[2] == 0 || post[2] == 0 || body[2] > count as u64 || post[2] > count as u64 { return false; }
+    let x: usize = sa_input(&mut w, 5);
+    let returned: usize = sa_input(&mut w, 6);
+    let total: usize = sa_signed_input(&mut w, false);
+    if x == 0 || returned == 0 || total == 0 { return false; }
+    let zero: usize = sa_literal(&mut w, 0, 9);
+    let one: usize = sa_literal(&mut w, 1, 9);
+    let eight: usize = sa_literal(&mut w, 8, 9);
+    let ten: usize = sa_literal(&mut w, 10, 9);
+    let initial: u64 = w[2];
+    for i in 0..count {
+        let tag: u64 = (i as u64) + 1;
+        if !nibble_range(&mut w, x, 18446744073709551615u64, body[3] as usize, 1) { return false; }
+        let mut expected: usize = eight;
+        if tag != post[2] {
+            let legal: usize = sa_ge(&mut w, x, zero);
+            if !sa_claim(&mut w, post[3] as usize, 1, legal) { return false; }
+            expected = total;
+        }
+        let mut selected: usize = eight;
+        if tag != body[2] { selected = total; }
+        let bound: usize = width_between(&mut w, one, returned, ten);
+        let result_eq: usize = sa_eq(&mut w, returned, selected);
+        if !sa_assume(&mut w, bound) || !sa_assume(&mut w, result_eq) { return false; }
+        let legal_result: usize = width_between(&mut w, one, returned, ten);
+        let exact: usize = sa_eq(&mut w, returned, expected);
+        if !sa_claim(&mut w, post[4] as usize, 2, legal_result) || !sa_claim(&mut w, post[5] as usize, 2, exact) { return false; }
+        w[2] = initial;
+    }
+    return true;
+}
+
+// The driver supplies a prefix only after verification in this module.
+// Neither a coincident spelling nor an independently chosen model
+// licenses the use of that postcondition.
+pub fn layout_goals(s: &[u8], w: &mut [u64; 65535], name: usize, prior: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    let specs: usize = w[7] as usize;
+    let code: usize = param_type(&s, name, 0);
+    if prior == 0 || prior >= name || name >= specs || !is_enum(code) { return false; }
+    let item: usize = code - 20000100;
+    let decl: usize = sa_contract(&s, name, specs);
+    if item < specs || decl < specs || decl >= s.len() || !same_module(&empty[0..0], &s, name, item)
+        || !same_module(&empty[0..0], &s, name, decl) || !same_module(&empty[0..0], &s, name, prior)
+        || find_fn(&empty[0..0], &s, decl) != name || !visible(&empty[0..0], &s, name, prior) { return false; }
+    let mut body: [u64; 6] = [0; 6];
+    let mut post: [u64; 6] = [0; 6];
+    let mut prefix: [u64; 6] = [0; 6];
+    if !layout_form(&s, name, code, b"(L: E, X: u64) -> usize { F(L != E::V, X) }", &mut body)
+        || !layout_form(&s, decl, code, b"(L: E, X: u64) -> usize ensures 1 <= result <= 10 ensures result == (if L == E::V { 8 } else { F(X as int) });", &mut post)
+        || !prefix_shape(&s, prior, &mut prefix) { return false; }
+    if !same_token(&s, body[0] as usize, post[0] as usize) || !same_token(&s, body[1] as usize, post[1] as usize)
+        || find_fn(&empty[0..0], &s, body[3] as usize) != prior { return false; }
+    let model: usize = spec_target(&empty[0..0], &s, decl, post[3] as usize);
+    if model < specs || model >= s.len() || model != spec_target(&empty[0..0], &s, prior, prefix[2] as usize) { return false; }
+    let count: usize = unit_count(&s, item);
+    return layout_cases(&mut w, count, &body, &post);
+}
+
+// A Copy record in a companion can contain independent scalar fields
+// and payload-free tags. No unresolved or resource-bearing member is
+// skipped. The source frontend checks the complete declaration again.
+pub fn decision_record_end(s: &[u8], first: usize) -> usize {
+    let decl: usize = record_name(&s, first);
+    if decl >= s.len() || !at(&s, first, b"#") { return 0; }
+    let bracket: usize = next(&s, first);
+    let derive: usize = next(&s, bracket);
+    let open: usize = next(&s, derive);
+    let copy: usize = next(&s, open);
+    let right: usize = next(&s, copy);
+    let stop: usize = next(&s, right);
+    let vis: usize = next(&s, stop);
+    let keyword: usize = next(&s, vis);
+    if !at(&s, bracket, b"[") || !at(&s, derive, b"derive") || !at(&s, open, b"(")
+        || !at(&s, copy, b"Copy") || !at(&s, right, b")") || !at(&s, stop, b"]")
+        || !at(&s, vis, b"pub") || !at(&s, keyword, b"struct") || next(&s, keyword) != decl { return 0; }
+    let start: usize = next(&s, decl);
+    let close: usize = closing(&s, start);
+    let mut p: usize = next(&s, start);
+    if !at(&s, start, b"{") || close >= s.len() || p >= close { return 0; }
+    while p < close
+        decreases close - p
+    {
+        let prior: usize = p;
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let colon: usize = next(&s, p);
+        let ty: usize = next(&s, colon);
+        let comma: usize = next(&s, ty);
+        if !ident(&s, p) || !at(&s, colon, b":") || !at(&s, comma, b",")
+            || record_field(&s, decl + 100, p) != p { return 0; }
+        let code: usize = type_code(&s, ty);
+        if !at(&s, ty, b"usize") && !at(&s, ty, b"u64") && !at(&s, ty, b"bool") {
+            if !is_enum(code) || code < 20000100 || unit_count(&s, code - 20000100) == 0 { return 0; }
+        }
+        p = next(&s, comma);
+        if p <= prior { return 0; }
+    }
+    if p != close { return 0; }
+    return next(&s, close);
+}
+
+fn decision_op(s: &[u8], p: usize) -> bool {
+    return at(&s, p, b"==") || at(&s, p, b"!=") || at(&s, p, b"<") || at(&s, p, b"<=")
+        || at(&s, p, b">") || at(&s, p, b">=");
+}
+
+// The two names in a declaration are bound independently. Each
+// occurrence, including a call argument, must resolve to its own
+// formal. Record the declaration of each projected field rather than
+// trusting a common spelling at two different sites.
+fn decision_read(s: &[u8], name: usize, pattern: &[u8], slots: &mut [u64; 12]) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if name >= s.len() || !ident(&s, name) || !at(&s, next(&s, name), b"(") { return false; }
+    let code: usize = param_type(&s, name, 0);
+    if code < 100 || code > 16777316 || !same_module(&empty[0..0], &s, name, code - 100) { return false; }
+    let start: usize = body_start(&s, name);
+    if start >= s.len() || !at(&s, start, b"{") { return false; }
+    let close: usize = closing(&s, start);
+    if close >= s.len() { return false; }
+    let mut p: usize = next(&s, name);
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        if p > close { return false; }
+        if at(&pattern, q, b"R") || at(&pattern, q, b"N") {
+            let mut k: usize = 0;
+            if at(&pattern, q, b"N") { k = 1; }
+            if !ident(&s, p) || same_token(&s, p, name) || at(&s, p, b"result") { return false; }
+            if slots[k] == 0 { slots[k] = p as u64; }
+            else if !same_token(&s, p, slots[k] as usize) || lookup(&s, name, p, p) != slots[k] as usize { return false; }
+        } else if at(&pattern, q, b"T") {
+            if !ident(&s, p) || type_code(&s, p) != code || !same_token(&s, p, code - 100) { return false; }
+            slots[2] = code as u64;
+        } else if at(&pattern, q, b"M") {
+            if !ident(&s, p) || lookup(&s, name, p, p) < s.len() { return false; }
+            slots[3] = p as u64;
+        } else if at(&pattern, q, b"G") || at(&pattern, q, b"F") {
+            let field: usize = record_field(&s, code, p);
+            if !ident(&s, p) || field >= s.len() { return false; }
+            let ann: usize = param_annotation(&s, field);
+            if at(&pattern, q, b"G") {
+                if !at(&s, ann, b"u64") { return false; }
+                slots[4] = field as u64;
+            } else {
+                if !at(&s, ann, b"usize") || (slots[5] != 0 && slots[5] != field as u64) { return false; }
+                slots[5] = field as u64;
+            }
+        } else if at(&pattern, q, b"Q") || at(&pattern, q, b"A") || at(&pattern, q, b"B") {
+            if !decision_op(&s, p) { return false; }
+            if at(&pattern, q, b"Q") { slots[6] = p as u64; }
+            else if at(&pattern, q, b"A") { slots[7] = p as u64; }
+            else { slots[8] = p as u64; }
+        } else if at(&pattern, q, b"K") {
+            if !at(&s, p, b"0") && !at(&s, p, b"1") && !at(&s, p, b"2") { return false; }
+            slots[9] = p as u64;
+        } else {
+            if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
+            if at(&s, p, b"ensures") { slots[10] = p as u64; }
+        }
+        let step: usize = next(&pattern, q);
+        if step <= q { return false; }
+        if step == pattern.len() {
+            return p == close && slots[0] != 0 && slots[1] != 0 && !same_token(&s, slots[0] as usize, slots[1] as usize)
+                && slots[2] != 0 && slots[4] != 0 && slots[5] != 0 && slots[6] != 0
+                && slots[7] != 0 && slots[8] != 0 && slots[9] != 0;
+        }
+        let after: usize = next(&s, p);
+        if after <= p { return false; }
+        q = step;
+        p = after;
+    }
+    return false;
+}
+
+// The only accepted model is a total Boolean expression over two
+// record projections and a mathematical integer. No calls, arithmetic,
+// preconditions, effects or recursive definitions occur in this shape.
+fn decision_predicate(s: &[u8], name: usize, a: &mut [u64; 12]) -> bool {
+    return decision_read(&s, name,
+        b"(R: T, N: int) -> bool { 0 <= N && (if R.G Q K { N A R.F } else { N B R.F }) }", &mut a);
+}
+
+pub fn decision_model(s: &[u8], name: usize) -> bool {
+    let mut a: [u64; 12] = [0; 12];
+    return decision_predicate(&s, name, &mut a);
+}
+
+fn decision_compare(s: &[u8], w: &mut [u64; 65535], pos: usize, a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 { return 0; }
+    if at(&s, pos, b"==") { return sa_eq(&mut w, a, b); }
+    if at(&s, pos, b"!=") {
+        let same: usize = sa_eq(&mut w, a, b);
+        return sa_gate(&mut w, 2, same, 0);
+    }
+    if at(&s, pos, b">=") { return sa_ge(&mut w, a, b); }
+    if at(&s, pos, b"<=") { return sa_ge(&mut w, b, a); }
+    if at(&s, pos, b"<") {
+        let ge: usize = sa_ge(&mut w, a, b);
+        return sa_gate(&mut w, 2, ge, 0);
+    }
+    if at(&s, pos, b">") {
+        let le: usize = sa_ge(&mut w, b, a);
+        return sa_gate(&mut w, 2, le, 0);
+    }
+    return 0;
+}
+
+// No record invariant is assumed. Read each distinct projection as a
+// fresh full-range variable. The two declarations share those variables
+// only after they resolve to the same nominal type and field offsets.
+// The actual and model guards may differ. Check all four combinations,
+// including the infeasible pairs, against the original postcondition.
+fn decision_cases(s: &[u8], w: &mut [u64; 65535], body: &[u64], model: &[u64]) -> bool {
+    if body.len() != 12 || model.len() != 12 || body[2] != model[2] || body[4] != model[4]
+        || body[5] != model[5] || body[10] == 0 { return false; }
+    let left: usize = sa_input(&mut w, 5);
+    let bound: usize = sa_input(&mut w, 6);
+    let x: usize = sa_input(&mut w, 6);
+    let zero: usize = sa_literal(&mut w, 0, 6);
+    let c: usize = sa_literal(&mut w, number_value(&s, body[9] as usize), 5);
+    let d: usize = sa_literal(&mut w, number_value(&s, model[9] as usize), 5);
+    if left == 0 || bound == 0 || x == 0 || zero == 0 || c == 0 || d == 0 { return false; }
+    let actual: usize = decision_compare(&s, &mut w, body[6] as usize, left, c);
+    let expected: usize = decision_compare(&s, &mut w, model[6] as usize, left, d);
+    let other: usize = sa_gate(&mut w, 2, actual, 0);
+    let opposite: usize = sa_gate(&mut w, 2, expected, 0);
+    let domain: usize = sa_ge(&mut w, x, zero);
+    if actual == 0 || expected == 0 || other == 0 || opposite == 0 || domain == 0 { return false; }
+    let initial: u64 = w[2];
+    for i in 0usize..2 {
+        for j in 0usize..2 {
+            w[2] = initial;
+            let mut hit: usize = actual;
+            let mut arm: usize = expected;
+            if i == 1 { hit = other; }
+            if j == 1 { arm = opposite; }
+            if !sa_assume(&mut w, hit) || !sa_assume(&mut w, arm) { return false; }
+            let result_word: usize = decision_compare(&s, &mut w, body[7 + i] as usize, x, bound);
+            let required: usize = decision_compare(&s, &mut w, model[7 + j] as usize, x, bound);
+            let total: usize = sa_gate(&mut w, 3, domain, required);
+            let valid: usize = sa_eq(&mut w, result_word, total);
+            if result_word == 0 || required == 0 || total == 0 || valid == 0
+                || !sa_claim(&mut w, body[10] as usize, 2, valid) { return false; }
+        }
+    }
+    w[2] = initial;
+    return true;
+}
+
+pub fn decision_goals(s: &[u8], w: &mut [u64; 65535], name: usize, specs: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    if name >= specs || param_type(&s, name, 1) != 6 || param_type(&s, name, 2) != 0
+        || result_type(&s, name) != 2 || function_effects(&empty[0..0], &s, name) != 0 { return false; }
+    let mut code: [u64; 12] = [0; 12];
+    let accepted: bool = decision_read(&s, name,
+        b"(R: T, N: usize) -> bool ensures result == M(R, N as int) { if R.G Q K { N A R.F } else { N B R.F } }", &mut code);
+    if !accepted || code[3] == 0 || code[10] == 0 { return false; }
+    let target: usize = spec_target(&empty[0..0], &s, name, code[3] as usize);
+    if target < specs || target >= s.len() || !same_module(&empty[0..0], &s, name, target)
+        || !same_token(&s, target, code[3] as usize) { return false; }
+    let mut model: [u64; 12] = [0; 12];
+    let read: bool = decision_predicate(&s, target, &mut model);
+    if !read { return false; }
+    return decision_cases(&s, &mut w, &code, &model);
+}
+
+// Shared reads do not assume an invariant on an owned buffer. Its size
+// places no bound on a separate word, even if it is called "used".
+pub fn view_record_end(s: &[u8], first: usize) -> usize {
+    if !at(&s, first, b"pub") || !at(&s, next(&s, first), b"struct") { return 0; }
+    let name: usize = record_name(&s, first);
+    if name >= s.len() || name != next(&s, next(&s, first)) { return 0; }
+    let open: usize = next(&s, name);
+    let close: usize = closing(&s, open);
+    if !at(&s, open, b"{") || close >= s.len() { return 0; }
+    let mut p: usize = next(&s, open);
+    let mut seen: bool = false;
+    while p < close
+        decreases close - p
+    {
+        let last: usize = p;
+        if at(&s, p, b"pub") { p = next(&s, p); }
+        let colon: usize = next(&s, p);
+        let ty: usize = next(&s, colon);
+        if !ident(&s, p) || !at(&s, colon, b":") || record_field(&s, name + 100, p) != p { return 0; }
+        let mut comma: usize = next(&s, ty);
+        if at(&s, ty, b"usize") {
+            seen = true;
+        } else {
+            let semi: usize = next(&s, comma);
+            let length: usize = next(&s, semi);
+            let stop: usize = next(&s, length);
+            if !at(&s, ty, b"[") || !at(&s, comma, b"u8") || !at(&s, semi, b";")
+                || !at(&s, stop, b"]") || closing(&s, ty) != stop || number_type(&s, length) == 0
+                || number_value(&s, length) == 0 || number_value(&s, length) > 65535
+                || array_len(&s, ty) != number_value(&s, length) { return 0; }
+            comma = next(&s, stop);
+        }
+        if !at(&s, comma, b",") { return 0; }
+        p = next(&s, comma);
+        if p <= last { return 0; }
+    }
+    if p != close || !seen { return 0; }
+    return next(&s, close);
+}
+
+// Match one shared parameter independently on each side. A field is
+// identified by its declaration in the companion, not by its spelling.
+// The two scalar slots hold either that declaration or a literal token.
+fn view_term(s: &[u8], name: usize, code: usize, post: bool, slots: &mut [u64; 4]) -> bool {
+    let open: usize = next(&s, name);
+    let arg: usize = next(&s, open);
+    let colon: usize = next(&s, arg);
+    let marker: usize = next(&s, colon);
+    let ty: usize = next(&s, marker);
+    let close: usize = next(&s, ty);
+    let arrow: usize = next(&s, close);
+    let ret: usize = next(&s, arrow);
+    let start: usize = next(&s, ret);
+    if !at(&s, open, b"(") || !ident(&s, arg) || at(&s, arg, b"result") || same_token(&s, arg, name)
+        || !at(&s, colon, b":") || !at(&s, marker, b"&") || !ident(&s, ty)
+        || !same_token(&s, ty, code - 100) || type_code(&s, ty) != code || type_code(&s, marker) != code + 100000000
+        || !at(&s, close, b")") || !at(&s, arrow, b"->") || !at(&s, ret, b"usize") { return false; }
+    let mut p: usize = next(&s, start);
+    let mut which: usize = 0;
+    if post {
+        let op: usize = next(&s, p);
+        if !at(&s, start, b"ensures") || !at(&s, p, b"result") || !decision_op(&s, op) { return false; }
+        slots[2] = start as u64;
+        slots[3] = op as u64;
+        p = next(&s, op);
+        which = 1;
+    } else if !at(&s, start, b"{") || start != body_start(&s, name) { return false; }
+    if at(&s, p, b"0") || at(&s, p, b"1") || at(&s, p, b"65535") {
+        slots[which] = p as u64;
+    } else {
+        let dot: usize = next(&s, p);
+        let member: usize = next(&s, dot);
+        if !same_token(&s, p, arg) || lookup(&s, name, p, p) != arg
+            || !at(&s, dot, b".") || !ident(&s, member) { return false; }
+        let field: usize = record_field(&s, code, member);
+        if field >= s.len() || !at(&s, param_annotation(&s, field), b"usize") { return false; }
+        slots[which] = field as u64;
+        p = member;
+    }
+    let last: usize = next(&s, p);
+    if post { return at(&s, last, b";"); }
+    return at(&s, last, b"}") && last == closing(&s, start);
+}
+
+// Only shared projections may use this path after a spelling collision.
+// A package with imports, references to the disputed name, or calls
+// cannot use it. Keep sa_contract unchanged for every other proof rule.
+fn view_contract(s: &[u8], name: usize, specs: usize) -> usize {
+    let ordinary: usize = sa_contract(&s, name, specs);
+    if ordinary != 0 { return ordinary; }
+    if name >= specs || specs >= s.len() { return 0; }
+    let empty: [u64; 1] = [0; 1];
+    let mut p: usize = skip(&s, 0);
+    let mut prior: usize = s.len();
+    let mut before: usize = s.len();
+    let mut bodies: usize = 0;
+    let mut contracts: usize = 0;
+    let mut selected: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let item: usize = next(&s, p);
+        if item <= p || at(&s, p, b"use") || at(&s, p, b"as") || at(&s, p, b"::")
+            || (at(&s, p, b"(") && !at(&s, before, b"fn"))
+            || (same_token(&s, p, name) && !at(&s, prior, b"fn")) { return 0; }
+        if at(&s, p, b"fn") {
+            let open: usize = next(&s, item);
+            if !ident(&s, item) || !at(&s, open, b"(") { return 0; }
+            if at(&s, item, b"main") {
+                let close: usize = next(&s, open);
+                let body: usize = next(&s, close);
+                if item >= specs || !at(&s, close, b")") || !at(&s, body, b"{")
+                    || !at(&s, next(&s, body), b"}") { return 0; }
+            } else {
+                // Each implementation goes through view_goals. Each
+                // companion must resolve back to its own implementation.
+                let ty: usize = param_type(&s, item, 0);
+                let owner: usize = find_fn(&empty[0..0], &s, item);
+                if !at(&s, prior, b"pub") || ty < 100000100 || ty > 116777316
+                    || param_type(&s, item, 1) != 0 || result_type(&s, item) != 6
+                    || owner >= specs || !same_module(&empty[0..0], &s, item, owner)
+                    || (item < specs && item != owner) { return 0; }
+                if same_token(&s, name, item) {
+                    if item < specs {
+                        bodies += 1;
+                    } else {
+                        contracts += 1;
+                        if owner == name {
+                            if selected != 0 { return 0; }
+                            selected = item;
+                        }
+                    }
+                }
+            }
+        }
+        before = prior;
+        prior = p;
+        p = item;
+    }
+    if bodies < 2 || contracts != bodies { return 0; }
+    return selected;
+}
+
+pub fn view_goals(s: &[u8], w: &mut [u64; 65535], name: usize, specs: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    let ty: usize = param_type(&s, name, 0);
+    if ty < 100000100 || ty > 116777316 || result_type(&s, name) != 6 || param_type(&s, name, 1) != 0
+        || function_effects(&empty[0..0], &s, name) != 0 { return false; }
+    let code: usize = ty - 100000000;
+    let decl: usize = code - 100;
+    let contract_name: usize = view_contract(&s, name, specs);
+    if name >= specs || contract_name < specs || contract_name >= s.len() || decl < specs || decl >= s.len()
+        || !same_module(&empty[0..0], &s, name, decl) || !same_module(&empty[0..0], &s, name, contract_name)
+        || !same_token(&s, name, contract_name) { return false; }
+    let mut parts: [u64; 4] = [0; 4];
+    let left: bool = view_term(&s, name, code, false, &mut parts);
+    if !left { return false; }
+    let right: bool = view_term(&s, contract_name, code, true, &mut parts);
+    if !right || parts[0] == 0 || parts[1] == 0 { return false; }
+    let first: usize = parts[0] as usize;
+    let second: usize = parts[1] as usize;
+    let mut actual: usize = 0;
+    let mut expected: usize = 0;
+    if at(&s, first, b"0") || at(&s, first, b"1") || at(&s, first, b"65535") {
+        actual = sa_literal(&mut w, number_value(&s, first), 6);
+    } else {
+        actual = sa_input(&mut w, 6);
+    }
+    if first == second {
+        expected = actual;
+    } else if at(&s, second, b"0") || at(&s, second, b"1") || at(&s, second, b"65535") {
+        expected = sa_literal(&mut w, number_value(&s, second), 6);
+    } else {
+        expected = sa_input(&mut w, 6);
+    }
+    if actual == 0 || expected == 0 { return false; }
+    let claim: usize = decision_compare(&s, &mut w, parts[3] as usize, actual, expected);
+    if claim == 0 { return false; }
+    return sa_claim(&mut w, parts[2] as usize, 2, claim);
+}

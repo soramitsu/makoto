@@ -1,0 +1,208 @@
+// Build the Core of a small function by hand and compare it with the Core
+// that the Rust front end (revision 48cecfbf) printed for
+//
+//   fn f(p: u8, q: bool) -> u8 {
+//       let x = p & 7u8;
+//       if q { x } else { p }
+//   }
+//
+// The other tests cover blocks, aliases, scopes and graphs. The graphs are
+// those of the unit tests of shimenawa.rs.
+use diag::Span;
+use fr_body::Body;
+use fr_state::Env;
+use fr_state::text;
+use fr_state::ty0;
+use fr_state::ty1;
+
+fn passed(r: Option<bool>) -> bool { match r { Some(ok) => ok, None => false, } }
+fn at(lo: usize, hi: usize) -> Span { diag::span(0, lo, hi) }
+
+// `let dst = source;`, the last statement of a branch.
+fn give(e: &mut Env, b: &mut Body, dst: u64, source: u64, place: Span) uses alloc {
+    let value = fr_core::copied(&mut e, source);
+    let rv = fr_core::pick(&mut e, core_ids::RVALUE_USE, value);
+    let s = fr_core::let_stmt(&mut e, dst, rv, place);
+    fr_body::emit(&mut b, s);
+}
+
+fn core_of_a_function_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let main = text(&mut e, b"main");
+    let m = fr_state::add_module(&mut e, main);
+    let mut b = fr_body::body(fr_state::ctx(m, syn_ast::ROLE_IMPL), fr_body::KIND_FN);
+    let byte = ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    let truth = ty0(&mut e, core_ids::TY_BOOL);
+    let p_name = text(&mut e, b"p");
+    let q_name = text(&mut e, b"q");
+    let x_name = text(&mut e, b"x");
+    let p = fr_body::add_param(&mut b, p_name, byte, core_ids::PARAMMODE_VALUE as usize, at(5, 10));
+    let q = fr_body::add_param(&mut b, q_name, truth, core_ids::PARAMMODE_VALUE as usize, at(12, 19));
+
+    // let x = p & 7u8;
+    let whole = fr_body::open(&mut b);
+    let seven = text(&mut e, b"7");
+    let lhs = fr_core::copied(&mut e, p);
+    let value = fr_core::int_value(&mut e, core_ids::INTTY_U8, seven);
+    let rhs = fr_core::constant(&mut e, value);
+    let rv = fr_core::rv_binary(&mut e, core_ids::BINOP_BITAND, lhs, rhs);
+    let x = fr_body::add_local(&mut b, x_name, byte, false, false, at(37, 38));
+    fr_body::bind_local(&mut b, x_name, x);
+    let s = fr_core::let_stmt(&mut e, x, rv, at(33, 49));
+    fr_body::emit(&mut b, s);
+
+    // if q { x } else { p }
+    let joined = fr_body::temp(&mut b, byte, at(54, 75));
+    let mark = fr_body::open(&mut b);
+    give(&mut e, &mut b, joined, x, at(61, 62));
+    let yes = fr_body::close(&mut e, &mut b, mark);
+    let mark = fr_body::open(&mut b);
+    give(&mut e, &mut b, joined, p, at(72, 73));
+    let no = fr_body::close(&mut e, &mut b, mark);
+    assert yes.reachable && no.reachable;
+    let cond = fr_core::copied(&mut e, q);
+    let s = fr_core::if_stmt(&mut e, cond, yes.block, no.block, at(54, 75));
+    fr_body::emit(&mut b, s);
+    let given = fr_core::copied(&mut e, joined);
+    let s = fr_core::return_stmt(&mut e, given + 1, at(54, 75));
+    fr_body::emit(&mut b, s);
+
+    let all = fr_body::close(&mut e, &mut b, whole);
+    let block = all.block;
+    let last = fr_core::number_block(&mut e, block, 0);
+    assert last == 5;
+    let locals = fr_body::local_list(&mut e, &b);
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Func")?;
+    let f_name = text(&mut e, b"f");
+    let name = fr_state::core_name(&mut e, main, f_name);
+    let one = fr_core::pair(&mut e, p, core_ids::PARAMMODE_VALUE);
+    let two = fr_core::pair(&mut e, q, core_ids::PARAMMODE_VALUE);
+    let both = [one, two];
+    let params = fr_state::core_list(&mut e, &both);
+    let place = fr_state::core_span(&mut e, at(0, 77));
+    let mut fields = [0u64; 18];
+    fields[core_ids::FUNC_BODY] = fr_core::some(block);
+    fields[core_ids::FUNC_LOCALS] = locals;
+    fields[core_ids::FUNC_NAME] = name;
+    fields[core_ids::FUNC_PARAMS] = params;
+    fields[core_ids::FUNC_RET] = byte;
+    fields[core_ids::FUNC_SPAN] = place;
+    let f = fr_state::node(&mut e, &fields);
+    let out = image::encode(&s, ty, &e.img, f)?;
+    Some(std::byte_index::compare(&out, b"{\"body\":[{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"BitAnd\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"7\"}}}}}}},\"site\":0,\"span\":{\"file\":0,\"hi\":49,\"lo\":33}},{\"kind\":{\"If\":{\"cond\":{\"Copy\":1},\"else_block\":[{\"kind\":{\"Let\":{\"dst\":3,\"rv\":{\"Use\":{\"Copy\":0}}}},\"site\":3,\"span\":{\"file\":0,\"hi\":73,\"lo\":72}}],\"then_block\":[{\"kind\":{\"Let\":{\"dst\":3,\"rv\":{\"Use\":{\"Copy\":2}}}},\"site\":2,\"span\":{\"file\":0,\"hi\":62,\"lo\":61}}]}},\"site\":1,\"span\":{\"file\":0,\"hi\":75,\"lo\":54}},{\"kind\":{\"Return\":{\"value\":{\"Copy\":3}}},\"site\":4,\"span\":{\"file\":0,\"hi\":75,\"lo\":54}}],\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"locals\":[{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"p\",\"shadow\":0}},\"span\":{\"file\":0,\"hi\":10,\"lo\":5},\"ty\":{\"Int\":\"U8\"}},{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"q\",\"shadow\":0}},\"span\":{\"file\":0,\"hi\":19,\"lo\":12},\"ty\":\"Bool\"},{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"x\",\"shadow\":0}},\"span\":{\"file\":0,\"hi\":38,\"lo\":37},\"ty\":{\"Int\":\"U8\"}},{\"ghost\":false,\"mutable\":false,\"origin\":{\"Temp\":0},\"span\":{\"file\":0,\"hi\":75,\"lo\":54},\"ty\":{\"Int\":\"U8\"}}],\"name\":{\"module\":\"main\",\"name\":\"f\"},\"params\":[{\"local\":0,\"mode\":\"Value\"},{\"local\":1,\"mode\":\"Value\"}],\"public\":false,\"requires\":[],\"ret\":{\"Int\":\"U8\"},\"span\":{\"file\":0,\"hi\":77,\"lo\":0},\"test\":false}") == 0)
+}
+#[test]
+fn a_function_body_is_the_expected_core() uses alloc { assert passed(core_of_a_function_body()); }
+
+fn shadow_numbers_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = fr_body::body(fr_state::ctx(0, syn_ast::ROLE_IMPL), fr_body::KIND_FN);
+    let ty = ty0(&mut e, core_ids::TY_BOOL);
+    let first = fr_state::number(&mut e, 0);
+    let param = fr_body::add_param(&mut b, first, ty, core_ids::PARAMMODE_VALUE as usize, at(1, 2));
+    let mark = fr_body::scope_mark(&b);
+    // Shadow the parameter before the index exists, grow it several times,
+    // then rebind every name after leaving its scope.
+    let count = 160usize;
+    for pass in 0usize..3 {
+        for i in 0usize..count {
+            let name = fr_state::number(&mut e, i);
+            let l = fr_body::add_local(&mut b, name, ty, false, false, at(3, 4));
+            fr_body::bind_local(&mut b, name, l);
+        }
+        fr_body::scope_reset(&mut b, mark);
+    }
+    let locals = fr_body::local_list(&mut e, &b);
+    assert param == 0 && fr_core::size(&e, locals) == 1 + 3 * count;
+    for pass in 0usize..3 {
+        for i in 0usize..count {
+            let row = fr_core::item(&e, locals, 1 + pass * count + i);
+            let origin = fr_core::at(&e, row, core_ids::LOCALDECL_ORIGIN);
+            assert fr_core::variant(&e, origin) == core_ids::LOCALORIGIN_SOURCE;
+            let source = fr_core::content(&e, origin);
+            let expected = if i == 0 { pass + 1 } else { pass };
+            assert fr_core::at(&e, source, core_ids::SOURCEORIGIN_SHADOW) == expected as u64;
+        }
+    }
+    Some(true)
+}
+#[test]
+fn shadow_numbers_survive_scope_resets() uses alloc { assert passed(shadow_numbers_body()); }
+
+fn scopes_and_aliases_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let main = text(&mut e, b"main");
+    let m = fr_state::add_module(&mut e, main);
+    let mut b = fr_body::body(fr_state::ctx(m, syn_ast::ROLE_IMPL), fr_body::KIND_FN);
+    let byte = ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    let x = text(&mut e, b"x");
+    let y = text(&mut e, b"y");
+    let first = fr_body::add_local(&mut b, x, byte, false, true, at(1, 2));
+    fr_body::bind_local(&mut b, x, first);
+    let mark = fr_body::scope_mark(&b);
+    let second = fr_body::add_local(&mut b, x, byte, false, false, at(3, 4));
+    fr_body::bind_local(&mut b, x, second);
+    fr_body::bind_poisoned(&mut b, y);
+    let found = fr_body::lookup(&b, x) - 1;
+    assert fr_body::var_kind(&b, found) == fr_body::VAR_LOCAL && fr_body::var_number(&b, found) == second as usize;
+    let lost = fr_body::lookup(&b, y) - 1;
+    assert fr_body::var_kind(&b, lost) == fr_body::VAR_POISONED;
+    fr_body::scope_reset(&mut b, mark);
+    let found = fr_body::lookup(&b, x) - 1;
+    assert fr_body::var_number(&b, found) == first as usize && fr_body::lookup(&b, y) == 0;
+
+    // A check repeated inside a block does not hold after it. One that held
+    // before the block still does.
+    let place = fr_core::local(&mut e, first);
+    let outer = fr_body::add_alias(&mut b, place, byte, true, 0, 1);
+    let stale = fr_body::add_alias(&mut b, place, byte, true, 0, 0);
+    let from = fr_body::open(&mut b);
+    b.reachable = false;
+    fr_body::set_alias_valid(&mut b, stale, 1);
+    let inner = fr_body::close(&mut e, &mut b, from);
+    assert !inner.reachable && b.reachable && fr_body::emitted(&b) == 0;
+    Some(fr_body::alias_valid(&b, outer) == 1 && fr_body::alias_valid(&b, stale) == 0)
+}
+#[test]
+fn scopes_blocks_and_aliases_nest() uses alloc { assert passed(scopes_and_aliases_body()); }
+
+fn same(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[test]
+fn cycles_are_ordered_by_their_first_member() uses alloc {
+    let mut g = fr_flow::graph();
+    let rows = [2usize, 4, 99, 3, 99, 2, 4, 99, 1, 99, 0, 1, 99, 0, 1, 5, 77, 99];
+    let mut i = 0usize;
+    fr_flow::begin(&mut g);
+    while i < rows.len() {
+        if rows[i] == 99 { if i + 1 < rows.len() { fr_flow::begin(&mut g); } } else { fr_flow::edge(&mut g, rows[i]); }
+        i += 1;
+    }
+    let found = fr_flow::cycles(&g);
+    let expected = [3usize, 0, 2, 4, 2, 1, 3];
+    assert same(&found, &expected);
+}
+
+#[test]
+fn a_long_chain_ends_in_a_cycle() uses alloc {
+    let mut g = fr_flow::graph();
+    let n = 20000usize;
+    let mut i = 0usize;
+    while i < n {
+        fr_flow::begin(&mut g);
+        if i + 1 < n { fr_flow::edge(&mut g, i + 1); } else { fr_flow::edge(&mut g, n - 2); }
+        i += 1;
+    }
+    let found = fr_flow::cycles(&g);
+    let expected = [2usize, n - 2, n - 1];
+    assert same(&found, &expected);
+}

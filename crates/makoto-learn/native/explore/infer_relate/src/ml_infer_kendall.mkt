@@ -1,0 +1,175 @@
+use ml_infer::{Alternative, Caution, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_counts::{put_exact, put_normal, wide};
+use ml_infer_orders::{inversions, sign_sums};
+use ml_real::NAN;
+use ml_stats::present_pairs;
+use ml_stats_kendall::{Kendall, dense_ranks, kendall};
+use ml_stats_order::sorted;
+use ml_stats_sums::{difference, number};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+use ml_vec::{filled, push};
+
+/// The largest numbers of observations for the exact distributions, with ties in one variable
+/// at most and in both.
+const LARGEST: usize = 33;
+const LARGEST_TIED: usize = 12;
+
+/// The sizes of the groups of equal values, and what they add up to.
+struct Groups {
+    sizes: Vec<usize>,
+    tied: usize,
+    a: u128,
+    b: u128,
+    c: u128,
+}
+
+fn close(g: &mut Groups, t: usize, keep: bool) -> Result<(), Error>
+    uses alloc
+{
+    if t > 1 {
+        let w = t as% u128;
+        let pairs = w *% (w -% 1);
+        g.tied = g.tied +% t;
+        g.a = g.a +% pairs *% (2 *% w +% 5);
+        g.b = g.b +% pairs;
+        g.c = g.c +% pairs *% (w -% 2);
+    }
+    if keep && t > 0 {
+        push(&mut g.sizes, t)?;
+    }
+    Ok(())
+}
+
+fn groups(xs: &[f64], keep: bool) -> Result<Groups, Error>
+    uses alloc
+{
+    let v = sorted(&xs)?;
+    let mut g = Groups { sizes: vec_new(), tied: 0, a: 0, b: 0, c: 0 };
+    let mut t: usize = 0;
+    let n = v.len();
+    for i in 0..n
+        invariant v.len() == n
+    {
+        if i > 0 && v[i - 1] != v[i] {
+            close(&mut g, t, keep)?;
+            t = 0;
+        }
+        t = t +% 1;
+    }
+    close(&mut g, t, keep)?;
+    Ok(g)
+}
+
+/// The variance of `S`.
+fn variance(n: usize, x: &Groups, y: &Groups) -> Pair {
+    let m = n as% u128;
+    let pairs = m *% (m -% 1);
+    // Below 0 when both variables have large groups of equal values.
+    let first = pair_div(difference(wide(pairs *% (2 *% m +% 5)), wide(x.a +% y.a)), number(18));
+    let second = pair_div(pair_mul(wide(x.b), wide(y.b)), wide(2 *% pairs));
+    if n < 3 {
+        return pair_add(first, second);
+    }
+    let triples = wide(9 *% pairs *% (m -% 2));
+    let third = pair_div(pair_mul(wide(x.c), wide(y.c)), triples);
+    pair_add(pair_add(first, second), third)
+}
+
+fn as_sizes(ranks: &[u32]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..ranks.len() {
+        push(&mut v, ranks[i] as usize)?;
+    }
+    Ok(v)
+}
+
+fn put_exact_of(
+    r: &mut Test,
+    k: &Kendall,
+    n: usize,
+    x: &Groups,
+    y: &Groups,
+    ys: &[f64],
+    side: Alternative,
+) -> Result<(), Error>
+    uses alloc
+{
+    if x.tied > 0 && y.tied > 0 {
+        let dense = dense_ranks(&ys)?;
+        let ranks = as_sizes(&dense)?;
+        let pairs = n *% (n -% 1);
+        let mut counts = filled(pairs +% 1, 0u128)?;
+        sign_sums(&mut counts, &x.sizes, &ranks)?;
+        let at = (pairs / 2) as% u64 +% k.concordant -% k.discordant;
+        put_exact(&mut r, &counts, at as% usize, side);
+        return Ok(());
+    }
+    // Without ties in one variable every pair that the other does not tie counts, and the number
+    // of concordant pairs has the distribution of the number of inversions.
+    let pairs = k.concordant +% k.discordant;
+    let mut counts = filled(pairs as% usize +% 1, 0u128)?;
+    if x.tied > 0 {
+        inversions(&mut counts, &x.sizes);
+    } else {
+        inversions(&mut counts, &y.sizes);
+    }
+    put_exact(&mut r, &counts, k.concordant as% usize, side);
+    Ok(())
+}
+
+pub fn kendall_test(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let k = kendall(&xs, &ys)?;
+    let n = xs.len();
+    let small = n <= LARGEST;
+    let x = groups(&xs, small)?;
+    let y = groups(&ys, small)?;
+    let within = n <= LARGEST_TIED || (small && (x.tied == 0 || y.tied == 0));
+    let is_exact = match o.method {
+        Method::Asymptotic => false,
+        _ => within,
+    };
+    let refused = match o.method {
+        Method::Exact => !within,
+        _ => false,
+    };
+    if refused {
+        return Err(Error::Limit);
+    }
+    let mut plain_options = options();
+    plain_options.alternative = o.alternative;
+    plain_options.continuity = o.continuity;
+    let mut r = blank(Kind::Kendall, plain_options);
+    let positive = k.concordant >= k.discordant;
+    let size = if positive { k.concordant -% k.discordant } else { k.discordant -% k.concordant };
+    let s = wide(size as% u128);
+    let signed = if positive { s } else { Pair { hi: -s.hi, lo: -s.lo } };
+    r.statistic = signed.hi;
+    r.effect = k.tau;
+    r.estimate = k.tau;
+    r.effect_kind = Effect::Correlation;
+    r.level = NAN;
+    r.first = n;
+    r.tied = x.tied +% y.tied;
+    if is_exact {
+        r.reference = Reference::Exact;
+        put_exact_of(&mut r, &k, n, &x, &y, &ys, o.alternative)?;
+        return Ok(r);
+    }
+    // Half of `S` changes in steps of 1.
+    let v = variance(n, &x, &y);
+    let quarter = Pair { hi: 0.25 * v.hi, lo: 0.25 * v.lo };
+    put_normal(&mut r, Pair { hi: 0.5 * signed.hi, lo: 0.5 * signed.lo }, quarter, plain_options);
+    if n <= LARGEST_TIED {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn kendall_test_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = kendall_test(&p.first, &p.second, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}

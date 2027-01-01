@@ -1,0 +1,183 @@
+use ml_geometry::drawable;
+
+pub fn rgb(r: f64, g: f64, b: f64) -> Rgba {
+    Rgba { r: r, g: g, b: b, a: 1.0 }
+}
+
+pub fn hex(code: u32) -> Rgba {
+    rgb(
+        (code / 65536 % 256) as f64 / 255.0,
+        (code / 256 % 256) as f64 / 255.0,
+        (code % 256) as f64 / 255.0,
+    )
+}
+
+pub fn grey(level: f64) -> Rgba {
+    rgb(level, level, level)
+}
+
+pub fn faded(color: Rgba, a: f64) -> Rgba {
+    Rgba { r: color.r, g: color.g, b: color.b, a: a }
+}
+
+pub fn pen(color: Rgba, width: f64) -> Stroke {
+    Stroke {
+        color: color,
+        width: width,
+        cap: Cap::Butt,
+        join: Join::Miter,
+        miter: 4.0,
+        dash: solid(),
+    }
+}
+
+pub fn solid() -> Dash {
+    Dash { lengths: [0.0; 6], count: 0, phase: 0.0 }
+}
+
+pub fn dashed(lengths: &[f64], phase: f64) -> Dash {
+    let mut kept: [f64; 6] = [0.0; 6];
+    let n: usize = if lengths.len() < 6 { lengths.len() } else { 6 };
+    for i in 0..n {
+        kept[i] = lengths[i];
+    }
+    Dash { lengths: kept, count: n, phase: phase }
+}
+
+pub fn fill(color: Rgba) -> Style {
+    Style { fill: Some(Fill { color: color, rule: Rule::NonZero }), stroke: None }
+}
+
+pub fn stroke(color: Rgba, width: f64) -> Style {
+    line(pen(color, width))
+}
+
+pub fn line(with: Stroke) -> Style {
+    Style { fill: None, stroke: Some(with) }
+}
+
+pub fn outlined(inside: Rgba, with: Stroke) -> Style {
+    Style { fill: Some(Fill { color: inside, rule: Rule::NonZero }), stroke: Some(with) }
+}
+
+/// `x` between 0 and 1. NaN stays NaN.
+fn unit(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0;
+    }
+    if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn clamped(color: Rgba) -> Option<Rgba> {
+    let c = Rgba { r: unit(color.r), g: unit(color.g), b: unit(color.b), a: unit(color.a) };
+    // Finite components have a finite sum, and a NaN is not equal to itself.
+    let sum = c.r + c.g + c.b + c.a;
+    if sum == sum { Some(c) } else { None }
+}
+
+pub fn cleaned(style: Style) -> Option<Style> {
+    let mut out = Style { fill: None, stroke: None };
+    if let Some(f) = style.fill {
+        let Some(color) = clamped(f.color) else {
+            return None;
+        };
+        if color.a > 0.0 {
+            out.fill = Some(Fill { color: color, rule: f.rule });
+        }
+    }
+    if let Some(s) = style.stroke {
+        let Some(color) = clamped(s.color) else {
+            return None;
+        };
+        if !(s.width >= 0.0) || !drawable(s.width) || !drawable(s.miter) {
+            return None;
+        }
+        let Some(dash) = cleaned_dash(&s.dash) else {
+            return None;
+        };
+        if color.a > 0.0 && s.width > 0.0 {
+            let mut kept = s;
+            kept.color = color;
+            kept.miter = if s.miter < 1.0 { 1.0 } else { s.miter };
+            kept.dash = dash;
+            out.stroke = Some(kept);
+        }
+    }
+    Some(out)
+}
+
+fn cleaned_dash(d: &Dash) -> Option<Dash> {
+    if d.count == 0 {
+        return Some(solid());
+    }
+    if d.count > 6 || !drawable(d.phase) {
+        return None;
+    }
+    let mut total: f64 = 0.0;
+    for i in 0..d.count {
+        if !(d.lengths[i] >= 0.0) || !drawable(d.lengths[i]) {
+            return None;
+        }
+        total += d.lengths[i];
+    }
+    if total < 0.001 {
+        return Some(solid());
+    }
+    // An odd pattern repeats after two rounds. PDF and PostScript want a phase that is not
+    // negative.
+    let period = if d.count % 2 == 1 { 2.0 * total } else { total };
+    let phase = d.phase - period * f64_floor(d.phase / period);
+    Some(Dash { lengths: d.lengths, count: d.count, phase: phase })
+}
+
+fn same_color(a: Rgba, b: Rgba) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+fn same_stroke(a: &Stroke, b: &Stroke) -> bool {
+    if !same_color(a.color, b.color) || a.width != b.width || a.miter != b.miter {
+        return false;
+    }
+    if a.cap != b.cap || a.join != b.join {
+        return false;
+    }
+    if a.dash.count != b.dash.count || a.dash.phase != b.dash.phase {
+        return false;
+    }
+    for i in 0..6usize {
+        if a.dash.lengths[i] != b.dash.lengths[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same(a: &Style, b: &Style) -> bool {
+    match a.fill {
+        Some(f) => match b.fill {
+            Some(g) => {
+                if f.rule != g.rule || !same_color(f.color, g.color) {
+                    return false;
+                }
+            }
+            None => {
+                return false;
+            }
+        },
+        None => {
+            if let Some(_) = b.fill {
+                return false;
+            }
+        }
+    }
+    match a.stroke {
+        Some(s) => match b.stroke {
+            Some(t) => same_stroke(&s, &t),
+            None => false,
+        },
+        None => match b.stroke {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}

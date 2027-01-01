@@ -1,0 +1,53 @@
+; An occurrence starts at a local leaf and follows either child edge
+; to a parent. Neither the arena nor a cached maximum enters this path.
+(def ZzEdges (-> (-> BiT Prop) Prop)
+  (fn P (-> BiT Prop)
+    (Pi k BiK s (-> BiI BiI) x BiT y BiT
+      (-> (Or (P x) (P y)) (P (BiFork k s x y))))))
+(def ZzOccurs (-> BiI BiT Prop)
+  (fn i BiI t BiT
+    (Pi P (-> BiT Prop)
+      (-> (P (BiV i)) (ZzEdges P) (P t)))))
+(def ZzLocals (-> BiT BiI Prop)
+  (fn t BiT n BiI (Pi i BiI (-> (ZzOccurs i t) (BiLe i n)))))
+
+; The stored free maximum is zero at both kinds of nonlocal leaf.
+; At a fork each child occurrence also occurs in the whole row.
+(thm ZzBound
+  (Pi t BiT l BiI f BiI n BiI
+    (-> (BiRow t l f) (BiNat n) (ZzLocals t n) (BiLt f (BiS n))))
+  (fn t BiT l BiI f BiI n BiI
+      row (BiRow t l f) nat (BiNat n) locals (ZzLocals t n)
+    (let Q (fn a BiT b BiI c BiI (-> (ZzLocals a n) (BiLe c n)))
+      (BiUp f n
+        (row Q
+          (fn a BiA bounded (ZzLocals (BiAtom a) n) nat)
+          (fn i BiI num (BiNat i) bounded (ZzLocals (BiV i) n)
+            (bounded i (fn P (-> BiT Prop) here (P (BiV i)) up (ZzEdges P) here)))
+          (fn i BiI num (BiNat i) bounded (ZzLocals (BiB i) n) nat)
+          (fn k BiK s (-> BiI BiI) x BiT y BiT a BiI b BiI u BiI v BiI w BiI m BiI g BiI
+              first (Q x a u) second (Q y b v) trim (BiTrim s b w)
+              loose (BiMax a w m) free (BiMax u v g) bounded (ZzLocals (BiFork k s x y) n)
+            (BiMaxBound u v g n free
+              (first (fn i BiI path (ZzOccurs i x)
+                (bounded i (fn P (-> BiT Prop) here (P (BiV i)) up (ZzEdges P)
+                  (up k s x y (inl (P x) (P y) (path P here up)))))))
+              (second (fn i BiI path (ZzOccurs i y)
+                (bounded i (fn P (-> BiT Prop) here (P (BiV i)) up (ZzEdges P)
+                  (up k s x y (inr (P x) (P y) (path P here up)))))))))
+          locals)))))
+
+; LzFree connects the structural row to offsets three and four.
+(thm ZzOlder
+  (Pi view CxView safe JzSafe tree KzMap idx JwIndex addr JzAddr h RwAddr n BiI
+    (-> (LzFree view safe tree idx addr) (safe h) (BiNat n)
+        (Pi t MsWord (-> (KzSeen view h t) (ZzLocals (tree h t) n)))
+        (Pi t MsWord (-> (KzSeen view h t)
+          (BiLt (idx (h (addr h (BiS (FgThird (idx t)))))) (BiS n))))))
+  (fn view CxView safe JzSafe tree KzMap idx JwIndex addr JzAddr
+      h RwAddr n BiI free (LzFree view safe tree idx addr) ready (safe h) nat (BiNat n)
+      all (Pi t MsWord (-> (KzSeen view h t) (ZzLocals (tree h t) n)))
+      t MsWord seen (KzSeen view h t)
+    (let F (FbAt (addr h) h) (let q (FgThird (idx t))
+      (ZzBound (tree h t) (idx (F q)) (idx (F (BiS q))) n
+        (free h t ready seen) nat (all t seen))))))

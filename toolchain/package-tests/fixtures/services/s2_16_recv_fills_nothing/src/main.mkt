@@ -1,0 +1,29 @@
+// Soundness fixture S2-16 (kotowari/09-services.md §4; ch. 04 §9.8, §9.12 H3 and H5): a
+// program that sends one byte over loopback and assumes `os_recv` received it. The
+// contract of `os_recv(h, out, start, n, d)` gives `0 <= cr <= n` and an unconstrained
+// window `out[start .. start + n)`, nothing about its content: the peer's behaviour is
+// input, and two calls are never related.
+//
+// An unsound implementation whose host contracts over-promise (content equal to what was
+// sent, or a buffer filled to `n`) would prove the assertion; at run time any peer, or a
+// short read, falsifies it.
+//
+// Required: exactly one obligation open, `assert` in `main`, marked `<-`.
+
+fn main()
+    uses net
+{
+    let l: i64 = os_listen(b"127.0.0.1", 9, 0, 1);
+    let port: i64 = os_local_port(l);
+    if 1 <= port && port <= 65535 {
+        let c: i64 = os_connect(b"127.0.0.1", 9, port as u16, 1000);
+        let s: i64 = os_accept(l, u64::MAX);
+        let sent: i64 = os_send(c, b"A", 0, 1, u64::MAX);
+        let mut out: [u8; 8] = [0u8; 8];
+        let n: i64 = os_recv(s, &mut out, 0, 8, u64::MAX);
+        if n >= 1 {
+            let k: usize = (n - 1) as usize;
+            assert out[k] == 65; // <- assert
+        }
+    }
+}

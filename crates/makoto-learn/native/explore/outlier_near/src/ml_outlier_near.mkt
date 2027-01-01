@@ -1,0 +1,183 @@
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{build, nearest_own};
+use ml_outlier::{Rule, above, complete_rows, given_threshold, spread};
+use ml_outlier_reach::{Means, Near, all_finite, last_ones, means_of, near, scores_of};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+pub fn factor_cut_default() -> Cut {
+    Cut::At(1.5)
+}
+
+pub fn distance_cut_default() -> Cut {
+    Cut::Share(0.05)
+}
+
+/// `xs[i] = 1 / xs[i]`.
+fn invert(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = if xs[i] == 0.0 { INFINITY } else { 1.0 / xs[i] };
+    }
+}
+
+/// The factors with the means and sizes that they come from.
+struct Factors {
+    scores: Vec<f64>,
+    reach: Vec<f64>,
+    density: Vec<f64>,
+    sizes: Vec<usize>,
+}
+
+fn gathered(v: Near, parts: Means, scores: Vec<f64>) -> Factors
+    ensures result.scores.len() == scores.len()
+{
+    let mut own = v;
+    let mut m = parts;
+    invert(&mut m.values);
+    let reach = mem_replace(&mut own.reach, vec_new());
+    let density = mem_replace(&mut m.values, vec_new());
+    let sizes = mem_replace(&mut m.sizes, vec_new());
+    Factors { scores: scores, reach: reach, density: density, sizes: sizes }
+}
+
+fn factors(x: &Matrix, k: usize, metric: &Metric, how: Method) -> Result<Factors, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.scores.len() == x.rows,
+        Err(_) => true,
+    }
+{
+    let v = near(&x, k, &metric, how, x.rows)?;
+    let m = means_of(&v, &x)?;
+    match scores_of(&v, &x, &m.values) {
+        Ok(s) => Ok(gathered(v, m, s)),
+        Err(e) => Err(e),
+    }
+}
+
+/// `n` is the number of rows.
+fn joined(f: Flagged, parts: Factors, n: usize) -> Local
+    requires covers(f, n as int)
+    ensures covers(result.flagged, n as int)
+{
+    let mut own = parts;
+    let reach = mem_replace(&mut own.reach, vec_new());
+    let density = mem_replace(&mut own.density, vec_new());
+    let sizes = mem_replace(&mut own.sizes, vec_new());
+    Local { flagged: f, reach: reach, density: density, neighbours: sizes }
+}
+
+pub fn local_outlier_factor(x: &Matrix, k: usize, metric: &Metric, how: Method, cut: Cut) -> Result<
+    Local,
+    Error,
+> {
+    let mut parts = factors(&x, k, &metric, how)?;
+    let scores = mem_replace(&mut parts.scores, vec_new());
+    let t = given_threshold(cut, &scores)?;
+    let f = above(Rule::LocalOutlierFactor(k), scores, cut, t, None)?;
+    Ok(joined(f, parts, x.rows))
+}
+
+/// Lay values of the rows `kept` over all rows.
+fn scatter(from: &[f64], kept: &[usize], to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..kept.len()
+        invariant to.len() == old(to).len()
+    {
+        if i < from.len() && kept[i] < to.len() {
+            to[kept[i]] = from[i];
+        }
+    }
+}
+
+fn scatter_sizes(from: &[usize], kept: &[usize], to: &mut [usize])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..kept.len()
+        invariant to.len() == old(to).len()
+    {
+        if i < from.len() && kept[i] < to.len() {
+            to[kept[i]] = from[i];
+        }
+    }
+}
+
+/// The parts of `l`, which speaks about the rows `kept`, laid over `n` rows. No scores.
+fn widened(l: &Local, kept: &[usize], n: usize) -> Result<Factors, Error>
+    uses alloc
+{
+    let mut reach = filled(n, NAN)?;
+    scatter(&l.reach, &kept, &mut reach);
+    let mut density = filled(n, NAN)?;
+    scatter(&l.density, &kept, &mut density);
+    let mut sizes = filled(n, 0usize)?;
+    scatter_sizes(&l.neighbours, &kept, &mut sizes);
+    Ok(Factors { scores: vec_new(), reach: reach, density: density, sizes: sizes })
+}
+
+fn laid_over(l: &Local, kept: &[usize], n: usize) -> Result<Local, Error>
+    uses alloc
+    ensures match result {
+        Ok(o) => covers(o.flagged, n as int),
+        Err(_) => true,
+    }
+{
+    let parts = widened(&l, &kept, n)?;
+    match spread(&l.flagged, &kept, n) {
+        Ok(f) => Ok(joined(f, parts, n)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn local_outlier_factor_present(
+    x: &Matrix,
+    k: usize,
+    metric: &Metric,
+    how: Method,
+    cut: Cut,
+) -> Result<Local, Error> {
+    let kept = complete_rows(&x)?;
+    let part = take_rows(&x, &kept)?;
+    let l = local_outlier_factor(&part, k, &metric, how, cut)?;
+    laid_over(&l, &kept, x.rows)
+}
+
+pub fn neighbour_distance(x: &Matrix, k: usize, metric: &Metric, how: Method, cut: Cut) -> Result<
+    Flagged,
+    Error,
+> {
+    if k == 0 || k >= x.rows {
+        return Err(Error::Domain);
+    }
+    let ix = build(&x, &metric, how)?;
+    let r = nearest_own(&ix, k, false)?;
+    if r.k != k {
+        return Err(Error::Shape);
+    }
+    let mut scores = filled(x.rows, 0.0)?;
+    let mut tied = filled(x.rows, false)?;
+    last_ones(&r.distances, x.rows, k, k, &mut scores, &mut tied);
+    if !all_finite(&scores) {
+        return Err(Error::Domain);
+    }
+    let t = given_threshold(cut, &scores)?;
+    above(Rule::NeighbourDistance(k), scores, cut, t, None)
+}
+
+pub fn neighbour_distance_present(
+    x: &Matrix,
+    k: usize,
+    metric: &Metric,
+    how: Method,
+    cut: Cut,
+) -> Result<Flagged, Error> {
+    let kept = complete_rows(&x)?;
+    let part = take_rows(&x, &kept)?;
+    let f = neighbour_distance(&part, k, &metric, how, cut)?;
+    spread(&f, &kept, x.rows)
+}

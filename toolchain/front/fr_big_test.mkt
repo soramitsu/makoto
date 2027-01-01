@@ -1,0 +1,136 @@
+// Exact integers. The faults are those of the constants in tests/reject.rs of
+// the Rust front end and the domains of kotowari/01, 6.1.
+use core_ids::INTTY_I128;
+use core_ids::INTTY_I32;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_I8;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_U16;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+
+fn same(t: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_big::write(&mut out, fr_big::read(&t));
+    std::byte_index::compare(&out, &t) == 0
+}
+
+#[test]
+fn decimals_are_read_and_written() uses alloc {
+    assert same(b"0") && same(b"7") && same(b"-1") && same(b"1000000000000000000") && same(b"999999999999999999");
+    assert same(b"-123456789012345678901234567890000000000000000000001") && same(b"340282366920938463463374607431768211456");
+}
+
+// Both sides of each power of ten up to 10^400, where the pieces of the
+// conversions end.
+#[test]
+fn long_decimals_are_read_and_written() uses alloc {
+    let mut nines: Vec<u8> = vec_new();
+    let mut power: Vec<u8> = vec_new();
+    fr_state::put(&mut power, b"1");
+    while nines.len() < 400 {
+        fr_state::put(&mut nines, b"9");
+        fr_state::put(&mut power, b"0");
+        assert same(&nines) && same(&power);
+        assert fr_big::read(&nines) + 1 == fr_big::read(&power);
+    }
+}
+
+#[test]
+fn operators_stop_at_their_domain() {
+    assert fr_big::fault(syn_ast::OP_ADD, INTTY_U8, 255, 1) == fr_big::OVERFLOW;
+    assert fr_big::fault(syn_ast::OP_ADD, INTTY_U8, 254, 1) == fr_big::FINE;
+    assert fr_big::fault(syn_ast::OP_DIV, INTTY_I32, 1, 0) == fr_big::DIVISION_BY_ZERO;
+    assert fr_big::fault(syn_ast::OP_DIV, INTTY_I8, -128, -1) == fr_big::DIVISION_OVERFLOW;
+    assert fr_big::fault(syn_ast::OP_REM, INTTY_I8, -128, -1) == fr_big::DIVISION_OVERFLOW;
+    assert fr_big::fault(syn_ast::OP_SHL, INTTY_U32, 1, 32) == fr_big::SHIFT_AMOUNT;
+    assert fr_big::fault(syn_ast::OP_SHL, INTTY_U8, 128, 1) == fr_big::SHIFT_OVERFLOW;
+    assert fr_big::fault(syn_ast::OP_EQ, INTTY_U8, 1, 1) == fr_big::NOT_ARITHMETIC;
+}
+
+#[test]
+fn values_wrap_and_round_as_in_the_language() {
+    assert fr_big::wrap(INTTY_U8, 300) == 44 && fr_big::wrap(INTTY_I8, 200) == -56 && fr_big::wrap(INTTY_I8, -129) == 127;
+    assert fr_big::greatest(INTTY_U128) == 340282366920938463463374607431768211455;
+    assert fr_big::least(INTTY_I128) == -170141183460469231731687303715884105728;
+    assert fr_big::apply(syn_ast::OP_DIV, INTTY_I8, -7, 2) == -3 && fr_big::apply(syn_ast::OP_REM, INTTY_I8, -7, 2) == -1;
+    assert fr_big::euclid_div(-7, 2) == -4 && fr_big::euclid_mod(-7, 2) == 1;
+    assert fr_big::euclid_div(-7, -2) == 4 && fr_big::euclid_mod(-7, -2) == 1;
+    assert fr_big::apply(syn_ast::OP_SHR, INTTY_I8, -7, 1) == -4 && fr_big::apply(syn_ast::OP_SHL_WRAP, INTTY_U8, 129, 1) == 2;
+    assert fr_big::apply(syn_ast::OP_BIT_XOR, INTTY_I8, -1, 1) == -2 && fr_big::bit_not(INTTY_U8, 1) == 254;
+}
+
+// The cases of the tests in src/consts.rs of the Rust front end.
+fn gives(op: usize, w: u64, a: BigInt, b: BigInt, value: BigInt) -> bool {
+    fr_big::fault(op, w, a, b) == fr_big::FINE && fr_big::apply(op, w, a, b) == value
+}
+fn stops(op: usize, w: u64, a: BigInt, b: BigInt) -> bool { fr_big::fault(op, w, a, b) != fr_big::FINE }
+
+#[test]
+fn checked_and_wrapping_arithmetic() {
+    assert gives(syn_ast::OP_ADD, INTTY_U8, 200, 55, 255) && stops(syn_ast::OP_ADD, INTTY_U8, 200, 56);
+    assert gives(syn_ast::OP_ADD_WRAP, INTTY_U8, 200, 56, 0) && gives(syn_ast::OP_SUB_WRAP, INTTY_U8, 0, 1, 255);
+    assert gives(syn_ast::OP_MUL_WRAP, INTTY_I8, -128, -1, -128) && stops(syn_ast::OP_MUL, INTTY_I8, -128, -1);
+    assert gives(syn_ast::OP_MUL_WRAP, INTTY_U64, 18446744073709551615, 18446744073709551615, 1);
+    assert stops(syn_ast::OP_SUB, INTTY_U64, 0, 1);
+}
+
+#[test]
+fn truncating_division_and_its_domain() {
+    assert gives(syn_ast::OP_DIV, INTTY_I32, -7, 2, -3) && gives(syn_ast::OP_REM, INTTY_I32, -7, 2, -1);
+    assert gives(syn_ast::OP_DIV, INTTY_I32, 7, -2, -3) && gives(syn_ast::OP_REM, INTTY_I32, 7, -2, 1);
+    assert stops(syn_ast::OP_DIV, INTTY_I32, 1, 0) && stops(syn_ast::OP_REM, INTTY_I32, -2147483648, -1);
+    assert gives(syn_ast::OP_DIV, INTTY_U32, 4294967295, 1, 4294967295);
+    assert fr_big::euclid_div(-7, 3) == -3 && fr_big::euclid_mod(-7, 3) == 2;
+    assert fr_big::euclid_div(7, -2) == -3 && fr_big::euclid_mod(7, -2) == 1;
+    assert fr_big::euclid_div(-7, -2) == 4 && fr_big::euclid_mod(-7, -2) == 1;
+}
+
+#[test]
+fn shifts_and_bitwise() {
+    assert gives(syn_ast::OP_SHL, INTTY_U8, 1, 7, 128) && stops(syn_ast::OP_SHL, INTTY_U8, 2, 7) && stops(syn_ast::OP_SHL, INTTY_U8, 1, 8);
+    assert gives(syn_ast::OP_SHL_WRAP, INTTY_U8, 3, 7, 128) && gives(syn_ast::OP_SHR, INTTY_I64, -7, 1, -4);
+    assert gives(syn_ast::OP_SHR, INTTY_U32, 2147483648, 31, 1) && stops(syn_ast::OP_SHR, INTTY_U32, 1, 32);
+    assert gives(syn_ast::OP_BIT_AND, INTTY_I8, -1, 15, 15) && gives(syn_ast::OP_BIT_OR, INTTY_I8, -128, 1, -127);
+    assert gives(syn_ast::OP_BIT_XOR, INTTY_U16, 61680, 255, 61455);
+    assert fr_big::bit_not(INTTY_U8, 0) == 255 && fr_big::bit_not(INTTY_I32, 0) == -1;
+    assert fr_big::wrap(INTTY_I8, 128) == -128 && fr_big::wrap(INTTY_U16, -1) == 65535;
+}
+
+// An operator that stops exactly where `value` is outside low..=high.
+fn as_in_the_model(op: usize, w: u64, a: i64, c: i64, value: i64, low: i64, high: i64) -> bool {
+    if value < low || value > high { return stops(op, w, a as BigInt, c as BigInt); }
+    gives(op, w, a as BigInt, c as BigInt, value as BigInt)
+}
+fn every_byte(w: u64, low: i64, high: i64) -> i64 {
+    let others = [low, -1, 0, 1, 2, 7, high];
+    let mut checked = 0i64;
+    let mut a = low;
+    while a <= high {
+        let mut k = 0usize;
+        while k < 7 {
+            let c = others[k];
+            k += 1;
+            if c < low { continue; }
+            assert as_in_the_model(syn_ast::OP_ADD, w, a, c, a + c, low, high);
+            assert as_in_the_model(syn_ast::OP_SUB, w, a, c, a - c, low, high);
+            assert as_in_the_model(syn_ast::OP_MUL, w, a, c, a * c, low, high);
+            let mut sum = a + c;
+            if sum > high { sum -= 256; }
+            if sum < low { sum += 256; }
+            assert gives(syn_ast::OP_ADD_WRAP, w, a as BigInt, c as BigInt, sum as BigInt);
+            checked += 1;
+            if c == 0 || low < 0 && a == low && c == -1 { continue; }
+            assert gives(syn_ast::OP_DIV, w, a as BigInt, c as BigInt, (a / c) as BigInt);
+            assert gives(syn_ast::OP_REM, w, a as BigInt, c as BigInt, (a % c) as BigInt);
+        }
+        a += 1;
+    }
+    checked
+}
+#[test]
+fn every_byte_agrees_with_a_model() {
+    assert every_byte(INTTY_U8, 0, 255) == 256 * 6;
+    assert every_byte(INTTY_I8, -128, 127) == 256 * 7;
+}

@@ -1,0 +1,234 @@
+use ml_buffer::Buffer;
+use ml_pdf_file::put_reference;
+use ml_png::Color;
+use ml_scene::Pixels;
+use ml_text::Span;
+use ml_vec::{filled, product};
+
+pub fn embed(file: &mut File, image: &Image, samples: &[u8], level: Level) -> Result<
+    Embedded,
+    Error,
+> {
+    match image.pixels {
+        Pixels::Rgb => {
+            let n = plane(&mut file, &image, &samples, None, level)?;
+            Ok(Embedded { object: n, masked: false })
+        }
+        Pixels::Rgba => {
+            let Some(cells) = product(image.width, image.height) else {
+                return Err(Error::Shape);
+            };
+            if cells > samples.len() / 4 {
+                return Err(Error::Shape);
+            }
+            let Some(bytes) = product(cells, 3) else {
+                return Err(Error::Shape);
+            };
+            let mut colors = filled(bytes, 0u8)?;
+            let mut alphas = filled(cells, 0u8)?;
+            let clear = divide(&samples, cells, &mut colors, &mut alphas)?;
+            if !clear {
+                let n = plane(&mut file, &image, &colors, None, level)?;
+                return Ok(Embedded { object: n, masked: false });
+            }
+            let mask = grey_plane(&mut file, &image, &alphas, level)?;
+            let n = plane(&mut file, &image, &colors, Some(mask), level)?;
+            Ok(Embedded { object: n, masked: true })
+        }
+    }
+}
+
+/// Take samples of four bytes apart. The result is whether one of them is not opaque.
+fn divide(samples: &[u8], cells: usize, colors: &mut [u8], alphas: &mut [u8]) -> Result<
+    bool,
+    Error,
+> {
+    if cells > samples.len() / 4 || colors.len() / 3 != cells || alphas.len() != cells {
+        return Err(Error::Shape);
+    }
+    let mut clear = false;
+    for i in 0..cells
+        invariant colors.len() / 3 == cells
+        invariant alphas.len() == cells
+    {
+        colors[i * 3] = samples[i * 4];
+        colors[i * 3 + 1] = samples[i * 4 + 1];
+        colors[i * 3 + 2] = samples[i * 4 + 2];
+        let a = samples[i * 4 + 3];
+        alphas[i] = a;
+        if a < 255 {
+            clear = true;
+        }
+    }
+    Ok(clear)
+}
+
+/// Whether red, green and blue are equal everywhere.
+fn is_grey(samples: &[u8]) -> bool {
+    for i in 0..samples.len() / 3 {
+        if samples[i * 3] != samples[i * 3 + 1] || samples[i * 3] != samples[i * 3 + 2] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every third sample.
+fn thirds(samples: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out = filled(samples.len() / 3, 0u8)?;
+    pick_thirds(&samples, &mut out);
+    Ok(out)
+}
+
+fn pick_thirds(samples: &[u8], out: &mut [u8])
+    requires out.len() == samples.len() / 3
+{
+    for i in 0..out.len()
+        invariant out.len() == samples.len() / 3
+    {
+        out[i] = samples[i * 3];
+    }
+}
+
+/// Write the colours of an image, three bytes for each sample.
+fn plane(
+    file: &mut File,
+    image: &Image,
+    samples: &[u8],
+    mask: Option<usize>,
+    level: Level,
+) -> Result<usize, Error>
+    uses alloc
+{
+    let mut choice = ml_png::options();
+    choice.level = level;
+    if is_grey(&samples) {
+        let grey = thirds(&samples)?;
+        let png = ml_png::encode(&grey, image.width, image.height, Color::Grey, &choice)?;
+        return put_image(&mut file, &image, &png, mask);
+    }
+    let png = ml_png::encode(&samples, image.width, image.height, Color::Rgb, &choice)?;
+    put_image(&mut file, &image, &png, mask)
+}
+
+/// Write a mask, one byte for each sample. A mask may not have a table of colours.
+fn grey_plane(file: &mut File, image: &Image, samples: &[u8], level: Level) -> Result<usize, Error>
+    uses alloc
+{
+    let mut choice = ml_png::options();
+    choice.level = level;
+    choice.palette = false;
+    let png = ml_png::encode(&samples, image.width, image.height, Color::Grey, &choice)?;
+    put_image(&mut file, &image, &png, None)
+}
+
+/// The parts of a PNG file that a PDF image takes over unchanged: the compressed rows with
+/// their filters, and the table of colours.
+#[derive(Copy)]
+struct Parts {
+    depth: u8,
+    kind: u8,
+    colors: Span,
+    data: Span,
+}
+
+/// Find the parts. `ml_png` writes one chunk of data, and the colours before it.
+fn parts(png: &[u8]) -> Option<Parts> {
+    if png.len() < 33 {
+        return None;
+    }
+    let depth = png[24];
+    let kind = png[25];
+    let mut colors = Span { start: 0, end: 0 };
+    let mut at: usize = 33;
+    while at < png.len() && png.len() - at >= 12
+        invariant 33 <= at
+        decreases png.len() - at
+    {
+        let n = length(png[at], png[at + 1], png[at + 2], png[at + 3]);
+        if n > png.len() - at - 12 {
+            return None;
+        }
+        let body = Span { start: at + 8, end: at + 8 + n };
+        // `P` of PLTE and `ID` of IDAT.
+        if png[at + 4] == 80 {
+            colors = body;
+        }
+        if png[at + 4] == 73 && png[at + 5] == 68 {
+            return Some(Parts { depth: depth, kind: kind, colors: colors, data: body });
+        }
+        at = at + n + 12;
+    }
+    None
+}
+
+fn length(a: u8, b: u8, c: u8, d: u8) -> usize {
+    (a as usize) * 16777216 + (b as usize) * 65536 + (c as usize) * 256 + (d as usize)
+}
+
+fn is_inside(s: Span, n: usize) -> bool
+    ensures result ==> s.start <= s.end && s.end <= n
+{
+    s.start <= s.end && s.end <= n
+}
+
+/// Write an image object from the PNG file with the same samples.
+fn put_image(file: &mut File, image: &Image, png: &[u8], mask: Option<usize>) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+{
+    let Some(p) = parts(&png) else {
+        return Err(Error::Shape);
+    };
+    if !is_inside(p.colors, png.len()) || !is_inside(p.data, png.len()) {
+        return Err(Error::Shape);
+    }
+    let mut d = Buffer::new();
+    d.text("/Type /XObject /Subtype /Image /Width ");
+    d.uint(image.width as u64);
+    d.text(" /Height ");
+    d.uint(image.height as u64);
+    d.text(" /ColorSpace ");
+    match p.kind {
+        0 => d.text("/DeviceGray"),
+        3 => put_colors(&mut d, &png[p.colors.start..p.colors.end]),
+        _ => d.text("/DeviceRGB"),
+    }
+    d.text(" /BitsPerComponent ");
+    d.uint(p.depth as u64);
+    if image.smooth {
+        d.text(" /Interpolate true");
+    }
+    if let Some(n) = mask {
+        d.text(" /SMask ");
+        put_reference(&mut d, n);
+    }
+    d.text(" /DecodeParms << /Predictor 15 /Colors ");
+    d.byte(if p.kind == 2 { 51 } else { 49 });
+    d.text(" /BitsPerComponent ");
+    d.uint(p.depth as u64);
+    d.text(" /Columns ");
+    d.uint(image.width as u64);
+    d.text(" >>");
+    let entries = d.finish()?;
+    let n = file.reserve();
+    file.packed(n, &entries, &png[p.data.start..p.data.end]);
+    Ok(n)
+}
+
+/// A colour space of numbered colours, as a string of hexadecimal digits.
+fn put_colors(d: &mut Buffer, colors: &[u8])
+    uses alloc
+{
+    d.text("[/Indexed /DeviceRGB ");
+    d.uint(((colors.len() / 3) as u64) -% 1);
+    d.text(" <");
+    for i in 0..colors.len() {
+        d.hex(colors[i] as u64, 2);
+    }
+    d.text(">]");
+}

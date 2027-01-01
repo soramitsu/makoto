@@ -1,0 +1,45 @@
+// A connection on 127.0.0.1, plain or over TLS.
+
+pub fn after(ms: u64) -> u64 uses time {
+    let now = os_steady_ms();
+    if now < 0 { ms } else { now as u64 + ms }
+}
+
+pub fn passed(deadline: u64) -> bool uses time {
+    let now = os_steady_ms();
+    now >= 0 && now as u64 >= deadline
+}
+
+/// Send all bytes. False when the connection failed.
+pub fn send(handle: i64, data: &[u8]) -> bool uses net, time {
+    let until = after(20000);
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let n = os_send(handle, &data, at, data.len() - at, until);
+        if n <= 0 { return false; }
+        at += n as usize;
+    }
+    true
+}
+
+/// What one read gave.
+pub struct Read {
+    pub bytes: Vec<u8>,
+    /// The other side closed the connection, or it failed.
+    pub closed: bool,
+}
+
+/// Read what comes within `ms`.
+pub fn receive(handle: i64, ms: u64) -> Read uses net, time, alloc {
+    let mut piece = [0u8; 32768];
+    let mut bytes: Vec<u8> = vec_new();
+    let until = after(ms);
+    let n = os_recv(handle, &mut piece, 0, 32768, until);
+    // ETIMEDOUT on macOS and on Linux.
+    if n == -60 || n == -110 { return Read { bytes: bytes, closed: false }; }
+    if n <= 0 { return Read { bytes: bytes, closed: true }; }
+    let kept = std::bytes::append(&mut bytes, &piece[0..n as usize]);
+    return Read { bytes: bytes, closed: !kept };
+}

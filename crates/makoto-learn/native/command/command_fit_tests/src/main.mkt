@@ -1,0 +1,441 @@
+mod cmd_fault;
+mod cmd_frame;
+mod cmd_host;
+mod cmd_json;
+mod cmd_options;
+mod cmd_order;
+mod cmd_row;
+mod cmd_sha256;
+mod cmd_table;
+mod cmd_utf8;
+mod cmd_value;
+mod learn_config;
+mod ml_buffer;
+mod ml_error;
+mod ml_text;
+mod ml_vec;
+
+use cmd_host::{
+    Class,
+    Contents,
+    Destination,
+    Opened,
+    Tried,
+    attempt,
+    destination,
+    finish,
+    format,
+    freeze,
+    hello,
+    open,
+    publish,
+    read,
+    refuse,
+    run,
+    usage,
+};
+use cmd_options::{Options, parse, put_target};
+use cmd_row::{integer, outcome, put_integer};
+use cmd_sha256::put_source;
+use cmd_table::{Table, decode, needs_exact};
+use cmd_value::{put_bool, put_key, put_list, put_map, put_null, put_text, put_uint};
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_text::equal;
+
+/// Fit the table `[[0,10],[31,10],[32,75],[96,75],[255,75]]` with one split. The program shows how
+/// a learner uses `cmd_host`, and a test compares what it publishes with the learner written in
+/// Rust. The interface and the record of the search are written out here.
+fn main() -> u8
+    uses io, alloc
+{
+    let done = command();
+    match done {
+        Ok(_) => 0,
+        Err(e) => if e == Error::Memory { 4 } else { 3 },
+    }
+}
+
+fn command() -> Result<(), Error>
+    uses io, alloc
+{
+    let request = hello()?;
+    let mut why = Buffer::new();
+    let parsed = parse(&request.arguments, &mut why);
+    let o = match parsed {
+        Some(o) => o,
+        None => {
+            let reason = why.finish()?;
+            return usage(&reason);
+        }
+    };
+    if o.examples == 0 || o.examples >= request.arguments.len() {
+        return finish(Class::Unported);
+    }
+    let file = read(&request.arguments[o.examples], 16777216)?;
+    let bytes = match file {
+        Contents::Bytes(s) => s,
+        _ => {
+            return fail("cannot read --examples", "");
+        }
+    };
+    // This is the last chance to leave the command to the learner written in Rust.
+    if needs_exact(&bytes) {
+        return finish(Class::Unported);
+    }
+    let place = destination()?;
+    let path = match place {
+        Destination::Free(path) => path,
+        Destination::Refused(path, reason) => {
+            let mut b = Buffer::new();
+            b.text("invalid output ");
+            b.text(&path);
+            b.text(": ");
+            let start = b.finish()?;
+            return fail(&start, &reason);
+        }
+        Destination::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let opened = open()?;
+    match opened {
+        Opened::Stopped(class) => {
+            return finish(class);
+        }
+        Opened::Package(_) => {}
+    }
+    let mut reason = Buffer::new();
+    let table = decode(&bytes, &mut reason);
+    match table {
+        Some(t) => fit(&request.arguments, &o, &t, &path),
+        None => {
+            let text = reason.finish()?;
+            fail("--examples: ", &text)
+        }
+    }
+}
+
+/// Print why the command fails and end it.
+fn fail(start: &[u8], end: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&start);
+    b.text(&end);
+    let message = b.finish()?;
+    refuse(&message)?;
+    finish(Class::Failure)
+}
+
+/// The tree with one node.
+#[derive(Copy)]
+struct Split {
+    threshold: i64,
+    left: i64,
+    right: i64,
+}
+
+/// Split where the label changes. The rows are in order.
+fn split_at(t: &Table) -> Option<Split> {
+    if t.inputs != 1 || t.outputs != 1 || t.rows.len() != t.labels.len() || t.rows.len() == 0 {
+        return None;
+    }
+    for i in 1..t.rows.len()
+        invariant t.rows.len() == t.labels.len() && t.rows.len() > 0
+    {
+        if t.labels[i] != t.labels[0] {
+            return Some(Split { threshold: t.rows[i - 1], left: t.labels[0], right: t.labels[i] });
+        }
+    }
+    None
+}
+
+fn put_body(s: Split, b: &mut Buffer)
+    uses alloc
+{
+    b.text("{\n    (if (x0 as i64) <= ");
+    b.sint(s.threshold);
+    b.text("i64 { ");
+    b.sint(s.left);
+    b.text("i64 } else { ");
+    b.sint(s.right);
+    b.text("i64 }) as u8\n}");
+}
+
+const STEP: usize = 1;
+
+/// Fix the interface. The host stops with the class of a failure that it has reported.
+fn declare(stub: &[u8], sealed: &[u8]) -> Result<Option<Class>, Error>
+    uses io, alloc
+{
+    // The text goes out as the other learner writes it. The formatter breaks its line.
+    let canonical = format(&stub)?;
+    let broken = match canonical {
+        Some(s) => equal(&s, "pub fn predict(x0: u8) -> u8 {\n    unreachable\n}\n"),
+        None => false,
+    };
+    if !broken {
+        refuse("the host has another canonical format")?;
+        return Ok(Some(Class::Failure));
+    }
+    freeze(&stub, &sealed)
+}
+
+fn fit(args: &[Vec<u8>], o: &Options, t: &Table, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let split = match split_at(&t) {
+        Some(s) => s,
+        None => {
+            return fail("no feasible architecture", "");
+        }
+    };
+    let stopped = declare(
+        "pub fn predict(x0: u8) -> u8 { unreachable }",
+        "pub fn predict(x0: u8) -> u8\n    ensures x0 == 0 ==> result == 10\n    ensures x0 == 31 ==> result == 10\n    ensures x0 == 32 ==> result == 75\n    ensures x0 == 255 ==> result == 75;\n\nexample predict(0u8) admits 10u8;\nexample predict(0u8) forbids 0u8;\n",
+    )?;
+    match stopped {
+        Some(class) => {
+            return finish(class);
+        }
+        None => {}
+    }
+    let mut b = Buffer::new();
+    put_body(split, &mut b);
+    let body = b.finish()?;
+    let tried = attempt(&body, "", true)?;
+    let number = match tried {
+        Tried::Candidate(n) => n,
+        Tried::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let mut rows = Buffer::new();
+    for i in 0..t.rows.len() {
+        put_integer(&mut rows, t.rows[i], STEP);
+    }
+    let sent = rows.finish()?;
+    let results = run(number, t.count as u64, &sent)?;
+    let mut report = Buffer::new();
+    put_report(&o, &t, split, number, &results, &mut report);
+    let encoded = report.finish()?;
+    let mut b = Buffer::new();
+    b.text("examples → ");
+    put_target(&args, &o, &mut b);
+    b.text(" using tree\n");
+    b.uint(exact(&t, &results));
+    b.text(" exact out of ");
+    b.uint(t.count as u64);
+    b.text(" inputs, maximum error 0. Measured on labeled examples only.\n");
+    b.text("Checked package and learn.json written to ");
+    b.text(&path);
+    b.byte(10);
+    let text = b.finish()?;
+    let stopped = publish(number, &encoded, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+/// The number of rows that the candidate has right.
+fn exact(t: &Table, results: &[u8]) -> u64 {
+    let mut from: usize = 0;
+    let mut right: u64 = 0;
+    for i in 0..t.labels.len()
+        invariant right <= i as u64
+    {
+        match outcome(&results, from, STEP) {
+            None => {
+                return right;
+            }
+            Some(x) => {
+                if x.clean && integer(&results, x.at.start, STEP, false) == t.labels[i] {
+                    right += 1;
+                }
+                from = x.at.end;
+            }
+        }
+    }
+    right
+}
+
+fn work(t: &Table, results: &[u8]) -> u64 {
+    let mut from: usize = 0;
+    let mut steps: u64 = 0;
+    for i in 0..t.labels.len() {
+        match outcome(&results, from, STEP) {
+            None => {
+                return steps;
+            }
+            Some(x) => {
+                steps = steps +% x.steps;
+                from = x.at.end;
+            }
+        }
+    }
+    steps
+}
+
+/// The report for `publish`, an encoded map with ascending keys.
+fn put_report(o: &Options, t: &Table, s: Split, number: u64, results: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 7);
+    put_key(&mut b, "attempts");
+    put_list(&mut b, 1);
+    put_map(&mut b, 3);
+    put_key(&mut b, "accepted");
+    put_bool(&mut b, true);
+    put_key(&mut b, "optimization");
+    put_null(&mut b);
+    put_key(&mut b, "ranks");
+    put_list(&mut b, 1);
+    put_uint(&mut b, 0);
+    put_key(&mut b, "generated_target");
+    put_map(&mut b, 1);
+    put_key(&mut b, "contract");
+    put_text(&mut b, "observations");
+    put_key(&mut b, "model");
+    put_model(&t, s, &mut b);
+    put_key(&mut b, "optimize");
+    let mut goal = Buffer::new();
+    o.objective.name(&mut goal);
+    put_built(goal, &mut b);
+    put_count(&mut b, "selected_attempt", number);
+    put_key(&mut b, "selection");
+    put_text(&mut b, "static");
+    put_key(&mut b, "validation");
+    put_validation(&t, &results, &mut b);
+}
+
+fn put_count(b: &mut Buffer, key: &[u8], n: u64)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_uint(&mut b, n);
+}
+
+/// The contents of a buffer as text.
+fn put_built(from: Buffer, b: &mut Buffer)
+    uses alloc
+{
+    let done = from.finish();
+    match done {
+        Ok(s) => put_text(&mut b, &s),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+/// The name of a matrix with one column, as in the report of the other learner.
+fn put_column(values: &[i64], b: &mut Buffer)
+    uses alloc
+{
+    let mut json = Buffer::new();
+    for i in 0..values.len() {
+        json.byte(if i == 0 { 91 } else { 44 });
+        json.byte(91);
+        json.sint(values[i]);
+        json.byte(93);
+    }
+    json.byte(93);
+    let done = json.finish();
+    match done {
+        Ok(s) => {
+            let mut name = Buffer::new();
+            put_source(&s, &mut name);
+            put_built(name, &mut b);
+        }
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+fn put_validation(t: &Table, results: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 9);
+    put_count(&mut b, "candidate_steps", work(&t, &results));
+    put_count(&mut b, "exact", exact(&t, &results));
+    put_key(&mut b, "exhaustive");
+    put_bool(&mut b, false);
+    put_count(&mut b, "inputs", t.count as u64);
+    put_key(&mut b, "labels_digest");
+    put_column(&t.labels, &mut b);
+    put_count(&mut b, "max_error", 0);
+    put_key(&mut b, "rows_digest");
+    put_column(&t.rows, &mut b);
+    put_key(&mut b, "sampling");
+    put_text(&mut b, "examples");
+    put_count(&mut b, "total_error", 0);
+}
+
+fn put_score(b: &mut Buffer, key: &[u8], rows: u64)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_map(&mut b, 3);
+    put_count(&mut b, "exact", rows);
+    put_count(&mut b, "max_error", 0);
+    put_count(&mut b, "total_error", 0);
+}
+
+/// The model and the record of its search, in which every capacity gives the same tree.
+fn put_model(t: &Table, s: Split, b: &mut Buffer)
+    uses alloc
+{
+    let rows = t.count as u64;
+    put_map(&mut b, 10);
+    put_key(&mut b, "architecture");
+    put_text(&mut b, "tree");
+    put_key(&mut b, "family");
+    put_text(&mut b, "tree");
+    put_count(&mut b, "max_error", 0);
+    put_count(&mut b, "observations", rows);
+    put_count(&mut b, "refit_rows", rows);
+    put_count(&mut b, "selected_trial", 0);
+    put_count(&mut b, "training_rows", 4);
+    put_key(&mut b, "tree");
+    put_map(&mut b, 4);
+    put_count(&mut b, "feature", 0);
+    put_count(&mut b, "left", s.left as% u64);
+    put_count(&mut b, "right", s.right as% u64);
+    put_count(&mut b, "threshold", s.threshold as% u64);
+    put_key(&mut b, "trials");
+    // The bounded-error proposal follows the six depth limits. It finds
+    // the same split on this table, so its trial records a duplicate.
+    let capacities: [u64; 7] = [1, 2, 3, 4, 6, 8, 1];
+    put_list(&mut b, capacities.len());
+    for i in 0..capacities.len() {
+        put_map(&mut b, 9);
+        put_count(&mut b, "capacity", capacities[i]);
+        put_count(&mut b, "cost", 3);
+        put_key(&mut b, "family");
+        if i == 6 {
+            put_text(&mut b, "error-tree");
+        } else {
+            put_text(&mut b, "tree");
+        }
+        put_key(&mut b, "rank");
+        if i == 0 {
+            put_uint(&mut b, 0);
+        } else {
+            put_null(&mut b);
+        }
+        put_count(&mut b, "refit_rows", rows);
+        put_key(&mut b, "rejection");
+        if i == 0 {
+            put_null(&mut b);
+        } else {
+            put_text(&mut b, "duplicate model");
+        }
+        put_score(&mut b, "score", rows);
+        put_count(&mut b, "size", 39);
+        put_score(&mut b, "validation_before_refit", 1);
+    }
+    put_count(&mut b, "validation_rows", 1);
+}

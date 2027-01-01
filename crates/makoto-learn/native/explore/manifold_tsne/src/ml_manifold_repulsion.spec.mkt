@@ -1,0 +1,59 @@
+use ml_error::Error;
+
+/// The parts of the gradient of t-SNE that involve all pairs of places.
+///
+/// The places are stored by columns: `y` holds the first coordinate of all `n` points, then the
+/// second, and so on, `dims * n` numbers. Forces are stored in the same way. With
+/// `q_ij = 1 / (1 + |y_i - y_j|^2)` and `Z = sum q_ij` over ordered pairs of different points:
+///
+/// - attraction on `i`: `sum_j p_ij q_ij (y_i - y_j)`,
+/// - repulsion on `i`: `sum_j q_ij^2 (y_i - y_j)`, which is divided by `Z` later.
+
+/// What one pass over the pairs gives besides the forces.
+#[derive(Copy)]
+pub struct Pass {
+    /// `Z`.
+    pub z: f64,
+    /// `sum p_ij ln(1 + |y_i - y_j|^2)` over ordered pairs, or 0 when it was not asked for.
+    pub stretch: f64,
+}
+
+/// The repulsion between all pairs into `rep`, whose old contents do not matter. `h` is room for
+/// `n` numbers.
+///
+/// Point `i` meets the points `j < i`. Its own share is a sum in eight lanes, which are added in
+/// the order of `ml_vector::dot`, and each `j` receives its share at once. So every pair counts
+/// with the same bits in both of its points.
+pub fn repel(y: &[f64], n: usize, dims: usize, rep: &mut [f64], h: &mut [f64]) -> f64
+    ensures rep.len() == old(rep).len()
+    ensures h.len() == old(h).len();
+
+/// The attraction for a full symmetric table `p` of `n` rows into `att`, and the repulsion as in
+/// `repel`, in one pass over the pairs. `log` asks for `stretch`.
+pub fn both(
+    p: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    att: &mut [f64],
+    rep: &mut [f64],
+    h: &mut [f64],
+    log: bool,
+) -> Pass
+    ensures att.len() == old(att).len()
+    ensures rep.len() == old(rep).len()
+    ensures h.len() == old(h).len();
+
+/// The attraction for a symmetric table in compressed rows into `att`, a sum along each row.
+/// Returns `stretch`, or 0 when `log` is false.
+pub fn attract(
+    offsets: &[usize],
+    indices: &[usize],
+    ws: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    att: &mut [f64],
+    log: bool,
+) -> f64
+    ensures att.len() == old(att).len();

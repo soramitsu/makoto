@@ -1,0 +1,285 @@
+use ml_buffer::Buffer;
+use ml_font_face::Face;
+use ml_log::log10;
+use ml_plot_numbers::{decimal, form, write};
+use ml_plot_ruler::{extent_in, over, row, standing, wanted};
+use ml_plot_scale::{Scale, joined, place};
+use ml_real::{is_finite, max, min};
+
+/// Ten times the steps `q`, best first.
+const TENFOLD: [i64; 6] = [10, 50, 20, 25, 40, 30];
+
+/// The weights of simplicity, coverage, density and legibility.
+const SIMPLE: f64 = 0.25;
+const COVER: f64 = 0.2;
+const DENSE: f64 = 0.5;
+const LEGIBLE: f64 = 0.05;
+
+pub fn tick(s: &Steps, i: usize) -> f64 {
+    decimal(s.first +% (i as% i64) *% s.step, s.exponent)
+}
+
+pub fn spaced(range: Range, target: f64, held: Held) -> Steps {
+    let ruler = Ruler {
+        scale: Scale::Linear,
+        length: 0.0,
+        across: false,
+        face: Face::Helvetica,
+        size: 0.0,
+        gap: 0.0,
+        pitch: 0.0,
+    };
+    let none: Vec<Loaded> = vec_new();
+    let done = search(range, target, held, false, &none, &ruler);
+    match done {
+        Ok(s) => s,
+        Err(_) => none(),
+    }
+}
+
+pub fn legible(range: Range, held: Held, ruler: &Ruler) -> Result<Steps, Error> {
+    let none: Vec<Loaded> = vec_new();
+    legible_in(&none, range, held, &ruler)
+}
+
+pub fn legible_in(fonts: &[Loaded], range: Range, held: Held, ruler: &Ruler) -> Result<
+    Steps,
+    Error,
+> {
+    search(range, wanted(&ruler), held, true, &fonts, &ruler)
+}
+
+/// No tick, with the score that every candidate exceeds.
+fn none() -> Steps {
+    Steps { first: 0, step: 0, exponent: 0, count: 0, score: -2.0 }
+}
+
+/// What a search needs to know at every candidate.
+#[derive(Copy)]
+struct Goal {
+    low: f64,
+    high: f64,
+    target: f64,
+    held: Held,
+    /// Whether labels must have their space.
+    strict: bool,
+}
+
+fn search(
+    range: Range,
+    target: f64,
+    held: Held,
+    strict: bool,
+    fonts: &[Loaded],
+    ruler: &Ruler,
+) -> Result<Steps, Error>
+    uses alloc
+{
+    // Numbers near the largest one are divided by 10^10, so that no difference overflows.
+    let huge = max(f64_abs(range.low), f64_abs(range.high)) > 1e290;
+    let down: f64 = if huge { 1e10 } else { 1.0 };
+    let g = Goal {
+        low: min(range.low, range.high) / down,
+        high: max(range.low, range.high) / down,
+        target: if target >= 2.0 { target } else { 2.0 },
+        held: held,
+        strict: strict,
+    };
+    if !is_finite(g.low) || !is_finite(g.high) || !(g.high - g.low > 0.0) {
+        return Ok(none());
+    }
+    let lift: i32 = if huge { 10 } else { 0 };
+    let mut best = none();
+    let mut over = false;
+    // Without an accepted candidate the bound on simplicity ends the search at `j` = 14.
+    for j in 1..16i64 {
+        for i in 0..6usize {
+            let simple = 2.0 - i as f64 / 5.0 - j as% f64;
+            if SIMPLE * simple + COVER + DENSE + LEGIBLE < best.score {
+                over = true;
+                break;
+            }
+            best = counted(&g, j, TENFOLD[i], simple, best, lift, &fonts, &ruler)?;
+        }
+        if over {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+/// Go through the numbers of ticks for one step `j q`.
+fn counted(
+    g: &Goal,
+    j: i64,
+    tenfold: i64,
+    simple: f64,
+    so_far: Steps,
+    lift: i32,
+    fonts: &[Loaded],
+    ruler: &Ruler,
+) -> Result<Steps, Error>
+    uses alloc
+{
+    let mut best = so_far;
+    let q = tenfold as% f64 / 10.0;
+    for k in 2..100000i64 {
+        let n = k as% f64;
+        let dense = if n >= g.target { 2.0 - (n - 1.0) / (g.target - 1.0) } else { 1.0 };
+        if SIMPLE * simple + COVER + DENSE * dense + LEGIBLE < best.score {
+            break;
+        }
+        // No label is narrower than a digit or lower than one.
+        if g.strict && (n - 1.0) * (0.45 * ruler.size + ruler.gap) > ruler.length {
+            break;
+        }
+        let delta = (g.high - g.low) / (n + 1.0) / j as% f64 / q;
+        let start: i32 = f64_ceil(log10(delta)) as% i32;
+        for more in 0..64i32 {
+            let z: i32 = start +% more;
+            let step = decimal(j *% tenfold, z -% 1);
+            let cover = widest_cover(g.high - g.low, step * (n - 1.0));
+            if SIMPLE * simple + COVER * cover + DENSE * dense + LEGIBLE < best.score {
+                break;
+            }
+            best = started(&g, j, tenfold, k, z -% 1, step, best, lift, &fonts, &ruler)?;
+        }
+    }
+    Ok(best)
+}
+
+/// Go through the first ticks for one step and number of ticks.
+fn started(
+    g: &Goal,
+    j: i64,
+    tenfold: i64,
+    k: i64,
+    exponent: i32,
+    step: f64,
+    so_far: Steps,
+    lift: i32,
+    fonts: &[Loaded],
+    ruler: &Ruler,
+) -> Result<Steps, Error>
+    uses alloc
+{
+    let mut best = so_far;
+    let unit = decimal(tenfold, exponent);
+    let before = f64_floor(g.high / step);
+    let after = f64_ceil(g.low / step);
+    // Numbers of more than 15 digits have no exact multiple of the step.
+    if !(f64_abs(before) < 1e15) || !(f64_abs(after) < 1e15) {
+        return Ok(best);
+    }
+    let from: i64 = (before as% i64) *% j -% (k -% 1) *% j;
+    let to: i64 = (after as% i64) *% j;
+    if from > to {
+        return Ok(best);
+    }
+    let last: i64 = if to > from +% 100000 { from +% 100000 } else { to };
+    let mut at: i64 = from;
+    while at <= last && at < i64::MAX
+        decreases i64::MAX - at
+    {
+        let s = scored(&g, j, tenfold, k, exponent, at, unit);
+        if s.score > best.score {
+            let mut fine = true;
+            if g.strict {
+                fine = clear(&s, &g, &fonts, &ruler)?;
+            }
+            if fine {
+                best = s;
+                best.exponent = s.exponent +% lift;
+            }
+        }
+        at = at + 1;
+    }
+    Ok(best)
+}
+
+/// One candidate, with the score -3 when it passes a held end. `unit` is `q 10^z`. Products with it
+/// are off by a rounding error, which does not matter to a score.
+fn scored(g: &Goal, j: i64, tenfold: i64, k: i64, exponent: i32, at: i64, unit: f64) -> Steps {
+    let mut s = Steps {
+        first: at *% tenfold,
+        step: j *% tenfold,
+        exponent: exponent,
+        count: k as% usize,
+        score: -3.0,
+    };
+    let first = at as% f64 * unit;
+    let last = (at +% (k -% 1) *% j) as% f64 * unit;
+    let wide = g.high - g.low;
+    // Limits that were computed may differ from a round number in the last digits.
+    if g.held.low && first < g.low - 1e-10 * wide || g.held.high && last > g.high + 1e-10 * wide {
+        return s;
+    }
+    let zero: f64 = if first <= 0.0 && last >= 0.0 && multiple(at, j) { 1.0 } else { 0.0 };
+    let simple = 1.0 - rank(tenfold) / 5.0 - j as% f64 + zero;
+    // Divided before they are squared, so that no size of the data overflows.
+    let a = (g.high - last) / (0.1 * wide);
+    let b = (g.low - first) / (0.1 * wide);
+    let cover = 1.0 - 0.5 * (a * a + b * b);
+    let real = (k as% f64 - 1.0) / (last - first);
+    let ideal = (g.target - 1.0) / (max(last, g.high) - min(first, g.low));
+    let dense = 2.0 - max(real / ideal, ideal / real);
+    s.score = SIMPLE * simple + COVER * cover + DENSE * dense + LEGIBLE;
+    s
+}
+
+fn multiple(n: i64, j: i64) -> bool {
+    if j <= 0 {
+        return false;
+    }
+    n % j == 0
+}
+
+/// The place of a step in the list of steps.
+fn rank(tenfold: i64) -> f64 {
+    for i in 0..6usize {
+        if TENFOLD[i] == tenfold {
+            return i as f64;
+        }
+    }
+    6.0
+}
+
+/// The coverage of `span` where it extends beyond `wide` by the same length on both sides, which
+/// is the most that any start gives.
+fn widest_cover(wide: f64, span: f64) -> f64 {
+    if !(span > wide) {
+        return 1.0;
+    }
+    let half = (span - wide) / 2.0 / (0.1 * wide);
+    1.0 - half * half
+}
+
+/// Whether the labels of `s` stand apart on an axis that holds the data and all ticks.
+fn clear(s: &Steps, g: &Goal, fonts: &[Loaded], ruler: &Ruler) -> Result<bool, Error>
+    uses alloc
+{
+    if s.count == 0 {
+        return Ok(false);
+    }
+    let ends = Range { low: tick(&s, 0), high: tick(&s, s.count - 1) };
+    let map = over(&ruler, joined(ends, Range { low: g.low, high: g.high }));
+    let m = match map {
+        Some(m) => m,
+        None => {
+            return Ok(false);
+        }
+    };
+    let f = form(s.first, s.step, s.exponent, s.count);
+    let mut r = row();
+    for i in 0..s.count {
+        let x = tick(&s, i);
+        let mut b = Buffer::new();
+        write(&mut b, x, f);
+        let wide = extent_in(&fonts, &ruler, &b.data)?;
+        r = standing(r, ruler.length * place(&m, x), wide, ruler.gap);
+        if !r.clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

@@ -1,6 +1,6 @@
-// The independent Rust test owns the meanings of states, joins and
-// branches. This driver schedules the Lean probes and edits only their
-// serialized observations, never the result of the private Rust method.
+// The observer in formal/lean/audit/S1/observers owns the meanings of states,
+// joins and branches. This driver schedules the Lean probes and edits only
+// their serialized observations, never a result of the validator.
 use std::bytes::equal;
 use std::bytes::copy;
 use std::bytes::concat;
@@ -34,21 +34,6 @@ pub fn plan(key: &[u8]) -> Option<Vec<u8>> {
         put(&mut out,b"\n");
     }
     finish(out)
-}
-
-pub fn instrument(before: &[u8], original: &[u8], observer: &[u8]) -> Option<Vec<u8>> {
-    if original.len() == 0 || observer.len() == 0 { return None; }
-    let doc = std::json_object::checked(&before)?;
-    let src = field(&doc,0,b"crates/makoto-validate/src");
-    let tests = field(&doc,src,b"validate/tests.rs");
-    let expected = std::json_value::string(&doc,tests)?;
-    let actual = std::sha256::hex(&original);
-    if !equal(&actual,&expected) { return None; }
-    let prefix = concat(&original,b"\n")?;
-    let all = concat(&prefix,&observer)?;
-    let digest = std::sha256::hex(&all);
-    let quoted = std::template::render_one(b"\"@0@\"", &digest)?;
-    replace_value(&doc,tests,&quoted)
 }
 
 fn changed(row: &[u8], trial: usize) -> Option<Vec<u8>> uses alloc {
@@ -172,10 +157,10 @@ fn mismatch(trial: usize) -> Option<Vec<u8>> uses alloc {
 pub fn compare(log: &[u8], trial: usize, code: usize) -> Option<Vec<u8>> {
     if trial > 19 || (trial > 11 && trial < 14) || trial == 15 { return None; }
     if trial == 11 {
-        let all = b"Checked 4225 Rust joins on 65 optional states.";
-        let branches = b"Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).";
-        let nested = b"Checked 6 Rust nested verdicts (1 accepted, 5 refused).";
-        let actual = b"Checked 71 Windows starts and 764 statement exits in 15 Rust programs.";
+        let all = b"Checked 4225 joins on 65 optional states.";
+        let branches = b"Checked 48 If traces and function verdicts (21 accepted, 27 refused).";
+        let nested = b"Checked 6 nested verdicts (1 accepted, 5 refused).";
+        let actual = b"Checked 71 Windows starts and 764 statement exits in 15 programs.";
         if code != 0 || !contains_line(&log,&actual) || !contains_line(&log,&all) || !contains_line(&log,&branches)
             || !contains_line(&log,&nested) { return None; }
         let prefix = std::template::render_three(b"@0@\n@1@\n@2@\n",&all,&branches,&nested)?;
@@ -188,32 +173,4 @@ pub fn compare(log: &[u8], trial: usize, code: usize) -> Option<Vec<u8>> {
     let stop = start+reason.len();
     if stop < log.len() && log[stop] != 10 && log[stop] != 13 && log[stop] != 58 { return None; }
     Some(vec_new())
-}
-
-// Replace exactly the recursive call in Body::block. The test helper
-// delegates to the original stmt once and returns its result unmodified.
-pub fn hook(original: &[u8]) -> Option<Vec<u8>> {
-    let needle = b"Some(state) => cur = self.stmt(s, state),";
-    let traced = b"Some(state) => cur = tests::nested_statement(self, s, state),";
-    let at = find(&original,&needle,0);
-    if at >= original.len() || needle.len() > original.len()-at { return None; }
-    let end = at + needle.len();
-    if find(&original,&needle,end) < original.len() || find(&original,&traced,0) < original.len() {
-        return None;
-    }
-    let prefix = concat(&original[0..at],&traced)?;
-    concat(&prefix,&original[end..original.len()])
-}
-
-pub fn nested_source(before: &[u8], original: &[u8]) -> Option<Vec<u8>> {
-    let doc = std::json_object::checked(&before)?;
-    let src = field(&doc,0,b"crates/makoto-validate/src");
-    let body = field(&doc,src,b"validate.rs");
-    let expected = std::json_value::string(&doc,body)?;
-    let actual = std::sha256::hex(&original);
-    if !equal(&actual,&expected) { return None; }
-    let edited = hook(&original)?;
-    let digest = std::sha256::hex(&edited);
-    let quoted = std::template::render_one(b"\"@0@\"", &digest)?;
-    replace_value(&doc,body,&quoted)
 }

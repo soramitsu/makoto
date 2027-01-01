@@ -1,0 +1,649 @@
+// Checks of `ml_stats_bins`. The program draws data of many shapes from seeds and prints edges,
+// counts, steps and box summaries. `verify.py` draws the same data and computes all of them from
+// their definitions in exact arithmetic. Properties that need no reference are checked here.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_box;
+mod ml_stats_ecdf;
+mod ml_stats_edges;
+mod ml_stats_histogram;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_random::{Rng, below, next, seeded};
+use ml_real::{INFINITY, LARGEST, NAN, ldexp};
+use ml_stats_box::{BoxSummary, REACH, box_summary, box_summary_present};
+use ml_stats_ecdf::{Steps, ecdf, ecdf_present, height_at};
+use ml_stats_edges::{Placement, Rule, are_edges, bin_edges, equal_edges, place};
+use ml_stats_histogram::{
+    Histogram,
+    PairHistogram,
+    WeightedHistogram,
+    densities,
+    histogram,
+    histogram_of_pairs,
+    histogram_of_pairs_present,
+    histogram_of_pairs_within,
+    histogram_present,
+    histogram_within,
+    histogram_within_present,
+    weighted_histogram,
+    weighted_histogram_present,
+};
+use ml_stats_quantile::Method;
+use ml_vec::{copied, filled};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let small = [1usize, 2, 3, 4, 10, 23];
+    tables(&mut r, &small, 0, full)?;
+    refusals(&mut r)?;
+    placements(&mut r)?;
+    if full {
+        let more = [5usize, 64, 100, 1000, 20000];
+        tables(&mut r, &more, 100, true)?;
+    }
+    Ok(())
+}
+
+// Data
+
+const SHAPES: usize = 13;
+
+/// A number in -0.5 to 0.5 with 53 random bits.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * 1.1102230246251565e-16 - 0.5
+}
+
+/// Fill `v` with data of a shape. `data.py` draws the same numbers.
+fn draw(v: &mut [f64], shape: usize, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    let mut before = 0.0;
+    for i in 0..n {
+        let u = noise(&mut g);
+        let mut x = u;
+        if shape == 1 {
+            // Ten whole numbers.
+            x = f64_floor(10.0 * u);
+        }
+        if shape == 2 {
+            let k = below(&mut g, 121);
+            x = ldexp(u, (k as i32) - 60);
+        }
+        if shape == 3 {
+            x = 1e9 + u;
+        }
+        if shape == 4 {
+            x = 0.1;
+        }
+        if shape == 5 {
+            x = if u < 0.0 { -1.5 } else { 2.25 };
+        }
+        if shape == 6 {
+            let a = (u + 0.5) * (u + 0.5);
+            x = 1000.0 * (a * a) * (a * a);
+        }
+        if shape == 7 {
+            x = 2.0 * u * LARGEST;
+        }
+        if shape == 8 {
+            // Whole multiples of the least number, up to 2^33 of them.
+            x = ldexp(u, -1040);
+        }
+        if shape == 9 {
+            // Large numbers that cancel, among small ones.
+            if i % 3 == 0 {
+                x = ldexp(u, 90);
+            }
+            if i % 3 == 1 {
+                x = -before;
+            }
+        }
+        if shape == 10 {
+            x = 0.1 * (i as% f64);
+        }
+        if shape == 11 {
+            x = -0.1 * (i as% f64);
+        }
+        if shape == 12 {
+            // Up and down again, with zeros of both signs in the middle of the values.
+            let k = if i < n / 2 { i } else { n - i };
+            x = k as% f64 - (n / 4) as% f64;
+            if x == 0.0 && u < 0.0 {
+                x = -0.0;
+            }
+        }
+        before = x;
+        v[i] = x;
+    }
+}
+
+/// Replace about one value in five by NaN.
+fn punch(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        if k == 0 {
+            v[i] = NAN;
+        }
+    }
+}
+
+/// Weights: small whole numbers for an even seed, and fractions with some zeros for an odd one.
+fn draw_weights(v: &mut [f64], seed: u64, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        let u = noise(&mut g);
+        v[i] = if seed % 2 == 0 || k == 0 { k as% f64 } else { u + 0.5 };
+    }
+}
+
+// Tables
+
+fn put(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    if x == x && x == 0.0 && f64_to_bits(x) != 0 {
+        // No result is -0.
+        b.text("negative-zero");
+    } else {
+        b.uint(f64_to_bits(x));
+    }
+}
+
+fn put_count(b: &mut Buffer, name: &[u8], n: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    b.uint(n as u64);
+}
+
+fn put_numbers(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        b.uint(f64_to_bits(v[i]));
+        b.byte(44);
+    }
+}
+
+fn put_counts(b: &mut Buffer, name: &[u8], v: &[usize])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    for i in 0..v.len() {
+        b.uint(v[i] as u64);
+        b.byte(44);
+    }
+}
+
+fn put_error(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    match e {
+        Error::Domain => b.text(" domain"),
+        _ => b.text(" error"),
+    }
+}
+
+fn line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = b;
+    c.byte(10);
+    let t = c.finish()?;
+    print_bytes(&t);
+    Ok(())
+}
+
+/// The seed, the shape, the number of values and whether some are missing.
+#[derive(Copy)]
+struct Case {
+    seed: u64,
+    shape: usize,
+    n: usize,
+    gaps: bool,
+}
+
+fn heading(kind: &[u8], c: Case, which: usize) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&kind);
+    b.byte(32);
+    b.uint(c.seed);
+    b.byte(32);
+    b.uint(c.shape as u64);
+    b.byte(32);
+    b.uint(c.n as u64);
+    b.byte(32);
+    b.uint(if c.gaps { 1 } else { 0 });
+    b.byte(32);
+    b.uint(which as u64);
+    b
+}
+
+const RULES: usize = 8;
+
+fn rule(k: usize) -> Rule {
+    if k == 0 {
+        return Rule::Count(7);
+    }
+    if k == 1 {
+        return Rule::Width(0.375);
+    }
+    if k == 2 {
+        return Rule::SquareRoot;
+    }
+    if k == 3 {
+        return Rule::Sturges;
+    }
+    if k == 4 {
+        return Rule::Scott;
+    }
+    if k == 5 {
+        return Rule::FreedmanDiaconis;
+    }
+    if k == 6 { Rule::Doane } else { Rule::Automatic }
+}
+
+fn put_histogram(b: &mut Buffer, h: &Histogram) -> Result<(), Error>
+    uses alloc
+{
+    put_numbers(&mut b, "edges", &h.edges);
+    put_counts(&mut b, "counts", &h.counts);
+    put_count(&mut b, "below", h.below);
+    put_count(&mut b, "above", h.above);
+    put_count(&mut b, "capped", if h.capped { 1 } else { 0 });
+    put_count(&mut b, "used", h.used);
+    put_count(&mut b, "missing", h.missing);
+    match densities(&h) {
+        Ok(v) => put_numbers(&mut b, "densities", &v),
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn histogram_table(r: &mut Report, xs: &[f64], c: Case, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = heading("histogram", c, k);
+    let made = if c.gaps { histogram_present(&xs, rule(k)) } else { histogram(&xs, rule(k)) };
+    match made {
+        Ok(h) => {
+            put_histogram(&mut b, &h)?;
+            let mut placed: usize = h.below +% h.above;
+            for i in 0..h.counts.len() {
+                placed = placed +% h.counts[i];
+            }
+            r.expect("every value has a place", placed == h.used && h.below +% h.above == 0);
+            r.expect("the edges increase", are_edges(&h.edges));
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+/// Edges with bins of different widths.
+const EDGES: [f64; 6] = [-0.4, -0.1, 0.0, 0.05, 0.3, 2.25];
+
+fn within_table(xs: &[f64], ws: &[f64], c: Case) -> Result<(), Error>
+    uses io, alloc
+{
+    let edges = EDGES;
+    let mut b = heading("within", c, 0);
+    if c.gaps {
+        let h = histogram_within_present(&xs, &edges)?;
+        put_histogram(&mut b, &h)?;
+    } else {
+        let h = histogram_within(&xs, &edges)?;
+        put_histogram(&mut b, &h)?;
+    }
+    line(b)?;
+    let mut d = heading("weighted", c, 0);
+    let made = if c.gaps {
+        weighted_histogram_present(&xs, &ws, &edges)
+    } else {
+        weighted_histogram(&xs, &ws, &edges)
+    };
+    let h = made?;
+    put_numbers(&mut d, "edges", &h.edges);
+    put_numbers(&mut d, "weights", &h.weights);
+    put(&mut d, "below", h.below);
+    put(&mut d, "above", h.above);
+    put_count(&mut d, "used", h.used);
+    put_count(&mut d, "missing", h.missing);
+    line(d)
+}
+
+fn pair_table(xs: &[f64], ys: &[f64], c: Case, which: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = heading("pairs", c, which);
+    let edges = EDGES;
+    let short = [-0.25, 0.0, 0.25];
+    let made = if which == 1 && !c.gaps {
+        histogram_of_pairs_within(&xs, &ys, &edges, &short)
+    } else {
+        if c.gaps {
+            histogram_of_pairs_present(&xs, &ys, Rule::Sturges, Rule::Count(3))
+        } else {
+            histogram_of_pairs(&xs, &ys, Rule::Sturges, Rule::Count(3))
+        }
+    };
+    match made {
+        Ok(h) => {
+            put_numbers(&mut b, "x_edges", &h.x_edges);
+            put_numbers(&mut b, "y_edges", &h.y_edges);
+            put_counts(&mut b, "counts", &h.counts);
+            put_count(&mut b, "outside", h.outside);
+            put_count(&mut b, "used", h.used);
+            put_count(&mut b, "missing", h.missing);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+fn steps_table(r: &mut Report, xs: &[f64], c: Case) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = heading("steps", c, 0);
+    let made = if c.gaps { ecdf_present(&xs) } else { ecdf(&xs) };
+    match made {
+        Ok(s) => {
+            put_numbers(&mut b, "values", &s.values);
+            put_counts(&mut b, "counts", &s.counts);
+            put_numbers(&mut b, "heights", &s.heights);
+            put_count(&mut b, "used", s.used);
+            put_count(&mut b, "missing", s.missing);
+            step_checks(&mut r, &s, &s.values, &s.heights);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+/// The function at each value, and just below and above it.
+fn step_checks(r: &mut Report, s: &Steps, values: &[f64], heights: &[f64])
+    uses io
+{
+    r.expect("left of all values", height_at(&s, -INFINITY) == 0.0);
+    r.expect("right of all values", height_at(&s, INFINITY) == 1.0);
+    r.expect("at a NaN", height_at(&s, NAN) != height_at(&s, NAN));
+    if values.len() != heights.len() {
+        r.expect("a height for each value", false);
+        return;
+    }
+    let mut before = 0.0;
+    let mut good = true;
+    for i in 0..values.len() {
+        let x = values[i];
+        good = good && height_at(&s, x) == heights[i];
+        good = good && height_at(&s, ml_real::next_down(x)) == before;
+        before = heights[i];
+    }
+    r.expect("the height at a value and below it", good);
+}
+
+fn box_table(xs: &[f64], c: Case, which: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = heading("box", c, which);
+    let method = if which == 1 { Method::Weibull } else { Method::Linear };
+    let reach = if which == 2 { 0.0 } else { REACH };
+    let made = if c.gaps {
+        box_summary_present(&xs, method, reach)
+    } else {
+        box_summary(&xs, method, reach)
+    };
+    match made {
+        Ok(s) => {
+            put(&mut b, "minimum", s.minimum);
+            put(&mut b, "lower_quartile", s.lower_quartile);
+            put(&mut b, "median", s.median);
+            put(&mut b, "upper_quartile", s.upper_quartile);
+            put(&mut b, "maximum", s.maximum);
+            put(&mut b, "mean", s.mean);
+            put(&mut b, "lower_fence", s.lower_fence);
+            put(&mut b, "upper_fence", s.upper_fence);
+            put(&mut b, "lower_whisker", s.lower_whisker);
+            put(&mut b, "upper_whisker", s.upper_whisker);
+            put(&mut b, "lower_notch", s.lower_notch);
+            put(&mut b, "upper_notch", s.upper_notch);
+            put_numbers(&mut b, "outliers", &s.outliers);
+            put_counts(&mut b, "rows", &s.rows);
+            put_count(&mut b, "used", s.used);
+            put_count(&mut b, "missing", s.missing);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+/// Whether a rule can ask for thousands of bins for few values of this shape.
+fn many_bins(shape: usize, rule: usize) -> bool {
+    let wide = shape == 2 || shape == 6 || shape == 7 || shape == 9;
+    wide && (rule == 1 || rule == 5 || rule == 7)
+}
+
+fn one(r: &mut Report, c: Case, all: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(c.seed);
+    let mut xs = filled(c.n, 0.0)?;
+    draw(&mut xs, c.shape, &mut g);
+    let mut ws = filled(c.n, 0.0)?;
+    draw_weights(&mut ws, c.seed, &mut g);
+    let mut ys = filled(c.n, 0.0)?;
+    draw(&mut ys, 0, &mut g);
+    if c.gaps {
+        punch(&mut xs, &mut g);
+        punch(&mut ws, &mut g);
+        punch(&mut ys, &mut g);
+    }
+    for k in 0..RULES {
+        if all || !many_bins(c.shape, k) {
+            histogram_table(&mut r, &xs, c, k)?;
+        }
+    }
+    within_table(&xs, &ws, c)?;
+    pair_table(&xs, &ys, c, 0)?;
+    pair_table(&xs, &ys, c, 1)?;
+    if c.n <= 1000 {
+        steps_table(&mut r, &xs, c)?;
+    }
+    for k in 0..3usize {
+        box_table(&xs, c, k)?;
+    }
+    Ok(())
+}
+
+/// Without `full` the tables with thousands of bins are left out, which take the interpreter long.
+fn tables(r: &mut Report, sizes: &[usize], first: u64, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    for s in 0..sizes.len() {
+        for shape in 0..SHAPES {
+            let seed = first *% 1000 +% (s *% 100 +% shape) as u64;
+            one(&mut r, Case { seed: seed, shape: shape, n: sizes[s], gaps: false }, full)?;
+            one(&mut r, Case { seed: seed +% 50, shape: shape, n: sizes[s], gaps: true }, full)?;
+        }
+    }
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0];
+    let gap = [1.0, NAN, 4.0, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0];
+    let missing = [NAN, NAN];
+    let negative = [1.0, -1.0, 1.0, 1.0];
+    let none: [f64; 0] = [];
+    let short = [1.0, 2.0];
+    for k in 0..RULES {
+        r.expect("a missing value", code(histogram(&gap, rule(k))) == 1);
+        r.expect("an infinity", code(histogram(&infinite, rule(k))) == 1);
+        r.expect("an infinity", code(histogram_present(&infinite, rule(k))) == 1);
+        r.expect("no values", code(histogram(&none, rule(k))) == 1);
+        r.expect("all missing", code(histogram_present(&missing, rule(k))) == 1);
+    }
+    r.expect("no bins", code(histogram(&good, Rule::Count(0))) == 1);
+    r.expect("a width of 0", code(histogram(&good, Rule::Width(0.0))) == 1);
+    r.expect("a negative width", code(histogram(&good, Rule::Width(-1.0))) == 1);
+    r.expect("a NaN for a width", code(histogram(&good, Rule::Width(NAN))) == 1);
+    let falling = [1.0, 0.0];
+    let equal = [0.0, 0.0, 1.0];
+    let open = [0.0, INFINITY];
+    r.expect("one edge", code(histogram_within(&good, &short[0..1])) == 1);
+    r.expect("falling edges", code(histogram_within(&good, &falling)) == 1);
+    r.expect("equal edges", code(histogram_within(&good, &equal)) == 1);
+    r.expect("an infinite edge", code(histogram_within(&good, &open)) == 1);
+    r.expect("a NaN among edges", code(histogram_within(&good, &gap)) == 1);
+    r.expect("a missing value", code(histogram_within(&gap, &short)) == 1);
+    let empty = histogram_within(&none, &short)?;
+    r.expect("no values within edges", empty.used == 0 && code(densities(&empty)) == 1);
+    let large = [1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308];
+    for k in 0..3usize {
+        // Below the edges, in the only bin and above.
+        let x = k as% f64 + 0.5;
+        let alike = [x, x, x];
+        let heavy = weighted_histogram(&alike, &large, &short)?;
+        let sums = [heavy.below, ml_sum::sum(&heavy.weights), heavy.above];
+        r.expect("weights beyond the largest number", sums[k] == INFINITY);
+        r.expect("and none elsewhere", sums[(k + 1) % 3] == 0.0 && sums[(k + 2) % 3] == 0.0);
+    }
+    r.expect("a negative weight", code(weighted_histogram(&good, &negative, &short)) == 1);
+    r.expect("a missing weight", code(weighted_histogram(&good, &gap, &short)) == 1);
+    r.expect("weights of other length", code(weighted_histogram(&good, &short, &short)) == 2);
+    let two = Rule::Count(2);
+    r.expect("lengths differ", code(histogram_of_pairs(&good, &short, two, two)) == 2);
+    r.expect("a missing value", code(histogram_of_pairs(&good, &gap, two, two)) == 1);
+    r.expect("a missing value", code(ecdf(&gap)) == 1);
+    r.expect("no values", code(ecdf(&none)) == 1);
+    r.expect("all missing", code(ecdf_present(&missing)) == 1);
+    r.expect("a missing value", code(box_summary(&gap, Method::Linear, REACH)) == 1);
+    r.expect("no values", code(box_summary(&none, Method::Linear, REACH)) == 1);
+    r.expect("all missing", code(box_summary_present(&missing, Method::Linear, REACH)) == 1);
+    r.expect("a negative reach", code(box_summary(&good, Method::Linear, -1.0)) == 1);
+    r.expect("a NaN for the reach", code(box_summary(&good, Method::Linear, NAN)) == 1);
+    r.expect("equal ends", code(equal_edges(1.0, 1.0, 3)) == 1);
+    r.expect("an infinite end", code(equal_edges(1.0, INFINITY, 3)) == 1);
+    r.expect("no bins", code(equal_edges(1.0, 2.0, 0)) == 1);
+    Ok(())
+}
+
+// Placement
+
+fn is_bin(p: Placement, wanted: usize) -> bool {
+    match p {
+        Placement::Bin(i) => i == wanted,
+        _ => false,
+    }
+}
+
+/// Every edge, and the numbers next to it, go where the rule for edges says.
+fn check_edges(r: &mut Report, edges: &[f64])
+    uses io
+{
+    if edges.len() < 2 {
+        r.expect("two edges", false);
+        return;
+    }
+    let bins = edges.len() - 1;
+    for i in 0..bins {
+        r.expect("a lower edge", is_bin(place(&edges, edges[i]), i));
+        let below = ml_real::next_down(edges[i + 1]);
+        r.expect("below an upper edge", is_bin(place(&edges, below), i));
+    }
+    r.expect("the last edge", is_bin(place(&edges, edges[bins]), bins - 1));
+    let under = match place(&edges, ml_real::next_down(edges[0])) {
+        Placement::Below => true,
+        _ => false,
+    };
+    r.expect("below all edges", under);
+    let over = match place(&edges, ml_real::next_up(edges[bins])) {
+        Placement::Above => true,
+        _ => false,
+    };
+    r.expect("above all edges", over);
+}
+
+fn placements(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let lows = [0.0, -1.0, 0.1, 1e9, -1e-300, -1e308, 1.0];
+    let highs = [1.0, 3.0, 0.7, 1000000001.0, 1e-300, 1.7e308, 1.0000000000000009];
+    let bins = [1usize, 3, 10, 49, 100];
+    for i in 0..7usize {
+        for k in 0..5usize {
+            let e = equal_edges(lows[i], highs[i], bins[k])?;
+            r.expect("the ends are edges", e.len() <= bins[k] +% 1 && are_edges(&e));
+            check_edges(&mut r, &e);
+        }
+    }
+    let uneven = EDGES;
+    check_edges(&mut r, &uneven);
+    Ok(())
+}

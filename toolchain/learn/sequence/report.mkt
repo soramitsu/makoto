@@ -1,0 +1,271 @@
+// All sixteen batches use the same call count. Sort sample indices,
+// so the raw pairs in the JSON Lines report keep their original order.
+fn median(a: &[u64], b: &[u64], scale: u64) -> u128 {
+    let mut order = [0usize;16];
+    for i in 0usize..16 {
+        assert b[i] != 0;
+        let mut pos = i;
+        while pos > 0 {
+            let j = order[pos-1];
+            if (a[j] as u128)*(b[i] as u128) <= (a[i] as u128)*(b[j] as u128) { break; }
+            order[pos] = j;
+            pos -= 1;
+        }
+        order[pos] = i;
+    }
+    // Rounding the mean of the two central ratios once avoids losing
+    // sub-nanosecond precision. Clocks and divisors fit in 63 bits.
+    let i = order[7];
+    let j = order[8];
+    let x = (a[i] as u128)*(scale as u128);
+    let y = (a[j] as u128)*(scale as u128);
+    let p = b[i] as u128;
+    let q = b[j] as u128;
+    let mut whole = x/p+y/q;
+    let mut rem = (x%p)*q+(y%q)*p;
+    if rem >= p*q { rem -= p*q; whole += 1; }
+    let half = whole/2;
+    if whole%2 == 1 && (rem != 0 || half%2 == 1) { return half+1; }
+    half
+}
+
+fn decimal(value: u128, scale: u128, field: usize) uses io {
+    let integer = (value/scale) as u64;
+    let frac = (value%scale) as u64;
+    let places = if scale == 100 { 2usize } else { 1usize };
+    for i in (timing::digits(integer)+1+places)..field { print_str(" "); }
+    print_uint(integer);
+    print_str(".");
+    if places == 2 && frac < 10 { print_str("0"); }
+    print_uint(frac);
+}
+
+pub fn json_lines() -> bool uses env {
+    has_flag(b"--jsonl")
+}
+
+pub fn has_flag(target: &[u8]) -> bool uses env {
+    let mut buf = [0u8;16];
+    let mut i = 1usize;
+    while true {
+        let size = os_arg(i,&mut buf);
+        if size == -2 { return false; }
+        if size == target.len() as i64 {
+            let mut same = true;
+            for j in 0usize..target.len() {
+                if target[j] != buf[j] { same = false; }
+            }
+            if same { return true; }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn stream_title(kind: usize, n: usize, rows: usize) -> usize uses io {
+    let mut len = 0usize;
+    if kind == 3 { print_str("graph pulse"); len = 11; }
+    else if kind == 4 { print_str("graph feature sum"); len = 17; }
+    else if kind == 5 { print_str("graph position"); len = 14; }
+    else if kind == 6 { print_str("tree swap"); len = 9; }
+    else { print_str("tree node count"); len = 15; }
+    if n == 0 { return len; }
+    if kind == 6 {
+        print_str(", depth ");
+        print_uint(n as u64);
+        len += 8+timing::digits(n as u64);
+    }
+    print_str(", ");
+    print_uint(rows as u64);
+    print_str(" rows");
+    len+7+timing::digits(rows as u64)
+}
+
+fn stop_title(kind: usize, n: usize, rows: usize) -> usize uses io {
+    if n == 0 {
+        if kind == 8 { print_str("graph threshold"); return 15; }
+        if kind == 9 { print_str("capped graph repeat"); return 19; }
+        if kind == 10 { print_str("tree crossing"); return 13; }
+        print_str("tree context endpoint");
+        return 21;
+    }
+    let mut len = 0usize;
+    if kind == 8 {
+        print_str("countdown from ");
+        print_uint(n as u64);
+        len = 15+timing::digits(n as u64);
+    } else if kind == 9 {
+        print_str("unseen repeat");
+        len = 13;
+    } else if kind == 10 {
+        print_str("tree depth ");
+        print_uint(n as u64);
+        len = 11+timing::digits(n as u64);
+    } else {
+        print_str("tree context endpoint");
+        len = 21;
+    }
+    print_str(", ");
+    print_uint(rows as u64);
+    print_str(" rows");
+    len+7+timing::digits(rows as u64)
+}
+
+fn title(kind: usize, n: usize, rows: usize, training: bool, x: u8, y: u8) -> usize uses io {
+    if kind >= 22 {
+        if training {
+            if kind == 22 { print_str("graph residue and affine deadline"); return 33; }
+            if kind == 24 { print_str("tree two-term affine deadline"); return 29; }
+            if kind == 25 { print_str("byte residue"); return 12; }
+            if kind == 26 { print_str("row and context beyond 65535"); return 28; }
+        }
+        if kind == 23 { print_str("fixed guard and evolving second channel"); return 39; }
+        if kind == 24 {
+            print_str("odd tree (");
+            print_uint(x as u64);
+            print_str(", ");
+            print_uint(y as u64);
+            print_str(") depth ");
+            print_uint(n as u64);
+            return 20+timing::digits(x as u64)+timing::digits(y as u64)+timing::digits(n as u64);
+        }
+    }
+    if kind >= 18 {
+        if training {
+            if kind == 18 { print_str("graph learned full position"); return 27; }
+            if kind == 19 { print_str("tree two learned context thresholds"); return 35; }
+            if kind == 20 { print_str("full position bit test"); return 22; }
+            if kind == 21 { print_str("full position parity table"); return 26; }
+        }
+        if kind == 19 { return stop_title(10,n,rows); }
+        let mut len = 13usize;
+        if kind == 22 { print_str("odd "); len += 4; }
+        print_str("graph ");
+        print_uint(n as u64);
+        print_str(", ");
+        print_uint(rows as u64);
+        print_str(" rows");
+        return len+timing::digits(n as u64)+timing::digits(rows as u64);
+    }
+    if kind >= 12 {
+        if n == 0 {
+            if kind == 12 { print_str("graph equality disjunction"); return 26; }
+            if kind == 13 { print_str("graph callback using full index"); return 31; }
+            if kind == 14 { print_str("row and position bit"); return 20; }
+            if kind == 15 { print_str("byte parity truth table"); return 23; }
+            if kind == 16 { print_str("tree threshold disjunction"); return 26; }
+            if kind == 17 { print_str("tree callback on both channels"); return 30; }
+        }
+        if kind == 12 { return stop_title(8,n,rows); }
+        if kind == 16 { return stop_title(10,n,rows); }
+        print_str("position bit, ");
+        print_uint(rows as u64);
+        print_str(" rows");
+        return 19+timing::digits(rows as u64);
+    }
+    if kind >= 8 { return stop_title(kind,n,rows); }
+    if kind >= 3 { return stream_title(kind,n,rows); }
+    let mut len = 9usize;
+    if kind == 0 { print_str("countdown"); }
+    else if kind == 1 { print_str("weighted switch"); len = 15; }
+    else { print_str("transfer"); len = 8; }
+    if n == 0 {
+        if kind == 2 { print_str(", 16 trees"); return len+10; }
+        print_str(", 16 graphs");
+        return len+11;
+    }
+    if kind == 2 {
+        print_str(", depth ");
+        print_uint(n as u64);
+        len += 8;
+    } else {
+        print_str(", ");
+        print_uint(n as u64);
+        if n == 1 { print_str(" vertex"); len += 9; }
+        else { print_str(" vertices"); len += 11; }
+    }
+    print_str(", ");
+    print_uint(rows as u64);
+    print_str(" rows");
+    len+7+timing::digits(n as u64)+timing::digits(rows as u64)
+}
+
+pub fn training(kind: usize, calls: usize, times: &[u64], json: bool) uses io {
+    if json { print_str("{\"fit\":\""); }
+    else { print_str("Fit "); }
+    let len = title(kind,0,0,true,0,0);
+    if json {
+        print_str("\",\"calls\":");
+        print_uint(calls as u64);
+        print_str(",\"batch_ns\":[");
+        for i in 0usize..16 {
+            if i > 0 { print_str(", "); }
+            print_uint(times[i]);
+        }
+        print_str("]}");
+    } else {
+        let end = if kind < 3 { 41usize } else { 43usize };
+        for i in len..end { print_str(" "); }
+        let mut divisor = [0u64;16];
+        for i in 0usize..16 { divisor[i] = (calls*1000) as u64; }
+        decimal(median(&times,&divisor,100),100,10);
+        print_str(" µs");
+    }
+    println();
+}
+
+pub fn prediction(kind: usize, n: usize, bytes: usize, calls: usize,
+                  reference: &[u64], fast: &[u64], json: bool) uses io {
+    prediction_with_input(kind,n,0,0,bytes,calls,&reference,&fast,json);
+}
+
+pub fn prediction_with_input(kind: usize, n: usize, x: u8, y: u8, bytes: usize, calls: usize,
+                             reference: &[u64], fast: &[u64], json: bool) uses io {
+    let channels = [1usize,3,2,1,1,1,2,2,1,1,2,1,1,1,1,1,2,2,1,2,1,1,1,2,2];
+    if json { print_str("{\"predict\":\""); }
+    else { print_str("    "); }
+    let len = title(kind,n,bytes/channels[kind],false,x,y);
+    if json {
+        print_str("\",\"calls\":");
+        print_uint(calls as u64);
+        print_str(",\"output_bytes\":");
+        print_uint(bytes as u64);
+        print_str(",\"paired_batch_ns\":[");
+        for i in 0usize..16 {
+            if i > 0 { print_str(", "); }
+            print_str("[");
+            print_uint(reference[i]);
+            print_str(", ");
+            print_uint(fast[i]);
+            print_str("]");
+        }
+        print_str("]}");
+    } else {
+        let end = if kind < 3 { 41usize } else { 43usize };
+        for i in len..end { print_str(" "); }
+        let mut divisor = [0u64;16];
+        for i in 0usize..16 { divisor[i] = calls as u64; }
+        let field = if kind < 3 { 10usize } else { 11usize };
+        decimal(median(&reference,&divisor,10),10,field);
+        print_str(" → ");
+        decimal(median(&fast,&divisor,10),10,field);
+        if kind < 3 { print_str(" ns   "); } else { print_str(" ns  "); }
+        decimal(median(&reference,&fast,100),100,field-4);
+        print_str("×");
+    }
+    println();
+}
+
+#[test]
+fn paired_medians() {
+    let mut a = [1u64;16];
+    let mut b = [2u64;16];
+    for i in 0usize..8 { a[2*i] = 3; b[2*i] = 4; }
+    assert median(&a,&b,100) == 62;
+    for i in 0usize..8 { a[2*i+1] = 2; b[2*i+1] = 4; }
+    assert median(&a,&b,100) == 62;
+    for i in 0usize..8 { a[2*i] = 1; b[2*i] = 20; }
+    assert median(&a,&b,100) == 28;
+    for i in 0usize..16 { a[i] = i64::MAX as u64; b[i] = a[i]; }
+    assert median(&a,&b,100) == 100;
+}

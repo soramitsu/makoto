@@ -1,0 +1,165 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The QR factorization of a matrix of any shape by Householder reflections, `A P = Q R`, with
+/// `m` rows, `n` columns and `k` the smaller of the two.
+///
+/// `Q` has orthonormal columns and `R` is an upper triangle whose diagonal is never negative,
+/// so both are unique when the columns of `A` are independent. `P` puts the columns in the
+/// order `order`, which is their own order without pivoting.
+///
+/// `factor` works in blocks of 32 columns, which are part of the definition of its result (see
+/// `ml_reflect`). `factor_pivoted` applies every reflection at once to all columns. The two
+/// round differently, also when no column moves.
+///
+/// The computed factors are exact, with a matrix that is exactly orthogonal, for a matrix whose
+/// columns differ from those of `A` by about `m 2^-53` times their norms at most.
+
+pub struct Qr {
+    /// `R` on and above the diagonal, and the vectors of the reflections below it.
+    pub factors: Matrix,
+    /// The triangles of the blocks of reflections, as `ml_reflect` describes them.
+    pub blocks: Matrix,
+    /// 1 or -1 for each of the `k` columns of `Q`: the reflections give it with this sign.
+    pub signs: Vec<f64>,
+    /// Column `j` of `Q R` is column `order[j]` of the matrix.
+    pub order: Vec<usize>,
+}
+
+/// `k` is the smaller of `m` and `n`.
+pub spec fn least_of(k: int, m: int, n: int) -> bool {
+    k <= m && k <= n && (k == m || k == n)
+}
+
+/// The parts of `f` fit a matrix with `m` rows and `n` columns. `k` is `f.blocks.rows`.
+pub spec fn factors_of(f: Qr, m: int, n: int) -> bool {
+    shaped(f.factors, m, n)
+        && shaped(f.blocks, f.blocks.rows as int, 32)
+        && f.signs.len() == f.blocks.rows
+        && f.order.len() == n
+        && least_of(f.blocks.rows as int, m, n)
+}
+
+/// Factor `a` with its columns in their order. `Error::Domain` for an infinity or a NaN in `a`,
+/// or when an element of `R` overflows.
+pub fn factor(a: &Matrix) -> Result<Qr, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => factors_of(f, a.rows as int, a.cols as int),
+        Err(_) => true,
+    };
+
+/// Factor `a` with column pivoting, which shows the rank. Step `j` takes the remaining column
+/// whose part below the finished rows of `R` has the largest norm, the first of equal ones.
+///
+/// The norms are kept up to date as LAPACK's `dlaqp2` does it: with `t = 1 - (r / norm)^2` for
+/// the new element `r` of the column, at least 0, the norm is multiplied by `sqrt(t)`. It is
+/// computed anew from the column when `t (norm / last)^2` is at most `2^-26`, where `last` is
+/// the norm that was last computed from the column. The diagonal of `R` therefore falls, up to
+/// rounding. The errors are those of `factor`.
+pub fn factor_pivoted(a: &Matrix) -> Result<Qr, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => factors_of(f, a.rows as int, a.cols as int),
+        Err(_) => true,
+    };
+
+/// The number of leading diagonal elements of `R` above `tolerance` times the first one. For
+/// factors with column pivoting this is the numerical rank. `ml_linalg::rank_tolerance(m, n)`
+/// is the usual tolerance.
+///
+/// It compares the columns with each other, so it depends on their units. `ml_least_squares`
+/// scales the columns first.
+pub fn rank(f: &Qr, tolerance: f64) -> Result<usize, Error>;
+
+/// `R`, with `k` rows and `n` columns and zeros below the diagonal.
+pub fn upper(f: &Qr) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, f.blocks.rows as int, f.factors.cols as int),
+        Err(_) => true,
+    };
+
+/// The first `k` columns of `Q`, with `m` rows.
+pub fn thin_q(f: &Qr) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(q) => shaped(q, f.factors.rows as int, f.blocks.rows as int),
+        Err(_) => true,
+    };
+
+/// `Q B` for the square `Q` of `m` rows, without forming it. `Error::Shape` unless `b` has `m`
+/// rows.
+pub fn multiply(f: &Qr, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c, b.rows as int, b.cols as int),
+        Err(_) => true,
+    };
+
+/// `Q^T B`. Its first `k` rows are the coordinates of the columns of `b` in the columns of
+/// `thin_q`.
+pub fn multiply_transposed(f: &Qr, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c, b.rows as int, b.cols as int),
+        Err(_) => true,
+    };
+
+/// Whether the columns are independent to working precision. False for a matrix with more columns
+/// than rows.
+///
+/// The columns of `R` are divided by their norms. Then every column of the inverse must have a
+/// sum of magnitudes below `1 / t`, with `t = max(m, n) 2^-52`. So what is left of a column beside
+/// those before it is compared with the norm of the column and with the norms of the terms `x_i
+/// a_i` of the combination that comes nearest to it. Beside its own norm alone, a column that is a
+/// small difference of two large ones would seem to be independent, because of their rounding
+/// errors.
+///
+/// The units of the columns do not matter, and their order does only near the limit. Columns pass
+/// when their condition number, with norms of 1, is below `1 / (t sqrt(n))`. README.md says how
+/// many dependent tables passed in the tests. This takes about `n^3 / 2` products.
+pub fn independent(f: &Qr) -> Result<bool, Error>
+    uses alloc;
+
+/// `independent` for columns that were changed before the factorization, for example centred.
+/// `sizes[j]` is the norm that column `j` of the matrix had before. A size below the norm of the
+/// column that was factored counts as that norm, so `independent` is the same with sizes of 0.
+///
+/// An element `x - mean` has the rounding errors of `x`. For a column of years from 2000 to 2010
+/// they have the size of 2000, not that of the differences. So what is left of a column is compared
+/// with the sizes in place of the norms: with that of the column and with `|x_i|` times that of
+/// each `a_i`.
+///
+/// `Error::Shape` unless there is a size for each column, and `Error::Domain` for a size that is
+/// negative or not finite.
+pub fn independent_sized(f: &Qr, sizes: &[f64]) -> Result<bool, Error>
+    uses alloc;
+
+/// The least squares solution of `A x = b` for independent columns: `x` minimizes the norm of
+/// `b - A x`. `Error::Domain` when `independent` is false. `ml_least_squares` handles that
+/// case. The bits are those of `solve_many` for a matrix of one column.
+pub fn solve(f: &Qr, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == f.factors.cols,
+        Err(_) => true,
+    };
+
+/// `solve` for every column of `b`.
+pub fn solve_many(f: &Qr, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, f.factors.cols as int, b.cols as int),
+        Err(_) => true,
+    };
+
+/// The inverse of `A^T A`, from `R` and without forming the product, which would square the
+/// condition number. It is symmetric to the bit. Times the residual variance it is the
+/// covariance of the coefficients of a regression. `Error::Domain` when `independent` is false.
+pub fn gram_inverse(f: &Qr) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => shaped(g, f.factors.cols as int, f.factors.cols as int),
+        Err(_) => true,
+    };

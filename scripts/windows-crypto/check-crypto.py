@@ -10,8 +10,7 @@ import subprocess
 import tempfile
 
 from build import msvc_environment
-from fixture import build, require
-from formal.native.core_binding import run_checker
+from fixture import build, require, run_checker
 from stage import SRC, WINDOWS
 
 
@@ -54,7 +53,7 @@ def reference_program():
                     lines.append("0xd7};")
                     args.append(f"(bytes){{{name}, {len(data)}}}")
             lines.append(f"vector = {index}; {group}({', '.join(args)});")
-    modulus = run_checker("windows/provider_cases", ["order"], [])
+    modulus = run_checker("provider_cases", ["order"])
     require(len(modulus) == 32, "expected the four-limb BLS order")
     order = ",".join(map(str, modulus))
     lines += [f"uint8_t order[32] = {{{order}}};",
@@ -127,6 +126,6 @@ if __name__ == "__main__":
         binary = build(args.kamotsu.resolve(), directory, args.architecture, "crypto", args.export)
         check_output(binary)
         predicate, order = json.loads(run_checker(
-            "windows/provider_cases", ["release", args.architecture], [binary.read_bytes()]))
+            "provider_cases", ["release", args.architecture], [binary.read_bytes()]))
         print(f"Verified release contains blst scalar check at RVA {predicate:#x} with order at {order:#x}")
         check_abi(directory, args.architecture, prefix, args.lld_link.resolve())

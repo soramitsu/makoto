@@ -8,7 +8,7 @@ compiler.
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
 bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [Makoto generator](render/src/worker.mkt) checks the original and edited
@@ -91,7 +91,7 @@ hypothesis. An unavailable selection makes no transition.
 
 The [source](task/main.mkt) spawns a capture-free closure, joins the
 worker, and returns zero on allocation failure. The existing
-[observer](production.rs) compiles and validates Core, enumerates
+[observer](observers/production.mkt) compiles and validates Core, enumerates
 rules-2 obligations, and emits the statements. Lean checks the complete
 7,177-byte Core witness against the projected syntax. Its tagged Core
 digest is `sha256:3173a5f3edda42b5c8fd0e5aa31833ed114dcd1cf89ea943fdd7a05d999072bb`.
@@ -135,7 +135,7 @@ first. It and the atomic audit supply checked dependencies. Use the
 same frozen checkout and a new work directory. The
 [service planner](real_goals.md#shared-service-replay-driver) generates
 the four worker sources and checks their Core identities against the
-reviewed digests. Cargo builds the observer offline.
+reviewed digests. The observer is built from the Makoto sources.
 
 ```sh
 sh formal/lean/audit/S1/service.sh task_fork --work /tmp/s1-task-fork \

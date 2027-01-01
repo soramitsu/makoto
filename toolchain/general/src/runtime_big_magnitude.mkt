@@ -1,0 +1,145 @@
+// Magnitudes: arrays of 64-bit limbs, least significant first. A length counts
+// limbs. `r` is the result and its caller provides the room.
+
+pub fn text(out: &mut Vec<u8>) {
+    linear(&mut out);
+    shifts(&mut out);
+    product(&mut out);
+    karatsuba(&mut out);
+}
+
+fn linear(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* Both without leading zeros. */
+M_FN int r_mag_cmp(const m_u64 *a, m_u64 an, const m_u64 *b, m_u64 bn) {
+    if (an != bn) return an < bn ? -1 : 1;
+    while (an--) if (a[an] != b[an]) return a[an] < b[an] ? -1 : 1;
+    return 0;
+}
+/* r[0..an) = a + b for an >= bn. Returns the carry. r may be a or b. */
+M_FN m_u64 r_mag_add(m_u64 *r, const m_u64 *a, m_u64 an, const m_u64 *b, m_u64 bn) {
+    m_u64 carry = 0, i = 0;
+    for (; i < bn; ++i) {
+        m_u128 t = (m_u128)a[i] + b[i] + carry;
+        r[i] = (m_u64)t;
+        carry = (m_u64)(t >> 64);
+    }
+    for (; i < an; ++i) {
+        r[i] = a[i] + carry;
+        carry = r[i] < carry;
+    }
+    return carry;
+}
+/* r[0..an) = a - b for an >= bn. Returns the borrow. r may be a or b. */
+M_FN m_u64 r_mag_sub(m_u64 *r, const m_u64 *a, m_u64 an, const m_u64 *b, m_u64 bn) {
+    m_u64 borrow = 0, i = 0;
+    for (; i < bn; ++i) {
+        m_u64 x = a[i], y = b[i], t = x - y;
+        r[i] = t - borrow;
+        borrow = (x < y) | (t < borrow);
+    }
+    for (; i < an; ++i) {
+        m_u64 x = a[i];
+        r[i] = x - borrow;
+        borrow = x < borrow;
+    }
+    return borrow;
+}
+/* r[0..an) = |a - b| for an >= bn, with any leading limbs. Returns whether a < b. */
+M_FN m_bool r_mag_distance(m_u64 *r, const m_u64 *a, m_u64 an, const m_u64 *b, m_u64 bn) {
+    m_u64 i = an;
+    while (i > bn && !a[i - 1]) --i;
+    if (i == bn) while (i && a[i - 1] == b[i - 1]) --i;
+    if (i > bn || !i || a[i - 1] > b[i - 1]) {
+        (void)r_mag_sub(r, a, an, b, bn);
+        return 0;
+    }
+    (void)r_mag_sub(r, b, bn, a, bn);
+    for (i = bn; i < an; ++i) r[i] = 0;
+    return 1;
+}
+");
+}
+
+fn shifts(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* r[0..n) = a << s for s < 64. Returns the bits that leave at the top. r may be a. */
+M_FN m_u64 r_mag_shl(m_u64 *r, const m_u64 *a, m_u64 n, unsigned s) {
+    m_u64 carry = 0;
+    for (m_u64 i = 0; i < n; ++i) {
+        m_u64 x = a[i];
+        r[i] = x << s | carry;
+        carry = s ? x >> (64 - s) : 0;
+    }
+    return carry;
+}
+/* r[0..n) = a >> s for s < 64. r may be a. */
+M_FN void r_mag_shr(m_u64 *r, const m_u64 *a, m_u64 n, unsigned s) {
+    for (m_u64 i = 0; i < n; ++i) r[i] = a[i] >> s | (i + 1 < n && s ? a[i + 1] << (64 - s) : 0);
+}
+");
+}
+
+fn product(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* r[0..an + bn) = a * b for an, bn >= 1. r overlaps neither operand. */
+M_FN void r_mag_mul_base(m_u64 *r, const m_u64 *a, m_u64 an, const m_u64 *b, m_u64 bn) {
+    memset(r, 0, an * sizeof(m_u64));
+    for (m_u64 i = 0; i < bn; ++i) {
+        m_u64 carry = 0;
+        for (m_u64 j = 0; j < an; ++j) {
+            m_u128 t = (m_u128)a[j] * b[i] + r[i + j] + carry;
+            r[i + j] = (m_u64)t;
+            carry = (m_u64)(t >> 64);
+        }
+        r[i + an] = carry;
+    }
+}
+");
+}
+
+// With a = a1 B^h + a0 and b = b1 B^h + b0 the middle part of the product is
+// a0 b0 + a1 b1 - (a1 - a0)(b1 - b0), so three products do for four. Below 24
+// limbs four are cheaper. One level uses 4m + 1 limbs of scratch space for
+// m = ceil(n / 2), and 4n + 320 cover all levels.
+fn karatsuba(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#define M_KARATSUBA 24
+/* r[0..2n) = a[0..n) * b[0..n). r, t and the operands are disjoint. */
+M_FN void r_mag_mul_equal(m_u64 *r, const m_u64 *a, const m_u64 *b, m_u64 n, m_u64 *t) {
+    m_u64 h = n / 2, m = n - h, *middle = t + 2 * m + 1, *rest = t + 4 * m + 1;
+    m_bool opposite;
+    if (n < M_KARATSUBA) {
+        r_mag_mul_base(r, a, n, b, n);
+        return;
+    }
+    opposite = r_mag_distance(t, a + h, m, a, h) != r_mag_distance(t + m, b + h, m, b, h);
+    r_mag_mul_equal(middle, t, t + m, m, rest);
+    r_mag_mul_equal(r, a, b, h, rest);
+    r_mag_mul_equal(r + 2 * h, a + h, b + h, m, rest);
+    t[2 * m] = r_mag_add(t, r + 2 * h, 2 * m, r, 2 * h);
+    if (opposite) t[2 * m] += r_mag_add(t, t, 2 * m, middle, 2 * m);
+    else t[2 * m] -= r_mag_sub(t, t, 2 * m, middle, 2 * m);
+    (void)r_mag_add(r + h, r + h, 2 * n - h, t, 2 * m + 1);
+}
+/* r[0..an + bn) = a * b for an >= bn >= 1. The longer operand is cut into pieces of bn limbs. */
+M_FN void r_mag_mul(m_u64 *r, const m_u64 *a, m_u64 an, const m_u64 *b, m_u64 bn) {
+    m_u64 i = 0, *t;
+    if (bn < M_KARATSUBA) {
+        r_mag_mul_base(r, a, an, b, bn);
+        return;
+    }
+    t = r_big_room(6 * bn + 320);
+    memset(r, 0, (an + bn) * sizeof(m_u64));
+    for (; an - i >= bn; i += bn) {
+        r_mag_mul_equal(t, a + i, b, bn, t + 2 * bn);
+        (void)r_mag_add(r + i, r + i, an + bn - i, t, 2 * bn);
+    }
+    if (i < an) {
+        r_mag_mul(t, b, bn, a + i, an - i);
+        (void)r_mag_add(r + i, r + i, an + bn - i, t, an + bn - i);
+    }
+    free(t);
+}
+");
+}

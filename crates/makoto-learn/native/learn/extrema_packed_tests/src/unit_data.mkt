@@ -1,0 +1,315 @@
+use learn_extrema_cases::{chained, mix, noise};
+use learn_extrema_packed::{next, report, tell};
+use learn_extrema_lines::same_claim;
+use learn_extrema_tape::distinct;
+use learn_extrema_types::lost;
+use learn_extrema_uniform::draw;
+use learn_failure::{hushed, put, refuse};
+
+pub fn all(b: u8) -> [u8; 32] {
+    [b; 32]
+}
+
+pub fn inverse(x: [u8; 32]) -> [u8; 32] {
+    let first: u8 = x[0] ^ 255;
+    let mut out: [u8; 32] = [first; 32];
+    for i in 0..32usize
+        invariant out[0] == first
+    {
+        if i > 0 {
+            out[i] = x[i] ^ 255;
+        }
+    }
+    out
+}
+
+/// Byte `i` of a big-endian word.
+fn part(w: u64, i: usize) -> u8 {
+    (w >> ((56 -% 8 *% i) as% u32 & 63)) as% u8
+}
+
+fn words(a: u64, b: u64, c: u64, d: u64) -> [u8; 32] {
+    let mut x = [0u8; 32];
+    for i in 0..32usize {
+        let w: u64 = if i < 8 { a } else if i < 16 { b } else if i < 24 { c } else { d };
+        x[i] = part(w, i % 8);
+    }
+    x
+}
+
+/// Two bytes followed by copies of the third.
+fn two(a: u8, b: u8, rest: u8) -> [u8; 32] {
+    let mut x = [rest; 32];
+    x[0] = a;
+    x[1] = b;
+    x
+}
+
+fn motif(t: usize) -> u8 {
+    let p: usize = t % 128;
+    if p == 9 || p == 30 || p == 53 || p == 99 { 255 } else { 128 }
+}
+
+/// A marker, a tail reading eight ticks later and the best one after sixteen more.
+fn marked(t: usize) -> u8 {
+    let p: usize = t % 200;
+    if p == 3 {
+        return 0x10;
+    }
+    if p == 11 {
+        return 0xf0;
+    }
+    if p == 27 { 255 } else { 0x50 }
+}
+
+fn graded(t: usize) -> [u8; 32] {
+    let p: usize = t % 2048;
+    if p < 4 {
+        return [255u8; 32];
+    }
+    if p < 8 { two(255, 0, 0) } else { all(0) }
+}
+
+/// Background with a period of two or three, and peaks where `peak`.
+fn background(t: usize, period: usize, peak: bool) -> u8 {
+    if peak {
+        return 255;
+    }
+    if period > 0 && t % period == 0 { 0x20 } else { 0x40 }
+}
+
+fn deep(seed: u64, t: usize) -> [u8; 32] {
+    let p: usize = t % 1024;
+    if p == 700 || (p == 511 && seed % 2 == 1) {
+        return [255u8; 32];
+    }
+    if p == 1003 {
+        return two(255, 0xe0, 0);
+    }
+    if p == 9 || p == 17 || p == 21 || p == 37 || p == 511 || p == 512 {
+        return two(255, 0xdf, 255);
+    }
+    all(128)
+}
+
+fn plain(kind: u64, seed: u64, t: usize) -> [u8; 32]
+    ensures kind == 4 ==> result[0] == 0
+{
+    if kind == 4 {
+        return [0u8; 32];
+    }
+    let r: u64 = noise(seed, t);
+    if kind == 0 {
+        return words(r, mix(r), mix(r ^ 1), mix(r ^ 2));
+    }
+    if kind == 1 {
+        return all(motif(t));
+    }
+    if kind == 2 {
+        return all(marked(t));
+    }
+    if kind == 3 {
+        return graded(t);
+    }
+    if kind == 5 {
+        let mut x = [255u8; 32];
+        x[31] = r as% u8;
+        return x;
+    }
+    if kind == 6 {
+        return all(background(t, 3, t % 2048 < 512 && t % 23 == 19));
+    }
+    if kind == 7 {
+        return two((r % 64) as u8, 0x11, 0x11);
+    }
+    if kind == 8 {
+        return deep(seed, t);
+    }
+    if kind == 10 {
+        let gap: usize = 5 + (seed % 20) as usize;
+        return all(background(t, 2, t < 512 && t % gap == 3));
+    }
+    words((mix(r) >> ((r % 24) as u32)) ^ u64::MAX, mix(r ^ 1), mix(r ^ 2), mix(r ^ 3))
+}
+
+pub fn reading(kind: u64, seed: u64, t: usize, flip: bool) -> [u8; 32] {
+    let x = plain(kind, seed, t);
+    if flip { inverse(x) } else { x }
+}
+
+pub fn recording(kind: u64, seed: u64, len: usize, flip: bool) -> Result<Vec<[u8; 32]>, Failure> {
+    let mut v: Vec<[u8; 32]> = vec_new();
+    if len == 0 {
+        return Ok(v);
+    }
+    for t in 0..len {
+        put(&mut v, reading(kind, seed, t, flip))?;
+    }
+    Ok(v)
+}
+
+pub fn walk(run: &mut PackedRun, model: &PackedModel, kind: u64, seed: u64, flip: bool) -> Result<
+    Walk,
+    Failure,
+> {
+    let mut digest: u64 = 0;
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &model)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                digest = chained(digest, t as u64);
+                let value = reading(kind, seed, t, flip);
+                let better = tell(&mut run, &model, &value)?;
+            }
+        }
+    }
+    let found = report(&run, &model)?;
+    Ok(Walk { digest: digest, found: found })
+}
+
+/// 32 ones with another last byte.
+fn ending(b: u8) -> [u8; 32]
+    ensures result[0] == 255
+{
+    let mut x = [255u8; 32];
+    x[31] = b;
+    x
+}
+
+fn saturated(n: usize) -> [u8; 32] {
+    // The lowest value has the most active bits. All three share code 255.
+    if n <= 5 {
+        let mut low = [255u8; 32];
+        low[2] = 0x7f;
+        return low;
+    }
+    let mut x = [0u8; 32];
+    x[0] = 255;
+    x[1] = 255;
+    x[2] = 0x80;
+    if n > 6 {
+        x[31] = 1;
+    }
+    x
+}
+
+fn value_of(script: Script, n: usize, t: usize) -> [u8; 32] {
+    match script {
+        Script::Level(b) => [b; 32],
+        Script::Late(reads) => ending(if n <= reads { 254 } else { 255 }),
+        Script::Motif => ending(if motif(t) == 255 { 255 } else { 254 }),
+        Script::Clock => ending(t as% u8),
+        Script::Saturated => saturated(n),
+        Script::Marker(source) => {
+            if t == source {
+                return [16u8; 32];
+            }
+            if t == source +% 8 {
+                return [240u8; 32];
+            }
+            if t == source +% 24 { all(255) } else { all(80) }
+        }
+        Script::Sources => all(if t == 202 { 16 } else if t == 59 { 64 } else { 96 }),
+    }
+}
+
+pub fn scripted(script: Script, n: usize, t: usize, flip: bool) -> [u8; 32] {
+    if script == Script::Clock && !flip {
+        return ending(t as% u8);
+    }
+    let x = value_of(script, n, t);
+    if flip { inverse(x) } else { x }
+}
+
+pub fn trial(
+    run: &mut PackedRun,
+    model: &PackedModel,
+    script: Script,
+    flip: bool,
+    times: &mut Vec<usize>,
+) -> Result<Found, Failure> {
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &model)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                put(&mut times, t)?;
+                let value = scripted(script, times.len(), t, flip);
+                let better = tell(&mut run, &model, &value)?;
+            }
+        }
+    }
+    report(&run, &model)
+}
+
+pub fn drawn(rows: &[usize], len: usize, seed: u64, n: usize) -> Result<bool, Failure> {
+    let mut s = learn_extrema_uniform::times(len, seed);
+    for i in 0..n {
+        let t = draw(&mut s)?;
+        if i >= rows.len() || t != Some(rows[i]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn proper(times: &[usize], len: usize) -> bool {
+    for i in 0..times.len() {
+        if times[i] >= len {
+            return false;
+        }
+    }
+    distinct(&times)
+}
+
+pub fn alike(a: &Found, b: &Found) -> bool {
+    a.index == b.index
+        && a.key == b.key
+        && a.calls == b.calls
+        && a.uniform_calls == b.uniform_calls
+        && a.stop == b.stop
+        && a.threshold_hit == b.threshold_hit
+        && a.seed == b.seed
+        && same_claim(a.claim, b.claim)
+}
+
+/// A copy of a recording.
+fn copied(row: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, Failure>
+    uses alloc
+{
+    let mut v: Vec<[u8; 32]> = vec_new();
+    for i in 0..row.len() {
+        put(&mut v, row[i])?;
+    }
+    Ok(v)
+}
+
+pub fn rows_of(a: &[[u8; 32]], b: &[[u8; 32]]) -> Result<Vec<Vec<[u8; 32]>>, Failure> {
+    let first = copied(&a)?;
+    let second = copied(&b)?;
+    let mut v: Vec<Vec<[u8; 32]>> = vec_new();
+    put(&mut v, first)?;
+    put(&mut v, second)?;
+    if v.len() == 2 { Ok(v) } else { Err(lost()) }
+}
+
+impl Readings for Device {
+    fn read(&mut self, time: usize) -> Result<[u8; 32], Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        if self.calls == self.failing {
+            return Err(hushed(refuse(Error::Domain, "device")));
+        }
+        Ok([self.level as% u8; 32])
+    }
+}
+
+pub fn peak(p: usize) -> bool {
+    p == 9 || p == 17 || p == 21 || p == 37 || p == 511 || p == 512 || p == 700 || p == 1003
+}

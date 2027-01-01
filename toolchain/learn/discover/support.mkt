@@ -1,0 +1,341 @@
+// Refine one partition per output bit. Each round chooses a single
+// input bit for all cells that still contain both answers.
+use forest::ones;
+
+pub struct Support {
+    pub offsets: Vec<usize>,
+    // Within each output, input bits are ordered by 64*column + position.
+    pub bits: Vec<usize>,
+}
+
+pub fn empty() -> Support uses alloc {
+    Support { offsets: vec_new(), bits: vec_new() }
+}
+
+pub const INCOMPLETE: usize = 11;
+pub const LIMIT: usize = 12;
+pub const SCANS: usize = 13;
+const MAX_SCANS: usize = 536870912;
+const MAX_PARENTS: usize = 10;
+
+pub fn diagnostic(code: usize) uses io {
+    if code == INCOMPLETE { eprint_bytes(b"incomplete coverage of discovered parent assignments\n"); }
+    else if code == LIMIT { eprint_bytes(b"discovery exceeded ten parents for a local map\n"); }
+    else if code == SCANS { eprint_bytes(b"discovery exceeded the packed scan budget\n"); }
+    else { forest::diagnostic(code); }
+}
+
+// For each feature sum the sample-weighted Gini improvements. Round
+// down separately in each cell, retaining 48 fractional bits. Even a
+// zero gain can reveal interactions. Break ties by balance, then input
+// order. The returned sentinel means that no bit splits any mixed cell.
+fn choose(columns: &[u64], masks: &[u64], truth: &[u64], n: &[u64], p: &[u64]) -> usize {
+    let words = truth.len();
+    let features = columns.len()/words;
+    let mut best = features;
+    let mut score = 0u128;
+    let mut balance = 0u64;
+    for bit in 0usize..features {
+        let mut gain = 0u128;
+        let mut splits = 0u64;
+        for k in 0usize..n.len() {
+            let mut high = 0u64;
+            let mut hits = 0u64;
+            for j in 0usize..words {
+                let x = columns[bit*words+j] & masks[k*words+j];
+                high += ones(x);
+                hits += ones(x & truth[j]);
+            }
+            let split = high*(n[k]-high);
+            if split == 0 { continue; }
+            let a = n[k]*hits;
+            let b = p[k]*high;
+            let delta = (if a > b { a-b } else { b-a }) as u128;
+            gain += ((delta*delta) << 48) / ((n[k]*split) as u128);
+            splits += split;
+        }
+        if gain > score || (gain == score && splits > balance) {
+            best = bit;
+            score = gain;
+            balance = splits;
+        }
+    }
+    best
+}
+
+// Table entries are 0 for unseen, 1 for false and 2 for true. A parent
+// can disappear only if each pair of observed answers agrees. Try the
+// most recently selected parent first and preserve every remaining hole.
+fn prune(parents: &mut [usize], table: &mut [u8]) -> Option<usize> {
+    let mut size = parents.len();
+    let mut count = table.len();
+    let mut merged = [0u8;512];
+    let mut j = size;
+    while j > 0 {
+        j -= 1;
+        let stride = 1usize << (j as u32);
+        let mut ok = true;
+        for i in 0usize..count/2 {
+            let low = i + (i/stride)*stride;
+            let value = table[low] | table[low+stride];
+            if value == 3 { ok = false; break; }
+            merged[i] = value;
+        }
+        if ok {
+            count /= 2;
+            for i in 0usize..count { table[i] = merged[i]; }
+            size -= 1;
+            for i in j..size { parents[i] = parents[i+1]; }
+        }
+    }
+    for i in 0usize..count { if table[i] == 0 { return None; } }
+    for i in 1usize..size {
+        let bit = parents[i];
+        let mut at = i;
+        while at > 0 && bit < parents[at-1] { parents[at] = parents[at-1]; at -= 1; }
+        parents[at] = bit;
+    }
+    Some(size)
+}
+
+struct Workspace {
+    ids: Vec<usize>,
+    columns: Vec<u64>,
+    groups: Vec<usize>,
+    masks: Vec<u64>,
+    remaining: usize,
+}
+
+// Pack the validated inputs once. One bit of a column bitmap represents
+// a row, so duplicate observations still have their full weight.
+fn pack(w: &mut Workspace, rows: &[u64], widths: &[usize], n: usize) -> bool uses alloc {
+    let words = (n+63)/64;
+    let mut size = 0usize;
+    for j in 0usize..widths.len() { size += widths[j]; }
+    if !vec_try_reserve(&mut w.ids,size) || !vec_try_reserve(&mut w.columns,size*words)
+        || !vec_try_reserve(&mut w.groups,n) { return false; }
+    for j in 0usize..widths.len() {
+        for bit in 0usize..widths[j] { vec_push(&mut w.ids,64*j+bit); }
+    }
+    for j in 0usize..size*words { vec_push(&mut w.columns,0u64); }
+    for i in 0usize..n {
+        vec_push(&mut w.groups,0usize);
+        let mut base = 0usize;
+        for j in 0usize..widths.len() {
+            let mut value = rows[i*widths.len()+j];
+            while value != 0 {
+                let rest = value & (value-1);
+                let bit = base + (ones((value^rest)-1) as usize);
+                w.columns[bit*words+i/64] |= 1u64 << ((i%64) as u32);
+                value = rest;
+            }
+            base += widths[j];
+        }
+    }
+    true
+}
+
+fn lane(w: &mut Workspace, labels: &[u64], shift: u32, parents: &mut [usize],
+        length: &mut usize) -> usize uses alloc {
+    let words = (labels.len()+63)/64;
+    let mut truth = [0u64;1024];
+    for i in 0usize..labels.len() {
+        w.groups[i] = 0;
+        truth[i/64] |= ((labels[i] >> shift) & 1) << ((i%64) as u32);
+    }
+    let mut n = [0u64;1024];
+    let mut p = [0u64;1024];
+    let mut table = [0u8;1024];
+    let mut index = [0usize;1024];
+    let mut count = 1usize;
+    for depth in 0usize..MAX_PARENTS+1 {
+        for k in 0usize..count { n[k] = 0; p[k] = 0; }
+        for i in 0usize..labels.len() {
+            let k = w.groups[i];
+            n[k] += 1;
+            p[k] += (labels[i] >> shift) & 1;
+        }
+        // Only mixed cells consume bitmap space and scan budget.
+        let mut mixed = 0usize;
+        for k in 0usize..count {
+            index[k] = count;
+            if p[k] == 0 { table[k] = if n[k] == 0 { 0u8 } else { 1u8 }; }
+            else if p[k] == n[k] { table[k] = 2; }
+            else {
+                index[k] = mixed;
+                n[mixed] = n[k];
+                p[mixed] = p[k];
+                mixed += 1;
+            }
+        }
+        if mixed == 0 {
+            match prune(&mut parents[0..depth],&mut table[0..count]) {
+                Some(size) => { length = size; return 0; },
+                None => { return INCOMPLETE; },
+            }
+        }
+        if depth == MAX_PARENTS { return LIMIT; }
+        if w.columns.len() > w.remaining/mixed { return SCANS; }
+        w.remaining -= w.columns.len()*mixed;
+        let needed = words*mixed;
+        if needed > w.masks.len() {
+            let extra = needed-w.masks.len();
+            if !vec_try_reserve(&mut w.masks,extra) { return forest::SPACE; }
+            for j in 0usize..extra { vec_push(&mut w.masks,0u64); }
+        }
+        for j in 0usize..needed { w.masks[j] = 0; }
+        for i in 0usize..labels.len() {
+            let k = index[w.groups[i]];
+            if k < mixed { w.masks[k*words+i/64] |= 1u64 << ((i%64) as u32); }
+        }
+        let bit = choose(&w.columns,&w.masks,&truth[0..words],&n[0..mixed],&p[0..mixed]);
+        if bit == w.ids.len() { return forest::CONFLICT; }
+        parents[depth] = w.ids[bit];
+        for i in 0usize..labels.len() {
+            let value = (w.columns[bit*words+i/64] >> ((i%64) as u32)) & 1;
+            if value != 0 { w.groups[i] += count; }
+        }
+        count *= 2;
+    }
+    LIMIT
+}
+
+fn fit(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+       s: &mut Support, budget: usize) -> usize uses alloc {
+    if s.offsets.len() != 0 || s.bits.len() != 0 { return forest::BUFFER; }
+    let status = forest::check(&rows,&widths,&labels,output);
+    if status != 0 { return status; }
+    let mut w = Workspace { ids: vec_new(), columns: vec_new(), groups: vec_new(),
+                            masks: vec_new(), remaining: budget };
+    if !pack(&mut w,&rows,&widths,labels.len()) { return forest::SPACE; }
+    let mut ends = [0usize;65];
+    let mut bits = [0usize;640];
+    let mut total = 0usize;
+    for bit in 0usize..output {
+        let mut used = 0usize;
+        let error = lane(&mut w,&labels,bit as u32,&mut bits[total..total+MAX_PARENTS],&mut used);
+        if error != 0 { return error; }
+        total += used;
+        ends[bit+1] = total;
+    }
+    // Nothing is published unless every output is fully determined.
+    if !vec_try_reserve(&mut s.offsets,output+1) || !vec_try_reserve(&mut s.bits,total) {
+        return forest::SPACE;
+    }
+    for i in 0usize..output+1 { vec_push(&mut s.offsets,ends[i]); }
+    for i in 0usize..total { vec_push(&mut s.bits,bits[i]); }
+    0
+}
+
+pub fn infer(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+             s: &mut Support) -> usize uses alloc {
+    fit(&rows,&widths,&labels,output,&mut s,MAX_SCANS)
+}
+
+#[test]
+fn arbitrary_positions_and_different_parent_counts() uses alloc {
+    let mut rows = [0u64;136];
+    let mut labels = [0u64;68];
+    for i in 0usize..68 {
+        let hi = (i as u64) & 1;
+        rows[2*i] = (i as u64) & 2;
+        rows[2*i+1] = hi << 63;
+        labels[i] = 4 | hi | (rows[2*i] & (hi << 1));
+    }
+    let widths = [8usize,64];
+    let mut s = empty();
+    assert infer(&rows,&widths,&labels,3,&mut s) == 0;
+    assert s.offsets.len() == 4 && s.bits.len() == 3;
+    assert s.offsets[0] == 0 && s.offsets[1] == 1 && s.offsets[2] == 3 && s.offsets[3] == 3;
+    assert s.bits[0] == 127 && s.bits[1] == 1 && s.bits[2] == 127;
+}
+
+#[test]
+fn rejects_unknown_assignments_and_conflicting_rows() uses alloc {
+    let rows = [0u64,1,2];
+    let labels = [0u64,1,1];
+    let widths = [2usize];
+    let one = [1usize];
+    let same = [0u64,0];
+    let mut s = empty();
+    assert infer(&rows,&widths,&labels,1,&mut s) == INCOMPLETE;
+    assert infer(&same,&one,&labels[0..2],1,&mut s) == forest::CONFLICT;
+    assert infer(&rows,&one,&labels,1,&mut s) == forest::INPUT;
+    assert infer(&same,&one,&rows[1..3],1,&mut s) == forest::OUTPUT;
+    assert infer(&rows,&one,&labels[0..2],1,&mut s) == forest::LENGTH;
+    assert s.offsets.len() == 0 && s.bits.len() == 0;
+}
+
+#[test]
+fn earlier_parent_survives_a_redundant_column() {
+    // The fourth assignment was never measured. It can be merged
+    // with the second, but the remaining two labels must stay apart.
+    let mut parents = [3usize,1];
+    let mut table = [1u8,2,1,0];
+    assert prune(&mut parents,&mut table) == Some(1usize);
+    assert parents[0] == 3;
+    let mut holes = [1u8,2,2,0];
+    assert prune(&mut parents,&mut holes) == None;
+}
+
+#[test]
+fn gain_then_balance_then_input_order() {
+    let columns = [0u64,0x11,0x33,0x55,1];
+    let mask = [255u64];
+    let truth = [15u64];
+    let n = [8u64];
+    let p = [4u64];
+    assert choose(&columns[0..4],&mask,&truth,&n,&p) == 2;
+    assert choose(&columns,&mask,&truth,&n,&p) == 4;
+}
+
+#[test]
+fn round_each_mixed_cell_before_summing() {
+    // Two groups of six, with only the first row of each set. The
+    // first input contributes 1/6 + 1/6 and wins on balance alone.
+    // The second contributes 1/3 + 0, one more unit after truncation.
+    // The third wins with 1/6 + 1/3 only when both cells are counted.
+    let columns = [0x38eu64,3,0xce];
+    let masks = [63u64,4032];
+    let truth = [65u64];
+    let n = [6u64,6];
+    let p = [1u64,1];
+    assert choose(&columns[0..2],&masks,&truth,&n,&p) == 1;
+    assert choose(&columns,&masks,&truth,&n,&p) == 2;
+}
+
+#[test]
+fn scan_budget_covers_all_mixed_cells_and_outputs() uses alloc {
+    let mut rows = [0u64;65];
+    let mut labels = [0u64;65];
+    for i in 0usize..65 {
+        rows[i] = (i as u64) & 3;
+        labels[i] = if i%4 == 1 || i%4 == 2 { 3u64 } else { 0u64 };
+    }
+    // Two words per input bit. Each parity needs one cell, then two.
+    let widths = [2usize];
+    let mut s = empty();
+    assert fit(&rows,&widths,&labels,2,&mut s,23) == SCANS;
+    assert s.offsets.len() == 0 && s.bits.len() == 0;
+    assert fit(&rows,&widths,&labels,2,&mut s,24) == 0;
+    assert s.bits.len() == 4 && s.offsets[2] == 4;
+    assert infer(&rows,&widths,&labels,2,&mut s) == forest::BUFFER;
+}
+
+#[test]
+fn ten_parents_are_allowed_but_eleven_are_refused() uses alloc {
+    let mut rows = [0u64;2048];
+    let mut labels = [0u64;2048];
+    for i in 0usize..2048 {
+        rows[i] = i as u64;
+        let mut parity = 0u64;
+        for j in 0u32..11 { parity ^= (rows[i] >> j) & 1; }
+        labels[i] = parity;
+    }
+    let widths = [11usize];
+    let mut s = empty();
+    assert infer(&rows,&widths,&labels,1,&mut s) == LIMIT;
+    assert infer(&rows[0..1024],&widths,&labels[0..1024],1,&mut s) == 0;
+    assert s.bits.len() == 10 && s.offsets[1] == 10;
+    for i in 0usize..10 { assert s.bits[i] == i; }
+}

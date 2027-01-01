@@ -1,0 +1,401 @@
+// The programs of the Lean backend: fixed environments, private directories,
+// bounded output and the messages of Lean (kotowari/04 sections 4 and 7).
+//
+// A problem is a text, `W0009 message`, or nothing.
+//
+// Interface
+//   command(program, directory)          an environment of LC_ALL and TZ
+//   run(c, input, limit_ms)              0 waits for the end
+//   run_jobs(c, limit_ms, directory, jobs)
+//                                        each finished job renews the limit
+//   watchdog()                           milliseconds for one producer step
+//   scratch(parent)                      a new directory for this program
+//   temporary()                          the directory for such directories
+//   read_regular(path, limit, data)      the bytes of one regular file
+//   frontend_messages, cli_messages, lake_messages, lines, bounded
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::number;
+use cert_text::put;
+use host::Command;
+use std::byte_index::compare;
+use std::little_endian::load64;
+
+pub const ACCESS: [u8; 58] = b"W0009 could not access a required verifier file or process";
+const REGULAR: [u8; 29] = b"W0009 expected a regular file";
+const LONG: [u8; 33] = b"W0101 file exceeds the byte limit";
+const CHANGED: [u8; 39] = b"W0009 file length changed while reading";
+
+// What a program printed is kept up to this many bytes. The rest only
+// stays in a temporary file, and a program that floods that is stopped.
+const KEEP: usize = 65536;
+const FLOOD: u64 = 1073741824;
+
+pub fn command(program: &[u8], directory: &[u8]) -> Command uses alloc {
+    let mut c = host::command(&program);
+    host::directory(&mut c,&directory);
+    host::set(&mut c,b"LC_ALL=C");
+    host::set(&mut c,b"TZ=UTC");
+    c
+}
+
+// `status` is the exit code or 256 plus a signal. `next` is the first job
+// that had not started when run_jobs ended.
+pub struct Ran { pub problem: Vec<u8>, pub status: i64, pub out: Vec<u8>, pub err: Vec<u8>, pub next: usize }
+
+pub fn is_good(r: &Ran) -> bool { r.problem.len() == 0 && r.status == 0 }
+
+// Good, and with nothing printed.
+pub fn is_clean(r: &Ran) -> bool { is_good(&r) && r.out.len() == 0 && r.err.len() == 0 }
+
+fn failed(problem: &[u8], next: usize) -> Ran uses alloc {
+    let words = copy(&problem);
+    Ran { problem: words, status: 0-1, out: vec_new(), err: vec_new(), next: next }
+}
+
+fn length(h: i64) -> u64 uses fs {
+    let mut words = [0u8;64];
+    if os_file_snapshot(h,&mut words) != 64 { return FLOOD; }
+    load64(&words,24)
+}
+
+fn kept(h: i64) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let mut part = [0u8;8192];
+    while out.len() < KEEP decreases KEEP-out.len() {
+        let n = os_read_at(h,&mut part,0,8192,out.len());
+        if n <= 0 { return out; }
+        put(&mut out,&part[0..n as usize]);
+    }
+    out
+}
+
+// Whether the log of a job is there. The frontend opens it when the job
+// before is finished.
+fn started(directory: &[u8], job: usize) -> bool uses alloc,fs {
+    let mut name: Vec<u8> = vec_new();
+    number(&mut name,job as u64);
+    put(&mut name,b".log");
+    let path = src_object::below(&directory,&name);
+    match host::look(&path,false) { Ok(f) => f.kind == host::REGULAR, Err(_) => false, }
+}
+
+struct Watch { status: i64, next: usize }
+
+fn watch(pid: i64, out: i64, err: i64, limit_ms: u64, directory: &[u8], jobs: usize) -> Watch uses alloc,env,fs,time {
+    let mut next = 1usize;
+    let mut start = os_steady_ms();
+    let slice = if limit_ms == 0 { 250u64 } else { 20u64 };
+    while true {
+        let status = host_calls::sys_wait(pid,slice);
+        if status != host::RUNNING { return Watch { status: status, next: next }; }
+        if length(out) >= FLOOD || length(err) >= FLOOD {
+            let _stopped = host_calls::sys_stop(pid);
+            return Watch { status: 0-27, next: next };
+        }
+        if limit_ms > 0 {
+            let before = next;
+            while next < jobs && started(&directory,next) decreases jobs-next { next += 1; }
+            if next != before { start = os_steady_ms(); }
+            let now = os_steady_ms();
+            if now >= start && (now-start) as u64 >= limit_ms {
+                let _stopped = host_calls::sys_stop(pid);
+                return Watch { status: host::RUNNING, next: next };
+            }
+        }
+    }
+    Watch { status: 0-1, next: next }
+}
+
+fn stopped(limit_ms: u64) -> Vec<u8> uses alloc {
+    let mut out = copy(b"W0012 the host watchdog stopped the producer after ");
+    if limit_ms%1000 == 0 { number(&mut out,limit_ms/1000); put(&mut out,b" s"); }
+    else { number(&mut out,limit_ms); put(&mut out,b" ms"); }
+    put(&mut out,b" of host time (inconclusive)");
+    out
+}
+
+// The first problem of the runner says nothing about a goal: W0012 after a
+// timeout is inconclusive and never a failed proof.
+pub fn is_timeout(problem: &[u8]) -> bool { has_code(&problem,b"W0012") }
+
+pub fn has_code(problem: &[u8], code: &[u8]) -> bool { problem.len() >= 5 && compare(&problem[0..5],&code) == 0 }
+
+// The message of a problem without its code.
+pub fn message(problem: &[u8]) -> Vec<u8> uses alloc { if problem.len() < 6 { return copy(b""); } copy(&problem[6..problem.len()]) }
+
+fn shut(h: i64) uses fs { if h > 0 { let _closed = os_close(h); } }
+
+fn feed(input: &[u8]) -> i64 uses fs {
+    if input.len() == 0 { return 0; }
+    let h = os_tempfile();
+    if h < 0 { return h; }
+    let mut at = 0usize;
+    while at < input.len() decreases input.len()-at {
+        let n = os_write(h,&input,at,input.len()-at);
+        if n <= 0 { shut(h); return 0-5; }
+        at += n as usize;
+    }
+    let back = host_calls::sys_rewind(h);
+    if back < 0 { shut(h); return back; }
+    h
+}
+
+fn collect(c: &Command, input: i64, out: i64, err: i64, limit_ms: u64, directory: &[u8], jobs: usize) -> Ran uses alloc,env,fs,time {
+    let pid = host::start(&c,input,out,err);
+    if pid < 0 { return failed(&ACCESS,1); }
+    let seen = watch(pid,out,err,limit_ms,&directory,jobs);
+    if seen.status == host::RUNNING { let words = stopped(limit_ms); return failed(&words,seen.next); }
+    if seen.status < 0 { return failed(&ACCESS,seen.next); }
+    let a = kept(out);
+    let b = kept(err);
+    Ran { problem: vec_new(), status: seen.status, out: a, err: b, next: seen.next }
+}
+
+fn launch(c: &Command, input: &[u8], limit_ms: u64, directory: &[u8], jobs: usize) -> Ran uses alloc,env,fs,time {
+    let source = feed(&input);
+    if source < 0 { return failed(&ACCESS,1); }
+    let out = os_tempfile();
+    let err = os_tempfile();
+    if out <= 0 || err <= 0 { shut(source); shut(out); shut(err); return failed(&ACCESS,1); }
+    let done = collect(&c,source,out,err,limit_ms,&directory,jobs);
+    shut(source);
+    shut(out);
+    shut(err);
+    done
+}
+
+pub fn run(c: &Command, input: &[u8], limit_ms: u64) -> Ran uses alloc,env,fs,time { launch(&c,&input,limit_ms,b"",0) }
+
+pub fn run_jobs(c: &Command, limit_ms: u64, directory: &[u8], jobs: usize) -> Ran uses alloc,env,fs,time {
+    launch(&c,b"",limit_ms,&directory,jobs)
+}
+
+// Digits only, as a host setting that is not one is ignored.
+fn parsed(words: &[u8]) -> Option<u64> {
+    if words.len() == 0 { return None; }
+    let mut out = 0u64;
+    for i in 0usize..words.len() {
+        if !cert_text::is_digit(words[i]) { return None; }
+        let digit = (words[i]-48) as u64;
+        if out > (18446744073709551615-digit)/10 { return None; }
+        out = out*10+digit;
+    }
+    Some(out)
+}
+
+// The limit from the setting in seconds, from 1 to 1800, and a test's
+// setting in milliseconds, which can only shorten it.
+pub fn limit(seconds: &[u8], test_ms: &[u8]) -> u64 {
+    let mut out = 120000u64;
+    match parsed(&seconds) { Some(n) => { if n >= 1 && n <= 1800 { out = n*1000; } }, None => {}, }
+    match parsed(&test_ms) { Some(n) => { if n < out { out = n; } }, None => {}, }
+    out
+}
+
+pub fn watchdog() -> u64 uses alloc,env {
+    let mut seconds: Vec<u8> = vec_new();
+    let mut test_ms: Vec<u8> = vec_new();
+    let _a = host::variable(b"SANIWA_PRODUCER_SECONDS",&mut seconds);
+    let _b = host::variable(b"SANIWA_TEST_WATCHDOG_MS",&mut test_ms);
+    limit(&seconds,&test_ms)
+}
+
+pub fn temporary() -> Vec<u8> uses alloc,env {
+    let mut out: Vec<u8> = vec_new();
+    let set = host::variable(b"TMPDIR",&mut out);
+    if !set || out.len() == 0 { return copy(b"/tmp"); }
+    out
+}
+
+// Nothing when the directory cannot be made.
+pub fn scratch(parent: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let whole = match host::canonical(&parent) { Ok(path) => path, Err(_) => { return copy(b""); }, };
+    let made = match host::work_directory(&whole,b".saniwa-") { Ok(path) => path, Err(_) => { return copy(b""); }, };
+    made
+}
+
+pub fn remove(path: &[u8]) uses alloc,fs { if path.len() > 0 { let _gone = host::remove_tree(&path,64); } }
+
+// A file that grew is too large for its first size.
+fn unread(code: i64) -> Vec<u8> uses alloc { if code == 0-27 { return copy(&CHANGED); } copy(&ACCESS) }
+
+fn contents(dir: i64, name: &[u8], size: usize, data: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let bytes = match host::read_in(dir,&name,size) { Ok(all) => all, Err(code) => { return unread(code); }, };
+    if bytes.len() != size { return copy(&CHANGED); }
+    put(&mut data,&bytes);
+    copy(b"")
+}
+
+// The bytes of a file that is no link and does not change meanwhile.
+pub fn read_regular(path: &[u8], limit: usize, data: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let there = match host::look(&path,false) { Ok(f) => f, Err(_) => { return copy(&ACCESS); }, };
+    if there.kind != host::REGULAR { return copy(&REGULAR); }
+    if there.size > limit as u64 { return copy(&LONG); }
+    let mut cut = path.len();
+    while cut > 0 && path[cut-1] != 47 decreases cut { cut -= 1; }
+    let dir = if cut == 0 { host_calls::sys_folder(0-1,b".",false) } else { host_calls::sys_folder(0-1,&path[0..cut],false) };
+    if dir < 0 { return copy(&ACCESS); }
+    let problem = contents(dir,&path[cut..path.len()],there.size as usize,&mut data);
+    let _shut = os_close(dir);
+    problem
+}
+
+// Messages are notes for a reader. They enter no digest and no decision.
+const NOTES: usize = 12;
+const NOTE: usize = 4096;
+
+pub fn bounded(messages: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    let all = cert_text::entries(&messages);
+    let shown = if all < NOTES { all } else { NOTES };
+    for i in 0usize..shown {
+        let words = cert_text::entry(&messages,i);
+        if words.len() <= NOTE { cert_text::push(&mut out,&words); continue; }
+        let mut end = NOTE;
+        while end > 0 && (words[end] & 192) == 128 decreases end { end -= 1; }
+        let mut short = copy(&words[0..end]);
+        put(&mut short,b" \xe2\x80\xa6 [truncated: first ");
+        number(&mut short,end as u64);
+        put(&mut short,b" of ");
+        number(&mut short,words.len() as u64);
+        put(&mut short,b" bytes]");
+        cert_text::push(&mut out,&short);
+    }
+    if all > NOTES {
+        let mut more: Vec<u8> = vec_new();
+        number(&mut more,(all-NOTES) as u64);
+        put(&mut more,b" further messages not shown");
+        cert_text::push(&mut out,&more);
+    }
+    out
+}
+
+fn trimmed(words: &[u8]) -> usize {
+    let mut end = words.len();
+    while end > 0 && (words[end-1] == 32 || (words[end-1] >= 9 && words[end-1] <= 13)) decreases end { end -= 1; }
+    end
+}
+
+// The lines of a text, without their ends.
+pub fn lines(text: &[u8], blank: bool) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut at = 0usize;
+    while at < text.len() decreases text.len()-at {
+        let mut end = at;
+        while end < text.len() && text[end] != 10 decreases text.len()-end { end += 1; }
+        let last = if end > at && end < text.len() && text[end-1] == 13 { end-1 } else { end };
+        if blank || trimmed(&text[at..last]) > 0 { cert_text::push(&mut out,&text[at..last]); }
+        at = end+1;
+    }
+    out
+}
+
+fn field(d: &cert_value::Doc, n: usize, name: &[u8], kind: usize) -> usize {
+    let v = cert_value::find(&d,n,&name);
+    if v == cert_value::NONE || cert_value::kind(&d,v) != kind { return cert_value::NONE; }
+    v
+}
+
+// One JSON object of the frontend as `source:line:column: severity: text`.
+fn message_of(source: &[u8], line: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = cert_json::parse(&line,&mut d,&mut problem);
+    if problem.len() > 0 || n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::TABLE { return out; }
+    let kind = field(&d,n,b"kind",cert_value::STRING);
+    let severity = field(&d,n,b"severity",cert_value::STRING);
+    let text = field(&d,n,b"data",cert_value::STRING);
+    let row = field(&d,n,b"line",cert_value::INTEGER);
+    let column = field(&d,n,b"column",cert_value::INTEGER);
+    if kind == cert_value::NONE || severity == cert_value::NONE || text == cert_value::NONE { return out; }
+    if row == cert_value::NONE || column == cert_value::NONE || !cert_value::text_is(&d,kind,b"message") { return out; }
+    if cert_value::value(&d,row) < 0 || cert_value::value(&d,column) < 0 { return out; }
+    put(&mut out,&source);
+    byte(&mut out,58);
+    number(&mut out,cert_value::value(&d,row) as u64);
+    byte(&mut out,58);
+    number(&mut out,cert_value::value(&d,column) as u64);
+    put(&mut out,b": ");
+    let level = cert_value::text(&d,severity);
+    put(&mut out,&level);
+    put(&mut out,b": ");
+    let words = cert_value::text(&d,text);
+    put(&mut out,&words);
+    out
+}
+
+// What the frontend says about a generated module, one object on each line.
+// `source` is the relative name that it was given, so no path of this
+// machine appears. Without such an object, its own lines.
+pub fn frontend_messages(source: &[u8], printed: &[u8]) -> List uses alloc {
+    let text = cert_text::lossy(&printed);
+    let all = lines(&text,false);
+    let mut out = cert_text::list();
+    for i in 0usize..cert_text::entries(&all) {
+        let line = cert_text::entry(&all,i);
+        let one = message_of(&source,&line);
+        if one.len() > 0 { cert_text::push(&mut out,&one); }
+    }
+    if cert_text::entries(&out) == 0 { return bounded(&all); }
+    bounded(&out)
+}
+
+fn both(r: &Ran) -> Vec<u8> uses alloc {
+    let mut out = cert_text::lossy(&r.out);
+    let more = cert_text::lossy(&r.err);
+    put(&mut out,&more);
+    out
+}
+
+fn begins(line: &[u8], source: &[u8]) -> bool {
+    line.len() > source.len()+1 && compare(&line[0..source.len()],&source) == 0 && line[source.len()] == 58 && cert_text::is_digit(line[source.len()+1])
+}
+
+fn finish(out: &mut List, one: &[u8]) uses alloc { if one.len() > 0 { cert_text::push(&mut out,&one[0..trimmed(&one)]); } }
+
+// The messages of `lean` for one file. Each starts with the file and a
+// position, and the lines after it belong to it.
+pub fn cli_messages(source: &[u8], r: &Ran) -> List uses alloc {
+    let text = both(&r);
+    let all = lines(&text,true);
+    let mut out = cert_text::list();
+    let mut start = 0usize;
+    let count = cert_text::entries(&all);
+    while start < count {
+        let first = cert_text::entry(&all,start);
+        if trimmed(&first) == 0 { start += 1; continue; }
+        let mut one = copy(&first);
+        let mut i = start+1;
+        while i < count {
+            let line = cert_text::entry(&all,i);
+            if begins(&line,&source) { break; }
+            byte(&mut one,10);
+            put(&mut one,&line);
+            i += 1;
+        }
+        finish(&mut out,&one);
+        start = i;
+    }
+    bounded(&out)
+}
+
+fn is_flagged(line: &[u8]) -> bool {
+    (line.len() >= 6 && compare(&line[0..6],b"error:") == 0) || (line.len() >= 8 && compare(&line[0..8],b"warning:") == 0)
+}
+
+// The errors and warnings of a failed Lake build, or its last lines.
+pub fn lake_messages(r: &Ran) -> List uses alloc {
+    let text = both(&r);
+    let all = lines(&text,false);
+    let count = cert_text::entries(&all);
+    let mut out = cert_text::list();
+    for i in 0usize..count { let line = cert_text::entry(&all,i); if is_flagged(&line) { cert_text::push(&mut out,&line); } }
+    if cert_text::entries(&out) == 0 {
+        let from = if count > NOTES { count-NOTES } else { 0usize };
+        for i in from..count { let line = cert_text::entry(&all,i); cert_text::push(&mut out,&line); }
+    }
+    bounded(&out)
+}

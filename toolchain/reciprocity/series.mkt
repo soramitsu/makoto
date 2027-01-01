@@ -1,0 +1,146 @@
+// makoto-series/1. Each equation is a sum equal to zero. The six
+// primitive equations are just the zero and successor definitions of
+// three finite sequences. Set q=t^2 to keep exponents integral.
+mod indices;
+mod linear;
+
+use linear::Term;
+use linear::Cursor;
+
+fn row(text: &[u8], pool: &mut [Term], id: usize) -> Option<()> {
+    let mut pos = Cursor { n: 0 };
+    let mut n = 0usize;
+    while pos.n < text.len() {
+        if n >= 8 { return None; }
+        let a = linear::parse(&text, &mut pos)?;
+        let zero = indices::constant(0);
+        if a.tag != 86 && a.tag != 80 && a.tag != 72 && a.tag != 67 { return None; }
+        if a.tag != 72 && a.z != zero { return None; }
+        if (a.tag == 86 || a.tag == 67) && a.y != zero { return None; }
+        if a.tag == 86 && a.x != zero { return None; }
+        pool[8*id+n] = a;
+        n += 1;
+    }
+    if n == 0 { return None; }
+    Some(())
+}
+
+// V is the constant 1. P(x,y) multiplies the y factors starting at x+1.
+// H(x,y,z) accumulates t^(2(y+1)n)P(x,n) for n<z.
+// C(x) is the signed pentagonal sum for -x <= k <= x.
+fn definitions(pool: &mut [Term]) -> Option<()> {
+    row(b"+P,0,0,x,0,0 -V,0,0,0,0,0 ", &mut pool, 0)?;
+    row(b"+P,0,0,x,y+1,0 -P,0,0,x,y,0 +P,0,2*x+2*y+2,x,y,0 ", &mut pool, 1)?;
+    row(b"+H,0,0,x,y,0 ", &mut pool, 2)?;
+    row(b"+H,0,0,x,y,z+1 -H,0,0,x,y,z -P,0,2*y*z+2*z,x,z,0 ", &mut pool, 3)?;
+    row(b"+C,0,0,0,0,0 -V,0,0,0,0,0 ", &mut pool, 4)?;
+    row(b"+C,0,0,x+1,0,0 -C,0,0,x,0,0 +V,x,3*x*x+5*x+2,0,0,0 +V,x,3*x*x+7*x+4,0,0,0 ", &mut pool, 5)?;
+    // Require all pairs of partial products and partial sums after
+    // degree z to agree through t^(2z), for arbitrary x,y,z.
+    row(b"+P,0,0,0,z+x+1,0 -C,0,0,z+y,0,0 ", &mut pool, 15)?;
+    Some(())
+}
+
+fn line(buf: &mut [u8]) -> Option<usize> uses io {
+    for i in 0usize..buf.len() {
+        let c = read_byte()?;
+        if c == 10 {
+            if i == 0 || buf[i-1] == 32 { return None; }
+            buf[i] = 32;
+            return Some(i+1);
+        }
+        if c < 32 || c > 126 { return None; }
+        buf[i] = c;
+    }
+    None
+}
+
+fn combine(pool: &[Term], id: usize, scale: &Term, cut: bool,
+    rest: &mut [Term], used: &mut Cursor) -> bool {
+    let mut end = 8*id;
+    while end < 8*id+8 && pool[end].tag != 0 { end += 1; }
+    if end == 8*id { return false; }
+    linear::add(&pool[8*id..end], &scale, cut, &mut rest, &mut used)
+}
+
+// The conclusion minus the signed instances must normalize to zero.
+// A step may use its own induction hypothesis only at the predecessor
+// with all other parameters unchanged. No circular lemma references.
+fn discharge(pool: &[Term], id: usize, target: &Term, step: bool) -> Option<()> uses io {
+    let cut = id >= 10;
+    let mut rest = [linear::identity(); 96];
+    let mut used = Cursor { n: 0 };
+    if !combine(&pool, id, &target, cut, &mut rest, &mut used) { return None; }
+    let mut buf = [0u8; 2048];
+    let end = line(&mut buf)?;
+    if end == 2 && buf[0] == 48 && used.n == 0 { return Some(()); }
+    let mut pos = Cursor { n: 0 };
+    let same = linear::identity();
+    while pos.n < end {
+        let mut rule = linear::parse(&buf[0..end], &mut pos)?;
+        let mut source = id;
+        if rule.tag == 73 {
+            if !step || rule.x != same.x || rule.y != same.y || rule.z != same.z { return None; }
+        } else {
+            if rule.tag < 97 || (rule.tag-97) as usize >= id { return None; }
+            source = (rule.tag-97) as usize;
+            // A truncated equality is only known at the original precision.
+            if source >= 10 && rule.z != same.z { return None; }
+        }
+        rule.positive = !rule.positive;
+        if !combine(&pool, source, &rule, cut, &mut rest, &mut used) { return None; }
+    }
+    if used.n != 0 { return None; }
+    Some(())
+}
+
+fn derive(pool: &mut [Term], id: usize) -> Option<()> uses io {
+    if id < 15 {
+        let mut buf = [0u8; 1024];
+        let end = line(&mut buf)?;
+        row(&buf[0..end], &mut pool, id)?;
+    }
+    let mode = read_byte()?;
+    if read_byte() != Some(10u8) { return None; }
+    let mut target = linear::identity();
+    // '=' checks a direct consequence. x, y or z selects induction.
+    if mode == 61 { return discharge(&pool, id, &target, false); }
+    if mode < 120 || mode > 122 || (mode == 122 && id >= 10) { return None; }
+    let zero = indices::constant(0);
+    let one = indices::constant(1);
+    let var = indices::variable((mode-120) as usize);
+    let next = indices::plus(&var, &one);
+    if mode == 120 { target.x = zero; }
+    if mode == 121 { target.y = zero; }
+    if mode == 122 { target.z = zero; }
+    discharge(&pool, id, &target, false)?;
+    if mode == 120 { target.x = next; }
+    if mode == 121 { target.y = next; }
+    if mode == 122 { target.z = next; }
+    discharge(&pool, id, &target, true)
+}
+
+fn replay() -> Option<()> uses io {
+    let profile = b"makoto-series/1\n";
+    for i in 0usize..profile.len() {
+        if read_byte() != Some(profile[i]) { return None; }
+    }
+    let mut pool = [linear::identity(); 128];
+    definitions(&mut pool)?;
+    for id in 6usize..16 {
+        if derive(&mut pool, id) == None {
+            let label = [97u8+(id as u8),10u8];
+            eprint_bytes(b"open series obligation ");
+            eprint_bytes(&label);
+            return None;
+        }
+    }
+    if read_byte() != None { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses io {
+    if replay() == None { return 1; }
+    print_str("makoto-series/1: Euler pentagonal theorem verified at every degree\n");
+    0
+}

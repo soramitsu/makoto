@@ -1,0 +1,524 @@
+use ml_buffer::Buffer;
+use ml_float_format::{plain, shortest};
+use ml_geometry::{level, point, turn};
+use ml_label::{Label, font_for, plain_in};
+use ml_markup::{markup_in, signed};
+use ml_plot::Axis;
+use ml_plot_axes::near;
+use ml_plot_plan::{Role, duplicate, quad, write};
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::{Scale, mapping, nothing, place, spanned, usable, widened};
+use ml_plot_steps::Held;
+use ml_plot_theme::{Theme, face};
+use ml_plot_ticker::ticks_in;
+use ml_plot_ticks::{mark, unmarked};
+use ml_real::{max, min, round};
+use ml_space_text::{around_texts, centred, is_free, unit_of, wider, write_beyond};
+use ml_trig::tan;
+use ml_vec::push;
+
+fn given(x: Option<f64>, otherwise: f64) -> f64 {
+    match x {
+        Some(v) => v,
+        None => otherwise,
+    }
+}
+
+fn is_given(x: Option<f64>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn is_log(s: Scale) -> bool {
+    match s {
+        Scale::Log => true,
+        _ => false,
+    }
+}
+
+/// The room for numbers along a radius.
+fn ruler(t: &Theme, scale: Scale, length: f64) -> Ruler {
+    Ruler {
+        scale: scale,
+        length: length,
+        across: true,
+        face: face(&t),
+        size: t.small,
+        gap: 0.8 * t.small,
+        pitch: max(3.6 * t.small, length / 5.0),
+    }
+}
+
+fn ends(fonts: &[Loaded], p: &Polar, a: &Axis) -> Result<Range, Error>
+    uses alloc
+{
+    let mut r = nothing();
+    for i in 0..p.courses.len() {
+        r = spanned(r, a.scale, &p.courses[i].radius);
+        r = spanned(r, a.scale, &p.courses[i].inner);
+    }
+    for i in 0..a.ticks.len() {
+        r = widened(r, a.scale, a.ticks[i]);
+    }
+    if !is_log(a.scale) {
+        r = widened(r, a.scale, 0.0);
+    }
+    let mut out = usable(r, a.scale);
+    out.low = given(a.low, out.low);
+    out.high = given(a.high, out.high);
+    if !(out.low < out.high)
+        || !ml_plot_scale::placed(a.scale, out.low)
+        || !ml_plot_scale::placed(a.scale, out.high) {
+        return Err(Error::Domain);
+    }
+    if a.chosen {
+        return Ok(out);
+    }
+    // A middle at 0 stays there.
+    let held = Held { low: is_given(a.low) || out.low == 0.0, high: is_given(a.high) };
+    let r = ruler(&p.flat.theme, a.scale, 90.0);
+    let k = ticks_in(&fonts, out, held, &r)?;
+    Ok(k.range)
+}
+
+pub fn radii(fonts: &[Loaded], p: &Polar) -> Result<Range, Error> {
+    if p.flat.panels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    ends(&fonts, &p, &p.flat.panels[0].y)
+}
+
+pub fn distance(d: &Dial, radius: f64) -> f64 {
+    d.hole + place(&d.scale, radius) * (d.reach - d.hole)
+}
+
+pub fn spot(d: &Dial, angle: f64, far: f64) -> Point {
+    let t = turn(d.zero + d.slope * angle);
+    point(d.middle.x + far * t.cos, d.middle.y + far * t.sin)
+}
+
+pub fn placed(d: &Dial, angle: f64, radius: f64) -> Point {
+    spot(&d, angle, distance(&d, radius))
+}
+
+pub fn holds(d: &Dial, angle: f64) -> bool {
+    let room = 1e-9 * (d.to - d.from);
+    d.whole && angle - angle == 0.0 || angle >= d.from - room && angle <= d.to + room
+}
+
+pub fn bow(path: &mut Path, d: &Dial, far: f64, from: f64, to: f64, joined: bool) {
+    let start = spot(&d, from, far);
+    if joined {
+        path.line_to(start.x, start.y);
+    } else {
+        path.move_to(start.x, start.y);
+    }
+    let sweep = d.slope * (to - from);
+    if !(f64_abs(sweep) <= 400.0) || !(far > 0.0) {
+        return;
+    }
+    let n: usize = max(f64_ceil(f64_abs(sweep) / 45.0), 1.0) as% usize;
+    // The length of the handles, with the sign of the turn.
+    let k = 4.0 / 3.0 * tan(sweep / n as% f64 / 4.0 * 0.017453292519943295) * far;
+    for i in 0..n {
+        let a = turn(d.zero + d.slope * (from + (to - from) * i as% f64 / n as% f64));
+        let b = turn(d.zero + d.slope * (from + (to - from) * (i +% 1) as% f64 / n as% f64));
+        let p = point(d.middle.x + far * a.cos, d.middle.y + far * a.sin);
+        let q = point(d.middle.x + far * b.cos, d.middle.y + far * b.sin);
+        path.curve_to(p.x - k * a.sin, p.y + k * a.cos, q.x + k * b.sin, q.y - k * b.cos, q.x, q.y);
+    }
+}
+
+/// How many lines a circle of a radius has room for.
+fn count_spokes(t: &Theme, reach: f64) -> f64 {
+    let around = 6.283185307179586 * reach;
+    if around > 24.0 * 6.0 * t.small && reach > 25.0 * t.small {
+        return 24.0;
+    }
+    if around > 12.0 * 4.5 * t.small {
+        return 12.0;
+    }
+    if around > 8.0 * 4.5 * t.small { 8.0 } else { 4.0 }
+}
+
+fn is_radians(circle: f64) -> bool {
+    f64_abs(circle - 6.283185307179586) < 1e-6
+}
+
+/// Append a number with as few digits as tell it from others.
+fn write_number(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    let mut c = Buffer::new();
+    let style = plain();
+    shortest(&mut c, f64_to_bits(x), &style);
+    signed(&mut b, &c.data);
+}
+
+/// The label for an angle.
+fn angle_label(fonts: &[Loaded], p: &Polar, x: f64) -> Result<Label, Error>
+    uses alloc
+{
+    let t = p.flat.theme;
+    let mut b = Buffer::new();
+    if p.names.len() > 0 {
+        let i: usize = max(round(x), 0.0) as% usize;
+        if i < p.names.len() {
+            b.text(&p.names[i]);
+        }
+    } else {
+        let degrees = is_radians(p.circle) || p.circle == 360.0;
+        let shown = if degrees { x / p.circle * 360.0 } else { x };
+        // Steps of a circle are whole or have few digits.
+        write_number(&mut b, round(shown * 1e6) / 1e6);
+        if degrees {
+            b.text("\\degree");
+        }
+    }
+    let text = b.finish()?;
+    markup_in(&fonts, font_for(&fonts, face(&t)), t.small, &text)
+}
+
+fn spokes(p: &Polar, reach: f64, whole: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let n = if p.names.len() > 0 {
+        p.names.len() as% f64
+    } else {
+        count_spokes(&p.flat.theme, reach)
+    };
+    let step = p.circle / n;
+    let first = f64_ceil(p.from / step - 1e-9);
+    for i in 0..100000usize {
+        let x = (first + i as% f64) * step;
+        if whole && !(x < p.to - 1e-9 * p.circle) || !(x <= p.to + 1e-9 * p.circle) {
+            break;
+        }
+        push(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// The markings of the radius for a distance from hole to rim.
+fn rings(fonts: &[Loaded], p: &Polar, range: Range, length: f64) -> Result<Ticks, Error>
+    uses alloc
+{
+    if p.flat.panels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let t = p.flat.theme;
+    let scale = p.flat.panels[0].y.scale;
+    if !p.flat.panels[0].y.chosen {
+        let r = ruler(&t, scale, length);
+        return ticks_in(&fonts, range, Held { low: true, high: true }, &r);
+    }
+    let mut out = unmarked(range);
+    for i in 0..p.flat.panels[0].y.ticks.len() {
+        let x = p.flat.panels[0].y.ticks[i];
+        if x >= range.low && x <= range.high {
+            let mut b = Buffer::new();
+            write_number(&mut b, x);
+            let text = b.finish()?;
+            mark(
+                &mut out,
+                x,
+                plain_in(&fonts, font_for(&fonts, face(&t)), t.small, &text, false)?,
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+/// The rectangle around the part of a circle that a figure shows, without labels.
+fn extent(d: &Dial) -> Rect {
+    let a = spot(&d, d.from, d.reach);
+    let mut out = Rect { left: a.x, bottom: a.y, right: a.x, top: a.y };
+    out = wider(out, dot(spot(&d, d.to, d.reach)));
+    out = wider(out, dot(spot(&d, d.from, d.hole)));
+    out = wider(out, dot(spot(&d, d.to, d.hole)));
+    // The points of the circle that are farthest right, up, left and down.
+    for i in 0..9usize {
+        let page = 90.0 * i as% f64;
+        for k in 0..5usize {
+            let angle = (page - d.zero + 360.0 * (k as% f64 - 2.0)) / d.slope;
+            if d.whole || angle >= d.from && angle <= d.to {
+                out = wider(out, dot(spot(&d, angle, d.reach)));
+            }
+        }
+    }
+    out
+}
+
+fn dot(p: Point) -> Rect {
+    Rect { left: p.x, bottom: p.y, right: p.x, top: p.y }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The value of a tick.
+fn ring_at(k: &Ticks, i: usize) -> f64 {
+    if i < k.ticks.len() { k.ticks[i].value } else { 0.0 / 0.0 }
+}
+
+/// The label of a tick, if it has one.
+fn ring_label(k: &Ticks, i: usize) -> Result<Option<Label>, Error>
+    uses alloc
+{
+    if i < k.ticks.len() {
+        let n = k.ticks[i].first;
+        if n < k.labels.len() {
+            let l = duplicate(&k.labels[n])?;
+            return Ok(Some(l));
+        }
+    }
+    Ok(None)
+}
+
+/// Write the labels around the rim.
+fn write_rim(fonts: &[Loaded], d: &mut Dial, p: &Polar) -> Result<(), Error>
+    uses alloc
+{
+    let t = p.flat.theme;
+    for i in 0..d.spokes.len() {
+        let x = number(&d.spokes, i);
+        let l = angle_label(&fonts, &p, x)?;
+        if l.text.len() > 0 {
+            let at = spot(&d, x, d.reach);
+            let n = unit_of(at.x - d.middle.x, at.y - d.middle.y);
+            let gap = 1.6 * near(&t);
+            let done = write_beyond(&mut d.texts, Role::Below, &l, at, n, gap, 0.2 * t.small)?;
+            if !done {
+                d.omitted = d.omitted +% 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A name of an axis with what it is.
+fn name_line(fonts: &[Loaded], p: &Polar, what: &[u8], name: &[u8], power: i32) -> Result<
+    Label,
+    Error,
+>
+    uses alloc
+{
+    let t = p.flat.theme;
+    let mut b = Buffer::new();
+    if name.len() > 0 || power != 0 {
+        b.text(&what);
+        b.text(&name);
+    }
+    if power != 0 {
+        b.text(" (\\times 10^{");
+        b.sint(power as i64);
+        b.text("})");
+    }
+    let text = b.finish()?;
+    markup_in(&fonts, font_for(&fonts, face(&t)), t.size, &text)
+}
+
+/// Lay out a circle of a radius about a point.
+fn arranged(fonts: &[Loaded], p: &Polar, range: Range, middle: Point, reach: f64) -> Result<
+    Dial,
+    Error,
+>
+    uses alloc
+{
+    if p.flat.panels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let a = p.flat.panels[0].y.scale;
+    let map = if p.flat.panels[0].y.reversed {
+        mapping(a, range.high, range.low)
+    } else {
+        mapping(a, range.low, range.high)
+    };
+    let Some(m) = map else {
+        return Err(Error::Domain);
+    };
+    let whole = p.to - p.from >= p.circle * (1.0 - 1e-9);
+    let sign = if p.clockwise { -1.0 } else { 1.0 };
+    let mut d = Dial {
+        middle: middle,
+        reach: reach,
+        hole: p.hole * reach,
+        scale: m,
+        range: range,
+        zero: p.zero,
+        slope: sign * 360.0 / p.circle,
+        from: p.from,
+        to: p.to,
+        whole: whole,
+        spokes: spokes(&p, reach, whole)?,
+        rings: rings(&fonts, &p, range, reach * (1.0 - p.hole))?,
+        texts: vec_new(),
+        numbers: 0,
+        omitted: 0,
+    };
+    write_rim(&fonts, &mut d, &p)?;
+    Ok(d)
+}
+
+/// The lines below a figure.
+struct Names {
+    lines: Vec<Label>,
+    high: f64,
+}
+
+fn names(fonts: &[Loaded], p: &Polar, power: i32) -> Result<Names, Error>
+    uses alloc
+{
+    let mut out = Names { lines: vec_new(), high: 0.0 };
+    if p.flat.panels.len() == 0 {
+        return Ok(out);
+    }
+    // The axes of a radar chart explain themselves by their names.
+    let one = if p.web {
+        name_line(&fonts, &p, "", &p.angle_name, 0)?
+    } else {
+        name_line(&fonts, &p, "Angle: ", &p.angle_name, 0)?
+    };
+    let two = if p.web {
+        name_line(&fonts, &p, "", &p.flat.panels[0].y.label, power)?
+    } else {
+        name_line(&fonts, &p, "Radius: ", &p.flat.panels[0].y.label, power)?
+    };
+    if one.text.len() > 0 {
+        out.high = out.high + 1.15 * (one.ascent + one.descent);
+        push(&mut out.lines, one)?;
+    }
+    if two.text.len() > 0 {
+        out.high = out.high + 1.15 * (two.ascent + two.descent);
+        push(&mut out.lines, two)?;
+    }
+    if out.lines.len() > 0 {
+        out.high = out.high + 0.5 * p.flat.theme.size;
+    }
+    Ok(out)
+}
+
+/// Write names below `top`, centred at `x`.
+fn write_names(d: &mut Dial, lines: &[Label], x: f64, top: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut y = top;
+    for i in 0..lines.len() {
+        let high = lines[i].ascent + lines[i].descent;
+        let at = centred(&lines[i], point(x, y - 0.575 * high), level());
+        write(&mut d.texts, Role::NameBelow, duplicate(&lines[i])?, at)?;
+        y = y - 1.15 * high;
+    }
+    Ok(())
+}
+
+pub fn dial(fonts: &[Loaded], p: &Polar, area: Rect) -> Result<Dial, Error> {
+    let range = radii(&fonts, &p)?;
+    let t = p.flat.theme;
+    let trial = rings(&fonts, &p, range, 100.0)?;
+    let below = names(&fonts, &p, trial.power)?;
+    // The numbers of the radii of a part of a circle stand beside its edge.
+    let bottom = area.bottom + below.high;
+    let wide = area.right - area.left;
+    let high = area.top - bottom;
+    let mut reach = min(wide, high) / 2.0;
+    let mut middle = point((area.left + area.right) / 2.0, (bottom + area.top) / 2.0);
+    for i in 0..30u32 {
+        if !(reach > 1.5 * t.small) {
+            return Err(Error::Limit);
+        }
+        let mut d = arranged(&fonts, &p, range, middle, reach)?;
+        let plain = extent(&d);
+        let mut whole = around_texts(&d.texts, plain);
+        if !d.whole {
+            let first = d.from;
+            write_numbers(&mut d, &p, first)?;
+            whole = around_texts(&d.texts, whole);
+        }
+        let fits = whole.left >= area.left - 1e-6
+            && whole.right <= area.right + 1e-6
+            && whole.bottom >= bottom - 1e-6
+            && whole.top <= area.top + 1e-6;
+        let over = max(whole.right - whole.left - wide, whole.top - whole.bottom - high);
+        if fits && (over > -0.02 * min(wide, high) || i >= 10) {
+            write_names(
+                &mut d,
+                &below.lines,
+                (area.left + area.right) / 2.0,
+                whole.bottom - 0.5 * t.size,
+            )?;
+            return Ok(d);
+        }
+        middle = point(
+            middle.x + (area.left + area.right) / 2.0 - (whole.left + whole.right) / 2.0,
+            middle.y + (bottom + area.top) / 2.0 - (whole.bottom + whole.top) / 2.0,
+        );
+        // What the labels take beside the circle hardly depends on its size.
+        let w = (plain.right - plain.left) / reach;
+        let h = (plain.top - plain.bottom) / reach;
+        let best = min(
+            (wide - (whole.right - whole.left) + w * reach) / w,
+            (high - (whole.top - whole.bottom) + h * reach) / h,
+        );
+        reach = if i < 8 { best } else { min(reach, best) * 0.98 };
+    }
+    Err(Error::Limit)
+}
+
+pub fn dent(p: &Polar) -> f64 {
+    let n = p.names.len();
+    if p.web && n > 2 {
+        let half = turn(180.0 / n as% f64);
+        half.cos
+    } else {
+        1.0
+    }
+}
+
+pub fn write_numbers(d: &mut Dial, p: &Polar, ray: f64) -> Result<(), Error> {
+    let t = p.flat.theme;
+    d.numbers = d.texts.len();
+    for i in 0..d.rings.ticks.len() {
+        let value = ring_at(&d.rings, i);
+        let one = ring_label(&d.rings, i)?;
+        if let Some(label) = one {
+            let far = distance(&d, value);
+            if d.whole {
+                let at = spot(&d, ray, far * dent(&p));
+                let place = centred(&label, at, level());
+                // The middle of the circle has no room for a number.
+                if far > 0.8 * t.small && is_free(&d.texts, quad(&label, place), 0.1 * t.small) {
+                    write(&mut d.texts, Role::Beside, label, place)?;
+                } else {
+                    d.omitted = d.omitted +% 1;
+                }
+            } else {
+                let at = spot(&d, d.from, far);
+                // At right angles to the edge, away from the figure.
+                let e = turn(d.zero + d.slope * d.from);
+                let side = if d.slope > 0.0 {
+                    point(e.sin, 0.0 - e.cos)
+                } else {
+                    point(0.0 - e.sin, e.cos)
+                };
+                let done = write_beyond(
+                    &mut d.texts,
+                    Role::Beside,
+                    &label,
+                    at,
+                    side,
+                    t.tick + near(&t),
+                    0.15 * t.small,
+                )?;
+                if !done {
+                    d.omitted = d.omitted +% 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}

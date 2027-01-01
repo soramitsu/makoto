@@ -1,0 +1,1076 @@
+// The Windows recipes with stand-ins for their tools, their carried files
+// and a provider. The digests of whole records come from the constants of
+// the Rust recipe, not from this code.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::member;
+use rc_target::WINDOWS_ARM64;
+use rc_target::WINDOWS_X86_64;
+use src_object::Object;
+
+const HEADERS: [u8; 174] = b"windows/include/limits.h windows/include/stdbool.h windows/include/stddef.h windows/include/stdint.h windows/include/stdio.h windows/include/stdlib.h windows/include/string.h";
+const SOURCES: [u8; 239] = b"windows/runtime.c windows/stack.S windows/scheduler.h windows/fs.h windows/net.h windows/tls.h windows/services.c windows/bridge.c windows/crypto.c windows/tls.c runtime/rt_abi.h runtime/host_crypto.c recipe/providers.json recipe/rc_pe.mkt";
+const LIBRARIES: [u8; 54] = b"kernel32 services ntdll advapi32 bcrypt shell32 ws2_32";
+const NAMES: [u8; 82] = b"KERNEL32.dll KERNEL32.dll NTDLL.dll ADVAPI32.dll BCRYPT.dll SHELL32.dll WS2_32.dll";
+const FUNCTIONS: [u8; 84] = b"ExitProcess CreateThread NtOpenFile EqualSid BCryptGenRandom CommandLineToArgvW send";
+const FILES: [u8; 34] = b"bridge.obj libssl.lib kernel32.lib";
+const PROGRAM: [u8; 53] = b"#include <stdint.h>\nint main(void) {\n    return 0;\n}\n";
+
+// Each carried file has its own name as its text, but for the lists.
+fn carried() -> Object uses alloc {
+    let mut o = src_object::empty();
+    for i in 0usize..7 { let name = cert_text::word(&HEADERS,i); src_object::add(&mut o,&name,&name,false); }
+    for i in 0usize..14 { let name = cert_text::word(&SOURCES,i); src_object::add(&mut o,&name,&name,false); }
+    for i in 0usize..7 {
+        let library = cert_text::word(&LIBRARIES,i);
+        let dll = cert_text::word(&NAMES,i);
+        let function = cert_text::word(&FUNCTIONS,i);
+        let name = fill(b"windows/{}.def",&library,b"",b"");
+        let text = fill(b"LIBRARY {}\nEXPORTS\n    {}\n",&dll,&function,b"");
+        src_object::add(&mut o,&name,&text,false);
+    }
+    src_object::add(&mut o,b"windows/provider-files.txt",b"bridge.obj\nlibssl.lib\nkernel32.lib\n",false);
+    src_object::add(&mut o,b"windows/provider-imports.txt",b"CRYPT32.dll CertOpenStore\nWS2_32.dll inet_pton\nws2_32.dll send\n",false);
+    o
+}
+
+fn carried_but(name: &[u8]) -> Object uses alloc {
+    let all = carried();
+    let mut o = src_object::empty();
+    for i in 0usize..src_object::files(&all) {
+        let own = src_object::name(&all,i);
+        let text = src_object::contents(&all,i);
+        if !is(&own,&name) { src_object::add(&mut o,&own,&text,false); }
+    }
+    o
+}
+
+fn place() -> Vec<u8> uses alloc,env,fs {
+    let parent = host::temporary();
+    let made = match host::work_directory(&parent,b"rc-windows-") { Ok(path) => path, Err(_) => { return copy(b""); }, };
+    // The tools name themselves by the path without links.
+    let whole = match host::canonical(&made) { Ok(path) => path, Err(_) => { return copy(b""); }, };
+    whole
+}
+
+fn says(list: &Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc {
+    if diag::count(&list) == 0 || !diag::has_code(&list,0,&code) { return false; }
+    let mut message: Vec<u8> = vec_new();
+    diag::put_message(&mut message,&list,0);
+    is(&message,&words)
+}
+
+// A refusal stops the work, so nothing later adds one of its own.
+fn once(list: &Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc { diag::count(&list) == 1 && says(&list,&code,&words) }
+
+// The one refusal starts with these words and ends with a path.
+fn once_about(list: &Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc {
+    if diag::count(&list) != 1 || !diag::has_code(&list,0,&code) { return false; }
+    let mut message: Vec<u8> = vec_new();
+    diag::put_message(&mut message,&list,0);
+    rc_base::starts(&message,&words)
+}
+
+// A new file takes the place of one that is there.
+fn save(directory: &[u8], name: &[u8], data: &[u8], mode: u32) -> bool uses alloc,fs {
+    let path = src_object::below(&directory,&name);
+    let _gone = os_unlink(&path,path.len());
+    host::write_mode(&path,&data,mode) >= 0
+}
+
+fn load(directory: &[u8], name: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = src_object::below(&directory,&name);
+    let data = match std::fs::read(&path,16777216) { Ok(all) => all, Err(_) => { return copy(b""); }, };
+    data
+}
+
+// A compiler and a linker that write what the files beside them hold and
+// note how they were called. `more` is shell text that runs first.
+fn tools(directory: &[u8], machine: usize, more: &[u8]) -> bool uses alloc,fs {
+    let head = b"#!/bin/sh\nhere=${0%/*}\necho \"${0##*/} $*\" >> \"$here/log\"\necho \"$LC_ALL $SOURCE_DATE_EPOCH $DYLD_PRINT_LIBRARIES $SystemRoot ${TEMP##*/} ${TMP##*/}\" >> \"$here/settings\"\necho \"dyld[7]: <0-1> $0\" >&2\necho \"dyld[7]: <0-2> $here/libtool.dylib\" >&2\necho 'dyld[7]: move loaded to delayed: x' >&2\n";
+    let compiler = b"case \"$*\" in *--version) echo 'clang version 21.1.0'; exit 0 ;; esac\nwhile [ $# -gt 0 ]; do\n    case \"$1\" in -o) out=$2; shift ;; -MF) report=$2; shift ;; -c) case \"$2\" in -*) ;; *) name=$2 ;; esac ;; -P) name=$2 ;; esac\n    shift\ndone\n[ -z \"$name\" ] || printf 'program.o: %s \\\\\\r\\n include\\\\\\\\stdint.h\\r\\n' \"$name\" > \"$report\"\ncat \"$here/unit\" > \"$out\"\n";
+    let linker = b"case \"$*\" in --version) echo 'LLD 21.1.0'; exit 0 ;; esac\nfor word; do case \"$word\" in /def:*) cat \"${word#/def:}\" >> \"$here/definitions\" ;; /out:*) out=${word#/out:} ;; esac; done\ncat \"$here/${out##*.}\" > \"$out\"\n";
+    let first = fill(b"{}{}",&head,&more,b"");
+    let one = fill(b"{}{}",&first,&compiler,b"");
+    let two = fill(b"{}{}",&first,&linker,b"");
+    let unit = rc_pe_test::unit(machine,96);
+    let image = rc_pe_test::image(machine);
+    save(&directory,b"clang",&one,0o755) && save(&directory,b"lld-link",&two,0o755) && save(&directory,b"libtool.dylib",b"library",0o644)
+        && save(&directory,b"unit",&unit,0o644) && save(&directory,b"exe",&image,0o644) && save(&directory,b"lib",b"!<arch>\nlibrary",0o644)
+}
+
+// The directory of the system's libraries, which the copies of placed.sh
+// have below the stand-ins, and from there the way up to the root.
+fn from_libraries() -> Vec<u8> uses alloc {
+    let mut out = rc_stand_in_test::at(b"usr/lib");
+    let own = copy(&out);
+    for i in 0usize..own.len() { if own[i] == 47 { put(&mut out,b"/.."); } }
+    out
+}
+
+// A loader that starts a tool or lists its libraries. Only libraries of the
+// system are taken, so the stand-in is named by a path from there.
+fn loader_text(more: &[u8]) -> Vec<u8> uses alloc {
+    let head = b"#!/bin/sh\n[ \"$1\" = --inhibit-cache ] || exit 9\nshift\nhere=${0%/*}\n";
+    let form = b"if [ \"$1\" = --list ]; then\n    echo \"$1 $2\" >> \"$here/lists\"\n    printf '\\tlinux-vdso.so.1 (0x0)\\n\\tlibx.so => {}%s/libtool.dylib (0x00ff)\\n' \"$here\"\n    exit 0\nfi\nexec \"$@\"\n";
+    let up = from_libraries();
+    let rest = fill(&form,&up,b"",b"");
+    fill(b"{}{}{}",&head,&more,&rest)
+}
+
+// The stand-in tools as the tools of a build host.
+fn stand_ins(d: &mut Doc, system: &[u8], directory: &[u8]) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    let compiler = src_object::below(&directory,b"clang");
+    let linker = src_object::below(&directory,b"lld-link");
+    cert_value::put_text(&mut d,t,b"system",&system);
+    cert_value::put_text(&mut d,t,b"compiler",&compiler);
+    cert_value::put_text(&mut d,t,b"linker",&linker);
+    t
+}
+
+fn tool_text(d: &mut Doc, tools: usize, name: &[u8], version: &[u8]) uses alloc {
+    let row = cert_value::put_table(&mut d,tools,&name);
+    let made = rc_base::text_digest(&name);
+    cert_value::put_text(&mut d,row,b"version",&version);
+    cert_value::put_text(&mut d,row,b"digest",&made);
+}
+
+// A recipe of tools that are not here. Its library has the name of the
+// system as its text.
+fn recorded(d: &mut Doc, system: &[u8], machine: &[u8], target: usize, o: &Object) -> usize uses alloc {
+    let mut list = diag::diagnostics();
+    let t = rc_win_tools::select(&mut d,&system,&machine,&mut list);
+    if t == NONE { return NONE; }
+    let r = rc_windows::empty(&mut d,t,target);
+    let kit = find(&d,r,b"tools");
+    tool_text(&mut d,kit,b"cc",b"clang version 21.1.0");
+    tool_text(&mut d,kit,b"linker",b"LLD 21.1.0");
+    let own = cert_value::put_array(&mut d,r,b"compiler_libraries");
+    cert_value::push_text(&mut d,own,b"/opt/lib/a/x");
+    cert_value::push_text(&mut d,own,b"/opt/lib/a.b");
+    let others = cert_value::put_array(&mut d,r,b"linker_libraries");
+    cert_value::push_text(&mut d,others,b"/opt/lib/a/x");
+    let loads = cert_value::put_table(&mut d,r,b"tool_libraries");
+    let first = rc_base::text_digest(b"/opt/lib/a.b");
+    cert_value::put_text(&mut d,loads,b"/opt/lib/a.b",&first);
+    let second = rc_base::text_digest(b"/opt/lib/a/x");
+    cert_value::put_text(&mut d,loads,b"/opt/lib/a/x",&second);
+    let mut record: Vec<u8> = vec_new();
+    rc_windows::seal(&mut d,r,&o,&mut record);
+    r
+}
+
+fn digest_is(d: &Doc, r: usize, hex: &[u8]) -> bool uses alloc { let made = member(&d,r,b"digest"); made.len() == 71 && is(&made[7..71],&hex) }
+
+#[test]
+fn a_record_is_the_one_of_the_rust_recipe() uses alloc {
+    let o = carried();
+    let mut d = cert_value::new();
+    let arm = recorded(&mut d,b"Darwin",b"arm64",WINDOWS_ARM64,&o);
+    assert digest_is(&d,arm,b"635f2c19dab9a721594b52b408e9ecd0f86f0db36e04741e8390875b5e2630e1");
+    let intel = recorded(&mut d,b"Darwin",b"x86_64",WINDOWS_X86_64,&o);
+    assert digest_is(&d,intel,b"27c715f41a059b41d79279db40f15abeb8d460382c57623ed10ba857811fe97a");
+    let linux = recorded(&mut d,b"Linux",b"aarch64",WINDOWS_X86_64,&o);
+    assert digest_is(&d,linux,b"4cf471e2dbdaa7f8eb5ac4f031385d7c6a3df291bf28b3cfca95e12e21c8a99d");
+    let other = recorded(&mut d,b"Linux",b"x86_64",WINDOWS_ARM64,&o);
+    assert digest_is(&d,other,b"65255e2afbc0babc4f555ae1bafd29d8fecc3a2358302162d9bee53f27ea82e5");
+    let native = recorded(&mut d,b"Windows",b"arm64",WINDOWS_ARM64,&o);
+    assert digest_is(&d,native,b"0495dec4fba8b0d0cb830c0db38bc45e08949c8824e875bf4f31eeb7834c669d");
+}
+
+#[test]
+fn an_extended_record_is_the_one_of_the_rust_recipe() uses alloc,env,fs {
+    let o = carried();
+    for k in 0usize..2 {
+        let target = if k == 0 { WINDOWS_ARM64 } else { WINDOWS_X86_64 };
+        let mut d = cert_value::new();
+        let r = recorded(&mut d,b"Windows",b"arm64",target,&o);
+        let h = rc_host::empty(&mut d);
+        let mut list = diag::diagnostics();
+        let mut record: Vec<u8> = vec_new();
+        // Without its inventory a measurement binds no headers.
+        assert !rc_windows::attach_on(&mut d,r,h,target,&o,&mut record,&mut list);
+        assert says(&list,b"C0712",b"expected only the measured Windows services runtime");
+        let needs = cert_value::integer(&mut d,1);
+        cert_value::set(&mut d,h,b"needs",needs);
+        // The needs alone do not make a measurement, and no library fits one.
+        let mut why = diag::diagnostics();
+        assert !rc_windows::attach_on(&mut d,r,h,target,&o,&mut record,&mut why);
+        assert rc_windows::inventory(&mut d,h,1,&o,&mut list);
+        let mut other = cert_value::new();
+        let copied = cert_value::graft(&mut other,&d,h);
+        let more = cert_value::graft(&mut d,&other,copied);
+        let libraries = find(&d,more,b"libraries");
+        cert_value::put_table(&mut d,libraries,b"blst");
+        assert !rc_windows::attach_on(&mut d,r,more,target,&o,&mut record,&mut why);
+        assert diag::count(&why) == 2 && says(&why,b"C0712",b"expected only the measured Windows services runtime");
+        assert rc_windows::attach_on(&mut d,r,h,target,&o,&mut record,&mut list);
+        if k == 0 { assert digest_is(&d,r,b"07879afc111206ad80cfb9279d1496b72dac87db592b8296844cfab21e254776"); } else { assert digest_is(&d,r,b"6547b7b3538a7b84c5a23f678bbbc772d2cdf7f86a97c46a72068ebec4026965"); }
+        let id = member(&d,r,b"id");
+        if k == 0 { assert is(&id,b"cc-windows-arm64/2"); } else { assert is(&id,b"cc-windows-x86_64/2"); }
+        let mut again = diag::diagnostics();
+        assert !rc_windows::attach_on(&mut d,r,h,target,&o,&mut record,&mut again);
+        assert says(&again,b"C0712",b"expected only the measured Windows services runtime");
+    }
+}
+
+#[test]
+fn services_take_no_other_need_or_library() uses alloc {
+    let o = carried();
+    let mut d = cert_value::new();
+    let h = rc_host::empty(&mut d);
+    let words = b"Windows services exclude external TLS and crypto libraries";
+    let mut list = diag::diagnostics();
+    assert !rc_windows::inventory(&mut d,h,1,&o,&mut list) && says(&list,b"C0712",&words);
+    for all in 2u64..16 {
+        let needs = cert_value::integer(&mut d,all as i64);
+        cert_value::set(&mut d,h,b"needs",needs);
+        let mut why = diag::diagnostics();
+        assert !rc_windows::inventory(&mut d,h,all | 1,&o,&mut why) && says(&why,b"C0712",&words);
+    }
+    let one = cert_value::integer(&mut d,1);
+    cert_value::set(&mut d,h,b"needs",one);
+    let libraries = find(&d,h,b"libraries");
+    cert_value::put_table(&mut d,libraries,b"blst");
+    let mut why = diag::diagnostics();
+    assert !rc_windows::inventory(&mut d,h,1,&o,&mut why) && says(&why,b"C0712",&words);
+    // A build without host effects binds nothing.
+    let mut none = diag::diagnostics();
+    assert rc_windows::inventory(&mut d,h,0,&o,&mut none);
+    assert !rc_windows::inventory(&mut d,h,8,&o,&mut none);
+    assert once(&none,b"C0712",b"the host runtime can be inventoried only against host libraries that were measured");
+}
+
+#[test]
+fn a_recipe_needs_every_carried_file() uses alloc,env,fs,time {
+    let words = b"this toolchain does not carry the files of its Windows recipes";
+    for i in 0usize..29 {
+        let mut name: Vec<u8> = vec_new();
+        if i < 7 { let one = cert_text::word(&HEADERS,i); put(&mut name,&one); }
+        else if i < 19 { let one = cert_text::word(&SOURCES,i-7); put(&mut name,&one); }
+        else if i < 26 { let library = cert_text::word(&LIBRARIES,i-19); let one = fill(b"windows/{}.def",&library,b"",b""); put(&mut name,&one); }
+        else { let one = cert_text::word(b"windows/provider-files.txt windows/provider-imports.txt recipe/rc_pe.mkt",i-26); put(&mut name,&one); }
+        let o = carried_but(&name);
+        assert src_object::files(&o) == 29;
+        assert i == 28 || !rc_win_services::carries(&o);
+        let mut d = cert_value::new();
+        let mut list = diag::diagnostics();
+        let t = stand_ins(&mut d,b"Darwin",b"/nowhere");
+        let mut record: Vec<u8> = vec_new();
+        assert rc_windows::measure_with(&mut d,t,WINDOWS_ARM64,&o,&mut record,&mut list) == NONE && once(&list,b"C0710",&words);
+    }
+}
+
+fn chosen(system: &[u8], machine: &[u8], compiler: &[u8], linker: &[u8], loader: &[u8]) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let t = rc_win_tools::select(&mut d,&system,&machine,&mut list);
+    if t == NONE { return false; }
+    let own = member(&d,t,b"compiler");
+    let other = member(&d,t,b"linker");
+    let start = member(&d,t,b"loader");
+    is(&own,&compiler) && is(&other,&linker) && is(&start,&loader)
+}
+
+#[test]
+fn each_build_host_has_one_place_for_its_tools() uses alloc {
+    assert chosen(b"Darwin",b"arm64",b"/opt/homebrew/opt/llvm@21/bin/clang",b"/opt/homebrew/opt/lld@21/bin/lld-link",b"");
+    assert chosen(b"Darwin",b"x86_64",b"/usr/local/opt/llvm@21/bin/clang",b"/usr/local/opt/lld@21/bin/lld-link",b"");
+    assert chosen(b"Linux",b"aarch64",b"/usr/bin/clang",b"/usr/bin/lld-link",b"/lib/ld-linux-aarch64.so.1");
+    assert chosen(b"Linux",b"x86_64",b"/usr/bin/clang",b"/usr/bin/lld-link",b"/lib64/ld-linux-x86-64.so.2");
+    assert chosen(b"Windows",b"arm64",b"C:/Program Files/LLVM/bin/clang.exe",b"C:/Program Files/LLVM/bin/lld-link.exe",b"");
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    assert rc_win_tools::select(&mut d,b"FreeBSD",b"arm64",&mut list) == NONE;
+    assert says(&list,b"C0710",b"no Windows native recipe for this build host");
+    let mut other = diag::diagnostics();
+    assert rc_win_tools::select(&mut d,b"Linux",b"riscv64",&mut other) == NONE;
+    assert says(&other,b"C0710",b"no Windows cross-tool recipe for this Linux host architecture");
+}
+
+#[test]
+fn another_target_has_no_windows_recipe() uses alloc,env,fs,time {
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    assert rc_windows::measure(&mut d,rc_target::MACOS_ARM64,&o,&mut list) == NONE;
+    assert says(&list,b"C0710",b"unknown Windows native target");
+}
+
+#[test]
+fn libraries_beside_windows_tools_are_tracked() uses alloc,env,fs {
+    let root = place();
+    assert root.len() > 0;
+    assert save(&root,b"clang.exe",b"tool",0o644) && save(&root,b"libclang.dll",b"clang library",0o644);
+    assert save(&root,b"archive.DLL",b"archive library",0o644) && save(&root,b"help.txt",b"documentation",0o644) && save(&root,b".dll",b"no name",0o644);
+    let tool = src_object::below(&root,b"clang.exe");
+    let mut list = diag::diagnostics();
+    let found = rc_win_tools::beside(&tool,47,&mut list);
+    assert found.good && cert_text::entries(&found.paths) == 2;
+    let upper = src_object::below(&root,b"archive.DLL");
+    let lower = src_object::below(&root,b"libclang.dll");
+    let first = cert_text::entry(&found.paths,0);
+    let second = cert_text::entry(&found.paths,1);
+    assert is(&first,&upper) && is(&second,&lower);
+    let before = rc_win_tools::digest(&upper,&mut list);
+    assert save(&root,b"archive.DLL",b"replaced archive library",0o644);
+    let after = rc_win_tools::digest(&upper,&mut list);
+    assert before.len() == 71 && after.len() == 71 && !is(&before,&after) && diag::count(&list) == 0;
+    let missing = src_object::below(&root,b"none.dll");
+    let none = rc_win_tools::digest(&missing,&mut list);
+    let words = fill(b"cannot read Windows native tool input {}",&missing,b"",b"");
+    assert none.len() == 0 && says(&list,b"C0710",&words);
+    let mut why = diag::diagnostics();
+    let lost = rc_win_tools::beside(b"/nowhere/clang.exe",47,&mut why);
+    assert !lost.good && says(&why,b"C0710",b"could not inventory DLLs supplied with the Windows LLVM installation");
+    rc_base::unstage(&root);
+}
+
+fn dyld(path: &[u8]) -> Vec<u8> uses alloc { fill(b"dyld[42]: <00000000-0000-0000-0000-000000000001> {}\n",&path,b"",b"") }
+
+fn lost(tool: &[u8], report: &[u8]) -> bool uses alloc,fs {
+    let mut list = diag::diagnostics();
+    let out = rc_win_tools::from_dyld(&tool,&report,&mut list);
+    !out.good && says(&list,b"C0710",b"could not account for libraries loaded by the Windows cross-tool")
+}
+
+#[test]
+fn a_cross_tool_names_itself_and_every_library() uses alloc,env,fs {
+    let root = place();
+    assert save(&root,b"clang",b"clang executable",0o755) && save(&root,b"local library.dylib",b"local library",0o644);
+    let tool = src_object::below(&root,b"clang");
+    let library = src_object::below(&root,b"local library.dylib");
+    let signed = dyld(&tool);
+    let installed = dyld(&library);
+    let mut report = copy(b"clang version 21.0.0\n");
+    put(&mut report,&signed);
+    put(&mut report,&installed);
+    put(&mut report,&installed);
+    let system = dyld(b"/usr/lib/libSystem.B.dylib");
+    put(&mut report,&system);
+    let odd = dyld(b"//usr/./lib/libSystem.B.dylib");
+    put(&mut report,&odd);
+    let framework = dyld(b"/System/Library/Frameworks/none");
+    put(&mut report,&framework);
+    put(&mut report,b"dyld[42]: move loaded to delayed: marker\n");
+    let mut list = diag::diagnostics();
+    let found = rc_win_tools::from_dyld(&tool,&report,&mut list);
+    assert found.good && cert_text::entries(&found.paths) == 1;
+    let only = cert_text::entry(&found.paths,0);
+    assert is(&only,&library);
+    assert lost(&tool,&installed) && lost(&tool,b"");
+    let malformed = fill(b"{}dyld[42]: malformed record\n",&signed,b"",b"");
+    assert lost(&tool,&malformed);
+    let cut = fill(b"{}dyld[42] no mark\n",&signed,b"",b"");
+    assert lost(&tool,&cut);
+    let near = dyld(b"relative.dylib");
+    let relative = fill(b"{}{}",&signed,&near,b"");
+    assert lost(&tool,&relative);
+    let gone = src_object::below(&root,b"missing.dylib");
+    let away = dyld(&gone);
+    let missing = fill(b"{}{}",&signed,&away,b"");
+    assert lost(&tool,&missing);
+    // Neither a path in the current directory nor one that is only similar
+    // to a directory of the system.
+    let here = dyld(b".");
+    let current = fill(b"{}{}",&signed,&here,b"");
+    assert lost(&tool,&current);
+    let similar = dyld(b"/usr/library/none.dylib");
+    let outside = fill(b"{}{}",&signed,&similar,b"");
+    assert lost(&tool,&outside);
+    let other = dyld(b"/nowhere/lib/none.dylib");
+    let elsewhere = fill(b"{}{}",&signed,&other,b"");
+    assert lost(&tool,&elsewhere);
+    let text = fill(b"{}\xff\n",&signed,b"",b"");
+    assert lost(&tool,&text) && lost(&gone,&signed);
+    rc_base::unstage(&root);
+}
+
+fn read(report: &[u8], source: &[u8]) -> bool uses alloc { rc_win_tools::compile_inputs(&report,&source) }
+
+#[test]
+fn compiler_dependencies_are_exactly_staged_inputs() uses alloc {
+    let own = b"program.c";
+    assert read(b"program.o: program.c \\\r\n include\\stdio.h include\\\\stddef.h\r\n",&own);
+    assert read(b"program.o: program.c \\\n  include/stdio.h\n",&own) && read(b"program.o:program.c",&own);
+    assert !read(b"program.o: program.c include/private.h",&own);
+    assert !read(b"program.o: program.c C:\\Include\\stdio.h",&own);
+    assert !read(b"program.o: program.c include/../stdio.h",&own);
+    assert !read(b"program.o: include/stdio.h",&own);
+    assert !read(b" program.o: program.c",&own) && !read(b"other.o: program.c",&own) && !read(b"another.o: program.c",&own) && !read(b"",&own);
+    assert !read(b"program.o: program.c\ninclude/stdio.h:\n",&own) && !read(b"program.o: program.c\n include/stdio.h",&own);
+    assert !read(b"program.o: program.c $x",&own) && !read(b"program.o: program.c #x",&own) && !read(b"program.o: program.c \xff",&own);
+    // Only the services read their own headers.
+    let services = b"program.o: services.c include\\rt_abi.h include/scheduler.h include/fs.h include/net.h include/tls.h include/string.h";
+    assert read(&services,b"services.c");
+    assert !read(b"program.o: program.c include/rt_abi.h",&own) && !read(b"program.o: services.c",&own);
+}
+
+#[test]
+fn the_entry_with_arguments_selects_the_harness() {
+    assert rc_windows::is_harness(b"int x;\nint main(int argc, char **argv) {\n}\n");
+    assert rc_windows::is_harness(b"int main(int argc, char **argv) {\r\n}\n") && rc_windows::is_harness(b"int main(int argc, char **argv) {");
+    assert !rc_windows::is_harness(b"int main(void) {\n}\n") && !rc_windows::is_harness(b" int main(int argc, char **argv) {\n");
+    assert !rc_windows::is_harness(b"int main(int argc, char **argv) { \n") && !rc_windows::is_harness(b"int main(int argc, char **argv) {\r");
+}
+
+#[test]
+fn imports_belong_to_their_library() uses alloc {
+    let o = carried();
+    let plain = rc_win_services::imports(rc_pe::PLAIN,&o);
+    assert plain.len() == 0;
+    let services = rc_win_services::imports(rc_pe::SERVICES,&o);
+    assert is(&services,b"KERNEL32.dll CreateThread\nNTDLL.dll NtOpenFile\nADVAPI32.dll EqualSid\nBCRYPT.dll BCryptGenRandom\nSHELL32.dll CommandLineToArgvW\nWS2_32.dll send\n");
+    let all = rc_win_services::imports(rc_pe::PROVIDER,&o);
+    let expected = fill(b"{}CRYPT32.dll CertOpenStore\nWS2_32.dll inet_pton\nws2_32.dll send\n",&services,b"",b"");
+    assert is(&all,&expected);
+    // The provider adds what the services did not name.
+    let more = rc_win_provider::winsock(&o);
+    assert is(&more,b"\n    inet_pton\n");
+    let mut bad = src_object::empty();
+    src_object::add(&mut bad,b"windows/services.def",b"LIBRARY KERNEL32.dll\nNAME x\n    CreateThread\n",false);
+    let none = rc_win_services::imports(rc_pe::SERVICES,&bad);
+    assert none.len() == 0 && !rc_win_services::carries(&bad) && rc_win_services::carries(&o);
+}
+
+// A provider directory for x86-64 without its lock.
+fn provided(root: &[u8]) -> bool uses alloc,fs {
+    let lib = src_object::below(&root,b"lib");
+    if host::create_directories(&lib) < 0 { return false; }
+    save(&lib,b"bridge.obj",b"\x64\x86",0o644) && save(&lib,b"libssl.lib",b"!<arch>\nssl",0o644) && save(&lib,b"kernel32.lib",b"!<arch>\n",0o644)
+}
+
+fn lock(root: &[u8], target: usize, o: &Object) -> Vec<u8> uses alloc,fs {
+    let mut d = cert_value::new();
+    let table = cert_value::table(&mut d);
+    for i in 0usize..3 {
+        let file = cert_text::word(&FILES,i);
+        let path = fill(b"lib/{}",&file,b"",b"");
+        let full = src_object::below(&root,&path);
+        let made = rc_base::tool_digest(&full);
+        cert_value::put_text(&mut d,table,&path,&made);
+    }
+    rc_win_provider::inventory(&d,table,target,&o)
+}
+
+fn refused(root: &[u8], target: usize, o: &Object, code: &[u8], words: &[u8]) -> bool uses alloc,fs {
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    rc_win_provider::measure_at(&mut d,&root,target,&o,&mut list) == NONE && once(&list,&code,&words)
+}
+
+#[test]
+fn a_provider_is_checked_again_before_linking() uses alloc,env,fs {
+    let o = carried();
+    let root = place();
+    assert provided(&root);
+    let differs = b"Windows provider lock differs from the target, pinned sources or linked files";
+    let changed = b"Windows provider changed after measurement";
+    assert refused(&root,WINDOWS_X86_64,&o,b"C0712",&differs);
+    let words = lock(&root,WINDOWS_X86_64,&o);
+    let made = rc_base::text_digest(&words);
+    assert is(&made[7..71],b"1a872226876d94c6d68c2bb37275531b33d489b9a13537d3904a99f4ac754f83");
+    assert save(&root,b"provider.lock",&words,0o644);
+    assert refused(&root,WINDOWS_ARM64,&o,b"C0712",b"Windows provider object targets the wrong machine");
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let h = rc_win_provider::measure_at(&mut d,&root,WINDOWS_X86_64,&o,&mut list);
+    assert h != NONE && rc_host::needs(&d,h) == 15;
+    let l = find(&d,find(&d,h,b"libraries"),b"windows-static-crypto/1");
+    let out = src_object::below(&root,b"out");
+    assert host::create_directories(&out) >= 0;
+    assert rc_win_provider::stage(&d,l,&o,&out,&mut list);
+    for i in 0usize..3 {
+        let file = cert_text::word(&FILES,i);
+        let path = fill(b"lib/{}",&file,b"",b"");
+        let original = load(&root,&path);
+        let copied = load(&out,&file);
+        assert original.len() > 1 && is(&original,&copied);
+        let edited = fill(b"{}x",&original,b"",b"");
+        assert save(&root,&path,&edited,0o644) && refused(&root,WINDOWS_X86_64,&o,b"C0712",&differs);
+        let next = fill(b"out{}",&file,b"",b"");
+        let other = src_object::below(&root,&next);
+        assert host::create_directories(&other) >= 0;
+        let mut why = diag::diagnostics();
+        assert !rc_win_provider::stage(&d,l,&o,&other,&mut why) && once(&why,b"C0712",&changed);
+        assert save(&root,&path,&original,0o644);
+    }
+    assert save(&root,b"lib/libssl.lib",b"!<thin>\n",0o644);
+    assert refused(&root,WINDOWS_X86_64,&o,b"C0712",b"expected a regular Windows COFF archive");
+    let gone = src_object::below(&root,b"lib/libssl.lib");
+    assert os_unlink(&gone,gone.len()) >= 0;
+    assert refused(&root,WINDOWS_X86_64,&o,b"C0711",b"missing Windows provider input libssl.lib");
+    let mut why = diag::diagnostics();
+    let next = src_object::below(&root,b"last");
+    assert host::create_directories(&next) >= 0;
+    assert !rc_win_provider::stage(&d,l,&o,&next,&mut why) && once(&why,b"C0711",b"missing measured Windows provider input");
+    // A name that is taken in the stage keeps its bytes.
+    let mut taken = diag::diagnostics();
+    assert !rc_win_provider::stage(&d,l,&o,&out,&mut taken) && once(&taken,b"C0711",b"could not stage a measured provider input");
+    rc_base::unstage(&root);
+}
+
+#[test]
+fn nothing_is_built_without_the_provider_that_a_program_needs() uses alloc {
+    for target in 0usize..5 {
+        for needs in 0u64..16 {
+            let mut list = diag::diagnostics();
+            let wanted = (target == WINDOWS_ARM64 || target == WINDOWS_X86_64) && needs > 1;
+            assert rc_win_provider::available(target,needs,true,&mut list) && diag::count(&list) == 0;
+            assert rc_win_provider::available(target,needs,false,&mut list) == !wanted;
+            if wanted { assert once(&list,b"C0721",b"Windows TLS and crypto require a matching native MAKOTO_WINDOWS_CRYPTO provider"); }
+            else { assert diag::count(&list) == 0; }
+        }
+    }
+}
+
+// What Windows calls an absolute path. No other system has such names, so the
+// rule itself is asked.
+#[test]
+fn a_provider_has_an_absolute_path() {
+    assert rc_win_provider::is_absolute(b"C:/a") && rc_win_provider::is_absolute(b"z:\\a") && rc_win_provider::is_absolute(b"C:/");
+    assert rc_win_provider::is_absolute(b"//server/share") && rc_win_provider::is_absolute(b"\\\\server\\share");
+    assert !rc_win_provider::is_absolute(b"/a/b") && !rc_win_provider::is_absolute(b"\\a\\b") && !rc_win_provider::is_absolute(b"a/b") && !rc_win_provider::is_absolute(b"");
+    assert !rc_win_provider::is_absolute(b"C:a") && !rc_win_provider::is_absolute(b"C:") && !rc_win_provider::is_absolute(b"1:/a") && !rc_win_provider::is_absolute(b"///a");
+}
+
+#[test]
+fn a_provider_is_linked_only_on_its_own_system() uses alloc,env,fs {
+    let o = carried();
+    let root = place();
+    assert provided(&root);
+    let text = lock(&root,WINDOWS_X86_64,&o);
+    assert save(&root,b"provider.lock",&text,0o644);
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let h = rc_win_provider::measure_at(&mut d,&root,WINDOWS_X86_64,&o,&mut list);
+    let r = recorded(&mut d,b"Windows",b"x86_64",WINDOWS_X86_64,&o);
+    let mut record: Vec<u8> = vec_new();
+    assert !rc_windows::attach_on(&mut d,r,h,rc_target::MACOS_ARM64,&o,&mut record,&mut list);
+    assert once(&list,b"C0712",b"expected the measured native Windows provider");
+    // The provider is the only library of its measurement.
+    let mut other = cert_value::new();
+    let copied = cert_value::graft(&mut other,&d,h);
+    let wider = cert_value::graft(&mut d,&other,copied);
+    let libraries = find(&d,wider,b"libraries");
+    cert_value::put_table(&mut d,libraries,b"blst");
+    let mut two = diag::diagnostics();
+    assert !rc_windows::attach_on(&mut d,r,wider,WINDOWS_X86_64,&o,&mut record,&mut two);
+    assert once(&two,b"C0710",b"invalid Windows services recipe identity");
+    assert rc_windows::attach_on(&mut d,r,h,WINDOWS_X86_64,&o,&mut record,&mut list);
+    assert digest_is(&d,r,b"10fcd26256d5070c55cb5c1bf2416d9d3f5b0f118e45fe337e6edcee4cf7e7ed");
+    let id = member(&d,r,b"id");
+    assert is(&id,b"cc-windows-x86_64/3");
+    // Without the environment, or on another system, there is none.
+    let mut why = diag::diagnostics();
+    assert rc_win_provider::measure(&mut d,rc_target::MACOS_ARM64,&o,&mut why) == NONE;
+    assert says(&why,b"C0721",b"set MAKOTO_WINDOWS_CRYPTO to the absolute path of a provisioned native provider");
+    let words = b"set MAKOTO_WINDOWS_CRYPTO to the absolute path of a provisioned native provider";
+    // A path with two slashes is absolute there and has a meaning here.
+    let share = fill(b"/{}",&root,b"",b"");
+    let mut ways = diag::diagnostics();
+    assert rc_win_provider::measure_named(&mut d,&share,WINDOWS_X86_64,&o,&mut ways) != NONE && diag::count(&ways) == 0;
+    assert rc_win_provider::measure_named(&mut d,&share,rc_target::LINUX_X86_64,&o,&mut ways) == NONE && says(&ways,b"C0721",&words);
+    let mut rooted = diag::diagnostics();
+    assert rc_win_provider::measure_named(&mut d,&root,WINDOWS_X86_64,&o,&mut rooted) == NONE && says(&rooted,b"C0721",&words);
+    let mut absent = diag::diagnostics();
+    assert rc_win_provider::measure_named(&mut d,b"C:/nowhere",WINDOWS_X86_64,&o,&mut absent) == NONE && says(&absent,b"C0721",&words);
+    // What programs need less than the provider gets less of it.
+    let unneeded = rc_host::restricted(&mut d,h,0,WINDOWS_X86_64);
+    let bare = rc_host::empty(&mut d);
+    let left = cert_value::canonical(&d,unneeded);
+    let wanted = cert_value::canonical(&d,bare);
+    assert is(&left,&wanted);
+    let part = rc_host::restricted(&mut d,h,1,WINDOWS_X86_64);
+    let headers = rc_host::runtime_headers(&d,part,WINDOWS_X86_64);
+    let services = rc_win_services::headers(&o);
+    assert is(&headers,&services) && cert_value::size(&d,find(&d,part,b"libraries")) == 0;
+    let whole = rc_host::restricted(&mut d,h,5,WINDOWS_X86_64);
+    let more = rc_host::runtime_headers(&d,whole,WINDOWS_X86_64);
+    let provider = rc_win_provider::headers(&o);
+    assert is(&more,&provider) && cert_value::size(&d,find(&d,whole,b"libraries")) == 1 && rc_host::needs(&d,whole) == 5;
+    let nothing = rc_host::restricted(&mut d,h,0,WINDOWS_X86_64);
+    let none = rc_host::runtime_headers(&d,nothing,WINDOWS_X86_64);
+    assert none.len() == 0 && rc_host::needs(&d,nothing) == 0;
+    rc_base::unstage(&root);
+}
+
+const FIRST: [u8; 55] = b"clang --no-default-config --version\nlld-link --version\n";
+const DRIVER: [u8; 89] = b"clang --no-default-config -fintegrated-cc1 -fintegrated-as -nostdinc -target {} -march={}";
+const OPTIONS: [u8; 249] = b" -std=c11 -O3 -ffreestanding -fwrapv -fno-strict-aliasing -Wall -Wextra -Werror -Wdate-time -Wno-infinite-recursion -fno-stack-protector -fno-builtin -fno-modules -fno-autolink -fno-gnu-inline-asm -ffunction-sections -fdata-sections -isystem include";
+const DEFINED: [u8; 69] = b" -Dmain=makoto_main -DMK_CRC64_TEST_PORTABLE -DMK_CCITT_TEST_PORTABLE";
+const LINKED: [u8; 180] = b" /nodefaultlib /subsystem:console /entry:{} /incremental:no /dynamicbase /nxcompat /highentropyva /timestamp:0 /opt:ref /manifest:no /WX /out:program.exe program.obj runtime.obj{}\n";
+const REMAP: [u8; 333] = b" -Dexit=mk_win_exit -Dstdin=mk_win_stdin -Dstdout=mk_win_stdout -Dstderr=mk_win_stderr -Dfwrite=mk_win_fwrite -Dfputs=mk_win_fputs -Dfflush=mk_win_fflush -Dfgetc=mk_win_fgetc -Dferror=mk_win_ferror -Dcalloc=mk_win_calloc -Dfree=mk_win_free -Dmemcpy=mk_win_memcpy -Dmemmove=mk_win_memmove -Dmemset=mk_win_memset -Dmemcmp=mk_win_memcmp";
+
+fn compiled(out: &mut Vec<u8>, driver: &[u8], flags: &[u8], name: &[u8], end: &[u8]) uses alloc {
+    put(&mut out,&driver);
+    put(&mut out,&flags);
+    let source = fill(b" -MD -MF {}.d -MT program.o -c {}.{} -o ",&name,&name,&end);
+    let object = fill(b"{}{}.obj\n",&source,&name,b"");
+    put(&mut out,&object);
+}
+
+fn library(out: &mut Vec<u8>, machine: &[u8], name: &[u8]) uses alloc {
+    let line = fill(b"lld-link /machine:{} /lib /def:{}.def /out:",&machine,&name,b"");
+    let whole = fill(b"{}{}.lib\n",&line,&name,b"");
+    put(&mut out,&whole);
+}
+
+fn linked(out: &mut Vec<u8>, machine: &[u8], entry: &[u8], rest: &[u8]) uses alloc {
+    let first = fill(b"lld-link /machine:{}",&machine,b"",b"");
+    let more = fill(&LINKED,&entry,&rest,b"");
+    put(&mut out,&first);
+    put(&mut out,&more);
+}
+
+struct Made { good: bool, log: Vec<u8>, settings: Vec<u8>, definitions: Vec<u8>, left: usize }
+
+fn listing(directory: &[u8]) -> usize uses alloc,fs {
+    let names = match std::directory::names(&directory,64) { Ok(all) => all, Err(_) => { return 99; }, };
+    names.len()
+}
+
+// The recipe of a kind that stand-in tools of one system in `root` make.
+// `more` is shell text for all of them.
+fn prepared(d: &mut Doc, root: &[u8], system: &[u8], target: usize, kind: usize, more: &[u8], o: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
+    let machine = if target == WINDOWS_ARM64 { rc_pe::ARM64 } else { rc_pe::X86_64 };
+    if root.len() == 0 || !tools(&root,machine,&more) { return NONE; }
+    let t = stand_ins(&mut d,&system,&root);
+    if is(&system,b"Linux") {
+        let text = loader_text(&more);
+        let loader = src_object::below(&root,b"loader");
+        let libraries = rc_stand_in_test::at(b"usr/lib");
+        if host::create_directories(&libraries) < 0 || !save(&root,b"loader",&text,0o755) { return NONE; }
+        cert_value::put_text(&mut d,t,b"loader",&loader);
+    }
+    let mut record: Vec<u8> = vec_new();
+    let r = rc_windows::measure_with(&mut d,t,target,&o,&mut record,&mut list);
+    if r == NONE || kind == rc_pe::PLAIN { return r; }
+    let mut h = rc_host::empty(&mut d);
+    let mut good = true;
+    if kind == rc_pe::SERVICES {
+        let needs = cert_value::integer(&mut d,1);
+        cert_value::set(&mut d,h,b"needs",needs);
+        good = rc_windows::inventory(&mut d,h,1,&o,&mut list);
+    } else {
+        let own = src_object::below(&root,b"provider");
+        let made = provided(&own);
+        let words = lock(&own,target,&o);
+        good = made && save(&own,b"provider.lock",&words,0o644);
+        h = rc_win_provider::measure_at(&mut d,&own,target,&o,&mut list);
+    }
+    if !good || h == NONE || !rc_windows::attach_on(&mut d,r,h,target,&o,&mut record,&mut list) { return NONE; }
+    r
+}
+
+// Build a program with stand-in tools of one system for a kind of recipe.
+fn built(system: &[u8], target: usize, kind: usize, source: &[u8], o: &Object) -> Made uses alloc,env,fs,time {
+    let root = place();
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let r = prepared(&mut d,&root,&system,target,kind,b"",&o,&mut list);
+    let mut good = r != NONE;
+    let out = src_object::below(&root,b"out");
+    if good {
+        let made = rc_windows::build(&d,r,NONE,0,&source,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+        good = made.good && made.size == 1536;
+        let image = load(&root,b"exe");
+        let same = cert_digest::of(b"artifact",&image);
+        let name = fill(b"{}/program-{}.exe",&out,&same[7..71],b"");
+        let unit = cert_digest::of(b"generated-c",&source);
+        good = good && is(&made.digest,&same) && is(&made.path,&name) && is(&made.generated_c,&unit);
+    }
+    let log = load(&root,b"log");
+    let settings = load(&root,b"settings");
+    let definitions = load(&root,b"definitions");
+    let left = listing(&out);
+    rc_base::unstage(&root);
+    Made { good: good && diag::count(&list) == 0, log: log, settings: settings, definitions: definitions, left: left }
+}
+
+#[test]
+fn a_plain_program_takes_five_commands() uses alloc,env,fs,time {
+    let o = carried();
+    let made = built(b"Darwin",WINDOWS_ARM64,rc_pe::PLAIN,&PROGRAM,&o);
+    let driver = fill(&DRIVER,b"aarch64-pc-windows-msvc",b"armv8-a",b"");
+    let flags = fill(b"{}{}",&OPTIONS,&DEFINED,b"");
+    let mut expected = copy(&FIRST);
+    compiled(&mut expected,&driver,&flags,b"program",b"c");
+    compiled(&mut expected,&driver,&OPTIONS,b"runtime",b"c");
+    compiled(&mut expected,&driver,b"",b"stack",b"S");
+    library(&mut expected,b"arm64",b"kernel32");
+    linked(&mut expected,b"arm64",b"makoto_entry",b" stack.obj kernel32.lib");
+    assert is(&made.log,&expected);
+    assert made.good && made.left == 1;
+    // macOS keeps the third setting from the shell that stands in here.
+    assert rc_base::starts(&made.settings,b"C 0 1   \nC 0 1   \n") || rc_base::starts(&made.settings,b"C 0    \nC 0    \n");
+}
+
+#[test]
+fn a_program_with_arguments_has_the_other_entry() uses alloc,env,fs,time {
+    let o = carried();
+    let made = built(b"Darwin",WINDOWS_X86_64,rc_pe::PLAIN,b"#include <stdint.h>\nint main(int argc, char **argv) {\n    return 0;\n}\n",&o);
+    let driver = fill(&DRIVER,b"x86_64-pc-windows-msvc",b"x86-64",b"");
+    let flags = fill(b"{} -DMAKOTO_HARNESS",&OPTIONS,b"",b"");
+    let mut expected: Vec<u8> = vec_new();
+    compiled(&mut expected,&driver,&flags,b"runtime",b"c");
+    assert made.good && cert_text::has(&made.log,&expected);
+}
+
+#[test]
+fn services_add_their_unit_and_import_libraries() uses alloc,env,fs,time {
+    let o = carried();
+    // With the settings of Windows itself.
+    let made = built(b"Windows",WINDOWS_X86_64,rc_pe::SERVICES,&PROGRAM,&o);
+    let driver = fill(&DRIVER,b"x86_64-pc-windows-msvc",b"x86-64",b"");
+    let flags = fill(b"{}{}",&OPTIONS,&DEFINED,b"");
+    let runtime = fill(b"{} -DMAKOTO_SERVICES=1",&OPTIONS,b"",b"");
+    let mut expected = copy(&FIRST);
+    compiled(&mut expected,&driver,&flags,b"program",b"c");
+    compiled(&mut expected,&driver,&runtime,b"runtime",b"c");
+    compiled(&mut expected,&driver,b"",b"stack",b"S");
+    library(&mut expected,b"x64",b"kernel32");
+    compiled(&mut expected,&driver,&OPTIONS,b"services",b"c");
+    for i in 1usize..7 { let name = cert_text::word(&LIBRARIES,i); library(&mut expected,b"x64",&name); }
+    linked(&mut expected,b"x64",b"makoto_service_entry",b" stack.obj kernel32.lib /stack:8388608 services.obj services.lib ntdll.lib advapi32.lib bcrypt.lib shell32.lib ws2_32.lib");
+    assert is(&made.log,&expected);
+    assert made.good && made.left == 1;
+    // A tool that is only identified has no stage.
+    assert rc_base::starts(&made.settings,b"C 0  C:\\Windows  \nC 0  C:\\Windows  \nC 0  C:\\Windows .makoto-stage-");
+}
+
+#[test]
+fn a_provider_replaces_the_c_runtime() uses alloc,env,fs,time {
+    let o = carried();
+    let made = built(b"Darwin",WINDOWS_X86_64,rc_pe::PROVIDER,&PROGRAM,&o);
+    let driver = fill(&DRIVER,b"x86_64-pc-windows-msvc",b"x86-64",b"");
+    let flags = fill(b"{}{}{}",&OPTIONS,&DEFINED,&REMAP);
+    let runtime = fill(b"{} -DMAKOTO_SERVICES=1{}",&OPTIONS,&REMAP,b"");
+    let own = fill(b"{} -DMAKOTO_WINDOWS_CRYPTO=1{}",&OPTIONS,&REMAP,b"");
+    let mut expected = copy(&FIRST);
+    compiled(&mut expected,&driver,&flags,b"program",b"c");
+    compiled(&mut expected,&driver,&runtime,b"runtime",b"c");
+    compiled(&mut expected,&driver,&own,b"services",b"c");
+    library(&mut expected,b"x64",b"ntdll");
+    library(&mut expected,b"x64",b"ws2_32");
+    linked(&mut expected,b"x64",b"mainCRTStartup",b" /stack:8388608 services.obj ntdll.lib ws2_32.lib bridge.obj libssl.lib kernel32.lib");
+    // The library of Winsock also has what only the provider imports.
+    assert is(&made.definitions,b"LIBRARY NTDLL.dll\nEXPORTS\n    NtOpenFile\nLIBRARY WS2_32.dll\nEXPORTS\n    send\n\n    inet_pton\n");
+    assert is(&made.log,&expected);
+    assert made.good && made.left == 1;
+}
+
+// A Linux host starts its tools through the loader, which also lists their
+// libraries.
+#[test]
+fn a_loader_assembles_in_two_commands() uses alloc,env,fs,time {
+    let root = place();
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let r = prepared(&mut d,&root,b"Linux",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list);
+    assert r != NONE;
+    assert cert_value::size(&d,find(&d,r,b"compiler_libraries")) == 2;
+    let out = src_object::below(&root,b"out");
+    let made = rc_windows::build(&d,r,NONE,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert made.good && diag::count(&list) == 0;
+    let driver = fill(&DRIVER,b"aarch64-pc-windows-msvc",b"armv8-a",b"");
+    let two = fill(b"{} -MD -MF stack.d -MT program.o -E -P stack.S -o stack-preprocessed.s\n{} -Wno-unused-command-line-argument -c -x assembler stack-preprocessed.s -o stack.obj\n",&driver,&driver,b"");
+    let log = load(&root,b"log");
+    assert cert_text::has(&log,&two);
+    let settings = load(&root,b"settings");
+    assert rc_base::starts(&settings,b"C 0    \nC 0    \n");
+    // Every command is followed by a list: two to identify and six to build.
+    let lists = load(&root,b"lists");
+    let mut lines = 0usize;
+    for i in 0usize..lists.len() { if lists[i] == 10 { lines += 1; } }
+    assert lines == 8;
+    rc_base::unstage(&root);
+}
+
+struct Failed { good: bool, list: Diagnostics }
+
+const GONE: [u8; 6] = b"remove";
+
+// Measure, change a file beside the tools and build. `more` runs in every
+// tool. `file` gets the bytes `data`, or goes away for GONE. The build does
+// without the carried file `lacks`.
+fn failed(system: &[u8], kind: usize, more: &[u8], file: &[u8], data: &[u8], source: &[u8], lacks: &[u8]) -> Failed uses alloc,env,fs,time {
+    let root = place();
+    let o = carried();
+    let mut list = diag::diagnostics();
+    let mut d = cert_value::new();
+    let target = if kind == rc_pe::PROVIDER { WINDOWS_X86_64 } else { WINDOWS_ARM64 };
+    let r = prepared(&mut d,&root,&system,target,kind,&more,&o,&mut list);
+    if r == NONE { rc_base::unstage(&root); return Failed { good: false, list: list }; }
+    let mut good = true;
+    if file.len() > 0 && is(&data,&GONE) { let path = src_object::below(&root,&file); good = os_unlink(&path,path.len()) >= 0; }
+    else if file.len() > 0 { good = save(&root,&file,&data,0o644); }
+    let out = src_object::below(&root,b"out");
+    let less = carried_but(&lacks);
+    let made = rc_windows::build(&d,r,NONE,0,&source,&less,&out,rc_macos::NO_SANITIZER,&mut list);
+    // A failed build leaves nothing.
+    good = good && !made.good && (!host::present(&out) || listing(&out) == 0);
+    rc_base::unstage(&root);
+    Failed { good: good, list: list }
+}
+
+fn fails(more: &[u8], file: &[u8], data: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let f = failed(b"Darwin",rc_pe::PLAIN,&more,&file,&data,&PROGRAM,b"");
+    f.good && once(&f.list,&code,&words)
+}
+
+// The same with the tools of a system and a kind of recipe, for tools that
+// do `act` when their arguments match `pattern`.
+fn stops(system: &[u8], kind: usize, pattern: &[u8], act: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let more = fill(b"case \"$*\" in {}) {} ;; esac\n",&pattern,&act,b"");
+    let f = failed(&system,kind,&more,b"",b"",&PROGRAM,b"");
+    f.good && once(&f.list,&code,&words)
+}
+
+fn lacking(kind: usize, name: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let f = failed(b"Darwin",kind,b"",b"",b"",&PROGRAM,&name);
+    f.good && once(&f.list,b"C0711",&words)
+}
+
+#[test]
+fn a_changed_tool_or_library_stops_the_build() uses alloc,env,fs,time {
+    let changed = b"a Windows native tool or loaded library changed after recipe selection";
+    assert fails(b"",b"libtool.dylib",b"other",b"C0712",&changed);
+    assert fails(b"",b"clang",b"#!/bin/sh\n",b"C0712",&changed);
+    assert fails(b"",b"lld-link",b"#!/bin/sh\n",b"C0712",&changed);
+    let more = b"case \"$*\" in *--version) ;; *) echo \"dyld[7]: <0-3> $here/unit\" >&2 ;; esac\n";
+    assert fails(&more,b"",b"",b"C0712",b"the Windows native tool loaded a different set of libraries");
+    let odd = b"case \"$*\" in *--version) ;; *) echo 'dyld[7]: odd' >&2 ;; esac\n";
+    assert fails(&odd,b"",b"",b"C0710",b"could not account for libraries loaded by the Windows cross-tool");
+    let unread = b"cannot read Windows native tool input ";
+    for i in 0usize..3 {
+        let name = cert_text::word(b"clang lld-link libtool.dylib",i);
+        let f = failed(b"Darwin",rc_pe::PLAIN,b"",&name,&GONE,&PROGRAM,b"");
+        assert f.good && once_about(&f.list,b"C0710",&unread);
+    }
+    let p = failed(b"Darwin",rc_pe::PROVIDER,b"",b"provider/lib/libssl.lib",b"!<arch>\nother",&PROGRAM,b"");
+    assert p.good && once(&p.list,b"C0712",b"Windows provider changed after measurement");
+}
+
+#[test]
+fn every_step_of_a_build_can_be_refused() uses alloc,env,fs,time {
+    let object = b"Clang did not produce the selected Windows COFF object";
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*program.obj",b"exit 3",b"C0712",&object);
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*runtime.obj",b"exit 3",b"C0712",&object);
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*stack.obj",b"exit 3",b"C0712",&object);
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*/def:*",b"exit 3",b"C0712",b"LLD did not produce the Kernel32 import library");
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*/def:*",b"exit 0",b"C0711",b"could not read the generated import library");
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*/entry:*",b"exit 3",b"C0712",b"LLD did not link the selected Windows executable");
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*/entry:*",b"exit 0",b"C0711",b"could not read the linked Windows executable");
+    assert fails(b"",b"lib",b"!<thin>\n",b"C0712",b"the generated Windows import library is not a regular archive");
+    // The imports of the object and the image are read by the inspector.
+    let mut unit = rc_pe_test::unit(rc_pe::ARM64,96);
+    for i in 0usize..7 { let name = b"WinExec"; unit[60+i] = name[i]; }
+    assert fails(b"",b"unit",&unit,b"C0713",b"generated COFF object references an unsupported external symbol");
+    let other = rc_pe_test::image(rc_pe::X86_64);
+    assert fails(b"",b"exe",&other,b"C0713",b"PE/COFF machine differs from selected target");
+    let report = b"unrecognized or unmeasured Windows compiler input";
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*program.obj",b"cat \"$here/unit\" > program.obj; echo 'program.o: program.c /usr/include/stdio.h' > program.d; exit 0",b"C0712",&report);
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*program.obj",b"exit 0",b"C0711",b"could not read Windows compiler dependencies");
+    assert stops(b"Darwin",rc_pe::PLAIN,b"*program.obj",b"echo 'program.o: program.c' > program.d; exit 0",b"C0711",b"could not read a Windows COFF object");
+    // Generated text may not reach the compiler with a directive of its own.
+    let g = failed(b"Darwin",rc_pe::PLAIN,b"",b"",b"",b"#include \"/etc/passwd\"\nint main(void) {\n}\n",b"");
+    assert g.good && once(&g.list,b"C0712",b"unsupported compiler input in generated C");
+}
+
+#[test]
+fn every_step_of_the_services_can_be_refused() uses alloc,env,fs,time {
+    let services = rc_pe::SERVICES;
+    assert stops(b"Darwin",services,b"*services.obj",b"exit 3",b"C0712",b"Clang did not produce the selected Windows COFF object");
+    assert stops(b"Darwin",services,b"*/out:ntdll.lib",b"exit 3",b"C0712",b"LLD could not create a Windows services import library");
+    // A file that a tool left under the name of an input is not used.
+    let words = b"could not stage Windows services inputs";
+    assert stops(b"Darwin",services,b"*runtime.obj",b": > include/fs.h",b"C0711",&words);
+    assert stops(b"Darwin",services,b"*runtime.obj",b": > services.c",b"C0711",&words);
+    assert stops(b"Darwin",services,b"*runtime.obj",b": > ntdll.def",b"C0711",&words);
+    assert lacking(services,b"windows/fs.h",&words) && lacking(services,b"windows/services.c",&words);
+    let plain = b"could not stage a Windows native input";
+    assert lacking(rc_pe::PLAIN,b"windows/include/stdio.h",&plain) && lacking(rc_pe::PLAIN,b"windows/stack.S",&plain);
+}
+
+#[test]
+fn every_step_below_a_loader_can_be_refused() uses alloc,env,fs,time {
+    let plain = rc_pe::PLAIN;
+    assert stops(b"Linux",plain,b"*\" -E \"*",b"exit 3",b"C0712",b"Clang did not preprocess the Windows stack probe");
+    assert stops(b"Linux",plain,b"*\" -E \"*",b"exit 0",b"C0711",b"could not read Windows stack probe dependencies");
+    assert stops(b"Linux",plain,b"*\" -E \"*",b"echo 'program.o: stack.S /etc/hosts' > stack.d; exit 0",b"C0712",b"unrecognized or unmeasured Windows compiler input");
+    assert stops(b"Linux",plain,b"*\" assembler \"*",b"exit 3",b"C0712",b"Clang did not assemble the Windows stack probe");
+    let silent = failed(b"Linux",plain,b"[ \"$1\" != --list ] || exit 4\n",b"",b"",&PROGRAM,b"");
+    assert !silent.good && once(&silent.list,b"C0710",b"could not identify libraries loaded by the Linux native tool");
+    let odd = failed(b"Linux",plain,b"[ \"$1\" != --list ] || { echo odd; exit 0; }\n",b"",b"",&PROGRAM,b"");
+    assert !odd.good && once(&odd.list,b"C0710",b"unrecognized Linux tool loader inventory");
+}
+
+// A library that the system adds to every program would be in no record. The
+// file is below the directory of the stand-ins (placed.sh).
+#[test]
+fn a_loader_that_preloads_a_library_is_refused() uses alloc,env,fs,time {
+    let words = b"the Linux native recipe requires an empty system loader preload configuration";
+    let root = place();
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut early = diag::diagnostics();
+    assert rc_stand_in_test::clear() && rc_stand_in_test::save(b"etc/ld.so.preload",b"/usr/lib/x.so\n",0o644);
+    assert prepared(&mut d,&root,b"Linux",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut early) == NONE && once(&early,b"C0710",&words);
+    // Tools that need no loader do not read it.
+    let mut list = diag::diagnostics();
+    assert prepared(&mut d,&root,b"Darwin",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list) != NONE;
+    // An empty file is as none, until something is written to it.
+    assert rc_stand_in_test::save(b"etc/ld.so.preload",b"",0o644);
+    let r = prepared(&mut d,&root,b"Linux",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list);
+    assert r != NONE && diag::count(&list) == 0;
+    assert rc_stand_in_test::save(b"etc/ld.so.preload",b"/usr/lib/x.so\n",0o644);
+    let out = src_object::below(&root,b"out");
+    let made = rc_windows::build(&d,r,NONE,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !made.good && once(&list,b"C0710",&words) && !host::present(&out);
+    let _swept = rc_stand_in_test::clear();
+    rc_base::unstage(&root);
+}
+
+// The program's own name is taken by something else.
+#[test]
+fn a_program_that_cannot_be_published_is_refused() uses alloc,env,fs,time {
+    let root = place();
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let r = prepared(&mut d,&root,b"Darwin",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list);
+    assert r != NONE;
+    let out = src_object::below(&root,b"out");
+    let image = load(&root,b"exe");
+    let made = cert_digest::of(b"artifact",&image);
+    let taken = fill(b"{}/program-{}.exe/x",&out,&made[7..71],b"");
+    assert host::create_directories(&taken) >= 0;
+    let done = rc_windows::build(&d,r,NONE,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !done.good && once(&list,b"C0711",b"could not publish the generated Windows executable") && listing(&out) == 1;
+    // A file is at the place of the directory.
+    let file = src_object::below(&root,b"unit");
+    let mut why = diag::diagnostics();
+    let none = rc_windows::build(&d,r,NONE,0,&PROGRAM,&o,&file,rc_macos::NO_SANITIZER,&mut why);
+    assert !none.good && once(&why,b"C0711",b"could not create artifact directory");
+    rc_base::unstage(&root);
+}
+
+fn longer(path: &[u8], size: usize) -> Vec<u8> uses alloc {
+    let mut out = src_object::below(&path,b"d");
+    while out.len() < path.len()+size decreases path.len()+size-out.len() { cert_text::byte(&mut out,100); }
+    out
+}
+
+// A path so long that the stage fits below it but no directory in the stage.
+#[test]
+fn a_long_output_path_is_refused() uses alloc,env,fs,time {
+    let root = place();
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let r = prepared(&mut d,&root,b"Darwin",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list);
+    assert r != NONE;
+    // Without its last input no build gets as far as a tool.
+    let less = carried_but(b"windows/stack.S");
+    let mut out = copy(&root);
+    let mut step = 100usize;
+    let mut seen = false;
+    let mut size = step;
+    for _i in 0usize..100 {
+        let next = longer(&out,size);
+        let mut why = diag::diagnostics();
+        let made = rc_windows::build(&d,r,NONE,0,&PROGRAM,&less,&next,rc_macos::NO_SANITIZER,&mut why);
+        assert !made.good && diag::count(&why) == 1 && (!host::present(&next) || listing(&next) == 0);
+        if says(&why,b"C0711",b"could not stage the Windows header directory") { seen = true; break; }
+        let fits = says(&why,b"C0711",b"could not stage a Windows native input");
+        // The last step that fits is taken again in smaller ones, which are
+        // shorter than the name of the directory.
+        if !fits && step == 4 { break; }
+        if !fits { step = 4; size = 4; continue; }
+        let end = out.len();
+        if step == 100 { put(&mut out,&next[end..next.len()]); } else { size += 4; }
+    }
+    assert seen;
+    rc_base::unstage(&root);
+}
+
+#[test]
+fn a_version_names_its_tool_in_plain_text() uses alloc,env,fs,time {
+    // Each text but the first would do for both tools.
+    let words = b"unrecognized Windows native tool version";
+    assert fails_early(b"case \"$*\" in *--version) echo 'gcc 21'; exit 0 ;; esac\n",&words);
+    assert fails_early(b"case \"$*\" in *--version) printf 'x\\nclang version LLD 21\\n'; exit 0 ;; esac\n",&words);
+    assert fails_early(b"case \"$*\" in *--version) printf 'clang version LLD \\t21\\n'; exit 0 ;; esac\n",&words);
+    assert fails_early(b"case \"$*\" in *--version) printf 'clang version LLD \\303\\251\\n'; exit 0 ;; esac\n",&words);
+    assert fails_early(b"case \"$*\" in *--version) printf 'clang version LLD 21\\n\\377\\n'; exit 0 ;; esac\n",&words);
+    assert fails_early(b"case \"$0\" in *lld-link) echo 'LD 21'; exit 0 ;; esac\n",&words);
+    assert fails_early(b"case \"$*\" in *--version) exit 1 ;; esac\n",b"could not identify the selected Windows native tool");
+    // A tool that is no longer there, and a library that is no file.
+    let gone = failed(b"Darwin",rc_pe::PLAIN,b"rm \"$0\"\n",b"",b"",&PROGRAM,b"");
+    assert !gone.good && once_about(&gone.list,b"C0710",b"cannot read Windows native tool input ");
+    let folder = failed(b"Darwin",rc_pe::PLAIN,b"mkdir -p \"$here/folder\"\necho \"dyld[7]: <0-3> $here/folder\" >&2\n",b"",b"",&PROGRAM,b"");
+    assert !folder.good && once_about(&folder.list,b"C0710",b"cannot read Windows native tool input ");
+}
+
+fn fails_early(more: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let f = failed(b"Darwin",rc_pe::PLAIN,&more,b"",b"",&PROGRAM,b"");
+    !f.good && once(&f.list,b"C0710",&words)
+}
+
+#[test]
+fn a_checked_build_brings_exactly_its_own_needs() uses alloc,env,fs,time {
+    let o = carried();
+    let mut d = cert_value::new();
+    let r = recorded(&mut d,b"Windows",b"arm64",WINDOWS_ARM64,&o);
+    let h = rc_host::empty(&mut d);
+    let out = b"/nowhere/out";
+    let mut list = diag::diagnostics();
+    let a = rc_windows::build(&d,r,h,1,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !a.good && once(&list,b"C0712",b"Windows services differ from the measured inputs");
+    let only = b"the Windows checked recipe requires an unextended recipe without sanitizers";
+    let mut next = diag::diagnostics();
+    let b = rc_windows::build(&d,r,h,0,&PROGRAM,&o,&out,rc_macos::ADDRESS,&mut next);
+    assert !b.good && says(&next,b"C0712",&only);
+    let needs = cert_value::integer(&mut d,1);
+    cert_value::set(&mut d,h,b"needs",needs);
+    let mut record: Vec<u8> = vec_new();
+    let mut bare = diag::diagnostics();
+    let e = rc_windows::build(&d,r,h,1,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut bare);
+    assert !e.good && once(&bare,b"C0712",b"expected only the measured Windows services runtime");
+    let mut last = diag::diagnostics();
+    assert rc_windows::inventory(&mut d,h,1,&o,&mut last) && rc_windows::attach_on(&mut d,r,h,WINDOWS_ARM64,&o,&mut record,&mut last);
+    let c = rc_windows::build(&d,r,h,1,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut last);
+    assert !c.good && says(&last,b"C0712",&only);
+}
+
+// A checked build adds the measured services to a copy of a plain recipe.
+#[test]
+fn a_checked_build_links_the_services() uses alloc,env,fs,time {
+    let root = place();
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let r = prepared(&mut d,&root,b"Darwin",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list);
+    let h = rc_host::empty(&mut d);
+    let needs = cert_value::integer(&mut d,1);
+    cert_value::set(&mut d,h,b"needs",needs);
+    assert r != NONE && rc_windows::inventory(&mut d,h,1,&o,&mut list);
+    let out = src_object::below(&root,b"out");
+    let made = rc_windows::build(&d,r,h,1,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    let log = load(&root,b"log");
+    assert made.good && diag::count(&list) == 0 && cert_text::has(&log,b" /entry:makoto_service_entry ") && find(&d,r,b"host") == NONE;
+    // What needs no host effects stays a plain program.
+    let plain = rc_windows::build(&d,r,h,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    let more = load(&root,b"log");
+    assert plain.good && diag::count(&list) == 0 && cert_text::has(&more[log.len()..more.len()],b" /entry:makoto_entry ");
+    rc_base::unstage(&root);
+}

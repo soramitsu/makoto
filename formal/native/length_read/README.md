@@ -8,7 +8,7 @@ result layout. [Lean](../LengthRead.lean.inc) independently checks the
 observed table against the source transition rules.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/length_read/test.sh
 LENGTH_READ_CHECK_LEAN=1 sh formal/native/length_read/test.sh
 sh formal/native/length_read.sh "$checked" "$core" --output "$work/reader"
@@ -18,7 +18,7 @@ sh formal/native/release/controls.sh length_read "$checked" "$core"
 The first two commands use jq, xxd and shasum. The Lean command also
 uses the toolchain pinned in `formal/lean`. The last two require an image
 with the checked layout. The standalone driver snapshots the input
-pair, runs the [Core verifier](../core_verify.py) for
+pair, runs the [Core verifier](../core_verify.sh) for
 `payload::read_word`, and checks the prefix callers against the same
 pair. The Core verifier and its solver prerequisites are still required.
 

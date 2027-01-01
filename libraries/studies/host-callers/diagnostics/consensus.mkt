@@ -1,0 +1,615 @@
+// Check committee bitmaps, rosters, QC and timeout shapes, compact
+// certificates, vote digests and authenticated epoch bodies. The expected
+// verdicts are recomputed here from the committee rules.
+// packages: iroha_data_model iroha_sumeragi norito
+// append: sumeragi sumeragi_access
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use sumeragi::Context;
+use sumeragi::Qc;
+use sumeragi::VoteKind;
+use payload::Span;
+
+struct Tally {
+    calls: Calls,
+    accepted: u64,
+}
+
+fn tally() -> Tally {
+    Tally { calls: probe::calls(), accepted: 0 }
+}
+
+fn add(t: &mut Tally, same: bool, accept: bool) {
+    probe::record(&mut t.calls, same);
+    if accept { t.accepted += 1; }
+}
+
+fn is(t: &Tally, calls: u64, accepted: u64) -> bool {
+    probe::count(&t.calls) == calls && t.accepted == accepted
+}
+
+// Count each roster seat and require zero bits after the last one.
+fn canonical_bitmap(n: usize, bitmap: &[u8], used: usize) -> bool {
+    if n < 1 || n > 1024 || used != (n + 7) / 8 || used > bitmap.len() { return false; }
+    let mut votes: usize = 0;
+    let mut spare = false;
+    for i in 0usize..8 * used {
+        let mut byte = bitmap[i / 8] as usize;
+        for j in 0usize..i % 8 { byte = byte / 2; }
+        if byte % 2 == 1 {
+            if i < n { votes += 1; } else { spare = true; }
+        }
+    }
+    !spare && votes == 2 * n / 3 + 1
+}
+
+fn bit(i: usize) -> u8 {
+    1u8 << ((i % 8) as u32)
+}
+
+fn bitmap_case(t: &mut Tally, n: usize, bitmap: &[u8], used: usize) {
+    let valid = canonical_bitmap(n, &bitmap, used);
+    let answer = sumeragi::exact_signers_prefix(n, &bitmap, used);
+    add(&mut t, answer == valid, valid);
+}
+
+fn larger(t: &mut Tally, n: usize) {
+    let used = (n + 7) / 8;
+    let mut bitmap = [0u8; 129];
+    bitmap[used] = 255;
+    for i in 0usize..2 * n / 3 + 1 { bitmap[i / 8] = bitmap[i / 8] | bit(i); }
+    for length in used - 1..used + 2 { bitmap_case(&mut t, n, &bitmap[0..used + 1], length); }
+    bitmap_case(&mut t, n, &bitmap[0..used - 1], used);
+    let flips: [usize; 3] = [0, n - 1, 8 * used - 1];
+    for i in 0usize..3 {
+        let at = flips[i];
+        bitmap[at / 8] = bitmap[at / 8] ^ bit(at);
+        bitmap_case(&mut t, n, &bitmap[0..used + 1], used);
+        bitmap[at / 8] = bitmap[at / 8] ^ bit(at);
+    }
+}
+
+fn bitmaps(t: &mut Tally) {
+    for n in 1usize..9 {
+        for b in 0usize..256 {
+            let pair: [u8; 2] = [b as u8, 255];
+            bitmap_case(&mut t, n, &pair, 1);
+        }
+    }
+    for n in 9usize..33 { larger(&mut t, n); }
+    let sizes: [usize; 8] = [63, 64, 65, 127, 128, 129, 1023, 1024];
+    for i in 0usize..8 { larger(&mut t, sizes[i]); }
+    let outside: [usize; 3] = [0, 1025, 18446744073709551615];
+    let full = [255u8; 1];
+    for i in 0usize..3 { bitmap_case(&mut t, outside[i], &full, 1); }
+}
+
+fn sample() -> Context {
+    Context { instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4 }
+}
+
+fn roster_case(t: &mut Tally, data: &[u8], used: usize, n: usize, valid: bool) {
+    let context = sample();
+    let answer = sumeragi::global_authority_prefix(context, &data, used);
+    let same = match answer {
+        Some(a) => valid && sumeragi::authority_is(Some(a), context, n),
+        None => !valid,
+    };
+    add(&mut t, same, valid);
+}
+
+fn rosters(t: &mut Tally) {
+    for n in 0usize..33 {
+        // A big-endian count, then each 48-byte key after its length.
+        let mut data = [17u8; 1605];
+        for i in 0usize..4 { data[i] = 0; }
+        data[3] = n as u8;
+        for i in 0usize..n {
+            data[4 + 50 * i] = 0;
+            data[5 + 50 * i] = 48;
+            data[53 + 50 * i] = i as u8;
+        }
+        let end = 4 + 50 * n;
+        data[end] = 0xff;
+        let size = n >= 4 && n <= 31 && n % 3 == 1;
+        let lengths: [usize; 7] = [0, 3, end - 1, end, end + 1, end + 2, 18446744073709551615];
+        for i in 0usize..7 {
+            roster_case(&mut t, &data[0..end + 1], lengths[i], n, size && lengths[i] == end);
+        }
+        if n >= 4 && n % 3 == 1 {
+            data[5] = 47;
+            roster_case(&mut t, &data[0..end + 1], end, n, false);
+            data[5] = 48;
+            // The last key repeats its neighbour, then precedes it.
+            data[end - 1] = data[end - 51];
+            roster_case(&mut t, &data[0..end + 1], end, n, false);
+            data[end - 1] = data[end - 1] - 1;
+            roster_case(&mut t, &data[0..end + 1], end, n, false);
+        }
+    }
+}
+
+// Distinct bytes across the instance, epoch, context digest and height. An
+// offset below 80 changes the high bit of that byte.
+fn context(flip: usize) -> Context {
+    let mut raw = [0u8; 80];
+    for i in 0usize..80 { raw[i] = ((i * 173 + 19) % 256) as u8; }
+    if flip < 80 { raw[flip] = raw[flip] ^ 0x80; }
+    let mut instance = [0u8; 32];
+    let mut digest = [0u8; 32];
+    for i in 0usize..32 {
+        instance[i] = raw[i];
+        digest[i] = raw[40 + i];
+    }
+    let mut epoch: u64 = 0;
+    let mut height: u64 = 0;
+    for i in 0usize..8 {
+        epoch = (epoch <<% 8) | raw[32 + i] as u64;
+        height = (height <<% 8) | raw[72 + i] as u64;
+    }
+    Context { instance: instance, epoch: epoch, epoch_context: digest, height: height }
+}
+
+const SAME: usize = 80;
+const MOST: u64 = 18446744073709551615;
+
+// The changed context byte, or 80 for the expected context.
+#[derive(Copy)]
+struct Vote {
+    flip: usize,
+    view: u64,
+    commit: bool,
+}
+
+fn qc(v: Vote) -> Qc {
+    let kind = if v.commit { VoteKind::Commit } else { VoteKind::Prepare };
+    Qc { kind: kind, context: context(v.flip), view: v.view }
+}
+
+fn vote_valid(v: Vote, n: usize, bitmap: &[u8], aggregate: usize) -> bool {
+    v.flip == SAME && aggregate == 96 && canonical_bitmap(n, &bitmap, bitmap.len())
+}
+
+fn certificate(t: &mut Tally, n: usize, v: Vote, bitmap: &[u8], aggregate: usize) {
+    let signature = [0xa5u8; 97];
+    let authority = sumeragi::authority_of(context(SAME), n);
+    let valid = vote_valid(v, n, &bitmap, aggregate);
+    if aggregate > 97 { add(&mut t, false, false); return; }
+    let answer = sumeragi::qc_shape(authority, qc(v), &bitmap, &signature[0..aggregate]);
+    add(&mut t, answer == valid, valid);
+}
+
+#[derive(Copy)]
+struct Timeout {
+    flip: usize,
+    view: u64,
+    aggregate: usize,
+    attached: bool,
+    high: Vote,
+    high_aggregate: usize,
+}
+
+fn timeout_valid(x: Timeout, n: usize, signers: &[u32], present: &[bool], reports: &[u64], bitmap: &[u8]) -> bool {
+    if x.flip != SAME || x.aggregate != 96 { return false; }
+    if present.len() != signers.len() || reports.len() != signers.len() { return false; }
+    if signers.len() != 2 * n / 3 + 1 { return false; }
+    // Enumerating roster order yields the unique canonical seat list.
+    let mut at: usize = 0;
+    for seat in 0usize..n {
+        let mut listed = false;
+        for i in 0usize..signers.len() { if signers[i] as usize == seat { listed = true; } }
+        if listed {
+            if at >= signers.len() || signers[at] as usize != seat { return false; }
+            at += 1;
+        }
+    }
+    if at != signers.len() { return false; }
+    // Only reports marked present enter the maximum, including view zero.
+    let mut any = false;
+    let mut maximum: u64 = 0;
+    for i in 0usize..present.len() {
+        if present[i] {
+            any = true;
+            if reports[i] > maximum { maximum = reports[i]; }
+        }
+    }
+    if !any { return !x.attached && bitmap.len() == 0 && x.high_aggregate == 0; }
+    x.attached && maximum <= x.view && maximum == x.high.view && !x.high.commit
+        && vote_valid(x.high, n, &bitmap, x.high_aggregate)
+}
+
+fn timeout(t: &mut Tally, n: usize, x: Timeout, signers: &[u32], present: &[bool], reports: &[u64], bitmap: &[u8]) {
+    let first = [0x5au8; 97];
+    let second = [0xa5u8; 97];
+    if x.aggregate > 97 || x.high_aggregate > 97 { add(&mut t, false, false); return; }
+    let authority = sumeragi::authority_of(context(SAME), n);
+    let valid = timeout_valid(x, n, &signers, &present, &reports, &bitmap);
+    let mut high: Option<Qc> = None;
+    if x.attached { high = Some(qc(x.high)); }
+    let answer = sumeragi::timeout_shape(
+        authority, context(x.flip), x.view, &signers, &present, &reports,
+        &first[0..x.aggregate], high, &bitmap, &second[0..x.high_aggregate],
+    );
+    add(&mut t, answer == valid, valid);
+}
+
+fn prepare() -> Vote {
+    Vote { flip: SAME, view: 0, commit: false }
+}
+
+fn commit() -> Vote {
+    Vote { flip: SAME, view: MOST, commit: true }
+}
+
+fn absent() -> Timeout {
+    Timeout { flip: SAME, view: 0, aggregate: 96, attached: false, high: prepare(), high_aggregate: 0 }
+}
+
+fn zero() -> Timeout {
+    Timeout { flip: SAME, view: 0, aggregate: 96, attached: true, high: prepare(), high_aggregate: 96 }
+}
+
+const SEVEN: [u8; 1] = [7];
+const SIGNERS: [u32; 3] = [0, 1, 3];
+
+fn absent_case(t: &mut Tally, x: Timeout, bitmap: &[u8]) {
+    let reports: [u64; 3] = [MOST, MOST, MOST];
+    let none = [false; 3];
+    timeout(&mut t, 4, x, &SIGNERS, &none, &reports, &bitmap);
+}
+
+fn zero_case(t: &mut Tally, x: Timeout, bitmap: &[u8]) {
+    let reports: [u64; 3] = [0, MOST, 7];
+    let first = [true, false, false];
+    timeout(&mut t, 4, x, &SIGNERS, &first, &reports, &bitmap);
+}
+
+fn shapes(certificates: &mut Tally, timeouts: &mut Tally) {
+    for i in 0usize..80 {
+        let mut wrong = commit();
+        wrong.flip = i;
+        certificate(&mut certificates, 4, wrong, &SEVEN, 96);
+        let mut a = absent();
+        a.flip = i;
+        absent_case(&mut timeouts, a, b"");
+        let mut z = zero();
+        z.flip = i;
+        zero_case(&mut timeouts, z, &SEVEN);
+        let mut high = zero();
+        high.high = Vote { flip: i, view: 0, commit: false };
+        zero_case(&mut timeouts, high, &SEVEN);
+    }
+    // Core committees also allow sizes outside the global 3f+1 policy.
+    // Set the highest seats to exercise the last legal index of each roster.
+    let sizes: [usize; 10] = [1, 2, 3, 5, 6, 8, 9, 31, 32, 65];
+    for i in 0usize..10 {
+        let n = sizes[i];
+        let quorum = 2 * n / 3 + 1;
+        let mut signers = [0u32; 65];
+        let mut bitmap = [0u8; 9];
+        for j in 0usize..quorum {
+            let seat = n - quorum + j;
+            signers[j] = seat as u32;
+            bitmap[seat / 8] = bitmap[seat / 8] | bit(seat);
+        }
+        let used = (n + 7) / 8;
+        certificate(&mut certificates, n, prepare(), &bitmap[0..used], 96);
+        let present = [true; 65];
+        let reports = [0u64; 65];
+        timeout(&mut timeouts, n, zero(), &signers[0..quorum], &present[0..quorum], &reports[0..quorum], &bitmap[0..used]);
+    }
+    // Four seats exercise every spare-bit pattern. Ten seats also require a
+    // second bitmap byte, with a quorum independent of the timeout signers.
+    for b in 0usize..256 {
+        let one: [u8; 1] = [b as u8];
+        certificate(&mut certificates, 4, prepare(), &one, 96);
+        certificate(&mut certificates, 4, commit(), &one, 96);
+    }
+    ten(&mut certificates, &mut timeouts, b"");
+    ten(&mut certificates, &mut timeouts, b"\x7f");
+    ten(&mut certificates, &mut timeouts, b"\x7f\x00");
+    ten(&mut certificates, &mut timeouts, b"\x3f\x02");
+    ten(&mut certificates, &mut timeouts, b"\x3f\x04");
+    ten(&mut certificates, &mut timeouts, b"\x3f\x00");
+    ten(&mut certificates, &mut timeouts, b"\xff\x00");
+    ten(&mut certificates, &mut timeouts, b"\x7f\x00\x00");
+    let lengths: [usize; 5] = [0, 1, 95, 96, 97];
+    for i in 0usize..5 {
+        certificate(&mut certificates, 4, commit(), &SEVEN, lengths[i]);
+        let mut a = zero();
+        a.aggregate = lengths[i];
+        zero_case(&mut timeouts, a, &SEVEN);
+        let mut b = zero();
+        b.high_aggregate = lengths[i];
+        zero_case(&mut timeouts, b, &SEVEN);
+        let mut c = absent();
+        c.high_aggregate = lengths[i];
+        absent_case(&mut timeouts, c, b"");
+    }
+}
+
+fn ten(certificates: &mut Tally, timeouts: &mut Tally, bitmap: &[u8]) {
+    certificate(&mut certificates, 10, commit(), &bitmap, 96);
+    let signers: [u32; 7] = [0, 1, 2, 3, 4, 5, 9];
+    let present = [true; 7];
+    let reports = [0u64; 7];
+    timeout(&mut timeouts, 10, zero(), &signers, &present, &reports, &bitmap);
+}
+
+fn attachments(t: &mut Tally) {
+    // Surplus high-QC fields with no reports, then independently missing
+    // fields and a Commit where the maximum report requires a Prepare.
+    let mut extra = absent();
+    absent_case(&mut t, extra, &SEVEN);
+    extra.high_aggregate = 96;
+    absent_case(&mut t, extra, &SEVEN);
+    let mut bare = zero();
+    bare.attached = false;
+    zero_case(&mut t, bare, &SEVEN);
+    zero_case(&mut t, zero(), b"");
+    let mut wrong = zero();
+    wrong.high = Vote { flip: SAME, view: 0, commit: true };
+    zero_case(&mut t, wrong, &SEVEN);
+    // Include every ordering, duplicate position and out-of-roster position.
+    let seats: [u32; 6] = [0, 1, 2, 3, 4, 4294967295];
+    let reports: [u64; 3] = [MOST, MOST, MOST];
+    let none = [false; 3];
+    for a in 0usize..6 {
+        for b in 0usize..6 {
+            for c in 0usize..6 {
+                let signers: [u32; 3] = [seats[a], seats[b], seats[c]];
+                timeout(&mut t, 4, absent(), &signers, &none, &reports, b"");
+            }
+        }
+    }
+    let four: [u32; 4] = [0, 1, 2, 3];
+    let quiet = [false; 4];
+    let zeros = [0u64; 4];
+    for n in 0usize..5 {
+        for m in 0usize..5 {
+            for k in 0usize..5 {
+                timeout(&mut t, 4, absent(), &four[0..n], &quiet[0..m], &zeros[0..k], b"");
+            }
+        }
+    }
+}
+
+fn reported(t: &mut Tally, reports: &[u64]) {
+    // Cross every presence mask with missing, stale, exact and future QCs.
+    let views: [u64; 4] = [0, 7, MOST - 1, MOST];
+    let supplied: [u64; 3] = [0, 7, MOST];
+    for mask in 0usize..8 {
+        let present: [bool; 3] = [mask % 2 == 1, (mask / 2) % 2 == 1, mask / 4 == 1];
+        for i in 0usize..4 {
+            let mut x = absent();
+            x.view = views[i];
+            timeout(&mut t, 4, x, &SIGNERS, &present, &reports, b"");
+            for j in 0usize..3 {
+                let mut y = zero();
+                y.view = views[i];
+                y.high = Vote { flip: SAME, view: supplied[j], commit: false };
+                timeout(&mut t, 4, y, &SIGNERS, &present, &reports, &SEVEN);
+            }
+        }
+    }
+}
+
+fn ladders(t: &mut Tally) {
+    // Move the largest view through each seat and include a tied maximum.
+    let a: [u64; 3] = [0, 7, MOST];
+    let b: [u64; 3] = [7, MOST, 0];
+    let c: [u64; 3] = [MOST, 0, 7];
+    let d: [u64; 3] = [7, 0, 7];
+    reported(&mut t, &a);
+    reported(&mut t, &b);
+    reported(&mut t, &c);
+    reported(&mut t, &d);
+}
+
+// Every field here is shorter than 128 bytes, so its length takes one byte.
+fn wrap(out: &mut Writer, depth: usize, raw: &[u8]) uses alloc {
+    for i in 0usize..depth {
+        let head: [u8; 1] = [(raw.len() + depth - 1 - i) as u8];
+        put(&mut out, &head);
+    }
+    put(&mut out, &raw);
+}
+
+fn wire(tag: u8, count: usize) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"\xee\xee\xee");
+    let kind: [u8; 4] = [tag, 0, 0, 0];
+    wrap(&mut out, 1, &kind);
+    let one = [1u8; 32];
+    wrap(&mut out, 2, &one);
+    // The epoch number, then its context digest, in one enclosing field.
+    put(&mut out, b"\x2b\x08\x02\0\0\0\0\0\0\0");
+    let three = [3u8; 32];
+    wrap(&mut out, 2, &three);
+    put(&mut out, b"\x08\x04\0\0\0\0\0\0\0\x08\xff\xff\xff\xff\xff\xff\xff\xff");
+    let five = [5u8; 32];
+    wrap(&mut out, 2, &five);
+    let six = [6u8; 32];
+    wrap(&mut out, 2, &six);
+    let mut bitmap = [7u8; 13];
+    for i in 0usize..8 { bitmap[i] = 0; }
+    bitmap[0] = count as u8;
+    wrap(&mut out, 2, &bitmap[0..8 + count]);
+    let eight = [8u8; 96];
+    wrap(&mut out, 2, &eight);
+    put(&mut out, b"\x99");
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn decoded(data: &[u8], end: usize, tag: u8, count: usize) -> bool {
+    let found = qc_wire::decode(&data, 3, end);
+    match found {
+        Some(c) => {
+            let mut bitmap = [0u8; 4];
+            for i in 0usize..4 { if i < count { bitmap[i] = 7; } }
+            let kind = if tag == 0 { c.subject.kind == VoteKind::Prepare } else { c.subject.kind == VoteKind::Commit };
+            let block = [5u8; 32];
+            let answer = [6u8; 32];
+            let signature = [8u8; 96];
+            kind && sumeragi::same_context(c.subject.context, sample()) && c.subject.view == MOST
+                && equal(&c.block_hash, &block) && equal(&c.execution_result, &answer)
+                && equal(&c.bitmap, &bitmap) && c.bitmap_bytes == count && equal(&c.signature, &signature)
+        },
+        None => false,
+    }
+}
+
+fn refused(t: &mut Tally, data: &[u8], end: usize) {
+    let found = qc_wire::decode(&data, 3, end);
+    let same = match found { Some(_) => false, None => true };
+    add(&mut t, same, false);
+}
+
+fn certificates(t: &mut Tally) uses alloc {
+    for tag in 0usize..3 {
+        for count in 0usize..6 {
+            let mut data = wire(tag as u8, count);
+            if data.len() != 281 + count { add(&mut t, false, false); return; }
+            let end = data.len() - 1;
+            let valid = tag < 2 && count >= 1 && count <= 4;
+            if valid { add(&mut t, decoded(&data, end, tag as u8, count), true); }
+            else { refused(&mut t, &data, end); }
+            if valid {
+                // Leave both compact lengths and the actual bitmap intact.
+                let offset = end - 98 - (8 + count);
+                for declared in 0usize..7 {
+                    if declared != count {
+                        for i in 0usize..8 { data[offset + i] = if declared == 6 { 255 } else { 0 }; }
+                        if declared < 6 { data[offset] = declared as u8; }
+                        refused(&mut t, &data, end);
+                    }
+                }
+                for i in 0usize..8 { data[offset + i] = 0; }
+                data[offset] = count as u8;
+            }
+            if tag == 0 && count == 1 {
+                for stop in 0usize..end + 3 {
+                    if stop != end { refused(&mut t, &data, stop); }
+                }
+                let edits: [usize; 5] = [3, 8, 9, end - 98, end - 97];
+                for i in 0usize..5 {
+                    data[edits[i]] = data[edits[i]] ^ 1;
+                    refused(&mut t, &data, end);
+                    data[edits[i]] = data[edits[i]] ^ 1;
+                }
+            }
+        }
+    }
+}
+
+fn padded(before: &[u8], data: &[u8], after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &before);
+    put(&mut out, &data);
+    put(&mut out, &after);
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn body_case(t: &mut Tally, data: &[u8], from: usize, to: usize, height: u64, digest: &[u8; 32], want: usize) {
+    let found = epoch_boundary::authenticated_body(&data, Span { start: from, end: to }, height, &digest);
+    let same = match found {
+        Some(s) => want != 0 && s.start == 266 && s.end == want,
+        None => want == 0,
+    };
+    add(&mut t, same, want != 0);
+}
+
+fn boundary(t: &mut Tally, c: &mut Cases) uses alloc {
+    let valid = probe::flag(&mut c);
+    let height = probe::number(&mut c);
+    let digest = probe::octets(&mut c);
+    let preimage = probe::octets(&mut c);
+    if digest.len() != 32 || preimage.len() < 261 || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut hash = [0u8; 32];
+    for i in 0usize..32 { hash[i] = digest[i]; }
+    let data = padded(b"\xff\xff\xff\xff\xff", &preimage, b"\xff\xff\xff\xff\xff\xff\xff");
+    let end = 5 + preimage.len();
+    if data.len() != end + 7 { probe::refuse(&mut c); return; }
+    body_case(&mut t, &data, 5, end, height, &hash, if valid { end } else { 0 });
+    if valid {
+        let limit: usize = 18446744073709551615;
+        body_case(&mut t, &data, end, 5, height, &hash, 0);
+        body_case(&mut t, &data, 5, 265, height, &hash, 0);
+        body_case(&mut t, &data, 5, data.len() + 1, height, &hash, 0);
+        body_case(&mut t, &data, limit, end, height, &hash, 0);
+        body_case(&mut t, &data, 5, limit, height, &hash, 0);
+    }
+}
+
+fn vote(t: &mut Tally, c: &mut Cases) uses alloc {
+    let digest = probe::octets(&mut c);
+    let frame = probe::octets(&mut c);
+    if (digest.len() != 32 && digest.len() != 0) || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let data = padded(b"", &frame, b"\xfe\xfe\xfe");
+    if data.len() != frame.len() + 3 { probe::refuse(&mut c); return; }
+    let found = qc_wire::decode_frame(&data, frame.len());
+    match found {
+        Some(cert) => {
+            let hash = qc_wire::vote_digest(&cert);
+            add(&mut t, equal(&hash, &digest), true);
+        },
+        None => { add(&mut t, digest.len() == 0, false); },
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut signers = tally();
+    let mut rows = tally();
+    let mut quorums = tally();
+    let mut waits = tally();
+    let mut wires = tally();
+    let mut bodies = tally();
+    let mut votes = tally();
+    bitmaps(&mut signers);
+    rosters(&mut rows);
+    shapes(&mut quorums, &mut waits);
+    attachments(&mut waits);
+    ladders(&mut waits);
+    certificates(&mut wires);
+    let mut cases = probe::cases(131072);
+    let mut line: usize = 0;
+    while probe::more(&cases) {
+        if line < 25 { boundary(&mut bodies, &mut cases); } else { vote(&mut votes, &mut cases); }
+        line += 1;
+    }
+    // Count acceptance as well. A driver that refused everything would
+    // otherwise need only one wrong expectation to agree.
+    let counted = is(&signers, 2275, 99) && is(&rows, 261, 10) && is(&quorums, 615, 21)
+        && is(&waits, 1131, 100) && is(&wires, 354, 8) && is(&bodies, 55, 6) && is(&votes, 34, 24);
+    if line != 59 || !counted { probe::refuse(&mut cases); }
+    let a = probe::report(&signers.calls, b"sumeragi::exact_signers_prefix");
+    let b = probe::report(&rows.calls, b"sumeragi::global_authority_prefix");
+    let c = probe::report(&quorums.calls, b"sumeragi::qc_shape");
+    let d = probe::report(&waits.calls, b"sumeragi::timeout_shape");
+    let e = probe::report(&wires.calls, b"qc_wire::decode");
+    let f = probe::report(&bodies.calls, b"epoch_boundary::authenticated_body");
+    let g = probe::report(&votes.calls, b"qc_wire::decode_frame and vote_digest");
+    probe::status(&cases, a && b && c && d && e && f && g)
+}

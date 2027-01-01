@@ -1,0 +1,126 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+
+// The value of a number token. The scanner stores it once, in a record that
+// the token's NAME word points to: the type of the suffix or zero, and the
+// value in words of 64 bits from the least significant one.
+
+pub const SUFFIX: usize = 0;
+pub const SIZE: usize = 1;
+pub const LOW: usize = 2;
+
+// Multiply the number by the radix and add a digit. The carry of a full
+// product fits one word, because the radix is at most sixteen.
+fn extend(m: &mut [usize], record: usize, size: usize, radix: usize, digit: usize) -> usize {
+    let mut carry: usize = digit;
+    let mut i: usize = 0;
+    while i < size
+        decreases size - i
+    {
+        let word: u128 = (get(&m, record, LOW +% i) as u128) *% (radix as u128) +% (carry as u128);
+        put(&mut m, record, LOW +% i, word as% usize);
+        carry = (word >> 64) as% usize;
+        i = i + 1;
+    }
+    return carry;
+}
+
+// The number of 64-bit words that surely hold the digits: a digit has at
+// most four bits.
+fn room(count: usize) -> usize {
+    return count / 16 + 1;
+}
+
+fn read(s: &[u8], m: &mut Vec<usize>, start: usize, body: usize, suffix: usize) -> usize uses alloc {
+    let radix: u8 = scanner::radix_of(&s, start);
+    let mut p: usize = if radix == 10 { start } else { start +% 2 };
+    let size: usize = if body < p { 1 } else { room(body - p) };
+    let record: usize = take(&mut m, size +% 2);
+    let mut used: usize = 1;
+    while p < body && p < s.len()
+        decreases s.len() - p
+    {
+        let digit: u8 = scanner::digit_value(s[p]);
+        if digit < 16 {
+            let carry: usize = extend(&mut m, record, used, radix as usize, digit as usize);
+            if carry != 0 && used < size {
+                put(&mut m, record, LOW +% used, carry);
+                used = used + 1;
+            }
+        }
+        p = p + 1;
+    }
+    put(&mut m, record, SUFFIX, suffix);
+    put(&mut m, record, SIZE, used);
+    return record;
+}
+
+// The number of bytes that a string denotes. `quote` is its first quote.
+fn decoded(s: &[u8], quote: usize, stop: usize) -> usize {
+    let mut p: usize = quote +% 1;
+    let mut size: usize = 0;
+    let mut fuel: usize = s.len();
+    while p +% 1 < stop && fuel > 0
+        invariant size + fuel <= s.len()
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let after: usize = scanner::character_end(&s, p);
+        if after <= p { return size; }
+        size = size + 1;
+        p = after;
+    }
+    return size;
+}
+
+// Give every number token its record, and every string its size.
+pub fn fill(s: &[u8], m: &mut Vec<usize>) {
+    let table: usize = global(&m, arena::TOKENS);
+    let count: usize = global(&m, arena::TOKEN_COUNT);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let token: usize = table +% i *% 4;
+        i = i + 1;
+        let kind: usize = get(&m, token, scanner::KIND);
+        if kind == scanner::STRING || kind == scanner::BYTES {
+            let quote: usize = if kind == scanner::BYTES { get(&m, token, scanner::START) +% 1 } else { get(&m, token, scanner::START) };
+            let size: usize = decoded(&s, quote, get(&m, token, scanner::END));
+            if kind == scanner::BYTES && size > 65535 { arena::fail(&mut m, faults::LONG, token); }
+            put(&mut m, token, scanner::NAME, size);
+        }
+        if kind == scanner::FLOAT {
+            let first: usize = get(&m, token, scanner::START);
+            let bits: u64 = decimal::bits(&s, first, scanner::number_body(&s, first, false));
+            if bits >= 9218868437227405312 { arena::fail(&mut m, faults::RANGE, token); }
+            put(&mut m, token, scanner::NAME, bits as usize);
+        }
+        if kind == scanner::NUMBER {
+            let start: usize = get(&m, token, scanner::START);
+            let stop: usize = get(&m, token, scanner::END);
+            let body: usize = scanner::number_body(&s, start, true);
+            let mut suffix: usize = 0;
+            if body < stop {
+                let name: usize = scanner::intern(&s, &mut m, body, stop);
+                suffix = types::named(get(&m, name, scanner::CODE));
+            }
+            let record: usize = read(&s, &mut m, start, body, suffix);
+            put(&mut m, token, scanner::NAME, record);
+        }
+    }
+}
+
+// Whether the value has at most 128 bits.
+pub fn fits(m: &[usize], record: usize) -> bool { return get(&m, record, SIZE) <= 2; }
+
+// The value when it has at most 128 bits. Longer ones give the largest value,
+// which no caller accepts.
+pub fn value(m: &[usize], record: usize) -> u128 {
+    if get(&m, record, SIZE) > 2 { return 340282366920938463463374607431768211455; }
+    let low: u128 = get(&m, record, LOW) as u128;
+    if get(&m, record, SIZE) < 2 { return low; }
+    return low + ((get(&m, record, 3) as u128) << 64);
+}

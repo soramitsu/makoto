@@ -1,0 +1,429 @@
+// Kotowari policies (kotowari/05-toolchain.md sections 5, 5.2 and 11.2): the
+// model, the reader of Kotowari.toml, the built-in policies and composition.
+// cert_verdict evaluates them.
+//
+// Interface
+//   read(text, file, role, is_02, list, d) -> policy   NONE after reports
+//   neutral(d), defaults(d), strict(d)                 built-in policies
+//   from_verification(d, m, model)                     the [verification]
+//                                                      table of a manifest
+//   package(d, m, model, own)                          the policy of a package
+//                                                      with its own file's
+//                                                      policy, or NONE
+//   compose(d, a, b)                                   both requirements
+//   digest(d, policy)                                  over the canonical form
+//   updates(text, file, list) -> Option<Updates>       the [updates] table
+//   flag(d, p, name), count(d, p, name)
+//
+// A policy is a table of d and equal to its resolved record, so its canonical
+// JSON is what the digest covers:
+//   policy                            1
+//   minimum_stage                     "S0" to "S4"
+//   kernels                           null, or accepted kernel builds
+//   public_contracts_in_spec_files, rebuild, sequential_only,
+//   verified_dependencies, verified_codegen, empty_ledger,
+//   unproven_assumptions_requested    Booleans
+//   positive_examples, negative_examples, review_attestations
+//   reviewers, capabilities           null, or the accepted ones
+//   families                          whose obligations must be proved
+//   allow_partial                     present, and true, only when partial
+//                                     functions are allowed
+//
+// The role is PACKAGE for a package's own file and VERIFIER for the policy of
+// a verifier. A verifier policy is read by the 0.2 rules whatever it is
+// applied to. Absent keys take the values of the strict policy, so that an
+// incomplete file fails closed.
+//
+// Composition only adds requirements. Lists of accepted things intersect,
+// minima take the maximum, required families unite. A certificate passes the
+// composition of two policies exactly when it passes both.
+
+use cert_schema::Reader;
+use cert_schema::is_flag;
+use cert_schema::is_text;
+use cert_schema::key_error;
+use cert_schema::value_error;
+use cert_text::fill;
+use cert_text::word;
+use cert_text::word_index;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use diag::Diagnostics;
+
+pub const PACKAGE: usize = 0;
+pub const VERIFIER: usize = 1;
+
+const FLAGS: [u8; 137] = b"public_contracts_in_spec_files rebuild sequential_only verified_dependencies verified_codegen empty_ledger unproven_assumptions_requested";
+const FLAG_COUNT: usize = 7;
+const COUNTS: [u8; 55] = b"positive_examples negative_examples review_attestations";
+const LISTS: [u8; 30] = b"kernels reviewers capabilities";
+
+fn set_flag(d: &mut Doc, p: usize, name: &[u8], v: bool) uses alloc {
+    let n = cert_value::boolean(&mut d,v);
+    cert_value::set(&mut d,p,&name,n);
+}
+
+fn set_count(d: &mut Doc, p: usize, name: &[u8], v: i64) uses alloc {
+    let n = cert_value::integer(&mut d,v);
+    cert_value::set(&mut d,p,&name,n);
+}
+
+pub fn flag(d: &Doc, p: usize, name: &[u8]) -> bool { cert_value::is_true(&d,find(&d,p,&name)) }
+pub fn count(d: &Doc, p: usize, name: &[u8]) -> i64 { cert_value::value(&d,find(&d,p,&name)) }
+
+/// No requirement beyond the bootstrap floor.
+pub fn neutral(d: &mut Doc) -> usize uses alloc {
+    let p = cert_value::table(&mut d);
+    set_count(&mut d,p,b"policy",1);
+    cert_value::put_text(&mut d,p,b"minimum_stage",b"S0");
+    for i in 0usize..3 {
+        let name = word(&LISTS,i);
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,p,&name,none);
+    }
+    for i in 0usize..FLAG_COUNT {
+        let name = word(&FLAGS,i);
+        cert_value::put_flag(&mut d,p,&name,false);
+    }
+    for i in 0usize..3 {
+        let name = word(&COUNTS,i);
+        cert_value::put_integer(&mut d,p,&name,0);
+    }
+    let families = cert_value::put_array(&mut d,p,b"families");
+    p
+}
+
+/// What compilation and release require of a source specification.
+pub fn defaults(d: &mut Doc) -> usize uses alloc {
+    let p = neutral(&mut d);
+    set_flag(&mut d,p,b"public_contracts_in_spec_files",true);
+    set_count(&mut d,p,b"positive_examples",1);
+    set_count(&mut d,p,b"negative_examples",1);
+    p
+}
+
+/// The verifier policy when none is given.
+pub fn strict(d: &mut Doc) -> usize uses alloc {
+    let p = defaults(&mut d);
+    set_flag(&mut d,p,b"rebuild",true);
+    let reviewers = cert_value::array(&mut d);
+    cert_value::set(&mut d,p,b"reviewers",reviewers);
+    let allowed = cert_value::array(&mut d);
+    cert_value::push_text(&mut d,allowed,b"io");
+    cert_value::set(&mut d,p,b"capabilities",allowed);
+    p
+}
+
+/// The requirements that the shorthand in a manifest adds.
+pub fn from_verification(d: &mut Doc, m: &Doc, model: usize) -> usize uses alloc {
+    let p = neutral(&mut d);
+    let v = find(&m,model,b"verification");
+    let functional = find(&m,v,b"functional_correctness") != NONE;
+    let families = find(&d,p,b"families");
+    if find(&m,v,b"memory_safety") != NONE { cert_value::push_text(&mut d,families,b"memory_safety"); }
+    if find(&m,v,b"arithmetic_safety") != NONE { cert_value::push_text(&mut d,families,b"arithmetic_safety"); }
+    if functional {
+        for i in 2usize..6 {
+            let name = word(&cert_names::FAMILIES,i);
+            cert_value::push_text(&mut d,families,&name);
+        }
+        set_flag(&mut d,p,b"public_contracts_in_spec_files",true);
+        set_count(&mut d,p,b"positive_examples",1);
+        set_count(&mut d,p,b"negative_examples",1);
+    }
+    set_flag(&mut d,p,b"sequential_only",find(&m,v,b"concurrency_safety") != NONE);
+    set_flag(&mut d,p,b"verified_dependencies",flag(&m,v,b"verified_dependencies"));
+    set_flag(&mut d,p,b"verified_codegen",flag(&m,v,b"verified_codegen"));
+    let ledger = find(&m,v,b"allow_unproven_assumptions");
+    set_flag(&mut d,p,b"empty_ledger",ledger != NONE && !cert_value::is_true(&m,ledger));
+    set_flag(&mut d,p,b"unproven_assumptions_requested",cert_value::is_true(&m,ledger));
+    p
+}
+
+fn is_null(d: &Doc, n: usize) -> bool { cert_value::kind(&d,n) == cert_value::NULL }
+
+// The entries of a that b accepts too. null accepts everything.
+fn meet(d: &mut Doc, a: usize, b: usize) -> usize uses alloc {
+    if is_null(&d,a) && is_null(&d,b) { return cert_value::null(&mut d); }
+    let made = cert_value::array(&mut d);
+    let nodes = cert_value::children(&d,if is_null(&d,a) { b } else { a });
+    for i in 0usize..nodes.len() {
+        let name = cert_value::text(&d,nodes[i]);
+        if is_null(&d,a) || is_null(&d,b) || cert_value::has_text(&d,b,&name) { cert_value::push_text(&mut d,made,&name); }
+    }
+    made
+}
+
+fn stage(d: &Doc, p: usize) -> usize uses alloc {
+    let name = cert_value::text(&d,find(&d,p,b"minimum_stage"));
+    match word_index(&cert_names::STAGES,&name) { Some(i) => i, None => { assert false; 0 }, }
+}
+
+pub fn compose(d: &mut Doc, a: usize, b: usize) -> usize uses alloc {
+    let p = cert_value::table(&mut d);
+    set_count(&mut d,p,b"policy",1);
+    let low = stage(&d,a);
+    let high = stage(&d,b);
+    let minimum = word(&cert_names::STAGES,if low < high { high } else { low });
+    cert_value::put_text(&mut d,p,b"minimum_stage",&minimum);
+    for i in 0usize..3 {
+        let name = word(&LISTS,i);
+        let left = find(&d,a,&name);
+        let right = find(&d,b,&name);
+        let both = meet(&mut d,left,right);
+        cert_value::member(&mut d,p,&name,both);
+    }
+    for i in 0usize..FLAG_COUNT {
+        let name = word(&FLAGS,i);
+        let either = flag(&d,a,&name) || flag(&d,b,&name);
+        cert_value::put_flag(&mut d,p,&name,either);
+    }
+    for i in 0usize..3 {
+        let name = word(&COUNTS,i);
+        let left = count(&d,a,&name);
+        let right = count(&d,b,&name);
+        cert_value::put_integer(&mut d,p,&name,if left < right { right } else { left });
+    }
+    let families = cert_value::put_array(&mut d,p,b"families");
+    let of_a = find(&d,a,b"families");
+    let of_b = find(&d,b,b"families");
+    for i in 0usize..6 {
+        let name = word(&cert_names::FAMILIES,i);
+        if cert_value::has_text(&d,of_a,&name) || cert_value::has_text(&d,of_b,&name) { cert_value::push_text(&mut d,families,&name); }
+    }
+    let partly = flag(&d,a,b"allow_partial") && flag(&d,b,b"allow_partial");
+    if partly { cert_value::put_flag(&mut d,p,b"allow_partial",true); }
+    p
+}
+
+/// The defaults, the shorthand of the manifest and the package's own file.
+/// Only that file can allow partial functions.
+pub fn package(d: &mut Doc, m: &Doc, model: usize, own: usize) -> usize uses alloc {
+    let base = defaults(&mut d);
+    let shorthand = from_verification(&mut d,&m,model);
+    let p = compose(&mut d,base,shorthand);
+    if own == NONE { return p; }
+    let whole = compose(&mut d,p,own);
+    if flag(&d,own,b"allow_partial") { set_flag(&mut d,whole,b"allow_partial",true); }
+    whole
+}
+
+pub fn digest(d: &Doc, p: usize) -> Vec<u8> uses alloc {
+    let bytes = cert_value::canonical(&d,p);
+    cert_digest::of(b"policy",&bytes)
+}
+
+fn escaped(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::put_escaped(&mut out,&s);
+    out
+}
+
+// The strings of an array that make a set, in order. Each one that repeats an
+// earlier one is reported, and so is each one that wrong names.
+fn set_of(r: &mut Reader, n: usize, d: &mut Doc, good: &[usize], twice: &[u8]) -> usize uses alloc {
+    let made = cert_value::array(&mut d);
+    let again = cert_value::repeated(&r.doc,&good);
+    for i in 0usize..again.len() {
+        let name = cert_value::text(&r.doc,good[again[i]]);
+        let words = fill(&twice,&name,b"",b"");
+        value_error(&mut r,&cert_codes::INVALID_VALUE,good[again[i]],&words);
+    }
+    let order = cert_value::text_order(&r.doc,&good);
+    for i in 0usize..order.len() {
+        if i > 0 && cert_value::compare_text(&r.doc,good[order[i-1]],&r.doc,good[order[i]]) == 0 { continue; }
+        let name = cert_value::text(&r.doc,good[order[i]]);
+        cert_value::push_text(&mut d,made,&name);
+    }
+    made
+}
+
+fn kernels(r: &mut Reader, n: usize, d: &mut Doc, p: usize) uses alloc {
+    if !cert_schema::texts(&mut r,n,b"policy.kernels") { return; }
+    let nodes = cert_value::children(&r.doc,n);
+    let mut good: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() {
+        let name = cert_value::text(&r.doc,nodes[i]);
+        if cert_digest::is_digest(&name) { cert_text::cell(&mut good,nodes[i]); continue; }
+        let shown = escaped(&name);
+        let words = fill(b"\"{}\" is not a digest (`sha256:` and 64 lower-case hex digits)",&shown,b"",b"");
+        value_error(&mut r,&cert_codes::INVALID_VALUE,nodes[i],&words);
+    }
+    let made = set_of(&mut r,n,&mut d,&good,b"duplicate kernel build {}");
+    // An empty list means the kernel of the running toolchain, which every
+    // verifier requires.
+    if good.len() > 0 { cert_value::set(&mut d,p,b"kernels",made); }
+}
+
+fn policy_table(r: &mut Reader, t: usize, d: &mut Doc, p: usize, is_02: bool) uses alloc {
+    if is_02 {
+        cert_schema::check_keys(&mut r,t,b"minimum_stage kernels allow_partial",b"[policy]");
+        let partly = find(&r.doc,t,b"allow_partial");
+        if partly != NONE && is_flag(&mut r,partly,b"policy.allow_partial") && cert_value::is_true(&r.doc,partly) {
+            set_flag(&mut d,p,b"allow_partial",true);
+        }
+    } else { cert_schema::check_keys(&mut r,t,b"minimum_stage kernels",b"[policy]"); }
+    let least = find(&r.doc,t,b"minimum_stage");
+    if least != NONE && is_text(&mut r,least,b"policy.minimum_stage") {
+        let name = cert_value::text(&r.doc,least);
+        let known = match word_index(&cert_names::STAGES,&name) { Some(_) => true, None => false, };
+        if known {
+            let made = cert_value::string(&mut d,&name);
+            cert_value::set(&mut d,p,b"minimum_stage",made);
+        } else {
+            let shown = escaped(&name);
+            let words = fill(b"unknown stage \"{}\"; stages are S0 to S4",&shown,b"",b"");
+            value_error(&mut r,&cert_codes::INVALID_VALUE,least,&words);
+        }
+    }
+    let accepted = find(&r.doc,t,b"kernels");
+    if accepted != NONE { kernels(&mut r,accepted,&mut d,p); }
+}
+
+fn reviewers(r: &mut Reader, n: usize, d: &mut Doc, p: usize) uses alloc {
+    if !cert_schema::texts(&mut r,n,b"specification.reviewers") { return; }
+    let nodes = cert_value::children(&r.doc,n);
+    let mut good: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() {
+        let name = cert_value::text(&r.doc,nodes[i]);
+        if cert_names::is_opaque_name(&name) { cert_text::cell(&mut good,nodes[i]); }
+        else { value_error(&mut r,&cert_codes::INVALID_VALUE,nodes[i],b"a reviewer key is a non-empty string without whitespace"); }
+    }
+    let made = set_of(&mut r,n,&mut d,&good,b"duplicate reviewer `{}`");
+    cert_value::set(&mut d,p,b"reviewers",made);
+}
+
+fn specification_table(r: &mut Reader, t: usize, d: &mut Doc, p: usize, role: usize) uses alloc {
+    cert_schema::check_keys(&mut r,t,b"public_contracts_in_spec_files positive_examples negative_examples review_attestations reviewers",b"[specification]");
+    let sealed = find(&r.doc,t,b"public_contracts_in_spec_files");
+    if sealed != NONE && is_flag(&mut r,sealed,b"specification.public_contracts_in_spec_files") {
+        set_flag(&mut d,p,b"public_contracts_in_spec_files",cert_value::is_true(&r.doc,sealed));
+    }
+    for i in 0usize..3 {
+        let name = word(&COUNTS,i);
+        let n = find(&r.doc,t,&name);
+        if n == NONE { continue; }
+        let context = fill(b"specification.{}",&name,b"",b"");
+        match cert_schema::count(&mut r,n,&context) { Some(v) => { set_count(&mut d,p,&name,v as i64); }, None => {}, }
+    }
+    let keys = find(&r.doc,t,b"reviewers");
+    if keys == NONE { return; }
+    if role == VERIFIER { reviewers(&mut r,keys,&mut d,p); return; }
+    key_error(&mut r,&cert_codes::REVIEWERS_IN_PACKAGE_POLICY,keys,b"`reviewers` belongs to the verifier policy; a package cannot choose its own reviewers");
+}
+
+fn is_word(table: &[u8], name: &[u8]) -> bool { match word_index(&table,&name) { Some(_) => true, None => false, } }
+
+fn refuse_capability(r: &mut Reader, n: usize, name: &[u8], is_02: bool) uses alloc {
+    if is_02 && is_word(&cert_names::FUTURE_02,&name) {
+        let words = fill(b"capability `{}` is not supported in 0.2",&name,b"",b"");
+        value_error(&mut r,&cert_codes::UNSUPPORTED,n,&words);
+        return;
+    }
+    let shown = escaped(&name);
+    if is_02 {
+        let words = fill(b"unknown capability \"{}\"; 0.2 has `io alloc fs net time rand env thread`",&shown,b"",b"");
+        value_error(&mut r,&cert_codes::UNKNOWN_CAPABILITY,n,&words);
+        return;
+    }
+    if is_word(&cert_names::FUTURE_01,&name) {
+        let words = fill(b"capability `{}` is not supported in 0.1",&name,b"",b"");
+        value_error(&mut r,&cert_codes::UNSUPPORTED,n,&words);
+        return;
+    }
+    let words = fill(b"unknown capability \"{}\"; 0.1 has only `io`",&shown,b"",b"");
+    value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+}
+
+fn capabilities_table(r: &mut Reader, t: usize, d: &mut Doc, p: usize, is_02: bool) uses alloc {
+    cert_schema::check_keys(&mut r,t,b"allow",b"[capabilities]");
+    let n = find(&r.doc,t,b"allow");
+    if n == NONE || !cert_schema::texts(&mut r,n,b"capabilities.allow") { return; }
+    let nodes = cert_value::children(&r.doc,n);
+    let mut good: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() {
+        let name = cert_value::text(&r.doc,nodes[i]);
+        let known = if is_02 { is_word(&cert_names::CAPABILITIES,&name) } else { cert_value::text_is(&r.doc,nodes[i],b"io") };
+        if known { cert_text::cell(&mut good,nodes[i]); } else { refuse_capability(&mut r,nodes[i],&name,is_02); }
+    }
+    let made = set_of(&mut r,n,&mut d,&good,b"duplicate capability `{}`");
+    cert_value::set(&mut d,p,b"capabilities",made);
+}
+
+/// The [updates] table of a consuming root's own Kotowari.toml. It says what
+/// `kamotsu update --apply` requires and nothing else. It is no part of a
+/// policy, so it moves no digest. lo and hi are the range of the key when
+/// declared, for the refusals that point at it.
+#[derive(Copy)]
+pub struct Updates { pub require_certified: bool, pub declared: bool, pub lo: usize, pub hi: usize }
+
+fn updates_table(r: &mut Reader, t: usize) -> Updates uses alloc {
+    let mut u = Updates { require_certified: false, declared: false, lo: 0, hi: 0 };
+    if !cert_schema::is_table(&mut r,t,b"updates") { return u; }
+    cert_schema::check_keys(&mut r,t,b"require_certified",b"[updates]");
+    let n = find(&r.doc,t,b"require_certified");
+    if n == NONE { return u; }
+    let place = cert_schema::at_key(&r,n);
+    u.declared = true;
+    u.lo = place.lo;
+    u.hi = place.hi;
+    if is_flag(&mut r,n,b"updates.require_certified") { u.require_certified = cert_value::is_true(&r.doc,n); }
+    u
+}
+
+fn top_table(r: &mut Reader, n: usize, d: &mut Doc, p: usize, role: usize, is_02: bool) uses alloc {
+    let name = cert_value::key(&r.doc,n);
+    let k = match word_index(b"policy specification capabilities reproducibility updates",&name) { Some(i) => i, None => { return; }, };
+    if k == 4 {
+        if role == VERIFIER {
+            key_error(&mut r,&cert_codes::UPDATES_IN_VERIFIER_POLICY,n,b"`[updates]` belongs to a consuming root's own Kotowari.toml, where it governs `kamotsu update`; a verifier policy cannot contain it");
+        } else { let ignored = updates_table(&mut r,n); }
+        return;
+    }
+    if !cert_schema::is_table(&mut r,n,&name) { return; }
+    if k == 0 { policy_table(&mut r,n,&mut d,p,is_02); return; }
+    if k == 1 { specification_table(&mut r,n,&mut d,p,role); return; }
+    if k == 2 { capabilities_table(&mut r,n,&mut d,p,is_02); return; }
+    cert_schema::check_keys(&mut r,n,b"rebuild",b"[reproducibility]");
+    let again = find(&r.doc,n,b"rebuild");
+    if again != NONE && is_flag(&mut r,again,b"reproducibility.rebuild") {
+        set_flag(&mut d,p,b"rebuild",cert_value::is_true(&r.doc,again));
+    }
+}
+
+pub fn read(source: &[u8], file: usize, role: usize, is_02: bool, list: &mut Diagnostics, d: &mut Doc) -> usize uses alloc {
+    let mut r = cert_schema::reader(file);
+    let root = cert_schema::open(&mut r,&source,b"Kotowari.toml");
+    if root == NONE { cert_report::finish(&mut list,&r.list); return NONE; }
+    let p = strict(&mut d);
+    if role == PACKAGE {
+        // The verifier alone names reviewers.
+        let none = cert_value::null(&mut d);
+        cert_value::set(&mut d,p,b"reviewers",none);
+    }
+    cert_schema::check_tables(&mut r,root,b"policy specification capabilities reproducibility updates",b"Kotowari.toml");
+    let mut n = first(&r.doc,root);
+    while n != NONE {
+        top_table(&mut r,n,&mut d,p,role,is_02);
+        n = next(&r.doc,n);
+    }
+    cert_report::finish(&mut list,&r.list);
+    if diag::count(&r.list) > 0 { return NONE; }
+    p
+}
+
+/// Read [updates] from a file that is otherwise a valid package policy.
+pub fn updates(source: &[u8], file: usize, list: &mut Diagnostics) -> Option<Updates> uses alloc {
+    let mut d = cert_value::new();
+    let p = read(&source,file,PACKAGE,true,&mut list,&mut d);
+    if p == NONE { return None; }
+    let mut r = cert_schema::reader(file);
+    let root = cert_schema::open(&mut r,&source,b"Kotowari.toml");
+    if root == NONE { return None; }
+    let t = find(&r.doc,root,b"updates");
+    if t == NONE { return Some(Updates { require_certified: false, declared: false, lo: 0, hi: 0 }); }
+    Some(updates_table(&mut r,t))
+}

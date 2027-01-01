@@ -1,0 +1,51 @@
+use ml_cluster_linkage::Linkage;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+
+/// Hierarchical clustering that joins rows into larger and larger clusters.
+///
+/// The clustering starts with a cluster for each row and joins the two nearest clusters until
+/// one is left. `Merging` says what the distance between two clusters is. When several pairs are
+/// equally near, the pair with the smaller lowest rows is joined first: a cluster is named by
+/// its lowest row, and pairs are ordered by the smaller and then by the larger of the two names.
+/// Under single linkage the pairs are not those of clusters but those of rows, in the same order:
+/// the next merge joins the clusters of the first pair of rows that are not together yet.
+///
+/// So the result depends on the order of the rows only when distances are equal, and there only
+/// in which of the equally near clusters are joined first. `ml_cluster_linkage` cuts a linkage
+/// into clusters, and `ml_cluster_dendrogram` prepares its drawing. There is no noise.
+
+/// The distance between two clusters.
+#[derive(Copy)]
+pub enum Merging {
+    /// The smallest distance between a row of one and a row of the other.
+    Single,
+    /// The largest such distance.
+    Complete,
+    /// The mean of all such distances.
+    Average,
+    /// `sqrt(2 a b / (a + b))` times the Euclidean distance between the centres of the clusters, for
+    /// `a` and `b` rows. Half its square is what the union adds to the sum of the squared distances
+    /// to the centres (Ward 1963). For two single rows it is their distance.
+    Ward,
+}
+
+/// The linkage of the rows of `points`. Ward's method takes only Euclidean distances and refuses
+/// any other metric with `Error::Domain`. It needs no more memory than the points. The other
+/// methods hold the `n (n - 1) / 2` distances of all pairs.
+///
+/// A Ward height comes from two rounded centres. It is off by a few units of 2^-53 times itself and
+/// times the width of the data, so the height of two close clusters has fewer right digits.
+///
+/// `Error::Domain` for no rows, for coordinates that are not finite, for distances above 1e150,
+/// and for Ward's method for coordinates more than 1e100 from the mean of their column.
+pub fn cluster(points: &Matrix, metric: &Metric, merging: Merging) -> Result<Linkage, Error>
+    uses alloc;
+
+/// The linkage of `rows` rows from the distances of all pairs in the order of
+/// `ml_neighbors_pairs`. Any symmetric dissimilarity will do that is not negative, such as 1 minus
+/// a correlation. Ward's method needs the points and is refused with `Error::Domain`, and so are
+/// numbers that are negative, NaN or above 1e150. `Error::Shape` for another number of distances.
+pub fn cluster_condensed(condensed: &[f64], rows: usize, merging: Merging) -> Result<Linkage, Error>
+    uses alloc;

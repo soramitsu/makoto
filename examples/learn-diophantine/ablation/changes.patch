@@ -1,0 +1,148 @@
+--- examples/learn-diophantine/src/main.mkt	2026-12-31 04:36:34
++++ examples/learn-diophantine/src/main.mkt	2026-12-31 04:47:17
+@@ -31,6 +31,7 @@
+ fn main() -> u8 uses io, alloc, env {
+     let mut buf = [0u8;16];
+     let n = os_arg(1,&mut buf);
++    if option(b"--ablate") && os_arg(2,&mut buf) == -2 { powers::ablate(); return 0; }
+     let extended = option(b"--wide");
+     let interpolate_mode = option(b"--triples");
+     let additional_mode = option(b"--families");
+--- examples/learn-diophantine/src/powers.mkt	2026-12-31 04:42:48
++++ examples/learn-diophantine/src/powers.mkt	2026-12-31 04:47:17
+@@ -135,16 +135,17 @@
+ 
+ // Use at most one modulus per prime. The common divisor is only a
+ // source of small denominator primes. An omitted prime cannot reject x.
+-fn prepare(seed: &[BigInt], rows: &mut [usize], order: &mut [usize]) -> usize {
++fn prepare(seed: &[BigInt], rows: &mut [usize], order: &mut [usize], mask: usize) -> usize {
+     let mut g = common(&seed);
+     assert g > 0;
+     let mut n = 0usize;
+     for p in 2usize..998 {
++        if mask&1 != 0 && p > 251 { break; }
+         if !prime(p) { continue; }
+         let a = p as BigInt;
+         let mut odd = false;
+         if g%a == 0 {
+-            odd = odd_order(&seed,p);
++            if mask&4 == 0 { odd = odd_order(&seed,p); }
+             while g%a == 0 { g /= a; }
+         }
+         let base = n*WIDTH;
+@@ -159,13 +160,14 @@
+                     for j in 0usize..START+2*candidate[2] { rows[base+j] = candidate[j]; }
+                 }
+             }
++            if mask&2 != 0 { break; }
+             m *= p;
+         }
+         if best > 0 { n += 1; }
+     }
+     // Remaining small common factors outside the table give binary
+     // choices. Ignore larger cofactors to bound setup work.
+-    if g <= 1000000000 {
++    if mask&5 == 0 && g <= 1000000000 {
+         let mut next = 999usize;
+         let mut v = g as usize;
+         while v > 1 {
+@@ -260,11 +262,15 @@
+ }
+ 
+ fn search(seed: &[BigInt], limit: usize, data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize], details: &mut [usize]) uses alloc {
++    variant(&seed,limit,&mut data,&mut hits,&mut stats,&mut details,0);
++}
++
++fn variant(seed: &[BigInt], limit: usize, data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize], details: &mut [usize], mask: usize) uses alloc {
+     assert limit <= 1000000000000;
+     let mut rows = [0usize;16320];
+     let mut sorted = [0usize;170];
+     let mut order = [0usize;170];
+-    let n = prepare(&seed,&mut rows,&mut sorted);
++    let n = prepare(&seed,&mut rows,&mut sorted,mask);
+     let mut width = 0usize;
+     let mut cap = limit;
+     let targets = [1000000000000usize,200000000000,50000000000,20000000000];
+@@ -368,6 +374,73 @@
+     for i in 0usize..a.len()/2 { assert sixths::member(&b,sixths::get(&a,i)); }
+ }
+ 
++fn check_one(id: usize, seed: &[BigInt], height: usize, totals: &mut [usize]) uses alloc, io {
++    let mut data = [0usize;40704];
++    let mut reference: Vec<BigInt> = vec_new();
++    let mut full = [0usize;4];
++    for arm in 0usize..9 {
++        let mut stats = [0usize;4];
++        let mut info = [0usize;4];
++        let mut hits: Vec<BigInt> = vec_new();
++        if arm == 8 { projective::search(&seed,height,&mut data,&mut hits,&mut stats); }
++        else { variant(&seed,height,&mut data,&mut hits,&mut stats,&mut info,arm); }
++        if arm == 0 {
++            full = stats;
++            for j in 0usize..hits.len()/2 {
++                let x = sixths::get(&hits,j);
++                parabola::put(&mut reference,x.n,x.d);
++            }
++            if id == 0 {
++                assert hits.len() == 4 && !sixths::edge(sixths::get(&hits,0),sixths::get(&hits,1));
++            }
++        }
++        same(&reference,&hits);
++        assert 2*stats[3] == hits.len();
++        if arm < 8 && arm&1 != 0 { assert info[2] == 0; }
++        if arm < 8 && arm&2 != 0 { assert info[1] == 0; }
++        print_str("row,"); print_uint(id as u64); print_str(",");
++        print_uint(arm as u64); print_str(","); print_uint(height as u64);
++        let start = 10*arm;
++        for i in 0usize..4 {
++            print_str(","); print_uint(stats[i] as u64);
++            if id > 0 { totals[start+i] += stats[i]; }
++        }
++        print_str(","); print_uint(info[1] as u64); print_str(","); print_uint(info[2] as u64); println();
++        if id == 0 { continue; }
++        if info[1] > 0 { totals[start+4] += 1; }
++        if info[2] > 0 { totals[start+5] += 1; }
++        if stats[0] < full[0] { totals[start+6] += 1; }
++        if stats[0] > full[0] { totals[start+7] += 1; }
++        if stats[1] < full[1] { totals[start+8] += 1; }
++        if stats[1] > full[1] { totals[start+9] += 1; }
++    }
++}
++
++pub fn ablate() uses alloc, io {
++    let mut totals = [0usize;90];
++    let mut puzzle = [0u64;14];
++    cross::fixture(24,&mut puzzle);
++    let mut control: Vec<BigInt> = vec_new();
++    sixths::convert(&puzzle[0..12],&mut control);
++    print_str("# row,id,arm,height,classes,probes,primitive,extensions,powers,large_primes"); println();
++    check_one(0,&control[0..10],2000000,&mut totals);
++    let mut rows: Vec<BigInt> = vec_new();
++    let mut params: Vec<u64> = vec_new();
++    quartic::sources(24,4096,&mut rows,&mut params);
++    assert rows.len() == 12*2209;
++    for j in 0usize..45 {
++        let k = 600*j;
++        check_one(50*j+1,&rows[k..k+12],10000000000,&mut totals);
++    }
++    assert totals[0] == 501804 && totals[1] == 271371;
++    assert totals[80] == 2963388 && totals[81] == 5039622;
++    print_str("# totals,arm,classes,probes,primitive,extensions,rows_powers,rows_large,fewer_classes,more_classes,fewer_probes,more_probes"); println();
++    for j in 0usize..9 {
++        print_str("totals,"); print_uint(j as u64);
++        show(b"",&totals[10*j..10*j+10]);
++    }
++}
++
+ #[test]
+ fn two_charts_and_both_signs() uses alloc {
+     let mut data = [0usize;40704];
+@@ -475,7 +548,7 @@
+     assert seed.len() == 6;
+     let mut rows = [0usize;16320];
+     let mut sorted = [0usize;170];
+-    let n = prepare(&seed,&mut rows,&mut sorted);
++    let n = prepare(&seed,&mut rows,&mut sorted,0);
+     let caps = [10000000usize,3000000,1000000,300000];
+     for i in 0usize..4 {
+         let mut order = sorted;

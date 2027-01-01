@@ -1,0 +1,295 @@
+// Fold guarded copies of a loop step back into the loop.
+//
+// With the guard G and the step B, `while G { B }` equals
+// `if G { B; while G { B } }` at every loop head, also with early returns
+// and faults. A guarded copy right before a loop is thus its first step, and
+// guarded copies at the end of B are later steps. If an inner test is false
+// the later tests see the same state and have no effect. No bound on the
+// number of iterations takes part.
+//
+// Each closure is folded by itself. The control regions of the two residual
+// programs are compared afterwards.
+use core_ids::CONSTVAL_BOOL;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::PARAM_LOCAL;
+use core_ids::RVALUE_LEN;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_DST;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_HEAD;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_model::Heap;
+use lcmp_model::Ids;
+use lcmp_model::Slots;
+use lcmp_control::Skeleton;
+use lcmp_code::cell;
+use lcmp_code::kind;
+use lcmp_code::body;
+use lcmp_code::rebuild;
+use lcmp_code::truncate;
+use lcmp_code::zeros;
+
+// A rewrite is a row of numbers.
+pub const FUNCTION: usize = 0;
+pub const LOOP: usize = 1;
+pub const UNROLLS: usize = 2;
+pub const PEELS: usize = 3;
+pub const HEAD: usize = 4;
+pub const STEP: usize = 5;
+pub const ROW: usize = 6;
+
+const BUDGET: usize = 4000000;
+
+pub struct Loops { pub rest: Skeleton, pub count: usize, pub rows: Vec<u64> }
+
+struct Pass { ids: Ids, seen: Slots, total: Vec<u64>, locals: u64, function: usize, next: usize, budget: usize, rows: Vec<u64> }
+
+// Code with the types of its own locals. An absent one has no code address.
+#[derive(Copy)]
+struct Piece { good: bool, types: u64, code: u64, length: usize }
+
+#[derive(Copy)]
+struct Copies { step: usize, unrolls: usize, peels: usize }
+
+fn no_piece() -> Piece { Piece { good: false, types: 0, code: 0, length: 0 } }
+
+fn same_piece(h: &Heap, a: Piece, b: Piece) -> bool {
+    a.good && b.good && lcmp_model::same_types(&h,a.types,b.types) && lcmp_model::same_block(&h,a.code,b.code)
+}
+
+// Record each start in a step. It must name a local of the step, and each
+// such local must start in it. A loop or a jump inside a step is refused.
+fn starts(q: &Image, list: u64, base: usize, fresh: &mut Vec<u64>, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    for i in 0usize..len(&q,list) {
+        let s = item(&q,list,i);
+        let k = kind(&q,s);
+        let a = body(&q,s);
+        let mut one = 0u64;
+        let mut two = 0u64;
+        if k == STMTKIND_LET { one = get(&q,a,STMTLET_DST)+1; }
+        else if k == STMTKIND_BOUNDSCHECK { one = get(&q,a,STMTBOUNDSCHECK_DST)+1; }
+        else if k == STMTKIND_CALL { one = get(&q,a,STMTCALL_DST); }
+        else if k == STMTKIND_RANGECHECK { one = get(&q,a,STMTRANGECHECK_LO_DST)+1; two = get(&q,a,STMTRANGECHECK_HI_DST)+1; }
+        else if k == STMTKIND_IF {
+            if !starts(&q,get(&q,a,STMTIF_THEN_BLOCK),base,&mut fresh,fuel-1) || !starts(&q,get(&q,a,STMTIF_ELSE_BLOCK),base,&mut fresh,fuel-1) { return false; }
+        }
+        else if k != STMTKIND_ASSIGN && k != STMTKIND_VARIANTCHECK && k != STMTKIND_DROP && k != STMTKIND_RETURN { return false; }
+        if one != 0 { if one <= base as u64 { return false; } fresh[(one as usize)-1-base] = 1; }
+        if two != 0 { if two <= base as u64 { return false; } fresh[(two as usize)-1-base] = 1; }
+    }
+    true
+}
+
+// A copy of some statements, with a test of `cond` after them if there is
+// one. Only locals that occur nowhere else get new numbers, in the order of
+// their first use. All others keep the numbers of the function.
+fn piece(h: &mut Heap, w: &mut Pass, code: &[u64], cond: u64) -> Piece uses alloc {
+    let n = len(&h.q,w.locals);
+    let cost = n+code.len()+1;
+    w.budget = if w.budget > cost { w.budget-cost } else { 0usize };
+    if w.budget == 0 { return no_piece(); }
+    let mut copy: Vec<u64> = vec_new();
+    for i in 0usize..code.len() {
+        let s = match lcmp_model::clone_statement(&mut h,code[i]) { Some(s) => s, None => { return no_piece(); } };
+        append(&mut copy,s);
+    }
+    if cond != 0 {
+        let rule = h.operand;
+        let c = match lcmp_model::clone(&mut h,rule,0,cond,lcmp_model::FUEL) { Some(c) => c, None => { return no_piece(); } };
+        let s = match lcmp_code::test(&mut h,c) { Some(s) => s, None => { return no_piece(); } };
+        append(&mut copy,s);
+    }
+    let at = match image::block(&mut h.q,2) { Some(x) => x, None => { return no_piece(); } };
+    if !rebuild(&mut h,at,&copy) { return no_piece(); }
+    truncate(&mut w.seen.trace,0);
+    if !lcmp_model::block(&mut h.q,&mut w.ids,&mut w.seen,at as u64,0,lcmp_model::FUEL) { return no_piece(); }
+    let mut uses_here = zeros(n);
+    for i in 0usize..w.seen.trace.len() { uses_here[w.seen.trace[i] as usize] += 1; }
+    let mut names = lcmp_model::identity(n,false);
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..w.seen.trace.len() {
+        let id = w.seen.trace[i] as usize;
+        if uses_here[id] != w.total[id] || names.map[id] != (id as u64)+1 { continue; }
+        append(&mut types,item(&h.q,w.locals,id));
+        names.map[id] = (n+types.len()) as u64;
+    }
+    if !lcmp_model::block(&mut h.q,&mut w.ids,&mut names,at as u64,0,lcmp_model::FUEL) { return no_piece(); }
+    let mut fresh = zeros(types.len());
+    if !starts(&h.q,h.q.cells[at],n,&mut fresh,lcmp_model::FUEL) { return no_piece(); }
+    for i in 0usize..fresh.len() { if fresh[i] == 0 { return no_piece(); } }
+    if !rebuild(&mut h,at+1,&types) { return no_piece(); }
+    Piece { good: true, types: h.q.cells[at+1], code: h.q.cells[at], length: copy.len() }
+}
+
+fn matches(h: &mut Heap, w: &mut Pass, chunk: &[u64], test: Piece, step: Piece) -> bool uses alloc {
+    let n = chunk.len();
+    if n == 0 { return false; }
+    let last = chunk[n-1];
+    let cond = lcmp_code::guard(&h.q,last);
+    if cond == 0 { return false; }
+    let code = lcmp_code::items(&h.q,lcmp_code::guarded(&h.q,last));
+    if code.len() != step.length { return false; }
+    let first = piece(&mut h,&mut w,&chunk[0..n-1],cond);
+    if !same_piece(&h,first,test) { return false; }
+    let second = piece(&mut h,&mut w,&code,0);
+    same_piece(&h,second,step)
+}
+
+// A test without calls, moves and writes to a place can be repeated.
+fn repeatable(q: &Image, head: u64, cond: u64, locals: u64) -> bool {
+    let k = tag(&q,cond);
+    if k != OPERAND_COPY && (k != OPERAND_CONST || tag(&q,payload(&q,cond)) != CONSTVAL_BOOL) { return false; }
+    for i in 0usize..len(&q,head) {
+        let s = item(&q,head,i);
+        let rv = lcmp_code::let_rv(&q,s);
+        if rv == 0 || !lcmp_code::scalar_local(&q,locals,lcmp_code::let_dst(&q,s)) { return false; }
+        let mut args = [0u64; 2];
+        if lcmp_code::inputs(&q,rv,locals,&mut args) != lcmp_code::NOTHING { continue; }
+        if tag(&q,rv) != RVALUE_LEN || lcmp_code::whole(&q,payload(&q,rv)) == 0 { return false; }
+    }
+    true
+}
+
+fn guarded_last(q: &Image, code: &[u64]) -> u64 {
+    if code.len() == 0 { return 0; }
+    lcmp_code::guard(&q,code[code.len()-1])
+}
+
+fn copies(h: &mut Heap, w: &mut Pass, before: &[u64], head: u64, cond: u64, code: &[u64]) -> Copies uses alloc {
+    let nothing = Copies { step: 0, unrolls: 0, peels: 0 };
+    let width = len(&h.q,head)+1;
+    let n = code.len();
+    if n == 0 || !repeatable(&h.q,head,cond,w.locals) { return nothing; }
+    let tailed = lcmp_code::guard(&h.q,code[n-1]) != 0;
+    let led = guarded_last(&h.q,&before) != 0;
+    if !tailed && !led { return nothing; }
+    let heads = lcmp_code::items(&h.q,head);
+    let test = piece(&mut h,&mut w,&heads,cond);
+    if !test.good { return nothing; }
+    let mut step = n;
+    let mut unrolls = 0usize;
+    // All of the copies at the end must agree. A changed one stays, and so
+    // do the others.
+    if tailed {
+        let first = len(&h.q,lcmp_code::guarded(&h.q,code[n-1]));
+        if first > 0 && first < n && (n-first)%width == 0 {
+            let expected = piece(&mut h,&mut w,&code[0..first],0);
+            if !expected.good { return nothing; }
+            let mut at = first;
+            let mut every = true;
+            while at < n && every {
+                every = matches(&mut h,&mut w,&code[at..at+width],test,expected);
+                at += width;
+            }
+            if every { step = first; unrolls = (n-first)/width; }
+        }
+    }
+    let mut peels = 0usize;
+    if led {
+        let expected = piece(&mut h,&mut w,&code[0..step],0);
+        if !expected.good { return nothing; }
+        let mut end = before.len();
+        while end >= width {
+            if !matches(&mut h,&mut w,&before[end-width..end],test,expected) { break; }
+            peels += 1;
+            end -= width;
+        }
+    }
+    if unrolls+peels == 0 { return nothing; }
+    Copies { step: step, unrolls: unrolls, peels: peels }
+}
+
+fn fold(h: &mut Heap, w: &mut Pass, at: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        if kind(&h.q,s) == STMTKIND_WHILE {
+            let index = w.next;
+            w.next += 1;
+            let a = body(&h.q,s);
+            let head = get(&h.q,a,STMTWHILE_HEAD);
+            let mut code = lcmp_code::items(&h.q,get(&h.q,a,STMTWHILE_BODY));
+            let cond = get(&h.q,a,STMTWHILE_COND);
+            let found = copies(&mut h,&mut w,&out,head,cond,&code);
+            if found.unrolls+found.peels > 0 {
+                let n = len(&h.q,head);
+                let left = out.len()-found.peels*(n+1);
+                truncate(&mut out,left);
+                truncate(&mut code,found.step);
+                if !rebuild(&mut h,cell(a,STMTWHILE_BODY),&code) { return false; }
+                append(&mut w.rows,w.function as u64);
+                append(&mut w.rows,index as u64);
+                append(&mut w.rows,found.unrolls as u64);
+                append(&mut w.rows,found.peels as u64);
+                append(&mut w.rows,n as u64);
+                append(&mut w.rows,found.step as u64);
+            }
+        }
+        let inner = lcmp_code::blocks(&h.q,s);
+        for j in 0usize..inner.len() { if !fold(&mut h,&mut w,inner[j] as usize,fuel-1) { return false; } }
+        append(&mut out,s);
+    }
+    out.len() == len(&h.q,list) || rebuild(&mut h,at,&out)
+}
+
+// The uses of each local of a function, a parameter as one more.
+pub fn uses_of(h: &mut Heap, ids: &mut Ids, f: u64) -> Option<Vec<u64>> uses alloc {
+    let n = len(&h.q,get(&h.q,f,lcmp_model::LOCALS));
+    let mut seen = lcmp_model::identity(n,true);
+    if !lcmp_model::block(&mut h.q,&mut ids,&mut seen,f,lcmp_model::BODY,lcmp_model::FUEL) { return None; }
+    let mut total = zeros(n);
+    for i in 0usize..seen.trace.len() { total[seen.trace[i] as usize] += 1; }
+    let params = get(&h.q,f,lcmp_model::PARAMS);
+    for i in 0usize..len(&h.q,params) { total[get(&h.q,item(&h.q,params,i),PARAM_LOCAL) as usize] += 1; }
+    Some(total)
+}
+
+pub fn loops(h: &mut Heap, root: usize) -> Option<Loops> uses alloc {
+    let m = lcmp_model::build(&mut h,root,b"makoto.loop-skeleton.v1")?;
+    let mut rows: Vec<u64> = vec_new();
+    let mut count = 0usize;
+    let mut budget = BUDGET;
+    for i in 0usize..m.fns.len() {
+        let f = m.fns[i];
+        let mut ids = lcmp_model::preserving();
+        let total = uses_of(&mut h,&mut ids,f)?;
+        let locals = get(&h.q,f,lcmp_model::LOCALS);
+        let seen = lcmp_model::identity(len(&h.q,locals),true);
+        let mut w = Pass { ids: ids, seen: seen, total: total, locals: locals, function: i, next: 0, budget: budget, rows: vec_new() };
+        if !fold(&mut h,&mut w,cell(f,lcmp_model::BODY),lcmp_model::FUEL) { return None; }
+        count += w.next;
+        budget = w.budget;
+        // An exhausted budget leaves the comparison without an answer.
+        if budget == 0 { return None; }
+        for j in 0usize..w.rows.len() { append(&mut rows,w.rows[j]); }
+    }
+    let rest = lcmp_control::factor(&mut h,&m)?;
+    let out = Loops { rest: rest, count: count, rows: rows };
+    Some(out)
+}

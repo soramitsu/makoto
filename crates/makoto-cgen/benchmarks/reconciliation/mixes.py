@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""Measure or replay the seven input mixes for the 7f2d9dfc ARM64 batch fixture."""
+"""Replay the seven input mixes for the 7f2d9dfc ARM64 batch fixture.
+
+The archived control is a compiled Rust loop. Its sources stay in each archive
+and are identified here by digest. Fresh comparisons use driver/study.sh.
+"""
 
 import argparse
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import platform
 from statistics import median
-import subprocess
 import sys
 
 import paired_stats
-from run import compile_commands
+from run import archived_commands, encoded, native
 
 HERE = Path(__file__).resolve().parent
 READERS = HERE.parents[3] / "formal/native/reconciliation"
-sys.path.insert(0, str(READERS))
-import arm
 
 # Tie the comparison to the archived release even when the source checkout moves.
 SOURCES = {
@@ -30,6 +29,9 @@ SOURCES = {
 MATCHED = "a02855e57c0af25911333bdd61528c65216078d3827370ae3d94ccd47b6c5884"
 HEADROOM = "5421143c3b294257aa81896823704d0ea69f53a44693932f9029c43ae1de5ae8"
 OBJECT = "4418bc819164a816c0d2812f8f62b73349f67f4a2f889c9ed0ea51ebd7e1c280"
+# The two archived trial drivers, the mix rotation and the chain.
+MIX_DRIVER = "558543d5244f7b1804a7f2ad04bbc61366b630e91acc33246a056436497edb9d"
+CHAIN_DRIVER = "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45"
 BASELINE = "13412e5b3f790c796509370ad9cc78cc1c6f2d7f11674b9872dbbb746056bd9e"
 BODY = "a668d9f98507ba61996c2cb79c175deec2ecfdc2434e7d3f6d51835e56f4dac6"
 PREFIXES = "bd07607de7d2ccf4126ebf6907dbf460f6618b6a9be586857136ed048f49d84b"
@@ -46,6 +48,24 @@ def require(ok, reason):
 
 def digest(path):
     return sha256(path.read_bytes()).hexdigest()
+
+
+def batch(mode, path, *symbols):
+    """Read a linked executable with the native image host. It is never run."""
+    return native("batch", mode, path, *symbols)
+
+
+def linked(path):
+    return batch("body", path)
+
+
+def functions(path, *symbols):
+    """Read the entry and the instructions of each symbol or *suffix from one copy."""
+    return [(entry, bytes.fromhex(code)) for entry, code in json.loads(batch("code", path, *symbols))]
+
+
+def signed(x, width):
+    return x - (1 << width) if x >> (width - 1) else x
 
 
 @dataclass(frozen=True)
@@ -106,42 +126,55 @@ def carry_fixture(base):
                    digest(base / "measure"))
 
 
-def matching_reference(base, reference=MATCHED, *, templates=None):
-    """Apply the payment shortcut and optionally the same batch bound to Rust."""
-    templates = templates or HERE
-    before = (base / "selfcheck.rs").read_bytes()
-    require(sha256(before).hexdigest() == SOURCES["selfcheck.rs"], "different Rust reference")
-    start = before.index(b"fn ref_code(")
-    end = before.index(b"\n}\n", start) + 3
-    after = before[:start] + (templates / "matched.rs").read_bytes() + before[end:]
-    require(sha256(after).hexdigest() == MATCHED, "changed matched reference")
+def known_reference(base, reference=MATCHED):
+    """Accept only the five archived variants of the original Rust control.
+
+    Each digest covers one complete selfcheck.rs. The comparison that used a
+    variant keeps its text, and replay binds that file to the same digest.
+    """
     import local_ref
-    if reference in (HEADROOM, local_ref.LOCAL, local_ref.DIFFERENCE, local_ref.DELTA):
-        # Keep the original checked loop intact as the fallback.
-        at = after.index(b"    for i in 0..len {", after.index(b"fn ref_record("))
-        after = after[:at] + (templates / "room.rs").read_bytes() + after[at:]
-    if reference == local_ref.LOCAL:
-        after = local_ref.local_reference(after)
-    elif reference == local_ref.DIFFERENCE:
-        after = local_ref.difference_reference(after)
-    elif reference == local_ref.DELTA:
-        after = local_ref.delta_reference(after)
-    require(sha256(after).hexdigest() == reference, "changed Rust comparison")
-    return after
+    require(digest(base / "selfcheck.rs") == SOURCES["selfcheck.rs"], "different Rust reference")
+    require(reference in (MATCHED, HEADROOM, local_ref.LOCAL, local_ref.DIFFERENCE, local_ref.DELTA),
+            "changed Rust comparison")
+
+
+def spliced(path, base, head, tail, reason):
+    """Check an archived driver that embeds the original validation and loop.
+
+    Its text before and after the copy has a pinned length and digest. The
+    copy itself must be the two whole functions of the archived reference,
+    from the first line of the validation to the end of the loop, renamed.
+    """
+    data = path.read_bytes()
+    stop = len(data) - tail[0]
+    require(stop > head[0] and all(
+        sha256(part).hexdigest() == pin for part, pin in ((data[:head[0]], head[1]), (data[stop:], tail[1]))),
+        reason)
+    original = (base / "selfcheck.rs").read_bytes()
+    require(sha256(original).hexdigest() == SOURCES["selfcheck.rs"], "different Rust reference")
+    copy = data[head[0]:stop]
+    text = copy.replace(b"original_code(", b"ref_code(").replace(b" original_record(", b" ref_record(")
+    loop = text.find(b" ref_record(")
+    require(b"\n" + text + b"\n" in original and loop > 0
+            and text.partition(b"(")[0].endswith(b" ref_code")
+            and text.endswith(b"\n}") and b"\n}\n" not in text[loop:]
+            and text.replace(b"ref_code(", b"original_code(").replace(b" ref_record(", b" original_record(") == copy,
+            reason)
+    return data
 
 
 def check_inputs(base, fixture=ORIGINAL):
     index = json.loads((base / "manifest.json").read_bytes())
     # The primary archive always contains the unmodified control.
     if fixture.reference != SOURCES["selfcheck.rs"]:
-        matching_reference(base, fixture.reference)
+        known_reference(base, fixture.reference)
     wanted_files = {**fixture.inputs, "selfcheck.rs": SOURCES["selfcheck.rs"], "measure": fixture.image,
-                    "main.rs": "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45"}
+                    "main.rs": CHAIN_DRIVER}
     for file, wanted in wanted_files.items():
         require(index["files"][file] == digest(base / file) == wanted,
                 f"wrong 7f2d9dfc input {file}")
-    require(compile_commands(True) == index["commands"], "build flags changed")
-    body = arm.linked(base / "measure")
+    require(archived_commands("thread") == index["commands"], "build flags changed")
+    body = linked(base / "measure")
     require(sha256(body).hexdigest() == fixture.body, "baseline body changed")
     return body
 
@@ -181,49 +214,14 @@ def write(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
-def measure(base, out, samples, body, fixture=ORIGINAL):
-    require(platform.system() == "Darwin" and platform.machine() == "arm64", "need Apple ARM64")
-    require(check_inputs(base, fixture) == body, "wrong primary batch for measurement")
-    out.mkdir()
-    for file in SOURCES:
-        data = (matching_reference(base, fixture.reference)
-                if file == "selfcheck.rs" and fixture.reference != SOURCES[file]
-                else (base / file).read_bytes())
-        (out / file).write_bytes(data)
-        require(digest(out / file) == fixture.inputs[file], f"changed source {file}")
-    (out / "main.rs").write_bytes((HERE / "mixes.rs").read_bytes())
-    for file in ("mixes.py", "mixes_test.py", "run.py"):
-        (out / file).write_bytes((HERE / file).read_bytes())
-    commands = compile_commands(True)
-    versions = {c[0]: subprocess.check_output([c[0], "--version"], text=True).strip()
-                for c in commands}
-    cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
-    for cmd in commands:
-        subprocess.run(cmd, cwd=out, check=True)
-    require(digest(out / "kernel.o") == fixture.obj, "different C object")
-    require(arm.linked(out / "measure") == body, "different linked instructions")
-    executable = digest(out / "measure")
-    before = os.getloadavg()
-    with (out / "measurement.log").open("xb") as log:
-        subprocess.run(["./measure", str(samples)], cwd=out, check=True, stdout=log)
-    after = os.getloadavg()
-    require(digest(out / "measure") == executable, "executable changed during measurement")
-    write(out / "report.json", summarize(out, samples))
-    write(out / "manifest.json", {
-        "samples": samples, "platform": platform.platform(), "cpu": cpu, "versions": versions,
-        "load_before": before, "load_after": after, "commands": commands, "baseline": fixture.image,
-        "linked_sha256": fixture.body, "files": {name: digest(out / name) for name in FILES},
-    })
-
-
 def replay(out, body, fixture=ORIGINAL, *, seen=None):
     data = json.loads((out / "manifest.json").read_bytes())
     require(data["baseline"] == fixture.image and data["linked_sha256"] == fixture.body, "wrong baseline")
-    require(data["commands"] == compile_commands(True), "different build flags")
+    require(data["commands"] == archived_commands("thread"), "different build flags")
     require(data["files"] == {name: digest(out / name) for name in FILES}, "archive changed")
-    for name, expected in {**fixture.inputs, "main.rs": digest(HERE / "mixes.rs")}.items():
+    for name, expected in {**fixture.inputs, "main.rs": MIX_DRIVER}.items():
         require(data["files"][name] == expected, f"wrong benchmark input {name}")
-    require(arm.linked(out / "measure") == body, "different linked instructions")
+    require(linked(out / "measure") == body, "different linked instructions")
     report = summarize(out, data["samples"], seen=seen)
     expected = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
     require(expected == (out / "report.json").read_bytes(), "summary disagreement")
@@ -286,35 +284,25 @@ def select_fixture(parser):
 
 def recipe():
     drivers = {name: value for name, value in SOURCES.items() if name.endswith(".rs")}
-    drivers["main.rs"] = "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45"
-    return dict(drivers=drivers, plain=compile_commands(False), thread=compile_commands(True))
+    drivers["main.rs"] = CHAIN_DRIVER
+    return dict(drivers=drivers, plain=archived_commands("plain"), thread=archived_commands("thread"))
 
 
 def main():
     if sys.argv[1:] == ["--recipe"]:
-        sys.stdout.buffer.write(arm.encoded(recipe()))
+        sys.stdout.buffer.write(encoded(recipe()))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="primary run directory from run.py")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--out", type=Path, help="new measurement directory")
     group.add_argument("--replay", type=Path, help="check existing archive without running binaries")
-    # File-oriented observations for the native archive readers. These
-    # use the very same independent references as fresh measurements.
+    # File-oriented observations for the native archive readers.
     group.add_argument("--check-inputs", action="store_true", help=argparse.SUPPRESS)
-    group.add_argument("--reference", action="store_true", help=argparse.SUPPRESS)
     group.add_argument("--fixture", action="store_true", help=argparse.SUPPRESS)
     group.add_argument("--profiles", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--templates", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--samples", type=int, help="pairs per mix, multiple of four, default 120")
     parser.add_argument("--require-faster", action="store_true",
                         help="require a lower elapsed median ratio and majority of wins in every profile")
     args, fixture = select_fixture(parser)
-    if args.templates and not args.reference:
-        parser.error("--templates requires --reference")
-    if args.reference:
-        sys.stdout.buffer.write(matching_reference(args.baseline, fixture.reference, templates=args.templates))
-        return
     if args.fixture:
         print(json.dumps(dict(image_sha256=fixture.image, object_sha256=fixture.obj, c_sha256=fixture.source,
                               function_sha256=fixture.body, reference=fixture.reference, headroom=HEADROOM)))
@@ -336,15 +324,7 @@ def main():
     seen = set()
     require(list(paired_stats.read_blocks(trials, primary["samples"], seen=seen)) == ["chain"],
             "expected primary chain")
-    if args.out:
-        n = 120 if args.samples is None else args.samples
-        if n <= 0 or n % 4:
-            parser.error("samples must be a positive multiple of four")
-        measure(args.baseline, args.out, n, body, fixture)
-    elif args.samples is not None:
-        parser.error("--samples requires --out")
-    output = args.out or args.replay
-    report, samples = replay(output, body, fixture, seen=seen)
+    report, samples = replay(args.replay, body, fixture, seen=seen)
     for mix, result in report.items():
         print(mix, *(f"{clock} {s['paired_median']:.4f} ({s['wins']} wins)"
                      for clock, s in result.items()))

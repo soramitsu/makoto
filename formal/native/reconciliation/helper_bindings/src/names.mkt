@@ -1,0 +1,356 @@
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn family(head: &[u8], counted: bool) -> usize
+    ensures result <= 3
+{
+    if counted {
+        if equal(&head,b"zghz") { return 1; }
+        if equal(&head,b"zcbz") || equal(&head,b"zgsz") || equal(&head,b"zgaz") || equal(&head,b"zuz") { return 3; }
+        // Some character has to separate the prefix from the last word.
+        if head.len() > 8 && head[0] == 122 && ends_with(&head,b"shadowz") { return 3; }
+    }
+    if std::byte_fields::contains_word(b"case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_",&head) {
+        return 2;
+    }
+    0
+}
+
+pub fn kind(token: &[u8]) -> usize {
+    let mut p = token.len();
+    while p > 0 && p <= token.len() && digit(token[p-1])
+        decreases p
+    { p -= 1; }
+    if p == 0 || p >= token.len() { return 0; }
+    family(&token[0..p],token[p] == 51 && token.len()-p > 1)
+}
+
+pub fn refuse(why: &mut Vec<u8>, reason: &[u8]) -> Option<()> {
+    if why.len() == 0 { std::bytes::append(&mut why,&reason); }
+    None
+}
+
+fn unreadable(why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures result == None
+{
+    refuse(&mut why,b"invalid compiler observations")
+}
+
+pub fn tokens(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<[usize;2]>> {
+    let mut out: Vec<[usize;2]> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant out.len() <= p
+        decreases text.len()-p
+    {
+        let t = match std::c_tokens::next(&text,p) {
+            Some(s) => s, None => {
+                unreadable(&mut why)?;
+                return None;
+            },
+        };
+        if t.start == t.end { break; }
+        if t.next <= p || t.end > t.next { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,[t.start,t.end]);
+        if out.len() > t.next { return None; }
+        p = t.next;
+    }
+    if out.len() > text.len() { return None; }
+    Some(out)
+}
+
+pub fn is(text: &[u8], ts: &[[usize;2]], i: usize, key: &[u8]) -> bool {
+    if i >= ts.len() { return false; }
+    let a = ts[i][0];
+    let b = ts[i][1];
+    a <= b && b <= text.len() && equal(&text[a..b],&key)
+}
+
+pub fn spaced(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let joined = match std::c_tokens::canonical(&text) {
+        Some(v) => v, None => {
+            unreadable(&mut why)?;
+            return None;
+        },
+    };
+    if joined.len() > text.len() && joined.len()-text.len() > text.len() { return None; }
+    Some(joined)
+}
+
+// List the name prefixes that carry a number. The source variable in a
+// shadow name is part of its family.
+fn families(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_ zcbz3 zgsz3 zgaz3 zghz3 zuz3");
+    if find(&text,b"shadowz3",0) >= text.len() { return finish(out); }
+    let mut seen = pool();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let t = std::c_tokens::next(&text,i)?;
+        if t.start == t.end { break; }
+        if t.end <= i || t.start >= t.end || t.end > text.len() { return None; }
+        i = t.end;
+        if kind(&text[t.start..t.end]) != 3 { continue; }
+        let mut p = t.end;
+        while p > t.start && p <= text.len() && digit(text[p-1])
+            decreases p
+        { p -= 1; }
+        if p < t.start || p >= t.end || !ends_with(&text[t.start..p],b"shadowz") { continue; }
+        let next = size(&seen);
+        let id = intern(&mut seen,&text[t.start..p+1])?;
+        if id == next {
+            put(&mut out,b" ");
+            put(&mut out,&text[t.start..p+1]);
+        }
+    }
+    finish(out)
+}
+
+// Name the first conflict after the comparison has failed. Two names
+// that agree with neither table entry count as a captured name.
+fn conflict(left: &[u8], right: &[u8]) -> Option<usize> uses alloc {
+    let groups = families(&left)?;
+    let mut seen = pool();
+    let mut used = pool();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len()
+        decreases left.len()-i
+    {
+        let a = std::c_tokens::next(&left,i)?;
+        if a.start == a.end { break; }
+        let b = std::c_tokens::next(&right,j)?;
+        if b.start == b.end || a.next <= i { return None; }
+        let x = copy(&left[a.start..a.end])?;
+        let y = copy(&right[b.start..b.end])?;
+        i = a.next;
+        j = b.next;
+        if kind(&x) == 0 {
+            if !equal(&x,&y) { return None; }
+            continue;
+        }
+        let matched = match std::c_tokens::numbered_bindings(&x,&y,&groups) {
+            Some(n) => n, None => 0,
+        };
+        if matched == 0 { return Some(1); }
+        let fresh = size(&seen);
+        let expected = intern(&mut seen,&x)?;
+        let actual = intern(&mut used,&y)?;
+        if expected == actual { continue; }
+        if expected == fresh { return Some(2); }
+        return Some(3);
+    }
+    None
+}
+
+fn differ(left: &[u8], right: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures result == None
+{
+    let code = match conflict(&left,&right) { Some(n) => n, None => 0, };
+    if code == 1 { return refuse(&mut why,b"different generated name family: invalid compiler observations"); }
+    if code == 2 { return refuse(&mut why,b"captured name: invalid compiler observations"); }
+    if code == 3 { return refuse(&mut why,b"inconsistent name: invalid compiler observations"); }
+    refuse(&mut why,b"different tokens: invalid compiler observations")
+}
+
+fn paired(left: &[u8], right: &[u8], names: &mut Names) -> Option<()> uses alloc
+    ensures match result { Some(_) => left.len() > 0 || right.len() == 0, None => true, }
+{
+    if left.len() == 0 && right.len() > 0 { return None; }
+    let groups = families(&left)?;
+    let pairs = std::c_tokens::numbered_pairs(&left,&right,&groups)?;
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let row = pairs[i];
+        let a = row[0];
+        let b = row[1];
+        let c = row[2];
+        let d = row[3];
+        if a >= b || b > left.len() || c >= d || d > right.len() { return None; }
+        if equal(&left[a..b],&right[c..d]) { continue; }
+        let x = intern(&mut names.left,&left[a..b])?;
+        let y = intern(&mut names.right,&right[c..d])?;
+        if x != y { return None; }
+    }
+    Some(())
+}
+
+pub fn correspond(left: &[u8], right: &[u8], why: &mut Vec<u8>) -> Option<Names> {
+    let mut names = Names { left:pool(), right:pool() };
+    let ok = paired(&left,&right,&mut names);
+    if ok == None {
+        differ(&left,&right,&mut why)?;
+        return None;
+    }
+    Some(names)
+}
+
+pub fn rename(text: &[u8], names: &Names, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let t = match std::c_tokens::next(&text,i) {
+            Some(s) => s, None => {
+                unreadable(&mut why)?;
+                return None;
+            },
+        };
+        if t.start < i || t.end > text.len() { return None; }
+        put(&mut out,&text[i..t.start]);
+        if t.start >= t.end || t.next <= i { break; }
+        let found = locate(&names.left,&text[t.start..t.end]);
+        if found == None { put(&mut out,&text[t.start..t.end]); }
+        else {
+            let id = found?;
+            let key = entry(&names.right,id)?;
+            put(&mut out,&key);
+        }
+        i = t.next;
+    }
+    let data = finish(out)?;
+    if text.len() == 0 && data.len() > 0 { return None; }
+    Some(data)
+}
+
+fn declared(text: &[u8], ts: &[[usize;2]], i: usize, body: usize) -> bool {
+    if i == 0 || i >= ts.len() { return false; }
+    if i < body {
+        if !is(&text,&ts,i+1,b",") && !is(&text,&ts,i+1,b")") { return false; }
+        if is(&text,&ts,i-1,b"unit") { return true; }
+        if i < 2 || !is(&text,&ts,i-1,b"*") { return false; }
+        if is(&text,&ts,i-2,b"lbits") || is(&text,&ts,i-2,b"sail_int") { return true; }
+        return i >= 3 && is(&text,&ts,i-3,b"struct");
+    }
+    if !is(&text,&ts,i+1,b";") && !is(&text,&ts,i+1,b"=") { return false; }
+    if i >= 2 && (is(&text,&ts,i-2,b"enum") || is(&text,&ts,i-2,b"struct")) { return true; }
+    is(&text,&ts,i-1,b"unit") || is(&text,&ts,i-1,b"bool") || is(&text,&ts,i-1,b"sbits") ||
+        is(&text,&ts,i-1,b"fbits") || is(&text,&ts,i-1,b"uint64_t") || is(&text,&ts,i-1,b"int64_t")
+}
+
+fn contains(ids: &[usize], count: usize, id: usize) -> bool {
+    for i in 0usize..ids.len() {
+        if i >= count { return false; }
+        if ids[i] == id { return true; }
+    }
+    false
+}
+
+// Entries past count are leftovers from a closed block.
+fn push(ids: &mut Vec<usize>, count: usize, id: usize) -> Option<usize> uses alloc
+    ensures match result { Some(n) => n == count+1 && n <= ids.len(), None => true, }
+{
+    if count < ids.len() {
+        ids[count] = id;
+        if count >= ids.len() { return None; }
+        return Some(count+1);
+    }
+    if count != ids.len() { return None; }
+    let room = vec_try_reserve(&mut ids,1);
+    if !room { return None; }
+    vec_push(&mut ids,id);
+    if count >= ids.len() { return None; }
+    Some(count+1)
+}
+
+fn outside(token: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures result == None
+{
+    let mut out = writer();
+    put(&mut out,b"out-of-scope name b'");
+    put(&mut out,&token);
+    put(&mut out,b"'");
+    let text = finish(out)?;
+    refuse(&mut why,&text)
+}
+
+fn same(a: &Pool, b: &Pool) -> bool uses alloc {
+    if size(&a) != size(&b) { return false; }
+    for i in 0usize..size(&a) {
+        let key = match entry(&a,i) { Some(k) => k, None => { return false; }, };
+        if locate(&b,&key) == None { return false; }
+    }
+    true
+}
+
+// Blocks nest through frames. Each frame holds the number of names that
+// were live when its block opened.
+pub fn bindings(text: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let ts = tokens(&text,&mut why)?;
+    let mut body = 0usize;
+    while body < ts.len() && !is(&text,&ts,body,b"{")
+        decreases ts.len()-body
+    { body += 1; }
+    if body >= ts.len() { return refuse(&mut why,b"b'{' is not in list"); }
+    let mut bound = pool();
+    let mut labels = pool();
+    let mut definitions = pool();
+    let mut live: Vec<usize> = vec_new();
+    let mut frames: Vec<usize> = vec_new();
+    let mut alive = 0usize;
+    let mut depth = 0usize;
+    let mut declaring = false;
+    let mut closed = false;
+    for i in 0usize..ts.len() {
+        if i >= ts.len() { return None; }
+        if is(&text,&ts,i,b"{") {
+            depth = push(&mut frames,depth,alive)?;
+        } else if is(&text,&ts,i,b"}") {
+            if depth == 0 || depth > frames.len() { closed = true; }
+            else {
+                depth -= 1;
+                alive = frames[depth];
+            }
+            if depth == 0 && i+1 != ts.len() { return refuse(&mut why,b"unexpected end of body"); }
+        } else if is(&text,&ts,i,b"__label__") { declaring = true; }
+        else if is(&text,&ts,i,b";") { declaring = false; }
+        let a = ts[i][0];
+        let b = ts[i][1];
+        if a >= b || b > text.len() { return None; }
+        let sort = kind(&text[a..b]);
+        if sort == 0 { continue; }
+        if i+1 >= ts.len() { return refuse(&mut why,b"unbalanced block or label set"); }
+        if (i > 0 && (is(&text,&ts,i-1,b".") || is(&text,&ts,i-1,b"->"))) || is(&text,&ts,i+1,b"(") {
+            return refuse(&mut why,b"generated field or callee");
+        }
+        if sort == 1 { continue; }
+        let mut declaration = declaring;
+        if sort == 2 {
+            if declaring { intern(&mut labels,&text[a..b])?; }
+            else if is(&text,&ts,i+1,b":") {
+                if locate(&definitions,&text[a..b]) != None { return refuse(&mut why,b"repeated generated label"); }
+                intern(&mut definitions,&text[a..b])?;
+            } else if i == 0 || !is(&text,&ts,i-1,b"goto") { return refuse(&mut why,b"unknown label reference"); }
+        } else { declaration = declared(&text,&ts,i,body); }
+        if declaration {
+            if locate(&bound,&text[a..b]) != None { return refuse(&mut why,b"shadowed generated name"); }
+            let id = intern(&mut bound,&text[a..b])?;
+            alive = push(&mut live,alive,id)?;
+        }
+        let known = locate(&bound,&text[a..b]);
+        if known == None { return outside(&text[a..b],&mut why); }
+        let id = known?;
+        if !contains(&live,alive,id) { return outside(&text[a..b],&mut why); }
+    }
+    if closed || depth != 0 || !same(&labels,&definitions) {
+        return refuse(&mut why,b"unbalanced block or label set");
+    }
+    Some(())
+}

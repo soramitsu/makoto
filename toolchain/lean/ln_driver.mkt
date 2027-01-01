@@ -1,0 +1,542 @@
+// Make proofs with the pinned Lean and replay them in its kernel
+// (kotowari/04 sections 6 and 7).
+//
+// The programs that make a proof run confined, and what they write is only
+// a candidate. A proof is accepted after the complete evidence object was
+// checked against the base and the obligation, and a separate program has
+// replayed it from a private copy.
+//
+// Interface
+//   check(t, base, id, bytes)                a Verdict for one object
+//   check_many(t, base, ids, objects)        Results, in the same order
+//   produce_many(t, base, ids, scripts)      Results with the new objects
+//   Results        kinds, problems, axioms, notes and objects by index.
+//                  `notes` are separated by a NUL byte.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::number;
+use cert_text::put;
+use host::Command;
+use ln_base::Base;
+use ln_process::Ran;
+use ln_toolchain::Toolchain;
+use ln_verdict::Verdict;
+use src_object::below;
+use std::byte_index::compare;
+
+// The number of goals that share one import and one program.
+pub const BATCH: usize = 16;
+
+const ACCESS: [u8; 58] = b"W0009 could not access a required verifier file or process";
+const NO_START: [u8; 40] = b"W0005 could not start sandboxed producer";
+// macOS does not apply a profile inside a process that already has one.
+const DENIED: [u8; 41] = b"W0005 macOS denied producer sandbox setup";
+const REFUSED: [u8; 53] = b"sandbox-exec: sandbox_apply: Operation not permitted\n";
+const FRONTEND: [u8; 27] = b"invalid frontend arguments\n";
+const EXPORTER: [u8; 90] = b"expected pinned library, Makoto library, base, wrapper, output, envelope, and goal number\n";
+
+pub struct Results { pub kinds: Vec<usize>, pub problems: List, pub axioms: List, pub notes: List, pub objects: List }
+
+pub fn results() -> Results uses alloc {
+    Results { kinds: vec_new(), problems: cert_text::list(), axioms: cert_text::list(), notes: cert_text::list(), objects: cert_text::list() }
+}
+
+pub fn count(r: &Results) -> usize { r.kinds.len() }
+
+fn add(r: &mut Results, v: &Verdict, notes: &[u8], object: &[u8]) uses alloc {
+    cert_text::cell(&mut r.kinds,v.kind);
+    cert_text::push(&mut r.problems,&v.problem);
+    cert_text::push(&mut r.axioms,&v.axioms);
+    cert_text::push(&mut r.notes,&notes);
+    if v.kind == ln_verdict::ACCEPTED { cert_text::push(&mut r.objects,&object); } else { cert_text::push(&mut r.objects,b""); }
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn numbered(i: usize, suffix: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,i as u64);
+    put(&mut out,&suffix);
+    out
+}
+
+fn write(folder: &[u8], name: &[u8], text: &[u8]) -> bool uses alloc,fs {
+    let path = below(&folder,&name);
+    host::write_mode(&path,&text,0o666) >= 0
+}
+
+// The three words that name a goal for the programs.
+fn put_goal(c: &mut Command, b: &Base, index: usize) uses alloc {
+    let ordinal = numbered(index+1,b"");
+    let id = ln_base::goal_id(&b,index);
+    let digest = ln_base::goal_digest(&b,index);
+    host::arg(&mut c,&ordinal);
+    host::arg(&mut c,&id);
+    host::arg(&mut c,&digest);
+}
+
+const UNKNOWN: [u8; 42] = b"W0004 unknown verifier-selected obligation";
+
+// A private directory, or nothing.
+fn private() -> Vec<u8> uses alloc,env,fs { let parent = ln_process::temporary(); ln_process::scratch(&parent) }
+
+fn replayed(t: &Toolchain, b: &Base, index: usize, bytes: &[u8], folder: &[u8]) -> Verdict uses alloc,env,fs,time {
+    let imports = below(&folder,b"imports");
+    let wrong = ln_base::snapshot(&t,&b,&imports);
+    if wrong.len() > 0 { return stopped(&wrong); }
+    let ordinal = numbered(index+1,b"");
+    let id = ln_base::goal_id(&b,index);
+    let digest = ln_base::goal_digest(&b,index);
+    let mut c = ln_process::command(&t.replay,&folder);
+    host::arg(&mut c,&t.library);
+    host::arg(&mut c,&t.support);
+    host::arg(&mut c,&imports);
+    host::arg(&mut c,&ordinal);
+    host::arg(&mut c,&b.digest);
+    host::arg(&mut c,&id);
+    host::arg(&mut c,&digest);
+    let done = ln_process::run(&c,&bytes,0);
+    if done.problem.len() > 0 { return stopped(&done.problem); }
+    ln_verdict::answer(&done)
+}
+
+// A changed base rejects the proof. Any other problem of this machine says
+// nothing about it.
+fn stopped(problem: &[u8]) -> Verdict uses alloc {
+    if ln_process::has_code(&problem,b"W0003") { return ln_verdict::refused(&problem); }
+    let mut words = copy(b"W0008 ");
+    let text = ln_process::message(&problem);
+    put(&mut words,&text);
+    ln_verdict::unfinished(&words)
+}
+
+pub fn check(t: &Toolchain, b: &Base, id: &[u8], bytes: &[u8]) -> Verdict uses alloc,env,fs,time {
+    let index = match ln_base::goal(&b,&id) { Some(i) => i, None => { return ln_verdict::refused(&UNKNOWN); }, };
+    let digest = ln_base::goal_digest(&b,index);
+    let problem = ln_evidence::check(&bytes,&b.digest,&id,&digest);
+    if problem.len() > 0 { return ln_verdict::refused(&problem); }
+    let folder = private();
+    if folder.len() == 0 { return stopped(&ACCESS); }
+    let v = replayed(&t,&b,index,&bytes,&folder);
+    ln_process::remove(&folder);
+    v
+}
+
+// The jobs of one program. Nothing is added unless every answer is there.
+fn replay_batch(t: &Toolchain, b: &Base, ids: &List, objects: &List, from: usize, to: usize, folder: &[u8], out: &mut Results) -> bool uses alloc,env,fs,time {
+    let imports = below(&folder,b"imports");
+    let mut c = ln_process::command(&t.replay,&folder);
+    host::arg(&mut c,b"batch");
+    host::arg(&mut c,&t.library);
+    host::arg(&mut c,&t.support);
+    host::arg(&mut c,&imports);
+    host::arg(&mut c,&b.digest);
+    for i in from..to {
+        let id = cert_text::entry(&ids,i);
+        let bytes = cert_text::entry(&objects,i);
+        let index = match ln_base::goal(&b,&id) { Some(n) => n, None => { return false; }, };
+        let digest = ln_base::goal_digest(&b,index);
+        let problem = ln_evidence::check(&bytes,&b.digest,&id,&digest);
+        let name = numbered(i-from,b"");
+        if problem.len() > 0 || !write(&folder,&name,&bytes) { return false; }
+        put_goal(&mut c,&b,index);
+    }
+    let wrong = ln_base::snapshot(&t,&b,&imports);
+    if wrong.len() > 0 { return false; }
+    let done = ln_process::run(&c,b"",0);
+    if !ln_process::is_good(&done) || done.err.len() > 0 { return false; }
+    let size = done.out.len();
+    if size == 0 || done.out[size-1] != 10 { return false; }
+    let answers = ln_process::lines(&done.out,true);
+    if cert_text::entries(&answers) != to-from { return false; }
+    for i in from..to {
+        let line = cert_text::entry(&answers,i-from);
+        let v = ln_verdict::parsed(&line);
+        add(&mut out,&v,b"",b"");
+    }
+    true
+}
+
+fn check_part(t: &Toolchain, b: &Base, ids: &List, objects: &List, from: usize, to: usize, out: &mut Results) uses alloc,env,fs,time {
+    if to-from > 1 {
+        let folder = private();
+        if folder.len() > 0 {
+            let done = replay_batch(&t,&b,&ids,&objects,from,to,&folder,&mut out);
+            ln_process::remove(&folder);
+            if done { return; }
+        }
+    }
+    // An invalid object, a failed import or an incomplete answer must not
+    // give a goal the verdict of another one. Ask for each alone.
+    for i in from..to {
+        let id = cert_text::entry(&ids,i);
+        let bytes = cert_text::entry(&objects,i);
+        let v = check(&t,&b,&id,&bytes);
+        add(&mut out,&v,b"",b"");
+    }
+}
+
+pub fn check_many(t: &Toolchain, b: &Base, ids: &List, objects: &List) -> Results uses alloc,env,fs,time {
+    let mut out = results();
+    let all = cert_text::entries(&ids);
+    let mut at = 0usize;
+    while at < all decreases all-at {
+        let end = if all-at > BATCH { at+BATCH } else { all };
+        check_part(&t,&b,&ids,&objects,at,end,&mut out);
+        at = end;
+    }
+    out
+}
+
+// The confined start of a program. Its paths are separate arguments, and no
+// path is written into the text of the profile (producer.sb).
+fn confined(t: &Toolchain, program: &[u8], scratch: &[u8], imports: &[u8]) -> Command uses alloc {
+    let mut c = ln_process::command(b"/usr/bin/sandbox-exec",&scratch);
+    define(&mut c,b"EXE={}",&program);
+    define(&mut c,b"SYSROOT={}",&t.root);
+    define(&mut c,b"PROOF={}",&t.producer);
+    define(&mut c,b"BASE={}",&imports);
+    define(&mut c,b"SCRATCH={}",&scratch);
+    host::arg(&mut c,b"-p");
+    host::arg(&mut c,&t.profile);
+    host::arg(&mut c,&program);
+    let own = cert_text::fill(b"TMPDIR={}",&scratch,b"",b"");
+    host::set(&mut c,&own);
+    c
+}
+
+fn define(c: &mut Command, template: &[u8], path: &[u8]) uses alloc {
+    let words = cert_text::fill(&template,&path,b"",b"");
+    host::arg(&mut c,b"-D");
+    host::arg(&mut c,&words);
+}
+
+// Whether the profile lets a program start here. Without arguments each
+// program answers with its fixed line and status 1 before it reads
+// anything. Every other outcome stops before a script exists, so that no
+// script can make its own failure look like this one.
+fn probe(t: &Toolchain, program: &[u8], scratch: &[u8], imports: &[u8], usage: &[u8]) -> Vec<u8> uses alloc,env,fs,time {
+    if rc_target::native() != rc_target::MACOS_ARM64 { return copy(b"W0005 producer sandbox not supported in 0.1 on this host"); }
+    let c = confined(&t,&program,&scratch,&imports);
+    let done = ln_process::run(&c,b"",120000);
+    if ln_process::is_timeout(&done.problem) { return copy(&done.problem); }
+    if done.problem.len() > 0 { return copy(&NO_START); }
+    if is(&done.err,&REFUSED) { return copy(&DENIED); }
+    if done.status != 1 || done.out.len() > 0 || !is(&done.err,&usage) { return copy(b"W0005 producer program did not start under the sandbox profile"); }
+    copy(b"")
+}
+
+// What the frontend printed about goals that a script left open. These are
+// notes for a reader and enter no digest and no decision.
+fn open_goals(printed: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let text = cert_text::lossy(&printed);
+    let all = ln_process::lines(&text,false);
+    for i in 0usize..cert_text::entries(&all) {
+        let line = cert_text::entry(&all,i);
+        let mut d = cert_value::new();
+        let mut problem: Vec<u8> = vec_new();
+        let n = cert_json::parse(&line,&mut d,&mut problem);
+        if problem.len() > 0 || n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::TABLE { continue; }
+        let kind = cert_value::find(&d,n,b"kind");
+        let data = cert_value::find(&d,n,b"data");
+        if kind == cert_value::NONE || data == cert_value::NONE || cert_value::kind(&d,kind) != cert_value::STRING { continue; }
+        if !cert_value::text_is(&d,kind,b"Tactic.unsolvedGoals") || cert_value::kind(&d,data) != cert_value::STRING { continue; }
+        let state = cert_value::text(&d,data);
+        if !rc_base::starts(&state,b"unsolved goals\n") { continue; }
+        if out.len() > 0 { byte(&mut out,0); }
+        put(&mut out,&state);
+    }
+    out
+}
+
+pub fn failure(printed: &[u8], frontend: bool) -> Vec<u8> uses alloc {
+    if !frontend && cert_text::has(&printed,b"not supported in 0.1") { return copy(b"W0006 proof requires a declaration not supported in 0.1"); }
+    copy(b"W0006 producer did not finish with a clean diagnostic log")
+}
+
+// The problem of one confined program, and its open goals.
+fn outcome(done: &Ran, frontend: bool, notes: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    // A program that the watchdog stopped keeps its own code. It is never
+    // reported like a tactic that failed.
+    if ln_process::has_code(&done.problem,b"W0009") { return copy(&NO_START); }
+    if done.problem.len() > 0 { return copy(&done.problem); }
+    if ln_process::is_clean(&done) { return copy(b""); }
+    if is(&done.err,&REFUSED) { return copy(&DENIED); }
+    if frontend { let lines = open_goals(&done.err); put(&mut notes,&lines); }
+    failure(&done.err,frontend)
+}
+
+// The theorem that a script proves. Each line of the script is in its block.
+pub fn wrapper(index: usize, script: &[u8]) -> Vec<u8> uses alloc {
+    let ordinal = numbered(index+1,b"");
+    let mut out = cert_text::fill(b"import Makoto.Proof.Auto\nimport MakotoPkg.Defs\nimport MakotoPkg.Goals\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G{} := by\n  unfold MakotoPkg.Goals.G{}\n  ",&ordinal,&ordinal,b"");
+    for i in 0usize..script.len() {
+        if script[i] == 13 && i+1 < script.len() && script[i+1] == 10 { continue; }
+        byte(&mut out,script[i]);
+        if script[i] == 10 { put(&mut out,b"  "); }
+    }
+    byte(&mut out,10);
+    out
+}
+
+struct Made { problem: Vec<u8>, notes: Vec<u8>, object: Vec<u8> }
+
+fn unmade(problem: &[u8], notes: &[u8]) -> Made uses alloc {
+    let a = copy(&problem);
+    let b = copy(&notes);
+    Made { problem: a, notes: b, object: vec_new() }
+}
+
+// The imports are beside the only directory that the programs can write.
+fn export(t: &Toolchain, b: &Base, index: usize, script: &[u8], parent: &[u8]) -> Made uses alloc,env,fs,time {
+    let imports = below(&parent,b"imports");
+    let wrong = ln_base::snapshot(&t,&b,&imports);
+    if wrong.len() > 0 { return unmade(&wrong,b""); }
+    let own = ln_process::scratch(&parent);
+    if own.len() == 0 { return unmade(&ACCESS,b""); }
+    let first = probe(&t,&t.frontend,&own,&imports,&FRONTEND);
+    if first.len() > 0 { return unmade(&first,b""); }
+    let second = probe(&t,&t.exporter,&own,&imports,&EXPORTER);
+    if second.len() > 0 { return unmade(&second,b""); }
+    let text = wrapper(index,&script);
+    if !write(&own,b"Wrapper.lean",&text) { return unmade(&ACCESS,b""); }
+    let limit = ln_process::watchdog();
+    let mut c = confined(&t,&t.frontend,&own,&imports);
+    host::arg(&mut c,&t.library);
+    host::arg(&mut c,&t.producer);
+    host::arg(&mut c,&imports);
+    host::args(&mut c,b"Wrapper Wrapper.lean Wrapper.olean");
+    let elaborated = ln_process::run(&c,b"",limit);
+    let mut notes: Vec<u8> = vec_new();
+    let a = outcome(&elaborated,true,&mut notes);
+    if a.len() > 0 { return unmade(&a,&notes); }
+    let compiled = below(&own,b"Wrapper.olean");
+    let object = below(&own,b"evidence.json");
+    let id = ln_base::goal_id(&b,index);
+    let digest = ln_base::goal_digest(&b,index);
+    let ordinal = numbered(index+1,b"");
+    let mut e = confined(&t,&t.exporter,&own,&imports);
+    host::arg(&mut e,&t.library);
+    host::arg(&mut e,&t.producer);
+    host::arg(&mut e,&imports);
+    host::arg(&mut e,&compiled);
+    host::arg(&mut e,&object);
+    host::arg(&mut e,&b.digest);
+    host::arg(&mut e,&id);
+    host::arg(&mut e,&digest);
+    host::arg(&mut e,&ordinal);
+    let exported = ln_process::run(&e,b"",limit);
+    let z = outcome(&exported,false,&mut notes);
+    if z.len() > 0 { return unmade(&z,b""); }
+    taken(&b,index,&object)
+}
+
+// Read one object that a program wrote, if it is about this goal.
+fn taken(b: &Base, index: usize, path: &[u8]) -> Made uses alloc,fs {
+    let mut m = unmade(b"",b"");
+    let wrong = ln_process::read_regular(&path,ln_evidence::LARGEST,&mut m.object);
+    if wrong.len() > 0 { return unmade(&wrong,b""); }
+    let id = ln_base::goal_id(&b,index);
+    let digest = ln_base::goal_digest(&b,index);
+    let problem = ln_evidence::check(&m.object,&b.digest,&id,&digest);
+    if problem.len() > 0 { return unmade(&problem,b""); }
+    m
+}
+
+// The kind of a problem of a producer. Only the replay can reject.
+fn failed(problem: &[u8]) -> Verdict uses alloc { ln_verdict::unfinished(&problem) }
+
+fn produce(t: &Toolchain, b: &Base, id: &[u8], script: &[u8], out: &mut Results) uses alloc,env,fs,time {
+    let index = match ln_base::goal(&b,&id) { Some(i) => i, None => { let v = failed(&UNKNOWN); add(&mut out,&v,b"",b""); return; }, };
+    let changed = ln_toolchain::check_producer(&t);
+    if changed.len() > 0 { let v = failed(&changed); add(&mut out,&v,b"",b""); return; }
+    let parent = private();
+    if parent.len() == 0 { let v = failed(&ACCESS); add(&mut out,&v,b"",b""); return; }
+    let m = export(&t,&b,index,&script,&parent);
+    ln_process::remove(&parent);
+    if m.problem.len() > 0 { let v = failed(&m.problem); add(&mut out,&v,&m.notes,b""); return; }
+    // The verdict of a fresh replay of the bytes that a caller stores.
+    let v = check(&t,&b,&id,&m.object);
+    add(&mut out,&v,b"",&m.object);
+}
+
+const FIXED: [u8; 188] = b"ukehi_auto|ukehi_arith|ukehi_bits|ukehi_compute|ukehi_finite|intros\nomega|intros\ngrind|intros\nukehi_compute|intros\nsubst_vars\nsimp_all|intros\nsubst_vars\ngrind|intros\nfirst / omega / grind|";
+
+// Only complete scripts of the tool share a process. Any other text can
+// run commands of its own, so it keeps its own directory, sandbox, imports
+// and watchdog, also beside those.
+pub fn is_fixed(script: &[u8]) -> bool {
+    let mut end = script.len();
+    while end > 0 && (script[end-1] == 10 || script[end-1] == 13) decreases end { end -= 1; }
+    if end == 0 { return false; }
+    let mut same = true;
+    let mut i = 0usize;
+    for k in 0usize..FIXED.len() {
+        if FIXED[k] == 124 {
+            if same && i == end { return true; }
+            same = true;
+            i = 0;
+            continue;
+        }
+        // A bar separates the scripts here, so theirs is written as a slash.
+        let wanted = if FIXED[k] == 47 { 124u8 } else { FIXED[k] };
+        if i >= end || script[i] != wanted { same = false; }
+        i += 1;
+    }
+    false
+}
+
+// The first `completed` exports, and the problem that stopped the next one.
+pub struct Exports { pub problem: Vec<u8>, pub problems: List, pub notes: List, pub objects: List }
+
+fn no_exports(problem: &[u8]) -> Exports uses alloc {
+    let words = copy(&problem);
+    Exports { problem: words, problems: cert_text::list(), notes: cert_text::list(), objects: cert_text::list() }
+}
+
+// The log of job n is made after job n-1 is finished, with or without a
+// proof. So after a stop by the watchdog the jobs before the last log are
+// complete. The stopped job stays open, even if it wrote its marker. The
+// caller starts the others again in a new sandbox.
+pub fn read_exports(b: &Base, folder: &[u8], ids: &List, from: usize, to: usize, done: &Ran) -> Exports uses alloc,fs {
+    let stop = ln_process::is_timeout(&done.problem);
+    if !stop && done.problem.len() > 0 { return no_exports(&done.problem); }
+    if !stop && !ln_process::is_clean(&done) { let words = failure(&done.err,true); return no_exports(&words); }
+    let completed = if stop { done.next-1 } else { to-from };
+    let mut out = no_exports(b"");
+    for i in 0usize..completed {
+        let marker = numbered(i,b".ok");
+        let path = below(&folder,&marker);
+        let finished = match host::look(&path,true) { Ok(f) => f.kind == host::REGULAR, Err(_) => false, };
+        if !finished {
+            let name = numbered(i,b".log");
+            let log = below(&folder,&name);
+            let mut printed: Vec<u8> = vec_new();
+            let _missing = ln_process::read_regular(&log,65536,&mut printed);
+            let words = failure(&printed,true);
+            let notes = open_goals(&printed);
+            cert_text::push(&mut out.problems,&words);
+            cert_text::push(&mut out.notes,&notes);
+            cert_text::push(&mut out.objects,b"");
+            continue;
+        }
+        let id = cert_text::entry(&ids,from+i);
+        let name = numbered(i,b".json");
+        let object = below(&folder,&name);
+        let m = match ln_base::goal(&b,&id) { Some(index) => taken(&b,index,&object), None => unmade(&UNKNOWN,b""), };
+        cert_text::push(&mut out.problems,&m.problem);
+        cert_text::push(&mut out.notes,b"");
+        cert_text::push(&mut out.objects,&m.object);
+    }
+    if stop {
+        cert_text::push(&mut out.problems,&done.problem);
+        cert_text::push(&mut out.notes,b"");
+        cert_text::push(&mut out.objects,b"");
+    }
+    out
+}
+
+fn export_batch(t: &Toolchain, b: &Base, ids: &List, scripts: &List, from: usize, to: usize, parent: &[u8]) -> Exports uses alloc,env,fs,time {
+    let imports = below(&parent,b"imports");
+    let wrong = ln_base::snapshot(&t,&b,&imports);
+    if wrong.len() > 0 { return no_exports(&wrong); }
+    let own = ln_process::scratch(&parent);
+    if own.len() == 0 { return no_exports(&ACCESS); }
+    // This program has both the frontend and the exporter of fixed scripts.
+    let ready = probe(&t,&t.frontend,&own,&imports,&FRONTEND);
+    if ready.len() > 0 { return no_exports(&ready); }
+    let mut c = confined(&t,&t.frontend,&own,&imports);
+    host::arg(&mut c,b"stock");
+    host::arg(&mut c,&t.library);
+    host::arg(&mut c,&t.producer);
+    host::arg(&mut c,&imports);
+    host::arg(&mut c,&b.digest);
+    for i in from..to {
+        let id = cert_text::entry(&ids,i);
+        let script = cert_text::entry(&scripts,i);
+        let index = match ln_base::goal(&b,&id) { Some(n) => n, None => { return no_exports(&UNKNOWN); }, };
+        let text = wrapper(index,&script);
+        let name = numbered(i-from,b".lean");
+        if !write(&own,&name,&text) { return no_exports(&ACCESS); }
+        put_goal(&mut c,&b,index);
+    }
+    // Each new log can renew the limit once. It has no part in accepting
+    // evidence.
+    let limit = ln_process::watchdog();
+    let done = ln_process::run_jobs(&c,limit,&own,to-from);
+    read_exports(&b,&own,&ids,from,to,&done)
+}
+
+fn exported(t: &Toolchain, b: &Base, ids: &List, scripts: &List, from: usize, to: usize) -> Exports uses alloc,env,fs,time {
+    let changed = ln_toolchain::check_producer(&t);
+    if changed.len() > 0 { return no_exports(&changed); }
+    let parent = private();
+    if parent.len() == 0 { return no_exports(&ACCESS); }
+    let e = export_batch(&t,&b,&ids,&scripts,from,to,&parent);
+    ln_process::remove(&parent);
+    e
+}
+
+fn stock(t: &Toolchain, b: &Base, ids: &List, scripts: &List, from: usize, to: usize, out: &mut Results) uses alloc,env,fs,time decreases to-from {
+    if to <= from { return; }
+    if to-from == 1 {
+        let id = cert_text::entry(&ids,from);
+        let script = cert_text::entry(&scripts,from);
+        produce(&t,&b,&id,&script,&mut out);
+        return;
+    }
+    let e = exported(&t,&b,&ids,&scripts,from,to);
+    if e.problem.len() > 0 {
+        // A job that stalls cannot keep its neighbours from their own time.
+        let half = from+(to-from)/2;
+        stock(&t,&b,&ids,&scripts,from,half,&mut out);
+        stock(&t,&b,&ids,&scripts,half,to,&mut out);
+        return;
+    }
+    let processed = cert_text::entries(&e.problems);
+    let mut chosen = cert_text::list();
+    let mut objects = cert_text::list();
+    for i in 0usize..processed {
+        if cert_text::compare_entry(&e.problems,i,b"") != 0 { continue; }
+        let id = cert_text::entry(&ids,from+i);
+        let object = cert_text::entry(&e.objects,i);
+        cert_text::push(&mut chosen,&id);
+        cert_text::push(&mut objects,&object);
+    }
+    let answers = check_many(&t,&b,&chosen,&objects);
+    let mut next = 0usize;
+    for i in 0usize..processed {
+        let problem = cert_text::entry(&e.problems,i);
+        if problem.len() > 0 { let v = failed(&problem); let notes = cert_text::entry(&e.notes,i); add(&mut out,&v,&notes,b""); continue; }
+        let object = cert_text::entry(&e.objects,i);
+        let words = cert_text::entry(&answers.problems,next);
+        let axioms = cert_text::entry(&answers.axioms,next);
+        cert_text::cell(&mut out.kinds,answers.kinds[next]);
+        cert_text::push(&mut out.problems,&words);
+        cert_text::push(&mut out.axioms,&axioms);
+        cert_text::push(&mut out.notes,b"");
+        if answers.kinds[next] == ln_verdict::ACCEPTED { cert_text::push(&mut out.objects,&object); } else { cert_text::push(&mut out.objects,b""); }
+        next += 1;
+    }
+    if processed > 0 { stock(&t,&b,&ids,&scripts,from+processed,to,&mut out); }
+}
+
+pub fn produce_many(t: &Toolchain, b: &Base, ids: &List, scripts: &List) -> Results uses alloc,env,fs,time {
+    let mut out = results();
+    let all = cert_text::entries(&ids);
+    let mut at = 0usize;
+    while at < all decreases all-at {
+        let mut end = at;
+        while end < all && end-at < BATCH decreases all-end {
+            let script = cert_text::entry(&scripts,end);
+            if !is_fixed(&script) { break; }
+            end += 1;
+        }
+        if end == at { end = at+1; }
+        stock(&t,&b,&ids,&scripts,at,end,&mut out);
+        at = end;
+    }
+    out
+}

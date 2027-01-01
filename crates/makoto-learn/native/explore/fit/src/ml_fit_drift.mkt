@@ -1,0 +1,121 @@
+use ml_extended::{exactly, ln_extended, negated};
+use ml_gamma::{digamma_pair, trigamma_pair};
+use ml_log::log1p;
+use ml_sum::{Pair, pair_add, pair_div, two_sum};
+
+/// Above it the series in `1 / a` are used.
+const LARGE: f64 = 12.0;
+
+/// `B_2k / (2 k)` for the numbers of Bernoulli.
+const DIGAMMA: [f64; 8] = [
+    0.08333333333333333,
+    -0.008333333333333333,
+    0.003968253968253968,
+    -0.004166666666666667,
+    0.007575757575757576,
+    -0.021092796092796094,
+    0.08333333333333333,
+    -0.4432598039215686,
+];
+
+const TRIGAMMA: [f64; 8] = [
+    0.16666666666666666,
+    -0.03333333333333333,
+    0.023809523809523808,
+    -0.03333333333333333,
+    0.07575757575757576,
+    -0.2531135531135531,
+    1.1666666666666667,
+    -7.092156862745098,
+];
+
+/// The polynomial `c[0] + c[1] q + ..`.
+fn horner(c: [f64; 8], q: f64) -> f64 {
+    let mut s = 0.0;
+    for i in 0..8usize {
+        s = s * q + c[7 - i];
+    }
+    s
+}
+
+/// The quotient of the difference of the polynomial between `p` and `q` by `p - q`.
+fn between(c: [f64; 8], p: f64, q: f64) -> f64 {
+    let mut s = 0.0;
+    let mut d = 0.0;
+    for i in 0..8usize {
+        d = d * p + s;
+        s = s * q + c[7 - i];
+    }
+    d
+}
+
+fn plain(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+fn small_delta(a: Pair) -> Pair {
+    pair_add(digamma_pair(a), negated(ln_extended(a)))
+}
+
+fn small_tau(a: Pair) -> Pair {
+    pair_add(trigamma_pair(a), negated(pair_div(exactly(1.0), a)))
+}
+
+pub fn delta(a: f64) -> f64 {
+    if a < LARGE {
+        return plain(small_delta(exactly(a)));
+    }
+    let p = 1.0 / a;
+    let q = p * p;
+    -0.5 * p - q * horner(DIGAMMA, q)
+}
+
+pub fn tau(a: f64) -> f64 {
+    if a < LARGE {
+        return plain(small_tau(exactly(a)));
+    }
+    let p = 1.0 / a;
+    let q = p * p;
+    q * (0.5 + p * horner(TRIGAMMA, q))
+}
+
+pub fn drift(a: f64, x: f64) -> f64 {
+    if a < LARGE {
+        return plain(pair_add(small_delta(two_sum(a, x)), negated(small_delta(exactly(a)))));
+    }
+    let p = 1.0 / a;
+    let q = 1.0 / (a + x);
+    // `p - q`, and the difference of the squares.
+    let d = x * p * q;
+    let e = d * (p + q);
+    // The polynomial is `q^2 horner(q^2)`.
+    let rest = horner(DIGAMMA, p * p) + q * q * between(DIGAMMA, p * p, q * q);
+    0.5 * d + e * rest
+}
+
+pub fn drift_of_tau(a: f64, x: f64) -> f64 {
+    if a < LARGE {
+        return plain(pair_add(small_tau(two_sum(a, x)), negated(small_tau(exactly(a)))));
+    }
+    let p = 1.0 / a;
+    let q = 1.0 / (a + x);
+    let d = x * p * q;
+    let e = d * (p + q);
+    let cubes = d * (p * p + p * q + q * q);
+    let c = horner(TRIGAMMA, p * p);
+    -0.5 * e - cubes * c - q * q * q * e * between(TRIGAMMA, p * p, q * q)
+}
+
+pub fn gap(u: f64) -> f64 {
+    if u > 0.4 || u < -0.3 {
+        return u - log1p(u);
+    }
+    // `ln(1 + u) = 2 (w + w^3 / 3 + w^5 / 5 + ..)`.
+    let w = u / (2.0 + u);
+    let q = w * w;
+    let mut s = 0.0;
+    for i in 0..14usize {
+        s = s * q + 1.0 / ((29 - 2 * i) as f64);
+    }
+    u * w - 2.0 * w * q * s
+}

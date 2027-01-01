@@ -1,0 +1,187 @@
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::write_row;
+use ml_model_frame::is_shaped;
+use ml_model_search::{Search, advance, begin};
+use ml_model_standard::{recover, standard};
+use ml_real::{INFINITY, ldexp};
+use ml_vec::{copied, filled, push};
+use ml_vector::{largest_abs, norm};
+
+pub fn defaults() -> Options {
+    Options {
+        alpha: 1.0,
+        standardize: true,
+        tolerance: 1.0e-9,
+        limit: 10000,
+        count: 100,
+        ratio: None,
+        constancy: None,
+    }
+}
+
+fn count_nonzero(b: &[f64]) -> usize
+    ensures result <= b.len()
+{
+    let mut n: usize = 0;
+    for j in 0..b.len()
+        invariant n <= j
+    {
+        if b[j] != 0.0 {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+pub fn fit_at(x: &Matrix, y: &[f64], weights: &[f64], lambdas: &[f64], options: &Options) -> Result<
+    Path,
+    Error,
+> {
+    if !(options.alpha >= 0.0 && options.alpha <= 1.0) || !(options.tolerance > 0.0) {
+        return Err(Error::Domain);
+    }
+    for i in 0..lambdas.len() {
+        if !(lambdas[i] >= 0.0 && lambdas[i] < INFINITY) {
+            return Err(Error::Domain);
+        }
+    }
+    let data = standard(&x, &y, &weights, options.standardize, options.constancy)?;
+    let mut s = begin(data)?;
+    let f = follow(&mut s, &lambdas, &options)?;
+    checked(f, lambdas.len(), x.cols)
+}
+
+/// The path when its parts belong together.
+fn checked(f: Path, m: usize, p: usize) -> Result<Path, Error>
+    ensures match result {
+        Ok(g) => traced(g, m as int, p as int),
+        Err(_) => true,
+    }
+{
+    if !is_shaped(&f.coefficients, m, p) || f.lambdas.len() != m || f.nonzero.len() != m {
+        return Err(Error::Shape);
+    }
+    if f.residual_squares.len() != m || f.r_squared.len() != m || f.iterations.len() != m {
+        return Err(Error::Shape);
+    }
+    if f.violations.len() != m || f.converged.len() != m {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+/// The exponent of the response when it is one of a frame.
+fn response_exponent(s: &Search) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    let e = s.data.response_exponent;
+    if e >= -1000 && e <= 1000 { e } else { 0 }
+}
+
+fn follow(s: &mut Search, lambdas: &[f64], o: &Options) -> Result<Path, Error>
+    uses alloc
+{
+    let m = lambdas.len();
+    let p = s.data.columns;
+    let mut out = Path {
+        lambdas: copied(&lambdas)?,
+        coefficients: zeros(m, p)?,
+        nonzero: vec_new(),
+        residual_squares: vec_new(),
+        r_squared: vec_new(),
+        iterations: vec_new(),
+        violations: vec_new(),
+        converged: vec_new(),
+        largest: largest_of(&s, o.alpha),
+        constant: s.data.constant,
+    };
+    let mut row = filled(p, 0.0)?;
+    let whole = norm(&s.data.y);
+    let mut last = 0.0;
+    let e = response_exponent(&s);
+    for i in 0..m {
+        let one = ldexp(lambdas[i] * o.alpha, -e);
+        let two = lambdas[i] * (1.0 - o.alpha);
+        let done = advance(&mut s, one, two, last, o.tolerance, o.limit)?;
+        last = one;
+        recover(&s.data, &s.b, &mut row);
+        if !is_shaped(&out.coefficients, m, p) || row.len() != p {
+            return Err(Error::Shape);
+        }
+        write_row(&mut out.coefficients.data, m, p, i, &row);
+        let left = norm(&s.r);
+        push(&mut out.nonzero, count_nonzero(&s.b))?;
+        push(&mut out.residual_squares, ldexp(left, e) * ldexp(left, e) * s.data.weight)?;
+        push(&mut out.r_squared, 1.0 - left / whole * (left / whole))?;
+        push(&mut out.iterations, done.sweeps)?;
+        push(&mut out.violations, done.violation)?;
+        push(&mut out.converged, done.violation <= o.tolerance)?;
+    }
+    Ok(out)
+}
+
+/// The least `lambda` for which every coordinate is 0. 2^-48 of the norm of the response is
+/// more than the rounding of the slopes.
+fn largest_of(s: &Search, alpha: f64) -> f64 {
+    if s.top == 0.0 {
+        return 0.0;
+    }
+    let e = response_exponent(&s);
+    let mut least = INFINITY;
+    for j in 0..s.data.factors.len() {
+        least = if s.data.factors[j] < least { s.data.factors[j] } else { least };
+    }
+    let margin = 3.552713678800501e-15 * largest_abs(&s.slopes) / least;
+    ldexp((s.top * (1.0 + 3.552713678800501e-15) + margin) / alpha, e)
+}
+
+pub fn path(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<Path, Error> {
+    let f = whole_path(&x, &y, &weights, &options)?;
+    let m = f.lambdas.len();
+    checked(f, m, x.cols)
+}
+
+/// The path before its lengths are tested.
+fn whole_path(x: &Matrix, y: &[f64], weights: &[f64], o: &Options) -> Result<Path, Error>
+    uses alloc
+{
+    if !(o.alpha > 0.0 && o.alpha <= 1.0) || !(o.tolerance > 0.0) {
+        return Err(Error::Domain);
+    }
+    let ratio = match o.ratio {
+        Some(v) => v,
+        None => if x.rows > x.cols { 1.0e-4 } else { 1.0e-2 },
+    };
+    if !(ratio > 0.0 && ratio < 1.0) {
+        return Err(Error::Domain);
+    }
+    let data = standard(&x, &y, &weights, o.standardize, o.constancy)?;
+    let mut s = begin(data)?;
+    let lambdas = spaced(largest_of(&s, o.alpha), ratio, o.count)?;
+    follow(&mut s, &lambdas, &o)
+}
+
+/// `count` values from `first` to `first ratio`, each the same share of the one before.
+fn spaced(first: f64, ratio: f64, count: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let step = ml_log::ln(ratio);
+    for i in 0..count {
+        let v = if i == 0 {
+            first
+        } else {
+            first * ml_exp::exp(step * (i as% f64 / (count - 1) as% f64))
+        };
+        push(&mut out, v)?;
+    }
+    Ok(out)
+}
+
+pub fn predict(f: &Path, x: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&f.coefficients) {
+        return Err(Error::Shape);
+    }
+    let turned = ml_matrix::transposed(&f.coefficients)?;
+    ml_matrix_product::multiply(&x, &turned)
+}

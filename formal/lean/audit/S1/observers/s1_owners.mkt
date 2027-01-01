@@ -1,0 +1,343 @@
+// The random functions of data_goal.md on values that own boxes. The two ends
+// of a branch hold the same of them, and a loop moves none.
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+use s1_build::BOOL;
+use s1_build::BOX;
+use s1_build::Fun;
+use s1_build::I32;
+use s1_build::OPTION;
+use s1_build::OWN;
+use s1_build::PAIR;
+use s1_build::Types;
+use s1_build::among;
+use s1_build::put_place;
+use so_random::Random;
+
+const FUEL: usize = 20;
+
+struct Owners {
+    dice: Random,
+    f: Fun,
+    // The four types of owned values, `Box<i32>` first.
+    kinds: Vec<usize>,
+    // The locals that hold a complete value, and a mutable one of each type.
+    live: Vec<usize>,
+    spare: Vec<usize>,
+    n: usize,
+    x: usize,
+}
+
+fn below(g: &mut Owners, n: usize) -> usize { so_random::below(&mut g.dice,n) }
+fn chance(g: &mut Owners, percent: usize) -> bool { so_random::chance(&mut g.dice,percent) }
+fn put_local(g: &Owners, out: &mut Vec<u8>, l: usize) uses alloc { s1_build::put_local(&mut out,&g.f,l); }
+fn temp(g: &mut Owners, t: &Types, k: usize) -> usize uses alloc { s1_build::temp(&mut g.f,&t,k) }
+fn type_of(g: &Owners, l: usize) -> usize { g.f.types[l] }
+fn copied(list: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..list.len() { append_index(&mut out,list[i]); }
+    out
+}
+const NONE: usize = 1000000;
+
+// One of the live locals: any, one of a type, or one that is no `Option`.
+const ANY: usize = 1000001;
+const OPEN: usize = 1000002;
+const SOLID: usize = 1000003;
+fn fits(g: &Owners, t: &Types, l: usize, what: usize) -> bool {
+    let k = type_of(&g,l);
+    if what == ANY { return true; }
+    if what == OPEN { return t.form[k] == OPTION; }
+    if what == SOLID { return t.form[k] != OPTION; }
+    k == what
+}
+fn chosen(g: &mut Owners, all: &[usize]) -> usize { if all.len() == 0 { return NONE; } let k = below(&mut g,all.len()); all[k] }
+fn find(g: &mut Owners, t: &Types, what: usize) -> usize uses alloc {
+    let mut all: Vec<usize> = vec_new();
+    for i in 0usize..g.live.len() { if fits(&g,&t,g.live[i],what) { append_index(&mut all,g.live[i]); } }
+    chosen(&mut g,&all)
+}
+fn own_variables(g: &Owners, t: &Types, what: usize) -> Vec<usize> uses alloc {
+    let mut all: Vec<usize> = vec_new();
+    for i in 0usize..g.live.len() { if among(&g.spare,g.live[i]) && fits(&g,&t,g.live[i],what) { append_index(&mut all,g.live[i]); } }
+    all
+}
+fn gone(g: &mut Owners, l: usize) uses alloc {
+    let mut rest: Vec<usize> = vec_new();
+    for i in 0usize..g.live.len() { if g.live[i] != l { append_index(&mut rest,g.live[i]); } }
+    g.live = rest;
+}
+
+// An integer inside a value.
+fn cell(g: &Owners, t: &Types, l: usize, second: bool) -> Vec<u8> uses alloc {
+    let mut q: Vec<u8> = vec_new();
+    let k = type_of(&g,l);
+    put_local(&g,&mut q,l);
+    if k == OWN { if second { put(&mut q,b" .1"); } else { put(&mut q,b" .0 *"); } }
+    else if t.form[k] == BOX && t.of[k] == PAIR { put(&mut q,b" * .0"); }
+    else { put(&mut q,b" *"); }
+    q
+}
+fn number(g: &mut Owners) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if chance(&mut g,25) {
+        let k = below(&mut g,9);
+        if k < 4 { put(&mut out,b"-"); put_number((4-k) as u64,&mut out); } else { put_number((k-4) as u64,&mut out); }
+        put(&mut out,b"i32");
+    } else if below(&mut g,2) == 0 { put_local(&g,&mut out,g.n); } else { put_local(&g,&mut out,g.x); }
+    out
+}
+fn put_let(g: &Owners, l: usize, out: &mut Vec<u8>) uses alloc { put(&mut out,b" (let "); put_local(&g,&mut out,l); put(&mut out,b" "); }
+fn put_store(q: &[u8], v: &[u8], out: &mut Vec<u8>) uses alloc { put(&mut out,b" (store "); put_place(&mut out,&q); put(&mut out,b" "); put(&mut out,&v); put(&mut out,b")"); }
+fn store_x(g: &Owners, l: usize, out: &mut Vec<u8>) uses alloc { put(&mut out,b" (store "); put_local(&g,&mut out,g.x); put(&mut out,b" "); put_local(&g,&mut out,l); put(&mut out,b")"); }
+fn put_moved(g: &Owners, l: usize, out: &mut Vec<u8>) uses alloc { put(&mut out,b"(move "); put_local(&g,&mut out,l); put(&mut out,b")"); }
+fn put_drop(g: &Owners, l: usize, out: &mut Vec<u8>) uses alloc { put(&mut out,b" (drop "); put_local(&g,&mut out,l); put(&mut out,b")"); }
+
+fn read(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let l = find(&mut g,&t,SOLID);
+    if l == NONE { return; }
+    let second = chance(&mut g,40);
+    let q = cell(&g,&t,l,second);
+    let a = temp(&mut g,&t,I32);
+    let b = temp(&mut g,&t,I32);
+    let v = number(&mut g);
+    let k = below(&mut g,4);
+    put_let(&g,a,&mut out);
+    put(&mut out,b"(load ");
+    put_place(&mut out,&q);
+    put(&mut out,b"))");
+    put_let(&g,b,&mut out);
+    put(&mut out,b"(");
+    core_types::put_word(b"+ - +% /",k as u64,&mut out);
+    put(&mut out,b" ");
+    put_local(&g,&mut out,a);
+    put(&mut out,b" ");
+    put(&mut out,&v);
+    put(&mut out,b"))");
+    store_x(&g,b,&mut out);
+}
+fn write(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let all = own_variables(&g,&t,SOLID);
+    let l = chosen(&mut g,&all);
+    if l == NONE { return; }
+    let second = chance(&mut g,40);
+    let q = cell(&g,&t,l,second);
+    let v = number(&mut g);
+    put_store(&q,&v,&mut out);
+}
+// A move of a whole value to an empty local.
+fn shift(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let l = find(&mut g,&t,ANY);
+    if l == NONE { return; }
+    for i in 0usize..g.spare.len() {
+        let m = g.spare[i];
+        if among(&g.live,m) || type_of(&g,m) != type_of(&g,l) { continue; }
+        put(&mut out,b" (store ");
+        put_local(&g,&mut out,m);
+        put(&mut out,b" ");
+        put_moved(&g,l,&mut out);
+        put(&mut out,b")");
+        gone(&mut g,l);
+        append_index(&mut g.live,m);
+        return;
+    }
+}
+fn opened(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let first = g.kinds[0];
+    let l = find(&mut g,&t,first);
+    if l == NONE { return; }
+    let a = temp(&mut g,&t,I32);
+    put_let(&g,a,&mut out);
+    put(&mut out,b"(unbox ");
+    put_moved(&g,l,&mut out);
+    put(&mut out,b"))");
+    store_x(&g,a,&mut out);
+    gone(&mut g,l);
+}
+fn joined(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let first = g.kinds[0];
+    let l = find(&mut g,&t,first);
+    if l == NONE { return; }
+    let a = temp(&mut g,&t,OWN);
+    let v = number(&mut g);
+    put_let(&g,a,&mut out);
+    put(&mut out,b"(struct main::Own ");
+    put_moved(&g,l,&mut out);
+    put(&mut out,b" ");
+    put(&mut out,&v);
+    put(&mut out,b"))");
+    gone(&mut g,l);
+    append_index(&mut g.live,a);
+}
+// One part leaves and another takes its place.
+fn replaced(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let first = g.kinds[0];
+    let b = find(&mut g,&t,first);
+    let all = own_variables(&g,&t,OWN);
+    if b == NONE || all.len() == 0 { return; }
+    let l = chosen(&mut g,&all);
+    let mut q: Vec<u8> = vec_new();
+    let mut v: Vec<u8> = vec_new();
+    put_local(&g,&mut q,l);
+    put(&mut q,b" .0");
+    put_moved(&g,b,&mut v);
+    put(&mut out,b" (drop ");
+    put_place(&mut out,&q);
+    put(&mut out,b")");
+    put_store(&q,&v,&mut out);
+    gone(&mut g,b);
+}
+// The drops that one end of a branch needs before both hold the same.
+fn settle(g: &Owners, live: &[usize], both: &[usize], out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..live.len() { if !among(&both,live[i]) { put_drop(&g,live[i],&mut out); } }
+}
+fn branch(g: &mut Owners, t: &Types, depth: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let open = find(&mut g,&t,OPEN);
+    let before = copied(&g.live);
+    let mut yes: Vec<u8> = vec_new();
+    let mut no: Vec<u8> = vec_new();
+    let mut b = NONE;
+    if open != NONE {
+        gone(&mut g,open);
+        b = s1_build::local(&mut g.f,119,&t,g.kinds[0]);
+        append_index(&mut g.live,b);
+    }
+    let one = 1+below(&mut g,3);
+    for i in 0usize..one { part(&mut g,&t,depth-1,&mut yes,fuel-1); }
+    let first = copied(&g.live);
+    g.live = before;
+    if open != NONE { gone(&mut g,open); }
+    let two = 1+below(&mut g,3);
+    for i in 0usize..two { part(&mut g,&t,depth-1,&mut no,fuel-1); }
+    let second = copied(&g.live);
+    let mut both: Vec<usize> = vec_new();
+    for i in 0usize..first.len() { if among(&second,first[i]) { append_index(&mut both,first[i]); } }
+    settle(&g,&first,&both,&mut yes);
+    settle(&g,&second,&both,&mut no);
+    g.live = both;
+    if open != NONE {
+        put(&mut out,b" (switch ");
+        put_moved(&g,open,&mut out);
+        put(&mut out,b" ((bind 1 ");
+        put_local(&g,&mut out,b);
+        put(&mut out,b")");
+        put(&mut out,&yes);
+        put(&mut out,b") (none");
+        put(&mut out,&no);
+        put(&mut out,b"))");
+        return;
+    }
+    let c = temp(&mut g,&t,BOOL);
+    let v = number(&mut g);
+    put_test(&g,c,&v,&mut out);
+    put(&mut out,b" (if ");
+    put_local(&g,&mut out,c);
+    put(&mut out,b" (");
+    put(&mut out,&yes);
+    put(&mut out,b") (");
+    put(&mut out,&no);
+    put(&mut out,b"))");
+}
+// (let c (< x v))
+fn put_test(g: &Owners, c: usize, v: &[u8], out: &mut Vec<u8>) uses alloc {
+    put_let(&g,c,&mut out);
+    put(&mut out,b"(< ");
+    put_local(&g,&mut out,g.x);
+    put(&mut out,b" ");
+    put(&mut out,&v);
+    put(&mut out,b"))");
+}
+fn cycle(g: &mut Owners, t: &Types, out: &mut Vec<u8>) uses alloc {
+    let mut body: Vec<u8> = vec_new();
+    let count = 1+below(&mut g,3);
+    for i in 0usize..count { if chance(&mut g,50) { read(&mut g,&t,&mut body); } else { write(&mut g,&t,&mut body); } }
+    let c = temp(&mut g,&t,BOOL);
+    let v = number(&mut g);
+    put(&mut out,b" (while (");
+    put_test(&g,c,&v,&mut out);
+    put(&mut out,b") ");
+    put_local(&g,&mut out,c);
+    put(&mut out,b" ((<= -9 (lift ");
+    put_local(&g,&mut out,g.x);
+    put(&mut out,b"))) ((- 9 (lift ");
+    put_local(&g,&mut out,g.x);
+    put(&mut out,b")))");
+    put(&mut out,&body);
+    put(&mut out,b")");
+}
+fn part(g: &mut Owners, t: &Types, depth: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = below(&mut g,if depth > 0 { 11usize } else { 8usize });
+    if k < 2 { read(&mut g,&t,&mut out); }
+    else if k == 2 { write(&mut g,&t,&mut out); }
+    else if k == 3 { shift(&mut g,&t,&mut out); }
+    else if k == 4 { opened(&mut g,&t,&mut out); }
+    else if k == 5 { joined(&mut g,&t,&mut out); }
+    else if k == 6 { replaced(&mut g,&t,&mut out); }
+    else if k == 7 { let l = find(&mut g,&t,ANY); if l != NONE { put_drop(&g,l,&mut out); gone(&mut g,l); } }
+    else if k < 10 { branch(&mut g,&t,depth,&mut out,fuel-1); }
+    else { cycle(&mut g,&t,&mut out); }
+}
+
+fn low(e: &[u8], out: &mut Vec<u8>) uses alloc { put(&mut out,b"(<= 0 (lift (field "); put(&mut out,&e); put(&mut out,b" 1 i32))))"); }
+// Every parameter but the first holds a value. The state of the draws goes in
+// and comes out.
+pub fn function(dice: &mut Random, t: &mut Types, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut kinds: Vec<usize> = vec_new();
+    let one = s1_build::boxed(&mut t,I32);
+    append_index(&mut kinds,one);
+    append_index(&mut kinds,s1_build::boxed(&mut t,PAIR));
+    append_index(&mut kinds,OWN);
+    append_index(&mut kinds,s1_build::option(&mut t,one));
+    let fun = s1_build::empty();
+    let mut g = Owners { dice: Random { s: dice.s }, f: fun, kinds: kinds, live: vec_new(), spare: vec_new(), n: 0, x: 0 };
+    let out = built(&mut g,&t,&name);
+    dice.s = g.dice.s;
+    out
+}
+fn built(g: &mut Owners, t: &Types, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut answer = I32;
+    if !chance(&mut g,50) { let k = below(&mut g,4); answer = g.kinds[k]; }
+    g.n = s1_build::param(&mut g.f,110,&t,I32,b"");
+    for i in 0usize..4 {
+        let mut k = answer;
+        if i > 0 || answer == I32 { let which = below(&mut g,4); k = g.kinds[which]; }
+        let l = s1_build::param(&mut g.f,97+(i as u8),&t,k,b"");
+        append_index(&mut g.live,l);
+    }
+    for i in 0usize..4 { let l = s1_build::local_mut(&mut g.f,112+(i as u8),&t,g.kinds[i]); append_index(&mut g.spare,l); }
+    g.x = s1_build::local_mut(&mut g.f,120,&t,I32);
+    let mut says: Vec<u8> = vec_new();
+    put(&mut says,b" (requires (< (lift n) 100))");
+    for i in 0usize..4 {
+        let l = g.live[i];
+        if type_of(&g,l) != OWN { continue; }
+        let mut e: Vec<u8> = vec_new();
+        put_local(&g,&mut e,l);
+        put(&mut says,b" (requires ");
+        low(&e,&mut says);
+    }
+    if answer == I32 { put(&mut says,b" (ensures (<= (lift result) 100))"); }
+    else if answer == OWN { put(&mut says,b" (ensures "); low(b"result",&mut says); }
+    put(&mut g.f.clauses,&says);
+    let mut code: Vec<u8> = vec_new();
+    store_x(&g,g.n,&mut code);
+    let count = 3+below(&mut g,6);
+    for i in 0usize..count { part(&mut g,&t,2,&mut code,FUEL); }
+    let r = if answer == I32 { NONE } else { find(&mut g,&t,answer) };
+    // Without a value of the type the end is out of reach.
+    if r == NONE && answer != I32 { put(&mut code,b" (unreachable)"); }
+    else {
+        for i in 0usize..g.live.len() { if g.live[i] != r { put_drop(&g,g.live[i],&mut code); } }
+        put(&mut code,b" (return ");
+        if r == NONE { put_local(&g,&mut code,g.x); } else { put_moved(&g,r,&mut code); }
+        put(&mut code,b")");
+    }
+    s1_build::finish(&g.f,&name,answer,&t,false,&code)
+}

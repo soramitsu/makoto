@@ -1,0 +1,72 @@
+// Check all private epoch, context digest, roster and relationship results.
+// No pairing operation or cryptographic proof verification runs here.
+// packages: iroha_data_model
+// append: epoch_boundary epoch_boundary_access
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
+
+fn main() -> u8 uses io, alloc {
+    let mut epoch = probe::calls();
+    let mut related = probe::calls();
+    let mut hash = probe::calls();
+    let mut roster = probe::calls();
+    let mut valid: usize = 0;
+    let mut bad_epoch: usize = 0;
+    let mut bad_roster: usize = 0;
+    let mut unrelated: usize = 0;
+    let mut proofs: usize = 0;
+    let mut cases = probe::cases(2097152);
+    while probe::more(&cases) {
+        let mode = probe::token(&mut cases);
+        let label = probe::token(&mut cases);
+        let data = probe::octets(&mut cases);
+        let current = probe::octets(&mut cases);
+        let upcoming = probe::octets(&mut cases);
+        if data.len() < 11772 || data.len() > 11774 { probe::refuse(&mut cases); }
+        if current.len() != 902 || upcoming.len() != 902 { probe::refuse(&mut cases); }
+        if probe::complete(&cases) {
+            if equal(&mode, b"epoch") {
+                bad_epoch += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, false));
+            } else if equal(&mode, b"roster") {
+                bad_roster += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &upcoming, false));
+            } else if equal(&mode, b"related") {
+                unrelated += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &current, true));
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut related, epoch_boundary::related_is(&data, &current, &upcoming, false));
+            } else if equal(&mode, b"valid") {
+                valid += 1;
+                // One span is a byte too long for the fixed context buffer.
+                if equal(&label, b"activate") {
+                    probe::record(&mut hash, epoch_boundary::context_refused(&data, 1, 8154));
+                }
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &current, true));
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut related, epoch_boundary::related_is(&data, &current, &upcoming, true));
+                probe::record(&mut hash, epoch_boundary::context_is(&data, &current));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &current, true));
+                probe::record(&mut hash, epoch_boundary::context_is(&data, &upcoming));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &upcoming, true));
+            } else if equal(&mode, b"proof") {
+                proofs += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut hash, epoch_boundary::context_is(&data, &upcoming));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &upcoming, true));
+            } else {
+                probe::refuse(&mut cases);
+            }
+        }
+    }
+    if valid != 3 || bad_epoch != 11 || bad_roster != 10 || unrelated != 2 || proofs != 1 {
+        probe::refuse(&mut cases);
+    }
+    let a = probe::report(&hash, b"epoch_boundary::context_hash");
+    let b = probe::report(&epoch, b"epoch_boundary::epoch");
+    let c = probe::report(&related, b"epoch_boundary::related");
+    let d = probe::report(&roster, b"epoch_boundary::roster");
+    probe::status(&cases, a && b && c && d)
+}

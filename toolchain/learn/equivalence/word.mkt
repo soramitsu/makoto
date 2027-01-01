@@ -1,0 +1,241 @@
+// Checked Core scalars, least significant bit first. Every bit and fault
+// is a root in the caller's BDD. None leaves the comparison unresolved.
+use bdd::Bdd;
+
+// Ordinals of the extended Core UnOp and BinOp declarations.
+pub const NEG: usize = 0;
+pub const NOT: usize = 1;
+pub const BIT_NOT: usize = 2;
+
+pub const ADD: usize = 0;
+pub const SUB: usize = 1;
+pub const MUL: usize = 2;
+pub const ADD_WRAP: usize = 3;
+pub const SUB_WRAP: usize = 4;
+pub const MUL_WRAP: usize = 5;
+pub const DIV: usize = 6;
+pub const REM: usize = 7;
+pub const SHL: usize = 8;
+pub const SHL_WRAP: usize = 9;
+pub const SHR: usize = 10;
+pub const BIT_AND: usize = 11;
+pub const BIT_OR: usize = 12;
+pub const BIT_XOR: usize = 13;
+pub const EQ: usize = 14;
+pub const NE: usize = 15;
+pub const LT: usize = 16;
+pub const LE: usize = 17;
+pub const GT: usize = 18;
+pub const GE: usize = 19;
+
+// Only intermediate products and left shifts use more than 128 bits.
+#[derive(Copy)]
+pub struct Word {
+    pub bits: [usize;256],
+    pub width: usize,
+    pub signed: bool,
+}
+
+#[derive(Copy)]
+pub struct Computed {
+    pub word: Word,
+    pub fault: usize,
+}
+
+fn supported(width: usize, signed: bool) -> bool {
+    (width == 1 && !signed) || width == 8 || width == 16
+        || width == 32 || width == 64 || width == 128
+}
+
+fn zero(width: usize, signed: bool) -> Word {
+    Word { bits: [0usize;256], width: width, signed: signed }
+}
+
+fn boolean(bit: usize) -> Word {
+    let mut out = zero(1,false);
+    out.bits[0] = bit;
+    out
+}
+
+pub fn input(b: &mut Bdd, local: usize, width: usize, signed: bool) -> Option<Word> uses alloc {
+    if !supported(width,signed) || local > 4294967295 { return None; }
+    let mut out = zero(width,signed);
+    for i in 0usize..width {
+        let id = bdd::variable(&mut b,local,i)?;
+        out.bits[i] = id;
+    }
+    Some(out)
+}
+
+// Raw constants are already encoded as exactly width bits. For a signed
+// Core literal, validate the mathematical value before encoding it.
+pub fn constant(raw: u128, width: usize, signed: bool) -> Option<Word> {
+    if !supported(width,signed) || (width < 128 && (raw >> (width as u32)) != 0) {
+        return None;
+    }
+    let mut out = zero(width,signed);
+    for i in 0usize..width { out.bits[i] = ((raw >> (i as u32)) & 1) as usize; }
+    Some(out)
+}
+
+pub fn literal(decimal: &[u8], width: usize, signed: bool) -> Option<Word> {
+    if !supported(width,signed) { return None; }
+    if !signed {
+        let raw = std::decimal::parse_u128(&decimal)?;
+        return constant(raw,width,false);
+    }
+    let value = std::decimal::parse_i128(&decimal)?;
+    let shift = (128-width) as u32;
+    if value < (i128::MIN >> shift) || value > (i128::MAX >> shift) { return None; }
+    constant((value as% u128) & (u128::MAX >> shift),width,true)
+}
+
+fn bit(x: &Word, i: usize) -> usize {
+    if i < x.width { x.bits[i] } else if x.signed { x.bits[x.width-1] } else { bdd::ZERO }
+}
+
+fn resize(x: &Word, width: usize, signed: bool) -> Word {
+    let mut out = zero(width,signed);
+    for i in 0usize..width { out.bits[i] = bit(&x,i); }
+    out
+}
+
+// Extend both values by one more bit to distinguish equal low bits
+// with different signs, even for a 256-bit intermediate product.
+fn differs(b: &mut Bdd, x: &Word, y: &Word) -> Option<usize> uses alloc {
+    let width = if x.width > y.width { x.width } else { y.width };
+    let mut diff = bdd::ZERO;
+    for i in 0usize..width+1 {
+        let changed = bdd::bxor(&mut b,bit(&x,i),bit(&y,i))?;
+        let combined = bdd::bor(&mut b,diff,changed)?;
+        diff = combined;
+    }
+    Some(diff)
+}
+
+fn convert(b: &mut Bdd, x: &Word, width: usize, signed: bool, wrapping: bool)
+        -> Option<Computed> uses alloc {
+    let out = resize(&x,width,signed);
+    if wrapping { return Some(Computed { word: out, fault: bdd::ZERO }); }
+    let overflow = differs(&mut b,&x,&out)?;
+    Some(Computed { word: out, fault: overflow })
+}
+
+pub fn cast(b: &mut Bdd, x: &Word, width: usize, signed: bool, wrapping: bool)
+        -> Option<Computed> uses alloc {
+    if !supported(x.width,x.signed) || !supported(width,signed) { return None; }
+    convert(&mut b,&x,width,signed,wrapping)
+}
+
+// Complement the subtrahend and start with carry one. A signed result
+// overflows exactly when the carries into and out of the sign bit differ.
+fn add(b: &mut Bdd, x: &Word, y: &Word, subtract: bool) -> Option<Computed> uses alloc {
+    let mut out = zero(x.width,x.signed);
+    let initial = if subtract { bdd::ONE } else { bdd::ZERO };
+    let mut carry = initial;
+    let mut incoming = initial;
+    for i in 0usize..x.width {
+        incoming = carry;
+        let v = bdd::bxor(&mut b,y.bits[i],initial)?;
+        let propagate = bdd::bxor(&mut b,x.bits[i],v)?;
+        let value = bdd::bxor(&mut b,propagate,carry)?;
+        out.bits[i] = value;
+        let generated = bdd::band(&mut b,x.bits[i],v)?;
+        let passed = bdd::band(&mut b,propagate,carry)?;
+        let next = bdd::bor(&mut b,generated,passed)?;
+        carry = next;
+    }
+    let previous = if x.signed { incoming } else { initial };
+    let flag = bdd::bxor(&mut b,previous,carry)?;
+    Some(Computed { word: out, fault: flag })
+}
+
+pub fn unary(b: &mut Bdd, op: usize, x: &Word) -> Option<Computed> uses alloc {
+    if !supported(x.width,x.signed) { return None; }
+    let mut out = zero(x.width,x.signed);
+    if op == NEG { return add(&mut b,&out,&x,true); }
+    if op != NOT && op != BIT_NOT { return None; }
+    for i in 0usize..x.width {
+        let id = bdd::invert(&mut b,x.bits[i])?;
+        out.bits[i] = id;
+    }
+    Some(Computed { word: out, fault: bdd::ZERO })
+}
+
+// Sign-extend both operands to the full product width before forming
+// the partial products. Only the final narrowing can fault.
+fn multiply(b: &mut Bdd, x: &Word, y: &Word, wrapping: bool) -> Option<Computed> uses alloc {
+    let width = if wrapping { x.width } else { 2*x.width };
+    let mut product = zero(width,x.signed);
+    for i in 0usize..width {
+        let factor = bit(&y,i);
+        if factor == bdd::ZERO { continue; }
+        let mut row = zero(width,x.signed);
+        for j in i..width {
+            let id = bdd::band(&mut b,factor,bit(&x,j-i))?;
+            row.bits[j] = id;
+        }
+        let sum = add(&mut b,&product,&row,false)?;
+        product = sum.word;
+    }
+    convert(&mut b,&product,x.width,x.signed,wrapping)
+}
+
+fn shift(b: &mut Bdd, op: usize, x: &Word, y: &Word) -> Option<Computed> uses alloc {
+    let mut amount = 0usize;
+    for i in 0usize..y.width {
+        let digit = y.bits[y.width-1-i];
+        if digit > bdd::ONE { return None; }
+        amount = 2*amount+digit;
+        if amount >= x.width { return None; }
+    }
+    if op == SHR {
+        let mut out = zero(x.width,x.signed);
+        for i in 0usize..x.width { out.bits[i] = bit(&x,i+amount); }
+        return Some(Computed { word: out, fault: bdd::ZERO });
+    }
+    let mut wide = zero(x.width+amount,x.signed);
+    for i in 0usize..x.width { wide.bits[i+amount] = x.bits[i]; }
+    convert(&mut b,&wide,x.width,x.signed,op == SHL_WRAP)
+}
+
+fn less(b: &mut Bdd, x: &Word, y: &Word) -> Option<usize> uses alloc {
+    let delta = add(&mut b,&x,&y,true)?;
+    if !x.signed { return Some(delta.fault); }
+    bdd::bxor(&mut b,delta.word.bits[x.width-1],delta.fault)
+}
+
+pub fn binary(b: &mut Bdd, op: usize, x: &Word, y: &Word) -> Option<Computed> uses alloc {
+    if !supported(x.width,x.signed) || !supported(y.width,y.signed) { return None; }
+    if op == SHL || op == SHL_WRAP || op == SHR { return shift(&mut b,op,&x,&y); }
+    if x.width != y.width || x.signed != y.signed { return None; }
+    if op == ADD || op == SUB || op == ADD_WRAP || op == SUB_WRAP {
+        let mut sum = add(&mut b,&x,&y,op == SUB || op == SUB_WRAP)?;
+        if op == ADD_WRAP || op == SUB_WRAP { sum.fault = bdd::ZERO; }
+        return Some(sum);
+    }
+    if op == MUL || op == MUL_WRAP { return multiply(&mut b,&x,&y,op == MUL_WRAP); }
+    if op == EQ || op == NE {
+        let diff = differs(&mut b,&x,&y)?;
+        let flip = if op == EQ { bdd::ONE } else { bdd::ZERO };
+        let test = bdd::bxor(&mut b,diff,flip)?;
+        return Some(Computed { word: boolean(test), fault: bdd::ZERO });
+    }
+    if op >= LT && op <= GE {
+        let comparison = if op == GT || op == LE { less(&mut b,&y,&x) } else { less(&mut b,&x,&y) };
+        let lt = comparison?;
+        let flip = if op == LE || op == GE { bdd::ONE } else { bdd::ZERO };
+        let test = bdd::bxor(&mut b,lt,flip)?;
+        return Some(Computed { word: boolean(test), fault: bdd::ZERO });
+    }
+    if op != BIT_AND && op != BIT_OR && op != BIT_XOR { return None; }
+    let mut out = zero(x.width,x.signed);
+    for i in 0usize..x.width {
+        let pair = if op == BIT_AND { bdd::band(&mut b,x.bits[i],y.bits[i]) }
+                   else if op == BIT_OR { bdd::bor(&mut b,x.bits[i],y.bits[i]) }
+                   else { bdd::bxor(&mut b,x.bits[i],y.bits[i]) };
+        let id = pair?;
+        out.bits[i] = id;
+    }
+    Some(Computed { word: out, fault: bdd::ZERO })
+}

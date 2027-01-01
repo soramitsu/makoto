@@ -1,0 +1,496 @@
+use cases_look::{
+    Look,
+    batch,
+    between,
+    delayed,
+    even,
+    exact,
+    faded,
+    faded_late,
+    halfway,
+    midpoints,
+    part,
+    play,
+    ring,
+    row,
+    windows,
+};
+use learn_failure::{made};
+
+pub fn batches_f_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    rising_records_after_two_flat_windows_keep_half_the_displacement(&mut r)?;
+    a_shorter_recovery_step_must_leave_room_for_the_second_batch(&mut r)?;
+    a_lone_early_gain_then_frequent_records_can_extend_the_sign_cycle(&mut r)?;
+    a_smaller_gain_with_sustained_records_then_a_stop_restarts_halfway(&mut r)?;
+    a_weak_first_fit_and_a_confirmed_fourth_fit_choose_different_centers(&mut r)?;
+    a_two_sided_reversal_after_uphill_corner_trials_probes_the_midpoint(&mut r)?;
+    delayed_fits_crossing_the_first_probe_winner_can_regroup_on_a_probe_reversal(&mut r)?;
+    early_reviews_distinguish_reversals_from_new_records(&mut r)?;
+    several_confirmations_of_one_record_do_not_count_as_continued_progress(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+fn flat_windows(
+    r: &mut Report,
+    second: u128,
+    third: u128,
+    fourth: u128,
+    sixth: u128,
+    quarters: usize,
+    scale: f64,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let w: [u128; 10] = [second, 1, third, 1, fourth, 1, 3, 5, sixth, 6];
+    let m = windows(&mut r, &w)?;
+    let good = delayed(&m, quarters, scale)?;
+    r.expect("rising_records_after_two_flat_windows_keep_half_the_displacement", good);
+    Ok(())
+}
+
+fn rising_records_after_two_flat_windows_keep_half_the_displacement(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    flat_windows(&mut r, 0, 0, 0, 4, 2, 0.045)?;
+    flat_windows(&mut r, 0, 0, 1, 4, 2, 0.045)?;
+    // The final record counts tied.
+    flat_windows(&mut r, 0, 0, 0, 3, 0, 0.035)?;
+    // One record interrupted the stall.
+    flat_windows(&mut r, 1, 0, 0, 4, 0, 0.035)?;
+    flat_windows(&mut r, 0, 1, 0, 4, 0, 0.035)
+}
+
+fn shorter_step(r: &mut Report, span: u128, scale: f64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(640, span)?;
+    let none: Vec<u128> = vec_new();
+    let m = play(
+        &mut r,
+        &spans,
+        289,
+        None,
+        "1=10000 2-11=10100 12=9850 13=10000 14=9700 15-64=9000 65-128=8975 129-134=8965/10 135-192=8915 193-198=8865/50 199-256=8615 *=9000%1000000",
+        &none,
+    )?;
+    let step: u128 = faded(m.span, scale, 4.0, 17, 640);
+    let center = row(&m, 272)?;
+    let good: bool = step > 0 && ring(&m, 273, 289, &center, step);
+    r.expect("a_shorter_recovery_step_must_leave_room_for_the_second_batch", good);
+    Ok(())
+}
+
+fn a_shorter_recovery_step_must_leave_room_for_the_second_batch(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // On the coarse grid the shorter radius would already round to zero. The wider schedule keeps
+    // both directions of the probes available.
+    shorter_step(&mut r, 15, 0.045)?;
+    shorter_step(&mut r, pow2(48), 0.035)
+}
+
+fn sign_cycle(r: &mut Report, second: u128, third: u128, last: u128, scale: f64) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let w: [u128; 10] = [second, 4, third, 4, 4, 4, 4, 4, last, 4];
+    let m = windows(&mut r, &w)?;
+    let good = delayed(&m, 0, scale)?;
+    r.expect("a_lone_early_gain_then_frequent_records_can_extend_the_sign_cycle", good);
+    Ok(())
+}
+
+fn a_lone_early_gain_then_frequent_records_can_extend_the_sign_cycle(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    sign_cycle(&mut r, 1, 3, 4, 0.045)?;
+    sign_cycle(&mut r, 1, 4, 4, 0.05)?;
+    // No isolated gain.
+    sign_cycle(&mut r, 0, 4, 4, 0.035)?;
+    // Repeated early gains.
+    sign_cycle(&mut r, 2, 4, 4, 0.035)?;
+    // Fewer records in the final window.
+    sign_cycle(&mut r, 1, 4, 3, 0.035)
+}
+
+fn smaller_gain(
+    r: &mut Report,
+    second: u128,
+    third: u128,
+    drop: u128,
+    last: u128,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(545, pow2(48))?;
+    let low: u128 = 893 -% 4 *% second;
+    let p: [u128; 7] = [
+        64 +% second,
+        low,
+        128 +% third,
+        low -% drop,
+        drop,
+        low -% drop *% third,
+        low -% drop *% third -% last,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        272,
+        None,
+        "1=1000 2-11=1010 12-13=985 14=955 15-64=893 65-a=889/4 65-128=b 129-c=d/e 129-192=f 193-256=g *=1000",
+        &p,
+    )?;
+    let radius: u128 = part(m.span, if switch { 0.035 } else { 0.045 });
+    let center = if switch { halfway(&m)? } else { made(545, pow2(47))? };
+    r.expect(
+        "a_smaller_gain_with_sustained_records_then_a_stop_restarts_halfway",
+        exact(&m, 256, 272, &center, radius),
+    );
+    Ok(())
+}
+
+fn a_smaller_gain_with_sustained_records_then_a_stop_restarts_halfway(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    smaller_gain(&mut r, 4, 4, 3, 0, true)?;
+    smaller_gain(&mut r, 4, 5, 3, 0, true)?;
+    // Too few records in the second window.
+    smaller_gain(&mut r, 3, 4, 3, 0, false)?;
+    // Fewer records in the third window.
+    smaller_gain(&mut r, 4, 3, 3, 0, false)?;
+    // The gains tied.
+    smaller_gain(&mut r, 4, 4, 4, 0, false)?;
+    // One final record.
+    smaller_gain(&mut r, 4, 4, 3, 1, false)
+}
+
+fn confirmed_fit(r: &mut Report, at: usize, change: u128, value: u128, regroup: bool) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    // The first fit loses narrowly in an entirely uphill batch. The fourth fit instead confirms
+    // progress after two deferred fits.
+    let uphill: bool = at == 81;
+    let p: [u128; 5] = [
+        change,
+        value,
+        if uphill { 2 } else { 0 },
+        if uphill { 65 } else { 0 },
+        if uphill { 81 } else { 0 },
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        at +% 16,
+        None,
+        "a=b 1=1000 c=999 2-11=1001 12=999 14=980 d=1001 e=1002 65=990 97=984 113=988 131=975 *=1003%7",
+        &p,
+    )?;
+    let scale = if change == 131 { 0.045 } else { 0.035 };
+    let calls: usize = if uphill { 17 } else { 68 };
+    let step: u128 = faded(m.span, scale, if regroup { 4.0 } else { 2.0 }, calls, 576);
+    let center = if regroup && uphill { between(&m, 0, 13)? } else { row(&m, at -% 1)? };
+    r.expect(
+        "a_weak_first_fit_and_a_confirmed_fourth_fit_choose_different_centers",
+        ring(&m, at, at +% 16, &center, step),
+    );
+    Ok(())
+}
+
+fn a_weak_first_fit_and_a_confirmed_fourth_fit_choose_different_centers(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    confirmed_fit(&mut r, 81, 0, 0, true)?;
+    // No corner beat the middle.
+    confirmed_fit(&mut r, 81, 2, 1000, false)?;
+    // One probe tied the middle.
+    confirmed_fit(&mut r, 81, 65, 1000, false)?;
+    // The fit tied the best probe.
+    confirmed_fit(&mut r, 81, 81, 1001, false)?;
+    confirmed_fit(&mut r, 131, 0, 0, true)?;
+    // The third fit tied the winner of the first probes.
+    confirmed_fit(&mut r, 131, 113, 990, false)?;
+    // It tied the local winner, so retain the wider recovery.
+    confirmed_fit(&mut r, 131, 131, 980, true)
+}
+
+fn uphill_corners(
+    r: &mut Report,
+    d: usize,
+    axis: u128,
+    joint: u128,
+    low: u128,
+    high: u128,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(d, pow2(56))?;
+    let p: [u128; 4] = [axis, joint, low, high];
+    let m = play(
+        &mut r,
+        &spans,
+        80,
+        None,
+        "1=1000 2=970 3=990 4=a 5-11=975 12-13=b 34=c 42=d *=972",
+        &p,
+    )?;
+    let center = made(d, pow2(55))?;
+    let balanced: bool = even(&m, 64, 80, &center, part(m.span, 0.045));
+    r.expect(
+        "a_two_sided_reversal_after_uphill_corner_trials_probes_the_midpoint",
+        balanced == switch,
+    );
+    Ok(())
+}
+
+fn a_two_sided_reversal_after_uphill_corner_trials_probes_the_midpoint(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The lower corner costs 970. All eight axes and both fitted steps are uphill by at most five.
+    // A later gain and loss must each beat the largest response of an axis, even if the range is
+    // below twenty.
+    uphill_corners(&mut r, 576, 971, 971, 964, 976, true)?;
+    uphill_corners(&mut r, 512, 971, 971, 964, 976, false)?;
+    uphill_corners(&mut r, 576, 970, 971, 964, 976, false)?;
+    uphill_corners(&mut r, 576, 971, 970, 964, 976, false)?;
+    uphill_corners(&mut r, 576, 971, 971, 965, 976, false)?;
+    uphill_corners(&mut r, 576, 971, 971, 964, 975, false)
+}
+
+fn probe_reversal(r: &mut Report, second: u128, third: u128, fit: u128, regroup: bool) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let p: [u128; 3] = [second, third, fit];
+    let m = play(
+        &mut r,
+        &spans,
+        451,
+        None,
+        "1=1000 2-11=1001 12-13=997 14-384=980%10 385=995 401=999 402=a 418=996 419=b 435=c *=1001%7",
+        &p,
+    )?;
+    let scale = if regroup { 0.045 } else { 0.035 };
+    let step: u128 = faded(m.span, scale, if regroup { 4.0 } else { 2.0 }, 51, 576);
+    let center = row(&m, 434)?;
+    r.expect(
+        "delayed_fits_crossing_the_first_probe_winner_can_regroup_on_a_probe_reversal",
+        ring(&m, 435, 451, &center, step),
+    );
+    Ok(())
+}
+
+fn delayed_fits_crossing_the_first_probe_winner_can_regroup_on_a_probe_reversal(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    probe_reversal(&mut r, 990, 992, 994, true)?;
+    // The winners of the probes tied.
+    probe_reversal(&mut r, 992, 992, 994, false)?;
+    // The latest fit caught its own probe.
+    probe_reversal(&mut r, 990, 992, 992, false)?;
+    // The winner of the first probes still leads the fits.
+    probe_reversal(&mut r, 990, 992, 995, false)?;
+    // A second probe beat the local winner.
+    probe_reversal(&mut r, 970, 992, 994, false)
+}
+
+/// The costs of `early_reviews_distinguish_reversals_from_new_records`. The first scenario measures
+/// all fits. The others defer the first fit and preview at call 128.
+fn review_run(r: &mut Report, stage: usize, at: usize, p: &[u128]) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let n: usize = at +% 17;
+    if stage == 1 {
+        return play(
+            &mut r,
+            &spans,
+            n,
+            None,
+            "a=b 1=1000 2-11=1001 12=998 54=980 81=992 97=997 98=991 *=1003%7",
+            &p,
+        );
+    }
+    if stage == 3 {
+        return play(
+            &mut r,
+            &spans,
+            n,
+            None,
+            "a=b 1=1000 2-11=1001 12=998 54=980 65-66=995 81-82=990 97=997 98=991 114=1004 115=993 *=1003%7",
+            &p,
+        );
+    }
+    if stage == 6 {
+        return play(
+            &mut r,
+            &spans,
+            n,
+            None,
+            "a=b 1=1000 2-11=1001 12=998 54=980 65=997 81=975 82=990 97=997 98=973 114=976 115=993 128=965 132=970 149=970 156=960 166=975 *=1003%7",
+            &p,
+        );
+    }
+    if stage == 12 {
+        return play(
+            &mut r,
+            &spans,
+            n,
+            None,
+            "a=b 1=1000 2-11=1001 12=998 54=980 65-66=995 81-82=990 97=984 98=982 114=987 115=993 149=970 268=960 *=1003%7",
+            &p,
+        );
+    }
+    play(
+        &mut r,
+        &spans,
+        n,
+        None,
+        "a=b 1=1000 2-11=1001 12=998 54=980 65-73=995 81-92=985 97=997 98=991 114=994 115=993 132=992 149=970 319=960 *=1003%7",
+        &p,
+    )
+}
+
+fn early_review(
+    r: &mut Report,
+    stage: usize,
+    at: usize,
+    scale: f64,
+    change: u128,
+    value: u128,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for k in 0..2usize {
+        let switch: bool = k == 0;
+        let p: [u128; 2] = [if switch { 0 } else { change }, value];
+        let m = review_run(&mut r, stage, at, &p)?;
+        let fraction = if switch { scale } else { 0.035 };
+        let decay = if switch { 4.0 } else { 2.0 };
+        let step: u128 = faded_late(m.span, fraction, decay, 17 *% stage, 576);
+        let center = if switch && stage == 1 {
+            row(&m, 53)?
+        } else if switch && stage == 6 {
+            between(&m, at -% 1, 155)?
+        } else {
+            row(&m, at -% 1)?
+        };
+        r.expect(
+            "early_reviews_distinguish_reversals_from_new_records",
+            batch(&m, at, &center, step),
+        );
+    }
+    Ok(())
+}
+
+fn early_reviews_distinguish_reversals_from_new_records(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The first local winner is call 54. The fit tied the early joint winner.
+    early_review(&mut r, 1, 81, 0.05, 81, 998)?;
+    // The fit retained exactly half the local gain.
+    early_review(&mut r, 1, 81, 0.05, 81, 990)?;
+    // The third center tied the middle.
+    early_review(&mut r, 3, 114, 0.04, 114, 1000)?;
+    // An earlier tie prevents a record of the preview.
+    early_review(&mut r, 6, 166, 0.04, 127, 965)?;
+    // A later tie in the batch of the preview.
+    early_review(&mut r, 6, 166, 0.04, 129, 965)?;
+    // The latest fit only tied the record.
+    early_review(&mut r, 12, 268, 0.04, 268, 970)?;
+    // The third fit did not improve.
+    early_review(&mut r, 16, 336, 0.04, 114, 997)?;
+    // The fourth fit tied the third.
+    early_review(&mut r, 16, 336, 0.04, 132, 994)?;
+    // The last record came from a probe.
+    early_review(&mut r, 16, 336, 0.04, 335, 959)
+}
+
+fn confirmations(r: &mut Report, end: u128, second: u128, switch: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(320, pow2(48))?;
+    let p: [u128; 2] = [end, second];
+    let m = play(
+        &mut r,
+        &spans,
+        144,
+        None,
+        "a=988 1=1000 4-11=1004 13=991 65=1005 83=986 90=b *=1001",
+        &p,
+    )?;
+    let a = row(&m, 82)?;
+    let half = made(320, pow2(47))?;
+    let center = midpoints(&a, &half)?;
+    let balanced: bool = even(&m, 128, 144, &center, part(m.span, 0.045));
+    r.expect(
+        "several_confirmations_of_one_record_do_not_count_as_continued_progress",
+        balanced == switch,
+    );
+    Ok(())
+}
+
+fn several_confirmations_of_one_record_do_not_count_as_continued_progress(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // A second measurement confirms the new low.
+    confirmations(&mut r, 64, 986, true)?;
+    // It only beat the previous window.
+    confirmations(&mut r, 64, 987, true)?;
+    // Two distinct new records.
+    confirmations(&mut r, 64, 985, false)?;
+    // The first window ended off its low.
+    confirmations(&mut r, 63, 986, false)?;
+    // One improvement uses the original rule for a winner only.
+    confirmations(&mut r, 64, 988, false)
+}

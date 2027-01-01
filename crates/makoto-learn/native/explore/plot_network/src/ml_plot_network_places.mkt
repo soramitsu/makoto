@@ -1,0 +1,223 @@
+use ml_diagram_curve::on_clock;
+use ml_geometry::point;
+use ml_graph::{Graph, components, piece, same};
+use ml_graph_forces::{pulled, rules, scattered};
+use ml_graph_stress::relaxed;
+use ml_graph_survey::surveyed;
+use ml_order_circle::rounded;
+use ml_order_links::nth;
+use ml_plot_network::{Layout, as_graph};
+use ml_plot_network_layers::layered;
+use ml_plot_tree_bubbles::packed;
+use ml_plot_tree_enclose::{Circle, enclosing};
+use ml_real::{INFINITY, is_finite, max, min, order_key};
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+fn place(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+fn put(all: &mut [Point], i: usize, p: Point) {
+    if i < all.len() {
+        all[i] = p;
+    }
+}
+
+pub fn laid(w: &Network, o: &NetworkOptions) -> Result<Laid, Error> {
+    match o.layout {
+        Layout::Circle => around_ring(&w),
+        Layout::Layers => layered(w.names.len(), &w.from, &w.to),
+        Layout::Stress => in_parts(&w, o.seed, true),
+        Layout::Forces => in_parts(&w, o.seed, false),
+    }
+}
+
+fn plain(at: Vec<Point>, ring: bool) -> Laid {
+    Laid { at: at, starts: vec_new(), bends: vec_new(), square: true, ring: ring }
+}
+
+pub fn given(at: &[Point]) -> Result<Laid, Error> {
+    for i in 0..at.len() {
+        if !(f64_abs(at[i].x) <= 1e100) || !(f64_abs(at[i].y) <= 1e100) {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(plain(same(&at)?, false))
+}
+
+fn around_ring(w: &Network) -> Result<Laid, Error>
+    uses alloc
+{
+    let n = w.names.len();
+    let order = rounded(n, &w.from, &w.to, &w.weights, 1e8)?;
+    let mut at = filled(n, point(0.0, 0.0))?;
+    for k in 0..order.len() {
+        let u = (k as% f64 + 0.5) / (n as% f64);
+        put(&mut at, nth(&order, k), on_clock(point(0.0, 0.0), 1.0, u));
+    }
+    Ok(plain(at, true))
+}
+
+/// Lay out each connected part alone, and put them side by side.
+fn in_parts(w: &Network, seed: u64, tense: bool) -> Result<Laid, Error>
+    uses alloc
+{
+    let g = as_graph(&w)?;
+    let c = components(&g)?;
+    let mut at = filled(g.count, point(0.0, 0.0))?;
+    let mut rounds: Vec<Circle> = vec_new();
+    for part in 0..c.sizes.len() {
+        let p = piece(&g, &c, part)?;
+        let own = one_part(&p.graph, seed +% (part as u64), tense)?;
+        let mut all: Vec<Circle> = vec_new();
+        for k in 0..p.members.len() {
+            let q = place(&own, k);
+            put(&mut at, nth(&p.members, k), q);
+            push(&mut all, Circle { x: q.x, y: q.y, r: 0.0 })?;
+        }
+        let e = enclosing(&all);
+        push(&mut rounds, Circle { x: e.x, y: e.y, r: e.r + 0.6 })?;
+    }
+    if rounds.len() > 1 {
+        side_by_side(&mut at, &c.of, &rounds)?;
+    }
+    Ok(plain(at, false))
+}
+
+fn circle_at(all: &[Circle], i: usize) -> Circle {
+    if i < all.len() { all[i] } else { Circle { x: 0.0, y: 0.0, r: 0.0 } }
+}
+
+fn side_by_side(at: &mut [Point], of: &[usize], rounds: &[Circle]) -> Result<(), Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..rounds.len() {
+        push(&mut keys, order_key(0.0 - rounds[k].r))?;
+    }
+    let order = argsort(&keys)?;
+    let mut all: Vec<Circle> = vec_new();
+    let mut rank = filled(rounds.len(), 0usize)?;
+    for k in 0..order.len() {
+        push(&mut all, circle_at(&rounds, nth(&order, k)))?;
+        ml_order_links::set(&mut rank, nth(&order, k), k);
+    }
+    packed(&mut all)?;
+    for i in 0..at.len() {
+        let part = nth(&of, i);
+        let old_ = circle_at(&rounds, part);
+        let new = circle_at(&all, nth(&rank, part));
+        at[i] = point(at[i].x - old_.x + new.x, at[i].y - old_.y + new.y);
+    }
+    Ok(())
+}
+
+/// A connected graph with links of about the length 1.
+fn one_part(g: &Graph, seed: u64, tense: bool) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    if g.count < 2 {
+        return filled(g.count, point(0.0, 0.0));
+    }
+    let start = surveyed(&g, 50)?;
+    let from = scattered(&start, if tense { 0.001 } else { 0.2 }, seed)?;
+    let r = rules();
+    let mut at = if tense { relaxed(&g, &from, 300)? } else { pulled(&g, &from, &r)? };
+    let long = if tense { 1.0 } else { mean_length(&g, &at) };
+    level_out(&mut at, 1.0 / max(long, 1e-12));
+    Ok(at)
+}
+
+fn mean_length(g: &Graph, at: &[Point]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for k in 0..g.from.len() {
+        let p = place(&at, g.from[k]);
+        let q = place(&at, nth(&g.to, k));
+        sum += f64_sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y));
+    }
+    if g.from.len() > 0 { sum / (g.from.len() as% f64) } else { 1.0 }
+}
+
+/// Turn a drawing so that it differs the most from left to right, and scale it.
+fn level_out(at: &mut [Point], scale: f64) {
+    let n = at.len() as% f64;
+    let mut mx: f64 = 0.0;
+    let mut my: f64 = 0.0;
+    for i in 0..at.len() {
+        mx += at[i].x / n;
+        my += at[i].y / n;
+    }
+    let mut xx: f64 = 0.0;
+    let mut xy: f64 = 0.0;
+    let mut yy: f64 = 0.0;
+    for i in 0..at.len() {
+        let x = at[i].x - mx;
+        let y = at[i].y - my;
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+    }
+    // The direction of the larger one of the two principal axes.
+    let half = 0.5 * (xx - yy);
+    let root = f64_sqrt(half * half + xy * xy);
+    let mut a = root + half;
+    let mut b = xy;
+    if half < 0.0 {
+        a = xy;
+        b = root - half;
+    }
+    let long = f64_sqrt(a * a + b * b);
+    if long > 0.0 {
+        a = a / long;
+        b = b / long;
+    } else {
+        a = 1.0;
+        b = 0.0;
+    }
+    for i in 0..at.len() {
+        let x = at[i].x - mx;
+        let y = at[i].y - my;
+        at[i] = point(scale * (a * x + b * y), scale * (a * y - b * x));
+    }
+}
+
+/// The rectangle around some points.
+fn spread(r: Rect, all: &[Point]) -> Rect {
+    let mut out = r;
+    for i in 0..all.len() {
+        out.left = min(out.left, all[i].x);
+        out.right = max(out.right, all[i].x);
+        out.bottom = min(out.bottom, all[i].y);
+        out.top = max(out.top, all[i].y);
+    }
+    out
+}
+
+fn moved(all: &mut [Point], from: Point, to: Point, sx: f64, sy: f64) {
+    for i in 0..all.len() {
+        all[i] = point(to.x + sx * (all[i].x - from.x), to.y + sy * (all[i].y - from.y));
+    }
+}
+
+pub fn fitted_in(l: &mut Laid, area: Rect) {
+    let far: f64 = INFINITY;
+    let none = Rect { left: far, bottom: far, right: 0.0 - far, top: 0.0 - far };
+    let r = spread(spread(none, &l.at), &l.bends);
+    let to = point(0.5 * (area.left + area.right), 0.5 * (area.bottom + area.top));
+    let from = point(0.5 * (r.left + r.right), 0.5 * (r.bottom + r.top));
+    let mut sx = if r.right > r.left { (area.right - area.left) / (r.right - r.left) } else { far };
+    let mut sy = if r.top > r.bottom { (area.top - area.bottom) / (r.top - r.bottom) } else { far };
+    if l.square {
+        sx = min(sx, sy);
+        sy = sx;
+    }
+    if !is_finite(sx) {
+        sx = 0.0;
+    }
+    if !is_finite(sy) {
+        sy = 0.0;
+    }
+    moved(&mut l.at, from, to, sx, sy);
+    moved(&mut l.bends, from, to, sx, sy);
+}

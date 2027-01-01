@@ -1,0 +1,338 @@
+// Graph storage in (row, offset) coordinates. Read the two lengths,
+// the indexed loads and every vec_push. The byte start and length
+// are parameters. MaDefine supplies k, a and x after the assignments
+// in define, so only the physical payload order is projected here.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+fn locate(s: &[u8], name: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],&name) {
+                if found != 0 { return None; }
+                found = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+
+fn tag(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"3usize") { return Some(3usize); }
+    if matches(&s,&mut p,b"4usize") { return Some(4usize); }
+    if matches(&s,&mut p,b"5usize") { return Some(5usize); }
+    None
+}
+fn operand(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"ty") { return Some(true); }
+    if matches(&s,&mut p,b"body") { return Some(false); }
+    None
+}
+fn number(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at-i > 2 || (p.at-i == 2 && s[i] == 48) { return None; }
+    let mut n = 0usize;
+    for j in i..p.at {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        n = n*10+(s[j] as usize)-48;
+    }
+    Some(n)
+}
+
+// Widths are separate observations. A capacity hint cannot determine
+// the number or order of words actually written.
+struct Plan {
+    widths: [usize;8], offsets: [usize;32], writes: [usize;64],
+    id_from_names: bool, link: usize, name: usize, returned: usize,
+}
+fn field(s: &[u8], p: &mut Scan, names: bool) -> Option<usize> {
+    if names {
+        if matches(&s,&mut p,b"parent") { return Some(0usize); }
+        if matches(&s,&mut p,b"start") { return Some(1usize); }
+        if matches(&s,&mut p,b"len") { return Some(2usize); }
+        if matches(&s,&mut p,b"decl") { return Some(3usize); }
+        if matches(&s,&mut p,b"num") { return Some(4usize); }
+        if matches(&s,&mut p,b"link") { return Some(5usize); }
+        return None;
+    }
+    if matches(&s,&mut p,b"tag") { return Some(0usize); }
+    if matches(&s,&mut p,b"name") { return Some(1usize); }
+    if matches(&s,&mut p,b"first") { return Some(2usize); }
+    if matches(&s,&mut p,b"count") { return Some(3usize); }
+    if matches(&s,&mut p,b"ty") { return Some(4usize); }
+    if matches(&s,&mut p,b"value") { return Some(5usize); }
+    if matches(&s,&mut p,b"group") { return Some(6usize); }
+    if matches(&s,&mut p,b"nparams") { return Some(7usize); }
+    if matches(&s,&mut p,b"nindices") { return Some(8usize); }
+    if matches(&s,&mut p,b"nfields") { return Some(9usize); }
+    if matches(&s,&mut p,b"nmotives") { return Some(10usize); }
+    if matches(&s,&mut p,b"nminors") { return Some(11usize); }
+    if matches(&s,&mut p,b"nested") { return Some(12usize); }
+    if matches(&s,&mut p,b"order") { return Some(13usize); }
+    if matches(&s,&mut p,b"parent") { return Some(14usize); }
+    if matches(&s,&mut p,b"all") { return Some(15usize); }
+    if matches(&s,&mut p,b"nall") { return Some(16usize); }
+    if matches(&s,&mut p,b"ctors") { return Some(17usize); }
+    if matches(&s,&mut p,b"nctors") { return Some(18usize); }
+    if matches(&s,&mut p,b"rules") { return Some(19usize); }
+    if matches(&s,&mut p,b"nrules") { return Some(20usize); }
+    if matches(&s,&mut p,b"recursive") { return Some(21usize); }
+    if matches(&s,&mut p,b"reflexive") { return Some(22usize); }
+    if matches(&s,&mut p,b"k") { return Some(23usize); }
+    if matches(&s,&mut p,b"quot") { return Some(24usize); }
+    None
+}
+fn boolean(names: bool, i: usize) -> bool {
+    if names { return i == 4; }
+    i >= 21 && i <= 23
+}
+fn vector(s: &[u8], p: &mut Scan, names: bool) -> bool {
+    if names { return matches(&s,&mut p,b"g.names"); }
+    matches(&s,&mut p,b"g.decls")
+}
+fn read(s: &[u8], p: &mut Scan, names: bool, a: &mut Plan) -> Option<()> {
+    let mut slot = 0usize;
+    let mut count = 6usize;
+    let mut base = 0usize;
+    if !names { slot = 4; count = 25; base = 6; }
+    if !matches(&s,&mut p,b"(g:&Graph)->usize{") || !vector(&s,&mut p,names)
+        || !matches(&s,&mut p,b".len()/") { return None; }
+    let count_width = number(&s,&mut p)?; a.widths[slot] = count_width;
+    if count_width == 0 || !matches(&s,&mut p,b"}") { return None; }
+    if names { p.at = locate(&s,b"name")?; } else { p.at = locate(&s,b"decl")?; }
+    if !matches(&s,&mut p,b"(g:&Graph,id:usize)->") { return None; }
+    if names {
+        if !matches(&s,&mut p,b"Name") { return None; }
+    } else if !matches(&s,&mut p,b"Decl") { return None; }
+    if !matches(&s,&mut p,b"{let i=id*") { return None; }
+    let read_width = number(&s,&mut p)?; a.widths[slot+1] = read_width;
+    if names {
+        if !matches(&s,&mut p,b";Name{") { return None; }
+    } else if !matches(&s,&mut p,b";Decl{") { return None; }
+    for i in 0usize..count {
+        if i != 0 && !matches(&s,&mut p,b",") { return None; }
+        if field(&s,&mut p,names) != Some(i) || !matches(&s,&mut p,b":")
+            || !vector(&s,&mut p,names) || !matches(&s,&mut p,b"[i") { return None; }
+        let mut off = 0usize;
+        if matches(&s,&mut p,b"+") { off = number(&s,&mut p)?; }
+        if !matches(&s,&mut p,b"]") { return None; }
+        if boolean(names,i) && !matches(&s,&mut p,b"==1") { return None; }
+        // Hold unrelated fields fixed while reflecting the five reads
+        // that identify and interpret a declaration.
+        if names && i != 3 && off != i { return None; }
+        if !names && i != 0 && i != 1 && i != 4 && i != 5 && off != i { return None; }
+        a.offsets[base+i] = off;
+    }
+    if !matches(&s,&mut p,b"}}") { return None; }
+    Some(())
+}
+fn writer(s: &[u8], names: bool, a: &mut Plan) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut slot = 0usize;
+    let mut base = 0usize;
+    if names {
+        p.at = locate(&s,b"push_name")?;
+        if !matches(&s,&mut p,b"(g:&mut Graph,n:&Name)->Option<()> uses alloc{if") { return None; }
+    } else {
+        slot = 4; base = 32;
+        p.at = locate(&s,b"push_decl")?;
+        if !matches(&s,&mut p,b"(g:&mut Graph,d:&Decl)->Option<()> uses alloc{if decls(&g)>=2000001||") { return None; }
+    }
+    if !matches(&s,&mut p,b"!vec_try_reserve(&mut") || !vector(&s,&mut p,names)
+        || !matches(&s,&mut p,b",") { return None; }
+    let reserved = number(&s,&mut p)?; a.widths[slot+2] = reserved;
+    if !matches(&s,&mut p,b"){return None;}") { return None; }
+    let mut n = 0usize;
+    while matches(&s,&mut p,b"vec_push(&mut") {
+        if n == 32 || !vector(&s,&mut p,names) || !matches(&s,&mut p,b",") { return None; }
+        let bit = matches(&s,&mut p,b"if");
+        if names {
+            if !matches(&s,&mut p,b"n.") { return None; }
+        } else if !matches(&s,&mut p,b"d.") { return None; }
+        let i = field(&s,&mut p,names)?;
+        if boolean(names,i) != bit { return None; }
+        if bit && !matches(&s,&mut p,b"{1usize}else{0usize}") { return None; }
+        if !matches(&s,&mut p,b");") { return None; }
+        a.writes[base+n] = i;
+        n += 1;
+    }
+    if n == 0 || !matches(&s,&mut p,b"Some(())}") { return None; }
+    a.widths[slot+3] = n;
+    Some(())
+}
+fn index(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"id+1") { return Some(1usize); }
+    if matches(&s,&mut p,b"id") { return Some(0usize); }
+    if matches(&s,&mut p,b"names(&g)") { return Some(2usize); }
+    if matches(&s,&mut p,b"decls(&g)") { return Some(3usize); }
+    if matches(&s,&mut p,b"0") { return Some(4usize); }
+    None
+}
+fn load(s: &[u8], a: &mut Plan) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    p.at = locate(&s,b"names")?;
+    read(&s,&mut p,true,&mut a)?;
+    p.at = locate(&s,b"decls")?;
+    read(&s,&mut p,false,&mut a)?;
+    writer(&s,true,&mut a)?;
+    writer(&s,false,&mut a)?;
+    p.at = locate(&s,b"blank")?;
+    if !matches(&s,&mut p,b"(tag: usize, group: usize) -> Decl {") { return None; }
+    if !matches(&s,&mut p,b"Decl { tag: tag, name: 0, first: 0, count: 0, ty: 0, value: 0, group: group,") { return None; }
+    if !matches(&s,&mut p,b"nparams: 0, nindices: 0, nfields: 0, nmotives: 0, nminors: 0, nested: 0,") { return None; }
+    if !matches(&s,&mut p,b"order: 0, parent: 0, all: 0, nall: 0, ctors: 0, nctors: 0, rules: 0,") { return None; }
+    if !matches(&s,&mut p,b"nrules: 0, recursive: false, reflexive: false, k: false, quot: 0 }") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = locate(&s,b"define")?;
+    if !matches(&s,&mut p,b"(g: &mut Graph, s: &[u8], ty: usize, body: usize, sealed: bool) -> Option<usize> uses alloc {") { return None; }
+    a.id_from_names = matches(&s,&mut p,b"let id = names(&g);");
+    if !a.id_from_names && !matches(&s,&mut p,b"let id = decls(&g);") { return None; }
+    if !matches(&s,&mut p,b"let start = g.bytes.len();") { return None; }
+    if !matches(&s,&mut p,b"if id > 2000000 || ty >= terms(&g) || body >= terms(&g)") { return None; }
+    if !matches(&s,&mut p,b"|| !vec_try_reserve(&mut g.bytes,s.len()+1) { return None; }") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.bytes,36u8);") { return None; }
+    if !matches(&s,&mut p,b"for i in 0usize..s.len() { vec_push(&mut g.bytes,s[i]); }") { return None; }
+    if !matches(&s,&mut p,b"let label=Name{parent:0,start:start,len:s.len()+1,decl:") { return None; }
+    let picked_link = index(&s,&mut p)?; a.link = picked_link;
+    if !matches(&s,&mut p,b",num:false,link:0};push_name(&mut g,&label)?;let mut d=blank(if sealed{") { return None; }
+    if tag(&s,&mut p) == None { return None; }
+    if !matches(&s,&mut p,b"}else{") { return None; }
+    if tag(&s,&mut p) == None { return None; }
+    if !matches(&s,&mut p,b"},0);d.name=") { return None; }
+    let picked_name = index(&s,&mut p)?; a.name = picked_name;
+    if !matches(&s,&mut p,b";d.ty=") { return None; }
+    if operand(&s,&mut p) == None { return None; }
+    if !matches(&s,&mut p,b";d.value=") { return None; }
+    if operand(&s,&mut p) == None { return None; }
+    if !matches(&s,&mut p,b";push_decl(&mut g,&d)?;Some(") { return None; }
+    let picked_returned = index(&s,&mut p)?; a.returned = picked_returned;
+    if !matches(&s,&mut p,b")}") { return None; }
+    Some(())
+}
+fn numeral(n: usize) uses io {
+    for i in 0usize..n { print_str("(BiS "); }
+    print_str("BiZ");
+    for i in 0usize..n { print_str(")"); }
+}
+fn width(n: usize) uses io {
+    print_str(" BiI "); numeral(n); print_str(")\n");
+}
+fn reader(off: usize) uses io {
+    print_str(" (-> JwMem BiI MsWord) (fn M JwMem i BiI (M i ");
+    numeral(off); print_str(")))\n");
+}
+// names and decls observe different lengths before push_name,
+// between the two pushes, and after push_decl.
+fn emit_index(i: usize, stage: usize, id_from_names: bool) uses io {
+    if i == 4 { print_str("McZero"); }
+    else if !id_from_names && i == 0 { print_str("(word r)"); }
+    else if !id_from_names && i == 1 { print_str("(word (BiS r))"); }
+    else if i == 3 {
+        if stage == 2 { print_str("(word (BiS r))"); } else { print_str("(word r)"); }
+    } else if i == 1 || (i == 2 && stage != 0) { print_str("(word (BiS n))"); }
+    else { print_str("(word n)"); }
+}
+fn value(a: &Plan, i: usize, names: bool) uses io {
+    if names {
+        if i == 1 { print_str("start"); }
+        else if i == 2 { print_str("len"); }
+        else if i == 3 { emit_index(a.link,0,a.id_from_names); }
+        else { print_str("McZero"); }
+    } else {
+        if i == 0 { print_str("(word k)"); }
+        else if i == 1 { emit_index(a.name,1,a.id_from_names); }
+        else if i == 4 { print_str("a"); }
+        else if i == 5 { print_str("x"); }
+        else { print_str("McZero"); }
+    }
+}
+fn writes(a: &Plan, names: bool, base: usize, count: usize) uses io {
+    for i in 0usize..count {
+        if i+1 == count { print_str("\n    (JwLast "); } else { print_str("\n    (JwPush "); }
+        if names { print_str("n "); } else { print_str("r "); }
+        numeral(i); print_str(" "); value(&a,a.writes[base+i],names);
+    }
+    for i in 0usize..count { print_str(")"); }
+    print_str("))\n");
+}
+fn emit(a: &Plan) uses io {
+    print_str("(type JwMem (-> BiI BiI MsWord))\n(type JwSteps (-> JwMem JwMem Prop))\n");
+    print_str("(def JwWrite (-> JwMem BiI BiI MsWord JwMem Prop)\n");
+    print_str("  (fn A JwMem n BiI off BiI x MsWord B JwMem\n");
+    print_str("    (And (McWordEq (B n off) x)\n");
+    print_str("      (Pi i BiI j BiI (-> (Or (BiNe i n) (BiNe j off)) (McWordEq (A i j) (B i j)))))))\n");
+    print_str("(def JwPush (-> BiI BiI MsWord JwSteps JwSteps)\n");
+    print_str("  (fn n BiI off BiI x MsWord R JwSteps A JwMem B JwMem\n");
+    print_str("    (Pi g Prop (-> (Pi C JwMem (-> (JwWrite A n off x C) (R C B) g)) g))))\n");
+    print_str("(def JwLast (-> BiI BiI MsWord JwSteps)\n");
+    print_str("  (fn n BiI off BiI x MsWord A JwMem B JwMem (JwWrite A n off x B)))\n");
+    print_str("(def JwNameWidth"); width(a.widths[0]);
+    print_str("(def JwReadNameWidth"); width(a.widths[1]);
+    print_str("(def JwReserveNameWidth"); width(a.widths[2]);
+    print_str("(def JwPushNameWidth"); width(a.widths[3]);
+    print_str("(def JwDeclWidth"); width(a.widths[4]);
+    print_str("(def JwReadDeclWidth"); width(a.widths[5]);
+    print_str("(def JwReserveDeclWidth"); width(a.widths[6]);
+    print_str("(def JwPushDeclWidth"); width(a.widths[7]);
+    print_str("(def JwLink"); reader(a.offsets[3]);
+    print_str("(def JwTag"); reader(a.offsets[6]);
+    print_str("(def JwName"); reader(a.offsets[7]);
+    print_str("(def JwTy"); reader(a.offsets[10]);
+    print_str("(def JwVal"); reader(a.offsets[11]);
+    print_str("(def JwId (-> RwAddr BiI BiI MsWord) (fn word RwAddr n BiI r BiI ");
+    emit_index(a.returned,2,a.id_from_names); print_str("))\n");
+    print_str("(def JwNameWrite (-> RwAddr BiI BiI MsWord MsWord JwSteps)\n");
+    print_str("  (fn word RwAddr n BiI r BiI start MsWord len MsWord");
+    writes(&a,true,0,a.widths[3]);
+    print_str("(def JwDeclWrite (-> RwAddr BiI BiI BiI MsWord MsWord JwSteps)\n");
+    print_str("  (fn word RwAddr n BiI r BiI k BiI a MsWord x MsWord");
+    writes(&a,false,32,a.widths[7]);
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut a = Plan { widths: [0usize;8], offsets: [0usize;32], writes: [0usize;64],
+        id_from_names: true, link: 0, name: 0, returned: 0 };
+    if load(&s,&mut a) == None { return 1; }
+    emit(&a);
+    0
+}
+
+#[test]
+fn slots() {
+    let mut p = Scan { at: 0 };
+    let s = b"decl ty value recursive unknown";
+    assert field(&s,&mut p,true) == Some(3usize);
+    assert field(&s,&mut p,false) == Some(4usize);
+    assert field(&s,&mut p,false) == Some(5usize);
+    assert field(&s,&mut p,false) == Some(21usize);
+    assert field(&s,&mut p,false) == None;
+    assert locate(b"fn name(){} fn name(){}",b"name") == None;
+    assert locate(b"fn x(){fn decl(){}}",b"decl") == None;
+}

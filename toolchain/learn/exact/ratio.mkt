@@ -1,0 +1,55 @@
+// Consecutive Euclidean divisions have decreasing denominators. Keep a
+// shift that exposes a machine-sized leading part of the denominator.
+// Reuse it until the leading part gets too short to estimate the digit.
+#[derive(Copy)]
+pub struct Step { pub digit: BigInt, pub rest: BigInt }
+
+pub fn divide(a: BigInt, b: BigInt, skip: &mut usize) -> Step {
+    assert a >= 0 && b > 0;
+    if a < b { return Step { digit: 0, rest: a }; }
+    if b == 1 { return Step { digit: a, rest: 0 }; }
+    let word = u128::MAX as BigInt;
+    if a <= word { return Step { digit: a/b, rest: a%b }; }
+    if b > word {
+        let mut top = b >> (skip as u32);
+        if top < 4294967296BigInt || top > word {
+            skip = domain::bits(b)-64;
+            top = b >> (skip as u32);
+        }
+        let high = a >> (skip as u32);
+        if high <= word {
+            // Replacing b by its rounded-down prefix gives an upper
+            // estimate. If q <= top the excess is at most one digit,
+            // since a >= q*top*2^skip and b < (top+1)*2^skip.
+            let q = ((high as u128)/(top as u128)) as BigInt;
+            if q <= top {
+                let r = if q == 1 { a-b } else { a-q*b };
+                if r < 0 { return Step { digit: q-1, rest: r+b }; }
+                return Step { digit: q, rest: r };
+            }
+        }
+    }
+    let q = quotient::divide(a,b);
+    Step { digit: q, rest: a-q*b }
+}
+
+#[test]
+fn consecutive_quotients_match_the_full_division() {
+    let mut skip = 0usize;
+    for i in 0usize..40 {
+        let width = 4096usize-101*i;
+        let b = (1BigInt << (width as u32))+((1BigInt << ((width-3) as u32))-1);
+        let q = (1BigInt << ((i%9) as u32))+1;
+        let a = q*b-1;
+        let step = divide(a,b,&mut skip);
+        assert step.digit == q-1 && step.rest == b-1;
+        let exact = divide(a+1,b,&mut skip);
+        assert exact.digit == q && exact.rest == 0;
+    }
+    let wide = 1BigInt << 4200;
+    let small = divide(wide,3,&mut skip);
+    assert small.rest == 1 && small.digit == wide/3;
+    let narrow = (1BigInt << 129)+1;
+    let large = divide(wide,narrow,&mut skip);
+    assert large.digit == wide/narrow && large.rest == wide%narrow;
+}

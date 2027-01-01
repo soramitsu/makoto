@@ -275,15 +275,15 @@ jq -nr 'range(113)|"control \(.)"' >grouped-fixture/rejected
 echo '{"wrapper_bit_mutations":2464}' >grouped-fixture/adapter
 "$checks" grouped-controls "$root" . grouped-fixture >report
 jq -e '.count==113 and (.rejected|length)==113 and .wrapper_bit_mutations==2464' report >/dev/null
-head -n 21 grouped-fixture/rejected >room-fixture/rejected
+head -n 19 grouped-fixture/rejected >room-fixture/rejected
 jq -n '{comparison:{changed:[range(1052)],added:[range(583)],removed:[range(110)]},
     core:"observed",ofuda_sha256:"receipt"}' >room-fixture/projection
 printf 'code' >room-fixture/linked
-printf 'template' >room-fixture/headroom
-jq -n --arg pin "$(digest room-fixture/headroom)" '{headroom:$pin}' >room-fixture/observed
+jq -n --arg pin "$(digest room-fixture/linked)" '{headroom:$pin}' >room-fixture/observed
 "$checks" room-controls "$root" . room-fixture >report
-jq -e --arg hash "$(digest room-fixture/linked)" '.count==21 and .linked_sha256==$hash' report >/dev/null
-echo changed >>room-fixture/headroom
+jq -e --arg hash "$(digest room-fixture/linked)" \
+    '.count==19 and .linked_sha256==$hash and .headroom_sha256==$hash' report >/dev/null
+echo '{"headroom":"changed"}' >room-fixture/observed
 reject room-controls "$root" . room-fixture
 head -n 5 grouped-fixture/rejected >room-fixture/rejected
 "$checks" room-chain "$root" . room-fixture >report

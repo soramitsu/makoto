@@ -205,9 +205,11 @@ with `leanchecker`.
 Run `formal/lean/audit/parallel_lanes.sh --work-dir /path/to/new-directory`
 to retain the emitted C, Ukehi declarations, observed buffers, control
 diagnostics and Lean modules. The launcher needs Kamotsu from this checkout,
-jq, a C compiler and the pinned Lean toolchain. It builds the compiler and
-publication observer with Cargo offline unless you supply `--makotoc FILE`
-and `--observer FILE`. Use matching revisions of both executables.
+jq, a C compiler and the pinned Lean toolchain. It takes `makotoc` from
+`MAKOTOC` or PATH unless you supply `--makotoc FILE`, and builds the
+publication observer from the Makoto sources of this checkout unless you
+supply `--observer FILE`.
+Use matching revisions of both executables.
 
 Each retained `runtime/inputs1`, `runtime/inputs2`, `fixed/inputs1` and
 `fixed/inputs2` directory has a `Stores.lean` proof and a
@@ -235,7 +237,7 @@ The [source audit](audit/Crc64Source.lean) checks the entry guard, the eight-byt
 
 The native CRC-16 audit proves the slicing-by-four tables and 128-bit carry-less products equal the eight MSB-first bit steps with polynomial `0x1021`. The block proof covers seed placement, wire byte order, any number of complete blocks and the final tail. The C source check regenerates the table basis, compares all 1,024 entries and checks the table loops, PMULL and PCLMULQDQ expressions, seed and tail against the model. The ordinary `check.sh` gate includes these checks and independent kernel replay.
 
-To compare the native proof with the actual package contract and the Rust reference, run the following from the Makoto repository root. The command regenerates the selected package’s Lean definitions through Kamotsu and Ukehi in a temporary directory and runs leanchecker on the resulting proof.
+To compare the native proof with the actual package contract and the Rust reference, run the following from the Makoto repository root. The command regenerates the selected package’s Lean definitions in a temporary directory with the [obligation generator](audit/Norito/checksum/definitions/main.mkt) and runs leanchecker on the resulting proof. It builds the generator with `makoto-seed` from `MAKOTO_TOOLS` (default `target/toolchain`). `CHECKSUM_DEFINITIONS` names a built one instead.
 
 ```sh
 formal/lean/audit/check_norito_crc16.sh --package libraries/norito --iroha ../iroha

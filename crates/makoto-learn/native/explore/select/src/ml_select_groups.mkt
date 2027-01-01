@@ -1,0 +1,257 @@
+use ml_random::permutation;
+use ml_select_folds::folds_of;
+use ml_sort::{argsort, sort};
+use ml_vec::{filled, push};
+
+/// Count the rows of each group.
+fn count_rows(groups: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..groups.len()
+        invariant out.len() == old(out).len()
+    {
+        let g: usize = groups[i];
+        if g < out.len() {
+            out[g] = out[g] +% 1;
+        }
+    }
+}
+
+/// `out[i]` becomes a key that is smaller for a larger group.
+fn falling_sizes(counts: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < counts.len() {
+            out[i] = usize::MAX - counts[order[i]];
+        }
+    }
+}
+
+/// The position of the smallest element, the first one among equals.
+fn smallest(x: &[usize]) -> usize
+    requires x.len() >= 1
+    ensures result < x.len()
+{
+    let mut best: usize = 0;
+    for i in 0..x.len()
+        invariant best < x.len()
+    {
+        if x[i] < x[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Give each group a fold, in the order `order[by_size[0]]`, `order[by_size[1]]`, ..
+fn assign(
+    order: &[usize],
+    by_size: &[usize],
+    counts: &[usize],
+    sizes: &mut [usize],
+    table: &mut [usize],
+)
+    requires sizes.len() >= 1
+    ensures table.len() == old(table).len()
+{
+    for i in 0..by_size.len()
+        invariant sizes.len() == old(sizes).len()
+        invariant table.len() == old(table).len()
+    {
+        if by_size[i] < order.len() {
+            let g: usize = order[by_size[i]];
+            if g < table.len() && g < counts.len() {
+                let f = smallest(&sizes);
+                table[g] = f;
+                sizes[f] = sizes[f] +% counts[g];
+            }
+        }
+    }
+}
+
+/// The fold of each group, for the numbers of the groups of the rows.
+fn folds_of_groups(of: &[usize], groups: usize, folds: usize, r: &mut Rng) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+    requires folds >= 1
+    ensures match result {
+        Ok(t) => t.len() == groups,
+        Err(_) => true,
+    }
+{
+    let mut counts = filled(groups, 0usize)?;
+    count_rows(&of, &mut counts);
+    let order = permutation(groups, &mut r)?;
+    let mut keys = filled(groups, 0usize)?;
+    falling_sizes(&counts, &order, &mut keys);
+    let by_size = argsort(&keys)?;
+    let mut sizes = filled(folds, 0usize)?;
+    let mut table = filled(groups, 0usize)?;
+    assign(&order, &by_size, &counts, &mut sizes, &mut table);
+    Ok(table)
+}
+
+/// `out[i] = table[of[i]]`.
+fn look_up(of: &[usize], table: &[usize], out: &mut [usize])
+    requires out.len() == of.len() && within(of@, table.len())
+    ensures out.len() == of.len()
+    ensures forall |k in 0..of.len()| out[k] == table[of[k] as int]
+{
+    for i in 0..of.len()
+        invariant out.len() == of.len()
+        invariant forall |k in 0..i| out[k] == table[of[k] as int]
+    {
+        out[i] = table[of[i]];
+    }
+}
+
+/// The fold of each row, from those of the groups.
+fn spread(groups: &[i64], n: &Numbered, table: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires n.of.len() == groups.len() && within(n.of@, n.values.len())
+    requires table.len() == n.values.len() && rising(n.values@)
+    requires stands_for(n.of@, n.values@, groups@)
+    ensures match result {
+        Ok(v) => v.len() == groups.len() && whole(groups@, v@),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(n.of.len(), 0usize)?;
+    look_up(&n.of, &table, &mut out);
+    proof {
+        same_fold(groups@, n.of@, n.values@, table@, out@);
+    }
+    Ok(out)
+}
+
+pub fn grouped_k_fold(groups: &[i64], folds: usize, r: &mut Rng) -> Result<Folds, Error> {
+    if folds < 2 {
+        return Err(Error::Domain);
+    }
+    let n = numbered(&groups)?;
+    if folds > n.values.len() {
+        return Err(Error::Domain);
+    }
+    let table = folds_of_groups(&n.of, n.values.len(), folds, &mut r)?;
+    let of = spread(&groups, &n, &table)?;
+    folds_of(of, folds)
+}
+
+/// The different elements of a sorted slice.
+fn different(x: &[i64]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..x.len() {
+        if i == 0 || x[i] != x[i - 1] {
+            push(&mut out, x[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Give the entry at `order[i]` the number of different keys before it.
+fn count_up(keys: &[i64], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    let mut n: usize = 0;
+    let mut last: i64 = 0;
+    for i in 0..order.len()
+        invariant out.len() == old(out).len()
+        invariant n <= i
+    {
+        let row: usize = order[i];
+        if row < keys.len() && row < out.len() {
+            if i > 0 && keys[row] != last {
+                n = n + 1;
+            }
+            last = keys[row];
+            out[row] = n;
+        }
+    }
+}
+
+fn all_below(v: &[usize], n: usize) -> bool
+    ensures result ==> within(v@, n as int)
+{
+    for i in 0..v.len()
+        invariant forall |k in 0..i| v[k] < n
+    {
+        if v[i] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the numbers stand for the keys.
+fn all_stand_for(of: &[usize], values: &[i64], keys: &[i64]) -> bool
+    requires of.len() == keys.len() && within(of@, values.len())
+    ensures result ==> stands_for(of@, values@, keys@)
+{
+    for i in 0..keys.len()
+        invariant forall |k in 0..i| values[of[k] as int] == keys[k]
+    {
+        if values[of[i]] != keys[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_rising(v: &[i64]) -> bool
+    ensures result ==> rising(v@)
+{
+    for i in 0..v.len()
+        invariant forall |k in 0..i| forall |j in 0..k| v[j] < v[k]
+    {
+        if i > 0 && v[i - 1] >= v[i] {
+            return false;
+        }
+        proof {
+            one_more(v@, i as int);
+        }
+    }
+    true
+}
+
+/// The numbers and values, after tests that prove the contract. They cannot fail.
+fn sealed(keys: &[i64], of: Vec<usize>, values: Vec<i64>) -> Result<Numbered, Error>
+    ensures match result {
+        Ok(v) => v.of.len() == keys.len() && within(v.of@, v.values.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => rising(v.values@),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => v.of.len() == keys.len()
+            && within(v.of@, v.values.len())
+            && stands_for(v.of@, v.values@, keys@),
+        Err(_) => true,
+    }
+{
+    if of.len() != keys.len() || !all_below(&of, values.len()) {
+        return Err(Error::Shape);
+    }
+    if !is_rising(&values) || !all_stand_for(&of, &values, &keys) {
+        return Err(Error::Shape);
+    }
+    Ok(Numbered { of: of, values: values })
+}
+
+pub fn numbered(keys: &[i64]) -> Result<Numbered, Error> {
+    let order = argsort(&keys)?;
+    let mut sorted = ml_vec::copied(&keys)?;
+    sort(&mut sorted)?;
+    let values = different(&sorted)?;
+    let mut of = filled(keys.len(), 0usize)?;
+    count_up(&keys, &order, &mut of);
+    sealed(&keys, of, values)
+}

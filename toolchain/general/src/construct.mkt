@@ -1,0 +1,166 @@
+use arena::get;
+use arena::put;
+
+// Values that are put together from parts.
+
+// `((T3){`, to be closed by `})`.
+fn opened(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize) uses alloc {
+    hold::text(&mut m, &mut t, b"((");
+    hold::type_name(&mut m, &mut t, of);
+    hold::text(&mut m, &mut t, b"){");
+}
+
+// The same for a variant, beginning with its number.
+pub fn tagged(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize, ordinal: usize) {
+    opened(&mut m, &mut t, of);
+    hold::text(&mut m, &mut t, b".tag = ");
+    hold::digits(&mut m, &mut t, ordinal);
+}
+
+fn member(m: &mut Vec<usize>, t: &mut Vec<u8>, ordinal: usize, position: usize, back: usize) uses alloc {
+    if ordinal > 0 {
+        hold::text(&mut m, &mut t, b".u.v");
+        hold::digits(&mut m, &mut t, ordinal - 1);
+    }
+    hold::text(&mut m, &mut t, b".f");
+    hold::digits(&mut m, &mut t, position);
+    hold::text(&mut m, &mut t, b" = ");
+    let operand: usize = hold::record(&m, back);
+    hold::copy(&mut m, &mut t, operand);
+}
+
+fn done(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, number: usize, from: usize, of: usize) uses alloc {
+    hold::text(&mut m, &mut t, b"})");
+    hold::spend(&mut m, number, false);
+    hold::conclude(&mut m, &mut o, &mut t, number, from, hold::FRESH, of, true);
+}
+
+// A variant with positional parts, all of which are on the stack.
+pub fn variant(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, number: usize) {
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let target: usize = get(&m, get(&m, n, tree::INFO), call::TARGET);
+    let ordinal: usize = layout::position(&m, target);
+    let from: usize = hold::mark(&m);
+    let mut i: usize = 0;
+    tagged(&mut m, &mut t, of, ordinal);
+    while i < number
+        decreases number - i
+    {
+        hold::text(&mut m, &mut t, b", ");
+        member(&mut m, &mut t, ordinal +% 1, i, number - 1 - i);
+        i = i + 1;
+    }
+    done(&mut m, &mut o, &mut t, number, from, of);
+}
+
+pub fn tuple(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let number: usize = tree::child_count(&m, n);
+    let from: usize = hold::mark(&m);
+    let mut i: usize = 0;
+    opened(&mut m, &mut t, of);
+    while i < number
+        decreases number - i
+    {
+        if i > 0 { hold::text(&mut m, &mut t, b", "); }
+        member(&mut m, &mut t, 0, i, number - 1 - i);
+        i = i + 1;
+    }
+    done(&mut m, &mut o, &mut t, number, from, of);
+}
+
+// The fields of a record have been computed in the order in which they are
+// written, and each one says which member it sets.
+pub fn record(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let head: usize = tree::first(&m, n);
+    let number: usize = tree::child_count(&m, n) -% 1;
+    let from: usize = hold::mark(&m);
+    let mut field: usize = tree::next(&m, head);
+    let mut left: usize = number;
+    let mut ordinal: usize = 0;
+    if get(&m, head, tree::SORT) == meaning::VARIANT {
+        ordinal = layout::position(&m, get(&m, head, tree::D)) +% 1;
+        tagged(&mut m, &mut t, of, ordinal -% 1);
+        if number > 0 { hold::text(&mut m, &mut t, b", "); }
+    } else {
+        opened(&mut m, &mut t, of);
+        if number == 0 { hold::text(&mut m, &mut t, b"0"); }
+    }
+    while field != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let position: usize = layout::position(&m, get(&m, field, tree::INFO));
+        member(&mut m, &mut t, ordinal, position, left);
+        if left > 0 { hold::text(&mut m, &mut t, b", "); }
+        field = tree::next(&m, field);
+    }
+    done(&mut m, &mut o, &mut t, number, from, of);
+}
+
+pub fn array(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let number: usize = tree::child_count(&m, n);
+    let from: usize = hold::mark(&m);
+    let mut left: usize = number;
+    opened(&mut m, &mut t, of);
+    if number == 0 { hold::text(&mut m, &mut t, b"0"); } else { hold::text(&mut m, &mut t, b".at = {"); }
+    while left > 0
+        decreases left
+    {
+        left = left - 1;
+        let operand: usize = hold::record(&m, left);
+        hold::copy(&mut m, &mut t, operand);
+        if left > 0 { hold::text(&mut m, &mut t, b", "); }
+    }
+    if number > 0 { hold::text(&mut m, &mut t, b"}"); }
+    done(&mut m, &mut o, &mut t, number, from, of);
+}
+
+// `[x; N]` copies one value into every element.
+pub fn repeated(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let size: usize = get(&m, get(&m, of, types::B), types::A);
+    let made: usize = hold::temporary(&mut m);
+    let known: usize = facts::of(&mut m, of, 0, 4096);
+    hold::flush(&mut m, &mut o, &mut t);
+    hold::declare(&mut m, &mut o, of, hold::VALUE, made);
+    if size == 0 { output::text(&mut o, b" = {0};\n"); }
+    else {
+        output::text(&mut o, b";\nfor (m_usize i = 0; i < ");
+        output::number(&mut o, size);
+        output::text(&mut o, b"; ++i) e");
+        output::number(&mut o, made);
+        output::text(&mut o, b".at[i] = ");
+        hold::send(&m, &mut o, &t, hold::record(&m, 0));
+        output::text(&mut o, b";\n");
+    }
+    if tree::has(known, types::COUNTED) {
+        glue::keep(&mut m, &mut o, of);
+        output::text(&mut o, b"(&e");
+        output::number(&mut o, made);
+        output::text(&mut o, b");\n");
+    }
+    hold::spend(&mut m, 1, true);
+    hold::late(&mut m, &mut o);
+    standing(&mut m, &mut t, 1, made, of);
+}
+
+// The variable `eN` becomes the operand in place of the top `number`.
+pub fn standing(m: &mut Vec<usize>, t: &mut Vec<u8>, number: usize, made: usize, of: usize) {
+    let owns: bool = facts::owns(&mut m, of);
+    let from: usize = hold::mark(&m);
+    hold::text(&mut m, &mut t, b"e");
+    hold::digits(&mut m, &mut t, made);
+    hold::replace(&mut m, number, from, hold::ATOM, of, hold::VALUE);
+    if !owns { return; }
+    let position: usize = hold::own(&mut m, hold::TEMPORARY, made, of);
+    let part1: usize = hold::record(&m, 0);
+    put(&mut m, part1, hold::OWNER, position);
+}

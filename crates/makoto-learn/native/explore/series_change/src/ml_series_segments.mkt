@@ -1,0 +1,143 @@
+use ml_log::ln;
+use ml_real::{is_infinite, ldexp, max};
+use ml_stats_sums::{ZERO, collect, deviation, difference, number, settled, unit};
+use ml_sum::{Pair, pair_div, pair_mul, two_square};
+use ml_vec::{filled, push};
+
+/// The present values in the unit `2^k`.
+fn values_of(xs: &[f64], k: i32) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if is_infinite(xs[i]) {
+            return Err(Error::Domain);
+        }
+        if xs[i] == xs[i] {
+            push(&mut out, ldexp(xs[i], 0 -% k))?;
+        }
+    }
+    Ok(out)
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..xs.len() {
+        m = max(m, f64_abs(xs[i]));
+    }
+    m
+}
+
+fn mean_of(xs: &[f64]) -> Pair {
+    let mut s = ZERO;
+    for i in 0..xs.len() {
+        collect(&mut s, Pair { hi: xs[i], lo: 0.0 });
+    }
+    pair_div(settled(s), number(xs.len()))
+}
+
+/// Running sums of `xs - mean`, or of its squares, into places 1, 2, ..
+fn run(xs: &[f64], mean: Pair, squared: bool, hi: &mut [f64], lo: &mut [f64])
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let mut s = ZERO;
+    for i in 0..xs.len()
+        invariant hi.len() == old(hi).len()
+        invariant lo.len() == old(lo).len()
+    {
+        let d = deviation(xs[i], mean);
+        collect(
+            &mut s,
+            if squared {
+                let q = two_square(d.hi);
+                Pair { hi: q.hi, lo: q.lo + 2.0 * d.hi * d.lo }
+            } else {
+                d
+            },
+        );
+        s = settled(s);
+        let at = i +% 1;
+        if at < hi.len() && at < lo.len() {
+            hi[at] = s.hi;
+            lo[at] = s.lo;
+        }
+    }
+}
+
+fn last(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[xs.len() - 1] } else { 0.0 }
+}
+
+pub fn costs(xs: &[f64], shift: Shift) -> Result<Costs, Error> {
+    let k = unit(largest(&xs));
+    let own = values_of(&xs, k)?;
+    let n = own.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mean = mean_of(&own);
+    let mut a = filled(n +% 1, 0.0)?;
+    let mut b = filled(n +% 1, 0.0)?;
+    let mut c = filled(n +% 1, 0.0)?;
+    let mut d = filled(n +% 1, 0.0)?;
+    run(&own, mean, false, &mut a, &mut b);
+    run(&own, mean, true, &mut c, &mut d);
+    let variance = last(&c) / n as% f64;
+    let noise = match shift {
+        Shift::Mean(s) => ldexp(s, 0 -% k),
+        _ => 1.0,
+    };
+    if !(variance > 0.0) || !(noise > 0.0) || is_infinite(noise) {
+        return Err(Error::Domain);
+    }
+    Ok(
+        Costs {
+            shift: shift,
+            count: n,
+            sums: a,
+            sums_low: b,
+            squares: c,
+            squares_low: d,
+            noise: noise,
+            unit: 1.3862943611198906 * k as% f64,
+            least: 1e-12 * variance,
+        },
+    )
+}
+
+fn between(hi: &[f64], lo: &[f64], from: usize, to: usize) -> Pair {
+    if from < hi.len() && from < lo.len() && to < hi.len() && to < lo.len() {
+        difference(Pair { hi: hi[to], lo: lo[to] }, Pair { hi: hi[from], lo: lo[from] })
+    } else {
+        ZERO
+    }
+}
+
+pub fn cost(c: &Costs, from: usize, to: usize) -> f64 {
+    if to <= from {
+        return 0.0;
+    }
+    let n = (to - from) as% f64;
+    let mut left = between(&c.squares, &c.squares_low, from, to);
+    let around = match c.shift {
+        Shift::Variance => false,
+        _ => true,
+    };
+    if around {
+        let s = between(&c.sums, &c.sums_low, from, to);
+        left = difference(left, pair_div(pair_mul(s, s), number(to - from)));
+    }
+    let squares = max(left.hi, 0.0);
+    match c.shift {
+        Shift::Mean(_) => squares / c.noise / c.noise,
+        _ => {
+            let v = squares / n;
+            if v >= c.least {
+                n * (ln(v) + c.unit)
+            } else {
+                n * (ln(c.least) + c.unit + (v / c.least - 1.0))
+            }
+        },
+    }
+}

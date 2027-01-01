@@ -1,0 +1,72 @@
+// `kamotsu learn` with only the exact models of an existing module and the
+// evaluation of what it writes.
+//   learn-exact [--message-format json] learn OPTION..
+// The package is in the working directory. The driver sends the same requests
+// to the same functions. This program is a test of them that builds faster.
+//
+// Status: 0, 1 for a refusal, 2 for wrong options, 3 when a program of the
+// toolchain could not run.
+use cert_text::List;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+fn usage(message: &[u8]) -> i32 uses alloc,io { cmd_help::usage(&message); 2 }
+
+fn words() -> List uses alloc,env {
+    let mut out = cert_text::list();
+    let mut i = 1usize;
+    while i < 256 decreases 256-i {
+        let mut buffer = [0u8;4096];
+        let n = os_arg(i,&mut buffer);
+        if n < 0 { return out; }
+        cert_text::push(&mut out,&buffer[0..n as usize]);
+        i += 1;
+    }
+    out
+}
+
+fn learn(r: &mut Reporter, f: &Flags) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return 1; }
+    let root = match host::canonical(b".") { Ok(p) => p, Err(_) => { return usage(b"cannot find the working directory"); }, };
+    for i in 0usize..cert_text::entries(&f.rest) {
+        let word = cert_text::entry(&f.rest,i);
+        if is(&word,b"--evaluate") { return leval_command::run(&mut r,&root,&f,&carried); }
+    }
+    let request = match lex_request::parse(&f.rest,&mut problem) { Some(asked) => asked, None => { return usage(&problem); }, };
+    lexisting_command::run(&mut r,&root,&f,&carried,&request)
+}
+
+fn run() -> i32 uses alloc,env,fs,io,time {
+    let all = words();
+    let count = cert_text::entries(&all);
+    let mut at = 0usize;
+    let mut json = false;
+    if count > 2 {
+        let first = cert_text::entry(&all,0);
+        let second = cert_text::entry(&all,1);
+        if is(&first,b"--message-format") && is(&second,b"json") { json = true; at = 2; }
+    }
+    if at >= count { return usage(b"learn-exact [--message-format json] learn OPTION.."); }
+    let command = cert_text::entry(&all,at);
+    if !is(&command,b"learn") { return usage(b"learn-exact [--message-format json] learn OPTION.."); }
+    let mut rest = cert_text::list();
+    for i in at+1..count {
+        let word = cert_text::entry(&all,i);
+        cert_text::push(&mut rest,&word);
+    }
+    let mut f = cmd_flags::flags();
+    let message = cmd_flags::separate(&mut f,b"learn",&rest);
+    if message.len() > 0 { return usage(&message); }
+    let conflict = cmd_flags::check(&f,b"learn");
+    if conflict.len() > 0 { return usage(&conflict); }
+    let mut r = cmd_report::reporter(json,false);
+    learn(&mut r,&f)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let status = run();
+    if status != 0 { let _never = host_calls::sys_exit(status); }
+}

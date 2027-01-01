@@ -1,0 +1,400 @@
+; The Core 0.2 programs of the Rust emission tests at revision ffcb95ce7 in the
+; notation of toolchain/validate/val_asm.mkt. check.sh compiles each one in both
+; modes and compares the status and output with the values of those tests. The
+; comment before a base names its test. Every span is the dummy span.
+
+; wide_integers_compute_at_both_limits
+base wide
+(package wide)
+(fn main::main () () (uses Io)
+    (var a u128) (var k u128) (var hi u128) (var h64 u64) (var m i128) (var m1 i128) (var p i128) (var ks i128)
+    (var q i128) (var q64 i64) (var r i128) (var r64 i64) (var lt bool) (var w u64) (var s i128) (var s64 i64)
+    (var sh u128) (var sh64 u64) (var low i128) (var product i128) (var same bool) (var wrapped u128) (var zero bool)
+    (var big_q u128) (var big_r u128) (var big_q64 u64) (var big_r_hi u128) (var big_r64 u64) (var neg_big i128)
+    (var nr i128) (var nr64 i64) (var nq i128) (var nq64 i64) (var full u128) (var full_same bool)
+    (do
+        (let a 340282366920938463463374607431768211455u128) (let k 18446744073709551616u128)
+        (let hi (/ a k)) (let h64 (cast hi u64)) (call _ print_uint (h64)) (call _ println ())
+        (let m -170141183460469231731687303715884105728i128) (let m1 (+ m 1i128)) (let p (neg m1))
+        (let ks 18446744073709551616i128) (let q (/ p ks)) (let q64 (cast q i64)) (call _ print_int (q64)) (call _ println ())
+        (let r (/ m1 ks)) (let r64 (cast r i64)) (call _ print_int (r64)) (call _ println ())
+        (let lt (< m m1)) (call _ print_bool (lt)) (call _ println ())
+        (let w (cast% m u64)) (call _ print_uint (w)) (call _ println ())
+        (let s (% -5i128 3i128)) (let s64 (cast s i64)) (call _ print_int (s64)) (call _ println ())
+        (let sh (>> a 127u32)) (let sh64 (cast sh u64)) (call _ print_uint (sh64)) (call _ println ())
+        ; The product -2^63 * 2^64 is exactly i128::MIN and does not overflow.
+        (let low -9223372036854775808i128) (let product (* low ks)) (let same (== product m)) (call _ print_bool (same)) (call _ println ())
+        (let wrapped (+% a 1u128)) (let zero (== wrapped 0u128)) (call _ print_bool (zero)) (call _ println ())
+        ; A divisor above 2^127 gives a quotient of one and a full-width remainder.
+        (let big_q (/ a 170141183460469231731687303715884105729u128))
+        (let big_r (% a 170141183460469231731687303715884105729u128))
+        (let big_q64 (cast big_q u64)) (let big_r_hi (>> big_r 64u32)) (let big_r64 (cast big_r_hi u64))
+        (call _ print_uint (big_q64)) (call _ println ()) (call _ print_uint (big_r64)) (call _ println ())
+        (let neg_big -1267650600228229401496703205376i128) (let nr (% neg_big 7i128)) (let nr64 (cast nr i64))
+        (let nq (/ neg_big 1237940039285380274899124224i128)) (let nq64 (cast nq i64))
+        (call _ print_int (nr64)) (call _ println ()) (call _ print_int (nq64)) (call _ println ())
+        (let full (* 18446744073709551615u128 18446744073709551617u128)) (let full_same (== full a)) (call _ print_bool (full_same)) (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; wide_overflow_faults_only_in_checked_builds
+base wide_fault
+(package wide_fault)
+(fn main::main () () (var a u128) (var s u128)
+    (do (let a 340282366920938463463374607431768211455u128) (let s (+ a 1u128)) (return)))
+(entry main::main)
+end
+
+; payload_enums_bind_check_project_and_compare
+base shapes
+(package shapes)
+(enum main::Shape (Circle u64) (Rect u64 u64) (Empty))
+(fn main::area ((s main::Shape)) u64 (var r u64) (var w u64) (var h u64) (temp t0 u64) (temp t1 u64)
+    (do (switch s
+        ((bind 0 r) (let t0 (* r 3u64)) (return t0))
+        ((bind 1 w h) (let t1 (* w h)) (return t1))
+        (_ (return 0u64)))))
+(fn main::main () () (uses Io) (var c main::Shape) (temp x1 u64) (var rr main::Shape) (temp x2 u64) (var em main::Shape)
+    (temp x3 u64) (var r2 main::Shape) (var h u64) (var t u32) (var t64 u64) (var r3 main::Shape) (var r4 main::Shape)
+    (var same bool) (var differ bool)
+    (do
+        (let c (variant main::Shape 0 7u64)) (call x1 main::area (c)) (call _ print_uint (x1)) (call _ println ())
+        (let rr (variant main::Shape 1 4u64 5u64)) (call x2 main::area (rr)) (call _ print_uint (x2)) (call _ println ())
+        (let em (variant main::Shape 2)) (call x3 main::area (em)) (call _ print_uint (x3)) (call _ println ())
+        (let r2 (variant main::Shape 1 6u64 7u64)) (variant-check r2 1) (let h (load (r2 ?1 .1))) (call _ print_uint (h)) (call _ println ())
+        (let t (tag r2)) (let t64 (cast t u64)) (call _ print_uint (t64)) (call _ println ())
+        (let r3 (variant main::Shape 1 6u64 7u64)) (let same (== r2 r3))
+        (let r4 (variant main::Shape 0 6u64)) (let differ (== r2 r4))
+        (call _ print_bool (same)) (call _ println ()) (call _ print_bool (differ)) (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; variant_checks_fault_with_status_106_and_are_erased_in_release
+base variant_fault
+(package variant)
+(enum main::Shape (Circle u64) (Rect u64 u64) (Empty))
+(fn main::area ((s main::Shape)) u64 (var r u64) (var w u64) (var h u64) (temp t0 u64) (temp t1 u64)
+    (do (switch s
+        ((bind 0 r) (let t0 (* r 3u64)) (return t0))
+        ((bind 1 w h) (let t1 (* w h)) (return t1))
+        (_ (return 0u64)))))
+(fn main::main () () (uses Io) (var e main::Shape) (var five u64)
+    (do (let e (variant main::Shape 2)) (variant-check e 1) (let five 5u64) (call _ print_uint (five)) (call _ println ()) (return)))
+(entry main::main)
+end
+
+; vectors_grow_and_edit_through_every_intrinsic
+base vectors
+(package vectors)
+(fn main::main () () (uses Io Alloc) (mut v (Vec u64)) (temp ok bool) (temp popped (Option u64)) (var x u64) (var n usize) (var n64 u64)
+    (var arr (Array u64 3)) (temp removed u64) (temp swapped u64) (temp cap usize) (var cap64 u64) (mut i usize) (var len usize)
+    (var more bool) (temp j usize) (var item u64) (var i1 usize)
+    (temp v0 (Vec u64)) (temp ok2 bool) (temp ok3 bool)
+    (do
+        (call v0 @builtin::vec_new<u64> ()) (let v (move v0)) (call ok @builtin::vec_try_reserve<u64> ((&mut v) 3usize))
+        (call _ @builtin::vec_push<u64> ((&mut v) 10u64)) (call _ @builtin::vec_push<u64> ((&mut v) 20u64)) (call _ @builtin::vec_push<u64> ((&mut v) 30u64))
+        (call popped @builtin::vec_pop<u64> ((&mut v))) (switch popped ((some x) (call _ print_uint (x)) (call _ println ())) (none))
+        (let n (len v)) (let n64 (cast n u64)) (call _ print_uint (n64)) (call _ println ())
+        (let arr (array 1u64 2u64 3u64)) (call ok2 @builtin::vec_try_reserve<u64> ((&mut v) 3usize))
+        (call _ @builtin::vec_extend_from_slice<u64> ((&mut v) (& arr))) (call _ @builtin::vec_reverse<u64> ((&mut v)))
+        (call ok3 @builtin::vec_try_reserve<u64> ((&mut v) 1usize)) (call _ @builtin::vec_insert<u64> ((&mut v) 0usize 99u64))
+        (call removed @builtin::vec_remove<u64> ((&mut v) 1usize)) (call _ print_uint (removed)) (call _ println ())
+        (call swapped @builtin::vec_swap_remove<u64> ((&mut v) 0usize)) (call _ print_uint (swapped)) (call _ println ())
+        (call _ @builtin::slice_swap<u64> ((&mut v) 0usize 3usize)) (call _ @builtin::vec_truncate<u64> ((&mut v) 3usize))
+        (call cap @builtin::vec_capacity<u64> ((& v))) (let cap64 (cast cap u64)) (call _ print_uint (cap64)) (call _ println ())
+        (let i 0usize)
+        (while ((let len (len v)) (let more (< i len))) more () ((- (len (view v)) (lift i)))
+            (check j i v) (let item (load (v [j]))) (call _ print_uint (item)) (call _ println ()) (let i1 (+ i 1usize)) (store i i1))
+        (drop v) (return)))
+(fn @builtin::slice_swap<u64> ((s &mut (Slice u64)) (i usize) (j usize)) () pub (op Heap SliceSwap))
+(fn @builtin::vec_capacity<u64> ((v & (Vec u64))) usize pub (op Heap VecCapacity))
+(fn @builtin::vec_extend_from_slice<u64> ((v &mut (Vec u64)) (s & (Slice u64))) () pub (op Heap VecExtendFromSlice))
+(fn @builtin::vec_insert<u64> ((v &mut (Vec u64)) (i usize) (x u64)) () pub (op Heap VecInsert))
+(fn @builtin::vec_new<u64> () (Vec u64) pub (op Heap VecNew))
+(fn @builtin::vec_pop<u64> ((v &mut (Vec u64))) (Option u64) pub (op Heap VecPop))
+(fn @builtin::vec_push<u64> ((v &mut (Vec u64)) (x u64)) () pub (op Heap VecPush))
+(fn @builtin::vec_remove<u64> ((v &mut (Vec u64)) (i usize)) u64 pub (op Heap VecRemove))
+(fn @builtin::vec_reverse<u64> ((v &mut (Slice u64))) () pub (op Heap VecReverse))
+(fn @builtin::vec_swap_remove<u64> ((v &mut (Vec u64)) (i usize)) u64 pub (op Heap VecSwapRemove))
+(fn @builtin::vec_truncate<u64> ((v &mut (Vec u64)) (n usize)) () pub (op Heap VecTruncate))
+(fn @builtin::vec_try_reserve<u64> ((v &mut (Vec u64)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(entry main::main)
+end
+
+; boxes_shared_cells_and_recursive_enums_release_exactly_once
+base boxes
+(package boxes)
+(enum main::List (Nil) (Cons u64 (Box main::List)))
+(fn main::main () () (uses Io Alloc) (mut vb (Vec (Box u64))) (temp ok bool) (temp ob (Option (Box u64))) (var b1 (Box u64)) (temp ob2 (Option (Box u64)))
+    (var b2 (Box u64)) (temp pb (Option (Box u64))) (var b3 (Box u64)) (var u u64) (temp ob4 (Option (Box u64))) (var b4 (Box u64)) (mut b5 (Box u64)) (var y u64)
+    (temp os (Option (Shared u64))) (var s1 (Shared u64)) (temp s2 (Shared u64)) (var z u64) (var nil main::List) (temp on (Option (Box main::List)))
+    (var tail (Box main::List)) (var cons main::List) (var head u64) (mut inner (Vec u64)) (temp osv (Option (Shared (Vec u64))))
+    (var sv1 (Shared (Vec u64))) (temp sv2 (Shared (Vec u64))) (var len usize) (var len64 u64)
+    (temp vb0 (Vec (Box u64))) (temp inner0 (Vec u64)) (temp ok2 bool)
+    (do
+        (call vb0 @builtin::vec_new<Box<u64>> ()) (let vb (move vb0)) (call ok @builtin::vec_try_reserve<Box<u64>> ((&mut vb) 2usize))
+        (call ob @builtin::box_try_new<u64> (5u64)) (switch (move ob) ((bind 1 b1) (call _ @builtin::vec_push<Box<u64>> ((&mut vb) (move b1)))) (none))
+        (call ob2 @builtin::box_try_new<u64> (6u64)) (switch (move ob2) ((bind 1 b2) (call _ @builtin::vec_push<Box<u64>> ((&mut vb) (move b2)))) (none))
+        (call pb @builtin::vec_pop<Box<u64>> ((&mut vb))) (switch (move pb) ((bind 1 b3) (let u (unbox (move b3))) (call _ print_uint (u)) (call _ println ())) (none))
+        (call _ @builtin::vec_truncate<Box<u64>> ((&mut vb) 0usize)) (drop vb)
+        (call ob4 @builtin::box_try_new<u64> (1u64))
+        (switch (move ob4) ((bind 1 b4) (let b5 (move b4)) (store (b5 *) 8u64) (let y (load (b5 *))) (call _ print_uint (y)) (call _ println ()) (drop b5)) (none))
+        (call os @builtin::shared_try_new<u64> (41u64))
+        (switch (move os) ((bind 1 s1) (call s2 @builtin::shared_clone<u64> ((& s1))) (let z (load (s2 *))) (call _ print_uint (z)) (call _ println ()) (drop s2) (drop s1)) (none))
+        ; Cons(3, Box(Nil)): the payload binds the head and drops the boxed tail.
+        (let nil (variant main::List 0)) (call on @builtin::box_try_new<main::List> ((move nil)))
+        (switch (move on) ((bind 1 tail) (let cons (variant main::List 1 3u64 (move tail)))
+            (switch (move cons) ((bind 1 head _) (call _ print_uint (head)) (call _ println ())) (_))) (none))
+        ; A shared vector: the last of two owners frees the elements once.
+        (call inner0 @builtin::vec_new<u64> ()) (let inner (move inner0)) (call ok2 @builtin::vec_try_reserve<u64> ((&mut inner) 1usize)) (call _ @builtin::vec_push<u64> ((&mut inner) 4u64))
+        (call osv @builtin::shared_try_new<Vec<u64>> ((move inner)))
+        (switch (move osv) ((bind 1 sv1) (call sv2 @builtin::shared_clone<Vec<u64>> ((& sv1))) (drop sv1)
+            (let len (len (sv2 *))) (let len64 (cast len u64)) (call _ print_uint (len64)) (call _ println ()) (drop sv2)) (none))
+        (return)))
+(fn @builtin::box_try_new<main::List> ((x main::List)) (Option (Box main::List)) pub (uses Alloc) (op Heap BoxTryNew))
+(fn @builtin::box_try_new<u64> ((x u64)) (Option (Box u64)) pub (uses Alloc) (op Heap BoxTryNew))
+(fn @builtin::shared_clone<Vec<u64>> ((s & (Shared (Vec u64)))) (Shared (Vec u64)) pub (op Heap SharedClone))
+(fn @builtin::shared_clone<u64> ((s & (Shared u64))) (Shared u64) pub (op Heap SharedClone))
+(fn @builtin::shared_try_new<Vec<u64>> ((x (Vec u64))) (Option (Shared (Vec u64))) pub (uses Alloc) (op Heap SharedTryNew))
+(fn @builtin::shared_try_new<u64> ((x u64)) (Option (Shared u64)) pub (uses Alloc) (op Heap SharedTryNew))
+(fn @builtin::vec_new<Box<u64>> () (Vec (Box u64)) pub (op Heap VecNew))
+(fn @builtin::vec_new<u64> () (Vec u64) pub (op Heap VecNew))
+(fn @builtin::vec_pop<Box<u64>> ((v &mut (Vec (Box u64)))) (Option (Box u64)) pub (op Heap VecPop))
+(fn @builtin::vec_push<Box<u64>> ((v &mut (Vec (Box u64))) (x (Box u64))) () pub (op Heap VecPush))
+(fn @builtin::vec_push<u64> ((v &mut (Vec u64)) (x u64)) () pub (op Heap VecPush))
+(fn @builtin::vec_truncate<Box<u64>> ((v &mut (Vec (Box u64))) (n usize)) () pub (op Heap VecTruncate))
+(fn @builtin::vec_try_reserve<Box<u64>> ((v &mut (Vec (Box u64))) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(fn @builtin::vec_try_reserve<u64> ((v &mut (Vec u64)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(entry main::main)
+end
+
+; loop_exits_leave_or_restart_the_named_loop
+base loop_exits
+(package loops)
+(fn main::main () () (uses Io) (mut i u64) (mut total u64) (var c bool) (var i1 u64) (var r u64) (var even bool)
+    (var big bool) (var t1 u64) (mut j u64) (mut k u64) (var cj bool) (var ck bool) (var j1 u64) (var k1 u64) (var jk u64) (var six bool)
+    (do
+        (let i 0u64) (let total 0u64)
+        (while ((let c (< i 10u64))) c () ((- 10 (lift i)))
+            (let i1 (+ i 1u64)) (store i i1) (let r (% i 2u64)) (let even (== r 0u64)) (if even ((continue 0)) ())
+            (let big (> i 7u64)) (if big ((break 0)) ()) (let t1 (+ total i)) (store total t1))
+        (call _ print_uint (total)) (call _ println ())
+        (let j 0u64) (let k 0u64)
+        (while ((let cj (< j 5u64))) cj () ((- 5 (lift j)))
+            (let j1 (+ j 1u64)) (store j j1) (store k 0u64)
+            (while ((let ck (< k 5u64))) ck () ((- 5 (lift k)))
+                (let k1 (+ k 1u64)) (store k k1) (let jk (* j k)) (let six (== jk 6u64)) (if six ((break 1)) ())))
+        (call _ print_uint (j)) (call _ println ()) (call _ print_uint (k)) (call _ println ()) (return)))
+(entry main::main)
+end
+
+; ranges_lend_subslices_of_arrays_and_vectors
+base ranges
+(package ranges)
+(fn main::sum ((s & (Slice u8))) u64 (mut i usize) (mut acc u64) (var n usize) (var more bool) (temp j usize) (var e u8) (var e64 u64)
+    (var a1 u64) (var i1 usize)
+    (do (let i 0usize) (let acc 0u64) (let n (len s))
+        (while ((let more (< i n))) more () ((- (lift n) (lift i)))
+            (check j i s) (let e (load (s [j]))) (let e64 (cast e u64)) (let a1 (+ acc e64)) (store acc a1) (let i1 (+ i 1usize)) (store i i1))
+        (return acc)))
+(fn main::main () () (uses Io Alloc) (var arr (Array u8 6)) (temp lo usize) (temp hi usize) (temp x u64) (mut v (Vec u8)) (temp ok bool)
+    (temp lo2 usize) (temp hi2 usize) (temp x2 u64) (temp x3 u64) (temp ve (Vec u8)) (temp lo3 usize) (temp hi3 usize) (temp x4 u64)
+    (temp v0 (Vec u8))
+    (do
+        (let arr (array 1u8 2u8 3u8 4u8 5u8 6u8)) (range-check arr 1usize 4usize lo hi) (call x main::sum ((& arr [lo..hi]))) (call _ print_uint (x)) (call _ println ())
+        (call v0 @builtin::vec_new<u8> ()) (let v (move v0)) (call ok @builtin::vec_try_reserve<u8> ((&mut v) 4usize))
+        (call _ @builtin::vec_push<u8> ((&mut v) 7u8)) (call _ @builtin::vec_push<u8> ((&mut v) 8u8)) (call _ @builtin::vec_push<u8> ((&mut v) 9u8))
+        (range-check v 1usize 3usize lo2 hi2) (call x2 main::sum ((& v [lo2..hi2]))) (call _ print_uint (x2)) (call _ println ())
+        (call x3 main::sum ((& v))) (call _ print_uint (x3)) (call _ println ())
+        ; The empty vector has no storage. Its only range is [0, 0).
+        (call ve @builtin::vec_new<u8> ()) (range-check ve 0usize 0usize lo3 hi3) (call x4 main::sum ((& ve [lo3..hi3]))) (call _ print_uint (x4)) (call _ println ())
+        (drop v) (drop ve) (return)))
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (x u8)) () pub (op Heap VecPush))
+(fn @builtin::vec_try_reserve<u8> ((v &mut (Vec u8)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(entry main::main)
+end
+
+; range_checks_fault_in_checked_builds_and_clamp_in_release
+base range_fault
+(package range_fault)
+(fn main::sum ((s & (Slice u8))) u64 (mut i usize) (mut acc u64) (var n usize) (var more bool) (temp j usize) (var e u8) (var e64 u64)
+    (var a1 u64) (var i1 usize)
+    (do (let i 0usize) (let acc 0u64) (let n (len s))
+        (while ((let more (< i n))) more () ((- (lift n) (lift i)))
+            (check j i s) (let e (load (s [j]))) (let e64 (cast e u64)) (let a1 (+ acc e64)) (store acc a1) (let i1 (+ i 1usize)) (store i i1))
+        (return acc)))
+(fn main::main () () (uses Io) (var arr (Array u8 6)) (temp lo usize) (temp hi usize) (temp x u64)
+    (do (let arr (array 1u8 2u8 3u8 4u8 5u8 6u8)) (range-check arr 1usize 9usize lo hi) (call x main::sum ((& arr [lo..hi]))) (call _ print_uint (x)) (call _ println ()) (return)))
+(entry main::main)
+end
+
+; constant_loans_read_one_copy_in_read_only_data
+base constant_loans
+(package consts)
+(const main::K (Array u8 4) (array u8 1u8 2u8 3u8 4u8))
+(const main::HI (Array u8 3) (array u8 104u8 105u8 10u8))
+(const main::EMPTY (Array u8 0) (array u8))
+(fn main::sum ((s & (Slice u8))) u64 (mut i usize) (mut acc u64) (var n usize) (var more bool) (temp j usize) (var e u8) (var e64 u64)
+    (var a1 u64) (var i1 usize)
+    (do (let i 0usize) (let acc 0u64) (let n (len s))
+        (while ((let more (< i n))) more () ((- (lift n) (lift i)))
+            (check j i s) (let e (load (s [j]))) (let e64 (cast e u64)) (let a1 (+ acc e64)) (store acc a1) (let i1 (+ i 1usize)) (store i i1))
+        (return acc)))
+(fn main::main () () (uses Io) (temp x u64) (temp y u64)
+    (do
+        (call _ @builtin::print_bytes ((&const main::EMPTY))) (call x main::sum ((&const main::K))) (call _ print_uint (x)) (call _ println ())
+        (call _ @builtin::print_bytes ((&const main::HI))) (call y main::sum ((&const main::K))) (call _ print_uint (y)) (call _ println ()) (return)))
+(fn @builtin::print_bytes ((x & (Slice u8))) () pub (uses Io) (op PrintBytes))
+(entry main::main)
+end
+
+; vectors_extend_from_constant_loans
+base constant_extend
+(package const_extend)
+(const main::H2 (Array u8 3) (array u8 2u8 104u8 50u8))
+(const main::EMPTY (Array u8 0) (array u8))
+(const main::W (Array u64 2) (array u64 7u64 9u64))
+(fn main::main () () (uses Io Alloc) (mut v (Vec u8)) (mut w (Vec u64)) (temp ok bool) (temp ok64 bool) (var n usize) (var n64 u64) (temp j usize)
+    (var byte u8) (var byte64 u64) (temp k usize) (var item u64)
+    (temp v0 (Vec u8)) (temp w0 (Vec u64))
+    (do
+        (call v0 @builtin::vec_new<u8> ()) (let v (move v0)) (call ok @builtin::vec_try_reserve<u8> ((&mut v) 6usize))
+        (call _ @builtin::vec_extend_from_slice<u8> ((&mut v) (&const main::H2))) (call _ @builtin::vec_extend_from_slice<u8> ((&mut v) (&const main::EMPTY)))
+        (call _ @builtin::vec_extend_from_slice<u8> ((&mut v) (&const main::H2)))
+        (let n (len v)) (let n64 (cast n u64)) (call _ print_uint (n64)) (call _ println ())
+        (check j 4usize v) (let byte (load (v [j]))) (let byte64 (cast byte u64)) (call _ print_uint (byte64)) (call _ println ())
+        (call w0 @builtin::vec_new<u64> ()) (let w (move w0)) (call ok64 @builtin::vec_try_reserve<u64> ((&mut w) 2usize)) (call _ @builtin::vec_extend_from_slice<u64> ((&mut w) (&const main::W)))
+        (check k 1usize w) (let item (load (w [k]))) (call _ print_uint (item)) (call _ println ())
+        (drop v) (drop w) (return)))
+(fn @builtin::vec_extend_from_slice<u64> ((v &mut (Vec u64)) (s & (Slice u64))) () pub (op Heap VecExtendFromSlice))
+(fn @builtin::vec_extend_from_slice<u8> ((v &mut (Vec u8)) (s & (Slice u8))) () pub (op Heap VecExtendFromSlice))
+(fn @builtin::vec_new<u64> () (Vec u64) pub (op Heap VecNew))
+(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))
+(fn @builtin::vec_try_reserve<u64> ((v &mut (Vec u64)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(fn @builtin::vec_try_reserve<u8> ((v &mut (Vec u8)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))
+(entry main::main)
+end
+
+; tasks_locks_and_atomics_follow_the_runtime_protocol, with the runtime of stub_runtime.c
+base tasks
+(package tasks)
+(fn main::work ((x u64)) u64 (temp y u64) (do (let y (* x 2u64)) (return y)))
+(fn main::inc ((b (Box u64))) u64 (uses Alloc) (temp v u64) (temp w u64) (do (let v (unbox (move b))) (let w (+ v 1u64)) (return w)))
+(fn main::bump ((c &mut u64) (k u64)) u64 (temp t u64) (do (let t (+ c k)) (store c t) (return t)))
+(fn main::main () () (uses Io Alloc Thread) (temp t1 (Option (Task u64))) (var h1 (Task u64)) (temp r1 u64) (temp ob (Option (Box u64))) (var bb (Box u64))
+    (temp t2 (Option (Task u64))) (var h2 (Task u64)) (temp r2 u64) (mut m (Mutex u64)) (temp r3 u64) (temp r4 u64) (temp a (Atomic u64)) (temp a1 u64)
+    (temp a2 u64) (temp a3 u64) (temp a4 u64) (temp a5 u64) (temp a6 u64) (temp t5 (Option (Task u64))) (var h5 (Task u64)) (temp nw u32) (var nw64 u64)
+    (temp m0 (Mutex u64))
+    (do
+        (spawn t1 main::work 21u64)
+        (switch (move t1) ((bind 1 h1) (call r1 @builtin::task_join<u64> ((move h1))) (call _ print_uint (r1)) (call _ println ())) (none))
+        (call ob @builtin::box_try_new<u64> (9u64))
+        (switch (move ob) ((bind 1 bb) (spawn t2 main::inc (move bb))
+            (switch (move t2) ((bind 1 h2) (call r2 @builtin::task_join<u64> ((move h2))) (call _ print_uint (r2)) (call _ println ())) (none))) (none))
+        (call m0 @builtin::mutex_new<u64> (5u64)) (let m (move m0)) (lock r3 m main::bump 3u64) (call _ print_uint (r3)) (call _ println ())
+        (call r4 @builtin::mutex_into_inner<u64> ((move m))) (call _ print_uint (r4)) (call _ println ())
+        (call a @builtin::atomic_new<u64> (1u64)) (call a1 @builtin::atomic_fetch_add_wrap<u64> ((& a) 2u64)) (call _ print_uint (a1)) (call _ println ())
+        (call a2 @builtin::atomic_load<u64> ((& a))) (call _ print_uint (a2)) (call _ println ())
+        (call a3 @builtin::atomic_compare_exchange<u64> ((& a) 3u64 7u64)) (call _ print_uint (a3)) (call _ println ())
+        (call a4 @builtin::atomic_load<u64> ((& a))) (call _ print_uint (a4)) (call _ println ())
+        (call a5 @builtin::atomic_swap<u64> ((& a) 9u64)) (call _ print_uint (a5)) (call _ println ())
+        (call a6 @builtin::atomic_into_inner<u64> ((move a))) (call _ print_uint (a6)) (call _ println ())
+        (spawn t5 main::work 1u64)
+        (switch (move t5) ((bind 1 h5) (call _ @builtin::task_detach<u64> ((move h5)))) (none))
+        (call nw @builtin::runtime_workers ()) (let nw64 (cast nw u64)) (call _ print_uint (nw64)) (call _ println ())
+        (return)))
+(fn @builtin::atomic_compare_exchange<u64> ((a & (Atomic u64)) (expected u64) (new u64)) u64 pub (uses Thread) (op Sync AtomicCompareExchange))
+(fn @builtin::atomic_fetch_add_wrap<u64> ((a & (Atomic u64)) (x u64)) u64 pub (uses Thread) (op Sync AtomicFetchAddWrap))
+(fn @builtin::atomic_into_inner<u64> ((a (Atomic u64))) u64 pub (uses Thread) (op Sync AtomicIntoInner))
+(fn @builtin::atomic_load<u64> ((a & (Atomic u64))) u64 pub (uses Thread) (op Sync AtomicLoad))
+(fn @builtin::atomic_new<u64> ((x u64)) (Atomic u64) pub (uses Thread) (op Sync AtomicNew))
+(fn @builtin::atomic_swap<u64> ((a & (Atomic u64)) (x u64)) u64 pub (uses Thread) (op Sync AtomicSwap))
+(fn @builtin::box_try_new<u64> ((x u64)) (Option (Box u64)) pub (uses Alloc) (op Heap BoxTryNew))
+(fn @builtin::mutex_into_inner<u64> ((m (Mutex u64))) u64 pub (op Sync MutexIntoInner))
+(fn @builtin::mutex_new<u64> ((x u64)) (Mutex u64) pub (op Sync MutexNew))
+(fn @builtin::runtime_workers () u32 pub (uses Thread) (op Sync RuntimeWorkers))
+(fn @builtin::task_detach<u64> ((t (Task u64))) () pub (uses Thread) (op Sync TaskDetach))
+(fn @builtin::task_join<u64> ((t (Task u64))) u64 pub (uses Thread) (op Sync TaskJoin))
+(entry main::main)
+end
+
+; spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime
+base contention
+(package contention)
+(fn main::bump ((c &mut u64)) u64 (temp t u64) (do (let t (+ c 1u64)) (store c t) (return t)))
+(fn main::get ((c &mut u64)) u64 (do (return c)))
+(fn main::worker ((m (Shared (Mutex u64))) (a (Shared (Atomic u64))) (n u64)) u64 (uses Alloc Thread) (mut i u64) (var more bool) (temp r u64) (temp old u64) (var i1 u64)
+    (do (let i 0u64)
+        (while ((let more (< i n))) more () ((- (lift n) (lift i)))
+            (lock r (m *) main::bump) (call old @builtin::atomic_fetch_add_wrap<u64> ((& a *) 1u64)) (call _ @builtin::task_yield ()) (let i1 (+ i 1u64)) (store i i1))
+        (drop m) (drop a) (return n)))
+(fn main::main () () (uses Io Alloc Thread) (temp m0 (Mutex u64)) (temp a0 (Atomic u64)) (temp om (Option (Shared (Mutex u64)))) (temp oa (Option (Shared (Atomic u64))))
+    (var sm (Shared (Mutex u64))) (var sa (Shared (Atomic u64))) (temp total u64) (temp counted u64)
+    (temp cm0 (Shared (Mutex u64))) (temp ca0 (Shared (Atomic u64))) (temp ot0 (Option (Task u64))) (var h0 (Task u64)) (temp done0 u64)
+    (temp cm1 (Shared (Mutex u64))) (temp ca1 (Shared (Atomic u64))) (temp ot1 (Option (Task u64))) (var h1 (Task u64)) (temp done1 u64)
+    (temp cm2 (Shared (Mutex u64))) (temp ca2 (Shared (Atomic u64))) (temp ot2 (Option (Task u64))) (var h2 (Task u64)) (temp done2 u64)
+    (temp cm3 (Shared (Mutex u64))) (temp ca3 (Shared (Atomic u64))) (temp ot3 (Option (Task u64))) (var h3 (Task u64)) (temp done3 u64)
+    (do
+        (call m0 @builtin::mutex_new<u64> (0u64)) (call a0 @builtin::atomic_new<u64> (0u64)) (call om @builtin::shared_try_new<Mutex<u64>> ((move m0))) (call oa @builtin::shared_try_new<Atomic<u64>> ((move a0)))
+        (switch (move om) ((bind 1 sm) (switch (move oa) ((bind 1 sa)
+            (call cm0 @builtin::shared_clone<Mutex<u64>> ((& sm))) (call ca0 @builtin::shared_clone<Atomic<u64>> ((& sa))) (spawn ot0 main::worker (move cm0) (move ca0) 1000u64)
+            (call cm1 @builtin::shared_clone<Mutex<u64>> ((& sm))) (call ca1 @builtin::shared_clone<Atomic<u64>> ((& sa))) (spawn ot1 main::worker (move cm1) (move ca1) 1000u64)
+            (call cm2 @builtin::shared_clone<Mutex<u64>> ((& sm))) (call ca2 @builtin::shared_clone<Atomic<u64>> ((& sa))) (spawn ot2 main::worker (move cm2) (move ca2) 1000u64)
+            (call cm3 @builtin::shared_clone<Mutex<u64>> ((& sm))) (call ca3 @builtin::shared_clone<Atomic<u64>> ((& sa))) (spawn ot3 main::worker (move cm3) (move ca3) 1000u64)
+            (switch (move ot0) ((bind 1 h0) (call done0 @builtin::task_join<u64> ((move h0)))) (none))
+            (switch (move ot1) ((bind 1 h1) (call done1 @builtin::task_join<u64> ((move h1)))) (none))
+            (switch (move ot2) ((bind 1 h2) (call done2 @builtin::task_join<u64> ((move h2)))) (none))
+            (switch (move ot3) ((bind 1 h3) (call done3 @builtin::task_join<u64> ((move h3)))) (none))
+            (lock total (sm *) main::get) (call counted @builtin::atomic_load<u64> ((& sa *))) (call _ print_uint (total)) (call _ println ()) (call _ print_uint (counted)) (call _ println ()) (drop sm) (drop sa))
+            (none (drop sm)))) (none (drop oa)))
+        (return)))
+(fn @builtin::atomic_fetch_add_wrap<u64> ((a & (Atomic u64)) (x u64)) u64 pub (uses Thread) (op Sync AtomicFetchAddWrap))
+(fn @builtin::atomic_load<u64> ((a & (Atomic u64))) u64 pub (uses Thread) (op Sync AtomicLoad))
+(fn @builtin::atomic_new<u64> ((x u64)) (Atomic u64) pub (uses Thread) (op Sync AtomicNew))
+(fn @builtin::mutex_new<u64> ((x u64)) (Mutex u64) pub (op Sync MutexNew))
+(fn @builtin::shared_clone<Atomic<u64>> ((s & (Shared (Atomic u64)))) (Shared (Atomic u64)) pub (op Heap SharedClone))
+(fn @builtin::shared_clone<Mutex<u64>> ((s & (Shared (Mutex u64)))) (Shared (Mutex u64)) pub (op Heap SharedClone))
+(fn @builtin::shared_try_new<Atomic<u64>> ((x (Atomic u64))) (Option (Shared (Atomic u64))) pub (uses Alloc) (op Heap SharedTryNew))
+(fn @builtin::shared_try_new<Mutex<u64>> ((x (Mutex u64))) (Option (Shared (Mutex u64))) pub (uses Alloc) (op Heap SharedTryNew))
+(fn @builtin::task_join<u64> ((t (Task u64))) u64 pub (uses Thread) (op Sync TaskJoin))
+(fn @builtin::task_yield () () pub (uses Thread) (op Sync TaskYield))
+(entry main::main)
+end
+
+; A program of language 0.1 with host calls: the
+; checked build starts the host runtime itself, and a release refuses the calls.
+base host_calls
+(package host)
+(fn @builtin::os_open ((arg0 & (Slice u8)) (arg1 usize) (arg2 u8)) i64 pub (uses Io) (op Host Open))
+(fn @builtin::os_arg ((arg0 usize) (arg1 &mut (Slice u8))) i64 pub (uses Io) (op Host Arg))
+(fn main::main () () (uses Io) (mut name (Array u8 4)) (temp n i64) (temp j usize) (temp b u8) (temp b1 u64) (temp f i64) (temp bad bool)
+    (do
+        (let name (repeat 0u8 4)) (call n @builtin::os_arg (1usize (&mut name))) (call _ print_int (n)) (call _ println ())
+        (check j 0usize name) (let b (load (name [j]))) (let b1 (cast b u64)) (call _ print_uint (b1)) (call _ println ())
+        ; No file has this name, and a length past the slice is refused by the host itself.
+        (call f @builtin::os_open ((& name) 5usize 0u8)) (let bad (< f 0i64)) (call _ print_bool (bad)) (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; The link name of a method has its type before it, with the length of the type's
+; name, as `symbol` in toolchain/cgen/cg_abi.mkt says.
+base method_export
+(package exports)
+(struct lib::Frame copy (size u64))
+(fn lib::Frame::read ((f & lib::Frame)) u64 pub (temp n u64) (do (let n (load (f .0))) (return n)))
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+
+; The nanosecond clock of rt_abi.h, which the reference revision does not have.
+base steady_ns
+(package clock)
+(fn main::main () () (uses Io Time) (temp a i64) (temp b i64) (temp c bool)
+    (do (call a @builtin::os_steady_ns ()) (call b @builtin::os_steady_ns ()) (let c (<= a b)) (call _ print_bool (c)) (call _ println ()) (return)))
+(fn @builtin::os_steady_ns () i64 pub (uses Time) (op Host SteadyNs))
+(entry main::main)
+end

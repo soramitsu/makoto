@@ -1,0 +1,202 @@
+use ml_cholesky::{factor, solve};
+use ml_exp::exp;
+use ml_extended::exactly;
+use ml_infer::{Reference, blank, check_options, left_out, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_matrix::is_valid;
+use ml_model_frame::is_shaped;
+use ml_normal::sf_quantile;
+use ml_real::is_finite;
+use ml_vec::push;
+use ml_vector::dot;
+
+fn holds(xs: &[usize], x: usize) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+    }
+    false
+}
+
+/// The places in `kept` of the columns that are tested.
+fn places(coefficients: &[f64], kept: &[usize], aliased: &[usize], columns: &[usize]) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+{
+    for i in 0..columns.len() {
+        let j = columns[i];
+        if j >= coefficients.len() {
+            return Err(Error::Domain);
+        }
+        if !holds(&aliased, j) && !(holds(&kept, j) && is_finite(coefficients[j])) {
+            return Err(Error::Domain);
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for l in 0..kept.len() {
+        if holds(&columns, kept[l]) {
+            push(&mut out, l)?;
+        }
+    }
+    if out.len() == 0 {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The cells of the rows and columns `own` of a square table with `k` columns.
+fn cells(m: &[f64], k: usize, own: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..own.len() {
+        for j in 0..own.len() {
+            push(&mut out, number(&m, own[i] *% k +% own[j]))?;
+        }
+    }
+    Ok(out)
+}
+
+fn chosen_of(coefficients: &[f64], kept: &[usize], own: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..own.len() {
+        let l = own[i];
+        push(&mut out, if l < kept.len() { number(&coefficients, kept[l]) } else { 0.0 / 0.0 })?;
+    }
+    Ok(out)
+}
+
+fn joined(b: Vec<f64>, v: Vec<f64>, own: Vec<usize>) -> Result<Term, Error>
+    ensures match result {
+        Ok(t) => paired(t),
+        Err(_) => true,
+    }
+{
+    let m = b.len();
+    let out = Term {
+        coefficients: b,
+        covariance: Matrix { rows: m, cols: m, data: v },
+        places: own,
+    };
+    if !is_shaped(&out.covariance, m, m) {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+pub fn chosen_term(
+    coefficients: &[f64],
+    kept: &[usize],
+    aliased: &[usize],
+    covariance: &Matrix,
+    columns: &[usize],
+) -> Result<Term, Error> {
+    let k = kept.len();
+    if !is_shaped(&covariance, k, k) {
+        return Err(Error::Shape);
+    }
+    let own = places(&coefficients, &kept, &aliased, &columns)?;
+    let b = chosen_of(&coefficients, &kept, &own)?;
+    let v = cells(&covariance.data, k, &own)?;
+    joined(b, v, own)
+}
+
+/// The standard errors.
+fn roots(v: &[f64], m: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..m {
+        let x = number(&v, i *% m +% i);
+        if !(x > 0.0) || !is_finite(x) {
+            return Err(Error::Domain);
+        }
+        push(&mut out, f64_sqrt(x))?;
+    }
+    Ok(out)
+}
+
+/// The statistic, from the coefficients and the covariance in units of the standard errors.
+fn statistic(t: &Term, s: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let m = t.coefficients.len();
+    let mut z: Vec<f64> = vec_new();
+    let mut r: Vec<f64> = vec_new();
+    for i in 0..m {
+        push(&mut z, t.coefficients[i] / number(&s, i))?;
+        for j in 0..m {
+            push(&mut r, number(&t.covariance.data, i *% m +% j) / number(&s, i) / number(&s, j))?;
+        }
+    }
+    if m == 1 {
+        let one = number(&z, 0);
+        return Ok(one * one);
+    }
+    let a = Matrix { rows: m, cols: m, data: r };
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    let l = factor(&a)?;
+    if l.rows != z.len() {
+        return Err(Error::Shape);
+    }
+    let y = solve(&l, &z)?;
+    if y.len() != z.len() {
+        return Err(Error::Shape);
+    }
+    Ok(dot(&z, &y))
+}
+
+pub fn term_test(t: &Term, kind: Kind, effect: Effect, observations: usize, level: f64) -> Result<
+    Test,
+    Error,
+> {
+    let s = roots(&t.covariance.data, t.coefficients.len())?;
+    let x = statistic(&t, &s)?;
+    term_report(&t, x, kind, effect, observations, level)
+}
+
+pub fn term_report(
+    t: &Term,
+    statistic: f64,
+    kind: Kind,
+    effect: Effect,
+    observations: usize,
+    level: f64,
+) -> Result<Test, Error> {
+    let mut o = options();
+    o.level = level;
+    check_options(o)?;
+    let m = t.coefficients.len();
+    let s = roots(&t.covariance.data, m)?;
+    let x = statistic;
+    if m == 0 || !(x >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(kind, o);
+    r.reference = Reference::ChiSquared;
+    r.statistic = x;
+    r.df = m as% f64;
+    r.first = observations;
+    put(&mut r, chi_squared(exactly(x), m as% f64));
+    if m == 1 {
+        let b = number(&t.coefficients, 0);
+        let half = sf_quantile(left_out(o)) * number(&s, 0);
+        r.effect_kind = effect;
+        r.estimate = exp(b);
+        r.effect = r.estimate;
+        r.low = exp(b - half);
+        r.high = exp(b + half);
+    }
+    Ok(r)
+}

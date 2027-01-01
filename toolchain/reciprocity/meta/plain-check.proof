@@ -1,0 +1,243 @@
+; The plain loop interleaves queries with declarations. A query runs
+; exactly one request at the signature present when the command begins.
+(def PoAsk (-> ByteStream BiI MsDecode PyCodec PaNode KsTable BiI PlTable BiI MsState
+               BiI PlTable BiI MsState MdName Prop MsWord MsWord MsState Prop)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable u BiI A PlTable size BiI S MsState
+      v BiI B PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+    (PtRequests s z d (atom S) (PnArenaCall node) T u A size S BiZ MtNil v B used t
+      (BiS BiZ) (MtAdd MtNil BiZ n role d x a w t))))
+(def PoRaw (-> ByteStream BiI MsDecode PtRead PaNode KsTable BiI PlTable BiI MsState
+               BiI PlTable BiI MsState MdName Prop MsWord MsWord MsState Prop)
+  (fn s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable u BiI A PlTable size BiI S MsState
+      v BiI B PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+    (Pi g Prop (-> (Pi h BiI b BiI c BiI e BiI U MsState bit Prop ty KT V PlStack
+      (-> (PqReadHeader s z u h b c n) (Not (PkSmallBuiltin n))
+          (PlRows A size V) (PlGlobal V s (PfStart h b) (PfEnd b c) x role bit MdTrue)
+          (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode c e A size S a B used U)
+          (PyProbe (KsLookup T) d a U w (PyZero ty)) (MdSelect bit)
+          (BlAccept s z e PfClose v) (MdCall (KsLookup T) d x a w t) g)) g))))
+
+; At zero the prefix is the initial state, including its empty log.
+; At one, membership of a returned row identifies all of its fields.
+(def PoZero (-> BiI PlTable BiI MsState PtState)
+  (fn low BiI C PlTable k BiI D MsState u BiI A PlTable size BiI S MsState i BiI Q MtLog
+    (-> (BiEq i BiZ) (Pi P PtState (-> (P low C k D BiZ MtNil) (P u A size S i Q))))))
+(def PoOne (-> ByteStream BiI MsDecode PtRead PaNode KsTable BiI PlTable BiI MsState PtState)
+  (fn s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable low BiI C PlTable k BiI D MsState
+      v BiI B PlTable used BiI t MsState j BiI J MtLog
+    (-> (BiEq j (BiS BiZ)) (Pi n MdName role Prop x MsWord a MsWord w MsState
+      (-> (J BiZ n role d x a w t) (PoRaw s z d atom node T low C k D v B used t n role x a w))))))
+(def PoTrace (-> ByteStream BiI MsDecode PtRead PaNode KsTable BiI PlTable BiI MsState PtState)
+  (fn s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable low BiI C PlTable k BiI D MsState
+      u BiI A PlTable size BiI S MsState i BiI Q MtLog
+    (And (PoZero low C k D u A size S i Q) (PoOne s z d atom node T low C k D u A size S i Q))))
+(thm PoInit
+  (-> BiSep (Pi s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI C PlTable k BiI D MsState
+    (PoTrace s z d atom node T low C k D low C k D BiZ MtNil)))
+  (fn sep BiSep s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI C PlTable k BiI D MsState
+    (let zero (PoZero low C k D low C k D BiZ MtNil)
+    (let one (PoOne s z d atom node T low C k D low C k D BiZ MtNil)
+      (pair zero one
+        (fn eq (BiEq BiZ BiZ) P PtState start (P low C k D BiZ MtNil) start)
+        (fn eq (BiEq BiZ (BiS BiZ)) (sep BiZ (BiSym BiZ (BiS BiZ) eq)
+          (Pi name MdName role Prop x MsWord a MsWord w MsState
+            (-> False (PoRaw s z d atom node T low C k D low C k D name role x a w))))))))))
+(thm PoStep
+  (-> BiInj BiSep (Pi s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI C PlTable k BiI D MsState
+    (PtRequest s z d atom node T (PoTrace s z d atom node T low C k D))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI C PlTable k BiI D MsState
+      u BiI h BiI b BiI c BiI e BiI v BiI A PlTable size BiI S MsState B PlTable used BiI U MsState
+      i BiI Q MtLog n MdName r Prop x MsWord a MsWord w MsState t MsState bit Prop ty KT V PlStack
+      prev (PoTrace s z d atom node T low C k D u A size S i Q)
+      header (PqReadHeader s z u h b c n) fresh (Not (PkSmallBuiltin n))
+      rows (PlRows A size V) hit (PlGlobal V s (PfStart h b) (PfEnd b c) x r bit MdTrue)
+      call (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode c e A size S a B used U)
+      probe (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+      close (BlAccept s z e PfClose v) body (MdCall (KsLookup T) d x a w t)
+    (let J (MtAdd Q i n r d x a w t)
+    (let zero (PoZero low C k D) (let one (PoOne s z d atom node T low C k D)
+    (let raw (PoRaw s z d atom node T low C k D v B used t)
+      (pair (zero v B used t (BiS i) J) (one v B used t (BiS i) J)
+        (fn eq (BiEq (BiS i) BiZ) (sep i eq
+          (Pi P PtState (-> (P low C k D BiZ MtNil) (P v B used t (BiS i) J)))))
+        (fn count (BiEq (BiS i) (BiS BiZ)) name MdName role Prop y MsWord f MsWord W MsState
+            row (J BiZ name role d y f W t)
+          (let init (left (zero u A size S i Q) (one u A size S i Q) prev (inj i BiZ count))
+          (let G (raw name role y f W)
+            (row G
+              (fn old (Q BiZ name role d y f W t)
+                (init (fn pos BiI table PlTable used BiI state MsState j BiI log MtLog
+                        (-> (log BiZ name role d y f W t) G))
+                  (fn never False (never G)) old))
+              (fn eq (Pi P MtLog (-> (P i n r d x a w t) (P BiZ name role d y f W t)))
+                (eq (fn j BiI m MdName p Prop read MsDecode z MsWord q MsWord V MsState end MsState
+                      (raw m p z q V))
+                  (init (fn pos BiI table PlTable limit BiI state MsState j BiI log MtLog
+                          (-> (PoRaw s z d atom node T pos table limit state v B used t n r x a w)
+                              (raw n r x a w)))
+                    (fn same (raw n r x a w) same)
+                    (fn g Prop give (Pi tag BiI start BiI end BiI stop BiI mid MsState
+                          selected Prop inferred KT stack PlStack
+                        (-> (PqReadHeader s z u tag start end n) (Not (PkSmallBuiltin n))
+                            (PlRows A size stack) (PlGlobal stack s (PfStart tag start) (PfEnd start end)
+                              x r selected MdTrue)
+                            (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode
+                              end stop A size S a B used mid)
+                            (PyProbe (KsLookup T) d a mid w (PyZero inferred)) (MdSelect selected)
+                            (BlAccept s z stop PfClose v) (MdCall (KsLookup T) d x a w t) g))
+                      (give h b c e U bit ty V header fresh rows hit call probe flag close body))))))))))))))))
+(thm PoSingle
+  (-> BiInj BiSep (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable
+      u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState
+    (-> (PoAsk s z d atom node T u A size S v B used t n role x a w)
+        (PoRaw s z d (atom S) (PnArenaCall node) T u A size S v B used t n role x a w))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable
+      u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState
+      ask (PoAsk s z d atom node T u A size S v B used t n role x a w)
+    (let leaf (atom S) (let build (PnArenaCall node) (let J (MtAdd MtNil BiZ n role d x a w t)
+      (right (PoZero u A size S v B used t Pk1 J)
+        (PoOne s z d leaf build T u A size S v B used t Pk1 J)
+        (ask (PoTrace s z d leaf build T u A size S)
+          (PoInit sep s z d leaf build T u A size S) (PoStep inj sep s z d leaf build T u A size S))
+        (BiRefl Pk1) n role x a w
+        (inr False (Pi P MtLog (-> (P BiZ n role d x a w t) (P BiZ n role d x a w t)))
+          (fn P MtLog entry (P BiZ n role d x a w t) entry))))))))
+(thm PoRestore
+  (-> BiInj BiSep (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable
+      u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState N MdNames
+    (-> (PyHistory A size N) (PoAsk s z d atom node T u A size S v B used t n role x a w)
+        (And (PyHistory B used N) (PnReach d t)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d MsDecode atom PyCodec node PaNode T KsTable
+      u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState N MdNames
+      history (PyHistory A size N) ask (PoAsk s z d atom node T u A size S v B used t n role x a w)
+    (let G (And (PyHistory B used N) (PnReach d t))
+      (PoSingle inj sep s z d atom node T u A size S v B used t n role x a w ask G
+        (fn h BiI b BiI c BiI e BiI U MsState bit Prop ty KT V PlStack
+            header (PqReadHeader s z u h b c n) fresh (Not (PkSmallBuiltin n))
+            rows (PlRows A size V) hit (PlGlobal V s b c x role bit MdTrue)
+            call (PtCall s z PlSmallBind PkSmallBuiltin (atom S) (PnArenaCall node) BiZ BiZ c e A size S a B used U)
+            probe (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+            close (BlAccept s z e BlClose v) body (MdCall (KsLookup T) d x a w t)
+          (PtCursorFrame inj s z PlSmallBind PkSmallBuiltin (atom S) (PnArenaCall node)
+            BiZ BiZ c e A size S a B used U call G
+            (fn eq (BiEq size used) edits (PlUpdates size A B) parsed (BpParse s z c e)
+              (pair (PyHistory B used N) (PnReach d t)
+                (fn g Prop give (Pi H PlStack (-> (PzPacked PlSmallGlobal PlSmallBind B used H N PaEmpty) g))
+                  (history g (fn H PlStack old (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty)
+                    (give H (eq (fn k BiI (PzPacked PlSmallGlobal PlSmallBind B k H N PaEmpty))
+                      (PtStale PlSmallGlobal PlSmallBind A size H N PaEmpty B old edits))))))
+                (PyCallReach (KsLookup T) d x a w t body)))))))))
+
+(def PoChecked (-> KH ByteStream BiI KsTable MdNames MsDecode MsState BiI BiI MdName Prop
+                   MsWord MsWord MsState MsState Prop)
+  (fn h KH s ByteStream z BiI T KsTable N MdNames d MsDecode S MsState u BiI v BiI
+      n MdName role Prop x MsWord a MsWord w MsState t MsState
+    (Pi g Prop (-> (-> (BiLt u v) (BiLe v z)
+      (PqPlace s u z (PkSmallLeaf (KsType h) PdNumber (PzGlobals N (d S))) n (d w a))
+      (MnCut (MbSmall (KsType h)) T N n x)
+      (KxJudgment (KsLookup T) (d w x) (d w a))
+      (MtClaim h (d w x) (d w a)) role g) g))))
+
+; The role is obtained from the selected bit, and MnCut splits the
+; actual prefix at its prior theorem command. Interpret the judgment
+; in T, before any later definition can change the available signature.
+(thm PoEvidence
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+        bit Prop U MsState ty KT
+      (-> (MnPrefix (MbSmall (KsType h)) T N) (MnScan N n x role bit MdTrue)
+          (MdSelect bit) (MmProp (KsLookup T) d a U w ty) (MdCall (KsLookup T) d x a w t)
+          (Pi g Prop (-> (-> (MnCut (MbSmall (KsType h)) T N n x)
+            (KxJudgment (KsLookup T) (d w x) (d w a)) (MtClaim h (d w x) (d w a)) role g) g)))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      bound (mem VInfinite (KsType h)) T KsTable N MdNames n MdName role Prop d MsDecode
+      x MsWord a MsWord w MsState t MsState bit Prop U MsState ty KT
+      prefix (MnPrefix (MbSmall (KsType h)) T N) scan (MnScan N n x role bit MdTrue)
+      select (MdSelect bit) prop (MmProp (KsLookup T) d a U w ty) body (MdCall (KsLookup T) d x a w t)
+      g Prop give (-> (MnCut (MbSmall (KsType h)) T N n x)
+        (KxJudgment (KsLookup T) (d w x) (d w a)) (MtClaim h (d w x) (d w a)) role g)
+    (let base (MbSmall (KsType h)) (let prior (MnDerive base T N prefix)
+    (let record (MnRequest T N n role d x a w t bit U ty scan select prop body)
+    (let typed (KxRequest T N n role d x a w t record)
+    (let info (MdPrefixOk base T N prior)
+    (let sound (MrTables th inj sep keys h rank base T (MbSmallValid th inf h rank bound)
+          (MmTables base T (left (MmReplay base T) (MdWell N) info)))
+      (give (MnProvenance base T N n x role bit prefix scan select) typed
+        (KxInterpret th inj sep keys h T (d w x) (d w a) rank sound typed)
+        (right (MmReplay base T) (MdWell N) info n x role bit (MnHit N n x role bit scan) select))))))))))
+(thm PoSound
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI T KsTable
+        u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState
+        n MdName role Prop x MsWord a MsWord w MsState N MdNames
+      (-> (RwZero flag) (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+          (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+          (PzIndices key word) (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+          (PvCompactCode key word) (BiNat z) (PyHistory A size N)
+          (MnPrefix (MbSmall (KsType h)) T N) (PnReach d S)
+          (PoAsk s z d (PtCompact d m key flag word) (PnArena d m key flag word) T
+            u A size S v B used t n role x a w)
+          (PoChecked h s z T N d S u v n role x a w t))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      bound (mem VInfinite (KsType h)) d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream z BiI T KsTable u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState
+      n MdName role Prop x MsWord a MsWord w MsState N MdNames
+      zero (RwZero flag) pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp) indices (PzIndices key word)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      codes (PvCompactCode key word) nz (BiNat z) history (PyHistory A size N)
+      prefix (MnPrefix (MbSmall (KsType h)) T N) reach (PnReach d S)
+      ask (PoAsk s z d (PtCompact d m key flag word) (PnArena d m key flag word) T
+           u A size S v B used t n role x a w)
+      g Prop give (-> (BiLt u v) (BiLe v z)
+        (PqPlace s u z (PkSmallLeaf (KsType h) PdNumber (PzGlobals N (d S))) n (d w a))
+        (MnCut (MbSmall (KsType h)) T N n x)
+        (KxJudgment (KsLookup T) (d w x) (d w a)) (MtClaim h (d w x) (d w a)) role g)
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+    (let grammar (PkSmallLeaf (KsType h) PdNumber (PzGlobals N (d S)))
+      (PoSingle inj sep s z d atom node T u A size S v B used t n role x a w ask g
+        (fn tag BiI b BiI c BiI e BiI U MsState bit Prop ty KT V PlStack
+            raw (PqReadHeader s z u tag b c n) fresh (Not (PkSmallBuiltin n))
+            rows (PlRows A size V) hit (PlGlobal V s b c x role bit MdTrue)
+            call (PtCall s z PlSmallBind PkSmallBuiltin (atom S) (PnArenaCall node)
+              BiZ BiZ c e A size S a B used U)
+            probe (PyProbe (KsLookup T) d a U w (PyZero ty)) select (MdSelect bit)
+            close (BlAccept s z e BlClose v) body (MdCall (KsLookup T) d x a w t)
+          (history g (fn H PlStack packed (PzPacked PlSmallGlobal PlSmallBind A size H N PaEmpty)
+            (let header (PqRead s z u tag b c n raw)
+            (let prop (PyProbeProp (KsLookup T) d a U w ty probe)
+            (let search (PtUnique inj sep PlSmallGlobal PlSmallBind A size H N PaEmpty V packed rows
+                  (fn W PlStack (PlGlobal W s b c x role bit MdTrue)) hit)
+              (PqName inj sep s z u b c n header g
+                (fn ub (BiLt u b) name (And (BiLt b c) (BnSlice s b c n))
+                  (name g (fn bc (BiLt b c) bytes (BnSlice s b c n)
+                    (PtCompactResult inj sep keys d m key flag word S N (KsType h)
+                      zero pi lam bind app indices reach dictionary codes
+                      s z BiZ BiZ c e A size S a B used U H PaEmpty nz packed call g
+                      (fn progress (BpProgress z c e) restored (PtUnchanged A size B used)
+                          next (PzPacked PlSmallGlobal PlSmallBind B used H N PaEmpty)
+                          ext (PaExt d S U) live (McLive U a) syntax (PqParsed s z grammar c e (d U a))
+                        (progress g (fn ce (BiLt c e) ez (BiLe e z)
+                          (BlAcceptBounds inj sep s z e BlClose v close g (fn ev (BiLt e v) vz (BiLe v z)
+                            (let bv (BbAdvance b c v bc (BbAdvance c e v ce ev))
+                            (let nb (PtNatural inj sep z nz b (BiTrans b v z (BbWeak b v bv) vz))
+                            (let located (PlFallback H N PaEmpty s b c n x role bit MdTrue
+                                  (PqPacked inj sep keys A size H N packed) nb bytes search)
+                            (let scan (right (PlAbsent PaEmpty n) (MnScan N n x role bit MdTrue) located)
+                            (let claim (PqStable (KsLookup T) d a U w ty prop (PqParsed s z grammar c e) syntax)
+                              (PoEvidence th inf inj sep keys h rank bound T N n role d x a w t bit U ty
+                                prefix scan select prop body g
+                                (give (BbAdvance u b v ub bv) vz
+                                  (fn p Prop out (Pi i BiI j BiI k BiI l BiI r BiI
+                                    (-> (BiLe u i) (PqHeader s z i j k n) (BiLt i j) (BiLt j k)
+                                        (BiLt k l) (PqParsed s z grammar k l (d w a))
+                                        (BlAccept s z l BlClose r) (BiLt l r) (BiLe r z) p))
+                                    (out u b c e v (BiSelf u) header ub bc ce claim close ev vz)))))))))))))))))))))))))))))))

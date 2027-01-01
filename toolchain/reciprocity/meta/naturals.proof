@@ -1,0 +1,268 @@
+; The infinity premise provides an inductive set. Intersecting all
+; inductive subclasses gives omega. Neither Peano induction nor the
+; existence of a recursor is included in the premises.
+(const VInfinite V)
+(def VNext (-> V V) (fn n V (VUnion (VTwo n (VOne n)))))
+(def VNClosed (-> (-> V Prop) Prop)
+  (fn P (-> V Prop) (And (P VEmpty) (Pi x V (-> (P x) (P (VNext x)))))))
+(def VInfinity Prop (VNClosed (fn x V (mem x VInfinite))))
+(def VNOrd (-> V Prop)
+  (fn n V (Pi P (-> V Prop) (-> (VNClosed P) (P n)))))
+(def VNat V (VSep VInfinite VNOrd))
+(def VSucc V (VLam VNat VNext))
+(thm VNIn
+  (-> VTheory VInfinity (Pi n V (-> (VNOrd n) (mem n VNat))))
+  (fn t VTheory inf VInfinity n V h (VNOrd n)
+    (VSepIn t VInfinite VNOrd n (h (fn x V (mem x VInfinite)) inf) h)))
+(thm VNOut
+  (-> VTheory (Pi n V (-> (mem n VNat) (VNOrd n))))
+  (fn t VTheory n V (VSepOut t VInfinite VNOrd n)))
+(thm VNBase (-> VTheory VInfinity (mem VEmpty VNat))
+  (fn t VTheory inf VInfinity
+    (VNIn t inf VEmpty (fn P (-> V Prop) h (VNClosed P)
+      (left (P VEmpty) (Pi x V (-> (P x) (P (VNext x)))) h)))))
+(thm VNNext
+  (-> VTheory VInfinity (Pi n V (-> (mem n VNat) (mem (VNext n) VNat))))
+  (fn t VTheory inf VInfinity n V hn (mem n VNat)
+    (VNIn t inf (VNext n) (fn P (-> V Prop) h (VNClosed P)
+      (right (P VEmpty) (Pi x V (-> (P x) (P (VNext x)))) h n (VNOut t n hn P h))))))
+(thm VNInduct
+  (-> VTheory VInfinity (Pi P (-> V Prop)
+    (-> (P VEmpty) (Pi n V (-> (mem n VNat) (P n) (P (VNext n))))
+        (Pi n V (-> (mem n VNat) (P n))))))
+  (fn t VTheory inf VInfinity P (-> V Prop) z (P VEmpty)
+      s (Pi n V (-> (mem n VNat) (P n) (P (VNext n)))) n V hn (mem n VNat)
+    (let Q (fn a V (And (mem a VNat) (P a)))
+      (right (mem n VNat) (P n)
+        (VNOut t n hn Q
+          (pair (Q VEmpty) (Pi a V (-> (Q a) (Q (VNext a))))
+            (pair (mem VEmpty VNat) (P VEmpty) (VNBase t inf) z)
+            (fn a V h (Q a)
+              (h (Q (VNext a)) (fn ha (mem a VNat) pa (P a)
+                (pair (mem (VNext a) VNat) (P (VNext a)) (VNNext t inf a ha) (s a ha pa)))))))))))
+(thm VNType
+  (-> VTheory (Pi U V (-> (VUniverse U) (mem VInfinite U) (mem VNat U))))
+  (fn t VTheory U V u (VUniverse U) (VUSep t U u VInfinite VNOrd)))
+(thm VNSuccType
+  (-> VTheory VInfinity (mem VSucc (VArr VNat VNat)))
+  (fn t VTheory inf VInfinity (VIntro t VNat (fn n V VNat) VNext (VNNext t inf))))
+(thm VNSuccBeta
+  (-> VTheory (Pi n V (-> (mem n VNat) (VEq (VApp VSucc n) (VNext n)))))
+  (fn t VTheory (VBeta t VNat VNext)))
+(thm VNLess (-> VTheory (Pi x V (mem x (VNext x))))
+  (fn t VTheory x V (VUnionIn t (VTwo x (VOne x)) (VOne x) x
+    (VTwoR t x (VOne x)) (VOneIn t x))))
+(thm VNExtend (-> VTheory (Pi x V (VIncl x (VNext x))))
+  (fn t VTheory x V y V hy (mem y x)
+    (VUnionIn t (VTwo x (VOne x)) x y (VTwoL t x (VOne x)) hy)))
+(thm VNMember
+  (-> VTheory (Pi n V x V (-> (mem x (VNext n)) (Or (mem x n) (VEq x n)))))
+  (fn t VTheory n V x V hx (mem x (VNext n))
+    (VUnionOut t (VTwo n (VOne n)) x hx (Or (mem x n) (VEq x n))
+      (fn a V ha (mem a (VTwo n (VOne n))) h (mem x a)
+        (VTwoCases t n (VOne n) a ha (Or (mem x n) (VEq x n))
+          (fn e (VEq a n) (inl (mem x n) (VEq x n) (e (mem x) h)))
+          (fn e (VEq a (VOne n))
+            (inr (mem x n) (VEq x n) (VOneOut t n x (e (mem x) h)))))))))
+(thm VNDisjoint (-> VTheory (Pi x V (Not (VEq (VNext x) VEmpty))))
+  (fn t VTheory x V e (VEq (VNext x) VEmpty) (VVoid t x (e (mem x) (VNLess t x)))))
+(thm VNTransitive
+  (-> VTheory VInfinity (Pi n V (-> (mem n VNat) (VTransitive n))))
+  (fn t VTheory inf VInfinity
+    (VNInduct t inf VTransitive
+      (fn x V hx (mem x VEmpty) (VVoid t x hx (VIncl x VEmpty)))
+      (fn n V hn (mem n VNat) ih (VTransitive n) x V hx (mem x (VNext n))
+        (VNMember t n x hx (VIncl x (VNext n))
+          (fn h (mem x n) y V hy (mem y x) (VNExtend t n y (ih x h y hy)))
+          (fn e (VEq x n) (VSym x n e (fn a V (VIncl a (VNext n))) (VNExtend t n))))))))
+(thm VNPredecessor
+  (-> VTheory VInfinity (Pi n V (-> (mem n VNat) (VEq (VUnion (VNext n)) n))))
+  (fn t VTheory inf VInfinity n V hn (mem n VNat)
+    (VExt t (VUnion (VNext n)) n
+      (fn y V hy (mem y (VUnion (VNext n)))
+        (VUnionOut t (VNext n) y hy (mem y n)
+          (fn x V hx (mem x (VNext n)) h (mem y x)
+            (VNMember t n x hx (mem y n)
+              (fn a (mem x n) (VNTransitive t inf n hn x a y h))
+              (fn e (VEq x n) (e (mem y) h))))))
+      (fn y V hy (mem y n) (VUnionIn t (VNext n) n y (VNLess t n) hy)))))
+(thm VNInjective
+  (-> VTheory VInfinity (Pi m V n V
+    (-> (mem m VNat) (mem n VNat) (VEq (VNext m) (VNext n)) (VEq m n))))
+  (fn t VTheory inf VInfinity m V n V hm (mem m VNat) hn (mem n VNat)
+      e (VEq (VNext m) (VNext n))
+    (VTrans m (VUnion (VNext m)) n (VSym (VUnion (VNext m)) m (VNPredecessor t inf m hm))
+      (VTrans (VUnion (VNext m)) (VUnion (VNext n)) n
+        (VCong VUnion (VNext m) (VNext n) e) (VNPredecessor t inf n hn)))))
+
+; The least graph closed under zero and successor. The graph is
+; defined for arbitrary z and s and is independent of the motive.
+(type VNRel (-> V V Prop))
+(def VNAdvance (-> V VNRel Prop)
+  (fn s V R VNRel (Pi n V x V
+    (-> (mem n VNat) (R n x) (R (VNext n) (VApply2 s n x))))))
+(def VNGraph (-> V V VNRel)
+  (fn z V s V n V x V (Pi R VNRel (-> (R VEmpty z) (VNAdvance s R) (R n x)))))
+(thm VNStart (Pi z V s V (VNGraph z s VEmpty z))
+  (fn z V s V R VNRel h (R VEmpty z) k (VNAdvance s R) h))
+(thm VNPush (Pi z V s V (VNAdvance s (VNGraph z s)))
+  (fn z V s V n V x V hn (mem n VNat) hx (VNGraph z s n x)
+      R VNRel h (R VEmpty z) k (VNAdvance s R) (k n x hn (hx R h k))))
+; Eliminate the last rule of a graph derivation. The inductive
+; invariant records both the original graph and the rule which ended it.
+(def VNView (-> V V VNRel)
+  (fn z V s V n V x V (Pi p Prop
+    (-> (-> (VEq n VEmpty) (VEq x z) p)
+        (Pi m V y V (-> (mem m VNat) (VNGraph z s m y)
+          (VEq n (VNext m)) (VEq x (VApply2 s m y)) p)) p))))
+(thm VNInspect
+  (Pi z V s V n V x V (-> (VNGraph z s n x) (VNView z s n x)))
+  (fn z V s V n V x V h (VNGraph z s n x)
+    (let Q (fn m V y V (And (VNGraph z s m y) (VNView z s m y)))
+      (right (VNGraph z s n x) (VNView z s n x)
+        (h Q
+          (pair (VNGraph z s VEmpty z) (VNView z s VEmpty z) (VNStart z s)
+            (fn p Prop b (-> (VEq VEmpty VEmpty) (VEq z z) p)
+                k (Pi m V y V (-> (mem m VNat) (VNGraph z s m y)
+                  (VEq VEmpty (VNext m)) (VEq z (VApply2 s m y)) p))
+              (b (VRefl VEmpty) (VRefl z))))
+          (fn m V y V hm (mem m VNat) q (Q m y)
+            (let g (left (VNGraph z s m y) (VNView z s m y) q)
+              (pair (VNGraph z s (VNext m) (VApply2 s m y))
+                    (VNView z s (VNext m) (VApply2 s m y)) (VNPush z s m y hm g)
+                (fn p Prop b (-> (VEq (VNext m) VEmpty) (VEq (VApply2 s m y) z) p)
+                    k (Pi i V v V (-> (mem i VNat) (VNGraph z s i v)
+                      (VEq (VNext m) (VNext i)) (VEq (VApply2 s m y) (VApply2 s i v)) p))
+                  (k m y hm g (VRefl (VNext m)) (VRefl (VApply2 s m y))))))))))))
+(thm VNUnique
+  (-> VTheory VInfinity (Pi z V s V n V x V y V
+    (-> (VNGraph z s n x) (VNGraph z s n y) (VEq x y))))
+  (fn t VTheory inf VInfinity z V s V n V x V y V h (VNGraph z s n x)
+    (let Q (fn i V a V (Pi b V (-> (VNGraph z s i b) (VEq a b))))
+      (h Q
+        (fn b V hb (VNGraph z s VEmpty b)
+          (VNInspect z s VEmpty b hb (VEq z b)
+            (fn q (VEq VEmpty VEmpty) e (VEq b z) (VSym b z e))
+            (fn j V c V hj (mem j VNat) hc (VNGraph z s j c)
+                q (VEq VEmpty (VNext j)) e (VEq b (VApply2 s j c))
+              (VNDisjoint t j (VSym VEmpty (VNext j) q) (VEq z b)))))
+        (fn i V a V hi (mem i VNat) ih (Q i a) b V hb (VNGraph z s (VNext i) b)
+          (VNInspect z s (VNext i) b hb (VEq (VApply2 s i a) b)
+            (fn q (VEq (VNext i) VEmpty) e (VEq b z)
+              (VNDisjoint t i q (VEq (VApply2 s i a) b)))
+            (fn j V c V hj (mem j VNat) hc (VNGraph z s j c)
+                q (VEq (VNext i) (VNext j)) e (VEq b (VApply2 s j c))
+              (let d (VNInjective t inf i j hi hj q)
+                (VTrans (VApply2 s i a) (VApply2 s j c) b
+                  (VAppCong (VApp s i) (VApp s j) a c (VCong (VApp s) i j d)
+                    (ih c (VSym i j d (fn k V (VNGraph z s k c)) hc)))
+                  (VSym b (VApply2 s j c) e)))))) y))))
+; In the dependent case the value is the unique graph output in P n.
+; Separation gives its singleton and union extracts that output. No
+; choice operator is necessary.
+(def VNStep (-> V V)
+  (fn P V (VPi2 VNat (VApp P) (fn i V a V (VApp P (VApp VSucc i))))))
+(def VNBody (-> V V V V V)
+  (fn P V z V s V n V (VUnion (VSep (VApp P n) (VNGraph z s n)))))
+(def VNGood (-> V V V V Prop)
+  (fn P V z V s V n V
+    (And (mem (VNBody P z s n) (VApp P n)) (VNGraph z s n (VNBody P z s n)))))
+(thm VNChosen
+  (-> VTheory VInfinity (Pi P V z V s V n V x V
+    (-> (mem x (VApp P n)) (VNGraph z s n x) (VEq (VNBody P z s n) x))))
+  (fn t VTheory inf VInfinity P V z V s V n V x V hx (mem x (VApp P n)) g (VNGraph z s n x)
+    (VSelect t (VApp P n) x (VNGraph z s n) hx g
+      (fn y V hy (VNGraph z s n y) (VNUnique t inf z s n y x hy g)))))
+(thm VNGiven
+  (-> VTheory VInfinity (Pi P V z V s V n V x V
+    (-> (mem x (VApp P n)) (VNGraph z s n x) (VNGood P z s n))))
+  (fn t VTheory inf VInfinity P V z V s V n V x V hx (mem x (VApp P n)) g (VNGraph z s n x)
+    (VSym (VNBody P z s n) x (VNChosen t inf P z s n x hx g)
+      (fn y V (And (mem y (VApp P n)) (VNGraph z s n y)))
+      (pair (mem x (VApp P n)) (VNGraph z s n x) hx g))))
+(thm VNDoStep
+  (-> VTheory (Pi P V s V i V a V
+    (-> (mem s (VNStep P)) (mem i VNat) (mem a (VApp P i))
+      (mem (VApply2 s i a) (VApp P (VNext i))))))
+  (fn t VTheory P V s V i V a V hs (mem s (VNStep P)) hi (mem i VNat) ha (mem a (VApp P i))
+    (VNSuccBeta t i hi (fn j V (mem (VApply2 s i a) (VApp P j)))
+      (VElim2 t VNat (VApp P) (fn j V b V (VApp P (VApp VSucc j))) s i a hs hi ha))))
+(thm VNTotal
+  (-> VTheory VInfinity (Pi P V z V s V
+    (-> (mem z (VApp P VEmpty)) (mem s (VNStep P)) (Pi n V (-> (mem n VNat) (VNGood P z s n))))))
+  (fn t VTheory inf VInfinity P V z V s V hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P))
+    (VNInduct t inf (VNGood P z s)
+      (VNGiven t inf P z s VEmpty z hz (VNStart z s))
+      (fn i V hi (mem i VNat) ih (VNGood P z s i)
+        (let a (VNBody P z s i)
+          (ih (VNGood P z s (VNext i))
+            (fn ha (mem a (VApp P i)) g (VNGraph z s i a)
+              (VNGiven t inf P z s (VNext i) (VApply2 s i a)
+                (VNDoStep t P s i a hs hi ha) (VNPush z s i a hi g)))))))))
+(def VNBaseTy (-> V V) (fn P V (VApp P VEmpty)))
+(def VNCases (-> V V)
+  (fn P V (VArr (VNStep P) (VProd VNat (VApp P)))))
+(def VNRecTy (-> V V)
+  (fn U V (VPi2 (VArr VNat U) VNBaseTy (fn P V z V (VNCases P)))))
+(def VNMethod (-> V V V)
+  (fn P V z V (VFn2 (VNStep P) (fn s V VNat) (VNBody P z))))
+(def VNRec (-> V V)
+  (fn U V (VFn2 (VArr VNat U) VNBaseTy VNMethod)))
+(thm VNRecType
+  (-> VTheory VInfinity (Pi U V (mem (VNRec U) (VNRecTy U))))
+  (fn t VTheory inf VInfinity U V
+    (VIntro2 t (VArr VNat U) VNBaseTy (fn P V z V (VNCases P)) VNMethod
+      (fn P V z V hp (mem P (VArr VNat U)) hz (mem z (VApp P VEmpty))
+        (VIntro2 t (VNStep P) (fn s V VNat) (fn s V n V (VApp P n)) (VNBody P z)
+          (fn s V n V hs (mem s (VNStep P)) hn (mem n VNat)
+            (left (mem (VNBody P z s n) (VApp P n)) (VNGraph z s n (VNBody P z s n))
+              (VNTotal t inf P z s hz hs n hn))))))))
+(thm VNRecEq
+  (-> VTheory (Pi U V P V z V s V n V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P)) (mem n VNat)
+      (VEq (VApply4 (VNRec U) P z s n) (VNBody P z s n)))))
+  (fn t VTheory U V P V z V s V n V hp (mem P (VArr VNat U)) hz (mem z (VApp P VEmpty))
+      hs (mem s (VNStep P)) hn (mem n VNat)
+    (VTrans (VApply4 (VNRec U) P z s n) (VApply2 (VNMethod P z) s n) (VNBody P z s n)
+      (VCong (fn f V (VApply2 f s n)) (VApply2 (VNRec U) P z) (VNMethod P z)
+        (VBeta2 t (VArr VNat U) VNBaseTy VNMethod P z hp hz))
+      (VBeta2 t (VNStep P) (fn a V VNat) (VNBody P z) s n hs hn))))
+(thm VNRecGraph
+  (-> VTheory VInfinity (Pi U V P V z V s V n V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P)) (mem n VNat)
+      (VNGraph z s n (VApply4 (VNRec U) P z s n)))))
+  (fn t VTheory inf VInfinity U V P V z V s V n V hp (mem P (VArr VNat U))
+      hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P)) hn (mem n VNat)
+    (VSym (VApply4 (VNRec U) P z s n) (VNBody P z s n) (VNRecEq t U P z s n hp hz hs hn)
+      (VNGraph z s n)
+      (right (mem (VNBody P z s n) (VApp P n)) (VNGraph z s n (VNBody P z s n))
+        (VNTotal t inf P z s hz hs n hn)))))
+(thm VNRecZero
+  (-> VTheory VInfinity (Pi U V P V z V s V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P))
+      (VEq (VApply4 (VNRec U) P z s VEmpty) z))))
+  (fn t VTheory inf VInfinity U V P V z V s V hp (mem P (VArr VNat U))
+      hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P))
+    (VNUnique t inf z s VEmpty (VApply4 (VNRec U) P z s VEmpty) z
+      (VNRecGraph t inf U P z s VEmpty hp hz hs (VNBase t inf)) (VNStart z s))))
+(thm VNRecNext
+  (-> VTheory VInfinity (Pi U V P V z V s V n V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P)) (mem n VNat)
+      (VEq (VApply4 (VNRec U) P z s (VNext n))
+           (VApply2 s n (VApply4 (VNRec U) P z s n))))))
+  (fn t VTheory inf VInfinity U V P V z V s V n V hp (mem P (VArr VNat U))
+      hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P)) hn (mem n VNat)
+    (let f (VApply3 (VNRec U) P z s)
+      (VNUnique t inf z s (VNext n) (VApp f (VNext n)) (VApply2 s n (VApp f n))
+        (VNRecGraph t inf U P z s (VNext n) hp hz hs (VNNext t inf n hn))
+        (VNPush z s n (VApp f n) hn (VNRecGraph t inf U P z s n hp hz hs hn))))))
+(thm VNRecSucc
+  (-> VTheory VInfinity (Pi U V P V z V s V n V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P)) (mem n VNat)
+      (VEq (VApply4 (VNRec U) P z s (VApp VSucc n))
+           (VApply2 s n (VApply4 (VNRec U) P z s n))))))
+  (fn t VTheory inf VInfinity U V P V z V s V n V hp (mem P (VArr VNat U))
+      hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P)) hn (mem n VNat)
+    (VSym (VApp VSucc n) (VNext n) (VNSuccBeta t n hn)
+      (fn i V (VEq (VApply4 (VNRec U) P z s i) (VApply2 s n (VApply4 (VNRec U) P z s n))))
+      (VNRecNext t inf U P z s n hp hz hs hn))))

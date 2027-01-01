@@ -1,0 +1,58 @@
+; Carry the promoted history and its invariant together. Each node
+; promotion uses the invariant at its source, before the new issue.
+(thm ZpHistory
+  (Pi key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize view CxView max BiI pick CxMux
+      slot BiI small KzNode big KzNode origin RwAddr P JzSafe
+    (let lo (ZkReach key word idx addr len view max pick slot small origin)
+    (let hi (ZkReach key word idx addr len view max pick slot big origin)
+      (-> (P origin)
+          (And (ZfChange view hi idx addr len max pick P) (ZbIncr hi word idx max pick slot P))
+          (Pi k MsWord x MsWord y MsWord F RwAddr j BiI G RwAddr b BiI v MsWord
+            (-> (small k x y F j G b v) (P F) (And (big k x y F j G b v) (P G))))
+          (Pi H RwAddr (-> (lo H) (And (hi H) (P H))))))))
+  (fn key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize view CxView max BiI pick CxMux
+      slot BiI small KzNode big KzNode origin RwAddr P JzSafe seed (P origin)
+    (let lo (ZkReach key word idx addr len view max pick slot small origin)
+    (let hi (ZkReach key word idx addr len view max pick slot big origin)
+    (let memo (ZfChange view hi idx addr len max pick P)
+    (let tick (ZbIncr hi word idx max pick slot P)
+    (fn updates (And memo tick)
+        promote (Pi k MsWord x MsWord y MsWord F RwAddr j BiI G RwAddr b BiI v MsWord
+          (-> (small k x y F j G b v) (P F) (And (big k x y F j G b v) (P G))))
+        H RwAddr good (lo H)
+      (let both (fn h RwAddr (And (hi h) (P h)))
+      (let carry (fn F RwAddr G RwAddr step (-> (hi F) (hi G))
+                     preserve (-> (hi F) (P F) (P G)) before (both F)
+            (before (both G) (fn ready (hi F) prior (P F)
+              (pair (hi G) (P G) (step ready) (preserve ready prior)))))
+        (updates (both H) (fn change memo incr tick
+          (good both
+            (pair (hi origin) (P origin)
+              (ZkInitial key word idx addr len view max pick slot big origin) seed)
+            (fn t MsWord v MsWord F RwAddr j BiI G RwAddr b BiI w MsWord
+                any (ZkAny F) seen (KzSeen view F t) live (McLive (view F) v)
+                edit (Or (CxOk (HmWrite pick (addr F) (len F) max (idx t) v) F j (CxExit G b w))
+                      (Or (CxOk (CpTail pick idx (addr F) (len F) max (idx t) v) F j (CxExit G b w))
+                          (And (BiLt (FsSix (idx t)) (len F))
+                               (CxExit G b w (CxPut pick F (addr F (FsSix (idx t))) v) j v))))
+              (carry F G
+                (ZkChange key word idx addr len view max pick slot big origin
+                  t v F j G b w any seen live edit)
+                (fn ready (hi F) (change t v F j G b w ready seen live edit))))
+            (fn F RwAddr j BiI G RwAddr b BiI v MsWord any (ZkAny F)
+                run (CxOk (ZbPrefix word idx max pick slot F) F j (CxExit G b v))
+              (carry F G
+                (ZkIncr key word idx addr len view max pick slot big origin F j G b v any run)
+                (fn ready (hi F) (incr F j G b v ready run))))
+            (fn F RwAddr G RwAddr i BiI x MsWord y MsWord j BiI b BiI v MsWord
+                any (ZkAny F) syntax (McSyntax (key (word i) x y McZero))
+                old (McOlder (view F) (key (word i) x y McZero))
+                input (ZbInputs view word slot F (word i) x y)
+                call (small (word i) x y F j G b v) before (both F)
+              (before (both G) (fn ready (hi F) prior (P F)
+                (promote (word i) x y F j G b v call prior (both G)
+                  (fn larger (big (word i) x y F j G b v) after (P G)
+                    (pair (hi G) (P G)
+                      (ZkIssue key word idx addr len view max pick slot big origin
+                        F G i x y j b v any syntax old input larger ready)
+                      after))))))))))))))))))

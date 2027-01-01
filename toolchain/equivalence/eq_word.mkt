@@ -1,0 +1,319 @@
+// Bit-exact integers of checked Core as diagrams, least significant bit
+// first. `fault` holds the inputs on which the operation that made the word
+// stops the program, which can only be an overflow. A shift count that is
+// not a constant below the width is refused, and so are division and
+// remainder. None is a refusal or a limit of the diagrams, never a value.
+//
+// The order in which the operations build diagrams is part of the
+// interface, because certificates state the number of nodes.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use eq_bdd::Bdd;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_bdd::and;
+use eq_bdd::or;
+use eq_bdd::xor;
+use eq_bdd::not;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::UNOP_NEG;
+
+pub struct Word { pub bits: Vec<usize>, pub signed: bool, pub fault: usize }
+
+#[derive(Copy)]
+pub struct Shape { pub width: usize, pub signed: bool }
+
+fn put(out: &mut Vec<usize>, bit: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,bit);
+    Some(())
+}
+
+pub fn shape(p: &Image, ty: u64) -> Option<Shape> {
+    if tag(&p,ty) == TY_BOOL { return Some(Shape { width: 1, signed: false }); }
+    if tag(&p,ty) != TY_INT { return None; }
+    let k = payload(&p,ty);
+    Some(Shape { width: core_types::int_bits(k) as usize, signed: core_types::int_signed(k) })
+}
+
+// All bits of the input `slot` of type `ty`.
+pub fn input(b: &mut Bdd, p: &Image, slot: u64, ty: u64) -> Option<Word> uses alloc {
+    let s = shape(&p,ty)?;
+    let mut bits: Vec<usize> = vec_new();
+    for i in 0usize..s.width {
+        let bit = eq_bdd::variable(&mut b,slot,i)?;
+        put(&mut bits,bit)?;
+    }
+    Some(Word { bits: bits, signed: s.signed, fault: ZERO })
+}
+
+pub fn boolean(bit: usize) -> Option<Word> uses alloc {
+    let mut bits: Vec<usize> = vec_new();
+    put(&mut bits,bit)?;
+    Some(Word { bits: bits, signed: false, fault: ZERO })
+}
+
+// The low bits of `x` in two's complement.
+pub fn from_number(x: u128, s: Shape) -> Option<Word> uses alloc {
+    let mut bits: Vec<usize> = vec_new();
+    let mut left = x;
+    for _i in 0usize..s.width {
+        put(&mut bits,(left & 1) as usize)?;
+        left = left >> 1;
+    }
+    Some(Word { bits: bits, signed: s.signed, fault: ZERO })
+}
+
+// A `usize` constant.
+pub fn index(n: usize) -> Option<Word> uses alloc { from_number(n as u128,Shape { width: 64, signed: false }) }
+
+// Two's complement of a decimal literal in 128 bits. None when it is no
+// number or fits neither i128 (signed) nor u128.
+pub fn literal(p: &Image, text: u64, signed: bool) -> Option<u128> {
+    let at = p.starts[text as usize];
+    let end = p.starts[text as usize+1];
+    let negative = at < end && p.bytes[at] == 45;
+    let first = if negative { at+1 } else { at };
+    if first >= end || (negative && !signed) { return None; }
+    let limit = if !signed { u128::MAX } else {
+        if negative { 170141183460469231731687303715884105728u128 } else { 170141183460469231731687303715884105727u128 }
+    };
+    let mut x = 0u128;
+    for i in first..end {
+        if p.bytes[i] < 48 || p.bytes[i] > 57 { return None; }
+        let digit = (p.bytes[i]-48) as u128;
+        if x > (limit-digit)/10 { return None; }
+        x = x*10+digit;
+    }
+    Some(if negative { 0u128 -% x } else { x })
+}
+
+// The word of a Boolean or integer constant.
+pub fn constant(p: &Image, c: u64) -> Option<Word> uses alloc {
+    if tag(&p,c) == CONSTVAL_BOOL { return boolean(payload(&p,c) as usize); }
+    if tag(&p,c) != CONSTVAL_INT { return None; }
+    let body = payload(&p,c);
+    let k = get(&p,body,CONSTINT_TY);
+    let signed = core_types::int_signed(k);
+    let x = literal(&p,get(&p,body,CONSTINT_VALUE),signed)?;
+    from_number(x,Shape { width: core_types::int_bits(k) as usize, signed: signed })
+}
+
+pub fn copied(w: &Word) -> Option<Word> uses alloc { resize(&w,w.bits.len(),w.signed) }
+
+// The bit at any position of the mathematical value.
+fn bit_at(w: &Word, i: usize) -> usize {
+    if i < w.bits.len() { return w.bits[i]; }
+    if w.signed { w.bits[w.bits.len()-1] } else { ZERO }
+}
+
+fn resize(w: &Word, n: usize, signed: bool) -> Option<Word> uses alloc {
+    let mut bits: Vec<usize> = vec_new();
+    for i in 0usize..n { put(&mut bits,bit_at(&w,i))?; }
+    Some(Word { bits: bits, signed: signed, fault: ZERO })
+}
+
+// Where two mathematical values differ. The extra bit tells negative from
+// other values across a change of signedness.
+fn differs(b: &mut Bdd, x: &Word, y: &Word) -> Option<usize> uses alloc {
+    let mut diff = ZERO;
+    let n = if x.bits.len() < y.bits.len() { y.bits.len() } else { x.bits.len() };
+    for i in 0usize..n+1 {
+        let changed = xor(&mut b,bit_at(&x,i),bit_at(&y,i))?;
+        let wider = or(&mut b,diff,changed)?;
+        diff = wider;
+    }
+    Some(diff)
+}
+
+// Cast to the integer type with ordinal `to`.
+pub fn cast(b: &mut Bdd, x: &Word, to: u64, wrapping: bool) -> Option<Word> uses alloc {
+    cast_to(&mut b,&x,Shape { width: core_types::int_bits(to) as usize, signed: core_types::int_signed(to) },wrapping)
+}
+
+pub fn cast_to(b: &mut Bdd, x: &Word, to: Shape, wrapping: bool) -> Option<Word> uses alloc {
+    let mut out = resize(&x,to.width,to.signed)?;
+    if !wrapping {
+        let fault = differs(&mut b,&x,&out)?;
+        out.fault = fault;
+    }
+    Some(out)
+}
+
+pub fn unary(b: &mut Bdd, op: u64, x: &Word) -> Option<Word> uses alloc {
+    if op == UNOP_NEG {
+        let zero = from_number(0,Shape { width: x.bits.len(), signed: x.signed })?;
+        return add(&mut b,&zero,&x,true);
+    }
+    let mut out = copied(&x)?;
+    for i in 0usize..out.bits.len() {
+        let bit = not(&mut b,out.bits[i])?;
+        out.bits[i] = bit;
+    }
+    Some(out)
+}
+
+fn add(b: &mut Bdd, x: &Word, y: &Word, subtract: bool) -> Option<Word> uses alloc {
+    let mut out = copied(&x)?;
+    accumulate(&mut b,&mut out,&y,subtract)?;
+    Some(out)
+}
+
+// Add `y` to `out` or subtract it, and set the fault of `out`.
+fn accumulate(b: &mut Bdd, out: &mut Word, y: &Word, subtract: bool) -> Option<()> uses alloc {
+    let start = if subtract { ONE } else { ZERO };
+    let mut carry = start;
+    let mut carry_in = start;
+    for i in 0usize..out.bits.len() {
+        carry_in = carry;
+        let bit = out.bits[i];
+        let mut other = y.bits[i];
+        if subtract { other = not(&mut b,y.bits[i])?; }
+        let propagate = xor(&mut b,bit,other)?;
+        let sum = xor(&mut b,propagate,carry)?;
+        out.bits[i] = sum;
+        let both = and(&mut b,bit,other)?;
+        let passed = and(&mut b,propagate,carry)?;
+        carry = or(&mut b,both,passed)?;
+    }
+    if !out.signed { carry_in = start; }
+    let fault = xor(&mut b,carry_in,carry)?;
+    out.fault = fault;
+    Some(())
+}
+
+// The exact product fits twice the width. It is cut only after the check
+// that extending the result gives the exact product again.
+fn mul(b: &mut Bdd, x: &Word, y: &Word, wrapping: bool) -> Option<Word> uses alloc {
+    let n = x.bits.len();
+    let w = if wrapping { n } else { 2*n };
+    let mut product = from_number(0,Shape { width: w, signed: x.signed })?;
+    for i in 0usize..w {
+        let factor = bit_at(&y,i);
+        if factor == ZERO { continue; }
+        let mut row = from_number(0,Shape { width: w, signed: x.signed })?;
+        for j in i..w {
+            let bit = and(&mut b,factor,bit_at(&x,j-i))?;
+            row.bits[j] = bit;
+        }
+        accumulate(&mut b,&mut product,&row,false)?;
+    }
+    let mut out = resize(&product,n,x.signed)?;
+    if !wrapping {
+        let fault = differs(&mut b,&product,&out)?;
+        out.fault = fault;
+    }
+    Some(out)
+}
+
+fn shift(b: &mut Bdd, op: u64, x: &Word, y: &Word) -> Option<Word> uses alloc {
+    let n = x.bits.len();
+    let mut amount = 0usize;
+    let mut i = y.bits.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if y.bits[i] > ONE { return None; }
+        amount = amount*2+y.bits[i];
+        if amount >= n { return None; }
+    }
+    let mut bits: Vec<usize> = vec_new();
+    if op == BINOP_SHR {
+        for k in 0usize..n { put(&mut bits,bit_at(&x,k+amount))?; }
+        return Some(Word { bits: bits, signed: x.signed, fault: ZERO });
+    }
+    for _k in 0usize..amount { put(&mut bits,ZERO)?; }
+    for k in 0usize..n { put(&mut bits,x.bits[k])?; }
+    let wide = Word { bits: bits, signed: x.signed, fault: ZERO };
+    let mut out = resize(&wide,n,x.signed)?;
+    if op == BINOP_SHL {
+        let fault = differs(&mut b,&wide,&out)?;
+        out.fault = fault;
+    }
+    Some(out)
+}
+
+// x < y as x - y. An unsigned difference underflows exactly then, and the
+// sign of a signed one is corrected by its overflow.
+fn less(b: &mut Bdd, x: &Word, y: &Word) -> Option<usize> uses alloc {
+    let delta = add(&mut b,&x,&y,true)?;
+    if !x.signed { return Some(delta.fault); }
+    if delta.bits.len() == 0 { return None; }
+    xor(&mut b,delta.bits[delta.bits.len()-1],delta.fault)
+}
+
+pub fn equal(b: &mut Bdd, x: &Word, y: &Word) -> Option<usize> uses alloc {
+    if x.bits.len() != y.bits.len() || x.signed != y.signed { return None; }
+    let diff = differs(&mut b,&x,&y)?;
+    not(&mut b,diff)
+}
+
+pub fn binary(b: &mut Bdd, op: u64, x: &Word, y: &Word) -> Option<Word> uses alloc {
+    if core_types::is_shift(op) { return shift(&mut b,op,&x,&y); }
+    if x.bits.len() != y.bits.len() || x.signed != y.signed { return None; }
+    if op == BINOP_ADD || op == BINOP_SUB { return add(&mut b,&x,&y,op == BINOP_SUB); }
+    if op == BINOP_ADDWRAP || op == BINOP_SUBWRAP {
+        let mut out = add(&mut b,&x,&y,op == BINOP_SUBWRAP)?;
+        out.fault = ZERO;
+        return Some(out);
+    }
+    if op == BINOP_MUL || op == BINOP_MULWRAP { return mul(&mut b,&x,&y,op == BINOP_MULWRAP); }
+    if op == BINOP_EQ {
+        let same = equal(&mut b,&x,&y)?;
+        return boolean(same);
+    }
+    if op == BINOP_NE {
+        let diff = differs(&mut b,&x,&y)?;
+        return boolean(diff);
+    }
+    if op == BINOP_LT || op == BINOP_GE {
+        let mut test = less(&mut b,&x,&y)?;
+        if op == BINOP_GE {
+            let other = not(&mut b,test)?;
+            test = other;
+        }
+        return boolean(test);
+    }
+    if op == BINOP_GT || op == BINOP_LE {
+        let mut test = less(&mut b,&y,&x)?;
+        if op == BINOP_LE {
+            let other = not(&mut b,test)?;
+            test = other;
+        }
+        return boolean(test);
+    }
+    if op != BINOP_BITAND && op != BINOP_BITOR && op != BINOP_BITXOR { return None; }
+    let step = if op == BINOP_BITAND { eq_bdd::AND } else { if op == BINOP_BITOR { eq_bdd::OR } else { eq_bdd::XOR } };
+    let mut out = copied(&x)?;
+    for i in 0usize..out.bits.len() {
+        let bit = eq_bdd::apply(&mut b,step,out.bits[i],y.bits[i])?;
+        out.bits[i] = bit;
+    }
+    Some(out)
+}

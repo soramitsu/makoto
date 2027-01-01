@@ -1,0 +1,110 @@
+// Intern region shapes followed by signed differences. The number of
+// axes is fixed for the fit, so the shape prefix has the same length
+// in every key. Hash collisions must never merge distinct observations.
+use model::Offset;
+
+#[derive(Copy)]
+pub struct Entry {
+    hash: usize,
+    start: usize,
+    len: usize,
+    node: usize,
+}
+
+fn hash(key: &[Offset]) -> usize {
+    let mut h = key.len() as u64;
+    for i in 0usize..key.len() {
+        let x = key[i].value;
+        let bits = if x < 0 { !((-x) as u64) } else { x as u64 };
+        h = (h ^ bits) *% 0x9e3779b185ebca87;
+        h ^= h >> 32;
+    }
+    h as usize
+}
+
+fn grow(slots: &mut Vec<usize>, entries: &[Entry]) -> bool uses alloc {
+    let n = if slots.len() == 0 { 16usize } else { slots.len() };
+    if !vec_try_reserve(&mut slots, n) { return false; }
+    for i in 0usize..n { vec_push(&mut slots, 0usize); }
+    for i in 0usize..n { slots[i] = 0; }
+    let mask = slots.len()-1;
+    for i in 0usize..entries.len() {
+        let mut at = entries[i].hash & mask;
+        while slots[at] != 0 { at = (at+1) & mask; }
+        slots[at] = i+1;
+    }
+    true
+}
+
+fn same(data: &[Offset], entry: Entry, key: &[Offset]) -> bool {
+    if entry.len != key.len() { return false; }
+    for i in 0usize..entry.len {
+        if data[entry.start+i].value != key[i].value { return false; }
+    }
+    true
+}
+
+pub fn intern(slots: &mut Vec<usize>, entries: &mut Vec<Entry>, data: &mut Vec<Offset>,
+              key: &[Offset]) -> Option<usize> uses alloc {
+    let id = entries.len();
+    if 2*id >= slots.len() && !grow(&mut slots, &entries) { return None; }
+    let h = hash(&key);
+    let mask = slots.len()-1;
+    let mut at = h & mask;
+    while slots[at] != 0 {
+        let prior = slots[at]-1;
+        let entry = entries[prior];
+        if entry.hash == h && same(&data, entry, &key) { return Some(prior); }
+        at = (at+1) & mask;
+    }
+    if !vec_try_reserve(&mut entries, 1) { return None; }
+    if !vec_try_reserve(&mut data, key.len()) { return None; }
+    let start = data.len();
+    for i in 0usize..key.len() { vec_push(&mut data, key[i]); }
+    vec_push(&mut entries, Entry { hash: h, start: start, len: key.len(), node: 0 });
+    slots[at] = id+1;
+    Some(id)
+}
+
+// A pending key has no node until both children have been emitted.
+// Every descendant has a strictly smaller span on at least one axis.
+pub fn node(entries: &[Entry], key: usize) -> Option<usize> {
+    let n = entries[key].node;
+    if n == 0 { None } else { Some(n-1) }
+}
+
+pub fn finish(entries: &mut [Entry], key: usize, node: usize) {
+    let mut e = entries[key];
+    e.node = node+1;
+    entries[key] = e;
+}
+
+#[test]
+fn signed_keys_stay_distinct_across_collisions_and_growth() uses alloc {
+    let mut slots: Vec<usize> = vec_new();
+    let mut entries: Vec<Entry> = vec_new();
+    let mut data: Vec<Offset> = vec_new();
+    let mut value = Offset { value: 0 };
+    let mut key: Vec<Offset> = vec_new();
+    assert vec_try_reserve(&mut key, 2);
+    vec_push(&mut key, Offset { value: 255 });
+    vec_push(&mut key, value);
+    // These have identical hash inputs but different signed offsets.
+    let a = hash(&key);
+    for i in 0usize..80 {
+        value.value = if i == 1 { -(u64::MAX as i128) } else { i as i128 };
+        key[1] = value;
+        if i == 1 { assert hash(&key) == a; }
+        let id = match intern(&mut slots, &mut entries, &mut data, &key) { Some(j) => j, None => { assert false; return; }, };
+        assert id == i;
+        finish(&mut entries, id, 2*i);
+    }
+    key[1] = Offset { value: 0 };
+    let first = match intern(&mut slots, &mut entries, &mut data, &key) { Some(i) => i, None => { assert false; return; }, };
+    assert first == 0;
+    finish(&mut entries, first, 301);
+    match node(&entries, first) { Some(n) => { assert n == 301; }, None => { assert false; }, }
+    key[1] = Offset { value: -(u64::MAX as i128) };
+    let second = match intern(&mut slots, &mut entries, &mut data, &key) { Some(i) => i, None => { assert false; return; }, };
+    match node(&entries, second) { Some(n) => { assert n == 2; }, None => { assert false; }, }
+}

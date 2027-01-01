@@ -1,0 +1,385 @@
+// Train on the inputs of a file, as `kamotsu learn` does with these options.
+// CORE has the checked program of a package as canonical JSON.
+//   train show CORE OPTION..
+//        one line of JSON with the parameters and the trials of each model in
+//        their order, then each body and helper, the models that would be
+//        compiled and the rows of a benchmark
+//   train write SOURCE DIRECTORY RANK CORE OPTION..
+//        the source of the module of the new function with the model of this
+//        rank. The files are plain.mkt and, if it has another form, second.mkt
+//   train check NEW_CORE RANK CORE OPTION..
+//        run the new function of NEW_CORE on all inputs and print the report
+//   train wrong CORE OPTION..
+//        swap the numbers of rows of two inputs, then change one value of the
+//        first model, and print the two refusals
+//   train deep DEPTH LEAF TOP RIGHT NEW_CORE OPTION..
+//        compare the teacher with the new function on one tree and print the
+//        number of bytes of the result and its last ones. The tree is a
+//        chain of DEPTH nodes, whose links alternate from the second one up.
+//        LEAF and TOP are bytes such as 7,0 for the last node and for a node
+//        above the chain. RIGHT is a leaf for the other link of that node.
+//        The nodes of the chain hold zeros. LEAF/NODE/SIDE gives them the
+//        bytes NODE and a leaf SIDE on the other link, and the links begin
+//        with the other one. `-` leaves out TOP or RIGHT
+//   train other FILE NEW_CORE OPTION..
+//        compare the teacher with the new function on the graphs of FILE,
+//        which has the form of --inputs, and print one line for each: the
+//        bytes of its result, where 0*9 stands for nine zeros
+use cert_text::put;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use lpkg_options::Options;
+use lstr_fit::Fit;
+use lstr_task::Setting;
+use lstr_tree::Tree;
+use std::bytes::equal;
+
+fn fail(words: &[u8]) -> u8 uses io {
+    eprint_bytes(&words);
+    eprint_bytes(b"\n");
+    1
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut buffer = [0u8; 4096];
+    let n = os_arg(i,&mut buffer);
+    let mut out: Vec<u8> = vec_new();
+    if n > 0 { put(&mut out,&buffer[0..n as usize]); }
+    out
+}
+
+fn named(p: &image::Image, name: &[u8]) -> usize uses alloc {
+    for i in 0usize..image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS)) {
+        let one = lstr_observe::name(&p,i);
+        if equal(&one,&name) { return i; }
+    }
+    lstr_task::NONE
+}
+
+fn load(path: &[u8]) -> Option<image::Image> uses alloc,env,fs {
+    let bytes = match std::fs::read(&path,67108864) { Ok(data) => data, Err(_code) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut n = bytes.len();
+    while n > 0 && bytes[n-1] == 10 { n -= 1; }
+    image::decode(&s,ty,&bytes[0..n])
+}
+
+fn show(out: &mut Vec<u8>, title: &[u8], words: &[u8]) uses alloc {
+    put(&mut out,b"== ");
+    put(&mut out,&title);
+    put(&mut out,b"\n");
+    put(&mut out,&words);
+    if words.len() > 0 && words[words.len()-1] != 10 { put(&mut out,b"\n"); }
+}
+
+fn models(f: &Fit) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for rank in 0usize..lstr_fit::models(&f) {
+        let mut d = cert_value::new();
+        let m = lstr_fit::model(&mut d,&f,rank);
+        let line = cert_value::canonical(&d,m);
+        put(&mut out,&line);
+        put(&mut out,b"\n");
+    }
+    for rank in 0usize..lstr_fit::models(&f) {
+        let body = lstr_fit::body(&f,rank,false);
+        let helper = lstr_fit::helper(&f,rank);
+        let other = lstr_fit::optimization(&f,rank);
+        show(&mut out,b"body",&body);
+        show(&mut out,b"helper",&helper);
+        show(&mut out,&other,b"");
+        if other.len() > 0 { let fast = lstr_fit::body(&f,rank,true); show(&mut out,b"second",&fast); }
+    }
+    let checked = lstr_fit::choices(&f,true);
+    put(&mut out,b"== choices");
+    for k in 0usize..checked.len() { put(&mut out,b" "); cert_text::number(&mut out,checked[k] as u64); }
+    put(&mut out,b"\n== rows");
+    let rows = lstr_fit::benchmark(&f);
+    for k in 0usize..rows.len() { put(&mut out,b" "); cert_text::number(&mut out,rows[k] as u64); }
+    put(&mut out,b"\n== digest ");
+    put(&mut out,&f.digest);
+    put(&mut out,b"\n");
+    out
+}
+
+fn written(directory: &[u8], name: &[u8], source: &[u8], module: &[u8], target: &[u8], body: &[u8], helper: &[u8]) -> u8 uses alloc,fs,io {
+    let place = lpkg_body::find(&source,&module,&target);
+    if place.problem.len() > 0 { return fail(&place.problem); }
+    let text = lpkg_body::replace(&source,&place,&body,&helper);
+    let path = cert_text::fill(b"{}/{}",&directory,&name,b"");
+    if host::write_mode(&path,&text,420) < 0 { return fail(b"cannot write the new source"); }
+    0
+}
+
+// The module with the new function, once for each form of a model.
+fn write(f: &Fit, t: &Options, file: &[u8], directory: &[u8], rank: usize) -> u8 uses alloc,env,fs,io {
+    let source = match std::fs::read(&file,16777216) { Ok(data) => data, Err(_code) => { return fail(b"cannot read the source"); }, };
+    let helper = lstr_fit::helper(&f,rank);
+    let body = lstr_fit::body(&f,rank,false);
+    let plain = written(&directory,b"plain.mkt",&source,&t.target_module,&t.target,&body,&helper);
+    let second = lstr_fit::optimization(&f,rank);
+    if plain != 0 || second.len() == 0 { return plain; }
+    let fast = lstr_fit::body(&f,rank,true);
+    written(&directory,b"second.mkt",&source,&t.target_module,&t.target,&fast,&helper)
+}
+
+fn check(f: &Fit, from: &Exec, file: &[u8], second: &[u8], rank: usize) -> u8 uses alloc,env,fs,io {
+    let p = match load(&file) { Some(found) => found, None => { return fail(b"cannot read the new program"); }, };
+    let target = named(&p,&second);
+    if target == lstr_task::NONE { return fail(b"unknown function"); }
+    let mut x = int_state::exec(&p);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let t = lstr_fit::validate(&mut d,&f,&from.h,&mut x,&p,target,rank,&mut problem);
+    if t == cert_value::NONE { return fail(&problem); }
+    let mut out = cert_value::canonical(&d,t);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    0
+}
+
+// The result for the first function with this model. It is empty when the
+// outputs agree with the models.
+fn refused(f: &Fit, from: &Exec, p: &image::Image, target: usize) -> Vec<u8> uses alloc,io {
+    let mut x = int_state::exec(&p);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let t = lstr_fit::validate(&mut d,&f,&from.h,&mut x,&p,target,0,&mut problem);
+    assert (t == cert_value::NONE) == (problem.len() > 0);
+    problem
+}
+
+// A flat match cannot hide rows of the wrong input. The function of the
+// package calls the teacher. Swap the number of rows of the first two inputs,
+// then change one value of the first model.
+fn wrong(f: &mut Fit, from: &Exec, p: &image::Image, target: usize) -> u8 uses alloc,io {
+    let good = refused(&f,&from,&p,target);
+    if good.len() > 0 { return fail(&good); }
+    if f.counts.len() < 2 { return fail(b"expected learned numbers of rows"); }
+    let a = f.counts[0];
+    let b = f.counts[1];
+    if a == b { return fail(b"expected two different numbers of rows"); }
+    f.counts[0] = b;
+    f.counts[1] = a;
+    let swapped = refused(&f,&from,&p,target);
+    f.counts[0] = a;
+    f.counts[1] = b;
+    let at = lstr_fit::expected_at(&f,0);
+    let value = f.expected[at];
+    f.expected[at] = value ^ 1;
+    let flipped = refused(&f,&from,&p,target);
+    f.expected[at] = value;
+    let again = refused(&f,&from,&p,target);
+    if again.len() > 0 { return fail(&again); }
+    let out = cert_text::fill(b"{}\n{}\n",&swapped,&flipped,b"");
+    print_bytes(&out);
+    0
+}
+
+// ---- Deep trees --------------------------------------------------------------
+
+fn numbers(words: &[u8]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..words.len()+1 {
+        if i < words.len() && words[i] != 44 { continue; }
+        match std::decimal::parse_u64(&words[from..i]) { Some(n) => { core_types::append(&mut out,n); }, None => {}, }
+        from = i+1;
+    }
+    out
+}
+
+fn given(i: usize) -> Vec<u64> uses alloc,env { let words = argument(i); numbers(&words) }
+
+fn linked(h: &mut Heap, child: V) -> V uses alloc {
+    if child.t == 0 { return int_heap::plain(int_heap::NONE); }
+    let boxed = int_heap::wrap_one(&mut h,int_heap::BOXED,child);
+    int_heap::wrap_one(&mut h,int_heap::SOME,boxed)
+}
+
+fn tree_node(h: &mut Heap, t: &Tree, id: u64, values: &[u64], a: V, b: V) -> V uses alloc {
+    let n = t.types.len();
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: 0, d: 0 }); }
+    let mut field = 0usize;
+    let mut link = 0usize;
+    for i in 0usize..n {
+        if lstr_tree::is_link(&t,i) {
+            let mut child = a;
+            if link > 0 { child = b; }
+            let one = linked(&mut h,child);
+            int_heap::set(&mut h,d,i,one);
+            link += 1;
+            continue;
+        }
+        let value = if field < values.len() { values[field] } else { 0u64 };
+        int_heap::set(&mut h,d,i,int_heap::number(t.types[i],value));
+        field += 1;
+    }
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}
+
+// The bytes before, between or after the slashes of a word.
+fn section(words: &[u8], which: usize) -> Vec<u64> uses alloc {
+    let mut at = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..words.len() {
+        if words[i] == 47 {
+            at += 1;
+            continue;
+        }
+        if at == which { put(&mut out,&words[i..i+1]); }
+    }
+    numbers(&out)
+}
+
+fn deep(x: &mut Exec, p: &image::Image, s: &Setting, target: usize) -> u8 uses alloc,env,io {
+    let depth = given(2);
+    let chain = argument(3);
+    let leaf = section(&chain,0);
+    let inner = section(&chain,1);
+    let side = section(&chain,2);
+    let top = given(4);
+    let right = given(5);
+    if depth.len() != 1 { return fail(b"expected a depth"); }
+    let id = lstr_forest::record(&p,s.teacher,false);
+    let t = lstr_forest::tree(&p,s.teacher,id,false,&s.args,&s.prefix);
+    let none = V { t: 0, d: 0 };
+    let comb = side.len() > 0;
+    let mut v = tree_node(&mut x.h,&t,id,&leaf,none,none);
+    for i in 1u64..depth[0] {
+        let mut a = none;
+        let mut b = none;
+        if comb {
+            let other = tree_node(&mut x.h,&t,id,&side,none,none);
+            if i % 2 == 1 { a = v; b = other; } else { a = other; b = v; }
+        } else if t.links.len() == 1 || i % 2 == 0 { a = v; } else { b = v; }
+        v = tree_node(&mut x.h,&t,id,&inner,a,b);
+    }
+    if top.len() > 0 {
+        let mut other = none;
+        if right.len() > 0 { other = tree_node(&mut x.h,&t,id,&right,none,none); }
+        v = tree_node(&mut x.h,&t,id,&top,v,other);
+    }
+    let args = [v.t,v.d];
+    let mut nodes = depth[0] as usize;
+    if comb { nodes = 2*nodes-1; }
+    if top.len() > 0 { nodes += 1; }
+    if right.len() > 0 { nodes += 1; }
+    let rows = [nodes];
+    let f = lstr_train::form(&p,&s);
+    let mut wanted: Vec<u64> = vec_new();
+    let mut made: Vec<u64> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let mut steps = 0u64;
+    let mut problem: Vec<u8> = vec_new();
+    if !lstr_observe::results(&mut x,&p,s.teacher,&args,2,f,&rows,s.length,&mut wanted,&mut counts,&mut steps,&mut problem) { return fail(&problem); }
+    if !lstr_observe::results(&mut x,&p,target,&args,2,f,&rows,s.length,&mut made,&mut counts,&mut steps,&mut problem) { return fail(&problem); }
+    if made.len() != wanted.len() { return fail(b"another length than the teacher"); }
+    for i in 0usize..made.len() { if made[i] != wanted[i] { return fail(b"another value than the teacher"); } }
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,made.len() as u64);
+    let first = if made.len() > 6 { made.len()-6 } else { 0usize };
+    for i in first..made.len() { put(&mut out,b" "); cert_text::number(&mut out,made[i]); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    0
+}
+
+// The same values as the teacher gives for one graph.
+fn same(x: &mut Exec, p: &image::Image, s: &Setting, target: usize, args: &[u64], nodes: usize, made: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let f = lstr_train::form(&p,&s);
+    let rows = [nodes];
+    let mut wanted: Vec<u64> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let mut steps = 0u64;
+    if !lstr_observe::results(&mut x,&p,s.teacher,&args,args.len(),f,&rows,s.length,&mut wanted,&mut counts,&mut steps,&mut problem) { return false; }
+    if !lstr_observe::results(&mut x,&p,target,&args,args.len(),f,&rows,s.length,&mut made,&mut counts,&mut steps,&mut problem) { return false; }
+    if made.len() != wanted.len() { put(&mut problem,b"another length than the teacher"); return false; }
+    for i in 0usize..made.len() { if made[i] != wanted[i] { put(&mut problem,b"another value than the teacher"); return false; } }
+    true
+}
+
+fn repeated(values: &[u64], out: &mut Vec<u8>) uses alloc {
+    let mut from = 0usize;
+    for i in 1usize..values.len()+1 {
+        if i < values.len() && values[i] == values[from] { continue; }
+        if from > 0 { put(&mut out,b" "); }
+        cert_text::number(&mut out,values[from]);
+        if i-from > 1 { put(&mut out,b"*"); cert_text::number(&mut out,(i-from) as u64); }
+        from = i;
+    }
+    put(&mut out,b"\n");
+}
+
+fn other(x: &mut Exec, p: &image::Image, s: &Setting, target: usize, path: &[u8]) -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let all = lstr_json::load(&path,&mut d,&mut problem);
+    if all == cert_value::NONE { return fail(&problem); }
+    let mut g = lstr_inputs::graphs();
+    let mut args: Vec<u64> = vec_new();
+    if !lstr_inputs::read(&mut x.h,&d,all,lstr_inputs::channels(&p,s.teacher),false,&mut g,&mut args,&mut problem) { return fail(&problem); }
+    let n = lstr_inputs::count(&g);
+    let cells = args.len()/n;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let mut made: Vec<u64> = vec_new();
+        if !same(&mut x,&p,&s,target,&args[i*cells..(i+1)*cells],lstr_inputs::vertices(&g,i),&mut made,&mut problem) { return fail(&problem); }
+        repeated(&made,&mut out);
+    }
+    print_bytes(&out);
+    0
+}
+
+fn answer(p: &image::Image, t: &Options, mode: &[u8], a: &[u8], b: &[u8]) -> u8 uses alloc,env,fs,io {
+    let first = cert_text::fill(b"{}::{}",&t.module,&t.item,b"");
+    let second = cert_text::fill(b"{}::{}",&t.target_module,&t.target,b"");
+    let teacher = named(&p,&first);
+    let target = named(&p,&second);
+    if teacher == lstr_task::NONE || target == lstr_task::NONE { return fail(b"unknown function"); }
+    let mut s = lstr_train::blank();
+    let mut problem: Vec<u8> = vec_new();
+    let way = lstr_train::setting(&p,teacher,target,&second,&t,&mut s,&mut problem);
+    if way == lstr_train::ELSEWHERE { return fail(b"elsewhere"); }
+    if way == lstr_train::REFUSED { return fail(&problem); }
+    let mut x = int_state::exec(&p);
+    if equal(&mode,b"deep") { return deep(&mut x,&p,&s,target); }
+    if equal(&mode,b"other") { return other(&mut x,&p,&s,target,&a); }
+    let mut f = lstr_fit::start(&t,&s,lstr_train::form(&p,&s));
+    if !lstr_train::train(&mut x,&p,&s,&t,&mut f,&mut problem) { return fail(&problem); }
+    if equal(&mode,b"show") { let out = models(&f); print_bytes(&out); return 0; }
+    if equal(&mode,b"wrong") { return wrong(&mut f,&x,&p,target); }
+    let last = argument(if equal(&mode,b"write") { 4usize } else { 3usize });
+    let rank = match std::decimal::parse_u64(&last) { Some(n) => n as usize, None => { return fail(b"expected a rank"); }, };
+    if rank >= lstr_fit::models(&f) { return fail(b"no model of this rank"); }
+    if equal(&mode,b"write") { return write(&f,&t,&a,&b,rank); }
+    check(&f,&x,&a,&second,rank)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = argument(1);
+    let mut i = 0usize;
+    if equal(&mode,b"show") || equal(&mode,b"wrong") { i = 2; }
+    if equal(&mode,b"other") { i = 3; }
+    if equal(&mode,b"check") { i = 4; }
+    if equal(&mode,b"write") { i = 5; }
+    if equal(&mode,b"deep") { i = 6; }
+    if i == 0 { return fail(b"usage: train show | wrong | write SOURCE DIRECTORY RANK | check NEW_CORE RANK | other FILE | deep DEPTH LEAF TOP RIGHT, then CORE OPTION.."); }
+    let file = argument(i);
+    let mut words = cert_text::list();
+    while true {
+        i += 1;
+        let one = argument(i);
+        if one.len() == 0 { break; }
+        cert_text::push(&mut words,&one);
+    }
+    let t = lpkg_options::parse(&words);
+    if t.problem.len() > 0 { return fail(&t.problem); }
+    let a = argument(2);
+    let b = argument(3);
+    let p = match load(&file) { Some(found) => found, None => { return fail(b"cannot read the checked program"); }, };
+    answer(&p,&t,&mode,&a,&b)
+}

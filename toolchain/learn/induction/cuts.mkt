@@ -1,0 +1,138 @@
+// Ordered observations from a scalar sweep. A cut stores a complete
+// unsigned coordinate and a bit. The retained prefix remains searchable
+// while new observations are appended during a pass.
+pub struct Cuts {
+    pub n: usize,
+    data: Vec<u64>,
+}
+
+pub fn new() -> Cuts uses alloc {
+    Cuts { n: 0, data: vec_new() }
+}
+
+pub fn clear(d: &mut Cuts) { d.n = 0; }
+
+fn write(data: &mut [u64], at: usize, value: u64, b: u64) {
+    data[at] = value;
+    data[at+1] = b;
+}
+
+pub fn push(d: &mut Cuts, x: u64, b: bool) uses alloc {
+    // Ordinary attempts plus the maximum extra grid allowance.
+    assert d.n < 4096+30720;
+    let v = if b { 1u64 } else { 0u64 };
+    if d.n*2 == d.data.len() {
+        assert vec_try_reserve(&mut d.data,2);
+        vec_push(&mut d.data,x);
+        vec_push(&mut d.data,v);
+    } else {
+        write(&mut d.data,2*d.n,x,v);
+    }
+    d.n += 1;
+}
+
+pub fn x(d: &Cuts, i: usize) -> u64 {
+    assert i < d.n;
+    d.data[i*2]
+}
+
+pub fn bit(d: &Cuts, i: usize) -> bool {
+    assert i < d.n;
+    d.data[2*i+1] != 0
+}
+
+fn less(data: &[u64], i: usize, j: usize) -> bool {
+    if data[2*i] != data[2*j] { return data[2*i] < data[2*j]; }
+    data[2*i+1] < data[2*j+1]
+}
+
+fn swap(data: &mut [u64], i: usize, j: usize) {
+    for k in 0usize..2 {
+        let tmp = data[2*i+k];
+        data[2*i+k] = data[2*j+k];
+        data[2*j+k] = tmp;
+    }
+}
+
+fn sift(data: &mut [u64], root: usize, end: usize) {
+    let mut i = root;
+    while 2*i+1 < end {
+        let mut child = 2*i+1;
+        if child+1 < end && less(&data,child,child+1) { child += 1; }
+        if !less(&data,i,child) { return; }
+        swap(&mut data,i,child);
+        i = child;
+    }
+}
+
+pub fn sort(d: &mut Cuts) {
+    let mut i = 1usize;
+    while i < d.n && !less(&d.data,i,i-1) { i += 1; }
+    if i >= d.n { return; }
+    let mut root = d.n/2;
+    while root != 0 {
+        root -= 1;
+        sift(&mut d.data,root,d.n);
+    }
+    let mut end = d.n;
+    while end > 1 {
+        end -= 1;
+        swap(&mut d.data,0,end);
+        sift(&mut d.data,0,end);
+    }
+}
+
+pub fn transitions(d: &Cuts) -> usize {
+    let mut n = 0usize;
+    for i in 1usize..d.n {
+        if bit(&d,i-1) != bit(&d,i) { n += 1; }
+    }
+    n
+}
+
+// A change hidden between equal endpoints must come in pairs.
+// Return the right index, or zero if no such bracket exists.
+pub fn bracket(d: &Cuts, sorted: usize, value: u64) -> usize {
+    assert sorted <= d.n;
+    let mut lo = 0usize;
+    let mut hi = sorted;
+    while lo < hi {
+        let mid = lo+(hi-lo)/2;
+        if x(&d,mid) < value { lo = mid+1; }
+        else { hi = mid; }
+    }
+    if lo == 0 || lo == sorted || bit(&d,lo-1) != bit(&d,lo) { return 0; }
+    lo
+}
+
+#[test]
+fn full_width_brackets_ignore_unsorted_appends_and_stale_storage() uses alloc {
+    let mut d = new();
+    assert transitions(&d) == 0 && bracket(&d,0,1) == 0;
+    push(&mut d,u64::MAX,false);
+    push(&mut d,0,true);
+    push(&mut d,3,false);
+    sort(&mut d);
+    let n = d.n;
+    push(&mut d,6,true);
+    assert transitions(&d) == 2;
+    assert bracket(&d,n,3) == 0 && bracket(&d,n,6) == 2;
+    assert bracket(&d,n,u64::MAX) == 2;
+    sort(&mut d);
+    assert transitions(&d) == 3 && x(&d,2) == 6;
+    clear(&mut d);
+    push(&mut d,1,true);
+    push(&mut d,1,false);
+    sort(&mut d);
+    assert !bit(&d,0) && bit(&d,1) && d.n == 2;
+}
+
+#[test]
+fn largest_grid_sorts_with_a_single_displaced_endpoint() uses alloc {
+    let mut d = new();
+    push(&mut d,u64::MAX,true);
+    for i in 0usize..34815 { push(&mut d,i as u64,i%2 == 0); }
+    sort(&mut d);
+    for i in 0usize..34815 { assert x(&d,i) == i as u64 && bit(&d,i) == (i%2 == 0); }
+    assert x(&d,34815) == u64::MAX && transitions(&d) == 34814;
+}

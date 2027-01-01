@@ -1,0 +1,423 @@
+
+// More observers of the private lowerer, appended after visitors.mkt.in by
+// ../../direct_formula.sh, ../../mixed_declarations.sh and
+// ../../runner/sources.sh.
+
+// ---- Logical terms over four given propositions and Booleans ----------------
+
+fn see_word(r: &mut Input, s: &[u8]) -> Vec<u8> uses alloc {
+    see_space(&mut r,&s);
+    let from = r.from;
+    while r.from < s.len() && s[r.from] != 32 { r.from += 1; }
+    if from == r.from { r.ok = false; }
+    ob_term::copy(&s[from..r.from])
+}
+// One prefix term of ../../probes/terms.txt.
+fn see_prefix(r: &mut Input, s: &[u8], ids: &[u64], t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    let w = see_word(&mut r,&s);
+    if fuel == 0 || !r.ok { r.ok = false; return 0; }
+    if w.len() == 1 && w[0] >= 48 && w[0] <= 51 { return ob_term::var(ids[(w[0]-48) as usize],&mut t); }
+    if std::bytes::equal(&w,b"true") { return ob_term::leaf(TRUE,&mut t); }
+    if std::bytes::equal(&w,b"false") { return ob_term::leaf(FALSE,&mut t); }
+    if std::bytes::equal(&w,b"btrue") { return ob_term::leaf(BTRUE,&mut t); }
+    if std::bytes::equal(&w,b"bfalse") { return ob_term::leaf(BFALSE,&mut t); }
+    if std::bytes::equal(&w,b"unbound") { let id = ob_term::binder(b"unbound",&mut t); return ob_term::var(id,&mut t); }
+    if std::bytes::equal(&w,b"wrongArity") {
+        let yes = ob_term::yes(&mut t);
+        let no = ob_term::no(&mut t);
+        return ob_term::call2(b"decide",yes,no,&mut t);
+    }
+    let a = see_prefix(&mut r,&s,&ids,&mut t,fuel-1);
+    if std::bytes::equal(&w,b"not") { return ob_term::mk1(NOT,a,&mut t); }
+    if std::bytes::equal(&w,b"bnot") { return ob_term::mk1(BNOT,a,&mut t); }
+    if std::bytes::equal(&w,b"decide") { return ob_term::call1(b"decide",a,&mut t); }
+    if std::bytes::equal(&w,b"toBool") { return ob_term::call1(b"Makoto.toBool",a,&mut t); }
+    let b = see_prefix(&mut r,&s,&ids,&mut t,fuel-1);
+    let mut op = AND;
+    if std::bytes::equal(&w,b"or") { op = OR; }
+    else if std::bytes::equal(&w,b"iff") { op = IFF; }
+    else if std::bytes::equal(&w,b"imp") { op = IMP; }
+    else if std::bytes::equal(&w,b"ne") { op = NE; }
+    else if std::bytes::equal(&w,b"eq") { op = EQ; }
+    else if !std::bytes::equal(&w,b"and") { r.ok = false; }
+    ob_term::infix(op,a,b,&mut t)
+}
+
+fn see_logic(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize];
+    for line in 0usize..48 {
+        let l = see_line(&table,&mut from);
+        let space = std::bytes::find(&table,b" ",l[0]);
+        assert space < l[1];
+        let ids = see_names(b"p",4,&mut t);
+        let g = np_goal::new_goal(0);
+        let mut s = see_new(&g,&t);
+        s.f.width = 5;
+        for i in 0usize..4 {
+            let row = new_row(&mut s,0);
+            put(&mut s,row,i+1,1);
+            let e = intern(&mut s,INEQUALITY,row,0);
+            let h = keep(&mut s,truth_value(if i < 2 { PROPOSITION } else { BOOLEAN },e));
+            set(&mut s.locals,ids[i],h);
+        }
+        let mut r = Input { from: 0, ok: true, sort: PROP_C };
+        let a = see_prefix(&mut r,&table[space+1..l[1]],&ids,&mut t,32);
+        assert r.ok && r.from == l[1]-space-1;
+        let v = term(&mut s,&g,a,0,&mut t);
+        if v.kind == NOTHING { print_str("reject\n"); continue; }
+        if v.kind == PROPOSITION { print_str("prop "); } else { assert v.kind == BOOLEAN; print_str("bool "); }
+        print_uint(v.a);
+        print_str(" [");
+        for i in 0usize..s.f.list.len()/FORMULA {
+            if i > 0 { print_str(", "); }
+            let k = formula_kind(&s,i as u64);
+            let x = operand(&s,i as u64,1);
+            if k == INEQUALITY {
+                let mut c = 0usize;
+                while at(&s,x,c) != 1 { c += 1; }
+                print_str("(.atom ");
+                print_uint((c as u64)-1);
+            } else if k == CONSTANT { print_str("(.literal "); see_flag(x); }
+            else if k == NEGATION { print_str("(.neg "); print_uint(x); }
+            else {
+                if k == CONJUNCTION { print_str("(.binary .conj "); }
+                else if k == DISJUNCTION { print_str("(.binary .disj "); }
+                else { assert k == EQUIVALENCE; print_str("(.binary .equiv "); }
+                print_uint(x);
+                print_str(" ");
+                print_uint(operand(&s,i as u64,2));
+            }
+            print_str(")");
+        }
+        print_str("]\n");
+    }
+    assert from[0] == table.len();
+}
+
+// ---- Declarations ------------------------------------------------------------
+
+// The state of `translate` after its declarations. The copy calls this there
+// and stops. The values go to the term arena, for `see_declared` below.
+fn see_state(s: &Lower, g: &Goal, t: &mut Terms) uses alloc {
+    assert np_map::is_empty(&s.locals) && s.used == 0 && s.lengths.len() == 0 && s.f.list.len() == 0;
+    assert np_map::is_empty(&s.heads) && s.next.len() == 0 && s.values.len() == 0 && s.terms == 0;
+    for i in 0usize..s.columns.len() { assert s.columns[i] == 0 && s.held[i] == 0; }
+    push(&mut t.cells,s.f.width as u64);
+    let n = g.binders.len()/BIND;
+    let few = n < 16;
+    let total = if few { n+1 } else { 4usize };
+    for i in 0usize..total {
+        let mut at_binder = i;
+        if !few { at_binder = if i == 0 { 0usize } else if i == 1 { n/2 } else { n-1 }; }
+        let mut id = 1000001u64;
+        if i+1 < total { id = g.binders[BIND*at_binder]; }
+        push(&mut t.cells,get(&s.bound,id));
+    }
+}
+fn see_tag(c: u64, t: &Terms) -> u64 {
+    let k = kind(&t,c);
+    if k == INT_C { return 0; }
+    if k == BOOL_C { return 1; }
+    if k == PROP_C { return 2; }
+    if k == LIST_C { return 3+see_tag(arg(&t,c,0),&t); }
+    7
+}
+fn see_declared(ids: &[u64], tags: &[u64], hyps: usize, t: &mut Terms) uses alloc, io {
+    let int_c = ob_term::leaf(INT_C,&mut t);
+    let bool_c = ob_term::leaf(BOOL_C,&mut t);
+    let prop_c = ob_term::leaf(PROP_C,&mut t);
+    let l = ob_term::mk1(LIST_C,int_c,&mut t);
+    let l_bool = ob_term::mk1(LIST_C,bool_c,&mut t);
+    let l_prop = ob_term::mk1(LIST_C,prop_c,&mut t);
+    let l_list = ob_term::mk1(LIST_C,l,&mut t);
+    let option_c = ob_term::mk1(OPTION_C,int_c,&mut t);
+    let record = ob_term::name(b"m.Rec",&mut t);
+    let named = ob_term::mk1(NAMED_C,record,&mut t);
+    let unit = ob_term::leaf(UNIT_C,&mut t);
+    let carriers = [int_c, bool_c, prop_c, l, l_bool, l_prop, l_list, option_c, named, unit];
+    let yes = ob_term::yes(&mut t);
+    let mut g = np_goal::new_goal(yes);
+    // Zero is no identity here, so every one is one higher than in the model.
+    for i in 0usize..ids.len() { np_goal::add_binder(&mut g,ids[i]+1,carriers[tags[i] as usize],0); }
+    for i in 0usize..hyps { push(&mut g.hyps,yes); }
+    let from = t.cells.len();
+    let mut rows = no_branches();
+    let done = lower(&g,&mut rows,&mut t);
+    assert !done;
+    if t.cells.len() == from { assert rows.why != 0; print_str("refused\n"); return; }
+    assert rows.why == 0;
+    print_uint(t.cells[from]);
+    print_str(":");
+    for i in from+1..t.cells.len() {
+        if i > from+1 { print_str(","); }
+        let p = t.cells[i];
+        if p == 0 { print_str("-"); continue; }
+        print_uint(p-1);
+        print_str("/");
+        print_uint(see_tag(g.binders[BIND*((p-1) as usize)+1],&t));
+    }
+    print_str("\n");
+}
+fn see_declarations(t: &mut Terms) uses alloc, io {
+    let ids = [9u64, 81, 7, 51, 3, 5, 0, 44, 108, 1];
+    let tags = [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    see_declared(&ids,&tags,0,&mut t);
+    let twice = [5u64, 1, 5];
+    let kinds = [0u64, 1, 2];
+    see_declared(&twice,&kinds,0,&mut t);
+    let same = [2u64, 2];
+    let others = [7u64, 8];
+    see_declared(&same,&others,0,&mut t);
+    let none: Vec<u64> = vec_new();
+    see_declared(&none,&none,128,&mut t);
+    see_declared(&none,&none,129,&mut t);
+    let sizes = [1usize, 63, 64, 65, 4095, 4096, 4097, 4096];
+    let premises = [127usize, 128, 128, 128, 128, 128, 128, 129];
+    for k in 0usize..8 {
+        let mut many: Vec<u64> = vec_new();
+        let mut sorts: Vec<u64> = vec_new();
+        for i in 0usize..sizes[k] { push(&mut many,(7*(sizes[k]-1-i)+4) as u64); push(&mut sorts,(i%10) as u64); }
+        see_declared(&many,&sorts,premises[k],&mut t);
+    }
+}
+
+// ---- Interning ---------------------------------------------------------------
+
+// The same operations on a plain list of formulas that is searched from its
+// start. A formula is (kind, operand, operand), an inequality also has a row.
+struct Scan { nodes: Vec<u64>, rows: Vec<u64>, steps: u64, kept: u64, hits: u64, failed: bool }
+
+fn see_failure(c: &mut Scan, what: &[u8], n: u64) uses io {
+    if c.failed { return; }
+    c.failed = true;
+    eprint_bytes(&what);
+    eprint_bytes(b" ");
+    let mut digits = [0u8; 20];
+    let mut left = n;
+    let mut i = 20usize;
+    while i == 20 || left > 0 { i -= 1; digits[i] = 48+((left%10) as u8); left = left/10; }
+    eprint_bytes(&digits[i..20]);
+    eprint_bytes(b"\n");
+}
+fn see_cells(s: &Lower, c: &Scan, x: u64, i: usize) -> bool {
+    for k in 0usize..8 { if s.f.cells[8*(x as usize)+k] != c.rows[8*(c.nodes[3*i+1] as usize)+k] { return false; } }
+    true
+}
+// Whether node i of the list is the formula (k, a, b) of the state.
+fn see_node_is(s: &Lower, c: &Scan, i: usize, k: u64, a: u64, b: u64) -> bool {
+    if c.nodes[3*i] != k { return false; }
+    if k == INEQUALITY { return see_cells(&s,&c,a,i); }
+    c.nodes[3*i+1] == a && c.nodes[3*i+2] == b
+}
+// Compare the state with the list after an operation that gave `got`. The
+// wanted identity is `retained`-1, or that of the formula (k, a, b).
+fn see_step(s: &Lower, c: &mut Scan, got: u64, retained: u64, k: u64, a: u64, b: u64) uses alloc, io {
+    if c.failed { return; }
+    let n = c.nodes.len()/3;
+    let mut want = retained;
+    if retained != 0 { assert retained <= n as u64; c.kept += 1; }
+    else {
+        for i in 0usize..n { if want == 0 { if see_node_is(&s,&c,i,k,a,b) { want = (i as u64)+1; } } }
+        if want != 0 { c.hits += 1; }
+        else {
+            push(&mut c.nodes,k);
+            if k == INEQUALITY {
+                push(&mut c.nodes,(c.rows.len()/8) as u64);
+                for j in 0usize..8 { push(&mut c.rows,s.f.cells[8*(a as usize)+j]); }
+            } else { push(&mut c.nodes,a); }
+            push(&mut c.nodes,b);
+            want = (n as u64)+1;
+        }
+    }
+    c.steps += 1;
+    let step = c.steps;
+    if got+1 != want { see_failure(&mut c,b"returned ID at operation",step); return; }
+    let m = c.nodes.len()/3;
+    if s.f.list.len() != FORMULA*m { see_failure(&mut c,b"node count",m as u64); return; }
+    if s.next.len() != m { see_failure(&mut c,b"key count",m as u64); return; }
+    for i in 0usize..m {
+        let x = operand(&s,i as u64,1);
+        let y = operand(&s,i as u64,2);
+        let kept_kind = formula_kind(&s,i as u64);
+        if !see_node_is(&s,&c,i,kept_kind,x,y) { see_failure(&mut c,b"node at ID",i as u64); return; }
+        // The formula has one entry in the chain of its hash.
+        let mut id = get(&s.heads,hash(&s,kept_kind,x,y));
+        let mut found = 0u64;
+        let mut visited = 0usize;
+        while id != 0 && visited <= m {
+            if id > m as u64 { see_failure(&mut c,b"cache at ID",i as u64); return; }
+            if see_node_is(&s,&c,(id-1) as usize,kept_kind,x,y) { if id != (i as u64)+1 { found += 1; } found += 1; }
+            id = s.next[(id-1) as usize];
+            visited += 1;
+        }
+        if found != 1 { see_failure(&mut c,b"cache at ID",i as u64); return; }
+    }
+}
+fn see_not(s: &mut Lower, c: &mut Scan, a: u64, retained: u64, k: u64, x: u64) -> u64 uses alloc, io {
+    if c.failed { return 0; }
+    let got = negate(&mut s,a);
+    see_step(&s,&mut c,got,retained,k,x,0);
+    got
+}
+fn see_gate(s: &mut Lower, c: &mut Scan, op: u64, a: u64, b: u64, retained: u64, k: u64, x: u64) -> u64 uses alloc, io {
+    if c.failed { return 0; }
+    let got = gate(&mut s,op,a,b);
+    see_step(&s,&mut c,got,retained,k,x,0);
+    got
+}
+// The rows of the six inequalities. The last two have the extreme constants.
+fn see_coefficient(i: usize, j: usize) -> i128 {
+    if i == 4 && j == 0 { return -170141183460469231731687303715884105728; }
+    if i == 5 && j == 0 { return 170141183460469231731687303715884105727; }
+    let table = [2i64, 1, -1, 0, 2, -1, 1, 0, -2, 1, -1, 0, 2, 1, 0, -1, 0, 1, 0, 1, 0, -1, 0, 1];
+    table[4*i+j] as i128
+}
+fn see_operations(s: &mut Lower, c: &mut Scan) uses alloc, io {
+    let f = truth(&mut s,false);
+    see_step(&s,&mut c,f,0,CONSTANT,0,0);
+    let t = truth(&mut s,true);
+    see_step(&s,&mut c,t,0,CONSTANT,1,0);
+    let mut atoms: Vec<u64> = vec_new();
+    for i in 0usize..6 {
+        let mut id = 0u64;
+        for again in 0usize..2 {
+            if c.failed { return; }
+            let row = new_row(&mut s,0);
+            for j in 0usize..4 { put(&mut s,row,j,see_coefficient(i,j)); }
+            id = intern(&mut s,INEQUALITY,row,0);
+            see_step(&s,&mut c,id,0,INEQUALITY,row,0);
+        }
+        push(&mut atoms,id);
+    }
+    let _not_false = see_not(&mut s,&mut c,f,0,CONSTANT,1);
+    let _not_true = see_not(&mut s,&mut c,t,0,CONSTANT,0);
+    for i in 0usize..6 {
+        let a = atoms[i];
+        // The first equivalence makes the negation on its own.
+        let na = see_gate(&mut s,&mut c,EQUIVALENCE,f,a,0,NEGATION,a);
+        let _g1 = see_gate(&mut s,&mut c,EQUIVALENCE,a,f,0,NEGATION,a);
+        let _g2 = see_not(&mut s,&mut c,na,a+1,0,0);
+        let _g3 = see_gate(&mut s,&mut c,EQUIVALENCE,f,na,a+1,0,0);
+        let _g4 = see_gate(&mut s,&mut c,CONJUNCTION,a,a,a+1,0,0);
+        let _g5 = see_gate(&mut s,&mut c,DISJUNCTION,a,a,a+1,0,0);
+        let _g6 = see_gate(&mut s,&mut c,EQUIVALENCE,a,a,0,CONSTANT,1);
+        for turn in 0usize..2 {
+            let l = if turn == 0 { a } else { na };
+            let r = if turn == 0 { na } else { a };
+            let _g7 = see_gate(&mut s,&mut c,CONJUNCTION,l,r,0,CONSTANT,0);
+            let _g8 = see_gate(&mut s,&mut c,DISJUNCTION,l,r,0,CONSTANT,1);
+            let _g9 = see_gate(&mut s,&mut c,EQUIVALENCE,l,r,0,CONSTANT,0);
+        }
+        for turn in 0usize..2 {
+            let l = if turn == 0 { a } else { t };
+            let r = if turn == 0 { t } else { a };
+            let _h1 = see_gate(&mut s,&mut c,CONJUNCTION,l,r,a+1,0,0);
+            let _h2 = see_gate(&mut s,&mut c,DISJUNCTION,l,r,0,CONSTANT,1);
+            let _h3 = see_gate(&mut s,&mut c,EQUIVALENCE,l,r,a+1,0,0);
+        }
+        for turn in 0usize..2 {
+            let l = if turn == 0 { a } else { f };
+            let r = if turn == 0 { f } else { a };
+            let _h4 = see_gate(&mut s,&mut c,CONJUNCTION,l,r,0,CONSTANT,0);
+            let _h5 = see_gate(&mut s,&mut c,DISJUNCTION,l,r,a+1,0,0);
+        }
+    }
+    // Another order of the operands or another kind of gate is another key.
+    let kinds = [CONJUNCTION, DISJUNCTION, EQUIVALENCE];
+    for i in 0usize..6 {
+        for j in 0usize..6 {
+            if i == j { continue; }
+            for k in 0usize..3 {
+                for again in 0usize..2 {
+                    if c.failed { return; }
+                    let got = gate(&mut s,kinds[k],atoms[i],atoms[j]);
+                    see_step(&s,&mut c,got,0,kinds[k],atoms[i],atoms[j]);
+                }
+            }
+        }
+    }
+}
+fn see_interning(t: &mut Terms) -> bool uses alloc, io {
+    let g = np_goal::new_goal(0);
+    let mut s = see_new(&g,&t);
+    s.f.width = 4;
+    let mut c = Scan { nodes: vec_new(), rows: vec_new(), steps: 0, kept: 0, hits: 0, failed: false };
+    see_operations(&mut s,&mut c);
+    if c.failed { return false; }
+    print_str("Observed ");
+    print_uint(c.steps);
+    print_str(" insertions, ");
+    print_uint((c.nodes.len()/3) as u64);
+    print_str(" fresh nodes, ");
+    print_uint(c.hits);
+    print_str(" structural hits and ");
+    print_uint(c.kept);
+    print_str(" retained IDs.\n");
+    true
+}
+
+// ---- Arithmetic leaves ------------------------------------------------------
+// Each line has the constant and the coefficients of one row. The answer is
+// the node of the formula row >= 0 as the Lean model AffineAtom writes it.
+fn see_integer(r: &mut Input, s: &[u8]) -> i128 uses alloc {
+    let w = see_word(&mut r,&s);
+    let negative = w.len() > 0 && w[0] == 45;
+    let mut from = 0usize;
+    if negative { from = 1; }
+    if w.len() == from || w.len()-from > 39 { r.ok = false; return 0; }
+    // The negative side holds every value.
+    let mut v = 0i128;
+    for i in from..w.len() {
+        if w[i] < 48 || w[i] > 57 { r.ok = false; return 0; }
+        let next = np_num::mul(v,10);
+        let sum = np_num::sub(next.v,(w[i]-48) as i128);
+        if !next.good || !sum.good { r.ok = false; return 0; }
+        v = sum.v;
+    }
+    if negative { return v; }
+    let own = np_num::sub(0,v);
+    if !own.good { r.ok = false; }
+    own.v
+}
+fn see_atoms(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize; 1];
+    while from[0] < table.len() {
+        let l = see_line(&table,&mut from);
+        let mut r = Input { from: l[0], ok: true, sort: 0 };
+        let stop = l[1];
+        let g = np_goal::new_goal(0);
+        let mut s = see_new(&g,&t);
+        // The only row of this graph is as wide as the line.
+        while r.ok && r.from < stop {
+            let v = see_integer(&mut r,&table[0..stop]);
+            push(&mut s.f.cells,low(v));
+            push(&mut s.f.cells,high(v));
+        }
+        assert r.ok && s.f.cells.len() > 0;
+        s.f.width = s.f.cells.len()/2;
+        let id = nonnegative(&mut s,0);
+        let k = formula_kind(&s,id);
+        if k == CONSTANT {
+            print_str(".literal ");
+            see_flag(operand(&s,id,1));
+        } else {
+            assert k == INEQUALITY;
+            print_str(".atom ");
+            see_row(&s,operand(&s,id,1));
+        }
+        print_str("\n");
+    }
+}
+
+fn see_probe(what: &[u8], table: &[u8]) -> Option<bool> uses alloc, io {
+    let mut t = ob_term::new_terms()?;
+    if std::bytes::equal(&what,b"logic") { see_logic(&table,&mut t); return Some(true); }
+    if std::bytes::equal(&what,b"declarations") { see_declarations(&mut t); return Some(true); }
+    if std::bytes::equal(&what,b"atoms") { see_atoms(&table,&mut t); return Some(true); }
+    if std::bytes::equal(&what,b"interning") { let ok = see_interning(&mut t); return Some(ok); }
+    None
+}
+pub fn probe_visitors(what: &[u8], table: &[u8]) -> bool uses alloc, io {
+    let done = see_probe(&what,&table);
+    match done { Some(ok) => ok, None => false, }
+}

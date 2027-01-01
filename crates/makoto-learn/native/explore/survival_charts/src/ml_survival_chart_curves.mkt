@@ -1,0 +1,296 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{say_counts, tell_all, title_from};
+use ml_charts_text::{counted, number};
+use ml_plot_theme::{Pattern, column};
+use ml_survival_chart_parts::{
+    clock,
+    divide,
+    draw_traces,
+    fill_table,
+    named,
+    numbers_at_risk,
+    taller,
+    time_axis,
+    weight_text,
+};
+use ml_real::max;
+use ml_survival_compare::compare;
+use ml_survival_curve::{curve, curve_options, curves};
+use ml_survival_summary::{last_time, median};
+use ml_survival_weighting::Weighting;
+use ml_vec::{copied, push};
+
+pub fn survival_chart() -> SurvivalChart {
+    SurvivalChart {
+        theme: column(),
+        shown: Shown::Survival,
+        curves: curve_options(),
+        band: true,
+        marks: true,
+        median: true,
+        table: true,
+        tested: true,
+        until: 0.0,
+        every: 0.0,
+        stated: true,
+    }
+}
+
+fn less_from_one(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, 1.0 - xs[i])?;
+    }
+    Ok(out)
+}
+
+pub fn trace_of(c: &Curve, name: &[u8], shown: Shown) -> Result<Trace, Error> {
+    let mut cut: Vec<f64> = vec_new();
+    for i in 0..c.times.len() {
+        if i < c.cut.len() && c.cut[i] > 0.0 {
+            push(&mut cut, c.times[i])?;
+        }
+    }
+    let mut t = Trace {
+        name: copied(&name)?,
+        times: copied(&c.times)?,
+        value: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        start: 0.0,
+        until: last_time(&c),
+        cut: cut,
+    };
+    match shown {
+        Shown::Survival => {
+            t.start = 1.0;
+            t.value = copied(&c.survival)?;
+            t.low = copied(&c.low)?;
+            t.high = copied(&c.high)?;
+        }
+        Shown::Events => {
+            t.value = less_from_one(&c.survival)?;
+            t.low = less_from_one(&c.high)?;
+            t.high = less_from_one(&c.low)?;
+        }
+        Shown::Hazard => {
+            t.value = copied(&c.hazard)?;
+            t.low = copied(&c.hazard_low)?;
+            t.high = copied(&c.hazard_high)?;
+        }
+    }
+    Ok(t)
+}
+
+fn traces(cs: &[Curve], names: &[Vec<u8>], shown: Shown) -> Result<Vec<Trace>, Error>
+    uses alloc
+{
+    let mut out: Vec<Trace> = vec_new();
+    for i in 0..cs.len() {
+        let t = if i < names.len() {
+            trace_of(&cs[i], &names[i], shown)?
+        } else {
+            trace_of(&cs[i], b"", shown)?
+        };
+        push(&mut out, t)?;
+    }
+    Ok(out)
+}
+
+/// Lines from the axis at one half to each curve that falls that far, and down to its median.
+fn draw_medians(f: &mut Figure, cs: &[Curve]) -> Result<(), Error>
+    uses alloc
+{
+    let mut x0: Vec<f64> = vec_new();
+    let mut y0: Vec<f64> = vec_new();
+    let mut x1: Vec<f64> = vec_new();
+    let mut y1: Vec<f64> = vec_new();
+    let mut most: f64 = 0.0;
+    for i in 0..cs.len() {
+        let m = median(&cs[i])?.estimate;
+        if m < 1.0 / 0.0 {
+            push(&mut x0, m)?;
+            push(&mut y0, 0.5)?;
+            push(&mut x1, m)?;
+            push(&mut y1, 0.0)?;
+            most = max(most, m);
+        }
+    }
+    if x0.len() == 0 {
+        return Ok(());
+    }
+    push(&mut x0, 0.0)?;
+    push(&mut y0, 0.5)?;
+    push(&mut x1, most)?;
+    push(&mut y1, 0.5)?;
+    let quiet = f.theme.quiet;
+    let width = f.theme.axis;
+    f.segments(&x0, &y0, &x1, &y1);
+    f.color(quiet);
+    f.width(width);
+    f.dash(Pattern::Dashed);
+    Ok(())
+}
+
+fn last_of_all(cs: &[Curve]) -> f64 {
+    let mut out: f64 = 0.0;
+    for i in 0..cs.len() {
+        out = max(out, last_time(&cs[i]));
+    }
+    out
+}
+
+pub fn survival_on(
+    f: &mut Figure,
+    cs: &[Curve],
+    names: &[Vec<u8>],
+    time: &[u8],
+    o: SurvivalChart,
+) -> Result<(), Error> {
+    if cs.len() != names.len() && !(cs.len() == 1 && names.len() == 0) {
+        return Err(Error::Shape);
+    }
+    let c = clock(last_of_all(&cs), o.until, o.every)?;
+    time_axis(&mut f, &c, &time);
+    let falls = match o.shown {
+        Shown::Survival => {
+            f.y_label("Survival probability");
+            f.y_range(0.0, 1.0);
+            true
+        }
+        Shown::Events => {
+            f.y_label("Probability of the event");
+            f.y_range(0.0, 1.0);
+            true
+        }
+        Shown::Hazard => {
+            f.y_label("Cumulative hazard");
+            f.y_range(0.0, 0.0 / 0.0);
+            false
+        }
+    };
+    if o.median && falls {
+        draw_medians(&mut f, &cs)?;
+    }
+    let ts = traces(&cs, &names, o.shown)?;
+    draw_traces(&mut f, &ts, o.band, o.marks)
+}
+
+fn events_of(cs: &[Curve]) -> f64 {
+    let mut out: f64 = 0.0;
+    for i in 0..cs.len() {
+        out = out + ml_sum::sum(&cs[i].events);
+    }
+    out
+}
+
+fn rows_of(cs: &[Curve]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..cs.len() {
+        n = n +% cs[i].observations;
+    }
+    n
+}
+
+/// The line above: observations, events, and the probability of the log-rank test. It has none for
+/// weights that are not counts and for groups that cannot be compared.
+fn say(f: &mut Figure, s: &Sample, codes: &[usize], cs: &[Curve], o: SurvivalChart) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if o.stated {
+        say_counts(&mut b, rows_of(&cs), 0, 0);
+        b.text(", ");
+        weight_text(&mut b, events_of(&cs));
+        b.text(" events");
+    }
+    if o.tested && cs.len() > 1 {
+        let none: [usize; 0] = [];
+        match compare(&s, &codes, cs.len(), &none, Weighting::LogRank, 0.95) {
+            Ok(t) => {
+                if b.data.len() > 0 {
+                    b.text(", log-rank ");
+                } else {
+                    b.text("Log-rank ");
+                }
+                // The braces keep the number on one line.
+                b.text("\\rm{\\it{p} = ");
+                number(&mut b, t.test.p_value, 2);
+                b.text("}");
+            }
+            Err(e) => {
+                if e == Error::Memory {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if b.data.len() > 0 {
+        title_from(&mut f, b);
+    }
+    Ok(())
+}
+
+/// A sentence for each curve in the description of the figure.
+fn tell_curves(f: &mut Figure, cs: &[Curve], names: &[Vec<u8>]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..cs.len() {
+        let mut b = Buffer::new();
+        if i < names.len() {
+            named(&mut b, &names[i]);
+        }
+        counted(&mut b, cs[i].observations, "observation");
+        b.text(", ");
+        weight_text(&mut b, ml_sum::sum(&cs[i].events));
+        b.text(" events, ");
+        let m = median(&cs[i])?;
+        if m.estimate < 1.0 / 0.0 {
+            b.text("median ");
+            number(&mut b, m.estimate, 3);
+        } else {
+            b.text("the median is not reached");
+        }
+        b.text(".");
+        tell_all(&mut f, b);
+    }
+    Ok(())
+}
+
+pub fn survival(
+    s: &Sample,
+    codes: &[usize],
+    names: &[Vec<u8>],
+    time: &[u8],
+    o: SurvivalChart,
+) -> Result<Figure, Error> {
+    let groups = if names.len() == 0 { 1 } else { names.len() };
+    let mut cs: Vec<Curve> = vec_new();
+    if names.len() == 0 {
+        if codes.len() > 0 {
+            return Err(Error::Shape);
+        }
+        let own = curve(&s, o.curves)?;
+        push(&mut cs, own)?;
+    } else {
+        cs = curves(&s, &codes, groups, o.curves)?;
+    }
+    let mut f = Figure::new(if o.table { taller(o.theme, groups) } else { o.theme });
+    if o.table {
+        divide(&mut f, groups);
+    }
+    survival_on(&mut f, &cs, &names, &time, o)?;
+    say(&mut f, &s, &codes, &cs, o)?;
+    tell_curves(&mut f, &cs, &names)?;
+    if o.table {
+        let c = clock(last_of_all(&cs), o.until, o.every)?;
+        let n = numbers_at_risk(&s, &codes, &names, &c)?;
+        fill_table(&mut f, &c, &n, "Number at risk")?;
+    }
+    Ok(f)
+}

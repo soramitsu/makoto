@@ -1,0 +1,216 @@
+use ml_exp::{exp, expm1};
+use ml_log::{ln, log1p};
+
+pub fn usual_link(family: Family) -> Link {
+    match family {
+        Family::Gaussian => Link::Identity,
+        Family::Binomial => Link::Logit,
+        Family::Poisson => Link::Log,
+        Family::Gamma => Link::Inverse,
+    }
+}
+
+fn is_binomial(family: Family) -> bool
+    ensures result
+        == match family {
+            Family::Binomial => true,
+            _ => false,
+        }
+{
+    match family {
+        Family::Binomial => true,
+        _ => false,
+    }
+}
+
+/// Whether the link maps the numbers between 0 and 1 to all numbers.
+fn is_share_link(link: Link) -> bool {
+    match link {
+        Link::Logit => true,
+        Link::Probit => true,
+        Link::Cloglog => true,
+        _ => false,
+    }
+}
+
+pub fn suits(family: Family, link: Link) -> bool {
+    match link {
+        Link::Identity => true,
+        Link::Log => true,
+        Link::Inverse => !is_binomial(family),
+        Link::Sqrt => !is_binomial(family),
+        _ => is_binomial(family),
+    }
+}
+
+pub fn allows(family: Family, y: f64) -> bool {
+    if !ml_real::is_finite(y) {
+        return false;
+    }
+    match family {
+        Family::Gaussian => true,
+        Family::Binomial => y >= 0.0 && y <= 1.0,
+        Family::Poisson => y >= 0.0,
+        Family::Gamma => y > 0.0,
+    }
+}
+
+pub fn point(family: Family, link: Link, u: f64) -> Point {
+    match link {
+        Link::Identity => Point { mean: u, rest: 1.0 - u, slope: 1.0 },
+        Link::Log => {
+            let m = exp(u);
+            let rest = if is_binomial(family) { -expm1(u) } else { 0.0 };
+            Point { mean: m, rest: rest, slope: m }
+        }
+        Link::Logit => {
+            let m = 1.0 / (1.0 + exp(-u));
+            let rest = 1.0 / (1.0 + exp(u));
+            Point { mean: m, rest: rest, slope: m * rest }
+        }
+        Link::Probit => Point {
+            mean: ml_normal::cdf(u),
+            rest: ml_normal::sf(u),
+            slope: ml_normal::pdf(u),
+        },
+        Link::Cloglog => {
+            let h = exp(u);
+            let rest = exp(-h);
+            // `h` is infinite where the slope is 0.
+            let slope = if rest > 0.0 { h * rest } else { 0.0 };
+            Point { mean: -expm1(-h), rest: rest, slope: slope }
+        }
+        Link::Inverse => Point { mean: 1.0 / u, rest: 0.0, slope: -1.0 / (u * u) },
+        Link::Sqrt => Point { mean: u * u, rest: 0.0, slope: 2.0 * u },
+    }
+}
+
+pub fn valid(family: Family, link: Link, u: f64, p: Point) -> bool {
+    let one_to_one = match link {
+        Link::Inverse => u > 0.0,
+        Link::Sqrt => u > 0.0,
+        _ => true,
+    };
+    if !one_to_one || !ml_real::is_finite(p.mean) || !ml_real::is_finite(u) {
+        return false;
+    }
+    match family {
+        Family::Gaussian => true,
+        Family::Binomial => {
+            // The links to a share cannot leave the range. A share rounds to 0 or 1 there.
+            is_share_link(link) || (p.mean > 0.0 && p.rest > 0.0)
+        }
+        _ => p.mean > 0.0,
+    }
+}
+
+pub fn predictor(link: Link, mean: f64) -> f64 {
+    match link {
+        Link::Identity => mean,
+        Link::Log => ln(mean),
+        Link::Logit => ln(mean / (1.0 - mean)),
+        Link::Probit => ml_normal::quantile(mean),
+        Link::Cloglog => ln(-log1p(-mean)),
+        Link::Inverse => 1.0 / mean,
+        Link::Sqrt => f64_sqrt(mean),
+    }
+}
+
+pub fn variance(family: Family, p: Point) -> f64 {
+    match family {
+        Family::Gaussian => 1.0,
+        Family::Binomial => p.mean * p.rest,
+        Family::Poisson => p.mean,
+        Family::Gamma => p.mean * p.mean,
+    }
+}
+
+pub fn information(family: Family, link: Link, p: Point) -> f64 {
+    let v = variance(family, p);
+    if !(v > 0.0) {
+        return 0.0;
+    }
+    // The first quotient keeps the product from vanishing before the end.
+    p.slope / v * p.slope
+}
+
+pub fn surplus(y: f64, p: Point) -> f64 {
+    if y == 1.0 && p.rest > 0.0 && p.rest < 0.5 { p.rest } else { y - p.mean }
+}
+
+/// `ln m`, from `1 - m` when that is the smaller of the two.
+fn log_share(m: f64, rest: f64) -> f64 {
+    if rest < m { log1p(-rest) } else { ln(m) }
+}
+
+pub fn deviance(family: Family, y: f64, p: Point) -> f64 {
+    match family {
+        Family::Gaussian => (y - p.mean) * (y - p.mean),
+        Family::Binomial => {
+            if y == 1.0 {
+                -2.0 * log_share(p.mean, p.rest)
+            } else if y == 0.0 {
+                -2.0 * log_share(p.rest, p.mean)
+            } else {
+                2.0 * (excess(y, p.mean) + excess(1.0 - y, p.rest))
+            }
+        }
+        Family::Poisson => 2.0 * excess(y, p.mean),
+        Family::Gamma => 2.0 * (excess(p.mean, y) / p.mean),
+    }
+}
+
+pub fn first_mean(family: Family, y: f64, weight: f64) -> f64 {
+    match family {
+        Family::Gaussian => y,
+        Family::Binomial => (weight * y + 0.5) / (weight + 1.0),
+        Family::Poisson => y + 0.1,
+        Family::Gamma => y,
+    }
+}
+
+pub fn tendency(family: Family, link: Link, y: f64) -> f64 {
+    match family {
+        Family::Binomial => {
+            if is_share_link(link) && y == 1.0 {
+                1.0
+            } else if y == 0.0 && link_falls(link) {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        Family::Poisson => if y == 0.0 && link_falls(link) { -1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+/// Whether the mean goes to 0 as the linear predictor falls without end.
+fn link_falls(link: Link) -> bool {
+    match link {
+        Link::Log => true,
+        _ => is_share_link(link),
+    }
+}
+
+pub fn excess(a: f64, b: f64) -> f64 {
+    if a == 0.0 {
+        return b;
+    }
+    let d = a - b;
+    if f64_abs(d) >= 0.1 * (a + b) {
+        return a * ln(a / b) - d;
+    }
+    // With `v = d / (a + b)` the logarithm is `2 (v + v^3 / 3 + v^5 / 5 + ..)`, and the first
+    // term with `-d` gives `d v`. The terms fall by more than 100.
+    let v = d / (a + b);
+    let mut term = 2.0 * a * v;
+    let mut sum = 0.0;
+    let mut odd = 3.0;
+    for j in 0..9usize {
+        term = term * (v * v);
+        sum = sum + term / odd;
+        odd = odd + 2.0;
+    }
+    d * v + sum
+}

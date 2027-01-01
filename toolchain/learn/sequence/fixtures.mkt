@@ -1,0 +1,80 @@
+// Construct the inputs and expected bytes directly from the teacher
+// formulas. No network or decoder functions participate in the labels.
+fn clip(x: usize) -> usize {
+    if x > 255 { 255 } else { x }
+}
+
+fn ring(input: &mut Vec<u64>, n: usize, x: usize, bonus: usize) uses alloc {
+    assert vec_try_reserve(&mut input,4+3*n);
+    vec_push(&mut input,n as u64);
+    vec_push(&mut input,n as u64);
+    vec_push(&mut input,0u64);
+    vec_push(&mut input,0u64);
+    for i in 0usize..n { vec_push(&mut input,x as u64); }
+    for i in 0usize..n {
+        vec_push(&mut input,(i+65536*((i+1)%n)) as u64);
+        vec_push(&mut input,bonus as u64);
+    }
+}
+
+fn chain(input: &mut Vec<u64>, n: usize, x: usize, y: usize) uses alloc {
+    assert vec_try_reserve(&mut input,4*n);
+    for i in 0usize..n {
+        let mut left = u64::MAX;
+        let mut right = u64::MAX;
+        if i > 0 {
+            let child = (input.len()/4-1) as u64;
+            if i%2 == 0 { left = child; } else { right = child; }
+        }
+        vec_push(&mut input,x as u64);
+        vec_push(&mut input,y as u64);
+        vec_push(&mut input,left);
+        vec_push(&mut input,right);
+    }
+}
+
+pub fn append(kind: usize, n: usize, x: usize, y: usize, input: &mut Vec<u64>,
+              out: &mut Vec<u8>) -> usize uses alloc {
+    assert kind <= 2 && n > 0 && n <= 262144 && x <= 255 && y <= 255;
+    let mut count = clip(n*x);
+    if kind == 2 {
+        chain(&mut input,n,x,y);
+    } else {
+        let bonus = if kind == 1 { y } else { 0usize };
+        ring(&mut input,n,x,bonus);
+        count = clip(n*clip(x+bonus));
+    }
+    let other = clip(n*y);
+    assert vec_try_reserve(&mut out,3*count);
+    for i in 0usize..count {
+        if kind == 1 {
+            if i%2 == 0 {
+                vec_push(&mut out,count as u8);
+                vec_push(&mut out,0u8);
+                vec_push(&mut out,i as u8);
+            } else {
+                vec_push(&mut out,0u8);
+                vec_push(&mut out,count as u8);
+                vec_push(&mut out,clip(count+i) as u8);
+            }
+        } else {
+            vec_push(&mut out,(count-i) as u8);
+            if kind == 2 { vec_push(&mut out,clip(other+i) as u8); }
+        }
+    }
+    count
+}
+
+#[test]
+fn teachers() uses alloc {
+    let mut graphs: Vec<u64> = vec_new();
+    let mut nodes: Vec<u64> = vec_new();
+    let mut bytes: Vec<u8> = vec_new();
+    assert append(0,2,2,3,&mut graphs,&mut bytes) == 4;
+    assert append(1,1,0,3,&mut graphs,&mut bytes) == 3;
+    assert append(2,2,1,127,&mut nodes,&mut bytes) == 2;
+    let want = [4u8,3,2,1, 3,0,0,0,3,4,3,0,2, 2,254,1,255];
+    assert bytes.len() == want.len();
+    for i in 0usize..want.len() { assert bytes[i] == want[i]; }
+    assert nodes[7] == 0 && graphs[8] == 1 && graphs[9] == 0;
+}

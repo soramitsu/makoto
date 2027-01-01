@@ -1,0 +1,269 @@
+// Public client and exhaustive tree-shape comparison. The reference
+// records a, b, c, d for tested input bits in preorder and 0 or 1 for leaves.
+mod action;
+mod support;
+mod selection;
+mod bounded;
+mod greedy;
+mod partition;
+mod nodes;
+
+use action::Action;
+
+fn learn(rows: &[u64], widths: &[usize], labels: &[u64]) -> Option<Action> uses alloc {
+    let mut info = action::report();
+    let model = action::fit(&rows,&widths,&labels,&mut info)?;
+    assert info.status == action::OK;
+    Some(model)
+}
+
+fn expect(model: &Action, row: &[u64], label: u64) {
+    let actual = match action::predict(&model,&row) {
+        Some(y) => y, None => { assert false; return; },
+    };
+    assert actual == label;
+}
+
+fn signature(model: &Action) uses io {
+    let mut pending = [0usize;10];
+    let mut count = 1usize;
+    pending[0] = (model.tree[0] as usize)-1;
+    while count != 0 {
+        count -= 1;
+        let at = 1+4*pending[count];
+        let feature = model.tree[at] as usize;
+        if feature == 255 {
+            print_uint(model.tree[at+1]);
+        } else {
+            let test = model.tests[feature];
+            assert test.column == 0 && !test.threshold && test.mask <= 8;
+            if test.mask == 1 { print_str("a"); }
+            else if test.mask == 2 { print_str("b"); }
+            else if test.mask == 4 { print_str("c"); }
+            else { print_str("d"); }
+            pending[count] = model.tree[at+3] as usize;
+            pending[count+1] = model.tree[at+2] as usize;
+            count += 2;
+        }
+    }
+    print_str("\n");
+}
+
+fn study(bits: usize) -> Option<bool> uses io, alloc {
+    assert bits == 3 || bits == 4;
+    let rows = [0u64,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
+    let widths = [bits];
+    let n = 1usize << (bits as u32);
+    let count = 1usize << (n as u32);
+    for i in 0usize..count {
+        let mut labels = [0u64;16];
+        for j in 0usize..n { labels[j] = ((i as u64) >> (j as u32)) & 1; }
+        let model = learn(&rows[0..n],&widths,&labels[0..n])?;
+        for j in 0usize..n { expect(&model,&rows[j..j+1],labels[j]); }
+        signature(&model);
+    }
+    Some(true)
+}
+
+fn main() -> u8 uses io, alloc {
+    for bits in 3usize..5 {
+        match study(bits) { Some(ok) => { assert ok; }, None => { return 1; }, }
+    }
+    0
+}
+
+fn wide() -> Option<bool> uses alloc {
+    let boundary = 4294967296u64;
+    let noise = [0u64,u64::MAX];
+    let samples = [0u64,4294967295,4294967296,8589934592,u64::MAX];
+    let mut widths = [64usize;67];
+    widths[64] = 8;
+    let mut rows = [0u64;1340];
+    let mut labels = [0u64;20];
+    for i in 0usize..20 {
+        let at = i*67;
+        let x = samples[(i/2)%5];
+        let flag = ((i%2) as u64)*128;
+        for j in 0usize..64 { rows[at+j] = noise[i/10]; }
+        rows[at+64] = flag;
+        rows[at+65] = x;
+        rows[at+66] = noise[i/10];
+        labels[i] = if x >= boundary { 17u64 } else { flag };
+    }
+    let model = learn(&rows,&widths,&labels)?;
+    let unseen = [10u64,4294967294,4294967297,9223372036854775808];
+    let mut row = [0u64;67];
+    for i in 0usize..unseen.len() {
+        let x = unseen[i];
+        for j in 0usize..64 { row[j] = x; }
+        row[64] = 255;
+        row[65] = x;
+        let y = if x >= boundary { 17u64 } else { 128u64 };
+        expect(&model,&row,y);
+        expect(&model,&row[0..66],y);
+    }
+    match action::predict(&model,&row[0..0]) { Some(_) => { assert false; }, None => {}, }
+    Some(true)
+}
+
+#[test]
+fn wide_records_and_counter_boundaries() uses alloc {
+    match wide() { Some(ok) => { assert ok; }, None => { assert false; }, }
+}
+
+fn split(model: &Action, column: usize, threshold: bool, mask: u64, low: u64, high: u64) {
+    assert model.tests.len() == 1 && model.tree[0] == 3;
+    let test = model.tests[0];
+    assert test.column == column && test.threshold == threshold && test.mask == mask;
+    assert model.tree[9] == 0 && model.tree[10] == 0;
+    assert model.tree[11] == 0 && model.tree[12] == 1;
+    assert model.tree[1] == 255 && model.tree[2] == low;
+    assert model.tree[5] == 255 && model.tree[6] == high;
+}
+
+fn counter() -> Option<bool> uses alloc {
+    let rows = [0u64,7,8,16,u64::MAX];
+    let labels = [1u64,1,255,255,255];
+    let widths = [64usize];
+    let model = learn(&rows,&widths,&labels)?;
+    split(&model,0,true,8,1,255);
+    Some(true)
+}
+
+#[test]
+fn isolated_threshold_is_not_a_bit_test() uses alloc {
+    match counter() { Some(ok) => { assert ok; }, None => { assert false; }, }
+}
+
+fn packed() -> Option<bool> uses alloc {
+    let rows = [2u64,0,253, 2,4611686018427387904,253, 2,9223372036854775808,253, 2,u64::MAX,253];
+    let widths = [2usize,64,8];
+    let labels = [0u64,1,0,1];
+    let model = learn(&rows,&widths,&labels)?;
+    split(&model,1,false,4611686018427387904,0,1);
+    Some(true)
+}
+
+#[test]
+fn raw_bit_across_a_packed_word_boundary() uses alloc {
+    match packed() { Some(ok) => { assert ok; }, None => { assert false; }, }
+}
+
+fn constant() -> Option<bool> uses alloc {
+    let rows = [0u64,0];
+    let labels = [7u64,7];
+    let widths = [1usize];
+    let model = learn(&rows,&widths,&labels)?;
+    assert model.tree[0] == 1 && model.tests.len() == 0;
+    expect(&model,&rows[0..0],7);
+    Some(true)
+}
+
+fn fitted(rows: &[u64], widths: &[usize], labels: &[u64], info: &mut action::Report) -> Option<usize> uses alloc {
+    let model = action::fit(&rows,&widths,&labels,&mut info)?;
+    Some(model.tree.len())
+}
+
+fn reject(rows: &[u64], widths: &[usize], labels: &[u64], code: u8) uses alloc {
+    let mut info = action::report();
+    match fitted(&rows,&widths,&labels,&mut info) { Some(_) => { assert false; }, None => {}, }
+    assert info.status == code;
+}
+
+#[test]
+fn constants_conflicts_and_ranges() uses alloc {
+    match constant() { Some(ok) => { assert ok; }, None => { assert false; }, }
+    let widths = [1usize,64];
+    let rows = [0u64,0];
+    let conflict = [0u64,1];
+    let overflow = [256u64,256];
+    let invalid = [2u64,0];
+    reject(&rows,&widths[1..2],&conflict,action::CONFLICT);
+    reject(&rows,&widths[0..1],&overflow,action::RANGE);
+    reject(&rows[0..0],&widths[1..2],&rows[0..0],action::INVALID);
+    reject(&invalid,&widths,&rows[0..1],action::RANGE);
+    reject(&rows,&widths,&conflict,action::INVALID);
+    let incomplete_rows = [0u64,1,2];
+    let two = [2usize];
+    let missing = [0u64,1,1];
+    reject(&incomplete_rows,&two,&missing,action::INCOMPLETE);
+    // The threshold prefix counts against the bit limit too.
+    let words = [64usize;1025];
+    let zeros = [0u64;1025];
+    reject(&zeros,&words,&rows[0..1],action::BITS);
+}
+
+#[test]
+fn too_many_independent_tests() uses alloc {
+    let widths = [18usize];
+    let mut rows = [0u64;43];
+    let mut labels = [0u64;43];
+    // Six outputs, each with a complete table on three disjoint bits.
+    for i in 0usize..6 {
+        for j in 1usize..8 { rows[7*i+j] = (j as u64) << ((3*i) as u32); }
+        labels[7*i+7] = 1u64 << (i as u32);
+    }
+    reject(&rows,&widths,&labels,action::TESTS);
+}
+
+fn path() -> Option<bool> uses alloc {
+    let rows = [0u64,0, 0,1, 1,0, 1,1];
+    let widths = [1usize,1];
+    let labels = [0u64,0,0,1];
+    let model = learn(&rows,&widths,&labels)?;
+    // The first branch short-circuits only on the low path.
+    expect(&model,&rows[0..1],0);
+    match action::predict(&model,&rows[4..5]) { Some(_) => { assert false; }, None => {}, }
+    Some(true)
+}
+
+#[test]
+fn reads_only_the_selected_fields() uses alloc {
+    match path() { Some(ok) => { assert ok; }, None => { assert false; }, }
+}
+
+#[test]
+fn all_distinct_keys_participate_in_replay() uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,8192) && vec_try_reserve(&mut labels,8192);
+    // Six independent pairs and one direct bit. The input containing
+    // all ones needs thirteen decisions to prove the output is 127.
+    for i in 0usize..8192 {
+        let x = i as u64;
+        let mut y = x >> 12;
+        for j in 0usize..6 {
+            let pair = (x >> ((2*j) as u32)) & 3;
+            y *= 2;
+            if pair == 3 { y += 1; }
+        }
+        vec_push(&mut rows,x);
+        vec_push(&mut labels,y);
+    }
+    let widths = [13usize];
+    reject(&rows,&widths,&labels,action::NO_TREE);
+}
+
+// Both trees have four one-digit leaves. The permutation holds out
+// [1,0]. Greedy splits on column 1 and predicts 0 there before refit,
+// while bounded takes column 0 first and predicts 8. A tie retains
+// greedy. Check all three outcomes after the exact refit.
+fn validation_ties() -> Option<bool> uses alloc {
+    let rows = [0u64,0, 0,1, 1,0, 1,1];
+    let widths = [1usize,1];
+    let held = [1u64,4,7];
+    let roots = [1usize,1,0];
+    for i in 0usize..3 {
+        let labels = [0u64,9,held[i],8];
+        let model = learn(&rows,&widths,&labels)?;
+        assert model.tree[0] == 7;
+        let feature = model.tree[25] as usize;
+        assert model.tests[feature].column == roots[i];
+    }
+    Some(true)
+}
+
+#[test]
+fn validation_breaks_equal_size_ties() uses alloc {
+    match validation_ties() { Some(ok) => { assert ok; }, None => { assert false; }, }
+}

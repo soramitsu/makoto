@@ -1,0 +1,72 @@
+// Isolated eligibility and reference controls. These are declaration
+// fragments for the scanner. reference-check.sh covers checked packages.
+mod lex;
+mod tokens;
+mod declarations;
+
+fn scan(body: &[u8], companion: &[u8], count: usize, sealed: bool, edges: &[u8]) -> Option<bool> uses alloc {
+    let d = declarations::inspect(&body,&companion)?;
+    Some(d.count == count && d.sealed == sealed && std::bytes::equal(&d.edges,&edges))
+}
+
+fn accepted(body: &[u8], companion: &[u8], count: usize, sealed: bool, edges: &[u8]) -> bool uses alloc {
+    match scan(&body,&companion,count,sealed,&edges) { Some(ok) => ok, None => false, }
+}
+
+fn refused(body: &[u8], companion: &[u8]) -> bool uses alloc {
+    match scan(&body,&companion,0,false,b"") { Some(_) => false, None => true, }
+}
+
+fn linked(body: &[u8], companion: &[u8], collision: bool, edges: &[u8]) -> Option<bool> uses alloc {
+    let mut names = std::byte_pool::pool();
+    let a = std::byte_pool::intern(&mut names,b"a")?;
+    let b = std::byte_pool::intern(&mut names,b"other")?;
+    if collision { let c = std::byte_pool::intern(&mut names,b"Flag")?; }
+    let d = declarations::inspect_linked(&body,&companion,&names)?;
+    Some(std::bytes::equal(&d.edges,&edges))
+}
+
+fn joined(body: &[u8], companion: &[u8], edges: &[u8]) -> bool uses alloc {
+    match linked(&body,&companion,false,&edges) { Some(ok) => ok, None => false, }
+}
+
+fn main() -> u8 uses alloc {
+    if !accepted(b"fn local() {} #[test] fn local_test() {}",b"",0,true,b"") { return 1; }
+    if !accepted(b"pub fn partial_api() {}",b"pub spec fn positive(x: int) -> bool { x > 0 }",1,false,b"") { return 2; }
+    if !accepted(b"pub fn a() {} pub fn b() {}",b"pub fn a();",2,false,b"") { return 3; }
+    if !accepted(b"pub fn a() {} pub fn b() {}",b"pub fn b(); pub fn a();",2,true,b"") { return 4; }
+    if !accepted(b"pub partial fn looped() {}",b"pub partial fn looped();",1,true,b"") { return 5; }
+    if !accepted(b"pub fn a() {} // pub fn c() {}",b"/* pub fn c(); /* fake::call */ */ pub fn a();",1,true,b"") { return 6; }
+    if !accepted(b"pub fn f() { internal::g(); }",b"pub fn f() ensures other::ok(leaf::K) && other::ok(u32::MAX);",
+        1,true,b"other leaf") { return 7; }
+    if !accepted(b"use b::T; pub fn a(x: T) {}",b"pub fn a(x: T);",1,true,b"b") { return 8; }
+    if !accepted(b"use unused::g; pub fn f() { g(); }",b"use b::{T, V}; use c::predicate; pub fn f();",
+        1,true,b"b c") { return 9; }
+    if !accepted(b"",b"use b::T; pub spec fn s(x: T) -> bool { b::t(x) }",0,true,b"b") { return 10; }
+    if !accepted(b"pub fn f() {}",b"pub fn f(); example f(b\"ghost::call\") forbids 0;",1,true,b"") { return 11; }
+    if !accepted(b"pub fn f() {}",b"pub fn f(); example f() admits value::K;",1,true,b"value") { return 12; }
+
+    if !refused(b"pub fn a() {}",b"pub fn b();") { return 13; }
+    if !refused(b"pub fn a() {}",b"pub fn a(); pub fn a();") { return 14; }
+    if !refused(b"pub fn f<T>(x: T) {}",b"") { return 15; }
+    if !refused(b"",b"pub trait Calls { fn run(); }") { return 16; }
+    if !refused(b"impl T { pub fn f() {} }",b"") { return 17; }
+    if !refused(b"use other::x; pub fn a(x: u8) {}",b"pub fn a(x: u8);") { return 18; }
+    if !refused(b"",b"use std :: compare;") { return 19; }
+    if !refused(b"",b"pub enum Flag { Off, On } example check(Flag::On) admits true;") { return 20; }
+    if !refused(b"pub fn f() {} #file more",b"pub fn f();") { return 21; }
+    if !refused(b"pub fn f() {",b"pub fn f();") { return 22; }
+    if !accepted(b"",b"pub spec fn empty() -> Seq<int> { Seq::empty() }",0,true,b"") { return 23; }
+    if !joined(b"",b"pub enum Flag { Off, On } example check(Flag::On) admits true;",b"") { return 24; }
+    if !joined(b"",b"use other::Flag; example check(Flag::On) admits true;",b"other") { return 25; }
+    if !joined(b"use other::Flag;",b"example check(Flag::On) admits true;",b"other") { return 26; }
+    match linked(b"use other::Flag;",b"example check(Flag::On) admits true;",true,b"") {
+        Some(_) => { return 27; },
+        None => {},
+    }
+    if !refused(b"use other::i;",b"pub spec fn f() -> bool { forall |i in 0..2| i >= 0 }") { return 28; }
+    if !refused(b"#[derive(Copy, Eq)] struct A {}",b"") { return 29; }
+    if !refused(b"",b"#[derive(Clone)] pub struct A {}") { return 30; }
+    if !accepted(b"#[derive(Copy)] struct A {}",b"",0,true,b"") { return 31; }
+    0
+}

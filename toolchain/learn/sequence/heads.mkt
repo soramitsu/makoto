@@ -1,0 +1,320 @@
+// Sparse clipped affine heads for lengths, first rows and transitions.
+// Each active term encodes a position in the search order and one of
+// four signed coefficients. The first term changes slowest so even
+// indistinguishable inputs have a deterministic preferred solution.
+fn coefficient(term: usize) -> i64 {
+    let w = term % 4;
+    if w == 0 { return 1; }
+    if w == 1 { return -1; }
+    if w == 2 { return 2; }
+    -2
+}
+
+// Enumerate increasing positions, interleaving the four weights at
+// every level. A term must leave one free position per later term.
+fn advance(terms: &mut [usize], count: usize) -> bool {
+    let mut end = terms.len();
+    while end > 0 {
+        let slots = count - (terms.len() - end);
+        end -= 1;
+        if terms[end] + 1 < 4 * slots {
+            terms[end] += 1;
+            for j in (end + 1)..terms.len() {
+                terms[j] = 4 * (terms[j-1] / 4 + 1);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn dot(x: &[u8], start: usize, order: &[usize], terms: &[usize]) -> i64 {
+    let mut total = 0i64;
+    for j in 0usize..terms.len() {
+        let term = terms[j];
+        let column = order[term / 4];
+        total += coefficient(term) * (x[start + column] as i64);
+    }
+    total
+}
+
+fn save(order: &[usize], terms: &[usize], bias: i64, out: &mut [u64]) {
+    for j in 0usize..13 { out[j] = 255; }
+    for j in 0usize..terms.len() {
+        let term = terms[j];
+        out[order[term / 4]] = (coefficient(term) + 255) as u64;
+    }
+    out[13] = (bias + 255) as u64;
+}
+
+#[derive(Copy)]
+struct Bounds {
+    low: i64,
+    high: i64,
+}
+
+// An interior target fixes the bias. Saturation at either byte
+// endpoint leaves one side of the interval unconstrained.
+fn constrain(bounds: Bounds, label: u8, value: i64) -> Bounds {
+    let b = (label as i64) - value;
+    let mut next = bounds;
+    if label > 0 && b > next.low { next.low = b; }
+    if label < 255 && b < next.high { next.high = b; }
+    next
+}
+
+fn clamp(x: i64, low: i64, high: i64) -> i64 {
+    if x < low { return low; }
+    if x > high { return high; }
+    x
+}
+
+fn solve(x: &[u8], y: &[u8], features: usize, order: &[usize], out: &mut [u64]) -> bool {
+    // Retain the first eight constraints and up to 56 late failures.
+    // The cache can reject a candidate early. A winner must satisfy
+    // the entire suffix, including any rows skipped by previous trials.
+    let mut checks = [0usize;64];
+    let mut saved = if y.len() < 8 { y.len() } else { 8usize };
+    for i in 0usize..saved { checks[i] = i; }
+    let limit = if order.len() <= 4 { order.len() } else { 3usize };
+    for size in 0usize..(limit + 1) {
+        let mut terms = [0usize,4,8,12];
+        while true {
+            let mut bounds = Bounds { low: -255, high: 255 };
+            for j in 0usize..saved {
+                let i = checks[j];
+                let value = dot(&x, i * features, &order, &terms[0..size]);
+                bounds = constrain(bounds, y[i], value);
+                if bounds.low > bounds.high { break; }
+            }
+            if bounds.low <= bounds.high {
+                for i in 8usize..y.len() {
+                    let value = dot(&x, i * features, &order, &terms[0..size]);
+                    bounds = constrain(bounds, y[i], value);
+                    if bounds.low > bounds.high {
+                        if saved < 64 {
+                            checks[saved] = i;
+                            saved += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if bounds.low <= bounds.high {
+                save(&order, &terms[0..size], clamp(0, bounds.low, bounds.high), &mut out);
+                return true;
+            }
+            if !advance(&mut terms[0..size], order.len()) { break; }
+        }
+    }
+    false
+}
+
+// With at most 64 sampled rows the squared errors use fewer than
+// 32 bits. Order by worst byte error first, then by their sum of squares.
+fn score(values: &[u64], y: &[u8], step: usize, bias: i64, best: u64) -> u64 {
+    let mut worst = 0u64;
+    let mut squared = 0u64;
+    for i in 0usize..values.len() {
+        let predicted = clamp((values[i] as i64) - 1020 + bias, 0, 255);
+        let d = predicted - (y[i * step] as i64);
+        let error = if d < 0 { (-d) as u64 } else { d as u64 };
+        if error > worst { worst = error; }
+        squared += error * error;
+        if (worst << 32) + squared >= best { return best; }
+    }
+    (worst << 32) + squared
+}
+
+fn approximate(x: &[u8], y: &[u8], features: usize, order: &[usize], out: &mut [u64]) {
+    // Only called after a failed exact fit, so the dataset is nonempty.
+    let step = 1 + (y.len() - 1) / 64;
+    let count = 1 + (y.len() - 1) / step;
+    let mut values = [0u64;64];
+    let mut best = u64::MAX;
+    let limit = if order.len() < 2 { order.len() } else { 2usize };
+    for size in 0usize..(limit + 1) {
+        let mut terms = [0usize,4];
+        while true {
+            let mut bounds = Bounds { low: -255, high: 255 };
+            for j in 0usize..count {
+                let i = j * step;
+                let value = dot(&x, i * features, &order, &terms[0..size]);
+                bounds = constrain(bounds, y[i], value);
+                // Two signed terms have absolute sum at most 1020.
+                values[j] = (value + 1020) as u64;
+            }
+            let sum = bounds.low + bounds.high;
+            let mut mid = sum / 2;
+            // The first middle candidate must round down, even below zero.
+            if 2 * mid > sum { mid -= 1; }
+            for j in 0usize..3 {
+                let trial = if j == 2 { 0i64 } else { mid + (j as i64) };
+                let bias = clamp(trial, -255, 255);
+                let error = score(&values[0..count], &y, step, bias, best);
+                if error < best {
+                    best = error;
+                    save(&order, &terms[0..size], bias, &mut out);
+                }
+            }
+            if !advance(&mut terms[0..size], order.len()) { break; }
+        }
+    }
+}
+
+// Rows contain the hidden bytes, optionally followed by all previous
+// output bytes and the current position. A stable transition excludes
+// feedback. A recurrent transition prefers its own previous byte.
+pub fn fit(x: &[u8], y: &[u8], features: usize, width: usize, channel: usize,
+           recurrent: bool, exact: bool, out: &mut [u64]) -> bool {
+    if width == 0 || width > 4 || out.len() != 14 { return false; }
+    let mut order = [0usize;13];
+    let mut count = 0usize;
+    if features != width {
+        if features < width + 2 || features > width + 9 { return false; }
+        if channel >= features - width - 1 { return false; }
+        if recurrent {
+            order[0] = width + channel;
+            count = 1;
+            for j in width..(features - 1) {
+                if j != width + channel {
+                    order[count] = j;
+                    count += 1;
+                }
+            }
+        }
+    }
+    if y.len() > usize::MAX/features || x.len() != y.len() * features { return false; }
+    for j in 0usize..width {
+        order[count] = j;
+        count += 1;
+    }
+    if features != width {
+        order[count] = features - 1;
+        count += 1;
+    }
+    if solve(&x, &y, features, &order[0..count], &mut out) { return true; }
+    if exact { return false; }
+    approximate(&x, &y, features, &order[0..count], &mut out);
+    true
+}
+
+#[test]
+fn feedback_preference() {
+    // Context, previous channels and position all explain these labels.
+    let x = [2u8,2,2,2, 4,4,4,4, 7,7,7,7];
+    let y = [2u8,4,7];
+    let mut out = [0u64;14];
+    assert fit(&x, &y, 4, 1, 1, true, true, &mut out);
+    for i in 0usize..14 {
+        if i == 2 { assert out[i] == 256; }
+        else { assert out[i] == 255; }
+    }
+    assert fit(&x, &y, 4, 1, 1, false, true, &mut out);
+    assert out[0] == 256 && out[1] == 255 && out[2] == 255 && out[3] == 255;
+    let feedback = [0u8,2,2,1, 0,4,4,2, 0,7,7,3];
+    assert !fit(&feedback, &y, 4, 1, 0, false, true, &mut out);
+    assert fit(&feedback, &y, 4, 1, 0, true, true, &mut out);
+    assert out[1] == 256 && out[2] == 255;
+}
+
+#[test]
+fn late_constraints_and_clipping() {
+    // The whole prefix is consistent with a constant zero. Only the
+    // second feature reaches both saturated targets in the suffix.
+    let mut x = [0u8;256];
+    let mut y = [0u8;128];
+    x[249] = 10;
+    x[251] = 20;
+    x[253] = 150;
+    x[255] = 180;
+    y[126] = 255;
+    y[127] = 255;
+    let mut out = [0u64;14];
+    assert fit(&x, &y, 2, 2, 0, false, true, &mut out);
+    // 2*x - 40 has the closest feasible bias to zero in [-45,-40].
+    assert out[0] == 255 && out[1] == 257 && out[13] == 215;
+    x[255] = 20;
+    assert !fit(&x, &y, 2, 2, 0, false, true, &mut out);
+    assert out[1] == 257 && out[13] == 215;
+}
+
+#[test]
+fn sparse_limit_uses_eligible_columns() {
+    // The origin fixes bias ten. The unit vectors then fix all four
+    // coefficients to 1, -1, 2 and -2, respectively.
+    let x = [0u8,0,0,0, 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+    let y = [10u8,11,9,12,8];
+    let mut out = [0u64;14];
+    assert fit(&x, &y, 4, 4, 0, false, true, &mut out);
+    assert out[0] == 256 && out[1] == 254 && out[2] == 257 && out[3] == 253 && out[13] == 265;
+    let t = [0u8,0,0,0,1, 1,0,0,0,1, 0,1,0,0,1, 0,0,1,0,1, 0,0,0,0,2];
+    // Five eligible inputs limit recurrent search to three terms.
+    assert !fit(&t, &y, 5, 3, 0, true, true, &mut out);
+    assert fit(&t, &y, 5, 3, 0, false, true, &mut out);
+    assert out[3] == 255 && out[4] == 253 && out[13] == 267;
+}
+
+#[test]
+fn widest_transition() {
+    let mut x = [0u8;182];
+    let mut y = [50u8;14];
+    for j in 0usize..13 { x[(j+1)*13+j] = 1; }
+    y[3] = 48;
+    y[4] = 48;
+    y[13] = 48;
+    let mut out = [0u64;14];
+    assert fit(&x, &y, 13, 4, 7, true, true, &mut out);
+    // Last three positions in search order, each at its final weight.
+    assert out[2] == 253 && out[3] == 253 && out[12] == 253 && out[13] == 305;
+}
+
+#[test]
+fn approximate_bias_order_and_squared_error() {
+    // Repeated observations rule out exact fits. Biases -3 and -2
+    // with unit slope tie on four rows. The fifth favors -2 on SSE.
+    let x = [10u8,10,60,60,10];
+    let y = [7u8,8,57,58,8];
+    let mut out = [0u64;14];
+    assert !fit(&x, &y, 1, 1, 0, false, true, &mut out);
+    assert fit(&x[0..4], &y[0..4], 1, 1, 0, false, false, &mut out);
+    assert out[0] == 256 && out[13] == 252;
+    assert fit(&x, &y, 1, 1, 0, false, false, &mut out);
+    assert out[0] == 256 && out[13] == 253;
+    // The useful unary term is in the last column. A two-term map
+    // cannot replace it without introducing error on the first column.
+    let last = [0u8,10, 100,10, 0,60, 100,60, 200,10];
+    assert fit(&last, &y, 2, 2, 0, false, false, &mut out);
+    assert out[0] == 255 && out[1] == 256 && out[13] == 253;
+    let pair = [0u8,0, 40,0, 0,40, 40,40, 40,40];
+    let values = [20u8,60,100,140,143];
+    assert fit(&pair, &values, 2, 2, 0, false, false, &mut out);
+    assert out[0] == 256 && out[1] == 257 && out[13] == 276;
+}
+
+#[test]
+fn approximate_sample_stride() {
+    let x = [0u8;65];
+    let mut y = [14u8;65];
+    for i in 0usize..32 { y[2*i+1] = 95; }
+    let mut out = [0u64;14];
+    assert !fit(&x, &y, 1, 1, 0, false, true, &mut out);
+    // The approximate stride is ceil(65/64), retaining all even rows.
+    assert fit(&x, &y, 1, 1, 0, false, false, &mut out);
+    assert out[0] == 255 && out[13] == 269;
+}
+
+#[test]
+fn empty_and_malformed_rows() {
+    let x = [0u8;13];
+    let mut out = [0u64;14];
+    assert fit(&x[0..0], &x[0..0], 13, 4, 7, true, false, &mut out);
+    for j in 0usize..14 { assert out[j] == 255; }
+    assert !fit(&x, &x[0..1], 13, 4, 8, true, true, &mut out);
+    assert !fit(&x, &x[0..1], 13, 3, 0, true, true, &mut out);
+    assert !fit(&x, &x[0..1], 13, 5, 0, true, true, &mut out);
+    assert !fit(&x, &x[0..1], 13, 0, 0, true, true, &mut out);
+    assert !fit(&x[0..2], &x[0..1], 2, 1, 0, true, false, &mut out);
+    assert !fit(&x, &x[0..2], 13, 4, 7, true, false, &mut out);
+    assert !fit(&x, &x[0..1], 13, 4, 7, true, false, &mut out[0..13]);
+}

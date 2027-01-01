@@ -1,0 +1,227 @@
+// Whole-record proposals. The caller owns the source rows and a single
+// scratch row. Each successful next consumes one proposal, even on a cache
+// hit. Stop pulling rows immediately if the teacher refuses a request.
+const BOUNDARY: usize = 0;
+const RELATED: usize = 1;
+const GRID: usize = 2;
+
+pub struct Stream {
+    // Distance for a shifted copy in the last row, zero for other probes.
+    pub shift: usize,
+    // Planned grid side. Only completion of the stream establishes coverage.
+    pub side: usize,
+    kind: usize,
+    widths: [usize;16],
+    fields: usize,
+    length: usize,
+    left: usize,
+    round: usize,
+    column: usize,
+    phase: usize,
+    distance: usize,
+}
+
+fn start(kind: usize, widths: &[usize], length: usize, limit: usize) -> Stream {
+    let n = widths.len();
+    let mut s = Stream { shift: 0, side: 0, kind: kind, widths: [0usize;16],
+                         fields: n, length: length, left: 0, round: 0, column: 0,
+                         phase: 0, distance: 1 };
+    if n == 0 || n > 16 || length%n != 0 || limit == 0 { return s; }
+    for j in 0usize..n {
+        if !program::supported(widths[j]) { return s; }
+        s.widths[j] = widths[j];
+    }
+    s.left = limit;
+    s
+}
+
+pub fn boundary(widths: &[usize], rows: &[u64], limit: usize) -> Stream {
+    start(BOUNDARY,&widths,rows.len(),limit)
+}
+
+pub fn related(widths: &[usize], rows: &[u64], limit: usize) -> Stream {
+    start(RELATED,&widths,rows.len(),limit)
+}
+
+// Find the largest common side whose whole product fits. Divide down
+// from capacity during the search so trial powers cannot overflow.
+pub fn grid(widths: &[usize], limit: usize) -> Stream {
+    let mut s = start(GRID,&widths,0,limit);
+    if s.left == 0 { return s; }
+    s.left = 0;
+    if limit < (1usize << (s.fields as u32)) { return s; }
+    let mut flags = 0usize;
+    let mut high = limit;
+    for j in 0usize..s.fields {
+        let w = widths[j];
+        if w == 1 { flags += 1; }
+        else if w < 64 {
+            let count = 1usize << (w as u32);
+            if count < high { high = count; }
+        }
+    }
+    if flags == s.fields { return s; }
+    let capacity = limit >> (flags as u32);
+    if high > capacity { high = capacity; }
+    let mut side = 2usize;
+    while side < high {
+        let mid = side+(high-side+1)/2;
+        let mut space = capacity;
+        for i in flags..s.fields { space /= mid; }
+        if space > 0 { side = mid; } else { high = mid-1; }
+    }
+    s.side = side;
+    s.left = 1usize << (flags as u32);
+    for i in flags..s.fields { s.left *= side; }
+    s
+}
+
+fn mask(width: usize) -> u64 { u64::MAX >> ((64-width) as u32) }
+
+fn edge(max: u64, k: usize) -> u64 {
+    match k {
+        0 => 0u64,
+        1 => max,
+        2 => 1u64,
+        3 => (max >> 1)+1,
+        4 => max >> 1,
+        5 => max-1,
+        6 => max & 0x5555555555555555,
+        _ => max & 0xaaaaaaaaaaaaaaaa,
+    }
+}
+
+fn single(max: u64, round: usize) -> u64 {
+    if round < 7 { return edge(max,round+1); }
+    if round < 21 {
+        let counts = [2u64,3,7,8,9,15,16,17,31,32,33,63,64,65];
+        return counts[round-7] & max;
+    }
+    let bit = round-21;
+    (1u64 << ((bit/2) as u32))-((bit%2) as u64)
+}
+
+fn clear(row: &mut [u64]) {
+    for j in 0usize..row.len() { row[j] = 0; }
+}
+
+fn edges(s: &mut Stream, rows: &[u64], row: &mut [u64]) -> bool {
+    let n = s.fields;
+    if s.round < 10 {
+        for j in 0usize..n {
+            let k = if s.round < 8 { s.round } else { (j+s.round)%2 };
+            row[j] = edge(mask(s.widths[j]),k);
+        }
+        s.round += 1;
+        return true;
+    }
+    // Interleave isolated values, pairs on a ring, and the three variants
+    // of each observed row. Only the first half visits the opposite pair.
+    let distances = n/2;
+    while true {
+        let r = s.round-10;
+        if r >= 149 && r >= 25*distances && r/3 >= rows.len()/n { return false; }
+        let i = s.column;
+        let phase = s.phase;
+        s.phase += 1;
+        if s.phase == 3 {
+            s.phase = 0;
+            s.column += 1;
+            if s.column == n { s.column = 0; s.round += 1; }
+        }
+        let max = mask(s.widths[i]);
+        if phase == 0 && r < 21+2*s.widths[i] {
+            clear(&mut row);
+            row[i] = single(max,r);
+            return true;
+        }
+        if phase == 1 && r < 25*distances {
+            let d = 1+r%distances;
+            let j = (i+d)%n;
+            if 2*d == n && i > j { continue; }
+            let pair = r/distances;
+            clear(&mut row);
+            row[i] = edge(max,1+pair%5);
+            row[j] = edge(mask(s.widths[j]),1+pair/5);
+            return true;
+        }
+        if phase == 2 && r/3 < rows.len()/n {
+            let base = (r/3)*n;
+            let x = rows[base+i];
+            if r%3 == 0 {
+                clear(&mut row);
+                row[i] = x;
+            } else {
+                for j in 0usize..n { row[j] = rows[base+j]; }
+                row[i] = if r%3 == 1 { (x -% 1) & max } else { (x +% 1) & max };
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn direct(x: u64, phase: usize) -> u64 {
+    match phase {
+        0 => x,
+        1 => x -% 1,
+        2 => x +% 1,
+        3 => !x,
+        4 => 0u64 -% x,
+        _ => x ^ 1,
+    }
+}
+
+fn relation(s: &mut Stream, rows: &[u64], row: &mut [u64]) -> bool {
+    let n = s.fields;
+    if n < 2 || s.round >= 8 || s.round >= rows.len()/n { return false; }
+    let base = s.round*n;
+    let i = s.column;
+    let j = (i+s.distance)%n;
+    for k in 0usize..n { row[k] = rows[base+k]; }
+    let x = rows[base+i];
+    let mut value = 0u64;
+    s.shift = 0;
+    if s.phase < 6 { value = direct(x,s.phase); }
+    else {
+        s.shift = 1usize << (((s.phase-6)/2) as u32);
+        let k = s.shift as u32;
+        value = if s.phase%2 == 0 { x >> k } else { x <<% k };
+    }
+    row[j] = value & mask(s.widths[j]);
+    // Shift validity follows the source width. Truncation follows the
+    // destination width, even when the source field is a Boolean.
+    s.phase += 1;
+    if s.phase >= 6 && (1usize << (((s.phase-6)/2) as u32)) >= s.widths[i] {
+        s.phase = 0;
+        s.column += 1;
+        if s.column == n {
+            s.column = 0;
+            s.distance += 1;
+            if s.distance == n { s.distance = 1; s.round += 1; }
+        }
+    }
+    true
+}
+
+pub fn next(s: &mut Stream, widths: &[usize], rows: &[u64], row: &mut [u64]) -> bool {
+    if s.left == 0 || widths.len() != s.fields || row.len() != s.fields { return false; }
+    if s.kind != GRID && rows.len() != s.length { return false; }
+    for j in 0usize..s.fields { if widths[j] != s.widths[j] { return false; } }
+    if s.kind == BOUNDARY {
+        if !edges(&mut s,&rows,&mut row) { s.left = 0; return false; }
+    } else if s.kind == RELATED {
+        if !relation(&mut s,&rows,&mut row) { s.left = 0; return false; }
+    } else {
+        let mut index = s.round;
+        for k in 0usize..s.fields {
+            let j = s.fields-1-k;
+            let radix = if widths[j] == 1 { 2usize } else { s.side };
+            row[j] = (index%radix) as u64;
+            index /= radix;
+        }
+        s.round += 1;
+    }
+    s.left -= 1;
+    true
+}

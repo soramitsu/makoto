@@ -35,10 +35,9 @@ if [[ -z ${RECURSIVE_SCHEMAS:-} ]]; then
     "${KAMOTSU:-kamotsu}" --package "$work" build >&2
     RECURSIVE_SCHEMAS=$work/target/debug/recursive_schemas
 elif [[ $RECURSIVE_SCHEMAS != /* ]]; then RECURSIVE_SCHEMAS=$PWD/$RECURSIVE_SCHEMAS; fi
-cp "$repo/crates/ukehi/src/countdown/descent.rs" "$work/descent.rs"
-cp "$repo/crates/ukehi/src/countdown.rs" "$work/countdown.rs"
+cp "$repo/toolchain/obligations/ob_schemas.mkt" "$repo/toolchain/obligations/ob_term.mkt" "$work/"
 read_walk() {
-    (cd "$work" && "$RECURSIVE_SCHEMAS" descent.rs countdown.rs \
+    (cd "$work" && "$RECURSIVE_SCHEMAS" ob_schemas.mkt ob_term.mkt \
         "$data/rules.json" "$data/source.lean.in" "$@")
 }
 read_walk check > "$work/0.lean"
@@ -50,7 +49,7 @@ elif ! cmp -s "$work/0.lean" "$here/RecursiveSchemasSource.lean"; then
 fi
 echo 'RecursiveSchemasSource.lean matches the production countdown walk'
 if ! "$mutations"; then exit 0; fi
-read_walk mutations "$data/changes.json" "$here/runner/linked.json"
+read_walk mutations "$data/changes.json" "$data/dispatch.json"
 chain=(RecursiveSchemasSource RecursiveSchemas RecursiveSchemaKeys RecursiveSchemaCalls
        RecursiveSchemaWalk RecursiveSchemaSound RecursiveSchemaDecl RecursiveSchemaProgram
        RecursiveSchemaModel RecursiveSchemaCorpus)

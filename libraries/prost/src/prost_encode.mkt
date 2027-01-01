@@ -23,19 +23,39 @@ pub fn len_field_len(number: u32, n: usize) -> usize {
     key_len(number) + encoded_len_varint(n as u64) + n
 }
 
-pub fn packed_varints_len(values: &[u64]) -> usize {
-    let mut total: usize = 0;
-    let mut i: usize = 0;
-    while i < values.len()
-        invariant i <= values.len()
-        invariant total == varints_size(values@, i as int)
-        invariant total <= i * 10
-        decreases values.len() - i
-    {
-        total = total + encoded_len_varint(values[i]);
-        i += 1;
+fn halves(values: &[u64], lo: usize, c: usize, hi: usize) {
+    assert last_half(hi - lo) >= 1;
+    assert first_half(hi - lo) >= 1;
+}
+
+fn split(values: &[u64], lo: usize, hi: usize) -> usize {
+    let half: usize = (hi - lo) / 2;
+    let mid: usize = hi - half;
+    assert half as int == last_half(hi - lo);
+    assert mid as int == lo + first_half(hi - lo);
+    halves(&values, lo, mid, hi);
+    mid
+}
+
+fn size_one(values: &[u64], lo: usize) -> usize {
+    encoded_len_varint(values[lo])
+}
+
+fn sum_run(values: &[u64], lo: usize, hi: usize) -> usize {
+    if hi - lo == 1 {
+        return size_one(&values, lo);
     }
-    total
+    let mid: usize = split(&values, lo, hi);
+    let left: usize = sum_run(&values, lo, mid);
+    let right: usize = sum_run(&values, mid, hi);
+    left + right
+}
+
+pub fn packed_varints_len(values: &[u64]) -> usize {
+    if values.len() == 0 {
+        return 0;
+    }
+    sum_run(&values, 0, values.len())
 }
 
 pub fn put_varint_field(out: &mut [u8], at: usize, number: u32, v: u64) -> usize {
@@ -85,20 +105,27 @@ pub fn put_len_header(out: &mut [u8], at: usize, number: u32, n: usize) -> usize
     e
 }
 
+fn copy_run(out: &mut [u8], to: usize, src: &[u8], from: usize, n: usize) {
+    if n == 1 {
+        out[to] = src[from];
+        return;
+    }
+    let half: usize = n / 2;
+    copy_run(&mut out, to, &src, from, half);
+    copy_run(&mut out, to + half, &src, from + half, n - half);
+}
+
+fn copy_range(out: &mut [u8], to: usize, src: &[u8], from: usize, n: usize) {
+    if n > 0 {
+        copy_run(&mut out, to, &src, from, n);
+    }
+}
+
 pub fn put_len_field(out: &mut [u8], at: usize, number: u32, src: &[u8], start: usize, end: usize) -> usize {
     let n: usize = end - start;
     let h: usize = put_len_header(&mut out, at, number, n);
     ghost let mid = out@;
-    let mut j: usize = 0;
-    while j < n
-        invariant j <= n && out.len() == mid.len()
-        invariant forall |i in 0..j| out[h + i] == src[start + i]
-        invariant forall |i in 0..out.len()| (i < h || i >= h + j) ==> out[i] == mid[i]
-        decreases n - j
-    {
-        out[h + j] = src[start + j];
-        j += 1;
-    }
+    copy_range(&mut out, h, &src, start, n);
     proof {
         assert wrote(mid, out@, h as int, (h + n) as int);
         prost::horner_keep(mid, out@, at as int, at + key_len_of(number), h as int, (h + n) as int);
@@ -107,34 +134,41 @@ pub fn put_len_field(out: &mut [u8], at: usize, number: u32, src: &[u8], start: 
     h + n
 }
 
+fn put_one(out: &mut [u8], at: usize, v: u64) -> usize {
+    let mut tmp: [u8; 10] = [0u8; 10];
+    let n: usize = put_varint(&mut tmp, 0, v);
+    copy_run(&mut out, at, &tmp, 0, n);
+    at + n
+}
+
+fn put_run(out: &mut [u8], at: usize, values: &[u64], lo: usize, hi: usize) -> usize {
+    if hi - lo == 1 {
+        let n: usize = size_one(&values, lo);
+        if n > out.len() - at {
+            return at;
+        }
+        let e: usize = put_one(&mut out, at, values[lo]);
+        return e;
+    }
+    let mid: usize = split(&values, lo, hi);
+    let k: usize = put_run(&mut out, at, &values, lo, mid);
+    let e: usize = put_run(&mut out, k, &values, mid, hi);
+    e
+}
+
 pub fn put_packed_varints(out: &mut [u8], at: usize, number: u32, values: &[u64]) -> usize {
     if values.len() == 0 {
         return at;
     }
     let total: usize = packed_varints_len(&values);
     let h: usize = put_len_header(&mut out, at, number, total);
-    let mut p: usize = h;
-    let mut i: usize = 0;
-    while i < values.len()
-        invariant i <= values.len()
-        invariant p == h + varints_size(values@, i as int)
-        invariant at < h && h <= p
-        invariant h + total <= out.len()
-        invariant wrote(old(out)@, out@, at as int, p as int)
-        decreases values.len() - i
-    {
-        proof {
-            varints_mono(values@, (i + 1) as int, values.len() as int);
-        }
-        ghost let before = out@;
-        let q: usize = put_varint(&mut out, p, values[i]);
-        proof {
-            prost::wrote_trans(old(out)@, before, out@, at as int, p as int, q as int);
-        }
-        p = q;
-        i += 1;
+    ghost let mid = out@;
+    let e: usize = put_run(&mut out, h, &values, 0, values.len());
+    proof {
+        assert wrote(mid, out@, h as int, e as int);
+        prost::wrote_trans(old(out)@, mid, out@, at as int, h as int, e as int);
     }
-    p
+    e
 }
 
 pub fn push_varint(v: &mut Vec<u8>, x: u64) -> Result<(), AllocError> {

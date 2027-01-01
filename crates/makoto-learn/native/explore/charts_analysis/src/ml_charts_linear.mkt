@@ -1,0 +1,137 @@
+use ml_buffer::Buffer;
+use ml_charts_effects::{Effects, coefficients};
+use ml_charts_fits::{Residuals, diagnostics, fit};
+use ml_charts_text::{counted, number};
+use ml_matrix::{Matrix, from_vec};
+use ml_model_inference::{for_coefficients, for_means, for_observations};
+use ml_model_influence::influence;
+use ml_model_linear::{defaults, predict};
+use ml_real::{is_finite, max, min};
+use ml_vec::{copied, push};
+
+pub fn linear_coefficients(f: &Linear, names: &[Vec<u8>], level: f64, o: EffectOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let i = for_coefficients(&f, level)?;
+    let mut e = Effects {
+        names: vec_new(),
+        values: copied(&f.coefficients)?,
+        low: copied(&i.lower)?,
+        high: copied(&i.upper)?,
+    };
+    for k in 0..names.len() {
+        push(&mut e.names, copied::<u8>(&names[k])?)?;
+    }
+    let mut b = Buffer::new();
+    b.text("Coefficient (");
+    number(&mut b, 100.0 * level, 3);
+    b.text("% interval)");
+    let what = b.finish()?;
+    coefficients(&e, &what, o)
+}
+
+pub fn linear_diagnostics(f: &Linear, o: FitOptions) -> Result<Figure, Error> {
+    let i = influence(&f)?;
+    let r = Residuals {
+        fitted: copied(&f.fitted)?,
+        residuals: copied(&f.residuals)?,
+        standardized: copied(&i.studentized)?,
+        leverage: copied(&f.leverage)?,
+        coefficients: f.kept.len(),
+    };
+    diagnostics(&r, o)
+}
+
+/// Rows `1, x`.
+fn design(xs: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut data, 1.0)?;
+        push(&mut data, xs[i])?;
+    }
+    from_vec(data, xs.len(), 2)
+}
+
+/// The numbers of `xs` in the rows where `ys` has one too.
+fn paired(xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < ys.len() && is_finite(xs[i]) && is_finite(ys[i]) {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// 101 numbers from the least to the greatest one.
+fn steps(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut low: f64 = 1.0 / 0.0;
+    let mut high: f64 = -1.0 / 0.0;
+    for i in 0..xs.len() {
+        low = min(low, xs[i]);
+        high = max(high, xs[i]);
+    }
+    if !(low < high) {
+        return Err(Error::Domain);
+    }
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..101usize {
+        let part = i as% f64 / 100.0;
+        push(&mut out, (1.0 - part) * low + part * high)?;
+    }
+    Ok(out)
+}
+
+pub fn line_through(x: &Numbers, y: &Numbers, level: f64) -> Result<Fit, Error> {
+    if x.values.len() != y.values.len() {
+        return Err(Error::Shape);
+    }
+    let xs = paired(&x.values, &y.values)?;
+    let ys = paired(&y.values, &x.values)?;
+    if xs.len() < 3 {
+        return Err(Error::Domain);
+    }
+    let grid = steps(&xs)?;
+    let own = defaults();
+    let a = design(&xs)?;
+    let f = ml_model_linear::fit(&a, &ys, &own)?;
+    let b = design(&grid)?;
+    let p = predict(&f, &b)?;
+    let mean = for_means(&f, &p, level)?;
+    let new = for_observations(&f, &p, level)?;
+    Ok(
+        Fit {
+            x_name: copied::<u8>(&x.name)?,
+            y_name: copied::<u8>(&y.name)?,
+            x: xs,
+            y: ys,
+            grid: grid,
+            fitted: copied(&p.mean)?,
+            low: copied(&mean.lower)?,
+            high: copied(&mean.upper)?,
+            new_low: copied(&new.lower)?,
+            new_high: copied(&new.upper)?,
+        },
+    )
+}
+
+pub fn linear_fit(x: &Numbers, y: &Numbers, level: f64, o: FitOptions) -> Result<Figure, Error> {
+    let r = line_through(&x, &y, level)?;
+    let mut f = fit(&r, level, o)?;
+    let lost = x.values.len() -% r.x.len();
+    if o.stated && lost > 0 {
+        let mut b = Buffer::new();
+        counted(&mut b, lost, "row");
+        b.text(" without both numbers left out");
+        let text = b.finish()?;
+        f.heading(&text);
+    }
+    Ok(f)
+}

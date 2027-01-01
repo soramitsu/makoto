@@ -1,0 +1,180 @@
+use ml_extended::ln_extended;
+use ml_infer::{Alternative, Effect, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_anova::judged;
+use ml_infer_groups::{grouped, spreads};
+use ml_infer_spread::{Spread, common_unit, spread};
+use ml_infer_tail::{chi_squared, doubled, fisher, put};
+use ml_real::{INFINITY, NAN, is_finite, power_of_two};
+use ml_stats::{extent, present};
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// The spread of a sample in a unit of its own, and that unit.
+struct Own {
+    spread: Spread,
+    k: i32,
+}
+
+fn own(xs: &[f64]) -> Result<Own, Error> {
+    let e = extent(&xs)?;
+    let k = common_unit(e, 0.0);
+    let s = spread(&xs, power_of_two(0 -% k));
+    if s.size < 2 || !(s.squares.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    Ok(Own { spread: s, k: k })
+}
+
+/// `p * 2^k` in two steps, so that a factor beyond the range of binary64 does no harm when the
+/// product is within it.
+fn moved(p: Pair, k: i32) -> Pair {
+    let h: i32 = k / 2;
+    let a = power_of_two(h);
+    let b = power_of_two(k -% h);
+    Pair { hi: p.hi * a * b, lo: p.lo * a * b }
+}
+
+pub fn variance_ratio(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    check_options(o)?;
+    let a = own(&xs)?;
+    let b = own(&ys)?;
+    let d1 = number(a.spread.size -% 1);
+    let d2 = number(b.spread.size -% 1);
+    let first = a.spread.squares;
+    let second = moved(b.spread.squares, 2 *% (b.k -% a.k));
+    let ratio = pair_div(pair_mul(first, d2), pair_mul(second, d1));
+    if !(ratio.hi > 0.0 && is_finite(ratio.hi)) {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(Kind::VarianceRatio, o);
+    r.reference = Reference::Fisher;
+    r.statistic = sum_of(ratio);
+    r.df = d1.hi;
+    r.df_within = d2.hi;
+    r.effect = r.statistic;
+    r.effect_kind = Effect::VarianceRatio;
+    r.estimate = r.statistic;
+    r.first = a.spread.size;
+    r.second = b.spread.size;
+    let lower = fisher(first, second, d1.hi, d2, false);
+    let upper = fisher(first, second, d1.hi, d2, true);
+    let q = left_out(o);
+    r.low = sum_of(pair_div(ratio, plain(ml_fisher::sf_quantile(q, d1.hi, d2.hi))));
+    r.high = sum_of(pair_mul(ratio, plain(ml_fisher::sf_quantile(q, d2.hi, d1.hi))));
+    match o.alternative {
+        Alternative::TwoSided => {
+            put(&mut r, doubled(lower, upper));
+        }
+        Alternative::Less => {
+            put(&mut r, lower);
+            r.low = 0.0;
+        }
+        Alternative::Greater => {
+            put(&mut r, upper);
+            r.high = INFINITY;
+        }
+    }
+    Ok(r)
+}
+
+pub fn variance_ratio_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut r = variance_ratio(&p.values, &q.values, o)?;
+    r.missing = p.missing +% q.missing;
+    Ok(r)
+}
+
+fn levene_test(codes: &[usize], levels: usize, ys: &[f64], about: About, gaps: bool) -> Result<
+    Test,
+    Error,
+>
+    uses alloc
+{
+    let kind = match about {
+        About::Nothing => {
+            return Err(Error::Domain);
+        }
+        About::Mean => Kind::Levene,
+        About::Median => Kind::BrownForsythe,
+    };
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, about)?;
+    judged(kind, &s, &g)
+}
+
+pub fn levene(codes: &[usize], levels: usize, ys: &[f64], about: About) -> Result<Test, Error> {
+    levene_test(&codes, levels, &ys, about, false)
+}
+
+pub fn levene_present(codes: &[usize], levels: usize, ys: &[f64], about: About) -> Result<
+    Test,
+    Error,
+> {
+    levene_test(&codes, levels, &ys, about, true)
+}
+
+/// Bartlett's statistic, or a NaN when a group has no variance.
+fn bartlett_statistic(s: &[Spread]) -> Pair {
+    let mut all = ZERO;
+    let mut df: usize = 0;
+    let mut inverse = ZERO;
+    let mut good = s.len() >= 2;
+    for i in 0..s.len() {
+        if s[i].size < 2 || !(s[i].squares.hi > 0.0) {
+            good = false;
+        } else {
+            all = pair_add(all, s[i].squares);
+            df = df +% s[i].size -% 1;
+            inverse = pair_add(inverse, pair_div(plain(1.0), number(s[i].size -% 1)));
+        }
+    }
+    if !good {
+        return plain(NAN);
+    }
+    let mut sum = ZERO;
+    for i in 0..s.len() {
+        let d = number(s[i].size -% 1);
+        // p / s_i^2.
+        let ratio = pair_div(pair_mul(all, d), pair_mul(number(df), s[i].squares));
+        collect(&mut sum, pair_mul(d, ln_extended(ratio)));
+    }
+    let more = difference(inverse, pair_div(plain(1.0), number(df)));
+    let c = pair_add(plain(1.0), pair_div(more, number(3 *% (s.len() -% 1))));
+    pair_div(settled(sum), c)
+}
+
+fn bartlett_test(codes: &[usize], levels: usize, ys: &[f64], gaps: bool) -> Result<Test, Error>
+    uses alloc
+{
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    let x = bartlett_statistic(&s);
+    if x.hi != x.hi {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(Kind::Bartlett, options());
+    r.reference = Reference::ChiSquared;
+    // Rounding can leave a sum that should be 0 just below it.
+    r.statistic = if x.hi > 0.0 { sum_of(x) } else { 0.0 };
+    let df = (s.len() -% 1) as% f64;
+    r.df = df;
+    r.level = NAN;
+    r.first = g.values.len();
+    r.groups = s.len();
+    r.missing = g.missing;
+    put(&mut r, chi_squared(x, df));
+    Ok(r)
+}
+
+pub fn bartlett(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    bartlett_test(&codes, levels, &ys, false)
+}
+
+pub fn bartlett_present(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    bartlett_test(&codes, levels, &ys, true)
+}

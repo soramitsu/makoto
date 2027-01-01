@@ -1,0 +1,89 @@
+// Appended to a private copy of the library for the comparison. It calls the
+// private arithmetic and reads and writes the digits of a decoded roster.
+pub fn digit_product(a: u32, b: u32, digit: u32, carry: u32) -> u64 {
+    multiply_digit(a, b, digit, carry)
+}
+
+/// The order of A and B, then the digits of their raw difference and of their
+/// sum, difference and product in the field.
+pub fn field_results(a: &[u32; 12], b: &[u32; 12]) -> [u32; 49] {
+    let mut x: Fp = ZERO;
+    let mut y: Fp = ZERO;
+    for i in 0usize..12 { x[i] = a[i]; y[i] = b[i]; }
+    let least = ge(x, y);
+    let raw = diff(x, y);
+    let sum = plus(x, y);
+    let difference = sub(x, y);
+    let product = mul(x, y);
+    let mut out = [0u32; 49];
+    if least { out[0] = 1; }
+    for i in 0usize..12 {
+        out[1 + i] = raw[i];
+        out[13 + i] = sum[i];
+        out[25 + i] = difference[i];
+        out[37 + i] = product[i];
+    }
+    return out;
+}
+
+pub fn wide_field(bytes: &[u8; 256], at: usize) -> [u32; 12] {
+    field_from_wide(&bytes, at)
+}
+
+pub fn expanded(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> [u8; 256] {
+    expand(&message, used, &dst, &augmentation)
+}
+
+fn pair_at(n: &[u32; 144], at: usize) -> Fp2 {
+    let mut a: Fp = ZERO;
+    let mut b: Fp = ZERO;
+    for i in 0usize..12 { a[i] = n[at + i]; b[i] = n[at + 12 + i]; }
+    Fp2 { a: a, b: b }
+}
+
+fn tower(n: &[u32; 144]) -> Fp12 {
+    let a = Fp6 { a: pair_at(&n, 0), b: pair_at(&n, 24), c: pair_at(&n, 48) };
+    let b = Fp6 { a: pair_at(&n, 72), b: pair_at(&n, 96), c: pair_at(&n, 120) };
+    Fp12 { a: a, b: b }
+}
+
+fn put_pair(out: &mut [u32; 144], at: usize, x: Fp2) {
+    for i in 0usize..12 { out[at + i] = x.a[i]; out[at + 12 + i] = x.b[i]; }
+}
+
+fn flat(x: Fp12) -> [u32; 144] {
+    let mut out = [0u32; 144];
+    put_pair(&mut out, 0, x.a.a);
+    put_pair(&mut out, 24, x.a.b);
+    put_pair(&mut out, 48, x.a.c);
+    put_pair(&mut out, 72, x.b.a);
+    put_pair(&mut out, 96, x.b.b);
+    put_pair(&mut out, 120, x.b.c);
+    return out;
+}
+
+/// The product of X and Y, the square of X and its first two Frobenius images.
+pub fn tower_result(kind: usize, x: &[u32; 144], y: &[u32; 144]) -> [u32; 144] {
+    let a = tower(&x);
+    if kind == 0 { return flat(f12_mul(a, tower(&y))); }
+    if kind == 1 { return flat(f12_sq(a)); }
+    if kind == 2 { return flat(frobenius(a)); }
+    return flat(frobenius_squared(a));
+}
+
+/// The first 372 places are the digits of x and the others those of y.
+pub fn roster_digit(roster: &DecodedRoster, at: usize) -> u64 {
+    if at < 372 { roster.x[at] } else { roster.y[at - 372] }
+}
+
+pub fn set_roster_digit(roster: &mut DecodedRoster, at: usize, digit: u64) {
+    if at < 372 { roster.x[at] = digit; } else { roster.y[at - 372] = digit; }
+}
+
+pub fn roster_count(roster: &DecodedRoster) -> usize {
+    roster.count
+}
+
+pub fn set_roster_count(roster: &mut DecodedRoster, count: usize) {
+    roster.count = count;
+}

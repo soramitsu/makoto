@@ -1,0 +1,146 @@
+use ml_beta_distribution::{quantile, sf_quantile};
+use ml_extended::{Tail, exactly, ln_extended, value, whole};
+use ml_ibeta::{Share, beta_density};
+use ml_infer::{Alternative, Effect, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_tail::{beta_share, next_to_one, put, put_rest};
+use ml_stats_sums::{difference, plain};
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+
+/// The largest number of trials plus 1.
+const LIMIT: usize = 0x100000000;
+
+/// `2^-40`, the difference of the logarithms that equal probabilities may have.
+const SAME: f64 = 9.094947017729282e-13;
+
+/// The number of trials, the probability and the other one.
+struct Trials {
+    n: usize,
+    share: Share,
+}
+
+/// The probability of `k` successes or more, or of `k` or fewer.
+fn tail(t: &Trials, k: usize, upper: bool) -> Tail {
+    if upper {
+        if k == 0 {
+            return whole(true);
+        }
+        let b = (t.n -% k +% 1) as% f64;
+        return beta_share(plain(k as% f64), b, t.share.x, t.share.y, false);
+    }
+    if k >= t.n {
+        return whole(true);
+    }
+    let b = (t.n -% k) as% f64;
+    beta_share(plain((k +% 1) as% f64), b, t.share.x, t.share.y, true)
+}
+
+/// 1 less that.
+fn other_tail(t: &Trials, k: usize, upper: bool) -> Tail {
+    if upper {
+        return if k == 0 { whole(false) } else { tail(&t, k -% 1, false) };
+    }
+    if k >= t.n { whole(false) } else { tail(&t, k +% 1, true) }
+}
+
+/// `(n + 1)` times the probability of `k` successes times `p0 (1 - p0)`.
+fn density(t: &Trials, k: usize) -> Tail {
+    beta_density((k +% 1) as% f64, (t.n -% k +% 1) as% f64, t.share)
+}
+
+/// Whether `k` successes are at most as probable as the number that `seen` belongs to.
+fn as_rare(t: &Trials, k: usize, seen: &Tail) -> bool {
+    let d = density(&t, k);
+    let l = pair_add(difference(d.log, seen.log), ln_extended(pair_div(d.factor, seen.factor)));
+    l.hi <= SAME
+}
+
+fn both(t: &Trials, k: usize, p0: f64) -> Tail {
+    let centre = ((t.n as% f64 + 1.0) * p0) as% usize;
+    let middle = if centre > t.n { t.n } else { centre };
+    let seen = density(&t, k);
+    if k == middle || as_rare(&t, middle, &seen) {
+        return whole(true);
+    }
+    let up = k > middle;
+    let near = tail(&t, k, up);
+    // The probabilities fall from the middle to either end. `good` counts from the far end how
+    // many are as rare as this one.
+    let count = if up { middle } else { t.n -% middle };
+    let mut good: usize = 0;
+    let mut bad = count +% 1;
+    for _step in 0..64u32 {
+        if bad -% good <= 1 {
+            break;
+        }
+        let mid = good +% (bad -% good) / 2;
+        if as_rare(&t, if up { mid -% 1 } else { t.n -% mid +% 1 }, &seen) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    if good == 0 {
+        return near;
+    }
+    let far = tail(&t, if up { good -% 1 } else { t.n -% good +% 1 }, !up);
+    joined(near, far)
+}
+
+/// The sum of two tails.
+fn joined(a: Tail, b: Tail) -> Tail {
+    let l = difference(b.log, a.log);
+    if l.hi + ln_extended(pair_div(b.factor, a.factor)).hi < -200.0 {
+        return a;
+    }
+    let r = value(Tail { log: l, factor: pair_div(b.factor, a.factor) });
+    Tail { log: a.log, factor: pair_add(a.factor, pair_mul(a.factor, r)) }
+}
+
+pub fn binomial(successes: usize, trials: usize, p0: f64, o: Options) -> Result<Test, Error> {
+    let mut plain_options = options();
+    plain_options.level = o.level;
+    plain_options.alternative = o.alternative;
+    check_options(plain_options)?;
+    if trials >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if trials == 0 || successes > trials || !(p0 > 0.0 && p0 < 1.0) {
+        return Err(Error::Domain);
+    }
+    let t = Trials { n: trials, share: Share { x: exactly(p0), y: two_sum(1.0, -p0) } };
+    let k = successes;
+    let share = k as% f64 / (trials as% f64);
+    let mut r = blank(Kind::Binomial, plain_options);
+    r.reference = Reference::Exact;
+    r.statistic = k as% f64;
+    r.first = trials;
+    r.effect = share;
+    r.effect_kind = Effect::Proportion;
+    r.estimate = share;
+    r.low = 0.0;
+    r.high = 1.0;
+    let q = left_out(plain_options);
+    let lower = match o.alternative {
+        Alternative::Less => false,
+        _ => true,
+    };
+    let upper = match o.alternative {
+        Alternative::Greater => false,
+        _ => true,
+    };
+    if lower && k > 0 {
+        r.low = quantile(q, k as% f64, (trials -% k +% 1) as% f64);
+    }
+    if upper && k < trials {
+        r.high = sf_quantile(q, (k +% 1) as% f64, (trials -% k) as% f64);
+    }
+    if lower && upper {
+        put(&mut r, both(&t, k, p0));
+        return Ok(r);
+    }
+    put(&mut r, tail(&t, k, lower));
+    if next_to_one(&r) {
+        put_rest(&mut r, other_tail(&t, k, lower));
+    }
+    Ok(r)
+}

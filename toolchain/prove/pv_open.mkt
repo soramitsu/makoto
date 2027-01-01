@@ -1,0 +1,348 @@
+// The verdict on every obligation of a program, and what a person reads
+// about those that are not proved. Results come from pv_lean or from the
+// native search and have the order of the obligations.
+//
+// Interface
+//   sources(w, roots, files)       the source files of the program
+//   ledger(w, l, refuse, out)      a message for each unproved assumption: an
+//                                  error, or a warning of `kamotsu prove`
+//   status(l, row, kind)           PROVED, ASSUMED or OPEN
+//   admit(w, o, l, r, h, out)      an error for each obligation that is not
+//                                  proved, and the numbers of open ones
+//   judge(w, o, l, r, i, h, out)   the same for one obligation, whether it is
+//                                  not proved
+//   verdicts(w, o, r)              the lines that ob_report::proof_report reads
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use diag::Diagnostics;
+use diag::Sources;
+use diag::Span;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_items::OB_ROW;
+use ob_items::OB_SITE;
+use ob_items::OB_SPAN;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_ledger::LEDGER;
+use ob_ledger::Ledger;
+use ob_world::World;
+use ob_world::name_text;
+use pv_lean::Results;
+
+pub const PROVED: usize = 0;
+pub const ASSUMED: usize = 1;
+pub const OPEN: usize = 2;
+// No result was asked for. pv_lean numbers the other kinds from 0.
+pub const NOT_ATTEMPTED: usize = 4;
+
+const LEDGER_ENTRY: [u8; 5] = b"K0203";
+const OPEN_OBLIGATION: [u8; 5] = b"K0201";
+const ASSUMED_OBLIGATION: [u8; 5] = b"K0202";
+const MISMATCH: [u8; 5] = b"K0104";
+
+// The axioms of Lean that a proof may use.
+const ADMITTED: [u8; 35] = b"propext Classical.choice Quot.sound";
+
+// The advice about closed tests, which is given once. HELD is for a package
+// that asks for them while its lock keeps the older profile.
+pub const NO_ADVICE: usize = 0;
+pub const OFFERED: usize = 1;
+pub const HELD: usize = 2;
+
+// What the command knows about its reader.
+pub struct Hints { pub classroom: bool, explained: Vec<usize>, advice: usize }
+pub fn hints(classroom: bool, advice: usize) -> Hints uses alloc { Hints { classroom: classroom, explained: vec_new(), advice: advice } }
+
+// How many obligations are not proved, and for how many of them the attempt
+// did not finish on this host. An attempt that did not finish says nothing
+// about its goal.
+#[derive(Copy)]
+pub struct Counts { pub open: usize, pub inconclusive: usize }
+
+// 0 when all are proved, 3 when only the host is in the way, else 1.
+pub fn exit_status(c: Counts) -> i32 {
+    if c.open == 0 { return 0; }
+    if c.inconclusive == c.open { 3 } else { 1 }
+}
+
+fn contents(path: &[u8], text: &mut Vec<u8>) -> bool uses alloc,fs {
+    let bytes = match std::file_snapshot::read(&path,268435456) { Ok(all) => all, Err(_) => { return false; }, };
+    put(&mut text,&bytes);
+    true
+}
+
+// Every file of the program from the first root that has it. A root is a
+// package directory. A file that no root has is left empty, so the location
+// of a message never comes from another file.
+pub fn sources(w: &World, roots: &cert_text::List, files: &mut Sources) -> bool uses alloc,fs {
+    let list = image::get(&w.p,w.p.root,core_ids::PROGRAM_FILES);
+    let mut all = true;
+    for i in 0usize..image::len(&w.p,list) {
+        let label = ob_world::program_text(&w,image::item(&w.p,list,i));
+        let mut text: Vec<u8> = vec_new();
+        let mut found = false;
+        for k in 0usize..cert_text::entries(&roots) {
+            if found { continue; }
+            let root = cert_text::entry(&roots,k);
+            let path = fill(b"{}/{}",&root,&label,b"");
+            found = contents(&path,&mut text);
+        }
+        if !found { all = false; }
+        let _file = diag::add_source(&mut files,&label,&text);
+    }
+    all
+}
+
+pub fn place(w: &World, span: u64) -> Span {
+    if span == 0 { return diag::generated(); }
+    let file = image::get(&w.p,span,core_ids::SPAN_FILE);
+    let files = image::get(&w.p,w.p.root,core_ids::PROGRAM_FILES);
+    if file >= image::len(&w.p,files) as u64 { return diag::generated(); }
+    diag::span(file as usize,image::get(&w.p,span,core_ids::SPAN_LO) as usize,image::get(&w.p,span,core_ids::SPAN_HI) as usize)
+}
+
+// Each assumption of the program is an error in ordinary compilation.
+pub fn ledger(w: &World, l: &Ledger, refuse: bool, out: &mut Diagnostics) uses alloc {
+    for k in 0usize..l.width {
+        let at = LEDGER*k;
+        let id = name_text(&w,l.entries[at+1]);
+        let text = name_text(&w,l.entries[at+3]);
+        let mut message = copy(b"assumption ledger: ");
+        if l.entries[at] == ob_ledger::LEDGER_AXIOM { put(&mut message,b"axiom"); } else { put(&mut message,b"assume"); }
+        put(&mut message,b" `");
+        put(&mut message,&id);
+        put(&mut message,b"`: ");
+        put(&mut message,&text);
+        if refuse { diag::error(&mut out,&LEDGER_ENTRY,place(&w,l.entries[at+2]),&message); continue; }
+        diag::warning(&mut out,&LEDGER_ENTRY,place(&w,l.entries[at+2]),&message);
+        diag::note(&mut out,b"`prove` reports conditional proof results; compilation requires an empty ledger");
+    }
+}
+
+fn depends(l: &Ledger, row: u64) -> bool {
+    if row == 0 { return false; }
+    for k in 0usize..l.width { if l.sets[((row-1) as usize)*l.width+k] != 0 { return true; } }
+    false
+}
+
+// Evidence for a goal that stands on an assumption proves nothing alone.
+pub fn status(l: &Ledger, row: u64, kind: usize) -> usize {
+    if kind != pv_lean::ACCEPTED { return OPEN; }
+    if depends(&l,row) { ASSUMED } else { PROVED }
+}
+
+pub fn class_of(o: &Obligations, i: usize) -> Vec<u8> uses alloc {
+    let mut class: Vec<u8> = vec_new();
+    ob_class::class_name(o.list[OB*i+OB_CLASS],&mut class);
+    class
+}
+
+fn assumed(w: &World, o: &Obligations, l: &Ledger, i: usize, out: &mut Diagnostics) uses alloc {
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    let class = class_of(&o,i);
+    let message = fill(b"obligation `{}` ({}) is assumed: it is conditional on the assumption ledger",&id,&class,b"");
+    diag::error(&mut out,&ASSUMED_OBLIGATION,place(&w,o.list[OB*i+OB_SPAN]),&message);
+    let mut on = copy(b"conditional on: ");
+    ob_report::row_words(&w,&l,o.list[OB*i+OB_ROW],b"",b", ",&mut on);
+    diag::note(&mut out,&on);
+}
+
+// The code that starts a problem, and its words.
+pub fn code(problem: &[u8]) -> Vec<u8> uses alloc { if problem.len() < 5 { copy(b"") } else { copy(&problem[0..5]) } }
+
+fn unproved(w: &World, o: &Obligations, i: usize, kind: usize, problem: &[u8], notes: &[u8], h: &mut Hints, out: &mut Diagnostics) uses alloc {
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    let class = class_of(&o,i);
+    let what = name_text(&w,o.list[OB*i+OB_WHAT]);
+    let message = fill(b"open obligation `{}` ({}): {}",&id,&class,&what);
+    let span = place(&w,o.list[OB*i+OB_SPAN]);
+    diag::error(&mut out,&OPEN_OBLIGATION,span,&message);
+    if kind == NOT_ATTEMPTED { diag::note(&mut out,b"reason: no_evidence \xe2\x80\x94 not attempted"); return; }
+    if kind == pv_lean::NO_EVIDENCE && h.classroom && first(&mut h,o.list[OB*i+OB_CLASS] as usize) {
+        let lesson = cmd_lessons::about_proof(&class);
+        let words = fill(b"=^.^=  {}",&lesson,b"",b"");
+        diag::note(&mut out,&words);
+    }
+    let reason = pv_lean::reason(kind);
+    let own = code(&problem);
+    let words = ln_process::message(&problem);
+    let told = fill(b"reason: {} \xe2\x80\x94 {} [{}]",&reason,&words,&own);
+    diag::note(&mut out,&told);
+    if kind == pv_lean::INCONCLUSIVE {
+        diag::note(&mut out,b"inconclusive: the attempt did not finish on this host; that says nothing about the goal and is not recorded as a failed proof. Try again, e.g. with fewer parallel producers (KAMOTSU_JOBS) or on a less loaded host");
+    }
+    let mut from = 0usize;
+    let mut shown = 0usize;
+    for k in 0usize..notes.len()+1 {
+        if k < notes.len() && notes[k] != 0 { continue; }
+        if k > from && shown < 3 {
+            let residue = fill(b"residue of the last attempt (untrusted):\n{}",&notes[from..k],b"",b"");
+            diag::note(&mut out,&residue);
+            shown += 1;
+        }
+        from = k+1;
+    }
+    if diag::is_generated(span) {
+        let item = item_of(&w,&o,i);
+        let inside = fill(b"in `{}`",&item,b"",b"");
+        diag::note(&mut out,&inside);
+    }
+    if kind == pv_lean::NO_EVIDENCE && h.advice != NO_ADVICE && of_closed_test(&w,&o,i) { advise(&mut h,&mut out); }
+}
+
+// The item that obligation i is about. OB_ITEM is only the kind of it.
+pub fn item_of(w: &World, o: &Obligations, i: usize) -> Vec<u8> uses alloc {
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    ob_report::owner(&id)
+}
+
+// Nothing when function f is not a closed test.
+fn asserts(w: &World, f: u64, site: u64) -> Option<bool> uses alloc {
+    let sites = ob_closed::assertions(&w.p,f)?;
+    let mut found = false;
+    for k in 0usize..sites.len() { if sites[k] == site { found = true; } }
+    Some(found)
+}
+
+// Whether obligation i is a direct assertion of a closed test, by the same
+// scan that makes the goals of makoto-linear/5. A helper that such a test
+// calls does not count.
+fn of_closed_test(w: &World, o: &Obligations, i: usize) -> bool uses alloc {
+    let site = o.list[OB*i+OB_SITE];
+    if o.list[OB*i+OB_CLASS] != ob_class::ASSERT || site == 0 { return false; }
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    let item = item_of(&w,&o,i);
+    let mut own = fill(b"{}#s",&item,b"",b"");
+    cert_text::number(&mut own,site-1);
+    put(&mut own,b".assert.1");
+    if std::byte_index::compare(&own,&id) != 0 { return false; }
+    let fns = image::get(&w.p,w.p.root,core_ids::PROGRAM_FNS);
+    for f in 0usize..image::len(&w.p,fns) {
+        let n = image::item(&w.p,fns,f);
+        if image::get(&w.p,n,core_ids::FUNC_TEST) == 0 { continue; }
+        let label = image::get(&w.p,n,core_ids::FUNC_NAME);
+        let mut name = ob_world::program_text(&w,image::get(&w.p,label,core_ids::QNAME_MODULE));
+        let last = ob_world::program_text(&w,image::get(&w.p,label,core_ids::QNAME_NAME));
+        put(&mut name,b"::");
+        put(&mut name,&last);
+        if std::byte_index::compare(&name,&item) != 0 { continue; }
+        return match asserts(&w,f as u64,site-1) { Some(found) => found, None => false, };
+    }
+    false
+}
+
+fn advise(h: &mut Hints, out: &mut Diagnostics) uses alloc {
+    let mut words = copy(b"This assertion is in a closed test. makoto-linear/4 reasons from function contracts.\n     makoto-linear/5 can also check the exact result by replaying this test with the trusted interpreter.\n     ");
+    if h.advice == HELD {
+        put(&mut words,b"Kamotsu.toml requests the new profile, but Kamotsu.lock still selects the older profile. Try a full proof in an unlocked copy.");
+    } else {
+        put(&mut words,b"To opt in, set proof_profile = \"makoto-linear/5\" under [toolchain] in Kamotsu.toml and run kamotsu test. If Kamotsu.lock pins the older profile, try an unlocked copy.");
+    }
+    diag::note(&mut out,&words);
+    h.advice = NO_ADVICE;
+}
+
+// Whether a class of obligations is met for the first time.
+fn first(h: &mut Hints, class: usize) -> bool uses alloc {
+    for i in 0usize..h.explained.len() { if h.explained[i] == class { return false; } }
+    cert_text::cell(&mut h.explained,class);
+    true
+}
+
+// The axioms among these words that no proof may use.
+fn unadmitted(axioms: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..axioms.len()+1 {
+        if i < axioms.len() && axioms[i] != 32 { continue; }
+        if i > from && !listed(&axioms[from..i]) {
+            if out.len() > 0 { put(&mut out,b", "); }
+            put(&mut out,&axioms[from..i]);
+        }
+        from = i+1;
+    }
+    out
+}
+
+fn listed(name: &[u8]) -> bool uses alloc {
+    for k in 0usize..3 {
+        let own = cert_text::word(&ADMITTED,k);
+        if std::byte_index::compare(&own,&name) == 0 { return true; }
+    }
+    false
+}
+
+// Say why obligation i is not proved. False, with nothing said, if it is.
+pub fn judge(w: &World, o: &Obligations, l: &Ledger, r: &Results, i: usize, h: &mut Hints, out: &mut Diagnostics) -> bool uses alloc {
+    let s = status(&l,o.list[OB*i+OB_ROW],r.kinds[i]);
+    if s == PROVED { return false; }
+    if s == ASSUMED { assumed(&w,&o,&l,i,&mut out); return true; }
+    let problem = cert_text::entry(&r.problems,i);
+    let notes = cert_text::entry(&r.notes,i);
+    unproved(&w,&o,i,r.kinds[i],&problem,&notes,&mut h,&mut out);
+    true
+}
+
+// Whether a proof stands on an axiom that no proof may use.
+fn overreaches(w: &World, o: &Obligations, r: &Results, i: usize, out: &mut Diagnostics) -> bool uses alloc {
+    let used = cert_text::entry(&r.axioms,i);
+    let extra = unadmitted(&used);
+    if extra.len() == 0 { return false; }
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    let message = fill(b"proof of `{}` uses unadmitted axioms: {}",&id,&extra,b"");
+    diag::error(&mut out,&OPEN_OBLIGATION,place(&w,o.list[OB*i+OB_SPAN]),&message);
+    true
+}
+
+// The one rule that admits a program to the back end, for fresh proofs and
+// for the replay of a release. Every obligation needs an accepted result
+// that stands on no assumption and on no other axiom.
+pub fn admit(w: &World, o: &Obligations, l: &Ledger, r: &Results, h: &mut Hints, out: &mut Diagnostics) -> Counts uses alloc {
+    let n = o.list.len()/OB;
+    let mut c = Counts { open: 0, inconclusive: 0 };
+    if l.width > 0 { ledger(&w,&l,true,&mut out); c.open = 1; return c; }
+    if pv_lean::count(&r) != n {
+        diag::error(&mut out,&MISMATCH,diag::generated(),b"proof replay returned a different number of verdicts than the compiler generated goals");
+        c.open = 1;
+        return c;
+    }
+    for i in 0usize..n {
+        if judge(&w,&o,&l,&r,i,&mut h,&mut out) {
+            c.open += 1;
+            if r.kinds[i] == pv_lean::INCONCLUSIVE { c.inconclusive += 1; }
+            continue;
+        }
+        if overreaches(&w,&o,&r,i,&mut out) { c.open += 1; }
+    }
+    c
+}
+
+pub fn verdicts(w: &World, o: &Obligations, r: &Results) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..pv_lean::count(&r) {
+        let id = name_text(&w,o.list[OB*i+OB_ID]);
+        if r.kinds[i] == pv_lean::ACCEPTED {
+            let object = cert_text::entry(&r.objects,i);
+            let digest = cert_digest::of(b"evidence",&object);
+            let axioms = cert_text::entry(&r.axioms,i);
+            put(&mut out,b"accepted\t");
+            put(&mut out,&id);
+            put(&mut out,b"\t");
+            put(&mut out,&digest);
+            put(&mut out,b"\t");
+            for k in 0usize..axioms.len() { cert_text::byte(&mut out,if axioms[k] == 32 { 44u8 } else { axioms[k] }); }
+        } else {
+            let kind = if r.kinds[i] == NOT_ATTEMPTED { pv_lean::NO_EVIDENCE } else { r.kinds[i] };
+            let reason = pv_lean::reason(kind);
+            put(&mut out,b"open\t");
+            put(&mut out,&id);
+            put(&mut out,b"\t");
+            put(&mut out,&reason);
+        }
+        put(&mut out,b"\n");
+    }
+    out
+}

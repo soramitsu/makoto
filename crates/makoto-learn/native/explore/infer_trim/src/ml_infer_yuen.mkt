@@ -1,0 +1,182 @@
+use ml_infer::{Effect, Kind, Reference, blank, check_options, left_out};
+use ml_infer_spread::{common_unit, put_interval, spread_of_differences};
+use ml_infer_tail::{put, student};
+use ml_infer_trimmed::{Parts, normal_deviation, parts, winsorized};
+use ml_real::power_of_two;
+use ml_stats::{Extent, extent, present, present_pairs};
+use ml_stats_sums::{difference, number, plain};
+use ml_student::sf_quantile;
+use ml_sum::{Pair, fast_two_sum, pair_add, pair_div, pair_mul, pair_sqrt};
+
+/// `2^-20`, the relative step for a derivative.
+const STEP: f64 = 9.5367431640625e-7;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// An estimate, the square of its standard error, its degrees of freedom and the square of the
+/// unit of the effect, in units of `2^k`.
+struct Estimate {
+    centre: Pair,
+    squared: Pair,
+    df: Pair,
+    unit: Pair,
+    k: i32,
+}
+
+/// The quantile of the t distribution with the probability `q` above it, right to first order for
+/// degrees of freedom that are not a single number.
+fn quantile(q: f64, df: Pair) -> Pair {
+    let x = sf_quantile(q, df.hi);
+    if df.lo == 0.0 {
+        return plain(x);
+    }
+    let next = df.hi + df.hi * STEP;
+    let slope = (sf_quantile(q, next) - x) / (next - df.hi);
+    fast_two_sum(x, slope * df.lo)
+}
+
+fn judged(kind: Kind, e: &Estimate, cut: f64, o: Options) -> Result<Test, Error> {
+    if !(e.squared.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(kind, o);
+    let d = difference(e.centre, plain(o.null * power_of_two(0 -% e.k)));
+    let error = pair_sqrt(e.squared);
+    r.reference = Reference::Student;
+    r.statistic = sum_of(pair_div(d, error)) + 0.0;
+    r.df = sum_of(e.df);
+    let scaled = pair_mul(pair_div(d, pair_sqrt(e.unit)), plain(normal_deviation(cut)));
+    r.effect = sum_of(scaled) + 0.0;
+    r.effect_kind = Effect::TrimmedD;
+    put(&mut r, student(d, e.squared, e.df, o.alternative));
+    let q = quantile(left_out(o), e.df);
+    put_interval(&mut r, o, e.centre, pair_mul(error, q), e.k);
+    Ok(r)
+}
+
+/// `squares / (h (h - 1))`.
+fn squared_error(squares: Pair, kept: usize) -> Pair {
+    pair_div(squares, pair_mul(number(kept), number(kept -% 1)))
+}
+
+pub fn one_sample_trimmed(xs: &[f64], cut: f64, o: Options) -> Result<Test, Error> {
+    check_options(o)?;
+    let k = common_unit(extent(&xs)?, o.null);
+    let p = parts(&xs, cut, power_of_two(0 -% k))?;
+    if p.kept < 2 {
+        return Err(Error::Domain);
+    }
+    let e = Estimate {
+        centre: p.mean,
+        squared: squared_error(p.winsorized.squares, p.kept),
+        df: number(p.kept -% 1),
+        unit: pair_div(p.winsorized.squares, number(xs.len() -% 1)),
+        k: k,
+    };
+    let mut r = judged(Kind::OneSampleTrimmedT, &e, cut, o)?;
+    r.first = xs.len();
+    Ok(r)
+}
+
+pub fn one_sample_trimmed_present(xs: &[f64], cut: f64, o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut r = one_sample_trimmed(&p.values, cut, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+/// The two samples in a common unit.
+struct Two {
+    first: Parts,
+    second: Parts,
+    k: i32,
+}
+
+fn two(xs: &[f64], ys: &[f64], cut: f64, o: Options) -> Result<Two, Error>
+    uses alloc
+{
+    check_options(o)?;
+    let a = extent(&xs)?;
+    let b = extent(&ys)?;
+    let e = Extent {
+        low: if a.low < b.low { a.low } else { b.low },
+        high: if a.high > b.high { a.high } else { b.high },
+    };
+    let k = common_unit(e, o.null);
+    let factor = power_of_two(0 -% k);
+    let p = parts(&xs, cut, factor)?;
+    let q = parts(&ys, cut, factor)?;
+    if p.kept < 2 || q.kept < 2 {
+        return Err(Error::Domain);
+    }
+    Ok(Two { first: p, second: q, k: k })
+}
+
+/// The degrees of freedom of the sum of two squared errors with `m` and `n`. The shares keep the
+/// squares in range.
+fn satterthwaite(a: Pair, b: Pair, m: usize, n: usize) -> Pair {
+    let whole = pair_add(a, b);
+    let f = pair_div(a, whole);
+    let g = pair_div(b, whole);
+    let sum = pair_add(pair_div(pair_mul(f, f), number(m)), pair_div(pair_mul(g, g), number(n)));
+    pair_div(plain(1.0), sum)
+}
+
+pub fn yuen(xs: &[f64], ys: &[f64], cut: f64, o: Options) -> Result<Test, Error> {
+    let t = two(&xs, &ys, cut, o)?;
+    let s = pair_add(t.first.winsorized.squares, t.second.winsorized.squares);
+    if !(s.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let a = squared_error(t.first.winsorized.squares, t.first.kept);
+    let b = squared_error(t.second.winsorized.squares, t.second.kept);
+    let e = Estimate {
+        centre: difference(t.first.mean, t.second.mean),
+        squared: pair_add(a, b),
+        df: satterthwaite(a, b, t.first.kept -% 1, t.second.kept -% 1),
+        unit: pair_div(s, number(xs.len() +% ys.len() -% 2)),
+        k: t.k,
+    };
+    let mut r = judged(Kind::Yuen, &e, cut, o)?;
+    r.first = xs.len();
+    r.second = ys.len();
+    Ok(r)
+}
+
+pub fn yuen_present(xs: &[f64], ys: &[f64], cut: f64, o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut r = yuen(&p.values, &q.values, cut, o)?;
+    r.missing = p.missing +% q.missing;
+    Ok(r)
+}
+
+pub fn paired_yuen(xs: &[f64], ys: &[f64], cut: f64, o: Options) -> Result<Test, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let t = two(&xs, &ys, cut, o)?;
+    let v = winsorized(&xs, cut)?;
+    let w = winsorized(&ys, cut)?;
+    let between = spread_of_differences(&v, &w, power_of_two(0 -% t.k));
+    let s = pair_add(t.first.winsorized.squares, t.second.winsorized.squares);
+    let e = Estimate {
+        centre: difference(t.first.mean, t.second.mean),
+        squared: squared_error(between.squares, t.first.kept),
+        df: number(t.first.kept -% 1),
+        unit: pair_div(s, number(2 *% (xs.len() -% 1))),
+        k: t.k,
+    };
+    let mut r = judged(Kind::PairedYuen, &e, cut, o)?;
+    r.first = xs.len();
+    Ok(r)
+}
+
+pub fn paired_yuen_present(xs: &[f64], ys: &[f64], cut: f64, o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = paired_yuen(&p.first, &p.second, cut, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}

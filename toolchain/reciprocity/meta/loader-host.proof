@@ -1,0 +1,156 @@
+; A fact returned with every successful callback holds after a zero
+; return from main. The callback occurs only at the loop exit, so
+; weakening it leaves the arguments, guards and byte trace unchanged.
+(def IhWith (-> Prop EcRun EcRun)
+  (fn P Prop run EcRun mode Prop s ByteStream n BiI (And P (run mode s n))))
+(def IhMap (-> EcRun EcRun Prop)
+  (fn old EcRun new EcRun (Pi mode Prop s ByteStream n BiI (-> (old mode s n) (new mode s n)))))
+(thm IhReturn
+  (Pi old EcRun new EcRun mode Prop s ByteStream n BiI code BiI
+    (-> (IhMap old new) (HkReturn old mode s n code) (HkReturn new mode s n code)))
+  (fn old EcRun new EcRun mode Prop s ByteStream n BiI code BiI
+      map (IhMap old new) ret (HkReturn old mode s n code)
+    (let fail (BiNe code BiZ)
+      (ret (HkReturn new mode s n code)
+        (fn bad fail (inl fail (new mode s n) bad))
+        (fn ok (old mode s n) (inr fail (new mode s n) (map mode s n ok)))))))
+; The empty view may choose another buffer. Keep the chosen witness.
+(thm IhView
+  (Pi old EcRun new EcRun mode Prop B ByteStream n BiI code BiI
+    (-> (IhMap old new) (HiView B n (HkReturn old mode) code) (HiView B n (HkReturn new mode) code)))
+  (fn old EcRun new EcRun mode Prop B ByteStream n BiI code BiI
+      map (IhMap old new) view (HiView B n (HkReturn old mode) code)
+    (let goal (HiView B n (HkReturn new mode) code)
+    (let zero (BiEq n BiZ) (let some (BiNe n BiZ)
+    (let was (Pi p Prop (-> (Pi empty ByteStream (-> (HkReturn old mode empty BiZ code) p)) p))
+    (let now (Pi p Prop (-> (Pi empty ByteStream (-> (HkReturn new mode empty BiZ code) p)) p))
+    (let live (HkReturn new mode B n code)
+      (view goal
+        (fn blank (And zero was) (blank goal (fn eq zero get was
+          (inl (And zero now) (And some live) (pair zero now eq
+            (fn p Prop use (Pi empty ByteStream (-> (HkReturn new mode empty BiZ code) p))
+              (get p (fn empty ByteStream ret (HkReturn old mode empty BiZ code)
+                (use empty (IhReturn old new mode empty BiZ code map ret))))))))))
+        (fn full (And some (HkReturn old mode B n code))
+          (full goal (fn ne some ret (HkReturn old mode B n code)
+            (inr (And zero now) (And some live) (pair some live ne
+              (IhReturn old new mode B n code map ret)))))))))))))))
+(thm IhLoop
+  (Pi old EcRun new EcRun input ByteStream len BiI limit BiI max BiI code BiI mode Prop
+    (-> (IhMap old new) (HkLoop input len limit max old code mode)
+        (HkLoop input len limit max new code mode)))
+  (fn old EcRun new EcRun input ByteStream len BiI limit BiI max BiI code BiI mode Prop
+      map (IhMap old new) start (HkLoop input len limit max old code mode)
+      p Prop use (Pi B ByteStream
+        (-> (HiLoop input len limit max (HkReturn new mode) code BiZ B BiZ BiZ) p))
+    (start p (fn B ByteStream loop (HiLoop input len limit max (HkReturn old mode) code BiZ B BiZ BiZ)
+      (use B (fn Q HiState exit (HiExit input len (HkReturn new mode) code Q)
+          fail (HiFail input len limit max code Q) step (HiStep input len limit max Q)
+        (loop Q
+          (fn i BiI buf ByteStream n BiI cap BiI c BiI eof Prop err Prop
+              rd (HiInput input len i c eof err) end (Not (HcSome eof))
+              view (HiView buf n (HkReturn old mode) code)
+            (exit i buf n cap c eof err rd end (IhView old new mode buf n code map view)))
+          fail step)))))))
+; The gates retain both argument lookups and every rejection code.
+(thm IhGate
+  (Pi argc BiI m BiI other ByteStream a EcArg b EcArg code BiI
+      old (-> Prop Prop) new (-> Prop Prop) mode Prop
+    (-> (Pi c Prop (-> (old c) (new c))) (HkGate argc m other a b code old mode)
+        (HkGate argc m other a b code new mode)))
+  (fn argc BiI m BiI other ByteStream a EcArg b EcArg code BiI
+      old (-> Prop Prop) new (-> Prop Prop) mode Prop
+      map (Pi c Prop (-> (old c) (new c))) gate (HkGate argc m other a b code old mode)
+    (let goal (HkGate argc m other a b code new mode)
+    (let early (And (And (Not mode) (Not (EcAbsent a))) (BiEq code Pk2))
+    (let got (HaCall HmSecond argc m other b)
+    (let late (And (Not (HmAllow a b mode)) (BiEq code Pk2))
+    (let was (And (HmAllow a b mode) (old (HmPass mode)))
+    (let now (And (HmAllow a b mode) (new (HmPass mode)))
+      (gate goal
+        (fn bad early (inl early (And got (Or late now)) bad))
+        (fn next (And got (Or late was)) (next goal (fn arg got choice (Or late was)
+          (inr early (And got (Or late now)) (pair got (Or late now) arg
+            (choice (Or late now)
+              (fn bad late (inl late now bad))
+              (fn good was (good (Or late now) (fn allow (HmAllow a b mode) call (old (HmPass mode))
+                (inr late now (pair (HmAllow a b mode) (new (HmPass mode)) allow
+                  (map (HmPass mode) call)))))))))))))))))))))
+(thm IhSelect
+  (Pi argc BiI m BiI other ByteStream a EcArg b EcArg code BiI
+      old (-> Prop Prop) new (-> Prop Prop)
+    (-> (Pi c Prop (-> (old c) (new c))) (HkSelect argc m other a b code old)
+        (HkSelect argc m other a b code new)))
+  (fn argc BiI m BiI other ByteStream a EcArg b EcArg code BiI
+      old (-> Prop Prop) new (-> Prop Prop)
+      map (Pi c Prop (-> (old c) (new c))) select (HkSelect argc m other a b code old)
+    (let goal (HkSelect argc m other a b code new)
+    (let was (HkGate argc m other a b code old)
+    (let now (HkGate argc m other a b code new)
+    (let yes (HmTest a) (let no (Not yes)
+      (select goal
+        (fn cert (And yes (was MdTrue)) (cert goal (fn test yes arm (was MdTrue)
+          (inl (And yes (now MdTrue)) (And no (now False)) (pair yes (now MdTrue) test
+            (IhGate argc m other a b code old new MdTrue map arm))))))
+        (fn plain (And no (was False)) (plain goal (fn test no arm (was False)
+          (inr (And yes (now MdTrue)) (And no (now False)) (pair no (now False) test
+            (IhGate argc m other a b code old new False map arm))))))))))))))
+(thm IhMain
+  (Pi argc BiI n BiI arg ByteStream k BiI other ByteStream input ByteStream len BiI max BiI
+      old EcRun new EcRun code BiI
+    (-> (IhMap old new) (HkMain argc n arg k other input len max old code)
+        (HkMain argc n arg k other input len max new code)))
+  (fn argc BiI n BiI arg ByteStream k BiI other ByteStream input ByteStream len BiI max BiI
+      old EcRun new EcRun code BiI
+      map (IhMap old new) entry (HkMain argc n arg k other input len max old code)
+      p Prop use (Pi a EcArg b EcArg limit BiI
+        (-> (HaCall HmFirst argc n arg a) (HmLimit limit)
+            (HkSelect argc k other a b code (HkLoop input len limit max new code)) p))
+    (entry p (fn a EcArg b EcArg limit BiI first (HaCall HmFirst argc n arg a) ceiling (HmLimit limit)
+        select (HkSelect argc k other a b code (HkLoop input len limit max old code))
+      (use a b limit first ceiling
+        (IhSelect argc k other a b code
+          (HkLoop input len limit max old code) (HkLoop input len limit max new code)
+          (fn mode Prop (IhLoop old new input len limit max code mode map)) select))))))
+; Zero return forces one accepted callback. It carries the fact.
+(thm IhDrain
+  (Pi input ByteStream len BiI cap BiI P Prop run EcRun mode Prop
+    (-> (EcDrain input len cap (IhWith P run mode)) P))
+  (fn input ByteStream len BiI cap BiI P Prop run EcRun mode Prop
+      drain (EcDrain input len cap (IhWith P run mode))
+    (drain P (fn i BiI s ByteStream n BiI trace (EcRead input len cap i s n) end (BiEq i len)
+        both (IhWith P run mode s n)
+      (left P (run mode s n) both)))))
+(thm IhFact
+  (Pi a EcArg b EcArg input ByteStream len BiI P Prop run EcRun
+    (-> (EcMain a b input len (IhWith P run)) P))
+  (fn a EcArg b EcArg input ByteStream len BiI P Prop run EcRun
+      main (EcMain a b input len (IhWith P run))
+    (main P (fn cap BiI ceiling (EcCeiling cap)
+        select (EcSelect a b (fn mode Prop (EcDrain input len cap (IhWith P run mode))))
+      (let call (fn mode Prop (EcDrain input len cap (IhWith P run mode)))
+      (let yes (And (EcAllow a b MdTrue) (call MdTrue))
+      (let no (And (EcAllow a b False) (call False))
+        (select P
+          (fn cert (And (EcTest a) yes)
+            (IhDrain input len cap P run MdTrue
+              (right (EcAllow a b MdTrue) (call MdTrue) (right (EcTest a) yes cert))))
+          (fn plain (And (Not (EcTest a)) no)
+            (IhDrain input len cap P run False
+              (right (EcAllow a b False) (call False) (right (Not (EcTest a)) no plain))))))))))))
+(thm IhSplit
+  (-> BiInj BiSep (Pi argc BiI n BiI arg ByteStream k BiI other ByteStream
+      input ByteStream len BiI max BiI P Prop run EcRun
+    (-> (BiNat max) (HkMain argc n arg k other input len max (IhWith P run) BiZ)
+        (And P (HkMain argc n arg k other input len max run BiZ)))))
+  (fn inj BiInj sep BiSep argc BiI n BiI arg ByteStream k BiI other ByteStream
+      input ByteStream len BiI max BiI P Prop run EcRun
+      nat (BiNat max) entry (HkMain argc n arg k other input len max (IhWith P run) BiZ)
+    (pair P (HkMain argc n arg k other input len max run BiZ)
+      (HkProject inj sep argc n arg k other input len max (IhWith P run) nat entry P
+        (fn a EcArg b EcArg first (HaCall Pk1 argc n arg a) second (HaCall Pk2 argc k other b)
+            main (EcMain a b input len (IhWith P run))
+          (IhFact a b input len P run main)))
+      (IhMain argc n arg k other input len max (IhWith P run) run BiZ
+        (fn mode Prop s ByteStream m BiI both (IhWith P run mode s m) (right P (run mode s m) both))
+        entry))))

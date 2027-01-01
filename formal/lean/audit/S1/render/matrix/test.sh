@@ -1,5 +1,5 @@
 #!/bin/sh
-# Supply a compiled drop_matrix.rs observer to include the full drop corpus.
+# Supply a compiled observers/drops.mkt to include the full drop corpus.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/s1-matrix.XXXXXXXX")

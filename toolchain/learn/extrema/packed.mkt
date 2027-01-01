@@ -1,0 +1,336 @@
+// Learn where to measure a reading of 256 bits, stored as 32 bytes with the
+// most significant one first. A short code guides the probes. Only the
+// bytes themselves decide the winner.
+use lag::Chase;
+use lag::Ties;
+
+pub const WIDTH: usize = 32;
+pub const REGION: usize = 0;
+pub const LAG: usize = 1;
+pub const COMBINED: usize = 2;
+pub const TIEBREAK: usize = 3;
+// Half of the calls are uniform. Offsets with a positive rate weigh a
+// quarter more after readings in preferred sections of the recording.
+pub const WEIGHTED: usize = 4;
+pub const HALF_LAG: usize = 5;
+pub const STRATEGIES: usize = 6;
+// The feature with sixteen equal sections.
+pub const SECTIONS: usize = 0;
+
+pub struct Model { pub minimum: bool, pub region: Ties, pub sections: Vec<u64>, pub ranked: Vec<u64> }
+
+pub fn show(strategy: usize) uses io {
+    if strategy == REGION { print_str("region"); }
+    else if strategy == LAG { print_str("lag"); }
+    else if strategy == COMBINED { print_str("combined"); }
+    else if strategy == TIEBREAK { print_str("tiebreak"); }
+    else if strategy == WEIGHTED { print_str("weighted"); }
+    else { print_str("half_lag"); }
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+// Count the leading ones, then divide the range that leaves by the four
+// bits after the first zero. Minima use the inverted bits. The highest code
+// is 255.
+pub fn code(minimum: bool, data: &[u8], at: usize) -> u64 {
+    let mut x = 0u64;
+    for i in 0usize..4 { x = x * 256 + data[at * WIDTH + i] as u64; }
+    if minimum { x = 4294967295 - x; }
+    let mut ones = 0u32;
+    while ones < 16 && (x >> (31 - ones)) & 1 == 1 { ones += 1; }
+    if ones == 16 { return 255; }
+    16 * (ones as u64) + ((x >> (27 - ones)) & 15)
+}
+
+pub fn codes(minimum: bool, data: &[u8]) -> Vec<u64> uses alloc {
+    let n = data.len() / WIDTH;
+    assert n * WIDTH == data.len();
+    let mut out = zeros(n);
+    for i in 0usize..n { out[i] = code(minimum, &data, i); }
+    out
+}
+
+// Whether reading a beats reading b in the first byte that differs.
+pub fn beats(minimum: bool, data: &[u8], a: usize, b: usize) -> bool {
+    for i in 0usize..WIDTH {
+        let x = data[a * WIDTH + i];
+        let y = data[b * WIDTH + i];
+        if x != y { return (x > y) != minimum; }
+    }
+    false
+}
+
+// The first of the times in trace with the best reading. The recording
+// starts at reading `base` of data.
+pub fn winner(minimum: bool, data: &[u8], base: usize, trace: &[usize]) -> usize {
+    let mut best = trace[0];
+    for i in 1usize..trace.len() { if beats(minimum, &data, base + trace[i], base + best) { best = trace[i]; } }
+    best
+}
+
+// Codes grow toward the requested end, so every model looks for maxima.
+// Row r covers starts[r]..starts[r+1]. Only the listed rows are read.
+pub fn fit(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize]) -> Model uses alloc {
+    let mut mask = zeros(region::MOST);
+    let mut sections = zeros(region::MOST);
+    let mut ranked = zeros(lag::CELLS);
+    let feature = region::fit(false, &codes, &starts, &rows, &mut mask);
+    let excess = region::excesses(false, &codes, &starts, &rows);
+    region::prefer(&excess, SECTIONS, rows.len(), &mut sections);
+    lag::fit(false, &codes, &starts, &rows, &mut ranked);
+    let region = Ties { on: true, feature: feature, mask: mask };
+    Model { minimum: minimum, region: region, sections: sections, ranked: ranked }
+}
+
+// The pilot of a search and the weight of positive rates in eighths.
+pub fn pilot(strategy: usize, cap: usize) -> usize {
+    if strategy == REGION { cap } else if strategy < WEIGHTED { cap - cap / 4 } else { cap - cap / 2 }
+}
+
+// Extend the distinct times in trace[0..first] with learned offsets.
+pub fn follow(m: &Model, data: &[u8], base: usize, len: usize, first: usize, bonus: u64, ties: &Ties, trace: &mut [usize]) uses alloc {
+    let cap = trace.len();
+    assert first > 0 && first <= cap;
+    let mut c = lag::chase(len, cap);
+    for i in 0usize..cap {
+        let time = if i < first { trace[i] } else { lag::next(&mut c, &m.ranked, &trace, &ties) };
+        trace[i] = time;
+        note(&m, &mut c, &data, base + time, time, len, bonus, &ties);
+    }
+}
+
+// Tell a chase about the reading at one time, stored as reading `at` of data.
+pub fn note(m: &Model, c: &mut Chase, data: &[u8], at: usize, time: usize, len: usize, bonus: u64, ties: &Ties) {
+    let group = (code(m.minimum, &data, at) / 4) as usize;
+    let liked = m.sections[region::bin(SECTIONS, time, len)] != 0;
+    lag::note(&mut c, &m.ranked, time, group, if liked { 8 + bonus } else { 8 }, &ties);
+}
+
+// Fill trace with the distinct times of one search and return the winner.
+pub fn probe(m: &Model, strategy: usize, data: &[u8], base: usize, len: usize, seed: u64, trace: &mut [usize]) -> usize uses alloc {
+    let cap = trace.len();
+    let first = pilot(strategy, cap);
+    if strategy == REGION || strategy == COMBINED {
+        region::draw(m.region.feature, &m.region.mask, len, first, seed, &mut trace[0usize..first]);
+    } else {
+        let mut order = draws::new(len, first, seed);
+        for i in 0usize..first { trace[i] = draws::next(&mut order); }
+    }
+    let bonus = if strategy == WEIGHTED { 2u64 } else { 0 };
+    if strategy == TIEBREAK { follow(&m, &data, base, len, first, bonus, &m.region, &mut trace); }
+    else {
+        let plain = lag::untied();
+        follow(&m, &data, base, len, first, bonus, &plain, &mut trace);
+    }
+    winner(m.minimum, &data, base, &trace)
+}
+
+// Fill readings with one byte each, inverted for minima.
+pub fn paint(minimum: bool, bytes: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, bytes.len() * WIDTH);
+    for i in 0usize..bytes.len() {
+        for j in 0usize..WIDTH { vec_push(&mut out, if minimum { 255 - bytes[i] } else { bytes[i] }); }
+    }
+    out
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+fn bytes(n: usize, value: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, value); }
+    out
+}
+
+#[test]
+fn codes_divide_each_halving_into_sixteen() uses alloc {
+    let mut x = bytes(WIDTH, 0);
+    let mut start = 0u64;
+    for c in 0u64..256 {
+        let width = 1u64 << (27 - (c / 16) as u32);
+        for end in 0usize..2 { for side in 0usize..2 {
+            let prefix = if end == 0 { start } else { start + width - 1 };
+            for i in 0usize..4 {
+                let b = ((prefix >> ((24 - 8 * i) as u32)) & 255) as u8;
+                x[i] = if side == 1 { 255 - b } else { b };
+            }
+            assert code(side == 1, &x, 0) == c;
+        } }
+        start += width;
+    }
+    let limits = [0u8, 255];
+    let ends = paint(false, &limits);
+    assert code(false, &ends, 1) == 255 && code(true, &ends, 0) == 255;
+}
+
+#[test]
+fn the_last_bit_decides_and_the_first_tie_stays() uses alloc {
+    // All three share the highest code. The lowest has the most bits set.
+    for side in 0usize..2 {
+        let starts = [255u8, 0, 0];
+        let mut data = paint(false, &starts);
+        data[2] = 127;
+        for r in 1usize..3 {
+            data[r * WIDTH] = 255;
+            data[r * WIDTH + 1] = 255;
+            data[r * WIDTH + 2] = 128;
+        }
+        data[3 * WIDTH - 1] = 1;
+        if side == 1 { for i in 0usize..data.len() { data[i] = 255 - data[i]; } }
+        for r in 0usize..3 { assert code(side == 1, &data, r) == 255; }
+        assert beats(side == 1, &data, 2, 1) && beats(side == 1, &data, 1, 0);
+        assert !beats(side == 1, &data, 1, 2) && !beats(side == 1, &data, 1, 1);
+        let order = [0usize, 1, 2];
+        assert winner(side == 1, &data, 0, &order) == 2;
+    }
+    let nines = [7u8, 9, 9];
+    let tie = paint(false, &nines);
+    let late = [0usize, 2, 1];
+    let same = [1usize, 0];
+    assert winner(false, &tie, 0, &late) == 2 && winner(true, &tie, 1, &same) == 1;
+}
+
+#[test]
+fn every_strategy_reads_its_budget_once() uses alloc {
+    let lens = [1usize, 17, 17, 17, 4097];
+    let caps = [1usize, 3, 11, 17, 64];
+    let starts = [0usize, 1, 2];
+    let rows = [0usize, 1];
+    for side in 0usize..2 {
+        let ends = [0u8, 255];
+        let past = paint(side == 1, &ends);
+        let scale = codes(side == 1, &past);
+        let m = fit(side == 1, &scale, &starts, &rows);
+        for k in 0usize..5 {
+            let len = lens[k];
+            let full = bytes(len, 255);
+            let flat = paint(side == 1, &full);
+            for s in 0usize..STRATEGIES {
+                let mut trace = blank(caps[k]);
+                assert probe(&m, s, &flat, 0, len, 23, &mut trace) == trace[0];
+                let mut seen = zeros(len);
+                for i in 0usize..caps[k] {
+                    assert seen[trace[i]] == 0;
+                    seen[trace[i]] = 1;
+                }
+                if s != REGION && s != COMBINED {
+                    let first = pilot(s, caps[k]);
+                    let mut order = draws::new(len, first, 23);
+                    for i in 0usize..first { assert trace[i] == draws::next(&mut order); }
+                }
+            }
+        }
+    }
+}
+
+// The 32 best readings are in the first four sections. An offset of eight is
+// the only one that leads to them from either marker.
+fn markers(minimum: bool, extra: bool) -> Model uses alloc {
+    let mut row = bytes(6400, 128);
+    for r in 0usize..2 {
+        let base = 3200 * r;
+        for i in 0usize..32 {
+            let source = base + 10 + 19 * i;
+            row[source + 8] = 255;
+            if i < 5 { row[source] = 16; } else if i < 9 { row[source] = 64; }
+        }
+        // No offset from this marker helps.
+        row[base + 1000] = 96;
+        if extra { row[base + 2000] = 64; }
+    }
+    let data = paint(minimum, &row);
+    let scale = codes(minimum, &data);
+    let starts = [0usize, 3200, 6400];
+    let rows = [0usize, 1];
+    fit(minimum, &scale, &starts, &rows)
+}
+
+fn follows(m: &Model, strategy: usize, row: &[u8], seed: u64, expected: &[usize]) -> bool uses alloc {
+    let data = paint(m.minimum, &row);
+    let mut trace = blank(4);
+    probe(&m, strategy, &data, 0, row.len(), seed, &mut trace);
+    for i in 0usize..expected.len() { if trace[i] != expected[i] { return false; } }
+    true
+}
+
+#[test]
+fn positive_rates_weigh_more_after_preferred_sources_only() uses alloc {
+    // Seed 10 starts outside the preferred sections, then inside them. Both
+    // targets are outside, so weighing targets would not change the order.
+    let mut row = bytes(256, 96);
+    row[202] = 16;
+    row[59] = 64;
+    let earlier = [202usize, 59, 210, 67];
+    let heavier = [202usize, 59, 67, 210];
+    for side in 0usize..2 { for extra in 0usize..2 {
+        let m = markers(side == 1, extra == 1);
+        assert m.sections[region::bin(SECTIONS, 59, 256)] == 1 && m.sections[region::bin(SECTIONS, 202, 256)] == 0;
+        assert m.sections[region::bin(SECTIONS, 210, 256)] == 0 && m.sections[region::bin(SECTIONS, 67, 256)] == 0;
+        assert follows(&m, HALF_LAG, &row, 10, &earlier);
+        // The rates of 5/5 and 4/4 differ by just under a quarter, those of
+        // 5/5 and 4/5 by just over one.
+        if extra == 1 { assert follows(&m, WEIGHTED, &row, 10, &earlier); }
+        else { assert follows(&m, WEIGHTED, &row, 10, &heavier); }
+    } }
+}
+
+#[test]
+fn negative_rates_keep_the_order_of_the_readings() uses alloc {
+    let m = markers(false, false);
+    assert m.sections[region::bin(SECTIONS, 54, 256)] == 1 && m.sections[region::bin(SECTIONS, 137, 256)] == 0;
+    let row = bytes(256, 96);
+    let expected = [54usize, 137, 53];
+    assert follows(&m, HALF_LAG, &row, 8, &expected);
+    assert follows(&m, WEIGHTED, &row, 8, &expected);
+}
+
+#[test]
+fn a_regional_marker_leads_to_two_probes() uses alloc {
+    let len = 10000usize;
+    let starts = [0usize, 200, 1200];
+    let rows = [0usize, 1];
+    for side in 0usize..2 {
+        let mut past = bytes(1200, 128);
+        for r in 0usize..6 {
+            past[200 * r + 3] = 16;
+            past[200 * r + 11] = 240;
+            past[200 * r + 27] = 255;
+        }
+        let data = paint(side == 1, &past);
+        let scale = codes(side == 1, &data);
+        let m = fit(side == 1, &scale, &starts, &rows);
+        let mut expected = blank(8);
+        region::draw(m.region.feature, &m.region.mask, len, 6, 1234, &mut expected[0usize..6]);
+        let mut source = len;
+        for i in 0usize..6 {
+            let t = expected[i];
+            let mut free = t + 24 < len && source == len;
+            for j in 0usize..6 { if expected[j] == t + 8 || expected[j] == t + 24 { free = false; } }
+            if free { source = t; }
+        }
+        assert source < len;
+        expected[6] = source + 8;
+        expected[7] = source + 24;
+        let mut row = bytes(len, 80);
+        row[source] = 16;
+        row[source + 8] = 240;
+        row[source + 24] = 255;
+        let fresh = paint(side == 1, &row);
+        let mut trace = blank(8);
+        assert probe(&m, COMBINED, &fresh, 0, len, 1234, &mut trace) == source + 24;
+        for i in 0usize..8 { assert trace[i] == expected[i]; }
+    }
+}

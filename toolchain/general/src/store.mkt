@@ -1,0 +1,120 @@
+use arena::get;
+use arena::put;
+
+// Statements that give a variable or a place a value.
+
+fn never(m: &[usize]) -> bool {
+    return get(&m, get(&m, hold::record(&m, 0), hold::TYPE), types::TAG) == types::NEVER;
+}
+
+// The value of `let P = e else { ... }` has been computed.
+pub fn guard(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let p: usize = tree::first(&m, n);
+    hold::flush(&mut m, &mut o, &mut t);
+    let from: usize = hold::mark(&m);
+    shape::test(&mut m, &mut t, p, 256);
+    let to: usize = hold::mark(&m);
+    output::text(&mut o, b"if (!");
+    output::part(&mut o, &t, from, to);
+    output::text(&mut o, b") {\n");
+}
+
+pub fn bind(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let p: usize = tree::first(&m, n);
+    if never(&m) { hold::discard(&mut m, 1); return; }
+    if tree::kind(&m, p) == tree::ANY { branch::drain(&mut m, &mut o, &mut t); return; }
+    if tree::kind(&m, p) != tree::BINDING || get(&m, n, tree::SORT) != confirm::FROM_VALUE {
+        hold::flush(&mut m, &mut o, &mut t);
+        shape::names(&mut m, &mut o, &mut t, p);
+        hold::close(&mut m, &mut o);
+        return;
+    }
+    let variable: usize = get(&m, p, tree::D);
+    let given: usize = get(&m, variable, local::TYPE);
+    let of: usize = layout::here(&mut m, given);
+    let number: usize = get(&m, variable, local::NUMBER);
+    let owns: bool = facts::owns(&mut m, of);
+    hold::under(&mut m, &mut o, &mut t, 1);
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b" v");
+    output::number(&mut o, number);
+    output::text(&mut o, b" = ");
+    hold::send(&m, &mut o, &t, hold::record(&m, 0));
+    output::text(&mut o, b";\n");
+    hold::spend(&mut m, 1, false);
+    hold::late(&mut m, &mut o);
+    hold::discard(&mut m, 1);
+    if owns { let position: usize = hold::own(&mut m, hold::VARIABLE, number, of); }
+}
+
+// The place of an assignment is known. When the right side writes to a place
+// of its own, the bounds are checked now, and a compound assignment loads the
+// old value before the right side can change it.
+pub fn aim(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    if !tree::has(get(&m, tree::second(&m, n), tree::NOTE), 2) { return; }
+    let place: usize = hold::record(&m, 0);
+    let of: usize = get(&m, place, hold::TYPE);
+    hold::under(&mut m, &mut o, &mut t, 1);
+    if get(&m, place, hold::KIND) == hold::SPOT {
+        output::text(&mut o, b"(void)&");
+        hold::send(&m, &mut o, &t, place);
+        output::text(&mut o, b";\n");
+        put(&mut m, place, hold::KIND, hold::PLACE);
+    }
+    if get(&m, n, tree::A) == 61 { return; }
+    let from: usize = hold::mark(&m);
+    hold::copy(&mut m, &mut t, place);
+    hold::push(&mut m, from, hold::CELL, of, hold::VALUE);
+    hold::flush(&mut m, &mut o, &mut t);
+}
+
+fn written(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, place: usize, value: usize) uses alloc {
+    let of: usize = get(&m, place, hold::TYPE);
+    let owns: bool = facts::owns(&mut m, of);
+    if owns {
+        glue::drop(&mut m, &mut o, of);
+        output::text(&mut o, b"(&");
+        hold::send(&m, &mut o, &t, place);
+        output::text(&mut o, b");\n");
+    }
+    hold::send(&m, &mut o, &t, place);
+    output::text(&mut o, b" = ");
+    hold::send(&m, &mut o, &t, value);
+    output::text(&mut o, b";\n");
+}
+
+fn plain(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) uses alloc {
+    let place: usize = hold::record(&m, 1);
+    let value: usize = hold::record(&m, 0);
+    let of: usize = get(&m, place, hold::TYPE);
+    let owns: bool = facts::owns(&mut m, of);
+    if owns { hold::flush(&mut m, &mut o, &mut t); } else { hold::under(&mut m, &mut o, &mut t, 2); }
+    written(&mut m, &mut o, &mut t, place, value);
+    hold::spend(&mut m, 1, false);
+    hold::late(&mut m, &mut o);
+    hold::discard(&mut m, 2);
+}
+
+// A compound assignment whose right side writes has its old value on the
+// stack between the place and the right side.
+pub fn assign(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let inner: usize = operator::compound(get(&m, n, tree::A));
+    let shaken: bool = tree::has(get(&m, tree::second(&m, n), tree::NOTE), 2);
+    let number: usize = if inner != 0 && shaken { 3 } else { 2 };
+    if never(&m) { hold::discard(&mut m, number); return; }
+    if inner == 0 { plain(&mut m, &mut o, &mut t); return; }
+    let place: usize = hold::record(&m, number - 1);
+    let of: usize = get(&m, place, hold::TYPE);
+    if !shaken && get(&m, place, hold::KIND) == hold::SPOT { hold::flush(&mut m, &mut o, &mut t); }
+    let from: usize = hold::mark(&m);
+    let kind: usize = compute::operation(&mut m, &mut t, inner, of);
+    hold::spend(&mut m, 2, true);
+    hold::push(&mut m, from, kind, of, hold::VALUE);
+    if kind == hold::FRESH { hold::flush(&mut m, &mut o, &mut t); }
+    else { hold::under(&mut m, &mut o, &mut t, number + 1); }
+    let value: usize = hold::record(&m, 0);
+    written(&mut m, &mut o, &mut t, place, value);
+    hold::late(&mut m, &mut o);
+    hold::spend(&mut m, 1, false);
+    hold::discard(&mut m, number + 1);
+}

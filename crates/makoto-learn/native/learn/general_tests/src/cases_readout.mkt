@@ -1,0 +1,157 @@
+use cases_draw::{below, signed};
+use learn_failure::{hushed, made, put};
+use learn_model::Model;
+use learn_regression_readout::{accumulate, bias, errors, loss};
+use learn_sample::{Bounds, Linear, Sample};
+
+fn range(k: u64) -> Bounds {
+    match k {
+        0 => Bounds { min: 0, max: 255 },
+        1 => Bounds { min: -128, max: 127 },
+        2 => Bounds { min: -9, max: 9 },
+        3 => Bounds { min: 0, max: 4294967295 },
+        4 => Bounds { min: -2147483648, max: 2147483647 },
+        5 => Bounds { min: -500, max: -3 },
+        6 => Bounds { min: 7, max: 7 },
+        _ => Bounds { min: -1000000, max: 1000000 },
+    }
+}
+
+pub fn readouts(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = drawn(&mut out, &mut state, count);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn drawn(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..count {
+        let e = below(&mut state, 8);
+        let output = range(e);
+        let k = below(&mut state, 4);
+        let span: i64 = match k {
+            0 => 9,
+            1 => 300,
+            2 => 1000000,
+            _ => 1000000000,
+        };
+        let f = below(&mut state, 6);
+        let divisor: i64 = match f {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 97,
+            4 => 4096,
+            _ => 1048576,
+        };
+        let g = below(&mut state, 4);
+        let size: i64 = match g {
+            0 => 3,
+            1 => 200,
+            2 => 1048576,
+            _ => 1073741824,
+        };
+        let shift = signed(&mut state, size);
+        let noise = below(&mut state, 3);
+        let cols = below(&mut state, 3);
+        let n = below(&mut state, 40);
+        let mut weights: Vec<i64> = vec_new();
+        for j in 0..cols + 1 {
+            let w = signed(&mut state, size);
+            put(&mut weights, w)?;
+        }
+        let mut rows: Vec<Sample> = vec_new();
+        for r in 0..n + 1 {
+            let mut x: Vec<i64> = vec_new();
+            for j in 0..cols + 1 {
+                let v = signed(&mut state, span);
+                put(&mut x, v)?;
+            }
+            put(&mut rows, Sample { x: x, y: 0 })?;
+        }
+        let mut sums = made(rows.len(), 0i128)?;
+        for j in 0..weights.len() {
+            let raw = column(&rows, j)?;
+            if j < weights.len() {
+                accumulate(&mut sums, weights[j], &raw);
+            }
+        }
+        for r in 0..rows.len() {
+            let off = signed(&mut state, 2);
+            if r < sums.len() && r < rows.len() {
+                let y: i128 = (sums[r] +% (shift as i128)) / (divisor as i128)
+                    +% (if noise == 0 { off as i128 } else { 0 });
+                rows[r].y = clip(y, output);
+            }
+        }
+        out.text("readout ");
+        out.uint(i);
+        scored(&mut out, weights, &rows, &sums, divisor, output)?;
+        out.text("\n");
+    }
+    Ok(())
+}
+
+fn column(rows: &[Sample], j: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut raw: Vec<i64> = vec_new();
+    for r in 0..rows.len() {
+        if j < rows[r].x.len() {
+            put(&mut raw, rows[r].x[j])?;
+        }
+    }
+    Ok(raw)
+}
+
+fn clip(n: i128, output: Bounds) -> i64 {
+    if n < (output.min as i128) {
+        return output.min;
+    }
+    if n > (output.max as i128) || n > 9223372036854775807 || n < -9223372036854775808 {
+        return output.max;
+    }
+    n as i64
+}
+
+fn scored(
+    out: &mut Buffer,
+    weights: Vec<i64>,
+    rows: &[Sample],
+    sums: &[i128],
+    divisor: i64,
+    output: Bounds,
+) -> Result<(), Failure>
+    uses alloc
+{
+    match bias(&sums, &rows, output, divisor) {
+        None => out.text(" none"),
+        Some(b) => {
+            let l = loss(&sums, b, divisor, &rows, output);
+            out.text(" ");
+            out.sint(b);
+            out.text(" ");
+            out.sint(l.worst);
+            out.text(" ");
+            // The sum of at most 40 errors of 33 bits.
+            if l.total >= 0 && l.total <= 9223372036854775807 {
+                out.sint(l.total as i64);
+            }
+            let linear = Linear { bias: b, weights: weights };
+            let model = Model::Affine { linear: linear, divisor: divisor };
+            match errors(&model, &rows, output)? {
+                Some(e) => {
+                    out.text(" ");
+                    out.uint(e.0);
+                    out.text(" ");
+                    out.uint(e.1);
+                }
+                None => out.text(" none"),
+            }
+        }
+    }
+    Ok(())
+}

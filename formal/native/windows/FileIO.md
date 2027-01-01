@@ -3,25 +3,33 @@
 ## Reproduce
 
 On a native Windows host with a local NTFS temporary directory and the
-[pinned tools](../../../docs/windows-services.md#reproduce-on-each-native-host),
+[pinned tools](../../../docs/windows-services.md#reproduce-on-each-native-host)
+and [Kamotsu built on the host](README.md#build-the-tools-on-windows),
 use `x86_64` or `aarch64` as appropriate.
 
 ```powershell
 $arch = "x86_64"
-cargo build --locked -p makotoc -p kamotsu
-$env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
+$env:KAMOTSU = (Resolve-Path target\makoto\bin\kamotsu.exe).Path
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
-python -B formal/native/windows/scheduler.py --architecture $arch
-cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+sh formal/native/windows/scheduler.sh --architecture $arch
+```
+
+Check the services of generated programs in the shell of Git, with
+`WINDOWS_CC` and `CC` set as for the
+[build](README.md#build-the-tools-on-windows).
+
+```sh
+sh toolchain/recipe/check.sh target/toolchain/makoto-seed.exe windows_services
 ```
 
 On the audit host, put the [pinned Lean](../../lean/lean-toolchain) and
-`leanchecker` on the tool path. Build Kamotsu from the checkout and run
+`leanchecker` on the tool path. Run
 the [full suite](README.md#reproduce-locally) or the focused checks below.
 
 ```sh
-cargo build --locked -p kamotsu
-KAMOTSU="$PWD/target/debug/kamotsu" SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
+export MAKOTO_DRIVER="$PWD/target/windows-driver"
+sh formal/native/toolchain.sh --prepare snapshot "$MAKOTO_DRIVER"
+SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
 ```
 
 ## Opening without links
@@ -43,7 +51,7 @@ prefix by name. Mode 7 requests write access for a directory flush and
 can retry for enumeration using the same parent and flags. A read-only
 handle still reports a failed flush. Mode 6 uses overlapped reads.
 
-The [probe](scheduler.py) runs both modes on 22 paths in a temporary
+The [probe](scheduler.sh) runs both modes on 22 paths in a temporary
 NTFS tree, including a junction in final and intermediate positions, a
 missing child under the junction, a Unicode filename, both separators,
 invalid paths and the drive root. It checks actual reads, write refusal,
@@ -130,7 +138,7 @@ after linking can leave the new name visible. A caller should inspect
 the names and contents before attempting recovery.
 
 The probe [terminates its own process](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)
-after each of these eight steps. The [parent](scheduler.py) reopens
+after each of these eight steps. The [parent](scheduler.sh) reopens
 the files and checks the names, exact bytes and file identity. Two
 further cases force a file flush and a directory flush to fail with
 read-only handles. The [audit](scheduler_cases/README.md) checks all ten expected

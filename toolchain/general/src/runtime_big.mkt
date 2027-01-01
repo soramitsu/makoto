@@ -1,0 +1,315 @@
+// BigInt and BigUint (chapter 05, 11.6). Representation and algorithms follow
+// the reference `crates/makoto-cgen/src/bigint.h`.
+//
+// A value is canonical. When `more` is null the integer is `small`. Otherwise
+// it does not fit in an m_i64: `more` holds its magnitude, least significant
+// limb first and without a leading zero, and `small` is its sign, 1 or -1.
+// Zero bytes are therefore the number 0, equal integers have one form, and
+// arithmetic within m_i64 never allocates.
+//
+// A magnitude never changes after `r_big_finish` and counts its owners.
+// Functions borrow their operands. A result carries one count.
+
+pub fn text(out: &mut Vec<u8>) {
+    values(&mut out);
+    building(&mut out);
+    views(&mut out);
+    runtime_big_magnitude::text(&mut out);
+    runtime_big_quotient::text(&mut out);
+    sums(&mut out);
+    products(&mut out);
+    quotients(&mut out);
+    runtime_big_bits::text(&mut out);
+    conversions(&mut out);
+    decimal(&mut out);
+}
+
+fn values(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+struct m_limbs { m_u64 count, len, at[]; };
+typedef struct { m_i64 small; struct m_limbs *more; } m_big;
+M_FN void r_big_keep(m_big x) { if (x.more) ++x.more->count; }
+M_FN void r_big_drop(m_big *x) {
+    if (x->more && --x->more->count == 0) free(x->more);
+    *x = (m_big){0};
+}
+_Noreturn M_FN __attribute__((noinline, cold)) void r_big_no_memory(void) {
+    (void)fputs(\"arbitrary-precision integer allocation failed\\n\", stderr);
+    exit(EXIT_FAILURE);
+}
+/* Zeroed limbs for one operation. */
+M_FN m_u64 *r_big_room(m_u64 n) {
+    m_u64 *p = n > SIZE_MAX / 16 ? NULL : calloc(n + 1, sizeof *p);
+    if (!p) r_big_no_memory();
+    return p;
+}
+/* A magnitude under construction. Until r_big_finish, len is its capacity. */
+M_FN struct m_limbs *r_big_new(m_u64 n) {
+    struct m_limbs *p = n > SIZE_MAX / 16 ? NULL : calloc(1, sizeof *p + n * sizeof(m_u64));
+    if (!p) r_big_no_memory();
+    p->count = 1;
+    p->len = n;
+    return p;
+}
+");
+}
+
+// A result much smaller than its storage moves to storage of its own size.
+fn building(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_big r_big_word(m_i64 n) { return (m_big){n, NULL}; }
+/* Whether m, or -m when negative, is an m_i64, and which one. */
+M_FN m_bool r_big_is_word(m_u64 m, m_bool negative) { return m <= (m_u64)INT64_MAX + negative; }
+M_FN m_big r_big_signed(m_u64 m, m_bool negative) {
+    return r_big_word(negative && m ? -1 - (m_i64)(m - 1) : (m_i64)m);
+}
+/* Publish the first n limbs in canonical form. */
+M_FN m_big r_big_finish(struct m_limbs *p, m_u64 n, m_bool negative) {
+    while (n && !p->at[n - 1]) --n;
+    if (!n || (n == 1 && r_big_is_word(p->at[0], negative))) {
+        m_u64 m = n ? p->at[0] : 0;
+        free(p);
+        return r_big_signed(m, negative);
+    }
+    if (p->len > 2 * n + 2) {
+        struct m_limbs *q = r_big_new(n);
+        memcpy(q->at, p->at, n * sizeof(m_u64));
+        free(p);
+        p = q;
+    }
+    p->len = n;
+    return (m_big){negative ? -1 : 1, p};
+}
+M_FN m_big r_big_limbs(const m_u64 *limbs, m_usize n, m_bool negative) {
+    struct m_limbs *p = r_big_new(n);
+    if (n) memcpy(p->at, limbs, n * sizeof(m_u64));
+    return r_big_finish(p, n, negative);
+}
+M_FN m_big r_big_from_size(m_u128 m, m_bool negative) {
+    m_u64 limbs[2] = {(m_u64)m, (m_u64)(m >> 64)};
+    if (!limbs[1] && r_big_is_word(limbs[0], negative)) return r_big_signed(limbs[0], negative);
+    return r_big_limbs(limbs, 2, negative);
+}
+");
+}
+
+fn views(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* A magnitude for reading. A small one is read in place, so a view must not move. */
+typedef struct { const m_u64 *at; m_u64 len, word; } m_view;
+M_FN void r_big_view(m_view *v, m_big x) {
+    if (x.more) {
+        v->at = x.more->at;
+        v->len = x.more->len;
+        return;
+    }
+    v->word = x.small < 0 ? 0 - (m_u64)x.small : (m_u64)x.small;
+    v->at = &v->word;
+    v->len = v->word != 0;
+}
+");
+}
+
+fn sums(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN int r_big_cmp(m_big a, m_big b) {
+    m_view x, y;
+    int order;
+    if (!a.more && !b.more) return (a.small > b.small) - (a.small < b.small);
+    if ((a.small < 0) != (b.small < 0)) return a.small < 0 ? -1 : 1;
+    r_big_view(&x, a);
+    r_big_view(&y, b);
+    order = a.more == b.more ? 0 : r_mag_cmp(x.at, x.len, y.at, y.len);
+    return a.small < 0 ? -order : order;
+}
+/* a + b, or a - b when flip. */
+M_FN m_big r_big_sum(m_big a, m_big b, m_bool flip) {
+    m_view x, y;
+    const m_view *more = &x, *less = &y;
+    m_bool an = a.small < 0, bn = (b.small < 0) != flip;
+    struct m_limbs *p;
+    r_big_view(&x, a);
+    r_big_view(&y, b);
+    if (r_mag_cmp(x.at, x.len, y.at, y.len) < 0) {
+        more = &y;
+        less = &x;
+    }
+    p = r_big_new(more->len + 1);
+    if (an == bn) p->at[more->len] = r_mag_add(p->at, more->at, more->len, less->at, less->len);
+    else (void)r_mag_sub(p->at, more->at, more->len, less->at, less->len);
+    return r_big_finish(p, more->len + 1, more == &x ? an : bn);
+}
+M_FN m_big r_big_add(m_big a, m_big b) {
+    m_i64 r;
+    if (!a.more && !b.more && !__builtin_add_overflow(a.small, b.small, &r)) return r_big_word(r);
+    return r_big_sum(a, b, 0);
+}
+M_FN m_big r_big_sub(m_big a, m_big b) {
+    m_i64 r;
+    if (!a.more && !b.more && !__builtin_sub_overflow(a.small, b.small, &r)) return r_big_word(r);
+    return r_big_sum(a, b, 1);
+}
+/* A long magnitude is shared. Only 2^63 becomes a word when its sign changes. */
+M_FN m_big r_big_neg(m_big x) {
+    if (!x.more || (x.more->len == 1 && r_big_is_word(x.more->at[0], x.small > 0))) return r_big_sub(r_big_word(0), x);
+    r_big_keep(x);
+    x.small = -x.small;
+    return x;
+}
+");
+}
+
+fn products(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_big r_big_product(m_big a, m_big b) {
+    m_view x, y;
+    const m_view *more = &x, *less = &y;
+    struct m_limbs *p;
+    r_big_view(&x, a);
+    r_big_view(&y, b);
+    if (!x.len || !y.len) return r_big_word(0);
+    if (x.len < y.len) {
+        more = &y;
+        less = &x;
+    }
+    p = r_big_new(x.len + y.len);
+    r_mag_mul(p->at, more->at, more->len, less->at, less->len);
+    return r_big_finish(p, x.len + y.len, (a.small < 0) != (b.small < 0));
+}
+M_FN m_big r_big_mul(m_big a, m_big b) {
+    m_i64 r;
+    if (!a.more && !b.more && !__builtin_mul_overflow(a.small, b.small, &r)) return r_big_word(r);
+    return r_big_product(a, b);
+}
+");
+}
+
+// Division works on operands shifted left until the top bit of the divisor is
+// set. The quotient does not change, and the remainder is shifted back.
+fn quotients(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* The quotient toward zero, or its remainder, which has the sign of a. */
+M_FN m_big r_big_divide(m_big a, m_big b, m_bool want_rest) {
+    m_view x, y;
+    unsigned shift;
+    m_bool negative = want_rest ? a.small < 0 : (a.small < 0) != (b.small < 0);
+    struct m_limbs *u, *q;
+    m_u64 *d, n;
+    r_big_view(&x, a);
+    r_big_view(&y, b);
+    r_check(y.len != 0);
+    if (r_mag_cmp(x.at, x.len, y.at, y.len) < 0) {
+        if (!want_rest) return r_big_word(0);
+        r_big_keep(a);
+        return a;
+    }
+    shift = (unsigned)__builtin_clzll(y.at[y.len - 1]);
+    n = x.len - y.len + 1;
+    u = r_big_new(x.len + 1);
+    u->at[x.len] = r_mag_shl(u->at, x.at, x.len, shift);
+    if (y.len == 1) {
+        m_u64 top = y.at[0] << shift, rest = r_mag_div_word(u->at, x.len + 1, top, r_mag_inverse(top));
+        if (!want_rest) return r_big_finish(u, x.len + 1, negative);
+        free(u);
+        return r_big_from_size(rest >> shift, negative);
+    }
+    q = r_big_new(n);
+    d = r_big_room(y.len);
+    (void)r_mag_shl(d, y.at, y.len, shift);
+    r_mag_divide(q->at, n, u->at, d, y.len);
+    free(d);
+    if (!want_rest) {
+        free(u);
+        return r_big_finish(q, n, negative);
+    }
+    free(q);
+    r_mag_shr(u->at, u->at, y.len, shift);
+    return r_big_finish(u, y.len, negative);
+}
+M_FN m_bool r_big_small_division(m_big a, m_big b) {
+    return !a.more && !b.more && b.small && !(a.small == INT64_MIN && b.small == -1);
+}
+M_FN m_big r_big_div(m_big a, m_big b) {
+    return r_big_small_division(a, b) ? r_big_word(a.small / b.small) : r_big_divide(a, b, 0);
+}
+M_FN m_big r_big_rem(m_big a, m_big b) {
+    return r_big_small_division(a, b) ? r_big_word(a.small % b.small) : r_big_divide(a, b, 1);
+}
+/* Euclidean division: a = q * b + r with 0 <= r < |b|. */
+M_FN m_big r_big_emod(m_big a, m_big b) {
+    m_big r = r_big_rem(a, b), s;
+    if (r.small >= 0) return r;
+    s = b.small < 0 ? r_big_sub(r, b) : r_big_add(r, b);
+    r_big_drop(&r);
+    return s;
+}
+M_FN m_big r_big_ediv(m_big a, m_big b) {
+    m_big r = r_big_rem(a, b), q = r_big_div(a, b), s;
+    m_bool exact = r.small >= 0;
+    r_big_drop(&r);
+    if (exact) return q;
+    s = r_big_add(q, r_big_word(b.small < 0 ? 1 : -1));
+    r_big_drop(&q);
+    return s;
+}
+");
+}
+
+fn conversions(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_big r_big_natural(m_big x) { r_check(x.small >= 0); return x; }
+M_FN m_big r_big_from_i128(m_i128 n) { return r_big_from_size(r_size_i128(n), n < 0); }
+M_FN m_big r_big_from_u128(m_u128 n) { return r_big_from_size(n, 0); }
+/* The magnitude, which has to fit in 128 bits. */
+M_FN m_u128 r_big_size(m_big x) {
+    m_view v;
+    r_big_view(&v, x);
+    r_check(v.len <= 2);
+    return (v.len ? v.at[0] : 0) | (m_u128)(v.len == 2 ? v.at[1] : 0) << 64;
+}
+M_FN m_i128 r_big_to_i128(m_big x) {
+    m_u128 m = r_big_size(x);
+    r_check(m <= (M_U128_MAX >> 1) + (x.small < 0));
+    return r_wrap_i128(x.small < 0 ? 0 - m : m);
+}
+M_FN m_u128 r_big_to_u128(m_big x) { r_check(x.small >= 0); return r_big_size(x); }
+");
+}
+
+// Nineteen digits at a time, by division by 10^19. The time grows with the
+// square of the length, as in the reference. A limb has at most 20 digits.
+fn decimal(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN void r_print_bigint(m_big x) {
+    const m_u64 chunk = UINT64_C(10000000000000000000), inverse = r_mag_inverse(chunk);
+    m_view v;
+    m_u64 n, room, *t;
+    char *text, *at;
+    if (!x.more) {
+        r_print_int(x.small);
+        return;
+    }
+    r_big_view(&v, x);
+    n = v.len;
+    t = r_big_room(n);
+    memcpy(t, v.at, n * sizeof(m_u64));
+    room = n > SIZE_MAX / 64 ? 0 : 20 * n + 1;
+    text = room ? malloc(room) : NULL;
+    if (!text) r_big_no_memory();
+    at = text + room;
+    while (n) {
+        m_u64 part = r_mag_div_word(t, n, chunk, inverse);
+        while (n && !t[n - 1]) --n;
+        for (int i = 0; i < 19 && (n || part); ++i) {
+            *--at = (char)(48 + part % 10);
+            part /= 10;
+        }
+    }
+    if (x.small < 0) *--at = 45;
+    r_put(stdout, at, (m_usize)(text + room - at));
+    free(text);
+    free(t);
+}
+M_FN void r_print_biguint(m_big x) { r_print_bigint(x); }
+");
+}

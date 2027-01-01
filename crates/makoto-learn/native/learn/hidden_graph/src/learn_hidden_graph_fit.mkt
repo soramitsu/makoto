@@ -1,0 +1,982 @@
+use learn_failure::{made, plain, put, refuse};
+use learn_feature_graph::MAX_CHANNELS;
+use learn_graph_examples::{Example, sample_size, sampled, volume};
+use learn_graph_layer::MAX_HOPS;
+use learn_hidden_graph_task::{Task, conflicting, copies, observed, ranked, valid};
+use learn_hidden_graph_walk::{Projection, Step, propagate};
+use learn_hidden_readout::{Head, MAX_OUTPUTS, MAX_WIDTH, Vector, cost, fit_head, readouts};
+use ml_error::Error;
+
+const WEIGHTS: [i32; 5] = [0, 1, -1, 2, -2];
+
+const DELTAS: [i32; 8] = [128, 64, 32, 16, 8, 4, 2, 1];
+
+/// A network in arrays of a fixed size, which the search changes in place. Cells past its
+/// dimensions are zero.
+#[derive(Copy)]
+struct Dense {
+    /// The number of hidden channels.
+    width: usize,
+    /// The number of features of a vertex and of an edge.
+    vertex: usize,
+    edge: usize,
+    /// The number of layers and of output channels.
+    depth: usize,
+    outputs: usize,
+    node_weights: [Projection; 4],
+    edge_weights: [Projection; 4],
+    steps: [Step; 8],
+    readout: [Vector; 8],
+    bias: [i32; 8],
+}
+
+const NOTHING: Vector = [0, 0, 0, 0];
+
+/// Ones on the diagonal of the first `rows` rows.
+fn unit(rows: usize) -> [Vector; 4] {
+    let mut out: [Vector; 4] = [[0; 4]; 4];
+    for c in 0..4usize {
+        if c < rows {
+            out[c][c] = 1;
+        }
+    }
+    out
+}
+
+fn wide_unit(rows: usize, columns: usize) -> [Projection; 4] {
+    let mut out: [Projection; 4] = [[0; 8]; 4];
+    for c in 0..4usize {
+        if c < rows && c < columns {
+            out[c][c] = 1;
+        }
+    }
+    out
+}
+
+/// Pass the incoming sums on and forget the old states.
+fn pass(width: usize) -> Step {
+    Step { own: [[0; 4]; 4], incoming: unit(width), bias: [0, 0, 0, 0] }
+}
+
+fn initial(vertex: usize, edge: usize, width: usize, depth: usize, outputs: usize) -> Dense {
+    let mut steps: [Step; 8] = [pass(0); 8];
+    for k in 0..8usize {
+        if k < depth {
+            steps[k] = pass(width);
+        }
+    }
+    Dense {
+        width: width,
+        vertex: vertex,
+        edge: edge,
+        depth: depth,
+        outputs: outputs,
+        node_weights: wide_unit(width, vertex),
+        edge_weights: wide_unit(width, edge),
+        steps: steps,
+        readout: [[0; 4]; 8],
+        bias: [0; 8],
+    }
+}
+
+#[derive(Copy)]
+struct Loss {
+    squared: u64,
+    max: u8,
+    cost: u32,
+}
+
+fn less(a: Loss, b: Loss) -> bool {
+    if a.squared != b.squared {
+        return a.squared < b.squared;
+    }
+    if a.max != b.max {
+        return a.max < b.max;
+    }
+    a.cost < b.cost
+}
+
+/// The labels of some examples and storage that every evaluation overwrites.
+struct Space {
+    /// The final states of a graph, the offsets of its edges and the sums at its vertices.
+    states: Vec<Vector>,
+    offsets: Vec<Vector>,
+    sums: Vec<Vector>,
+    /// The state behind every row of labels.
+    rows: Vec<Vector>,
+    /// The labels of each output channel, one per row.
+    labels: Vec<Vec<u8>>,
+    /// All readouts for the width of the search.
+    heads: Vec<Vector>,
+}
+
+/// Append channel `c` of every row.
+fn append(out: &mut Vec<u8>, rows: &[Vec<u8>], c: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        if c < rows[i].len() {
+            put(&mut out, rows[i][c])?;
+        }
+    }
+    Ok(())
+}
+
+fn channel(labels: &[Vec<Vec<u8>>], examples: &[Example], c: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..examples.len() {
+        if examples[i].origin < labels.len() {
+            append(&mut out, &labels[examples[i].origin], c)?;
+        }
+    }
+    Ok(out)
+}
+
+fn space(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    examples: &[Example],
+    outputs: usize,
+    width: usize,
+) -> Result<Space, Failure>
+    uses alloc
+{
+    let heads = readouts(width)?;
+    let size = volume(&graphs, &examples);
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    let mut count: usize = 0;
+    for c in 0..outputs {
+        let column = channel(&labels, &examples, c)?;
+        count = column.len();
+        put(&mut columns, column)?;
+    }
+    let states = made(size.vertices, NOTHING)?;
+    let offsets = made(size.edges, NOTHING)?;
+    let sums = made(size.vertices, NOTHING)?;
+    let rows = made(count, NOTHING)?;
+    Ok(
+        Space {
+            states: states,
+            offsets: offsets,
+            sums: sums,
+            rows: rows,
+            labels: columns,
+            heads: heads,
+        },
+    )
+}
+
+/// Run the network. False when the graph does not fit in the storage.
+fn walk(
+    states: &mut [Vector],
+    offsets: &mut [Vector],
+    sums: &mut [Vector],
+    graph: &Graph,
+    root_only: bool,
+    net: &Dense,
+) -> bool {
+    let n: usize = graph.nodes.len();
+    let m: usize = graph.edges.len();
+    if n > states.len() || m > offsets.len() || n > sums.len() || net.depth > 8 {
+        return false;
+    }
+    propagate(
+        &mut states[0..n],
+        &mut offsets[0..m],
+        &mut sums[0..n],
+        &graph.nodes,
+        &graph.edges,
+        &graph.edge_features,
+        graph.root,
+        net.width,
+        &net.node_weights,
+        &net.edge_weights,
+        &net.steps[0..net.depth],
+        root_only,
+    )
+}
+
+/// Copy the states that have labels to `rows`, from position `at` on. The result is the
+/// position after them.
+fn gather(rows: &mut [Vector], states: &[Vector], graph: &Graph, task: Task, at: usize) -> usize {
+    let mut k: usize = at;
+    for i in 0..graph.nodes.len() {
+        if i < states.len() {
+            for c in 0..copies(task, &graph, i) {
+                if k < rows.len() {
+                    rows[k] = states[i];
+                    k = k + 1;
+                }
+            }
+        }
+    }
+    k
+}
+
+fn collect_one(store: &mut Space, graph: &Graph, task: Task, net: &Dense, at: usize) -> usize {
+    let done = walk(
+        &mut store.states,
+        &mut store.offsets,
+        &mut store.sums,
+        &graph,
+        task.scope == Scope::Root,
+        &net,
+    );
+    let next = gather(&mut store.rows, &store.states, &graph, task, at);
+    next
+}
+
+/// The state behind every row of labels.
+fn collect(store: &mut Space, graphs: &[Graph], examples: &[Example], task: Task, net: &Dense) {
+    let mut at: usize = 0;
+    for i in 0..examples.len() {
+        match examples[i].near {
+            Some(g) => {
+                at = collect_one(&mut store, &g, task, &net, at);
+            }
+            None => {
+                if examples[i].origin < graphs.len() {
+                    at = collect_one(&mut store, &graphs[examples[i].origin], task, &net, at);
+                }
+            }
+        }
+    }
+}
+
+/// Order readouts by their cost. Equal ones keep their order. Rust sorts them with an unstable
+/// sort, which moves up to 20 elements by insertion and so keeps the order of equal ones too.
+fn arrange(choices: &mut [Vector]) {
+    for i in 0..choices.len() {
+        let mut k: usize = i;
+        while k > 0
+            invariant k <= i
+            decreases k
+        {
+            if cost(choices[k], 0) >= cost(choices[k - 1], 0) {
+                break;
+            }
+            let moved = choices[k];
+            choices[k] = choices[k - 1];
+            choices[k - 1] = moved;
+            k = k - 1;
+        }
+    }
+}
+
+/// Fit a head among the present readout and those that differ from it in one weight.
+fn nearest(states: &[Vector], labels: &[u8], present: Vector, width: usize) -> Head {
+    let mut nearby: [Vector; 17] = [present; 17];
+    let mut count: usize = 1;
+    for c in 0..4usize {
+        for a in 0..5usize {
+            if c < width && WEIGHTS[a] != present[c] && count < 17 {
+                nearby[count][c] = WEIGHTS[a];
+                count = count + 1;
+            }
+        }
+    }
+    if count > 17 {
+        count = 17;
+    }
+    arrange(&mut nearby[0..count]);
+    fit_head(&states, &labels, &nearby[0..count])
+}
+
+/// Fit the readouts of a network and return the loss over all examples. A `local` search only
+/// changes one weight of each readout when there are more than two channels.
+fn evaluate(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    net: &mut Dense,
+    local: bool,
+) -> Loss {
+    collect(&mut store, &graphs, &examples, task, &net);
+    let mut loss = Loss { squared: 0, max: 0, cost: 0 };
+    for o in 0..store.labels.len() {
+        if o < 8 {
+            let head = if local && net.width > 2 {
+                nearest(&store.rows, &store.labels[o], net.readout[o], net.width)
+            } else {
+                fit_head(&store.rows, &store.labels[o], &store.heads)
+            };
+            net.readout[o] = head.weights;
+            net.bias[o] = head.bias;
+            loss = Loss {
+                squared: loss.squared +% head.squared,
+                max: if head.max > loss.max { head.max } else { loss.max },
+                cost: loss.cost +% cost(head.weights, head.bias),
+            };
+        }
+    }
+    loss
+}
+
+/// One weight or bias of a network: the layer, the row and the column.
+#[derive(Copy)]
+enum Slot {
+    Own(usize, usize, usize),
+    Incoming(usize, usize, usize),
+    Node(usize, usize),
+    Edge(usize, usize),
+    Bias(usize, usize),
+}
+
+fn cell(m: [Vector; 4], i: usize, j: usize) -> i32 {
+    if i >= 4 || j >= 4 {
+        return 0;
+    }
+    let row: Vector = m[i];
+    row[j]
+}
+
+fn wide_cell(m: [Projection; 4], i: usize, j: usize) -> i32 {
+    if i >= 4 || j >= 8 {
+        return 0;
+    }
+    let row: Projection = m[i];
+    row[j]
+}
+
+fn with_cell(m: [Vector; 4], i: usize, j: usize, value: i32) -> [Vector; 4] {
+    let mut out: [Vector; 4] = m;
+    if i < 4 && j < 4 {
+        let mut row: Vector = m[i];
+        row[j] = value;
+        out[i] = row;
+    }
+    out
+}
+
+fn with_wide_cell(m: [Projection; 4], i: usize, j: usize, value: i32) -> [Projection; 4] {
+    let mut out: [Projection; 4] = m;
+    if i < 4 && j < 8 {
+        let mut row: Projection = m[i];
+        row[j] = value;
+        out[i] = row;
+    }
+    out
+}
+
+fn read(net: &Dense, slot: Slot) -> i32 {
+    match slot {
+        Slot::Own(k, i, j) => if k < 8 { cell(net.steps[k].own, i, j) } else { 0 },
+        Slot::Incoming(k, i, j) => if k < 8 { cell(net.steps[k].incoming, i, j) } else { 0 },
+        Slot::Node(i, j) => wide_cell(net.node_weights, i, j),
+        Slot::Edge(i, j) => wide_cell(net.edge_weights, i, j),
+        Slot::Bias(k, i) => {
+            if k >= 8 || i >= 4 {
+                return 0;
+            }
+            let bias: Vector = net.steps[k].bias;
+            bias[i]
+        }
+    }
+}
+
+fn write(net: &mut Dense, slot: Slot, value: i32) {
+    match slot {
+        Slot::Own(k, i, j) => {
+            if k < 8 {
+                let m = with_cell(net.steps[k].own, i, j, value);
+                net.steps[k].own = m;
+            }
+        }
+        Slot::Incoming(k, i, j) => {
+            if k < 8 {
+                let m = with_cell(net.steps[k].incoming, i, j, value);
+                net.steps[k].incoming = m;
+            }
+        }
+        Slot::Node(i, j) => {
+            let m = with_wide_cell(net.node_weights, i, j, value);
+            net.node_weights = m;
+        }
+        Slot::Edge(i, j) => {
+            let m = with_wide_cell(net.edge_weights, i, j, value);
+            net.edge_weights = m;
+        }
+        Slot::Bias(k, i) => {
+            if k < 8 && i < 4 {
+                let mut bias: Vector = net.steps[k].bias;
+                bias[i] = value;
+                net.steps[k].bias = bias;
+            }
+        }
+    }
+}
+
+fn clamped(x: i32) -> i32 {
+    if x < -255 { -255 } else if x > 255 { 255 } else { x }
+}
+
+/// The best network so far, its loss, and the number of trials that are left.
+struct Climb {
+    net: Dense,
+    loss: Loss,
+    remaining: usize,
+}
+
+/// Put `value` in a slot, or add it to a bias, and keep the change when it is a strict
+/// improvement.
+fn change(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    climb: &mut Climb,
+    slot: Slot,
+    value: i32,
+    relative: bool,
+) {
+    if climb.loss.squared == 0 || climb.remaining == 0 {
+        return;
+    }
+    let present: i32 = read(&climb.net, slot);
+    let next: i32 = if relative { clamped(present +% value) } else { value };
+    if present == next {
+        return;
+    }
+    climb.remaining = climb.remaining - 1;
+    // Restore only the changed entry and its fitted head on a rejected proposal.
+    let readout = climb.net.readout;
+    let bias = climb.net.bias;
+    write(&mut climb.net, slot, next);
+    let loss = evaluate(&mut store, &graphs, &examples, task, &mut climb.net, true);
+    if less(loss, climb.loss) {
+        climb.loss = loss;
+    } else {
+        write(&mut climb.net, slot, present);
+        climb.net.readout = readout;
+        climb.net.bias = bias;
+    }
+}
+
+/// Try every weight in one slot.
+fn sweep(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    climb: &mut Climb,
+    slot: Slot,
+) {
+    for a in 0..5usize {
+        change(&mut store, &graphs, &examples, task, &mut climb, slot, WEIGHTS[a], false);
+    }
+}
+
+/// How many trials may follow. This caps the visits per depth on large dense neighborhoods. The
+/// first propagation and the final full readout are always evaluated.
+///
+/// All-node fits score every vertex once per readout, even on a sparse graph. Bound refinement
+/// by both operations. Full scoring still covers every label and every output after refinement.
+fn budget(total: usize, rows: usize, task: Task, net: &Dense) -> usize {
+    let visits: usize = net.depth *% total;
+    let scores: usize = rows *% net.outputs *% (1 +% 4 *% net.width);
+    let work: usize = if task.scope == Scope::Nodes { visits +% scores } else { visits };
+    if work == 0 {
+        return 0;
+    }
+    8388608 / work
+}
+
+// Explore projections, cross-channel connections, self connections
+// and thresholds, keeping only strict improvements in the fitted head.
+fn refine(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    climb: &mut Climb,
+) {
+    let size = volume(&graphs, &examples);
+    climb.remaining = budget(size.total, store.rows.len(), task, &climb.net);
+    let width: usize = climb.net.width;
+    let depth: usize = climb.net.depth;
+    for round in 0..2u32 {
+        let before = climb.loss;
+        for r in 0..depth {
+            connect(&mut store, &graphs, &examples, task, &mut climb, depth - 1 - r);
+        }
+        for i in 0..width {
+            for j in 0..climb.net.vertex {
+                sweep(&mut store, &graphs, &examples, task, &mut climb, Slot::Node(i, j));
+            }
+            for j in 0..climb.net.edge {
+                sweep(&mut store, &graphs, &examples, task, &mut climb, Slot::Edge(i, j));
+            }
+        }
+        for k in 0..depth {
+            for i in 0..width {
+                bend(&mut store, &graphs, &examples, task, &mut climb, Slot::Bias(k, i));
+            }
+        }
+        if !less(climb.loss, before) || climb.loss.squared == 0 || climb.remaining == 0 {
+            return;
+        }
+    }
+}
+
+/// Try every weight between two channels of layer `k`, for incoming messages and old states.
+fn connect(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    climb: &mut Climb,
+    k: usize,
+) {
+    let width: usize = climb.net.width;
+    for i in 0..width {
+        for j in 0..width {
+            for a in 0..5usize {
+                let w: i32 = WEIGHTS[a];
+                let incoming = Slot::Incoming(k, i, j);
+                change(&mut store, &graphs, &examples, task, &mut climb, incoming, w, false);
+                let own = Slot::Own(k, i, j);
+                change(&mut store, &graphs, &examples, task, &mut climb, own, w, false);
+            }
+        }
+    }
+}
+
+/// Move one bias by steps down to 1.
+fn bend(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    climb: &mut Climb,
+    slot: Slot,
+) {
+    for s in 0..8usize {
+        let d: i32 = DELTAS[s];
+        change(&mut store, &graphs, &examples, task, &mut climb, slot, 0 -% d, true);
+        change(&mut store, &graphs, &examples, task, &mut climb, slot, d, true);
+    }
+}
+
+/// Fit all readouts of another network and keep it when it is better.
+fn consider(
+    store: &mut Space,
+    graphs: &[Graph],
+    examples: &[Example],
+    task: Task,
+    climb: &mut Climb,
+    trial: Dense,
+) {
+    if climb.loss.squared == 0 {
+        return;
+    }
+    let mut net = trial;
+    let loss = evaluate(&mut store, &graphs, &examples, task, &mut net, false);
+    if less(loss, climb.loss) {
+        climb.net = net;
+        climb.loss = loss;
+    }
+}
+
+/// `net` with other matrices in every layer. `None` keeps the ones it has.
+fn rewired(net: Dense, own: Option<[Vector; 4]>, incoming: Option<[Vector; 4]>) -> Dense {
+    let mut out = net;
+    for k in 0..8usize {
+        if k < net.depth {
+            match own {
+                Some(m) => {
+                    out.steps[k].own = m;
+                }
+                None => {}
+            }
+            match incoming {
+                Some(m) => {
+                    out.steps[k].incoming = m;
+                }
+                None => {}
+            }
+        }
+    }
+    out
+}
+
+/// The matrices of a delay line: channel `i` stores the preceding state of channel `i - 1`.
+fn delay(width: usize) -> [Vector; 4] {
+    let mut own: [Vector; 4] = [[0; 4]; 4];
+    for i in 1..4usize {
+        if i < width {
+            own[i][i - 1] = 1;
+        }
+    }
+    own
+}
+
+/// The rows of a projection, moved up by `shift` places around the first `width`.
+fn rotated(rows: [Projection; 4], width: usize, shift: usize) -> [Projection; 4] {
+    let mut out: [Projection; 4] = [[0; 8]; 4];
+    if width == 0 || width > 4 {
+        return out;
+    }
+    for i in 0..4usize {
+        if i < width {
+            out[i] = rows[(i +% shift) % width];
+        }
+    }
+    out
+}
+
+/// A network with one more layer.
+fn deeper(net: Dense) -> Dense {
+    let mut out = net;
+    if net.depth < 8 {
+        out.steps[net.depth] = pass(net.width);
+        out.depth = net.depth + 1;
+    }
+    out
+}
+
+fn gated(task: Task) -> bool {
+    match task.gate {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The best network that starts from `first`, a network of simple sums, or from the one that
+/// was found with a layer less.
+fn deepen(
+    store: &mut Space,
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    examples: &[Example],
+    task: Task,
+    first: Dense,
+    previous: Option<Dense>,
+) -> Dense {
+    let width: usize = first.width;
+    let mut climb = Climb { net: first, loss: Loss { squared: 0, max: 0, cost: 0 }, remaining: 0 };
+    let loss = evaluate(&mut store, &graphs, &examples, task, &mut climb.net, false);
+    climb.loss = loss;
+    if loss.squared == 0 {
+        return climb.net;
+    }
+    // Duplicate neighborhoods with conflicting labels cannot admit an
+    // exact fit at this depth, regardless of hidden width or weights.
+    // Keep the seed competition but skip costly coordinate refinement.
+    let conflict = conflicting(&graphs, &labels, &examples);
+    match previous {
+        Some(p) => consider(&mut store, &graphs, &examples, task, &mut climb, deeper(p)),
+        None => {}
+    }
+    let residual = rewired(first, Some(unit(width)), None);
+    consider(&mut store, &graphs, &examples, task, &mut climb, residual);
+    if gated(task) {
+        let local = rewired(first, Some(unit(width)), Some(unit(0)));
+        consider(&mut store, &graphs, &examples, task, &mut climb, local);
+    }
+    // A delay line represents successive path lengths even when
+    // nodes have a single channel. Store the preceding state from
+    // channel i−1 in channel i while channel zero propagates.
+    let line = rewired(first, Some(delay(width)), Some(unit(1)));
+    consider(&mut store, &graphs, &examples, task, &mut climb, line);
+    if first.edge > 0 {
+        let mut trial = first;
+        trial.edge_weights = wide_unit(0, 0);
+        consider(&mut store, &graphs, &examples, task, &mut climb, trial);
+        for shift in 1..4usize {
+            if shift < width {
+                let mut turned = first;
+                turned.edge_weights = rotated(first.edge_weights, width, shift);
+                consider(&mut store, &graphs, &examples, task, &mut climb, turned);
+            }
+        }
+    }
+    if !conflict && climb.loss.squared != 0 {
+        refine(&mut store, &graphs, &examples, task, &mut climb);
+    }
+    climb.net
+}
+
+/// The first `columns` cells of a row.
+fn cells(row: &[i32], columns: usize) -> Result<Vec<i32>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i32> = vec_new();
+    for j in 0..row.len() {
+        if j < columns {
+            put(&mut out, row[j])?;
+        }
+    }
+    Ok(out)
+}
+
+fn matrix(rows: &[Vector], count: usize, columns: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..rows.len() {
+        if i < count {
+            let row = cells(&rows[i], columns)?;
+            put(&mut out, row)?;
+        }
+    }
+    Ok(out)
+}
+
+fn projection(rows: &[Projection], count: usize, columns: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..rows.len() {
+        if i < count {
+            let row = cells(&rows[i], columns)?;
+            put(&mut out, row)?;
+        }
+    }
+    Ok(out)
+}
+
+fn layers(net: &Dense) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    for k in 0..8usize {
+        if k < net.depth {
+            let own = matrix(&net.steps[k].own, net.width, net.width)?;
+            let incoming = matrix(&net.steps[k].incoming, net.width, net.width)?;
+            let bias = cells(&net.steps[k].bias, net.width)?;
+            put(&mut out, Layer { own: own, incoming: incoming, bias: bias })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The network in the form for callers.
+fn network(net: &Dense) -> Result<MultiNetwork, Failure>
+    uses alloc
+{
+    let nodes = projection(&net.node_weights, net.width, net.vertex)?;
+    let edges = projection(&net.edge_weights, net.width, net.edge)?;
+    let updates = layers(&net)?;
+    let readout = matrix(&net.readout, net.outputs, net.width)?;
+    let bias = cells(&net.bias, net.outputs)?;
+    Ok(
+        MultiNetwork {
+            node_weights: nodes,
+            edge_weights: edges,
+            layers: updates,
+            readout: readout,
+            bias: bias,
+        },
+    )
+}
+
+/// The networks of all depths for validated arguments.
+fn searched(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    task: Task,
+    outputs: usize,
+) -> Result<Vec<MultiNetwork>, Failure>
+    uses alloc
+{
+    let mut out: Vec<MultiNetwork> = vec_new();
+    let all = ranked(&labels)?;
+    let len: usize = all.len();
+    if len == 0 {
+        let first = initial(node_width, edge_width, width, 1, outputs);
+        put(&mut out, network(&first)?)?;
+        return Ok(out);
+    }
+    let mut whole = space(&graphs, &labels, &all, outputs, width)?;
+    // Remove components outside the maximum radius once. At shallower
+    // depths the compact graph also reveals indistinguishable roots.
+    let count: usize = if len < 128 { len } else { 128 };
+    let visible = observed(&graphs, &all, count, max_hops, task.scope)?;
+    let mut previous: Option<Dense> = None;
+    for d in 0..max_hops {
+        let mut examples = observed(&graphs, &visible, count, d +% 1, task.scope)?;
+        let near = volume(&graphs, &examples);
+        // Aim for 4096 vertices and edges in each trial.
+        let size: usize = sample_size(count, near.total, 4096);
+        let sample = sampled(&mut examples, size)?;
+        let mut store = space(&graphs, &labels, &sample, outputs, width)?;
+        let first = initial(node_width, edge_width, width, d +% 1, outputs);
+        let mut net = deepen(&mut store, &graphs, &labels, &sample, task, first, previous);
+        // Reuse the compact rows when every example participated. Otherwise
+        // refit on the original dataset, including the unsampled examples.
+        let loss = if size == len {
+            evaluate(&mut store, &graphs, &sample, task, &mut net, false)
+        } else {
+            evaluate(&mut whole, &graphs, &all, task, &mut net, false)
+        };
+        previous = Some(net);
+        put(&mut out, network(&net)?)?;
+        if loss.squared == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn train(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    task: Task,
+    outputs: usize,
+) -> Result<Vec<MultiNetwork>, Failure>
+    uses alloc
+    ensures graphs.len() == 0 ==> is_err(result)
+{
+    if width == 0 || width > MAX_WIDTH {
+        return Err(refuse(Error::Domain, "expected 1..=4 hidden channels"));
+    }
+    if node_width == 0 || node_width > MAX_CHANNELS || edge_width > MAX_CHANNELS {
+        return Err(refuse(Error::Domain, "expected 1..=8 node channels and 0..=8 edge channels"));
+    }
+    if max_hops == 0 || max_hops > MAX_HOPS {
+        return Err(refuse(Error::Domain, "graph fitting needs 1..=8 hops"));
+    }
+    if !valid(&graphs, &labels, node_width, edge_width, task, outputs) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected 1..=4096 valid graphs with matching vertex rows and 1..=8 byte outputs",
+            ),
+        );
+    }
+    searched(&graphs, &labels, node_width, edge_width, max_hops, width, task, outputs)
+}
+
+/// The width of the first row of the first graph, or 0 without one.
+fn first_width(labels: &[Vec<Vec<u8>>]) -> usize {
+    if labels.len() == 0 {
+        return 0;
+    }
+    if labels[0].len() == 0 {
+        return 0;
+    }
+    labels[0][0].len()
+}
+
+pub fn fit_multi(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    scope: Scope,
+) -> Result<Vec<MultiNetwork>, Failure> {
+    let task = Task { scope: scope, gate: None };
+    let outputs: usize = first_width(&labels);
+    train(&graphs, &labels, node_width, edge_width, max_hops, width, task, outputs)
+}
+
+pub fn fit_gated(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    gate: Gate,
+    outputs: usize,
+) -> Result<Vec<MultiNetwork>, Failure> {
+    let task = Task { scope: Scope::Nodes, gate: Some(gate) };
+    train(&graphs, &labels, node_width, edge_width, max_hops, width, task, outputs)
+}
+
+fn bytes(labels: &[i64]) -> bool {
+    for i in 0..labels.len() {
+        if labels[i] < 0 || labels[i] > 255 {
+            return false;
+        }
+    }
+    true
+}
+
+/// One row of one byte for each label.
+fn nested(labels: &[i64]) -> Result<Vec<Vec<Vec<u8>>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..labels.len() {
+        let mut rows: Vec<Vec<u8>> = vec_new();
+        put(&mut rows, made(1, labels[i] as% u8)?)?;
+        put(&mut out, rows)?;
+    }
+    Ok(out)
+}
+
+/// The same network with its only output.
+fn single(many: MultiNetwork) -> Result<Network, Failure> {
+    let mut own = many;
+    if own.readout.len() == 0 || own.bias.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let bias: i32 = own.bias[0];
+    let readout = mem_replace(&mut own.readout[0], vec_new());
+    let nodes = mem_replace(&mut own.node_weights, vec_new());
+    let edges = mem_replace(&mut own.edge_weights, vec_new());
+    let updates = mem_replace(&mut own.layers, vec_new());
+    Ok(
+        Network {
+            node_weights: nodes,
+            edge_weights: edges,
+            layers: updates,
+            readout: readout,
+            bias: bias,
+        },
+    )
+}
+
+fn singles(many: Vec<MultiNetwork>) -> Result<Vec<Network>, Failure>
+    uses alloc
+{
+    let mut own = many;
+    let mut out: Vec<Network> = vec_new();
+    for i in 0..own.len() {
+        if i < own.len() {
+            let blank = MultiNetwork {
+                node_weights: vec_new(),
+                edge_weights: vec_new(),
+                layers: vec_new(),
+                readout: vec_new(),
+                bias: vec_new(),
+            };
+            let one = mem_replace(&mut own[i], blank);
+            put(&mut out, single(one)?)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn fit(
+    graphs: &[Graph],
+    labels: &[i64],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+) -> Result<Vec<Network>, Failure> {
+    if width < 2 || width > MAX_WIDTH {
+        return Err(refuse(Error::Domain, "expected 2..=4 hidden channels"));
+    }
+    if labels.len() != graphs.len() || labels.len() > 4096 || !bytes(&labels) {
+        return Err(refuse(Error::Domain, "expected one byte label per graph"));
+    }
+    let rows = nested(&labels)?;
+    let found = fit_multi(&graphs, &rows, node_width, edge_width, max_hops, width, Scope::Root)?;
+    singles(found)
+}

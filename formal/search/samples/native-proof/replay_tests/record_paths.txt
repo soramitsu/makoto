@@ -1,0 +1,104 @@
+r#"
+struct Link { rank: u64, next: Option<Box<Link>> }
+    invariant |p| match p.next { Some(q) => q.rank < p.rank, None => true, }
+
+spec fn height(input: Option<Box<Link>>) -> int {
+    match input { Some(t) => t.rank + 1, None => 0, }
+}
+
+fn test(u: &Option<Box<Link>>) -> Result<u64, AllocError>
+    ensures is_ok(result) ==> unwrap_spec(result) == height(u)
+{
+    match u {
+        Some(n) => {
+            if (*n).rank == u64::MAX { Err(AllocError) } else { Ok((*n).rank + 1) }
+        }
+        None => Ok(0),
+    }
+}
+fn main() {}
+"#
+r#"
+fn append(v: &mut Vec<u8>, b: u8) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> v@ == old(v)@.push(b)
+    ensures is_err(result) ==> v@ == old(v)@
+{
+    let reserved = vec_try_reserve(&mut v, 1);
+    if !reserved { return Err(AllocError); }
+    vec_push(&mut v, b);
+    Ok(())
+}
+fn test(b: &[u8]) -> Result<Vec<u8>, AllocError>
+    uses alloc
+    ensures is_ok(result) ==> unwrap_spec(result)@ == b@
+{
+    let mut v: Vec<u8> = vec_new();
+    for i in 0..b.len()
+        invariant v@ == b@.subrange(0, i)
+    {
+        append(&mut v, b[i])?;
+    }
+    Ok(v)
+}
+fn main() {}
+"#
+r#"
+struct Link { rank: u64, next: Option<Box<Link>> }
+    invariant |p| match p.next { Some(q) => q.rank < p.rank, None => true, }
+struct List { size: u64, head: Option<Box<Link>> }
+
+spec fn height(input: Option<Box<Link>>) -> int {
+    match input { Some(t) => t.rank + 1, None => 0, }
+}
+fn test(s: &mut List, b: Box<Link>)
+    requires b.next == None && b.rank == height(s.head)
+{
+    let mut node: Box<Link> = b;
+    let tail: Option<Box<Link>> = mem_replace(&mut s.head, None);
+    (*node).next = tail;
+    s.head = Some(node);
+}
+fn main() {}
+"#
+r#"
+fn test(b: &Vec<u8>, i: i64)
+    requires 0 <= i && i < b.len()
+    ensures b@.subrange(0, i).push(b[i]) == b@.subrange(0, i + 1)
+{}
+fn main() {}
+"#
+r#"
+struct Store { key: u64 }
+spec fn view(s: Store) -> Map<u64, u64> {
+    Map::empty().insert(s.key, s.key)
+}
+fn test(s: &Store, k: u64, v: Option<u64>)
+    requires match v {
+        Some(x) => view(s).get(k) == Some(x),
+        None => !view(s).contains_key(k),
+    }
+    ensures match v {
+        Some(_) => view(s).contains_key(k),
+        None => !view(s).contains_key(k),
+    }
+{}
+fn main() {}
+"#
+r#"
+lemma test(k: Seq<u8>)
+    ensures Map::empty::<Seq<u8>, int>().get(k) == None
+        && !Map::empty::<Seq<u8>, int>().contains_key(k)
+{}
+fn main() {}
+"#
+r#"
+struct Table { buckets: [Vec<u8>; 2] }
+
+fn test(v: Vec<u8>) -> Table
+    ensures result.buckets[1].len() == 0
+{
+    Table { buckets: [v, vec_new()] }
+}
+fn main() {}
+"#

@@ -1,0 +1,95 @@
+use cmd_host::entry;
+use cmd_node::definition;
+use cmd_tree::{Tree, item, tree};
+use ml_buffer::Buffer;
+use ml_text::Span;
+
+/// The name of a function without its module.
+fn short(name: &[u8]) -> Span
+    ensures result.start <= result.end && result.end <= name.len()
+{
+    for i in 1..(if name.len() > 0 { name.len() } else { 1 }) {
+        if name[i] == 58 && name[i - 1] == 58 {
+            return Span { start: i + 1, end: name.len() };
+        }
+    }
+    Span { start: 0, end: name.len() }
+}
+
+/// The function with this name, when it has a body and no generic parameters.
+fn function(t: &Tree, name: &[u8]) -> Option<usize> {
+    let x = short(&name);
+    match item(&t, "fn", &name[x.start..x.end]) {
+        Some(f) => if definition(&t, f) == None { None } else { Some(f) },
+        None => None,
+    }
+}
+
+/// A reason of the search.
+fn reason(before: &[u8], after: &[u8]) -> Result<Result<Subject, Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let mut b = Buffer::new();
+    b.text(&before);
+    b.text(&after);
+    let done = b.finish();
+    match done {
+        Ok(s) => Ok(Err(s)),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn undefined(name: &[u8], full: bool) -> Result<Result<Subject, Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let x = if full { Span { start: 0, end: name.len() } } else { short(&name) };
+    reason("expected non-generic definition of ", &name[x.start..x.end])
+}
+
+pub fn read(answer: &Value, base: &[u8], student: &[u8], full: bool) -> Result<
+    Result<Subject, Vec<u8>>,
+    Error,
+> {
+    let done = found(&answer, &base, &student, full);
+    match done {
+        Ok(s) => Ok(s),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+fn found(answer: &Value, base: &[u8], student: &[u8], full: bool) -> Result<
+    Result<Subject, Vec<u8>>,
+    Error,
+>
+    uses io, alloc
+{
+    let source = entry(&answer, "source")?;
+    let parsed = tree(&source, false)?;
+    let t = match parsed {
+        Some(t) => t,
+        None => {
+            return reason("cannot parse implementation for synthesis", "");
+        }
+    };
+    let first = match function(&t, &base) {
+        Some(f) => f,
+        None => {
+            return undefined(&base, full);
+        }
+    };
+    let second = match function(&t, &student) {
+        Some(f) => f,
+        None => {
+            return undefined(&student, full);
+        }
+    };
+    Ok(Ok(Subject { source: source, tree: t, base: first, student: second }))
+}

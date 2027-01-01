@@ -1,0 +1,358 @@
+use ml_exp::expm1;
+use ml_log::log1p;
+use ml_real::NAN;
+use ml_stats_order::select;
+use ml_stats_quantile::portion;
+use ml_vec::{filled, push};
+
+lemma rising_pushed(t: Seq<usize>, s: Seq<usize>, x: usize)
+    requires t == s.push(x) && rising(s)
+    requires forall |i in 0..s.len()| s[i] < x
+    ensures rising(t)
+{
+    assert forall |i in 0..t.len() - 1| t[i] < t[i + 1] by {
+        if i + 1 < s.len() {
+            assert t[i] == s[i];
+            assert t[i + 1] == s[i + 1];
+            assert s[i] < s[i + 1];
+        } else {
+            assert t[i] == s[i];
+            assert t[i + 1] == x;
+        }
+    };
+}
+
+lemma below_pushed(t: Seq<usize>, s: Seq<usize>, x: usize)
+    requires t == s.push(x)
+    requires forall |i in 0..s.len()| s[i] < x
+    ensures forall |i in 0..t.len()| t[i] < x + 1
+{}
+
+pub fn listed(flags: &[bool]) -> Result<Vec<usize>, Error> {
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..flags.len()
+        invariant forall |k in 0..v.len()| v[k] < i
+        invariant rising(v@)
+    {
+        if flags[i] {
+            ghost let before = v@;
+            push(&mut v, i)?;
+            proof {
+                rising_pushed(v@, before, i);
+                below_pushed(v@, before, i);
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Set `flags[i]` where `scores[i]` is above the threshold.
+fn compare(scores: &[f64], threshold: f64, flags: &mut [bool])
+    ensures flags.len() == old(flags).len()
+{
+    for i in 0..flags.len()
+        invariant flags.len() == old(flags).len()
+    {
+        flags[i] = i < scores.len() && scores[i] > threshold;
+    }
+}
+
+/// The number of scores that are not NaN. Clears the flags of the others.
+fn settle(scores: &[f64], flags: &mut [bool]) -> usize
+    requires scores.len() == flags.len()
+    ensures flags.len() == old(flags).len()
+    ensures result <= scores.len()
+{
+    let mut used: usize = 0;
+    for i in 0..scores.len()
+        invariant flags.len() == old(flags).len()
+        invariant used <= i
+    {
+        if scores[i] == scores[i] {
+            used = used + 1;
+        } else {
+            flags[i] = false;
+        }
+    }
+    used
+}
+
+/// The parts of a record that do not depend on the rows.
+#[derive(Copy)]
+struct Choice {
+    rule: Rule,
+    threshold: f64,
+    cut: Cut,
+    limits: Option<Limits>,
+}
+
+fn made(c: Choice, scores: Vec<f64>, flags: Vec<bool>, rows: Vec<usize>, used: usize) -> Flagged
+    requires flags.len() == scores.len() && used <= scores.len()
+    requires within(rows@, scores.len())
+    requires rising(rows@)
+    ensures covers(result, scores.len())
+{
+    let missing = scores.len() - used;
+    Flagged {
+        rule: c.rule,
+        scores: scores,
+        flags: flags,
+        rows: rows,
+        threshold: c.threshold,
+        cut: c.cut,
+        limits: c.limits,
+        used: used,
+        missing: missing,
+    }
+}
+
+pub fn above(
+    rule: Rule,
+    scores: Vec<f64>,
+    cut: Cut,
+    threshold: f64,
+    limits: Option<Limits>,
+) -> Result<Flagged, Error> {
+    let mut flags = filled(scores.len(), false)?;
+    compare(&scores, threshold, &mut flags);
+    recorded(rule, scores, flags, cut, threshold, limits)
+}
+
+pub fn recorded(
+    rule: Rule,
+    scores: Vec<f64>,
+    flags: Vec<bool>,
+    cut: Cut,
+    threshold: f64,
+    limits: Option<Limits>,
+) -> Result<Flagged, Error> {
+    let n = scores.len();
+    if flags.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut own = flags;
+    let used = settle(&scores, &mut own);
+    let rows = listed(&own)?;
+    let choice = Choice { rule: rule, threshold: threshold, cut: cut, limits: limits };
+    Ok(made(choice, scores, own, rows, used))
+}
+
+/// The number of elements that are not NaN.
+fn count_known(xs: &[f64]) -> usize
+    ensures result <= xs.len()
+{
+    let mut n: usize = 0;
+    for i in 0..xs.len()
+        invariant n <= i
+    {
+        if xs[i] == xs[i] {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Copy the elements that are not NaN to the front of `out`.
+fn keep_known(xs: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let mut n: usize = 0;
+    for i in 0..xs.len()
+        invariant out.len() == old(out).len()
+    {
+        if xs[i] == xs[i] && n < out.len() {
+            out[n] = xs[i];
+            n = n + 1;
+        }
+    }
+}
+
+pub fn share_threshold(scores: &[f64], share: f64) -> Result<f64, Error> {
+    let n = count_known(&scores);
+    if !(share >= 0.0 && share < 1.0) || n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut own = filled(n, 0.0)?;
+    keep_known(&scores, &mut own);
+    let wanted = portion(n, share);
+    let most = if wanted < n { wanted } else { n - 1 };
+    let t = select(&mut own, n - 1 - most);
+    Ok(t)
+}
+
+pub fn given_threshold(cut: Cut, scores: &[f64]) -> Result<f64, Error> {
+    match cut {
+        Cut::At(t) => {
+            if t >= 0.0 {
+                return Ok(t);
+            }
+            Err(Error::Domain)
+        }
+        Cut::Share(p) => share_threshold(&scores, p),
+        Cut::Each(_) => Err(Error::Domain),
+        Cut::Any(_) => Err(Error::Domain),
+    }
+}
+
+pub fn chance_of_one(cut: Cut, n: usize) -> Result<f64, Error> {
+    let mut p = NAN;
+    match cut {
+        Cut::Each(one) => {
+            p = one;
+        }
+        Cut::Any(all) => {
+            if all > 0.0 && all < 1.0 && n > 0 {
+                p = -expm1(log1p(-all) / (n as% f64));
+            }
+        }
+        Cut::At(_) => {}
+        Cut::Share(_) => {}
+    }
+    if !(p > 0.0 && p < 1.0) {
+        return Err(Error::Domain);
+    }
+    Ok(p)
+}
+
+/// Clear the mark of each row with a NaN.
+fn unmark(x: &[f64], cols: usize, marks: &mut [bool])
+    ensures marks.len() == old(marks).len()
+{
+    if cols == 0 {
+        return;
+    }
+    for i in 0..x.len()
+        invariant marks.len() == old(marks).len()
+    {
+        let row = i / cols;
+        if x[i] != x[i] && row < marks.len() {
+            marks[row] = false;
+        }
+    }
+}
+
+pub fn complete_rows(x: &Matrix) -> Result<Vec<usize>, Error> {
+    let mut marks = filled(x.rows, true)?;
+    unmark(&x.data, x.cols, &mut marks);
+    listed(&marks)
+}
+
+/// Copy `scores[i]` and `flags[i]` to row `kept[i]`. False when there is no such row.
+fn place(
+    scores: &[f64],
+    flags: &[bool],
+    kept: &[usize],
+    to_scores: &mut [f64],
+    to_flags: &mut [bool],
+) -> bool
+    ensures to_scores.len() == old(to_scores).len()
+    ensures to_flags.len() == old(to_flags).len()
+{
+    if kept.len() != scores.len() || kept.len() != flags.len() {
+        return false;
+    }
+    for i in 0..kept.len()
+        invariant to_scores.len() == old(to_scores).len()
+        invariant to_flags.len() == old(to_flags).len()
+    {
+        let row = kept[i];
+        if row >= to_scores.len() || row >= to_flags.len() {
+            return false;
+        }
+        to_scores[row] = scores[i];
+        to_flags[row] = flags[i];
+    }
+    true
+}
+
+pub fn spread(f: &Flagged, kept: &[usize], n: usize) -> Result<Flagged, Error> {
+    let mut scores = filled(n, NAN)?;
+    let mut flags = filled(n, false)?;
+    let good = place(&f.scores, &f.flags, &kept, &mut scores, &mut flags);
+    if !good {
+        return Err(Error::Shape);
+    }
+    recorded(f.rule, scores, flags, f.cut, f.threshold, f.limits)
+}
+
+fn number_of(b: &mut Buffer, before: &[u8], k: usize, after: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures !b.full ==> b.data.len() > old(b).data.len()
+{
+    b.text(&before);
+    b.uint(k as u64);
+    b.text(&after);
+}
+
+/// The number of a definition of quantiles.
+fn number_from(method: Method) -> usize {
+    match method {
+        Method::Inverse => 1,
+        Method::Averaged => 2,
+        Method::Nearest => 3,
+        Method::Interpolated => 4,
+        Method::Hazen => 5,
+        Method::Weibull => 6,
+        Method::Linear => 7,
+        Method::MedianUnbiased => 8,
+        Method::NormalUnbiased => 9,
+    }
+}
+
+pub fn describe(b: &mut Buffer, rule: Rule) {
+    match rule {
+        Rule::ZScore(estimate) => match estimate {
+            Estimate::Sample => {
+                b.text("distance from the mean in standard deviations (divisor n - 1)");
+            }
+            Estimate::Population => {
+                b.text("distance from the mean in standard deviations (divisor n)");
+            }
+        },
+        Rule::ModifiedZ => {
+            b.text("modified z score from the median and the median absolute deviation");
+        }
+        Rule::Hampel => {
+            b.text("Hampel identifier from the median and the median absolute deviation");
+        }
+        Rule::Tukey(method) => {
+            let k = number_from(method);
+            number_of(&mut b, "Tukey fences around the quartiles by definition ", k, "");
+        }
+        Rule::Grubbs(side) => match side {
+            Side::Both => {
+                b.text("Grubbs test for one outlier on either side");
+            }
+            Side::Low => {
+                b.text("Grubbs test of the smallest value");
+            }
+            Side::High => {
+                b.text("Grubbs test of the largest value");
+            }
+        },
+        Rule::ExtremeDeviates(most) => {
+            number_of(&mut b, "generalized extreme studentized deviates, at most ", most, "");
+        }
+        Rule::Mahalanobis => {
+            b.text("Mahalanobis distance from the mean with the sample covariance");
+        }
+        Rule::RobustMahalanobis(size) => {
+            number_of(
+                &mut b,
+                "Mahalanobis distance with the minimum covariance determinant of ",
+                size,
+                " rows",
+            );
+        }
+        Rule::LocalOutlierFactor(k) => {
+            number_of(&mut b, "local outlier factor with ", k, " neighbours");
+        }
+        Rule::NeighbourDistance(k) => {
+            number_of(&mut b, "distance to the neighbour of rank ", k, "");
+        }
+        Rule::IsolationForest(trees) => {
+            number_of(&mut b, "isolation forest of ", trees, " trees");
+        }
+    }
+}

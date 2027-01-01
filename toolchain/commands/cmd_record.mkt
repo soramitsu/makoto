@@ -1,0 +1,519 @@
+// The plan record: every value that the two digests of a build plan are
+// computed from. `plan --emit` writes it and `--plan-file` reads it back.
+// No digest written inside a record is trusted, both are computed again.
+//
+// The source plan digest names the sources, selections, operation, profile
+// and toolchain, and is the same on every host. The approval digest binds it
+// to the measured tools that a command may run, with null for each tool the
+// command never runs.
+//
+// Interface
+//   valid(d, r, problem)            the fields of a record, nothing else
+//   parse(text, d, problem) -> r    read a record in any JSON layout
+//   package_source(d, files)        digest of a table of file digests
+//   plan_digest, approval_digest
+//   changes(old, new) -> Doc        a list of {input, old, new, step}
+//   STEPS                           names for cert_text::word
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+
+pub const SCHEMA: [u8; 29] = b"makoto.package-plan.record.v1";
+pub const STEPS: [u8; 47] = b"check goals search replay native policy publish";
+const CHECK: usize = 0;
+const GOALS: usize = 1;
+const SEARCH: usize = 2;
+const NATIVE: usize = 4;
+
+fn is_null(d: &Doc, n: usize) -> bool { n == NONE || cert_value::kind(&d,n) == cert_value::NULL }
+
+fn is_text(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::STRING }
+
+fn is_digest(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_text(&d,n) { return false; }
+    let words = cert_value::text(&d,n);
+    cert_digest::is_digest(&words)
+}
+
+fn is_list(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::ARRAY }
+fn is_table(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::TABLE }
+
+// Every member of the table has one of these names.
+fn known(d: &Doc, table: usize, names: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut c = first(&d,table);
+    while c != NONE {
+        let name = cert_value::key(&d,c);
+        let found = match cert_text::word_index(&names,&name) { Some(_) => true, None => false, };
+        if !found || name.len() == 0 {
+            let words = fill(b"unknown field `{}`",&name,b"",b"");
+            put(&mut problem,&words);
+            return false;
+        }
+        c = next(&d,c);
+    }
+    true
+}
+
+fn wrong(problem: &mut Vec<u8>, name: &[u8]) -> bool uses alloc {
+    let words = fill(b"missing or invalid field `{}`",&name,b"",b"");
+    put(&mut problem,&words);
+    false
+}
+
+// A table whose values are all digests.
+fn digests(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_table(&d,n) { return false; }
+    let mut c = first(&d,n);
+    while c != NONE {
+        if !is_digest(&d,c) { return false; }
+        c = next(&d,c);
+    }
+    true
+}
+
+fn edge(d: &Doc, n: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_list(&d,n) || cert_value::size(&d,n) != 2 { return wrong(&mut problem,b"edges"); }
+    let to = first(&d,n);
+    let request = next(&d,to);
+    if !is_text(&d,to) { return wrong(&mut problem,b"edges"); }
+    if is_text(&d,request) { return true; }
+    if !is_table(&d,request) { return wrong(&mut problem,b"edges"); }
+    if !known(&d,request,b"registry version",&mut problem) { return false; }
+    if !is_text(&d,find(&d,request,b"registry")) || !is_text(&d,find(&d,request,b"version")) {
+        return wrong(&mut problem,b"edges");
+    }
+    true
+}
+
+fn package(d: &Doc, n: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_table(&d,n) { return wrong(&mut problem,b"packages"); }
+    if !known(&d,n,b"name files policy edges",&mut problem) { return false; }
+    if !is_text(&d,find(&d,n,b"name")) { return wrong(&mut problem,b"name"); }
+    if !digests(&d,find(&d,n,b"files")) { return wrong(&mut problem,b"files"); }
+    if !is_digest(&d,find(&d,n,b"policy")) { return wrong(&mut problem,b"policy"); }
+    let edges = find(&d,n,b"edges");
+    if !is_list(&d,edges) { return wrong(&mut problem,b"edges"); }
+    let mut c = first(&d,edges);
+    while c != NONE {
+        if !edge(&d,c,&mut problem) { return false; }
+        c = next(&d,c);
+    }
+    true
+}
+
+fn replacement(d: &Doc, n: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_table(&d,n) { return wrong(&mut problem,b"replaced"); }
+    if !known(&d,n,b"package displaced replacement",&mut problem) { return false; }
+    let prior = find(&d,n,b"displaced");
+    if !is_text(&d,find(&d,n,b"package")) || !is_digest(&d,find(&d,n,b"replacement")) {
+        return wrong(&mut problem,b"replaced");
+    }
+    if is_null(&d,prior) || is_digest(&d,prior) { return true; }
+    wrong(&mut problem,b"displaced")
+}
+
+fn library(d: &Doc, n: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_table(&d,n) { return wrong(&mut problem,b"host_libraries"); }
+    if !known(&d,n,b"name headers libraries",&mut problem) { return false; }
+    if is_text(&d,find(&d,n,b"name")) && is_digest(&d,find(&d,n,b"headers")) && digests(&d,find(&d,n,b"libraries")) {
+        return true;
+    }
+    wrong(&mut problem,b"host_libraries")
+}
+
+fn native(d: &Doc, n: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_table(&d,n) { return wrong(&mut problem,b"native"); }
+    if !known(&d,n,b"recipe compiler linker sdk inspector host_libraries host_runtime",&mut problem) { return false; }
+    for i in 0usize..5 {
+        let name = cert_text::word(b"recipe compiler linker sdk inspector",i);
+        if !is_digest(&d,find(&d,n,&name)) { return wrong(&mut problem,&name); }
+    }
+    let runtime = find(&d,n,b"host_runtime");
+    if !is_null(&d,runtime) && !is_digest(&d,runtime) { return wrong(&mut problem,b"host_runtime"); }
+    let list = find(&d,n,b"host_libraries");
+    if list == NONE { return true; }
+    if !is_list(&d,list) { return wrong(&mut problem,b"host_libraries"); }
+    let mut c = first(&d,list);
+    while c != NONE {
+        if !library(&d,c,&mut problem) { return false; }
+        c = next(&d,c);
+    }
+    true
+}
+
+fn kernel(d: &Doc, n: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_table(&d,n) { return wrong(&mut problem,b"kernel"); }
+    if !known(&d,n,b"name version build",&mut problem) { return false; }
+    if is_text(&d,find(&d,n,b"name")) && is_text(&d,find(&d,n,b"version")) && is_digest(&d,find(&d,n,b"build")) { return true; }
+    wrong(&mut problem,b"kernel")
+}
+
+fn recipe(d: &Doc, n: usize) -> bool {
+    if !is_list(&d,n) || cert_value::size(&d,n) != 2 { return false; }
+    is_text(&d,first(&d,n)) && is_text(&d,next(&d,first(&d,n)))
+}
+
+pub fn valid(d: &Doc, r: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_table(&d,r) { put(&mut problem,b"a plan record is an object"); return false; }
+    if !known(&d,r,b"schema root operation profile toolchain recipe locked lock_input source_lock replaced packages native kernel",&mut problem) { return false; }
+    for i in 0usize..4 {
+        let name = cert_text::word(b"schema root operation profile",i);
+        if !is_text(&d,find(&d,r,&name)) { return wrong(&mut problem,&name); }
+    }
+    if !is_digest(&d,find(&d,r,b"toolchain")) { return wrong(&mut problem,b"toolchain"); }
+    let made = find(&d,r,b"recipe");
+    if !is_null(&d,made) && !recipe(&d,made) { return wrong(&mut problem,b"recipe"); }
+    let locked = find(&d,r,b"locked");
+    if locked == NONE || cert_value::kind(&d,locked) != cert_value::BOOL { return wrong(&mut problem,b"locked"); }
+    for i in 0usize..2 {
+        let name = cert_text::word(b"lock_input source_lock",i);
+        let n = find(&d,r,&name);
+        if !is_null(&d,n) && !is_digest(&d,n) { return wrong(&mut problem,&name); }
+    }
+    let replaced = find(&d,r,b"replaced");
+    if !is_list(&d,replaced) { return wrong(&mut problem,b"replaced"); }
+    let mut c = first(&d,replaced);
+    while c != NONE {
+        if !replacement(&d,c,&mut problem) { return false; }
+        c = next(&d,c);
+    }
+    let packages = find(&d,r,b"packages");
+    if !is_list(&d,packages) { return wrong(&mut problem,b"packages"); }
+    c = first(&d,packages);
+    while c != NONE {
+        if !package(&d,c,&mut problem) { return false; }
+        c = next(&d,c);
+    }
+    let tools = find(&d,r,b"native");
+    if !is_null(&d,tools) && !native(&d,tools,&mut problem) { return false; }
+    let lean = find(&d,r,b"kernel");
+    is_null(&d,lean) || kernel(&d,lean,&mut problem)
+}
+
+pub fn parse(source: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut wrong: Vec<u8> = vec_new();
+    let r = cert_json::parse(&source,&mut d,&mut wrong);
+    if r == NONE {
+        let skip = if std::bytes::starts_with(&wrong,b"invalid JSON: ") { 14usize } else { 0usize };
+        put(&mut problem,&wrong[skip..wrong.len()]);
+        return NONE;
+    }
+    if !valid(&d,r,&mut problem) { return NONE; }
+    if !cert_value::text_is(&d,find(&d,r,b"schema"),&SCHEMA) {
+        let was = cert_value::text(&d,find(&d,r,b"schema"));
+        let words = fill(b"unsupported plan record schema `{}` (expected `{}`)",&was,&SCHEMA,b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    r
+}
+
+fn digest_of(kind: &[u8], w: &Doc, root: usize) -> Vec<u8> uses alloc {
+    let bytes = cert_value::canonical(&w,root);
+    cert_digest::of(&kind,&bytes)
+}
+
+// A copy of a member, or null when it is absent.
+fn carried(w: &mut Doc, d: &Doc, n: usize) -> usize uses alloc {
+    if n == NONE { cert_value::null(&mut w) } else { cert_value::graft(&mut w,&d,n) }
+}
+
+fn push_copy(w: &mut Doc, list: usize, d: &Doc, n: usize) uses alloc {
+    let made = carried(&mut w,&d,n);
+    cert_value::push(&mut w,list,made);
+}
+
+// The files of one package in the order of their paths.
+pub fn package_source(d: &Doc, files: usize) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let root = cert_value::array(&mut w);
+    cert_value::push_text(&mut w,root,b"makoto.package-snapshot.v1");
+    let list = cert_value::array(&mut w);
+    let all = cert_value::last_members(&d,files);
+    for i in 0usize..all.len() {
+        let pair = cert_value::array(&mut w);
+        let path = cert_value::key(&d,all[i]);
+        cert_value::push_text(&mut w,pair,&path);
+        push_copy(&mut w,pair,&d,all[i]);
+        cert_value::push(&mut w,list,pair);
+    }
+    cert_value::push(&mut w,root,list);
+    digest_of(b"source-tree",&w,root)
+}
+
+fn graph_digest(d: &Doc, r: usize) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let root = cert_value::array(&mut w);
+    cert_value::push_text(&mut w,root,b"makoto.package-graph.v1");
+    push_copy(&mut w,root,&d,find(&d,r,b"root"));
+    let list = cert_value::array(&mut w);
+    let mut c = first(&d,find(&d,r,b"packages"));
+    while c != NONE {
+        let row = cert_value::array(&mut w);
+        push_copy(&mut w,row,&d,find(&d,c,b"name"));
+        let source = package_source(&d,find(&d,c,b"files"));
+        cert_value::push_text(&mut w,row,&source);
+        push_copy(&mut w,row,&d,find(&d,c,b"policy"));
+        push_copy(&mut w,row,&d,find(&d,c,b"edges"));
+        cert_value::push(&mut w,list,row);
+        c = next(&d,c);
+    }
+    cert_value::push(&mut w,root,list);
+    let lock = find(&d,r,b"source_lock");
+    if !is_null(&d,lock) {
+        let pair = cert_value::array(&mut w);
+        cert_value::push_text(&mut w,pair,b"source-lock");
+        push_copy(&mut w,pair,&d,lock);
+        cert_value::push(&mut w,root,pair);
+    }
+    // A replaced graph never shares a digest with the graph that its lock or
+    // manifests select, even when the bytes are the same.
+    let replaced = find(&d,r,b"replaced");
+    if cert_value::size(&d,replaced) > 0 {
+        let pair = cert_value::array(&mut w);
+        cert_value::push_text(&mut w,pair,b"replaced");
+        let rows = cert_value::array(&mut w);
+        c = first(&d,replaced);
+        while c != NONE {
+            let row = cert_value::array(&mut w);
+            push_copy(&mut w,row,&d,find(&d,c,b"package"));
+            let prior = find(&d,c,b"displaced");
+            if is_null(&d,prior) { cert_value::push_text(&mut w,row,b"absent"); }
+            else { push_copy(&mut w,row,&d,prior); }
+            push_copy(&mut w,row,&d,find(&d,c,b"replacement"));
+            cert_value::push(&mut w,rows,row);
+            c = next(&d,c);
+        }
+        cert_value::push(&mut w,pair,rows);
+        cert_value::push(&mut w,root,pair);
+    }
+    digest_of(b"source-tree",&w,root)
+}
+
+fn member_copy(w: &mut Doc, table: usize, name: &[u8], d: &Doc, r: usize) uses alloc {
+    let made = carried(&mut w,&d,find(&d,r,&name));
+    cert_value::member(&mut w,table,&name,made);
+}
+
+pub fn plan_digest(d: &Doc, r: usize) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let t = cert_value::table(&mut w);
+    let graph = graph_digest(&d,r);
+    cert_value::put_text(&mut w,t,b"schema",b"makoto.package-plan.v1");
+    cert_value::put_text(&mut w,t,b"graph",&graph);
+    member_copy(&mut w,t,b"operation",&d,r);
+    member_copy(&mut w,t,b"profile",&d,r);
+    member_copy(&mut w,t,b"toolchain",&d,r);
+    member_copy(&mut w,t,b"recipe",&d,r);
+    member_copy(&mut w,t,b"locked",&d,r);
+    member_copy(&mut w,t,b"lock_input",&d,r);
+    digest_of(b"recipe",&w,t)
+}
+
+// The tools of the record with this source plan digest.
+pub fn bound_digest(d: &Doc, r: usize, plan: &[u8]) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let t = cert_value::table(&mut w);
+    cert_value::put_text(&mut w,t,b"schema",b"makoto.package-plan.approval.v1");
+    cert_value::put_text(&mut w,t,b"plan",&plan);
+    member_copy(&mut w,t,b"kernel",&d,r);
+    let tools = find(&d,r,b"native");
+    let made = carried(&mut w,&d,tools);
+    cert_value::member(&mut w,t,b"native",made);
+    // Empty host fields are left out of the record and of its digest.
+    if !is_null(&d,tools) {
+        let list = find(&w,made,b"host_libraries");
+        if list != NONE && cert_value::size(&w,list) == 0 { cert_value::remove(&mut w,made,list); }
+        let runtime = find(&w,made,b"host_runtime");
+        if runtime != NONE && is_null(&w,runtime) { cert_value::remove(&mut w,made,runtime); }
+    }
+    digest_of(b"recipe",&w,t)
+}
+
+pub fn approval_digest(d: &Doc, r: usize) -> Vec<u8> uses alloc {
+    let plan = plan_digest(&d,r);
+    bound_digest(&d,r,&plan)
+}
+
+// One named input with its shown value and the first step it affects.
+fn note(w: &mut Doc, table: usize, name: &[u8], shown: &[u8], step: usize) uses alloc {
+    let row = cert_value::table(&mut w);
+    cert_value::put_text(&mut w,row,b"value",&shown);
+    cert_value::put_integer(&mut w,row,b"step",step as i64);
+    cert_value::set(&mut w,table,&name,row);
+}
+
+fn note_text(w: &mut Doc, table: usize, name: &[u8], d: &Doc, n: usize, step: usize) uses alloc {
+    if is_null(&d,n) { return; }
+    let words = cert_value::text(&d,n);
+    note(&mut w,table,&name,&words,step);
+}
+
+fn note_native(w: &mut Doc, table: usize, d: &Doc, n: usize) uses alloc {
+    if is_null(&d,n) { return; }
+    note_text(&mut w,table,b"native recipe",&d,find(&d,n,b"recipe"),NATIVE);
+    note_text(&mut w,table,b"compiler",&d,find(&d,n,b"compiler"),NATIVE);
+    note_text(&mut w,table,b"linker",&d,find(&d,n,b"linker"),NATIVE);
+    note_text(&mut w,table,b"SDK",&d,find(&d,n,b"sdk"),NATIVE);
+    note_text(&mut w,table,b"native import inspector",&d,find(&d,n,b"inspector"),NATIVE);
+    let list = find(&d,n,b"host_libraries");
+    let mut c = NONE;
+    if list != NONE { c = first(&d,list); }
+    while c != NONE {
+        let name = cert_value::text(&d,find(&d,c,b"name"));
+        let headers = fill(b"host library {} headers",&name,b"",b"");
+        note_text(&mut w,table,&headers,&d,find(&d,c,b"headers"),NATIVE);
+        let mut file = first(&d,find(&d,c,b"libraries"));
+        while file != NONE {
+            let path = cert_value::key(&d,file);
+            let shown = fill(b"host library {} {}",&name,&path,b"");
+            note_text(&mut w,table,&shown,&d,file,NATIVE);
+            file = next(&d,file);
+        }
+        c = next(&d,c);
+    }
+    note_text(&mut w,table,b"host runtime headers",&d,find(&d,n,b"host_runtime"),NATIVE);
+}
+
+fn note_package(w: &mut Doc, table: usize, d: &Doc, root: &[u8], n: usize) uses alloc {
+    let name = cert_value::text(&d,find(&d,n,b"name"));
+    let own = std::bytes::equal(&name,&root);
+    let mut c = first(&d,find(&d,n,b"files"));
+    while c != NONE {
+        let path = cert_value::key(&d,c);
+        let mut logical: Vec<u8> = vec_new();
+        if !own {
+            put(&mut logical,b"dependencies/");
+            put(&mut logical,&name);
+            put(&mut logical,b"/");
+        }
+        put(&mut logical,&path);
+        let script = cert_text::has(&logical,b"/proofs/") || (logical.len() >= 7 && std::bytes::equal(&logical[0..7],b"proofs/"));
+        note_text(&mut w,table,&logical,&d,c,if script { SEARCH } else { CHECK });
+        c = next(&d,c);
+    }
+    let policy = fill(b"policy of {}",&name,b"",b"");
+    note_text(&mut w,table,&policy,&d,find(&d,n,b"policy"),CHECK);
+    c = first(&d,find(&d,n,b"edges"));
+    while c != NONE {
+        let to = cert_value::text(&d,first(&d,c));
+        let request = next(&d,first(&d,c));
+        let label = fill(b"dependency {} \xe2\x86\x92 {}",&name,&to,b"");
+        if is_text(&d,request) { note_text(&mut w,table,&label,&d,request,CHECK); }
+        else {
+            let version = cert_value::text(&d,find(&d,request,b"version"));
+            let registry = cert_value::text(&d,find(&d,request,b"registry"));
+            let shown = fill(b"{} from registry `{}`",&version,&registry,b"");
+            note(&mut w,table,&label,&shown,CHECK);
+        }
+        c = next(&d,c);
+    }
+}
+
+// Every named input of a record in one table.
+fn named(w: &mut Doc, d: &Doc, r: usize) -> usize uses alloc {
+    let t = cert_value::table(&mut w);
+    let root = cert_value::text(&d,find(&d,r,b"root"));
+    note(&mut w,t,b"root",&root,CHECK);
+    note_text(&mut w,t,b"operation",&d,find(&d,r,b"operation"),CHECK);
+    note_text(&mut w,t,b"Makoto toolchain",&d,find(&d,r,b"toolchain"),CHECK);
+    note_text(&mut w,t,b"proof profile",&d,find(&d,r,b"profile"),GOALS);
+    if cert_value::is_true(&d,find(&d,r,b"locked")) { note(&mut w,t,b"locked mode",b"true",GOALS); }
+    else { note(&mut w,t,b"locked mode",b"false",GOALS); }
+    note_text(&mut w,t,b"Kamotsu.lock",&d,find(&d,r,b"lock_input"),GOALS);
+    note_text(&mut w,t,&src_lock::FILE,&d,find(&d,r,b"source_lock"),CHECK);
+    let mut c = first(&d,find(&d,r,b"replaced"));
+    while c != NONE {
+        let name = cert_value::text(&d,find(&d,c,b"package"));
+        let label = fill(b"replacement of {}",&name,b"",b"");
+        let was = find(&d,c,b"displaced");
+        let made = cert_value::text(&d,find(&d,c,b"replacement"));
+        let mut shown: Vec<u8> = vec_new();
+        if is_null(&d,was) { put(&mut shown,b"absent"); }
+        else { let words = cert_value::text(&d,was); put(&mut shown,&words); }
+        put(&mut shown,b" \xe2\x86\x92 ");
+        put(&mut shown,&made);
+        note(&mut w,t,&label,&shown,CHECK);
+        c = next(&d,c);
+    }
+    let made = find(&d,r,b"recipe");
+    if !is_null(&d,made) {
+        let id = cert_value::text(&d,first(&d,made));
+        let target = cert_value::text(&d,next(&d,first(&d,made)));
+        let shown = fill(b"{} for {}",&id,&target,b"");
+        note(&mut w,t,b"target recipe",&shown,NATIVE);
+    }
+    note_native(&mut w,t,&d,find(&d,r,b"native"));
+    let lean = find(&d,r,b"kernel");
+    if !is_null(&d,lean) {
+        let name = cert_value::text(&d,find(&d,lean,b"name"));
+        let version = cert_value::text(&d,find(&d,lean,b"version"));
+        let build = cert_value::text(&d,find(&d,lean,b"build"));
+        let shown = fill(b"{} {} {}",&name,&version,&build);
+        note(&mut w,t,b"Lean kernel",&shown,GOALS);
+    }
+    c = first(&d,find(&d,r,b"packages"));
+    while c != NONE {
+        note_package(&mut w,t,&d,&root,c);
+        c = next(&d,c);
+    }
+    t
+}
+
+fn step_of(w: &Doc, row: usize) -> i64 { cert_value::value(&w,find(&w,row,b"step")) }
+
+// One changed input, when either value is absent or they differ.
+fn compare_input(out: &mut Doc, list: usize, w: &Doc, prior: usize, new: usize, step: i64) uses alloc {
+    let mut row = new;
+    if new == NONE { row = prior; }
+    if step_of(&w,row) != step { return; }
+    if prior != NONE && new != NONE {
+        if cert_value::same(&w,find(&w,prior,b"value"),&w,find(&w,new,b"value")) { return; }
+    }
+    let made = cert_value::table(&mut out);
+    let name = cert_value::key(&w,row);
+    cert_value::put_text(&mut out,made,b"input",&name);
+    let mut before = NONE;
+    let mut after = NONE;
+    if prior != NONE { before = find(&w,prior,b"value"); }
+    if new != NONE { after = find(&w,new,b"value"); }
+    let was = carried(&mut out,&w,before);
+    cert_value::member(&mut out,made,b"old",was);
+    let now = carried(&mut out,&w,after);
+    cert_value::member(&mut out,made,b"new",now);
+    let step_name = cert_text::word(&STEPS,step as usize);
+    cert_value::put_text(&mut out,made,b"first_affected_step",&step_name);
+    cert_value::push(&mut out,list,made);
+}
+
+// The inputs of `new` that differ from `old`, the first affected step first
+// and the names of one step in the order of their bytes. Node 0 is the list.
+pub fn changes(a: &Doc, prior: usize, b: &Doc, new: usize) -> Doc uses alloc {
+    let mut out = cert_value::new();
+    let list = cert_value::array(&mut out);
+    let mut w = cert_value::new();
+    let before = named(&mut w,&a,prior);
+    let after = named(&mut w,&b,new);
+    let left = cert_value::members(&w,before);
+    let right = cert_value::members(&w,after);
+    let mut step = 0i64;
+    while step < 7 {
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < left.len() || j < right.len() {
+            let mut order = 0i32;
+            if i == left.len() { order = 1; }
+            else if j == right.len() { order = -1; }
+            else { order = cert_value::compare_keys(&w,left[i],&w,right[j]); }
+            if order < 0 { compare_input(&mut out,list,&w,left[i],NONE,step); i += 1; }
+            else if order > 0 { compare_input(&mut out,list,&w,NONE,right[j],step); j += 1; }
+            else { compare_input(&mut out,list,&w,left[i],right[j],step); i += 1; j += 1; }
+        }
+        step += 1;
+    }
+    out
+}

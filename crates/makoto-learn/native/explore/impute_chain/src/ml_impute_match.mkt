@@ -1,0 +1,201 @@
+use ml_real::{INFINITY, order_key};
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+/// The predictions in increasing order, with their places, and for each the ends of the stretch of equal
+/// ones around it.
+struct Sorted {
+    values: Vec<f64>,
+    places: Vec<usize>,
+    begins: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+fn put_begins(values: &[f64], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    for i in 0..out.len() {
+        if i < values.len() {
+            if i > 0 && values[i] != values[i - 1] {
+                at = i;
+            }
+            out[i] = at;
+        }
+    }
+}
+
+fn put_ends(values: &[f64], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    let mut at = n;
+    for k in 0..n {
+        let i = n - 1 - k;
+        if n == values.len() {
+            if i + 1 < n && values[i] != values[i + 1] {
+                at = i + 1;
+            }
+            out[i] = at;
+        }
+    }
+}
+
+fn sorted(x: &[f64]) -> Result<Sorted, Error>
+    uses alloc
+{
+    let n = x.len();
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..n {
+        if x[i] != x[i] {
+            return Err(Error::Domain);
+        }
+        // One key for both zeros, so that they keep the order of their places.
+        push(&mut keys, order_key(x[i] + 0.0))?;
+    }
+    let places = argsort(&keys)?;
+    let mut values: Vec<f64> = vec_new();
+    for i in 0..places.len() {
+        if i < places.len() && places[i] < n {
+            push(&mut values, x[places[i]])?;
+        }
+    }
+    let mut begins = filled(n, 0usize)?;
+    let mut ends = filled(n, 0usize)?;
+    put_begins(&values, &mut begins);
+    put_ends(&values, &mut ends);
+    Ok(Sorted { values: values, places: places, begins: begins, ends: ends })
+}
+
+/// The first place whose value is not below `w`.
+fn lower_bound(x: &[f64], w: f64) -> usize
+    ensures result <= x.len()
+{
+    let mut lo: usize = 0;
+    let mut hi = x.len();
+    while lo < hi
+        invariant lo <= hi && hi <= x.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if x[mid] < w {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The rows nearer than the last donor stand from `from` to `to`, and those at its distance from `left` to
+/// `from` and from `to` to `right`.
+#[derive(Copy)]
+struct Window {
+    left: usize,
+    from: usize,
+    to: usize,
+    right: usize,
+}
+
+fn at_or(x: &[f64], i: usize, other: f64) -> f64 {
+    if i < x.len() { x[i] } else { other }
+}
+
+fn place_at(x: &[usize], i: usize, other: usize) -> usize {
+    if i < x.len() { x[i] } else { other }
+}
+
+/// The donors of a prediction `w`.
+fn window(s: &Sorted, w: f64, k: usize) -> Window {
+    let n = s.values.len();
+    let mid = lower_bound(&s.values, w);
+    let mut v = Window { left: mid, from: mid, to: mid, right: mid };
+    // The distance of the rows at the ends of the window.
+    let mut last = -1.0;
+    // Every turn takes in at least one row.
+    for _turn in 0..n {
+        let before = if v.left > 0 {
+            w - at_or(&s.values, v.left -% 1, -INFINITY)
+        } else {
+            INFINITY
+        };
+        let after = at_or(&s.values, v.right, INFINITY) - w;
+        let near = if before < after { before } else { after };
+        let inside = v.right -% v.left;
+        if inside >= n || (inside >= k && near > last) {
+            return v;
+        }
+        if near > last {
+            v.from = v.left;
+            v.to = v.right;
+            last = near;
+        }
+        if before <= after {
+            v.left = place_at(&s.begins, v.left -% 1, 0);
+        } else {
+            v.right = place_at(&s.ends, v.right, n);
+        }
+    }
+    v
+}
+
+/// The donor in a window, as a place in the sorted order.
+fn chosen(v: Window, k: usize, first: f64, second: f64) -> usize {
+    let inner = v.to -% v.from;
+    let i = f64_floor(first * (k as% f64)) as% usize;
+    if i < inner {
+        return v.from +% i;
+    }
+    let below = v.from -% v.left;
+    let outer = below +% (v.right -% v.to);
+    let mut j = f64_floor(second * (outer as% f64)) as% usize;
+    if j >= outer {
+        // The product was rounded up.
+        j = outer -% 1;
+    }
+    if j < below { v.left +% j } else { v.to +% (j -% below) }
+}
+
+pub fn matched(
+    predictions: &[f64],
+    wanted: &[f64],
+    k: usize,
+    first: &[f64],
+    second: &[f64],
+) -> Result<Vec<usize>, Error> {
+    let v = every(&predictions, &wanted, k, &first, &second)?;
+    if v.len() != wanted.len() {
+        return Err(Error::Shape);
+    }
+    Ok(v)
+}
+
+fn every(predictions: &[f64], wanted: &[f64], k: usize, first: &[f64], second: &[f64]) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+{
+    let n = predictions.len();
+    if first.len() != wanted.len() || second.len() != wanted.len() {
+        return Err(Error::Shape);
+    }
+    if k == 0 || n == 0 {
+        return Err(Error::Domain);
+    }
+    let most: usize = if k < n { k } else { n };
+    let s = sorted(&predictions)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..wanted.len() {
+        if wanted[i] != wanted[i] {
+            return Err(Error::Domain);
+        }
+        let v = window(&s, wanted[i], most);
+        let at = chosen(v, most, first[i], second[i]);
+        if at >= s.places.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, s.places[at])?;
+    }
+    Ok(out)
+}

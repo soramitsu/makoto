@@ -54,23 +54,17 @@ fi
 export S1_GOALS S1_CONTRACTS S1_CALLS RECEIPT_IDENTITY S1_CLAIMS_DRIVER
 claims=$S1_CLAIMS_DRIVER
 prelude=$root/formal/lean/Makoto/Prelude.lean
+cp "$prelude" "$tmp/prelude"
 mkdir "$work"
 work=$(absolute "$work")
-tree=$work/source
-sh "$root/formal/native/raw_runs/prepare_goal.sh" "$root" "$tree"
-examples=$tree/crates/ukehi/examples
-cp "$here/real_goals.rs" "$examples/"
-"$claims" printer "$examples/data_goal.rs" >"$examples/real_goals_printer.inc"
+sh "$here/observers/goals.sh" "$root" "$work/source" "$work/observe" >"$tmp/sources"
 set --
 for name in $names; do
     cp "$inputs/$name.json" "$work/"
     set -- "$@" "$work/$name.json"
 done
-(
-    cd "$tree"
-    CARGO_TARGET_DIR=$tree/target cargo run -q --locked --offline -j2 -p ukehi --example real_goals \
-        -- --declarations --statements --rules-2 "$@"
-)
+"$work/observe" releases --declarations --statements --rules-2 "$@"
+sh "$here/observers/freeze.sh" check "$root" "$work/source"
 report=$inputs/../report.json
 if [ -f "$report" ]; then cp "$report" "$tmp/report"; else printf 'null' >"$tmp/report"; fi
 prove() {
@@ -115,7 +109,7 @@ for name in $names; do
     esac
     cmp "$inputs/$name.json" "$folder/$name.json"
     cmp "$zip" "$packet/archive"
-    cmp "$prelude" "$tree/formal/lean/Makoto/Prelude.lean"
+    cmp "$prelude" "$tmp/prelude"
     if [ "$part" = all ]; then
         for ext in json ukehi statements; do cmp "$work/$name.$ext" "$folder/$name.$ext"; done
         cmp "$original" "$packet/observation"

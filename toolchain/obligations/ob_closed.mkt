@@ -1,0 +1,226 @@
+// The goals of closed tests: a test without inputs may be checked by running
+// it. The statement stays the disjunction of the ordinary statement and the
+// claim that the assertion holds at every visit of one run of the checked
+// program. No other obligation of the test or of its callees changes.
+use core_ids::ARG_SCRATCH;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_TEST;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_UNIT;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use np_map::pop;
+use np_map::sort;
+use ob_goals::goal_digest;
+use ob_goals::quoted;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_items::OB_SITE;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::push;
+use ob_world::World;
+use ob_world::program_text;
+
+// The rule version of a closed-test statement.
+pub const RULES: u64 = 3;
+
+// Cells per obligation in `rows`: the function plus one, or 0 for an
+// obligation without such a goal, and the site of the assertion.
+pub const ROW: usize = 2;
+
+fn add_block(blocks: &mut Vec<u64>, p: &Image, b: u64) uses alloc { if len(&p,b) > 0 { push(&mut blocks,b); } }
+
+// Walk the functions that `root` can call, through every branch. With `test`
+// the root must be a test and its assertions are collected in `sites`.
+// False when a function is partial, has an effect or belongs to the host,
+// when a call takes scratch memory, and when a test calls itself or has
+// another proof step than an assertion.
+fn scan(p: &Image, root: u64, test: bool, sites: &mut Vec<u64>) -> bool uses alloc {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let mut seen: Vec<bool> = vec_new();
+    for i in 0usize..len(&p,fns) { let ok = vec_try_reserve(&mut seen,1); assert ok; vec_push(&mut seen,false); }
+    if (root as usize) >= seen.len() { return false; }
+    let mut work: Vec<u64> = vec_new();
+    let mut blocks: Vec<u64> = vec_new();
+    push(&mut work,root);
+    seen[root as usize] = true;
+    while work.len() > 0 {
+        let id = pop(&mut work);
+        let f = item(&p,fns,id as usize);
+        if !test && get(&p,f,FUNC_TEST) != 0 { return false; }
+        if get(&p,f,FUNC_PARTIAL) != 0 || len(&p,get(&p,f,FUNC_EFFECTS)) != 0 || get(&p,f,FUNC_INTRINSIC) != 0 || get(&p,f,FUNC_BODY) == 0 { return false; }
+        add_block(&mut blocks,&p,get(&p,f,FUNC_BODY)-1);
+        let own = test && id == root;
+        while blocks.len() > 0 {
+            let block = pop(&mut blocks);
+            for i in 0usize..len(&p,block) {
+                let s = item(&p,block,i);
+                let node = get(&p,s,STMT_KIND);
+                let k = tag(&p,node);
+                if k == STMTKIND_SPAWN || k == STMTKIND_WITHLOCK { return false; }
+                if k == STMTKIND_CALL {
+                    let c = payload(&p,node);
+                    let target = payload(&p,get(&p,c,STMTCALL_CALLEE));
+                    if test && target == root { return false; }
+                    let args = get(&p,c,STMTCALL_ARGS);
+                    for j in 0usize..len(&p,args) { if tag(&p,item(&p,args,j)) == ARG_SCRATCH { return false; } }
+                    if (target as usize) >= seen.len() { return false; }
+                    if !seen[target as usize] { seen[target as usize] = true; push(&mut work,target); }
+                } else if k == STMTKIND_IF {
+                    let c = payload(&p,node);
+                    add_block(&mut blocks,&p,get(&p,c,STMTIF_THEN_BLOCK));
+                    add_block(&mut blocks,&p,get(&p,c,STMTIF_ELSE_BLOCK));
+                } else if k == STMTKIND_SWITCH {
+                    let arms = get(&p,payload(&p,node),STMTSWITCH_ARMS);
+                    for j in 0usize..len(&p,arms) { add_block(&mut blocks,&p,get(&p,item(&p,arms,j),SWITCHARM_BODY)); }
+                } else if k == STMTKIND_WHILE {
+                    let c = payload(&p,node);
+                    add_block(&mut blocks,&p,get(&p,c,STMTWHILE_HEAD));
+                    add_block(&mut blocks,&p,get(&p,c,STMTWHILE_BODY));
+                } else if k == STMTKIND_GHOST && own {
+                    if tag(&p,payload(&p,node)) != GHOSTKIND_ASSERT { return false; }
+                    push(&mut sites,get(&p,s,STMT_SITE));
+                }
+            }
+        }
+    }
+    true
+}
+
+// The sites of the assertions of a closed test in ascending order, or None
+// for any other function. Whether an assertion holds or is reached does not
+// matter here.
+pub fn assertions(p: &Image, id: u64) -> Option<Vec<u64>> uses alloc {
+    let f = item(&p,get(&p,p.root,PROGRAM_FNS),id as usize);
+    if get(&p,f,FUNC_TEST) == 0 || len(&p,get(&p,f,FUNC_PARAMS)) != 0 || tag(&p,get(&p,f,FUNC_RET)) != TY_UNIT || len(&p,get(&p,f,FUNC_REQUIRES)) != 0 { return None; }
+    let locals = get(&p,f,FUNC_LOCALS);
+    for i in 0usize..len(&p,locals) { if get(&p,item(&p,locals,i),LOCALDECL_GHOST) != 0 { return None; } }
+    let mut sites: Vec<u64> = vec_new();
+    if !scan(&p,id,true,&mut sites) { return None; }
+    sort(&mut sites);
+    Some(sites)
+}
+
+// Whether a call can be computed without the host, outside state, a test or
+// an allocation.
+pub fn pure_call_closure(p: &Image, id: u64) -> bool uses alloc {
+    let mut sites: Vec<u64> = vec_new();
+    scan(&p,id,false,&mut sites)
+}
+
+// The digest of the program with its prefix. It names the canonical form,
+// whatever the spacing of the input was.
+pub fn program(w: &World) -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let bytes = image::encode(&s,ty,&w.p,w.p.root)?;
+    let digest = image::core_digest(&bytes)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"sha256:");
+    cat(&mut out,&digest);
+    Some(out)
+}
+
+// The identity of the assertion at a site: MODULE::NAME#sSITE.assert.1.
+fn identity(w: &World, id: u64, at: u64) -> Vec<u8> uses alloc {
+    let label = get(&w.p,item(&w.p,get(&w.p,w.p.root,PROGRAM_FNS),id as usize),FUNC_NAME);
+    let mut out = program_text(&w,get(&w.p,label,QNAME_MODULE));
+    let own = program_text(&w,get(&w.p,label,QNAME_NAME));
+    cat(&mut out,b"::");
+    cat(&mut out,&own);
+    cat(&mut out,b"#s");
+    cat_number(&mut out,at);
+    cat(&mut out,b".assert.1");
+    out
+}
+
+// Add the sites of the assertions of a closed test. None for another function.
+fn eligible(w: &World, f: u64, sites: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let found = assertions(&w.p,f)?;
+    for i in 0usize..found.len() { push(&mut sites,found[i]); }
+    Some(f)
+}
+
+// ROW cells for every obligation. None outside rules 2, or when an assertion
+// of a closed test does not have exactly one obligation.
+pub fn rows(w: &mut World, o: &Obligations) -> Option<Vec<u64>> uses alloc {
+    if w.rules != 2 { return None; }
+    let n = o.list.len()/OB;
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut out,0); push(&mut out,0); }
+    for f in 0usize..len(&w.p,get(&w.p,w.p.root,PROGRAM_FNS)) {
+        if get(&w.p,item(&w.p,get(&w.p,w.p.root,PROGRAM_FNS),f),FUNC_TEST) == 0 { continue; }
+        let mut sites: Vec<u64> = vec_new();
+        let _test = eligible(&w,f as u64,&mut sites);
+        for k in 0usize..sites.len() {
+            let words = identity(&w,f as u64,sites[k]);
+            let label = ob_term::name(&words,&mut w.t);
+            let mut met = 0u64;
+            for i in 0usize..n {
+                if o.list[OB*i+OB_ID] != label { continue; }
+                if o.list[OB*i+OB_CLASS] != ob_class::ASSERT || o.list[OB*i+OB_SITE] != sites[k]+1 { return None; }
+                out[ROW*i] = (f as u64)+1;
+                out[ROW*i+1] = sites[k];
+                met += 1;
+            }
+            if met != 1 { return None; }
+        }
+    }
+    Some(out)
+}
+
+// The statement for the assertion `id`. `core` is the digest of the program
+// with its `sha256:` prefix and `original` the whole ordinary statement.
+pub fn statement(out: &mut Vec<u8>, core: &[u8], id: &[u8], original: &[u8]) uses alloc {
+    cat(&mut out,b"{\"or\":[{\"modular\":");
+    quoted(&mut out,&original);
+    cat(&mut out,b"},{\"all_assert_visits\":{\"core\":");
+    quoted(&mut out,&core);
+    cat(&mut out,b",\"obligation\":");
+    quoted(&mut out,&id);
+    cat(&mut out,b"}}],\"profile\":\"makoto-linear/5\"}");
+}
+pub fn statement_digest(prelude: &[u8], definitions: &[u8], text: &[u8]) -> Option<[u8;64]> uses alloc { goal_digest(RULES,&prelude,&definitions,&text) }
+
+#[test]
+fn statement_test() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    statement(&mut out,b"sha256:example",b"main::case#s8.assert.1",b"\xe2\x88\x80 x,\n  x = 0");
+    assert std::bytes::equal(&out,b"{\"or\":[{\"modular\":\"\xe2\x88\x80 x,\\n  x = 0\"},{\"all_assert_visits\":{\"core\":\"sha256:example\",\"obligation\":\"main::case#s8.assert.1\"}}],\"profile\":\"makoto-linear/5\"}");
+}

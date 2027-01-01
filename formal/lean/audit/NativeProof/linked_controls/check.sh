@@ -5,10 +5,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
-[[ $# == 2 || ( $# == 3 && $3 == --release ) ]] || exit 2
+[[ $# == 2 ]] || exit 2
 mode=$1
 source_dir=$(cd "$2" && pwd -P)
-shift 2
 case $mode in
     --states) work=$source_dir/execution ;;
     --inputs) work=$source_dir/libraries ;;
@@ -25,10 +24,11 @@ if [[ -z ${LINKED_CONTROLS:-} ]]; then
 fi
 
 if [[ $mode == --states ]]; then
-    sh "$here/interpreter_driver.sh" --linked "$source_dir/artifacts" "$here/wide_execution.rs" "$work/wide"
-    "$work/wide" "$source_dir/core.json"
+    . "$here/production/tools.sh"
+    production_observer execution EXECUTION_OBSERVER
+    "$EXECUTION_OBSERVER" wide "$source_dir/core.json"
     "$LINKED_CONTROLS" overreserve "$source_dir/core.json" > "$work/overreserve.json"
-    if "$work/wide" "$work/overreserve.json" > "$work/out" 2> "$work/err" ||
+    if "$EXECUTION_OBSERVER" wide "$work/overreserve.json" > "$work/out" 2> "$work/err" ||
         ! grep -Fq 'unexpected store state at step 0' "$work/err"; then
         echo 'Expected an excessive bucket capacity on the first insert.' >&2
         exit 1
@@ -39,14 +39,14 @@ fi
 
 mkdir "$store" "$text" "$coll"
 library_tools
-library_observer "$@"
+library_observer
 export LC_ALL=C
 cp "$source_dir"/{Defs.lean,inventory.tsv} "$source_dir"/*.goal "$store/"
 cp "$here"/Store*.lean.inc "$store/"
 cp "$here"/Text*.lean.inc "$text/"
 cp "$here"/Collection*.lean.inc "$here"/Store*.lean.inc "$coll/"
-"$work/text-observer" "$text" makoto_text "$root"/std/text/src/*.mkt
-"$work/text-observer" "$coll" makoto_collections "$root"/std/text/src/*.mkt "$root"/std/collections/src/*.mkt
+library_statements "$text" makoto_text
+library_statements "$coll" makoto_collections
 
 check_store() { "$LINKED_TEXT" kvstore store-remaining "$store" "$prelude" "$store" "$pins"; }
 check_text() { "$LINKED_TEXT" makoto_text checks "$text" "$prelude" "$text" "$text"; }
@@ -121,14 +121,14 @@ cp "$work/fewer" "$store/lemma.ids"
 library_scope "$store" > "$work/gap"
 read -r selected distinct < "$work/gap"
 total=$(wc -l < "$store/inventory.tsv")
-(( selected + 1 == total ))
+(( selected + 1 == total )) || exit 1
 tail -n +2 "$work/gap" > "$work/rest"
 cmp "$work/missing" "$work/rest"
 mv "$work/all" "$store/lemma.ids"
 printf '%s\n' "$site" >> "$store/helper.ids"
 status=0
 library_scope "$store" > "$work/out" 2> "$work/err" || status=$?
-[[ $status == 21 && ! -s $work/out && -s $work/err ]]
+[[ $status == 21 && ! -s $work/out && -s $work/err ]] || exit 1
 
 check_text > "$work/original"
 for mode in drop repeat-next swap; do reject check_text 3 "$text/inventory.tsv" "$mode" ''; done

@@ -1,95 +1,45 @@
-use std::fs::read;
+mod diagonal;
+mod stripe;
+mod tilt;
+mod slope;
+mod band;
 
-// Each byte pair has one classify/preview pair per module, in launcher order.
-const WIDTH: usize = 10;
-
-fn agrees(exported: &[u8], offset: usize, teacher: u8, preview: u8, expected: bool) -> bool {
-    let label = if expected { 1u8 } else { 0u8 };
-    teacher == label
-        && preview == label
-        && offset < exported.len()
-        && offset + 1 < exported.len()
-        && exported[offset] == label
-        && exported[offset + 1] == label
+// Compare each original and learned function with a formula that shares no
+// code with either of them. Bands are written as two one-sided tests.
+fn agrees(original: u8, learned: u8, expected: bool) -> bool {
+    let label = if expected { 1u8 } else { 0 };
+    original == label && learned == label
 }
 
-fn main() -> u8
-    uses io, env, fs, alloc
-{
-    let mut path = [0u8; 4096];
-    let n = os_arg(1, &mut path);
-    if n <= 0 {
-        return 6;
-    }
-    let exported = match read(&path[0..n as usize], 65536 * WIDTH) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return 6;
-        },
-    };
-    if exported.len() != 65536 * WIDTH {
-        return 6;
-    }
+fn main() -> u8 uses io {
     for i in 0usize..65536 {
-        let start = i * WIDTH;
         let a = (i / 256) as u8;
         let b = (i % 256) as u8;
         let x = a as i64;
         let y = b as i64;
-        let delta = x - y;
-        let projection = 5i64 * x - 3i64 * y;
-        if !agrees(
-            &exported,
-            start,
-            diagonal::classify(a, b),
-            diagonal::preview(a, b),
-            x + y > 237,
-        ) {
+        let projection = 5 * x - 3 * y;
+        if !agrees(diagonal::classify(a, b), diagonal::preview(a, b), x + y > 237) {
             eprint_bytes(b"diagonal disagrees with the oracle\n");
             return 1;
         }
-        if !agrees(
-            &exported,
-            start + 2,
-            stripe::classify(a, b),
-            stripe::preview(a, b),
-            delta < -39 || delta > 39,
-        ) {
+        if !agrees(stripe::classify(a, b), stripe::preview(a, b), x - y < -39 || x - y > 39) {
             eprint_bytes(b"stripe disagrees with the oracle\n");
             return 2;
         }
-        if !agrees(
-            &exported,
-            start + 4,
-            tilt::classify(a, b),
-            tilt::preview(a, b),
-            2i64 * x - y > 107,
-        ) {
+        if !agrees(tilt::classify(a, b), tilt::preview(a, b), 2 * x - y > 107) {
             eprint_bytes(b"tilt disagrees with the oracle\n");
             return 3;
         }
-        if !agrees(
-            &exported,
-            start + 6,
-            slope::classify(a, b),
-            slope::preview(a, b),
-            projection > 173,
-        ) {
+        if !agrees(slope::classify(a, b), slope::preview(a, b), projection > 173) {
             eprint_bytes(b"slope disagrees with the oracle\n");
             return 4;
         }
-        if !agrees(
-            &exported,
-            start + 8,
-            band::classify(a, b),
-            band::preview(a, b),
-            projection < -70 || projection > 70,
-        ) {
+        if !agrees(band::classify(a, b), band::preview(a, b), projection < -70 || projection > 70) {
             eprint_bytes(b"band disagrees with the oracle\n");
             return 5;
         }
     }
     print_uint(65536);
-    println();
+    print_str("\n");
     0
 }

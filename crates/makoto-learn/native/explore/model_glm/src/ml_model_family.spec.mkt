@@ -1,0 +1,127 @@
+/// Distributions of a response, links between its mean and a sum of predictors, and what a fit
+/// needs of each pair.
+///
+/// The mean `m` of a response and its *linear predictor* `u` belong together by `link(m) = u`.
+/// Everything here is computed from `u`. A mean close to 1 is kept with its distance from 1,
+/// so nothing is lost when a fitted probability is near either end.
+
+#[derive(Copy)]
+pub enum Family {
+    /// Normal, with the variance 1 times the dispersion.
+    Gaussian,
+    /// A share of successes, from 0 to 1. The weight of an observation is its number of trials.
+    /// The variance of one trial is `m (1 - m)`.
+    Binomial,
+    /// A count, or any number that is not negative. The variance is `m`.
+    Poisson,
+    /// A positive number. The variance is `m^2` times the dispersion.
+    Gamma,
+}
+
+#[derive(Copy)]
+pub enum Link {
+    Identity,
+    Log,
+    /// `ln(m / (1 - m))`.
+    Logit,
+    /// The normal quantile of `m`.
+    Probit,
+    /// `ln(-ln(1 - m))`.
+    Cloglog,
+    /// `1 / m`.
+    Inverse,
+    /// The square root of `m`.
+    Sqrt,
+}
+
+/// The mean that belongs to a linear predictor.
+#[derive(Copy)]
+pub struct Point {
+    pub mean: f64,
+    /// `1 - mean`, with a small relative error. Only for the family `Binomial`.
+    pub rest: f64,
+    /// The derivative of the mean.
+    pub slope: f64,
+}
+
+/// `Identity`, `Logit`, `Log` and `Inverse` in the order of the families.
+pub fn usual_link(family: Family) -> Link
+    ensures match family {
+        Family::Gaussian => result == Link::Identity,
+        Family::Binomial => result == Link::Logit,
+        Family::Poisson => result == Link::Log,
+        Family::Gamma => result == Link::Inverse,
+    };
+
+/// Whether the link can be used with the family: `Logit`, `Probit` and `Cloglog` belong to
+/// `Binomial`, which does not take `Inverse` and `Sqrt`. Every other pair is allowed.
+pub fn suits(family: Family, link: Link) -> bool
+    ensures result == suited(family, link);
+
+/// The pairs that `suits` allows.
+pub spec fn suited(family: Family, link: Link) -> bool {
+    let share = match family {
+        Family::Binomial => true,
+        _ => false,
+    };
+    match link {
+        Link::Identity => true,
+        Link::Log => true,
+        Link::Inverse => !share,
+        Link::Sqrt => !share,
+        _ => share,
+    }
+}
+
+/// Whether `y` can be a response: finite, from 0 to 1 for `Binomial`, not negative for
+/// `Poisson`, positive for `Gamma`.
+pub fn allows(family: Family, y: f64) -> bool;
+
+pub fn point(family: Family, link: Link, u: f64) -> Point;
+
+/// Whether the mean at `u` is one that the family can have. `Inverse` and `Sqrt` take positive
+/// `u` only, where they are one to one.
+pub fn valid(family: Family, link: Link, u: f64, p: Point) -> bool;
+
+/// The linear predictor of a mean. For `Binomial` the mean must not be closer to 1 than its
+/// digits tell.
+pub fn predictor(link: Link, mean: f64) -> f64;
+
+/// The variance of a response of weight 1 over the dispersion.
+pub fn variance(family: Family, p: Point) -> f64;
+
+/// The information in an observation of weight 1 about its linear predictor, over the
+/// dispersion: `slope^2 / variance`. 0 where the variance is 0.
+pub fn information(family: Family, link: Link, p: Point) -> f64;
+
+/// `y - mean`, taken from `rest` when `y` is 1 and the mean near it.
+pub fn surplus(y: f64, p: Point) -> f64;
+
+/// The deviance of one observation of weight 1: twice the difference of its log-likelihood at
+/// the mean `y` and at `p`, times the dispersion.
+///
+/// - `Gaussian`: `(y - m)^2`
+/// - `Binomial`: `2 (y ln(y / m) + (1 - y) ln((1 - y) / (1 - m)))`
+/// - `Poisson`: `2 (y ln(y / m) - (y - m))`
+/// - `Gamma`: `2 ((y - m) / m - ln(y / m))`
+///
+/// `0 ln 0` is 0. The last three are summed from a series when `y` is near `m`, where the terms
+/// cancel.
+pub fn deviance(family: Family, y: f64, p: Point) -> f64;
+
+/// A mean to begin with: `y` moved off the ends of its range. `weight` is the number of trials.
+pub fn first_mean(family: Family, y: f64, weight: f64) -> f64;
+
+/// Which way the linear predictor would have to go without end for the likelihood of `y` to
+/// rise all the way to its bound: 1 up, -1 down, 0 for neither. This is 1 for the share 1 and
+/// -1 for the share 0 of a `Binomial` response with one of its own links, and -1 for 0 with
+/// `Log`.
+pub fn tendency(family: Family, link: Link, y: f64) -> f64;
+
+/// `a ln(a / b) - a + b` for `a >= 0` and `b > 0`, which is not negative.
+pub fn excess(a: f64, b: f64) -> f64;
+
+example usual_link(Family::Binomial) == Link::Logit;
+example usual_link(Family::Poisson) != Link::Identity;
+example suits(Family::Binomial, Link::Cloglog) == true;
+example suits(Family::Binomial, Link::Sqrt) != true;

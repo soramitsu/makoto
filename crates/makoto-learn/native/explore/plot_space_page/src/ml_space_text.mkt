@@ -1,0 +1,137 @@
+use ml_geometry::{level, point};
+use ml_label::{Anchor, Baseline};
+use ml_plot_plan::{around, duplicate, overlap, quad, write};
+use ml_real::{max, min};
+
+pub fn support(q: Quad, n: Point) -> f64 {
+    let along = f64_abs(n.x * q.turn.cos + n.y * q.turn.sin) * q.width;
+    let across = f64_abs(n.y * q.turn.cos - n.x * q.turn.sin) * q.height;
+    (along + across) / 2.0
+}
+
+pub fn centred(l: &Label, at: Point, turn: Turn) -> Spot {
+    let zero = Spot {
+        at: point(0.0, 0.0),
+        anchor: Anchor::Left,
+        baseline: Baseline::Base,
+        turn: turn,
+    };
+    let r = around(quad(&l, zero));
+    Spot {
+        at: point(at.x - (r.left + r.right) / 2.0, at.y - (r.bottom + r.top) / 2.0),
+        anchor: Anchor::Left,
+        baseline: Baseline::Base,
+        turn: turn,
+    }
+}
+
+/// A box with room around it.
+fn grown(q: Quad, d: f64) -> Quad {
+    let x = q.corner.x - d * q.turn.cos + d * q.turn.sin;
+    let y = q.corner.y - d * q.turn.sin - d * q.turn.cos;
+    Quad { corner: point(x, y), width: q.width + 2.0 * d, height: q.height + 2.0 * d, turn: q.turn }
+}
+
+pub fn is_free(texts: &[Written], q: Quad, d: f64) -> bool {
+    let room = grown(q, d);
+    for i in 0..texts.len() {
+        if overlap(quad(&texts[i].label, texts[i].spot), room) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn write_beyond(
+    texts: &mut Vec<Written>,
+    role: Role,
+    l: &Label,
+    from: Point,
+    n: Point,
+    gap: f64,
+    d: f64,
+) -> Result<bool, Error> {
+    let zero = centred(&l, point(0.0, 0.0), level());
+    let far = gap + support(quad(&l, zero), n);
+    let spot = centred(&l, point(from.x + far * n.x, from.y + far * n.y), level());
+    if !is_free(&texts, quad(&l, spot), d) {
+        return Ok(false);
+    }
+    write(&mut texts, role, duplicate(&l)?, spot)?;
+    Ok(true)
+}
+
+pub fn reach_along(
+    texts: &[Written],
+    from: usize,
+    to: usize,
+    p: Point,
+    n: Point,
+    least: f64,
+) -> f64 {
+    let mut far = least;
+    for i in 0..texts.len() {
+        if i >= from && i < to {
+            let q = quad(&texts[i].label, texts[i].spot);
+            let r = around(q);
+            let x = (r.left + r.right) / 2.0 - p.x;
+            let y = (r.bottom + r.top) / 2.0 - p.y;
+            far = max(far, x * n.x + y * n.y + support(q, n));
+        }
+    }
+    far
+}
+
+pub fn write_past(
+    texts: &mut Vec<Written>,
+    role: Role,
+    label: Label,
+    from: Point,
+    n: Point,
+    turn: Turn,
+    far: f64,
+    d: f64,
+) -> Result<(), Error> {
+    let zero = centred(&label, point(0.0, 0.0), turn);
+    let step = 0.25 * max(label.ascent + label.descent, 1.0);
+    let mut at = far + support(quad(&label, zero), n);
+    let mut spot = zero;
+    for i in 0..STEPS {
+        spot = centred(&label, point(from.x + at * n.x, from.y + at * n.y), turn);
+        if is_free(&texts, quad(&label, spot), d) {
+            break;
+        }
+        at = at + step;
+    }
+    write(&mut texts, role, label, spot)
+}
+
+pub fn unit_of(x: f64, y: f64) -> Point {
+    let long = f64_sqrt(x * x + y * y);
+    if long > 0.0 { point(x / long, y / long) } else { point(0.0, 0.0) }
+}
+
+pub fn readable(d: Point) -> Turn {
+    if d.x < -1e-9 || d.x <= 1e-9 && d.y < 0.0 {
+        Turn { cos: 0.0 - d.x, sin: 0.0 - d.y }
+    } else {
+        Turn { cos: d.x, sin: d.y }
+    }
+}
+
+pub fn wider(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: min(a.left, b.left),
+        bottom: min(a.bottom, b.bottom),
+        right: max(a.right, b.right),
+        top: max(a.top, b.top),
+    }
+}
+
+pub fn around_texts(texts: &[Written], r: Rect) -> Rect {
+    let mut out = r;
+    for i in 0..texts.len() {
+        out = wider(out, around(quad(&texts[i].label, texts[i].spot)));
+    }
+    out
+}

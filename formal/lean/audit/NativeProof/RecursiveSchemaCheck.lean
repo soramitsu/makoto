@@ -111,16 +111,14 @@ theorem reject {own : Name} {m : Measure} {pids : List Nat} {body : Term}
   obtain ⟨k, st', ok⟩ := adm.accepted
   simp [ok] at h
 
-/-! The binder check of `binder-scope.patch` (`Descent::enter`, `leave` and the
-let test against `scope`), active when `binderScope` holds. `e` holds the
-parameters and enclosing let binders (the Rust `env`), `v` the enclosing
-quantifier, witness and pattern binders (the Rust `scope`). A quantifier or
+/-! A binder check that the walk may make in addition, active when `binderScope`
+holds. The present checker has no table for it (`binderScope = false`). `e` holds the
+parameters and enclosing let binders (the table `env`), `v` the enclosing
+quantifier, witness and pattern binders (a table of scopes). A quantifier or
 let binder must not be in `v`; the walk compares it with `e` itself
 (`quantifierCollision`, `letCollision`). A witness or pattern binder must be in
 neither. The check adds failures only and leaves the keys, facts, budget and
-call count of the walk unchanged, so it is stated beside `walk`. The Rust
-version runs it during the walk. That the two orders accept the same terms is
-read from the source, not proved. -/
+call count of the walk unchanged, so it is stated beside `walk`. -/
 mutual
 def ancestorsB : List Nat → List Nat → Term → Bool
   | e, v, .app h args => (!fallbackHead || ancestorsB e v h) && ancestorsArgsB e v args
@@ -149,7 +147,7 @@ def ancestorsArmsB : List Nat → List Nat → Arms → Bool
 end
 
 /-- Acceptance of an emitted body by the modeled countdown walk, with the
-binder check when the pinned Rust text has it. -/
+binder check when the source text has it. -/
 def accepts (own : Name) (m : Measure) (pids : List Nat) (body : Term) : Bool :=
   (walk ⟨own, m, (start pids).2⟩ body 0 (start pids).1).isSome && (!binderScope || ancestorsB pids [] body)
 

@@ -1,0 +1,122 @@
+; The writes occur in program order. Pending and unsuccessful results
+; cannot satisfy the positive lookup invariant, even if the comparison
+; exits early via ?. Only a successful recursive computation can turn
+; an empty cell into a positive answer.
+(thm MgWrites
+  (And (McNonproof MgBusy) (And (McWon MgSuccess) (McNonproof MgFailure)))
+  (pair (McNonproof MgBusy) (And (McWon MgSuccess) (McNonproof MgFailure))
+    (fn P (-> McFlag Prop) empty (P McEmpty) no (P McNo) pending (P McPending) pending)
+    (pair (McWon MgSuccess) (McNonproof MgFailure)
+      (fn f False f)
+      (fn P (-> McFlag Prop) empty (P McEmpty) no (P McNo) pending (P McPending) no))))
+(thm MgCannot
+  (And (Not (McWon MgBusy)) (Not (McWon MgFailure)))
+  (MgWrites (And (Not (McWon MgBusy)) (Not (McWon MgFailure)))
+    (fn p (McNonproof MgBusy) rest (And (McWon MgSuccess) (McNonproof MgFailure))
+      (pair (Not (McWon MgBusy)) (Not (McWon MgFailure))
+        (McCannotWin MgBusy p)
+        (McCannotWin MgFailure (right (McWon MgSuccess) (McNonproof MgFailure) rest))))))
+(thm MgWon
+  (Pi state McFlag (-> (McFlagEq state McYes) (McWon state)))
+  (fn state McFlag eq (McFlagEq state McYes)
+    (eq (fn x McFlag (-> (McWon x) (McWon state))) (fn h (McWon state) h) (fn f False f))))
+(def MgInspect (-> McFlag Prop Prop)
+  (fn state McFlag fresh Prop (MgTest state McPending McEmpty McYes fresh)))
+(thm MgInspectOk
+  (Pi state McFlag fresh Prop
+    (-> (MgInspect state fresh) (Or (McWon state) fresh)))
+  (fn state McFlag fresh Prop inspect (MgInspect state fresh)
+    (let Goal (Or (McWon state) fresh)
+    (let Hit (And (Not (McFlagEq state McEmpty)) (McFlagEq state McYes))
+    (let Miss (And (McFlagEq state McEmpty) fresh)
+      (inspect Goal (fn ok (Not (McFlagEq state McPending)) cases (Or Hit Miss)
+        (cases Goal
+          (fn hit Hit (inl (McWon state) fresh
+            (MgWon state (right (Not (McFlagEq state McEmpty)) (McFlagEq state McYes) hit))))
+          (fn miss Miss (inr (McWon state) fresh (right (McFlagEq state McEmpty) fresh miss)))))))))))
+; State s is the state after interning, which can extend the caller's
+; original arena. A comparison subcomputation must read operands from
+; that arena, and may rely only on its earlier completed calls.
+(def MgRecursive (-> KSig KG MsDecode MsState MgCall Prop)
+  (fn D KSig g KG read MsDecode s MsState call MgCall
+    (Pi x MsWord y MsWord (-> (call McPending x y) (MmOpen D g read s McC x y)))))
+(thm MgRefine
+  (Pi D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+    (-> (MmReach D g read s) (McLive s x) (MgRecursive D g read s call)
+        (MgPositive call s j x y) (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      start (MmReach D g read s) live (McLive s x) ih (MgRecursive D g read s call)
+      run (MgPositive call s j x y)
+    (let G (MrCompare D g (read s x) (read s y))
+    (let f (call MgBusy x y) (let st (McStateOf s j)
+      (run G
+        (fn same (McWordEq x y)
+          (same (fn a MsWord (MrCompare D g (read s x) (read s a)))
+            (MmCompared D g read s s x x (-> False False) (MmSameAddress D g read s x start live)
+              (fn f False f))))
+        (fn result (And (McMatch s j x y) (MgInspect st f))
+          (result G (fn hit (McMatch s j x y) test (MgInspect st f)
+            (MgInspectOk st f test G (MmCompareHit D g read s j x y start hit)
+              (fn computed f I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+                (ih x y computed I W C Q rules
+                  (fn k McTag a MsWord b MsWord cached (McHit s k a b)
+                    (MmHit D g read s k a b start cached I W C Q rules))))))))))))))
+
+; A successful state test after probing a bucket. These two proofs
+; discharge the full ordered-key requirement in MgRefine. The fresh
+; allocation case also transports the result to the caller's old
+; handles, using the one-step path obtained from the physical writes.
+(thm MgCheckedSlot
+  (Pi D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+    (-> (MmReach D g read s) (McLive s x) (MgRecursive D g read s call)
+        (McMatch s j x y) (MgInspect (McStateOf s j) (call McPending x y))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      start (MmReach D g read s) lx (McLive s x) ih (MgRecursive D g read s call)
+      match (McMatch s j x y) pass (MgInspect (McStateOf s j) (call McPending x y))
+    (let A (McMatch s j x y) (let B (MgInspect (McStateOf s j) (call McPending x y))
+      (MgRefine D g read s call j x y start lx ih
+        (inr (McWordEq x y) (And A B) (pair A B match pass)))))))
+(thm MgFromHit
+  (Pi D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord first MsWord
+    (-> (MmReach D g read s) (McLive s x) (MgRecursive D g read s call)
+        (RwEquiv key tag) (RwView m (RwArchive key) s) (RwLinks m Rw8 s) (RwPointer s first)
+        (RwSeek (m s) Rw8 (RwGateAt RwAGate tag x y McZero) first j)
+        (MgInspect (McStateOf s j) (call McPending x y))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord first MsWord
+      start (MmReach D g read s) lx (McLive s x) ih (MgRecursive D g read s call)
+      eq (RwEquiv key tag) view (RwView m (RwArchive key) s)
+      links (RwLinks m Rw8 s) ptr (RwPointer s first)
+      seek (RwSeek (m s) Rw8 (RwGateAt RwAGate tag x y McZero) first j)
+    (MgCheckedSlot D g read s call j x y start lx ih
+      (RwEquivHit m key s tag x y first j eq view links ptr seek))))
+(thm MgFreshPath
+  (Pi D KSig g KG read MsDecode m RwMemory s MsState t MsState j MsWord k McKey
+    (-> (RwAllocated m Rw8 s t j k) (McDecode read t) (MmPath D g read s t)))
+  (fn D KSig g KG read MsDecode m RwMemory s MsState t MsState j MsWord k McKey
+      allocated (RwAllocated m Rw8 s t j k) dec (McDecode read t)
+      P McInv old (P s) next (MxInductive (MmBasis D) g read P)
+    (next s t old (RwStep (MmBasis D) g read m Rw8 s t j k allocated dec))))
+(thm MgFromNew
+  (Pi D KSig g KG read MsDecode s MsState t MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord
+    (-> (MmReach D g read s) (McLive s x) (McLive s y) (MgRecursive D g read t call)
+        (RwEquiv key tag) (RwAllocated m Rw8 s t j (key tag x y McZero)) (McDecode read t)
+        (MgInspect (McStateOf t j) (call McPending x y))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState t MsState call MgCall j MsWord x MsWord y MsWord
+      m RwMemory key RwKey tag MsWord
+      start (MmReach D g read s) lx (McLive s x) ly (McLive s y) ih (MgRecursive D g read t call)
+      eq (RwEquiv key tag) new (RwAllocated m Rw8 s t j (key tag x y McZero)) dec (McDecode read t)
+      pass (MgInspect (McStateOf t j) (call McPending x y))
+    (let path (MgFreshPath D g read m s t j (key tag x y McZero) new dec)
+    (let live (McKeep s t (MxPrefixPath (MmBasis D) g read s t path) x lx)
+    (let stable (MmUnchanged D g read s t start path)
+    (let hit (left (McMatch t j x y) (McFlagEq (McStateOf t j) McEmpty)
+        (RwEquivNew m key s t tag x y j eq new))
+      (stable x lx (fn v KT (MrCompare D g v (read s y)))
+        (stable y ly (MrCompare D g (read t x))
+          (MgCheckedSlot D g read t call j x y (MmAfter D g read s t start path) live ih hit pass)))))))))

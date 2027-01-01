@@ -1,0 +1,380 @@
+// Source words and templates over them.
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+
+pub fn table() -> Table { Table { names:vec_new(), texts:vec_new() } }
+
+pub fn keep(list: &mut Vec<Vec<u8>>, word: Vec<u8>) -> Option<()> {
+    let size = list.len();
+    let room = vec_try_reserve(&mut list,1);
+    if !room || size == usize::MAX { return None; }
+    vec_push(&mut list,word);
+    if list.len() != size+1 { return None; }
+    Some(())
+}
+
+pub fn row(t: &Table, name: &[u8]) -> Option<usize> {
+    for i in 0usize..t.names.len() {
+        if i < t.texts.len() && equal(&t.names[i],&name) { return Some(i); }
+    }
+    None
+}
+
+pub fn put_row(t: &mut Table, name: &[u8], text: &[u8]) -> Option<()> {
+    let key = copy(&name)?;
+    let own = copy(&text)?;
+    if t.names.len() != t.texts.len() { return None; }
+    keep(&mut t.names,key)?;
+    keep(&mut t.texts,own)
+}
+
+pub fn no(why: &mut Vec<u8>, text: &[u8]) -> Option<usize> {
+    if why.len() != 0 { return None; }
+    for i in 0usize..text.len()
+        invariant why.len() >= 0
+    {
+        let room = vec_try_reserve(&mut why,1);
+        if !room { break; }
+        vec_push(&mut why,text[i]);
+    }
+    None
+}
+
+pub fn no_name(why: &mut Vec<u8>, head: &[u8], name: &[u8]) -> Option<usize> {
+    let text = concat(&head,&name)?;
+    no(&mut why,&text)
+}
+
+pub fn text(t: &Table, name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let at = match row(&t,&name) { Some(i) => i, None => usize::MAX, };
+    if at >= t.texts.len() || at >= t.names.len() {
+        no_name(&mut why,b"missing part ",&name)?;
+        return None;
+    }
+    copy(&t.texts[at])
+}
+
+fn wordlike(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn symbol(c: u8) -> bool {
+    (c >= 37 && c <= 47 && c != 39) || (c >= 58 && c <= 63) ||
+    c == 33 || c == 91 || c == 93 || c == 94 || (c >= 123 && c <= 126)
+}
+
+fn blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+
+pub fn spaces(text: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < text.len() && blank(text[i])
+        invariant i >= from
+        decreases text.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+pub fn stripped(text: &[u8]) -> Option<Vec<u8>> {
+    let from = spaces(&text,0);
+    if from >= text.len() { return Some(vec_new()); }
+    let mut end = text.len();
+    while end > from && blank(text[end-1])
+        invariant from <= end && end <= text.len()
+        decreases end
+    {
+        end -= 1;
+    }
+    copy(&text[from..end])
+}
+
+pub fn between(text: &[u8], head: &[u8], tail: &[u8], digits: bool) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant p <= text.len() && out.len() <= p
+        decreases text.len()-p
+    {
+        let at = find(&text,&head,p);
+        if at < p || at >= text.len() || head.len() == 0 || head.len() > text.len()-at { break; }
+        let from = at+head.len();
+        let mut end = from;
+        while end < text.len() && wordlike(text[end]) && (!digits || text[end] <= 57)
+            invariant from <= end && end <= text.len()
+            decreases text.len()-end
+        {
+            end += 1;
+        }
+        if end == from || !starts_with(&text[end..text.len()],&tail) { p = at+1; continue; }
+        let word = copy(&text[from..end])?;
+        keep(&mut out,word)?;
+        p = end;
+    }
+    Some(out)
+}
+
+pub fn commas(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let spans = std::byte_fields::split_ranges(&text,b",")?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let from = spans[i].start;
+        let to = spans[i].end;
+        if from > to || to > text.len() { return None; }
+        let part = copy(&text[from..to])?;
+        keep(&mut out,part)?;
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn single(list: &[Vec<u8>], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if list.len() == 0 { no(&mut why,b"not enough values to unpack (expected 1, got 0)")?; }
+    if list.len() != 1 { no(&mut why,b"too many values to unpack (expected 1)")?; return None; }
+    copy(&list[0])
+}
+
+// Two bytes that make one operator.
+fn pair(a: u8, b: u8) -> bool {
+    if a == b { return a == 60 || a == 62 || a == 61 || a == 124 || a == 38 || a == 43 || a == 45; }
+    if b == 62 { return a == 45; }
+    b == 61 && (a == 33 || a == 60 || a == 62 || a == 43 || a == 45 || a == 42 || a == 47
+        || a == 38 || a == 124 || a == 94 || a == 37)
+}
+
+// The end of blanks and comments, or None for an open comment.
+fn skipped(text: &[u8], from: usize) -> Option<usize>
+    ensures match result { Some(p) => from <= p, None => true, }
+{
+    let mut p = from;
+    while p < text.len()
+        invariant from <= p
+        decreases text.len()-p
+    {
+        let c = text[p];
+        if c == 32 || c == 9 || c == 10 || c == 13 { p += 1; continue; }
+        if c != 47 || text.len()-p < 2 { break; }
+        if text[p+1] == 47 {
+            let end = find(&text,b"\n",p);
+            if end <= p { return None; }
+            p = end;
+        } else if text[p+1] == 42 {
+            let end = find(&text,b"*/",p+2);
+            if end < p+2 || end >= text.len() || text.len()-end < 2 { return None; }
+            p = end+2;
+        } else { break; }
+    }
+    Some(p)
+}
+
+// The end of the C word at a position. The words are those of the C token
+// module in std. That module has open obligations at present.
+fn word_end(text: &[u8], from: usize) -> Option<usize>
+    requires from < text.len()
+    ensures match result { Some(end) => from < end && end <= text.len(), None => true, }
+{
+    let c = text[from];
+    if wordlike(c) {
+        let mut end = from+1;
+        while end < text.len() && wordlike(text[end])
+            invariant from < end && end <= text.len()
+            decreases text.len()-end
+        {
+            end += 1;
+        }
+        return Some(end);
+    }
+    if c == 34 {
+        let s = std::byte_fields::quoted(&text,from,34,92)?;
+        if s.next <= from || s.next > text.len() { return None; }
+        for i in from..s.next {
+            if i >= text.len() || text[i] == 10 || text[i] >= 128 { return None; }
+        }
+        return Some(s.next);
+    }
+    if !symbol(c) { return None; }
+    if text.len()-from < 2 || !pair(c,text[from+1]) { return Some(from+1); }
+    let shift = (c == 60 || c == 62) && c == text[from+1];
+    if shift && text.len()-from > 2 && text[from+2] == 61 { return Some(from+3); }
+    Some(from+2)
+}
+
+fn emitted(text: &[u8], why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> uses alloc
+    ensures match result { Some(words) => words.len() <= text.len(), None => true, }
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant p <= text.len() && out.len() <= p
+        decreases text.len()-p
+    {
+        let from = match skipped(&text,p) { Some(n) => n, None => usize::MAX, };
+        if from == usize::MAX { return invalid(&mut why); }
+        if from >= text.len() { break; }
+        let end = match word_end(&text,from) { Some(n) => n, None => usize::MAX, };
+        if end == usize::MAX { return invalid(&mut why); }
+        if from > end || end > text.len() { return None; }
+        let word = copy(&text[from..end])?;
+        keep(&mut out,word)?;
+        p = end;
+    }
+    Some(out)
+}
+
+fn invalid(why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> uses alloc
+    ensures match result { Some(_) => false, None => true, }
+{
+    no(&mut why,b"invalid compiler observations")?;
+    None
+}
+
+pub fn tokens(text: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> {
+    if c {
+        return emitted(&text,&mut why);
+    }
+    if find(&text,b"__placeholder",0) < text.len() { no(&mut why,b"unexpected token")?; }
+    let plain = std::source_text::replace_all(&text,b"?",b" __placeholder ")?;
+    let p = reader(&plain,false);
+    if p.error.len() != 0 { no(&mut why,&p.error)?; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..p.words.len()
+        invariant out.len() <= i
+    {
+        // The last word marks the end.
+        if i+1 >= p.words.len() { break; }
+        let word = copy(&p.words[i])?;
+        keep(&mut out,word)?;
+    }
+    if text.len() >= 0x100000000 || out.len() > 16*text.len() { return None; }
+    Some(out)
+}
+
+// Are the bytes from here on one or more digits?
+fn digits(word: &[u8], from: usize) -> bool {
+    if from >= word.len() { return false; }
+    for i in from..word.len() {
+        if word[i] < 48 || word[i] > 57 { return false; }
+    }
+    true
+}
+
+fn after(word: &[u8], head: &[u8]) -> usize
+    ensures result <= word.len()
+{
+    if head.len() <= word.len() && starts_with(&word,&head) && digits(&word,head.len()) { return head.len(); }
+    0
+}
+
+pub fn family(word: &[u8]) -> usize {
+    if word.len() < 4 { return 0; }
+    if word[0] == 122 {
+        let mut n = after(&word,b"zcbz3");
+        if n == 0 { n = after(&word,b"zgsz3"); }
+        if n == 0 { n = after(&word,b"zgaz3"); }
+        if n == 0 { n = after(&word,b"zghz3"); }
+        if n == 0 { n = after(&word,b"zuz3"); }
+        if n != 0 { return n; }
+        let at = std::source_text::find_last(&word,b"shadowz3");
+        if at < 2 || at >= word.len() || word.len()-at <= 8 || !digits(&word,at+8) { return 0; }
+        for i in 0usize..word.len() {
+            if !wordlike(word[i]) { return 0; }
+        }
+        return at+8;
+    }
+    let mut n = after(&word,b"case_");
+    if n == 0 { n = after(&word,b"cleanup_"); }
+    if n == 0 { n = after(&word,b"end_cleanup_"); }
+    if n == 0 { n = after(&word,b"end_function_"); }
+    if n == 0 { n = after(&word,b"end_block_exception_"); }
+    if n == 0 { n = after(&word,b"finish_match_"); }
+    if n == 0 { n = after(&word,b"for_start_"); }
+    if n == 0 { n = after(&word,b"for_end_"); }
+    if n == 0 { n = after(&word,b"loop_start_"); }
+    if n == 0 { n = after(&word,b"loop_end_"); }
+    n
+}
+
+// A letter, then a capital, then word characters.
+fn meta(word: &[u8], letter: u8) -> bool {
+    if word.len() < 2 { return false; }
+    if word[0] != letter || word[1] < 65 || word[1] > 90 { return false; }
+    for i in 0usize..word.len() {
+        if !wordlike(word[i]) { return false; }
+    }
+    true
+}
+
+fn index(word: &[u8]) -> bool {
+    if word.len() == 0 || word.len() > 2 || !digits(&word,0) { return false; }
+    word.len() == 1 || word[0] != 48
+}
+
+fn operand(word: &[u8]) -> bool {
+    if word.len() == 0 { return false; }
+    if word[0] >= 48 && word[0] <= 57 { return false; }
+    for i in 0usize..word.len() {
+        if !wordlike(word[i]) { return false; }
+    }
+    true
+}
+
+pub fn held(list: &[Vec<u8>], word: &[u8]) -> bool {
+    for i in 0usize..list.len() {
+        if equal(&list[i],&word) { return true; }
+    }
+    false
+}
+
+fn different(want: &[u8], got: &[u8], why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let head = concat(b"expected ",&want)?;
+    let middle = concat(&head,b", found ")?;
+    no_name(&mut why,&middle,&got)
+}
+
+fn bind(bound: &mut Table, used: &mut Vec<Vec<u8>>, want: &[u8], got: &[u8], c: bool, why: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let known = match row(&bound,&want) { Some(at) => at, None => usize::MAX, };
+    let head = if c { family(&want) } else { 0 };
+    if head != 0 {
+        let other = family(&got);
+        if other != head || head > want.len() || !starts_with(&got,&want[0..head]) {
+            no_name(&mut why,b"wrong generated name family ",&got)?;
+        }
+        if known == usize::MAX {
+            if held(&used,&got) { no_name(&mut why,b"captured label or temporary ",&got)?; }
+            let own = copy(&got)?;
+            keep(&mut used,own)?;
+        }
+    } else if meta(&want,110) {
+        if !index(&got) { no_name(&mut why,b"invalid index ",&got)?; }
+    } else if meta(&want,118) {
+        if !operand(&got) { no(&mut why,b"bad register operand")?; }
+    } else {
+        if !equal(&want,&got) { different(&want,&got,&mut why)?; }
+        return Some(());
+    }
+    if known < bound.texts.len() {
+        if !equal(&bound.texts[known],&got) { no_name(&mut why,b"inconsistent binding of ",&want)?; }
+        return Some(());
+    }
+    put_row(&mut bound,&want,&got)
+}
+
+pub fn recognize(wanted: &[u8], body: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Table> {
+    let left = tokens(&wanted,c,&mut why)?;
+    let right = tokens(&body,c,&mut why)?;
+    if left.len() != right.len() { no(&mut why,b"unexpected statement or operand")?; }
+    let mut bound = table();
+    let mut used: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        bind(&mut bound,&mut used,&left[i],&right[i],c,&mut why)?;
+    }
+    if wanted.len() >= 0x100000000 || bound.names.len() > 16*wanted.len() { return None; }
+    Some(bound)
+}

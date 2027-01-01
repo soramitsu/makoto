@@ -1,0 +1,52 @@
+; A compact handle encodes a row's word offset. Only offsets
+; below the used length must round-trip through the word codec.
+(def FvAddr (-> RwAddr JfAddr RwAddr)
+  (fn word RwAddr at JfAddr i BiI (word (at i BiZ))))
+(def FvView (-> RwMemory MsState RwAddr JfAddr BiI RwAddr Prop)
+  (fn m RwMemory S MsState word RwAddr at JfAddr N BiI F RwAddr
+    (let addr (FvAddr word at)
+      (And (RwLayout S addr N) (FvRows m S addr at N F)))))
+(thm FvPointer
+  (Pi word RwAddr idx JwIndex at JfAddr N BiI n BiI t MsWord
+    (-> (JfStride at IaEight) (JwRange word idx (at N BiZ))
+        (BiLt n N) (McWordEq (FvAddr word at n) t) (BiEq (idx t) (at n BiZ))))
+  (fn word RwAddr idx JwIndex at JfAddr N BiI n BiI t MsWord
+      stride (JfStride at IaEight) range (JwRange word idx (at N BiZ))
+      lt (BiLt n N) eq (McWordEq (FvAddr word at n) t)
+    (let small (BlBefore Pk1 IaEight (BlBefore Pk2 IaEight (BlBefore Pk3 IaEight
+          (BlBefore Pk4 IaEight (BlBefore Pk5 IaEight (BlBefore Pk6 IaEight
+            (BlBefore Pk7 IaEight (BiSelf IaEight))))))))
+      (eq (fn z MsWord (BiEq (idx z) (at n BiZ)))
+        (range (at n BiZ)
+          (JfEarlier at IaEight n BiZ N BiZ stride lt small (BiSelf BiZ)))))))
+(thm FvEdit
+  (-> BiInj BiSep (Pi m RwMemory S MsState U MsState word RwAddr idx JwIndex at JfAddr
+      N BiI F RwAddr t MsWord pos BiI v MsWord G RwAddr
+    (-> (JfStride at IaEight) (BiNat N) (JwRange word idx (at N BiZ))
+        (FvView m S word at N F) (FvView m U word at N G)
+        (McLive S t) (PdPlus (idx t) Pk6 pos) (FvStore F (at N BiZ) pos v G)
+        (And (BiLt pos (at N BiZ)) (And (IcDomain S U) (IcWrite m S U t v))))))
+  (fn inj BiInj sep BiSep m RwMemory S MsState U MsState word RwAddr idx JwIndex at JfAddr
+      N BiI F RwAddr t MsWord pos BiI v MsWord G RwAddr
+      stride (JfStride at IaEight) size (BiNat N) range (JwRange word idx (at N BiZ))
+      pre (FvView m S word at N F) post (FvView m U word at N G)
+      live (McLive S t) plus (PdPlus (idx t) Pk6 pos) store (FvStore F (at N BiZ) pos v G)
+    (let addr (FvAddr word at)
+    (let layout (left (RwLayout S addr N) (FvRows m S addr at N F) pre)
+    (let end (left (RwLayout U addr N) (FvRows m U addr at N G) post)
+    (let old (right (RwLayout S addr N) (FvRows m S addr at N F) pre)
+    (let new (right (RwLayout U addr N) (FvRows m U addr at N G) post)
+    (let bound (BiLt pos (at N BiZ))
+    (let result (And (IcDomain S U) (IcWrite m S U t v))
+      (mp (McLive S t) (RwBefore addr N t) (layout t) live (And bound result)
+        (fn n BiI lt (BiLt n N) eq (McWordEq (addr n) t)
+          (let base (FvPointer word idx at N n t stride range lt eq)
+          (let sum (base (fn u BiI (PdPlus u Pk6 pos)) plus)
+            (FvFinite inj sep at N n F pos v G stride size lt sum store (And bound result)
+              (fn fits bound change (FvUpdate at N n F v G)
+                (pair bound result fits
+                  (pair (IcDomain S U) (IcWrite m S U t v)
+                    (IcLayout S U addr N layout end)
+                    (eq (fn j MsWord (IcWrite m S U j v))
+                      (FvWrite inj sep m S U addr at N n F v G
+                        size lt layout old new change)))))))))))))))))))

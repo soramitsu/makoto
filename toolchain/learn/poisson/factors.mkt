@@ -1,0 +1,104 @@
+// Poisson rates with a known positive offset per group and multiplicative
+// categorical factors. Level zero is the reference for every factor.
+// Sufficient statistics are the trial count and event count per group.
+// All arithmetic on encoded binary64 values goes through real.mkt.
+pub const LEVELS: usize = 32;
+const ONE: u64 = 0x3ff0000000000000;
+const MAX_TRIALS: u64 = 4503599627370496;
+
+fn bounded(x: u64) -> bool { x >= (963u64 << 52) && x <= (1083u64 << 52) }
+
+// The first weight is the intercept. Each further block of LEVELS entries
+// belongs to one column of the row-major category table. Stop if a factor
+// or the intercept would be outside [2^-60, 2^60].
+pub fn fit(trials: &[u64], hits: &[u64], offset: &[u64], levels: &[u64],
+           strength: u64, w: &mut [u64]) -> Option<usize> uses alloc {
+    let n = trials.len();
+    if n == 0 || n != hits.len() || n != offset.len() || levels.len() % n != 0 { return None; }
+    let k = levels.len() / n;
+    if k == 0 || k > 8 || w.len() != 1 + k * LEVELS || strength == 0 || strength > 1000000 {
+        return None;
+    }
+    let prior = real::f(strength as usize);
+    let mut expected: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut expected, n) { return None; }
+    let mut observed = [0u64; 257];
+    let mut total = 0u64;
+    for i in 0usize..n {
+        if trials[i] == 0 || trials[i] > MAX_TRIALS - total || hits[i] > trials[i] || !bounded(offset[i]) {
+            return None;
+        }
+        total += trials[i];
+        observed[0] += hits[i];
+        vec_push(&mut expected, real::mul(real::f(trials[i] as usize), offset[i]));
+        for j in 0usize..k {
+            let x = levels[i * k + j];
+            if x >= LEVELS as u64 { return None; }
+            observed[1 + j * LEVELS + x as usize] += hits[i];
+        }
+    }
+    if observed[0] == 0 { return None; }
+    for a in 0usize..w.len() { w[a] = ONE; }
+    let epsilon = real::frac(1, 1000000000);
+    // Each step maximizes the conditional likelihood for an entire factor.
+    // A Gamma(1+strength, strength) prior pulls rare levels toward unity.
+    for pass in 0usize..4096 {
+        let mut change = 0u64;
+        for j in 0usize..k + 1 {
+            let intercept = j == 0;
+            let mut due = [0u64; 32];
+            let mut ratio = [ONE; 32];
+            for i in 0usize..n {
+                let x = if intercept { 0usize } else { levels[i * k + j - 1] as usize };
+                due[x] = real::add(due[x], expected[i]);
+            }
+            let start = if intercept { 0usize } else { 1usize };
+            let end = if intercept { 1usize } else { LEVELS };
+            for x in start..end {
+                if due[x] != 0 {
+                    let a = if intercept { 0usize } else { 1 + (j - 1) * LEVELS + x };
+                    let penalty = if intercept { 0u64 } else { prior };
+                    let count = real::add(real::f(observed[a] as usize), penalty);
+                    let exposure = real::add(real::div(due[x], w[a]), penalty);
+                    let next = real::div(count, exposure);
+                    if !bounded(next) { return None; }
+                    ratio[x] = real::div(next, w[a]);
+                    w[a] = next;
+                    change = real::max(change, real::abs(real::sub(ratio[x], ONE)));
+                }
+            }
+            for i in 0usize..n {
+                let x = if intercept { 0usize } else { levels[i * k + j - 1] as usize };
+                expected[i] = real::mul(expected[i], ratio[x]);
+            }
+        }
+        if change < epsilon { return Some(pass + 1); }
+    }
+    None
+}
+
+#[test]
+fn exposure_and_reference_level() uses alloc {
+    let e = [10u64, 10];
+    let y = [1u64, 2];
+    let f = [0u64, 1];
+    let offsets = [ONE, real::f(2)];
+    let mut w = [0u64; 33];
+    match fit(&e, &y, &offsets, &f, 2, &mut w) { Some(_) => {}, None => { assert false; }, }
+    assert real::abs(real::sub(w[0], real::frac(1, 10))) < real::frac(1, 1000000);
+    assert w[1] == ONE && w[32] == ONE;
+    assert real::abs(real::sub(w[2], ONE)) < real::frac(1, 1000000);
+}
+
+#[test]
+fn refused_designs() uses alloc {
+    let e = [3u64];
+    let y = [1u64];
+    let zero = [0u64];
+    let high = [32u64];
+    let mut w = [0u64; 33];
+    let offsets = [ONE];
+    match fit(&e, &zero, &offsets, &y, 2, &mut w) { Some(_) => { assert false; }, None => {}, }
+    match fit(&e, &y, &offsets, &high, 2, &mut w) { Some(_) => { assert false; }, None => {}, }
+    match fit(&e, &y, &zero, &y, 2, &mut w) { Some(_) => { assert false; }, None => {}, }
+}

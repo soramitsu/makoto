@@ -1,0 +1,554 @@
+const BUDGET: usize = 64;
+const ROWS: usize = 256;
+const SEEDS: usize = 16;
+const WIDTH: usize = 22;
+const FIELDS: usize = 12;
+
+// Training sizes. No held-out size is evaluated until the rows are frozen.
+fn training(i: usize) -> usize { let p = [11usize,13,17,19]; p[i] }
+fn unseen(i: usize) -> usize {
+    let p = [23usize,29,31,37,41,43,61,83,101,127,163,199];
+    p[i]
+}
+
+fn number(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+fn ratio(size: usize, n: usize) uses io { number(size); number(size*1000/n); }
+
+struct Exact { size: usize, valid: bool }
+
+// Exact optimum inside one repeated hyperbola. The set is checked directly.
+fn single(p: usize, a: usize, b: usize, k: usize) -> Exact uses alloc {
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    let tiles = curves::repeated(a,b,k);
+    curves::points(p,&tiles,&mut xs,&mut ys);
+    let mut chosen: Vec<usize> = vec_new();
+    let size = pairing::maximum(2*p,&xs,&ys,&mut chosen);
+    let keptx = plane::select(&xs,&chosen);
+    let kepty = plane::select(&ys,&chosen);
+    Exact { size: size, valid: keptx.len() == size && check::accepts(2*p,&keptx,&kepty) }
+}
+
+// One hyperbola (x+a)(y+b) = k over all offsets and constants mod p.
+pub fn barrier() uses io, alloc {
+    print_str("p,n,curves,no_shift_best,per_mille,half_shift,per_mille,all_best,per_mille,attained_by,all_worst,count_bound,per_mille");
+    println();
+    for i in 0usize..4 {
+        let p = training(i);
+        let mut count = 0usize;
+        let mut centred = 0usize;
+        let mut best = 0usize;
+        let mut times = 0usize;
+        let mut worst = 4*p;
+        for a in 0usize..p {
+            for b in 0usize..p {
+                for k in 1usize..p {
+                    let found = single(p,a,b,k);
+                    assert found.valid;
+                    count += 1;
+                    if a == 0 && b == 0 && found.size > centred { centred = found.size; }
+                    if found.size > best { best = found.size; times = 0; }
+                    if found.size == best { times += 1; }
+                    if found.size < worst { worst = found.size; }
+                }
+            }
+        }
+        let shifted = single(p,0,curves::half(4,p),1);
+        assert shifted.valid;
+        print_uint(p as u64);
+        number(2*p);
+        number(count);
+        ratio(centred,2*p);
+        ratio(shifted.size,2*p);
+        ratio(best,2*p);
+        number(times);
+        number(worst);
+        ratio(3*(p-1)+2,2*p);
+        println();
+    }
+}
+
+pub struct Size { pub start: usize, pub kept: usize, pub filled: usize }
+
+// Both sets are checked by the independent verifier before being counted.
+fn measure(p: usize, row: &[usize], extend: bool) -> Size uses alloc {
+    let mut tiles = [0usize;12];
+    curves::residues(p,&row,&mut tiles);
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    curves::points(p,&tiles,&mut xs,&mut ys);
+    let mut alive: Vec<usize> = vec_new();
+    let kept = plane::prune(&xs,&ys,&mut alive);
+    finish(p,&xs,&ys,&alive,kept,extend)
+}
+
+fn finish(p: usize, xs: &[usize], ys: &[usize], alive: &[usize],
+          kept: usize, extend: bool) -> Size uses alloc {
+    let mut keptx = plane::select(&xs,&alive);
+    let mut kepty = plane::select(&ys,&alive);
+    assert keptx.len() == kept && check::accepts(2*p,&keptx,&kepty);
+    let mut added = 0usize;
+    if extend {
+        added = plane::fill(2*p,&mut keptx,&mut kepty);
+        assert keptx.len() == kept+added && check::accepts(2*p,&keptx,&kepty);
+    }
+    Size { start: xs.len(), kept: kept, filled: kept+added }
+}
+
+// Points short of the trivial bound 2n = 4p, over the training sizes only.
+fn cost(row: &[usize]) -> usize uses alloc {
+    let mut sum = 0usize;
+    for i in 0usize..4 {
+        let p = training(i);
+        let found = measure(p,&row,false);
+        sum += 4*p-found.kept;
+    }
+    sum
+}
+
+fn below(rng: &mut [u64], n: usize) -> usize {
+    (history::word(&mut rng)%(n as u64)) as usize
+}
+
+fn alike(row: &[usize], s: usize, t: usize) -> bool {
+    row[3*s] == row[3*t] && row[3*s+1] == row[3*t+1] && row[3*s+2] == row[3*t+2]
+}
+
+// Pattern 0 repeats one curve, 1 pairs diagonal tiles, 2 pairs the two tiles
+// in each row of tiles, 3 draws four curves independently.
+fn propose(rng: &mut [u64], pattern: usize, row: &mut [usize]) {
+    for t in 0usize..4 {
+        let mut from = t;
+        if pattern == 0 { from = 0; }
+        if pattern == 1 && t >= 2 { from = 3-t; }
+        if pattern == 2 { from = 2*(t/2); }
+        if from == t {
+            row[3*t] = below(&mut rng,7);
+            row[3*t+1] = below(&mut rng,7);
+            row[3*t+2] = below(&mut rng,8);
+        } else {
+            for j in 0usize..3 { row[3*t+j] = row[3*from+j]; }
+        }
+    }
+}
+
+fn distinct(row: &[usize]) -> bool {
+    for s in 0usize..4 {
+        for t in 0usize..s { if alike(&row,s,t) { return false; } }
+    }
+    true
+}
+
+// Same numbering as propose, with every remaining arrangement as 3.
+fn shape(row: &[usize]) -> usize {
+    let diagonal = alike(&row,0,3) && alike(&row,1,2);
+    let level = alike(&row,0,1) && alike(&row,2,3);
+    if diagonal && level { return 0; }
+    if diagonal { return 1; }
+    if level { return 2; }
+    3
+}
+
+// Rows are distinct as parameter vectors. In separate mode every row has
+// four different curves, which excludes the repeated hyperbola.
+fn domain(rng: &mut [u64], count: usize, separate: bool) -> Vec<usize> uses alloc {
+    let mut rows: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows,count*FIELDS);
+    let mut row = [0usize;12];
+    while rows.len() < count*FIELDS {
+        let pattern = if separate { 3usize } else { below(&mut rng,4) };
+        propose(&mut rng,pattern,&mut row);
+        if separate && !distinct(&row) { continue; }
+        let mut seen = false;
+        for i in 0usize..rows.len()/FIELDS {
+            let mut same = true;
+            for j in 0usize..FIELDS { if rows[i*FIELDS+j] != row[j] { same = false; break; } }
+            if same { seen = true; break; }
+        }
+        if seen { continue; }
+        for j in 0usize..FIELDS { vec_push(&mut rows,row[j]); }
+    }
+    rows
+}
+
+// Offsets contribute their value and whether they are half integers.
+fn describe(rows: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let count = rows.len()/FIELDS;
+    assert vec_try_reserve(&mut out,count*WIDTH);
+    for i in 0usize..count {
+        let at = i*FIELDS;
+        for t in 0usize..4 {
+            vec_push(&mut out,rows[at+3*t]);
+            vec_push(&mut out,rows[at+3*t]%2);
+            vec_push(&mut out,rows[at+3*t+1]);
+            vec_push(&mut out,rows[at+3*t+1]%2);
+            vec_push(&mut out,rows[at+3*t+2]);
+        }
+        vec_push(&mut out,if alike(&rows[at..at+FIELDS],0,3) { 1usize } else { 0usize });
+        vec_push(&mut out,if alike(&rows[at..at+FIELDS],0,1) { 1usize } else { 0usize });
+    }
+    out
+}
+
+// The policy sees only the costs it has queried. First minimum wins.
+fn search(rows: &[usize], budget: usize, adaptive: bool, rng: &mut [u64],
+          queried: &mut Vec<usize>, measured: &mut Vec<usize>) -> usize uses alloc {
+    let count = rows.len()/FIELDS;
+    let mut features: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let described = describe(&rows);
+    assert vec_try_reserve(&mut features,described.len()) && vec_try_reserve(&mut costs,budget);
+    for i in 0usize..described.len() { vec_push(&mut features,described[i] as u128); }
+    let mut p = pool::new(&features,WIDTH);
+    let mut order: Vec<usize> = vec_new();
+    let mut best = 0usize;
+    assert vec_try_reserve(&mut order,count);
+    assert vec_try_reserve(&mut queried,budget) && vec_try_reserve(&mut measured,budget);
+    for i in 0usize..count { vec_push(&mut order,i); }
+    let mut high = 0u128;
+    for i in 0usize..budget {
+        let mut id = count;
+        if adaptive {
+            match pool::next(&mut p,&features,&costs,best,high) {
+                Some(value) => { id = value; }
+                None => {}
+            }
+        } else if i < count {
+            let j = i+below(&mut rng,count-i);
+            id = order[j];
+            order[j] = order[i];
+            order[i] = id;
+        }
+        if id == count { break; }
+        let value = cost(&rows[id*FIELDS..id*FIELDS+FIELDS]);
+        vec_push(&mut queried,id);
+        vec_push(&mut costs,value as u128);
+        vec_push(&mut measured,value);
+        if (value as u128) < costs[best] { best = i; }
+        if value as u128 > high { high = value as u128; }
+    }
+    best
+}
+
+fn show(row: &[usize]) uses io {
+    for t in 0usize..4 {
+        if t != 0 { print_str(" "); }
+        for j in 0usize..3 {
+            let v = row[3*t+j];
+            let base = if j == 2 { 4usize } else { 3usize };
+            if j == 0 { print_str("("); } else { print_str(" "); }
+            if v < base { print_str("-"); }
+            let mut size = if v < base { base-v } else { v-base };
+            if j == 2 && v >= base { size += 1; }
+            if j < 2 && size == 2 { print_uint(1u64); continue; }
+            print_uint(size as u64);
+            if j < 2 && size != 0 { print_str("/2"); }
+        }
+        print_str(")");
+    }
+}
+
+// Compare both policies on SEEDS pools, then freeze the best row of each.
+fn compete(separate: bool, frozen: &mut Vec<usize>) uses io, alloc {
+    let mut lowest = [0usize,0];
+    let mut sums = [0usize,0,0];
+    let mut wins = [0usize,0,0];
+    let mut reached = [0usize,0];
+    let mut tally = [0usize,0,0,0];
+    let mut least = [usize::MAX,usize::MAX,usize::MAX,usize::MAX];
+    let base = frozen.len();
+    assert vec_try_reserve(&mut frozen,2*FIELDS);
+    for j in 0usize..2*FIELDS { vec_push(&mut frozen,0usize); }
+    for seed in 0usize..SEEDS {
+        let mut rng = [0x6e6f2d7468726565 +% (seed as u64)];
+        let rows = domain(&mut rng,ROWS,separate);
+        let mut pair = [0usize,0];
+        for policy in 0usize..2 {
+            let mut draws = [0x72616e646f6d +% (seed as u64)];
+            let mut queried: Vec<usize> = vec_new();
+            let mut costs: Vec<usize> = vec_new();
+            let best = search(&rows,BUDGET,policy == 0,&mut draws,&mut queried,&mut costs);
+            assert costs.len() == BUDGET;
+            let value = costs[best];
+            pair[policy] = value;
+            sums[policy] += value;
+            if seed == 0 || value < lowest[policy] {
+                lowest[policy] = value;
+                let at = queried[best]*FIELDS;
+                for j in 0usize..FIELDS { frozen[base+policy*FIELDS+j] = rows[at+j]; }
+            }
+        }
+        // Hindsight only. Neither policy can use the pool minimum.
+        let mut floor = usize::MAX;
+        for i in 0usize..ROWS {
+            let value = cost(&rows[i*FIELDS..i*FIELDS+FIELDS]);
+            if value < floor { floor = value; }
+            let kind = shape(&rows[i*FIELDS..i*FIELDS+FIELDS]);
+            tally[kind] += 1;
+            if value < least[kind] { least[kind] = value; }
+        }
+        sums[2] += floor;
+        for policy in 0usize..2 { if pair[policy] == floor { reached[policy] += 1; } }
+        if pair[0] < pair[1] { wins[0] += 1; }
+        if pair[0] == pair[1] { wins[1] += 1; }
+        if pair[0] > pair[1] { wins[2] += 1; }
+        if separate { print_str("distinct"); } else { print_str("mixed"); }
+        number(seed);
+        number(pair[0]);
+        number(pair[1]);
+        number(floor);
+        println();
+    }
+    print_str("# ");
+    if separate { print_str("distinct"); } else { print_str("mixed"); }
+    print_str(" sums learned,random,pool_best");
+    for j in 0usize..3 { number(sums[j]); }
+    print_str(" learned lower,equal,higher");
+    for j in 0usize..3 { number(wins[j]); }
+    print_str(" reached pool best");
+    for j in 0usize..2 { number(reached[j]); }
+    println();
+    print_str("# rows,lowest_cost by pattern");
+    if tally[0] != 0 { print_str(" repeated"); number(tally[0]); number(least[0]); }
+    if tally[1] != 0 { print_str(" diagonal_pairs"); number(tally[1]); number(least[1]); }
+    if tally[2] != 0 { print_str(" row_pairs"); number(tally[2]); number(least[2]); }
+    if tally[3] != 0 { print_str(" other"); number(tally[3]); number(least[3]); }
+    println();
+}
+
+fn heldout(frozen: &[usize]) uses io, alloc {
+    print_str("p,n,set,start,kept,per_mille,filled,per_mille");
+    println();
+    for i in 0usize..12 {
+        let p = unseen(i);
+        let n = 2*p;
+        for s in 0usize..2 {
+            let found = single(p,0,if s == 0 { 0usize } else { curves::half(4,p) },1);
+            assert found.valid;
+            print_uint(p as u64);
+            number(n);
+            if s == 0 { print_str(",single_no_shift_exact"); } else { print_str(",single_half_shift_exact"); }
+            number(4*(p-1));
+            ratio(found.size,n);
+            print_str(",,");
+            println();
+        }
+        for s in 0usize..frozen.len()/FIELDS {
+            let size = measure(p,&frozen[s*FIELDS..s*FIELDS+FIELDS],true);
+            print_uint(p as u64);
+            number(n);
+            if s == 0 { print_str(",mixed_learned"); }
+            if s == 1 { print_str(",mixed_random"); }
+            if s == 2 { print_str(",distinct_learned"); }
+            if s == 3 { print_str(",distinct_random"); }
+            number(size.start);
+            ratio(size.kept,n);
+            ratio(size.filled,n);
+            println();
+        }
+        // Row-order filling of an empty grid shows what the fill step does alone.
+        let mut xs: Vec<usize> = vec_new();
+        let mut ys: Vec<usize> = vec_new();
+        let added = plane::fill(n,&mut xs,&mut ys);
+        assert check::accepts(n,&xs,&ys);
+        print_uint(p as u64);
+        number(n);
+        print_str(",fill_only,0,0,0");
+        ratio(added,n);
+        println();
+    }
+}
+
+pub fn families() uses io, alloc {
+    let mut frozen: Vec<usize> = vec_new();
+    print_str("pool,seed,learned64,random64,pool_best");
+    println();
+    compete(false,&mut frozen);
+    compete(true,&mut frozen);
+    for s in 0usize..4 {
+        if s < 2 { print_str("# mixed "); } else { print_str("# distinct "); }
+        if s%2 == 0 { print_str("learned "); } else { print_str("random "); }
+        show(&frozen[s*FIELDS..s*FIELDS+FIELDS]);
+        println();
+    }
+    heldout(&frozen);
+}
+
+// Repeat the original mixed pools in seed order. Only two distinct curves
+// repeated across each row qualify. Freeze the first training-cost minimum.
+fn freeze_pairs(frozen: &mut Vec<usize>) -> [usize;5] uses alloc {
+    let mut count = 0usize;
+    let mut best = usize::MAX;
+    let mut ties = 0usize;
+    let mut seed_id = 0usize;
+    let mut index = 0usize;
+    for seed in 0usize..SEEDS {
+        let mut rng = [0x6e6f2d7468726565 +% (seed as u64)];
+        let rows = domain(&mut rng,ROWS,false);
+        for i in 0usize..ROWS {
+            let at = i*FIELDS;
+            if shape(&rows[at..at+FIELDS]) != 2 { continue; }
+            count += 1;
+            let value = cost(&rows[at..at+FIELDS]);
+            if value < best {
+                best = value;
+                seed_id = seed;
+                index = i;
+                ties = 0;
+            }
+            if value == best {
+                assert vec_try_reserve(&mut frozen,FIELDS);
+                for j in 0usize..FIELDS {
+                    let ix = ties*FIELDS+j;
+                    if ix == frozen.len() { vec_push(&mut frozen,rows[at+j]); }
+                    else { frozen[ix] = rows[at+j]; }
+                }
+                ties += 1;
+            }
+        }
+    }
+    assert ties > 0 && shape(&frozen[0..FIELDS]) == 2;
+    [count,best,ties,seed_id,index]
+}
+
+// Exact only on this repeated curve, before the common row-order fill.
+fn half_exact(p: usize) -> Size uses alloc {
+    let tiles = curves::repeated(0,curves::half(4,p),1);
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    curves::points(p,&tiles,&mut xs,&mut ys);
+    let mut chosen: Vec<usize> = vec_new();
+    let kept = pairing::maximum(2*p,&xs,&ys,&mut chosen);
+    finish(p,&xs,&ys,&chosen,kept,true)
+}
+
+pub fn row_pairs() uses io, alloc {
+    let mut rows: Vec<usize> = vec_new();
+    let stats = freeze_pairs(&mut rows);
+    print_str("# count,cost,ties,seed,index");
+    for j in 0usize..5 { number(stats[j]); }
+    println();
+    for t in 0usize..stats[2] {
+        print_str("# row_pairs_"); print_uint((t+1) as u64); print_str(" ");
+        show(&rows[t*FIELDS..t*FIELDS+FIELDS]); println();
+    }
+    let half = curves::repeated(3,4,4);
+    print_str("# half_shift "); show(&half); println();
+    print_str("p,n,set,start,kept,kept_per_mille,filled,filled_per_mille"); println();
+    let mut kept = [0usize;3];
+    let mut filled = [0usize;3];
+    let mut total = 0usize;
+    for i in 0usize..12 {
+        let p = unseen(i);
+        let n = 2*p;
+        total += n;
+        for s in 0usize..3 {
+            let found = if s == 0 { measure(p,&rows[0..FIELDS],true) }
+                else if s == 1 { measure(p,&half,true) }
+                else { half_exact(p) };
+            kept[s] += found.kept;
+            filled[s] += found.filled;
+            print_uint(p as u64); number(n);
+            if s == 0 { print_str(",row_pairs_1"); }
+            if s == 1 { print_str(",half_greedy"); }
+            if s == 2 { print_str(",half_exact"); }
+            number(found.start); ratio(found.kept,n); ratio(found.filled,n); println();
+        }
+        // Sensitivity only. The first minimum above stays the primary choice.
+        for t in 1usize..stats[2] {
+            let found = measure(p,&rows[t*FIELDS..t*FIELDS+FIELDS],true);
+            print_uint(p as u64); number(n);
+            print_str(",row_pairs_"); print_uint((t+1) as u64);
+            number(found.start); ratio(found.kept,n); ratio(found.filled,n); println();
+        }
+    }
+    print_str("# sum_n,pairs_kept,pairs_filled,greedy_kept,greedy_filled,exact_kept,exact_filled");
+    number(total);
+    for j in 0usize..3 { number(kept[j]); number(filled[j]); }
+    println();
+}
+
+#[test]
+fn first_pair_minimum_and_common_fill() uses alloc {
+    let mut row: Vec<usize> = vec_new();
+    let stats = freeze_pairs(&mut row);
+    assert stats[0] == 1036 && stats[1] == 76 && stats[2] == 3;
+    assert stats[3] == 6 && stats[4] == 106;
+    let expected = [2usize,5,3,2,5,3,2,3,4,2,3,4];
+    for i in 0usize..FIELDS { assert row[i] == expected[i]; }
+    for t in 0usize..stats[2] {
+        assert cost(&row[t*FIELDS..t*FIELDS+FIELDS]) == stats[1];
+        assert shape(&row[t*FIELDS..t*FIELDS+FIELDS]) == 2;
+    }
+    let half = curves::repeated(3,4,4);
+    assert shape(&half) == 0 && cost(&half) == 72;
+    let p = unseen(0);
+    let pair = measure(p,&row[0..FIELDS],true);
+    let greedy = measure(p,&half,true);
+    let exact = half_exact(p);
+    assert pair.kept == 59 && pair.filled == 64;
+    assert greedy.kept == exact.kept && greedy.kept == 66;
+    // Equal cardinality does not imply equal extensions.
+    assert greedy.filled == 72 && exact.filled == 73;
+}
+
+#[test]
+fn policies_stop_and_never_repeat() uses alloc {
+    let mut rng = [7u64];
+    let rows = domain(&mut rng,9,false);
+    assert rows.len() == 9*FIELDS;
+    for policy in 0usize..2 {
+        // An exhausted pool ends the run before the budget.
+        let mut all: Vec<usize> = vec_new();
+        let mut costs: Vec<usize> = vec_new();
+        let best = search(&rows,20,policy == 0,&mut rng,&mut all,&mut costs);
+        assert all.len() == 9 && costs.len() == 9;
+        for i in 0usize..9 {
+            for j in 0usize..i { assert all[i] != all[j]; }
+            let at = all[i]*FIELDS;
+            assert cost(&rows[at..at+FIELDS]) == costs[i];
+            assert costs[best] <= costs[i];
+        }
+        let mut some: Vec<usize> = vec_new();
+        let mut few: Vec<usize> = vec_new();
+        assert search(&rows,4,policy == 0,&mut rng,&mut some,&mut few) < 4;
+        assert some.len() == 4 && few.len() == 4;
+        let mut none: Vec<usize> = vec_new();
+        let mut free: Vec<usize> = vec_new();
+        assert search(&rows,0,policy == 0,&mut rng,&mut none,&mut free) == 0;
+        assert none.len() == 0 && free.len() == 0;
+    }
+}
+
+#[test]
+fn separate_pools_exclude_shared_curves() uses alloc {
+    let mut rng = [11u64];
+    let rows = domain(&mut rng,40,true);
+    for i in 0usize..40 { assert distinct(&rows[i*FIELDS..i*FIELDS+FIELDS]); }
+    let mut row = [0usize;12];
+    for pattern in 0usize..3 {
+        propose(&mut rng,pattern,&mut row);
+        assert !distinct(&row) && (shape(&row) == pattern || shape(&row) == 0);
+    }
+    propose(&mut rng,1,&mut row);
+    assert alike(&row,0,3) && alike(&row,1,2);
+    propose(&mut rng,2,&mut row);
+    assert alike(&row,0,1) && alike(&row,2,3);
+}
+
+#[test]
+fn half_shift_beats_no_shift() uses alloc {
+    for i in 0usize..4 {
+        let p = training(i);
+        let centred = single(p,0,0,1);
+        let shifted = single(p,0,curves::half(4,p),1);
+        assert centred.valid && shifted.valid;
+        assert centred.size < shifted.size && shifted.size <= 3*(p-1)+2;
+        // Greedy deletion cannot exceed the exact optimum in the family.
+        let row = [3usize,4,4,3,4,4,3,4,4,3,4,4];
+        let greedy = measure(p,&row,false);
+        assert greedy.start == 4*(p-1) && greedy.kept <= shifted.size;
+    }
+}

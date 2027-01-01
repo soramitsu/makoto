@@ -1,0 +1,88 @@
+use ml_buffer::Buffer;
+use ml_explore_profile::Role;
+use ml_explore_values::{levels, numbers, sampled};
+use ml_explore_words::{LONGEST, shown};
+use ml_texts::{append, none};
+use ml_vec::{copied, extend};
+
+/// The bytes of the name of a column.
+fn name_of(t: &Table, c: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if c < t.columns.len() { copied(&t.columns[c].name) } else { Err(Error::Domain) }
+}
+
+pub fn named(t: &Table, c: usize) -> Result<Vec<u8>, Error> {
+    if c < t.columns.len() { shown(&t.columns[c].name, LONGEST) } else { Err(Error::Domain) }
+}
+
+pub fn reading(t: &Table, s: &Survey, c: usize) -> Result<Reading, Error> {
+    if c >= t.columns.len() || c >= s.profile.facts.len() {
+        return Err(Error::Domain);
+    }
+    let all = sampled(t.rows, t.rows, 0)?;
+    let dates = s.profile.facts[c].role == Role::Date;
+    Ok(
+        Reading {
+            name: name_of(&t, c)?,
+            values: numbers(&t.columns[c], &s.profile.facts[c], &all)?,
+            dates: dates,
+        },
+    )
+}
+
+pub fn naming(t: &Table, c: usize, most: usize) -> Result<Naming, Error> {
+    if c >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let all = sampled(t.rows, t.rows, 0)?;
+    let mut l = levels(&t.columns[c], &all, most, 1)?;
+    let names = mem_replace(&mut l.names, none());
+    let codes = mem_replace(&mut l.codes, vec_new());
+    Ok(Naming { name: name_of(&t, c)?, names: names, codes: codes })
+}
+
+pub fn numbers_of(t: &Table, s: &Survey, f: &Field) -> Result<Reading, Error> {
+    let c = f.column;
+    let dates = c < s.profile.facts.len() && s.profile.facts[c].role == Role::Date;
+    Ok(Reading { name: name_of(&t, c)?, values: copied(&f.numbers)?, dates: dates })
+}
+
+pub fn levels_of(t: &Table, s: &Survey, f: &Field) -> Result<Naming, Error> {
+    let c = f.column;
+    let codes = copied(&f.codes)?;
+    if f.gap {
+        let mut names = none();
+        append(&mut names, "present")?;
+        append(&mut names, "missing")?;
+        return Ok(Naming { name: name_of(&t, c)?, names: names, codes: codes });
+    }
+    if c >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let mut l = levels(&t.columns[c], &s.rows, s.level_count, s.level_rows)?;
+    let names = mem_replace(&mut l.names, none());
+    Ok(Naming { name: name_of(&t, c)?, names: names, codes: codes })
+}
+
+pub fn place(kind: &[u8], n: usize) -> Result<Vec<u8>, Error> {
+    let digits = written(n)?;
+    let mut v = copied(&kind)?;
+    longer(&mut v, &digits)?;
+    Ok(v)
+}
+
+fn written(n: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.uint(n as u64);
+    b.finish()
+}
+
+fn longer(v: &mut Vec<u8>, s: &[u8]) -> Result<(), Error>
+    uses alloc
+    ensures v.len() >= old(v).len()
+{
+    extend(&mut v, &s)
+}

@@ -1,0 +1,103 @@
+// UTF-8 as Rust reads it.
+use lists::add;
+use lists::add_byte;
+
+/// The bytes at one place that are a character, or the longest start of one.
+#[derive(Copy)]
+pub struct Piece {
+    pub size: usize,
+    pub whole: bool,
+}
+
+/// The piece at `at`, which is inside the text. The second byte has its own
+/// range after E0, ED, F0 and F4, so no overlong form, surrogate or code above
+/// 10FFFF is whole.
+pub fn piece(text: &[u8], at: usize) -> Piece {
+    let first = text[at];
+    if first < 128 { return Piece { size: 1, whole: true }; }
+    if first < 0xc2 || first > 0xf4 { return Piece { size: 1, whole: false }; }
+    let more = if first < 0xe0 { 1usize } else if first < 0xf0 { 2 } else { 3 };
+    let mut low = if first == 0xe0 { 0xa0u8 } else if first == 0xf0 { 0x90 } else { 0x80 };
+    let mut high = if first == 0xed { 0x9fu8 } else if first == 0xf4 { 0x8f } else { 0xbf };
+    for k in 1usize..more + 1 {
+        if at + k >= text.len() || text[at + k] < low || text[at + k] > high {
+            return Piece { size: k, whole: false };
+        }
+        low = 0x80;
+        high = 0xbf;
+    }
+    Piece { size: more + 1, whole: true }
+}
+
+/// String::from_utf8_lossy: each piece that is not whole becomes U+FFFD.
+pub fn lossy(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let next = piece(&text, at);
+        if next.whole { add(&mut out, &text[at..at + next.size]); }
+        else { add(&mut out, b"\xef\xbf\xbd"); }
+        at += next.size;
+    }
+    out
+}
+
+/// The code of a whole piece.
+pub fn code(text: &[u8], at: usize, size: usize) -> usize {
+    if size == 1 { return text[at] as usize; }
+    // The first byte of two, three and four has 5, 4 and 3 bits of the code.
+    let kept = if size == 2 { 32usize } else if size == 3 { 16 } else { 8 };
+    let mut value = (text[at] as usize) % kept;
+    for k in 1usize..size { value = value * 64 + (text[at + k] as usize) % 64; }
+    value
+}
+
+/// Whether a text is UTF-8.
+pub fn valid(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let next = piece(&text, at);
+        if !next.whole { return false; }
+        at += next.size;
+    }
+    true
+}
+
+/// The codes of a valid text.
+pub fn codes(text: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let ready = vec_try_reserve(&mut out, text.len());
+    assert ready;
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let next = piece(&text, at);
+        assert next.whole;
+        let value = code(&text, at, next.size);
+        vec_push(&mut out, value);
+        at += next.size;
+    }
+    out
+}
+
+pub fn scalar(code: usize) -> bool {
+    code < 0xd800 || (code > 0xdfff && code < 0x110000)
+}
+
+pub fn add_code(out: &mut Vec<u8>, code: usize) uses alloc {
+    if code < 0x80 {
+        add_byte(&mut out, code as u8);
+        return;
+    }
+    let more = if code < 0x800 { 1usize } else if code < 0x10000 { 2 } else { 3 };
+    let mark = if more == 1 { 0xc0usize } else if more == 2 { 0xe0 } else { 0xf0 };
+    add_byte(&mut out, (mark + (code >> ((6 * more) as u32))) as u8);
+    for k in 1usize..more + 1 {
+        add_byte(&mut out, (0x80 + (code >> ((6 * (more - k)) as u32)) % 64) as u8);
+    }
+}

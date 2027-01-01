@@ -1,0 +1,292 @@
+use ml_space_bins::entry;
+use ml_space_cut::{Side, cut, side};
+use ml_space_facet::{Facet, facet_at};
+use ml_space_relation::is_earlier;
+use ml_vec::{copied, filled, pop, push};
+
+pub fn index(count: usize, keys: &[usize]) -> Result<Index, Error> {
+    if count >= 100000000000 {
+        return Err(Error::Limit);
+    }
+    let mut starts = filled(count + 1, 0usize)?;
+    let mut places = filled(keys.len(), 0usize)?;
+    count_keys(&keys, &mut starts);
+    let mut next = copied(&starts)?;
+    place_keys(&keys, &mut next, &mut places);
+    Ok(Index { starts: starts, places: places })
+}
+
+fn count_keys(keys: &[usize], starts: &mut [usize])
+    ensures starts.len() == old(starts).len()
+{
+    for i in 0..keys.len() {
+        let k: usize = keys[i] +% 1;
+        if k < starts.len() {
+            starts[k] = starts[k] +% 1;
+        }
+    }
+    let mut n: usize = 0;
+    for i in 0..starts.len() {
+        n = n +% starts[i];
+        starts[i] = n;
+    }
+}
+
+fn place_keys(keys: &[usize], next: &mut [usize], places: &mut [usize])
+    ensures places.len() == old(places).len()
+{
+    for i in 0..keys.len() {
+        let k = keys[i];
+        if k < next.len() {
+            let at = next[k];
+            if at < places.len() {
+                places[at] = i;
+            }
+            next[k] = at +% 1;
+        }
+    }
+}
+
+fn set(list: &mut [usize], i: usize, x: usize) {
+    if i < list.len() {
+        list[i] = x;
+    }
+}
+
+/// The state of the search: the order in which a thing was met, counted from 1, the first one that it
+/// leads back to, the next of its pairs to follow, and whether it is on the stack.
+struct Search {
+    met: Vec<usize>,
+    back: Vec<usize>,
+    next: Vec<usize>,
+    open: Vec<usize>,
+    path: Vec<usize>,
+    stack: Vec<usize>,
+    count: usize,
+}
+
+fn enter(s: &mut Search, x: usize, first: usize) -> Result<(), Error>
+    uses alloc
+{
+    s.count = s.count +% 1;
+    let n = s.count;
+    set(&mut s.met, x, n);
+    set(&mut s.back, x, n);
+    set(&mut s.next, x, first);
+    set(&mut s.open, x, 1);
+    push(&mut s.path, x)?;
+    push(&mut s.stack, x)
+}
+
+fn lower(list: &mut [usize], i: usize, x: usize) {
+    if i < list.len() && x < list[i] {
+        list[i] = x;
+    }
+}
+
+pub fn circles(count: usize, behind: &[usize], before: &[usize]) -> Result<Circles, Error> {
+    let out = found(count, &behind, &before)?;
+    if out.starts.len() < 1 {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+fn found(count: usize, behind: &[usize], before: &[usize]) -> Result<Circles, Error>
+    uses alloc
+{
+    let from = index(count, &behind)?;
+    let mut s = Search {
+        met: filled(count, 0usize)?,
+        back: filled(count, 0usize)?,
+        next: filled(count, 0usize)?,
+        open: filled(count, 0usize)?,
+        path: vec_new(),
+        stack: vec_new(),
+        count: 0,
+    };
+    let mut out = Circles { members: vec_new(), starts: vec_new() };
+    push(&mut out.starts, 0usize)?;
+    for i in 0..count {
+        if entry(&s.met, i) == 0 {
+            enter(&mut s, i, entry(&from.starts, i))?;
+            // Each step follows a pair or leaves a thing.
+            let steps: usize = 2 *% (behind.len() +% count) +% 2;
+            let mut left = steps;
+            while s.path.len() > 0 && left > 0
+                decreases left
+            {
+                left = left - 1;
+                step(&mut s, &from, &before, &mut out)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Follow the next pair of the last thing on the path, or leave it.
+fn step(s: &mut Search, from: &Index, before: &[usize], out: &mut Circles) -> Result<(), Error>
+    uses alloc
+{
+    let n = s.path.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let x = s.path[n - 1];
+    let at = entry(&s.next, x);
+    if at < entry(&from.starts, x +% 1) {
+        set(&mut s.next, x, at +% 1);
+        let y = entry(&before, entry(&from.places, at));
+        if entry(&s.met, y) == 0 {
+            return enter(&mut s, y, entry(&from.starts, y));
+        }
+        if entry(&s.open, y) == 1 {
+            let m = entry(&s.met, y);
+            lower(&mut s.back, x, m);
+        }
+        return Ok(());
+    }
+    let gone = pop(&mut s.path);
+    let b = entry(&s.back, x);
+    if n > 1 {
+        let parent = entry(&s.path, n - 2);
+        lower(&mut s.back, parent, b);
+    }
+    if b == entry(&s.met, x) {
+        return close(&mut s, x, &mut out);
+    }
+    Ok(())
+}
+
+/// Take the group of `x` off the stack, and keep it if it has more than one member.
+fn close(s: &mut Search, x: usize, out: &mut Circles) -> Result<(), Error>
+    uses alloc
+{
+    let start = out.members.len();
+    let most = s.stack.len();
+    let mut done = false;
+    for i in 0..most {
+        if !done {
+            let last = pop(&mut s.stack);
+            if let Some(y) = last {
+                set(&mut s.open, y, 0);
+                push(&mut out.members, y)?;
+                done = y == x;
+            }
+        }
+    }
+    if out.members.len() == start +% 1 {
+        let lone = pop(&mut out.members);
+        return Ok(());
+    }
+    let end = out.members.len();
+    push(&mut out.starts, end)
+}
+
+/// The most tries for a facet to cut by.
+const TRIES: usize = 6;
+
+/// How many members of a group are on both sides of the plane of `blade`.
+fn crossed(f: &Facets, group: &[usize], blade: &Facet, enough: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..group.len() {
+        if n < enough {
+            match side(&f, group[i], &blade) {
+                Side::Both => {
+                    n = n +% 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+/// The place in a group of the facet whose plane cuts the fewest others, among a few spread over the group.
+fn knife(f: &Facets, group: &[usize]) -> usize {
+    let mut best: usize = 0;
+    let mut least: usize = 1000000000000;
+    for i in 0..TRIES {
+        let k: usize = if group.len() <= TRIES { i } else { i *% group.len() / TRIES };
+        if k < group.len() {
+            let blade = facet_at(&f.all, group[k]);
+            let n = crossed(&f, &group, &blade, least);
+            if n < least {
+                least = n;
+                best = k;
+            }
+        }
+    }
+    best
+}
+
+struct Halves {
+    behind: Vec<usize>,
+    before: Vec<usize>,
+    cuts: usize,
+}
+
+/// Part a group by the plane of its member at `k`.
+fn parted(f: &mut Facets, group: &[usize], k: usize) -> Result<Halves, Error>
+    uses alloc
+{
+    let mut out = Halves { behind: vec_new(), before: vec_new(), cuts: 0 };
+    let blade = facet_at(&f.all, entry(&group, k));
+    for i in 0..group.len() {
+        let x = group[i];
+        if i != k {
+            match side(&f, x, &blade) {
+                Side::Behind => push(&mut out.behind, x)?,
+                Side::Before => push(&mut out.before, x)?,
+                Side::Within => if is_earlier(&f.all, x, entry(&group, k)) {
+                    push(&mut out.behind, x)?
+                } else {
+                    push(&mut out.before, x)?
+                },
+                Side::Both => {
+                    let n = f.all.len();
+                    let done = cut(&mut f, x, &blade)?;
+                    push(&mut out.behind, x)?;
+                    if done {
+                        out.cuts = out.cuts +% 1;
+                        if f.all.len() > n {
+                            push(&mut out.before, n)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn tear(f: &mut Facets, group: &[usize]) -> Result<usize, Error> {
+    let mut work: Vec<Vec<usize>> = vec_new();
+    push(&mut work, copied(&group)?)?;
+    let mut cuts: usize = 0;
+    let mut done: usize = 0;
+    // Every round takes one facet out of its group, and cuts add to a group no more than it had.
+    while done < work.len() && done < 100000000
+        decreases 100000000 - done
+    {
+        let one = taken(&mut work, done);
+        if one.len() > 1 {
+            let k = knife(&f, &one);
+            let mut h = parted(&mut f, &one, k)?;
+            cuts = cuts +% h.cuts;
+            let behind = mem_replace(&mut h.behind, vec_new());
+            let before = mem_replace(&mut h.before, vec_new());
+            push(&mut work, behind)?;
+            push(&mut work, before)?;
+        }
+        done = done + 1;
+    }
+    Ok(cuts)
+}
+
+fn taken(work: &mut [Vec<usize>], i: usize) -> Vec<usize> {
+    if i < work.len() {
+        return mem_replace(&mut work[i], vec_new());
+    }
+    vec_new()
+}

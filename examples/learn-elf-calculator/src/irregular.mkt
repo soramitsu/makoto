@@ -1,0 +1,113 @@
+// Fixed before developing the dictionary. Each target uses a separate draw
+// from the seeded generator. Sort only to satisfy the puzzle input schema.
+pub fn fill(k: usize, out: &mut [u64]) -> usize {
+    let bounds = [1000000000u64,1000000000000,1000000000000000,1000000000000000000];
+    let mut rng = [seed(k)];
+    let n = if k < 4 { 13usize } else { 27usize };
+    for i in 0usize..n {
+        let x = 1+history::word(&mut rng)%bounds[k%4];
+        let mut j = i;
+        while j > 0 && out[j-1] > x {
+            out[j] = out[j-1];
+            j -= 1;
+        }
+        out[j] = x;
+    }
+    n
+}
+
+pub fn seed(k: usize) -> u64 {
+    let seeds = [940019u64,291701,5310191,942877,836311,718033,462013,910109];
+    seeds[k]
+}
+
+struct Scores { prior: usize, control: usize, new_cost: usize, shots: usize }
+
+fn measure(start: &[u64], goals: &[u64], limit: u64) -> Option<Scores> uses alloc {
+    let mut old_code = [0u8;16384];
+    let mut additional = [0u8;16384];
+    let prior = search::portfolio(&start,&goals,limit,&mut old_code)?;
+    if replay::score(&start,&goals,limit,&old_code[0..4*prior.best]) != Some(prior.best) { return None; }
+    let mut control = prior.best;
+    let mut shots = 0usize;
+    if prior.best > prior.lower {
+        for i in 0usize..4*prior.best { additional[i] = old_code[i]; }
+        let other = reuse::sweep(&start,&goals,limit,prior.best,true,&mut additional)?;
+        control = other.best;
+        shots = other.probes;
+        if replay::score(&start,&goals,limit,&additional[0..4*control]) != Some(control) { return None; }
+    }
+    let now = search::dictionary(&start,&goals,limit,&mut additional)?;
+    if now.best > prior.best || now.probes != prior.probes + shots ||
+       replay::score(&start,&goals,limit,&additional[0..4*now.best]) != Some(now.best) { return None; }
+    Some(Scores { prior: prior.best, control: control, new_cost: now.best, shots: shots })
+}
+
+fn report(start: &[u64], goals: &[u64], limit: u64, sums: &mut [usize]) -> Option<()> uses io, alloc {
+    let row = measure(&start,&goals,limit)?;
+    print_str(","); print_uint(row.prior as u64);
+    print_str(","); print_uint(row.control as u64);
+    print_str(","); print_uint(row.new_cost as u64);
+    print_str(","); print_uint((row.prior-row.new_cost) as u64);
+    print_str(","); print_uint(row.shots as u64); print_str("\n");
+    sums[0] += row.prior; sums[1] += row.control; sums[2] += row.new_cost; sums[3] += row.shots;
+    Some(())
+}
+
+fn total(sums: &[usize]) uses io {
+    print_str(","); print_uint(sums[0] as u64);
+    print_str(","); print_uint(sums[1] as u64);
+    print_str(","); print_uint(sums[2] as u64);
+    print_str(","); print_uint((sums[0]-sums[2]) as u64);
+    print_str(","); print_uint(sums[3] as u64); print_str("\n");
+}
+
+fn study() -> Option<()> uses io, alloc {
+    let known = [3u64,7,11,19,23];
+    let fresh = [2u64,5,13,17,29];
+    let start = [2u64,3,5,7,11,13];
+    let mut goals = [0u64;27];
+    let mut main_totals = [0usize;4];
+    let mut unseen = [0usize;4];
+    print_str("case,portfolio,control,windows,saved,extra_probes_per_arm\n");
+    for k in 0usize..10 {
+        let n = trials::fill(k,&mut goals);
+        trials::label(k);
+        if k == 0 { report(&known[0..1],&goals[0..n],9,&mut main_totals)?; }
+        else if k <= 3 { report(&known,&goals[0..n],1000000000000000000,&mut main_totals)?; }
+        else { report(&fresh,&goals[0..n],goals[n-1],&mut main_totals)?; }
+    }
+    print_str("original_total");
+    total(&main_totals);
+    for k in 0usize..8 {
+        let n = fill(k,&mut goals);
+        print_uint(seed(k));
+        report(&start,&goals[0..n],goals[n-1],&mut unseen)?;
+    }
+    print_str("heldout_total");
+    total(&unseen);
+    Some(())
+}
+
+pub fn compare() -> bool uses io, alloc {
+    match study() { Some(_) => true, None => false }
+}
+
+#[test]
+fn seeded_independent_rows_replay_both_arms() uses alloc {
+    let start = [2u64,3,5,7,11,13];
+    let mut goals = [0u64;27];
+    let before = [102usize,145,181,217,197,272,352,434];
+    let extra = [99usize,145,180,217,197,272,352,434];
+    let after = [101usize,137,158,188,187,242,296,352];
+    for k in 0usize..8 {
+        let n = fill(k,&mut goals);
+        match measure(&start,&goals[0..n],goals[n-1]) {
+            None => { assert false; },
+            Some(row) => {
+                assert row.shots == 8 && row.prior == before[k];
+                assert row.control == extra[k] && row.new_cost == after[k];
+            }
+        }
+    }
+}

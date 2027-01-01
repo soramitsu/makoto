@@ -52,7 +52,7 @@ if [[ $archive ]]; then
 fi
 if [[ $stage != receipts ]]; then tree=$(absolute "$destination"); fi
 begin_proof "$out"
-[[ $(awk 'END {print NR}' "$out/assumptions") == 1 && $(<"$out/assumptions") == 'Audited '* ]]
+[[ $(awk 'END {print NR}' "$out/assumptions") == 1 && $(<"$out/assumptions") == 'Audited '* ]] || exit 1
 if [[ $stage == sparse ]]; then
     n=$(joint size "$out/scans" .)
     : >"$out/dependencies"

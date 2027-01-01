@@ -1,0 +1,225 @@
+// What starts the Metal translation of a function. `mk_map` runs it once for
+// every record of a buffer and writes one word for each. `mk_constant` is
+// another way into the same function for a caller whose arrays are in
+// constant memory.
+//
+// Interface
+//   emission(p, m, id)                     what the translation of id offers
+//   map(e, factor, flat, out, problem)     the words of one record, 0 when
+//                                          no map can call the function
+//   constant_entry(e, out)                 false without a short array to read
+//   parameters(e, d), returned(e, d)         the interface as JSON values
+use cert_text::List;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cg_metal::Module;
+use image::Image;
+
+const VALUE: u64 = 18446744073709551615;
+const RECORD: u64 = 4096;
+// A map copies arrays up to this length without a loop, and the constant
+// entry takes this many elements in all.
+const SHORT: u64 = 64;
+
+// The device functions with the type of each parameter, its length or VALUE,
+// and 1 for one that is written. A function without a result has no words
+// in returned.
+pub struct Emission {
+    pub source: Vec<u8>, pub ops: u64,
+    types: List, lengths: Vec<u64>, mutable: Vec<u64>, returned: Vec<u8>
+}
+
+fn cell(list: &mut Vec<u64>, v: u64) uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,v);
+}
+
+fn decimal(n: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,n);
+    out
+}
+
+pub fn emission(p: &Image, m: &mut Module, id: u64) -> Option<Emission> uses alloc {
+    let f = cg_core::func(&p,id);
+    let mut e = Emission { source: vec_new(), ops: m.ops, types: cert_text::list(), lengths: vec_new(), mutable: vec_new(), returned: vec_new() };
+    put(&mut e.source,&m.source);
+    for i in 0usize..cg_core::param_count(&p,f) {
+        let ty = cg_metal::parameter(&p,&mut m,f,i)?;
+        let mut words: Vec<u8> = vec_new();
+        cg_text::puts(&mut words,&m.t,ty);
+        cert_text::push(&mut e.types,&words);
+        let mode = cg_core::param_mode(&p,f,i);
+        let mut length = VALUE;
+        if mode != core_ids::PARAMMODE_VALUE { length = cg_metal::array_size(&p,cg_core::local_type(&p,f,cg_core::param_local(&p,f,i))); }
+        cell(&mut e.lengths,length);
+        let written = if mode == core_ids::PARAMMODE_REFMUT { 1u64 } else { 0u64 };
+        cell(&mut e.mutable,written);
+    }
+    let ret = image::get(&p,f,core_ids::FUNC_RET);
+    if image::tag(&p,ret) != core_ids::TY_UNIT {
+        let ty = cg_metal::scalar(&p,&mut m,f,ret)?;
+        cg_text::puts(&mut e.returned,&m.t,ty);
+    }
+    Some(e)
+}
+
+pub fn parameters(e: &Emission, d: &mut Doc) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    for i in 0usize..e.lengths.len() {
+        let one = cert_value::table(&mut d);
+        let ty = entry(&e.types,i);
+        cert_value::put_text(&mut d,one,b"type",&ty);
+        cert_value::put_flag(&mut d,one,b"mutable",e.mutable[i] == 1);
+        if e.lengths[i] == VALUE { let none = cert_value::null(&mut d); cert_value::member(&mut d,one,b"length",none); }
+        else { cert_value::put_integer(&mut d,one,b"length",e.lengths[i] as i64); }
+        cert_value::push(&mut d,list,one);
+    }
+    list
+}
+
+pub fn returned(e: &Emission, d: &mut Doc) -> usize uses alloc {
+    if e.returned.len() == 0 { return cert_value::null(&mut d); }
+    cert_value::string(&mut d,&e.returned)
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+
+// The value of this type at a word of the record.
+fn read(ty: &[u8], offset: &[u8]) -> Vec<u8> uses alloc {
+    if is(&ty,b"ulong") { return fill(b"(ulong(src[{}]) | (ulong(src[({}) + 1]) << 32))",&offset,&offset,b""); }
+    fill(b"{}(src[{}])",&ty,&offset,b"")
+}
+
+// Words of the record for one value of this type, 0 for a type that has none.
+fn width(ty: &[u8]) -> u64 {
+    if is(&ty,b"uint") || is(&ty,b"uchar") || is(&ty,b"ushort") || is(&ty,b"bool") { return 1; }
+    if is(&ty,b"ulong") { return 2; }
+    0
+}
+
+fn is_mapped(ty: &[u8]) -> bool { is(&ty,b"bool") || is(&ty,b"uchar") || is(&ty,b"ushort") || is(&ty,b"uint") }
+
+// The array parameter j as a local array of the map.
+fn array(out: &mut Vec<u8>, ty: &[u8], j: usize, n: u64, words: u64, offset: u64, flat: bool) uses alloc {
+    let name = decimal(j as u64);
+    let size = decimal(n);
+    let head = fill(b"        {} a{}[{}];\n",&ty,&name,&size);
+    put(&mut out,&head);
+    if flat && n <= SHORT {
+        for i in 0u64..n {
+            let at = decimal(offset+i*words);
+            let value = read(&ty,&at);
+            let index = decimal(i);
+            let line = fill(b"        a{}[{}] = {};\n",&name,&index,&value);
+            put(&mut out,&line);
+        }
+        return;
+    }
+    let from = decimal(offset);
+    let step = decimal(words);
+    let at = fill(b"{}u + t*{}u",&from,&step,b"");
+    let value = read(&ty,&at);
+    let line = fill(b"        for (uint t=0; t<{}u; ++t) a{}[t] = {};\n",&size,&name,&value);
+    put(&mut out,&line);
+}
+
+pub fn map(e: &Emission, factor: u64, flat: bool, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> u64 uses alloc {
+    if !is_mapped(&e.returned) {
+        put(&mut problem,b"maps return an unsigned value up to 32 bits or bool. Use --device-function for a custom ABI");
+        return 0;
+    }
+    let mut setup: Vec<u8> = vec_new();
+    let mut args: Vec<u8> = vec_new();
+    let mut offset = 0u64;
+    for j in 0usize..e.lengths.len() {
+        if e.mutable[j] == 1 { put(&mut problem,b"maps cannot mutate inputs. Use --device-function for a custom ABI"); return 0; }
+        let ty = entry(&e.types,j);
+        let words = width(&ty);
+        if words == 0 { put(&mut problem,b"unsupported map type "); put(&mut problem,&ty); return 0; }
+        if j > 0 { put(&mut args,b", "); }
+        let n = e.lengths[j];
+        if n == VALUE {
+            let at = decimal(offset);
+            let value = read(&ty,&at);
+            put(&mut args,&value);
+            offset += words;
+        } else {
+            if n == 0 || n > RECORD { put(&mut problem,b"map arrays require 1 to 4096 elements"); return 0; }
+            array(&mut setup,&ty,j,n,words,offset,flat);
+            let name = decimal(j as u64);
+            put(&mut args,b"a");
+            put(&mut args,&name);
+            offset += n*words;
+        }
+        if offset > RECORD { put(&mut problem,b"map record exceeds 4096 words"); return 0; }
+    }
+    let stride = if offset == 0 { 1u64 } else { offset };
+    put(&mut out,b"#include <metal_stdlib>\nusing namespace metal;\n");
+    put(&mut out,&e.source);
+    put(&mut out,b"\nkernel void mk_map(device const uint *input [[buffer(0)]],\n                   device uint *output [[buffer(1)]],\n");
+    put(&mut out,b"                   constant uint &count [[buffer(2)]],\n                   uint gid [[thread_position_in_grid]]) {\n");
+    let each = decimal(factor);
+    let size = decimal(stride);
+    let first = fill(b"    const ulong first = ulong(gid) * {}u;\n    #pragma unroll\n    for (uint k=0; k<{}u; ++k) {\n",&each,&each,b"");
+    put(&mut out,&first);
+    let start = fill(b"        const ulong i = first + k;\n        if (i >= count) break;\n        device const uint *src = input + i * {}u;\n",&size,b"",b"");
+    put(&mut out,&start);
+    put(&mut out,&setup);
+    let end = fill(b"        output[i] = uint(mk_entry({}));\n    }\n}\n",&args,b"",b"");
+    put(&mut out,&end);
+    stride
+}
+
+// Literal indices let Metal forward the loads through the inliner.
+pub fn constant_entry(e: &Emission, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut params: Vec<u8> = vec_new();
+    let mut args: Vec<u8> = vec_new();
+    let mut setup: Vec<u8> = vec_new();
+    let mut total = 0u64;
+    for i in 0usize..e.lengths.len() {
+        let ty = entry(&e.types,i);
+        let name = decimal(i as u64);
+        let n = e.lengths[i];
+        if i > 0 { put(&mut params,b", "); put(&mut args,b", "); }
+        let mut form: Vec<u8> = vec_new();
+        if n == VALUE { let words = fill(b"{} a{}",&ty,&name,b""); put(&mut form,&words); }
+        else if e.mutable[i] == 1 { let words = fill(b"thread {} *a{}",&ty,&name,b""); put(&mut form,&words); }
+        else {
+            if n > SHORT || total+n > SHORT { return false; }
+            total += n;
+            let words = fill(b"constant const {} *a{}",&ty,&name,b"");
+            put(&mut form,&words);
+            let size = decimal(n);
+            let head = fill(b"    {} copy{}[{}];\n",&ty,&name,&size);
+            put(&mut setup,&head);
+            for j in 0u64..n {
+                let index = decimal(j);
+                let line = fill(b"    copy{}[{}] = a",&name,&index,b"");
+                let rest = fill(b"{}[{}];\n",&name,&index,b"");
+                put(&mut setup,&line);
+                put(&mut setup,&rest);
+            }
+            put(&mut args,b"copy");
+            put(&mut args,&name);
+        }
+        put(&mut params,&form);
+        if n == VALUE || e.mutable[i] == 1 { put(&mut args,b"a"); put(&mut args,&name); }
+    }
+    if total == 0 { return false; }
+    put(&mut out,&e.source);
+    put(&mut out,b"static inline __attribute__((always_inline)) ");
+    if e.returned.len() == 0 { put(&mut out,b"void"); } else { put(&mut out,&e.returned); }
+    let head = fill(b" mk_constant({}) {\n",&params,b"",b"");
+    put(&mut out,&head);
+    put(&mut out,&setup);
+    put(&mut out,b"    ");
+    if e.returned.len() > 0 { put(&mut out,b"return "); }
+    let end = fill(b"mk_entry({});\n}\n",&args,b"",b"");
+    put(&mut out,&end);
+    true
+}

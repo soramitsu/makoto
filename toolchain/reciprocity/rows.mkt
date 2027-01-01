@@ -1,0 +1,278 @@
+// Read the two interning functions. Translate every conjunct and every
+// stored word, including the collision link and all memo fields, into
+// definitions only. No user-controlled names appear in the output.
+// The surrounding fragment fixes the accessors, stride, loop cursor,
+// generation guard, fresh address and return paths. Hash values choose
+// buckets and are never used as evidence of identity.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+struct Sites {
+    node: usize, intern: usize, first: usize, second: usize, tag: usize,
+    stride: usize, equiv: usize,
+}
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut a = Sites { node: 0, intern: 0, first: 0, second: 0, tag: 0, stride: 0, equiv: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"node") {
+                if a.node != 0 { return None; }
+                a.node = p.at;
+            } else if same(&s[i..p.at],b"intern") {
+                if a.intern != 0 { return None; }
+                a.intern = p.at;
+            } else if same(&s[i..p.at],b"tag") {
+                if a.tag != 0 { return None; }
+                a.tag = p.at;
+            } else if same(&s[i..p.at],b"first") {
+                if a.first != 0 { return None; }
+                a.first = p.at;
+            } else if same(&s[i..p.at],b"second") {
+                if a.second != 0 { return None; }
+                a.second = p.at;
+            }
+        } else if depth == 0 && matches(&s,&mut p,b"const") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"STRIDE") {
+                if a.stride != 0 { return None; }
+                a.stride = p.at;
+            } else if same(&s[i..p.at],b"EQUIV") {
+                if a.equiv != 0 { return None; }
+                a.equiv = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.node == 0 || a.stride == 0 { return None; }
+    Some(a)
+}
+fn at(s: &[u8], pos: usize, expected: &[u8]) -> bool {
+    let mut p = Scan { at: pos };
+    pos > 0 && matches(&s,&mut p,&expected)
+}
+struct Row {
+    archive: bool, count: usize, lhs: [usize;4], rhs: [usize;4], cells: [usize;11],
+}
+fn init(archive: bool) -> Row {
+    Row { archive: archive, count: 0, lhs: [0usize;4], rhs: [0usize;4], cells: [0usize;11] }
+}
+// The variable positions are common to both schemas. A small row
+// has no third operand. Values 0..3 include the archive flag codes.
+fn value(s: &[u8], arch: bool, store: bool) -> Option<usize> {
+    if same(&s,b"0") { return Some(0usize); }
+    if same(&s,b"1") { return Some(1usize); }
+    if same(&s,b"2") { return Some(2usize); }
+    if same(&s,b"3") { return Some(3usize); }
+    if same(&s,b"k") { return Some(4usize); }
+    if same(&s,b"x") { return Some(5usize); }
+    if same(&s,b"y") { return Some(6usize); }
+    if arch && same(&s,b"z") { return Some(7usize); }
+    if store {
+        if same(&s,b"loose") { return Some(8usize); }
+        if same(&s,b"free") { return Some(9usize); }
+        if (arch && same(&s,b"chain")) || (!arch && same(&s,b"link")) { return Some(10usize); }
+    }
+    None
+}
+fn operand(s: &[u8], p: &mut Scan, arch: bool) -> Option<usize> {
+    if arch {
+        if matches(&s,&mut p,b"t.tag") { return Some(0usize); }
+        if matches(&s,&mut p,b"t.x") { return Some(1usize); }
+        if matches(&s,&mut p,b"t.y") { return Some(2usize); }
+        if matches(&s,&mut p,b"t.z") { return Some(3usize); }
+    } else {
+        if matches(&s,&mut p,b"tag(&a,p)") { return Some(0usize); }
+        if matches(&s,&mut p,b"first(&a,p)") { return Some(1usize); }
+        if matches(&s,&mut p,b"second(&a,p)") { return Some(2usize); }
+    }
+    None
+}
+fn guard(s: &[u8], p: &mut Scan, r: &mut Row) -> Option<()> {
+    if !matches(&s,&mut p,b"if") { return None; }
+    while true {
+        if r.count == 4 { return None; }
+        let a = operand(&s,&mut p,r.archive)?;
+        if !matches(&s,&mut p,b"==") { return None; }
+        let i = token(&s,&mut p)?;
+        let b = value(&s[i..p.at],r.archive,false)?;
+        if b < 4 { return None; }
+        r.lhs[r.count] = a;
+        r.rhs[r.count] = b;
+        r.count += 1;
+        if !matches(&s,&mut p,b"&&") { break; }
+    }
+    if r.archive {
+        if !matches(&s,&mut p,b"{return Some(j);}") { return None; }
+    } else if !matches(&s,&mut p,b"{return Some(p);}") { return None; }
+    Some(())
+}
+fn compact(s: &[u8], a: &Sites, r: &mut Row) -> Option<()> {
+    if !at(&s,a.tag,b"(a:&Arena,t:usize)->usize{a.data[t]}")
+        || !at(&s,a.first,b"(a:&Arena,t:usize)->usize{a.data[t+1]}")
+        || !at(&s,a.second,b"(a:&Arena,t:usize)->usize{a.data[t+2]}")
+        || !at(&s,a.stride,b":usize=8;") { return None; }
+    let mut p = Scan { at: a.node };
+    if !matches(&s,&mut p,b"(a:&mut Arena,k:usize,x:usize,y:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"if a.budget==0{return None;} a.budget-=1;")
+        || !matches(&s,&mut p,b"let h=((k*65537+x%BUCKETS)*104729+y%BUCKETS)%BUCKETS;")
+        || !matches(&s,&mut p,b"let mut p=a.buckets[h];while p!=0{") { return None; }
+    guard(&s,&mut p,&mut r)?;
+    if !matches(&s,&mut p,b"p=a.data[p+7];} let t=a.data.len();")
+        || !matches(&s,&mut p,b"if t>=160000000||!vec_try_reserve(&mut a.data,STRIDE){return None;}")
+        || !matches(&s,&mut p,b"let mut loose=0usize;let mut free=0usize;")
+        || !matches(&s,&mut p,b"if k==BOUND{loose=x+1;}if k==LOCAL{free=x;}")
+        || !matches(&s,&mut p,b"if k==PI||k==LAM||k==APP||k==LET{loose=a.data[y+3];")
+        || !matches(&s,&mut p,b"if k!=APP&&loose>0{loose-=1;}if a.data[x+3]>loose{loose=a.data[x+3];}")
+        || !matches(&s,&mut p,b"free=a.data[y+4];if a.data[x+4]>free{free=a.data[x+4];}}")
+        || !matches(&s,&mut p,b"let link=a.buckets[h];") { return None; }
+    for j in 0usize..8 {
+        if !matches(&s,&mut p,b"vec_push(&mut a.data,") { return None; }
+        let i = token(&s,&mut p)?;
+        let n = value(&s[i..p.at],false,true)?;
+        r.cells[j] = n;
+        if !matches(&s,&mut p,b");") { return None; }
+    }
+    if !matches(&s,&mut p,b"a.buckets[h]=t;Some(t)}") { return None; }
+    Some(())
+}
+// Read the complete write set. In reused slots a repeated index would
+// leave a stale value at the omitted index, so require every offset once.
+fn assignments(s: &[u8], p: &mut Scan, r: &mut Row) -> Option<()> {
+    let mut seen = [false;11];
+    for n in 0usize..11 {
+        if !matches(&s,&mut p,b"w.data[i") { return None; }
+        let mut j = 0usize;
+        if matches(&s,&mut p,b"+") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"10") { j = 10; }
+            else {
+                if p.at != i+1 || s[i] < 49 || s[i] > 57 { return None; }
+                j = (s[i]-48) as usize;
+            }
+        }
+        if seen[j] || !matches(&s,&mut p,b"]=") { return None; }
+        seen[j] = true;
+        let i = token(&s,&mut p)?;
+        let v = value(&s[i..p.at],true,true)?;
+        r.cells[j] = v;
+        if !matches(&s,&mut p,b";") { return None; }
+    }
+    Some(())
+}
+fn archive(s: &[u8], a: &Sites, r: &mut Row) -> Option<()> {
+    if !at(&s,a.stride,b":usize=11;") || !at(&s,a.equiv,b":usize=16;")
+        || !at(&s,a.node,b"(w:&Work,i:usize)->Term{Term{tag:w.data[i],x:w.data[i+1],y:w.data[i+2],z:w.data[i+3]}}") { return None; }
+    let mut p = Scan { at: a.intern };
+    if !matches(&s,&mut p,b"(w:&mut Work,k:usize,x:usize,y:usize,z:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"tick(&mut w,0)?;")
+        || !matches(&s,&mut p,b"let slot=2*((k*7919+(x%SIZE)*577+(y%SIZE)*997+(z%SIZE)*1223)%SIZE);")
+        || !matches(&s,&mut p,b"let mut chain=0usize;if w.slots[slot]==w.serial{")
+        || !matches(&s,&mut p,b"chain=w.slots[slot+1];let mut j=chain;while j!=0{let t=node(&w,j);") { return None; }
+    guard(&s,&mut p,&mut r)?;
+    if !matches(&s,&mut p,b"j=w.data[j+8];}}let i=w.next;if i>=60000000{return None;}")
+        || !matches(&s,&mut p,b"if i==w.data.len(){if !vec_try_reserve(&mut w.data,STRIDE){return None;}")
+        || !matches(&s,&mut p,b"for a in 0usize..STRIDE{vec_push(&mut w.data,0);}}")
+        || !matches(&s,&mut p,b"let mut loose=0usize;let mut free=0usize;")
+        || !matches(&s,&mut p,b"if k==VAR{if x>1000000{return None;}loose=x+1;}")
+        || !matches(&s,&mut p,b"else if k==LOCAL{free=x;}else if k==PI||k==LAM||k==APP||k==LET||k==PROJ{")
+        || !matches(&s,&mut p,b"loose=w.data[x+4];free=w.data[x+5];if k!=PROJ{let mut m=w.data[y+4];")
+        || !matches(&s,&mut p,b"if (k==PI||k==LAM)&&m>0{m-=1;}if m>loose{loose=m;}")
+        || !matches(&s,&mut p,b"if w.data[y+5]>free{free=w.data[y+5];}}")
+        || !matches(&s,&mut p,b"if k==LET{let m=w.data[z+4];if m>0&&m-1>loose{loose=m-1;}")
+        || !matches(&s,&mut p,b"if w.data[z+5]>free{free=w.data[z+5];}}}") { return None; }
+    assignments(&s,&mut p,&mut r)?;
+    if !matches(&s,&mut p,b"w.slots[slot]=w.serial;w.slots[slot+1]=i;w.next=i+STRIDE;Some(i)}") { return None; }
+    Some(())
+}
+fn term(n: usize) uses io {
+    if n == 0 { print_str("McZero"); }
+    if n == 1 { print_str("one"); }
+    if n == 2 { print_str("two"); }
+    if n == 3 { print_str("three"); }
+    if n == 4 { print_str("k"); }
+    if n == 5 { print_str("x"); }
+    if n == 6 { print_str("y"); }
+    if n == 7 { print_str("z"); }
+    if n == 8 { print_str("loose"); }
+    if n == 9 { print_str("free"); }
+    if n == 10 { print_str("link"); }
+}
+fn emit(r: &Row) uses io {
+    if r.archive { print_str("(def RwAGate "); } else { print_str("(def RwSGate "); }
+    print_str("(-> MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord Prop)\n");
+    print_str("  (fn k MsWord x MsWord y MsWord z MsWord a0 MsWord a1 MsWord a2 MsWord a3 MsWord ");
+    for i in 0usize..r.count {
+        if i+1 < r.count { print_str("(And "); }
+        print_str("(McWordEq a");
+        print_uint(r.lhs[i] as u64);
+        print_str(" ");
+        term(r.rhs[i]);
+        print_str(") ");
+    }
+    for i in 1usize..r.count { print_str(")"); }
+    print_str("))\n");
+    if r.archive { print_str("(def RwAStore "); } else { print_str("(def RwSStore "); }
+    print_str("(-> MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord\n");
+    print_str("  (-> MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord) MsWord)\n");
+    print_str("  (fn k MsWord x MsWord y MsWord z MsWord loose MsWord free MsWord link MsWord one MsWord two MsWord three MsWord\n");
+    print_str("    sel (-> MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord MsWord)\n");
+    print_str("    (sel");
+    for i in 0usize..11 {
+        print_str(" ");
+        term(r.cells[i]);
+    }
+    print_str(")))\n");
+}
+fn extract(s: &[u8], r: &mut Row) -> Option<()> {
+    let sites = locate(&s)?;
+    r.archive = sites.intern != 0;
+    if r.archive { archive(&s,&sites,&mut r)?; }
+    else { compact(&s,&sites,&mut r)?; }
+    Some(())
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut r = init(false);
+    if extract(&s,&mut r) == None { return 1; }
+    emit(&r);
+    0
+}
+
+#[test]
+fn strict_row_guard() {
+    let mut p = Scan { at: 0 };
+    let mut r = init(true);
+    assert guard(b"if t.y==x && t.z==z{return Some(j);}",&mut p,&mut r) == Some(());
+    assert r.count == 2 && r.lhs[0] == 2 && r.rhs[0] == 5;
+    p.at = 0;
+    r.count = 0;
+    assert guard(b"if t.tag==k || t.x==x{return Some(j);}",&mut p,&mut r) == None;
+    p.at = 0;
+    assert assignments(b"w.data[i+3]=y;w.data[i+3]=z;",&mut p,&mut r) == None;
+    p.at = 0;
+    assert assignments(b"w.data[i+11]=0;",&mut p,&mut r) == None;
+}

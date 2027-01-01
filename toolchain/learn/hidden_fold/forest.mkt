@@ -1,0 +1,375 @@
+// Each postorder row stores signed payloads as their u64 bit patterns,
+// then one or two child indices. A missing child is u64::MAX. Shared
+// children and disconnected trees are legal, forward links are not.
+pub fn schema(nodes: &[u64], fields: usize, links: usize) -> bool {
+    span(&nodes,fields,links) != 0
+}
+
+// One more than the longest backward link, or zero for an invalid row.
+// Include the current row so writing a channel never destroys a child
+// needed by another channel. Validate disconnected subtrees as well.
+fn span(nodes: &[u64], fields: usize, links: usize) -> usize {
+    if fields == 0 || fields > 16 || links == 0 || links > 2 { return 0; }
+    let stride = fields+links;
+    if nodes.len()%stride != 0 { return 0; }
+    let mut longest = 0usize;
+    for i in 0usize..(nodes.len()/stride) {
+        let start = i*stride;
+        for j in 0usize..fields {
+            let x = nodes[start+j] as% i64;
+            if x < -2147483648i64 || x > 4294967295i64 { return 0; }
+        }
+        for j in 0usize..links {
+            let child = nodes[start+fields+j];
+            if child == u64::MAX { continue; }
+            if child >= i as u64 { return 0; }
+            let distance = i-(child as usize);
+            if distance > longest { longest = distance; }
+        }
+    }
+    longest+1
+}
+
+// Coefficients and biases in the model have 255 added. Only active
+// columns and rows have meaning, including in the rectangular projection.
+fn weights(model: &[u64], start: usize, n: usize) -> bool {
+    for j in 0usize..n {
+        if model[start+j] < 253 || model[start+j] > 257 { return false; }
+    }
+    true
+}
+
+fn layers(model: &[u64]) -> bool {
+    if model.len() != 144 || model[140] == 0 || model[140] > 16
+        || model[141] == 0 || model[141] > 2 || model[142] == 0 || model[142] > 4 { return false; }
+    let width = model[142] as usize;
+    for c in 0usize..width {
+        if model[96+c] > 510 || !weights(&model,16*c,model[140] as usize) { return false; }
+        for k in 0usize..(model[141] as usize) {
+            if !weights(&model,64+16*k+4*c,width) { return false; }
+        }
+    }
+    true
+}
+
+pub fn valid(model: &[u64]) -> bool {
+    if !layers(&model) || model[143] == 0 || model[143] > 8 { return false; }
+    for h in 0usize..(model[143] as usize) {
+        if !weights(&model,100+5*h,model[142] as usize) || model[104+5*h] > 510 { return false; }
+    }
+    true
+}
+
+fn identity(model: &[u64], base: usize, stride: usize, width: usize, count: usize) -> bool {
+    for i in 0usize..width {
+        for j in 0usize..count {
+            let expected = if i == j { 256u64 } else { 255u64 };
+            if model[base+stride*i+j] != expected { return false; }
+        }
+    }
+    true
+}
+
+fn independent(model: &[u64], fields: usize, links: usize, width: usize) -> bool {
+    for c in 0usize..width {
+        if model[96+c] != 255 { return false; }
+    }
+    if !identity(&model,0,16,width,fields) { return false; }
+    for k in 0usize..links {
+        if !identity(&model,64+16*k,4,width,width) { return false; }
+    }
+    true
+}
+
+fn clip(x: i64) -> u64 {
+    if x < 0 { return 0; }
+    if x > 255 { return 255; }
+    x as u64
+}
+
+// The first pass grows into reserved space. Later passes and wrapped
+// rows overwrite it in place. Child indices always refer to prior rows.
+fn store(out: &mut Vec<u64>, at: usize, value: u64) uses alloc {
+    if at == out.len() { vec_push(&mut out,value); }
+    else { out[at] = value; }
+}
+
+// With identity matrices each channel depends only on its own child
+// totals. Channels beyond the payload stay zero by induction. Add both
+// children before clipping, since a signed payload can offset their sum.
+fn totals(nodes: &[u64], fields: usize, links: usize, width: usize, mask: usize, out: &mut Vec<u64>) uses alloc {
+    let stride = fields+links;
+    let used = if fields < width { fields } else { width };
+    for i in 0usize..(nodes.len()/stride) {
+        let start = i*stride;
+        let left = nodes[start+fields];
+        let right = if links == 2 { nodes[start+fields+1] } else { u64::MAX };
+        let slot = 4*(i & mask);
+        for j in 0usize..used {
+            let mut x = nodes[start+j] as% i64;
+            if left != u64::MAX { x += out[4*((left as usize) & mask)+j] as i64; }
+            if right != u64::MAX { x += out[4*((right as usize) & mask)+j] as i64; }
+            store(&mut out,slot+j,clip(x));
+        }
+        for j in used..4 { store(&mut out,slot+j,0); }
+    }
+}
+
+// Training changes the model between passes but keeps the forest size.
+// Reuse the caller's four-word rows and overwrite every padding slot.
+pub fn states(nodes: &[u64], model: &[u64], out: &mut Vec<u64>) -> bool uses alloc {
+    fill(&nodes,&model,&mut out,false) != None
+}
+
+// Return the exclusive end of the final row in the buffer.
+// For root prediction a power-of-two ring can replace the full
+// forest. Never allocate more slots than there are nodes.
+fn fill(nodes: &[u64], model: &[u64], out: &mut Vec<u64>, root: bool) -> Option<usize> uses alloc {
+    if !layers(&model) { return None; }
+    let fields = model[140] as usize;
+    let links = model[141] as usize;
+    let width = model[142] as usize;
+    let stride = fields+links;
+    let count = nodes.len()/stride;
+    if count > usize::MAX/4 || (root && count == 0) { return None; }
+    let needed = span(&nodes,fields,links);
+    if needed == 0 { return None; }
+    let mut slots = count;
+    let mut mask = usize::MAX;
+    let mut end = count;
+    if root {
+        let mut size = 1usize;
+        while size < needed
+            decreases needed-size
+        { size *= 2; }
+        if size < count {
+            slots = size;
+            mask = size-1;
+            end = ((count-1) & mask)+1;
+        }
+    }
+    if out.len() == 0 {
+        if !vec_try_reserve(&mut out,4*slots) { return None; }
+    } else if out.len() != 4*slots { return None; }
+    if independent(&model,fields,links,width) {
+        totals(&nodes,fields,links,width,mask,&mut out);
+        return Some(end);
+    }
+    for i in 0usize..count {
+        let start = i*stride;
+        let slot = 4*(i & mask);
+        for c in 0usize..width {
+            let mut x = (model[96+c] as i64)-255;
+            for j in 0usize..fields {
+                x += ((model[16*c+j] as i64)-255)*(nodes[start+j] as% i64);
+            }
+            for k in 0usize..links {
+                let child = nodes[start+fields+k];
+                if child == u64::MAX { continue; }
+                let row = 64+16*k+4*c;
+                for j in 0usize..width {
+                    x += ((model[row+j] as i64)-255)*(out[4*((child as usize) & mask)+j] as i64);
+                }
+            }
+            store(&mut out,slot+c,clip(x));
+        }
+        for c in width..4 { store(&mut out,slot+c,0); }
+    }
+    Some(end)
+}
+
+// Every head reads the same state before its output is clipped.
+fn append_row(rows: &[u64], i: usize, model: &[u64], bytes: &mut Vec<u8>) uses alloc {
+    for h in 0usize..(model[143] as usize) {
+        let row = 100+5*h;
+        let mut y = (model[row+4] as i64)-255;
+        for j in 0usize..(model[142] as usize) {
+            y += ((model[row+j] as i64)-255)*(rows[4*i+j] as i64);
+        }
+        vec_push(&mut bytes,clip(y) as u8);
+    }
+}
+
+// Return one separately owned row per node, in the supplied postorder.
+// Finish validation before allocating any result rows.
+pub fn predict(nodes: &[u64], model: &[u64]) -> Option<Vec<Vec<u8>>> uses alloc {
+    if !valid(&model) { return None; }
+    let mut rows: Vec<u64> = vec_new();
+    let end = fill(&nodes,&model,&mut rows,false)?;
+    let mut table: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut table,end) { return None; }
+    for i in 0usize..end {
+        let mut row: Vec<u8> = vec_new();
+        if !vec_try_reserve(&mut row,model[143] as usize) { return None; }
+        append_row(&rows,i,&model,&mut row);
+        vec_push(&mut table,row);
+    }
+    Some(table)
+}
+
+fn project(nodes: &[u64], model: &[u64], root: bool) -> Option<Vec<u8>> uses alloc {
+    if !valid(&model) { return None; }
+    let mut rows: Vec<u64> = vec_new();
+    let end = fill(&nodes,&model,&mut rows,root)?;
+    let first = if root { end-1 } else { 0usize };
+    let outputs = model[143] as usize;
+    let mut bytes: Vec<u8> = vec_new();
+    if end-first > usize::MAX/outputs || !vec_try_reserve(&mut bytes,(end-first)*outputs) { return None; }
+    for i in first..end { append_row(&rows,i,&model,&mut bytes); }
+    Some(bytes)
+}
+
+pub fn predict_flat(nodes: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    project(&nodes,&model,false)
+}
+
+pub fn predict_root(nodes: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    project(&nodes,&model,true)
+}
+
+fn agrees(nodes: &[u64], model: &[u64], expected: &[u8], root: bool) -> Option<bool> uses alloc {
+    let actual = project(&nodes,&model,root)?;
+    if actual.len() != expected.len() { return Some(false); }
+    for i in 0usize..actual.len() {
+        if actual[i] != expected[i] { return Some(false); }
+    }
+    Some(true)
+}
+
+fn same_row(row: &[u8], expected: &[u8]) -> bool {
+    if row.len() != expected.len() { return false; }
+    for j in 0usize..row.len() {
+        if row[j] != expected[j] { return false; }
+    }
+    true
+}
+
+pub fn grouped(nodes: &[u64], model: &[u64], expected: &[u8], width: usize) -> Option<bool> uses alloc {
+    let table = predict(&nodes,&model)?;
+    if width == 0 || expected.len()%width != 0 || table.len() != expected.len()/width { return Some(false); }
+    for i in 0usize..table.len() {
+        if !same_row(&table[i],&expected[i*width..i*width+width]) { return Some(false); }
+    }
+    Some(true)
+}
+
+#[test]
+fn two_links_and_three_readouts() uses alloc {
+    let none = u64::MAX;
+    let negative = (-45i64) as% u64;
+    let nodes = [151u64,80,none,none, 35,170,none,none, negative,10,0,1];
+    let mut m = [255u64;144];
+    m[140] = 2; m[141] = 2; m[142] = 2; m[143] = 3;
+    m[0] = 256; m[17] = 256;
+    m[64] = 256; m[69] = 256;
+    // The right child contributes its channels in reverse order.
+    m[81] = 256; m[84] = 256;
+    m[100] = 256; m[101] = 254; m[104] = 257;
+    m[106] = 256; m[109] = 245;
+    m[110] = 256; m[114] = 262;
+    // At the root the shared state is [255,125]. Each output head
+    // gets that same state, with its own signed weights and bias.
+    let expected = [73u8,70,158, 0,160,42, 132,115,255];
+    assert grouped(&nodes,&m,&expected,3) == Some(true);
+    assert agrees(&nodes,&m,&expected,false) == Some(true);
+    assert agrees(&nodes,&m,&expected[6..9],true) == Some(true);
+}
+
+#[test]
+fn root_storage_is_bounded_by_the_longest_link() uses alloc {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 1; m[142] = 1; m[143] = 1;
+    m[0] = 256; m[64] = 256; m[100] = 256;
+    let mut chain = [1u64,u64::MAX, 2,0, 3,1, 4,2, 5,3];
+    let mut rows: Vec<u64> = vec_new();
+    assert fill(&chain,&m,&mut rows,true) == Some(1usize);
+    assert rows.len() == 8 && rows[0] == 15 && rows[4] == 10;
+    // The root now reads the oldest leaf, so no slot may be reused.
+    chain[9] = 0;
+    let mut full: Vec<u64> = vec_new();
+    assert fill(&chain,&m,&mut full,true) == Some(5usize);
+    assert full.len() == 20 && full[16] == 6;
+    // Even a disconnected node must satisfy postorder.
+    chain[5] = 2;
+    assert fill(&chain,&m,&mut full,true) == None;
+    assert full[16] == 6;
+}
+
+#[test]
+fn signed_totals_and_reused_storage() uses alloc {
+    let none = u64::MAX;
+    let negative = (-100i64) as% u64;
+    let nodes = [200u64,none,none, 140,none,none, negative,0,1];
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 2; m[142] = 4; m[143] = 1;
+    m[0] = 256; m[100] = 256;
+    for j in 0usize..4 { m[64+5*j] = 256; m[80+5*j] = 256; }
+    let expected = [200u8,140,240];
+    assert independent(&m,1,2,4);
+    assert agrees(&nodes,&m,&expected,false) == Some(true);
+    let mut work: Vec<u64> = vec_new();
+    m[96] = 256;
+    m[97] = 267;
+    assert !independent(&m,1,2,4);
+    assert states(&nodes,&m,&mut work) && work.len() == 12;
+    assert work[8] == 243 && work[9] == 36;
+    m[96] = 255;
+    m[97] = 255;
+    assert states(&nodes,&m,&mut work) && work.len() == 12;
+    assert work[8] == 240 && work[9] == 0 && work[10] == 0 && work[11] == 0;
+}
+
+#[test]
+fn one_state_and_eight_outputs() uses alloc {
+    let nodes = [32u64,u64::MAX,10,0];
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 1; m[142] = 1; m[143] = 8;
+    m[0] = 256; m[64] = 256;
+    m[104] = 264;
+    m[105] = 256;
+    m[110] = 256; m[114] = 260;
+    m[115] = 257;
+    m[120] = 254; m[124] = 510;
+    m[125] = 256; m[129] = 250;
+    m[130] = 254; m[134] = 297;
+    m[135] = 253; m[139] = 255;
+    let expected = [9u8,42,47,84,213,37,0,0];
+    assert agrees(&nodes,&m,&expected,true) == Some(true);
+    m[135] = 252;
+    assert !valid(&m) && agrees(&nodes,&m,&expected,true) == None;
+    m[135] = 253;
+    m[139] = 511;
+    assert !valid(&m) && agrees(&nodes,&m,&expected,false) == None;
+}
+
+#[test]
+fn checked_postorder_and_payload_limits() uses alloc {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 1; m[142] = 2; m[143] = 1;
+    m[0] = 256; m[64] = 256; m[69] = 256; m[100] = 256;
+    let mut nodes = [4294967295u64,u64::MAX,(-2147483648i64) as% u64,0];
+    let expected = [255u8,0];
+    assert agrees(&nodes,&m,&expected,false) == Some(true);
+    assert agrees(&nodes[0..0],&m,&expected[0..0],false) == Some(true);
+    assert agrees(&nodes[0..0],&m,&expected,true) == None;
+    assert agrees(&nodes[0..3],&m,&expected,true) == None;
+    nodes[3] = 1;
+    assert !schema(&nodes,1,1);
+    nodes[3] = 2;
+    assert agrees(&nodes,&m,&expected,false) == None;
+    nodes[3] = 0;
+    nodes[2] = (-2147483649i64) as% u64;
+    assert !schema(&nodes,1,1);
+    nodes[2] = 4294967296;
+    assert !schema(&nodes,1,1);
+    let positions = [0usize,64,96,140,141,142,143];
+    let invalid = [252u64,258,511,17,0,5,9];
+    for i in 0usize..positions.len() {
+        let k = positions[i];
+        let previous = m[k];
+        m[k] = invalid[i];
+        assert !valid(&m);
+        m[k] = previous;
+    }
+    assert !valid(&m[0..143]);
+}

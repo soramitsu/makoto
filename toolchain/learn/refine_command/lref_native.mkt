@@ -1,0 +1,202 @@
+// The measurements of a search. Each proved version becomes one library of
+// lbench_abi, and the best of them is chosen from paired runs. The caller
+// has the reasons of all refusals: a version that was proved and cannot be
+// measured ends the search.
+//
+// Interface
+//   Work                 what the versions share: the libraries, the
+//                        attempts and their document
+//   work()
+//   library(w, x, v, modules, cases, ties, tuned, problem) -> library
+//   calibrate(w, first, other, problem) -> bool    the settings of all
+//                        libraries, from the teacher alone
+//   ratio(d, node)       the paired ratio in a report of one run or more
+//   decide(w, scores, confidence, tie, problem) -> attempt
+//                        whether the best other candidate is faster in new
+//                        processes. It is named before they run
+use cert_text::List;
+use cert_text::cell;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use int_heap::Heap;
+use int_state::Exec;
+use lbench_abi::Benches;
+use lbench_cases::Cases;
+use lbench_paired::Pool;
+use lbench_times::append;
+use lref_trial::Proved;
+
+const ONE: u64 = 4607182418800017408;
+// Independent pairs of processes for the decision.
+const RUNS: usize = 16;
+
+pub struct Work {
+    pub d: Doc,
+    // One table for each attempt.
+    pub attempts: Vec<usize>,
+    pub q: Pool,
+    pub b: Benches,
+    pub tuned: bool,
+    pub tuning: usize,
+    pub validation: usize,
+    // The paired ratio of the last measured attempt and of the decision.
+    pub pooled: u64,
+    pub decided: u64
+}
+
+pub fn work() -> Work uses alloc {
+    let mut d = cert_value::new();
+    let none = cert_value::null(&mut d);
+    let still = cert_value::null(&mut d);
+    let q = lbench_paired::pool();
+    let b = lbench_abi::benches();
+    Work { d: d, attempts: vec_new(), q: q, b: b, tuned: false, tuning: none, validation: still, pooled: ONE, decided: ONE }
+}
+
+fn taken(h: &mut Heap) -> Heap uses alloc {
+    let own = mem_replace(&mut h,int_heap::heap());
+    own
+}
+
+// The other execution has nothing afterwards.
+fn give(from: &mut Heap, to: &mut Heap) uses alloc { let _was = mem_replace(&mut to,taken(&mut from)); }
+
+/// The rows are values of the original program. A version declares the same
+/// types, and its execution borrows the storage of the rows.
+pub fn library(w: &mut Work, x: &mut Exec, v: &mut Proved, modules: &List, cases: &Cases, ties: &Cases, tuned: bool, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    let s = match image::schema() { Some(made) => made, None => { cert_text::put(&mut problem,b"cannot read the checked program"); return NONE; }, };
+    let e = lbench_library::exports(&mut v.i,&s,&modules);
+    let mut y = int_state::exec(&v.i);
+    // Both have the text of the unchecked contracts as their first block.
+    assert y.unchecked.t == x.unchecked.t && y.unchecked.d == x.unchecked.d;
+    give(&mut x.h,&mut y.h);
+    let n = lbench_abi::prepare(&mut y,&v.i,&e,v.pair.first,v.pair.second,&cases,&ties,tuned,&mut w.b,&mut problem);
+    give(&mut y.h,&mut x.h);
+    n
+}
+
+// ---- Numbers of a report -------------------------------------------------------
+
+// The paired times of one run, side by side.
+fn put_pairs(d: &Doc, run: usize, out: &mut Vec<u64>) uses alloc {
+    let mut n = cert_value::first(&d,find(&d,run,b"paired_batch_ns"));
+    while n != NONE {
+        for i in 0usize..2 {
+            match lmin_json::unsigned(&d,cert_value::nth(&d,n,i)) { Some(ns) => { append(&mut out,ns); }, None => { assert false; }, }
+        }
+        n = cert_value::next(&d,n);
+    }
+}
+
+// The median over all pairs. Every pair has one vote.
+fn over(pairs: &[u64]) -> u64 uses alloc {
+    let mut ratios: Vec<u64> = vec_new();
+    for i in 0usize..pairs.len()/2 {
+        let a = std::binary64::from_u64(pairs[2*i]);
+        let b = std::binary64::from_u64(pairs[2*i+1]);
+        append(&mut ratios,real::div(a,b));
+    }
+    lbench_times::median(&ratios)
+}
+
+/// The ratio of the middle run alone.
+pub fn ratio(d: &Doc, node: usize) -> u64 uses alloc {
+    let mut pairs: Vec<u64> = vec_new();
+    put_pairs(&d,node,&mut pairs);
+    over(&pairs)
+}
+
+/// The ratio over all runs.
+pub fn pooled(d: &Doc, node: usize) -> u64 uses alloc {
+    let mut pairs: Vec<u64> = vec_new();
+    let mut run = cert_value::first(&d,find(&d,node,b"runs"));
+    while run != NONE { put_pairs(&d,run,&mut pairs); run = cert_value::next(&d,run); }
+    over(&pairs)
+}
+
+fn teacher_time(d: &Doc, node: usize) -> u64 uses alloc {
+    let mut pairs: Vec<u64> = vec_new();
+    put_pairs(&d,node,&mut pairs);
+    let mut times: Vec<u64> = vec_new();
+    for i in 0usize..pairs.len()/2 { append(&mut times,std::binary64::from_u64(pairs[2*i])); }
+    let calls = match lmin_json::unsigned(&d,find(&d,node,b"calls_per_batch")) { Some(n) => n, None => { return 0; }, };
+    real::div(lbench_times::median(&times),std::binary64::from_u64(calls))
+}
+
+// ---- Settings ------------------------------------------------------------------
+
+pub fn put_tuning(w: &mut Work, first: usize, second: usize, selected: usize) uses alloc {
+    let root = cert_value::table(&mut w.d);
+    let list = cert_value::put_array(&mut w.d,root,b"profiles");
+    let one = lbench_json::copy(&mut w.d,first);
+    cert_value::push(&mut w.d,list,one);
+    if second != NONE { cert_value::push(&mut w.d,list,second); }
+    lbench_json::put_count(&mut w.d,root,b"selected",selected as u64);
+    w.tuning = root;
+}
+
+/// One setting for all libraries, chosen with the original against itself.
+/// The library to go on with, or NONE.
+pub fn calibrate(w: &mut Work, first: usize, other: usize, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    if !lbench_abi::setup(&mut w.b,other,NONE,&mut problem) { return NONE; }
+    let mut score = lbench_times::Summary { middle: 0, p05: 0, pooled: 0 };
+    let stock = lbench_abi::measure(&w.b,first,first,&mut w.d,&mut score,&mut problem);
+    if stock == NONE { return NONE; }
+    let larger = lbench_abi::measure(&w.b,other,other,&mut w.d,&mut score,&mut problem);
+    if larger == NONE { return NONE; }
+    w.tuned = real::lt(teacher_time(&w.d,larger),teacher_time(&w.d,stock));
+    let tuned = w.tuned;
+    put_tuning(&mut w,stock,larger,if tuned { 1usize } else { 0usize });
+    if tuned { other } else { first }
+}
+
+// ---- The decision ---------------------------------------------------------------
+
+fn undecided(w: &mut Work) -> usize uses alloc {
+    let root = cert_value::table(&mut w.d);
+    lref_trial::put_words(&mut w.d,root,b"reason",b"no distinct proved alternative");
+    w.validation = root;
+    0
+}
+
+/// Attempt 0 is the original. It stays unless one candidate wins enough of
+/// the new pairs. Another candidate is never tried on the same evidence.
+pub fn decide(w: &mut Work, scores: &lbench_paired::Scores, confidence: usize, tie: bool, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut best = NONE;
+    for i in 0usize..scores.indices.len() {
+        if scores.indices[i] == 0 { continue; }
+        if best == NONE || real::lt(scores.times[i],scores.times[best]) { best = i; }
+    }
+    if best == NONE { return undecided(&mut w); }
+    let index = scores.indices[best];
+    let mut place = NONE;
+    for k in 0usize..w.q.indices.len() { if w.q.indices[k] == index { place = k; } }
+    if place == NONE { cert_text::put(&mut problem,b"missing nominee"); return NONE; }
+    let mine = w.q.benches[place];
+    let original = w.q.benches[0];
+    let mut s = lbench_abi::samples();
+    for round in 0usize..RUNS {
+        if !lbench_abi::sample(&w.b,mine,original,round%2 == 1,tie,&mut w.d,&mut s,&mut problem) { return NONE; }
+    }
+    let mut wins = 0usize;
+    for round in 0usize..RUNS { if real::gt(s.trials.speedups[round],ONE) { wins = wins+1; } }
+    let all = lbench_times::summary(&s.trials);
+    let report = lbench_abi::summarize(&mut w.d,&s);
+    let attempt = w.attempts[index];
+    cert_value::set(&mut w.d,attempt,b"validation",report);
+    // A confirmed ratio above one has a relative time below one.
+    let improved = lref_search::significant(wins,confidence) && real::gt(all.pooled,ONE) && real::lt(scores.times[best],ONE);
+    let root = cert_value::table(&mut w.d);
+    lbench_json::put_count(&mut w.d,root,b"nominee",index as u64);
+    lref_trial::put_words(&mut w.d,root,b"method",b"one-sided paired sign test");
+    lbench_json::put_count(&mut w.d,root,b"confidence_percent",confidence as u64);
+    cert_value::put_flag(&mut w.d,root,b"held_out_rows",tie);
+    lbench_json::put_count(&mut w.d,root,b"runs",RUNS as u64);
+    lbench_json::put_count(&mut w.d,root,b"wins",wins as u64);
+    lbench_json::put_real(&mut w.d,root,b"pooled_speedup",all.pooled);
+    cert_value::put_flag(&mut w.d,root,b"improved",improved);
+    w.validation = root;
+    w.decided = all.pooled;
+    if improved { index } else { 0 }
+}

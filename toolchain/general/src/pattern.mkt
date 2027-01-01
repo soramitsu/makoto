@@ -1,0 +1,257 @@
+use arena::get;
+use arena::put;
+use frame::look;
+use frame::bump;
+use frame::accept;
+use frame::expect;
+use frame::code;
+use frame::ask;
+use frame::again;
+use frame::refuse;
+use frame::open;
+use frame::wrap;
+
+// Types and patterns. States are local to each rule.
+
+const LIST: usize = 1;
+const LIST_NEXT: usize = 2;
+const AFTER_ELEMENT: usize = 3;
+const LENGTH: usize = 4;
+const END: usize = 5;
+const ARGS: usize = 6;
+const ARGS_NEXT: usize = 7;
+const MORE: usize = 8;
+const FIELDS: usize = 9;
+const FIELDS_NEXT: usize = 10;
+
+// Read up to three names joined by `::` into the words A, B and C.
+pub fn path(m: &mut [usize], node: usize) {
+    let mut slot: usize = tree::A;
+    while slot <= tree::C
+        decreases 9 - slot
+    {
+        let mut found: usize = 0;
+        if look(&m) == scanner::WORD + words::SELF_TYPE || look(&m) == scanner::WORD + words::SELF_VALUE {
+            found = get(&m, frame::here(&m), scanner::NAME);
+            bump(&mut m);
+        } else {
+            found = frame::segment(&mut m);
+        }
+        put(&mut m, node, slot, found);
+        slot = slot + 1;
+        if look(&m) != scanner::COLONS || frame::ahead(&m, 1) == 60 { return; }
+        bump(&mut m);
+    }
+    frame::wrong(&mut m, faults::SYNTAX);
+}
+
+fn type_start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let kind: usize = look(&m);
+    if kind == 38 {
+        let node: usize = open(&mut m, f, tree::TYPE_REF);
+        bump(&mut m);
+        let unique: bool = accept(&mut m, scanner::WORD + words::MUT);
+        if unique { put(&mut m, node, tree::A, 1); }
+        return ask(&mut m, f, END, frame::TYPE, 0);
+    }
+    if kind == 91 {
+        let slice: usize = open(&mut m, f, tree::TYPE_SLICE);
+        bump(&mut m);
+        return ask(&mut m, f, AFTER_ELEMENT, frame::TYPE, 0);
+    }
+    if kind == 40 {
+        let tuple: usize = open(&mut m, f, tree::TYPE_TUPLE);
+        bump(&mut m);
+        return again(&mut m, f, LIST);
+    }
+    if kind == scanner::NUMBER {
+        let number: usize = open(&mut m, f, tree::NUMBER);
+        let token: usize = frame::here(&m);
+        put(&mut m, number, tree::A, token);
+        bump(&mut m);
+        return frame::DONE;
+    }
+    if kind == scanner::IDENT || kind == scanner::WORD + words::SELF_TYPE {
+        let named: usize = open(&mut m, f, tree::TYPE_NAME);
+        path(&mut m, named);
+        // After `as` a `<` is always a comparison.
+        if look(&m) != 60 || get(&m, f, frame::ARG) == 1 { return frame::DONE; }
+        bump(&mut m);
+        return again(&mut m, f, ARGS);
+    }
+    if kind == scanner::WORD + words::FN || kind == scanner::WORD + words::CHAR || kind == scanner::WORD + words::F32 || kind == scanner::WORD + words::ISIZE {
+        return refuse(&mut m, faults::UNSUPPORTED);
+    }
+    return refuse(&mut m, faults::SYNTAX);
+}
+
+// `(T)` is not a type of the language, so a tuple of one needs its comma.
+fn type_list(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == LIST {
+        let ended: bool = accept(&mut m, 41);
+        if ended { return frame::DONE; }
+        return ask(&mut m, f, LIST_NEXT, frame::TYPE, 0);
+    }
+    if look(&m) == 44 { bump(&mut m); return again(&mut m, f, LIST); }
+    if tree::first(&m, node) == tree::last(&m, node) { return refuse(&mut m, faults::SYNTAX); }
+    expect(&mut m, 41);
+    return frame::DONE;
+}
+
+pub fn type_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    let node: usize = get(&m, f, frame::NODE);
+    if state == 0 { return type_start(&mut m, f); }
+    if state == LIST || state == LIST_NEXT { return type_list(&mut m, f, state); }
+    if state == AFTER_ELEMENT {
+        let sized: bool = accept(&mut m, 59);
+        if sized {
+            put(&mut m, node, tree::KIND, tree::TYPE_ARRAY);
+            return ask(&mut m, f, LENGTH, frame::EXPR, frame::LOWEST);
+        }
+        expect(&mut m, 93);
+        return frame::DONE;
+    }
+    if state == LENGTH { expect(&mut m, 93); return frame::DONE; }
+    if state == ARGS { return ask(&mut m, f, ARGS_NEXT, frame::TYPE, 0); }
+    if state == ARGS_NEXT {
+        let more: bool = accept(&mut m, 44);
+        if more && !frame::closes(&m) { return again(&mut m, f, ARGS); }
+        frame::close_angle(&mut m);
+    }
+    return frame::DONE;
+}
+
+fn number(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, tree::NUMBER_PATTERN);
+    let negative: bool = accept(&mut m, 45);
+    if negative { put(&mut m, node, tree::B, 1); }
+    if look(&m) != scanner::NUMBER { return refuse(&mut m, faults::SYNTAX); }
+    let token: usize = frame::here(&m);
+    put(&mut m, node, tree::A, token);
+    bump(&mut m);
+    if look(&m) == scanner::DOTS_EQ && get(&m, f, frame::ARG) != RANGE_END {
+        let range: usize = wrap(&mut m, f, tree::RANGE_PATTERN);
+        bump(&mut m);
+        return ask(&mut m, f, MORE, frame::PATTERN, RANGE_END);
+    }
+    return again(&mut m, f, MORE);
+}
+
+// The argument of the upper end of a range, which must be a number.
+const RANGE_END: usize = 1;
+
+fn named(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    if code(&m) == words::UNDERSCORE {
+        let any: usize = open(&mut m, f, tree::ANY);
+        bump(&mut m);
+        return again(&mut m, f, MORE);
+    }
+    let node: usize = open(&mut m, f, tree::BINDING);
+    let word: usize = code(&m);
+    path(&mut m, node);
+    let kind: usize = look(&m);
+    if get(&m, node, tree::B) == 0 && word != words::NONE && kind != 40 && kind != 123 {
+        if frame::taken(word) { tree::blame(&mut m, faults::RESERVED, node); }
+        return again(&mut m, f, MORE);
+    }
+    put(&mut m, node, tree::KIND, tree::VARIANT_PATTERN);
+    if kind == 40 { bump(&mut m); return again(&mut m, f, LIST); }
+    if kind == 123 {
+        bump(&mut m);
+        put(&mut m, node, tree::D, 1);
+        return again(&mut m, f, FIELDS);
+    }
+    return again(&mut m, f, MORE);
+}
+
+fn pattern_start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let kind: usize = look(&m);
+    if kind == scanner::NUMBER || kind == 45 { return number(&mut m, f); }
+    if get(&m, f, frame::ARG) == RANGE_END { return refuse(&mut m, faults::SYNTAX); }
+    if kind == scanner::WORD + words::TRUE || kind == scanner::WORD + words::FALSE {
+        let flag: usize = open(&mut m, f, tree::BOOL_PATTERN);
+        if kind == scanner::WORD + words::TRUE { put(&mut m, flag, tree::A, 1); }
+        bump(&mut m);
+        return again(&mut m, f, MORE);
+    }
+    if kind == scanner::WORD + words::MUT {
+        bump(&mut m);
+        let node: usize = open(&mut m, f, tree::BINDING);
+        let name: usize = frame::name(&mut m);
+        put(&mut m, node, tree::A, name);
+        put(&mut m, node, tree::B, 1);
+        return frame::DONE;
+    }
+    // There is no pattern for the unit value.
+    if kind == 40 && frame::ahead(&m, 1) == 41 { return refuse(&mut m, faults::SYNTAX); }
+    if kind == 40 {
+        let tuple: usize = open(&mut m, f, tree::TUPLE_PATTERN);
+        bump(&mut m);
+        return again(&mut m, f, LIST);
+    }
+    if kind == scanner::IDENT || kind == scanner::WORD + words::SELF_TYPE { return named(&mut m, f); }
+    return refuse(&mut m, faults::SYNTAX);
+}
+
+fn fields(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == FIELDS_NEXT {
+        let more: bool = accept(&mut m, 44);
+        if !more { expect(&mut m, 125); return again(&mut m, f, MORE); }
+    }
+    if look(&m) == scanner::DOTS {
+        bump(&mut m);
+        put(&mut m, node, tree::D, 3);
+        let comma: bool = accept(&mut m, 44);
+        expect(&mut m, 125);
+        return again(&mut m, f, MORE);
+    }
+    let ended: bool = accept(&mut m, 125);
+    if ended { return again(&mut m, f, MORE); }
+    return ask(&mut m, f, FIELDS_NEXT, frame::FIELD_PATTERN, 0);
+}
+
+// `path` leaves the second segment of a variant in B. A binding keeps its
+// mutability there, which only `mut` sets.
+pub fn pattern_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 { return pattern_start(&mut m, f); }
+    if state == LIST {
+        let ended: bool = accept(&mut m, 41);
+        if ended { return again(&mut m, f, MORE); }
+        return ask(&mut m, f, LIST_NEXT, frame::PATTERN, 0);
+    }
+    if state == LIST_NEXT {
+        let comma: bool = accept(&mut m, 44);
+        if comma { return again(&mut m, f, LIST); }
+        expect(&mut m, 41);
+        return again(&mut m, f, MORE);
+    }
+    if state == FIELDS || state == FIELDS_NEXT { return fields(&mut m, f, state); }
+    if look(&m) != 124 || get(&m, f, frame::ARG) != 0 { return frame::DONE; }
+    if tree::kind(&m, get(&m, f, frame::NODE)) != tree::EITHER {
+        let either: usize = wrap(&mut m, f, tree::EITHER);
+    }
+    bump(&mut m);
+    return ask(&mut m, f, MORE, frame::PATTERN, ALTERNATIVE);
+}
+
+// The argument of a pattern that is itself one alternative of several.
+const ALTERNATIVE: usize = 2;
+
+// `name: pattern`, or `name` alone, which binds the field under its own name.
+pub fn field_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    let node: usize = open(&mut m, f, tree::FIELD_PATTERN);
+    let name: usize = frame::name(&mut m);
+    put(&mut m, node, tree::A, name);
+    let given: bool = accept(&mut m, 58);
+    if given { return ask(&mut m, f, 1, frame::PATTERN, 0); }
+    let token: usize = get(&m, node, tree::AT);
+    let bound: usize = tree::node(&mut m, tree::BINDING, token);
+    put(&mut m, bound, tree::A, name);
+    tree::adopt(&mut m, node, bound);
+    return frame::DONE;
+}

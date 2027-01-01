@@ -1,0 +1,318 @@
+// Read a width-26 graph already independently validated by strip/check.mkt.
+// Derive the entire extremal list. Recheck positive rows in the unforced
+// cellular automaton. Exclude a shared suffix using a separate forward
+// calculation on a 29-cell right strip with arbitrary exterior bits.
+// Independent proof reader. Nearest neighbor in the most significant bit.
+// Parallel truth table. Neighborhoods 001, 010, 011 and 100 map to one.
+fn tick(s: usize, center: usize, outside: usize, size: usize) -> usize {
+    let mask = size-1;
+    let left = (s >> 1) | (center*(size/2));
+    let right = ((s << 1) & mask) | outside;
+    let x = mask ^ left;
+    let y = mask ^ s;
+    let z = mask ^ right;
+    (x & y & right) | (x & s & z) | (x & s & right) | (left & y & z)
+}
+
+fn byte() -> usize uses io {
+    match read_byte() { Some(b) => b as usize, None => 256usize }
+}
+
+fn read(end: usize) -> Option<usize> uses io {
+    let mut b = byte();
+    if b == 48 {
+        if byte() != end { return None; }
+        return Some(0usize);
+    }
+    if b < 49 || b > 57 { return None; }
+    let mut n = 0usize;
+    for k in 0usize..14 {
+        n = 10*n+(b-48);
+        b = byte();
+        if b == end { return Some(n); }
+        if b < 48 || b > 57 { return None; }
+    }
+    None
+}
+
+
+fn signal(k: usize) -> u64 {
+    let a = [9521773618280833288u64,10417411027145933352u64,9521773618280833300u64,
+             3074457345618258602u64,9521773618280833289u64,10417411027145933353u64,
+             9521773618280833301u64];
+    a[k]
+}
+
+fn witness(k: usize) -> u64 {
+    let a = [85661006316u64,0,9610930,2197152,82890017399,0,40826089];
+    a[k]
+}
+
+fn forward(left: u128, right: u64, q: u64) -> bool {
+    let mut row = [0usize;257];
+    for i in 0usize..128 {
+        row[127-i] = ((left >> (i as u32))%2) as usize;
+        if i < 64 { row[129+i] = ((right >> (i as u32))%2) as usize; }
+    }
+    for t in 0usize..128 {
+        if row[128] != t%2 { return false; }
+        if t%2 == 0 && row[129] != ((q >> ((t/2) as u32))%2) as usize { return false; }
+        let mut a = row[t];
+        for i in (t+1)..(256-t) {
+            let b = row[i];
+            let key = 4*a+2*b+row[i+1];
+            row[i] = (30usize >> (key as u32))%2;
+            a = b;
+        }
+    }
+    row[128] == 0
+}
+
+// Enumerate 29-bit rows with the first 15 prescribed samples.
+// Append two cells at a time on the right. A new sample depends
+// only on the cells already present.
+fn fits(x:usize, depth:usize, bits:u64) -> bool {
+    let top = 1usize << ((2*depth-1) as u32);
+    let mut s = x;
+    for j in 0usize..depth {
+        if (s/(top/2)) != ((bits >> (j as u32))%2) as usize { return false; }
+        s = tick(tick(s,0,0,top),1,0,top);
+    }
+    true
+}
+
+fn initial_rows(x:usize, depth:usize, bits:u64, rows:&mut Vec<usize>) uses alloc {
+    if !fits(x,depth,bits) { return; }
+    if depth == 15 {
+        assert vec_try_reserve(&mut rows,1);
+        vec_push(&mut rows,x);
+        return;
+    }
+    for j in 0usize..4 { initial_rows(4*x+j,depth+1,bits,&mut rows); }
+}
+
+fn forbidden() uses io,alloc {
+    let bits = signal(1) >> 4;
+    assert bits == signal(5) >> 4;
+    let mut a: Vec<usize> = vec_new();
+    initial_rows((bits%2) as usize,1,bits,&mut a);
+    assert a.len() == 471040;
+    let mut seen: Vec<u64> = vec_new();
+    let size = 1usize << 29;
+    assert vec_try_reserve(&mut seen,size/64);
+    for j in 0usize..size/64 { vec_push(&mut seen,0u64); }
+    print_str("suffix="); print_uint(bits); print_str(" rows="); print_uint(a.len() as u64);
+    for t in 1usize..46 {
+        assert a.len() > 0;
+        let mut b: Vec<usize> = vec_new();
+        for i in 0usize..a.len() {
+            for x in 0usize..2 {
+                let s = tick(a[i],0,x,size);
+                for y in 0usize..2 {
+                    let u = tick(s,1,y,size);
+                    let mask = 1u64 << ((u%64) as u32);
+                    if seen[u/64]&mask != 0 { continue; }
+                    if !fits(u,15,bits >> (t as u32)) { continue; }
+                    seen[u/64] = seen[u/64] | mask;
+                    assert vec_try_reserve(&mut b,1);
+                    vec_push(&mut b,u);
+                }
+            }
+        }
+        for i in 0usize..b.len() { seen[b[i]/64] = 0; }
+        if t%5 == 0 { print_str(",");print_uint(b.len() as u64); }
+        a = b;
+    }
+    assert a.len() == 0;
+    println();
+}
+
+fn measure(q: u128, stats: &mut [usize]) uses io {
+    let mut c = 0u128;
+    for i in 0u32..64 { c = c | (2u128 << (2*i)); }
+    let mut r = q;
+    let mut last = 0usize;
+    let mut count = 0usize;
+    let mut initial = 0u128;
+    for j in 0usize..128 {
+        let l = (c >> 1) ^ (c | r);
+        if l%2 != 0 {
+            last = j+1;
+            count += 1;
+            initial = initial | (1u128 << (j as u32));
+        }
+        r = c;
+        c = l;
+    }
+    let mut compact = 0u64;
+    for j in 0u32..64 {
+        compact = compact | ((((q >> (2*j))%2) as u64) << j);
+    }
+    let mut dead = false;
+    for t in 0u32..5 {
+        if ((compact >> t) & ((1u64 << 60)-1)) == (signal(1) >> 4) { dead = true; }
+    }
+    if dead { stats[2] += 1; }
+    assert last >= 114 && count >= 18;
+    if last == 114 || count == 18 {
+        let k = stats[1];
+        assert k < 7 && compact == signal(k);
+        let x = witness(k);
+        assert dead == (x == 0);
+        if !dead {
+            assert forward(initial,x,compact);
+            assert !forward(initial,x^1,compact);
+            for i in 0u32..128 { assert !forward(initial ^ (1u128 << i),x,compact); }
+        }
+        print_uint(k as u64);print_str(" ");print_uint(compact);print_str(" ");
+        print_uint(last as u64); print_str(" "); print_uint(count as u64); print_str(" ");
+        print_uint((initial >> 64) as u64);print_str(" "); print_uint((initial% (1u128 << 64)) as u64);
+        if dead { print_str(" excluded"); } else { print_str(" ");print_uint(x); }
+        println();
+        stats[1] += 1;
+    }
+    stats[0] += 1;
+}
+
+fn paths(edges: &[usize], state: usize, used: u32, q: u128, stats: &mut [usize]) uses io {
+    if state == 0 { return; }
+    if used == 64 { measure(q,&mut stats); return; }
+    paths(&edges,edges[2*state],used+1,q,&mut stats);
+    paths(&edges,edges[2*state+1],used+1,q | (1u128 << (2*used)),&mut stats);
+}
+
+
+// For the 193-bit problem recompute the entire extremal rows and
+// check their unforced forward cones using only the rule table.
+fn verify_long(q:u128, k:usize, radius:usize, ones:usize) uses io {
+    let right = [7899560638u64,61453408,32,60769834753];
+    let mut past = [0usize;193];
+    for n in 1usize..193 {
+        let t = 192-n;
+        let mut r = if t%2 == 0 { ((q >> ((t/2) as u32))&1) as usize } else { 0usize };
+        let mut c = t%2;
+        for j in 0usize..n {
+            let key = (2*c+r) as u32;
+            let l = if ((30usize >> key)&1) == past[j] { 0usize } else { 1usize };
+            assert ((30usize >> (key+4*(l as u32)))&1) == past[j];
+            past[j] = c; r = c; c = l;
+        }
+        past[n] = c;
+    }
+    let mut row = [0usize;385];
+    let mut count = 0usize;
+    let mut last = 0usize;
+    for j in 1usize..193 {
+        row[192-j] = past[j];
+        if past[j] != 0 { count += 1; last = j; }
+        if j <= 64 { row[192+j] = ((right[k] >> ((j-1) as u32))&1) as usize; }
+        if k == 2 { assert (j%7 == 1) == (past[j] == 1); }
+    }
+    assert count == ones && radius == last;
+    for t in 0usize..192 {
+        assert row[192] == t%2;
+        if t%2 == 0 { assert row[193] == ((q >> ((t/2) as u32))&1) as usize; }
+        let mut a = row[t];
+        for i in (t+1)..384-t {
+            let b = row[i];
+            row[i] = (30usize >> ((4*a+2*b+row[i+1]) as u32))&1;
+            a = b;
+        }
+    }
+    assert row[192] == 0;
+    print_uint((k+7) as u64);print_str(" ");
+    print_uint((q >> 64) as u64);print_str(" "); print_uint((q%(1u128 << 64)) as u64);
+    print_str(" "); print_uint(radius as u64);print_str(" "); print_uint(ones as u64);
+    print_str(" ");
+    for i in 1usize..193 { print_uint(past[i] as u64); }
+    print_str(" "); print_uint(right[k]); println();
+}
+
+// Time is stored earliest first, split after 128 bits. The sole
+// center bit at time 192 is zero. Each step drops one valid bit.
+fn long_row(q:u128, stats:&mut [usize]) uses io {
+    let mut a = 0u128;
+    let mut b = 0u128;
+    for j in 0u32..64 { a = a | (((q >> j)&1) << (2*j)); }
+    for j in 0u32..32 { b = b | (((q >> (64+j))&1) << (2*j)); }
+    let mut c = 0u128;
+    for j in 0u32..64 { c = c | (2u128 << (2*j)); }
+    let mut d = c % (1u128 << 64);
+    let mut count = 0usize;
+    let mut radius = 0usize;
+    for i in 1usize..193 {
+        let l = ((c >> 1) | (d <<% 127)) ^ (a | c);
+        let h = (d >> 1) ^ (d | b);
+        a = c; b = d; c = l; d = h;
+        count += (l&1) as usize;
+        if (l&1) != 0 { radius = i; }
+    }
+    stats[0] += 1;
+    assert radius >= 173 && count >= 28;
+    if radius == 173 || count == 28 {
+        assert stats[1] < 4;
+        verify_long(q,stats[1],radius,count);
+        stats[1] += 1;
+        if radius == 173 { stats[2] += 1; }
+        if count == 28 { stats[3] += 1; }
+    }
+}
+
+fn longer(edges:&[usize], state:usize, used:u32, q:u128, stats:&mut [usize]) uses io {
+    if state == 0 { return; }
+    if used == 96 { long_row(q,&mut stats);return; }
+    longer(&edges,edges[2*state],used+1,q,&mut stats);
+    longer(&edges,edges[2*state+1],used+1,q|(1u128 << used),&mut stats);
+}
+
+fn check() -> Option<()> uses io,alloc {
+    let w = read(44)?;
+    let n = read(44)?;
+    let p = read(44)?;
+    let base = read(10)?;
+    if w != 26 || n != 179182 || p != 1093 || base != 10000 { return None; }
+    let mut edges: Vec<usize> = vec_new();
+    let mut weights: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut edges,2*n) && vec_try_reserve(&mut weights,n);
+    for i in 0usize..n {
+        let id = read(44)?;
+        let a = read(44)?;
+        let b = read(44)?;
+        let value = read(10)?;
+        if id != i || a >= n || b >= n { return None; }
+        if (i == 0 && (value != 0 || a != 0 || b != 0)) || (i != 0 && value < base) { return None; }
+        vec_push(&mut edges,a);
+        vec_push(&mut edges,b);
+        vec_push(&mut weights,value);
+    }
+    if byte() != 256 { return None; }
+    let mut stats = [0usize;5];
+    paths(&edges,1,0,0,&mut stats);
+    assert stats[0] == 190700 && stats[1] == 7;
+    forbidden();
+    print_str("discarded="); print_uint(stats[2] as u64);
+    print_str(" surviving="); print_uint((stats[0]-stats[2]) as u64); println();
+    let mut extended = [0usize;4];
+    longer(&edges,1,0,0,&mut extended);
+    assert extended[0] == 4590297 && extended[1] == 4;
+    assert extended[2] == 2 && extended[3] == 2;
+    print_str("words96=");print_uint(extended[0] as u64);println();
+    Some(())
+}
+fn main() -> u8 uses io,alloc {
+    match check() {
+        Some(_) => 0u8,
+        None => { eprint_bytes(b"expected verified width-26 graph\n"); 1u8 }
+    }
+}
+
+
+#[test]
+fn controls() {
+    for s in 0usize..8 {
+        assert (tick(s,0,0,8)/2)%2 == ((30usize >> (s as u32)) & 1);
+    }
+    assert !forward(0,0,0);
+    assert fits(0,1,0) && !fits(0,1,1);
+    assert !fits(4,2,3) && fits(4,2,1);
+}

@@ -1,0 +1,274 @@
+use ml_log::ln;
+use ml_manifold::{begin, check};
+use ml_neighbors::Links;
+use ml_manifold_affinity::{dense, sparse, usable_perplexity};
+use ml_manifold_tsne_steps::{
+    Forces,
+    Pace,
+    State,
+    advance,
+    entropy,
+    forces,
+    gradient,
+    places,
+    state,
+};
+use ml_real::max;
+use ml_vec::push;
+use ml_vector::all_finite;
+
+/// The standard deviation of the start along the first axis.
+const SPREAD: f64 = 1e-4;
+
+/// The largest number of points for which `Auto` takes all pairs.
+const FEW: usize = 2000;
+
+pub fn tsne_default() -> TsneConfig {
+    TsneConfig {
+        dims: 2,
+        perplexity: 30.0,
+        metric: Metric::Euclidean,
+        method: Method::Auto,
+        exaggeration: 12.0,
+        early: 250,
+        iterations: 1000,
+        rate: 0.0,
+        start: Start::Principal,
+        every: 50,
+        tolerance: 1e-3,
+    }
+}
+
+fn usable(c: &TsneConfig) -> bool {
+    let sizes = c.perplexity >= 1.0 && c.exaggeration >= 1.0 && c.rate >= 0.0 && c.tolerance >= 0.0;
+    let bounded = c.perplexity < 1e300 && c.exaggeration < 1e300 && c.rate < 1e300;
+    let angle = match c.method {
+        Method::Tree(a) => a >= 0.0 && a < 1e100 && c.dims == 2,
+        _ => true,
+    };
+    sizes && bounded && angle && c.dims > 0 && c.every > 0
+}
+
+/// What the affinities say about themselves.
+struct Seen {
+    widths: Bandwidths,
+    neighbours: usize,
+}
+
+fn blank() -> Bandwidths {
+    Bandwidths { betas: vec_new(), perplexities: vec_new(), unmatched: 0 }
+}
+
+/// The angle of the tree, or a negative number for all pairs.
+fn angle_of(c: &TsneConfig, n: usize) -> f64 {
+    match c.method {
+        Method::Exact => -1.0,
+        Method::Tree(a) => a,
+        Method::Auto => if n <= FEW || c.dims != 2 { -1.0 } else { 0.5 },
+    }
+}
+
+/// The affinities as forces, and the numbers about them.
+struct Ready {
+    f: Forces,
+    seen: Seen,
+    /// `sum p ln p` and the sum of `p`.
+    entropy: f64,
+    mass: f64,
+}
+
+fn ready_pairs(x: &Matrix, c: &TsneConfig, perplexity: f64) -> Result<Ready, Error>
+    uses alloc
+{
+    let mut d = dense(&x, &c.metric, perplexity)?;
+    let (s, mass) = entropy(&d.p.data);
+    let widths = mem_replace(&mut d.widths, blank());
+    let others = if x.rows == 0 { 0 } else { x.rows - 1 };
+    Ok(
+        Ready {
+            f: Forces::Pairs(d),
+            seen: Seen { widths: widths, neighbours: others },
+            entropy: s,
+            mass: mass,
+        },
+    )
+}
+
+fn ready_tree(x: &Matrix, c: &TsneConfig, perplexity: f64, angle: f64) -> Result<Ready, Error>
+    uses alloc
+{
+    let mut g = sparse(&x, &c.metric, perplexity)?;
+    let (s, mass) = entropy(&g.p.distances);
+    let widths = mem_replace(&mut g.widths, blank());
+    let k = g.neighbours;
+    Ok(
+        Ready {
+            f: Forces::Tree(g, angle),
+            seen: Seen { widths: widths, neighbours: k },
+            entropy: s,
+            mass: mass,
+        },
+    )
+}
+
+/// The divergence from the logarithm sum at the present places.
+fn divergence(a: &Ready, stretch: f64, z: f64) -> f64 {
+    a.entropy + stretch + a.mass * ln(z)
+}
+
+/// The course of the iteration.
+struct Course {
+    objective: Vec<f64>,
+    recorded: Vec<usize>,
+    done: usize,
+    change: f64,
+    converged: bool,
+}
+
+fn record(h: &mut Course, at: usize, value: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut h.objective, value)?;
+    push(&mut h.recorded, at)
+}
+
+fn last_of(v: &[f64]) -> f64 {
+    if v.len() > 0 { v[v.len() - 1] } else { 0.0 }
+}
+
+/// Compute the forces after `t` iterations and record the divergence. True when the iteration
+/// is to end.
+fn look(s: &mut State, a: &Ready, c: &TsneConfig, t: usize, h: &mut Course) -> Result<bool, Error>
+    uses alloc
+{
+    let stretch = forces(&mut s, &a.f, true)?;
+    let value = divergence(&a, stretch, s.z);
+    if !(f64_abs(value) < 1e300) {
+        return Err(Error::Domain);
+    }
+    let before = last_of(&h.objective);
+    let earlier = h.recorded.len() > 0 && h.recorded[h.recorded.len() - 1] >= c.early;
+    record(&mut h, t, value)?;
+    if !earlier {
+        return Ok(false);
+    }
+    let size = f64_abs(value);
+    h.change = if before == value { 0.0 } else { f64_abs(before - value) / size };
+    h.converged = h.change <= c.tolerance;
+    Ok(h.converged && c.tolerance > 0.0)
+}
+
+fn follow(s: &mut State, a: &Ready, c: &TsneConfig, rate: f64) -> Result<Course, Error>
+    uses alloc
+{
+    let mut h = Course {
+        objective: vec_new(),
+        recorded: vec_new(),
+        done: 0,
+        change: 0.0,
+        converged: false,
+    };
+    for t in 0..c.iterations {
+        if c.every > 0 && t % c.every == 0 {
+            let end = look(&mut s, &a, &c, t, &mut h)?;
+            if end {
+                return Ok(h);
+            }
+        } else {
+            let _none = forces(&mut s, &a.f, false)?;
+        }
+        let early = t < c.early;
+        let pace = Pace {
+            exaggeration: if early { c.exaggeration } else { 1.0 },
+            momentum: if early { 0.5 } else { 0.8 },
+            rate: rate,
+        };
+        advance(&mut s, pace);
+        h.done = t + 1;
+    }
+    let _end = look(&mut s, &a, &c, c.iterations, &mut h)?;
+    Ok(h)
+}
+
+pub fn tsne(x: &Matrix, c: &TsneConfig, r: &mut Rng) -> Result<Tsne, Error> {
+    check(&x)?;
+    if !usable(&c) {
+        return Err(Error::Domain);
+    }
+    let n = x.rows;
+    let perplexity = usable_perplexity(c.perplexity, n);
+    let angle = angle_of(&c, n);
+    let mut a = if angle < 0.0 {
+        ready_pairs(&x, &c, perplexity)?
+    } else {
+        ready_tree(&x, &c, perplexity, angle)?
+    };
+    let start = begin(&x, &c.start, c.dims, SPREAD, &mut r)?;
+    let mut s = state(&start)?;
+    let rate = if c.rate > 0.0 { c.rate } else { max(50.0, (n as% f64) / (4.0 * c.exaggeration)) };
+    let mut h = follow(&mut s, &a, &c, rate)?;
+    let y = places(&s)?;
+    if !all_finite(&y.data) {
+        return Err(Error::Domain);
+    }
+    let value = last_of(&h.objective);
+    let objective = mem_replace(&mut h.objective, vec_new());
+    let recorded = mem_replace(&mut h.recorded, vec_new());
+    let widths = mem_replace(&mut a.seen.widths, blank());
+    Ok(
+        Tsne {
+            embedding: Embedding {
+                points: y,
+                objective: objective,
+                recorded: recorded,
+                iterations: h.done,
+                converged: h.converged,
+            },
+            divergence: value,
+            change: h.change,
+            perplexity: perplexity,
+            widths: widths,
+            neighbours: a.seen.neighbours,
+            rate: rate,
+            tree: angle >= 0.0,
+        },
+    )
+}
+
+pub fn slope(p: &Dense, y: &Matrix) -> Result<Slope, Error> {
+    check(&y)?;
+    if p.p.rows != y.rows || p.p.cols != y.rows {
+        return Err(Error::Shape);
+    }
+    let copy = Dense { p: ml_matrix::copied(&p.p)?, widths: blank() };
+    let (s, mass) = entropy(&p.p.data);
+    from_forces(Forces::Pairs(copy), s, mass, &y)
+}
+
+fn from_forces(f: Forces, s: f64, mass: f64, y: &Matrix) -> Result<Slope, Error>
+    uses alloc
+{
+    let a = Ready { f: f, seen: Seen { widths: blank(), neighbours: 0 }, entropy: s, mass: mass };
+    let mut at = state(&y)?;
+    let stretch = forces(&mut at, &a.f, true)?;
+    let value = divergence(&a, stretch, at.z);
+    Ok(Slope { gradient: gradient(&at)?, divergence: value, z: at.z })
+}
+
+pub fn tree_slope(p: &Sparse, y: &Matrix, angle: f64) -> Result<Slope, Error> {
+    check(&y)?;
+    if y.cols != 2 || !(angle >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let copy = Sparse {
+        p: Links {
+            offsets: ml_vec::copied::<usize>(&p.p.offsets)?,
+            indices: ml_vec::copied::<usize>(&p.p.indices)?,
+            distances: ml_vec::copied::<f64>(&p.p.distances)?,
+        },
+        widths: blank(),
+        neighbours: p.neighbours,
+    };
+    let (s, mass) = entropy(&p.p.distances);
+    from_forces(Forces::Tree(copy, angle), s, mass, &y)
+}

@@ -1,4 +1,4 @@
--- Generated from Lowering::int_binary's integer equality arm.
+-- Generated from the equality case of compare in np_lower.mkt.
 namespace NativeProof.DirectEqualitySource
 def subtractRight : Bool := true
 def reverseSign : Bool := true

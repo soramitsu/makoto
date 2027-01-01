@@ -43,13 +43,15 @@ sh formal/native/release/call_graph.sh library.dylib replay \
     --expect-sources "$(jq -r .verification_sources_sha256 evidence/report.json)"
 ```
 
-The Rust Saniwa example invokes the first command when it regenerates
-the goals. The two standalone controls run Lean and leanchecker on the
+Production and replay run the first command in a second process to
+derive the goals. The [Saniwa
+program](../../saniwa/linked_proofs/main.mkt) then makes or replays the
+proofs. The two standalone controls run Lean and leanchecker on the
 branch correspondence and seven word or slot changes. Both production
 and replay run those controls after Saniwa checks the serialized proofs.
 The [receipt checker](src/receipt.mkt) compares the source snapshots,
-the image identity in the Rust result and the bundle, the object count
-and the common verifier base before publishing a report. The source
-digest covers the launcher, Makoto checkers, Flow worker, proof templates
-and Saniwa verification sources. Reproducing a historical source digest
-requires the corresponding source revision.
+the image identity in its result and the bundle, the object count and
+the common verifier base before publishing a report. The source digest
+covers the launcher, Makoto checkers, Flow worker, proof templates and
+every file that the Saniwa program was built from. Reproducing a
+historical source digest requires the corresponding source revision.

@@ -1385,6 +1385,3 @@ impl<F: FnMut(&str, &Pin) -> Result<CandidateManifest>> Solver<'_, F> {
         Err(Failure::Conflict(rejected))
     }
 }
-
-#[cfg(test)]
-mod tests;

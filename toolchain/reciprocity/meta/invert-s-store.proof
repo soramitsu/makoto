@@ -1,0 +1,60 @@
+; A successful synth call carries its inference from the entry heap
+; to the heap returned by the type cache write.
+(def SzOut (-> KSig MsDecode CxView JzSafe RwAddr MsWord RwAddr MsWord Prop)
+  (fn D KSig d MsDecode view CxView safe JzSafe h RwAddr t MsWord G RwAddr v MsWord
+    (And (safe G) (MmInfer D KNil d t (view h) v (view G)))))
+; The write contract identifies the physical field and the logical
+; edit. The typing derivation must be supplied independently.
+(def SzWrites (-> KSig MsDecode CxView JzSafe JwIndex JzAddr JzSize CxMux Prop)
+  (fn D KSig d MsDecode view CxView safe JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+    (Pi h RwAddr t MsWord v MsWord
+      (let i (FsSix (idx t)) (let next (CxPut pick h (addr h i) v)
+        (-> (JzIn D d view safe h t) (McLive (view h) v) (BiLt i (len h))
+            (And (safe next) (And (McDecode d (view next))
+                 (McEdit (view h) (view next) (McOne McI t v))))))))))
+(thm SzStore
+  (Pi D KSig d MsDecode view CxView safe JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+      h RwAddr t MsWord G RwAddr v MsWord
+    (-> (SzWrites D d view safe idx addr len pick) (JzIn D d view safe h t)
+        (safe G) (MmPath D KNil d (view h) (view G)) (McLive (view G) v)
+        (MrInf D KNil (d (view h) t) (d (view G) v))
+        (BiLt (FsSix (idx t)) (len G))
+        (SzOut D d view safe h t (CxPut pick G (addr G (FsSix (idx t))) v) v)))
+  (fn D KSig d MsDecode view CxView safe JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+      h RwAddr t MsWord G RwAddr v MsWord
+    (let S (view h) (let V (view G)
+    (let next (CxPut pick G (addr G (FsSix (idx t))) v) (let W (view next)
+    (fn writes (SzWrites D d view safe idx addr len pick) input (JzIn D d view safe h t)
+        ready (safe G) path (MmPath D KNil d S V) dst (McLive V v)
+        infer (MrInf D KNil (d S t) (d V v)) bound (BiLt (FsSix (idx t)) (len G))
+      (let goal (SzOut D d view safe h t next v)
+      (let edit (McEdit V W (McOne McI t v))
+      (let moved (JzMove D d view safe h t G input ready path)
+      (let opened (fn X MsState proof (MrInf D KNil (d X t) (d X v))
+            I KRel H KRel C KRel Q KRel rules (MrRules D I H C Q)
+            hits (McAll X (McEval KNil d X I H C))
+          (proof I H C Q rules))
+        (input goal
+          (fn valid (safe h) live (McLive S t) syntax (McSyntax (McRow S t))
+              reach (MmReach D KNil d S)
+            (moved goal
+              (fn again (safe G) src (McLive V t) row (McSyntax (McRow V t))
+                  reached (MmReach D KNil d V)
+                (let before (MmAdvance D KNil d S V t reach path live
+                      (fn x KT (MrInf D KNil x (d V v))) infer)
+                  (writes G t v moved dst bound goal
+                    (fn stored (safe next) rest (And (McDecode d W) edit)
+                      (let step (MmStore D KNil d V W McI t v
+                            (left (McDecode d W) edit rest) (right (McDecode d W) edit rest)
+                            src dst (opened V before))
+                      (let tail (fn P McInv start (P V) advance (MxInductive (MmBasis D) KNil d P)
+                            (advance V W start step))
+                      (let move (MmAdvance D KNil d V W)
+                      (let after (move t reached tail src (fn x KT (MrInf D KNil x (d W v)))
+                            (move v reached tail dst (MrInf D KNil (d V t)) before))
+                        (pair (safe next) (MmInfer D KNil d t S v W) stored
+                          (fn p Prop finish (-> (McLive S t) (MmPath D KNil d S W) (McLive W v)
+                                (MxOpen (MmBasis D) KNil d W McI t v) p)
+                            (finish live (NzPath D d S V W path tail)
+                              (McKeep V W (MxPrefixPath (MmBasis D) KNil d V W tail) v dst)
+                              (MmProject D KNil d W McI t v (opened W after)))))))))))))))))))))))))))

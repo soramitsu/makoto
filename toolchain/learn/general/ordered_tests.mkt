@@ -1,0 +1,129 @@
+use model::bits;
+use general_search::Config;
+use general_search::Trial;
+use write::Box;
+
+fn check(xs: &[i64], expected: &[i64]) {
+    let mut row = [-1i64; 9];
+    ordered::summarize(&xs, &mut row);
+    for j in 0usize..9 { assert row[j] == expected[j]; }
+}
+
+#[test]
+fn empty_singleton_signed_and_repeated_values() {
+    let zero = [0i64];
+    let negative = [-2i64];
+    let mixed = [0i64, 0, -1, 2, 2, 0, -3];
+    let limits = [i64::MAX, i64::MIN];
+    let empty = [0i64; 9];
+    let single_zero = [0i64, 0, 0, 0, 0, 0, 0, 0, 1];
+    let single_nonzero = [0i64, 0, 0, 0, 0, 0, 1, 1, 1];
+    let runs = [1i64, 3, 4, 2, 3, 5, 2, 3, 2];
+    let descending = [0i64, 1, 1, 0, 0, 1, 1, 2, 1];
+    check(&zero[0..0], &empty);
+    check(&zero, &single_zero);
+    check(&negative, &single_nonzero);
+    check(&mixed, &runs);
+    check(&limits, &descending);
+}
+
+#[test]
+fn names_follow_column_order() uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    for j in 0usize..9 {
+        let key = ordered::name(j);
+        match key {
+            Some(text) => {
+                assert std::bytes::append(&mut names, &text);
+                assert std::bytes::append(&mut names, b" ");
+            },
+            None => { assert false; },
+        }
+    }
+    assert std::bytes::equal(&names, b"rises drops changes equal_pairs nondecreasing_pairs nonincreasing_pairs nonzero_runs longest_nonzero longest_equal ");
+    let extra = ordered::name(9);
+    match extra { Some(_) => { assert false; }, None => {}, }
+}
+
+// Evaluate all six comparisons directly. Count runs at their final
+// element and measure each possible run from scratch at its start.
+fn check_runs(xs: &[i64]) {
+    let mut expected = [0i64; 9];
+    for i in 0usize..xs.len() {
+        let v = xs[i];
+        if i + 1 < xs.len() {
+            let w = xs[i + 1];
+            if v < w { expected[0] += 1; }
+            if v > w { expected[1] += 1; }
+            if v != w { expected[2] += 1; }
+            if v == w { expected[3] += 1; }
+            if v <= w { expected[4] += 1; }
+            if v >= w { expected[5] += 1; }
+        }
+        if v != 0 && (i + 1 == xs.len() || xs[i + 1] == 0) { expected[6] += 1; }
+        let mut j = i;
+        while j < xs.len() && xs[j] != 0 { j += 1; }
+        if ((j - i) as i64) > expected[7] { expected[7] = (j - i) as i64; }
+        j = i;
+        while j < xs.len() && xs[j] == v { j += 1; }
+        if ((j - i) as i64) > expected[8] { expected[8] = (j - i) as i64; }
+    }
+    check(&xs, &expected);
+}
+
+#[test]
+fn all_short_signed_traces_match_the_run_counts() {
+    let mut row = [0i64; 6];
+    let mut count = 1usize;
+    for n in 0usize..7 {
+        for rank in 0usize..count {
+            let mut r = rank;
+            for i in 0usize..n { row[i] = ((r % 3) as i64) - 1; r /= 3; }
+            check_runs(&row[0..n]);
+        }
+        count *= 3;
+    }
+}
+
+fn trace(n: usize, code: usize, out: &mut [u64]) {
+    let mut xs = [0i64; 8];
+    for i in 0usize..n { xs[i] = ((code >> (i as u32)) % 2) as i64; }
+    let mut row = [0i64; 9];
+    ordered::summarize(&xs[0..n], &mut row);
+    for j in 0usize..9 { out[j] = bits(row[j]); }
+}
+
+#[test]
+fn short_binary_traces_learn_rules_for_longer_inputs() uses alloc {
+    // All 15 traces of lengths zero through three, least significant bit first.
+    let mut x = [0u64; 135];
+    let mut at = 0usize;
+    for n in 0usize..4 {
+        let count = 1usize << (n as u32);
+        for code in 0usize..count {
+            trace(n, code, &mut x[at..at + 9]);
+            at += 9;
+        }
+    }
+    assert at == x.len();
+    let lows = [0i64; 16];
+    let highs = [4096i64; 16];
+    let b = Box { count: 9, lows: lows, highs: highs, low: 0, high: 4096 };
+    let c = Config { family: general_search::AUTO, objective: general_search::LATENCY, error: 0 };
+    for j in 0usize..9 {
+        let mut y = [0u64; 15];
+        for i in 0usize..15 { y[i] = x[9 * i + j]; }
+        let mut s = general_search::start();
+        let mut kept = model::empty();
+        let mut trials: Vec<Trial> = vec_new();
+        general_search::ordered(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+        assert s.ranked.len() > 0;
+        let best = trials[s.ranked[0]].model;
+        let start = model::first(&kept, best);
+        let mut row = [0u64; 9];
+        for code in 0usize..256 {
+            trace(8, code, &mut row);
+            assert model::predict(&kept.cells[start..kept.ends[best]], &row, 0, 4096) == Some(row[j] as i64);
+        }
+    }
+}

@@ -1,0 +1,361 @@
+use ml_diagram::{Role, Spot};
+use ml_diagram_text::{lines, number_label, set, thickness, widest, wrapped};
+use ml_geometry::{point, swing};
+use ml_label::Baseline;
+use ml_plot_ticks::{LEADING, fall};
+use ml_real::{TAU, clamp, is_finite, max, min};
+use ml_trig::{cos, sin};
+use ml_vec::push;
+
+pub fn share(k: usize, least: f64) -> f64 {
+    let low = clamp(least, 0.1, 1.0);
+    let last = STEPS as% f64 - 1.0;
+    1.0 - (1.0 - low) * min(k as% f64, last) / last
+}
+
+pub fn bow(inner: f64, outer: f64, angle: f64) -> Bow {
+    // Beyond half a turn both sides lie behind the block.
+    let half = if angle < 0.5 {
+        Turn { cos: cos(TAU * angle / 2.0), sin: sin(TAU * angle / 2.0) }
+    } else {
+        Turn { cos: 0.0, sin: 1.0 }
+    };
+    Bow { inner: inner, outer: outer, half: half }
+}
+
+pub fn reach_of(b: Bow, side: f64, pad: f64) -> (f64, f64) {
+    let mut near = b.inner + pad;
+    // The distance of a corner `(side, near)` from the straight side is `near * sin - side * cos`.
+    if b.half.sin > 0.0 {
+        near = max(near, (pad + side * b.half.cos) / b.half.sin);
+    }
+    let far = b.outer - pad;
+    (near, if far > side { f64_sqrt(far * far - side * side) } else { 0.0 })
+}
+
+/// The widest block across the middle direction: its upper corners lie on the outer arc, and its lower ones on the straight
+/// sides or, in a wide part, at the inner arc.
+fn across(b: Bow, tall: f64, pad: f64) -> f64 {
+    let far = b.outer - pad;
+    let mut near = b.inner + pad;
+    let c = b.half.cos;
+    let s = b.half.sin;
+    if c > 0.0 {
+        let h = c * c * tall - s * pad;
+        let q = h * h - pad * pad - c * c * (tall * tall - far * far);
+        if !(q >= 0.0) {
+            return 0.0;
+        }
+        near = max(near, f64_sqrt(q) - h);
+    }
+    let top = near + tall;
+    if !(far > top) {
+        return 0.0;
+    }
+    let wide = f64_sqrt(far * far - top * top);
+    2.0 * (if c > 0.0 { min(wide, (near * s - pad) / c) } else { wide })
+}
+
+pub fn room_for(room: Room, tall: f64, pad: f64) -> f64 {
+    match room {
+        Room::Cell(wide, high) => if tall <= high - 2.0 * pad { wide - 2.0 * pad } else { 0.0 },
+        Room::Disc(whole) => {
+            let r = max(whole - pad, 0.0);
+            if tall < 2.0 * r { f64_sqrt(4.0 * r * r - tall * tall) } else { 0.0 }
+        }
+        Room::Along(b) => across(b, tall, pad),
+        Room::Outward(b) => {
+            let (near, far) = reach_of(b, 0.5 * tall, pad);
+            far - near
+        }
+    }
+}
+
+fn nothing(ty: Type) -> Block
+    uses alloc
+{
+    Block { lines: vec_new(), named: 0, size: ty.size, wide: 0.0, tall: 0.0, room: 0 }
+}
+
+fn block_of(all: Vec<Label>, named: usize, size: f64) -> Block
+    uses alloc
+{
+    let wide = widest(&all);
+    let tall = thickness(&all, size);
+    Block { lines: all, named: named, size: size, wide: wide, tall: tall, room: 0 }
+}
+
+/// What is known of a name before it is broken, in points at the full size.
+#[derive(Copy)]
+struct Gauge {
+    /// The width of the widest word.
+    word: f64,
+    /// The height of a line.
+    line: f64,
+}
+
+fn gauge(fonts: &[Loaded], ty: Type, name: &[u8]) -> Result<Gauge, Error>
+    uses alloc
+{
+    // With no width at all every word gets a line of its own.
+    let words = wrapped(&fonts, ty, &name, 0.0, 256)?;
+    let whole = set(&fonts, ty, &name)?;
+    Ok(Gauge { word: widest(&words), line: whole.ascent + whole.descent })
+}
+
+/// The name on as few lines as fit, with the number if it is one.
+fn attempt(
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    g: Gauge,
+    number: f64,
+    digits: usize,
+    room: Room,
+    pad: f64,
+    most: usize,
+) -> Result<Block, Error>
+    uses alloc
+{
+    let step = LEADING * ty.size;
+    let more = if is_finite(number) { step } else { 0.0 };
+    for k in 0..most {
+        let tall = g.line + more + (k as% f64) * step;
+        let wide = room_for(room, tall, pad * ty.size);
+        if !(wide > 0.0) {
+            return Ok(nothing(ty));
+        }
+        if wide >= g.word {
+            let mut all = lines(&fonts, ty, &name, wide, k +% 1)?;
+            let named = all.len();
+            if named > 0 {
+                if is_finite(number) {
+                    push(&mut all, number_label(&fonts, ty, number, digits)?)?;
+                }
+                let b = block_of(all, named, ty.size);
+                // Raised letters make a line higher than the others, and a number can be wider than the name.
+                if b.wide <= room_for(room, b.tall, pad * ty.size) {
+                    return Ok(b);
+                }
+            }
+        }
+    }
+    Ok(nothing(ty))
+}
+
+/// `ty` in the size of a step.
+fn smaller(ty: Type, k: usize, least: f64) -> Type {
+    Type { font: ty.font, size: ty.size * share(k, least), markup: ty.markup }
+}
+
+/// Whether a letter of the least size has room anywhere.
+fn hopeful(ty: Type, rooms: &[Room], pad: f64, least: f64) -> bool {
+    let size = ty.size * share(STEPS, least);
+    for i in 0..rooms.len() {
+        if room_for(rooms[i], 0.8 * size, pad * size) > 0.2 * size {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn fitted(
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    number: f64,
+    digits: usize,
+    rooms: &[Room],
+    pad: f64,
+    most: usize,
+    least: f64,
+) -> Result<Block, Error> {
+    let numbered = is_finite(number);
+    if name.len() == 0 && !numbered || !hopeful(ty, &rooms, pad, least) {
+        return Ok(nothing(ty));
+    }
+    if name.len() == 0 {
+        return lone_number(&fonts, ty, number, digits, &rooms, pad, least);
+    }
+    let g = gauge(&fonts, ty, &name)?;
+    let none = 0.0 / 0.0;
+    for k in 0..STEPS {
+        for i in 0..rooms.len() {
+            let own = smaller(ty, k, least);
+            let f = share(k, least);
+            let at = Gauge { word: f * g.word * 0.999999, line: f * g.line };
+            let mut b = attempt(&fonts, own, &name, at, none, digits, rooms[i], pad, most)?;
+            if b.lines.len() > 0 {
+                b.room = i;
+                if !numbered {
+                    return Ok(b);
+                }
+                return with_number(
+                    &fonts,
+                    ty,
+                    &name,
+                    g,
+                    number,
+                    digits,
+                    rooms[i],
+                    pad,
+                    i,
+                    most,
+                    least,
+                    k,
+                    b,
+                );
+            }
+        }
+    }
+    Ok(nothing(ty))
+}
+
+/// The name with its number at the first size from step `first` on at which both fit, or else `alone`.
+fn with_number(
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    g: Gauge,
+    number: f64,
+    digits: usize,
+    room: Room,
+    pad: f64,
+    which: usize,
+    most: usize,
+    least: f64,
+    first: usize,
+    alone: Block,
+) -> Result<Block, Error>
+    uses alloc
+{
+    for k in 0..STEPS {
+        if k >= first {
+            let f = share(k, least);
+            let at = Gauge { word: f * g.word * 0.999999, line: f * g.line };
+            let own = smaller(ty, k, least);
+            let mut b = attempt(&fonts, own, &name, at, number, digits, room, pad, most)?;
+            if b.lines.len() > 0 {
+                b.room = which;
+                return Ok(b);
+            }
+        }
+    }
+    Ok(alone)
+}
+
+fn lone_number(
+    fonts: &[Loaded],
+    ty: Type,
+    number: f64,
+    digits: usize,
+    rooms: &[Room],
+    pad: f64,
+    least: f64,
+) -> Result<Block, Error>
+    uses alloc
+{
+    for k in 0..STEPS {
+        let own = smaller(ty, k, least);
+        for i in 0..rooms.len() {
+            let mut all: Vec<Label> = vec_new();
+            push(&mut all, number_label(&fonts, own, number, digits)?)?;
+            let mut b = block_of(all, 0, own.size);
+            if b.wide <= room_for(rooms[i], b.tall, pad * own.size) {
+                b.room = i;
+                return Ok(b);
+            }
+        }
+    }
+    Ok(nothing(ty))
+}
+
+pub fn stacked(fonts: &[Loaded], ty: Type, name: &[u8], count: usize) -> Result<Block, Error> {
+    if name.len() == 0 || count == 0 {
+        return Ok(nothing(ty));
+    }
+    let g = gauge(&fonts, ty, &name)?;
+    let whole = set(&fonts, ty, &name)?.width;
+    let wide = if count == 1 { whole } else { max(g.word, 1.15 * whole / (count as% f64)) };
+    let all = lines(&fonts, ty, &name, wide, count)?;
+    let named = all.len();
+    Ok(block_of(all, named, ty.size))
+}
+
+/// The point `x` in the direction of reading and `y` upward from `at`.
+fn moved(at: Point, turn: Turn, x: f64, y: f64) -> Point {
+    let d = swing(turn, x, y);
+    point(at.x + d.x, at.y + d.y)
+}
+
+pub fn write_block(
+    s: &mut Sheet,
+    b: &Block,
+    owner: usize,
+    at: Point,
+    turn: Turn,
+    side: Anchor,
+    ink: Rgba,
+) -> Result<(), Error> {
+    write_lines(&mut s, &b.lines, b.named, b.size, owner, at, turn, side, ink)
+}
+
+fn write_lines(
+    s: &mut Sheet,
+    all: &[Label],
+    named: usize,
+    size: f64,
+    owner: usize,
+    at: Point,
+    turn: Turn,
+    side: Anchor,
+    ink: Rgba,
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..all.len() {
+        let down = all[0].ascent + fall(&all, 0, i, size);
+        let spot = Spot {
+            at: moved(at, turn, 0.0, 0.0 - down),
+            anchor: side,
+            baseline: Baseline::Base,
+            turn: turn,
+        };
+        s.write(if i < named { Role::Name } else { Role::Value }, owner, &all[i], spot, ink)?;
+    }
+    Ok(())
+}
+
+pub fn block_quad(b: &Block, at: Point, turn: Turn, side: Anchor) -> Quad {
+    let x = match side {
+        Anchor::Left => 0.0,
+        Anchor::Center => 0.0 - 0.5 * b.wide,
+        Anchor::Right => 0.0 - b.wide,
+    };
+    Quad { corner: moved(at, turn, x, 0.0 - b.tall), width: b.wide, height: b.tall, turn: turn }
+}
+
+pub fn write_fitted(
+    s: &mut Sheet,
+    b: &Block,
+    owner: usize,
+    at: Point,
+    turn: Turn,
+    side: Anchor,
+    ink: Rgba,
+    full: f64,
+    name: &[u8],
+    number: f64,
+) -> Result<(), Error> {
+    let count = b.lines.len();
+    if name.len() > 0 && b.named == 0 {
+        push(&mut s.unnamed, owner)?;
+    }
+    if is_finite(number) && count == b.named {
+        push(&mut s.unnumbered, owner)?;
+    }
+    if count > 0 && b.size < full {
+        push(&mut s.reduced, owner)?;
+    }
+    write_block(&mut s, &b, owner, at, turn, side, ink)
+}

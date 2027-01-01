@@ -1,0 +1,342 @@
+use ml_charts_record::{record_codes, record_numbers};
+use ml_draw::{chance, normal};
+use ml_impute_chain::{Chain, ChainOptions, chain, chain_options};
+use ml_impute_charts::{ImputeOptions, impute_options, imputed_values, pattern_map, traces};
+use ml_impute_data::mixed;
+use ml_impute_patterns::{Holes, Patterns, patterns};
+use ml_impute_step::Method;
+use ml_matrix::{Matrix, from_vec};
+use ml_plot_theme::{column, greyscale, talk};
+use ml_random::{Rng, below, seeded};
+use ml_real::NAN;
+use ml_vec::push;
+
+// Names
+
+fn one_name(j: usize, long: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match j % 6 {
+        0 => b.text("Age"),
+        1 => b.text("Income"),
+        2 => b.text("Blood pressure"),
+        3 => b.text("Weight"),
+        4 => b.text("Sleep"),
+        _ => b.text("Visits"),
+    }
+    if j >= 6 {
+        b.text(" ");
+        b.uint((j / 6 + 1) as u64);
+    }
+    if long {
+        b.text(" as the patients of the second clinic stated it");
+    }
+    b.finish()
+}
+
+fn names(n: usize, long: bool) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for j in 0..n {
+        push(&mut out, one_name(j, long)?)?;
+    }
+    Ok(out)
+}
+
+// Holes
+
+/// Holes at random in every third column, together in every other third, and none in the rest. With `ordered`
+/// a row that misses a column also misses all after it.
+fn holes(rows: usize, cols: usize, share: f64, ordered: bool, seed: u64) -> Result<Holes, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut missing: Vec<bool> = vec_new();
+    for _i in 0..rows {
+        let mut gone = false;
+        let together = chance(&mut g, share);
+        for j in 0..cols {
+            let own = chance(&mut g, share);
+            if ordered {
+                gone = gone || (j > 0 && own);
+            } else {
+                gone = if j % 3 == 0 { own } else { j % 3 == 1 && together };
+            }
+            push(&mut missing, gone)?;
+        }
+    }
+    Ok(Holes { rows: rows, cols: cols, missing: missing })
+}
+
+fn record_holes(b: &mut Buffer, h: &Holes) -> Result<(), Error>
+    uses alloc
+{
+    let mut codes: Vec<usize> = vec_new();
+    push(&mut codes, h.cols)?;
+    for i in 0..h.missing.len() {
+        push(&mut codes, if h.missing[i] { 1 } else { 0 })?;
+    }
+    record_codes(&mut b, "holes", &codes);
+    Ok(())
+}
+
+fn of_patterns(h: Holes, o: ImputeOptions, long: bool, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    record_holes(&mut b, &h)?;
+    let p: Patterns = patterns(&h)?;
+    let own = names(h.cols, long)?;
+    pattern_map(&p, &own, o)
+}
+
+// Chains
+
+/// Correlated columns. Those with an entry in `levels` are cut into classes. The values of all columns but the first
+/// are missing more often where the first is large.
+fn table(rows: usize, levels: &[usize], share: f64, common: f64, seed: u64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut data: Vec<f64> = vec_new();
+    let cols = levels.len();
+    for _i in 0..rows {
+        let z = normal(&mut g);
+        for j in 0..cols {
+            let e = normal(&mut g);
+            let v = f64_sqrt(common) * z + f64_sqrt(1.0 - common) * e;
+            let k = levels[j];
+            let own = if k > 0 { cut(v, k) } else { 10.0 * j as% f64 + (j + 1) as% f64 * v };
+            let gone = chance(&mut g, if z > 0.0 { 1.6 * share } else { 0.4 * share });
+            push(&mut data, if gone && j > 0 { NAN } else { own })?;
+        }
+    }
+    from_vec(data, rows, cols)
+}
+
+/// The class of a normal number among `k` of about the same size.
+fn cut(v: f64, k: usize) -> f64 {
+    let at = f64_floor((k as% f64) * (0.5 + 0.35 * v));
+    if at < 0.0 {
+        return 0.0;
+    }
+    if at >= k as% f64 { k as% f64 - 1.0 } else { at }
+}
+
+fn settings(tables: usize, rounds: usize, method: Method) -> ChainOptions {
+    let mut o = chain_options();
+    o.tables = tables;
+    o.rounds = rounds;
+    o.numbers = method;
+    o
+}
+
+fn made(rows: usize, levels: &[usize], share: f64, common: f64, o: ChainOptions) -> Result<
+    Chain,
+    Error,
+>
+    uses alloc
+{
+    let x = table(rows, &levels, share, common, 5)?;
+    let own = ml_vec::copied(&levels)?;
+    let d = mixed(x, own)?;
+    chain(&d, o)
+}
+
+fn record_chain(b: &mut Buffer, c: &Chain) -> Result<(), Error>
+    uses alloc
+{
+    record_numbers(&mut b, "values", &c.data.x.data);
+    record_codes(&mut b, "levels", &c.data.levels);
+    record_codes(&mut b, "order", &c.order);
+    record_codes(&mut b, "starts", &c.starts);
+    record_numbers(&mut b, "imputed", &c.values);
+    record_numbers(&mut b, "means", &c.means);
+    record_numbers(&mut b, "deviations", &c.deviations);
+    let sizes = [c.options.tables, c.options.rounds, c.rows.len()];
+    record_codes(&mut b, "sizes", &sizes);
+    Ok(())
+}
+
+fn of_values(c: Chain, o: ImputeOptions, long: bool, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    record_chain(&mut b, &c)?;
+    let own = names(c.data.levels.len(), long)?;
+    imputed_values(&c, &own, o)
+}
+
+fn of_traces(c: Chain, o: ImputeOptions, long: bool, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    record_chain(&mut b, &c)?;
+    let own = names(c.data.levels.len(), long)?;
+    traces(&c, &own, o)
+}
+
+// The figures
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n < 6 {
+        some_patterns(n, &mut b)
+    } else {
+        if n < 10 { some_values(n, &mut b) } else { some_traces(n, &mut b) }
+    }
+}
+
+fn some_patterns(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = impute_options();
+    match n {
+        0 => of_patterns(holes(400, 7, 0.15, false, 1)?, o, false, &mut b),
+        1 => of_patterns(holes(1200, 6, 0.12, true, 2)?, o, false, &mut b),
+        2 => of_patterns(holes(3000, 60, 0.05, false, 3)?, o, true, &mut b),
+        3 => of_patterns(holes(50, 4, 0.0, false, 4)?, o, false, &mut b),
+        4 => {
+            o.theme = column();
+            of_patterns(holes(90, 4, 0.3, false, 5)?, o, false, &mut b)
+        }
+        _ => {
+            o.theme = greyscale(column());
+            of_patterns(holes(1, 3, 1.0, false, 6)?, o, false, &mut b)
+        }
+    }
+}
+
+fn some_values(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = impute_options();
+    let four = [0usize, 0, 0, 0];
+    let mixture = [0usize, 0, 3, 2, 0];
+    let two = [0usize, 0];
+    match n {
+        6 => of_values(
+            made(250, &four, 0.3, 0.5, settings(10, 10, Method::Matching(5)))?,
+            o,
+            false,
+            &mut b,
+        ),
+        7 => of_values(
+            made(300, &mixture, 0.2, 0.5, settings(5, 5, Method::Linear))?,
+            o,
+            false,
+            &mut b,
+        ),
+        8 => {
+            o.theme = greyscale(column());
+            of_values(
+                made(120, &two, 0.3, 0.8, settings(5, 5, Method::Matching(3)))?,
+                o,
+                true,
+                &mut b,
+            )
+        }
+        _ => {
+            o.theme = talk();
+            of_values(made(40, &two, 0.0, 0.5, settings(2, 2, Method::Linear))?, o, false, &mut b)
+        }
+    }
+}
+
+fn some_traces(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = impute_options();
+    let four = [0usize, 0, 0, 0];
+    let two = [0usize, 0];
+    match n {
+        10 => of_traces(
+            made(250, &four, 0.3, 0.5, settings(10, 10, Method::Matching(5)))?,
+            o,
+            false,
+            &mut b,
+        ),
+        11 => of_traces(
+            made(100, &four, 0.6, 0.97, settings(5, 25, Method::Linear))?,
+            o,
+            false,
+            &mut b,
+        ),
+        12 => {
+            o.theme = greyscale(column());
+            of_traces(
+                made(120, &two, 0.3, 0.8, settings(20, 8, Method::Matching(3)))?,
+                o,
+                true,
+                &mut b,
+            )
+        }
+        13 => of_traces(
+            made(40, &two, 0.0, 0.5, settings(2, 2, Method::Linear))?,
+            o,
+            false,
+            &mut b,
+        ),
+        _ => Err(Error::Domain),
+    }
+}
+
+// Random ones
+
+fn some(g: &mut Rng, from: usize, to: usize) -> usize {
+    let width = to -% from +% 1;
+    if width == 0 {
+        return from;
+    }
+    let n = below(&mut g, width as u64);
+    from +% (n as% usize)
+}
+
+fn look(k: usize, large: bool) -> ImputeOptions {
+    let mut o = impute_options();
+    if k % 5 == 1 {
+        o.theme = column();
+    }
+    if k % 5 == 2 {
+        o.theme = talk();
+    }
+    if k % 5 == 3 {
+        o.theme = greyscale(o.theme);
+    }
+    o.stated = k % 4 != 1;
+    if large {
+        o.theme.width = 2.0 * o.theme.width;
+        o.theme.height = 2.0 * o.theme.height;
+    }
+    o
+}
+
+fn random_levels(cols: usize, g: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..cols {
+        let k = some(&mut g, 0, 5);
+        push(&mut out, if k > 1 && j > 0 { k } else { 0 })?;
+    }
+    Ok(out)
+}
+
+pub fn trial(k: usize, large: bool) -> Result<Figure, Error> {
+    let mut g: Rng = seeded(1000 +% k as u64);
+    let mut b = Buffer::new();
+    let o = look(k, large);
+    let long = k % 7 == 3;
+    if k % 3 == 0 {
+        let rows = some(&mut g, 1, 500);
+        let cols = some(&mut g, 1, 40);
+        let percent = some(&mut g, 0, 40);
+        let share = percent as% f64 / 100.0;
+        return of_patterns(holes(rows, cols, share, k % 2 == 0, k as u64)?, o, long, &mut b);
+    }
+    let rows = some(&mut g, 40, 120);
+    let cols = some(&mut g, 2, 7);
+    let levels = random_levels(cols, &mut g)?;
+    let tables = some(&mut g, 1, 6);
+    let rounds = some(&mut g, 1, 6);
+    let c = made(rows, &levels, 0.25, 0.4, settings(tables, rounds, Method::Matching(4)))?;
+    if k % 3 == 1 { of_values(c, o, long, &mut b) } else { of_traces(c, o, long, &mut b) }
+}

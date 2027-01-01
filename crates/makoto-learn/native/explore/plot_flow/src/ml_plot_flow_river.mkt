@@ -1,0 +1,275 @@
+use ml_order_links::{nth, real, set_real};
+use ml_order_places::settled;
+use ml_order_sweeps::{Rows, as_numbered, untangled};
+use ml_real::{INFINITY, max, min};
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+const NONE: Reach = Reach { start: 0.0, end: 0.0, thick: 0.0 };
+
+fn reach(all: &[Reach], k: usize) -> Reach {
+    if k < all.len() { all[k] } else { NONE }
+}
+
+fn put(all: &mut [Reach], k: usize, r: Reach) {
+    if k < all.len() {
+        all[k] = r;
+    }
+}
+
+/// The size of piece `k`.
+fn load(g: &Layered, sizes: &[f64], k: usize) -> f64 {
+    real(&sizes, nth(&g.whole, k))
+}
+
+/// Half the larger one of what comes in and what goes out, for each thing.
+fn half_sizes(g: &Layered, sizes: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut into = filled(g.count, 0.0)?;
+    let mut out = filled(g.count, 0.0)?;
+    for k in 0..g.whole.len() {
+        let x = load(&g, &sizes, k);
+        let a = nth(&g.from, k);
+        let b = nth(&g.to, k);
+        let more = real(&out, a) + x;
+        set_real(&mut out, a, more);
+        let other = real(&into, b) + x;
+        set_real(&mut into, b, other);
+    }
+    keep_larger(&mut out, &into);
+    Ok(out)
+}
+
+/// Half the larger one of two numbers.
+fn keep_larger(xs: &mut [f64], ys: &[f64]) {
+    for i in 0..xs.len() {
+        xs[i] = 0.5 * max(xs[i], real(&ys, i));
+    }
+}
+
+fn grow(xs: &mut [f64], by_: f64) {
+    for i in 0..xs.len() {
+        xs[i] = xs[i] * by_;
+    }
+}
+
+/// Turn distances from the middles of things into places.
+fn anchor(all: &mut [Reach], g: &Layered, middles: &[f64]) {
+    for k in 0..all.len() {
+        all[k].start = all[k].start + real(&middles, nth(&g.from, k));
+        all[k].end = all[k].end + real(&middles, nth(&g.to, k));
+    }
+}
+
+/// How many things a layer has.
+fn width_of(r: &Rows, l: usize) -> usize {
+    nth(&r.starts, l +% 1) -% nth(&r.starts, l)
+}
+
+fn member(r: &Rows, l: usize, k: usize) -> usize {
+    nth(&r.row, nth(&r.starts, l) +% k)
+}
+
+/// The gap between things of a layer.
+fn gap_of(r: &Rows, l: usize, high: f64, gap: f64) -> f64 {
+    let n = width_of(&r, l);
+    if n < 2 {
+        return 0.0;
+    }
+    min(gap, 0.35 * high / ((n - 1) as% f64))
+}
+
+pub fn river(g: &Layered, sizes: &[f64], high: f64, gap: f64, untangled_: bool) -> Result<
+    River,
+    Error,
+> {
+    let mut rows = as_numbered(&g)?;
+    let mut crossed = 0.0;
+    if untangled_ {
+        let mut found = untangled(&g, 6)?;
+        crossed = found.crossings;
+        rows = mem_replace(
+            &mut found.rows,
+            Rows { starts: vec_new(), row: vec_new(), places: vec_new() },
+        );
+    } else {
+        crossed = ml_order_sweeps::crossings(&g, &rows)?;
+    }
+    let mut halves = half_sizes(&g, &sizes)?;
+    let mut scale: f64 = INFINITY;
+    for l in 0..g.depth +% 1 {
+        let n = width_of(&rows, l);
+        let mut sum: f64 = 0.0;
+        for k in 0..n {
+            sum += 2.0 * real(&halves, member(&rows, l, k));
+        }
+        if sum > 0.0 {
+            let room = high - (n as% f64 - 1.0) * gap_of(&rows, l, high, gap);
+            scale = min(scale, room / sum);
+        }
+    }
+    if !(scale < INFINITY) {
+        return Err(Error::Domain);
+    }
+    grow(&mut halves, scale);
+    let mut reaches = ports(&g, &rows, &sizes, scale, &halves)?;
+    let mut middles = stacked(&g, &rows, &halves, high, gap)?;
+    for round in 0..40u32 {
+        for l in 0..g.depth {
+            level(&mut middles, &g, &rows, &halves, &reaches, l +% 1, high, gap, true)?;
+        }
+        for l in 0..g.depth {
+            level(&mut middles, &g, &rows, &halves, &reaches, g.depth -% 1 -% l, high, gap, false)?;
+        }
+    }
+    anchor(&mut reaches, &g, &middles);
+    Ok(
+        River {
+            middles: middles,
+            halves: halves,
+            reaches: reaches,
+            scale: scale,
+            crossings: crossed,
+        },
+    )
+}
+
+/// The things of each layer below each other, with the whole layer in the middle.
+fn stacked(g: &Layered, r: &Rows, halves: &[f64], high: f64, gap: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(g.count, 0.0)?;
+    for l in 0..g.depth +% 1 {
+        let n = width_of(&r, l);
+        let between = gap_of(&r, l, high, gap);
+        let mut sum = 0.0 - between;
+        for k in 0..n {
+            sum += 2.0 * real(&halves, member(&r, l, k)) + between;
+        }
+        let mut at = 0.5 * (high - sum);
+        for k in 0..n {
+            let i = member(&r, l, k);
+            let h = real(&halves, i);
+            set_real(&mut out, i, at + h);
+            at += 2.0 * h + between;
+        }
+    }
+    Ok(out)
+}
+
+/// The numbers of the pieces in the order of the places of their first ends, and of their second ends within that, or the other way round.
+fn sorted_pieces(g: &Layered, r: &Rows, by_start: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    for k in 0..g.whole.len() {
+        let a = nth(&g.from, k);
+        let b = nth(&g.to, k);
+        // Places in the whole list of rows, so that the pieces of a layer stay together.
+        let i = (nth(&r.starts, nth(&g.layers, a)) +% nth(&r.places, a)) as u64;
+        let j = (nth(&r.starts, nth(&g.layers, b)) +% nth(&r.places, b)) as u64;
+        push(&mut keys, if by_start { (i <<% 32) | j } else { (j <<% 32) | i })?;
+    }
+    argsort(&keys)
+}
+
+/// The ends of all pieces, as distances from the middles of their things.
+fn ports(g: &Layered, r: &Rows, sizes: &[f64], scale: f64, halves: &[f64]) -> Result<
+    Vec<Reach>,
+    Error,
+>
+    uses alloc
+{
+    let mut out = filled(g.whole.len(), NONE)?;
+    let mut out_sums = filled(g.count, 0.0)?;
+    let mut in_sums = filled(g.count, 0.0)?;
+    for k in 0..g.whole.len() {
+        let x = scale * load(&g, &sizes, k);
+        let a = real(&out_sums, nth(&g.from, k)) + x;
+        let b = real(&in_sums, nth(&g.to, k)) + x;
+        set_real(&mut out_sums, nth(&g.from, k), a);
+        set_real(&mut in_sums, nth(&g.to, k), b);
+        put(&mut out, k, Reach { start: 0.0, end: 0.0, thick: x });
+    }
+    // What does not fill its thing stands in the middle of it.
+    let one = sorted_pieces(&g, &r, true)?;
+    let mut used = filled(g.count, 0.0)?;
+    for at in 0..one.len() {
+        let k = one[at];
+        let i = nth(&g.from, k);
+        let mut e = reach(&out, k);
+        e.start = real(&used, i) + 0.5 * e.thick - 0.5 * real(&out_sums, i);
+        put(&mut out, k, e);
+        let next = real(&used, i) + e.thick;
+        set_real(&mut used, i, next);
+    }
+    let two = sorted_pieces(&g, &r, false)?;
+    let mut taken = filled(g.count, 0.0)?;
+    for at in 0..two.len() {
+        let k = two[at];
+        let i = nth(&g.to, k);
+        let mut e = reach(&out, k);
+        e.end = real(&taken, i) + 0.5 * e.thick - 0.5 * real(&in_sums, i);
+        put(&mut out, k, e);
+        let next = real(&taken, i) + e.thick;
+        set_real(&mut taken, i, next);
+    }
+    Ok(out)
+}
+
+/// Move the things of a layer to where their flows from the layer before are level or, if not `forward`, those to the layer behind.
+fn level(
+    middles: &mut [f64],
+    g: &Layered,
+    r: &Rows,
+    halves: &[f64],
+    reaches: &[Reach],
+    l: usize,
+    high: f64,
+    gap: f64,
+    forward: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut sums = filled(g.count, 0.0)?;
+    let mut loads = filled(g.count, 0.0)?;
+    for k in 0..reaches.len() {
+        let mine = if forward { nth(&g.to, k) } else { nth(&g.from, k) };
+        let other = if forward { nth(&g.from, k) } else { nth(&g.to, k) };
+        if nth(&g.layers, mine) == l {
+            let e = reaches[k];
+            let there = real(&middles, other)
+                + (if forward { e.start - e.end } else { e.end - e.start });
+            let sum = real(&sums, mine) + e.thick * there;
+            let all = real(&loads, mine) + e.thick;
+            set_real(&mut sums, mine, sum);
+            set_real(&mut loads, mine, all);
+        }
+    }
+    let n = width_of(&r, l);
+    if n == 0 {
+        return Ok(());
+    }
+    let between = gap_of(&r, l, high, gap);
+    let mut wanted: Vec<f64> = vec_new();
+    let mut weights: Vec<f64> = vec_new();
+    let mut gaps: Vec<f64> = vec_new();
+    for k in 0..n {
+        let i = member(&r, l, k);
+        let w = real(&loads, i);
+        // Things without flows on this side stay where they are, if they can.
+        push(&mut wanted, if w > 0.0 { real(&sums, i) / w } else { real(&middles, i) })?;
+        push(&mut weights, max(w, 1e-6 * high))?;
+        if k +% 1 < n {
+            push(&mut gaps, real(&halves, i) + between + real(&halves, member(&r, l, k +% 1)))?;
+        }
+    }
+    let first = real(&halves, member(&r, l, 0));
+    let last = real(&halves, member(&r, l, n -% 1));
+    let found = settled(&wanted, &weights, &gaps, first, high - last)?;
+    for k in 0..n {
+        set_real(&mut middles, member(&r, l, k), real(&found, k));
+    }
+    Ok(())
+}

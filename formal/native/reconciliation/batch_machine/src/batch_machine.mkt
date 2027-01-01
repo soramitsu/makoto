@@ -1,0 +1,769 @@
+// The program is a list of instruction words. No assembly text or offset
+// inferred from a source loop drives the execution. Only initialized
+// locations may be read. Pointers identify separate ABI objects with
+// nonwrapping addresses. The data columns may alias one another because
+// none can be written.
+use std::bit_fields::sign_extend;
+use std::bytes::append;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::literal;
+use solver_terms::pair;
+use solver_terms::resize;
+use solver_terms::unary;
+use solver_terms::width;
+use batch_words::against;
+use batch_words::copied;
+use batch_words::equate;
+use batch_words::every;
+use batch_words::flip;
+use batch_words::keep;
+use batch_words::lane;
+use batch_words::packed;
+use batch_words::word;
+
+const WORD: u8 = 0;
+const DESC: u8 = 1;
+const DATA: u8 = 2;
+const STACK: u8 = 3;
+const TOTALS: u8 = 4;
+const UNSET: u8 = 9;
+const NONE: usize = 18446744073709551615;
+// The machine keeps each value in one number: the space above bit 59, an
+// object above bit 40 and an offset, or a term number alone.
+const NOTHING: usize = 5188146770730811392;
+const NEXT: u8 = 0;
+const ALWAYS: u8 = 1;
+const MAYBE: u8 = 2;
+
+pub fn term(at: usize) -> Value { Value { space:WORD, at:at, offset:0 } }
+pub fn pointer(space: u8, at: usize, offset: i64) -> Value { Value { space:space, at:at, offset:offset } }
+
+pub fn stored(value: Value) -> usize {
+    if value.space == WORD {
+        if value.at < 576460752303423488 { return value.at; }
+        return NOTHING;
+    }
+    if value.space > 4 || value.at >= 524288 { return NOTHING; }
+    if value.offset < -549755813888 || value.offset >= 549755813888 { return NOTHING; }
+    (value.space as usize)*576460752303423488 + value.at*1099511627776 + (value.offset+549755813888) as usize
+}
+
+pub fn loaded(code: usize) -> Value {
+    let space = code/576460752303423488;
+    if space == 0 { return Value { space:WORD, at:code, offset:0 }; }
+    if space > 4 { return Value { space:UNSET, at:0, offset:0 }; }
+    let rest = code % 576460752303423488;
+    Value { space:space as u8, at:rest/1099511627776, offset:((rest % 1099511627776) as i64)-549755813888 }
+}
+
+pub fn same_place(a: &Value, b: &Value) -> bool {
+    a.space == b.space && a.at == b.at && a.offset == b.offset
+}
+
+fn signed(value: u32, bits: u32) -> i64 {
+    match sign_extend(value as u64,bits) { Some(n) => n, None => 0, }
+}
+
+// The first refusal stays. Memory exhaustion leaves the text short.
+pub fn deny(m: &mut Machine, text: &[u8]) {
+    if m.reason.len() > m.told { return; }
+    let stored = append(&mut m.reason,&text);
+}
+
+// A refusal that names a register, a slot or an instruction.
+fn deny_at(m: &mut Machine, text: &[u8], n: i64) -> Option<()> uses alloc {
+    if m.reason.len() > m.told { return Some(()); }
+    let stored = append(&mut m.reason,&text);
+    let size = if n < 0 { (0i64 -% n) as% u64 } else { n as% u64 };
+    if n < 0 { let sign = append(&mut m.reason,b"-"); }
+    let number = digits(size)?;
+    let shown = append(&mut m.reason,&number);
+    Some(())
+}
+
+fn repeated(count: usize) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(list) => list.len() == count, None => true, }
+{
+    let mut list: Vec<usize> = vec_new();
+    for i in 0usize..count
+        invariant list.len() == i
+    { keep(&mut list,NOTHING)?; }
+    if list.len() != count { return None; }
+    Some(list)
+}
+
+pub fn machine(frame: i64) -> Option<Machine> {
+    if frame < 0 || frame > 65536 || frame % 16 != 0 { return None; }
+    let x = repeated(32)?;
+    let v = repeated(32)?;
+    let stack = repeated((frame/8) as usize + 1)?;
+    let out = repeated(12)?;
+    let mut reads: Vec<usize> = vec_new();
+    for i in 0usize..257 { keep(&mut reads,0)?; }
+    Some(Machine { frame:frame, sp:0, floor:0, x:x, v:v, stack:stack, out:out, zero:NONE, carry:NONE,
+                   path:vec_new(), safety:vec_new(), reads:reads, reason:vec_new(), told:0, at:0, fault:-1, sample:NONE })
+}
+
+pub fn fork(m: &Machine) -> Option<Machine> {
+    if m.x.len() != 32 || m.v.len() != 32 || m.out.len() != 12 { return None; }
+    let mut x = repeated(32)?;
+    let mut v = repeated(32)?;
+    for i in 0usize..32
+        invariant x.len() == 32 && v.len() == 32
+    {
+        x[i] = m.x[i];
+        v[i] = m.v[i];
+    }
+    let mut out = repeated(12)?;
+    for i in 0usize..12
+        invariant out.len() == 12
+    { out[i] = m.out[i]; }
+    let mut stack = repeated(m.stack.len())?;
+    for i in 0usize..m.stack.len()
+        invariant stack.len() == m.stack.len()
+    { stack[i] = m.stack[i]; }
+    let path = copied(&m.path)?;
+    let safety = copied(&m.safety)?;
+    let reads = copied(&m.reads)?;
+    Some(Machine { frame:m.frame, sp:m.sp, floor:m.floor, x:x, v:v, stack:stack, out:out, zero:m.zero, carry:m.carry,
+                   path:path, safety:safety, reads:reads, reason:vec_new(), told:0, at:0, fault:-1, sample:NONE })
+}
+
+pub fn set_x(m: &mut Machine, r: usize, value: Value) -> Option<()> {
+    if r >= m.x.len() { return None; }
+    m.x[r] = stored(value);
+    Some(())
+}
+
+pub fn set_v(m: &mut Machine, r: usize, value: Value) -> Option<()> {
+    if r >= m.v.len() { return None; }
+    m.v[r] = stored(value);
+    Some(())
+}
+
+// Slot 0 is the caller's word at the initial stack pointer. The others
+// lie below it.
+fn cell(m: &Machine, at: i64) -> Option<usize>
+    ensures match result { Some(i) => i < m.stack.len() && at <= 0, None => true, }
+{
+    if at > 0 || at < -65536 || at % 8 != 0 { return None; }
+    let i = ((0i64-at)/8) as usize;
+    if i >= m.stack.len() { return None; }
+    Some(i)
+}
+
+pub fn stacked(m: &Machine, at: i64) -> Option<Value> {
+    let i = cell(&m,at)?;
+    let value = loaded(m.stack[i]);
+    if value.space == UNSET { None } else { Some(value) }
+}
+
+pub fn set_stack(m: &mut Machine, at: i64, value: Value) -> Option<()> {
+    let i = cell(&m,at)?;
+    if i >= m.stack.len() { return None; }
+    m.stack[i] = stored(value);
+    Some(())
+}
+
+pub fn read(t: &mut Terms, m: &mut Machine, r: usize, bits: usize) -> Option<Value> {
+    if r == 31 {
+        let zero = word(&mut t,0,bits)?;
+        return Some(term(zero));
+    }
+    if r >= m.x.len() || r == 18 { deny_at(&mut m,b"undefined or reserved x",r as% i64)?; return None; }
+    let value = loaded(m.x[r]);
+    if value.space == UNSET { deny_at(&mut m,b"undefined or reserved x",r as% i64)?; return None; }
+    if value.space != WORD {
+        if bits != 64 { deny(&mut m,b"pointer truncation"); return None; }
+        return Some(value);
+    }
+    let part = resize(&mut t,value.at,bits)?;
+    Some(term(part))
+}
+
+// An operand of a word operation. An object tag has no numeric value.
+fn operand(t: &mut Terms, m: &mut Machine, r: usize, bits: usize) -> Option<usize> uses alloc {
+    let value = read(&mut t,&mut m,r,bits)?;
+    if value.space != WORD { deny(&mut m,b"word operation on opaque address"); return None; }
+    Some(value.at)
+}
+
+// A vector register. The refusal is the missing key alone.
+fn vector(m: &mut Machine, r: usize) -> Option<usize> uses alloc {
+    if r >= m.v.len() { return None; }
+    let value = loaded(m.v[r]);
+    if value.space == UNSET { deny_at(&mut m,b"",r as% i64)?; return None; }
+    if value.space != WORD { deny(&mut m,b"vector operation on opaque address"); return None; }
+    Some(value.at)
+}
+
+pub fn write(t: &mut Terms, m: &mut Machine, r: usize, value: Value) -> Option<()> {
+    if r == 18 || r == 31 || r >= m.x.len() { deny_at(&mut m,b"invalid destination x",r as% i64)?; return None; }
+    let mut wide = value;
+    if value.space == WORD {
+        let full = resize(&mut t,value.at,64)?;
+        wide = term(full);
+    }
+    if r >= m.x.len() { return None; }
+    m.x[r] = stored(wide);
+    Some(())
+}
+
+fn base(t: &mut Terms, m: &mut Machine, r: usize) -> Option<Value> uses alloc {
+    if r == 31 { return Some(pointer(STACK,0,0)); }
+    let value = read(&mut t,&mut m,r,64)?;
+    if value.space == WORD { deny(&mut m,b"untyped address"); return None; }
+    Some(value)
+}
+
+pub fn adjust(m: &mut Machine, delta: i64) -> Option<()> {
+    if delta < -65536 || delta > 65536 || m.sp < -1048576 || m.sp > 1048576 { return None; }
+    m.sp = m.sp + delta;
+    if m.sp < m.floor { m.floor = m.sp; }
+    let low = 0i64 -% m.frame;
+    if m.sp < low || m.sp > 0 || m.sp % 16 != 0 { deny(&mut m,b"stack pointer out of range"); return None; }
+    if delta > 0 {
+        for i in 0usize..m.stack.len() {
+            if (i as% i64) *% (-8i64) < m.sp && i < m.stack.len() { m.stack[i] = NOTHING; }
+        }
+    }
+    if m.sp > 0 { return None; }
+    Some(())
+}
+
+pub fn load(f: &Fixed, m: &mut Machine, place: Value, offset: i64) -> Option<Value> {
+    if place.offset < -16777216 || place.offset > 16777216 || offset < -16777216 || offset > 16777216 { return None; }
+    let at = place.offset + offset;
+    if at % 8 != 0 { deny(&mut m,b"misaligned slot"); return None; }
+    if place.space == STACK && place.at == 0 && place.offset == 0 {
+        if m.sp < -1048576 || m.sp > 1048576 { return None; }
+        let low = at + m.sp;
+        if low < m.sp || low > 0 { deny(&mut m,b"stack access outside allocated region"); return None; }
+        return match stacked(&m,low) {
+            Some(value) => Some(value),
+            None => { deny_at(&mut m,b"uninitialized stack slot ",low)?; None },
+        };
+    }
+    if place.space == DESC {
+        if at != 0 && at != 8 { deny(&mut m,b"descriptor overread"); return None; }
+        if at == 0 { return Some(pointer(DATA,place.at,0)); }
+        if place.at >= 8 { return None; }
+        return Some(term(f.lengths[place.at]));
+    }
+    if place.space != TOTALS || place.at != 0 || place.offset != 0 || at < 0 || at >= 96 {
+        deny(&mut m,b"invalid ledger access");
+        return None;
+    }
+    let j = (at/8) as usize;
+    if j >= 12 || j >= m.out.len() { return None; }
+    let value = loaded(m.out[j]);
+    Some(if value.space == UNSET { term(f.opening[j]) } else { value })
+}
+
+pub fn store(t: &Terms, m: &mut Machine, place: Value, offset: i64, value: Value) -> Option<()> {
+    if place.offset < -16777216 || place.offset > 16777216 || offset < -16777216 || offset > 16777216 { return None; }
+    let at = place.offset + offset;
+    if at % 8 != 0 { deny(&mut m,b"misaligned slot"); return None; }
+    if place.space == STACK && place.at == 0 && place.offset == 0 {
+        if m.sp < -1048576 || m.sp > 1048576 { return None; }
+        let low = at + m.sp;
+        if low < m.sp || low > 0 { deny(&mut m,b"stack access outside allocated region"); return None; }
+        if low >= 0 { deny(&mut m,b"caller stack overwrite"); return None; }
+        let kept = set_stack(&mut m,low,value);
+        if kept == None { deny_at(&mut m,b"uninitialized stack slot ",low)?; return None; }
+        return Some(());
+    }
+    if place.space != TOTALS || place.at != 0 || place.offset != 0 || at < 0 || at >= 96 {
+        deny(&mut m,b"invalid ledger access");
+        return None;
+    }
+    let bits = if value.space == WORD { width(&t,value.at)? } else { 0 };
+    if bits != 64 { deny(&mut m,b"untyped publication"); return None; }
+    let j = (at/8) as usize;
+    if j >= m.out.len() { return None; }
+    m.out[j] = stored(value);
+    Some(())
+}
+
+// Sixteen selector bytes. Every other vector access is to the stack.
+fn selector_bytes(t: &mut Terms, f: &Fixed, m: &mut Machine, r: usize, start: i64) -> Option<()> uses alloc {
+    if start < 0 || start > 241 { deny(&mut m,b"unexpected selector range"); return None; }
+    let first = start as usize;
+    let bound = against(&mut t,b"bvuge",f.lengths[0],first as u64 + 16)?;
+    keep(&mut m.safety,bound)?;
+    let mut lanes = [0usize;16];
+    for j in 0usize..16 {
+        if first+j >= m.reads.len() || first+j >= f.kinds.len() { return None; }
+        m.reads[first+j] = 1;
+        lanes[j] = f.kinds[first+j];
+    }
+    let joined = packed(&mut t,&lanes)?;
+    set_v(&mut m,r,term(joined))
+}
+
+pub fn load_vector(t: &mut Terms, f: &Fixed, m: &mut Machine, r: usize, move_at: Move) -> Option<()> {
+    let place = move_at.place;
+    if place.offset < -16777216 || place.offset > 16777216 || move_at.offset < -16777216 || move_at.offset > 16777216 { return None; }
+    if move_at.quad && place.space == DATA {
+        if place.at != 0 { deny(&mut m,b"unexpected vector access"); return None; }
+        let done = selector_bytes(&mut t,&f,&mut m,r,place.offset + move_at.offset)?;
+        return Some(());
+    }
+    if place.space != STACK || place.at != 0 || place.offset != 0 { deny(&mut m,b"vector access outside stack"); return None; }
+    let low = load(&f,&mut m,place,move_at.offset)?;
+    if !move_at.quad { return set_v(&mut m,r,low); }
+    let high = load(&f,&mut m,place,move_at.offset + 8)?;
+    if low.space != WORD || high.space != WORD { deny(&mut m,b"vector operation on opaque address"); return None; }
+    let joined = pair(&mut t,b"concat",high.at,low.at)?;
+    set_v(&mut m,r,term(joined))
+}
+
+fn store_vector(t: &mut Terms, m: &mut Machine, r: usize, move_at: Move) -> Option<()> uses alloc {
+    let place = move_at.place;
+    if move_at.offset < -16777216 || move_at.offset > 16777208 { return None; }
+    if move_at.quad && place.space == DATA { deny(&mut m,b"unexpected vector access"); return None; }
+    if place.space != STACK || place.at != 0 || place.offset != 0 { deny(&mut m,b"vector access outside stack"); return None; }
+    let value = vector(&mut m,r)?;
+    let low = resize(&mut t,value,64)?;
+    store(&t,&mut m,place,move_at.offset,term(low))?;
+    if !move_at.quad { return Some(()); }
+    let high = lane(&mut t,value,1,64)?;
+    store(&t,&mut m,place,move_at.offset + 8,term(high))
+}
+
+// One register of a load or store. The bank is x, q or d.
+fn transfer(t: &mut Terms, f: &Fixed, m: &mut Machine, r: usize, move_at: Move) -> Option<()> uses alloc {
+    if !move_at.general {
+        if move_at.load { return load_vector(&mut t,&f,&mut m,r,move_at); }
+        return store_vector(&mut t,&mut m,r,move_at);
+    }
+    if move_at.load {
+        let value = load(&f,&mut m,move_at.place,move_at.offset)?;
+        return write(&mut t,&mut m,r,value);
+    }
+    let value = read(&mut t,&mut m,r,64)?;
+    store(&t,&mut m,move_at.place,move_at.offset,value)
+}
+
+fn condition(t: &mut Terms, m: &mut Machine, code: u32) -> Option<usize> uses alloc {
+    if code > 3 && code != 8 && code != 9 {
+        deny_at(&mut m,b"unsupported condition ",code as i64)?;
+        return None;
+    }
+    if (code != 2 && code != 3 && m.zero == NONE) || (code > 1 && m.carry == NONE) {
+        deny(&mut m,b"uninitialized flags");
+        return None;
+    }
+    let mut test = m.zero;
+    if code == 2 || code == 3 { test = m.carry; }
+    if code > 7 {
+        let differs = flip(&mut t,m.zero)?;
+        let both = [m.carry,differs];
+        test = every(&mut t,&both)?;
+    }
+    if code % 2 == 0 { return Some(test); }
+    let opposite = flip(&mut t,test)?;
+    Some(opposite)
+}
+
+fn subtract(t: &mut Terms, m: &mut Machine, x: usize, y: usize, flags: bool) -> Option<usize> uses alloc {
+    if flags {
+        let zero = equate(&mut t,x,y)?;
+        let carry = pair(&mut t,b"bvuge",x,y)?;
+        m.zero = zero;
+        m.carry = carry;
+    }
+    let value = pair(&mut t,b"bvsub",x,y)?;
+    Some(value)
+}
+
+// Addition in one more bit, which holds the carry.
+fn add(t: &mut Terms, m: &mut Machine, x: usize, y: usize, mode: Sum) -> Option<usize> uses alloc {
+    let bits = width(&t,x)?;
+    if bits == 0 || bits > 64 { return None; }
+    let a = resize(&mut t,x,bits+1)?;
+    let b = resize(&mut t,y,bits+1)?;
+    let mut extra = word(&mut t,0,bits+1)?;
+    if mode.carry {
+        if m.carry == NONE { deny(&mut m,b"uninitialized flags"); return None; }
+        let one = word(&mut t,1,bits+1)?;
+        extra = choose(&mut t,m.carry,one,extra)?;
+    }
+    let first = pair(&mut t,b"bvadd",a,b)?;
+    let wide = pair(&mut t,b"bvadd",first,extra)?;
+    let value = resize(&mut t,wide,bits)?;
+    if mode.flags {
+        let zero = against(&mut t,b"=",value,0)?;
+        let top = extract(&mut t,bits,bits,wide)?;
+        let carry = against(&mut t,b"=",top,1)?;
+        m.zero = zero;
+        m.carry = carry;
+    }
+    Some(value)
+}
+
+fn forward() -> Jump
+    ensures result.kind == 0 && result.target == 0
+{ Jump { kind:NEXT, test:0, target:0 } }
+
+fn jump(m: &mut Machine, pc: i64, test: usize, delta: u32, bits: u32) -> Option<Jump> uses alloc
+    ensures match result { Some(next) => next.kind <= 2 && next.target >= -1, None => true, }
+{
+    if pc < 0 || pc > 16777216 { return None; }
+    let distance = signed(delta,bits);
+    if distance < -4294967296 || distance > 4294967296 { return None; }
+    let target = pc + distance;
+    if target < 0 { deny(&mut m,b"branch before function"); return None; }
+    Some(Jump { kind:if test == NONE { ALWAYS } else { MAYBE }, test:test, target:target })
+}
+
+fn register(w: u32, shift: u32) -> usize ensures result < 32 {
+    if shift > 31 { return 0; }
+    ((w >> shift) & 31) as usize
+}
+
+// Column loads of the row at the symbolic index.
+fn column(t: &mut Terms, f: &Fixed, m: &mut Machine, w: u32) -> Option<()> uses alloc {
+    let place = base(&mut t,&mut m,register(w,5))?;
+    if place.space != DATA || place.offset != 0 || f.index == NONE { deny(&mut m,b"bad column"); return None; }
+    let bytes = (w & 0xffe0fc00) == 0x38606800;
+    if bytes != (place.at == 0 || place.at == 7) { deny(&mut m,b"column stride or width"); return None; }
+    let at = operand(&mut t,&mut m,register(w,16),64)?;
+    if place.at >= 8 { return None; }
+    let here = equate(&mut t,at,f.index)?;
+    let below = pair(&mut t,b"bvult",at,f.lengths[place.at])?;
+    keep(&mut m.safety,here)?;
+    keep(&mut m.safety,below)?;
+    write(&mut t,&mut m,register(w,0),term(f.row[place.at]))
+}
+
+fn paired(t: &mut Terms, f: &Fixed, m: &mut Machine, w: u32) -> Option<()> uses alloc {
+    let mode = (w >> 23) & 3;
+    let bank = w >> 24;
+    let quad = bank == 0xad;
+    let size = if quad { 16i64 } else { 8i64 };
+    let seven = signed((w >> 15) & 127,7);
+    if seven < -64 || seven > 63 { return None; }
+    let delta = seven*size;
+    let first = register(w,0);
+    let second = register(w,10);
+    if first == second || (mode != 2 && register(w,5) != 31) { deny(&mut m,b"overlap or non-stack writeback"); return None; }
+    if mode == 3 { adjust(&mut m,delta)?; }
+    let place = base(&mut t,&mut m,register(w,5))?;
+    let start = if mode == 2 { delta } else { 0i64 };
+    let load = w & 4194304 != 0;
+    let general = bank == 0xa9;
+    transfer(&mut t,&f,&mut m,first,Move { load:load, general:general, quad:quad, place:place, offset:start })?;
+    transfer(&mut t,&f,&mut m,second,Move { load:load, general:general, quad:quad, place:place, offset:start+size })?;
+    if mode == 1 { adjust(&mut m,delta)?; }
+    Some(())
+}
+
+fn arithmetic(t: &mut Terms, m: &mut Machine, w: u32, bits: usize) -> Option<()> uses alloc {
+    let d = register(w,0);
+    let a = register(w,5);
+    let flags = w & 536870912 != 0;
+    if a == 31 || (d == 31 && !flags) { deny(&mut m,b"unsupported SP arithmetic"); return None; }
+    let imm = ((w >> 10) & 4095) as u64;
+    let scaled = if w & 4194304 != 0 { imm*4096 } else { imm };
+    let arg = word(&mut t,scaled,bits)?;
+    let x = operand(&mut t,&mut m,a,bits)?;
+    let mut value = 0usize;
+    if w & 1073741824 != 0 { value = subtract(&mut t,&mut m,x,arg,flags)?; }
+    else { value = add(&mut t,&mut m,x,arg,Sum { flags:flags, carry:false })?; }
+    if d == 31 { return Some(()); }
+    write(&mut t,&mut m,d,term(value))
+}
+
+fn registers(t: &mut Terms, m: &mut Machine, w: u32, bits: usize) -> Option<()> uses alloc {
+    let carry = w & 0x1fe0fc00 == 0x1a000000;
+    let sub = w & 1073741824 != 0;
+    let flags = w & 536870912 != 0;
+    if carry && sub { deny(&mut m,b"unsupported SBC"); return None; }
+    let x = operand(&mut t,&mut m,register(w,5),bits)?;
+    let y = operand(&mut t,&mut m,register(w,16),bits)?;
+    let mut value = 0usize;
+    if sub { value = subtract(&mut t,&mut m,x,y,flags)?; }
+    else { value = add(&mut t,&mut m,x,y,Sum { flags:flags, carry:carry })?; }
+    let d = register(w,0);
+    if d == 31 { return Some(()); }
+    write(&mut t,&mut m,d,term(value))
+}
+
+fn select(t: &mut Terms, m: &mut Machine, w: u32, bits: usize) -> Option<()> uses alloc {
+    let test = condition(&mut t,&mut m,(w >> 12) & 15)?;
+    let yes = operand(&mut t,&mut m,register(w,5),bits)?;
+    let other = operand(&mut t,&mut m,register(w,16),bits)?;
+    let no = against(&mut t,b"bvadd",other,((w >> 10) & 1) as u64)?;
+    let value = choose(&mut t,test,yes,no)?;
+    write(&mut t,&mut m,register(w,0),term(value))
+}
+
+fn compare(t: &mut Terms, m: &mut Machine, w: u32, bits: usize) -> Option<()> uses alloc {
+    let test = condition(&mut t,&mut m,(w >> 12) & 15)?;
+    let b = register(w,16);
+    let mut y = 0usize;
+    if w & 2048 != 0 { y = word(&mut t,b as u64,bits)?; } else { y = operand(&mut t,&mut m,b,bits)?; }
+    let x = operand(&mut t,&mut m,register(w,5),bits)?;
+    let difference = subtract(&mut t,&mut m,x,y,true)?;
+    let zero = literal(&mut t,((w >> 2) & 1) as u64,0)?;
+    let carry = literal(&mut t,((w >> 1) & 1) as u64,0)?;
+    let first = choose(&mut t,test,m.zero,zero)?;
+    let second = choose(&mut t,test,m.carry,carry)?;
+    m.zero = first;
+    m.carry = second;
+    Some(())
+}
+
+fn mask(t: &mut Terms, m: &mut Machine, w: u32) -> Option<()> uses alloc {
+    let imm = (w >> 10) & 4095;
+    if imm >= 31 { deny(&mut m,b"unsupported logical immediate"); return None; }
+    // Rd=31 is WZR for ANDS (TST), but WSP for AND. A masked address
+    // cannot be represented as a constant stack adjustment.
+    let flags = w >> 29 == 3;
+    let d = register(w,0);
+    if d == 31 && !flags { deny(&mut m,b"unsupported WSP destination"); return None; }
+    let x = operand(&mut t,&mut m,register(w,5),32)?;
+    let ones = (2u64 <<% imm) -% 1;
+    let value = against(&mut t,b"bvand",x,ones)?;
+    if flags {
+        let zero = against(&mut t,b"=",value,0)?;
+        let never = literal(&mut t,0,0)?;
+        m.zero = zero;
+        m.carry = never;
+    }
+    if d == 31 { return Some(()); }
+    write(&mut t,&mut m,d,term(value))
+}
+
+fn compare_bytes(t: &mut Terms, a: usize, b: usize) -> Option<usize> uses alloc {
+    let ones = word(&mut t,255,8)?;
+    let zeros = word(&mut t,0,8)?;
+    let mut lanes = [0usize;16];
+    for j in 0usize..16 {
+        let x = lane(&mut t,a,j,8)?;
+        let y = lane(&mut t,b,j,8)?;
+        let equal = pair(&mut t,b"=",x,y)?;
+        let r = choose(&mut t,equal,ones,zeros)?;
+        lanes[j] = r;
+    }
+    let joined = packed(&mut t,&lanes)?;
+    Some(joined)
+}
+
+fn widened(t: &mut Terms, a: usize, bits: usize, upper: bool) -> Option<usize> uses alloc {
+    if bits != 8 && bits != 16 && bits != 32 { return None; }
+    let count = 64/bits;
+    let start = if upper { count } else { 0 };
+    let mut lanes: Vec<usize> = vec_new();
+    for j in start..start+count {
+        let x = lane(&mut t,a,j,bits)?;
+        let y = resize(&mut t,x,2*bits)?;
+        keep(&mut lanes,y)?;
+    }
+    let joined = packed(&mut t,&lanes)?;
+    Some(joined)
+}
+
+fn simd(t: &mut Terms, f: &Fixed, m: &mut Machine, w: u32) -> Option<()> uses alloc {
+    let d = register(w,0);
+    let a = register(w,5);
+    let b = register(w,16);
+    let fixed = w & 0xfffffc00;
+    let reg = w & 0xffe0fc00;
+    if fixed == 0x4ddfc000 {
+        let place = base(&mut t,&mut m,a)?;
+        if place.space != DATA || place.at != 0 || place.offset != 0 { deny(&mut m,b"unexpected replicated load"); return None; }
+        let some = against(&mut t,b"bvugt",f.lengths[0],0)?;
+        keep(&mut m.safety,some)?;
+        if m.reads.len() == 0 || f.kinds.len() == 0 { return None; }
+        m.reads[0] = 1;
+        let lanes = [f.kinds[0];16];
+        let joined = packed(&mut t,&lanes)?;
+        set_v(&mut m,d,term(joined))?;
+        return write(&mut t,&mut m,a,pointer(DATA,0,1));
+    }
+    if reg == 0x6e007800 {
+        let high = vector(&mut m,b)?;
+        let low = vector(&mut m,a)?;
+        let both = pair(&mut t,b"concat",high,low)?;
+        let value = extract(&mut t,247,120,both)?;
+        return set_v(&mut m,d,term(value));
+    }
+    if reg == 0x6e208c00 {
+        let x = vector(&mut m,a)?;
+        let y = vector(&mut m,b)?;
+        let value = compare_bytes(&mut t,x,y)?;
+        return set_v(&mut m,d,term(value));
+    }
+    if fixed == 0x6e205800 {
+        let x = vector(&mut m,a)?;
+        let value = unary(&mut t,b"bvnot",x)?;
+        return set_v(&mut m,d,term(value));
+    }
+    let lanes = fixed & 0xbfffffff;
+    if lanes == 0x2f08a400 || lanes == 0x2f10a400 || lanes == 0x2f20a400 {
+        let x = vector(&mut m,a)?;
+        let value = widened(&mut t,x,((w >> 16) & 63) as usize,w & 1073741824 != 0)?;
+        return set_v(&mut m,d,term(value));
+    }
+    if fixed == 0x4e080c00 {
+        let x = operand(&mut t,&mut m,a,64)?;
+        let both = [x,x];
+        let value = packed(&mut t,&both)?;
+        return set_v(&mut m,d,term(value));
+    }
+    if reg == 0x4e201c00 || reg == 0x4ea01c00 {
+        let x = vector(&mut m,a)?;
+        let y = vector(&mut m,b)?;
+        let mut value = 0usize;
+        if reg == 0x4e201c00 { value = pair(&mut t,b"bvand",x,y)?; } else { value = pair(&mut t,b"bvor",x,y)?; }
+        return set_v(&mut m,d,term(value));
+    }
+    if reg == 0x4ee08400 {
+        let x = vector(&mut m,a)?;
+        let y = vector(&mut m,b)?;
+        let mut sums = [0usize;2];
+        for j in 0usize..2 {
+            let p = lane(&mut t,x,j,64)?;
+            let q = lane(&mut t,y,j,64)?;
+            let r = pair(&mut t,b"bvadd",p,q)?;
+            sums[j] = r;
+        }
+        let value = packed(&mut t,&sums)?;
+        return set_v(&mut m,d,term(value));
+    }
+    if fixed == 0x5ef1b800 {
+        let x = vector(&mut m,a)?;
+        let p = lane(&mut t,x,0,64)?;
+        let q = lane(&mut t,x,1,64)?;
+        let value = pair(&mut t,b"bvadd",p,q)?;
+        return set_v(&mut m,d,term(value));
+    }
+    if fixed == 0x9e660000 {
+        let x = vector(&mut m,a)?;
+        let value = resize(&mut t,x,64)?;
+        return write(&mut t,&mut m,d,term(value));
+    }
+    let mut out = writer();
+    put(&mut out,b"unsupported instruction 0x");
+    hexadecimal(&mut out,w as u64,8);
+    let text = finish(out)?;
+    deny(&mut m,&text);
+    None
+}
+
+fn branches(t: &mut Terms, m: &mut Machine, pc: i64, w: u32) -> Option<Jump> uses alloc
+    ensures match result { Some(next) => next.kind <= 2 && next.target >= -1, None => true, }
+{
+    if w == 0xd65f03c0 { return Some(Jump { kind:ALWAYS, test:NONE, target:-1 }); }
+    if w >> 26 == 5 { return jump(&mut m,pc,NONE,w & 0x3ffffff,26); }
+    let delta = (w >> 5) & 0x7ffff;
+    if w & 0xff000010 == 0x54000000 {
+        let test = condition(&mut t,&mut m,w & 15)?;
+        return jump(&mut m,pc,test,delta,19);
+    }
+    let op = w & 0x7fffffff;
+    let nonzero = op >> 24 == 0x35;
+    let bit = w & 0xfff80000 == 0x37000000;
+    if op >> 24 != 0x34 && !nonzero && !bit { return Some(forward()); }
+    let bits = if w >> 31 == 1 { 64usize } else if bit { 64usize } else { 32usize };
+    let value = read(&mut t,&mut m,register(w,0),bits)?;
+    // An object tag has no numeric address. Do not choose a path for it.
+    if value.space != WORD { deny(&mut m,b"branch on opaque address"); return None; }
+    if bit {
+        let low = resize(&mut t,value.at,1)?;
+        let test = against(&mut t,b"=",low,1)?;
+        return jump(&mut m,pc,test,delta & 0x3fff,14);
+    }
+    let zero = against(&mut t,b"=",value.at,0)?;
+    if !nonzero { return jump(&mut m,pc,zero,delta,19); }
+    let test = flip(&mut t,zero)?;
+    jump(&mut m,pc,test,delta,19)
+}
+
+fn memory(w: u32) -> bool {
+    let reg = w & 0xffe0fc00;
+    let wide = w & 0xffc00000;
+    reg == 0x38606800 || reg == 0xf8607800 || wide == 0xf9000000 || wide == 0xf9400000 || wide == 0x3d800000
+        || wide == 0x3dc00000 || w & 0xffe00c00 == 0x3cc00000 || wide == 0xa9000000 || wide == 0xa9400000
+        || wide == 0x6d000000 || wide == 0x6d400000 || wide == 0x6d800000 || wide == 0x6cc00000
+        || wide == 0xad000000 || wide == 0xad400000
+}
+
+fn access(t: &mut Terms, f: &Fixed, m: &mut Machine, w: u32) -> Option<()> uses alloc {
+    let reg = w & 0xffe0fc00;
+    if reg == 0x38606800 || reg == 0xf8607800 { return column(&mut t,&f,&mut m,w); }
+    let wide = w & 0xffc00000;
+    let d = register(w,0);
+    if wide == 0xf9000000 || wide == 0xf9400000 || wide == 0x3d800000 || wide == 0x3dc00000 {
+        let general = w >> 31 == 1;
+        let imm = ((w >> 10) & 4095) as i64;
+        let place = base(&mut t,&mut m,register(w,5))?;
+        let offset = if general { imm*8 } else { imm*16 };
+        return transfer(&mut t,&f,&mut m,d,Move { load:w & 4194304 != 0, general:general, quad:!general, place:place, offset:offset });
+    }
+    if w & 0xffe00c00 == 0x3cc00000 {
+        let place = base(&mut t,&mut m,register(w,5))?;
+        let offset = signed((w >> 12) & 511,9);
+        return transfer(&mut t,&f,&mut m,d,Move { load:true, general:false, quad:true, place:place, offset:offset });
+    }
+    paired(&mut t,&f,&mut m,w)
+}
+
+pub fn step(t: &mut Terms, f: &Fixed, m: &mut Machine, pc: i64, w: u32) -> Option<Jump> {
+    let next = branches(&mut t,&mut m,pc,w)?;
+    if next.kind != NEXT { return Some(next); }
+    let bits = if w >> 31 == 1 { 64usize } else { 32usize };
+    let op = w & 0x7fffffff;
+    let reg = w & 0xffe0fc00;
+    let d = register(w,0);
+    let a = register(w,5);
+    let imm = (w >> 10) & 4095;
+    if memory(w) { access(&mut t,&f,&mut m,w)?; return Some(next); }
+    if w & 0xffe0ffe0 == 0xaa0003e0 || w & 0xffe0ffe0 == 0xaa2003e0 {
+        let value = read(&mut t,&mut m,register(w,16),64)?;
+        if w & 2097152 == 0 { write(&mut t,&mut m,d,value)?; return Some(next); }
+        if value.space != WORD { deny(&mut m,b"word operation on opaque address"); return None; }
+        let inverse = unary(&mut t,b"bvnot",value.at)?;
+        write(&mut t,&mut m,d,term(inverse))?;
+        return Some(next);
+    }
+    if op & 0x7fe00000 == 0x52800000 {
+        let value = word(&mut t,((w >> 5) & 65535) as u64,64)?;
+        write(&mut t,&mut m,d,term(value))?;
+        return Some(next);
+    }
+    if w & 0xffc0fc00 == 0xd340fc00 {
+        let x = operand(&mut t,&mut m,a,64)?;
+        let shifted = against(&mut t,b"bvlshr",x,((w >> 16) & 63) as u64)?;
+        write(&mut t,&mut m,d,term(shifted))?;
+        return Some(next);
+    }
+    let wide = w & 0xffc00000;
+    if (wide == 0x91000000 || wide == 0xd1000000) && a == 31 && d == 31 {
+        let amount = imm as i64;
+        adjust(&mut m,if w & 1073741824 != 0 { 0i64-amount } else { amount })?;
+        return Some(next);
+    }
+    if op & 0x1f800000 == 0x11000000 { arithmetic(&mut t,&mut m,w,bits)?; return Some(next); }
+    if reg & 0x1ffffc00 == 0x0b000000 || reg & 0x1ffffc00 == 0x1a000000 {
+        registers(&mut t,&mut m,w,bits)?;
+        return Some(next);
+    }
+    let selects = op & 0x7fe0f800;
+    if selects == 0x1a800000 || selects == 0x1a801000 || selects == 0x1a802000 || selects == 0x1a803000 {
+        select(&mut t,&mut m,w,bits)?;
+        return Some(next);
+    }
+    if op & 0x7fe00410 == 0x7a400000 { compare(&mut t,&mut m,w,bits)?; return Some(next); }
+    if wide == 0x12000000 || wide == 0x72000000 { mask(&mut t,&mut m,w)?; return Some(next); }
+    simd(&mut t,&f,&mut m,w)?;
+    Some(next)
+}

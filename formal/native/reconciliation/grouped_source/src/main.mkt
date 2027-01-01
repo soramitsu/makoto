@@ -1,0 +1,65 @@
+// The opt-in grouping pass for the emitted reconciliation C.
+//   grouped_source ORIGINAL SHA256 HEADER SHA256
+// The first digest names the emitted release, the second the result. The
+// public batch entry calls the grouped code in place of its scalar body.
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::sha256::hex;
+
+const ENTRY: [u8;52] = b"__attribute__((visibility(\"default\"))) mk_s3 makoto_";
+const SCALAR: [u8;21] = b"    return mk_fn7(v0,";
+const CALL: [u8;52] = b"    return vector_batch(v0,v1,v2,v3,v4,v5,v6,v7,v8);";
+
+fn refuse(text: &[u8]) -> Option<Vec<u8>> uses io {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn specialize(original: &[u8], fast: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let entry = ENTRY;
+    let scalar = SCALAR;
+    let call = CALL;
+    if occurrences(&original,&entry) != 1 { return refuse(b"ambiguous batch entry"); }
+    let hook = find(&original,&entry,0);
+    if hook >= original.len() { return None; }
+    let start = find(&original,&scalar,hook);
+    if start < hook || start >= original.len() { return refuse(b"missing scalar call"); }
+    let end = find(&original,b"\n}",start);
+    if end < start || end >= original.len() { return refuse(b"missing scalar call"); }
+    let mut out = writer();
+    put(&mut out,&original[0..hook]);
+    put(&mut out,&fast);
+    put(&mut out,b"\n");
+    put(&mut out,&original[hook..start]);
+    put(&mut out,&call);
+    put(&mut out,&original[end..original.len()]);
+    finish(out)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let original = read_argument(1,65536)?;
+    let release = path_argument(2)?;
+    let fast = read_argument(3,65536)?;
+    let grouped = path_argument(4)?;
+    let first = hex(&original);
+    if !std::bytes::equal(&first,&release) {
+        let bad = refuse(b"unexpected Makoto release")?;
+    }
+    let unit = specialize(&original,&fast)?;
+    let second = hex(&unit);
+    if !std::bytes::equal(&second,&grouped) {
+        let bad = refuse(b"changed specialization")?;
+    }
+    print_bytes(&unit);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

@@ -1,0 +1,374 @@
+use ml_order_links::{Neighbours, both_ways, nth, part_of, real, set, set_real};
+use ml_vec::{copied, filled, push};
+
+/// The place of each thing in an order.
+fn places_of(order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(order.len(), 0usize)?;
+    for k in 0..order.len() {
+        set(&mut out, order[k], k);
+    }
+    Ok(out)
+}
+
+fn lowest(i: usize) -> usize {
+    i & (0usize -% i)
+}
+
+/// Add to an entry of a binary indexed tree. Entries count from 1.
+fn raise(tree: &mut [f64], at: usize, x: f64) {
+    let mut i = at;
+    for step in 0..64u32 {
+        if i == 0 || i >= tree.len() {
+            return;
+        }
+        let y = real(&tree, i) + x;
+        set_real(&mut tree, i, y);
+        i = i +% lowest(i);
+    }
+}
+
+/// The sum of the entries from 1 to `at`.
+fn sum_to(tree: &[f64], at: usize) -> f64 {
+    let mut i = at;
+    let mut sum: f64 = 0.0;
+    for step in 0..64u32 {
+        if i == 0 {
+            break;
+        }
+        sum += real(&tree, i);
+        i = i & (i -% 1);
+    }
+    sum
+}
+
+pub fn ring_crossings(order: &[usize], from: &[usize], to: &[usize]) -> Result<f64, Error> {
+    let none: [f64; 0] = [];
+    weighed(&order, &from, &to, &none)
+}
+
+fn weight(weights: &[f64], k: usize) -> f64 {
+    if k < weights.len() { weights[k] } else { 1.0 }
+}
+
+/// The sum of the products of weights over all pairs that cross.
+fn weighed(order: &[usize], from: &[usize], to: &[usize], weights: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let n = order.len();
+    if from.len() != to.len() {
+        return Err(Error::Shape);
+    }
+    let places = places_of(&order)?;
+    let near = both_ways(n, &from, &to)?;
+    // Go through the places. A link is open from its first end to its second one. When it closes, it crosses all links that opened
+    // after it and are still open, except those that end here, too.
+    let mut open = filled(n +% 1, 0.0)?;
+    let mut total: f64 = 0.0;
+    for p in 0..n {
+        let i = nth(&order, p);
+        let q = part_of(&near, i);
+        for k in q.first..q.end {
+            let j = nth(&places, nth(&near.others, k));
+            if j < p {
+                raise(&mut open, j +% 1, 0.0 - weight(&weights, nth(&near.through, k)));
+            }
+        }
+        for k in q.first..q.end {
+            let j = nth(&places, nth(&near.others, k));
+            if j < p {
+                let after = sum_to(&open, p) - sum_to(&open, j +% 1);
+                total += weight(&weights, nth(&near.through, k)) * after;
+            }
+        }
+        for k in q.first..q.end {
+            if nth(&places, nth(&near.others, k)) > p {
+                raise(&mut open, p +% 1, weight(&weights, nth(&near.through, k)));
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The things in the order of a walk that goes along links first and comes back later, from the thing with the fewest links of each part.
+fn walk(n: usize, near: &Neighbours) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut seen = filled(n, 0usize)?;
+    let mut next = copied(&near.starts)?;
+    let mut out: Vec<usize> = vec_new();
+    let mut stack = filled(n +% 1, 0usize)?;
+    for degree in 0..n {
+        // Things with fewer links come first. More than two make no difference.
+        if degree > 2 {
+            break;
+        }
+        for i in 0..n {
+            let p = part_of(&near, i);
+            if nth(&seen, i) == 0 && (p.end - p.first <= degree || degree == 2) {
+                set(&mut seen, i, 1);
+                push(&mut out, i)?;
+                follow(&mut out, &mut seen, &mut next, &mut stack, &near, i)?;
+            }
+        }
+    }
+    for i in 0..n {
+        if nth(&seen, i) == 0 {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+fn follow(
+    out: &mut Vec<usize>,
+    seen: &mut [usize],
+    next: &mut [usize],
+    stack: &mut [usize],
+    near: &Neighbours,
+    start: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    set(&mut stack, 0, start);
+    let mut high: usize = 1;
+    // Every step takes a link or leaves a thing.
+    for step in 0..near.others.len() +% stack.len() +% 1 {
+        if high == 0 {
+            break;
+        }
+        let i = nth(&stack, high -% 1);
+        let k = nth(&next, i);
+        if k >= part_of(&near, i).end {
+            high = high -% 1;
+        } else {
+            set(&mut next, i, k +% 1);
+            let j = nth(&near.others, k);
+            if nth(&seen, j) == 0 {
+                set(&mut seen, j, 1);
+                push(&mut out, j)?;
+                set(&mut stack, high, j);
+                high = high +% 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn rounded(n: usize, from: &[usize], to: &[usize], weights: &[f64], limit: f64) -> Result<
+    Vec<usize>,
+    Error,
+> {
+    if from.len() != to.len() {
+        return Err(Error::Shape);
+    }
+    let near = both_ways(n, &from, &to)?;
+    let mut plain: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut plain, i)?;
+    }
+    let mut walked = walk(n, &near)?;
+    if n >= 4 && (n as% f64) * (near.others.len() as% f64) <= limit {
+        sift(&mut plain, &near, &weights)?;
+        sift(&mut walked, &near, &weights)?;
+    }
+    let a = weighed(&plain, &from, &to, &weights)?;
+    let b = weighed(&walked, &from, &to, &weights)?;
+    if a <= b { Ok(plain) } else { Ok(walked) }
+}
+
+fn sift(order: &mut [usize], near: &Neighbours, weights: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let n = order.len();
+    let mut lists = filled(near.others.len(), 0usize)?;
+    let mut loads = filled(near.others.len(), 0.0)?;
+    let mut fills = filled(n, 0usize)?;
+    let mut others = filled(n, 0usize)?;
+    let mut last = copied(&order)?;
+    for round in 0..60u32 {
+        for i in 0..n {
+            move_one(
+                &mut order,
+                &mut lists,
+                &mut loads,
+                &mut fills,
+                &mut others,
+                &near,
+                &weights,
+                i,
+            );
+        }
+        let mut same = true;
+        for k in 0..n {
+            if nth(&last, k) != nth(&order, k) {
+                same = false;
+            }
+            let i = nth(&order, k);
+            set(&mut last, k, i);
+        }
+        if same {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Move thing `u` to the place on the circle where the fewest links cross. If its own place is one of these, it stays.
+fn move_one(
+    order: &mut [usize],
+    lists: &mut [usize],
+    loads: &mut [f64],
+    fills: &mut [usize],
+    others: &mut [usize],
+    near: &Neighbours,
+    weights: &[f64],
+    u: usize,
+) {
+    let n = order.len();
+    // The other things, beginning behind `u`.
+    let mut home: usize = 0;
+    for k in 0..n {
+        if nth(&order, k) == u {
+            home = k;
+        }
+    }
+    for k in 0..n -% 1 {
+        let j = nth(&order, (home +% 1 +% k) % (if n > 0 { n } else { 1 }));
+        set(&mut others, k, j);
+    }
+    // The neighbours of each thing by their places among the others.
+    for i in 0..n {
+        let first = part_of(&near, i).first;
+        set(&mut fills, i, first);
+    }
+    for k in 0..n -% 1 {
+        let j = nth(&others, k);
+        let p = part_of(&near, j);
+        for e in p.first..p.end {
+            let i = nth(&near.others, e);
+            let at = nth(&fills, i);
+            set(&mut lists, at, k);
+            set_real(&mut loads, at, weight(&weights, nth(&near.through, e)));
+            set(&mut fills, i, at +% 1);
+        }
+    }
+    let own = part_of(&near, u);
+    let mut now: f64 = 0.0;
+    let mut least: f64 = 0.0;
+    let mut place: usize = 0;
+    for k in 0..n -% 1 {
+        // `u` changes places with the thing behind it.
+        let v = nth(&others, k);
+        let p = part_of(&near, v);
+        let end = nth(&fills, v);
+        now += change(&lists, &loads, own.first, nth(&fills, u), p.first, end, k);
+        if now < least - 1e-9 * f64_abs(least) {
+            least = now;
+            place = k +% 1;
+        }
+    }
+    // Write the circle anew, with `u` behind `place` of the others.
+    for k in 0..place {
+        let j = nth(&others, k);
+        set(&mut order, k, j);
+    }
+    set(&mut order, place, u);
+    for k in 0..n -% 1 {
+        if k >= place {
+            let j = nth(&others, k);
+            set(&mut order, k +% 1, j);
+        }
+    }
+}
+
+/// How the crossings change when two neighbours on the circle change places: `u` has the neighbours `lists[a..a_end]` and `v`, which stands at
+/// place `at` behind it, has `lists[b..b_end]`. Both parts rise, and the way around the circle begins behind `at`.
+fn change(
+    lists: &[usize],
+    loads: &[f64],
+    a: usize,
+    a_end: usize,
+    b: usize,
+    b_end: usize,
+    at: usize,
+) -> f64 {
+    let na = a_end -% a;
+    let nb = b_end -% b;
+    if na == 0 || nb == 0 {
+        return 0.0;
+    }
+    let sa = behind(&lists, a, a_end, at);
+    let sb = behind(&lists, b, b_end, at);
+    let mut all_b: f64 = 0.0;
+    for k in b..max_of(b, b_end) {
+        all_b += real(&loads, k);
+    }
+    let mut more: f64 = 0.0;
+    let mut below_: f64 = 0.0;
+    let mut j: usize = 0;
+    for i in 0..na {
+        let x = turned(&lists, a, na, sa, i, at);
+        if nth(&lists, x.entry) != at {
+            let mut level: f64 = 0.0;
+            for step in 0..nb {
+                if j >= nb {
+                    break;
+                }
+                let y = turned(&lists, b, nb, sb, j, at);
+                if y.way >= x.way {
+                    break;
+                }
+                below_ += real(&loads, y.entry);
+                j = j +% 1;
+            }
+            // Equal ones share an end.
+            for step in j..max_of(j, nb) {
+                let y = turned(&lists, b, nb, sb, step, at);
+                if y.way != x.way {
+                    break;
+                }
+                level += real(&loads, y.entry);
+            }
+            // Before the change a link of `v` to a farther place crosses, and after it one to a nearer place.
+            more += real(&loads, x.entry) * (below_ - (all_b - below_ - level));
+        }
+    }
+    more
+}
+
+fn max_of(a: usize, b: usize) -> usize
+    ensures result >= a && result >= b
+{
+    if a >= b { a } else { b }
+}
+
+/// How many entries of a rising part are not behind `at`.
+fn behind(lists: &[usize], first: usize, end: usize, at: usize) -> usize {
+    let mut n: usize = 0;
+    for k in first..max_of(first, end) {
+        if nth(&lists, k) > at {
+            break;
+        }
+        n = n +% 1;
+    }
+    n
+}
+
+#[derive(Copy)]
+struct Turned {
+    entry: usize,
+    /// The place seen from `at`: those behind it come first.
+    way: usize,
+}
+
+/// The entry `i` of a part, counted from its first one behind `at`.
+fn turned(lists: &[usize], first: usize, n: usize, start: usize, i: usize, at: usize) -> Turned {
+    let mut k: usize = start +% i;
+    if k >= n {
+        k = k -% n;
+    }
+    let entry: usize = first +% k;
+    Turned { entry: entry, way: nth(&lists, entry) -% at -% 1 }
+}

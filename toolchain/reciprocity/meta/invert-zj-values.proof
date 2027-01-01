@@ -1,0 +1,103 @@
+; Evaluate both temporary variables against the relocated data.
+; The right child is read first. The decrement affects only loose.
+(def ZjPair (-> PdUnary BiI BiI RwAddr JwIndex MsWord MsWord MsWord (-> MsWord MsWord CxCmd) CxCmd)
+  (fn D PdUnary len BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord cont (-> MsWord MsWord CxCmd)
+    (ZgGet D len max (idx y) Pk3 (fn r MsWord
+      (ZjLower word idx max k r (fn v MsWord
+        (ZjMax D len max idx (idx x) Pk3 v (fn l MsWord
+          (ZgGet D len max (idx y) Pk4 (fn w MsWord
+            (ZjMax D len max idx (idx x) Pk4 w (cont l))))))))))))
+(def ZjMeta (-> PdUnary BiI BiI RwAddr JwIndex MsWord MsWord MsWord (-> MsWord MsWord CxCmd) CxCmd)
+  (fn D PdUnary len BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord cont (-> MsWord MsWord CxCmd)
+    (ZjTags word idx max k x (ZjPair D len max word idx k x y cont) cont)))
+(def ZjGreatest (-> JwIndex MsWord MsWord MsWord Prop)
+  (fn idx JwIndex a MsWord b MsWord v MsWord
+    (Pi P Prop (-> (-> (BiLe (idx a) (idx v)) (BiLe (idx b) (idx v))
+                       (Or (McWordEq v a) (McWordEq v b)) P) P))))
+(def ZjValue (-> PdUnary BiI BiI RwAddr JwIndex MsWord MsWord MsWord RwAddr MsWord MsWord Prop)
+  (fn D PdUnary len BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord H RwAddr l MsWord f MsWord
+    (Pi R Prop
+        (-> (-> (KzLeaf word k) (ZjLoose word idx max k x l) (ZjFree word k x f) R)
+            (Pi u BiI a BiI v MsWord s BiI t BiI
+              (-> (ZjAny word k)
+                  (HzRoom max len (idx y) Pk3 u)
+                  (ZjLowered word idx max k (H (D u)) v)
+                  (HzRoom max len (idx x) Pk3 a)
+                  (ZjGreatest idx v (H (D a)) l)
+                  (HzRoom max len (idx y) Pk4 s)
+                  (HzRoom max len (idx x) Pk4 t)
+                  (ZjGreatest idx (H (D s)) (H (D t)) f) R))
+            R))))
+
+; The four field reads and two maxima come from the same successful run.
+(thm ZjValues
+  (-> BiInj BiSep DzSplit
+    (Pi D PdUnary len BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord
+        cont (-> MsWord MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      (-> (BiNat max) (Pi v MsWord (BiLe (idx v) max))
+          (Pi v MsWord (McWordEq (word (idx v)) v))
+          (CxOk (ZjMeta D len max word idx k x y cont) H b ok)
+          (Pi R Prop (-> (Pi l MsWord f MsWord
+            (-> (ZjValue D len max word idx k x y H l f) (CxOk (cont l f) H b ok) R)) R)))))
+  (fn inj BiInj sep BiSep split DzSplit
+      D PdUnary len BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord
+        cont (-> MsWord MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      number (BiNat max) bound (Pi v MsWord (BiLe (idx v) max))
+      back (Pi v MsWord (McWordEq (word (idx v)) v))
+      run (CxOk (ZjMeta D len max word idx k x y cont) H b ok)
+      R Prop give (Pi l MsWord f MsWord
+        (-> (ZjValue D len max word idx k x y H l f) (CxOk (cont l f) H b ok) R))
+    (let nat (fn z MsWord (PtNatural inj sep max number (idx z) (bound z)))
+    (let free (fn l MsWord w MsWord (ZjMax D len max idx (idx x) Pk4 w (cont l)))
+    (let second (fn l MsWord (ZgGet D len max (idx y) Pk4 (free l)))
+    (let left (fn v MsWord (ZjMax D len max idx (idx x) Pk3 v second))
+    (let first (fn r MsWord (ZjLower word idx max k r left))
+    (let pair (ZgGet D len max (idx y) Pk3 first)
+    (let leaf (fn l MsWord f MsWord P Prop (-> (KzLeaf word k) (ZjLoose word idx max k x l) (ZjFree word k x f) P))
+    (let fork (fn l MsWord f MsWord P Prop
+              (Pi u BiI a BiI v MsWord s BiI t BiI
+              (-> (ZjAny word k)
+                  (HzRoom max len (idx y) Pk3 u)
+                  (ZjLowered word idx max k (H (D u)) v)
+                  (HzRoom max len (idx x) Pk3 a)
+                  (ZjGreatest idx v (H (D a)) l)
+                  (HzRoom max len (idx y) Pk4 s)
+                  (HzRoom max len (idx x) Pk4 t)
+                  (ZjGreatest idx (H (D s)) (H (D t)) f) P)))
+      (ZjRead word idx max k x pair cont H b ok run R
+        (fn tag (ZjAny word k) start (CxOk pair H b ok)
+          (ZjFieldRead D len max (idx y) Pk3 first H b ok start R
+            (fn u BiI ur (HzRoom max len (idx y) Pk3 u) us (PdPlus (idx y) Pk3 u)
+                lower (CxOk (first (H (D u))) H b ok)
+              (ZjLowerRead word idx max k (H (D u)) left H b ok
+                (ZeDecision split word idx k (word Pk10) back) (nat (H (D u))) lower R
+                (fn v MsWord pred (ZjLowered word idx max k (H (D u)) v) compare (CxOk (left v) H b ok)
+                  (ZjMaxRead inj sep D len max idx (idx x) Pk3 v second H b ok (nat v)
+                    (fn j BiI room (HzRoom max len (idx x) Pk3 j) (nat (H (D j)))) compare R
+                    (fn a BiI l MsWord ar (HzRoom max len (idx x) Pk3 a) asum (PdPlus (idx x) Pk3 a)
+                        lo (BiLe (idx v) (idx l)) hi (BiLe (idx (H (D a))) (idx l))
+                        chosen (Or (McWordEq l v) (McWordEq l (H (D a))))
+                        more (CxOk (second l) H b ok)
+                      (ZjFieldRead D len max (idx y) Pk4 (free l) H b ok more R
+                        (fn s BiI sr (HzRoom max len (idx y) Pk4 s) ss (PdPlus (idx y) Pk4 s)
+                            test (CxOk (free l (H (D s))) H b ok)
+                          (ZjMaxRead inj sep D len max idx (idx x) Pk4 (H (D s)) (cont l) H b ok (nat (H (D s)))
+                            (fn j BiI room (HzRoom max len (idx x) Pk4 j) (nat (H (D j)))) test R
+                            (fn t BiI f MsWord tr (HzRoom max len (idx x) Pk4 t) ts (PdPlus (idx x) Pk4 t)
+                                small (BiLe (idx (H (D s))) (idx f)) large (BiLe (idx (H (D t))) (idx f))
+                                selected (Or (McWordEq f (H (D s))) (McWordEq f (H (D t))))
+                                resume (CxOk (cont l f) H b ok)
+                              (give l f
+                                (fn P Prop atom (leaf l f P) use (fork l f P)
+                                  (use u a v s t tag ur pred ar
+                                    (fn Q Prop take (-> (BiLe (idx v) (idx l)) (BiLe (idx (H (D a))) (idx l))
+                                        (Or (McWordEq l v) (McWordEq l (H (D a)))) Q)
+                                      (take lo hi chosen))
+                                    sr tr
+                                    (fn Q Prop take (-> (BiLe (idx (H (D s))) (idx f)) (BiLe (idx (H (D t))) (idx f))
+                                        (Or (McWordEq f (H (D s))) (McWordEq f (H (D t)))) Q)
+                                      (take small large selected))))
+                                resume))))))))))))
+        (fn l MsWord f MsWord tag (KzLeaf word k) loose (ZjLoose word idx max k x l)
+            local (ZjFree word k x f) resume (CxOk (cont l f) H b ok)
+          (give l f (fn P Prop atom (leaf l f P) use (fork l f P) (atom tag loose local)) resume)))))))))))))

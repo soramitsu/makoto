@@ -1,0 +1,723 @@
+use cases_search::{chain, mix};
+use learn_failure::{cloned, plain, put};
+use learn_minimize_big_shared::word;
+use learn_minimize_block_costs::low;
+use learn_minimize_block_cycles::{Change, Position, State};
+use learn_minimize_block_delayed::{regroup_delayed, review_wait, start_delayed};
+use learn_minimize_block_early::review_early;
+use learn_minimize_block_model::{Observation, Place, Surrogate, record};
+use learn_minimize_block_projection::{Directions, Projection};
+use learn_minimize_block_regroup::{
+    Verdict,
+    confirm_sparse,
+    defer_second,
+    regroup_pair,
+    regroup_preview,
+    regroup_rising_fits,
+    regroup_sparse,
+    regroup_winning_preview,
+    review_fit,
+};
+use ml_real::round;
+
+// The generator of cost logs. It makes the draws of `scenario` in the harness in the same order.
+
+/// A draw below `n`.
+fn below(r: &mut u64, n: u64) -> u64 {
+    let w: u128 = word(&mut r);
+    if n == 0 { 0 } else { (w as% u64) % n }
+}
+
+/// A multiple of `unit`, with a draw below `n`.
+fn some(r: &mut u64, unit: u64, n: u64) -> u64 {
+    let i: u64 = below(&mut r, n);
+    unit *% i
+}
+
+fn one_of(r: &mut u64, list: &[u64]) -> u64 {
+    let i: u64 = below(&mut r, list.len() as u64);
+    let k: usize = i as usize;
+    if k < list.len() { list[k] } else { 0 }
+}
+
+/// Whether a draw below `n` is less than `limit`.
+fn chance(r: &mut u64, limit: u64, n: u64) -> bool {
+    let i: u64 = below(&mut r, n);
+    i < limit
+}
+
+/// The least cost so far.
+fn least(costs: &[u128]) -> u64 {
+    low(&costs, 0, costs.len()) as% u64
+}
+
+fn at_least(x: u64, bound: u64) -> u64 {
+    if x < bound { bound } else { x }
+}
+
+fn at_most(x: u64, bound: u64) -> u64 {
+    if x > bound { bound } else { x }
+}
+
+/// The state in which a rule is asked: `Setup` of the harness.
+#[derive(Copy)]
+struct Setup {
+    start: u64,
+    batch: u64,
+    preview: bool,
+    early: bool,
+    deferred: bool,
+    extended: bool,
+    period: u64,
+    zero: usize,
+    thirteen: usize,
+    axes: u64,
+}
+
+/// Axes with `h` as the number of batches at half a probe each.
+fn axes_for(r: &mut u64, h: u64) -> u64 {
+    let less: u64 = below(&mut r, 32);
+    at_least(32 *% h -% less, 513)
+}
+
+/// The start and batch that go with a rule.
+fn choose(rule: usize, r: &mut u64) -> Setup {
+    let half: u64 = below(&mut r, 24);
+    let extra: u64 = below(&mut r, 300);
+    let mut s = Setup {
+        start: 64,
+        batch: 0,
+        preview: false,
+        early: false,
+        deferred: false,
+        extended: false,
+        period: 0,
+        zero: 0,
+        thirteen: 0,
+        axes: 513 +% extra,
+    };
+    if rule == 1 {
+        let batches = [1u64, 1, 2, 2, 3, 4, 6, 12, 16];
+        s.batch = one_of(&mut r, &batches);
+    }
+    if rule == 2 || rule == 9 {
+        s.batch = 2;
+    }
+    if rule == 3 {
+        let batches = [3u64, 4];
+        s.batch = one_of(&mut r, &batches);
+    }
+    if rule == 4 || rule == 5 {
+        s.batch = 4;
+    }
+    if rule == 6 || rule == 7 {
+        let more: u64 = below(&mut r, 16);
+        let b: u64 = 5 +% more;
+        let halves = [b, b, 2 *% b, 2 *% b -% 1, 18 +% half];
+        let h: u64 = one_of(&mut r, &halves);
+        s.axes = axes_for(&mut r, h);
+        s.batch = b;
+    }
+    if rule == 8 {
+        s.batch = 3;
+    }
+    if rule == 0 {
+        let starts = [64u64, 64, 96, 128, 128, 192, 256];
+        s.start = one_of(&mut r, &starts);
+        let dims = [288u64, 384, 385, 512, 513, 700, 1500];
+        s.axes = one_of(&mut r, &dims);
+    }
+    if rule == 9 {
+        let starts = [64u64, 64, 72, 96, 128, 192, 384];
+        s.start = one_of(&mut r, &starts);
+    }
+    if rule == 10 {
+        s.start = 256;
+    }
+    if rule == 11 {
+        let starts = [256u64, 384, 384];
+        s.start = one_of(&mut r, &starts);
+    }
+    if rule == 12 {
+        s.start = 384;
+        let more: u64 = below(&mut r, 6);
+        s.axes = axes_for(&mut r, 17 +% more);
+        let quarter: u64 = (s.axes +% 63) / 64;
+        let whole: u64 = (s.axes +% 31) / 32;
+        let batches = [2u64, 3, 4, 6, 8, quarter, whole, whole, whole +% 4];
+        s.batch = one_of(&mut r, &batches);
+        let periods = [0u64, 0, 16, 32, 64];
+        s.period = one_of(&mut r, &periods);
+    }
+    if s.batch >= 1 && rule < 9 {
+        s.preview = chance(&mut r, 1, 3);
+    }
+    s.early = s.preview;
+    if s.batch >= 2 && rule < 9 {
+        s.deferred = chance(&mut r, 1, 3);
+    }
+    s.extended = chance(&mut r, 1, 2);
+    s
+}
+
+const MIDDLE: u64 = 0x40000000;
+
+fn add(costs: &mut Vec<u128>, v: u64) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut costs, v as u128)
+}
+
+/// The three corners, the first block and its two joint trials. The answer is the least corner.
+fn anchors(costs: &mut Vec<u128>, r: &mut u64, unit: u64) -> Result<u64, Failure>
+    uses alloc
+{
+    add(&mut costs, MIDDLE)?;
+    let up: u64 = below(&mut r, 4);
+    for i in 0..2u64 {
+        let d: u64 = some(&mut r, unit, 40);
+        let down: bool = up == 0 || (up == 1 && i == 0);
+        add(&mut costs, if down { MIDDLE -% d } else { MIDDLE +% d })?;
+    }
+    let initial: u64 = least(&costs);
+    let sizes = [2u64, 4, 8, 24];
+    let size: u64 = one_of(&mut r, &sizes);
+    let side: u64 = below(&mut r, 4);
+    for _probe in 0..8u64 {
+        let d: u64 = some(&mut r, unit, size);
+        let mut rises: bool = side == 0;
+        if side > 0 && side < 3 {
+            rises = chance(&mut r, 1, 2);
+        }
+        add(&mut costs, if rises { initial +% d } else { initial -% d })?;
+    }
+    let deep: bool = chance(&mut r, 1, 3);
+    if deep {
+        let at: u64 = below(&mut r, 8);
+        let i: usize = 3 + (at % 8) as usize;
+        let depths = [8u64, 24, 60];
+        let d: u64 = one_of(&mut r, &depths);
+        if i < costs.len() {
+            costs[i] = (initial -% unit *% d) as u128;
+        }
+    }
+    let reaches = [4u64, 20, 80, 300];
+    let reach: u64 = one_of(&mut r, &reaches);
+    for _trial in 0..2u64 {
+        let d: u64 = some(&mut r, unit, reach);
+        let rises: bool = chance(&mut r, 1, 4);
+        add(&mut costs, if rises { initial +% d } else { initial -% d })?;
+    }
+    Ok(initial)
+}
+
+/// The rows from there to the start of the joint search.
+fn local(costs: &mut Vec<u128>, r: &mut u64, unit: u64, start: u64, initial: u64) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let mut lowest: u64 = least(&costs);
+    let mut wins: u64 = 0;
+    let mut gain: u64 = 1;
+    let mut noise: u64 = 1;
+    let mut base: u64 = 0;
+    if start < 13 {
+        return Ok(());
+    }
+    for i in 13..start {
+        let mut turn: bool = i == 13 || i % 64 == 0;
+        if !turn && i % 32 == 0 {
+            turn = chance(&mut r, 1, 4);
+        }
+        if turn {
+            let counts = [0u64, 0, 1, 2, 5, 10, 24];
+            wins = one_of(&mut r, &counts);
+            let gains = [1u64, 2, 6, 20, 100];
+            gain = one_of(&mut r, &gains);
+            let noises = [1u64, 4, 16, 64, 400];
+            noise = one_of(&mut r, &noises);
+            base = below(&mut r, 3);
+        }
+        let mut v: u64 = 0;
+        let won: bool = chance(&mut r, wins, 64);
+        if won {
+            let d: u64 = some(&mut r, unit, gain);
+            let odd: u64 = below(&mut r, 2);
+            v = lowest -% unit -% d +% odd;
+        } else {
+            let from: u64 = if base == 0 { lowest } else if base == 1 { initial } else { MIDDLE };
+            let d: u64 = some(&mut r, unit, noise);
+            v = from +% d;
+        }
+        lowest = at_most(lowest, v);
+        add(&mut costs, v)?;
+    }
+    let last_record: bool = chance(&mut r, 1, 4);
+    if last_record && start > 64 {
+        let less: u64 = below(&mut r, 3);
+        let back: usize = 1 + (less % 3) as usize;
+        let d: u64 = some(&mut r, unit, 4);
+        if back <= costs.len() {
+            let i: usize = costs.len() - back;
+            costs[i] = (lowest -% d) as u128;
+        }
+    }
+    Ok(())
+}
+
+/// How the batches of a joint search are drawn.
+#[derive(Copy)]
+struct Style {
+    unit: u64,
+    all: u64,
+    falls: u64,
+    spread: u64,
+    pace: u64,
+    ladder: bool,
+    rung: u64,
+    rungs: u64,
+    record: bool,
+}
+
+/// The cost at a step of the ladder.
+fn rung_at(rung: u64, step: u64) -> u64 {
+    MIDDLE +% 2 *% rung -% step *% rung
+}
+
+/// One probe that follows no ladder.
+fn loose(r: &mut u64, shift: u64, few: u64, level: u64, d: u64) -> u64 {
+    if shift == 0 {
+        return level +% d;
+    }
+    if shift == 1 {
+        return level -% d;
+    }
+    if shift == 2 {
+        let falls: bool = chance(&mut r, few, 16);
+        return if falls { MIDDLE -% d } else { MIDDLE +% d };
+    }
+    let rises: bool = chance(&mut r, 1, 2);
+    if rises { level +% d } else { level -% d }
+}
+
+/// The 16 probes of batch `k`, and a provisional step among them.
+fn batch(
+    costs: &mut Vec<u128>,
+    r: &mut u64,
+    p: Style,
+    k: u64,
+    level: u64,
+    at_probe: u64,
+    s: &mut Setup,
+) -> Result<(), Failure>
+    uses alloc
+{
+    s.zero = costs.len();
+    let shift: u64 = below(&mut r, 5);
+    let few_wins = [1u64, 2, 4, 8];
+    let few: u64 = one_of(&mut r, &few_wins);
+    let place: u64 = below(&mut r, 16);
+    let counts = [0u64, 0, 1, 2, 3, 6, 9, 12];
+    let count: u64 = one_of(&mut r, &counts);
+    let best: u64 = rung_at(p.rung, at_probe);
+    for i in 0..16u64 {
+        if i == 13 {
+            if s.early && k == 3 {
+                let step: u64 = below(&mut r, if p.ladder { p.rungs } else { 4 });
+                let v: u64 = if p.ladder { rung_at(p.rung, step) } else { level -% p.unit *% step };
+                add(&mut costs, v)?;
+                s.preview = false;
+            }
+            s.thirteen = costs.len();
+        }
+        let d: u64 = some(&mut r, p.unit, p.spread);
+        let mut v: u64 = at_least(best, MIDDLE) +% d;
+        if !p.ladder {
+            v = loose(&mut r, shift, few, level, d);
+        } else if i == place {
+            v = best;
+        } else if best < MIDDLE {
+            let wins: bool = chance(&mut r, count, 15);
+            if wins {
+                let part: u64 = some(&mut r, MIDDLE -% best, 8);
+                v = best +% part / 8;
+            }
+        }
+        add(&mut costs, v)?;
+    }
+    Ok(())
+}
+
+/// Append the batches of the joint search.
+fn joint(costs: &mut Vec<u128>, r: &mut u64, unit: u64, rule: usize, s: &mut Setup) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let lowest: u64 = least(&costs);
+    let all: u64 = MIDDLE -% lowest;
+    let mut level: u64 = MIDDLE;
+    let first: u64 = below(&mut r, 5);
+    if first == 0 {
+        let d: u64 = some(&mut r, unit, 40);
+        level = MIDDLE +% d;
+    }
+    if first == 1 {
+        level = MIDDLE -% all / 2;
+    }
+    if first == 2 {
+        let d: u64 = some(&mut r, unit, 40);
+        level = lowest +% d;
+    }
+    if first == 3 {
+        level = lowest +% all / 8;
+    }
+    let fallings = [2u64, 5, 7, 8];
+    let falls: u64 = one_of(&mut r, &fallings);
+    let spreads = [1u64, 3, 10, 40, 200];
+    let spread: u64 = one_of(&mut r, &spreads);
+    let paces = [1u64, 4, 16, 1000];
+    let pace: u64 = one_of(&mut r, &paces);
+    let plain_style: bool = chance(&mut r, 1, 4);
+    let heights = [8u64, 10, 13];
+    let rungs: u64 = one_of(&mut r, &heights);
+    let ends_low: bool = chance(&mut r, 1, 3);
+    let p = Style {
+        unit: unit,
+        all: all,
+        falls: falls,
+        spread: spread,
+        pace: pace,
+        ladder: !plain_style,
+        rung: all / 8 +% unit,
+        rungs: rungs,
+        record: ends_low,
+    };
+    let mut at_probe: u64 = below(&mut r, rungs);
+    let mut at_fit: u64 = below(&mut r, rungs);
+    let batches: u64 = s.batch;
+    for k in 0..batches {
+        batch(&mut costs, &mut r, p, k, level, at_probe, &mut s)?;
+        let quick: bool = p.pace == 1000;
+        let part: u64 = some(
+            &mut r,
+            if quick { all } else { unit },
+            if quick { 9 } else { p.pace *% 8 },
+        );
+        let d: u64 = if quick { part / 32 } else { part };
+        let fall: bool = chance(&mut r, falls, 8);
+        level = if fall { level -% d } else { level +% d };
+        if p.ladder {
+            // The levels go on improving, or start anew.
+            let odd: u64 = below(&mut r, 2);
+            level = rung_at(p.rung, at_fit) +% odd;
+            at_fit = at_most(at_fit +% 1, rungs -% 1);
+            if !fall {
+                at_fit = below(&mut r, rungs);
+            }
+            let on: bool = chance(&mut r, falls, 8);
+            at_probe = at_most(at_probe +% 1, rungs -% 1);
+            if !on {
+                at_probe = below(&mut r, rungs);
+            }
+        }
+        if p.record && k +% 1 == batches {
+            level = least(&costs) -% unit;
+        }
+        let skipped: bool = (k == 0 && s.early) || (k == 1 && (s.deferred || rule == 9));
+        if !skipped {
+            add(&mut costs, level)?;
+        }
+    }
+    Ok(())
+}
+
+// Asking the rules.
+
+/// The first row with the least cost.
+fn first_least(costs: &[u128]) -> usize {
+    let mut best: usize = 0;
+    for i in 0..costs.len()
+        invariant best <= i
+    {
+        if costs[i] < costs[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+fn small(n: u64) -> Position {
+    if n <= 0x1000000000000 { n as usize } else { 0 }
+}
+
+/// A place in sixteenths of a row, with 16 for row 0.
+fn where_is(p: Place) -> u64 {
+    let a: u64 = ((p.from as u64) +% 1) *% 16;
+    let b: u64 = ((p.to as u64) +% 1) *% 16;
+    if p.halvings == 0 {
+        return a;
+    }
+    let half: u64 = (a +% b) / 2;
+    if p.halvings == 1 { half } else { (half +% b) / 2 }
+}
+
+fn answered(change: Option<Change>, start: u64) -> [u64; 7] {
+    match change {
+        None => [7, 0, 0, 0, start, 0, 0],
+        Some(c) => {
+            let at: u64 = match c.center {
+                Some(p) => where_is(p),
+                None => 7,
+            };
+            [at, c.cycle.radius as u64, c.cycle.stride as u64, c.cycle.period as u64, start, 0, 1]
+        }
+    }
+}
+
+fn thousandths(x: f64) -> u64 {
+    round(x * 1000.0) as% u64
+}
+
+/// Rule 0 is `consider` with its test on floats.
+fn considered(costs: &[u128], axes: usize) -> Result<[u64; 7], Failure>
+    uses alloc
+{
+    let mut spans: Vec<u128> = vec_new();
+    put(&mut spans, u128::MAX)?;
+    let mut model: Surrogate = Surrogate::new(spans);
+    for i in 0..costs.len() {
+        let mut x: Vec<u128> = vec_new();
+        put(&mut x, ((i as u128) +% 1) <<% 64)?;
+        let row = Observation { input: x, value: costs[i], index: None };
+        record(&mut model.observations, &mut model.costs, row, costs[i])?;
+    }
+    let found: Option<Projection> = Projection::consider(&model, axes, true)?;
+    match found {
+        None => Ok([0; 7]),
+        Some(p) => {
+            let at: u64 = if p.center.len() > 0 { (p.center[0] >> 60) as% u64 } else { 0 };
+            match p.directions {
+                Directions::Balanced(b) => Ok(
+                    [
+                        at,
+                        thousandths(b.radius),
+                        thousandths(b.stride),
+                        b.period as u64,
+                        p.start as u64,
+                        0,
+                        1,
+                    ],
+                ),
+                _ => Ok([at, 0, 0, 0, p.start as u64, 0, 1]),
+            }
+        }
+    }
+}
+
+fn ask_review(rule: usize, costs: &[u128], s: Setup, best: usize) -> [u64; 7] {
+    let state = State {
+        start: small(s.start),
+        batch: small(s.batch),
+        preview: s.preview,
+        deferred: s.deferred,
+    };
+    if rule == 1 {
+        return answered(review_early(&costs, state, best), s.start);
+    }
+    if rule == 2 {
+        return answered(regroup_pair(&costs, state, best), s.start);
+    }
+    if rule == 3 {
+        return answered(regroup_rising_fits(&costs, state, best), s.start);
+    }
+    if rule == 4 {
+        return answered(regroup_winning_preview(&costs, state, best, s.thirteen), s.start);
+    }
+    if rule == 5 {
+        return answered(regroup_sparse(&costs, state, best), s.start);
+    }
+    if rule == 6 {
+        return answered(confirm_sparse(&costs, state, best), s.start);
+    }
+    if rule == 7 {
+        let half: u64 = (s.axes +% 31) / 32;
+        return answered(regroup_preview(&costs, state, best, half as usize), s.start);
+    }
+    if rule == 8 {
+        let kind: u64 = match review_fit(&costs, state) {
+            Verdict::Random => 0,
+            Verdict::AfterPreview => 1,
+            Verdict::AfterReview => 2,
+        };
+        return [7, kind, 0, 0, s.start, 0, 1];
+    }
+    let flag: bool = defer_second(&costs, state, s.zero);
+    [7, 0, 0, 0, s.start, if flag { 1 } else { 0 }, 0]
+}
+
+fn ask_delayed(rule: usize, costs: &[u128], s: Setup, best: usize) -> [u64; 7] {
+    if rule == 10 {
+        let change = review_wait(&costs, best);
+        return answered(change, if change == None { s.start } else { 256 });
+    }
+    if rule == 11 {
+        // The span of the harness is the widest one, so a tentative cycle always moves it.
+        let l = start_delayed(&costs, best);
+        let at: u64 = match l.center {
+            Some(p) => where_is(p),
+            None => 7,
+        };
+        return match l.cycle {
+            Some(c) => [at, c.radius as u64, c.stride as u64, c.period as u64, s.start, 0, 1],
+            None => [at, 0, 0, 0, s.start, 0, 0],
+        };
+    }
+    let state = State {
+        start: small(s.start),
+        batch: small(s.batch),
+        preview: s.preview,
+        deferred: s.deferred,
+    };
+    let g = regroup_delayed(&costs, state, best, s.axes as usize, s.period as usize, s.extended);
+    let mut out = answered(g.change, s.start);
+    out[5] = if g.extend && !s.extended { 1 } else { 0 };
+    out
+}
+
+pub fn ask(rule: usize, seed: u64) -> Result<[u64; 7], Failure> {
+    if rule >= RULES {
+        return Err(plain(Error::Domain));
+    }
+    let mut r: u64 = mix(seed) +% (rule as u64);
+    let units = [1u64, 2, 8, 64];
+    let unit: u64 = one_of(&mut r, &units);
+    let mut s: Setup = choose(rule, &mut r);
+    let mut costs: Vec<u128> = vec_new();
+    let initial: u64 = anchors(&mut costs, &mut r, unit)?;
+    local(&mut costs, &mut r, unit, s.start, initial)?;
+    joint(&mut costs, &mut r, unit, rule, &mut s)?;
+    if rule == 10 {
+        s.start = 384;
+    }
+    settle(rule, &costs, s)
+}
+
+/// Ask any rule about a log.
+fn settle(rule: usize, costs: &[u128], s: Setup) -> Result<[u64; 7], Failure>
+    uses alloc
+{
+    let best: usize = first_least(&costs);
+    if rule == 0 {
+        return considered(&costs, s.axes as usize);
+    }
+    if rule < 10 {
+        return Ok(ask_review(rule, &costs, s, best));
+    }
+    Ok(ask_delayed(rule, &costs, s, best))
+}
+
+/// Number `i` of a plan, after its six fields.
+fn at(f: &[u64], i: u64) -> u64 {
+    let k: u64 = i +% 6;
+    if k < f.len() as u64 { f[k as usize] } else { 0 }
+}
+
+pub fn plan(f: &[u64]) -> Result<[u64; 7], Failure> {
+    if f.len() < 6 {
+        return Err(plain(Error::Domain));
+    }
+    let rule: usize = f[0] as usize;
+    let mut s = Setup {
+        start: f[1],
+        batch: f[2],
+        preview: f[3] % 2 == 1 && rule != 0,
+        early: f[3] % 2 == 1,
+        deferred: (f[3] / 2) % 2 == 1,
+        extended: (f[3] / 4) % 2 == 1,
+        period: f[4],
+        zero: 0,
+        thirteen: 0,
+        axes: f[5],
+    };
+    let mut costs: Vec<u128> = vec_new();
+    add(&mut costs, 1000)?;
+    add(&mut costs, at(&f, 4))?;
+    add(&mut costs, 1060)?;
+    let initial: u64 = at_most(at(&f, 4), 1000);
+    for _probe in 0..8u32 {
+        add(&mut costs, initial +% 10)?;
+    }
+    add(&mut costs, at(&f, 3))?;
+    add(&mut costs, at(&f, 3) +% 1)?;
+    let back: u64 = at_most(at_least(at(&f, 1), 1), s.start -% 13);
+    if s.start < 13 {
+        return Err(plain(Error::Domain));
+    }
+    for i in 13..s.start {
+        add(&mut costs, if i +% back == s.start { at(&f, 0) } else { 1100 })?;
+    }
+    for k in 0..s.batch {
+        planned_batch(&mut costs, &f, k, &mut s)?;
+        let skipped: bool = (k == 0 && s.early) || (k == 1 && (s.deferred || rule == 9));
+        if !skipped {
+            add(&mut costs, at(&f, 7 +% 3 *% k))?;
+        }
+    }
+    settle(rule, &costs, s)
+}
+
+/// The 16 probes of batch `k` of a plan, and a provisional step among them.
+fn planned_batch(costs: &mut Vec<u128>, f: &[u64], k: u64, s: &mut Setup) -> Result<(), Failure>
+    uses alloc
+{
+    let least_probe: u64 = at(&f, 5 +% 3 *% k);
+    let count: u64 = at(&f, 6 +% 3 *% k);
+    s.zero = costs.len();
+    for i in 0..16u64 {
+        if i == 13 {
+            if s.early && k == 3 {
+                add(&mut costs, at(&f, 2))?;
+                s.preview = false;
+            }
+            s.thirteen = costs.len();
+        }
+        let v: u64 = if i == 0 {
+            least_probe
+        } else if i < count {
+            at_least(least_probe, 999)
+        } else {
+            at_least(least_probe, 1050)
+        };
+        add(&mut costs, v)?;
+    }
+    Ok(())
+}
+
+pub fn sweep(f: &[u64]) -> Result<u64, Failure> {
+    if f.len() < 6 {
+        return Err(plain(Error::Domain));
+    }
+    let mut changed = cloned(&f)?;
+    let mut d: u64 = 0;
+    for q in 6..f.len() {
+        for w in 6..f.len() {
+            for e in 0..3u64 {
+                if q < changed.len() {
+                    changed[q] = at_least(f[w] +% e, 1) -% 1;
+                }
+                let a = plan(&changed)?;
+                for i in 0..7usize {
+                    d = chain(d, a[i]);
+                }
+            }
+        }
+        if q < changed.len() {
+            changed[q] = f[q];
+        }
+    }
+    Ok(d)
+}

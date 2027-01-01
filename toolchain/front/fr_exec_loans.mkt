@@ -1,0 +1,496 @@
+// Loans at calls (kotowari/01, 4.3 and 8.10): which accesses of one argument
+// list exclude each other, constants that are lent as bytes, `&str` arguments,
+// and the contracts that a loan of a component below a refinement needs
+// (kotowari/02, 11.4).
+use diag::Span;
+use fr_body::Body;
+use fr_core::at;
+use fr_core::size;
+use fr_core::variant;
+use fr_exec_val::child;
+use fr_exec_val::kind;
+use fr_exec_val::machine;
+use fr_exec_val::node;
+use fr_exec_val::span;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::part;
+use fr_state::put;
+use fr_state::say;
+use fr_state::say_text;
+use fr_state::tag;
+use fr_state::word;
+
+// ---- Accesses of one argument list -----------------------------------------
+
+// Whether two projection lists of one root never overlap. Two indexings or
+// subslices at the same depth are left to the verifier, which gets the
+// obligation that they are disjoint.
+fn disjoint(e: &Env, a: u64, c: u64) -> bool {
+    let mut i = 0usize;
+    while i < size(&e, a) && i < size(&e, c) {
+        let x = fr_core::item(&e, a, i);
+        let y = fr_core::item(&e, c, i);
+        let same = fr_core::same_projection(&e, x, y);
+        let k = variant(&e, x);
+        let l = variant(&e, y);
+        if !same && k == l && (k == core_ids::PROJ_FIELD || k == core_ids::PROJ_VARIANT) { return true; }
+        let run = k == core_ids::PROJ_INDEX || k == core_ids::PROJ_RANGE;
+        let other = l == core_ids::PROJ_INDEX || l == core_ids::PROJ_RANGE;
+        // Two equal ranges are still a question for the verifier.
+        if run && other && !(same && k == core_ids::PROJ_INDEX) { return true; }
+        if !same { return false; }
+        i += 1;
+    }
+    // One is a prefix of the other.
+    false
+}
+
+fn say_access(out: &mut Vec<u8>, what: usize) uses alloc {
+    if what == fr_body::ACC_READ { put(&mut out, b"read"); }
+    if what == fr_body::ACC_MOVE { put(&mut out, b"moved"); }
+    if what == fr_body::ACC_WRITE { put(&mut out, b"assigned"); }
+    if what == fr_body::ACC_SHARED { put(&mut out, b"lent shared"); }
+    if what == fr_body::ACC_MUT { put(&mut out, b"lent `&mut`"); }
+    if what == fr_body::ACC_GHOST { put(&mut out, b"read by a ghost argument"); }
+}
+fn say_first(e: &mut Env, b: &Body, i: usize, ghosts: &[usize]) uses alloc {
+    let what = fr_body::log_kind(&b, i);
+    if what != fr_body::ACC_GHOST { say_access(&mut e.text, what); return; }
+    say(&mut e, b"read by ");
+    let mut named = false;
+    let mut k = 0usize;
+    while k < ghosts.len() {
+        if !named && ghosts[k] <= i && i < ghosts[k + 1] {
+            say(&mut e, b"the ghost argument for `");
+            say_text(&mut e, ghosts[k + 2]);
+            say(&mut e, b"`");
+            named = true;
+        }
+        k += 3;
+    }
+    if !named { say(&mut e, b"a ghost argument"); }
+    say(&mut e, b" (evaluated at call entry, after every value argument)");
+}
+fn is_loan(what: usize) -> bool { what == fr_body::ACC_SHARED || what == fr_body::ACC_MUT }
+
+fn conflict(e: &Env, b: &Body, i: usize, j: usize) -> bool {
+    if i == j || fr_body::log_root(&b, i) != fr_body::log_root(&b, j) { return false; }
+    let what = fr_body::log_kind(&b, i);
+    let other = fr_body::log_kind(&b, j);
+    if what == fr_body::ACC_READ || what == fr_body::ACC_WRITE { return false; }
+    // An index or a bound is read before any loan of the list.
+    if other == fr_body::ACC_READ && fr_body::is_index_read(&b, j) { return false; }
+    let shared = what == fr_body::ACC_SHARED || what == fr_body::ACC_GHOST;
+    if shared && other != fr_body::ACC_WRITE && other != fr_body::ACC_MOVE && other != fr_body::ACC_MUT { return false; }
+    !disjoint(&e, fr_body::log_path(&b, i), fr_body::log_path(&b, j))
+}
+
+// The accesses from `start` on belong to one argument list, with what is
+// nested in it. A shared loan excludes a write, a move and an exclusive loan
+// of its root, and so does a ghost argument. An exclusive loan and a move
+// exclude every other access. In 0.2 only overlapping paths count. `ghosts`
+// has triples: first access, end and the parameter of a ghost argument.
+pub fn check_loans(e: &mut Env, b: &Body, start: usize, place: Span, ghosts: &[usize]) -> bool uses alloc {
+    // Reads, shared loans and ghost arguments can coexist. Only a write,
+    // move or exclusive loan can conflict with a shared or ghost access.
+    let end = fr_body::log_len(&b);
+    let mut first = start;
+    while first < end {
+        let k = fr_body::log_kind(&b, first);
+        if k != fr_body::ACC_READ && k != fr_body::ACC_SHARED && k != fr_body::ACC_GHOST { break; }
+        first += 1;
+    }
+    if first >= end { return true; }
+
+    let mut reported: Vec<u64> = vec_new();
+    for i in start..end {
+        let what = fr_body::log_kind(&b, i);
+        if what == fr_body::ACC_READ || what == fr_body::ACC_WRITE { continue; }
+        let root = fr_body::log_root(&b, i);
+        if contains(&reported, root) { continue; }
+        // Moves and exclusive loans must still see earlier reads.
+        let from = if what == fr_body::ACC_SHARED || what == fr_body::ACC_GHOST { first } else { start };
+        for j in from..end {
+            if conflict(&e, &b, i, j) {
+                word(&mut reported, root);
+                report(&mut e, &b, i, j, place, &ghosts);
+                break;
+            }
+        }
+    }
+    reported.len() == 0
+}
+fn contains(items: &[u64], value: u64) -> bool {
+    let mut i = 0usize;
+    while i < items.len() {
+        if items[i] == value { return true; }
+        i += 1;
+    }
+    false
+}
+fn report(e: &mut Env, b: &Body, i: usize, j: usize, place: Span, ghosts: &[usize]) uses alloc {
+    let root = fr_body::log_root(&b, i);
+    let what = fr_body::log_kind(&b, i);
+    let other = fr_body::log_kind(&b, j);
+    let deep = size(&e, fr_body::log_path(&b, i)) != 0 || size(&e, fr_body::log_path(&b, j)) != 0;
+    let mut code = fr_codes::LOAN_CONFLICT;
+    if is_loan(what) && is_loan(other) && deep { code = fr_codes::PATH_LOAN_CONFLICT; }
+    say(&mut e, b"`");
+    fr_body::say_local(&mut e, &b, root);
+    say(&mut e, b"` is ");
+    say_first(&mut e, &b, i, &ghosts);
+    say(&mut e, b" here and also ");
+    say_access(&mut e.text, other);
+    if e.v02 { say(&mut e, b" on an overlapping path in the same argument list (ch. 01 \xc2\xa78.10)"); }
+    else { say(&mut e, b" in the same argument list (ch. 01 \xc2\xa74.3)"); }
+    fail(&mut e, code, fr_body::log_place(&b, i));
+    let mut words: Vec<u8> = vec_new();
+    put(&mut words, b"`");
+    fr_body::say_local(&mut e, &b, root);
+    put(&mut words, &e.text);
+    fr_state::cut_text(&mut e.text, 0);
+    put(&mut words, b"` ");
+    say_access(&mut words, other);
+    put(&mut words, b" here");
+    fr_state::label(&mut e, fr_body::log_place(&b, j), &words);
+    fr_state::label(&mut e, place, b"in this call");
+}
+
+#[test]
+fn late_move_and_write_keep_the_first_conflict_per_root() uses alloc {
+    let mut e = match fr_state::env(true) { Some(env) => env, None => { assert false; return; }, };
+    let mut b = fr_body::body(fr_state::ctx(0, 0), fr_body::KIND_FN);
+    let call = diag::span(0, 0, 10);
+    let x = fr_body::temp(&mut b, 0, call);
+    let y = fr_body::temp(&mut b, 0, call);
+    let ghosts: Vec<usize> = vec_new();
+    fr_body::access(&mut b, x, fr_body::ACC_MUT, call);
+    let start = fr_body::log_len(&b);
+    // An array of copies of x, followed by two shared accesses of y.
+    for i in 0usize..4096 { fr_body::access(&mut b, x, fr_body::ACC_READ, diag::span(0, 1, 2)); }
+    fr_body::access(&mut b, y, fr_body::ACC_GHOST, diag::span(0, 3, 4));
+    fr_body::access(&mut b, y, fr_body::ACC_SHARED, diag::span(0, 5, 6));
+    assert check_loans(&mut e, &b, start, call, &ghosts);
+    fr_body::access(&mut b, x, fr_body::ACC_MOVE, diag::span(0, 7, 8));
+    fr_body::access(&mut b, y, fr_body::ACC_WRITE, diag::span(0, 9, 10));
+    assert !check_loans(&mut e, &b, start, call, &ghosts);
+    assert diag::count(&e.diags) == 2;
+    assert diag::place(&e.diags, 0).lo == 3;
+    assert diag::place(&e.diags, 1).lo == 7;
+}
+
+// ---- Constants as arguments ------------------------------------------------
+
+// The constant that a path names plus one, or 0. Locals come first.
+fn constant_named(e: &mut Env, b: &Body, x: usize) -> usize uses alloc {
+    if kind(&e, x) != syn_ast::PATH || fr_exec_val::variable(&e, &b, x) != 0 { return 0; }
+    e.quiet += 1;
+    let r = fr_spec::resolve_value(&mut e, b.cx, x);
+    e.quiet -= 1;
+    match r { Some(v) => if v.kind == fr_value::VALUE_CONST { v.index + 1 } else { 0 }, None => 0, }
+}
+// The same for a constant of type `&str`.
+pub fn str_constant(e: &mut Env, b: &Body, x: usize) -> usize uses alloc {
+    let c = constant_named(&mut e, &b, x);
+    if c == 0 { return 0; }
+    let item = h(&e, h(&e, e.consts[c - 1], fr_state::CONST_SRC), fr_state::SRC_ITEM);
+    if kind(&e, node(&e, item, syn_ast::CONST_TYPE)) == syn_ast::TY_STR { c } else { 0 }
+}
+// A constant byte array that a parameter `&[u8]` or `&[u8; N]` can take.
+pub fn byte_constant(e: &mut Env, b: &Body, x: usize, formal: u64) -> usize uses alloc {
+    let c = constant_named(&mut e, &b, x);
+    if c == 0 { return 0; }
+    let place = span(&e, x);
+    if !fr_spec::force_const(&mut e, c - 1, place) { return 0; }
+    let ty = fr_state::h_core(&e, e.consts[c - 1], fr_state::CONST_TY);
+    let byte = machine(&mut e, core_ids::INTTY_U8);
+    if tag(&e, ty) != core_ids::TY_ARRAY || part(&e, ty) != byte { return 0; }
+    if ty == formal || (tag(&e, formal) == core_ids::TY_SLICE && part(&e, formal) == byte) { c } else { 0 }
+}
+
+// Whether an argument for `&str` is certainly valid text: a literal, a string
+// constant or a whole `&str` parameter. A subslice may split a character.
+pub fn require_utf8(e: &mut Env, b: &mut Body, x: usize) -> bool uses alloc {
+    let k = kind(&e, x);
+    if k == syn_ast::PAREN { let below = node(&e, x, syn_ast::OPERAND); return require_utf8(&mut e, &mut b, below); }
+    let mut proven = false;
+    if k == syn_ast::STR || k == syn_ast::BYTE_STR { let bytes = node(&e, x, syn_ast::STR_BYTES); proven = fr_load::is_utf8(&e.tree, bytes); }
+    if k == syn_ast::PATH {
+        proven = str_constant(&mut e, &b, x) != 0;
+        let v = fr_exec_val::variable(&e, &b, x);
+        if v != 0 && fr_body::var_kind(&b, v - 1) == fr_body::VAR_LOCAL { proven = fr_body::is_utf8(&b, fr_body::var_number(&b, v - 1) as u64); }
+    }
+    if proven { return true; }
+    let place = span(&e, x);
+    err(&mut e, fr_codes::LOAN_TYPE, place, b"expected valid UTF-8 at a str parameter");
+    false
+}
+
+pub fn is_text(e: &Env, x: usize) -> bool { kind(&e, x) == syn_ast::STR || kind(&e, x) == syn_ast::BYTE_STR }
+fn text_len(tree: &syn_ast::Ast, id: usize) -> usize { slice_len(&tree.texts[id]) }
+fn slice_len(s: &[u8]) -> usize { s.len() }
+// A text literal at a shared reference: a loan of the constant that holds its
+// bytes, one for each distinct literal.
+pub fn literal_loan(e: &mut Env, x: usize, formal: u64) -> Option<u64> uses alloc {
+    let bytes = node(&e, x, syn_ast::STR_BYTES);
+    let n = text_len(&e.tree, bytes);
+    let byte = machine(&mut e, core_ids::INTTY_U8);
+    let t = tag(&e, formal);
+    let fits = (t == core_ids::TY_SLICE && part(&e, formal) == byte)
+        || (t == core_ids::TY_ARRAY && part(&e, formal) == byte && fr_state::part2(&e, formal) == n as u64);
+    if !fits {
+        let place = span(&e, x);
+        say(&mut e, b"a string literal is lent as `[u8; ");
+        fr_state::say_num(&mut e, n);
+        fr_exec_val::about_ty(&mut e, fr_codes::LOAN_TYPE, place, b"]`, where the referent type is `", formal, b"`");
+        return None;
+    }
+    let c = fr_state::literal_const(&mut e, bytes);
+    Some(fr_core::pick(&mut e, core_ids::ARG_CONST, c))
+}
+
+// ---- Loans of components ---------------------------------------------------
+
+// A mutable loan below a refinement changes a part of a refined value. The
+// caller must prove the predicate again, so the callee has to say in `ensures`
+// what the new value of its parameter is. This runs on the finished program,
+// where every call has its final number.
+
+fn below(e: &Env, id: u64) -> u64 { fr_core::content(&e, core_types::type_def(&e.img, id)) }
+// The name of the type of the innermost refined value that contains the place
+// properly, a QName, or 0. The whole value keeps its type.
+fn refined_parent(e: &Env, locals: u64, p: u64) -> u64 {
+    let mut ty = at(&e, fr_core::item(&e, locals, fr_core::root(&e, p) as usize), core_ids::LOCALDECL_TY);
+    let path = fr_core::projections(&e, p);
+    let mut i = 0usize;
+    while i < size(&e, path) {
+        let t = tag(&e, ty);
+        if t == core_ids::TY_REFINED { return core_types::type_name(&e.img, part(&e, ty)); }
+        let step = fr_core::item(&e, path, i);
+        let k = variant(&e, step);
+        let n = fr_core::content(&e, step);
+        i += 1;
+        if t == core_ids::TY_STRUCT && k == core_ids::PROJ_FIELD {
+            let fields = at(&e, below(&e, part(&e, ty)), core_ids::STRUCTDEF_FIELDS);
+            if n as usize >= size(&e, fields) { return 0; }
+            ty = at(&e, fr_core::item(&e, fields, n as usize), core_ids::FIELDDEF_TY);
+        }
+        else if (t == core_ids::TY_ARRAY || t == core_ids::TY_SLICE || t == core_ids::TY_VEC) && k == core_ids::PROJ_INDEX { ty = part(&e, ty); }
+        else if (t == core_ids::TY_BOX || t == core_ids::TY_SHARED) && k == core_ids::PROJ_DEREF { ty = part(&e, ty); }
+        else if (t == core_ids::TY_ENUM || t == core_ids::TY_OPTION) && k == core_ids::PROJ_VARIANT {
+            // A binding in place selects the variant and then a field.
+            if i >= size(&e, path) { return 0; }
+            let next = fr_core::item(&e, path, i);
+            let f = fr_core::content(&e, next);
+            i += 1;
+            if variant(&e, next) != core_ids::PROJ_FIELD { return 0; }
+            if t == core_ids::TY_OPTION {
+                if n != 1 || f != 0 { return 0; }
+                ty = part(&e, ty);
+            } else {
+                let types = core_types::payload_list(&e.img, below(&e, part(&e, ty)), n);
+                if f as usize >= size(&e, types) { return 0; }
+                ty = fr_core::item(&e, types, f as usize);
+            }
+        }
+        // A range is always last.
+        else { return 0; }
+    }
+    0
+}
+
+// Whether a term is all of the local: the local itself, lifted, at another
+// refinement or as a sequence. A field or a length alone is not.
+fn whole(e: &Env, t: u64, l: u64) -> bool {
+    let k = fr_core::term_kind(&e, t);
+    let x = fr_core::term_body(&e, t);
+    if k == core_ids::SPECKIND_LOCAL { return x == l; }
+    if k == core_ids::SPECKIND_LIFT || k == core_ids::SPECKIND_COERCE { return whole(&e, x, l); }
+    if k != core_ids::SPECKIND_VIEW { return false; }
+    let ty = tag(&e, fr_core::term_ty(&e, x));
+    (ty == core_ids::TY_ARRAY || ty == core_ids::TY_SLICE) && whole(&e, x, l)
+}
+// Whether a term mentions no final value that is still unknown. Values at
+// entry, the result and outputs that are already fixed may occur, so `x == x`
+// says nothing about x.
+fn determined(e: &Env, t: u64, unknown: &[u64]) -> bool uses alloc {
+    let k = fr_core::term_kind(&e, t);
+    if k == core_ids::SPECKIND_OLD { return true; }
+    if k == core_ids::SPECKIND_LOCAL { return !contains(&unknown, fr_core::term_body(&e, t)); }
+    let mut parts: Vec<u64> = vec_new();
+    fr_init::children(&e, t, &mut parts);
+    let mut i = 0usize;
+    while i < parts.len() {
+        if !determined(&e, parts[i], &unknown) { return false; }
+        i += 1;
+    }
+    true
+}
+// Whether a postcondition fixes the final value of the local `l`: an equation
+// or a bool. A choice must do it on every path and be fixed itself.
+fn defines(e: &Env, t: u64, l: u64, unknown: &[u64]) -> bool uses alloc {
+    let k = fr_core::term_kind(&e, t);
+    let x = fr_core::term_body(&e, t);
+    if k == core_ids::SPECKIND_BINARY {
+        let op = at(&e, x, core_ids::SPECBINARY_0);
+        let a = at(&e, x, core_ids::SPECBINARY_1);
+        let c = at(&e, x, core_ids::SPECBINARY_2);
+        if op == core_ids::SPECBINOP_AND { return defines(&e, a, l, &unknown) || defines(&e, c, l, &unknown); }
+        if op != core_ids::SPECBINOP_EQ && op != core_ids::SPECBINOP_IFF { return false; }
+        return (whole(&e, a, l) && determined(&e, c, &unknown)) || (whole(&e, c, l) && determined(&e, a, &unknown));
+    }
+    if k == core_ids::SPECKIND_IF {
+        return determined(&e, at(&e, x, core_ids::SPECTRIPLE_0), &unknown) && defines(&e, at(&e, x, core_ids::SPECTRIPLE_1), l, &unknown)
+            && defines(&e, at(&e, x, core_ids::SPECTRIPLE_2), l, &unknown);
+    }
+    if k == core_ids::SPECKIND_MATCH {
+        let arms = at(&e, x, core_ids::SPECMATCH_1);
+        if size(&e, arms) == 0 || !determined(&e, at(&e, x, core_ids::SPECMATCH_0), &unknown) { return false; }
+        let mut i = 0usize;
+        while i < size(&e, arms) {
+            if !defines(&e, at(&e, fr_core::item(&e, arms, i), core_ids::SPECARM_BODY), l, &unknown) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    if k == core_ids::SPECKIND_LET { return determined(&e, at(&e, x, core_ids::SPECLET_1), &unknown) && defines(&e, at(&e, x, core_ids::SPECLET_2), l, &unknown); }
+    if k == core_ids::SPECKIND_NOT { return whole(&e, x, l); }
+    whole(&e, t, l)
+}
+
+fn without(items: &[u64], value: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if items[i] != value { word(&mut out, items[i]); }
+        i += 1;
+    }
+    out
+}
+// The `&mut` parameters whose final value no `ensures` of the function fixes,
+// to a least fixed point: an output that is fixed can fix another one.
+fn unspecified(e: &Env, f: u64) -> Vec<u64> uses alloc {
+    let params = at(&e, f, core_ids::FUNC_PARAMS);
+    let posts = at(&e, f, core_ids::FUNC_ENSURES);
+    let mut unknown: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < size(&e, params) {
+        let p = fr_core::item(&e, params, i);
+        if at(&e, p, core_ids::PARAM_MODE) == core_ids::PARAMMODE_REFMUT { word(&mut unknown, at(&e, p, core_ids::PARAM_LOCAL)); }
+        i += 1;
+    }
+    let mut again = true;
+    while again {
+        again = false;
+        let mut k = 0usize;
+        while k < unknown.len() {
+            let l = unknown[k];
+            let mut found = false;
+            let mut j = 0usize;
+            while j < size(&e, posts) {
+                let c = fr_core::item(&e, posts, j);
+                if !found && at(&e, c, core_ids::CLAUSE_ORIGIN) != core_ids::CLAUSEORIGIN_REFINEMENT { found = defines(&e, at(&e, c, core_ids::CLAUSE_PROP), l, &unknown); }
+                j += 1;
+            }
+            if found { remove(&mut unknown, k); again = true; } else { k += 1; }
+        }
+    }
+    unknown
+}
+fn remove(items: &mut Vec<u64>, k: usize) uses alloc {
+    let mut i = k;
+    while i + 1 < items.len() { items[i] = items[i + 1]; i += 1; }
+    let last = items.len() - 1;
+    fr_state::cut_words(&mut items, last);
+}
+
+// Every call statement in a block, in order. A spawn passes no reference.
+fn calls(e: &Env, block: u64, out: &mut Vec<u64>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, block) {
+        let s = fr_core::item(&e, block, i);
+        let kind_of = at(&e, s, core_ids::STMT_KIND);
+        let k = variant(&e, kind_of);
+        let x = fr_core::content(&e, kind_of);
+        i += 1;
+        if k == core_ids::STMTKIND_CALL || k == core_ids::STMTKIND_WITHLOCK { word(&mut out, s); }
+        if k == core_ids::STMTKIND_IF { calls(&e, at(&e, x, core_ids::STMTIF_THEN_BLOCK), &mut out); calls(&e, at(&e, x, core_ids::STMTIF_ELSE_BLOCK), &mut out); }
+        if k == core_ids::STMTKIND_WHILE { calls(&e, at(&e, x, core_ids::STMTWHILE_HEAD), &mut out); calls(&e, at(&e, x, core_ids::STMTWHILE_BODY), &mut out); }
+        if k == core_ids::STMTKIND_SWITCH {
+            let arms = at(&e, x, core_ids::STMTSWITCH_ARMS);
+            let mut j = 0usize;
+            while j < size(&e, arms) { calls(&e, at(&e, fr_core::item(&e, arms, j), core_ids::SWITCHARM_BODY), &mut out); j += 1; }
+        }
+    }
+}
+
+// Check the loans of components of the finished program, e.img.root.
+pub fn check_component_contracts(e: &mut Env) -> bool uses alloc {
+    let fns = at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let mut good = true;
+    let mut i = 0usize;
+    while i < size(&e, fns) {
+        let f = fr_core::item(&e, fns, i);
+        i += 1;
+        let body = at(&e, f, core_ids::FUNC_BODY);
+        let mut sites: Vec<u64> = vec_new();
+        if body != 0 { calls(&e, body - 1, &mut sites); }
+        let mut j = 0usize;
+        while j < sites.len() {
+            if !component_call(&mut e, f, sites[j]) { good = false; }
+            j += 1;
+        }
+    }
+    good
+}
+fn component_call(e: &mut Env, caller: u64, s: u64) -> bool uses alloc {
+    let kind_of = at(&e, s, core_ids::STMT_KIND);
+    let x = fr_core::content(&e, kind_of);
+    // The lock is the first argument of its callback and a shared loan.
+    let locked = variant(&e, kind_of) == core_ids::STMTKIND_WITHLOCK;
+    let id = if locked { at(&e, x, core_ids::STMTWITHLOCK_CALLEE) } else { fr_core::content(&e, at(&e, x, core_ids::STMTCALL_CALLEE)) };
+    let args = if locked { at(&e, x, core_ids::STMTWITHLOCK_ARGS) } else { at(&e, x, core_ids::STMTCALL_ARGS) };
+    let f = fr_core::item(&e, at(&e, e.img.root, core_ids::PROGRAM_FNS), id as usize);
+    let params = at(&e, f, core_ids::FUNC_PARAMS);
+    let locals = at(&e, f, core_ids::FUNC_LOCALS);
+    let mut good = true;
+    let mut k = if locked { 1usize } else { 0usize };
+    let mut i = 0usize;
+    while i < size(&e, params) {
+        let p = fr_core::item(&e, params, i);
+        i += 1;
+        if at(&e, p, core_ids::PARAM_MODE) == core_ids::PARAMMODE_GHOST { continue; }
+        if locked && i == 1 { continue; }
+        let n = if locked { k - 1 } else { k };
+        k += 1;
+        if n >= size(&e, args) { continue; }
+        let a = fr_core::item(&e, args, n);
+        if variant(&e, a) != core_ids::ARG_MUT { continue; }
+        let parent = refined_parent(&e, at(&e, caller, core_ids::FUNC_LOCALS), fr_core::content(&e, a));
+        let l = at(&e, p, core_ids::PARAM_LOCAL);
+        if parent == 0 { continue; }
+        let open = unspecified(&e, f);
+        if !contains(&open, l) { continue; }
+        let row = fr_core::item(&e, locals, l as usize);
+        let origin = at(&e, row, core_ids::LOCALDECL_ORIGIN);
+        say(&mut e, b"cannot lend a component of `");
+        core_types::put_name(&e.img, parent, &mut e.text);
+        say(&mut e, b"` exclusively: `");
+        let called = at(&e, f, core_ids::FUNC_NAME);
+        core_types::put_name(&e.img, called, &mut e.text);
+        say(&mut e, b"` must specify the final value of `");
+        if variant(&e, origin) == core_ids::LOCALORIGIN_SOURCE { let content2 = at(&e, fr_core::content(&e, origin), core_ids::SOURCEORIGIN_NAME); fr_state::say_core(&mut e, content2); }
+        else { say(&mut e, b"argument "); fr_state::say_num(&mut e, l as usize + 1); }
+        say(&mut e, b"` in `ensures`");
+        let place_of = fr_core::place_of(&e, at(&e, s, core_ids::STMT_SPAN));
+        fail(&mut e, fr_codes::COMPONENT_POSTCONDITION, place_of);
+        let place_of2 = fr_core::place_of(&e, at(&e, row, core_ids::LOCALDECL_SPAN));
+        fr_state::label(&mut e, place_of2, b"this parameter receives the mutable component");
+        good = false;
+    }
+    good
+}

@@ -1,0 +1,408 @@
+// The name cases of reqwest's conformance run: labelled pairs, random pairs
+// with the answers of names.mkt, and synthetic certificates.
+use der::append;
+use der::verdict;
+use der::wrap;
+use names::matches;
+use random::Random;
+use random::chance;
+use random::random;
+use random::range;
+use random::text;
+use random::three_tenths;
+
+const HALF: u64 = 4503599627370496;
+
+/// Lines `PRESENTED REFERENCE`, and lines with T or F.
+pub struct Pairs {
+    pub names: Vec<u8>,
+    pub answers: Vec<u8>,
+}
+
+/// Lines with the inputs, the answer and a name, and the certificates one
+/// after another. `ends` has the end of each certificate.
+pub struct Cases {
+    pub rows: Vec<u8>,
+    pub blobs: Vec<u8>,
+    pub ends: Vec<u64>,
+    /// The cases where names.mkt or der.mkt disagrees with the label.
+    pub wrong: u64,
+}
+
+fn add(p: &mut Pairs, presented: &[u8], reference: &[u8]) uses alloc {
+    append(&mut p.names, &presented);
+    append(&mut p.names, b" ");
+    append(&mut p.names, &reference);
+    append(&mut p.names, b"\n");
+    let same = matches(&presented, &reference);
+    if same { append(&mut p.answers, b"T\n"); } else { append(&mut p.answers, b"F\n"); }
+}
+
+/// Names of up to 14 letters from a small alphabet.
+pub fn short(count: usize) -> Pairs uses alloc {
+    let mut p = Pairs { names: vec_new(), answers: vec_new() };
+    let mut r = random(20261219);
+    let alphabet = b"ab*.-_1A.";
+    for i in 0usize..count {
+        let mut presented: Vec<u8> = vec_new();
+        let n = range(&mut r, 0, 15);
+        text(&mut r, &mut presented, &alphabet, n);
+        let mut reference: Vec<u8> = vec_new();
+        let equal = three_tenths(&mut r);
+        if equal {
+            append(&mut reference, &presented);
+        } else {
+            let m = range(&mut r, 0, 15);
+            text(&mut r, &mut reference, &alphabet, m);
+        }
+        let under = three_tenths(&mut r);
+        let wild = std::bytes::starts_with(&presented, b"*.");
+        if under && wild && presented.len() > 2 {
+            let mut host: Vec<u8> = vec_new();
+            append(&mut host, b"xy");
+            append(&mut host, &presented[1..presented.len()]);
+            add(&mut p, &presented, &host);
+        } else {
+            add(&mut p, &presented, &reference);
+        }
+    }
+    return p;
+}
+
+fn upper(name: &mut [u8]) {
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if c >= 97 && c <= 122 { name[i] = c - 32; }
+    }
+}
+
+/// One to five labels of the wide alphabet, with lengths up to 64.
+fn labels(r: &mut Random) -> Vec<u8> uses alloc {
+    let lengths = [1usize, 1, 2, 3, 5, 62, 63, 64];
+    let mut out: Vec<u8> = vec_new();
+    let n = range(&mut r, 1, 6);
+    for i in 0usize..n {
+        if i > 0 { append(&mut out, b"."); }
+        let k = range(&mut r, 0, 8);
+        text(&mut r, &mut out, b"abzAZ09-_.*", lengths[k]);
+    }
+    return out;
+}
+
+/// A reference that is made from the labels of the presented name, or drawn
+/// on its own.
+fn reference_for(r: &mut Random, presented: &[u8], base: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let derived = chance(&mut r, HALF);
+    if derived {
+        let wild = std::bytes::starts_with(&presented, b"*.");
+        let mut first = false;
+        if wild { first = chance(&mut r, 6305039478318694); }
+        if first {
+            let n = range(&mut r, 1, 5);
+            text(&mut r, &mut out, b"abcXY019_-", n);
+            append(&mut out, b".");
+        }
+        append(&mut out, &base);
+        let change = chance(&mut r, HALF);
+        if change {
+            let raise = chance(&mut r, HALF);
+            if raise { upper(&mut out); }
+        }
+        return out;
+    }
+    let n = range(&mut r, 1, 6);
+    for i in 0usize..n {
+        if i > 0 { append(&mut out, b"."); }
+        let k = range(&mut r, 1, 7);
+        text(&mut r, &mut out, b"abzAZ09-_.*", k);
+    }
+    return out;
+}
+
+/// Three labels of 63 letters and one of `last`.
+fn longest(last: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..192 + last {
+        if i < 192 && i % 64 == 63 { append(&mut out, b"."); } else { append(&mut out, b"a"); }
+    }
+    return out;
+}
+
+/// Labels of up to 64 letters, final dots, both cases and names near the
+/// limit of 253 bytes.
+pub fn long(count: usize) -> Pairs uses alloc {
+    let mut p = Pairs { names: vec_new(), answers: vec_new() };
+    let mut r = random(4242);
+    for i in 0usize..count {
+        let base = labels(&mut r);
+        let mut presented: Vec<u8> = vec_new();
+        let wild = three_tenths(&mut r);
+        if wild { append(&mut presented, b"*."); }
+        append(&mut presented, &base);
+        let absolute = chance(&mut r, 900719925474100);
+        if absolute { append(&mut presented, b"."); }
+        let mut reference = reference_for(&mut r, &presented, &base);
+        let ended = chance(&mut r, 1351079888211149);
+        if ended { append(&mut reference, b"."); }
+        let limit = chance(&mut r, 450359962737050);
+        if limit {
+            let last = range(&mut r, 59, 63);
+            let name = longest(last);
+            add(&mut p, &name, &name);
+        } else {
+            add(&mut p, &presented, &reference);
+        }
+    }
+    return p;
+}
+
+pub fn cases() -> Cases {
+    return Cases { rows: vec_new(), blobs: vec_new(), ends: vec_new(), wrong: 0 };
+}
+
+/// A pair and the verdict of webpki, labelled by hand from its rules.
+fn pair(c: &mut Cases, presented: &[u8], reference: &[u8], want: bool) uses alloc {
+    append(&mut c.rows, &presented);
+    append(&mut c.rows, b"|");
+    append(&mut c.rows, &reference);
+    if want { append(&mut c.rows, b"|T\n"); } else { append(&mut c.rows, b"|F\n"); }
+    let got = matches(&presented, &reference);
+    if got != want { c.wrong += 1; }
+}
+
+pub fn labelled(c: &mut Cases) uses alloc {
+    pair(&mut c, b"localhost", b"localhost", true);
+    pair(&mut c, b"LocalHost", b"localhost", true);
+    pair(&mut c, b"localhost", b"LOCALHOST", true);
+    pair(&mut c, b"*.a.localhost", b"foo.a.localhost", true);
+    pair(&mut c, b"*.a.localhost", b"FOO.A.LOCALHOST", true);
+    pair(&mut c, b"*.a.localhost", b"a.localhost", false);
+    pair(&mut c, b"*.a.localhost", b"x.y.a.localhost", false);
+    pair(&mut c, b"f*.a.localhost", b"foo.a.localhost", false);
+    pair(&mut c, b"*f.a.localhost", b"xf.a.localhost", false);
+    pair(&mut c, b"a*b.test", b"acb.test", false);
+    pair(&mut c, b"**.a.test", b"x.a.test", false);
+    pair(&mut c, b"a.*.localhost", b"a.b.localhost", false);
+    pair(&mut c, b"*.localhost", b"foo.localhost", false);
+    pair(&mut c, b"*.example.test", b"foo.example.test", true);
+    pair(&mut c, b"*.a.test", b"*.a.test", false);
+    pair(&mut c, b"*", b"a", false);
+    pair(&mut c, b"*.", b"a.", false);
+    pair(&mut c, b"example.test", b"example.test.", true);
+    pair(&mut c, b"example.test.", b"example.test", false);
+    pair(&mut c, b"a.test", b"a.test..", false);
+    pair(&mut c, b"exa_mple.test", b"exa_mple.test", true);
+    pair(&mut c, b"-a.test", b"-a.test", false);
+    pair(&mut c, b"a-.test", b"a-.test", false);
+    pair(&mut c, b"a-b.test", b"a-b.test", true);
+    pair(&mut c, b"a.123", b"a.123", false);
+    pair(&mut c, b"123.test", b"123.test", true);
+    pair(&mut c, b"a..test", b"a..test", false);
+    pair(&mut c, b"", b"a", false);
+    pair(&mut c, b"a", b"", false);
+    pair(&mut c, b"xn--abc.test", b"xn--abc.test", true);
+    pair(&mut c, b"a b.test", b"a b.test", false);
+    pair(&mut c, b"one.test", b"two.test", false);
+    let mut wide: Vec<u8> = vec_new();
+    for i in 0usize..63 { append(&mut wide, b"a"); }
+    append(&mut wide, b".test");
+    pair(&mut c, &wide, &wide, true);
+    let mut over: Vec<u8> = vec_new();
+    append(&mut over, b"a");
+    append(&mut over, &wide);
+    pair(&mut c, &over, &over, false);
+    let most = longest(61);
+    pair(&mut c, &most, &most, true);
+    let more = longest(62);
+    pair(&mut c, &more, &more, false);
+    pair(&mut c, b"127.0.0.1", b"127.0.0.1", false);
+    pair(&mut c, b"test", b"test", true);
+    pair(&mut c, b"*.b.c", b"a.b.c", true);
+}
+
+/// `a` and then `b`.
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &a);
+    append(&mut out, &b);
+    return out;
+}
+
+/// The subjectAltName extension with this value in its OCTET STRING.
+/// `middle` is the optional `critical` field.
+fn alternatives(middle: &[u8], value: &[u8]) -> Vec<u8> uses alloc {
+    let mut body = joined(b"\x06\x03\x55\x1d\x11", &middle);
+    let octets = wrap(4, &value);
+    append(&mut body, &octets);
+    let out = wrap(48, &body);
+    return out;
+}
+
+/// An extension with one list of names, given as encoded GeneralNames.
+fn listed(names: &[u8]) -> Vec<u8> uses alloc {
+    let list = wrap(48, &names);
+    let out = alternatives(b"", &list);
+    return out;
+}
+
+fn dns(name: &[u8]) -> Vec<u8> uses alloc {
+    let out = wrap(130, &name);
+    return out;
+}
+
+/// One SEQUENCE around the two parts.
+fn both(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let body = joined(&a, &b);
+    let out = wrap(48, &body);
+    return out;
+}
+
+/// A certificate for CN=localhost with these encoded extensions. The key and
+/// the signature are not real.
+fn certificate(extensions: &[u8], present: bool) -> Vec<u8> uses alloc {
+    let algorithm = b"\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
+    let mut body: Vec<u8> = vec_new();
+    append(&mut body, b"\xa0\x03\x02\x01\x02\x02\x02\x01\x02");
+    append(&mut body, &algorithm);
+    append(&mut body, b"\x30\x0d\x31\x0b\x30\x09\x06\x03\x55\x04\x03\x0c\x02ca");
+    append(&mut body, b"\x30\x1e\x17\x0d260101000000Z\x17\x0d270101000000Z");
+    append(&mut body, b"\x30\x14\x31\x12\x30\x10\x06\x03\x55\x04\x03\x0c\x09localhost");
+    let kind = both(b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01", b"");
+    let mut point = [1u8; 66];
+    point[0] = 0;
+    point[1] = 4;
+    let bits = wrap(3, &point);
+    let key = both(&kind, &bits);
+    append(&mut body, &key);
+    if present {
+        let list = wrap(48, &extensions);
+        let tagged = wrap(163, &list);
+        append(&mut body, &tagged);
+    }
+    let signed = wrap(48, &body);
+    let mut signature = [5u8; 71];
+    signature[0] = 0;
+    let seal = wrap(3, &signature);
+    let mut whole = joined(&signed, &algorithm);
+    append(&mut whole, &seal);
+    let out = wrap(48, &whole);
+    return out;
+}
+
+/// A row `sN.der|HOST|WANT|NAME`, with the codes of tokio's tls_names.
+fn synthetic_case(c: &mut Cases, name: &[u8], der: &[u8], host: &[u8], want: i64) uses alloc {
+    append(&mut c.rows, b"s");
+    let numbered = std::bytes::append_decimal(&mut c.rows, c.ends.len() as u64);
+    assert numbered;
+    append(&mut c.rows, b".der|");
+    append(&mut c.rows, &host);
+    append(&mut c.rows, b"|");
+    if want < 0 { append(&mut c.rows, b"-"); }
+    let size = if want < 0 { (0 - want) as u64 } else { want as u64 };
+    let done = std::bytes::append_decimal(&mut c.rows, size);
+    assert done;
+    append(&mut c.rows, b"|");
+    append(&mut c.rows, &name);
+    append(&mut c.rows, b"\n");
+    append(&mut c.blobs, &der);
+    let room = vec_try_reserve(&mut c.ends, 1);
+    assert room;
+    vec_push(&mut c.ends, c.blobs.len() as u64);
+    let got = verdict(&der, &host, false);
+    if got != want { c.wrong += 1; }
+}
+
+/// A certificate with this list of encoded GeneralNames.
+fn with_names(c: &mut Cases, name: &[u8], names: &[u8], host: &[u8], want: i64) uses alloc {
+    let extension = listed(&names);
+    let der = certificate(&extension, true);
+    synthetic_case(&mut c, &name, &der, &host, want);
+}
+
+/// A certificate with these encoded extensions.
+fn with_extensions(c: &mut Cases, name: &[u8], extensions: &[u8], want: i64) uses alloc {
+    let der = certificate(&extensions, true);
+    synthetic_case(&mut c, &name, &der, b"a.test", want);
+}
+
+fn numbered_names(count: usize, last: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        let mut name = joined(b"n", b"");
+        let done = std::bytes::append_decimal(&mut name, i as u64);
+        assert done;
+        append(&mut name, b".test");
+        let entry = dns(&name);
+        append(&mut out, &entry);
+    }
+    append(&mut out, &last);
+    return out;
+}
+
+pub fn synthetic(c: &mut Cases) uses alloc {
+    let a = dns(b"a.test");
+    let one = listed(&a);
+    let ok = certificate(&one, true);
+    let limits = b"\x30\x09\x06\x03\x55\x1d\x13\x04\x02\x30\x00";
+    synthetic_case(&mut c, b"SAN with one dNSName", &ok, b"a.test", 0);
+    synthetic_case(&mut c, b"SAN, other host", &ok, b"b.test", -2);
+    let list = wrap(48, &a);
+    let critical = alternatives(b"\x01\x01\xff", &list);
+    with_extensions(&mut c, b"SAN marked critical", &critical, 0);
+    let mixed = joined(b"\xa0\x0a\x06\x03\x2b\x06\x01\xa0\x03\x0c\x01x\x87\x04\x7f\x00\x00\x01", &a);
+    with_names(&mut c, b"otherName, iPAddress, then dNSName", &mixed, b"a.test", 0);
+    with_names(&mut c, b"rfc822Name only", b"\x81\x08a@a.test", b"a.test", -2);
+    let skipped = joined(b"\x82\x00\x82\x07a..test", &a);
+    with_names(&mut c, b"empty and malformed dNSNames skipped", &skipped, b"a.test", 0);
+    let after = joined(&limits, &one);
+    with_extensions(&mut c, b"basicConstraints before SAN", &after, 0);
+    let bare = certificate(b"", false);
+    synthetic_case(&mut c, b"no extensions", &bare, b"a.test", -1);
+    with_extensions(&mut c, b"extensions without SAN", &limits, -1);
+    let b = dns(b"b.test");
+    let other = listed(&b);
+    let two = joined(&one, &other);
+    with_extensions(&mut c, b"two SAN extensions", &two, -4);
+    let octets = alternatives(b"", b"\x04\x01x");
+    with_extensions(&mut c, b"SAN value not a SEQUENCE", &octets, -3);
+    let many = numbered_names(60, &a);
+    with_names(&mut c, b"61 names, long-form lengths, match last", &many, b"a.test", 0);
+    synthetic_case(&mut c, b"truncated certificate", &ok[0..ok.len() - 3], b"a.test", -3);
+    synthetic_case(&mut c, b"non-minimal length", b"\x30\x81\x05\x30\x03\x02\x01\x00", b"a.test", -3);
+    synthetic_case(&mut c, b"high tag number", b"\x30\x04\x1f\x81\x01\x00", b"a.test", -3);
+    synthetic_case(&mut c, b"empty input", b"", b"a.test", -3);
+    let stranger = dns(b"other.test");
+    with_names(&mut c, b"SAN for the CN-only subject's name but CN ignored", &stranger, b"localhost", -2);
+    // Here rustls-webpki and tokio's tls_names differ or could differ.
+    let short = joined(&a, b"\x82\x05a");
+    with_names(&mut c, b"malformed GeneralName after the match (webpki accepts: it stops at the first match)", &short, b"a.test", -3);
+    let padded = joined(&a, b"\x82\x81\x03b.t");
+    with_names(&mut c, b"non-minimal length in a GeneralName after the match (webpki accepts)", &padded, b"a.test", -3);
+    let before = joined(b"\x82\x81\x01a", &a);
+    with_names(&mut c, b"malformed GeneralName before the match", &before, b"a.test", -3);
+    let invalid = joined(&a, b"\x82\x04a..b");
+    with_names(&mut c, b"invalid dNSName after the match", &invalid, b"a.test", 0);
+    let absolute = dns(b"a.test.");
+    with_names(&mut c, b"trailing-dot dNSName only", &absolute, b"a.test", -2);
+    synthetic_case(&mut c, b"trailing-dot reference (absolute name)", &ok, b"a.test.", 0);
+    synthetic_case(&mut c, b"two trailing dots in the reference", &ok, b"a.test..", -5);
+    synthetic_case(&mut c, b"invalid reference before the DER is read", b"\x30\x81\x05\x30\x03\x02\x01\x00", b"a..test", -5);
+    synthetic_case(&mut c, b"empty reference", &ok, b"", -5);
+    let numeric = dns(b"a.123");
+    with_names(&mut c, b"numeric last label reference", &numeric, b"a.123", -5);
+    let address = dns(b"1.2.3.4");
+    with_names(&mut c, b"IP literal as reference", &address, b"1.2.3.4", -5);
+    let written = alternatives(b"\x01\x01\x00", &list);
+    with_extensions(&mut c, b"critical FALSE encoded explicitly", &written, 0);
+    let value = wrap(4, &list);
+    let trailed = joined(&value, b"\x05\x00");
+    let extra = both(b"\x06\x03\x55\x1d\x11", &trailed);
+    with_extensions(&mut c, b"bytes after the OCTET STRING in the extension", &extra, -3);
+    let longer = joined(&list, b"\x05\x00");
+    let inside = alternatives(b"", &longer);
+    with_extensions(&mut c, b"bytes after the SEQUENCE in the OCTET STRING", &inside, -3);
+    with_names(&mut c, b"empty SAN sequence", b"", b"a.test", -2);
+    let capital = dns(b"*.A.TEST");
+    with_names(&mut c, b"upper-case wildcard SAN", &capital, b"x.a.test", 0);
+}

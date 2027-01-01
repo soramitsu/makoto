@@ -5,6 +5,18 @@ Replaces the Rust `p256` 0.13 crate, `ring`'s `ECDSA_P256_*` and the ES256 paths
 `p256`, one module `p256` (`src/p256.mkt`, contracts and examples in
 `src/p256.spec.mkt`).
 
+## Status (2026-12-31)
+
+- **Last source edit: 2026-12-31.** `mul_ct` uses a second table of base point multiples,
+  verification uses Jacobian coordinates and signed digits, and `SCRUB_LEVELS` is 11
+  ("Performance", "Constant time" and "Secrets in memory"). No contract, signature, spec
+  or public function changed. `check` accepts 2517 obligations (144 functions, 70 spec
+  functions, 15 lemmas, 104 examples), `test --native` has 116 agree and 0 disagree.
+  The machine-code check passes on the library (release with its self-test, 18 of 18 faults
+  caught, and checked), the conformance driver, `sign_only` and `pubkey_only`, and the
+  stack probe passes. The entries below describe the source of 2026-12-19 and
+  2026-12-23.
+
 ## Status (2026-12-19)
 
 - **Last source edit: 2026-12-19 11:59 JST** (packages that depend on p256 by path:
@@ -22,7 +34,7 @@ Replaces the Rust `p256` 0.13 crate, `ring`'s `ECDSA_P256_*` and the ES256 paths
   `target/p256.pre-ct.mkt.bak`.
 - **Landed by the coordinator on 2026-12-23 at 08:35** (guarded copy; previous file in
   `target/backup/p256.mkt.pre-contract`; coordinator's run afterwards on the frozen compiler:
-  check 2467 obligations, 116 of 116 native, no example differing; `ct_check` and the
+  check 2467 obligations, 116 of 116 native, no example differing; the machine-code check and the
   generated-code comparison below are the lane's of 12-19, not re-run). What follows is the
   staging entry as written on 12-19.
 - **Staged, not landed (2026-12-19 14:30): a contract for `sig_half_is_zero`.** In
@@ -42,10 +54,10 @@ Replaces the Rust `p256` 0.13 crate, `ring`'s `ECDSA_P256_*` and the ES256 paths
   `(a[i] >> 8j) as% u8` and nothing proved relates those bytes to the limbs. Saying
   it would need the zero tests on the stored bytes instead (a sum like
   `is_zero_bytes`, whose contract gives exactly that direction), which changes
-  `sign_core`'s code and ct_check's data rule; not done. Results in the copy, 14:30–14:46:
+  `sign_core`'s code and the data rule of the machine-code check; not done. Results in the copy, 14:30–14:46:
   check 2467 obligations (137 functions, 70 spec functions, 15 lemmas,
-  104 examples), `test --native` 116 of 116 agree, `grep -c differs` 0, `compare.py`
-  2404 of 2404, ct_check `--self-test --only sign_core,sig_half_is_zero` PASS on the
+  104 examples), `test --native` 116 of 116 agree, `grep -c differs` 0, conformance
+  2404 of 2404, the machine-code self-test for `sign_core` and `sig_half_is_zero` PASS on the
   library and on jsonwebtoken's driver built against the copy (copy of jsonwebtoken
   taken 14:29:51). Emitted code: the library's C and object are byte-identical to the
   live package's (`cmp` of the two `release_arm64.o`; all 50 functions, `sign_core`
@@ -71,28 +83,28 @@ Replaces the Rust `p256` 0.13 crate, `ring`'s `ECDSA_P256_*` and the ES256 paths
   `test --native`: 116 of 116 tests and examples pass and agree natively, and
   `grep -c differs` on its log prints 0 (1 before the fix, for @example21). Re-run
   after the DER change, 11:29–11:32: check, `test --native`, the conformance build
-  and `compare.py` (2404 of 2404), `ct_check.py --self-test` (PASS, 12 of 12 mutations
+  and run (2404 of 2404), the machine-code check with its self-test (PASS, 12 of 12 mutations
   caught; entry stack depths unchanged), the reviewer's `p256_der_fuzz.py` against the
   rebuilt driver (4549 cases and the openssl sample of 154, 0 disagreements) and a
   `check` of `REVIEW/crypto/p256_probe`, the one caller of `der_to_raw` outside this
   package (passed, 2555 obligations; nothing written in its directory). Re-run after
-  the 11:59 edit, 12:12–12:20, and every ct_check shape again with the final
-  ct_check.py 12:50–13:04 (jsonwebtoken's driver 12:50–12:53): check,
+  the 11:59 edit, 12:12–12:20, and every shape of the machine-code check again with its final
+  version 12:50–13:04 (jsonwebtoken's driver 12:50–12:53): check,
   `test --native` (116 of 116, 0 disagree, `grep -c differs` 0), the conformance build
-  and `compare.py` (2404 of 2404), the reviewer scripts against the rebuilt driver
+  and run (2404 of 2404), the reviewer scripts against the rebuilt driver
   (RFC 6979 "0 of 6 digests give a signature that differs from p256 0.13"; Wycheproof
   420 checks, 0 mismatches; keys 164, 0; DER fuzz 4549 cases and the openssl sample of
-  154, 0 disagreements), every ct_check shape (table under "Constant time") and
-  `stack_residue.py` (PASS, stack only; 6 secret words in registers as before).
-- Conformance (`conformance/compare.py`): 2404 of 2404 cases agree with openssl, the
-  Python model and the p256 0.13.2 crate's own known answers (table below).
+  154, 0 disagreements), every shape of the machine-code check (table under "Constant time") and
+  the stack probe (PASS, stack only; 6 secret words in registers as before).
+- Conformance (`conformance/compare.sh`): all 12949 archived answers of openssl, a model of
+  the p256 0.13 nonce and the p256 0.13.2 crate's own known answers agree (table below).
 - REVIEW/crypto F1 is fixed: RFC 6979 signing now equals p256 0.13 for every digest,
   including digests >= n ("RFC 6979 and p256 0.13").
 - Secrets in memory: every secret entry point overwrites the stack its work used before
   it returns, on every path; the run-time probe finds no secret on the stack afterwards.
   Registers are not cleared ("Secrets in memory").
 - Constant time: in the arm64 release and checked machine code of every secret path,
-  `conformance/ct_check.py` finds no branch, memory address or division that depends on
+  `conformance/ct/check.sh` finds no branch, memory address or division that depends on
   a secret ("Constant time"; the result holds within that tool's model). No branch is
   allowed by function name: the r = 0 and s = 0 tests branch on the result of
   `sig_half_is_zero`, a declassifier the tool requires to stay out of line and to be
@@ -105,36 +117,24 @@ Replaces the Rust `p256` 0.13 crate, `ring`'s `ECDSA_P256_*` and the ES256 paths
 - Hashing: SHA-256 and HMAC-SHA-256 from libraries/sha2 and libraries/hmac, wiping from
   libraries/zeroize, all by path.
 
-## Commands (each one line; run from `libraries/p256`)
+## Commands
+
+Build the self-hosted tools, then run from the repository root. `BIN` selects the directory
+of the tools and `SANITIZE=1` adds the address and undefined behaviour sanitizers.
 
 ```sh
-XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package $PWD check
-XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package $PWD test --native
-XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package $PWD/conformance build && /opt/homebrew/bin/python3.12 conformance/compare.py --driver conformance/target/debug/p256_conformance
-/opt/homebrew/bin/python3.12 conformance/ct_check.py --self-test
-/opt/homebrew/bin/python3.12 conformance/stack_residue.py
+sh libraries/p256/conformance/compare.sh LIBRARIES          # known answers
+sh libraries/p256/conformance/ct/check.sh library self-test # machine code, with faults
+sh libraries/p256/conformance/ct/test.sh                    # what the check must refuse
+sh libraries/p256/conformance/ct/residue.sh                 # secrets left on the stack
+sh libraries/p256/conformance/bench.sh PROGRAM              # timing
 ```
 
-To see that no example states an outcome other than the observed one (the note
-`kamotsu test` prints for a contract that admits several outcomes), keep the log of
-the second line and count: `grep -c differs <log>` must print 0.
-The third line is the conformance run (it builds the checked driver first). The last
-two are the machine-code check and the run-time stack probe; both need only the frozen
-`makotoc` beside the `kamotsu` above and the Xcode clang. Further shapes of the
-machine-code check, each one line:
-
-```sh
-/opt/homebrew/bin/python3.12 conformance/ct_check.py --root conformance
-/opt/homebrew/bin/python3.12 conformance/ct_check.py --root conformance/ct-roots/sign_only
-/opt/homebrew/bin/python3.12 conformance/ct_check.py --root conformance/ct-roots/pubkey_only
-/opt/homebrew/bin/python3.12 conformance/ct_check.py --checked
-XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package $PWD/conformance build --release --unreviewed && /opt/homebrew/bin/python3.12 conformance/ct_check.py --root conformance --binary conformance/target/release/p256_conformance
-/opt/homebrew/bin/python3.12 conformance/ct_check.py --checked --root conformance --binary conformance/target/debug/p256_conformance
-/opt/homebrew/bin/python3.12 conformance/bench.py --driver conformance/target/release/p256_conformance
-```
-
-The long ones (check, test, builds) took 2 to 4 minutes each on 2026-12-19 with the
-cache in `target/xdg-cache` warm (load 35–80); run them detached with the PID captured.
+`LIBRARIES` is a directory with the packages `hmac`, `sha2` and `zeroize`. `compare.sh`
+builds the driver without and with contract checks. `PROGRAM` is a build of the driver.
+The other shapes of the machine-code check are `sign_only`, `pubkey_only`, `driver`,
+`library-checked` and `driver-checked`. The check and the stack probe need macOS on arm64
+with the Xcode clang.
 
 ## Public API (all in module `p256`)
 
@@ -176,22 +176,21 @@ or any caller-chosen prehash). The services pin p256 0.13, so this package follo
 
 Evidence (no cargo was run):
 
-- The crate's own known answers (`conformance/crate_vectors.py`, copied from
+- The crate's own known answers (in `conformance/cases/ecdsa.gz`, from
   p256-0.13.2/src): the 15 FIPS 186-4 vectors of `ECDSA_TEST_VECTORS` (sign with the
   given k, derive Q, verify), `tests::rfc6979` (A.2.5 key, "sample" and "test"), and
   `prehash_signer_signing_with_sha384` / `..._verification_with_sha384` (a 48-byte
   digest of which `bits2field` keeps the first 32 bytes). All 49 agree. None of the
   crate's vectors has a digest ≥ n.
-- For digests ≥ n: `conformance/p256_ref.py` `HmacDrbg` / `rfc6979_k` is a line-by-line
+- For digests ≥ n: the model behind the archived nonces was a line-by-line
   transcription of rfc6979 0.4.0 `HmacDrbg::new`, `fill_bytes` and `generate_k`
   (checked against the source in ~/.cargo/registry on 2026-12-19); the reviewer's
   `REVIEW/crypto/ec_ref.py` `nonce_rfc6979_crate_0_4` is a second, independent one.
   They agree on 300 random cases (206 with digest ≥ n), and their strict variants
-  agree too. compare.py has 55 nonces and 55 signatures for 11 digests ≥ n
-  (n, n + 1, n + 5, n + 2¹⁶, 2²⁵⁶ − 1 and 6 random) under 5 keys; for each it first
-  asserts that the crate model and the strict model give different nonces (and that
-  the strict one equals the crate one on digest − n), then asks the driver, then has
-  openssl verify the driver's signature over the raw digest: 55 of 55 verify.
+  agree too. The archive has 55 nonces and 55 signatures for 11 digests ≥ n
+  (n, n + 1, n + 5, n + 2¹⁶, 2²⁵⁶ − 1 and 6 random) under 5 keys. For each the crate
+  model and the strict model gave different nonces, the strict one equalled the crate
+  one on digest − n, and openssl verified the signature over the raw digest.
 - The reviewer's reproduction, `REVIEW/crypto/p256_rfc6979_vs_p256_0_13.py`, now
   prints "0 of 6 digests give a signature that differs from p256 0.13" (it exits 1,
   which for that script means the finding no longer reproduces; it printed "4 of 6"
@@ -294,14 +293,15 @@ Design (all in `src/p256.mkt`):
    array through libraries/zeroize (volatile byte stores) and wipes 8 bytes again
    after the recursive call, so the frames are real and stay live. Each frame (2080
    bytes on arm64) is below one page, so the guard page of a task stack is met in
-   order. `SCRUB_LEVELS = 7`: 8 × 2080 = 16640 bytes overwritten below the entry.
+   order. `SCRUB_LEVELS = 11`: 12 × 2080 = 24960 bytes overwritten below the entry (7
+   levels, 16640 bytes, until 2026-12-31).
 3. Named secret buffers are also wiped where they die, on every return path:
    `msg` (V ‖ tag ‖ x ‖ h) after the DRBG seeding, `v`, `kk` (HMAC key) and `retry` in
    `rfc6979_core` on both exits, `k` in `sign_rfc6979_core` on both exits. The limb
    values (d, k, k⁻¹, d·r, intermediate points, HMAC and SHA-256 state inside
    libraries/hmac and sha2) live in the work's frames and are covered by the scrub.
 
-Measured stack depth of the depth-0 work below the entry (ct_check.py, arm64, release
+Measured stack depth of the depth-0 work below the entry (`conformance/ct/check.sh`, arm64, release
 C with stack probes): `secret_valid_entry` 64 bytes, `nonce_entry` 1488,
 `public_key_entry` 6224, `sign_entry` 6464, `sign_rfc6979_entry` 6544 in the library
 and driver shapes; 7168 for `sign_rfc6979_entry` when `sign_sha256` is a program's
@@ -309,10 +309,17 @@ only call (`conformance/ct-roots/sign_only`, clang inlines more); 5856 for
 `public_key_entry` in `ct-roots/pubkey_only`; in the checked C 7808 at most (that
 figure counts 4096 bytes for the external fault routine). The signing figures grew by
 32 bytes with the 11:59 edit (6432, 6512, 7136 and 7776 before): `sign_core` now
-passes r and s to `sig_half_is_zero` through a 32-byte stack slot. The scrub covers 16640, about
-2.1 times the deepest. ct_check.py fails if a build's work reaches below the scrub.
+passes r and s to `sig_half_is_zero` through a 32-byte stack slot.
 
-Run-time probe (`conformance/stack_residue.py`): links the release C of the library
+Since 2026-12-31 `mul_ct` keeps copies of both tables of base point multiples (6144
+bytes) in its frame: in the library the work of `public_key_entry` reaches 13584 bytes
+below the entry, `sign_entry` 13808 and `sign_rfc6979_entry` 13888, in the release and
+the checked C alike, and 14048 for `sign_rfc6979_entry` in `ct-roots/sign_only`. The
+tables are public. `SCRUB_LEVELS` went from 7 to 11 to keep a margin: the scrub covers
+24960 bytes, 1.8 times the deepest. The check fails if a build's work reaches below
+the scrub.
+
+Run-time probe (`conformance/ct/residue.sh`): links the release C of the library
 with a C harness, calls each of the six secret functions (A.2.5 key, SHA-256("sample"))
 and then reads the 64 KiB below the caller's frame. It looks for 64 8-byte pieces of
 d, k (bytes and limbs), d, k and k⁻¹ in Montgomery form, the DRBG states K and V and
@@ -354,22 +361,22 @@ Source level, function by function:
 | --- | --- |
 | Field ops `fe_add/fe_sub/fe_mul/fe_sqr` | branch-free: carries and borrows through u128, final reduction by mask select |
 | Scalar ops `sc_mul`, `mod_add`, `reduce_once`, `lt` | branch-free, same technique |
-| Scalar multiplication `mul_ct` (signing, `public_key_from_secret`) | fixed 4-bit windows: 256 doublings and 64 additions for every k, each window read by scanning all 16 table entries with masks (`lookup`), complete Renes–Costello–Batina formulas so no exceptional case is branched on |
+| Scalar multiplication `mul_ct` (signing, `public_key_from_secret`) | fixed 4-bit windows over the four 64-bit quarters of k, which share their doublings: 60 doublings and 64 additions for every k, each window read by scanning all 16 table entries with masks (`lookup`, `lookup_high`), complete Renes–Costello–Batina formulas so no exceptional case is branched on |
 | Inversion `fe_invert` (affine x of k·G, d·G), `sc_invert_core` (k⁻¹) | fixed sliding-window addition chains for the public exponents p − 2 (39 multiplications, 253 squarings) and n − 2 (57, 253), generated by `generators/p256`, which asserts that the chain computes the exponent; an independent interpretation of the source chains gives a·a⁻¹ = 1 for random a |
 | Nonce `rfc6979_core` | HMAC-SHA-256 straight-line; the only secret-dependent decision is the candidate range test (retry with probability < 2⁻³²), as in rfc6979 0.4.0 |
 | Secret validity `secret_valid` (was `secret_scalar`) | zero test and borrow chain without early exit; returns the answer, which callers branch on |
 | `sig_half_is_zero(r, 1)`, `sig_half_is_zero(s, 1)` in `sign_core` (since 2026-12-19 11:59; was `is_zero_limbs`) | branch on whether r or s, the published signature, is zero; the test runs in a function that is out of line by construction, so its result is the declassified value wherever `sign_core` is inlined ("The r = 0 and s = 0 tests" below) |
 
-Machine-code check (`conformance/ct_check.py`). Method:
+Machine-code check (`conformance/ct/check.sh`, a Makoto program in `conformance/ct/src`).
+Method:
 
-1. Emit the release C of a root with the frozen `makotoc` (`emit-c --release`, with
-   `--library` for the library itself; `--checked` emits the checked build's C) and the
-   Core listing (`emit-core --pretty`, to name the `mk_fnN` functions). Compile with
-   the cc-macos-arm64 recipe's own arguments (Apple clang 21.0.0, `-O3 -fwrapv
-   -fno-strict-aliasing ...`) plus `-fstack-check`, which makoto-cgen adds for 0.2
-   programs on the runtime's task stacks; disassemble with `objdump -d -r`. With
-   `--binary` it then compares every `mk_fn` function of a linked build with the
-   analysed object, instruction by instruction apart from link-time page offsets.
+1. Take the C of a program and the names of its functions, and compile it with
+   the arguments of a release build (Apple clang 21.0.0, `-O3 -fwrapv
+   -fno-strict-aliasing ...`) plus `-fstack-check`, which programs on the runtime's task
+   stacks get; disassemble with `objdump -d -r`. The C of six shapes is archived in
+   `conformance/ct/archive` ("Archived C" below). For a shape with a `main` it then links
+   the program and compares every `mk_fn` function with the analysed object, instruction
+   by instruction apart from link-time page offsets.
 2. Entries: each `*_entry` must be an out-of-line symbol in every program that calls
    it (absent only when the C call graph never reaches it); its depth ≠ 0 path must be
    prologue, call itself, `mov w0, #SCRUB_LEVELS`, call `scrub_stack`, epilogue, with
@@ -394,18 +401,17 @@ Machine-code check (`conformance/ct_check.py`). Method:
    computed from k or d. No branch is allowed by function name any more. The report prints, under
    each function, every finding that a declassification removes and which one: the
    tool re-runs the analysis with no declassification and with each one alone
-   ("public by p256::sig_half_is_zero: ... tbnz w0 ..."). New check 3b: each
-   declassifier listed in `OUT_OF_LINE_DECLASSIFIERS` (`sig_half_is_zero`) must be an
-   out-of-line symbol whose depth ≠ 0 path calls itself, and in the emitted C it may be
-   called only by itself and by `sign_core`; there the argument of each call must be a
+   ("public by p256::sig_half_is_zero: ... tbnz w0 ..."). New check 3b:
+   `sig_half_is_zero` must be an out-of-line symbol whose depth ≠ 0 path calls itself,
+   and in the emitted C it may be called only by itself and by `sign_core`; there the argument of each call must be a
    variable assigned once and stored by `store_be` at offset 0 (r) or 32 (s) of the
-   buffer that is copied to the output (`DECLASSIFIER_ARGUMENT_PUBLISHED_BY`). The data
+   buffer that is copied to the output. The data
    rule is checked on the C, before clang inlines anything; the machine code then only
    has to show that the zero test is still a call. The stack probe routine
    `___chkstk_darwin` is modelled from its disassembly (stores x10, x11 below sp,
    branches on sp and the public frame size only).
 5. Stack depth of the depth-0 work against the scrub (above).
-6. `--self-test`: 19 mutations of copies of the C. Twelve faults as before (a table
+6. `self-test`: 19 mutations of copies of the C. Twelve faults as before (a table
    read at a secret index in `lookup` and `mul_ct`, branches on secret limbs in
    `sc_mul`, `fe_mul`, `sc_invert_mont`, `secret_valid`, `hmac_sha256`, `load_be`, a
    division by a secret, a store at a secret index in `rfc6979_core`, an entry without
@@ -421,7 +427,7 @@ Machine-code check (`conformance/ct_check.py`). Method:
    the branches become secret); and the first zero test asked about the secret scalar d
    instead of r (caught: the argument is not a half of the signature). That last fault
    is invisible to the machine-code taint analysis, because the declassifier's result is
-   public by design; only the C data rule catches it. `--only a,b` runs the mutations whose label or target
+   public by design; only the C data rule catches it. `self-test a b` runs the mutations whose label or target
    contains a or b; in a program root, mutations of functions the C call graph does not
    reach from the analysed entries are skipped.
 
@@ -429,13 +435,18 @@ Results on 2026-12-19, all PASS:
 
 | Shape | Functions analysed | Notes |
 | --- | --- | --- |
-| library (release C), with `--self-test` | 25 | 18 of 18 faults caught and the forced-inline case passes; r/s tests `tbnz/tbz w0` after the calls of `sig_half_is_zero` in `sign_core`, public by `sig_half_is_zero` |
-| conformance driver (release C), `--binary` release build | 25 | 42 of 42 functions of the linked driver identical to the analysed object |
-| conformance driver (checked C), `--binary` checked build | 26 | 44 of 44 functions identical |
+| library (release C), with `self-test` | 25 | 18 of 18 faults caught and the forced-inline case passes; r/s tests `tbnz/tbz w0` after the calls of `sig_half_is_zero` in `sign_core`, public by `sig_half_is_zero` |
+| conformance driver (release C), linked | 25 | 42 of 42 functions of the linked driver identical to the analysed object |
+| conformance driver (checked C), linked | 26 | 44 of 44 functions identical |
 | library (checked C) | 26 | runtime checks branch on public values only |
-| `ct-roots/sign_only` (only `sign_sha256`), with `--self-test` | 14 | `mul_ct`, `pt_add`, `to_affine` and both inversions inlined into `sign_core` (6375 instructions), `rfc6979_core` into the entry; 16 of 16 reachable faults caught, the forced-inline case passes (tests then in `sign_rfc6979_core`), 2 entry faults skipped (entries this program does not call) |
+| `ct-roots/sign_only` (only `sign_sha256`), with `self-test` | 14 | `mul_ct`, `pt_add`, `to_affine` and both inversions inlined into `sign_core` (6375 instructions), `rfc6979_core` into the entry; 16 of 16 reachable faults caught, the forced-inline case passes (tests then in `sign_rfc6979_core`), 2 entry faults skipped (entries this program does not call) |
 | `ct-roots/pubkey_only` | 9 | `sig_half_is_zero` not called |
-| jsonwebtoken's driver (`jsonwebtoken/conformance`, `--work target/ct/jwt-final`), with `--self-test --only sign_core,sig_half_is_zero`, 12:50–12:53 | 16 | was FAIL with the 11:28 p256; now PASS: `sign_core` still inlined into `sign_rfc6979_core` (2370 instructions), r/s tests `1bb1c: tbnz w0` and `1bccc: tbz w0` right after the calls of `sig_half_is_zero`, public by it; 6 of 6 faults caught (in `sign_rfc6979_core`, where the tests now live) and the forced-inline case passes; nothing written in jsonwebtoken |
+| jsonwebtoken's driver (`jsonwebtoken/conformance`), with the self-test for `sign_core` and `sig_half_is_zero`, 12:50–12:53 | 16 | was FAIL with the 11:28 p256; now PASS: `sign_core` still inlined into `sign_rfc6979_core` (2370 instructions), r/s tests `1bb1c: tbnz w0` and `1bccc: tbz w0` right after the calls of `sig_half_is_zero`, public by it; 6 of 6 faults caught (in `sign_rfc6979_core`, where the tests now live) and the forced-inline case passes; nothing written in jsonwebtoken |
+
+The Makoto check gave the same findings as the Python one on 2027-01-01 for the source of
+2026-12-31. All six shapes pass. The self-test catches 18 faults in `library`, 16 in
+`sign_only` and 6 in `pubkey_only`. In the linked programs every function is the analysed
+one (44 in `driver`, 46 in `driver-checked`, 15 in `sign_only`, 10 in `pubkey_only`).
 
 Every shape also prints, under each function, the branches that a declassification
 makes public and which one ("public by p256::secret_valid: ... cbz w0 ..."): in the
@@ -475,7 +486,7 @@ only has to keep that point intact:
   entries' technique (called with depth 1 it calls itself, then wipes one byte with
   `zeroize::bytes` so the recursion is not a tail call). Lines 1432 and 1439:
   `sign_core` tests `sig_half_is_zero(r, 1)` and `sig_half_is_zero(s, 1)`.
-- ct_check declassifies the result of `sig_half_is_zero` and nothing about `sign_core`.
+- The check declassifies the result of `sig_half_is_zero` and nothing about `sign_core`.
   Section 3b requires, per program: the symbol exists, its depth ≠ 0 path calls
   itself, and in the C it is called only by `sign_core`, each time on a variable
   assigned once and stored by `store_be` at offset 0 (r) or 32 (s) of the buffer copied
@@ -517,9 +528,9 @@ What the machine-code check does not cover, plainly:
 
 1. Only arm64 macOS with Apple clang 21.0.0 was analysed. The Linux recipes
    (cc-linux-*-musl, Debian clang, x86-64 and arm64) were not built or checked; neither
-   was any other compiler version. Rerun ct_check.py (about 15 s per shape) against the
-   C and compiler of each build that ships; `--binary` confirms the shipped code is the
-   analysed code.
+   was any other compiler version. Rerun the check against the C and
+   compiler of each build that ships. The file `program` described below confirms that the
+   shipped code is the analysed code.
 2. It assumes that arithmetic instructions (`mul`, `umulh`, `adds/adcs`, `csel`, shifts,
    SIMD moves) take the same time for every value. Apple guarantees that only with
    PSTATE.DIT set, which nothing here sets. It says nothing about the data
@@ -538,20 +549,39 @@ What the machine-code check does not cover, plainly:
    checked as its own root (as `ct-roots/` does), because clang inlines differently
    with different call sites. Since 2026-12-19 11:59 nothing in the check depends on
    which function the secret code ends up in, but the entry shape, the stack depth and
-   the taint result are properties of each binary. A service that signs runs, from
-   `libraries/p256`:
+   the taint result are properties of each binary. A service that signs puts the C of its
+   program as `release.c`, and the lines `fn #N NAME(PARAMETERS) -> TYPE` that name its
+   functions `mk_fnN` as `core.txt`, in a directory. The shipped program goes there as
+   `program`, and its machine code is then compared with the analysed one. The service runs
 
    ```sh
-   /opt/homebrew/bin/python3.12 conformance/ct_check.py --root <service package> --work <service package>/target/ct --self-test --only sign_core,sig_half_is_zero
+   sh libraries/p256/conformance/ct/check.sh DIRECTORY self-test sign_core sig_half_is_zero
    ```
 
    and needs `RESULT: PASS` and `SELF-TEST: PASS`. The report's section 3b must show
    `sig_half_is_zero` out of line and called from `sign_core` on r and s, and section 4
    the zero tests as "public by p256::sig_half_is_zero" in whichever function holds
-   them. `--work` keeps the work files out of p256; the tool writes nothing else
-   (`makotoc emit-c` and `emit-core` write nothing into the root). Without
-   `--self-test` it takes about a minute for a driver of jsonwebtoken's size on a
-   loaded machine; the seven `--only` mutations add a few minutes.
+   them.
+7. **It does not cover a build of the self-hosted compiler.** The archived C comes from a
+   release build, which left proved contracts out. The C of `makoto-package` keeps the
+   checks of contracts and of the recursion depth, and the check reports branches and
+   addresses in it that depend on secrets (a trial of the `sign_only` shape on 2026-12-31).
+   Those findings were not all read. Do not rely on constant time in such a build.
+
+### Archived C
+
+`conformance/ct/archive` has the C and the function names of the six shapes, and
+`archive.tsv` pins the SHA-256 of each and of the `src/p256.mkt` they were made from. The
+check refuses to run when `src/p256.mkt` has changed. It then needs new release C without
+the proved contracts, and today only the old Rust compiler can emit that.
+
+That compiler wrote the files on 2027-01-01: `emit-c --release`, or `emit-c` for the checked
+shapes, and the `fn #` lines of `emit-core --pretty`, for `p256` (`--library`), `conformance`
+and the two packages in `conformance/ct-roots`. The dependencies were sha2 d3277a3c, hmac
+5c73f551 and zeroize b6d35250. The Makoto checker replaced `conformance/ct_check.py`
+and `stack_residue.py` of revision `a3eb9a380` after its reports matched theirs. The stack
+probe keeps a C harness (`ct/residue/harness.c`), because a Makoto program cannot read
+memory that it did not write.
 
 Proposed text for the AGENTS.md ready list, replacing "`p256` (verification; signing
 is functionally correct but not yet reviewed for constant time)":
@@ -561,29 +591,6 @@ is functionally correct but not yet reviewed for constant time)":
 > branch, address or division and leaves no secret on the stack — registers are not
 > cleared, and the x86-64/Linux builds, instruction timing (DIT) and a timing test are
 > not checked; see p256/NOTES.md)
-
-Proposed replacement for the AGENTS.md sentence "Inlining changes with the call sites,
-so a service that signs runs `p256/conformance/ct_check.py --root <its package>` on
-itself." (written 2026-12-19 after the 11:59 edit):
-
-> Inlining changes with the call sites, so a service that signs runs, from
-> `libraries/p256`, `python3.12 conformance/ct_check.py --root <its package> --work
-> <its package>/target/ct --self-test --only sign_core,sig_half_is_zero` on itself and
-> needs `RESULT: PASS` and `SELF-TEST: PASS`. No branch is allowed by function name:
-> the r = 0 and s = 0 tests are public only through `sig_half_is_zero`, which the tool
-> requires to stay out of line and to be called only by `sign_core` on the stored r
-> and s, so where clang inlines `sign_core` no longer matters. Packages that use p256
-> and were last checked before 2026-12-19 11:59 check again.
-
-And for the jsonwebtoken entry, in place of "`p256/conformance/ct_check.py` FAILS on a
-program that signs ES256 through it, ... (the p256 lane is fixing the checker). A
-service that signs ES256 (the Apple client secret) does not count as checked until
-that passes on the service's own binary.":
-
-> `p256/conformance/ct_check.py` passes on its conformance driver, which signs ES256
-> (2026-12-19 12:50, after p256's 11:59 fix; the failure before was the checker's
-> name-keyed allowance, not a secret branch). A service that signs ES256 (the Apple
-> client secret) still runs it on its own binary.
 
 ## Call sites in niue-payments and the low-S rule
 
@@ -630,39 +637,43 @@ revisions before a service build depends on this package.
 
 ## Conformance
 
-`compare.py` generates 12 openssl keys (`genpkey`), signs random messages and raw
-digests with openssl and checks them here (DER, raw, message, compressed-key, other-S
-and low-S forms), signs here and has openssl verify the result, compares nonces and
-signatures with the Python model (the crate's nonce), compares 226 scalar
-multiplications with Python big integers, and runs hand-derived negative and edge
-cases: bit flips in digest, r, s, key and message; r or s = 0, n, n + small, p,
+`compare.sh` sends the commands in `conformance/cases/ecdsa.gz` to the driver
+(`conformance/src/main.mkt`) and compares the answers. They come from openssl, a model of the
+curve and of the crate's nonce, and the crate's own vectors: 12 keys, signatures of openssl
+over messages and raw digests (DER, raw, message, compressed-key, other-S and low-S forms),
+the package's own signatures, nonces, 226 scalar multiplications, and hand-derived negative
+and edge cases: bit flips in digest, r, s, key and message; r or s = 0, n, n + small, p,
 2²⁵⁶ − 1; 23 invalid key encodings (off-curve, identity forms, x or y ≥ p,
 non-canonical x + p, non-residue compressed x, hybrid and unknown tags, wrong lengths);
-17 malformed DER variants (all also rejected by openssl); verification points with
+17 malformed DER variants; verification points with
 x(R) ≥ n (r = x − n), chosen small x(R) and x(R) = p − 1, p − 3; u1·G + u2·Q =
-identity; chosen s at 1, 2, (n−1)/2, (n+1)/2, n − 1 across the low-S boundary; zero
-and ≥ n digests; RFC 6979 A.2.5 known answers; the p256 0.13.2 known answers; nonces
-and signatures for digests ≥ n, verified by openssl.
+identity; every pair of small u1 and u2 for keys that are small multiples of ±G, which
+makes the additions meet equal and opposite points (`exceptional`); scalars whose 64-bit
+quarters are zero, equal or full; chosen s at 1, 2, (n−1)/2, (n+1)/2, n − 1 across the
+low-S boundary; zero and ≥ n digests; RFC 6979 A.2.5 known answers; the p256 0.13.2 known answers; nonces
+and signatures for digests ≥ n.
 
-Last full run (2026-12-19, current source, checked driver built from it at 10:23):
+The archive was written on 2027-01-01 by `build(random.Random(6979), ossl, 12, 6, 200)` of
+`conformance/compare.py` with `p256_ref.py` and `crate_vectors.py` at revision `a3eb9a380`
+and OpenSSL 4.1.1. Key N is the SHA-256 of "p256 conformance key N" and raw digest N that of
+"p256 conformance digest N", where the program drew random ones. OpenSSL verified all 72
+signatures of messages, the 55 over digests ≥ n and the 9 of edge cases, and rejected the
+17 malformed DER forms. `compare.sh` pins the SHA-256 of the archive.
 
 | Category | Agree |
 | --- | --- |
 | crate | 49 / 49 |
 | der | 192 / 192 |
 | edge | 62 / 62 |
+| exceptional | 10698 / 10698 |
 | invalid-key | 99 / 99 |
 | keys | 105 / 105 |
 | makoto-sign | 304 / 304 |
 | negative | 487 / 487 |
-| openssl-accepts-edge | 9 / 9 |
-| openssl-rejects-bad-der | 17 / 17 |
-| openssl-verifies-digest-ge-n | 55 / 55 |
-| openssl-verifies-makoto | 72 / 72 |
 | ossl-sign | 588 / 588 |
 | rfc6979 | 139 / 139 |
 | scalar | 226 / 226 |
-| total | 2404 / 2404, 333 openssl invocations |
+| total | 12949 / 12949 |
 
 The reviewer's own scripts against the same driver on 2026-12-19: Wycheproof
 (secp256r1 SHA-256 P1363) 420 checks, 0 mismatches; `p256_keys.py` 164 key checks, 0
@@ -675,9 +686,9 @@ r = 0 or s = 0 (not constructible without solving a discrete logarithm).
 
 ## Performance
 
-`bench.py`: median per-operation time over 31 driver processes of 400 operations each,
-RFC 6979 A.2.5 key. The CPU column (child user + system time less an empty run) is
-the meaningful one on this shared machine; wall time is dominated by the load.
+`bench.sh` prints the median CPU time (user and system, less an empty run) and wall time per
+operation over several runs of the driver with the RFC 6979 A.2.5 key. The CPU time is the
+meaningful one on a shared machine. The numbers below are from 31 runs of 400 operations.
 
 Release driver (`build --release --unreviewed`, recipe cc-macos-arm64/2, current
 source with the scrub), 2026-12-19 10:45, load average 54–80:
@@ -692,9 +703,21 @@ fixes, load 284–299) gave 166.3 µs and 144.8 µs median CPU; the loads differ
 to read a change from that. The scrub itself costs about 5.8 µs per secret call
 ("Secrets in memory").
 
-Rerun `bench.py` on a quiet machine before comparing with the Rust crates; remaining
-easy wins are a dedicated P-256 reduction (Solinas), a wider window for the fixed base
-and a word-wide wipe in libraries/zeroize.
+Since 2026-12-31 signing takes 60 doublings in place of 256, through a second table of
+base point multiples. Verification uses Jacobian coordinates and signed 5-bit windows
+(`mul_double`), with formulas that branch on equal and opposite points. Verification sees
+public values only, and nothing on a secret path calls these formulas. CPU time of the
+release driver over 4,000 operations, old against new in interleaved pairs, median and
+range of the ratio, load average about 250:
+
+| Operation | Before | After | Ratio | Instructions per op |
+| --- | --- | --- | --- | --- |
+| `verify_prehashed` | 140 µs | 90 µs | 1.56 (1.49 to 1.64) | 1.40 M to 0.80 M |
+| `sign_prehashed_rfc6979` | 133 µs | 95 µs | 1.42 (1.36 to 1.49) | 1.32 M to 0.76 M |
+
+Rerun `bench.sh` on a quiet machine before comparing with the Rust crates; remaining
+easy wins are a dedicated P-256 reduction (Solinas) and a word-wide wipe in
+libraries/zeroize.
 
 ## Checker and compiler limits met (minimal reproductions)
 
@@ -722,7 +745,7 @@ and a word-wide wipe in libraries/zeroize.
    clang that clones or specialises the recursion.
 8. The native prover unfolds every spec function at every use and splits on each
    implication, disjunction, `if` and pair of sequence reads, up to 128 branches
-   (`MAX_BRANCHES` in `crates/kamotsu/src/native_proof/lower.rs`). The DER proofs
+   (`MAX_BRANCHES` in `toolchain/nativeproof/np_expand.mkt`). The DER proofs
    therefore live in small lemmas with few reads each (`src/p256.proof.mkt`). Seen on
    2026-12-19 with a probe package under `target/` (since removed):
    - Refused, K0201 with K0207 "native proof limit: number of branches": one lemma for
@@ -776,8 +799,7 @@ conformance run exercises all of them; none is proved.
 ## Decisions for the owner
 
 - RFC 6979 follows p256 0.13 (digest bytes unreduced), because the services pin 0.13.
-  Moving to p256 0.14 / rfc6979 0.6 would change signatures for digests ≥ n only;
-  `p256_ref.rfc6979_k_strict` is the model for that if it is ever wanted.
+  Moving to p256 0.14 / rfc6979 0.6 would change signatures for digests ≥ n only.
 - Register clearing needs a compiler change: emit
   `__attribute__((zero_call_used_regs("all")))` for secret entry points (the probe shows
   it works with the recipe's clang). Until then registers are a documented gap.
@@ -808,22 +830,19 @@ conformance run exercises all of them; none is proved.
 - `src/p256.spec.mkt`, `src/p256.mkt`: the package. `src/p256.proof.mkt` (since
   2026-12-19 11:28): the lemmas of the DER proofs, `der_round_trip` public.
 - [`../generators/p256`](../generators/p256/README.md): the Makoto program that generates
-  the unrolled `fe_mul`, `sc_mul`, `fe_add`, `fe_sub`, `fe_sqr`, `G_TABLE` and the inversion
+  the unrolled `fe_mul`, `sc_mul`, `fe_add`, `fe_sub`, `fe_sqr`, `G_TABLE`, `G_HIGH` and the inversion
   chains `fe_invert`, `sc_invert_core`. It replaced `tools/gen_montmul.py` on 2026-12-30
   after matching its output for every function and table row.
-- `conformance/`: driver package (`src/main.mkt`); `p256_ref.py` (Python model, the
-  rfc6979 0.4.0 DRBG and constant derivation; `python3.12 p256_ref.py` runs its self
-  test); `crate_vectors.py` (p256 0.13.2 known answers); `compare.py`; `bench.py`;
-  `ct_check.py` (machine-code check); `stack_residue.py` (run-time stack probe);
-  `ct-roots/sign_only`, `ct-roots/pubkey_only` (single-call-site programs for
-  ct_check.py; not built by anything else).
-- `target/p256.pre-ct.mkt.bak`: `src/p256.mkt` just before the 11:59 edit;
-  `target/ct_check.pre-declass.py.bak`: `conformance/ct_check.py` before the
-  name-keyed allowance was replaced (12:00–12:37).
-- `target/ct/<shape>/`: ct_check.py's work files and `report.txt` per shape;
+- `conformance/`: driver package (`src/main.mkt`); `compare.sh` with `cases/`; `bench.sh`;
+  `ct/` (`check.sh`, the machine-code check, `test.sh`, what it must refuse, and
+  `residue.sh`, the run-time stack probe);
+  `ct-roots/sign_only`, `ct-roots/pubkey_only` (single-call-site programs whose C is
+  archived for the check).
+- `target/p256.pre-ct.mkt.bak`: `src/p256.mkt` just before the 11:59 edit.
+- `target/ct/<shape>/`: work files and `report.txt` of the machine-code check per shape;
   `target/ct/jwt-final/` is the run on jsonwebtoken's driver.
-- `target/*.pre-review.*.bak`: copies of NOTES.md, Kamotsu.toml, p256.mkt,
-  p256_ref.py and compare.py from before the review fixes (made by the previous
+- `target/*.pre-review.*.bak`: copies of NOTES.md, Kamotsu.toml, p256.mkt and
+  the conformance programs from before the review fixes (made by the previous
   agent on 2026-12-18 23:05), kept as the only diff base because the package is not
   tracked. `target/p256.spec.pre-der.mkt.bak` and `target/p256.pre-der.mkt.bak`: the
   two sources just before the DER change of 2026-12-19 11:28 (there was no proof file).

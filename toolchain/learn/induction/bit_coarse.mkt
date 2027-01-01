@@ -1,0 +1,285 @@
+// The caller charges each proposal before asking for a bit. Keep the
+// current pass and the sorted prefix across that round trip.
+use cuts::Cuts;
+
+const INITIAL: usize = 0;
+const INWARD: usize = 1;
+const OUTER: usize = 2;
+const QUARTERS: usize = 3;
+const LEVEL: usize = 4;
+const INTERVAL: usize = 5;
+const MIDPOINT: usize = 6;
+const DENSE: usize = 7;
+const FINAL: usize = 8;
+const LATE: usize = 9;
+const DONE: usize = 10;
+
+#[derive(Copy)]
+pub struct Coarse {
+    pub x: u64,
+    pub deferred: bool,
+    pub lo: u64,
+    pub hi: u64,
+    phase: usize,
+    pending: bool,
+    width: usize,
+    max: u64,
+    edge: u64,
+    depth: usize,
+    sparse: bool,
+    pass: usize,
+    level: usize,
+    first: usize,
+    can_defer: bool,
+    skip_lo: u64,
+    skip_hi: u64,
+    base: u64,
+    active: usize,
+    side: usize,
+    index: usize,
+    changes: usize,
+    sorted: usize,
+}
+
+pub fn empty() -> Coarse {
+    Coarse { x: 0, deferred: false, lo: 0, hi: 0, phase: DONE, pending: false,
+        width: 0, max: 0, edge: 0, depth: 0, sparse: false, pass: 0, level: 0,
+        first: 0, can_defer: false, skip_lo: 0, skip_hi: 0, base: 0,
+        active: 2, side: 0, index: 0, changes: 0, sorted: 0 }
+}
+
+pub fn start(width: usize, root: bool, edge: u64, depth: usize, pass: usize,
+             level: usize, can_defer: bool, lo: u64, hi: u64, existing: usize) -> Coarse {
+    let mut s = empty();
+    s.width = width;
+    s.max = u64::MAX >> ((64-width) as u32);
+    s.edge = edge;
+    s.depth = depth;
+    s.sparse = root && width >= 16;
+    s.pass = pass;
+    s.first = if pass == bit_spacing::MIDPOINTS { level }
+              else if pass == bit_spacing::FILL || pass == bit_spacing::DEFERRED { 6usize }
+              else { 4usize };
+    s.level = s.first;
+    s.can_defer = can_defer;
+    s.skip_lo = lo;
+    s.skip_hi = hi;
+    s.phase = if (!root && existing == 0) || (root && pass == bit_spacing::SPARSE) {
+        INITIAL
+    } else { OUTER };
+    s
+}
+
+// Scan both ends in ascending order around the interior grid. A byte
+// root keeps the full seven levels, with the overlapping ends trimmed.
+fn initial(s: &mut Coarse) -> bool {
+    let depth = if s.sparse { 3usize } else { s.depth };
+    let grid = (1usize << (depth as u32))-1;
+    let edge = s.edge as usize;
+    while s.index < 2*edge+grid {
+        let i = s.index;
+        s.index += 1;
+        if i >= edge && i < edge+grid {
+            let x = ((i-edge+1) as u64) << ((s.width-depth) as u32);
+            if x < s.edge || x > s.max-s.edge { continue; }
+            s.x = x;
+        } else {
+            let offset = if i < edge { i as u64 } else { (2*edge+grid-1-i) as u64 };
+            if s.sparse && offset > 1 && offset != s.edge-1 { continue; }
+            s.x = if i < edge { offset } else { s.max-offset };
+        }
+        return true;
+    }
+    false
+}
+
+fn midpoints(s: &mut Coarse) -> bool {
+    while s.index < (1usize << ((s.level-1) as u32)) {
+        let x = ((2*s.index+1) as u64) << ((s.width-s.level) as u32);
+        s.index += 1;
+        if s.pass == bit_spacing::DEFERRED && s.skip_lo < x && x < s.skip_hi { continue; }
+        s.x = x;
+        return true;
+    }
+    false
+}
+
+fn edge_points(s: &mut Coarse) -> bool {
+    while s.index < 63 {
+        let i = s.index;
+        s.index += 1;
+        if s.side == s.active && i%16 == 15 { continue; }
+        s.x = if s.side == 1 { s.max-(i as u64) } else { i as u64 };
+        return true;
+    }
+    false
+}
+
+fn advance(s: &mut Coarse, d: &mut Cuts) -> bool {
+    let fill = s.pass == bit_spacing::FILL;
+    while s.phase != DONE {
+        if s.phase == INITIAL {
+            if initial(&mut s) { return true; }
+            s.phase = OUTER;
+        } else if s.phase == INWARD {
+            s.x = s.x ^ 1;
+            return true;
+        } else if s.phase == OUTER {
+            if !s.sparse || s.depth > 7 || cuts::transitions(&d) >= 3 { return false; }
+            s.active = bit_spacing::changing_edge(&d,s.max,true);
+            s.index = 1;
+            s.phase = if s.active == 2 { LEVEL } else { QUARTERS };
+        } else if s.phase == QUARTERS {
+            if s.index < 4 {
+                let offset = (16*s.index-1) as u64;
+                s.index += 1;
+                s.x = if s.active == 1 { s.max-offset } else { offset };
+                return true;
+            }
+            cuts::sort(&mut d);
+            s.phase = LEVEL;
+        } else if s.phase == LEVEL {
+            let midpoint = s.pass == bit_spacing::MIDPOINTS && s.level == s.first;
+            s.changes = cuts::transitions(&d);
+            if s.level > s.depth || (!fill && !midpoint && s.changes != 1 && s.changes != 2) {
+                s.phase = FINAL;
+                continue;
+            }
+            if s.level == 6 && s.can_defer && s.pass == bit_spacing::SPARSE && s.changes == 1 {
+                let step = 1u64 << ((s.width-5) as u32);
+                match bit_spacing::interval(&d,step) {
+                    Some(lo) => {
+                        s.base = lo;
+                        s.index = 1;
+                        s.phase = INTERVAL;
+                        continue;
+                    },
+                    None => {},
+                }
+            }
+            s.sorted = d.n;
+            s.index = 0;
+            s.phase = MIDPOINT;
+        } else if s.phase == INTERVAL {
+            let step = 1u64 << ((s.width-5) as u32);
+            if s.index < 4 {
+                s.x = s.base+(s.index as u64)*(step/4);
+                s.index += 1;
+                return true;
+            }
+            cuts::sort(&mut d);
+            if cuts::transitions(&d) == 1 {
+                s.deferred = true;
+                s.lo = s.base;
+                s.hi = s.base+step;
+            }
+            s.phase = FINAL;
+        } else if s.phase == MIDPOINT {
+            if midpoints(&mut s) { return true; }
+            cuts::sort(&mut d);
+            let edge_level = if fill { s.first } else { 5usize };
+            if s.level == edge_level && (fill || s.active != 2) && (fill || cuts::transitions(&d) < 3) {
+                s.side = if s.active == 1 { 1usize } else { 0usize };
+                s.index = 2;
+                s.phase = DENSE;
+            } else {
+                s.phase = LEVEL;
+            }
+            s.level += 1;
+        } else if s.phase == FINAL {
+            if fill || s.active != 2 || cuts::transitions(&d) >= 3
+                || bit_spacing::changing_edge(&d,s.max,false) == 2 { return false; }
+            s.side = 0;
+            s.index = 2;
+            s.phase = LATE;
+        } else {
+            // Stop between edges only during the early scan. A late
+            // scan always completes both ends, starting at the low end.
+            if edge_points(&mut s) { return true; }
+            let first = if s.active == 1 { 1usize } else { 0usize };
+            if s.phase == DENSE { cuts::sort(&mut d); }
+            if s.side == first && (s.phase == LATE || fill || cuts::transitions(&d) < 3) {
+                s.side = 1-first;
+                s.index = 2;
+            } else if s.phase == LATE {
+                cuts::sort(&mut d);
+                return false;
+            } else {
+                s.phase = LEVEL;
+            }
+        }
+    }
+    false
+}
+
+pub fn next(s: &mut Coarse, d: &mut Cuts) -> bool uses alloc {
+    assert !s.pending;
+    let ready = advance(&mut s,&mut d);
+    s.pending = ready;
+    if !s.pending { s.phase = DONE; }
+    s.pending
+}
+
+pub fn answer(s: &mut Coarse, d: &mut Cuts, reply: usize) uses alloc {
+    assert s.pending && reply <= 2;
+    s.pending = false;
+    if s.phase == INWARD {
+        s.phase = INITIAL;
+    } else if s.phase == INITIAL && reply == 0 && s.depth == 0 {
+        s.phase = INWARD;
+    }
+    if reply == 0 { return; }
+    if s.phase == MIDPOINT && s.changes > 0 {
+        // A contrary bit between equal old endpoints adds two changes.
+        if bit_spacing::changed(&mut d,s.sorted,s.x,reply == 2) {
+            s.index = 1usize << ((s.level-1) as u32);
+        }
+    } else {
+        cuts::push(&mut d,s.x,reply == 2);
+    }
+}
+
+#[test]
+fn byte_root_keeps_each_edge_and_trims_the_grid() uses alloc {
+    let mut d = cuts::new();
+    let mut s = start(8,true,64,7,bit_spacing::SPARSE,0,false,0,0,0);
+    for x in 0u64..256 {
+        if x >= 64 && x < 192 && x%2 == 1 { continue; }
+        assert next(&mut s,&mut d) && s.x == x;
+        answer(&mut s,&mut d,1);
+    }
+    assert !next(&mut s,&mut d) && d.n == 192;
+}
+
+#[test]
+fn cached_endpoints_move_inward_only_once() uses alloc {
+    let mut d = cuts::new();
+    let mut s = start(64,false,1,0,bit_spacing::SPARSE,0,false,0,0,0);
+    let points = [0u64,1,u64::MAX,u64::MAX-1];
+    for i in 0usize..4 {
+        assert next(&mut s,&mut d) && s.x == points[i];
+        answer(&mut s,&mut d,if i == 1 { 2usize } else { 0usize });
+    }
+    assert !next(&mut s,&mut d) && d.n == 1;
+    assert cuts::x(&d,0) == 1 && cuts::bit(&d,0);
+}
+
+#[test]
+fn resume_skips_the_three_previously_subdivided_positions() uses alloc {
+    let mut d = cuts::new();
+    let step = 1u64 << 25;
+    let mut s = start(32,true,64,7,bit_spacing::SPARSE,0,true,0,0,0);
+    while next(&mut s,&mut d) {
+        let bit = if s.x < 70*step+13 { 1usize } else { 2usize };
+        answer(&mut s,&mut d,bit);
+    }
+    assert d.n == 40 && s.deferred && s.lo == 68*step && s.hi == 72*step;
+    let mut rest = start(32,true,64,7,bit_spacing::DEFERRED,0,false,s.lo,s.hi,d.n);
+    while next(&mut rest,&mut d) {
+        assert rest.x < s.lo || rest.x > s.hi;
+        let bit = if rest.x < 70*step+13 { 1usize } else { 2usize };
+        answer(&mut rest,&mut d,bit);
+    }
+    assert d.n == 133 && !rest.deferred && cuts::transitions(&d) == 1;
+    for i in 1usize..d.n { assert cuts::x(&d,i-1) < cuts::x(&d,i); }
+}

@@ -1,0 +1,409 @@
+// Token and binding checks shared by the generated kernel readers.
+// Patterns are C tokens with binding placeholders. D7 defines
+// temporary 7: a new name of the form t12_34, distinct from every other
+// one in the function. T7 is a use and must repeat that name. Xsame and
+// Xrun stand for the numbered functions f_12_same and f_34_run. L7
+// binds the generated buffer list_t12_34 to the same temporary as T7.
+use prooflex::Scan;
+use prooflex::same;
+use prooflex::alpha;
+
+// C whitespace. A block comment may not hide a line boundary, since
+// directives are recognized by line. Line splices are refused by lex.
+pub fn gap(s: &[u8], p: &mut Scan) -> Option<()> {
+    while p.at < s.len() {
+        let c = s[p.at];
+        let mut next = 0u8;
+        if p.at+1 < s.len() { next = s[p.at+1]; }
+        if c == 32 || c == 9 || c == 10 { p.at += 1; }
+        else if c == 47 && next == 47 {
+            while p.at < s.len() && s[p.at] != 10 {
+                // A backslash or the trigraph for one can splice the next line.
+                if s[p.at] == 92 || (s[p.at] == 63 && p.at+1 < s.len() && s[p.at+1] == 63) { return None; }
+                p.at += 1;
+            }
+        } else if c == 47 && next == 42 {
+            p.at += 2;
+            let mut open = true;
+            while open {
+                if p.at+1 >= s.len() || s[p.at] == 10 || s[p.at] == 92 { return None; }
+                if s[p.at] == 42 && s[p.at+1] == 47 { open = false; p.at += 1; }
+                p.at += 1;
+            }
+        } else { break; }
+    }
+    Some(())
+}
+pub fn quoted(s: &[u8], p: &mut Scan, close: u8) -> Option<()> {
+    while p.at < s.len() {
+        let c = s[p.at];
+        p.at += 1;
+        if c == close { return Some(()); }
+        if c == 10 { return None; }
+        // -std=c11 enables trigraphs, even inside a literal.
+        if c == 63 && p.at < s.len() && s[p.at] == 63 { return None; }
+        if c == 92 {
+            if p.at == s.len() || s[p.at] == 10 { return None; }
+            p.at += 1;
+        }
+    }
+    None
+}
+pub fn pair(a: u8, b: u8) -> bool {
+    if b == 61 {
+        return a == 61 || a == 33 || a == 60 || a == 62 || a == 43 || a == 45 || a == 42
+            || a == 47 || a == 37 || a == 38 || a == 124 || a == 94;
+    }
+    if a == b { return a == 38 || a == 124 || a == 43 || a == 45 || a == 60 || a == 62 || a == 35; }
+    a == 45 && b == 62
+}
+// Return the start of the next token. Extended characters, splices,
+// trigraphs and digraphs have no use in generated code.
+pub fn lex(s: &[u8], p: &mut Scan) -> Option<usize> {
+    gap(&s,&mut p)?;
+    let i = p.at;
+    if i == s.len() { return None; }
+    let c = s[i];
+    p.at += 1;
+    if alpha(c) {
+        while p.at < s.len() && alpha(s[p.at]) { p.at += 1; }
+        return Some(i);
+    }
+    if c == 34 || c == 39 {
+        quoted(&s,&mut p,c)?;
+        return Some(i);
+    }
+    if c < 33 || c > 126 || c == 36 || c == 64 || c == 92 || c == 96 { return None; }
+    if p.at == s.len() { return Some(i); }
+    let d = s[p.at];
+    if (c == 63 && d == 63) || (c == 60 && (d == 37 || d == 58))
+        || (c == 37 && (d == 62 || d == 58)) || (c == 58 && d == 62) { return None; }
+    if pair(c,d) {
+        p.at += 1;
+        if c == d && (c == 60 || c == 62) && p.at < s.len() && s[p.at] == 61 { p.at += 1; }
+    }
+    Some(i)
+}
+
+pub struct Names { pub at: [usize;256], pub end: [usize;256] }
+pub fn digits(s: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < s.len() && s[i] >= 48 && s[i] <= 57 { i += 1; }
+    i
+}
+pub fn temporary(s: &[u8]) -> bool {
+    if s.len() < 4 || s[0] != 116 { return false; }
+    let i = digits(&s,1);
+    if i == 1 || i+1 >= s.len() || s[i] != 95 { return false; }
+    digits(&s,i+1) == s.len()
+}
+// The suffix includes its leading underscore.
+pub fn function(s: &[u8], suffix: &[u8]) -> bool {
+    if s.len() < 3 || s[0] != 102 || s[1] != 95 { return false; }
+    let i = digits(&s,2);
+    i > 2 && same(&s[i..s.len()],&suffix)
+}
+pub fn define(s: &[u8], n: &mut Names, k: usize, from: usize, to: usize) -> bool {
+    if k >= 240 || n.end[k] != 0 || !temporary(&s[from..to]) { return false; }
+    for m in 0usize..240 {
+        if n.end[m] != 0 && same(&s[n.at[m]..n.end[m]],&s[from..to]) { return false; }
+    }
+    n.at[k] = from;
+    n.end[k] = to;
+    true
+}
+fn bind(s: &[u8], n: &mut Names, k: usize, from: usize, to: usize) -> bool {
+    if n.end[k] != 0 { return same(&s[n.at[k]..n.end[k]],&s[from..to]); }
+    n.at[k] = from;
+    n.end[k] = to;
+    true
+}
+// Store only the numeric suffix. The record declaration and its storage
+// have different prefixes but must refer to the same generated type.
+fn record(s: &[u8], n: &mut Names, k: usize, from: usize, to: usize, prefix: &[u8]) -> bool {
+    let i = from+prefix.len();
+    if i >= to || !same(&s[from..i],&prefix) || digits(&s[0..to],i) != to { return false; }
+    let other = 249-(k-248);
+    if n.end[other] != 0 && same(&s[n.at[other]..n.end[other]],&s[i..to]) { return false; }
+    bind(&s,&mut n,k,i,to)
+}
+pub fn agree(s: &[u8], n: &mut Names, from: usize, to: usize, word: &[u8]) -> bool {
+    let c = word[0];
+    if c == 88 {
+        if same(&word,b"Xstorage") { return record(&s,&mut n,248,from,to,b"storage_"); }
+        if same(&word,b"Xclear") { return record(&s,&mut n,249,from,to,b"storage_"); }
+        let mut k = 240usize;
+        if same(&word,b"Xrun") { k = 241; }
+        else if same(&word,b"Xinitialize") { k = 242; }
+        else if same(&word,b"Xprimitives") { k = 243; }
+        else if same(&word,b"Xskip") { k = 244; }
+        else if same(&word,b"Xdeclaration") { k = 245; }
+        else if same(&word,b"Xdecimal") { k = 246; }
+        else if same(&word,b"Xdescribe") { k = 247; }
+        else if !same(&word,b"Xsame") { return false; }
+        if to-from < 5 || s[from] != 102 || s[from+1] != 95 { return false; }
+        let j = digits(&s[0..to],from+2);
+        if j == from+2 || j == to || s[j] != 95 || !same(&s[j+1..to],&word[1..word.len()]) { return false; }
+        return bind(&s,&mut n,k,from,to);
+    }
+    if same(&word,b"Rarena") { return record(&s,&mut n,248,from,to,b"m_record_"); }
+    if same(&word,b"Rreader") { return record(&s,&mut n,249,from,to,b"m_record_"); }
+    if (c == 68 || c == 84 || c == 76) && word.len() > 1 && digits(&word,1) == word.len() {
+        let mut k = 0usize;
+        for i in 1usize..word.len() { k = 10*k+((word[i]-48) as usize); }
+        if k >= 240 { return false; }
+        if c == 68 { return define(&s,&mut n,k,from,to); }
+        if c == 76 {
+            if to-from <= 5 || !same(&s[from..from+5],b"list_") { return false; }
+            if n.end[k] == 0 { return define(&s,&mut n,k,from+5,to); }
+            return same(&s[n.at[k]..n.end[k]],&s[from+5..to]);
+        }
+        return n.end[k] != 0 && same(&s[n.at[k]..n.end[k]],&s[from..to]);
+    }
+    same(&word,&s[from..to])
+}
+// A failed match leaves the cursor in place. Alternatives never contain
+// a defining placeholder, so they cannot leave a partial binding.
+pub fn eat(s: &[u8], p: &mut Scan, n: &mut Names, pattern: &[u8]) -> bool {
+    let mut q = Scan { at: 0 };
+    let mut w = Scan { at: p.at };
+    while q.at < pattern.len() {
+        let mut i = 0usize;
+        let mut j = 0usize;
+        match lex(&pattern,&mut q) { Some(v) => { i = v; }, None => { return false; }, }
+        match lex(&s,&mut w) { Some(v) => { j = v; }, None => { return false; }, }
+        if !agree(&s,&mut n,j,w.at,&pattern[i..q.at]) { return false; }
+    }
+    p.at = w.at;
+    true
+}
+pub fn number(s: &[u8], p: &mut Scan, suffix: &[u8]) -> Option<usize> {
+    let i = lex(&s,&mut p)?;
+    let j = digits(&s[0..p.at],i);
+    if j == i || j-i > 9 || !same(&s[j..p.at],&suffix) { return None; }
+    // A leading zero would select octal.
+    if s[i] == 48 && j != i+1 { return None; }
+    let mut v = 0usize;
+    for k in i..j { v = 10*v+((s[k]-48) as usize); }
+    Some(v)
+}
+
+// Directives occupy a whole line. Only conditionals, plain includes and
+// macro definitions occur in generated code.
+pub struct Shape {
+    pub depth: usize, pub cond: usize, pub stack: [usize;8], pub literal: usize, pub words: usize, pub rename: usize, pub entries: usize,
+}
+pub fn opening(s: &[u8], at: usize) -> bool {
+    let mut i = at;
+    while i > 0 && (s[i-1] == 32 || s[i-1] == 9) { i -= 1; }
+    i == 0 || s[i-1] == 10
+}
+pub fn line(s: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < s.len() && s[i] != 10 { i += 1; }
+    i
+}
+pub fn directive(s: &[u8], p: &mut Scan, n: &mut Names, text: &[u8]) -> bool {
+    let mut w = Scan { at: p.at };
+    if gap(&s,&mut w) == None || w.at == s.len() || s[w.at] != 35 || !opening(&s,w.at) { return false; }
+    let end = line(&s,w.at);
+    if !eat(&s,&mut w,&mut n,&text) || w.at > end { return false; }
+    while w.at < end {
+        if s[w.at] != 32 && s[w.at] != 9 { return false; }
+        w.at += 1;
+    }
+    p.at = end;
+    true
+}
+// These can rename or replace a symbol without mentioning its token.
+pub fn indirect(s: &[u8]) -> bool {
+    same(&s,b"_Pragma") || same(&s,b"asm") || same(&s,b"__asm") || same(&s,b"__asm__")
+        || same(&s,b"__attribute__") || same(&s,b"__attribute")
+}
+// Skip one directive, checking that it is confined to its line.
+pub fn pass(s: &[u8], p: &mut Scan) -> Option<()> {
+    if !opening(&s,p.at) { return None; }
+    let end = line(&s,p.at);
+    while p.at < end {
+        gap(&s[0..end],&mut p)?;
+        if p.at < end {
+            let i = lex(&s[0..end],&mut p)?;
+            if indirect(&s[i..p.at]) { return None; }
+        }
+    }
+    Some(())
+}
+pub fn control(s: &[u8], p: &mut Scan, n: &mut Names, a: &mut Shape) -> Option<()> {
+    let start = p.at;
+    let mut w = Scan { at: start };
+    pass(&s,&mut p)?;
+    if directive(&s,&mut w,&mut n,b"#define f_main mk_main") {
+        if a.rename != 0 || a.cond != 0 || a.depth != 0 { return None; }
+        a.rename = 1;
+        return Some(());
+    }
+    if directive(&s,&mut w,&mut n,b"#undef f_main") {
+        if a.rename != 1 || a.cond != 0 || a.depth != 0 { return None; }
+        a.rename = 2;
+        return Some(());
+    }
+    if directive(&s,&mut w,&mut n,b"#define LIT(s) ((m_slice){(const m_u8 *)(s),sizeof(s)-1})") {
+        // A space before the parameter list would make an object macro.
+        w.at = start;
+        if !eat(&s,&mut w,&mut n,b"#define LIT") || s[w.at] != 40 { return None; }
+        if a.literal != 0 || a.cond != 0 || a.depth != 0 { return None; }
+        a.literal = start;
+        return Some(());
+    }
+    if directive(&s,&mut w,&mut n,b"#define WORDS(s) ((m_words){(s).data,(s).len})") {
+        w.at = start;
+        if !eat(&s,&mut w,&mut n,b"#define WORDS") || s[w.at] != 40 { return None; }
+        if a.words != 0 || a.cond != 0 || a.depth != 0 { return None; }
+        a.words = start;
+        return Some(());
+    }
+    if eat(&s,&mut w,&mut n,b"#ifdef") || eat(&s,&mut w,&mut n,b"#ifndef") || eat(&s,&mut w,&mut n,b"#if") {
+        if a.cond == 8 { return None; }
+        a.stack[a.cond] = a.depth;
+        a.cond += 1;
+        return Some(());
+    }
+    if directive(&s,&mut w,&mut n,b"#else") {
+        if a.cond == 0 || a.stack[a.cond-1] != a.depth { return None; }
+        return Some(());
+    }
+    if directive(&s,&mut w,&mut n,b"#endif") {
+        if a.cond == 0 || a.stack[a.cond-1] != a.depth { return None; }
+        a.cond -= 1;
+        return Some(());
+    }
+    if eat(&s,&mut w,&mut n,b"#include <") { return Some(()); }
+    if !eat(&s,&mut w,&mut n,b"#define") && !eat(&s,&mut w,&mut n,b"#undef") { return None; }
+    let i = lex(&s,&mut w)?;
+    if same(&s[i..w.at],b"LIT") || same(&s[i..w.at],b"WORDS") { return None; }
+    // Neither the name nor the replacement may mention the entry point.
+    w.at = i;
+    while w.at < p.at {
+        let j = lex(&s,&mut w)?;
+        if same(&s[j..w.at],b"f_main") { return None; }
+    }
+    Some(())
+}
+// Check the complete token stream once. Every branch of a conditional
+// has balanced braces, so the later scans can ignore which one is live.
+pub fn shape(s: &[u8], n: &mut Names, a: &mut Shape) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 { control(&s,&mut p,&mut n,&mut a)?; }
+        else {
+            let i = lex(&s,&mut p)?;
+            if s[i] == 35 || indirect(&s[i..p.at]) { return None; }
+            if function(&s[i..p.at],b"_run") && !agree(&s,&mut n,i,p.at,b"Xrun") { return None; }
+            if function(&s[i..p.at],b"_skip") && !agree(&s,&mut n,i,p.at,b"Xskip") { return None; }
+            if s[i] == 123 { a.depth += 1; }
+            if s[i] == 125 {
+                if a.depth == 0 { return None; }
+                a.depth -= 1;
+            }
+            // The integer runtime has its own renamed, empty main.
+            if a.rename != 1 && same(&s[i..p.at],b"f_main") { a.entries += 1; }
+        }
+    }
+    if a.depth != 0 || a.cond != 0 || a.literal == 0 || a.words == 0 || a.rename == 1 || a.entries != 3 { return None; }
+    Some(())
+}
+
+pub struct Spans { pub from: [usize;64], pub to: [usize;64], pub count: usize }
+pub fn keep(a: &mut Spans, from: usize, to: usize) -> Option<()> {
+    if a.count == 64 { return None; }
+    a.from[a.count] = from;
+    a.to[a.count] = to;
+    a.count += 1;
+    Some(())
+}
+// Find the only external declaration starting with this pattern, outside
+// all conditionals. Return the position following the pattern.
+pub fn once(s: &[u8], n: &mut Names, a: &mut Spans, pattern: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut cond = 0usize;
+    let mut fresh = true;
+    let mut from = 0usize;
+    let mut to = 0usize;
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 {
+            let mut w = Scan { at: p.at };
+            if eat(&s,&mut w,&mut n,b"#endif") { cond -= 1; }
+            else if eat(&s,&mut w,&mut n,b"#ifdef") || eat(&s,&mut w,&mut n,b"#ifndef")
+                || eat(&s,&mut w,&mut n,b"#if") { cond += 1; }
+            // A directive may sit between a specifier and its declarator.
+            pass(&s,&mut p)?;
+        } else {
+            if fresh {
+                let mut w = Scan { at: p.at };
+                if eat(&s,&mut w,&mut n,&pattern) {
+                    if to != 0 || cond != 0 { return None; }
+                    from = p.at;
+                    to = w.at;
+                }
+            }
+            let i = lex(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 { depth -= 1; }
+            fresh = depth == 0 && (s[i] == 59 || s[i] == 125);
+        }
+    }
+    if to == 0 { return None; }
+    keep(&mut a,from,to)?;
+    Some(to)
+}
+// Count a function's name outside all bodies. One prototype and one
+// definition leave no room for an alias or an assembler label.
+pub fn mentions(s: &[u8], from: usize, to: usize) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut count = 0usize;
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 { pass(&s,&mut p)?; }
+        else {
+            let i = lex(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 { depth -= 1; }
+            if depth == 0 && same(&s[i..p.at],&s[from..to]) { count += 1; }
+        }
+    }
+    Some(count)
+}
+// No other macro may be named by a token of the recognized text. LIT, WORDS and
+// the renamed runtime main were checked exactly by control.
+pub fn hygiene(s: &[u8], n: &mut Names, a: &Spans) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 {
+            let mut w = Scan { at: p.at };
+            if eat(&s,&mut w,&mut n,b"#define") || eat(&s,&mut w,&mut n,b"#undef") {
+                let i = lex(&s,&mut w)?;
+                if !same(&s[i..w.at],b"LIT") && !same(&s[i..w.at],b"WORDS") && !same(&s[i..w.at],b"f_main") {
+                    for k in 0usize..a.count {
+                        let mut q = Scan { at: a.from[k] };
+                        while q.at < a.to[k] {
+                            let j = lex(&s,&mut q)?;
+                            if same(&s[i..w.at],&s[j..q.at]) { return None; }
+                        }
+                    }
+                }
+            }
+            pass(&s,&mut p)?;
+        } else { lex(&s,&mut p)?; }
+    }
+    Some(())
+}
+

@@ -1,0 +1,279 @@
+// RFC 6455 frames and one side of a connection, written from the RFC. The
+// first failure on a connection is printed and marks it bad. Later calls on
+// a bad connection do nothing, so a case is a plain list of steps.
+use link::receive;
+use link::send;
+use link::dropped;
+use link::WAIT_MS;
+use text::append;
+
+pub const FIN: u8 = 128;
+pub const RSV1: u8 = 64;
+pub const RSV2: u8 = 32;
+pub const RSV3: u8 = 16;
+
+pub struct Conn {
+    pub h: i64,
+    /// A client masks its frames.
+    client: bool,
+    input: Vec<u8>,
+    at: usize,
+    pub bad: bool,
+}
+
+pub struct Frame {
+    pub first: u8,
+    pub masked: bool,
+    pub mask: [u8; 4],
+    pub data: Vec<u8>,
+}
+
+/// A whole message or one control frame.
+pub struct Message {
+    pub op: u8,
+    pub data: Vec<u8>,
+    pub frames: usize,
+}
+
+/// Append one frame. A width of 16 or 64 forces that length field, and zero
+/// picks the shortest one.
+pub fn put(out: &mut Vec<u8>, first: u8, data: &[u8], masked: bool, width: u8) uses alloc, rand {
+    let n = data.len();
+    let room = vec_try_reserve(&mut out, n + 14);
+    assert room;
+    vec_push(&mut out, first);
+    let bit = if masked { 128u8 } else { 0u8 };
+    let mut bytes = 0usize;
+    if width == 0 && n < 126 {
+        vec_push(&mut out, bit + (n as u8));
+    } else if width == 16 || (width == 0 && n < 65536) {
+        vec_push(&mut out, bit + 126);
+        bytes = 2;
+    } else {
+        vec_push(&mut out, bit + 127);
+        bytes = 8;
+    }
+    while bytes > 0
+        decreases bytes
+    {
+        bytes -= 1;
+        let shift = 8 * (bytes as u32);
+        vec_push(&mut out, (((n as u64) >> shift) % 256) as u8);
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        let drawn = os_random(&mut mask, 4);
+        assert drawn >= 0;
+        for i in 0usize..4 { vec_push(&mut out, mask[i]); }
+    }
+    for i in 0usize..n { vec_push(&mut out, data[i] ^ mask[i % 4]); }
+}
+
+/// One frame in its own buffer.
+pub fn frame(first: u8, data: &[u8], masked: bool) -> Vec<u8> uses alloc, rand {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, first, &data, masked, 0);
+    return out;
+}
+
+/// A connection on an open handle. `input` holds bytes already received.
+pub fn conn(h: i64, client: bool, input: Vec<u8>) -> Conn {
+    return Conn { h: h, client: client, input: input, at: 0, bad: false };
+}
+
+/// Report a failed check inside the current case's line.
+pub fn wrong(c: &mut Conn, text: &[u8]) uses io {
+    if !c.bad {
+        print_str("\t!");
+        print_bytes(&text);
+    }
+    c.bad = true;
+}
+
+fn wrong_number(c: &mut Conn, text: &[u8], n: i64) uses io {
+    if c.bad { return; }
+    wrong(&mut c, &text);
+    print_str(" ");
+    print_int(n);
+}
+
+pub fn transmit(c: &mut Conn, wire: &[u8]) uses io, net, time {
+    if c.bad { return; }
+    let status = send(c.h, &wire);
+    if status < 0 { wrong_number(&mut c, b"send failed", status); }
+}
+
+/// Send bytes that the other side may refuse before it has read them all.
+/// It closes then, and its close frame is still in our buffer.
+pub fn attempt(c: &mut Conn, wire: &[u8]) uses io, net, time {
+    if c.bad { return; }
+    let status = send(c.h, &wire);
+    let refused = dropped(status);
+    if status < 0 && !refused { wrong_number(&mut c, b"send failed", status); }
+}
+
+/// Send bytes in pieces of `size`, or at once when `size` is zero.
+pub fn transmit_pieces(c: &mut Conn, wire: &[u8], size: usize) uses io, net, time {
+    if size == 0 {
+        transmit(&mut c, &wire);
+        return;
+    }
+    let mut at = 0usize;
+    while at < wire.len() && !c.bad
+        decreases wire.len() - at
+    {
+        let end = if wire.len() - at > size { at + size } else { wire.len() };
+        transmit(&mut c, &wire[at..end]);
+        at = end;
+    }
+}
+
+pub fn send_frame(c: &mut Conn, first: u8, data: &[u8]) uses io, alloc, net, time, rand {
+    let wire = frame(first, &data, c.client);
+    transmit(&mut c, &wire);
+}
+
+/// A close payload: a code and a reason.
+pub fn closing(code: usize, reason: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, 2 + reason.len());
+    assert room;
+    vec_push(&mut out, (code / 256) as u8);
+    vec_push(&mut out, (code % 256) as u8);
+    vec_extend_from_slice(&mut out, &reason);
+    return out;
+}
+
+pub fn send_close(c: &mut Conn, code: usize, reason: &[u8]) uses io, alloc, net, time, rand {
+    let data = closing(code, &reason);
+    send_frame(&mut c, FIN + 8, &data);
+}
+
+fn need(c: &mut Conn, n: usize) -> bool uses io, alloc, net, time {
+    while !c.bad && c.input.len() - c.at < n {
+        let got = receive(c.h, &mut c.input, WAIT_MS);
+        if got <= 0 { wrong_number(&mut c, b"no complete frame", got); }
+    }
+    !c.bad
+}
+
+/// Read one frame and remove its mask. A bad connection gives an empty frame.
+pub fn read_frame(c: &mut Conn) -> Frame uses io, alloc, net, time {
+    let mut out: Vec<u8> = vec_new();
+    let mut mask = [0u8; 4];
+    let started = need(&mut c, 2);
+    if !started { return Frame { first: 0, masked: false, mask: mask, data: out }; }
+    let first = c.input[c.at];
+    let second = c.input[c.at + 1];
+    let masked = second >= 128;
+    let mut n = (second % 128) as usize;
+    let mut head = 2usize;
+    if n == 126 { head = 4; }
+    if n == 127 { head = 10; }
+    let sized = need(&mut c, head);
+    if !sized { return Frame { first: first, masked: masked, mask: mask, data: out }; }
+    if head > 2 { n = 0; }
+    for i in 2usize..head {
+        if n >= 16777216 { wrong(&mut c, b"frame too long"); n = 0; }
+        n = n * 256 + (c.input[c.at + i] as usize);
+    }
+    let start = if masked { head + 4 } else { head };
+    let whole = need(&mut c, start + n);
+    if !whole { return Frame { first: first, masked: masked, mask: mask, data: out }; }
+    if masked {
+        for i in 0usize..4 { mask[i] = c.input[c.at + head + i]; }
+    }
+    let room = vec_try_reserve(&mut out, n);
+    assert room;
+    let from = c.at + start;
+    for i in 0usize..n { vec_push(&mut out, c.input[from + i] ^ mask[i % 4]); }
+    c.at = from + n;
+    return Frame { first: first, masked: masked, mask: mask, data: out };
+}
+
+/// Read frames up to a complete data message or a control frame. A server
+/// must not mask its frames, and nobody sets a reserved bit.
+pub fn read_message(c: &mut Conn) -> Message uses io, alloc, net, time {
+    let mut op = 0u8;
+    let mut data: Vec<u8> = vec_new();
+    let mut frames = 0usize;
+    while !c.bad {
+        let f = read_frame(&mut c);
+        if c.bad { break; }
+        frames += 1;
+        if f.masked { wrong(&mut c, b"masked server frame"); }
+        if f.first / 16 % 8 != 0 { wrong(&mut c, b"reserved bit set"); }
+        let kind = f.first % 16;
+        if kind >= 8 {
+            let mut control: Vec<u8> = vec_new();
+            append(&mut control, &f.data);
+            return Message { op: kind, data: control, frames: frames };
+        }
+        if frames == 1 { op = kind; }
+        append(&mut data, &f.data);
+        if f.first >= FIN { return Message { op: op, data: data, frames: frames }; }
+    }
+    return Message { op: op, data: data, frames: frames };
+}
+
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    true
+}
+
+/// The next message must have this type and content. Return its frame count.
+pub fn expect(c: &mut Conn, op: u8, data: &[u8]) -> usize uses io, alloc, net, time {
+    let m = read_message(&mut c);
+    if c.bad { return 0; }
+    let equal = same(&m.data, &data);
+    if m.op != op || !equal { wrong_number(&mut c, b"unexpected message of type", m.op as i64); }
+    m.frames
+}
+
+/// The code of a close payload. An empty payload has code zero.
+pub fn close_code(data: &[u8]) -> usize {
+    if data.len() < 2 { return 0; }
+    (data[0] as usize) * 256 + (data[1] as usize)
+}
+
+/// The other side must end the stream with nothing more to read. A side
+/// that closes with our later frames unread makes its kernel send a reset,
+/// which counts only when `reset` is set.
+pub fn expect_end(c: &mut Conn, reset: bool) uses io, alloc, net, time {
+    if c.bad { return; }
+    if c.input.len() != c.at {
+        wrong(&mut c, b"bytes after the last frame");
+        return;
+    }
+    let got = receive(c.h, &mut c.input, WAIT_MS);
+    let cut = dropped(got);
+    if got != 0 && !(reset && cut) { wrong_number(&mut c, b"stream did not end", got); }
+}
+
+/// The next message must be a close with this code, and then the stream ends.
+pub fn expect_failure(c: &mut Conn, code: usize) uses io, alloc, net, time {
+    let m = read_message(&mut c);
+    if c.bad { return; }
+    let got = close_code(&m.data);
+    if m.op != 8 || got != code {
+        wrong_number(&mut c, b"unexpected close code", got as i64);
+        return;
+    }
+    expect_end(&mut c, true);
+}
+
+pub fn finish(c: &Conn) uses net {
+    if c.h >= 0 { let closed = os_net_close(c.h); }
+}
+
+/// These exact bytes come next.
+pub fn expect_bytes(c: &mut Conn, data: &[u8]) uses io, alloc, net, time {
+    let whole = need(&mut c, data.len());
+    if !whole { return; }
+    let equal = same(&c.input[c.at..c.at + data.len()], &data);
+    if !equal { wrong(&mut c, b"unexpected bytes"); }
+    c.at += data.len();
+}

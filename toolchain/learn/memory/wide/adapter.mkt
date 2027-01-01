@@ -1,0 +1,63 @@
+// Response memory makes additional teacher queries after the common training pass.
+use data::Layout;
+use model::Model;
+
+pub struct Fitted { memory: Model }
+
+fn failure(status: usize, queries: usize) uses alloc, io {
+    eprint_bytes(b"memory fit failed during ");
+    if status == cache::TEACHER { eprint_bytes(b"teacher query"); }
+    else if status == cache::RANGE { eprint_bytes(b"teacher output range check"); }
+    else if status == cache::BUDGET { eprint_bytes(b"region query budget check"); }
+    else if status == cache::DEPTH { eprint_bytes(b"region depth check"); }
+    else if status == memory::INVALID { eprint_bytes(b"training data check"); }
+    else if status == memory::FIELD_LIMIT { eprint_bytes(b"field query budget check"); }
+    else if status == memory::INCONSISTENT { eprint_bytes(b"field bisection"); }
+    else if status == memory::TRAINING { eprint_bytes(b"training replay"); }
+    else if status == memory::INTERVENTION { eprint_bytes(b"intervention replay"); }
+    else if status == memory::REGION { eprint_bytes(b"region replay"); }
+    else if status == memory::REPLAY { eprint_bytes(b"field replay"); }
+    else { eprint_bytes(b"region construction"); }
+    eprint_bytes(b" after ");
+    data::diagnostic(queries as u64);
+    eprint_bytes(b" queries\n");
+}
+
+pub fn allowed(l: &Layout, samples: usize) -> bool { data::valid(&l,samples) }
+
+fn fit_memory(l: &Layout, rows: &[u64], labels: &[u64]) -> Option<Model> uses alloc, io {
+    let mut t = oracle::Teacher { calls: 0 };
+    let mut info = memory::report();
+    let fitted = memory::learn(&rows, &l.widths, &labels, l.output, &mut t, &mut info);
+    if info.status != cache::OK {
+        failure(info.status, info.calls);
+        return None;
+    }
+    if info.calls != t.calls {
+        eprint_bytes(b"memory fit query count mismatch\n");
+        return None;
+    }
+    fitted
+}
+
+pub fn train(l: &Layout, rows: &[u64], labels: &[u64]) -> Option<Fitted> uses alloc, io {
+    let m = fit_memory(&l,&rows,&labels)?;
+    let fit = Fitted { memory: m };
+    Some(fit)
+}
+
+pub fn workspace(f: &Fitted) -> Vec<u64> uses alloc {
+    model::workspace(&f.memory)
+}
+
+pub fn predict(f: &Fitted, row: &[u64], work: &mut [u64]) -> Option<u64> {
+    model::evaluate(&f.memory,&row,false,&mut work)
+}
+
+pub fn parameters(f: &Fitted, samples: usize, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    report::parameters(&f.memory,samples,&l.widths,&l.display,&l.names)
+}
+
+pub fn body(f: &Fitted, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    projections::body(&f.memory,&l)
+}

@@ -1,0 +1,517 @@
+// Rewrite a verified trace as a graph of values. A node denotes one
+// definition of a register. Inputs occupy the initial nodes. Only
+// lower-numbered nodes may supply either operand of a replacement.
+const MAX: usize = 2048;
+
+struct Graph {
+    value: [u64;2048],
+    op: [u8;2048],
+    a: [usize;2048],
+    b: [usize;2048],
+    goal: [usize;2048],
+    refs: [usize;2048],
+    extra: [u64;2048],
+    lookup: [usize;4096],
+    n: usize,
+    inputs: usize,
+}
+
+// Index one-step expressions using early values, including the generated
+// dictionary. Pack two ten-bit indices and one opcode per expression.
+struct Pairs {
+    keys: [u64;16384],
+    path: [u64;16384],
+}
+
+fn hash_pair(x: u64) -> usize { ((x *% 11400714819323198485u64) >> 50) as usize }
+
+fn add(t: &mut Pairs, x: u64, a: usize, b: usize, op: u64) {
+    let mut h = hash_pair(x);
+    while t.keys[h] != 0 {
+        if t.keys[h] == x { return; }
+        h = (h+1)%16384;
+    }
+    t.keys[h] = x;
+    t.path[h] = (op << 20) | ((a as u64) << 10) | (b as u64);
+}
+
+fn build(g: &Graph, limit: u64, t: &mut Pairs) {
+    let mut indices = [0usize;72];
+    let mut n = 0usize;
+    for i in 0usize..g.n {
+        if i >= 1024 { break; }
+        if g.value[i] > 100000000 { continue; }
+        indices[n] = i;
+        n += 1;
+        if n == 72 { break; }
+    }
+    // At most 4*72*73/2 = 10,512 entries in 16,384 slots.
+    for i in 0usize..n {
+        for j in 0usize..i+1 {
+            let mut a = indices[i];
+            let mut b = indices[j];
+            if g.value[a] < g.value[b] { a = indices[j]; b = indices[i]; }
+            let u = g.value[a]; let v = g.value[b];
+            if u+v <= limit { add(&mut t,u+v,a,b,43); }
+            if u > v { add(&mut t,u-v,a,b,45); }
+            if u*v <= limit { add(&mut t,u*v,a,b,42); }
+            if u%v == 0 { add(&mut t,u/v,a,b,47); }
+        }
+    }
+}
+
+fn pair(g: &Graph, t: &Pairs, before: usize, x: u64) -> u64 {
+    let mut h = hash_pair(x);
+    while t.keys[h] != 0 {
+        if t.keys[h] == x {
+            let link = t.path[h];
+            let a = ((link >> 10)&1023) as usize;
+            let b = (link&1023) as usize;
+            if available(&g,a,before) && available(&g,b,before) { return link; }
+            return 0;
+        }
+        h = (h+1)%16384;
+    }
+    0
+}
+
+fn index(x: u64) -> usize { ((x *% 11400714819323198485u64) >> 52) as usize }
+
+fn wanted(goals: &[u64], x: u64) -> bool {
+    let mut a = 0usize;
+    let mut b = goals.len();
+    while a < b {
+        let mid = (a+b)/2;
+        if goals[mid] == x { return true; }
+        if goals[mid] > x { b = mid; } else { a = mid+1; }
+    }
+    false
+}
+
+// Replay has already checked all registers, arithmetic and limits.
+fn read(g: &mut Graph, start: &[u64], goals: &[u64], code: &[u8]) {
+    let mut source = [0usize;48];
+    for i in 0usize..g.n {
+        if i < start.len() {
+            g.value[i] = start[i];
+            source[i] = i;
+        } else {
+            let p = 4*(i-start.len());
+            let a = source[code[p+1] as usize];
+            let b = source[code[p+2] as usize];
+            source[code[p+3] as usize] = i;
+            g.a[i] = a; g.b[i] = b; g.op[i] = code[p];
+            g.refs[a] += 1; g.refs[b] += 1;
+            let x = g.value[a]; let y = g.value[b];
+            if code[p] == 42 { g.value[i] = x*y; }
+            else if code[p] == 43 { g.value[i] = x+y; }
+            else if code[p] == 45 { g.value[i] = x-y; }
+            else { g.value[i] = x/y; }
+        }
+        let v = g.value[i];
+        let mut h = index(v);
+        let mut first = true;
+        while g.lookup[h] != 0 {
+            if g.value[g.lookup[h]-1] == v { first = false; }
+            h = (h+1)%4096;
+        }
+        g.lookup[h] = i+1;
+        if first && wanted(&goals,v) { g.goal[i] = 1; g.refs[i] += 1; }
+    }
+}
+
+fn available(g: &Graph, i: usize, before: usize) -> bool {
+    i < g.inputs || (i < before && g.refs[i] != 0)
+}
+
+fn find(g: &Graph, before: usize, x: u64) -> usize {
+    let mut h = index(x);
+    while g.lookup[h] != 0 {
+        let i = g.lookup[h]-1;
+        if g.value[i] == x && available(&g,i,before) { return i; }
+        h = (h+1)%4096;
+    }
+    MAX
+}
+
+// Removing both arcs temporarily identifies the live values independent
+// of this node. The descending traversal guarantees all ancestors still
+// have the original two arcs. Restore all counts if the rewrite fails.
+fn detach(g: &mut Graph, i: usize, removed: &mut [usize]) -> usize {
+    let mut n = 2usize;
+    removed[0] = g.a[i];
+    removed[1] = g.b[i];
+    let mut p = 0usize;
+    while p < n {
+        let j = removed[p];
+        p += 1;
+        g.refs[j] -= 1;
+        if g.refs[j] == 0 && j >= g.inputs {
+            removed[n] = g.a[j];
+            removed[n+1] = g.b[j];
+            n += 2;
+        }
+    }
+    n
+}
+
+// Try all four arithmetic operations, including both operand orders
+// for subtraction and exact division. Zero denotes an alias.
+fn shortcut(g: &mut Graph, i: usize, limit: u64) -> bool {
+    let x = g.value[i];
+    let same = find(&g,i,x);
+    if same < MAX {
+        g.op[i] = 0; g.a[i] = same; g.refs[same] += 1;
+        return true;
+    }
+    for k in 0usize..i {
+        let j = i-1-k;
+        if !available(&g,j,i) { continue; }
+        let v = g.value[j];
+        let mut b = MAX;
+        let mut op = 43u8;
+        let mut flip = false;
+        if x > v { b = find(&g,i,x-v); }
+        if b == MAX && x < v { b = find(&g,i,v-x); op = 45; }
+        if b == MAX && x+v <= limit { b = find(&g,i,x+v); op = 45; flip = true; }
+        if b == MAX && x%v == 0 { b = find(&g,i,x/v); op = 42; flip = false; }
+        if b == MAX && v%x == 0 { b = find(&g,i,v/x); op = 47; flip = false; }
+        if b == MAX && x <= limit/v { b = find(&g,i,x*v); op = 47; flip = true; }
+        if b != MAX {
+            g.a[i] = if flip { b } else { j };
+            g.b[i] = if flip { j } else { b };
+            g.op[i] = op;
+            g.refs[b] += 1; g.refs[j] += 1;
+            return true;
+        }
+    }
+    false
+}
+
+fn double(g: &mut Graph, t: &Pairs, i: usize, limit: u64) -> bool {
+    let x = g.value[i];
+    for k in 0usize..i {
+        let j = i-1-k;
+        if !available(&g,j,i) { continue; }
+        let v = g.value[j];
+        let mut p = 0u64;
+        let mut op = 43u8;
+        let mut flip = false;
+        if x > v { p = pair(&g,&t,i,x-v); }
+        if p == 0 && x < v { p = pair(&g,&t,i,v-x); op = 45; }
+        if p == 0 && x+v <= limit { p = pair(&g,&t,i,x+v); op = 45; flip = true; }
+        if p == 0 && x%v == 0 { p = pair(&g,&t,i,x/v); op = 42; flip = false; }
+        if p == 0 && v%x == 0 { p = pair(&g,&t,i,v/x); op = 47; flip = false; }
+        if p == 0 && x <= limit/v { p = pair(&g,&t,i,x*v); op = 47; flip = true; }
+        if p != 0 {
+            g.extra[i] = p;
+            g.a[i] = if flip { i } else { j };
+            g.b[i] = if flip { j } else { i };
+            g.op[i] = op;
+            g.refs[j] += 1;
+            g.refs[((p >> 10)&1023) as usize] += 1;
+            g.refs[(p&1023) as usize] += 1;
+            return true;
+        }
+    }
+    false
+}
+
+fn simplify(g: &mut Graph, limit: u64, ceiling: u64) {
+    let mut t = Pairs { keys: [0u64;16384], path: [0u64;16384] };
+    build(&g,limit,&mut t);
+    let mut removed = [0usize;2048];
+    for k in g.inputs..g.n {
+        let i = g.n-1-(k-g.inputs);
+        if g.refs[i] == 0 || g.value[i] > ceiling { continue; }
+        let n = detach(&mut g,i,&mut removed);
+        if n > 2 && shortcut(&mut g,i,limit) { continue; }
+        if n > 4 && double(&mut g,&t,i,limit) { continue; }
+        for p in 0usize..n { g.refs[removed[p]] += 1; }
+    }
+}
+
+// Last reads release storage before allocating the destination. If any
+// intermediate needs a 49th register the caller keeps the old program.
+fn assign(g: &Graph, order: &[usize], out: &mut [u8]) -> Option<usize> {
+    let mut uses_left = [0usize;48];
+    let mut reg = [0usize;2048];
+    let mut p = 0usize;
+    for i in 0usize..g.inputs {
+        reg[i] = i;
+        uses_left[i] = g.refs[i]-g.goal[i];
+    }
+    for j in 0usize..order.len() {
+        let i = order[j];
+        if g.refs[i] == 0 { continue; }
+        if g.extra[i] != 0 {
+            let link = g.extra[i];
+            let a = reg[((link >> 10)&1023) as usize];
+            let b = reg[(link&1023) as usize];
+            uses_left[a] -= 1;
+            uses_left[b] -= 1;
+            let mut d = 0usize;
+            while d < 48 && uses_left[d] > 0 { d += 1; }
+            if d == 48 || p+4 > out.len() { return None; }
+            reg[i] = d;
+            uses_left[d] = 1;
+            out[p] = (link >> 20) as u8; out[p+1] = a as u8;
+            out[p+2] = b as u8; out[p+3] = d as u8;
+            p += 4;
+        }
+        let a = reg[g.a[i]];
+        uses_left[a] -= 1;
+        if g.op[i] == 0 {
+            reg[i] = a;
+            uses_left[a] += g.refs[i]-g.goal[i];
+            continue;
+        }
+        let b = reg[g.b[i]];
+        uses_left[b] -= 1;
+        let mut d = 0usize;
+        while d < 48 && uses_left[d] > 0 { d += 1; }
+        if d == 48 || p+4 > out.len() { return None; }
+        reg[i] = d;
+        uses_left[d] = g.refs[i]-g.goal[i];
+        out[p] = g.op[i]; out[p+1] = a as u8;
+        out[p+2] = b as u8; out[p+3] = d as u8;
+        p += 4;
+    }
+    Some(p)
+}
+
+// A long-lived value can prevent allocation in the original write order.
+// Delay the computation of each dependency until the first target using
+// it. The stack is a depth-first traversal with at most three children
+// and strictly decreasing node indices on every descent.
+fn demand(g: &Graph, order: &mut [usize], reverse: bool) -> usize {
+    let mut stack = [0usize;8192];
+    let mut seen = [0u8;2048];
+    let mut size = 0usize;
+    for r in g.inputs..g.n {
+        let root = if reverse { g.n-1-(r-g.inputs) } else { r };
+        if g.goal[root] == 0 { continue; }
+        stack[0] = root;
+        let mut top = 1usize;
+        while top > 0 {
+            let i = stack[top-1];
+            if i < g.inputs || seen[i] == 2 { top -= 1; continue; }
+            if seen[i] == 1 {
+                order[size] = i; size += 1; seen[i] = 2; top -= 1;
+                continue;
+            }
+            seen[i] = 1;
+            if g.a[i] != i { stack[top] = g.a[i]; top += 1; }
+            if g.op[i] != 0 && g.b[i] != i { stack[top] = g.b[i]; top += 1; }
+            let pair = g.extra[i];
+            if pair != 0 {
+                stack[top] = ((pair >> 10)&1023) as usize; top += 1;
+                stack[top] = (pair&1023) as usize; top += 1;
+            }
+        }
+    }
+    size
+}
+
+fn allocate(g: &Graph, out: &mut [u8]) -> Option<usize> {
+    let mut order = [0usize;2048];
+    for i in g.inputs..g.n { order[i-g.inputs] = i; }
+    match assign(&g,&order[0..g.n-g.inputs],&mut out) {
+        Some(n) => { return Some(n); },
+        None => {}
+    }
+    let count = demand(&g,&mut order,false);
+    assign(&g,&order[0..count],&mut out)
+}
+
+// Keep the incumbent on capacity exhaustion or register pressure. Any
+// completed rewrite must pass the independent interpreter before use.
+pub fn shorten(start: &[u64], goals: &[u64], limit: u64, code: &mut [u8]) -> Option<usize> {
+    bounded(&start,&goals,limit,limit,&mut code)
+}
+
+// A cutoff restricts the expensive scan over earlier definitions. It
+// never removes a node directly or weakens verification of any result.
+pub fn bounded(start: &[u64], goals: &[u64], limit: u64, ceiling: u64,
+               code: &mut [u8]) -> Option<usize> {
+    let original = replay::score(&start,&goals,limit,&code)?;
+    let n = original+start.len();
+    if n > 1024 { return Some(original); }
+    let mut g = blank(n,start.len());
+    read(&mut g,&start,&goals,&code);
+    simplify(&mut g,limit,ceiling);
+    let mut out = [0u8;4096];
+    match allocate(&g,&mut out) {
+        None => Some(original),
+        Some(len) => {
+            let cost = replay::score(&start,&goals,limit,&out[0..len])?;
+            if cost >= original { return Some(original); }
+            for i in 0usize..len { code[i] = out[i]; }
+            Some(cost)
+        }
+    }
+}
+
+fn blank(n: usize, inputs: usize) -> Graph {
+    Graph { value: [0u64;2048], op: [0u8;2048], a: [0usize;2048],
+        b: [0usize;2048], goal: [0usize;2048], refs: [0usize;2048],
+        extra: [0u64;2048], lookup: [0usize;4096], n: n, inputs: inputs }
+}
+
+// Preserve each feasible shortening even if another substitution would
+// leave 49 values live. Descending traversal means that detach only
+// touches unmodified ancestors. If neither allocation order works, restore
+// both old arcs, undo the new references and reinstate the detached ones.
+fn incremental(g: &mut Graph, limit: u64, out: &mut [u8]) -> Option<usize> {
+    let mut t = Pairs { keys: [0u64;16384], path: [0u64;16384] };
+    build(&g,limit,&mut t);
+    let mut removed = [0usize;4096];
+    let mut changed = false;
+    for k in g.inputs..g.n {
+        let i = g.n-1-(k-g.inputs);
+        if g.refs[i] == 0 || g.value[i] > 50000000 { continue; }
+        let n = detach(&mut g,i,&mut removed);
+        let original = g.op[i];
+        if (n > 2 && shortcut(&mut g,i,limit)) || (n > 4 && double(&mut g,&t,i,limit)) {
+            match allocate(&g,&mut out) {
+                Some(_) => { changed = true; continue; },
+                None => {}
+            }
+            let a = g.a[i];
+            let b = g.b[i];
+            if a != i { g.refs[a] -= 1; }
+            if g.op[i] != 0 && b != i { g.refs[b] -= 1; }
+            let link = g.extra[i];
+            if link != 0 {
+                g.refs[((link >> 10)&1023) as usize] -= 1;
+                g.refs[(link&1023) as usize] -= 1;
+            }
+            g.extra[i] = 0;
+            g.a[i] = removed[0];
+            g.b[i] = removed[1];
+            g.op[i] = original;
+        }
+        for j in 0usize..n { g.refs[removed[j]] += 1; }
+    }
+    if !changed { return None; }
+    allocate(&g,&mut out)
+}
+
+// An operand that is late in the original program can become available
+// early by visiting the target roots in reverse, still computing each
+// dependency before its first use. Only verified improvements are retained.
+pub fn polish(start: &[u64], goals: &[u64], limit: u64, code: &mut [u8]) -> Option<usize> {
+    let mut best = replay::score(&start,&goals,limit,&code)?;
+    if best+start.len() > MAX { return Some(best); }
+    let mut out = [0u8;8192];
+    for turn in 0usize..2 {
+        let mut g = blank(best+start.len(),start.len());
+        read(&mut g,&start,&goals,&code[0..4*best]);
+        if turn == 1 {
+            let mut order = [0usize;2048];
+            let n = demand(&g,&mut order,true);
+            match assign(&g,&order[0..n],&mut out) {
+                None => { continue; },
+                Some(bytes) => {
+                    let cost = replay::score(&start,&goals,limit,&out[0..bytes])?;
+                    g = blank(cost+start.len(),start.len());
+                    read(&mut g,&start,&goals,&out[0..bytes]);
+                }
+            }
+        }
+        match incremental(&mut g,limit,&mut out) {
+            None => {},
+            Some(bytes) => {
+                let cost = replay::score(&start,&goals,limit,&out[0..bytes])?;
+                if cost >= best { continue; }
+                best = cost;
+                for i in 0usize..bytes { code[i] = out[i]; }
+            }
+        }
+    }
+    Some(best)
+}
+
+#[test]
+fn reverse_dependencies_and_long_traces() {
+    let start = [84u64,7,3,2];
+    let goals = [12u64,24];
+    let mut code = [43u8,1,2,0, 43,0,3,0, 43,0,0,0];
+    assert polish(&start,&goals,84,&mut code) == Some(2usize);
+    assert replay::score(&start,&goals,84,&code[0..8]) == Some(2usize);
+    code[1] = 48;
+    assert polish(&start,&goals,84,&mut code[0..8]) == None;
+    let mut long = [0u8;4104];
+    for i in 0usize..1024 {
+        long[4*i] = 47;
+        long[4*i+3] = 5;
+    }
+    long[4096] = 43; long[4097] = 1; long[4098] = 2;
+    long[4100] = 43; long[4102] = 3;
+    let goal = [12u64];
+    assert polish(&start,&goal,84,&mut long) == Some(1usize);
+    assert replay::score(&start,&goal,84,&long[0..4]) == Some(1usize);
+}
+
+#[test]
+fn exact_division_after_overwrite() {
+    // Original path overwrites the 84 with 10, then makes 12 and 24.
+    // The new path reuses the original 84 for an exact quotient.
+    let start = [84u64,7,3,2];
+    let goals = [12u64,24];
+    let mut path = [43u8,1,2,0, 43,0,3,0, 43,0,0,0];
+    assert shorten(&start,&goals,84,&mut path) == Some(2usize);
+    assert path[0] == 47 && path[1] == 0 && path[2] == 1;
+    assert replay::score(&start,&goals,84,&path[0..8]) == Some(2usize);
+    let wrong = [83u64,7,3,2];
+    assert shorten(&wrong,&goals,84,&mut path[0..8]) == None;
+}
+
+#[test]
+fn two_step_intermediate_and_limits() {
+    let start = [2u64,5];
+    let goal = [12u64];
+    let mut chain = [43u8,0,0,2, 43,2,0,2, 43,2,2,2];
+    assert shorten(&start,&goal,12,&mut chain) == Some(2usize);
+    assert replay::score(&start,&goal,12,&chain[0..8]) == Some(2usize);
+    assert shorten(&start,&goal,11,&mut chain[0..8]) == None;
+    chain[1] = 48;
+    assert shorten(&start,&goal,12,&mut chain[0..8]) == None;
+    assert shorten(&start,&goal,12,&mut chain[0..7]) == None;
+    let one = [1u64];
+    let mut long = [0u8;4096];
+    for i in 0usize..1024 { long[i*4] = 47; }
+    assert shorten(&one,&one,1,&mut long) == Some(1024usize);
+    long[4092] = 88;
+    assert shorten(&one,&one,1,&mut long) == None;
+}
+
+#[test]
+fn varied_register_lifetimes_and_full_banks() {
+    let mut start = [0u64;48];
+    let mut targets = [0u64;16];
+    let mut path = [0u8;16384];
+    let mut state = [81730739u64];
+    for i in 0usize..48 {
+        let step = 1u64 << ((i+4) as u32);
+        for j in 0usize..16 {
+            targets[j] = (j as u64)*step + history::word(&mut state)%step+1;
+        }
+        let limit = targets[15];
+        for j in 0usize..48 { start[j] = history::word(&mut state)%limit+1; }
+        let n = if i%2 == 0 { 1usize } else { 48usize };
+        let radix = 4+(i%25) as u64;
+        match chain::run(&start[0..n],&targets,limit,radix,i%3,i%4 == 1,&mut path) {
+            Some(bytes) => {
+                match shorten(&start[0..n],&targets,limit,&mut path[0..bytes]) {
+                    Some(cost) => {
+                        assert 4*cost <= bytes;
+                        assert replay::score(&start[0..n],&targets,limit,&path[0..4*cost]) == Some(cost);
+                    },
+                    None => { assert false; }
+                }
+            },
+            None => { assert false; }
+        }
+    }
+}

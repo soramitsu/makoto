@@ -1,14 +1,13 @@
 #!/bin/sh
-# Check the independent receipt model against pinned Rust interpreter output.
+# Check the independent receipt model against pinned interpreter output.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/seed_words
+    bin=$dir/seed_words
+    sh "$here/../receipt_build.sh" seed_words "$bin"
 else
     bin=$1
 fi
@@ -34,11 +33,11 @@ reject() {
 base64 -d <"$here/words.b64" >"$dir/words"
 base64 -d <"$here/sample.gz.b64" | gzip -dc >"$dir/sample"
 test "$(digest "$dir/sample")" = 16257faa6fc6a05b8dbb1212de5f09105a259cbed01a18421c83f429c285d7da
-"$bin" inputs "$dir/words" "$here/../seed_probe.rs" >"$dir/copy"
+"$bin" inputs "$dir/words" "$here/../seed_probe.mkt" >"$dir/copy"
 cmp "$dir/copy" "$dir/words"
 reject "different local interpreter" inputs "$dir/words" "$dir/sample"
 printf '\000' | dd of="$dir/copy" bs=1 seek=0 conv=notrunc 2>/dev/null
-reject "wrong generator code" inputs "$dir/copy" "$here/../seed_probe.rs"
+reject "wrong generator code" inputs "$dir/copy" "$here/../seed_probe.mkt"
 cp "$dir/words" "$dir/copy"
 printf '\000' | dd of="$dir/copy" bs=1 seek=532 conv=notrunc 2>/dev/null
 reject "wrong generator literals" edits "$dir/copy"
@@ -97,3 +96,4 @@ printf 'div3 [propext]\ndiv5\ndiv10\n' >"$dir/log"
 "$bin" reader "$dir/sources" "$dir/log" >"$dir/changes"
 test "$(digest "$dir/changes")" = 2315d805852914e3d80b1e6c4c5ba6565f3019e866b1f448f70aa31cbbad7cda
 echo 'seed generator: 1,000,000 receipts and states, 17 execution edits, 19 report edits and 20 reader edits passed'
+bash "$here/../receipt_test.sh" seed "$bin"

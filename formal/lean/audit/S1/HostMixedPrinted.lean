@@ -1,8 +1,8 @@
 import HostMixedRenderRows
 import HostMixedBoundModels
 
-/-! Compare the ordered `text` fields from real_goals.rs and
-    data_goal.rs. The checked identifier supplies the site, class
+/-! Compare the ordered `text` fields from
+    observers/goals.mkt. The checked identifier supplies the site, class
     and ordinal. No parsing of proposed syntax into evidence. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Discharged.Binding.QuestionText
 open Schema Raw.Full Raw.Full.Goal

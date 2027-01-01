@@ -1,0 +1,67 @@
+// makotoc: the compiler driver. It is a part of the package tool, so this
+// program only starts `kamotsu` beside itself with the same arguments, the
+// caller's streams and an argument that names the tool (dr_makotoc).
+
+fn append(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out,words.len());
+    assert room;
+    for i in 0usize..words.len() { vec_push(&mut out,words[i]); }
+}
+
+fn refuse(message: &[u8]) uses io {
+    eprint_bytes(b"makotoc: ");
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+}
+
+// The path of `kamotsu` in the directory of this program, with the same
+// ending. Empty when it cannot be told.
+fn beside() -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let mut out: Vec<u8> = vec_new();
+    let size = host_calls::sys_program(&mut words);
+    if size <= 0 { return out; }
+    let end = size as usize;
+    let mut at = end;
+    while at > 0 && words[at-1] != 47 && words[at-1] != 92 decreases at { at -= 1; }
+    append(&mut out,&words[0..at]);
+    append(&mut out,b"kamotsu");
+    // An ending such as .exe starts at the last point of the name.
+    let mut dot = end;
+    while dot > at && words[dot-1] != 46 decreases dot { dot -= 1; }
+    if dot > at { append(&mut out,&words[dot-1..end]); }
+    out
+}
+
+fn main() uses alloc,env,io {
+    let program = beside();
+    if program.len() == 0 { refuse(b"this program cannot find its own place"); let _never = host_calls::sys_exit(3); return; }
+    let mut c = host::command(&program);
+    host::inherit(&mut c);
+    host::arg(&mut c,b"--makotoc");
+    let mut i = 1usize;
+    let mut more = true;
+    while more {
+        let mut words = [0u8;4096];
+        let size = os_arg(i,&mut words);
+        if size == -2 { more = false; continue; }
+        if size < 0 { refuse(b"an argument is too long"); let _never = host_calls::sys_exit(2); return; }
+        host::arg(&mut c,&words[0..size as usize]);
+        i += 1;
+    }
+    let status = host::pass(&c);
+    if status < 0 {
+        let mut line: Vec<u8> = vec_new();
+        let why = host::message(status);
+        append(&mut line,b"cannot start ");
+        append(&mut line,&program);
+        append(&mut line,b": ");
+        append(&mut line,&why);
+        refuse(&line);
+        let _never = host_calls::sys_exit(3);
+        return;
+    }
+    // A shell reports a program that a signal ended in the same way.
+    let code = if status > 255 { status-128 } else { status };
+    let _never = host_calls::sys_exit(code as i32);
+}

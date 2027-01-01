@@ -1,0 +1,957 @@
+use cmd_integer::put_decimal;
+use cmd_kind::{put_kind, put_value, range};
+use cmd_fields::put_expression;
+use learn_exact_integer::magnitude;
+use learn_exact_model::{Cut, Formula};
+use learn_failure::{closed, cloned, plain, put};
+use ml_text::equal;
+
+#[derive(Copy)]
+enum Mode {
+    /// Executable `BigInt`.
+    Signed,
+    /// Executable `BigUint`. Every operand is nonnegative.
+    Unsigned,
+    /// Mathematical `int`.
+    Spec,
+}
+
+fn put_suffix(m: Mode, b: &mut Buffer)
+    uses alloc
+{
+    match m {
+        Mode::Signed => b.text("BigInt"),
+        Mode::Unsigned => b.text("BigUint"),
+        Mode::Spec => {}
+    }
+}
+
+pub fn signature(inputs: &[Kind], outputs: &[Kind]) -> Result<Signature, Failure> {
+    let n = outputs.len();
+    if n == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut list = Buffer::new();
+    list.byte(40);
+    for i in 0..inputs.len() {
+        let mut name = Buffer::new();
+        name.byte(120);
+        name.uint(i as u64);
+        let name = closed(name)?;
+        if i > 0 {
+            list.text(", ");
+        }
+        list.text(&name);
+        list.text(": ");
+        put_kind(inputs[i], &mut list);
+        put(&mut names, name)?;
+    }
+    list.text(") -> ");
+    let mut returned = Buffer::new();
+    if n > 1 {
+        returned.byte(91);
+    }
+    put_kind(outputs[0], &mut returned);
+    if n > 1 {
+        returned.text("; ");
+        returned.uint(n as u64);
+        returned.byte(93);
+    }
+    let parameters = closed(list)?;
+    let returned = closed(returned)?;
+    Ok(Signature { parameters: parameters, returned: returned, names: names })
+}
+
+fn has(names: &[Vec<u8>], s: &[u8]) -> bool {
+    for i in 0..names.len() {
+        if equal(&names[i], &s) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn fresh(taken: &mut Vec<Vec<u8>>, base: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut name = cloned::<u8>(&base)?;
+    // The names cannot all be taken, so the one after the last round is free.
+    for i in 0..taken.len() {
+        if !has(&taken, &name) {
+            break;
+        }
+        let mut b = Buffer::new();
+        b.text(&base);
+        b.uint((i as u64) +% 2);
+        name = closed(b)?;
+    }
+    let own = cloned::<u8>(&name)?;
+    put(&mut taken, own)?;
+    Ok(name)
+}
+
+/// A private function that divides by one constant.
+struct Quotient {
+    divisor: BigInt,
+    unsigned: bool,
+    name: Vec<u8>,
+}
+
+/// The helpers so far.
+struct Emitter {
+    text: Vec<u8>,
+    names: Vec<Vec<u8>>,
+    quotients: Vec<Quotient>,
+}
+
+/// Append a finished part to the helpers.
+fn add(e: &mut Emitter, part: Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let part = closed(part)?;
+    learn_failure::join::<u8>(&mut e.text, &part)
+}
+
+fn put_path(l: &Layout, i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < l.inputs.paths.len() {
+        b.text(&l.inputs.paths[i]);
+    }
+}
+
+fn kind_at(kinds: &[Kind], i: usize) -> Kind {
+    if i < kinds.len() { kinds[i] } else { Kind::BigInt }
+}
+
+/// Append input `i` as a number.
+fn put_input(l: &Layout, i: usize, m: Mode, b: &mut Buffer)
+    uses alloc
+{
+    let kind = kind_at(&l.inputs.kinds, i);
+    if kind == Kind::Bool {
+        b.text("(if ");
+        put_path(&l, i, &mut b);
+        b.text(" { 1");
+        put_suffix(m, &mut b);
+        b.text(" } else { 0");
+        put_suffix(m, &mut b);
+        b.text(" })");
+        return;
+    }
+    let own = (kind == Kind::BigInt && m == Mode::Signed)
+        || (kind == Kind::BigUint && m == Mode::Unsigned);
+    if own {
+        put_path(&l, i, &mut b);
+        return;
+    }
+    b.byte(40);
+    put_path(&l, i, &mut b);
+    b.text(" as ");
+    if m == Mode::Spec {
+        b.text("int");
+    } else {
+        put_suffix(m, &mut b);
+    }
+    b.byte(41);
+}
+
+/// A signed term. An empty factor stands for the constant one.
+struct Term {
+    scale: BigInt,
+    factor: Vec<u8>,
+}
+
+/// Join signed terms.
+fn put_sum(terms: &[Term], m: Mode, suffix: bool, b: &mut Buffer)
+    uses alloc
+{
+    let mut first = true;
+    for i in 0..terms.len() {
+        let c = terms[i].scale;
+        if c != 0 {
+            if first && c < 0 {
+                b.byte(45);
+            }
+            if !first {
+                if c < 0 {
+                    b.text(" - ");
+                } else {
+                    b.text(" + ");
+                }
+            }
+            if terms[i].factor.len() == 0 {
+                // A lone literal needs its type from the suffix.
+                put_decimal(magnitude(c), &mut b);
+                if first && suffix {
+                    put_suffix(m, &mut b);
+                }
+            } else {
+                if c != 1 && c != -1 {
+                    put_decimal(magnitude(c), &mut b);
+                    b.text(" * ");
+                }
+                b.text(&terms[i].factor);
+            }
+            first = false;
+        }
+    }
+    if first {
+        b.byte(48);
+        if suffix {
+            put_suffix(m, &mut b);
+        }
+    }
+}
+
+/// The product of the inputs with these exponents.
+fn factors(l: &Layout, powers: &[u8], m: Mode) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..powers.len() {
+        for k in 0..powers[i] {
+            if b.data.len() > 0 {
+                b.text(" * ");
+            }
+            put_input(&l, i, m, &mut b);
+        }
+    }
+    closed(b)
+}
+
+fn numerator(l: &Layout, f: &Formula, m: Mode) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut terms: Vec<Term> = vec_new();
+    for i in 0..f.terms.len() {
+        let factor = factors(&l, &f.terms[i].0, m)?;
+        put(&mut terms, Term { scale: f.terms[i].1, factor: factor })?;
+    }
+    put(&mut terms, Term { scale: f.constant, factor: vec_new() })?;
+    let mut b = Buffer::new();
+    put_sum(&terms, m, true, &mut b);
+    closed(b)
+}
+
+/// The name of the function that rounds a quotient toward zero. The prover handles one division
+/// with an opaque dividend much better than one inside a branch.
+fn quotient(
+    e: &mut Emitter,
+    target: &[u8],
+    taken: &mut Vec<Vec<u8>>,
+    divisor: BigInt,
+    unsigned: bool,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    for i in 0..e.quotients.len() {
+        if e.quotients[i].divisor == divisor && e.quotients[i].unsigned == unsigned {
+            let known = cloned::<u8>(&e.quotients[i].name)?;
+            return Ok(known);
+        }
+    }
+    let mut base = Buffer::new();
+    base.text(&target);
+    base.text("_quotient");
+    let base = closed(base)?;
+    let name = fresh(&mut taken, &base)?;
+    let mut d = Buffer::new();
+    put_decimal(divisor, &mut d);
+    let d = closed(d)?;
+    let mut b = Buffer::new();
+    b.text("\nfn ");
+    b.text(&name);
+    if unsigned {
+        b.text("(n: BigUint) -> BigUint\n    ensures result == (n as int) / ");
+        b.text(&d);
+        b.text("\n{\n    n / ");
+        b.text(&d);
+        b.text("\n}\n");
+    } else {
+        b.text("(n: BigInt) -> BigInt\n    ensures result == (if (n as int) >= 0 { (n as int) / ");
+        b.text(&d);
+        b.text(" } else { -((-(n as int)) / ");
+        b.text(&d);
+        b.text(") })\n{\n    if n >= 0 { ((n as BigUint) / ");
+        b.text(&d);
+        b.text(") as BigInt } else { -((((-n) as BigUint) / ");
+        b.text(&d);
+        b.text(") as BigInt) }\n}\n");
+    }
+    add(&mut e, b)?;
+    let own = cloned::<u8>(&name)?;
+    put(&mut e.names, own)?;
+    let own = cloned::<u8>(&name)?;
+    put(&mut e.quotients, Quotient { divisor: divisor, unsigned: unsigned, name: own })?;
+    Ok(name)
+}
+
+/// What the leaves of a tree become.
+#[derive(Copy)]
+struct Style {
+    mode: Mode,
+    /// No operand is negative.
+    natural: bool,
+    /// Every leaf is a constant of the result type, which is printed clamped.
+    constant: bool,
+    kind: Kind,
+}
+
+/// The expression of one formula.
+fn leaf(
+    l: &Layout,
+    target: &[u8],
+    f: &Formula,
+    y: Style,
+    e: &mut Emitter,
+    taken: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if y.constant {
+        let none: [BigInt; 0] = [];
+        let whole = range(y.kind);
+        let n = whole.clamp(f.predict(&none));
+        put_value(y.kind, n, &mut b);
+        if y.mode != Mode::Spec && y.kind != Kind::Bool {
+            put_kind(y.kind, &mut b);
+        }
+        return closed(b);
+    }
+    let n = numerator(&l, &f, y.mode)?;
+    if f.divisor == 1 {
+        return Ok(n);
+    }
+    if y.mode != Mode::Spec {
+        let name = quotient(&mut e, &target, &mut taken, f.divisor, y.mode == Mode::Unsigned)?;
+        b.text(&name);
+        b.byte(40);
+        b.text(&n);
+        b.byte(41);
+        return closed(b);
+    }
+    if y.natural {
+        b.byte(40);
+        b.text(&n);
+        b.text(") / ");
+        put_decimal(f.divisor, &mut b);
+        return closed(b);
+    }
+    b.text("(if ");
+    b.text(&n);
+    b.text(" >= 0 { (");
+    b.text(&n);
+    b.text(") / ");
+    put_decimal(f.divisor, &mut b);
+    b.text(" } else { -((-(");
+    b.text(&n);
+    b.text(")) / ");
+    put_decimal(f.divisor, &mut b);
+    b.text(") })");
+    closed(b)
+}
+
+/// The only input that a cut weighs, if there is one.
+fn lone(c: &Cut) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut count: usize = 0;
+    for i in 0..c.weights.len() {
+        if c.weights[i] != 0 {
+            found = Some(i);
+            count = count +% 1;
+        }
+    }
+    if count == 1 { found } else { None }
+}
+
+/// The condition of a cut and whether it selects the branch above.
+struct Condition {
+    text: Vec<u8>,
+    above: bool,
+}
+
+fn condition(l: &Layout, c: &Cut, m: Mode) -> Result<Condition, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match lone(&c) {
+        Some(i) => {
+            let truth = kind_at(&l.inputs.kinds, i) == Kind::Bool
+                && i < c.weights.len()
+                && c.weights[i] == 1
+                && c.limit == 1;
+            if truth {
+                put_path(&l, i, &mut b);
+                let text = closed(b)?;
+                return Ok(Condition { text: text, above: true });
+            }
+        }
+        None => {}
+    }
+    let mut terms: Vec<Term> = vec_new();
+    for i in 0..c.weights.len() {
+        let mut factor = Buffer::new();
+        put_input(&l, i, m, &mut factor);
+        let factor = closed(factor)?;
+        put(&mut terms, Term { scale: c.weights[i], factor: factor })?;
+    }
+    put_sum(&terms, m, false, &mut b);
+    b.text(" < ");
+    put_decimal(c.limit, &mut b);
+    let text = closed(b)?;
+    Ok(Condition { text: text, above: false })
+}
+
+/// Nested conditionals for the part of the tree from number `k` on.
+fn tree(
+    l: &Layout,
+    target: &[u8],
+    model: &Model,
+    k: usize,
+    y: Style,
+    depth: usize,
+    fuel: usize,
+    e: &mut Emitter,
+    taken: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+    decreases fuel
+{
+    let n = model.branches.len();
+    if k >= n {
+        if k - n >= model.leaves.len() {
+            return Err(plain(Error::Shape));
+        }
+        return leaf(&l, &target, &model.leaves[k - n], y, &mut e, &mut taken);
+    }
+    if fuel == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let c = condition(&l, &model.branches[k].cut, y.mode)?;
+    let left = model.branches[k].below;
+    let right = model.branches[k].above;
+    let below = tree(&l, &target, &model, left, y, depth +% 1, fuel - 1, &mut e, &mut taken)?;
+    let above = tree(&l, &target, &model, right, y, depth +% 1, fuel - 1, &mut e, &mut taken)?;
+    let mut b = Buffer::new();
+    b.text("if ");
+    b.text(&c.text);
+    b.text(" {\n");
+    b.repeat(32, (depth +% 1) *% 4);
+    if c.above {
+        b.text(&above);
+    } else {
+        b.text(&below);
+    }
+    b.byte(10);
+    b.repeat(32, depth *% 4);
+    b.text("} else {\n");
+    b.repeat(32, (depth +% 1) *% 4);
+    if c.above {
+        b.text(&below);
+    } else {
+        b.text(&above);
+    }
+    b.byte(10);
+    b.repeat(32, depth *% 4);
+    b.byte(125);
+    closed(b)
+}
+
+fn whole(
+    l: &Layout,
+    target: &[u8],
+    model: &Model,
+    y: Style,
+    depth: usize,
+    e: &mut Emitter,
+    taken: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    tree(&l, &target, &model, 0, y, depth, model.branches.len(), &mut e, &mut taken)
+}
+
+fn constants(m: &Model) -> bool {
+    for i in 0..m.leaves.len() {
+        if m.leaves[i].terms.len() > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether no number of the model is negative.
+fn natural(m: &Model) -> bool {
+    for i in 0..m.leaves.len() {
+        if m.leaves[i].constant < 0 {
+            return false;
+        }
+        for j in 0..m.leaves[i].terms.len() {
+            if m.leaves[i].terms[j].1 < 0 {
+                return false;
+            }
+        }
+    }
+    for i in 0..m.branches.len() {
+        if m.branches[i].cut.limit < 0 {
+            return false;
+        }
+        for j in 0..m.branches[i].cut.weights.len() {
+            if m.branches[i].cut.weights[j] < 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether every input is at least 0.
+fn counts(kinds: &[Kind]) -> bool {
+    for i in 0..kinds.len() {
+        match range(kinds[i]).min {
+            Some(low) => if low < 0 {
+                return false;
+            },
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Statements ending in a value of the output type, and its specification.
+struct Pieces {
+    code: Vec<u8>,
+    clause: Vec<u8>,
+}
+
+/// Put the clause of a tree into parentheses.
+fn grouped(m: &Model, code: Vec<u8>, clause: Vec<u8>) -> Result<Pieces, Failure>
+    uses alloc
+{
+    if m.branches.len() == 0 {
+        return Ok(Pieces { code: code, clause: clause });
+    }
+    let mut b = Buffer::new();
+    b.byte(40);
+    b.text(&clause);
+    b.byte(41);
+    let clause = closed(b)?;
+    Ok(Pieces { code: code, clause: clause })
+}
+
+/// A local name that no parameter uses.
+fn value_name(s: &Signature) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("value");
+    for i in 0..s.names.len() +% 1 {
+        if !has(&s.names, &b.data) {
+            break;
+        }
+        b.byte(95);
+    }
+    closed(b)
+}
+
+/// The value of a boolean output, which is true from 1 on.
+fn truth(s: &Signature, split: bool, body: &[u8], stated: &[u8]) -> Result<Pieces, Failure>
+    uses alloc
+{
+    let mut code = Buffer::new();
+    if split {
+        let value = value_name(&s)?;
+        code.text("let ");
+        code.text(&value);
+        code.text(" = ");
+        code.text(&body);
+        code.text(";\n    ");
+        code.text(&value);
+    } else {
+        code.text(&body);
+    }
+    code.text(" >= 1");
+    let mut clause = Buffer::new();
+    clause.text("((");
+    clause.text(&stated);
+    clause.text(") >= 1)");
+    let code = closed(code)?;
+    let clause = closed(clause)?;
+    Ok(Pieces { code: code, clause: clause })
+}
+
+/// Clamp a value to the range of the output type.
+fn clamped(
+    s: &Signature,
+    kind: Kind,
+    min: BigInt,
+    max: Option<BigInt>,
+    body: &[u8],
+    stated: &[u8],
+) -> Result<Pieces, Failure>
+    uses alloc
+{
+    let value = value_name(&s)?;
+    let mut code = Buffer::new();
+    code.text("let ");
+    code.text(&value);
+    code.text(" = ");
+    code.text(&body);
+    code.text(";\n    if ");
+    code.text(&value);
+    code.text(" < ");
+    put_decimal(min, &mut code);
+    code.text(" {\n        ");
+    put_decimal(min, &mut code);
+    put_kind(kind, &mut code);
+    code.text("\n    } else ");
+    let mut clause = Buffer::new();
+    clause.text("(if (");
+    clause.text(&stated);
+    clause.text(") < ");
+    put_decimal(min, &mut clause);
+    clause.text(" {\n            ");
+    put_decimal(min, &mut clause);
+    clause.text("\n        } else ");
+    match max {
+        Some(n) => {
+            code.text("if ");
+            code.text(&value);
+            code.text(" > ");
+            put_decimal(n, &mut code);
+            code.text(" {\n        ");
+            put_decimal(n, &mut code);
+            put_kind(kind, &mut code);
+            code.text("\n    } else ");
+            // The specification has no `else if`.
+            clause.text("{ if (");
+            clause.text(&stated);
+            clause.text(") > ");
+            put_decimal(n, &mut clause);
+            clause.text(" {\n            ");
+            put_decimal(n, &mut clause);
+            clause.text("\n        } else {\n            ");
+            clause.text(&stated);
+            clause.text("\n        } })");
+        }
+        None => {
+            clause.text("{\n            ");
+            clause.text(&stated);
+            clause.text("\n        })");
+        }
+    }
+    code.text("{\n        ");
+    code.text(&value);
+    code.text(" as ");
+    put_kind(kind, &mut code);
+    code.text("\n    }");
+    let code = closed(code)?;
+    let clause = closed(clause)?;
+    Ok(Pieces { code: code, clause: clause })
+}
+
+fn output(
+    l: &Layout,
+    s: &Signature,
+    target: &[u8],
+    model: &Model,
+    kind: Kind,
+    e: &mut Emitter,
+    taken: &mut Vec<Vec<u8>>,
+) -> Result<Pieces, Failure>
+    uses alloc
+{
+    if constants(&model) {
+        let code = Style { mode: Mode::Signed, natural: false, constant: true, kind: kind };
+        let body = whole(&l, &target, &model, code, 1, &mut e, &mut taken)?;
+        let stated = Style { mode: Mode::Spec, natural: false, constant: true, kind: kind };
+        let stated = whole(&l, &target, &model, stated, 2, &mut e, &mut taken)?;
+        return grouped(&model, body, stated);
+    }
+    let small = kind == Kind::BigUint && natural(&model) && counts(&l.inputs.kinds);
+    if small {
+        let code = Style { mode: Mode::Unsigned, natural: true, constant: false, kind: kind };
+        let body = whole(&l, &target, &model, code, 1, &mut e, &mut taken)?;
+        let stated = Style { mode: Mode::Spec, natural: true, constant: false, kind: kind };
+        let stated = whole(&l, &target, &model, stated, 2, &mut e, &mut taken)?;
+        return grouped(&model, body, stated);
+    }
+    let code = Style { mode: Mode::Signed, natural: false, constant: false, kind: kind };
+    let body = whole(&l, &target, &model, code, 1, &mut e, &mut taken)?;
+    let stated = Style { mode: Mode::Spec, natural: false, constant: false, kind: kind };
+    let stated = whole(&l, &target, &model, stated, 3, &mut e, &mut taken)?;
+    if kind == Kind::Bool {
+        return truth(&s, model.branches.len() > 0, &body, &stated);
+    }
+    let bounds = range(kind);
+    match bounds.min {
+        Some(min) => clamped(&s, kind, min, bounds.max, &body, &stated),
+        None => grouped(&model, body, stated),
+    }
+}
+
+/// Whether the text has a branch.
+fn branches(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] == 123 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Move the body of output `k` into a function of its own, and return a call. This keeps the
+/// branches of different outputs apart, so that their combinations do not multiply in the caller.
+fn apart(
+    s: &Signature,
+    target: &[u8],
+    k: usize,
+    kind: Kind,
+    p: &Pieces,
+    e: &mut Emitter,
+    taken: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut base = Buffer::new();
+    base.text(&target);
+    base.text("_output");
+    base.uint(k as u64);
+    let base = closed(base)?;
+    let name = fresh(&mut taken, &base)?;
+    let mut b = Buffer::new();
+    b.text("\nfn ");
+    b.text(&name);
+    b.text(&s.parameters);
+    put_kind(kind, &mut b);
+    b.text("\n    ensures result == ");
+    b.text(&p.clause);
+    b.text("\n{\n    ");
+    b.text(&p.code);
+    b.text("\n}\n");
+    add(&mut e, b)?;
+    let mut call = Buffer::new();
+    call.text(&name);
+    put_arguments(&s, &mut call);
+    put(&mut e.names, name)?;
+    closed(call)
+}
+
+/// Append the names of the parameters as arguments.
+fn put_arguments(s: &Signature, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.byte(40);
+    for i in 0..s.names.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if i > 0 {
+            b.text(", ");
+        }
+        b.text(&s.names[i]);
+    }
+    b.byte(41);
+}
+
+/// The body around one expression for each output.
+fn assembled(l: &Layout, s: &Signature, leaves: Vec<Vec<u8>>) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("{\n    ");
+    if leaves.len() == 1 && l.outputs.paths.len() == 1 {
+        if equal(&l.outputs.paths[0], "result") {
+            b.text(&leaves[0]);
+        } else {
+            // One coordinate inside a record or array. Name it first, since the statements above
+            // do not fit into a field.
+            let mut value = Buffer::new();
+            let name = value_name(&s)?;
+            value.text(&name);
+            value.byte(95);
+            let value = closed(value)?;
+            b.text("let ");
+            b.text(&value);
+            b.text(" = {\n    ");
+            b.text(&leaves[0]);
+            b.text("\n    };\n    ");
+            let mut inner: Vec<Vec<u8>> = vec_new();
+            put(&mut inner, value)?;
+            put_expression(&l.outputs, 0, &inner, &mut b);
+        }
+    } else {
+        put_expression(&l.outputs, 0, &leaves, &mut b);
+    }
+    b.text("\n}");
+    closed(b)
+}
+
+pub fn emit(
+    l: &Layout,
+    s: &Signature,
+    target: &[u8],
+    taken: &mut Vec<Vec<u8>>,
+    models: &[Model],
+) -> Result<Emitted, Failure> {
+    let n = l.outputs.kinds.len();
+    if models.len() != n || l.outputs.paths.len() != n {
+        return Err(plain(Error::Shape));
+    }
+    if n == 0 {
+        return Ok(
+            Emitted {
+                body: vec_new(),
+                helpers: vec_new(),
+                helper_names: vec_new(),
+                clauses: vec_new(),
+            },
+        );
+    }
+    let mut e = Emitter { text: vec_new(), names: vec_new(), quotients: vec_new() };
+    let mut clauses: Vec<Vec<u8>> = vec_new();
+    let mut leaves: Vec<Vec<u8>> = vec_new();
+    for k in 0..n
+        invariant models.len() == n && l.outputs.paths.len() == n && l.outputs.kinds.len() == n
+    {
+        let kind = l.outputs.kinds[k];
+        let p = output(&l, &s, &target, &models[k], kind, &mut e, &mut taken)?;
+        let mut clause = Buffer::new();
+        clause.text(&l.outputs.paths[k]);
+        clause.text(" == ");
+        clause.text(&p.clause);
+        let clause = closed(clause)?;
+        put(&mut clauses, clause)?;
+        if n == 1 || !branches(&p.code) {
+            let own = cloned::<u8>(&p.code)?;
+            put(&mut leaves, own)?;
+        } else {
+            let call = apart(&s, &target, k, kind, &p, &mut e, &mut taken)?;
+            put(&mut leaves, call)?;
+        }
+    }
+    let body = assembled(&l, &s, leaves)?;
+    let helpers = mem_replace(&mut e.text, vec_new());
+    let names = mem_replace(&mut e.names, vec_new());
+    Ok(Emitted { body: body, helpers: helpers, helper_names: names, clauses: clauses })
+}
+
+/// Append the place `path` of the result that `name` holds.
+fn put_place(name: &[u8], path: &[u8], wide: bool, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    // A path starts with `result`.
+    if wide {
+        b.byte(40);
+    }
+    b.text(&name);
+    if path.len() > 6 {
+        b.text(&path[6..path.len()]);
+    }
+    if wide {
+        b.text(" as BigInt)");
+    }
+}
+
+/// Append the bound on one output.
+fn put_bound(kind: Kind, path: &[u8], a: &[u8], b: &[u8], n: BigInt, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    if kind == Kind::Bool || n == 0 {
+        put_place(&a, &path, false, &mut out);
+        out.text(" == ");
+        put_place(&b, &path, false, &mut out);
+        return;
+    }
+    // Adding the budget must not overflow a machine integer.
+    let wide = kind != Kind::BigInt && kind != Kind::BigUint;
+    put_place(&a, &path, wide, &mut out);
+    out.text(" <= ");
+    put_place(&b, &path, wide, &mut out);
+    out.text(" + ");
+    put_decimal(n, &mut out);
+    out.text(" && ");
+    put_place(&b, &path, wide, &mut out);
+    out.text(" <= ");
+    put_place(&a, &path, wide, &mut out);
+    out.text(" + ");
+    put_decimal(n, &mut out);
+}
+
+pub fn reserved(taken: &mut Vec<Vec<u8>>, learned: &[u8]) -> Result<Names, Failure> {
+    let mut base = Buffer::new();
+    base.text(&learned);
+    base.text("_agrees");
+    let base = closed(base)?;
+    let own = fresh(&mut taken, &base)?;
+    let a = fresh(&mut taken, "original")?;
+    let b = fresh(&mut taken, "learned")?;
+    Ok(Names { own: own, original: a, learned: b })
+}
+
+pub fn put_agreement(
+    l: &Layout,
+    s: &Signature,
+    names: &Names,
+    original: &[u8],
+    learned: &[u8],
+    demands: &[Vec<u8>],
+    max_error: BigInt,
+    out: &mut Buffer,
+) {
+    out.text("/// `");
+    out.text(&original);
+    out.text("` and `");
+    out.text(&learned);
+    if max_error == 0 {
+        out.text("` return the same result on every eligible input.");
+    } else {
+        out.text("` differ by at most ");
+        put_decimal(max_error, &mut out);
+        out.text(" on every eligible input.");
+    }
+    out.text("\nfn ");
+    out.text(&names.own);
+    out.text(&s.parameters);
+    out.text("bool");
+    for i in 0..demands.len()
+        invariant out.data.len() >= old(out).data.len()
+    {
+        out.text("\n    requires ");
+        out.text(&demands[i]);
+    }
+    out.text("\n    ensures result == true\n{\n    let ");
+    out.text(&names.original);
+    out.text(" = ");
+    out.text(&original);
+    put_arguments(&s, &mut out);
+    out.text(";\n    let ");
+    out.text(&names.learned);
+    out.text(" = ");
+    out.text(&learned);
+    put_arguments(&s, &mut out);
+    out.text(";\n    ");
+    for k in 0..l.outputs.kinds.len()
+        invariant out.data.len() >= old(out).data.len()
+    {
+        if k > 0 {
+            out.text("\n        && ");
+        }
+        if k < l.outputs.paths.len() {
+            put_bound(
+                l.outputs.kinds[k],
+                &l.outputs.paths[k],
+                &names.original,
+                &names.learned,
+                max_error,
+                &mut out,
+            );
+        }
+    }
+    out.text("\n}\n");
+}

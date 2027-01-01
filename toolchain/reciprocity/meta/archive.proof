@@ -1,0 +1,516 @@
+; A ghost prefix reconstructed from the graph. This update is independent
+; of the source guards. It uses only tags and terms, no typing judgments.
+(def MaOne BiI (BiS BiZ))
+(def MaThree BiI (BiS (BiS MaOne)))
+(def MaFour BiI (BiS MaThree))
+(def MaFive BiI (BiS MaFour))
+(def MaPlain (-> BiI Prop) (fn k BiI (Or (BiEq k MaThree) (BiEq k MaFour))))
+(def MaAdvance (-> BiI KT KT KsTable KsTable Prop)
+  (fn k BiI x KT a KT T KsTable U KsTable
+    (Pi P MrPred (-> (-> (Not (MaPlain k)) (BiNe k MaFive) (P T))
+      (-> (MaPlain k) (P (KsInsert T x a)))
+      (-> (BiEq k MaFive) (P (KsInsert T (KsLiteral VEmpty) a))) (P U)))))
+(thm MaProposition (Pi e UvExpr v UvVec (-> (MaEqual e v) (UvSame (e v) UvZero)))
+  (fn e UvExpr v UvVec q (MaEqual e v)
+    (q (UvSame (e v) UvZero)
+      (fn zero (UgSame UvEZero e)
+        (zero (fn x UvExpr (UvSame (x v) UvZero)) (UvSelf UvZero)))
+      (fn scan (Pi G Prop (-> (Pi lt UvOrder test UvSet
+        (-> UvFree (UvCases lt) (UvTransitive lt)
+            (UvRun lt test e UvEZero) (UvRun lt test UvEZero e) (UvAssignment v) G)) G))
+        (scan (UvSame (e v) UvZero)
+          (fn lt UvOrder test UvSet free UvFree cases (UvCases lt) trans (UvTransitive lt)
+              up (UvRun lt test e UvEZero) down (UvRun lt test UvEZero e) ass (UvAssignment v)
+            (UvRunEqual lt test e UvEZero free cases trans up down v ass)))))))
+(thm MaOrdinary (Pi k BiI (-> (MaPlain k) (MaBody k)))
+  (fn k BiI plain (MaPlain k)
+    (let A (BiEq k MaThree) (let B (BiEq k MaFour) (let C (BiEq k MaFive)
+      (plain (MaBody k) (inl A (Or B C))
+        (fn h B (inr A (Or B C) (inl B C h)))))))))
+(thm MaTheorem (Pi k BiI (-> (BiEq k MaFive) (And (MaSeal k) (MaBody k))))
+  (fn k BiI h (BiEq k MaFive)
+    (let A (BiEq k MaThree) (let B (BiEq k MaFour) (let C (BiEq k MaFive)
+      (pair (MaSeal k) (MaBody k) h (inr A (Or B C) (inr B C h))))))))
+(thm MaStep
+  (Pi P MrPred (-> (MmDef P) (MmSealLevel P)
+    (Pi k BiI value KT ty KT T KsTable U KsTable
+      (-> (P T) (MaAction k value ty T) (MaAdvance k value ty T U) (P U)))))
+  (fn P MrPred define (MmDef P) seal (MmSealLevel P)
+      k BiI value KT ty KT T KsTable U KsTable prev (P T)
+      action (MaAction k value ty T) update (MaAdvance k value ty T U)
+    (let D (KsLookup T)
+    (action (P U)
+      (fn read MsDecode a MsWord x MsWord s MsState b MsWord u MsState
+          z MsWord v MsState e UvExpr env UvVec w MsState t MsState
+          start (MmReach D KNil read s)
+          infer (MmInfer D KNil read a s b u) head (MmHead D KNil read b u z v)
+          sort (McSame (read v z) (KSort (e env)))
+          zero (-> (MaSeal k) (MaEqual e env))
+          path (MmPath D KNil read v w) ann (McSame (read w a) ty)
+          body (-> (MaBody k) (And (McSame (read w x) value) (MaCheck D read x a w t)))
+        (let A (McSame (read w x) value) (let B (MaCheck D read x a w t)
+        (let run (fn call B (MjArchive T read x a w t call))
+        (update P
+          (fn other (Not (MaPlain k)) fresh (BiNe k MaFive) prev)
+          (fn plain (MaPlain k)
+            ((body (MaOrdinary k plain)) (P (KsInsert T value ty))
+              (fn val A call B
+                (ann (fn l KT (P (KsInsert T value l)))
+                  (val (fn y KT (P (KsInsert T y (read w a))))
+                    (define T read x a w t prev (run call)))))))
+          (fn h (BiEq k MaFive)
+            ((MaTheorem k h) (P (KsInsert T (KsLiteral VEmpty) ty))
+              (fn test (MaSeal k) gate (MaBody k)
+                (ann (fn l KT (P (KsInsert T (KsLiteral VEmpty) l)))
+                  (seal T read x a s w t (read u b) (e env) prev
+                    (fn G Prop use (Pi y MsWord r MsWord m MsState n MsState
+                      (-> (MmReach D KNil read s) (MmInfer D KNil read a s y m)
+                          (MmHead D KNil read y m r n) (McSame (read n r) (KSort (e env)))
+                          (MmPath D KNil read n w) (McSame (read m y) (read u b)) G))
+                      (use b z u v start infer head sort path
+                        (fn q (-> KT Prop) ok (q (read u b)) ok)))
+                    (MaProposition e env (zero test))
+                    (run (right A B (body gate)))))))))))))))))
+
+; The reflected loop is an iteration over raw calls with one ghost
+; prefix update per graph row. Its bounds and chosen argument matter.
+(type MaTag (-> BiI BiI))
+(type MaTerms (-> BiI KT))
+(def MaCall (-> MaTag MaTerms MaTerms BiI MrPred)
+  (fn tag MaTag value MaTerms ty MaTerms i BiI
+    (MaAction (tag i) (value i) (ty i))))
+(def MaUpdate (-> MaTag MaTerms MaTerms BiI KsTable MrPred)
+  (fn tag MaTag value MaTerms ty MaTerms i BiI
+    (MaAdvance (tag i) (value i) (ty i))))
+(def MaLoop (-> MaTag MaTerms MaTerms KsTable BiI MrPred)
+  (fn tag MaTag value MaTerms ty MaTerms
+    (MaWalk (MaCall tag value ty) (MaUpdate tag value ty))))
+(thm MaSequence
+  (Pi tag MaTag value MaTerms ty MaTerms base KsTable n BiI final KsTable
+    (-> (MaLoop tag value ty base n final) (MmSequence base final)))
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable n BiI final KsTable
+      loop (MaLoop tag value ty base n final)
+      P MrPred init (P base) define (MmDef P) seal (MmSealLevel P)
+    (loop (fn i BiI P) init
+      (fn i BiI (MaStep P define seal (tag i) (value i) (ty i))))))
+(type MaRange (-> BiI Prop))
+(def MaAll (-> MaRange MaRange)
+  (fn pass MaRange n BiI
+    (Pi j BiI (-> (BiLe MaOne j) (BiLt j n) (pass j)))))
+(thm MaNone (-> BiInj BiSep (Pi pass MaRange (MaAll pass MaOne)))
+  (fn inj BiInj sep BiSep pass MaRange j BiI lo (BiLe MaOne j) hi (BiLt j MaOne)
+    (BiStrict inj sep MaOne (BiNext BiZ BiZ (BiSelf BiZ))
+      (BiTrans (BiS MaOne) (BiS j) MaOne (BiUp MaOne j lo) hi) (pass j))))
+(thm MaMore (-> BiInj (Pi pass MaRange i BiI
+    (-> (MaAll pass i) (pass i) (MaAll pass (BiS i)))))
+  (fn inj BiInj pass MaRange i BiI prev (MaAll pass i) current (pass i)
+      j BiI lo (BiLe MaOne j) hi (BiLt j (BiS i))
+    (MtSplit j i (BiDown inj j i hi) (pass j)
+      (fn eq (BiEq j i) (BiSym j i eq pass current))
+      (prev j lo))))
+(thm MaFamilies (-> BiInj BiSep (Pi pass MaRange n BiI
+    (-> (MaBlocks pass n) (MaAll pass n))))
+  (fn inj BiInj sep BiSep pass MaRange n BiI blocks (MaBlocks pass n)
+    (blocks (MaAll pass) (MaNone inj sep pass) (MaMore inj pass))))
+; A row was visited in a prefix that was already justified. The
+; intermediate table does not have to equal the final table.
+(def MaVisited (-> MaTag MaTerms MaTerms KsTable MaRange)
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable j BiI
+    (Pi G Prop (-> (Pi T KsTable
+      (-> (MmSequence base T) (MaCall tag value ty j T) G)) G))))
+(thm MaCoverage
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms base KsTable n BiI final KsTable
+    (-> (MaLoop tag value ty base n final)
+        (And (MmSequence base final) (MaAll (MaVisited tag value ty base) n)))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms base KsTable n BiI final KsTable
+      loop (MaLoop tag value ty base n final)
+    (let pass (MaVisited tag value ty base)
+    (let inv (fn i BiI T KsTable (And (MmSequence base T) (MaAll pass i)))
+      (loop inv
+        (pair (MmSequence base base) (MaAll pass MaOne)
+          (fn P MrPred init (P base) define (MmDef P) seal (MmSealLevel P) init)
+          (MaNone inj sep pass))
+        (fn i BiI T KsTable U KsTable prev (inv i T) call (MaCall tag value ty i T)
+            update (MaUpdate tag value ty i T U)
+          (prev (inv (BiS i) U)
+            (fn seq (MmSequence base T) all (MaAll pass i)
+              (pair (MmSequence base U) (MaAll pass (BiS i))
+                (fn P MrPred init (P base) define (MmDef P) seal (MmSealLevel P)
+                  (MaStep P define seal (tag i) (value i) (ty i) T U
+                    (seq P init define seal) call update))
+                (MaMore inj pass i all
+                  (fn G Prop use (Pi A KsTable
+                    (-> (MmSequence base A) (MaCall tag value ty i A) G))
+                    (use T seq call))))))))))))
+
+; The base has three separate obligations. The bootstrap rows are
+; discharged by MbJointValid. Each extra primitive and each inductive
+; block needs its own semantic justification. Neither may use bodies
+; produced later by the declaration loop as an assumption.
+(type MaRows (-> BiI KsTable))
+(def MaBase (-> KH KsTable MaRows BiI KsTable)
+  (fn h KH prim KsTable rows MaRows blocks BiI R KSig
+    (And (MbJoint (KsType h) R)
+         (And (prim R) (MaAll (fn i BiI (rows i R)) blocks)))))
+(def MaAccepted (-> Prop Prop MaRange MaRange MaRange MaRange BiI
+      MaTag MaTerms MaTerms KsTable BiI KsTable Prop)
+  (fn init Prop boundary Prop zero MaRange nine MaRange ordinary MaRange special MaRange
+      blocks BiI tag MaTag value MaTerms ty MaTerms
+    (MaRun init boundary zero nine ordinary special blocks
+           (MaCall tag value ty) (MaUpdate tag value ty))))
+(def MaFamilyValid (-> KH MaRows BiI MaRange MaRange Prop)
+  (fn h KH rows MaRows blocks BiI shape MaRange fields MaRange
+    (MaAll (fn i BiI (-> (shape i) (fields i) (MrValid h (rows i)))) blocks)))
+(def MaResult (-> KH KsTable KsTable Prop)
+  (fn h KH base KsTable final KsTable
+    (And (MmSequence base final)
+      (And (MrValid h final)
+        (And (MrAll h final) (Pi x KT (Not (MrRun (KsLookup final) KNil x KAbsurd))))))))
+(thm MaFinish
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH base KsTable final KsTable
+    (-> (KHierarchy h) (MrValid h base) (MmSequence base final) (MaResult h base final))))
+  (fn t VTheory inj BiInj sep BiSep keys BiKeys h KH base KsTable final KsTable
+      rank (KHierarchy h) start (MrValid h base) seq (MmSequence base final)
+    (let ok (MmPublish t inj sep keys h rank base final start seq)
+    (let rules (MrInvariant t inj sep keys h (KsLookup final) rank (KsConstants h final ok))
+    (let sound (MbConclusions h final rules)
+    (let A (MrAll h final) (let B (Pi x KT (Not (MrRun (KsLookup final) KNil x KAbsurd)))
+    (let C (MrValid h final)
+      (pair (MmSequence base final) (And C (And A B)) seq
+        (pair C (And A B) ok (pair A B sound (MbNoFalse t h final rank sound))))))))))))
+(thm MaSound
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+        ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms
+        n BiI final KsTable
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                      (MaBase h prim rows blocks) n final)
+          (MaResult h (MaBase h prim rows blocks) final))))
+  (fn t VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms
+      n BiI final KsTable rank (KHierarchy h) big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                           (MaBase h prim rows blocks) n final)
+    (let base (MaBase h prim rows blocks) (let R (KsMember h)
+    (let branch (MaBlock zero nine ordinary special)
+    (let A (MaBlocks branch blocks) (let B (MaLoop tag value ty base n final)
+    (let rest (And boundary (And A B)) (let start (left init rest accepted)
+    (let checks (right init rest accepted) (let validated (left boundary (And A B) checks)
+    (let data (right boundary (And A B) checks)
+    (let all (MaFamilies inj sep branch blocks (left A B data))
+    (let C (MaAll (fn i BiI (rows i R)) blocks)
+      (MaFinish t inj sep keys h base final rank
+        (pair (MbJoint (KsType h) R) (And (prim R) C)
+          (MbJointValid t inf choice h rank big)
+          (pair (prim R) C (primitive start validated)
+            (fn i BiI lo (BiLe MaOne i) hi (BiLt i blocks)
+              (all i lo hi (rows i R)
+                (fn ok (And (zero i) (ordinary i)) (ok (rows i R) (plain i lo hi)))
+                (fn ok (And (nine i) (special i)) (ok (rows i R) (extra i lo hi)))))))
+        (MaSequence tag value ty base n final (right A B data)))))))))))))))))
+
+; The ordinary dispatch also admits archive tag 4. A joint graph row,
+; however, writes exactly 3 or 5 and preserves both arguments in order.
+(type MaObserver (-> BiI MsWord MsWord Prop))
+(thm MaFields
+  (Pi flag Prop ty MsWord body MsWord observe MaObserver
+    (-> (MaDefine flag ty body observe)
+        (Or (And flag (observe MaFive ty body))
+            (And (Not flag) (observe MaThree ty body)))))
+  (fn flag Prop ty MsWord body MsWord observe MaObserver
+      fields (MaDefine flag ty body observe) fields))
+(def MaClass (-> Prop BiI Prop)
+  (fn flag Prop k BiI
+    (Or (And flag (BiEq k MaFive)) (And (Not flag) (MaPlain k)))))
+(thm MaApart
+  (-> BiInj BiSep (Pi k BiI (-> (MaPlain k) (BiNe k MaFive))))
+  (fn inj BiInj sep BiSep k BiI plain (MaPlain k) five (BiEq k MaFive)
+    (let remove (fn m BiI h (BiEq k m)
+          (h (fn j BiI (BiEq MaFive j)) (BiSym k MaFive five)))
+      (plain False
+        (fn three (BiEq k MaThree)
+          (sep MaOne (inj (BiS MaOne) BiZ
+            (inj MaThree MaOne
+              (inj MaFour (BiS MaOne) (remove MaThree three))))))
+        (fn four (BiEq k MaFour)
+          (sep BiZ (inj MaOne BiZ
+            (inj (BiS MaOne) MaOne
+              (inj MaThree (BiS MaOne)
+                (inj MaFour MaThree (remove MaFour four)))))))))))
+(thm MaDispatch
+  (-> BiInj BiSep (Pi flag Prop k BiI (-> (MaClass flag k)
+    (And (-> (MaPlain k) (Not flag)) (-> (BiEq k MaFive) flag)))))
+  (fn inj BiInj sep BiSep flag Prop k BiI cls (MaClass flag k)
+    (let A (BiEq k MaFive) (let B (MaPlain k)
+    (let C (-> B (Not flag)) (let D (-> A flag)
+      (cls (And C D)
+        (fn yes (And flag A)
+          (pair C D
+            (fn plain B bit flag (MaApart inj sep k plain (right flag A yes)))
+            (fn same A (left flag A yes))))
+        (fn no (And (Not flag) B)
+          (pair C D
+            (fn plain B (left (Not flag) B no))
+            (fn same A (MaApart inj sep k (right (Not flag) B no) same flag)))))))))))
+
+; Retain both decoded terms, including the actual proof term for a
+; sealed declaration. Only the published table replaces it by VEmpty.
+(thm MaExecute
+  (-> BiInj BiSep (Pi flag Prop k BiI value KT ty KT T KsTable U KsTable
+    (-> (MaClass flag k) (MaAction k value ty T) (MaAdvance k value ty T U)
+        (MjExecute T flag ty value U))))
+  (fn inj BiInj sep BiSep flag Prop k BiI value KT ty KT T KsTable U KsTable
+      cls (MaClass flag k) action (MaAction k value ty T) update (MaAdvance k value ty T U)
+    (let D (KsLookup T)
+    (let open (-> (MaPlain k) (Not flag)) (let closed (-> (BiEq k MaFive) flag)
+    (let mode (MaDispatch inj sep flag k cls)
+    (let exec (MjExecute T flag ty value)
+    (action (exec U)
+      (fn read MsDecode a MsWord x MsWord s MsState b MsWord u MsState
+          z MsWord v MsState e UvExpr env UvVec w MsState t MsState
+          start (MmReach D KNil read s)
+          infer (MmInfer D KNil read a s b u) head (MmHead D KNil read b u z v)
+          sort (McSame (read v z) (KSort (e env)))
+          zero (-> (MaSeal k) (MaEqual e env))
+          path (MmPath D KNil read v w) ann (McSame (read w a) ty)
+          body (-> (MaBody k) (And (McSame (read w x) value) (MaCheck D read x a w t)))
+        (let A (McSame (read w x) value) (let B (MaCheck D read x a w t)
+        (let define (fn R MjPost
+          (Pi d MsDecode y MsWord c MsWord i MsState j MsState
+            (-> (Not flag) (MmCheck MsArchive D KNil d y c i j)
+                (R (d i c) (d i y) (KsInsert T (d i y) (d i c))))))
+        (let seal (fn R MjPost
+          (Pi d MsDecode y MsWord c MsWord q MsState i MsState j MsState l KT r UvCut
+            (-> flag (MmSort r D d c q i l) (UvSame r UvZero)
+                (MmCheck MsArchive D KNil d y c i j)
+                (R (d i c) (d i y) (KsInsert T (KsLiteral VEmpty) (d i c))))))
+        (update exec
+          (fn other (Not (MaPlain k)) fresh (BiNe k MaFive)
+            (cls (exec T)
+              (fn ok (And flag (BiEq k MaFive))
+                (fresh (right flag (BiEq k MaFive) ok) (exec T)))
+              (fn ok (And (Not flag) (MaPlain k))
+                (other (right (Not flag) (MaPlain k) ok) (exec T)))))
+          (fn plain (MaPlain k) R MjPost d (define R) r (seal R)
+            (let goal (fn c KT y KT (R c y (KsInsert T y c)))
+              ((body (MaOrdinary k plain)) (goal ty value)
+                (fn val A call B
+                  (ann (fn c KT (goal c value))
+                    (val (goal (read w a))
+                      (d read x a w t (left open closed mode plain) call)))))))
+          (fn yes (BiEq k MaFive) R MjPost d (define R) r (seal R)
+            (let goal (fn c KT y KT (R c y (KsInsert T (KsLiteral VEmpty) c)))
+              ((MaTheorem k yes) (goal ty value)
+                (fn test (MaSeal k) gate (MaBody k)
+                  ((body gate) (goal ty value)
+                    (fn val A call B
+                      (ann (fn c KT (goal c value))
+                        (val (goal (read w a))
+                          (r read x a s w t (read u b) (e env) (right open closed mode yes)
+                            (fn G Prop use (Pi y MsWord n MsWord j MsState l MsState
+                              (-> (MmReach D KNil read s) (MmInfer D KNil read a s y j)
+                                  (MmHead D KNil read y j n l)
+                                  (McSame (read l n) (KSort (e env)))
+                                  (MmPath D KNil read l w)
+                                  (McSame (read j y) (read u b)) G))
+                              (use b z u v start infer head sort path
+                                (fn q (-> KT Prop) ok (q (read u b)) ok)))
+                            (MaProposition e env (zero test)) call)))))))))))))))))))))))
+
+; The joint syntax reader supplies MjEmit. The graph reader then
+; supplies MaDefine. MaStored follows only the resulting graph row.
+(def MaStored (-> KsTable MjMap KsTable MaObserver)
+  (fn T KsTable map MjMap U KsTable k BiI ty MsWord value MsWord
+    (And (MaAction k (map value) (map ty) T)
+         (MaAdvance k (map value) (map ty) T U))))
+(def MaRecord (-> KsTable Prop MjMap MsWord MsWord KsTable Prop)
+  (fn T KsTable flag Prop map MjMap ty MsWord value MsWord U KsTable
+    (Pi p Prop (-> (Pi a MsWord x MsWord
+      (-> (MjEmit ty value a x) (MaDefine flag a x (MaStored T map U)) p)) p))))
+(thm MaDefined
+  (-> BiInj BiSep (Pi T KsTable flag Prop map MjMap a MsWord x MsWord U KsTable
+    (-> (MaDefine flag a x (MaStored T map U)) (MjExecute T flag (map a) (map x) U))))
+  (fn inj BiInj sep BiSep T KsTable flag Prop map MjMap a MsWord x MsWord U KsTable
+      written (MaDefine flag a x (MaStored T map U))
+    (let step (MaStored T map U)
+    (let goal (MjExecute T flag (map a) (map x) U)
+    (let use (fn k BiI cls (MaClass flag k) row (step k a x)
+        (row goal (MaExecute inj sep flag k (map x) (map a) T U cls)))
+      (MaFields flag a x step written goal
+        (fn yes (And flag (step MaFive a x))
+          (yes goal (fn bit flag row (step MaFive a x)
+            (use MaFive (inl (And flag (BiEq MaFive MaFive)) (And (Not flag) (MaPlain MaFive))
+              (pair flag (BiEq MaFive MaFive) bit (BiRefl MaFive))) row))))
+        (fn no (And (Not flag) (step MaThree a x))
+          (no goal (fn bit (Not flag) row (step MaThree a x)
+            (use MaThree (inr (And flag (BiEq MaThree MaFive)) (And (Not flag) (MaPlain MaThree))
+              (pair (Not flag) (MaPlain MaThree) bit
+                (inl (BiEq MaThree MaThree) (BiEq MaThree MaFour) (BiRefl MaThree)))) row))))))))))
+(thm MaToJoint
+  (-> BiInj BiSep (Pi T KsTable flag Prop map MjMap ty MsWord value MsWord U KsTable
+    (-> (MaRecord T flag map ty value U) (MjRecord T flag map ty value U))))
+  (fn inj BiInj sep BiSep T KsTable flag Prop map MjMap ty MsWord value MsWord U KsTable
+      record (MaRecord T flag map ty value U) p Prop
+      use (Pi a MsWord x MsWord (-> (MjEmit ty value a x)
+        (MjExecute T flag (map a) (map x) U) p))
+    (record p (fn a MsWord x MsWord emit (MjEmit ty value a x)
+        written (MaDefine flag a x (MaStored T map U))
+      (use a x emit (MaDefined inj sep T flag map a x U written))))))
+
+; The joint sections below quantify over arbitrary numbers of rows.
+; Their step hypotheses expose MaRecord in place of MjRecord. The
+; latter requires execution evidence and is derived by MaToJoint.
+(def MaAppend (-> MjSlot MjState Prop)
+  (fn k MjSlot P MjState (Pi E MjNames T KsTable count Prop name MsWord id MsWord
+      d Prop sealed Prop check Prop oldTag Prop oldId MsWord oldSrc Prop oldTy KT found Prop
+      map MjMap ty MsWord value MsWord U KsTable
+    (-> (P E T count) (MjProbe E name oldId oldSrc oldTag oldTy found)
+        (MjGate d sealed check (MjMode k) found oldTag)
+        (MaRecord T (MjSeal sealed check) map ty value U)
+        (P (MjPush E name id sealed (MjSeal sealed check) (map ty)) U (MjCount count check))))))
+(def MaSection (-> MjSlot MjNames KsTable Prop MjState)
+  (fn k MjSlot E MjNames T KsTable count Prop F MjNames U KsTable after Prop
+    (Pi P MjState (-> (P E T count) (MaAppend k P) (P F U after)))))
+(thm MaTranslate
+  (-> BiInj BiSep (Pi k MjSlot E MjNames T KsTable count Prop F MjNames U KsTable after Prop
+    (-> (MaSection k E T count F U after) (MjSection k E T count F U after))))
+  (fn inj BiInj sep BiSep k MjSlot E MjNames T KsTable count Prop F MjNames U KsTable after Prop
+      section (MaSection k E T count F U after) P MjState begin (P E T count) step (MjAppend k P)
+    (section P begin
+      (fn names MjNames A KsTable c Prop name MsWord id MsWord
+          d Prop sealed Prop check Prop oldTag Prop oldId MsWord oldSrc Prop oldTy KT found Prop
+          map MjMap ty MsWord value MsWord B KsTable
+          prev (P names A c) probe (MjProbe names name oldId oldSrc oldTag oldTy found)
+          gate (MjGate d sealed check (MjMode k) found oldTag)
+          row (MaRecord A (MjSeal sealed check) map ty value B)
+        (step names A c name id d sealed check oldTag oldId oldSrc oldTy found
+          map ty value B prev probe gate
+          (MaToJoint inj sep A (MjSeal sealed check) map ty value B row))))))
+(def MaGoalStep (-> MjNames MjMap MjResults Prop)
+  (fn E MjNames globals MjMap P MjResults
+    (Pi T KsTable count Prop Q MjQueries name MsWord id MsWord src Prop tag Prop old KT found Prop
+        d Prop sealed Prop check Prop map MjMap ty MsWord value MsWord U KsTable
+      (-> (P T count Q) (MjProbe E name id src tag old found)
+          (MjGate d sealed check (MjMode MjRequest) found tag)
+          (McSame (map value) (globals id))
+          (MaRecord T (MjSeal sealed check) map ty value U)
+          (P U (MjCount count check) (MjAlso Q name id (map ty)))))))
+(def MaGoals (-> MjNames MjMap KsTable Prop MjResults)
+  (fn E MjNames globals MjMap T KsTable count Prop U KsTable after Prop Q MjQueries
+    (Pi P MjResults (-> (P T count MjNone) (MaGoalStep E globals P) (P U after Q)))))
+(thm MaRequests
+  (-> BiInj BiSep (Pi E MjNames globals MjMap T KsTable count Prop U KsTable after Prop Q MjQueries
+    (-> (MaGoals E globals T count U after Q) (MjGoals E globals T count U after Q))))
+  (fn inj BiInj sep BiSep E MjNames globals MjMap T KsTable count Prop U KsTable after Prop Q MjQueries
+      goals (MaGoals E globals T count U after Q) P MjResults begin (P T count MjNone)
+      step (MjGoalStep E globals P)
+    (goals P begin
+      (fn A KsTable c Prop prev MjQueries name MsWord id MsWord src Prop tag Prop old KT found Prop
+          d Prop sealed Prop check Prop map MjMap ty MsWord value MsWord B KsTable
+          prior (P A c prev) probe (MjProbe E name id src tag old found)
+          gate (MjGate d sealed check (MjMode MjRequest) found tag)
+          eq (McSame (map value) (globals id))
+          row (MaRecord A (MjSeal sealed check) map ty value B)
+        (step A c prev name id src tag old found d sealed check map ty value B prior probe gate eq
+          (MaToJoint inj sep A (MjSeal sealed check) map ty value B row))))))
+(def MaSuffix (-> KsTable MjNames MjMap KsTable MjQueries Prop)
+  (fn imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (Pi p Prop (-> (Pi F MjNames first KsTable a Prop second KsTable b Prop c Prop
+      (-> (MaSection MjLibrary MjEmpty imported False F first a)
+          (MaSection MjProof F first a E second b)
+          (MaGoals E globals second b T c Q) (MjFinish c) p)) p))))
+(thm MaCompose
+  (-> BiInj BiSep (Pi base KsTable imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MmSequence base imported) (MaSuffix imported E globals T Q) (MjRun base E globals T Q))))
+  (fn inj BiInj sep BiSep base KsTable imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      prefix (MmSequence base imported) suffix (MaSuffix imported E globals T Q)
+      p Prop use (Pi I KsTable F MjNames first KsTable a Prop second KsTable b Prop c Prop
+        (-> (MmSequence base I)
+            (MjSection MjLibrary MjEmpty I False F first a)
+            (MjSection MjProof F first a E second b)
+            (MjGoals E globals second b T c Q) (MjFinish c) p))
+    (suffix p (fn F MjNames first KsTable a Prop second KsTable b Prop c Prop
+        one (MaSection MjLibrary MjEmpty imported False F first a)
+        two (MaSection MjProof F first a E second b)
+        goals (MaGoals E globals second b T c Q) done (MjFinish c)
+      (use imported F first a second b c prefix
+        (MaTranslate inj sep MjLibrary MjEmpty imported False F first a one)
+        (MaTranslate inj sep MjProof F first a E second b two)
+        (MaRequests inj sep E globals second b T c Q goals) done)))))
+
+; Keep provenance relative to the initial base. For semantics, start
+; at the *derived* validity of the post-archive table. Nothing here
+; assumes a valid table for an unchecked prefix or suffix.
+(def MaMeaning (-> KH KsTable KsTable MjNames MjMap KsTable MjQueries Prop)
+  (fn h KH base KsTable imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (And (MjVerified base E globals T Q)
+      (And (MaResult h imported T)
+        (And (MjAll Q (MjValid h globals))
+             (Pi name MsWord id MsWord (Not (Q name id KAbsurd))))))))
+(thm MaAfter
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH base KsTable imported KsTable
+      E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (KHierarchy h) (MaResult h base imported) (MaSuffix imported E globals T Q)
+        (MaMeaning h base imported E globals T Q))))
+  (fn t VTheory inj BiInj sep BiSep keys BiKeys h KH base KsTable imported KsTable
+      E MjNames globals MjMap T KsTable Q MjQueries rank (KHierarchy h)
+      prefix (MaResult h base imported) suffix (MaSuffix imported E globals T Q)
+    (let tail (And (MrAll h imported) (Pi x KT (Not (MrRun (KsLookup imported) KNil x KAbsurd))))
+    (let seq (left (MmSequence base imported) (And (MrValid h imported) tail) prefix)
+    (let valid (left (MrValid h imported) tail
+           (right (MmSequence base imported) (And (MrValid h imported) tail) prefix))
+    (let fromBase (MaCompose inj sep base imported E globals T Q seq suffix)
+    (let fromHere (MaCompose inj sep imported imported E globals T Q
+         (fn P MrPred start (P imported) define (MmDef P) seal (MmSealLevel P) start) suffix)
+    (let meaning (MjMeaning t inj sep keys h imported rank valid E globals T Q fromHere)
+    (let A (MjVerified base E globals T Q)
+    (let B (MaResult h imported T)
+    (let C (MjAll Q (MjValid h globals))
+    (let D (Pi name MsWord id MsWord (Not (Q name id KAbsurd)))
+      (pair A (And B (And C D)) (MjReplay base E globals T Q fromBase)
+        (pair B (And C D)
+          (MjReplay imported E globals T Q fromHere B
+            (fn unique (MjUnique E) chain (MmSequence imported T) nonempty (MjNonempty Q)
+                answers (MjAll Q (MjAnswer imported E globals T))
+              (MaFinish t inj sep keys h imported T rank valid chain)))
+          (pair C D meaning
+            (fn name MsWord id MsWord query (Q name id KAbsurd)
+              (KAbsurdEmpty t (KDen h) (KStack h) h rank (KBuildModel t h) VEmpty VEmpty
+                (right (KsMember h (globals id) KAbsurd) (KsMember h (KsLiteral VEmpty) KAbsurd)
+                  (meaning name id KAbsurd query) VEmpty (VRefl VEmpty)))))))))))))))))))
+(thm MaJoint
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+        ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms
+        n BiI imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                      (MaBase h prim rows blocks) n imported)
+          (MaSuffix imported E globals T Q)
+          (MaMeaning h (MaBase h prim rows blocks) imported E globals T Q))))
+  (fn t VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms
+      n BiI imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                           (MaBase h prim rows blocks) n imported)
+      suffix (MaSuffix imported E globals T Q)
+    (MaAfter t inj sep keys h (MaBase h prim rows blocks) imported E globals T Q rank
+      (MaSound t inf choice inj sep keys h prim rows init boundary zero nine ordinary special
+        blocks tag value ty n imported rank big primitive plain extra accepted)
+      suffix)))

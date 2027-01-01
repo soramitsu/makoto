@@ -1,0 +1,198 @@
+// The one-step equations that the obligation generator publishes.
+//   equations pointwise RULES CORE DEFS OBSERVED
+// Write the definitions of a program and, as JSON, the equation of every
+// specification function at distinct variables. RULES is the language
+// version of the package, 1 or 2. All functions must be admitted and have
+// integers as arguments and result. ../pointwise_publication compares the
+// equations with its models and Lean checks them against the definitions.
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+use std::file_args::path_argument;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn complain(what: &[u8]) uses io {
+    eprint_bytes(b"equations: ");
+    eprint_bytes(&what);
+    eprint_bytes(b"\n");
+}
+
+fn quoted(out: &mut Vec<u8>, id: u64, t: &Terms) uses alloc {
+    let i = id as usize;
+    diag::put_json_string(&mut out, &t.names.bytes[t.names.starts[i]..t.names.starts[i + 1]]);
+}
+
+fn operator(op: u64) -> Vec<u8> uses alloc {
+    if op == ob_term::ADD { return ob_term::copy(b"add"); }
+    if op == ob_term::MUL { return ob_term::copy(b"mul"); }
+    if op == ob_term::DIV { return ob_term::copy(b"div"); }
+    if op == ob_term::MOD { return ob_term::copy(b"mod"); }
+    if op == ob_term::LT { return ob_term::copy(b"lt"); }
+    if op == ob_term::LE { return ob_term::copy(b"le"); }
+    if op == ob_term::AND { return ob_term::copy(b"and"); }
+    if op == ob_term::SUB { return ob_term::copy(b"sub"); }
+    if op == ob_term::EQ { return ob_term::copy(b"eq"); }
+    ob_term::copy(b"")
+}
+
+fn known_constant(id: u64, t: &Terms) -> Vec<u8> uses alloc {
+    let i = id as usize;
+    let name = ob_term::copy(&t.names.bytes[t.names.starts[i]..t.names.starts[i + 1]]);
+    if is(&name, b"Makoto.bxor") { return ob_term::copy(b"[\"bxor\"]"); }
+    if is(&name, b"Makoto.pow2") { return ob_term::copy(b"[\"pow2\"]"); }
+    ob_term::copy(b"")
+}
+
+// The position of a variable of the call, or the number of variables.
+fn position(vars: &[u64], id: u64) -> usize {
+    let mut i = 0usize;
+    while i < vars.len() && vars[i] != id { i += 1; }
+    i
+}
+
+// The tree of an equation. A form outside the audited ones is refused.
+fn reify(out: &mut Vec<u8>, a: u64, vars: &[u64], fuel: usize, t: &Terms) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = kind(&t, a);
+    let mut from = 1usize;
+    let mut close = false;
+    if k == ob_term::VAR {
+        let i = position(&vars, arg(&t, a, 0));
+        if i == vars.len() { return false; }
+        cat(&mut out, b"[\"var\",");
+        cat_number(&mut out, i as u64);
+        cat(&mut out, b"]");
+        return true;
+    }
+    if k == ob_term::INT || k == ob_term::NAT {
+        if k == ob_term::INT { cat(&mut out, b"[\"int\","); } else { cat(&mut out, b"[\"nat\","); }
+        quoted(&mut out, arg(&t, a, 0), &t);
+        cat(&mut out, b"]");
+        return true;
+    }
+    if k == ob_term::BTRUE { cat(&mut out, b"[\"bool\",true]"); return true; }
+    if k == ob_term::BFALSE { cat(&mut out, b"[\"bool\",false]"); return true; }
+    if k == ob_term::TRUE { cat(&mut out, b"[\"prop\",true]"); return true; }
+    if k == ob_term::FALSE { cat(&mut out, b"[\"prop\",false]"); return true; }
+    if k == ob_term::CONST {
+        let own = known_constant(arg(&t, a, 0), &t);
+        cat(&mut out, &own);
+        return own.len() > 0;
+    }
+    if k == ob_term::SPECFN {
+        cat(&mut out, b"[\"function\",");
+        quoted(&mut out, arg(&t, a, 0), &t);
+        cat(&mut out, b",");
+        quoted(&mut out, arg(&t, a, 1), &t);
+        cat(&mut out, b"]");
+        return true;
+    }
+    if k == ob_term::INFIX {
+        let tag = operator(arg(&t, a, 0));
+        if tag.len() == 0 { return false; }
+        cat(&mut out, b"[\"op\",\"");
+        cat(&mut out, &tag);
+        cat(&mut out, b"\",");
+    } else if k == ob_term::ITE || k == ob_term::CITE {
+        cat(&mut out, b"[\"ite\",");
+        if k == ob_term::ITE { from = 0; }
+    } else if k == ob_term::APP {
+        cat(&mut out, b"[\"app\",");
+        let head = reify(&mut out, arg(&t, a, 0), &vars, fuel - 1, &t);
+        if !head { return false; }
+        cat(&mut out, b",[");
+        close = true;
+    } else { return false; }
+    for i in from..count(&t, a) {
+        if i > from { cat(&mut out, b","); }
+        let good = reify(&mut out, arg(&t, a, i), &vars, fuel - 1, &t);
+        if !good { return false; }
+    }
+    if close { cat(&mut out, b"]"); }
+    cat(&mut out, b"]");
+    true
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses alloc, fs {
+    match std::fs::write_new(&path, &data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn pointwise(w: &mut ob_world::World, d: &ob_unfold::Definitions) -> Option<Vec<u8>> uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out, b"[");
+    let fns = image::get(&w.p, w.p.root, core_ids::PROGRAM_SPEC_FNS);
+    for i in 0usize..image::len(&w.p, fns) {
+        let f = image::item(&w.p, fns, i);
+        let head = function_term(&mut w, i, f)?;
+        let row = ob_bodies::body(&d.bodies, head);
+        if row == 0 { complain(b"a function has no equation"); return None; }
+        let n = ob_bodies::arity(&d.bodies, row);
+        let mut fine = kind(&w.t, ob_bodies::result_carrier(&d.bodies, row)) == ob_term::INT_C;
+        let mut outer = np_map::new_table();
+        let mut vars: Vec<u64> = vec_new();
+        let mut call: Vec<u64> = vec_new();
+        push(&mut call, head);
+        for k in 0usize..n {
+            if kind(&w.t, ob_bodies::param_carrier(&d.bodies, row, k)) != ob_term::INT_C { fine = false; }
+            let b = ob_term::binder(b"pointwise_arg", &mut w.t);
+            np_map::set(&mut outer, b, 1);
+            push(&mut vars, b);
+            let v = ob_term::var(b, &mut w.t);
+            push(&mut call, v);
+        }
+        if !fine { complain(b"an argument or a result is no integer"); return None; }
+        let mut body = 0u64;
+        if n > 0 {
+            let whole = ob_term::mk(ob_term::APP, &call, &mut w.t);
+            body = ob_copy::observed_body(&d.bodies, whole, &outer, &mut w.t);
+        }
+        if body == 0 { complain(b"a call has no equation"); return None; }
+        if i > 0 { cat(&mut out, b","); }
+        cat(&mut out, b"{\"arity\":");
+        cat_number(&mut out, n as u64);
+        cat(&mut out, b",\"body\":");
+        let good = reify(&mut out, body, &vars, 256, &w.t);
+        if !good { complain(b"an equation has another form"); return None; }
+        cat(&mut out, b",\"module\":");
+        quoted(&mut out, arg(&w.t, head, 0), &w.t);
+        cat(&mut out, b",\"name\":");
+        quoted(&mut out, arg(&w.t, head, 1), &w.t);
+        cat(&mut out, b"}");
+    }
+    cat(&mut out, b"]");
+    Some(out)
+}
+
+fn function_term(w: &mut ob_world::World, i: usize, f: u64) -> Option<u64> uses alloc {
+    let span = image::get(&w.p, f, core_ids::SPECFN_SPAN);
+    ob_render::spec_fn_term(&mut w, i as u64, span)
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let version = path_argument(2)?;
+    let path = path_argument(3)?;
+    let definitions = path_argument(4)?;
+    let observed = path_argument(5)?;
+    if !is(&mode, b"pointwise") || (!is(&version, b"1") && !is(&version, b"2")) { complain(b"another command"); return None; }
+    let input = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut w = ob_world::load(&input, (version[0] - 48) as u64)?;
+    ob_contract::check(&mut w)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let rows = pointwise(&mut w, &d)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    save(&definitions, &defs)?;
+    save(&observed, &rows)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"equations: no observation of the program\n"); 1 },
+    }
+}

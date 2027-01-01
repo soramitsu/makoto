@@ -1,0 +1,361 @@
+// Terms in a short notation, for the case files under cases/. The checker
+// does not use this module.
+//
+//   12 -3 #12            an integer and a natural numeral
+//   true False unit _    literals, and a hole
+//   x x$2                a name in scope, or else a constant. A variable x$2
+//                        is spelled x in the goal
+//   (= a b)              + - * / % = != < <= > >= & | -> <->
+//   (! a) (neg a) (~ a)  logical, integer and Boolean negation
+//   (if c a b) (cif CARRIER c a b) (dif h c a b) (cdif CARRIER h c a b)
+//   (all x CARRIER a) (ex x CARRIER a) (let x CARRIER v a)
+//   (match s PATTERN a ...)   none, (some x), (some _), (v M T V), _, and
+//                        (some !x) for a variable x of the goal
+//   (. a f) (upd a f v) (rec CARRIER f a ...) (list CARRIER a ...)
+//   (none CARRIER) (v M T V a ...) (fn M f a ...) (len s) (get s i) (type CARRIER)
+//   (f a ...)            the application of a name or a constant
+//   CARRIER              Int Bool Prop Unit (List C) (Option C)
+//                        (Map C C) (Set C) (Vector C) (T M Name)
+use np_map::pop;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CTOR;
+use ob_term::DITE;
+use ob_term::EXISTS;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::INFIX;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SET_C;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::VECTOR_C;
+use ob_term::cst;
+use ob_term::int_text;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::name;
+use ob_term::push;
+use ob_term::var;
+
+pub struct Reader {
+    pub at: usize,
+    pub failed: bool,
+    // Pairs of a name and its term.
+    pub scope: Vec<u64>,
+}
+
+pub fn new_reader() -> Reader uses alloc { let r = Reader { at: 0, failed: false, scope: vec_new() }; r }
+
+fn space(s: &[u8], r: &mut Reader) { while r.at < s.len() && s[r.at] == 32 { r.at += 1; } }
+
+fn stop_of(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 32 && s[i] != 40 && s[i] != 41 { i += 1; }
+    i
+}
+
+fn wrong(r: &mut Reader) -> u64 { r.failed = true; 0 }
+
+fn is(s: &[u8], a: usize, b: usize, word: &[u8]) -> bool {
+    if b-a != word.len() { return false; }
+    for i in 0usize..word.len() { if s[a+i] != word[i] { return false; } }
+    true
+}
+
+// The identity of the next word.
+pub fn word(s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    space(&s,&mut r);
+    let a = r.at;
+    let b = stop_of(&s,a);
+    if a == b { return wrong(&mut r); }
+    r.at = b;
+    name(&s[a..b],&mut t)
+}
+fn close(s: &[u8], r: &mut Reader) {
+    space(&s,&mut r);
+    if r.at < s.len() && s[r.at] == 41 { r.at += 1; } else { r.failed = true; }
+}
+fn ends(s: &[u8], r: &mut Reader) -> bool { space(&s,&mut r); r.at >= s.len() || s[r.at] == 41 }
+
+pub fn carrier(s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    space(&s,&mut r);
+    if r.at >= s.len() || r.failed { return wrong(&mut r); }
+    let mut a = r.at;
+    if s[a] != 40 {
+        let b = stop_of(&s,a);
+        r.at = b;
+        if is(&s,a,b,b"Int") { return leaf(INT_C,&mut t); }
+        if is(&s,a,b,b"Bool") { return leaf(BOOL_C,&mut t); }
+        if is(&s,a,b,b"Prop") { return leaf(PROP_C,&mut t); }
+        if is(&s,a,b,b"Unit") { return leaf(UNIT_C,&mut t); }
+        return wrong(&mut r);
+    }
+    a += 1;
+    let b = stop_of(&s,a);
+    r.at = b;
+    let mut xs: Vec<u64> = vec_new();
+    let mut k = 0u64;
+    if is(&s,a,b,b"T") {
+        k = NAMED_C;
+        for i in 0usize..2 { let x = word(&s,&mut r,&mut t); push(&mut xs,x); }
+    } else {
+        if is(&s,a,b,b"List") { k = LIST_C; }
+        else if is(&s,a,b,b"Option") { k = OPTION_C; }
+        else if is(&s,a,b,b"Set") { k = SET_C; }
+        else if is(&s,a,b,b"Vector") { k = VECTOR_C; }
+        else if is(&s,a,b,b"Map") { k = MAP_C; }
+        else { return wrong(&mut r); }
+        let x = carrier(&s,&mut r,&mut t);
+        push(&mut xs,x);
+        if k == MAP_C { let y = carrier(&s,&mut r,&mut t); push(&mut xs,y); }
+    }
+    close(&s,&mut r);
+    mk(k,&xs,&mut t)
+}
+
+// The word for a new variable: its name in the file and in the goal.
+#[derive(Copy)]
+pub struct Name { pub scoped: u64, pub printed: u64 }
+pub fn new_name(s: &[u8], r: &mut Reader, t: &mut Terms) -> Name uses alloc {
+    space(&s,&mut r);
+    let a = r.at;
+    let mut b = a;
+    while b < s.len() && s[b] != 32 && s[b] != 41 && s[b] != 36 { b += 1; }
+    let printed = name(&s[a..b],&mut t);
+    let scoped = word(&s,&mut r,&mut t);
+    Name { scoped: scoped, printed: printed }
+}
+// Bring the variable into scope and answer its identity.
+pub fn bind(n: Name, r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    let b = ob_term::binder_named(n.printed,&mut t);
+    let v = var(b,&mut t);
+    define(n.scoped,v,&mut r);
+    b
+}
+pub fn define(text: u64, a: u64, r: &mut Reader) uses alloc { push(&mut r.scope,text); push(&mut r.scope,a); }
+fn leave(r: &mut Reader) uses alloc { let a = pop(&mut r.scope); let b = pop(&mut r.scope); }
+
+fn infix_of(s: &[u8], a: usize, b: usize) -> u64 {
+    let c = s[a];
+    if b-a == 1 {
+        if c == 43 { return 0; }
+        if c == 45 { return 1; }
+        if c == 42 { return 2; }
+        if c == 47 { return 3; }
+        if c == 37 { return 4; }
+        if c == 61 { return 5; }
+        if c == 60 { return 7; }
+        if c == 62 { return 9; }
+        if c == 38 { return 11; }
+        if c == 124 { return 12; }
+    }
+    if is(&s,a,b,b"!=") { return 6; }
+    if is(&s,a,b,b"<=") { return 8; }
+    if is(&s,a,b,b">=") { return 10; }
+    if is(&s,a,b,b"->") { return 13; }
+    if is(&s,a,b,b"<->") { return 14; }
+    99
+}
+
+fn atom(s: &[u8], a: usize, b: usize, r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    let c = s[a];
+    if c == 35 { let id = name(&s[a+1..b],&mut t); return mk1(NAT,id,&mut t); }
+    if (c >= 48 && c <= 57) || (c == 45 && b > a+1) { return int_text(&s[a..b],&mut t); }
+    if is(&s,a,b,b"True") { return leaf(ob_term::TRUE,&mut t); }
+    if is(&s,a,b,b"False") { return leaf(ob_term::FALSE,&mut t); }
+    if is(&s,a,b,b"true") { return leaf(ob_term::BTRUE,&mut t); }
+    if is(&s,a,b,b"false") { return leaf(ob_term::BFALSE,&mut t); }
+    if is(&s,a,b,b"unit") { return leaf(UNIT,&mut t); }
+    if is(&s,a,b,b"_") { return leaf(HOLE,&mut t); }
+    let id = name(&s[a..b],&mut t);
+    let mut i = r.scope.len();
+    while i > 0 { i -= 2; if r.scope[i] == id { return r.scope[i+1]; } }
+    cst(&s[a..b],&mut t)
+}
+
+fn variant(kind: u64, s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    let m = word(&s,&mut r,&mut t);
+    let ty = word(&s,&mut r,&mut t);
+    let v = word(&s,&mut r,&mut t);
+    if r.failed { return 0; }
+    ob_term::mk3(kind,m,ty,v,&mut t)
+}
+
+// A pattern, and the number of names that it brings into scope.
+fn pattern(s: &[u8], r: &mut Reader, names: &mut u64, t: &mut Terms) -> u64 uses alloc {
+    space(&s,&mut r);
+    names = 0;
+    if r.at >= s.len() { return wrong(&mut r); }
+    let mut a = r.at;
+    if s[a] != 40 {
+        let b = stop_of(&s,a);
+        r.at = b;
+        if is(&s,a,b,b"none") { return leaf(P_NONE,&mut t); }
+        if is(&s,a,b,b"_") { return leaf(P_WILD,&mut t); }
+        return wrong(&mut r);
+    }
+    a += 1;
+    let b = stop_of(&s,a);
+    r.at = b;
+    if is(&s,a,b,b"v") { let c = variant(P_CTOR,&s,&mut r,&mut t); close(&s,&mut r); return c; }
+    if !is(&s,a,b,b"some") { return wrong(&mut r); }
+    let wild = name(b"_",&mut t);
+    if r.at+1 < s.len() && s[r.at+1] == 33 {
+        // A pattern that takes a variable of the goal once more.
+        r.at += 2;
+        let given = term(&s,&mut r,&mut t);
+        close(&s,&mut r);
+        if r.failed || ob_term::kind(&t,given) != ob_term::VAR { return wrong(&mut r); }
+        let id = ob_term::arg(&t,given,0); return mk1(P_SOME,id+1,&mut t);
+    }
+    let id = new_name(&s,&mut r,&mut t);
+    close(&s,&mut r);
+    if r.failed { return 0; }
+    if id.scoped == wild { return mk1(P_SOME,0,&mut t); }
+    let own = bind(id,&mut r,&mut t);
+    names = 1;
+    mk1(P_SOME,own+1,&mut t)
+}
+
+fn put(xs: &mut Vec<u64>, s: &[u8], r: &mut Reader, t: &mut Terms) uses alloc { let x = term(&s,&mut r,&mut t); push(&mut xs,x); }
+fn put_word(xs: &mut Vec<u64>, s: &[u8], r: &mut Reader, t: &mut Terms) uses alloc { let x = word(&s,&mut r,&mut t); push(&mut xs,x); }
+fn put_carrier(xs: &mut Vec<u64>, s: &[u8], r: &mut Reader, t: &mut Terms) uses alloc { let x = carrier(&s,&mut r,&mut t); push(&mut xs,x); }
+fn put_all(xs: &mut Vec<u64>, s: &[u8], r: &mut Reader, t: &mut Terms) uses alloc { while !r.failed && !ends(&s,&mut r) { put(&mut xs,&s,&mut r,&mut t); } }
+
+fn finish(k: u64, xs: &[u64], s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    close(&s,&mut r);
+    if r.failed { return 0; }
+    mk(k,&xs,&mut t)
+}
+
+// The term at the reader. On a mistake the reader has failed.
+pub fn term(s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
+    space(&s,&mut r);
+    if r.at >= s.len() || r.failed { return wrong(&mut r); }
+    let mut a = r.at;
+    if s[a] != 40 {
+        let b = stop_of(&s,a);
+        if a == b { return wrong(&mut r); }
+        r.at = b;
+        return atom(&s,a,b,&mut r,&mut t);
+    }
+    a += 1;
+    let b = stop_of(&s,a);
+    if a == b { return wrong(&mut r); }
+    r.at = b;
+    let mut xs: Vec<u64> = vec_new();
+    let op = infix_of(&s,a,b);
+    if op != 99 { push(&mut xs,op); put(&mut xs,&s,&mut r,&mut t); put(&mut xs,&s,&mut r,&mut t); return finish(INFIX,&xs,&s,&mut r,&mut t); }
+    let mut k = 0u64;
+    if is(&s,a,b,b"!") { k = NOT; }
+    else if is(&s,a,b,b"neg") { k = NEG; }
+    else if is(&s,a,b,b"~") { k = BNOT; }
+    if k != 0 { put(&mut xs,&s,&mut r,&mut t); return finish(k,&xs,&s,&mut r,&mut t); }
+    if is(&s,a,b,b"if") { k = ITE; } else if is(&s,a,b,b"cif") { k = CITE; } else if is(&s,a,b,b"dif") { k = DITE; } else if is(&s,a,b,b"cdif") { k = CDITE; }
+    if k != 0 {
+        if k == CITE || k == CDITE { put_carrier(&mut xs,&s,&mut r,&mut t); }
+        if k == DITE || k == CDITE {
+            // The proof of the condition has no uses in a case file.
+            let id = word(&s,&mut r,&mut t);
+            let own = ob_term::binder_named(id,&mut t);
+            push(&mut xs,own);
+        }
+        for i in 0usize..3 { put(&mut xs,&s,&mut r,&mut t); }
+        return finish(k,&xs,&s,&mut r,&mut t);
+    }
+    if is(&s,a,b,b"all") { k = FORALL; } else if is(&s,a,b,b"ex") { k = EXISTS; } else if is(&s,a,b,b"let") { k = LET; }
+    if k != 0 {
+        space(&s,&mut r);
+        if r.at < s.len() && s[r.at] == 33 {
+            // A quantifier that takes a variable of the goal once more.
+            r.at += 1;
+            let given = term(&s,&mut r,&mut t);
+            let of = carrier(&s,&mut r,&mut t);
+            if r.failed || ob_term::kind(&t,given) != ob_term::VAR { return wrong(&mut r); }
+            push(&mut xs,ob_term::arg(&t,given,0));
+            push(&mut xs,of);
+            if k == LET { put(&mut xs,&s,&mut r,&mut t); }
+            put(&mut xs,&s,&mut r,&mut t);
+            return finish(k,&xs,&s,&mut r,&mut t);
+        }
+        let id = new_name(&s,&mut r,&mut t);
+        let c = carrier(&s,&mut r,&mut t);
+        let mut v = 0u64;
+        if k == LET { v = term(&s,&mut r,&mut t); }
+        if r.failed { return 0; }
+        let own = bind(id,&mut r,&mut t);
+        push(&mut xs,own);
+        push(&mut xs,c);
+        if k == LET { push(&mut xs,v); }
+        put(&mut xs,&s,&mut r,&mut t);
+        leave(&mut r);
+        return finish(k,&xs,&s,&mut r,&mut t);
+    }
+    if is(&s,a,b,b"match") {
+        put(&mut xs,&s,&mut r,&mut t);
+        while !r.failed && !ends(&s,&mut r) {
+            let mut names = 0u64;
+            let p = pattern(&s,&mut r,&mut names,&mut t);
+            push(&mut xs,p);
+            put(&mut xs,&s,&mut r,&mut t);
+            if names > 0 { leave(&mut r); }
+        }
+        return finish(MATCH,&xs,&s,&mut r,&mut t);
+    }
+    if is(&s,a,b,b".") { put(&mut xs,&s,&mut r,&mut t); put_word(&mut xs,&s,&mut r,&mut t); return finish(PROJ,&xs,&s,&mut r,&mut t); }
+    if is(&s,a,b,b"upd") { put(&mut xs,&s,&mut r,&mut t); put_word(&mut xs,&s,&mut r,&mut t); put(&mut xs,&s,&mut r,&mut t); return finish(UPDATE,&xs,&s,&mut r,&mut t); }
+    if is(&s,a,b,b"rec") {
+        put_carrier(&mut xs,&s,&mut r,&mut t);
+        while !r.failed && !ends(&s,&mut r) { put_word(&mut xs,&s,&mut r,&mut t); put(&mut xs,&s,&mut r,&mut t); }
+        return finish(STRUCT,&xs,&s,&mut r,&mut t);
+    }
+    if is(&s,a,b,b"list") { put_carrier(&mut xs,&s,&mut r,&mut t); put_all(&mut xs,&s,&mut r,&mut t); return finish(LIST,&xs,&s,&mut r,&mut t); }
+    if is(&s,a,b,b"none") { put_carrier(&mut xs,&s,&mut r,&mut t); return finish(NONE,&xs,&s,&mut r,&mut t); }
+    if is(&s,a,b,b"type") { put_carrier(&mut xs,&s,&mut r,&mut t); return finish(TYPE,&xs,&s,&mut r,&mut t); }
+    let mut f = 0u64;
+    if is(&s,a,b,b"v") {
+        f = variant(CTOR,&s,&mut r,&mut t);
+        if r.failed { return 0; }
+    }
+    else if is(&s,a,b,b"fn") {
+        let m = word(&s,&mut r,&mut t);
+        let n = word(&s,&mut r,&mut t);
+        if r.failed { return 0; }
+        f = ob_term::mk2(SPECFN,m,n,&mut t);
+    }
+    else if is(&s,a,b,b"len") { f = cst(b"Makoto.Seq.len",&mut t); }
+    else if is(&s,a,b,b"get") { f = cst(b"Makoto.Seq.get",&mut t); }
+    else { f = atom(&s,a,b,&mut r,&mut t); }
+    push(&mut xs,f);
+    put_all(&mut xs,&s,&mut r,&mut t);
+    if xs.len() == 1 { close(&s,&mut r); return f; }
+    finish(APP,&xs,&s,&mut r,&mut t)
+}

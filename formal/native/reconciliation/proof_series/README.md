@@ -20,7 +20,7 @@ independent observations and reads the remaining Lean files locally.
 After compilation, `inspect` reopens both proof trees, binds ordered
 dependency lines to the original log bytes and checks the full inventory.
 
-The [archive host](../lifetime_archive.py) checks the inventory and
+The [archive host](../lifetime_archive.sh) checks the inventory and
 [fingerprint](archives.json) of every predecessor before reading its
 proofs. It passes regenerated modules, independent machine observations
 and the inherited totals to the [Makoto checker](src/archive.mkt).

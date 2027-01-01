@@ -41,7 +41,9 @@ end
 
 inductive Core where
   | literal | parameter (id : Nat) | bound (id : Nat)
-  | pass (x : Core) | unary (x : Core) | opaqueOne (x : Core) | binary (a b : Core)
+  | pass (x : Core) | unary (x : Core) | binary (a b : Core)
+  -- Operations without a meaning for the measure, by their number of parts.
+  | opaqueOne (x : Core) | opaqueTwo (a b : Core) | opaqueThree (a b c : Core)
   | children (args : List Core) | call (id : Nat) (args : List Core)
   | conditional (test yes no : Core)
   | letv (id fresh : Nat) (ranged : Bool) (rhs body : Core)
@@ -81,16 +83,17 @@ def project (names : Names) (params : Env) : Nat → Env → Core → Option Log
     | .bound id => return .var (← env.lookup id)
     | .pass x => sub x
     | .unary x => return .unary (← sub x)
-    | .opaqueOne x => return .builtin [← sub x]
     | .binary a b => return .binary (← sub a) (← sub b)
     | .children xs => return .builtin (← xs.mapM sub)
     -- No arithmetic interpretation, even for the cardinality of a set.
     -- A single uninterpreted node retains all child traces.
     | .mapEmpty | .setEmpty => return .builtin []
-    | .mapDom x | .setLen x => return .builtin (keep Source.collectionUnary [← sub x])
-    | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>
+    -- `read_spec` builds the node in one place for each number of parts, so
+    -- the other operations share the statements of the collections.
+    | .opaqueOne x | .mapDom x | .setLen x => return .builtin (keep Source.collectionUnary [← sub x])
+    | .opaqueTwo m k | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>
       return .builtin (keep Source.collectionBase [← sub m] ++ keep Source.collectionKey [← sub k])
-    | .mapInsert m k v =>
+    | .opaqueThree m k v | .mapInsert m k v =>
       return .builtin (keep Source.insertBase [← sub m] ++ keep Source.insertKey [← sub k] ++
         keep Source.insertValue [← sub v])
     | .call id xs =>
@@ -134,9 +137,9 @@ def observed (names : Names) (params : Env) : Nat → Env → Core → Option Tr
     | .children xs => return .children (← xs.mapM sub)
     | .mapEmpty | .setEmpty => return .children []
     | .mapDom x | .setLen x => return .children [← sub x]
-    | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>
+    | .opaqueTwo m k | .mapRemove m k | .mapGet m k | .setInsert m k | .setRemove m k | .setContains m k =>
       return .children [← sub m, ← sub k]
-    | .mapInsert m k v => return .children [← sub m, ← sub k, ← sub v]
+    | .opaqueThree m k v | .mapInsert m k v => return .children [← sub m, ← sub k, ← sub v]
     | .call id xs => return .call (← names id) (← xs.mapM sub)
     | .conditional g a b => return .conditional (← sub g) (← sub a) (← sub b)
     | .letv id fresh _ rhs b =>
@@ -204,20 +207,20 @@ theorem projection_exact (names : Names) (params : Env) (fuel : Nat) (env : Env)
         congrArg (Option.map view) ok
     | pass x => exact ih _ _ ok
     | unsupportedMatch => simp [project] at ok
-    | unary x | opaqueOne x =>
+    | unary x =>
       cases h : project names params n env x <;> simp_all [project,observed,view,views] <;> subst out <;> rfl
     | binary a b =>
       cases ha : project names params n env a <;> cases hb : project names params n env b <;>
         simp_all [project,observed,view] <;> subst out <;> rfl
     | mapEmpty | setEmpty => simp [project] at ok; subst out; rfl
-    | mapDom x | setLen x =>
+    | opaqueOne x | mapDom x | setLen x =>
       cases h : project names params n env x <;>
         simp_all [project,observed,view,views,keep,Source.collectionUnary] <;> subst out <;> rfl
-    | mapRemove m k | mapGet m k | setInsert m k | setRemove m k | setContains m k =>
+    | opaqueTwo m k | mapRemove m k | mapGet m k | setInsert m k | setRemove m k | setContains m k =>
       cases hm : project names params n env m <;> cases hk : project names params n env k <;>
         simp_all [project,observed,view,views,keep,Source.collectionBase,Source.collectionKey] <;>
         subst out <;> rfl
-    | mapInsert m k v =>
+    | opaqueThree m k v | mapInsert m k v =>
       cases hm : project names params n env m <;> cases hk : project names params n env k <;>
         cases hv : project names params n env v <;>
         simp_all [project,observed,view,views,keep,Source.insertBase,Source.insertKey,Source.insertValue] <;>

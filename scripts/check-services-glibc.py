@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run supplementary Tokio and Actix Web conformance tests on Linux glibc.
 
-Build makotoc from the same checkout with cargo build --release --locked -p makotoc.
+Build makotoc from the same checkout with toolchain/driver/build.sh.
 Requires Clang, LLD, OpenSSL 3 development files, Python and /usr/bin/curl.
 The compiler checks each application before emitting checked C. This harness
 links it to the in-tree scheduler and host runtime with the system allocator
@@ -13,12 +13,12 @@ import importlib
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from service_releases import private_compiler
 frameworks = importlib.import_module("check-services-frameworks")
 ROOT = frameworks.ROOT
 PROGRAMS = {"tokio": "tokio_sync_conformance", "actix_web": "actix_web_demo"}
@@ -54,7 +54,7 @@ def exercise(compiler, work, name, arch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--makotoc", type=Path, default=ROOT / "target/release/makotoc")
+    parser.add_argument("--makotoc", type=Path, default=ROOT / "target/makoto/bin/makotoc")
     parser.add_argument("--package", choices=PROGRAMS, help="default: run both applications")
     args = parser.parse_args()
     arch = SWITCH.get(platform.machine())
@@ -63,9 +63,7 @@ def main():
         parser.error("requires Linux glibc on aarch64 or x86_64")
     with tempfile.TemporaryDirectory(prefix="makoto-glibc-") as tmp:
         work = Path(tmp).resolve()
-        compiler = work / "makotoc"
-        shutil.copy2(args.makotoc, compiler)
-        compiler.chmod(0o555)
+        compiler = private_compiler(args.makotoc, work)
         print(f"{os.confstr('CS_GNU_LIBC_VERSION')}, makotoc sha256:{digest(compiler)}", flush=True)
         for name in ([args.package] if args.package else PROGRAMS):
             exercise(compiler, work, name, arch)

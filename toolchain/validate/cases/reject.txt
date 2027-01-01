@@ -1,0 +1,539 @@
+; The Rust tests of refusals at revision 48cecfbf: ill-formed Core, rule by
+; rule, with the documented code.
+
+; `f` as the case gives it, beside an empty entry.
+base fixture
+(package t)
+(fn main::f {ROW})
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+base only_main
+(package t)
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+
+case the fixture
+from fixture
+| full ok | ((x u8)) u8 (do (return x))
+
+; ---- E0900 structure -------------------------------------------------------
+
+case no entry
+from factorial
+- (entry main::main)
+expect full E0900
+expect partial ok
+case an entry that is not main::main
+from factorial
+- (entry main::main)
++ (entry main::fact)
+expect full E0900
+case a callee out of range
+from factorial
+- (call t0 main::fact (0u64))
++ (call _ #999 ()) (call t0 main::fact (0u64))
+expect full E0900
+case two functions of one name
+from factorial
+(fn main::fact ((n u64)) u64
+    (requires (<= (lift n) 20))
+    (ensures (>= (lift result) 1))
+    (decreases (lift n))
+    (temp t0 bool) (temp t1 u64) (temp t2 u64) (var r u64) (temp t3 u64)
+    (do
+        (let t0 (== n 0u64))
+        (if t0 ((return 1u64)) ())
+        (let t1 (- n 1u64))
+        (call t2 main::fact (t1))
+        (let r t2)
+        (let t3 (* n r))
+        (return t3)))
+expect full E0900
+case a span outside the files
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 (at 7 0 1)
+expect full E0900
+
+; ---- E0901 type formation --------------------------------------------------
+
+case types that no local may have
+from fixture
+| full E0901 | () () (var x int) (do (return))
+| full E0901 | ((x (Slice u8))) () (do (return))
+; Since 0.2, elements may have any executable type except a slice.
+| full E0901 | () () (var x (Array (Slice u8) 2)) (do (return))
+| full E0901 | () () (var x (Array u8 65536)) (do (return))
+case a recursive struct
+from aggregates
+- (struct main::Point copy (x i32) (y i32))
++ (struct main::Point (x i32) (y i32) (me main::Point))
+expect full E0901
+case a cyclic refinement
+from only_main
+(refine main::A main::B true)
+(refine main::B main::A true)
+expect full E0901
+case a Copy struct with a field that is not Copy
+from only_main
+(struct main::Inner (x u8))
+(struct main::Outer copy (i main::Inner))
+expect full E0901
+; Since 0.2, fields may have any executable type except a slice.
+case a slice as a field
+from only_main
+(struct main::S copy (o (Option u8)))
+(struct main::T (s (Slice u8)))
+expect full E0901
+
+; ---- E0902 executable typing -----------------------------------------------
+
+case operands of two types
+from fixture
+| full E0902 | ((a u8) (b u16)) u8 (temp t0 u8) (do (let t0 (+ a b)) (return t0))
+; A refined operand must be weakened by an explicit Coerce first.
+case a refined operand
+from only_main
+(refine main::Pct u8 (<= (lift self) 100))
+(fn main::f ((a main::Pct)) u8 (temp t0 u8) (do (let t0 (+ a 1u8)) (return t0)))
+expect full E0902
+case shift amounts and negation
+from fixture
+| full E0902 | ((a u8)) u8 (temp t0 u8) (do (let t0 (<< a 1u8)) (return t0))
+| full E0902 | ((a u8)) u8 (temp t0 u8) (do (let t0 (neg a)) (return t0))
+case a copy of a struct that is not Copy
+from aggregates
+- (let b2 (move b))
++ (let b2 b)
+expect full E0902
+case a move of a Copy value
+from fixture
+| full E0902 | ((a u8)) u8 (do (return (move a)))
+case a coercion to another base
+from only_main
+(refine main::Pct u8 (<= (lift self) 100))
+(fn main::f ((a u16)) main::Pct (temp t0 main::Pct) (do (let t0 (coerce a)) (return t0)))
+expect full E0902
+case a load of a value that is not Copy
+from only_main
+(struct main::S (x u8))
+(fn main::f ((a main::S)) () (temp t0 main::S) (do (let t0 (load a)) (return)))
+expect full E0902
+
+; ---- E0903 specification typing --------------------------------------------
+
+case the types of clauses
+from fixture
+| full E0903 | ((a u8)) u8 (requires (< a 10)) (do (return a))
+| full E0903 | ((a u8)) u8 (ensures (== result (+ (lift a) 0))) (do (return a))
+| full E0903 | ((a u8)) u8 (requires (lift a)) (do (return a))
+case the scope of bound variables
+from fixture
+| full E0903 | () () (requires (== (: int x$0) 0)) (do (return))
+| full E0903 | () () (requires (forall ((x$0 int)) (== x$0 x$0))) (requires (forall ((x$0 int)) (== x$0 x$0))) (do (return))
+
+; ---- E0904 initialization and moves ----------------------------------------
+
+case a use before initialization
+from fixture
+| full E0904 | () u8 (var x u8) (do (return x))
+case a use after a move, and a move in a loop
+from only_main
+(struct main::S (x u8))
+(fn main::sink ((s main::S)) () (do (return)))
+(fn main::f () () (var a main::S)
+    (do
+        (let a (struct main::S 1u8))
+        (call _ main::sink ((move a)))
+        (call _ main::sink ((move a)))
+        (return)))
+(fn main::g () () (var a main::S)
+    (do
+        (let a (struct main::S 1u8))
+        (while () true () (0) (call _ main::sink ((move a))))
+        (return)))
+expect full E0904 main::f
+expect full E0904 main::g
+case initialization at a join
+from fixture
+| full E0904 | ((c bool)) u8 (var x u8) (do (if c ((let x 1u8)) ()) (return x))
+| full ok | ((c bool)) u8 (var x u8) (do (if c ((let x 1u8)) ((let x 2u8))) (return x))
+| full E0904 | () u8 (var x u8) (do (let x 1u8) (let x 2u8) (return x))
+case a move out of a reference
+from only_main
+(struct main::S (x u8))
+(fn main::f ((r & main::S)) () (var t main::S) (do (let t (move r)) (return)))
+expect full E0904
+
+; ---- E0905 loans -----------------------------------------------------------
+
+; Acceptance fixture 2: `transfer(&mut a, &mut a, 1)`.
+case the same balance twice
+from transfer
+- (call t0 main::transfer ((&mut a) (&mut b) 30u64))
++ (call t0 main::transfer ((&mut a) (&mut a) 30u64))
+expect full E0905
+case an exclusive loan and a read of one local
+from only_main
+(fn main::g ((x &mut u8) (y u8)) () (do (return)))
+(fn main::f () () (mut a u8) (do (let a 1u8) (call _ main::g ((&mut a) a)) (return)))
+expect full E0905
+; Lending a Pct place as `&mut u8` is refused. The shared loan weakens.
+case the type of a mutable loan is exact
+from only_main
+(refine main::Pct u8 (<= (lift self) 100))
+(fn main::g ((x &mut u8)) () (do (return)))
+(fn main::h ((x & u8)) () (do (return)))
+(fn main::f () () (mut a main::Pct) (temp t0 u8)
+    (do
+        (let t0 5u8)
+        (let a (coerce t0))
+        (call _ main::h ((& a)))
+        (call _ main::g ((&mut a)))
+        (return)))
+count full 1 E0905
+case a loan of an element at an index that was not checked
+from faults
+- ((& arr) 1usize)
++ ((& arr [arr]) 1usize)
+- ((& arr) 2usize)
++ ((& arr [arr]) 2usize)
+expect full E0916
+
+; ---- E0906 writes ----------------------------------------------------------
+
+case writes need a writable root
+from fixture
+| full E0906 | () () (var x u8) (do (let x 1u8) (store x 2u8) (return))
+| full E0906 | ((x & u8)) () (do (store x 2u8) (return))
+| full E0906 | ((a &mut (Slice u8)) (b & (Slice u8))) () (do (store a 0u8) (return))
+case a mutable loan of an immutable local
+from transfer
+- (mut a u64)
++ (var a u64)
+- (mut b u64)
++ (var b u64)
+- (mut c u64)
++ (var c u64)
+expect full E0906
+
+; ---- E0907 exits -----------------------------------------------------------
+
+case implicit exits and dead code
+from fixture
+| full E0907 | () () (do)
+| full E0907 | () () (do (return) (return))
+| full E0907 | ((c bool)) () (do (if c ((return)) ((unreachable))) (return))
+| full E0907 | () u8 (do (return))
+| full E0907 | () () (do (return ()))
+
+; ---- E0908 patterns --------------------------------------------------------
+
+case switch arms are exhaustive, ordered and disjoint
+from fixture
+| full ok | ((x (Option u8))) () (do (switch x ((some _) (return)) (none (return))))
+| full E0908 | ((x (Option u8))) () (do (switch x ((some _) (return))))
+| full E0908 | ((x (Option u8))) () (do (switch x ((some _) (return)) (none (return)) (_ (return))))
+| full E0908 | ((x (Option u8))) () (do (switch x (_ (return)) (none (return))))
+| full E0908 | ((x (Option u8))) () (do (switch x (none (return)) (none (return)) (_ (return))))
+| full E0908 | ((x u8)) () (do (switch x (256 (return)) (_ (return))))
+| full E0908 | ((x u8)) () (do (switch x (01 (return)) (_ (return))))
+| full E0908 | ((x u8)) () (do (switch x (1 (return))))
+| full E0908 | ((x bool)) () (do (switch x (1 (return)) (_ (return))))
+| full ok | ((x bool)) () (do (switch x (true (return)) (false (return))))
+case all 256 values of u8 need no wildcard
+from only_main
+(fn main::f ((x u8)) () (do (switch x
+gen 256 ({i} (return))
+ )))
+expect full ok
+
+; ---- E0909 effects ---------------------------------------------------------
+
+case a caller without the effect of its callee
+from search
+- (fn main::print_result ((r (Option usize))) () (uses Io)
++ (fn main::print_result ((r (Option usize))) ()
+expect full E0909
+case an effect given twice
+from search
+- (fn main::main () () (uses Io)
++ (fn main::main () () (uses Io Io)
+expect full E0909
+
+; ---- E0910 call graph ------------------------------------------------------
+
+case mutual recursion
+from only_main
+(fn main::a () () (do (call _ main::b ()) (return)))
+(fn main::b () () (do (call _ main::a ()) (return)))
+expect full E0910
+case recursion without a measure
+from factorial
+- (decreases (lift n))
+expect full E0910
+case a measure without recursion
+from transfer
+- (amount u64)) bool pub
++ (amount u64)) bool pub (decreases 0)
+expect full E0910
+case a specification that is marked recursive and is not
+from search
+- bool pub sealed
++ bool pub sealed rec
+expect full E0910
+case a recursive function that is forced inline
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 inline
+expect full E0910
+
+; ---- E0911 ghost separation ------------------------------------------------
+
+case ghost locals stay out of executable code
+from fixture
+| full E0911 | () u8 (ghost g u8) (do (set g 1u8) (return g))
+| full E0911 | () () (var x u8) (do (set x 1u8) (return))
+| full ok | () () (ghost g int) (do (set g 1) (assert (== g 1)) (return))
+
+; ---- E0912 sites -----------------------------------------------------------
+
+case sites out of order
+from search
+- (let t0 (len data))
++ (@ 2 (let t0 (len data)))
+- (let hi t0)
++ (@ 1 (let hi t0))
+expect full E0912
+
+; ---- E0913 specification contexts ------------------------------------------
+
+case old and result where they are not allowed
+from fixture
+| full E0913 | ((a u8)) u8 (requires (== (old a) a)) (do (return a))
+| full E0913 | () () (ensures (== result ())) (do (return))
+| full E0913 | ((a u8)) u8 (ensures (== (old result) a)) (do (return a))
+| full E0913 | ((a u8)) u8 (var x u8) (requires (== x a)) (do (let x a) (return x))
+| full E0913 | () () (requires (== (: u8 self) 1u8)) (do (return))
+case a refinement with an unbounded quantifier
+from only_main
+(refine main::Q u8 (forall ((k$0 int)) (== k$0 k$0)))
+expect full E0913
+
+; ---- E0914 intrinsics ------------------------------------------------------
+
+case print_str takes one byte string
+from search
+- (call _ print_str ("none"))
++ (call _ print_str (1u8))
+expect full E0914
+case a console record with another parameter type
+from factorial
+< "ty":{"Int":"U64"}}],"name":{"module":"@builtin","name":"print_uint"}
+> "ty":{"Int":"I64"}}],"name":{"module":"@builtin","name":"print_uint"}
+expect full E0914
+case a console record in another module
+from factorial
+< {"module":"@builtin","name":"print_int"}
+> {"module":"builtin","name":"print_int"}
+expect full E0914
+case console records in another order
+(bare)
+(package t)
+(fn @builtin::print_uint ((x u64)) () pub (uses Io) (op PrintUint))
+(fn @builtin::print_int ((x i64)) () pub (uses Io) (op PrintInt))
+(fn @builtin::print_bool ((x bool)) () pub (uses Io) (op PrintBool))
+(fn @builtin::print_str () () pub (uses Io) (op PrintStr))
+(fn @builtin::println () () pub (uses Io) (op Println))
+(fn main::main () () (do (return)))
+(entry main::main)
+expect full E0914
+case a second record of println
+from factorial
+(fn @builtin::println () () pub (uses Io) (op Println))
+expect full E0914
+case a console record with a span
+from factorial
+< "name":{"module":"@builtin","name":"print_bool"},"params":[{"local":0,"mode":"Value"}],"public":true,"requires":[],"ret":"Unit","span":{"file":4294967295,"hi":0,"lo":0}
+> "name":{"module":"@builtin","name":"print_bool"},"params":[{"local":0,"mode":"Value"}],"public":true,"requires":[],"ret":"Unit","span":{"file":0,"hi":0,"lo":0}
+expect full E0914
+
+base read_byte
+(package t)
+(fn main::main () () (do (return)))
+(entry main::main)
+(fn @builtin::read_byte () {ROW} (op ReadByte))
+end
+case the record of read_byte
+from read_byte
+| full ok | (Option u8) pub (uses Io)
+| full E0914 | (Option u8) pub
+| full E0914 | () pub (uses Io)
+case a second record of read_byte
+from read_byte
+with ROW (Option u8) pub (uses Io)
+(fn @builtin::read_byte () (Option u8) pub (uses Io) (op ReadByte))
+expect full E0914
+
+; ---- E0919 constants -------------------------------------------------------
+
+base constants
+(package t)
+(refine main::Pct u8 (<= (lift self) 100))
+(struct main::P copy (a main::Pct) (b (Array u8 2)))
+(const main::OK main::Pct (coerce main::Pct 50u8))
+(const main::S main::P (struct main::P (coerce main::Pct 1u8) (array u8 7u8 7u8)))
+(const main::E (Array u8 0) (array u8))
+(const main::O (Option main::Pct) (some (coerce main::Pct 3u8)))
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+case closed literal trees
+from constants
+expect full ok
+case a bare literal of a refined type
+from constants
+- (coerce main::Pct 50u8)
++ 50u8
+expect full E0903
+expect full E0919
+case a constant that names a limit
+from constants
+- (coerce main::Pct 50u8)
++ (coerce main::Pct (max u8))
+expect full E0919
+case a constant coerced twice
+from constants
+- (coerce main::Pct 50u8)
++ (coerce main::Pct (coerce main::Pct 5u8))
+expect full E0903
+case an empty constant that repeats
+from constants
+- (array u8))
++ (repeat 7u8 0))
+expect full E0919
+case a field that repeats
+from constants
+- (array u8 7u8 7u8)
++ (repeat 7u8 2)
+expect full E0919
+case a constant that computes
+from constants
+- (coerce main::Pct 3u8)
++ (coerce main::Pct (+ 1 2))
+expect full E0903
+case a constant that reads a local
+from constants
+- (coerce main::Pct 50u8)
++ (coerce main::Pct (: u8 #0))
+expect full E0913
+
+; ---- E0918 loops -----------------------------------------------------------
+
+; `while { return 1 } test false decreases 0 do {}` is accepted as the last
+; statement. Nothing may follow it.
+case loop heads that never complete normally
+from fixture
+| full ok | () u8 (temp t0 u8) (do (while ((let t0 1u8) (return t0)) false () (0)))
+| full ok | () () (do (while ((unreachable)) false () (0)))
+| full E0918 | () u8 (temp t0 u8) (do (while ((let t0 1u8) (return t0)) true () (0)))
+| full E0918 | () u8 (temp t0 u8) (do (while ((let t0 1u8) (return t0)) false () (0) (assume true)))
+| full E0907 | () u8 (temp t0 u8) (do (while ((let t0 1u8) (return t0)) false () (0)) (return 2u8))
+case a loop without a measure
+from search
+- ((- (lift hi) (lift lo)))
++ ()
+expect full E0918
+; `mid` is bound only inside the body.
+case an invariant over a local of the body
+from search
+- ((where (chain$2 int)
++ ((== mid mid) (where (chain$2 int)
+expect full E0904
+
+; ---- Specifications --------------------------------------------------------
+
+base nested_calls
+(package t)
+(spec main::f ((n int)) int rec (decreases n) (is (ite (<= n 0) 0 {ROW})))
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+case a recursive call as an argument
+from nested_calls
+| full ok | (+ (main::f (- n 1)) 1)
+| full E0910 | (main::f (main::f (- n 1)))
+case a lift is exactly on the side that is not int
+from fixture
+| full ok | ((x u8)) () (requires (== (lift x) 3)) (do (return))
+| full E0903 | ((x u8)) () (requires (== x 3)) (do (return))
+| full E0903 | ((x u8)) () (requires (== (lift x) (lift 3))) (do (return))
+| full E0903 | () () (requires (== (lift 1) 1)) (do (return))
+case ranges only on quantified variables
+from fixture
+| full E0903 | () () (requires (where (k$0 int 0 3) 1 (== k$0 1))) (do (return))
+| full ok | () () (do (assert-forall ((k$0 0 3)) _ (< k$0 3)) (return))
+; Since 0.2 a byte string is a `[u8; N]` value, so it does not return a u8.
+case a byte string for a byte
+from fixture
+| full E0902 | () u8 (do (return "x"))
+
+; ---- E0915 examples --------------------------------------------------------
+
+case an example with another number
+from transfer
+< @example1
+> @example7
+expect full E0915
+case an example that lacks the outcome of a loan
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ (100u64 (5u64 => 35u64) 30u64) ==
+expect full E0915
+case an example that lacks its outcome
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) == true)
++ ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==)
+expect full E0915
+case an example that lacks its last argument
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ ((100u64 => 70u64) (5u64 => 35u64)) ==
+expect full E0915
+; Another slice length is well typed. The obligation `example` refuses it later.
+case an example with a longer slice
+from search
+- ((array u32 1u32 3u32 5u32) 3u32) ==
++ ((array u32 1u32 2u32 3u32 4u32) 3u32) ==
+expect full ok
+
+; ---- E0916 checked indices -------------------------------------------------
+
+case an index must be checked for the same place
+from fixture
+| full E0916 | ((a & (Slice u8))) u8 (var i usize) (temp t0 u8) (do (let i 0usize) (let t0 (load (a [i]))) (return t0))
+| full E0916 | ((a & (Slice u8)) (b & (Slice u8))) u8 (temp t0 usize) (temp t1 u8) (do (check t0 0usize a) (let t1 (load (b [t0]))) (return t1))
+
+; ---- E0917 locals tables ---------------------------------------------------
+
+case a mutable temporary of fact
+from factorial
+< "mutable":false,"origin":{"Temp":0},"span":{"file":4294967295,"hi":0,"lo":0},"ty":"Bool"
+> "mutable":true,"origin":{"Temp":0},"span":{"file":4294967295,"hi":0,"lo":0},"ty":"Bool"
+expect full E0917
+case two locals of one origin
+from factorial
+< "origin":{"Temp":3}
+> "origin":{"Source":{"name":"r","shadow":0}}
+expect full E0917
+case a call destination that is a source local
+from factorial
+- (temp t2 u64) (var r u64)
++ (var rr u64) (var r u64)
+- (call t2 main::fact (t1))
++ (call rr main::fact (t1))
+- (let r t2)
++ (let r rr)
+expect full E0917

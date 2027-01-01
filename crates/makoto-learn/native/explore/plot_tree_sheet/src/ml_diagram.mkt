@@ -1,0 +1,146 @@
+use ml_geometry::{level, swing};
+use ml_real::{clamp, is_finite, max, min};
+use ml_vec::push;
+
+impl Sheet {
+    pub fn new(theme: &Theme) -> Sheet {
+        let mut s = Scene::new(theme.width, theme.height);
+        if theme.painted {
+            s.background(theme.paper);
+        }
+        Sheet {
+            theme: theme,
+            scene: s,
+            words: vec_new(),
+            unnamed: vec_new(),
+            unnumbered: vec_new(),
+            cut: vec_new(),
+            reduced: vec_new(),
+            keys: vec_new(),
+            unlabelled: false,
+        }
+    }
+
+    pub fn write(
+        &mut self,
+        role: Role,
+        owner: usize,
+        label: &Label,
+        spot: Spot,
+        color: Rgba,
+    ) -> Result<(), Error> {
+        if label.spans.len() == 0 {
+            return Ok(());
+        }
+        self.scene.label(&label, spot.at, spot.anchor, spot.baseline, spot.turn, color);
+        push(&mut self.words, Word { role: role, owner: owner, quad: quad(&label, spot) })
+    }
+
+    pub fn sound(&self) -> Result<(), Error> {
+        match self.scene.fault() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+pub fn inside(t: &Theme) -> Rect {
+    let m = t.margin;
+    Rect { left: m, bottom: m, right: t.width - m, top: t.height - m }
+}
+
+pub fn level_spot(x: f64, y: f64, anchor: Anchor, baseline: Baseline) -> Spot {
+    Spot { at: Point { x: x, y: y }, anchor: anchor, baseline: baseline, turn: level() }
+}
+
+pub fn quad(label: &Label, spot: Spot) -> Quad {
+    let x = match spot.anchor {
+        Anchor::Left => 0.0,
+        Anchor::Center => 0.0 - label.width / 2.0,
+        Anchor::Right => 0.0 - label.width,
+    };
+    // The height of the baseline above the point that the spot names.
+    let y = match spot.baseline {
+        Baseline::Base => 0.0,
+        Baseline::Middle => 0.0 - label.cap / 2.0,
+        Baseline::Top => 0.0 - label.ascent,
+        Baseline::Bottom => label.descent,
+    };
+    let d = swing(spot.turn, x, y - label.descent);
+    Quad {
+        corner: Point { x: spot.at.x + d.x, y: spot.at.y + d.y },
+        width: label.width,
+        height: label.ascent + label.descent,
+        turn: spot.turn,
+    }
+}
+
+fn corner(q: Quad, right: bool, top: bool) -> Point {
+    let d = swing(q.turn, if right { q.width } else { 0.0 }, if top { q.height } else { 0.0 });
+    Point { x: q.corner.x + d.x, y: q.corner.y + d.y }
+}
+
+pub fn corners(q: Quad) -> [Point; 4] {
+    let all = [
+        corner(q, false, false),
+        corner(q, true, false),
+        corner(q, true, true),
+        corner(q, false, true),
+    ];
+    all
+}
+
+pub fn around(q: Quad) -> Rect {
+    let c = corners(q);
+    Rect {
+        left: min(min(c[0].x, c[1].x), min(c[2].x, c[3].x)),
+        bottom: min(min(c[0].y, c[1].y), min(c[2].y, c[3].y)),
+        right: max(max(c[0].x, c[1].x), max(c[2].x, c[3].x)),
+        top: max(max(c[0].y, c[1].y), max(c[2].y, c[3].y)),
+    }
+}
+
+/// `p` in the directions of the box, seen from its corner.
+fn seen_from(q: Quad, p: Point) -> Point {
+    let dx = p.x - q.corner.x;
+    let dy = p.y - q.corner.y;
+    Point { x: dx * q.turn.cos + dy * q.turn.sin, y: dy * q.turn.cos - dx * q.turn.sin }
+}
+
+/// Whether a side of `a` parts the boxes.
+fn parted(a: Quad, b: Quad) -> bool {
+    let c = corners(b);
+    let mut low_x: f64 = 1e300;
+    let mut high_x: f64 = -1e300;
+    let mut low_y: f64 = 1e300;
+    let mut high_y: f64 = -1e300;
+    for i in 0..4usize {
+        let p = seen_from(a, c[i]);
+        low_x = min(low_x, p.x);
+        high_x = max(high_x, p.x);
+        low_y = min(low_y, p.y);
+        high_y = max(high_y, p.y);
+    }
+    high_x <= 0.0 || low_x >= a.width || high_y <= 0.0 || low_y >= a.height
+}
+
+pub fn overlap(a: Quad, b: Quad) -> bool {
+    !parted(a, b) && !parted(b, a)
+}
+
+pub fn touches(q: Quad, x: f64, y: f64, r: f64) -> bool {
+    let p = seen_from(q, Point { x: x, y: y });
+    let dx = p.x - clamp(p.x, 0.0, q.width);
+    let dy = p.y - clamp(p.y, 0.0, q.height);
+    dx * dx + dy * dy < r * r
+}
+
+pub fn holds(r: Rect, q: Quad) -> bool {
+    let a = around(q);
+    a.left >= r.left && a.right <= r.right && a.bottom >= r.bottom && a.top <= r.top
+}
+
+pub fn has_room(r: Rect) -> bool {
+    let sound = is_finite(r.left) && is_finite(r.right) && is_finite(r.bottom) && is_finite(r.top);
+    sound && r.right > r.left && r.top > r.bottom
+}

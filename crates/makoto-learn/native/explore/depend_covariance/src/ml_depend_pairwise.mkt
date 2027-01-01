@@ -1,0 +1,142 @@
+use ml_depend_covariance::spectrum;
+use ml_depend_nearest::{Nearest, same_diagonal, search_default, semidefinite, square};
+use ml_matrix::{assemble, is_valid};
+use ml_matrix_cells::cell_fits;
+use ml_stats::Estimate;
+use ml_stats_correlation::{Deletion, covariances_present};
+use ml_vector::all_finite;
+
+pub fn repair_default() -> Repair {
+    Repair::SameDiagonal(search_default())
+}
+
+/// The diagonal must be known.
+fn known(a: &[f64], n: usize) -> bool
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        if a[i * n + i] != a[i * n + i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Put 0 in the place of a NaN, and count them.
+fn fill_unknown(a: &mut [f64]) -> usize
+    ensures a.len() == old(a).len()
+{
+    let mut count: usize = 0;
+    for i in 0..a.len()
+        invariant a.len() == old(a).len()
+    {
+        if a[i] != a[i] {
+            a[i] = 0.0;
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+fn least(counts: &[usize]) -> usize {
+    let mut few: usize = usize::MAX;
+    for i in 0..counts.len() {
+        if counts[i] < few {
+            few = counts[i];
+        }
+    }
+    if counts.len() == 0 { 0 } else { few }
+}
+
+fn kept(a: &Matrix) -> Result<Nearest, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => square(r, a.rows as int),
+        Err(_) => true,
+    }
+{
+    // No eigenvalue is below this floor, so nothing changes.
+    semidefinite(&a, -1.7976931348623157e308)
+}
+
+fn repaired(a: &Matrix, repair: Repair) -> Result<Nearest, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => square(r, a.rows as int),
+        Err(_) => true,
+    }
+{
+    match repair {
+        Repair::Keep => kept(&a),
+        Repair::Semidefinite => semidefinite(&a, 0.0),
+        Repair::SameDiagonal(o) => same_diagonal(&a, o),
+    }
+}
+
+fn joined(
+    r: Nearest,
+    counts: Vec<usize>,
+    unknown: usize,
+    before: Spectrum,
+    after: Spectrum,
+    n: usize,
+) -> Pairwise
+    requires square(r, n as int)
+    ensures pairs_of(result, n as int)
+{
+    let few = least(&counts);
+    let mut own = r;
+    let values = mem_replace(&mut own.values, assemble(vec_new(), 0, 0));
+    Pairwise {
+        counts: counts,
+        fewest: few,
+        unknown: unknown,
+        before: before,
+        spectrum: after,
+        changed: own.changed,
+        distance: own.distance,
+        iterations: own.iterations,
+        converged: own.converged,
+        values: values,
+    }
+}
+
+pub fn pairwise(x: &Matrix, repair: Repair) -> Result<Pairwise, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut c = covariances_present(&x, Estimate::Sample, Deletion::Pairwise)?;
+    if !known(&c.values.data, x.cols) {
+        return Err(Error::Domain);
+    }
+    let unknown = fill_unknown(&mut c.values.data);
+    if !all_finite(&c.values.data) {
+        return Err(Error::Domain);
+    }
+    let before = spectrum(&c.values)?;
+    let counts = mem_replace(&mut c.counts, vec_new());
+    match repaired(&c.values, repair) {
+        Ok(r) => finished(r, counts, unknown / 2, before, x.cols),
+        Err(e) => Err(e),
+    }
+}
+
+fn finished(r: Nearest, counts: Vec<usize>, unknown: usize, before: Spectrum, n: usize) -> Result<
+    Pairwise,
+    Error,
+>
+    uses alloc
+    requires square(r, n as int)
+    ensures match result {
+        Ok(p) => pairs_of(p, n as int),
+        Err(_) => true,
+    }
+{
+    match spectrum(&r.values) {
+        Ok(after) => Ok(joined(r, counts, unknown, before, after, n)),
+        Err(e) => Err(e),
+    }
+}

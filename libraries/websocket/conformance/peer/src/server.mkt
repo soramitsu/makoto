@@ -1,0 +1,935 @@
+// The client side of every case for the Makoto WebSocket server.
+use accept::accept_for;
+use frame::Conn;
+use frame::FIN;
+use frame::RSV1;
+use frame::RSV2;
+use frame::RSV3;
+use frame::attempt;
+use frame::closing;
+use frame::conn;
+use frame::expect;
+use frame::expect_bytes;
+use frame::expect_end;
+use frame::expect_failure;
+use frame::finish;
+use frame::frame;
+use frame::put;
+use frame::read_message;
+use frame::same;
+use frame::send_close;
+use frame::send_frame;
+use frame::transmit;
+use frame::transmit_pieces;
+use frame::wrong;
+use http::field_is;
+use http::has;
+use http::head_end;
+use http::read_head;
+use http::status_is;
+use link::after;
+use link::connect;
+use link::receive;
+use link::send;
+use link::WAIT_MS;
+use random::Random;
+use random::bytes;
+use random::fraction;
+use random::random;
+use random::range;
+use random::three_of;
+use run::Run;
+use run::begin;
+use run::begin_sized;
+use run::end;
+use text::append;
+use text::filled;
+use text::numbered;
+use text::scalar;
+use std::hex::append_padded_u64;
+use std::utf8::valid;
+
+const KEY: [u8; 24] = [
+    100, 71, 104, 108, 73, 72, 78, 104, 98, 88, 66, 115,
+    90, 83, 66, 117, 98, 50, 53, 106, 90, 81, 61, 61,
+];
+const MAX_FRAME: usize = 65536;
+const MAX_MESSAGE: usize = 1048576;
+const SWITCHING: [u8; 32] = [
+    72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 49, 32, 83, 119, 105,
+    116, 99, 104, 105, 110, 103, 32, 80, 114, 111, 116, 111, 99, 111, 108, 115,
+];
+
+/// Where the server listens and how it was started. An empty `ca` selects
+/// plain TCP.
+pub struct Target {
+    pub port: u16,
+    pub mode: u64,
+    pub ca: Vec<u8>,
+}
+
+fn dial(t: &Target) -> i64 uses io, net, time {
+    let h = connect(t.port);
+    if h < 0 { print_str("\t!the server has gone\n"); }
+    assert h >= 0;
+    if t.ca.len() == 0 { return h; }
+    let until = after(WAIT_MS);
+    let up = os_tls_client(h, b"localhost", 9, &t.ca, b"", b"", b"\x08http/1.1", until);
+    if up < 0 { return up; }
+    h
+}
+
+fn line(out: &mut Vec<u8>, name: &[u8], value: &[u8], changed: &[u8], other: &[u8]) uses alloc {
+    let replaced = same(&name, &changed);
+    if replaced && other.len() == 0 { return; }
+    append(&mut out, &name);
+    append(&mut out, b": ");
+    if replaced { append(&mut out, &other); } else { append(&mut out, &value); }
+    append(&mut out, b"\r\n");
+}
+
+/// An upgrade request whose field `changed` has the value `other`, or is left
+/// out when `other` is empty. `extra` holds further field lines.
+fn request(method: &[u8], version: &[u8], changed: &[u8], other: &[u8], extra: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &method);
+    append(&mut out, b" /kyc/status/ws ");
+    append(&mut out, &version);
+    append(&mut out, b"\r\n");
+    let key = KEY;
+    line(&mut out, b"Host", b"127.0.0.1", &changed, &other);
+    line(&mut out, b"Upgrade", b"websocket", &changed, &other);
+    line(&mut out, b"Connection", b"Upgrade", &changed, &other);
+    line(&mut out, b"Sec-WebSocket-Key", &key, &changed, &other);
+    line(&mut out, b"Sec-WebSocket-Version", b"13", &changed, &other);
+    append(&mut out, &extra);
+    append(&mut out, b"\r\n");
+    return out;
+}
+
+fn good() -> Vec<u8> uses alloc {
+    let out = request(b"GET", b"HTTP/1.1", b"", b"", b"");
+    return out;
+}
+
+/// Connect, send a head and any bytes after it, and read the answer's head.
+/// The bytes after that head stay in the connection's input.
+fn answer(t: &Target, wire: &[u8], head: &mut Vec<u8>) -> Conn uses io, alloc, net, time {
+    let h = dial(&t);
+    let mut rest: Vec<u8> = vec_new();
+    let mut sent = -1i64;
+    if h >= 0 { sent = send(h, &wire); }
+    if sent == 0 {
+        let raw = read_head(h);
+        let stop = head_end(&raw);
+        append(&mut head, &raw[0..stop]);
+        append(&mut rest, &raw[stop..raw.len()]);
+    }
+    let mut c = conn(h, true, rest);
+    if h < 0 { wrong(&mut c, b"no TLS connection"); }
+    if sent < 0 { wrong(&mut c, b"request not sent"); }
+    if head.len() == 0 { wrong(&mut c, b"no response head"); }
+    return c;
+}
+
+/// Open a WebSocket. `extra` is sent in the same write as the request.
+fn open(t: &Target, extra: &[u8]) -> Conn uses io, alloc, net, time {
+    let mut wire = good();
+    append(&mut wire, &extra);
+    let mut head: Vec<u8> = vec_new();
+    let mut c = answer(&t, &wire, &mut head);
+    let key = KEY;
+    let accept = accept_for(&key);
+    let switching = SWITCHING;
+    let status = status_is(&head, &switching);
+    let accepted = field_is(&head, b"sec-websocket-accept", &accept, false);
+    let upgrade = field_is(&head, b"upgrade", b"websocket", true);
+    let connection = field_is(&head, b"connection", b"upgrade", true);
+    let extensions = has(&head, b"sec-websocket-extensions");
+    let protocol = has(&head, b"sec-websocket-protocol");
+    if !status || !accepted || !upgrade || !connection { wrong(&mut c, b"unexpected 101"); }
+    if extensions || protocol { wrong(&mut c, b"unrequested field"); }
+    return c;
+}
+
+/// Close with 1000 and check the echo of the close.
+fn goodbye(c: &mut Conn, code: usize, reason: &[u8]) uses io, alloc, net, time, rand {
+    send_close(&mut c, code, &reason);
+    let data = closing(code, &reason);
+    let one = expect(&mut c, 8, &data);
+    expect_end(&mut c, false);
+}
+
+fn refusal(t: &Target, wire: &[u8], status: &[u8], allow: bool) uses io, alloc, net, time {
+    let mut head: Vec<u8> = vec_new();
+    let mut c = answer(&t, &wire, &mut head);
+    let first = status_is(&head, &status);
+    let empty = field_is(&head, b"content-length", b"0", false);
+    let get = field_is(&head, b"allow", b"GET", false);
+    if !first || !empty { wrong(&mut c, b"unexpected refusal"); }
+    if allow && !get { wrong(&mut c, b"no allow field"); }
+    finish(&c);
+}
+
+/// A refused change of one request field.
+fn refused(t: &Target, changed: &[u8], other: &[u8], status: &[u8]) uses io, alloc, net, time {
+    let wire = request(b"GET", b"HTTP/1.1", &changed, &other, b"");
+    refusal(&t, &wire, &status, false);
+}
+
+/// An accepted change of one request field, then a close without a code.
+fn accepted(t: &Target, changed: &[u8], other: &[u8], extra: &[u8], key: &[u8]) uses io, alloc, net, time, rand {
+    let wire = request(b"GET", b"HTTP/1.1", &changed, &other, &extra);
+    let mut head: Vec<u8> = vec_new();
+    let mut c = answer(&t, &wire, &mut head);
+    let accept = accept_for(&key);
+    let switching = SWITCHING;
+    let status = status_is(&head, &switching);
+    let matched = field_is(&head, b"sec-websocket-accept", &accept, false);
+    if !status || !matched { wrong(&mut c, b"unexpected 101"); }
+    send_frame(&mut c, FIN + 8, b"");
+    let one = expect(&mut c, 8, b"");
+    expect_end(&mut c, false);
+    finish(&c);
+}
+
+/// The payload of each frame but the last, for a message cut into `parts`.
+fn piece(size: usize, parts: usize) -> usize {
+    let share = (size + parts - 1) / parts;
+    if share > MAX_FRAME { MAX_FRAME } else { share }
+}
+
+/// Echo messages of these sizes. Type 1 draws letters, type 2 any bytes.
+/// Each message is cut into `parts` frames and sent in writes of `chunk`
+/// bytes, or in one write when `chunk` is zero.
+fn echo(t: &Target, sizes: &[usize], op: u8, parts: usize, chunk: usize, key: u32) uses io, alloc, net, time, rand {
+    let mut r = random(key);
+    let mut c = open(&t, b"");
+    for i in 0usize..sizes.len() {
+        let n = sizes[i];
+        let mut data: Vec<u8> = vec_new();
+        if op == 2 {
+            let drawn = bytes(&mut r, n);
+            append(&mut data, &drawn);
+        } else {
+            let room = vec_try_reserve(&mut data, n);
+            assert room;
+            for k in 0usize..n {
+                let letter = range(&mut r, 0, 10);
+                vec_push(&mut data, 97 + (letter as u8));
+            }
+        }
+        let mut wire: Vec<u8> = vec_new();
+        if parts <= 1 || n == 0 {
+            put(&mut wire, FIN + op, &data, true, 0);
+        } else {
+            let step = piece(n, parts);
+            let mut at = 0usize;
+            while at < n
+                decreases n - at
+            {
+                let next = if n - at > step { at + step } else { n };
+                let kind = if at == 0 { op } else { 0u8 };
+                let last = if next == n { FIN } else { 0u8 };
+                put(&mut wire, last + kind, &data[at..next], true, 0);
+                at = next;
+            }
+        }
+        transmit_pieces(&mut c, &wire, chunk);
+        let frames = expect(&mut c, op, &data);
+        // Mode 1 echoes in frames of seven bytes.
+        let want = if t.mode == 1 && n > 7 { (n + 6) / 7 } else { 1usize };
+        if frames != want { wrong(&mut c, b"unexpected frame count"); }
+    }
+    goodbye(&mut c, 1000, b"bye");
+    finish(&c);
+}
+
+/// The server must fail the connection with this close code.
+fn malformed(t: &Target, wire: &[u8], code: usize) uses io, alloc, net, time {
+    let mut c = open(&t, b"");
+    attempt(&mut c, &wire);
+    expect_failure(&mut c, code);
+    finish(&c);
+}
+
+/// A text cut into frames at these offsets.
+fn utf8_text(t: &Target, data: &[u8], cuts: &[usize], good: bool) uses io, alloc, net, time, rand {
+    let mut c = open(&t, b"");
+    let mut wire: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    let mut op = 1u8;
+    for i in 0usize..cuts.len() {
+        let cut = cuts[i];
+        if cut > at && cut < data.len() {
+            put(&mut wire, op, &data[at..cut], true, 0);
+            op = 0;
+            at = cut;
+        }
+    }
+    put(&mut wire, FIN + op, &data[at..data.len()], true, 0);
+    if good {
+        transmit(&mut c, &wire);
+        let one = expect(&mut c, 1, &data);
+        goodbye(&mut c, 1000, b"");
+    } else {
+        // The server may close at an early fragment.
+        attempt(&mut c, &wire);
+        expect_failure(&mut c, 1007);
+    }
+    finish(&c);
+}
+
+/// The stream ends after these bytes.
+fn ends(t: &Target, wire: &[u8]) uses io, alloc, net, time {
+    let mut c = open(&t, b"");
+    transmit(&mut c, &wire);
+    if !c.bad { let shut = os_shutdown(c.h, 1); }
+    expect_end(&mut c, false);
+    finish(&c);
+}
+
+/// The stream is reset inside a payload. A socket that is closed with
+/// received bytes unread sends a reset, so one pong is left unread. This
+/// is the last case, and the process exits without closing the connection.
+/// Over TLS a normal close would send close_notify first.
+fn resets(t: &Target) uses io, alloc, net, time, rand {
+    let mut c = open(&t, b"");
+    send_frame(&mut c, FIN + 9, b"a");
+    send_frame(&mut c, FIN + 9, b"b");
+    let until = after(WAIT_MS);
+    let mut one = [0u8; 1];
+    if !c.bad {
+        // Over TLS this takes the whole first pong from the socket.
+        let got = os_recv(c.h, &mut one, 0, 1, until);
+        if got != 1 || one[0] != 138 { wrong(&mut c, b"no pong"); }
+    }
+    let data = [120u8; 300];
+    let wire = frame(FIN + 2, &data, true);
+    transmit(&mut c, &wire[0..100]);
+    let slept = os_sleep_ms(1000);
+}
+
+const JSON_400: [u8; 76] = [
+    123, 34, 99, 111, 100, 101, 34, 58, 34, 87, 69, 66, 83, 79, 67, 75, 69, 84, 95,
+    85, 80, 71, 82, 65, 68, 69, 95, 82, 69, 81, 85, 73, 82, 69, 68, 34, 44, 34, 109,
+    101, 115, 115, 97, 103, 101, 34, 58, 34, 119, 101, 98, 115, 111, 99, 107, 101,
+    116, 32, 117, 112, 103, 114, 97, 100, 101, 32, 114, 101, 113, 117, 105, 114, 101, 100, 34, 125,
+];
+
+/// actix_web answers a refused handshake with the vault's JSON body.
+fn actix_refusal(t: &Target, changed: &[u8], other: &[u8]) uses io, alloc, net, time {
+    let wire = request(b"GET", b"HTTP/1.1", &changed, &other, b"");
+    let mut head: Vec<u8> = vec_new();
+    let mut c = answer(&t, &wire, &mut head);
+    let status = status_is(&head, b"HTTP/1.1 400 Bad Request");
+    let kind = field_is(&head, b"content-type", b"application/json", false);
+    let length = field_is(&head, b"content-length", b"76", false);
+    if !status || !kind || !length { wrong(&mut c, b"unexpected refusal"); }
+    let body = JSON_400;
+    expect_bytes(&mut c, &body);
+    finish(&c);
+}
+
+/// The fields of the 101 that actix_web writes.
+fn actix_fields(t: &Target) uses io, alloc, net, time, rand {
+    let wire = good();
+    let mut head: Vec<u8> = vec_new();
+    let mut c = answer(&t, &wire, &mut head);
+    let key = KEY;
+    let accept = accept_for(&key);
+    let switching = SWITCHING;
+    let status = status_is(&head, &switching);
+    let matched = field_is(&head, b"sec-websocket-accept", &accept, false);
+    let upgrade = field_is(&head, b"upgrade", b"websocket", false);
+    let connection = field_is(&head, b"connection", b"upgrade", true);
+    let date = has(&head, b"date");
+    let length = has(&head, b"content-length");
+    if !status || !matched || !upgrade || !connection || !date || length { wrong(&mut c, b"unexpected 101"); }
+    goodbye(&mut c, 1000, b"");
+    finish(&c);
+}
+
+/// Frames sent with the request wait in actix_web's buffer. They must come
+/// out first and in order, before later frames.
+fn actix_pipelined(t: &Target) uses io, alloc, net, time, rand {
+    let mut wire: Vec<u8> = vec_new();
+    let mut first = random(9);
+    for i in 0usize..6 {
+        let n = range(&mut first, 0, 901);
+        let data = bytes(&mut first, n);
+        put(&mut wire, FIN + 2, &data, true, 0);
+    }
+    let mut c = open(&t, &wire);
+    let mut again = random(9);
+    for i in 0usize..6 {
+        let n = range(&mut again, 0, 901);
+        let data = bytes(&mut again, n);
+        let one = expect(&mut c, 2, &data);
+    }
+    send_frame(&mut c, FIN + 2, b"after");
+    let one = expect(&mut c, 2, b"after");
+    goodbye(&mut c, 1000, b"");
+    finish(&c);
+}
+
+fn actix_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    if begin(&mut r, b"actix/no-upgrade-json-400") {
+        actix_refusal(&t, b"Upgrade", b"");
+        end(b"handshake -2");
+    }
+    if begin(&mut r, b"actix/version-12-json-400") {
+        actix_refusal(&t, b"Sec-WebSocket-Version", b"12");
+        end(b"handshake -5");
+    }
+    if begin(&mut r, b"actix/101-from-actix-web") {
+        actix_fields(&t);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"actix/frames-with-the-head") {
+        actix_pipelined(&t);
+        end(b"close 1000");
+    }
+}
+
+fn refuse_field(r: &mut Run, t: &Target, name: &[u8], changed: &[u8], other: &[u8], status: &[u8], want: &[u8])
+    uses io, alloc, net, time
+{
+    if begin(&mut r, &name) {
+        refused(&t, &changed, &other, &status);
+        end(&want);
+    }
+}
+
+fn accept_field(r: &mut Run, t: &Target, name: &[u8], changed: &[u8], other: &[u8], key: &[u8])
+    uses io, alloc, net, time, rand
+{
+    if begin(&mut r, &name) {
+        accepted(&t, &changed, &other, b"", &key);
+        end(b"close 0");
+    }
+}
+
+// The order and answers of actix-http 3.18.12's verify_handshake, and with
+// mode 2 the strict rules of RFC 6455.
+fn handshake_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    let no_upgrade = b"HTTP/1.1 400 No WebSocket Upgrade header found";
+    let no_connection = b"HTTP/1.1 400 No Connection upgrade";
+    let version = b"HTTP/1.1 400 Unsupported WebSocket version";
+    let error = b"HTTP/1.1 400 Handshake error";
+    let second = b"Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n";
+    let key = KEY;
+    if begin(&mut r, b"handshake/post-405") {
+        let wire = request(b"POST", b"HTTP/1.1", b"", b"", b"");
+        refusal(&t, &wire, b"HTTP/1.1 405 Method Not Allowed", true);
+        end(b"handshake -1");
+    }
+    refuse_field(&mut r, &t, b"handshake/no-upgrade", b"Upgrade", b"", &no_upgrade, b"handshake -2");
+    refuse_field(&mut r, &t, b"handshake/upgrade-h2c", b"Upgrade", b"h2c", &no_upgrade, b"handshake -2");
+    refuse_field(&mut r, &t, b"handshake/no-connection", b"Connection", b"", &no_connection, b"handshake -3");
+    refuse_field(&mut r, &t, b"handshake/connection-keepalive", b"Connection", b"keep-alive", &no_connection, b"handshake -3");
+    refuse_field(&mut r, &t, b"handshake/no-version", b"Sec-WebSocket-Version", b"",
+        b"HTTP/1.1 400 WebSocket version header is required", b"handshake -4");
+    refuse_field(&mut r, &t, b"handshake/version-12", b"Sec-WebSocket-Version", b"12", &version, b"handshake -5");
+    refuse_field(&mut r, &t, b"handshake/no-key", b"Sec-WebSocket-Key", b"", &error, b"handshake -6");
+    // Both rule sets accept a token list that contains the token.
+    accept_field(&mut r, &t, b"handshake/upgrade-list", b"Upgrade", b"WebSocket, foo", &key);
+    accept_field(&mut r, &t, b"handshake/connection-list", b"Connection", b"keep-alive, Upgrade", &key);
+    if t.mode != 2 {
+        // actix-http looks for the word anywhere in the value. It takes
+        // versions 7 and 8, any key text, and the first of two keys.
+        accept_field(&mut r, &t, b"handshake/upgrade-substring", b"Upgrade", b"websocketx", &key);
+        accept_field(&mut r, &t, b"handshake/version-8", b"Sec-WebSocket-Version", b"8", &key);
+        accept_field(&mut r, &t, b"handshake/version-7", b"Sec-WebSocket-Version", b"7", &key);
+        accept_field(&mut r, &t, b"handshake/short-key", b"Sec-WebSocket-Key", b"abc", b"abc");
+        if begin(&mut r, b"handshake/two-keys-first-wins") {
+            accepted(&t, b"", b"", &second, &key);
+            end(b"close 0");
+        }
+    } else {
+        refuse_field(&mut r, &t, b"handshake/upgrade-substring", b"Upgrade", b"websocketx", &no_upgrade, b"handshake -2");
+        refuse_field(&mut r, &t, b"handshake/version-8", b"Sec-WebSocket-Version", b"8", &version, b"handshake -5");
+        refuse_field(&mut r, &t, b"handshake/version-7", b"Sec-WebSocket-Version", b"7", &version, b"handshake -5");
+        refuse_field(&mut r, &t, b"handshake/short-key", b"Sec-WebSocket-Key", b"abc", &error, b"handshake -6");
+        refuse_field(&mut r, &t, b"handshake/key-not-16-bytes", b"Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ!!", &error, b"handshake -6");
+        if begin(&mut r, b"handshake/two-keys") {
+            let wire = request(b"GET", b"HTTP/1.1", b"", b"", &second);
+            refusal(&t, &wire, &error, false);
+            end(b"handshake -6");
+        }
+        if begin(&mut r, b"handshake/http-1.0") {
+            let wire = request(b"GET", b"HTTP/1.0", b"", b"", b"");
+            refusal(&t, &wire, &error, false);
+            end(b"handshake -7");
+        }
+    }
+    if begin(&mut r, b"handshake/malformed-head") {
+        let h = dial(&t);
+        let mut input: Vec<u8> = vec_new();
+        let sent = send(h, b"GET / HTTP/1.1\r\nBad Header\r\n\r\n");
+        let got = receive(h, &mut input, WAIT_MS);
+        let mut c = conn(h, true, input);
+        if sent != 0 || got != 0 { wrong(&mut c, b"answer to a malformed head"); }
+        finish(&c);
+        end(b"handshake -65");
+    }
+}
+
+fn transport_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    let data = [120u8; 300];
+    let wire = frame(FIN + 2, &data, true);
+    let want = b"io -61 msgs 0 len 0";
+    if begin(&mut r, b"transport/eof-right-after-handshake") {
+        ends(&t, b"");
+        end(&want);
+    }
+    if begin(&mut r, b"transport/eof-after-one-header-byte") {
+        ends(&t, b"\x82");
+        end(&want);
+    }
+    if begin(&mut r, b"transport/eof-inside-extended-length") {
+        ends(&t, &wire[0..3]);
+        end(&want);
+    }
+    if begin(&mut r, b"transport/eof-inside-mask") {
+        ends(&t, &wire[0..6]);
+        end(&want);
+    }
+}
+
+fn ping_pong(t: &Target) uses io, alloc, net, time, rand {
+    let mut c = open(&t, b"");
+    send_frame(&mut c, FIN + 9, b"are you there");
+    let a = expect(&mut c, 10, b"are you there");
+    send_frame(&mut c, FIN + 10, b"unsolicited");
+    send_frame(&mut c, FIN + 1, b"still here");
+    let b = expect(&mut c, 1, b"still here");
+    send_frame(&mut c, FIN + 9, b"");
+    let d = expect(&mut c, 10, b"");
+    goodbye(&mut c, 1000, b"");
+    finish(&c);
+}
+
+fn ping_between_fragments(t: &Target) uses io, alloc, net, time, rand {
+    let mut c = open(&t, b"");
+    send_frame(&mut c, 1, b"Hel");
+    send_frame(&mut c, FIN + 9, b"x");
+    send_frame(&mut c, FIN, b"lo");
+    let a = expect(&mut c, 10, b"x");
+    let b = expect(&mut c, 1, b"Hello");
+    send_frame(&mut c, FIN + 8, b"");
+    let d = expect(&mut c, 8, b"");
+    expect_end(&mut c, false);
+    finish(&c);
+}
+
+// "κόσμε €𐍈" in UTF-8.
+const GREETING: [u8; 18] = [
+    206, 186, 207, 140, 207, 131, 206, 188, 206, 181, 32, 226, 130, 172, 240, 144, 141, 136,
+];
+
+fn utf8_split(t: &Target) uses io, alloc, net, time, rand {
+    let text = GREETING;
+    let mut c = open(&t, b"");
+    send_frame(&mut c, 1, &text[0..1]);
+    send_frame(&mut c, 0, &text[1..9]);
+    send_frame(&mut c, FIN, &text[9..18]);
+    let a = expect(&mut c, 1, &text);
+    // The reason is "fin ✓".
+    goodbye(&mut c, 4000, b"fin \xe2\x9c\x93");
+    finish(&c);
+}
+
+fn frame_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    if begin(&mut r, b"frames/text-hello") {
+        let sizes = [5usize];
+        echo(&t, &sizes, 1, 1, 0, 0);
+        end(b"close 1000");
+    }
+    if begin_sized(&mut r, b"frames/binary-boundaries", 65536) {
+        let sizes = [0usize, 1, 125, 126, 127, 65535, 65536];
+        echo(&t, &sizes, 2, 1, 0, 0);
+        end(b"close 1000");
+    }
+    if begin_sized(&mut r, b"frames/text-fragmented", 60000) {
+        let sizes = [10usize, 1000, 70000, 300000];
+        echo(&t, &sizes, 1, 5, 0, 0);
+        end(b"close 1000");
+    }
+    if begin_sized(&mut r, b"frames/binary-1MiB-in-16", 65536) {
+        let most = MAX_MESSAGE;
+        let sizes = [most];
+        echo(&t, &sizes, 2, 16, 0, 0);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"frames/byte-by-byte") {
+        let sizes = [3usize, 200];
+        echo(&t, &sizes, 1, 3, 1, 0);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"frames/ping-pong") {
+        ping_pong(&t);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"frames/ping-between-fragments") {
+        ping_between_fragments(&t);
+        end(b"close 0");
+    }
+    if begin(&mut r, b"frames/utf8-split-across-fragments") {
+        utf8_split(&t);
+        end(b"close 4000");
+    }
+    if begin(&mut r, b"close/1014-accepted-as-actix") {
+        let mut c = open(&t, b"");
+        goodbye(&mut c, 1014, b"");
+        finish(&c);
+        end(b"close 1014");
+    }
+}
+
+fn bad_wire(r: &mut Run, t: &Target, name: &[u8], wire: &[u8], code: usize, want: &[u8]) uses io, alloc, net, time {
+    if begin(&mut r, &name) {
+        malformed(&t, &wire, code);
+        end(&want);
+    }
+}
+
+/// One masked frame that the server must refuse.
+fn bad_frame(r: &mut Run, t: &Target, name: &[u8], first: u8, data: &[u8], code: usize, want: &[u8])
+    uses io, alloc, net, time, rand
+{
+    let wire = frame(first, &data, true);
+    bad_wire(&mut r, &t, &name, &wire, code, &want);
+}
+
+/// Two masked frames of one byte each.
+fn bad_pair(r: &mut Run, t: &Target, name: &[u8], first: u8, a: u8, second: u8, b: u8, code: usize, want: &[u8])
+    uses io, alloc, net, time, rand
+{
+    let one = [a];
+    let two = [b];
+    let mut wire: Vec<u8> = vec_new();
+    put(&mut wire, first, &one, true, 0);
+    put(&mut wire, second, &two, true, 0);
+    bad_wire(&mut r, &t, &name, &wire, code, &want);
+}
+
+fn malformed_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    let utf8 = b"error -34";
+    bad_frame(&mut r, &t, b"malformed/rsv1", FIN + RSV1 + 1, b"x", 1002, b"error -1");
+    bad_frame(&mut r, &t, b"malformed/rsv2", FIN + RSV2 + 1, b"x", 1002, b"error -1");
+    bad_frame(&mut r, &t, b"malformed/rsv3", FIN + RSV3 + 1, b"x", 1002, b"error -1");
+    let plain = frame(FIN + 1, b"Hello", false);
+    bad_wire(&mut r, &t, b"malformed/unmasked", &plain, 1002, b"error -3");
+    let ping = [112u8; 126];
+    bad_frame(&mut r, &t, b"malformed/ping-126", FIN + 9, &ping, 1002, b"error -6");
+    let reason = [114u8; 124];
+    let long = closing(1000, &reason);
+    bad_frame(&mut r, &t, b"malformed/close-126", FIN + 8, &long, 1002, b"error -6");
+    bad_frame(&mut r, &t, b"malformed/ping-not-fin", 9, b"p", 1002, b"error -5");
+    bad_frame(&mut r, &t, b"malformed/close-1-byte", FIN + 8, b"\x03", 1002, b"error -20");
+    bad_frame(&mut r, &t, b"malformed/close-invalid-utf8", FIN + 8, b"\x03\xe8\xff", 1007, b"error -22");
+    bad_frame(&mut r, &t, b"malformed/text-invalid-utf8", FIN + 1, b"\xce\xba\xff", 1007, &utf8);
+    bad_frame(&mut r, &t, b"malformed/text-surrogate", FIN + 1, b"\xed\xa0\x80", 1007, &utf8);
+    bad_frame(&mut r, &t, b"malformed/text-overlong", FIN + 1, b"\xc0\xaf", 1007, &utf8);
+    bad_frame(&mut r, &t, b"malformed/text-above-10ffff", FIN + 1, b"\xf4\x90\x80\x80", 1007, &utf8);
+    bad_frame(&mut r, &t, b"malformed/text-truncated-at-fin", FIN + 1, b"ok\xe2\x82", 1007, &utf8);
+    bad_pair(&mut r, &t, b"malformed/utf8-invalid-across-fragments", 1, 206, FIN, 65, 1007, &utf8);
+    bad_frame(&mut r, &t, b"malformed/utf8-fail-fast-in-first-fragment", 1, b"\xff", 1007, &utf8);
+    bad_frame(&mut r, &t, b"malformed/continuation-without-start", FIN, b"x", 1002, b"error -31");
+    bad_pair(&mut r, &t, b"malformed/text-inside-fragmented", 1, 97, FIN + 1, 98, 1002, b"error -32");
+    bad_pair(&mut r, &t, b"malformed/binary-inside-fragmented", 2, 97, FIN + 2, 98, 1002, b"error -32");
+    // The server must refuse the header alone. Sending the whole frame would
+    // race with the server's close.
+    let big = filled(122, 65537);
+    let over = frame(FIN + 2, &big, true);
+    bad_wire(&mut r, &t, b"malformed/frame-over-limit", &over[0..24], 1009, b"error -9");
+    let mut wide: Vec<u8> = vec_new();
+    put(&mut wide, FIN + 2, b"abcde", true, 16);
+    bad_wire(&mut r, &t, b"malformed/length-not-minimal-16", &wide, 1002, b"error -7");
+    let some = [97u8; 300];
+    let mut wider: Vec<u8> = vec_new();
+    put(&mut wider, FIN + 2, &some, true, 64);
+    bad_wire(&mut r, &t, b"malformed/length-not-minimal-64", &wider, 1002, b"error -7");
+    let sign = [130u8, 255, 128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    bad_wire(&mut r, &t, b"malformed/length-msb-set", &sign, 1002, b"error -8");
+    let opcodes = [3u8, 4, 5, 6, 7, 11, 12, 13, 14, 15];
+    for i in 0usize..10 {
+        let name = numbered(b"malformed/opcode-", opcodes[i] as usize);
+        bad_frame(&mut r, &t, &name, FIN + opcodes[i], b"", 1002, b"error -2");
+    }
+    let codes = [0usize, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65535];
+    for i in 0usize..10 {
+        let name = numbered(b"malformed/close-code-", codes[i]);
+        let data = closing(codes[i], b"");
+        bad_frame(&mut r, &t, &name, FIN + 8, &data, 1002, b"error -21");
+    }
+    if begin_sized(&mut r, b"malformed/message-over-limit", 65536) {
+        let mut c = open(&t, b"");
+        let piece = filled(113, 65536);
+        for i in 0usize..16 {
+            let first = if i == 0 { 2u8 } else { 0u8 };
+            send_frame(&mut c, first, &piece);
+        }
+        send_frame(&mut c, FIN, b"!");
+        expect_failure(&mut c, 1009);
+        finish(&c);
+        end(b"error -33");
+    }
+    if begin(&mut r, b"malformed/truncated-then-eof") {
+        let wire = frame(FIN + 2, b"abcdef", true);
+        ends(&t, &wire[0..5]);
+        end(b"io -61");
+    }
+}
+
+// Boundary sequences of RFC 3629 section 4, separated by commas.
+const EDGES: [u8; 80] = [
+    0x7f, 44, 0xc2, 0x80, 44, 0xc1, 0xbf, 44, 0xdf, 0xbf, 44, 0xe0, 0xa0, 0x80, 44, 0xe0,
+    0x9f, 0xbf, 44, 0xed, 0x9f, 0xbf, 44, 0xed, 0xa0, 0x80, 44, 0xee, 0x80, 0x80, 44, 0xef,
+    0xbf, 0xbf, 44, 0xf0, 0x90, 0x80, 0x80, 44, 0xf0, 0x8f, 0xbf, 0xbf, 44, 0xf4, 0x8f, 0xbf,
+    0xbf, 44, 0xf4, 0x90, 0x80, 0x80, 44, 0xf5, 0x80, 0x80, 0x80, 44, 0xff, 44, 0x80, 44,
+    0xbf, 44, 0xc2, 44, 0xe2, 0x82, 44, 0xf0, 0x9f, 0x90, 44, 44, 44, 44, 44, 44,
+];
+
+/// Each boundary sequence between two letters, split at every byte.
+fn utf8_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    let edges = EDGES;
+    let mut at = 0usize;
+    while edges[at] != 44 {
+        let mut stop = at;
+        while edges[stop] != 44 { stop += 1; }
+        let mut data: Vec<u8> = vec_new();
+        append(&mut data, b"a");
+        append(&mut data, &edges[at..stop]);
+        append(&mut data, b"z");
+        let good = valid(&data);
+        for cut in 1usize..data.len() {
+            let mut label: Vec<u8> = vec_new();
+            append(&mut label, b"utf8-edge/");
+            for i in at..stop {
+                let written = append_padded_u64(&mut label, edges[i] as u64, 2);
+                assert written;
+            }
+            append(&mut label, b"-cut");
+            let name = numbered(&label, cut);
+            if begin(&mut r, &name) {
+                let cuts = [cut];
+                utf8_text(&t, &data, &cuts, good);
+                if good { end(b"close 1000"); } else { end(b"error -34"); }
+            }
+        }
+        at = stop + 1;
+    }
+}
+
+fn after_close(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    if begin(&mut r, b"close/data-after-peer-close-ignored") {
+        let mut c = open(&t, b"");
+        let mut wire: Vec<u8> = vec_new();
+        put(&mut wire, FIN + 8, b"\x03\xe8", true, 0);
+        put(&mut wire, FIN + 1, b"late", true, 0);
+        transmit(&mut c, &wire);
+        let one = expect(&mut c, 8, b"\x03\xe8");
+        expect_end(&mut c, false);
+        finish(&c);
+        end(b"close 1000");
+    }
+}
+
+// Fractions of 2^53 that the floating-point comparisons of the original
+// generator used: 0.5 and 0.8.
+const HALF: u64 = 4503599627370496;
+const FOUR_FIFTHS: u64 = 7205759403792794;
+
+/// Up to twelve parts, each a scalar value, a few bytes or a bad sequence.
+fn random_text(key: u32) -> Vec<u8> uses alloc {
+    let mut r = random(key);
+    let mut out: Vec<u8> = vec_new();
+    let parts = range(&mut r, 0, 13);
+    for i in 0usize..parts {
+        let kind = fraction(&mut r);
+        if kind < HALF {
+            let mut five = [0usize; 5];
+            five[0] = range(&mut r, 0x20, 0x7f);
+            five[1] = range(&mut r, 0x80, 0x800);
+            five[2] = range(&mut r, 0x800, 0xd800);
+            five[3] = range(&mut r, 0xe000, 0x10000);
+            five[4] = range(&mut r, 0x10000, 0x110000);
+            let pick = range(&mut r, 0, 5);
+            scalar(&mut out, five[pick]);
+        } else if kind < FOUR_FIFTHS {
+            let n = range(&mut r, 1, 4);
+            for k in 0usize..n {
+                let byte = range(&mut r, 0, 256);
+                let one = [byte as u8];
+                append(&mut out, &one);
+            }
+        } else {
+            let pick = range(&mut r, 0, 6);
+            if pick == 0 { append(&mut out, b"\xed\xa0\x80"); }
+            if pick == 1 { append(&mut out, b"\xf4\x90\x80\x80"); }
+            if pick == 2 { append(&mut out, b"\xc0\x80"); }
+            if pick == 3 { append(&mut out, b"\xe0\x80\x80"); }
+            if pick == 4 { append(&mut out, b"\xef\xbf\xbf"); }
+            if pick == 5 { append(&mut out, b"\xf0\x90\x80"); }
+        }
+    }
+    return out;
+}
+
+fn random_echo(r: &mut Run, t: &Target, main: &mut Random, k: usize, key: u32) uses io, alloc, net, time, rand {
+    let n = range(&mut main, 1, 7);
+    let mut sizes = [0usize; 6];
+    for i in 0usize..n {
+        let any = range(&mut main, 0, 200000);
+        let choices = [0usize, 1, 2, 125, 126, 127, 1000, 65535, 65536, any];
+        let pick = range(&mut main, 0, 10);
+        sizes[i] = choices[pick];
+    }
+    let parts = [1usize, 1, 2, 3, 7, 40];
+    let part = range(&mut main, 0, 6);
+    let chunks = [0usize, 0, 1, 3, 100, 4096];
+    let chunk = range(&mut main, 0, 6);
+    for i in 0usize..n {
+        if parts[part] == 1 && sizes[i] > MAX_FRAME { sizes[i] = MAX_FRAME; }
+        if chunks[chunk] == 1 && sizes[i] > 3000 { sizes[i] = 3000; }
+    }
+    let op = range(&mut main, 1, 3);
+    let mut largest = 0usize;
+    for i in 0usize..n {
+        if sizes[i] > largest { largest = sizes[i]; }
+    }
+    let name = numbered(b"random/echo-", k);
+    if begin_sized(&mut r, &name, largest) {
+        echo(&t, &sizes[0..n], op as u8, parts[part], chunks[chunk], key);
+        end(b"close 1000");
+    }
+}
+
+fn random_utf8(r: &mut Run, t: &Target, k: usize, key: u32) uses io, alloc, net, time, rand {
+    let data = random_text(key);
+    let good = valid(&data);
+    let mut cuts = [0usize; 3];
+    if data.len() >= 2 {
+        let mut other = random(key + 1);
+        cuts = three_of(&mut other, data.len() + 1);
+    }
+    let mut name = numbered(b"random/utf8-", k);
+    if good { append(&mut name, b"-valid"); } else { append(&mut name, b"-invalid"); }
+    if begin(&mut r, &name) {
+        utf8_text(&t, &data, &cuts, good);
+        if good { end(b"close 1000"); } else { end(b"error -34"); }
+    }
+}
+
+pub fn cases(r: &mut Run, t: &Target, key: u32, random_count: usize) uses io, alloc, net, time, rand {
+    if begin(&mut r, b"handshake/valid-101") {
+        let sizes = [5usize];
+        echo(&t, &sizes, 1, 1, 0, 0);
+        end(b"close 1000");
+    }
+    if t.mode == 4 { actix_cases(&mut r, &t); } else { handshake_cases(&mut r, &t); }
+    if begin(&mut r, b"handshake/frame-in-same-packet") {
+        let early = frame(FIN + 1, b"early", true);
+        let mut c = open(&t, &early);
+        let one = expect(&mut c, 1, b"early");
+        goodbye(&mut c, 1001, b"");
+        finish(&c);
+        end(b"close 1001");
+    }
+    transport_cases(&mut r, &t);
+    frame_cases(&mut r, &t);
+    malformed_cases(&mut r, &t);
+    utf8_cases(&mut r, &t);
+    after_close(&mut r, &t);
+    let mut main = random(key);
+    for k in 0usize..random_count {
+        let seed = range(&mut main, 0, 1073741824);
+        let kind = fraction(&mut main);
+        if kind < HALF {
+            random_echo(&mut r, &t, &mut main, k, seed as u32);
+        } else {
+            random_utf8(&mut r, &t, k, seed as u32);
+        }
+    }
+    if begin(&mut r, b"transport/reset-inside-payload") {
+        resets(&t);
+        end(b"io -62 msgs 0 len 0");
+    }
+}
+
+/// A read deadline passes between these parts of a frame. The server sends
+/// ticks meanwhile and must resume where it stopped.
+fn resume(t: &Target, wire: &[u8], cuts: &[usize], op: u8, data: &[u8]) uses io, alloc, net, time, rand {
+    let mut c = open(&t, b"");
+    let mut at = 0usize;
+    for i in 0usize..cuts.len() {
+        transmit(&mut c, &wire[at..cuts[i]]);
+        let slept = os_sleep_ms(800);
+        at = cuts[i];
+    }
+    transmit(&mut c, &wire[at..wire.len()]);
+    let mut ticks = 0usize;
+    let mut waiting = true;
+    while waiting && !c.bad {
+        let m = read_message(&mut c);
+        let tick = same(&m.data, b"tick");
+        if m.op == 1 && tick {
+            ticks += 1;
+        } else {
+            let equal = same(&m.data, &data);
+            if m.op != op || !equal { wrong(&mut c, b"unexpected echo"); }
+            waiting = false;
+        }
+    }
+    if ticks < cuts.len() { wrong(&mut c, b"missing ticks"); }
+    send_close(&mut c, 1000, b"");
+    waiting = true;
+    while waiting && !c.bad {
+        let m = read_message(&mut c);
+        let tick = same(&m.data, b"tick");
+        if m.op != 1 || !tick {
+            if m.op != 8 { wrong(&mut c, b"no close"); }
+            waiting = false;
+        }
+    }
+    expect_end(&mut c, false);
+    finish(&c);
+}
+
+pub fn deadline_cases(r: &mut Run, t: &Target) uses io, alloc, net, time, rand {
+    let mut big = [0u8; 300];
+    let drawn = os_random(&mut big, 300);
+    let wire = frame(FIN + 2, &big, true);
+    if begin(&mut r, b"timeout/inside-length-field") {
+        let cuts = [3usize];
+        resume(&t, &wire, &cuts, 2, &big);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"timeout/inside-mask") {
+        let cuts = [6usize];
+        resume(&t, &wire, &cuts, 2, &big);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"timeout/inside-payload") {
+        let cuts = [100usize, 200];
+        resume(&t, &wire, &cuts, 2, &big);
+        end(b"close 1000");
+    }
+    // The first frame ends inside the second letter. It takes nine bytes.
+    let text = GREETING;
+    let mut two: Vec<u8> = vec_new();
+    put(&mut two, 1, &text[0..3], true, 0);
+    put(&mut two, FIN, &text[3..10], true, 0);
+    if begin(&mut r, b"timeout/between-fragments-mid-character") {
+        let cuts = [9usize];
+        resume(&t, &two, &cuts, 1, &text[0..10]);
+        end(b"close 1000");
+    }
+    if begin(&mut r, b"timeout/inside-second-fragment") {
+        let cuts = [13usize];
+        resume(&t, &two, &cuts, 1, &text[0..10]);
+        end(b"close 1000");
+    }
+}

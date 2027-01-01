@@ -1,0 +1,97 @@
+// Exercise the request, fitted model and source printer together. The
+// teacher and four training coordinates belong to the test fixture.
+fn teacher(x: BigInt) -> BigInt { (x-1)*(x-2)-1 }
+
+// A Boolean condition chooses between formulas with the same signed
+// divisor. A narrow result exercises both clamps and the checked cast.
+fn branches() -> Option<()> uses alloc, io {
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let powers = [0u64,1];
+    let a: [BigInt;2] = [-7,5];
+    let b: [BigInt;2] = [7,-5];
+    let lower = models::leaf(&mut nodes,&mut terms,&powers,&a,3)?;
+    let higher = models::leaf(&mut nodes,&mut terms,&powers,&b,3)?;
+    let cut: [BigInt;2] = [0,1];
+    let root = models::split(&mut nodes,&mut terms,&cut,1,0,1,lower,higher)?;
+    let args = lex_render_tests::arguments(b"BigInt",true);
+    let taken = cert_text::list();
+    let mut lib = lex_division::library(b"clipped",&taken);
+    let bounds = domain::Axis { lo: -128, hi: 127, lower: true, upper: true };
+    let code = lex_render::output(&mut lib,&nodes,&terms,root,&args,b"i8",&bounds)?;
+    assert cert_text::entries(&lib.names) == 1;
+    print_bytes(&lib.helpers);
+    print_bytes(b"fn clipped(x: BigInt, upper: bool) -> i8\n    ensures result == ");
+    print_bytes(&code.clause);
+    print_bytes(b"\n{\n    ");
+    print_bytes(&code.body);
+    print_bytes(b"\n}\n");
+    Some(())
+}
+
+fn emit() -> Option<()> uses alloc, io {
+    let mut args = cert_text::list();
+    cert_text::push(&mut args,b"--item");
+    cert_text::push(&mut args,b"m::teacher");
+    cert_text::push(&mut args,b"--architecture");
+    cert_text::push(&mut args,b"polynomial");
+    let mut error: Vec<u8> = vec_new();
+    let request = lex_request::parse(&args,&mut error)?;
+    assert std::bytes::equal(&request.target,b"m::teacher_learned");
+    let mut config = options::defaults();
+    config.family = request.family;
+    config.accurate = request.accurate;
+    config.max_error = request.max_error;
+
+    let rows: [BigInt;4] = [0,1,2,3];
+    let mut labels: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut labels,rows.len()) { return None; }
+    for i in 0usize..rows.len() { vec_push(&mut labels,teacher(rows[i])); }
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let mut found: Vec<search::Candidate> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,1,&labels,&config,&mut found,&mut missing)?;
+    assert found.len() == 1;
+    let winner = found[0];
+    let leaf = nodes[winner.root];
+    assert leaf.leaf && leaf.divisor == 1;
+    let inputs = lex_render_tests::arguments(b"BigInt",false);
+    let taken = cert_text::list();
+    let mut lib = lex_division::library(b"teacher_learned",&taken);
+    let code = lex_render::output(&mut lib,&nodes,&terms,winner.root,&inputs,b"BigInt",&config.range)?;
+    assert lib.helpers.len() == 0;
+    print_bytes(b"fn teacher_learned(x: BigInt) -> BigInt\n    ensures result == ");
+    print_bytes(&code.clause);
+    print_bytes(b"\n{ ");
+    print_bytes(&code.body);
+    print_bytes(b" }\n");
+    branches()?;
+    // Separate assertions keep the lower, upper and in-range proofs
+    // independent while checking the same clipped result on every call.
+    print_bytes(b"fn main() {\n");
+    print_bytes(b"    for i in 0usize..257 {\n");
+    print_bytes(b"        let x = (i as BigInt)-128;\n");
+    print_bytes(b"        let prediction = teacher_learned(x);\n");
+    print_bytes(b"        assert prediction == (x-1)*(x-2)-1;\n");
+    print_bytes(b"        for j in 0usize..2 {\n");
+    print_bytes(b"            let upper = j == 1;\n");
+    print_bytes(b"            let n = if upper { 7-5*x } else { 5*x-7 };\n");
+    print_bytes(b"            let y = n/3;\n");
+    print_bytes(b"            let actual = clipped(x,upper) as BigInt;\n");
+    print_bytes(b"            if y < -128 {\n");
+    print_bytes(b"                assert actual == -128;\n");
+    print_bytes(b"            } else if y > 127 {\n");
+    print_bytes(b"                assert actual == 127;\n");
+    print_bytes(b"            } else {\n");
+    print_bytes(b"                assert actual == y;\n");
+    print_bytes(b"            }\n");
+    print_bytes(b"        }\n");
+    print_bytes(b"    }\n");
+    print_bytes(b"}\n");
+    Some(())
+}
+
+fn main() uses alloc, io {
+    assert emit() == Some(());
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The Rust example exports only validated Core. Echo's two checks share
-# the same bounded interpreter, with either a scripted or a TCP host.
+# The front end exports only validated Core. Echo's two checks share the
+# same bounded interpreter, with either a scripted or a TCP host.
 set -euo pipefail
 audit=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 here=$(CDPATH='' cd "$audit/.." && pwd -P)
@@ -14,7 +14,7 @@ usage() {
     if [[ $mode == core ]]; then
         printf ' [--observer FILE] [--ofuda FILE --executable FILE]'
     else
-        printf ' --observer FILE --ofuda FILE [--lean]'
+        printf ' [--observer FILE] --ofuda FILE [--lean]'
     fi
     printf ' [--lean-path DIR] [--lean-bin DIR]\n'
 }
@@ -47,9 +47,9 @@ while (( $# )); do
     esac
     shift
 done
-[[ -d $package ]] || invalid
+[[ -d $package && ( -z $observer || -x $observer ) ]] || invalid
 if [[ $mode == delivery ]]; then
-    [[ -x $observer && -f $archive ]] || invalid
+    [[ -f $archive ]] || invalid
 elif [[ -n $executable || -n $archive ]]; then
     [[ -x $executable && -f $archive ]] || invalid
 fi
@@ -71,13 +71,15 @@ check_lean() {
     fi
 }
 
-if [[ -z $observer ]]; then
-    target=${CARGO_TARGET_DIR:-$root/target}
-    case $target in /*) ;; *) target=$root/$target ;; esac
-    (cd "$root" && cargo build --locked --offline --target-dir "$target" -p kamotsu --example echo_core)
-    observer=$target/debug/examples/echo_core
+# --observer names a program that prints the canonical Core of a package.
+if [[ -n $observer ]]; then
+    "$observer" "$package" > "$work/core.json"
+else
+    . "$here/production/tools.sh"
+    production_makotoc
+    "$MAKOTOC" emit-core --std "$root/std" "$package" > "$work/emitted"
+    printf %s "$(cat "$work/emitted")" > "$work/core.json"
 fi
-"$observer" "$package" > "$work/core.json"
 if [[ -z ${ECHO_AUDIT:-} ]]; then
     build echo_audit
     ECHO_AUDIT=$work/echo_audit/target/debug/echo_audit

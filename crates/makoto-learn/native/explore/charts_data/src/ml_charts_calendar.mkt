@@ -1,0 +1,238 @@
+use ml_plot_date::{day_of, month_start, number_of};
+use ml_text::is_digit;
+use ml_vec::push;
+
+/// Some digits read from a text: their value, how many, and where the text goes on.
+#[derive(Copy)]
+struct Digits {
+    value: i64,
+    count: usize,
+    next: usize,
+}
+
+/// The digits from `from` on, at most nine.
+fn digits(s: &[u8], from: usize) -> Digits
+    ensures result.count == 0 || result.next <= s.len()
+{
+    let mut d = Digits { value: 0, count: 0, next: from };
+    for k in 0..9usize
+        invariant d.count == 0 || d.next <= s.len()
+    {
+        if d.count == k && d.next < s.len() && is_digit(s[d.next]) {
+            d = Digits {
+                value: d.value *% 10 +% (s[d.next] -% 48) as i64,
+                count: k + 1,
+                next: d.next + 1,
+            };
+        }
+    }
+    d
+}
+
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+const NONE: f64 = 0.0 / 0.0;
+
+/// The number of a day that the calendar has.
+fn day_number(year: i64, month: i64, day: i64) -> f64 {
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return NONE;
+    }
+    let n = number_of(year, month, day);
+    if day_of(n).month != month {
+        return NONE;
+    }
+    n as% f64
+}
+
+pub fn time_of(s: &[u8]) -> f64 {
+    let a = digits(&s, 0);
+    if a.count == 0 {
+        return NONE;
+    }
+    let sign = at(&s, a.next);
+    let b = digits(&s, a.next +% 1);
+    if b.count == 0 || b.count > 2 {
+        return NONE;
+    }
+    if sign == 46 {
+        let c = digits(&s, b.next +% 1);
+        if a.count > 2 || at(&s, b.next) != 46 || c.count != 4 || c.next != s.len() {
+            return NONE;
+        }
+        return day_number(c.value, b.value, a.value);
+    }
+    if a.count != 4 || sign != 45 && sign != 47 {
+        return NONE;
+    }
+    if b.next == s.len() {
+        return if sign == 45 && b.count == 2 { day_number(a.value, b.value, 1) } else { NONE };
+    }
+    let c = digits(&s, b.next +% 1);
+    if at(&s, b.next) != sign || c.count == 0 || c.count > 2 {
+        return NONE;
+    }
+    let day = day_number(a.value, b.value, c.value);
+    if c.next == s.len() {
+        return day;
+    }
+    let gap = at(&s, c.next);
+    if gap != 32 && gap != 84 {
+        return NONE;
+    }
+    day + clock(&s, c.next +% 1)
+}
+
+/// The part of a day that a time names, which fills the rest of the text from `from` on.
+fn clock(s: &[u8], from: usize) -> f64 {
+    let h = digits(&s, from);
+    let m = digits(&s, h.next +% 1);
+    if h.count == 0 || h.count > 2 || at(&s, h.next) != 58 || m.count != 2 {
+        return NONE;
+    }
+    if h.value > 23 || m.value > 59 {
+        return NONE;
+    }
+    let mut seconds = (h.value *% 3600 +% m.value *% 60) as% f64;
+    let mut next = m.next;
+    if at(&s, next) == 58 {
+        let q = digits(&s, next +% 1);
+        // 60 is a leap second.
+        if q.count != 2 || q.value > 60 {
+            return NONE;
+        }
+        seconds += q.value as% f64;
+        next = q.next;
+        if at(&s, next) == 46 {
+            let part = digits(&s, next +% 1);
+            if part.count == 0 {
+                return NONE;
+            }
+            let mut unit: f64 = 1.0;
+            for i in 0..part.count {
+                unit *= 10.0;
+            }
+            seconds += part.value as% f64 / unit;
+            next = part.next;
+        }
+    }
+    if at(&s, next) == 90 {
+        next = next +% 1;
+    }
+    if next != s.len() {
+        return NONE;
+    }
+    seconds / 86400.0
+}
+
+/// `a / b` rounded down, for a positive `b`.
+fn floored(a: i64, b: i64) -> i64 {
+    if b <= 0 {
+        return a;
+    }
+    let r = a % b;
+    let q = a / b;
+    if r < 0 { q -% 1 } else { q }
+}
+
+pub fn period_number(p: Period, time: f64) -> i64 {
+    let day: i64 = f64_floor(time) as% i64;
+    match p {
+        Period::Hour => f64_floor(time * 24.0) as% i64,
+        Period::Day => day,
+        // Day -3 is a Monday.
+        Period::Week => floored(day +% 3, 7),
+        Period::Month => month_number(day),
+        Period::Quarter => floored(month_number(day), 3),
+        Period::Year => day_of(day).year,
+        Period::Decade => floored(day_of(day).year, 10),
+        Period::Century => floored(day_of(day).year, 100),
+    }
+}
+
+/// The months since January 1970.
+fn month_number(day: i64) -> i64 {
+    let d = day_of(day);
+    (d.year -% 1970) *% 12 +% d.month -% 1
+}
+
+pub fn period_start(p: Period, number: i64) -> f64 {
+    let n = number;
+    match p {
+        Period::Hour => n as% f64 / 24.0,
+        Period::Day => n as% f64,
+        Period::Week => (n *% 7 -% 3) as% f64,
+        Period::Month => month_start(1970, n +% 1) as% f64,
+        Period::Quarter => month_start(1970, n *% 3 +% 1) as% f64,
+        Period::Year => month_start(n, 1) as% f64,
+        Period::Decade => month_start(n *% 10, 1) as% f64,
+        Period::Century => month_start(n *% 100, 1) as% f64,
+    }
+}
+
+const PERIODS: [Period; 8] = [
+    Period::Hour,
+    Period::Day,
+    Period::Week,
+    Period::Month,
+    Period::Quarter,
+    Period::Year,
+    Period::Decade,
+    Period::Century,
+];
+
+pub fn period_for(low: f64, high: f64, most: usize, whole: bool) -> Period {
+    for i in 0..8usize {
+        let p = PERIODS[i];
+        let count = period_number(p, high) -% period_number(p, low) +% 1;
+        if (i > 0 || !whole) && count <= (most as% i64) {
+            return p;
+        }
+    }
+    Period::Century
+}
+
+pub fn period_edges(p: Period, low: f64, high: f64) -> Result<Vec<f64>, Error> {
+    if !(f64_abs(low) <= 3e8) || !(f64_abs(high) <= 3e8) {
+        return Err(Error::Domain);
+    }
+    let first = period_number(p, low);
+    let count: i64 = period_number(p, high) -% first +% 1;
+    if count < 1 || count > 10000 {
+        return Err(Error::Limit);
+    }
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..count + 1 {
+        push(&mut out, period_start(p, first +% i))?;
+    }
+    Ok(out)
+}
+
+pub fn period_name(b: &mut Buffer, p: Period) {
+    match p {
+        Period::Hour => b.text("hour"),
+        Period::Day => b.text("day"),
+        Period::Week => b.text("week"),
+        Period::Month => b.text("month"),
+        Period::Quarter => b.text("quarter"),
+        Period::Year => b.text("year"),
+        Period::Decade => b.text("decade"),
+        Period::Century => b.text("century"),
+    }
+}
+
+pub fn write_day(b: &mut Buffer, time: f64) {
+    let d = day_of(f64_floor(time) as% i64);
+    if d.year < 0 {
+        b.byte(45);
+        b.padded((0 -% d.year) as% u64, 4);
+    } else {
+        b.padded(d.year as% u64, 4);
+    }
+    b.byte(45);
+    b.padded(d.month as% u64, 2);
+    b.byte(45);
+    b.padded(d.day as% u64, 2);
+}

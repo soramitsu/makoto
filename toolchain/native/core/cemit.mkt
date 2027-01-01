@@ -1,0 +1,1822 @@
+// Core to C11, in the seed's exact text. The program comes from Core and
+// the names, groups and braces from the layout table. The only source
+// bytes copied are identifiers and string literals that Core names.
+use core::Core;
+use core::NONE;
+use ctext::latest;
+use ctext::temp;
+use ctext::type_name;
+use ctext::value;
+use layout::Layout;
+
+struct Pen {
+    // The first mark that has not been written.
+    mark: usize,
+    // Whether a form in the layout did not fit its statement.
+    misfit: bool,
+    // The local that counts for the innermost loop, or NONE.
+    counter: usize,
+}
+
+fn top(ty: usize) uses io {
+    if ty == core::U8 { print_str("UINT8_MAX"); }
+    else if ty == core::U16 { print_str("UINT16_MAX"); }
+    else if ty == core::U32 { print_str("UINT32_MAX"); }
+    else if ty == core::I8 { print_str("INT8_MAX"); }
+    else if ty == core::I16 { print_str("INT16_MAX"); }
+    else if ty == core::I32 { print_str("INT32_MAX"); }
+    else if ty == core::I64 { print_str("INT64_MAX"); }
+    else { print_str("UINT64_MAX"); }
+}
+
+fn bottom(ty: usize) uses io {
+    if ty == core::I8 { print_str("INT8_MIN"); }
+    else if ty == core::I16 { print_str("INT16_MIN"); }
+    else if ty == core::I32 { print_str("INT32_MIN"); }
+    else { print_str("INT64_MIN"); }
+}
+
+fn small(ty: usize) -> bool { ty == core::I8 || ty == core::I16 }
+
+fn operand(s: &[u8], c: &Core, y: &Layout, f: usize, o: usize) uses io {
+    value(&s, &c, &y, f, core::operand_local(&c, o));
+}
+
+// The type of a local in C. It differs from the one in Core only for a
+// literal whose type the seed did not know yet.
+fn carrier(c: &Core, y: &Layout, f: usize, l: usize) -> usize {
+    let held = layout::carrier(&y.names, core::local_row(&c, f, l));
+    if held != NONE { return held; }
+    return core::local_type(&c, f, l);
+}
+
+// The declaration of the variable that a binding writes first.
+fn define(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    type_name(&c, carrier(&c, &y, f, l));
+    ctext::target(&s, &c, &y, f, l);
+}
+
+// Copy the value just bound through the parentheses around it, and into
+// its source local if C has a temporary for that.
+fn copies(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    let row = core::local_row(&c, f, l);
+    let mut g = layout::group_first(&y.names, row);
+    let mut prior = NONE;
+    while g != NONE
+        decreases y.groups.len() - g
+    {
+        type_name(&c, carrier(&c, &y, f, l));
+        temp(layout::copy_first(&y.groups, g), layout::copy_limit(&y.groups, g));
+        print_str(" = ");
+        if prior == NONE { ctext::target(&s, &c, &y, f, l); }
+        else { temp(layout::copy_first(&y.groups, prior), layout::copy_limit(&y.groups, prior)); }
+        print_str(";\n");
+        prior = g;
+        g = layout::copy_next(&y.groups, g);
+    }
+    if core::is_temp(&c, f, l) || layout::name_first(&y.names, row) == NONE { return; }
+    type_name(&c, core::local_type(&c, f, l));
+    ctext::variable(&s, &c, f, l);
+    print_str(" = ");
+    latest(&s, &c, &y, f, l);
+    print_str(";\n");
+}
+
+fn function_name(s: &[u8], c: &Core, f: usize, inner: bool) uses io {
+    if inner { print_str("body_"); } else { print_str("f_"); }
+    if f != c.entry {
+        print_uint(core::func_name_first(&c, f) as u64);
+        print_str("_");
+    }
+    print_bytes(&s[core::func_name_first(&c, f)..core::func_name_limit(&c, f)]);
+}
+
+fn intrinsic_name(f: usize) uses io {
+    if f == core::PRINT_INT { print_str("f_print_int"); }
+    else if f == core::PRINT_UINT { print_str("f_print_uint"); }
+    else if f == core::PRINT_BOOL { print_str("f_print_bool"); }
+    else if f == core::PRINT_STR { print_str("f_print_str"); }
+    else if f == core::PRINTLN { print_str("f_println"); }
+    else if f == core::PRINT_BYTES { print_str("f_print_bytes"); }
+    else if f == core::EPRINT_BYTES { print_str("f_eprint_bytes"); }
+    else { print_str("f_read_byte"); }
+}
+
+// The functions on vectors have a name for bytes and one for words.
+fn vector_name(c: &Core, f: usize, vector: usize) uses io {
+    if core::element(&c, vector) == core::U8 { print_str("f_vec_"); }
+    else { print_str("f_slot_vec_"); }
+    if f == core::VEC_TRY_RESERVE { print_str("try_reserve"); }
+    else if f == core::VEC_PUSH { print_str("push"); }
+    else if f == core::VEC_EXTEND_FROM_SLICE { print_str("extend_from_slice"); }
+    else { print_str("remove"); }
+}
+
+fn number(value: u64) uses io {
+    print_uint(value);
+    print_str("ULL");
+}
+
+// Right-hand sides.
+
+fn comparison(op: usize) uses io {
+    if op == core::EQ { print_str("=="); }
+    else if op == core::NE { print_str("!="); }
+    else if op == core::LT { print_str("<"); }
+    else if op == core::LE { print_str("<="); }
+    else if op == core::GT { print_str(">"); }
+    else { print_str(">="); }
+}
+
+fn wrapped(ty: usize) uses io {
+    if ty == core::I64 { print_str("bits64("); }
+    else if ty == core::I32 { print_str("bits32("); }
+    else { print_str("("); }
+}
+
+fn limits(ty: usize) uses io {
+    print_str(",");
+    bottom(ty);
+    print_str(",");
+    top(ty);
+    print_str(")");
+}
+
+fn checked_name(op: usize, ty: usize) uses io {
+    if ty == core::I64 { print_str("s"); }
+    else if core::signed(ty) { print_str("w"); }
+    if op == core::ADD { print_str("add("); }
+    else if op == core::SUB { print_str("sub("); }
+    else if op == core::MUL { print_str("mul("); }
+    else if op == core::DIV { print_str("quot("); }
+    else if op == core::REM { print_str("remu("); }
+    else if op == core::SHL { print_str("shl("); }
+    else { print_str("shr("); }
+}
+
+// Checks written before the operation itself.
+fn guards(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    if core::rvalue(&c, x) != core::BINARY { return; }
+    let op = core::op(&c, x);
+    let ty = core::local_type(&c, f, core::dst(&c, x));
+    if op == core::SHL_WRAP {
+        print_str("check(");
+        operand(&s, &c, &y, f, core::rhs(&c, x));
+        print_str("<");
+        print_uint(core::width(ty) as u64);
+        print_str(");\n");
+    }
+    if small(ty) && (op == core::DIV || op == core::REM) {
+        print_str("check(!(");
+        operand(&s, &c, &y, f, core::lhs(&c, x));
+        print_str("==");
+        bottom(ty);
+        print_str(" && ");
+        operand(&s, &c, &y, f, core::rhs(&c, x));
+        print_str("== -1));\n");
+    }
+}
+
+fn binary(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize, joined: bool) uses io {
+    let op = core::op(&c, x);
+    let left = core::lhs(&c, x);
+    let right = core::rhs(&c, x);
+    let ty = core::local_type(&c, f, core::dst(&c, x));
+    if op >= core::EQ {
+        print_str("(m_int)");
+        operand(&s, &c, &y, f, left);
+        comparison(op);
+        print_str("(m_int)");
+        operand(&s, &c, &y, f, right);
+        return;
+    }
+    if op == core::BIT_AND || op == core::BIT_OR || op == core::BIT_XOR {
+        operand(&s, &c, &y, f, left);
+        if joined { print_str(" "); }
+        if op == core::BIT_AND { print_str("&"); }
+        else if op == core::BIT_OR { print_str("|"); }
+        else { print_str("^"); }
+        if joined { print_str(" "); }
+        operand(&s, &c, &y, f, right);
+        return;
+    }
+    if op == core::ADD_WRAP || op == core::SUB_WRAP || op == core::MUL_WRAP || op == core::SHL_WRAP {
+        wrapped(ty);
+        print_str("(m_u64)");
+        operand(&s, &c, &y, f, left);
+        if op == core::ADD_WRAP { print_str("+"); }
+        else if op == core::SUB_WRAP { print_str("-"); }
+        else if op == core::MUL_WRAP { print_str("*"); }
+        else { print_str("<<"); }
+        print_str("(m_u64)");
+        operand(&s, &c, &y, f, right);
+        print_str(")");
+        return;
+    }
+    if small(ty) { print_str("fit_small("); }
+    checked_name(op, ty);
+    operand(&s, &c, &y, f, left);
+    print_str(",");
+    operand(&s, &c, &y, f, right);
+    if !core::signed(ty) {
+        print_str(",");
+        top(ty);
+    }
+    print_str(")");
+    if small(ty) { limits(ty); }
+}
+
+fn negated(ty: usize) uses io {
+    if small(ty) { print_str("fit_small(wneg("); }
+    else if ty == core::I64 { print_str("sneg("); }
+    else { print_str("wneg("); }
+}
+
+// The text around the argument of a conversion depends on how C holds it.
+fn before_cast(source: usize, target: usize, wrapping: bool) uses io {
+    if small(target) {
+        if !wrapping { print_str("zfit_signed("); }
+        else if target == core::I8 { print_str("bits8("); }
+        else { print_str("bits16("); }
+    } else if wrapping {
+        wrapped(target);
+        print_str("(m_u64)");
+    } else if !core::signed(source) { print_str("fit("); }
+    else if target == core::I32 { print_str("narrow32("); }
+    else if target != core::I64 { print_str("fit(from_signed("); }
+}
+
+fn after_cast(source: usize, target: usize, wrapping: bool) uses io {
+    if small(target) {
+        if wrapping { print_str(")"); } else { limits(target); }
+    } else if wrapping { print_str(")"); }
+    else if !core::signed(source) || !core::signed(target) {
+        if core::signed(source) { print_str(")"); }
+        print_str(",");
+        top(target);
+        print_str(")");
+    } else if target == core::I32 { print_str(")"); }
+}
+
+// The value of a constant that the seed writes as one number.
+fn constant(c: &Core, y: &Layout, x: usize, ty: usize) uses io {
+    let arg = core::lhs(&c, x);
+    let form = layout::form(&y, x);
+    let whole = core::operand_value(&c, arg);
+    if form == layout::LIMIT {
+        if core::negative(&c, arg) { bottom(ty); }
+        else if whole == 0 { print_str("0"); }
+        else { top(ty); }
+    } else if form == layout::CONSTANT {
+        if core::negative(&c, arg) {
+            if whole == 9223372036854775808 {
+                print_str("INT64_MIN");
+                return;
+            }
+            print_str("-");
+            print_uint(0u64 -% whole);
+        } else { print_uint(whole); }
+        print_str("LL");
+    } else if core::negative(&c, arg) { bottom(ty); }
+    else { number(whole); }
+}
+
+// Read an element, a field or a length.
+fn read(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let p = core::place(&c, x);
+    let count = core::step_count(&c, p);
+    if core::rvalue(&c, x) == core::LEN {
+        ctext::length(&s, &c, &y, f, p, count);
+        return;
+    }
+    if count == 0 || core::step_kind(&c, p, count - 1) != core::INDEX {
+        ctext::path(&s, &c, &y, f, p, count);
+        return;
+    }
+    let e = core::place_type(&c, f, p);
+    let index = core::step_a(&c, p, count - 1);
+    let grows = core::shape(&c, core::type_after(&c, f, p, count - 1)) == core::VEC;
+    let plain = !grows && (ctext::inline_array(&c, f, p, count - 1) || !core::integer(e) || core::signed(e));
+    if plain || layout::form(&y, x) == layout::DIRECT {
+        ctext::element(&s, &c, &y, f, p, count - 1);
+        print_str("[");
+        value(&s, &c, &y, f, index);
+        print_str("]");
+        return;
+    }
+    let signs = e == core::I64;
+    if signs { print_str("bits64("); }
+    getter(e, grows);
+    ctext::shared_view(&s, &c, &y, f, p, count - 1);
+    print_str(",");
+    value(&s, &c, &y, f, index);
+    print_str(")");
+    if signs { print_str(")"); }
+}
+
+// The function that reads an element after a check. All vectors but those
+// of bytes hold words.
+fn getter(e: usize, grows: bool) uses io {
+    if e == core::U8 { print_str("get("); }
+    else if e == core::U16 && !grows { print_str("get16("); }
+    else if e == core::U32 && !grows { print_str("get32("); }
+    else { print_str("word("); }
+}
+
+fn right_side(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize, joined: bool) uses io {
+    let what = core::rvalue(&c, x);
+    let arg = core::lhs(&c, x);
+    if what == core::BINARY { binary(&s, &c, &y, f, x, joined); return; }
+    if what == core::UNARY {
+        let ty = core::local_type(&c, f, core::dst(&c, x));
+        if core::op(&c, x) == core::NOT { print_str("!"); }
+        else if core::op(&c, x) == core::BIT_NOT { print_str("~"); }
+        else { negated(ty); }
+        operand(&s, &c, &y, f, arg);
+        if core::op(&c, x) == core::NEG {
+            print_str(")");
+            if small(ty) { limits(ty); }
+        }
+        return;
+    }
+    if what == core::CAST {
+        let source = carrier(&c, &y, f, core::operand_local(&c, arg));
+        before_cast(source, core::to(&c, x), core::wrapping(&c, x));
+        operand(&s, &c, &y, f, arg);
+        after_cast(source, core::to(&c, x), core::wrapping(&c, x));
+        return;
+    }
+    if what == core::LOAD || what == core::LEN {
+        read(&s, &c, &y, f, x);
+        return;
+    }
+    if what >= core::NEW_SOME && what <= core::NEW_NONE {
+        option(&s, &c, &y, f, x);
+        return;
+    }
+    if what == core::NEW_VARIANT {
+        variant(&s, &c, &y, f, x);
+        return;
+    }
+    let form = core::operand_kind(&c, arg);
+    if form == core::COPY {
+        let l = core::operand_local(&c, arg);
+        if !core::is_temp(&c, f, l) && ctext::pointer(&c, &y, f, l) { print_str("*"); }
+        operand(&s, &c, &y, f, arg);
+    }
+    else if form == core::MOVE {
+        if layout::form(&y, x) == layout::BORROWED { operand(&s, &c, &y, f, arg); } else { moved(&s, &c, &y, f, arg); }
+    }
+    else if form == core::CONST_BOOL { print_uint(core::operand_value(&c, arg)); }
+    else { constant(&c, &y, x, carrier(&c, &y, f, core::dst(&c, x))); }
+}
+
+// The value of a local that moves. C clears a variable that it releases
+// again later.
+fn moved(s: &[u8], c: &Core, y: &Layout, f: usize, o: usize) uses io {
+    let l = core::operand_local(&c, o);
+    let ty = core::local_type(&c, f, l);
+    if core::is_temp(&c, f, l) || core::shape(&c, ty) == core::OPTION {
+        value(&s, &c, &y, f, l);
+        return;
+    }
+    if core::shape(&c, ty) == core::STRUCT {
+        print_str("take_record_");
+        print_uint(ctext::code(&c, ty) as u64);
+    } else if core::element(&c, ty) == core::U8 { print_str("take_vec"); }
+    else { print_str("take_slots"); }
+    print_str("(&");
+    ctext::variable(&s, &c, f, l);
+    print_str(")");
+}
+
+// An option made of a value or of nothing.
+fn option(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let arg = core::lhs(&c, x);
+    let none = core::rvalue(&c, x) == core::NEW_NONE;
+    if !none {
+        let form = core::operand_kind(&c, arg);
+        if form == core::CONST_UNIT {
+            print_str("{.some=1}");
+            return;
+        }
+        if form == core::MOVE && !core::is_temp(&c, f, core::operand_local(&c, arg)) {
+            print_str("{.some=1,.value=");
+            moved(&s, &c, &y, f, arg);
+            print_str("}");
+            return;
+        }
+    }
+    print_str("(");
+    type_name(&c, core::local_type(&c, f, core::dst(&c, x)));
+    if none {
+        print_str("){0}");
+        return;
+    }
+    print_str("){1,");
+    operand(&s, &c, &y, f, arg);
+    print_str("}");
+}
+
+// The bits that a payload takes in an enum.
+fn bits(ty: usize) -> usize {
+    if ty == core::BOOL { return 1; }
+    return core::width(ty);
+}
+
+// An enum value as a number: the payload above the number of the variant.
+fn variant(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let count = core::arg_count(&c, x);
+    if count == 1 {
+        print_str("(((m_u128)(m_u64)");
+        operand(&s, &c, &y, f, core::arg(&c, x, 0));
+        print_str(")<<8)|");
+    }
+    let mut at: usize = 8;
+    let mut i: usize = 0;
+    while i < count && count > 1
+        decreases count - i
+    {
+        let size = bits(core::local_type(&c, f, core::operand_local(&c, core::arg(&c, x, i))));
+        print_str("((((m_u128)");
+        operand(&s, &c, &y, f, core::arg(&c, x, i));
+        print_str(")&(((m_u128)1<<");
+        print_uint(size as u64);
+        print_str(")-1))<<");
+        print_uint(at as u64);
+        print_str(")|");
+        at += size;
+        i += 1;
+    }
+    number(core::variant(&c, x) as u64 + 1);
+}
+
+// Clauses. Every term is bound to a temporary of its own.
+
+fn term_row(c: &Core, e: usize) -> usize {
+    if core::spec_kind(&c, e) == core::SPEC_LIFT { return core::spec_a(&c, e); }
+    return e;
+}
+
+fn term_name(c: &Core, y: &Layout, e: usize) uses io {
+    let row = term_row(&c, e);
+    let g = layout::group_last(&y.terms, row);
+    if g == NONE { temp(layout::name_first(&y.terms, row), layout::name_limit(&y.terms, row)); }
+    else { temp(layout::copy_first(&y.groups, g), layout::copy_limit(&y.groups, g)); }
+}
+
+fn term_carrier(c: &Core, y: &Layout, e: usize) -> usize {
+    let row = term_row(&c, e);
+    let held = layout::carrier(&y.terms, row);
+    if held == NONE { return core::spec_type(&c, row); }
+    if held >= layout::LIMITED { return held - layout::LIMITED; }
+    if held >= layout::NAMED { return held - layout::NAMED; }
+    return held;
+}
+
+fn own_name(y: &Layout, e: usize) uses io {
+    temp(layout::name_first(&y.terms, e), layout::name_limit(&y.terms, e));
+}
+
+fn logic(s: &[u8], c: &Core, y: &Layout, f: usize, e: usize, fuel: usize) uses io {
+    if fuel == 0 { return; }
+    let what = core::spec_kind(&c, e);
+    let a = core::spec_a(&c, e);
+    let b = core::spec_b(&c, e);
+    let held = term_carrier(&c, &y, e);
+    if what == core::SPEC_LIFT {
+        logic(&s, &c, &y, f, a, fuel - 1);
+        return;
+    }
+    if what == core::SPEC_BINARY && core::spec_op(&c, e) >= core::AND {
+        connected(&s, &c, &y, f, e, fuel);
+        return;
+    }
+    // A negative constant is a term without a name below a negation.
+    let single = what == core::SPEC_INT || (what == core::SPEC_NEG && core::integer(held));
+    if what == core::SPEC_CAST || what == core::SPEC_BINARY || what == core::SPEC_NOT || (what == core::SPEC_NEG && !single) {
+        logic(&s, &c, &y, f, a, fuel - 1);
+    }
+    if what == core::SPEC_BINARY { logic(&s, &c, &y, f, b, fuel - 1); }
+    if what == core::SPEC_INDEX {
+        subscript(&s, &c, &y, f, b, fuel);
+        if core::spec_kind(&c, a) == core::SPEC_FIELD && core::shape(&c, core::spec_type(&c, a)) == core::ARRAY {
+            print_str("check(");
+            term_name(&c, &y, b);
+            print_str("<");
+            number(core::array_length(&c, core::spec_type(&c, a)) as u64);
+            print_str(");\n");
+        }
+    }
+    type_name(&c, held);
+    own_name(&y, e);
+    print_str(" = ");
+    if what == core::SPEC_LOCAL { ctext::variable(&s, &c, f, a); }
+    else if what == core::SPEC_RESULT { print_str("m_result"); }
+    else if single { literal(&c, &y, e, held); }
+    else if what == core::SPEC_BOOL { print_uint(core::spec_value(&c, e)); }
+    else if what == core::SPEC_NOT || what == core::SPEC_NEG {
+        if what == core::SPEC_NOT { print_str("!"); } else { print_str("zneg("); }
+        term_name(&c, &y, a);
+        if what == core::SPEC_NEG { print_str(")"); }
+    }
+    else if what == core::SPEC_FIELD { term_path(&s, &c, &y, f, e, fuel); }
+    else if what == core::SPEC_LEN {
+        let whole = core::spec_type(&c, a);
+        if core::spec_kind(&c, a) == core::SPEC_FIELD && core::shape(&c, whole) == core::ARRAY {
+            number(core::array_length(&c, whole) as u64);
+        } else {
+            term_path(&s, &c, &y, f, a, fuel);
+            if core::spec_kind(&c, a) == core::SPEC_LOCAL && ctext::pointer(&c, &y, f, core::spec_a(&c, a)) { print_str("->len"); }
+            else { print_str(".len"); }
+        }
+    }
+    else if what == core::SPEC_INDEX { element_term(&s, &c, &y, f, a, b, fuel); }
+    else if what == core::SPEC_CAST {
+        let source = term_carrier(&c, &y, a);
+        before_cast(source, held, false);
+        term_name(&c, &y, a);
+        after_cast(source, held, false);
+    }
+    else if core::spec_op(&c, e) >= core::EQ { compared(&c, &y, core::spec_op(&c, e), a, b); }
+    else { combined(&c, &y, core::spec_op(&c, e), a, b); }
+    print_str(";\n");
+    term_copies(&c, &y, e, held);
+}
+
+// A literal, or a constant of the source with its sign.
+fn literal(c: &Core, y: &Layout, e: usize, ty: usize) uses io {
+    let form = layout::carrier(&y.terms, e);
+    let negative = core::spec_kind(&c, e) == core::SPEC_NEG;
+    let mut size = core::spec_value(&c, e);
+    if negative { size = core::spec_value(&c, core::spec_a(&c, e)); }
+    if form != NONE && form >= layout::LIMITED {
+        if negative { bottom(ty); }
+        else if size == 0 { print_str("0"); }
+        else { top(ty); }
+    } else if form != NONE && form >= layout::NAMED && core::signed(ty) {
+        if negative && size == 9223372036854775808 {
+            print_str("INT64_MIN");
+            return;
+        }
+        if negative { print_str("-"); }
+        print_uint(size);
+        print_str("LL");
+    } else { number(size); }
+}
+
+// A local or a field of one.
+fn term_path(s: &[u8], c: &Core, y: &Layout, f: usize, e: usize, fuel: usize) uses io {
+    if fuel == 0 { return; }
+    let a = core::spec_a(&c, e);
+    if core::spec_kind(&c, e) != core::SPEC_FIELD {
+        ctext::variable(&s, &c, f, a);
+        return;
+    }
+    term_path(&s, &c, &y, f, a, fuel - 1);
+    if core::spec_kind(&c, a) == core::SPEC_LOCAL && ctext::pointer(&c, &y, f, core::spec_a(&c, a)) { print_str("->field_"); }
+    else { print_str(".field_"); }
+    let d = core::definition(&c, core::spec_type(&c, a));
+    let i = core::spec_member(&c, e);
+    print_bytes(&s[core::member_name_first(&c, d, i)..core::member_name_limit(&c, d, i)]);
+}
+
+fn machine(c: &Core, y: &Layout, e: usize) -> bool {
+    let held = term_carrier(&c, &y, e);
+    return core::integer(held);
+}
+
+fn combined(c: &Core, y: &Layout, op: usize, a: usize, b: usize) uses io {
+    // Two machine words fit a 128-bit sum or difference.
+    if op != core::MUL && machine(&c, &y, a) && machine(&c, &y, b) {
+        print_str("zint((m_int)");
+        term_name(&c, &y, a);
+        if op == core::ADD { print_str("+(m_int)"); } else { print_str("-(m_int)"); }
+    } else {
+        if op == core::ADD { print_str("zadd("); }
+        else if op == core::SUB { print_str("zsub("); }
+        else { print_str("zmul("); }
+        term_name(&c, &y, a);
+        print_str(",");
+    }
+    term_name(&c, &y, b);
+    print_str(")");
+}
+
+fn compared(c: &Core, y: &Layout, op: usize, a: usize, b: usize) uses io {
+    let whole = term_carrier(&c, &y, a) == core::INT || term_carrier(&c, &y, b) == core::INT;
+    if whole { print_str("zcmp("); } else { print_str("(m_int)"); }
+    term_name(&c, &y, a);
+    if whole { print_str(","); } else {
+        comparison(op);
+        print_str("(m_int)");
+    }
+    term_name(&c, &y, b);
+    if whole {
+        print_str(")");
+        comparison(op);
+        print_str("0");
+    }
+}
+
+// The right side runs only if the left one does not decide.
+fn connected(s: &[u8], c: &Core, y: &Layout, f: usize, e: usize, fuel: usize) uses io {
+    let a = core::spec_a(&c, e);
+    let b = core::spec_b(&c, e);
+    if fuel == 0 { return; }
+    logic(&s, &c, &y, f, a, fuel - 1);
+    print_str("m_bool ");
+    own_name(&y, e);
+    print_str(" = ");
+    term_name(&c, &y, a);
+    print_str(";\nif (");
+    if core::spec_op(&c, e) == core::OR { print_str("!"); }
+    own_name(&y, e);
+    print_str(") {\n");
+    logic(&s, &c, &y, f, b, fuel - 1);
+    own_name(&y, e);
+    print_str(" = ");
+    term_name(&c, &y, b);
+    print_str(";\n}\n");
+    term_copies(&c, &y, e, core::BOOL);
+}
+
+// The index of a term is computed in a scope of its own.
+fn subscript(s: &[u8], c: &Core, y: &Layout, f: usize, e: usize, fuel: usize) uses io {
+    if fuel == 0 { return; }
+    print_str("m_usize index_");
+    term_name(&c, &y, e);
+    print_str(";\n{\n");
+    logic(&s, &c, &y, f, e, fuel - 1);
+    print_str("index_");
+    term_name(&c, &y, e);
+    if term_carrier(&c, &y, e) == core::USIZE && single_name(&s, &c, e) { print_str(" = qfit("); } else { print_str(" = zfit("); }
+    term_name(&c, &y, e);
+    print_str(",UINT64_MAX);\n}\nm_usize ");
+    term_name(&c, &y, e);
+    print_str(" = index_");
+    term_name(&c, &y, e);
+    print_str(";\n");
+}
+
+// Whether the source of a term is one identifier.
+fn single_name(s: &[u8], c: &Core, e: usize) -> bool {
+    let first = core::spec_first(&c, e);
+    return lex::ident(&s, first) && lex::end(&s, first) == core::spec_limit(&c, e);
+}
+
+fn element_term(s: &[u8], c: &Core, y: &Layout, f: usize, whole: usize, index: usize, fuel: usize) uses io {
+    let ty = core::spec_type(&c, whole);
+    let e = core::element(&c, ty);
+    let grows = core::shape(&c, ty) == core::VEC;
+    if core::spec_kind(&c, whole) != core::SPEC_FIELD {
+        getter(e, grows);
+        ctext::shared_root(&s, &c, &y, f, core::spec_a(&c, whole));
+    } else if grows {
+        getter(e, true);
+        if e == core::U8 { print_str("view("); } else { print_str("WORDS("); }
+        term_path(&s, &c, &y, f, whole, fuel);
+        print_str(")");
+    } else {
+        term_path(&s, &c, &y, f, whole, fuel);
+        print_str("[");
+        term_name(&c, &y, index);
+        print_str("]");
+        return;
+    }
+    print_str(",");
+    term_name(&c, &y, index);
+    print_str(")");
+}
+
+fn term_copies(c: &Core, y: &Layout, e: usize, held: usize) uses io {
+    let mut g = layout::group_first(&y.terms, e);
+    let mut prior = NONE;
+    while g != NONE
+        decreases y.groups.len() - g
+    {
+        type_name(&c, held);
+        temp(layout::copy_first(&y.groups, g), layout::copy_limit(&y.groups, g));
+        print_str(" = ");
+        if held == core::INT { print_str("Z("); }
+        if prior == NONE { own_name(&y, e); }
+        else { temp(layout::copy_first(&y.groups, prior), layout::copy_limit(&y.groups, prior)); }
+        if held == core::INT { print_str(")"); }
+        print_str(";\n");
+        prior = g;
+        g = layout::copy_next(&y.groups, g);
+    }
+}
+
+// Check the clauses in count rows from first.
+fn clauses(s: &[u8], c: &Core, y: &Layout, f: usize, first: usize, count: usize) uses io {
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let e = core::clause_spec(&c, first + i);
+        print_str("zstore *mark_");
+        term_name(&c, &y, e);
+        print_str(" = zhead;\n");
+        logic(&s, &c, &y, f, e, 256);
+        print_str("zrestore(mark_");
+        term_name(&c, &y, e);
+        print_str(");\ncheck(");
+        term_name(&c, &y, e);
+        print_str(");\n");
+        i += 1;
+    }
+}
+
+// Statements.
+
+fn marks(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, block: usize, at: usize) uses io {
+    let total = layout::mark_count(&y);
+    while pen.mark < total && layout::mark_block(&y, pen.mark) == block
+        && layout::mark_place(&y, pen.mark) == at
+        decreases total - pen.mark
+    {
+        let what = layout::mark_kind(&y, pen.mark);
+        let subject = layout::mark_subject(&y, pen.mark);
+        if what == layout::OPENS { print_str("{\n"); }
+        else if what == layout::CLOSES { print_str("}\n"); }
+        else if what == layout::DECLARES {
+            define(&s, &c, &y, f, subject);
+            print_str(";\n");
+        }
+        else if what == layout::LENDS { lend(&s, &c, &y, f, subject); }
+        else if what == layout::FREES { free(&s, &c, f, subject); }
+        else if what == layout::BEGINS { begin_list(&s, &c, &y, f, subject); }
+        else { fill(&s, &c, &y, f, subject); }
+        pen.mark += 1;
+    }
+}
+
+// The type of argument i of the call x, by value or as a reference.
+fn formal(c: &Core, f: usize, x: usize, i: usize) -> usize {
+    let callee = core::callee(&c, x);
+    if callee == core::PRINT_STR { return NONE; }
+    if callee < core::VEC_NEW || callee >= core::INTRINSICS { return core::param_type(&c, callee, i); }
+    let vector = core::place_type(&c, f, core::arg(&c, x, 0));
+    if i == 0 { return vector; }
+    return NONE;
+}
+
+// The temporary for a reference.
+fn lend(s: &[u8], c: &Core, y: &Layout, f: usize, k: usize) uses io {
+    let x = layout::loan_call(&y, k);
+    let i = layout::loan_index(&y, k);
+    let mode = core::arg_mode(&c, x, i);
+    let p = core::arg(&c, x, i);
+    if mode == core::BY_VALUE {
+        print_str("m_slice ");
+        temp(layout::loan_first(&y, k), layout::loan_limit(&y, k));
+        print_str(" = LIT(");
+        let _ = emit::emit_literal(&s, core::operand_first(&c, p), core::operand_limit(&c, p));
+        print_str(");\n");
+        return;
+    }
+    let shared = mode == core::SHARED;
+    let mut count = core::step_count(&c, p);
+    let ranged = count > 0 && core::step_kind(&c, p, count - 1) == core::RANGE;
+    if ranged { count -= 1; }
+    let own = core::type_after(&c, f, p, count);
+    let mut ty = formal(&c, f, x, i);
+    if ty == NONE { ty = own; }
+    let what = core::shape(&c, ty);
+    // The elements that vec_extend_from_slice reads are a slice.
+    let elements = what == core::SLICE || what == core::ARRAY || (shared && core::callee(&c, x) == core::VEC_EXTEND_FROM_SLICE);
+    if elements && what == core::VEC {
+        ctext::view_type(core::element(&c, ty), true);
+        print_str(" ");
+    } else { ctext::loan_type(&c, ty, shared); }
+    temp(layout::loan_first(&y, k), layout::loan_limit(&y, k));
+    print_str(" = ");
+    if !elements {
+        if count > 0 || !ctext::pointer(&c, &y, f, core::root(&c, p)) { print_str("&"); }
+        ctext::path(&s, &c, &y, f, p, count);
+        print_str(";\n");
+        return;
+    }
+    if ranged { ctext::range_name(core::element(&c, own), shared); }
+    if ctext::inline_array(&c, f, p, count) { ctext::inline_view(&s, &c, &y, f, p, count, shared, ranged); }
+    else if shared { ctext::shared_view(&s, &c, &y, f, p, count); }
+    else { ctext::changing_view(&s, &c, &y, f, p, count); }
+    if ranged {
+        print_str(",");
+        value(&s, &c, &y, f, core::step_a(&c, p, count));
+        print_str(",");
+        value(&s, &c, &y, f, core::step_b(&c, p, count));
+        print_str(")");
+    }
+    print_str(";\n");
+}
+
+// Release what a local owns, by its type.
+fn free(s: &[u8], c: &Core, f: usize, l: usize) uses io {
+    let ty = core::local_type(&c, f, l);
+    let what = core::shape(&c, ty);
+    if what == core::OPTION && core::shape(&c, core::element(&c, ty)) == core::STRUCT {
+        print_str("if(");
+        ctext::variable(&s, &c, f, l);
+        print_str(".some)");
+        storage(&c, core::element(&c, ty));
+        ctext::variable(&s, &c, f, l);
+        print_str(".value,0);\n");
+        return;
+    }
+    if what == core::STRUCT {
+        storage(&c, ty);
+        ctext::variable(&s, &c, f, l);
+        print_str(",0);\n");
+        return;
+    }
+    print_str("free(");
+    ctext::variable(&s, &c, f, l);
+    if what == core::OPTION { print_str(".value"); }
+    print_str(".data);\n");
+}
+
+// The start of the call that releases a struct.
+fn storage(c: &Core, ty: usize) uses io {
+    print_str("storage_");
+    print_uint(ctext::code(&c, ty) as u64);
+    print_str("(&");
+}
+
+// Arrays. The buffer of a local array is a variable of its own.
+
+fn buffer(s: &[u8], c: &Core, f: usize, l: usize) uses io {
+    print_str("buf_");
+    print_bytes(&s[core::local_first(&c, f, l)..core::local_limit(&c, f, l)]);
+}
+
+fn array_value(s: &[u8], c: &Core, f: usize, l: usize) uses io {
+    let ty = core::local_type(&c, f, l);
+    type_name(&c, ty);
+    ctext::variable(&s, &c, f, l);
+    print_str(" = {");
+    buffer(&s, &c, f, l);
+    print_str(",");
+    print_uint(core::array_length(&c, ty) as u64);
+    print_str("};\n");
+}
+
+// The temporary list for an array that is copied at the end, or a struct
+// without values.
+fn begin_list(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    let ty = core::local_type(&c, f, l);
+    if core::shape(&c, ty) == core::STRUCT {
+        define(&s, &c, &y, f, l);
+        print_str(" = (");
+        type_name(&c, ty);
+        print_str("){0};\n");
+        return;
+    }
+    type_name(&c, core::element(&c, ty));
+    print_str("list_");
+    ctext::target(&s, &c, &y, f, l);
+    print_str("[");
+    ctext::extent(&c, ty);
+    print_str("] = {0};\n");
+    type_name(&c, ty);
+    ctext::target(&s, &c, &y, f, l);
+    print_str(" = {list_");
+    ctext::target(&s, &c, &y, f, l);
+    print_str(",");
+    print_uint(core::array_length(&c, ty) as u64);
+    print_str("};\n");
+}
+
+fn fill(s: &[u8], c: &Core, y: &Layout, f: usize, k: usize) uses io {
+    let x = layout::loan_call(&y, k);
+    let i = layout::loan_index(&y, k);
+    let ty = core::local_type(&c, f, core::dst(&c, x));
+    if core::shape(&c, ty) == core::STRUCT {
+        fill_field(&s, &c, &y, f, x, i);
+        return;
+    }
+    print_str("list_");
+    ctext::target(&s, &c, &y, f, core::dst(&c, x));
+    print_str("[");
+    print_uint(i as u64);
+    print_str("] = ");
+    operand(&s, &c, &y, f, core::arg(&c, x, i));
+    print_str(";\n");
+}
+
+// Store field i of the struct that the statement x makes.
+fn fill_field(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize, i: usize) uses io {
+    let l = core::dst(&c, x);
+    let d = core::definition(&c, core::local_type(&c, f, l));
+    let part = core::field_type(&c, d, i);
+    let fixed = core::shape(&c, part) == core::ARRAY;
+    if fixed { print_str("memcpy("); }
+    ctext::target(&s, &c, &y, f, l);
+    print_str(".field_");
+    print_bytes(&s[core::member_name_first(&c, d, i)..core::member_name_limit(&c, d, i)]);
+    if fixed {
+        elements(&s, &c, &y, f, core::operand_local(&c, core::arg(&c, x, i)));
+        return;
+    }
+    print_str(" = ");
+    operand(&s, &c, &y, f, core::arg(&c, x, i));
+    print_str(";\n");
+}
+
+// The rest of a call that copies the elements of the array in l.
+fn elements(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    print_str(",");
+    value(&s, &c, &y, f, l);
+    print_str(".data,sizeof(*");
+    value(&s, &c, &y, f, l);
+    print_str(".data)*");
+    print_uint(core::array_length(&c, core::local_type(&c, f, l)) as u64);
+    print_str(");\n");
+}
+
+// Copy an array into a temporary of its own.
+fn save(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let l = core::dst(&c, x);
+    let ty = core::local_type(&c, f, l);
+    type_name(&c, core::element(&c, ty));
+    print_str("saved_");
+    ctext::target(&s, &c, &y, f, l);
+    print_str("[");
+    ctext::extent(&c, ty);
+    print_str("];\nmemcpy(saved_");
+    ctext::target(&s, &c, &y, f, l);
+    if core::rvalue(&c, x) == core::USE { elements(&s, &c, &y, f, core::operand_local(&c, core::lhs(&c, x))); }
+    else {
+        print_str(",");
+        ctext::path(&s, &c, &y, f, core::place(&c, x), core::step_count(&c, core::place(&c, x)));
+        print_str(",sizeof(*saved_");
+        ctext::target(&s, &c, &y, f, l);
+        print_str(")*");
+        print_uint(core::array_length(&c, ty) as u64);
+        print_str(");\n");
+    }
+    define(&s, &c, &y, f, l);
+    print_str(" = {saved_");
+    ctext::target(&s, &c, &y, f, l);
+    print_str(",");
+    print_uint(core::array_length(&c, ty) as u64);
+    print_str("};\n");
+    settle(&s, &c, &y, f, l);
+}
+
+// Copy a finished array from its temporary into the buffer of its local.
+fn settle(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    if core::is_temp(&c, f, l) { return; }
+    let ty = core::local_type(&c, f, l);
+    type_name(&c, core::element(&c, ty));
+    buffer(&s, &c, f, l);
+    print_str("[");
+    ctext::extent(&c, ty);
+    print_str("];\nmemcpy(");
+    buffer(&s, &c, f, l);
+    print_str(",");
+    ctext::target(&s, &c, &y, f, l);
+    print_str(".data,sizeof(*");
+    ctext::target(&s, &c, &y, f, l);
+    print_str(".data)*");
+    print_uint(core::array_length(&c, ty) as u64);
+    print_str(");\n");
+    array_value(&s, &c, f, l);
+}
+
+fn array(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let l = core::dst(&c, x);
+    let ty = core::local_type(&c, f, l);
+    let e = core::element(&c, ty);
+    let size = core::array_length(&c, ty) as u64;
+    let repeats = core::rvalue(&c, x) == core::REPEAT;
+    let listed = layout::form(&y, x) == layout::LISTED;
+    if listed {
+        // The operand was already evaluated. Empty arrays still need settle.
+        let fill = repeats && size != 0;
+        if fill && e == core::U8 {
+            print_str("memset(list_");
+            ctext::target(&s, &c, &y, f, l);
+            print_str(",");
+            operand(&s, &c, &y, f, core::lhs(&c, x));
+            print_str(",");
+            print_uint(size);
+            print_str(");\n");
+        } else if fill {
+            print_str("for(m_usize i=0;i<");
+            print_uint(size);
+            print_str(";++i)list_");
+            ctext::target(&s, &c, &y, f, l);
+            print_str("[i]=");
+            operand(&s, &c, &y, f, core::lhs(&c, x));
+            print_str(";\n");
+        }
+        settle(&s, &c, &y, f, l);
+        return;
+    }
+    type_name(&c, e);
+    buffer(&s, &c, f, l);
+    if !repeats {
+        print_str("[] = {");
+        if size == 0 { print_str("0"); }
+        let mut i: usize = 0;
+        let total = core::arg_count(&c, x);
+        while i < total
+            decreases total - i
+        {
+            operand(&s, &c, &y, f, core::arg(&c, x, i));
+            print_str(",");
+            i += 1;
+        }
+        print_str("};\n");
+        array_value(&s, &c, f, l);
+        return;
+    }
+    print_str("[");
+    ctext::extent(&c, ty);
+    print_str("] = {0};\n");
+    // A literal element is written in place of its temporary.
+    let source = layout::result_of(&y, x);
+    let mut zero = false;
+    let mut literal = NONE;
+    if source != NONE {
+        if source >= x || layout::form(&y, source) != layout::SILENT || core::dst(&c, source) != core::operand_local(&c, core::lhs(&c, x)) {
+            pen.misfit = true;
+            return;
+        }
+        literal = core::lhs(&c, source);
+        zero = core::operand_value(&c, literal) == 0;
+    }
+    if !zero && size != 0 {
+        print_str("for(m_usize m_fill=0;m_fill<");
+        print_uint(size);
+        print_str(";++m_fill) ");
+        buffer(&s, &c, f, l);
+        print_str("[m_fill]=");
+        if literal == NONE { operand(&s, &c, &y, f, core::lhs(&c, x)); } else { number(core::operand_value(&c, literal)); }
+        print_str(";\n");
+    }
+    array_value(&s, &c, f, l);
+}
+
+// Whether the assignment stores the value that the operation x binds.
+fn fused(c: &Core, x: usize, store: usize) -> bool {
+    if store == NONE || core::kind(&c, store) != core::ASSIGN { return false; }
+    let o = core::src(&c, store);
+    return core::operand_kind(&c, o) == core::COPY && core::operand_local(&c, o) == core::dst(&c, x);
+}
+
+// Whether a block only gives l the constant that a short circuit implies.
+fn repeats(c: &Core, b: usize, l: usize, value: bool) -> bool {
+    let x = core::block_first(&c, b);
+    if x == NONE || core::next(&c, x) != NONE || core::kind(&c, x) != core::LET { return false; }
+    if core::dst(&c, x) != l || core::rvalue(&c, x) != core::USE { return false; }
+    let o = core::lhs(&c, x);
+    return core::operand_kind(&c, o) == core::CONST_BOOL && (core::operand_value(&c, o) == 1) == value;
+}
+
+// The variable or element that an assignment stores into. An element of a
+// vector is checked again, since the vector may have changed.
+fn destination(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let p = core::place(&c, x);
+    if p == NONE {
+        if ctext::pointer(&c, &y, f, core::dst(&c, x)) { print_str("*"); }
+        ctext::variable(&s, &c, f, core::dst(&c, x));
+        return;
+    }
+    let count = core::step_count(&c, p);
+    if count == 0 || core::step_kind(&c, p, count - 1) != core::INDEX {
+        ctext::path(&s, &c, &y, f, p, count);
+        return;
+    }
+    let index = core::step_a(&c, p, count - 1);
+    if core::shape(&c, core::type_after(&c, f, p, count - 1)) == core::VEC { checked(&s, &c, &y, f, p, count - 1, index); }
+    ctext::element(&s, &c, &y, f, p, count - 1);
+    print_str("[");
+    value(&s, &c, &y, f, index);
+    print_str("]");
+}
+
+fn checked(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize, index: usize) uses io {
+    print_str("check(");
+    value(&s, &c, &y, f, index);
+    print_str("<");
+    ctext::length(&s, &c, &y, f, p, count);
+    print_str(");\n");
+}
+
+fn block(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, b: usize) uses io {
+    let mut x = core::block_first(&c, b);
+    let mut at: usize = 0;
+    let total = core::stmt_count(&c);
+    while x != NONE
+        decreases total - x
+    {
+        marks(&s, &c, &y, &mut pen, f, b, at);
+        if core::kind(&c, x) == core::LET && layout::form(&y, x) == layout::FUSED {
+            // The operation is written straight into the next assignment.
+            let store = core::next(&c, x);
+            if !fused(&c, x, store) {
+                pen.misfit = true;
+                return;
+            }
+            guards(&s, &c, &y, f, x);
+            destination(&s, &c, &y, f, store);
+            print_str(" = ");
+            right_side(&s, &c, &y, f, x, true);
+            print_str(";\n");
+            x = store;
+            at += 1;
+        } else if layout::form(&y, x) == layout::HIDDEN {
+            let k = pen.counter;
+            if !counting(&c, &y, k, x) { pen.misfit = true; }
+        } else { statement(&s, &c, &y, &mut pen, f, x); }
+        x = core::next(&c, x);
+        at += 1;
+    }
+    marks(&s, &c, &y, &mut pen, f, b, at);
+}
+
+fn binding(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let l = core::dst(&c, x);
+    let form = layout::form(&y, x);
+    if form == layout::SILENT { return; }
+    if core::rvalue(&c, x) == core::REPEAT || core::rvalue(&c, x) == core::NEW_ARRAY {
+        array(&s, &c, &y, &mut pen, f, x);
+        return;
+    }
+    if core::rvalue(&c, x) == core::NEW_STRUCT {
+        // The marks before have written the fields.
+        if form != layout::LISTED { pen.misfit = true; }
+        copies(&s, &c, &y, f, l);
+        return;
+    }
+    if core::shape(&c, core::local_type(&c, f, l)) == core::ARRAY {
+        if form != layout::PLAIN { pen.misfit = true; }
+        save(&s, &c, &y, f, x);
+        return;
+    }
+    if form == layout::JOIN {
+        ctext::target(&s, &c, &y, f, l);
+        print_str(" = ");
+        right_side(&s, &c, &y, f, x, false);
+        print_str(";\n");
+        return;
+    }
+    if form == layout::NEGATED {
+        let ty = carrier(&c, &y, f, l);
+        let digits = layout::result_of(&y, x);
+        let limit = layout::name_limit(&y.names, core::local_row(&c, f, l));
+        type_name(&c, ty);
+        temp(digits, limit);
+        print_str(" = ");
+        number(0u64 -% core::operand_value(&c, core::lhs(&c, x)));
+        print_str(";\n");
+        define(&s, &c, &y, f, l);
+        print_str(" = ");
+        negated(ty);
+        temp(digits, limit);
+        print_str(")");
+        if small(ty) { limits(ty); }
+        print_str(";\n");
+    } else {
+        guards(&s, &c, &y, f, x);
+        define(&s, &c, &y, f, l);
+        print_str(" = ");
+        right_side(&s, &c, &y, f, x, false);
+        print_str(";\n");
+        if form != layout::BORROWED && named_option(&c, f, x) {
+            // C empties the variable, since it releases it again.
+            let donor = core::operand_local(&c, core::lhs(&c, x));
+            ctext::variable(&s, &c, f, donor);
+            print_str("=(");
+            type_name(&c, core::local_type(&c, f, donor));
+            print_str("){0};\n");
+        }
+    }
+    copies(&s, &c, &y, f, l);
+}
+
+// Whether a binding takes an option from a source local.
+fn named_option(c: &Core, f: usize, x: usize) -> bool {
+    if core::rvalue(&c, x) != core::USE { return false; }
+    let o = core::lhs(&c, x);
+    if core::operand_kind(&c, o) != core::MOVE { return false; }
+    let l = core::operand_local(&c, o);
+    return !core::is_temp(&c, f, l) && core::shape(&c, core::local_type(&c, f, l)) == core::OPTION;
+}
+
+// Core gives a checked index a new local. C goes on with the operand.
+fn checks(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let p = core::place(&c, x);
+    if core::kind(&c, x) == core::RANGE_CHECK {
+        if !ctext::same(&c, &y, f, core::dst(&c, x), core::operand_local(&c, core::low(&c, x))) { pen.misfit = true; }
+        if !ctext::same(&c, &y, f, core::high_dst(&c, x), core::operand_local(&c, core::high(&c, x))) { pen.misfit = true; }
+        return;
+    }
+    if !ctext::same(&c, &y, f, core::dst(&c, x), core::operand_local(&c, core::index(&c, x))) { pen.misfit = true; }
+    // The assignment that follows a silent check prints it.
+    if layout::form(&y, x) == layout::INSIDE || layout::form(&y, x) == layout::SILENT { return; }
+    if layout::form(&y, x) == layout::STORES {
+        print_str("check(");
+        value(&s, &c, &y, f, core::dst(&c, x));
+        print_str("<");
+        print_uint(core::array_length(&c, core::place_type(&c, f, p)) as u64);
+        print_str(");\n");
+        return;
+    }
+    checked(&s, &c, &y, f, p, core::step_count(&c, p), core::dst(&c, x));
+}
+
+fn call(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let target = core::callee(&c, x);
+    let l = core::dst(&c, x);
+    let count = core::arg_count(&c, x);
+    if layout::form(&y, x) == layout::SILENT { return; }
+    if target == core::VEC_NEW && !core::is_temp(&c, f, l) {
+        type_name(&c, core::local_type(&c, f, l));
+        ctext::variable(&s, &c, f, l);
+        print_str(" = {0};\n");
+        return;
+    }
+    if l != NONE {
+        define(&s, &c, &y, f, l);
+        print_str(" = ");
+    }
+    let signs = target == core::VEC_REMOVE && core::local_type(&c, f, l) == core::I64;
+    if signs { print_str("bits64("); }
+    if target == core::VEC_NEW { print_str("{0};\n"); }
+    else {
+        if target >= core::INTRINSICS { function_name(&s, &c, target, false); }
+        else if target > core::VEC_NEW { vector_name(&c, target, core::place_type(&c, f, core::arg(&c, x, 0))); }
+        else { intrinsic_name(target); }
+        print_str("(");
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            if i > 0 { print_str(","); }
+            let k = layout::pass(&y, core::arg_row(&c, x) + i);
+            if k == NONE { operand(&s, &c, &y, f, core::arg(&c, x, i)); }
+            else { temp(layout::loan_first(&y, k), layout::loan_limit(&y, k)); }
+            i += 1;
+        }
+        if signs { print_str(")"); }
+        print_str(");\n");
+    }
+    if l != NONE { copies(&s, &c, &y, f, l); }
+}
+
+fn branch(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let form = layout::form(&y, x);
+    let l = layout::result_of(&y, x);
+    if form == layout::AND || form == layout::OR {
+        // The result starts as the left operand. The arm that evaluates
+        // the right one replaces it. The other arm repeats its value.
+        define(&s, &c, &y, f, l);
+        print_str(" = ");
+        operand(&s, &c, &y, f, core::cond(&c, x));
+        print_str(";\nif (");
+        if form == layout::OR { print_str("!"); }
+        ctext::target(&s, &c, &y, f, l);
+        print_str(") {\n");
+        let mut long = core::then_block(&c, x);
+        let mut short = core::else_block(&c, x);
+        if form == layout::OR {
+            long = core::else_block(&c, x);
+            short = core::then_block(&c, x);
+        }
+        if !repeats(&c, short, l, form == layout::OR) { pen.misfit = true; }
+        block(&s, &c, &y, &mut pen, f, long);
+        print_str("}\n");
+        copies(&s, &c, &y, f, l);
+        return;
+    }
+    let compact = form == layout::VALUE;
+    if compact {
+        define(&s, &c, &y, f, l);
+        print_str(";\nif(");
+    } else { print_str("if ("); }
+    operand(&s, &c, &y, f, core::cond(&c, x));
+    if compact { print_str("){\n"); } else { print_str(") {\n"); }
+    block(&s, &c, &y, &mut pen, f, core::then_block(&c, x));
+    if compact { print_str("}else{\n"); } else { print_str("} else {\n"); }
+    block(&s, &c, &y, &mut pen, f, core::else_block(&c, x));
+    print_str("}\n");
+    if compact { copies(&s, &c, &y, f, l); }
+}
+
+// The test of `?`. The arm of None leaves the function.
+fn tried(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let first = core::arms_first(&c, x);
+    if core::arms_count(&c, x) != 2 || core::pattern_value(&c, first) != 0 || core::block_first(&c, core::arm_block(&c, first + 1)) != NONE {
+        pen.misfit = true;
+        return;
+    }
+    print_str("if(!");
+    operand(&s, &c, &y, f, core::scrutinee(&c, x));
+    print_str(".some){\n");
+    block(&s, &c, &y, &mut pen, f, core::arm_block(&c, first));
+    print_str("}\n");
+    let l = core::bind(&c, first + 1, 0);
+    if l == NONE || core::is_temp(&c, f, l) { return; }
+    define(&s, &c, &y, f, l);
+    print_str(" = ");
+    operand(&s, &c, &y, f, core::scrutinee(&c, x));
+    print_str(".value;\n");
+}
+
+// A match.
+fn select(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let first = core::arms_first(&c, x);
+    let subject = core::scrutinee(&c, x);
+    let ty = core::local_type(&c, f, core::operand_local(&c, subject));
+    let what = core::shape(&c, ty);
+    if layout::form(&y, x) == layout::RELEASED {
+        print_str("if(");
+        operand(&s, &c, &y, f, subject);
+        print_str(".some)");
+        storage(&c, core::element(&c, ty));
+        operand(&s, &c, &y, f, subject);
+        print_str(".value,0);\n");
+    }
+    let mut i: usize = 0;
+    let total = core::arms_count(&c, x);
+    while i < total
+        decreases total - i
+    {
+        let r = first + i;
+        let kind = core::pattern(&c, r);
+        let last = i + 1 == total;
+        if i > 0 { print_str("} else "); }
+        if kind == core::PAT_ANY || (what == core::OPTION && last) { print_str("{\n"); }
+        else if last { print_str(" {\n"); }
+        else {
+            print_str("if (");
+            if what == core::OPTION {
+                if core::pattern_value(&c, r) == 0 { print_str("!"); }
+                operand(&s, &c, &y, f, subject);
+                print_str(".some");
+            } else if what == core::ENUM {
+                print_str("(m_u8)");
+                operand(&s, &c, &y, f, subject);
+                print_str("==");
+                number(core::pattern_value(&c, r) + 1);
+            } else {
+                operand(&s, &c, &y, f, subject);
+                print_str(" == ");
+                pattern(core::pattern_value(&c, r), ty);
+            }
+            print_str(") {\n");
+        }
+        if what == core::OPTION { captured(&s, &c, &y, f, x, r); }
+        if what == core::ENUM && kind == core::PAT_VARIANT { unpacked(&s, &c, &y, f, r, subject, ty); }
+        block(&s, &c, &y, &mut pen, f, core::arm_block(&c, r));
+        i += 1;
+    }
+    print_str("}\n");
+}
+
+// A literal in a pattern.
+fn pattern(value: u64, ty: usize) uses io {
+    if !core::integer(ty) { print_uint(value); }
+    else if !core::signed(ty) { number(value); }
+    else {
+        if value == 9223372036854775808 {
+            print_str("INT64_MIN");
+            return;
+        }
+        if value > 9223372036854775808 {
+            print_str("-");
+            print_uint(0u64 -% value);
+        } else { print_uint(value); }
+        print_str("LL");
+    }
+}
+
+// The value that an arm binds. The variable is a pointer if the option
+// keeps it.
+fn captured(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize, r: usize) uses io {
+    if core::bind_count(&c, r) == 0 { return; }
+    let l = core::bind(&c, r, 0);
+    if l == NONE || core::is_temp(&c, f, l) { return; }
+    let source = layout::result_of(&y, x);
+    if source != NONE {
+        type_name(&c, core::local_type(&c, f, l));
+        print_str("*");
+        ctext::variable(&s, &c, f, l);
+        print_str(" = &");
+        ctext::variable(&s, &c, f, source);
+        print_str(".value;\n");
+        return;
+    }
+    define(&s, &c, &y, f, l);
+    print_str(" = ");
+    operand(&s, &c, &y, f, core::scrutinee(&c, x));
+    print_str(".value;\n");
+}
+
+// The parts of the payload of an enum.
+fn unpacked(s: &[u8], c: &Core, y: &Layout, f: usize, r: usize, subject: usize, ty: usize) uses io {
+    let d = core::definition(&c, ty);
+    let v = core::pattern_value(&c, r) as usize;
+    let count = core::bind_count(&c, r);
+    let mut at: usize = 8;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let part = core::payload_type(&c, d, v, i);
+        let l = core::bind(&c, r, i);
+        if l != NONE {
+            define(&s, &c, &y, f, l);
+            print_str(" = ");
+            if core::signed(part) { wrapped(part); }
+            if count > 1 { print_str("("); }
+            operand(&s, &c, &y, f, subject);
+            print_str(">>");
+            print_uint(at as u64);
+            if count > 1 {
+                print_str(")&(((m_u128)1<<");
+                print_uint(bits(part) as u64);
+                print_str(")-1)");
+            }
+            if core::signed(part) { print_str(")"); }
+            print_str(";\n");
+        }
+        at += bits(part);
+        i += 1;
+    }
+}
+
+// The local that an operand copies, or NONE.
+fn copied(c: &Core, o: usize) -> usize {
+    if o == NONE || core::operand_kind(&c, o) != core::COPY { return NONE; }
+    return core::operand_local(&c, o);
+}
+
+// Whether a hidden statement has a part in counting: it starts the loop
+// after it, or it adds one to the local that counts.
+fn counting(c: &Core, y: &Layout, k: usize, x: usize) -> bool {
+    let after = core::next(&c, x);
+    if core::kind(&c, x) == core::ASSIGN { return core::dst(&c, x) == k && core::place(&c, x) == NONE; }
+    if core::kind(&c, x) != core::LET || after == NONE { return false; }
+    if core::rvalue(&c, x) == core::BINARY {
+        return core::op(&c, x) == core::ADD_WRAP && copied(&c, core::lhs(&c, x)) == k
+            && core::kind(&c, after) == core::ASSIGN && copied(&c, core::src(&c, after)) == core::dst(&c, x)
+            && layout::form(&y, after) == layout::HIDDEN;
+    }
+    if core::rvalue(&c, x) != core::USE { return false; }
+    if copied(&c, core::lhs(&c, x)) != NONE { return core::kind(&c, after) == core::WHILE && layout::result_of(&y, after) == x; }
+    return core::operand_value(&c, core::lhs(&c, x)) == 1 && core::kind(&c, after) == core::LET
+        && core::rvalue(&c, after) == core::BINARY && copied(&c, core::rhs(&c, after)) == core::dst(&c, x)
+        && layout::form(&y, after) == layout::HIDDEN;
+}
+
+// A loop over a range. Its test is the only statement of the head.
+fn count(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let start = layout::result_of(&y, x);
+    let test = core::block_first(&c, core::head(&c, x));
+    if start >= x || test == NONE || core::next(&c, test) != NONE || core::kind(&c, start) != core::LET || core::kind(&c, test) != core::LET {
+        pen.misfit = true;
+        return;
+    }
+    let k = core::dst(&c, start);
+    if core::rvalue(&c, test) != core::BINARY || core::op(&c, test) != core::LT || copied(&c, core::lhs(&c, test)) != k
+        || copied(&c, core::cond(&c, x)) != core::dst(&c, test) || core::measure(&c, x) != NONE {
+        pen.misfit = true;
+        return;
+    }
+    print_str("for(");
+    type_name(&c, core::local_type(&c, f, k));
+    ctext::variable(&s, &c, f, k);
+    print_str("=");
+    operand(&s, &c, &y, f, core::lhs(&c, start));
+    print_str(";;");
+    ctext::variable(&s, &c, f, k);
+    print_str("++){\n");
+    clauses(&s, &c, &y, f, core::invariants_first(&c, x), core::invariants_count(&c, x));
+    print_str("if(");
+    ctext::variable(&s, &c, f, k);
+    print_str(">=");
+    operand(&s, &c, &y, f, core::rhs(&c, test));
+    print_str(")break;\n");
+    let outer = pen.counter;
+    pen.counter = k;
+    block(&s, &c, &y, &mut pen, f, core::body(&c, x));
+    pen.counter = outer;
+    print_str("}\n");
+}
+
+fn repeat(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    print_str("{ m_bool entered = 0; m_z previous = {0};\nfor (;;) {\n");
+    clauses(&s, &c, &y, f, core::invariants_first(&c, x), core::invariants_count(&c, x));
+    let e = core::measure(&c, x);
+    if e != NONE {
+        logic(&s, &c, &y, f, e, 256);
+        print_str("m_z current_measure = Z(");
+        term_name(&c, &y, e);
+        print_str(");\ncheck(!entered || (!previous.neg && zcmp(current_measure,previous)<0));\n");
+        print_str("entered = 1;\nprevious = current_measure;\n");
+    }
+    block(&s, &c, &y, &mut pen, f, core::head(&c, x));
+    print_str("if (!");
+    operand(&s, &c, &y, f, core::cond(&c, x));
+    print_str(") break;\n");
+    let outer = pen.counter;
+    pen.counter = NONE;
+    block(&s, &c, &y, &mut pen, f, core::body(&c, x));
+    pen.counter = outer;
+    print_str("}\n}\n");
+}
+
+fn assign(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize) uses io {
+    let form = layout::form(&y, x);
+    let source = core::operand_local(&c, core::src(&c, x));
+    let ty = core::local_type(&c, f, source);
+    let p = core::place(&c, x);
+    if core::shape(&c, ty) == core::ARRAY {
+        print_str("memmove(");
+        if p == NONE { array_data(&s, &c, f, core::dst(&c, x)); }
+        else { ctext::path(&s, &c, &y, f, p, core::step_count(&c, p)); }
+        elements(&s, &c, &y, f, source);
+        return;
+    }
+    if form == layout::RENEWS {
+        storage(&c, ty);
+        print_str("(");
+        destination(&s, &c, &y, f, x);
+        print_str("),0);\n");
+    }
+    destination(&s, &c, &y, f, x);
+    print_str(" = ");
+    if form == layout::EMPTIES {
+        print_str("(");
+        if core::element(&c, ty) == core::U8 { print_str("m_vec"); } else { print_str("m_slots"); }
+        print_str("){0}");
+    } else if form == layout::UNWRAPS {
+        let signs = ty == core::I64 || ty == core::I32;
+        if signs { wrapped(ty); }
+        value(&s, &c, &y, f, source);
+        print_str(".value");
+        if signs { print_str(")"); }
+    } else { operand(&s, &c, &y, f, core::src(&c, x)); }
+    print_str(";\n");
+}
+
+// The elements of a local array, which bytes have a buffer for.
+fn array_data(s: &[u8], c: &Core, f: usize, l: usize) uses io {
+    if core::element(&c, core::local_type(&c, f, l)) == core::U8 && l >= core::param_count(&c, f) {
+        buffer(&s, &c, f, l);
+        return;
+    }
+    ctext::variable(&s, &c, f, l);
+    print_str(".data");
+}
+
+fn statement(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) uses io {
+    let what = core::kind(&c, x);
+    if what == core::LET { binding(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::ASSIGN { assign(&s, &c, &y, f, x); }
+    else if what == core::CALL { call(&s, &c, &y, f, x); }
+    else if what == core::IF { branch(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::WHILE && layout::form(&y, x) == layout::COUNTS { count(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::WHILE { repeat(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::BREAK || what == core::CONTINUE {
+        if core::depth(&c, x) != 0 { pen.misfit = true; }
+        if what == core::BREAK { print_str("break;\n"); } else { print_str("continue;\n"); }
+    }
+    else if what == core::BOUNDS || what == core::RANGE_CHECK { checks(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::SWITCH && layout::form(&y, x) == layout::TRIED { tried(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::SWITCH { select(&s, &c, &y, &mut pen, f, x); }
+    else if what == core::DROP {
+        if layout::form(&y, x) != layout::SILENT { free(&s, &c, f, core::root(&c, core::place(&c, x))); }
+    }
+    else if what == core::ASSERT {
+        print_str("check(");
+        value(&s, &c, &y, f, core::spec_a(&c, core::claim(&c, x)));
+        print_str(");\n");
+    }
+    else if layout::form(&y, x) == layout::BAILS {
+        print_str("return (");
+        type_name(&c, core::func_ret(&c, f));
+        print_str("){0};");
+    }
+    else if core::value(&c, x) != NONE {
+        print_str("return ");
+        operand(&s, &c, &y, f, core::value(&c, x));
+        print_str(";\n");
+    }
+    else if layout::form(&y, x) == layout::AFTER_CALL { print_str("return ;\n"); }
+    else if layout::form(&y, x) != layout::IMPLICIT { print_str("return;\n"); }
+}
+
+// Functions.
+
+fn heading(s: &[u8], c: &Core, f: usize, inner: bool) uses io {
+    if inner { print_str("static "); }
+    type_name(&c, core::func_ret(&c, f));
+    function_name(&s, &c, f, inner);
+    print_str("(");
+    let count = core::param_count(&c, f);
+    if count == 0 { print_str("void"); }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 { print_str(", "); }
+        let ty = core::param_type(&c, f, i);
+        let mode = core::param_mode(&c, f, i);
+        if mode == core::VALUE { type_name(&c, ty); } else { ctext::loan_type(&c, ty, mode == core::REF); }
+        ctext::variable(&s, &c, f, i);
+        i += 1;
+    }
+    print_str(")");
+}
+
+// C keeps the first value of a parameter that points to a struct or to a
+// scalar.
+fn priors(s: &[u8], c: &Core, y: &Layout, f: usize) uses io {
+    let count = core::param_count(&c, f);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ty = core::param_type(&c, f, i);
+        if ctext::pointer(&c, &y, f, i) && core::shape(&c, ty) != core::VEC {
+            type_name(&c, ty);
+            print_str("prior_");
+            ctext::variable(&s, &c, f, i);
+            print_str(" = *");
+            ctext::variable(&s, &c, f, i);
+            print_str(";\n");
+        }
+        i += 1;
+    }
+}
+
+// The values behind references at the call. C copies a struct without the
+// buffers that it owns.
+fn entries(s: &[u8], c: &Core, f: usize) uses io {
+    let count = core::param_count(&c, f);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ty = core::param_type(&c, f, i);
+        if core::param_mode(&c, f, i) != core::VALUE && (core::shape(&c, ty) == core::STRUCT || !core::composite(ty)) {
+            type_name(&c, ty);
+            print_str("prior_");
+            ctext::variable(&s, &c, f, i);
+            print_str(" = *");
+            ctext::variable(&s, &c, f, i);
+            print_str(";\n");
+        }
+        i += 1;
+    }
+}
+
+// The lengths of the arguments that postconditions may refer to.
+fn lengths(s: &[u8], c: &Core, f: usize) uses io {
+    let count = core::param_count(&c, f);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ty = core::param_type(&c, f, i);
+        let what = core::shape(&c, ty);
+        let mode = core::param_mode(&c, f, i);
+        if mode != core::VALUE && (what == core::SLICE || what == core::ARRAY || what == core::VEC) {
+            let e = core::element(&c, ty);
+            let grows = what == core::VEC;
+            print_str("m_usize old_");
+            ctext::variable(&s, &c, f, i);
+            print_str(" = ");
+            ctext::variable(&s, &c, f, i);
+            if grows { print_str("->len;\n"); } else { print_str(".len;\n"); }
+            if grows && (e == core::U8 || e == core::U64) {
+                print_str("m_usize old_cap_");
+                ctext::variable(&s, &c, f, i);
+                print_str(" = ");
+                ctext::variable(&s, &c, f, i);
+                print_str("->cap;\n");
+            }
+        }
+        i += 1;
+    }
+}
+
+// The wrapper that checks the clauses of a function around its body.
+fn wrapper(s: &[u8], c: &Core, y: &Layout, f: usize) uses io {
+    heading(&s, &c, f, false);
+    print_str(" {\n");
+    clauses(&s, &c, &y, f, core::requires_first(&c, f), core::requires_count(&c, f));
+    let e = core::func_measure(&c, f);
+    if e != NONE {
+        print_str("m_u128 remaining = ");
+        let mut whole = e;
+        let mut less = NONE;
+        if core::spec_kind(&c, e) == core::SPEC_BINARY {
+            whole = core::spec_a(&c, e);
+            less = core::spec_b(&c, e);
+        }
+        measured(&s, &c, f, whole);
+        print_str(";\n");
+        if less != NONE {
+            print_str("remaining=qsub(remaining,");
+            measured(&s, &c, f, less);
+            print_str(");\n");
+        }
+        print_str("static _Thread_local m_bool in_call;\n");
+        print_str("static _Thread_local m_u128 previous;\n");
+        print_str("m_bool nested = in_call; m_u128 parent = previous;\n");
+        print_str("check(!nested || remaining<parent);\nin_call=1;previous=remaining;\n");
+    }
+    let checked = layout::frame(&y, f) == layout::CHECKED;
+    if checked {
+        if core::ensures_count(&c, f) != 0 { entries(&s, &c, f); }
+        lengths(&s, &c, f);
+    }
+    let ret = core::func_ret(&c, f);
+    if ret != core::UNIT {
+        type_name(&c, ret);
+        print_str("m_result = ");
+    }
+    function_name(&s, &c, f, true);
+    print_str("(");
+    let mut i: usize = 0;
+    let total = core::param_count(&c, f);
+    while i < total
+        decreases total - i
+    {
+        if i > 0 { print_str(","); }
+        ctext::variable(&s, &c, f, i);
+        i += 1;
+    }
+    print_str(");\n");
+    clauses(&s, &c, &y, f, core::ensures_first(&c, f), core::ensures_count(&c, f));
+    if e != NONE { print_str("previous=parent;in_call=nested;\n"); }
+    if ret != core::UNIT { print_str("return m_result;\n"); }
+    print_str("}\n");
+}
+
+// The parameter that a term of a function's measure names.
+fn measured(s: &[u8], c: &Core, f: usize, e: usize) uses io {
+    let inner = term_row(&c, e);
+    ctext::variable(&s, &c, f, core::spec_a(&c, inner));
+}
+
+// The entry of a program whose structs hold large arrays. It runs on a
+// stack of its own.
+fn wide_entry() uses io {
+    print_str("static int m_root(void);\n#ifndef M_TASK_PERMITS\n#include <pthread.h>\n");
+    print_str("static void *m_wide_root(void *out){*(int *)out=m_root();zfinish();return NULL;}\n#endif\n");
+    print_str("int main(int argc, char **argv){check(atexit(zfinish)==0);m_argc=argc;m_argv=argv;\n");
+    print_str("#ifdef M_TASK_PERMITS\nreturn m_root();\n#else\n");
+    print_str("pthread_attr_t attr;pthread_t root;int status=101;\n");
+    print_str("check(pthread_attr_init(&attr)==0);\n");
+    print_str("check(pthread_attr_setstacksize(&attr,256u*1024u*1024u)==0);\n");
+    print_str("check(pthread_create(&root,&attr,m_wide_root,&status)==0);\n");
+    print_str("check(pthread_attr_destroy(&attr)==0);\n");
+    print_str("check(pthread_join(root,NULL)==0);return status;\n#endif\n}\n");
+    print_str("static int m_root(void){int code = 0; ");
+}
+
+// The seed's whole output: runtime, prototypes, bodies and entry.
+pub fn program(s: &[u8], c: &Core, y: &Layout) -> bool uses io {
+    if layout::form_count(&y) != core::stmt_count(&c) { return false; }
+    if y.math { print_str("#define MAKOTO_MODEL_INTEGER 1\n"); }
+    emit::runtime(false, false, false);
+    if y.math { magnitudes::library(); }
+    cdecl::definitions(&s, &c);
+    let count = core::func_count(&c);
+    let mut f: usize = core::INTRINSICS;
+    while f < count
+        decreases count - f
+    {
+        heading(&s, &c, f, false);
+        print_str(";\n");
+        f += 1;
+    }
+    let mut pen = Pen { mark: 0, misfit: false, counter: NONE };
+    f = core::INTRINSICS;
+    while f < count
+        decreases count - f
+    {
+        let wrapped = layout::frame(&y, f) != layout::BARE;
+        heading(&s, &c, f, wrapped);
+        print_str(" {\n");
+        priors(&s, &c, &y, f);
+        block(&s, &c, &y, &mut pen, f, core::func_body(&c, f));
+        print_str("}\n");
+        if wrapped { wrapper(&s, &c, &y, f); }
+        f += 1;
+    }
+    if cdecl::wide(&c) { wide_entry(); }
+    else { print_str("int main(int argc, char **argv){check(atexit(zfinish)==0);m_argc=argc;m_argv=argv;int code = 0; "); }
+    print_str("\n#ifdef M_TASK_PERMITS\nf_task_current();check(!atexit(m_depart));\n#endif\n");
+    if core::func_ret(&c, c.entry) == core::U8 { print_str("code = "); }
+    print_str("f_main();check(fflush(stdout)==0);return code;}\n");
+    return !pen.misfit && pen.mark == layout::mark_count(&y);
+}

@@ -1,0 +1,332 @@
+// What of a parsed file is not part of Makoto 0.1.
+//
+// The parser accepts 0.2. A piece that knows only 0.1 calls `beyond_0_1` and
+// refuses the file with the result. Each construct gets the code and message
+// that 0.1 gave it. Those for which 0.1 had no refusal of their own are
+// reported as an unexpected token (E0100), a bad pattern (E0121) or a bad
+// attribute (E0117). The result is in the order of the spans.
+//
+// The members of a trait or impl are not looked at, since the item itself is
+// reported. The file must have parsed without errors.
+use diag::Diagnostics;
+use diag::Span;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+use syn_ast::span;
+use syn_codes::refuse_0_1;
+use syn_codes::report;
+use syn_codes::report3;
+
+fn other(list: &mut Diagnostics, code: usize, place: Span, what: &[u8]) uses alloc {
+    report3(&mut list, code, place, b"not supported in 0.1: ", &what, b"");
+}
+
+fn wide(list: &mut Diagnostics, suffix: usize, place: Span) uses alloc {
+    if suffix == syn_ast::U128 || suffix == syn_ast::I128 {
+        refuse_0_1(&mut list, syn_codes::WIDE_INTEGERS, place);
+    } else if suffix == syn_ast::BIG_INT || suffix == syn_ast::BIG_UINT {
+        other(&mut list, syn_codes::WIDE_INTEGERS, place, b"arbitrary-precision integer literals");
+    }
+}
+
+fn module_prefix(list: &mut Diagnostics, a: &Ast, prefix: usize) uses alloc {
+    let text = syn_codes::text_of(&a, syn_ast::name(&a, prefix));
+    if text.len() < 5 || text[3] != 58 { return; }
+    if text[0] == 115 && text[1] == 116 && text[2] == 100 {
+        refuse_0_1(&mut list, syn_codes::NESTED_MODULES, span(&a, prefix));
+    }
+}
+
+// The words that begin a path to an associated function, like `u64::cmp`.
+fn type_word(id: usize) -> bool {
+    if id == 0 || id > syn_ast::WORDS { return false; }
+    let k = syn_lex::KEYWORD + id;
+    k == syn_lex::KW_SELF_TYPE || k == syn_lex::KW_BOOL || k == syn_lex::KW_OPTION || syn_lex::int_type(k) > 0
+}
+
+fn path(list: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    let prefix = get(&a, n, syn_ast::PATH_PREFIX);
+    if prefix == 0 { return; }
+    module_prefix(&mut list, &a, prefix);
+    if type_word(syn_ast::name(&a, prefix)) { refuse_0_1(&mut list, syn_codes::METHODS, span(&a, prefix)); }
+}
+
+// 0.1 knew `#[derive(Copy)]` on structs only, and no `#[linear]`. A 0.1
+// dependency of a 0.2 root may declare the last two.
+fn attributes(list: &mut Diagnostics, a: &Ast, owner: usize) uses alloc {
+    let all = get(&a, owner, syn_ast::ITEM_ATTRS);
+    for i in 0usize..len(&a, all) {
+        let attr = item(&a, all, i);
+        let name = get(&a, attr, syn_ast::ATTR_NAME);
+        let place = span(&a, attr);
+        if syn_ast::named(&a, name, b"derive") {
+            let args = get(&a, attr, syn_ast::ATTR_ARGS);
+            let mut copy = len(&a, args) == 1;
+            if copy { copy = syn_ast::named(&a, item(&a, args, 0), b"Copy"); }
+            if !copy {
+                report(&mut list, syn_codes::BAD_ATTRIBUTE, place, b"the only derive is `#[derive(Copy)]`");
+            } else if kind(&a, owner) != syn_ast::STRUCT_ITEM {
+                report(&mut list, syn_codes::BAD_ATTRIBUTE, place, b"`#[derive(Copy)]` applies only to structs");
+            }
+        } else if syn_ast::named(&a, name, b"linear") || syn_ast::named(&a, name, b"err_only_on_alloc_failure")
+            || syn_ast::named(&a, name, b"clear_registers") {
+            let text = syn_codes::text_of(&a, syn_ast::name(&a, name));
+            report3(&mut list, syn_codes::BAD_ATTRIBUTE, place, b"unknown attribute `", &text,
+                b"`; expected `#[derive(Copy)]`, `#[test]` or `#[inline(always)]`");
+        }
+    }
+}
+
+fn effects(list: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    let all = get(&a, n, syn_ast::CLAUSE_LIST);
+    for i in 0usize..len(&a, all) {
+        let e = item(&a, all, i);
+        if !syn_ast::named(&a, e, b"io") {
+            let text = syn_codes::text_of(&a, syn_ast::name(&a, e));
+            report3(&mut list, syn_codes::EFFECT, span(&a, e), b"not supported in 0.1: effect `", &text, b"`");
+        }
+    }
+}
+
+// An element or subslice, or fields of one. 0.1 borrowed only a variable
+// followed by field selections.
+fn is_element(a: &Ast, n: usize) -> bool {
+    let mut at = n;
+    while kind(&a, at) == syn_ast::FIELD || kind(&a, at) == syn_ast::TUPLE_FIELD { at = get(&a, at, syn_ast::BASE); }
+    kind(&a, at) == syn_ast::INDEX || kind(&a, at) == syn_ast::SUBSLICE
+}
+
+// A pattern beyond 0.1 is reported once, at its outermost node.
+fn pattern(list: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    let place = span(&a, n);
+    if k == syn_ast::PAT_VARIANT {
+        module_prefix(&mut list, &a, get(&a, n, syn_ast::PAT_VARIANT_ENUM));
+    } else if k == syn_ast::PAT_INT {
+        let literal = get(&a, n, syn_ast::PAT_INT_LITERAL);
+        wide(&mut list, get(&a, literal, syn_ast::INT_SUFFIX), place);
+    } else if k == syn_ast::PAT_SOME {
+        let inner = get(&a, n, syn_ast::PAT_SOME_PAYLOAD);
+        let simple = kind(&a, inner) == syn_ast::IDENT || kind(&a, inner) == syn_ast::PAT_WILDCARD;
+        if !simple { other(&mut list, syn_codes::BAD_PATTERN, span(&a, inner), b"nested patterns"); }
+    } else if k == syn_ast::PAT_BINDING {
+        other(&mut list, syn_codes::BAD_PATTERN, place, b"binding patterns");
+    } else if k == syn_ast::PAT_OR {
+        other(&mut list, syn_codes::BAD_PATTERN, place, b"or-patterns");
+    } else if k == syn_ast::PAT_RANGE {
+        other(&mut list, syn_codes::BAD_PATTERN, place, b"range patterns");
+    } else if syn_ast::beyond_0_1(k) > 0 {
+        refuse_0_1(&mut list, syn_ast::beyond_0_1(k), place);
+    }
+}
+
+fn instance_code(a: &Ast, n: usize) -> usize {
+    let of = get(&a, n, syn_ast::TY_INSTANCE_PATH);
+    if get(&a, of, syn_ast::PATH_PREFIX) > 0 { return syn_codes::GENERICS; }
+    let name = get(&a, of, syn_ast::PATH_NAME);
+    if syn_ast::named(&a, name, b"Result") { return syn_codes::RESULT_TYPE; }
+    if syn_ast::named(&a, name, b"Box") || syn_ast::named(&a, name, b"Vec") || syn_ast::named(&a, name, b"String") {
+        return syn_codes::HEAP_ALLOCATION;
+    }
+    syn_codes::GENERICS
+}
+
+// The parts of an item that its own fields decide.
+fn item_facts(list: &mut Diagnostics, a: &Ast, n: usize, k: usize) uses alloc {
+    if k <= syn_ast::AXIOM_ITEM {
+        let constant = get(&a, n, syn_ast::FN_CONST);
+        if constant > 0 { other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, constant), b"constant functions"); }
+        let part = get(&a, n, syn_ast::FN_PARTIAL);
+        if part > 0 { refuse_0_1(&mut list, syn_codes::PARTIAL_FN, span(&a, part)); }
+        if k == syn_ast::SPEC_FN_ITEM && get(&a, n, syn_ast::FN_BODY) == 0 {
+            let name = get(&a, n, syn_ast::ITEM_NAME);
+            other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, name), b"spec functions without a body");
+        }
+    } else if k == syn_ast::STRUCT_ITEM {
+        if get(&a, n, syn_ast::STRUCT_TUPLE) > 0 { refuse_0_1(&mut list, syn_codes::TUPLES, span(&a, n)); }
+    } else if k == syn_ast::USE_ITEM {
+        module_prefix(&mut list, &a, get(&a, n, syn_ast::USE_MODULE));
+        let group = get(&a, n, syn_ast::USE_GROUP);
+        if group > 0 { other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, group), b"grouped imports"); }
+    }
+}
+
+// The last byte of a node, where the operator `?` or `@` is.
+fn last_byte(a: &Ast, n: usize) -> Span {
+    diag::span(syn_ast::file(&a, n), syn_ast::hi(&a, n) - 1, syn_ast::hi(&a, n))
+}
+
+// Report node n itself. True if its fields are to be looked at.
+fn own(list: &mut Diagnostics, a: &Ast, n: usize, k: usize) -> bool uses alloc {
+    let place = span(&a, n);
+    if k == syn_ast::IDENT || k == syn_ast::MARK || k == syn_ast::DOC || k == syn_ast::ATTR { return false; }
+    if k >= syn_ast::PAT_WILDCARD { pattern(&mut list, &a, n); return false; }
+    if k == syn_ast::PATH { path(&mut list, &a, n); return false; }
+    if syn_ast::is_item(k) {
+        attributes(&mut list, &a, n);
+        item_facts(&mut list, &a, n, k);
+        if k == syn_ast::USE_ITEM { return false; }
+    }
+    if k == syn_ast::USES { effects(&mut list, &a, n); return false; }
+    if k == syn_ast::VARIANT && get(&a, n, syn_ast::VARIANT_SHAPE) != syn_ast::SHAPE_UNIT {
+        refuse_0_1(&mut list, syn_codes::ENUM_PAYLOADS, place);
+    }
+    if k == syn_ast::INT || k == syn_ast::TY_INT || k == syn_ast::INT_BOUND {
+        wide(&mut list, get(&a, n, if k == syn_ast::INT { syn_ast::INT_SUFFIX } else { syn_ast::TY_INT_TYPE }), place);
+        return false;
+    }
+    if k == syn_ast::STR { refuse_0_1(&mut list, syn_codes::STRING_VALUES, place); return false; }
+    if k == syn_ast::STRUCT_INVARIANT { other(&mut list, syn_codes::UNEXPECTED_TOKEN, place, b"struct invariants"); return true; }
+    if k == syn_ast::WRITES { other(&mut list, syn_codes::UNEXPECTED_TOKEN, place, b"`writes` clauses"); return true; }
+    if k == syn_ast::TRY { other(&mut list, syn_codes::UNEXPECTED_TOKEN, last_byte(&a, n), b"the `?` operator"); return true; }
+    if k == syn_ast::VIEW { other(&mut list, syn_codes::UNEXPECTED_TOKEN, last_byte(&a, n), b"views `e@`"); return true; }
+    if k == syn_ast::DEREF {
+        report(&mut list, syn_codes::UNEXPECTED_TOKEN, place,
+            b"there is no dereference operator in 0.1; reference parameters are accessed transparently");
+        return true;
+    }
+    if k == syn_ast::TUPLE_FIELD {
+        refuse_0_1(&mut list, syn_codes::TUPLES, syn_ast::span_field(&a, n, syn_ast::TUPLE_FIELD_AT));
+        return true;
+    }
+    if k == syn_ast::METHOD_CALL {
+        refuse_0_1(&mut list, syn_codes::METHODS, span(&a, get(&a, n, syn_ast::METHOD_NAME)));
+        return true;
+    }
+    if k == syn_ast::TY_INSTANCE {
+        refuse_0_1(&mut list, instance_code(&a, n), span(&a, get(&a, n, syn_ast::TY_INSTANCE_ARGS)));
+        return true;
+    }
+    if k == syn_ast::CALL && get(&a, n, syn_ast::CALL_GENERICS) > 0 {
+        refuse_0_1(&mut list, syn_codes::GENERICS, span(&a, get(&a, n, syn_ast::CALL_GENERICS)));
+    }
+    if k == syn_ast::TY_FN && get(&a, n, syn_ast::TY_FN_PARTIAL) > 0 {
+        refuse_0_1(&mut list, syn_codes::PARTIAL_FN, span(&a, get(&a, n, syn_ast::TY_FN_PARTIAL)));
+    }
+    if k == syn_ast::ARG && get(&a, n, syn_ast::ARG_BORROW) > 0 { borrowed(&mut list, &a, get(&a, n, syn_ast::ARG_EXPR)); }
+    if k == syn_ast::BORROW_ITER { borrowed(&mut list, &a, get(&a, n, syn_ast::BORROW_ITER_PLACE)); }
+    if k == syn_ast::STRUCT_LIT && get(&a, n, syn_ast::STRUCT_LIT_BASE) > 0 {
+        let base = get(&a, n, syn_ast::STRUCT_LIT_BASE);
+        other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, base), b"struct update syntax `..base`");
+    }
+    conditional(&mut list, &a, n, k);
+    let code = syn_ast::beyond_0_1(k);
+    if code == 0 || k == syn_ast::SUBSLICE { return true; }
+    refuse_0_1(&mut list, code, place);
+    // These are reported as a whole.
+    k != syn_ast::TRAIT_ITEM && k != syn_ast::IMPL_ITEM && k != syn_ast::GENERICS && k != syn_ast::BREAK
+        && k != syn_ast::CONTINUE
+}
+
+fn borrowed(list: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    if is_element(&a, n) { refuse_0_1(&mut list, syn_codes::ELEMENT_BORROWS, span(&a, n)); }
+}
+
+// `if let`, `while let` and the patterns of `let`.
+fn conditional(list: &mut Diagnostics, a: &Ast, n: usize, k: usize) uses alloc {
+    if k == syn_ast::IF && get(&a, n, syn_ast::IF_PATTERN) > 0 {
+        other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, get(&a, n, syn_ast::IF_PATTERN)), b"`if let`");
+    }
+    if k == syn_ast::WHILE && get(&a, n, syn_ast::WHILE_PATTERN) > 0 {
+        other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, get(&a, n, syn_ast::WHILE_PATTERN)), b"`while let`");
+    }
+    if k != syn_ast::LET_PATTERN { return; }
+    let shape = get(&a, n, syn_ast::LET_PATTERN_PATTERN);
+    let mut known = syn_ast::beyond_0_1(kind(&a, shape)) == 0;
+    if kind(&a, shape) == syn_ast::PAT_SOME {
+        let inner = kind(&a, get(&a, shape, syn_ast::PAT_SOME_PAYLOAD));
+        known = inner == syn_ast::IDENT || inner == syn_ast::PAT_WILDCARD;
+    }
+    // A pattern that 0.1 had is reported here, the others where they occur.
+    if known { other(&mut list, syn_codes::BAD_PATTERN, span(&a, shape), b"destructuring `let`"); }
+    let alternative = get(&a, n, syn_ast::LET_PATTERN_ELSE);
+    if alternative > 0 {
+        other(&mut list, syn_codes::UNEXPECTED_TOKEN, span(&a, alternative), b"`let \xe2\x80\xa6 else`");
+    }
+}
+
+// `print_str("...")` was the one use of a string in 0.1.
+fn prints(a: &Ast, n: usize) -> bool {
+    let callee = get(&a, n, syn_ast::CALL_CALLEE);
+    if get(&a, callee, syn_ast::PATH_PREFIX) > 0 { return false; }
+    syn_ast::named(&a, get(&a, callee, syn_ast::PATH_NAME), b"print_str")
+}
+
+fn visit(list: &mut Diagnostics, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if !own(&mut list, &a, n, k) { return; }
+    let mut i = 0usize;
+    let mut form = syn_ast::layout(k, 0);
+    while form != 0 {
+        let value = get(&a, n, syn_ast::HEADER + i);
+        if (form == 110 || form == 111) && value > 0 && !(k == syn_ast::FOR && syn_ast::HEADER + i == syn_ast::FOR_PATTERN) {
+            visit(&mut list, &a, value);
+        }
+        if form == 108 {
+            let printed = k == syn_ast::CALL && prints(&a, n);
+            for j in 0usize..len(&a, value) {
+                let x = item(&a, value, j);
+                let literal = printed && kind(&a, get(&a, x, syn_ast::ARG_EXPR)) == syn_ast::STR;
+                if !literal { visit(&mut list, &a, x); }
+            }
+        }
+        i += 1;
+        form = syn_ast::layout(k, i);
+    }
+}
+
+// ---- The order of the result -----------------------------------------------
+
+fn after(list: &Diagnostics, i: usize, j: usize) -> bool {
+    let a = diag::place(&list, i);
+    let b = diag::place(&list, j);
+    a.lo > b.lo || a.lo == b.lo && a.hi > b.hi
+}
+
+fn push(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+// One round of a stable merge sort over runs of `run` entries.
+fn merge(list: &Diagnostics, order: &[usize], run: usize) -> Vec<usize> uses alloc {
+    let total = order.len();
+    let mut next: Vec<usize> = vec_new();
+    let mut start = 0usize;
+    while start < total {
+        let mid = if total - start > run { start + run } else { total };
+        let end = if total - mid > run { mid + run } else { total };
+        let mut i = start;
+        let mut j = mid;
+        while i < mid || j < end {
+            let mut second = i == mid;
+            if i < mid && j < end { second = after(&list, order[i], order[j]); }
+            if second { push(&mut next, order[j]); j += 1; } else { push(&mut next, order[i]); i += 1; }
+        }
+        start = end;
+    }
+    next
+}
+
+// Every construct of the FILE that 0.1 does not have.
+pub fn beyond_0_1(a: &Ast, file: usize) -> Diagnostics uses alloc {
+    let mut found = diag::diagnostics();
+    let items = get(&a, file, syn_ast::FILE_ITEMS);
+    for i in 0usize..len(&a, items) { visit(&mut found, &a, item(&a, items, i)); }
+    let total = diag::count(&found);
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..total { push(&mut order, i); }
+    let mut run = 1usize;
+    while run < total {
+        let next = merge(&found, &order, run);
+        order = next;
+        run *= 2;
+    }
+    let mut sorted = diag::diagnostics();
+    for i in 0usize..total { diag::copy_record(&mut sorted, &found, order[i]); }
+    sorted
+}

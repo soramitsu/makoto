@@ -7,19 +7,6 @@
 //! The readout loss counts each emitted byte and only those bytes. Every
 //! candidate must reproduce each observed length exactly. Predictions on new
 //! inputs are estimates, and a split inside an unsampled gap is ambiguous.
-//!
-//! ```
-//! use makoto_learn::{hidden_graph::Graph, length::fit_graph};
-//! let pair = |x, y| Graph {
-//!     nodes: vec![vec![x], vec![y]], edges: vec![[0, 1]],
-//!     edge_features: vec![], root: 0,
-//! };
-//! let graphs = [pair(1, 4), pair(3, 5), pair(8, 6)];
-//! let labels = [vec![], vec![vec![3]], vec![vec![0], vec![8]]];
-//! let net = fit_graph(&graphs, &labels, 1, 0, 1, 1, 1).unwrap().remove(0);
-//! assert_eq!(net.gate.threshold, 5);
-//! assert_eq!(net.predict_flat(&pair(2, 12)).unwrap(), [2]);
-//! ```
 use crate::{
     feature_graph::MAX_CHANNELS,
     fold::Node,
@@ -118,16 +105,6 @@ impl GraphModel {
             }),
         )
     }
-
-    /// One row per emission in vertex order.
-    pub fn predict(&self, graph: &Graph) -> Option<Vec<Vec<u8>>> {
-        Some(
-            self.predict_flat(graph)?
-                .chunks_exact(self.network.readout.len())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,16 +139,6 @@ impl TreeModel {
             &self.network.output_bias,
             |state| self.network.row(state),
         ))
-    }
-
-    /// One row per emission, concatenating trees in the supplied order.
-    pub fn predict(&self, nodes: &[Node]) -> Option<Vec<Vec<u8>>> {
-        Some(
-            self.predict_flat(nodes)?
-                .chunks_exact(self.network.readout.len())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
     }
 }
 
@@ -432,6 +399,3 @@ pub fn fit_tree(
     }
     fitted.ok_or_else(|| "could not align tree output rows".into())
 }
-
-#[cfg(test)]
-mod tests;

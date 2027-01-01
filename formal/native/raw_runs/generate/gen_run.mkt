@@ -1,0 +1,324 @@
+// The groups of one batch, judged by the validator and the interpreter of
+// toolchain/, and the files that keep them.
+//
+// A group is a list of functions that call each other, of which the first is
+// called from outside, a limit for the depth of calls, and rows of arguments.
+// NAME.accepted.json holds the canonical Core of all accepted groups in one
+// program and NAME.accepted.seen one entry for each of them:
+//   [first function, depth, parts, rows, outcomes]
+// `parts` has the diagnostic codes of each function while the others keep
+// only their signatures. NAME.refused.json and .seen are the same for the
+// refused groups, with the codes of the group in place of the outcomes. An
+// outcome is one of
+//   ["return", value, steps]                 and a list with the final values
+//                                            of the exclusive parameters
+//   [fault, statement, steps]
+//   ["limit", 0, steps] ["depth", 0, steps] ["internal", reason, 0]
+use gen_core::Builder;
+use gen_core::EVERY;
+use gen_core::FN;
+use gen_core::Program;
+use gen_core::put;
+use gen_values::NESTED;
+use gen_values::load;
+use gen_values::put_number;
+use gen_values::put_text;
+use gen_values::quoted;
+use gen_values::show;
+use int_heap::V;
+use int_state::Exec;
+
+// ---- Batches -----------------------------------------------------------------
+
+// Words for each group: its functions first..end, its depth, its rows in
+// `rows`, whether it was accepted, and the ends of its two texts in `text`.
+const GROUP: usize = 9;
+const G_FIRST: usize = 0;
+const G_END: usize = 1;
+const G_DEPTH: usize = 2;
+const G_ROWS: usize = 3;
+const G_ROWS_END: usize = 4;
+const G_ACCEPTED: usize = 5;
+const G_TEXT: usize = 6;
+const G_PARTS: usize = 7;
+const G_SEEN: usize = 8;
+
+pub struct Batch {
+    folder: Vec<u8>,
+    // The operations have their published clauses.
+    published: bool,
+    pub b: Builder,
+    groups: Vec<u64>,
+    // Every row starts with the place of its end, then its values.
+    pub rows: Vec<u64>,
+    text: Vec<u8>,
+}
+
+pub fn batch(folder: &[u8], published: bool) -> Batch uses alloc {
+    let mut out = Batch { folder: vec_new(), published: published, b: gen_core::builder(), groups: vec_new(), rows: vec_new(), text: vec_new() };
+    put_text(&mut out.folder,&folder);
+    out
+}
+// Start a row of arguments, and end it.
+pub fn open_row(t: &mut Batch) -> usize uses alloc { let at = t.rows.len(); put(&mut t.rows,0); at }
+pub fn close_row(t: &mut Batch, at: usize) { let end = t.rows.len() as u64; t.rows[at] = end; }
+
+const STEPS: u64 = 3000;
+
+// The program of the group `g`, or of all groups with this verdict when `g`
+// is ALL. The starts of the groups go to `starts`.
+const ALL: usize = 1000000;
+fn assemble(t: &Batch, g: usize, accepted: u64, only: usize, starts: &mut Vec<u64>) -> Option<Program> uses alloc {
+    let mut q = gen_core::program(b"calls")?;
+    gen_kinds::definitions(&mut q);
+    let count = t.groups.len()/GROUP;
+    for i in 0usize..count {
+        let at = GROUP*i;
+        if i != g && (g != ALL || t.groups[at+G_ACCEPTED] != accepted) { continue; }
+        gen_core::announce(&mut q,&t.b,t.groups[at] as usize,t.groups[at+G_END] as usize,only);
+    }
+    for i in 0usize..count {
+        let at = GROUP*i;
+        if i != g && (g != ALL || t.groups[at+G_ACCEPTED] != accepted) { continue; }
+        let base = gen_core::add(&mut q,&t.b,t.groups[at] as usize,t.groups[at+G_END] as usize,only,true);
+        put(&mut starts,base);
+    }
+    gen_core::close(&mut q,t.published);
+    Some(q)
+}
+
+// Whether the validator accepts a program. Otherwise the codes go to `out`,
+// sorted and without repetition.
+fn accepted_by(p: &image::Image, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PARTIAL);
+    if val_diag::clean(&v) { return true; }
+    put_text(&mut out,b"[");
+    let mut last = 0u64;
+    while true {
+        let mut least = 10000u64;
+        let mut k = 0usize;
+        while k < v.diags.len() {
+            if v.diags[k] > last && v.diags[k] < least { least = v.diags[k]; }
+            k += 5;
+        }
+        if least == 10000 { break; }
+        if last > 0 { put_text(&mut out,b","); }
+        assert least < 1000;
+        put_text(&mut out,b"\"E0");
+        put_number(&mut out,least);
+        put_text(&mut out,b"\"");
+        last = least;
+    }
+    put_text(&mut out,b"]");
+    false
+}
+
+// Run function `f` on a row and write the outcome.
+fn outcome(x: &mut Exec, p: &image::Image, f: u64, row: &[u64], out: &mut Vec<u8>) uses alloc,io {
+    int_state::reset(&mut x);
+    let mut args: Vec<u64> = vec_new();
+    let mut at = 0usize;
+    while at < row.len() {
+        let v = load(&mut x.h,&row,&mut at,NESTED);
+        put(&mut args,v.t);
+        put(&mut args,v.d);
+    }
+    let none = [0u64;1];
+    let mut said: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,f,&args,&none[0..0],&mut said);
+    if frame != 0 {
+        let done = int_run::call(&mut x,&p,frame,true);
+    }
+    if frame == 0 || x.stop == int_state::INTERNAL || x.stop == int_state::INCONCLUSIVE || x.conformance.len() > 0 {
+        // An error of the interpreter leaves no run, so it comes before a rule
+        // of Core that the run has broken. `prepare` has written its own text.
+        if frame != 0 {
+            if x.stop == int_state::INTERNAL {
+                put_text(&mut said,b"internal interpreter error: ");
+                put_text(&mut said,&x.stop_text);
+            } else if x.conformance.len() > 0 {
+                int_heap::put_text(&x.h,x.conformance[int_state::R_REASON],&mut said);
+            } else { put_text(&mut said,&x.stop_text); }
+        }
+        put_text(&mut out,b"[\"internal\",");
+        quoted(&mut out,&said);
+        put_text(&mut out,b",0]");
+    } else if x.stop == int_state::RUNNING {
+        put_text(&mut out,b"[\"return\",");
+        show(&x.h,x.returned,&mut out,NESTED);
+        put_text(&mut out,b",");
+        put_number(&mut out,x.steps);
+        let mut n = 0usize;
+        let nothing = int_state::NOTHING;
+        for k in 0usize..args.len()/2 {
+            let v = int_run::referent(&x,&p,k);
+            if v.t == nothing.t { continue; }
+            if n == 0 { put_text(&mut out,b",["); } else { put_text(&mut out,b","); }
+            show(&x.h,v,&mut out,NESTED);
+            n += 1;
+        }
+        if n > 0 { put_text(&mut out,b"]"); }
+        put_text(&mut out,b"]");
+    } else {
+        let mut site = 0u64;
+        put_text(&mut out,b"[\"");
+        if x.stop == int_state::FAULTED {
+            int_run::put_class(x.stop_class,&mut out);
+            site = image::get(&p,x.stop_statement,core_ids::STMT_SITE);
+        } else if x.stop == int_state::STEPS { put_text(&mut out,b"limit"); }
+        else {
+            // No program here writes, allocates scratch or reads input.
+            assert x.stop == int_state::CALL_DEPTH;
+            put_text(&mut out,b"depth");
+        }
+        put_text(&mut out,b"\",");
+        put_number(&mut out,site);
+        put_text(&mut out,b",");
+        put_number(&mut out,x.steps);
+        put_text(&mut out,b"]");
+    }
+    // The storage of the arguments belongs to this function.
+    let mut k = 0usize;
+    while k < args.len() { int_heap::release(&mut x.h,V { t: args[k], d: args[k+1] }); k += 2; }
+}
+
+// Add the functions from `first` on and the rows from `row` on as a group.
+pub fn add(t: &mut Batch, first: usize, depth: u64, row: usize) -> Option<()> uses alloc,io {
+    let end = gen_core::functions(&t.b);
+    let g = t.groups.len()/GROUP;
+    let text = t.text.len();
+    let last = t.rows.len();
+    put(&mut t.groups,first as u64);
+    put(&mut t.groups,end as u64);
+    put(&mut t.groups,depth);
+    put(&mut t.groups,row as u64);
+    put(&mut t.groups,last as u64);
+    put(&mut t.groups,0);
+    put(&mut t.groups,text as u64);
+    // The ends of its two texts are not known yet.
+    put(&mut t.groups,0);
+    put(&mut t.groups,0);
+    // One function, while the others keep only their signatures.
+    let mut out: Vec<u8> = vec_new();
+    let mut starts: Vec<u64> = vec_new();
+    put_text(&mut out,b"[");
+    for f in first..end {
+        if f > first { put_text(&mut out,b","); }
+        let q = assemble(&t,g,0,f,&mut starts)?;
+        if accepted_by(&q.p,&mut out) { put_text(&mut out,b"[]"); }
+    }
+    put_text(&mut out,b"]");
+    put_text(&mut t.text,&out);
+    let parts = t.text.len();
+    t.groups[GROUP*g+G_PARTS] = parts as u64;
+    let q = assemble(&t,g,0,EVERY,&mut starts)?;
+    let mut seen: Vec<u8> = vec_new();
+    if accepted_by(&q.p,&mut seen) {
+        t.groups[GROUP*g+G_ACCEPTED] = 1;
+        let mut x = int_state::exec(&q.p);
+        x.max_steps = STEPS;
+        x.max_call_depth = depth;
+        x.explicit_depth = true;
+        let start = starts[starts.len()-1];
+        put_text(&mut seen,b"[");
+        let mut at = row;
+        while at < last {
+            if at > row { put_text(&mut seen,b","); }
+            let stop = t.rows[at] as usize;
+            outcome(&mut x,&q.p,start,&t.rows[at+1..stop],&mut seen);
+            at = stop;
+        }
+        put_text(&mut seen,b"]");
+    }
+    put_text(&mut t.text,&seen);
+    let all = t.text.len();
+    t.groups[GROUP*g+G_SEEN] = all as u64;
+    Some(())
+}
+
+fn put_rows(t: &Batch, from: usize, end: usize, out: &mut Vec<u8>) uses alloc {
+    let mut h = int_heap::heap();
+    put_text(&mut out,b"[");
+    let mut at = from;
+    while at < end {
+        if at > from { put_text(&mut out,b","); }
+        put_text(&mut out,b"[");
+        let stop = t.rows[at] as usize;
+        let mut k = at+1;
+        while k < stop {
+            if k > at+1 { put_text(&mut out,b","); }
+            let v = load(&mut h,&t.rows,&mut k,NESTED);
+            show(&h,v,&mut out,NESTED);
+            int_heap::release(&mut h,v);
+        }
+        put_text(&mut out,b"]");
+        at = stop;
+    }
+    put_text(&mut out,b"]");
+}
+
+fn store(t: &Batch, name: &[u8], side: &[u8], data: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut path: Vec<u8> = vec_new();
+    put_text(&mut path,&t.folder);
+    put_text(&mut path,b"/");
+    put_text(&mut path,&name);
+    put_text(&mut path,&side);
+    match std::fs::write_new(&path,&data) { Ok(_) => { return Some(()); }, Err(_) => {}, }
+    eprint_bytes(b"cannot write ");
+    eprint_bytes(&path);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Write the files of a batch.
+pub fn write(t: &Batch, name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    for refused in 0u64..2 {
+        let accepted = 1-refused;
+        let mut starts: Vec<u64> = vec_new();
+        let q = assemble(&t,ALL,accepted,EVERY,&mut starts)?;
+        if starts.len() == 0 { continue; }
+        let mut codes: Vec<u8> = vec_new();
+        // Together the groups get the same verdict as alone.
+        if accepted_by(&q.p,&mut codes) != (accepted == 1) {
+            eprint_bytes(&name);
+            eprint_bytes(b": the groups get another verdict together\n");
+            return None;
+        }
+        let core = image::encode(&s,ty,&q.p,q.p.root)?;
+        let mut seen: Vec<u8> = vec_new();
+        put_text(&mut seen,b"[");
+        let mut n = 0usize;
+        for i in 0usize..t.groups.len()/GROUP {
+            let g = GROUP*i;
+            if t.groups[g+G_ACCEPTED] != accepted { continue; }
+            if n > 0 { put_text(&mut seen,b","); }
+            put_text(&mut seen,b"[");
+            put_number(&mut seen,starts[n]);
+            put_text(&mut seen,b",");
+            put_number(&mut seen,t.groups[g+G_DEPTH]);
+            put_text(&mut seen,b",");
+            let a = t.groups[g+G_TEXT] as usize;
+            let b = t.groups[g+G_PARTS] as usize;
+            let c = t.groups[g+G_SEEN] as usize;
+            put_text(&mut seen,&t.text[a..b]);
+            put_text(&mut seen,b",");
+            put_rows(&t,t.groups[g+G_ROWS] as usize,t.groups[g+G_ROWS_END] as usize,&mut seen);
+            put_text(&mut seen,b",");
+            put_text(&mut seen,&t.text[b..c]);
+            put_text(&mut seen,b"]");
+            n += 1;
+        }
+        put_text(&mut seen,b"]");
+        if accepted == 1 {
+            store(&t,&name,b".accepted.json",&core)?;
+            store(&t,&name,b".accepted.seen",&seen)?;
+        } else {
+            store(&t,&name,b".refused.json",&core)?;
+            store(&t,&name,b".refused.seen",&seen)?;
+        }
+    }
+    Some(())
+}

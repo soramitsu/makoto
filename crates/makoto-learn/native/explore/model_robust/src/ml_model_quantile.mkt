@@ -1,0 +1,141 @@
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{write_column, write_row};
+use ml_matrix_parts::take_columns;
+use ml_model_exchange::{Vertex, search};
+use ml_model_frame::{Frame, frame, is_shaped};
+use ml_model_linear::Linear;
+use ml_model_numbers::{means, order_of};
+use ml_model_start::independent_rows;
+use ml_model_statistics::Weighting;
+use ml_real::{NAN, ldexp};
+use ml_vec::{copied, filled, push};
+
+pub fn defaults() -> Options {
+    Options { tolerance: None, limit: 100000 }
+}
+
+/// An exponent of a frame.
+fn bounded(e: i32) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    if e >= -1000 && e <= 1000 { e } else { 0 }
+}
+
+/// The coefficients of the kept columns in the units of the caller, in their places.
+fn unscaled(b: &[f64], f: &Frame, kept: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        out[j] = NAN;
+    }
+    let e = bounded(f.response_exponent);
+    for c in 0..kept.len()
+        invariant -1000 <= e && e <= 1000
+    {
+        let j = kept[c];
+        if j < out.len() && c < b.len() && j < f.exponents.len() {
+            out[j] = ldexp(b[c], e - bounded(f.exponents[j]));
+        }
+    }
+}
+
+/// The observations in the order of the sizes of their residuals.
+fn nearest(residuals: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..residuals.len() {
+        push(&mut sizes, f64_abs(residuals[i]))?;
+    }
+    order_of(&sizes)
+}
+
+pub fn fit(x: &Matrix, y: &[f64], probabilities: &[f64], options: &Options) -> Result<
+    Quantiles,
+    Error,
+> {
+    for i in 0..probabilities.len() {
+        if !(probabilities[i] > 0.0 && probabilities[i] < 1.0) {
+            return Err(Error::Domain);
+        }
+    }
+    let q = searched(&x, &y, &probabilities, &options)?;
+    let (m, p) = (probabilities.len(), x.cols);
+    if !is_shaped(&q.coefficients, m, p) || q.probabilities.len() != m || q.objectives.len() != m {
+        return Err(Error::Shape);
+    }
+    if q.unique.len() != m || q.converged.len() != m || q.iterations.len() != m {
+        return Err(Error::Shape);
+    }
+    Ok(q)
+}
+
+/// The fits before their lengths are tested.
+fn searched(x: &Matrix, y: &[f64], probabilities: &[f64], o: &Options) -> Result<Quantiles, Error>
+    uses alloc
+{
+    let plain = ml_model_linear::Options {
+        tolerance: o.tolerance,
+        weighting: Weighting::Precision,
+    };
+    // Least squares says which columns are independent and which observations lie close.
+    let first = ml_model_linear::fit(&x, &y, &plain)?;
+    let none: Vec<f64> = vec_new();
+    let f = frame(&x, &y, &none)?;
+    let a = take_columns(&f.a, &first.kept)?;
+    let order = nearest(&first.residuals)?;
+    let mut rows = independent_rows(&a, &order)?;
+    let (m, p) = (probabilities.len(), x.cols);
+    let mut out = Quantiles {
+        probabilities: copied(&probabilities)?,
+        coefficients: zeros(m, p)?,
+        objectives: vec_new(),
+        unique: vec_new(),
+        converged: vec_new(),
+        iterations: vec_new(),
+        through: vec_new(),
+        kept: copied(&first.kept)?,
+        aliased: copied(&first.aliased)?,
+        aliases: ml_matrix::copied(&first.aliases)?,
+    };
+    let mut row = filled(p, 0.0)?;
+    for i in 0..m {
+        let v = search(&a, &f.b, probabilities[i], &rows, o.limit)?;
+        unscaled(&v.b, &f, &first.kept, &mut row);
+        if !is_shaped(&out.coefficients, m, p) || row.len() != p {
+            return Err(Error::Shape);
+        }
+        write_row(&mut out.coefficients.data, m, p, i, &row);
+        record(&mut out, &v, bounded(f.response_exponent))?;
+        rows = copied(&v.rows)?;
+    }
+    Ok(out)
+}
+
+fn record(out: &mut Quantiles, v: &Vertex, e: i32) -> Result<(), Error>
+    uses alloc
+    requires -1000 <= e && e <= 1000
+{
+    push(&mut out.objectives, ldexp(v.objective, e))?;
+    push(&mut out.unique, v.unique)?;
+    push(&mut out.converged, v.optimal)?;
+    push(&mut out.iterations, v.exchanges)?;
+    ml_vec::extend(&mut out.through, &v.rows)
+}
+
+pub fn predict(f: &Quantiles, x: &Matrix) -> Result<Matrix, Error> {
+    let (n, m) = (x.rows, f.coefficients.rows);
+    if !is_valid(&f.coefficients) || f.coefficients.cols != x.cols {
+        return Err(Error::Shape);
+    }
+    let mut out = zeros(n, m)?;
+    for i in 0..m {
+        let b = ml_matrix::row(&f.coefficients, i)?;
+        let v = means(&x, &b, &f.kept, &f.aliased, &f.aliases)?;
+        if !is_shaped(&out, n, m) || v.len() != n {
+            return Err(Error::Shape);
+        }
+        write_column(&mut out.data, n, m, i, &v);
+    }
+    Ok(out)
+}

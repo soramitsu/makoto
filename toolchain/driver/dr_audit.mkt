@@ -1,0 +1,331 @@
+// `kamotsu audit` and `kamotsu review`.
+//
+// An audit shows the capabilities that the manifest grants, the effects of
+// each function, those that the entry point reaches and the assumption
+// ledger. With a registry index it first shows what the index says now about
+// the releases that the source lock selects. A review shows the payload that
+// a reviewer signs.
+//
+// Interface
+//   audit(r, root, f, carried)     the exit status
+//   review(r, root, f, carried)    the exit status
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use dr_load::Package;
+use fr_facts::Effects;
+use src_object::Object;
+
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+// The effects in the order of their names.
+const ORDER: [u8; 8] = [1u8,6,2,0,3,5,7,4];
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+struct Asked { index: Vec<u8>, expected: Vec<u8>, problem: Vec<u8> }
+
+fn asked(args: &cert_text::List) -> Asked uses alloc {
+    let mut a = Asked { index: vec_new(), expected: vec_new(), problem: vec_new() };
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count && a.problem.len() == 0 decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        let mut value: Vec<u8> = vec_new();
+        if i+1 < count { let given = cert_text::entry(&args,i+1); if given.len() > 0 && given[0] != 45 { put(&mut value,&given); } }
+        i += 2;
+        if is(&arg,b"--index") && a.index.len() == 0 {
+            if value.len() == 0 { put(&mut a.problem,b"--index takes a file"); }
+            put(&mut a.index,&value);
+        } else if is(&arg,b"--expect-index") && a.expected.len() == 0 {
+            if !cert_digest::is_digest(&value) { put(&mut a.problem,b"--expect-index requires a sha256 digest"); }
+            put(&mut a.expected,&value);
+        } else {
+            let words = fill(b"unexpected argument `{}` for `audit`",&arg,b"",b"");
+            put(&mut a.problem,&words);
+        }
+    }
+    if a.problem.len() == 0 && a.expected.len() > 0 && a.index.len() == 0 {
+        put(&mut a.problem,b"--expect-index, --previous-index, --version and --pin require --index");
+    }
+    a
+}
+
+// A lock of format 1 has exact pins and no versions, which the manifests of
+// its verified objects declare. `lock` with such a registry, in `out`.
+fn versions(root: &[u8], l: &Doc, lock: usize, out: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let made = cert_value::table(&mut out);
+    let copied = cert_value::graft(&mut out,&l,find(&l,lock,b"packages"));
+    cert_value::member(&mut out,made,b"packages",copied);
+    let registry = cert_value::put_table(&mut out,made,b"registry");
+    let rows = cert_value::put_table(&mut out,registry,b"versions");
+    let store = src_graph::store(&root);
+    let mut p = first(&l,find(&l,lock,b"packages"));
+    while p != NONE {
+        let name = cert_value::key(&l,p);
+        let pin = src_lock::pin(&l,p);
+        let o = src_object::load(&store,&name,&pin,&mut problem);
+        if !o.good { return NONE; }
+        let mut m = cert_value::new();
+        let manifest = src_object::manifest(&o,&name,&mut m,&mut problem);
+        if manifest == NONE { return NONE; }
+        let version = text(&m,find(&m,manifest,b"version"));
+        cert_value::put_text(&mut out,rows,&name,&version);
+        p = next(&l,p);
+    }
+    made
+}
+
+// {findings, index_digest, name} of the selected releases, or NONE.
+fn registry(root: &[u8], a: &Asked, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut l = cert_value::new();
+    let lock = src_control::required(&root,&mut l,&mut problem);
+    if lock == NONE { return NONE; }
+    let mut m = cert_value::new();
+    let index = cmd_sources::read_index(&a.index,&a.expected,&mut m,&mut problem);
+    if index == NONE { return NONE; }
+    let row = cert_value::table(&mut d);
+    let name = text(&m,find(&m,index,b"registry"));
+    let digest = text(&m,find(&m,index,b"digest"));
+    let mut found = NONE;
+    let selection = find(&l,lock,b"registry");
+    if selection == NONE || cert_value::kind(&l,selection) != cert_value::TABLE {
+        let mut w = cert_value::new();
+        let whole = versions(&root,&l,lock,&mut w,&mut problem);
+        if whole == NONE { return NONE; }
+        found = src_index::findings(&m,index,&w,whole,&mut d);
+    } else {
+        if !cmd_sources::same_registry(&m,index,&l,selection,&mut problem) { return NONE; }
+        found = src_index::findings(&m,index,&l,lock,&mut d);
+    }
+    cert_value::member(&mut d,row,b"findings",found);
+    cert_value::put_text(&mut d,row,b"index_digest",&digest);
+    cert_value::put_text(&mut d,row,b"name",&name);
+    row
+}
+
+fn count(d: &Doc, row: usize) -> usize { cert_value::size(&d,find(&d,row,b"findings")) }
+
+fn show_registry(r: &Reporter, d: &Doc, row: usize) uses alloc,io {
+    if r.json { return; }
+    let name = text(&d,find(&d,row,b"name"));
+    let digest = text(&d,find(&d,row,b"index_digest"));
+    let mut n: Vec<u8> = vec_new();
+    cert_text::number(&mut n,count(&d,row) as u64);
+    let mut words = fill(b"registry {} ({}): {} findings\n",&name,&digest,&n);
+    let mut f = first(&d,find(&d,row,b"findings"));
+    while f != NONE {
+        put(&mut words,b"  ");
+        src_index::put_finding(&mut words,&d,f);
+        put(&mut words,b"\n");
+        f = next(&d,f);
+    }
+    cmd_report::text(&r,&words);
+}
+
+// A set of effects as text, or as names in `list`.
+fn listed(bits: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..8 {
+        let effect = ORDER[i] as u64;
+        if bits & core_types::effect_bit(effect) == 0 { continue; }
+        if out.len() > 0 { put(&mut out,b", "); }
+        core_types::effect_name(effect,&mut out);
+    }
+    out
+}
+
+fn put_set(d: &mut Doc, row: usize, name: &[u8], bits: u64) uses alloc {
+    let list = cert_value::put_array(&mut d,row,&name);
+    for i in 0usize..8 {
+        let effect = ORDER[i] as u64;
+        if bits & core_types::effect_bit(effect) == 0 { continue; }
+        let mut words: Vec<u8> = vec_new();
+        core_types::effect_name(effect,&mut words);
+        cert_value::push_text(&mut d,list,&words);
+    }
+}
+
+fn facts(p: &Package) -> Effects uses alloc {
+    let names = dr_table::standard_modules(&p.e);
+    let mut lines: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&names) { let name = cert_text::entry(&names,i); put(&mut lines,&name); put(&mut lines,b"\n"); }
+    fr_facts::effects(&p.e,&lines)
+}
+
+// The granted capabilities as text, in the order that the table has.
+fn granted(p: &Package) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut c = first(&p.k,find(&p.k,find(&p.k,p.table,b"capabilities"),b"granted"));
+    while c != NONE {
+        if out.len() > 0 { put(&mut out,b", "); }
+        let name = text(&p.k,c);
+        put(&mut out,&name);
+        c = next(&p.k,c);
+    }
+    out
+}
+
+fn functions(p: &Package, e: &Effects, words: &mut Vec<u8>, d: &mut Doc, row: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,row,b"functions");
+    for i in 0usize..e.listed.len()/3 {
+        let name = fr_facts::function_name(&p.e,e.listed[3*i] as usize);
+        let declared = listed(e.listed[3*i+1]);
+        let charged = listed(e.listed[3*i+2]);
+        let line = fill(b"  {}: uses [{}], charged [{}]\n",&name,&declared,&charged);
+        put(&mut words,&line);
+        let one = cert_value::table(&mut d);
+        put_set(&mut d,one,b"charged",e.listed[3*i+2]);
+        put_set(&mut d,one,b"declared",e.listed[3*i+1]);
+        cert_value::put_text(&mut d,one,b"function",&name);
+        cert_value::push(&mut d,list,one);
+    }
+}
+
+// The entries of the ledger. Each one is also an error.
+fn assumptions(r: &mut Reporter, p: &Package, g: &Doc, goals: usize, words: &mut Vec<u8>, d: &mut Doc, row: usize) -> usize uses alloc,io {
+    let list = cert_value::put_array(&mut d,row,b"ledger");
+    let from = find(&g,goals,b"ledger");
+    let size = cert_value::size(&g,from);
+    put(&mut words,b"assumption ledger: ");
+    cert_text::number(&mut words,size as u64);
+    put(&mut words,b" entries\n");
+    let mut c = first(&g,from);
+    while c != NONE {
+        let id = text(&g,find(&g,c,b"id"));
+        let kind = text(&g,find(&g,c,b"kind"));
+        let claim = text(&g,find(&g,c,b"statement"));
+        let place = rel_assemble::place_of(&g,c);
+        let one = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,one,b"id",&id);
+        cert_value::put_text(&mut d,one,b"kind",&kind);
+        let mut shown = copy(b"<generated>");
+        if diag::is_generated(place) { let none = cert_value::null(&mut d); cert_value::member(&mut d,one,b"span",none); }
+        else { let own = text(&g,find(&g,c,b"span")); cert_text::reset(&mut shown,&own); cert_value::put_text(&mut d,one,b"span",&shown); }
+        cert_value::put_text(&mut d,one,b"statement",&claim);
+        cert_value::push(&mut d,list,one);
+        let head = fill(b"  {} {} at {}: ",&kind,&id,&shown);
+        put(&mut words,&head);
+        put(&mut words,&claim);
+        put(&mut words,b"\n");
+        let mut errors = diag::diagnostics();
+        let line = fill(b"assumption ledger: {} `{}`: {}",&kind,&id,&claim);
+        diag::error(&mut errors,b"K0203",place,&line);
+        diag::note(&mut errors,b"the compiler requires an empty ledger, whether or not the entry is used");
+        cmd_report::diagnostics(&mut r,&errors,&p.e.src);
+        c = next(&g,c);
+    }
+    size
+}
+
+// The goals of the package from the proof program.
+fn goals(r: &mut Reporter, p: &Package, root: &[u8], g: &mut Doc, carried: &Object) -> usize uses alloc,env,fs,io {
+    let s = dr_stage::stages(&carried);
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() == 0 { return NONE; }
+    let mut out = NONE;
+    let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals",b"goals",false,false);
+    if code == 0 { out = dr_prove::read(&mut r,&dir,b"goals/goals.json",&mut g); }
+    dr_stage::remove(&dir);
+    out
+}
+
+// The entries of the ledger, or NONE.
+fn confined(r: &mut Reporter, p: &Package, root: &[u8], d: &mut Doc, row: usize, carried: &Object) -> usize uses alloc,env,fs,io {
+    let e = facts(&p);
+    let given = granted(&p);
+    let used = listed(e.used);
+    let live = listed(e.reachable);
+    let mut words = fill(b"capabilities\n  granted:   [{}]\n  used:      [{}]\n  reachable: [{}]  (from main::main)\nfunctions\n",&given,&used,&live);
+    functions(&p,&e,&mut words,&mut d,row);
+    let own = cert_value::graft(&mut d,&p.k,find(&p.k,find(&p.k,p.table,b"capabilities"),b"granted"));
+    cert_value::member(&mut d,row,b"granted",own);
+    let mut g = cert_value::new();
+    let made = goals(&mut r,&p,&root,&mut g,&carried);
+    if made == NONE { return NONE; }
+    let size = assumptions(&mut r,&p,&g,made,&mut words,&mut d,row);
+    put_set(&mut d,row,b"reachable",e.reachable);
+    put_set(&mut d,row,b"used",e.used);
+    cmd_report::text(&r,&words);
+    size
+}
+
+fn loaded(r: &mut Reporter, root: &[u8], f: &Flags, command: &[u8], carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
+    let o = cmd_approval::operation(&command,cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused)
+}
+
+// The registry part stands in the record even when the package is refused.
+fn alone(r: &Reporter, n: &Doc, row: usize) uses alloc,io {
+    if row == NONE { return; }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let copied = cert_value::graft(&mut d,&n,row);
+    cert_value::member(&mut d,t,b"registry",copied);
+    cmd_report::record(&r,b"audit",&mut d,t);
+}
+
+fn package(r: &mut Reporter, root: &[u8], f: &Flags, n: &Doc, row: usize, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let p = match loaded(&mut r,&root,&f,b"audit",&carried) { Some(made) => made, None => { alone(&r,&n,row); return FAILURE; }, };
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let size = confined(&mut r,&p,&root,&mut d,t,&carried);
+    if size == NONE { alone(&r,&n,row); return FAILURE; }
+    let mut clean = size == 0;
+    if row != NONE {
+        if count(&n,row) > 0 { clean = false; }
+        let copied = cert_value::graft(&mut d,&n,row);
+        cert_value::member(&mut d,t,b"registry",copied);
+    }
+    cmd_report::record(&r,b"audit",&mut d,t);
+    let mut words = copy(b"capabilities confined to the grant; ledger has ");
+    cert_text::number(&mut words,size as u64);
+    put(&mut words,b" entries");
+    cmd_report::status(&r,b"Komainu",&words);
+    if clean { 0 } else { FAILURE }
+}
+
+pub fn audit(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let a = asked(&f.rest);
+    if a.problem.len() > 0 { cmd_help::usage(&a.problem); return USAGE; }
+    let mut n = cert_value::new();
+    let mut row = NONE;
+    let mut good = true;
+    if a.index.len() > 0 {
+        let mut problem: Vec<u8> = vec_new();
+        row = registry(&root,&a,&mut n,&mut problem);
+        if row == NONE { cmd_report::refuse(&mut r,b"K0003",&problem); good = false; }
+        else { show_registry(&r,&n,row); }
+    }
+    let code = package(&mut r,&root,&f,&n,row,&carried);
+    if good { code } else { FAILURE }
+}
+
+pub fn review(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let size = cert_text::entries(&f.rest);
+    let mut path: Vec<u8> = vec_new();
+    let mut good = size == 0;
+    if size == 2 {
+        let word = cert_text::entry(&f.rest,0);
+        let file = cert_text::entry(&f.rest,1);
+        good = is(&word,b"--write") && file.len() > 0 && file[0] != 45;
+        put(&mut path,&file);
+    }
+    if !good { cmd_help::usage(b"use review [--write FILE] [--expect-review DIGEST]"); return USAGE; }
+    let p = match loaded(&mut r,&root,&f,b"review",&carried) { Some(made) => made, None => { return FAILURE; }, };
+    let mut list = diag::diagnostics();
+    let mut l = rel_log::log(r.json);
+    let shown = rel_review::export(&p.k,p.table,&path,&mut list,&mut l);
+    rel_log::flush(&mut l);
+    cmd_report::diagnostics(&mut r,&list,&p.e.src);
+    if shown { 0 } else { FAILURE }
+}

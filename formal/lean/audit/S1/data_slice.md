@@ -91,9 +91,10 @@ every rule. The kernel evaluates their runs.
 
 ## What is tested
 
-[data_slice.rs](data_slice.rs) has 38 directed programs and a generator for
-functions that check indices and ranges, read, write and drop elements, lend parts
-of parts, branch and loop. It sometimes uses an unchecked name, a name of another
+[The generator](../../../native/raw_runs/generate/gen_slice.mkt) has
+[38 directed programs](../../../native/raw_runs/generate/gen_slice_case.mkt) and
+seeded functions that check indices and ranges, read, write and drop elements,
+lend parts of parts, branch and loop. It sometimes uses an unchecked name, a name of another
 container, a stale fact or two loans of one part. The comparison is the one of
 [data_loan](data_loan.md): verdicts for each function, runs, step counts and the
 obligations of every call.
@@ -118,7 +119,7 @@ validator, the interpreter or Ukehi.
 * Seven changes to a definition or a program must fail at a named theorem. The
   packets of the modules have more, among them a range without its check, a
   reversed range, a row that stays with the caller and a slice in a local.
-* Six changes to the Rust validator make it accept directed programs with an
+* Six changes to the Makoto validator make it accept directed programs with an
   ill-formed run. The comparison must report each of them. The changes forget
   the check of a range, use an index of another slice, allow one range twice, keep
   variant facts after a loan, lend a row with a dropped element, and return a
@@ -133,29 +134,37 @@ validator, the interpreter or Ukehi.
 * `Arg::Const` and `Arg::Scratch`
 * The proof of a `disjoint` goal, and the step from it to the premise
 * Intrinsics, heap operations, tasks and ghost code other than `Assert`
-* The Rust validator, interpreter, Ukehi and compiler
+* The validator, interpreter, Ukehi and compiler
 * Termination
 
 ## Reproduction
 
 Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
 selects the comparison plan and generates the changes to the Lean proofs,
-Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
-and `leanchecker` on the path.
+[Makoto validator](../../../../toolchain/validate/val_body.mkt) and recorded
+observations. A fresh replay needs Lean 4.30.0 and `leanchecker` on the path,
+and builds the generator with `makoto-seed` from the directory `MAKOTO_TOOLS`, by
+default `target/toolchain`.
 
 ```sh
 cd formal/lean/audit/S1
-sh data_call.sh --snapshot --family slices --work /path/to/new/folder --jobs 1
-sh data_call.sh --snapshot --family slices --archive /path/to/new/folder
+sh data_call.sh --family slices --work /path/to/new/folder --jobs 1
+sh data_call.sh --family slices --archive /path/to/new/folder
 ```
 
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
-the original logs and constructs the complete report. `--snapshot`
-exports the sources from `99ee3e40` and the control plan from `64e4720f`.
-The slices report has SHA-256
-`651a825d6fbe21926a89e9ef1f57bd97b369896ca620a0ff1c4d482108207b80`.
-For the published archive omit `--snapshot` and supply its matching
-source tree with `--sources ROOT`. The two digests are checked separately.
+the original logs and constructs the complete report. The digests of the
+generator, the interpreter and the validator stand beside the report.
+
+A Rust generator wrote these programs first. Its report on the proofs of
+`99ee3e40` with the plan of `64e4720f` has SHA-256
+`651a825d6fbe21926a89e9ef1f57bd97b369896ca620a0ff1c4d482108207b80`
+and contains a digest of each generated file. On 2027-01-01 the files of the
+Makoto generator gave the same report. That comparison took over the lines on
+the rejected proofs, which were not run again, and did not run `leanchecker`.
+[counts.txt](../../../native/raw_runs/generate/counts.txt) and
+[controls.txt](../../../native/raw_runs/generate/controls.txt) keep digests of
+these files, and [the test](../../../native/raw_runs/generate/test.sh) compares them.
 
 `--work` replays all modules, also those of the earlier packets, and runs the
-comparisons and all controls. `--archive` needs neither Rust nor Lean.
+comparisons and all controls. `--archive` needs no Lean.

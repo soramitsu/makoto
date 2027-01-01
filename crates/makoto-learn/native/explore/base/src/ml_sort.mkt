@@ -1,0 +1,345 @@
+use ml_vec::{copied, identity};
+
+impl Key for u64 {
+    spec fn le(a: u64, b: u64) -> bool {
+        a <= b
+    }
+    fn at_most(&self, other: &u64) -> bool {
+        self <= other
+    }
+    lemma le_total(a: u64, b: u64) {}
+    lemma le_trans(a: u64, b: u64, c: u64) {}
+}
+
+impl Key for usize {
+    spec fn le(a: usize, b: usize) -> bool {
+        a <= b
+    }
+    fn at_most(&self, other: &usize) -> bool {
+        self <= other
+    }
+    lemma le_total(a: usize, b: usize) {}
+    lemma le_trans(a: usize, b: usize, c: usize) {}
+}
+
+impl Key for i64 {
+    spec fn le(a: i64, b: i64) -> bool {
+        a <= b
+    }
+    fn at_most(&self, other: &i64) -> bool {
+        self <= other
+    }
+    lemma le_total(a: i64, b: i64) {}
+    lemma le_trans(a: i64, b: i64, c: i64) {}
+}
+
+impl Key for u128 {
+    spec fn le(a: u128, b: u128) -> bool {
+        a <= b
+    }
+    fn at_most(&self, other: &u128) -> bool {
+        self <= other
+    }
+    lemma le_total(a: u128, b: u128) {}
+    lemma le_trans(a: u128, b: u128, c: u128) {}
+}
+
+impl Key for i128 {
+    spec fn le(a: i128, b: i128) -> bool {
+        a <= b
+    }
+    fn at_most(&self, other: &i128) -> bool {
+        self <= other
+    }
+    lemma le_total(a: i128, b: i128) {}
+    lemma le_trans(a: i128, b: i128, c: i128) {}
+}
+
+fn merge<T: Copy + Key>(a: &[T], out: &mut [T], lo: usize, mid: usize, hi: usize)
+    requires lo <= mid && mid <= hi && hi <= a.len() && a.len() == out.len()
+    requires run(a@, lo as int, mid as int) && run(a@, mid as int, hi as int)
+    ensures run(out@, lo as int, hi as int)
+{
+    let mut i: usize = lo;
+    let mut j: usize = mid;
+    for k in lo..hi
+        invariant lo <= i && i <= mid && mid <= j && j <= hi && k - lo == (i - lo) + (j - mid)
+        invariant a.len() == out.len()
+        invariant run(out@, lo as int, k as int)
+        invariant k > lo && i < mid ==> T::le(out[k - 1], a[i])
+        invariant k > lo && j < hi ==> T::le(out[k - 1], a[j])
+    {
+        let left = j >= hi || (i < mid && a[i].at_most(&a[j]));
+        let x = if left { a[i] } else { a[j] };
+        proof {
+            extend(out@, lo as int, k as int, x);
+        }
+        out[k] = x;
+        if left {
+            proof {
+                if i + 1 < mid {
+                    step(a@, lo as int, mid as int, i as int);
+                }
+            }
+            i = i + 1;
+        } else {
+            proof {
+                if i < mid {
+                    T::le_total(a[i], a[j]);
+                }
+                if j + 1 < hi {
+                    step(a@, mid as int, hi as int, j as int);
+                }
+            }
+            j = j + 1;
+        }
+    }
+}
+
+fn restore<T: Copy + Key>(dst: &mut [T], src: &[T], lo: usize, hi: usize)
+    requires dst.len() == src.len() && lo <= hi && hi <= dst.len()
+    requires run(src@, lo as int, hi as int)
+    ensures run(dst@, lo as int, hi as int)
+    ensures forall |q in 0..lo| dst[q] == old(dst)[q]
+    ensures forall |q in hi..dst.len()| dst[q] == old(dst)[q]
+{
+    for i in lo..hi
+        invariant dst.len() == src.len()
+        invariant forall |q in lo..i| dst[q] == src[q]
+        invariant forall |q in 0..lo| dst[q] == old(dst)[q]
+        invariant forall |q in hi..dst.len()| dst[q] == old(dst)[q]
+    {
+        dst[i] = src[i];
+    }
+    proof {
+        kept(src@, dst@, lo as int, hi as int);
+    }
+}
+
+fn sort_range<T: Copy + Key>(a: &mut [T], spare: &mut [T], lo: usize, hi: usize)
+    requires spare.len() == a.len() && lo <= hi && hi <= a.len()
+    ensures run(a@, lo as int, hi as int)
+    ensures forall |q in 0..lo| a[q] == old(a)[q]
+    ensures forall |q in hi..a.len()| a[q] == old(a)[q]
+    decreases hi - lo
+{
+    if hi - lo < 2 {
+        return;
+    }
+    let mid: usize = lo + (hi - lo) / 2;
+    sort_range(&mut a, &mut spare, lo, mid);
+    ghost let first = a@;
+    sort_range(&mut a, &mut spare, mid, hi);
+    proof {
+        kept(first, a@, lo as int, mid as int);
+    }
+    merge(&a, &mut spare, lo, mid, hi);
+    restore(&mut a, &spare, lo, hi);
+}
+
+pub fn sort_with<T: Copy + Key>(a: &mut [T], spare: &mut [T]) {
+    let n: usize = a.len();
+    sort_range(&mut a, &mut spare, 0, n);
+}
+
+pub fn sort<T: Copy + Key>(a: &mut [T]) -> Result<(), Error> {
+    let mut spare = copied(&a)?;
+    sort_with(&mut a, &mut spare);
+    Ok(())
+}
+
+fn merge_by<T: Copy + Key>(
+    a: &[usize],
+    keys: &[T],
+    out: &mut [usize],
+    lo: usize,
+    mid: usize,
+    hi: usize,
+)
+    requires lo <= mid && mid <= hi && hi <= a.len() && a.len() == out.len()
+    requires within(a@, keys.len()) && within(out@, keys.len())
+    requires run_by(a@, keys@, lo as int, mid as int)
+    requires run_by(a@, keys@, mid as int, hi as int)
+    ensures within(out@, keys.len())
+    ensures run_by(out@, keys@, lo as int, hi as int)
+{
+    if lo == hi {
+        return;
+    }
+    let mut i: usize = lo;
+    let mut j: usize = mid;
+    // The key placed last. A local keeps the invariants free of doubly indexed terms.
+    let mut last: T = keys[a[lo]];
+    for k in lo..hi
+        invariant lo <= i && i <= mid && mid <= j && j <= hi && k - lo == (i - lo) + (j - mid)
+        invariant a.len() == out.len()
+        invariant within(out@, keys.len())
+        invariant run_by(out@, keys@, lo as int, k as int)
+        invariant k > lo ==> keys[out[k - 1] as int] == last
+        invariant k > lo && i < mid ==> T::le(last, keys[a[i] as int])
+        invariant k > lo && j < hi ==> T::le(last, keys[a[j] as int])
+    {
+        let left = j >= hi || (i < mid && keys[a[i]].at_most(&keys[a[j]]));
+        let x = if left { a[i] } else { a[j] };
+        proof {
+            extend_by(out@, keys@, lo as int, k as int, x);
+        }
+        out[k] = x;
+        last = keys[x];
+        if left {
+            proof {
+                if i + 1 < mid {
+                    step_by(a@, keys@, lo as int, mid as int, i as int);
+                }
+            }
+            i = i + 1;
+        } else {
+            proof {
+                if i < mid {
+                    T::le_total(keys[a[i] as int], keys[a[j] as int]);
+                }
+                if j + 1 < hi {
+                    step_by(a@, keys@, mid as int, hi as int, j as int);
+                }
+            }
+            j = j + 1;
+        }
+    }
+}
+
+fn restore_by<T: Key>(dst: &mut [usize], src: &[usize], keys: &[T], lo: usize, hi: usize)
+    requires dst.len() == src.len() && lo <= hi && hi <= dst.len()
+    requires within(src@, keys.len()) && within(dst@, keys.len())
+    requires run_by(src@, keys@, lo as int, hi as int)
+    ensures within(dst@, keys.len())
+    ensures run_by(dst@, keys@, lo as int, hi as int)
+    ensures forall |q in 0..lo| dst[q] == old(dst)[q]
+    ensures forall |q in hi..dst.len()| dst[q] == old(dst)[q]
+{
+    for i in lo..hi
+        invariant dst.len() == src.len()
+        invariant within(dst@, keys.len())
+        invariant forall |q in lo..i| dst[q] == src[q]
+        invariant forall |q in 0..lo| dst[q] == old(dst)[q]
+        invariant forall |q in hi..dst.len()| dst[q] == old(dst)[q]
+    {
+        let x = src[i];
+        proof {
+            stored_within(dst@, i as int, x, keys.len());
+        }
+        dst[i] = x;
+    }
+    proof {
+        kept_by(src@, dst@, keys@, lo as int, hi as int);
+    }
+}
+
+fn sort_range_by<T: Copy + Key>(
+    a: &mut [usize],
+    spare: &mut [usize],
+    keys: &[T],
+    lo: usize,
+    hi: usize,
+)
+    requires spare.len() == a.len() && lo <= hi && hi <= a.len()
+    requires within(a@, keys.len()) && within(spare@, keys.len())
+    ensures within(a@, keys.len()) && within(spare@, keys.len())
+    ensures run_by(a@, keys@, lo as int, hi as int)
+    ensures forall |q in 0..lo| a[q] == old(a)[q]
+    ensures forall |q in hi..a.len()| a[q] == old(a)[q]
+    decreases hi - lo
+{
+    if hi - lo < 2 {
+        return;
+    }
+    let mid: usize = lo + (hi - lo) / 2;
+    sort_range_by(&mut a, &mut spare, &keys, lo, mid);
+    ghost let first = a@;
+    sort_range_by(&mut a, &mut spare, &keys, mid, hi);
+    proof {
+        kept_by(first, a@, keys@, lo as int, mid as int);
+    }
+    merge_by(&a, &keys, &mut spare, lo, mid, hi);
+    restore_by(&mut a, &spare, &keys, lo, hi);
+}
+
+/// `sort_range_by` over whole slices, without its facts about the entries it leaves alone.
+fn arrange<T: Copy + Key>(a: &mut [usize], spare: &mut [usize], keys: &[T])
+    requires spare.len() == a.len()
+    requires within(a@, keys.len()) && within(spare@, keys.len())
+    ensures a.len() == old(a).len()
+    ensures within(a@, keys.len())
+    ensures run_by(a@, keys@, 0, a.len())
+{
+    let n: usize = a.len();
+    sort_range_by(&mut a, &mut spare, &keys, 0, n);
+}
+
+/// `identity` with only the facts that `arrange` needs.
+fn indices(n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n && within(v@, n as int),
+        Err(_) => true,
+    }
+{
+    identity(n)
+}
+
+pub fn argsort<T: Copy + Key>(keys: &[T]) -> Result<Vec<usize>, Error> {
+    let n: usize = keys.len();
+    let mut order = indices(n)?;
+    let mut spare = indices(n)?;
+    arrange(&mut order, &mut spare, &keys);
+    Ok(order)
+}
+
+pub fn lower_bound<T: Key>(a: &[T], x: &T) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo < hi
+        invariant lo <= hi && hi <= a.len()
+        invariant forall |i in 0..lo| !T::le(x, a[i])
+        invariant forall |i in hi..a.len()| T::le(x, a[i])
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if x.at_most(&a[mid]) {
+            proof {
+                above(a@, x, mid as int);
+            }
+            hi = mid;
+        } else {
+            proof {
+                not_above(a@, x, mid as int);
+            }
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+pub fn upper_bound<T: Key>(a: &[T], x: &T) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo < hi
+        invariant lo <= hi && hi <= a.len()
+        invariant forall |i in 0..lo| T::le(a[i], x)
+        invariant forall |i in hi..a.len()| !T::le(a[i], x)
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if a[mid].at_most(&x) {
+            proof {
+                below(a@, x, mid as int);
+            }
+            lo = mid + 1;
+        } else {
+            proof {
+                not_below(a@, x, mid as int);
+            }
+            hi = mid;
+        }
+    }
+    lo
+}

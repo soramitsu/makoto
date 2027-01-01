@@ -1,0 +1,191 @@
+// Limits, recovery and token spans of the parser, on texts that are built.
+use syn_codes::put;
+use syn_parse::Parser;
+
+fn times(out: &mut Vec<u8>, text: &[u8], n: usize) uses alloc {
+    for i in 0usize..n { put(&mut out, &text); }
+}
+
+// before open^n middle close^n after
+fn deep(before: &[u8], open: &[u8], middle: &[u8], close: &[u8], after: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &before);
+    times(&mut out, &open, n);
+    put(&mut out, &middle);
+    times(&mut out, &close, n);
+    put(&mut out, &after);
+    out
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// E0129 is there, among at most three diagnostics.
+fn too_deep(text: &[u8]) -> bool uses alloc {
+    let mut p = syn_parse::parser();
+    let _ = syn_parse::parse(&mut p, &text, 0, syn_ast::ROLE_IMPL);
+    let n = diag::count(&p.diags);
+    let mut found = false;
+    for i in 0usize..n { if diag::has_code(&p.diags, i, b"E0129") { found = true; } }
+    found && n <= 3
+}
+
+#[test]
+fn deep_nesting_is_refused() uses alloc {
+    let a = deep(b"fn f() { let x = ", b"(", b"1", b")", b"; }", 5000);
+    let b = deep(b"fn f() { let x = ", b"- ", b"1", b"", b"; }", 5000);
+    let c = deep(b"fn f() { let x = 1", b" + 1", b"", b"", b"; }", 100000);
+    let d = deep(b"fn f() { let x = a", b".b", b"", b"", b"; }", 5000);
+    let e = deep(b"fn f() { let x = a", b" as u8", b"", b"", b"; }", 5000);
+    assert too_deep(&a);
+    assert too_deep(&b);
+    assert too_deep(&c);
+    assert too_deep(&d);
+    assert too_deep(&e);
+}
+
+#[test]
+fn deep_blocks_types_and_branches_are_refused() uses alloc {
+    let a = deep(b"fn f() ", b"{ ", b"", b" }", b"", 5000);
+    let b = deep(b"fn f(x: ", b"Option<", b"u8", b">", b") {}", 5000);
+    let c = deep(b"spec fn f() -> bool { ", b"true ==> ", b"true", b"", b" }", 5000);
+    let d = deep(b"fn f() { ", b"if c { 1 } else ", b"{ 2 }", b"", b" }", 5000);
+    assert too_deep(&a);
+    assert too_deep(&b);
+    assert too_deep(&c);
+    assert too_deep(&d);
+}
+
+// The statements around an expression that is too deep stay in the tree.
+fn neighbors_stay(open: &[u8], middle: &[u8], close: &[u8], n: usize) uses alloc {
+    let text = deep(b"fn recover() { first(); let too_deep = ", &open, &middle, &close, b"; last(); }", n);
+    let mut p = syn_parse::parser();
+    let file = syn_parse::parse(&mut p, &text, 53, syn_ast::ROLE_IMPL);
+    assert diag::count(&p.diags) == 1 && diag::has_code(&p.diags, 0, b"E0129");
+    let place = diag::place(&p.diags, 0);
+    assert place.file == 53 && place.lo >= 39 && place.lo < text.len() - 11;
+    let mut tree: Vec<u8> = vec_new();
+    syn_debug::print_file_line(&mut tree, &p.tree, &text, file, false);
+    let same = equal(&tree, b"(file impl (item (fn recover (params) (body (block (expr (call first)) (expr (call last)))))))");
+    assert same;
+}
+
+// One level more than the 64 that the parser takes.
+#[test]
+fn a_depth_error_does_not_discard_its_neighbors() uses alloc {
+    neighbors_stay(b"(", b"1", b")", 65);
+    neighbors_stay(b"", b"1", b" + 1", 65);
+    neighbors_stay(b"", b"1", b" as u8", 65);
+    neighbors_stay(b"", b"x", b".field", 65);
+}
+
+fn number(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut unit = 1usize;
+    while value / unit > 9 { unit *= 10; }
+    while unit > 0 {
+        let digit = [48u8 + (value / unit % 10) as u8];
+        put(&mut out, &digit);
+        unit /= 10;
+    }
+}
+
+#[test]
+fn a_long_binder_list_reports_each_repeated_name_in_order() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, b"spec fn p() -> bool { forall |");
+    for i in 0usize..2048 {
+        put(&mut text, b"x");
+        number(&mut text, i);
+        put(&mut text, b": int, ");
+    }
+    put(&mut text, b"x0: int, x2047 in 0..1, x0: int| true }");
+    let mut p = syn_parse::parser();
+    let _ = syn_parse::parse(&mut p, &text, 3, syn_ast::ROLE_SPEC);
+    assert diag::count(&p.diags) == 3;
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        assert diag::has_code(&p.diags, i, b"E0127");
+        let place = diag::place(&p.diags, i);
+        put(&mut names, &text[place.lo..place.hi]);
+        put(&mut names, b" ");
+    }
+    let same = equal(&names, b"x0 x2047 x0 ");
+    assert same;
+}
+
+#[test]
+fn tokens_that_are_not_split_stay_as_the_lexer_made_them() uses alloc {
+    let text = b"fn f() { let x: Option<u8> = None; /* shift */ y >>= 2; assert y >= 0; }";
+    let mut p = syn_parse::parser();
+    let _ = syn_parse::parse(&mut p, &text, 7, syn_ast::ROLE_IMPL);
+    assert diag::count(&p.diags) == 0;
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &text, 7);
+    assert syn_lex::count(&t) == syn_lex::count(&p.lexed);
+    for i in 0usize..syn_lex::count(&t) {
+        assert syn_lex::kind(&t, i) == syn_lex::kind(&p.lexed, i);
+        assert syn_lex::lo(&t, i) == syn_lex::lo(&p.lexed, i) && syn_lex::hi(&t, i) == syn_lex::hi(&p.lexed, i);
+    }
+    assert syn_lex::comment_count(&t) == 1 && syn_lex::comment_count(&p.lexed) == 1;
+    assert syn_lex::comment_lo(&t, 0) == 35 && syn_lex::comment_hi(&p.lexed, 0) == 46;
+}
+
+// The tokens of the parser from `lo` to `hi`, as `KIND@LO..HI `.
+fn between(p: &Parser, lo: usize, hi: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..syn_lex::count(&p.lexed) {
+        let at = syn_lex::lo(&p.lexed, i);
+        if at >= lo && at < hi {
+            syn_lex::spell(&mut out, syn_lex::kind(&p.lexed, i));
+            put(&mut out, b"@");
+            number(&mut out, at);
+            put(&mut out, b"..");
+            number(&mut out, syn_lex::hi(&p.lexed, i));
+            put(&mut out, b" ");
+        }
+    }
+    out
+}
+
+#[test]
+fn type_closers_are_split_and_shifts_are_not() uses alloc {
+    let text = b"fn fill(){let a:Option<u8>=None;let b:Option<Option<u8>>=Some(a);b>>=2;let v=x>>n;assert v>=0;}";
+    let mut p = syn_parse::parser();
+    let _ = syn_parse::parse(&mut p, &text, 42, syn_ast::ROLE_IMPL);
+    assert diag::count(&p.diags) == 0;
+    let one = between(&p, 25, 27);
+    let two = between(&p, 54, 57);
+    let three = between(&p, 66, 69);
+    let four = between(&p, 78, 80);
+    let five = between(&p, 90, 92);
+    let a = equal(&one, b">@25..26 =@26..27 ");
+    let b = equal(&two, b">@54..55 >@55..56 =@56..57 ");
+    let c = equal(&three, b">>=@66..69 ");
+    let d = equal(&four, b">>@78..80 ");
+    let e = equal(&five, b">=@90..92 ");
+    assert a && b && c && d && e;
+}
+
+#[test]
+fn a_file_name_gives_the_role_and_the_module() uses alloc {
+    assert syn_parse::role_of(b"src/main.mkt") == syn_ast::ROLE_IMPL;
+    assert syn_parse::role_of(b"src/codec.spec.mkt") == syn_ast::ROLE_SPEC;
+    assert syn_parse::role_of(b"src/codec.proof.mkt") == syn_ast::ROLE_PROOF;
+    assert syn_parse::role_of(b"src/.mkt") == syn_parse::ANY_ROLE;
+    assert syn_parse::role_of(b"src/notes.txt") == syn_parse::ANY_ROLE;
+    let main = syn_parse::module_of(b"src/main.mkt");
+    let spec_name = syn_parse::module_of(b"src/codec.spec.mkt");
+    let proof_name = syn_parse::module_of(b"src/codec.proof.mkt");
+    let a = equal(&main, b"main");
+    let b = equal(&spec_name, b"codec");
+    let c = equal(&proof_name, b"codec");
+    assert a && b && c;
+}

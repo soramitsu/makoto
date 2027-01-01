@@ -1,0 +1,179 @@
+use ml_stats_order::order;
+use ml_vec::{extend, filled};
+
+const LIMIT: usize = 0x1000000;
+
+/// Whether a value is a finite number.
+fn finite(x: f64) -> bool {
+    x - x == 0.0
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// Put twice the rank of each value at its index in `out`. `places` sorts the values. The result
+/// is the number of values with an equal one.
+fn double_ranks(v: &[f64], places: &[usize], out: &mut [u64]) -> usize
+    ensures out.len() == old(out).len()
+{
+    let mut tied: usize = 0;
+    let n = places.len();
+    let mut lo: usize = 0;
+    for _group in 0..n {
+        if lo >= n {
+            break;
+        }
+        let x = at(&v, places[lo]);
+        let mut hi = lo + 1;
+        for k in lo + 1..n
+            invariant hi <= n
+            invariant lo < hi
+        {
+            if at(&v, places[k]) != x {
+                break;
+            }
+            hi = k + 1;
+        }
+        for k in lo..hi {
+            if k < places.len() {
+                let i = places[k];
+                if i < out.len() {
+                    out[i] = (lo +% hi +% 1) as% u64;
+                }
+            }
+        }
+        if hi -% lo > 1 {
+            tied = tied +% (hi -% lo);
+        }
+        lo = hi;
+    }
+    tied
+}
+
+/// Whether a row has a NaN. `Error::Domain` for an infinite value.
+fn has_gap(v: &[f64]) -> Result<bool, Error> {
+    let mut gap = false;
+    for i in 0..v.len() {
+        if v[i] != v[i] {
+            gap = true;
+        } else {
+            if !finite(v[i]) {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    Ok(gap)
+}
+
+pub fn blocks(ys: &[f64], columns: usize, gaps: bool) -> Result<Blocks, Error> {
+    if columns < 2 {
+        return Err(Error::Domain);
+    }
+    if ys.len() >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if ys.len() % columns != 0 {
+        return Err(Error::Shape);
+    }
+    let mut ranks: Vec<u64> = vec_new();
+    let mut b = Blocks { ranks: ranks, rows: 0, columns: columns, missing: 0, tied: 0, mixed: 0 };
+    let mut own = filled(columns, 0u64)?;
+    for i in 0..ys.len() / columns {
+        let lo = i *% columns;
+        let hi = lo +% columns;
+        if lo <= hi && hi <= ys.len() {
+            let gap = has_gap(&ys[lo..hi])?;
+            if gap && !gaps {
+                return Err(Error::Domain);
+            }
+            if gap {
+                b.missing = b.missing +% 1;
+            } else {
+                let places = order(&ys[lo..hi])?;
+                let tied = double_ranks(&ys[lo..hi], &places, &mut own);
+                extend(&mut b.ranks, &own)?;
+                b.rows = b.rows +% 1;
+                b.tied = b.tied +% tied;
+                if constant(&own) {} else {
+                    b.mixed = b.mixed +% 1;
+                }
+            }
+        }
+    }
+    if b.rows == 0 {
+        return Err(Error::Domain);
+    }
+    Ok(b)
+}
+
+fn constant(v: &[u64]) -> bool {
+    for i in 0..v.len() {
+        if v[i] != v[0] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn copy_row(to: &mut [u64], ranks: &[u64], i: usize) {
+    let first = i *% to.len();
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+        invariant ranks.len() == 0 && j > 0 ==> to[0] == 0
+    {
+        let at = first +% j;
+        to[j] = if at < ranks.len() { ranks[at] } else { 0 };
+    }
+}
+
+/// The square of a difference.
+fn squared(a: u128, b: u128) -> u128 {
+    let d = if a > b { a -% b } else { b -% a };
+    d *% d
+}
+
+/// `to[i] += from[i]`.
+fn add(to: &mut [u64], from: &[u64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        if i < from.len() {
+            to[i] = to[i] +% from[i];
+        }
+    }
+}
+
+fn put(v: &mut [u128], i: usize, x: u128)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+pub fn sums(out: &mut [u128], ranks: &[u64], columns: usize) -> Result<(), Error> {
+    if columns == 0 {
+        return Err(Error::Domain);
+    }
+    let mean = (columns as% u128) +% 1;
+    let mut totals = filled(columns, 0u64)?;
+    let mut own = filled(columns, 0u64)?;
+    let rows = ranks.len() / columns;
+    for i in 0..rows {
+        copy_row(&mut own, &ranks, i);
+        add(&mut totals, &own);
+    }
+    let middle = (rows as% u128) *% mean;
+    let mut of_columns: u128 = 0;
+    for j in 0..totals.len() {
+        of_columns = of_columns +% squared(totals[j] as% u128, middle);
+    }
+    let mut of_values: u128 = 0;
+    for i in 0..ranks.len() {
+        of_values = of_values +% squared(ranks[i] as% u128, mean);
+    }
+    put(&mut out, 0, of_columns);
+    put(&mut out, 1, of_values);
+    Ok(())
+}

@@ -1,0 +1,281 @@
+// Checks of `ml_trees_near`. The program predicts classes and numbers from the nearest rows of
+// generated data and writes data and predictions to `near.txt` in the directory named by
+// argument 1. `verify.py` finds the neighbours and their votes again.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sum;
+mod ml_trees;
+mod ml_trees_near;
+mod ml_trees_samples;
+mod ml_trees_text;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_neighbors::{Index, Method, build};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_trees::largest;
+use ml_trees_near::{Votes, near_classes, near_values, own_classes, own_values};
+use ml_trees_samples::{fill_labels, fill_normals, fill_small, pick};
+use ml_trees_text::{counts, floats, same_floats};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let done = run(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut b = Buffer::new();
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            let mut same = true;
+            for k in 0..600usize {
+                let s = write_case(&mut b, k)?;
+                same = same && s;
+            }
+            r.expect("all searches give the same predictions", same);
+            let text = b.finish()?;
+            let mut place = d;
+            ml_vec::extend(&mut place, "/near.txt")?;
+            let n = write_file(&place, &text)?;
+            groups(&mut r)?;
+            refusals(&mut r)
+        }
+        Err(_) => {
+            for k in 0..8usize {
+                let s = write_case(&mut b, k)?;
+            }
+            let text = b.finish()?;
+            print_bytes(&text);
+            refusals(&mut r)
+        }
+    }
+}
+
+fn votes_of(k: usize) -> Votes {
+    if k % 2 == 0 {
+        return Votes::Equal;
+    }
+    Votes::Inverse
+}
+
+/// The four predictions for one way of search.
+struct Answers {
+    classes: Matrix,
+    values: Vec<f64>,
+    own_classes: Matrix,
+    own_values: Vec<f64>,
+}
+
+struct Case {
+    x: Matrix,
+    z: Matrix,
+    labels: Vec<usize>,
+    classes: usize,
+    y: Vec<f64>,
+}
+
+fn case_of(k: usize) -> Result<Case, Error>
+    uses alloc
+{
+    let mut r = seeded((k as u64) +% 230000);
+    let a = pick(&mut r, 40);
+    let rows = 2 + (a % 40) as usize;
+    let b = pick(&mut r, 3);
+    let cols = 1 + (b % 3) as usize;
+    let mut x = zeros(rows, cols)?;
+    let mut z = zeros(4, cols)?;
+    if k % 4 < 2 {
+        // Many equal distances.
+        fill_small(&mut x.data, &mut r, 5);
+        fill_small(&mut z.data, &mut r, 6);
+    } else {
+        fill_normals(&mut x.data, &mut r, false);
+        fill_normals(&mut z.data, &mut r, false);
+    }
+    let c = pick(&mut r, 4);
+    let classes = 1 + (c % 4) as usize;
+    let mut labels = filled(rows, 0usize)?;
+    fill_labels(&mut labels, classes, &mut r);
+    let mut y = filled(rows, 0.0)?;
+    fill_normals(&mut y, &mut r, false);
+    Ok(Case { x: x, z: z, labels: labels, classes: classes, y: y })
+}
+
+fn answers(c: &Case, ix: &Index, near: usize, votes: Votes) -> Result<Answers, Error>
+    uses alloc
+{
+    Ok(
+        Answers {
+            classes: near_classes(&ix, &c.labels, c.classes, &c.z, near, votes)?,
+            values: near_values(&ix, &c.y, &c.z, near, votes)?,
+            own_classes: own_classes(&ix, &c.labels, c.classes, near, votes)?,
+            own_values: own_values(&ix, &c.y, near, votes)?,
+        },
+    )
+}
+
+fn metric_of(k: usize) -> Metric {
+    if k % 3 == 0 {
+        return Metric::Manhattan;
+    }
+    Metric::Euclidean
+}
+
+/// Write a case, and tell whether brute force and a tree agree.
+fn write_case(b: &mut Buffer, k: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let c = case_of(k)?;
+    let votes = votes_of(k);
+    let near = 1 + (k / 2) % 7;
+    let metric = metric_of(k);
+    let plain = build(&c.x, &metric, Method::Brute)?;
+    // The trees of boxes and of balls in turn.
+    let tree = build(&c.x, &metric, if k % 5 < 3 { Method::KdTree } else { Method::BallTree })?;
+    let p = answers(&c, &plain, near, votes)?;
+    let q = answers(&c, &tree, near, votes)?;
+    b.text("case ");
+    b.uint(k as u64);
+    b.byte(10);
+    let sizes = [c.x.rows, c.x.cols, c.classes, near, k % 2, k % 3];
+    counts(&mut b, "sizes", &sizes);
+    floats(&mut b, "x", &c.x.data);
+    floats(&mut b, "queries", &c.z.data);
+    counts(&mut b, "labels", &c.labels);
+    floats(&mut b, "y", &c.y);
+    floats(&mut b, "predicted", &p.classes.data);
+    floats(&mut b, "value", &p.values);
+    floats(&mut b, "own_shares", &p.own_classes.data);
+    floats(&mut b, "own_values", &p.own_values);
+    let guess = largest(&p.classes)?;
+    counts(&mut b, "guess", &guess);
+    b.text("end\n");
+    let first = same_floats(&p.classes.data, &q.classes.data) && same_floats(&p.values, &q.values);
+    let second = same_floats(&p.own_classes.data, &q.own_classes.data)
+        && same_floats(&p.own_values, &q.own_values);
+    Ok(first && second)
+}
+
+/// Three groups of points far from each other, and `y` constant in each.
+fn groups(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(3);
+    let mut x = zeros(300, 2)?;
+    fill_normals(&mut x.data, &mut g, false);
+    let mut labels = filled(300, 0usize)?;
+    let mut y = filled(300, 0.0)?;
+    spread(&mut x.data, &mut labels, &mut y);
+    let metric = Metric::Euclidean;
+    let ix = build(&x, &metric, Method::KdTree)?;
+    let p = own_classes(&ix, &labels, 3, 5, Votes::Inverse)?;
+    let guess = largest(&p)?;
+    r.expect("groups are recognized", ml_trees_text::same_counts(&guess, &labels));
+    let v = own_values(&ix, &y, 5, Votes::Equal)?;
+    r.expect("and their values", same_floats(&v, &y));
+    Ok(())
+}
+
+fn spread(x: &mut [f64], labels: &mut [usize], y: &mut [f64]) {
+    for i in 0..labels.len() {
+        let k = i % 3;
+        labels[i] = k;
+        if i < y.len() {
+            y[i] = (k as% f64) * 0.5;
+        }
+        let at = (i as u128) * 2;
+        if at < x.len() as u128 {
+            x[at as usize] = x[at as usize] + 100.0 * (k as% f64);
+        }
+    }
+}
+
+fn is_domain<T>(m: Result<T, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape<T>(m: Result<T, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let c = case_of(2)?;
+    let metric = Metric::Euclidean;
+    let ix = build(&c.x, &metric, Method::Brute)?;
+    let short = [1.0];
+    r.expect("few targets", is_shape(near_values(&ix, &short, &c.z, 1, Votes::Equal)));
+    r.expect("no neighbours", is_domain(near_values(&ix, &c.y, &c.z, 0, Votes::Equal)));
+    let few = [0usize];
+    r.expect("few labels", is_shape(own_classes(&ix, &few, 2, 1, Votes::Equal)));
+    r.expect("a label too high", is_domain(own_classes(&ix, &c.labels, 0, 1, Votes::Equal)));
+    let wide = zeros(1, c.x.cols +% 1)?;
+    r.expect("other columns", is_shape(near_values(&ix, &c.y, &wide, 1, Votes::Equal)));
+    let one = zeros(1, 1)?;
+    let single = build(&one, &metric, Method::Brute)?;
+    r.expect("a point alone", is_domain(own_values(&single, &short, 1, Votes::Equal)));
+    let v = near_values(&single, &short, &one, 3, Votes::Inverse)?;
+    r.expect("more neighbours than points", v.len() == 1 && v[0] == 1.0);
+    let bad = [NAN];
+    r.expect("a missing target", is_domain(near_values(&single, &bad, &one, 1, Votes::Equal)));
+    Ok(())
+}

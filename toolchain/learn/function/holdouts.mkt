@@ -1,0 +1,157 @@
+// Fit only even context bytes. The held-out sets use odd bytes throughout.
+pub const GRAPH: usize = 22;
+pub const MIXED: usize = 23;
+pub const TREE: usize = 24;
+pub const PERIOD: usize = 25;
+pub const AFFINE: usize = 26;
+
+fn duration(kind: usize, x: usize, y: usize) -> usize {
+    if kind == TREE { return 263+3*x+2*y; }
+    if x%7 == 3 { return 0; }
+    257+2*x
+}
+
+fn counter(i: usize) -> u8 {
+    if i > 255 { return 255; }
+    i as u8
+}
+
+pub fn append(kind: usize, depth: usize, x: u8, y: u8, steps: usize, input: &mut Vec<u64>,
+              labels: &mut Vec<u8>) -> usize uses alloc {
+    let stop = duration(kind,x as usize,y as usize);
+    let n = if steps < stop { steps } else { stop };
+    if kind == TREE { workloads::tree(&mut input,depth,x,y); }
+    else { workloads::graph(&mut input,x); }
+    let channels = if kind == GRAPH { 1usize } else { 2usize };
+    assert vec_try_reserve(&mut labels,n*channels);
+    for i in 0usize..n {
+        vec_push(&mut labels,x);
+        if kind == TREE { vec_push(&mut labels,y); }
+        if kind == MIXED { vec_push(&mut labels,counter(i)); }
+    }
+    n
+}
+
+pub fn training(kind: usize, inputs: &mut Vec<u64>, labels: &mut Vec<u8>, roots: &mut [usize],
+                lengths: &mut [usize], limits: &mut [usize]) -> usize uses alloc {
+    if kind == GRAPH {
+        let x = [2u8,4,6,8,10,12,14,16,24,38,52,66,222,8,28,2];
+        for i in 0usize..16 {
+            limits[i] = 1024;
+            if i == 13 { limits[i] = 273; }
+            if i == 14 { limits[i] = 3; }
+            if i == 15 { limits[i] = 0; }
+            lengths[i] = append(kind,1,x[i],0,limits[i],&mut inputs,&mut labels);
+        }
+        return 16;
+    }
+    assert kind == TREE;
+    let a = [0u8,0,2,2,8,14,22,2,6,30];
+    let b = [0u8,2,0,4,2,18,12,4,8,122];
+    let caps = [600usize,600,600,600,600,600,600,0,2,597];
+    for i in 0usize..10 {
+        roots[i] = i;
+        limits[i] = caps[i];
+        lengths[i] = append(kind,1,a[i],b[i],caps[i],&mut inputs,&mut labels);
+    }
+    10
+}
+
+// A decision packs one row byte and one context byte in separate words.
+fn record(data: &mut Vec<u64>, x: usize, y: usize, index: usize, stop: bool) uses alloc {
+    vec_push(&mut data,index as u64);
+    vec_push(&mut data,(x as u64)<<56);
+    vec_push(&mut data,(y as u64)<<56);
+    vec_push(&mut data,if stop { 1u64 } else { 0u64 });
+}
+
+pub fn examples(kind: usize, data: &mut Vec<u64>) uses alloc {
+    if kind == PERIOD {
+        assert vec_try_reserve(&mut data,128*4);
+        for i in 0usize..128 { record(&mut data,0,2*i,0,(2*i)%11 == 5); }
+        return;
+    }
+    assert kind == AFFINE && vec_try_reserve(&mut data,16*16*3*4);
+    for i in 0usize..16 {
+        for j in 0usize..16 {
+            let at = 65539+17*(2*i)+251*(2*j);
+            record(&mut data,2*i,2*j,0,false);
+            record(&mut data,2*i,2*j,at-1,false);
+            record(&mut data,2*i,2*j,at,true);
+        }
+    }
+}
+
+pub fn verify(kind: usize, model: &[u64]) -> Option<()> uses alloc {
+    if kind == PERIOD || kind == AFFINE {
+        assert program::is_symbolic(&model);
+        let mut row = [0u8;1];
+        let mut ctx = [0u8;1];
+        for i in 0usize..128 {
+            let x = 2*i+1;
+            if kind == PERIOD {
+                ctx[0] = x as u8;
+                assert program::evaluate(&model,&row,&ctx,0) == Some(x%11 == 5);
+            } else {
+                let y = 256-x;
+                row[0] = x as u8;
+                ctx[0] = y as u8;
+                let at = 65539+17*x+251*y;
+                assert program::evaluate(&model,&row,&ctx,at-1) == Some(false);
+                assert program::evaluate(&model,&row,&ctx,at) == Some(true);
+            }
+        }
+        return Some(());
+    }
+    let words = if kind == TREE { sequence::TREE } else { sequence::GRAPH };
+    assert model.len() > 1+words+decoder::WORDS && model[0] == words as u64;
+    assert program::is_symbolic(&model[1+words+decoder::WORDS..model.len()]);
+    let mut graph = [1u64,1,0,0,0,0,0];
+    let mut leaf = [0u64,0,u64::MAX,u64::MAX];
+    for i in 0usize..128 {
+        let x = 2*i+1;
+        if kind == TREE {
+            leaf[0] = x as u64;
+            for j in 0usize..128 {
+                let y = 2*j+1;
+                leaf[1] = y as u64;
+                let out = function::predict(&leaf,&model,None,true,0)?;
+                let n = duration(kind,x,y);
+                assert out.len() == 2*n;
+                for k in 0usize..n { assert out[2*k] == x as u8 && out[2*k+1] == y as u8; }
+            }
+        } else {
+            graph[4] = x as u64;
+            let out = function::predict(&graph,&model,None,true,0)?;
+            let n = duration(kind,x,0);
+            let channels = if kind == GRAPH { 1usize } else { 2usize };
+            assert out.len() == n*channels;
+            for k in 0usize..n {
+                assert out[k*channels] == x as u8;
+                if kind == MIXED { assert out[2*k+1] == counter(k); }
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn capped_durations_and_evolving_counter() uses alloc {
+    assert duration(GRAPH,255,0) == 0 && duration(GRAPH,253,0) == 763;
+    assert duration(TREE,1,1) == 268 && duration(TREE,255,255) == 1538;
+    let mut input: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    assert append(GRAPH,1,13,0,3,&mut input,&mut labels) == 3;
+    assert append(MIXED,1,253,0,usize::MAX,&mut input,&mut labels) == 763;
+    assert labels.len() == 1529 && labels[3] == 253 && labels[4] == 0;
+    assert labels[512] == 254 && labels[514] == 255 && labels[1528] == 255;
+}
+
+#[test]
+fn full_position_decisions() uses alloc {
+    let mut records: Vec<u64> = vec_new();
+    examples(AFFINE,&mut records);
+    assert records.len() == 3072 && records[4] == 65538 && records[8] == 65539;
+    assert records[12*16+1] == 0x0200000000000000 && records[14] == 0x0200000000000000;
+    assert records[3068] == 73579 && records[3071] == 1;
+}

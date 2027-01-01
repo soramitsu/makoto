@@ -1,0 +1,96 @@
+// Both decision learners try the same encoders, enforce the same
+// training limits and keep the winning decoder with its own network.
+use fit::Best;
+
+pub const LIMIT: usize = 1048576;
+
+// The first unreturned row is evidence only for a run shorter than its
+// limit. A supplied test also works with entirely censored examples.
+pub fn observations(lengths: &[usize], limits: &[usize], supplied: bool) -> Option<usize> {
+    if limits.len() != 0 && limits.len() != lengths.len() { return None; }
+    let mut count = 0usize;
+    let mut natural = false;
+    for i in 0usize..lengths.len() {
+        let cap = if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] };
+        if lengths[i] > cap { return None; }
+        if supplied { continue; }
+        if lengths[i] > LIMIT-count { return None; }
+        count += lengths[i];
+        if lengths[i] < cap {
+            if count == LIMIT { return None; }
+            natural = true;
+            count += 1;
+        }
+    }
+    if !natural { return Some(0usize); }
+    Some(count)
+}
+
+pub fn setup(graph: bool, inputs: &[u64], roots: &[usize], bytes: usize, lengths: &[usize],
+             fields: usize, links: usize, hops: usize, width: usize, channels: usize,
+             limits: &[usize], supplied: bool, starts: &mut [usize], ctx: &mut Vec<u8>)
+             -> Option<usize> uses alloc {
+    if !fit::valid(&lengths,bytes,width,channels,true) { return None; }
+    let n = lengths.len();
+    if graph {
+        if n > starts.len() || n > 4096 || hops == 0 || hops > 8
+            || !sequence::index(&inputs,fields,links,&mut starts[0..n]) { return None; }
+    } else if fields == 0 || fields > 16 || links == 0 || links > 2 || roots.len() != n
+        || inputs.len() > 65536*(fields+links) { return None; }
+    let samples = observations(&lengths,&limits,supplied)?;
+    if !vec_try_reserve(&mut ctx,n*width) { return None; }
+    for i in 0usize..(n*width) { vec_push(&mut ctx,0u8); }
+    Some(samples)
+}
+
+// Even an entirely censored forest must pass topology checks.
+pub fn propose(proposal: usize, graph: bool, inputs: &[u64], roots: &[usize], starts: &[usize],
+               fields: usize, links: usize, width: usize, hops: usize,
+               net: &mut [u64], ctx: &mut [u8]) -> Option<bool> uses alloc {
+    if graph {
+        if !encoder::graph(proposal,fields,links,width,hops,&mut net) { return Some(false); }
+        let n = ctx.len()/width;
+        if !sequence::graph_contexts(&inputs,&starts[0..n],&net,width,&mut ctx) { return None; }
+    } else {
+        if !encoder::tree(proposal,fields,links,width,&mut net) { return Some(false); }
+        if !encoder::contexts(&inputs,&roots,&net,&mut ctx) { return None; }
+    }
+    Some(true)
+}
+
+// A length word precedes the winning program in the scratch buffer.
+pub fn finish(winner: &[u64], best: &Best, tree: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let words = winner.len();
+    let mut out: Vec<u64> = vec_new();
+    if best.loss == u128::MAX { return Some(out); }
+    let size = tree[0] as usize;
+    if !vec_try_reserve(&mut out,1+words+decoder::WORDS+size) { return None; }
+    vec_push(&mut out,words as u64);
+    for i in 0usize..words { vec_push(&mut out,winner[i]); }
+    for i in 0usize..decoder::WORDS { vec_push(&mut out,best.model[i]); }
+    for i in 0usize..size { vec_push(&mut out,tree[1+i]); }
+    Some(out)
+}
+
+pub fn boundary(model: &[u64], minimum: usize) -> Option<usize> {
+    if model.len() == 0 || (model[0] != sequence::GRAPH as u64 && model[0] != sequence::TREE as u64) {
+        return None;
+    }
+    let start = 1+(model[0] as usize)+decoder::WORDS;
+    if model.len() < start+minimum { return None; }
+    Some(start)
+}
+
+#[test]
+fn sample_budget_counts_only_observed_endings() {
+    let lengths = [1048575usize,0];
+    let exact = [1048575usize,1];
+    let too_many = [1048576usize,1];
+    let short = [1048574usize,0];
+    assert observations(&lengths,&exact,false) == Some(LIMIT);
+    assert observations(&lengths,&too_many,false) == None;
+    assert observations(&lengths,&too_many,true) == Some(0usize);
+    assert observations(&lengths,&lengths,false) == Some(0usize);
+    assert observations(&lengths,&short,true) == None;
+    assert observations(&lengths,&exact[0..1],true) == None;
+}

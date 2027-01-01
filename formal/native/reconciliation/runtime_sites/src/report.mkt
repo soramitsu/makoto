@@ -1,0 +1,519 @@
+// How the bounds compare with the preconditions of the helpers, and the
+// Sail text behind every use that they leave open.
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_string::encode;
+use std::signed_decimal::format_integer;
+use algebra::whole;
+use program::count;
+use program::helpers;
+use program::name;
+use solve::joint;
+use text::seek;
+use text::split;
+use text::wordy;
+use words::get;
+
+pub fn within(h: usize, words: &[usize], at: usize, width: usize, narrow: bool) -> bool {
+    if width == 0 || at >= words.len() || width > (words.len()-at)/2 { return false; }
+    let first = whole(words[at],words[at+1]);
+    let second = if width > 1 { whole(words[at+2],words[at+3]) } else { first };
+    if h < 3 { return width > 1 && first >= 0 && second >= 0 && second < 64 && first+second <= 64; }
+    if h < 6 {
+        for i in 0usize..width {
+            if whole(get(&words,at+2*i),get(&words,at+2*i+1)) != first { return false; }
+        }
+        return first >= 1 && first <= 64;
+    }
+    if h < 11 { return width > 1 && first == second && first >= 0 && first <= 64; }
+    if h == 11 {
+        if width < 2 || second < 0 || second >= 64 || first < 0 || (narrow && second >= 16) { return false; }
+        return (first << (second as u32)) < 9223372036854775808;
+    }
+    if h == 12 { return first >= 0 && first < 64; }
+    first >= 0 && first <= 64
+}
+
+// Exact Sail text that restricts the operands on the path to a site that
+// the bounds do not settle.
+fn clause(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"assert(N == 16 | N == 32 | N == 64);"); }
+    if i == 1 { return copy(b"let 'E = if N == 16 then 5 else if N == 32 then 8 else 11;"); }
+    if i == 2 { return copy(b"assert(constraint('N - ('E + 'F + 1) >= 0));"); }
+    if i == 3 { return copy(b"assert('N == 32 | 'N == 64);"); }
+    if i == 4 { return copy(b"assert('N == 16 | 'N == 32 | 'N == 64);"); }
+    if i == 5 { return copy(b"assert(M == 16 | M == 32 | M == 64);"); }
+    if i == 6 { return copy(b"match M {"); }
+    if i == 7 { return copy(b"assert(constraint((0 <= 56 - 'bottom_PAC_bit - 1 & 56 - 'bottom_PAC_bit - 1 < 64)));"); }
+    if i == 8 { return copy(b"assert(constraint((0 <= 64 - 'bottom_PAC_bit - 1 & 64 - 'bottom_PAC_bit - 1 < 64)));"); }
+    if i == 9 { return copy(b"assert(constraint((0 <= 'bottom_PAC_bit & 'bottom_PAC_bit <= 54)));"); }
+    if i == 10 { return copy(b"assert(constraint((0 <= 'ia_msb & 'ia_msb <= 55)));"); }
+    if i == 11 { return copy(b"assert(constraint((0 <= 'leafsize & 'leafsize <= 47 & 47 < 'N)));"); }
+    if i == 12 { return copy(b"assert(constraint(56 >= 'msb - 'lsb + 1 + 'descsizelog2));"); }
+    if i == 13 { return copy(b"assert(constraint((0 <= 'baselsb & 'baselsb <= 39)));"); }
+    if i == 14 { return copy(b"assert(constraint((0 <= 'indexlsb & 'indexlsb <= 'indexmsb & 'indexmsb < 32)));"); }
+    if i == 15 { return copy(b"assert(constraint((0 <= 'indexlsb & 'indexlsb <= 39)));"); }
+    if i == 16 { return copy(b"assert(constraint(40 >= 'indexmsb - 'indexlsb + 1 + 3));"); }
+    if i == 17 { return copy(b"assert(constraint('size - 1 < 32));"); }
+    if i == 18 { return copy(b"assert(M >= (1 << len));"); }
+    if i == 19 { return copy(b"assert(constraint('esize * div('M, 'esize) == 'M));"); }
+    None
+}
+
+// The name, the function with the text, and the letters of its clauses.
+fn entries() -> Option<Vec<Vec<u8>>> uses alloc {
+    split(b"FPInfinity FPInfinity a b,FPMaxNormal FPMaxNormal a b,FPZero FPZero a b,FPOne FPOne a b,FPTwo FPTwo a b,FPThree FPThree a b,FPOnePointFive FPOnePointFive a b,FPPointFive FPPointFive a b,FPDefaultNaN__1 FPDefaultNaN__1 a b,VFPExpandImm VFPExpandImm a b,FPRoundBase__1 FPRoundBase__1 a c,FPRoundIntN FPRoundIntN d,FPRecpX FPRecpX e,FPConvertNaN FPConvertNaN f g,FPRecipEstimate FPRecipEstimate e,FPRSqrtEstimate FPRSqrtEstimate e,Strip Strip h i,Auth Auth h i,AddPAC AddPAC h i j,StageOA StageOA k,AArch64_LeafBase AArch64_LeafBase l,AArch64_S1SLTTEntryAddress AArch64_S1SLTTEntryAddress m,AArch64_S2SLTTEntryAddress AArch64_S2SLTTEntryAddress m,AArch64_TTEntryAddress AArch64_TTEntryAddress m,AArch32_S1WalkLD AArch32_S1WalkLD n o p,AArch32_S2Walk AArch32_S2Walk n q p,execute_aarch32_instrs_CRC32_Op_A_txt execute_aarch32_instrs_CRC32_Op_A_txt r,execute_aarch64_instrs_integer_bitfield DecodeBitMasks s t,execute_aarch64_instrs_integer_logical_immediate DecodeBitMasks s t")
+}
+
+// Field k of a text with single spaces, as a range.
+fn field(s: &[u8], k: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] <= s.len(), None => true, }
+{
+    let mut from = 0usize;
+    for step in 0usize..k {
+        let gap = seek(&s,b" ",from);
+        if gap >= s.len() { return None; }
+        from = gap+1;
+    }
+    let to = seek(&s,b" ",from);
+    if from >= to || to > s.len() { return None; }
+    Some([from,to])
+}
+
+pub fn guard(i: usize) -> Option<Guard> {
+    let list = entries()?;
+    if i >= GUARDS || i >= list.len() { return None; }
+    guard_of(&list[i])
+}
+
+fn guard_of(line: &[u8]) -> Option<Guard> uses alloc
+    ensures match result { Some(g) => g.name.len() > 0, None => true, }
+{
+    let first = field(&line,0)?;
+    let second = field(&line,1)?;
+    let label = copy(&line[first[0]..first[1]])?;
+    let place = copy(&line[second[0]..second[1]])?;
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    for k in 2usize..6usize {
+        let range = match field(&line,k) { Some(r) => r, None => [line.len(),line.len()], };
+        let letter = range[0];
+        if letter >= line.len() { break; }
+        if line[letter] < 97 { return None; }
+        let part = clause((line[letter]-97) as usize)?;
+        let ready = vec_try_reserve(&mut texts,1);
+        if !ready { return None; }
+        vec_push(&mut texts,part);
+    }
+    if label.len() == 0 { return None; }
+    let made = Guard { name: label, place: place, texts: texts };
+    Some(made)
+}
+
+// The guard of a mangled function name, or GUARDS.
+fn guarded(list: &[Vec<u8>], who: &[u8]) -> usize {
+    if who.len() == 0 { return GUARDS; }
+    for i in 0usize..list.len() {
+        if i < GUARDS && begins(&list[i],&who[1..who.len()]) { return i; }
+    }
+    GUARDS
+}
+
+// Whether the first field of a line is a name.
+fn begins(line: &[u8], label: &[u8]) -> bool {
+    match field(&line,0) { Some(r) => equal(&line[r[0]..r[1]],&label), None => false, }
+}
+
+// The only definition `function name` in the Sail text, up to the next
+// line that starts with a closing brace.
+fn definition(sail: &[u8], label: &[u8]) -> Option<[usize;2]> uses alloc
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= sail.len(), None => true, }
+{
+    let head = concat(b"function ",&label)?;
+    let mut found = [0usize,0usize];
+    let mut met = false;
+    let mut at = 0usize;
+    while at < sail.len()
+        invariant found[0] <= found[1] && found[1] <= sail.len()
+        decreases sail.len()-at
+    {
+        let i = seek(&sail,&head,at);
+        if i < at || i >= sail.len() || sail.len()-i < head.len() { break; }
+        at = i+1;
+        let next = i+head.len();
+        if (i > 0 && sail[i-1] != 10) || (next < sail.len() && wordy(sail[next])) { continue; }
+        let shut = seek(&sail,b"\n}",next);
+        if shut >= sail.len() || sail.len()-shut < 2 || shut < i { continue; }
+        if met { return None; }
+        met = true;
+        found = [i,shut+2];
+        if shut > at { at = shut; }
+    }
+    if !met { return None; }
+    Some(found)
+}
+
+fn said(note: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+}
+
+// Check once that a guard has its text in the Sail source.
+fn confirmed(sail: &[u8], g: &Guard, note: &mut Vec<u8>) -> bool uses alloc {
+    match definition(&sail,&g.place) {
+        None => { said(&mut note,b"ambiguous Sail function "); said(&mut note,&g.place); false },
+        Some(r) => {
+            for i in 0usize..g.texts.len() {
+                if seek(&sail[r[0]..r[1]],&g.texts[i],0) >= r[1]-r[0] {
+                    said(&mut note,b"changed guard ");
+                    said(&mut note,&g.place);
+                    return false;
+                }
+            }
+            true
+        },
+    }
+}
+
+// The values of one operand: the ends and the distinct numbers.
+struct Extent {
+    any: bool,
+    low: BigInt,
+    high: BigInt,
+    seen: Pool,
+}
+
+fn extent() -> Extent uses alloc {
+    Extent { any: false, low: 0, high: 0, seen: pool() }
+}
+
+fn include(e: &mut Extent, n: BigInt) -> Option<()> uses alloc {
+    let key = format_integer(n)?;
+    let id = intern(&mut e.seen,&key)?;
+    if !e.any || n < e.low { e.low = n; }
+    if !e.any || n > e.high { e.high = n; }
+    e.any = true;
+    Some(())
+}
+
+// [least,greatest,number of values], with Python or JSON separators.
+fn describe(out: &mut Writer, e: &Extent, spaced: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let low = format_integer(e.low)?;
+    put(&mut out,&low);
+    if spaced { put(&mut out,b", "); } else { put(&mut out,b","); }
+    let high = format_integer(e.high)?;
+    put(&mut out,&high);
+    if spaced { put(&mut out,b", "); } else { put(&mut out,b","); }
+    number(&mut out,size(&e.seen) as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Add operand k of every tuple.
+fn gather(e: &mut Extent, t: &Tuples, k: usize) -> Option<()> uses alloc {
+    if t.width == 0 || k >= t.width { return None; }
+    // The position of the pair within its tuple.
+    let mut place = 0usize;
+    for i in 0usize..t.words.len()/2 {
+        if place == k { include(&mut e,whole(get(&t.words,2*i),get(&t.words,2*i+1)))?; }
+        place = if place < t.width-1 { place+1 } else { 0 };
+    }
+    Some(())
+}
+
+// The extent of every operand, null without a bound, and no operands for
+// a use that cannot take a value.
+fn ranges(t: &Tuples, spaced: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if !t.known {
+        if spaced { put(&mut out,b"None"); } else { put(&mut out,b"null"); }
+        return finish(out);
+    }
+    put(&mut out,b"[");
+    if t.words.len() > 0 {
+        for k in 0usize..t.width {
+            if k > 0 { if spaced { put(&mut out,b", "); } else { put(&mut out,b","); } }
+            let mut e = extent();
+            gather(&mut e,&t,k)?;
+            describe(&mut out,&e,spaced)?;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn settled(h: usize, t: &Tuples, narrow: bool) -> bool {
+    if !t.known || t.width == 0 || t.width > 1000000 || t.words.len() == 0 { return false; }
+    let stride = 2*t.width;
+    let mut at = 0usize;
+    while at < t.words.len()
+        decreases t.words.len()-at
+    {
+        if !within(h,&t.words,at,t.width,narrow) || t.words.len()-at < stride { return false; }
+        at += stride;
+    }
+    true
+}
+
+// Groups of texts with a sorted key.
+struct Groups {
+    keys: Pool,
+    items: Vec<Vec<u8>>,
+}
+
+fn enter(g: &mut Groups, first: &[u8], second: &[u8], item: &[u8]) -> Option<()> uses alloc {
+    let head = concat(&first,b"\0")?;
+    let key = concat(&head,&second)?;
+    let id = intern(&mut g.keys,&key)?;
+    if id != g.items.len() { return None; }
+    let text = copy(&item)?;
+    let ready = vec_try_reserve(&mut g.items,1);
+    if !ready { return None; }
+    vec_push(&mut g.items,text);
+    Some(())
+}
+
+// The items in the order of their keys, with commas between them.
+fn joined(out: &mut Writer, g: &Groups) -> Option<()> uses alloc {
+    let ids = ordered(&g.keys)?;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() || ids[i] >= g.items.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&g.items[ids[i]]);
+    }
+    Some(())
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let spelling = encode(&text)?;
+    put(&mut out,&spelling);
+    Some(())
+}
+
+// One function with the ranges of all its open uses of a helper.
+fn opened(helper: &[u8], who: &[u8], list: &[u8], g: &Guard) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"function\":");
+    quoted(&mut out,&who)?;
+    put(&mut out,b",\"helper\":");
+    quoted(&mut out,&helper)?;
+    put(&mut out,b",\"ranges\":[");
+    put(&mut out,&list);
+    put(&mut out,b"],\"sail\":");
+    quoted(&mut out,&g.place)?;
+    put(&mut out,b",\"text\":[");
+    for i in 0usize..g.texts.len() {
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&g.texts[i])?;
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn listed(who: &[u8], list: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    quoted(&mut out,&who)?;
+    put(&mut out,b":[");
+    put(&mut out,&list);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn tally(out: &mut Writer, key: &[u8], n: u64) uses alloc {
+    if n > 0 {
+        put(&mut out,&key);
+        number(&mut out,n);
+        put(&mut out,b",");
+    }
+}
+
+fn label(names: &mut Pool, line: &[u8]) -> Option<usize> uses alloc {
+    let r = field(&line,0)?;
+    let id = intern(&mut names,&line[r[0]..r[1]])?;
+    Some(id)
+}
+
+// The names of the guards that no use needed, as Python prints a list.
+fn spare(lines: &[Vec<u8>], used: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut names = pool();
+    for i in 0usize..lines.len() {
+        if i >= used.len() || used[i] == 0 {
+            let id = label(&mut names,&lines[i])?;
+        }
+    }
+    let ids = ordered(&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"'");
+        let label = entry(&names,get(&ids,i))?;
+        put(&mut out,&label);
+        put(&mut out,b"'");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn complete(used: &[u8]) -> bool {
+    for k in 0usize..used.len() { if used[k] == 0 { return false; } }
+    true
+}
+
+pub fn settle(p: &Program, s: &State, u: &Uses, sets: &Sets, sail: &[u8], narrow: bool,
+              updates: &[u8], undefined: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>>
+{
+    let list = helpers()?;
+    let lines = entries()?;
+    let mut used: Vec<u8> = vec_new();
+    for i in 0usize..lines.len() {
+        let ready = vec_try_reserve(&mut used,1);
+        if !ready { return None; }
+        vec_push(&mut used,0);
+    }
+    let mut open = Groups { keys: pool(), items: vec_new() };
+    let mut mixed = Groups { keys: pool(), items: vec_new() };
+    let mut bounds = Groups { keys: pool(), items: vec_new() };
+    let mut i = 0usize;
+    for h in 0usize..list.len() {
+        if h >= list.len() { return None; }
+        let helper = copy(&list[h])?;
+        let mut settled_uses = 0u64;
+        let mut guarded_uses = 0u64;
+        let mut open_uses = 0u64;
+        let mut first = extent();
+        let mut second = extent();
+        let mut width = 0usize;
+        for turn in 0usize..u.rows.len()/4 {
+            if i >= u.rows.len()/4 { break; }
+            if u.rows[4*i] != h { break; }
+            let f = u.rows[4*i+1];
+            let who = name(&p,f)?;
+            // The uses of a helper in one function are next to each other.
+            let mut group = writer();
+            let mut some = false;
+            let mut place = GUARDS;
+            for turn_in in 0usize..u.rows.len()/4 {
+                if i >= u.rows.len()/4 { break; }
+                if u.rows[4*i] != h || u.rows[4*i+1] != f { break; }
+                let from = u.rows[4*i+2];
+                let count = u.rows[4*i+3];
+                if from > u.polys.len() || count > u.polys.len()-from { return None; }
+                let t = joint(&s.table,&sets,&u.polys[from..from+count])?;
+                if settled_uses > 1000000000 || guarded_uses > 1000000000 || open_uses > 1000000000 { return None; }
+                if settled(h,&t,narrow) {
+                    settled_uses += 1;
+                    if t.width > 2 { return None; }
+                    width = t.width;
+                    gather(&mut first,&t,0)?;
+                    if t.width == 2 { gather(&mut second,&t,1)?; }
+                } else {
+                    if h == 15 { open_uses += 1; }
+                    else {
+                        if place == GUARDS { place = guarded(&lines,&who); }
+                        if place >= lines.len() || place >= used.len() {
+                            let text = ranges(&t,true)?;
+                            said(&mut note,b"unsettled operands ");
+                            said(&mut note,&helper);
+                            said(&mut note,b" in ");
+                            said(&mut note,&who);
+                            said(&mut note,b" ");
+                            said(&mut note,&text);
+                            return None;
+                        }
+                        if used[place] == 0 {
+                            let g = guard_of(&lines[place])?;
+                            let ok = confirmed(&sail,&g,&mut note);
+                            if !ok { return None; }
+                            used[place] = 1;
+                        }
+                        guarded_uses += 1;
+                    }
+                    if some { put(&mut group,b","); }
+                    some = true;
+                    let text = ranges(&t,false)?;
+                    put(&mut group,&text);
+                }
+                i += 1;
+            }
+            if some {
+                let texts = finish(group)?;
+                if h == 15 {
+                    let item = listed(&who,&texts)?;
+                    enter(&mut mixed,b"",&who,&item)?;
+                } else {
+                    if place >= lines.len() { return None; }
+                    let g = guard_of(&lines[place])?;
+                    let item = opened(&helper,&who,&texts,&g)?;
+                    enter(&mut open,&helper,&who,&item)?;
+                }
+            }
+        }
+        let mut item = writer();
+        quoted(&mut item,&helper)?;
+        put(&mut item,b":{");
+        tally(&mut item,b"\"bounded\":",settled_uses);
+        put(&mut item,b"\"domain\":");
+        if settled_uses == 0 { put(&mut item,b"null"); }
+        else {
+            put(&mut item,b"[");
+            describe(&mut item,&first,false)?;
+            if width == 2 { put(&mut item,b","); describe(&mut item,&second,false)?; }
+            put(&mut item,b"]");
+        }
+        if guarded_uses > 0 { put(&mut item,b",\"guarded\":"); number(&mut item,guarded_uses); }
+        if open_uses > 0 { put(&mut item,b",\"unsettled\":"); number(&mut item,open_uses); }
+        put(&mut item,b"}");
+        let text = finish(item)?;
+        enter(&mut bounds,b"",&helper,&text)?;
+    }
+    if i != u.rows.len()/4 { return None; }
+    if !complete(&used) {
+        let text = spare(&lines,&used)?;
+        said(&mut note,b"unused guards ");
+        said(&mut note,&text);
+        return None;
+    }
+    let mut unknown = 0u64;
+    for k in 0usize..sets.open.len() {
+        if unknown > 1000000000 { return None; }
+        if sets.open[k] == 1 { unknown += 1; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"functions\":");
+    number(&mut out,count(&p) as u64);
+    put(&mut out,b",\"guarded\":[");
+    joined(&mut out,&open)?;
+    put(&mut out,b"],\"helpers\":{");
+    joined(&mut out,&bounds)?;
+    put(&mut out,b"},\"solver\":{\"atoms\":");
+    number(&mut out,sets.order.len() as u64);
+    put(&mut out,b",\"rounds\":");
+    number(&mut out,sets.rounds as u64);
+    put(&mut out,b",\"unknown\":");
+    number(&mut out,unknown);
+    put(&mut out,b"},\"undefined\":");
+    put(&mut out,&undefined);
+    put(&mut out,b",\"unsettled\":{\"functions\":{");
+    joined(&mut out,&mixed)?;
+    put(&mut out,b"},\"helper\":");
+    quoted(&mut out,b"CONVERT_OF(lbits, sbits)")?;
+    put(&mut out,b"},\"updates\":");
+    put(&mut out,&updates);
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

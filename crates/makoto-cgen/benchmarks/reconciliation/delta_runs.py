@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Compare the deferred Makoto loop with per-row and deferred Rust totals."""
 import argparse
-from contextlib import redirect_stdout
 from dataclasses import replace
 import json
 from pathlib import Path
-import sys
 
 import delta
 import grouped_runs
@@ -13,7 +11,6 @@ import local_ref
 import mixes
 import paired_stats
 import room_chain
-import room_controls
 from run import check_timing
 
 
@@ -40,24 +37,6 @@ def primary(base):
     return fixture, body, meta
 
 
-def measure(base, folder):
-    fixture, body, meta = primary(base)
-    folder.mkdir()
-    for key, reference in REFERENCES.items():
-        (folder / "comparisons" / key).mkdir(parents=True)
-        edge = folder / "edges" / key
-        edge.mkdir(parents=True)
-        with redirect_stdout(sys.stderr):
-            room_controls.run(base, fixture, edge, reference=reference)
-    for label in room_chain.RUNS:
-        for key in REFERENCES if label == "first" else reversed(REFERENCES):
-            option = replace(fixture, reference=REFERENCES[key])
-            mixes.measure(base, folder / "comparisons" / key / label, meta["samples"], body, option)
-    for key, reference in REFERENCES.items():
-        room_chain.check(base, folder / "comparisons" / key / "chain", True,
-                         fixture=replace(fixture, reference=reference))
-
-
 def check(base, folder):
     result = grouped_runs.check(base, folder, fixture=delta.fixture(base),
                                 references=REFERENCES, mix_code=MIX_CODE, chain_code=CHAIN_CODE)
@@ -74,21 +53,17 @@ def check(base, folder):
     return result
 
 
-def matched(base, folder, *, fresh=False):
+def matched(base, folder):
     """Two chains and seven independent mixes with the same deferred Rust algorithm."""
     fixture, body, meta = primary(base)
     option = replace(fixture, reference=REFERENCES["delta"])
     samples = meta["samples"]
     slices, chain = folder / "slices", folder / "chain"
-    if fresh:
-        folder.mkdir()
     seen = set()
     paired_stats.read_blocks(base / "trials.csv", samples, seen=seen)
-    trials = room_chain.check(base, chain, measure=fresh, fixture=option, seen=seen)
+    trials = room_chain.check(base, chain, fixture=option, seen=seen)
     mixes.require(grouped_runs.rust_body(chain / "measure") == CHAIN_CODE["delta"],
                   "changed matched Rust chain")
-    if fresh:
-        mixes.measure(base, slices, samples, body, option)
     report, count = mixes.replay(slices, body, option, seen=seen)
     info = grouped_runs.load(slices)
     mixes.require(count == samples and info["cpu"] == trials["cpu"]
@@ -209,7 +184,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("primary", type=Path)
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--out", type=Path)
     mode.add_argument("--replay", type=Path)
     mode.add_argument("--harness", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--observations", type=Path, help=argparse.SUPPRESS)
@@ -235,11 +209,9 @@ if __name__ == "__main__":
         full = json.loads(args.full_report.read_bytes()) if args.full_report else None
         summary = dict(estimates=limits(json.loads(args.position_estimates.read_bytes())), full=full)
     elif args.matched_only:
-        summary = matched(args.primary, args.out or args.replay, fresh=args.out is not None)
+        summary = matched(args.primary, args.replay)
     else:
-        if args.out:
-            measure(args.primary, args.out)
-        summary = check(args.primary, args.out or args.replay)
+        summary = check(args.primary, args.replay)
     print(markdown(summary) if args.markdown else
           json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", end="")
     if args.require_faster and not summary["faster"]:

@@ -62,7 +62,9 @@ causes exit code 2 after writing the per-block results.
 ```sh
 work=$(mktemp -d)
 export KAMOTSU="$(command -v kamotsu)"
-python3.12 -OB formal/native/reconciliation/qualify_collected.py --consistency \
+sh formal/native/toolchain.sh --prepare snapshot "$work/driver"
+export MAKOTO_DRIVER="$work/driver"
+PYTHON=python3.12 sh formal/native/reconciliation/qualify_collected.sh --consistency \
   --evidence target/services-02 --output "$work/comparisons"
 ```
 
@@ -174,12 +176,15 @@ run="$e/niuepay-collected-arch"
 python3.12 -OB "$b/order_gate.py" "$run" "$run-rebuild" --samples 120 --require-faster
 ```
 
-For two new builds choose empty destinations under a fresh parent.
+For fresh blocks in both orders use the [Makoto driver](README.md#reproduce-locally).
+Each trial records the position of every arm, and the reader below weights
+all positions equally.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OB "$b/order_gate.py" "$work/original" "$work/rebuild" --samples 120 \
-  --measure --base "$e/niuepay-valid-first" --kernel "$e/niuepay-machine/collected/kernel.c"
+sh "$b/driver/study.sh" --samples 120 --references valid-first \
+  "$e/niuepay-machine/collected/kernel.c" "$work/study"
+python3.12 -OB "$b/paired_stats.py" --csv "$work/study/valid-first/first-mixes.csv" --markdown
 ```
 
 The [independent machine audit](../../../../formal/native/reconciliation/README.md#independent-arm64-qualification)

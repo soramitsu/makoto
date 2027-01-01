@@ -1,0 +1,466 @@
+use ml_hyper::{atanh, tanh};
+use ml_impute_chain::{chain, filled_table};
+use ml_impute_data::from_table;
+use ml_impute_pool::{Pooled, joint, pool, test};
+use ml_infer::{Alternative, Effect};
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_model_category::indicators;
+use ml_model_design::{Design, intercept, start};
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_stats::Estimate;
+use ml_vec::{filled, product, push, row_fits};
+
+// The design
+
+/// Column `j` of a matrix.
+fn column(x: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == x.rows,
+        Err(_) => true,
+    }
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if j >= x.cols {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(x.rows, 0.0)?;
+    read_column(&x.data, x.rows, x.cols, j, &mut out);
+    Ok(out)
+}
+
+fn codes(x: &[f64]) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, x[i] as% u32)?;
+    }
+    Ok(out)
+}
+
+fn design(x: &Matrix, levels: &[usize], predictors: &[usize]) -> Result<Design, Error>
+    uses alloc
+{
+    let mut d = start(x.rows);
+    intercept(&mut d)?;
+    for i in 0..predictors.len() {
+        let j = predictors[i];
+        let v = column(&x, j)?;
+        let k: usize = if j < levels.len() { levels[j] } else { 0 };
+        if k == 0 {
+            ml_model_design::linear(&mut d, &v, j)?;
+        } else {
+            let own = codes(&v)?;
+            indicators(&mut d, &own, j, k, Some(0))?;
+        }
+    }
+    Ok(d)
+}
+
+// The fits
+
+/// What is kept of the fit of a table.
+struct Fitted {
+    coefficients: Vec<f64>,
+    covariance: Vec<f64>,
+    df: f64,
+    /// Whether all coefficients are determined and the fit converged.
+    whole: bool,
+}
+
+fn all_finite(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if !is_finite(x[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fit_linear(x: &Matrix, y: &[f64], o: &ml_model_linear::Options) -> Result<Fitted, Error>
+    uses alloc
+{
+    let f = ml_model_linear::fit(&x, &y, &o)?;
+    let b = ml_vec::copied(&f.coefficients)?;
+    let v = ml_vec::copied(&f.covariance.data)?;
+    let whole = f.aliased.len() == 0 && all_finite(&b) && all_finite(&v);
+    Ok(Fitted { coefficients: b, covariance: v, df: f.statistics.residual_df, whole: whole })
+}
+
+fn fit_glm(x: &Matrix, y: &[f64], o: &ml_model_glm::Options) -> Result<Fitted, Error>
+    uses alloc
+{
+    let f = ml_model_glm::fit(&x, &y, &o)?;
+    let b = ml_vec::copied(&f.coefficients)?;
+    let v = ml_vec::copied(&f.covariance.data)?;
+    let whole = f.aliased.len() == 0 && f.converged && all_finite(&b) && all_finite(&v);
+    let df = if f.statistics.estimated { f.statistics.residual_df } else { INFINITY };
+    Ok(Fitted { coefficients: b, covariance: v, df: df, whole: whole })
+}
+
+/// Which of the two models is fitted.
+enum Model {
+    Linear(ml_model_linear::Options),
+    Glm(ml_model_glm::Options),
+}
+
+struct Collected {
+    terms: Vec<Term>,
+    estimates: Vec<f64>,
+    covariances: Vec<f64>,
+    df: f64,
+    failed: usize,
+}
+
+fn copy_terms(d: &Design) -> Result<Vec<Term>, Error>
+    uses alloc
+{
+    let mut out: Vec<Term> = vec_new();
+    for i in 0..d.terms.len() {
+        push(&mut out, d.terms[i])?;
+    }
+    Ok(out)
+}
+
+/// Fit table `t` and add its numbers.
+fn one_fit(
+    c: &Chain,
+    t: usize,
+    response: usize,
+    predictors: &[usize],
+    m: &Model,
+    w: &mut Collected,
+) -> Result<(), Error>
+    uses alloc
+{
+    let x = filled_table(&c, t)?;
+    let y = column(&x, response)?;
+    let d = design(&x, &c.data.levels, &predictors)?;
+    let z = ml_model_design::matrix(&d)?;
+    let r = match m {
+        Model::Linear(o) => fit_linear(&z, &y, &o),
+        Model::Glm(o) => fit_glm(&z, &y, &o),
+    };
+    let f = r?;
+    let p = d.terms.len();
+    if t == 0 {
+        w.terms = copy_terms(&d)?;
+    }
+    if f.df < w.df {
+        w.df = f.df;
+    }
+    if f.coefficients.len() != p {
+        return Err(Error::Shape);
+    }
+    ml_vec::extend(&mut w.estimates, &f.coefficients)?;
+    let square = p *% p;
+    if f.whole && f.covariance.len() == square {
+        return ml_vec::extend(&mut w.covariances, &f.covariance);
+    }
+    w.failed = w.failed +% 1;
+    let none = filled(square, NAN)?;
+    ml_vec::extend(&mut w.covariances, &none)
+}
+
+fn check_columns(c: &Chain, response: usize, predictors: &[usize], numbers: bool) -> Result<
+    (),
+    Error,
+> {
+    let p = c.data.levels.len();
+    if response >= p || (numbers && c.data.levels[response] > 0) {
+        return Err(Error::Domain);
+    }
+    for i in 0..predictors.len() {
+        if predictors[i] >= p || predictors[i] == response {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(())
+}
+
+fn collect(c: &Chain, response: usize, predictors: &[usize], m: &Model) -> Result<Collected, Error>
+    uses alloc
+{
+    let mut w = Collected {
+        terms: vec_new(),
+        estimates: vec_new(),
+        covariances: vec_new(),
+        df: INFINITY,
+        failed: 0,
+    };
+    for t in 0..c.options.tables {
+        one_fit(&c, t, response, &predictors, &m, &mut w)?;
+    }
+    Ok(w)
+}
+
+// The pooled numbers
+
+/// Element `(i, i)` of each matrix.
+fn variances(v: &[f64], tables: usize, p: usize, i: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for t in 0..tables {
+        let at = (t *% p +% i) *% p +% i;
+        if at >= v.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, v[at])?;
+    }
+    Ok(out)
+}
+
+fn no_fit(w: &mut Collected, estimates: Matrix, level: f64) -> PooledFit
+    uses alloc
+{
+    let terms = mem_replace(&mut w.terms, vec_new());
+    let covariances = mem_replace(&mut w.covariances, vec_new());
+    PooledFit {
+        terms: terms,
+        coefficients: vec_new(),
+        errors: vec_new(),
+        t: vec_new(),
+        df: vec_new(),
+        p_values: vec_new(),
+        lower: vec_new(),
+        upper: vec_new(),
+        level: level,
+        within: vec_new(),
+        between: vec_new(),
+        missing_information: vec_new(),
+        estimates: estimates,
+        covariances: covariances,
+        complete_df: w.df,
+        failed: w.failed,
+    }
+}
+
+/// A pooled coefficient without numbers.
+fn unknown(tables: usize) -> Pooled {
+    Pooled {
+        estimate: NAN,
+        error: NAN,
+        within: NAN,
+        between: NAN,
+        total: NAN,
+        df: NAN,
+        increase: NAN,
+        share: NAN,
+        missing_information: NAN,
+        tables: tables,
+    }
+}
+
+fn push_pooled(f: &mut PooledFit, p: Pooled) -> Result<(), Error>
+    uses alloc
+{
+    let t = p.estimate / p.error;
+    let reach = ml_model_inference::critical(f.level, p.df) * p.error;
+    push(&mut f.coefficients, p.estimate)?;
+    push(&mut f.errors, p.error)?;
+    push(&mut f.t, t)?;
+    push(&mut f.df, p.df)?;
+    push(&mut f.p_values, ml_model_inference::p_value(t, p.df))?;
+    push(&mut f.lower, p.estimate - reach)?;
+    push(&mut f.upper, p.estimate + reach)?;
+    push(&mut f.within, p.within)?;
+    push(&mut f.between, p.between)?;
+    push(&mut f.missing_information, p.missing_information)
+}
+
+fn pooled(c: &Chain, w: Collected, level: f64) -> Result<PooledFit, Error>
+    uses alloc
+{
+    let mut w = w;
+    let tables = c.options.tables;
+    let p = w.terms.len();
+    let df = w.df;
+    let numbers = mem_replace(&mut w.estimates, vec_new());
+    let estimates = ml_matrix::from_vec(numbers, tables, p)?;
+    let mut f = no_fit(&mut w, estimates, level);
+    for i in 0..p {
+        let b = column(&f.estimates, i)?;
+        let v = variances(&f.covariances, tables, p, i)?;
+        let one = if all_finite(&b) && all_finite(&v) {
+            pool(&b, &v, df)?
+        } else {
+            unknown(tables)
+        };
+        push_pooled(&mut f, one)?;
+    }
+    Ok(f)
+}
+
+fn analysed(
+    c: &Chain,
+    response: usize,
+    predictors: &[usize],
+    m: &Model,
+    level: f64,
+    numbers: bool,
+) -> Result<PooledFit, Error>
+    uses alloc
+{
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    check_columns(&c, response, &predictors, numbers)?;
+    let w = collect(&c, response, &predictors, &m)?;
+    pooled(&c, w, level)
+}
+
+pub fn linear(
+    c: &Chain,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_linear::Options,
+    level: f64,
+) -> Result<PooledFit, Error> {
+    let o = ml_model_linear::Options { tolerance: options.tolerance, weighting: options.weighting };
+    let m = Model::Linear(o);
+    analysed(&c, response, &predictors, &m, level, true)
+}
+
+pub fn glm(
+    c: &Chain,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_glm::Options,
+    level: f64,
+) -> Result<PooledFit, Error> {
+    let o = ml_model_glm::Options {
+        family: options.family,
+        link: options.link,
+        dispersion: options.dispersion,
+        tolerance: options.tolerance,
+        limit: options.limit,
+        dependence: options.dependence,
+    };
+    let m = Model::Glm(o);
+    analysed(&c, response, &predictors, &m, level, false)
+}
+
+pub fn linear_of_table(
+    t: &Table,
+    columns: &[usize],
+    settings: ChainOptions,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_linear::Options,
+    level: f64,
+) -> Result<PooledFit, Error> {
+    let d = from_table(&t, &columns)?;
+    let c = chain(&d, settings)?;
+    linear(&c, response, &predictors, &options, level)
+}
+
+pub fn glm_of_table(
+    t: &Table,
+    columns: &[usize],
+    settings: ChainOptions,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_glm::Options,
+    level: f64,
+) -> Result<PooledFit, Error> {
+    let d = from_table(&t, &columns)?;
+    let c = chain(&d, settings)?;
+    glm(&c, response, &predictors, &options, level)
+}
+
+// Several coefficients
+
+/// The rows and columns `which` of the matrix that begins at `first`.
+fn sub(v: &[f64], first: usize, p: usize, which: &[usize], out: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..which.len() {
+        for j in 0..which.len() {
+            let at = first +% which[i] *% p +% which[j];
+            if at >= v.len() || which[i] >= p || which[j] >= p {
+                return Err(Error::Domain);
+            }
+            push(&mut out, v[at])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn joint_test(f: &PooledFit, which: &[usize]) -> Result<Test, Error> {
+    let tables = f.estimates.rows;
+    let p = f.estimates.cols;
+    let mut v: Vec<f64> = vec_new();
+    let mut b: Vec<f64> = vec_new();
+    for t in 0..tables {
+        for i in 0..which.len() {
+            let at = t *% p +% which[i];
+            if which[i] >= p || at >= f.estimates.data.len() {
+                return Err(Error::Domain);
+            }
+            push(&mut b, f.estimates.data[at])?;
+        }
+        sub(&f.covariances, t *% p *% p, p, &which, &mut v)?;
+    }
+    let e = ml_matrix::from_vec(b, tables, which.len())?;
+    joint(&e, &v)
+}
+
+// Means and correlations
+
+fn check_number(c: &Chain, j: usize) -> Result<(), Error> {
+    if j >= c.data.levels.len() || c.data.levels[j] > 0 {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn mean(c: &Chain, j: usize, o: Options) -> Result<Test, Error> {
+    check_number(&c, j)?;
+    let n = c.data.x.rows as% f64;
+    let mut b: Vec<f64> = vec_new();
+    let mut v: Vec<f64> = vec_new();
+    for t in 0..c.options.tables {
+        let x = filled_table(&c, t)?;
+        let y = column(&x, j)?;
+        push(&mut b, ml_stats_moments::mean(&y)?)?;
+        push(&mut v, ml_stats_moments::variance(&y, Estimate::Sample)? / n)?;
+    }
+    let p = pool(&b, &v, n - 1.0)?;
+    let mut r = test(p, o)?;
+    r.first = c.data.x.rows;
+    Ok(r)
+}
+
+pub fn correlation(c: &Chain, a: usize, b: usize, o: Options) -> Result<Test, Error> {
+    check_number(&c, a)?;
+    check_number(&c, b)?;
+    let n = c.data.x.rows as% f64;
+    if !(n > 3.0) || !(f64_abs(o.null) < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut z: Vec<f64> = vec_new();
+    let mut v: Vec<f64> = vec_new();
+    for t in 0..c.options.tables {
+        let x = filled_table(&c, t)?;
+        let first = column(&x, a)?;
+        let second = column(&x, b)?;
+        push(&mut z, atanh(ml_stats_pearson::pearson(&first, &second)?))?;
+        push(&mut v, 1.0 / (n - 3.0))?;
+    }
+    let p = pool(&z, &v, INFINITY)?;
+    let mut own = o;
+    own.null = atanh(o.null);
+    let mut r = test(p, own)?;
+    r.first = c.data.x.rows;
+    r.estimate = tanh(r.estimate);
+    r.low = tanh(r.low);
+    r.high = tanh(r.high);
+    r.effect = r.estimate;
+    r.effect_kind = Effect::Correlation;
+    Ok(r)
+}

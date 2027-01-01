@@ -1,0 +1,219 @@
+// The caller checks the locked package before using these facts. The
+// compiler checks visibility and matching signatures. We still require a
+// distinct companion declaration for every public executable definition.
+use lex::skip;
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::ident;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+
+pub struct Declarations {
+    pub edges: Vec<u8>,
+    pub count: usize,
+    pub sealed: bool,
+}
+
+struct Imports {
+    names: Pool,
+    owners: Vec<usize>,
+}
+
+fn bindings() -> Imports uses alloc {
+    Imports { names: pool(), owners: vec_new() }
+}
+
+// An import in an implementation does not itself affect the interface.
+// Keep its owner for references made from the companion specification.
+fn imported(s: &[u8], start: usize, items: &mut Imports) -> Option<usize> uses alloc {
+    let owner = next(&s,start);
+    let sep = next(&s,owner);
+    if !ident(&s,owner) || at(&s,owner,b"std") || !at(&s,sep,b"::") { return None; }
+    let mut p = next(&s,sep);
+    let group = at(&s,p,b"{");
+    if group { p = next(&s,p); }
+    while p < s.len() {
+        if !ident(&s,p) { return None; }
+        let id = intern(&mut items.names,&s[p..end(&s,p)])?;
+        if id != items.owners.len() || !vec_try_reserve(&mut items.owners,1) { return None; }
+        vec_push(&mut items.owners,owner);
+        p = next(&s,p);
+        if !group { break; }
+        if at(&s,p,b",") { p = next(&s,p); }
+        else if !at(&s,p,b"}") { return None; }
+        if at(&s,p,b"}") { p = next(&s,p); break; }
+    }
+    if !at(&s,p,b";") { return None; }
+    Some(next(&s,p))
+}
+
+// Match only top-level public fn items. A pub spec fn is a logical
+// definition, and a test or a private helper needs no sealed contract.
+fn collect(s: &[u8], items: &mut Imports, types: &mut Pool) -> Option<Pool> uses alloc {
+    if !lex::valid_source(&s) { return None; }
+    let mut names = pool();
+    let mut p = skip(&s,0);
+    let mut test = false;
+    while p < s.len() {
+        if at(&s,p,b"#") {
+            let left = next(&s,p);
+            if !at(&s,left,b"[") { return None; }
+            if at(&s,next(&s,left),b"test") { test = true; }
+            let close = tokens::closing(&s,left);
+            if close >= s.len() { return None; }
+            // These derives implicitly carry the comparison library.
+            // Its manifest is outside the seed resolver's source log.
+            let mut token = next(&s,left);
+            if at(&s,token,b"derive") {
+                while token < close {
+                    if at(&s,token,b"Eq") || at(&s,token,b"Clone") { return None; }
+                    token = next(&s,token);
+                }
+            }
+            p = next(&s,close);
+            continue;
+        }
+        if at(&s,p,b"use") {
+            p = imported(&s,p,&mut items)?;
+            continue;
+        }
+        let public = at(&s,p,b"pub");
+        if public { p = next(&s,p); }
+        if at(&s,p,b"partial") { p = next(&s,p); }
+        if at(&s,p,b"impl") || at(&s,p,b"trait") { return None; }
+        let function = at(&s,p,b"fn");
+        if function || at(&s,p,b"enum") || at(&s,p,b"struct") || at(&s,p,b"type") {
+            let name = next(&s,p);
+            let after = next(&s,name);
+            if !ident(&s,name) || at(&s,after,b"<") || (function && !at(&s,after,b"(")) { return None; }
+            if !function { let id = intern(&mut types,&s[name..end(&s,name)])?; }
+            if function && public && !test {
+                let prior = size(&names);
+                if intern(&mut names,&s[name..end(&s,name)])? != prior { return None; }
+            }
+        } else if public && !at(&s,p,b"spec") && !at(&s,p,b"const") { return None; }
+        test = false;
+        if tokens::opener(&s,p) {
+            p = tokens::closing(&s,p);
+            if p >= s.len() { return None; }
+        }
+        p = next(&s,p);
+    }
+    Some(names)
+}
+
+// Primitive MIN/MAX constants have no defining module.
+fn primitive(s: &[u8], p: usize) -> bool {
+    at(&s,p,b"u8") || at(&s,p,b"u16") || at(&s,p,b"u32") || at(&s,p,b"u64")
+        || at(&s,p,b"u128") || at(&s,p,b"usize") || at(&s,p,b"i8")
+        || at(&s,p,b"i16") || at(&s,p,b"i32") || at(&s,p,b"i64") || at(&s,p,b"i128")
+}
+
+fn known(names: &Pool, s: &[u8], p: usize) -> bool {
+    match locate(&names,&s[p..end(&s,p)]) { Some(_) => true, None => false, }
+}
+
+// The left side of Type::Variant names a type, whereas module::item
+// names a module. Use the complete linked module set to disambiguate
+// and refuse a collision. An imported type depends on its owner.
+fn qualified(body: &[u8], s: &[u8], p: usize, items: &Imports, other: &Imports,
+             types: &Pool, linked: &Pool, modules: &mut Pool) -> Option<()> uses alloc {
+    let member = next(&s,next(&s,p));
+    if primitive(&s,p) {
+        if !at(&s,member,b"MIN") && !at(&s,member,b"MAX") { return None; }
+        return Some(());
+    }
+    if at(&s,p,b"Seq") && at(&s,member,b"empty") { return Some(()); }
+    if !ident(&s,p) || at(&s,p,b"std") { return None; }
+    let stop = end(&s,p);
+    if known(&types,&s,p) || known(&other.names,&s,p) || known(&items.names,&s,p) {
+        if size(&linked) == 0 || known(&linked,&s,p) { return None; }
+        match locate(&items.names,&s[p..stop]) {
+            Some(i) => {
+                let start = items.owners[i];
+                let id = intern(&mut modules,&body[start..end(&body,start)])?;
+            },
+            None => {},
+        }
+    } else {
+        if size(&linked) != 0 && !known(&linked,&s,p) { return None; }
+        let id = intern(&mut modules,&s[p..stop])?;
+    }
+    Some(())
+}
+
+// Inspect nested clauses and examples too. The compiler's lexer skips
+// comments and makes each string or byte literal a single token.
+fn dependencies(body: &[u8], s: &[u8], items: &Imports, other: &Imports,
+                types: &Pool, linked: &Pool) -> Option<Vec<u8>> uses alloc {
+    let mut modules = pool();
+    let mut prev = s.len();
+    let mut p = skip(&s,0);
+    let mut pattern = false;
+    let mut from_body = false;
+    while p < s.len() {
+        let step = next(&s,p);
+        if at(&s,p,b"match") { pattern = true; }
+        if at(&s,p,b"use") {
+            // Every imported symbol is a reference even when unused.
+            // The group and its terminator were validated in collect.
+            let id = intern(&mut modules,&s[step..end(&s,step)])?;
+            while p < s.len() && !at(&s,p,b";") { p = next(&s,p); }
+            prev = p;
+            p = next(&s,p);
+            continue;
+        } else if at(&s,step,b"::") {
+            if at(&s,prev,b"::") { return None; }
+            qualified(&body,&s,p,&items,&other,&types,&linked,&mut modules)?;
+        } else if items.owners.len() > 0 && ident(&s,p) && !at(&s,prev,b"::") && !at(&s,prev,b".") {
+            match locate(&items.names,&s[p..end(&s,p)]) {
+                Some(i) => {
+                    // Without the full binding table a shadowed import
+                    // cannot be distinguished from a local in a pattern.
+                    if at(&s,step,b":") || at(&s,step,b"in") || at(&s,prev,b"let") || at(&s,prev,b"mut")
+                        || at(&s,prev,b"exists") || at(&s,prev,b"forall") { return None; }
+                    from_body = true;
+                    let start = items.owners[i];
+                    let id = intern(&mut modules,&body[start..end(&body,start)])?;
+                },
+                None => {},
+            }
+        }
+        prev = p;
+        p = step;
+    }
+    if pattern && from_body { return None; }
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..size(&modules) {
+        let name = std::byte_pool::entry(&modules,i)?;
+        if i != 0 { std::byte_writer::put(&mut out,b" "); }
+        std::byte_writer::put(&mut out,&name);
+    }
+    std::byte_writer::finish(out)
+}
+
+pub fn inspect_linked(body: &[u8], contract: &[u8], linked: &Pool) -> Option<Declarations> uses alloc {
+    let mut types = pool();
+    let mut items = bindings();
+    let executable = collect(&body,&mut items,&mut types)?;
+    let mut other = bindings();
+    let declared = collect(&contract,&mut other,&mut types)?;
+    for i in 0usize..size(&declared) {
+        let name = std::byte_pool::entry(&declared,i)?;
+        let found = locate(&executable,&name)?;
+    }
+    let count = size(&executable);
+    let edges = dependencies(&body,&contract,&items,&other,&types,&linked)?;
+    Some(Declarations { edges: edges, count: count, sealed: count == size(&declared) })
+}
+
+// A standalone scan cannot distinguish a qualified type from a module
+// with that spelling. Refuse those references until the graph is known.
+pub fn inspect(body: &[u8], contract: &[u8]) -> Option<Declarations> uses alloc {
+    let empty = pool();
+    inspect_linked(&body,&contract,&empty)
+}

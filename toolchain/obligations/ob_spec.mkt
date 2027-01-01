@@ -1,0 +1,127 @@
+// Spec functions as terms.
+use core_ids::CLAUSE_PROP;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALDECL_TY;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use image::get;
+use image::item;
+use image::len;
+use ob_render::Env;
+use ob_render::FUEL;
+use ob_render::carrier_of;
+use ob_render::datum;
+use ob_render::default_term;
+use ob_render::is_bool;
+use ob_render::proposition;
+use ob_render::render;
+use ob_render::wf;
+use ob_term::CDITE;
+use ob_term::DITE;
+use ob_term::PROP_C;
+use ob_term::binder;
+use ob_term::binder_named;
+use ob_term::conj;
+use ob_term::conj_keep;
+use ob_term::decidable;
+use ob_term::is_true;
+use ob_term::leaf;
+use ob_term::mk4;
+use ob_term::mk5;
+use ob_term::no;
+use ob_term::push;
+use ob_term::t1;
+use ob_term::var;
+use ob_world::Pair;
+use ob_world::World;
+use ob_world::shape;
+use ob_world::table;
+use ob_world::version;
+
+// The checked parts of a spec function. `params` receives a binder, a
+// carrier and a type for each parameter, `env` the scope of its body.
+pub fn definition(w: &mut World, f: u64, env: &mut Env, params: &mut Vec<u64>) -> Option<Pair> uses alloc {
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let locals = get(&w.p,f,SPECFN_LOCALS);
+    let ps = get(&w.p,f,SPECFN_PARAMS);
+    let size = len(&w.p,locals);
+    let at = table(&mut w,size);
+    env.cur = at;
+    env.prior = at;
+    env.size = size;
+    for i in 0usize..len(&w.p,ps) {
+        let id = item(&w.p,ps,i);
+        if id >= len(&w.p,locals) as u64 { shape(&mut w,span,b"spec function parameter out of range"); return None; }
+        let d = item(&w.p,locals,id as usize);
+        let origin = get(&w.p,d,LOCALDECL_ORIGIN);
+        let ty = get(&w.p,d,LOCALDECL_TY);
+        let label = version(&mut w,origin,0,span)?;
+        let b = binder_named(label,&mut w.t);
+        let x = var(b,&mut w.t);
+        w.heap[at+(id as usize)] = x;
+        let c = carrier_of(&mut w,ty,span)?;
+        push(&mut params,b);
+        push(&mut params,c);
+        push(&mut params,ty);
+    }
+    let ret = get(&w.p,f,SPECFN_RET);
+    let boolean = is_bool(&w,ret);
+    let mut kc = leaf(PROP_C,&mut w.t);
+    if !boolean { kc = carrier_of(&mut w,ret,span)?; }
+    let source = get(&w.p,f,SPECFN_BODY);
+    if get(&w.p,f,SPECFN_RECURSIVE) == 0 {
+        let body = render(&mut w,&mut env,source,boolean,FUEL)?;
+        let out = Pair { a: kc, b: body };
+        return Some(out);
+    }
+    env.rec = true;
+    let body = render(&mut w,&mut env,source,boolean,FUEL)?;
+    env.rec = false;
+    let mut parts: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i+2 < params.len() {
+        let x = var(params[i],&mut w.t);
+        let part = wf(&mut w,params[i+2],x,0,span,FUEL)?;
+        push(&mut parts,part);
+        i += 3;
+    }
+    let mut d = conj(&parts,&mut w.t);
+    let needs = get(&w.p,f,SPECFN_REQUIRES);
+    if len(&w.p,needs) > 0 {
+        let mut all: Vec<u64> = vec_new();
+        if !is_true(&w.t,d) { push(&mut all,d); }
+        for k in 0usize..len(&w.p,needs) {
+            let prop = get(&w.p,item(&w.p,needs,k),CLAUSE_PROP);
+            let c = proposition(&mut w,&mut env,prop)?;
+            push(&mut all,c);
+        }
+        d = conj_keep(&all,&mut w.t);
+    }
+    let mut other = no(&mut w.t);
+    if !boolean { other = default_term(&mut w,ret,span,FUEL)?; }
+    let g = binder(b"g0",&mut w.t);
+    let mut r = 0u64;
+    if decidable(&w.t,d,FUEL) { r = mk4(DITE,g,d,body,other,&mut w.t); }
+    else { r = mk5(CDITE,kc,g,d,body,other,&mut w.t); }
+    let out = Pair { a: kc, b: r };
+    Some(out)
+}
+
+// `(m + 1).toNat` for each component of the measure.
+pub fn components(w: &mut World, f: u64, env: &mut Env) -> Option<Vec<u64>> uses alloc {
+    let steps = get(&w.p,f,SPECFN_DECREASES);
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,steps) {
+        let m = item(&w.p,steps,i);
+        let t = datum(&mut w,&mut env,m)?;
+        push(&mut out,t1(b"(. (+ $0 1) toNat)",t,&mut w.t));
+    }
+    Some(out)
+}
+

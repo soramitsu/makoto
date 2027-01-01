@@ -1,0 +1,78 @@
+use ml_error::Error;
+use ml_infer::{Options, Test};
+
+/// The test of McNemar: whether two yes-or-no measurements of the same units have the same
+/// probability of yes.
+///
+/// `both` units have yes twice, `first_only` and `second_only` once, and `neither` never. The
+/// units with the same answer twice say nothing about a difference. Under the hypothesis each of
+/// the `m = first_only + second_only` others is as probable in one of the two groups as in the
+/// other.
+///
+/// - `statistic` is `first_only`. `Greater` means that yes is more probable in the first
+///   measurement.
+/// - The probability is the exact one of the binomial distribution for `m` trials with the
+///   probability 1/2, at every size. For `TwoSided` it is twice the smaller tail, at most 1. For
+///   `Asymptotic` it comes from the normal distribution for `first_only` with the mean `m / 2` and
+///   the variance `m / 4`, and with `o.continuity` a correction of 1/2. The square of its `z` is
+///   `(first_only - second_only)^2 / m`, or `(|first_only - second_only| - 1)^2 / m` with the
+///   correction. `caution` is then `SmallSample` for `m < 25`.
+/// - `effect` is `first_only / second_only`, the ratio of odds for the same unit. It is infinite
+///   without units in `second_only`, and a NaN when `m = 0`. Then the probability is 1.
+/// - `estimate` is the difference of the two shares of yes, `(first_only - second_only) / n` for
+///   all `n` units. The interval has the differences `d` that the score test does not reject:
+///   the distance of `first_only - second_only` from `n d`, in units of its standard deviation
+///   under the most probable parameters with that difference, is at most the quantile of the
+///   normal distribution. For `d = 0` this is the test above for `Asymptotic` without the
+///   correction. The exact test can therefore disagree with the interval. It holds the true
+///   difference with about the probability `o.level`, a limit for many units.
+/// - `first` and `second` are `n`. `o.null` is ignored.
+///
+/// `Error::Domain` without units, and `Error::Limit` from 2^32 units on.
+pub fn mcnemar(
+    both: usize,
+    first_only: usize,
+    second_only: usize,
+    neither: usize,
+    o: Options,
+) -> Result<Test, Error>;
+
+/// McNemar's test with a power-divergence interval in place of the score interval.
+/// The new interval inverts the signed square root of the power divergence with exponent
+/// 1/2 between the table and the maximum likelihood fit constrained to each proposed
+/// difference. For observed and fitted counts O and E, it is (8/3) sum O (sqrt(O/E) - 1),
+/// with zero terms when O is zero. The quantile comes from the standard normal distribution.
+/// This is an approximate interval even when the probability of the test is exact.
+/// All fields other than `low` and `high` agree with `mcnemar`.
+pub fn mcnemar_power(
+    both: usize,
+    first_only: usize,
+    second_only: usize,
+    neither: usize,
+    o: Options,
+) -> Result<Test, Error>;
+
+/// The power-divergence interval with an additional binomial limit on two faces of the table.
+/// Let U be the Clopper–Pearson upper limit for first-only among all units, using the same
+/// tail probability. With no second-only observations, the upper end is at least U. With
+/// no concordant pairs, it is at least 2 U - 1. Apply the reflected rules to the lower end.
+/// These limits can widen the interval considerably near a difference of 1 or -1.
+/// Coverage of the resulting interval is still approximate. All other fields and errors
+/// agree with `mcnemar_power`.
+pub fn mcnemar_boundary(
+    both: usize,
+    first_only: usize,
+    second_only: usize,
+    neither: usize,
+    o: Options,
+) -> Result<Test, Error>;
+
+/// The same as `mcnemar` from two lists of codes, 0 for no and 1 for yes, with one element for each unit.
+/// `Error::Shape` for lists of different lengths, and `Error::Domain` for another code.
+pub fn mcnemar_of_codes(first: &[usize], second: &[usize], o: Options) -> Result<Test, Error>;
+
+/// The same without the units that have a code above 1 in either list. `missing` counts them.
+pub fn mcnemar_of_codes_present(first: &[usize], second: &[usize], o: Options) -> Result<
+    Test,
+    Error,
+>;

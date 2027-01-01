@@ -1,0 +1,96 @@
+// Compact signature frames and their decoded bytes. Each line holds a frame
+// and the 64 signature bytes, or a minus sign where the frame is invalid.
+// The recorded digest of the output also catches a line lost to a failed
+// allocation.
+mod reference;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// The fixed-width count, then a marker of one before each byte.
+fn encode(signature: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    reference::compact(&mut out, (8 + 2 * signature.len()) as u64);
+    reference::little(&mut out, signature.len() as u64, 8);
+    for i in 0usize..signature.len() {
+        let pair: [u8; 2] = [1, signature[i]];
+        put(&mut out, &pair);
+    }
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn emit(out: &mut Writer, wire: &[u8], answer: &[u8]) uses io, alloc {
+    reference::field(&mut out, &wire);
+    put(&mut out, b" ");
+    reference::field(&mut out, &answer);
+    put(&mut out, b"\n");
+    reference::flush(&mut out);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut out = writer();
+    let mut original = [0u8; 64];
+    let mut reversed = [0u8; 64];
+    for i in 0usize..64 {
+        original[i] = ((157 * i + 3) % 256) as u8;
+        reversed[63 - i] = original[i];
+    }
+    let zero = [0u8; 128];
+    let ones = [255u8; 64];
+    let wire = encode(&original);
+    if wire.len() != 138 { return 1; }
+    let blank = encode(&zero[0..64]);
+    emit(&mut out, &blank, &zero[0..64]);
+    emit(&mut out, &wire, &original);
+    let full = encode(&ones);
+    emit(&mut out, &full, &ones);
+    let turned = encode(&reversed);
+    emit(&mut out, &turned, &reversed);
+    let sizes: [usize; 7] = [0, 1, 59, 60, 63, 65, 128];
+    for i in 0usize..7 {
+        let short = encode(&zero[0..sizes[i]]);
+        emit(&mut out, &short, b"");
+    }
+    for n in 0usize..138 { emit(&mut out, &wire[0..n], b""); }
+    let mut longer = [0u8; 139];
+    for i in 0usize..138 { longer[i] = wire[i]; }
+    emit(&mut out, &longer, b"");
+    // The same value in a length prefix that is not minimal.
+    longer[0] = 0x88;
+    longer[1] = 0x81;
+    for i in 2usize..138 { longer[i + 1] = wire[i]; }
+    longer[2] = 0;
+    emit(&mut out, &longer, b"");
+    // Changes to the outer length or the fixed count invalidate the record.
+    let mut damaged = [0u8; 138];
+    for i in 0usize..138 { damaged[i] = wire[i]; }
+    let masks: [u8; 2] = [1, 128];
+    for i in 0usize..10 {
+        for j in 0usize..2 {
+            damaged[i] = wire[i] ^ masks[j];
+            emit(&mut out, &damaged, b"");
+        }
+        damaged[i] = wire[i];
+    }
+    let markers: [u8; 4] = [0, 2, 128, 255];
+    for i in 0usize..64 {
+        for j in 0usize..4 {
+            damaged[10 + 2 * i] = markers[j];
+            emit(&mut out, &damaged, b"");
+        }
+        damaged[10 + 2 * i] = 1;
+        // Each value byte is opaque and must be preserved, high bits included.
+        let mut changed = [0u8; 64];
+        for j in 0usize..64 { changed[j] = original[j]; }
+        changed[i] = original[i] ^ 128;
+        let framed = encode(&changed);
+        emit(&mut out, &framed, &changed);
+    }
+    0
+}

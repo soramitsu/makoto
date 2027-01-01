@@ -1,0 +1,189 @@
+use ml_model_deviance::Dispersion;
+use ml_model_family::{Family, Link};
+use ml_model_glm::{Glm, Separation, fit_weighted, predict};
+
+fn print_table(name: &[u8], v: &[f64], rows: usize, cols: usize)
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(rows as u64);
+    print_str(" ");
+    print_uint(cols as u64);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(v[i]));
+    }
+    println();
+}
+
+fn print_matrix(name: &[u8], m: &Matrix)
+    uses io
+{
+    print_table(&name, &m.data, m.rows, m.cols);
+}
+
+fn print_vector(name: &[u8], v: &[f64])
+    uses io
+{
+    print_table(&name, &v, v.len(), 1);
+}
+
+fn print_indices(name: &[u8], v: &[usize])
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(v[i] as u64);
+    }
+    println();
+}
+
+fn print_count(name: &[u8], v: u64)
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(v);
+    println();
+}
+
+fn family_code(family: Family) -> u64 {
+    match family {
+        Family::Gaussian => 0,
+        Family::Binomial => 1,
+        Family::Poisson => 2,
+        Family::Gamma => 3,
+    }
+}
+
+fn link_code(link: Link) -> u64 {
+    match link {
+        Link::Identity => 0,
+        Link::Log => 1,
+        Link::Logit => 2,
+        Link::Probit => 3,
+        Link::Cloglog => 4,
+        Link::Inverse => 5,
+        Link::Sqrt => 6,
+    }
+}
+
+fn separation_code(s: Separation) -> u64 {
+    match s {
+        Separation::Absent => 0,
+        Separation::Quasi => 1,
+        Separation::Complete => 2,
+    }
+}
+
+fn dispersion_code(d: Dispersion) -> u64 {
+    match d {
+        Dispersion::Usual => 0,
+        Dispersion::Pearson => 1,
+        Dispersion::Known(_) => 2,
+    }
+}
+
+/// A dispersion that is known, and 1 for the others.
+fn known(d: Dispersion) -> f64 {
+    match d {
+        Dispersion::Known(v) => v,
+        _ => 1.0,
+    }
+}
+
+fn number(on: bool) -> f64 {
+    if on { 1.0 } else { 0.0 }
+}
+
+fn print_statistics(f: &Glm)
+    uses io
+{
+    let s = f.statistics;
+    let v = [
+        s.observations as% f64,
+        s.rank as% f64,
+        s.residual_df,
+        number(s.centred),
+        s.deviance,
+        s.null_deviance,
+        s.null_df,
+        s.pearson,
+        s.dispersion,
+        s.log_likelihood,
+        s.aic,
+        s.bic,
+    ];
+    print_vector("statistics", &v);
+}
+
+/// The elements that are not 0 or 1 become 0.25 more in every third place.
+fn disturb(a: &mut [f64]) {
+    for i in 0..a.len() {
+        if a[i] != 0.0 && a[i] != 1.0 && i % 3 == 0 {
+            a[i] = a[i] + 0.25;
+        }
+    }
+}
+
+pub fn show(
+    name: &[u8],
+    parameter: u64,
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    o: Options,
+) -> Result<(), Error> {
+    print_str("case ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(parameter);
+    println();
+    print_matrix("x", &x);
+    print_vector("y", &y);
+    print_vector("offset", &offset);
+    print_count("family", family_code(o.family));
+    print_count("link", link_code(o.link));
+    print_count("scatter", dispersion_code(o.dispersion));
+    let phi = [known(o.dispersion)];
+    print_vector("known", &phi);
+    let f = fit_weighted(&x, &y, &weights, &offset, &o)?;
+    print_count("estimated", if f.statistics.estimated { 1 } else { 0 });
+    print_vector("w", &f.weights);
+    print_vector("coefficients", &f.coefficients);
+    print_vector("errors", &f.errors);
+    print_vector("ratios", &f.ratios);
+    print_indices("kept", &f.kept);
+    print_indices("aliased", &f.aliased);
+    print_matrix("aliases", &f.aliases);
+    print_indices("basis_kept", &f.basis.kept);
+    print_vector("basis_coefficients", &f.basis.coefficients);
+    print_matrix("directions", &f.basis.directions);
+    print_matrix("covariance", &f.covariance);
+    print_vector("linear", &f.linear);
+    print_vector("fitted", &f.fitted);
+    print_vector("residuals", &f.residuals);
+    print_vector("pearson", &f.pearson);
+    print_vector("deviances", &f.deviances);
+    print_vector("leverage", &f.leverage);
+    print_statistics(&f);
+    print_count("separation", separation_code(f.separation));
+    print_count("converged", if f.converged { 1 } else { 0 });
+    print_count("iterations", f.iterations as u64);
+    print_count("halvings", f.halvings as u64);
+    let mut points = ml_matrix::copied(&x)?;
+    disturb(&mut points.data);
+    let p = predict(&f, &points, &offset)?;
+    print_matrix("points", &points);
+    print_vector("points_linear", &p.linear);
+    print_vector("points_linear_error", &p.linear_error);
+    print_vector("points_mean", &p.mean);
+    print_vector("points_mean_error", &p.mean_error);
+    Ok(())
+}

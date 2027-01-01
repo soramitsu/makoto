@@ -12,12 +12,13 @@ From the Makoto checkout, build the compiler, then emit and link the library on
 Apple Silicon with the signed Norito source checkout present at `libraries/norito`.
 
 ```sh
-cargo build --release --locked --offline -p makotoc
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 pkg=examples/norito/native_string
 out=target/norito-string-public
 mkdir -p "$out"
-target/release/makotoc emit-c --release --library "$pkg" > "$out/library.c"
-target/release/makotoc emit-c --header "$pkg" > "$out/library.h"
+target/makoto/bin/makotoc emit-c --release --library "$pkg" > "$out/library.c"
+target/makoto/bin/makotoc emit-c --header "$pkg" > "$out/library.h"
 cc -std=c11 -O3 -fwrapv -fno-strict-aliasing -fno-builtin -D_FORTIFY_SOURCE=0 \
    -Wall -Wextra -Werror -Wno-infinite-recursion -dynamiclib -Wl,-no_fixup_chains \
    -Wl,-install_name,@rpath/libnorito_string.dylib "$out/library.c" -o "$out/libnorito_string.dylib"

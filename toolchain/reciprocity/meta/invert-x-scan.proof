@@ -1,0 +1,43 @@
+; Pure continuation used to state the next loop obligation.
+(def XzNeed (-> Prop CxCmd)
+  (fn goal Prop h RwAddr b BiI ok CxEnd no CxFail trap Prop goal))
+(def XzStop (-> MsWord MsWord SpRelation)
+  (fn u MsWord v MsWord x MsWord y MsWord (And (McWordEq x u) (McWordEq y v))))
+(type XzLoop (-> BiI MsWord MsWord Prop))
+(def XzIter (-> BiI BiI BiI RwAddr JwIndex JzAddr JzSize BiI
+               MsWord MsWord XzLoop BiI MsWord MsWord CxCmd)
+  (fn limit BiI left BiI right BiI word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+      u MsWord v MsWord P XzLoop i BiI x MsWord y MsWord
+    (let done (fn s MsWord t MsWord (XzNeed (XzStop u v s t)))
+    (let advance (fn s MsWord t MsWord
+          (CxIf (McWordEq s t) (done s t) (XzNeed (P (BiS i) s t))))
+    (let read (XzPair Pk1 idx addr len max x y advance)
+      (CxIf (BiLt i limit)
+        (XzGate left right word idx addr len x y read (done x y))
+        (done x y)))))))
+; The first loop neither writes nor charges. All checks read h.
+; Both registers are observable when the loop exits.
+(def XzScan (-> BiI BiI BiI BiI RwAddr JwIndex JzAddr JzSize BiI
+               RwAddr BiI MsWord MsWord MsWord MsWord Prop)
+  (fn start BiI limit BiI left BiI right BiI word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+      h RwAddr b BiI a MsWord v MsWord s MsWord t MsWord
+    (Pi P XzLoop (-> (Pi i BiI x MsWord y MsWord
+          (-> (CxOk (XzIter limit left right word idx addr len max s t P i x y) h b (CxExit h b McZero))
+              (P i x y))) (P start a v)))))
+
+; If the returned registers agree, a stop without any more loads
+; is the empty chain. This also handles a break on a non-APP tag.
+(thm XzHalt
+  (Pi word RwAddr idx JwIndex addr JzAddr h RwAddr u MsWord v MsWord x MsWord y MsWord
+      (-> (McWordEq u v)
+          (XzStop u v x y)
+          (XzChain word idx addr h u x y)))
+  (fn word RwAddr idx JwIndex addr JzAddr h RwAddr u MsWord v MsWord x MsWord y MsWord
+    (fn eq (McWordEq u v)
+        end (XzStop u v x y)
+      (let A (XzChain word idx addr h u)
+      (let base (fn P SpRelation start (P u u) step (XzPush word idx addr h P) start)
+        (end (A x y)
+          (fn l (McWordEq x u) r (McWordEq y v)
+            (McBack x u l (fn z MsWord (A z y))
+              (McBack y v r (A u) (eq (A u) base))))))))))

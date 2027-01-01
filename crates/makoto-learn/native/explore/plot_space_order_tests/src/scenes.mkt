@@ -1,0 +1,305 @@
+use ml_draw::{chance, uniform_between};
+use ml_random::{Rng, below, seeded};
+use ml_space_facet::{add, join_last, no_facets, place};
+use ml_trig::{cos, sin};
+
+pub fn bits(b: &mut Buffer, x: f64) {
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+/// A view: a turn about the upright axis, a tilt, and a vanishing point or none.
+#[derive(Copy)]
+struct View {
+    ca: f64,
+    sa: f64,
+    ce: f64,
+    se: f64,
+    /// The distance of the eye, or 0 for a parallel projection.
+    far: f64,
+    scale: f64,
+}
+
+fn view(r: &mut Rng) -> View {
+    let a = uniform_between(&mut r, 0.0, 6.28);
+    let e = uniform_between(&mut r, -1.5, 1.5);
+    let near = chance(&mut r, 0.5);
+    View {
+        ca: cos(a),
+        sa: sin(a),
+        ce: cos(e),
+        se: sin(e),
+        far: if near { 3.0 } else { 0.0 },
+        scale: 100.0,
+    }
+}
+
+fn seen(v: View, x: f64, y: f64, z: f64) -> Place {
+    let right = 0.0 - v.sa * x + v.ca * y;
+    let up = 0.0 - v.se * (v.ca * x + v.sa * y) + v.ce * z;
+    let toward = v.ce * (v.ca * x + v.sa * y) + v.se * z;
+    let k = v.scale * if v.far > 0.0 { v.far / (v.far - toward) } else { 1.0 };
+    place(150.0 + k * right, 150.0 + k * up, k * toward)
+}
+
+fn put(s: &mut Scene3, corners: &[Place], source: usize, clear: bool) -> Result<(), Error>
+    uses alloc
+{
+    s.given.text("f ");
+    s.given.uint(source as u64);
+    s.given.byte(32);
+    s.given.byte(if clear { 49 } else { 48 });
+    s.given.byte(32);
+    for i in 0..corners.len() {
+        bits(&mut s.given, corners[i].x);
+        bits(&mut s.given, corners[i].y);
+        bits(&mut s.given, corners[i].z);
+    }
+    s.given.byte(10);
+    let kept = add(&mut s.facets, &corners, source, 7, clear)?;
+    s.count = s.count +% 1;
+    if !kept {
+        s.thin = s.thin +% 1;
+    }
+    Ok(())
+}
+
+fn random_place(r: &mut Rng, middle: Place, spread: f64) -> Place {
+    let x = uniform_between(&mut r, middle.x - spread, middle.x + spread);
+    let y = uniform_between(&mut r, middle.y - spread, middle.y + spread);
+    let z = uniform_between(&mut r, middle.z - spread, middle.z + spread);
+    place(x, y, z)
+}
+
+fn triangles(s: &mut Scene3, r: &mut Rng, n: usize, spread: f64, mixed: bool) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..n {
+        let middle = random_place(&mut r, place(150.0, 150.0, 0.0), 100.0);
+        let a = random_place(&mut r, middle, spread);
+        let b = random_place(&mut r, middle, spread);
+        let c = random_place(&mut r, middle, spread);
+        let clear = chance(&mut r, 0.5);
+        let corners = [a, b, c];
+        put(&mut s, &corners, i, mixed && clear)?;
+    }
+    Ok(())
+}
+
+/// `n` sticks around a middle. Each one rises from its start to its end, which lies over the start of
+/// the next one.
+fn sticks(s: &mut Scene3, r: &mut Rng, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let turn = uniform_between(&mut r, 0.0, 6.28);
+    let rise = uniform_between(&mut r, 5.0, 60.0);
+    let wide = uniform_between(&mut r, 3.0, 12.0);
+    for i in 0..n {
+        let a = turn + 6.283185307179586 * i as% f64 / n as% f64;
+        let b = turn + 6.283185307179586 * (i +% 1) as% f64 / n as% f64;
+        let p = place(150.0 + 90.0 * cos(a), 150.0 + 90.0 * sin(a), 0.0);
+        let q = place(150.0 + 90.0 * cos(b), 150.0 + 90.0 * sin(b), rise);
+        let dx = q.x - p.x;
+        let dy = q.y - p.y;
+        let long = f64_sqrt(dx * dx + dy * dy);
+        let ux = dx / long;
+        let uy = dy / long;
+        let over = 20.0;
+        let slope = rise / long;
+        let z0 = 0.0 - over * slope;
+        let z1 = rise + over * slope;
+        let corners = [
+            place(p.x - over * ux - wide * uy, p.y - over * uy + wide * ux, z0),
+            place(p.x - over * ux + wide * uy, p.y - over * uy - wide * ux, z0),
+            place(q.x + over * ux + wide * uy, q.y + over * uy - wide * ux, z1),
+            place(q.x + over * ux - wide * uy, q.y + over * uy + wide * ux, z1),
+        ];
+        put(&mut s, &corners, i, false)?;
+    }
+    Ok(())
+}
+
+/// A smooth function with a few hills.
+#[derive(Copy)]
+struct Hills {
+    a: f64,
+    b: f64,
+    c: f64,
+    high: f64,
+    base: f64,
+}
+
+fn hills(r: &mut Rng, base: f64) -> Hills {
+    let a = uniform_between(&mut r, 2.0, 6.0);
+    let b = uniform_between(&mut r, 2.0, 6.0);
+    let c = uniform_between(&mut r, 0.0, 6.0);
+    let high = uniform_between(&mut r, 0.1, 0.4);
+    Hills { a: a, b: b, c: c, high: high, base: base }
+}
+
+fn height(h: Hills, x: f64, y: f64) -> f64 {
+    h.base + h.high * sin(h.a * x + h.c) * cos(h.b * y)
+}
+
+/// Two halves of a cell with four corners.
+fn cell(s: &mut Scene3, a: Place, b: Place, c: Place, d: Place, source: usize) -> Result<(), Error>
+    uses alloc
+{
+    let one = [a, b, c];
+    let two = [a, c, d];
+    let n = s.facets.all.len();
+    put(&mut s, &one, source, false)?;
+    put(&mut s, &two, source, false)?;
+    if s.facets.all.len() == n +% 2 {
+        join_last(&mut s.facets);
+    }
+    Ok(())
+}
+
+fn surface(s: &mut Scene3, v: View, h: Hills, n: usize, first: usize) -> Result<(), Error>
+    uses alloc
+{
+    let step = 1.6 / n as% f64;
+    for i in 0..n {
+        for j in 0..n {
+            let x = -0.8 + i as% f64 * step;
+            let y = -0.8 + j as% f64 * step;
+            let u = x + step;
+            let w = y + step;
+            cell(
+                &mut s,
+                seen(v, x, y, height(h, x, y)),
+                seen(v, u, y, height(h, u, y)),
+                seen(v, u, w, height(h, u, w)),
+                seen(v, x, w, height(h, x, w)),
+                first +% i *% n +% j,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// A sphere of radius `b` around a circle of radius `a`, which is a sphere for `a` 0 and a ring otherwise.
+fn ring(s: &mut Scene3, v: View, a: f64, b: f64, n: usize, first: usize) -> Result<(), Error>
+    uses alloc
+{
+    let whole = if a > 0.0 { 6.283185307179586 } else { 3.141592653589793 };
+    for i in 0..n {
+        for j in 0..n {
+            let p = whole * i as% f64 / n as% f64 - 1.5707963267948966;
+            let q = whole * (i +% 1) as% f64 / n as% f64 - 1.5707963267948966;
+            let t = 6.283185307179586 * j as% f64 / n as% f64;
+            let u = 6.283185307179586 * (j +% 1) as% f64 / n as% f64;
+            cell(
+                &mut s,
+                around(v, a, b, p, t),
+                around(v, a, b, p, u),
+                around(v, a, b, q, u),
+                around(v, a, b, q, t),
+                first +% i *% n +% j,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn around(v: View, a: f64, b: f64, p: f64, t: f64) -> Place {
+    let r = a + b * cos(p);
+    seen(v, r * cos(t), r * sin(t), b * sin(p))
+}
+
+/// One of `n` numbers in steps of a tenth, the first of which is `from`.
+fn tenths(r: &mut Rng, n: u64, from: f64) -> f64
+    requires n >= 1
+{
+    let k = below(&mut r, n);
+    from + 0.1 * k as% f64
+}
+
+/// Boxes that stand on one floor.
+fn boxes(s: &mut Scene3, r: &mut Rng, v: View, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..n {
+        // Coordinates in steps of a tenth, so that many faces lie in common planes.
+        let x0 = tenths(&mut r, 12, -0.8);
+        let y0 = tenths(&mut r, 12, -0.8);
+        let wide = tenths(&mut r, 4, 0.1);
+        let deep = tenths(&mut r, 4, 0.1);
+        let high = tenths(&mut r, 8, 0.1);
+        let x1 = x0 + wide;
+        let y1 = y0 + deep;
+        let low = [
+            seen(v, x0, y0, 0.0),
+            seen(v, x1, y0, 0.0),
+            seen(v, x1, y1, 0.0),
+            seen(v, x0, y1, 0.0),
+        ];
+        let roof = [
+            seen(v, x0, y0, high),
+            seen(v, x1, y0, high),
+            seen(v, x1, y1, high),
+            seen(v, x0, y1, high),
+        ];
+        put(&mut s, &low, 6 *% i, false)?;
+        put(&mut s, &roof, 6 *% i +% 1, false)?;
+        for k in 0..4usize {
+            let m: usize = (k + 1) % 4;
+            let wall = [low[k], low[m], roof[m], roof[k]];
+            put(&mut s, &wall, 6 *% i +% 2 +% k, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rectangles in one tilted plane.
+fn sheets(s: &mut Scene3, r: &mut Rng, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let a = uniform_between(&mut r, -2.0, 2.0);
+    let b = uniform_between(&mut r, -2.0, 2.0);
+    for i in 0..n {
+        let p = random_place(&mut r, place(150.0, 150.0, 0.0), 90.0);
+        let w = uniform_between(&mut r, 10.0, 90.0);
+        let h = uniform_between(&mut r, 10.0, 90.0);
+        let corners = [
+            place(p.x, p.y, a * p.x + b * p.y),
+            place(p.x + w, p.y, a * (p.x + w) + b * p.y),
+            place(p.x + w, p.y + h, a * (p.x + w) + b * (p.y + h)),
+            place(p.x, p.y + h, a * p.x + b * (p.y + h)),
+        ];
+        put(&mut s, &corners, i, false)?;
+    }
+    Ok(())
+}
+
+pub fn scene(n: u64) -> Result<Scene3, Error> {
+    let mut r = seeded(n +% 1000);
+    let mut s = Scene3 { facets: no_facets(), given: Buffer::new(), count: 0, thin: 0 };
+    let v = view(&mut r);
+    let extra = below(&mut r, 12);
+    let more: usize = extra as% usize;
+    match n % 9 {
+        0 => triangles(&mut s, &mut r, 20 +% 4 *% more, 45.0, false)?,
+        1 => triangles(&mut s, &mut r, 6 +% more, 150.0, false)?,
+        2 => sticks(&mut s, &mut r, 3 +% more / 2)?,
+        3 => {
+            let h = hills(&mut r, 0.0);
+            surface(&mut s, v, h, 6 +% more, 0)?;
+        }
+        4 => {
+            let h = hills(&mut r, 0.0);
+            let k = hills(&mut r, 0.05);
+            surface(&mut s, v, h, 6 +% more / 2, 0)?;
+            surface(&mut s, v, k, 5 +% more / 2, 1000)?;
+        }
+        5 => {
+            ring(&mut s, v, 0.0, 0.55, 8 +% more / 2, 0)?;
+            ring(&mut s, v, 0.5, 0.25, 9 +% more / 2, 1000)?;
+        }
+        6 => boxes(&mut s, &mut r, v, 4 +% more)?,
+        7 => sheets(&mut s, &mut r, 4 +% more)?,
+        _ => triangles(&mut s, &mut r, 12 +% 2 *% more, 60.0, true)?,
+    }
+    Ok(s)
+}

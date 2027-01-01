@@ -1,0 +1,438 @@
+use ml_geometry::{Point, unmoved};
+use ml_paint::{Cap, Join, Rgba, Rule, fill, line, pen, stroke};
+use ml_path::Path;
+use ml_plot_contour::{Lines, level_lines, level_regions};
+use ml_plot_maps::{Ramp, ramp, shade};
+use ml_plot_model::Kind;
+use ml_plot_scale::place;
+use ml_real::{max, min};
+use ml_plot_stage::color_of;
+use ml_plot_theme::tint;
+use ml_space_camera::{Solid, View, faces, seen, solid};
+use ml_space_frame::{along, corner};
+use ml_space_marks::is_named;
+use ml_space_levels::{chosen, flat_levels};
+use ml_space_mesh::{look_of, points_of};
+use ml_space_room::{Room, axis_map, half_of, settled, within};
+use ml_vec::copied;
+
+/// The side of an axis whose face lies behind the data: -1 or 1.
+fn behind(v: &View, r: &Room, axis: usize) -> f64 {
+    let h = half_of(&r, axis);
+    let at = solid(
+        if axis == 0 { h } else { 0.0 },
+        if axis == 1 { h } else { 0.0 },
+        if axis == 2 { h } else { 0.0 },
+    );
+    let out = solid(
+        if axis == 0 { 1.0 } else { 0.0 },
+        if axis == 1 { 1.0 } else { 0.0 },
+        if axis == 2 { 1.0 } else { 0.0 },
+    );
+    if faces(&v, at, out) { -1.0 } else { 1.0 }
+}
+
+/// The point at `t` along an axis and at a side of another one, on the face of the third axis.
+fn on_face(r: &Room, axis: usize, t: f64, other: usize, side: f64, third: f64) -> Solid {
+    let mut x: f64 = third;
+    let mut y: f64 = third;
+    let mut z: f64 = third;
+    if axis == 0 {
+        x = t;
+    }
+    if axis == 1 {
+        y = t;
+    }
+    if axis == 2 {
+        z = t;
+    }
+    if other == 0 {
+        x = side;
+    }
+    if other == 1 {
+        y = side;
+    }
+    if other == 2 {
+        z = side;
+    }
+    corner(&r, x, y, z)
+}
+
+fn segment(path: &mut Path, v: &View, a: Solid, b: Solid)
+    uses alloc
+{
+    let p = seen(&v, a);
+    let q = seen(&v, b);
+    path.move_to(p.x, p.y);
+    path.line_to(q.x, q.y);
+}
+
+pub fn draw_walls(s: &mut Scene, f: &Space, k: &Frame) -> Result<(), Error> {
+    let t = f.flat.theme;
+    let v = k.view;
+    let r = k.room;
+    let mut grid = Path::new();
+    let mut rim = Path::new();
+    for third in 0..3usize {
+        let side = behind(&v, &r, third);
+        for n in 1..3usize {
+            let axis: usize = (third + n) % 3;
+            let other: usize = 3 - third -% axis;
+            let m = axis_map(&r, axis);
+            if axis < k.ticks.len() {
+                for i in 0..k.ticks[axis].ticks.len() {
+                    let at = 2.0 * place(&m, k.ticks[axis].ticks[i].value) - 1.0;
+                    if f64_abs(at) < 0.999 {
+                        let a = on_face(&r, axis, at, other, -1.0, side);
+                        segment(&mut grid, &v, a, on_face(&r, axis, at, other, 1.0, side));
+                    }
+                }
+            }
+        }
+        let mut first = true;
+        for i in 0..4usize {
+            let a = if i == 1 || i == 2 { 1.0 } else { -1.0 };
+            let b = if i >= 2 { 1.0 } else { -1.0 };
+            let p = seen(&v, on_face(&r, (third + 1) % 3, a, (third + 2) % 3, b, side));
+            if first {
+                rim.move_to(p.x, p.y);
+            } else {
+                rim.line_to(p.x, p.y);
+            }
+            first = false;
+        }
+        rim.close();
+    }
+    s.draw(&grid, stroke(t.quiet, 0.6 * t.axis));
+    let mut edge = pen(t.quiet, 0.8 * t.axis);
+    edge.join = Join::Round;
+    s.draw(&rim, line(edge));
+    Ok(())
+}
+
+pub fn draw_axes(s: &mut Scene, f: &Space, k: &Frame) {
+    let t = f.flat.theme;
+    let mut path = Path::new();
+    for axis in 0..3usize {
+        let e = k.edges[axis];
+        if e.shown {
+            segment(&mut path, &k.view, e.from, e.to);
+            if !is_named(&f, axis) && axis < k.ticks.len() {
+                for i in 0..k.ticks[axis].ticks.len() {
+                    let at = along(&k.room, &e, axis, k.ticks[axis].ticks[i].value);
+                    let p = seen(&k.view, at);
+                    path.move_to(p.x, p.y);
+                    path.line_to(p.x + t.tick * e.tick.x, p.y + t.tick * e.tick.y);
+                }
+            }
+        }
+    }
+    let mut ink = pen(t.ink, t.axis);
+    ink.cap = Cap::Square;
+    s.draw(&path, line(ink));
+}
+
+fn point_at(xs: &[Solid], i: usize) -> Solid {
+    if i < xs.len() { xs[i] } else { solid(0.0 / 0.0, 0.0, 0.0) }
+}
+
+/// A row and a column of a sheet with shares of the way to the next ones.
+fn floor_place(at: &[Solid], cols: usize, p: Point, height: f64) -> Solid {
+    let j: usize = f64_floor(p.x) as% usize;
+    let i: usize = f64_floor(p.y) as% usize;
+    let u = p.x - f64_floor(p.x);
+    let w = p.y - f64_floor(p.y);
+    let a = point_at(&at, j);
+    let b = if u > 0.0 { point_at(&at, j +% 1) } else { a };
+    let c = point_at(&at, i *% cols);
+    let d = if w > 0.0 { point_at(&at, (i +% 1) *% cols) } else { c };
+    solid(a.x + u * (b.x - a.x), c.y + w * (d.y - c.y), height)
+}
+
+fn traced(lines: &Lines, at: &[Solid], cols: usize, v: &View, height: f64) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    let mut from: usize = 0;
+    for i in 0..lines.ends.len() {
+        let to = lines.ends[i];
+        if from <= to && to <= lines.points.len() {
+            for k in from..to {
+                let p = seen(&v, floor_place(&at, cols, lines.points[k], height));
+                if k == from {
+                    path.move_to(p.x, p.y);
+                } else {
+                    path.line_to(p.x, p.y);
+                }
+            }
+        }
+        if i < lines.closed.len() && lines.closed[i] {
+            path.close();
+        }
+        from = to;
+    }
+    path
+}
+
+/// The colour for a level, or that of quiet lines.
+fn color_at(k: &Ramp, x: f64, otherwise: Rgba) -> Rgba {
+    match shade(&k, x) {
+        Some(c) => c,
+        None => otherwise,
+    }
+}
+
+/// The outline of a face of the box on the page.
+fn face_path(v: &View, r: &Room, axis: usize, side: f64) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    for i in 0..4usize {
+        let a = if i == 1 || i == 2 { 1.0 } else { -1.0 };
+        let b = if i >= 2 { 1.0 } else { -1.0 };
+        let p = seen(&v, on_face(&r, (axis % 3 +% 1) % 3, a, (axis % 3 +% 2) % 3, b, side));
+        if i == 0 {
+            path.move_to(p.x, p.y);
+        } else {
+            path.line_to(p.x, p.y);
+        }
+    }
+    path.close();
+    path
+}
+
+fn level_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// Whether a part of a sheet lies outside the box, so that its shadows must be cut off.
+fn reaches_out(at: &[Solid], r: &Room) -> bool {
+    for i in 0..at.len() {
+        if !within(&r, at[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The heights of the lines on the floor for sheet `n`.
+fn levels_of(f: &Space, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if n >= f.bodies.len() {
+        return Err(Error::Shape);
+    }
+    let about = f.bodies[n].shadows.about;
+    if about > 0 {
+        return chosen(&f.bodies[n].z, f.bodies[n].cols, about);
+    }
+    copied(&f.bodies[n].shadows.levels)
+}
+
+/// The least and the greatest height.
+fn heights_of(z: &[f64]) -> Range {
+    let mut out = Range { low: 1.0 / 0.0, high: -1.0 / 0.0 };
+    for i in 0..z.len() {
+        if z[i] - z[i] == 0.0 {
+            out.low = min(out.low, z[i]);
+            out.high = max(out.high, z[i]);
+        }
+    }
+    out
+}
+
+/// The grey of band `i` above `m` levels.
+fn grey_at(f: &Space, i: usize, m: usize) -> Rgba {
+    let part = if m > 0 { i as% f64 / m as% f64 } else { 0.0 };
+    let mut opaque = f.flat.theme;
+    opaque.flat = true;
+    tint(&opaque, opaque.ink, 0.06 + 0.5 * part)
+}
+
+/// The areas between levels, or their lines, of sheet `n`. Returns how many levels lie where it is flat.
+fn draw_floor(s: &mut Scene, f: &Space, k: &Frame, n: usize, at: &[Solid], values: Range) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+{
+    if n >= f.bodies.len() || f.bodies[n].cols == 0 || f.bodies[n].mark >= f.flat.marks.len() {
+        return Ok(0);
+    }
+    let mark = f.bodies[n].mark;
+    let cols = f.bodies[n].cols;
+    let rows = f.bodies[n].z.len() / cols;
+    let v = k.view;
+    let r = k.room;
+    let height = behind(&v, &r, 2) * r.half.z;
+    let on = look_of(&f, mark, values);
+    let colors = ramp(&f.flat.marks[mark], &on)?;
+    let plain = color_of(&f.flat.marks[mark], &on, &f.flat.theme, 1.0);
+    // The colours stand for heights only if no other values were given.
+    let heights = f.flat.marks[mark].kind == Kind::Heat && f.flat.marks[mark].z.len() == 0;
+    let levels = levels_of(&f, n)?;
+    let m = levels.len();
+    let ends = heights_of(&f.bodies[n].z);
+    let filled = f.bodies[n].shadows.filled;
+    if filled {
+        let whole = level_regions(&f.bodies[n].z, rows, cols, -1e300)?;
+        let above = if m > 0 { level_at(&levels, 0) } else { ends.high };
+        let c = if heights {
+            color_at(&colors, (ends.low + above) / 2.0, plain)
+        } else {
+            grey_at(&f, 0, m)
+        };
+        let path = traced(&whole, &at, cols, &v, height);
+        s.draw(&path, fill(c));
+    }
+    for i in 0..m {
+        let level = level_at(&levels, i);
+        if filled {
+            let above = if i +% 1 < m { level_at(&levels, i +% 1) } else { ends.high };
+            let c = if heights {
+                color_at(&colors, (level + above) / 2.0, plain)
+            } else {
+                grey_at(&f, i +% 1, m)
+            };
+            let lines = level_regions(&f.bodies[n].z, rows, cols, level)?;
+            let path = traced(&lines, &at, cols, &v, height);
+            s.draw(&path, fill(c));
+        } else {
+            let c = if heights { color_at(&colors, level, plain) } else { plain };
+            let lines = level_lines(&f.bodies[n].z, rows, cols, level)?;
+            let path = traced(&lines, &at, cols, &v, height);
+            let mut with = pen(c, 0.8 * f.flat.theme.line);
+            with.join = Join::Round;
+            s.draw(&path, line(with));
+        }
+    }
+    Ok(flat_levels(&f.bodies[n].z, cols, &levels))
+}
+
+/// The height of a sheet in row `i`, or in column `i`, at the place `x` along it.
+fn cut_height(at: &[Solid], rows: usize, cols: usize, i: usize, x: f64, across: bool) -> f64 {
+    let count = if across { cols } else { rows };
+    for j in 0..count {
+        if j > 0 {
+            let p = if across {
+                point_at(&at, i *% cols +% j -% 1)
+            } else {
+                point_at(&at, (j -% 1) *% cols +% i)
+            };
+            let q = if across {
+                point_at(&at, i *% cols +% j)
+            } else {
+                point_at(&at, j *% cols +% i)
+            };
+            let a = if across { p.x } else { p.y };
+            let b = if across { q.x } else { q.y };
+            if a <= x && x <= b || b <= x && x <= a {
+                let t = if a == b { 0.0 } else { (x - a) / (b - a) };
+                return p.z + t * (q.z - p.z);
+            }
+        }
+    }
+    0.0 / 0.0
+}
+
+/// The outline of the cut through sheet `n` at `value` of `x`, or of `y` if not `across`, on the wall behind that axis.
+fn cut_path(f: &Space, k: &Frame, n: usize, at: &[Solid], value: f64, across: bool) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    if n >= f.bodies.len() || f.bodies[n].cols == 0 {
+        return path;
+    }
+    let cols = f.bodies[n].cols;
+    let rows = f.bodies[n].z.len() / cols;
+    let r = k.room;
+    let v = k.view;
+    let place = settled(&r, value, value, 0.0);
+    let x = if across { place.x } else { place.y };
+    let axis: usize = if across { 0 } else { 1 };
+    let wall = behind(&v, &r, axis) * half_of(&r, axis);
+    let count = if across { rows } else { cols };
+    let mut open = false;
+    for i in 0..count {
+        let z = cut_height(&at, rows, cols, i, x, across);
+        let p = if across { point_at(&at, i *% cols) } else { point_at(&at, i) };
+        if z - z == 0.0 {
+            let q = seen(&v, if across { solid(wall, p.y, z) } else { solid(p.x, wall, z) });
+            if open {
+                path.line_to(q.x, q.y);
+            } else {
+                path.move_to(q.x, q.y);
+            }
+            open = true;
+        } else {
+            open = false;
+        }
+    }
+    path
+}
+
+fn draw_cuts(s: &mut Scene, f: &Space, k: &Frame, n: usize, at: &[Solid], across: bool)
+    uses alloc
+{
+    if n >= f.bodies.len() {
+        return;
+    }
+    let t = f.flat.theme;
+    let count = if across {
+        f.bodies[n].shadows.across.len()
+    } else {
+        f.bodies[n].shadows.along.len()
+    };
+    let mut opaque = t;
+    opaque.flat = true;
+    let mut with = pen(tint(&opaque, t.ink, 0.6), 0.7 * t.line);
+    with.join = Join::Round;
+    for i in 0..count {
+        let value = if across {
+            level_at(&f.bodies[n].shadows.across, i)
+        } else {
+            level_at(&f.bodies[n].shadows.along, i)
+        };
+        let path = cut_path(&f, &k, n, &at, value, across);
+        s.draw(&path, line(with));
+    }
+}
+
+/// Draw something within a face, cut off at its edge if it `reaches` beyond.
+fn open_face(s: &mut Scene, k: &Frame, axis: usize, reaches: bool)
+    uses alloc
+{
+    if reaches {
+        let side = behind(&k.view, &k.room, axis);
+        let path = face_path(&k.view, &k.room, axis, side);
+        s.begin_clip(unmoved(), 1.0, &path, Rule::NonZero);
+    }
+}
+
+pub fn draw_shadows(s: &mut Scene, f: &Space, k: &Frame, values: Range) -> Result<usize, Error> {
+    let mut flat: usize = 0;
+    for n in 0..f.bodies.len() {
+        let wanted = f.bodies[n].shadows.levels.len() > 0
+            || f.bodies[n].shadows.about > 0
+            || f.bodies[n].shadows.across.len() > 0
+            || f.bodies[n].shadows.along.len() > 0;
+        if wanted {
+            let at = points_of(&f, &k.room, n)?;
+            let out = reaches_out(&at, &k.room);
+            open_face(&mut s, &k, 2, out);
+            let own = draw_floor(&mut s, &f, &k, n, &at, values)?;
+            flat = flat +% own;
+            if out {
+                s.end();
+            }
+            for axis in 0..2usize {
+                open_face(&mut s, &k, axis, out);
+                draw_cuts(&mut s, &f, &k, n, &at, axis == 0);
+                if out {
+                    s.end();
+                }
+            }
+        }
+    }
+    Ok(flat)
+}

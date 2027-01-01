@@ -1,0 +1,641 @@
+// Check the instructions of every function by the validation algorithm of
+// the WebAssembly specification, and translate them for wasm_exec.
+//
+// The interpreter works on a stack of cells. A frame holds the locals and
+// then the operands. Every instruction is one cell: the operation in the
+// low byte, a small operand in bits 8 to 31 and a large one above. Some are
+// followed by a second cell. Most operations keep their opcode. Those below
+// differ from the binary format, and the 0xfc operations start at BULK.
+// Code that cannot be reached is checked but not translated.
+use wasm_fault::Fault;
+use wasm_module::Module;
+use wasm_module::Cursor;
+use wasm_module::byte;
+use wasm_module::unsigned;
+use wasm_module::signed;
+use wasm_module::signature;
+use wasm_module::NONE;
+use wasm_vec::put;
+use wasm_vec::put64;
+use wasm_vec::put8;
+
+pub const FUEL: u64 = 0x01;
+// Take the second cell as the next position if the popped value is zero.
+pub const UNLESS: u64 = 0x04;
+pub const JUMP: u64 = 0x05;
+// Push the second cell.
+pub const CONST: u64 = 0x41;
+pub const BULK: u64 = 0xd0;
+
+pub const ROW_ENTRY: usize = 6;
+pub const ENTRY_CODE: usize = 0;
+pub const ENTRY_PARAMS: usize = 1;
+pub const ENTRY_LOCALS: usize = 2;
+pub const ENTRY_RESULTS: usize = 3;
+// Cells for locals and operands.
+pub const ENTRY_CELLS: usize = 4;
+// Registers of the frame in the wasmi translation, see wasm_fuel.
+pub const ENTRY_REGISTERS: usize = 5;
+
+const FUNCTION: usize = 0;
+const BLOCK: usize = 2;
+const LOOP: usize = 3;
+const IF: usize = 4;
+const ELSE: usize = 5;
+
+const ROW: usize = 11;
+const KIND: usize = 0;
+const PARAMS: usize = 1;
+const PARAM_COUNT: usize = 2;
+const RESULTS: usize = 3;
+const RESULT_COUNT: usize = 4;
+const HEIGHT: usize = 5;
+// The rest of the block cannot be reached, so its operands are unknown.
+const POLYMORPHIC: usize = 6;
+// The block itself cannot be reached.
+const DEAD: usize = 7;
+// Cells waiting for the end of the block, linked through themselves.
+const PATCHES: usize = 8;
+const OTHERWISE: usize = 9;
+const HEAD: usize = 10;
+
+pub struct Body {
+    pub code: Vec<u64>,
+    pub entries: Vec<usize>,
+    // For each loop, if and else of the last function, in order, the cell
+    // with its fuel, or NONE when it was not translated.
+    pub marks: Vec<usize>,
+    locals: Vec<u8>,
+    operands: Vec<u8>,
+    height: usize,
+    highest: usize,
+    control: Vec<usize>,
+    depth: usize,
+    dead: bool,
+    at: usize,
+}
+
+// An operand of any type, below code that cannot be reached.
+const UNKNOWN: u8 = 0;
+
+pub fn empty() -> Body uses alloc {
+    Body { code: vec_new(), entries: vec_new(), marks: vec_new(), locals: vec_new(), operands: vec_new(),
+        height: 0, highest: 0, control: vec_new(), depth: 0, dead: false, at: 0 }
+}
+
+fn emit(b: &mut Body, cell: u64) uses alloc { if !b.dead { put64(&mut b.code,cell); } }
+
+fn frame(b: &Body, depth: usize, column: usize) -> usize { b.control[depth*ROW+column] }
+
+fn push(b: &mut Body, kind: u8) uses alloc {
+    if b.height < b.operands.len() { b.operands[b.height] = kind; } else { put8(&mut b.operands,kind); }
+    b.height += 1;
+    if b.height > b.highest { b.highest = b.height; }
+}
+
+fn pop_any(b: &mut Body) -> Result<u8,Fault> {
+    let top = b.depth-1;
+    if b.height == frame(&b,top,HEIGHT) {
+        if frame(&b,top,POLYMORPHIC) == 1 { return Ok(UNKNOWN); }
+        return Err(Fault { code: wasm_fault::STACK, at: b.at });
+    }
+    b.height -= 1;
+    Ok(b.operands[b.height])
+}
+
+fn pop(b: &mut Body, kind: u8) -> Result<(),Fault> {
+    let actual = pop_any(&mut b)?;
+    if actual != kind && actual != UNKNOWN { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+    Ok(())
+}
+
+fn pop_list(b: &mut Body, m: &Module, start: usize, count: usize) -> Result<(),Fault> {
+    for i in 0usize..count { pop(&mut b,m.kinds[start+count-1-i])?; }
+    Ok(())
+}
+
+fn push_list(b: &mut Body, m: &Module, start: usize, count: usize) uses alloc {
+    for i in 0usize..count { push(&mut b,m.kinds[start+i]); }
+}
+
+fn cut(b: &mut Body) {
+    let top = b.depth-1;
+    b.height = frame(&b,top,HEIGHT);
+    b.control[top*ROW+POLYMORPHIC] = 1;
+    b.dead = true;
+}
+
+#[derive(Copy)]
+struct Shape { params: usize, param_count: usize, results: usize, result_count: usize }
+
+fn open(b: &mut Body, m: &Module, kind: usize, s: Shape) uses alloc {
+    let dead = if b.dead { 1usize } else { 0usize };
+    let row = [kind,s.params,s.param_count,s.results,s.result_count,b.height,0usize,dead,NONE,NONE,0usize];
+    for i in 0usize..ROW {
+        let at = b.depth*ROW+i;
+        if at < b.control.len() { b.control[at] = row[i]; } else { put(&mut b.control,row[i]); }
+    }
+    b.depth += 1;
+    push_list(&mut b,&m,s.params,s.param_count);
+}
+
+// Leave the innermost block with its results checked and taken.
+fn close(b: &mut Body, m: &Module) -> Result<(),Fault> {
+    let top = b.depth-1;
+    let results = frame(&b,top,RESULTS);
+    let count = frame(&b,top,RESULT_COUNT);
+    pop_list(&mut b,&m,results,count)?;
+    if b.height != frame(&b,top,HEIGHT) { return Err(Fault { code: wasm_fault::STACK, at: b.at }); }
+    b.depth = top;
+    Ok(())
+}
+
+fn block_shape(d: &[u8], c: &mut Cursor, m: &Module) -> Result<Shape,Fault> {
+    if c.at >= c.end { return Err(Fault { code: wasm_fault::EOF, at: c.at }); }
+    let first = d[c.at];
+    if first == 0x40 { c.at += 1; return Ok(Shape { params: 0, param_count: 0, results: 0, result_count: 0 }); }
+    if first < 128 && first & 64 != 0 {
+        let kind = wasm_module::value_type(&d,&mut c)?;
+        return Ok(Shape { params: 0, param_count: 0, results: wasm_module::single(kind), result_count: 1 });
+    }
+    let start = c.at;
+    let index = signed(&d,&mut c,33)?;
+    if index >= wasm_module::type_count(&m) as u64 { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+    let t = index as usize;
+    Ok(Shape { params: signature(&m,t,wasm_module::TYPE_PARAMS), param_count: signature(&m,t,wasm_module::TYPE_PARAM_COUNT),
+        results: signature(&m,t,wasm_module::TYPE_RESULTS), result_count: signature(&m,t,wasm_module::TYPE_RESULT_COUNT) })
+}
+
+#[derive(Copy)]
+struct Label { frame: usize, kinds: usize, count: usize }
+
+fn label(b: &Body, depth: usize) -> Result<Label,Fault> {
+    if depth >= b.depth { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+    let f = b.depth-1-depth;
+    if frame(&b,f,KIND) == LOOP { return Ok(Label { frame: f, kinds: frame(&b,f,PARAMS), count: frame(&b,f,PARAM_COUNT) }); }
+    Ok(Label { frame: f, kinds: frame(&b,f,RESULTS), count: frame(&b,f,RESULT_COUNT) })
+}
+
+// A second cell that waits for the end of a block.
+fn wait(b: &mut Body, f: usize) uses alloc {
+    if b.dead { return; }
+    let here = b.code.len();
+    let last = frame(&b,f,PATCHES) as u64;
+    put64(&mut b.code,last);
+    b.control[f*ROW+PATCHES] = here;
+}
+
+// How many values to keep and the cell of the frame they move to.
+fn branch(b: &mut Body, op: u64, l: Label) uses alloc {
+    if b.dead { return; }
+    let cell = b.locals.len()+frame(&b,l.frame,HEIGHT);
+    put64(&mut b.code,op | ((l.count as u64) << 8) | ((cell as u64) << 32));
+    if frame(&b,l.frame,KIND) == LOOP {
+        let head = frame(&b,l.frame,HEAD) as u64;
+        put64(&mut b.code,head);
+    } else { wait(&mut b,l.frame); }
+}
+
+fn patch(b: &mut Body, f: usize) {
+    let mut cell = frame(&b,f,PATCHES);
+    let here = b.code.len() as u64;
+    for k in 0usize..b.code.len() {
+        if cell == NONE { break; }
+        let next = b.code[cell] as usize;
+        b.code[cell] = here;
+        cell = next;
+    }
+}
+
+// The amount is filled in when the fuel of the function is known.
+fn fuel_point(b: &mut Body) uses alloc {
+    if b.dead { put(&mut b.marks,NONE); return; }
+    put64(&mut b.code,FUEL);
+    put(&mut b.marks,b.code.len());
+    put64(&mut b.code,0);
+}
+
+fn call(b: &mut Body, m: &Module, t: usize, tail: bool) -> Result<(),Fault> uses alloc {
+    let results = signature(&m,t,wasm_module::TYPE_RESULTS);
+    let count = signature(&m,t,wasm_module::TYPE_RESULT_COUNT);
+    if tail {
+        if count != frame(&b,0,RESULT_COUNT) { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        for i in 0usize..count {
+            if m.kinds[results+i] != m.kinds[frame(&b,0,RESULTS)+i] { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        }
+    }
+    pop_list(&mut b,&m,signature(&m,t,wasm_module::TYPE_PARAMS),signature(&m,t,wasm_module::TYPE_PARAM_COUNT))?;
+    if tail { cut(&mut b); } else { push_list(&mut b,&m,results,count); }
+    Ok(())
+}
+
+fn table_kind(b: &Body, m: &Module, t: usize) -> Result<u8,Fault> {
+    if t >= wasm_module::table_count(&m) { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+    Ok(m.tables[t*wasm_module::ROW_TABLE+wasm_module::TABLE_KIND] as u8)
+}
+
+fn need_memory(b: &Body, m: &Module, index: usize) -> Result<(),Fault> {
+    if index >= m.memories.len()/wasm_module::ROW_TABLE { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+    Ok(())
+}
+
+fn three(b: &mut Body, value: u8) -> Result<(),Fault> {
+    pop(&mut b,wasm_module::I32)?;
+    pop(&mut b,value)?;
+    pop(&mut b,wasm_module::I32)
+}
+
+// Integers from floating point. Such an instruction is valid where it is
+// never reached, because nothing else there can have that type.
+fn conversion(b: &mut Body, into: u8) -> Result<(),Fault> uses alloc {
+    let from = pop_any(&mut b)?;
+    if from != UNKNOWN { return Err(Fault { code: wasm_fault::FLOAT, at: b.at }); }
+    push(&mut b,into);
+    Ok(())
+}
+
+fn bulk(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module) -> Result<(),Fault> uses alloc {
+    let sub = unsigned(&d,&mut c)?;
+    if sub < 4 { return conversion(&mut b,wasm_module::I32); }
+    if sub < 8 { return conversion(&mut b,wasm_module::I64); }
+    if sub > 0x11 { return Err(Fault { code: wasm_fault::OPCODE, at: b.at }); }
+    let first = unsigned(&d,&mut c)?;
+    let mut second = 0usize;
+    if sub == 8 || sub == 10 || sub == 12 || sub == 14 { second = unsigned(&d,&mut c)?; }
+    let word = wasm_module::I32;
+    if sub == 8 || sub == 9 {
+        if sub == 8 { need_memory(&b,&m,second)?; }
+        if m.data_count == NONE { return Err(Fault { code: wasm_fault::DATA_COUNT, at: b.at }); }
+        if first >= m.data_count { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        if sub == 8 { three(&mut b,word)?; }
+    } else if sub == 10 || sub == 11 {
+        need_memory(&b,&m,first)?;
+        need_memory(&b,&m,second)?;
+        three(&mut b,word)?;
+    } else if sub == 12 || sub == 13 {
+        if first >= m.elements.len()/wasm_module::ROW_SEGMENT { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        if sub == 12 {
+            let kind = table_kind(&b,&m,second)?;
+            if m.elements[first*wasm_module::ROW_SEGMENT+wasm_module::SEGMENT_KIND] != kind as usize {
+                return Err(Fault { code: wasm_fault::MISMATCH, at: b.at });
+            }
+            three(&mut b,word)?;
+        }
+    } else {
+        let kind = table_kind(&b,&m,first)?;
+        if sub == 14 {
+            let other = table_kind(&b,&m,second)?;
+            if other != kind { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+            three(&mut b,word)?;
+        } else if sub == 15 {
+            pop(&mut b,word)?;
+            pop(&mut b,kind)?;
+            push(&mut b,word);
+        } else if sub == 16 { push(&mut b,word); }
+        else { three(&mut b,kind)?; }
+    }
+    emit(&mut b,(BULK+sub as u64) | ((second as u64) << 8) | ((first as u64) << 32));
+    Ok(())
+}
+
+// Natural alignment of loads and stores, as a power of two.
+fn width(op: u8) -> usize {
+    match op {
+        0x28 => 2, 0x29 => 3, 0x2c => 0, 0x2d => 0, 0x2e => 1, 0x2f => 1, 0x30 => 0, 0x31 => 0,
+        0x32 => 1, 0x33 => 1, 0x34 => 2, 0x35 => 2, 0x36 => 2, 0x37 => 3, 0x3a => 0, 0x3b => 1,
+        0x3c => 0, 0x3d => 1, 0x3e => 2,
+        _ => 9,
+    }
+}
+
+fn access(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module, op: u8) -> Result<(),Fault> uses alloc {
+    let natural = width(op);
+    if natural == 9 { return Err(Fault { code: wasm_fault::FLOAT, at: b.at }); }
+    let alignment = unsigned(&d,&mut c)?;
+    let offset = unsigned(&d,&mut c)?;
+    need_memory(&b,&m,0)?;
+    if alignment > natural { return Err(Fault { code: wasm_fault::ALIGNMENT, at: b.at }); }
+    let word = wasm_module::I32;
+    if op < 0x36 {
+        pop(&mut b,word)?;
+        push(&mut b,if op == 0x28 || (op >= 0x2c && op <= 0x2f) { word } else { wasm_module::I64 });
+    } else {
+        pop(&mut b,if op == 0x36 || op == 0x3a || op == 0x3b { word } else { wasm_module::I64 })?;
+        pop(&mut b,word)?;
+    }
+    emit(&mut b,op as u64 | ((offset as u64) << 32));
+    Ok(())
+}
+
+fn integer(b: &mut Body, op: u8) -> Result<(),Fault> uses alloc {
+    let word = wasm_module::I32;
+    let long = wasm_module::I64;
+    let mut from = word;
+    let mut to = word;
+    if op == 0x50 || (op >= 0x51 && op <= 0x5a) { from = long; }
+    else if (op >= 0x79 && op <= 0x8a) || op >= 0xc2 { from = long; to = long; }
+    else if op == 0xa7 { from = long; }
+    else if op == 0xac || op == 0xad { to = long; }
+    pop(&mut b,from)?;
+    if wasm_num::is_binary(op as u64) { pop(&mut b,from)?; }
+    else if !wasm_num::is_unary(op as u64) { return Err(Fault { code: wasm_fault::OPCODE, at: b.at }); }
+    push(&mut b,to);
+    // The upper half of an i32 cell is already zero.
+    if op != 0xad { emit(&mut b,op as u64); }
+    Ok(())
+}
+
+fn enter(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module, op: u8) -> Result<(),Fault> uses alloc {
+    let s = block_shape(&d,&mut c,&m)?;
+    if op == 4 { pop(&mut b,wasm_module::I32)?; }
+    pop_list(&mut b,&m,s.params,s.param_count)?;
+    open(&mut b,&m,op as usize,s);
+    let f = b.depth-1;
+    if op == 3 {
+        b.control[f*ROW+HEAD] = b.code.len();
+        fuel_point(&mut b);
+    }
+    if op == 4 {
+        emit(&mut b,UNLESS);
+        if !b.dead { b.control[f*ROW+OTHERWISE] = b.code.len(); }
+        emit(&mut b,0);
+        fuel_point(&mut b);
+    }
+    Ok(())
+}
+
+fn otherwise(b: &mut Body, f: usize) {
+    let cell = frame(&b,f,OTHERWISE);
+    if cell != NONE { b.code[cell] = b.code.len() as u64; }
+}
+
+fn middle(b: &mut Body, m: &Module) -> Result<(),Fault> uses alloc {
+    let f = b.depth-1;
+    if frame(&b,f,KIND) != IF { return Err(Fault { code: wasm_fault::CONTROL, at: b.at }); }
+    close(&mut b,&m)?;
+    if !b.dead {
+        put64(&mut b.code,JUMP);
+        wait(&mut b,f);
+    }
+    b.dead = frame(&b,f,DEAD) == 1;
+    otherwise(&mut b,f);
+    let patches = frame(&b,f,PATCHES);
+    let s = Shape { params: frame(&b,f,PARAMS), param_count: frame(&b,f,PARAM_COUNT),
+        results: frame(&b,f,RESULTS), result_count: frame(&b,f,RESULT_COUNT) };
+    open(&mut b,&m,ELSE,s);
+    b.control[f*ROW+PATCHES] = patches;
+    fuel_point(&mut b);
+    Ok(())
+}
+
+fn finish(b: &mut Body, m: &Module) -> Result<(),Fault> uses alloc {
+    let f = b.depth-1;
+    close(&mut b,&m)?;
+    let results = frame(&b,f,RESULTS);
+    let count = frame(&b,f,RESULT_COUNT);
+    if frame(&b,f,KIND) == IF {
+        // The missing branch passes its parameters on.
+        let params = frame(&b,f,PARAMS);
+        if frame(&b,f,PARAM_COUNT) != count { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        for i in 0usize..count {
+            if m.kinds[params+i] != m.kinds[results+i] { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        }
+        otherwise(&mut b,f);
+    }
+    patch(&mut b,f);
+    b.dead = frame(&b,f,DEAD) == 1;
+    push_list(&mut b,&m,results,count);
+    if f == 0 { emit(&mut b,0x0f | ((count as u64) << 8)); }
+    Ok(())
+}
+
+fn branch_table(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 131072 { return Err(Fault { code: wasm_fault::LIMIT, at: b.at }); }
+    pop(&mut b,wasm_module::I32)?;
+    emit(&mut b,0x0e | ((count as u64) << 32));
+    let mut arity = NONE;
+    for i in 0usize..count+1 {
+        let target = unsigned(&d,&mut c)?;
+        let l = label(&b,target)?;
+        if arity == NONE { arity = l.count; }
+        if arity != l.count { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        // Compare with the operands, which stay in place. Below them all
+        // types agree if the block is polymorphic.
+        let base = frame(&b,b.depth-1,HEIGHT);
+        for k in 0usize..arity {
+            if b.height-base <= k {
+                if frame(&b,b.depth-1,POLYMORPHIC) != 1 { return Err(Fault { code: wasm_fault::STACK, at: b.at }); }
+                break;
+            }
+            let actual = b.operands[b.height-1-k];
+            if actual != UNKNOWN && actual != m.kinds[l.kinds+arity-1-k] { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        }
+        branch(&mut b,0,l);
+    }
+    cut(&mut b);
+    Ok(())
+}
+
+fn control(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module, op: u8) -> Result<(),Fault> uses alloc {
+    if op == 0x00 { emit(&mut b,0); cut(&mut b); }
+    else if op == 0x01 { }
+    else if op <= 0x04 { enter(&d,&mut c,&mut b,&m,op)?; }
+    else if op == 0x05 { middle(&mut b,&m)?; }
+    else if op == 0x0b { finish(&mut b,&m)?; }
+    else if op == 0x0c {
+        let target = unsigned(&d,&mut c)?;
+        let l = label(&b,target)?;
+        pop_list(&mut b,&m,l.kinds,l.count)?;
+        branch(&mut b,0x0c,l);
+        cut(&mut b);
+    } else if op == 0x0d {
+        pop(&mut b,wasm_module::I32)?;
+        let target = unsigned(&d,&mut c)?;
+        let l = label(&b,target)?;
+        pop_list(&mut b,&m,l.kinds,l.count)?;
+        push_list(&mut b,&m,l.kinds,l.count);
+        branch(&mut b,0x0d,l);
+    } else if op == 0x0e { branch_table(&d,&mut c,&mut b,&m)?; }
+    else if op == 0x0f {
+        let count = frame(&b,0,RESULT_COUNT);
+        let results = frame(&b,0,RESULTS);
+        pop_list(&mut b,&m,results,count)?;
+        emit(&mut b,0x0f | ((count as u64) << 8));
+        cut(&mut b);
+    } else if op == 0x10 || op == 0x12 {
+        let f = unsigned(&d,&mut c)?;
+        if f >= m.funcs.len() { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        // wasmi 0.40.0 loses its place after such a call.
+        if op == 0x12 && f < m.imported { return Err(Fault { code: wasm_fault::HOST_TAIL, at: b.at }); }
+        emit(&mut b,op as u64 | ((f as u64) << 32));
+        call(&mut b,&m,m.funcs[f],op == 0x12)?;
+    } else if op == 0x11 || op == 0x13 {
+        let t = unsigned(&d,&mut c)?;
+        let table = unsigned(&d,&mut c)?;
+        let kind = table_kind(&b,&m,table)?;
+        if kind != wasm_module::FUNCREF { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        pop(&mut b,wasm_module::I32)?;
+        if t >= wasm_module::type_count(&m) { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        emit(&mut b,op as u64 | ((table as u64) << 8) | ((t as u64) << 32));
+        call(&mut b,&m,t,op == 0x13)?;
+    } else { return Err(Fault { code: wasm_fault::OPCODE, at: b.at }); }
+    Ok(())
+}
+
+fn choose(d: &[u8], c: &mut Cursor, b: &mut Body, op: u8) -> Result<(),Fault> uses alloc {
+    if op == 0x1a {
+        let _k = pop_any(&mut b)?;
+        emit(&mut b,0x1a);
+        return Ok(());
+    }
+    let mut kind = UNKNOWN;
+    if op == 0x1c {
+        let count = unsigned(&d,&mut c)?;
+        if count != 1 { return Err(Fault { code: wasm_fault::TYPE, at: b.at }); }
+        kind = wasm_module::value_type(&d,&mut c)?;
+        pop(&mut b,wasm_module::I32)?;
+        pop(&mut b,kind)?;
+        pop(&mut b,kind)?;
+    } else {
+        pop(&mut b,wasm_module::I32)?;
+        let x = pop_any(&mut b)?;
+        let y = pop_any(&mut b)?;
+        if wasm_module::is_reference(x) || wasm_module::is_reference(y) { return Err(Fault { code: wasm_fault::SELECT, at: b.at }); }
+        if x != y && x != UNKNOWN && y != UNKNOWN { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        kind = if x == UNKNOWN { y } else { x };
+    }
+    push(&mut b,kind);
+    emit(&mut b,0x1b);
+    Ok(())
+}
+
+fn variable(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module, op: u8) -> Result<(),Fault> uses alloc {
+    let index = unsigned(&d,&mut c)?;
+    if op <= 0x22 {
+        if index >= b.locals.len() { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        let kind = b.locals[index];
+        if op != 0x20 { pop(&mut b,kind)?; }
+        if op != 0x21 { push(&mut b,kind); }
+    } else if op <= 0x24 {
+        if index >= wasm_module::global_count(&m) { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        let kind = m.globals[index*wasm_module::ROW_GLOBAL+wasm_module::GLOBAL_KIND] as u8;
+        if op == 0x23 { push(&mut b,kind); }
+        else {
+            if m.globals[index*wasm_module::ROW_GLOBAL+wasm_module::GLOBAL_MUTABLE] == 0 {
+                return Err(Fault { code: wasm_fault::IMMUTABLE, at: b.at });
+            }
+            pop(&mut b,kind)?;
+        }
+    } else {
+        let kind = table_kind(&b,&m,index)?;
+        if op == 0x26 { pop(&mut b,kind)?; }
+        pop(&mut b,wasm_module::I32)?;
+        if op == 0x25 { push(&mut b,kind); }
+    }
+    emit(&mut b,op as u64 | ((index as u64) << 32));
+    Ok(())
+}
+
+fn constant(b: &mut Body, kind: u8, value: u64) uses alloc {
+    push(&mut b,kind);
+    emit(&mut b,CONST);
+    emit(&mut b,value);
+}
+
+fn instruction(d: &[u8], c: &mut Cursor, b: &mut Body, m: &Module) -> Result<(),Fault> uses alloc {
+    b.at = c.at;
+    let op = byte(&d,&mut c)?;
+    if op < 0x14 { return control(&d,&mut c,&mut b,&m,op); }
+    if op >= 0x1a && op <= 0x1c { return choose(&d,&mut c,&mut b,op); }
+    if op >= 0x20 && op <= 0x26 { return variable(&d,&mut c,&mut b,&m,op); }
+    if op >= 0x28 && op <= 0x3e { return access(&d,&mut c,&mut b,&m,op); }
+    if op == 0x3f || op == 0x40 {
+        // This index is a single byte, not an integer.
+        let memory = byte(&d,&mut c)?;
+        if memory != 0 { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        need_memory(&b,&m,0)?;
+        if op == 0x40 { pop(&mut b,wasm_module::I32)?; }
+        push(&mut b,wasm_module::I32);
+        emit(&mut b,op as u64);
+        return Ok(());
+    }
+    if op == 0x41 {
+        let v = signed(&d,&mut c,32)?;
+        constant(&mut b,wasm_module::I32,v & 0xffffffff);
+        return Ok(());
+    }
+    if op == 0x42 {
+        let v = signed(&d,&mut c,64)?;
+        constant(&mut b,wasm_module::I64,v);
+        return Ok(());
+    }
+    if wasm_num::is_unary(op as u64) || wasm_num::is_binary(op as u64) { return integer(&mut b,op); }
+    if (op >= 0xa8 && op <= 0xab) || op == 0xbc { return conversion(&mut b,wasm_module::I32); }
+    if (op >= 0xae && op <= 0xb1) || op == 0xbd { return conversion(&mut b,wasm_module::I64); }
+    if op == 0x43 || op == 0x44 || (op >= 0x5b && op <= 0xbf) { return Err(Fault { code: wasm_fault::FLOAT, at: b.at }); }
+    if op == 0xd0 {
+        let kind = wasm_module::null_type(&d,&mut c)?;
+        constant(&mut b,kind,0);
+        return Ok(());
+    }
+    if op == 0xd1 {
+        let kind = pop_any(&mut b)?;
+        if kind != UNKNOWN && !wasm_module::is_reference(kind) { return Err(Fault { code: wasm_fault::MISMATCH, at: b.at }); }
+        push(&mut b,wasm_module::I32);
+        emit(&mut b,0x50);
+        return Ok(());
+    }
+    if op == 0xd2 {
+        let f = unsigned(&d,&mut c)?;
+        if f >= m.funcs.len() { return Err(Fault { code: wasm_fault::INDEX, at: b.at }); }
+        if m.declared[f] == 0 { return Err(Fault { code: wasm_fault::UNDECLARED, at: b.at }); }
+        constant(&mut b,wasm_module::FUNCREF,(f+1) as u64);
+        return Ok(());
+    }
+    if op == 0xfc { return bulk(&d,&mut c,&mut b,&m); }
+    Err(Fault { code: wasm_fault::OPCODE, at: b.at })
+}
+
+// Check function `index`, counted without the imports, and append its code.
+// The first two cells are its fuel. Its registers are not known yet.
+pub fn check(d: &[u8], m: &Module, b: &mut Body, index: usize) -> Result<(),Fault> uses alloc {
+    let mut c = Cursor { at: m.bodies[2*index], end: m.bodies[2*index+1] };
+    let t = m.funcs[m.imported+index];
+    let params = signature(&m,t,wasm_module::TYPE_PARAMS);
+    let param_count = signature(&m,t,wasm_module::TYPE_PARAM_COUNT);
+    wasm_vec::clear8(&mut b.locals);
+    wasm_vec::clear(&mut b.marks);
+    b.height = 0;
+    b.highest = 0;
+    b.depth = 0;
+    b.dead = false;
+    for i in 0usize..param_count { put8(&mut b.locals,m.kinds[params+i]); }
+    let groups = unsigned(&d,&mut c)?;
+    for g in 0usize..groups {
+        let start = c.at;
+        let count = unsigned(&d,&mut c)?;
+        let kind = wasm_module::value_type(&d,&mut c)?;
+        if count > 50000 || b.locals.len()+count > 50000 { return Err(Fault { code: wasm_fault::LIMIT, at: start }); }
+        for i in 0usize..count { put8(&mut b.locals,kind); }
+    }
+    let start = b.code.len();
+    put64(&mut b.code,FUEL);
+    put64(&mut b.code,0);
+    let results = signature(&m,t,wasm_module::TYPE_RESULTS);
+    let result_count = signature(&m,t,wasm_module::TYPE_RESULT_COUNT);
+    open(&mut b,&m,FUNCTION,Shape { params: 0, param_count: 0, results: results, result_count: result_count });
+    let limit = c.end-c.at+1;
+    for step in 0usize..limit {
+        instruction(&d,&mut c,&mut b,&m)?;
+        if b.depth == 0 { break; }
+    }
+    if c.at != c.end { return Err(Fault { code: wasm_fault::TRAILING, at: c.at }); }
+    put(&mut b.entries,start);
+    put(&mut b.entries,param_count);
+    put(&mut b.entries,b.locals.len());
+    put(&mut b.entries,result_count);
+    put(&mut b.entries,b.locals.len()+b.highest);
+    put(&mut b.entries,0usize);
+    Ok(())
+}

@@ -1,0 +1,105 @@
+use domain::Axis;
+use lex_columns::emit;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use std::bytes::equal;
+
+fn choice(root: usize, family: usize) -> Candidate {
+    let score = models::Score { exact: 1, max_error: 0, total_error: 0 };
+    Candidate { root: root, family: family, score: score, size: 1 }
+}
+
+fn scalar() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1,16];
+    let coeff: [BigInt;3] = [3,-1,2];
+    let root = models::leaf(&mut nodes,&mut terms,&powers,&coeff,1)?;
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,1);
+    vec_push(&mut choices,choice(root,options::AFFINE));
+    let inputs = [1u64,leval_types::BIGINT];
+    let bounds = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    let draft = emit(b"predict",&inputs,leval_types::BIGINT,&bounds,&nodes,&terms,&choices)?;
+    assert equal(&draft.code,b"/// Learned from labeled examples.\npub fn predict(x0: u16, x1: BigInt) -> BigInt {\n    -(x0 as BigInt) + 2 * x1 + 3\n}\n");
+    assert equal(&draft.declaration,b"/// Learned from labeled examples.\npub fn predict(x0: u16, x1: BigInt) -> BigInt\n    ensures result == -(x0 as int) + 2 * (x1 as int) + 3");
+    Some(())
+}
+
+#[test]
+fn scalar_columns_keep_typed_parameters_and_a_separate_declaration() uses alloc {
+    assert scalar() == Some(());
+}
+
+fn helpers() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1];
+    let coeff: [BigInt;2] = [0,1];
+    let quotient = models::leaf(&mut nodes,&mut terms,&powers,&coeff,3)?;
+    let a = models::constant(&mut nodes,&mut terms,2)?;
+    let b = models::constant(&mut nodes,&mut terms,7)?;
+    let flag: [BigInt;2] = [0,1];
+    let root = models::split(&mut nodes,&mut terms,&flag,1,0,1,a,b)?;
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,3);
+    vec_push(&mut choices,choice(quotient,options::AFFINE));
+    vec_push(&mut choices,choice(root,options::PIECEWISE));
+    vec_push(&mut choices,choice(quotient,options::AFFINE));
+    let inputs = [leval_types::BIGUINT,leval_types::BOOL];
+    let bounds = Axis { lo: 0, hi: 0, lower: true, upper: false };
+    let draft = emit(b"mix",&inputs,leval_types::BIGUINT,&bounds,&nodes,&terms,&choices)?;
+    let mut code = cert_text::copy(b"/// Learned from labeled examples.\npub fn mix(x0: BigUint, x1: bool) -> [BigUint; 3] {\n    [mix_quotient(x0), mix_output1(x0, x1), mix_quotient(x0)]\n}\n");
+    cert_text::put(&mut code,b"\nfn mix_quotient(n: BigUint) -> BigUint\n    ensures result == (n as int) / 3\n{\n    n / 3\n}\n");
+    cert_text::put(&mut code,b"\nfn mix_output1(x0: BigUint, x1: bool) -> BigUint\n    ensures result == (if x1 {\n            7\n        } else {\n            2\n        })\n{\n    if x1 {\n        7BigUint\n    } else {\n        2BigUint\n    }\n}\n");
+    assert equal(&draft.code,&code);
+    assert equal(&draft.declaration,b"/// Learned from labeled examples.\npub fn mix(x0: BigUint, x1: bool) -> [BigUint; 3]\n    ensures result[0] == ((x0 as int)) / 3\n    ensures result[1] == (if x1 {\n            7\n        } else {\n            2\n        })\n    ensures result[2] == ((x0 as int)) / 3");
+    // A single branching output stays in the public function.
+    let one = emit(b"select",&inputs,leval_types::BIGUINT,&bounds,&nodes,&terms,&choices[1..2])?;
+    assert equal(&one.code,b"/// Learned from labeled examples.\npub fn select(x0: BigUint, x1: bool) -> BigUint {\n    if x1 {\n        7BigUint\n    } else {\n        2BigUint\n    }\n}\n");
+    Some(())
+}
+
+#[test]
+fn array_branches_get_private_contracts_and_share_quotients_in_order() uses alloc {
+    assert helpers() == Some(());
+}
+
+fn refused(target: &[u8], inputs: &[u64], output: u64, nodes: &[Node], choices: &[Candidate])
+        -> bool uses alloc {
+    let terms: Vec<Term> = vec_new();
+    let bounds = Axis { lo: 0, hi: 1, lower: true, upper: true };
+    match emit(&target,&inputs,output,&bounds,&nodes,&terms,&choices) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn limits() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let root = models::constant(&mut nodes,&mut terms,1)?;
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,9);
+    for i in 0usize..9 { vec_push(&mut choices,choice(root,options::CONSTANT)); }
+    let inputs = [0u64;17];
+    let invalid = [11u64];
+    let flag = leval_types::BOOL;
+    assert !refused(b"f",&inputs[0..16],flag,&nodes,&choices[0..8]);
+    assert refused(b"m::f",&inputs[0..1],flag,&nodes,&choices[0..1]);
+    assert refused(b"f",&inputs[0..0],flag,&nodes,&choices[0..1]);
+    assert refused(b"f",&inputs,flag,&nodes,&choices[0..1]);
+    assert refused(b"f",&inputs[0..1],flag,&nodes,&choices[0..0]);
+    assert refused(b"f",&inputs[0..1],flag,&nodes,&choices);
+    assert refused(b"f",&invalid,flag,&nodes,&choices[0..1]);
+    assert refused(b"f",&inputs[0..1],leval_types::NONE,&nodes,&choices[0..1]);
+    assert refused(b"f",&inputs[0..1],leval_types::BIGINT,&nodes,&choices[0..1]);
+    assert refused(b"f",&inputs[0..1],flag,&nodes[0..0],&choices[0..1]);
+    Some(())
+}
+
+#[test]
+fn column_shapes_type_bounds_and_model_handles_are_checked() uses alloc {
+    assert limits() == Some(());
+}

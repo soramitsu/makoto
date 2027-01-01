@@ -1,0 +1,93 @@
+// Keep the full xorshift state between draws. Only the returned word is
+// truncated, including the draw that supplies the Boolean input.
+use program::Step;
+
+fn draw(state: &mut u64) -> u64 {
+    state ^= state <<% 13;
+    state ^= state >> 7;
+    state ^= state <<% 17;
+    state & 0xffffffff
+}
+
+fn sample(state: &mut u64, row: &mut [u64]) {
+    for j in 0usize..4 { row[j] = draw(&mut state); }
+    row[2] = row[2] & 1;
+}
+
+fn answer(row: &[u64]) -> u64 {
+    if row[2] != 0 { row[3] & !row[0] } else { row[3] }
+}
+
+#[test]
+fn discover_intermediates_and_reuse_the_same_input() uses alloc {
+    let widths = [32usize,32,1,32];
+    let mut state = 9231u64;
+    let mut rows = [0u64;512];
+    let mut labels = [0u64;128];
+    for i in 0usize..128 {
+        sample(&mut state,&mut rows[4*i..4*i+4]);
+        labels[i] = answer(&rows[4*i..4*i+4]);
+    }
+    assert rows[0] == 2340865927 && rows[3] == 2889694447;
+    let mut answers = [0u64;1037];
+    let mut trace: Vec<u64> = vec_new();
+    let mut stats = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    let mut calls = 0usize;
+    while true {
+        let status = interventions::resume_size(&rows,&labels,&widths,32,&answers[0..calls],
+                                                &mut trace,&mut stats,&mut code);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && code.len() == 0;
+        assert calls < answers.len() && trace.len() == 4*(calls+1);
+        answers[calls] = answer(&trace[4*calls..trace.len()]);
+        calls += 1;
+    }
+    // The first row exposes d, c and a. Two complete passes then check
+    // that dropping b still preserves every answer, even on earlier rows.
+    assert calls == 9+2*128 && stats.queries == calls && trace.len() == 4*calls;
+    assert stats.selected == 1 && stats.fallbacks == 0;
+    assert stats.candidates > stats.rounds*stats.peak_classes;
+    for i in 0usize..128 {
+        assert program::predict(&code,&rows[4*i..4*i+4]) == labels[i] as u128;
+        for pass in 0usize..2 {
+            let start = (9+pass*128+i)*4;
+            for j in 0usize..4 {
+                let expected = if j == 1 { 0u64 } else { rows[4*i+j] };
+                assert trace[start+j] == expected;
+            }
+        }
+    }
+    for i in 0usize..calls {
+        assert program::predict(&code,&trace[4*i..4*i+4]) == answers[i] as u128;
+    }
+
+    let mut fields = [false;4];
+    for i in 0usize..code.len() {
+        let s = code[i];
+        if s.op == program::FIELD {
+            assert s.a < 4 && !fields[s.a] && s.width == widths[s.a];
+            fields[s.a] = true;
+        }
+    }
+    assert fields[0] && !fields[1] && fields[2] && fields[3];
+    assert code[code.len()-1].op == program::IF;
+    let offsets = [0usize,1,2,3,4];
+    let missing = patches::expression(&code,b"",&offsets[0..1]);
+    match missing {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    let named = patches::expression(&code,b"abcd",&offsets);
+    match named {
+        Some(text) => { assert text.len() > 0; },
+        None => { assert false; },
+    }
+
+    let mut row = [0u64;4];
+    for i in 0usize..512 {
+        sample(&mut state,&mut row);
+        if i == 0 { assert row[0] == 694107995 && row[3] == 3001834779; }
+        assert program::predict(&code,&row) == answer(&row) as u128;
+    }
+}

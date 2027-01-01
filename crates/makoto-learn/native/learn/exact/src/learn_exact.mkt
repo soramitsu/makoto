@@ -1,0 +1,310 @@
+use learn_exact_compact::fit;
+use learn_exact_grid::{Grid, flat, full};
+use learn_exact_integer::larger;
+use learn_exact_model::{MAX_INPUTS, MAX_TABLE, monomials, score};
+use learn_exact_order::{ends, sorted};
+use learn_exact_pieces::pieces;
+use learn_exact_segments::table;
+use learn_failure::{plain, put, refuse};
+
+/// Largest total degree searched at each arity. It bounds the exact linear systems to at most 45
+/// unknowns.
+fn max_degree(arity: usize) -> u8 {
+    if arity == 1 {
+        6
+    } else if arity == 2 {
+        4
+    } else if arity == 3 {
+        3
+    } else if arity >= 4 && arity <= 8 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether every row has the arity of the first and it is from 1 to `MAX_INPUTS`.
+fn regular(rows: &[Vec<BigInt>]) -> bool {
+    if rows.len() == 0 {
+        return false;
+    }
+    let arity: usize = rows[0].len();
+    if arity == 0 || arity > MAX_INPUTS {
+        return false;
+    }
+    for i in 0..rows.len() {
+        if rows[i].len() != arity {
+            return false;
+        }
+    }
+    true
+}
+
+fn permitted(labels: &[BigInt], range: &Range) -> bool {
+    for i in 0..labels.len() {
+        if !range.contains(labels[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows as one table, or why the observations or the budget are refused.
+fn checked(rows: &[Vec<BigInt>], labels: &[BigInt], config: &Config) -> Result<Grid, Failure>
+    uses alloc
+    ensures match result {
+        Ok(g) => full(g),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.rows == labels.len(),
+        Err(_) => true,
+    }
+    ensures rows.len() == 0 || labels.len() != rows.len() || config.max_error < 0 ==> is_err(result)
+{
+    if rows.len() == 0 || rows.len() != labels.len() {
+        return Err(
+            refuse(Error::Shape, "exact fitting needs one label for each of at least one row"),
+        );
+    }
+    if !regular(&rows) {
+        return Err(refuse(Error::Shape, "exact fitting needs the same 1..=16 inputs in every row"));
+    }
+    if config.max_error < 0 {
+        return Err(refuse(Error::Domain, "the error budget must be nonnegative"));
+    }
+    if !permitted(&labels, &config.range) {
+        return Err(refuse(Error::Domain, "a label is outside the result type"));
+    }
+    let g = flat(&rows, rows[0].len())?;
+    if g.rows != labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(g)
+}
+
+fn wanted(config: &Config, f: Family) -> bool {
+    config.family == Family::Auto || config.family == f
+}
+
+/// Whether an automatic search has a model that meets the budget.
+fn done(config: &Config, found: &[Candidate]) -> bool {
+    if config.family != Family::Auto || config.accurate {
+        return false;
+    }
+    for i in 0..found.len() {
+        if found[i].score.max_error <= config.max_error {
+            return true;
+        }
+    }
+    false
+}
+
+/// Score a model and add it unless it is there.
+fn add(
+    found: &mut Vec<Candidate>,
+    rows: &[Vec<BigInt>],
+    labels: &[BigInt],
+    config: &Config,
+    family: Family,
+    model: Model,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..found.len() {
+        if found[i].model.same(&model) {
+            return Ok(());
+        }
+    }
+    let s = score(&model, &config.range, &rows, &labels);
+    let size = model.size();
+    put(&mut found, Candidate { family: family, model: model, score: s, size: size })
+}
+
+/// Add every formula as a model.
+fn add_all(
+    found: &mut Vec<Candidate>,
+    rows: &[Vec<BigInt>],
+    labels: &[BigInt],
+    config: &Config,
+    family: Family,
+    formulas: &[Formula],
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..formulas.len() {
+        let f = formulas[i].copied()?;
+        let m = Model::whole(f)?;
+        add(&mut found, &rows, &labels, &config, family, m)?;
+    }
+    Ok(())
+}
+
+fn constant(labels: &[BigInt]) -> Result<Model, Failure>
+    uses alloc
+{
+    let (low, high) = ends(&labels);
+    Model::whole(Formula::constant(low + (high - low) / 2))
+}
+
+/// Add one formula for all rows, by degree.
+fn curves(
+    found: &mut Vec<Candidate>,
+    rows: &[Vec<BigInt>],
+    g: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+) -> Result<(), Failure>
+    uses alloc
+    requires full(g) && labels.len() == g.rows
+{
+    for degree in 1..=max_degree(g.cols) {
+        let family = if degree == 1 { Family::Affine } else { Family::Polynomial };
+        if done(&config, &found) {
+            break;
+        }
+        if !wanted(&config, family) {
+            continue;
+        }
+        let features = monomials(g.cols, degree)?;
+        if features.len() == usize::MAX {
+            return Err(plain(Error::Limit));
+        }
+        // A curve through as many points as it has coefficients explains nothing. An affine fit
+        // keeps the simplest answer for tiny tables.
+        if degree > 1 && g.rows < features.len() +% 2 {
+            break;
+        }
+        // Curves of high degree are only worth approximating with a budget.
+        let approximate = degree <= 2 || config.max_error != 0;
+        let formulas = fit(&g, &labels, &features, &config, approximate, false)?;
+        add_all(&mut found, &rows, &labels, &config, family, &formulas)?;
+    }
+    Ok(())
+}
+
+/// What the candidates are ordered by.
+struct Keys {
+    excess: Vec<BigInt>,
+    errors: Vec<BigInt>,
+    sizes: Vec<BigInt>,
+    order: Vec<usize>,
+}
+
+fn keys(found: &[Candidate], budget: BigInt) -> Result<Keys, Failure>
+    uses alloc
+{
+    let mut excess: Vec<BigInt> = vec_new();
+    let mut errors: Vec<BigInt> = vec_new();
+    let mut sizes: Vec<BigInt> = vec_new();
+    let mut order: Vec<usize> = vec_new();
+    for i in 0..found.len() {
+        let error: BigInt = found[i].score.max_error;
+        put(&mut excess, larger(error - budget, 0))?;
+        put(&mut errors, error)?;
+        put(&mut sizes, found[i].size as BigInt)?;
+        put(&mut order, i)?;
+    }
+    Ok(Keys { excess: excess, errors: errors, sizes: sizes, order: order })
+}
+
+/// The candidates in the given order.
+fn arranged(found: &[Candidate], order: &[usize]) -> Result<Vec<Candidate>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Candidate> = vec_new();
+    for k in 0..order.len() {
+        let i: usize = order[k];
+        if i >= found.len() {
+            return Err(plain(Error::Shape));
+        }
+        let family: Family = found[i].family;
+        let s: Score = found[i].score;
+        let size: u64 = found[i].size;
+        let model = found[i].model.copied()?;
+        put(&mut out, Candidate { family: family, model: model, score: s, size: size })?;
+    }
+    Ok(out)
+}
+
+/// Preferred first: by the excess over the budget, the error if accuracy matters, and the size.
+/// Equals stay in the order in which they were found.
+fn preferred(config: &Config, found: &[Candidate]) -> Result<Vec<Candidate>, Failure>
+    uses alloc
+{
+    let k = keys(&found, config.max_error)?;
+    let mut order = sorted(&k.order, &k.sizes)?;
+    if config.accurate {
+        order = sorted(&order, &k.errors)?;
+    }
+    order = sorted(&order, &k.excess)?;
+    arranged(&found, &order)
+}
+
+/// Add copies of piecewise models.
+fn add_models(
+    found: &mut Vec<Candidate>,
+    rows: &[Vec<BigInt>],
+    labels: &[BigInt],
+    config: &Config,
+    models: &[Model],
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..models.len() {
+        let m = models[i].copied()?;
+        add(&mut found, &rows, &labels, &config, Family::Piecewise, m)?;
+    }
+    Ok(())
+}
+
+pub fn search(rows: &[Vec<BigInt>], labels: &[BigInt], config: &Config) -> Result<Search, Failure> {
+    let g = checked(&rows, &labels, &config)?;
+    let mut found: Vec<Candidate> = vec_new();
+    if wanted(&config, Family::Constant) {
+        let m = constant(&labels)?;
+        add(&mut found, &rows, &labels, &config, Family::Constant, m)?;
+    }
+    curves(&mut found, &rows, &g, &labels, &config)?;
+    let unexplained = divided(&mut found, &rows, &g, &labels, &config)?;
+    if config.family == Family::Table {
+        let m = tabulated(&g, &labels)?;
+        add(&mut found, &rows, &labels, &config, Family::Table, m)?;
+    }
+    let candidates = preferred(&config, &found)?;
+    Ok(Search { candidates: candidates, unexplained: unexplained })
+}
+
+/// Add the piecewise models if they are wanted. The result is the rows that no piece explains.
+fn divided(
+    found: &mut Vec<Candidate>,
+    rows: &[Vec<BigInt>],
+    g: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+) -> Result<Vec<usize>, Failure>
+    uses alloc
+    requires full(g) && labels.len() == g.rows
+{
+    if !wanted(&config, Family::Piecewise) || done(&config, &found) {
+        return Ok(vec_new());
+    }
+    let mut split = pieces(&g, &labels, &config)?;
+    add_models(&mut found, &rows, &labels, &config, &split.models)?;
+    let left = mem_replace(&mut split.unexplained, vec_new());
+    Ok(left)
+}
+
+fn tabulated(g: &Grid, labels: &[BigInt]) -> Result<Model, Failure>
+    uses alloc
+    requires full(g) && labels.len() == g.rows
+{
+    if g.rows > MAX_TABLE {
+        return Err(refuse(Error::Limit, "a table model takes at most 64 rows"));
+    }
+    let mut order: Vec<usize> = vec_new();
+    for i in 0..g.rows {
+        put(&mut order, i)?;
+    }
+    table(&g, &labels, &order)
+}

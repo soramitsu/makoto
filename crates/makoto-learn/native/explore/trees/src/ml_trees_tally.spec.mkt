@@ -1,0 +1,95 @@
+use ml_error::Error;
+use ml_trees_scan::{Best, Item, Moment};
+
+// What a tree is grown for: the weights and targets of the rows, the sums over the node that is
+// being split, and the best split of it so far. All sums are of whole numbers, so they are
+// exact and do not depend on the order of the rows.
+
+/// The impurity of a node.
+#[derive(Copy)]
+pub enum Criterion {
+    /// `1 - sum p^2` over the proportions `p` of the classes.
+    Gini,
+    /// `- sum p log2 p`, in bits.
+    Entropy,
+    /// The mean squared distance of the targets from their mean.
+    Squared,
+}
+
+pub struct Tally {
+    pub criterion: Criterion,
+    /// The number of classes, and 1 for `Squared`.
+    pub outputs: usize,
+    pub items: Vec<Item>,
+    /// The targets, for `Squared`, in units of `2^target_exponent`.
+    pub targets: Vec<i128>,
+    pub target_exponent: i32,
+    /// Weights are in units of `2^exponent`.
+    pub exponent: i32,
+    /// The weight of all rows.
+    pub root: u64,
+    /// The sums over the node.
+    pub node: Moment,
+    /// For classes: their weights in the node, storage of the same length, and `x ln x`.
+    pub totals: Vec<u64>,
+    pub left: Vec<u64>,
+    pub table: Vec<i64>,
+    pub scale: f64,
+    pub best: Best,
+}
+
+/// A tally of classes, by the entropy or by the Gini impurity. `units` are weights in units of
+/// `2^exponent`, as `ml_trees_units` makes them. `Error::Shape` when the lengths differ, and
+/// `Error::Domain` for a label that is not below `classes`.
+pub fn of_classes(
+    labels: &[usize],
+    classes: usize,
+    units: &[u64],
+    exponent: i32,
+    entropy: bool,
+) -> Result<Tally, Error>
+    uses alloc;
+
+/// A tally of numbers, by the squared error. `Error::Domain` for an infinity or NaN.
+pub fn of_values(y: &[f64], units: &[u64], exponent: i32) -> Result<Tally, Error>
+    uses alloc;
+
+/// Give the rows other weights, in the same unit.
+pub fn reweigh(t: &mut Tally, units: &[u64]) -> Result<(), Error>
+    uses alloc;
+
+/// Start with the node that holds the rows of `seg`. The result says whether it can not be
+/// improved, because all rows have one class or one target.
+pub fn open(t: &mut Tally, seg: &[u64]) -> bool;
+
+/// Try the cuts `lo` to `hi` of a sorted column, as `ml_trees_scan` says, against the best
+/// split of the node so far. The position of a better one, or 0.
+pub fn scan(
+    t: &mut Tally,
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+) -> usize
+    requires known <= seg.len() && hi < seg.len()
+    ensures result <= hi;
+
+/// The weight of the node.
+pub fn weight(t: &Tally) -> f64;
+
+/// The impurity of the node, whose rows are those of `seg`. It is infinite when the squares of
+/// the targets overflow.
+pub fn impurity(t: &Tally, seg: &[u64]) -> f64;
+
+/// Append the proportions of the classes, or the mean of the targets.
+pub fn push_value(t: &Tally, out: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc;
+
+/// How much the best split lowers the impurity of the whole tree: `(W i - A a - B b) / R`,
+/// where `i`, `a` and `b` are the impurities of the node and of the two parts, `W`, `A` and `B`
+/// their weights, and `R` is the weight of all rows. It is never negative. For the Gini
+/// impurity and the squared error the difference is exact before it is rounded, and it is 0
+/// just when the parts have the same proportions or means. For the entropy a difference within
+/// the rounding error of 0 gives 0.
+pub fn decrease(t: &Tally) -> f64;

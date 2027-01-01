@@ -29,16 +29,14 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 stage=$(cd "$stage" && pwd -P)
-checker=$(sh "$here/concrete_checks/build.sh" "$stage")
 if [[ $1 == tools ]]; then
-    (
-        cd "$root"
-        cargo run --locked --release -q -p saniwa --example norito_span_evidence -- tools >"$stage/tools"
-        cargo metadata --no-deps --format-version 1 >"$stage/metadata"
-    )
-    "$checker" tools "$stage/tools" "$stage/metadata"
+    # The program prints the prepared Lean tools and its own path, which
+    # the later commands use to decode objects.
+    prover=$(sh "$here/linked_proofs/build.sh")
+    "$prover" tools "$root/formal/lean/lean-toolchain.sha256"
     exit
 fi
+checker=$(sh "$here/concrete_checks/build.sh" "$stage")
 "$checker" paths "$2" >"$stage/paths"
 lean='' kernel='' decoder='' exporter=''
 while IFS= read -r -d '' key && IFS= read -r -d '' value; do

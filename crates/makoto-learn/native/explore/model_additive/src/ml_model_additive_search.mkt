@@ -1,0 +1,401 @@
+use ml_exp::exp;
+use ml_log::ln;
+use ml_matrix::zeros;
+use ml_model_additive_slopes::{Slopes, slopes};
+use ml_model_additive_state::{is_resolved, assess, cell};
+use ml_model_terms::NONE;
+use ml_real::{INFINITY, clamp};
+use ml_vec::{copied, filled};
+
+/// The most steps, the longest step in one logarithm, and the longest one at which the search ends.
+const STEPS: usize = 200;
+const FAR: f64 = 4.0;
+const NEAR: f64 = 1e-7;
+
+/// How a penalty takes part.
+const FREE: usize = 0;
+const INFINITE: usize = 1;
+const LEAST: usize = 2;
+
+struct Search {
+    logs: Vec<f64>,
+    held: Vec<usize>,
+    /// The logarithms between which a penalty is finite, and a middle one.
+    lows: Vec<f64>,
+    tops: Vec<f64>,
+    middles: Vec<f64>,
+    /// The logarithm at which infinity was refused last.
+    refused: Vec<f64>,
+    /// How often a penalty became finite again.
+    returns: Vec<usize>,
+    score: f64,
+    trials: usize,
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn mark(x: &mut [usize], i: usize, v: usize)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn kind(x: &[usize], i: usize) -> usize {
+    if i < x.len() { x[i] } else { INFINITE }
+}
+
+/// The penalties of the logarithms.
+fn penalties_of(logs: &[f64], held: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(logs.len(), INFINITY)?;
+    for k in 0..logs.len() {
+        if kind(&held, k) != INFINITE {
+            set(&mut out, k, exp(logs[k]));
+        }
+    }
+    Ok(out)
+}
+
+fn prepare(m: &Model) -> Result<Search, Error>
+    uses alloc
+{
+    let count = m.layout.penalties;
+    let p = m.g.len();
+    let mut data = filled(count, 0.0)?;
+    let mut weight = filled(count, 0.0)?;
+    let mut ratio = filled(count, 0.0)?;
+    for j in 0..p {
+        for k in 0..2usize {
+            let i = 2 *% j +% k;
+            if i < m.layout.owners.len() {
+                let o = m.layout.owners[i];
+                if o != NONE {
+                    let d = cell(&m.layout.factors, i);
+                    let a = cell(&m.gram, j *% p +% j);
+                    let (s, t, r) = (
+                        cell(&data, o) + a,
+                        cell(&weight, o) + d,
+                        cell(&ratio, o) + a / d,
+                    );
+                    set(&mut data, o, s);
+                    set(&mut weight, o, t);
+                    set(&mut ratio, o, r);
+                }
+            }
+        }
+    }
+    let mut lows = filled(count, 0.0)?;
+    let mut tops = filled(count, 0.0)?;
+    let mut middles = filled(count, 0.0)?;
+    for k in 0..count {
+        let middle = ln(cell(&data, k) / cell(&weight, k));
+        set(&mut middles, k, middle);
+        set(&mut lows, k, middle - 25.0);
+        // Here the columns of the penalty have less than 1e-5 effective degrees of freedom.
+        set(&mut tops, k, ln(cell(&ratio, k)) + 11.5);
+    }
+    let logs = copied(&middles)?;
+    let held = filled(count, FREE)?;
+    let refused = filled(count, -INFINITY)?;
+    let returns = filled(count, 0usize)?;
+    Ok(
+        Search {
+            logs: logs,
+            held: held,
+            lows: lows,
+            tops: tops,
+            middles: middles,
+            refused: refused,
+            returns: returns,
+            score: INFINITY,
+            trials: 0,
+        },
+    )
+}
+
+/// The score at the logarithms `logs`.
+fn attempt(s: &mut Search, m: &mut Model, x: &Matrix, logs: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let v = penalties_of(&logs, &s.held)?;
+    s.trials = s.trials +% 1;
+    assess(&mut m, &x, &v)
+}
+
+/// The step of Newton's method for the penalties that are free. The second derivatives are raised
+/// on their diagonal until they belong to a minimum.
+fn direction(s: &Search, d: &Slopes) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let count = s.logs.len();
+    let mut out = filled(count, 0.0)?;
+    let mut largest = 0.0;
+    for k in 0..count {
+        let v = f64_abs(cell(&d.second, k *% count +% k));
+        if kind(&s.held, k) == FREE && v > largest {
+            largest = v;
+        }
+    }
+    let mut right = filled(count, 0.0)?;
+    for k in 0..count {
+        if kind(&s.held, k) == FREE {
+            set(&mut right, k, -cell(&d.first, k));
+        }
+    }
+    let mut more = 0.0;
+    for _try in 0..30usize {
+        let mut h = zeros(count, count)?;
+        for a in 0..count {
+            for b in 0..count {
+                let i = a *% count +% b;
+                let both = kind(&s.held, a) == FREE && kind(&s.held, b) == FREE;
+                let v = if both { cell(&d.second, i) } else { 0.0 };
+                let own = if a != b { 0.0 } else { if both { more } else { 1.0 } };
+                set(&mut h.data, i, v + own);
+            }
+        }
+        match ml_cholesky::factor(&h) {
+            Ok(l) => {
+                let v = ml_cholesky::solve(&l, &right)?;
+                for k in 0..count {
+                    set(&mut out, k, clamp(cell(&v, k), -FAR, FAR));
+                }
+                return Ok(out);
+            }
+            Err(_) => {}
+        }
+        more = if more > 0.0 { 4.0 * more } else { 1e-3 * largest + 1e-12 };
+    }
+    // Follow the first derivatives alone.
+    for k in 0..count {
+        set(&mut out, k, clamp(cell(&right, k), -1.0, 1.0));
+    }
+    Ok(out)
+}
+
+fn longest(x: &[f64]) -> f64 {
+    let mut a = 0.0;
+    for i in 0..x.len() {
+        let v = f64_abs(x[i]);
+        if v > a || v != v {
+            a = v;
+        }
+    }
+    a
+}
+
+/// Whether to see what an infinite penalty gives: the columns of the penalty hold nearly nothing,
+/// or it has reached the end of its range, and it is to grow further.
+fn is_vanishing(s: &Search, d: &Slopes, step: &[f64], k: usize) -> bool {
+    let v = cell(&s.logs, k);
+    let growing = cell(&step, k) > 0.3 && cell(&d.freedom, k) < 0.2;
+    kind(&s.held, k) == FREE
+        && (growing && v > cell(&s.refused, k) + 2.0
+            || cell(&step, k) > 0.0 && v >= cell(&s.tops, k))
+}
+
+/// Try infinity for one penalty. Whether it stays there.
+fn vanish(s: &mut Search, m: &mut Model, x: &Matrix, k: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let logs = copied(&s.logs)?;
+    mark(&mut s.held, k, INFINITE);
+    let score = attempt(&mut s, &mut m, &x, &logs)?;
+    let end = cell(&s.logs, k) >= cell(&s.tops, k);
+    if score <= s.score + 1e-9 || end && score <= s.score + 1e-3 {
+        s.score = score;
+        return Ok(true);
+    }
+    mark(&mut s.held, k, if end { LEAST } else { FREE });
+    let v = cell(&s.logs, k);
+    set(&mut s.refused, k, v);
+    let back = attempt(&mut s, &mut m, &x, &logs)?;
+    s.score = back;
+    Ok(false)
+}
+
+/// Make the infinite penalties finite whose inverse would lower the score by growing from 0.
+fn release(s: &mut Search, d: &Slopes) -> bool {
+    let mut any = false;
+    for k in 0..s.logs.len() {
+        if kind(&s.held, k) == INFINITE && cell(&d.release, k) < 0.0 && kind(&s.returns, k) < 2 {
+            mark(&mut s.held, k, FREE);
+            let n = kind(&s.returns, k) +% 1;
+            mark(&mut s.returns, k, n);
+            // The penalty at which about one of the degrees of freedom is left.
+            let v = cell(&s.tops, k) - 11.5;
+            set(&mut s.logs, k, v);
+            set(&mut s.refused, k, v);
+            any = true;
+        }
+    }
+    any
+}
+
+/// Take the largest of the step, its half, its quarter, .. that does not raise the score. False
+/// when there is none, and then the model is back where it was.
+fn walk(s: &mut Search, m: &mut Model, x: &Matrix, step: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let old_logs = copied(&s.logs)?;
+    let mut t = 1.0;
+    for _half in 0..30usize {
+        let mut logs = copied(&old_logs)?;
+        for k in 0..logs.len() {
+            let v = cell(&logs, k) + t * cell(&step, k);
+            let low = cell(&s.lows, k);
+            let top = cell(&s.tops, k);
+            set(&mut logs, k, if v < low { low } else { if v > top { top } else { v } });
+        }
+        let score = attempt(&mut s, &mut m, &x, &logs)?;
+        if score <= s.score + 1e-12 * f64_abs(s.score) {
+            s.score = score;
+            s.logs = logs;
+            return Ok(true);
+        }
+        t = 0.5 * t;
+    }
+    let back = attempt(&mut s, &mut m, &x, &old_logs)?;
+    s.score = back;
+    Ok(false)
+}
+
+/// Hold the penalties at the lower end that are to fall further.
+fn stop_at_ends(s: &mut Search, step: &[f64]) {
+    for k in 0..s.logs.len() {
+        if kind(&s.held, k) == FREE
+            && cell(&s.logs, k) <= cell(&s.lows, k)
+            && cell(&step, k) < 0.0 {
+            mark(&mut s.held, k, LEAST);
+        }
+    }
+}
+
+/// Begin with a finite score.
+fn begin(s: &mut Search, m: &mut Model, x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    // When the columns without a penalty leave nothing, all others stay out.
+    let count = s.logs.len();
+    let start = copied(&s.logs)?;
+    s.held = filled(count, INFINITE)?;
+    let least = attempt(&mut s, &mut m, &x, &start)?;
+    if m.plain && m.deviance <= 1e-26 * m.total || count == 0 || m.used <= m.free {
+        s.score = least;
+        return Ok(true);
+    }
+    s.held = filled(count, FREE)?;
+    for _raise in 0..12usize {
+        let logs = copied(&s.logs)?;
+        let v = attempt(&mut s, &mut m, &x, &logs)?;
+        s.score = v;
+        if v < INFINITY {
+            return Ok(false);
+        }
+        for k in 0..count {
+            let raised = cell(&s.logs, k) + 2.0;
+            set(&mut s.logs, k, raised);
+        }
+    }
+    Err(Error::Domain)
+}
+
+pub fn choose(m: &mut Model, x: &Matrix) -> Result<Path, Error> {
+    let mut s = prepare(&m)?;
+    let done = begin(&mut s, &mut m, &x)?;
+    let mut settled = done;
+    if !done {
+        for _step in 0..STEPS {
+            let v = penalties_of(&s.logs, &s.held)?;
+            let d = slopes(&m, &x, &v)?;
+            let step = direction(&s, &d)?;
+            if longest(&step) <= NEAR {
+                let any = release(&mut s, &d);
+                if !any {
+                    settled = true;
+                    break;
+                }
+                let logs = copied(&s.logs)?;
+                let score = attempt(&mut s, &mut m, &x, &logs)?;
+                s.score = score;
+                continue;
+            }
+            let mut tried = false;
+            for k in 0..s.logs.len() {
+                if !tried && is_vanishing(&s, &d, &step, k) {
+                    let _stays = vanish(&mut s, &mut m, &x, k)?;
+                    tried = true;
+                }
+            }
+            if tried {
+                continue;
+            }
+            stop_at_ends(&mut s, &step);
+            let moved = walk(&mut s, &mut m, &x, &step)?;
+            if !moved {
+                settled = longest(&step) <= 1e-4;
+                break;
+            }
+        }
+    }
+    let v = penalties_of(&s.logs, &s.held)?;
+    let mut edge = false;
+    for k in 0..s.held.len() {
+        if kind(&s.held, k) == LEAST {
+            edge = true;
+        }
+    }
+    concluded(&m, &x, v, s.score, s.trials, settled, edge)
+}
+
+fn concluded(
+    m: &Model,
+    x: &Matrix,
+    penalties: Vec<f64>,
+    score: f64,
+    trials: usize,
+    settled: bool,
+    edge: bool,
+) -> Result<Path, Error>
+    uses alloc
+{
+    let mut d = slopes(&m, &x, &penalties)?;
+    let freedom = mem_replace(&mut d.freedom, vec_new());
+    Ok(
+        Path {
+            penalties: penalties,
+            score: score,
+            slope: longest(&d.first),
+            freedom: freedom,
+            trials: trials,
+            settled: settled,
+            edge: edge,
+        },
+    )
+}
+
+pub fn given(m: &mut Model, x: &Matrix, penalties: &[f64]) -> Result<Path, Error> {
+    if penalties.len() != m.layout.penalties {
+        return Err(Error::Shape);
+    }
+    for k in 0..penalties.len() {
+        if !(penalties[k] >= 0.0) {
+            return Err(Error::Domain);
+        }
+    }
+    let score = assess(&mut m, &x, &penalties)?;
+    if !m.found || (m.converged && !is_resolved(&m)?) {
+        return Err(Error::Domain);
+    }
+    let v = copied(&penalties)?;
+    concluded(&m, &x, v, score, 1, true, false)
+}

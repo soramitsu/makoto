@@ -1,0 +1,172 @@
+use ml_sort::Key;
+impl Key for Bit {
+    spec fn le(a: Bit, b: Bit) -> bool {
+        a.column < b.column || (a.column == b.column && a.bit <= b.bit)
+    }
+    fn at_most(&self, other: &Bit) -> bool {
+        self.column < other.column || (self.column == other.column && self.bit <= other.bit)
+    }
+    lemma le_total(a: Bit, b: Bit) {}
+    lemma le_trans(a: Bit, b: Bit, c: Bit) {}
+}
+// Duplicate sorted Bit values exercise both shared argument positions.
+fn first_index(a: &[Bit], x: Bit) -> usize
+    ensures result <= a.len()
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo < hi
+        invariant lo <= hi && hi <= a.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if x.at_most(&a[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+fn locate(set: &[Bit], x: Bit) -> bool {
+    let i = first_index(&set, x);
+    if i < set.len() && set[i].at_most(&x) { true } else { false }
+}
+
+// Ranks enumerate the lexicographic ordering in groups of four.
+// The expected positions are explicit, independent of the comparison.
+fn query(a: &[Bit], rank: usize, expected: usize, present: bool) {
+    let x = Bit { column: rank / 4, bit: (rank % 4) as u32 };
+    let k = first_index(&a, x);
+    let hit = locate(&a, x);
+    assert k == expected;
+    assert hit == present;
+}
+
+fn gaps() -> usize uses alloc {
+    let mut items: Vec<Bit> = vec_new();
+    query(&items, 1, 0, false);
+    if !vec_try_reserve(&mut items, 6) { return 0; }
+    let two = Bit { column: 0, bit: 2 };
+    let four = Bit { column: 1, bit: 0 };
+    let eight = Bit { column: 2, bit: 0 };
+    vec_push(&mut items, two);
+    vec_push(&mut items, two);
+    vec_push(&mut items, four);
+    vec_push(&mut items, four);
+    vec_push(&mut items, eight);
+    vec_push(&mut items, eight);
+    query(&items, 1, 0, false);
+    query(&items, 2, 0, true);
+    query(&items, 3, 2, false);
+    query(&items, 4, 2, true);
+    query(&items, 5, 4, false);
+    query(&items, 7, 4, false);
+    query(&items, 8, 4, true);
+    query(&items, 9, 6, false);
+    return 9;
+}
+fn ordered(lo: Bit, hi: Bit) {
+    let forward = lo.at_most(&hi);
+    let reverse = hi.at_most(&lo);
+    let tie = hi.at_most(&hi);
+    assert forward && !reverse && tie;
+}
+
+fn endpoints() -> usize {
+    let zero = Bit { column: 0, bit: 0 };
+    let big_column = Bit { column: 18446744073709551615usize, bit: 0 };
+    let big_bit = Bit { column: 0, bit: 4294967295u32 };
+    let column_lo = Bit { column: 9223372036854775807usize, bit: 4294967295u32 };
+    let column_hi = Bit { column: 9223372036854775808usize, bit: 0 };
+    let bit_lo = Bit { column: 18446744073709551615usize, bit: 2147483647u32 };
+    let bit_hi = Bit { column: 18446744073709551615usize, bit: 2147483648u32 };
+    ordered(zero, big_column);
+    ordered(zero, big_bit);
+    ordered(column_lo, column_hi);
+    ordered(bit_lo, bit_hi);
+    ordered(big_bit, big_column);
+    return 5;
+}
+pub fn exercise() -> usize uses alloc {
+    let mut items: Vec<Bit> = vec_new();
+    let mut count: usize = 0;
+    for i in 0usize..129 {
+        for j in 0usize..145 {
+            let x = Bit { column: j / 8, bit: (j % 8) as u32 };
+            let k = first_index(&items, x);
+            let hit = locate(&items, x);
+            if j < i {
+                assert k == 2 * j && hit;
+            } else {
+                assert k == 2 * i && !hit;
+            }
+            count = count + 1;
+        }
+        let member = Bit { column: i / 8, bit: (i % 8) as u32 };
+        if !vec_try_reserve(&mut items, 2) { return 0; }
+        vec_push(&mut items, member);
+        vec_push(&mut items, member);
+    }
+    let extra = gaps();
+    let bounds = endpoints();
+    assert extra == 9 && bounds == 5;
+    let ranks = merge_trials();
+    assert ranks == 23120;
+    return count + extra + bounds;
+}
+
+// Concrete Bit client of the comparison in ml_sort::merge_by.
+fn combine(a: &[usize], keys: &[Bit], out: &mut [usize], lo: usize, mid: usize, hi: usize)
+    requires lo <= mid && mid <= hi && hi <= a.len() && a.len() == out.len()
+{
+    let mut i: usize = lo;
+    let mut j: usize = mid;
+    for k in lo..hi {
+        let left = j >= hi || (i < mid && keys[a[i]].at_most(&keys[a[j]]));
+        let x = if left { a[i] } else { a[j] };
+        out[k] = x;
+        if left { i = i + 1; } else { j = j + 1; }
+    }
+}
+
+// Both runs traverse storage in decreasing order. A separate rank
+// calculation counts strictly smaller values and earlier equal inputs.
+fn merge_trials() -> usize uses alloc {
+    let mut count: usize = 0;
+    for stride in 1usize..6 {
+        let mut keys: Vec<Bit> = vec_new();
+        if !vec_try_reserve(&mut keys, 32) { return 0; }
+        for i in 0usize..32 {
+            let value = (31 - i) / stride;
+            let key = Bit { column: value / 4, bit: (value % 4) as u32 };
+            vec_push(&mut keys, key);
+        }
+        for left in 0usize..17 {
+            for right in 0usize..17 {
+                let mut a: [usize; 32] = [0; 32];
+                let mut out: [usize; 32] = [32; 32];
+                let n = left + right;
+                for i in 0usize..left { a[i] = 31 - 2 * i; }
+                for j in 0usize..right { a[left + j] = 30 - 2 * j; }
+                combine(&a[0..n], &keys, &mut out[0..n], 0, left, n);
+                for i in 0usize..n {
+                    let mut rank: usize = 0;
+                    let this = (31 - a[i]) / stride;
+                    for j in 0usize..n {
+                        let that = (31 - a[j]) / stride;
+                        if that < this || (that == this && j < i) {
+                            rank += 1;
+                        }
+                    }
+                    assert out[rank] == a[i];
+                    count += 1;
+                }
+                if n < 32 { assert out[n] == 32; }
+            }
+        }
+    }
+    assert count == 23120;
+    return count;
+}

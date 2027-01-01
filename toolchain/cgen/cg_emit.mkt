@@ -1,0 +1,1100 @@
+// The statements of one function. Pending actions are on a stack, four
+// cells each, so nested blocks need no recursion. The text of an action is
+// made when it runs: names of layouts and constants follow that order.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::bad;
+use cg_unit::unsupported;
+use cg_unit::push;
+use cg_unit::line;
+use cg_unit::text;
+use cg_unit::begin;
+use cg_unit::begin_text;
+use cg_unit::end;
+use cg_expr::Value;
+use cg_expr::operand;
+use cg_expr::operand_text;
+use cg_expr::text_of;
+use cg_expr::place;
+use cg_int::Operation;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::f5;
+use cg_text::f6;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_NE;
+use core_ids::FUNC_RET;
+use core_ids::INTRINSIC_PRINTBOOL;
+use core_ids::INTRINSIC_PRINTINT;
+use core_ids::INTRINSIC_PRINTLN;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::INTRINSIC_PRINTUINT;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::OPERAND_COPY;
+use core_ids::OPERAND_MOVE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_BOOL;
+use core_ids::PATTERN_INT;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_UNBOX;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_INDEX;
+use core_ids::RVVARIANT_TY;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTRANGECHECK_PLACE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTVARIANTCHECK_PLACE;
+use core_ids::STMTVARIANTCHECK_VARIANT;
+use core_ids::STMTWHILE_UNROLL;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::UNOP_NEG;
+use core_ids::UNOP_NOT;
+
+// a is a block and b the position of its next statement.
+const BLOCK: u64 = 0;
+const STATEMENT: u64 = 1;
+const END: u64 = 2;
+const ELSE: u64 = 3;
+// Leave the loop unless operand a holds.
+const CONDITION: u64 = 4;
+// Close a loop with goto targets.
+const CLOSE: u64 = 5;
+// Arm b of the switch statement a.
+const ARM: u64 = 6;
+// The parts of the loop statement a. b tells a plain loop from one with
+// goto targets, or the kind of its scan.
+const LOOP: u64 = 7;
+const LOOP_COMPARE: u64 = 8;
+const COMPARE_REST: u64 = 9;
+const LOOP_SCAN: u64 = 10;
+const SCAN_REST: u64 = 11;
+const LOOP_BODY: u64 = 12;
+const BYTE_SCAN: u64 = 13;
+// Go back to the proved sites a..b.
+const RANGE: u64 = 14;
+// Both versions of a loop inside the other branch of a cursor test.
+const GUARDED: u64 = 15;
+// Go back to a copy route: its kind, output and source.
+const ROUTE: u64 = 16;
+
+pub fn later(u: &mut Unit, op: u64, a: u64, b: u64, c: u64) uses alloc {
+    push(&mut u.cur.todo,op);
+    push(&mut u.cur.todo,a);
+    push(&mut u.cur.todo,b);
+    push(&mut u.cur.todo,c);
+}
+
+// ---- Let -------------------------------------------------------------------
+
+fn as_int(p: &Image, u: &mut Unit, ty: u64) -> Option<u64> uses alloc {
+    let i = cg_types::as_int(&mut u.ty,&p,ty);
+    if i == cg_types::NOT_INT { bad(&mut u,b"expected machine integer operand"); return None; }
+    Some(i)
+}
+
+fn store(u: &mut Unit, target: u64, value: u64) uses alloc {
+    let s = f2(&mut u.t,b"# = #;",target,value);
+    line(&mut u,s);
+}
+// A big integer that this statement computed is owned by nothing else yet.
+fn take(u: &mut Unit, target: u64, value: u64) -> Option<()> uses alloc {
+    let s = f2(&mut u.t,b"mk_big_take(&#, #);",target,value);
+    line(&mut u,s);
+    Some(())
+}
+
+fn coerce_big(p: &Image, u: &mut Unit, s: u64, o: u64, target: &Value, big: u64) -> Option<()> uses alloc {
+    let x = operand(&p,&mut u,o)?;
+    let from = cg_types::base(&mut u.ty,&p,x.ty);
+    let fk = cg_types::kind(&u.ty,from);
+    let mut value = x.text;
+    let mut negative = 0u64;
+    if fk == TY_INT {
+        let i = cg_types::inner(&u.ty,from);
+        value = cg_big::widen(&mut u,i,x.text);
+        if cg_types::signed(i) { negative = cg_big::negative(&mut u,i,x.text); }
+    } else if fk == TY_BIGINT { negative = f1(&mut u.t,b"mk_big_negative(#)",x.text); }
+    let faulty = cg_types::is(&u.ty,big,TY_BIGUINT) && negative != 0;
+    let op = Operation { value: value, class: if faulty { cg_int::OVERFLOW } else { 0 }, fails: negative, class2: 0, fails2: 0 };
+    let answer = cg_expr::operation(&p,&mut u,s,&op)?;
+    cg_expr::own(&p,&mut u,o)?;
+    if fk == TY_INT { return take(&mut u,target.text,answer); }
+    cg_expr::vacate(&p,&mut u,target.ty,target.text)?;
+    store(&mut u,target.text,answer);
+    Some(())
+}
+
+fn initialize(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let dst = cg_core::dst(&p,s);
+    if u.cur.tables[dst as usize] != 0 { return Some(()); }
+    let k = tag(&p,get(&p,cg_core::part(&p,s),STMTLET_RV));
+    let v = if k == RVALUE_NONE { 0 } else { cg_core::rv(&p,s) };
+    // The call before this statement already stored its result here.
+    if k == RVALUE_USE && tag(&p,v) == OPERAND_COPY && u.cur.targets[payload(&p,v) as usize] == dst+1 { return Some(()); }
+    let target = cg_expr::slot(&p,&mut u,dst)?;
+    let name = cg_layout::name(&p,&mut u,target.ty)?;
+    let shape = cg_types::base(&mut u.ty,&p,target.ty);
+    let mut value = 0u64;
+    if k == RVALUE_COERCE && cg_types::is_big(&u.ty,shape) { return coerce_big(&p,&mut u,s,v,&target,shape); }
+    if k == RVALUE_USE || k == RVALUE_COERCE {
+        cg_expr::own(&p,&mut u,v)?;
+        value = operand_text(&p,&mut u,v)?;
+    } else if k == RVALUE_LOAD {
+        let x = place(&p,&mut u,v)?;
+        let keep = cg_own::keep(&p,&mut u,x.ty,x.text)?;
+        if keep != 0 { line(&mut u,keep); }
+        value = x.text;
+    } else if k == RVALUE_LEN {
+        let n = cg_expr::length(&p,&mut u,v)?;
+        value = n.text;
+    } else if k == RVALUE_UNARY {
+        let x = operand(&p,&mut u,get(&p,v,RVUNARY_ARG))?;
+        let op = get(&p,v,RVUNARY_OP);
+        let big = cg_types::is_big_base(&mut u.ty,&p,x.ty);
+        if op == UNOP_NOT { value = f1(&mut u.t,b"!(#)",x.text); }
+        else if big {
+            let answer = if op == UNOP_NEG { f1(&mut u.t,b"mk_big_neg(#)",x.text) } else { f1(&mut u.t,b"mk_big_not(#)",x.text) };
+            return take(&mut u,target.text,answer);
+        } else {
+            let i = as_int(&p,&mut u,x.ty)?;
+            let r = if op == UNOP_NEG { cg_int::neg(&mut u.t,i,x.text) } else { cg_int::bit_not(&mut u.t,i,x.text) };
+            value = cg_expr::operation(&p,&mut u,s,&r)?;
+        }
+    } else if k == RVALUE_BINARY {
+        let op = get(&p,v,RVBINARY_OP);
+        let a = operand(&p,&mut u,get(&p,v,RVBINARY_LHS))?;
+        let b = operand(&p,&mut u,get(&p,v,RVBINARY_RHS))?;
+        let left = cg_types::base(&mut u.ty,&p,a.ty);
+        if op == BINOP_EQ || op == BINOP_NE {
+            value = cg_layout::equality(&p,&mut u,a.ty,a.text,b.text)?;
+            if op == BINOP_NE { value = f1(&mut u.t,b"!(#)",value); }
+        } else if cg_types::is_big(&u.ty,left) {
+            let unsigned = cg_types::is(&u.ty,left,TY_BIGUINT);
+            let r = cg_big::binary(&mut u,op,unsigned,a.text,b.text)?;
+            value = cg_expr::operation(&p,&mut u,s,&r)?;
+            if !cg_big::is_order(op) { return take(&mut u,target.text,value); }
+        } else {
+            let i = as_int(&p,&mut u,a.ty)?;
+            let r = cg_int::binary(&mut u.t,op,i,a.text,b.text);
+            value = cg_expr::operation(&p,&mut u,s,&r)?;
+        }
+    } else if k == RVALUE_CAST {
+        let x = operand(&p,&mut u,get(&p,v,RVCAST_ARG))?;
+        let to = get(&p,v,RVCAST_TO);
+        let big = cg_types::is_big_base(&mut u.ty,&p,x.ty);
+        if big {
+            if cg_types::is_wide(to) { u.layout.wide = true; }
+            let r = cg_big::narrow(&mut u,to,x.text);
+            value = cg_expr::operation(&p,&mut u,s,&r)?;
+        } else {
+            let i = as_int(&p,&mut u,x.ty)?;
+            let r = cg_int::cast(&mut u.t,i,to,get(&p,v,RVCAST_WRAPPING) == 1,x.text);
+            value = cg_expr::operation(&p,&mut u,s,&r)?;
+        }
+    } else if k == RVALUE_STRUCT || k == RVALUE_ARRAY {
+        let fields = if k == RVALUE_ARRAY { v } else { get(&p,v,RVSTRUCT_FIELDS) };
+        let list = cg_expr::owned_operands(&p,&mut u,fields)?;
+        value = if len(&p,fields) == 0 { f1(&mut u.t,b"(#){0}",name) }
+            else { if k == RVALUE_ARRAY { f2(&mut u.t,b"(#){ .data = { # } }",name,list) } else { f2(&mut u.t,b"(#){ # }",name,list) } };
+    } else if k == RVALUE_REPEAT {
+        let elem = get(&p,v,RVREPEAT_ELEM);
+        let a = operand_text(&p,&mut u,elem)?;
+        let n = get(&p,v,RVREPEAT_LEN);
+        if n > 0 {
+            cg_expr::vacate(&p,&mut u,target.ty,target.text)?;
+            let digits = num(&mut u.t,n);
+            let head = f1(&mut u.t,b"for (size_t i = 0; i < #; ++i)",digits);
+            begin(&mut u,head);
+            cg_expr::own(&p,&mut u,elem)?;
+            let set = f2(&mut u.t,b"#.data[i] = #;",target.text,a);
+            line(&mut u,set);
+            end(&mut u);
+            return Some(());
+        }
+        value = f1(&mut u.t,b"(#){0}",name);
+    } else if k == RVALUE_NONE { value = f1(&mut u.t,b"(#){0}",name); }
+    else if k == RVALUE_SOME {
+        let niche = cg_layout::niche(&p,&mut u,target.ty);
+        if !niche { cg_expr::own(&p,&mut u,v)?; }
+        let x = operand_text(&p,&mut u,v)?;
+        value = if niche { x } else { f2(&mut u.t,b"(#){ .tag = 1, .value = # }",name,x) };
+    } else if k == RVALUE_VARIANT {
+        let fields = get(&p,v,RVVARIANT_FIELDS);
+        let index = num(&mut u.t,get(&p,v,RVVARIANT_INDEX));
+        if len(&p,fields) == 0 { value = f2(&mut u.t,b"(#){ .tag = UINT32_C(#) }",name,index); }
+        else {
+            let enumeration = cg_types::make(&mut u.ty,TY_ENUM,get(&p,v,RVVARIANT_TY),0);
+            let c = cg_layout::name(&p,&mut u,enumeration)?;
+            let list = cg_expr::owned_operands(&p,&mut u,fields)?;
+            value = f4(&mut u.t,b"(#){ .tag = UINT32_C(#), .u = { .v# = { # } } }",c,index,index,list);
+        }
+    } else if k == RVALUE_TAG {
+        let x = place(&p,&mut u,v)?;
+        value = tag_of(&p,&mut u,x.ty,x.text)?;
+    } else if k == RVALUE_UNPACK {
+        let x = operand_text(&p,&mut u,v)?;
+        value = f1(&mut u.t,b"(#).f0",x);
+    } else {
+        assert k == RVALUE_UNBOX;
+        let x = operand(&p,&mut u,v)?;
+        let b = cg_types::base(&mut u.ty,&p,x.ty);
+        if !cg_types::is(&u.ty,b,TY_BOX) { bad(&mut u,b"Unbox of a value that is not a Box"); return None; }
+        let inside = cg_types::inner(&u.ty,b);
+        let c = cg_layout::name(&p,&mut u,inside)?;
+        u.extra.heap = true;
+        cg_expr::vacate(&p,&mut u,target.ty,target.text)?;
+        // Move the payload out, then release the box storage without it.
+        let move_out = f2(&mut u.t,b"# = *#;",target.text,x.text);
+        line(&mut u,move_out);
+        let free = f3(&mut u.t,b"mk_heap_free(#, sizeof(#), _Alignof(#));",x.text,c,c);
+        line(&mut u,free);
+        return Some(());
+    }
+    // The operands are other slots, or the target with a count of its own.
+    cg_expr::vacate(&p,&mut u,target.ty,target.text)?;
+    store(&mut u,target.text,value);
+    Some(())
+}
+
+// ---- Tags and patterns -----------------------------------------------------
+
+// The variant that an enum or Option value holds, as a uint32_t.
+fn tag_of(p: &Image, u: &mut Unit, ty: u64, value: u64) -> Option<u64> uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,ty);
+    if cg_types::is(&u.ty,b,TY_OPTION) {
+        let niche = cg_layout::niche(&p,&mut u,ty);
+        if niche { return Some(f1(&mut u.t,b"((uint32_t)((#) != 0))",value)); }
+        return Some(f1(&mut u.t,b"((uint32_t)(#).tag)",value));
+    }
+    if cg_types::is(&u.ty,b,TY_ENUM) { return Some(f1(&mut u.t,b"(#).tag",value)); }
+    bad(&mut u,b"tag of a value that is not an enum or Option");
+    None
+}
+
+fn tag_test(p: &Image, u: &mut Unit, ty: u64, value: u64, variant: u64) -> Option<u64> uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,ty);
+    if cg_types::is(&u.ty,b,TY_OPTION) {
+        let niche = cg_layout::niche(&p,&mut u,ty);
+        if niche { return Some(if variant == 0 { f1(&mut u.t,b"!(#)",value) } else { f1(&mut u.t,b"((#) != 0)",value) }); }
+        return Some(if variant == 0 { f1(&mut u.t,b"!(#).tag",value) } else { f1(&mut u.t,b"(#).tag",value) });
+    }
+    if cg_types::is(&u.ty,b,TY_ENUM) {
+        let n = num(&mut u.t,variant);
+        return Some(f2(&mut u.t,b"(#).tag == UINT32_C(#)",value,n));
+    }
+    bad(&mut u,b"variant pattern on a value that is not an enum or Option");
+    None
+}
+
+// The test of one arm that is not the last.
+fn pattern_test(p: &Image, u: &mut Unit, pattern: u64, ty: u64, value: u64) -> Option<u64> uses alloc {
+    let k = tag(&p,pattern);
+    if u.profile_02 {
+        if k == PATTERN_SOME { return tag_test(&p,&mut u,ty,value,1); }
+        if k == PATTERN_NONE { return tag_test(&p,&mut u,ty,value,0); }
+        if k == PATTERN_VARIANT { return tag_test(&p,&mut u,ty,value,payload(&p,pattern)); }
+        if k == PATTERN_BIND { return tag_test(&p,&mut u,ty,value,get(&p,payload(&p,pattern),PATTERNBIND_VARIANT)); }
+    }
+    if k == PATTERN_SOME { return Some(f1(&mut u.t,b"(#).tag",value)); }
+    if k == PATTERN_NONE { return Some(f1(&mut u.t,b"!(#).tag",value)); }
+    if k == PATTERN_VARIANT {
+        let n = num(&mut u.t,payload(&p,pattern));
+        return Some(f2(&mut u.t,b"(#).tag == UINT32_C(#)",value,n));
+    }
+    if k == PATTERN_BOOL {
+        let n = num(&mut u.t,payload(&p,pattern));
+        return Some(f2(&mut u.t,b"(#) == #",value,n));
+    }
+    if k == PATTERN_INT {
+        let big = cg_types::is_big_base(&mut u.ty,&p,ty);
+        if big {
+            let c = cg_big::value(&p,&mut u,payload(&p,pattern))?;
+            return Some(f2(&mut u.t,b"mk_big_cmp(#, #) == 0",value,c));
+        }
+        let i = as_int(&p,&mut u,ty)?;
+        match cg_int::literal(&mut u.t,&p,i,payload(&p,pattern)) {
+            Some(c) => { return Some(f2(&mut u.t,b"(#) == #",value,c)); },
+            None => {},
+        }
+        bad(&mut u,b"invalid integer pattern");
+        return None;
+    }
+    if k == PATTERN_WILDCARD { bad(&mut u,b"wildcard before final switch arm"); }
+    else { unsupported(&mut u,b"binding patterns"); }
+    None
+}
+
+// Set the slots of a binding arm and drop the unbound payload fields of a
+// moved scrutinee.
+fn bind_payload(p: &Image, u: &mut Unit, scrutinee: u64, v: &Value, pattern: u64) -> Option<()> uses alloc {
+    let some = tag(&p,pattern) == PATTERN_SOME;
+    let variant = if some { 1 } else { get(&p,payload(&p,pattern),PATTERNBIND_VARIANT) };
+    let binds = if some { 0 } else { get(&p,payload(&p,pattern),PATTERNBIND_BINDS) };
+    let count = if some { 1 } else { len(&p,binds) };
+    let shape = cg_types::base(&mut u.ty,&p,v.ty);
+    let inner = cg_types::inner(&u.ty,shape);
+    let option = cg_types::is(&u.ty,shape,TY_OPTION);
+    if !option && !cg_types::is(&u.ty,shape,TY_ENUM) {
+        bad(&mut u,b"binding pattern on a value that is not an enum or Option");
+        return None;
+    }
+    let fields = if option { 0 } else { cg_types::payload_list(&p,inner,variant) };
+    let arity = if option { variant as usize } else { len(&p,fields) };
+    if arity != count { bad(&mut u,b"binding pattern arity differs from the variant's payload"); return None; }
+    // A managed scrutinee keeps its payload, whichever way Core reads it.
+    let is_managed = cg_own::managed(&p,&mut u.ty,v.ty);
+    let moved = tag(&p,scrutinee) == OPERAND_MOVE && !is_managed;
+    for i in 0usize..count {
+        let bind = if some { payload(&p,pattern) } else { item(&p,binds,i) };
+        let mut ty = inner;
+        let mut field = 0u64;
+        if option {
+            let niche = cg_layout::niche(&p,&mut u,shape);
+            field = if niche { f1(&mut u.t,b"(#)",v.text) } else { f1(&mut u.t,b"(#).value",v.text) };
+        } else {
+            ty = cg_types::at(&mut u.ty,&p,item(&p,fields,i));
+            let a = num(&mut u.t,variant);
+            let b = num(&mut u.t,i as u64);
+            field = f3(&mut u.t,b"(#).u.v#.f#",v.text,a,b);
+        }
+        if bind != 0 {
+            let target = text_of(&p,&mut u,bind-1)?;
+            if !moved {
+                let keep = cg_own::keep(&p,&mut u,ty,field)?;
+                if keep != 0 { line(&mut u,keep); }
+            }
+            cg_expr::vacate(&p,&mut u,ty,target)?;
+            store(&mut u,target,field);
+        } else if moved {
+            let release = cg_own::release(&p,&mut u,ty,field)?;
+            if release != 0 { line(&mut u,release); }
+        }
+    }
+    Some(())
+}
+
+fn arm(p: &Image, u: &mut Unit, s: u64, i: usize) -> Option<()> uses alloc {
+    let r = cg_core::part(&p,s);
+    let arms = get(&p,r,STMTSWITCH_ARMS);
+    let scrutinee = get(&p,r,STMTSWITCH_SCRUTINEE);
+    let v = operand(&p,&mut u,scrutinee)?;
+    if len(&p,arms) == 0 { bad(&mut u,b"empty switch"); return None; }
+    let a = item(&p,arms,i);
+    let pattern = get(&p,a,SWITCHARM_PATTERN);
+    // The last arm covers every remaining value. Emitting it without a test
+    // also shows an exhaustive return to a C compiler.
+    if i+1 == len(&p,arms) { let head = cg_text::either(&mut u.t,i == 0,b"",b"else"); begin(&mut u,head); }
+    else {
+        let test = pattern_test(&p,&mut u,pattern,v.ty,v.text)?;
+        let head = if i == 0 { f1(&mut u.t,b"if (#)",test) } else { f1(&mut u.t,b"else if (#)",test) };
+        begin(&mut u,head);
+        later(&mut u,ARM,s,(i as u64)+1,0);
+    }
+    let k = tag(&p,pattern);
+    if u.profile_02 {
+        if k == PATTERN_SOME || k == PATTERN_BIND { bind_payload(&p,&mut u,scrutinee,&v,pattern)?; }
+    } else if k == PATTERN_SOME && payload(&p,pattern) != 0 {
+        let dst = text_of(&p,&mut u,payload(&p,pattern)-1)?;
+        let set = f2(&mut u.t,b"# = (#).value;",dst,v.text);
+        line(&mut u,set);
+    }
+    later(&mut u,END,0,0,0);
+    later(&mut u,BLOCK,get(&p,a,SWITCHARM_BODY),0,0);
+    Some(())
+}
+
+// ---- Other statements ------------------------------------------------------
+
+fn bounds(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let r = cg_core::part(&p,s);
+    let slot = get(&p,r,STMTBOUNDSCHECK_DST);
+    if u.cur.fixed[slot as usize] != 0 { return Some(()); }
+    let dst = text_of(&p,&mut u,slot)?;
+    let index = operand_text(&p,&mut u,get(&p,r,STMTBOUNDSCHECK_INDEX))?;
+    let size = cg_expr::length(&p,&mut u,get(&p,r,STMTBOUNDSCHECK_PLACE))?;
+    let site = cg_core::site(&p,s);
+    let mut saved = index;
+    if cg_unit::ranged(&u,site) || cg_unit::has(&u.cur.bounded,site) { }
+    else if !u.release {
+        let outside = f2(&mut u.t,b"# >= #",index,size.text);
+        cg_expr::fault(&p,&mut u,s,cg_int::BOUNDS,outside)?;
+    } else if size.fixed == 1 { saved = lit(&mut u.t,b"0"); }
+    else if size.fixed != 0 { saved = f2(&mut u.t,b"(#) % #",index,size.text); }
+    else {
+        // A defined C subscript even for an unproved input.
+        let rest = f3(&mut u.t,b"(#) % (# + (# == 0))",index,size.text,size.text);
+        saved = f4(&mut u.t,b"((#) < # ? (#) : #)",index,size.text,index,rest);
+    }
+    store(&mut u,dst,saved);
+    Some(())
+}
+
+fn range(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let r = cg_core::part(&p,s);
+    let parts = cg_expr::slice_parts(&p,&mut u,get(&p,r,STMTRANGECHECK_PLACE))?;
+    let lo = operand_text(&p,&mut u,get(&p,r,STMTRANGECHECK_LO))?;
+    let hi = operand_text(&p,&mut u,get(&p,r,STMTRANGECHECK_HI))?;
+    let lo_dst = text_of(&p,&mut u,get(&p,r,STMTRANGECHECK_LO_DST))?;
+    let hi_dst = text_of(&p,&mut u,get(&p,r,STMTRANGECHECK_HI_DST))?;
+    if !u.release {
+        let outside = f4(&mut u.t,b"!((#) <= (#) && (#) <= #)",lo,hi,hi,parts.len);
+        cg_expr::fault(&p,&mut u,s,cg_int::BOUNDS,outside)?;
+        store(&mut u,hi_dst,hi);
+        store(&mut u,lo_dst,lo);
+        return Some(());
+    }
+    // Defined ends even for an unproved input, as for a bounds check.
+    let top = f5(&mut u.t,b"# = (#) <= # ? (#) : #;",hi_dst,hi,parts.len,hi,parts.len);
+    line(&mut u,top);
+    let low = f5(&mut u.t,b"# = (#) <= # ? (#) : #;",lo_dst,lo,hi_dst,lo,hi_dst);
+    line(&mut u,low);
+    Some(())
+}
+
+fn leave_loop(p: &Image, u: &mut Unit, s: u64, breaks: bool) -> Option<()> uses alloc {
+    let depth = get(&p,cg_core::part(&p,s),LOOPJUMP_DEPTH) as usize;
+    let open = u.cur.loops.len()/3;
+    if depth >= open { bad(&mut u,b"loop exit outside its loop"); return None; }
+    let at = (open-1-depth)*3;
+    let n = num(&mut u.t,u.cur.loops[at]);
+    u.cur.loops[if breaks { at+1 } else { at+2 }] = 1;
+    let jump = if breaks { f1(&mut u.t,b"goto mk_break_s#;",n) } else { f1(&mut u.t,b"goto mk_continue_s#;",n) };
+    line(&mut u,jump);
+    Some(())
+}
+
+fn close(u: &mut Unit) uses alloc {
+    let at = u.cur.loops.len()-3;
+    let n = num(&mut u.t,u.cur.loops[at]);
+    let breaks = u.cur.loops[at+1] == 1;
+    let continues = u.cur.loops[at+2] == 1;
+    cg_text::cut(&mut u.cur.loops,at);
+    if continues { let label = f1(&mut u.t,b"mk_continue_s#: ;",n); line(&mut u,label); }
+    end(&mut u);
+    if breaks { let label = f1(&mut u.t,b"mk_break_s#: ;",n); line(&mut u,label); }
+}
+
+fn returned(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let v = get(&p,cg_core::part(&p,s),STMTRETURN_VALUE);
+    let ret = if v == 0 { lit(&mut u.t,b"(mk_unit){0}") } else { operand_text(&p,&mut u,v-1)? };
+    if u.cur.fold {
+        let up = f1(&mut u.t,b"mk_result = #; goto mk_ascend;",ret);
+        line(&mut u,up);
+        return Some(());
+    }
+    if u.cur.owned.len() == 0 {
+        if v != 0 { cg_expr::own(&p,&mut u,v-1)?; }
+        let s2 = f1(&mut u.t,b"return #;",ret);
+        line(&mut u,s2);
+        return Some(());
+    }
+    // The exit releases the slots, so a returned one is emptied instead of
+    // being counted twice.
+    let set = f1(&mut u.t,b"mk_result = #;",ret);
+    line(&mut u,set);
+    if v != 0 {
+        if cg_core::is_read(&p,v-1) && cg_unit::has(&u.cur.owned,payload(&p,v-1)) {
+            let ty = cg_types::at(&mut u.ty,&p,get(&p,u.cur.f,FUNC_RET));
+            let c = cg_layout::name(&p,&mut u,ty)?;
+            let empty = f2(&mut u.t,b"# = (#){0};",ret,c);
+            line(&mut u,empty);
+        } else { cg_expr::own(&p,&mut u,v-1)?; }
+    }
+    text(&mut u,b"goto mk_exit;");
+    Some(())
+}
+
+// The groups of a loop come first, then the loop itself. Each action below
+// goes on with the next one, because some groups emit whole blocks.
+fn loop_groups(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    if u.cur.route != cg_route::NONE { later(&mut u,LOOP_SCAN,s,0,0); return Some(()); }
+    cg_group::sum(&p,&mut u,s)?;
+    let restores = cg_group::count(&p,&mut u,s)?;
+    later(&mut u,LOOP_COMPARE,s,0,0);
+    if !restores { return Some(()); }
+    // The last iteration sets the index, the element and the test. Its own
+    // increment is already part of the count.
+    later(&mut u,END,0,0,0);
+    let body = cg_core::loop_body(&p,s);
+    let mut i = len(&p,body);
+    while i > 0 {
+        i -= 1;
+        if cg_core::kind(&p,item(&p,body,i)) != STMTKIND_IF { later(&mut u,STATEMENT,item(&p,body,i),0,0); }
+    }
+    Some(())
+}
+
+fn loop_compare(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let state = cg_group::compare(&p,&mut u,s)?;
+    later(&mut u,LOOP_SCAN,s,0,0);
+    if state != cg_group::FIRST_ROUND { return Some(()); }
+    later(&mut u,COMPARE_REST,s,0,0);
+    later(&mut u,BLOCK,cg_core::loop_body(&p,s),0,0);
+    Some(())
+}
+
+fn loop_scan(p: &Image, u: &mut Unit, s: u64) uses alloc {
+    // A bulk reader would miss the pending bytes.
+    if u.cur.route == cg_route::LOAN { later(&mut u,LOOP_BODY,s,cg_range::NO_SCAN,0); return; }
+    let c = cg_range::scan(&p,&mut u,s);
+    later(&mut u,LOOP_BODY,s,c.kind,0);
+    if c.kind != cg_range::FIRST_HIT { return; }
+    let first = cg_group::first_hit(&mut u,&c);
+    if !first { return; }
+    later(&mut u,SCAN_REST,s,0,0);
+    later(&mut u,BLOCK,cg_core::loop_body(&p,s),0,0);
+    later(&mut u,BLOCK,cg_core::head(&p,s),0,0);
+}
+
+// The head sets its final condition on every exit.
+fn plain_loop(p: &Image, u: &mut Unit, s: u64, scan: u64) uses alloc {
+    if u.release && (get(&p,cg_core::part(&p,s),STMTWHILE_UNROLL) == 1 || u.cur.inferred == cg_core::site(&p,s)+1) {
+        u.unroll = true;
+        text(&mut u,b"MK_UNROLL_LOOP");
+    }
+    begin_text(&mut u,b"for (;;)");
+    later(&mut u,END,0,0,0);
+    later(&mut u,BLOCK,cg_core::loop_body(&p,s),0,0);
+    if scan == cg_range::BYTE_GROUP { later(&mut u,BYTE_SCAN,s,0,0); }
+    later(&mut u,CONDITION,cg_core::cond(&p,s),0,0);
+    later(&mut u,BLOCK,cg_core::head(&p,s),0,0);
+}
+
+fn byte_scan(p: &Image, u: &mut Unit, s: u64) uses alloc {
+    let c = cg_range::scan(&p,&mut u,s);
+    let n = num(&mut u.t,c.data);
+    let head = f2(&mut u.t,b"if (# <= v#->len)",c.limit,n);
+    begin(&mut u,head);
+    cg_group::skip_bytes(&mut u,&c,c.test);
+    end(&mut u);
+}
+
+fn labelled_loop(p: &Image, u: &mut Unit, s: u64) uses alloc {
+    push(&mut u.cur.loops,cg_core::site(&p,s));
+    push(&mut u.cur.loops,0);
+    push(&mut u.cur.loops,0);
+    begin_text(&mut u,b"for (;;)");
+    later(&mut u,CLOSE,0,0,0);
+    later(&mut u,BLOCK,cg_core::loop_body(&p,s),0,0);
+    later(&mut u,CONDITION,cg_core::cond(&p,s),0,0);
+    later(&mut u,BLOCK,cg_core::head(&p,s),0,0);
+}
+
+fn traversal(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    let f = u.cur.f;
+    // The recipes for executables admit only their fixed preludes.
+    if u.library && u.release && u.cur.route == 0 && !u.cur.fold {
+        let skips = cg_skip::prefix(&p,&mut u,s)?;
+        // Only a first difference or a stream out of range is left.
+        if skips { later(&mut u,LOOP,s,0,0); return Some(()); }
+    }
+    let plain = if u.profile_02 { cg_profile::plain_loop(&p,&mut u.ty,f,cg_core::head(&p,s),cg_core::loop_body(&p,s)) } else { true };
+    let flag = if plain { 1u64 } else { 0u64 };
+    if !u.cur.plain && !plain { later(&mut u,LOOP,s,flag,0); return Some(()); }
+    if !u.profile_02 {
+        let plan = cg_plan::analyze(&p,&mut u,s);
+        if plan.ok {
+            let call = cg_plan::bulk(&mut u,&plan);
+            line(&mut u,call);
+            later(&mut u,LOOP,s,flag,0);
+            return Some(());
+        }
+    }
+    let special = is_special(&p,&mut u,s);
+    let checks = cg_range::analyze(&p,&mut u,s,special);
+    // A specialized loop has its own guards and leaves a short scalar tail.
+    if plain && u.release && u.cur.route == 0 && !special && !cg_group::is_comparison(&p,f,s) {
+        let more = cg_cursor::analyze(&p,&mut u,s,&checks.sites)?;
+        if more.guard != 0 {
+            let both = if checks.guard == 0 { more.guard } else { f2(&mut u.t,b"# && #",checks.guard,more.guard) };
+            let head = f1(&mut u.t,b"if (#)",both);
+            begin(&mut u,head);
+            later(&mut u,END,0,0,0);
+            later(&mut u,GUARDED,s,flag,0);
+            later(&mut u,ELSE,0,0,0);
+            later(&mut u,END,0,0,0);
+            within(&mut u,&checks.sites,&more.sites,s,flag);
+            return Some(());
+        }
+    }
+    guarded(&mut u,&checks,s,flag);
+    Some(())
+}
+
+// Emit a loop next, without the checks of these sites.
+fn within(u: &mut Unit, first: &[u64], second: &[u64], s: u64, flag: u64) uses alloc {
+    let a = u.cur.range_from as u64;
+    let b = u.cur.range_to as u64;
+    later(&mut u,RANGE,a,b,0);
+    later(&mut u,LOOP,s,flag,0);
+    u.cur.range_from = u.cur.in_range.len();
+    for i in 0usize..first.len() { push(&mut u.cur.in_range,first[i]); }
+    for i in 0usize..second.len() { push(&mut u.cur.in_range,second[i]); }
+    u.cur.range_to = u.cur.in_range.len();
+}
+
+// Select between a loop without the covered checks and the original loop.
+// Both versions run the same Core.
+fn guarded(u: &mut Unit, checks: &cg_range::Checks, s: u64, flag: u64) uses alloc {
+    if !checks.found { later(&mut u,LOOP,s,flag,0); return; }
+    if checks.guard != 0 {
+        let head = f1(&mut u.t,b"if (#)",checks.guard);
+        begin(&mut u,head);
+        later(&mut u,END,0,0,0);
+        later(&mut u,LOOP,s,flag,0);
+        later(&mut u,ELSE,0,0,0);
+        later(&mut u,END,0,0,0);
+    }
+    let none = [0u64;1];
+    within(&mut u,&checks.sites,&none[0..0],s,flag);
+}
+fn guarded_again(p: &Image, u: &mut Unit, s: u64, flag: u64) uses alloc {
+    let special = is_special(&p,&mut u,s);
+    let checks = cg_range::analyze(&p,&mut u,s,special);
+    guarded(&mut u,&checks,s,flag);
+}
+
+fn is_special(p: &Image, u: &mut Unit, s: u64) -> bool uses alloc {
+    if cg_group::is_count(&p,u.cur.f,s) { return true; }
+    let c = cg_range::scan(&p,&mut u,s);
+    c.kind != cg_range::NO_SCAN
+}
+
+fn set_route(u: &mut Unit, kind: u64, dst: u64, src: u64) {
+    u.cur.route = kind;
+    u.cur.route_dst = dst;
+    u.cur.route_src = src;
+}
+// Leave the current route, and go back to it after the jobs that follow.
+fn suspend_route(u: &mut Unit) uses alloc {
+    let a = u.cur.route;
+    let b = u.cur.route_dst;
+    let c = u.cur.route_src;
+    later(&mut u,ROUTE,a,b,c);
+    u.cur.route = cg_route::NONE;
+}
+
+fn routed_call(p: &Image, u: &mut Unit, s: u64, pass: &cg_route::Route, own: bool) -> Option<()> uses alloc {
+    u.cur.pass = pass.kind;
+    u.cur.pass_dst = pass.dst;
+    u.cur.pass_src = pass.src;
+    u.cur.pass_own = own;
+    cg_call::call(&p,&mut u,cg_core::call_dst(&p,s),cg_core::callee(&p,s),cg_core::args(&p,s),cg_core::site(&p,s))
+}
+
+// Keep a pending copy visible to this statement. The tracked output is a
+// byte slice, and length and bounds checks only read its descriptor. True
+// means that the statement needs nothing more.
+fn observe(p: &Image, u: &mut Unit, s: u64, k: u64) -> Option<bool> uses alloc {
+    let dst = u.cur.route_dst;
+    let at = if cg_core::is_let(&p,s,RVALUE_LOAD) { cg_core::rv(&p,s) }
+        else { if k == STMTKIND_ASSIGN { get(&p,cg_core::part(&p,s),STMTASSIGN_PLACE) } else { 0 } };
+    if at != 0 && cg_core::place_local(&p,at) == dst {
+        if !cg_core::is_indexed(&p,at) { cg_route::drain(&mut u); return Some(false); }
+        let v = place(&p,&mut u,at)?;
+        let test = f1(&mut u.t,b"mk_observe_byte(pending, &(#));",v.text);
+        line(&mut u,test);
+        return Some(false);
+    }
+    if k != STMTKIND_WHILE { return Some(false); }
+    let plan = cg_plan::analyze(&p,&mut u,s);
+    let shift = cg_plan::shift_pending(&mut u,&plan,dst);
+    if shift != 0 { line(&mut u,shift); }
+    // Any other loop body can read the pending bytes or fault. Its ordinary
+    // accesses are observed one by one.
+    else if u.cur.route_src == 0 { later(&mut u,LOOP,s,1,0); return Some(true); }
+    else {
+        cg_route::drain(&mut u);
+        if cg_plan::is_byte_copy(&plan) && cg_plan::output(&plan) == dst && cg_plan::input(&plan)+1 == u.cur.route_src {
+            let hold = cg_plan::hold_copy(&mut u,&plan);
+            line(&mut u,hold);
+        }
+    }
+    // A successful hold or shift moves the loop to its limit. A miss has
+    // drained the write before the original traversal.
+    suspend_route(&mut u);
+    later(&mut u,STATEMENT,s,0,0);
+    Some(true)
+}
+
+fn statement(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    u.span = cg_core::span(&p,s);
+    let k = cg_core::kind(&p,s);
+    if u.cur.route == cg_route::LOAN {
+        let whole = observe(&p,&mut u,s,k)?;
+        if whole { return Some(()); }
+    }
+    if k == STMTKIND_GHOST { return Some(()); }
+    if k == STMTKIND_LET { return initialize(&p,&mut u,s); }
+    if k == STMTKIND_UNREACHABLE {
+        if !u.release { return cg_expr::fault(&p,&mut u,s,cg_int::UNREACHABLE,0); }
+        let ty = cg_types::at(&mut u.ty,&p,get(&p,u.cur.f,FUNC_RET));
+        let c = cg_layout::name(&p,&mut u,ty)?;
+        let quit = if u.cur.owned.len() == 0 { f1(&mut u.t,b"return (#){0};",c) } else { lit(&mut u.t,b"goto mk_exit;") };
+        line(&mut u,quit);
+        return Some(());
+    }
+    let r = cg_core::part(&p,s);
+    if k == STMTKIND_ASSIGN {
+        let target = place(&p,&mut u,get(&p,r,STMTASSIGN_PLACE))?;
+        let src = get(&p,r,STMTASSIGN_SRC);
+        let value = operand_text(&p,&mut u,src)?;
+        if cg_text::same(&u.t,target.text,value) { return Some(()); }
+        cg_expr::own(&p,&mut u,src)?;
+        cg_expr::vacate(&p,&mut u,target.ty,target.text)?;
+        store(&mut u,target.text,value);
+        return Some(());
+    }
+    if k == STMTKIND_BOUNDSCHECK { return bounds(&p,&mut u,s); }
+    if k == STMTKIND_CALL {
+        let pass = cg_route::choose(&p,&mut u,s);
+        return routed_call(&p,&mut u,s,&pass,false);
+    }
+    if k == STMTKIND_IF {
+        let c = operand_text(&p,&mut u,get(&p,r,STMTIF_COND))?;
+        let head = f1(&mut u.t,b"if (#)",c);
+        begin(&mut u,head);
+        let other = get(&p,r,STMTIF_ELSE_BLOCK);
+        if len(&p,other) != 0 {
+            later(&mut u,END,0,0,0);
+            later(&mut u,BLOCK,other,0,0);
+            later(&mut u,ELSE,0,0,0);
+        }
+        later(&mut u,END,0,0,0);
+        later(&mut u,BLOCK,get(&p,r,STMTIF_THEN_BLOCK),0,0);
+        return Some(());
+    }
+    if k == STMTKIND_SWITCH { return arm(&p,&mut u,s,0); }
+    if k == STMTKIND_WHILE { return traversal(&p,&mut u,s); }
+    if k == STMTKIND_RETURN { return returned(&p,&mut u,s); }
+    if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE { return leave_loop(&p,&mut u,s,k == STMTKIND_BREAK); }
+    if k == STMTKIND_VARIANTCHECK {
+        if u.release { return Some(()); }
+        let v = place(&p,&mut u,get(&p,r,STMTVARIANTCHECK_PLACE))?;
+        let held = tag_of(&p,&mut u,v.ty,v.text)?;
+        let n = num(&mut u.t,get(&p,r,STMTVARIANTCHECK_VARIANT));
+        let other = f2(&mut u.t,b"# != UINT32_C(#)",held,n);
+        return cg_expr::fault(&p,&mut u,s,cg_int::VARIANT,other);
+    }
+    if k == STMTKIND_RANGECHECK { return range(&p,&mut u,s); }
+    if k == STMTKIND_DROP {
+        let v = place(&p,&mut u,get(&p,r,STMTDROP_PLACE))?;
+        let release = cg_own::release(&p,&mut u,v.ty,v.text)?;
+        if release != 0 { u.extra.heap = true; line(&mut u,release); }
+        return Some(());
+    }
+    if k == STMTKIND_SPAWN { return cg_call::spawn(&p,&mut u,r); }
+    assert k == STMTKIND_WITHLOCK;
+    cg_call::locked(&p,&mut u,r)
+}
+
+// Coalesce adjacent output calls. A flush ends the pair.
+fn fuse_output(p: &Image, u: &mut Unit, first: u64, second: u64) -> Option<bool> uses alloc {
+    if !cg_core::is_call(&p,first) || !cg_core::is_call(&p,second) { return Some(false); }
+    if cg_core::call_dst(&p,first) != 0 || cg_core::call_dst(&p,second) != 0 { return Some(false); }
+    let a = cg_core::intrinsic(&p,cg_core::func(&p,cg_core::callee(&p,first)));
+    let b = cg_core::intrinsic(&p,cg_core::func(&p,cg_core::callee(&p,second)));
+    if a == 0 || b == 0 { return Some(false); }
+    let op = tag(&p,a-1);
+    if op > INTRINSIC_PRINTSTR { return Some(false); }
+    let tail = cg_core::args(&p,second);
+    let mut suffix: Vec<u8> = vec_new();
+    let flush = tag(&p,b-1) == INTRINSIC_PRINTLN && len(&p,tail) == 0;
+    if flush { cg_text::put(&mut suffix,b"\n"); }
+    else {
+        if tag(&p,b-1) != INTRINSIC_PRINTSTR || len(&p,tail) != 1 { return Some(false); }
+        let known = cg_call::literal_bytes(&p,item(&p,tail,0),&mut suffix);
+        if !known { return Some(false); }
+    }
+    let args = cg_core::args(&p,first);
+    if len(&p,args) != 1 || tag(&p,item(&p,args,0)) != ARG_VALUE { return Some(false); }
+    let value = payload(&p,item(&p,args,0));
+    if op == INTRINSIC_PRINTINT || op == INTRINSIC_PRINTUINT {
+        if suffix.len() != 1 { return Some(false); }
+        cg_call::write_decimal(&p,&mut u,value,op == INTRINSIC_PRINTINT,Some(suffix[0]))?;
+    } else if op == INTRINSIC_PRINTBOOL {
+        // Both spellings contain the suffix, so bound the repeated data.
+        if suffix.len() > 32 { return Some(false); }
+        cg_call::write_bool(&p,&mut u,value,&suffix)?;
+    } else {
+        let mut joined: Vec<u8> = vec_new();
+        let known = cg_call::literal_bytes(&p,item(&p,args,0),&mut joined);
+        // Keep the literal within the C11 minimum translation limit.
+        if !known || joined.len()+suffix.len() > 4095 { return Some(false); }
+        cg_text::put(&mut joined,&suffix);
+        cg_call::write_bytes(&mut u,&joined);
+    }
+    if flush { text(&mut u,b"(void)fflush(stdout);"); }
+    Some(true)
+}
+
+// The state and the block of a compression call, or a zero kind.
+struct ShaCall { kind: u64, state: u64, block: u64 }
+
+fn sha_call(p: &Image, u: &Unit, s: u64) -> ShaCall {
+    let mut c = ShaCall { kind: 0, state: 0, block: 0 };
+    if cg_core::kind(&p,s) != STMTKIND_CALL { return c; }
+    let r = cg_core::part(&p,s);
+    let args = get(&p,r,STMTCALL_ARGS);
+    if get(&p,r,STMTCALL_DST) != 0 || len(&p,args) != 2 { return c; }
+    let k = u.known[payload(&p,get(&p,r,STMTCALL_CALLEE)) as usize];
+    let state = item(&p,args,0);
+    let data = item(&p,args,1);
+    if (k != cg_identity::SHA_BYTES && k != cg_identity::SHA_WORDS) || tag(&p,state) != ARG_MUT || tag(&p,data) != ARG_SHARED
+        || !cg_core::is_whole(&p,payload(&p,state)) || !cg_core::is_whole(&p,payload(&p,data)) { return c; }
+    c.kind = k;
+    c.state = cg_core::place_local(&p,payload(&p,state));
+    c.block = cg_core::place_local(&p,payload(&p,data));
+    c
+}
+
+fn borrowed(p: &Image, f: u64, id: u64) -> bool {
+    let mode = cg_core::mode_of(&p,f,id);
+    mode == PARAMMODE_REF || mode == PARAMMODE_REFMUT
+}
+
+// Two neighboring compressions of different states can run side by side.
+// Slots of this function are separate. Only borrowed ones can overlap, when
+// the caller is foreign C.
+fn fuse_sha(p: &Image, u: &mut Unit, first: u64, second: u64) -> Option<bool> uses alloc {
+    if !u.release { return Some(false); }
+    let a = sha_call(&p,&u,first);
+    let b = sha_call(&p,&u,second);
+    if a.kind == 0 || a.kind != b.kind || a.state == b.state { return Some(false); }
+    let f = u.cur.f;
+    let alias = borrowed(&p,f,a.state) && (borrowed(&p,f,b.state) || borrowed(&p,f,b.block));
+    let s0 = cg_expr::slot(&p,&mut u,a.state)?;
+    let b0 = cg_expr::slot(&p,&mut u,a.block)?;
+    let s1 = cg_expr::slot(&p,&mut u,b.state)?;
+    let b1 = cg_expr::slot(&p,&mut u,b.block)?;
+    let name = cg_text::either(&mut u.t,a.kind == cg_identity::SHA_BYTES,b"mk_sha256_pair_bytes",b"mk_sha256_pair_words");
+    let flag = num(&mut u.t,if alias { 1u64 } else { 0u64 });
+    let head = f6(&mut u.t,b"if (!(mk_sha256_available && #(#.data, #.data, #.data, #.data, #)))",name,s0.text,b0.text,s1.text,b1.text,flag);
+    begin(&mut u,head);
+    later(&mut u,END,0,0,0);
+    later(&mut u,STATEMENT,second,0,0);
+    later(&mut u,STATEMENT,first,0,0);
+    Some(true)
+}
+
+fn block(p: &Image, u: &mut Unit, list: u64, i: usize) -> Option<()> uses alloc {
+    let n = len(&p,list);
+    if i == n { return Some(()); }
+    let s = item(&p,list,i);
+    let mut next = i+1;
+    if u.release && u.cur.route == 0 {
+        cg_mask::enter(&mut u,list,i);
+        let done = cg_mask::emit(&p,&mut u,s)?;
+        if done { if next < n { later(&mut u,BLOCK,list,next as u64,0); } return Some(()); }
+    }
+    if u.cur.route == 0 && u.routes.len() != 0 && cg_memo::count(&u.reuse,u.cur.index) == 0 {
+        let group = cg_route::group(&p,&u,list,i);
+        if group.len() != 0 { return pair(&p,&mut u,list,i,&group); }
+    }
+    if next < n && !u.profile_02 && u.cur.route == 0 {
+        let fused = fuse_output(&p,&mut u,s,item(&p,list,next))?;
+        if fused {
+            if next+1 < n { later(&mut u,BLOCK,list,(next as u64)+1,0); }
+            return Some(());
+        }
+        let mark = u.cur.todo.len();
+        if next+1 < n { later(&mut u,BLOCK,list,(next as u64)+1,0); }
+        let summed = fuse_checksum(&p,&mut u,s,item(&p,list,next))?;
+        if summed { return Some(()); }
+        let paired = fuse_sha(&p,&mut u,s,item(&p,list,next))?;
+        if paired { return Some(()); }
+        cg_text::cut(&mut u.cur.todo,mark);
+    }
+    // A checksum normally consumes the pending suffix. An empty range, or a
+    // checksum of another input, can leave it. Drain those cases before the
+    // rest of this block runs without barriers.
+    if next < n && u.cur.route == cg_route::LOAN && u.cur.route_src == 0 && cg_core::is_call(&p,s) && u.sums[4*cg_core::callee(&p,s) as usize] == 1 {
+        statement(&p,&mut u,s)?;
+        cg_route::drain(&mut u);
+        suspend_route(&mut u);
+        later(&mut u,BLOCK,list,next as u64,0);
+        return Some(());
+    }
+    if next < n { later(&mut u,BLOCK,list,next as u64,0); }
+    statement(&p,&mut u,s)
+}
+
+// Emit the calls from a copy to its checksum around one pending write.
+fn pair(p: &Image, u: &mut Unit, list: u64, from: usize, group: &[u64]) -> Option<()> uses alloc {
+    begin_text(&mut u,b"");
+    text(&mut u,b"mk_pending_copy pair = {0};");
+    let count = group.len()/2;
+    for i in 0usize..count {
+        let pass = cg_route::Route { kind: cg_route::LOAN, dst: group[2*i], src: group[2*i+1] };
+        routed_call(&p,&mut u,item(&p,list,from+i),&pass,true)?;
+    }
+    text(&mut u,b"mk_commit_copy(&pair);");
+    end(&mut u);
+    if from+count < len(&p,list) { later(&mut u,BLOCK,list,(from+count) as u64,0); }
+    Some(())
+}
+
+// An argument that has the same value when the loop ends: a constant or a
+// parameter passed by value. Returns its operand, or 0.
+fn steady(p: &Image, u: &Unit, arg: u64) -> u64 {
+    if tag(&p,arg) != ARG_VALUE { return 0; }
+    let o = payload(&p,arg);
+    if cg_core::is_const(&p,o) || (cg_core::is_copy(&p,o) && cg_core::mode_of(&p,u.cur.f,payload(&p,o)) == PARAMMODE_VALUE) { o } else { 0 }
+}
+
+// Copy bytes and sum them in one pass when the checksum reads the source of
+// the copy in front of it.
+fn fuse_checksum(p: &Image, u: &mut Unit, traversal: u64, call: u64) -> Option<bool> uses alloc {
+    if cg_core::kind(&p,traversal) != STMTKIND_WHILE || !cg_core::is_call(&p,call) || cg_core::call_dst(&p,call) == 0 { return Some(false); }
+    let row = 4*cg_core::callee(&p,call) as usize;
+    if u.sums[row] == 0 { return Some(false); }
+    let args = cg_core::args(&p,call);
+    let data = item(&p,args,u.sums[row+1] as usize);
+    let from = steady(&p,&u,item(&p,args,u.sums[row+2] as usize));
+    let to = steady(&p,&u,item(&p,args,u.sums[row+3] as usize));
+    if tag(&p,data) != ARG_SHARED || from == 0 || to == 0 || !cg_core::is_whole(&p,payload(&p,data)) { return Some(false); }
+    let plan = cg_plan::analyze(&p,&mut u,traversal);
+    if !plan.ok { return Some(false); }
+    let start = operand_text(&p,&mut u,from)?;
+    let stop = operand_text(&p,&mut u,to)?;
+    let mut target = cg_core::call_dst(&p,call)-1;
+    if u.cur.targets[target as usize] != 0 { target = u.cur.targets[target as usize]-1; }
+    let guard = cg_plan::checksum_copy(&mut u,&plan,cg_core::place_local(&p,payload(&p,data)),start,stop,target);
+    if guard == 0 { return Some(false); }
+    let head = f1(&mut u.t,b"if (#)",guard);
+    begin(&mut u,head);
+    let moved = cg_plan::advance(&mut u,&plan);
+    line(&mut u,moved);
+    later(&mut u,END,0,0,0);
+    later(&mut u,STATEMENT,call,0,0);
+    later(&mut u,STATEMENT,traversal,0,0);
+    later(&mut u,ELSE,0,0,0);
+    later(&mut u,END,0,0,0);
+    // The head still sets its final condition and an optional length.
+    later(&mut u,BLOCK,cg_core::head(&p,traversal),0,0);
+    Some(true)
+}
+
+// Emit the statements of a function body.
+pub fn body(p: &Image, u: &mut Unit, list: u64) -> Option<()> uses alloc {
+    assert u.cur.todo.len() == 0;
+    later(&mut u,BLOCK,list,0,0);
+    while u.cur.todo.len() > 0 {
+        let at = u.cur.todo.len()-4;
+        let op = u.cur.todo[at];
+        let a = u.cur.todo[at+1];
+        let b = u.cur.todo[at+2];
+        let c = u.cur.todo[at+3];
+        cg_text::cut(&mut u.cur.todo,at);
+        if op == BLOCK { block(&p,&mut u,a,b as usize)?; }
+        else if op == STATEMENT { statement(&p,&mut u,a)?; }
+        else if op == END { end(&mut u); }
+        else if op == ELSE { begin_text(&mut u,b"else"); }
+        else if op == CONDITION {
+            let test = operand_text(&p,&mut u,a)?;
+            let s = f1(&mut u.t,b"if (!(#)) break;",test);
+            line(&mut u,s);
+        }
+        else if op == CLOSE { close(&mut u); }
+        else if op == ARM { arm(&p,&mut u,a,b as usize)?; }
+        else if op == LOOP { if b == 1 { loop_groups(&p,&mut u,a)?; } else { labelled_loop(&p,&mut u,a); } }
+        else if op == GUARDED { guarded_again(&p,&mut u,a,b); }
+        else if op == LOOP_COMPARE { loop_compare(&p,&mut u,a)?; }
+        else if op == COMPARE_REST { cg_group::compare_rest(&p,&mut u,a)?; }
+        else if op == LOOP_SCAN { loop_scan(&p,&mut u,a); }
+        else if op == SCAN_REST { let hit = cg_range::scan(&p,&mut u,a); cg_group::first_hit_rest(&mut u,&hit); }
+        else if op == LOOP_BODY { plain_loop(&p,&mut u,a,b); }
+        else if op == BYTE_SCAN { byte_scan(&p,&mut u,a); }
+        else if op == ROUTE { set_route(&mut u,a,b,c); }
+        else { assert op == RANGE; u.cur.range_from = a as usize; u.cur.range_to = b as usize; }
+    }
+    Some(())
+}

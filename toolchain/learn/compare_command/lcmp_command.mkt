@@ -1,0 +1,277 @@
+// `kamotsu learn --compare`: prove that one function of a package can stand
+// for another one, and write the package with the proof. `--check-equivalence`
+// and `--check-refinement` prove a recorded claim again and accept the record
+// only if it is the same to the last member.
+//
+// Interface
+//   run(r, root, f, action, carried)      --compare, --synthesize or
+//                       --superoptimize, with the exit status. The searches
+//                       are lref_command. They prove each body as here
+//   replay(r, root, f, refines, carried)  the two checks
+//
+// The package is loaded, proved and tested before anything is compared, and
+// nothing is written before the proof exists. A replay reads no option from
+// the record that could make the claim weaker without a word: it shows the
+// claim, and the arguments may name the one that is expected.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use image::Image;
+use lcmp_claim::Claim;
+use lcmp_options::COMPARE;
+use lref_output::Asked;
+use lref_trial::Goals;
+use lref_trial::Origin;
+use lref_trial::refuse;
+use src_object::Object;
+
+const LARGEST: usize = 16777216;
+const ARROW: [u8; 5] = b" \xe2\x86\x92 ";
+
+fn field(c: &Claim) -> Vec<u8> uses alloc {
+    if c.refines { return cert_text::copy(b"refinement"); }
+    cert_text::copy(b"equivalence")
+}
+
+fn described(c: &Claim, d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if c.refines { return lcmp_claim::directed(&d,n); }
+    lcmp_claim::description(&d,n)
+}
+
+fn names(o: &Origin) -> Vec<u8> uses alloc { fill(b"{}{}{}",&o.item,&ARROW,&o.target) }
+
+fn image(p: &Package, problem: &mut Vec<u8>) -> Option<Image> uses alloc {
+    let made = dr_build::image_of(&p.core);
+    match made { Some(i) => { return Some(i); }, None => {}, }
+    put(&mut problem,b"cannot read the checked program");
+    None
+}
+
+// The measured settings for the compiler, or NONE with the reason.
+fn tuned(a: &Asked, p: &Package, o: &Origin, i: &mut Image, first: usize, second: usize, report: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    let layout = match image::schema() { Some(made) => made, None => { put(&mut problem,b"cannot read the checked program"); return NONE; }, };
+    let e = lbench_library::exports(&mut i,&layout,&o.modules);
+    let mut x = int_state::exec(&i);
+    let n = lbench_tune::tune(&mut x,&i,&e,first,second,&a.inputs,&a.ties,&mut d,&mut problem);
+    if n == NONE { return n; }
+    let sources = cert_value::text(&d,find(&d,report,b"output_sources"));
+    lref_trial::put_words(&mut d,n,b"output_sources",&sources);
+    n
+}
+
+fn pretty(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if n == NONE { return out; }
+    let text = lbench_json::pretty(&d,n);
+    put(&mut out,&text);
+    cert_text::byte(&mut out,10);
+    out
+}
+
+fn tell(r: &Reporter, a: &Asked, c: &Claim, o: &Origin, d: &Doc, claimed: usize, timing: usize) uses alloc,io {
+    let both = names(&o);
+    let what = described(&c,&d,claimed);
+    let words = fill(b"{}. {}\nChecked package and learn.json written to {}\n",&both,&what,&a.out);
+    cmd_report::text(&r,&words);
+    if timing == NONE { return; }
+    let at = match lmin_json::unsigned(&d,find(&d,timing,b"selected_attempt")) { Some(n) => n as usize, None => { return; }, };
+    let trial = cert_value::nth(&d,find(&d,timing,b"attempts"),at);
+    let settings = lbench_json::text(&d,find(&d,trial,b"settings"));
+    let place = lref_output::decimal(at);
+    let ratio = lref_measure::fixed(lref_native::pooled(&d,find(&d,trial,b"confirmation")),4);
+    let more = fill(b"Selected native settings {} (attempt {}). Paired ratio {}\xc3\x97. See latency.json.\n",&settings,&place,&ratio);
+    cmd_report::text(&r,&more);
+}
+
+// Prove, report, measure and publish. The package has passed its tests.
+fn finish(r: &mut Reporter, a: &Asked, c: &Claim, o: &Origin, p: &mut Package, g: &Goals) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let mut i = match image(&p,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
+    let first = lcmp_load::function(&i,&o.item,&mut problem);
+    if first == leval_pure::NOWHERE { return refuse(&mut r,&problem); }
+    let second = lcmp_load::function(&i,&o.target,&mut problem);
+    if second == leval_pure::NOWHERE { return refuse(&mut r,&problem); }
+    let mut d = cert_value::new();
+    let claimed = lcmp_claim::prove(&i,first,second,&c,&mut d,&mut problem);
+    if claimed == NONE { return refuse(&mut r,&problem); }
+    let kind = field(&c);
+    let report = lref_trial::report(&mut d,&p,&o,&kind,claimed,&g,&mut problem);
+    if report == NONE { return refuse(&mut r,&problem); }
+    let mut timing = NONE;
+    let mut name: Vec<u8> = vec_new();
+    if a.measured {
+        timing = tuned(&a,&p,&o,&mut i,first,second,report,&mut d,&mut problem);
+        if timing == NONE { return refuse(&mut r,&problem); }
+        put(&mut name,b"latency.json");
+    }
+    let one = pretty(&d,report);
+    let two = pretty(&d,timing);
+    let v = lpkg_snapshot::whole(&p.t.g,o.node);
+    let why = lpkg_publish::publish(&o.root,&a.out,&p.t.g.files,&v,&one,&name,&two);
+    if why.len() > 0 { let words = lpkg_publish::unpublished(&a.out,&why); return refuse(&mut r,&words); }
+    if !r.json { tell(&r,&a,&c,&o,&d,claimed,timing); return 0; }
+    lref_output::record(&r,&mut d,&kind,report);
+    if timing != NONE { lref_output::record(&r,&mut d,b"latency",timing); }
+    0
+}
+
+fn compare(r: &mut Reporter, root: &[u8], f: &Flags, a: &Asked, c: &Claim, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let wrong = lpkg_publish::output_problem(&root,&a.out);
+    if wrong.len() > 0 { let words = lpkg_publish::invalid(&a.out,&wrong); return refuse(&mut r,&words); }
+    let mut t = cmd_graph::loaded();
+    let mut o = lref_trial::origin();
+    if !lref_trial::read(&mut r,&root,&f,&a.item,&a.target,&mut t,&mut o) { return 1; }
+    let mut p = match lref_trial::opened(&mut r,&f,&mut t,&carried) { Some(made) => made, None => { return 1; }, };
+    let mut g = lref_trial::goals();
+    let mut problem: Vec<u8> = vec_new();
+    let code = lref_trial::admit(&mut r,&p,&root,true,&carried,&mut g,&mut problem);
+    if code != 0 { return code; }
+    finish(&mut r,&a,&c,&o,&mut p,&g)
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, action: u64, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut a = lref_output::asked();
+    let mut c = lcmp_claim::claim();
+    let mut problem: Vec<u8> = vec_new();
+    if !lcmp_options::read(&f.rest,action,&mut a,&mut c,&mut problem) { return refuse(&mut r,&problem); }
+    if a.action == COMPARE { return compare(&mut r,&root,&f,&a,&c,&carried); }
+    lref_command::run(&mut r,&root,&f,&a,&c,&carried)
+}
+
+// ---- Replays ------------------------------------------------------------------------------------
+
+fn document(root: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let path = src_object::below(&root,b"learn.json");
+    let text = match std::fs::read(&path,LARGEST) { Ok(found) => found, Err(e) => {
+        if e == -27 { let why = fill(b"{} exceeds 16777216 bytes",&path,b"",b""); put(&mut problem,&why); return NONE; }
+        let words = lmin_json::problem_of(e);
+        let why = fill(b"cannot read {}: {}",&path,&words,b"");
+        put(&mut problem,&why);
+        return NONE;
+    }, };
+    let mut why: Vec<u8> = vec_new();
+    let n = cert_json::any(&text,&mut d,&mut why);
+    if n == NONE { let words = fill(b"invalid learn.json: {}",&why,b"",b""); put(&mut problem,&words); }
+    n
+}
+
+fn text_is(d: &Doc, n: usize, name: &[u8], words: &[u8]) -> bool {
+    let at = find(&d,n,&name);
+    at != NONE && cert_value::kind(&d,at) == cert_value::STRING && cert_value::text_is(&d,at,&words)
+}
+
+fn is_kind(d: &Doc, n: usize, name: &[u8], kind: usize) -> bool {
+    let at = find(&d,n,&name);
+    at != NONE && cert_value::kind(&d,at) == kind
+}
+
+// Whether the record is of a comparison. The other records that a claim may
+// come from are of a trained model. `known` is false for anything else.
+fn compared(d: &Doc, n: usize, c: &Claim, known: &mut bool) -> bool {
+    known = true;
+    if text_is(&d,n,b"selection",b"comparison") { return true; }
+    let trained = text_is(&d,n,b"selection",b"static") || text_is(&d,n,b"selection",b"native");
+    let selected = find(&d,n,b"selected_attempt");
+    let counted = selected != NONE && cert_value::kind(&d,selected) == cert_value::INTEGER && cert_value::value(&d,selected) >= 0;
+    let unnamed = c.mode.len() == 0 && find(&d,find(&d,n,b"equivalence"),b"mode") == NONE;
+    known = trained && !c.refines && unnamed && is_kind(&d,n,b"attempts",cert_value::ARRAY) && counted && find(&d,n,b"model") != NONE;
+    false
+}
+
+fn named(d: &Doc, n: usize, name: &[u8], o: &Origin, comparison: bool, i: &Image, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> usize uses alloc {
+    let nowhere = leval_pure::NOWHERE;
+    if !is_kind(&d,n,&name,cert_value::STRING) { put(&mut problem,b"missing learned function name"); return nowhere; }
+    let words = cert_value::text(&d,find(&d,n,&name));
+    if !lcmp_request::name(&words,&mut problem) { return nowhere; }
+    if comparison && !lcmp_load::owns(&o,&words) { put(&mut problem,b"the package must own both compared functions"); return nowhere; }
+    put(&mut out,&words);
+    lcmp_load::function(&i,&words,&mut problem)
+}
+
+fn same(d: &Doc, a: usize, b: usize) -> bool uses alloc { cert_value::same(&d,a,&d,b) }
+
+// The words of a refusal that has the name of the claim.
+fn about(r: &mut Reporter, template: &[u8], kind: &[u8]) -> i32 uses alloc,io {
+    let words = fill(&template,&kind,b"",b"");
+    refuse(&mut r,&words)
+}
+
+// Compute the proof again and compare it with the record.
+fn again(r: &mut Reporter, c: &Claim, comparison: bool, o: &mut Origin, p: &Package, g: &Goals, d: &mut Doc, n: usize) -> i32 uses alloc,env,fs,io,time {
+    let kind = field(&c);
+    let mut problem: Vec<u8> = vec_new();
+    let i = match image(&p,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
+    let mut item: Vec<u8> = vec_new();
+    let mut target: Vec<u8> = vec_new();
+    let first = named(&d,n,b"item",&o,comparison,&i,&mut item,&mut problem);
+    if first == leval_pure::NOWHERE { return refuse(&mut r,&problem); }
+    let second = named(&d,n,b"as",&o,comparison,&i,&mut target,&mut problem);
+    if second == leval_pure::NOWHERE { return refuse(&mut r,&problem); }
+    put(&mut o.item,&item);
+    put(&mut o.target,&target);
+    let stored = find(&d,n,&kind);
+    if !c.refines && !lcmp_options::possible(&d,stored,&mut problem) { return refuse(&mut r,&problem); }
+    let claimed = lcmp_claim::prove(&i,first,second,&c,&mut d,&mut problem);
+    if claimed == NONE { return refuse(&mut r,&problem); }
+    if !same(&d,claimed,stored) { return about(&mut r,b"{} proof differs from recomputation",&kind); }
+    let digest = cert_value::text(&d,find(&d,claimed,b"teacher_digest"));
+    let model = fill(b"sha256:{}",&digest,b"",b"");
+    let shown = lbench_json::copy(&mut d,claimed);
+    if comparison {
+        let report = lref_trial::report(&mut d,&p,&o,&kind,claimed,&g,&mut problem);
+        if report == NONE { return refuse(&mut r,&problem); }
+        if !same(&d,report,n) { return about(&mut r,b"{} proof differs from recomputation",&kind); }
+    }
+    if !text_is(&d,n,b"teacher_model",&model) { return about(&mut r,b"{} proof differs from recomputation",&kind); }
+    if r.json {
+        let t = cert_value::table(&mut d);
+        lref_trial::put_words(&mut d,t,b"item",&o.item);
+        lref_trial::put_words(&mut d,t,b"as",&o.target);
+        cert_value::set(&mut d,t,&kind,shown);
+        lref_output::record(&r,&mut d,&kind,t);
+        return 0;
+    }
+    if c.refines && c.pin.len() == 0 { cmd_report::text(&r,b"Replayed the recorded policy without an external policy pin.\n"); }
+    let both = names(&o);
+    let what = described(&c,&d,shown);
+    let words = fill(b"{}. {}\n",&both,&what,b"");
+    cmd_report::text(&r,&words);
+    0
+}
+
+pub fn replay(r: &mut Reporter, root: &[u8], f: &Flags, refines: bool, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = document(&root,&mut d,&mut problem);
+    if n == NONE { return refuse(&mut r,&problem); }
+    let mut kind = cert_text::copy(b"equivalence");
+    let mut other = cert_text::copy(b"refinement");
+    if refines { cert_text::reset(&mut kind,b"refinement"); cert_text::reset(&mut other,b"equivalence"); }
+    let kept = find(&d,n,&kind);
+    let table = kept != NONE && cert_value::kind(&d,kept) == cert_value::TABLE;
+    if !table || !text_is(&d,n,b"schema",b"makoto.learn.v1") || !text_is(&d,kept,b"status",b"proved") || find(&d,n,&other) != NONE {
+        return about(&mut r,b"learn.json has no unique {} proof",&kind);
+    }
+    let mut c = lcmp_claim::claim();
+    if !lcmp_options::replayed(&f.rest,refines,&d,kept,&mut c,&mut problem) { return refuse(&mut r,&problem); }
+    let mut known = false;
+    let comparison = compared(&d,n,&c,&mut known);
+    if !known { return about(&mut r,b"invalid selection for this {} proof",&kind); }
+    let mut t = cmd_graph::loaded();
+    let mut o = lref_trial::origin();
+    if !lcmp_load::read(&mut r,&root,&f,&mut t,&mut o) { return 1; }
+    if !lcmp_load::single(&t,&o) || comparison && t.lock != NONE { return refuse(&mut r,b"proof replay requires a standalone package without a generator"); }
+    let p = match lref_trial::opened(&mut r,&f,&mut t,&carried) { Some(made) => made, None => { return 1; }, };
+    let tree = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    if !text_is(&d,n,b"output_sources",&tree) { return about(&mut r,b"{} source mismatch: the package has changed",&kind); }
+    let mut g = lref_trial::goals();
+    let code = lref_trial::admit(&mut r,&p,&root,false,&carried,&mut g,&mut problem);
+    if code != 0 { return code; }
+    again(&mut r,&c,comparison,&mut o,&p,&g,&mut d,n)
+}

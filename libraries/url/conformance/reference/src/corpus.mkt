@@ -1,0 +1,332 @@
+// The records that the driver reads: a mode, a two-byte length and a payload.
+use draw::clean_url;
+use draw::component;
+use random::Random;
+use random::below;
+use random::between;
+use random::chance;
+use text::add;
+use text::byte;
+use text::count;
+use text::decimal;
+use text::item;
+use text::pick;
+
+const PARSE: u8 = 1;
+const MUTATE: u8 = 2;
+const ORIGIN: u8 = 3;
+const FORM: u8 = 4;
+const PAIRS: u8 = 5;
+
+const RANDOM_URLS: usize = 400000;
+const CHANGED_URLS: usize = 100000;
+const CLEAN_URLS: usize = 50000;
+const ORIGINS: usize = 50000;
+const FORMS: usize = 50000;
+const BODIES: usize = 200000;
+
+fn short(out: &mut Vec<u8>, value: usize) uses alloc {
+    byte(&mut out, (value / 256 % 256) as u8);
+    byte(&mut out, (value % 256) as u8);
+}
+
+fn field(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    short(&mut out, data.len());
+    add(&mut out, &data);
+}
+
+fn record(mode: u8, payload: &[u8]) uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    byte(&mut out, mode);
+    field(&mut out, &payload);
+    print_bytes(&out);
+}
+
+/// Texts one after the other, and where each ends.
+struct Pool {
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+fn keep(pool: &mut Pool, data: &[u8]) uses alloc {
+    add(&mut pool.text, &data);
+    let end = pool.text.len();
+    let fits = vec_try_reserve(&mut pool.ends, 1);
+    if fits { vec_push(&mut pool.ends, end); }
+}
+
+fn draw_from(pool: &Pool, r: &mut Random) -> [usize; 2] {
+    let i = below(&mut r, pool.ends.len());
+    let mut place = [0usize; 2];
+    if i > 0 { place[0] = pool.ends[i - 1]; }
+    place[1] = pool.ends[i];
+    return place;
+}
+
+fn accepted(url: &[u8]) -> bool uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let u = profile::parse(&url, &mut text);
+    u.error == profile::ACCEPTED
+}
+
+fn keep_accepted(pool: &mut Pool, list: &[u8]) uses alloc {
+    for i in 0usize..count(&list) {
+        let mut url: Vec<u8> = vec_new();
+        item(&mut url, &list, i);
+        if accepted(&url) { keep(&mut pool, &url); }
+    }
+}
+
+fn services() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b",https://niue.soramitsu.io,https://niue.soramitsu.io/,https://api.niue.example:8443/v1/x?y=z#f");
+    add(&mut out, b",http://127.0.0.1:8080,http://127.0.0.1:8080/,http://[::1]:8080/,http://localhost:3000");
+    add(&mut out, b",https://appleid.apple.com/auth/authorize?response_type=code,http://LOCALHOST:80/,https://a.b:443");
+    add(&mut out, b",http://[0:0:0:0:0:0:0:1]/,http://[::ffff:127.0.0.1]/,http://[1:2:3:4::5:6:7:8]/");
+    add(&mut out, b",http://[1:2:3:4:5:6:7::]/,http://[::]/,http://[FE80::1]/,http://[::1]x/,http://[::1]:/");
+    add(&mut out, b",https://user:pass@example.com/,https://example.com/a/../b,https://example.com/a/%2e/b");
+    add(&mut out, b",https://example.com/?q='x',https://example.com/#a#b,https://example.com/p?a=1&b=2#frag");
+    add(&mut out, b",https://torii.example/v1/transaction?x=%41,http://example.com:0/,wss://example.com/");
+    add(&mut out, b",https://ex ample.com/,https://example.com\x5ca,https://ex%41mple.com/,http://,http://a");
+    return out;
+}
+
+fn around(before: &[u8], c: u8, after: &[u8]) uses io, alloc {
+    let mut url: Vec<u8> = vec_new();
+    add(&mut url, &before);
+    byte(&mut url, c);
+    add(&mut url, &after);
+    record(PARSE, &url);
+}
+
+// Every byte in every part, and every port.
+fn bytes_and_ports() uses io, alloc {
+    for i in 0usize..256 {
+        let c = i as u8;
+        around(b"http://a", c, b"b/");
+        around(b"http://a/", c, b"");
+        around(b"http://a/?", c, b"");
+        around(b"http://a/#", c, b"");
+        around(b"http://[::", c, b"]/");
+        around(b"http://a:", c, b"/");
+    }
+    for port in 0usize..70000 {
+        let mut url: Vec<u8> = vec_new();
+        add(&mut url, b"http://a:");
+        decimal(&mut url, port);
+        byte(&mut url, 47);
+        record(PARSE, &url);
+    }
+}
+
+// Insert a byte, remove one or replace one.
+fn change_byte(url: &[u8], r: &mut Random) -> Vec<u8> uses alloc {
+    let kind = below(&mut r, 3);
+    let i = below(&mut r, url.len() + 1);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &url[0..i]);
+    if kind == 0 || (kind == 2 && i < url.len()) {
+        let c = below(&mut r, 256) as u8;
+        byte(&mut out, c);
+    }
+    let rest: usize = if kind > 0 && i < url.len() { i + 1 } else { i };
+    add(&mut out, &url[rest..url.len()]);
+    return out;
+}
+
+fn changed_url(seeds: &Pool, r: &mut Random) uses io, alloc {
+    // One text after the other. The current one starts at `start`.
+    let mut pool: Vec<u8> = vec_new();
+    let mut start: usize = 0;
+    if chance(&mut r, 30) {
+        let place = draw_from(&seeds, &mut r);
+        add(&mut pool, &seeds.text[place[0]..place[1]]);
+    } else { draw::url(&mut pool, &mut r); }
+    let n = between(&mut r, 1, 3);
+    for _i in 0usize..n {
+        let next = change_byte(&pool[start..pool.len()], &mut r);
+        start = pool.len();
+        add(&mut pool, &next);
+    }
+    record(PARSE, &pool[start..pool.len()]);
+}
+
+fn filled(before: &[u8], c: u8, size: usize) uses io, alloc {
+    let mut url: Vec<u8> = vec_new();
+    add(&mut url, &before);
+    for _i in 0usize..size { byte(&mut url, c); }
+    record(PARSE, &url);
+}
+
+fn first_operand(out: &mut Vec<u8>, r: &mut Random, op: u8) uses alloc {
+    if op == change::PUSH {
+        if chance(&mut r, 60) { pick(&mut out, &mut r, b",,.,..,a,a b,%2e,/,\x5c,?,#,a/b,\xc3\xa9,\x09,a\x0ab,^`{}|,%,~*',v1,transaction"); }
+        else { component(&mut out, &mut r, b""); }
+        return;
+    }
+    if op == change::PATH {
+        let i = below(&mut r, 10);
+        if chance(&mut r, 50) { draw::path(&mut out, &mut r); }
+        else { item(&mut out, b",/,/a/b,,a,/a/../b,/a?b,/a#b,/%2E,//x,/v1/x/", i); }
+        return;
+    }
+    component(&mut out, &mut r, b"\x09\x0a\x0d#");
+}
+
+// One to four operations on an accepted URL, in a buffer that may be too small.
+fn mutation(pool: &Pool, r: &mut Random) uses io, alloc {
+    let place = draw_from(&pool, &mut r);
+    let mut text: Vec<u8> = vec_new();
+    let u = profile::parse(&pool.text[place[0]..place[1]], &mut text);
+    let more = below(&mut r, 41);
+    let capacities = [u.len, u.len + 1, u.len + more, u.len + 200, u.len - 1, answer::CAPACITY];
+    let k = below(&mut r, 6);
+    let mut out: Vec<u8> = vec_new();
+    field(&mut out, &pool.text[place[0]..place[1]]);
+    short(&mut out, capacities[k]);
+    let n = between(&mut r, 1, 4);
+    byte(&mut out, n as u8);
+    for _i in 0usize..n {
+        let op = between(&mut r, 1, 6) as u8;
+        let mut a: Vec<u8> = vec_new();
+        let mut b: Vec<u8> = vec_new();
+        first_operand(&mut a, &mut r, op);
+        component(&mut b, &mut r, b"");
+        byte(&mut out, op);
+        field(&mut out, &a);
+        field(&mut out, &b);
+    }
+    record(MUTATE, &out);
+}
+
+fn origins(pool: &Pool, r: &mut Random) uses io, alloc {
+    let list = b",https://Example.com,https://example.com:443/x,https://example.com:444/,http://example.com/,HTTPS://EXAMPLE.COM/y?z#w,http://[::1]/,http://[0::1]:80/,http://[::1]:81/,http://127.0.0.1/,http://127.0.0.1:80/,https://a.b/c,https://a.bc/,bad";
+    let n = count(&list);
+    for i in 0usize..n {
+        for j in 0usize..n {
+            let mut a: Vec<u8> = vec_new();
+            let mut b: Vec<u8> = vec_new();
+            let mut out: Vec<u8> = vec_new();
+            item(&mut a, &list, i);
+            item(&mut b, &list, j);
+            field(&mut out, &a);
+            field(&mut out, &b);
+            record(ORIGIN, &out);
+        }
+    }
+    for _i in 0usize..ORIGINS {
+        let a = draw_from(&pool, &mut r);
+        let b = draw_from(&pool, &mut r);
+        let mut out: Vec<u8> = vec_new();
+        field(&mut out, &pool.text[a[0]..a[1]]);
+        field(&mut out, &pool.text[b[0]..b[1]]);
+        record(ORIGIN, &out);
+    }
+}
+
+fn form(data: &[u8], capacity: usize) uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    field(&mut out, &data);
+    short(&mut out, capacity);
+    record(FORM, &out);
+}
+
+fn forms(r: &mut Random) uses io, alloc {
+    for i in 0usize..256 {
+        let one = [i as u8];
+        form(&one, 3);
+    }
+    for _i in 0usize..FORMS {
+        let mut data: Vec<u8> = vec_new();
+        let n = below(&mut r, 41);
+        for _k in 0usize..n {
+            let c = below(&mut r, 256) as u8;
+            byte(&mut data, c);
+        }
+        let mut text: Vec<u8> = vec_new();
+        encode::form(&mut text, &data);
+        let less: usize = if text.len() > 0 { text.len() - 1 } else { 0 };
+        let whole = text.len();
+        let capacities = [whole, less, whole + 5, 3 * n, 0];
+        let k = below(&mut r, 5);
+        form(&data, capacities[k]);
+    }
+}
+
+fn long_body(size: usize) uses io, alloc {
+    let mut body: Vec<u8> = vec_new();
+    add(&mut body, b"q=");
+    for _i in 0usize..size { byte(&mut body, 97); }
+    record(PAIRS, &body);
+}
+
+fn body(r: &mut Random) uses io, alloc {
+    let alphabet = b"ab=&+%%%0129cdefCDEF\xc3\xa9\x80\xff";
+    let mut characters: Vec<u8> = vec_new();
+    let mut escapes: Vec<u8> = vec_new();
+    let n = below(&mut r, 31);
+    for _i in 0usize..n {
+        let k = below(&mut r, alphabet.len());
+        byte(&mut characters, alphabet[k]);
+    }
+    if !chance(&mut r, 50) {
+        record(PAIRS, &characters);
+        return;
+    }
+    let pairs = between(&mut r, 1, 4);
+    for i in 0usize..pairs {
+        if i > 0 { byte(&mut escapes, 38); }
+        for k in 0usize..3 {
+            let value = below(&mut r, 256) as u8;
+            if k == 2 { byte(&mut escapes, 61); }
+            text::escape(&mut escapes, value, false);
+        }
+    }
+    record(PAIRS, &escapes);
+}
+
+fn bodies(r: &mut Random) uses io, alloc {
+    let list = b";;&;&&a;a;a=;=a;=;a=b=c;a+b=c+d;%41=%4;%zz;%e9;%c3%a9;%e0%80;%f0%90%80;%ed%a0%80;%f4%90%80%80;%ff;x=%C3%28;a=1&a=2;\xc3\xa9=\xe9";
+    for i in 0usize..count(&list) {
+        let mut text: Vec<u8> = vec_new();
+        item(&mut text, &list, i);
+        record(PAIRS, &text);
+    }
+    long_body(4096);
+    long_body(4097);
+    record(PAIRS, b"%%%%%%%%%%");
+    for _i in 0usize..BODIES { body(&mut r); }
+}
+
+pub fn write() uses io, alloc {
+    let mut r = random::random(20261218);
+    let list = services();
+    for i in 0usize..count(&list) {
+        let mut url: Vec<u8> = vec_new();
+        item(&mut url, &list, i);
+        record(PARSE, &url);
+    }
+    bytes_and_ports();
+    for _i in 0usize..RANDOM_URLS {
+        let mut url: Vec<u8> = vec_new();
+        if chance(&mut r, 50) { draw::url(&mut url, &mut r); } else { clean_url(&mut url, &mut r); }
+        record(PARSE, &url);
+    }
+    let mut seeds = Pool { text: vec_new(), ends: vec_new() };
+    keep_accepted(&mut seeds, &list);
+    for _i in 0usize..CHANGED_URLS { changed_url(&seeds, &mut r); }
+    filled(b"http://a/", 98, profile::MAX_INPUT - 9);
+    filled(b"http://a/", 98, profile::MAX_INPUT - 8);
+    filled(b"http://a/?", 39, profile::MAX_INPUT - 10);
+    let mut pool = Pool { text: vec_new(), ends: vec_new() };
+    for _i in 0usize..CLEAN_URLS {
+        let mut url: Vec<u8> = vec_new();
+        clean_url(&mut url, &mut r);
+        if accepted(&url) { keep(&mut pool, &url); }
+    }
+    keep_accepted(&mut pool, &list);
+    for _i in 0usize..2 * pool.ends.len() { mutation(&pool, &mut r); }
+    origins(&pool, &mut r);
+    forms(&mut r);
+    bodies(&mut r);
+}

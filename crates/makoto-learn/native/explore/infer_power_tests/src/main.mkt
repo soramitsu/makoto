@@ -1,0 +1,639 @@
+// Without an argument the program answers the requests on its standard input, one line for each.
+// With one it checks what the functions refuse, and compares the computed power with how often the
+// tests of the other packages reject in a seeded simulation, and the intervals with how often they hold.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_anova;
+mod ml_infer_binomial;
+mod ml_infer_chi;
+mod ml_infer_correlation;
+mod ml_infer_effects;
+mod ml_infer_equivalence;
+mod ml_infer_power;
+mod ml_infer_requests;
+mod ml_infer_t;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, normal};
+use ml_error::Error;
+use ml_infer::{Alternative, Options, Test, options};
+use ml_infer_effects::{Interval, interval_of_d, interval_of_eta_squared};
+use ml_infer_equivalence::{
+    equivalent_one_sample,
+    equivalent_paired,
+    equivalent_pooled,
+    equivalent_welch,
+};
+use ml_infer_power::{Plan, needed_effect, needed_level, needed_size, power};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 4 {
+            plan_answer(op, &mut i, &mut b);
+        } else if op < 6 {
+            interval_answer(op, &mut i, &mut b)?;
+        } else {
+            equivalence_answer(op, &mut i, &mut b)?;
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn side_of(code: usize) -> Alternative {
+    match code {
+        1 => Alternative::Less,
+        2 => Alternative::Greater,
+        _ => Alternative::TwoSided,
+    }
+}
+
+fn plan_of(code: usize, x: f64, y: f64) -> Plan {
+    match code {
+        0 => Plan::OneSampleT,
+        1 => Plan::TwoSampleT(x),
+        2 => Plan::OneWay(x as% usize),
+        3 => Plan::Correlation,
+        4 => Plan::OneProportion(x),
+        5 => Plan::TwoProportions(x, y),
+        _ => Plan::ChiSquared(x),
+    }
+}
+
+fn show(b: &mut Buffer, x: Result<f64, Error>)
+    uses alloc
+{
+    match x {
+        Ok(v) => show_number(&mut b, v),
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+/// The plan with its two numbers, the side, the size, and the effect, the level and the power.
+fn plan_answer(op: usize, i: &mut Input, b: &mut Buffer)
+    uses alloc
+{
+    let code = take_byte(&mut i);
+    let x = take_number(&mut i);
+    let y = take_number(&mut i);
+    let plan = plan_of(code, x, y);
+    let which = take_byte(&mut i);
+    let side = side_of(which);
+    let size = take_count(&mut i);
+    let effect = take_number(&mut i);
+    let level = take_number(&mut i);
+    let wanted = take_number(&mut i);
+    match op {
+        0 => show(&mut b, power(plan, effect, size, level, side)),
+        1 => {
+            match needed_size(plan, effect, level, wanted, side) {
+                Ok(n) => b.uint(n as% u64),
+                Err(e) => show_error(&mut b, e),
+            }
+        }
+        2 => show(&mut b, needed_effect(plan, size, level, wanted, side)),
+        _ => show(&mut b, needed_level(plan, effect, size, wanted, side)),
+    }
+}
+
+fn interval_answer(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let which = take_byte(&mut i);
+    let level = take_number(&mut i);
+    let codes = take_counts(&mut i)?;
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let o = take_options(&mut i);
+    let t = if op == 5 {
+        ml_infer_anova::one_way(&codes, which, &xs)
+    } else {
+        match which {
+            0 => ml_infer_t::one_sample(&xs, o),
+            1 => ml_infer_t::paired(&xs, &ys, o),
+            2 => ml_infer_t::pooled(&xs, &ys, o),
+            _ => ml_infer_t::welch(&xs, &ys, o),
+        }
+    };
+    match t {
+        Ok(v) => {
+            let r = if op == 5 {
+                interval_of_eta_squared(&v, level)
+            } else {
+                interval_of_d(&v, level)
+            };
+            match r {
+                Ok(c) => {
+                    let numbers = [c.estimate, c.low, c.high, c.level];
+                    for k in 0..4usize {
+                        if k > 0 {
+                            b.byte(124);
+                        }
+                        show_number(&mut b, numbers[k]);
+                    }
+                }
+                Err(e) => show_error(&mut b, e),
+            }
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn equivalence_answer(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let low = take_number(&mut i);
+    let high = take_number(&mut i);
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let o = take_options(&mut i);
+    let t = match op {
+        6 => equivalent_one_sample(&xs, low, high, o),
+        7 => equivalent_paired(&xs, &ys, low, high, o),
+        8 => equivalent_welch(&xs, &ys, low, high, o),
+        _ => equivalent_pooled(&xs, &ys, low, high, o),
+    };
+    show_test(&mut b, &t);
+    Ok(())
+}
+
+// What is refused
+
+fn domain(x: Result<f64, Error>) -> bool {
+    match x {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn limit(x: Result<f64, Error>) -> bool {
+    match x {
+        Err(Error::Limit) => true,
+        _ => false,
+    }
+}
+
+fn no_size(x: Result<usize, Error>) -> bool {
+    match x {
+        Err(Error::Limit) => true,
+        _ => false,
+    }
+}
+
+fn no_test(x: Result<Test, Error>) -> bool {
+    match x {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn no_interval(x: Result<Interval, Error>) -> bool {
+    match x {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let both = Alternative::TwoSided;
+    let one = Plan::OneSampleT;
+    r.expect("a level above 0", domain(power(one, 0.5, 20, 0.0, both)));
+    r.expect("a level below 1", domain(power(one, 0.5, 20, 1.0, both)));
+    r.expect("a level that is a number", domain(power(one, 0.5, 20, NAN, both)));
+    r.expect("a finite effect", domain(power(one, INFINITY, 20, 0.05, both)));
+    r.expect("two values", domain(power(one, 0.5, 1, 0.05, both)));
+    r.expect(
+        "three values in two samples",
+        domain(power(Plan::TwoSampleT(1.0), 0.5, 1, 0.05, both)),
+    );
+    r.expect("a ratio above 0", domain(power(Plan::TwoSampleT(0.0), 0.5, 20, 0.05, both)));
+    r.expect("a ratio that is a number", domain(power(Plan::TwoSampleT(NAN), 0.5, 20, 0.05, both)));
+    r.expect("two groups", domain(power(Plan::OneWay(1), 0.5, 20, 0.05, both)));
+    r.expect("no negative f", domain(power(Plan::OneWay(3), -0.5, 20, 0.05, both)));
+    r.expect("three pairs", domain(power(Plan::Correlation, 0.5, 2, 0.05, both)));
+    r.expect("a correlation below 1", domain(power(Plan::Correlation, 1.0, 20, 0.05, both)));
+    r.expect("a proportion", domain(power(Plan::OneProportion(0.5), 1.5, 20, 0.05, both)));
+    r.expect("a tested proportion", domain(power(Plan::OneProportion(0.0), 0.5, 20, 0.05, both)));
+    r.expect(
+        "a second proportion",
+        domain(power(Plan::TwoProportions(0.5, 1.0), 1.0, 20, 0.05, both)),
+    );
+    r.expect("degrees of freedom", domain(power(Plan::ChiSquared(0.5), 0.5, 20, 0.05, both)));
+    r.expect("a power below 1", domain(needed_effect(one, 20, 0.05, 1.0, both)));
+    r.expect("a power above 0", domain(needed_level(one, 0.5, 20, 0.0, both)));
+    r.expect("a noncentrality of 1e4", limit(power(one, 1e5, 20, 0.05, both)));
+    r.expect("2^32 observations", limit(power(one, 0.1, 4294967296, 0.05, both)));
+    r.expect("2^32 in all groups", limit(power(Plan::OneWay(65536), 0.1, 65536, 0.05, both)));
+    r.expect("no size without an effect", no_size(needed_size(one, 0.0, 0.05, 0.8, both)));
+    r.expect(
+        "no size on the wrong side",
+        no_size(needed_size(one, 0.5, 0.05, 0.8, Alternative::Less)),
+    );
+    r.expect(
+        "no size below 10000",
+        no_size(needed_size(Plan::OneProportion(0.5), 0.5001, 0.05, 0.8, both)),
+    );
+    r.expect(
+        "no effect for one trial",
+        limit(needed_effect(Plan::OneProportion(0.5), 1, 0.05, 0.8, both)),
+    );
+    let xs = [2.5, 1.0, 7.25, 3.0, 4.5, 100.0, 2.0];
+    let ys = [1.5, 1.25, 9.0, -30.0, 5.0, 6.0, 3.5];
+    let mut o = options();
+    r.expect("bounds in order", no_test(equivalent_welch(&xs, &ys, 1.0, 1.0, o)));
+    r.expect("bounds that are numbers", no_test(equivalent_pooled(&xs, &ys, NAN, 1.0, o)));
+    o.level = 0.5;
+    r.expect("a level above 1/2", no_test(equivalent_one_sample(&xs, -1.0, 1.0, o)));
+    o.level = 0.95;
+    let w = ml_infer_t::welch(&xs, &ys, o)?;
+    r.expect("no interval for Welch's test", no_interval(interval_of_d(&w, 0.95)));
+    r.expect("no eta squared for a t test", no_interval(interval_of_eta_squared(&w, 0.95)));
+    let p = ml_infer_t::pooled(&xs, &ys, o)?;
+    r.expect("a level below 1 for d", no_interval(interval_of_d(&p, 1.0)));
+    let e = equivalent_pooled(&xs, &ys, -1.0, 1.0, o)?;
+    r.expect("no interval for a test of equivalence", no_interval(interval_of_d(&e, 0.95)));
+    Ok(())
+}
+
+// The power against the tests themselves
+
+/// Whether a share of `rounds` is within 4.5 standard errors of `p`.
+fn close(r: &mut Report, name: &str, hits: usize, rounds: usize, p: f64)
+    uses io
+{
+    let n = rounds as% f64;
+    let share = (hits as% f64) / n;
+    let error = f64_sqrt(p * (1.0 - p) / n) + 1e-9;
+    r.expect(&name, f64_abs(share - p) < 4.5 * error);
+}
+
+fn draw(xs: &mut [f64], shift: f64, g: &mut Rng)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        let z = normal(&mut g);
+        xs[i] = shift + z;
+    }
+}
+
+fn is_found(t: &Test, level: f64) -> bool {
+    t.p_value <= level
+}
+
+fn t_rates(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let sides = [Alternative::TwoSided, Alternative::Less, Alternative::Greater];
+    for k in 0..3usize {
+        let side = sides[k];
+        let mut o = options();
+        o.alternative = side;
+        let effect = if k == 1 { -0.6 } else { 0.6 };
+        let mut xs = filled(12, 0.0)?;
+        let mut ys = filled(18, 0.0)?;
+        let mut one: usize = 0;
+        let mut two: usize = 0;
+        let mut held: usize = 0;
+        let mut apart: usize = 0;
+        for _round in 0..rounds {
+            draw(&mut xs, effect, &mut g);
+            draw(&mut ys, 0.0, &mut g);
+            let a = ml_infer_t::one_sample(&xs, o)?;
+            let b = ml_infer_t::pooled(&xs, &ys, o)?;
+            if is_found(&a, 0.05) {
+                one = one +% 1;
+            }
+            if is_found(&b, 0.05) {
+                two = two +% 1;
+            }
+            let c = interval_of_d(&a, 0.9)?;
+            if c.low <= effect && effect <= c.high {
+                held = held +% 1;
+            }
+            let d = interval_of_d(&b, 0.9)?;
+            if d.low <= effect && effect <= d.high {
+                apart = apart +% 1;
+            }
+        }
+        close(
+            &mut r,
+            "power of one sample",
+            one,
+            rounds,
+            power(Plan::OneSampleT, effect, 12, 0.05, side)?,
+        );
+        close(
+            &mut r,
+            "power of two samples",
+            two,
+            rounds,
+            power(Plan::TwoSampleT(1.5), effect, 12, 0.05, side)?,
+        );
+        close(&mut r, "interval of d, one sample", held, rounds, 0.9);
+        close(&mut r, "interval of d, two samples", apart, rounds, 0.9);
+    }
+    Ok(())
+}
+
+/// Move the numbers of group 0 down and those of group 2 up by 0.6.
+fn move_groups(ys: &mut [f64], codes: &[usize])
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..ys.len() {
+        if i < codes.len() {
+            ys[i] = ys[i] + 0.6 * (codes[i] as% f64 - 1.0);
+        }
+    }
+}
+
+fn group_rates(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let codes: [usize; 24] = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+    ];
+    // Means of -0.6, 0 and 0.6 have the deviation f = sqrt(0.24).
+    let f = f64_sqrt(0.24);
+    let eta = 0.24 / 1.24;
+    let mut ys = filled(24, 0.0)?;
+    let mut found: usize = 0;
+    let mut held: usize = 0;
+    for _round in 0..rounds {
+        draw(&mut ys, 0.0, &mut g);
+        move_groups(&mut ys, &codes);
+        let t = ml_infer_anova::one_way(&codes, 3, &ys)?;
+        if is_found(&t, 0.05) {
+            found = found +% 1;
+        }
+        let c = interval_of_eta_squared(&t, 0.9)?;
+        if c.low <= eta && eta <= c.high {
+            held = held +% 1;
+        }
+    }
+    let p = power(Plan::OneWay(3), f, 8, 0.05, Alternative::TwoSided)?;
+    close(&mut r, "power of three groups", found, rounds, p);
+    close(&mut r, "interval of eta squared", held, rounds, 0.9);
+    Ok(())
+}
+
+/// Give `ys` the correlation `rho` with `xs`.
+fn relate(ys: &mut [f64], xs: &[f64], rho: f64)
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..ys.len() {
+        if i < xs.len() {
+            ys[i] = rho * xs[i] + f64_sqrt(1.0 - rho * rho) * ys[i];
+        }
+    }
+}
+
+fn pair_rates(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let sides = [Alternative::TwoSided, Alternative::Less, Alternative::Greater];
+    let rho = 0.55;
+    let mut xs = filled(15, 0.0)?;
+    let mut ys = filled(15, 0.0)?;
+    let mut found = [0usize; 3];
+    for _round in 0..rounds {
+        draw(&mut xs, 0.0, &mut g);
+        draw(&mut ys, 0.0, &mut g);
+        relate(&mut ys, &xs, rho);
+        for k in 0..3usize {
+            let mut o = options();
+            o.alternative = sides[k];
+            let t = ml_infer_correlation::pearson_test(&xs, &ys, o)?;
+            if is_found(&t, 0.05) {
+                found[k] = found[k] +% 1;
+            }
+        }
+    }
+    for k in 0..3usize {
+        let p = power(Plan::Correlation, rho, 15, 0.05, sides[k])?;
+        close(&mut r, "power of a correlation", found[k], rounds, p);
+    }
+    Ok(())
+}
+
+fn successes(n: usize, p: f64, g: &mut Rng) -> usize {
+    let mut k: usize = 0;
+    for _i in 0..n {
+        let hit = chance(&mut g, p);
+        if hit {
+            k = k +% 1;
+        }
+    }
+    k
+}
+
+fn count_rates(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut one: usize = 0;
+    let mut two: usize = 0;
+    let mut four: usize = 0;
+    let mut o = options();
+    for _round in 0..rounds {
+        let k = successes(40, 0.5, &mut g);
+        let t = ml_infer_binomial::binomial(k, 40, 0.3, o)?;
+        if is_found(&t, 0.05) {
+            one = one +% 1;
+        }
+        let a = successes(200, 0.4, &mut g);
+        let b = successes(200, 0.3, &mut g);
+        let cells = [a, 200 -% a, b, 200 -% b];
+        let table = ml_infer_chi::tabulated(&cells, 2, 2)?;
+        let u = ml_infer_chi::independence(&table, false)?;
+        if is_found(&u, 0.05) {
+            two = two +% 1;
+        }
+        // Four classes with the probabilities 0.31, 0.23, 0.23 and 0.23 for 1/4 each.
+        let mut counts = [0usize; 4];
+        for _i in 0..400usize {
+            let more = chance(&mut g, 0.08);
+            let any = ml_random::below(&mut g, 4);
+            let c = if more { 0 } else { any as% usize };
+            if c < 4 {
+                counts[c] = counts[c] +% 1;
+            }
+        }
+        let v = ml_infer_chi::fit_equal(&counts)?;
+        if is_found(&v, 0.05) {
+            four = four +% 1;
+        }
+    }
+    let both = Alternative::TwoSided;
+    let p = power(Plan::OneProportion(0.3), 0.5, 40, 0.05, both)?;
+    close(&mut r, "power of a proportion", one, rounds, p);
+    // These are limits for many observations, so they get two hundredths more.
+    let q = power(Plan::TwoProportions(0.4, 1.0), 0.3, 200, 0.05, both)?;
+    near(&mut r, "power of two proportions", two, rounds, q);
+    // The sum of (p - 1/4)^2 / (1/4) is 4 (0.06^2 + 3 0.02^2) = 0.0192.
+    let w = power(Plan::ChiSquared(3.0), f64_sqrt(0.0192), 400, 0.05, both)?;
+    near(&mut r, "power of four classes", four, rounds, w);
+    Ok(())
+}
+
+fn near(r: &mut Report, name: &str, hits: usize, rounds: usize, p: f64)
+    uses io
+{
+    let n = rounds as% f64;
+    let share = (hits as% f64) / n;
+    r.expect(&name, f64_abs(share - p) < 4.5 * f64_sqrt(p * (1.0 - p) / n) + 0.02);
+}
+
+fn equivalence_rates(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    // At a bound the test finds equivalence in 1 of 20 samples when the other bound is far away.
+    let rounds: usize = 4000;
+    let mut xs = filled(15, 0.0)?;
+    let mut found: usize = 0;
+    for _round in 0..rounds {
+        draw(&mut xs, 0.5, &mut g);
+        let t = equivalent_one_sample(&xs, -9.0, 0.5, options())?;
+        if is_found(&t, 0.05) {
+            found = found +% 1;
+        }
+    }
+    close(&mut r, "equivalence at a bound", found, rounds, 0.05);
+    Ok(())
+}
+
+// A continuous test rejects at its level under the null. At this exact tie the inverse
+// must return the null itself. A discrete test can reject less often.
+fn null_checks(r: &mut Report) -> Result<(), Error>
+    uses io
+{
+    let ways = [Alternative::TwoSided, Alternative::Less, Alternative::Greater];
+    let levels = [0.05, 0.5, 0.9];
+    let sizes = [5usize, 47usize, 100usize];
+    let plans = [
+        Plan::OneSampleT,
+        Plan::TwoSampleT(1.3),
+        Plan::OneWay(3),
+        Plan::Correlation,
+        Plan::ChiSquared(2.5),
+        Plan::TwoProportions(0.3, 1.0),
+    ];
+    for i in 0..6usize {
+        let null = if i == 5 { 0.3 } else { 0.0 };
+        for j in 0..3usize {
+            for k in 0..3usize {
+                for h in 0..3usize {
+                    let p = power(plans[i], null, sizes[k], levels[h], ways[j])?;
+                    let d = needed_effect(plans[i], sizes[k], levels[h], levels[h], ways[j])?;
+                    r.expect("power at the null", p == levels[h]);
+                    r.expect("no effect needed", d == null);
+                }
+            }
+        }
+    }
+    let side = Alternative::Greater;
+    let exact = Plan::OneProportion(0.5);
+    r.expect("no rejection", power(exact, 0.5, 1, 0.05, side)? == 0.0);
+    r.expect("only two successes", power(exact, 0.5, 2, 0.3, side)? == 0.25);
+    r.expect("five successes", needed_size(exact, 1.0, 0.05, 0.9, side)? == 5);
+    r.expect("one success", needed_size(exact, 1.0, 0.6, 0.9, side)? == 1);
+    r.expect("one beside two", needed_size(Plan::TwoSampleT(2.0), 0.0, 0.9, 0.9, side)? == 1);
+    r.expect("two beside two", needed_size(Plan::TwoSampleT(1.0), 0.0, 0.9, 0.9, side)? == 2);
+    r.expect(
+        "second group rounded up",
+        needed_size(Plan::TwoSampleT(1.3), 0.0, 0.5, 0.5, side)? == 1,
+    );
+    Ok(())
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    null_checks(&mut r)?;
+    let mut g = seeded(20261226);
+    t_rates(&mut r, &mut g)?;
+    group_rates(&mut r, &mut g)?;
+    pair_rates(&mut r, &mut g)?;
+    count_rates(&mut r, &mut g)?;
+    equivalence_rates(&mut r, &mut g)
+}

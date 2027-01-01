@@ -1,0 +1,330 @@
+// Operands, places and updates of places.
+use core_ids::ARRAYTY_0;
+use core_ids::CONSTBIGINT_UNSIGNED;
+use core_ids::CONSTBIGINT_VALUE;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_BIGINT;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::CONSTVAL_UNIT;
+use core_ids::FIELDDEF_TY;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_MOVE;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_render::elements;
+use ob_render::payload_of;
+use ob_render::payload_types;
+use ob_render::variant_value;
+use ob_state::Exec;
+use ob_state::State;
+use ob_state::local_ty;
+use ob_state::shaped;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::UNIT;
+use ob_term::UPDATE;
+use ob_term::leaf;
+use ob_term::mk3;
+use ob_term::name;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::t1;
+use ob_term::t3;
+use ob_term::t4;
+use ob_world::Pair;
+use ob_world::World;
+use ob_world::field_name;
+use ob_world::numeral;
+use ob_world::shape;
+use ob_world::struct_def;
+
+pub fn const_term(w: &mut World, c: u64, span: u64) -> Option<u64> uses alloc {
+    let k = tag(&w.p,c);
+    let v = payload(&w.p,c);
+    if k == CONSTVAL_UNIT { return Some(leaf(UNIT,&mut w.t)); }
+    if k == CONSTVAL_BOOL { return Some(leaf(if v == 1 { BTRUE } else { BFALSE },&mut w.t)); }
+    if k == CONSTVAL_INT { let n = get(&w.p,v,CONSTINT_VALUE); return numeral(&mut w,n,span); }
+    if k == CONSTVAL_BIGINT { let n = get(&w.p,v,CONSTBIGINT_VALUE); return numeral(&mut w,n,span); }
+    shape(&mut w,span,b"a byte string outside `print_str`");
+    None
+}
+
+pub fn local_value(w: &mut World, x: &Exec, st: &State, l: u64, span: u64) -> Option<u64> uses alloc {
+    if l < x.size as u64 {
+        let v = w.heap[st.cur+(l as usize)];
+        if v != 0 { return Some(v); }
+    }
+    let xs = [l];
+    shaped(&mut w,&x,span,b"operand `%l` is not initialized",&xs);
+    None
+}
+
+pub fn operand(w: &mut World, x: &Exec, st: &State, o: u64, span: u64) -> Option<u64> uses alloc {
+    let v = payload(&w.p,o);
+    if tag(&w.p,o) == OPERAND_CONST { return const_term(&mut w,v,span); }
+    local_value(&mut w,&x,&st,v,span)
+}
+
+pub fn operand_ty(w: &mut World, x: &Exec, o: u64, span: u64) -> Option<u64> uses alloc {
+    let v = payload(&w.p,o);
+    if tag(&w.p,o) != OPERAND_CONST { return local_ty(&mut w,&x,v,span); }
+    let k = tag(&w.p,v);
+    let c = payload(&w.p,v);
+    if k == CONSTVAL_UNIT { return Some(core_types::ty_unit(&mut w.p,TY_UNIT)); }
+    if k == CONSTVAL_BOOL { return Some(core_types::ty_unit(&mut w.p,TY_BOOL)); }
+    if k == CONSTVAL_INT { let t = get(&w.p,c,CONSTINT_TY); return Some(core_types::ty_int(&mut w.p,t)); }
+    if k == CONSTVAL_BIGINT {
+        let big = if get(&w.p,c,CONSTBIGINT_UNSIGNED) == 1 { TY_BIGUINT } else { TY_BIGINT };
+        return Some(core_types::ty_unit(&mut w.p,big));
+    }
+    shape(&mut w,span,b"a byte string outside `print_str`");
+    None
+}
+
+pub fn int_ty(w: &mut World, x: &Exec, o: u64, span: u64) -> Option<u64> uses alloc {
+    let ty = operand_ty(&mut w,&x,o,span)?;
+    let at = core_types::base(&w.p,ty);
+    if tag(&w.p,at) == TY_INT { return Some(payload(&w.p,at)); }
+    shape(&mut w,span,b"integer operation on a non-integer operand");
+    None
+}
+
+// The element type of an array, slice or vector.
+fn element_ty(w: &mut World, ty: u64, span: u64, message: &[u8]) -> Option<u64> uses alloc {
+    let at = core_types::base(&w.p,ty);
+    let k = tag(&w.p,at);
+    let v = payload(&w.p,at);
+    if k == TY_ARRAY { return Some(get(&w.p,v,ARRAYTY_0)); }
+    if k == TY_SLICE || k == TY_VEC { return Some(v); }
+    shape(&mut w,span,&message);
+    None
+}
+
+// The field name and type of a struct place.
+fn field_of(w: &mut World, ty: u64, i: u64, span: u64) -> Option<Pair> uses alloc {
+    let at = core_types::base(&w.p,ty);
+    if tag(&w.p,at) != TY_STRUCT { shape(&mut w,span,b"field projection from a non-struct place"); return None; }
+    let id = payload(&w.p,at);
+    let label = field_name(&mut w,id,i as usize,span)?;
+    let d = struct_def(&mut w,id,span)?;
+    let f = item(&w.p,get(&w.p,d,STRUCTDEF_FIELDS),i as usize);
+    let out = Pair { a: label, b: get(&w.p,f,FIELDDEF_TY) };
+    Some(out)
+}
+
+fn pointee(w: &mut World, ty: u64, span: u64) -> Option<u64> uses alloc {
+    let at = core_types::base(&w.p,ty);
+    if tag(&w.p,at) == TY_BOX || tag(&w.p,at) == TY_SHARED { return Some(payload(&w.p,at)); }
+    shape(&mut w,span,b"`Deref` of a place that is neither a Box nor a Shared");
+    None
+}
+
+// The first `n` projections of a list applied to a value.
+pub fn project(w: &mut World, x: &Exec, st: &State, root: u64, root_ty: u64, proj: u64, n: usize, span: u64) -> Option<Pair> uses alloc {
+    let mut t = root;
+    let mut ty = root_ty;
+    let mut i = 0usize;
+    while i < n {
+        let pr = item(&w.p,proj,i);
+        i += 1;
+        let k = tag(&w.p,pr);
+        let v = payload(&w.p,pr);
+        if k == PROJ_FIELD {
+            let f = field_of(&mut w,ty,v,span)?;
+            t = ob_term::proj(t,f.a,&mut w.t);
+            ty = f.b;
+        }
+        if k == PROJ_DEREF { ty = pointee(&mut w,ty,span)?; }
+        if k == PROJ_VARIANT {
+            let mut field = 0u64;
+            let mut follows = false;
+            if i < n {
+                let next = item(&w.p,proj,i);
+                follows = tag(&w.p,next) == PROJ_FIELD;
+                field = payload(&w.p,next);
+            }
+            if !follows { shape(&mut w,span,b"a variant projection not followed by a payload field"); return None; }
+            i += 1;
+            let part = payload_of(&mut w,ty,t,v,field,span)?;
+            t = part.a;
+            ty = part.b;
+        }
+        if k == PROJ_INDEX {
+            let idx = local_value(&mut w,&x,&st,v,span)?;
+            let el = element_ty(&mut w,ty,span,b"index projection from a non-array place")?;
+            let xs = elements(&mut w,ty,t);
+            t = seq_get(xs,idx,&mut w.t);
+            ty = el;
+        }
+        if k == PROJ_RANGE { shape(&mut w,span,b"a range projection outside a loan"); return None; }
+    }
+    let out = Pair { a: t, b: ty };
+    Some(out)
+}
+
+pub fn root_value(w: &mut World, x: &Exec, st: &State, l: u64, span: u64) -> Option<u64> uses alloc {
+    if l < x.size as u64 {
+        let v = w.heap[st.cur+(l as usize)];
+        if v != 0 { return Some(v); }
+    }
+    let xs = [l];
+    shaped(&mut w,&x,span,b"place root `%l` is not initialized",&xs);
+    None
+}
+
+fn prefix_value(w: &mut World, x: &Exec, st: &State, pl: u64, n: usize, span: u64) -> Option<Pair> uses alloc {
+    let l = get(&w.p,pl,PLACE_LOCAL);
+    let list = get(&w.p,pl,PLACE_PROJ);
+    let t = root_value(&mut w,&x,&st,l,span)?;
+    let ty = local_ty(&mut w,&x,l,span)?;
+    project(&mut w,&x,&st,t,ty,list,n,span)
+}
+
+pub fn place(w: &mut World, x: &Exec, st: &State, pl: u64, span: u64) -> Option<Pair> uses alloc {
+    let n = len(&w.p,get(&w.p,pl,PLACE_PROJ));
+    prefix_value(&mut w,&x,&st,pl,n,span)
+}
+
+// The range at the end of a place, or 0.
+pub fn last_range(p: &Image, pl: u64) -> u64 {
+    let list = get(&p,pl,PLACE_PROJ);
+    let n = len(&p,list);
+    if n == 0 { return 0; }
+    let last = item(&p,list,n-1);
+    if tag(&p,last) != PROJ_RANGE { return 0; }
+    payload(&p,last)
+}
+
+// The value of a loan, which may end in a range.
+pub fn loan_read(w: &mut World, x: &Exec, st: &State, pl: u64, span: u64) -> Option<Pair> uses alloc {
+    let r = last_range(&w.p,pl);
+    if r == 0 { return place(&mut w,&x,&st,pl,span); }
+    let n = len(&w.p,get(&w.p,pl,PLACE_PROJ))-1;
+    let whole = prefix_value(&mut w,&x,&st,pl,n,span)?;
+    let el = element_ty(&mut w,whole.b,span,b"range projection from a non-array place")?;
+    let lo = get(&w.p,r,PROJRANGE_0);
+    let hi = get(&w.p,r,PROJRANGE_1);
+    let a = local_value(&mut w,&x,&st,lo,span)?;
+    let b = local_value(&mut w,&x,&st,hi,span)?;
+    let xs = elements(&mut w,whole.b,whole.a);
+    let slice = core_types::ty_one(&mut w.p,TY_SLICE,el);
+    let out = Pair { a: t3(b"(Makoto.V2.list_slice $0 $1 $2)",xs,a,b,&mut w.t), b: slice };
+    Some(out)
+}
+
+// A copy of `root` whose part at the projections from `at` on is `v`.
+pub fn rebuild(w: &mut World, x: &Exec, st: &State, root: u64, ty: u64, proj: u64, at: usize, v: u64, span: u64, loan: bool, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let n = len(&w.p,proj);
+    if at == n { return Some(v); }
+    let pr = item(&w.p,proj,at);
+    let k = tag(&w.p,pr);
+    let pv = payload(&w.p,pr);
+    let own = core_types::base(&w.p,ty);
+    if tag(&w.p,own) == TY_VEC && (k == PROJ_INDEX || k == PROJ_RANGE) {
+        let xs = elements(&mut w,ty,root);
+        let el = payload(&w.p,own);
+        let slice = core_types::ty_one(&mut w.p,TY_SLICE,el);
+        let changed = rebuild(&mut w,&x,&st,xs,slice,proj,at,v,span,loan,fuel-1)?;
+        let label = name(b"elems",&mut w.t);
+        return Some(mk3(UPDATE,root,label,changed,&mut w.t));
+    }
+    if k == PROJ_FIELD {
+        let f = field_of(&mut w,ty,pv,span)?;
+        let old_value = ob_term::proj(root,f.a,&mut w.t);
+        let inner = rebuild(&mut w,&x,&st,old_value,f.b,proj,at+1,v,span,loan,fuel-1)?;
+        return Some(mk3(UPDATE,root,f.a,inner,&mut w.t));
+    }
+    if k == PROJ_INDEX {
+        let idx = local_value(&mut w,&x,&st,pv,span)?;
+        let el = element_ty(&mut w,ty,span,b"index projection from a non-array place")?;
+        let old_value = seq_get(root,idx,&mut w.t);
+        let inner = rebuild(&mut w,&x,&st,old_value,el,proj,at+1,v,span,loan,fuel-1)?;
+        if loan { return Some(t3(b"(Makoto.V2.list_set $0 $1 $2)",root,idx,inner,&mut w.t)); }
+        return Some(t3(b"(Makoto.Seq.update $0 $1 $2)",root,idx,inner,&mut w.t));
+    }
+    if k == PROJ_DEREF {
+        let inner = pointee(&mut w,ty,span)?;
+        return rebuild(&mut w,&x,&st,root,inner,proj,at+1,v,span,loan,fuel-1);
+    }
+    if k == PROJ_VARIANT {
+        let mut i = 0u64;
+        let mut follows = false;
+        if at+1 < n {
+            let next = item(&w.p,proj,at+1);
+            follows = tag(&w.p,next) == PROJ_FIELD;
+            i = payload(&w.p,next);
+        }
+        if !follows { shape(&mut w,span,b"a variant projection not followed by a payload field"); return None; }
+        let part = payload_of(&mut w,ty,root,pv,i,span)?;
+        let inner = rebuild(&mut w,&x,&st,part.a,part.b,proj,at+2,v,span,loan,fuel-1)?;
+        if tag(&w.p,own) == TY_ENUM {
+            let id = payload(&w.p,own);
+            let types = payload_types(&mut w,id,pv,span)?;
+            let mut xs: Vec<u64> = vec_new();
+            for j in 0usize..len(&w.p,types) {
+                if j as u64 == i { push(&mut xs,inner); continue; }
+                let other = payload_of(&mut w,ty,root,pv,j as u64,span)?;
+                push(&mut xs,other.a);
+            }
+            return variant_value(&mut w,id,pv,&xs,span);
+        }
+        if tag(&w.p,own) == TY_OPTION { return Some(t1(b"(some $0)",inner,&mut w.t)); }
+        shape(&mut w,span,b"a variant projection from a value that is neither an enum nor an Option");
+        return None;
+    }
+    if loan && at+1 == n {
+        let lo = get(&w.p,pv,PROJRANGE_0);
+        let hi = get(&w.p,pv,PROJRANGE_1);
+        let a = local_value(&mut w,&x,&st,lo,span)?;
+        let b = local_value(&mut w,&x,&st,hi,span)?;
+        return Some(t4(b"(Makoto.V2.list_splice $0 $1 $2 $3)",root,a,b,v,&mut w.t));
+    }
+    shape(&mut w,span,b"a range projection outside the last position of a loan");
+    None
+}
+
+pub fn moved(w: &mut World, x: &Exec, st: &State, o: u64) {
+    if tag(&w.p,o) != OPERAND_MOVE { return; }
+    let l = payload(&w.p,o) as usize;
+    if l < x.size { w.heap[st.cur+l] = 0; }
+}
+
+pub fn same_proj(p: &Image, a: u64, b: u64) -> bool {
+    let k = tag(&p,a);
+    if k != tag(&p,b) { return false; }
+    if k == PROJ_DEREF { return true; }
+    let x = payload(&p,a);
+    let y = payload(&p,b);
+    if k == PROJ_RANGE { return get(&p,x,PROJRANGE_0) == get(&p,y,PROJRANGE_0) && get(&p,x,PROJRANGE_1) == get(&p,y,PROJRANGE_1); }
+    x == y
+}

@@ -1,0 +1,261 @@
+use ml_extended::{Tail, exactly, ln_extended, rounded, times};
+use ml_ibeta::ln_rise;
+use ml_infer::{Effect, Kind, Reference, blank, check_options, left_out};
+use ml_infer_spread::{
+    Spread,
+    common_unit,
+    put_interval,
+    spread,
+    spread_of_differences,
+    squared_error,
+};
+use ml_infer_tail::{put, student};
+use ml_real::{NAN, power_of_two};
+use ml_stats::{Extent, extent, present, present_pairs};
+use ml_stats_sums::{difference, number, plain};
+use ml_student::sf_quantile;
+use ml_sum::{Pair, fast_two_sum, pair_add, pair_div, pair_mul, pair_sqrt};
+
+/// `2^-20`, the relative step for a derivative.
+const STEP: f64 = 9.5367431640625e-7;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// An estimate, the square of its standard error and its degrees of freedom, in units of `2^k`.
+struct Estimate {
+    centre: Pair,
+    squared: Pair,
+    df: Pair,
+    // The square of the unit of the effect.
+    unit: Pair,
+    k: i32,
+}
+
+/// The quantile of the t distribution with the probability `q` above it. For few degrees of
+/// freedom it changes fast with their number, so what rounding took from that is put back.
+fn quantile(q: f64, df: Pair) -> Pair {
+    let x = sf_quantile(q, df.hi);
+    if df.lo == 0.0 {
+        return plain(x);
+    }
+    let next = df.hi + df.hi * STEP;
+    let slope = (sf_quantile(q, next) - x) / (next - df.hi);
+    fast_two_sum(x, slope * df.lo)
+}
+
+fn judged(kind: Kind, e: &Estimate, o: Options) -> Test {
+    let mut r = blank(kind, o);
+    let d = difference(e.centre, plain(o.null * power_of_two(0 -% e.k)));
+    let error = pair_sqrt(e.squared);
+    r.reference = Reference::Student;
+    r.statistic = sum_of(pair_div(d, error)) + 0.0;
+    r.df = sum_of(e.df);
+    r.effect = sum_of(pair_div(d, pair_sqrt(e.unit))) + 0.0;
+    put(&mut r, student(d, e.squared, e.df, o.alternative));
+    let q = quantile(left_out(o), e.df);
+    put_interval(&mut r, o, e.centre, pair_mul(error, q), e.k);
+    r
+}
+
+/// The test for the mean of one sample, given its spread in units of `2^k`.
+fn single(kind: Kind, s: Spread, k: i32, o: Options) -> Result<Test, Error> {
+    if s.size < 2 || !(s.squares.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let df = number(s.size -% 1);
+    let e = Estimate {
+        centre: s.mean,
+        squared: squared_error(s),
+        df: df,
+        unit: pair_div(s.squares, df),
+        k: k,
+    };
+    let mut r = judged(kind, &e, o);
+    r.first = s.size;
+    Ok(r)
+}
+
+pub fn one_sample(xs: &[f64], o: Options) -> Result<Test, Error> {
+    check_options(o)?;
+    let e = extent(&xs)?;
+    let k = common_unit(e, o.null);
+    let mut r = single(Kind::OneSampleT, spread(&xs, power_of_two(0 -% k)), k, o)?;
+    r.effect_kind = Effect::CohenD;
+    Ok(r)
+}
+
+pub fn one_sample_present(xs: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut r = one_sample(&p.values, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+/// The extent of two samples together.
+fn both(a: Extent, b: Extent) -> Extent {
+    Extent {
+        low: if a.low < b.low { a.low } else { b.low },
+        high: if a.high > b.high { a.high } else { b.high },
+    }
+}
+
+pub fn paired(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    check_options(o)?;
+    let a = extent(&xs)?;
+    let b = extent(&ys)?;
+    let k = common_unit(both(a, b), o.null);
+    let s = spread_of_differences(&xs, &ys, power_of_two(0 -% k));
+    let mut r = single(Kind::PairedT, s, k, o)?;
+    r.effect_kind = Effect::CohenDz;
+    Ok(r)
+}
+
+pub fn paired_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = paired(&p.first, &p.second, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+/// The spreads of two samples in a common unit.
+struct Two {
+    first: Spread,
+    second: Spread,
+    k: i32,
+}
+
+fn two(xs: &[f64], ys: &[f64], o: Options) -> Result<Two, Error> {
+    check_options(o)?;
+    let a = extent(&xs)?;
+    let b = extent(&ys)?;
+    let k = common_unit(both(a, b), o.null);
+    let factor = power_of_two(0 -% k);
+    Ok(Two { first: spread(&xs, factor), second: spread(&ys, factor), k: k })
+}
+
+/// A contrast of two almost equal means can be much smaller than either.
+/// Keep the difference of the cross-products before the common division.
+/// This preserves zero for samples with equal rational means and different sizes.
+fn contrast(xs: &[f64], ys: &[f64], t: &Two) -> Pair {
+    let a = t.first.mean;
+    let b = t.second.mean;
+    // Revisit the observations only when cancellation takes at least half the
+    // significant bits. Even adjacent high parts can leave a small true effect.
+    let size = f64_abs(a.hi) + f64_abs(b.hi);
+    if f64_abs(a.hi - b.hi) > 1e-8 * size || xs.len() == 0 || ys.len() == 0 {
+        return difference(a, b);
+    }
+    let scale = power_of_two(0 -% t.k);
+    let mut left = plain(0.0);
+    let mut right = plain(0.0);
+    for i in 0..xs.len() {
+        ml_stats_sums::collect(&mut left, plain(xs[i] * scale));
+    }
+    for i in 0..ys.len() {
+        ml_stats_sums::collect(&mut right, plain(ys[i] * scale));
+    }
+    let n = number(xs.len());
+    let m = number(ys.len());
+    let u = pair_mul(ml_stats_sums::settled(left), m);
+    let v = pair_mul(ml_stats_sums::settled(right), n);
+    pair_div(difference(u, v), pair_mul(m, n))
+}
+
+/// Satterthwaite's degrees of freedom. The shares of the two variances keep the squares in
+/// range.
+fn satterthwaite(a: Pair, b: Pair, first: usize, second: usize) -> Pair {
+    let whole = pair_add(a, b);
+    let f = pair_div(a, whole);
+    let g = pair_div(b, whole);
+    let sum = pair_add(
+        pair_div(pair_mul(f, f), number(first -% 1)),
+        pair_div(pair_mul(g, g), number(second -% 1)),
+    );
+    pair_div(plain(1.0), sum)
+}
+
+pub fn welch(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let t = two(&xs, &ys, o)?;
+    let n = t.first.size;
+    let m = t.second.size;
+    if n < 2 || m < 2 {
+        return Err(Error::Domain);
+    }
+    let a = squared_error(t.first);
+    let b = squared_error(t.second);
+    let squared = pair_add(a, b);
+    if !(squared.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let variances = pair_add(
+        pair_div(t.first.squares, number(n -% 1)),
+        pair_div(t.second.squares, number(m -% 1)),
+    );
+    let e = Estimate {
+        centre: contrast(&xs, &ys, &t),
+        squared: squared,
+        df: satterthwaite(a, b, n, m),
+        unit: times(variances, 0.5),
+        k: t.k,
+    };
+    let mut r = judged(Kind::WelchT, &e, o);
+    r.effect_kind = Effect::CohenDAverage;
+    r.first = n;
+    r.second = m;
+    Ok(r)
+}
+
+pub fn welch_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut r = welch(&p.values, &q.values, o)?;
+    r.missing = p.missing +% q.missing;
+    Ok(r)
+}
+
+pub fn pooled(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let t = two(&xs, &ys, o)?;
+    let n = t.first.size;
+    let m = t.second.size;
+    let squares = pair_add(t.first.squares, t.second.squares);
+    if n +% m < 3 || !(squares.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let df = number(n +% m -% 2);
+    let variance = pair_div(squares, df);
+    let share = pair_div(number(n +% m), pair_mul(number(n), number(m)));
+    let e = Estimate {
+        centre: contrast(&xs, &ys, &t),
+        squared: pair_mul(variance, share),
+        df: df,
+        unit: variance,
+        k: t.k,
+    };
+    let mut r = judged(Kind::PooledT, &e, o);
+    r.effect_kind = Effect::CohenD;
+    r.first = n;
+    r.second = m;
+    Ok(r)
+}
+
+pub fn pooled_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut r = pooled(&p.values, &q.values, o)?;
+    r.missing = p.missing +% q.missing;
+    Ok(r)
+}
+
+pub fn hedges_factor(df: f64) -> f64 {
+    if !(df > 1.0 && df < 1e100) {
+        return NAN;
+    }
+    let rise = ln_rise(0.5 * (df - 1.0), 0.5);
+    let l = difference(rise, times(ln_extended(exactly(0.5 * df)), 0.5));
+    rounded(Tail { log: l, factor: exactly(1.0) })
+}

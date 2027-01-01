@@ -10,12 +10,12 @@ delegated tasks and requests to “keep going.”
 - Check the [Rust retirement tracker](docs/rust-retirement.md) for the
   next port. Update the inventory, callers and verification evidence when
   you retire a component.
-- Start with the [self-hosted toolchain](selfhost/README.md). Before editing
+- Start with the [self-hosted toolchain](toolchain/README.md). Before editing
   or delegating, identify the `.mkt` entry point and the test that exercises
-  it. Look in [the compiler](selfhost/src/compiler.mkt),
-  [package driver](selfhost/tools/package.mkt),
-  [source checker](selfhost/tools/source.mkt),
-  [proof search](selfhost/tools/search.mkt), `std/` or `libraries/`.
+  it. Look in [the compiler](toolchain/src/compiler.mkt),
+  [package driver](toolchain/tools/package.mkt),
+  [source checker](toolchain/tools/source.mkt),
+  [proof search](toolchain/tools/search.mkt), `std/` or `libraries/`.
 - Treat remaining Rust as legacy code to retire. Do not add, modify,
   optimize or generate Rust. This includes `.rs` files, embedded snippets,
   templates, temporary test helpers and benchmark drivers. Do not add
@@ -43,15 +43,15 @@ pinned snapshot, run from the repository root on a supported POSIX host
 with the system C11 compiler available.
 
 ```sh
-PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot
-gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
+gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
 ```
 
-When compiler changes affect generated C, use `sh selfhost/bootstrap.sh --seed PATH`
+When compiler changes affect generated C, use `sh toolchain/bootstrap.sh --seed PATH`
 with a known previous Makoto executable to compare successive generations.
 Keep the snapshot and qualification checks intact. For source proof changes,
-run `sh selfhost/source-test.sh "$PWD/target/selfhost"` with the rebuilt tools.
-Use `sh selfhost/kit.sh` to test a standalone distribution.
+run `sh toolchain/source-test.sh "$PWD/target/toolchain"` with the rebuilt tools.
+Use `sh toolchain/kit.sh` to test a standalone distribution.
 
 For optimization work, measure the changed Makoto path before and after on
 the same inputs. Compare outputs, diagnostics and exit status. Report the

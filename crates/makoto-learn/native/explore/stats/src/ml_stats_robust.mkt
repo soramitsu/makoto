@@ -1,0 +1,178 @@
+use ml_stats::{extent, noted, present};
+use ml_stats_moments::mean;
+use ml_stats_order::{select, sorted};
+use ml_stats_quantile::{median_in_place, portion};
+use ml_vec::copied;
+
+fn distances(xs: &mut [f64], from: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = f64_abs(xs[i] - from);
+    }
+}
+
+/// Uses up the order and the values of `xs`.
+fn deviation_in_place(xs: &mut [f64]) -> Result<f64, Error> {
+    let e = extent(&xs)?;
+    let m = median_in_place(&mut xs)?;
+    if m - e.low <= 1.7976931348623157e308 && e.high - m <= 1.7976931348623157e308 {
+        distances(&mut xs, m);
+        return median_in_place(&mut xs);
+    }
+    // A difference would overflow, so the distances are taken at a quarter of the scale. The
+    // last product is infinite when the deviation itself exceeds the largest number.
+    for i in 0..xs.len() {
+        xs[i] = 0.25 * xs[i];
+    }
+    distances(&mut xs, 0.25 * m);
+    let r = median_in_place(&mut xs)?;
+    Ok(4.0 * r)
+}
+
+pub fn median_absolute_deviation(xs: &[f64]) -> Result<f64, Error> {
+    let mut own = copied(&xs)?;
+    deviation_in_place(&mut own)
+}
+
+pub fn median_absolute_deviation_present(xs: &[f64]) -> Result<Present, Error> {
+    let mut own = present(&xs)?;
+    let v = deviation_in_place(&mut own.values)?;
+    Ok(noted(v, &own))
+}
+
+/// The number of values to change at each end, or `None` when the fraction does not fit.
+fn cut(n: usize, fraction: f64) -> Option<usize>
+    ensures match result {
+        Some(k) => k <= n,
+        None => true,
+    }
+{
+    if !(fraction >= 0.0 && fraction < 0.5) {
+        return None;
+    }
+    Some(portion(n, fraction))
+}
+
+/// The mean of the values between the `k` smallest and the `k` largest.
+fn mean_within(xs: &mut [f64], fraction: f64) -> Result<f64, Error> {
+    extent(&xs)?;
+    let n = xs.len();
+    match cut(n, fraction) {
+        Some(k) => {
+            if n == 0 || k >= n - k {
+                return Err(Error::Domain);
+            }
+            if k > 0 {
+                select(&mut xs, k);
+                select(&mut xs[k..n], n - k - 1 - k);
+            }
+            mean(&xs[k..n - k])
+        }
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn trimmed_mean(xs: &[f64], fraction: f64) -> Result<f64, Error> {
+    let mut own = copied(&xs)?;
+    mean_within(&mut own, fraction)
+}
+
+pub fn trimmed_mean_present(xs: &[f64], fraction: f64) -> Result<Present, Error> {
+    let mut own = present(&xs)?;
+    let v = mean_within(&mut own.values, fraction)?;
+    Ok(noted(v, &own))
+}
+
+fn hold(xs: &mut [f64], low: f64, high: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        let x = xs[i];
+        let y = if x < low { low } else { x };
+        xs[i] = if y > high { high } else { y };
+    }
+}
+
+/// The values at rank `k` from below and from above.
+#[derive(Copy)]
+struct Limits {
+    low: f64,
+    high: f64,
+}
+
+fn limits(xs: &mut [f64], fraction: f64) -> Result<Limits, Error>
+    ensures xs.len() == old(xs).len()
+{
+    extent(&xs)?;
+    let n = xs.len();
+    match cut(n, fraction) {
+        Some(k) => {
+            if n == 0 || k >= n - k {
+                return Err(Error::Domain);
+            }
+            let low = select(&mut xs, k);
+            let high = select(&mut xs[k..n], n - k - 1 - k);
+            Ok(Limits { low: low, high: high })
+        }
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn winsorized(xs: &[f64], fraction: f64) -> Result<Vec<f64>, Error> {
+    let mut spare = copied(&xs)?;
+    let l = limits(&mut spare, fraction)?;
+    let mut own = copied(&xs)?;
+    hold(&mut own, l.low, l.high);
+    Ok(own)
+}
+
+pub fn winsorized_mean(xs: &[f64], fraction: f64) -> Result<f64, Error> {
+    let own = winsorized(&xs, fraction)?;
+    mean(&own)
+}
+
+pub fn winsorized_mean_present(xs: &[f64], fraction: f64) -> Result<Present, Error> {
+    let own = present(&xs)?;
+    let v = winsorized_mean(&own.values, fraction)?;
+    Ok(noted(v, &own))
+}
+
+pub fn mode_of_sorted(xs: &[f64]) -> Result<Mode, Error> {
+    let n = xs.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut m = Mode { value: xs[0], count: 0, shared: 0, distinct: 0, used: n, missing: 0 };
+    let mut run: usize = 0;
+    for i in 0..n
+        invariant run <= i
+    {
+        run = run + 1;
+        if i + 1 == n || xs[i + 1] != xs[i] {
+            if run > m.count {
+                m.value = xs[i];
+                m.count = run;
+                m.shared = 0;
+            }
+            if run == m.count {
+                m.shared = m.shared +% 1;
+            }
+            m.distinct = m.distinct +% 1;
+            run = 0;
+        }
+    }
+    Ok(m)
+}
+
+pub fn mode(xs: &[f64]) -> Result<Mode, Error> {
+    let own = sorted(&xs)?;
+    mode_of_sorted(&own)
+}
+
+pub fn mode_present(xs: &[f64]) -> Result<Mode, Error> {
+    let own = present(&xs)?;
+    let mut m = mode(&own.values)?;
+    m.missing = own.missing;
+    Ok(m)
+}

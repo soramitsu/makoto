@@ -1,0 +1,189 @@
+// Kamotsu.lock after `kamotsu prove`: the toolchain, the trees of the
+// dependencies and an entry for every obligation. An entry without a proof
+// is not proved yet.
+//
+// An attempt that the machine could not finish says nothing about its goal.
+// It keeps the proof of the lock that is there, when this toolchain wrote
+// that lock for the same goal.
+//
+// Interface
+//   previous(path)             the lock that is there, if any
+//   extends(r, old, profile)   whether the entries of one item can be
+//                              replaced in it. Refuses if not
+//   write(r, path, a, old, d, goals, outcomes)
+//                              the new lock. d holds the documents of
+//                              pv_goals. False after a report
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+
+const LIMIT: usize = 268435456;
+
+pub struct Old { pub there: bool, pub d: Doc, pub lock: usize, pub list: Diagnostics }
+
+// What the lock names besides the obligations: the digest of the build, the
+// exact profile, a JSON table with the tree of every dependency, the item
+// that was asked for, empty for all, the identity of Lean (pv_kernel), empty
+// for the native checker, and how each obligation was searched, empty when
+// one search serves all.
+pub struct About { pub build: Vec<u8>, pub profile: Vec<u8>, pub pins: Vec<u8>, pub item: Vec<u8>, pub lean: Vec<u8>, pub methods: cert_text::List }
+
+pub fn previous(path: &[u8]) -> Old uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let bytes = match std::file_snapshot::read(&path,LIMIT) { Ok(data) => data, Err(_) => { return Old { there: false, d: d, lock: NONE, list: list }; }, };
+    let words = cert_text::lossy(&bytes);
+    let nowhere = diag::generated();
+    let lock = cert_lock::read(&words,nowhere.file,&mut list,&mut d);
+    Old { there: true, d: d, lock: lock, list: list }
+}
+
+pub fn extends(r: &mut Reporter, prior: &Old, profile: &[u8]) -> bool uses alloc,io {
+    if !prior.there { return true; }
+    if prior.lock == NONE { let files = diag::sources(); cmd_report::diagnostics(&mut r,&prior.list,&files); return false; }
+    if cert_value::text_is(&prior.d,cert_value::at(&prior.d,prior.lock,b"toolchain.saniwa_profile"),&profile) { return true; }
+    cmd_report::refuse(&mut r,b"K0305",b"changing the proof profile requires proving the full package");
+    false
+}
+
+// The toolchain as the table that rel_profile reads.
+pub fn tool(build: &[u8], lean: &[u8], t: &mut Doc) -> usize uses alloc {
+    let mut prelude = copy(b"sha256:");
+    ob_goals::prelude_digest(&mut prelude);
+    let made = cert_value::table(&mut t);
+    cert_value::put_text(&mut t,made,b"build",&build);
+    cert_value::put_text(&mut t,made,b"makoto",b"0.1.0");
+    cert_value::put_text(&mut t,made,b"prelude",&prelude);
+    let mut own = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let mut kernel = NONE;
+    if lean.len() > 0 { kernel = cert_json::read(&lean,&mut own,&mut problem); }
+    if kernel == NONE { let none = cert_value::null(&mut t); cert_value::member(&mut t,made,b"lean",none); return made; }
+    let copied = cert_value::graft(&mut t,&own,kernel);
+    cert_value::member(&mut t,made,b"lean",copied);
+    made
+}
+
+fn toolchain(a: &About, d: &mut Doc, list: &mut Diagnostics) -> usize uses alloc {
+    let mut t = cert_value::new();
+    let made = tool(&a.build,&a.lean,&mut t);
+    rel_profile::identity(&t,made,&a.profile,&mut d,&mut list)
+}
+
+// The proof of a goal that this run did not decide.
+fn kept(prior: &Old, same: bool, id: &[u8], goal: &[u8]) -> Vec<u8> uses alloc {
+    if !same { return vec_new(); }
+    let entry = cert_lock::entry(&prior.d,prior.lock,&id);
+    if entry == NONE || !cert_value::text_is(&prior.d,find(&prior.d,entry,b"goal"),&goal) { return vec_new(); }
+    let found = find(&prior.d,entry,b"proof");
+    if found == NONE { return vec_new(); }
+    text(&prior.d,found)
+}
+
+// Add the entries of `item`, or all, to the array `rows`. How many belong to
+// another item.
+fn entries(to: &mut Doc, rows: usize, a: &About, only: bool, prior: &Old, same: bool, d: &Doc, goals: usize, outcomes: usize) -> usize uses alloc {
+    let search = rel_profile::portfolio(&a.profile);
+    let method = fill(b"portfolio/{}",&search,b"",b"");
+    let mut goal = first(&d,find(&d,goals,b"obligations"));
+    let mut n = first(&d,outcomes);
+    let mut others = 0usize;
+    let mut at = 0usize;
+    while goal != NONE && n != NONE {
+        let id = text(&d,find(&d,goal,b"id"));
+        let digest = text(&d,find(&d,goal,b"goal"));
+        let end = cert_names::id_item(&id);
+        let mine = a.item.len() == 0 || std::byte_index::compare(&id[0..end],&a.item) == 0;
+        if !mine { others += 1; }
+        if mine || !only {
+            let mut way: Vec<u8> = vec_new();
+            if cert_value::kind(&d,n) == cert_value::TABLE {
+                if find(&d,n,b"evidence") != NONE {
+                    if cert_text::entries(&a.methods) > 0 { let own = cert_text::entry(&a.methods,at); put(&mut way,&own); } else { put(&mut way,&method); }
+                }
+                else if cert_value::text_is(&d,find(&d,n,b"reason"),b"inconclusive") { let words = kept(&prior,same,&id,&digest); put(&mut way,&words); }
+            }
+            let row = cert_value::table(&mut to);
+            cert_value::put_text(&mut to,row,b"id",&id);
+            cert_value::put_text(&mut to,row,b"goal",&digest);
+            if way.len() > 0 { cert_value::put_text(&mut to,row,b"proof",&way); }
+            cert_value::push(&mut to,rows,row);
+        }
+        goal = next(&d,goal);
+        n = next(&d,n);
+        at += 1;
+    }
+    others
+}
+
+fn dependencies(to: &mut Doc, root: usize, pins: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let mut p = cert_value::new();
+    let table = cert_json::read(&pins,&mut p,&mut problem);
+    if table == NONE || cert_value::kind(&p,table) != cert_value::TABLE { return false; }
+    let copied = cert_value::graft(&mut to,&p,table);
+    cert_value::set(&mut to,root,b"dependencies",copied);
+    true
+}
+
+fn stored(r: &mut Reporter, path: &[u8], d: &Doc, root: usize) -> bool uses alloc,env,fs,io {
+    let mut out: Vec<u8> = vec_new();
+    cert_lock::write(&mut out,&d,root);
+    let done = host::publish(&path,&out);
+    if done < 0 {
+        let why = host::message(done);
+        let words = fill(b"cannot write Kamotsu.lock: {}",&why,b"",b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return false;
+    }
+    let mut words = copy(b"wrote Kamotsu.lock (");
+    cert_text::number(&mut words,cert_value::size(&d,find(&d,root,b"obligation")) as u64);
+    put(&mut words,b" entries)");
+    cmd_report::status(&r,b"Kamotsu",&words);
+    true
+}
+
+fn told(r: &mut Reporter, list: &Diagnostics) uses alloc,io { let files = diag::sources(); cmd_report::diagnostics(&mut r,&list,&files); }
+
+// The other entries and everything else of the lock stay as they are.
+fn extended(r: &mut Reporter, path: &[u8], a: &About, prior: &mut Old, same: bool, d: &Doc, goals: usize, outcomes: usize) -> bool uses alloc,env,fs,io {
+    let mut list = diag::diagnostics();
+    let mut to = cert_value::new();
+    let root = cert_value::graft(&mut to,&prior.d,prior.lock);
+    let rows = cert_value::array(&mut to);
+    let _others = entries(&mut to,rows,&a,true,&prior,same,&d,goals,outcomes);
+    if !cert_lock::replace_item(&mut to,root,&a.item,rows,&mut list) { told(&mut r,&list); return false; }
+    stored(&mut r,&path,&to,root)
+}
+
+pub fn write(r: &mut Reporter, path: &[u8], a: &About, prior: &mut Old, d: &Doc, goals: usize, outcomes: usize) -> bool uses alloc,env,fs,io {
+    let mut list = diag::diagnostics();
+    let mut to = cert_value::new();
+    let root = cert_value::table(&mut to);
+    cert_value::put_integer(&mut to,root,b"lock",1);
+    let id = toolchain(&a,&mut to,&mut list);
+    if id == NONE { told(&mut r,&list); return false; }
+    let same = prior.lock != NONE && cert_value::same(&prior.d,find(&prior.d,prior.lock,b"toolchain"),&to,id);
+    if a.item.len() > 0 && prior.lock != NONE { return extended(&mut r,&path,&a,&mut prior,same,&d,goals,outcomes); }
+    cert_value::member(&mut to,root,b"toolchain",id);
+    let _empty = cert_value::put_table(&mut to,root,b"dependencies");
+    if !dependencies(&mut to,root,&a.pins) { cmd_report::refuse(&mut r,b"K0101",b"the trees of the dependencies cannot be read"); return false; }
+    let rows = cert_value::put_array(&mut to,root,b"obligation");
+    let others = entries(&mut to,rows,&a,false,&prior,same,&d,goals,outcomes);
+    if !cert_lock::arrange(&mut to,root,&mut list) { told(&mut r,&list); return false; }
+    if !stored(&mut r,&path,&to,root) { return false; }
+    if a.item.len() == 0 { return true; }
+    let mut words = fill(b"there was no Kamotsu.lock: wrote the complete lock; only `{}` was attempted, and the other ",&a.item,b"",b"");
+    cert_text::number(&mut words,others as u64);
+    put(&mut words,b" obligations are recorded as not yet proved");
+    cmd_report::status(&r,b"Kamotsu",&words);
+    true
+}

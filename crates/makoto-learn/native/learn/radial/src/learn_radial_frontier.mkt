@@ -1,0 +1,442 @@
+use learn_failure::{described, hushed, made, plain, put};
+use learn_radial_axis::{Scored, cost};
+use learn_radial_cut::MAX_CUTS;
+use ml_buffer::Buffer;
+use ml_sort::argsort;
+use ml_vec::pop;
+
+/// Whether `whole + (span - gap) / span`, a number just below `whole + 1`, has `whole + 1` as
+/// its nearest binary64 number. For `2^e <= whole < 2^(e + 1)` the numbers below `whole + 1`
+/// are `2^(e - 52)` apart. A tie goes to `whole + 1`, whose last bit is even.
+fn rounds_up(whole: u64, gap: u64, span: u64) -> bool {
+    let mut reach: u32 = 53;
+    let mut w: u64 = whole;
+    while w > 1 && reach > 0
+        invariant reach <= 53
+        decreases reach
+    {
+        w = w / 2;
+        reach = reach - 1;
+    }
+    gap <= span >> reach
+}
+
+pub fn share(part: u64, span: u64) -> u64 {
+    if span == 0 || part >= span {
+        return MASS - 1;
+    }
+    let mut whole: u64 = 0;
+    let mut rest: u64 = 0;
+    if part < 17592186044416 {
+        whole = part * 1048576 / span;
+        rest = part * 1048576 % span;
+    } else {
+        let wide: u128 = (part as u128) * 1048576;
+        whole = (wide / (span as u128)) as% u64;
+        rest = (wide % (span as u128)) as% u64;
+    }
+    // Below 2^34 no quotient comes close enough to the next whole number.
+    if span >= 17179869184 && whole > 0 && rest < span {
+        if rounds_up(whole, span - rest, span) {
+            whole = whole +% 1;
+        }
+    }
+    if whole < 1 {
+        return 1;
+    }
+    if whole >= MASS {
+        return MASS - 1;
+    }
+    whole
+}
+
+/// A difference of two scores in ascending order.
+fn between(lo: i64, hi: i64) -> u64 {
+    let d: i64 = hi -% lo;
+    if d < 0 { 0 } else { d as u64 }
+}
+
+pub fn vote(profile: &Profile, p: [i64; 2]) -> Vote {
+    let z: i64 = profile.axis.score(p);
+    let mut label: Class = profile.first;
+    for k in 0..profile.count {
+        let g = profile.gaps[k];
+        if z <= g.lo {
+            break;
+        }
+        if z < g.hi {
+            let right: u64 = share(between(g.lo, z), between(g.lo, g.hi));
+            return Vote { left: g.left, right: g.right, share: right };
+        }
+        label = g.right;
+    }
+    Vote { left: label, right: label, share: 0 }
+}
+
+/// The most disputed point so far.
+#[derive(Copy)]
+struct Lead {
+    score: u64,
+    index: Option<usize>,
+}
+
+/// How much the profiles disagree about `p`: the pairs of unit votes for different classes.
+fn dispute(profiles: &[Profile], p: [i64; 2]) -> u64 {
+    let mut hist: [u64; 7] = [0; 7];
+    for k in 0..profiles.len() {
+        let v = vote(&profiles[k], p);
+        hist[v.left] = hist[v.left] +% (MASS - v.share);
+        hist[v.right] = hist[v.right] +% v.share;
+    }
+    let total: u64 = MASS *% (profiles.len() as u64);
+    let mut same: u64 = 0;
+    for k in 0..7usize {
+        same = same +% hist[k] *% hist[k];
+    }
+    total *% total -% same
+}
+
+/// The leader after point `i` has been heard, if it has no reading.
+fn heard(pool: &[[i64; 2]], seen: &[bool], profiles: &[Profile], i: usize, lead: Lead) -> Lead
+    requires match lead.index {
+        Some(k) => k < pool.len(),
+        None => true,
+    }
+    ensures match result.index {
+        Some(k) => k < pool.len(),
+        None => true,
+    }
+{
+    if i >= pool.len() || i >= seen.len() {
+        return lead;
+    }
+    if seen[i] {
+        return lead;
+    }
+    let score: u64 = dispute(&profiles, pool[i]);
+    if score > lead.score {
+        return Lead { score: score, index: Some(i) };
+    }
+    lead
+}
+
+pub fn disagreement(pool: &[[i64; 2]], seen: &[bool], profiles: &[Profile]) -> Option<usize> {
+    let mut lead = Lead { score: 0, index: None };
+    for i in 0..pool.len()
+        invariant match lead.index {
+            Some(k) => k < pool.len(),
+            None => true,
+        }
+    {
+        lead = heard(&pool, &seen, &profiles, i, lead);
+    }
+    lead.index
+}
+
+/// `disagreement` over 2048 pseudo-random points of the pool.
+fn sampled(pool: &[[i64; 2]], seen: &[bool], profiles: &[Profile], start: u64) -> Option<usize> {
+    if pool.len() == 0 {
+        return None;
+    }
+    let mut seed: u64 = start;
+    let mut lead = Lead { score: 0, index: None };
+    for k in 0..2048usize
+        invariant match lead.index {
+            Some(k) => k < pool.len(),
+            None => true,
+        }
+    {
+        seed = seed *% 6364136223846793005 +% 1;
+        let i: usize = ((seed >> 32) as usize) % pool.len();
+        lead = heard(&pool, &seen, &profiles, i, lead);
+    }
+    lead.index
+}
+
+/// Move the axes that still need at most `limit` cuts to the front and return their number.
+fn keep(axes: &mut [Axis], points: &[Reading], limit: usize, scratch: &mut [Scored]) -> usize
+    requires scratch.len() >= points.len()
+    ensures result <= axes.len()
+{
+    let mut kept: usize = 0;
+    for i in 0..axes.len()
+        invariant kept <= i
+        invariant scratch.len() == old(scratch).len()
+    {
+        let axis = axes[i];
+        let found = cost(axis, &points, limit, &mut scratch);
+        match found {
+            Some(_) => {
+                axes[kept] = axis;
+                kept = kept + 1;
+            }
+            None => {}
+        }
+    }
+    kept
+}
+
+/// Collect every axis of the frame with the least number of cuts, and return that number.
+fn rescan(axes: &mut Vec<Axis>, frame: Frame, points: &[Reading], scratch: &mut [Scored]) -> Result<
+    usize,
+    Failure,
+>
+    uses alloc
+    requires scratch.len() >= points.len()
+{
+    let mut limit: usize = MAX_CUTS;
+    for k in 0..frame.axes()
+        invariant scratch.len() == old(scratch).len()
+    {
+        let axis = frame.axis(k);
+        let found = cost(axis, &points, limit, &mut scratch);
+        match found {
+            Some(n) => {
+                if n < limit {
+                    limit = n;
+                    axes = vec_new();
+                }
+                put(&mut axes, axis)?;
+            }
+            None => {}
+        }
+    }
+    Ok(limit)
+}
+
+fn spent(points: usize) -> Failure
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("no radial fit with at most 6 cuts after ");
+    text.uint(points as u64);
+    text.text(" probes");
+    described(Error::Domain, text)
+}
+
+/// The distinct scores that a pool attains strictly inside a gap, in ascending order, with the
+/// first point that attains each.
+struct Bin {
+    scores: Vec<i64>,
+    rows: Vec<usize>,
+}
+
+fn attained(axis: Axis, g: Gap, pool: &[[i64; 2]]) -> Result<Bin, Failure>
+    uses alloc
+{
+    let mut scores: Vec<i64> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..pool.len() {
+        let z: i64 = axis.score(pool[i]);
+        if g.lo < z && z < g.hi {
+            put(&mut scores, z)?;
+            put(&mut rows, i)?;
+        }
+    }
+    let order = match argsort(&scores) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    distinct(&scores, &rows, &order)
+}
+
+/// The scores in the given order without repetitions. The first of equal ones stays.
+fn distinct(scores: &[i64], rows: &[usize], order: &[usize]) -> Result<Bin, Failure>
+    uses alloc
+{
+    let mut bin = Bin { scores: vec_new(), rows: vec_new() };
+    let mut last: Option<i64> = None;
+    for k in 0..order.len() {
+        let i: usize = order[k];
+        if i < scores.len() && i < rows.len() {
+            if last != Some(scores[i]) {
+                put(&mut bin.scores, scores[i])?;
+                put(&mut bin.rows, rows[i])?;
+                last = Some(scores[i]);
+            }
+        }
+    }
+    Ok(bin)
+}
+
+fn power(r: i64, degree: u32) -> i64 {
+    let s: i64 = r *% r;
+    if degree == 2 { s } else if degree == 4 { s *% s } else { s *% s *% s }
+}
+
+/// The position of `z` in ascending scores without repetitions.
+fn position(scores: &[i64], z: i64) -> Option<usize> {
+    let mut lo: usize = 0;
+    let mut hi: usize = scores.len();
+    while lo < hi
+        invariant hi <= scores.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if scores[mid] == z {
+            return Some(mid);
+        }
+        if scores[mid] < z {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// The entry of a bin that cuts the gap best. Favors an integer radius but always tests its
+/// neighbor. If no perfect power lies in this gap, it bisects the attainable scores.
+fn middle_of(scores: &[i64], g: Gap, degree: u32) -> Result<usize, Failure>
+    uses alloc
+    requires scores.len() > 0
+{
+    let mut choices: Vec<usize> = vec_new();
+    // For degrees of 2 and more the largest radius is at most sqrt(2) * 255.
+    for r in 0..362i64 {
+        let z: i64 = power(r, degree);
+        if z > g.hi {
+            break;
+        }
+        if z == g.lo {
+            return Ok(0);
+        }
+        if z == g.hi {
+            return Ok(scores.len() - 1);
+        }
+        if z > g.lo {
+            match position(&scores, z) {
+                Some(k) => {
+                    put(&mut choices, k)?;
+                }
+                None => {}
+            }
+        }
+    }
+    let half: usize = choices.len() / 2;
+    if half < choices.len() {
+        return Ok(choices[half]);
+    }
+    Ok(scores.len() / 2)
+}
+
+// With one coordinate left, bisect distinct attainable scores. This
+// avoids spending probes in large integer gaps between fourth powers.
+fn bisect(profile: &Profile, pool: &[[i64; 2]]) -> Result<Option<usize>, Failure>
+    uses alloc
+{
+    let mut widest = Bin { scores: vec_new(), rows: vec_new() };
+    let mut gap = Gap { lo: 0, hi: 0, left: 0, right: 0 };
+    for k in 0..profile.count {
+        let bin = attained(profile.axis, profile.gaps[k], &pool)?;
+        // The last of the fullest gaps wins.
+        if bin.scores.len() >= widest.scores.len() {
+            widest = bin;
+            gap = profile.gaps[k];
+        }
+    }
+    if widest.scores.len() == 0 {
+        return Ok(None);
+    }
+    let k = middle_of(&widest.scores, gap, profile.axis.degree)?;
+    if k >= widest.rows.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(Some(widest.rows[k]))
+}
+
+impl Frontier {
+    fn updated(&mut self, frame: Frame, points: &[Reading]) -> Result<(), Failure>
+        uses alloc
+    {
+        let mut scratch = made(points.len(), Scored { score: 0, class: 0 })?;
+        let kept = keep(&mut self.axes, &points, self.cuts, &mut scratch);
+        if kept == 0 {
+            self.axes = vec_new();
+            let cuts = rescan(&mut self.axes, frame, &points, &mut scratch)?;
+            if self.axes.len() == 0 {
+                return Err(spent(points.len()));
+            }
+            self.cuts = cuts;
+            return Ok(());
+        }
+        while self.axes.len() > kept
+            decreases self.axes.len()
+        {
+            pop(&mut self.axes);
+        }
+        Ok(())
+    }
+
+    pub fn update(&mut self, frame: Frame, points: &[Reading]) -> Result<(), Failure> {
+        let done = self.updated(frame, &points);
+        match done {
+            Ok(_) => Ok(()),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+
+    /// Up to `LIMIT` profiles spread evenly over the frontier.
+    fn profiles(&self, points: &[Reading]) -> Result<Vec<Profile>, Failure>
+        uses alloc
+    {
+        let count: usize = self.axes.len();
+        let n: usize = if count < LIMIT { count } else { LIMIT };
+        let mut out: Vec<Profile> = vec_new();
+        for i in 0..n {
+            let j: usize = (2 * i + 1) *% count / (2 * n);
+            if j < self.axes.len() {
+                put(&mut out, Profile::new(self.axes[j], &points))?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn chosen(
+        &self,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        middle: [i64; 2],
+    ) -> Result<Option<usize>, Failure>
+        uses alloc
+    {
+        let mut profiles = self.profiles(&points)?;
+        if self.axes.len() == 1 && profiles.len() == 1 {
+            return bisect(&profiles[0], &pool);
+        }
+        if self.axes.len() > LIMIT {
+            // The initial symmetry hypothesis also participates, but can
+            // never override a contradiction or justify early agreement.
+            for i in 0..self.axes.len() {
+                if self.axes[i].center == middle {
+                    put(&mut profiles, Profile::new(self.axes[i], &points))?;
+                }
+            }
+            if pool.len() > 2048 {
+                match sampled(&pool, &seen, &profiles, points.len() as u64) {
+                    Some(i) => {
+                        return Ok(Some(i));
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(disagreement(&pool, &seen, &profiles))
+    }
+
+    pub fn choose(
+        &self,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        middle: [i64; 2],
+    ) -> Result<Option<usize>, Failure> {
+        match self.chosen(&pool, &seen, &points, middle) {
+            Ok(i) => Ok(i),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}

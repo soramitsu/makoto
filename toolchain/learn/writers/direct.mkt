@@ -1,0 +1,67 @@
+// A positional readout can discard the entire encoder. Raw count
+// statistics and validation still apply, even for a zero-length result.
+use std::bytes::append;
+
+fn header(out: &mut Vec<u8>, label: &[u8]) -> bool uses alloc {
+    append(&mut out,b"fn ") && append(&mut out,&label) && append(&mut out,b"(")
+}
+
+fn rows(out: &mut Vec<u8>, decoder: &[u64], array: bool, fallible: bool, optimize: bool)
+        -> bool uses alloc {
+    // Both the ordinary and the specialized loop need the first row.
+    affine::initial(&mut out,&decoder)
+        && materialize::known(&mut out,&decoder,array,fallible,optimize,false)
+}
+
+// Empty teacher selects the independent failure path. Keep the
+// traversal in the all-input reference, even with zero context weights.
+pub fn graph(label: &[u8], model: &[u64], teacher: &[u8], steps: bool,
+             array: bool, fallible: bool, optimize: bool) -> Option<Vec<u8>> uses alloc {
+    let shape = counts::layout(&model)?;
+    if shape.links != 0 { return None; }
+    let positional = rollout::positional(&model[shape.start..model.len()]);
+    let traverse = !positional || (teacher.len() == 0 && !optimize);
+    let horizon = model[0] == count::HORIZON;
+    if horizon && !steps { return None; }
+    if teacher.len() != 0 && (!loops::item(&teacher) || std::bytes::equal(&label,&teacher)
+        || (std::bytes::starts_with(&teacher,&label)
+            && std::bytes::equal(&teacher[label.len()..teacher.len()],b"_count"))) { return None; }
+    let mut out = counts::graph(&label,&model[0..sequence::COUNT],shape.fields)?;
+    if !header(&mut out,&label) || !graph_input::args(&mut out,&shape,steps,false,true)
+        || !materialize::signature(&mut out,model[shape.start+1] as usize,array,fallible)
+        || !graph_input::guards(&mut out,&shape,&teacher,steps,false,4096,fallible,None)
+        || !counts::call(&mut out,&label,shape.fields,b"",horizon,fallible)
+        || (traverse && !propagation::pool(&mut out,&model[sequence::COUNT..shape.start],optimize))
+        || !rows(&mut out,&model[shape.start..model.len()],array,fallible,optimize) { return None; }
+    Some(out)
+}
+
+pub fn postorder_tree(label: &[u8], model: &[u64], array: bool, fallible: bool)
+                      -> Option<Vec<u8>> uses alloc {
+    let shape = counts::layout(&model)?;
+    if shape.links == 0 { return None; }
+    let mut out = counts::packed(&label,&model[0..sequence::COUNT],shape.fields,shape.links)?;
+    if !header(&mut out,&label) || !counts::inputs(&mut out,0,b"",false,true)
+        || !materialize::signature(&mut out,model[shape.start+1] as usize,array,fallible)
+        || !counts::call(&mut out,&label,0,b"",false,fallible)
+        || !fold_writer::context(&mut out,&model[sequence::COUNT..shape.start],&model[shape.start..model.len()],fallible)
+        || !rows(&mut out,&model[shape.start..model.len()],array,fallible,true) { return None; }
+    Some(out)
+}
+
+pub fn tree(label: &[u8], model: &[u64], ty: &[u8], names: &[Vec<u8>], kinds: &[u8],
+            steps: bool, array: bool, fallible: bool) -> Option<Vec<u8>> uses alloc {
+    let shape = counts::layout(&model)?;
+    let horizon = model[0] == count::HORIZON;
+    if shape.links == 0 || (horizon && !steps) || kinds.len() != shape.fields+shape.links
+        || !rollout::positional(&model[shape.start..model.len()]) { return None; }
+    let mut links = 0usize;
+    for i in 0usize..kinds.len() { if kinds[i] == 0 { links += 1; } }
+    if links != shape.links { return None; }
+    let mut out = counts::tree(&label,&model[0..sequence::COUNT],&ty,&names,&kinds)?;
+    if !header(&mut out,&label) || !counts::inputs(&mut out,0,&ty,steps,true)
+        || !materialize::signature(&mut out,model[shape.start+1] as usize,array,fallible)
+        || !counts::call(&mut out,&label,0,&ty,horizon,fallible)
+        || !rows(&mut out,&model[shape.start..model.len()],array,fallible,true) { return None; }
+    Some(out)
+}

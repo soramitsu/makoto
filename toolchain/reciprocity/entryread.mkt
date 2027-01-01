@@ -1,0 +1,147 @@
+// Recognize all of kernel.mkt::main and its option byte comparison.
+// Emit only after checking the complete branches, including failures.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::token;
+use prooflex::skip;
+
+fn locate(s: &[u8], target: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut site = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,&target) {
+            if site != 0 { return None; }
+            site = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if site == 0 || depth != 0 { return None; }
+    Some(site)
+}
+
+fn pick(s: &[u8], p: &mut Scan, yes: &[u8], no: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&yes) { return Some(true); }
+    if matches(&s,&mut p,&no) { return Some(false); }
+    None
+}
+
+struct Options {
+    four: bool, keyword: bool, absent: bool, last: bool,
+}
+
+fn arguments(s: &[u8], p: &mut Scan) -> Option<Options> {
+    if !matches(&s,&mut p,b"()->u8 uses io,alloc,env{let mut option=[0u8;8];let len=os_arg(1,&mut option);")
+        || !matches(&s,&mut p,b"let cert=len==") { return None; }
+    let four = pick(&s,&mut p,b"4",b"3")?;
+    if !matches(&s,&mut p,b"&&same(&option[0..4],") { return None; }
+    let keyword = pick(&s,&mut p,b"b\"cert\"",b"b\"cere\"")?;
+    if !matches(&s,&mut p,b");if(!cert&&len!=") { return None; }
+    let absent = pick(&s,&mut p,b"-2",b"0")?;
+    if !matches(&s,&mut p,b")||os_arg(2,&mut option)!=") { return None; }
+    let last = pick(&s,&mut p,b"-2",b"0")?;
+    if !matches(&s,&mut p,b"{return 2;}") { return None; }
+    Some(Options { four: four, keyword: keyword, absent: absent, last: last })
+}
+
+struct Input {
+    strict: bool, full: bool, copy: bool, mode: bool,
+}
+
+fn buffer(s: &[u8], p: &mut Scan) -> Option<Input> {
+    if !matches(&s,&mut p,b"let mut buf:Vec<u8>=vec_new();while true{match read_byte(){Some(c)=>{if buf.len()") { return None; }
+    let strict = pick(&s,&mut p,b">=",b">")?;
+    let full = pick(&s,&mut p,b"33554432",b"33554433")?;
+    if !matches(&s,&mut p,b"||!vec_try_reserve(&mut buf,1){return 1;}vec_push(&mut buf,") { return None; }
+    let copy = pick(&s,&mut p,b"c",b"0")?;
+    if !matches(&s,&mut p,b");},None=>{break;},}}run(&buf,") { return None; }
+    let mode = pick(&s,&mut p,b"cert",b"!cert")?;
+    if !matches(&s,&mut p,b")}") { return None; }
+    Some(Input { strict: strict, full: full, copy: copy, mode: mode })
+}
+
+fn read(s: &[u8]) -> Option<()> uses io {
+    let comparison = locate(&s,b"fn same")?;
+    let mut q = Scan { at: comparison };
+    if !matches(&s,&mut q,b"(x:&[u8],y:&[u8])->bool{if x.len()!=y.len(){return false;}")
+        || !matches(&s,&mut q,b"for i in 0usize..x.len(){if x[i]!=y[i]{return false;}}true}") { return None; }
+    let start_at = locate(&s,b"fn main")?;
+    let mut p = Scan { at: start_at };
+    let opts = arguments(&s,&mut p)?;
+    let input = buffer(&s,&mut p)?;
+    emit(&opts,&input);
+    Some(())
+}
+
+// Index zero stores the result code. Missing (-2) is zero, other
+// errors are one, and a successful length n is represented by n+2.
+// Positions one through four store the bytes observed before arg 2.
+fn emit(opts: &Options, input: &Input) uses io {
+    print_str("(type EcArg (-> BiI BiI))\n");
+    print_str("(def EcTest (-> EcArg Prop) (fn a EcArg (And (BiEq (a BiZ) ");
+    if opts.four { print_str("Pk6"); } else { print_str("Pk5"); }
+    print_str(")\n  (And (BiEq (a Pk1) Bn99) (And (BiEq (a Pk2) Bn101)\n");
+    print_str("    (And (BiEq (a Pk3) Pk114) (BiEq (a Pk4) ");
+    if opts.keyword { print_str("Bn116"); } else { print_str("Bn101"); }
+    print_str(")))))))\n");
+    print_str("(def EcAllow (-> EcArg EcArg Prop Prop) (fn a EcArg b EcArg cert Prop\n");
+    print_str("  (And (Or cert (BiEq (a BiZ) ");
+    if opts.absent { print_str("BiZ"); } else { print_str("Pk2"); }
+    print_str(")) (BiEq (b BiZ) ");
+    if opts.last { print_str("BiZ"); } else { print_str("Pk2"); }
+    print_str("))))\n");
+    print_str("(def EcCeiling (-> BiI Prop) (fn cap BiI\n");
+    print_str("  (Pi p Prop (-> (Pi a BiI b BiI c BiI d BiI e BiI f BiI g BiI\n");
+    print_str("    (-> (PdScale Pk3 a) (PdScale (BiS (BiS (BiS a))) b)\n");
+    print_str("        (PdScale (BiS (BiS (BiS (BiS (BiS b))))) c) (PdScale (BiS (BiS (BiS (BiS (BiS c))))) d)\n");
+    print_str("        (PdScale (BiS (BiS (BiS (BiS d)))) e) (PdScale (BiS (BiS (BiS (BiS e)))) f)\n");
+    print_str("        (PdScale (BiS (BiS (BiS f))) g) (BiEq ");
+    if input.full { print_str("(BiS (BiS g))"); } else { print_str("(BiS (BiS (BiS g)))"); }
+    print_str(" cap) p)) p))))\n");
+    print_str("(def EcRoom (-> BiI BiI Prop) ");
+    if input.strict { print_str("BiLt"); } else { print_str("BiLe"); }
+    print_str(")\n(def EcValue (-> BiI BiI) (fn c BiI ");
+    if input.copy { print_str("c"); } else { print_str("BiZ"); }
+    print_str("))\n(def EcPass (-> Prop Prop) (fn cert Prop ");
+    if input.mode { print_str("cert"); } else { print_str("(Not cert)"); }
+    print_str("))\n");
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match read(&s) {
+        None => { 1 },
+        Some(_) => { 0 },
+    }
+}
+
+#[test]
+fn unique_entry() uses io {
+    assert locate(b"fn main(){}fn main(){}",b"fn main") == None;
+    assert locate(b"// fn main\nfn other(){fn main(){}}",b"fn main") == None;
+    assert locate(b"fn main(){",b"fn main") == None;
+    assert read(b"fn same(){}fn main(){}") == None;
+}
+#[test]
+fn no_early_success() {
+    let mut p = Scan { at: 0 };
+    assert buffer(b"let mut buf:Vec<u8>=vec_new();while true{match read_byte(){Some(c)=>{if buf.len()>=33554432||!vec_try_reserve(&mut buf,1){return 0;}",&mut p) == None;
+}

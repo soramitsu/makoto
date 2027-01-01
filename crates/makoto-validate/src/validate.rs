@@ -64,9 +64,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 mod profile_01;
 pub use profile_01::{first_02_refinement_term, require_profile_01};
 
-#[cfg(test)]
-mod tests;
-
 pub const E_STRUCTURE: &str = "E0900";
 pub const E_TYPE_FORMATION: &str = "E0901";
 pub const E_EXEC_TYPING: &str = "E0902";

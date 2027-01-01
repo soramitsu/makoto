@@ -1,0 +1,114 @@
+use ml_real::{NAN, pair_ldexp};
+use ml_stats::present;
+use ml_stats_order::order;
+use ml_stats_sums::{number, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+use ml_vec::filled;
+
+/// `2^200`.
+const LIFT: f64 = 1.6069380442589903e60;
+
+/// `min(1, p a / b)`, rounded once. The product is formed far above the least numbers.
+fn scaled(p: f64, a: Pair, b: usize) -> f64 {
+    let q = pair_div(pair_mul(plain(p * LIFT), a), number(b));
+    let r = pair_ldexp(q, -200);
+    if r < 1.0 { r } else { 1.0 }
+}
+
+/// The sum of `1 / i` up to `m`, from the small terms on.
+fn harmonic(m: usize) -> Pair {
+    let mut s = plain(0.0);
+    for k in 0..m {
+        s = pair_add(s, pair_div(plain(1.0), number(m -% k)));
+    }
+    s
+}
+
+/// The value for the number `p` at place `i`, from 1 to `m`, before the running extreme.
+fn step(p: f64, i: usize, m: usize, how: Adjustment, sum: Pair) -> f64 {
+    match how {
+        Adjustment::Bonferroni => scaled(p, number(m), 1),
+        Adjustment::Holm => scaled(p, number(m -% i +% 1), 1),
+        Adjustment::Hochberg => scaled(p, number(m -% i +% 1), 1),
+        Adjustment::BenjaminiHochberg => scaled(p, number(m), i),
+        Adjustment::BenjaminiYekutieli => scaled(p, pair_mul(number(m), sum), i),
+    }
+}
+
+fn element(ps: &[f64], order: &[usize], k: usize) -> f64 {
+    if k >= order.len() {
+        return 0.0;
+    }
+    let i = order[k];
+    if i < ps.len() { ps[i] } else { 0.0 }
+}
+
+fn put(out: &mut [f64], order: &[usize], k: usize, x: f64)
+    ensures out.len() == old(out).len()
+{
+    if k < order.len() {
+        let i = order[k];
+        if i < out.len() {
+            out[i] = x;
+        }
+    }
+}
+
+fn fill(ps: &[f64], order: &[usize], how: Adjustment, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let m = order.len();
+    let (rising, sum) = match how {
+        Adjustment::Holm => (true, plain(0.0)),
+        Adjustment::BenjaminiYekutieli => (false, harmonic(m)),
+        _ => (false, plain(0.0)),
+    };
+    let mut last = if rising { 0.0 } else { 1.0 };
+    for k in 0..m
+        invariant out.len() == old(out).len()
+    {
+        let at = if rising { k } else { m -% 1 -% k };
+        let x = step(element(&ps, &order, at), at +% 1, m, how, sum);
+        last = if rising == (x > last) { x } else { last };
+        put(&mut out, &order, at, last);
+    }
+}
+
+fn all_between(ps: &[f64]) -> bool {
+    let mut good = true;
+    for i in 0..ps.len() {
+        good = good && ps[i] >= 0.0 && ps[i] <= 1.0;
+    }
+    good
+}
+
+pub fn adjusted(ps: &[f64], how: Adjustment) -> Result<Vec<f64>, Error> {
+    if !all_between(&ps) {
+        return Err(Error::Domain);
+    }
+    let visit = order(&ps)?;
+    let mut out = filled(ps.len(), 1.0)?;
+    fill(&ps, &visit, how, &mut out);
+    Ok(out)
+}
+
+/// Put the values back where `ps` has a number.
+fn spread(ps: &[f64], values: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let mut k: usize = 0;
+    for i in 0..ps.len() {
+        if ps[i] == ps[i] && k < values.len() && i < out.len() {
+            out[i] = values[k];
+            k = k +% 1;
+        }
+    }
+}
+
+pub fn adjusted_present(ps: &[f64], how: Adjustment) -> Result<Vec<f64>, Error> {
+    let p = present(&ps)?;
+    let v = adjusted(&p.values, how)?;
+    let mut out = filled(ps.len(), NAN)?;
+    spread(&ps, &v, &mut out);
+    Ok(out)
+}

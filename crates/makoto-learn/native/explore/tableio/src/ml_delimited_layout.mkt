@@ -1,0 +1,341 @@
+use ml_buffer::Buffer;
+use ml_category::encode;
+use ml_delimited::{Field, Stop, field, unquoted};
+use ml_delimited_cells::{AFTER_QUOTE, OPEN_QUOTE, SOUND};
+use ml_text::trim;
+use ml_texts::{append, none, span};
+use ml_vec::filled;
+
+/// The number of a problem at the end of a cell.
+fn problem(f: &Field) -> u8 {
+    match f.stop {
+        Stop::Open => OPEN_QUOTE,
+        Stop::Trailing => AFTER_QUOTE,
+        _ => SOUND,
+    }
+}
+
+fn ends_row(f: &Field) -> bool {
+    match f.stop {
+        Stop::Delimiter => false,
+        _ => true,
+    }
+}
+
+/// The number of cells of a row, and where the next row starts. An empty line has none.
+#[derive(Copy)]
+struct Counted {
+    cells: usize,
+    next: usize,
+    what: u8,
+}
+
+fn count(s: &[u8], at: usize, d: &Dialect) -> Counted
+    requires at <= s.len()
+    ensures result.next <= s.len()
+{
+    let mut from: usize = at;
+    let mut cells: usize = 0;
+    while cells < usize::MAX
+        invariant from <= s.len()
+        decreases usize::MAX - cells
+    {
+        let f = field(&s, from, &d);
+        from = f.next;
+        if problem(&f) != SOUND {
+            return Counted { cells: cells, next: from, what: problem(&f) };
+        }
+        if cells == 0 && ends_row(&f) && f.start == f.end && !f.quoted {
+            return Counted { cells: 0, next: from, what: SOUND };
+        }
+        cells = cells + 1;
+        if ends_row(&f) {
+            return Counted { cells: cells, next: from, what: SOUND };
+        }
+    }
+    Counted { cells: cells, next: from, what: SOUND }
+}
+
+/// The fewest and the most cells in the rows of a sample, for each delimiter.
+#[derive(Copy)]
+struct Widths {
+    rows: usize,
+    least: [usize; 4],
+    most: [usize; 4],
+}
+
+/// The place of a byte among the delimiters in the order of preference, or 4.
+fn rank(b: u8) -> usize
+    ensures result <= 4
+{
+    if b == 9 {
+        return 0;
+    }
+    if b == 59 {
+        return 1;
+    }
+    if b == 124 {
+        return 2;
+    }
+    if b == 44 {
+        return 3;
+    }
+    4
+}
+
+/// Add a row with `n` delimiters of each kind.
+fn add_row(w: &mut Widths, n: &[usize; 4]) {
+    w.rows = w.rows +% 1;
+    for k in 0..4usize {
+        let cells: usize = n[k] +% 1;
+        if cells < w.least[k] {
+            w.least[k] = cells;
+        }
+        if cells > w.most[k] {
+            w.most[k] = cells;
+        }
+    }
+}
+
+/// Count the delimiters outside quotes in the first 100 rows. A quote opens at the start of a
+/// line and behind any of the four delimiters.
+fn widths(s: &[u8], from: usize, quote: u8) -> Widths
+    requires from <= s.len()
+{
+    let mut w = Widths { rows: 0, least: [usize::MAX; 4], most: [0; 4] };
+    let mut n: [usize; 4] = [0; 4];
+    let mut quoted = false;
+    let mut fresh = true;
+    let mut empty = true;
+    for i in from..s.len() {
+        if w.rows >= 100 {
+            break;
+        }
+        let b: u8 = s[i];
+        if quoted {
+            // The second of two quotes opens the cell again.
+            quoted = b != quote;
+            fresh = b == quote;
+        } else if b == quote && quote != 0 && fresh {
+            quoted = true;
+            empty = false;
+        } else if b == 10 || b == 13 {
+            if !empty {
+                add_row(&mut w, &n);
+            }
+            n = [0; 4];
+            fresh = true;
+            empty = true;
+        } else {
+            let k = rank(b);
+            if k < 4 {
+                n[k] = n[k] +% 1;
+            }
+            fresh = k < 4;
+            empty = false;
+        }
+    }
+    if !quoted && !empty && w.rows < 100 {
+        add_row(&mut w, &n);
+    }
+    w
+}
+
+pub fn detect(s: &[u8], from: usize, quote: u8) -> u8 {
+    let w = widths(&s, from, quote);
+    let mut best: u8 = 44;
+    let mut cells: usize = 1;
+    for k in 0..4usize
+        invariant best == 9 || best == 59 || best == 124 || best == 44
+    {
+        let c: u8 = if k == 0 { 9 } else if k == 1 { 59 } else if k == 2 { 124 } else { 44 };
+        if w.rows > 0 && w.least[k] >= 2 {
+            if w.least[k] == w.most[k] {
+                return c;
+            }
+            if w.least[k] > cells {
+                cells = w.least[k];
+                best = c;
+            }
+        }
+    }
+    best
+}
+
+/// Append the contents of a cell.
+fn keep(t: &mut Texts, s: &[u8], f: &Field, quote: u8) -> Result<(), Error>
+    uses alloc
+    requires f.start <= f.end && f.end <= s.len()
+{
+    if f.doubled {
+        let mut b = Buffer::new();
+        unquoted(&mut b, &s[f.start..f.end], quote);
+        let bytes = b.finish()?;
+        return append(&mut t, &bytes);
+    }
+    if f.quoted {
+        return append(&mut t, &s[f.start..f.end]);
+    }
+    let x = trim(&s, Span { start: f.start, end: f.end });
+    append(&mut t, &s[x.start..x.end])
+}
+
+/// The start of the first row at or after `from` that is not an empty line.
+fn past_blank(s: &[u8], from: usize, d: &Dialect) -> usize
+    requires from <= s.len()
+    ensures result <= s.len()
+{
+    let mut at: usize = from;
+    while at < s.len()
+        invariant at <= s.len()
+        decreases s.len() - at
+    {
+        let c = count(&s, at, &d);
+        if c.cells > 0 || c.what != SOUND || c.next <= at {
+            return at;
+        }
+        at = c.next;
+    }
+    at
+}
+
+pub fn head(s: &[u8], from: usize, d: &Dialect) -> Result<Head, Error> {
+    let start: usize = past_blank(&s, from, &d);
+    let mut cells = none();
+    if start >= s.len() {
+        return Ok(Head { cells: cells, start: start, next: start, what: SOUND });
+    }
+    let end = collect(&s, start, &d, &mut cells)?;
+    Ok(Head { cells: cells, start: start, next: end.next, what: end.what })
+}
+
+/// Append the cells of the row at `at`.
+fn collect(s: &[u8], at: usize, d: &Dialect, cells: &mut Texts) -> Result<Counted, Error>
+    uses alloc
+    requires at <= s.len()
+    ensures match result {
+        Ok(c) => c.next <= s.len(),
+        Err(_) => true,
+    }
+{
+    let mut from: usize = at;
+    let mut n: usize = 0;
+    while n < usize::MAX
+        invariant from <= s.len()
+        decreases usize::MAX - n
+    {
+        let f = field(&s, from, &d);
+        from = f.next;
+        if problem(&f) != SOUND {
+            break;
+        }
+        keep(&mut cells, &s, &f, d.quote)?;
+        n = n + 1;
+        if ends_row(&f) {
+            break;
+        }
+    }
+    Ok(count(&s, at, &d))
+}
+
+/// Append `column_n`.
+fn number(t: &mut Texts, n: usize) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> t.spans.len() == old(t).spans.len() + 1
+{
+    let mut b = Buffer::new();
+    b.text("column_");
+    b.uint(n as u64);
+    let bytes = b.finish()?;
+    append(&mut t, &bytes)
+}
+
+pub fn numbered_names(n: usize) -> Result<Texts, Error> {
+    let mut t = none();
+    for i in 0..n
+        invariant t.spans.len() == i
+    {
+        number(&mut t, i + 1)?;
+    }
+    Ok(t)
+}
+
+/// Whether `s` is one of the texts of `t`.
+fn among(t: &Texts, s: &[u8]) -> bool {
+    for i in 0..t.spans.len() {
+        let at = span(&t, i);
+        if ml_text::equal(&t.bytes[at.start..at.end], &s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The name of column `i`: its own, or a new one that neither `names` nor `out` has.
+fn free_name(names: &Texts, out: &Texts, i: usize, tries: &mut usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = span(&names, i);
+    let blank = at.start == at.end;
+    for _k in 0..names.spans.len() +% 2 {
+        let mut b = Buffer::new();
+        if blank {
+            b.text("column_");
+            b.uint((i +% 1) as u64);
+        } else {
+            b.text(&names.bytes[at.start..at.end]);
+        }
+        if !blank || tries > 1 {
+            b.byte(95);
+            b.uint(tries as u64);
+        }
+        tries = tries +% 1;
+        let bytes = b.finish()?;
+        if !among(&names, &bytes) && !among(&out, &bytes) {
+            return Ok(bytes);
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub fn distinct_names(names: &Texts) -> Result<Texts, Error> {
+    let present = filled(names.spans.len(), true)?;
+    let k = encode(&names, &present)?;
+    let mut used = filled(k.labels.spans.len(), 0usize)?;
+    let mut out = none();
+    for i in 0..names.spans.len()
+        invariant out.spans.len() == i
+    {
+        next_name(&names, i, &k.codes, &mut used, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Append the name of column `i` to `out`. `used` counts the columns so far with each name.
+fn next_name(names: &Texts, i: usize, codes: &[u32], used: &mut [usize], out: &mut Texts) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures is_ok(result) ==> out.spans.len() == old(out).spans.len() + 1
+{
+    let at = span(&names, i);
+    let code: usize = if i < codes.len() { codes[i] as usize } else { 0 };
+    let mut tries: usize = if code < used.len() { used[code] +% 1 } else { 1 };
+    if at.start < at.end && tries == 1 {
+        put(&mut used, code, 1);
+        return append(&mut out, &names.bytes[at.start..at.end]);
+    }
+    if at.start == at.end {
+        tries = 1;
+    }
+    let name = free_name(&names, &out, i, &mut tries)?;
+    put(&mut used, code, tries -% 1);
+    append(&mut out, &name)
+}
+
+fn put(v: &mut [usize], i: usize, x: usize) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}

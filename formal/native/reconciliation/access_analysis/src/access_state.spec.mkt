@@ -1,0 +1,197 @@
+use solver_session::Session;
+use solver_session::idle;
+
+/// The symbolic registers and private stack of one path. A register or a
+/// stack byte without a value was never written.
+pub struct State {
+    registers: Vec<usize>,
+    cells: Vec<usize>,
+    lanes: Vec<usize>,
+    pub facts: Vec<usize>,
+    pub written: usize,
+}
+
+pub spec fn nowhere() -> State { State { registers:[], cells:[], lanes:[], facts:[], written:0 } }
+spec fn supposing() -> State { State { registers:[], cells:[], lanes:[], facts:[1], written:0 } }
+pub spec fn somewhere() -> State { State { registers:[], cells:[], lanes:[], facts:[], written:1 } }
+
+/// The solver session with the counts and the refusal of one analysis.
+pub struct Prover {
+    pub s: Session,
+    /// The refusals so far. The last one starts at skipped.
+    pub problem: Vec<u8>,
+    pub skipped: usize,
+    pub pc: usize,
+    pub obligations: usize,
+    pub queries: usize,
+}
+
+pub spec fn waiting() -> Prover { Prover { s:idle(), problem:[], skipped:0, pc:0, obligations:0, queries:0 } }
+pub spec fn counting() -> Prover { Prover { s:idle(), problem:[], skipped:0, pc:0, obligations:1, queries:0 } }
+
+pub spec fn refused() -> Prover { Prover { s:idle(), problem:[1], skipped:0, pc:0, obligations:0, queries:0 } }
+
+pub fn prover() -> Prover uses alloc
+    ensures result.obligations == 0 && result.queries == 0;
+example prover() admits waiting();
+example prover() forbids counting();
+
+/// A state without any value.
+pub fn blank_state() -> Option<State> uses alloc
+    ensures match result { Some(s) => s.written == 0, None => true, };
+example blank_state() admits None;
+example blank_state() forbids Some(somewhere());
+
+/// An independent copy.
+pub fn copied(s: &State) -> Option<State> uses alloc
+    ensures match result { Some(c) => c.written == s.written, None => true, };
+example copied(nowhere()) admits Some(nowhere());
+example copied(nowhere()) forbids Some(somewhere());
+
+/// A pending path: its instruction and the ones before it.
+pub struct Pending {
+    pub pc: usize,
+    pub history: Vec<u8>,
+    /// The size of the list without this path.
+    pub depth: usize,
+}
+
+/// Put a path on top of a list of depth words. The answer is its size.
+pub fn postpone(list: &mut Vec<usize>, depth: usize, s: &State, history: &[u8], pc: usize) -> Option<usize> uses alloc
+    ensures match result { Some(d) => d > depth && d <= list.len(), None => true, };
+example postpone([] => [],0,nowhere(),[],0) admits None;
+example postpone([] => [],0,nowhere(),[],0) forbids Some(0);
+
+/// The top path of a list of depth words.
+pub fn pending(list: &[usize], depth: usize) -> Option<Pending> uses alloc
+    ensures match result { Some(p) => p.depth < depth && depth <= list.len(), None => true, };
+example pending([],0) admits None;
+example pending([],0) forbids Some(Pending { pc:0, history:[], depth:0 });
+
+/// The state of the top path.
+pub fn resume(list: &[usize], depth: usize) -> Option<State> uses alloc
+    ensures match result { Some(_) => depth <= list.len(), None => true, };
+example resume([],1) admits None;
+example resume([],1) forbids Some(nowhere());
+
+/// The current refusal, or nothing.
+pub fn refusal(p: &Prover) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => text.len() > 0 && p.skipped < p.problem.len(), None => true, };
+example refusal(waiting()) admits None;
+example refusal(waiting()) forbids Some([]);
+
+/// Keep the first refusal. The answer is always None.
+pub fn refuse(p: &mut Prover, text: &[u8]) -> Option<usize> uses alloc
+    ensures match result { Some(_) => false, None => true, };
+example refuse(waiting() => waiting(),b"") admits None;
+example refuse(waiting() => waiting(),b"") forbids Some(0);
+
+/// Forget the refusal before the next analysis.
+pub fn reset(p: &mut Prover) -> bool
+    ensures !result || p.skipped == p.problem.len();
+example reset(waiting() => waiting()) admits true;
+example reset(refused() => refused()) forbids true;
+
+/// The value of a register, by the keys of instruction_effects.
+pub fn held(s: &State, key: usize) -> Option<usize>
+    ensures match result { Some(_) => key < s.registers.len(), None => true, };
+example held(nowhere(),0) admits None;
+example held(nowhere(),0) forbids Some(0);
+
+/// The value of a register that must have one. Without it this is a
+/// refusal.
+pub fn present(p: &mut Prover, s: &State, key: usize) -> Option<usize> uses alloc
+    ensures match result { Some(_) => key < s.registers.len(), None => true, };
+example present(waiting() => refused(),nowhere(),0) admits None;
+example present(waiting() => waiting(),nowhere(),0) forbids Some(0);
+
+pub fn hold(s: &mut State, key: usize, a: usize) -> Option<()>
+    ensures match result { Some(_) => key < s.registers.len(), None => true, };
+example hold(nowhere() => nowhere(),0,0) admits None;
+example hold(nowhere() => nowhere(),0,0) forbids Some(());
+
+/// Make a register unreadable.
+pub fn forget(s: &mut State, key: usize) -> bool
+    ensures !result || key < s.registers.len();
+example forget(nowhere() => nowhere(),0) admits false;
+example forget(nowhere() => nowhere(),0) forbids true;
+
+/// Drop the facts of a path.
+pub fn unconditional(s: &mut State) -> bool uses alloc
+    ensures !result || s.facts.len() == 0;
+example unconditional(nowhere() => nowhere()) admits true;
+example unconditional(nowhere() => supposing()) forbids true;
+
+/// Whether no stack byte has a value.
+pub fn untouched(s: &State) -> bool
+    ensures result ==> s.written == 0;
+example untouched(nowhere()) admits true;
+example untouched(somewhere()) forbids true;
+
+/// Whether a byte at this offset from the stack anchor has a value.
+pub fn live(s: &State, at: i64) -> bool
+    ensures !result || (at >= -1024 && at < 1024);
+example live(nowhere(),1024) admits false;
+example live(nowhere(),1024) forbids true;
+
+/// The number of stack bytes that have a value.
+pub fn occupied(s: &State) -> usize
+    ensures result <= s.cells.len();
+example occupied(nowhere()) admits 0;
+example occupied(nowhere()) forbids 1;
+
+/// Compare two stacks: 0 if every byte has the same term and lane, 1 if
+/// other bytes have a value and 2 if a value differs.
+pub fn differing(a: &State, b: &State) -> usize
+    ensures result <= 2 && (a.cells.len() == b.cells.len() || result == 1);
+example differing(nowhere(),nowhere()) admits 0;
+example differing(nowhere(),nowhere()) forbids 3;
+
+/// Give a stack byte another lane number. Controls use this.
+pub fn relabel(s: &mut State, at: i64, lane: usize) -> bool
+    ensures !result || (at >= -1024 && at < 1024);
+example relabel(nowhere() => nowhere(),1024,0) admits false;
+example relabel(nowhere() => nowhere(),1024,0) forbids true;
+
+/// Store a term as consecutive little-endian bytes.
+pub fn store(p: &mut Prover, s: &mut State, at: i64, a: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => at >= -1024 && at < 1024, None => true, };
+example store(waiting() => waiting(),nowhere() => nowhere(),1024,0) admits None;
+example store(waiting() => waiting(),nowhere() => nowhere(),1024,0) forbids Some(());
+
+/// Read size bytes. A byte without a value is a refusal.
+pub fn load(p: &mut Prover, s: &State, at: i64, size: usize) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => size > 0 && size <= 64, None => true, };
+example load(waiting() => waiting(),nowhere(),0,0) admits None;
+example load(waiting() => waiting(),nowhere(),0,0) forbids Some(0);
+
+/// Release the bytes from start up to end.
+pub fn release(s: &mut State, start: i64, end: i64) -> bool
+    ensures !result || (start >= -1024 && end <= 1024);
+example release(nowhere() => nowhere(),0,1025) admits false;
+example release(nowhere() => nowhere(),0,1025) forbids true;
+
+/// Require a proposition under the facts of a path. A counterexample or
+/// an undecided query is a refusal that starts with reason.
+pub fn require(p: &mut Prover, facts: &[usize], claim: usize, reason: &[u8]) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => p.obligations > 0, None => true, };
+example require(waiting() => waiting(),[],0,b"") admits None;
+example require(waiting() => waiting(),[],0,b"") forbids Some(());
+
+/// Whether the facts of a path have a common model.
+pub fn feasible(p: &mut Prover, facts: &[usize]) -> Option<bool> uses alloc,io
+    ensures match result { Some(b) => b || facts.len() > 0, None => true, };
+example feasible(waiting() => waiting(),[]) admits Some(true);
+example feasible(waiting() => waiting(),[]) forbids Some(false);
+
+/// Only row and length metadata and payloads may reach a public scalar.
+pub fn scalar(p: &mut Prover, a: usize) -> Option<()> uses alloc
+    ensures match result { Some(_) => p.problem.len() == p.skipped, None => true, };
+example scalar(waiting() => waiting(),0) admits None;
+example scalar(waiting() => refused(),0) forbids Some(());
+
+/// An unconstrained payload.
+pub fn payload(p: &mut Prover, bits: usize) -> Option<usize> uses alloc
+    ensures match result { Some(_) => bits <= 65536, None => true, };
+example payload(waiting() => waiting(),65537) admits None;
+example payload(waiting() => waiting(),65537) forbids Some(0);

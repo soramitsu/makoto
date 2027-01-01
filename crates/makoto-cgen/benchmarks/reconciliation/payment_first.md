@@ -1,7 +1,7 @@
 # Payment-first reconciliation
 
 This opt-in [Makoto experiment](payment_first.mkt) uses the
-[same Rust control](valid_first_rust.rs.in) as the
+same Rust control as the
 [algorithm-matched valid-first run](valid_first.md#rust-with-the-same-algorithm).
 It keeps the eight columns, the public contract, the 256-comparison
 selector, the capacity check and the failure codes.
@@ -69,9 +69,8 @@ python3.12 -OB "$b/payment_first.py" --replay "$e/niuepay-payment-first" \
 ```
 
 To build and measure another copy, set `TOOLS` to the trusted frozen
-`6f6c74ec` tool directory. Use Apple Clang 21.0.0 and rustc 1.97.1.
-A measurement exits with status 2 when the performance gate misses.
-Keep the evidence in either case.
+`6f6c74ec` tool directory. The [Makoto driver](README.md#reproduce-locally)
+times it against the reference with the same selector and row order.
 
 ```sh
 work=$(mktemp -d)
@@ -81,8 +80,7 @@ python3.12 -OB "$b/payment_first.py" --prepare "$pkg" --base "$e/niuepay-range-c
 artifact="$pkg/target/release/niue_fee_reconciliation"
 "$TOOLS/kamotsu" --package "$pkg" verify --unreviewed "$artifact.ofuda" "$artifact"
 "$TOOLS/makotoc" emit-c --library --release "$pkg" > "$work/kernel.c"
-python3.12 -OB "$b/payment_first.py" --measure "$work/measure" \
-  --kernel "$work/kernel.c" --base "$e/niuepay-valid-first"
+sh "$b/driver/study.sh" --references valid-first "$work/kernel.c" "$work/measure"
 ```
 
 The [machine qualification](../../../../docs/native-proof-tasks.md#payment-first-reconciliation-on-2026-12-17)

@@ -1,0 +1,190 @@
+use ml_geometry::{point, swing};
+use ml_real::{INFINITY, TAU, max, min};
+use ml_sets_oval::{flag, reach};
+use ml_trig::sin_cos;
+
+pub fn clearance(o: &Oval, at: Point, wide: f64, high: f64, within: bool) -> f64 {
+    let small = min(o.a, o.b);
+    // The corners in the coordinates of the ellipse, counter-clockwise.
+    let c0 = seen(&o, at.x - wide, at.y - high);
+    let c1 = seen(&o, at.x + wide, at.y - high);
+    let c2 = seen(&o, at.x + wide, at.y + high);
+    let c3 = seen(&o, at.x - wide, at.y + high);
+    if within {
+        let far = max(max(long(c0), long(c1)), max(long(c2), long(c3)));
+        return (1.0 - far) * small;
+    }
+    if f64_abs(o.x - at.x) <= wide && f64_abs(o.y - at.y) <= high {
+        return 0.0 - small;
+    }
+    let near = min(min(side(c0, c1), side(c1, c2)), min(side(c2, c3), side(c3, c0)));
+    (near - 1.0) * small
+}
+
+fn seen(o: &Oval, x: f64, y: f64) -> Point {
+    let dx = x - o.x;
+    let dy = y - o.y;
+    point((dx * o.turn.cos + dy * o.turn.sin) / o.a, (dy * o.turn.cos - dx * o.turn.sin) / o.b)
+}
+
+fn long(p: Point) -> f64 {
+    f64_sqrt(p.x * p.x + p.y * p.y)
+}
+
+/// The distance of the origin from a line between two points.
+fn side(p: Point, q: Point) -> f64 {
+    let dx = q.x - p.x;
+    let dy = q.y - p.y;
+    let d = dx * dx + dy * dy;
+    let t = if d > 0.0 { max(0.0, min(1.0, 0.0 - (p.x * dx + p.y * dy) / d)) } else { 0.0 };
+    long(point(p.x + t * dx, p.y + t * dy))
+}
+
+fn is_in(mask: usize, i: usize) -> bool {
+    mask & flag(i) != 0
+}
+
+/// The least clearance of a box from all edges.
+fn least(all: &[Oval], mask: usize, at: Point, wide: f64, high: f64) -> f64 {
+    let mut free: f64 = INFINITY;
+    for i in 0..all.len() {
+        free = min(free, clearance(&all[i], at, wide, high, is_in(mask, i)));
+    }
+    free
+}
+
+pub fn roomiest(all: &[Oval], mask: usize, wide: f64, high: f64) -> Place {
+    let mut best = Place { at: point(0.0, 0.0), free: 0.0 - INFINITY };
+    let mut from = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+    let mut size: f64 = INFINITY;
+    for i in 0..all.len() {
+        if is_in(mask, i) && all[i].a * all[i].b < size {
+            size = all[i].a * all[i].b;
+            from = around(&all[i]);
+        }
+    }
+    let dx = (from.right - from.left) / 40.0;
+    let dy = (from.top - from.bottom) / 40.0;
+    for r in 0..41u32 {
+        for c in 0..41u32 {
+            let p = point(from.left + dx * (c as% f64), from.bottom + dy * (r as% f64));
+            best = improved(best, &all, mask, p, wide, high);
+        }
+    }
+    let mut step = max(dx, dy);
+    for round in 0..60u32 {
+        let last = best.free;
+        for k in 0..8u32 {
+            let d = sin_cos(TAU * 0.125 * (k as% f64));
+            let p = point(best.at.x + step * d.cos, best.at.y + step * d.sin);
+            best = improved(best, &all, mask, p, wide, high);
+        }
+        if best.free <= last {
+            step = 0.5 * step;
+        }
+    }
+    best
+}
+
+fn improved(best: Place, all: &[Oval], mask: usize, p: Point, wide: f64, high: f64) -> Place {
+    let free = least(&all, mask, p, wide, high);
+    if free > best.free { Place { at: p, free: free } } else { best }
+}
+
+fn around(o: &Oval) -> Rect {
+    let e = swing(o.turn, o.a, 0.0);
+    let f = swing(o.turn, 0.0, o.b);
+    let w = f64_sqrt(e.x * e.x + f.x * f.x);
+    let h = f64_sqrt(e.y * e.y + f.y * f.y);
+    Rect { left: o.x - w, bottom: o.y - h, right: o.x + w, top: o.y + h }
+}
+
+pub fn bounds(all: &[Oval]) -> Rect {
+    let mut r = Rect {
+        left: INFINITY,
+        bottom: INFINITY,
+        right: 0.0 - INFINITY,
+        top: 0.0 - INFINITY,
+    };
+    for i in 0..all.len() {
+        let b = around(&all[i]);
+        r = Rect {
+            left: min(r.left, b.left),
+            bottom: min(r.bottom, b.bottom),
+            right: max(r.right, b.right),
+            top: max(r.top, b.top),
+        };
+    }
+    r
+}
+
+pub fn outside(
+    all: &[Oval],
+    i: usize,
+    wide: f64,
+    high: f64,
+    gap: f64,
+    page: Rect,
+    taken: &[Rect],
+) -> Option<Point> {
+    if i >= all.len() {
+        return None;
+    }
+    let o = all[i];
+    // Away from the middle of all ellipses. A single one has its name above.
+    let n = all.len() as% f64;
+    let mut dx: f64 = 0.0;
+    let mut dy: f64 = 0.0;
+    for j in 0..all.len() {
+        dx += (o.x - all[j].x) / n;
+        dy += (o.y - all[j].y) / n;
+    }
+    let d = f64_sqrt(dx * dx + dy * dy);
+    let small = min(o.a, o.b);
+    let to = if d > 0.05 * small { point(dx / d, dy / d) } else { point(0.0, 1.0) };
+    let mut best: f64 = INFINITY;
+    let mut found: Option<Point> = None;
+    for k in 0..48u32 {
+        let t = sin_cos(TAU * (k as% f64) / 48.0);
+        // From the edge of the ellipse outward, in small steps, until the box is free.
+        let start = 1.0 / max(reach(&o, point(o.x + t.cos, o.y + t.sin)), 1e-300);
+        let step = 0.25 * high;
+        for far in 0..60u32 {
+            let r = start + step * (far as% f64);
+            let p = point(o.x + r * t.cos, o.y + r * t.sin);
+            // Turning away costs as much as going away.
+            let cost = step * (far as% f64) + 2.0 * high * (1.0 - (t.cos * to.x + t.sin * to.y));
+            if cost >= best {
+                break;
+            }
+            if least(&all, 0, p, wide, high) >= gap
+                && on_page(p, wide, high, page)
+                && apart(p, wide, high, &taken) {
+                best = cost;
+                found = Some(p);
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn on_page(p: Point, wide: f64, high: f64, page: Rect) -> bool {
+    p.x - wide >= page.left
+        && p.x + wide <= page.right
+        && p.y - high >= page.bottom
+        && p.y + high <= page.top
+}
+
+fn apart(p: Point, wide: f64, high: f64, taken: &[Rect]) -> bool {
+    for k in 0..taken.len() {
+        let r = taken[k];
+        if p.x - wide < r.right
+            && p.x + wide > r.left
+            && p.y - high < r.top
+            && p.y + high > r.bottom {
+            return false;
+        }
+    }
+    true
+}

@@ -1,0 +1,310 @@
+use ml_draw::uniform_between;
+use ml_random::below;
+use ml_real::INFINITY;
+use ml_stats_sums::{ZERO, collect, difference, number, settled};
+use ml_sum::{Pair, pair_add, pair_div};
+use ml_vec::{filled, identity, push};
+
+pub fn expected_paths(n: usize) -> Result<Vec<f64>, Error> {
+    let mut v: Vec<f64> = vec_new();
+    push(&mut v, 0.0)?;
+    let mut h = ZERO;
+    for m in 0..n
+        invariant v.len() == m + 1
+    {
+        // The entry for `m + 1`, where `h` is the harmonic number of `m`.
+        if m > 0 {
+            collect(&mut h, pair_div(number(1), number(m)));
+        }
+        push(&mut v, expected(settled(h), m))?;
+    }
+    Ok(v)
+}
+
+/// `2 h - 2 m / (m + 1)`.
+fn expected(h: Pair, m: usize) -> f64 {
+    let part = difference(h, pair_div(number(m), number(m +% 1)));
+    pair_add(part, part).hi
+}
+
+pub fn height_limit(n: usize) -> usize {
+    let mut l: usize = 0;
+    let mut reach: usize = 1;
+    for i in 0..64usize
+        invariant l <= i
+    {
+        if reach < n && reach > 0 {
+            reach = reach *% 2;
+            l = l + 1;
+        }
+    }
+    l
+}
+
+/// Rows `from` to `to` of the order, waiting to become a node.
+#[derive(Copy)]
+struct Task {
+    from: usize,
+    to: usize,
+    depth: usize,
+    /// The node whose right branch this is, plus one. 0 for a left branch.
+    parent: usize,
+}
+
+/// The least and the largest value of some rows in one column.
+#[derive(Copy)]
+struct Range {
+    low: f64,
+    high: f64,
+}
+
+fn range(column: &[f64], order: &[usize]) -> Range {
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..order.len() {
+        if order[i] < column.len() {
+            let x = column[order[i]];
+            if x < low {
+                low = x;
+            }
+            if x > high {
+                high = x;
+            }
+        }
+    }
+    Range { low: low, high: high }
+}
+
+/// Column `j` of a table with `rows` rows, or nothing.
+fn starts_at(length: usize, j: usize, rows: usize) -> usize
+    ensures result <= length
+{
+    let at = (j as u128) * (rows as u128);
+    if at <= length as u128 { at as usize } else { length }
+}
+
+fn column_range(columns: &[f64], rows: usize, j: usize, order: &[usize]) -> Range {
+    let at = starts_at(columns.len(), j, rows);
+    let end = starts_at(columns.len(), j +% 1, rows);
+    if at > end {
+        return Range { low: 0.0, high: 0.0 };
+    }
+    range(&columns[at..end], &order)
+}
+
+/// The columns that vary among the rows, in `varying`. Returns their number.
+fn find_varying(columns: &[f64], rows: usize, order: &[usize], varying: &mut [usize]) -> usize
+    ensures varying.len() == old(varying).len()
+    ensures result <= varying.len()
+{
+    let mut n: usize = 0;
+    for j in 0..varying.len()
+        invariant varying.len() == old(varying).len()
+        invariant n <= j
+    {
+        let g = column_range(&columns, rows, j, &order);
+        if g.low < g.high {
+            varying[n] = j;
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Move the rows with a value up to `split` to the front. Returns their number.
+fn part(column: &[f64], order: &mut [usize], split: f64) -> usize
+    ensures order.len() == old(order).len()
+    ensures result <= order.len()
+{
+    let mut n: usize = 0;
+    for i in 0..order.len()
+        invariant order.len() == old(order).len()
+        invariant n <= i
+    {
+        let row = order[i];
+        if row < column.len() && column[row] <= split {
+            order[i] = order[n];
+            order[n] = row;
+            n = n + 1;
+        }
+    }
+    n
+}
+
+fn cut(r: &mut Rng, g: Range) -> f64 {
+    if g.high - g.low < INFINITY {
+        return uniform_between(&mut r, g.low, g.high);
+    }
+    let half = uniform_between(&mut r, 0.5 * g.low, 0.5 * g.high);
+    2.0 * half
+}
+
+/// The place of the right branch of node `at` is now known.
+fn attach(nodes: &mut [Node], at: usize, right: usize) {
+    if at < nodes.len() {
+        nodes[at].right = right;
+    }
+}
+
+fn path_of(paths: &[f64], size: usize, depth: usize) -> f64 {
+    let more = if size < paths.len() { paths[size] } else { 0.0 };
+    depth as% f64 + more
+}
+
+/// Cut the rows of `t`, or return `None` when they are a leaf. The answer is the node and the
+/// number of rows on its left.
+#[derive(Copy)]
+struct Fork {
+    column: usize,
+    split: f64,
+    left: usize,
+}
+
+fn fork(
+    columns: &[f64],
+    rows: usize,
+    order: &mut [usize],
+    varying: &mut [usize],
+    r: &mut Rng,
+) -> Option<Fork>
+    ensures order.len() == old(order).len()
+    ensures varying.len() == old(varying).len()
+    ensures match result {
+        Some(f) => f.left <= order.len(),
+        None => true,
+    }
+{
+    let count = find_varying(&columns, rows, &order, &mut varying);
+    if count == 0 {
+        return None;
+    }
+    let k = below(&mut r, count as u64);
+    let j = varying[k as usize];
+    let g = column_range(&columns, rows, j, &order);
+    let split = cut(&mut r, g);
+    let at = starts_at(columns.len(), j, rows);
+    let end = starts_at(columns.len(), j +% 1, rows);
+    if at > end {
+        return None;
+    }
+    let left = part(&columns[at..end], &mut order, split);
+    Some(Fork { column: j, split: split, left: left })
+}
+
+/// Cut the rows of a task, unless it must be a leaf.
+fn divide(
+    columns: &[f64],
+    rows: usize,
+    order: &mut [usize],
+    t: Task,
+    limit: usize,
+    varying: &mut [usize],
+    r: &mut Rng,
+) -> Option<Fork>
+    requires t.from <= t.to && t.to <= order.len()
+    ensures order.len() == old(order).len()
+    ensures varying.len() == old(varying).len()
+{
+    if t.to - t.from < 2 || t.depth >= limit {
+        return None;
+    }
+    fork(&columns, rows, &mut order[t.from..t.to], &mut varying, &mut r)
+}
+
+fn dig(
+    columns: &[f64],
+    rows: usize,
+    paths: &[f64],
+    order: &mut [usize],
+    varying: &mut [usize],
+    r: &mut Rng,
+    nodes: &mut Vec<Node>,
+) -> Result<(), Error>
+    uses alloc
+    requires order.len() == rows
+{
+    let first = nodes.len();
+    let limit = height_limit(rows);
+    // Every node leaves one task more behind, and no node is deeper than 64.
+    let mut waiting = [Task { from: 0, to: rows, depth: 0, parent: 0 }; 80];
+    let mut count: usize = 1;
+    // A tree with n leaves has 2 n - 1 nodes.
+    for _i in 0..rows
+        invariant order.len() == rows
+        invariant count <= 80
+    {
+        for _j in 0..2usize
+            invariant order.len() == rows
+            invariant count <= 80
+        {
+            if count == 0 {
+                return Ok(());
+            }
+            count = count - 1;
+            if count > 78 {
+                return Err(Error::Limit);
+            }
+            let t = waiting[count];
+            if t.from > t.to || t.to > order.len() || nodes.len() < first {
+                return Err(Error::Limit);
+            }
+            let here = nodes.len() - first;
+            if t.parent > 0 {
+                attach(&mut nodes, first +% (t.parent - 1), here);
+            }
+            let f = divide(&columns, rows, &mut order, t, limit, &mut varying, &mut r);
+            match f {
+                Some(c) => {
+                    push(
+                        &mut nodes,
+                        Node { right: 0, column: c.column, split: c.split, path: 0.0 },
+                    )?;
+                    let mid = t.from +% c.left;
+                    let deep = t.depth +% 1;
+                    waiting[count] = Task { from: mid, to: t.to, depth: deep, parent: here +% 1 };
+                    waiting[count + 1] = Task { from: t.from, to: mid, depth: deep, parent: 0 };
+                    count = count + 2;
+                }
+                None => {
+                    let path = path_of(&paths, t.to - t.from, t.depth);
+                    push(&mut nodes, Node { right: 0, column: 0, split: 0.0, path: path })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn grow(
+    columns: &[f64],
+    rows: usize,
+    paths: &[f64],
+    r: &mut Rng,
+    nodes: &mut Vec<Node>,
+) -> Result<(), Error> {
+    if rows == 0 {
+        return Err(Error::Domain);
+    }
+    let mut order = identity(rows)?;
+    let mut varying = filled(columns.len() / rows, 0usize)?;
+    dig(&columns, rows, &paths, &mut order, &mut varying, &mut r, &mut nodes)
+}
+
+pub fn path_length(nodes: &[Node], x: &[f64]) -> f64 {
+    let mut at: usize = 0;
+    // No path is longer than the height limit.
+    for _i in 0..66usize {
+        if at >= nodes.len() {
+            return 0.0;
+        }
+        let n = nodes[at];
+        if n.right == 0 {
+            return n.path;
+        }
+        if n.column >= x.len() {
+            return 0.0;
+        }
+        at = if x[n.column] <= n.split { at +% 1 } else { n.right };
+    }
+    0.0
+}

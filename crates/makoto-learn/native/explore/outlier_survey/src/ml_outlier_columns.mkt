@@ -1,0 +1,220 @@
+use ml_matrix::{column, copied};
+use ml_matrix_columns::{centre, column_means, divide_columns};
+use ml_outlier::listed;
+use ml_outlier_units::prepared;
+use ml_real::{INFINITY, NAN};
+use ml_stats::{Estimate, extent, present};
+use ml_stats_moments::{moments, standard_deviation_of};
+use ml_stats_robust::median_absolute_deviation;
+use ml_vec::{extend, filled, push, row_fits};
+use ml_vector::{add_scaled, dot, norm, scale};
+
+/// The part of a column that counts as nothing.
+const NOTHING: f64 = 1e-4;
+
+/// How many median absolute deviations a central row can be from the medians.
+const CENTRAL: f64 = 1000.0;
+
+fn replace(x: &mut [f64]) -> usize
+    ensures x.len() == old(x).len()
+{
+    let mut n: usize = 0;
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if f64_abs(x[i]) == INFINITY {
+            x[i] = NAN;
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn without_infinities(x: &Matrix) -> Result<Finite, Error> {
+    let mut m = copied(&x)?;
+    let n = replace(&mut m.data);
+    Ok(Finite { x: m, infinite: n })
+}
+
+/// Whether a column varies and has few gaps.
+fn varies(xs: &[f64], share: f64) -> Result<bool, Error>
+    uses alloc
+{
+    let p = present(&xs)?;
+    if p.used < 2 || p.missing as% f64 > share * (xs.len() as% f64) {
+        return Ok(false);
+    }
+    let e = extent(&p.values)?;
+    Ok(e.low < e.high)
+}
+
+/// The places of the marks that are true, for a table of `n` columns.
+fn chosen(marks: &[bool], n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => within(v@, n as int),
+        Err(_) => true,
+    }
+{
+    if marks.len() != n {
+        return Err(Error::Shape);
+    }
+    listed(&marks)
+}
+
+fn marks_of_usable(x: &Matrix, share: f64) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut marks: Vec<bool> = vec_new();
+    for j in 0..x.cols {
+        let xs = column(&x, j)?;
+        let good = varies(&xs, share)?;
+        push(&mut marks, good)?;
+    }
+    Ok(marks)
+}
+
+pub fn usable(x: &Matrix, share: f64) -> Result<Vec<usize>, Error> {
+    let marks = marks_of_usable(&x, share)?;
+    chosen(&marks, x.cols)
+}
+
+fn marks_of_spread(x: &Matrix) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let p = prepared(&x, true)?;
+    let mut marks: Vec<bool> = vec_new();
+    for j in 0..x.cols {
+        let xs = column(&p.z, j)?;
+        let d = median_absolute_deviation(&xs)?;
+        push(&mut marks, d > 0.0)?;
+    }
+    Ok(marks)
+}
+
+pub fn with_spread(x: &Matrix) -> Result<Vec<usize>, Error> {
+    let marks = marks_of_spread(&x)?;
+    chosen(&marks, x.cols)
+}
+
+/// Clear the mark of every row whose number is more than `CENTRAL` deviations from 0, the median.
+fn drop_far(xs: &[f64], marks: &mut [bool]) -> Result<(), Error>
+    uses alloc
+    ensures marks.len() == old(marks).len()
+{
+    let limit = CENTRAL * median_absolute_deviation(&xs)?;
+    for i in 0..marks.len()
+        invariant marks.len() == old(marks).len()
+    {
+        if i < xs.len() && !(f64_abs(xs[i]) <= limit) {
+            marks[i] = false;
+        }
+    }
+    Ok(())
+}
+
+fn marks_of_central(x: &Matrix) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let p = prepared(&x, true)?;
+    let mut marks = filled(x.rows, true)?;
+    for j in 0..x.cols {
+        let xs = column(&p.z, j)?;
+        drop_far(&xs, &mut marks)?;
+    }
+    Ok(marks)
+}
+
+pub fn central_rows(x: &Matrix) -> Result<Vec<usize>, Error> {
+    let marks = marks_of_central(&x)?;
+    let kept = chosen(&marks, x.rows)?;
+    if kept.len() < x.rows - x.rows / 2 {
+        let all = filled(x.rows, true)?;
+        return chosen(&all, x.rows);
+    }
+    Ok(kept)
+}
+
+/// Take from `v` its parts along the rows of `basis`, which have length 1 and are at right angles.
+fn strip(basis: &[f64], n: usize, v: &mut [f64])
+    requires v.len() == n && n > 0
+    ensures v.len() == old(v).len()
+{
+    let count = basis.len() / n;
+    for k in 0..count
+        invariant v.len() == n
+    {
+        proof {
+            row_fits(k as int, count as int, n as int);
+        }
+        let c = dot(&basis[k * n..k * n + n], &v);
+        add_scaled(-c, &basis[k * n..k * n + n], &mut v);
+    }
+}
+
+/// Add `v` with length 1 to the basis when more than the share `NOTHING` of its length is left.
+fn taken(basis: &mut Vec<f64>, n: usize, v: &mut Vec<f64>) -> Result<bool, Error>
+    uses alloc
+{
+    if n == 0 || v.len() != n {
+        return Ok(false);
+    }
+    let whole = norm(&v);
+    // The second round removes the rounding errors of the first.
+    strip(&basis, n, &mut v);
+    strip(&basis, n, &mut v);
+    let rest = norm(&v);
+    if !(rest > NOTHING * whole) {
+        return Ok(false);
+    }
+    scale(1.0 / rest, &mut v);
+    extend(&mut basis, &v)?;
+    Ok(true)
+}
+
+fn marks_of_independent(x: &Matrix) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut p = prepared(&x, false)?;
+    let means = column_means(&p.z)?;
+    centre(&mut p.z, &means)?;
+    let mut marks: Vec<bool> = vec_new();
+    let mut basis: Vec<f64> = vec_new();
+    for j in 0..x.cols {
+        let mut v = column(&p.z, j)?;
+        let good = taken(&mut basis, x.rows, &mut v)?;
+        push(&mut marks, good)?;
+    }
+    Ok(marks)
+}
+
+pub fn independent_columns(x: &Matrix) -> Result<Vec<usize>, Error> {
+    let marks = marks_of_independent(&x)?;
+    chosen(&marks, x.cols)
+}
+
+/// The spread of a column for `comparable`.
+fn spread_of(xs: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let d = 1.4826 * median_absolute_deviation(&xs)?;
+    if d > 0.0 {
+        return Ok(d);
+    }
+    let m = moments(&xs)?;
+    standard_deviation_of(m, Estimate::Sample)
+}
+
+pub fn comparable(x: &Matrix) -> Result<Matrix, Error> {
+    // The medians are 0 after this step, and no number is near the ends of the range.
+    let p = prepared(&x, true)?;
+    let mut scales: Vec<f64> = vec_new();
+    for j in 0..x.cols {
+        let xs = column(&p.z, j)?;
+        let d = spread_of(&xs)?;
+        push(&mut scales, d)?;
+    }
+    let mut m = copied(&p.z)?;
+    divide_columns(&mut m, &scales)?;
+    Ok(m)
+}

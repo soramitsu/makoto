@@ -1,0 +1,334 @@
+use ml_exp::exp;
+use ml_extended::{complement, exactly, ln_extended, logarithm, value, whole};
+use ml_log::{ln, log1p};
+use ml_real::{INFINITY, NAN};
+use ml_stats_sums::{collect, difference, plain, settled};
+use ml_sum::{pair_add, pair_div, pair_mul, two_product};
+
+/// `2^500`, by which a small weight is multiplied, and its reciprocal.
+const LIFT: f64 = 3.273390607896142e150;
+const LEAST_WEIGHT: f64 = 3.054936363499605e-151;
+
+/// `2^-130`, the part of a sum at which it ends.
+const NEGLIGIBLE: f64 = 7.346839692639297e-40;
+
+/// `2^-70`, the difference that equal probabilities may have.
+const SAME: f64 = 8.470329472543003e-22;
+
+const ROUNDS: usize = 300;
+
+pub fn totals(a: u64, b: u64, c: u64, d: u64) -> Totals {
+    let row1 = a +% b;
+    let row2 = c +% d;
+    let column1 = a +% c;
+    Totals {
+        row1: row1,
+        row2: row2,
+        column1: column1,
+        low: if column1 > row2 { column1 -% row2 } else { 0 },
+        high: if row1 < column1 { row1 } else { column1 },
+    }
+}
+
+/// `P(k + 1) / P(k)` for a possible `k` below the greatest.
+fn rise(t: &Totals, odds: f64, k: u64) -> Pair {
+    let up = two_product((t.row1 -% k) as% f64, (t.column1 -% k) as% f64);
+    let down = two_product((k +% 1) as% f64, (t.row2 -% t.column1 +% k +% 1) as% f64);
+    let r = pair_div(up, down);
+    if odds == 1.0 {
+        return r;
+    }
+    pair_mul(r, plain(odds))
+}
+
+/// The least of the most probable counts.
+fn mode(t: &Totals, odds: f64) -> u64 {
+    let mut lo = t.low;
+    let mut hi = t.high;
+    // The rises fall. This finds the first that is at most 1.
+    for _step in 0..64u32 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% (hi -% lo) / 2;
+        if rise(&t, odds, mid).hi > 1.0 {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// `value * 2^(-500 steps)`.
+#[derive(Copy)]
+struct Weight {
+    value: Pair,
+    steps: i64,
+}
+
+const ONE: Weight = Weight { value: Pair { hi: 1.0, lo: 0.0 }, steps: 0 };
+
+fn scaled(w: Weight, r: Pair) -> Weight {
+    let v = pair_mul(w.value, r);
+    if v.hi < LEAST_WEIGHT {
+        return Weight { value: Pair { hi: v.hi * LIFT, lo: v.lo * LIFT }, steps: w.steps +% 1 };
+    }
+    Weight { value: v, steps: w.steps }
+}
+
+/// The factor from `k` to the next count away from the mode.
+fn fall(t: &Totals, odds: f64, k: u64, up: bool) -> Pair {
+    if up {
+        return rise(&t, odds, k);
+    }
+    pair_div(plain(1.0), rise(&t, odds, k -% 1))
+}
+
+/// `P(k) / P(mode)`.
+fn weight(t: &Totals, odds: f64, middle: u64, k: u64) -> Weight {
+    let mut w = ONE;
+    if k >= middle {
+        for i in middle..k {
+            w = scaled(w, rise(&t, odds, i));
+        }
+        return w;
+    }
+    for i in 0..middle - k {
+        w = scaled(w, fall(&t, odds, middle -% i, false));
+    }
+    w
+}
+
+/// Sums over the counts from `k` away from the mode, divided by `P(k)`: of the probabilities,
+/// and of them times the distance from `k` and its square.
+#[derive(Copy)]
+struct Sums {
+    zeroth: Pair,
+    first: Pair,
+    second: Pair,
+}
+
+fn outward(t: &Totals, odds: f64, k: u64, up: bool) -> Sums {
+    let end = if up { t.high } else { t.low };
+    let count = if up { end -% k } else { k -% end };
+    let mut w = plain(1.0);
+    let mut s = Sums { zeroth: plain(1.0), first: plain(0.0), second: plain(0.0) };
+    if count > t.row1 {
+        return s;
+    }
+    for i in 0..count {
+        let at = if up { k +% i } else { k -% i };
+        w = pair_mul(w, fall(&t, odds, at, up));
+        let far = plain((i +% 1) as% f64);
+        let once = pair_mul(w, far);
+        collect(&mut s.zeroth, w);
+        collect(&mut s.first, once);
+        collect(&mut s.second, pair_mul(once, far));
+        if w.hi < NEGLIGIBLE {
+            break;
+        }
+    }
+    Sums { zeroth: settled(s.zeroth), first: settled(s.first), second: settled(s.second) }
+}
+
+/// The whole distribution about its mode.
+struct Whole {
+    middle: u64,
+    sum: Pair,
+    // The mean less `middle`, and the variance.
+    mean: Pair,
+    variance: Pair,
+}
+
+fn whole_of(t: &Totals, odds: f64) -> Whole {
+    let middle = mode(&t, odds);
+    let a = outward(&t, odds, middle, true);
+    let b = outward(&t, odds, middle, false);
+    let sum = difference(pair_add(a.zeroth, b.zeroth), plain(1.0));
+    let mean = pair_div(difference(a.first, b.first), sum);
+    let square = pair_div(pair_add(a.second, b.second), sum);
+    Whole {
+        middle: middle,
+        sum: sum,
+        mean: mean,
+        variance: difference(square, pair_mul(mean, mean)),
+    }
+}
+
+/// `w s / sum`.
+fn part(w: Weight, s: Pair, sum: Pair) -> Tail {
+    let factor = pair_div(pair_mul(w.value, s), sum);
+    if w.steps == 0 {
+        return Tail { log: plain(0.0), factor: factor };
+    }
+    let l = pair_mul(ln_extended(exactly(2.0)), plain(-500.0 * (w.steps as% f64)));
+    Tail { log: l, factor: factor }
+}
+
+pub fn tail(t: &Totals, odds: f64, k: u64, upper: bool) -> Tail {
+    let w = whole_of(&t, odds);
+    tail_beside(&t, odds, &w, k, upper)
+}
+
+fn tail_beside(t: &Totals, odds: f64, w: &Whole, k: u64, upper: bool) -> Tail {
+    if upper {
+        if k > w.middle {
+            return away(&t, odds, &w, k, true);
+        }
+        if k <= t.low {
+            return whole(true);
+        }
+        return complement(away(&t, odds, &w, k -% 1, false));
+    }
+    if k < w.middle {
+        return away(&t, odds, &w, k, false);
+    }
+    if k >= t.high {
+        return whole(true);
+    }
+    complement(away(&t, odds, &w, k +% 1, true))
+}
+
+/// The tail from `k` away from the mode.
+fn away(t: &Totals, odds: f64, w: &Whole, k: u64, up: bool) -> Tail {
+    let s = outward(&t, odds, k, up);
+    part(weight(&t, odds, w.middle, k), s.zeroth, w.sum)
+}
+
+/// Whether `v` is at most `w`, but for rounding.
+fn at_most(v: Weight, w: Weight) -> bool {
+    if v.steps != w.steps {
+        return v.steps > w.steps;
+    }
+    difference(v.value, w.value).hi <= SAME * w.value.hi
+}
+
+pub fn both_tails(t: &Totals, k: u64) -> Tail {
+    let w = whole_of(&t, 1.0);
+    let seen = weight(&t, 1.0, w.middle, k);
+    if at_most(ONE, seen) {
+        return whole(true);
+    }
+    let up = k > w.middle;
+    let near = part(seen, outward(&t, 1.0, k, up).zeroth, w.sum);
+    // Go from the mode to the other side until a count is as rare as this one.
+    let count = if up { w.middle -% t.low } else { t.high -% w.middle };
+    let mut other = ONE;
+    for i in 0..count {
+        let at = if up { w.middle -% i } else { w.middle +% i };
+        other = scaled(other, fall(&t, 1.0, at, !up));
+        if at_most(other, seen) {
+            if other.steps > seen.steps +% 1 {
+                return near;
+            }
+            let lift = if other.steps > seen.steps { LEAST_WEIGHT } else { 1.0 };
+            let next = if up { at -% 1 } else { at +% 1 };
+            let s = pair_mul(other.value, outward(&t, 1.0, next, !up).zeroth);
+            let far = pair_div(Pair { hi: s.hi * lift, lo: s.lo * lift }, w.sum);
+            return Tail { log: near.log, factor: pair_add(near.factor, far) };
+        }
+    }
+    near
+}
+
+/// Newton's method for the logarithm of the odds between bounds that close in.
+struct Seek {
+    odds: f64,
+    lo: f64,
+    hi: f64,
+    done: bool,
+}
+
+/// Take the step `change`, which is the solution to first order. `width` is the scale over which
+/// the function bends.
+fn step(s: &mut Seek, change: f64, width: f64) {
+    if change >= 0.0 {
+        s.lo = s.odds;
+    } else {
+        s.hi = s.odds;
+    }
+    // The square of what is left is then below 2^-59.
+    if f64_abs(change) * (1.0 + width) < 1e-9 {
+        s.odds = s.odds + s.odds * change;
+        s.done = true;
+        return;
+    }
+    let next = s.odds * exp(change);
+    if next > s.lo && next < s.hi {
+        s.odds = next;
+    } else {
+        s.odds = f64_sqrt(s.lo) * f64_sqrt(s.hi);
+    }
+}
+
+fn seek(guess: f64) -> Seek {
+    let good = guess > 1e-290 && guess < 1e290;
+    Seek { odds: if good { guess } else { 1.0 }, lo: 1e-300, hi: 1e300, done: false }
+}
+
+pub fn likely_odds(t: &Totals, k: u64, guess: f64) -> f64 {
+    if t.low >= t.high {
+        return NAN;
+    }
+    if k <= t.low {
+        return 0.0;
+    }
+    if k >= t.high {
+        return INFINITY;
+    }
+    let mut s = seek(guess);
+    for _round in 0..ROUNDS {
+        let w = whole_of(&t, s.odds);
+        let gap = difference(difference(plain(k as% f64), plain(w.middle as% f64)), w.mean);
+        let change = pair_div(gap, w.variance).hi;
+        step(&mut s, change, f64_sqrt(w.variance.hi));
+        if s.done {
+            break;
+        }
+    }
+    s.odds
+}
+
+pub fn odds_with_tail(t: &Totals, k: u64, upper: bool, q: f64, guess: f64) -> f64 {
+    if upper && k <= t.low {
+        return 0.0;
+    }
+    if !upper && k >= t.high {
+        return INFINITY;
+    }
+    let mut s = seek(guess);
+    for _round in 0..ROUNDS {
+        let w = whole_of(&t, s.odds);
+        let p = tail_beside(&t, s.odds, &w, k, upper);
+        // How far `ln p` is from `ln q`.
+        let ratio = pair_div(difference(value(p), plain(q)), plain(q)).hi;
+        let gap = if f64_abs(ratio) < 0.5 { log1p(ratio) } else { logarithm(p) - ln(q) };
+        let slope = slope_of_ln(&t, s.odds, &w, k, upper, p);
+        step(&mut s, -(gap / slope), f64_sqrt(w.variance.hi));
+        if s.done {
+            break;
+        }
+    }
+    s.odds
+}
+
+/// The derivative of the logarithm of the tail `p` by the logarithm of the odds. That of the sum
+/// over a set of counts is its probability times how far the mean over the set lies from the
+/// mean of all.
+fn slope_of_ln(t: &Totals, odds: f64, w: &Whole, k: u64, upper: bool, p: Tail) -> f64 {
+    if if upper { k > w.middle } else { k < w.middle } {
+        return shift(&t, odds, &w, k, upper);
+    }
+    let next = if upper { k -% 1 } else { k +% 1 };
+    let rest = value(complement(p)).hi;
+    -shift(&t, odds, &w, next, !upper) * rest / value(p).hi
+}
+
+/// The mean of the counts from `k` away from the mode, less the mean of all.
+fn shift(t: &Totals, odds: f64, w: &Whole, k: u64, up: bool) -> f64 {
+    let s = outward(&t, odds, k, up);
+    let beyond = s.first.hi / s.zeroth.hi;
+    let from = (k as% i64 -% (w.middle as% i64)) as% f64;
+    from + (if up { beyond } else { -beyond }) - w.mean.hi
+}

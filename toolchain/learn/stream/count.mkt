@@ -1,0 +1,328 @@
+// A stream length rule stores a source, a scale and the bit pattern
+// of a signed offset. Lengths and statistics retain the full usize range.
+pub const HORIZON: u64 = 0;
+pub const NODES: u64 = 1;
+pub const EDGES: u64 = 2;
+pub const CONSTANT: u64 = 3;
+pub const FEATURE: u64 = 4;
+
+pub fn valid(rule: &[u64], fields: usize, graph: bool) -> bool {
+    if rule.len() != 3 || (rule[2] as% i64) == i64::MIN { return false; }
+    let source = rule[0];
+    if source == CONSTANT { return rule[1] == 0 && (rule[2] as% i64) >= 0; }
+    if source == EDGES && !graph { return false; }
+    if source >= FEATURE && source-FEATURE >= fields as u64 { return false; }
+    rule[1] >= 1 && rule[1] <= 4
+}
+
+fn magnitude(bias: i64) -> usize {
+    if bias < 0 { return (-bias) as usize; }
+    bias as usize
+}
+
+// Reject overflow before subtraction, even when the final answer
+// would fit. Negative offsets alone may saturate the length at zero.
+fn apply(value: usize, scale: usize, bias: i64) -> Option<usize> {
+    if scale != 0 && value > usize::MAX / scale { return None; }
+    let base = value * scale;
+    let shift = magnitude(bias);
+    if bias < 0 {
+        if base < shift { return Some(0usize); }
+        return Some(base - shift);
+    }
+    if shift > usize::MAX - base { return None; }
+    Some(base + shift)
+}
+
+fn dimensions(fields: usize, links: usize) -> bool {
+    if links == 0 { return fields > 0 && fields <= 8; }
+    links <= 2 && fields > 0 && fields <= 16
+}
+
+// The encoder checks topology and feature widths. Check the record
+// boundaries used here before slicing a graph or an entire forest.
+fn shape(input: &[u64], fields: usize, links: usize) -> bool {
+    if links != 0 { return input.len() > 0 && input.len() % (fields+links) == 0; }
+    if input.len() < 4 || input[0] == 0 || input[0] > 4096 || input[1] > 4096 { return false; }
+    input.len() == 4 + (input[0] as usize) + 2*(input[1] as usize)
+}
+
+fn statistic(source: u64, input: &[u64], fields: usize, links: usize,
+             horizon: Option<usize>) -> Option<usize> {
+    if source == HORIZON { return horizon; }
+    if source == CONSTANT { return Some(0usize); }
+    if source == EDGES { return Some(input[1] as usize); }
+    let stride = fields + links;
+    let n = if links == 0 { input[0] as usize } else { input.len() / stride };
+    if source == NODES { return Some(n); }
+    let column = (source - FEATURE) as usize;
+    let mut sum = 0usize;
+    if links == 0 {
+        // At most 4096 byte values in a packed graph column.
+        let shift = (8 * column) as u32;
+        for i in 0usize..n { sum += ((input[4+i] >> shift) & 255) as usize; }
+    } else {
+        for i in 0usize..n {
+            let x = input[i*stride + column] as% i64;
+            if x < 0 || (x as usize) > usize::MAX - sum { return None; }
+            sum += x as usize;
+        }
+    }
+    Some(sum)
+}
+
+pub fn predict(rule: &[u64], input: &[u64], fields: usize, links: usize,
+               horizon: Option<usize>) -> Option<usize> {
+    if !dimensions(fields,links) || !valid(&rule,fields,links == 0)
+        || !shape(&input,fields,links) { return None; }
+    let x = statistic(rule[0],&input,fields,links,horizon)?;
+    apply(x,rule[1] as usize,rule[2] as% i64)
+}
+
+fn aligned(inputs: &[u64], spans: &[usize], fields: usize, links: usize) -> bool {
+    if links == 0 {
+        if spans[0] != 0 { return false; }
+        for i in 0usize..spans.len() {
+            let end = if i+1 == spans.len() { inputs.len() } else { spans[i+1] };
+            if end <= spans[i] || end > inputs.len() || !shape(&inputs[spans[i]..end],fields,links) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !shape(&inputs,fields,links) || spans[spans.len()-1] != inputs.len()/(fields+links)-1 {
+        return false;
+    }
+    for i in 1usize..spans.len() { if spans[i] <= spans[i-1] { return false; } }
+    true
+}
+
+fn observed(source: u64, inputs: &[u64], spans: &[usize], horizons: &[usize],
+            fields: usize, links: usize, i: usize) -> Option<usize> {
+    if source == HORIZON { return Some(horizons[i]); }
+    if links == 0 {
+        let end = if i+1 == spans.len() { inputs.len() } else { spans[i+1] };
+        return statistic(source,&inputs[spans[i]..end],fields,links,None);
+    }
+    let start = if i == 0 { 0usize } else { spans[i-1]+1 };
+    let stride = fields + links;
+    statistic(source,&inputs[start*stride..(spans[i]+1)*stride],fields,links,None)
+}
+
+// The first positive example fixes all four possible offsets. Test
+// all surviving scales together to avoid rescanning long feature rows.
+// i64::MIN, excluded by valid(), marks an eliminated candidate.
+fn consider(source: u64, inputs: &[u64], spans: &[usize], lengths: &[usize], horizons: &[usize],
+            fields: usize, links: usize, positive: usize, best: &mut [u64]) -> Option<()> {
+    let x = observed(source,&inputs,&spans,&horizons,fields,links,positive)?;
+    let absent = i64::MIN as% u64;
+    let mut biases = [absent;4];
+    let mut live = 0usize;
+    for scale in 1usize..5 {
+        if x > usize::MAX / scale { break; }
+        let offset = (lengths[positive] as i128) - ((x*scale) as i128);
+        if offset <= i64::MIN as i128 || offset > i64::MAX as i128 { continue; }
+        biases[scale-1] = (offset as i64) as% u64;
+        live += 1;
+    }
+    for i in 0usize..lengths.len() {
+        if live == 0 { return None; }
+        if i == positive { continue; }
+        let value = observed(source,&inputs,&spans,&horizons,fields,links,i)?;
+        for j in 0usize..4 {
+            if biases[j] != absent && apply(value,j+1,biases[j] as% i64) != Some(lengths[i]) {
+                biases[j] = absent;
+                live -= 1;
+            }
+        }
+    }
+    for j in 0usize..4 {
+        if biases[j] == absent { continue; }
+        let cost = magnitude(biases[j] as% i64);
+        let prior = magnitude(best[2] as% i64);
+        if best[0] == CONSTANT || cost < prior || (cost == prior && j+1 < best[1] as usize) {
+            best[0] = source;
+            best[1] = (j+1) as u64;
+            best[2] = biases[j];
+        }
+    }
+    Some(())
+}
+
+// Graph spans are start offsets. Forest spans are inclusive root indices.
+// Prefer a constant on uniform data. Otherwise rank by absolute offset,
+// then scale, then source order (horizon, nodes, edges, feature columns).
+pub fn learn(inputs: &[u64], spans: &[usize], lengths: &[usize], horizons: &[usize],
+             fields: usize, links: usize, out: &mut [u64]) -> bool {
+    if out.len() != 3 || !dimensions(fields,links) || spans.len() == 0 || spans.len() != lengths.len()
+        || (horizons.len() != 0 && horizons.len() != spans.len())
+        || !aligned(&inputs,&spans,fields,links) { return false; }
+    let mut positive = 0usize;
+    let mut uniform = true;
+    for i in 0usize..lengths.len() {
+        if lengths[i] != lengths[0] { uniform = false; }
+        if lengths[positive] == 0 { positive = i; }
+    }
+    let mut best = [CONSTANT,0,0];
+    if uniform {
+        if lengths[0] > i64::MAX as usize { return false; }
+        best[2] = lengths[0] as u64;
+    } else {
+        for source in 0u64..(FEATURE + (fields as u64)) {
+            if source == CONSTANT || (source == HORIZON && horizons.len() == 0)
+                || (source == EDGES && links != 0) { continue; }
+            let candidate = consider(source,&inputs,&spans,&lengths,&horizons,fields,links,positive,&mut best);
+            if best[1] == 1 && best[2] == 0 { break; }
+        }
+        if best[0] == CONSTANT { return false; }
+    }
+    for i in 0usize..3 { out[i] = best[i]; }
+    true
+}
+
+#[test]
+fn checked_horizon_and_signed_offset() {
+    let m = u64::MAX;
+    let inputs = [6u64,m,6,m,6,m,6,m,6,m];
+    let roots = [0usize,1,2,3,4];
+    let horizons = [0usize,1,2,5,7];
+    let lengths = [0usize,0,2,11,17];
+    let mut rule = [0u64;3];
+    assert learn(&inputs,&roots,&lengths,&horizons,1,1,&mut rule);
+    assert rule[0] == HORIZON && rule[1] == 3 && (rule[2] as% i64) == -4;
+    assert predict(&rule,&inputs[0..2],1,1,None) == None;
+    assert predict(&rule,&inputs[0..2],1,1,Some(1usize)) == Some(0usize);
+    assert predict(&rule,&inputs[0..2],1,1,Some(99usize)) == Some(293usize);
+    // Even an overflow that subtraction would conceal is rejected.
+    assert predict(&rule,&inputs[0..2],1,1,Some(usize::MAX/3+1)) == None;
+    let plus = [HORIZON,1,7];
+    assert predict(&plus,&inputs[0..2],1,1,Some(usize::MAX-7)) == Some(usize::MAX);
+    assert predict(&plus,&inputs[0..2],1,1,Some(usize::MAX-6)) == None;
+}
+
+#[test]
+fn full_machine_counts() {
+    let graphs = [1u64,0,0,0,6, 1,0,0,0,6];
+    let spans = [0usize,5];
+    let huge = [0usize,usize::MAX];
+    let mut rule = [0u64;3];
+    assert learn(&graphs,&spans,&huge,&huge,1,0,&mut rule);
+    assert rule[0] == HORIZON && rule[1] == 1 && rule[2] == 0;
+    assert predict(&rule,&graphs[0..5],1,0,Some(usize::MAX)) == Some(usize::MAX);
+    let shifted = [0usize,usize::MAX-1];
+    assert learn(&graphs,&spans,&shifted,&huge,1,0,&mut rule);
+    assert rule[0] == HORIZON && rule[1] == 1 && (rule[2] as% i64) == -1;
+    let mut boundary = [0usize;2];
+    boundary[0] = usize::MAX/2+2;
+    boundary[1] = usize::MAX/2+3;
+    let small = [1usize,2];
+    // This difference is exactly i64::MIN, outside the legal range.
+    assert !learn(&graphs,&spans,&small,&boundary,1,0,&mut rule);
+    let mut repeated = [0usize;2];
+    repeated[0] = usize::MAX;
+    repeated[1] = usize::MAX;
+    assert !learn(&graphs,&spans,&repeated,&huge,1,0,&mut rule);
+}
+
+#[test]
+fn graph_statistics_are_raw() {
+    let inputs = [1u64,0,0,0,0,
+                  2,2,0,0,1,1,0,0,0,0,
+                  3,1,0,0,7,7,7,0,0,
+                  5,4,0,0,4,4,4,4,4,0,0,0,0,0,0,0,0];
+    let spans = [0usize,5,15,24];
+    let nodes = [1usize,2,3,5];
+    let edges = [0usize,2,1,4];
+    let sums = [0usize,2,21,20];
+    let mut rule = [0u64;3];
+    let mut g = [255u64;318];
+    g[0] = 300;
+    g[1] = 7;
+    g[2] = 0;
+    g[3] = 0;
+    for j in 304usize..318 { g[j] = 0; }
+    assert learn(&inputs,&spans,&nodes,&spans[0..0],1,0,&mut rule);
+    assert rule[0] == NODES && predict(&rule,&g,1,0,None) == Some(300usize);
+    assert learn(&inputs,&spans,&edges,&spans[0..0],1,0,&mut rule);
+    assert rule[0] == EDGES && predict(&rule,&g,1,0,None) == Some(7usize);
+    assert learn(&inputs,&spans,&sums,&spans[0..0],1,0,&mut rule);
+    assert rule[0] == FEATURE && predict(&rule,&g,1,0,None) == Some(76500usize);
+    let high = [FEATURE+7,1,0];
+    let byte = [1u64,0,0,0,(19u64 << 56)+7];
+    assert predict(&high,&byte,8,0,None) == Some(19usize);
+}
+
+#[test]
+fn tree_statistics_reset_at_absolute_roots() {
+    let m = u64::MAX;
+    let inputs = [1u64,0,m,m, 1,2,m,m, 0,4,1,m, 1,1,m,m];
+    let roots = [0usize,2,3];
+    let lengths = [0usize,6,1];
+    let mut rule = [0u64;3];
+    assert learn(&inputs,&roots,&lengths,&roots[0..0],2,2,&mut rule);
+    assert rule[0] == FEATURE+1 && rule[1] == 1 && rule[2] == 0;
+    let large = [7u64,70000,m,m];
+    let negative = [9u64,(-3i64) as% u64,m,m];
+    assert predict(&rule,&large,2,2,None) == Some(70000usize);
+    assert predict(&rule,&negative,2,2,None) == None;
+    let sizes = [1usize,2,1];
+    assert learn(&inputs,&roots,&sizes,&roots[0..0],2,2,&mut rule);
+    assert rule[0] == NODES && rule[1] == 1 && rule[2] == 0;
+    // A negative payload rules out its column, leaving the second
+    // feature eligible on the same three trees.
+    let signed = [0u64,0,m,m, 7,2,m,m, m,4,1,m, 1,1,m,m];
+    assert learn(&signed,&roots,&lengths,&roots[0..0],2,2,&mut rule);
+    assert rule[0] == FEATURE+1;
+}
+
+#[test]
+fn constants_then_complexity_then_source_order() {
+    // The horizon and vertex count agree. The feature sums are twice
+    // those values, so a matching feature saves a factor of two.
+    let graphs = [1u64,0,0,0,2, 2,0,0,0,2,2];
+    let spans = [0usize,5];
+    let horizons = [1usize,2];
+    let mut rule = [0u64;3];
+    assert learn(&graphs,&spans,&horizons,&horizons,1,0,&mut rule);
+    assert rule[0] == HORIZON;
+    let shifted = [3usize,5];
+    assert learn(&graphs,&spans,&shifted,&horizons,1,0,&mut rule);
+    assert rule[0] == FEATURE && rule[1] == 1 && rule[2] == 1;
+    let zero = [0usize;2];
+    assert learn(&graphs,&spans,&zero,&zero,1,0,&mut rule);
+    assert rule[0] == CONSTANT && rule[1] == 0 && rule[2] == 0;
+    let fixed = [513usize;2];
+    assert learn(&graphs,&spans,&fixed,&fixed,1,0,&mut rule);
+    assert rule[0] == CONSTANT && rule[1] == 0 && rule[2] == 513;
+    assert predict(&rule,&graphs[0..5],1,0,None) == Some(513usize);
+}
+
+#[test]
+fn malformed_rules_and_unmatched_counts() {
+    let mut rule = [NODES,1,0];
+    rule[1] = 0;
+    assert !valid(&rule,1,true);
+    rule[1] = 5;
+    assert !valid(&rule,1,true);
+    rule[1] = 1;
+    rule[2] = i64::MIN as% u64;
+    assert !valid(&rule,1,true);
+    rule[2] = 0;
+    rule[0] = EDGES;
+    assert valid(&rule,1,true) && !valid(&rule,1,false);
+    rule[0] = FEATURE+1;
+    assert !valid(&rule,1,true) && !valid(&rule[0..2],2,false);
+    rule[0] = CONSTANT;
+    assert !valid(&rule,1,true);
+    rule[1] = 0;
+    rule[2] = u64::MAX;
+    assert !valid(&rule,1,false);
+    let graphs = [1u64,0,0,0,4, 1,0,0,0,4];
+    let spans = [0usize,5];
+    let lengths = [1usize,257];
+    let bad = [0usize,usize::MAX];
+    assert !learn(&graphs,&spans,&lengths,&spans[0..0],1,0,&mut rule);
+    assert !learn(&graphs,&spans,&lengths,&spans[0..1],1,0,&mut rule);
+    assert !learn(&graphs,&bad,&lengths,&lengths,1,0,&mut rule);
+    assert !learn(&graphs,&bad,&lengths,&lengths,1,1,&mut rule);
+}

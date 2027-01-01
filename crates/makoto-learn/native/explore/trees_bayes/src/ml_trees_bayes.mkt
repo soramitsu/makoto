@@ -1,0 +1,405 @@
+use ml_log::ln;
+use ml_matrix::{assemble, from_vec, is_valid};
+use ml_real::{INFINITY, NAN, TAU, is_finite, is_nan};
+use ml_sum::{Pair, accumulate, total};
+use ml_trees_classes::{all_known, check, column_at, log_shares, members, table, weights_at};
+use ml_trees_fixed::{even_mean, even_sum};
+use ml_vec::{filled, push, row_fits};
+
+fn put_squares(v: &[f64], mean: f64, out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < v.len() {
+            out[i] = (v[i] - mean) * (v[i] - mean);
+        }
+    }
+}
+
+/// The weighted mean of the squared deviations from `mean`.
+fn variance(v: &[f64], w: &[f64], mean: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let mut squares = filled(v.len(), 0.0)?;
+    put_squares(&v, mean, &mut squares);
+    even_mean(&squares, &w)
+}
+
+/// The largest variance of a column over all rows with a positive weight.
+fn largest_variance(x: &Matrix, weights: &[f64], rows: &[usize]) -> Result<f64, Error>
+    uses alloc
+{
+    let w = weights_at(&weights, &rows)?;
+    let mut top = 0.0;
+    for j in 0..x.cols {
+        let v = column_at(&x, j, &rows)?;
+        let m = even_mean(&v, &w)?;
+        let s = variance(&v, &w, m)?;
+        if s > top {
+            top = s;
+        }
+    }
+    Ok(top)
+}
+
+/// The rows with a positive weight.
+fn heavy(rows: usize, weights: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let same = filled(rows, 0usize)?;
+    members(&same, &weights, 0)
+}
+
+pub fn fit_gaussian(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    smoothing: f64,
+) -> Result<Gaussian, Error> {
+    check(&x, &labels, classes, &weights)?;
+    if !(smoothing >= 0.0) || !is_finite(smoothing) {
+        return Err(Error::Domain);
+    }
+    let every = heavy(x.rows, &weights)?;
+    let added = smoothing * largest_variance(&x, &weights, &every)?;
+    let mut means: Vec<f64> = vec_new();
+    let mut variances: Vec<f64> = vec_new();
+    for k in 0..classes {
+        let rows = members(&labels, &weights, k)?;
+        let w = weights_at(&weights, &rows)?;
+        for j in 0..x.cols {
+            let mut m = NAN;
+            let mut s = NAN;
+            if rows.len() > 0 {
+                let v = column_at(&x, j, &rows)?;
+                m = even_mean(&v, &w)?;
+                s = variance(&v, &w, m)? + added;
+                if !(s > 0.0) {
+                    return Err(Error::Domain);
+                }
+            }
+            push(&mut means, m)?;
+            push(&mut variances, s)?;
+        }
+    }
+    let mean = from_vec(means, classes, x.cols)?;
+    let spread = from_vec(variances, classes, x.cols)?;
+    let shares = log_shares(&labels, classes, &weights)?;
+    Ok(Gaussian { log_share: shares, mean: mean, variance: spread, added: added })
+}
+
+/// The score of a row for a class with the means `m` and the variances `v`.
+fn gaussian_score(share: f64, x: &[f64], m: &[f64], v: &[f64]) -> f64 {
+    if share == -INFINITY {
+        return share;
+    }
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for j in 0..x.len() {
+        if j < m.len() && j < v.len() {
+            let d = x[j] - m[j];
+            accumulate(&mut s, ln(TAU * v[j]));
+            accumulate(&mut s, d * d / v[j]);
+        }
+    }
+    share - total(s) / 2.0
+}
+
+/// Whether a table has a row for each class and as many columns as `x`, whose values are known.
+fn suits(t: &Matrix, x: &Matrix, classes: usize) -> bool
+    ensures result
+        ==> t.data.len() == classes * x.cols && x.data.len() == x.rows * x.cols && t.rows == classes
+{
+    is_valid(&t) && is_valid(&x) && t.rows == classes && t.cols == x.cols
+}
+
+pub fn gaussian_scores(m: &Gaussian, x: &Matrix) -> Result<Matrix, Error> {
+    let classes = m.log_share.len();
+    if !suits(&m.mean, &x, classes) || !suits(&m.variance, &x, classes) {
+        return Err(Error::Shape);
+    }
+    if !all_known(&x) {
+        return Err(Error::Domain);
+    }
+    let mut out = table(x.rows, classes)?;
+    put_gaussian(&m.log_share, &m.mean.data, &m.variance.data, &x.data, x.rows, x.cols, &mut out);
+    Ok(assemble(out, x.rows, classes))
+}
+
+fn put_gaussian(
+    share: &[f64],
+    mean: &[f64],
+    variance: &[f64],
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    out: &mut [f64],
+)
+    requires mean.len() == share.len() * cols && variance.len() == share.len() * cols
+    requires x.len() == rows * cols && out.len() == rows * share.len()
+    ensures out.len() == old(out).len()
+{
+    let classes = share.len();
+    for i in 0..rows
+        invariant out.len() == rows * classes
+        invariant out.len() == old(out).len()
+    {
+        for k in 0..classes
+            invariant out.len() == rows * classes
+            invariant out.len() == old(out).len()
+        {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(i as int, rows as int, classes as int);
+                row_fits(k as int, classes as int, cols as int);
+            }
+            out[i * classes + k] = gaussian_score(
+                share[k],
+                &x[i * cols..i * cols + cols],
+                &mean[k * cols..k * cols + cols],
+                &variance[k * cols..k * cols + cols],
+            );
+        }
+    }
+}
+
+fn any_negative(v: &[f64]) -> bool {
+    for i in 0..v.len() {
+        if v[i] < 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn put_products(v: &[f64], w: &[f64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < v.len() && i < w.len() {
+            out[i] = v[i] * w[i];
+        }
+    }
+}
+
+/// The weighted sum of a column.
+fn weighted_sum(v: &[f64], w: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut p = filled(v.len(), 0.0)?;
+    put_products(&v, &w, &mut p);
+    Ok(even_sum(&p))
+}
+
+/// The logarithms of the smoothed shares of the columns.
+fn add_rates(rates: &mut Vec<f64>, sums: &[f64], alpha: f64) -> Result<(), Error>
+    uses alloc
+{
+    let all = even_sum(&sums) + alpha * (sums.len() as% f64);
+    for j in 0..sums.len() {
+        push(&mut rates, ln((sums[j] + alpha) / all))?;
+    }
+    Ok(())
+}
+
+pub fn fit_multinomial(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    alpha: f64,
+) -> Result<Multinomial, Error> {
+    check(&x, &labels, classes, &weights)?;
+    if !(alpha > 0.0) || !is_finite(alpha) || any_negative(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut rates: Vec<f64> = vec_new();
+    for k in 0..classes {
+        let rows = members(&labels, &weights, k)?;
+        let w = weights_at(&weights, &rows)?;
+        let mut sums: Vec<f64> = vec_new();
+        for j in 0..x.cols {
+            let v = column_at(&x, j, &rows)?;
+            push(&mut sums, weighted_sum(&v, &w)?)?;
+        }
+        add_rates(&mut rates, &sums, alpha)?;
+    }
+    let rate = from_vec(rates, classes, x.cols)?;
+    let shares = log_shares(&labels, classes, &weights)?;
+    Ok(Multinomial { log_share: shares, log_rate: rate })
+}
+
+/// `share` plus the sum of `x[j] a[j]`.
+fn linear_score(share: f64, x: &[f64], a: &[f64]) -> f64 {
+    if share == -INFINITY {
+        return share;
+    }
+    let mut s = Pair { hi: share, lo: 0.0 };
+    for j in 0..x.len() {
+        if j < a.len() {
+            accumulate(&mut s, x[j] * a[j]);
+        }
+    }
+    total(s)
+}
+
+pub fn multinomial_scores(m: &Multinomial, x: &Matrix) -> Result<Matrix, Error> {
+    let classes = m.log_share.len();
+    if !suits(&m.log_rate, &x, classes) {
+        return Err(Error::Shape);
+    }
+    if !all_known(&x) || any_negative(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut out = table(x.rows, classes)?;
+    put_multinomial(&m.log_share, &m.log_rate.data, &x.data, x.rows, x.cols, &mut out);
+    Ok(assemble(out, x.rows, classes))
+}
+
+fn put_multinomial(
+    share: &[f64],
+    rate: &[f64],
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    out: &mut [f64],
+)
+    requires rate.len() == share.len() * cols
+    requires x.len() == rows * cols && out.len() == rows * share.len()
+    ensures out.len() == old(out).len()
+{
+    let classes = share.len();
+    for i in 0..rows
+        invariant out.len() == rows * classes
+        invariant out.len() == old(out).len()
+    {
+        for k in 0..classes
+            invariant out.len() == rows * classes
+            invariant out.len() == old(out).len()
+        {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(i as int, rows as int, classes as int);
+                row_fits(k as int, classes as int, cols as int);
+            }
+            out[i * classes + k] = linear_score(
+                share[k],
+                &x[i * cols..i * cols + cols],
+                &rate[k * cols..k * cols + cols],
+            );
+        }
+    }
+}
+
+/// Turn values into 1 above the threshold and 0 elsewhere.
+fn mark(v: &mut [f64], threshold: f64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        v[i] = if v[i] > threshold { 1.0 } else { 0.0 };
+    }
+}
+
+pub fn fit_bernoulli(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    alpha: f64,
+    threshold: f64,
+) -> Result<Bernoulli, Error> {
+    check(&x, &labels, classes, &weights)?;
+    if !(alpha > 0.0) || !is_finite(alpha) || is_nan(threshold) {
+        return Err(Error::Domain);
+    }
+    let mut above: Vec<f64> = vec_new();
+    let mut below: Vec<f64> = vec_new();
+    for k in 0..classes {
+        let rows = members(&labels, &weights, k)?;
+        let w = weights_at(&weights, &rows)?;
+        let all = even_sum(&w);
+        for j in 0..x.cols {
+            let mut v = column_at(&x, j, &rows)?;
+            mark(&mut v, threshold);
+            let n = weighted_sum(&v, &w)?;
+            push(&mut above, ln((n + alpha) / (all + 2.0 * alpha)))?;
+            push(&mut below, ln((all - n + alpha) / (all + 2.0 * alpha)))?;
+        }
+    }
+    let up = from_vec(above, classes, x.cols)?;
+    let down = from_vec(below, classes, x.cols)?;
+    let shares = log_shares(&labels, classes, &weights)?;
+    Ok(Bernoulli { log_share: shares, log_above: up, log_below: down, threshold: threshold })
+}
+
+fn bernoulli_score(share: f64, x: &[f64], above: &[f64], below: &[f64], threshold: f64) -> f64 {
+    if share == -INFINITY {
+        return share;
+    }
+    let mut s = Pair { hi: share, lo: 0.0 };
+    for j in 0..x.len() {
+        if j < above.len() && j < below.len() {
+            accumulate(&mut s, if x[j] > threshold { above[j] } else { below[j] });
+        }
+    }
+    total(s)
+}
+
+pub fn bernoulli_scores(m: &Bernoulli, x: &Matrix) -> Result<Matrix, Error> {
+    let classes = m.log_share.len();
+    if !suits(&m.log_above, &x, classes) || !suits(&m.log_below, &x, classes) {
+        return Err(Error::Shape);
+    }
+    if !all_known(&x) {
+        return Err(Error::Domain);
+    }
+    let mut out = table(x.rows, classes)?;
+    put_bernoulli(
+        &m.log_share,
+        &m.log_above.data,
+        &m.log_below.data,
+        m.threshold,
+        &x.data,
+        x.rows,
+        x.cols,
+        &mut out,
+    );
+    Ok(assemble(out, x.rows, classes))
+}
+
+fn put_bernoulli(
+    share: &[f64],
+    above: &[f64],
+    below: &[f64],
+    threshold: f64,
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    out: &mut [f64],
+)
+    requires above.len() == share.len() * cols && below.len() == share.len() * cols
+    requires x.len() == rows * cols && out.len() == rows * share.len()
+    ensures out.len() == old(out).len()
+{
+    let classes = share.len();
+    for i in 0..rows
+        invariant out.len() == rows * classes
+        invariant out.len() == old(out).len()
+    {
+        for k in 0..classes
+            invariant out.len() == rows * classes
+            invariant out.len() == old(out).len()
+        {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(i as int, rows as int, classes as int);
+                row_fits(k as int, classes as int, cols as int);
+            }
+            out[i * classes + k] = bernoulli_score(
+                share[k],
+                &x[i * cols..i * cols + cols],
+                &above[k * cols..k * cols + cols],
+                &below[k * cols..k * cols + cols],
+                threshold,
+            );
+        }
+    }
+}

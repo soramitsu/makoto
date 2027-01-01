@@ -1,0 +1,456 @@
+use std::csv::field;
+use std::bytes::equal;
+
+pub const SCORED: usize = 0;
+pub const EXAMPLES: usize = 1;
+pub const PRACTICE: usize = 2;
+
+struct Layout {
+    width: usize,
+    order: [u8;8],
+}
+
+fn column(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"id") { return Some(0usize); }
+    if equal(&name,b"starting_values") { return Some(1usize); }
+    if equal(&name,b"targets") { return Some(2usize); }
+    if equal(&name,b"value_limit") { return Some(3usize); }
+    if equal(&name,b"registers") { return Some(4usize); }
+    if equal(&name,b"family") { return Some(5usize); }
+    if equal(&name,b"design_tier") { return Some(6usize); }
+    if equal(&name,b"lower_bound") { return Some(7usize); }
+    None
+}
+
+fn identifier(id: &[u8], mode: usize) -> Option<usize> {
+    if mode == PRACTICE {
+        if id.len() != 13 || !equal(&id[0..9],b"practice_") { return None; }
+    } else if mode == EXAMPLES {
+        if id.len() != 12 || !equal(&id[0..8],b"example_") { return None; }
+    } else if mode == SCORED {
+        if id.len() != 11 || !equal(&id[0..7],b"scored_") { return None; }
+    } else { return None; }
+    let k = std::decimal::parse_u64(&id[id.len()-4..id.len()])? as usize;
+    if k == 0 || k > 1000 || (mode == PRACTICE && k > 200) { return None; }
+    Some(k)
+}
+
+// One-based subscripts are the numeric ID suffixes. The table stores
+// source offsets, so the verifier accepts answers in any row order.
+fn index(data: &[u8], puzzles: bool, mode: usize, offsets: &mut [u64],
+         layout: &mut Layout) -> Option<usize> {
+    let mut count = 0usize;
+    if puzzles { layout.width = if mode == PRACTICE { 8usize } else { 5usize }; }
+    let mut seen = [0u8;8];
+    let mut pos = 0usize;
+    for i in 0usize..layout.width {
+        let cell = field(&data,pos)?;
+        if cell.last != (i == layout.width-1) { return None; }
+        if puzzles {
+            let col = column(&data[cell.start..cell.end])?;
+            if seen[col] != 0 || (mode != PRACTICE && col != i) { return None; }
+            layout.order[i] = col as u8;
+            seen[col] = 1;
+        } else {
+            if i == 0 && !equal(&data[cell.start..cell.end],b"id") { return None; }
+            if i == 1 && !equal(&data[cell.start..cell.end],b"program") { return None; }
+            layout.order[i] = i as u8;
+        }
+        pos = cell.next;
+    }
+    while pos < data.len() {
+        let row = pos;
+        for j in 0usize..layout.width {
+            let next = field(&data,pos)?;
+            if next.last != (j == layout.width-1) { return None; }
+            if layout.order[j] == 0 {
+                let k = identifier(&data[next.start..next.end],mode)?;
+                if offsets[k] != 0 { return None; }
+                offsets[k] = row as u64;
+                count += 1;
+            }
+            pos = next.next;
+        }
+    }
+    if count == 0 || (mode == SCORED && count != 1000) ||
+       (mode == PRACTICE && count != 200) { return None; }
+    Some(count)
+}
+
+fn family(name: &[u8]) -> bool {
+    equal(&name,b"independent") || equal(&name,b"shared") || equal(&name,b"multiplicative") ||
+        equal(&name,b"mixed") || equal(&name,b"tiny")
+}
+
+fn tier(name: &[u8]) -> bool {
+    equal(&name,b"easy") || equal(&name,b"medium") || equal(&name,b"hard")
+}
+
+struct Puzzle {
+    from: usize, to: usize, n: usize, m: usize, limit: u64,
+}
+
+fn parse(data: &[u8], offset: usize, layout: &Layout, start: &mut [u64],
+         targets: &mut [u64]) -> Option<Puzzle> {
+    let mut p = Puzzle { from: 0, to: 0, n: 0, m: 0, limit: 0 };
+    let mut pos = offset;
+    let mut lower = 0u64;
+    for j in 0usize..layout.width {
+        let cell = field(&data,pos)?;
+        let col = layout.order[j];
+        if col == 0 { p.from = cell.start; p.to = cell.end; }
+        if col == 1 { p.n = wire::numbers(&data[cell.start..cell.end],&mut start)?; }
+        if col == 2 { p.m = wire::numbers(&data[cell.start..cell.end],&mut targets)?; }
+        if col == 3 { p.limit = std::decimal::canonical_u64(&data[cell.start..cell.end])?; }
+        if col == 4 && !equal(&data[cell.start..cell.end],b"48") { return None; }
+        if col == 5 && !family(&data[cell.start..cell.end]) { return None; }
+        if col == 6 && !tier(&data[cell.start..cell.end]) { return None; }
+        if col == 7 { lower = std::decimal::canonical_u64(&data[cell.start..cell.end])?; }
+        pos = cell.next;
+    }
+    if layout.width == 8 && lower != replay::missing(&start[0..p.n],&targets[0..p.m]) as u64 {
+        return None;
+    }
+    Some(p)
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) -> bool uses alloc {
+    if !vec_try_reserve(&mut out,data.len()) { return false; }
+    vec_extend_from_slice(&mut out,&data);
+    true
+}
+
+pub const ORDINARY: usize = 0;
+pub const INDEXED: usize = 1;
+pub const BASIS: usize = 2;
+pub const LINKS: usize = 3;
+pub const BANK: usize = 4;
+pub const ROUTE: usize = 5;
+pub const FUSE: usize = 6;
+pub const WEAVE: usize = 7;
+pub const BLEND: usize = 8;
+pub const SPRINT: usize = 9;
+pub const EIGHT: usize = 10;
+pub const SPLICE: usize = 11;
+pub const DUO: usize = 12;
+pub const RELAY: usize = 13;
+pub const SCATTER: usize = 14;
+pub const MIX: usize = 15;
+pub const STREAM: usize = 16;
+pub const STRIDE: usize = 17;
+pub const SPAN: usize = 18;
+pub const BRIDGE: usize = 19;
+pub const FOREST: usize = 20;
+pub const ORBIT: usize = 21;
+pub const SCOUT: usize = 22;
+pub const PIVOT: usize = 23;
+
+fn process(data: &[u8], answer: &[u8], mode: usize, verify: bool, strategy: usize,
+           out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut puzzles = [0u64;1001];
+    let mut programs = [0u64;1001];
+    let mut layout = Layout { width: 2, order: [0u8;8] };
+    let count = index(&data,true,mode,&mut puzzles,&mut layout)?;
+    if verify {
+        let mut output_layout = Layout { width: 2, order: [0u8;8] };
+        let rows = index(&answer,false,mode,&mut programs,&mut output_layout)?;
+        if rows != count { return None; }
+    } else if !add(&mut out,b"id,program\n") { return None; }
+    let mut start = [0u64;48];
+    let mut targets = [0u64;4144];
+    let mut raw = [0u8;16384];
+    let mut total = 0usize;
+    for k in 1usize..1001 {
+        if puzzles[k] == 0 { continue; }
+        let p = parse(&data,puzzles[k] as usize,&layout,&mut start,&mut targets)?;
+        if verify {
+            if programs[k] == 0 { return None; }
+            let entry = field(&answer,programs[k] as usize)?;
+            let body = field(&answer,entry.next)?;
+            if body.end-body.start > 262144 { return None; }
+            let text = std::csv::value(&answer,body)?;
+            let size = wire::decode(&text,&mut raw)?;
+            let cost = replay::score(&start[0..p.n],&targets[0..p.m],p.limit,&raw[0..size])?;
+            total += cost;
+        } else {
+            // Keep the verified binary incumbent unless another setting
+            // beats it. Only the exact missing-target bound can stop early.
+            let mut cost = 0usize;
+            if strategy == PIVOT {
+                cost = forest::pivot(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == SCOUT {
+                cost = forest::compare(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == ORBIT {
+                cost = forest::orbit(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == BRIDGE || strategy == FOREST {
+                let budget = if strategy == BRIDGE { 1usize } else { 4usize };
+                cost = forest::solve(&start[0..p.n],&targets[0..p.m],p.limit,budget,&mut raw)?;
+            } else if strategy == STRIDE || strategy == SPAN {
+                cost = stride::solve(&start[0..p.n],&targets[0..p.m],p.limit,strategy == SPAN,&mut raw)?;
+            } else if strategy == STREAM {
+                let choice = scatter::expanded(&start[0..p.n],&targets[0..p.m],p.limit,2,&mut raw)?;
+                cost = choice[0];
+            } else if strategy == MIX {
+                let choice = scatter::expanded(&start[0..p.n],&targets[0..p.m],p.limit,3,&mut raw)?;
+                cost = choice[0];
+            } else if strategy == SCATTER {
+                let choice = scatter::solve(&start[0..p.n],&targets[0..p.m],p.limit,3,&mut raw)?;
+                cost = choice[0];
+            } else if strategy == DUO || strategy == RELAY {
+                let extra = if strategy == RELAY { 2usize } else { 0usize };
+                let choice = relay::solve(&start[0..p.n],&targets[0..p.m],p.limit,extra,&mut raw)?;
+                cost = choice[2];
+            } else if strategy == SPLICE {
+                cost = sprint::run_sweep(&start[0..p.n],&targets[0..p.m],p.limit,true,2,&mut raw)?;
+            } else if strategy == EIGHT {
+                cost = sprint::sweep(&start[0..p.n],&targets[0..p.m],p.limit,false,&mut raw)?;
+            } else if strategy == SPRINT {
+                cost = sprint::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == BLEND {
+                cost = blend::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == WEAVE {
+                cost = weave::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == FUSE {
+                cost = fuse::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == ROUTE {
+                cost = route::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == BANK {
+                cost = bank::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == LINKS {
+                cost = links::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == BASIS {
+                cost = basis::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == INDEXED {
+                cost = portfolio::solve(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else {
+                let chosen = search::file(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+                cost = chosen.best;
+            }
+            let text = wire::cell(&raw[0..4*cost])?;
+            if !add(&mut out,&data[p.from..p.to]) || !add(&mut out,b",") ||
+               !add(&mut out,&text) || !add(&mut out,b"\n") { return None; }
+            total += cost;
+        }
+    }
+    Some(total)
+}
+
+pub fn check(data: &[u8], answer: &[u8], mode: usize) -> Option<usize> uses alloc {
+    let mut unused: Vec<u8> = vec_new();
+    process(&data,&answer,mode,true,ORDINARY,&mut unused)
+}
+
+pub fn solve(data: &[u8], out: &mut Vec<u8>, mode: usize) -> Option<usize> uses alloc {
+    generate(&data,&mut out,mode,ORDINARY)
+}
+
+pub fn generate(data: &[u8], out: &mut Vec<u8>, mode: usize, strategy: usize) -> Option<usize> uses alloc {
+    if strategy > PIVOT { return None; }
+    let total = process(&data,b"",mode,false,strategy,&mut out)?;
+    let replayed = check(&data,&out,mode)?;
+    if replayed != total { return None; }
+    Some(total)
+}
+
+// Example IDs only. Trace uses one-based digits so that the initial
+// zero-based probe 0 remains visible even in an integer column.
+pub fn budget(data: &[u8], out: &mut Vec<u8>, policy: usize) -> Option<usize> uses io, alloc {
+    let mut puzzles = [0u64;1001];
+    let mut layout = Layout { width: 2, order: [0u8;8] };
+    if policy > 14 { return None; }
+    let mut points: Vec<u64> = vec_new();
+    let mut savings: Vec<u64> = vec_new();
+    let count = index(&data,true,EXAMPLES,&mut puzzles,&mut layout)?;
+    if count == 0 || !add(&mut out,b"id,program\n") { return None; }
+    let mut start = [0u64;48];
+    let mut targets = [0u64;4144];
+    let mut raw = [0u8;16384];
+    let mut total = 0usize;
+    for k in 1usize..1001 {
+        if puzzles[k] == 0 { continue; }
+        let p = parse(&data,puzzles[k] as usize,&layout,&mut start,&mut targets)?;
+        let mut trace = [0usize;28];
+        let cost = if policy >= 7 {
+            forest::refine(&start[0..p.n],&targets[0..p.m],p.limit,policy,k,&mut points,&mut savings,&mut trace,&mut raw)?
+        } else {
+            forest::assess(&start[0..p.n],&targets[0..p.m],p.limit,policy,k,&mut trace,&mut raw)?
+        };
+        let text = wire::cell(&raw[0..4*cost])?;
+        if !add(&mut out,&data[p.from..p.to]) || !add(&mut out,b",") ||
+           !add(&mut out,&text) || !add(&mut out,b"\n") { return None; }
+        if policy >= 6 && trace[0] > 0 {
+            for i in 0usize..8 {
+                print_str("probe,"); print_uint(k as u64); print_str(","); print_uint((i+1) as u64);
+                for j in 0usize..3 { print_str(","); print_uint(trace[4+3*i+j] as u64); }
+                print_str("\n");
+            }
+        }
+        print_str("row,"); print_uint(k as u64);
+        for j in 0usize..4 { print_str(","); print_uint(trace[j] as u64); }
+        print_str(","); print_uint(cost as u64); print_str("\n");
+        total += cost;
+    }
+    if check(&data,&out,EXAMPLES)? != total { return None; }
+    Some(total)
+}
+
+#[test]
+fn toy_round_trip_and_private_id_boundaries() uses alloc {
+    let data = b"id,starting_values,targets,value_limit,registers\r\nexample_0001,[3],\"[1, 2, 5, 8]\",9,48\r\n";
+    let mut out: Vec<u8> = vec_new();
+    assert solve(&data,&mut out,EXAMPLES) == Some(4usize);
+    let mut alternative: Vec<u8> = vec_new();
+    assert generate(&data,&mut alternative,EXAMPLES,PIVOT+1) == None;
+    for style in BRIDGE..PIVOT+1 {
+        let mut tree_answer: Vec<u8> = vec_new();
+        assert generate(&data,&mut tree_answer,EXAMPLES,style) == Some(4usize);
+        assert check(&data,&tree_answer,EXAMPLES) == Some(4usize);
+    }
+    let mut span_answer: Vec<u8> = vec_new();
+    assert generate(&data,&mut span_answer,EXAMPLES,SPAN) == Some(4usize);
+    assert check(&data,&span_answer,EXAMPLES) == Some(4usize);
+    let mut stride_answer: Vec<u8> = vec_new();
+    assert generate(&data,&mut stride_answer,EXAMPLES,STRIDE) == Some(4usize);
+    assert check(&data,&stride_answer,EXAMPLES) == Some(4usize);
+    let mut stream_answer: Vec<u8> = vec_new();
+    assert generate(&data,&mut stream_answer,EXAMPLES,STREAM) == Some(4usize);
+    assert check(&data,&stream_answer,EXAMPLES) == Some(4usize);
+    let mut mix_answer: Vec<u8> = vec_new();
+    assert generate(&data,&mut mix_answer,EXAMPLES,MIX) == Some(4usize);
+    assert check(&data,&mix_answer,EXAMPLES) == Some(4usize);
+    let mut scatter_answer: Vec<u8> = vec_new();
+    assert generate(&data,&mut scatter_answer,EXAMPLES,SCATTER) == Some(4usize);
+    assert check(&data,&scatter_answer,EXAMPLES) == Some(4usize);
+    let mut chosen: Vec<u8> = vec_new();
+    assert generate(&data,&mut chosen,EXAMPLES,DUO) == Some(4usize);
+    assert check(&data,&chosen,EXAMPLES) == Some(4usize);
+    let mut revised: Vec<u8> = vec_new();
+    assert generate(&data,&mut revised,EXAMPLES,RELAY) == Some(4usize);
+    assert check(&data,&revised,EXAMPLES) == Some(4usize);
+    let mut variant: Vec<u8> = vec_new();
+    assert generate(&data,&mut variant,EXAMPLES,SPLICE) == Some(4usize);
+    assert check(&data,&variant,EXAMPLES) == Some(4usize);
+    let mut short: Vec<u8> = vec_new();
+    assert generate(&data,&mut short,EXAMPLES,EIGHT) == Some(4usize);
+    assert check(&data,&short,EXAMPLES) == Some(4usize);
+    let mut quick: Vec<u8> = vec_new();
+    assert generate(&data,&mut quick,EXAMPLES,SPRINT) == Some(4usize);
+    assert check(&data,&quick,EXAMPLES) == Some(4usize);
+    let mut blended: Vec<u8> = vec_new();
+    assert generate(&data,&mut blended,EXAMPLES,BLEND) == Some(4usize);
+    assert check(&data,&blended,EXAMPLES) == Some(4usize);
+    let mut woven: Vec<u8> = vec_new();
+    assert generate(&data,&mut woven,EXAMPLES,WEAVE) == Some(4usize);
+    assert check(&data,&woven,EXAMPLES) == Some(4usize);
+    let mut joined: Vec<u8> = vec_new();
+    assert generate(&data,&mut joined,EXAMPLES,FUSE) == Some(4usize);
+    assert check(&data,&joined,EXAMPLES) == Some(4usize);
+    let mut routed: Vec<u8> = vec_new();
+    assert generate(&data,&mut routed,EXAMPLES,ROUTE) == Some(4usize);
+    assert check(&data,&routed,EXAMPLES) == Some(4usize);
+    let mut guided: Vec<u8> = vec_new();
+    assert generate(&data,&mut guided,EXAMPLES,BANK) == Some(4usize);
+    assert check(&data,&guided,EXAMPLES) == Some(4usize);
+    let mut linked: Vec<u8> = vec_new();
+    assert generate(&data,&mut linked,EXAMPLES,LINKS) == Some(4usize);
+    assert check(&data,&linked,EXAMPLES) == Some(4usize);
+    assert generate(&data,&mut alternative,EXAMPLES,BASIS) == Some(4usize);
+    assert check(&data,&alternative,EXAMPLES) == Some(4usize);
+    assert check(&data,&out,SCORED) == None;
+    assert check(&data,b"id,program\nexample_0001,[]\n",EXAMPLES) == None;
+    assert check(&data,b"id,program\nexample_0001,[]\nexample_0001,[]\n",EXAMPLES) == None;
+    assert check(&data,b"id,program\nexample_0002,[]\n",EXAMPLES) == None;
+    assert check(&data,b"id,program\nexample_0001,[],x\n",EXAMPLES) == None;
+    assert check(&data,b"id,program\nscored_0001,[]\n",EXAMPLES) == None;
+    let bad = b"id,starting_values,targets,value_limit,registers\nexample_0001,[3],[3],9,47\n";
+    assert check(&bad,b"id,program\nexample_0001,[]\n",EXAMPLES) == None;
+    let missing = b"id,starting_values,targets,value_limit,registers\nscored_0001,[3],[3],9,48\n";
+    assert check(&missing,b"id,program\nscored_0001,[]\n",SCORED) == None;
+}
+
+fn synthetic_id(out: &mut Vec<u8>, prefix: &[u8], k: usize) uses alloc {
+    assert add(&mut out,&prefix);
+    let mut div = 1000usize;
+    for i in 0usize..4 {
+        assert vec_try_reserve(&mut out,1);
+        vec_push(&mut out,48u8+((k/div)%10) as u8);
+        div = div/10;
+    }
+}
+
+#[test]
+fn complete_synthetic_batch() uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    let mut answers: Vec<u8> = vec_new();
+    assert add(&mut data,b"id,starting_values,targets,value_limit,registers\n");
+    assert add(&mut answers,b"id,program\n");
+    for i in 1usize..1001 {
+        synthetic_id(&mut data,b"scored_",i);
+        synthetic_id(&mut answers,b"scored_",1001-i);
+        assert add(&mut data,b",[3],[6],9,48\n");
+        assert add(&mut answers,b",\"[[\"\"+\"\",0,0,1]]\"\n");
+    }
+    assert check(&data,&answers,SCORED) == Some(1000usize);
+    let mut out: Vec<u8> = vec_new();
+    assert solve(&data,&mut out,SCORED) == Some(1000usize);
+    answers[answers.len()-7] = 57;
+    assert check(&data,&answers,SCORED) == None;
+}
+
+#[test]
+fn complete_practice_batch_and_exhaustive_winner() uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    assert add(&mut data,b"id,starting_values,targets,value_limit,registers,family,design_tier,lower_bound\n");
+    // This synthetic row took 76 instructions after 24 proposals and 69
+    // with the original 60. File mode now uses 55. The two starting hits
+    // are counted only once.
+    assert add(&mut data,b"practice_0200,\"[2,7,13,18,29]\",\"[1,2,4,18,21,51,123,177,70000,1000003,987654321,987654333,8888888888,151515151515,922337203685477583,999999999999999999,1000000000000000000]\",1000000000000000000,48,mixed,hard,15\n");
+    for i in 1usize..200 {
+        synthetic_id(&mut data,b"practice_",i);
+        assert add(&mut data,b",[3],\"[3,6]\",9,48,tiny,easy,1\n");
+    }
+    let mut out: Vec<u8> = vec_new();
+    assert solve(&data,&mut out,PRACTICE) == Some(254usize);
+    assert check(&data,&out,PRACTICE) == Some(254usize);
+    assert check(&data,&out,SCORED) == None;
+    let at = std::bytes::find(&out,b"practice_0200",0);
+    assert at < out.len();
+    assert check(&data,&out[0..at],PRACTICE) == None;
+    out[at+12] = 49;
+    assert check(&data,&out,PRACTICE) == None;
+    out[at+12] = 48;
+    out[at+10] = 49;
+    assert check(&data,&out,PRACTICE) == None;
+    out[at+10] = 50;
+    data[data.len()-2] = 50;
+    assert check(&data,&out,PRACTICE) == None;
+    data[data.len()-2] = 49;
+    data[std::bytes::find(&data,b"family",0)] = 88;
+    assert check(&data,&out,PRACTICE) == None;
+}
+
+#[test]
+fn practice_columns_and_metadata() uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    assert add(&mut data,b"family,id,design_tier,starting_values,targets,lower_bound,value_limit,registers\r\n");
+    for i in 1usize..201 {
+        assert add(&mut data,b"multiplicative,");
+        synthetic_id(&mut data,b"practice_",i);
+        assert add(&mut data,b",medium,[3],[3],0,9,48\r\n");
+    }
+    let mut out: Vec<u8> = vec_new();
+    assert solve(&data,&mut out,PRACTICE) == Some(0usize);
+    let family_pos = std::bytes::find(&data,b"multiplicative",0);
+    let tier_pos = std::bytes::find(&data,b"medium",0);
+    data[family_pos] = 88;
+    assert check(&data,&out,PRACTICE) == None;
+    data[family_pos] = 109;
+    data[tier_pos] = 88;
+    assert check(&data,&out,PRACTICE) == None;
+    data[tier_pos] = 109;
+    assert check(&data,&out,PRACTICE) == Some(0usize);
+    let mut duplicate: Vec<u8> = vec_new();
+    assert add(&mut duplicate,b"family,id,design_tier,starting_values,targets,lower_bound,value_limit,targets\r\n");
+    assert add(&mut duplicate,&data[family_pos..data.len()]);
+    assert check(&duplicate,&out,PRACTICE) == None;
+}

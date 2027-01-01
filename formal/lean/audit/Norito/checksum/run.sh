@@ -37,10 +37,16 @@ checksum_replay() {
     (cd "$formal" && leanchecker "audit.Norito.$1")
 }
 
+# CHECKSUM_DEFINITIONS names a program that definitions/build.sh made. Without
+# it the program is built with makoto-seed from MAKOTO_TOOLS.
 checksum_definitions() {
     package=$(CDPATH='' cd "$1" && pwd -P)
     mkdir -p "$work/MakotoPkg"
-    (cd "$root" && cargo run --release --locked -q -p kamotsu --example emit_lean_defs -- "$package") > "$defs"
+    generator=${CHECKSUM_DEFINITIONS:-$work/definitions}
+    if [ ! -x "$generator" ]; then
+        sh "$checker/definitions/build.sh" "${MAKOTO_TOOLS:-$root/target/toolchain}/makoto-seed" "$generator" >&2 || return 1
+    fi
+    "$generator" "$root/std" "$package" > "$defs" || return 1
     checksum_lean -DautoImplicit=false -Dlinter.unusedVariables=false -DmaxRecDepth=4096 \
         -R "$work" -o "$work/MakotoPkg/Defs.olean" "$defs"
 }

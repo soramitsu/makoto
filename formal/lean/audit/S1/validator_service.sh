@@ -27,7 +27,9 @@ done
 checked=$(CDPATH='' cd -- "$checked" && pwd -P)
 join=$(CDPATH='' cd -- "$join" && pwd -P)
 parent=$(CDPATH='' cd -- "$(dirname "$work")" && pwd -P)
-case "$parent" in "$root/crates"|"$root/crates/"*) fail 'work inside Rust sources' ;; esac
+case "$parent" in "$root/toolchain"|"$root/toolchain/"*|"$root/std"|"$root/std/"*|"$here/observers"|"$here/observers/"*)
+    fail 'work inside the validator sources' ;;
+esac
 mkdir -- "$work"
 work=$(CDPATH='' cd -- "$work" && pwd -P)
 build() { sh "$here/service_build.sh" "$1" "$work/tools"; }
@@ -37,8 +39,6 @@ validator=${S1_VALIDATOR:-$(build s1_validator)}
 
 if [ "$nested" = yes ]; then
     probe=ValidatorBridgeJoinDepthProbe
-    observer=validator_nested.rs
-    test=s1_nested_exits
     printf '%s\n' "$probe" >"$work/roots"
     printf '%s\n' ValidatorBridgeJoinLog ValidatorBridgeJoinDeep ValidatorBridgeJoinDepth \
         ValidatorBridgeJoinOrdered ValidatorBridgeJoinReport ValidatorBridgeJoinOuter >"$work/layers"
@@ -48,8 +48,6 @@ if [ "$nested" = yes ]; then
     done >"$work/targets"
 else
     probe=ValidatorBridgeJoinServiceProbe
-    observer=validator_service.rs
-    test=s1_echo_slots
     printf '%s\n' "$probe" ValidatorBridgeJoinServiceTransfer >"$work/roots"
     printf '%s\n' ValidatorBridgeJoinService ValidatorBridgeJoinHandles ValidatorBridgeJoinServiceTransfer >"$work/layers"
     for name in complete lock increment wake agreed sampled checked original handoff spawn detach; do
@@ -79,7 +77,11 @@ if [ "$nested" = yes ]; then
     cmp "$join/packages" "$work/packages" || fail 'changed release selection'
     cmp "$join/echo.json" "$checked/echo.json" || fail 'changed service input'
     cp "$join/original-windows" "$work/outer.rows"
-    cp "$checked/rust.rows" "$work/service.rows"
+    # An audit from before the observer was written in Makoto calls its
+    # report rust.rows.
+    report=$checked/observed.rows
+    if [ ! -f "$report" ]; then report=$checked/rust.rows; fi
+    cp "$report" "$work/service.rows"
     names=$(cat "$work/packages")
 fi
 set --
@@ -95,46 +97,17 @@ done
     fi
     lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$probe.lean" "$@"
 ) >"$work/lean.rows" 2>&1 || { tail -c 2400 "$work/lean.rows" >&2; exit 1; }
+# Build the observer against a copy of the production validator.
+compiler=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 src=$work/source
-"$validator" sources "$root" >"$work/before"
-mkdir "$src"
-cp "$root/Cargo.toml" "$root/Cargo.lock" "$src/"
-tar -cf "$work/crates.tar" --exclude .git --exclude target -C "$root" crates
-tar -xf "$work/crates.tar" -C "$src"
-rm "$work/crates.tar"
-tests=$src/crates/makoto-validate/src/validate/tests.rs
-cp "$here/$observer" "$work/observer.rs"
-"$validator" join-source "$work/before" "$tests" "$work/observer.rs" >"$work/with-tests" || fail 'changed tests'
-if [ "$nested" = yes ]; then
-    body=$src/crates/makoto-validate/src/validate.rs
-    "$validator" nested-source "$work/with-tests" "$body" >"$work/frozen" || fail 'changed block'
-    "$validator" nested-hook "$body" >"$work/hooked" || fail 'no unique block dispatch'
-    cp "$work/hooked" "$body"
-else
-    cp "$work/with-tests" "$work/frozen"
-fi
-{ printf '\n'; cat "$work/observer.rs"; } >>"$tests"
-snapshot() {
-    "$validator" sources "$src" >"$work/current"
-    cmp "$work/frozen" "$work/current" || fail 'unexpected validator edits'
-    "$validator" sources "$root" >"$work/live"
-    cmp "$work/before" "$work/live" || fail 'changed validator or test'
-    cmp "$here/$observer" "$work/observer.rs" || fail 'changed validator or test'
-}
+sh "$here/observers/freeze.sh" copy "$root" "$src" toolchain/core toolchain/image toolchain/validate
+sh "$src/formal/lean/audit/S1/observers/build.sh" "$compiler" "$work/validator" validator
+snapshot() { sh "$here/observers/freeze.sh" check "$root" "$src" || fail 'changed validator or observer'; }
 snapshot
 
-export CARGO_TARGET_DIR="$work/target"
-if [ "$nested" = yes ]; then
-    export MAKOTO_NESTED_INPUT="$work" MAKOTO_NESTED_OBS="$work/rust.rows"
-else
-    export MAKOTO_SERVICE_INPUT="$work/echo.json" MAKOTO_SERVICE_ROWS="$work/rust.rows"
-fi
-(
-    cd "$src"
-    cargo test -q --locked --offline -j2 -p makoto-validate --lib \
-        "validate::tests::$test" -- --exact --nocapture
-) >"$work/rust.log" 2>&1 || { tail -c 2400 "$work/rust.log" >&2; exit 1; }
-cmp "$work/lean.rows" "$work/rust.rows" || fail 'changed initialization trace'
+observe() { if [ "$nested" = yes ]; then "$work/validator" nested "$work"; else "$work/validator" service "$work/echo.json"; fi; }
+observe >"$work/observed.rows" 2>"$work/observed.log" || { tail -c 2400 "$work/observed.log" >&2; exit 1; }
+cmp "$work/lean.rows" "$work/observed.rows" || fail 'changed initialization trace'
 snapshot
 mkdir "$work/after"
 "$package" collect "$work/roots" "$here" "$work/after" >"$work/after/modules"
@@ -151,7 +124,7 @@ if [ "$nested" = yes ]; then
     cmp "$join/packages" "$work/packages" || fail 'changed release selection'
     cmp "$checked/echo.json" "$work/echo.json" || fail 'changed service input'
     cmp "$join/original-windows" "$work/outer.rows" || fail 'changed outer report'
-    cmp "$checked/rust.rows" "$work/service.rows" || fail 'changed service report'
+    cmp "$report" "$work/service.rows" || fail 'changed service report'
     echo 'Checked 74 entries, 807 outer exits, 496 nested exits and eight refusal controls.'
 else
     echo 'Checked all 46 Echo observations for slots 7, 10 and 14, with seven refusal controls.'

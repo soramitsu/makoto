@@ -1,0 +1,140 @@
+; Cases for the translations polynomial and pointwise_store, moved from the
+; tests in polynomial.rs and pointwise.rs of crates/kamotsu/src/native_proof.
+; cases/lower.cases describes the form. The program of the pointwise tests is
+; written here with the goal that its loop gives.
+== an order times a factor needs the sign of the factor
+(package p)
+--
+var i Int
+var n Int
+var stride Int
+hyp (& (< i n) (<= 0 stride))
+claim (<= (+ (* i stride) stride) (* n stride))
+by polynomial yes
+claim (< (+ (* i stride) stride) (* n stride))
+by polynomial no
+
+== without the sign there is a counterexample
+--
+var i Int
+var n Int
+var stride Int
+hyp (< i n)
+claim (<= (+ (* i stride) stride) (* n stride))
+by polynomial no
+
+== a square is not negative
+--
+var x Int
+var y Int
+claim (>= (* x x) 0)
+by polynomial yes
+claim (> (* x x) 0)
+by polynomial no
+claim (>= (* x y) 0)
+by polynomial no
+hyp (| (< x 0) (> y 0))
+by polynomial no
+no-hyp
+hyp (!= x 0)
+claim (> (* x x) 0)
+by polynomial yes
+claim (& (>= x 0) (>= y 0))
+by polynomial refused unsupported polynomial conclusion
+
+== products over 128 bits have no row
+--
+var x Int
+var y Int
+hyp (<= (* 18446744073709551616 x) y)
+hyp (<= (* 18446744073709551616 y) x)
+hyp (>= x 0)
+claim (>= (* x y) 0)
+by polynomial open
+hyp (>= y 0)
+by polynomial yes
+
+== one store extends a pointwise invariant
+(package p)
+(spec main::step ((x int)) int (is (where (a$0 int) (+ x (/ x 8)) (% (* a$0 19) 256))))
+(spec main::image ((x int) (seed int)) int (is (main::step (main::step (+ x seed)))))
+--
+var out (List Int)
+var next (List Int)
+var input (List Int)
+var seed Int
+var i Int
+var u Int
+var w Int
+hyp (= u (fn main step (+ (get input i) seed)))
+hyp (= w (% (* (+ u (/ u 8)) 19) 256))
+hyp (= next (Makoto.Seq.update out i w))
+hyp (& (<= 0 i) (< i (len out)))
+hyp (all k Int (-> (& (<= 0 k) (< k i)) (= (get out k) (fn main image (get input k) seed))))
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get next k) (fn main image (get input k) seed))))
+by pointwise_store refused pointwise store does not establish
+
+== the call of a definition is opened only for the stored word
+--
+var out (List Int)
+var next (List Int)
+var input (List Int)
+var seed Int
+var i Int
+var t Int
+var u Int
+var w Int
+hyp (= t (+ (get input i) seed))
+hyp (= u (% (* (+ t (/ t 8)) 19) 256))
+hyp (= w (% (* (+ u (/ u 8)) 19) 256))
+hyp (= next (Makoto.Seq.update out i w))
+hyp (& (<= 0 i) (< i (len out)))
+hyp (all k Int (-> (& (<= 0 k) (< k i)) (= (get out k) (fn main image (get input k) seed))))
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get next k) (fn main image (get input k) seed))))
+by pointwise_store yes
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 2))) (= (get next k) (fn main image (get input k) seed))))
+by pointwise_store refused pointwise store
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get out k) (fn main image (get input k) seed))))
+by pointwise_store refused pointwise store
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get next k) (fn main image (get input 0) seed))))
+by pointwise_store refused pointwise store
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get next k) (fn main step (+ (get input k) seed)))))
+by pointwise_store refused pointwise store
+claim (all k Int (-> (& (<= -1 k) (< k (+ i 1))) (= (get next k) (fn main image (get input k) seed))))
+by pointwise_store refused pointwise store
+no-hyp
+claim (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get next k) (fn main image (get input k) seed))))
+by pointwise_store refused pointwise store
+
+== another word, another place and a missing bound are refused
+--
+var out (List Int)
+var next (List Int)
+var input (List Int)
+var seed Int
+var i Int
+var t Int
+var u Int
+def OLD (all k Int (-> (& (<= 0 k) (< k i)) (= (get out k) (fn main image (get input k) seed))))
+def NEW (all k Int (-> (& (<= 0 k) (< k (+ i 1))) (= (get next k) (fn main image (get input k) seed))))
+hyp (= t (+ (get input i) seed))
+hyp (= u (% (* (+ t (/ t 8)) 19) 256))
+hyp OLD
+hyp (< i (len out))
+claim NEW
+hyp (= next (Makoto.Seq.update out i (% (* (+ u (/ u 8)) 19) 256)))
+by pointwise_store yes
+no-hyp
+hyp (= next (Makoto.Seq.update out i (% (* (+ u (/ u 8)) 17) 256)))
+by pointwise_store refused pointwise store
+no-hyp
+hyp (= next (Makoto.Seq.update out 0 (% (* (+ u (/ u 8)) 19) 256)))
+by pointwise_store refused pointwise store
+no-hyp
+hyp (= next (Makoto.Seq.update out i (% (* (+ t (/ t 8)) 19) 256)))
+by pointwise_store refused pointwise store
+no-hyp
+no-hyp
+hyp (<= i (len out))
+hyp (= next (Makoto.Seq.update out i (% (* (+ u (/ u 8)) 19) 256)))
+by pointwise_store refused pointwise store

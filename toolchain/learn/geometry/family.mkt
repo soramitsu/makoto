@@ -1,0 +1,116 @@
+// Print one fitted tree, and fit one to a table of examples.
+use forms::Form;
+use forms::NONE;
+use tree::Node;
+
+// The table reader accepts any number of inputs up to sixteen.
+pub const FEATURES: usize = 0;
+pub const BITS: usize = 16;
+pub const OUTPUTS: usize = 1;
+
+fn list(weights: &[i64]) uses io {
+    print_str("[");
+    for i in 0usize..weights.len() {
+        if i > 0 { print_str(","); }
+        print_int(weights[i]);
+    }
+    print_str("]");
+}
+
+// One linear form with a weight for every input.
+fn linear(features: usize, i: usize, a: i64, j: usize, b: i64) uses io {
+    let mut weights = [0i64; 16];
+    weights[j] = b;
+    weights[i] += a;
+    list(&weights[0..features]);
+}
+
+fn coordinate(form: &Form, features: usize) uses io {
+    print_str("{\"first\":");
+    if form.kind == forms::LARGER { linear(features, form.i, form.a, form.j, 0); }
+    else { linear(features, form.i, form.a, form.j, form.b); }
+    print_str(",\"second\":");
+    if form.kind == forms::PLAIN { print_str("null}"); return; }
+    if form.kind == forms::LARGER { linear(features, form.j, form.b, form.i, 0); }
+    else { linear(features, form.i, -form.a, form.j, -form.b); }
+    print_str("}");
+}
+
+// Coordinates are numbered in the order in which the tree first uses them.
+fn number(kept: &[usize], form: usize) -> usize {
+    for k in 0usize..kept.len() { if kept[k] == form { return k; } }
+    kept.len()
+}
+
+// The tree as nested objects. Branches that wait for their second half sit
+// on a stack, which never grows beyond the depth of the tree.
+fn nested(nodes: &[Node], kept: &[usize]) uses io {
+    let mut open = [0usize; 8];
+    let mut depth = 0usize;
+    for n in 0usize..nodes.len() {
+        let node = nodes[n];
+        if node.form != NONE {
+            print_str("{\"feature\":");
+            print_uint(number(&kept, node.form) as u64);
+            print_str(",\"threshold\":");
+            print_int(node.threshold);
+            print_str(",\"left\":");
+            open[depth] = 0;
+            depth += 1;
+        } else {
+            print_int(report::output(node.output));
+            while depth > 0 && open[depth - 1] == 1 { print_str("}"); depth -= 1; }
+            if depth > 0 { open[depth - 1] = 1; print_str(",\"right\":"); }
+        }
+    }
+}
+
+pub fn write(features: usize, forms: &[Form], nodes: &[Node]) uses alloc, io {
+    let root = nodes[0];
+    if root.form == NONE { report::constant(report::output(root.output)); return; }
+    let mut kept: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut kept, nodes.len());
+    for n in 0usize..nodes.len() {
+        let node = nodes[n];
+        if node.form != NONE && number(&kept, node.form) == kept.len() { vec_push(&mut kept, node.form); }
+    }
+    print_str("4 ");
+    print_uint(features as u64);
+    print_str(" ");
+    print_uint(kept.len() as u64);
+    for k in 0usize..kept.len() {
+        let form = forms[kept[k]];
+        let numbers = [form.kind as i64, form.i as i64, form.a, form.j as i64, form.b];
+        for i in 0usize..5 { print_str(" "); print_int(numbers[i]); }
+    }
+    for n in 0usize..nodes.len() {
+        let node = nodes[n];
+        print_str(" ");
+        if node.form == NONE { print_str("0 "); print_int(report::output(node.output)); }
+        else {
+            print_uint(number(&kept, node.form) as u64 + 1);
+            print_str(" ");
+            print_int(node.threshold);
+        }
+    }
+    print_str("\n\"model\":{\"family\":\"geometry\",\"coordinates\":[");
+    for k in 0usize..kept.len() {
+        if k > 0 { print_str(","); }
+        let form = forms[kept[k]];
+        coordinate(&form, features);
+    }
+    print_str("],\"tree\":");
+    nested(&nodes, &kept);
+    print_str("}");
+}
+
+pub fn table(features: usize, sizes: &[usize], lows: &[u64], x: &[u64], outputs: &[u64]) -> bool uses alloc, io {
+    let mut forms: Vec<Form> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    if !tree::fit(&x, features, &outputs, &mut forms, &mut nodes) {
+        report::fail(b"no tree of depth eight over these coordinates separates the examples");
+        return false;
+    }
+    write(features, &forms, &nodes);
+    true
+}

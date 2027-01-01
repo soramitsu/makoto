@@ -1,0 +1,195 @@
+use ml_explore_findings::{LEVEL, WEAKEST, put_kind};
+use ml_explore_json::Json;
+use ml_explore_record_pairs::{blocks, copies, field_names, pairs, weighed};
+use ml_explore_record_table::columns;
+use ml_explore_shape_record::shape_of;
+use ml_explore_teller::numbers_of;
+use ml_explore_marked::plain_of;
+use ml_real::is_finite;
+
+pub fn record(
+    t: &Table,
+    from: &Source,
+    s: &Survey,
+    o: &Choices,
+    found: &[Finding],
+    shown: &[Shown],
+    drawn: &[Drawn],
+    set: &Typeset,
+) -> Result<Vec<u8>, Error> {
+    let mut j = Json::new();
+    j.object();
+    j.text_of("program", "ml_explore");
+    j.whole_of("format", 1);
+    source(&mut j, &t, &from);
+    options(&mut j, &o);
+    table(&mut j, &t, &s);
+    columns(&mut j, &t, &s, &from.read.columns)?;
+    pairs(&mut j, &t, &s, LISTED)?;
+    weighed(&mut j, &t, &s);
+    copies(&mut j, &t, &s);
+    blocks(&mut j, &t, &s);
+    let named = field_names(&t, &s)?;
+    shape_of(&mut j, &s.shape, &named, &s.rows)?;
+    findings(&mut j, &t, &found, &shown)?;
+    figures(&mut j, &drawn);
+    typeset(&mut j, &set, &drawn);
+    j.close();
+    j.finish()
+}
+
+fn source(j: &mut Json, t: &Table, from: &Source)
+    uses alloc
+{
+    j.name("file");
+    j.object();
+    j.text_of("name", &from.name);
+    j.whole_of("bytes", from.bytes);
+    j.name("delimiter");
+    let d = [from.read.delimiter];
+    j.text(&d);
+    j.flag_of("header", from.read.header);
+    j.flag_of("gzip", from.read.gzip);
+    j.whole_of("rows", t.rows);
+    j.whole_of("columns", t.columns.len());
+    j.whole_of("blank_lines", from.read.blank);
+    j.whole_of("rows_filled", from.read.filled);
+    j.whole_of("rows_cut", from.read.cut);
+    j.close();
+}
+
+fn options(j: &mut Json, o: &Choices)
+    uses alloc
+{
+    j.name("options");
+    j.object();
+    j.whole_of("seed", o.seed as% usize);
+    j.whole_of("rows_for_associations", o.rows);
+    j.whole_of("columns_for_associations", o.limits.columns);
+    j.whole_of("levels", o.limits.levels);
+    j.whole_of("least_rows_of_a_level", o.limits.least);
+    j.whole_of("least_rows_of_a_pair", o.effort.least);
+    j.whole_of("rows_for_distance", o.effort.rows);
+    j.whole_of("work_for_distance", o.effort.work);
+    j.whole_of("columns_for_sums", o.sums);
+    j.whole_of("rows_that_may_carry", o.carriers);
+    j.close();
+}
+
+fn table(j: &mut Json, t: &Table, s: &Survey)
+    uses alloc
+{
+    j.name("table");
+    j.object();
+    j.whole_of("different_rows", s.profile.distinct);
+    j.whole_of("repeated_rows", t.rows -% s.profile.distinct);
+    j.whole_of("complete_rows", s.gaps.complete);
+    j.whole_of("missing_cells", s.gaps.cells);
+    j.whole_of("patterns_of_gaps", s.gaps.different);
+    j.name("patterns");
+    j.array();
+    for i in 0..s.gaps.patterns.len() {
+        j.object();
+        j.whole_of("rows", s.gaps.patterns[i].rows);
+        j.name("missing");
+        j.array();
+        for c in 0..t.columns.len() {
+            let r = s.gaps.patterns[i].row;
+            if r < t.columns[c].valid.len() && !t.columns[c].valid[r] {
+                j.text(&t.columns[c].name);
+            }
+        }
+        j.close();
+        j.close();
+    }
+    j.close();
+    j.close();
+}
+
+fn findings(j: &mut Json, t: &Table, found: &[Finding], shown: &[Shown]) -> Result<(), Error>
+    uses alloc
+{
+    j.name("findings");
+    j.object();
+    j.real_of("level", LEVEL);
+    j.real_of("least_strength", WEAKEST);
+    j.whole_of("all", found.len());
+    j.name("list");
+    j.array();
+    for i in 0..shown.len() {
+        if i < found.len() {
+            j.object();
+            j.whole_of("rank", i +% 1);
+            j.name("kind");
+            let mut b = ml_buffer::Buffer { data: vec_new(), full: false };
+            put_kind(&mut b, found[i].kind);
+            j.text(&b.data);
+            j.real_of("weight", found[i].weight);
+            j.name("columns");
+            j.array();
+            for k in 0..shown[i].said.columns.len() {
+                let c = shown[i].said.columns[k];
+                if c < t.columns.len() {
+                    j.text(&t.columns[c].name);
+                }
+            }
+            j.close();
+            j.name("text");
+            let lead = plain_of(&shown[i].said.lead)?;
+            j.text(&lead);
+            j.name("more");
+            let more = plain_of(&shown[i].said.more)?;
+            j.text(&more);
+            numbers_of(&mut j, "numbers", &shown[i].said.numbers);
+            if shown[i].page > 0 {
+                j.whole_of("page", shown[i].page);
+            }
+            j.close();
+        }
+    }
+    j.close();
+    j.close();
+    Ok(())
+}
+
+fn figures(j: &mut Json, drawn: &[Drawn])
+    uses alloc
+{
+    j.name("figures");
+    j.array();
+    for i in 0..drawn.len() {
+        j.object();
+        j.text_of("name", &drawn[i].name);
+        j.whole_of("page", drawn[i].page);
+        j.whole_of("lost_in_eps", drawn[i].lost);
+        j.whole_of("texts_in_named_fonts", drawn[i].named);
+        if is_finite(drawn[i].window) {
+            j.real_of("window", drawn[i].window);
+        }
+        j.close();
+    }
+    j.close();
+}
+
+fn typeset(j: &mut Json, set: &Typeset, drawn: &[Drawn])
+    uses alloc
+{
+    let mut carried = set.fonts.len() > 0 && set.named == 0;
+    for i in 0..drawn.len() {
+        if drawn[i].named > 0 {
+            carried = false;
+        }
+    }
+    j.name("fonts");
+    j.object();
+    j.name("given");
+    j.array();
+    for i in 0..set.fonts.len() {
+        j.text(&set.fonts[i]);
+    }
+    j.close();
+    j.flag_of("every_file_carries_its_fonts", carried);
+    j.whole_of("texts_in_named_fonts", set.named);
+    j.whole_of("texts_with_missing_characters", set.blank);
+    j.close();
+}

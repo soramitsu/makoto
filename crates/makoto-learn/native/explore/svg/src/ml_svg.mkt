@@ -1,0 +1,807 @@
+use ml_base64::base64;
+use ml_buffer::Buffer;
+use ml_float_format::coordinate;
+use ml_font_face::Face;
+use ml_geometry::{Affine, Point};
+use ml_label::{Anchor, Font, Glyph, Span};
+use ml_paint::{Cap, Dash, Join, Rgba, Rule, Stroke, Style};
+use ml_path::{Pen, Verb, trace};
+use ml_png::Color;
+use ml_svg_press::{Form, Press, press};
+use ml_svg_text::{is_bold, is_slanted, put_escaped, put_family};
+use ml_scene::{Device, Group, Image, Loss, Lost, Page, Pixels, Text, play};
+use ml_typeface::{Outcome, Run};
+use ml_vec::{pop, push};
+
+pub fn options() -> Options {
+    Options { places: 3, fit: true, declaration: true, series: 0, level: Level::Default }
+}
+
+pub fn write(scene: &Scene, options: &Options) -> Result<Drawing, Error> {
+    let none: Vec<Loaded> = vec_new();
+    let mut e = write_in(&scene, &none, Letters::Shapes, &options)?;
+    let bytes = mem_replace(&mut e.bytes, vec_new());
+    let lost = mem_replace(&mut e.outcome.lost, vec_new());
+    Ok(Drawing { bytes: bytes, lost: lost })
+}
+
+pub fn write_in(scene: &Scene, fonts: &[Loaded], letters: Letters, options: &Options) -> Result<
+    Edition,
+    Error,
+> {
+    let press = press(&scene, &fonts, letters == Letters::Embedded)?;
+    let mut w = Writer {
+        out: Buffer::new(),
+        lost: vec_new(),
+        options: options,
+        top: 0.0,
+        scale: 1.0,
+        outer: vec_new(),
+        digits: options.places,
+        verb: 0,
+        clips: 0,
+        origin: Point { x: 0.0, y: 0.0 },
+        whole: true,
+        press: press,
+        form: Form::Named,
+    };
+    play(&scene, &mut w)?;
+    let out = mem_replace(&mut w.out, Buffer::new());
+    let bytes = out.finish()?;
+    let lost = mem_replace(&mut w.lost, vec_new());
+    let named = mem_replace(&mut w.press.named, vec_new());
+    Ok(Edition { bytes: bytes, outcome: Outcome { lost: lost, named: named } })
+}
+
+/// The file under construction.
+///
+/// The y axis of SVG points down. A point `(x, y)` is written as `(x, top - y)`, in a group as
+/// on the page, and the matrix of a group is changed to match. No matrix reflects, so texts
+/// stay upright.
+struct Writer {
+    out: Buffer,
+    lost: Vec<Loss>,
+    options: Options,
+    /// The height of the page, and 0 for a symbol.
+    top: f64,
+    /// By how much the groups that are open magnify, and the same outside each of them.
+    scale: f64,
+    outer: Vec<f64>,
+    /// Decimals at this scale.
+    digits: usize,
+    /// The last letter of the path that is being written.
+    verb: u8,
+    /// How many clip paths have been defined.
+    clips: usize,
+    /// The left end of the baseline of the label that is being written, in the coordinates of
+    /// its element, and whether the label is one element without spans.
+    origin: Point,
+    whole: bool,
+    /// The text in loaded fonts, and how the label is written.
+    press: Press,
+    form: Form,
+}
+
+impl Writer {
+    fn lose(&mut self, item: usize, what: Lost)
+        uses alloc
+    {
+        let done = push(&mut self.lost, Loss { item: item, what: what });
+        if let Err(_) = done {
+            self.out.full = true;
+        }
+    }
+
+    fn check(&mut self, done: Result<(), Error>) {
+        if let Err(_) = done {
+            self.out.full = true;
+        }
+    }
+
+    /// A length or coordinate at the current precision.
+    fn number(&mut self, x: f64)
+        uses alloc
+    {
+        coordinate(&mut self.out, f64_to_bits(x), self.digits);
+    }
+
+    fn pair(&mut self, x: f64, y: f64)
+        uses alloc
+    {
+        self.number(x);
+        self.out.byte(32);
+        self.number(y);
+    }
+
+    /// A number without a unit, such as an opacity or a cosine.
+    fn ratio(&mut self, x: f64, places: usize)
+        uses alloc
+    {
+        coordinate(&mut self.out, f64_to_bits(x), places);
+    }
+
+    /// ` name="x"` at the current precision.
+    fn length(&mut self, name: &[u8], x: f64)
+        uses alloc
+    {
+        self.name(&name);
+        self.number(x);
+        self.out.byte(34);
+    }
+
+    /// ` name="`.
+    fn name(&mut self, name: &[u8])
+        uses alloc
+    {
+        self.out.byte(32);
+        self.out.text(&name);
+        self.out.text("=\"");
+    }
+
+    /// An identifier. `kind` is a letter.
+    fn identifier(&mut self, kind: u8, n: usize)
+        uses alloc
+    {
+        self.out.byte(kind);
+        if self.options.series != 0 {
+            self.out.uint(self.options.series as u64);
+            self.out.byte(45);
+        }
+        self.out.uint(n as u64);
+    }
+
+    /// ` name="#rrggbb"` and, unless the colour is opaque, ` name-opacity="a"`.
+    fn color(&mut self, name: &[u8], c: Rgba)
+        uses alloc
+    {
+        self.name(&name);
+        put_color(&mut self.out, c);
+        self.out.byte(34);
+        if c.a < 1.0 {
+            self.opacity(&name, c.a);
+        }
+    }
+
+    fn opacity(&mut self, name: &[u8], a: f64)
+        uses alloc
+    {
+        self.out.byte(32);
+        self.out.text(&name);
+        self.out.text("-opacity=\"");
+        self.ratio(a, 4);
+        self.out.byte(34);
+    }
+
+    fn style(&mut self, s: &Style)
+        uses alloc
+    {
+        match s.fill {
+            Some(f) => {
+                self.color("fill", f.color);
+                if f.rule == Rule::EvenOdd {
+                    self.out.text(" fill-rule=\"evenodd\"");
+                }
+            }
+            None => self.out.text(" fill=\"none\""),
+        }
+        if let Some(t) = s.stroke {
+            self.color("stroke", t.color);
+            self.length("stroke-width", t.width);
+            self.corners(&t);
+            self.dash(&t.dash, 1.0);
+        }
+    }
+
+    fn corners(&mut self, t: &Stroke)
+        uses alloc
+    {
+        match t.cap {
+            Cap::Butt => {}
+            Cap::Round => self.out.text(" stroke-linecap=\"round\""),
+            Cap::Square => self.out.text(" stroke-linecap=\"square\""),
+        }
+        match t.join {
+            Join::Miter => {
+                if t.miter != 4.0 {
+                    self.name("stroke-miterlimit");
+                    self.ratio(t.miter, 3);
+                    self.out.byte(34);
+                }
+            }
+            Join::Round => self.out.text(" stroke-linejoin=\"round\""),
+            Join::Bevel => self.out.text(" stroke-linejoin=\"bevel\""),
+        }
+    }
+
+    /// The dash pattern with every length divided by `size`.
+    fn dash(&mut self, d: &Dash, size: f64)
+        uses alloc
+    {
+        if d.count == 0 || d.count > 6 {
+            return;
+        }
+        self.name("stroke-dasharray");
+        for i in 0..d.count {
+            if i > 0 {
+                self.out.byte(32);
+            }
+            self.number(d.lengths[i] / size);
+        }
+        self.out.byte(34);
+        if d.phase != 0.0 {
+            self.length("stroke-dashoffset", d.phase / size);
+        }
+    }
+
+    /// ` d="…"`.
+    fn data(&mut self, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.name("d");
+        self.verb = 0;
+        trace(&verbs, &points, &mut self);
+        self.out.byte(34);
+    }
+
+    /// The letter of a step, or a space where the last letter still holds.
+    fn step(&mut self, verb: u8)
+        uses alloc
+    {
+        if verb == self.verb {
+            self.out.byte(32);
+        } else {
+            self.out.byte(verb);
+            self.verb = verb;
+        }
+    }
+
+    fn vertex(&mut self, p: Point)
+        uses alloc
+    {
+        let y = self.top - p.y;
+        self.pair(p.x, y);
+    }
+
+    /// Enter a coordinate system that is `by` times as large.
+    fn magnify(&mut self, factor: f64)
+        uses alloc
+    {
+        let done = push(&mut self.outer, self.scale);
+        if let Err(_) = done {
+            self.out.full = true;
+        }
+        let scale = self.scale * factor;
+        self.rescale(scale);
+    }
+
+    fn rescale(&mut self, scale: f64) {
+        self.scale = scale;
+        self.digits = decimals(self.options.places, scale);
+    }
+
+    /// The matrix of a group for coordinates that are written upside down. With the reflection
+    /// `R(x, y) = (x, top - y)`, that is `R` after `m` after `R`.
+    fn matrix(&mut self, m: &Affine)
+        uses alloc
+    {
+        if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 {
+            if m.e != 0.0 || m.f != 0.0 {
+                self.name("transform");
+                self.out.text("translate(");
+                self.pair(m.e, -m.f);
+                self.out.text(")\"");
+            }
+            return;
+        }
+        self.name("transform");
+        self.out.text("matrix(");
+        self.ratio(m.a, 9);
+        self.out.byte(32);
+        self.ratio(-m.b, 9);
+        self.out.byte(32);
+        self.ratio(-m.c, 9);
+        self.out.byte(32);
+        self.ratio(m.d, 9);
+        self.out.byte(32);
+        let e = m.c * self.top + m.e;
+        let f = self.top - m.d * self.top - m.f;
+        self.pair(e, f);
+        self.out.text(")\"");
+    }
+
+    /// The position of mark `i`, with the size and the colour that it has for itself.
+    fn mark(&mut self, symbol: usize, style: &Style, at: Point, size: f64)
+        uses alloc
+    {
+        self.out.text("<use xlink:href=\"#");
+        self.identifier(115, symbol);
+        self.out.byte(34);
+        if size == 1.0 {
+            let y = self.top - at.y;
+            self.length("x", at.x);
+            self.length("y", y);
+            return;
+        }
+        self.name("transform");
+        self.out.text("translate(");
+        self.vertex(at);
+        self.out.text(") scale(");
+        self.ratio(size, 6);
+        self.out.text(")\"");
+        if let Some(t) = style.stroke {
+            // The size multiplies the line too, which it must not.
+            self.name("stroke-width");
+            self.ratio(t.width / size, 6);
+            self.out.byte(34);
+            self.dash(&t.dash, size);
+        }
+    }
+
+    /// The colour of one mark, where it differs from that of the run.
+    fn mark_color(&mut self, style: &Style, c: Rgba)
+        uses alloc
+    {
+        if let Some(f) = style.fill {
+            self.color("fill", c);
+            if c.a >= 1.0 && f.color.a < 1.0 {
+                self.opacity("fill", 1.0);
+            }
+            return;
+        }
+        if let Some(t) = style.stroke {
+            self.color("stroke", c);
+            if c.a >= 1.0 && t.color.a < 1.0 {
+                self.opacity("stroke", 1.0);
+            }
+        }
+    }
+
+    /// The attributes of a run in a standard font.
+    fn font(&mut self, run: &Run, s: &Span, characters: usize)
+        uses alloc
+    {
+        match s.font {
+            Font::Standard(face) => {
+                let noted = self.press.name(&run, face, characters);
+                self.check(noted);
+                self.face(face, s.size);
+            }
+            // `ml_typeface::cast` has made a run of it.
+            Font::Loaded(_) => {
+                self.out.full = true;
+            }
+        }
+    }
+
+    fn face(&mut self, face: Face, size: f64)
+        uses alloc
+    {
+        self.name("font-family");
+        put_family(&mut self.out, face);
+        self.out.byte(34);
+        self.length("font-size", size);
+        if is_bold(face) {
+            self.out.text(" font-weight=\"bold\"");
+        }
+        if is_slanted(face) {
+            self.out.text(" font-style=\"italic\"");
+        }
+    }
+
+    /// The attributes of a run that is text in a font of the file. `dx` moves its characters by the
+    /// kerning, which the font there does not have.
+    fn letters(&mut self, run: &Run, size: f64)
+        uses alloc
+    {
+        self.name("font-family");
+        self.press.put_font(&run, &mut self.out, self.options.series);
+        self.out.byte(34);
+        self.length("font-size", size);
+        let n = self.press.kerned(&run);
+        if n == 0 {
+            return;
+        }
+        let unit = self.press.unit(&run) * size;
+        let places = self.digits +% 1;
+        self.name("dx");
+        for i in 0..n {
+            if i > 0 {
+                self.out.byte(32);
+            }
+            let kern = self.press.kern(&run, i);
+            self.ratio(kern * unit, places);
+        }
+        self.out.byte(34);
+    }
+
+    /// The outlines of the glyphs of a run.
+    fn shapes(&mut self, run: &Run, span: &Span)
+        uses alloc
+    {
+        let x = self.origin.x + span.x + self.press.shift(&run) * span.size;
+        let y = self.origin.y - span.y;
+        let unit = self.press.unit(&run) * span.size;
+        self.out.text("<g transform=\"translate(");
+        self.pair(x, y);
+        self.out.text(") scale(");
+        self.ratio(unit, 9);
+        self.out.byte(32);
+        self.ratio(-unit, 9);
+        self.out.text(")\">\n");
+        let shown = self.press.put_shapes(&run, &mut self.out, self.options.series);
+        self.check(shown);
+        self.out.text("</g>\n");
+    }
+}
+
+impl Pen for Writer {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.verb = 0;
+        self.step(77);
+        self.vertex(p);
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.step(76);
+        self.vertex(p);
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        self.step(67);
+        self.vertex(a);
+        self.out.byte(32);
+        self.vertex(b);
+        self.out.byte(32);
+        self.vertex(c);
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        self.verb = 0;
+        self.step(90);
+    }
+}
+
+impl Device for Writer {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        self.top = page.height;
+        self.rescale(1.0);
+        if self.options.declaration {
+            self.out.text("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        }
+        self.out.text("<svg xmlns=\"http://www.w3.org/2000/svg\"");
+        self.out.text(" xmlns:xlink=\"http://www.w3.org/1999/xlink\" version=\"1.1\" width=\"");
+        self.number(page.width);
+        self.out.text("pt\" height=\"");
+        self.number(page.height);
+        self.out.text("pt\" viewBox=\"0 0 ");
+        self.pair(page.width, page.height);
+        self.out.text("\">\n");
+        if title.len() > 0 {
+            self.out.text("<title>");
+            put_escaped(&mut self.out, &title, false);
+            self.out.text("</title>\n");
+        }
+        if about.len() > 0 {
+            self.out.text("<desc>");
+            put_escaped(&mut self.out, &about, false);
+            self.out.text("</desc>\n");
+        }
+        let fonts = self.press.put_head(&mut self.out, self.options.series);
+        self.check(fonts);
+        if let Some(c) = page.background {
+            self.out.text("<rect");
+            self.length("width", page.width);
+            self.length("height", page.height);
+            self.color("fill", c);
+            self.out.text("/>\n");
+        }
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        // A mark may be many times as large as its symbol.
+        let top = self.top;
+        self.top = 0.0;
+        self.digits = self.options.places +% 2;
+        self.out.text("<defs><path id=\"");
+        self.identifier(115, index);
+        self.out.byte(34);
+        self.data(&verbs, &points);
+        self.out.text("/></defs>\n");
+        self.top = top;
+        self.rescale(1.0);
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.out.text("<path");
+        self.data(&verbs, &points);
+        self.style(&style);
+        self.out.text("/>\n");
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        self.out.text("<g");
+        self.style(&style);
+        self.out.text(">\n");
+        for i in 0..at.len() {
+            let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+            // Nothing is left of a shape of size 0.
+            if size > 0.0 {
+                self.mark(symbol, &style, at[i], size);
+                if i < colors.len() {
+                    self.mark_color(&style, colors[i]);
+                }
+                self.out.text("/>\n");
+            }
+        }
+        self.out.text("</g>\n");
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        let r = image.place;
+        self.out.text("<image");
+        let y = self.top - r.top;
+        self.length("x", r.left);
+        self.length("y", y);
+        self.length("width", r.right - r.left);
+        self.length("height", r.top - r.bottom);
+        self.out.text(" preserveAspectRatio=\"none\"");
+        if !image.smooth {
+            self.out.text(" image-rendering=\"optimizeSpeed\"");
+            self.out.text(" style=\"image-rendering:pixelated\"");
+            self.lose(item, Lost::Smoothing);
+        }
+        self.out.text(" xlink:href=\"data:image/png;base64,");
+        let color: Color = match image.pixels {
+            Pixels::Rgb => Color::Rgb,
+            Pixels::Rgba => Color::Rgba,
+        };
+        let mut choice = ml_png::options();
+        choice.level = self.options.level;
+        match ml_png::encode(&samples, image.width, image.height, color, &choice) {
+            Ok(png) => base64(&mut self.out, &png),
+            // The scene has checked the size, so memory is what is left to fail.
+            Err(_) => {
+                self.out.full = true;
+            }
+        }
+        self.out.text("\"/>\n");
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        if text.missing > 0 {
+            self.lose(item, Lost::Glyph);
+        }
+        // A label in one font is an element whose anchor holds in any font. Each span of
+        // another label gets a position of its own: WebKit misplaces what follows a span that
+        // is fitted to its width.
+        self.form = self.press.begin(item, text.spans);
+        self.whole = text.spans == 1 && self.form == Form::Named;
+        if self.form == Form::Shapes {
+            self.out.text("<g role=\"img\"");
+            self.name("aria-label");
+            self.press.put_text(&mut self.out, text.spans);
+            self.out.byte(34);
+        } else {
+            self.out.text("<text");
+        }
+        let t = text.turn;
+        let lead: f64 = match text.anchor {
+            Anchor::Left => 0.0,
+            Anchor::Center => -0.5 * text.width,
+            Anchor::Right => -text.width,
+        };
+        if t.cos == 1.0 && t.sin == 0.0 {
+            let y = self.top - text.at.y;
+            self.origin = Point { x: text.at.x + lead, y: y };
+            if self.whole {
+                self.length("x", text.at.x);
+                self.length("y", y);
+            }
+        } else {
+            self.origin = Point { x: lead, y: 0.0 };
+            self.name("transform");
+            self.out.text("matrix(");
+            self.ratio(t.cos, 9);
+            self.out.byte(32);
+            self.ratio(-t.sin, 9);
+            self.out.byte(32);
+            self.ratio(t.sin, 9);
+            self.out.byte(32);
+            self.ratio(t.cos, 9);
+            self.out.byte(32);
+            self.vertex(text.at);
+            self.out.text(")\"");
+        }
+        self.color("fill", text.color);
+        // The attributes of a single span go into this element.
+        if !self.whole {
+            self.out.byte(62);
+            return;
+        }
+        match text.anchor {
+            Anchor::Left => {}
+            Anchor::Center => self.out.text(" text-anchor=\"middle\""),
+            Anchor::Right => self.out.text(" text-anchor=\"end\""),
+        }
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let run = self.press.take();
+        let form = self.press.form(&run);
+        if form == Form::Shapes {
+            self.shapes(&run, &span);
+            return;
+        }
+        if self.whole {
+            if span.x != 0.0 {
+                self.length("dx", span.x);
+            }
+            if span.y != 0.0 {
+                self.length("dy", -span.y);
+            }
+        } else {
+            let x = self.origin.x + span.x + self.press.shift(&run) * span.size;
+            let y = self.origin.y - span.y;
+            if self.form == Form::Shapes {
+                self.out.text("<text");
+            } else {
+                self.out.text("<tspan");
+            }
+            self.length("x", x);
+            self.length("y", y);
+        }
+        if form == Form::Letters {
+            self.letters(&run, span.size);
+        } else {
+            self.font(&run, &span, glyphs.len());
+            if self.options.fit && glyphs.len() > 1 {
+                self.length("textLength", span.width);
+            }
+        }
+        self.out.byte(62);
+        put_escaped(&mut self.out, &letters, true);
+        if self.form == Form::Shapes {
+            self.out.text("</text>\n");
+        } else if !self.whole {
+            self.out.text("</tspan>");
+        }
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        if self.form == Form::Shapes {
+            self.out.text("</g>\n");
+        } else {
+            self.out.text("</text>\n");
+        }
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let m = group.transform;
+        let id = self.clips;
+        // The translation of the matrix belongs to the coordinates outside.
+        let outside = self.digits;
+        self.magnify(magnification(&m));
+        if let Some(rule) = group.clip {
+            self.clips = self.clips +% 1;
+            self.out.text("<clipPath id=\"");
+            self.identifier(99, id);
+            self.out.text("\"><path");
+            self.data(&verbs, &points);
+            if rule == Rule::EvenOdd {
+                self.out.text(" clip-rule=\"evenodd\"");
+            }
+            self.out.text("/></clipPath>\n");
+        }
+        let inside = self.digits;
+        self.digits = outside;
+        self.out.text("<g");
+        self.matrix(&m);
+        self.digits = inside;
+        if group.opacity < 1.0 {
+            self.name("opacity");
+            self.ratio(group.opacity, 4);
+            self.out.byte(34);
+        }
+        if let Some(_) = group.clip {
+            self.name("clip-path");
+            self.out.text("url(#");
+            self.identifier(99, id);
+            self.out.text(")\"");
+        }
+        self.out.text(">\n");
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let last = pop(&mut self.outer);
+        if let Some(scale) = last {
+            self.rescale(scale);
+        }
+        self.out.text("</g>\n");
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {
+        self.out.text("</svg>\n");
+    }
+}
+
+/// How many times as large a length can become under `m`, at most.
+fn magnification(m: &Affine) -> f64 {
+    let x = f64_abs(m.a) + f64_abs(m.c);
+    let y = f64_abs(m.b) + f64_abs(m.d);
+    if x < y { y } else { x }
+}
+
+/// Decimals that keep `places` decimals on the page where coordinates are magnified by `scale`.
+fn decimals(places: usize, scale: f64) -> usize {
+    let mut n: usize = if places < 9 { places } else { 9 };
+    let mut s = scale;
+    for i in 0..12usize {
+        if s > 1.5 && n < 15 {
+            s = s / 10.0;
+            n = n +% 1;
+        }
+    }
+    for i in 0..9usize {
+        if s <= 0.1 && n > 0 {
+            s = s * 10.0;
+            n = n - 1;
+        }
+    }
+    n
+}
+
+/// `#rrggbb`, or `#rgb` where that is the same colour.
+fn put_color(b: &mut Buffer, c: Rgba)
+    uses alloc
+{
+    let code = (level(c.r) *% 65536) +% (level(c.g) *% 256) +% level(c.b);
+    b.byte(35);
+    if (code >> 4) & 0x0f0f0f == code & 0x0f0f0f {
+        b.hex(((code >> 8) & 0xf00) | ((code >> 4) & 0xf0) | (code & 0xf), 3);
+    } else {
+        b.hex(code, 6);
+    }
+}
+
+/// A component as a number from 0 to 255.
+fn level(x: f64) -> u64 {
+    ((x * 255.0 + 0.5) as% u8) as u64
+}

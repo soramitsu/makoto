@@ -1,0 +1,313 @@
+const BUDGET: usize = 64;
+const ROWS: usize = 256;
+
+fn comma(x: u64) uses io { print_str(","); print_uint(x); }
+
+pub fn red_classes(n: usize, mask: u64) uses io {
+    let mut first = true;
+    for i in 0usize..circulant::classes(n) {
+        if (mask >> (i as u32)) & 1 != 0 {
+            if !first { print_str(" "); }
+            print_uint((i+1) as u64);
+            first = false;
+        }
+    }
+}
+
+// The transform and the direct enumeration must agree on this mask.
+pub fn confirm(n: usize, t: &[u64], mask: u64) -> u64 {
+    let mut adj = [0u64;64];
+    direct::from_mask(n,mask,&mut adj);
+    let fast = circulant::known(circulant::count(n,&t,mask));
+    let slow = circulant::known(direct::total(n,&adj));
+    assert fast == slow;
+    fast
+}
+
+fn alarm(n: usize, adj: &[u64]) uses io {
+    print_str("# UNEXPECTED zero-count graph, treat as a bug until checked elsewhere. n=");
+    print_uint(n as u64);
+    println();
+    for i in 0usize..n { print_str("# row "); print_uint(adj[i]); println(); }
+}
+
+// Every circulant on n vertices. Returns a least canonical minimizer.
+pub fn exhaustive(n: usize, t: &[u64], rng: &mut [u64]) -> u64 uses io, alloc {
+    let mut least = u64::MAX;
+    let mut ways = 0u64;
+    let mut zero = 0u64;
+    for s in 0usize..t.len() {
+        let c = circulant::known(circulant::count(n,&t,s as u64));
+        if c < least { least = c; ways = 0; }
+        if c == least { ways += 1; }
+        if c == 0 { zero += 1; }
+    }
+    let mut orbits = 0u64;
+    let mut witness = 0u64;
+    for s in 0usize..t.len() {
+        let mask = s as u64;
+        if circulant::known(circulant::count(n,&t,mask)) == least && circulant::canonical(n,mask) == mask {
+            if orbits == 0 { witness = mask; }
+            orbits += 1;
+            assert confirm(n,&t,mask) == least;
+        }
+    }
+    let mut checks = orbits;
+    for i in 0usize..8 {
+        let any = confirm(n,&t,history::word(&mut rng)&circulant::full(n));
+        assert any >= least;
+        checks += 1;
+    }
+    print_uint(n as u64);
+    comma(t.len() as u64);
+    comma(least);
+    comma(ways);
+    comma(orbits);
+    comma(zero);
+    comma(checks);
+    print_str(",");
+    red_classes(n,witness);
+    println();
+    if n > 42 && least == 0 {
+        let mut adj = [0u64;64];
+        direct::from_mask(n,witness,&mut adj);
+        alarm(n,&adj);
+    }
+    witness
+}
+
+// Distinct canonical masks of uniformly drawn circulants.
+pub fn sample(n: usize, rng: &mut [u64]) -> Vec<u64> uses alloc {
+    let mut masks: Vec<u64> = vec_new();
+    if n < 5 || n > circulant::LIMIT || circulant::full(n)/2+1 < ROWS as u64 { return masks; }
+    assert vec_try_reserve(&mut masks,ROWS);
+    // Return a short pool on exhaustion. A caller may not score it as full.
+    for draw in 0usize..(128*ROWS) {
+        if masks.len() == ROWS { break; }
+        let c = circulant::canonical(n,history::word(&mut rng)&circulant::full(n));
+        let mut seen = false;
+        for i in 0usize..masks.len() { if masks[i] == c { seen = true; } }
+        if !seen { vec_push(&mut masks,c); }
+    }
+    masks
+}
+
+// Monotone integer version of 64*log2(c+1), linear within each octave.
+pub fn octave(c: u64) -> u128 {
+    let x = (c as u128)+1;
+    let mut e = 0u32;
+    while (x >> e) > 1 { e += 1; }
+    ((e as u128) << 6) | (((x << 6) >> e) & 63)
+}
+
+// The learner receives the class bits of every row and the costs of the
+// rows it has asked for. Nothing else crosses this boundary.
+pub fn learn(n: usize, t: &[u64], masks: &[u64], scaled: bool, budget: usize) -> Option<u64> uses alloc {
+    if budget == 0 || budget > masks.len() || n < 5 || n > circulant::LIMIT { return None; }
+    let width = circulant::classes(n);
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows,width*masks.len());
+    assert vec_try_reserve(&mut costs,budget);
+    for i in 0usize..masks.len() {
+        for j in 0usize..width { vec_push(&mut rows,((masks[i] >> (j as u32)) & 1) as u128); }
+    }
+    let mut p = pool::new(&rows,width);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut least = u64::MAX;
+    for i in 0usize..budget {
+        match pool::next(&mut p,&rows,&costs,best,high) {
+            Some(row) => {
+                let c = circulant::count(n,&t,masks[row])?;
+                let cost = if scaled { octave(c) } else { c as u128 };
+                vec_push(&mut costs,cost);
+                if c < least { least = c; best = i; }
+                if cost > high { high = cost; }
+            }
+            None => { return None; }
+        }
+    }
+    Some(least)
+}
+
+// First rows of an independent shuffle, optionally those nearest to equal
+// colour classes first. The latter uses the number of red classes only.
+fn control(n: usize, t: &[u64], masks: &[u64], order: &[usize], balanced: bool) -> u64 {
+    let mut least = u64::MAX;
+    let mut used = 0usize;
+    let width = circulant::classes(n);
+    for gap in 0usize..(width+1) {
+        for i in 0usize..order.len() {
+            if used == BUDGET { return least; }
+            let mask = masks[order[i]];
+            if balanced {
+                let mut red = 0usize;
+                for j in 0usize..width { if (mask >> (j as u32)) & 1 != 0 { red += 1; } }
+                let off = if 2*red > width { 2*red-width } else { width-2*red };
+                if off != gap { continue; }
+            }
+            let c = circulant::known(circulant::count(n,&t,mask));
+            if c < least { least = c; }
+            used += 1;
+        }
+    }
+    least
+}
+
+// Zero-based position of a cost within the complete pool, for scoring only.
+fn rank(n: usize, t: &[u64], masks: &[u64], c: u64) -> u64 {
+    let mut below = 0u64;
+    for i in 0usize..masks.len() {
+        if circulant::known(circulant::count(n,&t,masks[i])) < c { below += 1; }
+    }
+    below
+}
+
+pub fn compare(n: usize, t: &[u64], pools: usize, detail: bool) uses io, alloc {
+    // Three rivals, each with wins, ties and losses against uniform order.
+    let mut tally = [0u64;9];
+    let mut ranks = [0u64;4];
+    for k in 0usize..pools {
+        let mut rng = [(1000*n+k) as u64];
+        let masks = sample(n,&mut rng);
+        assert masks.len() == ROWS;
+        let mut order: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut order,ROWS);
+        for i in 0usize..ROWS { vec_push(&mut order,i); }
+        let mut left = ROWS;
+        while left > 1 {
+            let i = (history::word(&mut rng)%(left as u64)) as usize;
+            left -= 1;
+            let temp = order[i];
+            order[i] = order[left];
+            order[left] = temp;
+        }
+        let mut found = [0u64;4];
+        found[0] = control(n,&t,&masks,&order,false);
+        let raw = learn(n,&t,&masks,false,BUDGET);
+        found[1] = circulant::known(raw);
+        let logs = learn(n,&t,&masks,true,BUDGET);
+        found[2] = circulant::known(logs);
+        found[3] = control(n,&t,&masks,&order,true);
+        for i in 0usize..4 { ranks[i] += rank(n,&t,&masks,found[i]); }
+        for i in 0usize..3 {
+            if found[i+1] < found[0] { tally[3*i] += 1; }
+            if found[i+1] == found[0] { tally[3*i+1] += 1; }
+            if found[i+1] > found[0] { tally[3*i+2] += 1; }
+        }
+        if detail {
+            print_uint(n as u64);
+            comma(k as u64);
+            for i in 0usize..4 { comma(found[i]); }
+            println();
+        }
+    }
+    print_str("# n,pools,then wins,ties,losses against random for learn_raw, learn_log, balanced: ");
+    print_uint(n as u64);
+    comma(pools as u64);
+    for i in 0usize..9 { comma(tally[i]); }
+    println();
+    print_str("# rank sums within the pool for random, learn_raw, learn_log, balanced: ");
+    print_uint(n as u64);
+    for i in 0usize..4 { comma(ranks[i]); }
+    println();
+}
+
+// Tabu search from one circulant. Afterwards recount the best graph and all
+// of its one-vertex deletions with the independent enumeration.
+pub fn local(n: usize, t: &[u64], start: u64, runs: usize, steps: usize) uses io {
+    let first = confirm(n,&t,start);
+    let mut shown = u64::MAX;
+    let mut keep = [0u64;64];
+    for k in 0usize..runs {
+        let mut adj = [0u64;64];
+        let mut less = [0u64;64];
+        direct::from_mask(n,start,&mut adj);
+        let mut rng = [(1000*n+k) as u64];
+        let best = flip::tabu(n,&mut adj,first,steps,&mut rng);
+        let mut cliques = 0u64;
+        match direct::count(n,&adj) {
+            Some(c) => {
+                assert c.cliques+c.independent == best && c.visited == direct::choose5(n);
+                cliques = c.cliques;
+            }
+            None => { assert false; }
+        }
+        let mut rest = u64::MAX;
+        for v in 0usize..n {
+            direct::without(n,&adj,v,&mut less);
+            let some = direct::total(n-1,&less);
+            let x = circulant::known(some);
+            assert x <= best;
+            if x < rest { rest = x; }
+        }
+        print_uint(n as u64);
+        comma(k as u64);
+        comma(steps as u64);
+        comma(first);
+        comma(best);
+        comma(cliques);
+        comma(best-cliques);
+        comma(rest);
+        println();
+        if best < shown {
+            shown = best;
+            for i in 0usize..n { keep[i] = adj[i]; }
+        }
+    }
+    if shown == 0 && n > 42 { alarm(n,&keep); return; }
+    print_str("# red neighbours of each vertex in the first best graph, bit j for vertex j: ");
+    for i in 0usize..n {
+        if i != 0 { print_str(" "); }
+        print_uint(keep[i]);
+    }
+    println();
+}
+
+#[test]
+fn learner_budget_and_refusals() uses alloc {
+    let n = 17usize;
+    let t = circulant::table(n);
+    let masks = [0u64,1,3,15,255];
+    // Exhausting the pool finds its least cost. One more query is refused.
+    let mut least = u64::MAX;
+    for i in 0usize..5 {
+        let c = circulant::known(circulant::count(n,&t,masks[i]));
+        if c < least { least = c; }
+    }
+    let all = learn(n,&t,&masks,false,5);
+    assert circulant::known(all) == least;
+    let logs = learn(n,&t,&masks,true,5);
+    assert circulant::known(logs) == least;
+    assert learn(n,&t,&masks,false,6) == None;
+    assert learn(n,&t,&masks,false,0) == None;
+    assert learn(16,&t,&masks,false,1) == None;
+    let mut rng = [7u64];
+    let short = sample(17,&mut rng);
+    assert short.len() == 0;
+    assert learn(n,&t,&masks[0..0],false,1) == None;
+}
+
+#[test]
+fn octaves_are_monotone() {
+    assert octave(0) == 0 && octave(1) == 64 && octave(2) == 96 && octave(3) == 128;
+    let mut last = 0u128;
+    for i in 1u64..5000 {
+        let x = octave(i);
+        assert x >= last;
+        last = x;
+    }
+    assert octave(u64::MAX) == 4096;
+}
+
+#[test]
+fn sampled_masks_are_distinct_representatives() uses alloc {
+    let mut rng = [5u64];
+    let masks = sample(37,&mut rng);
+    assert masks.len() == ROWS;
+    for i in 0usize..ROWS {
+        assert circulant::canonical(37,masks[i]) == masks[i];
+        for j in 0usize..i { assert masks[i] != masks[j]; }
+    }
+}

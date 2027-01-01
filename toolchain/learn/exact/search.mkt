@@ -1,0 +1,114 @@
+// Select an exact integer model. Each candidate has an independently
+// recomputed, clamped score. An explicit table never participates in auto.
+use models::Node;
+use models::Term;
+use models::Score;
+use options::Config;
+
+#[derive(Copy)]
+pub struct Candidate {
+    pub root: usize,
+    pub family: usize,
+    pub score: Score,
+    pub size: usize,
+}
+
+fn better(a: Candidate, b: Candidate, config: &Config) -> bool {
+    let x = a.score;
+    let y = b.score;
+    // Above the budget the smaller excess wins. Within it, preserve
+    // insertion order on ties in size and, if requested, accuracy.
+    if x.max_error != y.max_error && (config.accurate || x.max_error > config.max_error
+        || y.max_error > config.max_error) { return x.max_error < y.max_error; }
+    a.size < b.size
+}
+
+fn consider(nodes: &[Node], terms: &[Term], root: usize, family: usize, rows: &[BigInt],
+            d: usize, labels: &[BigInt], config: &Config, found: &mut Vec<Candidate>)
+        -> Option<()> uses alloc {
+    for i in 0usize..found.len() {
+        let prior = found[i];
+        if models::same(&nodes,&terms,prior.root,root) { return Some(()); }
+    }
+    let score = models::score(&nodes,&terms,root,&rows,d,&labels,&config.range)?;
+    let trial = Candidate { root: root, family: family, score: score,
+                            size: models::size(&nodes,&terms,root) };
+    if !vec_try_reserve(&mut found,1) { return None; }
+    let mut pos = found.len();
+    vec_push(&mut found,trial);
+    while pos > 0 && better(trial,found[pos-1],&config)
+        decreases pos
+    {
+        found[pos] = found[pos-1];
+        pos -= 1;
+    }
+    found[pos] = trial;
+    Some(())
+}
+
+fn done(found: &[Candidate], config: &Config) -> bool {
+    if config.family != options::AUTO || config.accurate || found.len() == 0 { return false; }
+    let first = found[0];
+    let score = first.score;
+    score.max_error <= config.max_error
+}
+
+fn pieces(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize,
+          labels: &[BigInt], config: &Config, found: &mut Vec<Candidate>,
+          unexplained: &mut Vec<usize>) -> Option<()> uses alloc {
+    let mut missing: Vec<usize> = vec_new();
+    let tree = planes::search(&mut nodes,&mut terms,&rows,d,&labels,&config,&mut missing);
+    let mut roots: Vec<usize> = vec_new();
+    match tree {
+        Some(root) => {
+            if !vec_try_reserve(&mut roots,1) { return None; }
+            vec_push(&mut roots,root);
+        },
+        None => {},
+    }
+    if roots.len() == 0 || config.accurate {
+        segments::search(&mut nodes,&mut terms,&rows,d,&labels,&config,&mut roots)?;
+    }
+    let mut any = false;
+    for i in 0usize..roots.len() {
+        if models::parameters(&nodes,&terms,roots[i]) >= labels.len() { continue; }
+        any = true;
+        consider(&nodes,&terms,roots[i],options::PIECEWISE,&rows,d,&labels,&config,&mut found)?;
+    }
+    if !any {
+        if !vec_try_reserve(&mut unexplained,missing.len()) { return None; }
+        for i in 0usize..missing.len() { vec_push(&mut unexplained,missing[i]); }
+    }
+    Some(())
+}
+
+pub fn run(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize,
+           labels: &[BigInt], config: &Config, found: &mut Vec<Candidate>,
+           missing: &mut Vec<usize>) -> Option<()> uses alloc {
+    if found.len() != 0 || missing.len() != 0 { return None; }
+    if options::check(&rows,d,&labels,&config) != 0 { return None; }
+    let automatic = config.family == options::AUTO;
+    if automatic || config.family == options::CONSTANT {
+        let value = fitting::middle(&labels)?;
+        let root = models::constant(&mut nodes,&mut terms,value)?;
+        consider(&nodes,&terms,root,options::CONSTANT,&rows,d,&labels,&config,&mut found)?;
+    }
+    for degree in 1usize..features::max_degree(d)+1 {
+        if done(&found,&config) { break; }
+        let family = if degree == 1 { options::AFFINE } else { options::POLYNOMIAL };
+        if !automatic && family != config.family { continue; }
+        let mut roots: Vec<usize> = vec_new();
+        fitting::fit(&mut nodes,&mut terms,&rows,d,&labels,degree,&config,false,&mut roots)?;
+        for j in 0usize..roots.len() {
+            consider(&nodes,&terms,roots[j],family,&rows,d,&labels,&config,&mut found)?;
+        }
+    }
+    if (automatic || config.family == options::PIECEWISE) && !done(&found,&config) {
+        pieces(&mut nodes,&mut terms,&rows,d,&labels,&config,&mut found,&mut missing)?;
+    }
+    if config.family == options::TABLE {
+        let root = segments::table(&mut nodes,&mut terms,&rows,d,&labels)?;
+        consider(&nodes,&terms,root,options::TABLE,&rows,d,&labels,&config,&mut found)?;
+    }
+    Some(())
+}

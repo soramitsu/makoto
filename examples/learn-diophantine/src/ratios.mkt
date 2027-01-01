@@ -1,0 +1,289 @@
+// The three root pairs are (a,b), (a,c), (b,c) in that order.
+// Keep their identities even when distinct pairs give equal ratios.
+fn alternatives(row: &[BigInt], vals: &mut Vec<BigInt>) -> usize uses alloc {
+    let y=sixths::get(&row,3);
+    let mut roots: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut roots,6) && vec_try_reserve(&mut vals,6);
+    for i in 0usize..3 {
+        let x=sixths::get(&row,i);
+        let d=x.d*y.d;
+        let r=interpolate::root(d*(d+x.n*y.n));
+        assert r>=0;
+        parabola::put(&mut roots,r,d);
+    }
+    let mut best=3usize;
+    for i in 1usize..3 {
+        let x=sixths::get(&roots,i);
+        for j in 0usize..i {
+            let z=sixths::get(&roots,j);
+            let mut a=x.n*z.d;
+            let mut b=x.d*z.n;
+            if a<b { let tmp=a; a=b; b=tmp; }
+            let k=vals.len()/2;
+            if b==0 || a==b {
+                // An undefined pair still occupies its original position.
+                parabola::put(&mut vals,0,1);
+            } else {
+                parabola::put(&mut vals,a,b);
+                if best==3 || vals[2*k]<vals[2*best] { best=k; }
+            }
+        }
+    }
+    best
+}
+
+// Reconstruct every previous sextuple before evaluating any of the new
+// pairs. Use the earlier ratio implementation to check minimum and ties.
+fn setup(known: &[BigInt], outside: &[BigInt], index: &mut quartic::Index, stored: &mut Vec<BigInt>, choices: &mut Vec<BigInt>, skip: &mut Vec<usize>) -> bool uses alloc {
+    wedges::prior(&known,&mut index,&mut stored);
+    if stored.len()!=2857*12 { return false; }
+    assert vec_try_reserve(&mut skip,972) && vec_try_reserve(&mut choices,6*972);
+    for j in 0usize..outside.len()/8 {
+        let mut vals: Vec<BigInt> = vec_new();
+        let best=alternatives(&outside[8*j..8*j+8],&mut vals);
+        if best==3 { return false; }
+        let t=wedges::ratio(&outside[8*j..8*j+8]);
+        if t.n!=vals[2*best] || t.d!=vals[2*best+1] { return false; }
+        let mut six: Vec<BigInt> = vec_new();
+        if !wedges::piezas(t,&mut six) { return false; }
+        let added=quartic::record(&mut index,&mut stored,&six);
+        for i in 0usize..6 { vec_push(&mut choices,vals[i]); }
+        vec_push(&mut skip,best);
+    }
+    stored.len()==3791*12 && skip.len()==972
+}
+
+// A fifth can be regular on one subset and arise from another
+// construction as well. Attribute it to the widest eligible subset.
+fn proposals(six: &[BigInt], vals: &mut Vec<BigInt>, widths: &mut [usize]) uses alloc {
+    for k in 0usize..3 {
+        let start=vals.len()/2;
+        sixths::propose(&six,5-k,&mut vals);
+        for j in start..vals.len()/2 { widths[j]=5-k; }
+    }
+}
+
+fn square_count(six: &[BigInt], x: interpolate::Ratio, sq: &[bool]) -> usize {
+    let n=arrivals::small(x.n,251);
+    let d=arrivals::small(x.d,251);
+    let mut ok=0usize;
+    for j in 0usize..6 {
+        let q=d*arrivals::small(six[2*j+1],251);
+        let m=q+n*arrivals::small(six[2*j],251);
+        if sq[q*m%251] { ok+=1; }
+    }
+    ok
+}
+
+fn charge(dst: &mut [usize], id: usize, score: usize) {
+    dst[1+4*id]+=score;
+    if score>=4 { dst[2+4*id]+=1; }
+    if score>=5 { dst[3+4*id]+=1; }
+    if score==6 { dst[4+4*id]+=1; }
+}
+
+// Five policies choose three distinct proposals each. Only the selected
+// scores enter the learner. Oracle labels also drive the exhaustive run.
+pub fn compare(six: &[BigInt], vals: &[BigInt], widths: &[usize], labels: &[usize], rng: &mut [u64], dst: &mut [usize]) uses alloc {
+    let n=vals.len()/2;
+    if n<3 { return; }
+    assert n<=82;
+    dst[0]+=1;
+    let mut order=[0usize;82];
+    let mut passes=[0usize;82];
+    let mut sq=[false;251];
+    for i in 0usize..251 { sq[i*i%251]=true; }
+    for i in 0usize..n {
+        order[i]=i;
+        passes[i]=square_count(&six,sixths::get(&vals,i),&sq);
+        assert passes[i]>=labels[i];
+    }
+    let mut left=n;
+    while left>1 {
+        let k=(history::word(&mut rng)%(left as u64)) as usize;
+        left-=1;
+        let t=order[k]; order[k]=order[left]; order[left]=t;
+    }
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows,5*n) && vec_try_reserve(&mut costs,3);
+    for i in 0usize..n {
+        let j=order[i];
+        let x=sixths::get(&vals,j);
+        vec_push(&mut rows,fifths::bits(x.n)); vec_push(&mut rows,fifths::bits(x.d));
+        vec_push(&mut rows,if x.n<0 {1u128} else {0u128});
+        vec_push(&mut rows,widths[j] as u128);
+        vec_push(&mut rows,passes[j] as u128);
+    }
+    let mut learner=pool::new(&rows,5);
+    let mut best=0usize;
+    let mut high=0u128;
+    let mut used=[false;246];
+    for turn in 0usize..3 {
+        match pool::next(&mut learner,&rows,&costs,best,high) {
+            Some(i)=>{
+                let score=labels[order[i]];
+                charge(&mut dst,0,score);
+                let loss=(6-score) as u128;
+                vec_push(&mut costs,loss);
+                if loss>high { high=loss; }
+                if loss<costs[best] { best=turn; }
+            }
+            None=>{ assert false; }
+        }
+        charge(&mut dst,1,labels[order[turn]]);
+        for policy in 0usize..3 {
+            let mut top=n;
+            let mut level=0usize;
+            for i in 0usize..n {
+                let j=order[i];
+                if used[policy*82+j] { continue; }
+                let value=if policy==0 {0usize} else if policy==1 {widths[j]} else {passes[j]};
+                if top==n || value>level || (value==level && triangles::height(sixths::get(&vals,j))<triangles::height(sixths::get(&vals,top))) {
+                    top=j; level=value;
+                }
+            }
+            used[policy*82+top]=true;
+            charge(&mut dst,2+policy,labels[top]);
+        }
+    }
+}
+
+fn study(choices: &[BigInt], skip: &[usize], index: &mut quartic::Index, stored: &mut Vec<BigInt>) uses alloc,io {
+    let mut independent=quartic::empty();
+    let mut unique: Vec<BigInt> = vec_new();
+    let mut counts=[0usize;6];
+    let mut slots=[0usize;6];
+    let mut bench=[0usize;21];
+    let mut totals=[0usize;16];
+    let mut data=[0usize;45100];
+    let mut rng=[42u64];
+    print_str("# input,outside,prior_sixes,minimum_sixes"); println();
+    print_str("input,972,2857,934"); println();
+    print_str("# new,id,pair,outside,parameter,a,b,c,d,e,f"); println();
+    for i in 0usize..skip.len() {
+        slots[skip[i]]+=1;
+        for j in 0usize..3 {
+            if j==skip[i] { continue; }
+            counts[0]+=1;
+            let t=sixths::get(&choices,3*i+j);
+            if t.n==0 { continue; }
+            counts[1]+=1;
+            let mut six: Vec<BigInt> = vec_new();
+            if !wedges::piezas(t,&mut six) { continue; }
+            counts[2]+=1;
+            if !quartic::record(&mut independent,&mut unique,&six) { continue; }
+            counts[3]+=1;
+            if !quartic::record(&mut index,&mut stored,&six) { counts[4]+=1; continue; }
+            counts[5]+=1;
+            slots[3+j]+=1;
+            let id=counts[5];
+            print_str("new,");print_uint(id as u64);print_str(",");print_uint((j+1) as u64);
+            print_str(",");print_uint((i+1) as u64);print_str(",");sixths::show(t);
+            for k in 0usize..6 { print_str(",");sixths::show(sixths::get(&six,k)); }
+            println();
+            let mut vals: Vec<BigInt> = vec_new();
+            let mut widths=[0usize;82];
+            let mut labels=[0usize;82];
+            proposals(&six,&mut vals,&mut widths);
+            wedges::extend_six(id,&six,&vals,&mut data,&mut totals,&mut labels);
+            compare(&six,&vals,&widths,&labels,&mut rng,&mut bench);
+        }
+    }
+    assert counts[0]==1944 && counts[4]+counts[5]==counts[3];
+    assert stored.len()==12*(3791+counts[5]);
+    print_str("# alternatives,pairs,defined,valid,distinct,prior,new6"); println();
+    print_str("alternatives,");triangles::show(&counts);
+    print_str("# provenance,min_ab,min_ac,min_bc,new_ab,new_ac,new_bc");println();
+    print_str("provenance,");triangles::show(&slots);
+    print_str("# regular7,15,16,17,18,19,20,21");println();
+    print_str("regular7,");triangles::show(&totals[0..7]);
+    print_str("# bounded,classes,probes,primitive,seventh,control_classes,control_probes,control_primitive,control_seventh,controls");println();
+    print_str("bounded,");triangles::show(&totals[7..16]);
+    print_str("# ranking,policy,pools,edges,at_least_19,at_least_20,perfect");println();
+    for j in 0usize..5 {
+        print_str("ranking,");
+        if j==0 { print_str("learn,"); }
+        if j==1 { print_str("shuffle,"); }
+        if j==2 { print_str("height,"); }
+        if j==3 { print_str("width,"); }
+        if j==4 { print_str("square,"); }
+        print_uint(bench[0] as u64);print_str(",");triangles::show(&bench[1+4*j..5+4*j]);
+    }
+}
+
+fn process() -> Option<usize> uses io,alloc {
+    let mut paths: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let mut known: Vec<BigInt> = vec_new();
+    let size=wedges::load(&mut paths,&mut outside,&mut known)?;
+    let mut index=quartic::empty();
+    let mut stored: Vec<BigInt> = vec_new();
+    let mut choices: Vec<BigInt> = vec_new();
+    let mut skip: Vec<usize> = vec_new();
+    if !setup(&known,&outside,&mut index,&mut stored,&mut choices,&mut skip) { return None; }
+    study(&choices,&skip,&mut index,&mut stored);
+    Some(size)
+}
+
+pub fn run() -> u8 uses io,alloc {
+    match process() {
+        Some(n)=>{ 0 }
+        None=>{ eprint_bytes(b"invalid ratio rows\n"); 1 }
+    }
+}
+
+#[test]
+fn root_pairs_and_zero() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    parabola::put(&mut row,1,1); parabola::put(&mut row,3,1);
+    parabola::put(&mut row,8,1); parabola::put(&mut row,120,1);
+    let mut vals: Vec<BigInt> = vec_new();
+    assert alternatives(&row,&mut vals)==0;
+    assert vals[0]==19 && vals[1]==11 && vals[2]==31 && vals[3]==11 && vals[4]==31 && vals[5]==19;
+    for i in 1usize..3 {
+        let mut six: Vec<BigInt> = vec_new();
+        assert wedges::piezas(sixths::get(&vals,i),&mut six);
+        assert sixths::audit(&six[0..10],sixths::get(&six,5))==15;
+    }
+    // The ratio step uses only the three incident edges.
+    row[0]=-1; row[6]=1;
+    let mut zero: Vec<BigInt> = vec_new();
+    assert alternatives(&row,&mut zero)==2;
+    assert zero[0]==0 && zero[2]==0 && zero[4]==3 && zero[5]==2;
+    row[0]=3; row[2]=63; row[4]=15;
+    let mut tie: Vec<BigInt> = vec_new();
+    assert alternatives(&row,&mut tie)==1 && tie[0]==4 && tie[2]==2 && tie[4]==2;
+}
+
+#[test]
+fn prior_orbits_and_equal_budgets() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    let mut index=quartic::empty();
+    let mut seen: Vec<BigInt> = vec_new();
+    assert quartic::record(&mut index,&mut seen,&row[0..12]);
+    let mut reverse: Vec<BigInt> = vec_new();
+    for i in 0usize..6 { parabola::put(&mut reverse,-row[10-2*i],row[11-2*i]); }
+    assert !quartic::record(&mut index,&mut seen,&reverse);
+    reverse[0]=-row[12]; reverse[1]=row[13];
+    assert sixths::audit(&reverse[0..10],sixths::get(&reverse,5))==15;
+    assert quartic::record(&mut index,&mut seen,&reverse) && seen.len()==24;
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut widths=[0usize;82];
+    let mut labels=[0usize;82];
+    let mut bench=[0usize;21];
+    let mut rng=[42u64];
+    arrivals::insert(&mut vals,sixths::get(&row,6));
+    parabola::put(&mut vals,1,1); parabola::put(&mut vals,2,1);
+    let mut sum=0usize;
+    for i in 0usize..3 {
+        widths[i]=i+3;
+        labels[i]=sixths::audit(&row[0..12],sixths::get(&vals,i))-15;
+        sum+=labels[i];
+    }
+    assert labels[0]==5 && labels[1]<5 && labels[2]<5;
+    compare(&row[0..12],&vals,&widths,&labels,&mut rng,&mut bench);
+    assert bench[0]==1;
+    for i in 0usize..5 { assert bench[1+4*i]==sum && bench[3+4*i]==1 && bench[4+4*i]==0; }
+}

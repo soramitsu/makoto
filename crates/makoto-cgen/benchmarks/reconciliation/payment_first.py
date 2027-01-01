@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import valid_first
 import valid_first_rust as matched
-from core_binding import encoded, run_checker
+from run import encoded, native
 
 SOURCES = {
     **valid_first.SOURCES,
@@ -58,7 +58,7 @@ def compare(first, repeat, build=BUILD, *, exclude=()):
     reports = [matched.replay(root, build, seen=seen) for root in (first, repeat)]
     # Compare the complete ordered paired clocks, including the slow samples.
     clocks = encoded([list(seen), list(exclude)])
-    counts = json.loads(run_checker("reconciliation/payment_links", ["blocks"], [clocks]))
+    counts = json.loads(native("payment_links", "blocks", "-", data=clocks))
     runs = [r for report in reports for r in report["runs"].values()]
     names = list(runs[0]["tests"])
     matched.require(all(list(r["tests"]) == names for r in runs),
@@ -75,29 +75,25 @@ def main(prepare_package=prepare, build=BUILD, description=__doc__):
     p = argparse.ArgumentParser(description=description)
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", type=Path, help="fresh package directory")
-    action.add_argument("--measure", type=Path, help="fresh measurement directory")
     action.add_argument("--replay", type=Path, help="existing matched study")
-    p.add_argument("--base", type=Path, help="delta archive for prepare, valid-first for measure")
-    p.add_argument("--kernel", type=Path, help="C file emitted from the selected release")
+    p.add_argument("--base", type=Path, help="delta archive for prepare")
     p.add_argument("--repeat-archive", type=Path, help="second study for joint replay")
     p.add_argument("--require-faster", action="store_true",
                    help="exit 2 if any elapsed block misses, including the repeat archive")
     args = p.parse_args()
     if args.prepare and args.require_faster:
-        p.error("--require-faster needs a measurement or replay")
-    if bool(args.base) != bool(args.prepare or args.measure) or bool(args.kernel) != bool(args.measure):
-        p.error("use --prepare with --base, --measure with --base and --kernel, or --replay alone")
+        p.error("--require-faster needs a replay")
+    if bool(args.base) != bool(args.prepare):
+        p.error("use --prepare with --base, or --replay alone")
     if args.repeat_archive and not args.replay:
         p.error("--repeat-archive requires --replay")
     if args.prepare:
         prepare_package(args.base, args.prepare)
         return
-    if args.measure:
-        matched.measure(args.measure, args.base, build, args.kernel)
     result = (compare(args.replay, args.repeat_archive, build) if args.repeat_archive
-              else matched.replay(args.measure or args.replay, build))
+              else matched.replay(args.replay, build))
     print(json.dumps(result, indent=2))
-    if (args.measure or args.require_faster) and result["wall_passes"] != result["unique_blocks"]:
+    if args.require_faster and result["wall_passes"] != result["unique_blocks"]:
         raise SystemExit(2)
 
 

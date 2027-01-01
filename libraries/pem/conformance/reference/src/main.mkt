@@ -1,0 +1,131 @@
+// The records for the driver in ../../src/main.mkt and the lines it must print.
+// DIRECTORY holds KEYS keys of each kind from OpenSSL; see openssl.mkt.
+//   zero FILE                 is the first byte of a P-256 scalar 0?
+//   chosen NUMBER             write a P-256 key with a short scalar, 1 to 12
+//   forms DIRECTORY KEYS      write form-N.der for OpenSSL to read
+//   view DIRECTORY KEYS       compare form-N.text with what was built
+//   records DIRECTORY KEYS    write the records
+//   answers FILE              write a line for each record in FILE
+mod random;
+mod der;
+mod armor;
+mod keys;
+mod answer;
+mod openssl;
+mod forms;
+mod mutate;
+mod corpus;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+const LIMIT: usize = 536870912;
+
+fn say(before: &[u8], n: u64, after: &[u8]) uses io, alloc {
+    let mut out = writer();
+    put(&mut out, &before);
+    number(&mut out, n);
+    put(&mut out, &after);
+    let text = take(&mut out);
+    match text { Some(v) => { eprint_bytes(&v); } None => {} }
+}
+
+fn zero() -> u8 uses io, env, fs, alloc {
+    let read = read_argument(2, 4096);
+    match read {
+        Some(d) => {
+            let key = keys::p256_private(&d, 40, 70);
+            if key.error == 0 && key.first[0] == 0 { 0 } else { 1 }
+        }
+        None => 2,
+    }
+}
+
+fn chosen() -> u8 uses io, env, alloc {
+    let given = argument(2, 12);
+    let n: u64 = match given { Some(v) => v, None => 0 };
+    if n == 0 { return 2; }
+    let mut r = random::random(20261218);
+    for i in 1..n as usize + 1 {
+        let scalar = corpus::chosen(&mut r, i);
+        if i == n as usize {
+            let key = der::sec1(&scalar, b"");
+            print_bytes(&key);
+        }
+    }
+    0
+}
+
+fn answers() -> u8 uses io, env, fs, alloc {
+    let read = read_argument(2, LIMIT);
+    match read {
+        Some(d) => {
+            let counts = answer::all(&d);
+            say(b"", counts.records, b" records, ");
+            say(b"", counts.accepted, b" accepted\n");
+            if counts.disagree > 0 { say(b"Encoding again disagrees on ", counts.disagree, b" texts.\n"); }
+            if counts.whole && counts.disagree == 0 { 0 } else { 1 }
+        }
+        None => 2,
+    }
+}
+
+fn records(directory: &[u8], keys: usize) -> u8 uses io, fs, alloc {
+    let checks = corpus::write(&directory, keys);
+    say(b"", checks.total, b" records of short scalars, ");
+    say(b"", checks.accepted, b" accepted, have OpenSSL's numbers\n");
+    if checks.wrong == 0 { return 0; }
+    say(b"The reference disagrees with OpenSSL on ", checks.wrong, b" keys.\n");
+    1
+}
+
+fn view(directory: &[u8], keys: usize) -> u8 uses io, fs, alloc {
+    let read = forms::all(&directory, keys, false);
+    if read == 0 {
+        eprint_bytes(b"OpenSSL reads another key from an encoding.\n");
+        return 1;
+    }
+    say(b"OpenSSL also reads ", read - 1, b" encodings that p256 0.13 refuses.\n");
+    0
+}
+
+fn written(directory: &[u8], keys: usize) -> u8 uses fs, alloc {
+    if forms::all(&directory, keys, true) > 0 { 0 } else { 1 }
+}
+
+fn with_keys(mode: &[u8]) -> u8 uses io, env, fs, alloc {
+    let given = argument(3, 1000);
+    let keys: u64 = match given { Some(v) => v, None => 0 };
+    let path = path_argument(2);
+    if keys == 0 { return 2; }
+    match path {
+        Some(directory) => {
+            if equal(&mode, b"forms") { return written(&directory, keys as usize); }
+            if equal(&mode, b"view") { return view(&directory, keys as usize); }
+            if equal(&mode, b"records") { return records(&directory, keys as usize); }
+            2
+        }
+        None => 2,
+    }
+}
+
+fn run(mode: &[u8]) -> u8 uses io, env, fs, alloc {
+    if equal(&mode, b"zero") { return zero(); }
+    if equal(&mode, b"chosen") { return chosen(); }
+    if equal(&mode, b"answers") { return answers(); }
+    with_keys(&mode)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8; 8];
+    let n = os_arg(1, &mut mode);
+    let status: u8 = if n > 0 && n <= 8 { run(&mode[0..n as usize]) } else { 2 };
+    if status == 2 { eprint_bytes(b"usage: pem_reference zero FILE | chosen NUMBER | answers FILE | (forms | view | records) DIRECTORY KEYS\n"); }
+    status
+}

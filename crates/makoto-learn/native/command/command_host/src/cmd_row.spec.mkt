@@ -1,0 +1,57 @@
+use ml_buffer::Buffer;
+use ml_text::Span;
+
+// The rows of `run` have no tags, because both sides know the types. This module has the numbers
+// and results that a table needs. The host's `rows.rs` lists the encoding of every type.
+
+/// Append an integer in `size` bytes, or a boolean as 0 or 1 in one byte.
+pub fn put_integer(b: &mut Buffer, x: i64, size: usize)
+    uses alloc
+    requires size <= 8
+    ensures b.data.len() >= old(b).data.len();
+
+example put_integer(
+    Buffer { data: [], full: false } => Buffer { data: [254, 255], full: false },
+    -2,
+    2,
+);
+example put_integer(
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+    1,
+    1,
+) forbids ();
+
+/// The integer in `size` bytes from `at` on, or 0 when they are not there.
+pub fn integer(s: &[u8], at: usize, size: usize, signed: bool) -> i64
+    requires size <= 8
+    ensures at >= s.len() ==> result == 0;
+
+example integer([254, 255], 0, 2, true) == -2;
+example integer([], 0, 1, false) != 1;
+
+/// What a function did with one row.
+#[derive(Copy)]
+pub struct Outcome {
+    /// Whether it returned. Its result is then the range `at`, and otherwise that range is a text
+    /// that says why.
+    pub clean: bool,
+    /// The work of the interpreter.
+    pub steps: u64,
+    pub at: Span,
+}
+
+/// The outcome that starts at `from`, for results of `size` bytes. `None` for anything else. The
+/// next outcome starts where `at` ends.
+pub fn outcome(s: &[u8], from: usize, size: usize) -> Option<Outcome>
+    ensures from >= s.len() ==> result == None;
+
+example outcome([0, 7, 0, 0, 0, 0, 0, 0, 0, 5], 0, 1) == Some(Outcome {
+    clean: true,
+    steps: 7,
+    at: Span { start: 9, end: 10 },
+});
+example outcome([], 0, 1) != Some(Outcome {
+    clean: false,
+    steps: 0,
+    at: Span { start: 0, end: 0 },
+});

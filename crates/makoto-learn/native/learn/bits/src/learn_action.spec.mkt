@@ -1,0 +1,131 @@
+use learn_bit_tree::Bit;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// Learn one discrete action from an unsigned record. The caller supplies action IDs and
+// interprets the leaves, including any effects of an action.
+
+#[derive(Copy)]
+pub enum Test {
+    Bit(Bit),
+    AtLeast { column: usize, value: u64 },
+}
+
+/// One node of an action tree. `low` and `high` are the positions of the two children, and
+/// `high` is the one for a test that holds.
+#[derive(Copy)]
+pub enum ActionNode {
+    Leaf(u64),
+    Split { test: Test, low: usize, high: usize },
+}
+
+/// A tree is the list of its nodes, as in `learn_bit_tree`. Node 0 is the root. A parent is
+/// followed by all nodes of its low child, then by all nodes of its high child.
+pub struct Action {
+    pub nodes: Vec<ActionNode>,
+}
+
+impl Action {
+    /// Read only the fields tested along the selected path. `None` when `row` lacks one of them.
+    pub fn predict(&self, row: &[u64]) -> Option<u64>
+        ensures self.nodes.len() == 0 ==> result == None;
+
+    /// Whether two trees are the same.
+    pub fn same(&self, other: &Action) -> bool
+        ensures self.nodes.len() != other.nodes.len() ==> !result
+        ensures self.nodes.len() == 0 && other.nodes.len() == 0 ==> result;
+
+    /// A copy.
+    pub fn copied(&self) -> Result<Action, Failure>
+        uses alloc
+        ensures match result {
+            Ok(t) => t.nodes.len() == self.nodes.len(),
+            Err(_) => self.nodes.len() > 0,
+        };
+}
+
+// A value with a leaf in it cannot be proved well formed in a positive example.
+example Action::predict(Action { nodes: [] }, [1]) == None;
+example Action::predict(Action { nodes: [] }, [1]) != Some(1);
+example Action::same(Action { nodes: [] }, Action { nodes: [] }) == true;
+example Action::same(Action { nodes: [] }, Action { nodes: [] }) != false;
+example Action::copied(Action { nodes: [] }) == Ok(Action { nodes: [] });
+example Action::copied(Action { nodes: [] }) != Err(Failure { kind: Error::Memory, text: [] });
+
+/// Fit byte-valued actions exactly on the supplied rows. Each column has a width in 1..=64.
+/// Each 64-bit column contributes another 64 threshold features toward the limits of
+/// `learn_discover::learn`. Discovery needs complete coverage of each selected local truth
+/// table. The union may contain at most 16 tests. Greedy tree search uses up to 4,096
+/// distinct projections and depth eight. The bounded candidate refits all
+/// projections. Rank exact candidates by emitted size, then validation
+/// error and cost. Always check unseen records separately.
+///
+/// The result predicts every row correctly, which `fit` checks before it returns.
+pub fn fit(rows: &[Vec<u64>], widths: &[u32], labels: &[u64]) -> Result<Action, Failure>
+    uses alloc
+    ensures match result {
+        Ok(a) => rows.len() >= 1 && labels.len() == rows.len() && widths.len() >= 1,
+        Err(_) => true,
+    };
+
+example fit([], [1], []) == Err(
+    Failure {
+        kind: Error::Shape,
+        text: [
+            98,
+            105,
+            116,
+            32,
+            116,
+            114,
+            101,
+            101,
+            115,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            114,
+            111,
+            119,
+            115,
+            32,
+            97,
+            110,
+            100,
+            32,
+            119,
+            105,
+            100,
+            116,
+            104,
+            115,
+            32,
+            105,
+            110,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            52,
+        ],
+    },
+);
+example fit([], [1], []) != Ok(Action { nodes: [] });

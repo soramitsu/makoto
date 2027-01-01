@@ -1,0 +1,128 @@
+// The grid is 2p by 2p. Tile t covers x in p*(t%2).. and y in p*(t/2)..
+// and holds the points with (x+a)(y+b) = k (mod p) for its own (a,b,k).
+// A row stores indices a in 0..7, b in 0..7, k in 0..8 for the four tiles.
+// They denote offsets (a-3)/2 and (b-3)/2, and k in -4..-1 or 1..4, so one
+// row defines a point set at every prime p > 4.
+pub const FIELDS: usize = 12;
+
+pub fn half(index: usize, p: usize) -> usize {
+    ((index+4*p-3)*((p+1)/2)) % p
+}
+
+fn constant(index: usize, p: usize) -> usize {
+    if index < 4 { p+index-4 } else { index-3 }
+}
+
+// out[0..12] receives residues for one prime.
+pub fn residues(p: usize, row: &[usize], out: &mut [usize]) {
+    assert row.len() == FIELDS && p > 4;
+    for t in 0usize..4 {
+        out[3*t] = half(row[3*t],p);
+        out[3*t+1] = half(row[3*t+1],p);
+        out[3*t+2] = constant(row[3*t+2],p);
+    }
+}
+
+// p must be an odd prime and every k nonzero mod p. Each tile contributes
+// p-1 points, with at most one in any row or column of the tile.
+pub fn points(p: usize, tiles: &[usize], xs: &mut Vec<usize>, ys: &mut Vec<usize>) uses alloc {
+    assert p > 2 && tiles.len() == FIELDS && xs.len() == 0 && ys.len() == 0;
+    let mut inverse: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut inverse,p);
+    vec_push(&mut inverse,0usize);
+    vec_push(&mut inverse,1usize);
+    for u in 2usize..p {
+        let v = (p-p/u)*inverse[p%u]%p;
+        vec_push(&mut inverse,v);
+    }
+    assert vec_try_reserve(&mut xs,4*(p-1)) && vec_try_reserve(&mut ys,4*(p-1));
+    for t in 0usize..4 {
+        let a = tiles[3*t];
+        let b = tiles[3*t+1];
+        let k = tiles[3*t+2];
+        assert a < p && b < p && k > 0 && k < p;
+        for x in 0usize..p {
+            let u = (x+a)%p;
+            if u == 0 { continue; }
+            assert u*inverse[u]%p == 1;
+            let y = (k*inverse[u]%p+p-b)%p;
+            vec_push(&mut xs,x+p*(t%2));
+            vec_push(&mut ys,y+p*(t/2));
+        }
+    }
+}
+
+pub fn repeated(a: usize, b: usize, k: usize) -> [usize;12] {
+    [a,b,k,a,b,k,a,b,k,a,b,k]
+}
+
+#[test]
+fn rational_parameters_reduce_at_each_prime() {
+    let primes = [5usize,7,11,13,199];
+    for i in 0usize..5 {
+        let p = primes[i];
+        for index in 0usize..7 { assert (2*half(index,p)+3)%p == index%p; }
+        for index in 0usize..8 { assert constant(index,p) > 0 && constant(index,p) < p; }
+        assert constant(3,p) == p-1 && constant(4,p) == 1;
+    }
+}
+
+// The argument behind the single-curve bound, checked triple by triple.
+#[test]
+fn single_curve_triples_have_slope_one() uses alloc {
+    let primes = [5usize,7,11,13];
+    let mut triples = 0usize;
+    for i in 0usize..4 {
+        let p = primes[i];
+        let q = p as i64;
+        for a in 0usize..p {
+            let b = (3*a+1)%p;
+            let k = 1+a%(p-1);
+            let tiles = repeated(a,b,k);
+            let mut xs: Vec<usize> = vec_new();
+            let mut ys: Vec<usize> = vec_new();
+            points(p,&tiles,&mut xs,&mut ys);
+            assert xs.len() == 4*(p-1) && ys.len() == xs.len();
+            for r in 0usize..xs.len() {
+                assert (xs[r]+a)*(ys[r]+b)%p == k;
+                assert xs[r] < 2*p && ys[r] < 2*p;
+                for s in 0usize..r {
+                    assert xs[r] != xs[s] || ys[r] != ys[s];
+                    for t in 0usize..s {
+                        if !plane::collinear(xs[r],ys[r],xs[s],ys[s],xs[t],ys[t]) { continue; }
+                        triples += 1;
+                        let dx = xs[r] as i64-xs[s] as i64;
+                        let dy = ys[r] as i64-ys[s] as i64;
+                        assert dx == dy || dx == -dy;
+                        let first = (xs[r] as i64-xs[s] as i64)%q == 0 && (ys[r] as i64-ys[s] as i64)%q == 0;
+                        let second = (xs[r] as i64-xs[t] as i64)%q == 0 && (ys[r] as i64-ys[t] as i64)%q == 0;
+                        let third = (xs[s] as i64-xs[t] as i64)%q == 0 && (ys[s] as i64-ys[t] as i64)%q == 0;
+                        assert first || second || third;
+                    }
+                }
+            }
+        }
+    }
+    assert triples > 100;
+}
+
+// Negative control. With different curves per tile the property fails.
+#[test]
+fn separate_curves_have_other_slopes() uses alloc {
+    let tiles = [0usize,0,1,2,5,3,4,1,2,6,3,5];
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    points(13,&tiles,&mut xs,&mut ys);
+    let mut other = 0usize;
+    for r in 0usize..xs.len() {
+        for s in 0usize..r {
+            for t in 0usize..s {
+                if !plane::collinear(xs[r],ys[r],xs[s],ys[s],xs[t],ys[t]) { continue; }
+                let dx = xs[r] as i64-xs[s] as i64;
+                let dy = ys[r] as i64-ys[s] as i64;
+                if dx != dy && dx != -dy { other += 1; }
+            }
+        }
+    }
+    assert other > 0;
+}

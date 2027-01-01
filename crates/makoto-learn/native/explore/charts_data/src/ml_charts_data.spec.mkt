@@ -1,0 +1,182 @@
+use ml_error::Error;
+
+/// The data of a chart: numbers and categories with their names, and with counts of all that is left
+/// out. `ml_charts` makes them from the columns of a table. Row `i` of all of them is the same
+/// observation.
+
+/// A variable that has a number for each row.
+pub struct Numbers {
+    /// The name in markup, for an axis.
+    pub name: Vec<u8>,
+    /// NaN for a missing value and for an infinite one.
+    pub values: Vec<f64>,
+    /// How many rows have a finite number, no number, and an infinite one, which has no place on an axis.
+    pub used: usize,
+    pub missing: usize,
+    pub infinite: usize,
+    /// Whether the numbers are times in days, for an axis with dates.
+    pub dates: bool,
+}
+
+/// Numbers with a name in markup, where NaN means missing.
+pub fn numbers(name: &[u8], values: &[f64]) -> Result<Numbers, Error>
+    uses alloc;
+
+/// The finite numbers of a variable, in the order of the rows.
+pub fn present(x: &Numbers) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// Counts as numbers, for the heights of bars.
+pub fn as_numbers(counts: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// Which of `n` rows a chart draws that has room for `most`: all of them, or a random sample of that size,
+/// always the same one. The sample does not depend on the data.
+pub fn drawn_rows(n: usize, most: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    };
+
+example drawn_rows(2, 5) == Ok([true, true]);
+example drawn_rows(2, 5) != Ok([]);
+
+/// A variable that puts each row into one of some levels.
+pub struct Levels {
+    /// The name in markup.
+    pub name: Vec<u8>,
+    /// The name of each level in markup.
+    pub names: Vec<Vec<u8>>,
+    /// The number of rows of each level.
+    pub counts: Vec<usize>,
+    /// The level of each row, or the number of levels for a missing one.
+    pub codes: Vec<usize>,
+    pub missing: usize,
+    /// How many levels the last one stands for, if `gathered` has put them together, and 0 otherwise.
+    pub others: usize,
+}
+
+/// Levels with a name and names in markup. A code that is no position in `names` means missing.
+pub fn levels(name: &[u8], names: Vec<Vec<u8>>, codes: &[usize]) -> Result<Levels, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => l.others == 0,
+        Err(_) => true,
+    };
+
+example levels("A", [[66]], [0, 1]) == Ok(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0, 1], missing: 1, others: 0 },
+);
+example levels("A", [[66]], [0, 1]) != Ok(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0, 1], missing: 1, others: 1 },
+);
+
+/// The levels at the positions of `order`, in that order. Rows of the other levels become missing.
+/// `Error::Domain` for a position without a level or one that comes twice.
+pub fn reordered(l: &Levels, order: &[usize]) -> Result<Levels, Error>
+    uses alloc
+    ensures match result {
+        Ok(k) => k.others == l.others,
+        Err(_) => true,
+    };
+
+example reordered(
+    Levels {
+        name: [65],
+        names: [[66], [67]],
+        counts: [2, 1],
+        codes: [0, 1, 0],
+        missing: 0,
+        others: 0,
+    },
+    [1, 0],
+) == Ok(
+    Levels {
+        name: [65],
+        names: [[67], [66]],
+        counts: [1, 2],
+        codes: [1, 0, 1],
+        missing: 0,
+        others: 0,
+    },
+);
+example reordered(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 0 },
+    [0],
+) != Ok(Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 1 });
+
+/// The positions of the levels from the one with the most rows to the one with the fewest. Levels with
+/// equally many keep their order.
+pub fn by_count(l: &Levels) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == l.counts.len(),
+        Err(_) => true,
+    };
+
+example by_count(
+    Levels {
+        name: [65],
+        names: [[66], [67]],
+        counts: [1, 2],
+        codes: [0, 1, 1],
+        missing: 0,
+        others: 0,
+    },
+) == Ok([1, 0]);
+example by_count(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 0 },
+) != Ok([]);
+
+/// `l` without the levels that no row has.
+pub fn occurring(l: &Levels) -> Result<Levels, Error>
+    uses alloc
+    ensures match result {
+        Ok(k) => k.others == l.others,
+        Err(_) => true,
+    };
+
+example occurring(
+    Levels { name: [65], names: [[66], [67]], counts: [0, 1], codes: [1], missing: 0, others: 0 },
+) == Ok(Levels { name: [65], names: [[67]], counts: [1], codes: [0], missing: 0, others: 0 });
+example occurring(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 0 },
+) != Ok(Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 1 });
+
+/// `l` itself if it has at most `most` levels. Otherwise the `most - 1` levels with the most rows, in their
+/// order, and a last one for all the others, such as `37 others`. `Error::Domain` for a `most` below 2.
+pub fn gathered(l: Levels, most: usize) -> Result<Levels, Error>
+    uses alloc
+    ensures match result {
+        Ok(k) => k.others == l.others || most >= 2,
+        Err(_) => true,
+    };
+
+example gathered(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 0 },
+    2,
+) == Ok(Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 0 });
+example gathered(
+    Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 0 },
+    0,
+) != Ok(Levels { name: [65], names: [[66]], counts: [1], codes: [0], missing: 0, others: 1 });
+
+/// The numbers of each level, one level after the other: those of level `k` are
+/// `values[starts[k]..starts[k + 1]]`, in the order of the rows.
+pub struct Split {
+    pub values: Vec<f64>,
+    pub starts: Vec<usize>,
+    /// How many rows have a number but no level, a level but no number, and neither.
+    pub without_level: usize,
+    pub without_number: usize,
+    pub without_both: usize,
+}
+
+/// The numbers of `x` by the levels of `l`. `Error::Shape` when they have not equally many rows.
+pub fn split(x: &Numbers, l: &Levels) -> Result<Split, Error>
+    uses alloc;
+
+/// A copy of the numbers of level `k`, and none for a level that is not there.
+pub fn part(s: &Split, k: usize) -> Result<Vec<f64>, Error>
+    uses alloc;

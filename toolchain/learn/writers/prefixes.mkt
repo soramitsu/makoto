@@ -1,0 +1,145 @@
+// Each run fails the listed zero-based allocation queries and succeeds
+// everywhere else. At depth i the remaining siblings are the positions
+// after failures[i] up to the parent's exclusive query count ends[i].
+pub struct Walk {
+    pub failures: Vec<u64>,
+    ends: Vec<u64>,
+    done: bool,
+}
+
+pub fn start() -> Walk uses alloc {
+    Walk { failures: vec_new(), ends: vec_new(), done: false }
+}
+
+// Run both functions before advancing. A distinct continuation must
+// first fail a query reached by at least one of them, so use their
+// maximum query count. A changed run may make more or fewer queries.
+pub fn advance(w: &mut Walk, queries: u64) -> Option<bool> uses alloc {
+    if w.done { return Some(false); }
+    let mut depth = w.failures.len();
+    if w.ends.len() != depth { return None; }
+    let mut next = 0u64;
+    if depth != 0 {
+        let last = w.failures[depth-1];
+        if last >= queries { return None; }
+        next = last+1;
+    }
+    if next < queries {
+        if !vec_try_reserve(&mut w.failures,1) || !vec_try_reserve(&mut w.ends,1) { return None; }
+        vec_push(&mut w.failures,next);
+        vec_push(&mut w.ends,queries);
+        return Some(true);
+    }
+    while depth != 0 {
+        depth -= 1;
+        if w.failures[depth]+1 < w.ends[depth] {
+            w.failures[depth] += 1;
+            return Some(true);
+        }
+        let _position = vec_remove(&mut w.failures,depth);
+        let _end = vec_remove(&mut w.ends,depth);
+    }
+    w.done = true;
+    Some(false)
+}
+
+fn mask(failures: &[u64]) -> u64 {
+    let mut bits = 0u64;
+    for i in 0usize..failures.len() {
+        assert failures[i] < 64;
+        assert i == 0 || failures[i-1] < failures[i];
+        bits |= 1u64 << (failures[i] as u32);
+    }
+    bits
+}
+
+#[test]
+fn failing_the_first_query_opens_two_more() uses alloc {
+    let mut w = start();
+    let expected = [0u64,1,3,7,5];
+    for i in 0usize..expected.len() {
+        let bits = mask(&w.failures);
+        assert bits == expected[i];
+        let n = if bits & 1 != 0 { 3u64 } else { 1u64 };
+        assert advance(&mut w,n) == Some(i+1 < expected.len());
+    }
+}
+
+#[test]
+fn stop_on_first_failure_visits_only_91_paths() uses alloc {
+    let mut w = start();
+    assert w.failures.len() == 0 && advance(&mut w,90) == Some(true);
+    for i in 0usize..90 {
+        assert w.failures.len() == 1 && w.failures[0] == i as u64;
+        assert advance(&mut w,(i as u64)+1) == Some(i < 89);
+    }
+    assert w.failures.len() == 0;
+}
+
+#[test]
+fn a_long_retry_chain_uses_one_path_per_possible_stop() uses alloc {
+    let mut w = start();
+    for i in 0usize..1024 {
+        assert advance(&mut w,(i as u64)+1) == Some(true);
+        assert w.failures.len() == i+1 && w.failures[i] == i as u64;
+    }
+    assert advance(&mut w,1024) == Some(false);
+    assert w.failures.len() == 0 && advance(&mut w,1024) == Some(false);
+}
+
+#[test]
+fn missing_failure_is_inconsistent_even_at_the_boundary() uses alloc {
+    let mut w = start();
+    assert advance(&mut w,u64::MAX) == Some(true);
+    assert advance(&mut w,0) == None;
+    assert advance(&mut w,2) == Some(true);
+    assert advance(&mut w,1) == None;
+    assert advance(&mut w,2) == Some(true);
+    assert w.failures.len() == 1 && w.failures[0] == 1;
+}
+
+// An independent oracle. A bit per internal node specifies whether
+// to make another query. Left and right subtrees model the two answers.
+fn count(tree: u64, bits: u64) -> u64 {
+    let mut node = 0u64;
+    let mut n = 0u64;
+    while node < 7 && ((tree >> (node as u32)) & 1) != 0 {
+        node = 2*node+1+((bits >> (n as u32)) & 1);
+        n += 1;
+    }
+    n
+}
+
+fn shared(a: u64, b: u64, bits: u64) -> u64 {
+    let x = count(a,bits);
+    let y = count(b,bits);
+    if x > y { x } else { y }
+}
+
+#[test]
+fn all_pairs_of_depth_three_trees_match_complete_streams() uses alloc {
+    for a in 0usize..128 {
+        for b in 0usize..128 {
+            let mut expected = 0u64;
+            for j in 0usize..8 {
+                let n = shared(a as u64,b as u64,j as u64);
+                let prefix = (j as u64) & ((1u64 << (n as u32))-1);
+                expected |= 1u64 << (prefix as u32);
+            }
+            let mut seen = 0u64;
+            let mut w = start();
+            while true {
+                let bits = mask(&w.failures);
+                assert bits < 8;
+                let flag = 1u64 << (bits as u32);
+                assert (seen & flag) == 0;
+                seen |= flag;
+                let n = shared(a as u64,b as u64,bits);
+                let more = advance(&mut w,n);
+                assert more != None;
+                if more == Some(false) { break; }
+            }
+            assert seen == expected;
+        }
+    }
+}

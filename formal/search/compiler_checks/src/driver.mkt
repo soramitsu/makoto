@@ -3,7 +3,6 @@ use std::byte_pool::pool;
 use std::byte_pool::intern;
 use std::byte_pool::entry;
 use std::byte_pool::ordered;
-use std::byte_fields::split_ranges;
 use std::byte_fields::line;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -91,7 +90,7 @@ fn pair(items: &mut Writer, name: &[u8], body: &[u8], comma: bool) -> Option<()>
     Some(())
 }
 
-fn rust_sources(paths: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+fn stored_sources(paths: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
     let names = std::file_manifest::ordered_paths(&paths)?;
     let mut out = writer();
     put(&mut out,b"[");
@@ -146,11 +145,11 @@ fn generated(out: &mut Writer, data: &[u8], collections: &[u8], count: usize, an
 
 fn corpus(dir: &[u8], paths: &[u8], files: &[u8], data: &[u8], collections: &[u8], count: usize) -> Option<Vec<u8>> uses alloc,fs {
     let libs = libraries(&dir)?;
-    let sources = rust_sources(&paths)?;
+    let sources = stored_sources(&paths)?;
     let mut out = writer();
     put(&mut out,b"{\"libraries\":");
     put(&mut out,&libs);
-    put(&mut out,b",\"rust\":");
+    put(&mut out,b",\"stored\":");
     put(&mut out,&sources);
     put(&mut out,b",\"templates\":");
     put(&mut out,b"[[\"WORD\",[\"u8\",\"u16\",\"u32\",\"u64\",\"i16\",\"i32\"]],[\"uBITS\",[\"u8\",\"u16\",\"u32\",\"u64\"]],[\"PRED\",[\">= 128\",\"< 128\",\"!= 0\",\"> 127\",\"== 34\",\"< 32\"]],[\"OFFSET\",[\"3\",\"0\"]],[\"STEP\",[\"4\"]],[\"RESULT\",[\"usize\",\"u64\",\"u32\"]],[\"MARKER\",[\"9\"]],[\"EXPR\",[\"x\"]],[\"BITS\",[\"32\"]],[\"PORTu16\",[\"1u16\"]]]");
@@ -214,37 +213,6 @@ fn plant(name: &[u8]) -> Option<()> uses alloc,io {
         print_bytes(b"\x00");
     }
     Some(())
-}
-
-fn manifest(tree: &[u8], side: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let mut out = writer();
-    put(&mut out,b"[workspace]\n[package]\nname = \"");
-    let driver = equal(&side,b"driver");
-    if driver { put(&mut out,b"native_claims"); }
-    else if equal(&side,b"before") || equal(&side,b"after") {
-        put(&mut out,b"emitted_");
-        put(&mut out,&side);
-    } else { return None; }
-    put(&mut out,b"\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\n");
-    let crates = path(&tree,b"crates")?;
-    let names = b"makoto-base makoto-core makoto-front makoto-validate makoto-interp makoto-cgen";
-    let parts = split_ranges(&names,b" ")?;
-    for i in 0usize..parts.len() {
-        if i >= parts.len() { return None; }
-        let a = parts[i].start;
-        let b = parts[i].end;
-        if a >= b || b > names.len() { return None; }
-        let folder = path(&crates,&names[a..b])?;
-        let quoted = encode(&folder)?;
-        put(&mut out,&names[a..b]);
-        put(&mut out,b" = { path = ");
-        put(&mut out,&quoted);
-        put(&mut out,b" }\n");
-    }
-    if driver { put(&mut out,b"num-bigint = \"0.4\"\n"); }
-    put(&mut out,b"serde_json = \"1\"\n");
-    if driver { put(&mut out,b"[profile.release]\ndebug-assertions = true\noverflow-checks = true\n"); }
-    finish(out)
 }
 
 fn records(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
@@ -530,13 +498,6 @@ fn unpack(texts: &[u8], out: &[u8]) -> Option<()> uses fs,alloc {
 }
 
 fn run(cmd: &[u8]) -> Option<u8> uses env,fs,io,alloc {
-    if equal(&cmd,b"manifest") && last(4) {
-        let tree = path_argument(2)?;
-        let side = path_argument(3)?;
-        let text = manifest(&tree,&side)?;
-        print_bytes(&text);
-        return Some(0);
-    }
     if equal(&cmd,b"controls") && last(3) {
         let action = path_argument(2)?;
         if !equal(&action,b"list") { return None; }

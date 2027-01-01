@@ -1,0 +1,220 @@
+// Reflect the successful declaration and three-section control paths
+// in joint.mkt. Bind the keywords, id lookup, theorem tag test, graph
+// arguments, name publication and positive check count to the input.
+// parse, node, graph::define and the byte reader are call boundaries.
+// The shared lexer accepts no block comments
+// and only the recognized subset is given an interpretation.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+
+struct Sites { declaration: usize, append: usize, lookup: usize }
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut a = Sites { declaration: 0, append: 0, lookup: 0 };
+    if !matches(&s,&mut p,b"use graph::Graph; use universe::Levels;")
+        || !matches(&s,&mut p,b"const SORT:usize=1;const VAR:usize=2;const CST:usize=3;") {
+        return None;
+    }
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"declaration") {
+                if a.declaration != 0 { return None; }
+                a.declaration = p.at;
+            } else if same(&s[i..p.at],b"append") {
+                if a.append != 0 { return None; }
+                a.append = p.at;
+            } else if same(&s[i..p.at],b"lookup") {
+                if a.lookup != 0 { return None; }
+                a.lookup = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.declaration == 0 || a.append == 0 || a.lookup == 0 { return None; }
+    Some(a)
+}
+// A successful != rejection test means equality. Reversing it
+// changes the generated proposition, not the proof obligations.
+fn agreement(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"!=") { return Some(true); }
+    if matches(&s,&mut p,b"==") { return Some(false); }
+    None
+}
+fn operand(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"ty") { return Some(true); }
+    if matches(&s,&mut p,b"value") { return Some(false); }
+    None
+}
+fn tag(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"5") { return Some(true); }
+    if matches(&s,&mut p,b"3") { return Some(false); }
+    None
+}
+fn section(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"0") { return Some(0usize); }
+    if matches(&s,&mut p,b"1") { return Some(1usize); }
+    if matches(&s,&mut p,b"2") { return Some(2usize); }
+    None
+}
+struct Program {
+    phase: bool,
+    occupied: bool,
+    theorem: bool,
+    ty: bool,
+    value: bool,
+    either: bool,
+    last: usize,
+    positive: bool,
+}
+fn load(s: &[u8]) -> Option<Program> {
+    let a = locate(&s)?;
+    let mut r = Scan { at: a.lookup };
+    if !matches(&s,&mut r,b"(s:&[u8],p:&Reader,name:&[u8])->usize{let mut i=p.used;")
+        || !matches(&s,&mut r,b"while i>0{i-=1;let start=p.names[3*i];let end=p.names[3*i+1];")
+        || !matches(&s,&mut r,b"if same(&s[start..end],&name){return i;}}p.used}") { return None; }
+    let mut p = Scan { at: a.declaration };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,g:&mut Graph,checks:bool)->Option<()> uses alloc{")
+        || !matches(&s,&mut p,b"if !accept(&s,&mut p,40){return None;}let pos=word(&s,&mut p)?;")
+        || !matches(&s,&mut p,b"let sealed=same(&s[pos..p.cursor],b\"thm\");")
+        || !matches(&s,&mut p,b"let check=same(&s[pos..p.cursor],b\"check\");if check") { return None; }
+    let phase = agreement(&s,&mut p)?;
+    if !matches(&s,&mut p,b"checks||(!check&&!sealed&&!same(&s[pos..p.cursor],b\"def\")){return None;}")
+        || !matches(&s,&mut p,b"let start=word(&s,&mut p)?;let end=p.cursor;p.offset=start;p.limit=end;")
+        || !matches(&s,&mut p,b"if builtin(&s[start..end]){return None;}")
+        || !matches(&s,&mut p,b"let id=lookup(&s,&p,&s[start..end]);if(id!=p.used)") { return None; }
+    let occupied = agreement(&s,&mut p)?;
+    if !matches(&s,&mut p,b"check{return None;}let ty=parse(&s,&mut p,&mut g,0,0)?;let mut value=0usize;")
+        || !matches(&s,&mut p,b"if check{let name=p.names[3*id+2];")
+        || !matches(&s,&mut p,b"if graph::decl(&g,graph::name(&g,name).decl).tag") { return None; }
+    let required = agreement(&s,&mut p)?;
+    let theorem = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return None;}let v=node(&mut g,CST,name,0)?;value=v;}")
+        || !matches(&s,&mut p,b"else{let v=parse(&s,&mut p,&mut g,0,0)?;value=v;}")
+        || !matches(&s,&mut p,b"if !accept(&s,&mut p,41)||p.used!=p.globals{return None;}")
+        || !matches(&s,&mut p,b"let index=graph::define(&mut g,&s[start..end],") { return None; }
+    let ty = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let value = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b",sealed") { return None; }
+    let either = matches(&s,&mut p,b"||");
+    if !either && !matches(&s,&mut p,b"&&") { return None; }
+    if !matches(&s,&mut p,b"check)?;if check{p.checks+=1;}")
+        || !matches(&s,&mut p,b"else{add_name(&mut p,start,end,index)?;p.globals+=1;}Some(())}") { return None; }
+    let mut q = Scan { at: a.append };
+    if !matches(&s,&mut q,b"(g:&mut Graph,l:&mut Levels)->Option<usize>uses alloc,io{")
+        || !matches(&s,&mut q,b"let mut buf:Vec<u8>=vec_new();let mut stops=[0usize;3];let mut n=0usize;")
+        || !matches(&s,&mut q,b"while true{match read_byte(){Some(c)=>{")
+        || !matches(&s,&mut q,b"if buf.len()>=33554432||!vec_try_reserve(&mut buf,1){return None;}")
+        || !matches(&s,&mut q,b"if c==0{if n>=2{return None;}stops[n]=buf.len();n+=1;}vec_push(&mut buf,c);},")
+        || !matches(&s,&mut q,b"None=>{break;},}}if n!=2{return None;}stops[2]=buf.len();")
+        || !matches(&s,&mut q,b"let mut p=Reader{cursor:0,names:vec_new(),used:0,globals:0,checks:0,")
+        || !matches(&s,&mut q,b"offset:0,limit:0,sorts:[0usize;4]};")
+        || !matches(&s,&mut q,b"for k in 1usize..4{let s=universe::successor(&mut l,p.sorts[k-1])?;p.sorts[k]=s;}")
+        || !matches(&s,&mut q,b"for k in 0usize..3{let stop=stops[k];while true{")
+        || !matches(&s,&mut q,b"skip(&buf[0..stop],&mut p);if p.cursor==stop{break;}")
+        || !matches(&s,&mut q,b"if declaration(&buf[0..stop],&mut p,&mut g,k==") { return None; }
+    let last = section(&s,&mut q)?;
+    if !matches(&s,&mut q,b")==None{if k==2{eprint_bytes(b\"Missing or invalid required conclusion \");}")
+        || !matches(&s,&mut q,b"else{eprint_bytes(b\"Invalid source declaration \");}")
+        || !matches(&s,&mut q,b"eprint_bytes(&buf[p.offset..p.limit]);eprint_bytes(b\"\\n\");return None;}")
+        || !matches(&s,&mut q,b"}p.cursor+=1;}if p.checks") { return None; }
+    let zero = agreement(&s,&mut q)?;
+    if !matches(&s,&mut q,b"0{return None;}Some(p.checks)}") { return None; }
+    Some(Program { phase: phase, occupied: occupied, theorem: theorem == required,
+        ty: ty, value: value, either: either, last: last, positive: !zero })
+}
+
+fn bit(x: bool) uses io {
+    if x { print_str(" (-> False False)"); } else { print_str(" False"); }
+}
+fn label(ty: bool) uses io {
+    if ty { print_str("ty"); } else { print_str("value"); }
+}
+fn emit(p: &Program) uses io {
+    print_str("(def MjMode (-> (-> Prop Prop Prop Prop) Prop)\n");
+    print_str("  (fn k (-> Prop Prop Prop Prop) (k");
+    for i in 0usize..3 { bit(i == p.last); }
+    print_str(")))\n");
+    print_str("(def MjGate (-> Prop Prop Prop Prop Prop Prop Prop)\n");
+    print_str("  (fn def Prop sealed Prop check Prop checks Prop known Prop theorem Prop\n");
+    print_str("    (And (Iff check ");
+    if p.phase { print_str("checks"); } else { print_str("(Not checks)"); }
+    print_str(") (And (Or check (Or sealed def))\n");
+    print_str("      (And (Iff known ");
+    if p.occupied { print_str("check"); } else { print_str("(Not check)"); }
+    print_str(") (-> check ");
+    if p.theorem { print_str("theorem"); } else { print_str("(Not theorem)"); }
+    print_str("))))))\n");
+    print_str("(def MjEmit (-> MsWord MsWord MsWord MsWord Prop)\n");
+    print_str("  (fn ty MsWord value MsWord annotation MsWord body MsWord\n");
+    print_str("    (And (McWordEq ");
+    label(p.ty);
+    print_str(" annotation) (McWordEq ");
+    label(p.value);
+    print_str(" body))))\n");
+    print_str("(def MjSeal (-> Prop Prop Prop) (fn sealed Prop check Prop (");
+    if p.either { print_str("Or"); } else { print_str("And"); }
+    print_str(" sealed check)))\n");
+    print_str("(def MjRemember (-> Prop Prop) (fn check Prop (Not check)))\n");
+    print_str("(def MjCount (-> Prop Prop Prop) (fn prior Prop check Prop (Or prior check)))\n");
+    print_str("(def MjFinish (-> Prop Prop) (fn positive Prop ");
+    if p.positive { print_str("positive"); } else { print_str("(Not positive)"); }
+    print_str("))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match load(&s) {
+        Some(p) => { emit(&p); 0 },
+        None => { 1 },
+    }
+}
+
+#[test]
+fn guards_and_arguments() {
+    let mut p = Scan { at: 0 };
+    let s = b"!=5 ==3 ty value unrelated";
+    assert agreement(&s,&mut p) == Some(true);
+    assert tag(&s,&mut p) == Some(true);
+    assert agreement(&s,&mut p) == Some(false);
+    assert tag(&s,&mut p) == Some(false);
+    assert operand(&s,&mut p) == Some(true);
+    assert operand(&s,&mut p) == Some(false);
+    assert operand(&s,&mut p) == None;
+    p.at = 0;
+    assert section(b"3",&mut p) == None;
+    assert section(b"2",&mut p) == Some(2usize);
+}
+
+#[test]
+fn malformed_literals_and_nested_sites() {
+    let mut p = Scan { at: 0 };
+    assert token(b"\"unterminated",&mut p) == None;
+    p.at = 0;
+    assert token(b"/* comment */",&mut p) == None;
+    let s = b"use graph::Graph;use universe::Levels;const SORT:usize=1;const VAR:usize=2;const CST:usize=3;fn declaration(){fn lookup(){}} fn append(){}";
+    assert locate(&s) == None;
+}

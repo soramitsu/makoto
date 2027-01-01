@@ -1,0 +1,93 @@
+use arena::get;
+use arena::global;
+use arena::set_global;
+
+// The functions and variables of the constants in `data`.
+
+fn head(m: &mut Vec<usize>, o: &mut Vec<u8>, item: usize) -> usize uses alloc {
+    let given: usize = get(&m, item, names::TYPE);
+    let of: usize = layout::here(&mut m, given);
+    output::text(&mut o, b"static ");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b" k");
+    output::number(&mut o, get(&m, item, names::NUMBER));
+    output::text(&mut o, b"(void)");
+    return of;
+}
+
+fn compute(s: &[u8], m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, item: usize) uses alloc {
+    let given: usize = tree::second(&m, get(&m, item, names::NODE));
+    hold::reset(&mut m);
+    let of: usize = head(&mut m, &mut o, item);
+    set_global(&mut m, arena::OUTCOME, of);
+    output::text(&mut o, b" {\n");
+    emit::walk(&s, &mut m, &mut o, &mut t, given);
+    branch::leave(&mut m, &mut o, &mut t);
+    output::text(&mut o, b"}\n");
+}
+
+fn asked(m: &[usize], item: usize) -> usize {
+    if get(&m, item, names::KIND) != tree::CONST { return 0; }
+    if fold::scalar(&m, get(&m, item, names::TYPE)) { return 0; }
+    return get(&m, item, names::VALUE);
+}
+
+// Write the functions of all constants that have been asked for, which may
+// ask for more.
+pub fn all(s: &[u8], m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) {
+    let mut more: bool = true;
+    let mut fuel: usize = m.len();
+    set_global(&mut m, arena::CONSTANTS, 1);
+    set_global(&mut m, arena::PAIRS, 0);
+    while more && fuel > 0
+        decreases fuel
+    {
+        more = false;
+        let mut item: usize = global(&m, arena::ITEMS);
+        while item != 0 && fuel > 0
+            decreases fuel
+        {
+            fuel = fuel - 1;
+            let marks: usize = asked(&m, item);
+            if tree::has(marks, data::COMPUTED) && !tree::has(marks, data::WRITTEN) {
+                more = true;
+                data::want(&mut m, item, data::WRITTEN);
+                compute(&s, &mut m, &mut o, &mut t, item);
+            }
+            item = get(&m, item, names::NEXT);
+        }
+        if fuel > 0 { fuel = fuel - 1; }
+    }
+    set_global(&mut m, arena::CONSTANTS, 0);
+}
+
+// The declarations go to `h`, and the statements that set the variables at
+// the start of the program to `o`.
+pub fn declare(m: &mut Vec<usize>, o: &mut Vec<u8>, h: &mut Vec<u8>) {
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let marks: usize = asked(&m, item);
+        let name: usize = get(&m, item, names::NUMBER);
+        if tree::has(marks, data::COMPUTED) {
+            let of: usize = head(&mut m, &mut h, item);
+            output::text(&mut h, b";\n");
+            if tree::has(marks, data::STORED) {
+                output::text(&mut h, b"static ");
+                layout::name(&mut m, &mut h, of);
+                output::text(&mut h, b" K");
+                output::number(&mut h, name);
+                output::text(&mut h, b";\n");
+                output::text(&mut o, b"K");
+                output::number(&mut o, name);
+                output::text(&mut o, b" = k");
+                output::number(&mut o, name);
+                output::text(&mut o, b"();\n");
+            }
+        }
+        item = get(&m, item, names::NEXT);
+    }
+}

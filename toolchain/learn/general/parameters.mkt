@@ -1,0 +1,101 @@
+// Parameter fields of a single numeric model, shared by ordinary and
+// variable-sized inputs. Column numbers index the complete feature list.
+use model::signed;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+
+// A bias, then the weights.
+fn linear(out: &mut Writer, w: &[u64]) uses alloc {
+    put(&mut out,b"{\"weights\":[");
+    for i in 1usize..w.len() {
+        if i > 1 { put(&mut out,b","); }
+        integer(&mut out,signed(w[i]));
+    }
+    put(&mut out,b"],\"bias\":");
+    integer(&mut out,signed(w[0]));
+    put(&mut out,b"}");
+}
+
+// The packed tree is in preorder. The first unused word after a left
+// subtree is the root of its right sibling, or the end of the last tree.
+fn tree(out: &mut Writer, m: &[u64], at: usize, levels: usize) -> usize uses alloc
+    decreases levels
+{
+    if m[at] == 0 {
+        integer(&mut out,signed(m[at+1]));
+        return at+2;
+    }
+    assert levels > 0;
+    put(&mut out,b"{\"feature\":");
+    number(&mut out,m[at]-1);
+    put(&mut out,b",\"threshold\":");
+    integer(&mut out,signed(m[at+1]));
+    put(&mut out,b",\"left\":");
+    let right = tree(&mut out,&m,at+2,levels-1);
+    put(&mut out,b",\"right\":");
+    let end = tree(&mut out,&m,right,levels-1);
+    put(&mut out,b"}");
+    end
+}
+
+fn network(out: &mut Writer, m: &[u64]) uses alloc {
+    let n = 1 + (m[1] as usize);
+    let units = m[3] as usize;
+    let mut at = model::START + n;
+    if signed(m[0]) == model::DEEP {
+        at += units;
+        put(&mut out,b"\"layers\":[");
+        for k in 0usize..units {
+            if k > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            linear(&mut out,&m[at..at + n + k]);
+            put(&mut out,b"]");
+            at += n + k;
+        }
+        put(&mut out,b"],\"readout\":");
+        linear(&mut out,&m[model::START..model::START + n + units]);
+    } else {
+        put(&mut out,b"\"linear\":");
+        linear(&mut out,&m[model::START..model::START + n]);
+        if units > 0 {
+            put(&mut out,b",\"hidden\":[");
+            for k in 0usize..units {
+                if k > 0 { put(&mut out,b","); }
+                put(&mut out,b"{\"unit\":");
+                linear(&mut out,&m[at + 1..at + 1 + n]);
+                put(&mut out,b",\"weight\":");
+                integer(&mut out,signed(m[at]));
+                put(&mut out,b"}");
+                at += 1 + n;
+            }
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b",\"divisor\":");
+    integer(&mut out,signed(m[2]));
+}
+
+fn write(out: &mut Writer, m: &[u64]) uses alloc {
+    let kind = signed(m[0]);
+    if kind == model::CONSTANT { put(&mut out,b"\"value\":"); integer(&mut out,signed(m[1])); return; }
+    if kind == model::TREE { put(&mut out,b"\"tree\":"); let _end = tree(&mut out,&m,model::NODES,8); return; }
+    if kind != model::SUM { network(&mut out,&m); return; }
+    put(&mut out,b"\"bias\":");
+    integer(&mut out,signed(m[3]));
+    put(&mut out,b",\"trees\":[");
+    let mut at = model::START;
+    for k in 0usize..m[2] as usize {
+        if k > 0 { put(&mut out,b","); }
+        at = tree(&mut out,&m,at,8);
+    }
+    put(&mut out,b"]");
+}
+
+pub fn fields(m: &[u64], width: usize) -> Option<Vec<u8>> uses alloc {
+    if width > 16 || !model::complete(&m,width) { return None; }
+    let mut out = std::byte_writer::writer();
+    write(&mut out,&m);
+    std::byte_writer::finish(out)
+}

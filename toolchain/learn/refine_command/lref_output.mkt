@@ -1,0 +1,95 @@
+// What the two searches share: the options, the messages and the output.
+//
+// Interface
+//   Asked, asked()      the options of a search. lcmp_options reads them
+//   say, told           a line of status, a refusal with one reason
+//   record(r, d, kind, node)     a report among the messages of a program
+//   publish(r, a, d, t, o, v, report, name, search)      the new package
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use lpkg_snapshot::Version;
+use lref_trial::Origin;
+use lref_trial::put_words;
+use lref_trial::refuse;
+
+pub const SYNTHESIZE: u64 = 0;
+pub const SUPEROPTIMIZE: u64 = 1;
+pub const EXISTING: u64 = 2;
+
+pub struct Asked {
+    pub action: u64,
+    // The claim is a refinement. EXISTING always has one.
+    pub refines: bool,
+    pub item: Vec<u8>,
+    pub target: Vec<u8>,
+    pub out: Vec<u8>,
+    pub inputs: Vec<u8>,
+    pub measured: bool,
+    pub ties: Vec<u8>,
+    pub tied: bool,
+    pub families: Vec<u8>,
+    pub filtered: bool,
+    pub budget: usize,
+    pub confidence: usize,
+    // --compiler-profile auto
+    pub tunes: bool,
+    pub limits: lref_measure::Ceilings
+}
+
+pub fn asked() -> Asked uses alloc {
+    let limits = lref_measure::ceilings();
+    Asked { action: SYNTHESIZE, refines: false, item: vec_new(), target: vec_new(), out: vec_new(), inputs: vec_new(), measured: false,
+        ties: vec_new(), tied: false, families: vec_new(), filtered: false, budget: 16, confidence: 95, tunes: false, limits: limits }
+}
+
+pub fn say(r: &Reporter, template: &[u8], a: &[u8], b: &[u8]) uses alloc,io {
+    let words = fill(&template,&a,&b,b"");
+    cmd_report::status(&r,b"Kamotsu",&words);
+}
+
+pub fn told(r: &mut Reporter, template: &[u8], why: &[u8]) -> i32 uses alloc,io {
+    let words = fill(&template,&why,b"",b"");
+    refuse(&mut r,&words)
+}
+
+pub fn native_error(r: &mut Reporter, why: &[u8]) -> i32 uses alloc,io { told(&mut r,b"native selection failed: {}",&why) }
+
+pub fn decimal(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,n as u64);
+    out
+}
+
+// The record of a report for a program that reads the messages. It has
+// numbers that no other message has.
+pub fn record(r: &Reporter, d: &mut Doc, kind: &[u8], node: usize) uses alloc,io {
+    let root = lbench_json::copy(&mut d,node);
+    put_words(&mut d,root,b"kind",&kind);
+    put_words(&mut d,root,b"schema",&cmd_report::SCHEMA);
+    let mut line = lbench_json::text(&d,root);
+    cert_text::byte(&mut line,10);
+    if r.json_on_errors { eprint_bytes(&line); } else { print_bytes(&line); }
+}
+
+// The two texts of the output, and the package that they describe.
+pub fn publish(r: &mut Reporter, a: &Asked, d: &Doc, t: &Loaded, o: &Origin, v: &Version, report: usize, name: &[u8], search: usize) -> i32 uses alloc,env,fs,io {
+    let mut one = lbench_json::pretty(&d,report);
+    cert_text::byte(&mut one,10);
+    let mut two = lbench_json::pretty(&d,search);
+    cert_text::byte(&mut two,10);
+    let why = lpkg_publish::publish(&o.root,&a.out,&t.g.files,&v,&one,&name,&two);
+    if why.len() == 0 { return 0; }
+    let words = lpkg_publish::unpublished(&a.out,&why);
+    refuse(&mut r,&words)
+}
+
+// A text as the messages quote it.
+pub fn quoted(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"\"");
+    cert_text::put_escaped(&mut out,&words);
+    cert_text::byte(&mut out,34);
+    out
+}

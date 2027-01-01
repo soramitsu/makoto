@@ -1,0 +1,145 @@
+; Repeated addition on the second factor, with the previous sum
+; exposed at each step. Euclidean division uses x = q*y + r and r < y.
+(def ZcMul CxArith
+  (fn x BiI y BiI z BiI
+    (Pi M (-> BiI BiI Prop)
+      (-> (M BiZ BiZ)
+          (Pi i BiI a BiI b BiI (-> (M i a) (PdPlus a x b) (M (BiS i) b)))
+          (M y z)))))
+(def ZcDivMod (-> BiI BiI BiI BiI Prop)
+  (fn x BiI y BiI q BiI r BiI
+    (Pi P Prop (-> (Pi p BiI (-> (ZcMul q y p) (PdPlus p r x) (BiLt r y) P)) P))))
+(def ZcDiv CxArith
+  (fn x BiI y BiI q BiI
+    (Pi P Prop (-> (Pi r BiI (-> (ZcDivMod x y q r) P)) P))))
+(def ZcMod CxArith
+  (fn x BiI y BiI r BiI
+    (Pi P Prop (-> (Pi q BiI (-> (ZcDivMod x y q r) P)) P))))
+
+; mul checks y first. A zero factor skips the division by y.
+(def ZcTimes (-> BiI BiI BiI (-> BiI CxCmd) CxCmd)
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd)
+    (let product (CxCalc ZcMul x y k)
+      (CxCheck (BiLe y max)
+        (CxIf (BiEq y BiZ) product
+          (CxCalc ZcDiv max y (fn q BiI (CxCheck (BiLe x q) product))))))))
+; remu checks the dividend, the nonzero divisor and its upper bound.
+(def ZcRem (-> BiI BiI BiI (-> BiI CxCmd) CxCmd)
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd)
+    (CxCheck (BiLe x max)
+      (CxCheck (BiNe y BiZ) (CxCheck (BiLe y max) (CxCalc ZcMod x y k))))))
+
+(thm ZcProduct
+  (Pi max BiI x BiI y BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZcTimes max x y k) h b ok)
+        (Pi P Prop (-> (Pi z BiI (-> (ZcMul x y z) (CxOk (k z) h b ok) P)) P))))
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      run (CxOk (ZcTimes max x y k) h b ok)
+    (let product (CxCalc ZcMul x y k)
+    (let bound (fn q BiI (CxCheck (BiLe x q) product))
+    (let divide (CxCalc ZcDiv max y bound)
+    (let test (CxIf (BiEq y BiZ) product divide)
+    (let result (CxOk product h b ok)
+      (CxChecked (BiLe y max) test h b ok run result
+        (fn fits (BiLe y max) branch (CxOk test h b ok)
+          (CxCase (BiEq y BiZ) product divide h b ok branch result
+            (fn zero (BiEq y BiZ) done result done)
+            (fn nz (BiNe y BiZ) calc (CxOk divide h b ok)
+              (calc result
+                (fn q BiI div (ZcDiv max y q) checked (CxOk (bound q) h b ok)
+                  (right (BiLe x q) result (CxChecked (BiLe x q) product h b ok checked)))))))))))))))
+(thm ZcModulo
+  (Pi max BiI x BiI y BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZcRem max x y k) h b ok)
+        (Pi P Prop (-> (Pi q BiI r BiI
+          (-> (ZcDivMod x y q r) (BiLt r y) (CxOk (k r) h b ok) P)) P))))
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      run (CxOk (ZcRem max x y k) h b ok)
+      P Prop give (Pi q BiI r BiI (-> (ZcDivMod x y q r) (BiLt r y) (CxOk (k r) h b ok) P))
+    (let calc (CxCalc ZcMod x y k) (let limit (CxCheck (BiLe y max) calc)
+    (let test (CxCheck (BiNe y BiZ) limit)
+      (CxChecked (BiLe x max) test h b ok run P
+        (fn fits (BiLe x max) first (CxOk test h b ok)
+          (CxChecked (BiNe y BiZ) limit h b ok first P
+            (fn nz (BiNe y BiZ) second (CxOk limit h b ok)
+              (CxChecked (BiLe y max) calc h b ok second P
+                (fn bounded (BiLe y max) rem (CxOk calc h b ok)
+                  (rem P
+                    (fn r BiI mod (ZcMod x y r) next (CxOk (k r) h b ok)
+                      (mod P
+                        (fn q BiI proof (ZcDivMod x y q r)
+                          (proof P
+                            (fn p BiI mul (ZcMul q y p) sum (PdPlus p r x) lt (BiLt r y)
+                              (give q r proof lt next))))))))))))))))))
+
+; The divisor guard rules out success even when x fits the word.
+(thm ZcModZero
+  (Pi max BiI x BiI k (-> BiI CxCmd) (CxRefuses (ZcRem max x BiZ k)))
+  (fn max BiI x BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      run (CxOk (ZcRem max x BiZ k) h b ok)
+    (let limit (CxCheck (BiLe BiZ max) (CxCalc ZcMod x BiZ k))
+    (let test (CxCheck (BiNe BiZ BiZ) limit)
+      (CxChecked (BiLe x max) test h b ok run False
+        (fn fits (BiLe x max) first (CxOk test h b ok)
+          (CxChecked (BiNe BiZ BiZ) limit h b ok first False
+            (fn nz (BiNe BiZ BiZ) second (CxOk limit h b ok)
+              (nz (BiRefl BiZ))))))))))
+
+; Multiplying by zero succeeds without any quotient witness.
+(thm ZcTimesZero
+  (Pi max BiI x BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (BiNat max) (CxOk (k BiZ) h b ok) (CxOk (ZcTimes max x BiZ k) h b ok)))
+  (fn max BiI x BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      fits (BiNat max) next (CxOk (k BiZ) h b ok)
+    (let product (CxCalc ZcMul x BiZ k)
+    (let divide (CxCalc ZcDiv max BiZ (fn q BiI (CxCheck (BiLe x q) product)))
+    (let zero (fn M (-> BiI BiI Prop) base (M BiZ BiZ)
+                  step (Pi i BiI a BiI u BiI (-> (M i a) (PdPlus a x u) (M (BiS i) u))) base)
+      (CxOkYes (BiLe BiZ max) (CxIf (BiEq BiZ BiZ) product divide) CxTrap h b ok fits
+        (CxOkYes (BiEq BiZ BiZ) product divide h b ok (BiRefl BiZ)
+          (CxOkCalc ZcMul x BiZ BiZ k h b ok zero next))))))))
+
+; For every natural x, multiplying or dividing by one yields x.
+; The Euclidean witness also establishes a zero remainder.
+(thm ZcOne
+  (Pi x BiI (-> (BiNat x) (And (ZcMul x Pk1 x) (ZcDivMod x Pk1 x BiZ))))
+  (fn x BiI nat (BiNat x)
+    (let plus (nat (fn n BiI (PdPlus BiZ n n)) (PdBase BiS BiZ)
+          (fn n BiI (PdNext BiS BiZ n n)))
+    (let times (fn M (-> BiI BiI Prop) base (M BiZ BiZ)
+                   step (Pi i BiI a BiI u BiI (-> (M i a) (PdPlus a x u) (M (BiS i) u)))
+          (step BiZ BiZ x base plus))
+      (pair (ZcMul x Pk1 x) (ZcDivMod x Pk1 x BiZ) times
+        (fn P Prop give (Pi p BiI (-> (ZcMul x Pk1 p) (PdPlus p BiZ x) (BiLt BiZ Pk1) P))
+          (give x times (PdBase BiS x) (BiSelf Pk1))))))))
+
+; Exercise the nonzero multiply guard, its quotient of max by
+; one, and the remainder operation in the same successful trace.
+(thm ZcUnit
+  (-> BiSep
+    (Pi max BiI x BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      (-> (BiLe Pk1 max) (BiNat x) (BiLe x max) (CxOk (k BiZ) h b ok)
+          (CxOk (ZcTimes max x Pk1 (fn z BiI (ZcRem max z Pk1 k))) h b ok))))
+  (fn sep BiSep max BiI x BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      fits (BiLe Pk1 max) nat (BiNat x) bound (BiLe x max) next (CxOk (k BiZ) h b ok)
+    (let rem (fn z BiI (ZcRem max z Pk1 k))
+    (let calc (CxCalc ZcMod x Pk1 k) (let limit (CxCheck (BiLe Pk1 max) calc)
+    (let product (CxCalc ZcMul x Pk1 rem)
+    (let room (fn q BiI (CxCheck (BiLe x q) product))
+    (let divide (CxCalc ZcDiv max Pk1 room)
+    (let test (BiEq Pk1 BiZ)
+    (let full (BiTrans BiZ x max nat bound)
+    (let div (fn P Prop give (Pi r BiI (-> (ZcDivMod max Pk1 max r) P))
+          (give BiZ (right (ZcMul max Pk1 max) (ZcDivMod max Pk1 max BiZ) (ZcOne max full))))
+      (ZcOne x nat (CxOk (ZcTimes max x Pk1 rem) h b ok)
+        (fn times (ZcMul x Pk1 x) eq (ZcDivMod x Pk1 x BiZ)
+          (let mod (fn P Prop give (Pi q BiI (-> (ZcDivMod x Pk1 q BiZ) P)) (give x eq))
+          (let done (CxOkYes (BiLe x max) (CxCheck (BiNe Pk1 BiZ) limit) CxTrap h b ok bound
+                (CxOkYes (BiNe Pk1 BiZ) limit CxTrap h b ok (sep BiZ)
+                  (CxOkYes (BiLe Pk1 max) calc CxTrap h b ok fits
+                    (CxOkCalc ZcMod x Pk1 BiZ k h b ok mod next))))
+            (CxOkYes (BiLe Pk1 max) (CxIf test product divide) CxTrap h b ok fits
+              (CxOkNo test product divide h b ok (sep BiZ)
+                (CxOkCalc ZcDiv max Pk1 max room h b ok div
+                  (CxOkYes (BiLe x max) product CxTrap h b ok bound
+                    (CxOkCalc ZcMul x Pk1 x rem h b ok times done))))))))))))))))))))

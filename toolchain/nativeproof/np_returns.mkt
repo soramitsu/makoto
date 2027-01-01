@@ -1,0 +1,801 @@
+// The contract of a returned value. The match on the result is opened with
+// the known constructor, and its parts are proved one after the other. Calls
+// stay closed where the equations of the premises are enough.
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_frame_parts::int_list;
+use np_frame_parts::is_spec;
+use np_frame_parts::nodes;
+use np_frames::bounded;
+use np_frames::case;
+use np_frames::lengths;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::binder_count;
+use np_goal::carriers;
+use np_goal::copy_goal;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::pop;
+use np_num::int_value;
+use np_num::lit;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_scalar_rows::scalar_rows;
+use np_term::F_GET;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::not;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_term::var;
+
+fn nothing(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"no applicable successful return decomposition",&mut t) }
+
+fn with_claim(g: &Goal, claim: u64) -> Goal uses alloc {
+    let mut out = copy_goal(&g);
+    out.claim = claim;
+    out
+}
+fn follows(r: &Rules, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    if np_congruence::ordered(&g,&mut t) { return true; }
+    let mut own = copy_goal(&g);
+    np_integers::establish(&r,&mut own,&mut t)
+}
+
+// ---- Reads that a disjunction compares with numbers -------------------------------------------
+
+// At most two reads with at most three numerals each, in ascending order.
+struct Cuts { reads: Vec<u64>, first: Vec<u64>, second: Vec<u64> }
+
+fn insert(all: &mut Vec<u64>, x: u64, t: &Terms) uses alloc {
+    if contains(&all,x) { return; }
+    push(&mut all,x);
+    let mut i = all.len()-1;
+    let v = int_value(&t,x);
+    while i > 0 {
+        let u = int_value(&t,all[i-1]);
+        if u.v < v.v { return; }
+        all[i] = all[i-1];
+        all[i-1] = x;
+        i -= 1;
+    }
+}
+
+fn endpoints(vars: &Table, a: u64, c: &mut Cuts, t: &Terms) -> bool uses alloc {
+    if is_op(&t,a,AND) || is_op(&t,a,OR) {
+        if !endpoints(&vars,left(&t,a),&mut c,&t) { return false; }
+        return endpoints(&vars,right(&t,a),&mut c,&t);
+    }
+    if !is_op(&t,a,EQ) { return false; }
+    let mut x = left(&t,a);
+    let mut n = right(&t,a);
+    if kind(&t,n) != INT { let y = x; x = n; n = y; }
+    if !int_value(&t,n).good || applies(&t,x,2) != F_GET { return false; }
+    if kind(&t,arg(&t,x,1)) != VAR || kind(&t,arg(&t,x,2)) != INT || !int_list(arg(&t,x,1),&vars,0,&t) { return false; }
+    if !contains(&c.reads,x) {
+        if c.reads.len() >= 2 { return false; }
+        push(&mut c.reads,x);
+    }
+    if c.reads[0] == x { insert(&mut c.first,n,&t); return c.first.len() <= 3; }
+    insert(&mut c.second,n,&t);
+    c.second.len() <= 3
+}
+
+// The facts about one read for a value in each interval and at each numeral.
+// Every comparison with a numeral has one truth value there. The facts of a
+// case have a mark after the last. False when a number has no room.
+fn intervals(x: u64, cut: &[u64], out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let mut probes: Vec<u64> = vec_new();
+    let mut some = false;
+    let mut last = 0i128;
+    for i in 0usize..cut.len() {
+        let k = int_value(&t,cut[i]).v;
+        let before = np_num::sub(k,1);
+        if !before.good { return false; }
+        if !some || last < before.v { push(&mut probes,np_num::low(before.v)); push(&mut probes,np_num::high(before.v)); }
+        push(&mut probes,np_num::low(k));
+        push(&mut probes,np_num::high(k));
+        last = k;
+        some = true;
+    }
+    let after = np_num::add(last,1);
+    if !some || !after.good { return false; }
+    push(&mut probes,np_num::low(after.v));
+    push(&mut probes,np_num::high(after.v));
+    let mut i = 0usize;
+    while i < probes.len() {
+        let v = np_num::join(probes[i],probes[i+1]);
+        i += 2;
+        for j in 0usize..cut.len() {
+            let k = int_value(&t,cut[j]).v;
+            fact(EQ,v == k,x,cut[j],&mut out,&mut t);
+            fact(NE,v != k,x,cut[j],&mut out,&mut t);
+            fact(LT,v < k,x,cut[j],&mut out,&mut t);
+            fact(LE,v <= k,x,cut[j],&mut out,&mut t);
+            fact(GT,v > k,x,cut[j],&mut out,&mut t);
+            fact(GE,v >= k,x,cut[j],&mut out,&mut t);
+        }
+        push(&mut out,0);
+    }
+    true
+}
+fn fact(op: u64, holds: bool, x: u64, k: u64, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let test = infix(op,x,k,&mut t);
+    push(&mut out,if holds { test } else { not(test,&mut t) });
+}
+
+// Every pair of one case from each list, as one list in the same form.
+fn combined(a: &[u64], b: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < a.len() {
+        let mut to = i;
+        while a[to] != 0 { to += 1; }
+        let mut j = 0usize;
+        while j < b.len() {
+            append(&mut out,&a[i..to]);
+            while b[j] != 0 { push(&mut out,b[j]); j += 1; }
+            push(&mut out,0);
+            j += 1;
+        }
+        i = to+1;
+    }
+    out
+}
+
+const MISS: u64 = 0;
+pub const DONE: u64 = 1;
+const FAILED: u64 = 2;
+fn state(ok: bool) -> u64 { if ok { DONE } else { FAILED } }
+
+pub fn alternatives(r: &Rules, g: &Goal, original: &Goal, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,g.claim,OR) { return MISS; }
+    let vars = carriers(&g);
+    let mut c = Cuts { reads: vec_new(), first: vec_new(), second: vec_new() };
+    if !endpoints(&vars,g.claim,&mut c,&t) || c.reads.len() == 0 { return MISS; }
+    let mut cases: Vec<u64> = vec_new();
+    if !intervals(c.reads[0],&c.first,&mut cases,&mut t) { return MISS; }
+    if c.reads.len() == 2 {
+        let mut more: Vec<u64> = vec_new();
+        if !intervals(c.reads[1],&c.second,&mut more,&mut t) { return MISS; }
+        let both = combined(&cases,&more);
+        cases = both;
+    }
+    let before = branch_count(&out);
+    let mut from = 0usize;
+    while from < cases.len() {
+        let mut to = from;
+        while cases[to] != 0 { to += 1; }
+        let facts = np_goal::duplicate(&cases[from..to]);
+        from = to+1;
+        let mut intact = with_claim(&original,g.claim);
+        append(&mut intact.hyps,&facts);
+        if np_congruence::ordered(&intact,&mut t) { let done = settled(&mut out); continue; }
+        let mut sub = copy_goal(&g);
+        for i in 0usize..2 {
+            if !np_cases::simplify(&mut sub,&facts,&mut t) { return state(refuse_with(&mut out,sub.why)); }
+            if !np_closed::simplify(&mut sub,&mut t) { return state(refuse_with(&mut out,sub.why)); }
+            np_guards::simplify(&mut sub,&mut t);
+            if !np_context::simplify(&mut sub,&mut t) { return state(refuse_with(&mut out,sub.why)); }
+        }
+        let mut proved = kind(&t,sub.claim) == TRUE;
+        for i in 0usize..sub.hyps.len() { if kind(&t,sub.hyps[i]) == FALSE { proved = true; } }
+        if !proved { proved = np_congruence::ordered(&sub,&mut t); }
+        if !proved { append(&mut intact.hyps,&sub.hyps); proved = np_congruence::ordered(&intact,&mut t); }
+        if proved { let done = settled(&mut out); }
+        else if !case(&r,&mut sub,&mut out,&mut t) { return FAILED; }
+        if branch_count(&out)-before > 512 { return state(nothing(&mut out,&mut t)); }
+    }
+    DONE
+}
+
+// ---- Shorter terms with conditions ------------------------------------------------------------------
+
+// The length of a subrange, and a subrange of a list after a write outside
+// of it. 0 at a limit.
+fn shorten(a: u64, pre: &mut Vec<u64>, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k != INFIX && k != APP && k != NEG && k != NOT && k != BNOT { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        if k == APP && at == 0 { continue; }
+        let x = shorten(xs[at],&mut pre,&mut room,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if applies(&t,b,1) == F_LEN {
+        let s = arg(&t,b,1);
+        if applies(&t,s,3) != F_SUBRANGE { return b; }
+        let base = arg(&t,s,1);
+        let lo = arg(&t,s,2);
+        let hi = arg(&t,s,3);
+        let zero = num(0,&mut t);
+        let n = seq_len(base,&mut t);
+        push(&mut pre,le(zero,lo,&mut t));
+        push(&mut pre,le(lo,hi,&mut t));
+        push(&mut pre,le(hi,n,&mut t));
+        return infix(SUB,hi,lo,&mut t);
+    }
+    if applies(&t,b,3) != F_SUBRANGE { return b; }
+    let s = arg(&t,b,1);
+    if applies(&t,s,3) != F_UPDATE { return b; }
+    let lo = arg(&t,b,2);
+    let hi = arg(&t,b,3);
+    let at = arg(&t,s,2);
+    let below = lt(at,lo,&mut t);
+    let above = le(hi,at,&mut t);
+    push(&mut pre,infix(OR,below,above,&mut t));
+    let part1 = arg(&t,s,1); np_term::subrange(part1,lo,hi,&mut t)
+}
+
+// A premise can name the value of a large call. Use the variable again. The
+// equation itself justifies this, with its arguments. 0 at a limit.
+fn restore(g: &Goal, a: u64, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k != INFIX && k != APP && k != NEG && k != NOT && k != BNOT && k != PROJ { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        if k == APP && at == 0 { continue; }
+        let x = restore(&g,xs[at],&mut room,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if !is_spec(b,&t) { return b; }
+    let mut tested = 0usize;
+    for j in 0usize..g.hyps.len() {
+        let h = g.hyps[j];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            let v = arg(&t,h,side);
+            let c = arg(&t,h,3-side);
+            if kind(&t,v) != VAR { continue; }
+            if c == b { return v; }
+            if tested >= 8 || kind(&t,c) != APP { continue; }
+            if arg(&t,c,0) != arg(&t,b,0) || count(&t,c) != count(&t,b) { continue; }
+            tested += 1;
+            let same = np_transport::equal(&g,b,c,&mut t);
+            if same { return v; }
+        }
+    }
+    b
+}
+
+// ---- Known predicates -------------------------------------------------------------------------------
+
+// A premise with the same predicate and equal integers in other places. The
+// conditions are the equations of those places. False without a premise.
+fn positive(r: &Rules, g: &Goal, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let a = g.claim;
+    if !is_spec(a,&t) { return false; }
+    let f = arg(&t,a,0);
+    let n = count(&t,a)-1;
+    if np_defs::arity(&r.d,f) != n || n > 12 { return false; }
+    let mut found = false;
+    let mut most: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_spec(h,&t) { continue; }
+        if arg(&t,h,0) != f || count(&t,h)-1 != n { continue; }
+        let mut checks: Vec<u64> = vec_new();
+        let mut fits = true;
+        for j in 1usize..n+1 {
+            let x = arg(&t,a,j);
+            let y = arg(&t,h,j);
+            if !fits || x == y { continue; }
+            if kind(&t,np_defs::param_carrier(&r.d,f,j-1)) != INT_C || checks.len() >= 3 { fits = false; continue; }
+            if !np_observations::same_sum(x,y,&mut t) { fits = false; continue; }
+            push(&mut checks,eq(x,y,&mut t));
+        }
+        if !fits || (found && checks.len() >= most.len()) { continue; }
+        found = true;
+        while most.len() > 0 { let gone = pop(&mut most); }
+        append(&mut most,&checks);
+    }
+    append(&mut out,&most);
+    found
+}
+
+// The three parts of a conjunction: bounds, prefix and the equation of the
+// bytes. `bounds` is 0 for another form.
+struct Field { bounds: u64, prefix: u64, bytes: u64 }
+fn parts_of(a: u64, t: &Terms) -> Field {
+    let miss = Field { bounds: 0, prefix: 0, bytes: 0 };
+    if !is_op(&t,a,AND) { return miss; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if is_op(&t,y,AND) { return Field { bounds: x, prefix: left(&t,y), bytes: right(&t,y) }; }
+    if !is_op(&t,x,AND) { return miss; }
+    Field { bounds: left(&t,x), prefix: right(&t,x), bytes: y }
+}
+fn short_lengths(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut most = 256usize;
+    if !bounded(a,&mut most,0,&t) { return 0; }
+    let mut room = 2048usize;
+    lengths(a,&mut room,0,&mut t)
+}
+
+// A field of bytes with its length before it, after a write outside of both.
+// Every part of the definition has to have the expected form for the list
+// before and after the write.
+pub fn preserved(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    let a = g.claim;
+    if !is_spec(a,&t) || count(&t,a) != 6 { return MISS; }
+    let f = arg(&t,a,0);
+    let changed = arg(&t,a,1);
+    let at = arg(&t,a,2);
+    let end = arg(&t,a,3);
+    let mode = arg(&t,a,4);
+    let bytes = arg(&t,a,5);
+    if applies(&t,changed,3) != F_UPDATE { return MISS; }
+    let before = arg(&t,changed,1);
+    let k = arg(&t,changed,2);
+    let value = arg(&t,changed,3);
+    if kind(&t,before) != VAR { return MISS; }
+    let xs = [before,at,end,mode,bytes];
+    let first = app(f,&xs,&mut t);
+    if !contains(&g.hyps,first) {
+        let own = with_claim(&g,first);
+        if !np_congruence::establish(&own,&mut t) { return MISS; }
+    }
+    if at == before || end == before || mode == before || bytes == before { return MISS; }
+    let mut why = 0u64;
+    let b1 = ob_unfold::unfold_head(&r.d,first,&mut why,&mut t);
+    if b1 == 0 || why != 0 { return MISS; }
+    let b2 = ob_unfold::unfold_head(&r.d,a,&mut why,&mut t);
+    if b2 == 0 || why != 0 { return MISS; }
+    let p = parts_of(b1,&t);
+    let q = parts_of(b2,&t);
+    if p.bounds == 0 || q.bounds == 0 { return MISS; }
+    let u = short_lengths(p.bounds,&mut t);
+    let v = short_lengths(q.bounds,&mut t);
+    if u == 0 || u != v { return MISS; }
+    let size = seq_len(bytes,&mut t);
+    let middle = infix(SUB,end,size,&mut t);
+    if !is_spec(p.prefix,&t) { return MISS; }
+    let codec = arg(&t,p.prefix,0);
+    let ys = [before,at,middle,mode,size];
+    let zs = [changed,at,middle,mode,size];
+    if p.prefix != app(codec,&ys,&mut t) || q.prefix != app(codec,&zs,&mut t) { return MISS; }
+    let s1 = np_term::subrange(before,middle,end,&mut t);
+    let s2 = np_term::subrange(changed,middle,end,&mut t);
+    if p.bytes != eq(s1,bytes,&mut t) || q.bytes != eq(s2,bytes,&mut t) { return MISS; }
+    let mut ranges: Vec<u64> = vec_new();
+    if !ob_footprint::encoded_prefix_ranges(&r.d,codec,&mut ranges,&mut t) { return MISS; }
+    let zero = num(0,&mut t);
+    let n = seq_len(before,&mut t);
+    let below = lt(k,at,&mut t);
+    let above = le(end,k,&mut t);
+    let mut kept: Vec<u64> = vec_new();
+    push(&mut kept,le(zero,at,&mut t));
+    push(&mut kept,le(at,middle,&mut t));
+    push(&mut kept,le(middle,end,&mut t));
+    push(&mut kept,le(end,n,&mut t));
+    push(&mut kept,infix(OR,below,above,&mut t));
+    let known = np_frame_parts::element_bounds(&g,&mut t);
+    let mut i = 0usize;
+    while i < ranges.len() {
+        let lo = ob_ground::int_of(ranges[i],&t);
+        let hi = ob_ground::int_of(ranges[i+1],&t);
+        i += 2;
+        if !np_frame_parts::is_bounded(&known,before,lo,hi,&t) { return state(refuse(&mut out,b"no preserved byte-field predicate",&mut t)); }
+        let low = lit(lo,&mut t);
+        let high = lit(hi,&mut t);
+        push(&mut kept,le(low,value,&mut t));
+        push(&mut kept,le(value,high,&mut t));
+    }
+    let mut sub = copy_goal(&g);
+    push(&mut sub.hyps,p.bounds);
+    if !np_context::simplify(&mut sub,&mut t) { return MISS; }
+    for j in 0usize..kept.len() {
+        sub.claim = kept[j];
+        if np_congruence::ordered(&sub,&mut t) { let done = settled(&mut out); }
+        else if !scalar_rows(&r.d,&sub,&mut out,&mut t) { return FAILED; }
+    }
+    DONE
+}
+
+// ---- The parts of a contract ------------------------------------------------------------------------
+
+fn is_bound(a: u64, t: &Terms) -> bool { is_op(&t,a,LE) || is_op(&t,a,LT) || is_op(&t,a,GE) || is_op(&t,a,GT) }
+
+// The bounds in the first part of a conjunction, which has a proof of its
+// own, for the second part.
+fn preceding_bounds(a: u64, extra: &mut Vec<u64>, t: &Terms) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,a);
+    while todo.len() > 0 {
+        let x = pop(&mut todo);
+        if extra.len() >= 64 { return; }
+        if is_op(&t,x,AND) { push(&mut todo,left(&t,x)); push(&mut todo,right(&t,x)); }
+        else if is_bound(x,&t) && !contains(&extra,x) { push(&mut extra,x); }
+    }
+}
+
+// The condition of a loop that copies only on one path, or 0: a premise for
+// all cells with it, and equal lists without it.
+fn copy_condition(g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    let vars = carriers(&g);
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,IMP) { continue; }
+        let p = left(&t,h);
+        let q = right(&t,h);
+        if kind(&t,q) != FORALL || (!is_op(&t,p,NE) && !is_op(&t,p,EQ)) { continue; }
+        if kind(&t,arg(&t,q,1)) != INT_C { continue; }
+        let without = not(p,&mut t);
+        for j in 0usize..g.hyps.len() {
+            let k = g.hyps[j];
+            if !is_op(&t,k,IMP) { continue; }
+            if left(&t,k) != without || !is_op(&t,right(&t,k),EQ) { continue; }
+            if int_list(left(&t,right(&t,k)),&vars,0,&t) && int_list(right(&t,right(&t,k)),&vars,0,&t) { return p; }
+        }
+    }
+    0
+}
+
+// The parts still to do: a term, the number of definitions opened for it and
+// its own premises, as a range of `pool`.
+struct Todo { items: Vec<u64>, pool: Vec<u64> }
+fn later(q: &mut Todo, a: u64, depth: u64, extra: &[u64]) uses alloc {
+    push(&mut q.items,a);
+    push(&mut q.items,depth);
+    push(&mut q.items,q.pool.len() as u64);
+    push(&mut q.items,extra.len() as u64);
+    append(&mut q.pool,&extra);
+}
+
+// The parts of a conclusion by its connectives. True when there are any.
+fn connective(a: u64, depth: u64, extra: &[u64], q: &mut Todo, t: &mut Terms) -> bool uses alloc {
+    if is_op(&t,a,AND) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        let mut more = np_goal::duplicate(&extra);
+        if kind(&t,y) == FORALL { preceding_bounds(x,&mut more,&t); }
+        later(&mut q,y,depth,&more);
+        later(&mut q,x,depth,&extra);
+        return true;
+    }
+    if kind(&t,a) == NOT {
+        let p = arg(&t,a,0);
+        if is_op(&t,p,OR) {
+            let x = left(&t,p);
+            let y = right(&t,p);
+            let nx = not(x,&mut t);
+            let ny = not(y,&mut t);
+            later(&mut q,nx,depth,&extra);
+            later(&mut q,ny,depth,&extra);
+            return true;
+        }
+        if kind(&t,p) == NOT { later(&mut q,arg(&t,p,0),depth,&extra); return true; }
+    }
+    if !is_op(&t,a,IMP) { return false; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if kind(&t,y) == FALSE { let nx = not(x,&mut t); later(&mut q,nx,depth,&extra); return true; }
+    let mut more = np_goal::duplicate(&extra);
+    push(&mut more,x);
+    later(&mut q,y,depth,&more);
+    true
+}
+
+// Rules for a conclusion that is not decided by equations alone.
+fn by_rules(r: &Rules, g: &Goal, original: &Goal, depth: u64, extra: &[u64], q: &mut Todo, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let a = g.claim;
+    if is_op(&t,a,EQ) {
+        let vars = carriers(&g);
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if int_list(x,&vars,0,&t) && int_list(y,&vars,0,&t) {
+            let mut parts: Vec<u64> = vec_new();
+            np_frame_parts::subrange_parts(x,y,&mut parts,&mut t);
+            for i in 0usize..parts.len() { later(&mut q,parts[i],depth,&extra); }
+            if parts.len() > 0 { return true; }
+            if kind(&t,x) == VAR && kind(&t,y) == VAR {
+                // The case of an error that cannot occur can claim that a
+                // list did not change. The premises have to refute it.
+                let impossible = with_claim(&g,leaf(FALSE,&mut t));
+                return scalar_rows(&r.d,&impossible,&mut out,&mut t);
+            }
+        }
+    }
+    if is_bound(a,&t) || is_op(&t,a,EQ) || kind(&t,a) == NOT {
+        let mut room = 256usize;
+        let x = restore(&g,a,&mut room,&mut t);
+        if x == 0 { return nothing(&mut out,&mut t); }
+        if x != a {
+            let own = with_claim(&g,x);
+            if follows(&r,&own,&mut t) { return settled(&mut out); }
+            return scalar_rows(&r.d,&own,&mut out,&mut t);
+        }
+    }
+    if kind(&t,a) == FORALL {
+        let mut sub = copy_goal(&g);
+        if np_read_chain::conditions(&r,&mut sub,&mut t) != np_read_chain::REFUSED { return scalar_rows(&r.d,&sub,&mut out,&mut t); }
+        let mut own = no_branches();
+        if np_observations::pointwise(&r,&g,&mut own,&mut t) { add_branches(&mut out,&own); return true; }
+    }
+    let mut conditions: Vec<u64> = vec_new();
+    if positive(&r,&g,&mut conditions,&mut t) {
+        for i in 0usize..conditions.len() {
+            let own = with_claim(&g,conditions[i]);
+            if np_congruence::ordered(&own,&mut t) { let done = settled(&mut out); }
+            else if !scalar_rows(&r.d,&own,&mut out,&mut t) { return false; }
+        }
+        return true;
+    }
+    let field = preserved(&r,&g,&mut out,&mut t);
+    if field != MISS { return field == DONE; }
+    if is_bound(a,&t) { return scalar_rows(&r.d,&g,&mut out,&mut t); }
+    if depth < 5 {
+        let mut why = 0u64;
+        let mut next = ob_unfold::unfold_head(&r.d,a,&mut why,&mut t);
+        if why != 0 { return refuse_with(&mut out,why); }
+        if next == 0 { next = np_encoding::chain(&r.d,&g,a,&mut t); }
+        if next == 0 {
+            let mut room = 768usize;
+            next = np_observations::expand(&r.d,a,&mut room,&mut why,&mut t);
+            if why != 0 { return refuse_with(&mut out,why); }
+            if next == 0 { return nothing(&mut out,&mut t); }
+            if next == a { next = 0; }
+        }
+        if next != 0 { later(&mut q,next,depth+1,&extra); return true; }
+    }
+    if kind(&t,a) == FORALL { return np_observations::shift(&r,&g,&mut out,&mut t); }
+    let either = alternatives(&r,&g,&original,&mut out,&mut t);
+    if either != MISS { return either == DONE; }
+    if is_op(&t,a,OR) { return scalar_rows(&r.d,&g,&mut out,&mut t); }
+    np_observations::leaf_rows(&r,&g,&mut out,&mut t)
+}
+
+pub fn decompose(r: &Rules, original: &Goal, split: bool, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&original);
+    np_guards::simplify(&mut g,&mut t);
+    for i in 0usize..2 {
+        np_context::apply_implications(&mut g,&t);
+        if !np_cases::propagate(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+        if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    }
+    if np_congruence::establish(&g,&mut t) { return settled(&mut out); }
+    if !is_op(&t,g.claim,AND) && !is_op(&t,g.claim,OR) { return nothing(&mut out,&mut t); }
+    let known = g.hyps.len();
+    if split {
+        let guard = copy_condition(&g,&mut t);
+        if guard != 0 {
+            for side in 0usize..2 {
+                let active = if side == 0 { guard } else { not(guard,&mut t) };
+                let mut branch = copy_goal(&g);
+                for i in 0usize..branch.hyps.len() {
+                    let h = branch.hyps[i];
+                    if is_op(&t,h,IMP) { if left(&t,h) == active { branch.hyps[i] = right(&t,h); } }
+                }
+                push(&mut branch.hyps,active);
+                if !decompose(&r,&branch,false,&mut out,&mut t) { return false; }
+            }
+            return true;
+        }
+    }
+    let exposed = np_frames::expose_premises(&r.d,&mut g,&mut t);
+    // A part of a true definition holds also when another part is no
+    // statement about numbers.
+    let mut pending = np_goal::duplicate(&g.hyps[known..g.hyps.len()]);
+    let mut parts: Vec<u64> = vec_new();
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        if parts.len()+pending.len() >= 192 { break; }
+        if is_op(&t,a,AND) { push(&mut pending,right(&t,a)); push(&mut pending,left(&t,a)); } else { push(&mut parts,a); }
+    }
+    append(&mut g.hyps,&parts);
+    let base = g.hyps.len();
+    let mut q = Todo { items: vec_new(), pool: vec_new() };
+    let none: Vec<u64> = vec_new();
+    later(&mut q,g.claim,0,&none);
+    let before = branch_count(&out);
+    let mut left_over = 64usize;
+    while q.items.len() > 0 {
+        let size = pop(&mut q.items) as usize;
+        let from = pop(&mut q.items) as usize;
+        let depth = pop(&mut q.items);
+        let mut a = pop(&mut q.items);
+        let extra = np_goal::duplicate(&q.pool[from..from+size]);
+        while g.hyps.len() > base { let gone = pop(&mut g.hyps); }
+        append(&mut g.hyps,&extra);
+        if left_over == 0 || branch_count(&out)-before > 1024 { return nothing(&mut out,&mut t); }
+        left_over -= 1;
+        if connective(a,depth,&extra,&mut q,&mut t) { continue; }
+        let mut pre: Vec<u64> = vec_new();
+        let mut room = 512usize;
+        a = shorten(a,&mut pre,&mut room,&mut t);
+        if a == 0 { return nothing(&mut out,&mut t); }
+        for i in 0usize..pre.len() {
+            let mut own = with_claim(&g,pre[i]);
+            if follows(&r,&own,&mut t) { let done = settled(&mut out); }
+            else if !case(&r,&mut own,&mut out,&mut t) { return false; }
+        }
+        a = np_transport::rewrite(&r,&g,a,&mut out,&mut t);
+        if a == 0 { return nothing(&mut out,&mut t); }
+        g.claim = a;
+        if follows(&r,&g,&mut t) { let done = settled(&mut out); continue; }
+        if !by_rules(&r,&g,&original,depth,&extra,&mut q,&mut out,&mut t) { return false; }
+    }
+    true
+}
+
+// ---- Joined results -----------------------------------------------------------------------------------
+
+// The variables that the premises make equal to one, at most 24, ascending.
+// None for more.
+fn aliases(g: &Goal, id: u64, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    push(&mut out,id);
+    for round in 0usize..8 {
+        let size = out.len();
+        for i in 0usize..g.hyps.len() {
+            let h = g.hyps[i];
+            if !is_op(&t,h,EQ) { continue; }
+            if kind(&t,left(&t,h)) != VAR || kind(&t,right(&t,h)) != VAR { continue; }
+            let x = arg(&t,left(&t,h),0);
+            let y = arg(&t,right(&t,h),0);
+            if !contains(&out,x) && !contains(&out,y) { continue; }
+            if !contains(&out,x) { push(&mut out,x); }
+            if !contains(&out,y) { push(&mut out,y); }
+        }
+        if out.len() == size { break; }
+    }
+    if out.len() > 24 { while out.len() > 0 { let gone = pop(&mut out); } }
+    np_map::sort(&mut out);
+    out
+}
+
+// The combinations of the values of small variables in the arms of a match,
+// with a mark after each.
+fn value_cases(r: &Rules, g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut used: Vec<u64> = vec_new();
+    let mut i = 1usize;
+    while i+1 < count(&t,g.claim) {
+        let complete = nodes(arg(&t,g.claim,i+1),512,&mut used,&t);
+        i += 2;
+    }
+    let mut out: Vec<u64> = vec_new();
+    push(&mut out,0);
+    let mut total = 1usize;
+    for j in 0usize..binder_count(&g) {
+        let x = var(g.binders[BIND*j],&mut t);
+        let c = g.binders[BIND*j+1];
+        if !contains(&used,x) { continue; }
+        let mut values: Vec<u64> = vec_new();
+        if kind(&t,c) == BOOL_C { push(&mut values,leaf(BFALSE,&mut t)); push(&mut values,leaf(BTRUE,&mut t)); }
+        if kind(&t,c) == NAMED_C {
+            let n = np_defs::variant_count(&r.d,c);
+            if n != np_defs::NONE && n <= 4 { for k in 0usize..n { push(&mut values,np_defs::variant(&r.d,c,k)); } }
+        }
+        if values.len() == 0 || total*values.len() > 6 { continue; }
+        total *= values.len();
+        let mut facts: Vec<u64> = vec_new();
+        for k in 0usize..values.len() { push(&mut facts,eq(x,values[k],&mut t)); push(&mut facts,0); }
+        let next = combined(&out,&facts);
+        out = next;
+    }
+    out
+}
+
+fn joined(r: &Rules, g: &Goal, id: u64, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let vars = carriers(&g);
+    let c = get(&vars,id);
+    let element = arg(&t,c,0);
+    let names = aliases(&g,id,&t);
+    if names.len() == 0 { return nothing(&mut out,&mut t); }
+    let cases = value_cases(&r,&g,&mut t);
+    let payload = ob_term::binder(b"joined_payload",&mut t);
+    let inside = var(payload,&mut t);
+    let before = branch_count(&out);
+    for side in 0usize..2 {
+        let value = if side == 0 { call1(b"some",inside,&mut t) } else { mk1(NONE,element,&mut t) };
+        let mut facts: Vec<u64> = vec_new();
+        for i in 0usize..names.len() {
+            if get(&vars,names[i]) != c { continue; }
+            let x = var(names[i],&mut t);
+            push(&mut facts,eq(x,value,&mut t));
+        }
+        let mut from = 0usize;
+        while from < cases.len() {
+            let mut to = from;
+            while cases[to] != 0 { to += 1; }
+            let mut context = np_goal::duplicate(&facts);
+            append(&mut context,&cases[from..to]);
+            from = to+1;
+            let mut branch = copy_goal(&g);
+            if side == 0 { add_binder(&mut branch,payload,element,PLAIN); }
+            if !np_cases::simplify(&mut branch,&context,&mut t) { return refuse_with(&mut out,branch.why); }
+            np_compute::compute(&r,&mut branch,&mut t);
+            if !np_cases::propagate(&mut branch,&mut t) { return refuse_with(&mut out,branch.why); }
+            if !decompose(&r,&branch,true,&mut out,&mut t) { return false; }
+            if branch_count(&out)-before > 2048 { return nothing(&mut out,&mut t); }
+        }
+    }
+    true
+}
+
+pub fn matrices(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,g.claim) != MATCH || binder_count(&g) > 256 || g.hyps.len() > 256 { return nothing(&mut out,&mut t); }
+    let mut room = 65536usize;
+    if !bounded(g.claim,&mut room,0,&t) { return nothing(&mut out,&mut t); }
+    for i in 0usize..g.hyps.len() { if !bounded(g.hyps[i],&mut room,0,&t) { return nothing(&mut out,&mut t); } }
+    let id = np_steps::joined_option(&g,&t);
+    if id != 0 { return joined(&r,&g,id,&mut out,&mut t); }
+    decompose(&r,&g,true,&mut out,&mut t)
+}

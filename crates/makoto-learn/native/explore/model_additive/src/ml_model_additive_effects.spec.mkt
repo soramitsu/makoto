@@ -1,0 +1,55 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_model_additive_state::Model;
+use ml_model_terms::Block;
+
+/// What each part of an additive model contributes, and an approximate test of whether it is
+/// needed.
+///
+/// Take the numbers `g` of a part, their Bayesian covariance `B` and their covariance `F` over
+/// repeated samples at these penalties, both without the dispersion. If the part is 0 and the rest
+/// of the model is right, `T = g^T B^-1 g` over the dispersion is a sum of squares of independent
+/// normal numbers with the variances `v_i`, the eigenvalues of `B^-1 F`. The test replaces it by a
+/// multiple of a chi-squared number with the same mean and variance, whose degrees of freedom are
+/// `(sum v)^2 / sum v^2` (Satterthwaite). With an estimated dispersion the F distribution takes its
+/// place.
+///
+/// The test is approximate for three reasons: this replacement, a covariance that holds only for
+/// large samples unless the family is the normal one, and the penalties. They were chosen with the
+/// same data, and the test takes them as given.
+
+#[derive(Copy)]
+pub struct TermTest {
+    /// What the effect is: `block.part` is the position in the list of parts, and `block.level`
+    /// the category of a curve that belongs to one.
+    pub block: Block,
+    /// The effective degrees of freedom of the part. 1 for a straight line.
+    pub freedom: f64,
+    /// `T` over the dispersion and over its mean when the part is 0.
+    pub statistic: f64,
+    /// The degrees of freedom of the distribution that it is compared with.
+    pub reference: f64,
+    /// The approximate probability of a statistic at least as large when the part is 0.
+    pub chance: f64,
+    /// Whether the penalty of the part was chosen from the same data. `chance` is then too small.
+    /// `write_caution` says by how much.
+    pub chosen: bool,
+}
+
+/// Add the sentence that belongs beside `chance` wherever a program prints it. It says that the
+/// probability is approximate, and how often the test found a part that does nothing.
+pub fn write_caution(b: &mut Buffer, t: &TermTest)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+/// One effect for each block of the model. `left` is the number of residual degrees of freedom for
+/// an estimated dispersion, and infinite for a known one. `searched` tells whether the penalties were
+/// chosen from the data. The statistic of an effect without any column in use is NaN.
+pub fn effects(m: &Model, dispersion: f64, left: f64, searched: bool) -> Result<
+    Vec<TermTest>,
+    Error,
+>
+    uses alloc;
+
+/// The effective degrees of freedom of column `j`: 1 without a penalty, 0 for an infinite one.
+pub fn freedom_at(m: &Model, j: usize) -> f64;

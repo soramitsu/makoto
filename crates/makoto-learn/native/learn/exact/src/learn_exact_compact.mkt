@@ -1,0 +1,586 @@
+use learn_exact_algebra::{independent, least_squares, solve};
+use learn_exact_center::center;
+use learn_exact_grid::{along, cell, cells, chosen, crossings, grid, picked};
+use learn_exact_integer::{
+    Positive,
+    Ratio,
+    bits,
+    ceil,
+    gcd,
+    larger,
+    lcm,
+    magnitude,
+    nearest,
+    positive,
+    simplest,
+};
+use learn_exact_model::power;
+use learn_exact_order::{ends, ranking};
+use learn_failure::{cloned, plain, put};
+use ml_error::Error;
+use ml_vec::row_fits;
+
+/// Above this many unknowns, use least squares instead of the simplex method.
+const MAX_MINIMAX: usize = 12;
+
+/// A rational linear model of the feature columns after a constant column.
+struct Rational {
+    coefficients: Vec<BigInt>,
+    divisor: Positive,
+    /// Achieved or provably unavoidable largest residual over `divisor`.
+    level: BigInt,
+}
+
+pub fn matrix(rows: &Grid, features: &[Monomial]) -> Result<Grid, Failure> {
+    let n: usize = features.len() + 1;
+    let mut data: Vec<BigInt> = vec_new();
+    for i in 0..rows.rows
+        invariant data.len() == i * n
+    {
+        put(&mut data, 1)?;
+        for j in 0..features.len()
+            invariant data.len() == i * n + 1 + j
+        {
+            put(&mut data, valued(&features[j], &rows, i))?;
+        }
+    }
+    Ok(grid(data, rows.rows, n))
+}
+
+/// A monomial at row `i`.
+fn valued(p: &[u8], rows: &Grid, i: usize) -> BigInt
+    requires full(rows) && i < rows.rows
+{
+    proof {
+        row_fits(i as int, rows.rows as int, rows.cols as int);
+    }
+    power(&p, &rows.data[i * rows.cols..i * rows.cols + rows.cols])
+}
+
+/// Small rows first keep the determinants short.
+fn by_size(rows: &Grid) -> Result<Vec<usize>, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let mut sizes: Vec<BigInt> = vec_new();
+    for i in 0..rows.rows {
+        let mut size: BigInt = 0;
+        for j in 0..rows.cols {
+            size = size + (bits(cell(&rows, i, j)) as BigInt);
+        }
+        put(&mut sizes, size)?;
+    }
+    ranking(&sizes)
+}
+
+/// The greatest common divisor of the values and the divisor.
+fn common(x: &[BigInt], divisor: Positive) -> Positive {
+    let mut g: Positive = divisor;
+    for i in 0..x.len() {
+        g = gcd(g, x[i]);
+    }
+    g
+}
+
+/// Cancel what the values share with their divisor.
+fn cancel(x: &mut [BigInt], divisor: Positive) -> Result<Positive, Failure>
+    ensures x.len() == old(x).len()
+{
+    let g = common(&x, divisor);
+    for i in 0..x.len() {
+        x[i] = x[i] / g;
+    }
+    positive(divisor / g)
+}
+
+pub fn interpolate(matrix: &Grid, labels: &[BigInt], independent: &[usize]) -> Result<
+    Option<Solution>,
+    Failure,
+> {
+    if independent.len() != matrix.cols {
+        return Err(plain(Error::Shape));
+    }
+    let mut a = chosen(&matrix, &independent)?;
+    let right = picked(&labels, &independent)?;
+    let mut b = grid(right, independent.len(), 1);
+    let found = solve(&mut a, &mut b)?;
+    match found {
+        Some(d) => {
+            let s = lowest(cells(b), d)?;
+            return sized(s, matrix.cols);
+        }
+        None => {
+            return Ok(None);
+        }
+    }
+}
+
+/// `s`, after a test that it has `n` values.
+fn sized(s: Solution, n: usize) -> Result<Option<Solution>, Failure>
+    ensures match result {
+        Ok(found) => match found {
+            Some(t) => t.x.len() == n,
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if s.x.len() != n {
+        return Err(plain(Error::Shape));
+    }
+    Ok(Some(s))
+}
+
+/// The same solution in lowest terms.
+fn lowest(given: Vec<BigInt>, d: Positive) -> Result<Solution, Failure> {
+    let mut x = given;
+    let divisor = cancel(&mut x, d)?;
+    Ok(Solution { x: x, divisor: divisor })
+}
+
+fn exact(matrix: &Grid, labels: &[BigInt], x: &[BigInt], d: BigInt) -> bool
+    requires full(matrix) && labels.len() == matrix.rows
+{
+    for i in 0..matrix.rows {
+        if along(&matrix, i, &x) != labels[i] * d {
+            return false;
+        }
+    }
+    true
+}
+
+/// The largest residual of a rational model over its divisor.
+fn residual(matrix: &Grid, labels: &[BigInt], x: &[BigInt], d: BigInt) -> BigInt
+    requires full(matrix) && labels.len() == matrix.rows
+{
+    let mut worst: BigInt = 0;
+    for i in 0..matrix.rows {
+        worst = larger(worst, magnitude(labels[i] * d - along(&matrix, i, &x)));
+    }
+    worst
+}
+
+/// The formula of `x[0]` and the features times the other values, over the divisor.
+fn formula(features: &[Monomial], given: Vec<BigInt>, d: Positive) -> Result<Formula, Failure>
+    uses alloc
+{
+    let mut x = given;
+    let divisor = cancel(&mut x, d)?;
+    if x.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let terms = selected(&features, &x)?;
+    Ok(Formula { terms: terms, constant: x[0], divisor: divisor })
+}
+
+/// The features whose value, which follows the constant one in `x`, is not 0.
+fn selected(features: &[Monomial], x: &[BigInt]) -> Result<Vec<(Monomial, BigInt)>, Failure>
+    uses alloc
+{
+    if x.len() == 0 || x.len() - 1 != features.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut terms: Vec<(Monomial, BigInt)> = vec_new();
+    for j in 0..features.len() {
+        if x[j + 1] != 0 {
+            let powers = cloned(&features[j])?;
+            put(&mut terms, (powers, x[j + 1]))?;
+        }
+    }
+    Ok(terms)
+}
+
+/// Replace the constant term.
+fn set(x: &mut [BigInt], constant: BigInt) {
+    if x.len() > 0 {
+        x[0] = constant;
+    }
+}
+
+/// The formula with the given slopes and the best constant. `given[0]` is ignored.
+fn centered(
+    matrix: &Grid,
+    labels: &[BigInt],
+    features: &[Monomial],
+    given: Vec<BigInt>,
+    d: Positive,
+) -> Result<Formula, Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows && matrix.rows >= 1
+{
+    let mut x = given;
+    set(&mut x, 0);
+    let divisor = cancel(&mut x, d)?;
+    let (constant, error) = center(&matrix, &labels, &x, divisor)?;
+    set(&mut x, constant);
+    formula(&features, x, divisor)
+}
+
+/// Append `f` unless it is there.
+fn add(results: &mut Vec<Formula>, f: Formula) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..results.len() {
+        if results[i].same(&f) {
+            return Ok(());
+        }
+    }
+    put(&mut results, f)
+}
+
+/// The features whose columns, counted after the constant one, are among `columns`.
+fn kept(features: &[Monomial], columns: &[usize]) -> Result<Vec<Monomial>, Failure>
+    uses alloc
+    requires columns.len() >= 1
+    ensures match result {
+        Ok(v) => v.len() + 1 == columns.len(),
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<Monomial> = vec_new();
+    for k in 1..columns.len()
+        invariant out.len() + 1 == k
+    {
+        let j: usize = columns[k];
+        if j == 0 || j > features.len() {
+            return Err(plain(Error::Shape));
+        }
+        let powers = cloned(&features[j - 1])?;
+        put(&mut out, powers)?;
+    }
+    Ok(out)
+}
+
+/// All positions below `n`.
+fn every(n: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut all: Vec<usize> = vec_new();
+    for i in 0..n {
+        put(&mut all, i)?;
+    }
+    Ok(all)
+}
+
+pub fn fit(
+    rows: &Grid,
+    labels: &[BigInt],
+    features: &[Monomial],
+    config: &Config,
+    approximate: bool,
+    strict: bool,
+) -> Result<Vec<Formula>, Failure> {
+    if rows.rows == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let whole = matrix(&rows, &features)?;
+    let order = by_size(&rows)?;
+    let found = independent(&whole, &order, features.len() + 1)?;
+    // The constant column is always the first of the independent ones.
+    if found.columns.len() == 0 || found.columns[0] != 0 {
+        return Err(plain(Error::Domain));
+    }
+    let names = kept(&features, &found.columns)?;
+    if found.columns.len() == whole.cols {
+        return resolved(&whole, &labels, &names, &found.rows, &config, approximate, strict);
+    }
+    // Drop columns that the observations cannot distinguish from the others.
+    let all = every(whole.rows)?;
+    let reduced = crossings(&whole, &all, &found.columns)?;
+    if reduced.rows != whole.rows {
+        return Err(plain(Error::Shape));
+    }
+    resolved(&reduced, &labels, &names, &found.rows, &config, approximate, strict)
+}
+
+/// `fit` with independent columns and as many independent rows.
+fn resolved(
+    matrix: &Grid,
+    labels: &[BigInt],
+    features: &[Monomial],
+    independent: &[usize],
+    config: &Config,
+    approximate: bool,
+    strict: bool,
+) -> Result<Vec<Formula>, Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows && matrix.rows >= 1
+    requires matrix.cols == features.len() + 1
+{
+    let mut results: Vec<Formula> = vec_new();
+    let solved = interpolate(&matrix, &labels, &independent)?;
+    match solved {
+        None => Ok(results),
+        Some(s) => {
+            let mut base = Rational { coefficients: vec_new(), divisor: s.divisor, level: 0 };
+            if exact(&matrix, &labels, &s.x, s.divisor) {
+                let x = cloned(&s.x)?;
+                let f = formula(&features, x, s.divisor)?;
+                put(&mut results, f)?;
+                // Nothing within a zero budget can improve on the exact answer.
+                if config.max_error == 0 || config.accurate {
+                    return Ok(results);
+                }
+                base.coefficients = cloned(&s.x)?;
+                return shortened(&matrix, &labels, &features, &config, base, results);
+            }
+            if !approximate {
+                return Ok(results);
+            }
+            let near = approximation(&matrix, &labels, &independent, &config, strict)?;
+            match near {
+                None => Ok(results),
+                Some(base) => shortened(&matrix, &labels, &features, &config, base, results),
+            }
+        }
+    }
+}
+
+/// The rational model with the smallest largest residual, or nearly so for many columns. `None`
+/// when `strict` is set and no coefficients meet the budget.
+fn approximation(
+    matrix: &Grid,
+    labels: &[BigInt],
+    independent: &[usize],
+    config: &Config,
+    strict: bool,
+) -> Result<Option<Rational>, Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows
+{
+    if independent.len() <= MAX_MINIMAX {
+        let found = learn_exact_minimax::fit(&matrix, &labels, &independent)?;
+        return match found {
+            None => Ok(None),
+            Some(m) => {
+                // Truncation can absorb a residual below one, never more.
+                if strict && m.level >= (config.max_error + 1) * m.divisor {
+                    Ok(None)
+                } else {
+                    let mut found = m;
+                    let x = mem_replace(&mut found.coefficients, vec_new());
+                    Ok(Some(rational(x, found.divisor, found.level)))
+                }
+            }
+        };
+    }
+    let found = least_squares(&matrix, &labels)?;
+    match found {
+        None => Ok(None),
+        Some(s) => {
+            let worst = residual(&matrix, &labels, &s.x, s.divisor);
+            let mut found = s;
+            let x = mem_replace(&mut found.x, vec_new());
+            Ok(Some(rational(x, found.divisor, worst)))
+        }
+    }
+}
+
+fn rational(x: Vec<BigInt>, divisor: Positive, level: BigInt) -> Rational {
+    Rational { coefficients: x, divisor: divisor, level: level }
+}
+
+/// The largest magnitude in each column after the first.
+fn reaches(matrix: &Grid) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires full(matrix) && matrix.cols >= 1
+    ensures match result {
+        Ok(v) => v.len() + 1 == matrix.cols,
+        Err(_) => true,
+    }
+{
+    let mut all: Vec<BigInt> = vec_new();
+    for j in 1..matrix.cols
+        invariant all.len() + 1 == j
+    {
+        let mut most: BigInt = 0;
+        for i in 0..matrix.rows {
+            most = larger(most, magnitude(cell(&matrix, i, j)));
+        }
+        put(&mut all, most)?;
+    }
+    Ok(all)
+}
+
+/// Add shorter formulas than `base` that spend the slack which the budget leaves.
+fn shortened(
+    matrix: &Grid,
+    labels: &[BigInt],
+    features: &[Monomial],
+    config: &Config,
+    base: Rational,
+    before: Vec<Formula>,
+) -> Result<Vec<Formula>, Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows && matrix.rows >= 1
+    requires matrix.cols == features.len() + 1
+{
+    let mut results = before;
+    let largest = reaches(&matrix)?;
+    if base.coefficients.len() != features.len() + 1 || largest.len() != features.len() {
+        return Err(plain(Error::Shape));
+    }
+    // Slack is `budget + 1/2 - level`, all over twice the divisor. When the budget is unreachable
+    // aim for the nearest reachable error instead.
+    let two: Positive = base.divisor * 2;
+    let level: BigInt = base.level * 2;
+    let needed = larger(ceil(level - base.divisor, two), 0);
+    let goal = larger(config.max_error, needed);
+    let slack = larger(goal * two + base.divisor - level, 1);
+    spend(&matrix, &labels, &features, &base, &largest, slack, &mut results)?;
+    if config.accurate && needed != goal {
+        let least = larger(needed * two + base.divisor - level, 1);
+        spend(&matrix, &labels, &features, &base, &largest, least, &mut results)?;
+    }
+    let x = cloned(&base.coefficients)?;
+    let f = centered(&matrix, &labels, &features, x, base.divisor)?;
+    add(&mut results, f)?;
+    Ok(results)
+}
+
+/// Add the formulas for one amount of slack.
+fn spend(
+    matrix: &Grid,
+    labels: &[BigInt],
+    features: &[Monomial],
+    base: &Rational,
+    largest: &[BigInt],
+    slack: Positive,
+    results: &mut Vec<Formula>,
+) -> Result<(), Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows && matrix.rows >= 1
+    requires base.coefficients.len() == features.len() + 1 && largest.len() == features.len()
+{
+    let shares: [(BigInt, BigInt); 6] = [(16, 1), (4, 1), (1, 1), (1, 4), (1, 64), (1, 4096)];
+    for i in 0..6usize {
+        let (up, down) = shares[i];
+        let mut s = simple(&base.coefficients, &largest, base.divisor, slack * up, down)?;
+        let x = mem_replace(&mut s.x, vec_new());
+        let f = centered(&matrix, &labels, &features, x, s.divisor)?;
+        add(&mut results, f)?;
+    }
+    // A binary denominator avoids a long common multiple when several unrelated coefficients
+    // need precision.
+    let mut s = binary(&base.coefficients, &largest, base.divisor, slack)?;
+    let x = mem_replace(&mut s.x, vec_new());
+    let f = centered(&matrix, &labels, &features, x, s.divisor)?;
+    add(&mut results, f)
+}
+
+/// Slopes with short denominators. The slack is shared equally and spent at the largest input.
+fn simple(
+    x: &[BigInt],
+    largest: &[BigInt],
+    divisor: Positive,
+    slack: BigInt,
+    down: BigInt,
+) -> Result<Solution, Failure>
+    uses alloc
+    requires x.len() == largest.len() + 1
+{
+    let count: BigInt = largest.len() as BigInt;
+    let mut shared: Positive = 1;
+    let mut slopes: Vec<Ratio> = vec_new();
+    for j in 0..largest.len() {
+        let scale: BigInt = largest[j] * down * count;
+        let n: BigInt = x[j + 1] * 2 * scale;
+        let d = positive(scale * (divisor * 2))?;
+        let r = simplest(Ratio { n: n - slack, d: d }, Ratio { n: n + slack, d: d })?;
+        shared = lcm(shared, r.d)?;
+        put(&mut slopes, r)?;
+    }
+    let out = extended(&slopes, shared)?;
+    Ok(Solution { x: out, divisor: shared })
+}
+
+/// A 0 and the numerators of the ratios over a common multiple of their denominators.
+fn extended(slopes: &[Ratio], shared: Positive) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    put(&mut out, 0)?;
+    for j in 0..slopes.len() {
+        put(&mut out, slopes[j].n * (shared / slopes[j].d))?;
+    }
+    Ok(out)
+}
+
+/// Slopes over a power of two.
+fn binary(x: &[BigInt], largest: &[BigInt], divisor: Positive, slack: Positive) -> Result<
+    Solution,
+    Failure,
+>
+    uses alloc
+    requires x.len() == largest.len() + 1
+{
+    let (_, most) = ends(&largest);
+    let reach: BigInt = most * (largest.len() as BigInt) * (divisor * 2);
+    let shift: u64 = bits(reach / slack);
+    if shift >= u32::MAX as u64 {
+        return Err(plain(Error::Limit));
+    }
+    let shared = positive(1BigInt << ((shift + 1) as u32))?;
+    let mut out: Vec<BigInt> = vec_new();
+    put(&mut out, 0)?;
+    for j in 0..largest.len() {
+        put(&mut out, nearest(x[j + 1] * shared, divisor))?;
+    }
+    Ok(Solution { x: out, divisor: shared })
+}
+
+pub fn within(rows: &Grid, labels: &[BigInt], features: &[Monomial], config: &Config) -> Result<
+    Option<Formula>,
+    Failure,
+> {
+    if rows.rows == 0 {
+        return Ok(None);
+    }
+    let (low, high) = ends(&labels);
+    if high - low <= config.max_error * 2 {
+        return Ok(Some(Formula::constant(low + (high - low) / 2)));
+    }
+    let mut all = fit(&rows, &labels, &features, &config, true, true)?;
+    let mut best: Option<usize> = None;
+    let mut least: u64 = 0;
+    for i in 0..all.len()
+        invariant match best {
+            Some(b) => b < i,
+            None => true,
+        }
+    {
+        if explains(&all[i], &rows, &labels, &config) {
+            let size = all[i].size();
+            if best == None || size < least {
+                best = Some(i);
+                least = size;
+            }
+        }
+    }
+    match best {
+        Some(b) => {
+            if b >= all.len() {
+                return Ok(None);
+            }
+            let f = mem_replace(&mut all[b], Formula::constant(0));
+            Ok(Some(f))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn fits(f: &Formula, x: &[BigInt], y: BigInt, config: &Config) -> bool {
+    magnitude(config.range.clamp(f.predict(&x)) - y) <= config.max_error
+}
+
+pub fn explains(f: &Formula, rows: &Grid, labels: &[BigInt], config: &Config) -> bool {
+    for i in 0..rows.rows {
+        proof {
+            row_fits(i as int, rows.rows as int, rows.cols as int);
+        }
+        if !fits(&f, &rows.data[i * rows.cols..i * rows.cols + rows.cols], labels[i], &config) {
+            return false;
+        }
+    }
+    true
+}

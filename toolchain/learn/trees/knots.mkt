@@ -1,0 +1,217 @@
+// Each unit is [first feature, second feature, first weight, second weight,
+// previous activation weight, bias]. Signed words store i64 bit patterns.
+// The four modes are shallow, deep through zero, deep with free thresholds
+// and deep with a midpoint first fold on a single byte.
+const SMALL: u64 = 0x3d719799812dea11;
+const PERFECT: u64 = 0x3ddb7cdfd9d7bdbb;
+const ONE: u64 = 0x3ff0000000000000;
+const TWO: u64 = 0x4000000000000000;
+
+fn number(x: i64) -> u64 {
+    if x < 0 { return real::neg(real::f((-x) as usize)); }
+    real::f(x as usize)
+}
+
+pub fn activate(unit: &[u64], row: &[u8], prev: i64) -> i64 {
+    let value = (unit[5] as% i64)+(unit[2] as% i64)*(row[unit[0] as usize] as i64)
+        +(unit[3] as% i64)*(row[unit[1] as usize] as i64)+(unit[4] as i64)*prev;
+    if value < 0 { return 0; }
+    value
+}
+
+// A byte projection has magnitude at most 510 plus twice the preceding
+// activation. The first layer has no predecessor, and depth is at most
+// four. Use twelve low bits to order equal projections by row index.
+fn sort(keys: &mut [u64]) {
+    let mut gap = 1usize;
+    while gap < keys.len()/3 { gap = 3*gap+1; }
+    while gap > 0 {
+        for i in gap..keys.len() {
+            let key = keys[i];
+            let mut j = i;
+            while j >= gap && keys[j-gap] > key {
+                keys[j] = keys[j-gap];
+                j -= gap;
+            }
+            keys[j] = key;
+        }
+        gap = gap/3;
+    }
+}
+
+fn value(key: u64) -> i64 { ((key >> 12) as i64)-65536 }
+
+// The most frequent centered projections on small grids are 0, 1
+// and -1. Avoid a software product here without regrouping any sums.
+fn accumulate(sum: u64, x: i64, factor: u64, v: u64) -> u64 {
+    if x == 0 { return sum; }
+    if x == 1 { return real::add(sum,v); }
+    if x == -1 { return real::sub(sum,v); }
+    real::add(sum,real::mul(factor,v))
+}
+
+// A knot t adds a rectifier with residual inner product p - t*q and
+// squared projected norm a - 2*t*b + t*t*c. Use the same binary64
+// operation order for the endpoints and the interior stationary point.
+fn sweep(keys: &[u64], state: &[u64], zero: bool, best: &mut [u64]) -> bool {
+    let lo = value(keys[0]);
+    let hi = value(keys[keys.len()-1]);
+    if lo == hi || (zero && (lo >= 0 || hi <= 0)) { return false; }
+    let n = real::f(keys.len());
+    let range = number(hi-lo);
+    let cutoff = real::mul(real::mul(real::mul(SMALL,range),range),n);
+    let origin = (lo+hi)/2;
+    let mut found = false;
+    let mut distance = u64::MAX;
+    let mut us = [0u64;17];
+    let mut vs = [0u64;17];
+    // Below 4096 * 2^34, both integer moments are exactly representable.
+    let mut total = 0i64;
+    let mut squared = 0i64;
+    let mut p = 0u64;
+    let mut q = 0u64;
+    let mut at = keys.len()-1;
+    let rank = basis::count(&state);
+    while at > 0 {
+        let z = value(keys[at]);
+        // No integer knot strictly above lo can activate these rows.
+        if z <= lo+1 { break; }
+        let id = (keys[at]&4095) as usize;
+        let shifted = z-origin;
+        let x = number(shifted);
+        let residual = state[basis::residual(&state)+id];
+        total += shifted;
+        squared += shifted*shifted;
+        p = accumulate(p,shifted,x,residual);
+        q = real::add(q,residual);
+        for j in 0usize..rank {
+            let entry = state[basis::q(&state,j)+id];
+            us[j] = accumulate(us[j],shifted,x,entry);
+            vs[j] = real::add(vs[j],entry);
+        }
+        at -= 1;
+        let prev = value(keys[at]);
+        if z == prev || (zero && (prev > 0 || z <= 0)) { continue; }
+        let count = real::f(keys.len()-at-1);
+        let sum = number(total);
+        let squares = number(squared);
+        let mut a = real::sub(squares,real::div(real::mul(sum,sum),n));
+        let mut b = real::sub(sum,real::div(real::mul(sum,count),n));
+        let mut c = real::sub(count,real::div(real::mul(count,count),n));
+        for j in 0usize..rank {
+            a = real::sub(a,real::mul(us[j],us[j]));
+            b = real::sub(b,real::mul(us[j],vs[j]));
+            c = real::sub(c,real::mul(vs[j],vs[j]));
+        }
+        let num = real::sub(real::mul(p,b),real::mul(q,a));
+        let den = real::sub(real::mul(p,c),real::mul(q,b));
+        let mut point = 0u64;
+        let mut options = [0u64;3];
+        let mut size = 1usize;
+        if !zero { options[0] = prev as% u64; }
+        if real::abs(den) != 0 {
+            point = real::div(num,den);
+            if !zero && z-prev > 1 && real::gt(point,number(prev-origin)) && real::lt(point,x) {
+                let mut whole = real::trunc(real::abs(point)) as i64;
+                if real::lt(point,0) { whole = -whole; }
+                let offset = origin+whole;
+                options[1] = offset as% u64;
+                options[2] = options[1];
+                if real::lt(point,number(whole)) { options[1] = (offset-1) as% u64; }
+                if real::gt(point,number(whole)) { options[2] = (offset+1) as% u64; }
+                size = 3;
+            }
+        }
+        for i in 0usize..size {
+            let threshold = options[i] as% i64;
+            if threshold <= lo || threshold >= hi { continue; }
+            let t = number(threshold-origin);
+            let norm = real::add(a,real::mul(t,real::sub(real::mul(t,c),real::mul(TWO,b))));
+            if real::le(norm,cutoff) { continue; }
+            let corr = real::sub(p,real::mul(t,q));
+            let gain = real::div(real::mul(corr,corr),norm);
+            // A zero denominator gives no finite stationary point. A
+            // zero numerator too leaves the tie distance undefined.
+            let mut delta = 0x7ff0000000000000u64;
+            if real::abs(den) != 0 { delta = real::abs(real::sub(point,t)); }
+            else if real::abs(num) == 0 { delta = u64::MAX; }
+            if real::gt(gain,real::mul(best[0],real::add(ONE,SMALL)))
+                || (found && distance != u64::MAX && delta < distance
+                    && real::ge(gain,real::mul(best[0],real::sub(ONE,SMALL)))) {
+                found = true;
+                distance = delta;
+                best[0] = gain;
+                best[1] = (-threshold) as% u64;
+            }
+        }
+        if zero { return found; }
+    }
+    found
+}
+
+fn consider(x: &[u8], width: usize, state: &[u64], zero: bool, i: usize, j: usize,
+            a: i64, b: i64, h: i64, keys: &mut [u64], best: &mut [u64], unit: &mut [u64]) {
+    let n = x.len()/width;
+    let mut start = 0usize;
+    if h != 0 { start = basis::raw(&state,basis::count(&state)-1); }
+    for k in 0usize..n {
+        let mut v = a*(x[k*width+i] as i64)+b*(x[k*width+j] as i64);
+        if h != 0 { v += h*(state[start+k] as i64); }
+        keys[k] = (((v+65536) as u64) << 12) | (k as u64);
+    }
+    sort(&mut keys[0..n]);
+    if sweep(&keys[0..n],&state,zero,&mut best) {
+        unit[0] = i as u64;
+        unit[1] = j as u64;
+        unit[2] = a as% u64;
+        unit[3] = b as% u64;
+        unit[4] = h as u64;
+        unit[5] = best[1];
+        best[2] = 1;
+    }
+}
+
+pub fn choose(x: &[u8], width: usize, state: &[u64], depth: usize, mode: usize,
+              unit: &mut [u64]) -> bool {
+    let n = x.len()/width;
+    let at = basis::residual(&state);
+    let mut loss = 0u64;
+    for i in 0usize..n {
+        loss = real::add(loss,real::mul(state[at+i],state[at+i]));
+    }
+    if real::lt(loss,real::mul(PERFECT,real::f(n))) { return false; }
+    if depth == 0 && mode == 3 {
+        for k in 0usize..6 { unit[k] = 0; }
+        unit[2] = 1;
+        unit[5] = (-128i64) as% u64;
+        return true;
+    }
+    let mut best = [real::mul(loss,SMALL),0,0];
+    let end = real::mul(loss,real::sub(ONE,SMALL));
+    let zero = mode == 1;
+    let mut keys = [0u64;4096];
+    for i in 0usize..width {
+        if depth == 0 {
+            consider(&x,width,&state,zero,i,i,1,0,0,&mut keys,&mut best,&mut unit);
+            if mode == 0 && real::ge(best[0],end) { return true; }
+            for j in (i+1)..width {
+                for sign in 0usize..2 {
+                    let b = if sign == 0 { -1i64 } else { 1i64 };
+                    consider(&x,width,&state,zero,i,j,1,b,0,&mut keys,&mut best,&mut unit);
+                    if mode == 0 && real::ge(best[0],end) { return true; }
+                }
+            }
+        } else {
+            for sign in 0usize..2 {
+                let a = if sign == 0 { -1i64 } else { 1i64 };
+                consider(&x,width,&state,zero,i,i,a,0,1,&mut keys,&mut best,&mut unit);
+                consider(&x,width,&state,zero,i,i,a,0,2,&mut keys,&mut best,&mut unit);
+                for j in (i+1)..width {
+                    consider(&x,width,&state,zero,i,j,a,-1,1,&mut keys,&mut best,&mut unit);
+                    consider(&x,width,&state,zero,i,j,a,1,1,&mut keys,&mut best,&mut unit);
+                }
+            }
+        }
+    }
+    best[2] == 1
+}

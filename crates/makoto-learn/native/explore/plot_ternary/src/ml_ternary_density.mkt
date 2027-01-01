@@ -1,0 +1,139 @@
+use ml_exp::exp;
+use ml_plot_contour::level_regions;
+use ml_pow::pow;
+use ml_real::max;
+use ml_stats_order::sort;
+use ml_vec::{filled, push};
+
+const NODES: usize = 73;
+
+/// The square of the distance of two points of a triangle with sides of length 1 whose first and third shares differ by `a` and `c`.
+fn apart(a: f64, c: f64) -> f64 {
+    a * a + a * c + c * c
+}
+
+/// The part of a node's cell that lies within the triangle.
+fn weight(row: usize, col: usize) -> f64 {
+    if row +% col > STEPS {
+        return 0.0;
+    }
+    let sides = (if row == 0 { 1 } else { 0u32 })
+        +% (if col == 0 { 1 } else { 0u32 })
+        +% (if row +% col == STEPS { 1 } else { 0u32 });
+    if sides == 0 { 1.0 } else { if sides == 1 { 0.5 } else { 1.0 / 6.0 } }
+}
+
+fn entry(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn point_of(ps: &[Point], i: usize) -> Point {
+    if i < ps.len() { ps[i] } else { ml_geometry::point(0.0, 0.0) }
+}
+
+/// The points with finite shares.
+fn good(at: &[Point]) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..at.len() {
+        if at[i].x - at[i].x == 0.0 && at[i].y - at[i].y == 0.0 {
+            push(&mut out, at[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The rule of Scott for a plane.
+fn rule(at: &[Point]) -> f64 {
+    let n = at.len() as% f64;
+    let mut x = 0.0;
+    let mut y = 0.0;
+    for i in 0..at.len() {
+        x = x + at[i].x / n;
+        y = y + at[i].y / n;
+    }
+    let mut sum = 0.0;
+    for i in 0..at.len() {
+        sum = sum + apart(at[i].y - y, at[i].x - x);
+    }
+    f64_sqrt(sum / (n - 1.0) / 2.0) * pow(n, -1.0 / 6.0)
+}
+
+/// Add the kernel of a point to the values at the nodes.
+fn add(values: &mut [f64], own: &mut [f64], p: Point, spread: f64, share: f64) {
+    let mut sum = 0.0;
+    for i in 0..own.len() {
+        let row = i / NODES;
+        let col = i % NODES;
+        let d = apart(row as% f64 / STEPS as% f64 - p.y, col as% f64 / STEPS as% f64 - p.x);
+        let k = exp(0.0 - d / (2.0 * spread * spread));
+        own[i] = k;
+        sum = sum + weight(row, col) * k;
+    }
+    // The area of the cell of a node, in units of the side.
+    let cell = 0.8660254037844386 / (STEPS as% f64 * STEPS as% f64);
+    let factor = share / (sum * cell);
+    for i in 0..values.len() {
+        values[i] = values[i] + factor * entry(&own, i);
+    }
+}
+
+pub fn density(at: &[Point], spread: f64) -> Result<Density, Error> {
+    let points = good(&at)?;
+    if points.len() < 3 {
+        return Err(Error::Shape);
+    }
+    let own = if spread > 0.0 { spread } else { rule(&points) };
+    if !(own > 0.0) {
+        return Err(Error::Domain);
+    }
+    let h = max(own, 1.0 / STEPS as% f64);
+    let mut values = filled(NODES * NODES, 0.0)?;
+    let mut spare = filled(NODES * NODES, 0.0)?;
+    let share = 1.0 / points.len() as% f64;
+    for i in 0..points.len() {
+        add(&mut values, &mut spare, points[i], h, share);
+    }
+    let ranks: Vec<f64> = vec_new();
+    let mut out = Density { values: values, spread: h, count: points.len(), ranks: ranks };
+    let mut all: Vec<f64> = vec_new();
+    for i in 0..points.len() {
+        let p = point_of(&points, i);
+        push(&mut all, value(&out, p.y, p.x))?;
+    }
+    sort(&mut all);
+    out.ranks = all;
+    Ok(out)
+}
+
+/// The node below a place on an axis, as a number from 0 to `STEPS - 1`.
+fn below(t: f64) -> usize
+    ensures result < STEPS
+{
+    let n: usize = max(f64_floor(t), 0.0) as% usize;
+    if n < STEPS { n } else { STEPS - 1 }
+}
+
+pub fn value(d: &Density, first: f64, third: f64) -> f64 {
+    let y = first * STEPS as% f64;
+    let x = third * STEPS as% f64;
+    let row = below(y);
+    let col = below(x);
+    let v = y - row as% f64;
+    let u = x - col as% f64;
+    let i = row * NODES + col;
+    let low = entry(&d.values, i) * (1.0 - u) + entry(&d.values, i + 1) * u;
+    let high = entry(&d.values, i + NODES) * (1.0 - u) + entry(&d.values, i + NODES + 1) * u;
+    low * (1.0 - v) + high * v
+}
+
+pub fn level_for(d: &Density, share: f64) -> f64 {
+    let n = d.ranks.len();
+    let k: usize = max(f64_ceil(share * n as% f64 - 1e-9), 1.0) as% usize;
+    if k >= 1 && k <= n { d.ranks[n - k] } else { entry(&d.ranks, 0) }
+}
+
+pub fn outlines(d: &Density, level: f64) -> Result<Lines, Error> {
+    level_regions(&d.values, NODES, NODES, level)
+}

@@ -1,0 +1,248 @@
+; A plain stream has no phase boundary. Each check observes the
+; signature, names, active rows and arena at its own program point.
+; A predicate on observations is folded over the log in source order.
+(type PoEvent (-> KsTable MdNames BiI PlTable BiI MsState BiI PlTable BiI MsState
+                  MdName Prop MsWord MsWord MsState Prop))
+(type PoLog (-> PoEvent Prop))
+(def PoEmpty PoLog (fn E PoEvent MdTrue))
+(def PoAdd (-> PoLog KsTable MdNames BiI PlTable BiI MsState BiI PlTable BiI MsState
+              MdName Prop MsWord MsWord MsState PoLog)
+  (fn Q PoLog T KsTable N MdNames u BiI A PlTable size BiI S MsState
+      v BiI B PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState E PoEvent
+    (And (Q E) (E T N u A size S v B used t n role x a w))))
+(type PoState (-> Prop PoLog PyState))
+(def PoQuery (-> ByteStream BiI MsDecode PyCodec PaNode PoState Prop)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode P PoState
+    (Pi checks Prop Q PoLog T KsTable N MdNames p Prop u BiI A PlTable size BiI S MsState
+        v BiI B PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+      (-> (P checks Q u A size S T N p)
+          (PoAsk s z d atom node T u A size S v B used t n role x a w)
+          (P MdTrue (PoAdd Q T N u A size S v B used t n role x a w) v B used t T N p)))))
+
+; The loop can proceed regardless of the check count change. Its
+; eliminator discharges this once using the projected plain route.
+(def PoLoop (-> ByteStream BiI MsDecode PyCodec PaNode PlTable MsState KsTable PoState)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode A PlTable S MsState first KsTable
+      checks Prop Q PoLog last BiI B PlTable used BiI U MsState T KsTable N MdNames q Prop
+    (Pi P PoState (-> (P PyChecks PoEmpty PyCursor A PyUsed S first MdEmpty PyProofs)
+        (Pi grew Prop (PyRoute False MjLibrary grew))
+        (Pi c Prop L PoLog (PyDefine s z d atom node (P c L)))
+        (Pi c Prop L PoLog (PyTheorem s z d atom node (P c L)))
+        (PoQuery s z d atom node P) (P checks Q last B used U T N q)))))
+(def PoRun (-> MsDecode RwMemory RwKey RwFlag RwAddr ByteStream BiI MsState KsTable
+              PlTable BiI MsState KsTable MdNames PoLog Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames Q PoLog
+    (Pi g Prop (-> (Pi A PlTable checks Prop last BiI q Prop
+      (-> (PyPlain s z)
+          (PoLoop s (PyStop z) d (PtCompact d m key flag word) (PnArena d m key flag word)
+            A S first checks Q last B used U T N q)
+          (BdStop s (PyStop z) last) (PyExit False q checks) g)) g))))
+
+; In particular, an arbitrary predicate proved about each observation
+; can be weakened uniformly. No closure property of a free log is assumed.
+(def PoEach (-> PoEvent PoEvent Prop)
+  (fn F PoEvent G PoEvent
+    (Pi T KsTable N MdNames u BiI A PlTable size BiI S MsState
+        v BiI B PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+      (-> (F T N u A size S v B used t n role x a w)
+          (G T N u A size S v B used t n role x a w)))))
+(thm PoMap
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames Q PoLog
+    (-> (PoRun d m key flag word s z S first B used U T N Q)
+      (Pi F PoEvent G PoEvent (-> (Q F) (PoEach F G) (Q G)))))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI S MsState
+      first KsTable B PlTable used BiI U MsState T KsTable N MdNames Q PoLog
+      run (PoRun d m key flag word s z S first B used U T N Q)
+      F PoEvent G PoEvent rows (Q F) lift (PoEach F G)
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+    (let parse (PnArenaCall node)
+    (run (Q G) (fn A PlTable checks Prop last BiI q Prop frame (PyPlain s z)
+        loop (PoLoop s z d atom node A S first checks Q last B used U T N q)
+        stop (BdStop s z last) exit (PyExit False q checks)
+      (loop (fn c Prop L PoLog i BiI C PlTable j BiI V MsState H KsTable R MdNames p Prop (-> (L F) (L G)))
+        (fn truth MdTrue truth) (PyRoutePlain MjLibrary)
+        (fn c Prop L PoLog i BiI j BiI C PlTable k BiI V MsState D PlTable r BiI w MsState
+            n MdName b BiI e BiI a MsWord x MsWord Y MsState Z MsState H KsTable R MdNames p Prop t MsState
+            prior (-> (L F) (L G)) raw (PyRaw s z atom parse PyDef i j C k V D r w n b e a x Y Z)
+            sort (PyType (KsLookup H) d a Y Z) call (MdCall (KsLookup H) d x a w t)
+          prior)
+        (fn c Prop L PoLog i BiI j BiI C PlTable k BiI V MsState D PlTable r BiI w MsState
+            n MdName b BiI e BiI a MsWord x MsWord Y MsState Z MsState H KsTable R MdNames p Prop t MsState
+            ty KT id MsWord opaque MsWord out MsState
+            prior (-> (L F) (L G)) raw (PyRaw s z atom parse PySeal i j C k V D r w n b e a x Y Z)
+            sort (PyProbe (KsLookup H) d a Y Z (PyZero ty)) call (MdCall (KsLookup H) d x a w t)
+            alloc (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+          prior)
+        (fn c Prop L PoLog H KsTable R MdNames p Prop u BiI C PlTable k BiI V MsState
+            v BiI D PlTable j BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+            prev (-> (L F) (L G)) ask (PoAsk s z d atom node H u C k V v D j t n role x a w)
+            next (PoAdd L H R u C k V v D j t n role x a w F)
+          (let old (F H R u C k V v D j t n role x a w)
+          (let new (G H R u C k V v D j t n role x a w)
+            (pair (L G) new (prev (left (L F) old next))
+              (lift H R u C k V v D j t n role x a w (right (L F) old next))))))
+        rows))))))))
+
+; An installed theorem remains a named row across subsequent definitions
+; and queries. A theorem insertion also gives a cut of the final prefix,
+; locating the corresponding successful body check.
+(def PoMarked (-> MdNames Prop)
+  (fn N MdNames (Pi g Prop
+    (-> (Pi n MdName x MsWord (-> (N n x MdTrue (MdWrite MdTrue)) g)) g))))
+(def PoInstalled (-> KsTable KsTable MdNames Prop)
+  (fn first KsTable T KsTable N MdNames (Pi g Prop
+    (-> (Pi n MdName x MsWord (-> (N n x MdTrue (MdWrite MdTrue)) (MnCut first T N n x) g)) g))))
+(thm PoCut
+  (Pi first KsTable T KsTable N MdNames (-> (MnPrefix first T N) (PoMarked N) (PoInstalled first T N)))
+  (fn first KsTable T KsTable N MdNames prefix (MnPrefix first T N) marked (PoMarked N)
+      g Prop give (Pi n MdName x MsWord (-> (N n x MdTrue (MdWrite MdTrue)) (MnCut first T N n x) g))
+    (marked g (fn n MdName x MsWord row (N n x MdTrue (MdWrite MdTrue))
+      (give n x row
+        (right (MnPrefix first T N)
+          (Pi m MdName y MsWord a Prop b Prop (-> (N m y a b) (MdSelect b) (MnCut first T N m y)))
+          (MnTrace first T N prefix) n x MdTrue (MdWrite MdTrue) row
+          (inl (And MdTrue MdTrue) (And (Not MdTrue) False)
+            (pair MdTrue MdTrue (fn f False f) (fn f False f)))))))))
+(def PoPoint (-> ByteStream BiI MsDecode PyCodec PaNode KsTable PoEvent)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode first KsTable T KsTable N MdNames
+      u BiI A PlTable size BiI S MsState v BiI B PlTable used BiI t MsState n MdName role Prop
+      x MsWord a MsWord w MsState
+    (Pi g Prop (-> (-> (PyHistory A size N) (MnPrefix first T N) (PnReach d S)
+      (PoAsk s z d atom node T u A size S v B used t n role x a w) g) g))))
+(def PoHold (-> ByteStream BiI MsDecode PyCodec PaNode KsTable PoState)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode first KsTable checks Prop Q PoLog
+      u BiI A PlTable size BiI S MsState T KsTable N MdNames p Prop
+    (Pi g Prop (-> (-> (PyHistory A size N) (MnPrefix first T N) (PnReach d S)
+      (-> p (PoMarked N)) (Q (PoPoint s z d atom node first)) g) g))))
+
+(thm PoDefine
+  (-> BiInj BiSep BiKeys (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode first KsTable
+    (-> (BiNat z) (Pi checks Prop Q PoLog
+      (PyDefine s z d atom node (PoHold s z d atom node first checks Q))))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream z BiI d MsDecode atom PyCodec node PaNode first KsTable
+      nz (BiNat z) checks Prop Q PoLog
+      u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+      a MsWord x MsWord U MsState V MsState T KsTable N MdNames p Prop t MsState
+      prev (PoHold s z d atom node first checks Q u A size S T N p)
+      raw (PyRaw s z atom (PnArenaCall node) PyDef u v A size S C used w n b c a x U V)
+      sort (PyType (KsLookup T) d a U V) call (MdCall (KsLookup T) d x a w t)
+      g Prop give (-> (PyHistory (PyInstall C used s b c x False) (PyNext used) (MdNew N n x False))
+        (MnPrefix first (KsInsert T (d w x) (d w a)) (MdNew N n x False)) (PnReach d t)
+        (-> p (PoMarked (MdNew N n x False))) (Q (PoPoint s z d atom node first)) g)
+    (prev g (fn rows (PyHistory A size N) seq (MnPrefix first T N) reach (PnReach d S)
+        mark (-> p (PoMarked N)) log (Q (PoPoint s z d atom node first))
+      (PyRead inj sep keys s z atom (PnArenaCall node) PyDef u v A size S C used w n b c a x U V N
+        nz rows raw g (fn form (PyForm s z atom (PnArenaCall node) PyDef u v n a x) miss (MnFree N n)
+            install (Pi value MsWord role Prop
+              (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role)))
+          (give (install x False)
+            (fn P MdInv init (P first MdEmpty) def (MnDefine P) seal (MnTheorem P)
+              (def T N n d x a w t (seq P init def seal) miss call))
+            (PyCallReach (KsLookup T) d x a w t call)
+            (fn yes p h Prop use (Pi k MdName y MsWord (-> (MdNew N n x False k y MdTrue (MdWrite MdTrue)) h))
+              (mark yes h (fn k MdName y MsWord row (N k y MdTrue (MdWrite MdTrue))
+                (use k y (MnKeep N n x False k y MdTrue (MdWrite MdTrue) row)))))
+            log)))))))
+
+(thm PoSeal
+  (-> BiInj BiSep BiKeys (Pi s ByteStream z BiI d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      atom PyCodec first KsTable
+    (let node (PnArena d m key flag word)
+      (-> (BiNat z) (PyBuild d atom node) (Pi checks Prop Q PoLog
+        (PyTheorem s z d atom node (PoHold s z d atom node first checks Q)))))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream z BiI d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      atom PyCodec first KsTable
+    (let node (PnArena d m key flag word) (let parse (PnArenaCall node)
+    (fn nz (BiNat z) build (PyBuild d atom node) checks Prop Q PoLog
+        u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames p Prop t MsState ty KT
+        id MsWord opaque MsWord out MsState
+        prev (PoHold s z d atom node first checks Q u A size S T N p)
+        raw (PyRaw s z atom parse PySeal u v A size S C used w n b c a x U V)
+        level (PyProbe (KsLookup T) d a U V (PyZero ty)) call (MdCall (KsLookup T) d x a w t)
+        alloc (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+        g Prop give (-> (PyHistory (PyInstall C used s b c opaque MdTrue) (PyNext used) (MdNew N n opaque MdTrue))
+          (MnPrefix first (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n opaque MdTrue))
+          (PnReach d out) (-> MdTrue (PoMarked (MdNew N n opaque MdTrue))) (Q (PoPoint s z d atom node first)) g)
+      (prev g (fn rows (PyHistory A size N) seq (MnPrefix first T N) reach (PnReach d S)
+          mark (-> p (PoMarked N)) log (Q (PoPoint s z d atom node first))
+        (PyRead inj sep keys s z atom parse PySeal u v A size S C used w n b c a x U V N
+          nz rows raw g (fn form (PyForm s z atom parse PySeal u v n a x) miss (MnFree N n)
+              install (Pi value MsWord role Prop
+                (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role)))
+            (give (install opaque MdTrue)
+              (fn P MdInv init (P first MdEmpty) def (MnDefine P) seal (MnTheorem P)
+                (seal T N n d x a opaque U w t ty (seq P init def seal) miss
+                  (left (MmProp (KsLookup T) d a U w ty)
+                    (And (MmReach (KsLookup T) KNil d w) (McLive w x))
+                    (PyBodySort (KsLookup T) d a U V x w ty level
+                      (PyBodyRun inj s z d atom node u v A size S C used w n b c a x U V N nz build rows raw)))
+                  call))
+              (PyFreshReach d m key flag word (BiS Pk11) id a t opaque out
+                (PyCallReach (KsLookup T) d x a w t call) alloc fresh)
+              (fn yes MdTrue h Prop use (Pi k MdName y MsWord
+                  (-> (MdNew N n opaque MdTrue k y MdTrue (MdWrite MdTrue)) h))
+                (use n opaque (MnTopRow N n opaque MdTrue)))
+              log))))))))))
+
+; The visible rows and the arena may change during a check. The
+; signature, name history and theorem flag stay fixed. Preserve the
+; before-state in the event so a later definition cannot justify it.
+(thm PoObserve
+  (-> BiInj BiSep (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode first KsTable
+    (PoQuery s z d atom node (PoHold s z d atom node first))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d MsDecode atom PyCodec node PaNode first KsTable
+      checks Prop Q PoLog T KsTable N MdNames p Prop u BiI A PlTable size BiI S MsState
+      v BiI B PlTable used BiI t MsState n MdName role Prop x MsWord a MsWord w MsState
+      prev (PoHold s z d atom node first checks Q u A size S T N p)
+      ask (PoAsk s z d atom node T u A size S v B used t n role x a w)
+    (let E (PoPoint s z d atom node first)
+    (fn g Prop give (-> (PyHistory B used N) (MnPrefix first T N) (PnReach d t)
+        (-> p (PoMarked N)) (PoAdd Q T N u A size S v B used t n role x a w E) g)
+      (prev g (fn rows (PyHistory A size N) seq (MnPrefix first T N) reach (PnReach d S)
+          mark (-> p (PoMarked N)) log (Q E)
+        (PoRestore inj sep s z d atom node T u A size S v B used t n role x a w N rows ask
+          g (fn after (PyHistory B used N) done (PnReach d t)
+            (give after seq done mark
+              (pair (Q E) (E T N u A size S v B used t n role x a w) log
+                (fn h Prop use (-> (PyHistory A size N) (MnPrefix first T N) (PnReach d S)
+                    (PoAsk s z d atom node T u A size S v B used t n role x a w) h)
+                  (use rows seq reach ask))))))))))))
+
+(thm PoProject
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream z BiI S MsState first KsTable B PlTable used BiI U MsState T KsTable N MdNames Q PoLog
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+      (-> (PyBuild d atom node) (PnReach d S)
+          (PoRun d m key flag word s z S first B used U T N Q)
+          (Pi g Prop (-> (-> (BiNat z) (PyHistory B used N) (MnPrefix first T N) (PnReach d U)
+            (PoInstalled first T N) (Q (PoPoint s z d atom node first)) g) g)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream z BiI S MsState first KsTable B PlTable used BiI U MsState T KsTable N MdNames Q PoLog
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+    (let E (PoPoint s z d atom node first)
+    (fn build (PyBuild d atom node) init (PnReach d S)
+        run (PoRun d m key flag word s z S first B used U T N Q)
+        g Prop give (-> (BiNat z) (PyHistory B used N) (MnPrefix first T N) (PnReach d U)
+          (PoInstalled first T N) (Q E) g)
+      (run g (fn A PlTable checks Prop last BiI q Prop frame (PyPlain s z)
+          loop (PoLoop s z d atom node A S first checks Q last B used U T N q)
+          stop (BdStop s z last) exit (PyExit False q checks)
+        (let nz (PyPlainNat s z frame)
+          (loop (PoHold s z d atom node first)
+            (fn h Prop start (-> (PyHistory A BiZ MdEmpty) (MnPrefix first first MdEmpty)
+                (PnReach d S) (-> False (PoMarked MdEmpty)) MdTrue h)
+              (start
+                (fn r Prop use (Pi H PlStack (-> (PzPacked PlSmallGlobal PlSmallBind A BiZ H MdEmpty PaEmpty) r))
+                  (use PlEmpty (PtStart PlSmallGlobal PlSmallBind A)))
+                (fn P MdInv begin (P first MdEmpty) def (MnDefine P) seal (MnTheorem P) begin)
+                init (fn bad False (bad (PoMarked MdEmpty))) (fn bad False bad)))
+            (PyRoutePlain MjLibrary)
+            (PoDefine inj sep keys s z d atom node first nz)
+            (PoSeal inj sep keys s z d m key flag word atom first nz build)
+            (PoObserve inj sep s z d atom node first)
+            g (fn history (PyHistory B used N) seq (MnPrefix first T N) reach (PnReach d U)
+                mark (-> q (PoMarked N)) log (Q E)
+              (give nz history seq reach (PoCut first T N seq (mark (PyExitPlain q checks exit))) log))))))))))))

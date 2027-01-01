@@ -1,0 +1,74 @@
+use ml_error::Error;
+
+/// Observations of one predictor and one response, made ready for a curve: checked, sorted and
+/// scaled by powers of two, with equal predictors put together.
+///
+/// A row of weight 0 takes no part in a fit. It keeps its place, so a fit has a value for it.
+
+pub struct Points {
+    /// The different predictors in increasing order, as given. Values closer together than
+    /// 2^-60 of the whole range count as equal, and the first of them stands for all.
+    pub xs: Vec<f64>,
+    /// The distances between neighbours in `xs`, times `2^-x_scale`. Their sum is about 1/2 to 1.
+    pub gaps: Vec<f64>,
+    /// The rows in increasing order of the predictor, and in their own order where it is equal.
+    pub order: Vec<usize>,
+    /// The rows of the predictor `k` are `order[start[k]..start[k + 1]]`.
+    pub start: Vec<usize>,
+    /// The responses in the order of `order`: `y 2^-y_scale - centre`.
+    pub ys: Vec<f64>,
+    /// The weights in that order, times `2^-w_scale`, where the scale is even. The largest is from
+    /// 1/4 to 1.
+    pub ws: Vec<f64>,
+    /// The sum of the weights at each predictor.
+    pub sums: Vec<f64>,
+    /// The weighted mean of `ys` at each predictor, 0 where the weights are 0.
+    pub means: Vec<f64>,
+    /// The weighted mean of the responses, times `2^-y_scale`.
+    pub centre: f64,
+    pub x_scale: i32,
+    pub y_scale: i32,
+    pub w_scale: i32,
+    /// The number of rows with a positive weight.
+    pub used: usize,
+    /// The number of different predictors among them.
+    pub supported: usize,
+}
+
+/// The parts of `p` belong together, for `n` rows and `m` different predictors.
+pub spec fn pointed(p: Points, n: int, m: int) -> bool {
+    p.xs.len() == m
+        && p.gaps.len() == m
+        && p.start.len() == m + 1
+        && p.sums.len() == m
+        && p.means.len() == m
+        && p.order.len() == n
+        && p.ys.len() == n
+        && p.ws.len() == n
+}
+
+/// Whether the parts of `p` belong together.
+pub fn is_pointed(p: &Points) -> bool
+    ensures result == pointed(p, p.order.len(), p.xs.len());
+
+/// Prepare the observations. No weights at all stand for weights of 1.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN, for a
+/// negative weight, when fewer than two different predictors have a positive weight, and when the
+/// difference of the largest and the least predictor overflows.
+pub fn prepare(xs: &[f64], ys: &[f64], weights: &[f64]) -> Result<Points, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => pointed(p, xs.len(), p.xs.len()),
+        Err(_) => true,
+    };
+
+/// The sum of the weighted squares of `ys` about the means of their predictors: what no curve can
+/// take away.
+pub fn within_groups(p: &Points) -> f64;
+
+/// The position of the last element of `xs` that is at most `x`, or 0 when there is none.
+/// `xs` must increase.
+pub fn segment(xs: &[f64], x: f64) -> usize
+    ensures xs.len() > 0 ==> result < xs.len()
+    ensures xs.len() == 0 ==> result == 0;

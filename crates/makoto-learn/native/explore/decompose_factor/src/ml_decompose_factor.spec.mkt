@@ -1,0 +1,106 @@
+use ml_decompose_centre::Centring;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Factor analysis by maximum likelihood.
+///
+/// The model says that the standardized variables have the correlation matrix
+/// `L L^T + diag(psi)`: a few common factors `L`, and for each variable a part of its own, its
+/// uniqueness `psi_i`. Principal components explain variance, and factors explain correlations.
+///
+/// The likelihood of normal data is largest where the discrepancy `F` of
+/// `ml_decompose_factor_profile` is smallest. For given uniquenesses the loadings have a closed
+/// form, so the search is over the uniquenesses alone. It uses Newton's method for their
+/// logarithms and shortens a step until `F` falls. `F` therefore never rises except by rounding.
+///
+/// Loadings are for variables of variance 1. They do not depend on the units of the data, and
+/// neither does the fit. They are only certain up to a rotation. This is the one that makes
+/// `L^T diag(1/psi) L` diagonal, with its elements falling. `ml_decompose_rotation` gives others.
+
+#[derive(Copy)]
+pub struct Config {
+    /// The number of factors `k`, at least 1. With `p` variables the model needs
+    /// `(p - k)^2 >= p + k`.
+    pub factors: usize,
+    /// The number of starts. The first is Joreskog's, `(1 - k / 2p)` over the diagonal of the
+    /// inverse correlation matrix. The others are random, and the best end counts.
+    pub starts: usize,
+    /// The least uniqueness. A variable that would get less stops there (a Heywood case).
+    pub floor: f64,
+    /// The search has converged when no derivative of `F` by `ln psi_i` is larger than this,
+    /// except those that point below `floor`.
+    pub tolerance: f64,
+    /// The most steps for each start.
+    pub limit: usize,
+}
+
+/// One start, the least uniqueness 0.005, the tolerance 1e-10 and at most 500 steps.
+pub fn defaults(factors: usize) -> Config;
+
+pub struct Factors {
+    pub rows: usize,
+    pub cols: usize,
+    /// The means and the standard deviations with the divisor `n - 1`.
+    pub centring: Centring,
+    /// A row for each variable and a column for each factor. The leading loading of each factor
+    /// is positive, by the rule of `ml_decompose`.
+    pub loadings: Matrix,
+    /// `psi`.
+    pub unique: Vec<f64>,
+    /// The sum of the squared loadings of each variable. `psi_i` and this have the sum 1, except
+    /// for a variable at the floor.
+    pub communalities: Vec<f64>,
+    /// The sum of the squared loadings of each factor. Over the number of variables this is the
+    /// share of the variance that the factor explains.
+    pub sizes: Vec<f64>,
+    /// `F` at the best start, and after each step from it.
+    pub objective: Vec<f64>,
+    /// The largest rise from one element to the next, or 0. Only rounding makes one.
+    pub rise: f64,
+    /// The final `F` of every start.
+    pub finals: Vec<f64>,
+    pub iterations: usize,
+    /// False when the search from the best start ended above `tolerance`, or an iteration for
+    /// eigenvalues in its last step stopped at its limit.
+    pub converged: bool,
+    /// The largest derivative at the end, as for `tolerance`.
+    pub slope: f64,
+    /// The number of variables at the floor.
+    pub at_floor: usize,
+    /// Bartlett's statistic for whether `k` factors are enough,
+    /// `(n - 1 - (2 p + 5) / 6 - 2 k / 3) F`. It is about chi-squared distributed when they are,
+    /// `n` is large and no variable is at the floor.
+    pub statistic: f64,
+    /// Its degrees of freedom, `((p - k)^2 - p - k) / 2`.
+    pub degrees: usize,
+}
+
+/// Fit the model to the rows of `x`. `g` is used for the starts after the first only.
+///
+/// `Error::Domain` for an infinity or a NaN, for no factors or too many, for a floor that is not
+/// between 0 and 1, and when the correlation matrix is singular to working precision. That is
+/// so for a constant column, for a column that is a combination of others, and with no more rows
+/// than columns. `Error::Limit` for no starts.
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Factors, Error>
+    uses alloc;
+
+/// How to estimate the factors of a row.
+#[derive(Copy)]
+pub enum Scores {
+    /// The expectation of the factors given the row (Thomson). It is closest to them on average,
+    /// and shrunk towards 0.
+    Regression,
+    /// Weighted least squares (Bartlett), without a bias.
+    Bartlett,
+}
+
+/// The estimated factors of the rows of `x`, for the loadings of the fit or a rotation of them.
+/// `Error::Shape` when the sizes do not fit, and `Error::Domain` for `Bartlett` when the loadings of
+/// the factors are not independent: with `B` for the loadings divided by the roots of the
+/// uniquenesses and its columns brought to norm 1, what is left of a column beside the others has at
+/// most `max(rows, columns) 2^-52` of the sum of squares. The scores come
+/// from `B^T B`, so their error grows with the square of the condition number of `B`. `Regression`
+/// adds the identity to it and needs no independence.
+pub fn scores(f: &Factors, loadings: &Matrix, x: &Matrix, kind: Scores) -> Result<Matrix, Error>
+    uses alloc;

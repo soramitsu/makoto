@@ -1,0 +1,1189 @@
+// The register programs of both sides, read from complete bodies.
+use catalog::paired;
+use catalog::roster;
+use std::byte_fields::split_words;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::source_text::replace_all;
+use templates::template;
+use words::between;
+use words::held;
+use words::keep;
+use words::no;
+use words::no_name;
+use words::tokens;
+use words::put_row;
+use words::recognize;
+use words::row;
+use words::single;
+use words::spaces;
+use words::stripped;
+use words::table;
+use words::text;
+
+// Do two texts have the same words?
+fn alike(left: &[u8], right: &[u8], c: bool, why: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let a = tokens(&left,c,&mut why)?;
+    let b = tokens(&right,c,&mut why)?;
+    if a.len() != b.len() { return Some(false); }
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() || !equal(&a[i],&b[i]) { return Some(false); }
+    }
+    Some(true)
+}
+
+const LIMIT: usize = 1000000;
+
+fn expect(pattern: &[u8], code: &Table, name: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Table> uses alloc {
+    let body = text(&code,&name,&mut why)?;
+    recognize(&pattern,&body,c,&mut why)
+}
+
+fn admit(pattern: &[u8], code: &Table, name: &[u8], c: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let found = expect(&pattern,&code,&name,c,&mut why)?;
+    Some(())
+}
+
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+// A decimal number, at most LIMIT.
+fn value(word: &[u8]) -> usize
+    ensures result <= LIMIT
+{
+    let mut n = 0usize;
+    for i in 0usize..word.len()
+        invariant n <= LIMIT
+    {
+        let c = word[i];
+        if c < 48 || c > 57 { return LIMIT; }
+        n = n*10+(c-48) as usize;
+        if n > LIMIT { n = LIMIT; }
+    }
+    n
+}
+
+fn number(bound: &Table, key: &[u8]) -> Option<usize> {
+    let at = row(&bound,&key)?;
+    if at >= bound.texts.len() { return None; }
+    Some(value(&bound.texts[at]))
+}
+
+fn three(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = concat(&a,&b)?;
+    concat(&head,&c)
+}
+
+// The constants and enumerations below the readers.
+fn constants(code: &Table, c: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    if c {
+        admit(b"enum zVARange { zVARange_LOWER, zVARange_UPPER };",&code,b"VARange",true,&mut why)?;
+        admit(b"enum zSecurityState { zSS_NonSecure, zSS_Root, zSS_Realm, zSS_Secure };",&code,b"SecurityState",true,&mut why)?;
+    } else {
+        admit(b"enum VARange = { VARange_LOWER, VARange_UPPER }",&code,b"VARange",false,&mut why)?;
+        admit(b"enum SecurityState = { SS_NonSecure, SS_Root, SS_Realm, SS_Secure }",&code,b"SecurityState",false,&mut why)?;
+    }
+    let list = roster(catalog::CONSTANTS)?;
+    for i in 0usize..list.len() {
+        if i % 2 == 1 || i >= list.len() || list.len()-i < 2 { continue; }
+        if c { letbind(&code,&list[i],&list[i+1],&mut why)?; }
+        else if equal(&list[i],b"VMID_NONE") {
+            admit(b"let VMID_NONE : bits(16) = Zeros(16)",&code,b"VMID_NONE",false,&mut why)?;
+        } else {
+            let head = three(b"let ",&list[i],b" : bits(2) = ")?;
+            let pattern = concat(&head,&list[i+1])?;
+            admit(&pattern,&code,&list[i],false,&mut why)?;
+        }
+    }
+    Some(())
+}
+
+fn letbind(code: &Table, name: &[u8], literal: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let body = text(&code,&name,&mut why)?;
+    let made = between(&body,b"create_letbind_",b"(",true)?;
+    let index = single(&made,&mut why)?;
+    let ends = between(&body,b"let_end_",b":",true)?;
+    let label = single(&ends,&mut why)?;
+    let a = replace_all(b"uint64_t zNAME;
+static void create_letbind_INDEX(void) {
+  uint64_t zgsz31;
+  zgsz31 = UINT64_C(LITERAL);
+  zNAME = zgsz31;
+  let_end_LABEL: ;
+}
+static void kill_letbind_INDEX(void) {}",b"NAME",&name)?;
+    let b = replace_all(&a,b"INDEX",&index)?;
+    let d = replace_all(&b,b"LITERAL",&literal)?;
+    let pattern = replace_all(&d,b"LABEL",&label)?;
+    let found = recognize(&pattern,&body,true,&mut why)?;
+    Some(())
+}
+
+fn at_text(whole: &[u8], pos: usize, part: &[u8]) -> bool {
+    pos <= whole.len() && starts_with(&whole[pos..whole.len()],&part)
+}
+
+// The words of the Feature enumeration.
+fn features(raw: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut p = 0usize;
+    if c {
+        if !starts_with(&raw,b"enum zFeature") { no(&mut why,b"missing Feature enumerators")?; }
+        p = spaces(&raw,13);
+    } else {
+        if !starts_with(&raw,b"enum Feature") { no(&mut why,b"missing Feature enumerators")?; }
+        p = spaces(&raw,12);
+        if !at_text(&raw,p,b"=") || p >= raw.len() { no(&mut why,b"missing Feature enumerators")?; return None; }
+        p = spaces(&raw,p+1);
+    }
+    let shut = if c { 2usize } else { 1usize };
+    if p >= raw.len() || raw.len()-p < shut+1 { no(&mut why,b"missing Feature enumerators")?; return None; }
+    let end = raw.len()-shut;
+    if raw[p] != 123 || raw[end] != 125 || p+1 > end { no(&mut why,b"missing Feature enumerators")?; return None; }
+    if c && raw[raw.len()-1] != 59 { no(&mut why,b"missing Feature enumerators")?; }
+    let inner = copy(&raw[p+1..end])?;
+    let list = words::commas(&inner)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let word = stripped(&list[i])?;
+        let head = if c { 1usize } else { 0usize };
+        let bad = !feature(&word,c);
+        if bad || head > word.len() { no(&mut why,b"wrong feature order or spelling")?; return None; }
+        let name = copy(&word[head..word.len()])?;
+        if held(&out,&name) { no(&mut why,b"wrong feature order or spelling")?; }
+        keep(&mut out,name)?;
+    }
+    if out.len() != 258 { no(&mut why,b"wrong feature order or spelling")?; }
+    Some(out)
+}
+
+fn feature(word: &[u8], c: bool) -> bool {
+    let head = if c { 6usize } else { 5usize };
+    if word.len() <= head { return false; }
+    if c && !starts_with(&word,b"zFEAT_") { return false; }
+    if !c && !starts_with(&word,b"FEAT_") { return false; }
+    for i in 0usize..word.len() {
+        let b = word[i];
+        if b != 95 && !digit(b) && !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) { return false; }
+    }
+    true
+}
+
+fn quote_name(name: &[u8]) -> Option<Vec<u8>> uses alloc { three(b"'",&name,b"' is not in list") }
+
+// The positions of the eight features that the readers test.
+fn indices(list: &[Vec<u8>], why: &mut Vec<u8>) -> Option<Table> uses alloc {
+    let pairs = roster(catalog::FEATURES)?;
+    let mut out = table();
+    for i in 0usize..pairs.len() {
+        if i % 2 == 1 || i >= pairs.len() || pairs.len()-i < 2 { continue; }
+        let mut at = usize::MAX;
+        for j in 0usize..list.len() {
+            if at == usize::MAX && equal(&list[j],&pairs[i+1]) { at = j; }
+        }
+        if at == usize::MAX {
+            let missing = quote_name(&pairs[i+1])?;
+            no(&mut why,&missing)?;
+        }
+        let shown = decimal(at)?;
+        put_row(&mut out,&pairs[i],&shown)?;
+    }
+    Some(out)
+}
+
+fn decimal(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    std::byte_writer::number(&mut out,n as u64);
+    finish(out)
+}
+
+fn wrong(why: &mut Vec<u8>, name: &[u8]) -> Option<usize> uses alloc { no_name(&mut why,b"wrong layout ",&name) }
+
+// Is this the declared width of a register type?
+fn width(name: &[u8]) -> Option<usize> uses alloc {
+    let wide = roster(catalog::WIDE)?;
+    if held(&wide,&name) { return Some(128); }
+    if equal(&name,b"SCR") { return Some(32); }
+    Some(64)
+}
+
+fn bitfields(raw: &[u8], name: &[u8], fields: &mut Table, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let generic = equal(&name,b"SCRType");
+    let own = if generic { concat(b"bitfield ",&name)? } else { three(b"bitfield ",&name,b"_Type")? };
+    if !starts_with(&raw,&own) { wrong(&mut why,&name)?; }
+    let colon = spaces(&raw,own.len());
+    if !at_text(&raw,colon,b":") || colon >= raw.len() { wrong(&mut why,&name)?; return None; }
+    let bits = spaces(&raw,colon+1);
+    if !at_text(&raw,bits,b"bits(") || bits >= raw.len() || raw.len()-bits < 5 { wrong(&mut why,&name)?; return None; }
+    let from = bits+5;
+    let shut = find(&raw,b")",from);
+    if shut <= from || shut >= raw.len() { wrong(&mut why,&name)?; return None; }
+    let size = value(&raw[from..shut]);
+    let limit = width(&name)?;
+    if size != limit { wrong(&mut why,&name)?; }
+    let equals = spaces(&raw,shut+1);
+    if !at_text(&raw,equals,b"=") || equals >= raw.len() { wrong(&mut why,&name)?; return None; }
+    let open = spaces(&raw,equals+1);
+    if open >= raw.len() || raw.len()-open < 2 { wrong(&mut why,&name)?; return None; }
+    let last = raw.len()-1;
+    if raw[open] != 123 || raw[last] != 125 { wrong(&mut why,&name)?; }
+    let inner = copy(&raw[open+1..last])?;
+    for i in 0usize..inner.len() {
+        if i >= inner.len() { return None; }
+        if inner[i] == 123 || inner[i] == 125 { wrong(&mut why,&name)?; }
+    }
+    let items = words::commas(&inner)?;
+    for i in 0usize..items.len() {
+        if i < items.len() { entry(&items[i],&name,limit,&mut fields,&mut why)?; }
+    }
+    Some(())
+}
+
+fn entry(item: &[u8], name: &[u8], limit: usize, fields: &mut Table, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let sep = find(&item,b":",0);
+    let stop = if sep < item.len() { sep } else { item.len() };
+    let key = stripped(&item[0..stop])?;
+    let full = three(&name,b".",&key)?;
+    let known = match row(&fields,&full) { Some(at) => at, None => usize::MAX, };
+    if sep >= item.len() || !identifier(&key) || known != usize::MAX {
+        no(&mut why,b"duplicate or invalid field")?;
+        return None;
+    }
+    let mut spelled = stripped(&item[sep+1..item.len()])?;
+    if equal(&key,b"IRGN") && (equal(&name,b"TTBR0") || equal(&name,b"TTBR1")) {
+        let first = equal(&name,b"TTBR0") && equal(&spelled,b"(0..0 @ 6..6)");
+        let second = equal(&name,b"TTBR1") && equal(&spelled,b"(6..6 @ 0..0)");
+        if !first && !second { no(&mut why,b"unexpected split field")?; }
+        return put_row(&mut fields,&full,b"null");
+    }
+    if equal(&name,b"SCRType") {
+        if !digits(&spelled) { no(&mut why,b"invalid generic SCR field")?; }
+        spelled = three(&spelled,b"..",&spelled)?;
+    }
+    let dots = find(&spelled,b"..",0);
+    if dots >= spelled.len() || spelled.len()-dots < 3 { no_name(&mut why,b"unsupported field ",&key)?; return None; }
+    if !digits(&spelled[0..dots]) || !digits(&spelled[dots+2..spelled.len()]) { no_name(&mut why,b"unsupported field ",&key)?; }
+    let hi = value(&spelled[0..dots]);
+    let lo = value(&spelled[dots+2..spelled.len()]);
+    if lo > hi || hi >= limit { no_name(&mut why,b"outside field ",&key)?; return None; }
+    let range = pair_json(lo,(hi-lo) as i64+1)?;
+    put_row(&mut fields,&full,&range)
+}
+
+fn digits(word: &[u8]) -> bool {
+    for i in 0usize..word.len() {
+        if !digit(word[i]) { return false; }
+    }
+    word.len() > 0
+}
+
+fn identifier(word: &[u8]) -> bool {
+    if word.len() == 0 || digit(word[0]) { return false; }
+    for i in 0usize..word.len() {
+        let b = word[i];
+        if b != 95 && !digit(b) && !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) { return false; }
+    }
+    true
+}
+
+fn pair_json(low: usize, size: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    std::byte_writer::number(&mut out,low as u64);
+    put(&mut out,b",");
+    std::byte_writer::integer(&mut out,size);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The name of a stored register without the prefix of the compiler.
+fn spelling(bound: &Table, key: &[u8], c: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let own = text(&bound,&key,&mut why)?;
+    if !c { return Some(own); }
+    if !starts_with(&own,b"z") || own.len() == 0 { no(&mut why,b"bad register prefix")?; return None; }
+    copy(&own[1..own.len()])
+}
+
+fn tag(out: &mut Writer, bound: &Table, key: &[u8], kind: usize, c: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let name = spelling(&bound,&key,c,&mut why)?;
+    let list = roster(kind)?;
+    let at = match paired(&list,&name) { Some(n) => n, None => usize::MAX, };
+    if at >= list.len() { no_name(&mut why,b"unknown register ",&name)?; return None; }
+    put(&mut out,b"\"");
+    put(&mut out,&list[at]);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn bank(out: &mut Writer, bound: &Table, c: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    tag(&mut out,&bound,b"vPlain",catalog::TAGS,c,&mut why)?;
+    put(&mut out,b",");
+    tag(&mut out,&bound,b"vSecure",catalog::TAGS,c,&mut why)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn load(out: &mut Writer, bound: &Table, c: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    tag(&mut out,&bound,b"vBase",catalog::TAGS,c,&mut why)?;
+    put(&mut out,b",");
+    tag(&mut out,&bound,b"vFeed",catalog::FEEDS,c,&mut why)?;
+    let keys = split_words(b"nShift nWidth nLow nHigh")?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let n = number(&bound,&keys[i])?;
+        put(&mut out,b",");
+        std::byte_writer::number(&mut out,n as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Join the parts of a program with sorted keys.
+fn program(banks: &[u8], loads: &[u8], getters: &[u8], bit: usize, list: &[Vec<u8>], why: &mut Vec<u8>)
+    -> Option<Vec<u8>> uses alloc
+{
+    let places = indices(&list,&mut why)?;
+    let mut out = writer();
+    put(&mut out,b"{\"banks\":[");
+    put(&mut out,&banks);
+    put(&mut out,b"],\"enumeration\":[");
+    for i in 0usize..list.len() {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&list[i]);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"],\"getters\":[");
+    put(&mut out,&getters);
+    put(&mut out,b"],\"loads\":[");
+    put(&mut out,&loads);
+    put(&mut out,b"],\"rangeBit\":");
+    std::byte_writer::number(&mut out,bit as u64);
+    for i in 0usize..places.names.len() {
+        if i >= places.names.len() || i >= places.texts.len() { return None; }
+        put(&mut out,b",\"");
+        put(&mut out,&places.names[i]);
+        put(&mut out,b"\":");
+        put(&mut out,&places.texts[i]);
+    }
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    let sorted = std::json_order::sorted_ascii(&text)?;
+    if sorted.len() == 0 { return None; }
+    Some(sorted)
+}
+
+// Is a register read through a composite reader below EL2?
+fn upper(name: &[u8]) -> bool { name.len() >= 3 && equal(&name[name.len()-3..name.len()],b"EL2") }
+
+fn plain(name: &[u8], prefix: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc { three(&prefix,&name,&suffix) }
+
+fn paths(answer: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures match result { Some(_) => answer.len() > 0, None => true, }
+{
+    if answer.len() == 0 { no(&mut why,b"invalid Arm register path")?; return None; }
+    Some(())
+}
+
+pub fn source(code: &Table, answer: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    constants(&code,false,&mut why)?;
+    paths(&answer,&mut why)?;
+    admit(b"function HaveEL(el) = true",&code,b"HaveEL",false,&mut why)?;
+    let extra = roster(catalog::EXTRA)?;
+    for i in 0usize..extra.len() {
+        if i % 2 == 1 || i >= extra.len() || extra.len()-i < 2 { continue; }
+        let head = three(b"function ",&extra[i],b" () = {return(IsFeatureImplemented(")?;
+        let pattern = three(&head,&extra[i+1],b"))}")?;
+        admit(&pattern,&code,&extra[i],false,&mut why)?;
+    }
+    let vmid = template(templates::SAIL_VMID)?;
+    admit(&vmid,&code,b"VMID_read",false,&mut why)?;
+    let mut banks = writer();
+    source_bank(&mut banks,&code,b"TTBR0",&mut why)?;
+    put(&mut banks,b",");
+    source_bank(&mut banks,&code,b"TTBR1",&mut why)?;
+    let list = roster(catalog::LOADS)?;
+    let mut loads = writer();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i > 0 { put(&mut loads,b","); }
+        source_load(&mut loads,&code,&list[i],&mut why)?;
+    }
+    let range = template(templates::SAIL_RANGE)?;
+    let seen = expect(&range,&code,b"AArch64_GetVARange",false,&mut why)?;
+    let bit = number(&seen,b"nBit")?;
+    let flag = template(templates::SAIL_FEATURE)?;
+    admit(&flag,&code,b"HaveCommonNotPrivateTransExt",false,&mut why)?;
+    let look = template(templates::SAIL_LOOKUP)?;
+    admit(&look,&code,b"IsFeatureImplemented",false,&mut why)?;
+    let fields = declared(&code,&mut why)?;
+    let raw = text(&code,b"Feature",&mut why)?;
+    let names = features(&raw,false,&mut why)?;
+    let getters = source_getters(&fields,&mut why)?;
+    let first = finish(banks)?;
+    let second = finish(loads)?;
+    let whole = program(&first,&second,&getters,bit,&names,&mut why)?;
+    if whole.len() == 0 || answer.len() == 0 { return None; }
+    Some(whole)
+}
+
+fn source_bank(out: &mut Writer, code: &Table, name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raw = template(templates::SAIL_BANK)?;
+    let own = concat(&name,b"_")?;
+    let pattern = replace_all(&raw,b"X_",&own)?;
+    let routine = concat(&name,b"_read")?;
+    let bound = expect(&pattern,&code,&routine,false,&mut why)?;
+    bank(&mut out,&bound,false,&mut why)
+}
+
+fn source_load(out: &mut Writer, code: &Table, name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raw = template(templates::SAIL_LOAD)?;
+    let own = concat(&name,b"_")?;
+    let with_names = replace_all(&raw,b"X_",&own)?;
+    let pattern = if upper(&name) { replace_all(&with_names,b"FEED",b"vFeed")? } else { replace_all(&with_names,b"FEED",b"vFeed()")? };
+    let routine = concat(&name,b"_read")?;
+    let bound = expect(&pattern,&code,&routine,false,&mut why)?;
+    load(&mut out,&bound,false,&mut why)
+}
+
+// The layouts and the declared types of the registers.
+fn declared(code: &Table, why: &mut Vec<u8>) -> Option<Table> uses alloc {
+    let mut fields = table();
+    let types = roster(catalog::TYPES)?;
+    for i in 0usize..types.len() {
+        if i >= types.len() { return None; }
+        let own = concat(&types[i],b"_Type")?;
+        let raw = text(&code,&own,&mut why)?;
+        bitfields(&raw,&types[i],&mut fields,&mut why)?;
+    }
+    let generic = text(&code,b"SCRType",&mut why)?;
+    bitfields(&generic,b"SCRType",&mut fields,&mut why)?;
+    let registers = roster(catalog::REGISTERS)?;
+    for i in 0usize..registers.len() {
+        if i % 2 == 1 || i >= registers.len() || registers.len()-i < 2 { continue; }
+        let label = concat(b"register ",&registers[i])?;
+        let head = concat(&label,b" : ")?;
+        let pattern = three(&head,&registers[i+1],b"_Type")?;
+        admit(&pattern,&code,&label,false,&mut why)?;
+    }
+    admit(b"register FeatureImpl : vector(259, bool)",&code,b"register FeatureImpl",false,&mut why)?;
+    Some(fields)
+}
+
+fn source_getters(fields: &Table, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let list = roster(catalog::GETTERS)?;
+    let mut out = writer();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let place = if equal(&list[i],b"SCR.NS") { copy(b"SCRType.NS")? } else { copy(&list[i])? };
+        let range = text(&fields,&place,&mut why)?;
+        put(&mut out,&range);
+    }
+    finish(out)
+}
+
+// Match one generated function and note its scratch cells.
+fn run(code: &Table, slots: &mut Table, name: &[u8], pattern: &[u8], why: &mut Vec<u8>) -> Option<Table> uses alloc {
+    let found = expect(&pattern,&code,&name,true,&mut why)?;
+    let managed = catalog::managed()?;
+    let at = match row(&managed,&name) { Some(n) => n, None => usize::MAX, };
+    if at >= managed.texts.len() { return Some(found); }
+    let types = split_words(&managed.texts[at])?;
+    let mut cells = writer();
+    for i in 0usize..types.len() {
+        let place = decimal(i+1)?;
+        let key = concat(b"zghz3",&place)?;
+        let cell = text(&found,&key,&mut why)?;
+        if i > 0 { put(&mut cells,b" "); }
+        put(&mut cells,&cell);
+    }
+    let joined = finish(cells)?;
+    put_row(&mut slots,&name,&joined)?;
+    Some(found)
+}
+
+fn pass(code: &Table, slots: &mut Table, name: &[u8], pattern: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let found = run(&code,&mut slots,&name,&pattern,&mut why)?;
+    Some(())
+}
+
+// Three cells of the reader of SCR, as the register path checker prints them.
+fn answered(answer: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    paths(&answer,&mut why)?;
+    let doc = std::json_text::compact(&answer)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    if rows.len() != 3 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cell = std::json_value::string(&doc,rows[i])?;
+        if i > 0 { put(&mut out,b" "); }
+        put(&mut out,&cell);
+    }
+    finish(out)
+}
+
+pub fn compiled(code: &Table, answer: &[u8], slots: &mut Table, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    constants(&code,true,&mut why)?;
+    if answer.len() == 0 { paths(&answer,&mut why)?; return None; }
+    let own = answered(&answer,&mut why)?;
+    put_row(&mut slots,b"zSCR_GEN_read",&own)?;
+    let have = template(templates::HAVE_EL)?;
+    pass(&code,&mut slots,b"zHaveEL",&have,&mut why)?;
+    let vmid = template(templates::VMID)?;
+    pass(&code,&mut slots,b"zVMID_read",&vmid,&mut why)?;
+    let flag = template(templates::FLAG)?;
+    let extra = roster(catalog::EXTRA)?;
+    for i in 0usize..extra.len() {
+        if i % 2 == 1 || i >= extra.len() || extra.len()-i < 2 { continue; }
+        let named = replace_all(&flag,b"HaveCommonNotPrivateTransExt",&extra[i])?;
+        let pattern = replace_all(&named,b"FEAT_TTCNP",&extra[i+1])?;
+        let name = concat(b"z",&extra[i])?;
+        pass(&code,&mut slots,&name,&pattern,&mut why)?;
+    }
+    let mut banks = writer();
+    target_bank(&mut banks,&code,&mut slots,b"TTBR0",&mut why)?;
+    put(&mut banks,b",");
+    target_bank(&mut banks,&code,&mut slots,b"TTBR1",&mut why)?;
+    let list = roster(catalog::LOADS)?;
+    let mut loads = writer();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i > 0 { put(&mut loads,b","); }
+        target_load(&mut loads,&code,&mut slots,&list[i],&mut why)?;
+    }
+    let getters = target_getters(&code,&mut slots,&mut why)?;
+    let range = template(templates::VA)?;
+    let seen = run(&code,&mut slots,b"zAArch64_GetVARange",&range,&mut why)?;
+    let bit = number(&seen,b"nBit")?;
+    pass(&code,&mut slots,b"zHaveCommonNotPrivateTransExt",&flag,&mut why)?;
+    let look = template(templates::LOOKUP)?;
+    pass(&code,&mut slots,b"zIsFeatureImplemented",&look,&mut why)?;
+    let raw = text(&code,b"Feature",&mut why)?;
+    let names = features(&raw,true,&mut why)?;
+    let cases = ordinal(&names)?;
+    pass(&code,&mut slots,b"znum_of_Feature",&cases,&mut why)?;
+    let first = finish(banks)?;
+    let second = finish(loads)?;
+    let whole = program(&first,&second,&getters,bit,&names,&mut why)?;
+    setup(&code,&mut slots,&mut why)?;
+    if whole.len() == 0 || answer.len() == 0 { return None; }
+    Some(whole)
+}
+
+fn target_bank(out: &mut Writer, code: &Table, slots: &mut Table, name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raw = template(templates::BANK)?;
+    let own = concat(&name,b"_")?;
+    let pattern = replace_all(&raw,b"X_",&own)?;
+    let routine = three(b"z",&name,b"_read")?;
+    let bound = run(&code,&mut slots,&routine,&pattern,&mut why)?;
+    bank(&mut out,&bound,true,&mut why)
+}
+
+fn target_load(out: &mut Writer, code: &Table, slots: &mut Table, name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raw = template(templates::MERGE)?;
+    let own = concat(&name,b"_")?;
+    let with_names = replace_all(&raw,b"X_",&own)?;
+    if name.len() < 5 { return None; }
+    let legacy = template(templates::LEGACY)?;
+    let short = concat(&name[0..5],b"_")?;
+    let call = replace_all(&legacy,b"Y_",&short)?;
+    let pattern = if upper(&name) { replace_all(&with_names,b"FEED",b"zgaz32 = vFeed.zbits;")? } else { replace_all(&with_names,b"FEED",&call)? };
+    let routine = three(b"z",&name,b"_read")?;
+    let bound = run(&code,&mut slots,&routine,&pattern,&mut why)?;
+    load(&mut out,&bound,true,&mut why)
+}
+
+// The texts before and after a separator.
+fn head(whole: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    if at >= whole.len() { return None; }
+    copy(&whole[0..at])
+}
+
+fn rest(whole: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    if at >= whole.len() { return None; }
+    copy(&whole[at+1..whole.len()])
+}
+
+// The generated name of a getter such as TCR_EL1.A1.
+fn accessor(name: &[u8], dot: usize) -> Option<Vec<u8>> uses alloc {
+    if dot >= name.len() { return None; }
+    let field = concat(b"_",&name[dot+1..name.len()])?;
+    if equal(&name[0..dot],b"SCR") { return three(b"z_get_",b"SCRType",&field); }
+    let own = concat(&name[0..dot],b"_Type")?;
+    three(b"z_get_",&own,&field)
+}
+
+fn target_getters(code: &Table, slots: &mut Table, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let list = roster(catalog::GETTERS)?;
+    let wide = roster(catalog::WIDE)?;
+    let raw = template(templates::GETTER)?;
+    let small = template(templates::SMALL)?;
+    let big = template(templates::BIG)?;
+    let mut out = writer();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let dot = find(&list[i],b".",0);
+        if dot >= list[i].len() { return None; }
+        let register = head(&list[i],dot)?;
+        let field = rest(&list[i],dot)?;
+        let large = held(&wide,&register);
+        let own = concat(&register,b"_")?;
+        let a = replace_all(&raw,b"X_",&own)?;
+        let b = replace_all(&a,b"FIELD",&field)?;
+        let mut pattern = if large { replace_all(&b,b"BODY",&big)? } else { replace_all(&b,b"BODY",&small)? };
+        if equal(&register,b"SCR") { pattern = replace_all(&pattern,b"SCR_Type",b"SCRType")?; }
+        let name = accessor(&list[i],dot)?;
+        let bound = run(&code,&mut slots,&name,&pattern,&mut why)?;
+        let low = number(&bound,b"nLow")?;
+        if low > LIMIT { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let mut size = 0i64;
+        if large {
+            let high = number(&bound,b"nHigh")?;
+            if high > LIMIT { return None; }
+            size = high as i64-low as i64+1;
+        } else {
+            let n = number(&bound,b"nWidth")?;
+            if n > LIMIT { return None; }
+            size = n as i64;
+        }
+        let range = pair_json(low,size)?;
+        put(&mut out,&range);
+    }
+    finish(out)
+}
+
+pub fn getter(code: &Table, register: &[u8], field: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let raw = template(templates::GETTER)?;
+    let small = template(templates::SMALL)?;
+    let own = concat(&register,b"_")?;
+    let a = replace_all(&raw,b"X_",&own)?;
+    let b = replace_all(&a,b"FIELD",&field)?;
+    let pattern = replace_all(&b,b"BODY",&small)?;
+    let left = three(b"z_get_",&register,b"_Type_")?;
+    let name = concat(&left,&field)?;
+    let bound = expect(&pattern,&code,&name,true,&mut why)?;
+    let low = number(&bound,b"nLow")?;
+    let size = number(&bound,b"nWidth")?;
+    if low > LIMIT || size > LIMIT { return None; }
+    let range = pair_json(low,size as i64)?;
+    if range.len() == 0 { return None; }
+    Some(range)
+}
+
+pub fn member(raw: &[u8], register: &[u8], field: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut fields = table();
+    bitfields(&raw,&register,&mut fields,&mut why)?;
+    let name = three(&register,b".",&field)?;
+    let range = text(&fields,&name,&mut why)?;
+    if range.len() == 0 { return None; }
+    Some(range)
+}
+
+// The function that numbers the features. Sail emits its last arm
+// without a guard.
+fn ordinal(list: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"int64_t znum_of_Feature(enum zFeature zargz3) {\n__label__ ");
+    for i in 0usize..list.len() {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"case_");
+        std::byte_writer::number(&mut out,i as u64);
+    }
+    put(&mut out,b", finish_match_1, end_function_1, end_block_exception_1;\nint64_t zcbz31;\n");
+    for i in 0usize..list.len() {
+        put(&mut out,b"{ ");
+        if list.len()-i > 1 {
+            put(&mut out,b"if ((z");
+            put(&mut out,&list[i]);
+            put(&mut out,b" != zargz3)) goto case_");
+            std::byte_writer::number(&mut out,i as u64);
+            put(&mut out,b";");
+        }
+        put(&mut out,b" zcbz31 = INT64_C(");
+        std::byte_writer::number(&mut out,i as u64);
+        put(&mut out,b"); goto finish_match_1; } case_");
+        std::byte_writer::number(&mut out,i as u64);
+        put(&mut out,b": ;\n");
+    }
+    put(&mut out,b"finish_match_1: ; end_function_1: ; return zcbz31;\nend_block_exception_1: ; return INT64_C(0xdeadc0de);\n}");
+    finish(out)
+}
+
+fn wordlike(c: u8) -> bool { c == 95 || digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn run_end(whole: &[u8], from: usize) -> usize
+    ensures result >= from
+{
+    let mut i = from;
+    while i < whole.len() && wordlike(whole[i])
+        invariant i >= from
+        decreases whole.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn digits_end(whole: &[u8], from: usize) -> usize
+    ensures result >= from
+{
+    let mut i = from;
+    while i < whole.len() && digit(whole[i])
+        invariant i >= from
+        decreases whole.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+// The different scratch cells in a text.
+fn cells(whole: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < whole.len()
+        decreases whole.len()-p
+    {
+        if !wordlike(whole[p]) { p += 1; continue; }
+        let end = run_end(&whole,p);
+        if end <= p || end > whole.len() { return None; }
+        if end-p > 5 && at_text(&whole,p,b"zghz3") && digits(&whole[p+5..end]) && !held(&out,&whole[p..end]) {
+            let word = copy(&whole[p..end])?;
+            keep(&mut out,word)?;
+        }
+        p = end;
+    }
+    Some(out)
+}
+
+// A type and a cell with a space between them.
+fn joined(whole: &[u8], a: usize, b: usize, c: usize, d: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > whole.len() || c > d || d > whole.len() { return None; }
+    three(&whole[a..b],b" ",&whole[c..d])
+}
+
+// The declared cells in the storage of a caller.
+fn stored(whole: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..whole.len() {
+        if i >= whole.len() { return None; }
+        if whole[i] != 32 || i == 0 || !at_text(&whole,i+1,b"zghz3") || whole.len()-i < 7 { continue; }
+        let end = digits_end(&whole,i+6);
+        if end == i+6 || end >= whole.len() || whole[end] != 59 { continue; }
+        let mut from = i;
+        while from > 0 && from <= whole.len() && wordlike(whole[from-1])
+            decreases from
+        {
+            from -= 1;
+        }
+        if from >= i { continue; }
+        let row = joined(&whole,from,i,i+1,end)?;
+        keep(&mut out,row)?;
+    }
+    Some(out)
+}
+
+// The cells that a function creates again before their use.
+fn renewed(whole: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..whole.len() {
+        if i >= whole.len() { return None; }
+        if whole[i] != 82 || whole.len()-i < 9 || !at_text(&whole,i,b"RECREATE(") { continue; }
+        let shut = run_end(&whole,i+9);
+        if shut == i+9 || shut >= whole.len() || whole.len()-shut < 8 || !at_text(&whole,shut,b")(&zghz3") { continue; }
+        let end = digits_end(&whole,shut+8);
+        if end == shut+8 || !at_text(&whole,end,b");") { continue; }
+        let row = joined(&whole,i+9,shut,shut+3,end)?;
+        keep(&mut out,row)?;
+    }
+    Some(out)
+}
+
+fn occurrences(list: &[Vec<u8>], word: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..list.len()
+        invariant n <= i
+    {
+        if equal(&list[i],&word) { n += 1; }
+    }
+    n
+}
+
+// Do two lists have the same words the same number of times?
+fn permuted(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if occurrences(&a,&a[i]) != occurrences(&b,&a[i]) { return false; }
+    }
+    true
+}
+
+// Take the type or the cell of each pair.
+fn halves(list: &[Vec<u8>], second: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let at = find(&list[i],b" ",0);
+        if at >= list[i].len() { return None; }
+        let word = if second { rest(&list[i],at)? } else { head(&list[i],at)? };
+        keep(&mut out,word)?;
+    }
+    Some(out)
+}
+
+fn repeated(list: &[Vec<u8>]) -> bool {
+    for i in 0usize..list.len() {
+        if occurrences(&list,&list[i]) > 1 { return true; }
+    }
+    false
+}
+
+fn spaced(list: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc { 
+    if list.len() == 0 { return copy(b""); }
+    std::bytes::join(&list,b" ")
+}
+
+// The helpers, the storage and the lifetime of every scratch cell.
+fn setup(code: &Table, slots: &mut Table, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let helpers = catalog::auxiliary()?;
+    for i in 0usize..helpers.names.len() {
+        if i >= helpers.names.len() || i >= helpers.texts.len() { return None; }
+        let body = text(&code,&helpers.names[i],&mut why)?;
+        let fine = alike(&helpers.texts[i],&body,true,&mut why)?;
+        if !fine { no_name(&mut why,b"wrong generated helper ",&helpers.names[i])?; }
+    }
+    let callers = builders()?;
+    let functions = roster(catalog::FUNCTIONS)?;
+    let mut occupied: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..callers.len() {
+        if i < callers.len() { apart(&code,&callers[i],&mut occupied,&mut why)?; }
+    }
+    for i in 0usize..functions.len() {
+        if i < functions.len() { apart(&code,&functions[i],&mut occupied,&mut why)?; }
+    }
+    let managed = catalog::managed()?;
+    if slots.names.len() != managed.names.len() { no(&mut why,b"unaccounted scratch")?; }
+    for i in 0usize..managed.names.len() {
+        if i >= managed.names.len() || i >= managed.texts.len() { return None; }
+        let types = split_words(&managed.texts[i])?;
+        let own = text(&slots,&managed.names[i],&mut why)?;
+        let used = split_words(&own)?;
+        if types.len() != used.len() { return None; }
+        lifetime(&code,&managed.names[i],&types,&used,&mut why)?;
+    }
+    for i in 0usize..callers.len() {
+        if i < callers.len() { caller_cells(&code,&mut slots,&callers[i],&mut why)?; }
+    }
+    Some(())
+}
+
+fn builders() -> Option<Vec<Vec<u8>>> uses alloc {
+    let sites = roster(catalog::SITES)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let name = concat(b"z",&sites[i])?;
+        keep(&mut out,name)?;
+    }
+    Some(out)
+}
+
+fn apart(code: &Table, name: &[u8], occupied: &mut Vec<Vec<u8>>, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let body = text(&code,&name,&mut why)?;
+    let own = cells(&body)?;
+    for i in 0usize..own.len() {
+        if i < own.len() && held(&occupied,&own[i]) { no_name(&mut why,b"overlapping generated storage in ",&name)?; }
+    }
+    for i in 0usize..own.len() {
+        if i >= own.len() { return None; }
+        let word = copy(&own[i])?;
+        keep(&mut occupied,word)?;
+    }
+    Some(())
+}
+
+// The builders pass scratch cells to the readers. Every cell is distinct
+// and has the static type that its use requires.
+fn caller_cells(code: &Table, slots: &mut Table, name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let label = concat(b"globals ",&name)?;
+    let storage = text(&code,&label,&mut why)?;
+    let pairs = stored(&storage)?;
+    let body = text(&code,&name,&mut why)?;
+    let made = renewed(&body)?;
+    let types = halves(&pairs,false)?;
+    let used = halves(&pairs,true)?;
+    if types.len() == 0 { no_name(&mut why,b"wrong caller allocations ",&name)?; return None; }
+    if !equal(&types[0],b"zTLBContext") || !permuted(&pairs,&made) || repeated(&used) {
+        no_name(&mut why,b"wrong caller allocations ",&name)?;
+    }
+    let list = spaced(&used)?;
+    put_row(&mut slots,&name,&list)?;
+    lifetime(&code,&name,&types,&used,&mut why)
+}
+
+fn declare(out: &mut Writer, ty: &[u8], cell: &[u8]) uses alloc {
+    if starts_with(&ty,b"z") { put(&mut out,b"struct "); }
+    put(&mut out,&ty);
+    put(&mut out,b" ");
+    put(&mut out,&cell);
+    put(&mut out,b";");
+}
+
+fn operate(out: &mut Writer, op: &[u8], ty: &[u8], cell: &[u8]) uses alloc {
+    put(&mut out,&op);
+    put(&mut out,b"(");
+    put(&mut out,&ty);
+    put(&mut out,b")(&");
+    put(&mut out,&cell);
+    put(&mut out,b");");
+}
+
+// A local structure that the compiler keeps next to the scratch cells.
+fn local(out: &mut Writer, code: &Table, name: &[u8], ty: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let body = text(&code,&name,&mut why)?;
+    let head = three(b"struct ",&ty,b" zghz3")?;
+    let found = between(&body,&head,b";",true)?;
+    let place = single(&found,&mut why)?;
+    let cell = concat(b"zghz3",&place)?;
+    declare(&mut out,&ty,&cell);
+    Some(())
+}
+
+fn lifetime(code: &Table, name: &[u8], types: &[Vec<u8>], used: &[Vec<u8>], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    if types.len() != used.len() { return None; }
+    let mut storage = writer();
+    let mut start = writer();
+    let mut end = writer();
+    if equal(&name,b"zSCR_GEN_read") { local(&mut storage,&code,&name,b"zSCRType",&mut why)?; }
+    put(&mut start,b"void startup_");
+    put(&mut start,&name);
+    put(&mut start,b"(void){");
+    put(&mut end,b"void finish_");
+    put(&mut end,&name);
+    put(&mut end,b"(void){");
+    for i in 0usize..types.len() {
+        if i >= types.len() || i >= used.len() { return None; }
+        declare(&mut storage,&types[i],&used[i]);
+        operate(&mut start,b"CREATE",&types[i],&used[i]);
+        let j = types.len()-1-i;
+        if j >= used.len() { return None; }
+        operate(&mut end,b"KILL",&types[j],&used[j]);
+    }
+    put(&mut start,b"}");
+    put(&mut end,b"}");
+    if equal(&name,b"zTTBR0_EL1_read") { local(&mut storage,&code,&name,b"zTTBR0_Type",&mut why)?; }
+    if equal(&name,b"zTTBR1_EL1_read") { local(&mut storage,&code,&name,b"zTTBR1_Type",&mut why)?; }
+    let first = finish(storage)?;
+    let second = finish(start)?;
+    let third = finish(end)?;
+    lived(&code,b"globals",&name,&first,&mut why)?;
+    lived(&code,b"startup",&name,&second,&mut why)?;
+    lived(&code,b"finish",&name,&third,&mut why)
+}
+
+fn lived(code: &Table, label: &[u8], name: &[u8], wanted: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let key = three(&label,b" ",&name)?;
+    let body = text(&code,&key,&mut why)?;
+    let fine = alike(&wanted,&body,true,&mut why)?;
+    if !fine {
+        let middle = three(b"wrong scratch ",&label,b" for ")?;
+        no_name(&mut why,&middle,&name)?;
+    }
+    Some(())
+}
+
+pub fn overlay(text: &[u8]) -> Option<Vec<Vec<u8>>> { between(&text,b"RECREATE(lbits)(&zghz3",b");",true) }
+
+// The fields that each builder reads.
+fn expected(site: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    if site == 0 { return split_words(b"TTBR0_EL3.CnP"); }
+    if site == 1 { return split_words(b"TTBR0_EL2.CnP"); }
+    if site == 2 { return split_words(b"TCR_EL2.A1 TTBR0_EL2.ASID TTBR1_EL2.ASID TCR_EL2.AS TTBR0_EL2.CnP TTBR1_EL2.CnP"); }
+    split_words(b"TCR_EL1.A1 TTBR0_EL1.ASID TTBR1_EL1.ASID TCR_EL1.AS TTBR0_EL1.CnP TTBR1_EL1.CnP")
+}
+
+fn listed(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if i >= b.len() || !equal(&a[i],&b[i]) { return false; }
+    }
+    true
+}
+
+// The end of a register such as TTBR0_EL1 or TCR_EL2, or zero.
+fn register_end(whole: &[u8], at: usize) -> usize {
+    if at >= whole.len() { return 0; }
+    let left = whole.len()-at;
+    if left >= 9 && at_text(&whole,at,b"TTBR") {
+        if (whole[at+4] == 48 || whole[at+4] == 49) && at_text(&whole,at+5,b"_EL") && whole[at+8] >= 49 && whole[at+8] <= 51 { return at+9; }
+        return 0;
+    }
+    if left >= 7 && at_text(&whole,at,b"TCR_EL") && (whole[at+6] == 49 || whole[at+6] == 50) { return at+7; }
+    0
+}
+
+fn field_end(whole: &[u8], at: usize) -> usize {
+    if at >= whole.len() || at >= 0x100000000 { return 0; }
+    if at_text(&whole,at,b"ASID]") { return at+4; }
+    if at_text(&whole,at,b"CnP]") { return at+3; }
+    if at_text(&whole,at,b"A1]") || at_text(&whole,at,b"AS]") { return at+2; }
+    0
+}
+
+// The register fields that a Sail builder reads. A composite register is
+// read through its function, any other one directly.
+fn sail_uses(whole: &[u8], why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let loads = roster(catalog::LOADS)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut direct = false;
+    for i in 0usize..whole.len() {
+        if i > 0 && i <= whole.len() && wordlike(whole[i-1]) { continue; }
+        let end = register_end(&whole,i);
+        if end <= i || end > whole.len() { continue; }
+        let called = at_text(&whole,end,b"_read()[");
+        if !called && !at_text(&whole,end,b"[") { continue; }
+        if end >= whole.len() || (called && whole.len()-end < 8) { continue; }
+        let from = if called { end+8 } else { end+1 };
+        let stop = field_end(&whole,from);
+        if stop <= from || stop > whole.len() { continue; }
+        if called != held(&loads,&whole[i..end]) { direct = true; }
+        let row = three(&whole[i..end],b".",&whole[from..stop])?;
+        keep(&mut out,row)?;
+    }
+    if direct { no(&mut why,b"direct access to a composite register")?; }
+    Some(out)
+}
+
+fn count(whole: &[u8], part: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < whole.len()
+        invariant n <= p
+        decreases whole.len()-p
+    {
+        let at = find(&whole,&part,p);
+        if at < p || at >= whole.len() || part.len() == 0 || part.len() > whole.len()-at { break; }
+        n += 1;
+        p = at+part.len();
+    }
+    n
+}
+
+// The words of a generated text with a space between them.
+fn flat(whole: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let list = words::tokens(&whole,true,&mut why)?;
+    spaced(&list)
+}
+
+pub fn callers(written: &Table, code: &Table, slots: &Table, why: &mut Vec<u8>) -> Option<()> {
+    let sites = roster(catalog::SITES)?;
+    let names = builders()?;
+    if written.names.len() == 0 { return None; }
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || i >= names.len() { return None; }
+        let lines = text(&written,&sites[i],&mut why)?;
+        let taken = sail_uses(&lines,&mut why)?;
+        let ids = expected(i)?;
+        if !listed(&taken,&ids) { no(&mut why,b"different Sail field sites")?; }
+        let row = text(&slots,&names[i],&mut why)?;
+        let used = split_words(&row)?;
+        let raw = text(&code,&names[i],&mut why)?;
+        let body = flat(&raw,&mut why)?;
+        if used.len() == 0 { return None; }
+        if i == 3 {
+            let call = concat(&used[0],b" . zvmid = zVMID_read ( UNIT ) ;")?;
+            if count(&lines,b"tlbcontext.vmid = VMID_read();") != 1 || count(&body,&call) != 1 {
+                no(&mut why,b"wrong VMID call site")?;
+            }
+        }
+        let seen = target_uses(&body,&used,&mut why)?;
+        if !listed(&seen,&ids) { no(&mut why,b"different C field sites")?; }
+    }
+    Some(())
+}
+
+// The last "_Type_" inside a getter name.
+fn middle(whole: &[u8], from: usize, end: usize) -> usize {
+    if from > end || end > whole.len() { return usize::MAX; }
+    let at = std::source_text::find_last(&whole[from..end],b"_Type_");
+    if at == 0 || at >= end-from || end-from-at <= 6 { return usize::MAX; }
+    from+at
+}
+
+fn target_uses(body: &[u8], used: &[Vec<u8>], why: &mut Vec<u8>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let loads = roster(catalog::LOADS)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if used.len() == 0 { return None; }
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        if body[i] != 122 || !at_text(&body,i,b"z_get_") || (i > 0 && wordlike(body[i-1])) { continue; }
+        if body.len()-i < 6 { continue; }
+        let end = run_end(&body,i+6);
+        if end > body.len() { return None; }
+        let split = middle(&body,i+6,end);
+        if split < i+6 || split >= end || end-split <= 6 || !at_text(&body,end,b" ( ") || body.len()-end < 3 { continue; }
+        let from = end+3;
+        let stop = run_end(&body,from);
+        if stop == from || !at_text(&body,stop,b" )") || stop > body.len() { continue; }
+        let register = copy(&body[i+6..split])?;
+        let field = copy(&body[split+6..end])?;
+        let argument = copy(&body[from..stop])?;
+        let row = three(&register,b".",&field)?;
+        keep(&mut out,row)?;
+        if held(&loads,&register) {
+            let own = held(&used,&argument) && !equal(&argument,&used[0]);
+            if !own { no(&mut why,b"wrong getter destination")?; }
+            let before = feeding(&register,&field,&argument,&used[0],&mut why)?;
+            if !ends(&body[0..i],&before) { no(&mut why,b"reader does not feed this field getter")?; }
+        } else {
+            let direct = concat(b"z",&register)?;
+            if !equal(&direct,&argument) { no(&mut why,b"wrong direct field source")?; }
+        }
+    }
+    Some(out)
+}
+
+fn ends(whole: &[u8], part: &[u8]) -> bool {
+    part.len() <= whole.len() && equal(&whole[whole.len()-part.len()..whole.len()],&part)
+}
+
+// The words before a getter that takes a composite register.
+fn feeding(register: &[u8], field: &[u8], argument: &[u8], context: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"RECREATE(z");
+    put(&mut out,&register);
+    put(&mut out,b"_Type)(&");
+    put(&mut out,&argument);
+    put(&mut out,b"); z");
+    put(&mut out,&register);
+    put(&mut out,b"_read(&");
+    put(&mut out,&argument);
+    put(&mut out,b",UNIT); ");
+    put(&mut out,&context);
+    put(&mut out,b".z");
+    let small = lower(&field)?;
+    put(&mut out,&small);
+    put(&mut out,b" =");
+    let whole = finish(out)?;
+    let line = flat(&whole,&mut why)?;
+    concat(&line,b" ")
+}
+
+fn lower(word: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(&word)?;
+    for i in 0usize..out.len() {
+        if i < out.len() && out[i] >= 65 && out[i] <= 90 { out[i] = out[i]+32; }
+    }
+    Some(out)
+}

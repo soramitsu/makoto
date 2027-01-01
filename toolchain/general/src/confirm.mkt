@@ -1,0 +1,397 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+use agree::type_of;
+
+// The second walk over a body. Every type is known now, so this pass checks
+// what inference could only assume, and decides how each match takes its
+// value.
+
+// How a match or a binding takes its value.
+pub const FROM_VALUE: usize = 1;
+pub const IN_PLACE: usize = 2;
+pub const CONSUMED: usize = 3;
+
+fn base_tag(m: &[usize], n: usize) -> usize { return types::base_tag(&m, type_of(&m, n)); }
+
+// A number that is written out has to fit its type, sign included.
+fn number(m: &mut [usize], n: usize) {
+    let record: usize = get(&m, get(&m, n, tree::A), scanner::NAME);
+    let value: u128 = literal::value(&m, record);
+    let tag: usize = base_tag(&m, n);
+    let negative: bool = get(&m, n, tree::B) == 1 && value != 0;
+    if tag == types::BIGUINT && negative { blame(&mut m, faults::RANGE, n); }
+    if !types::machine(tag) { return; }
+    let mut limit: u128 = types::limit(tag);
+    if negative {
+        if !types::signed(tag) { blame(&mut m, faults::RANGE, n); }
+        limit = limit +% 1;
+    }
+    if value > limit || get(&m, record, literal::SIZE) > 2 { blame(&mut m, faults::RANGE, n); }
+}
+
+fn wraps(kind: usize) -> bool { return kind >= scanner::WRAP_ADD && kind <= scanner::WRAP_SHIFT; }
+
+fn bitwise(kind: usize) -> bool {
+    return kind == 38 || kind == 124 || kind == 94 || kind == scanner::SHIFT_LEFT || kind == scanner::SHIFT_RIGHT;
+}
+
+// Operators that need the bits of a type cannot work on `int`.
+fn operands(m: &mut Vec<usize>, n: usize, kind: usize, left: usize) uses alloc {
+    let tag: usize = base_tag(&m, left);
+    if tag == types::NEVER { return; }
+    if wraps(kind) && !types::machine(tag) { blame(&mut m, faults::OPERAND, n); }
+    if bitwise(kind) && !types::machine(tag) && tag != types::BIGINT && tag != types::BIGUINT { blame(&mut m, faults::OPERAND, n); }
+    if (kind == scanner::EQ_EQ || kind == scanner::NOT_EQ) && !mode::logic(&m, n) {
+        let part1: usize = type_of(&m, left);
+        let plain: bool = facts::copy(&mut m, part1);
+        if !plain { blame(&mut m, faults::NOT_COPY, n); }
+    }
+}
+
+fn unary(m: &mut [usize], n: usize) {
+    let tag: usize = base_tag(&m, tree::first(&m, n));
+    let kind: usize = get(&m, n, tree::A);
+    if mode::logic(&m, n) && kind == 45 { return; }
+    if kind == 45 && tag != types::F64 && tag != types::NEVER && !types::signed(tag) { blame(&mut m, faults::OPERAND, n); }
+    if kind == 33 && tag != types::BOOL && tag != types::NEVER && !types::machine(tag) && tag != types::BIGINT { blame(&mut m, faults::OPERAND, n); }
+}
+
+fn cast(m: &mut [usize], n: usize) {
+    let tag: usize = base_tag(&m, tree::first(&m, n));
+    let big: bool = tag == types::BIGINT || tag == types::BIGUINT;
+    if get(&m, n, tree::A) == 1 && big && !mode::logic(&m, n) { blame(&mut m, faults::OPERAND, n); }
+}
+
+// A slice or a text exists only behind a reference. It can be lent, and its
+// parts and its length can be read.
+fn loose(m: &mut [usize], n: usize, kind: usize) {
+    let tag: usize = types::tag(&m, type_of(&m, n));
+    if (tag != types::SLICE && tag != types::STR) || mode::logic(&m, n) { return; }
+    let up: usize = tree::up(&m, n);
+    let above: usize = tree::kind(&m, up);
+    let first: bool = tree::first(&m, up) == n;
+    let mut fine: bool = above == tree::BORROW || (above == tree::FOR && kind != tree::NOTHING);
+    if (above == tree::INDEX || above == tree::SLICE || above == tree::METHOD) && first { fine = true; }
+    if kind == tree::STRING && (above == tree::CALL || above == tree::METHOD) { fine = true; }
+    if !fine { blame(&mut m, faults::LOOSE, n); }
+}
+
+fn bounded(m: &mut Vec<usize>, n: usize, bound: usize, t: usize) uses alloc {
+    if get(&m, bound, tree::A) == scanner::word_name(&m, words::COPY) {
+        let plain: bool = facts::copy(&mut m, t);
+        if !plain { blame(&mut m, faults::UNMET, n); }
+        return;
+    }
+    if !meaning::satisfies(&m, t, get(&m, bound, tree::TYPE)) { blame(&mut m, faults::UNMET, n); }
+}
+
+// The room that `scratch_bytes` asks for is known to the compiler, and an
+// ordinary function takes it.
+fn capacity(m: &mut Vec<usize>, n: usize, item: usize) uses alloc {
+    let wanted: usize = scanner::word_name(&m, words::SCRATCH_BYTES);
+    if get(&m, item, names::NAME) != wanted || get(&m, item, names::MODULE) != scanner::word_name(&m, words::CORE) { return; }
+    let given: usize = tree::second(&m, n);
+    let taker: usize = get(&m, get(&m, tree::up(&m, tree::up(&m, n)), tree::INFO), call::TARGET);
+    if get(&m, taker, names::MODULE) == scanner::word_name(&m, words::CORE) { blame(&mut m, faults::CONTEXT, n); return; }
+    let v: usize = fold::value(&mut m, given);
+    if v == 0 { blame(&mut m, faults::CONSTANT, given); return; }
+    if fold::magnitude(&m, v) == 0 || fold::magnitude(&m, v) > 67108864 { blame(&mut m, faults::RANGE, given); }
+}
+
+// The type arguments of a call against the bounds of the parameters.
+fn arguments(m: &mut Vec<usize>, n: usize, made: usize) uses alloc {
+    let item: usize = get(&m, made, call::TARGET);
+    let exec: bool = get(&m, item, names::KIND) == tree::FN;
+    let mut param: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+    let mut at: usize = get(&m, made, call::ARGS);
+    let mut fuel: usize = 65536;
+    while param != 0 && fuel > 0
+        decreases fuel
+    {
+        let t: usize = get(&m, at, types::A);
+        let sized: bool = types::tag(&m, t) == types::SIZE;
+        let constant: bool = get(&m, param, tree::A) == 1;
+        let parts: usize = facts::written(&m, t, 4096);
+        if sized != constant && types::tag(&m, t) != types::PARAM { blame(&mut m, faults::MISMATCH, n); }
+        if exec && (parts & (types::UNSIZED | types::GHOST)) != 0 { blame(&mut m, faults::POSITION, n); }
+        let mut bound: usize = tree::first(&m, param);
+        while bound != 0 && fuel > 0
+            decreases fuel
+        {
+            fuel = fuel - 1;
+            bounded(&mut m, n, bound, t);
+            bound = tree::next(&m, bound);
+        }
+        if fuel > 0 { fuel = fuel - 1; }
+        at = get(&m, at, types::B);
+        param = tree::next(&m, param);
+    }
+}
+
+fn called(m: &mut Vec<usize>, n: usize) uses alloc {
+    let made: usize = get(&m, n, tree::INFO);
+    let part1: usize = get(&m, made, call::ARGS);
+    let args: usize = types::settle(&mut m, part1);
+    let part2: usize = get(&m, made, call::SELF);
+    let through: usize = types::settle(&mut m, part2);
+    put(&mut m, made, call::ARGS, args);
+    put(&mut m, made, call::SELF, through);
+    if get(&m, made, call::SORT) != meaning::FUNCTION { return; }
+    arguments(&mut m, n, made);
+    let target: usize = get(&m, made, call::TARGET);
+    capacity(&mut m, n, target);
+    let owner: usize = get(&m, get(&m, made, call::TARGET), names::OWNER);
+    if get(&m, owner, names::KIND) == tree::TRAIT && !meaning::satisfies(&m, through, owner) { blame(&mut m, faults::UNMET, n); }
+}
+
+// Whether a pattern tests one constructor and binds or ignores its parts.
+fn flat(m: &[usize], p: usize) -> bool {
+    let kind: usize = tree::kind(&m, p);
+    if kind == tree::RANGE_PATTERN || kind == tree::EITHER || kind == tree::TUPLE_PATTERN { return false; }
+    let mut part: usize = tree::first(&m, p);
+    let mut fuel: usize = 65536;
+    while part != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut inner: usize = part;
+        if tree::kind(&m, part) == tree::FIELD_PATTERN { inner = tree::first(&m, part); }
+        if tree::kind(&m, inner) != tree::ANY && tree::kind(&m, inner) != tree::BINDING { return false; }
+        part = tree::next(&m, part);
+    }
+    return true;
+}
+
+// Whether a flat pattern binds a part that is not Copy.
+fn takes(m: &mut Vec<usize>, p: usize) -> bool uses alloc {
+    let mut part: usize = tree::first(&m, p);
+    let mut fuel: usize = 65536;
+    while part != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut inner: usize = part;
+        if tree::kind(&m, part) == tree::FIELD_PATTERN { inner = tree::first(&m, part); }
+        if tree::kind(&m, inner) == tree::BINDING {
+            let part1: usize = type_of(&m, inner);
+            let plain: bool = facts::copy(&mut m, part1);
+            if !plain { return true; }
+        }
+        part = tree::next(&m, part);
+    }
+    return false;
+}
+
+fn place_like(m: &[usize], n: usize) -> bool {
+    let kind: usize = tree::kind(&m, n);
+    return place::root(&m, n) != 0 && kind != tree::SLICE;
+}
+
+// A match consumes an owned variable when every arm is flat, none names the
+// whole value, and some arm takes a part that is not Copy.
+fn manner(m: &mut Vec<usize>, n: usize) -> usize uses alloc {
+    let given: usize = tree::first(&m, n);
+    if !place_like(&m, given) { return FROM_VALUE; }
+    let variable: usize = get(&m, given, tree::D);
+    let borrowed: bool = local::has(&m, variable, local::SHARED | local::UNIQUE | local::ALIAS);
+    let item: usize = types::first(&m, types::base(&m, type_of(&m, given)));
+    if tree::kind(&m, given) != tree::NAME || borrowed || get(&m, item, names::KIND) != tree::ENUM { return IN_PLACE; }
+    let mut arm: usize = tree::next(&m, given);
+    let mut some: bool = false;
+    let mut fuel: usize = 65536;
+    while arm != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let p: usize = tree::first(&m, arm);
+        if !flat(&m, p) || tree::kind(&m, p) == tree::BINDING { return IN_PLACE; }
+        let one: bool = takes(&mut m, p);
+        some = some || one;
+        arm = tree::next(&m, arm);
+    }
+    return if some { CONSUMED } else { IN_PLACE };
+}
+
+// Turn the names below a pattern that is matched in place into other names
+// for parts of that place, unless their type is Copy.
+fn attach(m: &mut Vec<usize>, top: usize, given: usize) uses alloc {
+    let mut p: usize = top;
+    let mut fuel: usize = m.len();
+    while p != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::kind(&m, p) == tree::BINDING {
+            let part1: usize = type_of(&m, p);
+            let plain: bool = facts::copy(&mut m, part1);
+            let variable: usize = get(&m, p, tree::D);
+            if !plain || local::has(&m, variable, local::ALIAS) {
+                local::mark_as(&mut m, variable, local::ALIAS);
+                put(&mut m, variable, local::SOURCE, given);
+            }
+        }
+        let below: usize = tree::first(&m, p);
+        if below != 0 { p = below; }
+        else {
+            while p != top && tree::next(&m, p) == 0 && fuel > 0
+                decreases fuel
+            {
+                fuel = fuel - 1;
+                p = tree::up(&m, p);
+            }
+            if p == top { p = 0; } else { p = tree::next(&m, p); }
+        }
+    }
+}
+
+fn matched(m: &mut Vec<usize>, n: usize) uses alloc {
+    cover::arms(&mut m, n);
+    if mode::logic(&m, n) { return; }
+    let how: usize = manner(&mut m, n);
+    put(&mut m, n, tree::SORT, how);
+    if how != IN_PLACE { return; }
+    let given: usize = tree::first(&m, n);
+    let mut arm: usize = tree::next(&m, given);
+    let mut fuel: usize = 65536;
+    while arm != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let part1: usize = tree::first(&m, arm);
+        attach(&mut m, part1, given);
+        arm = tree::next(&m, arm);
+    }
+}
+
+fn bound(m: &mut Vec<usize>, n: usize) uses alloc {
+    let p: usize = tree::first(&m, n);
+    let given: usize = tree::third(&m, n);
+    let fallible: bool = tree::has(get(&m, n, tree::A), 4);
+    let whole: bool = cover::complete(&mut m, p);
+    if !whole && !fallible { blame(&mut m, faults::REFUTABLE, p); }
+    if whole && fallible { blame(&mut m, faults::COVERED, p); }
+    if mode::logic(&m, n) { return; }
+    if tree::kind(&m, p) == tree::BINDING || !place_like(&m, given) {
+        put(&mut m, n, tree::SORT, FROM_VALUE);
+        return;
+    }
+    put(&mut m, n, tree::SORT, IN_PLACE);
+    attach(&mut m, p, given);
+}
+
+fn repeated(m: &mut Vec<usize>, n: usize) uses alloc {
+    let part1: usize = type_of(&m, tree::first(&m, n));
+    let plain: bool = facts::copy(&mut m, part1);
+    if !plain && !mode::logic(&m, n) { blame(&mut m, faults::NOT_COPY, n); }
+}
+
+fn ordered(m: &mut [usize], n: usize) {
+    if cover::key(&m, n, false) > cover::key(&m, n, true) { blame(&mut m, faults::RANGE, n); }
+}
+
+// Expressions that C computes without a statement of its own, as long as
+// their parts are of this kind and they are not deep. The rest is stored in
+// variables, so C never sees an expression of more than a few levels.
+fn quiet(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    let mut child: usize = tree::first(&m, n);
+    let mut depth: usize = 0;
+    let mut fuel: usize = 8;
+    let tag: usize = base_tag(&m, n);
+    let mut fine: bool = kind >= tree::FIELD && kind <= tree::CAST && kind != tree::CHAIN && kind != tree::LINK;
+    if kind >= tree::NUMBER && kind <= tree::NAME { fine = true; child = 0; }
+    if kind == tree::METHOD { fine = get(&m, get(&m, n, tree::INFO), call::SORT) == meaning::BUILT_IN; }
+    if kind > tree::SLICE && (tag == types::BIGINT || tag == types::BIGUINT) { fine = false; }
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let below: usize = get(&m, child, tree::QUIET);
+        if tree::kind(&m, child) >= tree::NUMBER {
+            if below == 0 { fine = false; }
+            if below > depth { depth = below; }
+        }
+        child = tree::next(&m, child);
+    }
+    if fine && depth < 10 { put(&mut m, n, tree::QUIET, depth + 1); }
+}
+
+// Tell the parent when something below it writes to a place.
+fn writes(m: &mut [usize], n: usize, kind: usize) {
+    let known: usize = get(&m, n, tree::NOTE);
+    let up: usize = tree::up(&m, n);
+    let above: usize = get(&m, up, tree::NOTE);
+    let lends: bool = (kind == tree::BORROW && get(&m, n, tree::A) == 1) || (kind == tree::METHOD && get(&m, n, tree::SORT) == method::BY_UNIQUE_LOAN);
+    if kind < tree::NUMBER || kind > tree::FOR || (kind != tree::ASSIGN && !lends && !tree::has(known, 2)) { return; }
+    put(&mut m, n, tree::NOTE, known | 2);
+    put(&mut m, up, tree::NOTE, above | 2);
+}
+
+fn check(m: &mut Vec<usize>, n: usize) uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    let t: usize = type_of(&m, n);
+    if kind <= tree::TYPE_TUPLE { return; }
+    if t != 0 && kind < tree::LET {
+        let known: usize = types::settle(&mut m, t);
+        put(&mut m, n, tree::TYPE, known);
+        if kind == tree::BINDING {
+            let part1: usize = get(&m, n, tree::D);
+            put(&mut m, part1, local::TYPE, known);
+        }
+        if kind >= tree::NUMBER { loose(&mut m, n, kind); }
+    }
+    if kind == tree::NUMBER || kind == tree::NUMBER_PATTERN { number(&mut m, n); }
+    if kind == tree::RANGE_PATTERN { ordered(&mut m, n); }
+    if kind == tree::BINARY {
+        let part2: usize = get(&m, n, tree::A);
+        let part3: usize = tree::first(&m, n);
+        operands(&mut m, n, part2, part3);
+    }
+    if kind == tree::ASSIGN {
+        let part4: usize = operator::compound(get(&m, n, tree::A));
+        let part5: usize = tree::first(&m, n);
+        operands(&mut m, n, part4, part5);
+    }
+    if kind == tree::UNARY && !operator::negative(&m, n) { unary(&mut m, n); }
+    if kind == tree::CAST { cast(&mut m, n); }
+    if kind == tree::CALL || kind == tree::METHOD || kind == tree::EXAMPLE { called(&mut m, n); }
+    if kind == tree::REPEAT { repeated(&mut m, n); }
+    if kind == tree::MATCH { matched(&mut m, n); }
+    if kind == tree::LET { bound(&mut m, n); }
+    if kind == tree::FOR {
+        let part6: usize = tree::first(&m, n);
+        let whole: bool = cover::complete(&mut m, part6);
+        if !whole { blame(&mut m, faults::REFUTABLE, n); }
+        if tree::has(get(&m, n, tree::A), 2) { let place: usize = tree::second(&m, n); attach(&mut m, part6, place); }
+    }
+    if mode::logic(&m, n) { return; }
+    if kind >= tree::NUMBER && kind < tree::LET { quiet(&mut m, n, kind); }
+    writes(&mut m, n, kind);
+}
+
+// Visit every node below `root` after its children.
+pub fn walk(m: &mut Vec<usize>, root: usize) {
+    let mut n: usize = root;
+    let mut down: bool = true;
+    let mut running: bool = root != 0;
+    let mut fuel: usize = m.len();
+    while running && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let child: usize = tree::first(&m, n);
+        if down && child != 0 { n = child; }
+        else {
+            check(&mut m, n);
+            down = false;
+            if n == root { running = false; }
+            else {
+                let next: usize = tree::next(&m, n);
+                if next != 0 { n = next; down = true; }
+                else { n = tree::up(&m, n); }
+            }
+        }
+    }
+    if running && !arena::failed(&m) { blame(&mut m, faults::NEVER_ENDS, root); }
+}

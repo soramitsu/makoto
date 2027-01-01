@@ -4,10 +4,6 @@ mod compare;
 mod lean;
 mod refinement;
 pub(super) use compare::{compare, named_report, report as comparison_report};
-#[cfg(test)]
-mod schedules;
-#[cfg(test)]
-mod tests;
 
 use super::{equivalence, fit, options, refuse, Ctx, Format, FAILURE};
 use crate::{

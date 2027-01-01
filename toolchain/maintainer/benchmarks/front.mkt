@@ -1,0 +1,88 @@
+// 'loops' and 'records' generate one case for front/fr_test_main.mkt.
+// 'core' generates two inputs for the validator's assembler.
+fn index(i: usize) uses io {
+    print_str("pos");
+    print_uint(i as u64);
+}
+
+fn indent(level: usize) uses io {
+    for i in 0usize..level { print_str("    "); }
+}
+
+// Enumerate decreasing indices. The bound of each inner loop depends on
+// the previous index. The innermost loop has two ways to exit.
+fn loops(depth: usize) uses io {
+    print_str("# loops-");
+    print_uint(depth as u64);
+    print_str(" 0.2\n== src/main.mkt\nfn count(xs: &[u8]) -> usize {\n");
+    print_str("    let mut hits = 0usize;\n");
+    for i in 0usize..depth {
+        indent(i+1);
+        print_str("for ");
+        index(i);
+        print_str(" in 0usize..");
+        if i == 0 { print_str("xs.len()"); } else { index(i-1); }
+        print_str(" {\n");
+    }
+    indent(depth+1);
+    print_str("if xs[");
+    index(depth-1);
+    print_str("] == xs[pos0] { hits += 1; break; }\n");
+    for i in 0usize..depth {
+        indent(depth-i);
+        print_str("}\n");
+    }
+    print_str("    hits\n}\n");
+}
+
+fn records(count: usize) uses io {
+    print_str("# records-");
+    print_uint(count as u64);
+    print_str(" 0.2\n== src/main.mkt\n");
+    for i in 0usize..count {
+        print_str("struct N");
+        print_uint(i as u64);
+        print_str(" { tag: u8, next: ");
+        if i+1 == count { print_str("u64"); }
+        else { print_str("N"); print_uint((i+1) as u64); }
+        print_str(" }\n");
+    }
+}
+
+fn core_loops(depth: usize, valid: bool) uses io {
+    if valid { print_str("base valid"); } else { print_str("base invalid"); }
+    print_uint(depth as u64);
+    print_str("\n(package nested)\n(fn main::main () () (do");
+    for i in 0usize..depth {
+        print_str(" (while () ");
+        if valid || i+1 < depth { print_str("true"); } else { print_str("1u8"); }
+        print_str(" () (0)");
+    }
+    for i in 0usize..depth { print_str(")"); }
+    print_str(" (return)))\n(entry main::main)\nend\n");
+}
+
+fn main() -> u8 uses env, io {
+    let mut mode = [0u8;7];
+    let mut size = [0u8;4];
+    let mut extra = [0u8;1];
+    let k = os_arg(1,&mut mode);
+    let n = os_arg(2,&mut size);
+    if n < 1 || n > 4 || os_arg(3,&mut extra) != -2 { return 2; }
+    let mut count = 0usize;
+    for i in 0usize..(n as usize) {
+        if size[i] < 48 || size[i] > 57 { return 2; }
+        count = count*10 + ((size[i]-48) as usize);
+    }
+    if count == 0 { return 2; }
+    if k == 4 && std::bytes::equal(&mode[0..4], b"core") && count <= 64 {
+        core_loops(count, true);
+        core_loops(count, false);
+        return 0;
+    }
+    if k == 5 && std::bytes::equal(&mode[0..5], b"loops") && count <= 16 { loops(count); }
+    else if k == 7 && std::bytes::equal(&mode, b"records") { records(count); }
+    else { return 2; }
+    print_str("fn main() {}\n--\ncore *\n");
+    0
+}

@@ -1,0 +1,579 @@
+// `kamotsu test --bounds` (kotowari/05, 2.4): check and test the root at the
+// floor of each of its direct registry ranges, one range at a time and then
+// all of them together.
+//
+// Interface
+//   bounds(r, root, f, carried)   the exit status: 0 when every case passes, 3
+//                                 when only missing tools or files stopped
+//                                 cases, 1 otherwise
+//
+// The root is read once. Each case is solved afresh from the index of the
+// active selection, with the floors as exact pins. Its lock is written below
+// target/kamotsu/bounds/v1/, and the sources that this lock selects are
+// checked, proved and tested together with the editable packages as they were
+// read. Neither lock of the root changes.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use src_object::Object;
+
+const RUN: [u8; 20] = b"makoto.bounds-run.v1";
+const SOURCE: [u8; 5] = b"K0003";
+const USAGE: i32 = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+struct Options {
+    index: Vec<u8>, expected: Vec<u8>,
+    // {name: version} of every --pin.
+    d: Doc, pins: usize,
+    problem: Vec<u8>
+}
+
+fn pin(o: &mut Options, given: &[u8]) uses alloc {
+    let mut split = 0usize;
+    while split < given.len() && given[split] != 61 { split += 1; }
+    if split == given.len() { put(&mut o.problem,b"--pin requires NAME=VERSION"); return; }
+    let name = cert_text::copy(&given[0..split]);
+    let version = cert_text::copy(&given[split+1..given.len()]);
+    if !cert_names::is_package_name(&name) || !cert_names::is_version(&version) {
+        put(&mut o.problem,b"--pin requires a package name and an exact MAJOR.MINOR.PATCH version");
+        return;
+    }
+    let table = o.pins;
+    let known = find(&o.d,table,&name);
+    if known == NONE { cert_value::put_text(&mut o.d,table,&name,&version); return; }
+    if cert_value::text_is(&o.d,known,&version) { return; }
+    let words = fill(b"conflicting --pin versions for {}",&name,b"",b"");
+    put(&mut o.problem,&words);
+}
+
+fn options(f: &Flags) -> Options uses alloc {
+    let mut d = cert_value::new();
+    let pins = cert_value::table(&mut d);
+    let mut o = Options { index: vec_new(), expected: vec_new(), d: d, pins: pins, problem: vec_new() };
+    if cert_value::size(&f.d,f.ask) > 0 { put(&mut o.problem,b"--replace cannot be used with `test --bounds`, which tests the root's own selection at its floors"); }
+    else if cmd_flags::has(&f,b"expected") { put(&mut o.problem,b"--expect-plan and --plan-file do not apply to `test --bounds`, whose cases select sources no plan names"); }
+    let count = cert_text::entries(&f.rest);
+    let mut known = false;
+    let mut i = 0usize;
+    while i < count && o.problem.len() == 0 decreases count-i {
+        let arg = cert_text::entry(&f.rest,i);
+        let mut value: Vec<u8> = vec_new();
+        if i+1 < count { let after = cert_text::entry(&f.rest,i+1); put(&mut value,&after); }
+        i += 1;
+        if is(&arg,b"--bounds") && !known { known = true; continue; }
+        if is(&arg,b"--native") { put(&mut o.problem,b"--native cannot be used with --bounds"); continue; }
+        if is(&arg,b"--workspace") || is(&arg,b"--member") { put(&mut o.problem,b"`test --bounds` tests one root and takes no workspace selection"); continue; }
+        i += 1;
+        if is(&arg,b"--index") && o.index.len() == 0 {
+            if value.len() == 0 || value[0] == 45 { put(&mut o.problem,b"--index takes a file"); } else { put(&mut o.index,&value); }
+            continue;
+        }
+        if is(&arg,b"--expect-index") && o.expected.len() == 0 {
+            if cert_digest::is_digest(&value) { put(&mut o.expected,&value); } else { put(&mut o.problem,b"--expect-index requires a sha256 digest"); }
+            continue;
+        }
+        if is(&arg,b"--pin") { pin(&mut o,&value); continue; }
+        let words = fill(b"unexpected argument `{}` for `kamotsu test --bounds`",&arg,b"",b"");
+        put(&mut o.problem,&words);
+    }
+    let bare = o.index.len() == 0 && (o.expected.len() > 0 || cert_value::size(&o.d,o.pins) > 0);
+    if o.problem.len() == 0 && bare { put(&mut o.problem,b"--expect-index and --pin require --index"); }
+    o
+}
+
+// What every case shares.
+struct Run {
+    // The root as it was read.
+    t: Loaded,
+    o: Options,
+    // The index that the active selection names, or NONE.
+    m: Doc, index: usize,
+    // {name: {range, version, reason}} of the direct ranges of the root. The
+    // version is empty when the range has no floor, and the reason says why
+    // the floor cannot be used.
+    d: Doc, floors: usize,
+    root: Vec<u8>, directory: Vec<u8>
+}
+
+fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
+
+fn no_floor(name: &[u8], range: &[u8]) -> Vec<u8> uses alloc { fill(b"{} range {} has no usable declared inclusive floor",&name,&range,b"") }
+
+fn floor(m: &Doc, index: usize, name: &[u8], range: &[u8], d: &mut Doc, floors: usize) uses alloc {
+    let mut version: Vec<u8> = vec_new();
+    let mut parsed = cert_semver::range();
+    let wrong = cert_semver::parse(&range,&mut parsed);
+    if wrong.len() == 0 {
+        match cert_semver::floor(&parsed) { Some(v) => { cert_semver::put_version(&mut version,v); }, None => {}, }
+    }
+    let row = cert_value::put_table(&mut d,floors,&name);
+    cert_value::put_text(&mut d,row,b"range",&range);
+    cert_value::put_text(&mut d,row,b"version",&version);
+    let missing = no_floor(&name,&range);
+    let absent = fill(b"floor {}@{} is not in the index",&name,&version,b"");
+    let withdrawn = fill(b"floor {}@{} is yanked",&name,&version,b"");
+    if version.len() == 0 { cert_value::put_text(&mut d,row,b"reason",&missing); return; }
+    let release = src_index::record(&m,index,&name,&version);
+    if release == NONE { cert_value::put_text(&mut d,row,b"reason",&absent); return; }
+    if src_index::yanked(&m,release) { cert_value::put_text(&mut d,row,b"reason",&withdrawn); return; }
+    cert_value::put_text(&mut d,row,b"reason",b"");
+}
+
+// The direct registry ranges of the root, sorted by name.
+fn ranges(t: &Loaded) -> Vec<usize> uses alloc {
+    let root = src_graph::root_name(&t.g);
+    let all = cert_value::members(&t.g.d,cmd_graph::of_manifest(&t,src_graph::node(&t.g,&root),b"dependencies"));
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..all.len() { if find(&t.g.d,all[i],b"path") == NONE { cert_text::cell(&mut out,all[i]); } }
+    out
+}
+
+// The index must be the one that the lock was made from.
+fn reviewed(t: &Loaded, o: &Options, m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    if t.lock == NONE { return NONE; }
+    let editable = find(&t.d,t.lock,b"editable");
+    let pins = cert_value::members(&o.d,o.pins);
+    for i in 0usize..pins.len() {
+        let name = key(&o.d,pins[i]);
+        if editable == NONE || !cert_value::has_text(&t.d,editable,&name) { continue; }
+        let version = text(&o.d,pins[i]);
+        let head = fill(b"operator --pin {}={}: package `{}` is editable in ",&name,&version,&name);
+        put(&mut problem,&head);
+        put(&mut problem,&src_lock::FILE);
+        put(&mut problem,b": its sources are read in place and it has no pin to choose");
+        return NONE;
+    }
+    let selection = find(&t.d,t.lock,b"registry");
+    if selection == NONE {
+        let words = fill(b"{} has no registry selection, so a bounds run has no index",&src_lock::FILE,b"",b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    let index = cmd_sources::read_index(&o.index,&o.expected,&mut m,&mut problem);
+    if index == NONE { return NONE; }
+    let named = cmd_sources::same_registry(&m,index,&t.d,selection,&mut problem);
+    if !named { return NONE; }
+    let held = text(&t.d,find(&t.d,selection,b"index_digest"));
+    let found = text(&m,find(&m,index,b"digest"));
+    if !is(&held,&found) {
+        let words = fill(b"registry index digest differs from {}: expected {}, found {}; a bounds run uses the index of the active selection",&src_lock::FILE,&held,&found);
+        put(&mut problem,&words);
+        return NONE;
+    }
+    let good = src_index::check_lock(&m,index,&t.d,t.lock,&mut problem);
+    if good { index } else { NONE }
+}
+
+fn put_optional(d: &mut Doc, list: usize, words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::push_text(&mut d,list,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::push(&mut d,list,none);
+}
+
+// The hexadecimal name of a run: everything that decides its cases.
+fn identity(closure: &[u8], i: &cmd_inputs::Inputs, index: &[u8], o: &Options) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let all = cert_value::array(&mut d);
+    cert_value::push_text(&mut d,all,&RUN);
+    let parts = cert_value::array(&mut d);
+    cert_value::push(&mut d,all,parts);
+    cert_value::push_text(&mut d,parts,&closure);
+    put_optional(&mut d,parts,&i.lock);
+    put_optional(&mut d,parts,&index);
+    put_optional(&mut d,parts,&i.proofs);
+    cert_value::push_text(&mut d,parts,&i.toolchain);
+    let pins = cert_value::graft(&mut d,&o.d,o.pins);
+    cert_value::push(&mut d,parts,pins);
+    let words = cert_value::canonical(&d,all);
+    let digest = cert_digest::of(b"source",&words);
+    cert_text::copy(&digest[7..digest.len()])
+}
+
+// How a case ended. The digest and the path are those of its lock, once it is
+// written.
+struct Outcome { lock: Vec<u8>, path: Vec<u8>, stage: Vec<u8>, status: i32, reason: Vec<u8> }
+
+fn outcome() -> Outcome uses alloc { Outcome { lock: vec_new(), path: vec_new(), stage: vec_new(), status: 0, reason: vec_new() } }
+
+// A case stops once.
+fn stop(e: &mut Outcome, stage: &[u8], status: i32, reason: &[u8]) uses alloc {
+    put(&mut e.stage,&stage);
+    e.status = status;
+    put(&mut e.reason,&reason);
+}
+
+// Write the lock of a case. False with the reason.
+fn persist(d: &Doc, lock: usize, directory: &[u8], e: &mut Outcome, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let data = src_lock::bytes(&d,lock);
+    let path = src_object::below(&directory,&src_lock::FILE);
+    src_control::publish(&directory,&path,&data,&mut problem);
+    if problem.len() > 0 { return false; }
+    let digest = cert_digest::of(b"source",&data);
+    put(&mut e.lock,&digest);
+    put(&mut e.path,&path);
+    true
+}
+
+fn unresolved(r: &mut Reporter, e: &mut Outcome, label: &[u8], reason: &[u8]) uses alloc,io {
+    let words = fill(b"cannot resolve bounds case {}: {}",&label,&reason,b"");
+    cmd_report::refuse(&mut r,b"K0509",&words);
+    stop(&mut e,b"resolve",1,&reason);
+}
+
+// Every floor of a case must be a release that is not yanked.
+fn usable(r: &mut Reporter, d: &Doc, floors: usize, forced: &List, label: &[u8], e: &mut Outcome) -> bool uses alloc,io {
+    let mut reasons: Vec<u8> = vec_new();
+    let mut c = first(&d,floors);
+    while c != NONE {
+        let row = c;
+        c = next(&d,c);
+        let name = key(&d,row);
+        let reason = member(&d,row,b"reason");
+        if reason.len() == 0 || !listed(&forced,&name) { continue; }
+        let range = member(&d,row,b"range");
+        let words = no_floor(&name,&range);
+        let mut list = diag::diagnostics();
+        diag::error(&mut list,b"K0508",diag::generated(),&words);
+        let version = member(&d,row,b"version");
+        if version.len() > 0 { diag::note(&mut list,&reason); }
+        let at = fill(b"in bounds case {}",&label,b"",b"");
+        diag::note(&mut list,&at);
+        let files = diag::sources();
+        cmd_report::diagnostics(&mut r,&list,&files);
+        if reasons.len() > 0 { put(&mut reasons,b"; "); }
+        put(&mut reasons,&reason);
+    }
+    if reasons.len() == 0 { return true; }
+    stop(&mut e,b"floor",1,&reasons);
+    false
+}
+
+fn listed(l: &List, name: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&l) { if cert_text::compare_entry(&l,i,&name) == 0 { return true; } }
+    false
+}
+
+// The editable packages of an editable root, for the graph of one case.
+fn editable(t: &Loaded, into: &mut src_graph::Graph) uses alloc {
+    let mut c = first(&t.g.d,t.g.order);
+    while c != NONE {
+        let name = text(&t.g.d,c);
+        c = next(&t.g.d,c);
+        if !cert_value::has_text(&t.d,find(&t.d,t.lock,b"editable"),&name) { continue; }
+        let n = src_graph::adopt(&mut into,&t.g,src_graph::node(&t.g,&name),&name);
+        src_graph::attach(&mut into,n);
+        let order = into.order;
+        cert_value::push_text(&mut into.d,order,&name);
+    }
+}
+
+// The lock of a case in `d`, or NONE. Nothing is fetched. A release that the
+// store lacks comes from the checkout beside the index.
+fn solved(u: &Run, forced: &List, known: &src_graph::Graph, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut request = cert_value::new();
+    let asked = src_fetch::request(&mut request);
+    let pins = find(&request,asked,b"pins");
+    let given = cert_value::members(&u.o.d,u.o.pins);
+    for i in 0usize..given.len() {
+        let name = key(&u.o.d,given[i]);
+        let version = text(&u.o.d,given[i]);
+        cert_value::put_text(&mut request,pins,&name,&version);
+    }
+    let mut c = first(&u.d,u.floors);
+    while c != NONE {
+        let name = key(&u.d,c);
+        let version = member(&u.d,c,b"version");
+        c = next(&u.d,c);
+        if !listed(&forced,&name) { continue; }
+        let held = find(&request,pins,&name);
+        if held == NONE { cert_value::put_text(&mut request,pins,&name,&version); continue; }
+        if cert_value::text_is(&request,held,&version) { continue; }
+        let other = text(&request,held);
+        let words = fill(b"operator --pin {}={} conflicts with floor ",&name,&other,b"");
+        let end = fill(b"{}@{}",&name,&version,b"");
+        put(&mut problem,&words);
+        put(&mut problem,&end);
+        return NONE;
+    }
+    let local = src_lock::is_editable(&u.t.d,u.t.lock);
+    let mut locked = cert_value::new();
+    let held = src_fetch::starting(&u.t.d,u.t.lock,&mut locked);
+    let mut kind = src_solve::ROOT_RANGE;
+    let mut range: Vec<u8> = vec_new();
+    if local {
+        kind = src_solve::EDITABLE_UPDATE;
+        src_fetch::put_editable(&known,&mut request,asked);
+        let all = cert_value::children(&locked,held);
+        for i in 0usize..all.len() {
+            let name = key(&locked,all[i]);
+            if src_graph::node(&known,&name) != NONE { cert_value::remove(&mut locked,held,all[i]); }
+        }
+    } else {
+        let words = text(&u.t.d,find(&u.t.d,find(&u.t.d,u.t.lock,b"registry"),b"root_requirement"));
+        put(&mut range,&words);
+    }
+    let mut index = cert_value::new();
+    let top = cert_value::graft(&mut index,&u.m,u.index);
+    let root = src_lock::root(&u.t.d,u.t.lock);
+    let store = src_graph::store(&u.root);
+    let folder = src_fetch::parent(&u.o.index);
+    let task = src_solve::Task { index: index, at: top, locked: locked, held: held, request: request, wants: asked, root: root, range: range,
+        kind: kind, bounds: true, store: store, folder: folder, online: false, reviewed: vec_new() };
+    let mut passed = cert_value::new();
+    if local { return src_fetch::resolve_editable(&task,&known,&mut d,&mut passed,&mut problem); }
+    src_fetch::resolve_registry(&task,&mut d,&mut passed,&mut problem)
+}
+
+// Check, prove and test the packages of a case. The reporter is its own, so
+// the first error is that of the case.
+fn tested(r: &mut Reporter, root: &[u8], t: &mut Loaded, e: &mut Outcome, carried: &Object) uses alloc,env,fs,io,time {
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    let p = match dr_load::assembled(&mut r,&mut t,&mut i,&mut tools,&carried) { Some(made) => made, None => { stopped(&r,&mut e); return; }, };
+    let version = cmd_graph::version(&p.t,p.node);
+    let words = fill(b"front end checked {} {} for this case",&p.i.root,&version,b"");
+    cmd_report::status(&r,b"Makotoc",&words);
+    let mut stage: Vec<u8> = vec_new();
+    let mut reason: Vec<u8> = vec_new();
+    let code = dr_run::case(&mut r,&root,&p,&carried,&mut stage,&mut reason);
+    stop(&mut e,&stage,code,&reason);
+}
+
+fn stopped(r: &Reporter, e: &mut Outcome) uses alloc {
+    let status = if r.missing { 3i32 } else { 1i32 };
+    if r.first.len() > 0 { stop(&mut e,b"check",status,&r.first); } else { stop(&mut e,b"check",status,b"the package did not compile"); }
+}
+
+fn case(r: &mut Reporter, u: &Run, forced: &List, label: &[u8], directory: &[u8], carried: &Object) -> Outcome uses alloc,env,fs,io,time {
+    let mut e = outcome();
+    let good = usable(&mut r,&u.d,u.floors,&forced,&label,&mut e);
+    if !good { return e; }
+    let local = src_lock::is_editable(&u.t.d,u.t.lock);
+    let store = src_graph::store(&u.root);
+    let mut from = src_graph::source(src_graph::MIXED,&store,b"");
+    if local { editable(&u.t,&mut from.known); }
+    let mut t = cmd_graph::loaded();
+    let mut problem: Vec<u8> = vec_new();
+    let lock = solved(&u,&forced,&from.known,&mut t.d,&mut problem);
+    if lock == NONE { unresolved(&mut r,&mut e,&label,&problem); return e; }
+    t.lock = lock;
+    let versions = find(&t.d,find(&t.d,lock,b"registry"),b"versions");
+    let mut c = first(&u.d,u.floors);
+    while c != NONE {
+        let name = key(&u.d,c);
+        let version = member(&u.d,c,b"version");
+        c = next(&u.d,c);
+        if !listed(&forced,&name) { continue; }
+        let held = find(&t.d,versions,&name);
+        if held != NONE && cert_value::text_is(&t.d,held,&version) { continue; }
+        let words = fill(b"the selection does not hold the floor of {}",&name,b"",b"");
+        unresolved(&mut r,&mut e,&label,&words);
+        return e;
+    }
+    let kept = persist(&t.d,lock,&directory,&mut e,&mut problem);
+    if !kept { unresolved(&mut r,&mut e,&label,&problem); return e; }
+    let mut own = cmd_report::reporter(r.json,r.classroom);
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let mut whole = false;
+    if local { whole = src_control::complete(&t.d,lock,&store,&mut from,&mut t.g,&mut list,&mut files); }
+    else {
+        whole = src_control::load(&t.d,lock,&store,b"",&mut t.g,&mut list,&mut files);
+        if whole { keep_proofs(&u.t,&mut t.g); }
+    }
+    cmd_report::diagnostics(&mut own,&list,&files);
+    if !whole { stopped(&own,&mut e); return e; }
+    tested(&mut own,&u.root,&mut t,&mut e,&carried);
+    e
+}
+
+// Every case of a pinned root has the proof lock that was read with it.
+fn keep_proofs(t: &Loaded, g: &mut src_graph::Graph) uses alloc {
+    let root = src_graph::root_name(&t.g);
+    let path = src_object::below(&root,b"Kamotsu.lock");
+    match src_object::find(&t.g.files,&path) {
+        Some(at) => { let data = src_object::contents(&t.g.files,at); src_graph::keep_lock(&mut g,&root,&data); },
+        None => {},
+    }
+}
+
+fn put_optional_member(d: &mut Doc, table: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,table,&name,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,table,&name,none);
+}
+
+// `package` is empty for the joint case.
+fn report(r: &mut Reporter, f: &Doc, floors: usize, forced: &List, package: &[u8], label: &[u8], e: &Outcome) uses alloc,io {
+    let passed = e.status == 0;
+    if !passed && (is(&e.stage,b"check") || is(&e.stage,b"test")) {
+        let words = fill(b"bounds case {} failed during {}: {}",&label,&e.stage,&e.reason);
+        cmd_report::refuse(&mut r,b"K0510",&words);
+    }
+    let good = fill(b"case {} ... passed at {}",&label,&e.stage,b"");
+    let bad = fill(b"case {} ... FAILED at {}",&label,&e.stage,b"");
+    if passed { cmd_report::status(&r,b"Bounds",&good); } else { cmd_report::status(&r,b"Bounds",&bad); }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    if package.len() > 0 { cert_value::put_text(&mut d,t,b"case",b"one"); } else { cert_value::put_text(&mut d,t,b"case",b"joint"); }
+    put_optional_member(&mut d,t,b"package",&package);
+    let table = cert_value::put_table(&mut d,t,b"floors");
+    let mut c = first(&f,floors);
+    while c != NONE {
+        let name = key(&f,c);
+        let version = member(&f,c,b"version");
+        c = next(&f,c);
+        if listed(&forced,&name) { put_optional_member(&mut d,table,&name,&version); }
+    }
+    put_optional_member(&mut d,t,b"lock",&e.lock);
+    put_optional_member(&mut d,t,b"lock_path",&e.path);
+    cert_value::put_text(&mut d,t,b"stage",&e.stage);
+    cert_value::put_flag(&mut d,t,b"passed",passed);
+    put_optional_member(&mut d,t,b"reason",&e.reason);
+    cmd_report::record(&r,b"bounds_case",&mut d,t);
+}
+
+fn cannot_start(r: &mut Reporter, reason: &[u8]) -> i32 uses alloc,io {
+    let words = fill(b"cannot start a bounds run: {}",&reason,b"",b"");
+    cmd_report::refuse(&mut r,&SOURCE,&words);
+    1
+}
+
+struct Count { cases: usize, passed: usize, failed: usize }
+
+fn tally(c: &mut Count, status: i32) {
+    c.cases += 1;
+    if status == 0 { c.passed += 1; } else if status != 3 { c.failed += 1; }
+}
+
+fn hexadecimal(name: &[u8]) -> Vec<u8> uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..name.len() {
+        cert_text::byte(&mut out,digits[(name[i]>>4) as usize]);
+        cert_text::byte(&mut out,digits[(name[i]&15) as usize]);
+    }
+    out
+}
+
+// Without ranges the active selection is the only case.
+fn replay(r: &mut Reporter, u: &mut Run, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut e = outcome();
+    let root = cert_text::copy(&u.root);
+    let directory = src_object::below(&u.directory,b"joint");
+    let mut problem: Vec<u8> = vec_new();
+    let mut kept = true;
+    if u.t.lock != NONE { kept = persist(&u.t.d,u.t.lock,&directory,&mut e,&mut problem); }
+    let mut own = cmd_report::reporter(r.json,r.classroom);
+    if kept { tested(&mut own,&root,&mut u.t,&mut e,&carried); } else { unresolved(&mut r,&mut e,b"joint",&problem); }
+    let none = cert_text::list();
+    report(&mut r,&u.d,u.floors,&none,b"",b"joint",&e);
+    e.status
+}
+
+// One case for each floor, and then the joint one.
+fn every(r: &mut Reporter, u: &Run, c: &mut Count, carried: &Object) uses alloc,env,fs,io,time {
+    let mut all = cert_text::list();
+    let mut n = first(&u.d,u.floors);
+    while n != NONE {
+        let name = key(&u.d,n);
+        n = next(&u.d,n);
+        cert_text::push(&mut all,&name);
+        let mut forced = cert_text::list();
+        cert_text::push(&mut forced,&name);
+        let label = fill(b"one/{}",&name,b"",b"");
+        let digits = hexadecimal(&name);
+        let place = fill(b"{}/one/{}",&u.directory,&digits,b"");
+        let e = case(&mut r,&u,&forced,&label,&place,&carried);
+        report(&mut r,&u.d,u.floors,&forced,&name,&label,&e);
+        tally(&mut c,e.status);
+    }
+    let place = src_object::below(&u.directory,b"joint");
+    let e = case(&mut r,&u,&all,b"joint",&place,&carried);
+    report(&mut r,&u.d,u.floors,&all,b"",b"joint",&e);
+    tally(&mut c,e.status);
+}
+
+pub fn bounds(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let o = options(&f);
+    if o.problem.len() > 0 { cmd_help::usage(&o.problem); return USAGE; }
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let known = cmd_frozen::freeze(&root,b"",&mut t,&mut list);
+    let files = diag::sources();
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !known { return cmd_graph::status_of(&list); }
+    let direct = ranges(&t);
+    let i = cmd_inputs::inputs(&t,&carried);
+    if o.index.len() > 0 && direct.len() == 0 {
+        let words = fill(b"`{}` declares no registry range, so `test --bounds` takes no --index, --expect-index or --pin; it checks and tests the active selection once",&i.root,b"",b"");
+        cmd_report::refuse(&mut r,b"K0001",&words);
+        return USAGE;
+    }
+    if o.index.len() == 0 && direct.len() > 0 {
+        cmd_report::refuse(&mut r,b"K0001",b"`test --bounds` with registry ranges requires --index with the reviewed index of the active selection");
+        return USAGE;
+    }
+    let mut m = cert_value::new();
+    let mut index = NONE;
+    let mut digest: Vec<u8> = vec_new();
+    let mut w = cert_value::new();
+    let floors = cert_value::table(&mut w);
+    if direct.len() > 0 {
+        let mut problem: Vec<u8> = vec_new();
+        if t.lock == NONE { let words = fill(b"{} has no source selection",&root,b"",b""); put(&mut problem,&words); }
+        else { index = reviewed(&t,&o,&mut m,&mut problem); }
+        if index == NONE { return cannot_start(&mut r,&problem); }
+        let own = text(&m,find(&m,index,b"digest"));
+        put(&mut digest,&own);
+        for k in 0usize..direct.len() {
+            let name = key(&t.g.d,direct[k]);
+            let range = text(&t.g.d,find(&t.g.d,direct[k],b"version"));
+            floor(&m,index,&name,&range,&mut w,floors);
+        }
+    }
+    let mut d = cert_value::new();
+    let closure = cmd_frozen::closure(&t.g,&mut d);
+    let id = cmd_frozen::id(&d,closure);
+    let run = identity(&id,&i,&digest,&o);
+    let name = cert_text::copy(&i.root);
+    let version = text(&d,find(&d,closure,b"version"));
+    let head = fill(b"run {} for {} {}",&run,&name,&version);
+    cmd_report::status(&r,b"Bounds",&head);
+    let place = fill(b"target/kamotsu/bounds/v1/{}",&run,b"",b"");
+    let directory = src_object::below(&root,&place);
+    let mut c = Count { cases: 0, passed: 0, failed: 0 };
+    let own = cert_text::copy(&root);
+    let mut u = Run { t: t, o: o, m: m, index: index, d: w, floors: floors, root: own, directory: directory };
+    if index == NONE { let status = replay(&mut r,&mut u,&carried); tally(&mut c,status); }
+    else { every(&mut r,&u,&mut c,&carried); }
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,c.passed as u64);
+    put(&mut words,b" of ");
+    cert_text::number(&mut words,c.cases as u64);
+    put(&mut words,b" bounds cases passed");
+    cmd_report::status(&r,b"Bounds",&words);
+    let mut out = cert_value::new();
+    let row = cert_value::table(&mut out);
+    cert_value::put_text(&mut out,row,b"root",&name);
+    cert_value::put_text(&mut out,row,b"run",&run);
+    put_optional_member(&mut out,row,b"index",&digest);
+    cert_value::put_integer(&mut out,row,b"cases",c.cases as i64);
+    cert_value::put_flag(&mut out,row,b"passed",c.passed == c.cases);
+    cert_value::put_text(&mut out,row,b"closure",&id);
+    cmd_report::record(&r,b"bounds",&mut out,row);
+    if c.passed == c.cases { return 0; }
+    if c.failed == 0 { 3 } else { 1 }
+}

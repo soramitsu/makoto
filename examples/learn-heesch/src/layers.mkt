@@ -1,0 +1,324 @@
+// A stronger corona search for shapes the level-by-level search leaves open.
+// Known levels are shortest tile paths from the centre, so adding a tile can
+// only lower them. An empty cell next to a tile whose known level is below
+// the target is therefore covered in every completion. The search may branch
+// on any such cell, in any order, and picks one with the fewest placements.
+const TILES: usize = 1600;
+const FRONT: usize = 32768;
+const LOG: usize = 32768;
+const POCKET: usize = 64;
+// Equal to corona::WIDTH, so both searches share survey::placed.
+const SIDE: usize = 256;
+
+pub struct Layers {
+    key: u128,
+    n: usize,
+    kinds: usize,
+    // Largest distance between two cells of the shape.
+    reach: usize,
+    // Cell offsets of each orientation from its first cell.
+    off: Vec<usize>,
+    grid: Vec<usize>,
+    mark: Vec<usize>,
+    stamp: usize,
+    // Occupied cells per placement, and unblocked placements per cell.
+    blocked: Vec<u8>,
+    left: Vec<usize>,
+    tiles: Vec<usize>,
+    level: Vec<usize>,
+    count: usize,
+    front: Vec<usize>,
+    top: usize,
+    // Overwritten levels as (tile, level) pairs, restored on backtracking.
+    log: Vec<usize>,
+    logged: usize,
+    queue: Vec<usize>,
+    pocket: [usize; 64],
+    target: usize,
+    limit: usize,
+    pub steps: usize,
+    // A cover of the target level was found whose patches were not all disks.
+    pub loose: bool,
+    pub patch: Vec<usize>,
+    pub kept: usize,
+}
+
+fn near(k: usize) -> usize {
+    if k == 0 { 1 } else if k == 1 { SIDE } else if k == 2 { SIDE-1 }
+    else if k == 3 { usize::MAX } else if k == 4 { 0usize -% SIDE } else { 1usize -% SIDE }
+}
+
+fn filled(n: usize, value: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut v, n);
+    for i in 0usize..n { vec_push(&mut v, value); }
+    v
+}
+
+fn position(key: u128, i: usize) -> usize {
+    let c = hex::cell(key, i);
+    (c & 15) + SIDE*(c >> 4)
+}
+
+pub fn new(key: u128, n: usize) -> Layers uses alloc {
+    assert n > 0 && n <= 16;
+    let mut off: Vec<usize> = vec_new();
+    let mut qs = [0i64; 16];
+    let mut rs = [0i64; 16];
+    hex::unpack(key, n, &mut qs, &mut rs);
+    let mut seen = [0u128; 12];
+    let mut kinds = 0usize;
+    assert vec_try_reserve(&mut off, 12*n);
+    for t in 0usize..12 {
+        let turned = hex::oriented(&qs, &rs, n, t);
+        let mut known = false;
+        for i in 0usize..kinds { if seen[i] == turned { known = true; } }
+        if known { continue; }
+        seen[kinds] = turned;
+        kinds += 1;
+        for i in 0usize..n { vec_push(&mut off, position(turned, i) -% position(turned, 0)); }
+    }
+    let reach = hex::reach(key, n);
+    let mut blocked: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut blocked, kinds*SIDE*SIDE);
+    for i in 0usize..kinds*SIDE*SIDE { vec_push(&mut blocked, 0u8); }
+    let grid = filled(SIDE*SIDE, 0);
+    let mark = filled(SIDE*SIDE, 0);
+    let left = filled(SIDE*SIDE, kinds*n);
+    let tiles = filled(TILES*n, 0);
+    let level = filled(TILES, 0);
+    let front = filled(FRONT, 0);
+    let log = filled(LOG, 0);
+    let queue = filled(TILES, 0);
+    let patch = filled(TILES*n, 0);
+    Layers { key: key, n: n, kinds: kinds, reach: reach, off: off, grid: grid, mark: mark, stamp: 0,
+             blocked: blocked, left: left, tiles: tiles, level: level, count: 0,
+             front: front, top: 0, log: log, logged: 0, queue: queue, pocket: [0usize; 64],
+             target: 0, limit: 0, steps: 0, loose: false, patch: patch, kept: 0 }
+}
+
+fn occupy(s: &mut Layers, y: usize) {
+    for o in 0usize..s.kinds {
+        for j in 0usize..s.n {
+            let anchor = y -% s.off[o*s.n+j];
+            let id = o*SIDE*SIDE + anchor;
+            if s.blocked[id] == 0 {
+                for i in 0usize..s.n {
+                    let x = anchor +% s.off[o*s.n+i];
+                    s.left[x] -= 1;
+                }
+            }
+            s.blocked[id] += 1;
+        }
+    }
+}
+
+fn vacate(s: &mut Layers, y: usize) {
+    for o in 0usize..s.kinds {
+        for j in 0usize..s.n {
+            let anchor = y -% s.off[o*s.n+j];
+            let id = o*SIDE*SIDE + anchor;
+            s.blocked[id] -= 1;
+            if s.blocked[id] == 0 {
+                for i in 0usize..s.n {
+                    let x = anchor +% s.off[o*s.n+i];
+                    s.left[x] += 1;
+                }
+            }
+        }
+    }
+}
+
+// Give the last tile its level and pass on every shorter path it creates.
+fn relax(s: &mut Layers) {
+    let t = s.count-1;
+    let mut low = if t == 0 { 0usize } else { usize::MAX };
+    for i in t*s.n..(t+1)*s.n {
+        for k in 0usize..6 {
+            let owner = s.grid[s.tiles[i] +% near(k)];
+            if owner == 0 || owner == t+1 { continue; }
+            if s.level[owner-1]+1 < low { low = s.level[owner-1]+1; }
+        }
+    }
+    assert low != usize::MAX;
+    s.level[t] = low;
+    s.queue[0] = t;
+    let mut head = 0usize;
+    let mut tail = 1usize;
+    while head < tail {
+        let from = s.queue[head];
+        head += 1;
+        let next = s.level[from]+1;
+        for i in from*s.n..(from+1)*s.n {
+            for k in 0usize..6 {
+                let owner = s.grid[s.tiles[i] +% near(k)];
+                if owner == 0 || s.level[owner-1] <= next { continue; }
+                s.log[s.logged] = owner-1;
+                s.log[s.logged+1] = s.level[owner-1];
+                s.logged += 2;
+                s.level[owner-1] = next;
+                s.queue[tail] = owner-1;
+                tail += 1;
+            }
+        }
+    }
+}
+
+// Returns the change in Euler characteristic, as in the other search.
+fn put(s: &mut Layers, kind: usize, anchor: usize) -> i64 {
+    let to = s.count*s.n;
+    let mut change = 0i64;
+    for i in 0usize..s.n {
+        let y = anchor +% s.off[kind*s.n+i];
+        assert s.grid[y] == 0;
+        let mut runs = 0i64;
+        let mut last = s.grid[y +% near(5)] != 0;
+        for k in 0usize..6 {
+            let now = s.grid[y +% near(k)] != 0;
+            if now && !last { runs += 1; }
+            last = now;
+        }
+        change += 1 - runs;
+        s.grid[y] = s.count+1;
+        s.tiles[to+i] = y;
+        occupy(&mut s, y);
+    }
+    s.stamp += 1;
+    for i in 0usize..s.n {
+        for k in 0usize..6 {
+            let y = s.tiles[to+i] +% near(k);
+            if s.grid[y] != 0 || s.mark[y] == s.stamp { continue; }
+            s.mark[y] = s.stamp;
+            let mut fresh = true;
+            for e in 0usize..6 {
+                let owner = s.grid[y +% near(e)];
+                if owner != 0 && owner <= s.count { fresh = false; break; }
+            }
+            if fresh { s.front[s.top] = y; s.top += 1; }
+        }
+    }
+    s.count += 1;
+    relax(&mut s);
+    change
+}
+
+fn lift(s: &mut Layers, top: usize, logged: usize) {
+    while s.logged > logged {
+        s.logged -= 2;
+        let t = s.log[s.logged];
+        s.level[t] = s.log[s.logged+1];
+    }
+    s.top = top;
+    s.count -= 1;
+    let from = s.count*s.n;
+    for i in 0usize..s.n {
+        let y = s.tiles[from+i];
+        s.grid[y] = 0;
+        vacate(&mut s, y);
+    }
+}
+
+// A bounded empty component is a union of tiles in a tiling, and has to be
+// filled with whole tiles before the patch can be a disk.
+fn pockets(s: &mut Layers) -> bool {
+    let from = (s.count-1)*s.n;
+    s.stamp += 1;
+    for i in from..from+s.n {
+        for k in 0usize..6 {
+            let start = s.tiles[i] +% near(k);
+            if s.grid[start] != 0 || s.mark[start] == s.stamp { continue; }
+            s.mark[start] = s.stamp;
+            s.pocket[0] = start;
+            let mut head = 0usize;
+            let mut tail = 1usize;
+            while head < tail {
+                let x = s.pocket[head];
+                head += 1;
+                for e in 0usize..6 {
+                    let y = x +% near(e);
+                    if s.grid[y] != 0 || s.mark[y] == s.stamp { continue; }
+                    // Too large to judge. Its marks would mislead a later
+                    // start, so give up the whole test.
+                    if tail == POCKET { return true; }
+                    s.mark[y] = s.stamp;
+                    s.pocket[tail] = y;
+                    tail += 1;
+                }
+            }
+            if tail % s.n != 0 { return false; }
+        }
+    }
+    true
+}
+
+fn due(s: &Layers, x: usize) -> bool {
+    for k in 0usize..6 {
+        let owner = s.grid[x +% near(k)];
+        if owner != 0 && s.level[owner-1] < s.target { return true; }
+    }
+    false
+}
+
+fn extend(s: &mut Layers, euler: i64) -> usize uses alloc {
+    if s.steps >= s.limit { return corona::LIMIT; }
+    s.steps += 1;
+    let mut pick = 0usize;
+    let mut fewest = usize::MAX;
+    for i in 0usize..s.top {
+        let x = s.front[i];
+        if s.grid[x] == 0 && s.left[x] < fewest && due(&s, x) {
+            fewest = s.left[x];
+            pick = x;
+            if fewest == 0 { return corona::EXHAUSTED; }
+        }
+    }
+    if fewest == usize::MAX {
+        let size = s.count*s.n;
+        let cells = survey::placed(&s.tiles[0..size]);
+        if !check::patch(s.key, s.n, &cells, s.target) {
+            s.loose = true;
+            return corona::EXHAUSTED;
+        }
+        for i in 0usize..size { s.patch[i] = s.tiles[i]; }
+        s.kept = size;
+        return corona::REACHED;
+    }
+    for o in 0usize..s.kinds {
+        for j in 0usize..s.n {
+            let anchor = pick -% s.off[o*s.n+j];
+            if s.blocked[o*SIDE*SIDE + anchor] != 0 { continue; }
+            // A storage ceiling is a limit, never an exhaustion.
+            if s.count >= TILES || s.top + 6*s.n > FRONT || s.logged + 2*TILES > LOG {
+                return corona::LIMIT;
+            }
+            let top = s.top;
+            let logged = s.logged;
+            let now = euler + put(&mut s, o, anchor);
+            let mut outcome = corona::EXHAUSTED;
+            if now == 1 || pockets(&mut s) { outcome = extend(&mut s, now); }
+            lift(&mut s, top, logged);
+            if outcome != corona::EXHAUSTED { return outcome; }
+        }
+    }
+    corona::EXHAUSTED
+}
+
+// Look for target coronas. REACHED leaves a patch the checker accepted.
+// EXHAUSTED means no such patch of disks exists. If loose is false as well,
+// the shape has no tiling. LIMIT decides nothing.
+pub fn run(s: &mut Layers, target: usize, limit: usize) -> usize uses alloc {
+    assert SIDE == corona::WIDTH && target > 0;
+    s.target = target;
+    s.limit = limit;
+    s.steps = 0;
+    s.loose = false;
+    s.kept = 0;
+    // Tiles, and every placement meeting them, must stay inside the grid.
+    // A long shape at a deep target may not, and that decides nothing.
+    if (target+3)*s.reach + target + 2 >= SIDE/2 { return corona::LIMIT; }
+    let euler = put(&mut s, 0, (SIDE/2)*SIDE + SIDE/2);
+    let outcome = if euler == 1 { extend(&mut s, euler) } else { corona::EXHAUSTED };
+    lift(&mut s, 0, 0);
+    assert s.count == 0 && s.top == 0 && s.logged == 0;
+    outcome
+}

@@ -1,0 +1,264 @@
+use ml_plot_tree::{at, index, kids_of};
+use ml_plot_tree_enclose::enclosing;
+use ml_pow::hypot;
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+const NONE: Circle = Circle { x: 0.0, y: 0.0, r: 0.0 };
+
+fn of(all: &[Circle], i: usize) -> Circle {
+    if i < all.len() { all[i] } else { NONE }
+}
+
+fn put(all: &mut [Circle], i: usize, c: Circle)
+    ensures all.len() == old(all).len()
+{
+    if i < all.len() {
+        all[i] = c;
+    }
+}
+
+fn link(xs: &mut [usize], i: usize, x: usize)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// The circle of radius `r` that touches `a` and `b` and lies at the right of the way from `a` to `b`.
+fn beside(a: Circle, b: Circle, r: f64) -> Circle {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let d = hypot(dx, dy);
+    if !(d > 0.0) {
+        return Circle { x: a.x + a.r + r, y: a.y, r: r };
+    }
+    let p = a.r + r;
+    let q = b.r + r;
+    // How far along the way, and how far beside it.
+    let u = (d * d + (p - q) * (p + q)) / (2.0 * d);
+    let h = (p - u) * (p + u);
+    let v = if h > 0.0 { f64_sqrt(h) } else { 0.0 };
+    Circle { x: a.x + (u * dx + v * dy) / d, y: a.y + (u * dy - v * dx) / d, r: r }
+}
+
+/// Whether two circles have a common inside, up to a part in 10^9.
+fn cut(a: Circle, b: Circle) -> bool {
+    hypot(a.x - b.x, a.y - b.y) < (a.r + b.r) * (1.0 - 1e-9)
+}
+
+/// The distance of the origin from the point where two neighbours touch.
+fn reach(a: Circle, b: Circle) -> f64 {
+    let s = a.r + b.r;
+    if !(s > 0.0) {
+        return hypot(a.x, a.y);
+    }
+    let t = a.r / s;
+    hypot(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
+}
+
+/// The front: each circle on it with the one after and the one before.
+struct Front {
+    after: Vec<usize>,
+    before: Vec<usize>,
+}
+
+/// The member of the front from which the pair with its follower is nearest to the origin.
+fn nearest(all: &[Circle], after: &[usize], from: usize) -> usize {
+    let mut best = from;
+    let mut least: f64 = INFINITY;
+    let mut k = from;
+    for step in 0..all.len() {
+        let n = index(&after, k);
+        let d = reach(of(&all, k), of(&all, n));
+        if d < least {
+            least = d;
+            best = k;
+        }
+        k = n;
+        if k == from {
+            break;
+        }
+    }
+    best
+}
+
+/// A member of the front that a circle cuts, looked for from both ends of the pair at once.
+#[derive(Copy)]
+struct Hit {
+    found: bool,
+    /// Whether it comes after the pair, seen from its nearer end.
+    ahead: bool,
+    which: usize,
+}
+
+fn hit(all: &[Circle], after: &[usize], before: &[usize], a: usize, b: usize, c: Circle) -> Hit {
+    let mut j = index(&after, b);
+    let mut k = index(&before, a);
+    let mut far = of(&all, b).r;
+    let mut back = of(&all, a).r;
+    for step in 0..all.len() {
+        // The side on which less of the front has been looked at goes on.
+        if far <= back {
+            if cut(of(&all, j), c) && j != a {
+                return Hit { found: true, ahead: true, which: j };
+            }
+            if j == k || j == a {
+                break;
+            }
+            far += of(&all, j).r;
+            j = index(&after, j);
+        } else {
+            if cut(of(&all, k), c) && k != b {
+                return Hit { found: true, ahead: false, which: k };
+            }
+            if j == k || k == b {
+                break;
+            }
+            back += of(&all, k).r;
+            k = index(&before, k);
+        }
+    }
+    Hit { found: false, ahead: false, which: 0 }
+}
+
+pub fn packed(all: &mut [Circle]) -> Result<(), Error> {
+    let n = all.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut front = Front { after: filled(n, 0usize)?, before: filled(n, 0usize)? };
+    let first = of(&all, 0);
+    let second = of(&all, 1);
+    if n == 1 {
+        put(&mut all, 0, Circle { x: 0.0, y: 0.0, r: first.r });
+        return Ok(());
+    }
+    // The first two touch at the origin.
+    put(&mut all, 0, Circle { x: 0.0 - first.r, y: 0.0, r: first.r });
+    put(&mut all, 1, Circle { x: second.r, y: 0.0, r: second.r });
+    if n == 2 {
+        return Ok(());
+    }
+    let third = beside(of(&all, 1), of(&all, 0), of(&all, 2).r);
+    put(&mut all, 2, third);
+    // The front runs clockwise, so that new circles come at its left: 0, 2, 1.
+    join(&mut front, 0, 2);
+    join(&mut front, 2, 1);
+    join(&mut front, 1, 0);
+    let mut a: usize = 0;
+    for i in 3..n {
+        let start = nearest(&all, &front.after, a);
+        a = settle(&mut all, &mut front, i, start);
+    }
+    Ok(())
+}
+
+fn join(f: &mut Front, a: usize, b: usize) {
+    link(&mut f.after, a, b);
+    link(&mut f.before, b, a);
+}
+
+/// Place circle `i` beside the front, at the pair that begins with `start` or near it. Returns a member of the front.
+fn settle(all: &mut [Circle], f: &mut Front, i: usize, start: usize) -> usize
+    ensures all.len() == old(all).len()
+{
+    let mut a = start;
+    let mut b = index(&f.after, start);
+    let r = of(&all, i).r;
+    let n = all.len();
+    for tries in 0..n
+        invariant all.len() == n
+    {
+        let c = beside(of(&all, b), of(&all, a), r);
+        let h = hit(&all, &f.after, &f.before, a, b, c);
+        if !h.found {
+            put(&mut all, i, c);
+            join(&mut f, a, i);
+            join(&mut f, i, b);
+            return i;
+        }
+        if h.ahead {
+            b = h.which;
+        } else {
+            a = h.which;
+        }
+        join(&mut f, a, b);
+    }
+    a
+}
+
+pub fn bubbles(p: &Plan, gap: f64) -> Result<Vec<Circle>, Error> {
+    let n = p.totals.len();
+    let mut out = filled(n, NONE)?;
+    for back in 0..n {
+        let i = n - 1 - back;
+        let k = kids_of(&p, i);
+        if k.first >= k.end {
+            put(&mut out, i, Circle { x: 0.0, y: 0.0, r: f64_sqrt(at(&p.totals, i)) });
+        } else {
+            let r = nest(&mut out, &p.kids, &p.totals, k.first, k.end, gap)?;
+            put(&mut out, i, Circle { x: 0.0, y: 0.0, r: r });
+        }
+    }
+    // Children come after their parents, whose places are then final.
+    for i in 0..n {
+        let k = kids_of(&p, i);
+        shift(&mut out, &p.kids, k.first, k.end, i);
+    }
+    Ok(out)
+}
+
+/// Pack the circles of the children `kids[first..end]` around the origin and return the radius of their parent. A child without a size is a point in
+/// the middle of its parent and takes no room, not even the gap.
+fn nest(
+    out: &mut [Circle],
+    kids: &[usize],
+    totals: &[f64],
+    first: usize,
+    end: usize,
+    gap: f64,
+) -> Result<f64, Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    if first > end || end > kids.len() {
+        return Ok(0.0);
+    }
+    let mut some: Vec<Circle> = vec_new();
+    for k in first..end {
+        if at(&totals, kids[k]) > 0.0 {
+            // Half the gap around each.
+            push(&mut some, Circle { x: 0.0, y: 0.0, r: of(&out, kids[k]).r + 0.5 * gap })?;
+        }
+    }
+    if some.len() == 0 {
+        return Ok(0.0);
+    }
+    packed(&mut some)?;
+    let e = enclosing(&some);
+    let mut next: usize = 0;
+    for k in first..end {
+        if at(&totals, kids[k]) > 0.0 {
+            let c = of(&some, next);
+            let own = of(&out, kids[k]).r;
+            put(&mut out, kids[k], Circle { x: c.x - e.x, y: c.y - e.y, r: own });
+            next = next +% 1;
+        }
+    }
+    Ok(e.r + 0.5 * gap)
+}
+
+fn shift(out: &mut [Circle], kids: &[usize], first: usize, end: usize, parent: usize)
+    ensures out.len() == old(out).len()
+{
+    let o = of(&out, parent);
+    if first > end || end > kids.len() {
+        return;
+    }
+    for k in first..end {
+        let c = of(&out, kids[k]);
+        put(&mut out, kids[k], Circle { x: c.x + o.x, y: c.y + o.y, r: c.r });
+    }
+}

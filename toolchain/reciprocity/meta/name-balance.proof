@@ -1,0 +1,73 @@
+; Balance is a property of the physical calls alone. Sequence threads
+; the exact vector and count. A scope starts its body with both outputs
+; of the write and pops the count produced by that body.
+(type NbTrace (-> RwAddr BiI RwAddr BiI Prop))
+(def NbIdle (-> NbTrace Prop)
+  (fn R NbTrace (Pi F RwAddr n BiI (R F n F n))))
+(def NbSequence (-> NbTrace Prop)
+  (fn R NbTrace (Pi F RwAddr n BiI H RwAddr k BiI G RwAddr m BiI
+    (-> (R F n H k) (R H k G m) (R F n G m)))))
+(def NbScope (-> NpAdd NbTrace Prop)
+  (fn put NpAdd R NbTrace
+    (Pi F RwAddr n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+        G RwAddr k BiI m BiI
+      (-> (put F n a b x role H next) (R H next G k)
+          (PtDrop (fn i BiI i) k m) (R F n G m)))))
+(def NbCalls (-> NpAdd NbTrace)
+  (fn put NpAdd F RwAddr n BiI G RwAddr m BiI
+    (Pi R NbTrace (-> (NbIdle R) (NbSequence R) (NbScope put R) (R F n G m)))))
+
+(thm NbNoop
+  (Pi put NpAdd F RwAddr n BiI (NbCalls put F n F n))
+  (fn put NpAdd F RwAddr n BiI R NbTrace idle (NbIdle R)
+      seq (NbSequence R) scope (NbScope put R)
+    (idle F n)))
+(thm NbThen
+  (Pi put NpAdd F RwAddr n BiI H RwAddr k BiI G RwAddr m BiI
+    (-> (NbCalls put F n H k) (NbCalls put H k G m) (NbCalls put F n G m)))
+  (fn put NpAdd F RwAddr n BiI H RwAddr k BiI G RwAddr m BiI
+      first (NbCalls put F n H k) second (NbCalls put H k G m)
+      R NbTrace idle (NbIdle R) seq (NbSequence R) scope (NbScope put R)
+    (seq F n H k G m (first R idle seq scope) (second R idle seq scope))))
+(thm NbUnder
+  (Pi put NpAdd F RwAddr n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+      G RwAddr k BiI m BiI
+    (-> (put F n a b x role H next) (NbCalls put H next G k)
+        (PtDrop (fn i BiI i) k m) (NbCalls put F n G m)))
+  (fn put NpAdd F RwAddr n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+      G RwAddr k BiI m BiI write (put F n a b x role H next)
+      body (NbCalls put H next G k) drop (PtDrop (fn i BiI i) k m)
+      R NbTrace idle (NbIdle R) seq (NbSequence R) scope (NbScope put R)
+    (scope F n a b x role H next G k m write (body R idle seq scope) drop)))
+
+; Generalize over the initial table. This lets the induction hypothesis
+; for the second call consume the first call's output table, even if
+; it contains writes above the active prefix.
+(def NbWithTable (-> NpAdd NrTest ByteStream NbTrace)
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI G RwAddr m BiI
+    (Pi A PlTable p Prop (-> (Pi B PlTable (-> (NpCalls put test s F n A G m B) p)) p))))
+(thm NbLift
+  (Pi put NpAdd test NrTest s ByteStream F RwAddr n BiI G RwAddr m BiI A PlTable
+    (-> (NbCalls put F n G m)
+        (Pi p Prop (-> (Pi B PlTable (-> (NpCalls put test s F n A G m B) p)) p))))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI G RwAddr m BiI A PlTable
+      raw (NbCalls put F n G m)
+    (let lift (NbWithTable put test s)
+      (raw lift
+        (fn U RwAddr i BiI C PlTable p Prop
+            use (Pi D PlTable (-> (NpCalls put test s U i C U i D) p))
+          (use C (NpNoop put test s U i C)))
+        (fn U RwAddr i BiI H RwAddr k BiI V RwAddr j BiI
+            first (lift U i H k) second (lift H k V j) C PlTable p Prop
+            use (Pi D PlTable (-> (NpCalls put test s U i C V j D) p))
+          (first C p (fn E PlTable one (NpCalls put test s U i C H k E)
+            (second E p (fn D PlTable two (NpCalls put test s H k E V j D)
+              (use D (NpThen put test s U i C H k E V j D one two)))))))
+        (fn U RwAddr i BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+            V RwAddr k BiI j BiI write (put U i a b x role H next)
+            body (lift H next V k) drop (PtDrop (fn u BiI u) k j) C PlTable p Prop
+            use (Pi D PlTable (-> (NpCalls put test s U i C V j D) p))
+          (let E (PlWrite C i (NrBind test s a b))
+            (body E p (fn D PlTable inner (NpCalls put test s H next E V k D)
+              (use D (NpUnder put test s U i C a b x role H next V k D j write inner drop))))))
+        A))))

@@ -1,0 +1,199 @@
+use data::{Form, over, ring, steps};
+use ml_colormap::Map;
+use ml_geometry::Rect;
+use ml_paint::hex;
+use ml_plot::Place;
+use ml_plot_theme::{Theme, column};
+use ml_space::Space;
+
+fn sized(width: f64, height: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = height;
+    t
+}
+
+pub fn saddle(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-1.0, 1.0, 25)?;
+    let z = over(Form::Saddle, &x, &x)?;
+    let mut s = Space::new(sized(width, height));
+    s.surface(&x, &x, &z);
+    s.map(Map::BlueRed);
+    s.map_range(-1.0, 1.0);
+    s.labels("x", "y", "x^2 - y^2");
+    s.scene_in(&fonts)
+}
+
+pub fn peaks(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-3.0, 3.0, 41)?;
+    let z = over(Form::Peaks, &x, &x)?;
+    let mut s = Space::new(sized(width, height));
+    s.surface(&x, &x, &z);
+    s.floor_steps(8, false);
+    s.range(2, -14.0, 9.0);
+    s.labels("x", "y", "Height");
+    s.scene_in(&fonts)
+}
+
+pub fn ripple(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-12.0, 12.0, 81)?;
+    let z = over(Form::Ripple, &x, &x)?;
+    let mut s = Space::new(sized(width, height));
+    s.surface(&x, &x, &z);
+    s.stand(-55.0, 40.0);
+    s.box_sides(1.0, 1.0, 0.55);
+    s.labels("x", "y", "sin(r) / r");
+    s.scene_in(&fonts)
+}
+
+pub fn sphere(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let r = ring(0.0, 1.0, 0.0, 0.0, 24, 48)?;
+    let mut s = Space::new(sized(width, height));
+    s.sheet(&r.x, &r.y, &r.z, r.cols);
+    s.color(hex(0xE08A3C));
+    s.equal_units();
+    s.labels("x", "y", "z");
+    s.scene_in(&fonts)
+}
+
+pub fn torus(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let r = ring(1.0, 0.4, 0.0, 0.0, 24, 48)?;
+    let mut s = Space::new(sized(width, height));
+    s.sheet(&r.x, &r.y, &r.z, r.cols);
+    s.color(hex(0x4C78A8));
+    s.equal_units();
+    s.labels("x", "y", "z");
+    s.scene_in(&fonts)
+}
+
+pub fn crossing(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let a = ring(0.0, 0.9, 0.0, 0.0, 20, 40)?;
+    let b = ring(1.0, 0.3, 0.6, 0.0, 16, 40)?;
+    let mut s = Space::new(sized(width, height));
+    s.series("Sphere");
+    s.sheet(&a.x, &a.y, &a.z, a.cols);
+    s.series("Ring");
+    s.sheet(&b.x, &b.y, &b.z, b.cols);
+    s.equal_units();
+    s.stand(-50.0, 35.0);
+    s.scene_in(&fonts)
+}
+
+pub fn strip(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let r = data::strip(8, 72)?;
+    let mut around: Vec<f64> = vec_new();
+    for i in 0..r.x.len() {
+        ml_vec::push(&mut around, 5.0 * (i % 73) as% f64)?;
+    }
+    let mut s = Space::new(sized(width, height));
+    s.sheet(&r.x, &r.y, &r.z, r.cols);
+    s.values(&around);
+    s.equal_units();
+    s.stand(-70.0, 38.0);
+    s.values_label("Angle (\\degree)");
+    s.scene_in(&fonts)
+}
+
+pub fn wires(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-3.0, 3.0, 25)?;
+    let z = over(Form::Waves, &x, &x)?;
+    let mut s = Space::new(sized(width, height));
+    s.wire(&x, &x, &z);
+    s.width(0.5);
+    s.labels("x", "y", "sin x cos y");
+    s.scene_in(&fonts)
+}
+
+pub fn walls(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-3.0, 3.0, 31)?;
+    let z = over(Form::Peaks, &x, &x)?;
+    let mut s = Space::new(sized(width, height));
+    s.surface(&x, &x, &z);
+    s.floor_steps(8, true);
+    let cuts = [-1.5, 0.0, 1.5];
+    s.wall_lines(&cuts, &cuts);
+    s.range(0, -4.5, 3.0);
+    s.range(1, -3.0, 4.5);
+    s.range(2, -14.0, 9.0);
+    s.labels("x", "y", "z");
+    s.scene_in(&fonts)
+}
+
+/// Steps down a slope, each a tenth of the gradient of `Form::Basin`.
+fn descent() -> Result<data::Sheet, Error>
+    uses alloc
+{
+    let mut out = data::Sheet { x: vec_new(), y: vec_new(), z: vec_new(), cols: 0 };
+    let mut x = -0.2;
+    let mut y = 1.6;
+    for i in 0..60u32 {
+        let near = [x - 0.001, x, x + 0.001];
+        let beside = [y - 0.001, y, y + 0.001];
+        let v = over(Form::Basin, &near, &beside)?;
+        if v.len() < 9 {
+            return Err(Error::Shape);
+        }
+        ml_vec::push(&mut out.x, x)?;
+        ml_vec::push(&mut out.y, y)?;
+        ml_vec::push(&mut out.z, v[4])?;
+        x = x - 0.2 * (v[5] - v[3]) / 0.002;
+        y = y - 0.2 * (v[7] - v[1]) / 0.002;
+    }
+    Ok(out)
+}
+
+pub fn basin(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-2.5, 2.5, 31)?;
+    let z = over(Form::Basin, &x, &x)?;
+    let way = descent()?;
+    let mut s = Space::new(sized(width, height));
+    s.surface(&x, &x, &z);
+    s.color(hex(0x6F9CC6));
+    s.fade(0.6);
+    s.line(&way.x, &way.y, &way.z);
+    s.color(hex(0xC0392B));
+    s.width(1.5);
+    s.stand(-60.0, 45.0);
+    s.labels("First weight", "Second weight", "Loss");
+    s.scene_in(&fonts)
+}
+
+pub fn sides(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-3.0, 3.0, 25)?;
+    let z = over(Form::Peaks, &x, &x)?;
+    let turns = [-60.0, 120.0, -60.0, -90.0, 0.0, -90.0];
+    let lifts = [30.0, 30.0, -30.0, 90.0, 0.0, 0.0];
+    let mut page = Scene::new(width, height);
+    page.background(hex(0xFFFFFF));
+    for i in 0..6usize {
+        let mut s = Space::new(sized(width / 3.0, height / 2.0));
+        s.surface(&x, &x, &z);
+        s.map_range(-7.0, 8.5);
+        s.stand(turns[i], lifts[i]);
+        s.labels("x", "y", "z");
+        let left = width / 3.0 * (i % 3) as% f64;
+        let bottom = if i < 3 { height / 2.0 } else { 0.0 };
+        let area = Rect {
+            left: left + 4.0,
+            bottom: bottom + 4.0,
+            right: left + width / 3.0 - 4.0,
+            top: bottom + height / 2.0 - 4.0,
+        };
+        let done = s.draw_at_in(&fonts, &mut page, area)?;
+        if done.reduced > 0 {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(page)
+}
+
+pub fn near(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let x = steps(-3.0, 3.0, 25)?;
+    let z = over(Form::Waves, &x, &x)?;
+    let mut s = Space::new(sized(width, height));
+    s.surface(&x, &x, &z);
+    s.eye(1.8);
+    s.stand(-50.0, 25.0);
+    s.labels("x", "y", "z");
+    s.scene_in(&fonts)
+}

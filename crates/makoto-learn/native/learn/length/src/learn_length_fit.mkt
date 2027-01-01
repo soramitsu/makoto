@@ -1,0 +1,470 @@
+use learn_failure::{put, refuse};
+use learn_feature_graph::MAX_CHANNELS;
+use learn_hidden_fold_fit::train;
+use learn_hidden_graph_fit::fit_gated;
+use learn_length_candidates::candidates;
+use ml_error::Error;
+
+/// The greatest absolute error and the sum of the squared errors, compared in that order.
+#[derive(Copy)]
+struct Loss {
+    max: u8,
+    squared: u64,
+}
+
+fn less(a: Loss, b: Loss) -> bool {
+    if a.max != b.max {
+        return a.max < b.max;
+    }
+    a.squared < b.squared
+}
+
+fn apart(x: u8, y: u8) -> u8 {
+    if x > y { x - y } else { y - x }
+}
+
+fn compared(expected: &[u8], actual: &[u8]) -> Loss {
+    let mut out = Loss { max: 0, squared: 0 };
+    for i in 0..expected.len() {
+        if i < actual.len() {
+            let d: u8 = apart(expected[i], actual[i]);
+            if d > out.max {
+                out.max = d;
+            }
+            out.squared = out.squared +% (d as u64) *% (d as u64);
+        }
+    }
+    out
+}
+
+/// Append the bytes of all rows.
+fn flatten(out: &mut Vec<u8>, rows: &[Vec<u8>]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        for c in 0..rows[i].len() {
+            put(&mut out, rows[i][c])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether every graph fits the widths and all of them have at most 262144 vertices and edges.
+fn valid_graphs(graphs: &[Graph], node_width: usize, edge_width: usize) -> bool
+    ensures result ==> graphs.len() > 0
+{
+    if node_width == 0 || node_width > MAX_CHANNELS || edge_width > MAX_CHANNELS {
+        return false;
+    }
+    if graphs.len() == 0 || graphs.len() > 4096 {
+        return false;
+    }
+    let mut total: usize = 0;
+    for i in 0..graphs.len() {
+        if !graphs[i].valid(node_width, edge_width) {
+            return false;
+        }
+        total = total +% graphs[i].nodes.len() +% graphs[i].edges.len();
+    }
+    total <= 262144
+}
+
+fn append_bytes(table: &mut Vec<i64>, row: &[u8]) -> Result<(), Failure>
+    uses alloc
+{
+    for f in 0..row.len() {
+        put(&mut table, row[f] as i64)?;
+    }
+    Ok(())
+}
+
+fn append_graph(table: &mut Vec<i64>, nodes: &[Vec<u8>]) -> Result<(), Failure>
+    uses alloc
+{
+    for j in 0..nodes.len() {
+        append_bytes(&mut table, &nodes[j])?;
+    }
+    Ok(())
+}
+
+/// The features of all vertices, those of one graph after those of another.
+fn vertex_table(graphs: &[Graph]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut table: Vec<i64> = vec_new();
+    for i in 0..graphs.len() {
+        append_graph(&mut table, &graphs[i].nodes)?;
+    }
+    Ok(table)
+}
+
+fn vertex_counts(graphs: &[Graph]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..graphs.len() {
+        put(&mut out, graphs[i].nodes.len())?;
+    }
+    Ok(out)
+}
+
+/// The labels of every graph in one buffer.
+fn buffers(labels: &[Vec<Vec<u8>>]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..labels.len() {
+        let mut one: Vec<u8> = vec_new();
+        flatten(&mut one, &labels[i])?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// The loss of one model over all graphs.
+fn graph_loss(model: &GraphModel, graphs: &[Graph], expected: &[Vec<u8>]) -> Result<Loss, Failure>
+    uses alloc
+{
+    let mut out = Loss { max: 0, squared: 0 };
+    for i in 0..graphs.len() {
+        if i < expected.len() {
+            match model.predict_flat(&graphs[i])? {
+                Some(bytes) => {
+                    let one = compared(&expected[i], &bytes);
+                    if one.max > out.max {
+                        out.max = one.max;
+                    }
+                    out.squared = out.squared +% one.squared;
+                }
+                None => {
+                    return Err(refuse(Error::Domain, "invalid graph output model"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+const WORST: Loss = Loss { max: 255, squared: 18446744073709551615 };
+
+fn gated(gate: Gate, nets: Vec<learn_hidden_graph::MultiNetwork>) -> Result<
+    Vec<GraphModel>,
+    Failure,
+>
+    uses alloc
+{
+    let mut own = nets;
+    let mut out: Vec<GraphModel> = vec_new();
+    for i in 0..own.len() {
+        if i < own.len() {
+            let blank = learn_hidden_graph::MultiNetwork {
+                node_weights: vec_new(),
+                edge_weights: vec_new(),
+                layers: vec_new(),
+                readout: vec_new(),
+                bias: vec_new(),
+            };
+            let one = mem_replace(&mut own[i], blank);
+            put(&mut out, GraphModel { gate: gate, network: one })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The least loss of some models.
+fn least(models: &[GraphModel], graphs: &[Graph], expected: &[Vec<u8>]) -> Result<Loss, Failure>
+    uses alloc
+{
+    let mut out = WORST;
+    for m in 0..models.len() {
+        let one = graph_loss(&models[m], &graphs, &expected)?;
+        if less(one, out) {
+            out = one;
+        }
+    }
+    Ok(out)
+}
+
+pub fn fit_graph(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<GraphModel>, Failure> {
+    if !valid_graphs(&graphs, node_width, edge_width) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected 1..=4096 valid graphs with at most 262144 total vertices and edges",
+            ),
+        );
+    }
+    let counts = vertex_counts(&graphs)?;
+    let table = vertex_table(&graphs)?;
+    let gates = candidates(&counts, &labels, node_width, channels, &table)?;
+    let expected = buffers(&labels)?;
+    gated_fits(
+        &graphs,
+        &labels,
+        node_width,
+        edge_width,
+        max_hops,
+        width,
+        channels,
+        &gates,
+        &expected,
+    )
+}
+
+/// The models of the best gate, or of the first one without an error.
+fn gated_fits(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    gates: &[Gate],
+    expected: &[Vec<u8>],
+) -> Result<Vec<GraphModel>, Failure>
+    uses alloc
+{
+    let mut best = WORST;
+    let mut fitted: Vec<GraphModel> = vec_new();
+    for g in 0..gates.len() {
+        let gate = gates[g];
+        let nets = fit_gated(
+            &graphs,
+            &labels,
+            node_width,
+            edge_width,
+            max_hops,
+            width,
+            gate,
+            channels,
+        )?;
+        let models = gated(gate, nets)?;
+        let score = least(&models, &graphs, &expected)?;
+        if less(score, best) {
+            fitted = models;
+            best = score;
+        }
+        if best.max == 0 {
+            break;
+        }
+    }
+    Ok(fitted)
+}
+
+fn in_range(row: &[i64]) -> bool {
+    for i in 0..row.len() {
+        if row[i] < -2147483648 || row[i] > 4294967295 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every node has the given number of fields, all between the least `i32` and the
+/// greatest `u32`.
+fn valid_nodes(nodes: &[Node], fields: usize) -> bool {
+    for i in 0..nodes.len() {
+        if nodes[i].payload.len() != fields || !in_range(&nodes[i].payload) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the roots ascend and the last one is the last node.
+fn valid_roots(roots: &[usize], nodes: usize) -> bool {
+    if roots.len() == 0 || nodes == 0 {
+        return false;
+    }
+    for i in 1..roots.len() {
+        if roots[i - 1] >= roots[i] {
+            return false;
+        }
+    }
+    roots[roots.len() - 1] == nodes - 1
+}
+
+fn inside(children: &[Option<usize>], start: usize) -> bool {
+    for l in 0..children.len() {
+        match children[l] {
+            Some(j) => {
+                if j < start {
+                    return false;
+                }
+            }
+            None => {}
+        }
+    }
+    true
+}
+
+/// The number of nodes of every tree, or `None` when a link leaves its tree.
+fn tree_counts(nodes: &[Node], roots: &[usize]) -> Result<Option<Vec<usize>>, Failure>
+    uses alloc
+{
+    let mut start: usize = 0;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..roots.len() {
+        let end: usize = roots[i] +% 1;
+        if start < end {
+            for n in start..end {
+                if n < nodes.len() {
+                    if !inside(&nodes[n].children, start) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        put(&mut out, end -% start)?;
+        start = end;
+    }
+    Ok(Some(out))
+}
+
+fn append_fields(table: &mut Vec<i64>, row: &[i64]) -> Result<(), Failure>
+    uses alloc
+{
+    for f in 0..row.len() {
+        put(&mut table, row[f])?;
+    }
+    Ok(())
+}
+
+fn node_table(nodes: &[Node]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut table: Vec<i64> = vec_new();
+    for i in 0..nodes.len() {
+        append_fields(&mut table, &nodes[i].payload)?;
+    }
+    Ok(table)
+}
+
+/// Append channel `c` of every row.
+fn append_channel(out: &mut Vec<u8>, rows: &[Vec<u8>], c: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        if c < rows[i].len() {
+            put(&mut out, rows[i][c])?;
+        }
+    }
+    Ok(())
+}
+
+/// Channel `c` of all rows.
+fn channel(labels: &[Vec<Vec<u8>>], c: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..labels.len() {
+        append_channel(&mut out, &labels[i], c)?;
+    }
+    Ok(out)
+}
+
+/// The node behind every row that the gate emits.
+fn emitted(gate: Gate, nodes: &[Node]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..nodes.len() {
+        if gate.feature < nodes[i].payload.len() {
+            for c in 0..gate.count(nodes[i].payload[gate.feature]) {
+                put(&mut out, i)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn fit_tree(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+) -> Result<TreeModel, Failure> {
+    if nodes.len() == 0 {
+        return Err(refuse(Error::Domain, "empty forest"));
+    }
+    let fields: usize = nodes[0].payload.len();
+    let sized = nodes.len() <= 65536 && fields > 0 && fields <= 16;
+    if !sized || !valid_roots(&roots, nodes.len()) || !valid_nodes(&nodes, fields) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected a postorder forest of 1..=65536 nodes with one final root index per tree and 1..=16 fields",
+            ),
+        );
+    }
+    let counts = match tree_counts(&nodes, &roots)? {
+        Some(v) => v,
+        None => {
+            return Err(refuse(Error::Domain, "tree links cannot cross input boundaries"));
+        }
+    };
+    let table = node_table(&nodes)?;
+    let gates = candidates(&counts, &labels, fields, channels, &table)?;
+    let mut expected: Vec<u8> = vec_new();
+    for i in 0..labels.len() {
+        flatten(&mut expected, &labels[i])?;
+    }
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    for c in 0..channels {
+        let column = channel(&labels, c)?;
+        put(&mut columns, column)?;
+    }
+    aligned(&nodes, &gates, &columns, &expected, width)
+}
+
+/// The best tree model over some gates, or the first one without an error.
+fn aligned(
+    nodes: &[Node],
+    gates: &[Gate],
+    columns: &[Vec<u8>],
+    expected: &[u8],
+    width: usize,
+) -> Result<TreeModel, Failure>
+    uses alloc
+{
+    let mut best = WORST;
+    let mut fitted: Option<TreeModel> = None;
+    for g in 0..gates.len() {
+        let gate = gates[g];
+        let rows = emitted(gate, &nodes)?;
+        let emissions: Option<Vec<usize>> = Some(rows);
+        let network = train(&nodes, &columns, width, &emissions)?;
+        let model = TreeModel { gate: gate, network: network };
+        let score = tree_loss(&model, &nodes, &expected)?;
+        if less(score, best) {
+            best = score;
+            fitted = Some(model);
+        }
+        if best.max == 0 {
+            break;
+        }
+    }
+    match fitted {
+        Some(model) => Ok(model),
+        None => Err(refuse(Error::Domain, "could not align tree output rows")),
+    }
+}
+
+fn tree_loss(model: &TreeModel, nodes: &[Node], expected: &[u8]) -> Result<Loss, Failure>
+    uses alloc
+{
+    match model.predict_flat(&nodes)? {
+        Some(bytes) => Ok(compared(&expected, &bytes)),
+        None => Err(refuse(Error::Domain, "invalid tree output model")),
+    }
+}

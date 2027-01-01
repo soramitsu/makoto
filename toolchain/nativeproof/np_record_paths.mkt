@@ -1,0 +1,726 @@
+// Goals about options, records, maps and vectors on the paths of a program,
+// for the evidence of makoto-linear/4-record-paths/1. A premise with a
+// condition counts on a path where the condition is known. An option has the
+// case without a value and the case with any value. All paths have to end
+// with the conclusion or a contradiction. A limit or an unresolved path leaves
+// the goal open.
+use np_constructor::is_declared;
+use np_constructor::literal_field;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::carriers;
+use np_goal::covered;
+use np_goal::fail;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::pop;
+use np_map::set;
+use np_term::F_CONCAT;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_GETD;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_MAP_EMPTY;
+use np_term::F_MAP_GET;
+use np_term::F_MAP_INSERT;
+use np_term::F_MAP_REMOVE;
+use np_term::F_PUSH;
+use np_term::F_SET_CONTAINS;
+use np_term::F_SOME;
+use np_term::F_SUBRANGE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::constant;
+use np_term::head;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use np_num::int_value;
+use ob_datatypes::field_carrier;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CONST;
+use ob_term::DITE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::NE;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::call2;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_unfold::Definitions;
+
+const MAX_BINDERS: usize = 384;
+const MAX_NODES: usize = 256;
+const MAX_STEPS: usize = 48;
+const MAX_PATHS: usize = 16;
+const MAX_FACTS: usize = 96;
+const MAX_FRESH: usize = 48;
+const MAX_VISITS: usize = 262144;
+
+struct Paths {
+    vars: Table,
+    fresh: usize,
+    visits: usize,
+    // The reason of a refusal, or 0 at a limit.
+    why: u64,
+    // The equations of the current step, a term and its replacement each.
+    links: Vec<u64>,
+}
+
+fn counted(a: u64, matches: bool, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == FORALL || k == EXISTS || k == LET || k == DITE || k == CDITE || k == HOLE || (k == MATCH && !matches) { return false; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if !counted(arg(&t,a,at),matches,&mut room,&t) { return false; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    true
+}
+// At most MAX_NODES subterms, and no variable of its own but in the first
+// case of a match where one is allowed.
+fn bounded(a: u64, matches: bool, t: &Terms) -> bool {
+    let mut room = MAX_NODES;
+    counted(a,matches,&mut room,&t)
+}
+fn occurs(a: u64, x: u64, t: &Terms) -> bool {
+    if a == x { return true; }
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if occurs(arg(&t,a,at),x,&t) { return true; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+// The carrier of a variable or a field of one, or 0.
+fn field(p: &Paths, d: &Definitions, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) == VAR { return get(&p.vars,arg(&t,a,0)); }
+    if kind(&t,a) != PROJ { return 0; }
+    let c = field(&p,&d,arg(&t,a,0),&t);
+    if c == 0 { 0 } else { field_carrier(&d.bodies.types,c,arg(&t,a,1)) }
+}
+
+// The body of a specification function for one step, or 0: a field, a call
+// of another function on a field or a variable, or a match without a call of
+// the function itself. A guarded definition keeps its test for the domain.
+fn observation(p: &Paths, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if count(&t,a) > 4 { return 0; }
+    let own = arg(&t,a,0);
+    let body = ob_copy::observed_body(&d.bodies,a,&p.vars,&mut t);
+    if body == 0 { return 0; }
+    let k = kind(&t,body);
+    if k == PROJ { return if bounded(body,false,&t) { body } else { 0 }; }
+    if k == MATCH { return if bounded(body,true,&t) && !occurs(body,own,&t) { body } else { 0 }; }
+    if k != APP || count(&t,body) != 2 || kind(&t,arg(&t,body,0)) != SPECFN { return 0; }
+    let x = kind(&t,arg(&t,body,1));
+    if (x == PROJ || x == VAR) && bounded(body,false,&t) { body } else { 0 }
+}
+
+// ---- Matches ----------------------------------------------------------------------------
+
+fn replaced(p: &mut Paths, a: u64, from: u64, to: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.visits == 0 { return 0; }
+    p.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = replaced(&mut p,part,from,to,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    if b == from { to } else { b }
+}
+
+// The case of a match with a known option, the match itself without one, and
+// 0 at a limit.
+fn matched(p: &mut Paths, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if count(&t,a) != 5 { return a; }
+    let subject = arg(&t,a,0);
+    let first = arg(&t,a,1);
+    let second = arg(&t,a,3);
+    let mut some = first;
+    let mut yes = arg(&t,a,2);
+    let mut no = arg(&t,a,4);
+    if kind(&t,first) == P_NONE && kind(&t,second) == P_SOME { some = second; yes = arg(&t,a,4); no = arg(&t,a,2); }
+    else if kind(&t,first) != P_SOME || kind(&t,second) != P_NONE { return a; }
+    if kind(&t,subject) == NONE { return no; }
+    if applies(&t,subject,1) != F_SOME { return a; }
+    let v = arg(&t,subject,1);
+    let b = arg(&t,some,0);
+    if b == 0 { return yes; }
+    if get(&p.vars,b-1) != 0 || !covered(&p.vars,v,&t) || !bounded(v,false,&t) || !bounded(yes,false,&t) { return a; }
+    let x = ob_term::var(b-1,&mut t);
+    let out = replaced(&mut p,yes,x,v,&mut t);
+    if out == 0 { return 0; }
+    if bounded(out,false,&t) { out } else { 0 }
+}
+
+// ---- Sequences and maps. 0 when no rule applies. ---------------------------------------
+
+fn list_carrier(p: &Paths, a: u64, t: &Terms) -> u64 {
+    let k = kind(&t,a);
+    if k == VAR {
+        let c = get(&p.vars,arg(&t,a,0));
+        if c == 0 { return 0; }
+        return if kind(&t,c) == LIST_C { arg(&t,c,0) } else { 0 };
+    }
+    if k == LIST { return arg(&t,a,0); }
+    if k != APP || count(&t,a) < 2 { return 0; }
+    let f = arg(&t,a,0);
+    if kind(&t,f) != CONST { return 0; }
+    let id = arg(&t,f,0);
+    if named(&t,id,b"Makoto.Seq.update") || named(&t,id,b"Makoto.Seq.push") || named(&t,id,b"Makoto.Seq.concat") || named(&t,id,b"Makoto.Seq.subrange")
+        || named(&t,id,b"Makoto.V2.list_set") || named(&t,id,b"Makoto.V2.list_slice") || named(&t,id,b"Makoto.V2.list_splice") { return list_carrier(&p,arg(&t,a,1),&t); }
+    0
+}
+
+fn sequence(p: &Paths, facts: &[u64], a: u64, t: &mut Terms) -> u64 uses alloc {
+    let zero = num(0,&mut t);
+    if applies(&t,a,3) == F_SUBRANGE {
+        let s = arg(&t,a,1);
+        let i = arg(&t,a,3);
+        if arg(&t,a,2) != zero { return 0; }
+        let size = seq_len(s,&mut t);
+        if i == size { return s; }
+        if i != zero { return 0; }
+        let c = list_carrier(&p,s,&t);
+        return if c == 0 { 0 } else { mk1(LIST,c,&mut t) };
+    }
+    if applies(&t,a,2) == F_PUSH {
+        let prefix = arg(&t,a,1);
+        let value = arg(&t,a,2);
+        if applies(&t,prefix,3) != F_SUBRANGE || applies(&t,value,2) != F_GET { return 0; }
+        let s = arg(&t,prefix,1);
+        let i = arg(&t,prefix,3);
+        if arg(&t,prefix,2) != zero || arg(&t,value,1) != s || arg(&t,value,2) != i { return 0; }
+        // One more element, with both bounds of the very same index.
+        let low = ob_term::le(zero,i,&mut t);
+        let size = seq_len(s,&mut t);
+        let high = ob_term::lt(i,size,&mut t);
+        if !contains(&facts,low) || !contains(&facts,high) { return 0; }
+        let one = num(1,&mut t);
+        let next = ob_term::infix(ADD,i,one,&mut t);
+        return np_term::subrange(s,zero,next,&mut t);
+    }
+    if applies(&t,a,2) != F_CONCAT { return 0; }
+    let first = arg(&t,a,1);
+    if kind(&t,first) == LIST && count(&t,first) == 1 { arg(&t,a,2) } else { 0 }
+}
+
+// Whether two keys are equal: 1 for no, 2 for yes and 0 for unknown. The
+// first fact about the two decides. Other names say nothing.
+fn same_key(facts: &[u64], a: u64, b: u64, t: &Terms) -> u64 {
+    if a == b { return 2; }
+    for i in 0usize..facts.len() {
+        let mut f = facts[i];
+        let mut out = 2u64;
+        if kind(&t,f) == NOT { f = arg(&t,f,0); out = 1; if !is_op(&t,f,EQ) { continue; } }
+        else if is_op(&t,f,NE) { out = 1; }
+        else if !is_op(&t,f,EQ) { continue; }
+        let x = left(&t,f);
+        let y = right(&t,f);
+        if (x == a && y == b) || (x == b && y == a) { return out; }
+    }
+    0
+}
+
+// The carrier of the values of a map, or 0.
+fn map_value(p: &Paths, d: &Definitions, m: u64, t: &Terms) -> u64 {
+    let c = field(&p,&d,m,&t);
+    if c != 0 { if kind(&t,c) == MAP_C { return arg(&t,c,1); } }
+    if applies(&t,m,2) == F_MAP_EMPTY {
+        let v = arg(&t,m,2);
+        return if kind(&t,arg(&t,m,1)) == TYPE && kind(&t,v) == TYPE { arg(&t,v,0) } else { 0 };
+    }
+    if applies(&t,m,3) == F_MAP_INSERT || applies(&t,m,2) == F_MAP_REMOVE { return map_value(&p,&d,arg(&t,m,1),&t); }
+    0
+}
+
+fn lookup(p: &Paths, d: &Definitions, facts: &[u64], m: u64, key: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,m,2) == F_MAP_EMPTY {
+        let v = arg(&t,m,2);
+        if kind(&t,arg(&t,m,1)) != TYPE || kind(&t,v) != TYPE { return 0; }
+        let c = arg(&t,v,0);
+        return mk1(NONE,c,&mut t);
+    }
+    let write = applies(&t,m,3) == F_MAP_INSERT;
+    if !write && applies(&t,m,2) != F_MAP_REMOVE { return 0; }
+    let base = arg(&t,m,1);
+    let r = same_key(&facts,key,arg(&t,m,2),&t);
+    if r == 0 { return 0; }
+    if r == 1 { return call2(b"Makoto.V2.Map.get",base,key,&mut t); }
+    if write { let v = arg(&t,m,3); return call1(b"some",v,&mut t); }
+    let c = map_value(&p,&d,base,&t);
+    if c == 0 { 0 } else { mk1(NONE,c,&mut t) }
+}
+
+// ---- One step of simplification. 0 when no rule applies. --------------------------------
+
+fn truth(b: bool, t: &mut Terms) -> u64 uses alloc { if b { leaf(TRUE,&mut t) } else { leaf(FALSE,&mut t) } }
+fn is_bool(k: u64) -> bool { k == BTRUE || k == BFALSE }
+
+// Whether a premise is a match on `x` whose case without a value is false.
+fn present(facts: &[u64], x: u64, t: &Terms) -> bool {
+    for i in 0usize..facts.len() {
+        let f = facts[i];
+        if kind(&t,f) != MATCH || count(&t,f) != 5 { continue; }
+        if arg(&t,f,0) != x { continue; }
+        let a = kind(&t,arg(&t,f,1));
+        let b = kind(&t,arg(&t,f,3));
+        if a == P_SOME && b == P_NONE && kind(&t,arg(&t,f,4)) == FALSE { return true; }
+        if a == P_NONE && b == P_SOME && kind(&t,arg(&t,f,2)) == FALSE { return true; }
+    }
+    false
+}
+
+fn decided(x: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,x,1) != F_DECIDE { return 0; }
+    let v = arg(&t,x,1);
+    if kind(&t,value) == BTRUE { v } else { ob_term::not(v,&mut t) }
+}
+
+fn equation(facts: &[u64], op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,x);
+    let m = kind(&t,y);
+    let same = op == EQ;
+    if same && k == INT && m == INT { return truth(false,&mut t); }
+    if same && is_bool(k) && is_bool(m) { return truth(false,&mut t); }
+    if (applies(&t,x,1) == F_SOME && m == NONE) || (applies(&t,y,1) == F_SOME && k == NONE) { return truth(!same,&mut t); }
+    if !same { return if m == NONE && present(&facts,x,&t) { truth(true,&mut t) } else { 0 }; }
+    if head(&t,x) == F_SOME {
+        if applies(&t,x,1) != F_SOME || applies(&t,y,1) != F_SOME { return 0; }
+        let u = arg(&t,x,1);
+        let v = arg(&t,y,1);
+        return eq(u,v,&mut t);
+    }
+    if is_bool(m) && head(&t,x) == F_DECIDE { return decided(x,y,&mut t); }
+    if is_bool(k) && head(&t,y) == F_DECIDE { return decided(y,x,&mut t); }
+    0
+}
+
+fn connective(facts: &[u64], op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,x);
+    let m = kind(&t,y);
+    if op == LT {
+        if !is_op(&t,y,ADD) { return 0; }
+        let one = num(1,&mut t);
+        return if left(&t,y) == x && right(&t,y) == one { truth(true,&mut t) } else { 0 };
+    }
+    if op == IFF {
+        if k == TRUE { return y; }
+        if m == TRUE { return x; }
+        if k == FALSE { return ob_term::not(y,&mut t); }
+        return if m == FALSE { ob_term::not(x,&mut t) } else { 0 };
+    }
+    if op == IMP {
+        if k == FALSE || m == TRUE { return truth(true,&mut t); }
+        return if k == TRUE || contains(&facts,x) { y } else { 0 };
+    }
+    if op == AND {
+        if k == TRUE { return y; }
+        return if m == TRUE { x } else { 0 };
+    }
+    if op != OR { return 0; }
+    if k == FALSE { return y; }
+    if m == FALSE { return x; }
+    if k == TRUE || m == TRUE { truth(true,&mut t) } else { 0 }
+}
+
+fn projection(d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let base = arg(&t,a,0);
+    let name = arg(&t,a,1);
+    if kind(&t,base) == UPDATE {
+        if arg(&t,base,1) == name { return arg(&t,base,2); }
+        let own = arg(&t,base,0);
+        return ob_term::proj(own,name,&mut t);
+    }
+    if kind(&t,base) != STRUCT { return 0; }
+    if is_declared(&d.bodies.types,base,&t) { literal_field(base,name,&t) } else { 0 }
+}
+
+fn application(p: &Paths, d: &Definitions, facts: &[u64], a: u64, t: &mut Terms) -> u64 uses alloc {
+    let f = arg(&t,a,0);
+    if kind(&t,f) == SPECFN { return observation(&p,&d,a,&mut t); }
+    if kind(&t,f) != CONST { return 0; }
+    let h = constant(&t,f);
+    let n = count(&t,a)-1;
+    if n == 1 {
+        let x = arg(&t,a,1);
+        let k = kind(&t,x);
+        if h == F_LEN && k == LIST { let size = count(&t,x)-1; return num(size as u64,&mut t); }
+        if h == F_ISSOME && k == NONE { return leaf(BFALSE,&mut t); }
+        if h == F_ISSOME && applies(&t,x,1) == F_SOME { return leaf(BTRUE,&mut t); }
+        let helper = arg(&t,f,0);
+        return ob_datatypes::constructor_observation(&d.bodies.types,helper,x,&mut t);
+    }
+    if n == 2 {
+        let x = arg(&t,a,1);
+        let y = arg(&t,a,2);
+        if h == F_GET && kind(&t,x) == LIST && kind(&t,y) == INT {
+            // Never the default of a read outside of the list.
+            let i = int_value(&t,y);
+            let size = count(&t,x)-1;
+            return if i.good && i.v >= 0 && i.v < size as i128 { arg(&t,x,(i.v as usize)+1) } else { 0 };
+        }
+        if h == F_MAP_GET { return lookup(&p,&d,&facts,x,y,&mut t); }
+        if h == F_SET_CONTAINS {
+            if kind(&t,x) != APP || count(&t,x) != 2 || kind(&t,arg(&t,x,0)) != CONST { return 0; }
+            if !named(&t,arg(&t,arg(&t,x,0),0),b"Makoto.V2.Map.dom") { return 0; }
+            let m = arg(&t,x,1);
+            let v = call2(b"Makoto.V2.Map.get",m,y,&mut t);
+            return call1(b"Option.isSome",v,&mut t);
+        }
+        if h == F_GETD { return if kind(&t,x) == NONE { y } else if applies(&t,x,1) == F_SOME { arg(&t,x,1) } else { 0 }; }
+    }
+    sequence(&p,&facts,a,&mut t)
+}
+
+fn fold(p: &Paths, d: &Definitions, facts: &[u64], a: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if x == y && (op == EQ || op == IFF || op == LE) { return truth(true,&mut t); }
+        if op == EQ || op == NE { return equation(&facts,op,x,y,&mut t); }
+        return connective(&facts,op,x,y,&mut t);
+    }
+    if k == NOT {
+        let m = kind(&t,arg(&t,a,0));
+        if m == TRUE { return truth(false,&mut t); }
+        return if m == FALSE { truth(true,&mut t) } else { 0 };
+    }
+    let first = choice(k);
+    if first != NO_SLOT {
+        let g = arg(&t,a,first);
+        if kind(&t,g) == TRUE || contains(&facts,g) { return arg(&t,a,first+1); }
+        return if kind(&t,g) == FALSE { arg(&t,a,first+2) } else { 0 };
+    }
+    if k == PROJ { return projection(&d,a,&mut t); }
+    if k == APP { return application(&p,&d,&facts,a,&mut t); }
+    0
+}
+
+// Apply the equations and the rules, the parts first. 0 at a limit.
+fn walk(p: &mut Paths, d: &Definitions, facts: &[u64], a: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.visits == 0 { return 0; }
+    p.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&mut p,&d,&facts,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    let mut j = 0usize;
+    while j < p.links.len() { if p.links[j] == b { return p.links[j+1]; } j += 2; }
+    if kind(&t,b) == MATCH { return matched(&mut p,b,&mut t); }
+    let v = fold(&p,&d,&facts,b,&mut t);
+    if v == 0 { b } else { v }
+}
+
+// ---- Paths ----------------------------------------------------------------------------------
+
+// The equations of a step: those among the facts, and both bounds of a value
+// where a loop ends.
+fn find_links(p: &mut Paths, facts: &[u64], t: &mut Terms) uses alloc {
+    while p.links.len() > 0 { let _gone = pop(&mut p.links); }
+    for i in 0usize..facts.len() {
+        let f = facts[i];
+        let same = is_op(&t,f,EQ);
+        if !same && !is_op(&t,f,LE) { continue; }
+        let a = left(&t,f);
+        let b = right(&t,f);
+        if same && head(&t,b) == F_DECIDE { continue; }
+        if !same {
+            let less = ob_term::lt(a,b,&mut t);
+            let refuted = ob_term::not(less,&mut t);
+            if !contains(&facts,refuted) { continue; }
+        }
+        let k = kind(&t,a);
+        if k != VAR && k != PROJ && applies(&t,a,2) != F_MAP_GET { continue; }
+        if !covered(&p.vars,a,&t) || !covered(&p.vars,b,&t) || !bounded(b,false,&t) || occurs(b,a,&t) { continue; }
+        push(&mut p.links,a);
+        push(&mut p.links,b);
+    }
+}
+
+fn learn(a: u64, facts: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    if is_op(&t,a,AND) {
+        if !learn(left(&t,a),&mut facts,&t) { return false; }
+        return learn(right(&t,a),&mut facts,&t);
+    }
+    if kind(&t,a) == TRUE || contains(&facts,a) { return true; }
+    if facts.len() >= MAX_FACTS { return false; }
+    push(&mut facts,a);
+    true
+}
+
+fn proven(facts: &[u64], claim: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,claim) == TRUE || contains(&facts,claim) { return true; }
+    let a = if kind(&t,claim) == INFIX { left(&t,claim) } else { 0 };
+    if is_op(&t,claim,AND) {
+        let b = right(&t,claim);
+        if !proven(&facts,a,&mut t) { return false; }
+        return proven(&facts,b,&mut t);
+    }
+    if !is_op(&t,claim,EQ) { return false; }
+    let b = right(&t,claim);
+    for i in 0usize..facts.len() {
+        if !is_op(&t,facts[i],EQ) { continue; }
+        if left(&t,facts[i]) != a { continue; }
+        let next = right(&t,facts[i]);
+        let step = eq(next,b,&mut t);
+        if contains(&facts,step) { return true; }
+    }
+    false
+}
+
+// The carrier of the values of the option that a match tests, or 0.
+fn tested(p: &Paths, d: &Definitions, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != MATCH { return 0; }
+    let c = field(&p,&d,arg(&t,a,0),&t);
+    if c == 0 { return 0; }
+    if kind(&t,c) == OPTION_C { arg(&t,c,0) } else { 0 }
+}
+// The first match of a claim on such an option, or 0.
+fn first_match(p: &Paths, d: &Definitions, a: u64, t: &Terms) -> u64 {
+    if tested(&p,&d,a,&t) != 0 { return a; }
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        let found = first_match(&p,&d,arg(&t,a,at),&t);
+        if found != 0 { return found; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    0
+}
+
+// Two cases that cover every value. False when no term has them.
+fn split(p: &mut Paths, d: &Definitions, facts: &[u64], claim: u64, out: &mut [u64], t: &mut Terms) -> bool uses alloc {
+    let mut own = first_match(&p,&d,claim,&t);
+    let mut i = 0usize;
+    while own == 0 && i < facts.len() { if tested(&p,&d,facts[i],&t) != 0 { own = facts[i]; } i += 1; }
+    if own != 0 {
+        if p.fresh >= MAX_FRESH { return false; }
+        p.fresh += 1;
+        let c = tested(&p,&d,own,&t);
+        let subject = arg(&t,own,0);
+        let b = ob_term::binder(b"payload",&mut t);
+        set(&mut p.vars,b,c);
+        let x = ob_term::var(b,&mut t);
+        let nothing = mk1(NONE,c,&mut t);
+        out[0] = eq(subject,nothing,&mut t);
+        let some = call1(b"some",x,&mut t);
+        out[1] = eq(subject,some,&mut t);
+        return true;
+    }
+    for j in 0usize..facts.len() {
+        if !is_op(&t,facts[j],OR) { continue; }
+        let a = left(&t,facts[j]);
+        let b = right(&t,facts[j]);
+        if contains(&facts,a) || contains(&facts,b) { continue; }
+        out[0] = a;
+        out[1] = b;
+        return true;
+    }
+    p.why = ob_term::name(b"unresolved record path",&mut t);
+    false
+}
+
+fn is_link(p: &Paths, f: u64, t: &Terms) -> bool {
+    if !is_op(&t,f,EQ) { return false; }
+    let mut j = 0usize;
+    while j < p.links.len() { if p.links[j] == left(&t,f) && p.links[j+1] == right(&t,f) { return true; } j += 2; }
+    false
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// Whether every path from the facts ends with the claim or a contradiction.
+fn solve(p: &mut Paths, d: &Definitions, given: &[u64], goal: u64, budget: &mut usize, t: &mut Terms) -> bool uses alloc {
+    if budget == 0 { return false; }
+    budget -= 1;
+    let mut claim = goal;
+    let mut facts: Vec<u64> = vec_new();
+    append(&mut facts,&given);
+    let no = leaf(FALSE,&mut t);
+    for step in 0usize..MAX_STEPS {
+        if facts.len() > MAX_FACTS || !bounded(claim,true,&t) { return false; }
+        for i in 0usize..facts.len() { if !bounded(facts[i],true,&t) { return false; } }
+        if proven(&facts,claim,&mut t) || contains(&facts,no) { return true; }
+        find_links(&mut p,&facts,&mut t);
+        let next_claim = walk(&mut p,&d,&facts,claim,&mut t);
+        if next_claim == 0 { return false; }
+        let mut next: Vec<u64> = vec_new();
+        for i in 0usize..facts.len() {
+            // An equation of this step stays as it is. A later one can bring
+            // its first term back.
+            if is_link(&p,facts[i],&t) { if !learn(facts[i],&mut next,&t) { return false; } continue; }
+            let value = walk(&mut p,&d,&facts,facts[i],&mut t);
+            if value == 0 { return false; }
+            if !bounded(value,true,&t) { return false; }
+            if !learn(value,&mut next,&t) { return false; }
+        }
+        if next_claim == claim && same(&next,&facts) {
+            let mut both = [0u64;2];
+            if !split(&mut p,&d,&facts,claim,&mut both,&mut t) { return false; }
+            for i in 0usize..2 {
+                let mut child: Vec<u64> = vec_new();
+                push(&mut child,both[i]);
+                append(&mut child,&facts);
+                if !solve(&mut p,&d,&child,claim,&mut budget,&mut t) { return false; }
+            }
+            return true;
+        }
+        while facts.len() > 0 { let _gone = pop(&mut facts); }
+        append(&mut facts,&next);
+        claim = next_claim;
+    }
+    false
+}
+
+// Whether a claim reads a map.
+fn reads_map(a: u64, t: &Terms) -> bool {
+    if applies(&t,a,2) == F_MAP_GET { return true; }
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    if k == APP && n == 2 {
+        let f = arg(&t,a,0);
+        if kind(&t,f) == CONST { if named(&t,arg(&t,f,0),b"Makoto.V2.Map.dom") { return true; } }
+    }
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if reads_map(arg(&t,a,at),&t) { return true; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+fn supported(d: &Definitions, g: &Goal, t: &Terms) -> bool {
+    if binder_count(&g) > MAX_BINDERS || g.hyps.len() > MAX_FACTS || !bounded(g.claim,true,&t) { return false; }
+    let mut lists = false;
+    for i in 0usize..binder_count(&g) {
+        let c = g.binders[BIND*i+1];
+        let k = kind(&t,c);
+        if k == OPTION_C || k == VECTOR_C || ob_datatypes::record(&d.bodies.types,c) != 0 { return true; }
+        if k == MAP_C || k == LIST_C { lists = true; }
+    }
+    lists && reads_map(g.claim,&t)
+}
+
+// The parts of the premises that the rules can read. The others are not used.
+fn premises(g: &Goal, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        push(&mut todo,g.hyps[i]);
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); }
+            else if bounded(a,true,&t) { push(&mut out,a); }
+        }
+    }
+    out
+}
+
+// Replace a goal that all paths prove by a true one with its variables.
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !supported(&d,&g,&t) { return fail(&mut g,b"no bounded record path",&mut t); }
+    let facts = premises(&g,&t);
+    let vars = carriers(&g);
+    let mut p = Paths { vars: vars, fresh: 0, visits: MAX_VISITS, why: 0, links: vec_new() };
+    let mut budget = MAX_PATHS;
+    let claim = g.claim;
+    if !solve(&mut p,&d,&facts,claim,&mut budget,&mut t) {
+        if p.why != 0 { g.why = p.why; return false; }
+        return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t);
+    }
+    let mut next = new_goal(leaf(TRUE,&mut t));
+    append(&mut next.binders,&g.binders);
+    replace_goal(&mut g,&next);
+    true
+}

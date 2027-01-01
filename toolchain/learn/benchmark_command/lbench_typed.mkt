@@ -1,0 +1,80 @@
+// The first value of a file that should be a list of rows but is none.
+//
+// Interface
+//   misplaced(text, problem)     whether a value stands where the list or a
+//                                row belongs, with the words for it
+//
+// The file is read from the start, so a row of another type is reported
+// before a mistake that follows it, and not after an earlier one.
+use cert_text::put;
+use leval_json::Span;
+
+fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+fn skip(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && is_space(s[i]) { i += 1; }
+    i
+}
+
+// The end of the value that starts at `from`, in a text without mistakes.
+fn value_end(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    let mut open = 0usize;
+    let mut quoted = false;
+    while i < s.len() {
+        let b = s[i];
+        if quoted {
+            if b == 92 { i += 1; }
+            if b == 34 { quoted = false; if open == 0 { return i+1; } }
+        }
+        else if b == 34 { quoted = true; }
+        else if b == 91 || b == 123 { open += 1; }
+        else if b == 93 || b == 125 {
+            if open == 0 { return i; }
+            open -= 1;
+            if open == 0 { return i+1; }
+        }
+        else if open == 0 && (b == 44 || is_space(b)) { return i; }
+        i += 1;
+    }
+    s.len()
+}
+
+// The value itself, or an empty span.
+fn other(s: &[u8], root: &mut bool) -> Span {
+    let none = Span { start: 0, end: 0 };
+    let mut i = skip(&s,0);
+    if i == s.len() { return none; }
+    root = s[i] != 91;
+    if root { return Span { start: i, end: value_end(&s,i) }; }
+    while i < s.len() {
+        i = skip(&s,i+1);
+        if i == s.len() || s[i] == 93 { return none; }
+        if s[i] != 91 { return Span { start: i, end: value_end(&s,i) }; }
+        i = skip(&s,value_end(&s,i));
+        if i == s.len() || s[i] != 44 { return none; }
+    }
+    none
+}
+
+// Whether the text before the value, and the value if it is no object, have
+// no mistake.
+fn sound(s: &[u8], v: Span, root: bool) -> bool uses alloc {
+    let mut part: Vec<u8> = vec_new();
+    if s[v.start] == 123 { put(&mut part,&s[0..v.start]); put(&mut part,b"0"); }
+    else { put(&mut part,&s[0..v.end]); }
+    if !root { put(&mut part,b"]"); }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let _root = cert_json::any(&part,&mut d,&mut problem);
+    problem.len() == 0
+}
+
+pub fn misplaced(s: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut root = false;
+    let v = other(&s,&mut root);
+    if v.end == v.start || !sound(&s,v,root) { return false; }
+    leval_json::mistyped(&s,0,v,b"a sequence",&mut problem);
+    true
+}

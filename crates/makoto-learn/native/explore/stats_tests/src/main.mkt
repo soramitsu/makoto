@@ -1,0 +1,1222 @@
+// Checks of `ml_stats`. The program draws data of many shapes from seeds, computes every
+// statistic, and prints the bits. `verify.py` draws the same data and compares each number with
+// exact arithmetic. Properties that need no reference, such as what a change of the unit does to
+// a statistic, are checked here.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_exp;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_columns;
+mod ml_stats_means;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_stats_weighted;
+mod ml_sum;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, from_vec};
+use ml_random::{Rng, below, next, seeded, shuffle};
+use ml_real::{INFINITY, LARGEST, NAN, ldexp};
+use ml_stats::{
+    Estimate,
+    Present,
+    PresentValues,
+    maximum,
+    maximum_present,
+    minimum,
+    minimum_present,
+    present,
+    range,
+    range_present,
+};
+use ml_stats_columns::{Statistic, by_column, by_column_present, describe, describe_columns};
+use ml_stats_means::{geometric_mean, geometric_mean_present, harmonic_mean, harmonic_mean_present};
+use ml_stats_moments::{
+    Moments,
+    kurtosis,
+    kurtosis_of,
+    kurtosis_present,
+    mean,
+    mean_of,
+    mean_present,
+    merged,
+    moments,
+    moments_present,
+    no_moments,
+    push,
+    skewness,
+    skewness_of,
+    skewness_present,
+    standard_deviation,
+    standard_deviation_of,
+    standard_deviation_present,
+    variance,
+    variance_of,
+    variance_present,
+};
+use ml_stats_order::{order, select, select_within, sort, sort_within, sorted};
+use ml_stats_quantile::{
+    Method,
+    interquartile_range,
+    interquartile_range_present,
+    median,
+    median_in_place,
+    median_present,
+    method_number,
+    quantile,
+    quantile_in_place,
+    quantile_of_sorted,
+    quantile_present,
+    quantiles,
+    quantiles_in_place,
+    quantiles_of_sorted,
+    quantiles_present,
+};
+use ml_stats_rank::{Ties, ranks, ranks_present};
+use ml_stats_robust::{
+    NORMAL_SCALE,
+    Mode,
+    median_absolute_deviation,
+    median_absolute_deviation_present,
+    mode,
+    mode_present,
+    trimmed_mean,
+    trimmed_mean_present,
+    winsorized_mean,
+    winsorized_mean_present,
+};
+use ml_stats_weighted::{
+    Weights,
+    weighted_mean,
+    weighted_mean_present,
+    weighted_median,
+    weighted_quantile,
+    weighted_quantile_present,
+    weighted_standard_deviation,
+    weighted_variance,
+    weighted_variance_present,
+};
+use ml_vec::{copied, filled, identity};
+
+/// `run_tests.py` gives the native program an output directory as argument 1, and then the checks
+/// at full size run as well. `verify.py` runs the program again in the interpreter without an
+/// argument.
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let small = [1usize, 2, 3, 4, 5, 9, 10, 23];
+    tables(&small, 0)?;
+    refusals(&mut r)?;
+    invariances(&mut r, 40)?;
+    column_checks(&mut r)?;
+    if full {
+        let more = [25usize, 64, 100, 257, 1000, 3001];
+        tables(&more, 100)?;
+        large()?;
+        invariances(&mut r, 5000)?;
+        order_checks(&mut r)?;
+        constants(&mut r);
+    }
+    Ok(())
+}
+
+// Data
+
+const SHAPES: usize = 14;
+
+/// A number in -0.5 to 0.5 with 53 random bits.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * 1.1102230246251565e-16 - 0.5
+}
+
+/// Fill `v` with data of a shape. `data.py` draws the same numbers.
+fn draw(v: &mut [f64], shape: usize, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    let mut before = 0.0;
+    for i in 0..n {
+        let u = noise(&mut g);
+        let mut x = u;
+        if shape == 1 {
+            // Ten whole numbers.
+            x = f64_floor(10.0 * u);
+        }
+        if shape == 2 {
+            let k = below(&mut g, 121);
+            x = ldexp(u, (k as i32) - 60);
+        }
+        if shape == 3 {
+            x = 1e9 + u;
+        }
+        if shape == 4 {
+            x = 0.1;
+        }
+        if shape == 5 {
+            x = if u < 0.0 { -1.5 } else { 2.25 };
+        }
+        if shape == 6 {
+            let a = (u + 0.5) * (u + 0.5);
+            x = 1000.0 * (a * a) * (a * a);
+        }
+        if shape == 7 {
+            x = 2.0 * u * LARGEST;
+        }
+        if shape == 8 {
+            // Whole multiples of the least number, up to 2^33 of them.
+            x = ldexp(u, -1040);
+        }
+        if shape == 9 {
+            // Large numbers that cancel, among small ones.
+            if i % 3 == 0 {
+                x = ldexp(u, 90);
+            }
+            if i % 3 == 1 {
+                x = -before;
+            }
+        }
+        if shape == 10 {
+            x = 0.1 * (i as% f64);
+        }
+        if shape == 11 {
+            x = -0.1 * (i as% f64);
+        }
+        if shape == 12 {
+            // Up and down again, with zeros of both signs in the middle of the values.
+            let k = if i < n / 2 { i } else { n - i };
+            x = k as% f64 - (n / 4) as% f64;
+            if x == 0.0 && u < 0.0 {
+                x = -0.0;
+            }
+        }
+        if shape == 13 {
+            // Around 2^996, from which on a product needs another unit to be split exactly.
+            let k = below(&mut g, 12);
+            x = ldexp(u, (k as i32) + 991);
+        }
+        before = x;
+        v[i] = x;
+    }
+}
+
+/// Replace about one value in five by NaN.
+fn punch(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        if k == 0 {
+            v[i] = NAN;
+        }
+    }
+}
+
+/// Weights: small whole numbers for an even seed, and fractions with some zeros for an odd one.
+fn draw_weights(v: &mut [f64], seed: u64, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        let u = noise(&mut g);
+        v[i] = if seed % 2 == 0 || k == 0 { k as% f64 } else { u + 0.5 };
+    }
+}
+
+// Tables
+
+/// A number is printed as its bits and an error as a letter.
+fn put(b: &mut Buffer, name: &[u8], r: Result<f64, Error>)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    match r {
+        Ok(x) => {
+            if x == x && x == 0.0 && f64_to_bits(x) != 0 {
+                // No statistic returns -0.
+                b.text("negative-zero");
+            } else {
+                b.uint(f64_to_bits(x));
+            }
+        }
+        Err(e) => match e {
+            Error::Domain => b.text("domain"),
+            _ => b.text("error"),
+        },
+    }
+}
+
+/// The value, or an error when the counts are not those of the data.
+fn counted(r: Result<Present, Error>, used: usize, missing: usize) -> Result<f64, Error> {
+    let p = r?;
+    if p.used != used || p.missing != missing {
+        return Err(Error::Limit);
+    }
+    Ok(p.value)
+}
+
+const PROBABILITIES: usize = 7;
+
+fn probability(i: usize) -> f64 {
+    if i == 0 {
+        return 0.0;
+    }
+    if i == 1 {
+        return 0.1;
+    }
+    if i == 2 {
+        return 0.25;
+    }
+    if i == 3 {
+        return 1.0 / 3.0;
+    }
+    if i == 4 {
+        return 0.7;
+    }
+    if i == 5 {
+        return 0.999;
+    }
+    1.0
+}
+
+fn tables(sizes: &[usize], base: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..sizes.len() {
+        for shape in 0..SHAPES {
+            let seed: u64 = base +% (100 *% k +% shape) as% u64;
+            table(seed, shape, sizes[k], false)?;
+            table(seed +% 50, shape, sizes[k], true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Print every statistic of one set of data.
+fn table(seed: u64, shape: usize, n: usize, gaps: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed);
+    let mut xs = filled(n, 0.0)?;
+    draw(&mut xs, shape, &mut g);
+    let mut ws = filled(n, 0.0)?;
+    draw_weights(&mut ws, seed, &mut g);
+    if gaps {
+        punch(&mut xs, &mut g);
+    }
+    let mut b = Buffer::new();
+    b.text("table ");
+    b.uint(seed);
+    b.byte(32);
+    b.uint(shape as% u64);
+    b.byte(32);
+    b.uint(n as% u64);
+    b.byte(32);
+    b.uint(if gaps { 1 } else { 0 });
+    if gaps {
+        with_gaps(&mut b, &xs, &ws)?;
+    } else {
+        without_gaps(&mut b, &xs, &ws)?;
+        quantile_table(&mut b, &xs)?;
+        rank_table(&mut b, &xs)?;
+    }
+    b.byte(10);
+    let line = b.finish()?;
+    print_bytes(&line);
+    Ok(())
+}
+
+fn without_gaps(b: &mut Buffer, xs: &[f64], ws: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    put(&mut b, "minimum", minimum(&xs));
+    put(&mut b, "maximum", maximum(&xs));
+    put(&mut b, "range", range(&xs));
+    put(&mut b, "mean", mean(&xs));
+    put(&mut b, "variance", variance(&xs, Estimate::Sample));
+    put(&mut b, "variance_n", variance(&xs, Estimate::Population));
+    put(&mut b, "deviation", standard_deviation(&xs, Estimate::Sample));
+    put(&mut b, "deviation_n", standard_deviation(&xs, Estimate::Population));
+    put(&mut b, "skewness", skewness(&xs, Estimate::Sample));
+    put(&mut b, "skewness_n", skewness(&xs, Estimate::Population));
+    put(&mut b, "kurtosis", kurtosis(&xs, Estimate::Sample));
+    put(&mut b, "kurtosis_n", kurtosis(&xs, Estimate::Population));
+    put(&mut b, "geometric", geometric_mean(&xs));
+    put(&mut b, "harmonic", harmonic_mean(&xs));
+    // Most shapes have negative values, so these means take the magnitudes as well.
+    let mut up = copied(&xs)?;
+    magnitudes(&mut up);
+    put(&mut b, "geometric_abs", geometric_mean(&up));
+    put(&mut b, "harmonic_abs", harmonic_mean(&up));
+    let mut one = no_moments();
+    push_all(&mut one, &xs)?;
+    put_moments(&mut b, "pushed", one);
+    let half = xs.len() / 3;
+    let joined = merged(summary(&xs[0..half]), summary(&xs[half..xs.len()]));
+    put_moments(&mut b, "merged", joined);
+    put(&mut b, "median", median(&xs));
+    put(&mut b, "iqr", interquartile_range(&xs, Method::Linear));
+    put(&mut b, "mad", median_absolute_deviation(&xs));
+    put(&mut b, "trimmed_0", trimmed_mean(&xs, 0.0));
+    put(&mut b, "trimmed_1", trimmed_mean(&xs, 0.1));
+    put(&mut b, "trimmed_3", trimmed_mean(&xs, 0.3));
+    put(&mut b, "winsorized_1", winsorized_mean(&xs, 0.1));
+    put(&mut b, "winsorized_3", winsorized_mean(&xs, 0.3));
+    let m = mode(&xs);
+    put_mode(&mut b, m);
+    put(&mut b, "weighted_mean", weighted_mean(&xs, &ws));
+    put(&mut b, "weighted_variance_p", weighted_variance(&xs, &ws, Weights::Population));
+    put(&mut b, "weighted_variance_f", weighted_variance(&xs, &ws, Weights::Frequency));
+    put(&mut b, "weighted_variance_r", weighted_variance(&xs, &ws, Weights::Reliability));
+    put(
+        &mut b,
+        "weighted_deviation_r",
+        weighted_standard_deviation(&xs, &ws, Weights::Reliability),
+    );
+    put(&mut b, "weighted_median", weighted_median(&xs, &ws));
+    put(&mut b, "weighted_quantile_1", weighted_quantile(&xs, &ws, 0.1));
+    put(&mut b, "weighted_quantile_7", weighted_quantile(&xs, &ws, 0.7));
+    Ok(())
+}
+
+fn magnitudes(v: &mut [f64]) {
+    for i in 0..v.len() {
+        v[i] = f64_abs(v[i]);
+    }
+}
+
+fn push_all(m: &mut Moments, xs: &[f64]) -> Result<(), Error> {
+    for i in 0..xs.len() {
+        push(&mut m, xs[i])?;
+    }
+    Ok(())
+}
+
+/// No values give the empty summary.
+fn summary(xs: &[f64]) -> Moments {
+    match moments(&xs) {
+        Ok(m) => m,
+        Err(_) => no_moments(),
+    }
+}
+
+fn put_moments(b: &mut Buffer, name: &[u8], m: Moments)
+    uses alloc
+{
+    // The names end in the way in which the summary was made.
+    b.byte(32);
+    b.byte(64);
+    b.text(&name);
+    put(&mut b, "mean", mean_of(m));
+    put(&mut b, "variance", variance_of(m, Estimate::Sample));
+    put(&mut b, "deviation_n", standard_deviation_of(m, Estimate::Population));
+    put(&mut b, "skewness", skewness_of(m, Estimate::Sample));
+    put(&mut b, "skewness_n", skewness_of(m, Estimate::Population));
+    put(&mut b, "kurtosis", kurtosis_of(m, Estimate::Sample));
+    put(&mut b, "kurtosis_n", kurtosis_of(m, Estimate::Population));
+    b.text(" @plain");
+}
+
+fn put_mode(b: &mut Buffer, r: Result<Mode, Error>)
+    uses alloc
+{
+    match r {
+        Ok(m) => {
+            put(&mut b, "mode", Ok(m.value));
+            put(&mut b, "mode_count", Ok(m.count as% f64));
+            put(&mut b, "mode_shared", Ok(m.shared as% f64));
+            put(&mut b, "mode_distinct", Ok(m.distinct as% f64));
+        }
+        Err(e) => put(&mut b, "mode", Err(e)),
+    }
+}
+
+fn with_gaps(b: &mut Buffer, xs: &[f64], ws: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    // Without `_present` missing values are refused.
+    put(&mut b, "refused_mean", mean(&xs));
+    put(&mut b, "refused_median", median(&xs));
+    put(&mut b, "refused_weighted", weighted_mean(&xs, &ws));
+    let p = present(&xs)?;
+    let u = p.used;
+    let m = p.missing;
+    put(&mut b, "used", Ok(u as% f64));
+    put(&mut b, "missing", Ok(m as% f64));
+    put(&mut b, "minimum", counted(minimum_present(&xs), u, m));
+    put(&mut b, "maximum", counted(maximum_present(&xs), u, m));
+    put(&mut b, "range", counted(range_present(&xs), u, m));
+    put(&mut b, "mean", counted(mean_present(&xs), u, m));
+    put(&mut b, "variance", counted(variance_present(&xs, Estimate::Sample), u, m));
+    put(
+        &mut b,
+        "deviation_n",
+        counted(standard_deviation_present(&xs, Estimate::Population), u, m),
+    );
+    put(&mut b, "skewness", counted(skewness_present(&xs, Estimate::Sample), u, m));
+    put(&mut b, "kurtosis", counted(kurtosis_present(&xs, Estimate::Sample), u, m));
+    put(&mut b, "geometric", counted(geometric_mean_present(&xs), u, m));
+    put(&mut b, "harmonic", counted(harmonic_mean_present(&xs), u, m));
+    put(&mut b, "median", counted(median_present(&xs), u, m));
+    put(&mut b, "iqr", counted(interquartile_range_present(&xs, Method::Linear), u, m));
+    put(&mut b, "mad", counted(median_absolute_deviation_present(&xs), u, m));
+    put(&mut b, "trimmed_1", counted(trimmed_mean_present(&xs, 0.1), u, m));
+    put(&mut b, "winsorized_1", counted(winsorized_mean_present(&xs, 0.1), u, m));
+    put(&mut b, "quantile_8_4", counted(quantile_present(&xs, 0.7, Method::MedianUnbiased), u, m));
+    put_mode(&mut b, mode_present(&xs));
+    put(&mut b, "weighted_mean", counted(weighted_mean_present(&xs, &ws), u, m));
+    put(
+        &mut b,
+        "weighted_variance_r",
+        counted(weighted_variance_present(&xs, &ws, Weights::Reliability), u, m),
+    );
+    put(&mut b, "weighted_quantile_7", counted(weighted_quantile_present(&xs, &ws, 0.7), u, m));
+    let mut one = no_moments();
+    push_all(&mut one, &xs)?;
+    put(&mut b, "pushed_missing", Ok(one.missing as% f64));
+    put_moments(&mut b, "pushed", one);
+    match moments_present(&xs) {
+        Ok(s) => put_moments(&mut b, "present", s),
+        Err(e) => put(&mut b, "mean", Err(e)),
+    }
+    let r = ranks_present(&xs, Ties::Average)?;
+    put_vector(&mut b, "rank_average", &r.values);
+    Ok(())
+}
+
+fn put_vector(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    put_list(&mut b, &v);
+}
+
+fn put_list(b: &mut Buffer, v: &[f64])
+    uses alloc
+{
+    b.byte(61);
+    for i in 0..v.len() {
+        if i > 0 {
+            b.byte(44);
+        }
+        b.uint(f64_to_bits(v[i]));
+    }
+}
+
+/// `quantile_M_P` for the methods 1 to 9 and the probabilities 0 to 6.
+fn quantile_table(b: &mut Buffer, xs: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let mut ps = filled(PROBABILITIES, 0.0)?;
+    fill_probabilities(&mut ps);
+    for number in 1..10usize {
+        match method_number(number) {
+            Some(method) => {
+                let v = quantiles(&xs, &ps, method)?;
+                b.text(" quantiles_");
+                b.uint(number as% u64);
+                put_list(&mut b, &v);
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn fill_probabilities(ps: &mut [f64]) {
+    for i in 0..ps.len() {
+        ps[i] = probability(i);
+    }
+}
+
+fn rank_table(b: &mut Buffer, xs: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let a = ranks(&xs, Ties::Average)?;
+    put_vector(&mut b, "rank_average", &a);
+    let lowest = ranks(&xs, Ties::Minimum)?;
+    put_vector(&mut b, "rank_minimum", &lowest);
+    let highest = ranks(&xs, Ties::Maximum)?;
+    put_vector(&mut b, "rank_maximum", &highest);
+    let dense = ranks(&xs, Ties::Dense)?;
+    put_vector(&mut b, "rank_dense", &dense);
+    let ordinal = ranks(&xs, Ties::Ordinal)?;
+    put_vector(&mut b, "rank_ordinal", &ordinal);
+    Ok(())
+}
+
+/// The moments and the median of large data.
+fn large() -> Result<(), Error>
+    uses io, alloc
+{
+    let shapes = [0usize, 3, 6, 1, 7];
+    for i in 0..5usize {
+        let seed: u64 = 9000 +% i as% u64;
+        let mut g = seeded(seed);
+        let mut xs = filled(250000, 0.0)?;
+        draw(&mut xs, shapes[i], &mut g);
+        let mut b = Buffer::new();
+        b.text("table ");
+        b.uint(seed);
+        b.byte(32);
+        b.uint(shapes[i] as% u64);
+        b.text(" 250000 0");
+        put(&mut b, "mean", mean(&xs));
+        put(&mut b, "variance", variance(&xs, Estimate::Sample));
+        put(&mut b, "skewness_n", skewness(&xs, Estimate::Population));
+        put(&mut b, "kurtosis_n", kurtosis(&xs, Estimate::Population));
+        put(&mut b, "median", median(&xs));
+        put(&mut b, "trimmed_1", trimmed_mean(&xs, 0.1));
+        let mut one = no_moments();
+        push_all(&mut one, &xs)?;
+        put_moments(&mut b, "pushed", one);
+        let joined = merged(summary(&xs[0..125000]), summary(&xs[125000..250000]));
+        put_moments(&mut b, "merged", joined);
+        b.byte(10);
+        let line = b.finish()?;
+        print_bytes(&line);
+    }
+    Ok(())
+}
+
+// Errors and edges
+
+fn is_domain(r: Result<f64, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape(r: Result<f64, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_value(r: Result<f64, Error>, wanted: f64) -> bool {
+    match r {
+        Ok(x) => x == wanted,
+        Err(_) => false,
+    }
+}
+
+fn every() -> [Statistic; 17] {
+    [
+        Statistic::Mean,
+        Statistic::Variance(Estimate::Population),
+        Statistic::StandardDeviation(Estimate::Population),
+        Statistic::Skewness(Estimate::Population),
+        Statistic::Kurtosis(Estimate::Population),
+        Statistic::Minimum,
+        Statistic::Maximum,
+        Statistic::Range,
+        Statistic::Median,
+        Statistic::Quantile(0.3, Method::Hazen),
+        Statistic::InterquartileRange(Method::Linear),
+        Statistic::MedianAbsoluteDeviation,
+        Statistic::TrimmedMean(0.1),
+        Statistic::WinsorizedMean(0.1),
+        Statistic::Mode,
+        Statistic::GeometricMean,
+        Statistic::HarmonicMean,
+    ]
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none: [f64; 0] = [];
+    let gap = [1.0, NAN, 2.0];
+    let endless = [1.0, INFINITY, 2.0];
+    let lost = [NAN, NAN];
+    let all = every();
+    for i in 0..17usize {
+        r.expect("no values", is_domain(ml_stats_columns::statistic(&none, all[i])));
+        r.expect("a NaN", is_domain(ml_stats_columns::statistic(&gap, all[i])));
+        r.expect("an infinity", is_domain(ml_stats_columns::statistic(&endless, all[i])));
+        r.expect(
+            "all missing",
+            is_domain(value(ml_stats_columns::statistic_present(&lost, all[i]))),
+        );
+        r.expect(
+            "an infinity among the present",
+            is_domain(value(ml_stats_columns::statistic_present(&endless, all[i]))),
+        );
+    }
+    let one = [3.5];
+    r.expect("mean of one", is_value(mean(&one), 3.5));
+    r.expect("median of one", is_value(median(&one), 3.5));
+    r.expect("variance of one", is_domain(variance(&one, Estimate::Sample)));
+    r.expect("population variance of one", is_value(variance(&one, Estimate::Population), 0.0));
+    r.expect("skewness of one", is_domain(skewness(&one, Estimate::Population)));
+    let two = [1.0, 2.0];
+    let single = [1.0, 0.0];
+    let heavy = [1.0, INFINITY];
+    let minus = [1.0, -1.0];
+    let idle = [0.0, 0.0];
+    let zero = [0.0, 2.0];
+    let negative = [-1.0, 2.0];
+    r.expect("skewness of two", is_domain(skewness(&two, Estimate::Sample)));
+    r.expect("skewness of two, plain", is_value(skewness(&two, Estimate::Population), 0.0));
+    r.expect("kurtosis of two", is_domain(kurtosis(&two, Estimate::Sample)));
+    r.expect("kurtosis of two, plain", is_value(kurtosis(&two, Estimate::Population), -2.0));
+    r.expect("p below 0", is_domain(quantile(&two, -0.1, Method::Linear)));
+    r.expect("p above 1", is_domain(quantile(&two, 1.1, Method::Linear)));
+    r.expect("p is NaN", is_domain(quantile(&two, NAN, Method::Linear)));
+    r.expect("sorted, p above 1", is_domain(quantile_of_sorted(&two, 1.1, Method::Linear)));
+    r.expect("half trimmed", is_domain(trimmed_mean(&two, 0.5)));
+    r.expect("trimmed below 0", is_domain(trimmed_mean(&two, -0.1)));
+    r.expect("winsorized by NaN", is_domain(winsorized_mean(&two, NAN)));
+    r.expect("negative for the geometric mean", is_domain(geometric_mean(&negative)));
+    r.expect("negative for the harmonic mean", is_domain(harmonic_mean(&negative)));
+    r.expect("zero for the geometric mean", is_value(geometric_mean(&zero), 0.0));
+    r.expect("zero for the harmonic mean", is_value(harmonic_mean(&zero), 0.0));
+    r.expect("weights of another length", is_shape(weighted_mean(&two, &one)));
+    r.expect("weights that are all 0", is_domain(weighted_mean(&two, &idle)));
+    r.expect("a negative weight", is_domain(weighted_mean(&two, &minus)));
+    r.expect("an infinite weight", is_domain(weighted_mean(&two, &heavy)));
+    r.expect(
+        "one reliability weight",
+        is_domain(weighted_variance(&two, &single, Weights::Reliability)),
+    );
+    // With the weights `u` and `v` both the sum of squares and the divisor hold `u v / (u + v)`.
+    let ends = [0.0, 2.0];
+    let mut uneven = [0.7, 0.7];
+    let mut twos: usize = 0;
+    for k in 0..90usize {
+        uneven[k % 2] = 0.7;
+        uneven[(k + 1) % 2] = ldexp(0.3, -10 *% k as% i32);
+        match weighted_variance(&ends, &uneven, Weights::Reliability) {
+            Ok(v) => {
+                if close(v, 2.0, 0.0) {
+                    twos = twos +% 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    r.expect("two values of any reliability", twos == 90);
+    r.expect(
+        "one observation by frequency",
+        is_domain(weighted_variance(&two, &single, Weights::Frequency)),
+    );
+    let mut m = no_moments();
+    r.expect("mean of no moments", is_domain(mean_of(m)));
+    let refused = push(&mut m, INFINITY);
+    r.expect("push of an infinity", is_err_unit(refused) && m.used == 0 && m.missing == 0);
+    let d = describe(&lost)?;
+    r.expect("description of nothing", d.used == 0 && d.missing == 2 && d.mean != d.mean);
+    // The weight is 2^-1074, and 2^-100 + 2^-1074 2^1001 is (1 + 2^27) 2^-100.
+    let wide = [ldexp(1.0, -100), ldexp(1.0, 1001)];
+    r.expect(
+        "a tiny weight of a huge value",
+        is_value(quantile(&wide, 5e-324, Method::Linear), ldexp(134217729.0, -100)),
+    );
+    // The quartiles are the third and the seventh value, whatever stands beside them.
+    let least = 2.2250738585072014e-308;
+    let most = 1.7976931348623157e308;
+    let far = [-most, -most, 0.0, 0.0, 0.0, 0.0, least, most, most];
+    r.expect(
+        "the gap of tiny quartiles beside huge values",
+        is_value(interquartile_range(&far, Method::Linear), least),
+    );
+    r.expect(
+        "the same after the values below",
+        is_value(interquartile_range(&far, Method::Inverse), least),
+    );
+    let empty = quantiles(&two, &none, Method::Linear)?;
+    r.expect("no probabilities", empty.len() == 0);
+    Ok(())
+}
+
+fn is_err_unit(r: Result<(), Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn value(r: Result<Present, Error>) -> Result<f64, Error> {
+    let p = r?;
+    Ok(p.value)
+}
+
+// Changes of the data with a known effect
+
+/// `a` and `b` differ by at most one unit in the last place, or by rounding errors that are
+/// small beside `size`.
+fn close(a: f64, b: f64, size: f64) -> bool {
+    f64_abs(a - b) <= 2.220446049250313e-16 * f64_abs(a) + 1e-28 * size
+}
+
+fn same(a: f64, b: f64) -> bool {
+    f64_to_bits(a) == f64_to_bits(b)
+}
+
+/// The statistic, or a number that no data here have when it is not defined.
+fn of(xs: &[f64], which: Statistic) -> f64
+    uses alloc
+{
+    match ml_stats_columns::statistic(&xs, which) {
+        Ok(x) => x,
+        Err(_) => -77777.0,
+    }
+}
+
+fn scale_all(v: &mut [f64], factor: f64) {
+    for i in 0..v.len() {
+        v[i] = factor * v[i];
+    }
+}
+
+fn add_all(v: &mut [f64], c: f64) {
+    for i in 0..v.len() {
+        v[i] = v[i] + c;
+    }
+}
+
+fn gather(xs: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..order.len() {
+        let k = order[i];
+        if i < out.len() && k < xs.len() {
+            out[i] = xs[k];
+        }
+    }
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..xs.len() {
+        let x = f64_abs(xs[i]);
+        m = if x > m { x } else { m };
+    }
+    m
+}
+
+fn invariances(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let all = every();
+    for shape in 0..SHAPES {
+        let mut g = seeded(500 +% shape as% u64);
+        let mut xs = filled(n, 0.0)?;
+        draw(&mut xs, shape, &mut g);
+        let size = largest(&xs);
+        // Another order of the observations.
+        let mut places = identity(n)?;
+        shuffle(&mut places, &mut g, n as int);
+        let mut mixed = filled(n, 0.0)?;
+        gather(&xs, &places, &mut mixed);
+        for i in 0..17usize {
+            let a = of(&xs, all[i]);
+            let b = of(&mixed, all[i]);
+            // Those that sort or select give the same bits. The others add in another order.
+            let sums = i <= 4 || i == 12 || i == 13 || i >= 15;
+            let power = if i == 1 {
+                size * size
+            } else {
+                if i == 3 || i == 4 { 1.0 } else { size }
+            };
+            r.expect("another order", same(a, b) || (sums && close(a, b, power)));
+        }
+        if shape != 7 && shape != 8 {
+            // Another unit. Every operation scales without a rounding error.
+            let mut large = copied(&xs)?;
+            scale_all(&mut large, 4.0);
+            for i in 0..17usize {
+                let a = of(&xs, all[i]);
+                let b = of(&large, all[i]);
+                let by_one = if i == 1 { 16.0 } else { if i == 3 || i == 4 { 1.0 } else { 4.0 } };
+                r.expect("another unit", a == -77777.0 && b == a || same(by_one * a, b));
+            }
+            // The mirror image.
+            let mut turned = copied(&xs)?;
+            scale_all(&mut turned, -1.0);
+            for i in 0..17usize {
+                let a = of(&xs, all[i]);
+                let b = of(&turned, all[i]);
+                let odd = i == 0 || i == 3 || i == 8 || i == 12 || i == 13;
+                let even = i == 1 || i == 2 || i == 4 || i == 7 || i == 11;
+                if a != -77777.0 && odd {
+                    // Selection leaves the values of a trimmed mean in another order.
+                    r.expect("the mirror image", b == -a || i == 12 && close(-a, b, size));
+                }
+                if a != -77777.0 && even {
+                    r.expect("the mirror image", b == a);
+                }
+            }
+        }
+        if shape == 1 || shape == 5 {
+            // Another origin, where the shifted numbers are exact.
+            let mut moved = copied(&xs)?;
+            add_all(&mut moved, 1024.0);
+            for i in 0..15usize {
+                let a = of(&xs, all[i]);
+                let b = of(&moved, all[i]);
+                let place = i == 0
+                    || i == 5
+                    || i == 6
+                    || i == 8
+                    || i == 9
+                    || i == 12
+                    || i == 13
+                    || i == 14;
+                let wanted = if place { a + 1024.0 } else { a };
+                r.expect("another origin", close(wanted, b, 1024.0) || close(wanted, b, 1.0));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Columns
+
+fn put_column(data: &mut [f64], cols: usize, j: usize, x: &[f64]) {
+    for i in 0..x.len() {
+        let at = i *% cols +% j;
+        if at < data.len() {
+            data[at] = x[i];
+        }
+    }
+}
+
+fn column_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows: usize = 30;
+    let mut data = filled(rows * SHAPES, 0.0)?;
+    let mut holes = filled(rows * SHAPES, 0.0)?;
+    let mut columns: Vec<Vec<f64>> = vec_new();
+    let mut broken: Vec<Vec<f64>> = vec_new();
+    for shape in 0..SHAPES {
+        let mut g = seeded(700 +% shape as% u64);
+        let mut x = filled(rows, 0.0)?;
+        draw(&mut x, shape, &mut g);
+        put_column(&mut data, SHAPES, shape, &x);
+        let mut y = copied(&x)?;
+        punch(&mut y, &mut g);
+        if shape == 3 {
+            // A column without any value.
+            scale_all(&mut y, NAN);
+        }
+        put_column(&mut holes, SHAPES, shape, &y);
+        ml_vec::push(&mut columns, x)?;
+        ml_vec::push(&mut broken, y)?;
+    }
+    let whole = from_vec(data, rows, SHAPES)?;
+    let torn = from_vec(holes, rows, SHAPES)?;
+    let all = every();
+    for i in 0..17usize {
+        let c = by_column(&whole, all[i])?;
+        let d = by_column_present(&torn, all[i])?;
+        r.expect("one value for each column", c.values.len() == SHAPES && d.values.len() == SHAPES);
+        compare_columns(&mut r, &c.values, &columns, all[i]);
+        compare_columns(&mut r, &d.values, &broken, all[i]);
+        r.expect(
+            "no missing values",
+            d.used.len() == SHAPES && total(&d.used, &d.missing) == rows * SHAPES,
+        );
+    }
+    let refused = by_column(&torn, Statistic::Mean);
+    r.expect(
+        "missing values are refused",
+        match refused {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    );
+    let bad = by_column(&whole, Statistic::Quantile(2.0, Method::Linear));
+    r.expect(
+        "a bad argument is refused",
+        match bad {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    );
+    let few = describe_columns(&torn)?;
+    r.expect("a description for each column", few.len() == SHAPES);
+    for j in 0..few.len() {
+        if j < broken.len() {
+            r.expect("description", describes(&few[j], &broken[j]));
+        }
+    }
+    let nothing: Vec<f64> = vec_new();
+    let flat = from_vec(nothing, 0, 3)?;
+    let e = by_column(&flat, Statistic::Mean)?;
+    r.expect("no rows", e.values.len() == 3 && undefined(&e.values));
+    let nobody: Vec<f64> = vec_new();
+    let thin = from_vec(nobody, 3, 0)?;
+    let f = by_column(&thin, Statistic::Mean)?;
+    r.expect("no columns", f.values.len() == 0);
+    Ok(())
+}
+
+fn undefined(v: &[f64]) -> bool {
+    let mut good = true;
+    for i in 0..v.len() {
+        if v[i] == v[i] {
+            good = false;
+        }
+    }
+    good
+}
+
+fn total(a: &[usize], b: &[usize]) -> usize {
+    let mut s: usize = 0;
+    for i in 0..a.len() {
+        s = s +% a[i];
+    }
+    for i in 0..b.len() {
+        s = s +% b[i];
+    }
+    s
+}
+
+fn compare_columns(r: &mut Report, found: &[f64], columns: &[Vec<f64>], which: Statistic)
+    uses io, alloc
+{
+    for j in 0..found.len() {
+        if j < columns.len() {
+            let v = value(ml_stats_columns::statistic_present(&columns[j], which));
+            r.expect(
+                "the statistic of a column",
+                match v {
+                    Ok(x) => same(x, found[j]),
+                    Err(_) => found[j] != found[j],
+                },
+            );
+        }
+    }
+}
+
+/// A field agrees with its function, or both are undefined.
+fn agrees(field: f64, r: Result<Present, Error>) -> bool {
+    match r {
+        Ok(p) => same(p.value, field),
+        Err(_) => field != field,
+    }
+}
+
+fn describes(d: &ml_stats_columns::Description, xs: &[f64]) -> bool
+    uses alloc
+{
+    let e = Estimate::Sample;
+    let mut good = agrees(d.mean, mean_present(&xs));
+    good = good && agrees(d.standard_deviation, standard_deviation_present(&xs, e));
+    good = good && agrees(d.skewness, skewness_present(&xs, e));
+    good = good && agrees(d.kurtosis, kurtosis_present(&xs, e));
+    good = good && agrees(d.minimum, minimum_present(&xs));
+    good = good && agrees(d.lower_quartile, quantile_present(&xs, 0.25, Method::Linear));
+    good = good && agrees(d.median, median_present(&xs));
+    good = good && agrees(d.upper_quartile, quantile_present(&xs, 0.75, Method::Linear));
+    good && agrees(d.maximum, maximum_present(&xs))
+}
+
+// Order statistics against a proved sort
+
+fn keys_of(xs: &[f64], keys: &mut [i64]) {
+    for i in 0..xs.len() {
+        if i < keys.len() {
+            keys[i] = ml_real::order_key(xs[i] + 0.0);
+        }
+    }
+}
+
+/// Whether `xs`, with its zeros made positive, holds the numbers with these keys in order.
+fn matches(xs: &[f64], keys: &[i64]) -> bool {
+    if xs.len() != keys.len() {
+        return false;
+    }
+    let mut good = true;
+    for i in 0..xs.len() {
+        if ml_real::order_key(xs[i] + 0.0) != keys[i] {
+            good = false;
+        }
+    }
+    good
+}
+
+/// No element before `k` is larger and none after it is smaller.
+fn divided(xs: &[f64], k: usize) -> bool
+    requires k < xs.len()
+{
+    let mut good = true;
+    for i in 0..xs.len() {
+        if i < k && xs[i] > xs[k] || i > k && xs[i] < xs[k] {
+            good = false;
+        }
+    }
+    good
+}
+
+fn order_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [20000usize, 1000, 25, 24, 7, 1];
+    for s in 0..6usize {
+        for shape in 0..SHAPES {
+            let mut g = seeded(800 +% shape as% u64);
+            let mut xs = filled(sizes[s], 0.0)?;
+            draw(&mut xs, shape, &mut g);
+            order_check(&mut r, &xs, &mut g)?;
+        }
+    }
+    Ok(())
+}
+
+fn order_check(r: &mut Report, xs: &[f64], g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = xs.len();
+    let mut keys = filled(n, 0i64)?;
+    keys_of(&xs, &mut keys);
+    let wanted = ml_sort::argsort(&keys)?;
+    ml_sort::sort(&mut keys)?;
+    let own = sorted(&xs)?;
+    r.expect("sorted", matches(&own, &keys));
+    for depth in 0..5u32 {
+        let mut a = copied(&xs)?;
+        sort_within(&mut a, depth);
+        r.expect("sorted with a heap", matches(&a, &keys));
+    }
+    let mut a = copied(&xs)?;
+    sort(&mut a);
+    r.expect("sort", matches(&a, &keys));
+    let visit = order(&xs)?;
+    r.expect("order", equal(&visit, &wanted));
+    for trial in 0..12u32 {
+        if n > 0 {
+            let drawn = next(&mut g);
+            let k = drawn as% usize % n;
+            let mut b = copied(&xs)?;
+            check_select(&mut r, &mut b, k, if trial < 6 { 64 } else { trial - 6 }, &keys);
+        }
+    }
+    let mut ps = filled(99, 0.0)?;
+    for_percent(&mut ps);
+    for number in 1..10usize {
+        match method_number(number) {
+            Some(method) => {
+                let first = quantiles_of_sorted(&own, &ps, method)?;
+                let mut c = copied(&xs)?;
+                let second = quantiles_in_place(&mut c, &ps, method)?;
+                let mut good = first.len() == second.len();
+                let mut d = copied(&xs)?;
+                let third = quantile_in_place(&mut d, 0.37, method)?;
+                for i in 0..first.len() {
+                    if i < second.len() && !same(first[i], second[i]) {
+                        good = false;
+                    }
+                }
+                r.expect("quantiles by selection", good);
+                r.expect("quantile by selection", first.len() > 36 && same(third, first[36]));
+            }
+            None => r.expect("method", false),
+        }
+    }
+    let mut e = copied(&xs)?;
+    let m = median_in_place(&mut e)?;
+    r.expect("median", same(m, quantile_of_sorted(&own, 0.5, Method::Averaged)?));
+    Ok(())
+}
+
+fn for_percent(ps: &mut [f64]) {
+    for i in 0..ps.len() {
+        ps[i] = (i +% 1) as% f64 / 100.0;
+    }
+}
+
+fn equal(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut good = true;
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            good = false;
+        }
+    }
+    good
+}
+
+fn check_select(r: &mut Report, b: &mut [f64], k: usize, passes: u32, keys: &[i64])
+    uses io
+{
+    if k >= b.len() || k >= keys.len() {
+        r.expect("rank", false);
+        return;
+    }
+    let x = if passes == 64 { chosen(&mut b, k) } else { chosen_within(&mut b, k, passes) };
+    r.expect("selected", ml_real::order_key(x + 0.0) == keys[k]);
+    if k < b.len() {
+        r.expect("divided", same(b[k], x) && divided(&b, k));
+    }
+}
+
+fn chosen(b: &mut [f64], k: usize) -> f64
+    requires k < b.len()
+    ensures b.len() == old(b).len()
+{
+    select(&mut b, k)
+}
+
+fn chosen_within(b: &mut [f64], k: usize, passes: u32) -> f64
+    requires k < b.len()
+    ensures b.len() == old(b).len()
+{
+    select_within(&mut b, k, passes)
+}
+
+fn constants(r: &mut Report)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("constant normal_scale ");
+    b.uint(f64_to_bits(NORMAL_SCALE));
+    b.byte(10);
+    match b.finish() {
+        Ok(v) => print_bytes(&v),
+        Err(_) => r.expect("constants", false),
+    }
+}

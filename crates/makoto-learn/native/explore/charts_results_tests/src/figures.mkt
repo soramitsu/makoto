@@ -1,0 +1,281 @@
+use ml_charts_choices::{choice, reachability};
+use ml_charts_effects::{Effects, coefficients, dependence, effect_options, importances};
+use ml_charts_fits::{diagnostics, fit, fit_options, learning};
+use ml_charts_loadings::{loading_options, loadings};
+use ml_charts_parts::{Biplot, biplot, biplot_by, clusters, part_options, scree, silhouettes};
+use ml_charts_record::{record_codes, record_numbers};
+use ml_charts_samples::{listed, shape};
+use ml_charts_scores::{
+    Reliability,
+    ScoreCurve,
+    calibration,
+    confusion,
+    precision_recall,
+    roc,
+    score_options,
+};
+use ml_charts_trees::{ordered_map, tree, tree_options};
+use ml_vec::push;
+use results::{
+    Answers,
+    answers,
+    bins_of,
+    components,
+    effects,
+    growth,
+    heaps,
+    joined,
+    kinds,
+    left_over,
+    line,
+    recall_of,
+    pattern,
+    responses,
+    roc_of,
+    silhouettes_of,
+    table,
+};
+use walks::{ratios, rising, walked};
+
+/// The classes as codes, 1 for a positive row, and the scores.
+fn record_answers(b: &mut Buffer, truth: &[u8], scores: &[u8], a: &Answers) -> Result<(), Error>
+    uses alloc
+{
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..a.truth.len() {
+        push(&mut codes, if a.truth[i] { 1 } else { 0 })?;
+    }
+    record_codes(&mut b, &truth, &codes);
+    record_numbers(&mut b, &scores, &a.scores);
+    Ok(())
+}
+
+fn record_effects(b: &mut Buffer, e: &Effects)
+    uses alloc
+{
+    record_numbers(&mut b, "values", &e.values);
+    record_numbers(&mut b, "low", &e.low);
+    record_numbers(&mut b, "high", &e.high);
+}
+
+fn record_components(b: &mut Buffer, c: &Biplot)
+    uses alloc
+{
+    record_numbers(&mut b, "x", &c.x);
+    record_numbers(&mut b, "y", &c.y);
+    record_numbers(&mut b, "u", &c.u);
+    record_numbers(&mut b, "v", &c.v);
+}
+
+fn classified(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let o = score_options();
+    let first = answers(1500, 0.3, 1.9, 1)?;
+    let second = answers(1500, 0.3, 0.9, 2)?;
+    record_answers(&mut b, "truth", "scores", &first)?;
+    record_answers(&mut b, "truth2", "scores2", &second)?;
+    if n == 2 {
+        let mut all: Vec<Reliability> = vec_new();
+        push(&mut all, bins_of("", &first)?)?;
+        return calibration(&all, o);
+    }
+    let mut all: Vec<ScoreCurve> = vec_new();
+    if n == 0 {
+        push(&mut all, roc_of("Boosted trees", &first)?)?;
+        push(&mut all, roc_of("Logistic regression", &second)?)?;
+        return roc(&all, o);
+    }
+    push(&mut all, recall_of("Boosted trees", &first)?)?;
+    push(&mut all, recall_of("Logistic regression", &second)?)?;
+    precision_recall(&all, 0.3, o)
+}
+
+fn record_counts(b: &mut Buffer, counts: &[u64]) -> Result<(), Error>
+    uses alloc
+{
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..counts.len() {
+        push(&mut codes, counts[i] as% usize)?;
+    }
+    record_codes(&mut b, "counts", &codes);
+    Ok(())
+}
+
+fn tabled(classes: usize, rows: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let counts = table(classes, rows, 0.8, 5)?;
+    record_counts(&mut b, &counts)?;
+    let l = listed(
+        "",
+        "setosa|versicolor|virginica|pumila|sibirica|laevigata|ensata|unguicularis|graminea|japonica",
+        0,
+        0,
+        1,
+    )?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..classes {
+        if i < l.names.len() {
+            push(&mut names, ml_vec::copied::<u8>(&l.names[i])?)?;
+        }
+    }
+    confusion(&names, &counts, score_options())
+}
+
+fn fitted(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    if n == 8 {
+        let sizes = [50.0, 100.0, 200.0, 400.0, 800.0, 1600.0];
+        let s = growth(&sizes)?;
+        return learning(&sizes, &s, "Accuracy (band: 1 SD of 5 folds)", fit_options());
+    }
+    let f = line(if n == 7 { 9000 } else { 80 }, 7)?;
+    record_numbers(&mut b, "x", &f.x);
+    record_numbers(&mut b, "y", &f.y);
+    if n == 6 {
+        let r = left_over(&f)?;
+        return diagnostics(&r, fit_options());
+    }
+    fit(&f, 0.95, fit_options())
+}
+
+fn explained(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let o = effect_options();
+    match n {
+        9 => {
+            let e = effects(14, false, 11)?;
+            record_effects(&mut b, &e);
+            coefficients(&e, "Coefficient (95% interval)", o)
+        }
+        10 => {
+            let e = effects(60, true, 12)?;
+            record_effects(&mut b, &e);
+            importances(&e, "Loss of accuracy (range of 10 repeats)", o)
+        }
+        11 => {
+            let d = responses(400, 13)?;
+            record_numbers(&mut b, "grid", &d.grid);
+            record_numbers(&mut b, "curves", &d.curves);
+            dependence(&d, o)
+        }
+        _ => {
+            let e = effects(0, false, 14)?;
+            coefficients(&e, "Coefficient", o)
+        }
+    }
+}
+
+fn grouped(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let o = part_options();
+    if n == 13 {
+        let ratios = [0.481, 0.221, 0.112, 0.061, 0.044, 0.032, 0.021, 0.015, 0.009, 0.004];
+        return scree(&ratios, o);
+    }
+    if n == 14 {
+        let c = components(150, 9, 21)?;
+        record_components(&mut b, &c);
+        return biplot(&c, o);
+    }
+    if n == 15 {
+        let c = components(340, 14, 22)?;
+        record_components(&mut b, &c);
+        let l = listed("Species", "Adelie|Chinstrap|Gentoo", 340, 0, 23)?;
+        record_codes(&mut b, "codes", &l.codes);
+        return biplot_by(&c, &l, o);
+    }
+    let p = heaps(if n == 17 { 9000 } else { 260 }, if n == 17 { 15 } else { 4 }, 24)?;
+    record_numbers(&mut b, "x", &p.x);
+    record_numbers(&mut b, "y", &p.y);
+    record_codes(&mut b, "labels", &p.labels);
+    if n == 18 {
+        let s = silhouettes_of(&p)?;
+        record_numbers(&mut b, "values", &s);
+        return silhouettes(&s, &p.labels, p.count, o);
+    }
+    clusters(&p, o)
+}
+
+fn trees(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = tree_options();
+    let rows: usize = match n {
+        20 => 300,
+        22 => 200,
+        _ => 24,
+    };
+    let xs = shape(1, rows, 31)?;
+    let t = joined(&xs)?;
+    let d = kinds(rows, 12, 32)?;
+    record_numbers(&mut b, "rows", &xs);
+    if n < 21 {
+        o.cut = if n == 20 { 0.08 } else { 0.3 };
+        return tree(&t, &d.row_names, "Distance of the nearest members", o);
+    }
+    let ys = shape(0, 12, 33)?;
+    let s = joined(&ys)?;
+    record_numbers(&mut b, "cols", &ys);
+    record_numbers(&mut b, "table", &d.values);
+    if n == 21 {
+        o.cut = 0.3;
+    }
+    ordered_map(&d, &t, &s, "Expression (z)", o)
+}
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n < 3 {
+        return classified(n, &mut b);
+    }
+    if n < 5 {
+        return tabled(if n == 3 { 3 } else { 10 }, if n == 3 { 150 } else { 4000 }, &mut b);
+    }
+    if n < 9 {
+        return fitted(n, &mut b);
+    }
+    if n < 13 {
+        return explained(n, &mut b);
+    }
+    if n < 19 {
+        return grouped(n, &mut b);
+    }
+    if n < 23 {
+        return trees(n, &mut b);
+    }
+    if n == 23 {
+        let none: Vec<f64> = vec_new();
+        return scree(&none, part_options());
+    }
+    if n < 26 {
+        let l = if n == 24 { pattern(14, 4, 41)? } else { pattern(80, 10, 42)? };
+        record_numbers(&mut b, "loadings", &l.values);
+        return loadings(&l, loading_options());
+    }
+    if n == 26 {
+        let c = rising("Gap", 10, false, 51)?;
+        record_numbers(&mut b, "scores", &c.scores);
+        record_numbers(&mut b, "errors", &c.errors);
+        return choice(&c, part_options());
+    }
+    if n < 29 {
+        let p = heaps(if n == 27 { 260 } else { 3000 }, 4, 24)?;
+        let w = walked(&p, if n == 27 { 1.2 } else { 0.4 })?;
+        record_numbers(&mut b, "reachability", &w.reachability);
+        record_codes(&mut b, "labels", &w.labels);
+        return reachability(&w, part_options());
+    }
+    if n < 31 {
+        // One axis with powers of 2, and a narrow one.
+        let e = if n == 29 { ratios(13, 5.0, 61)? } else { ratios(2, 1.4, 62)? };
+        record_effects(&mut b, &e);
+        let mut o = effect_options();
+        o.ratios = true;
+        return coefficients(&e, "Hazard ratio (95% interval)", o);
+    }
+    Err(Error::Domain)
+}

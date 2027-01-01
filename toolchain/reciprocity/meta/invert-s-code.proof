@@ -1,0 +1,67 @@
+; Successful true returns of equal. A false return and an absent
+; result both leave no successful continuation through the APP arm.
+(type SzPositive (-> MsWord MsWord BiI RwAddr BiI RwAddr BiI Prop))
+(def SzPass (-> SzPositive MsWord MsWord BiI CxCmd CxCmd)
+  (fn equal SzPositive a MsWord v MsWord depth BiI next CxCmd
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (Pi P Prop (-> (Pi G RwAddr n BiI (-> (equal a v depth h b G n) (next G n ok no trap) P)) P))))
+; Conditional on reaching the APP test of synth after the common
+; reads of k, x and y. At each call boundary, use the new heap for
+; pointer and length. The final assignment flows into the shared
+; type-cache continuation.
+(def SxApply (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall JzCall SzPositive
+                 MsWord BiI MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl
+      infer JzCall head JzCall equal SzPositive t MsWord depth BiI k MsWord x MsWord y MsWord
+    (CxIf (McWordEq k (word SxApp))
+      (CxAdd max depth SxFunction (fn j BiI
+        (JzBind (JzSend (infer x j)) (fn ft MsWord
+          (JzBind (JzSend (head ft SxHead)) (fn f MsWord H RwAddr
+            (CxGet (addr H) (len H) (idx f) (fn tag MsWord
+              (CxIf (McWordEq tag (word SxProduct))
+                (CxAdd max (idx f) Pk1 (fn i BiI
+                  (CxGet (addr H) (len H) i (fn a MsWord
+                    (CxAdd max (idx f) Pk2 (fn q BiI
+                      (CxGet (addr H) (len H) q (fn u MsWord
+                        (CxAdd max depth SxArgument (fn r BiI
+                          (JzBind (JzSend (infer y r)) (fn v MsWord
+                            (SzPass equal a v SxEqual (fn G RwAddr
+                              (JzBind (JxOpen word idx (addr G) (len G) max replace u y)
+                                (fn z MsWord U RwAddr
+                                  (CpTail pick idx (addr U) (len U) max (idx t) z U)) G)))))))))))))))
+                CxNone)) H)))))))
+      CxNone)))
+(def SzAfter (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl
+      t MsWord y MsWord u MsWord G RwAddr
+    (JzBind (JzOpen word idx (addr G) (len G) max replace u y)
+      (fn z MsWord U RwAddr (CpTail pick idx (addr U) (len U) max (idx t) z U)) G)))
+(def SzRight (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall SzPositive
+                 MsWord BiI MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl
+      infer JzCall equal SzPositive t MsWord depth BiI y MsWord a MsWord u MsWord
+    (CxAdd max depth Pk1 (fn j BiI
+      (JzBind (JzSend (infer y j))
+        (fn v MsWord (SzPass equal a v BiZ
+          (SzAfter word idx addr len max pick replace t y u))))))))
+(def SzApply (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall JzCall SzPositive
+                 MsWord BiI MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl
+      infer JzCall head JzCall equal SzPositive t MsWord depth BiI k MsWord x MsWord y MsWord
+    (let use (SzRight word idx addr len max pick replace infer equal t depth y)
+    (let product (fn f MsWord (SzFields word idx addr len max f use))
+    (let reduce (fn ft MsWord (JzBind (JzSend (head ft BiZ)) product))
+      (CxIf (McWordEq k (word Pk10))
+        (CxAdd max depth Pk1 (fn j BiI (JzBind (JzSend (infer x j)) reduce)))
+        CxNone))))))
+(thm SzCode
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl
+      infer JzCall head JzCall equal SzPositive t MsWord depth BiI k MsWord x MsWord y MsWord
+      h RwAddr b BiI ok CxEnd
+    (-> (CxOk (SxApply word idx addr len max pick replace infer head equal t depth k x y) h b ok)
+        (CxOk (SzApply word idx addr len max pick replace infer head equal t depth k x y) h b ok)))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl
+      infer JzCall head JzCall equal SzPositive t MsWord depth BiI k MsWord x MsWord y MsWord
+      h RwAddr b BiI ok CxEnd
+      run (CxOk (SxApply word idx addr len max pick replace infer head equal t depth k x y) h b ok)
+    run))

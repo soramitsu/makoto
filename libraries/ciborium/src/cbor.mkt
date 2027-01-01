@@ -302,63 +302,89 @@ fn same(data: &[u8], a: usize, b: usize, end: usize) -> bool
     true
 }
 
+/// The start of the entry after the one whose key is at `key`.
+fn next_entry(data: &[u8], key: usize, end: usize) -> Option<usize>
+    requires end <= data.len()
+{
+    let over_key: Option<usize> = skip(&data, key, end);
+    let after_key: usize = match over_key {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let over_value: Option<usize> = skip(&data, after_key, end);
+    let after_value: usize = match over_value {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    Some(after_value)
+}
+
+/// The key at `key` equals (by `same`) one of those at `starts[..held]`.
+fn repeats(data: &[u8], starts: &[usize; 64], held: usize, key: usize, end: usize) -> bool
+    requires end <= data.len() && held <= 64
+{
+    let mut i: usize = 0;
+    while i < held
+        invariant i <= held
+        decreases held - i
+    {
+        if same(&data, starts[i], key, end) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The `n` entries of the validated map whose body starts at `body` have pairwise
 /// different keys (compared by value with `same`). False also when an entry cannot be
-/// stepped over, which validation has excluded.
+/// stepped over, which validation has excluded. Each pass compares the next 64
+/// keys with all later ones, so the values are stepped over once per block of keys and not
+/// once per key: a large value among many small entries must not multiply the work.
 fn keys_distinct(data: &[u8], body: usize, n: u64, end: usize) -> bool
     requires end <= data.len()
 {
-    if body > end {
-        return false;
-    }
-    let mut key: usize = body;
-    let mut k: u64 = 0;
-    while k < n
-        invariant body <= key && key <= end
-        decreases n - k
+    let mut start: usize = body;
+    let mut done: u64 = 0;
+    while done < n
+        invariant done <= n
+        decreases n - done
     {
-        let mut probe: usize = body;
-        while probe < key
-            invariant probe <= end && key <= end
-            decreases end - probe
+        let mut starts: [usize; 64] = [0usize; 64];
+        let mut held: usize = 0;
+        let mut next: usize = start;
+        let mut key: usize = start;
+        let mut k: u64 = done;
+        while k < n
+            invariant held <= 64 && k <= n
+            invariant done + (held as u64) <= k
+            invariant held >= 1 || k == done
+            decreases n - k
         {
-            if same(&data, probe, key, end) {
+            if repeats(&data, &starts, held, key, end) {
                 return false;
             }
-            let stepped: Option<usize> = skip(&data, probe, end);
-            let key_end: usize = match stepped {
+            let stepped: Option<usize> = next_entry(&data, key, end);
+            let after: usize = match stepped {
                 Some(x) => x,
                 None => {
                     return false;
                 }
             };
-            let valued: Option<usize> = skip(&data, key_end, end);
-            probe = match valued {
-                Some(x) => x,
-                None => {
-                    return false;
-                }
-            };
-        }
-        let over_key: Option<usize> = skip(&data, key, end);
-        let after_key: usize = match over_key {
-            Some(x) => x,
-            None => {
-                return false;
+            if held < 64 {
+                starts[held] = key;
+                held += 1;
+                next = after;
             }
-        };
-        let over_value: Option<usize> = skip(&data, after_key, end);
-        let after_value: usize = match over_value {
-            Some(x) => x,
-            None => {
-                return false;
-            }
-        };
-        if after_value < key {
-            return false;
+            key = after;
+            k += 1;
         }
-        key = after_value;
-        k += 1;
+        start = next;
+        done += held as u64;
     }
     true
 }

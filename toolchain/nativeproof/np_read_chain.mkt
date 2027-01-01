@@ -1,0 +1,243 @@
+// Equal reads of two lists at one index through a chain of premises about
+// other lists. The conditions of every link become the new conclusion.
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_frame_parts::is_spec;
+use np_frames::bounded;
+use np_frames::lengths;
+use np_frames::predicate_body;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::carriers;
+use np_goal::fail;
+use np_goal::outer_table;
+use np_instantiate::Work;
+use np_instantiate::instance;
+use np_instantiate::one;
+use np_instantiate::spend;
+use np_instantiate::stopped;
+use np_instantiate::work_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_rows::Branches;
+use np_rows::refuse_with;
+use np_term::F_GET;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INT_C;
+use ob_term::NE;
+use ob_term::OR;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::push;
+
+fn no(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"no guarded read-equality path",&mut t) }
+
+// Links between two lists with their conditions. The conditions of link i
+// start at `from[i]` and end where those of the next link start.
+struct Links { a: Vec<u64>, b: Vec<u64>, from: Vec<u64>, guards: Vec<u64> }
+
+fn add(l: &mut Links, a: u64, b: u64, guards: &[u64]) uses alloc {
+    push(&mut l.a,a);
+    push(&mut l.b,b);
+    push(&mut l.from,l.guards.len() as u64);
+    append(&mut l.guards,&guards);
+}
+
+// Whether a term is an equation of two reads at one index.
+fn reads(a: u64, t: &Terms) -> bool {
+    if !is_op(&t,a,EQ) { return false; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    applies(&t,x,2) == F_GET && applies(&t,y,2) == F_GET && arg(&t,x,2) == arg(&t,y,2)
+}
+
+// Add the links of a premise at the index. False when an instance fails.
+fn collect(a: u64, index: u64, outer: &Table, l: &mut Links, w: &mut Work, t: &mut Terms) -> bool uses alloc {
+    if l.a.len() >= 64 || !spend(&mut w) { return true; }
+    if is_op(&t,a,AND) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if !collect(x,index,&outer,&mut l,&mut w,&mut t) { return false; }
+        return collect(y,index,&outer,&mut l,&mut w,&mut t);
+    }
+    if kind(&t,a) != FORALL || kind(&t,arg(&t,a,1)) != INT_C { return true; }
+    let b = arg(&t,a,0);
+    if get(&outer,b) != 0 { return true; }
+    let mut body = arg(&t,a,2);
+    let mut conditions: Vec<u64> = vec_new();
+    while is_op(&t,body,IMP) {
+        if conditions.len() >= 6 { return true; }
+        push(&mut conditions,left(&t,body));
+        body = right(&t,body);
+    }
+    if !reads(body,&t) { return true; }
+    let x = arg(&t,left(&t,body),1);
+    let y = arg(&t,right(&t,body),1);
+    if !is_var(&t,arg(&t,left(&t,body),2),b) || x == y || !is_closed(x,&outer,192,&t) || !is_closed(y,&outer,192,&t) { return true; }
+    let mut guards: Vec<u64> = vec_new();
+    for i in 0usize..conditions.len() {
+        let g = instance(conditions[i],one(b,index),&outer,0,&mut w,&mut t);
+        if g == 0 { return !stopped(&w); }
+        push(&mut guards,g);
+    }
+    add(&mut l,x,y,&guards);
+    true
+}
+
+// A write at another index keeps the element.
+fn store_links(a: u64, index: u64, l: &mut Links, t: &mut Terms) uses alloc {
+    let mut list = a;
+    while applies(&t,list,3) == F_UPDATE {
+        if l.a.len() >= 48 || np_map::contains(&l.a,list) { return; }
+        let at = arg(&t,list,2);
+        let base = arg(&t,list,1);
+        let guards = [infix(NE,index,at,&mut t)];
+        add(&mut l,list,base,&guards);
+        list = base;
+    }
+}
+
+// The conditions on a shortest path of at most eight links. False without one.
+fn path(from: u64, to: u64, l: &Links, out: &mut Vec<u64>) -> bool uses alloc {
+    // A visited list with the step before it, its link and its distance.
+    let mut at: Vec<u64> = vec_new();
+    let mut before: Vec<u64> = vec_new();
+    let mut via: Vec<u64> = vec_new();
+    let mut far: Vec<u64> = vec_new();
+    let mut seen = new_table();
+    push(&mut at,from);
+    push(&mut before,0);
+    push(&mut via,0);
+    push(&mut far,0);
+    set(&mut seen,from,1);
+    let mut i = 0usize;
+    while i < at.len() {
+        let x = at[i];
+        if x == to {
+            let mut steps: Vec<u64> = vec_new();
+            let mut j = i;
+            while j != 0 { push(&mut steps,via[j]); j = before[j] as usize; }
+            let mut k = steps.len();
+            while k > 0 {
+                k -= 1;
+                let e = steps[k] as usize;
+                let end = if e+1 < l.from.len() { l.from[e+1] as usize } else { l.guards.len() };
+                for g in l.from[e] as usize..end { push(&mut out,l.guards[g]); }
+            }
+            return true;
+        }
+        if far[i] < 8 {
+            for e in 0usize..l.a.len() {
+                let y = if l.a[e] == x { l.b[e] } else if l.b[e] == x { l.a[e] } else { 0u64 };
+                if y == 0 { continue; }
+                if get(&seen,y) != 0 { continue; }
+                set(&mut seen,y,1);
+                push(&mut at,y);
+                push(&mut before,i as u64);
+                push(&mut via,e as u64);
+                let next = far[i]+1;
+                push(&mut far,next);
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub const REFUSED: u64 = 0;
+pub const PLAIN: u64 = 1;
+// An outer condition of the conclusion is a disjunction.
+pub const EITHER: u64 = 2;
+
+// Replace an equation of two reads by the conditions of a path.
+pub fn conditions(r: &Rules, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    let mut shape = g.claim;
+    let mut either = false;
+    for i in 0usize..32 {
+        if kind(&t,shape) == FORALL { shape = arg(&t,shape,2); continue; }
+        if !is_op(&t,shape,IMP) { break; }
+        if is_op(&t,left(&t,shape),OR) { either = true; }
+        shape = right(&t,shape);
+    }
+    let mut room = 65536usize;
+    let mut fits = reads(shape,&t) && g.hyps.len() <= 1024 && binder_count(&g) <= 1024;
+    if fits { fits = bounded(g.claim,&mut room,0,&t); }
+    for i in 0usize..g.hyps.len() { if fits { fits = bounded(g.hyps[i],&mut room,0,&t); } }
+    if !fits { let failed = no(&mut g,&mut t); return REFUSED; }
+    if !np_open::open_frames(&mut g,&mut t) { return REFUSED; }
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return REFUSED; }
+    room = 65536;
+    let claim = lengths(g.claim,&mut room,0,&mut t);
+    if claim == 0 { let failed = no(&mut g,&mut t); return REFUSED; }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let x = lengths(g.hyps[i],&mut room,0,&mut t);
+        if x == 0 { let failed = no(&mut g,&mut t); return REFUSED; }
+        g.hyps[i] = x;
+    }
+    if !reads(claim,&t) { let failed = no(&mut g,&mut t); return REFUSED; }
+    let outer = outer_table(&g);
+    let x = arg(&t,left(&t,claim),1);
+    let y = arg(&t,right(&t,claim),1);
+    let index = arg(&t,left(&t,claim),2);
+    if !is_closed(x,&outer,256,&t) || !is_closed(y,&outer,256,&t) || !is_closed(index,&outer,256,&t) { let failed = no(&mut g,&mut t); return REFUSED; }
+    let mut l = Links { a: vec_new(), b: vec_new(), from: vec_new(), guards: vec_new() };
+    let mut w = work_of(room);
+    let mut unfolded = 0usize;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !collect(h,index,&outer,&mut l,&mut w,&mut t) { let failed = np_instantiate::refuse(&mut g,&w,&mut t); return REFUSED; }
+        if unfolded >= 16 || !is_spec(h,&t) { continue; }
+        let body = predicate_body(&r.d,h,&mut t);
+        if body == 0 { continue; }
+        if !collect(body,index,&outer,&mut l,&mut w,&mut t) { let failed = np_instantiate::refuse(&mut g,&w,&mut t); return REFUSED; }
+        unfolded += 1;
+    }
+    let mut stores = Links { a: vec_new(), b: vec_new(), from: vec_new(), guards: vec_new() };
+    store_links(x,index,&mut stores,&mut t);
+    store_links(y,index,&mut stores,&mut t);
+    for i in 0usize..l.a.len() {
+        store_links(l.a[i],index,&mut stores,&mut t);
+        store_links(l.b[i],index,&mut stores,&mut t);
+    }
+    for i in 0usize..stores.a.len() { let guards = [stores.guards[i]]; add(&mut l,stores.a[i],stores.b[i],&guards); }
+    let mut out: Vec<u64> = vec_new();
+    if !path(x,y,&l,&mut out) { let failed = no(&mut g,&mut t); return REFUSED; }
+    g.claim = conj(&out,&mut t);
+    if either { EITHER } else { PLAIN }
+}
+
+pub fn matrices(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let state = conditions(&r,&mut g,&mut t);
+    if state == REFUSED { return refuse_with(&mut out,g.why); }
+    if state == PLAIN { return np_frames::case(&r,&mut g,&mut out,&mut t); }
+    // An index can be on either side of a write. The whole disjunction stays
+    // when the conditions of the path are checked.
+    let vars = carriers(&g);
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let p = np_frames::tested(g.hyps[i],&mut t);
+        let a = if p != 0 { p } else { g.hyps[i] };
+        let mut room = 128usize;
+        if np_frames::scalar_logic(a,&vars,&mut room,&t) { push(&mut kept,a); }
+    }
+    g.hyps = kept;
+    if !np_premises::select(&mut g,64,64,&mut t) { return refuse_with(&mut out,g.why); }
+    np_lower::lower(&g,&mut out,&mut t)
+}

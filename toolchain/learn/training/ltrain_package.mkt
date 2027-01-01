@@ -1,0 +1,161 @@
+// Freeze the checked input and the target declaration before trying bodies.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use image::Image;
+use leval_pure::NOWHERE;
+use lpkg_options::Options;
+use lpkg_snapshot::Version;
+use lref_trial::Origin;
+use src_object::Object;
+use models::Node;
+use models::Term;
+
+pub struct Plan {
+    pub origin: Origin,
+    pub original: Image,
+    pub teacher: usize,
+    pub signature: usize,
+    pub fit: ltrain_fit::Fit,
+    pub contract: Vec<u8>,
+    pub base: Version,
+    pub text: Vec<u8>,
+    pub place: lpkg_body::Place,
+}
+
+pub fn tree(p: &Package) -> Vec<u8> uses alloc {
+    cert_value::text(&p.k,cert_value::find(&p.k,p.table,b"tree"))
+}
+
+pub fn subject(p: &Package) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let s = rel_review::subject(&p.k,p.table,&mut d);
+    cert_value::canonical(&d,s)
+}
+
+pub fn identity(i: &Image, a: usize) -> Option<Vec<u8>> uses alloc {
+    let mut h = lcmp_model::heap(&i)?;
+    lcmp_digest::teacher(&mut h,a)
+}
+
+pub fn function(p: &Image, name: &[u8], o: &Options, problem: &mut Vec<u8>) -> usize uses alloc {
+    let a = lcmp_load::function(&p,&name,&mut problem);
+    if a != NOWHERE && o.keys.len() != 0 && !llook_signature::eligible(&p,a,&mut problem) { return NOWHERE; }
+    a
+}
+
+fn source(t: &Loaded, v: &Version, path: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let index = match lpkg_snapshot::find(&t.g.files,&v,&path) {
+        Some(at) => at,
+        None => { put(&mut problem,b"missing "); put(&mut problem,&path); return None; },
+    };
+    let bytes = lpkg_snapshot::contents(&t.g.files,&v,index);
+    Some(bytes)
+}
+
+fn minimum(p: &Package, name: &[u8]) -> usize {
+    let policy = cert_value::find(&p.k,p.table,b"policy");
+    let n = cert_policy::count(&p.k,policy,&name);
+    if n < 0 { 0usize } else { n as usize }
+}
+
+fn declare(r: &mut Reporter, f: &Flags, t: &mut Loaded, carried: &Object,
+           x: &mut Origin, o: &Options, v: &Version, fresh: bool, label: &mut Vec<u8>,
+           fit: &ltrain_fit::Fit, i: &Image, teacher: usize, positive: usize, negative: usize,
+           problem: &mut Vec<u8>) -> Option<Version> uses alloc,io {
+    if !fresh { let unchanged = lpkg_snapshot::whole(&t.g,x.node); return Some(unchanged); }
+    let new = ltrain_fit::declaration(&fit,&t.g.files,&v,&o,&i,teacher,positive,negative,&mut problem)?;
+    let template = ltrain_generate::append(&mut t.g.files,&v,&o,&new,&mut problem)?;
+    lpkg_snapshot::select(&mut t.g,x.node,&template);
+    let mut declared = lref_trial::opened(&mut r,&f,&mut t,&carried)?;
+    let sealed = subject(&declared);
+    cert_text::reset(&mut x.review,&sealed);
+    lref_trial::release(&mut t,&mut declared);
+    put(&mut label,&new.contract);
+    Some(template)
+}
+
+pub fn prepare(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, o: &Options,
+               t: &mut Loaded, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, code: &mut usize, problem: &mut Vec<u8>) -> Option<Plan> uses alloc,env,fs,io,time {
+    let mut x = lref_trial::origin();
+    if !lcmp_load::read(&mut r,&root,&f,&mut t,&mut x) { return None; }
+    if !lcmp_load::single(&t,&x) || t.lock != NONE {
+        put(&mut problem,b"learn needs an editable standalone package without dependencies or a pinned generator");
+        return None;
+    }
+    let name = fill(b"{}::{}",&o.module,&o.item,b"");
+    let target = fill(b"{}::{}",&o.target_module,&o.target,b"");
+    if !lcmp_load::owns(&x,&target) {
+        put(&mut problem,b"the target module must belong to this package");
+        return None;
+    }
+    let path = fill(b"src/{}.mkt",&o.target_module,b"",b"");
+    put(&mut x.item,&name);
+    put(&mut x.target,&target);
+    put(&mut x.path,&path);
+    let mut p = lref_trial::opened(&mut r,&f,&mut t,&carried)?;
+    let mut goals = lref_trial::goals();
+    let mut why: Vec<u8> = vec_new();
+    let status = lref_trial::admit(&mut r,&p,&root,false,&carried,&mut goals,&mut why);
+    if status != 0 { code = status as usize; return None; }
+    let i = match dr_build::image_of(&p.core) {
+        Some(found) => found,
+        None => { put(&mut problem,b"cannot read the checked program"); return None; },
+    };
+    let positive = minimum(&p,b"positive_examples");
+    let negative = minimum(&p,b"negative_examples");
+    let tree_id = tree(&p);
+    put(&mut x.tree,&tree_id);
+    let sealed = subject(&p);
+    put(&mut x.review,&sealed);
+    lref_trial::release(&mut t,&mut p);
+
+    let fresh = leval_pure::function(&i,&target) == NOWHERE;
+    if !fresh && o.implicit {
+        put(&mut problem,&target);
+        put(&mut problem,b" already exists. Choose a target explicitly with --as");
+        return None;
+    }
+    let mut b = NOWHERE;
+    if !fresh {
+        b = function(&i,&target,&o,&mut problem);
+        if b == NOWHERE { return None; }
+    }
+    if std::bytes::equal(&name,&target) || !std::bytes::equal(&o.module,&o.target_module) {
+        put(&mut problem,b"choose two distinct functions in the same module owned by this package");
+        return None;
+    }
+    let a = function(&i,&name,&o,&mut problem);
+    if a == NOWHERE { return None; }
+    let digest = match identity(&i,a) {
+        Some(d) => d,
+        None => { put(&mut problem,b"cannot identify the teacher's executable closure"); return None; },
+    };
+    put(&mut x.model,&digest);
+    if !fresh && o.warm_start {
+        put(&mut problem,b"--warm-start needs a new function name to copy the search contract");
+        return None;
+    }
+    if fresh { b = a; }
+    let initial = lpkg_snapshot::whole(&t.g,x.node);
+    let bytes = source(&t,&initial,&path,&mut problem)?;
+    let mut short = cert_text::copy(&o.target);
+    if fresh { cert_text::reset(&mut short,&o.item); }
+    let params = lpkg_body::find(&bytes,&o.module,&short);
+    if params.problem.len() > 0 { put(&mut problem,&params.problem); return None; }
+    let big = fr_package::language_02(&t.g,x.node);
+    let fit = ltrain_fit::train(&i,a,b,&o,&params.parameters,&bytes,big,&mut nodes,&mut terms,&mut problem)?;
+    let mut contract: Vec<u8> = vec_new();
+    let base = declare(&mut r,&f,&mut t,&carried,&mut x,&o,&initial,fresh,&mut contract,
+                       &fit,&i,a,positive,negative,&mut problem)?;
+    let text = source(&t,&base,&path,&mut problem)?;
+    let place = lpkg_body::find(&text,&o.target_module,&o.target);
+    if place.problem.len() > 0 { put(&mut problem,&place.problem); return None; }
+    let plan = Plan { origin: x, original: i, teacher: a, signature: b, fit: fit,
+                      contract: contract, base: base, text: text, place: place };
+    Some(plan)
+}

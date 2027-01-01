@@ -1,0 +1,207 @@
+// A new red edge to v completes one forbidden 5-set per red triangle
+// in its already red neighbours. Track vertices that complete at least
+// one and at least two. The blue case is the colour reverse.
+#[derive(Copy)]
+pub struct Side { pub chosen: u64, pub once: u64, pub twice: u64 }
+
+pub fn low(x: u64) -> u64 { x & (0u64 -% x) }
+fn index(x: u64) -> usize { flip::ones(x-1) as usize }
+
+pub fn add(rows: &[u64], base: usize, s: Side, bit: u64, left: u64) -> Side {
+    let near = rows[base+index(bit)];
+    let mut p = s.chosen & near;
+    let mut next = s;
+    next.chosen = s.chosen | bit;
+    while p != 0 {
+        let a = low(p);
+        p = p^a;
+        let row = rows[base+index(a)];
+        let mut q = p & row;
+        while q != 0 {
+            let b = low(q);
+            q = q^b;
+            let ends = left & near & row & rows[base+index(b)];
+            next.twice = next.twice | (ends & next.once);
+            next.once = next.once | ends;
+        }
+    }
+    next
+}
+
+pub struct Count { pub nodes: u64, pub covered: u64, pub zero: u64, pub one: u64, pub best: u64 }
+
+fn tree(rows: &[u64], left: u64, r: Side, b: Side, used: bool, t: &mut Count) {
+    t.nodes += 1;
+    if left == 0 {
+        t.covered += 1;
+        if used {
+            if t.one == 0 && t.zero == 0 { t.best = r.chosen; }
+            t.one += 1;
+        } else {
+            t.best = r.chosen;
+            t.zero += 1;
+        }
+        return;
+    }
+    let red = if used { r.once } else { r.twice };
+    let blue = if used { b.once } else { b.twice };
+    let forced = (red | blue) & left;
+    if forced & red & blue != 0 {
+        t.covered += 1u64 << (flip::ones(left) as u32);
+        return;
+    }
+    let bit = if forced == 0 { low(left) } else { low(forced) };
+    let rest = left^bit;
+    if forced != 0 { t.covered += 1u64 << (flip::ones(rest) as u32); }
+    if red & bit == 0 {
+        tree(&rows,rest,add(&rows,0,r,bit,rest),b,used || r.once & bit != 0,&mut t);
+    }
+    if blue & bit == 0 {
+        tree(&rows,rest,r,add(&rows,64,b,bit,rest),used || b.once & bit != 0,&mut t);
+    }
+}
+
+pub fn solve(n: usize, adj: &[u64]) -> Count {
+    assert direct::valid(n,&adj);
+    let mut rows = [0u64;128];
+    flip::load(n,&adj,&mut rows);
+    let empty = Side { chosen: 0, once: 0, twice: 0 };
+    let mut t = Count { nodes: 0, covered: 0, zero: 0, one: 0, best: 0 };
+    tree(&rows,(1u64 << (n as u32))-1,empty,empty,false,&mut t);
+    assert t.covered == 1u64 << (n as u32);
+    t
+}
+
+pub fn check(n: usize, adj: &[u64], mask: u64) -> u64 {
+    let mut graph = [0u64;64];
+    graph[n] = mask;
+    for i in 0usize..n {
+        graph[i] = adj[i] | (((mask >> (i as u32)) & 1) << (n as u32));
+    }
+    circulant::known(direct::total(n+1,&graph))
+}
+
+// Independent enumeration. List the earlier triples of every monochrome
+// four-set from its six individual adjacency entries. Charge a violation
+// only at its largest index. Always use numerical vertex order here.
+fn prefix(n: usize, triples: &[u64], offsets: &[usize], v: usize,
+          red: u64, cost: usize, totals: &mut [u64]) {
+    if v == n { totals[cost] += 1; return; }
+    let bit = 1u64 << (v as u32);
+    for c in 0usize..2 {
+        let prior = if c == 0 { (bit-1)^red } else { red };
+        let mut loss = cost;
+        for i in offsets[2*v+c]..offsets[2*v+c+1] {
+            if triples[i] & prior == triples[i] {
+                loss += 1;
+                if loss > 1 { break; }
+            }
+        }
+        if loss < 2 {
+            let next = if c == 0 { red } else { red | bit };
+            prefix(n,&triples,&offsets,v+1,next,loss,&mut totals);
+        }
+    }
+}
+
+// Number of assignments that add zero and one forbidden 5-set.
+pub fn reference(n: usize, adj: &[u64]) -> [u64;2] uses alloc {
+    let mut triples: Vec<u64> = vec_new();
+    let mut offsets = [0usize;129];
+    for v in 0usize..n {
+        for c in 0usize..2 {
+            for i in 0usize..v {
+                for j in (i+1)..v {
+                    for k in (j+1)..v {
+                        let mut sum = 0u64;
+                        let four = [i,j,k,v];
+                        for a in 0usize..4 {
+                            for b in (a+1)..4 {
+                                sum += (adj[four[a]] >> (four[b] as u32)) & 1;
+                            }
+                        }
+                        if sum != (6*c) as u64 { continue; }
+                        let set = (1u64 << (i as u32)) | (1u64 << (j as u32)) | (1u64 << (k as u32));
+                        assert vec_try_reserve(&mut triples,1);
+                        vec_push(&mut triples,set);
+                    }
+                }
+            }
+            offsets[2*v+c+1] = triples.len();
+        }
+    }
+    let mut counts = [0u64;2];
+    prefix(n,&triples,&offsets,0,0,0,&mut counts);
+    counts
+}
+
+fn audit(n: usize, adj: &[u64], t: &Count) uses alloc {
+    let counts = reference(n,&adj);
+    assert t.zero == counts[0] && t.one == counts[1];
+}
+
+fn comma(x: u64) uses io { print_str(","); print_uint(x); }
+
+// The 43-vertex graph with two forbidden 5-sets found by tabu run k.
+pub fn candidate(k: usize, adj: &mut [u64]) {
+    let cls = [1u32,4,5,6,7,8,9,12,14,17];
+    let mut start = 0u64;
+    for i in 0usize..10 { start = start | (1u64 << (cls[i]-1)); }
+    direct::from_mask(43,start,&mut adj);
+    let mut rng = [(43000+k) as u64];
+    assert direct::total(43,&adj) == Some(43u64);
+    assert flip::tabu(43,&mut adj,43,1000,&mut rng) == 2;
+    assert direct::total(43,&adj) == Some(2u64);
+}
+
+pub fn run() uses io, alloc {
+    print_str("run,deleted,retained,nodes,covered,add_zero,add_one,minimum,witness");
+    println();
+    for k in 0usize..4 {
+        let mut adj = [0u64;64];
+        let mut less = [0u64;64];
+        candidate(k,&mut adj);
+        for v in 0usize..43 {
+            direct::without(43,&adj,v,&mut less);
+            let fixed = circulant::known(direct::total(42,&less));
+            if fixed >= 2 { continue; }
+            let t = solve(42,&less);
+            audit(42,&less,&t);
+            let mut mask = t.best;
+            let extra = if t.zero > 0 { 0u64 } else if t.one > 0 { 1u64 } else { 2u64 };
+            let least = fixed+extra;
+            assert least <= 2;
+            if extra == 2 {
+                let lowbits = (1u64 << (v as u32))-1;
+                mask = (adj[v] & lowbits) | ((adj[v] >> ((v+1) as u32)) << (v as u32));
+            }
+            assert check(42,&less,mask) == least;
+            print_uint(k as u64); comma(v as u64); comma(fixed); comma(t.nodes); comma(t.covered);
+            comma(t.zero); comma(t.one); comma(least); comma(mask); println();
+            if least == 0 { return; }
+        }
+    }
+}
+
+#[test]
+fn exhaustive_neighbourhood_controls() uses alloc {
+    let mut adj = [0u64;64];
+    // Empty and complete graphs on four vertices have a single bad
+    // assignment. Include mixed inputs where several four-sets overlap.
+    for n in 4usize..11 {
+        for i in 0usize..5 {
+            direct::from_mask(n,i as u64,&mut adj);
+            let fixed = circulant::known(direct::total(n,&adj));
+            let t = solve(n,&adj);
+            audit(n,&adj,&t);
+            let mut counts = [0u64;2];
+            for mask in 0u64..(1u64 << (n as u32)) {
+                let x = check(n,&adj,mask)-fixed;
+                if x < 2 { counts[x as usize] += 1; }
+            }
+            assert counts[0] == t.zero && counts[1] == t.one;
+            if n == 4 && (i == 0 || i == 3) { assert t.zero == 15 && t.one == 1; }
+            if t.zero > 0 { assert check(n,&adj,t.best) == fixed; }
+        }
+    }
+}

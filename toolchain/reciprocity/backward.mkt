@@ -1,0 +1,70 @@
+// Reverse line traversal over a regular file. The caller owns the handle.
+// The unread interval ends at the delimiter at base + end, exclusively.
+#[derive(Copy)]
+pub struct Reader {
+    pub n: usize,
+    base: usize,
+    filled: usize,
+    end: usize,
+    done: bool,
+    stamp: [u8; 64],
+    block: [u8; 32768],
+}
+
+fn fill(fd: i64, buf: &mut [u8], start: usize, count: usize, pos: usize) -> bool uses fs {
+    let mut got = 0usize;
+    while got < count {
+        let read = os_read_at(fd, &mut buf, start+got, count-got, pos+got);
+        if read <= 0 { return false; }
+        got += read as usize;
+    }
+    true
+}
+
+fn previous(fd: i64, r: &mut Reader) -> bool uses fs {
+    let count = if r.base < 32768 { r.base } else { 32768usize };
+    r.base -= count;
+    r.filled = count;
+    r.end = count;
+    fill(fd, &mut r.block, 0, count, r.base)
+}
+
+pub fn open(fd: i64) -> Option<Reader> uses fs {
+    let mut stamp = [0u8; 64];
+    if os_file_snapshot(fd, &mut stamp) != 64 { return None; }
+    // Word 3 is the unsigned little-endian file length.
+    let mut size = 0usize;
+    for j in 0usize..8 { size = size*256 + (stamp[31-j] as usize); }
+    if size == 0 { return None; }
+    let mut r = Reader { n: 0, base: size, filled: 0, end: 0, done: false,
+        stamp: stamp, block: [0u8; 32768] };
+    if !previous(fd, &mut r) { return None; }
+    r.end -= 1;
+    if r.block[r.end] != 10 { return None; }
+    Some(r)
+}
+
+pub fn next(fd: i64, r: &mut Reader, buf: &mut [u8]) -> Option<bool> uses fs {
+    r.n = 0;
+    if r.done { return Some(false); }
+    let stop = r.base + r.end;
+    while true {
+        while r.end > 0 && r.block[r.end-1] != 10 { r.end -= 1; }
+        if r.end > 0 || r.base == 0 { break; }
+        if !previous(fd, &mut r) { return None; }
+    }
+    let start = r.base + r.end;
+    r.n = if stop-start < buf.len() { stop-start } else { buf.len() };
+    let local = if r.n < r.filled-r.end { r.n } else { r.filled-r.end };
+    for j in 0usize..local { buf[j] = r.block[r.end+j]; }
+    // Re-read only the prefix bytes crossing a block boundary. Discarded
+    // bytes of long lines take neither a second pass nor extra storage.
+    if local < r.n && !fill(fd, &mut buf, local, r.n-local, start+local) { return None; }
+    if r.end > 0 { r.end -= 1; }
+    else {
+        let mut after = [0u8; 64];
+        if os_file_snapshot(fd, &mut after) != 64 || after != r.stamp { return None; }
+        r.done = true;
+    }
+    Some(true)
+}

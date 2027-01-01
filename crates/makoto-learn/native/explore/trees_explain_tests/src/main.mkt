@@ -1,0 +1,489 @@
+// Checks of `ml_trees_explain`. The program fits models on generated data, shuffles their
+// columns and draws their curves, and writes data, trees and results to `explained.txt` in the
+// directory named by argument 1. `verify.py` computes everything again from the trees.
+//
+// Without an argument the program prints a case for each kind of model, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_parts;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_trees;
+mod ml_trees_bins;
+mod ml_trees_boost;
+mod ml_trees_cart;
+mod ml_trees_cells;
+mod ml_trees_columns;
+mod ml_trees_config;
+mod ml_trees_curves;
+mod ml_trees_cut;
+mod ml_trees_fixed;
+mod ml_trees_forest;
+mod ml_trees_grow;
+mod ml_trees_leaves;
+mod ml_trees_loss;
+mod ml_trees_model;
+mod ml_trees_rounds;
+mod ml_trees_samples;
+mod ml_trees_scan;
+mod ml_trees_shuffle;
+mod ml_trees_table;
+mod ml_trees_tally;
+mod ml_trees_text;
+mod ml_trees_units;
+mod ml_trees_wide;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_trees::Tree;
+use ml_trees_boost::Boost;
+use ml_trees_config::boost_default;
+use ml_trees_curves::{grid_of, mean_curve, mean_surface, row_curves};
+use ml_trees_forest::{Forest, forest_default};
+use ml_trees_model::{Model, importance, predict};
+use ml_trees_samples::{fill_labels, fill_levels, fill_normals, fill_small, fill_uniform, pick};
+use ml_trees_shuffle::{Measure, Shuffled, shuffle_classes, shuffle_values};
+use ml_trees_text::{counts, floats, tree};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let done = run(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut b = Buffer::new();
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            for k in 0..300usize {
+                write_case(&mut b, k, false)?;
+            }
+            let text = b.finish()?;
+            let mut place = d;
+            ml_vec::extend(&mut place, "/explained.txt")?;
+            let n = write_file(&place, &text)?;
+            idle(&mut r)?;
+            refusals(&mut r)
+        }
+        Err(_) => {
+            for k in 0..3usize {
+                write_case(&mut b, k, true)?;
+            }
+            let text = b.finish()?;
+            print_bytes(&text);
+            refusals(&mut r)
+        }
+    }
+}
+
+// ---- Data ----
+
+struct Case {
+    x: Matrix,
+    /// The labels when `classes` is not zero, and the targets otherwise.
+    classes: usize,
+    labels: Vec<usize>,
+    y: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+fn case_of(seed: u64) -> Result<Case, Error>
+    uses alloc
+{
+    let mut r = seeded(seed +% 90000);
+    let a = pick(&mut r, 20);
+    let rows = 3 + (a % 20) as usize;
+    let b = pick(&mut r, 4);
+    let cols = 1 + (b % 4) as usize;
+    let mut x = zeros(rows, cols)?;
+    let g = pick(&mut r, 3);
+    if seed % 4 < 2 {
+        fill_levels(&mut x.data, cols, &mut r, if g == 0 { 1 } else { 0 });
+    } else {
+        fill_normals(&mut x.data, &mut r, g == 0);
+    }
+    let kinds = [0usize, 2, 3];
+    let k = pick(&mut r, 3);
+    let classes = kinds[(k % 3) as usize];
+    let mut labels = filled(rows, 0usize)?;
+    if classes > 0 {
+        fill_labels(&mut labels, classes, &mut r);
+    }
+    let mut y = filled(rows, 0.0)?;
+    fill_small(&mut y, &mut r, 6);
+    let mut weights: Vec<f64> = vec_new();
+    let v = pick(&mut r, 3);
+    if v == 0 {
+        weights = filled(rows, 0.0)?;
+        fill_uniform(&mut weights, &mut r);
+    }
+    Ok(Case { x: x, classes: classes, labels: labels, y: y, weights: weights })
+}
+
+fn a_tree(c: &Case) -> Result<Model, Error>
+    uses alloc
+{
+    let config = ml_trees_cart::tree_default();
+    let t = if c.classes > 0 {
+        ml_trees_cart::fit_classes(&c.x, &c.labels, c.classes, &c.weights, &config)?
+    } else {
+        ml_trees_cart::fit_values(&c.x, &c.y, &c.weights, &config)?
+    };
+    Ok(Model::Tree(t))
+}
+
+fn a_forest(c: &Case, r: &mut Rng) -> Result<Model, Error>
+    uses alloc
+{
+    let mut config = forest_default();
+    config.trees = 3;
+    let f = if c.classes > 0 {
+        ml_trees_forest::fit_classes(&c.x, &c.labels, c.classes, &c.weights, &config, &mut r)?
+    } else {
+        ml_trees_forest::fit_values(&c.x, &c.y, &c.weights, &config, &mut r)?
+    };
+    Ok(Model::Forest(f))
+}
+
+/// Growing takes the interpreter long, so there is little of it when `small`.
+fn a_boost(c: &Case, small: bool, r: &mut Rng) -> Result<Model, Error>
+    uses alloc
+{
+    let mut config = boost_default();
+    config.rounds = if small { 1 } else { 3 };
+    config.max_leaves = if small { 2 } else { 31 };
+    config.min_leaf = 1;
+    config.rate = 0.5;
+    let all: [usize; 0] = [];
+    let b = if c.classes > 0 {
+        ml_trees_boost::fit_classes(&c.x, &c.labels, c.classes, &c.weights, &all, &config, &mut r)?
+    } else {
+        ml_trees_boost::fit_values(&c.x, &c.y, &c.weights, &all, &config, &mut r)?
+    };
+    Ok(Model::Boost(b))
+}
+
+fn model_of(c: &Case, kind: usize, small: bool, r: &mut Rng) -> Result<Model, Error>
+    uses alloc
+{
+    if kind == 0 {
+        return a_tree(&c);
+    }
+    if kind == 1 {
+        return a_forest(&c, &mut r);
+    }
+    a_boost(&c, small, &mut r)
+}
+
+// ---- Cases as text ----
+
+fn put_trees(b: &mut Buffer, trees: &[Tree])
+    uses alloc
+{
+    for i in 0..trees.len() {
+        b.text("tree\n");
+        tree(&mut b, &trees[i]);
+    }
+}
+
+fn put_boost(b: &mut Buffer, m: &Boost)
+    uses alloc
+{
+    floats(&mut b, "start", &m.start);
+    put_trees(&mut b, &m.trees);
+}
+
+fn put_model(b: &mut Buffer, m: &Model)
+    uses alloc
+{
+    match m {
+        Model::Tree(t) => {
+            b.text("tree\n");
+            tree(&mut b, &t);
+        }
+        Model::Forest(f) => put_trees(&mut b, &f.trees),
+        Model::Boost(x) => put_boost(&mut b, &x),
+    }
+}
+
+fn shuffled(c: &Case, m: &Model, measure: usize, r: &mut Rng) -> Result<Shuffled, Error>
+    uses alloc
+{
+    if c.classes > 0 {
+        let kind = if measure == 0 { Measure::Wrong } else { Measure::LogLoss };
+        return shuffle_classes(&m, &c.x, &c.labels, &c.weights, kind, 3, &mut r);
+    }
+    let kind = if measure == 0 { Measure::Squared } else { Measure::Absolute };
+    shuffle_values(&m, &c.x, &c.y, &c.weights, kind, 3, &mut r)
+}
+
+fn write_case(b: &mut Buffer, k: usize, small: bool) -> Result<(), Error>
+    uses alloc
+{
+    let c = case_of(k as u64)?;
+    let kind = k % 3;
+    let measure = (k / 3) % 2;
+    let mut r = seeded(k as u64);
+    let m = model_of(&c, kind, small, &mut r)?;
+    b.text("case ");
+    b.uint(k as u64);
+    b.byte(10);
+    let points = 2 + k % 5;
+    let cols = c.x.cols;
+    if cols == 0 {
+        return Err(Error::Shape);
+    }
+    let feature = (k / 7) % cols;
+    let output = if c.classes > 0 { (k / 5) % c.classes } else { 0 };
+    let sizes = [c.x.rows, c.x.cols, c.classes, kind, measure, points, feature, output];
+    counts(&mut b, "sizes", &sizes);
+    b.text("seed ");
+    b.uint(k as u64 +% 1000);
+    b.byte(10);
+    floats(&mut b, "x", &c.x.data);
+    counts(&mut b, "labels", &c.labels);
+    floats(&mut b, "y", &c.y);
+    floats(&mut b, "weights", &c.weights);
+    let mut g = seeded(k as u64 +% 1000);
+    let s = shuffled(&c, &m, measure, &mut g)?;
+    let base = [s.base];
+    floats(&mut b, "base", &base);
+    floats(&mut b, "rises", &s.rises);
+    floats(&mut b, "mean", &s.mean);
+    floats(&mut b, "spread", &s.spread);
+    let share = importance(&m)?;
+    floats(&mut b, "importance", &share);
+    let p = predict(&m, &c.x)?;
+    floats(&mut b, "predicted", &p.data);
+    let mut grid = grid_of(&c.x, feature, points)?;
+    floats(&mut b, "grid", &grid);
+    push(&mut grid, NAN)?;
+    let curve = mean_curve(&m, &c.x, feature, &grid, &c.weights)?;
+    floats(&mut b, "curve", &curve.data);
+    let rows = row_curves(&m, &c.x, feature, &grid, output)?;
+    floats(&mut b, "rows_curve", &rows.data);
+    if cols > 1 {
+        let other = (feature + 1) % cols;
+        let more = grid_of(&c.x, other, 3)?;
+        let surface = mean_surface(&m, &c.x, feature, &grid, other, &more, output, &c.weights)?;
+        floats(&mut b, "surface", &surface.data);
+    }
+    put_model(&mut b, &m);
+    b.text("end\n");
+    Ok(())
+}
+
+// ---- Data with a known answer ----
+
+struct Known {
+    x: Matrix,
+    y: Vec<f64>,
+    labels: Vec<usize>,
+}
+
+/// `noise` times a uniform number, and 2 where the second column is above a half. The other
+/// three columns are idle.
+fn known(rows: usize, noise: f64, r: &mut Rng) -> Result<Known, Error>
+    uses alloc
+{
+    let mut x = zeros(rows, 4)?;
+    fill_uniform(&mut x.data, &mut r);
+    let mut y = filled(rows, 0.0)?;
+    let mut labels = filled(rows, 0usize)?;
+    respond(&x.data, noise, &mut y, &mut labels, &mut r);
+    Ok(Known { x: x, y: y, labels: labels })
+}
+
+fn respond(x: &[f64], noise: f64, y: &mut [f64], labels: &mut [usize], r: &mut Rng) {
+    for i in 0..y.len() {
+        let u = uniform(&mut r);
+        let at = (i as u128) * 4 + 1;
+        if at < x.len() as u128 {
+            let high = x[at as usize] > 0.5;
+            y[i] = noise * u + (if high { 2.0 } else { 0.0 });
+            if i < labels.len() {
+                labels[i] = if high { 1 } else { 0 };
+            }
+        }
+    }
+}
+
+/// The importance of the second column of four and the largest one of the others.
+fn apart(v: &[f64]) -> (f64, f64) {
+    let mut rest = 0.0;
+    let mut own = 0.0;
+    for j in 0..v.len() {
+        let a = f64_abs(v[j]);
+        if j % 4 == 1 {
+            own = a;
+        } else if a > rest {
+            rest = a;
+        }
+    }
+    (own, rest)
+}
+
+/// Whether each idle column has a mean rise of at most four standard deviations. When neither
+/// the response nor the other columns depend on a column, the new rows as they are come from the
+/// same distribution as shuffled ones. The error on them is then like that of one more shuffle.
+fn within_spread(s: &Shuffled) -> bool {
+    for j in 0..s.mean.len() {
+        if j % 4 != 1 && (j >= s.spread.len() || f64_abs(s.mean[j]) > 4.0 * s.spread[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn idle(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none: [f64; 0] = [];
+    let all: [usize; 0] = [];
+    let mut g = seeded(8);
+    // Without noise one split says everything, and the other columns are never used.
+    let clear = known(400, 0.0, &mut g)?;
+    let config = ml_trees_cart::tree_default();
+    let t = ml_trees_cart::fit_values(&clear.x, &clear.y, &none, &config)?;
+    let m = Model::Tree(t);
+    let gains = importance(&m)?;
+    let split = apart(&gains);
+    r.expect("idle columns have no importance at all in a tree", split.1 == 0.0);
+    let s = shuffle_values(&m, &clear.x, &clear.y, &none, Measure::Squared, 5, &mut g)?;
+    let rise = apart(&s.mean);
+    r.expect("nor by permutation", rise.1 == 0.0 && rise.0 > 1.0);
+    // The share of wrong classes after a shuffle is near one half.
+    let u = ml_trees_cart::fit_classes(&clear.x, &clear.labels, 2, &none, &config)?;
+    let w = Model::Tree(u);
+    let e = shuffle_classes(&w, &clear.x, &clear.labels, &none, Measure::Wrong, 20, &mut g)?;
+    let wrong = apart(&e.mean);
+    r.expect("half of the classes are wrong", f64_abs(wrong.0 - 0.5) < 0.03 && wrong.1 == 0.0);
+    // With noise a boosted model and a forest use every column. On new rows that is of no use.
+    let old_rows = known(1000, 1.0, &mut g)?;
+    let new_rows = known(1000, 1.0, &mut g)?;
+    let mut few = boost_default();
+    few.rounds = 40;
+    let b = ml_trees_boost::fit_values(&old_rows.x, &old_rows.y, &none, &all, &few, &mut g)?;
+    let boosted = Model::Boost(b);
+    let q = shuffle_values(
+        &boosted,
+        &new_rows.x,
+        &new_rows.y,
+        &none,
+        Measure::Squared,
+        30,
+        &mut g,
+    )?;
+    let far = apart(&q.mean);
+    print_pair("rise of the squared error by the column in use and by an idle one", far)?;
+    r.expect("a boosted model needs the second column only", far.0 > 1.5 && far.1 < 0.01);
+    let many = forest_default();
+    let f = ml_trees_forest::fit_values(&old_rows.x, &old_rows.y, &none, &many, &mut g)?;
+    let grown = Model::Forest(f);
+    let h = shuffle_values(&grown, &new_rows.x, &new_rows.y, &none, Measure::Squared, 30, &mut g)?;
+    let near = apart(&h.mean);
+    print_pair("the same for a forest", near)?;
+    r.expect("so does a forest", near.0 > 1.0 && near.1 < 0.01);
+    // The curve of the second column is a step of 2.
+    let grid = [0.25, 0.75];
+    let curve = mean_curve(&boosted, &new_rows.x, 1, &grid, &none)?;
+    let flat = mean_curve(&boosted, &new_rows.x, 0, &grid, &none)?;
+    r.expect("the curve is a step", f64_abs(rise_of(&curve) - 2.0) < 0.05);
+    r.expect("the curve of an idle column is flat", f64_abs(rise_of(&flat)) < 0.05);
+    r.expect("idle columns are within the spread", within_spread(&q) && within_spread(&h));
+    let sure = apart(&q.spread);
+    r.expect("the column in use is far outside", far.0 > 20.0 * sure.0);
+    Ok(())
+}
+
+/// The second row of a column less the first.
+fn rise_of(m: &Matrix) -> f64 {
+    if m.data.len() < 2 {
+        return NAN;
+    }
+    m.data[1] - m.data[0]
+}
+
+fn print_pair(name: &[u8], p: (f64, f64)) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Buffer::new();
+    t.text(&name);
+    t.text(", in millionths: ");
+    t.uint((p.0 * 1e6) as% u64);
+    t.byte(32);
+    t.uint((p.1 * 1e6) as% u64);
+    t.byte(10);
+    let text = t.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn no_shuffle(s: Result<Shuffled, Error>) -> bool {
+    match s {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn no_matrix(s: Result<Matrix, Error>) -> bool {
+    match s {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let c = case_of(1)?;
+    let m = a_tree(&c)?;
+    let none: [f64; 0] = [];
+    let mut g = seeded(1);
+    let short = [1.0];
+    let a = shuffle_values(&m, &c.x, &short, &none, Measure::Squared, 2, &mut g);
+    r.expect("few targets", no_shuffle(a));
+    let b = shuffle_values(&m, &c.x, &c.y, &none, Measure::Wrong, 2, &mut g);
+    r.expect("a measure for classes", no_shuffle(b));
+    let d = shuffle_values(&m, &c.x, &c.y, &none, Measure::Squared, 0, &mut g);
+    r.expect("no repeats", no_shuffle(d));
+    let e = mean_curve(&m, &c.x, c.x.cols, &short, &none);
+    r.expect("a column that is not there", no_matrix(e));
+    let f = row_curves(&m, &c.x, 0, &short, 9);
+    r.expect("an output that is not there", no_matrix(f));
+    let bad = match grid_of(&c.x, 0, 1) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a grid of one point", bad);
+    Ok(())
+}

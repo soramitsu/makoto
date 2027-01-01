@@ -1,0 +1,257 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+use arena::fail;
+use arena::chain;
+
+// The table of items. An item is found by its scope and its name. The scope
+// is the name of a module, or the item that a method or a trait member
+// belongs to. An exec function whose contract stands in the companion is one
+// item with two nodes.
+
+pub const KIND: usize = 0;
+pub const NODE: usize = 1;
+pub const CONTRACT: usize = 2;
+pub const MODULE: usize = 3;
+pub const NAME: usize = 4;
+pub const FLAGS: usize = 5;
+pub const OWNER: usize = 6;
+pub const LINK: usize = 7;
+pub const NEXT: usize = 8;
+pub const STATE: usize = 9;
+pub const GENERICS: usize = 10;
+pub const PARAMS: usize = 11;
+pub const RETURNS: usize = 12;
+pub const EFFECTS: usize = 13;
+pub const TYPE: usize = 14;
+pub const NUMBER: usize = 15;
+pub const SECTION: usize = 16;
+pub const MEMBERS: usize = 17;
+pub const MEMBER_LAST: usize = 18;
+pub const SCOPE: usize = 19;
+pub const VALUE: usize = 20;
+pub const TRAIT: usize = 21;
+pub const USES: usize = 22;
+// The vertex of the item in the graph of calls.
+pub const VERTEX: usize = 23;
+pub const ITEM_SIZE: usize = 24;
+
+fn bucket(m: &[usize], scope: usize, name: usize) -> usize {
+    let count: usize = global(&m, arena::ITEM_BUCKET_COUNT);
+    if count == 0 { return 0; }
+    let h: usize = (scope *% 1000003 +% name) *% 11400714819323198485;
+    return (h >> 24) % count;
+}
+
+pub fn find(m: &[usize], scope: usize, name: usize) -> usize {
+    if scope == 0 || name == 0 { return 0; }
+    let mut item: usize = get(&m, global(&m, arena::ITEM_BUCKETS), bucket(&m, scope, name));
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, item, SCOPE) == scope && get(&m, item, NAME) == name { return item; }
+        item = get(&m, item, LINK);
+    }
+    return 0;
+}
+
+// Whether a name of a module can stand in front of `::`. A function or a
+// constant cannot, so a module of the same name stays in reach.
+pub fn leads(m: &[usize], scope: usize, name: usize) -> bool {
+    let item: usize = find(&m, scope, name);
+    let kind: usize = get(&m, item, KIND);
+    return item != 0 && (kind == tree::STRUCT || kind == tree::ENUM || kind == tree::ALIAS || kind == tree::TRAIT);
+}
+
+// A new item. One without a name takes part in the list but in no lookup.
+pub fn add(m: &mut Vec<usize>, scope: usize, name: usize, node: usize) -> usize {
+    let made: usize = take(&mut m, ITEM_SIZE);
+    let table: usize = global(&m, arena::ITEM_BUCKETS);
+    let at: usize = bucket(&m, scope, name);
+    let first: usize = get(&m, table, at);
+    let number: usize = global(&m, arena::ITEM_COUNT) +% 1;
+    let kind: usize = tree::kind(&m, node);
+    put(&mut m, made, KIND, kind);
+    put(&mut m, made, NODE, node);
+    put(&mut m, made, NAME, name);
+    put(&mut m, made, SCOPE, scope);
+    put(&mut m, made, NUMBER, number);
+    if name != 0 {
+        put(&mut m, made, LINK, first);
+        put(&mut m, table, at, made);
+    }
+    set_global(&mut m, arena::ITEM_COUNT, number);
+    chain(&mut m, 32, arena::ITEMS, arena::ITEM_LAST, NEXT, made);
+    return made;
+}
+
+// Make an item found by another scope and name than those it was added with.
+pub fn place(m: &mut [usize], item: usize, scope: usize, name: usize) {
+    let table: usize = global(&m, arena::ITEM_BUCKETS);
+    let at: usize = bucket(&m, scope, name);
+    let first: usize = get(&m, table, at);
+    put(&mut m, item, SCOPE, scope);
+    put(&mut m, item, NAME, name);
+    put(&mut m, item, LINK, first);
+    put(&mut m, table, at, item);
+}
+
+// The names of the console are reserved. The module of the built-in items is
+// the only one that declares them.
+fn reserved(m: &[usize], name: usize) -> bool {
+    let core: usize = scanner::word_name(&m, words::CORE);
+    let item: usize = find(&m, core, name);
+    return item != 0 && get(&m, item, KIND) == tree::FN;
+}
+
+// An exec function may stand twice: once in the companion without a body and
+// once in the implementation without clauses.
+fn pair(m: &mut [usize], item: usize, node: usize, section: usize) {
+    let before: usize = get(&m, item, NODE);
+    let token: usize = get(&m, node, tree::AT);
+    let mut contract: usize = before;
+    let mut body: usize = node;
+    if section == 2 { contract = node; body = before; }
+    let functions: bool = tree::kind(&m, before) == tree::FN && tree::kind(&m, node) == tree::FN;
+    let apart: bool = get(&m, item, SECTION) != section && get(&m, item, CONTRACT) == 0;
+    let first_bare: bool = tree::has(get(&m, contract, tree::A), tree::CONTRACT_ONLY);
+    let second_bare: bool = tree::has(get(&m, body, tree::A), tree::CONTRACT_ONLY);
+    if !functions || !apart || !first_bare || second_bare {
+        fail(&mut m, faults::DUPLICATE, token);
+        return;
+    }
+    if tree::first(&m, tree::part(&m, body, tree::CLAUSES)) != 0 { tree::blame(&mut m, faults::OWN_CLAUSES, body); }
+    put(&mut m, node, tree::C, item);
+    put(&mut m, item, NODE, body);
+    put(&mut m, item, CONTRACT, contract);
+    put(&mut m, item, SECTION, 2);
+}
+
+// Which items a file of each kind may contain.
+fn placed(kind: usize, section: usize, bare: bool, core: bool) -> bool {
+    if core { return true; }
+    if section == 1 { return kind != tree::FN || !bare; }
+    if section == 3 { return kind == tree::LEMMA || kind == tree::SPEC_FN || kind == tree::USE; }
+    if kind == tree::FN { return bare; }
+    return kind != tree::LEMMA && kind != tree::MOD;
+}
+
+pub fn declare(m: &mut Vec<usize>, scope: usize, module: usize, section: usize, node: usize) -> usize {
+    let bare: bool = tree::has(get(&m, node, tree::A), tree::CONTRACT_ONLY);
+    let core: bool = module == scanner::word_name(&m, words::CORE);
+    if !placed(tree::kind(&m, node), section, bare, core) { tree::blame(&mut m, faults::PLACEMENT, node); return 0; }
+    return member(&mut m, scope, module, section, node);
+}
+
+// Declare a member of a trait or an implementation, or a placed item.
+pub fn member(m: &mut Vec<usize>, scope: usize, module: usize, section: usize, node: usize) -> usize {
+    let kind: usize = tree::kind(&m, node);
+    let flags: usize = get(&m, node, tree::A);
+    let token: usize = get(&m, node, tree::AT);
+    let core: bool = module == scanner::word_name(&m, words::CORE);
+    let mut name: usize = 0;
+    if kind != tree::IMPL && kind != tree::EXAMPLE { name = get(&m, node, tree::B); }
+    let before: usize = find(&m, scope, name);
+    if before != 0 { pair(&mut m, before, node, section); return before; }
+    if !core && scope == module && name != 0 && reserved(&m, name) { fail(&mut m, faults::DUPLICATE, token); }
+    let made: usize = add(&mut m, scope, name, node);
+    put(&mut m, made, MODULE, module);
+    put(&mut m, made, SECTION, section);
+    put(&mut m, made, FLAGS, flags);
+    put(&mut m, node, tree::C, made);
+    return made;
+}
+
+// Each imported name is an item of its own. VALUE is the module it is from.
+fn import(m: &mut Vec<usize>, module: usize, section: usize, node: usize) uses alloc {
+    let from: usize = get(&m, node, tree::A);
+    let mut child: usize = tree::first(&m, node);
+    let mut fuel: usize = 65536;
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, child, tree::A);
+        let before: usize = find(&m, module, name);
+        let again: bool = before != 0 && get(&m, before, KIND) == tree::USE && get(&m, before, VALUE) == from && get(&m, before, SECTION) != section;
+        if before != 0 && !again { tree::blame(&mut m, faults::DUPLICATE, child); }
+        if before == 0 {
+            let made: usize = add(&mut m, module, name, node);
+            put(&mut m, made, MODULE, module);
+            put(&mut m, made, SECTION, section);
+            put(&mut m, made, VALUE, from);
+        }
+        child = tree::next(&m, child);
+    }
+}
+
+fn section(m: &mut Vec<usize>, node: usize) uses alloc {
+    let module: usize = get(&m, node, tree::A);
+    let part: usize = get(&m, node, tree::B);
+    let mut child: usize = tree::first(&m, node);
+    let mut fuel: usize = m.len();
+    put(&mut m, module, scanner::MODULE, node);
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, child);
+        if kind == tree::USE { import(&mut m, module, part, child); }
+        else if kind == tree::MOD {
+            if part != 1 || module != scanner::word_name(&m, words::MAIN) { tree::blame(&mut m, faults::PLACEMENT, child); }
+        } else {
+            let made: usize = declare(&mut m, module, module, part, child);
+        }
+        child = tree::next(&m, child);
+    }
+}
+
+// Collect the items of every section of the program.
+pub fn collect(m: &mut Vec<usize>, program: usize) {
+    let table: usize = take(&mut m, 65536);
+    set_global(&mut m, arena::ITEM_BUCKETS, table);
+    set_global(&mut m, arena::ITEM_BUCKET_COUNT, 65536);
+    let mut child: usize = tree::first(&m, program);
+    let mut fuel: usize = m.len();
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        section(&mut m, child);
+        child = tree::next(&m, child);
+    }
+}
+
+// The item that a name stands for in a module: its own, an imported one, or a
+// built-in one. A companion sees only what companions define.
+pub fn lookup(m: &mut [usize], module: usize, section: usize, name: usize, token: usize) -> usize {
+    let mut item: usize = find(&m, module, name);
+    if item == 0 { return find(&m, scanner::word_name(&m, words::CORE), name); }
+    // An import serves all files of its module. What it names has to stand in
+    // a companion when a companion uses it.
+    if get(&m, item, KIND) != tree::USE {
+        if section == 2 && get(&m, item, SECTION) != 2 { fail(&mut m, faults::NOT_SPEC, token); }
+        return item;
+    }
+    let part1: usize = get(&m, item, VALUE);
+    item = outside(&mut m, module, section, part1, name, token);
+    return item;
+}
+
+// A public item of another module.
+pub fn outside(m: &mut [usize], module: usize, section: usize, from: usize, name: usize, token: usize) -> usize {
+    let item: usize = find(&m, from, name);
+    if item == 0 || get(&m, item, KIND) == tree::USE { fail(&mut m, faults::UNKNOWN, token); return 0; }
+    if module == from { return item; }
+    if !tree::has(get(&m, item, FLAGS), tree::PUBLIC) { fail(&mut m, faults::PRIVATE, token); }
+    if section == 2 && get(&m, item, SECTION) != 2 { fail(&mut m, faults::NOT_SPEC, token); }
+    return item;
+}
+
+pub fn is_module(m: &[usize], name: usize) -> bool {
+    return get(&m, name, scanner::MODULE) != 0;
+}

@@ -1,0 +1,104 @@
+; A slice of the archive replay, indexed by its starting row and its
+; exclusive end. The row operations are exactly those of MaLoop.
+(type JwFamily (-> BiI KsTable Prop))
+(def JwAdvance (-> MaTag MaTerms MaTerms JwFamily Prop)
+  (fn tag MaTag value MaTerms ty MaTerms P JwFamily
+    (Pi i BiI S KsTable U KsTable (-> (P i S)
+      (MaCall tag value ty i S) (MaUpdate tag value ty i S U) (P (BiS i) U)))))
+(def JwWalk (-> MaTag MaTerms MaTerms BiI BiI KsTable KsTable Prop)
+  (fn tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable
+    (Pi P JwFamily (-> (P r F) (JwAdvance tag value ty P) (P i T)))))
+(thm JwBegin
+  (Pi tag MaTag value MaTerms ty MaTerms r BiI F KsTable (JwWalk tag value ty r r F F))
+  (fn tag MaTag value MaTerms ty MaTerms r BiI F KsTable P JwFamily
+      base (P r F) next (JwAdvance tag value ty P) base))
+(thm JwStep
+  (Pi tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable S KsTable U KsTable
+    (-> (JwWalk tag value ty r i F S) (MaCall tag value ty i S) (MaUpdate tag value ty i S U)
+      (JwWalk tag value ty r (BiS i) F U)))
+  (fn tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable S KsTable U KsTable
+      prev (JwWalk tag value ty r i F S) call (MaCall tag value ty i S) update (MaUpdate tag value ty i S U)
+      P JwFamily base (P r F) next (JwAdvance tag value ty P)
+    (next i S U (prev P base next) call update)))
+(thm JwLength
+  (Pi tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable
+    (-> (JwWalk tag value ty r i F T) (BiLe r i)))
+  (fn tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable
+      loop (JwWalk tag value ty r i F T)
+    (loop (fn k BiI S KsTable (BiLe r k)) (BiSelf r)
+      (fn k BiI S KsTable U KsTable le (BiLe r k)
+          call (MaCall tag value ty k S) update (MaUpdate tag value ty k S U)
+        (BiNext r k le)))))
+(thm JwWalkLast
+  (Pi tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable P JwFamily
+    (-> (JwWalk tag value ty r i F T) (P r F)
+        (Pi k BiI S KsTable U KsTable
+          (-> (JwWalk tag value ty r k F S) (MaCall tag value ty k S)
+            (MaUpdate tag value ty k S U) (P (BiS k) U)))
+        (P i T)))
+  (fn tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable P JwFamily
+      loop (JwWalk tag value ty r i F T) base (P r F)
+      next (Pi k BiI S KsTable U KsTable (-> (JwWalk tag value ty r k F S)
+        (MaCall tag value ty k S) (MaUpdate tag value ty k S U) (P (BiS k) U)))
+    (let W (fn k BiI S KsTable (JwWalk tag value ty r k F S))
+      (right (W i T) (P i T)
+        (loop (fn k BiI S KsTable (And (W k S) (P k S)))
+          (pair (W r F) (P r F) (JwBegin tag value ty r F) base)
+          (fn k BiI S KsTable U KsTable ih (And (W k S) (P k S))
+              call (MaCall tag value ty k S) update (MaUpdate tag value ty k S U)
+            (let prev (left (W k S) (P k S) ih)
+              (pair (W (BiS k) U) (P (BiS k) U)
+                (JwStep tag value ty r k F S U prev call update)
+                (next k S U prev call update)))))))))
+
+; An empty slice cannot end with a successful step. Otherwise recover
+; the predecessor together with BOTH the check and the update of that row.
+(thm JwEmpty
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms r BiI F KsTable T KsTable
+    (-> (BiNat r) (JwWalk tag value ty r r F T) (Pi P MrPred (-> (P F) (P T))))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms r BiI F KsTable T KsTable
+      nat (BiNat r) loop (JwWalk tag value ty r r F T) P MrPred h (P F)
+    (JwWalkLast tag value ty r r F T (fn j BiI U KsTable (-> (BiEq j r) (P U))) loop
+      (fn eq (BiEq r r) h)
+      (fn k BiI S KsTable U KsTable prev (JwWalk tag value ty r k F S)
+          call (MaCall tag value ty k S) update (MaUpdate tag value ty k S U) eq (BiEq (BiS k) r)
+        (BiStrict inj sep r nat
+          (eq (BiLt r) (BiUp r k (JwLength tag value ty r k F S prev))) (P U)))
+      (BiRefl r))))
+(def JwPre (-> MaTag MaTerms MaTerms BiI BiI KsTable KsTable Prop)
+  (fn tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable
+    (Pi g Prop (-> (Pi S KsTable (-> (JwWalk tag value ty r i F S)
+      (MaCall tag value ty i S) (MaUpdate tag value ty i S T) g)) g))))
+(thm JwUndo
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable
+    (-> (BiNat r) (BiLe r i) (JwWalk tag value ty r (BiS i) F T)
+      (Pi g Prop (-> (Pi S KsTable (-> (JwWalk tag value ty r i F S)
+        (MaCall tag value ty i S) (MaUpdate tag value ty i S T) g)) g)))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable T KsTable
+      nat (BiNat r) le (BiLe r i) loop (JwWalk tag value ty r (BiS i) F T)
+    (JwWalkLast tag value ty r (BiS i) F T
+      (fn j BiI U KsTable (-> (BiEq j (BiS i)) (JwPre tag value ty r i F U))) loop
+      (fn eq (BiEq r (BiS i)) (BiStrict inj sep r nat
+        (BiSym r (BiS i) eq (BiLt r) (BiUp r i le)) (JwPre tag value ty r i F F)))
+      (fn k BiI S KsTable U KsTable prev (JwWalk tag value ty r k F S)
+          call (MaCall tag value ty k S) update (MaUpdate tag value ty k S U) eq (BiEq (BiS k) (BiS i))
+        (inj k i eq (fn j BiI (JwPre tag value ty r j F U))
+          (fn g Prop give (Pi A KsTable (-> (JwWalk tag value ty r k F A)
+                (MaCall tag value ty k A) (MaUpdate tag value ty k A U) g))
+            (give S prev call update))))
+      (BiRefl (BiS i)))))
+(thm JwMaUndo
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms r BiI F KsTable T KsTable
+    (-> (BiNat r) (BiLt BiZ r) (MaLoop tag value ty F (BiS r) T)
+      (Pi g Prop (-> (Pi S KsTable (-> (MaLoop tag value ty F r S)
+        (MaCall tag value ty r S) (MaUpdate tag value ty r S T) g)) g)))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms r BiI F KsTable T KsTable
+      nat (BiNat r) lt (BiLt BiZ r) loop (MaLoop tag value ty F (BiS r) T)
+    (JwUndo inj sep tag value ty MaOne r F T (BiNext BiZ BiZ (BiSelf BiZ)) lt loop)))
+(thm JwCompose
+  (Pi tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable S KsTable T KsTable
+    (-> (MaLoop tag value ty F r S) (JwWalk tag value ty r i S T) (MaLoop tag value ty F i T)))
+  (fn tag MaTag value MaTerms ty MaTerms r BiI i BiI F KsTable S KsTable T KsTable
+      init (MaLoop tag value ty F r S) rest (JwWalk tag value ty r i S T)
+      P JwFamily base (P MaOne F) next (JwAdvance tag value ty P)
+    (rest P (init P base next) next)))

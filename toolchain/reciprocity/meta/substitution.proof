@@ -1,0 +1,467 @@
+; Semantics for BiRow using the same ordered-pair environments and
+; set operations as KRead. Neither KReadSub nor a substitution axiom
+; occurs in the hypotheses. BiK chooses one of the three binder tags.
+(type BsQuote (-> BiT KT))
+(type BsKO (-> KT KT KT))
+(type BsVO (-> V (-> V V) V))
+(type BsNames (-> BiK BsKO))
+(type BsOps (-> BiK BsVO))
+(type BsEval (-> BiT V V))
+(def BsLet BsVO (fn x V f (-> V V) (f x)))
+(def BsTags (-> BsNames BsOps Prop)
+  (fn p BsNames f BsOps
+    (Pi k BiK P (-> BsKO BsVO Prop)
+      (-> (P KPi VProd) (P KLam VLam) (P KLet BsLet) (P (p k) (f k))))))
+(def BsEq (-> KT KT Prop)
+  (fn a KT b KT (Pi P (-> KT Prop) (-> (P a) (P b)))))
+(def BsTranslate (-> BsQuote BsNames Prop)
+  (fn q BsQuote p BsNames (Pi G Prop
+    (-> (-> (BsEq (q (BiB BiZ)) KTop)
+            (Pi n BiI (BsEq (q (BiB (BiS n))) (KUp (q (BiB n)))))
+            (Pi k BiK x BiT y BiT (BsEq (q (BiFork k BiStay x y)) (KApp (q x) (q y))))
+            (Pi k BiK x BiT y BiT (BsEq (q (BiFork k BiS x y)) (p k (q x) (q y))))
+            G) G))))
+(def BsRead (-> KRead Prop)
+  (fn e KRead (Pi G Prop
+    (-> (-> (KReadTop e) (KReadUp e) (KReadApp e) (KReadBin e KPi VProd)
+            (KReadBin e KLam VLam) (KReadLet e) G) G))))
+(def BsImage (-> KRead BsQuote BsEval)
+  (fn e KRead q BsQuote t BiT r V (e (q t) r)))
+(def BsBody (-> BsEval BiT V (-> V V))
+  (fn E BsEval t BiT r V x V (E t (VPair r x))))
+(def BsTop (-> BsEval Prop)
+  (fn E BsEval (Pi r V x V (VEq (E (BiB BiZ) (VPair r x)) x))))
+(def BsUp (-> BsEval Prop)
+  (fn E BsEval (Pi n BiI r V x V
+    (VEq (E (BiB (BiS n)) (VPair r x)) (E (BiB n) r)))))
+(def BsApp (-> BsEval Prop)
+  (fn E BsEval (Pi k BiK x BiT y BiT r V
+    (VEq (E (BiFork k BiStay x y) r) (VApp (E x r) (E y r))))))
+(def BsBind (-> BsEval BsOps Prop)
+  (fn E BsEval f BsOps (Pi k BiK x BiT y BiT r V
+    (VEq (E (BiFork k BiS x y) r) (f k (E x r) (BsBody E y r))))))
+(def BsModel (-> BsEval BsOps Prop)
+  (fn E BsEval f BsOps (Pi G Prop
+    (-> (-> (BsTop E) (BsUp E) (BsApp E) (BsBind E f) G) G))))
+(thm BsActs
+  (Pi e KRead q BsQuote p BsNames f BsOps
+    (-> (BsTags p f) (BsTranslate q p) (BsRead e) (BsModel (BsImage e q) f)))
+  (fn e KRead q BsQuote p BsNames f BsOps tags (BsTags p f) tr (BsTranslate q p) read (BsRead e)
+    (let E (BsImage e q)
+      (read (BsModel E f)
+        (fn top (KReadTop e) up (KReadUp e) app (KReadApp e)
+            prod (KReadBin e KPi VProd) lam (KReadBin e KLam VLam) zeta (KReadLet e)
+          (tr (BsModel E f)
+            (fn zero (BsEq (q (BiB BiZ)) KTop)
+                next (Pi n BiI (BsEq (q (BiB (BiS n))) (KUp (q (BiB n)))))
+                ap (Pi k BiK x BiT y BiT (BsEq (q (BiFork k BiStay x y)) (KApp (q x) (q y))))
+                bin (Pi k BiK x BiT y BiT (BsEq (q (BiFork k BiS x y)) (p k (q x) (q y))))
+                G Prop use (-> (BsTop E) (BsUp E) (BsApp E) (BsBind E f) G)
+              (use
+                (fn r V x V
+                  (zero (fn t KT (-> (VEq (e t (VPair r x)) x) (VEq (E (BiB BiZ) (VPair r x)) x)))
+                    (fn h (VEq (E (BiB BiZ) (VPair r x)) x) h) (top r x)))
+                (fn n BiI r V x V
+                  (let D (fn t KT (VEq (e t (VPair r x)) (E (BiB n) r)))
+                    (next n (fn t KT (-> (D t) (D (q (BiB (BiS n))))))
+                      (fn h (D (q (BiB (BiS n)))) h) (up (q (BiB n)) r x))))
+                (fn k BiK x BiT y BiT r V
+                  (let D (fn t KT (VEq (e t r) (VApp (E x r) (E y r))))
+                    (ap k x y (fn t KT (-> (D t) (D (q (BiFork k BiStay x y)))))
+                      (fn h (D (q (BiFork k BiStay x y))) h) (app (q x) (q y) r))))
+                (fn k BiK x BiT y BiT r V
+                  (let D (fn t KT (VEq (e t r) (f k (E x r) (BsBody E y r))))
+                    (bin k x y (fn t KT (-> (D t) (D (q (BiFork k BiS x y)))))
+                      (fn h (D (q (BiFork k BiS x y))) h)
+                      (tags k (KReadBin e) prod lam zeta (q x) (q y) r))))))))))))
+
+; Applications descend at the current stack. Other binary nodes push
+; an arbitrary semantic argument on the right. This covers let, whose
+; right child is evaluated at the left child's value.
+(def BsRespect (-> BsVO Prop)
+  (fn f BsVO (Pi A V B V u (-> V V) v (-> V V)
+    (-> (VEq A B) (Pi x V (VEq (u x) (v x))) (VEq (f A u) (f B v))))))
+(thm BsWeaken (Pi f BsVO (-> (KRespect f) (BsRespect f)))
+  (fn f BsVO h (KRespect f) A V B V u (-> V V) v (-> V V)
+      eq (VEq A B) same (Pi x V (VEq (u x) (v x)))
+    (h A B u v eq (fn x V m (mem x A) (same x)))))
+(thm BsLetCong (BsRespect BsLet)
+  (fn A V B V u (-> V V) v (-> V V) eq (VEq A B) same (Pi x V (VEq (u x) (v x)))
+    (VTrans (u A) (u B) (v B) (VCong u A B eq) (same B))))
+(thm BsTagsCong
+  (-> VTheory (Pi p BsNames f BsOps (-> (BsTags p f) (Pi k BiK (BsRespect (f k))))))
+  (fn th VTheory p BsNames f BsOps tags (BsTags p f) k BiK
+    (tags k (fn op BsKO a BsVO (BsRespect a))
+      (BsWeaken VProd (VProdCong th)) (BsWeaken VLam (VLamCong th)) BsLetCong)))
+(thm BsBridge (Pi x V a V b V y V (-> (VEq x a) (VEq y b) (VEq a b) (VEq x y)))
+  (fn x V a V b V y V h (VEq x a) g (VEq y b) same (VEq a b)
+    (VTrans x a y h (VTrans a b y same (VSym y b g)))))
+(def BsAtApp (-> BsEval BsEval Prop)
+  (fn E BsEval F BsEval
+    (Pi k BiK x BiT y BiT u BiT v BiT r V s V
+      (-> (VEq (E x r) (F u s)) (VEq (E y r) (F v s))
+          (VEq (E (BiFork k BiStay x y) r) (F (BiFork k BiStay u v) s))))))
+(def BsAtBinder (-> BsEval BsEval Prop)
+  (fn E BsEval F BsEval
+    (Pi k BiK x BiT y BiT u BiT v BiT r V s V
+      (-> (VEq (E x r) (F u s)) (Pi a V (VEq (E y (VPair r a)) (F v (VPair s a))))
+          (VEq (E (BiFork k BiS x y) r) (F (BiFork k BiS u v) s))))))
+(def BsBranches (-> BsEval BsEval Prop)
+  (fn E BsEval F BsEval (And (BsAtApp E F) (BsAtBinder E F))))
+(thm BsJoin
+  (-> VTheory
+    (Pi p BsNames f BsOps E BsEval F BsEval
+      (-> (BsTags p f) (BsModel E f) (BsModel F f) (BsBranches E F))))
+  (fn th VTheory p BsNames f BsOps E BsEval F BsEval tags (BsTags p f)
+      h (BsModel E f) g (BsModel F f)
+    (h (BsBranches E F)
+      (fn te (BsTop E) ue (BsUp E) ae (BsApp E) be (BsBind E f)
+        (g (BsBranches E F)
+          (fn tf (BsTop F) uf (BsUp F) af (BsApp F) bf (BsBind F f)
+            (pair (BsAtApp E F) (BsAtBinder E F)
+              (fn k BiK x BiT y BiT u BiT v BiT r V s V
+                  dx (VEq (E x r) (F u s)) dy (VEq (E y r) (F v s))
+                (BsBridge (E (BiFork k BiStay x y) r) (VApp (E x r) (E y r))
+                  (VApp (F u s) (F v s)) (F (BiFork k BiStay u v) s)
+                  (ae k x y r) (af k u v s)
+                  (VAppCong (E x r) (F u s) (E y r) (F v s) dx dy)))
+              (fn k BiK x BiT y BiT u BiT v BiT r V s V
+                  dx (VEq (E x r) (F u s)) dy (Pi a V (VEq (E y (VPair r a)) (F v (VPair s a))))
+                (BsBridge (E (BiFork k BiS x y) r) (f k (E x r) (BsBody E y r))
+                  (f k (F u s) (BsBody F v s)) (F (BiFork k BiS u v) s)
+                  (be k x y r) (bf k u v s)
+                  (BsTagsCong th p f tags k (E x r) (F u s) (BsBody E y r) (BsBody F v s) dx dy))))))))))
+
+(type BsRel (-> BiI V V Prop))
+(type BsShift (-> BiI BiI))
+(type BsLeaf (-> BiI BiI BiT Prop))
+(def BsLift (-> BsRel Prop)
+  (fn R BsRel (Pi j BiI r V s V x V
+    (-> (R j r s) (R (BiS j) (VPair r x) (VPair s x))))))
+(def BsTogether (-> BsEval BsEval BsRel BiI BiT BiT Prop)
+  (fn E BsEval F BsEval R BsRel d BiI t BiT u BiT
+    (Pi r V s V (-> (R d r s) (VEq (E t r) (F u s))))))
+(def BsOfShift (-> BsShift Prop)
+  (fn b BsShift (Pi P (-> BsShift Prop) (-> (P BiStay) (P BiS) (P b)))))
+(thm BsWhich (Pi b BsShift n BiI m BiI (-> (BiTrim b n m) (BsOfShift b)))
+  (fn b BsShift n BiI m BiI h (BiTrim b n m) P (-> BsShift Prop) a (P BiStay) u (P BiS)
+    (h (fn z BsShift i BiI j BiI (P z)) (fn k BiI a) u (fn k BiI u))))
+(thm BsCommute
+  (Pi b BsShift c BsShift d BiI
+    (-> (BsOfShift b) (BsOfShift c) (BiEq (b (c d)) (c (b d)))))
+  (fn b BsShift c BsShift d BiI h (BsOfShift b) g (BsOfShift c)
+    (h (fn w BsShift (BiEq (w (c d)) (c (w d))))
+       (BiRefl (c d))
+       (g (fn w BsShift (BiEq (BiS (w d)) (w (BiS d)))) (BiRefl (BiS d)) (BiRefl (BiS (BiS d)))))))
+(thm BsTogetherFork
+  (Pi E BsEval F BsEval R BsRel k BiK b BsShift d BiI x BiT y BiT u BiT v BiT
+    (-> (BsBranches E F) (BsLift R) (BsOfShift b)
+        (BsTogether E F R d x u) (BsTogether E F R (b d) y v)
+        (BsTogether E F R d (BiFork k b x y) (BiFork k b u v))))
+  (fn E BsEval F BsEval R BsRel k BiK b BsShift d BiI x BiT y BiT u BiT v BiT
+      branches (BsBranches E F) lift (BsLift R) shift (BsOfShift b)
+      hx (BsTogether E F R d x u)
+    (let P (BsTogether E F R)
+      (shift (fn a BsShift (-> (P (a d) y v) (P d (BiFork k a x y) (BiFork k a u v))))
+        (fn hy (P d y v) r V s V h (R d r s)
+          (left (BsAtApp E F) (BsAtBinder E F) branches k x y u v r s (hx r s h) (hy r s h)))
+        (fn hy (P (BiS d) y v) r V s V h (R d r s)
+          (right (BsAtApp E F) (BsAtBinder E F) branches k x y u v r s (hx r s h)
+            (fn a V (hy (VPair r a) (VPair s a) (lift d r s a h)))))))))
+
+; Generic simulation by structural induction on an input row. The left
+; and right stacks can differ. A relation on stacks must be preserved
+; by pushing one common value. c = BiS permits the one index which is
+; being discharged. c = BiStay is used for closing and weakening.
+(def BsInert (-> BsEval BsEval Prop)
+  (fn E BsEval F BsEval (Pi a BiA r V s V (VEq (E (BiAtom a) r) (F (BiAtom a) s)))))
+(def BsVar (-> BsEval BsEval BsRel BsLeaf Prop)
+  (fn E BsEval F BsEval R BsRel L BsLeaf
+    (Pi d BiI i BiI u BiT (-> (L d i u) (BsTogether E F R d (BiV i) u)))))
+(def BsIndex (-> BsEval BsEval BsRel BsShift BsLeaf Prop)
+  (fn E BsEval F BsEval R BsRel c BsShift B BsLeaf
+    (Pi d BiI i BiI u BiT
+      (-> (BiNat i) (BiLt i (c d)) (B d i u) (BsTogether E F R d (BiB i) u)))))
+(thm BsTransport
+  (-> BiKeys
+    (Pi E BsEval F BsEval R BsRel c BsShift L BsLeaf B BsLeaf
+      (-> (BsBranches E F) (BsInert E F) (BsLift R) (BsOfShift c)
+          (BsVar E F R L) (BsIndex E F R c B)
+          (Pi t BiT l BiI f BiI d BiI u BiT
+            (-> (BiRow t l f) (BiLe l (c d)) (BiRaw L B d t u) (BsTogether E F R d t u))))))
+  (fn keys BiKeys E BsEval F BsEval R BsRel c BsShift L BsLeaf B BsLeaf
+      branches (BsBranches E F) inert (BsInert E F) lift (BsLift R) clock (BsOfShift c)
+      var (BsVar E F R L) idx (BsIndex E F R c B) t BiT l BiI f BiI d BiI u BiT
+      row (BiRow t l f) le (BiLe l (c d))
+    (let D (BsTogether E F R)
+    (let P (fn x BiT n BiI g BiI
+              (Pi j BiI (-> (BiLe n (c j))
+                (Pi z BiT (-> (BiRaw L B j x z) (D j x z))))))
+      (row P
+        (fn a BiA j BiI h (BiLe BiZ (c j)) z BiT p (BiRaw L B j (BiAtom a) z)
+          (BiPeelA keys L B j a z p (D j (BiAtom a)) (fn r V s V rel (R j r s) (inert a r s))))
+        (fn i BiI hi (BiNat i) j BiI h (BiLe BiZ (c j)) z BiT p (BiRaw L B j (BiV i) z)
+          (var j i z (BiPeelV keys L B j i z p)))
+        (fn i BiI hi (BiNat i) j BiI h (BiLt i (c j)) z BiT p (BiRaw L B j (BiB i) z)
+          (idx j i z hi h (BiPeelB keys L B j i z p)))
+        (fn k BiK s BsShift x BiT y BiT n BiI m BiI r BiI v BiI w BiI b BiI g BiI
+            leftIH (P x n r) rightIH (P y m v) trim (BiTrim s m w)
+            mx (BiMax n w b) mf (BiMax r v g) j BiI h (BiLe b (c j))
+            z BiT p (BiRaw L B j (BiFork k s x y) z)
+          (BiPeelF keys L B j k s x y z p (D j (BiFork k s x y) z)
+            (fn x1 BiT y1 BiT p1 (BiRaw L B j x x1) p2 (BiRaw L B (s j) y y1)
+                eq (BiSame (BiFork k s x1 y1) z)
+              (eq (D j (BiFork k s x y))
+                (BsTogetherFork E F R k s j x y x1 y1 branches lift (BsWhich s m w trim)
+                  (leftIH j (BiTrans n b (c j) (BiLeftMax n w b mx) h) x1 p1)
+                  (rightIH (s j)
+                    (BsCommute s c j (BsWhich s m w trim) clock (BiLe m)
+                      (BiTrimLe s m w (c j) trim (BiTrans w b (c j) (BiRightMax n w b mx) h)))
+                    y1 p2))))))
+        d le u)))))
+
+(def BsStack (-> BsEval Prop) (fn E BsEval (And (BsTop E) (BsUp E))))
+(thm BsStackOf
+  (Pi E BsEval f BsOps (-> (BsModel E f) (BsStack E)))
+  (fn E BsEval f BsOps h (BsModel E f)
+    (h (BsStack E) (fn t (BsTop E) u (BsUp E) a (BsApp E) b (BsBind E f)
+      (pair (BsTop E) (BsUp E) t u)))))
+(def BsWindow (-> BsEval BsEval BsRel)
+  (fn E BsEval F BsEval d BiI r V s V
+    (Pi i BiI (-> (BiNat i) (BiLt i d) (VEq (E (BiB i) r) (F (BiB i) s))))))
+(thm BsBlank
+  (-> BiSep (Pi E BsEval F BsEval r V s V (BsWindow E F BiZ r s)))
+  (fn sep BiSep E BsEval F BsEval r V s V i BiI hi (BiNat i) lt (BiLt i BiZ)
+    (sep i (BiZeroOnly sep (BiS i) lt) (VEq (E (BiB i) r) (F (BiB i) s)))))
+(thm BsOrdinal
+  (Pi i BiI (-> (BiNat i)
+    (Pi P (-> BiI Prop) (-> (P BiZ) (Pi j BiI (-> (BiNat j) (P (BiS j)))) (P i)))))
+  (fn i BiI hi (BiNat i) P (-> BiI Prop) zero (P BiZ) next (Pi j BiI (-> (BiNat j) (P (BiS j))))
+    (right (BiNat i) (P i)
+      (hi (fn j BiI (And (BiNat j) (P j)))
+        (pair (BiNat BiZ) (P BiZ) (BiSelf BiZ) zero)
+        (fn j BiI ih (And (BiNat j) (P j))
+          (let hj (left (BiNat j) (P j) ih)
+            (pair (BiNat (BiS j)) (P (BiS j)) (BiNext BiZ j hj) (next j hj))))))))
+(thm BsPushWindow
+  (-> BiInj (Pi E BsEval F BsEval (-> (BsStack E) (BsStack F) (BsLift (BsWindow E F)))))
+  (fn inj BiInj E BsEval F BsEval he (BsStack E) hf (BsStack F)
+      d BiI r V s V x V old (BsWindow E F d r s) i BiI hi (BiNat i)
+    (let p (VPair r x) (let q (VPair s x)
+      (BsOrdinal i hi
+        (fn j BiI (-> (BiLt j (BiS d)) (VEq (E (BiB j) p) (F (BiB j) q))))
+        (fn z (BiLt BiZ (BiS d))
+          (BsBridge (E (BiB BiZ) p) x x (F (BiB BiZ) q)
+            (left (BsTop E) (BsUp E) he r x) (left (BsTop F) (BsUp F) hf s x) (VRefl x)))
+        (fn j BiI hj (BiNat j) lt (BiLt (BiS j) (BiS d))
+          (BsBridge (E (BiB (BiS j)) p) (E (BiB j) r) (F (BiB j) s) (F (BiB (BiS j)) q)
+            (right (BsTop E) (BsUp E) he j r x) (right (BsTop F) (BsUp F) hf j s x)
+            (old j hj (BiDown inj (BiS j) d lt)))))))))
+(thm BsNoEdit
+  (Pi d BiI t BiT (-> (BiScoped d t) (BiRaw (BiKeep BiV) (BiKeep BiB) d t t)))
+  (fn d BiI t BiT h (BiScoped d t)
+    (let L (BiKeep BiV) (let B (BiKeep BiB)
+      (h (fn j BiI a BiT (BiRaw L B j a a))
+        (BiRawAtom L B)
+        (fn j BiI i BiI (BiRawVar L B j i (BiV i) (BiId (BiV i))))
+        (fn j BiI i BiI lt (BiLt i j) (BiRawIdx L B j i (BiB i) (BiId (BiB i))))
+        (fn j BiI k BiK s BsShift x BiT y BiT (BiRawFork L B j k s x y x y)))))))
+(def BsLocals (-> BsEval Prop)
+  (fn E BsEval (Pi i BiI r V s V (VEq (E (BiV i) r) (E (BiV i) s)))))
+(thm BsStableVar
+  (Pi E BsEval R BsRel (-> (BsLocals E) (BsVar E E R (BiKeep BiV))))
+  (fn E BsEval R BsRel loc (BsLocals E) d BiI i BiI u BiT same (BiSame (BiV i) u)
+    (same (BsTogether E E R d (BiV i))
+      (fn r V s V h (R d r s) (loc i r s)))))
+(thm BsStableIndex
+  (Pi E BsEval (BsIndex E E (BsWindow E E) BiStay (BiKeep BiB)))
+  (fn E BsEval d BiI i BiI u BiT hi (BiNat i) lt (BiLt i d) same (BiSame (BiB i) u)
+    (same (BsTogether E E (BsWindow E E) d (BiB i))
+      (fn r V s V h (BsWindow E E d r s) (h i hi lt)))))
+(thm BsStay (BsOfShift BiStay)
+  (fn P (-> BsShift Prop) a (P BiStay) b (P BiS) a))
+(thm BsEnter (BsOfShift BiS)
+  (fn P (-> BsShift Prop) a (P BiStay) b (P BiS) b))
+(thm BsClosed
+  (-> BiInj BiSep BiKeys
+    (Pi E BsEval (-> (BsBranches E E) (BsInert E E) (BsStack E) (BsLocals E)
+      (Pi a BiT g BiI (-> (BiRow a BiZ g) (Pi r V s V (VEq (E a r) (E a s))))))))
+  (fn inj BiInj sep BiSep keys BiKeys E BsEval join (BsBranches E E) inert (BsInert E E)
+      stack (BsStack E) loc (BsLocals E) a BiT g BiI row (BiRow a BiZ g) r V s V
+    (BsTransport keys E E (BsWindow E E) BiStay (BiKeep BiV) (BiKeep BiB)
+      join inert (BsPushWindow inj E E stack stack) BsStay
+      (BsStableVar E (BsWindow E E) loc) (BsStableIndex E)
+      a BiZ g BiZ a row (BiSelf BiZ)
+      (BsNoEdit BiZ a (BiBound a BiZ g BiZ row (BiSelf BiZ)))
+      r s (BsBlank sep E E r s))))
+
+; At depth d, slots below d agree. Slot d in the source stack contains
+; the value of the replacing argument. BiRow a BiZ g guarantees this
+; value is stable when traversing deeper binders.
+(def BsGap (-> BsEval BiT BsRel)
+  (fn E BsEval a BiT d BiI r V s V
+    (And (BsWindow E E d r s) (VEq (E (BiB d) r) (E a s)))))
+(thm BsPushGap
+  (-> BiInj (Pi E BsEval a BiT
+    (-> (BsStack E) (Pi r V s V (VEq (E a r) (E a s))) (BsLift (BsGap E a)))))
+  (fn inj BiInj E BsEval a BiT stack (BsStack E) stable (Pi r V s V (VEq (E a r) (E a s)))
+      d BiI r V s V x V h (BsGap E a d r s)
+    (let p (VPair r x) (let q (VPair s x)
+      (h (BsGap E a (BiS d) p q)
+        (fn win (BsWindow E E d r s) slot (VEq (E (BiB d) r) (E a s))
+          (pair (BsWindow E E (BiS d) p q) (VEq (E (BiB (BiS d)) p) (E a q))
+            (BsPushWindow inj E E stack stack d r s x win)
+            (VTrans (E (BiB (BiS d)) p) (E (BiB d) r) (E a q)
+              (right (BsTop E) (BsUp E) stack d r x)
+              (VTrans (E (BiB d) r) (E a s) (E a q) slot (stable s q))))))))))
+(thm BsReadIndex
+  (-> BiInj (Pi E BsEval a BiT (BsIndex E E (BsGap E a) BiS (BiRead a))))
+  (fn inj BiInj E BsEval a BiT d BiI i BiI u BiT hi (BiNat i) lt (BiLt i (BiS d))
+      edit (BiRead a d i u) r V s V h (BsGap E a d r s)
+    (h (VEq (E (BiB i) r) (E u s))
+      (fn win (BsWindow E E d r s) slot (VEq (E (BiB d) r) (E a s))
+        (let D (fn y BiT (VEq (E (BiB i) r) (E y s)))
+          (edit (D u)
+            (fn eq (BiEq i d) hit (BiSame a u)
+              (hit D ((BiSym i d eq) (fn j BiI (VEq (E (BiB j) r) (E a s))) slot)))
+            (fn ne (BiNe i d) miss (BiSame (BiB i) u)
+              (miss D (win i hi (BiDropOuter inj i d lt ne))))))))))
+(thm BsOpenDeep
+  (-> BiInj BiSep BiKeys
+    (Pi E BsEval (-> (BsBranches E E) (BsInert E E) (BsStack E) (BsLocals E)
+      (Pi a BiT g BiI t BiT l BiI f BiI d BiI u BiT
+        (-> (BiRow a BiZ g) (BiRow t l f) (BiLe l (BiS d)) (BiRunOpen a d t u)
+            (BsTogether E E (BsGap E a) d t u))))))
+  (fn inj BiInj sep BiSep keys BiKeys E BsEval join (BsBranches E E) inert (BsInert E E)
+      stack (BsStack E) loc (BsLocals E) a BiT g BiI t BiT l BiI f BiI d BiI u BiT
+      arg (BiRow a BiZ g) row (BiRow t l f) le (BiLe l (BiS d)) run (BiRunOpen a d t u)
+    (BsTransport keys E E (BsGap E a) BiS (BiKeep BiV) (BiRead a)
+      join inert (BsPushGap inj E a stack (BsClosed inj sep keys E join inert stack loc a g arg))
+      BsEnter (BsStableVar E (BsGap E a) loc) (BsReadIndex inj E a)
+      t l f d u row le (BiOpenRefines inj sep a d t u run))))
+(thm BsSubstitute
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi p BsNames f BsOps E BsEval
+      (-> (BsTags p f) (BsModel E f) (BsInert E E) (BsLocals E)
+        (Pi t BiT l BiI b BiI a BiT g BiI u BiT
+          (-> (BiRow t l b) (BiLe l (BiS BiZ)) (BiRow a BiZ g) (BiRunOpen a BiZ t u)
+              (Pi r V (VEq (E u r) (E t (VPair r (E a r))))))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys p BsNames f BsOps E BsEval tags (BsTags p f)
+      model (BsModel E f) inert (BsInert E E) loc (BsLocals E)
+      t BiT l BiI b BiI a BiT g BiI u BiT row (BiRow t l b) le (BiLe l (BiS BiZ))
+      arg (BiRow a BiZ g) run (BiRunOpen a BiZ t u) r V
+    (let stack (BsStackOf E f model)
+    (let s (VPair r (E a r))
+      (VSym (E t s) (E u r)
+        (BsOpenDeep inj sep keys E (BsJoin th p f E E tags model model) inert stack loc
+          a g t l b BiZ u arg row le run s r
+          (pair (BsWindow E E BiZ s r) (VEq (E (BiB BiZ) s) (E a r))
+            (BsBlank sep E E s r) (left (BsTop E) (BsUp E) stack r (E a r)))))))))
+; The same equation as KReadSub, with the output witnessed by the
+; successful implementation graph instead of a primitive KSub node.
+(thm BsReadSub
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi p BsNames f BsOps e KRead q BsQuote
+      (-> (BsTags p f) (BsTranslate q p) (BsRead e)
+          (BsInert (BsImage e q) (BsImage e q)) (BsLocals (BsImage e q))
+        (Pi t BiT l BiI b BiI a BiT g BiI u BiT
+          (-> (BiRow t l b) (BiLe l (BiS BiZ)) (BiRow a BiZ g) (BiRunOpen a BiZ t u)
+              (Pi r V (VEq (e (q u) r) (KBody e (q t) r (e (q a) r)))))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys p BsNames f BsOps e KRead q BsQuote
+      tags (BsTags p f) tr (BsTranslate q p) read (BsRead e)
+    (BsSubstitute th inj sep keys p f (BsImage e q) tags (BsActs e q p f tags tr read))))
+
+; For abstraction the semantic environments may interpret the chosen
+; local differently. The input local denotes x, while the target bound
+; index at the current depth denotes x. There is no requirement on the
+; target's interpretation of the local itself.
+(def BsExcept (-> BsEval BsEval BiI Prop)
+  (fn E BsEval F BsEval z BiI (Pi i BiI (-> (BiNe i z)
+    (Pi r V s V (VEq (E (BiV i) r) (F (BiV i) s)))))))
+(def BsChosen (-> BsEval BiI V Prop)
+  (fn E BsEval z BiI x V (Pi r V (VEq (E (BiV z) r) x))))
+(def BsHole (-> BsEval BsEval V BsRel)
+  (fn E BsEval F BsEval x V d BiI r V s V
+    (And (BsWindow E F d r s) (VEq (F (BiB d) s) x))))
+(thm BsPushHole
+  (-> BiInj (Pi E BsEval F BsEval x V
+    (-> (BsStack E) (BsStack F) (BsLift (BsHole E F x)))))
+  (fn inj BiInj E BsEval F BsEval x V he (BsStack E) hf (BsStack F)
+      d BiI r V s V a V h (BsHole E F x d r s)
+    (let p (VPair r a) (let q (VPair s a)
+      (h (BsHole E F x (BiS d) p q)
+        (fn win (BsWindow E F d r s) slot (VEq (F (BiB d) s) x)
+          (pair (BsWindow E F (BiS d) p q) (VEq (F (BiB (BiS d)) q) x)
+            (BsPushWindow inj E F he hf d r s a win)
+            (VTrans (F (BiB (BiS d)) q) (F (BiB d) s) x
+              (right (BsTop F) (BsUp F) hf d s a) slot))))))))
+(thm BsWriteVar
+  (Pi E BsEval F BsEval z BiI x V
+    (-> (BsExcept E F z) (BsChosen E z x) (BsVar E F (BsHole E F x) (BiWrite z))))
+  (fn E BsEval F BsEval z BiI x V rest (BsExcept E F z) chosen (BsChosen E z x)
+      d BiI i BiI u BiT edit (BiWrite z d i u) r V s V h (BsHole E F x d r s)
+    (let D (fn y BiT (VEq (E (BiV i) r) (F y s)))
+      (edit (D u)
+        (fn eq (BiEq i z) hit (BiSame (BiB d) u)
+          (hit D
+            (VTrans (E (BiV i) r) x (F (BiB d) s)
+              ((BiSym i z eq) (fn j BiI (VEq (E (BiV j) r) x)) (chosen r))
+              (VSym (F (BiB d) s) x
+                (right (BsWindow E F d r s) (VEq (F (BiB d) s) x) h)))))
+        (fn ne (BiNe i z) miss (BiSame (BiV i) u)
+          (miss D (rest i ne r s)))))))
+(thm BsWriteIndex
+  (Pi E BsEval F BsEval x V (BsIndex E F (BsHole E F x) BiStay (BiKeep BiB)))
+  (fn E BsEval F BsEval x V d BiI i BiI u BiT hi (BiNat i) lt (BiLt i d)
+      same (BiSame (BiB i) u)
+    (same (BsTogether E F (BsHole E F x) d (BiB i))
+      (fn r V s V h (BsHole E F x d r s)
+        (left (BsWindow E F d r s) (VEq (F (BiB d) s) x) h i hi lt)))))
+(thm BsCloseDeep
+  (-> BiInj BiSep BiKeys
+    (Pi E BsEval F BsEval z BiI x V
+      (-> (BsBranches E F) (BsInert E F) (BsStack E) (BsStack F)
+          (BsExcept E F z) (BsChosen E z x)
+        (Pi t BiT l BiI f BiI d BiI u BiT
+          (-> (BiRow t l f) (BiLe l d) (BiRunClose z d t u)
+              (BsTogether E F (BsHole E F x) d t u))))))
+  (fn inj BiInj sep BiSep keys BiKeys E BsEval F BsEval z BiI x V
+      join (BsBranches E F) inert (BsInert E F) he (BsStack E) hf (BsStack F)
+      rest (BsExcept E F z) chosen (BsChosen E z x)
+      t BiT l BiI f BiI d BiI u BiT row (BiRow t l f) le (BiLe l d) run (BiRunClose z d t u)
+    (BsTransport keys E F (BsHole E F x) BiStay (BiWrite z) (BiKeep BiB)
+      join inert (BsPushHole inj E F x he hf) BsStay
+      (BsWriteVar E F z x rest chosen) (BsWriteIndex E F x)
+      t l f d u row le (BiCloseRefines inj sep z d t u run))))
+(thm BsAbstract
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi p BsNames f BsOps E BsEval F BsEval z BiI x V
+      (-> (BsTags p f) (BsModel E f) (BsModel F f) (BsInert E F)
+          (BsExcept E F z) (BsChosen E z x)
+        (Pi t BiT b BiI u BiT
+          (-> (BiRow t BiZ b) (BiRunClose z BiZ t u)
+              (Pi r V (VEq (E t r) (F u (VPair r x)))))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys p BsNames f BsOps E BsEval F BsEval z BiI x V
+      tags (BsTags p f) he (BsModel E f) hf (BsModel F f)
+      inert (BsInert E F) rest (BsExcept E F z) chosen (BsChosen E z x)
+      t BiT b BiI u BiT row (BiRow t BiZ b) run (BiRunClose z BiZ t u) r V
+    (let stack (BsStackOf F f hf)
+    (let s (VPair r x)
+      (BsCloseDeep inj sep keys E F z x (BsJoin th p f E F tags he hf)
+        inert (BsStackOf E f he) stack rest chosen t BiZ b BiZ u row (BiSelf BiZ) run r s
+        (pair (BsWindow E F BiZ r s) (VEq (F (BiB BiZ) s) x)
+          (BsBlank sep E F r s) (left (BsTop F) (BsUp F) stack r x)))))))
+(thm BsReadClose
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi p BsNames f BsOps e KRead g KRead q BsQuote w BsQuote z BiI x V
+      (-> (BsTags p f) (BsTranslate q p) (BsTranslate w p) (BsRead e) (BsRead g)
+          (BsInert (BsImage e q) (BsImage g w))
+          (BsExcept (BsImage e q) (BsImage g w) z) (BsChosen (BsImage e q) z x)
+        (Pi t BiT b BiI u BiT
+          (-> (BiRow t BiZ b) (BiRunClose z BiZ t u)
+              (Pi r V (VEq (e (q t) r) (KBody g (w u) r x))))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys p BsNames f BsOps
+      e KRead g KRead q BsQuote w BsQuote z BiI x V tags (BsTags p f)
+      tr (BsTranslate q p) tw (BsTranslate w p) he (BsRead e) hg (BsRead g)
+    (BsAbstract th inj sep keys p f (BsImage e q) (BsImage g w) z x tags
+      (BsActs e q p f tags tr he) (BsActs g w p f tags tw hg))))

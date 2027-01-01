@@ -1,14 +1,24 @@
 #!/bin/sh
-# Run inside the private tree prepared by Makoto. Cargo also needs to
-# discover the targets of the other members in the frozen workspace.
+# Run the scheduler of toolchain/interp on the recorded test program.
+#   observe.sh NEW_DIRECTORY
+# The directory gets the program as tasks.json and the transcript as
+# observed. COOPERATIVE_OBSERVER names a built observer. Without it this
+# script builds one with makoto-seed from MAKOTO_TOOLS.
 set -eu
-for member in crates/*; do
-    if [ ! -d "$member/src" ]; then cp -R "$1/$member/src" "$member/src"; fi
-done
-export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
-export CARGO_TARGET_DIR="$PWD"/target MAKOTO_TASK_TRANSCRIPT="$PWD"/observed MAKOTO_TASK_PROGRAM="$PWD"/tasks.json
-cargo test --locked --offline --quiet --jobs 2 -p makoto-interp --lib -- \
-    --exact sched::cooperative_probe::cooperative_observations >test.log 2>&1 ||
-    { tail -c 2500 test.log >&2; exit 1; }
-grep -q '1 passed; 0 failed' test.log
-echo 'Rust observer passed'
+[ "$#" = 1 ] || { echo 'usage: observe.sh NEW_DIRECTORY' >&2; exit 2; }
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+mkdir -p "$(dirname "$1")"
+mkdir "$1"
+out=$(CDPATH='' cd -- "$1" && pwd -P)
+observer=${COOPERATIVE_OBSERVER:-}
+if [ -z "$observer" ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    tools=${MAKOTO_TOOLS:-$here/../../../target/toolchain}
+    observer=$tmp/task-observer
+    sh "$here/observer/build.sh" "$tools/makoto-seed" "$observer" >&2
+fi
+"$observer" "$here/observer/tasks.json" "$here/observer/lock.json" "$out/observed"
+cp "$here/observer/tasks.json" "$out/tasks.json"
+echo 'Makoto observer passed'

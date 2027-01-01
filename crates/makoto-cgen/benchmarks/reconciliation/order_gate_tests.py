@@ -53,8 +53,11 @@ class Scores(unittest.TestCase):
 
 
 class Replay(unittest.TestCase):
-    """Stub the binaries, keeping both timing readers, manifests and reports."""
-    transcript = b"fixture\n"*10
+    """Write synthetic studies. Keep the block reader, manifests and reports.
+
+    The separate chain reader is a compiled program with its own tests. Its
+    stub binds each report to the exact trial bytes.
+    """
 
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -66,18 +69,15 @@ class Replay(unittest.TestCase):
                 (matched, "boundaries", lambda root, build: {}),
                 (matched, "image", lambda folder, build: matched.mixes.digest(folder/"measure")),
                 (matched.mixes, "PREFIXES", sha256(b"").hexdigest()),
-                (matched.timing, "SELF_CHECK", sha256(self.transcript).hexdigest()),
-                (matched.timing, "totals", lambda: (0,)*7),
-                (matched.subprocess, "run", self.emit)]:
+                (matched, "check_timing", lambda folder, info: {
+                    "samples": info["samples"], "trials": matched.mixes.digest(folder/"trials.csv")})]:
             mock = patch.object(obj, name, value)
             mock.start()
             self.addCleanup(mock.stop)
 
-    def emit(self, args, *, cwd, stdout):
-        """Generate unique clock tuples, including a distinct Rust receipts arm."""
-        n = int(args[1])
+    def emit(self, cwd, n):
+        """Generate unique clock tuples, including a distinct receipts arm."""
         chain = cwd.name != "slices"
-        self.assertEqual(args[2:], ["trials.csv"] if chain else [])
         rows = [stats.CHAIN_HEADER if chain else stats.MIX_HEADER]
         orders = stats.CHAIN if chain else stats.SLICE
         for mix in (["chain"] if chain else stats.MIXES):
@@ -93,27 +93,31 @@ class Replay(unittest.TestCase):
                     rows.append(f"{mix},{i+1},{order},{m},{r},{t},{2*t}")
         csv = ("\n".join(rows)+"\n").encode("ascii")
         (cwd/"trials.csv").write_bytes(csv)
-        if chain:
-            timing = matched.timing
-            wall, cpu = timing.trials(csv, n, True)
-            lines = [f"{n} samples x 1000000 receipts, 65535 rows per full chunk",
-                     f"all seven totals agree: {timing.totals()}"]
-            timing.summarize("wall", wall, lines)
-            lines.append("Thread CPU time (diagnostic only)")
-            timing.summarize("thread CPU", cpu, lines)
-            output = self.transcript + ("\n".join(lines)+"\n").encode("ascii")
-        else:
+        output = b"fixture\n"
+        if not chain:
             (cwd/"prefixes.csv").write_bytes(b"")
             output = "".join(f"{mix} {n} pairs, 16 batches per arm, all snapshots agree\n"
                              for mix in stats.MIXES).encode("ascii")
-        return matched.subprocess.CompletedProcess(args, 0, output)
+        (cwd/"measurement.log").write_bytes(output)
+
+    def trial(self, folder, image, samples):
+        folder.mkdir()
+        self.emit(folder, samples)
+        info = dict(format=1, samples=samples, thread_cpu=True, image=image,
+                    files=matched.room_chain.files(folder, ("trials.csv", "measurement.log")), exit=0)
+        matched.mixes.write(folder/"manifest.json", info)
+        read = matched.mixes.summarize if folder.name == "slices" else matched.check_timing
+        matched.mixes.write(folder/"report.json", read(folder, samples if folder.name == "slices" else info))
 
     def build(self, root, samples=120):
         for driver in ("slices", "chain"):
             path = root/driver
             path.mkdir(parents=True)
             (path/"measure").write_text(root.name+driver)
-        matched.collect(root, samples=samples)
+        for run in matched.room_chain.RUNS:
+            (root/run).mkdir()
+            for label, driver in (("slices", "slices"), ("chain_first", "chain"), ("chain_repeat", "chain")):
+                self.trial(root/run/label, matched.mixes.digest(root/driver/"measure"), samples)
 
     def test_long_study_passes(self):
         self.build(self.one, 600)

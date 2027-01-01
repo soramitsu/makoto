@@ -1,0 +1,349 @@
+// Checks of `ml_model_lasso`.
+//
+// The program prints small problems with everything that the package says about them.
+// `verify.py` computes the conditions of the minimum and the minimum itself exactly.
+//
+// Without an argument only the first problems are printed, few enough for the interpreter.
+
+mod lasso_show;
+mod ml_check;
+mod ml_cholesky;
+mod ml_error;
+mod ml_exp;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_model_descent;
+mod ml_model_frame;
+mod ml_model_lasso;
+mod ml_model_row;
+mod ml_model_search;
+mod ml_model_standard;
+mod ml_model_statistics;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sum;
+mod ml_vec;
+mod ml_vector;
+
+use lasso_show::show;
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_model_lasso::{Options, Path, defaults, fit_at, path};
+use ml_random::{Rng, below, seeded};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 8];
+    let given = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // -2 stands for a missing argument.
+    let done = all(&mut r, given != -2);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    small(1)?;
+    orthogonal()?;
+    if full {
+        for seed in 2..5u64 {
+            small(seed)?;
+        }
+        more()?;
+        hard()?;
+        large(&mut r)?;
+        refusals(&mut r)?;
+    }
+    Ok(())
+}
+
+fn mixed(alpha: f64, count: usize) -> Options {
+    let mut o = defaults();
+    o.alpha = alpha;
+    o.count = count;
+    o
+}
+
+fn plain(alpha: f64, count: usize) -> Options {
+    let mut o = mixed(alpha, count);
+    o.standardize = false;
+    o
+}
+
+// Data
+
+/// Whole numbers from -9 to 9 beside a column of ones.
+fn fill_design(a: &mut [f64], n: usize, p: usize, g: &mut Rng)
+    requires a.len() == n * p
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        for j in 0..p
+            invariant a.len() == n * p
+        {
+            let d = below(&mut g, 19);
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            a[i * p + j] = if j == 0 { 1.0 } else { d as% f64 - 9.0 };
+        }
+    }
+}
+
+fn design(n: usize, p: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(n, p)?;
+    if is_valid(&x) {
+        fill_design(&mut x.data, n, p, &mut g);
+    }
+    Ok(x)
+}
+
+/// The first columns with factors 2, -1, 1/2, .. plus digits.
+fn respond(a: &[f64], n: usize, p: usize, active: usize, g: &mut Rng, y: &mut [f64])
+    requires a.len() == n * p && y.len() == n
+    ensures y.len() == old(y).len()
+{
+    for i in 0..n
+        invariant y.len() == n
+    {
+        let mut u = 3.0;
+        let mut c = 2.0;
+        for j in 0..p {
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            if j > 0 && j <= active {
+                u = u + c * a[i * p + j];
+                c = -0.5 * c;
+            }
+        }
+        let d = below(&mut g, 13);
+        y[i] = u + d as% f64 - 6.0;
+    }
+}
+
+fn response(x: &Matrix, active: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut y = filled(x.rows, 0.0)?;
+    if is_valid(&x) {
+        respond(&x.data, x.rows, x.cols, active, &mut g, &mut y);
+    }
+    Ok(y)
+}
+
+/// Weights from 0 to 1 in quarters.
+fn quarters(out: &mut [f64], g: &mut Rng) {
+    for i in 0..out.len() {
+        let v = below(&mut g, 5);
+        out[i] = 0.25 * v as% f64;
+    }
+}
+
+/// Column `j` becomes `c` times column `k` plus `d` times column `l`.
+fn mix(a: &mut Matrix, j: usize, c: f64, k: usize, d: f64, l: usize) {
+    for i in 0..a.rows {
+        if is_valid(&a) && i < a.rows && j < a.cols && k < a.cols && l < a.cols {
+            let v = c * ml_matrix::at(&a, i, k) + d * ml_matrix::at(&a, i, l);
+            ml_matrix::put(&mut a, i, j, v);
+        }
+    }
+}
+
+// Problems
+
+fn small(seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed);
+    let none: Vec<f64> = vec_new();
+    let x = design(12, 4, &mut g)?;
+    let y = response(&x, 2, &mut g)?;
+    show("lasso", seed, &x, &y, &none, &none, mixed(1.0, 6))?;
+    show("net", seed, &x, &y, &none, &none, mixed(0.5, 5))?;
+    show("plain", seed, &x, &y, &none, &none, plain(1.0, 5))?;
+    let mut w = filled(12, 0.0)?;
+    quarters(&mut w, &mut g);
+    show("weighted", seed, &x, &y, &w, &none, mixed(0.75, 5))
+}
+
+/// Columns of 1 and -1 that are orthogonal to each other and to the ones: column `j` of row `i`
+/// is negative when `i & j` has an odd number of bits.
+fn signs(a: &mut Matrix) {
+    for i in 0..a.rows {
+        for j in 0..a.cols {
+            let mut v = 1.0;
+            for bit in 0..5u32 {
+                if (i >> bit) & 1 == 1 && (j >> bit) & 1 == 1 {
+                    v = -v;
+                }
+            }
+            if is_valid(&a) && i < a.rows && j < a.cols {
+                ml_matrix::put(&mut a, i, j, v);
+            }
+        }
+    }
+}
+
+fn orthogonal() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(9);
+    let none: Vec<f64> = vec_new();
+    let mut x = zeros(16, 8)?;
+    signs(&mut x);
+    let mut y = response(&x, 5, &mut g)?;
+    show("orthogonal", 0, &x, &y, &none, &none, mixed(1.0, 6))?;
+    show("orthogonal", 1, &x, &y, &none, &none, plain(0.5, 6))?;
+    mix(&mut x, 3, 0.1, 3, 0.0, 3);
+    mix(&mut x, 5, 7.0, 5, 0.0, 5);
+    ml_vector::scale(0.3, &mut y);
+    show("orthogonal", 2, &x, &y, &none, &none, mixed(1.0, 6))
+}
+
+fn more() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(20);
+    let none: Vec<f64> = vec_new();
+    let x = design(30, 9, &mut g)?;
+    let y = response(&x, 4, &mut g)?;
+    show("wider", 0, &x, &y, &none, &none, mixed(1.0, 20))?;
+    show("wider", 1, &x, &y, &none, &none, mixed(0.1, 10))?;
+    // Least squares, and the penalty of ridge regression alone.
+    let list = [2.0, 0.5, 0.0];
+    show("listed", 0, &x, &y, &none, &list, mixed(1.0, 0))?;
+    show("listed", 1, &x, &y, &none, &list, mixed(0.0, 0))?;
+    let rising = [0.0, 0.1, 1.0, 100.0];
+    show("listed", 2, &x, &y, &none, &rising, mixed(0.5, 0))?;
+    // More columns than rows.
+    let wide = design(10, 25, &mut g)?;
+    let z = response(&wide, 3, &mut g)?;
+    show("wide", 0, &wide, &z, &none, &none, mixed(1.0, 12))?;
+    show("wide", 1, &wide, &z, &none, &none, mixed(0.5, 8))?;
+    show("wide", 2, &wide, &z, &none, &none, plain(0.9, 8))?;
+    // A design without a constant column.
+    let mut bare = design(14, 4, &mut g)?;
+    mix(&mut bare, 0, 1.0, 1, 1.0, 2);
+    mix(&mut bare, 3, 1.0, 3, 0.5, 0);
+    let v = response(&bare, 3, &mut g)?;
+    show("bare", 0, &bare, &v, &none, &none, mixed(1.0, 6))?;
+    show("bare", 1, &bare, &v, &none, &none, plain(0.5, 6))
+}
+
+fn hard() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(30);
+    let none: Vec<f64> = vec_new();
+    // A second constant column, a column of zeros, and a column that appears twice.
+    let mut x = design(12, 7, &mut g)?;
+    mix(&mut x, 2, 3.0, 0, 0.0, 0);
+    mix(&mut x, 4, 0.0, 0, 0.0, 0);
+    let y = response(&x, 1, &mut g)?;
+    show("constant", 0, &x, &y, &none, &none, mixed(1.0, 6))?;
+    mix(&mut x, 6, 1.0, 1, 0.0, 1);
+    show("twice", 0, &x, &y, &none, &none, mixed(0.5, 6))?;
+    show("twice", 1, &x, &y, &none, &none, mixed(1.0, 6))?;
+    // Nearly the same column twice: the second differs by a thousandth.
+    let mut near = design(16, 5, &mut g)?;
+    mix(&mut near, 3, 1.0, 1, 0.0009765625, 2);
+    let z = response(&near, 3, &mut g)?;
+    show("near", 0, &near, &z, &none, &none, mixed(1.0, 10))?;
+    // Units far apart, and responses of very different sizes.
+    let mut units = design(12, 4, &mut g)?;
+    let mut v = response(&units, 3, &mut g)?;
+    mix(&mut units, 1, 1.1e-30, 1, 0.0, 1);
+    mix(&mut units, 2, 1.7e40, 2, 0.0, 2);
+    show("units", 0, &units, &v, &none, &none, mixed(1.0, 6))?;
+    ml_vector::scale(1.3e-150, &mut v);
+    show("units", 1, &units, &v, &none, &none, mixed(0.5, 6))?;
+    // A response that the constant fits, one observation, and a constant alone.
+    let level = filled(12, 2.5)?;
+    show("level", 0, &units, &level, &none, &none, mixed(1.0, 3))?;
+    let one = design(1, 3, &mut g)?;
+    let two = [4.0];
+    show("one_row", 0, &one, &two, &none, &none, mixed(1.0, 3))?;
+    let ones = design(6, 1, &mut g)?;
+    let u = response(&ones, 0, &mut g)?;
+    show("ones", 0, &ones, &u, &none, &none, mixed(1.0, 3))
+}
+
+// Larger problems, checked by what the package says about itself
+
+fn worst(f: &Path) -> f64 {
+    let mut most = 0.0;
+    for i in 0..f.violations.len() {
+        let v = f.violations[i];
+        most = if v > most || v != v { v } else { most };
+    }
+    most
+}
+
+fn large(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(40);
+    let none: Vec<f64> = vec_new();
+    let x = design(500, 60, &mut g)?;
+    let y = response(&x, 10, &mut g)?;
+    let o = defaults();
+    let f = path(&x, &y, &none, &o)?;
+    r.expect("a path of 100 values", worst(&f) < 1.0e-13);
+    let wide = design(60, 500, &mut g)?;
+    let z = response(&wide, 10, &mut g)?;
+    let h = path(&wide, &z, &none, &o)?;
+    r.expect("a path with more columns than rows", worst(&h) < 1.0e-13);
+    Ok(())
+}
+
+fn refused(f: Result<Path, Error>, want: Error) -> bool {
+    match f {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(50);
+    let none: Vec<f64> = vec_new();
+    let x = design(40, 20, &mut g)?;
+    let y = response(&x, 6, &mut g)?;
+    let list = [0.1];
+    let less = [-0.1];
+    let o = defaults();
+    r.expect("a negative lambda", refused(fit_at(&x, &y, &none, &less, &o), Error::Domain));
+    let zero = mixed(0.0, 10);
+    r.expect("a path for alpha 0", refused(path(&x, &y, &none, &zero), Error::Domain));
+    let two = mixed(2.0, 10);
+    r.expect("alpha above 1", refused(path(&x, &y, &none, &two), Error::Domain));
+    r.expect("a short response", refused(path(&x, &list, &none, &o), Error::Shape));
+    let mut never = o;
+    never.limit = 0;
+    let f = fit_at(&x, &y, &none, &list, &never)?;
+    r.expect("no sweep does not converge", f.converged.len() == 1 && !f.converged[0]);
+    Ok(())
+}

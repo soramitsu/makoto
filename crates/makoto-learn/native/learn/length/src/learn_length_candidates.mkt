@@ -1,0 +1,320 @@
+use learn_failure::{plain, put, refuse};
+use learn_length_gate::MAX_COPIES;
+use ml_error::Error;
+use ml_sort::{argsort, sort};
+
+/// Two different counts with the number of positions below the split of every input, and the
+/// thresholds from `low` to `high` that give those numbers.
+struct Split {
+    below: u8,
+    above: u8,
+    positions: Vec<usize>,
+    low: i64,
+    high: i64,
+}
+
+fn wide(rows: &[Vec<u8>], channels: usize) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].len() != channels {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every input has few enough rows, all of the given width.
+fn shaped(counts: &[usize], labels: &[Vec<Vec<u8>>], channels: usize) -> bool
+    ensures result ==> labels.len() == counts.len()
+{
+    if channels == 0 || channels > 8 || labels.len() != counts.len() {
+        return false;
+    }
+    for i in 0..labels.len() {
+        if i < counts.len() {
+            if labels[i].len() > 4 *% counts[i] || !wide(&labels[i], channels) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether every position gives `copies` rows.
+fn constant(counts: &[usize], labels: &[Vec<Vec<u8>>], copies: u8) -> bool {
+    for i in 0..labels.len() {
+        if i < counts.len() {
+            if labels[i].len() != counts[i] *% (copies as usize) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The number of positions below the split for one input, if there is one.
+///
+/// For a and b copies on the two sides, an input with n positions and y rows
+/// needs k = (y - b*n)/(a - b) positions below the split.
+fn position(count: usize, rows: usize, below: u8, above: u8) -> Option<usize> {
+    let a: i64 = below as i64;
+    let b: i64 = above as i64;
+    if a == b {
+        return None;
+    }
+    let up: bool = a > b;
+    let slope: i64 = if up { a - b } else { b - a };
+    // Both numbers are at most four times 262144.
+    let total: i64 = (rows as% i64) -% b *% (count as% i64);
+    let part: i64 = if up { total } else { 0 -% total };
+    if slope <= 0 || part < 0 {
+        return None;
+    }
+    let k: i64 = part / slope;
+    if part % slope != 0 || k > (count as% i64) {
+        return None;
+    }
+    Some(k as% usize)
+}
+
+/// The positions below the split for every input. `None` when an input has none, or when one
+/// side is empty everywhere. A split with an unobserved side adds no evidence to a constant.
+fn positions(counts: &[usize], labels: &[Vec<Vec<u8>>], below: u8, above: u8) -> Result<
+    Option<Vec<usize>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut some = false;
+    let mut all = true;
+    for i in 0..labels.len() {
+        if i < counts.len() {
+            match position(counts[i], labels[i].len(), below, above) {
+                Some(k) => {
+                    some = some || k != 0;
+                    all = all && k == counts[i];
+                    put(&mut out, k)?;
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    if all || !some {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+/// Append a constant gate or a split for one pair of counts.
+fn consider(
+    gates: &mut Vec<Gate>,
+    splits: &mut Vec<Split>,
+    counts: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    below: u8,
+    above: u8,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if below == above {
+        if constant(&counts, &labels, below) {
+            put(&mut gates, Gate { feature: 0, threshold: 0, below: below, above: above })?;
+        }
+        return Ok(());
+    }
+    match positions(&counts, &labels, below, above)? {
+        Some(k) => put(
+            &mut splits,
+            Split { below: below, above: above, positions: k, low: 0, high: 0 },
+        ),
+        None => Ok(()),
+    }
+}
+
+/// The values of one feature at `count` positions from `start` on, in ascending order.
+fn ordered(table: &[i64], start: usize, count: usize, features: usize, feature: usize) -> Result<
+    Vec<i64>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for j in 0..count {
+        let p: usize = (start +% j) *% features +% feature;
+        if p < table.len() {
+            put(&mut out, table[p])?;
+        }
+    }
+    let done = sort(&mut out);
+    match done {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(plain(e));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether no split has a threshold left.
+fn closed(splits: &[Split]) -> bool {
+    for s in 0..splits.len() {
+        if splits[s].low <= splits[s].high {
+            return false;
+        }
+    }
+    true
+}
+
+/// Narrow the thresholds of every split to those that divide input `i` as it needs. Tied feature
+/// values cannot be split apart.
+fn narrow(splits: &mut [Split], sorted: &[i64], i: usize) {
+    for s in 0..splits.len() {
+        if i < splits[s].positions.len() {
+            let k: usize = splits[s].positions[i];
+            if k > 0 && k <= sorted.len() {
+                let least: i64 = sorted[k - 1] +% 1;
+                if least > splits[s].low {
+                    splits[s].low = least;
+                }
+            }
+            if k < sorted.len() {
+                if sorted[k] < splits[s].high {
+                    splits[s].high = sorted[k];
+                }
+            }
+        }
+    }
+}
+
+fn open(splits: &mut [Split]) {
+    for s in 0..splits.len() {
+        splits[s].low = i64::MIN;
+        splits[s].high = i64::MAX;
+    }
+}
+
+/// Intersect the allowed intervals of one feature across all inputs, and append the gates.
+fn intersect(
+    gates: &mut Vec<Gate>,
+    splits: &mut [Split],
+    counts: &[usize],
+    table: &[i64],
+    features: usize,
+    feature: usize,
+) -> Result<(), Failure>
+    uses alloc
+{
+    open(&mut splits);
+    let mut start: usize = 0;
+    for i in 0..counts.len() {
+        if closed(&splits) {
+            break;
+        }
+        let sorted = ordered(&table, start, counts[i], features, feature)?;
+        narrow(&mut splits, &sorted, i);
+        start = start +% counts[i];
+    }
+    for s in 0..splits.len() {
+        if splits[s].low <= splits[s].high {
+            let gate = Gate {
+                feature: feature,
+                threshold: splits[s].low,
+                below: splits[s].below,
+                above: splits[s].above,
+            };
+            put(&mut gates, gate)?;
+        }
+    }
+    Ok(())
+}
+
+/// Constant gates come first, then those with fewer copies, then lower features.
+fn key(g: Gate) -> u64 {
+    let most: u8 = if g.above > g.below { g.above } else { g.below };
+    let split: u64 = if g.below != g.above { 1 } else { 0 };
+    // A feature is below 16 and a count at most 4.
+    ((split *% 16 +% (most as u64)) *% 16 +% (g.feature as% u64)) *% 16 +% (g.below as u64)
+}
+
+fn total(counts: &[usize]) -> usize {
+    let mut sum: usize = 0;
+    for i in 0..counts.len() {
+        sum = sum +% counts[i];
+    }
+    sum
+}
+
+/// Limit simultaneous ambiguities on large inputs. Every returned rule
+/// still satisfies the length constraint on the entire training set.
+fn limit(positions: usize) -> usize {
+    if positions == 0 {
+        return 32;
+    }
+    let n: usize = 1048576 / positions;
+    if n < 4 { 4 } else if n > 32 { 32 } else { n }
+}
+
+/// The first `count` gates in the order of their keys.
+fn simplest(gates: &[Gate], count: usize) -> Result<Vec<Gate>, Failure>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..gates.len() {
+        put(&mut keys, key(gates[i]))?;
+    }
+    match argsort(&keys) {
+        Ok(order) => picked(&gates, &order, count),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+fn picked(gates: &[Gate], order: &[usize], count: usize) -> Result<Vec<Gate>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Gate> = vec_new();
+    for k in 0..order.len() {
+        let p: usize = order[k];
+        if k < count && p < gates.len() {
+            put(&mut out, gates[p])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn candidates(
+    counts: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    features: usize,
+    channels: usize,
+    table: &[i64],
+) -> Result<Vec<Gate>, Failure> {
+    if !shaped(&counts, &labels, channels) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected one row sequence per input, 1..=8 output channels and at most four rows per node",
+            ),
+        );
+    }
+    let mut gates: Vec<Gate> = vec_new();
+    let mut splits: Vec<Split> = vec_new();
+    for below in 0..MAX_COPIES + 1 {
+        for above in 0..MAX_COPIES + 1 {
+            consider(&mut gates, &mut splits, &counts, &labels, below, above)?;
+        }
+    }
+    for feature in 0..features {
+        intersect(&mut gates, &mut splits, &counts, &table, features, feature)?;
+    }
+    if gates.len() == 0 {
+        return Err(
+            refuse(
+                Error::Domain,
+                "no single feature threshold with 0..=4 copies fits every output length",
+            ),
+        );
+    }
+    simplest(&gates, limit(total(&counts)))
+}

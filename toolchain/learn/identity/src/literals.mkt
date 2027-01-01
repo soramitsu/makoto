@@ -1,0 +1,217 @@
+// A loan of a constant binds its entire typed value. Discover the types
+// of fields and payloads in declaration order, even when names disappear.
+use ids::Table;
+use ids::comma;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_value::array_offsets;
+use std::json_value::same;
+
+fn integer(d: &[u8], ty: usize, p: usize) -> Option<()> uses alloc {
+    if is_value(&d,ty,b"\"BigInt\"") || is_value(&d,ty,b"\"BigUint\"") {
+        return big(&d,p,is_value(&d,ty,b"\"BigUint\""));
+    }
+    machine(&d,field(&d,ty,b"Int"),p)
+}
+
+fn big(d: &[u8], p: usize, unsigned: bool) -> Option<()> uses alloc {
+    let text = std::json_value::string(&d,p)?;
+    if !std::decimal::is_canonical_integer(&text) || (unsigned && text[0] == 45) { return None; }
+    Some(())
+}
+
+fn machine(d: &[u8], kind: usize, p: usize) -> Option<()> uses alloc {
+    if !ids::word(&d,kind) { return None; }
+    let text = std::json_value::string(&d,p)?;
+    if !std::decimal::is_canonical_integer(&text) { return None; }
+    let negative = text[0] == 45;
+    let signed = d[kind+1] == 73;
+    if negative && !signed { return None; }
+    let start = if negative { 1usize } else { 0usize };
+    let value = std::decimal::parse_u128(&text[start..text.len()])?;
+    let width = if is_value(&d,kind,b"\"Usize\"") { 64u32 } else {
+        let end = std::json::end(&d,kind);
+        let n = std::decimal::parse_u64(&d[kind+2..end-1])?;
+        n as u32
+    };
+    let mask = u128::MAX >> (128u32-width);
+    let high = if signed { mask >> 1 } else { mask };
+    if value > high && !(negative && value == high+1) { return None; }
+    Some(())
+}
+
+// Inline constants and borrowed definitions must follow the same integer
+// rules. Validate the complete payload before including it in the model.
+pub fn operand(d: &[u8], p: usize) -> Option<()> uses alloc {
+    if is_value(&d,p,b"\"Unit\"") { return Some(()); }
+    let k = only_member(&d,p)?;
+    if is_value(&d,k.key,b"\"Bool\"") {
+        let _flag = std::json_value::boolean(&d,k.value)?;
+        return Some(());
+    }
+    if is_value(&d,k.key,b"\"Bytes\"") {
+        let bytes = array_offsets(&d,k.value)?;
+        for i in 0usize..bytes.len() {
+            if std::json_value::unsigned(&d,bytes[i])? > 255 { return None; }
+        }
+        return Some(());
+    }
+    let fields = std::json_value::member_offsets(&d,k.value)?;
+    if fields.len() != 2 { return None; }
+    let n = field(&d,k.value,b"value");
+    if is_value(&d,k.key,b"\"Int\"") { return machine(&d,field(&d,k.value,b"ty"),n); }
+    if !is_value(&d,k.key,b"\"BigInt\"") { return None; }
+    let unsigned = std::json_value::boolean(&d,field(&d,k.value,b"unsigned"))?;
+    big(&d,n,unsigned)
+}
+
+// Resolve all refinement layers before checking the coerced value.
+fn base(d: &[u8], ty: usize, t: &Table) -> Option<usize> {
+    let mut p = ty;
+    for i in 0usize..t.offsets.len()+1 {
+        let slot = field(&d,p,b"Refined");
+        if slot == d.len() {
+            if p == ty || p >= d.len() { return None; }
+            return Some(p);
+        }
+        let id = ids::index(&d,slot)?;
+        if id >= t.offsets.len() { return None; }
+        p = field(&d,field(&d,t.offsets[id],b"Refine"),b"base");
+    }
+    None
+}
+
+fn payload(d: &[u8], def: usize, index: usize) -> Option<Vec<usize>> uses alloc {
+    let variants = array_offsets(&d,field(&d,def,b"variants"))?;
+    if index >= variants.len() { return None; }
+    let table = field(&d,def,b"payloads");
+    if table == d.len() || is_value(&d,table,b"[]") {
+        let empty: Vec<usize> = vec_new();
+        return Some(empty);
+    }
+    let rows = array_offsets(&d,table)?;
+    if rows.len() != variants.len() { return None; }
+    array_offsets(&d,rows[index])
+}
+
+fn literal(d: &[u8], p: usize, expected: usize, t: &mut Table, out: &mut Writer, depth: usize)
+    -> Option<()> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let ty = field(&d,p,b"ty");
+    if !same(&d,ty,expected) { return None; }
+    put(&mut out,b"{\"ty\":");
+    layout::ty(&d,ty,&mut t,&mut out,512)?;
+    put(&mut out,b",");
+    ids::span(&mut out);
+    put(&mut out,b",\"kind\":");
+    let kind = field(&d,p,b"kind");
+    if is_value(&d,kind,b"\"Unit\"") {
+        if !is_value(&d,ty,b"\"Unit\"") { return None; }
+        put(&mut out,b"\"Unit\"");
+    } else if is_value(&d,kind,b"\"None\"") {
+        if field(&d,ty,b"Option") == d.len() { return None; }
+        put(&mut out,b"\"None\"");
+    } else {
+        let m = only_member(&d,kind)?;
+        let a = m.value;
+        put(&mut out,&d[kind..a]);
+        if is_value(&d,m.key,b"\"Int\"") {
+            integer(&d,ty,a)?;
+            std::byte_writer::put_json(&mut out,&d,a)?;
+        } else if is_value(&d,m.key,b"\"Bool\"") {
+            if !is_value(&d,ty,b"\"Bool\"") { return None; }
+            let value = std::json_value::boolean(&d,a)?;
+            if value { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        } else if is_value(&d,m.key,b"\"Some\"") {
+            literal(&d,a,field(&d,ty,b"Option"),&mut t,&mut out,depth-1)?;
+        } else if is_value(&d,m.key,b"\"Coerce\"") {
+            let inner = base(&d,ty,&t)?;
+            literal(&d,a,inner,&mut t,&mut out,depth-1)?;
+        } else if is_value(&d,m.key,b"\"Array\"") || is_value(&d,m.key,b"\"Repeat\"") {
+            let pair = array_offsets(&d,field(&d,ty,b"Array"))?;
+            if pair.len() != 2 { return None; }
+            let n = ids::index(&d,pair[1])?;
+            let items = array_offsets(&d,a)?;
+            put(&mut out,b"[");
+            if is_value(&d,m.key,b"\"Repeat\"") {
+                if items.len() != 2 || !same(&d,items[1],pair[1]) { return None; }
+                literal(&d,items[0],pair[0],&mut t,&mut out,depth-1)?;
+                put(&mut out,b",");
+                number(&mut out,n as u64);
+            } else {
+                if items.len() != n { return None; }
+                for i in 0usize..n {
+                    comma(&mut out,i);
+                    literal(&d,items[i],pair[0],&mut t,&mut out,depth-1)?;
+                }
+            }
+            put(&mut out,b"]");
+        } else if is_value(&d,m.key,b"\"Struct\"") {
+            let pair = array_offsets(&d,a)?;
+            if pair.len() != 2 || !same(&d,pair[0],field(&d,ty,b"Struct")) { return None; }
+            put(&mut out,b"[");
+            layout::named(&d,pair[0],b"Struct",&mut t,&mut out)?;
+            let id = ids::index(&d,pair[0])?;
+            let def = field(&d,t.offsets[id],b"Struct");
+            let fields = array_offsets(&d,field(&d,def,b"fields"))?;
+            let values = array_offsets(&d,pair[1])?;
+            if values.len() != fields.len() { return None; }
+            put(&mut out,b",[");
+            for i in 0usize..fields.len() {
+                comma(&mut out,i);
+                literal(&d,values[i],field(&d,fields[i],b"ty"),&mut t,&mut out,depth-1)?;
+            }
+            put(&mut out,b"]]");
+        } else if is_value(&d,m.key,b"\"Variant\"") {
+            let parts = array_offsets(&d,a)?;
+            if parts.len() < 2 || parts.len() > 3 || !same(&d,parts[0],field(&d,ty,b"Enum")) { return None; }
+            put(&mut out,b"[");
+            layout::named(&d,parts[0],b"Enum",&mut t,&mut out)?;
+            let id = ids::index(&d,parts[0])?;
+            let index = ids::index(&d,parts[1])?;
+            put(&mut out,b",");
+            number(&mut out,index as u64);
+            let fields = payload(&d,field(&d,t.offsets[id],b"Enum"),index)?;
+            if parts.len() == 2 {
+                if fields.len() != 0 { return None; }
+            } else {
+                let values = array_offsets(&d,parts[2])?;
+                if values.len() != fields.len() { return None; }
+                // A fieldless variant always uses the two-element encoding.
+                if values.len() != 0 {
+                    put(&mut out,b",[");
+                    for i in 0usize..values.len() {
+                        comma(&mut out,i);
+                        literal(&d,values[i],fields[i],&mut t,&mut out,depth-1)?;
+                    }
+                    put(&mut out,b"]");
+                }
+            }
+            put(&mut out,b"]");
+        } else { return None; }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn definitions(d: &[u8], order: &[usize], t: &mut Table, out: &mut Writer)
+    -> Option<()> uses alloc {
+    for i in 0usize..order.len() {
+        let ty = field(&d,order[i],b"ty");
+        let value = field(&d,order[i],b"value");
+        comma(&mut out,i);
+        put(&mut out,b"{\"ty\":");
+        layout::ty(&d,ty,&mut t,&mut out,512)?;
+        put(&mut out,b",\"value\":");
+        literal(&d,value,ty,&mut t,&mut out,512)?;
+        put(&mut out,b"}");
+    }
+    Some(())
+}

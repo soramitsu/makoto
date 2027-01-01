@@ -1,0 +1,107 @@
+// Each line from learn::listed contains one input followed by its labels.
+// Hash the two matrices separately in observation order. The table reader
+// already checked the examples file, whose original bytes also have a pin.
+use std::sha256::Stream;
+use std::sha256::stream;
+use std::sha256::update;
+use std::sha256::finalize;
+
+fn source(h: &mut Stream) -> bool {
+    let zero = [0u8];
+    update(&mut h,b"makoto.source.v1") && update(&mut h,&zero)
+}
+
+fn cell(text: &[u8]) -> bool {
+    if !std::decimal::is_canonical_integer(&text) { return false; }
+    match std::decimal::parse_i64(&text) {
+        Some(n) => -2147483648i64 <= n && n <= 4294967295i64,
+        None => false,
+    }
+}
+
+// At most 16 inputs and 8 outputs. An i32 or u32 needs at most 11
+// characters plus a separator. Only one row is kept as the digests grow.
+fn matrices(outputs: usize, labelled: bool, x: &mut Stream, y: &mut Stream) -> bool uses io {
+    if !source(&mut x) || !source(&mut y) { return false; }
+    let mut row = [0u8;288];
+    let mut ends = [0usize;24];
+    let mut width = 0usize;
+    let mut rows = 0usize;
+    let mut fields = 0usize;
+    let mut first = 0usize;
+    let mut n = 0usize;
+    while true {
+        let c = match read_byte() { Some(byte) => byte, None => { break; }, };
+        if rows == 65536 || n == row.len() || fields == ends.len() { return false; }
+        if c != 32 && c != 10 {
+            if n-first == 11 { return false; }
+            row[n] = c;
+            n += 1;
+            continue;
+        }
+        if !cell(&row[first..n]) { return false; }
+        ends[fields] = n;
+        fields += 1;
+        if c == 32 {
+            row[n] = 44;
+            n += 1;
+            first = n;
+            continue;
+        }
+        if fields <= outputs || fields > outputs+16 { return false; }
+        if rows == 0 { width = fields; }
+        if fields != width { return false; }
+        let split = ends[width-outputs-1];
+        let prefix = if rows == 0 { b"[[" } else { b",[" };
+        if !update(&mut x,&prefix) || !update(&mut x,&row[0..split]) || !update(&mut x,b"]") { return false; }
+        if labelled {
+            if !update(&mut y,&prefix) || !update(&mut y,&row[split+1..n]) || !update(&mut y,b"]") { return false; }
+        }
+        rows += 1;
+        fields = 0;
+        first = 0;
+        n = 0;
+    }
+    rows > 0 && n == 0 && update(&mut x,b"]") && (!labelled || update(&mut y,b"]"))
+}
+
+fn run() -> Option<()> uses io,env,fs,alloc {
+    let mut count = [0u8;1];
+    let mut path = [0u8;4096];
+    let mut extra = [0u8;1];
+    if os_arg(1,&mut count) != 1 || count[0] < 49 || count[0] > 56 || os_arg(3,&mut extra) != -2 { return None; }
+    let length = os_arg(2,&mut path);
+    let labelled = length != -2;
+    let mut original = stream();
+    if labelled {
+        if length <= 0 || length > path.len() as i64 { return None; }
+        let raw = match std::file_snapshot::read(&path[0..length as usize],16777216) {
+            Ok(data) => data,
+            Err(_) => { return None; },
+        };
+        if raw.len() == 0 || !source(&mut original) || !update(&mut original,&raw) { return None; }
+    }
+    let mut x = stream();
+    let mut y = stream();
+    if !matrices((count[0]-48) as usize,labelled,&mut x,&mut y) { return None; }
+    let rows = finalize(&x)?;
+    let labels = finalize(&y)?;
+    let examples = finalize(&original)?;
+    print_str(",\"rows_digest\":\"sha256:");
+    print_bytes(&rows);
+    if labelled {
+        print_str("\",\"labels_digest\":\"sha256:");
+        print_bytes(&labels);
+        print_str("\",\"examples_digest\":\"sha256:");
+        print_bytes(&examples);
+    }
+    print_str("\"\n");
+    Some(())
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"expected an output count (1-8), optional examples file and complete observation rows\n"); 1 },
+    }
+}

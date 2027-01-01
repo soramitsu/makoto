@@ -1,0 +1,106 @@
+// Choose the inputs to learn from. Rows are signed numbers by their bits,
+// one after the other.
+use model::bits;
+use model::signed;
+use write::Box;
+
+const STEP: u64 = 0x9e3779b97f4a7c15;
+const SEED: u64 = 42;
+
+// How many values input `j` can take.
+fn values(b: &Box, j: usize) -> u64 { (b.highs[j] - b.lows[j] + 1) as u64 }
+
+// The number of different inputs, or 2^48 when there are more.
+pub fn domain(b: &Box) -> u64 {
+    let most = 281474976710656u64;
+    let mut out = 1u64;
+    for j in 0usize..b.count {
+        if out > most / values(&b, j) { return most; }
+        out = out * values(&b, j);
+    }
+    out
+}
+
+// Row numbers in the order of the inputs, the first input first. Each pass
+// refines the classes of rows that agree so far.
+fn ordered(x: &[u64], b: &Box) -> Vec<usize> uses alloc {
+    let d = b.count;
+    let rows = x.len() / d;
+    let mut class: Vec<u64> = vec_new();
+    let mut keys: Vec<u64> = vec_new();
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut class, rows) && vec_try_reserve(&mut keys, rows) && vec_try_reserve(&mut out, rows);
+    for i in 0usize..rows { vec_push(&mut class, 0u64); vec_push(&mut keys, 0u64); vec_push(&mut out, i); }
+    for j in 0usize..d {
+        for i in 0usize..rows { keys[i] = (class[i] << 48) | (((signed(x[i * d + j]) - b.lows[j]) as u64) << 16) | (i as u64); }
+        heap::sort(&mut keys);
+        let mut group = 0u64;
+        for i in 0usize..rows {
+            if i > 0 && (keys[i] >> 16) != (keys[i - 1] >> 16) { group += 1; }
+            out[i] = (keys[i] & 65535) as usize;
+            // The key still tells this row's old class to the next one.
+            class[out[i]] = group;
+        }
+    }
+    out
+}
+
+fn clamped(v: i64, low: i64, high: i64) -> i64 { if v < low { low } else if v > high { high } else { v } }
+
+// Row `index` of all inputs, with the first input changing fastest.
+fn enumerated(b: &Box, index: usize, out: &mut [u64]) {
+    let mut rest = index as u64;
+    for j in 0usize..b.count {
+        out[j] = bits(b.lows[j] + ((rest % values(&b, j)) as i64));
+        rest = rest / values(&b, j);
+    }
+}
+
+fn blank(count: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, 0u64); }
+    out
+}
+
+pub fn everything(b: &Box) -> Vec<u64> uses alloc {
+    let d = b.count;
+    let rows = domain(&b) as usize;
+    assert rows <= distinct::MOST;
+    let mut out = blank(rows * d);
+    for i in 0usize..rows { enumerated(&b, i, &mut out[i * d..i * d + d]); }
+    out
+}
+
+// Different rows from a fixed random sequence, after the two corners and
+// the rows closest to zero and to one on either side. There must be more
+// inputs than rows.
+pub fn sampled(b: &Box, rows: usize) -> Vec<u64> uses alloc {
+    let d = b.count;
+    assert rows <= distinct::MOST && (rows as u64) < domain(&b);
+    let mut seen = distinct::slots();
+    // The row after the last one holds the next candidate.
+    let mut drawn = blank((rows + 1) * d);
+    let special = [i64::MIN, i64::MAX, 0, -1, 1];
+    let mut count = 0usize;
+    let mut state = SEED;
+    for i in 0usize..5 + 5 * rows {
+        if count == rows { break; }
+        let at = count * d;
+        if i >= 5 + 4 * rows { enumerated(&b, i - 5 - 4 * rows, &mut drawn[at..at + d]); }
+        else {
+            for j in 0usize..d {
+                if i < 5 { drawn[at + j] = bits(clamped(special[i], b.lows[j], b.highs[j])); }
+                else {
+                    state = state +% STEP;
+                    drawn[at + j] = bits(b.lows[j] + ((distinct::scrambled(state) % values(&b, j)) as i64));
+                }
+            }
+        }
+        if distinct::fresh(&mut seen, &drawn, d, count) { count += 1; }
+    }
+    let order = ordered(&drawn[0..count * d], &b);
+    let mut out = blank(count * d);
+    for i in 0usize..count { for j in 0usize..d { out[i * d + j] = drawn[order[i] * d + j]; } }
+    out
+}

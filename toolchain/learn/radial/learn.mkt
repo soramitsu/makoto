@@ -1,0 +1,270 @@
+// Learn a linked function of the distance from an unknown center. The
+// linker adds `plane_input`, which holds the input box and calls the
+// function.
+//
+//   learn PROBES                  the usual sampler, at most 256 calls
+//   learn PROBES subunit X Y      look for one thin band, at most 4,096
+//   learn PROBES clipped          with an order for clipped bands, 16,384
+//   learn all                     call the function on every input
+//
+// The first line gives the fitted model for the linker's `write`. The rest
+// is the matching part of the JSON report.
+mod draw;
+mod heap;
+mod plan;
+mod real;
+mod rings;
+mod votes;
+mod audit;
+mod probe;
+mod order;
+mod clipped;
+mod band;
+mod report;
+mod family;
+use rings::Area;
+use rings::NONE;
+
+const MOST_PROBES: usize = 256;
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn is(slot: usize, word: &[u8]) -> bool uses env {
+    let mut arg = [0u8; 16];
+    let n = os_arg(slot, &mut arg);
+    n > 0 && same(&arg[0usize..n as usize], &word)
+}
+
+fn absent(slot: usize) -> bool uses env {
+    let mut arg = [0u8; 1];
+    os_arg(slot, &mut arg) == -2
+}
+
+// A whole number without extra zeros, or NONE.
+fn number(slot: usize, least: usize, most: usize) -> usize uses env {
+    let mut arg = [0u8; 6];
+    let n = os_arg(slot, &mut arg);
+    if n <= 0 || n > 5 { return NONE; }
+    let mut out = 0usize;
+    for i in 0usize..n as usize {
+        if arg[i] < 48 || arg[i] > 57 { return NONE; }
+        out = out * 10 + ((arg[i] - 48) as usize);
+    }
+    if (arg[0] == 48 && n > 1) || out < least || out > most { return NONE; }
+    out
+}
+
+fn ask(area: Area, at: usize) -> u64 {
+    let h = (rings::pool_x(area, at) as i64) + plane_input::lowest(0);
+    let k = (rings::pool_y(area, at) as i64) + plane_input::lowest(1);
+    let p = [h, k];
+    let mut q = [0i64; 1];
+    plane_input::teacher(&p, &mut q);
+    let answer = q[0];
+    report::encoded(answer)
+}
+
+fn policy(name: &[u8], limit: usize, used: usize, stop: &[u8], area: Area) uses io {
+    print_str(",\"probes\":{\"policy\":\"");
+    print_bytes(&name);
+    print_str("\",\"budget\":");
+    print_uint(limit as u64);
+    print_str(",\"used\":");
+    print_uint(used as u64);
+    print_str(",\"stop\":\"");
+    print_bytes(&stop);
+    print_str("\",\"pool_size\":");
+    print_uint(rings::size(area) as u64);
+}
+
+fn field(name: &[u8], number: usize) uses io {
+    print_str(",\"");
+    print_bytes(&name);
+    print_str("\":");
+    print_uint(number as u64);
+}
+
+fn kind_name(kind: usize) uses io {
+    if kind == audit::COVER { print_str("cover"); }
+    else if kind == audit::CHALLENGE { print_str("challenge"); }
+    else if kind == audit::CENTER { print_str("center"); }
+    else { print_str("interior"); }
+}
+
+fn everything(area: Area) -> u8 uses alloc, io {
+    let mut data = rings::empty();
+    let count = rings::size(area);
+    for i in 0usize..count {
+        let label = ask(area, i);
+        if !rings::push(&mut data, rings::pool_x(area, i), rings::pool_y(area, i), label) {
+            report::fail(b"the function returned an eighth output, and these rings have at most seven");
+            return 1;
+        }
+    }
+    if !family::write(area, &data, plane_input::lowest(0), plane_input::lowest(1)) {
+        report::fail(b"no rings in this family give the outputs with six cutoffs");
+        return 1;
+    }
+    policy(b"all", count, count, b"complete", area);
+    print_str("}\n");
+    0
+}
+
+fn usual(area: Area, limit: usize) -> u8 uses alloc, io {
+    let mut s = probe::start(area, limit);
+    let mut steps: Vec<probe::Step> = vec_new();
+    while s.stop == probe::ASKING {
+        let label = ask(area, s.next);
+        probe::tell(&mut s, &mut steps, label);
+    }
+    if s.stop == probe::EIGHTH_OUTPUT {
+        report::fail(b"the function returned an eighth output, and these rings have at most seven");
+        return 1;
+    }
+    if s.stop == probe::INFEASIBLE {
+        report::fail(b"no rings in this family give the outputs seen so far with six cutoffs");
+        return 1;
+    }
+    assert family::write(area, &s.data, plane_input::lowest(0), plane_input::lowest(1));
+    let used = steps.len();
+    if s.stop == probe::AGREEMENT { policy(b"radial-v3", limit, used, b"minimal-agreement", area); }
+    else { policy(b"radial-v3", limit, used, b"budget", area); }
+    let mut column = rings::indices(used);
+    for part in 0usize..3 {
+        for i in 0usize..used {
+            let step = steps[i];
+            if part == 0 { column[i] = step.index; }
+            else if part == 1 { column[i] = step.cuts; }
+            else { column[i] = step.remaining; }
+        }
+        if part == 0 { print_str(",\"indices\":"); }
+        else if part == 1 { print_str(",\"minimum_cuts\":"); }
+        else { print_str(",\"remaining\":"); }
+        report::list(&column);
+    }
+    print_str(",\"checks\":[");
+    let mut first = true;
+    for i in 0usize..used {
+        let step = steps[i];
+        if step.kind != audit::FIT {
+            if !first { print_str(","); }
+            first = false;
+            print_str("{\"kind\":\"");
+            kind_name(step.kind);
+            print_str("\"");
+            field(b"query", i + 1);
+            field(b"index", step.index);
+            print_str(",\"predicted\":");
+            print_int(report::output(step.predicted));
+            print_str(",\"observed\":");
+            print_int(report::output(step.label));
+            field(b"alternatives", step.alternatives);
+            print_str("}");
+        }
+    }
+    print_str("]}\n");
+    0
+}
+
+// `moved` is set when the order was shifted by (dx, dy).
+fn thin(area: Area, order: &[u64], limit: usize, moved: bool, dx: usize, dy: usize) -> u8 uses alloc, io {
+    let mut s = band::start(&order, limit);
+    let mut steps: Vec<band::Step> = vec_new();
+    while s.stop == band::ASKING {
+        let label = ask(area, s.next);
+        band::tell(&mut s, &mut steps, label);
+    }
+    if s.stop == band::THIRD_OUTPUT {
+        report::fail(b"the function returned a third output, and a band has two");
+        return 1;
+    }
+    if s.stop == band::INFEASIBLE || !family::write(area, &s.data, plane_input::lowest(0), plane_input::lowest(1)) {
+        report::fail(b"no rings in this family give the outputs seen so far with six cutoffs");
+        return 1;
+    }
+    let used = steps.len();
+    let agreed = s.stop == band::AGREEMENT;
+    if moved && agreed { policy(b"radial-subunit-v1", limit, used, b"minimal-agreement", area); }
+    else if moved { policy(b"radial-subunit-v1", limit, used, b"budget", area); }
+    else if agreed { policy(b"radial-clipped-v1", limit, used, b"minimal-agreement", area); }
+    else { policy(b"radial-clipped-v1", limit, used, b"budget", area); }
+    if moved {
+        print_str(",\"shift\":[");
+        print_uint(dx as u64);
+        print_str(",");
+        print_uint(dy as u64);
+        print_str("]");
+    } else { print_str(",\"shift\":null"); }
+    let start = steps[0];
+    let mut different = 0usize;
+    let mut column = rings::indices(used);
+    for i in 0usize..used {
+        let step = steps[i];
+        column[i] = step.index;
+        if different == 0 && step.label != start.label { different = i + 1; }
+    }
+    if different == 0 { print_str(",\"first_difference\":null"); } else { field(b"first_difference", different); }
+    print_str(",\"indices\":");
+    report::list(&column);
+    print_str(",\"steps\":[");
+    for i in 0usize..used {
+        let step = steps[i];
+        if i > 0 { print_str(","); }
+        if step.kind == band::COVER { print_str("{\"kind\":\"cover\""); }
+        else if step.kind == band::SPLIT { print_str("{\"kind\":\"split\""); }
+        else if step.kind == band::BOUNDARY { print_str("{\"kind\":\"boundary\""); }
+        else { print_str("{\"kind\":\"fit\""); }
+        field(b"candidates", step.candidates);
+        field(b"votes", step.votes);
+        field(b"scale", step.scale);
+        print_str("}");
+    }
+    print_str("]}\n");
+    0
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let area = Area { width: plane_input::size(0), height: plane_input::size(1), across: true };
+    if is(1, b"all") && absent(2) { return everything(area); }
+    let subunit = is(2, b"subunit");
+    let clipped = is(2, b"clipped");
+    let mut most = MOST_PROBES;
+    if subunit { most = band::LEARNED; }
+    if clipped { most = band::LONGEST; }
+    let limit = number(1, 2, most);
+    if limit == NONE {
+        if subunit { report::fail(b"--probes needs a whole number from 2 to 4096 with this prior"); }
+        else if clipped { report::fail(b"--probes needs a whole number from 2 to 16384 with this prior"); }
+        else { report::fail(b"--probes needs a whole number from 2 to 256, or all"); }
+        return 2;
+    }
+    if !subunit && !clipped {
+        if !absent(2) { return 2; }
+        if limit > rings::size(area) {
+            report::fail(b"--probes exceeds the number of different inputs");
+            return 2;
+        }
+        return usual(area, limit);
+    }
+    if rings::size(area) != 65536 {
+        report::fail(b"a prior for thin bands needs two inputs with 256 values each");
+        return 1;
+    }
+    if clipped {
+        if !absent(3) { return 2; }
+        let order = band::clipped();
+        return thin(area, &order, limit, false, 0, 0);
+    }
+    let dx = number(3, 0, 255);
+    let dy = number(4, 0, 255);
+    if dx == NONE || dy == NONE || !absent(5) {
+        report::fail(b"--probe-shift needs two whole numbers from 0 to 255");
+        return 2;
+    }
+    let order = band::subunit(dx, dy);
+    thin(area, &order, limit, true, dx, dy)
+}

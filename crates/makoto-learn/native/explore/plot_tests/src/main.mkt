@@ -1,0 +1,622 @@
+mod cases;
+mod lent;
+mod ml_bounds;
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_eps;
+mod ml_error;
+mod ml_files;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_paint;
+mod ml_path;
+mod ml_pdf;
+mod ml_plot;
+mod ml_plot_compose;
+mod ml_plot_fonts;
+mod ml_plot_gallery;
+mod ml_plot_plan;
+mod ml_plot_reach;
+mod ml_plot_save;
+mod ml_plot_scale;
+mod ml_plot_theme;
+mod ml_pow;
+mod ml_random;
+mod ml_log;
+mod ml_real;
+mod ml_scene;
+mod ml_svg;
+mod ml_text;
+mod ml_typeface;
+mod ml_typeface_load;
+mod ml_vec;
+mod records;
+mod trials;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use cases::{KINDS, crossing};
+use lent::{boxes, lent, repeat, signs, strangers, write_with};
+use ml_files::{argument, write_file};
+use ml_label_fonts::Loaded;
+use ml_plot::Figure;
+use ml_plot_compose::Drawn;
+use ml_plot_gallery::{COUNT, figure};
+use ml_plot_reach::needs;
+use ml_plot_scale::{Range, Scale};
+use ml_plot_theme::column;
+use ml_scene::Loss;
+use ml_text::equal;
+use records::{faults, record};
+use trials::{LARGE, trial};
+
+/// Draw every figure of the gallery into the folder that argument 1 names, or only the one whose
+/// number is argument 2. With argument 3, a file that names fonts, all text is laid out in these and
+/// embedded, and `signs` of `lent` is figure 900. Argument 2 may then be empty.
+///
+/// With argument 4 nothing is drawn or checked: `repeat` does the work of argument 4, its `kind`, as often as
+/// argument 5 says, with the figure of argument 2.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut only: [u8; 8] = [0; 8];
+    let chosen: i64 = os_arg(2, &mut only);
+    let one: usize = number(&only);
+    let mut b = Buffer::new();
+    let lending = chosen_fonts();
+    let fonts = match lending {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let kind = digits(4);
+    let given_times = digits(5);
+    let times: usize = if given_times > 0 { given_times as% usize } else { 0 };
+    if kind >= 0 {
+        let done = measure(one, &fonts, kind as% usize, times);
+        return match done {
+            Ok(_) => 0,
+            Err(e) => stop(e),
+        };
+    }
+    if fonts.len() > 0 {
+        let done = draw_signs(&folder, &fonts, &mut b);
+        r.expect("a figure with every kind of text", done == Ok(0));
+        let empty = boxes(&fonts);
+        r.expect("four files report a character that no font has", empty == Ok(4));
+        let turned = fonts_turned(&fonts);
+        r.expect("writers refuse text in fonts that they are not lent", turned == Ok(6));
+    }
+    for i in 0..COUNT {
+        // Numbers from 1000 on stand for random figures.
+        let n = if one >= 1000 { one } else { i };
+        if chosen <= 0 || n == one && (one < 1000 || i == 0) {
+            let done = draw(&folder, n, &fonts, &mut b);
+            match done {
+                Ok(bad) => {
+                    if bad > 0 {
+                        print_str("figure ");
+                        print_uint(n as u64);
+                        println();
+                    }
+                    r.expect("the layout keeps its rules", bad == 0);
+                }
+                Err(e) => {
+                    print_str("figure ");
+                    print_uint(n as u64);
+                    print_str(": ");
+                    stop(e);
+                    // Wide fonts can leave no room. `lent.py` knows for which figures.
+                    r.expect("a figure is drawn", fonts.len() > 0 && e == Error::Limit);
+                }
+            }
+        }
+    }
+    refusals(&mut r);
+    without_axes(&mut r);
+    least_bars(&mut r);
+    if fonts.len() == 0 {
+        for kind in 0..KINDS {
+            let done = draw_crossing(kind, &mut b);
+            r.expect("texts that would meet are set apart", done == Ok(0));
+        }
+    }
+    if chosen <= 0 {
+        let done = try_out(&mut r, &fonts, &mut b);
+        if let Err(e) = done {
+            return stop(e);
+        }
+    }
+    let text = b.finish();
+    let saved = match text {
+        Ok(t) => save_layout(&folder, &t),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = saved {
+        return stop(e);
+    }
+    r.finish()
+}
+
+/// The number that an argument is, or -1 if there is none.
+fn digits(n: usize) -> i64
+    uses env
+{
+    let mut text: [u8; 8] = [0; 8];
+    let found: i64 = os_arg(n, &mut text);
+    if found > 0 { number(&text) as% i64 } else { -1 }
+}
+
+fn measure(n: usize, fonts: &[Loaded], kind: usize, times: usize) -> Result<(), Error>
+    uses alloc
+{
+    let f = if n == 900 { signs()? } else { figure(n)? };
+    repeat(&f, &fonts, kind, times)
+}
+
+/// The fonts that argument 3 names, if there is one.
+fn chosen_fonts() -> Result<Vec<Loaded>, Error>
+    uses io, env, fs, alloc
+{
+    match argument(3) {
+        Ok(path) => {
+            let fonts = lent(&path)?;
+            print_uint(fonts.len() as u64);
+            print_str(" fonts from files");
+            println();
+            Ok(fonts)
+        }
+        Err(e) => {
+            if e == Error::Io(-2) {
+                print_str("the standard fonts");
+                println();
+                return Ok(vec_new());
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Lay a figure of `cases` out, and record it under a number from 20000 on.
+fn draw_crossing(kind: usize, layout: &mut Buffer) -> Result<usize, Error>
+    uses alloc
+{
+    let f = crossing(kind)?;
+    let d = f.drawn()?;
+    let n: usize = 20000 +% kind;
+    record(&mut layout, &d, n, f.theme.width, f.theme.height)?;
+    Ok(faults(&d, f.theme.width, f.theme.height))
+}
+
+/// What `strangers` says where the further font stands in the first place, or the bold one without it.
+fn fonts_turned(fonts: &[Loaded]) -> Result<usize, Error>
+    uses alloc
+{
+    let last = fonts.len() -% 1;
+    if last >= fonts.len() {
+        return Ok(0);
+    }
+    strangers(&fonts, &fonts[last..])
+}
+
+fn draw_signs(folder: &[u8], fonts: &[Loaded], layout: &mut Buffer) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    let f = signs()?;
+    let d = f.drawn_in(&fonts)?;
+    record(&mut layout, &d, 900, f.theme.width, f.theme.height)?;
+    let name = path_of(&folder, 900, "")?;
+    write_with(&f, &fonts, &name)?;
+    Ok(faults(&d, f.theme.width, f.theme.height))
+}
+
+/// What came of many of them.
+#[derive(Copy)]
+struct Tally {
+    drawn: usize,
+    /// Pages that were too small for their texts, which is an answer and no fault.
+    refused: usize,
+    /// Those of them that are refused on the large page, too.
+    hopeless: usize,
+    /// Rules broken, and other errors.
+    faults: usize,
+    errors: usize,
+    /// The last figure with a fault or error.
+    last: u64,
+}
+
+/// Lay out figure `n` and count what is wrong with it. False if it has no room.
+fn attempt(fonts: &[Loaded], b: &mut Buffer, t: &mut Tally, n: u64, keep: bool) -> Result<
+    bool,
+    Error,
+>
+    uses alloc
+{
+    let f = trial(n)?;
+    let drawn = f.drawn_in(&fonts);
+    match drawn {
+        Ok(d) => {
+            let bad = faults(&d, f.theme.width, f.theme.height);
+            if bad > 0 {
+                t.faults = t.faults +% bad;
+                t.last = n;
+            }
+            if keep || bad > 0 {
+                let number = 1000 +% n as% usize;
+                record(&mut b, &d, number, f.theme.width, f.theme.height)?;
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            if e == Error::Limit {
+                return Ok(false);
+            }
+            t.errors = t.errors +% 1;
+            t.last = n;
+            Ok(true)
+        }
+    }
+}
+
+/// Draw the first `count` figures, and those without room on the large page, too. The layouts of the first
+/// `kept` and of all that break a rule are added to `b`, with 1000 added to their numbers.
+fn trials(fonts: &[Loaded], b: &mut Buffer, count: usize, kept: usize) -> Result<Tally, Error>
+    uses alloc
+{
+    let mut t = Tally { drawn: 0, refused: 0, hopeless: 0, faults: 0, errors: 0, last: 0 };
+    for i in 0..count {
+        let n = i as u64;
+        let room = attempt(&fonts, &mut b, &mut t, n, i < kept)?;
+        if room {
+            t.drawn = t.drawn +% 1;
+        } else {
+            t.refused = t.refused +% 1;
+            let more = attempt(&fonts, &mut b, &mut t, n +% LARGE, i < kept)?;
+            if !more {
+                t.hopeless = t.hopeless +% 1;
+                t.last = n +% LARGE;
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// Lay out figures that nobody has made to look good.
+fn try_out(r: &mut Report, fonts: &[Loaded], b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let t = trials(&fonts, &mut b, 1500, 200)?;
+    print_uint(t.drawn as u64);
+    print_str(" random figures drawn, ");
+    print_uint(t.refused as u64);
+    print_str(" refused for want of room");
+    println();
+    if t.faults +% t.errors +% t.hopeless > 0 {
+        print_str("faults, errors, without room on any page, last seed: ");
+        print_uint(t.faults as u64);
+        print_str(" ");
+        print_uint(t.errors as u64);
+        print_str(" ");
+        print_uint(t.hopeless as u64);
+        print_str(" ");
+        print_uint(t.last);
+        println();
+    }
+    r.expect("random figures keep the rules", t.faults == 0);
+    r.expect("random figures have no other errors", t.errors == 0);
+    r.expect("a refused figure has room on a larger page", t.hopeless == 0);
+    Ok(())
+}
+
+fn save_layout(folder: &[u8], text: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.text("/layout.txt");
+    let path = b.finish()?;
+    write_file(&path, &text)?;
+    Ok(())
+}
+
+fn number(digits: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..digits.len() {
+        let d = digits[i];
+        if d >= 48 && d <= 57 {
+            n = n *% 10 +% (d - 48) as usize;
+        }
+    }
+    n
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}
+
+fn path_of(folder: &[u8], n: usize, end: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    if n < 10 {
+        b.byte(48);
+    }
+    b.uint(n as u64);
+    b.text(&end);
+    b.finish()
+}
+
+fn draw(folder: &[u8], n: usize, fonts: &[Loaded], layout: &mut Buffer) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    let f = if n < 1000 { figure(n)? } else { trial((n - 1000) as u64)? };
+    let d = f.drawn_in(&fonts)?;
+    if fonts.len() > 0 {
+        let name = path_of(&folder, n, "")?;
+        write_with(&f, &fonts, &name)?;
+        record(&mut layout, &d, n, f.theme.width, f.theme.height)?;
+        return Ok(faults(&d, f.theme.width, f.theme.height));
+    }
+    record(&mut layout, &d, n, f.theme.width, f.theme.height)?;
+    let vector = ml_svg::options();
+    let a = ml_svg::write(&d.scene, &vector)?;
+    let name = path_of(&folder, n, ".svg")?;
+    write_file(&name, &a.bytes)?;
+    let print = ml_pdf::options();
+    let b = ml_pdf::write(&d.scene, &print)?;
+    let other = path_of(&folder, n, ".pdf")?;
+    write_file(&other, &b.bytes)?;
+    let plain = ml_eps::options();
+    let c = ml_eps::write(&d.scene, &plain)?;
+    let third = path_of(&folder, n, ".eps")?;
+    write_file(&third, &c.bytes)?;
+    losses(n, &a.lost, &b.lost, &c.lost);
+    Ok(faults(&d, f.theme.width, f.theme.height))
+}
+
+/// Print how many items each format cannot show as they are.
+fn losses(n: usize, svg: &[Loss], pdf: &[Loss], eps: &[Loss])
+    uses io
+{
+    if svg.len() +% pdf.len() +% eps.len() > 0 {
+        print_str("figure ");
+        print_uint(n as u64);
+        print_str(" loses items in SVG, PDF, EPS: ");
+        print_uint(svg.len() as u64);
+        print_str(", ");
+        print_uint(pdf.len() as u64);
+        print_str(", ");
+        print_uint(eps.len() as u64);
+        println();
+    }
+}
+
+/// The status of what drawing a figure returns, and 0 for a scene.
+fn outcome(f: &Figure) -> u8
+    uses alloc
+{
+    let s = f.scene();
+    match s {
+        Ok(_) => 0,
+        Err(e) => status(e),
+    }
+}
+
+/// How many things the scene of a plot with some lines holds, with its axes or without them.
+fn things(lines: usize, axes: bool) -> Result<usize, Error>
+    uses alloc
+{
+    let mut f = Figure::new(column());
+    let x = [1.0, 2.0, 4.0];
+    for _i in 0..lines {
+        f.line(&x, &x);
+    }
+    f.x_range(1.0, 4.0);
+    f.y_range(1.0, 4.0);
+    if !axes {
+        f.no_axes();
+    }
+    let d = f.drawn()?;
+    Ok(d.scene.count())
+}
+
+/// Whether a line that was added before the points, or after them, is painted last.
+fn line_is_last(front: bool) -> Result<bool, Error>
+    uses alloc
+{
+    let mut f = Figure::new(column());
+    let x = [1.0, 2.0, 4.0];
+    f.scatter(&x, &x);
+    f.line(&x, &x);
+    if front {
+        f.front();
+    }
+    f.no_axes();
+    let d = f.drawn()?;
+    let mut g = Figure::new(column());
+    g.scatter(&x, &x);
+    g.line(&x, &x);
+    g.no_axes();
+    let e = g.drawn()?;
+    let o = ml_svg::options();
+    let a = ml_svg::write(&d.scene, &o)?;
+    let b = ml_svg::write(&e.scene, &o)?;
+    Ok(!equal(&a.bytes, &b.bytes) && last_open(&a.bytes) && !last_open(&b.bytes))
+}
+
+/// Whether an SVG file ends with a line without a fill, and not with a mark.
+fn last_open(svg: &[u8]) -> bool {
+    last(&svg, "fill=\"none\"") > last(&svg, "<use")
+}
+
+/// The last place of a word in a text, or 0.
+fn last(text: &[u8], word: &[u8]) -> usize {
+    let mut at: usize = 0;
+    for i in 0..text.len() {
+        if word.len() <= text.len() - i && equal(&text[i..i + word.len()], &word) {
+            at = i;
+        }
+    }
+    at
+}
+
+/// The background belongs to the page. Only the lines count as items in the scene.
+fn without_axes(r: &mut Report)
+    uses io, alloc
+{
+    let empty = things(0, false);
+    r.expect("no axes: the paper alone", empty == Ok(0));
+    let two = things(2, false);
+    r.expect("no axes: two lines on the paper", two == Ok(2));
+    let known = match things(2, true) {
+        Ok(n) => n > 4,
+        Err(_) => false,
+    };
+    r.expect("control: with axes there is more", known);
+    r.expect("a line lies below points", line_is_last(false) == Ok(false));
+    r.expect("a line in front lies on them", line_is_last(true) == Ok(true));
+}
+
+/// The range of the values in a figure of one panel, or an empty one for an error.
+fn reach_of(f: &Figure) -> Range
+    uses alloc
+{
+    let all = needs(&f);
+    if let Ok(n) = all {
+        if n.len() > 0 {
+            return n[0].y;
+        }
+    }
+    Range { low: 0.0, high: 0.0 }
+}
+
+fn log_bars(heights: &[f64], histogram: bool) -> Range
+    uses alloc
+{
+    let mut f = Figure::new(column());
+    if histogram {
+        let edges = [0.0, 1.0, 2.0, 3.0, 4.0];
+        f.histogram(&edges, &heights);
+    } else {
+        f.bars(&heights);
+    }
+    f.y_scale(Scale::Log);
+    reach_of(&f)
+}
+
+/// Check that the least bar on a logarithmic axis does not look like a missing one.
+fn least_bars(r: &mut Report)
+    uses io, alloc
+{
+    let some = [0.0, 1.0, 10.0, 1000.0];
+    let bars = log_bars(&some, false);
+    r.expect("the least bar on a logarithmic axis has a height", bars.low == 0.5);
+    r.expect("the highest bar ends the axis", bars.high == 1000.0);
+    let bins = log_bars(&some, true);
+    r.expect("the least bin on a logarithmic axis has a height", bins.low == 0.5);
+    let wide = [1e-60, 1.0, 1e10, 1e130];
+    let far = log_bars(&wide, false);
+    // The bars take 190 decades, and 10 more are a twentieth of all.
+    let decades = ml_log::log10(1e-60 / far.low);
+    r.expect("a wide range gives it a twentieth", f64_abs(decades - 10.0) < 1e-9);
+    let least = [5e-324, 1.0, 1e10, 1e300];
+    let last = log_bars(&least, false);
+    r.expect("the least number of all stays", last.low == 5e-324);
+    let same = [7.0, 7.0, 7.0, 7.0];
+    let equal_bars = log_bars(&same, false);
+    r.expect("equal bars keep their axis", equal_bars.low == 7.0 / 3.0 && equal_bars.high == 21.0);
+    let nothing = [0.0, 0.0, 0.0, 0.0];
+    let none = log_bars(&nothing, false);
+    r.expect("bars without a place on the axis", none.low == 1.0 && none.high == 10.0);
+    let mut line = Figure::new(column());
+    let x = [1.0, 2.0, 3.0, 4.0];
+    line.line(&x, &some);
+    line.y_scale(Scale::Log);
+    r.expect("a line keeps its range", reach_of(&line).low == 1.0);
+    let mut plain = Figure::new(column());
+    plain.bars(&some);
+    r.expect("bars on a linear axis begin at 0", reach_of(&plain).low == 0.0);
+}
+
+/// Check that a mistake in a call, a scale without a place for its data and a page without room come back as the
+/// error that the documentation names.
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let x = [1.0, 2.0, 3.0];
+    let two = [1.0, 2.0];
+    let fine = figure(COUNT);
+    let beyond = match fine {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("no figure after the last", beyond);
+
+    let mut a = Figure::new(column());
+    a.line(&x, &two);
+    r.expect("columns of two lengths", outcome(&a) == status(Error::Shape));
+
+    let mut b = Figure::new(column());
+    b.line(&x, &x);
+    b.x_label("10^{3");
+    let wrong = outcome(&b);
+    r.expect("a mistake in the markup", wrong == status(Error::Format(0)));
+
+    let mut c = Figure::new(column());
+    c.stack();
+    r.expect("nothing to stack", outcome(&c) == status(Error::Domain));
+
+    let mut d = Figure::new(column());
+    d.line(&x, &x);
+    d.y_scale(Scale::Log);
+    d.y_range(-1.0, 10.0);
+    r.expect("an end that a logarithm does not have", outcome(&d) == status(Error::Domain));
+
+    let mut t = column();
+    t.width = 40.0;
+    t.height = 30.0;
+    let mut e = Figure::new(t);
+    e.line(&x, &x);
+    e.x_label("Time (s)");
+    e.y_label("Length (m)");
+    r.expect("a page without room", outcome(&e) == status(Error::Limit));
+
+    let mut g = Figure::new(column());
+    g.line(&x, &two);
+    g.x_label("10^{3");
+    r.expect("the first of two mistakes", outcome(&g) == status(Error::Shape));
+
+    let mut h = Figure::new(column());
+    h.panels(2, 2);
+    h.panel(2, 0);
+    r.expect("a panel outside the grid", outcome(&h) != 0);
+
+    let mut odd = Figure::new(column());
+    odd.describe("a\xFF", "\xED\xA0\x80b");
+    let good = equal(&odd.title, "a\xEF\xBF\xBD")
+        && equal(&odd.about, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBDb");
+    r.expect("bytes of a title that are not UTF-8 are replaced", good);
+
+    let empty = Figure::new(column());
+    r.expect("a figure without a call is an empty panel", outcome(&empty) == 0);
+}

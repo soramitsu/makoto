@@ -1,0 +1,156 @@
+use ml_explore_blocks::blocks;
+use ml_explore_copies::{copies, sums};
+use ml_explore_fields::{Field, fields, limits};
+use ml_explore_gaps::gaps;
+use ml_explore_influence::{carried, influence};
+use ml_explore_pairs::{Pair, Sort, effort, pairs};
+use ml_explore_profile::Role;
+use ml_explore_shape::shape;
+use ml_explore_summary::summary;
+use ml_explore_values::{numbers, sampled};
+use ml_vec::{filled, push};
+
+pub fn choices() -> Choices {
+    Choices { seed: 1, rows: 20000, limits: limits(), effort: effort(), sums: 200, carriers: 10 }
+}
+
+/// The most patterns of gaps that are kept.
+const PATTERNS: usize = 20;
+
+pub fn survey(t: &Table, p: Profile, o: &Choices) -> Result<Survey, Error> {
+    let summaries = summed(&t, &p)?;
+    let g = gaps(&t, PATTERNS)?;
+    let copied = copies(&t, &p)?;
+    let rows = sampled(t.rows, o.rows, o.seed)?;
+    let mut out: Vec<bool> = filled(t.columns.len(), false)?;
+    leave(&mut out, &copied);
+    let f = fields(&t, &p, &rows, &out, &o.limits)?;
+    let added = sums(&f.fields, o.sums)?;
+    let pair = pairs(&f, rows.len(), &o.effort)?;
+    let w = weighed(&f.fields, &pair.pairs, o.carriers)?;
+    let b = blocks(&f.fields, &pair.pairs, &added, 0.05)?;
+    let mut aside: Vec<bool> = filled(f.fields.len(), false)?;
+    apart(&mut aside, &f.fields, &p, &added);
+    let whole = shape(&f.fields, &aside, rows.len(), o.seed)?;
+    Ok(
+        Survey {
+            profile: p,
+            summaries: summaries,
+            gaps: g,
+            copies: copied,
+            sums: added,
+            rows: rows,
+            level_count: o.limits.levels,
+            level_rows: o.limits.least,
+            fields: f,
+            pairs: pair,
+            weighed: w,
+            blocks: b,
+            shape: whole,
+        },
+    )
+}
+
+/// Mark the columns that follow from another one.
+fn leave(out: &mut [bool], c: &[Copy]) {
+    for i in 0..c.len() {
+        if c[i].y < out.len() {
+            out[c[i].y] = true;
+        }
+    }
+}
+
+/// Mark the fields that take no part in the questions about all numbers.
+fn apart(aside: &mut [bool], f: &[Field], p: &Profile, sums: &[Copy]) {
+    for i in 0..aside.len() {
+        if i < f.len() {
+            let c = f[i].column;
+            aside[i] = c < p.facts.len() && p.facts[c].role == Role::Date || made(&sums, c);
+        }
+    }
+}
+
+/// Whether a column is the sum or the product of two others.
+fn made(sums: &[Copy], c: usize) -> bool {
+    for i in 0..sums.len() {
+        if sums[i].y == c {
+            return true;
+        }
+    }
+    false
+}
+
+fn summed(t: &Table, p: &Profile) -> Result<Vec<Summary>, Error>
+    uses alloc
+{
+    let all = sampled(t.rows, t.rows, 0)?;
+    let mut v: Vec<Summary> = vec_new();
+    for c in 0..t.columns.len() {
+        let mut xs: Vec<f64> = vec_new();
+        if c < p.facts.len() && numeric(p.facts[c].role) {
+            xs = numbers(&t.columns[c], &p.facts[c], &all)?;
+        }
+        let s = summary(&xs)?;
+        push(&mut v, s)?;
+    }
+    Ok(v)
+}
+
+fn numeric(r: Role) -> bool {
+    r == Role::Number || r == Role::Date
+}
+
+/// Try the correlations that are strong without the ranks saying so, and the strongest of the
+/// others that count as findings, up to 200 pairs in all.
+fn weighed(f: &[Field], pairs: &[Pair], most: usize) -> Result<Vec<Weighed>, Error>
+    uses alloc
+{
+    let mut v: Vec<Weighed> = vec_new();
+    for i in 0..pairs.len() {
+        if v.len() < 200 && doubtful(&pairs[i]) {
+            weigh(&mut v, &f, &pairs[i], i, most)?;
+        }
+    }
+    for i in 0..pairs.len() {
+        if v.len() < 200 && !doubtful(&pairs[i]) && plain(&pairs[i]) {
+            weigh(&mut v, &f, &pairs[i], i, most)?;
+        }
+    }
+    Ok(v)
+}
+
+/// Whether the linear correlation is much stronger than that of the ranks.
+fn doubtful(p: &Pair) -> bool {
+    p.sort == Sort::Numbers
+        && f64_abs(p.pearson) >= 0.5
+        && f64_abs(p.pearson) - f64_abs(p.spearman) >= 0.2
+}
+
+/// Whether a linear correlation is worth trying: it goes with a finding and is not weak.
+fn plain(p: &Pair) -> bool {
+    p.sort == Sort::Numbers && p.adjusted <= 0.05 && f64_abs(p.pearson) >= 0.3
+}
+
+fn weigh(v: &mut Vec<Weighed>, f: &[Field], p: &Pair, i: usize, most: usize) -> Result<(), Error>
+    uses alloc
+{
+    if p.a >= f.len() || p.b >= f.len() {
+        return Ok(());
+    }
+    // A fiftieth of the rows, and at least three.
+    let mut some = p.rows / 50;
+    if some < 3 {
+        some = 3;
+    }
+    if some > most {
+        some = most;
+    }
+    let made = influence(&f[p.a].numbers, &f[p.b].numbers, some);
+    match made {
+        Ok(w) => {
+            let n = carried(&w);
+            push(&mut v, Weighed { pair: i, influence: w, carried: n })
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(()) },
+    }
+}

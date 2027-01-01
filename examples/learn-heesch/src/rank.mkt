@@ -1,0 +1,146 @@
+// Rank candidates with the finite-pool search. The features need only the
+// shape itself. A cost is the target depth minus the certified coronas.
+pub const WIDTH: usize = 8;
+
+pub fn features(key: u128, n: usize, out: &mut Vec<usize>) uses alloc {
+    let mut inner = 0usize;
+    let mut leaves = 0usize;
+    let mut spread = 0i64;
+    let mut colours = [0usize; 3];
+    let mut deep = 0usize;
+    let mut deeper = 0usize;
+    let mut pinched = 0usize;
+    for i in 0usize..n {
+        let q = hex::cell_q(key, i);
+        let r = hex::cell_r(key, i);
+        let count = hex::around(key, n, q, r, false);
+        inner += count;
+        if count <= 1 { leaves += 1; }
+        colours[((q - r + 48) as usize) % 3] += 1;
+        for j in 0usize..i {
+            let dq = q - hex::cell_q(key, j);
+            let dr = r - hex::cell_r(key, j);
+            spread += dq*dq + dq*dr + dr*dr;
+        }
+        for k in 0usize..6 {
+            let x = q + hex::step_q(k);
+            let y = r + hex::step_r(k);
+            if hex::holds(key, n, x, y) { continue; }
+            // An outside cell counts once for every shape cell it touches.
+            let touching = hex::around(key, n, x, y, false);
+            if touching >= 3 { deep += 1; }
+            if touching >= 4 { deeper += 1; }
+            if hex::around(key, n, x, y, true) >= 2 { pinched += 1; }
+        }
+    }
+    let mut qs = [0i64; 16];
+    let mut rs = [0i64; 16];
+    hex::unpack(key, n, &mut qs, &mut rs);
+    let mut fixed = 0usize;
+    for t in 0usize..12 { if hex::oriented(&qs, &rs, n, t) == key { fixed += 1; } }
+    let mut top = colours[0];
+    let mut low = colours[0];
+    for i in 1usize..3 {
+        if colours[i] > top { top = colours[i]; }
+        if colours[i] < low { low = colours[i]; }
+    }
+    let mut row = [0usize; 8];
+    row[0] = 6*n - inner;
+    row[1] = spread as usize;
+    row[2] = deep;
+    row[3] = deeper;
+    row[4] = pinched;
+    row[5] = fixed;
+    row[6] = leaves;
+    row[7] = top - low;
+    assert vec_try_reserve(&mut out, WIDTH);
+    for i in 0usize..WIDTH { vec_push(&mut out, row[i]); }
+}
+
+pub fn shuffle(n: usize, rng: &mut [u64]) -> Vec<usize> uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut order, n);
+    for i in 0usize..n { vec_push(&mut order, i); }
+    for i in 1usize..n {
+        let j = (history::word(&mut rng) % ((i+1) as u64)) as usize;
+        let x = order[i];
+        order[i] = order[j];
+        order[j] = x;
+    }
+    order
+}
+
+// Probes until a cost at most goal, or budget+1. Candidate order[0] comes
+// first and the order also breaks ties, so it plays the role of a seed.
+pub fn learn(rows: &[u128], costs: &[u128], order: &[usize], goal: u128, budget: usize)
+        -> usize uses alloc {
+    let mut mixed: Vec<u128> = vec_new();
+    let mut seen: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut mixed, rows.len()) && vec_try_reserve(&mut seen, budget);
+    for i in 0usize..order.len() {
+        for j in 0usize..WIDTH { vec_push(&mut mixed, rows[order[i]*WIDTH+j]); }
+    }
+    let mut state = pool::new(&mixed, WIDTH);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    for i in 0usize..budget {
+        match pool::next(&mut state, &mixed, &seen, best, high) {
+            None => { return budget+1; },
+            Some(choice) => {
+                let cost = costs[order[choice]];
+                vec_push(&mut seen, cost);
+                if cost <= goal { return i+1; }
+                if cost < seen[best] { best = i; }
+                if cost > high { high = cost; }
+            }
+        }
+    }
+    budget+1
+}
+
+pub fn plain(costs: &[u128], order: &[usize], goal: u128, budget: usize) -> usize {
+    for i in 0usize..order.len() {
+        if i == budget { break; }
+        if costs[order[i]] <= goal { return i+1; }
+    }
+    budget+1
+}
+
+// Stable sort by one feature, smallest first. Ties keep the shuffled order.
+pub fn sorted(rows: &[u128], order: &[usize], axis: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, order.len());
+    for i in 0usize..order.len() {
+        vec_push(&mut out, order[i]);
+        let value = rows[order[i]*WIDTH+axis];
+        let mut j = i;
+        while j > 0 && rows[out[j-1]*WIDTH+axis] > value {
+            out[j] = out[j-1];
+            j -= 1;
+        }
+        out[j] = order[i];
+    }
+    out
+}
+
+#[test]
+fn orders_and_hits() uses alloc {
+    let mut rng = [7u64];
+    let order = shuffle(40, &mut rng);
+    let mut seen = [false; 40];
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, 320) && vec_try_reserve(&mut costs, 40);
+    for i in 0usize..40 {
+        assert !seen[order[i]];
+        seen[order[i]] = true;
+        for j in 0usize..WIDTH { vec_push(&mut rows, if j == 1 { i as u128 } else { 3u128 }); }
+        vec_push(&mut costs, (40-i) as u128);
+    }
+    let ascending = sorted(&rows, &order, 1);
+    for i in 0usize..40 { assert ascending[i] == i; }
+    assert plain(&costs, &ascending, 1, 40) == 40 && plain(&costs, &ascending, 1, 39) == 40;
+    // A smooth cost is found early, and an impossible goal never is.
+    assert learn(&rows, &costs, &order, 1, 40) <= 12;
+    assert learn(&rows, &costs, &order, 0, 40) == 41;
+}

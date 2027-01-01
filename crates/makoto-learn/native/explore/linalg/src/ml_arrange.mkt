@@ -1,0 +1,147 @@
+use ml_linalg::{negate, points_down};
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{copy, strip_fits};
+use ml_matrix_columns::scale_columns;
+use ml_real::{frexp, ldexp};
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, largest_abs};
+
+pub fn triangle_exponent(a: &[f64], n: usize) -> Result<i32, Error> {
+    let mut most = 0.0;
+    for i in 0..n {
+        let end = i + 1;
+        proof {
+            strip_fits(i as int, n as int, n as int, 0, end as int);
+        }
+        let row = largest_abs(&a[i * n..i * n + end]);
+        if !(row <= ml_real::LARGEST) {
+            return Err(Error::Domain);
+        }
+        if row > most {
+            most = row;
+        }
+    }
+    Ok(frexp(most).exponent)
+}
+
+pub fn table_exponent(a: &[f64]) -> Result<i32, Error> {
+    let most = largest_abs(&a);
+    if !(most <= ml_real::LARGEST) {
+        return Err(Error::Domain);
+    }
+    Ok(frexp(most).exponent)
+}
+
+pub fn raise(x: &mut [f64], exponent: i32) {
+    if exponent != 0 {
+        for i in 0..x.len() {
+            x[i] = ldexp(x[i], exponent);
+        }
+    }
+}
+
+pub fn opposite(e: i32) -> i32 {
+    if e > -10000 && e < 10000 { 0 - e } else { 0 }
+}
+
+pub fn falling(d: &[f64]) -> Result<Vec<usize>, Error> {
+    let mut keys = filled(d.len(), 0i64)?;
+    fill_keys(&d, &mut keys);
+    ml_sort::argsort(&keys)
+}
+
+fn fill_keys(d: &[f64], keys: &mut [i64])
+    requires d.len() == keys.len()
+{
+    for i in 0..d.len() {
+        keys[i] = ml_real::order_key(-d[i]);
+    }
+}
+
+/// `out[i] = 2^exponent d[order[i]]`.
+fn gather(d: &[f64], order: &[usize], exponent: i32, out: &mut [f64])
+    requires order.len() == d.len() && out.len() == d.len()
+{
+    for i in 0..d.len() {
+        let k = order[i];
+        if k < d.len() {
+            out[i] = ldexp(d[k], exponent);
+        }
+    }
+}
+
+pub fn ordered_values(d: &[f64], order: &[usize], exponent: i32) -> Result<Vec<f64>, Error> {
+    let mut values = filled(d.len(), 0.0)?;
+    gather(&d, &order, exponent, &mut values);
+    if !all_finite(&values) {
+        return Err(Error::Domain);
+    }
+    Ok(values)
+}
+
+/// Copy the rows of `z` in the order `order`.
+fn gather_rows(z: &[f64], n: usize, cols: usize, order: &[usize], out: &mut [f64])
+    requires z.len() == n * cols && order.len() == n && out.len() == n * cols
+{
+    for i in 0..n {
+        let k = order[i];
+        if k < n {
+            proof {
+                row_fits(i as int, n as int, cols as int);
+                row_fits(k as int, n as int, cols as int);
+            }
+            copy(&z[k * cols..k * cols + cols], &mut out[i * cols..i * cols + cols]);
+        }
+    }
+}
+
+pub fn ordered_rows(z: &[f64], n: usize, cols: usize, order: &[usize]) -> Result<Matrix, Error> {
+    let mut rows = zeros(n, cols)?;
+    gather_rows(&z, n, cols, &order, &mut rows.data);
+    proof {
+        assert shaped(rows, n as int, cols as int);
+    }
+    Ok(rows)
+}
+
+pub fn settle(z: &mut [f64], n: usize, cols: usize) {
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, cols as int);
+        }
+        if points_down(&z[i * cols..i * cols + cols]) {
+            negate(&mut z[i * cols..i * cols + cols]);
+        }
+    }
+}
+
+pub fn columns_of(z: &[f64], n: usize, cols: usize) -> Result<Matrix, Error> {
+    let mut out = zeros(cols, n)?;
+    ml_matrix_cells::transpose(&z, n, cols, &mut out.data);
+    proof {
+        assert shaped(out, cols as int, n as int);
+    }
+    Ok(out)
+}
+
+fn signs(rows: &[f64], n: usize, cols: usize, out: &mut [f64])
+    requires rows.len() == n * cols && out.len() == n
+{
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, cols as int);
+        }
+        out[i] = if points_down(&rows[i * cols..i * cols + cols]) { -1.0 } else { 1.0 };
+    }
+}
+
+pub fn settle_columns(v: &mut Matrix, u: &mut Matrix) -> Result<(), Error> {
+    if !is_valid(&v) || !is_valid(&u) {
+        return Err(Error::Shape);
+    }
+    let rows = columns_of(&v.data, v.rows, v.cols)?;
+    let mut factors = filled(v.cols, 1.0)?;
+    signs(&rows.data, v.cols, v.rows, &mut factors);
+    scale_columns(&mut v, &factors)?;
+    scale_columns(&mut u, &factors)
+}

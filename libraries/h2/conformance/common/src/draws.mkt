@@ -1,0 +1,105 @@
+// Python's random.Random(seed), so a seed gives the cases that the earlier
+// Python programs gave.
+
+pub struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+// The chance of a draw below these is 15%, 30% and so on: the value of the
+// Python fraction times 2^53, rounded up.
+pub const P15: u64 = 1351079888211149;
+pub const P20: u64 = 1801439850948199;
+pub const P25: u64 = 2251799813685248;
+pub const P30: u64 = 2702159776422298;
+pub const P40: u64 = 3602879701896397;
+pub const P50: u64 = 4503599627370496;
+pub const P70: u64 = 6305039478318694;
+pub const P80: u64 = 7205759403792794;
+pub const P85: u64 = 7656119366529843;
+pub const P95: u64 = 8556839292003942;
+pub const P10: u64 = 900719925474100;
+
+pub fn random(seed: u32) -> Random {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    std::mt19937::seed(&mut r.state, seed);
+    r
+}
+
+/// A number below `n`.
+pub fn below(r: &mut Random, n: usize) -> usize {
+    let k = std::mt19937::below(&mut r.state, &mut r.cursor, n);
+    k
+}
+
+/// A number from `low` to `high`, both included.
+pub fn between(r: &mut Random, low: usize, high: usize) -> usize {
+    let k = below(&mut r, high - low + 1);
+    low + k
+}
+
+/// A number with this many bits, at most 64.
+pub fn bits(r: &mut Random, count: u32) -> u64 {
+    let drawn = std::mt19937::below_power_of_two(&mut r.state, &mut r.cursor, count);
+    match drawn { Some(n) => n as u64, None => 0 }
+}
+
+/// A fraction below 1, times 2^53.
+pub fn fraction(r: &mut Random) -> u64 {
+    let k = std::mt19937::fraction53(&mut r.state, &mut r.cursor);
+    k
+}
+
+pub fn chance(r: &mut Random, limit: u64) -> bool {
+    let k = fraction(&mut r);
+    k < limit
+}
+
+pub fn choice(r: &mut Random, choices: &[usize]) -> usize {
+    let k = below(&mut r, choices.len());
+    choices[k]
+}
+
+/// Between `low` and `high` bytes from the alphabet, or any bytes when it is
+/// empty.
+pub fn bytes(r: &mut Random, low: usize, high: usize, alphabet: &[u8]) -> Vec<u8> uses alloc {
+    let size = between(&mut r, low, high);
+    sized(&mut r, size, &alphabet)
+}
+
+pub fn sized(r: &mut Random, size: usize, alphabet: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size);
+    if !room { return out; }
+    for i in 0usize..size {
+        if alphabet.len() == 0 {
+            let any = below(&mut r, 256);
+            vec_push(&mut out, any as u8);
+        } else {
+            let k = below(&mut r, alphabet.len());
+            vec_push(&mut out, alphabet[k]);
+        }
+    }
+    out
+}
+
+/// At most five different numbers below `size`. Python draws again after a
+/// repeated number when there are more than 21 to choose from.
+pub fn sample(r: &mut Random, size: usize, selected: &mut [usize]) uses alloc {
+    if size <= 21 {
+        let done = std::mt19937::sample_indices(&mut r.state, &mut r.cursor, size, &mut selected);
+        return;
+    }
+    let mut count: usize = 0;
+    while count < selected.len() {
+        let k = below(&mut r, size);
+        let mut repeated = false;
+        for i in 0usize..count {
+            if selected[i] == k { repeated = true; }
+        }
+        if !repeated {
+            selected[count] = k;
+            count += 1;
+        }
+    }
+}

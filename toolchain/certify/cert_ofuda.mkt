@@ -1,0 +1,928 @@
+// The Ofuda certificate (kotowari/05-toolchain.md sections 6.2 and 11.5):
+// strict reader, consistency rules of single records, canonical writer.
+//
+// Interface
+//   read(bytes, list, doc) -> root       NONE after one report
+//   check(doc, root, list) -> bool       the same rules for a built value
+//   write(doc, root, list, out) -> bool  canonical bytes, after check
+//   digest(bytes)                        the digest of accepted bytes
+//   is_02(doc, root)                     whether it has the 0.2 fields
+//   mode(doc, root)                      EDITABLE, PINNED, EDITABLE_REGISTRY
+//   count_status, summarize              the summary of the obligations
+//
+// The model of a certificate is its own JSON value in a cert_value Doc, with
+// the field names of the specification. Reading stops at the first problem,
+// in the order of the schema below. All problems have no source position.
+//
+// Lists are in canonical order. Files are sorted by path, interfaces by
+// module, examples by function, intrinsics by name, runtime components by id
+// and capabilities, axioms and depends_on by text, each without duplicates.
+// Obligations, assumptions, entry points, examples of a function, goals and
+// partial functions keep the order in which they were produced.
+//
+// Relations between parts are not checked here. The files against the tree
+// digest, the summary against the obligations and the goals of examples
+// against the obligations are normative fields, which a verifier compares
+// with the regenerated certificate (cert_compare).
+
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_text::word_index;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use diag::Diagnostics;
+
+// The certificate format, which says where a verifier takes the sources from.
+// 1: an editable tree without a source selection, verified in place.
+// 2: a pinned root, whose lock and objects ship in the portable sidecar.
+// 3: an editable root bound to the lock that selects its registry packages.
+pub const EDITABLE: i64 = 1;
+pub const PINNED: i64 = 2;
+pub const EDITABLE_REGISTRY: i64 = 3;
+
+const TOP: [u8; 189] = b"ofuda edition stage package entry_points toolchain sources interfaces core definitions base capabilities obligations summary assumptions examples environment codegen artifact package_policy";
+const TOP_02: [u8; 208] = b"ofuda edition stage package entry_points toolchain sources interfaces core definitions base capabilities obligations summary assumptions examples environment codegen artifact package_policy intrinsics partial";
+const TOP_RUNTIME: [u8; 216] = b"ofuda edition stage package entry_points toolchain sources interfaces core definitions base capabilities obligations summary assumptions examples environment codegen artifact package_policy intrinsics partial runtime";
+const TOOLCHAIN: [u8; 78] = b"makoto build kernel prelude proof_library portfolio ukehi_rules saniwa_profile";
+const TOOLCHAIN_02: [u8; 102] = b"makoto build kernel prelude proof_library portfolio ukehi_rules saniwa_profile std intrinsic_contracts";
+const OBLIGATION: [u8; 52] = b"id class span goal status evidence axioms depends_on";
+pub const ROLES: [u8; 40] = b"manifest policy module spec proof script";
+pub const STATUSES: [u8; 19] = b"proved assumed open";
+// The order of the specification's table of assumptions.
+pub const ENVIRONMENT: [u8; 47] = b"E-HW E-OS E-STACK E-IO E-CC E-INPUT E-WORKSPACE";
+const MAX_WORD: i64 = 4294967295;
+
+// Lines are the kinds of cert_value.
+const KINDS: [u8; 53] = b"null\na Boolean\nan integer\na string\nan array\nan object";
+
+fn refuse(l: &mut Diagnostics, code: &[u8], path: &[u8], words: &[u8]) -> bool uses alloc {
+    let message = fill(b"Ofuda `{}`: {}",&path,&words,b"");
+    diag::error(&mut l,&code,diag::generated(),&message);
+    false
+}
+
+fn dotted(path: &[u8], name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}.{}",&path,&name,b"") }
+
+fn indexed(path: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut out = copy(&path);
+    byte(&mut out,91);
+    number(&mut out,i as u64);
+    byte(&mut out,93);
+    out
+}
+
+fn is_kind(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], kind: usize, wanted: &[u8]) -> bool uses alloc {
+    if cert_value::kind(&d,n) == kind { return true; }
+    let found = cert_text::line(&KINDS,cert_value::kind(&d,n));
+    let words = fill(b"expected {}, found {}",&wanted,&found,b"");
+    refuse(&mut l,&cert_codes::OFUDA_WRONG_TYPE,&path,&words)
+}
+
+fn is_text(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    is_kind(&mut l,&d,n,&path,cert_value::STRING,b"a string")
+}
+
+fn is_list(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    is_kind(&mut l,&d,n,&path,cert_value::ARRAY,b"an array")
+}
+
+fn precedes(table: &[u8], name: &[u8], i: usize) -> bool uses alloc {
+    let other = cert_text::word(&table,i);
+    std::byte_index::compare(&name,&other) < 0
+}
+
+/// An object with exactly these fields. The least unknown field is reported
+/// before the least missing one.
+fn object(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], fields: &[u8]) -> bool uses alloc {
+    if !is_kind(&mut l,&d,n,&path,cert_value::TABLE,b"an object") { return false; }
+    let mut extra = NONE;
+    let mut c = first(&d,n);
+    while c != NONE {
+        let name = cert_value::key(&d,c);
+        let known = match word_index(&fields,&name) { Some(_) => name.len() > 0, None => false, };
+        if !known && (extra == NONE || cert_value::compare_keys(&d,c,&d,extra) < 0) { extra = c; }
+        c = next(&d,c);
+    }
+    if extra != NONE {
+        let unknown = cert_value::key(&d,extra);
+        let words = fill(b"unknown field `{}`",&unknown,b"",b"");
+        return refuse(&mut l,&cert_codes::OFUDA_UNKNOWN_FIELD,&path,&words);
+    }
+    let mut absent = NONE;
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&fields,i);
+        if name.len() == 0 { break; }
+        if find(&d,n,&name) == NONE && (absent == NONE || precedes(&fields,&name,absent)) { absent = i; }
+        i += 1;
+    }
+    if absent == NONE { return true; }
+    let least = cert_text::word(&fields,absent);
+    let words = fill(b"missing field `{}`",&least,b"",b"");
+    refuse(&mut l,&cert_codes::OFUDA_MISSING_FIELD,&path,&words)
+}
+
+fn digest_at(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if !is_text(&mut l,&d,n,&path) { return false; }
+    let s = cert_value::text(&d,n);
+    if cert_digest::is_digest(&s) { return true; }
+    let mut shown: Vec<u8> = vec_new();
+    cert_text::put_escaped(&mut shown,&s);
+    let words = fill(b"\"{}\" is not `sha256:` followed by 64 lower-case hex digits",&shown,b"",b"");
+    refuse(&mut l,&cert_codes::OFUDA_BAD_DIGEST,&path,&words)
+}
+
+fn whole(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    is_kind(&mut l,&d,n,&path,cert_value::INTEGER,b"an integer")
+}
+
+fn count_at(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if !whole(&mut l,&d,n,&path) { return false; }
+    let v = cert_value::value(&d,n);
+    if v >= 0 { return true; }
+    let mut words = copy(b"expected a non-negative integer, found ");
+    cert_text::signed(&mut words,v);
+    refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,&path,&words)
+}
+
+fn fits_word(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if cert_value::value(&d,n) <= MAX_WORD { return true; }
+    refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,&path,b"out of range")
+}
+
+/// One of the given words, which `what` describes.
+fn vocabulary(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], table: &[u8], what: &[u8]) -> bool uses alloc {
+    if !is_text(&mut l,&d,n,&path) { return false; }
+    let s = cert_value::text(&d,n);
+    let known = match word_index(&table,&s) { Some(_) => s.len() > 0, None => false, };
+    if known { return true; }
+    not_one(&mut l,&s,&path,&what)
+}
+
+fn not_one(l: &mut Diagnostics, s: &[u8], path: &[u8], what: &[u8]) -> bool uses alloc {
+    let mut shown: Vec<u8> = vec_new();
+    cert_text::put_escaped(&mut shown,&s);
+    let words = fill(b"\"{}\" is not {}",&shown,&what,b"");
+    refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,&path,&words)
+}
+
+/// A set of strings in ascending order.
+fn text_set(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,&path) { return false; }
+    let mut before = NONE;
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        if cert_value::kind(&d,c) != cert_value::STRING {
+            let here = indexed(&path,i);
+            return is_text(&mut l,&d,c,&here);
+        }
+        if before != NONE && cert_value::compare_text(&d,before,&d,c) >= 0 {
+            return refuse(&mut l,&cert_codes::OFUDA_ORDER,&path,b"a set must be listed in ascending order without duplicates");
+        }
+        before = c;
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn obligation_id(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if !is_text(&mut l,&d,n,&path) { return false; }
+    let s = cert_value::text(&d,n);
+    let problem = cert_names::id_problem(&s);
+    if problem.len() == 0 { return true; }
+    refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,&path,&problem)
+}
+
+fn flag_at(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    is_kind(&mut l,&d,n,&path,cert_value::BOOL,b"a Boolean")
+}
+
+// How a list of `name:type` pairs names the type of a field.
+const TEXT: usize = 0;
+const DIGEST: usize = 1;
+const COUNT: usize = 2;
+const WORD: usize = 3;
+const SET: usize = 4;
+const ID: usize = 5;
+const TYPES: [u8; 29] = b"text digest count word set id";
+
+fn typed(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], kind: usize) -> bool uses alloc {
+    if kind == TEXT { return is_text(&mut l,&d,n,&path); }
+    if kind == DIGEST { return digest_at(&mut l,&d,n,&path); }
+    if kind == COUNT { return count_at(&mut l,&d,n,&path); }
+    if kind == WORD { return fits_word(&mut l,&d,n,&path); }
+    if kind == SET { return text_set(&mut l,&d,n,&path); }
+    obligation_id(&mut l,&d,n,&path)
+}
+
+/// Check fields in this order. A field may be the dotted path of a member of
+/// a member. An empty path is that of the certificate itself.
+fn leaves(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], fields: &[u8]) -> bool uses alloc {
+    let mut i = 0usize;
+    while true {
+        let pair = cert_text::word(&fields,i);
+        if pair.len() == 0 { return true; }
+        let mut mark = 0usize;
+        while pair[mark] != 58 { mark += 1; }
+        let kind = match word_index(&TYPES,&pair[mark+1..pair.len()]) { Some(k) => k, None => ID, };
+        let node = at(&d,n,&pair[0..mark]);
+        let mut full = copy(&path);
+        if path.len() > 0 { byte(&mut full,46); }
+        put(&mut full,&pair[0..mark]);
+        if !typed(&mut l,&d,node,&full,kind) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn capability_set(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], services: bool) -> bool uses alloc {
+    if !text_set(&mut l,&d,n,&path) { return false; }
+    let mut c = first(&d,n);
+    while c != NONE {
+        let name = cert_value::text(&d,c);
+        c = next(&d,c);
+        let known = match word_index(&cert_names::CAPABILITIES,&name) { Some(k) => services || k == cert_names::IO, None => false, };
+        if known && name.len() > 0 { continue; }
+        let later = if services { word_index(&cert_names::FUTURE_02,&name) } else { word_index(&cert_names::FUTURE_01,&name) };
+        let named = match later { Some(_) => name.len() > 0, None => false, };
+        let mut words: Vec<u8> = vec_new();
+        if !named { put(&mut words,b"unknown capability `"); } else { put(&mut words,b"capability `"); }
+        put(&mut words,&name);
+        put(&mut words,b"`");
+        if named && services { put(&mut words,b" is not supported in 0.2"); }
+        if named && !services { put(&mut words,b" is not supported in 0.1"); }
+        return refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,&path,&words);
+    }
+    true
+}
+
+/// Whether toolchain.makoto selects the 0.2 schema. Any other version has
+/// the 0.1 schema.
+pub fn is_02(d: &Doc, root: usize) -> bool {
+    cert_value::text_is(&d,find(&d,find(&d,root,b"toolchain"),b"makoto"),b"0.2.0")
+}
+
+pub fn mode(d: &Doc, root: usize) -> i64 { cert_value::value(&d,find(&d,root,b"ofuda")) }
+
+pub fn is_binary(d: &Doc, root: usize) -> bool { cert_value::text_is(&d,at(&d,root,b"package.kind"),b"bin") }
+
+// Every element of a list as an object with these fields, checked in order.
+fn records(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8], names: &[u8], fields: &[u8]) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,&path) { return false; }
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(&path,i);
+        if !object(&mut l,&d,c,&here,&names) || !leaves(&mut l,&d,c,&here,&fields) { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn texts(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,&path) { return false; }
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(&path,i);
+        if !is_text(&mut l,&d,c,&here) { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn read_toolchain(l: &mut Diagnostics, d: &Doc, t: usize, services: bool) -> bool uses alloc {
+    let known = if services { object(&mut l,&d,t,b"toolchain",&TOOLCHAIN_02) } else { object(&mut l,&d,t,b"toolchain",&TOOLCHAIN) };
+    known && object(&mut l,&d,find(&d,t,b"kernel"),b"toolchain.kernel",b"name version build")
+        && leaves(&mut l,&d,t,b"toolchain",b"ukehi_rules:count makoto:text build:digest kernel.name:text kernel.version:text kernel.build:digest prelude:digest proof_library:digest portfolio:text ukehi_rules:word saniwa_profile:text")
+}
+
+fn read_sources(l: &mut Diagnostics, d: &Doc, s: usize, version: i64) -> bool uses alloc {
+    if version == EDITABLE { if !object(&mut l,&d,s,b"sources",b"tree files") { return false; } }
+    else if !object(&mut l,&d,s,b"sources",b"tree files lock") || !leaves(&mut l,&d,s,b"sources",b"lock:digest") { return false; }
+    let files = find(&d,s,b"files");
+    if !is_list(&mut l,&d,files,b"sources.files") { return false; }
+    let mut c = first(&d,files);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(b"sources.files",i);
+        let role = dotted(&here,b"role");
+        let ok = object(&mut l,&d,c,&here,b"path role digest") && leaves(&mut l,&d,c,&here,b"path:text")
+            && vocabulary(&mut l,&d,find(&d,c,b"role"),&role,&ROLES,b"a source role") && leaves(&mut l,&d,c,&here,b"digest:digest");
+        if !ok { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    leaves(&mut l,&d,s,b"sources",b"tree:digest")
+}
+
+fn read_obligation(l: &mut Diagnostics, d: &Doc, o: usize, here: &[u8]) -> bool uses alloc {
+    if !object(&mut l,&d,o,&here,&OBLIGATION) { return false; }
+    if cert_value::kind(&d,find(&d,o,b"evidence")) != cert_value::NULL && !leaves(&mut l,&d,o,&here,b"evidence:digest") { return false; }
+    if !leaves(&mut l,&d,o,&here,b"id:id") { return false; }
+    let class = dotted(&here,b"class");
+    if !vocabulary(&mut l,&d,find(&d,o,b"class"),&class,&cert_names::CLASSES,b"an obligation class") { return false; }
+    if !leaves(&mut l,&d,o,&here,b"span:text goal:digest") { return false; }
+    let status = dotted(&here,b"status");
+    vocabulary(&mut l,&d,find(&d,o,b"status"),&status,&STATUSES,b"`proved`, `assumed` or `open`")
+        && leaves(&mut l,&d,o,&here,b"axioms:set depends_on:set")
+}
+
+fn read_obligations(l: &mut Diagnostics, d: &Doc, n: usize) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,b"obligations") { return false; }
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(b"obligations",i);
+        if !read_obligation(&mut l,&d,c,&here) { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn read_assumptions(l: &mut Diagnostics, d: &Doc, n: usize) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,b"assumptions") { return false; }
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(b"assumptions",i);
+        let kind = dotted(&here,b"kind");
+        let ok = object(&mut l,&d,c,&here,b"kind id span statement")
+            && vocabulary(&mut l,&d,find(&d,c,b"kind"),&kind,b"axiom assume",b"a ledger kind of 0.1 (`axiom` or `assume`)")
+            && leaves(&mut l,&d,c,&here,b"id:text span:text statement:text");
+        if !ok { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn read_uses(l: &mut Diagnostics, d: &Doc, n: usize, path: &[u8]) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,&path) { return false; }
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(&path,i);
+        if !object(&mut l,&d,c,&here,b"example goals") { return false; }
+        let goals = find(&d,c,b"goals");
+        let list = dotted(&here,b"goals");
+        if !is_list(&mut l,&d,goals,&list) { return false; }
+        let mut g = first(&d,goals);
+        let mut k = 0usize;
+        while g != NONE {
+            let place = indexed(&list,k);
+            if !obligation_id(&mut l,&d,g,&place) { return false; }
+            g = next(&d,g);
+            k += 1;
+        }
+        if !leaves(&mut l,&d,c,&here,b"example:text") { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn read_examples(l: &mut Diagnostics, d: &Doc, n: usize) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,b"examples") { return false; }
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(b"examples",i);
+        if !object(&mut l,&d,c,&here,b"function positive negative exempt") { return false; }
+        let exempt = find(&d,c,b"exempt");
+        if cert_value::kind(&d,exempt) != cert_value::NULL {
+            let path = dotted(&here,b"exempt");
+            if !is_text(&mut l,&d,exempt,&path) { return false; }
+            if !cert_value::text_is(&d,exempt,b"singleton outcome") {
+                let s = cert_value::text(&d,exempt);
+                return not_one(&mut l,&s,&path,b"an exemption reason (\"singleton outcome\")");
+            }
+        }
+        let positive = dotted(&here,b"positive");
+        let negative = dotted(&here,b"negative");
+        let ok = leaves(&mut l,&d,c,&here,b"function:text") && read_uses(&mut l,&d,find(&d,c,b"positive"),&positive)
+            && read_uses(&mut l,&d,find(&d,c,b"negative"),&negative);
+        if !ok { return false; }
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn read_environment(l: &mut Diagnostics, d: &Doc, n: usize) -> bool uses alloc {
+    if !is_list(&mut l,&d,n,b"environment") { return false; }
+    let mut least = 0usize;
+    let mut c = first(&d,n);
+    let mut i = 0usize;
+    while c != NONE {
+        let here = indexed(b"environment",i);
+        if !vocabulary(&mut l,&d,c,&here,&ENVIRONMENT,b"an environment assumption of ch. 00 \xc2\xa74.2") { return false; }
+        let s = cert_value::text(&d,c);
+        let index = match word_index(&ENVIRONMENT,&s) { Some(k) => k, None => 0usize, };
+        if index < least {
+            return refuse(&mut l,&cert_codes::OFUDA_ORDER,b"environment",b"environment assumptions are listed once each, in the order of ch. 00 \xc2\xa74.2");
+        }
+        least = index+1;
+        c = next(&d,c);
+        i += 1;
+    }
+    true
+}
+
+fn read_codegen(l: &mut Diagnostics, d: &Doc, n: usize) -> bool uses alloc {
+    if cert_value::text_is(&d,find(&d,n,b"evidence_kind"),b"canonical-core-rebuild") {
+        return object(&mut l,&d,n,b"codegen",b"evidence_kind reproducible")
+            && flag_at(&mut l,&d,find(&d,n,b"reproducible"),b"codegen.reproducible");
+    }
+    let t = find(&d,n,b"tools");
+    let shaped = object(&mut l,&d,n,b"codegen",b"evidence_kind target generated_c recipe tools reproducible")
+        && object(&mut l,&d,find(&d,n,b"recipe"),b"codegen.recipe",b"id digest")
+        && object(&mut l,&d,t,b"codegen.tools",b"cc linker sdk")
+        && leaves(&mut l,&d,n,b"codegen",b"evidence_kind:text");
+    if !shaped { return false; }
+    if !cert_value::text_is(&d,find(&d,n,b"evidence_kind"),b"trusted-native-rebuild") {
+        return refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,b"codegen.evidence_kind",b"unsupported rebuild evidence kind");
+    }
+    if !leaves(&mut l,&d,n,b"codegen",b"target:text generated_c:digest recipe.id:text recipe.digest:digest") { return false; }
+    for i in 0usize..3 {
+        let name = cert_text::word(b"cc linker sdk",i);
+        let path = dotted(b"codegen.tools",&name);
+        let tool = find(&d,t,&name);
+        if !object(&mut l,&d,tool,&path,b"version digest") || !leaves(&mut l,&d,tool,&path,b"version:text digest:digest") { return false; }
+    }
+    flag_at(&mut l,&d,find(&d,n,b"reproducible"),b"codegen.reproducible")
+}
+
+fn read_services(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    if !records(&mut l,&d,find(&d,root,b"intrinsics"),b"intrinsics",b"name contract",b"name:text contract:digest") { return false; }
+    if !texts(&mut l,&d,find(&d,root,b"partial"),b"partial") { return false; }
+    let r = find(&d,root,b"runtime");
+    if r != NONE {
+        let ok = object(&mut l,&d,r,b"runtime",b"workers task_stack_kib max_handles components")
+            && records(&mut l,&d,find(&d,r,b"components"),b"runtime.components",b"id digest",b"id:text digest:digest")
+            && leaves(&mut l,&d,r,b"runtime",b"workers:count workers:word task_stack_kib:count task_stack_kib:word max_handles:count max_handles:word");
+        if !ok { return false; }
+    }
+    leaves(&mut l,&d,root,b"",b"toolchain.std:digest toolchain.intrinsic_contracts:digest")
+}
+
+// The fields, their types and the fixed vocabularies.
+fn check_schema(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let services = is_02(&d,root);
+    let known = if !services { object(&mut l,&d,root,b"$",&TOP) }
+        else if find(&d,root,b"runtime") != NONE { object(&mut l,&d,root,b"$",&TOP_RUNTIME) }
+        else { object(&mut l,&d,root,b"$",&TOP_02) };
+    if !known || !whole(&mut l,&d,find(&d,root,b"ofuda"),b"ofuda") { return false; }
+    let version = mode(&d,root);
+    if version < EDITABLE || version > EDITABLE_REGISTRY {
+        let mut words = copy(b"unsupported format version ");
+        cert_text::signed(&mut words,version);
+        return refuse(&mut l,&cert_codes::OFUDA_VERSION,b"ofuda",&words);
+    }
+    let p = find(&d,root,b"package");
+    let c = find(&d,root,b"capabilities");
+    leaves(&mut l,&d,root,b"",b"edition:text")
+        && vocabulary(&mut l,&d,find(&d,root,b"stage"),b"stage",&cert_names::STAGES,b"a stage S0 to S4")
+        && object(&mut l,&d,p,b"package",b"name version kind")
+        && leaves(&mut l,&d,p,b"package",b"name:text version:text")
+        && vocabulary(&mut l,&d,find(&d,p,b"kind"),b"package.kind",b"bin lib",b"`bin` or `lib`")
+        && texts(&mut l,&d,find(&d,root,b"entry_points"),b"entry_points")
+        && read_toolchain(&mut l,&d,find(&d,root,b"toolchain"),services)
+        && read_sources(&mut l,&d,find(&d,root,b"sources"),version)
+        && records(&mut l,&d,find(&d,root,b"interfaces"),b"interfaces",b"module digest",b"module:text digest:digest")
+        && leaves(&mut l,&d,root,b"",b"core:digest definitions:digest base:digest")
+        && object(&mut l,&d,c,b"capabilities",b"granted used reachable")
+        && capability_set(&mut l,&d,find(&d,c,b"granted"),b"capabilities.granted",services)
+        && capability_set(&mut l,&d,find(&d,c,b"used"),b"capabilities.used",services)
+        && capability_set(&mut l,&d,find(&d,c,b"reachable"),b"capabilities.reachable",services)
+        && read_obligations(&mut l,&d,find(&d,root,b"obligations"))
+        && object(&mut l,&d,find(&d,root,b"summary"),b"summary",b"total proved assumed open")
+        && leaves(&mut l,&d,find(&d,root,b"summary"),b"summary",b"total:count proved:count assumed:count open:count")
+        && read_assumptions(&mut l,&d,find(&d,root,b"assumptions"))
+        && read_examples(&mut l,&d,find(&d,root,b"examples"))
+        && read_environment(&mut l,&d,find(&d,root,b"environment"))
+        && read_codegen(&mut l,&d,find(&d,root,b"codegen"))
+        && object(&mut l,&d,find(&d,root,b"artifact"),b"artifact",b"name size digest")
+        && leaves(&mut l,&d,find(&d,root,b"artifact"),b"artifact",b"name:text size:count digest:digest")
+        && object(&mut l,&d,find(&d,root,b"package_policy"),b"package_policy",b"digest verdict")
+        && leaves(&mut l,&d,find(&d,root,b"package_policy"),b"package_policy",b"digest:digest")
+        && vocabulary(&mut l,&d,at(&d,root,b"package_policy.verdict"),b"package_policy.verdict",b"pass fail",b"`pass` or `fail`")
+        && (!services || read_services(&mut l,&d,root))
+}
+
+// One byte for each string node, 1 when an earlier one has the same text.
+fn repeats(d: &Doc, nodes: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..nodes.len() { byte(&mut out,0); }
+    let which = cert_value::repeated(&d,&nodes);
+    for i in 0usize..which.len() { out[which[i]] = 1; }
+    out
+}
+
+// The same field of every element of a list.
+fn column(d: &Doc, list: usize, name: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut c = first(&d,list);
+    while c != NONE {
+        cert_text::cell(&mut out,find(&d,c,&name));
+        c = next(&d,c);
+    }
+    out
+}
+
+fn invalid(l: &mut Diagnostics, path: &[u8], words: &[u8]) -> bool uses alloc {
+    refuse(&mut l,&cert_codes::OFUDA_INVALID_VALUE,&path,&words)
+}
+
+fn inconsistent(l: &mut Diagnostics, path: &[u8], words: &[u8]) -> bool uses alloc {
+    refuse(&mut l,&cert_codes::OFUDA_INCONSISTENT,&path,&words)
+}
+
+fn misplaced(l: &mut Diagnostics, path: &[u8], words: &[u8]) -> bool uses alloc {
+    refuse(&mut l,&cert_codes::OFUDA_ORDER,&path,&words)
+}
+
+// Refuse a list that is not sorted by these strings, or repeats one.
+fn sorted(d: &Doc, nodes: &[usize], i: usize) -> bool { i == 0 || cert_value::compare_text(&d,nodes[i-1],&d,nodes[i]) < 0 }
+
+fn is_function(s: &[u8], services: bool) -> bool uses alloc {
+    if services { return cert_names::is_function_name_02(&s); }
+    cert_names::is_function_name(&s)
+}
+
+fn functions(l: &mut Diagnostics, d: &Doc, list: usize, path: &[u8], what: &[u8], services: bool) -> bool uses alloc {
+    let nodes = cert_value::children(&d,list);
+    let twice = repeats(&d,&nodes);
+    for i in 0usize..nodes.len() {
+        let here = indexed(&path,i);
+        let s = cert_value::text(&d,nodes[i]);
+        if !is_function(&s,services) { return invalid(&mut l,&here,b"not a qualified function name"); }
+        if twice[i] == 1 {
+            let words = fill(b"duplicate {} `{}`",&what,&s,b"");
+            return misplaced(&mut l,&here,&words);
+        }
+    }
+    true
+}
+
+fn check_toolchain(l: &mut Diagnostics, d: &Doc, t: usize) -> bool uses alloc {
+    let version = cert_value::text(&d,find(&d,t,b"makoto"));
+    if !cert_names::is_version(&version) { return invalid(&mut l,b"toolchain.makoto",b"a toolchain version is `MAJOR.MINOR.PATCH`"); }
+    for i in 0usize..4 {
+        let name = cert_text::word(b"kernel.name kernel.version portfolio saniwa_profile",i);
+        let s = cert_value::text(&d,at(&d,t,&name));
+        if cert_names::is_token(&s) { continue; }
+        let path = dotted(b"toolchain",&name);
+        return invalid(&mut l,&path,b"an identity token is ASCII letters, digits and `._/+-`");
+    }
+    true
+}
+
+fn check_files(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let paths = column(&d,at(&d,root,b"sources.files"),b"path");
+    for i in 0usize..paths.len() {
+        let here = indexed(b"sources.files",i);
+        let s = cert_value::text(&d,paths[i]);
+        let problem = cert_names::path_problem(&s);
+        if problem.len() > 0 {
+            let path = dotted(&here,b"path");
+            return invalid(&mut l,&path,&problem);
+        }
+        if !sorted(&d,&paths,i) { return misplaced(&mut l,&here,b"files must be sorted by path, without duplicates"); }
+    }
+    let modules = column(&d,find(&d,root,b"interfaces"),b"module");
+    for i in 0usize..modules.len() {
+        let here = indexed(b"interfaces",i);
+        let s = cert_value::text(&d,modules[i]);
+        if !cert_names::is_identifier(&s) {
+            let path = dotted(&here,b"module");
+            return invalid(&mut l,&path,b"not a module name");
+        }
+        if !sorted(&d,&modules,i) { return misplaced(&mut l,&here,b"interfaces must be sorted by module, without duplicates"); }
+    }
+    true
+}
+
+fn check_names(l: &mut Diagnostics, d: &Doc, list: usize, here: &[u8]) -> bool uses alloc {
+    let mut c = first(&d,list);
+    while c != NONE {
+        let s = cert_value::text(&d,c);
+        if !cert_names::is_opaque_name(&s) {
+            let mut shown: Vec<u8> = vec_new();
+            cert_text::put_escaped(&mut shown,&s);
+            let words = fill(b"\"{}\" is not a name",&shown,b"",b"");
+            return invalid(&mut l,&here,&words);
+        }
+        c = next(&d,c);
+    }
+    true
+}
+
+fn check_obligation(l: &mut Diagnostics, d: &Doc, root: usize, o: usize, here: &[u8]) -> bool uses alloc {
+    let id = cert_value::text(&d,find(&d,o,b"id"));
+    let class = cert_value::text(&d,find(&d,o,b"class"));
+    let named = cert_text::word(&cert_names::CLASSES,cert_names::id_class(&id));
+    if std::byte_index::compare(&class,&named) != 0 {
+        let path = dotted(&here,b"class");
+        let words = fill(b"class `{}` but the id `{}` names class `{}`",&class,&id,&named);
+        return inconsistent(&mut l,&path,&words);
+    }
+    if !is_02(&d,root) && !cert_names::id_is_01(&id) {
+        let path = dotted(&here,b"id");
+        let version = cert_value::text(&d,at(&d,root,b"toolchain.makoto"));
+        let words = fill(b"`{}` is a 0.2 obligation id in a certificate for language {}",&id,&version,b"");
+        return invalid(&mut l,&path,&words);
+    }
+    let span = cert_value::text(&d,find(&d,o,b"span"));
+    if !cert_names::is_location(&span) {
+        let path = dotted(&here,b"span");
+        return not_one(&mut l,&span,&path,b"`path:line:col`");
+    }
+    let open = cert_value::text_is(&d,find(&d,o,b"status"),b"open");
+    let bare = cert_value::kind(&d,find(&d,o,b"evidence")) == cert_value::NULL;
+    if open != bare {
+        let path = dotted(&here,b"evidence");
+        if open { return inconsistent(&mut l,&path,b"an open obligation has no selected evidence"); }
+        return inconsistent(&mut l,&path,b"a proved or assumed obligation names its evidence");
+    }
+    let axioms = find(&d,o,b"axioms");
+    if open && first(&d,axioms) != NONE {
+        let path = dotted(&here,b"axioms");
+        return inconsistent(&mut l,&path,b"an open obligation has no audited axioms");
+    }
+    check_names(&mut l,&d,axioms,&here) && check_names(&mut l,&d,find(&d,o,b"depends_on"),&here)
+}
+
+fn check_obligations(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let list = find(&d,root,b"obligations");
+    let nodes = cert_value::children(&d,list);
+    let ids = column(&d,list,b"id");
+    let twice = repeats(&d,&ids);
+    for i in 0usize..nodes.len() {
+        let here = indexed(b"obligations",i);
+        if twice[i] == 1 {
+            let id = cert_value::text(&d,ids[i]);
+            let words = fill(b"duplicate obligation id `{}`",&id,b"",b"");
+            return misplaced(&mut l,&here,&words);
+        }
+        if !check_obligation(&mut l,&d,root,nodes[i],&here) { return false; }
+    }
+    true
+}
+
+fn check_assumptions(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let list = find(&d,root,b"assumptions");
+    let nodes = cert_value::children(&d,list);
+    let ids = column(&d,list,b"id");
+    let twice = repeats(&d,&ids);
+    for i in 0usize..nodes.len() {
+        let here = indexed(b"assumptions",i);
+        let id = cert_value::text(&d,ids[i]);
+        if !cert_names::is_opaque_name(&id) {
+            let path = dotted(&here,b"id");
+            return invalid(&mut l,&path,b"a ledger id is a non-empty name without whitespace");
+        }
+        if twice[i] == 1 {
+            let words = fill(b"duplicate ledger entry `{}`",&id,b"",b"");
+            return misplaced(&mut l,&here,&words);
+        }
+        let span = cert_value::text(&d,find(&d,nodes[i],b"span"));
+        if !cert_names::is_location(&span) {
+            let path = dotted(&here,b"span");
+            return invalid(&mut l,&path,b"not `path:line:col`");
+        }
+        if cert_value::text_is(&d,find(&d,nodes[i],b"statement"),b"") {
+            let path = dotted(&here,b"statement");
+            return invalid(&mut l,&path,b"empty statement");
+        }
+    }
+    true
+}
+
+fn check_goals(l: &mut Diagnostics, d: &Doc, list: usize, path: &[u8]) -> bool uses alloc {
+    let goals = cert_value::children(&d,list);
+    let twice = repeats(&d,&goals);
+    for k in 0usize..goals.len() {
+        let id = cert_value::text(&d,goals[k]);
+        let here = indexed(&path,k);
+        if cert_names::id_class(&id) != cert_names::EXAMPLE {
+            let words = fill(b"`{}` is not of class `example`",&id,b"",b"");
+            return inconsistent(&mut l,&here,&words);
+        }
+        if twice[k] == 1 {
+            let words = fill(b"duplicate goal `{}`",&id,b"",b"");
+            return misplaced(&mut l,&here,&words);
+        }
+    }
+    true
+}
+
+// The positive uses of a function, then its negative ones. No example may
+// occur twice in both together.
+fn check_uses(l: &mut Diagnostics, d: &Doc, e: usize, path: &[u8]) -> bool uses alloc {
+    let positive = find(&d,e,b"positive");
+    let mut nodes = cert_value::children(&d,positive);
+    let negative = cert_value::children(&d,find(&d,e,b"negative"));
+    let split = nodes.len();
+    for i in 0usize..negative.len() { cert_text::cell(&mut nodes,negative[i]); }
+    let mut names: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() { cert_text::cell(&mut names,find(&d,nodes[i],b"example")); }
+    let twice = repeats(&d,&names);
+    for i in 0usize..nodes.len() {
+        let mut list = copy(&path);
+        if i < split { put(&mut list,b".positive"); } else { put(&mut list,b".negative"); }
+        let here = indexed(&list,if i < split { i } else { i-split });
+        let name = cert_value::text(&d,names[i]);
+        if !cert_names::is_example_name(&name) {
+            let place = dotted(&here,b"example");
+            return invalid(&mut l,&place,b"not an example name `module::@example<k>`");
+        }
+        if twice[i] == 1 {
+            let words = fill(b"example `{}` listed twice",&name,b"",b"");
+            return misplaced(&mut l,&here,&words);
+        }
+        let goals = find(&d,nodes[i],b"goals");
+        let place = dotted(&here,b"goals");
+        if first(&d,goals) == NONE { return invalid(&mut l,&place,b"an example has goals"); }
+        if !check_goals(&mut l,&d,goals,&place) { return false; }
+    }
+    true
+}
+
+fn check_examples(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let list = find(&d,root,b"examples");
+    let nodes = cert_value::children(&d,list);
+    let names = column(&d,list,b"function");
+    for i in 0usize..nodes.len() {
+        let here = indexed(b"examples",i);
+        let name = cert_value::text(&d,names[i]);
+        if !is_function(&name,is_02(&d,root)) {
+            let path = dotted(&here,b"function");
+            return invalid(&mut l,&path,b"not a qualified function name");
+        }
+        if !sorted(&d,&names,i) { return misplaced(&mut l,&here,b"example records must be sorted by function, without duplicates"); }
+        let exempt = cert_value::kind(&d,find(&d,nodes[i],b"exempt")) != cert_value::NULL;
+        if exempt && first(&d,find(&d,nodes[i],b"negative")) != NONE {
+            let path = dotted(&here,b"negative");
+            return inconsistent(&mut l,&path,b"an exempt function cannot have negative examples");
+        }
+        if !check_uses(&mut l,&d,nodes[i],&here) { return false; }
+    }
+    true
+}
+
+fn check_codegen(l: &mut Diagnostics, d: &Doc, n: usize) -> bool uses alloc {
+    let target = cert_value::text(&d,find(&d,n,b"target"));
+    if !cert_names::is_token(&target) { return invalid(&mut l,b"codegen.target",b"not an identity token"); }
+    let recipe = cert_value::text(&d,at(&d,n,b"recipe.id"));
+    if !cert_names::is_token(&recipe) { return invalid(&mut l,b"codegen.recipe.id",b"not an identity token"); }
+    for i in 0usize..3 {
+        let name = cert_text::word(b"tools.cc.version tools.linker.version tools.sdk.version",i);
+        let version = cert_value::text(&d,at(&d,n,&name));
+        if cert_names::is_line_text(&version) { continue; }
+        let path = dotted(b"codegen",&name);
+        return invalid(&mut l,&path,b"a tool version is one line of text");
+    }
+    true
+}
+
+fn check_runtime(l: &mut Diagnostics, d: &Doc, r: usize) -> bool uses alloc {
+    let stack = cert_value::value(&d,find(&d,r,b"task_stack_kib"));
+    if stack < 64 || stack > 8192 { return invalid(&mut l,b"runtime.task_stack_kib",b"outside 64..=8192"); }
+    let handles = cert_value::value(&d,find(&d,r,b"max_handles"));
+    if handles < 128 || handles > 16777216 { return invalid(&mut l,b"runtime.max_handles",b"outside 128..=16777216"); }
+    let ids = column(&d,find(&d,r,b"components"),b"id");
+    for i in 0usize..ids.len() {
+        let here = indexed(b"runtime.components",i);
+        let id = cert_value::text(&d,ids[i]);
+        if !cert_names::is_token(&id) {
+            let path = dotted(&here,b"id");
+            return invalid(&mut l,&path,b"not an identity token");
+        }
+        if !sorted(&d,&ids,i) { return misplaced(&mut l,&here,b"runtime components must be sorted by id, without duplicates"); }
+    }
+    true
+}
+
+fn check_services(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let names = column(&d,find(&d,root,b"intrinsics"),b"name");
+    for i in 0usize..names.len() {
+        let here = indexed(b"intrinsics",i);
+        let name = cert_value::text(&d,names[i]);
+        if !cert_names::is_intrinsic_name(&name) {
+            let path = dotted(&here,b"name");
+            return not_one(&mut l,&name,&path,b"an intrinsic record name");
+        }
+        if !sorted(&d,&names,i) { return misplaced(&mut l,&here,b"intrinsics must be sorted by name, without duplicates"); }
+    }
+    if !functions(&mut l,&d,find(&d,root,b"partial"),b"partial",b"partial function",true) { return false; }
+    let mut wanted = false;
+    let granted = cert_value::children(&d,at(&d,root,b"capabilities.granted"));
+    for i in 0usize..granted.len() {
+        let name = cert_value::text(&d,granted[i]);
+        match word_index(&cert_names::CAPABILITIES,&name) {
+            Some(k) => { if cert_names::needs_runtime(k) { wanted = true; } },
+            None => {},
+        }
+    }
+    if !is_binary(&d,root) { wanted = false; }
+    let r = find(&d,root,b"runtime");
+    if r != NONE && !wanted { return inconsistent(&mut l,b"runtime",b"only a binary granted `thread` or a host effect records a runtime"); }
+    if r == NONE && wanted { return inconsistent(&mut l,b"runtime",b"a binary granted `thread` or a host effect records its runtime"); }
+    r == NONE || check_runtime(&mut l,&d,r)
+}
+
+// The rules of single records that the types do not express.
+fn check_rules(l: &mut Diagnostics, d: &Doc, root: usize) -> bool uses alloc {
+    let services = is_02(&d,root);
+    if !cert_value::text_is(&d,find(&d,root,b"edition"),&cert_names::EDITION) {
+        return invalid(&mut l,b"edition",b"unknown edition; the only edition is \"2027\"");
+    }
+    let name = cert_value::text(&d,at(&d,root,b"package.name"));
+    if !cert_names::is_package_name(&name) { return invalid(&mut l,b"package.name",b"not a package name"); }
+    let version = cert_value::text(&d,at(&d,root,b"package.version"));
+    if !cert_names::is_version(&version) { return invalid(&mut l,b"package.version",b"a version is `MAJOR.MINOR.PATCH`"); }
+    let binary = is_binary(&d,root);
+    let codegen = find(&d,root,b"codegen");
+    let native = find(&d,codegen,b"target") != NONE;
+    if binary != native { return invalid(&mut l,b"codegen.evidence_kind",b"the rebuild kind must match the package kind"); }
+    let entries = find(&d,root,b"entry_points");
+    if !binary && first(&d,entries) != NONE { return invalid(&mut l,b"entry_points",b"a source library has no executable entry point"); }
+    if binary && first(&d,entries) == NONE { return invalid(&mut l,b"entry_points",b"a binary package has an entry point"); }
+    let listed = functions(&mut l,&d,entries,b"entry_points",b"entry point",services)
+        && check_toolchain(&mut l,&d,find(&d,root,b"toolchain")) && check_files(&mut l,&d,root)
+        && check_obligations(&mut l,&d,root) && check_assumptions(&mut l,&d,root) && check_examples(&mut l,&d,root)
+        && (!native || check_codegen(&mut l,&d,codegen));
+    if !listed { return false; }
+    let artifact = cert_value::text(&d,at(&d,root,b"artifact.name"));
+    if !cert_names::is_package_name(&artifact) { return invalid(&mut l,b"artifact.name",b"not an artifact name"); }
+    !services || check_services(&mut l,&d,root)
+}
+
+pub fn check(d: &Doc, root: usize, list: &mut Diagnostics) -> bool uses alloc {
+    check_schema(&mut list,&d,root) && check_rules(&mut list,&d,root)
+}
+
+pub fn read(bytes: &[u8], list: &mut Diagnostics, out: &mut Doc) -> usize uses alloc {
+    let bad = cert_json::utf8_problem(&bytes);
+    if bad.len() > 0 {
+        let words = fill(b"the Ofuda is not UTF-8: {}",&bad,b"",b"");
+        diag::error(&mut list,&cert_codes::OFUDA_NOT_UTF8,diag::generated(),&words);
+        return NONE;
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::read(&bytes,&mut out,&mut problem);
+    if root == NONE {
+        let words = fill(b"the Ofuda is not Makoto canonical JSON: {}",&problem,b"",b"");
+        diag::error(&mut list,&cert_codes::OFUDA_NOT_CANONICAL,diag::generated(),&words);
+        return NONE;
+    }
+    if !check(&out,root,&mut list) { return NONE; }
+    root
+}
+
+/// The canonical bytes, which have no newline at their end. Nothing is
+/// written for a certificate that the reader would refuse.
+pub fn write(d: &Doc, root: usize, list: &mut Diagnostics, out: &mut Vec<u8>) -> bool uses alloc {
+    if !check(&d,root,&mut list) { return false; }
+    cert_value::put_canonical(&mut out,&d,root);
+    true
+}
+
+pub fn digest(bytes: &[u8]) -> Vec<u8> uses alloc { cert_digest::of(b"ofuda",&bytes) }
+
+/// The obligations with this status.
+pub fn count_status(d: &Doc, root: usize, status: &[u8]) -> i64 {
+    let mut n = 0i64;
+    let mut c = first(&d,find(&d,root,b"obligations"));
+    while c != NONE {
+        if cert_value::text_is(&d,find(&d,c,b"status"),&status) { n += 1; }
+        c = next(&d,c);
+    }
+    n
+}
+
+/// Set the summary to the counts of the obligation list.
+pub fn summarize(d: &mut Doc, root: usize) uses alloc {
+    let summary = cert_value::table(&mut d);
+    let total = cert_value::size(&d,find(&d,root,b"obligations")) as i64;
+    cert_value::put_integer(&mut d,summary,b"total",total);
+    for i in 0usize..3 {
+        let status = cert_text::word(&STATUSES,i);
+        let n = count_status(&d,root,&status);
+        cert_value::put_integer(&mut d,summary,&status,n);
+    }
+    cert_value::set(&mut d,root,b"summary",summary);
+}

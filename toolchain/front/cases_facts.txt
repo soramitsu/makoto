@@ -1,0 +1,444 @@
+# each-name-once 0.1 references
+== src/b.mkt
+use c::S;
+pub fn get(s: S) -> u8 { let t: c::S = c::make(); t.v + 0 * s.v }
+fn arr(a: [u8; c::N]) -> u8 { a[0] }
+== src/c.mkt
+pub struct S { pub v: u8 }
+pub const N: usize = 2;
+pub fn make() -> S { S { v: 1 } }
+== src/main.mkt
+mod b;
+mod c;
+fn main() {}
+--
+b src/b.mkt:0 use -> c::S
+b src/b.mkt:24 decl b::get -> c::S
+b src/b.mkt:42 body b::get -> c::S
+b src/b.mkt:49 body b::get -> c::make
+b src/b.mkt:91 decl b::arr -> c::N
+c src/c.mkt:68 decl c::make -> c::S
+c src/c.mkt:72 body c::make -> c::S
+# contract-and-implementation 0.1 references
+== src/b.mkt
+pub fn f(x: W) -> u8 { let y = c::K; if x == W::A { y } else { 1 } }
+== src/b.spec.mkt
+use c::W;
+pub fn f(x: W) -> u8 ensures result == 1;
+example f(W::A) == 1;
+== src/c.mkt
+
+== src/c.spec.mkt
+pub enum W { A, B }
+pub const K: u8 = 1;
+== src/main.mkt
+mod b;
+mod c;
+fn main() {}
+--
+b src/b.mkt:12 decl b::f -> c::W
+b src/b.mkt:31 body b::f -> c::K
+b src/b.mkt:45 body b::f -> c::W
+b src/b.spec.mkt:0 use -> c::W
+b src/b.spec.mkt:22 decl b::f -> c::W
+b src/b.spec.mkt:60 example -> b::f
+b src/b.spec.mkt:62 example -> c::W
+# effects-of-calls 0.1 effects
+== src/main.mkt
+fn p() uses io { println(); }
+fn q() uses io {}
+fn r() { }
+fn main() uses io { p(); r(); }
+--
+main::p uses io
+  calls use io
+main::q uses io
+  calls use
+main::r uses
+  calls use
+main::main uses io
+  calls use io
+used io
+reachable io
+# effects-not-reached 0.1 effects
+== src/main.mkt
+fn q() uses io {}
+fn main() {}
+--
+main::q uses io
+  calls use
+main::main uses
+  calls use
+used io
+reachable
+# effects-of-scratch 0.2 effects
+== src/main.mkt
+fn visit(buf: &mut [u8]) {}
+fn work() uses alloc { visit(&mut scratch_bytes(4)); }
+fn main() uses alloc { work(); }
+--
+main::visit uses
+  calls use
+main::work uses alloc
+  calls use alloc
+main::main uses alloc
+  calls use alloc
+used alloc
+reachable alloc
+# item-tables 0.1 review some
+== src/main.mkt
+mod b;
+mod a;
+use a::f;
+fn main() {}
+fn z() {}
+example z();
+== src/a.mkt
+pub fn f() {}
+pub fn g() {}
+example g();
+== src/a.spec.mkt
+pub fn g() ensures true;
+example g() != ();
+== src/a.proof.mkt
+pub lemma l() {}
+== src/b.mkt
+pub spec fn s() -> int { 1 }
+--
+undeclared a::f
+no undeclared a::g
+no undeclared main::
+# item-tables-interfaces 0.1 interfaces
+== src/main.mkt
+mod b;
+mod a;
+use a::f;
+fn main() {}
+fn z() {}
+example z();
+== src/a.mkt
+pub fn f() {}
+pub fn g() {}
+example g();
+== src/a.spec.mkt
+pub fn g() ensures true;
+example g() != ();
+== src/a.proof.mkt
+pub lemma l() {}
+== src/b.mkt
+pub spec fn s() -> int { 1 }
+--
+main
+b
+a src/a.spec.mkt
+# interface-dependencies 0.1 interfaces
+== src/main.mkt
+mod a;
+mod b;
+fn main() {}
+== src/a.spec.mkt
+use b::T;
+pub spec fn s(x: T) -> bool { b::t(x) }
+== src/a.mkt
+== src/b.spec.mkt
+pub type T = u8;
+pub spec fn t(x: T) -> bool { x > 0 }
+== src/b.mkt
+--
+main
+a src/a.spec.mkt uses b
+b src/b.spec.mkt
+# one-declaration-of-an-invariant 0.2 references some
+== src/main.mkt
+mod intervals; use intervals::Range; use intervals::range; use intervals::min; fn main() { let r: Range = range(); let n = min(&r); }
+== src/intervals.mkt
+pub struct Range { lo: u64, hi: u64 } invariant |r| r.lo <= r.hi
+        pub fn min(r: &Range) -> u64 { r.lo }
+        pub fn range() -> Range { Range { lo: 1, hi: 2 } }
+--
+-> intervals::Range
+no {fields#
+# reversed-methods 0.2 references some
+== src/main.mkt
+mod data; fn main() {}
+== src/data.spec.mkt
+pub enum A { First } pub const K: u8 = 1;
+            impl A { pub fn left(&self) -> u8 ensures result == K; pub fn right(&self) -> u8 ensures result == K; }
+== src/data.mkt
+impl A { pub fn right(&self) -> u8 { K } pub fn left(&self) -> u8 { K } }
+--
+body data::data::A::right -> data::K
+body data::data::A::left -> data::K
+decl data::data::A::left -> data::K
+decl data::data::A::right -> data::K
+# inherent-contracts 0.2 review some
+== src/main.mkt
+mod data; fn main() {}
+== src/data.spec.mkt
+
+pub enum A { First }
+pub enum B { Second }
+pub fn code() -> u8 ensures result == 0;
+impl A { pub fn code(&self) -> u8 ensures result == 1; }
+impl B { pub fn code(&self) -> u8 ensures result == 2; }
+example code() == 0;
+example A::code(A::First) == 1;
+example B::code(B::Second) == 2;
+== src/data.mkt
+
+impl B { pub fn code(&self) -> u8 { 2 } }
+impl A { pub fn code(&self) -> u8 { 1 } }
+pub fn code() -> u8 { 0 }
+--
+traits none
+no undeclared
+# inherent-contracts-examples 0.2 references some
+== src/main.mkt
+mod data; fn main() {}
+== src/data.spec.mkt
+
+pub enum A { First }
+pub enum B { Second }
+pub fn code() -> u8 ensures result == 0;
+impl A { pub fn code(&self) -> u8 ensures result == 1; }
+impl B { pub fn code(&self) -> u8 ensures result == 2; }
+example code() == 0;
+example A::code(A::First) == 1;
+example B::code(B::Second) == 2;
+== src/data.mkt
+
+impl B { pub fn code(&self) -> u8 { 2 } }
+impl A { pub fn code(&self) -> u8 { 1 } }
+pub fn code() -> u8 { 0 }
+--
+example -> data::code
+example -> data::data::A::code
+example -> data::data::B::code
+# effects-of-services 0.2 effects some
+== src/main.mkt
+
+partial fn spin(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    while false { }
+    loop { break; }
+    spin(x - 1)
+}
+partial fn main() uses thread, env, rand, time, net, fs, alloc, io {
+   let x = spin(1);
+   let t = os_unix_ms();
+   let s = os_steady_ms();
+   print_bytes(b"ok");
+}
+--
+main::main uses io alloc fs net time rand env thread
+  calls use io time
+used io alloc fs net time rand env thread
+# effects-of-services-denied 0.2 denied
+== src/main.mkt
+
+partial fn spin(x: u64) -> u64 {
+    if x == 0 { return 0; }
+    while false { }
+    loop { break; }
+    spin(x - 1)
+}
+partial fn main() uses thread, env, rand, time, net, fs, alloc, io {
+   let x = spin(1);
+   let t = os_unix_ms();
+   let s = os_steady_ms();
+   print_bytes(b"ok");
+}
+--
+`main::main` uses `io`, which the package's `[capabilities]` do not grant
+`main::main` uses `alloc`, which the package's `[capabilities]` do not grant
+`main::main` uses `fs`, which the package's `[capabilities]` do not grant
+`main::main` uses `net`, which the package's `[capabilities]` do not grant
+`main::main` uses `time`, which the package's `[capabilities]` do not grant
+`main::main` uses `rand`, which the package's `[capabilities]` do not grant
+`main::main` uses `env`, which the package's `[capabilities]` do not grant
+`main::main` uses `thread`, which the package's `[capabilities]` do not grant
+# effects-of-scratch-denied 0.2 denied
+== src/main.mkt
+fn visit(buf: &mut [u8]) {}
+        fn work() uses alloc { visit(&mut scratch_bytes(4)); }
+        fn main() uses alloc { work(); }
+--
+`main::work` uses `alloc`, which the package's `[capabilities]` do not grant
+`main::main` uses `alloc`, which the package's `[capabilities]` do not grant
+# carried-not-reached 0.2 effects
+== std text
+== src/main.mkt
+use std::text; fn main() -> u8 { text::quiet(0) }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+main::main uses
+  calls use
+text::quiet uses
+  calls use
+used
+reachable
+# carried-not-reached-denied 0.2 denied some
+== std text
+== src/main.mkt
+use std::text; fn main() -> u8 { text::quiet(0) }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+no `
+# own-module-denied 0.2 denied
+== src/main.mkt
+mod text; fn main() -> u8 { text::quiet(0) }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+`text::wide` uses `alloc`, which the package's `[capabilities]` do not grant
+`text::relay` uses `alloc`, which the package's `[capabilities]` do not grant
+# own-module 0.2 effects some
+== src/main.mkt
+mod text; fn main() -> u8 { text::quiet(0) }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+main::main uses
+text::quiet uses
+text::wide uses alloc
+text::relay uses alloc
+used alloc
+# carried-and-reached 0.2 effects some
+== std text
+== src/main.mkt
+use std::text; fn main() -> u8 uses alloc { text::relay(0) }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+main::main uses alloc
+text::wide uses alloc
+text::relay uses alloc
+used alloc
+reachable alloc
+no text::quiet
+# carried-and-reached-denied 0.2 denied
+== std text
+== src/main.mkt
+use std::text; fn main() -> u8 uses alloc { text::relay(0) }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+`main::main` uses `alloc`, which the package's `[capabilities]` do not grant
+`text::wide` uses `alloc`, which the package's `[capabilities]` do not grant
+`text::relay` uses `alloc`, which the package's `[capabilities]` do not grant
+# carried-beside-another-module-denied 0.2 denied
+== std text
+== src/main.mkt
+mod heavy; use std::text; fn main() -> u8 { text::quiet(0) }
+== src/heavy.mkt
+pub fn heavy(n: u8) -> u8 uses alloc { n }
+== src/text.mkt
+pub fn quiet(n: u8) -> u8 { n }
+pub fn wide(n: u8) -> u8 uses alloc { n }
+pub fn relay(n: u8) -> u8 uses alloc { wide(n) }
+--
+`heavy::heavy` uses `alloc`, which the package's `[capabilities]` do not grant
+# streamed-bytes-denied 0.1 denied
+== src/main.mkt
+
+        fn consume(buf: &mut [u8]) -> u8 uses io {
+            assert buf.len() == 4 && buf[3] == 0;
+            match read_byte() {
+                Some(byte) => { buf[3] = byte; print_uint(buf[3] as u64); println(); buf[3] },
+                None => { print_str("end"); buf[3] },
+            }
+        }
+        fn main() -> u8 uses io {
+            let first = consume(&mut scratch_bytes(2 + 2));
+            let second = consume(&mut scratch_bytes(4));
+            let last = consume(&mut scratch_bytes(4));
+            first | second | last
+        }
+    
+--
+`main::consume` uses `io`, which the package's `[capabilities]` do not grant
+`main::main` uses `io`, which the package's `[capabilities]` do not grant
+# effects-of-instances 0.2 effects some
+== src/main.mkt
+
+fn read<T>(fallback: T) -> T uses io { let b = read_byte(); fallback }
+fn keep<T>(x: T) -> T { x }
+fn main() -> u8 uses io { let b = read(9u8); keep(b) }
+--
+  calls use io
+reachable io
+# generic-contract 0.2 review some
+== src/main.mkt
+mod ops; use ops::pass; struct Key { value: u8 } fn main() -> u8 { let k = pass(Key { value: 23 }); k.value }
+== src/ops.mkt
+pub fn pass<T>(x: T) -> T { x }
+== src/ops.spec.mkt
+pub fn pass<T>(x: T) -> T ensures result == x; example pass(7u16) == 7u16; example pass(7u16) != 8u16;
+--
+traits none
+no undeclared
+# generic-contract-references 0.2 references some
+== src/main.mkt
+mod ops; use ops::pass; struct Key { value: u8 } fn main() -> u8 { let k = pass(Key { value: 23 }); k.value }
+== src/ops.mkt
+pub fn pass<T>(x: T) -> T { x }
+== src/ops.spec.mkt
+pub fn pass<T>(x: T) -> T ensures result == x; example pass(7u16) == 7u16; example pass(7u16) != 8u16;
+--
+-> ops::pass
+# trait-member 0.2 references some
+== src/main.mkt
+
+const LIMIT: u8 = 9;
+pub trait Read { fn read(&self) -> u8; }
+struct Gauge { value: u8 }
+impl Read for Gauge {
+    fn read(&self) -> u8 ensures result == LIMIT { LIMIT }
+}
+fn main() {}
+--
+decl main::<main::Gauge as main::Read>::read -> main::LIMIT
+body main::<main::Gauge as main::Read>::read -> main::LIMIT
+# contract-in-a-specification-file 0.1 review some
+== src/data.spec.mkt
+
+        pub spec fn total(s: Seq<u8>) -> int decreases s.len() {
+            if s.len() == 0 { 0 } else { s[0] + total(s.subrange(1,s.len())) }
+        }
+        pub fn swap(a: &mut [u8]) -> bool
+            requires a.len() == 2
+            ensures a == old(a).update(0,old(a[1])).update(1,old(a[0]))
+            ensures total(a) == total(old(a))
+            ensures result == (old(a[0]) != old(a[1]));
+        example swap([4,9] => [9,4]) == true;
+        example swap([4,9] => [4,9]) != true;
+        example swap([5,5] => [5,5]) == false;
+    
+== src/main.mkt
+mod data; use data::swap; fn main() -> u8 { let mut a = [4u8,9]; let changed = swap(&mut a); if changed { a[0] } else { 0 } }
+== src/data.mkt
+
+        pub fn swap(a: &mut [u8]) -> bool {
+            let old_first = a[0];
+            a[0] = a[1];
+            a[1] = old_first;
+            a[0] != a[1]
+        }
+    
+--
+traits none
+no undeclared

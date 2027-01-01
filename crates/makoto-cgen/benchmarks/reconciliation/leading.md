@@ -25,7 +25,7 @@ checks this permutation against the complete instruction sections.
 ## M1 Ultra results on 2026-12-18
 
 Each build passed 17/18 elapsed comparisons against the
-[matched Rust control](valid_first_rust.rs.in). Across both builds,
+matched Rust control. Across both builds,
 **34 of 36** passed. The preceding residual study passed 20/36 on
 a different day. This is a comparison against a particular program
 on this machine. It does not isolate the causal effect of scheduling.

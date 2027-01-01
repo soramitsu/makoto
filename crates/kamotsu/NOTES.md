@@ -147,7 +147,7 @@ They list any linked runtime component IDs and mark each entry point
 present in the `partial` list as “partially correct: termination not
 proved”. A permissive policy alone does not trigger the warning. A
 refusal or source-only replay never emits this acceptance summary.
-See [the CLI regressions](tests/services_wording.rs).
+See [the CLI regressions](../../toolchain/package-tests/service-wording.sh).
 
 Human output prints one line per step, `{component:>12}  {message}`, on standard
 error. Results from `explain` and `audit` go to standard output.

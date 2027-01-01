@@ -1,0 +1,295 @@
+use std::sail_syntax::Reader;
+use std::sail_syntax::sample;
+use std::json_pool::empty_table;
+
+/// Operator codes of the terms that a program can contain.
+pub const LIT: u8 = 1;
+pub const STRING: u8 = 2;
+pub const REFERENCE: u8 = 3;
+pub const VARIABLE: u8 = 4;
+pub const CALL: u8 = 5;
+pub const NOT: u8 = 6;
+pub const CONDITIONAL: u8 = 7;
+pub const SLICE: u8 = 8;
+pub const EQUAL: u8 = 9;
+pub const UNEQUAL: u8 = 10;
+pub const AND: u8 = 11;
+pub const OR: u8 = 12;
+pub const JOIN: u8 = 13;
+pub const SHIFT: u8 = 14;
+pub const DECLARE: u8 = 20;
+pub const ASSIGN: u8 = 21;
+pub const EVALUATE: u8 = 22;
+pub const TEST: u8 = 23;
+pub const JUMP: u8 = 24;
+pub const RETURN: u8 = 25;
+pub const MATCH: u8 = 26;
+pub const TUPLE: u8 = 27;
+pub const REPLACE: u8 = 28;
+
+/// An operator code and a resolved name for every term of a reader.
+/// Values are plain numbers. Zero is
+/// absent, one and two are false and true, even numbers from four are
+/// strings by term and odd numbers from five are integers. A name with a
+/// point or colon has a head and a tail, each one more than its term.
+/// The children of term t are the kids from starts[t] to starts[t+1].
+pub struct Code {
+    pub ops: Vec<u8>,
+    pub names: Vec<usize>,
+    pub texts: Vec<Vec<u8>>,
+    pub heads: Vec<usize>,
+    pub tails: Vec<usize>,
+    pub starts: Vec<usize>,
+    pub kids: Vec<usize>,
+}
+
+/// The first refusal. An error has kind zero. Kind one is a missing name
+/// or field and kind two a value of the wrong shape, which the first
+/// readers reported as an exception of their own.
+pub struct Reason {
+    pub text: Vec<u8>,
+    pub kind: u8,
+}
+
+/// A value for a string term.
+pub fn symbol(id: usize) -> usize
+    ensures result == 0 || (id < 0x1000000000000 && result == 2*id + 4);
+example symbol(0) == 4;
+example symbol(0x1000000000000) == 0;
+example symbol(1) != 4;
+
+/// A value for an integer. Zero reports one that is too large.
+pub fn integer(n: usize) -> usize
+    ensures result == 0 || (n < 0x1000000000000 && result == 2*n + 5);
+example integer(0) == 5;
+example integer(0x1000000000000) == 0;
+example integer(1) != 5;
+
+/// A value for a Boolean.
+pub fn boolean(b: bool) -> usize
+    ensures result == (if b { 2 } else { 1 });
+example boolean(true) == 2;
+example boolean(false) != 2;
+
+/// Whether a value is a Boolean.
+pub fn is_boolean(v: usize) -> bool
+    ensures result == (v == 1 || v == 2);
+example is_boolean(1) == true;
+example is_boolean(3) != true;
+
+/// Equality of two values. As in the first readers, false and zero agree,
+/// as do true and one.
+pub fn same(a: usize, b: usize) -> bool
+    ensures a == b ==> result;
+example same(1,5) == true;
+example same(2,5) == false;
+example same(4,4) != false;
+
+/// The term of a string value.
+pub fn term(v: usize) -> Option<usize>
+    ensures match result { Some(id) => v == 2*id + 4, None => true, };
+example term(6) admits Some(1);
+example term(5) admits None;
+example term(6) forbids Some(0);
+
+/// Reserve terms zero, one and so on for the given space-separated words.
+/// The reader must not have any terms yet.
+pub fn fixed(p: &mut Reader, words: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => words.len() > 0, None => true, };
+example fixed(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table()),b"") admits None;
+example fixed(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table()),b"") forbids Some(());
+
+/// Read one block to the end of the source and lower it to steps. The
+/// refusal for other text after the block is given by trailing.
+pub fn program(p: &mut Reader, trailing: &[u8]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(_) => p.words.len() > 0, None => true, };
+example program(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table()),b"") admits None;
+example program(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table()),b"") forbids Some(0);
+
+/// Index every term of a reader. This adds a term for each part of a name.
+pub fn code(p: &mut Reader) -> Option<Code>
+    uses alloc
+    ensures match result {
+        Some(c) => c.ops.len() == c.names.len() && c.ops.len() == c.texts.len(),
+        None => true,
+    };
+example code(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table())) admits
+    Some(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[0], kids:[] });
+example code(sample(false,[],0,[],empty_table()) => sample(false,[],0,[],empty_table())) forbids
+    Some(Code { ops:[1], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] });
+
+/// The statements of a lowered block in execution order.
+pub fn steps(c: &Code, body: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(rows) => c.starts.len() > 0 || rows.len() == 0, None => true, };
+example steps(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) admits Some([]);
+example steps(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) forbids Some([0]);
+
+/// The operator of a term. Zero is any other value.
+pub fn op(c: &Code, t: usize) -> u8
+    ensures result == (if t < c.ops.len() { c.ops[t as int] } else { 0 });
+example op(Code { ops:[7], names:[0], texts:[[]], heads:[], tails:[], starts:[], kids:[] },0) == 7;
+example op(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) != 7;
+
+/// The name of a term, or the value of a literal.
+pub fn name(c: &Code, t: usize) -> usize
+    ensures result == (if t < c.names.len() { c.names[t as int] } else { 0 });
+example name(Code { ops:[7], names:[3], texts:[[]], heads:[], tails:[], starts:[], kids:[] },0) == 3;
+example name(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) != 3;
+
+/// The child of a term. The operator itself is child zero.
+pub fn child(c: &Code, t: usize, index: usize) -> Option<usize>
+    ensures match result { Some(_) => t < c.starts.len() && index < c.kids.len(), None => true, };
+example child(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0,0) admits None;
+example child(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0,0) forbids Some(0);
+
+/// The number of children of an array.
+pub fn count(c: &Code, t: usize) -> usize
+    ensures t >= c.starts.len() ==> result == 0;
+example count(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) == 0;
+example count(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) != 1;
+
+/// Compare the text of a string term.
+pub fn is(c: &Code, id: usize, word: &[u8]) -> bool
+    ensures result ==> id < c.texts.len();
+example is(Code { ops:[0], names:[0], texts:[[97]], heads:[], tails:[], starts:[], kids:[] },0,b"a") == true;
+example is(Code { ops:[0], names:[0], texts:[[97]], heads:[], tails:[], starts:[], kids:[] },0,b"b") == false;
+example is(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0,b"a") != true;
+
+/// Whether the text of a string term starts with a prefix.
+pub fn begins(c: &Code, id: usize, prefix: &[u8]) -> bool
+    ensures result ==> id < c.texts.len();
+example begins(Code { ops:[0], names:[0], texts:[[97,98]], heads:[], tails:[], starts:[], kids:[] },0,b"a") == true;
+example begins(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0,b"a") != true;
+
+/// The jump target of a test or a jump.
+pub fn target(c: &Code, t: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(to) => to < 0x100000000 && c.texts.len() > 0, None => true, };
+example target(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) admits None;
+example target(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) forbids Some(0);
+
+/// Whether a word is the prefix followed by one or more decimal digits.
+pub fn numbered(word: &[u8], prefix: &[u8]) -> bool
+    ensures result ==> prefix.len() < word.len();
+example numbered(b"zghz31",b"zghz3") == true;
+example numbered(b"zghz3",b"zghz3") == false;
+example numbered(b"zghz3x",b"zghz3") == false;
+example numbered(b"zghz3",b"zghz3") != true;
+
+/// No refusal so far.
+pub fn reason() -> Reason
+    uses alloc
+    ensures result.text.len() == 0 && result.kind == 0;
+example reason() == Reason { text:[], kind:0 };
+example reason() != Reason { text:[], kind:1 };
+
+/// Record the first refusal. The result is always None.
+pub fn no(why: &mut Reason, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None;
+example no(Reason { text:[], kind:0 } => Reason { text:[97], kind:0 },b"a") admits None;
+example no(Reason { text:[], kind:0 } => Reason { text:[97], kind:0 },b"a") forbids Some(0);
+
+/// Refuse with a name after the text.
+pub fn no_name(why: &mut Reason, text: &[u8], name: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None;
+example no_name(Reason { text:[], kind:0 } => Reason { text:[97,98], kind:0 },b"a",b"b") admits None;
+example no_name(Reason { text:[], kind:0 } => Reason { text:[97,98], kind:0 },b"a",b"b") forbids Some(0);
+
+/// Refuse a missing name.
+pub fn lost(why: &mut Reason, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None;
+example lost(Reason { text:[], kind:0 } => Reason { text:[97], kind:1 },b"a") admits None;
+example lost(Reason { text:[], kind:0 } => Reason { text:[97], kind:1 },b"a") forbids Some(0);
+
+/// Refuse a value of the wrong shape.
+pub fn stop(why: &mut Reason, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None;
+example stop(Reason { text:[], kind:0 } => Reason { text:[97], kind:2 },b"a") admits None;
+example stop(Reason { text:[], kind:0 } => Reason { text:[97], kind:2 },b"a") forbids Some(0);
+
+/// Refuse with the text of the syntax reader. A program that ends too
+/// early was an exception of the first readers, not one of their refusals.
+pub fn unread(why: &mut Reason, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None;
+example unread(Reason { text:[], kind:0 } => Reason { text:[97], kind:0 },b"a") admits None;
+example unread(Reason { text:[], kind:0 } => Reason { text:[97], kind:0 },b"a") forbids Some(0);
+
+/// Give a value to one name. The result reports whether it has a place.
+pub fn set(slots: &mut Vec<usize>, id: usize, v: usize) -> bool
+    ensures result == (id < old(slots).len());
+example set([0,0] => [0,7],1,7) == true;
+example set([0] => [0],1,7) != true;
+
+/// Read the value of one name.
+pub fn slot(slots: &[usize], id: usize) -> usize
+    ensures result == (if id < slots.len() { slots[id as int] } else { 0 });
+example slot([3],0) == 3;
+example slot([3],1) != 3;
+
+/// A list of zeroes.
+pub fn zeroes(n: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(v) => v.len() == n, None => true, };
+example zeroes(2) admits Some([0,0]);
+example zeroes(2) forbids Some([0]);
+
+/// Compact JSON with sorted keys.
+pub fn canonical(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+example canonical(b"{ }") admits Some([123,125]);
+example canonical(b"{ }") forbids Some([]);
+
+/// The numbers given to an unpacking of count names, in Python's words.
+pub fn arity(why: &mut Reason, count: usize, found: usize) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => count == found, None => count != found, };
+example arity(Reason { text:[], kind:0 } => Reason { text:[], kind:0 },1,1) admits Some(());
+example arity(Reason { text:[], kind:0 } => Reason { text:[], kind:0 },1,1) forbids None;
+
+/// The head of a name with a point or colon.
+pub fn head(c: &Code, id: usize) -> Option<usize>
+    ensures match result { Some(k) => id < c.heads.len() && c.heads[id as int] == k + 1, None => true, };
+example head(Code { ops:[], names:[], texts:[], heads:[3], tails:[1], starts:[], kids:[] },0) admits Some(2);
+example head(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) forbids Some(0);
+
+/// The rest of a name after its first point or colon.
+pub fn tail(c: &Code, id: usize) -> Option<usize>
+    ensures match result { Some(k) => id < c.tails.len() && c.tails[id as int] == k + 1, None => true, };
+example tail(Code { ops:[], names:[], texts:[], heads:[3], tails:[1], starts:[], kids:[] },0) admits Some(0);
+example tail(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) forbids Some(0);
+
+/// The object of a name with a point.
+pub fn member(c: &Code, id: usize) -> Option<usize>
+    ensures match result { Some(k) => id < c.heads.len() && c.heads[id as int] == k + 1, None => true, };
+example member(Code { ops:[], names:[], texts:[[97,46,98]], heads:[3], tails:[1], starts:[], kids:[] },0) admits Some(2);
+example member(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },0) forbids Some(0);
+
+/// Remove each comment from two slashes to the end of its line.
+pub fn uncommented(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() <= text.len(), None => true, };
+example uncommented(b"a//b") admits Some([97]);
+example uncommented(b"") forbids Some([97]);
+
+/// A value as Python prints it.
+pub fn value(c: &Code, v: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+example value(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },2) admits Some([84,114,117,101]);
+example value(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },2) forbids Some([]);
+
+/// A list of values as Python prints a tuple of them.
+pub fn spelled(c: &Code, xs: &[usize]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() >= 2, None => true, };
+example spelled(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },[2]) admits Some([40,84,114,117,101,44,41]);
+example spelled(Code { ops:[], names:[], texts:[], heads:[], tails:[], starts:[], kids:[] },[]) forbids Some([]);

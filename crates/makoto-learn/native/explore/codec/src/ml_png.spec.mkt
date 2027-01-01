@@ -1,0 +1,187 @@
+use ml_buffer::Buffer;
+use ml_deflate::Level;
+use ml_error::Error;
+
+/// The bytes of a pixel, each from 0 to 255.
+#[derive(Copy)]
+pub enum Color {
+    /// One byte, black to white.
+    Grey,
+    /// Red, green and blue.
+    Rgb,
+    /// Red, green, blue and alpha, where alpha 0 is transparent. The colours are not
+    /// multiplied by alpha.
+    Rgba,
+}
+
+/// The bytes of one pixel.
+pub fn channels(color: Color) -> usize
+    ensures result == 1 || result == 3 || result == 4;
+
+example channels(Color::Rgb) == 3;
+example channels(Color::Rgb) != 2;
+
+#[derive(Copy)]
+pub struct Options {
+    /// The work spent on compression.
+    pub level: Level,
+    /// The resolution in pixels per metre, or 0 to leave it out. `density` converts dots per
+    /// inch.
+    pub density: u32,
+    /// Whether an image with at most 256 colours may be stored with a palette. The palette is
+    /// used only when it makes the file smaller. The pixels are the same either way.
+    pub palette: bool,
+}
+
+/// The default compression, no resolution, and a palette where it helps.
+pub fn options() -> Options
+    ensures result.density == 0 && result.palette;
+
+example options() == Options { level: Level::Default, density: 0, palette: true };
+example options() != Options { level: Level::Default, density: 1, palette: true };
+
+/// Pixels per metre for a resolution in dots per inch, to the nearest integer. The largest
+/// value that a PNG file can state is 2147483647.
+pub fn density(dpi: u32) -> u32
+    ensures result <= 2147483647
+    ensures dpi <= 50000000 ==> result == (dpi * 10000 + 127) / 254;
+
+example density(300) == 11811;
+example density(300) != 300;
+
+/// Append a PNG file (ISO/IEC 15948) of an image to `out`. `pixels` holds the rows from top to
+/// bottom, each from left to right, without padding.
+///
+/// `Error::Domain` means that a side is 0 or above 2147483647, and `Error::Shape` that
+/// `pixels.len()` is not `width * height * channels(color)`. Then `out` is unchanged. After
+/// `Error::Memory` and `Error::Limit`, which means more than 2 GiB of compressed data, `out`
+/// is not a file.
+///
+/// Samples have 8 bits. Each row gets the filter whose output has the smallest sum of absolute
+/// values, and an indexed image, with 1, 2, 4 or 8 bits for a pixel, gets no filter. The
+/// file has no time, and no text without `append_titled`, so equal images give equal files.
+pub fn append(
+    out: &mut Buffer,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+) -> Result<(), Error>
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+    ensures is_ok(result) ==> width >= 1 && height >= 1;
+
+example append(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    [],
+    0,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+) == Err(Error::Domain);
+example append(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    [],
+    0,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+) != Ok(());
+
+/// `append` with a title and a description in UTF-8 for readers of the file, in the chunks that
+/// `ml_png_note::put_note` writes with the keywords `Title` and `Description`, before the picture.
+/// An empty text gives no chunk. `Error::Limit` also means a text of more than 256 MiB.
+pub fn append_titled(
+    out: &mut Buffer,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+    title: &[u8],
+    about: &[u8],
+) -> Result<(), Error>
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+    ensures is_ok(result) ==> width >= 1 && height >= 1;
+
+example append_titled(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    [],
+    0,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+    "A",
+    "",
+) == Err(Error::Domain);
+example append_titled(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    [],
+    0,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+    "A",
+    "",
+) != Ok(());
+
+/// The PNG file of an image. The arguments and errors are those of `append`.
+pub fn encode(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures is_ok(result) ==> width >= 1 && height >= 1;
+
+example encode(
+    [1, 2],
+    1,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+) == Err(Error::Shape);
+example encode(
+    [],
+    0,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+) != Ok([]);
+
+/// The PNG file of an image with a title and a description. The arguments and errors are those of
+/// `append_titled`.
+pub fn encode_titled(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+    title: &[u8],
+    about: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures is_ok(result) ==> width >= 1 && height >= 1;
+
+example encode_titled(
+    [1, 2],
+    1,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+    "A",
+    "",
+) == Err(Error::Shape);
+example encode_titled(
+    [],
+    0,
+    1,
+    Color::Grey,
+    Options { level: Level::Default, density: 0, palette: true },
+    "A",
+    "",
+) != Ok([]);

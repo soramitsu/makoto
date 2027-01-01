@@ -1,0 +1,177 @@
+use ml_real::INFINITY;
+use ml_vec::{filled, product, row_fits};
+
+// The checked build keeps a test on every index unless the C compiler sees that it holds. The
+// inner loops therefore run over slices of the constant length 8 (see `ml_neighbors_kernel`).
+
+pub fn panels_for(count: usize) -> usize {
+    if count % 8 == 0 { count / 8 } else { count / 8 + 1 }
+}
+
+fn put(out: &mut [f64], at: usize, x: f64)
+    ensures out.len() == old(out).len()
+{
+    if at < out.len() {
+        out[at] = x;
+    }
+}
+
+pub fn pack(centres: &[f64], count: usize, cols: usize, out: &mut [f64]) {
+    for i in 0..count
+        invariant out.len() == old(out).len()
+    {
+        proof {
+            row_fits(i as int, count as int, cols as int);
+        }
+        for j in 0..cols
+            invariant out.len() == old(out).len()
+        {
+            put(&mut out, (i / 8) *% (8 *% cols) +% 8 *% j +% i % 8, centres[i * cols + j]);
+        }
+    }
+}
+
+pub fn packed(centres: &[f64], count: usize, cols: usize) -> Result<Vec<f64>, Error> {
+    let Some(size) = product(panels_for(count), cols) else {
+        return Err(Error::Limit);
+    };
+    let Some(whole) = product(size, 8) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(whole, INFINITY)?;
+    pack(&centres, count, cols, &mut out);
+    Ok(out)
+}
+
+pub fn squared(c: &[f64], x: &[f64]) -> f64 {
+    let mut s: f64 = 0.0;
+    for j in 0..x.len() {
+        let t = c[j] - x[j];
+        s = s + t * t;
+    }
+    s
+}
+
+fn add_squares(s: &mut [f64], c: &[f64], y: f64)
+    requires s.len() == 8 && c.len() == 8
+    ensures s.len() == old(s).len()
+{
+    for b in 0..8usize
+        invariant s.len() == 8
+    {
+        let t = c[b] - y;
+        s[b] = s[b] + t * t;
+    }
+}
+
+/// The squared distances from `x` to the eight centres of a panel.
+fn panel_squares(panel: &[f64], x: &[f64], s: &mut [f64])
+    requires panel.len() == 8 * x.len() && s.len() == 8
+    ensures s.len() == old(s).len()
+{
+    let mut sums: [f64; 8] = [0.0; 8];
+    for j in 0..x.len() {
+        add_squares(&mut sums, &panel[8 * j..8 * j + 8], x[j]);
+    }
+    for b in 0..8usize
+        invariant s.len() == 8
+    {
+        s[b] = sums[b];
+    }
+}
+
+/// `near` after the eight centres from number `base` on, whose squared distances are `s`.
+fn better(near: Near, s: &[f64], base: usize) -> Near
+    requires s.len() == 8
+{
+    let mut at = near.at;
+    let mut first = near.first;
+    let mut second = near.second;
+    for b in 0..8usize {
+        let t = s[b];
+        if t < first {
+            second = first;
+            first = t;
+            at = base +% b;
+        } else if t < second {
+            second = t;
+        }
+    }
+    Near { at: at, first: first, second: second }
+}
+
+/// The nearest among `count` panels of `size` numbers.
+fn nearest_of(panels: &[f64], count: usize, size: usize, x: &[f64]) -> Near
+    requires panels.len() == count * size && size == 8 * x.len()
+{
+    let mut near = Near { at: 0, first: INFINITY, second: INFINITY };
+    let mut s: [f64; 8] = [0.0; 8];
+    for p in 0..count {
+        proof {
+            row_fits(p as int, count as int, size as int);
+        }
+        panel_squares(&panels[p * size..p * size + size], &x, &mut s);
+        near = better(near, &s, 8 *% p);
+    }
+    near
+}
+
+/// How many slices of `size` numbers make up `whole`, or `None` when that leaves a rest.
+fn parts(whole: usize, size: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => whole == n * size,
+        None => true,
+    }
+{
+    if size == 0 {
+        return None;
+    }
+    let n = whole / size;
+    if product(n, size) == Some(whole) { Some(n) } else { None }
+}
+
+/// All centres are at 0 from a row without columns.
+const TOGETHER: Near = Near { at: 0, first: 0.0, second: 0.0 };
+
+pub fn nearest(panels: &[f64], x: &[f64]) -> Near {
+    if x.len() > usize::MAX / 8 {
+        return TOGETHER;
+    }
+    let size = 8 * x.len();
+    match parts(panels.len(), size) {
+        Some(count) => nearest_of(&panels, count, size, &x),
+        None => TOGETHER,
+    }
+}
+
+fn all_of(panels: &[f64], count: usize, size: usize, x: &[f64], out: &mut [f64])
+    requires panels.len() == count * size && size == 8 * x.len()
+    ensures out.len() == old(out).len()
+{
+    let mut s: [f64; 8] = [0.0; 8];
+    for p in 0..count
+        invariant out.len() == old(out).len()
+    {
+        proof {
+            row_fits(p as int, count as int, size as int);
+        }
+        panel_squares(&panels[p * size..p * size + size], &x, &mut s);
+        for b in 0..8usize
+            invariant out.len() == old(out).len()
+        {
+            put(&mut out, 8 *% p +% b, s[b]);
+        }
+    }
+}
+
+pub fn all_squared(panels: &[f64], x: &[f64], out: &mut [f64]) {
+    ml_vec::fill(&mut out, 0.0);
+    if x.len() > usize::MAX / 8 {
+        return;
+    }
+    let size = 8 * x.len();
+    match parts(panels.len(), size) {
+        Some(count) => all_of(&panels, count, size, &x, &mut out),
+        None => {}
+    }
+}

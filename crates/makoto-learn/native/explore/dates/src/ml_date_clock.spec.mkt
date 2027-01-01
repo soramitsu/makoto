@@ -1,0 +1,90 @@
+/// Times of the day in the middle of a text, for `ml_date_text`.
+
+/// Digits read from a text: their value, how many there are, and the position after them. More
+/// than ten count as eleven, and `value` holds the first ten.
+#[derive(Copy)]
+pub struct Digits {
+    pub value: i64,
+    pub count: usize,
+    pub next: usize,
+}
+
+/// The digits from `from` on. There can be none.
+pub fn digits(s: &[u8], from: usize) -> Digits
+    ensures 0 <= result.value && result.value <= 9999999999
+    ensures result.count <= 11
+    ensures result.count == 0 ==> result.value == 0 && result.next == from;
+
+example digits([49, 50, 58], 0) == Digits { value: 12, count: 2, next: 2 };
+example digits([49, 50, 58], 2) != Digits { value: 12, count: 0, next: 2 };
+
+/// The byte at a position, or 0 behind the end.
+pub fn at(s: &[u8], i: usize) -> u8
+    ensures i < s.len() ==> result == s[i]
+    ensures i >= s.len() ==> result == 0;
+
+example at([65], 0) == 65;
+example at([65], 1) != 65;
+
+/// The first position from `from` on that holds no space.
+pub fn past_spaces(s: &[u8], from: usize) -> usize
+    ensures result >= from
+    ensures from >= s.len() ==> result == from;
+
+example past_spaces([32, 65], 0) == 1;
+example past_spaces([32, 65], 2) != 1;
+
+/// A time of day as a text gives it.
+#[derive(Copy)]
+pub struct Told {
+    /// Whether there is one. If not, `next` is the position of the first byte that does not fit.
+    pub found: bool,
+    /// Whether a day has such a time. 25:00 is found and not real, and so is 23:59:60.
+    pub real: bool,
+    /// Billionths of a second since midnight. 24:00 gives a whole day.
+    pub nano: i64,
+    /// Digits of the fraction of a second.
+    pub digits: usize,
+    /// Whether an offset from UTC follows, and the seconds by which the clock is ahead of UTC.
+    pub zoned: bool,
+    pub offset: i64,
+    pub next: usize,
+}
+
+/// Read the time that starts at `from`: `18:30`, `18:30:05`, `18:30:05.25` with up to nine digits
+/// behind a point or a comma, and `6:30 PM`, `6 pm`, `6:30 p.m.`. With `basic` also `18`, `1830`
+/// and `183005`, which ISO 8601 has after a `T`. An offset may follow: `Z`, `UTC`, `GMT`, `+02`,
+/// `+0200` or `+02:00`, also after spaces. Names of time zones such as `CET` are not read, since
+/// nothing here knows them.
+pub fn clock_at(s: &[u8], from: usize, basic: bool) -> Told
+    ensures result.found && result.real ==> 0 <= result.nano && result.nano <= 86400000000000
+    ensures -90000 <= result.offset && result.offset <= 90000
+    ensures from >= s.len() ==> !result.found;
+
+example clock_at([49, 58, 48, 50], 0, false) == Told {
+    found: true,
+    real: true,
+    nano: 3720000000000,
+    digits: 0,
+    zoned: false,
+    offset: 0,
+    next: 4,
+};
+example clock_at([49, 58, 48, 50], 4, false) != Told {
+    found: true,
+    real: true,
+    nano: 0,
+    digits: 0,
+    zoned: false,
+    offset: 0,
+    next: 4,
+};
+
+/// Whether `AM` or `PM` starts at `from`, in any form that `clock_at` reads: 1 for `AM`, 2 for
+/// `PM` and 0 otherwise.
+pub fn half_at(s: &[u8], from: usize) -> u8
+    ensures result <= 2
+    ensures from >= s.len() ==> result == 0;
+
+example half_at([112, 109], 0) == 2;
+example half_at([112, 109], 2) != 2;

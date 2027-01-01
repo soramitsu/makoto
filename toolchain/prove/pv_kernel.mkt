@@ -1,0 +1,402 @@
+// The second proof profile, saniwa/0.1: goals that the pinned Lean proves
+// and replays. A build takes this way only for goals that the native checker
+// left open. `kamotsu prove`, a release and a verification take it for all
+// goals of a package that asks for it.
+//
+// Interface
+//   identity(t, carried)       {kernel, proof_library, support} as canonical
+//                              JSON, for rel_profile
+//   base(w, x, t, dir, keep, expected, out)
+//                              the audited modules of these goals
+//   attempt(...)               scripts to results, see there
+//   replay(...)                given objects to results
+//   unchanged(r, t, b, approved, out)
+//                              whether Lean is still the kernel that the
+//                              user approved. Else the receipt is withdrawn
+//   explained(w, x, from, out) problems of the generated modules, with the
+//                              source item that each is about
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use diag::Span;
+use image::get;
+use image::item;
+use image::len;
+use ln_base::Base;
+use ln_toolchain::Toolchain;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_items::OB_SPAN;
+use ob_items::Obligations;
+use ob_world::World;
+use ob_world::name_text;
+use pv_lean::Results;
+use src_object::Object;
+use std::byte_index::compare;
+
+const DIGEST: usize = 71;
+const TACTIC: [u8; 17] = b"makoto_decreasing";
+
+// The modules that Ukehi generates, and what they have to agree with.
+pub struct Modules { pub definitions: Vec<u8>, pub goals: Vec<u8>, pub ids: List, pub digests: Vec<u8> }
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+pub fn identity(t: &Toolchain, carried: &Object) -> Vec<u8> uses alloc {
+    let library = pv_lean::library_digest(&carried);
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"kernel",&t.kernel);
+    cert_value::put_text(&mut d,n,b"proof_library",&library);
+    cert_value::put_text(&mut d,n,b"support",&t.termination);
+    cert_value::canonical(&d,n)
+}
+
+// `digests` holds the digest of each goal.
+pub fn modules(w: &mut World, o: &Obligations, definitions: &[u8], digests: &[u8]) -> Option<Modules> uses alloc {
+    let defs = copy(&definitions);
+    let own = copy(&digests);
+    let mut goals: Vec<u8> = vec_new();
+    let mut ids = cert_text::list();
+    ob_goals::goals_prologue(&mut goals);
+    for i in 0usize..o.list.len()/OB {
+        let words = ob_goals::goal_statement(&mut w,&o,i)?;
+        ob_goals::goal_block(&mut goals,i+1,&words);
+        let id = name_text(&w,o.list[OB*i+OB_ID]);
+        cert_text::push(&mut ids,&id);
+    }
+    ob_goals::goals_footer(&mut goals);
+    let m = Modules { definitions: defs, goals: goals, ids: ids, digests: own };
+    Some(m)
+}
+
+// The goals that Lean read back from the modules are the generated ones.
+fn agrees(b: &Base, m: &Modules, expected: &[u8], out: &mut Diagnostics) -> bool uses alloc {
+    let own = cert_digest::of(b"definitions",&m.definitions);
+    let mut same = is(&b.digest,&expected) && ln_base::goals(&b)*DIGEST == m.digests.len();
+    if same {
+        for i in 0usize..ln_base::goals(&b) {
+            let goal = ln_base::goal_digest(&b,i);
+            if !is(&goal,&m.digests[DIGEST*i..DIGEST*(i+1)]) { same = false; }
+        }
+    }
+    if !same {
+        let words = fill(b"Saniwa built base {} but Ukehi's goal list gives base {}",&b.digest,&expected,b"");
+        diag::error(&mut out,b"K0104",diag::generated(),&words);
+        return false;
+    }
+    if is(&b.definitions,&own) { return true; }
+    diag::error(&mut out,b"K0104",diag::generated(),b"Saniwa and Ukehi disagree on the definitions digest");
+    false
+}
+
+// `keep` is that of ln_base. The caller removes the directory of the base.
+pub fn base(w: &mut World, o: &Obligations, m: &Modules, t: &Toolchain, dir: &[u8], keep: usize, expected: &[u8], out: &mut Diagnostics) -> Base uses alloc,env,fs,time {
+    let mut why = diag::diagnostics();
+    let mut b = ln_base::build(&t,&dir,&m.definitions,&m.goals,&m.ids,keep,&mut why);
+    if !b.good { explained(&mut w,&o,&m,&why,&mut out); return b; }
+    if !agrees(&b,&m,&expected,&mut out) {
+        ln_process::remove(&b.directory);
+        b.good = false;
+    }
+    b
+}
+
+// Results for the chosen obligations, in their order. `store` is empty for
+// none, and `again` replays each new object from the bytes that are kept.
+pub fn attempt(t: &Toolchain, b: &Base, carried: &Object, scripts: &List, picked: &[usize], store: &[u8], again: bool, processes: usize) -> Results uses alloc,env,fs,time {
+    let library = pv_lean::library_digest(&carried);
+    let mut jobs = pv_lean::Jobs { library: library, ids: cert_text::list(), scripts: cert_text::list() };
+    for at in 0usize..picked.len() {
+        let id = ln_base::goal_id(&b,picked[at]);
+        let script = cert_text::entry(&scripts,at);
+        cert_text::push(&mut jobs.ids,&id);
+        cert_text::push(&mut jobs.scripts,&script);
+    }
+    pv_lean::attempt_all(&t,&b,&jobs,&store,again,processes)
+}
+
+// The verdicts of a fresh kernel on given objects. There is no search.
+pub fn replay(t: &Toolchain, b: &Base, picked: &[usize], objects: &List) -> Results uses alloc,env,fs,time {
+    let mut ids = cert_text::list();
+    for at in 0usize..picked.len() { let id = ln_base::goal_id(&b,picked[at]); cert_text::push(&mut ids,&id); }
+    let v = ln_driver::check_many(&t,&b,&ids,&objects);
+    let mut out = pv_lean::results();
+    for at in 0usize..picked.len() {
+        let object = cert_text::entry(&objects,at);
+        pv_lean::judged(&mut out,&v,at,0,&object);
+    }
+    out
+}
+
+// ---- The approved kernel --------------------------------------------------------
+
+// The messages of some problems on one line.
+fn joined(list: &Diagnostics) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { put(&mut out,b"; "); }
+        diag::put_message(&mut out,&list,i);
+    }
+    out
+}
+
+// The approval is a constraint on this stage's measurement. It never
+// replaces authentication. A release asks once for goals and again for
+// proofs. Only the second call starts a run that will check for drift.
+pub fn authenticated(r: &Reporter, carried: &Object, approved: &[u8], proofs: bool, out: &mut Diagnostics)
+        -> Toolchain uses alloc,env,fs,io,time {
+    if approved.len() == 0 { return ln_toolchain::required(&carried,&mut out); }
+    let mut why = diag::diagnostics();
+    let mut t = ln_toolchain::required(&carried,&mut why);
+    if !is(&t.kernel,&approved) {
+        let words = fill(b"refused before the proof run: cannot authenticate the Lean kernel {} approved by --expect-plan",&approved,b"",b"");
+        diag::error(&mut out,b"K0007",diag::generated(),&words);
+        if t.good {
+            let actual = fill(b"the proof stage measured {}",&t.kernel,b"",b"");
+            diag::note(&mut out,&actual);
+        } else {
+            let reason = joined(&why);
+            diag::note(&mut out,&reason);
+        }
+        t.good = false;
+    } else if !t.good { diag::extend(&mut out,&why); }
+    else if proofs { cmd_report::status(&r,b"Saniwa",b"proof stage authenticated the approved Lean kernel"); }
+    t
+}
+
+// Why the kernel is not the approved one, or nothing. `run` is what the proof
+// run recorded and `now` a new measurement, empty if it failed for `why`.
+fn difference(run: &[u8], approved: &[u8], now: &[u8], why: &[u8]) -> Vec<u8> uses alloc {
+    if !is(&run,&approved) { return fill(b"the proof run recorded the kernel lean4 4.30.0 {}, and the plan approved lean4 4.30.0 {}",&run,&approved,b""); }
+    if now.len() == 0 { return fill(b"after the proof run the Lean installation could not be measured again ({}), so it is not known to be the approved kernel {}",&why,&approved,b""); }
+    if is(&now,&approved) { return vec_new(); }
+    fill(b"after the proof run the Lean installation measures {}, and the plan approved {}",&now,&approved,b"")
+}
+
+fn drift(r: &Reporter, t: &Toolchain, approved: &[u8]) -> Vec<u8> uses alloc,env,fs,io,time {
+    let mut why = diag::diagnostics();
+    let now = ln_toolchain::remeasure(&t,&mut why);
+    let told = joined(&why);
+    let reason = difference(&t.kernel,&approved,&now,&told);
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"approved",&approved);
+    cert_value::put_text(&mut d,n,b"run",&t.kernel);
+    if now.len() == 0 { let none = cert_value::null(&mut d); cert_value::member(&mut d,n,b"measured",none); }
+    else { cert_value::put_text(&mut d,n,b"measured",&now); }
+    cert_value::put_flag(&mut d,n,b"matched",reason.len() == 0);
+    cmd_report::record(&r,b"kernel-recheck",&mut d,n);
+    reason
+}
+
+// Measure again after the last use of Lean and before anything is
+// admitted or written, even when the stage authenticated the same kernel.
+pub fn unchanged(r: &Reporter, t: &Toolchain, b: &Base, approved: &[u8], out: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
+    if approved.len() == 0 { return true; }
+    let reason = drift(&r,&t,&approved);
+    if reason.len() == 0 {
+        let words = fill(b"the Lean installation still measures the approved kernel {} after the proof run",&approved,b"",b"");
+        cmd_report::status(&r,b"Kamotsu",&words);
+        return true;
+    }
+    let words = fill(b"refused after the proof run: the Lean kernel is not the one --expect-plan approved; {}",&reason,b"",b"");
+    diag::error(&mut out,b"K0007",diag::generated(),&words);
+    diag::note(&mut out,b"the plan matched before the run; this second check found that the installation the proofs ran on changed since");
+    diag::note(&mut out,b"the verdicts of this run are discarded: nothing was admitted, locked, compiled or published");
+    diag::note(&mut out,b"the evidence cache may keep proof bytes this run produced; every later use replays them against that run's own base");
+    let withdrawn = ln_base::revoke(&t,&b);
+    if withdrawn == 0 { diag::note(&mut out,b"this run issued no receipt for its replay base and kept no copy of it, and no receipt was held for a base with the same contents"); }
+    else if withdrawn == 1 { diag::note(&mut out,b"this run issued no receipt for its replay base and kept no copy of it; a receipt held for a base with the same contents, such as a copy cached by a run without approval, is withdrawn (a later run that caches the same base issues it again)"); }
+    else {
+        diag::note(&mut out,b"this run issued no receipt for its replay base and kept no copy of it; the receipt for a base with the same contents, if one is held, could not be withdrawn, so a copy with those contents may stay usable");
+        let why = host::message(withdrawn);
+        let more = fill(b"cannot withdraw the receipt of the replay base: {}",&why,b"",b"");
+        diag::error(&mut out,b"W0009",diag::generated(),&more);
+    }
+    false
+}
+
+// ---- Problems of the generated modules ------------------------------------------
+
+// The line in `MakotoPkg/MODULE.lean:LINE:...`, or 0.
+fn line_of(note: &[u8], module: &[u8]) -> usize uses alloc {
+    let head = fill(b"MakotoPkg/{}.lean:",&module,b"",b"");
+    if note.len() <= head.len() || !is(&note[0..head.len()],&head) { return 0; }
+    let mut end = head.len();
+    while end < note.len() && note[end] != 58 decreases note.len()-end { end += 1; }
+    match cert_names::parse_decimal(&note[head.len()..end]) { Some(n) => n as usize, None => 0, }
+}
+
+fn worded(a: &[u8], module: &[u8], line: usize, b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = fill(b"Lean's message at {}.lean line ",&module,b"",b"");
+    cert_text::number(&mut out,line as u64);
+    put(&mut out,&a);
+    put(&mut out,&b);
+    out
+}
+
+// What one note is about, and its place when that is an item of the source.
+struct About { words: Vec<u8>, span: Span, placed: bool }
+
+fn about(words: &[u8], span: Span, placed: bool) -> About uses alloc { let own = copy(&words); About { words: own, span: span, placed: placed } }
+
+fn unknown() -> About uses alloc { About { words: vec_new(), span: diag::generated(), placed: false } }
+
+fn of_goal(w: &World, o: &Obligations, decl: &[u8], line: usize) -> About uses alloc {
+    let head = b"MakotoPkg.Goals.G";
+    if decl.len() <= head.len() || !is(&decl[0..head.len()],&head) { return unknown(); }
+    let n = match cert_names::parse_decimal(&decl[head.len()..decl.len()]) { Some(k) => k as usize, None => 0usize, };
+    if n == 0 || n > o.list.len()/OB { return unknown(); }
+    let id = name_text(&w,o.list[OB*(n-1)+OB_ID]);
+    let rest = fill(b"`{}` (`{}`)",&id,&decl,b"");
+    let words = worded(b" is about the goal of obligation ",b"Goals",line,&rest);
+    about(&words,pv_open::place(&w,o.list[OB*(n-1)+OB_SPAN]),true)
+}
+
+// The goals that state the recursive calls of a function in source terms.
+fn calls(w: &World, o: &Obligations, source: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..o.list.len()/OB {
+        let mut class: Vec<u8> = vec_new();
+        ob_class::class_name(o.list[OB*i+OB_CLASS],&mut class);
+        let own = pv_open::item_of(&w,&o,i);
+        if !is(&class,b"termination") || !is(&own,&source) { continue; }
+        let id = name_text(&w,o.list[OB*i+OB_ID]);
+        if out.len() > 0 { put(&mut out,b", "); }
+        let quoted = fill(b"`{}`",&id,b"",b"");
+        put(&mut out,&quoted);
+    }
+    out
+}
+
+fn of_function(w: &World, o: &Obligations, decl: &[u8], note: &[u8], line: usize) -> About uses alloc {
+    let fns = get(&w.p,w.p.root,core_ids::PROGRAM_SPEC_FNS);
+    for k in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,k);
+        let q = get(&w.p,f,core_ids::SPECFN_NAME);
+        let module = ob_world::program_text(&w,get(&w.p,q,core_ids::QNAME_MODULE));
+        let name = ob_world::program_text(&w,get(&w.p,q,core_ids::QNAME_NAME));
+        let spelled = ob_term::spec_spelling(&name);
+        let lean = fill(b"MakotoPkg.m_{}.sf_{}",&module,&spelled,b"");
+        if !is(&lean,&decl) { continue; }
+        let mut source: Vec<u8> = vec_new();
+        core_types::put_name(&w.p,q,&mut source);
+        let span = pv_open::place(&w,get(&w.p,f,core_ids::SPECFN_SPAN));
+        if get(&w.p,f,core_ids::SPECFN_RECURSIVE) == 0 || !cert_text::has(&note,&TACTIC) {
+            let rest = fill(b"`{}` (`{}`)",&source,&decl,b"");
+            let words = worded(b" is about the generated definition of spec function ",b"Defs",line,&rest);
+            return about(&words,span,true);
+        }
+        let mut words = fill(b"the definition of the recursive spec function `{}` was rejected at admission: the fixed termination procedure (`{}`) could not establish the raw decrease of its measure for a recursive call (generated definition `{}`)",&source,&TACTIC,&decl);
+        let ids = calls(&w,&o,&source);
+        if ids.len() > 0 { put(&mut words,b"; the recursive calls are stated in source terms by its `termination` obligations "); put(&mut words,&ids); }
+        return about(&words,span,true);
+    }
+    unknown()
+}
+
+// A type, a field or a variant, from the names that Ukehi gave them.
+fn of_name(names: &cert_value::Doc, root: usize, decl: &[u8], line: usize) -> About uses alloc {
+    let mut n = NONE;
+    if root != NONE { n = first(&names,find(&names,root,b"globals")); }
+    while n != NONE {
+        if cert_value::text_is(&names,find(&names,n,b"lean"),&decl) {
+            let source = cert_value::text(&names,find(&names,n,b"source"));
+            let rest = fill(b"`{}` (`{}`)",&source,&decl,b"");
+            let words = worded(b" is about the generated definition of ",b"Defs",line,&rest);
+            return about(&words,diag::generated(),false);
+        }
+        n = next(&names,n);
+    }
+    unknown()
+}
+
+// The declaration of a line of one of the modules, and what it stands for.
+fn found(w: &World, o: &Obligations, m: &Modules, names: &cert_value::Doc, root: usize, note: &[u8], of_defs: bool) -> About uses alloc {
+    if !of_defs {
+        let line = line_of(&note,b"Goals");
+        if line == 0 { return unknown(); }
+        let decl = pv_lean::declaration_at(&m.goals,line);
+        return of_goal(&w,&o,&decl,line);
+    }
+    let line = line_of(&note,b"Defs");
+    if line == 0 { return unknown(); }
+    let decl = pv_lean::declaration_at(&m.definitions,line);
+    if decl.len() == 0 { return unknown(); }
+    let own = of_function(&w,&o,&decl,&note,line);
+    if own.words.len() > 0 { return own; }
+    of_name(&names,root,&decl,line)
+}
+
+fn same_place(a: Span, b: Span) -> bool { a.file == b.file && a.lo == b.lo && a.hi == b.hi }
+
+fn listed(l: &List, words: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&l) { if cert_text::compare_entry(&l,i,&words) == 0 { return true; } }
+    false
+}
+
+// One rejected module. The new notes come before those of Lean.
+fn one(w: &World, o: &Obligations, m: &Modules, names: &cert_value::Doc, root: usize, from: &Diagnostics, i: usize, out: &mut Diagnostics) uses alloc {
+    let message = cert_report::message(&from,i);
+    let of_defs = cert_text::has(&message,b"MakotoPkg.Defs ");
+    let of_goals = !of_defs && cert_text::has(&message,b"MakotoPkg.Goals ");
+    if !diag::has_code(&from,i,b"W0003") || !of_defs && !of_goals { diag::copy_record(&mut out,&from,i); return; }
+    let mut notes = cert_text::list();
+    let mut span = diag::generated();
+    let mut places = 0usize;
+    let mut single = true;
+    for k in 0usize..diag::part_count(&from,i) {
+        let mut note: Vec<u8> = vec_new();
+        diag::put_part(&mut note,&from,i,k);
+        let a = found(&w,&o,&m,&names,root,&note,of_defs);
+        if a.words.len() == 0 { continue; }
+        if a.placed {
+            if places == 0 { span = a.span; } else if !same_place(span,a.span) { single = false; }
+            places += 1;
+        }
+        if !listed(&notes,&a.words) { cert_text::push(&mut notes,&a.words); }
+    }
+    if !single || !diag::is_generated(diag::place(&from,i)) { span = diag::place(&from,i); }
+    diag::begin(&mut out,diag::severity(&from,i),b"W0003",span,&message);
+    for k in 0usize..cert_text::entries(&notes) { let words = cert_text::entry(&notes,k); diag::note(&mut out,&words); }
+    diag::copy_parts(&mut out,&from,i);
+}
+
+fn named(w: &mut World, o: &Obligations) -> Vec<u8> uses alloc {
+    let text = match ob_report::name_map(&mut w,&o) { Some(made) => made, None => { return vec_new(); }, };
+    text
+}
+
+pub fn explained(w: &mut World, o: &Obligations, m: &Modules, from: &Diagnostics, out: &mut Diagnostics) uses alloc {
+    let mut names = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let text = named(&mut w,&o);
+    let root = cert_json::parse(&text,&mut names,&mut problem);
+    for i in 0usize..diag::count(&from) { one(&w,&o,&m,&names,root,&from,i,&mut out); }
+}
+
+// ---- Tests ------------------------------------------------------------------------
+
+#[test]
+fn a_kernel_that_differs_after_the_proof_run_is_reported() uses alloc {
+    let approved = b"sha256:aa";
+    let same = difference(&approved,&approved,&approved,b"");
+    assert same.len() == 0;
+    // Only the new measurement shows a change after the run.
+    let changed = difference(&approved,&approved,b"sha256:bb",b"");
+    assert cert_text::has(&changed,b"sha256:bb") && cert_text::has(&changed,&approved);
+    let unknown = difference(&approved,&approved,b"",b"a file is unreadable");
+    assert cert_text::has(&unknown,b"could not be measured again (a file is unreadable)");
+    // A run on another kernel is refused whatever the installation holds now.
+    let other = difference(b"sha256:cc",&approved,&approved,b"");
+    assert cert_text::has(&other,b"the proof run recorded the kernel lean4 4.30.0 sha256:cc");
+}

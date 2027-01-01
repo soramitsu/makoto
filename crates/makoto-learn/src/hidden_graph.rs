@@ -4,17 +4,6 @@
 //! of its attributes to its sender's previous state and clips each channel
 //! to a byte. Receivers sum incoming messages before the layer mixes those
 //! sums with the old state. Readouts share one state traversal for all requested vertices.
-//!
-//! ```
-//! use makoto_learn::hidden_graph::{Graph, fit};
-//! let graph = |a, b| Graph {
-//!     nodes: vec![vec![a, b], vec![0, 0]], edges: vec![[0, 1]],
-//!     edge_features: vec![], root: 1,
-//! };
-//! let rows = [graph(0, 0), graph(7, 0), graph(11, 3), graph(1, 9)];
-//! let models = fit(&rows, &[0, 7, 8, 0], 2, 0, 1, 2).unwrap();
-//! assert_eq!(models[0].predict(&graph(42, 9)), Some(33));
-//! ```
 
 pub use crate::feature_graph::Graph;
 use crate::{feature_graph::MAX_CHANNELS, graph::MAX_HOPS};
@@ -258,6 +247,3 @@ impl Scratch {
         &self.states
     }
 }
-
-#[cfg(test)]
-mod tests;

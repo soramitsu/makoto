@@ -1,0 +1,893 @@
+// Checks of `ml_depend_partial`. The program draws tables from seeds and writes them with every
+// result to the directory named by argument 1. `verify.py` computes the same in exact fractions and
+// in 60 digits. Two simulations follow: how often the tests reject without a relation, and how many edges of
+// graphs that are known are found, with how many false ones.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_arrange;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_depend_centred;
+mod ml_depend_covariance;
+mod ml_depend_graph;
+mod ml_depend_groups;
+mod ml_depend_partial;
+mod ml_depend_partials;
+mod ml_depend_path;
+mod ml_depend_samples;
+mod ml_depend_text;
+mod ml_depend_weight;
+mod ml_draw;
+mod ml_eigen;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_infer;
+mod ml_infer_adjust;
+mod ml_infer_tail;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_model_descent;
+mod ml_model_frame;
+mod ml_model_row;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_select;
+mod ml_select_folds;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_rank;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_depend_covariance::{Shrinkage, shrinkage_default};
+use ml_depend_graph::{Edge, Graph, Limits, continued, edges, limits_default, sparse_inverse};
+use ml_depend_partial::{partial_rank_test, partial_test, partial_test_present, semipartial_test};
+use ml_depend_partials::{
+    Basis,
+    Partials,
+    Source,
+    basis_default,
+    partials,
+    partials_present,
+    relations,
+    semipartials,
+    test_at,
+};
+use ml_depend_path::{Choice, Chosen, chosen, graph, penalties};
+use ml_depend_samples::normal_rows;
+use ml_depend_text::{counts, decimal, floats};
+use ml_depend_weight::{Rule, Target};
+use ml_draw::{normal, uniform, uniform_between};
+use ml_error::Error;
+use ml_files::write_file;
+use ml_infer::{Alternative, Options, Test, options};
+use ml_infer_adjust::Adjustment;
+use ml_matrix::{Matrix, copied, identity, zeros};
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn write(name: &[u8], b: Buffer, r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut own = b;
+    let text = own.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    Ok(())
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut a = Buffer::new();
+    for k in 0..1800usize {
+        test_case(&mut a, k)?;
+    }
+    write("/tests.txt", a, &mut r)?;
+    let mut b = Buffer::new();
+    for k in 0..400usize {
+        partials_case(&mut b, k)?;
+    }
+    write("/partials.txt", b, &mut r)?;
+    let mut c = Buffer::new();
+    for k in 0..360usize {
+        graph_case(&mut c, k)?;
+    }
+    write("/graphs.txt", c, &mut r)?;
+    let mut d = Buffer::new();
+    for k in 0..60usize {
+        path_case(&mut d, k)?;
+    }
+    write("/paths.txt", d, &mut r)?;
+    refusals(&mut r)?;
+    edge_cases(&mut r)?;
+    let mut e = Buffer::new();
+    chances(&mut e, 40000)?;
+    write("/chances.txt", e, &mut r)?;
+    let mut f = Buffer::new();
+    planted(&mut f, 40)?;
+    write("/planted.txt", f, &mut r)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..24usize {
+        test_case(&mut b, k *% 5)?;
+    }
+    for k in 0..8usize {
+        partials_case(&mut b, k)?;
+    }
+    for k in 0..6usize {
+        graph_case(&mut b, k)?;
+    }
+    path_case(&mut b, 0)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)?;
+    edge_cases(&mut r)
+}
+
+fn pick(r: &mut Rng, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let k = below(&mut r, n as u64);
+    k as% usize
+}
+
+fn put(m: &mut Matrix, i: usize, j: usize, v: f64) {
+    let k = i *% m.cols +% j;
+    if k < m.data.len() {
+        m.data[k] = v;
+    }
+}
+
+fn get(m: &Matrix, i: usize, j: usize) -> f64 {
+    let k = i *% m.cols +% j;
+    if k < m.data.len() { m.data[k] } else { NAN }
+}
+
+fn column(m: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..m.rows {
+        push(&mut out, get(&m, i, j))?;
+    }
+    Ok(out)
+}
+
+// ---- Tables ----
+
+const KINDS: usize = 8;
+
+/// A table whose first columns depend on the later ones.
+fn table(kind: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = zeros(rows, cols)?;
+    for i in 0..rows {
+        let shared = normal(&mut g);
+        for j in 0..cols {
+            let z = normal(&mut g);
+            let w = pick(&mut g, 4);
+            let v = if kind == 1 {
+                shared + 0.5 * z
+            } else {
+                if kind == 2 {
+                    w as% f64
+                } else {
+                    if kind == 3 {
+                        shared + 1e-4 * z
+                    } else {
+                        if kind == 4 {
+                            z * power_of_two(if j % 2 == 0 { -300 } else { 300 })
+                        } else {
+                            if kind == 5 { 1e6 + w as% f64 / 8.0 } else { z }
+                        }
+                    }
+                }
+            };
+            put(&mut m, i, j, v);
+        }
+        // Kind 6: the last column is the sum of two others. Kind 7: the first two are nearly on a line.
+        if kind == 6 && cols > 4 {
+            let v = get(&m, i, 2) + get(&m, i, 3);
+            put(&mut m, i, cols -% 1, v);
+        }
+        if kind == 7 && cols > 1 {
+            let v = 2.0 * get(&m, i, 0) + 1e-6 * get(&m, i, 1);
+            put(&mut m, i, 1, v);
+        }
+    }
+    Ok(m)
+}
+
+fn side_of(k: usize) -> Alternative {
+    if k == 0 {
+        Alternative::TwoSided
+    } else {
+        if k == 1 { Alternative::Less } else { Alternative::Greater }
+    }
+}
+
+fn put_test(b: &mut Buffer, name: &[u8], t: Result<Test, Error>)
+    uses alloc
+{
+    match t {
+        Ok(v) => {
+            let w = [v.estimate, v.statistic, v.df, v.p_value, v.low, v.high, v.effect, v.ln_p];
+            floats(&mut b, &name, &w);
+            let c = [v.first, v.missing];
+            counts(&mut b, "used", &c);
+        }
+        Err(_) => {
+            let none = [0usize];
+            counts(&mut b, "refused", &none);
+        }
+    }
+}
+
+/// One table with the tests of its first two columns, the others given.
+fn test_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 100);
+    let kind = k % KINDS;
+    let more_cols = pick(&mut g, 5);
+    let cols = 2 +% more_cols;
+    let extra = pick(&mut g, 16);
+    let rows = cols +% extra;
+    let side = (k / KINDS) % 3;
+    let m = table(kind, rows, cols, &mut g)?;
+    let mut o = options();
+    o.alternative = side_of(side);
+    o.level = if k % 5 == 0 { 0.8 } else { 0.95 };
+    let x = column(&m, 0)?;
+    let y = column(&m, 1)?;
+    let mut given = zeros(rows, cols -% 2)?;
+    for i in 0..rows {
+        for j in 0..cols {
+            if j > 1 {
+                put(&mut given, i, j -% 2, get(&m, i, j));
+            }
+        }
+    }
+    let head = [k, kind, rows, cols, side];
+    counts(&mut b, "case", &head);
+    let level = [o.level];
+    floats(&mut b, "level", &level);
+    floats(&mut b, "data", &m.data);
+    put_test(&mut b, "partial", partial_test(&x, &y, &given, o));
+    put_test(&mut b, "semipartial", semipartial_test(&x, &y, &given, o));
+    put_test(&mut b, "ranked", partial_rank_test(&x, &y, &given, o));
+    // The same with gaps in some rows. The others must give the result of the table without these rows.
+    let mut hole = copied(&given)?;
+    let mut u = ml_vec::copied(&x)?;
+    let first = pick(&mut g, rows);
+    let second = pick(&mut g, rows);
+    if first < u.len() {
+        u[first] = NAN;
+    }
+    put(&mut hole, second, 0, NAN);
+    let places = [first, second];
+    counts(&mut b, "gaps", &places);
+    put_test(&mut b, "present", partial_test_present(&u, &y, &hole, o));
+    Ok(())
+}
+
+// ---- All pairs ----
+
+fn source_number(s: Source) -> usize {
+    match s {
+        Source::Products => 0,
+        Source::Reflections => 1,
+        Source::Shrunk => 2,
+    }
+}
+
+fn basis_of(k: usize) -> Basis {
+    if k == 0 {
+        return basis_default();
+    }
+    if k == 1 { Basis::Sample } else { Basis::Shrunk(shrinkage_default()) }
+}
+
+fn put_partials(b: &mut Buffer, p: &Partials) -> Result<(), Error>
+    uses alloc
+{
+    let c = [source_number(p.source), p.used, p.missing];
+    counts(&mut b, "source", &c);
+    let w = [p.shrinkage, p.reciprocal];
+    floats(&mut b, "weight", &w);
+    floats(&mut b, "values", &p.values.data);
+    floats(&mut b, "inflation", &p.inflation);
+    let s = semipartials(&p)?;
+    floats(&mut b, "semipartials", &s.data);
+    let r = relations(&p, Adjustment::Holm)?;
+    let mut places: Vec<usize> = vec_new();
+    let mut numbers: Vec<f64> = vec_new();
+    for k in 0..r.len() {
+        if k < r.len() {
+            let e = r[k];
+            push(&mut places, e.first)?;
+            push(&mut places, e.second)?;
+            push(&mut numbers, e.coefficient)?;
+            push(&mut numbers, e.p_value)?;
+            push(&mut numbers, e.adjusted)?;
+        }
+    }
+    counts(&mut b, "pairs", &places);
+    floats(&mut b, "relations", &numbers);
+    put_test(&mut b, "one", test_at(&p, 0, 1, options()));
+    Ok(())
+}
+
+fn partials_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 9000);
+    let kind = k % KINDS;
+    let more_cols = pick(&mut g, 5);
+    let cols = 2 +% more_cols;
+    let more_rows = pick(&mut g, 18);
+    let rows = 2 +% more_rows;
+    let basis = (k / KINDS) % 3;
+    let mut m = table(kind, rows, cols, &mut g)?;
+    let gaps = (k / 24) % 2;
+    if gaps == 1 {
+        put(&mut m, pick_row(rows, k), 0, NAN);
+    }
+    let head = [k, kind, rows, cols, basis, gaps];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "data", &m.data);
+    let p = if gaps == 1 {
+        partials_present(&m, basis_of(basis))
+    } else {
+        partials(&m, basis_of(basis))
+    };
+    match p {
+        Ok(v) => put_partials(&mut b, &v),
+        Err(_) => {
+            let none = [0usize];
+            counts(&mut b, "refused", &none);
+            Ok(())
+        }
+    }
+}
+
+fn pick_row(rows: usize, k: usize) -> usize {
+    if rows == 0 { 0 } else { k % rows }
+}
+
+// ---- Graphs ----
+
+/// The correlations of a random table by their definition.
+fn correlations(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let o = Shrinkage { target: Target::Diagonal, rule: Rule::Fixed(0.0), standardized: true };
+    let c = ml_depend_covariance::correlation(&m, o)?;
+    copied(&c.values)
+}
+
+fn flag(b: bool) -> usize {
+    if b { 1 } else { 0 }
+}
+
+fn put_graph(b: &mut Buffer, name: &[u8], g: &Graph) -> Result<(), Error>
+    uses alloc
+{
+    let c = [g.edges, g.groups, g.passes, flag(g.converged)];
+    counts(&mut b, &name, &c);
+    let w = [g.penalty, g.log_determinant, g.trace, g.violation];
+    floats(&mut b, "numbers", &w);
+    floats(&mut b, "precision", &g.precision.data);
+    floats(&mut b, "covariance", &g.covariance.data);
+    let e = edges(&g)?;
+    put_edges(&mut b, &e)
+}
+
+fn put_edges(b: &mut Buffer, e: &[Edge]) -> Result<(), Error>
+    uses alloc
+{
+    let mut places: Vec<usize> = vec_new();
+    let mut numbers: Vec<f64> = vec_new();
+    for k in 0..e.len() {
+        push(&mut places, e[k].first)?;
+        push(&mut places, e[k].second)?;
+        push(&mut numbers, e[k].coefficient)?;
+    }
+    counts(&mut b, "pairs", &places);
+    floats(&mut b, "coefficients", &numbers);
+    Ok(())
+}
+
+/// Penalties of all sizes for correlations, and for covariances with unlike variances. Every sixth table has
+/// fewer rows than columns, so that its matrix is singular.
+fn graph_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 30000);
+    let more_cols = pick(&mut g, 7);
+    let cols = 1 +% more_cols;
+    let extra = pick(&mut g, 20);
+    let rows = if k % 6 == 5 { 3 } else { cols +% 2 +% extra };
+    let kind = if k % 4 == 1 { 1usize } else { 0 };
+    let m = table(kind, rows, cols, &mut g)?;
+    let mut s = correlations(&m)?;
+    let units = k % 5 == 4;
+    if units {
+        for i in 0..cols {
+            for j in 0..cols {
+                let f = power_of_two(ml_real::round(uniform_scale(i) + uniform_scale(j)) as% i32);
+                let v = get(&s, i, j) * f;
+                put(&mut s, i, j, v);
+            }
+        }
+    }
+    let level = [0.3, 0.1, 0.03, 0.01, 0.6, 1.5];
+    let u = uniform_between(&mut g, 0.7, 1.4);
+    let penalty = level[(k / 6) % 6] * u;
+    let head = [k, cols, rows, flag(units)];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "matrix", &s.data);
+    let o = limits_default();
+    let a = sparse_inverse(&s, penalty, o)?;
+    put_graph(&mut b, "graph", &a)?;
+    let c = continued(&s, 0.6 * penalty, &a, o)?;
+    put_graph(&mut b, "next", &c)
+}
+
+fn uniform_scale(i: usize) -> f64 {
+    (i % 4) as% f64 - 1.0
+}
+
+fn path_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 40000);
+    let more_cols = pick(&mut g, 3);
+    let cols = 3 +% more_cols;
+    let extra = pick(&mut g, 30);
+    let rows = 12 +% extra;
+    let m = table(k % 2, rows, cols, &mut g)?;
+    let s = correlations(&m)?;
+    let l = penalties(&s, 6, 0.05)?;
+    let way = k % 3;
+    let how = if way == 0 {
+        Choice::Extended(0.0)
+    } else {
+        if way == 1 { Choice::Extended(0.5) } else { Choice::Folds(3, k as u64) }
+    };
+    let c = chosen(&m, &l, how, limits_default())?;
+    let head = [k, rows, cols, way];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "data", &m.data);
+    floats(&mut b, "penalties", &c.path.penalties);
+    floats(&mut b, "likelihoods", &c.path.likelihoods);
+    floats(&mut b, "scores", &c.scores);
+    counts(&mut b, "starts", &c.path.starts);
+    put_edges(&mut b, &c.path.edges)?;
+    let place = [c.place, c.graph.edges, flag(c.path.converged)];
+    counts(&mut b, "place", &place);
+    let v = [c.graph.penalty, c.path.violation];
+    floats(&mut b, "chosen", &v);
+    if way == 2 {
+        let mut r = seeded(k as u64);
+        let f = ml_select_folds::k_fold(rows, 3, &mut r)?;
+        counts(&mut b, "folds", &f.of);
+    }
+    Ok(())
+}
+
+// ---- Refusals and edges ----
+
+fn unusable(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn no_graph(t: Result<Graph, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn no_partials(t: Result<Partials, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn no_choice(t: Result<Chosen, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let m = table(0, 9, 5, &mut g)?;
+    let x = column(&m, 0)?;
+    let y = column(&m, 1)?;
+    let z = zeros(9, 2)?;
+    let few = zeros(8, 2)?;
+    let o = options();
+    r.expect("other rows", unusable(partial_test(&x, &y, &few, o)));
+    let flat = filled(9, 2.0)?;
+    r.expect("a constant variable", unusable(partial_test(&x, &flat, &z, o)));
+    let mut own = zeros(9, 1)?;
+    for i in 0..9usize {
+        let v = if i < x.len() { x[i] } else { 0.0 };
+        put(&mut own, i, 0, 3.0 * v - 1.0);
+    }
+    r.expect("a variable that follows from the others", unusable(partial_test(&x, &y, &own, o)));
+    let mut wide = o;
+    wide.level = 1.0;
+    r.expect("a level of 1", unusable(partial_test(&x, &y, &z, wide)));
+    let mut lost = copied(&m)?;
+    put(&mut lost, 3, 2, NAN);
+    r.expect("a missing value", no_partials(partials(&lost, basis_default())));
+    put(&mut lost, 3, 2, INFINITY);
+    r.expect("an infinity", no_partials(partials_present(&lost, basis_default())));
+    for i in 0..9usize {
+        put(&mut lost, i, 2, 1.0);
+    }
+    r.expect("a constant column", no_partials(partials(&lost, basis_default())));
+    let shrunk = partials(&m, Basis::Shrunk(shrinkage_default()))?;
+    r.expect("no test for a shrunk estimate", unusable(test_at(&shrunk, 0, 1, o)));
+    let usual = partials(&m, Basis::Sample)?;
+    r.expect("no test for a column with itself", unusable(test_at(&usual, 1, 1, o)));
+    r.expect("no test beyond the columns", unusable(test_at(&usual, 1, 5, o)));
+    let l = limits_default();
+    let one = identity(3)?;
+    r.expect("a penalty of 0", no_graph(sparse_inverse(&one, 0.0, l)));
+    r.expect("a penalty below 0", no_graph(sparse_inverse(&one, -1.0, l)));
+    r.expect("a penalty that is no number", no_graph(sparse_inverse(&one, NAN, l)));
+    let mut minus = identity(3)?;
+    put(&mut minus, 1, 1, 0.0);
+    r.expect("a variance of 0", no_graph(sparse_inverse(&minus, 0.1, l)));
+    put(&mut minus, 1, 1, 1.0);
+    put(&mut minus, 1, 0, NAN);
+    r.expect("a matrix with a NaN", no_graph(sparse_inverse(&minus, 0.1, l)));
+    let long = zeros(2, 3)?;
+    r.expect("a matrix that is not square", no_graph(sparse_inverse(&long, 0.1, l)));
+    let rising = [0.1, 0.2];
+    r.expect("penalties that rise", no_choice(chosen(&m, &rising, Choice::Extended(0.5), l)));
+    let good = [0.2, 0.1];
+    r.expect("a weight above 1", no_choice(chosen(&m, &good, Choice::Extended(1.5), l)));
+    r.expect("one fold", no_choice(chosen(&m, &good, Choice::Folds(1, 1), l)));
+    r.expect("more folds than rows", no_choice(chosen(&m, &good, Choice::Folds(10, 1), l)));
+    let none: Vec<f64> = vec_new();
+    r.expect("no penalties", no_choice(chosen(&m, &none, Choice::Extended(0.5), l)));
+    Ok(())
+}
+
+fn edge_cases(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let l = limits_default();
+    let none = zeros(0, 0)?;
+    let a = sparse_inverse(&none, 0.5, l)?;
+    r.expect("no columns", a.edges == 0 && a.log_determinant == 0.0 && a.converged);
+    let mut one = identity(1)?;
+    put(&mut one, 0, 0, 4.0);
+    let b = sparse_inverse(&one, 0.5, l)?;
+    r.expect("one column", get(&b.precision, 0, 0) == 0.25 && b.groups == 1);
+    let mut g = seeded(6);
+    let m = table(1, 12, 4, &mut g)?;
+    let s = correlations(&m)?;
+    let far = sparse_inverse(&s, 1.0, l)?;
+    r.expect("a penalty of 1 leaves no edge", far.edges == 0 && far.groups == 4);
+    let near = sparse_inverse(&s, 1e-6, l)?;
+    r.expect("a penalty near 0 leaves all", near.edges == 6 && near.converged);
+    // An exact line, whatever the third variable is.
+    let line = column(&m, 0)?;
+    let mut double: Vec<f64> = vec_new();
+    let mut third = zeros(12, 1)?;
+    for i in 0..line.len() {
+        if i < line.len() {
+            push(&mut double, -2.0 * line[i])?;
+        }
+        put(&mut third, i, 0, get(&m, i, 1));
+    }
+    let e = partial_test(&line, &double, &third, options())?;
+    r.expect("an exact line", e.p_value == 0.0 && e.statistic == -INFINITY);
+    r.expect("its coefficient", f64_abs(e.estimate + 1.0) < 1e-15 && e.low <= -1.0);
+    let mut short = l;
+    short.passes = 1;
+    let cut = sparse_inverse(&s, 0.01, short)?;
+    r.expect("a search that is cut says so", !cut.converged && cut.violation > l.tolerance);
+    // Two rows: every correlation is 1 or -1.
+    let two = table(0, 2, 4, &mut g)?;
+    let p = partials(&two, basis_default())?;
+    r.expect("two rows", source_number(p.source) == 2 && p.shrinkage > 0.0);
+    r.expect("two rows of the sample", no_partials(partials(&two, Basis::Sample)));
+    let wide = table(0, 10, 30, &mut g)?;
+    let q = partials(&wide, basis_default())?;
+    r.expect("more columns than rows", source_number(q.source) == 2 && q.reciprocal > 0.0);
+    let c = graph(&wide, Choice::Extended(0.5))?;
+    r.expect("a graph for more columns than rows", c.path.converged && c.scores.len() == 30);
+    Ok(())
+}
+
+// ---- Simulation ----
+
+/// How often each test of size 0.05 rejects without a relation, and how often the interval holds the value
+/// 0.5, for normal data with three given variables.
+fn chances(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [6usize, 8, 12, 30, 100];
+    for s in 0..5usize {
+        let rows = sizes[s];
+        for way in 0..3usize {
+            let mut g = seeded((s *% 10 +% way) as u64 +% 50000);
+            let mut rejected: usize = 0;
+            let mut ranked: usize = 0;
+            let mut held: usize = 0;
+            let mut refused: usize = 0;
+            for _t in 0..tables {
+                let mut x: Vec<f64> = vec_new();
+                let mut y: Vec<f64> = vec_new();
+                let mut z = zeros(rows, 3)?;
+                for i in 0..rows {
+                    let a = normal(&mut g);
+                    let c = normal(&mut g);
+                    let d = normal(&mut g);
+                    put(&mut z, i, 0, a);
+                    put(&mut z, i, 1, c);
+                    put(&mut z, i, 2, d);
+                    let e = normal(&mut g);
+                    let f = normal(&mut g);
+                    // With `way` 2 the partial correlation is 0.5. With 1 the others matter.
+                    let w = if way == 2 { 0.5 * e + f64_sqrt(0.75) * f } else { f };
+                    let m = if way == 1 { 2.0 * a - c } else { 0.0 };
+                    push(&mut x, e + m)?;
+                    push(&mut y, w + m)?;
+                }
+                let t = partial_test(&x, &y, &z, options())?;
+                if t.p_value <= 0.05 {
+                    rejected = rejected +% 1;
+                }
+                let truth = if way == 2 { 0.5 } else { 0.0 };
+                if t.low <= truth && truth <= t.high {
+                    held = held +% 1;
+                }
+                // The ranks of few rows can follow from those of the others.
+                match partial_rank_test(&x, &y, &z, options()) {
+                    Ok(u) => if u.p_value <= 0.05 {
+                        ranked = ranked +% 1;
+                    },
+                    Err(_) => {
+                        refused = refused +% 1;
+                    }
+                }
+            }
+            let line = [rows, way, tables, rejected, ranked, held, refused];
+            counts(&mut b, "chance", &line);
+        }
+    }
+    Ok(())
+}
+
+/// A precision matrix with a unit diagonal: 0 a chain with -0.4 beside the diagonal, 1 a random graph with as
+/// many edges as columns and values of 0.3 to 0.4 with random signs, made dominant, 2 stars of five columns.
+fn plan(kind: usize, p: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut t = identity(p)?;
+    if kind == 0 {
+        for i in 0..p {
+            if i > 0 {
+                put(&mut t, i, i -% 1, -0.4);
+                put(&mut t, i -% 1, i, -0.4);
+            }
+        }
+    }
+    if kind == 1 {
+        for _k in 0..p {
+            let i = pick(&mut g, p);
+            let j = pick(&mut g, p);
+            let u = uniform_between(&mut g, 0.3, 0.4);
+            let c = uniform(&mut g);
+            let v = if c < 0.5 { u } else { -u };
+            if i != j {
+                put(&mut t, i, j, v);
+                put(&mut t, j, i, v);
+            }
+        }
+        dominant(&mut t);
+    }
+    if kind == 2 {
+        for i in 0..p {
+            let hub = i -% i % 5;
+            if i != hub {
+                put(&mut t, i, hub, -0.4);
+                put(&mut t, hub, i, -0.4);
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// Raise the diagonal to 1.2 times the sum of the magnitudes beside it, where that is above 1.
+fn dominant(t: &mut Matrix) {
+    let p = t.cols;
+    for i in 0..p {
+        let mut sum = 0.0;
+        for j in 0..p {
+            if i != j {
+                sum = sum + f64_abs(get(&t, i, j));
+            }
+        }
+        put(&mut t, i, i, ml_real::max(1.0, 1.2 * sum));
+    }
+}
+
+/// Edges that are in the plan, and those that are not.
+struct Found {
+    right: f64,
+    wrong: f64,
+}
+
+fn compare(t: &Matrix, e: &[Edge], f: &mut Found) {
+    for k in 0..e.len() {
+        if get(&t, e[k].first, e[k].second) != 0.0 {
+            f.right = f.right + 1.0;
+        } else {
+            f.wrong = f.wrong + 1.0;
+        }
+    }
+}
+
+fn found_by(x: &Matrix, way: usize) -> Result<Vec<Edge>, Error>
+    uses alloc
+{
+    if way < 3 {
+        let how = if way == 0 {
+            Choice::Extended(0.0)
+        } else {
+            if way == 1 { Choice::Extended(0.5) } else { Choice::Folds(5, 1) }
+        };
+        let c = graph(&x, how)?;
+        return edges(&c.graph);
+    }
+    // The tests of the partial correlations with the probabilities adjusted.
+    let mut out: Vec<Edge> = vec_new();
+    if x.rows <= x.cols +% 1 {
+        return Ok(out);
+    }
+    let p = partials(&x, Basis::Sample)?;
+    let r = relations(&p, Adjustment::BenjaminiHochberg)?;
+    for k in 0..r.len() {
+        if k < r.len() {
+            let own = r[k];
+            if own.adjusted <= 0.05 {
+                let e = Edge { first: own.first, second: own.second, coefficient: own.coefficient };
+                push(&mut out, e)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// For each graph, size and way to choose, the mean numbers of edges that were found and that are false.
+fn planted(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [25usize, 50, 100, 200, 400, 1000];
+    let wide = [10usize, 30];
+    for kind in 0..3usize {
+        for c in 0..2usize {
+            let p = wide[c];
+            let mut g = seeded((kind *% 10 +% c) as u64 +% 60000);
+            let t = plan(kind, p, &mut g)?;
+            let l = ml_cholesky::factor(&t)?;
+            let s = ml_cholesky::inverse(&l)?;
+            let root = ml_cholesky::factor(&s)?;
+            let mut own = Found { right: 0.0, wrong: 0.0 };
+            let all = present(&t)?;
+            compare(&t, &all, &mut own);
+            for n in 0..6usize {
+                let mut v = [0.0f64; 8];
+                for _k in 0..tables {
+                    let x = normal_rows(&root, sizes[n], &mut g)?;
+                    for way in 0..4usize {
+                        let mut f = Found { right: 0.0, wrong: 0.0 };
+                        let e = found_by(&x, way)?;
+                        compare(&t, &e, &mut f);
+                        v[2 * way] = v[2 * way] + f.right;
+                        v[2 * way + 1] = v[2 * way + 1] + f.wrong;
+                    }
+                }
+                let head = [kind, p, sizes[n], tables, own.right as% usize];
+                counts(&mut b, "planted", &head);
+                floats(&mut b, "found", &v);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The edges of a plan.
+fn present(t: &Matrix) -> Result<Vec<Edge>, Error>
+    uses alloc
+{
+    let mut out: Vec<Edge> = vec_new();
+    for i in 0..t.rows {
+        for j in i..t.rows {
+            if i != j && get(&t, i, j) != 0.0 {
+                push(&mut out, Edge { first: i, second: j, coefficient: get(&t, i, j) })?;
+            }
+        }
+    }
+    Ok(out)
+}

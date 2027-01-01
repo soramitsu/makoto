@@ -105,6 +105,8 @@ elif [ "$kind" = data ]; then
 fi
 lean_run --stdin <"$assets/$kind.lean.in" >audit.log 2>&1 || { tail -c 3500 audit.log >&2; exit 1; }
 cat audit.log
+# The comparisons read a Core file as one list of bytes.
+ulimit -s "$(ulimit -H -s)"
 if [ "$kind" = static ]; then
     cp "$s1/DataStaticVM.lean" .
     for batch in earlier generated changed/SpelledPaths; do

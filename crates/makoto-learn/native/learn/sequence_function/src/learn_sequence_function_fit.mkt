@@ -1,0 +1,191 @@
+use learn_failure::put;
+use learn_sequence_checks::{Trees, check_graphs, check_labels, check_trees};
+use learn_sequence_decoder::Decoder;
+use learn_sequence_train::{any, search_graphs, search_trees, terminals};
+use learn_sequence_program::Function;
+use learn_sequence_program_fit::Programs;
+use learn_sequence_tree_fit::check_decisions;
+
+fn graph_models(
+    network: Option<learn_hidden_graph::MultiNetwork>,
+    decoder: Option<Decoder>,
+    tree: Option<Function>,
+) -> Result<Vec<GraphModel>, Failure>
+    uses alloc
+{
+    let mut out: Vec<GraphModel> = vec_new();
+    match network {
+        Some(net) => match decoder {
+            Some(d) => match tree {
+                Some(p) => {
+                    put(&mut out, GraphModel { network: net, decoder: d, function: p })?;
+                }
+                None => {}
+            },
+            None => {}
+        },
+        None => {}
+    }
+    Ok(out)
+}
+
+fn graph_fits(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    symbolic: bool,
+) -> Result<Vec<GraphModel>, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result)
+{
+    check_labels(&labels, graphs.len(), width, channels, true)?;
+    check_graphs(&graphs, node_width, edge_width, max_hops)?;
+    check_decisions(&labels, &limits)?;
+    let terminal = terminals(&labels, &limits)?;
+    if !any(&terminal) {
+        return Ok(vec_new());
+    }
+    let mut rules = Programs { width: width, channels: channels, symbolic: symbolic, best: None };
+    let mut found = search_graphs(
+        &graphs,
+        &labels,
+        &terminal,
+        node_width,
+        edge_width,
+        max_hops,
+        width,
+        channels,
+        &mut rules,
+    )?;
+    let network = mem_replace(&mut found.network, None);
+    let decoder = mem_replace(&mut found.decoder, None);
+    let best = mem_replace(&mut rules.best, None);
+    graph_models(network, decoder, best)
+}
+
+fn tree_models(
+    network: Option<learn_hidden_fold::MultiNetwork>,
+    decoder: Option<Decoder>,
+    tree: Option<Function>,
+) -> Result<Vec<TreeModel>, Failure>
+    uses alloc
+{
+    let mut out: Vec<TreeModel> = vec_new();
+    match network {
+        Some(net) => match decoder {
+            Some(d) => match tree {
+                Some(p) => {
+                    put(&mut out, TreeModel { network: net, decoder: d, function: p })?;
+                }
+                None => {}
+            },
+            None => {}
+        },
+        None => {}
+    }
+    Ok(out)
+}
+
+fn searched_trees(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    trees: Trees,
+    width: usize,
+    channels: usize,
+    symbolic: bool,
+) -> Result<Vec<TreeModel>, Failure>
+    uses alloc
+{
+    let mut rules = Programs { width: width, channels: channels, symbolic: symbolic, best: None };
+    let mut found = search_trees(
+        &nodes,
+        &roots,
+        &labels,
+        &terminal,
+        trees,
+        width,
+        channels,
+        &mut rules,
+    )?;
+    let network = mem_replace(&mut found.network, None);
+    let decoder = mem_replace(&mut found.decoder, None);
+    let best = mem_replace(&mut rules.best, None);
+    tree_models(network, decoder, best)
+}
+
+fn tree_fits(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    symbolic: bool,
+) -> Result<Vec<TreeModel>, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result)
+{
+    check_labels(&labels, roots.len(), width, channels, true)?;
+    let trees = check_trees(&nodes, &roots, width)?;
+    check_decisions(&labels, &limits)?;
+    let terminal = terminals(&labels, &limits)?;
+    if !any(&terminal) {
+        return Ok(vec_new());
+    }
+    searched_trees(&nodes, &roots, &labels, &terminal, trees, width, channels, symbolic)
+}
+
+pub fn fit_graph(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+) -> Result<Vec<GraphModel>, Failure> {
+    graph_fits(&graphs, &labels, node_width, edge_width, max_hops, width, channels, &limits, false)
+}
+
+pub fn fit_graph_generalizing(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+) -> Result<Vec<GraphModel>, Failure> {
+    graph_fits(&graphs, &labels, node_width, edge_width, max_hops, width, channels, &limits, true)
+}
+
+pub fn fit_tree(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+) -> Result<Vec<TreeModel>, Failure> {
+    tree_fits(&nodes, &roots, &labels, width, channels, &limits, false)
+}
+
+pub fn fit_tree_generalizing(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+) -> Result<Vec<TreeModel>, Failure> {
+    tree_fits(&nodes, &roots, &labels, width, channels, &limits, true)
+}

@@ -1,0 +1,420 @@
+// Read the eleven literal argument types from kernel.mkt. This reader
+// recognizes a closed subset of the source language. The default and
+// syntax modes emit only definitions. The separate proof mode emits
+// untrusted HOL proof terms for replay against both translations.
+// No source text or source name is interpolated into HOL. The rows
+// mode emits raw ASCII only for comparison with the C literal reader.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+use prooflex::alpha;
+
+struct Starts { dispatch: usize, registration: usize, table: usize }
+fn locate(s: &[u8]) -> Option<Starts> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut locations = Starts { dispatch: 0, registration: 0, table: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"primitive") {
+                if locations.dispatch != 0 { return None; }
+                locations.dispatch = p.at;
+            } else if same(&s[i..p.at],b"telescope") {
+                if locations.registration != 0 { return None; }
+                locations.registration = p.at;
+            } else if same(&s[i..p.at],b"primitives") {
+                if locations.table != 0 { return None; }
+                locations.table = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || locations.dispatch == 0 || locations.registration == 0 || locations.table == 0 {
+        return None;
+    }
+    Some(locations)
+}
+fn symbol(s: &[u8]) -> usize {
+    if same(&s,b"Sub") { return 1; }
+    if same(&s,b"pack") { return 2; }
+    if same(&s,b"val") { return 3; }
+    if same(&s,b"sat") { return 4; }
+    if same(&s,b"subInd") { return 5; }
+    if same(&s,b"proofIrrel") { return 6; }
+    if same(&s,b"Prod") { return 7; }
+    if same(&s,b"mkPair") { return 8; }
+    if same(&s,b"fst") { return 9; }
+    if same(&s,b"snd") { return 10; }
+    if same(&s,b"prodInd") { return 11; }
+    0
+}
+fn literal(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if s[i] != 34 || p.at < i+3 { return None; }
+    for j in i+1..p.at-1 {
+        if s[j] < 32 || s[j] > 126 || s[j] == 92 { return None; }
+    }
+    Some(i+1)
+}
+fn check_dispatch(s: &[u8], at: usize) -> Option<()> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(x:&[u8])->usize{") { return None; }
+    for i in 1usize..12 {
+        if !matches(&s,&mut p,b"if same(&x,b") { return None; }
+        let a = literal(&s,&mut p)?;
+        if symbol(&s[a..p.at-1]) != i || !matches(&s,&mut p,b"){return") { return None; }
+        let n = token(&s,&mut p)?;
+        if i < 10 {
+            if p.at != n+1 || s[n] != 48u8+(i as u8) { return None; }
+        } else if p.at != n+2 || s[n] != 49 || s[n+1] != 48u8+((i-10) as u8) { return None; }
+        if !matches(&s,&mut p,b";}") { return None; }
+    }
+    if !matches(&s,&mut p,b"0}") { return None; }
+    Some(())
+}
+// The registered entry must be the entire parsed type in the empty
+// namespace. Only a successful sort check can append that entry.
+fn registration(s: &[u8], at: usize) -> bool {
+    let mut p = Scan { at: at };
+    matches(&s,&mut p,b"(a:&mut Arena,s:&[u8])->Option<()> uses alloc {")
+        && matches(&s,&mut p,b"let mut p=Reader{cursor:0,names:vec_new(),used:0,globals:0,")
+        && matches(&s,&mut p,b"declarations:0,proofs:0,checks:0,offset:0,limit:0};")
+        && matches(&s,&mut p,b"let ty=parse(&s,&mut p,&mut a,0,0)?;")
+        && matches(&s,&mut p,b"if p.cursor!=s.len() || p.used!=0 {return None;}")
+        && matches(&s,&mut p,b"let inferred=synth(&mut a,ty,0)?;let universe=sort_of(&mut a,inferred)?;")
+        && matches(&s,&mut p,b"if !vec_try_reserve(&mut a.rules,1){return None;}")
+        && matches(&s,&mut p,b"vec_push(&mut a.rules,ty);Some(())}")
+}
+
+const PROD: usize = 1;
+const APPLY: usize = 2;
+const LOCAL: usize = 3;
+const TYPE: usize = 4;
+const PROP: usize = 5;
+const PRIM: usize = 6;
+struct Tree {
+    at: usize,
+    size: usize,
+    names: [usize;64],
+    ends: [usize;64],
+    kinds: [usize;512],
+    left: [usize;512],
+    right: [usize;512],
+    roots: [usize;11],
+    starts: [usize;11],
+    stops: [usize;11],
+}
+fn node(t: &mut Tree, k: usize, x: usize, y: usize) -> Option<usize> {
+    if t.size == t.kinds.len() { return None; }
+    let i = t.size;
+    t.size += 1;
+    t.kinds[i] = k;
+    t.left[i] = x;
+    t.right[i] = y;
+    Some(i)
+}
+fn gap(s: &[u8], t: &mut Tree) {
+    while t.at < s.len() && s[t.at] == 32 { t.at += 1; }
+}
+fn name(s: &[u8], t: &mut Tree) -> Option<usize> {
+    gap(&s,&mut t);
+    let i = t.at;
+    if i == s.len() || (s[i] >= 48 && s[i] <= 57) { return None; }
+    while t.at < s.len() && alpha(s[t.at]) { t.at += 1; }
+    if t.at == i || t.at-i > 160 { return None; }
+    if t.at < s.len() && s[t.at] != 32 && s[t.at] != 40 && s[t.at] != 41 { return None; }
+    Some(i)
+}
+fn reserved(x: &[u8]) -> bool {
+    same(&x,b"Type") || same(&x,b"Prop") || same(&x,b"Type1") || same(&x,b"Type2")
+        || same(&x,b"Nat") || same(&x,b"rec") || same(&x,b"ind") || same(&x,b"succ")
+        || same(&x,b"Pi") || same(&x,b"fn") || same(&x,b"let") || symbol(&x) != 0
+}
+fn parse(s: &[u8], t: &mut Tree, limit: usize, used: usize, mode: usize, depth: usize) -> Option<usize> {
+    if depth > 128 || used >= t.names.len() { return None; }
+    gap(&s,&mut t);
+    if t.at >= s.len() { return None; }
+    if mode != 0 {
+        let mut start = 0usize;
+        let mut end = 0usize;
+        if mode == PROD {
+            let j = name(&s,&mut t)?;
+            start = j;
+            end = t.at;
+            if reserved(&s[start..end]) { return None; }
+        }
+        let domain = parse(&s,&mut t,limit,used,0,depth+1)?;
+        gap(&s,&mut t);
+        if t.at >= s.len() { return None; }
+        if mode == 3 && s[t.at] == 41 { return Some(domain); }
+        t.names[used] = start;
+        t.ends[used] = end;
+        let mut next = 3usize;
+        if mode == PROD {
+            next = 0;
+            if s[t.at] != 40 {
+                let n = name(&s,&mut t)?;
+                gap(&s,&mut t);
+                if t.at >= s.len() { return None; }
+                if s[t.at] != 41 { next = PROD; }
+                t.at = n;
+            }
+        }
+        let body = parse(&s,&mut t,limit,used+1,next,depth+1)?;
+        return node(&mut t,PROD,domain,body);
+    }
+    if s[t.at] == 40 {
+        t.at += 1;
+        gap(&s,&mut t);
+        let mut form = 0usize;
+        if t.at+2 < s.len() && (s[t.at+2] == 32 || s[t.at+2] == 40) {
+            if same(&s[t.at..t.at+2],b"Pi") { form = PROD; }
+            if same(&s[t.at..t.at+2],b"->") { form = 2; }
+        }
+        if form != 0 {
+            t.at += 2;
+            let v = parse(&s,&mut t,limit,used,form,depth+1)?;
+            gap(&s,&mut t);
+            if t.at >= s.len() || s[t.at] != 41 { return None; }
+            t.at += 1;
+            return Some(v);
+        }
+        let f = parse(&s,&mut t,limit,used,0,depth+1)?;
+        let mut value = f;
+        gap(&s,&mut t);
+        while t.at < s.len() && s[t.at] != 41 {
+            let arg = parse(&s,&mut t,limit,used,0,depth+1)?;
+            let term = node(&mut t,APPLY,value,arg)?;
+            value = term;
+            gap(&s,&mut t);
+        }
+        if t.at >= s.len() || value == f { return None; }
+        t.at += 1;
+        return Some(value);
+    }
+    let start = name(&s,&mut t)?;
+    let end = t.at;
+    if same(&s[start..end],b"Type") { return node(&mut t,TYPE,0,0); }
+    if same(&s[start..end],b"Prop") { return node(&mut t,PROP,0,0); }
+    let id = symbol(&s[start..end]);
+    if id != 0 {
+        if id >= limit { return None; }
+        return node(&mut t,PRIM,id,0);
+    }
+    let mut i = used;
+    while i != 0 {
+        i -= 1;
+        if same(&s[start..end],&s[t.names[i]..t.ends[i]]) { return node(&mut t,LOCAL,i,0); }
+    }
+    None
+}
+fn load(s: &[u8], t: &mut Tree) -> Option<()> {
+    let sites = locate(&s)?;
+    check_dispatch(&s,sites.dispatch)?;
+    if !registration(&s,sites.registration) { return None; }
+    let mut p = Scan { at: sites.table };
+    if !matches(&s,&mut p,b"(a:&mut Arena)->Option<()> uses alloc {") { return None; }
+    for i in 0usize..11 {
+        if !matches(&s,&mut p,b"telescope(&mut a,b") { return None; }
+        let a = literal(&s,&mut p)?;
+        t.at = 0;
+        let root = parse(&s[a..p.at-1],&mut t,i+1,0,0,0)?;
+        if t.at != p.at-1-a { return None; }
+        t.roots[i] = root;
+        t.starts[i] = a;
+        t.stops[i] = p.at-1;
+        if i < 10 {
+            if !matches(&s,&mut p,b")?;") { return None; }
+        } else if !matches(&s,&mut p,b")}") { return None; }
+    }
+    Some(())
+}
+fn reference(id: usize) uses io {
+    if id == 5 || id == 6 || id == 11 { print_str("VEmpty"); return; }
+    if id == 1 || id == 7 { print_str("(VPForm U "); }
+    if id == 2 || id == 8 { print_str("(VPMake U "); }
+    if id == 3 || id == 9 { print_str("(VPFirst U "); }
+    if id == 4 || id == 10 { print_str("(VPLast U "); }
+    if id < 6 { print_str("VPred VSubR)"); } else { print_str("(VProdD U) VProdR)"); }
+}
+fn emit(t: &Tree, i: usize, used: usize) uses io {
+    let k = t.kinds[i];
+    let x = t.left[i];
+    let y = t.right[i];
+    if k == PROD {
+        print_str("(VProd ");
+        emit(&t,x,used);
+        print_str(" (fn x");
+        print_uint(used as u64);
+        print_str(" V ");
+        emit(&t,y,used+1);
+        print_str("))");
+    } else if k == APPLY {
+        print_str("(VApp ");
+        emit(&t,x,used);
+        print_str(" ");
+        emit(&t,y,used);
+        print_str(")");
+    } else if k == LOCAL {
+        print_str("x");
+        print_uint(x as u64);
+    } else if k == TYPE { print_str("U"); }
+    else if k == PROP { print_str("VProp"); }
+    else { reference(x); }
+}
+fn numbered(local: bool, i: usize) uses io {
+    if local { print_str("x"); } else { print_str("r"); }
+    print_uint(i as u64);
+}
+fn variable(distance: usize) uses io {
+    for j in 0usize..distance { print_str("(KUp "); }
+    print_str("KTop");
+    for j in 0usize..distance { print_str(")"); }
+}
+fn syntax(t: &Tree, i: usize, used: usize) uses io {
+    let k = t.kinds[i];
+    let x = t.left[i];
+    if k == PROD || k == APPLY {
+        let mut depth = used;
+        if k == PROD { print_str("(KPi "); depth += 1; }
+        else { print_str("(KApp "); }
+        syntax(&t,x,used);
+        print_str(" ");
+        syntax(&t,t.right[i],depth);
+        print_str(")");
+    } else if k == LOCAL { variable(used-1-x); }
+    else if k == TYPE { print_str("(KSort (UvSucc UvZero))"); }
+    else if k == PROP { print_str("(KSort UvZero)"); }
+    else { print_str("(KsLiteral "); reference(x); print_str(")"); }
+}
+fn at_stack(t: &Tree, i: usize, used: usize) uses io {
+    print_str("(KDen h "); syntax(&t,i,used); print_str(" ");
+    numbered(false,used); print_str(")");
+}
+// The stack at binder j+1 is (r_j,x_j). Eliminate one pair for
+// every skipped variable before taking the matching right projection.
+fn project(x: usize, used: usize) uses io {
+    let d = used-1;
+    if d == x {
+        print_str("(VCdrPair t "); numbered(false,d); print_str(" "); numbered(true,d);
+    } else {
+        print_str("(RcPrior t (KDen h "); variable(d-1-x); print_str(") ");
+        numbered(false,d); print_str(" "); numbered(true,d); print_str(" "); numbered(true,x);
+        print_str(" "); project(x,d);
+    }
+    print_str(")");
+}
+fn derive(t: &Tree, i: usize, used: usize) uses io {
+    let k = t.kinds[i];
+    let x = t.left[i];
+    let y = t.right[i];
+    if k == PROD {
+        print_str("(RcProd t "); at_stack(&t,x,used); print_str(" "); emit(&t,x,used);
+        print_str("\n    (fn v V (KDen h "); syntax(&t,y,used+1);
+        print_str(" (VPair "); numbered(false,used); print_str(" v))) (fn ");
+        numbered(true,used); print_str(" V "); emit(&t,y,used+1); print_str(")\n    ");
+        derive(&t,x,used);
+        print_str("\n    (fn "); numbered(true,used); print_str(" V (let "); numbered(false,used+1);
+        print_str(" (VPair "); numbered(false,used); print_str(" "); numbered(true,used);
+        print_str(")\n      "); derive(&t,y,used+1); print_str(")))");
+    } else if k == APPLY {
+        print_str("(VAppCong "); at_stack(&t,x,used); print_str(" "); emit(&t,x,used);
+        print_str(" "); at_stack(&t,y,used); print_str(" "); emit(&t,y,used);
+        print_str("\n      "); derive(&t,x,used); print_str("\n      "); derive(&t,y,used);
+        print_str(")");
+    } else if k == LOCAL { project(x,used); }
+    else if k == PROP { print_str("z"); }
+    else { print_str("(VRefl "); emit(&t,i,used); print_str(")"); }
+}
+fn bridge(t: &Tree, i: usize) uses io {
+    let n = (i+1) as u64;
+    print_str("(thm TqExact"); print_uint(n);
+    print_str("\n  (-> VTheory (Pi h KH (-> (KHZero h) (Pi r V (VEq (KDen h (Tq");
+    print_uint(n); print_str(" (KsType h)) r) (Ts"); print_uint(n);
+    print_str(" (KsType h)))))))\n  (fn t VTheory h KH z (KHZero h) r0 V (let U (KsType h)\n    ");
+    derive(&t,t.roots[i],0);
+    print_str(")))\n");
+}
+// Quote the actual bytes, including spaces and binder spellings.
+// IlEnd forces the length to be exactly the number of quoted bytes.
+fn spell(s: &[u8], i: usize) uses io {
+    print_str("(def IlLit"); print_uint((i+1) as u64);
+    print_str(" IlText\n ");
+    for j in 0usize..s.len() {
+        let n = s[j] as usize;
+        print_str(" (IlByte ");
+        for k in 0usize..n/64 { print_str("(BlP64 "); }
+        for k in 0usize..(n%64)/8 { print_str("(BlP8 "); }
+        for k in 0usize..n%8 { print_str("(BiS "); }
+        print_str("BiZ");
+        for k in 0usize..(n/64+(n%64)/8+n%8) { print_str(")"); }
+        if j%4 == 3 { print_str("\n "); }
+    }
+    print_str(" IlEnd");
+    for j in 0usize..s.len() { print_str(")"); }
+    print_str(")\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;8];
+    let len = os_arg(1,&mut option);
+    let quote = len == 6 && same(&option[0..6],b"syntax");
+    let produce = len == 5 && same(&option[0..5],b"proof");
+    let rows = len == 4 && same(&option[0..4],b"rows");
+    let text = len == 4 && same(&option[0..4],b"text");
+    if (!quote && !produce && !rows && !text && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut t = Tree { at: 0, size: 0, names: [0usize;64], ends: [0usize;64],
+        kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11],
+        starts: [0usize;11], stops: [0usize;11] };
+    if load(&s,&mut t) == None { return 1; }
+    for i in 0usize..11 {
+        if rows {
+            print_bytes(&s[t.starts[i]..t.stops[i]]); print_str("\n");
+        } else if text {
+            spell(&s[t.starts[i]..t.stops[i]],i);
+        } else if quote {
+            print_str("(def Tq"); print_uint((i+1) as u64);
+            print_str(" (-> V KT) (fn U V ");
+            syntax(&t,t.roots[i],0); print_str("))\n");
+        } else if produce {
+            bridge(&t,i);
+        } else {
+            print_str("(def Ts"); print_uint((i+1) as u64);
+            print_str(" (-> V V) (fn U V ");
+            emit(&t,t.roots[i],0); print_str("))\n");
+        }
+    }
+    0
+}
+
+#[test]
+fn scoped_parameter() {
+    let mut t = Tree { at: 0, size: 0, names: [0usize;64], ends: [0usize;64],
+        kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11],
+        starts: [0usize;11], stops: [0usize;11] };
+    assert parse(b"(Pi A Type A)",&mut t,1,0,0,0) == Some(2usize);
+    assert t.kinds[2] == PROD;
+    t.at = 0;
+    assert parse(b"(Pi A Type B)",&mut t,1,0,0,0) == None;
+}

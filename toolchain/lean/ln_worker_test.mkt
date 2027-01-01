@@ -1,0 +1,489 @@
+// The protocol with the verifier programs, with scripts in their place. The
+// scripts copy bytes and print fixed answers. They cannot check a proof.
+// lean/check.sh runs the real programs. prove/pv_base_test.mkt uses the same
+// scripts.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::push;
+use cert_text::put;
+use ln_base::Base;
+use ln_process::Ran;
+use ln_toolchain::Toolchain;
+use ln_verdict::Verdict;
+use src_object::below;
+use std::byte_index::compare;
+
+pub const FIRST: [u8; 22] = b"main::test#s1.assert.1";
+pub const SECOND: [u8; 22] = b"main::test#s2.assert.1";
+pub const DEFS: [u8; 116] = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nend\nend MakotoPkg\n";
+pub const GOALS: [u8; 121] = b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\ndef G1 : Prop :=\n  True\n\ndef G2 : Prop :=\n  False\n\nend MakotoPkg.Goals\n";
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+// Replace a file. host::write_mode refuses one that exists.
+fn rewritten(path: &[u8], data: &[u8]) -> bool uses fs {
+    let _gone = os_unlink(&path,path.len());
+    host::write_mode(&path,&data,0o644) >= 0
+}
+
+// What a program answers now.
+fn worker(path: &[u8], body: &[u8]) uses alloc,fs {
+    let mut name = copy(&path);
+    put(&mut name,b".body");
+    let _written = rewritten(&name,&body);
+}
+
+fn program(root: &[u8], name: &[u8], body: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = below(&root,&name);
+    let _made = host::write_new(&path,b"#!/bin/sh\nexec /bin/sh -eu \"$0.body\" \"$@\"\n",0o755);
+    worker(&path,&body);
+    path
+}
+
+fn folder(root: &[u8], name: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = below(&root,&name);
+    let _made = host_calls::sys_mkdir(&path,0o777);
+    path
+}
+
+const COPY: [u8; 70] = b"test -s \"$5\"; printf '%s' \"$4\" > \"$6\"; printf 'sidecar' > \"$6.private\"";
+const AUDIT: [u8; 103] = b"test \"$1\" = audit-base; test \"$5\" = 2; test -s \"$6\"; printf '%s\\n' '{\"verdict\":\"accepted\",\"axioms\":[]}'";
+
+pub fn fixture(root: &[u8]) -> Toolchain uses alloc,fs {
+    let support = folder(&root,b"support");
+    let producer = folder(&root,b"producer");
+    let library = folder(&root,b"lib");
+    let frontend = program(&root,b"frontend",&COPY);
+    let replay = program(&root,b"replay",&AUDIT);
+    let exporter = below(&root,b"exporter");
+    let lean = below(&root,b"lean");
+    let receipts = below(&root,b"receipts");
+    let own = copy(&root);
+    let kernel = cert_digest::of(b"tool",b"fixture kernel");
+    let prelude = cert_digest::of(b"prelude",b"fixture prelude");
+    let termination = cert_digest::of(b"source",b"fixture termination");
+    let builder = copy(b"builder");
+    let a = cert_digest::of(b"tool",b"{}");
+    let b = cert_digest::of(b"tool",b"{}");
+    let profile = copy(b"(version 1)");
+    Toolchain { good: true, root: own, lean: lean, library: library, support: support, producer: producer, replay: replay, frontend: frontend,
+        exporter: exporter, kernel: kernel, prelude: prelude, termination: termination, builder: builder, profile: profile, receipts: receipts,
+        support_files: a, producer_files: b }
+}
+
+pub fn place() -> Vec<u8> uses alloc,env,fs { let parent = ln_process::temporary(); ln_process::scratch(&parent) }
+
+pub fn pair(a: &[u8], b: &[u8]) -> List uses alloc { let mut out = cert_text::list(); push(&mut out,&a); push(&mut out,&b); out }
+
+// Build both goals and keep the first problem.
+fn built(t: &Toolchain, ids: &List, keep: usize, problem: &mut Vec<u8>) -> Base uses alloc,env,fs,time {
+    let work = below(&t.root,b"work");
+    let mut list = diag::diagnostics();
+    let b = ln_base::build(&t,&work,&DEFS,&GOALS,&ids,keep,&mut list);
+    if diag::count(&list) > 0 { diag::put_code(&mut problem,&list,0); put(&mut problem,b" "); diag::put_message(&mut problem,&list,0); }
+    b
+}
+
+fn evidence(b: &Base, id: &[u8]) -> Vec<u8> uses alloc {
+    let index = match ln_base::goal(&b,&id) { Some(i) => i, None => 0, };
+    let digest = ln_base::goal_digest(&b,index);
+    let mut out = copy(b"{\"base\":\"");
+    put(&mut out,&b.digest);
+    put(&mut out,b"\",\"decls\":[],\"evidence\":1,\"exprs\":[[\"c\",2,[]]],\"goal\":{\"digest\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"id\":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"},\"levels\":[],\"names\":[[\"a\"],[\"s\",0,\"True\"],[\"s\",1,\"intro\"]],\"profile\":\"saniwa/0.1\",\"proof\":0}");
+    out
+}
+
+fn has(text: &[u8], part: &[u8]) -> bool { cert_text::has(&text,&part) }
+
+fn refuses(t: &Toolchain, a: &[u8], b: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let ids = pair(&a,&b);
+    let mut problem: Vec<u8> = vec_new();
+    let base = built(&t,&ids,ln_base::RECEIPT,&mut problem);
+    !base.good && has(&problem,&words)
+}
+
+#[test]
+fn failures_of_the_programs_leave_no_receipt() uses alloc,env,fs,time {
+    let root = place();
+    let t = fixture(&root);
+    assert refuses(&t,&FIRST,&FIRST,b"one distinct regenerated obligation");
+    assert refuses(&t,&FIRST,b"invalid",b"one distinct regenerated obligation");
+    let mut one = cert_text::list();
+    push(&mut one,&FIRST);
+    let mut problem: Vec<u8> = vec_new();
+    let short = built(&t,&one,ln_base::RECEIPT,&mut problem);
+    assert !short.good;
+    assert has(&problem,b"one distinct regenerated obligation");
+    worker(&t.replay,b"echo '{\"verdict\":\"rejected\",\"reason\":\"wrong declarations\"}'");
+    assert refuses(&t,&FIRST,&SECOND,b"W0003 wrong declarations");
+    worker(&t.frontend,b"echo unexpected");
+    assert refuses(&t,&FIRST,&SECOND,b"MakotoPkg.Defs");
+    assert !host::present(&t.receipts);
+    let work = below(&root,b"work");
+    assert entries(&work) == 0;
+    ln_process::remove(&root);
+}
+
+// How many names a directory has, or 99 when it cannot be read.
+fn entries(path: &[u8]) -> usize uses alloc,fs {
+    let names = match std::directory::names(&path,1048576) { Ok(all) => all, Err(_) => { return 99; }, };
+    names.len()
+}
+
+fn holds(path: &[u8], expected: &[u8]) -> bool uses alloc,fs {
+    let bytes = match std::fs::read(&path,1048576) { Ok(all) => all, Err(_) => { return false; }, };
+    is(&bytes,&expected)
+}
+
+pub fn opens(t: &Toolchain, path: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let mut list = diag::diagnostics();
+    let b = ln_base::open(&t,&path,&mut list);
+    if b.good { return copy(b"opened"); }
+    let mut out: Vec<u8> = vec_new();
+    diag::put_message(&mut out,&list,0);
+    out
+}
+
+fn cached(t: &Toolchain, b: &Base) -> Vec<u8> uses alloc {
+    let own = ln_toolchain::digits(&b.digest);
+    let name = cert_text::fill(b"work/audited-{}-{}",&t.builder,&own,b"");
+    below(&t.root,&name)
+}
+
+#[test]
+fn published_modules_are_separate_and_a_receipt_can_be_withdrawn() uses alloc,env,fs,time {
+    let root = place();
+    let t = fixture(&root);
+    let ids = pair(&FIRST,&SECOND);
+    let mut problem: Vec<u8> = vec_new();
+    let live = built(&t,&ids,ln_base::LIVE,&mut problem);
+    assert live.good;
+    assert !host::present(&t.receipts);
+    let refused = opens(&t,&live.directory);
+    assert is(&refused,b"base has no local verifier receipt");
+    let base = built(&t,&ids,ln_base::CACHE,&mut problem);
+    assert base.good;
+    assert is(&live.digest,&base.digest);
+    assert !is(&live.directory,&base.directory);
+    assert ln_base::goals(&base) == 2;
+    let first = ln_base::goal_digest(&base,0);
+    let second = ln_base::goal_digest(&base,1);
+    assert !is(&first,&second);
+    let opened = opens(&t,&base.directory);
+    assert is(&opened,b"opened");
+    let key = below(&base.directory,b"base.json");
+    assert holds(&key,&base.manifest);
+    // A changed key names no receipt. The receipt itself is a separate file.
+    assert rewritten(&key,b"changed");
+    let unknown = opens(&t,&base.directory);
+    assert is(&unknown,b"base has no local verifier receipt");
+    let copied = cached(&t,&base);
+    let again = opens(&t,&copied);
+    assert is(&again,b"opened");
+    let name = below(&base.directory,b"MakotoPkg/Goals.olean.private");
+    let kept = below(&copied,b"MakotoPkg/Goals.olean.private");
+    assert rewritten(&name,b"short");
+    assert holds(&kept,b"sidecar");
+    let one = below(&root,b"one");
+    let size = ln_base::snapshot(&t,&base,&one);
+    assert is(&size,b"W0003 compiled module size mismatch");
+    assert rewritten(&name,b"changed");
+    let two = below(&root,b"two");
+    let digest = ln_base::snapshot(&t,&base,&two);
+    assert is(&digest,b"W0003 compiled module digest mismatch");
+    let link = below(&root,b"elsewhere");
+    assert host_calls::sys_rename(&name,&link,true) == 0;
+    assert host_calls::sys_symlink(&link,&name) == 0;
+    let three = below(&root,b"three");
+    let linked = ln_base::snapshot(&t,&base,&three);
+    assert is(&linked,b"W0003 expected a regular verifier base file");
+    let extra = below(&t.support,b"additional.olean");
+    assert host::write_mode(&extra,b"extra",0o644) >= 0;
+    let four = below(&root,b"four");
+    let imports = ln_base::snapshot(&t,&live,&four);
+    assert is(&imports,b"W0003 pinned support artifacts changed");
+    assert ln_base::revoke(&t,&base) == 1;
+    let gone = opens(&t,&copied);
+    assert is(&gone,b"base has no local verifier receipt");
+    assert ln_base::revoke(&t,&base) == 0;
+    ln_process::remove(&root);
+}
+
+// A changed copy is never used. The base is then elaborated again.
+#[test]
+fn only_an_unchanged_copy_is_used_again() uses alloc,env,fs,time {
+    let root = place();
+    let t = fixture(&root);
+    let ids = pair(&FIRST,&SECOND);
+    let mut problem: Vec<u8> = vec_new();
+    let cold = built(&t,&ids,ln_base::CACHE,&mut problem);
+    assert cold.good;
+    let copied = cached(&t,&cold);
+    let unlisted = below(&copied,b"MakotoPkg/Unexpected.olean");
+    assert host::write_mode(&unlisted,b"unlisted",0o644) >= 0;
+    let warm = built(&t,&ids,ln_base::CACHE,&mut problem);
+    assert warm.good;
+    assert is(&warm.digest,&cold.digest);
+    assert !is(&warm.directory,&cold.directory);
+    // Only an elaboration writes this file.
+    let marker = below(&warm.directory,b"expected.json");
+    assert !host::present(&marker);
+    let other = below(&warm.directory,b"MakotoPkg/Unexpected.olean");
+    assert !host::present(&other);
+    let opened = opens(&t,&warm.directory);
+    assert is(&opened,b"opened");
+    let module = below(&copied,b"MakotoPkg/Goals.olean");
+    assert rewritten(&module,b"NakotoPkg.Goals");
+    let repaired = built(&t,&ids,ln_base::CACHE,&mut problem);
+    assert repaired.good;
+    let fresh = below(&repaired.directory,b"expected.json");
+    assert host::present(&fresh);
+    let own = below(&repaired.directory,b"MakotoPkg/Goals.olean");
+    assert holds(&own,b"MakotoPkg.Goals");
+    ln_process::remove(&root);
+}
+
+fn reason(r: &ln_driver::Results, i: usize, words: &[u8]) -> bool uses alloc { let text = entry(&r.problems,i); is(&text,&words) }
+
+#[test]
+fn an_incomplete_batch_asks_for_each_goal_alone() uses alloc,env,fs,time {
+    let root = place();
+    let t = fixture(&root);
+    let ids = pair(&FIRST,&SECOND);
+    let mut problem: Vec<u8> = vec_new();
+    let base = built(&t,&ids,ln_base::LIVE,&mut problem);
+    assert base.good;
+    let a = evidence(&base,&FIRST);
+    let b = evidence(&base,&SECOND);
+    let objects = pair(&a,&b);
+    worker(&t.replay,b"test \"$1\" = batch; test -s 0; test -s 1; test \"$6\" = 1; test \"$9\" = 2; echo '{\"verdict\":\"rejected\",\"reason\":\"first in batch\"}'; echo '{\"verdict\":\"inconclusive\",\"reason\":\"second in batch\"}'");
+    let grouped = ln_driver::check_many(&t,&base,&ids,&objects);
+    assert ln_driver::count(&grouped) == 2;
+    assert reason(&grouped,0,b"W0007 first in batch");
+    assert reason(&grouped,1,b"W0008 second in batch");
+    assert grouped.kinds[0] == ln_verdict::REJECTED;
+    assert grouped.kinds[1] == ln_verdict::INCONCLUSIVE;
+    worker(&t.replay,b"if [ \"$1\" = batch ]; then echo '{\"verdict\":\"rejected\",\"reason\":\"partial\"}'; exit 0; fi; test -s \"$3/MakotoPkg/Goals.olean\"; printf '{\"verdict\":\"rejected\",\"reason\":\"%s\"}\\n' \"$6\"");
+    let retried = ln_driver::check_many(&t,&base,&ids,&objects);
+    assert ln_driver::count(&retried) == 2;
+    assert reason(&retried,0,b"W0007 main::test#s1.assert.1");
+    assert reason(&retried,1,b"W0007 main::test#s2.assert.1");
+    // The second object is about the first goal, and the third goal is not
+    // in the base.
+    let mut names = cert_text::list();
+    push(&mut names,&FIRST);
+    push(&mut names,&SECOND);
+    push(&mut names,b"missing");
+    let mut mixed = cert_text::list();
+    push(&mut mixed,&a);
+    push(&mut mixed,&a);
+    push(&mut mixed,&b);
+    let answers = ln_driver::check_many(&t,&base,&names,&mixed);
+    assert ln_driver::count(&answers) == 3;
+    assert reason(&answers,0,b"W0007 main::test#s1.assert.1");
+    assert answers.kinds[1] == ln_verdict::REJECTED;
+    let wrong = entry(&answers.problems,1);
+    assert ln_process::has_code(&wrong,b"W0103");
+    assert reason(&answers,2,b"W0004 unknown verifier-selected obligation");
+    ln_process::remove(&root);
+}
+
+#[test]
+fn a_changed_proof_library_stops_every_producer() uses alloc,env,fs,time {
+    let root = place();
+    let t = fixture(&root);
+    let ids = pair(&FIRST,&SECOND);
+    let mut problem: Vec<u8> = vec_new();
+    let base = built(&t,&ids,ln_base::LIVE,&mut problem);
+    assert base.good;
+    let extra = below(&t.producer,b"extra");
+    assert host::write_mode(&extra,b"changed",0o644) >= 0;
+    let mut names = pair(&FIRST,&SECOND);
+    push(&mut names,&FIRST);
+    let mut scripts = pair(b"ukehi_auto",b"ukehi_auto");
+    push(&mut scripts,b"custom");
+    let made = ln_driver::produce_many(&t,&base,&names,&scripts);
+    assert ln_driver::count(&made) == 3;
+    for i in 0usize..3 { assert reason(&made,i,b"W0003 pinned proof library artifacts changed"); }
+    ln_process::remove(&root);
+}
+
+fn ended(problem: &[u8], err: &[u8], next: usize) -> Ran uses alloc {
+    let a = copy(&problem);
+    let b = copy(&err);
+    Ran { problem: a, status: 0, out: vec_new(), err: b, next: next }
+}
+
+fn save(root: &[u8], name: &[u8], text: &[u8]) uses alloc,fs { let path = below(&root,&name); let _done = host::write_mode(&path,&text,0o644); }
+
+#[test]
+fn only_finished_exports_about_their_goal_survive_a_stop() uses alloc,env,fs,time {
+    let root = place();
+    let t = fixture(&root);
+    let two = pair(&FIRST,&SECOND);
+    let mut problem: Vec<u8> = vec_new();
+    let base = built(&t,&two,ln_base::LIVE,&mut problem);
+    assert base.good;
+    let bytes = evidence(&base,&FIRST);
+    // All three markers exist. The second object is about another goal.
+    save(&root,b"0.ok",b"");
+    save(&root,b"1.ok",b"");
+    save(&root,b"2.ok",b"");
+    save(&root,b"0.json",&bytes);
+    save(&root,b"1.json",&bytes);
+    save(&root,b"2.json",&bytes);
+    let mut ids = pair(&FIRST,&SECOND);
+    push(&mut ids,&FIRST);
+    let late = ended(b"W0012 stopped",b"",2);
+    let stopped = ln_driver::read_exports(&base,&root,&ids,0,3,&late);
+    assert cert_text::entries(&stopped.problems) == 2;
+    assert cert_text::compare_entry(&stopped.objects,0,&bytes) == 0;
+    assert cert_text::compare_entry(&stopped.problems,0,b"") == 0;
+    assert cert_text::compare_entry(&stopped.problems,1,b"W0012 stopped") == 0;
+    let clean = ended(b"",b"",3);
+    let finished = ln_driver::read_exports(&base,&root,&ids,0,3,&clean);
+    assert cert_text::entries(&finished.problems) == 3;
+    assert cert_text::compare_entry(&finished.objects,0,&bytes) == 0;
+    assert cert_text::compare_entry(&finished.objects,2,&bytes) == 0;
+    let mismatch = entry(&finished.problems,1);
+    assert ln_process::has_code(&mismatch,b"W0103");
+    let marker = below(&root,b"1.ok");
+    assert os_unlink(&marker,marker.len()) == 0;
+    let missing = ln_driver::read_exports(&base,&root,&ids,0,3,&clean);
+    let unfinished = entry(&missing.problems,1);
+    assert ln_process::has_code(&unfinished,b"W0006");
+    let noisy = ended(b"",b"unexpected",3);
+    let refused = ln_driver::read_exports(&base,&root,&ids,0,3,&noisy);
+    assert ln_process::has_code(&refused.problem,b"W0006");
+    let lost = ended(b"W0008 worker lost",b"",3);
+    let failed = ln_driver::read_exports(&base,&root,&ids,0,3,&lost);
+    assert is(&failed.problem,b"W0008 worker lost");
+    ln_process::remove(&root);
+}
+
+fn unfinished(text: &[u8]) -> bool uses alloc { let v = ln_verdict::parsed(&text); v.kind == ln_verdict::INCONCLUSIVE && ln_process::has_code(&v.problem,b"W0008") }
+
+#[test]
+fn an_accepted_proof_has_a_clean_end_and_a_sorted_axiom_list() uses alloc {
+    let text = b"{\"verdict\":\"accepted\",\"axioms\":[\"Classical.choice\",\"Quot.sound\",\"propext\"]}\n";
+    let mut good = ended(b"",b"",1);
+    put(&mut good.out,&text);
+    let v = ln_verdict::answer(&good);
+    assert v.kind == ln_verdict::ACCEPTED;
+    assert is(&v.axioms,b"Classical.choice Quot.sound propext");
+    let json = ln_verdict::canonical(&v);
+    assert is(&json,b"{\"axioms\":[\"Classical.choice\",\"Quot.sound\",\"propext\"],\"verdict\":\"accepted\"}");
+    good.status = 1;
+    let failed = ln_verdict::answer(&good);
+    assert failed.kind == ln_verdict::INCONCLUSIVE;
+    good.status = 0;
+    put(&mut good.err,b"warning");
+    let noisy = ln_verdict::answer(&good);
+    assert noisy.kind == ln_verdict::INCONCLUSIVE;
+    assert unfinished(b"{\"verdict\":\"accepted\",\"axioms\":[\"propext\",\"Quot.sound\"]}");
+    assert unfinished(b"{\"verdict\":\"accepted\",\"axioms\":[\"propext\",\"propext\"]}");
+    assert unfinished(b"{\"verdict\":\"accepted\",\"axioms\":[\"unknown\"]}");
+    assert unfinished(b"{\"verdict\":\"accepted\",\"axioms\":[],\"extra\":true}");
+    assert unfinished(b"{\"verdict\":\"accepted\",\"axioms\":null}");
+    assert unfinished(b"{\"verdict\":\"rejected\",\"reason\":42}");
+    assert unfinished(b"{\"verdict\":\"accepted\"");
+    assert unfinished(b"");
+    let no = ln_verdict::parsed(b"{\"verdict\":\"rejected\",\"reason\":\"worker reason\"}");
+    let words = ln_verdict::canonical(&no);
+    assert is(&words,b"{\"code\":\"W0007\",\"reason\":\"worker reason\",\"verdict\":\"rejected\"}");
+    let escaped = ln_verdict::parsed(b"{\"reason\":\"\\u22a2\",\"verdict\":\"rejected\"}");
+    assert is(&escaped.problem,b"W0007 \xe2\x8a\xa2");
+    let open = ln_verdict::parsed(b"{\"verdict\":\"inconclusive\",\"reason\":\"worker reason\"}");
+    let other = ln_verdict::canonical(&open);
+    assert is(&other,b"{\"code\":\"W0008\",\"reason\":\"worker reason\",\"verdict\":\"inconclusive\"}");
+}
+
+#[test]
+fn scripts_with_commands_of_their_own_run_alone() uses alloc {
+    assert ln_driver::is_fixed(b"ukehi_auto\n");
+    assert ln_driver::is_fixed(b"ukehi_finite\r\n");
+    assert ln_driver::is_fixed(b"intros\nfirst | omega | grind\n");
+    assert ln_driver::is_fixed(b"intros\nomega\n");
+    assert ln_driver::is_fixed(b"intros\nsubst_vars\ngrind");
+    assert !ln_driver::is_fixed(b"");
+    assert !ln_driver::is_fixed(b"ukehi");
+    assert !ln_driver::is_fixed(b"intros");
+    assert !ln_driver::is_fixed(b"intros\nomega\nrun_tac pure ()");
+    assert !ln_driver::is_fixed(b"intros\nsubst_vars\nsimp_all [custom]");
+    assert !ln_driver::is_fixed(b"ukehi_auto\nrun_tac pure ()");
+    assert !ln_driver::is_fixed(b"run_tac pure ()\nukehi_auto");
+    assert !ln_driver::is_fixed(b"ukehi_auto|ukehi_arith");
+    assert !ln_driver::is_fixed(b"intros\nfirst / omega / grind");
+    let text = ln_driver::wrapper(1,b"intros\r\nomega\n");
+    assert is(&text,b"import Makoto.Proof.Auto\nimport MakotoPkg.Defs\nimport MakotoPkg.Goals\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G2 := by\n  unfold MakotoPkg.Goals.G2\n  intros\n  omega\n  \n");
+    let words = ln_driver::failure(b"declaration not supported in 0.1",false);
+    assert is(&words,b"W0006 proof requires a declaration not supported in 0.1");
+}
+
+// A module with this body, or with this text of goals.
+fn inventory(body: &[u8]) -> Vec<u8> uses alloc {
+    let mut text = copy(b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\n");
+    put(&mut text,&body);
+    put(&mut text,b"\n\nend\nend MakotoPkg\n");
+    let mut problem: Vec<u8> = vec_new();
+    let out = ln_base::definitions(&text,&mut problem);
+    if problem.len() > 0 { return copy(b""); }
+    out
+}
+
+#[test]
+fn the_inventory_has_the_names_and_refuses_other_commands() uses alloc {
+    let good = inventory(b"structure m_bank.T_Account where\n  balance : Nat\nderiving DecidableEq\n\ninductive m_bank.T_State where\n  | open\n\ndef m_bank.sf_read (a : m_bank.T_Account) :=\n  a.balance");
+    assert is(&good,b"[[\"MakotoPkg.m_bank.T_Account\",\"induct\"],[\"MakotoPkg.m_bank.T_State\",\"induct\"],[\"MakotoPkg.m_bank.sf_read\",\"def\"]]");
+    let recursive = inventory(b"def m_a.sf_f (n : Int) : Int :=\n  n\ntermination_by (n).toNat\ndecreasing_by makoto_decreasing");
+    assert is(&recursive,b"[[\"MakotoPkg.m_a.sf_f\",\"def\"]]");
+    let a = inventory(b"def m_bank.T_read (a : Int) :=\n  a");
+    assert a.len() == 0;
+    let b = inventory(b"def m_9bank.sf_read (a : Int) :=\n  a");
+    assert b.len() == 0;
+    let c = inventory(b"def m_bank.sf_read.extra (a : Int) :=\n  a");
+    assert c.len() == 0;
+    let d = inventory(b"structure m_bank.T_Account where\n  balance : Nat\naxiom unchecked : False");
+    assert d.len() == 0;
+    let e = inventory(b"def m_bank.sf_read (a : Int) :=\n  a\n\naxiom unchecked : False");
+    assert e.len() == 0;
+    let f = inventory(b"def m_bank.sf_read (a : Int) :=\n  a ");
+    assert f.len() == 0;
+    let g = inventory(b"def m_bank.sf_read (a : Int) :=\n\ta");
+    assert g.len() == 0;
+    let h = inventory(b"def m_bank.sf_read (a : Int) :=\n  a\nderiving DecidableEq");
+    assert h.len() == 0;
+}
+
+fn goals(text: &[u8]) -> List uses alloc {
+    let mut whole = copy(b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n");
+    put(&mut whole,&text);
+    let mut problem: Vec<u8> = vec_new();
+    let out = ln_base::statements(&whole,&mut problem);
+    if problem.len() > 0 { return cert_text::list(); }
+    out
+}
+
+fn bad_goals(text: &[u8]) -> bool uses alloc { let all = goals(&text); cert_text::entries(&all) == 0 }
+
+#[test]
+fn goals_are_numbered_and_keep_their_lines() uses alloc {
+    let all = goals(b"\ndef G1 : Prop :=\n  True \xe2\x88\xa7\n    True\n\ndef G2 : Prop :=\n  False\n\nend MakotoPkg.Goals\n");
+    assert cert_text::entries(&all) == 2;
+    assert cert_text::compare_entry(&all,0,b"True \xe2\x88\xa7\n  True") == 0;
+    assert cert_text::compare_entry(&all,1,b"False") == 0;
+    assert bad_goals(b"\ndef G1 : Prop :=\n  True\n\ndef G1 : Prop :=\n  False\n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G0 : Prop :=\n  True\n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G1 : Prop :=\n False\n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G1 : Prop :=\n\tFalse\n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G1 : Prop :=\n  False \n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G1 : Prop :=\n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G1 : Prop :=\n  True\ndef G2 : Prop :=\n  False\n\nend MakotoPkg.Goals\n");
+    assert bad_goals(b"\ndef G1 : Prop :=\n  True\n\nend\n");
+    assert bad_goals(b"\nend MakotoPkg.Goals\n");
+}

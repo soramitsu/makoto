@@ -1,0 +1,135 @@
+use learn_failure::Failure;
+
+// The encoders that a search tries, in its order. A plan is a few numbers, and its network is
+// built only when the search reaches it.
+
+/// One graph encoder. All its layers are the same.
+#[derive(Copy)]
+pub struct GraphPlan {
+    pub depth: usize,
+    /// Whether a layer keeps the state of its vertex.
+    pub own: bool,
+    /// Whether a layer adds the messages.
+    pub incoming: bool,
+    /// The bias of every channel of a layer.
+    pub bias: i32,
+    /// Whether the state starts with the features of the vertex.
+    pub nodes: bool,
+    /// The feature that the first channel takes.
+    pub offset: usize,
+    /// The weight of the edge features, 1, -1 or 0.
+    pub edges: i32,
+}
+
+/// Unweighted, self-inclusive, edge-conditioned and multi-hop sums for vertices with `n`
+/// features and edges with `e`. The last family moves less prominent features into projections
+/// that are narrower than `n`.
+pub fn graph_plans(n: usize, e: usize, w: usize, max_hops: usize) -> Result<Vec<GraphPlan>, Failure>
+    uses alloc
+    ensures max_hops == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example graph_plans(1, 0, 1, 0) == Ok([]);
+example graph_plans(1, 0, 1, 0) != Ok(
+    [GraphPlan { depth: 1, own: false, incoming: true, bias: 0, nodes: true, offset: 0, edges: 0 }],
+);
+
+/// The network of a plan.
+pub fn graph_network(plan: GraphPlan, n: usize, e: usize, w: usize) -> Result<
+    learn_hidden_graph::MultiNetwork,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(net) => net.node_weights.len() == w && net.edge_weights.len() == w,
+        Err(_) => true,
+    };
+
+example graph_network(
+    GraphPlan { depth: 0, own: false, incoming: true, bias: 0, nodes: true, offset: 0, edges: 0 },
+    1,
+    1,
+    0,
+) == Ok(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+);
+example graph_network(
+    GraphPlan { depth: 0, own: false, incoming: true, bias: 0, nodes: true, offset: 0, edges: 0 },
+    1,
+    1,
+    0,
+) != Ok(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [[]],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+);
+
+/// One tree encoder.
+#[derive(Copy)]
+pub struct TreePlan {
+    /// The payload field that the first channel takes.
+    pub offset: usize,
+    /// Whether a node adds the state of its first child.
+    pub first: bool,
+    /// Whether it adds the state of its second child.
+    pub second: bool,
+    /// Whether the last channel counts the nodes instead.
+    pub size: bool,
+}
+
+/// Independent subtree totals, root features, child-specific totals, subtree sizes and alternate
+/// payload projections, for nodes with `fields` payload values and `links` child positions.
+/// Empty for nodes without child positions.
+pub fn tree_plans(fields: usize, links: usize, w: usize) -> Result<Vec<TreePlan>, Failure>
+    uses alloc
+    ensures links == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example tree_plans(0, 1, 0) == Ok([TreePlan { offset: 0, first: true, second: true, size: true }]);
+example tree_plans(0, 0, 0) != Ok([TreePlan { offset: 0, first: true, second: true, size: true }]);
+
+/// The network of a plan.
+pub fn tree_network(plan: TreePlan, fields: usize, links: usize, w: usize) -> Result<
+    learn_hidden_fold::MultiNetwork,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(net) => net.payload.len() == w && net.bias.len() == w,
+        Err(_) => true,
+    };
+
+example tree_network(TreePlan { offset: 0, first: true, second: true, size: false }, 1, 0, 0) == Ok(
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+);
+example tree_network(TreePlan { offset: 0, first: true, second: true, size: false }, 1, 0, 0) != Ok(
+    learn_hidden_fold::MultiNetwork {
+        payload: [[]],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+);

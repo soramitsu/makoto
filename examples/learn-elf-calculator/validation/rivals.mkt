@@ -1,0 +1,257 @@
+// Private synthetic holdout. No solver, contest files or learned parameters.
+// Every family has one row of each length, magnitude, bank and limit profile.
+const TOP: u64 = 1000000000000000000;
+
+fn digit(state: &mut [u64]) -> u64 {
+    // xorshift32, rejecting the incomplete interval above four billion.
+    for trial in 0usize..64 {
+        let a = (state[0]^(state[0]<<13))&4294967295;
+        let b = a^(a>>17);
+        let c = (b^(b<<5))&4294967295;
+        state[0] = c;
+        if c > 0 && c <= 4000000000 { return (c-1)%1000000000; }
+    }
+    assert false;
+    0
+}
+
+fn draw(state: &mut [u64]) -> u64 {
+    let hi = digit(&mut state);
+    hi*1000000000+digit(&mut state)
+}
+
+fn offer(xs: &mut [u64], n: usize, x: u64) -> bool {
+    if n >= xs.len() || x == 0 || x > TOP { return false; }
+    let mut j = n;
+    while j > 0 && xs[j-1] > x { j -= 1; }
+    if j > 0 && xs[j-1] == x { return false; }
+    let mut i = n;
+    while i > j { xs[i] = xs[i-1]; i -= 1; }
+    xs[j] = x;
+    true
+}
+
+fn valid(bank: &[u64], xs: &[u64], limit: u64) -> bool {
+    if bank.len() == 0 || bank.len() > 48 || xs.len() < 32 ||
+       xs.len() > 120 || limit < 32 || limit > TOP { return false; }
+    for i in 0usize..bank.len() {
+        if bank[i] == 0 || bank[i] > limit { return false; }
+    }
+    for i in 0usize..xs.len() {
+        if xs[i] == 0 || xs[i] > limit || (i > 0 && xs[i-1] >= xs[i]) { return false; }
+    }
+    // Self-division and 31 additions build the base-32 table. Each goal
+    // needs at most 11 multiply-add pairs in one scratch register.
+    32+22*xs.len() <= 4096
+}
+
+// Family, size, magnitude, bank, limit, step divisor.
+fn plan(k: usize) -> [usize;6] {
+    let order = [13usize,2,21,7,10,17, 4,19,0,9,15,23,
+                 16,11,5,22,1,12, 6,14,20,3,18,8];
+    let f = order[k]/4;
+    let r = order[k]%4;
+    [f,r,(f+r)%4,(f/2+3*r)%4,(2*f+r+1)%4,(f+3*r+f/2)%4]
+}
+
+fn phase(j: usize, width: usize, step: u64, offsets: &[u64]) -> u64 {
+    let lane = j%width;
+    let bin = step/(width as u64);
+    ((j/width) as u64)*step+(lane as u64)*bin+offsets[lane]%bin
+}
+
+// Return the bank and target counts, cap, two planted steps and event
+// count for controls. No family labels or planted values are sent to CSV.
+fn generate(k: usize, bank: &mut [u64], xs: &mut [u64]) -> Option<[u64;6]> {
+    if k >= 24 { return None; }
+    let p = plan(k);
+    let f = p[0];
+    let r = p[1];
+    let lengths = [39usize,58,81,104];
+    let scales = [100000000u64,100000000000,1000000000000000,TOP];
+    let banks = [1usize,4,13,29];
+    let widths = [41u64,617,73003,8300003];
+    let divisors = [1u64,9,87,737];
+    let m = lengths[r];
+    let b = banks[p[3]];
+    if bank.len() < b || xs.len() < m { return None; }
+    let scale = scales[p[2]];
+    let span = scale/divisors[p[5]];
+    let mut state = [318761527u64+154321093*(k as u64)];
+    let mut offsets = [0u64;40];
+    for i in 0usize..40 { offsets[i] = draw(&mut state); }
+    let a = scale/8+draw(&mut state)%(scale/24);
+    let mut d = span/(257+digit(&mut state)%691);
+    let mut e = span/(271+digit(&mut state)%659);
+    let mut count = 0usize;
+    let mut events = 0usize;
+    if f == 0 {
+        // Two disjoint groups with competing steps, phases and populations.
+        let split = [54usize,62,35,51];
+        let first = [2usize,11,4,17];
+        let second = [3usize,7,13,5];
+        let cut = m*split[r]/100;
+        for i in 0usize..m {
+            let x = if i < cut { a+phase(i,first[r],d,&offsets) }
+                    else { a+scale/2+phase(i-cut,second[r],e,&offsets[20..40]) };
+            if !offer(&mut xs,count,x) { return None; }
+            count += 1;
+        }
+    } else if f == 1 {
+        // A punctured interleave. Move some omitted terms a little,
+        // and replace others with full-range distractors below.
+        let lanes = [3usize,11,7,19];
+        let holes = [5usize,4,7,3];
+        let w = lanes[r];
+        for i in 0usize..m {
+            let x = a+phase(i,w,d,&offsets);
+            if (i/w+2*(i%w))%holes[r] == 1 {
+                events += 1;
+                if events%2 == 0 { continue; }
+                if offer(&mut xs,count,x+1+digit(&mut state)%(d/13)) { count += 1; }
+            } else if offer(&mut xs,count,x) { count += 1; }
+        }
+    } else if f == 2 {
+        // Overlapping rays with a common origin and coprime rates.
+        // The union retains each intersection only once.
+        let lo = [2u64,3,4,5];
+        let hi = [3u64,5,7,6];
+        let unit = d/7;
+        d = lo[r]*unit;
+        e = hi[r]*unit;
+        for i in 0usize..m {
+            for j in 0usize..2 {
+                let step = if j == 0 { d } else { e };
+                if offer(&mut xs,count,a+(i as u64)*step) { count += 1; }
+                else { events += 1; }
+            }
+            if count >= m-m/8 { break; }
+        }
+    } else if f == 3 {
+        // Row and column steps share most targets in a lattice with gaps.
+        let columns = [5usize,8,9,14];
+        let w = columns[r];
+        for i in 0usize..2*m {
+            if digit(&mut state)%5 == 0 { events += 1; continue; }
+            let x = a+((i%w) as u64)*d+((i/w) as u64)*e;
+            if offer(&mut xs,count,x) { count += 1; }
+            if count == m-m/10 { break; }
+        }
+    }
+    // Family 4 consists of independent draws. Family 5 uses irregular
+    // products with recurring factors. Neither has a planted additive step.
+    for trial in 0usize..512 {
+        if count == m { break; }
+        let z = draw(&mut state);
+        let factor = 29+offsets[count%6]%827;
+        let value = if f == 5 { factor*(1+z%(scale/factor)) } else { 1+z%scale };
+        if offer(&mut xs,count,value) { count += 1; }
+    }
+    if count != m || xs[m-1] > scale { return None; }
+    let high = xs[m-1];
+    let limits = [high,high+(scale-high)/67,scale,TOP];
+    let cap = limits[p[4]];
+    let mut n = 0usize;
+    for trial in 0usize..256 {
+        if n == b { break; }
+        if offer(&mut bank,n,1+draw(&mut state)%widths[p[3]]) { n += 1; }
+    }
+    if n != b || !valid(&bank[0..b],&xs[0..m],cap) { return None; }
+    Some([b as u64,m as u64,cap,d,e,events as u64])
+}
+
+fn numbers(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..24 {
+        match generate(k,&mut bank,&mut xs) {
+            None => { return 1; },
+            Some(row) => {
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                numbers(&bank[0..row[0] as usize]); print_str(",");
+                numbers(&xs[0..row[1] as usize]); print_str(",");
+                print_uint(row[2]); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+fn hits(xs: &[u64], gap: u64) -> usize {
+    let mut count = 0usize;
+    let mut j = 1usize;
+    for i in 0usize..xs.len() {
+        if j <= i { j = i+1; }
+        while j < xs.len() && xs[j]-xs[i] < gap { j += 1; }
+        if j < xs.len() && xs[j]-xs[i] == gap { count += 1; }
+    }
+    count
+}
+
+#[test]
+fn planted_steps_and_controls() {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    let mut profiles = [0usize;120];
+    let mut first = [0u64;24];
+    for k in 0usize..24 {
+        let p = plan(k);
+        let f = p[0];
+        for j in 1usize..6 { profiles[20*f+4*(j-1)+p[j]] += 1; }
+        match generate(k,&mut bank,&mut xs) {
+            None => { assert false; },
+            Some(row) => {
+                let b = row[0] as usize;
+                let m = row[1] as usize;
+                assert valid(&bank[0..b],&xs[0..m],row[2]);
+                assert !valid(&bank[0..b],&xs[0..m],xs[m-1]-1);
+                for i in 0usize..k { assert first[i] != xs[0]; }
+                first[k] = xs[0];
+                if f < 4 {
+                    assert hits(&xs[0..m],row[3]) >= m/6;
+                    if f != 1 {
+                        assert row[3] != row[4] && hits(&xs[0..m],row[4]) >= m/6;
+                    }
+                    if f != 0 { assert row[5] >= 2; }
+                } else {
+                    for i in 0usize..m {
+                        for j in i+1..m { assert hits(&xs[0..m],xs[j]-xs[i]) < 4; }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..profiles.len() { assert profiles[i] == 1; }
+}
+
+#[test]
+fn invalid_inputs_and_counts() {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    assert generate(24,&mut bank,&mut xs) == None;
+    assert generate(0,&mut bank[0..0],&mut xs) == None;
+    assert generate(0,&mut bank,&mut xs[0..31]) == None;
+    let sample = [1u64,4,7,10,11];
+    assert hits(&sample,3) == 3 && hits(&sample,2) == 0;
+    assert !offer(&mut bank,0,0) && !offer(&mut bank,0,TOP+1);
+    assert offer(&mut bank,0,7) && !offer(&mut bank,1,7);
+    for i in 0usize..32 { xs[i] = (i+1) as u64; }
+    assert valid(&bank[0..1],&xs[0..32],32);
+    xs[3] = xs[2];
+    assert !valid(&bank[0..1],&xs[0..32],32);
+    xs[3] = 4;
+    bank[0] = 0;
+    assert !valid(&bank[0..1],&xs[0..32],32);
+}

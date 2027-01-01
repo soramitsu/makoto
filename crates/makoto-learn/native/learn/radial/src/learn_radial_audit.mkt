@@ -1,0 +1,458 @@
+use learn_failure::{hushed, made, put};
+use learn_radial_axis::{Gap, Profile, Scored, cost};
+use learn_radial_cut::MAX_CUTS;
+use learn_radial_frontier::{MASS, vote};
+use ml_pow::pow;
+
+impl Kind {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Kind::Cover => out.text("cover"),
+            Kind::Challenge => out.text("challenge"),
+            Kind::Center => out.text("center"),
+            Kind::Interior => out.text("interior"),
+        }
+    }
+}
+
+pub fn radius(axis: Axis, score: i64) -> f64 {
+    pow(score as% f64, 1.0 / (axis.degree as f64))
+}
+
+/// The bound of `[low, low + side - 1]` that is farther from `center`.
+fn farther(center: i64, low: i64, side: usize) -> i64 {
+    let high: i64 = low +% (((side % 65536) as i64) - 1);
+    if center -% low > high -% center { low } else { high }
+}
+
+/// For k independent uniform radial cut positions sorted into order, the probability of hitting
+/// all k disjoint gaps is k! times this product. Work relative to the minimum k so the common
+/// k! cancels.
+fn volume(profile: &Profile, frame: Frame) -> f64 {
+    let a = profile.axis;
+    let far: [i64; 2] = [
+        farther(a.center[0], frame.low[0], frame.width),
+        farther(a.center[1], frame.low[1], frame.height),
+    ];
+    let bound: f64 = radius(a, a.score(far));
+    let mut product: f64 = 1.0;
+    for k in 0..profile.count {
+        let g = profile.gaps[k];
+        product = product * ((radius(a, g.hi) - radius(a, g.lo)) / bound);
+    }
+    product
+}
+
+/// Whether `axis` explains the readings with more than `cuts` and at most `limit` cuts.
+fn viable(axis: Axis, points: &[Reading], cuts: usize, limit: usize, scratch: &mut [Scored]) -> bool
+    requires scratch.len() >= points.len()
+    ensures scratch.len() == old(scratch).len()
+{
+    let found = cost(axis, &points, limit, &mut scratch);
+    match found {
+        Some(k) => k > cuts,
+        None => false,
+    }
+}
+
+/// Move the viable axes to the front and return their number.
+fn keep(
+    axes: &mut [Axis],
+    points: &[Reading],
+    cuts: usize,
+    limit: usize,
+    scratch: &mut [Scored],
+) -> usize
+    requires scratch.len() >= points.len()
+    ensures result <= axes.len()
+{
+    let mut kept: usize = 0;
+    for i in 0..axes.len()
+        invariant kept <= i
+        invariant scratch.len() == old(scratch).len()
+    {
+        let axis = axes[i];
+        let good = viable(axis, &points, cuts, limit, &mut scratch);
+        if good {
+            axes[kept] = axis;
+            kept = kept + 1;
+        }
+    }
+    kept
+}
+
+fn collect(
+    frame: Frame,
+    points: &[Reading],
+    cuts: usize,
+    limit: usize,
+    scratch: &mut [Scored],
+) -> Result<Vec<Axis>, Failure>
+    uses alloc
+    requires scratch.len() >= points.len()
+{
+    let mut axes: Vec<Axis> = vec_new();
+    for k in 0..frame.axes()
+        invariant scratch.len() == old(scratch).len()
+    {
+        let axis = frame.axis(k);
+        let good = viable(axis, &points, cuts, limit, &mut scratch);
+        if good {
+            put(&mut axes, axis)?;
+        }
+    }
+    Ok(axes)
+}
+
+/// The place of the first cumulative weight that is not below `quantile`, or the last place.
+fn stratum(cumulative: &[f64], quantile: f64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = cumulative.len();
+    while lo < hi
+        invariant hi <= cumulative.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if cumulative[mid] < quantile {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if cumulative.len() == 0 || lo < cumulative.len() { lo } else { cumulative.len() - 1 }
+}
+
+/// The number of profiles in the vote of a challenge.
+const VOTERS: usize = 128;
+
+/// Stratify the fitted weights. Use the same linear score-gap interpolation as ordinary
+/// acquisition to cast each vote.
+fn voters(axes: &[Axis], cumulative: &[f64], total: f64, points: &[Reading]) -> Result<
+    Vec<Profile>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<Profile> = vec_new();
+    for j in 0..VOTERS {
+        let quantile: f64 = total * ((j as% f64 + 0.5) / 128.0);
+        let at: usize = stratum(&cumulative, quantile);
+        if at < axes.len() {
+            put(&mut out, Profile::new(axes[at], &points))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The mass that the profiles give to the classes other than `class` at `p`.
+fn dissent(profiles: &[Profile], p: [i64; 2], class: Class) -> u64 {
+    let mut agreed: u64 = 0;
+    for k in 0..profiles.len() {
+        let v = vote(&profiles[k], p);
+        if v.left == class {
+            agreed = agreed +% (MASS - v.share);
+        }
+        if v.right == class {
+            agreed = agreed +% v.share;
+        }
+    }
+    (profiles.len() as u64) *% MASS -% agreed
+}
+
+/// The point where most of the candidates expect another answer than the current fit.
+fn challenge(
+    current: &Profile,
+    profiles: &[Profile],
+    pool: &[[i64; 2]],
+    seen: &[bool],
+    alternatives: usize,
+) -> Option<Finding> {
+    let n: usize = pool.len();
+    let tries: usize = if n < 4096 { n } else { 4096 };
+    let mut best: u64 = 0;
+    let mut next: Option<Finding> = None;
+    let mut seed: u64 = 71;
+    for j in 0..tries {
+        let mut i: usize = j;
+        if n > 4096 {
+            seed = seed *% 6364136223846793005 +% 1;
+            i = ((seed >> 32) as usize) % n;
+        }
+        if i < seen.len() {
+            if !seen[i] {
+                // Never challenge an unsettled threshold. We want an answer
+                // that can invalidate *every* current minimum-cut prediction.
+                let own = vote(&current, pool[i]);
+                if own.share == 0 {
+                    let delta: u64 = dissent(&profiles, pool[i], own.left);
+                    if delta > best {
+                        best = delta;
+                        next = Some(Finding {
+                            index: i,
+                            kind: Kind::Challenge,
+                            class: own.left,
+                            alternatives: alternatives,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    next
+}
+
+/// Put the last number in its place among the sorted ones before it.
+fn sink(v: &mut [f64]) {
+    let n: usize = v.len();
+    if n == 0 {
+        return;
+    }
+    for back in 1..n {
+        let i: usize = n - back;
+        let own: f64 = v[i];
+        let other: f64 = v[i - 1];
+        if own < other {
+            v[i] = other;
+            v[i - 1] = own;
+        }
+    }
+}
+
+/// The distances of the readings up to the score `outer`, in ascending order.
+fn within(axis: Axis, points: &[Reading], outer: i64) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..points.len() {
+        let z: i64 = axis.score(points[i].at);
+        if z <= outer {
+            put(&mut out, radius(axis, z))?;
+            sink(&mut out);
+        }
+    }
+    Ok(out)
+}
+
+/// The number of leading entries that are at most `r`.
+fn upto(v: &[f64], r: f64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = v.len();
+    while lo < hi
+        invariant hi <= v.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if v[mid] <= r {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// With a single cutoff, a band *on this same coordinate* might leave no visible transitions.
+/// In a gap (l,h), two new cuts straddle r on a region of area (r-l)(h-r). Weight by r to favor
+/// larger rings.
+fn interior(current: &Profile, pool: &[[i64; 2]], seen: &[bool], points: &[Reading]) -> Result<
+    Option<Finding>,
+    Failure,
+>
+    uses alloc
+{
+    let a = current.axis;
+    if current.count == 0 {
+        return Ok(None);
+    }
+    let outer: i64 = current.gaps[0].lo;
+    let inside = within(a, &points, outer)?;
+    let least: f64 = radius(a, outer) / 4.0;
+    let mut best: f64 = 0.0;
+    let mut next: Option<Finding> = None;
+    for i in 0..pool.len() {
+        if i < seen.len() {
+            let z: i64 = a.score(pool[i]);
+            if !seen[i] && z < outer {
+                let r: f64 = radius(a, z);
+                let score: f64 = room(&inside, r, least);
+                if score > best {
+                    best = score;
+                    next = Some(Finding {
+                        index: i,
+                        kind: Kind::Interior,
+                        class: current.first,
+                        alternatives: 0,
+                    });
+                }
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// How much a band around `r` could hide between its neighbors in `inside`. Zero when they are
+/// less than `least` apart.
+fn room(inside: &[f64], r: f64, least: f64) -> f64 {
+    let j: usize = upto(&inside, r);
+    if j == 0 || j >= inside.len() {
+        return 0.0;
+    }
+    let lo: f64 = inside[j - 1];
+    let hi: f64 = inside[j];
+    if hi - lo < least {
+        return 0.0;
+    }
+    r * (hi - r) * (r - lo)
+}
+
+/// The center of `axis` in the pool, when it has not been measured.
+fn center(axis: Axis, pool: &[[i64; 2]], points: &[Reading]) -> Option<usize> {
+    for i in 0..points.len() {
+        if points[i].at == axis.center {
+            return None;
+        }
+    }
+    for i in 0..pool.len() {
+        if pool[i] == axis.center {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl Audit {
+    pub fn new() -> Audit {
+        Audit { cuts: 0, rounds: 0, candidates: vec_new() }
+    }
+
+    /// While the minimum stays fixed, no coordinate previously exceeding the limit can come
+    /// back. Refit cached candidates on the new labels, and return their cumulative weights.
+    fn alternatives(&mut self, frame: Frame, points: &[Reading], cuts: usize) -> Result<
+        Vec<f64>,
+        Failure,
+    >
+        uses alloc
+        requires cuts < 6
+    {
+        let limit: usize = if cuts + 2 < MAX_CUTS { cuts + 2 } else { MAX_CUTS };
+        let mut scratch = made(points.len(), Scored { score: 0, class: 0 })?;
+        if scratch.len() < points.len() {
+            return Err(learn_failure::plain(Error::Shape));
+        }
+        if self.rounds == 0 {
+            self.candidates = collect(frame, &points, cuts, limit, &mut scratch)?;
+        } else {
+            let kept = keep(&mut self.candidates, &points, cuts, limit, &mut scratch);
+            while self.candidates.len() > kept
+                decreases self.candidates.len()
+            {
+                ml_vec::pop(&mut self.candidates);
+            }
+        }
+        let mut weights: Vec<f64> = vec_new();
+        let mut total: f64 = 0.0;
+        for i in 0..self.candidates.len() {
+            let p = Profile::new(self.candidates[i], &points);
+            let factor: f64 = if p.count == cuts + 1 { 1.0 } else { (cuts + 2) as f64 };
+            total = total + volume(&p, frame) * factor;
+            put(&mut weights, total)?;
+        }
+        Ok(weights)
+    }
+
+    /// The challenge of a round, unless this round has had it.
+    fn challenged(
+        &mut self,
+        frame: Frame,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        current: &Profile,
+        cuts: usize,
+        early: bool,
+    ) -> Result<Option<Finding>, Failure>
+        uses alloc
+    {
+        let round: usize = if early { 1 } else { 2 };
+        if self.rounds >= round || cuts >= 6 {
+            return Ok(None);
+        }
+        let weights = self.alternatives(frame, &points, cuts)?;
+        self.rounds = round;
+        if weights.len() == 0 {
+            return Ok(None);
+        }
+        let total: f64 = weights[weights.len() - 1];
+        if !(total > 0.0) {
+            return Ok(None);
+        }
+        let last: bool = !early && cuts == 1;
+        if !last && !(total * ((cuts + 1) as f64) >= volume(&current, frame)) {
+            return Ok(None);
+        }
+        let profiles = voters(&self.candidates, &weights, total, &points)?;
+        Ok(challenge(&current, &profiles, &pool, &seen, self.candidates.len()))
+    }
+
+    fn chosen(
+        &mut self,
+        frame: Frame,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        axis: Axis,
+        cuts: usize,
+        early: bool,
+    ) -> Result<Option<Finding>, Failure>
+        uses alloc
+    {
+        if cuts != self.cuts {
+            self.cuts = cuts;
+            self.rounds = 0;
+            self.candidates = vec_new();
+        }
+        let current = Profile::new(axis, &points);
+        let found = self.challenged(frame, &pool, &seen, &points, &current, cuts, early)?;
+        match found {
+            Some(f) => {
+                return Ok(Some(f));
+            }
+            None => {}
+        }
+        match center(axis, &pool, &points) {
+            Some(i) => {
+                let f = Finding {
+                    index: i,
+                    kind: Kind::Center,
+                    class: current.first,
+                    alternatives: 0,
+                };
+                return Ok(Some(f));
+            }
+            None => {}
+        }
+        if !early && cuts == 1 {
+            return interior(&current, &pool, &seen, &points);
+        }
+        Ok(None)
+    }
+}
+
+impl Audit {
+    pub fn choose(
+        &mut self,
+        frame: Frame,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        axis: Axis,
+        cuts: usize,
+        early: bool,
+    ) -> Result<Option<Finding>, Failure> {
+        let found = self.chosen(frame, &pool, &seen, &points, axis, cuts, early);
+        match found {
+            Ok(f) => Ok(f),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}

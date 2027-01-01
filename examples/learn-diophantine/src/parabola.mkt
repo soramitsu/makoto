@@ -1,0 +1,75 @@
+// Intersection of a monic parabola with the quartic of Croatian olive.
+// Solve f(k)=(k^2-k+c)^2; only a quadratic remains. Given one root,
+// Vieta recovers the other. Return the next ordinate with reversed sign
+// so that the next step uses a different parabola.
+#[derive(Copy)]
+pub struct Point { pub x: BigInt, pub y: BigInt, pub w: BigInt }
+
+fn quartic(x: BigInt, y: BigInt) -> BigInt {
+    let u = x*x;
+    let v = y*y;
+    u*u-2*x*y*u+12*u*v-96*x*y*v+128*v*v
+}
+
+pub fn start(negative: bool) -> Point {
+    let w = interpolate::root(quartic(-4,3));
+    Point { x: -4, y: 3, w: if negative { -w } else { w } }
+}
+
+pub fn step(p: Point) -> Point {
+    let c = p.w-p.x*p.x+p.x*p.y;
+    let d = p.y*p.y;
+    let a = 2*c-11*d;
+    let b = 2*c-96*d;
+    assert a != 0;
+    let mut q = interpolate::reduced(interpolate::Ratio { n: b*p.y-a*p.x, d: a*p.y });
+    if q.d < 0 { q.n = -q.n; q.d = -q.d; }
+    let x = q.n;
+    let y = q.d;
+    assert c*y*y%d == 0;
+    let w = -x*x+x*y-c*y*y/d;
+    assert w*w == quartic(x,y);
+    Point { x: x, y: y, w: w }
+}
+
+pub fn put(row: &mut Vec<BigInt>, n: BigInt, d: BigInt) uses alloc {
+    assert d != 0;
+    let mut x = interpolate::Ratio { n: n, d: d };
+    if d < 0 { x.n = -n; x.d = -d; }
+    let z = interpolate::reduced(x);
+    assert vec_try_reserve(&mut row,2);
+    vec_push(&mut row,z.n); vec_push(&mut row,z.d);
+}
+
+// The six functions x1,x2,x3,x4,x5,x7 in sections 4 and A, now in
+// arbitrary precision. Do not supply the missing x6 or its failed edge.
+pub fn seed(p: Point, row: &mut Vec<BigInt>) uses alloc {
+    build(p,&mut row,true);
+}
+
+// The secant search withholds both endpoints of the prospective pair.
+pub fn core(p: Point, row: &mut Vec<BigInt>) uses alloc {
+    build(p,&mut row,false);
+}
+
+fn build(p: Point, row: &mut Vec<BigInt>, last: bool) uses alloc {
+    let x = p.x;
+    let y = p.y;
+    assert p.w*p.w == quartic(x,y);
+    let u = x*x;
+    let v = y*y;
+    let z = x*y;
+    let a = u-4*v;
+    let b = 3*x-4*y;
+    let c = x-4*y;
+    let g = x*u-4*y*u-16*x*v+32*y*v;
+    let h = u+8*z-16*v;
+    let q = u*u*u*u*u-16*u*u*u*u*v+64*u*u*u*z*v-320*u*u*u*v*v
+            +4096*u*u*v*v*v-16384*u*z*v*v*v+53248*u*v*v*v*v-98304*z*v*v*v*v+65536*v*v*v*v*v;
+    put(&mut row,-u*b*b*y,a*g);
+    put(&mut row,-c*b*b*(x*u+2*y*u+4*x*v-16*y*v)*y,u*a*g);
+    put(&mut row,u*u*u-2*u*u*z-36*u*u*v+64*u*z*v+192*u*v*v-640*z*v*v+512*v*v*v,4*u*a*b*y);
+    put(&mut row,u*a*c*(u+16*v)*h*g,4*b*q*y);
+    put(&mut row,(x+2*y)*c*h*(u*u-10*z*u+28*u*v-64*z*v+64*v*v),4*u*(x-2*y)*b*g*y);
+    if last { put(&mut row,a*(x*u-12*y*u-64*x*v+128*y*v),4*b*g*y); }
+}

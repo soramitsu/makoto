@@ -1,0 +1,72 @@
+use ml_error::Error;
+use ml_impute_data::Data;
+use ml_infer::Test;
+use ml_infer_adjust::Adjustment;
+
+/// Whether the values of one column tell which values of another are missing.
+///
+/// For each column with holes and each other column, the values of the second are compared between
+/// the rows that miss the first and those that have it. A difference shows that the holes are not
+/// spread completely at random. No difference does not show that they are: holes can depend on the
+/// missing values themselves, and nothing in the table can tell that.
+
+/// How the values of a column of numbers are compared.
+#[derive(Copy)]
+pub enum Comparison {
+    /// Their means, by `ml_infer_t::welch`.
+    Means,
+    /// Which tend to be greater, by `ml_infer_mann_whitney::mann_whitney`. For numbers with
+    /// outliers or on a scale of ranks.
+    Ranks,
+}
+
+#[derive(Copy)]
+pub struct RelatedOptions {
+    pub comparison: Comparison,
+    /// How the probabilities are adjusted for the number of tests.
+    pub adjustment: Adjustment,
+    /// The level of the intervals.
+    pub level: f64,
+}
+
+/// `Means`, `Holm` and 0.95.
+pub fn related_options() -> RelatedOptions;
+
+/// The tests, one for each column with holes and each other column, by the first and then by the
+/// second. Every vector has an entry for each test.
+pub struct Related {
+    /// The column whose holes are in question.
+    pub holes: Vec<usize>,
+    /// The column whose values are compared.
+    pub values: Vec<usize>,
+    /// For numbers, the first sample has the values of the rows that miss the column in `holes`
+    /// and the second those of the rows that have it, so a positive estimate says that values
+    /// are missing where the other column is large. For classes, the test of independence of the
+    /// class and the hole: `ml_infer_chi::independence` without correction, or
+    /// `ml_infer_fisher::fisher_of_table` for two classes when an expected count is small. In the
+    /// table of the latter the first row has the rows that miss the column.
+    ///
+    /// A test that cannot be made, for instance because all rows with one value have the other
+    /// too, has a NaN for its probability.
+    pub tests: Vec<Test>,
+    /// The probabilities adjusted for all tests that were made.
+    pub adjusted: Vec<f64>,
+    /// The number of tests that could not be made.
+    pub untested: usize,
+}
+
+/// There is an entry for each test in every vector.
+pub spec fn paired(r: Related) -> bool {
+    r.values.len() == r.holes.len()
+        && r.tests.len() == r.holes.len()
+        && r.adjusted.len() == r.holes.len()
+}
+
+/// Test all pairs. `Error::Domain` for a level that is not between 0 and 1. The errors for `d` are
+/// those of `ml_impute_data::check`.
+pub fn related(d: &Data, o: RelatedOptions) -> Result<Related, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => paired(r),
+        Err(_) => true,
+    };

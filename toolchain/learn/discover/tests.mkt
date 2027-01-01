@@ -1,0 +1,156 @@
+mod forest;
+mod support;
+mod factor;
+mod graph;
+mod render;
+
+use std::bytes::equal;
+
+// The oracle is the raw byte, independent of pin order and factorization.
+// Emit functions as well so the compiler replays every table.
+fn truth(code: u64) -> Option<Vec<u8>> uses alloc {
+    let mut rows = [0u64;8];
+    let mut y = [0u64;8];
+    for i in 0usize..8 {
+        rows[i] = i as u64;
+        y[i] = (code >> (i as u32)) & 1;
+    }
+    let widths = [8usize];
+    let mut g = graph::empty();
+    assert graph::fit(&rows,&widths,&y,8,&mut g) == 0;
+    let mut slots = [0u64;8];
+    for i in 0usize..8 {
+        assert graph::predict(&g,&rows[i..i+1],&mut slots) == Some(y[i]);
+    }
+    let mut needed = 0usize;
+    for bit in 0usize..3 {
+        for x in 0usize..8 {
+            if y[x] != y[x ^ (1usize << (bit as u32))] { needed += 1; break; }
+        }
+    }
+    let active = graph::active(&g);
+    assert g.parents[0] == needed && active.len() == needed;
+    let paths = [0usize,1];
+    render::expression(&g,&widths,b"x",&paths)
+}
+
+#[test]
+fn all_three_bit_truth_tables() uses alloc {
+    for code in 0usize..256 {
+        let body = truth(code as u64);
+        match body { Some(text) => { assert text.len() > 0; }, None => { assert false; }, }
+    }
+}
+
+fn small(kind: usize) -> Option<()> uses alloc {
+    let mut rows = [0u64;16];
+    let mut y = [0u64;16];
+    for i in 0usize..16 {
+        let x = i as u64;
+        rows[i] = x;
+        if kind == 0 { y[i] = ((x >> 3) & 1) | ((x & 1) << 6); }
+        else if kind == 1 { y[i] = if forest::ones(x & 7) >= 2 { 1u64 } else { 0u64 }; }
+        else if x & 3 == 3 { y[i] = ((x >> 2) & 1) | (((x >> 3) & 1) << 5); }
+    }
+    let widths = [8usize];
+    let mut g = graph::empty();
+    assert graph::fit(&rows,&widths,&y,8,&mut g) == 0;
+    assert graph::depth(&g) == kind;
+    if kind == 0 {
+        assert g.maps.len() == 0 && g.starts.len() == 1;
+        let paths = [0usize,1];
+        let text = render::expression(&g,&widths,b"x",&paths)?;
+        assert std::bytes::find(&text,b"x & 8",0) < text.len();
+        assert std::bytes::find(&text,b"64u8",0) < text.len();
+    } else if kind == 1 {
+        assert g.maps.len() == 1 && g.offsets[1] == 3;
+    } else {
+        assert g.maps.len() == 3 && g.starts.len() == 2;
+        for i in 1usize..3 {
+            let mut shared = false;
+            for j in g.offsets[i]..g.offsets[i+1] {
+                if g.pins[j] == graph::NODE { shared = true; }
+            }
+            assert shared;
+        }
+        let mut short = [0u64;2];
+        assert graph::predict(&g,&rows[0..1],&mut short) == None;
+        let mut work = [0u64;3];
+        assert graph::predict(&g,&rows[0..0],&mut work) == None;
+        g.pins[0] = graph::NODE;
+        assert !graph::valid(&g);
+    }
+    Some(())
+}
+
+#[test]
+fn direct_wires_majority_and_shared_subgraphs() uses alloc {
+    for kind in 0usize..3 { assert small(kind) == Some(()); }
+}
+
+fn parity() -> Option<()> uses alloc {
+    let mut rows = [0u64;4096];
+    let mut y = [0u64;2048];
+    for i in 0usize..2048 {
+        rows[2*i] = (i/8) as u64;
+        rows[2*i+1] = 1u64 << ((i%8) as u32);
+        y[i] = rows[2*i] ^ rows[2*i+1];
+    }
+    let widths = [8usize,8];
+    let mut g = graph::empty();
+    assert graph::fit(&rows,&widths,&y,8,&mut g) == 0;
+    let paths = [0usize,1,2];
+    let text = render::expression(&g,&widths,b"ab",&paths)?;
+    assert equal(&text,b"(a ^ b)");
+    Some(())
+}
+
+#[test]
+fn aligned_parity_is_word_xor() uses alloc {
+    assert parity() == Some(());
+}
+
+fn guarded() -> Option<()> uses alloc {
+    let mut rows = [0u64;1536];
+    let mut y = [0u64;512];
+    let mut state = 9857u64;
+    for i in 0usize..512 {
+        for j in 0usize..2 {
+            state ^= state <<% 13;
+            state ^= state >> 7;
+            state ^= state <<% 17;
+            rows[3*i+j] = state & 255;
+        }
+        rows[3*i+2] = (i%2) as u64;
+        y[i] = if i%2 == 1 { rows[3*i+1] & !rows[3*i] } else { rows[3*i+1] };
+    }
+    let widths = [8usize,8,1];
+    let mut g = graph::empty();
+    assert graph::fit(&rows,&widths,&y,8,&mut g) == 0;
+    assert graph::depth(&g) == 2 && g.maps.len() == 16 && g.starts.len() == 3;
+    let paths = [0usize,1,2,3];
+    let text = render::expression(&g,&widths,b"abf",&paths)?;
+    assert equal(&text,b"if f { (b & (!a)) } else { b }");
+    Some(())
+}
+
+#[test]
+fn packed_lanes_share_a_boolean_guard() uses alloc {
+    assert guarded() == Some(());
+}
+
+fn main() -> u8 uses alloc, io {
+    for code in 0usize..256 {
+        let body = match truth(code as u64) { Some(v) => v, None => { return 1; }, };
+        print_str("fn truth_"); print_uint(code as u64);
+        print_str("(x: u8) -> u8 { "); print_bytes(&body); print_bytes(b" }\n");
+    }
+    print_bytes(b"fn main() {\n    for j in 0usize..256 {\n        let x = j as u8;\n");
+    for code in 0usize..256 {
+        print_str("        assert truth_"); print_uint(code as u64);
+        print_str("(x) == (("); print_uint(code as u64);
+        print_bytes(b"u8 >> ((x & 7) as u32)) & 1);\n");
+    }
+    print_bytes(b"    }\n}\n");
+    0
+}

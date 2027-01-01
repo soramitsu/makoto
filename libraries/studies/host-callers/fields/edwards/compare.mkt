@@ -1,0 +1,241 @@
+// Compare the Edwards library with exact integers and an independent curve.
+//   compare
+// It prints the number of matching results of each kind. Exit status 1 reports
+// a difference or other inputs than the pinned ones.
+use cases::Cases;
+use reference::Curve;
+use std::bytes::equal;
+use std::sha256::hex;
+
+const INPUTS: [u8; 64] = b"bc906c57d02eb1f3665b70e95bf6e86714118f10e7d051929b02cd33352dc1b6";
+
+// A row has both predicates and ten results of 32 bytes.
+const WIDTH: usize = 322;
+
+fn chunk(data: &[u8], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0usize..32 { out[i] = data[at + i]; }
+    return out;
+}
+
+fn integer(data: &[u8]) -> BigUint {
+    let mut n: BigUint = 0;
+    let mut i = data.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        n = n * 256 + (data[i] as BigUint);
+    }
+    n
+}
+
+fn store(out: &mut [u8; 322], at: usize, value: BigUint) {
+    let mut left = value;
+    for i in 0usize..32 {
+        out[2 + 32 * at + i] = (left % 256) as u8;
+        left = left / 256;
+    }
+}
+
+fn place(out: &mut [u8; 322], at: usize, value: &[u8; 32]) {
+    for i in 0usize..32 { out[2 + 32 * at + i] = value[i]; }
+}
+
+fn word(data: &[u8], at: usize) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0usize..8 { n = n | ((data[at + i] as u64) << ((8 * i) as u32)); }
+    n
+}
+
+// The value of ten digits with weights 2^ceil(25.5 * i) modulo p
+fn weighed(words: &[u64; 10]) -> BigUint {
+    let one: BigUint = 1;
+    let mut sum: BigUint = 0;
+    for i in 0usize..10 { sum = sum + ((words[i] as BigUint) << (((51 * i + 1) / 2) as u32)); }
+    sum % ((one << 255) - 19)
+}
+
+// The results that the row at this place must have
+fn wanted(c: &Curve, data: &[u8], at: usize) -> [u8; 322] {
+    let mut out = [0u8; 322];
+    let one: BigUint = 1;
+    let p = (one << 255) - 19;
+    let order = (one << 252) + 27742317777372353535851937790883648493;
+    let key = chunk(&data, at);
+    let nonce = chunk(&data, at + 32);
+    let scalar = chunk(&data, at + 64);
+    let a = integer(&key);
+    let b = integer(&nonce);
+    store(&mut out, 0, integer(&data[at + 96..at + 160]) % order);
+    store(&mut out, 1, (a * b + integer(&scalar)) % order);
+    let challenge = chunk(&out, 2);
+    let digits = reference::digits(&key);
+    let multiple = reference::scale(&c, &digits, &c.base);
+    let encoded = reference::encode(&multiple);
+    place(&mut out, 2, &encoded);
+    let shared = reference::montgomery(&key, &nonce);
+    place(&mut out, 3, &shared);
+    let mut words = [0u64; 10];
+    let mut low = [0u64; 10];
+    let mut high = [0u64; 10];
+    for i in 0usize..10 {
+        words[i] = word(&data, at + 160 + 8 * i);
+        low[i] = words[i] % 4294967296;
+        high[i] = words[i] / 4294967296;
+    }
+    let first = weighed(&low);
+    let second = weighed(&high);
+    store(&mut out, 4, weighed(&words));
+    store(&mut out, 5, first);
+    store(&mut out, 6, second);
+    store(&mut out, 7, (first + second) % p);
+    store(&mut out, 8, (p + first - second) % p);
+    store(&mut out, 9, first * second % p);
+    let admitted = reference::admitted(&c, &key);
+    let holds = reference::equation(&c, &key, &nonce, &scalar, &challenge);
+    if admitted { out[0] = 1; }
+    if holds { out[1] = 1; }
+    return out;
+}
+
+// The results of the library
+fn found(data: &[u8], at: usize) -> [u8; 322] {
+    let mut out = [0u8; 322];
+    let key = chunk(&data, at);
+    let nonce = chunk(&data, at + 32);
+    let scalar = chunk(&data, at + 64);
+    let mut challenge = [0u8; 64];
+    for i in 0usize..64 { challenge[i] = data[at + 96 + i]; }
+    let admitted = edwards::is_prime_order_key(&key);
+    let holds = edwards::verify_equation(&key, &nonce, &scalar, &challenge);
+    if admitted { out[0] = 1; }
+    if holds { out[1] = 1; }
+    let reduced = edwards::reduce_scalar(&challenge);
+    place(&mut out, 0, &reduced);
+    let sum = edwards::scalar_mul_add(&key, &nonce, &scalar);
+    place(&mut out, 1, &sum);
+    let point = edwards::basepoint_bytes(&key);
+    place(&mut out, 2, &point);
+    let shared = edwards::montgomery_mul_clamped(&key, &nonce);
+    place(&mut out, 3, &shared);
+    let mut words = [0u64; 10];
+    for i in 0usize..10 { words[i] = word(&data, at + 160 + 8 * i); }
+    let fields = edwards::field_results(&words);
+    for i in 0usize..192 { out[130 + i] = fields[i]; }
+    return out;
+}
+
+// The place of the first difference, or WIDTH. A known answer has both predicates.
+fn difference(row: &[u8; 322], right: &[u8; 322], known: u8) -> usize {
+    if known != 255 {
+        if row[0] != known / 2 { return 0; }
+        if row[1] != known % 2 { return 1; }
+    }
+    for i in 0usize..322 { if row[i] != right[i] { return i; } }
+    WIDTH
+}
+
+fn print_operation(at: usize) uses io {
+    if at == 0 { print_bytes(b"is_prime_order_key"); return; }
+    if at == 1 { print_bytes(b"verify_equation"); return; }
+    match (at - 2) / 32 {
+        0 => { print_bytes(b"reduce_scalar"); }
+        1 => { print_bytes(b"scalar_mul_add"); }
+        2 => { print_bytes(b"basepoint_bytes"); }
+        3 => { print_bytes(b"montgomery_mul_clamped"); }
+        4 => { print_bytes(b"normalize_wide"); }
+        5 => { print_bytes(b"normalize(first)"); }
+        6 => { print_bytes(b"normalize(second)"); }
+        7 => { print_bytes(b"plus"); }
+        8 => { print_bytes(b"minus"); }
+        _ => { print_bytes(b"product"); }
+    }
+}
+
+fn line(first: &[u8], count: usize, rest: &[u8]) uses io {
+    print_bytes(&first);
+    print_uint(count as u64);
+    print_bytes(&rest);
+    print_bytes(b"\n");
+}
+
+fn encodings(c: &Cases, start: usize) -> bool uses io {
+    let one: BigUint = 1;
+    let sign = one << 255;
+    for i in 0..c.encodings {
+        let raw = chunk(&c.data, start + 32 * i);
+        let n = integer(&raw);
+        let high = n / sign;
+        let mut right = [0u8; 322];
+        store(&mut right, 0, high * sign + n % sign % (sign - 19));
+        let out = edwards::folded(&raw);
+        let same = equal(&out, &right[2..34]);
+        if !same {
+            line(b"fold_encoding differs for encoding ", i, b"");
+            return false;
+        }
+    }
+    line(b"Matched ", c.encodings, b" encoding boundaries with both sign bits");
+    true
+}
+
+// Every column must matter. Change each predicate and the highest byte of each
+// result in a row with a known answer.
+fn altered(row: &[u8; 322], right: &[u8; 322], known: u8) -> bool uses io {
+    for i in 0usize..12 {
+        let at = if i < 2 { i } else { 32 * i - 31 };
+        let mut changed = [0u8; 322];
+        for j in 0usize..322 { changed[j] = row[j]; }
+        changed[at] = changed[at] ^ 1;
+        if difference(&changed, &right, known) != at {
+            line(b"Unnoticed change at ", at, b"");
+            return false;
+        }
+    }
+    line(b"Rejected ", 12, b" altered probe results");
+    true
+}
+
+fn main() -> u8 uses io, alloc {
+    let c = cases::cases();
+    let start = 1 + 240 * c.rows;
+    if c.rows != 255 || c.known.len() != 255 || c.data.len() != start + 1 + 32 * c.encodings {
+        print_bytes(b"Unexpected dimensions of the inputs\n");
+        return 1;
+    }
+    let digest = hex(&c.data);
+    let pinned = equal(&digest, &INPUTS);
+    if !pinned {
+        print_bytes(b"Other inputs, SHA-256 ");
+        print_bytes(&digest);
+        print_bytes(b"\n");
+        return 1;
+    }
+    let made = reference::curve();
+    let curve = match made { Some(found) => found, None => { return 1; } };
+    let folded = encodings(&c, start + 1);
+    if !folded { return 1; }
+    let mut known: usize = 0;
+    for i in 0..c.rows {
+        let row = found(&c.data, 1 + 240 * i);
+        let right = wanted(&curve, &c.data, 1 + 240 * i);
+        let at = difference(&row, &right, c.known[i]);
+        if at != WIDTH {
+            print_operation(at);
+            line(b" differs in row ", i, b"");
+            return 1;
+        }
+        if c.known[i] != 255 { known += 1; }
+        if i == 0 {
+            let noticed = altered(&row, &right, c.known[i]);
+            if !noticed { return 1; }
+        }
+    }
+    print_bytes(b"Matched ");
+    print_uint((4 * c.rows) as u64);
+    line(b" scalar, basepoint and Montgomery results and ", 6 * c.rows, b" field results");
+    line(b"Matched ", known, b" known predicate pairs");
+    line(b"Matched ", c.rows, b" predicate pairs of the reference");
+    0
+}

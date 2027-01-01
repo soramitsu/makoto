@@ -1,0 +1,287 @@
+use ml_exp::exp;
+use ml_pow::pow;
+use ml_real::power_of_two;
+use ml_stats::{Estimate, extent};
+use ml_stats_moments::standard_deviation;
+use ml_stats_order::sorted;
+use ml_stats_quantile::{Method, interquartile_range};
+use ml_stats_sums::{larger, unit};
+use ml_vec::{filled, push};
+
+/// `1 / sqrt(2 pi)`.
+const PEAK: f64 = 0.3989422804014327;
+
+/// `1 / (2 sqrt(pi))`.
+const ROUGHNESS: f64 = 0.28209479177387814;
+
+/// Up to this many values all distances are used, and more go on a mesh.
+const MOST_VALUES: usize = 512;
+
+/// Nodes in the least of the widths of a mesh.
+const NODES: f64 = 128.0;
+
+/// The most nodes of a mesh. Data that need more get a coarser one.
+const MOST_NODES: f64 = 8388608.0;
+
+/// Distances of more than this many widths do not count, as their part is below 2^-46.
+const FAR: f64 = 9.0;
+
+/// The smaller of `s` and `q / part`, or `s` when `q` is 0.
+fn spread(xs: &[f64], part: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let s = standard_deviation(&xs, Estimate::Sample)?;
+    let q = interquartile_range(&xs, Method::Linear)? / part;
+    if s == 0.0 {
+        return Err(Error::Domain);
+    }
+    Ok(if q > 0.0 && q < s { q } else { s })
+}
+
+fn simple(xs: &[f64], factor: f64) -> Result<Chosen, Error>
+    uses alloc
+{
+    let m = spread(&xs, 1.34)?;
+    let width = factor * m * pow(xs.len() as% f64, -0.2);
+    Ok(Chosen { width: width, converged: true, steps: 0 })
+}
+
+pub fn bandwidth(xs: &[f64], rule: Bandwidth) -> Result<Chosen, Error> {
+    match rule {
+        Bandwidth::Width(h) => {
+            extent(&xs)?;
+            if !(h > 0.0) || h - h != 0.0 {
+                return Err(Error::Domain);
+            }
+            Ok(Chosen { width: h, converged: true, steps: 0 })
+        }
+        Bandwidth::Scott => simple(&xs, 1.06),
+        Bandwidth::Silverman => simple(&xs, 0.9),
+        Bandwidth::SheatherJones => sheather_jones(&xs),
+    }
+}
+
+/// How often two different values lie at a distance. On a mesh each value belongs to two nodes in
+/// part, so these are not whole numbers.
+struct Lags {
+    distances: Vec<f64>,
+    counts: Vec<f64>,
+    n: f64,
+}
+
+/// The sum of the gaps between sorted numbers, none taken larger than `most`. Values that are
+/// farther apart than that have no part in the sums, however far it is.
+fn length(z: &[f64], most: f64) -> f64 {
+    let mut s = 0.0;
+    if z.len() < 2 {
+        return s;
+    }
+    for i in 1..z.len() {
+        let gap = z[i] - z[i - 1];
+        s = s + (if gap < most { gap } else { most });
+    }
+    s
+}
+
+/// Divide the values among the nodes, and take the pairs that a value makes with itself out of
+/// the first two counts.
+fn weigh(z: &[f64], step: f64, most: f64, w: &mut [f64], counts: &mut [f64])
+    ensures w.len() == old(w).len()
+    ensures counts.len() == old(counts).len()
+{
+    let mut place = 0.0;
+    for i in 0..z.len() {
+        if i > 0 {
+            let gap = z[i] - z[i - 1];
+            place = place + (if gap < most { gap } else { most });
+        }
+        let t = place / step;
+        let j = f64_floor(t) as% usize;
+        let f = t - f64_floor(t);
+        if j < w.len() && j + 1 < w.len() && counts.len() > 1 {
+            w[j] = w[j] + (1.0 - f);
+            w[j + 1] = w[j + 1] + f;
+            counts[0] = counts[0] - 0.5 * ((1.0 - f) * (1.0 - f) + f * f);
+            counts[1] = counts[1] - f * (1.0 - f);
+        }
+    }
+}
+
+/// `counts[k] += x * w[k]`.
+fn add_scaled(x: f64, w: &[f64], counts: &mut [f64])
+    ensures counts.len() == old(counts).len()
+{
+    let n = if w.len() < counts.len() { w.len() } else { counts.len() };
+    for k in 0..n {
+        counts[k] = counts[k] + x * w[k];
+    }
+}
+
+fn correlate(w: &[f64], counts: &mut [f64])
+    ensures counts.len() == old(counts).len()
+{
+    let lags = counts.len();
+    for j in 0..w.len() {
+        let x = w[j];
+        if x != 0.0 {
+            let end = if w.len() - j > lags { j + lags } else { w.len() };
+            add_scaled(x, &w[j..end], &mut counts);
+            // Half of the pairs within a node, as every pair counts once here.
+            if lags > 0 {
+                counts[0] = counts[0] - 0.5 * (x * x);
+            }
+        }
+    }
+}
+
+/// The counts for sums with widths between `least` and `largest`.
+fn lags(z: &[f64], least: f64, largest: f64) -> Result<Lags, Error>
+    uses alloc
+{
+    if z.len() <= MOST_VALUES {
+        return every(&z);
+    }
+    let far = FAR * largest;
+    let mut step = least / NODES;
+    let all = length(&z, far + 2.0 * step);
+    if all / step > MOST_NODES {
+        step = all / MOST_NODES;
+    }
+    let size = f64_floor(all / step) + 3.0;
+    let reach = f64_floor(far / step) + 2.0;
+    if !(size < 2.0 * MOST_NODES) || !(reach < 2.0 * MOST_NODES) {
+        return Err(Error::Limit);
+    }
+    let mut w = filled(size as% usize, 0.0)?;
+    let mut counts = filled(reach as% usize, 0.0)?;
+    weigh(&z, step, far + 2.0 * step, &mut w, &mut counts);
+    correlate(&w, &mut counts);
+    let mut distances: Vec<f64> = vec_new();
+    for k in 0..counts.len() {
+        push(&mut distances, step * (k as% f64))?;
+    }
+    Ok(Lags { distances: distances, counts: counts, n: z.len() as% f64 })
+}
+
+/// All distances of two values.
+fn every(z: &[f64]) -> Result<Lags, Error>
+    uses alloc
+{
+    let mut distances: Vec<f64> = vec_new();
+    for i in 0..z.len() {
+        for j in 0..i {
+            push(&mut distances, f64_abs(z[i] - z[j]))?;
+        }
+    }
+    let counts = filled(distances.len(), 1.0)?;
+    Ok(Lags { distances: distances, counts: counts, n: z.len() as% f64 })
+}
+
+/// `S(a)`.
+fn fourth(c: &Lags, a: f64) -> f64 {
+    let mut s = 0.0;
+    for k in 0..c.counts.len() {
+        let u = if k < c.distances.len() { c.distances[k] / a } else { 1e9 };
+        let v = u * u;
+        if v < 1400.0 {
+            s = s + c.counts[k] * (((v - 6.0) * v + 3.0) * exp(-0.5 * v));
+        }
+    }
+    let all = PEAK * (2.0 * s + 3.0 * c.n);
+    all / (c.n * (c.n - 1.0)) / (a * a * a * a * a)
+}
+
+/// `T(b)`.
+fn sixth(c: &Lags, b: f64) -> f64 {
+    let mut s = 0.0;
+    for k in 0..c.counts.len() {
+        let u = if k < c.distances.len() { c.distances[k] / b } else { 1e9 };
+        let v = u * u;
+        if v < 1400.0 {
+            s = s + c.counts[k] * ((((v - 15.0) * v + 45.0) * v - 15.0) * exp(-0.5 * v));
+        }
+    }
+    let all = PEAK * (15.0 * c.n - 2.0 * s);
+    all / (c.n * (c.n - 1.0)) / (b * b * b * b * b * b * b)
+}
+
+/// The sorted numbers divided by `m`, from their middle.
+fn scale(v: &mut [f64], m: f64)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if n == 0 {
+        return;
+    }
+    let f = power_of_two(0 -% unit(larger(v[0], v[n - 1])));
+    let middle = v[n / 2] * f;
+    let divisor = m * f;
+    for i in 0..n {
+        v[i] = (v[i] * f - middle) / divisor;
+    }
+}
+
+/// The right side of the equation less the left.
+fn excess(c: &Lags, factor: f64, h: f64) -> f64 {
+    let s = fourth(&c, factor * pow(h, 5.0 / 7.0));
+    pow(ROUGHNESS / (c.n * s), 0.2) - h
+}
+
+/// The bracket after halving, and how often.
+struct Bracket {
+    low: f64,
+    high: f64,
+    steps: u32,
+}
+
+fn bisect(c: &Lags, factor: f64, low: f64, high: f64) -> Bracket {
+    let mut b = Bracket { low: low, high: high, steps: 0 };
+    for _step in 0..100u32 {
+        if b.high - b.low <= 9.094947017729282e-13 * b.high {
+            break;
+        }
+        let middle = 0.5 * (b.low + b.high);
+        if excess(&c, factor, middle) > 0.0 {
+            b.low = middle;
+        } else {
+            b.high = middle;
+        }
+        b.steps = b.steps +% 1;
+    }
+    b
+}
+
+pub fn sheather_jones(xs: &[f64]) -> Result<Chosen, Error> {
+    let m = spread(&xs, 1.349)?;
+    let mut z = sorted(&xs)?;
+    scale(&mut z, m);
+    let n = z.len() as% f64;
+    let a = pow(16.0 * 1.4142135623730951 / 5.0, 1.0 / 7.0) * pow(n, -1.0 / 7.0);
+    let b = pow(480.0 * 1.4142135623730951 / 105.0, 1.0 / 9.0) * pow(n, -1.0 / 9.0);
+    let pilot = lags(&z, if a < b { a } else { b }, if a < b { b } else { a })?;
+    let ratio = fourth(&pilot, a) / sixth(&pilot, b);
+    let factor = pow(6.0 * 1.4142135623730951 * ratio, 1.0 / 7.0);
+    // `(243 / (70 sqrt(pi)))^(1/5)`.
+    let widest = pow(243.0 / 70.0 * (2.0 * ROUGHNESS), 0.2) * pow(n, -0.2);
+    let mut low = 0.1 * widest;
+    let mut high = widest;
+    for _move in 0..40u32 {
+        let least = factor * pow(low, 5.0 / 7.0);
+        let largest = factor * pow(high, 5.0 / 7.0);
+        let c = lags(&z, least, largest)?;
+        if !(excess(&c, factor, low) > 0.0) {
+            high = low;
+            low = 0.25 * low;
+        } else {
+            if excess(&c, factor, high) > 0.0 {
+                low = high;
+                high = 2.0 * high;
+            } else {
+                let r = bisect(&c, factor, low, high);
+                let width = 0.5 * (r.low + r.high) * m;
+                return Ok(Chosen { width: width, converged: true, steps: r.steps });
+            }
+        }
+    }
+    Ok(Chosen { width: low * m, converged: false, steps: 0 })
+}

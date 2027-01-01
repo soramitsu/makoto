@@ -1,0 +1,142 @@
+use ml_buffer::Buffer;
+use ml_deflate::Level;
+use ml_eps_field::Field;
+use ml_error::Error;
+use ml_paint::Rgba;
+use ml_scene::Pixels;
+
+/// How an image covers what lies beneath.
+#[derive(Copy)]
+pub enum Opacity {
+    /// All samples are opaque.
+    Full,
+    /// Each sample is opaque or transparent, and some are transparent.
+    Holes,
+    /// Some samples are translucent.
+    Partial,
+}
+
+pub fn opacity_of(samples: &[u8], pixels: Pixels) -> Opacity
+    ensures pixels == Pixels::Rgb ==> result == Opacity::Full;
+
+example opacity_of([1, 2, 3, 0, 1, 2, 3, 255], Pixels::Rgba) == Opacity::Holes;
+example opacity_of([1, 2, 3], Pixels::Rgb) != Opacity::Holes;
+
+/// The samples as red, green and blue in the colours to write, painted on `beneath`. With
+/// `bleed`, a transparent sample takes the colour of a visible one beside it, because an
+/// interpreter that cuts the image along the samples may show some of it.
+pub fn blended(
+    samples: &[u8],
+    pixels: Pixels,
+    width: usize,
+    bleed: bool,
+    beneath: Rgba,
+    field: &Field,
+) -> Result<Vec<u8>, Error>
+    uses alloc;
+
+/// Append rectangles, as `x0 y0 x1 y1 r` in units of samples with y downward, that together
+/// cover the samples of an image with opacity that are not transparent.
+pub fn put_visible(b: &mut Buffer, samples: &[u8], width: usize, height: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_visible(
+    Buffer { data: [], full: false } => Buffer {
+        data: [49, 32, 48, 32, 50, 32, 49, 32, 114, 10],
+        full: false,
+    },
+    [9, 9, 9, 0, 9, 9, 9, 255],
+    2,
+    1,
+);
+example put_visible(
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+    [9, 9, 9, 255],
+    1,
+    1,
+) forbids ();
+
+/// Append the colour space, the operator `I` and the data of an image of red, green and blue
+/// samples. The data take the smallest of the forms that lose nothing: grey, indices into up
+/// to 256 colours, or red, green and blue. An image to be smoothed gets no indices.
+pub fn put_image(
+    b: &mut Buffer,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    smooth: bool,
+    flate: Option<Level>,
+)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_image(
+    Buffer { data: [], full: false } => Buffer {
+        data: [
+            47,
+            68,
+            101,
+            118,
+            105,
+            99,
+            101,
+            71,
+            114,
+            97,
+            121,
+            32,
+            115,
+            101,
+            116,
+            99,
+            111,
+            108,
+            111,
+            114,
+            115,
+            112,
+            97,
+            99,
+            101,
+            10,
+            49,
+            32,
+            49,
+            91,
+            48,
+            32,
+            49,
+            93,
+            102,
+            97,
+            108,
+            115,
+            101,
+            32,
+            73,
+            10,
+            33,
+            34,
+            34,
+            47,
+            126,
+            62,
+            10,
+        ],
+        full: false,
+    },
+    [9, 9, 9],
+    1,
+    1,
+    false,
+    None,
+);
+example put_image(
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+    [9, 9, 9],
+    1,
+    1,
+    false,
+    None,
+) forbids ();

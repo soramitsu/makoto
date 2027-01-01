@@ -1,0 +1,239 @@
+// One harness function for each test and example, and the program that holds
+// them. A harness makes the arguments, calls the function under test and
+// prints its result and every &mut referent after a marker.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::set;
+use image::tag;
+use core_types::append;
+use core_types::put;
+use int_heap::Heap;
+use int_heap::V;
+use th_build::Gen;
+use th_build::consume;
+use th_build::local;
+use th_build::pair;
+use th_build::refuse;
+use th_build::text;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_ENTRY;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMT_KIND;
+use core_ids::TY_UNIT;
+
+// Call function `f` and print what it gives. `lent` holds the locals of the
+// borrowed arguments and `refs` those of the &mut ones, in order.
+fn call_and_observe(g: &mut Gen, p: &mut Image, h: &Heap, out: &mut Vec<u64>, f: u64, args: &[u64], ghosts: &[u64], lent: &[u64], refs: &[u64]) -> Option<()> uses alloc {
+    let func = g.fns[f as usize];
+    g.effects = g.effects | core_types::effect_set(&p,get(&p,func,FUNC_EFFECTS));
+    let ret = get(&p,func,FUNC_RET);
+    let gives = tag(&p,ret) != TY_UNIT;
+    let mut dst = 0u64;
+    if gives { dst = local(&mut g,&mut p,ret,false)+1; }
+    th_build::call(&g,&mut p,&mut out,dst,f,&args,&ghosts);
+    text(&g,&mut p,&mut out,&th_text::MARKER);
+    text(&g,&mut p,&mut out,b" result=");
+    if gives {
+        let at = th_build::place(&mut p,dst-1);
+        th_observe::observe(&mut g,&mut p,&h,&mut out,at,ret,th_observe::DEPTH)?;
+    } else { text(&g,&mut p,&mut out,b"()"); }
+    for k in 0usize..refs.len() {
+        let mut name: Vec<u8> = vec_new();
+        put_ref(k,&mut name);
+        text(&g,&mut p,&mut out,&name);
+        let at = th_build::place(&mut p,refs[k]);
+        let ty = g.types[refs[k] as usize];
+        th_observe::observe(&mut g,&mut p,&h,&mut out,at,ty,th_observe::DEPTH)?;
+    }
+    // Arguments given by value have moved into the callee.
+    if gives { th_owner::finish_owner(&mut g,&mut p,&mut out,dst-1)?; }
+    let mut k = lent.len();
+    while k > 0 { k -= 1; th_owner::finish_owner(&mut g,&mut p,&mut out,lent[k])?; }
+    Some(())
+}
+
+pub fn put_ref(k: usize, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b" ref");
+    core_types::put_number(k as u64,&mut out);
+    put(&mut out,b"=");
+}
+
+// The harness of the test function with number `f`, which has no arguments.
+pub fn test_case(g: &mut Gen, p: &mut Image, h: &Heap, f: u64) -> Option<u64> uses alloc {
+    if get(&p,p.root,PROGRAM_ENTRY) == f+1 { return refuse(&mut g,b"the test is the entry point"); }
+    let mut body: Vec<u64> = vec_new();
+    let none: Vec<u64> = vec_new();
+    call_and_observe(&mut g,&mut p,&h,&mut body,f,&none,&none,&none,&none)?;
+    th_build::finish(&mut g,&mut p,&mut body)
+}
+
+// The harness of example `ex`. `inputs` holds its evaluated arguments as
+// pairs of words.
+pub fn example_case(g: &mut Gen, p: &mut Image, h: &mut Heap, ex: u64, inputs: &[u64]) -> Option<u64> uses alloc {
+    let callee = get(&p,ex,EXAMPLE_CALLEE);
+    let func = g.fns[callee as usize];
+    if get(&p,p.root,PROGRAM_ENTRY) == callee+1 { return refuse(&mut g,b"the callee is the entry point"); }
+    if g.observed { th_owner::check_outputs(&mut g,&p,&h,ex)?; }
+    let module = get(&p,get(&p,ex,EXAMPLE_NAME),QNAME_MODULE);
+    let mut body: Vec<u64> = vec_new();
+    let mut args: Vec<u64> = vec_new();
+    let mut ghosts: Vec<u64> = vec_new();
+    let mut lent: Vec<u64> = vec_new();
+    let mut refs: Vec<u64> = vec_new();
+    let params = get(&p,func,FUNC_PARAMS);
+    let given = get(&p,ex,EXAMPLE_ARGS);
+    for i in 0usize..len(&p,params) {
+        if i >= len(&p,given) { break; }
+        let q = item(&p,params,i);
+        let mode = get(&p,q,PARAM_MODE);
+        let before = get(&p,item(&p,given,i),EXAMPLEARG_BEFORE);
+        let ty = get(&p,item(&p,get(&p,func,FUNC_LOCALS),get(&p,q,PARAM_LOCAL) as usize),LOCALDECL_TY);
+        if mode == PARAMMODE_GHOST { append(&mut ghosts,before); continue; }
+        if 2*i+1 >= inputs.len() { return refuse(&mut g,b"missing evaluated example argument"); }
+        let stated = V { t: inputs[2*i], d: inputs[2*i+1] };
+        let v = int_state::to_exec(&mut h,&p,stated,ty);
+        if v.t == 0 { return refuse(&mut g,b"an argument does not fit its parameter's type"); }
+        let made = th_owner::argument(&mut g,&mut p,&mut h,&mut body,v,ty,mode,module,before);
+        int_heap::release(&mut h,v);
+        let l = made?;
+        let mut x = 0u64;
+        if mode == PARAMMODE_VALUE {
+            let whole = consume(&g,&mut p,l);
+            x = pair(&mut p,ARG_VALUE,whole);
+        } else {
+            let at = th_build::place(&mut p,l);
+            x = pair(&mut p,if mode == PARAMMODE_REF { ARG_SHARED } else { ARG_MUT },at);
+            append(&mut lent,l);
+        }
+        append(&mut args,x);
+        if mode == PARAMMODE_REFMUT { append(&mut refs,l); }
+    }
+    call_and_observe(&mut g,&mut p,&h,&mut body,callee,&args,&ghosts,&lent,&refs)?;
+    th_build::finish(&mut g,&mut p,&mut body)
+}
+
+// ---- The suite -----------------------------------------------------------------------
+
+struct Remap { first: usize, to: Vec<u64> }
+
+fn moved(m: &Remap, f: u64) -> u64 { if (f as usize) < m.first { f } else { m.to[f as usize-m.first] } }
+
+// Give the calls of a function their new targets.
+fn redirect(p: &mut Image, m: &Remap, f: u64) uses alloc {
+    let body = get(&p,f,FUNC_BODY);
+    if body == 0 { return; }
+    let mut all: Vec<u64> = vec_new();
+    core_types::statements(&p,body-1,&mut all);
+    for i in 0usize..all.len() {
+        let kind = get(&p,all[i],STMT_KIND);
+        let k = tag(&p,kind);
+        let mut at = payload(&p,kind);
+        let mut field = 1usize;
+        if k == STMTKIND_CALL { at = get(&p,at,STMTCALL_CALLEE); }
+        else if k == STMTKIND_SPAWN { field = STMTSPAWN_CALLEE; }
+        else if k == STMTKIND_WITHLOCK { field = STMTWITHLOCK_CALLEE; }
+        else { continue; }
+        let to = moved(&m,get(&p,at,field));
+        set(&mut p,at,field,to);
+    }
+}
+
+// Put the cases into the program and write their numbers to `ids`. They
+// follow the last function that is no intrinsic, since the records of the 0.2
+// operations come after every user function in the order of their names. The
+// functions before keep their numbers and the sites of their faults. Changes
+// the program in place, so the interpreter must have finished with it.
+pub fn insert(g: &Gen, p: &mut Image, cases: &[u64], ids: &mut Vec<u64>) uses alloc {
+    let n = g.fns.len();
+    let mut first = n;
+    while first > 0 && get(&p,g.fns[first-1],FUNC_INTRINSIC) != 0 { first -= 1; }
+    // A program without functions of its own has the five output records.
+    if first == 0 { first = 5; }
+    let home = th_build::name_of(&mut p,b"main");
+    let mut taken: Vec<u64> = vec_new();
+    let mut all: Vec<u64> = vec_new();
+    for i in 0usize..first {
+        let name = get(&p,g.fns[i],FUNC_NAME);
+        if get(&p,name,QNAME_MODULE) == home { append(&mut taken,get(&p,name,QNAME_NAME)); }
+        append(&mut all,g.fns[i]);
+    }
+    for i in 0usize..cases.len() {
+        let id = all.len() as u64;
+        let mut k = id;
+        let mut name = th_build::numbered(&mut p,b"harness_",k);
+        while holds(&taken,name) { k += 1; name = th_build::numbered(&mut p,b"harness_",k); }
+        append(&mut taken,name);
+        let whole = pair(&mut p,home,name);
+        set(&mut p,cases[i],FUNC_NAME,whole);
+        append(&mut all,cases[i]);
+        append(&mut ids,id);
+    }
+    // The program's records are in order, and few are new.
+    let mut order: Vec<usize> = vec_new();
+    let mut m = Remap { first: first, to: vec_new() };
+    for i in first..n {
+        core_types::append_index(&mut order,i);
+        append(&mut m.to,0);
+        let mut at = i-first;
+        while at > 0 && image::compare_strings(&p,record_name(&g,&p,order[at-1]),record_name(&g,&p,i)) > 0 {
+            order[at] = order[at-1];
+            at -= 1;
+        }
+        order[at] = i;
+    }
+    for k in 0usize..order.len() {
+        m.to[order[k]-first] = all.len() as u64;
+        append(&mut all,g.fns[order[k]]);
+    }
+    let entry = get(&p,p.root,PROGRAM_ENTRY);
+    let root = p.root;
+    if entry != 0 { let to = moved(&m,entry-1)+1; set(&mut p,root,PROGRAM_ENTRY,to); }
+    let examples = get(&p,root,PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p,examples) {
+        let ex = item(&p,examples,i);
+        let to = moved(&m,get(&p,ex,EXAMPLE_CALLEE));
+        set(&mut p,ex,EXAMPLE_CALLEE,to);
+    }
+    for i in 0usize..all.len() { redirect(&mut p,&m,all[i]); }
+    let fns = th_build::list(&mut p,&all);
+    set(&mut p,root,PROGRAM_FNS,fns);
+}
+
+fn holds(set: &[u64], x: u64) -> bool {
+    for i in 0usize..set.len() { if set[i] == x { return true; } }
+    false
+}
+
+fn record_name(g: &Gen, p: &Image, i: usize) -> u64 { get(&p,get(&p,g.fns[i],FUNC_NAME),QNAME_NAME) }

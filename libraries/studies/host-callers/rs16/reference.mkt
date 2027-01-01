@@ -1,0 +1,148 @@
+// RS16 geometry and encoding for the comparison, independent of the library.
+// The geometry divides wide integers. The encoder writes the rows as powers of
+// a Vandermonde matrix over GF(2^16) and inverts its top square by elimination.
+// It uses neither Lagrange interpolation nor tables of nibble products.
+use std::bytes::append;
+
+#[derive(Copy)]
+pub struct Layout {
+    pub payload: usize,
+    pub k: usize,
+    pub m: usize,
+    pub row: usize,
+    pub stripes: usize,
+    pub last: usize,
+    pub chunks: usize,
+    pub encoded: usize,
+}
+
+/// The layout of a payload, or None for dimensions without one.
+pub fn layout(payload: usize, k: usize, m: usize, row: usize) -> Option<Layout> {
+    let max: u128 = 18446744073709551615;
+    let data = k as u128;
+    let rows = data + m as u128;
+    let width = row as u128;
+    if payload == 0 || k == 0 || m == 0 || rows > 65535 || row == 0 || row % 2 != 0 { return None; }
+    let full = data * width;
+    if full > max { return None; }
+    let bytes = payload as u128;
+    let stripes = (bytes + full - 1) / full;
+    let left = bytes - (stripes - 1) * full;
+    let last = 2 * ((left + 2 * data - 1) / (2 * data));
+    let encoded = rows * ((stripes - 1) * width + last);
+    if encoded > max { return None; }
+    Some(Layout {
+        payload: payload,
+        k: k,
+        m: m,
+        row: row,
+        stripes: stripes as usize,
+        last: last as usize,
+        chunks: (stripes * rows) as usize,
+        encoded: encoded as usize,
+    })
+}
+
+/// Powers of X modulo X^16 + X^12 + X^3 + X + 1, twice over, and their
+/// logarithms.
+pub struct Field {
+    powers: Vec<u64>,
+    logs: Vec<u64>,
+    pub ok: bool,
+}
+
+pub fn field() -> Field uses alloc {
+    let mut powers: Vec<u64> = vec_new();
+    let mut logs: Vec<u64> = vec_new();
+    let first = vec_try_reserve(&mut powers, 131070);
+    let second = vec_try_reserve(&mut logs, 65536);
+    if !first || !second { return Field { powers: powers, logs: logs, ok: false }; }
+    for i in 0usize..65536 { vec_push(&mut logs, 65535u64); }
+    // X must generate every nonzero element once.
+    let mut ok = true;
+    let mut x: u64 = 1;
+    for i in 0usize..65535 {
+        if x == 0 || logs[x as usize] != 65535 { ok = false; }
+        logs[x as usize] = i as u64;
+        vec_push(&mut powers, x);
+        x = 2 * x;
+        if x >= 65536 { x = x ^ 0x1100b; }
+    }
+    for i in 0usize..65535 {
+        let again = powers[i];
+        vec_push(&mut powers, again);
+    }
+    return Field { powers: powers, logs: logs, ok: ok };
+}
+
+fn multiply(f: &Field, a: u16, b: u16) -> u16 {
+    if a == 0 || b == 0 { return 0; }
+    f.powers[(f.logs[a as usize] + f.logs[b as usize]) as usize] as u16
+}
+
+/// Coefficients of the parity rows, k for each. Both counts are at most 16.
+/// An impossible elimination gives None.
+fn parity(f: &Field, k: usize, m: usize) -> Option<[u16; 256]> {
+    // The square on the left becomes the identity and the right its inverse.
+    let mut a = [0u16; 512];
+    for i in 0..k {
+        for j in 0..k { a[32 * i + j] = f.powers[i * j] as u16; }
+        a[32 * i + 16 + i] = 1;
+    }
+    for col in 0..k {
+        let mut pivot = col;
+        while pivot < k && a[32 * pivot + col] == 0
+            decreases k - pivot
+        {
+            pivot += 1;
+        }
+        if pivot == k { return None; }
+        for j in 0usize..32 {
+            let other = a[32 * pivot + j];
+            a[32 * pivot + j] = a[32 * col + j];
+            a[32 * col + j] = other;
+        }
+        let inverse = f.powers[(65535 - f.logs[a[32 * col + col] as usize]) as usize] as u16;
+        for j in 0usize..32 { a[32 * col + j] = multiply(&f, a[32 * col + j], inverse); }
+        for i in 0..k {
+            let scale = a[32 * i + col];
+            if i != col {
+                for j in 0usize..32 { a[32 * i + j] = a[32 * i + j] ^ multiply(&f, scale, a[32 * col + j]); }
+            }
+        }
+    }
+    let mut out = [0u16; 256];
+    for i in 0..m {
+        for j in 0..k {
+            let mut sum: u16 = 0;
+            for t in 0..k { sum = sum ^ multiply(&f, f.powers[(k + i) * t] as u16, a[32 * t + 16 + j]); }
+            out[16 * i + j] = sum;
+        }
+    }
+    Some(out)
+}
+
+/// Append k rows of data, padded with zeros, and their m parity rows.
+pub fn encode(f: &Field, data: &[u8], k: usize, m: usize, width: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if k == 0 || k > 16 || m > 16 || width % 2 != 0 || data.len() > k * width { return false; }
+    let coefficients = match parity(&f, k, m) { Some(c) => c, None => { return false; } };
+    let base = out.len();
+    let copied = append(&mut out, &data);
+    if !copied { return false; }
+    let room = vec_try_reserve(&mut out, (k + m) * width - data.len());
+    if !room { return false; }
+    for i in data.len()..k * width { vec_push(&mut out, 0u8); }
+    for i in 0..m {
+        for at in 0..width / 2 {
+            let mut sum: u16 = 0;
+            for j in 0..k {
+                let from = base + j * width + 2 * at;
+                let symbol = out[from] as u16 + 256 * (out[from + 1] as u16);
+                sum = sum ^ multiply(&f, coefficients[16 * i + j], symbol);
+            }
+            vec_push(&mut out, (sum % 256) as u8);
+            vec_push(&mut out, (sum / 256) as u8);
+        }
+    }
+    true
+}

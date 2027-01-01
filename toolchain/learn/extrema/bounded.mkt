@@ -1,0 +1,178 @@
+// Branch and bound when adjacent counts differ by at most `change`.
+use search::Report;
+
+// A run of unread times. A side that touches the edge of the recording has
+// no reading, and only the physical limit applies there.
+#[derive(Copy)]
+struct Interval {
+    upper: u64,
+    start: usize,
+    end: usize,
+    time: usize,
+    left: u64,
+    right: u64,
+}
+
+// The nearest reading on each side gives the tightest bound. At offset x
+// the two bounds are left + change*(x+1) and right + change*(width-x), and
+// their minimum peaks at the integer nearest their intersection.
+fn interval(start: usize, end: usize, change: u64, left: u64, right: u64) -> Interval {
+    let width = (end - start) as u64;
+    let mut x = width / 2;
+    if change > 0 {
+        let high = change * width + right;
+        x = if high > left { (high - left) / (2 * change) } else { 0 };
+    }
+    if x > width - 1 { x = width - 1; }
+    let mut upper = left + change * (x + 1);
+    let other = right + change * (width - x);
+    if other < upper { upper = other; }
+    if search::LIMIT < upper { upper = search::LIMIT; }
+    Interval { upper: upper, start: start, end: end, time: start + x as usize, left: left, right: right }
+}
+
+// Highest attainable score first, then the wider interval, then the later.
+fn before(a: Interval, b: Interval) -> bool {
+    if a.upper != b.upper { return a.upper > b.upper; }
+    if a.end - a.start != b.end - b.start { return a.end - a.start > b.end - b.start; }
+    a.time > b.time
+}
+
+// The heap holds the six fields of each interval in a row, because a struct
+// cannot own a vector of structs.
+const FIELDS: usize = 6;
+
+fn get(heap: &[u64], at: usize) -> Interval {
+    let i = at * FIELDS;
+    Interval { upper: heap[i], start: heap[i + 1] as usize, end: heap[i + 2] as usize, time: heap[i + 3] as usize,
+        left: heap[i + 4], right: heap[i + 5] }
+}
+
+fn put(heap: &mut [u64], at: usize, item: Interval) {
+    let i = at * FIELDS;
+    heap[i] = item.upper;
+    heap[i + 1] = item.start as u64;
+    heap[i + 2] = item.end as u64;
+    heap[i + 3] = item.time as u64;
+    heap[i + 4] = item.left;
+    heap[i + 5] = item.right;
+}
+
+fn push(heap: &mut Vec<u64>, live: usize, item: Interval) uses alloc {
+    if live * FIELDS == heap.len() {
+        assert vec_try_reserve(&mut heap, FIELDS);
+        for i in 0usize..FIELDS { vec_push(&mut heap, 0u64); }
+    }
+    let mut at = live;
+    let mut moving = true;
+    while moving && at > 0 {
+        let parent = get(&heap, (at - 1) / 2);
+        moving = before(item, parent);
+        if moving { put(&mut heap, at, parent); at = (at - 1) / 2; }
+    }
+    put(&mut heap, at, item);
+}
+
+fn drop_root(heap: &mut [u64], live: usize) {
+    let item = get(&heap, live);
+    let mut at = 0usize;
+    let mut moving = true;
+    while moving && 2 * at + 1 < live {
+        let mut child = 2 * at + 1;
+        let mut next = get(&heap, child);
+        if child + 1 < live {
+            let other = get(&heap, child + 1);
+            if before(other, next) { next = other; child += 1; }
+        }
+        moving = before(next, item);
+        if moving { put(&mut heap, at, next); at = child; }
+    }
+    put(&mut heap, at, item);
+}
+
+// A bounded search in progress. Measure `next` and `tell` the reading while
+// `more` holds. The certificate holds only if the promised change holds at
+// every tick.
+pub struct Search {
+    minimum: bool,
+    budget: usize,
+    change: u64,
+    gap: u64,
+    len: usize,
+    heap: Vec<u64>,
+    live: usize,
+    now: Interval,
+    pub report: Report,
+}
+
+pub fn start(len: usize, minimum: bool, budget: usize, change: u64, gap: u64) -> Search uses alloc {
+    assert len > 0 && budget > 0 && change <= search::LIMIT && gap <= search::LIMIT;
+    let heap: Vec<u64> = vec_new();
+    let now = interval(0, len, change, search::LIMIT, search::LIMIT);
+    let report = Report { time: 0, score: 0, calls: 0, uniform: 0, stop: search::BUDGET, gap: search::LIMIT };
+    Search { minimum: minimum, budget: budget, change: change, gap: gap, len: len, heap: heap, live: 0,
+        now: now, report: report }
+}
+
+pub fn more(s: &Search) -> bool { s.report.stop == search::BUDGET && s.report.calls < s.budget }
+
+pub fn next(s: &Search) -> usize { s.now.time }
+
+// Record the reading at the time from `next`. A count above the limit is
+// refused and leaves the search as it was. Stop once no unread time can beat
+// the best reading by more than the gap, or if two readings contradict the
+// promise.
+pub fn tell(s: &mut Search, count: u64) -> bool uses alloc {
+    if count > search::LIMIT { return false; }
+    let now = s.now;
+    let time = now.time;
+    let change = s.change;
+    let score = search::score(s.minimum, count);
+    if (now.start > 0 && apart(score, now.left) > change * ((time - now.start + 1) as u64))
+        || (now.end < s.len && apart(score, now.right) > change * ((now.end - time) as u64)) {
+        s.report.stop = search::CONTRADICTION;
+        return true;
+    }
+    if s.report.calls == 0 || score > s.report.score { s.report.time = time; s.report.score = score; }
+    s.report.calls += 1;
+    if now.start < time { add(&mut s, interval(now.start, time, change, now.left, score)); }
+    if time + 1 < now.end { add(&mut s, interval(time + 1, now.end, change, score, now.right)); }
+    let best = s.report.score;
+    let mut gap = 0u64;
+    if s.live > 0 {
+        let top = get(&s.heap, 0);
+        if top.upper > best { gap = top.upper - best; }
+    }
+    s.report.gap = gap;
+    if score == search::LIMIT { s.report.stop = search::PHYSICAL; }
+    else if s.report.calls == s.len { s.report.stop = search::EXHAUSTED; }
+    else if gap <= s.gap { s.report.stop = search::CERTIFIED; }
+    else if s.report.calls < s.budget {
+        s.now = get(&s.heap, 0);
+        s.live -= 1;
+        let live = s.live;
+        drop_root(&mut s.heap, live);
+    }
+    true
+}
+
+fn add(s: &mut Search, item: Interval) uses alloc {
+    let live = s.live;
+    push(&mut s.heap, live, item);
+    s.live = live + 1;
+}
+
+// Search the `len` readings in memory starting at `base`.
+pub fn run(rows: &[u64], base: usize, len: usize, minimum: bool, budget: usize, change: u64,
+           gap: u64, trace: &mut [usize]) -> Report uses alloc {
+    let mut s = start(len, minimum, budget, change, gap);
+    while more(&s) {
+        let time = next(&s);
+        let calls = s.report.calls;
+        assert tell(&mut s, rows[base + time]);
+        if s.report.calls > calls { trace[calls] = time; }
+    }
+    s.report
+}
+
+fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }

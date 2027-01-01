@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Inspect the production schema and either run rustc on the actual
-# dispatcher or compare the independent Lean encoder with its fixtures.
+# Inspect the schema of the production decoder. Then run its dispatcher and
+# the changed copies on synthetic goals, or compare the independent Lean
+# encoder with the fixtures.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
@@ -46,14 +47,13 @@ if (( wire )); then
     cat "$work/summary"
 elif (( ! schema_only )); then
     generate_payloads
-    "$EVIDENCE_DECODER" harness "$root" "$here" "$work/schema" > "$work/main.rs"
-    compile_observer "$work/main.rs" "$work/audit"
-    mutations="$here/evidence_decoder/mutations.json"
+    production_decoder
+    mutations="$here/evidence_decoder/changes.json"
     mkdir "$work/cases"
     "$EVIDENCE_DECODER" plan "$work/cases" "$work/direct" "$work/services" "$mutations" > "$work/plan"
     index=0
     while IFS=' ' read -r -a labels; do
-        "$work/audit" "$work/cases" "$index" "${labels[@]}" > "$work/actual$index"
+        "$PROOF_DECODER" "$work/cases" "$index" "${labels[@]}" > "$work/actual$index"
         index=$((index + 1))
     done < "$work/plan"
     "$EVIDENCE_DECODER" report "$work" "$work/direct" "$work/services" "$mutations" "$work/schema"

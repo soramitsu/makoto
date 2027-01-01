@@ -1,0 +1,262 @@
+use ml_exp::exp2;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_parts::take_rows;
+use ml_outlier::{Rule, above, complete_rows, given_threshold, spread};
+use ml_outlier_tree::{expected_paths, grow, path_length};
+use ml_random::{below, next, seeded};
+use ml_stats_sums::{ZERO, collect, number, plain, settled};
+use ml_sum::{Pair, pair_div};
+use ml_vec::{filled, identity, push, row_fits};
+use ml_vector::all_finite;
+
+/// The rows that go through one tree before the next tree is read.
+const BLOCK: usize = 512;
+
+pub fn settings_default() -> Settings {
+    Settings { trees: 100, sample: 256 }
+}
+
+pub fn forest_cut_default() -> Cut {
+    Cut::At(0.6)
+}
+
+fn exchange(list: &mut [usize], i: usize, j: usize)
+    ensures list.len() == old(list).len()
+{
+    if i < list.len() && j < list.len() {
+        let x = list[i];
+        list[i] = list[j];
+        list[j] = x;
+    }
+}
+
+/// Draw `picks.len()` rows into `picks` and put `list`, which holds `0, 1, ..`, back in order.
+/// `places` is storage.
+fn draw_rows(list: &mut [usize], places: &mut [usize], picks: &mut [usize], r: &mut Rng)
+    requires places.len() == picks.len() && picks.len() <= list.len()
+    ensures list.len() == old(list).len()
+    ensures places.len() == old(places).len()
+    ensures picks.len() == old(picks).len()
+{
+    let n = list.len();
+    let m = picks.len();
+    for i in 0..m
+        invariant list.len() == n
+        invariant places.len() == m
+        invariant picks.len() == m
+    {
+        let k = below(&mut r, (n - i) as u64);
+        let j = i + (k as usize);
+        places[i] = j;
+        picks[i] = list[j];
+        exchange(&mut list, i, j);
+    }
+    for i in 0..m
+        invariant list.len() == n
+        invariant places.len() == m
+        invariant picks.len() == m
+    {
+        let last = m - 1 - i;
+        exchange(&mut list, last, places[last]);
+    }
+}
+
+/// Column after column of the rows `picks`.
+fn gather(x: &[f64], n: usize, p: usize, picks: &[usize], out: &mut [f64])
+    requires x.len() == n * p && out.len() == p * picks.len()
+    ensures out.len() == old(out).len()
+{
+    let m = picks.len();
+    for i in 0..m
+        invariant out.len() == p * m
+    {
+        let row = picks[i];
+        if row < n {
+            for j in 0..p
+                invariant out.len() == p * m
+            {
+                proof {
+                    row_fits(row as int, n as int, p as int);
+                    row_fits(j as int, p as int, m as int);
+                }
+                out[j * m + i] = x[row * p + j];
+            }
+        }
+    }
+}
+
+pub fn fit(x: &Matrix, settings: &Settings, r: &mut Rng) -> Result<Forest, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let n = x.rows;
+    let p = x.cols;
+    if n < 2 || p == 0 || settings.trees == 0 || settings.sample < 2 || !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    let m = if settings.sample < n { settings.sample } else { n };
+    let paths = expected_paths(m)?;
+    let mut list = identity(n)?;
+    let mut places = filled(m, 0usize)?;
+    let mut picks = filled(m, 0usize)?;
+    let mut part = zeros(p, m)?;
+    let mut nodes: Vec<Node> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    for _t in 0..settings.trees
+        invariant list.len() == n
+        invariant places.len() == m
+        invariant picks.len() == m
+        invariant part.data.len() == p * m
+    {
+        let seed = next(&mut r);
+        let mut own = seeded(seed);
+        draw_rows(&mut list, &mut places, &mut picks, &mut own);
+        gather(&x.data, n, p, &picks, &mut part.data);
+        push(&mut starts, nodes.len())?;
+        grow(&part.data, m, &paths, &mut own, &mut nodes)?;
+    }
+    Ok(Forest { columns: p, sample: m, nodes: nodes, starts: starts })
+}
+
+/// Add the path lengths of the rows from `at` in one tree to their sums.
+fn add_paths(nodes: &[Node], x: &[f64], n: usize, p: usize, at: usize, sums: &mut [Pair])
+    requires x.len() == n * p && at + sums.len() <= n
+    ensures sums.len() == old(sums).len()
+{
+    for i in 0..sums.len()
+        invariant sums.len() == old(sums).len()
+    {
+        let row = at + i;
+        proof {
+            row_fits(row as int, n as int, p as int);
+        }
+        let h = path_length(&nodes, &x[row * p..row * p + p]);
+        let mut s = sums[i];
+        collect(&mut s, plain(h));
+        sums[i] = s;
+    }
+}
+
+/// Where the nodes of tree `t` end.
+fn end_of(f: &Forest, t: usize) -> usize
+    ensures result <= f.nodes.len()
+{
+    if t < f.starts.len() && f.starts.len() - t > 1 {
+        let next_one = f.starts[t + 1];
+        if next_one <= f.nodes.len() {
+            return next_one;
+        }
+    }
+    f.nodes.len()
+}
+
+fn sum_block(f: &Forest, x: &[f64], n: usize, p: usize, at: usize, sums: &mut [Pair])
+    requires x.len() == n * p && at + sums.len() <= n
+    ensures sums.len() == old(sums).len()
+{
+    for t in 0..f.starts.len()
+        invariant sums.len() == old(sums).len()
+    {
+        let from = f.starts[t];
+        let to = end_of(&f, t);
+        if from <= to {
+            add_paths(&f.nodes[from..to], &x, n, p, at, &mut sums);
+        }
+    }
+}
+
+fn means(sums: &[Pair], trees: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < sums.len() {
+            out[i] = pair_div(settled(sums[i]), number(trees)).hi;
+        }
+    }
+}
+
+/// The means of the rows from `at` to `at + size`.
+fn fill_block(
+    f: &Forest,
+    x: &[f64],
+    n: usize,
+    p: usize,
+    at: usize,
+    size: usize,
+    out: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires x.len() == n * p && out.len() == n && at + size <= n
+    ensures out.len() == old(out).len()
+{
+    let mut sums = filled(size, ZERO)?;
+    sum_block(&f, &x, n, p, at, &mut sums);
+    means(&sums, f.starts.len(), &mut out[at..at + size]);
+    Ok(())
+}
+
+fn fill_means(f: &Forest, x: &[f64], n: usize, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires x.len() == n * f.columns && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    while at < n
+        invariant at <= n
+        invariant out.len() == n
+        decreases n - at
+    {
+        let size = if n - at < BLOCK { n - at } else { BLOCK };
+        fill_block(&f, &x, n, f.columns, at, size, &mut out)?;
+        at = at + size;
+    }
+    Ok(())
+}
+
+pub fn mean_paths(f: &Forest, x: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&x) || x.cols != f.columns {
+        return Err(Error::Shape);
+    }
+    if f.starts.len() == 0 || !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(x.rows, 0.0)?;
+    fill_means(&f, &x.data, x.rows, &mut out)?;
+    Ok(out)
+}
+
+fn to_scores(v: &mut [f64], usual: f64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        v[i] = exp2(-(v[i] / usual));
+    }
+}
+
+pub fn forest_scores(f: &Forest, x: &Matrix) -> Result<Vec<f64>, Error> {
+    let mut v = mean_paths(&f, &x)?;
+    let paths = expected_paths(f.sample)?;
+    to_scores(&mut v, paths[f.sample]);
+    Ok(v)
+}
+
+pub fn isolation(x: &Matrix, settings: &Settings, cut: Cut, r: &mut Rng) -> Result<Flagged, Error> {
+    let f = fit(&x, &settings, &mut r)?;
+    let scores = forest_scores(&f, &x)?;
+    let t = given_threshold(cut, &scores)?;
+    above(Rule::IsolationForest(settings.trees), scores, cut, t, None)
+}
+
+pub fn isolation_present(x: &Matrix, settings: &Settings, cut: Cut, r: &mut Rng) -> Result<
+    Flagged,
+    Error,
+> {
+    let kept = complete_rows(&x)?;
+    let part = take_rows(&x, &kept)?;
+    let f = isolation(&part, &settings, cut, &mut r)?;
+    spread(&f, &kept, x.rows)
+}

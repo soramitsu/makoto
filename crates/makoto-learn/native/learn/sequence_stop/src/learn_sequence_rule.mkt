@@ -1,0 +1,211 @@
+pub fn constant(x: u8) -> Operand {
+    Operand { kind: 0, value: x as usize }
+}
+
+pub fn channel(i: usize) -> Operand {
+    Operand { kind: 1, value: i }
+}
+
+pub fn encoded(i: usize) -> Operand {
+    Operand { kind: 2, value: i }
+}
+
+/// Byte `i` of a row, and 0 past its end.
+fn cell(row: Row, i: usize) -> u8 {
+    if i < 8 { row.bytes[i] } else { 0 }
+}
+
+impl Operand {
+    pub fn read(self, row: Row, context: Context) -> u8 {
+        if self.kind > 2 {
+            return 0;
+        }
+        if self.kind == 1 {
+            return cell(row, self.value);
+        }
+        if self.kind == 2 {
+            return if self.value < 4 { context[self.value] } else { 0 };
+        }
+        self.value as% u8
+    }
+}
+
+impl Stop {
+    pub fn valid(self, width: usize, channels: usize) -> bool {
+        if self.channel >= channels {
+            return false;
+        }
+        let at: usize = self.rhs.value;
+        match self.rhs.kind {
+            0 => at < 256,
+            1 => at < channels && at != self.channel,
+            2 => at < width,
+            _ => false,
+        }
+    }
+
+    pub fn fires(self, row: Row, context: Context) -> bool {
+        if self.channel >= 8 {
+            return false;
+        }
+        let a: u8 = row.bytes[self.channel];
+        let b: u8 = self.rhs.read(row, context);
+        if self.at_least { a >= b } else { a <= b }
+    }
+
+    pub fn stride(self, decoder: &Decoder) -> Option<usize> {
+        let channels: usize = decoder.initial.len();
+        if channels == 0 {
+            return None;
+        }
+        let width: usize = decoder.initial[0].weights.len();
+        if !self.valid(width, channels)
+            || !decoder.valid_readouts(width)
+            || !decoder.translations(width) {
+            return None;
+        }
+        self.unit_stride(&decoder)
+    }
+
+    pub fn unit_stride(self, decoder: &Decoder) -> Option<usize> {
+        let heads: usize = decoder.transition.len();
+        if self.channel >= heads {
+            return None;
+        }
+        let left: i32 = decoder.transition[self.channel].bias;
+        let mut right: i32 = 0;
+        if self.rhs.kind == 1 && self.rhs.value < heads {
+            right = decoder.transition[self.rhs.value].bias;
+        }
+        // Bytes that each operand moves toward the other in a step.
+        let toward: i32 = if self.at_least { 1 } else { -1 };
+        let a = nearer(left, toward)?;
+        let b = nearer(right, 0 - toward)?;
+        if a + b == 0 {
+            return None;
+        }
+        Some(a + b)
+    }
+
+    pub fn same(self, other: Stop) -> bool {
+        self.channel == other.channel
+            && self.at_least == other.at_least
+            && self.rhs.kind == other.rhs.kind
+            && self.rhs.value == other.rhs.value
+    }
+}
+
+/// Whether a step is 0 or 1 in a direction of 1 or -1, as a number.
+fn nearer(step: i32, toward: i32) -> Option<usize>
+    ensures match result {
+        Some(n) => n <= 1,
+        None => true,
+    }
+{
+    if step == 0 {
+        return Some(0);
+    }
+    if step == toward {
+        return Some(1);
+    }
+    None
+}
+
+impl Guard for Stop {
+    fn stops(&self, row: Row, context: Context, index: usize) -> bool {
+        if row.width == 0 {
+            return false;
+        }
+        self.fires(row, context)
+    }
+}
+
+/// The least and the greatest constant that explain the moments seen so far. They can lie just
+/// outside of the bytes.
+#[derive(Copy)]
+struct Span {
+    low: i32,
+    high: i32,
+}
+
+/// The constants with which channel `c` can stop.
+fn span(moments: &[Moment], c: usize, at_least: bool) -> Span {
+    let mut out: Span = Span { low: 0, high: 255 };
+    for i in 0..moments.len() {
+        let v: i32 = cell(moments[i].row, c) as i32;
+        if moments[i].stop == at_least {
+            // A stop of "at least", or no stop of "at most": the constant is below this byte.
+            let most: i32 = if at_least { v } else { v - 1 };
+            if most < out.high {
+                out.high = most;
+            }
+        } else {
+            let least: i32 = if at_least { v + 1 } else { v };
+            if least > out.low {
+                out.low = least;
+            }
+        }
+    }
+    out
+}
+
+/// Whether a comparison is true at the stops alone.
+fn explains(rule: Stop, moments: &[Moment]) -> bool {
+    for i in 0..moments.len() {
+        if rule.fires(moments[i].row, moments[i].context) != moments[i].stop {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first comparison of a channel with one of `count` operands.
+fn compared(moments: &[Moment], c: usize, kind: u8, count: usize) -> Option<Stop> {
+    for j in 0..count {
+        if kind != 1 || j != c {
+            let rhs: Operand = Operand { kind: kind, value: j };
+            let most: Stop = Stop { channel: c, at_least: false, rhs: rhs };
+            if explains(most, &moments) {
+                return Some(most);
+            }
+            let least: Stop = Stop { channel: c, at_least: true, rhs: rhs };
+            if explains(least, &moments) {
+                return Some(least);
+            }
+        }
+    }
+    None
+}
+
+pub fn learned(moments: &[Moment], width: usize, channels: usize) -> Option<Stop> {
+    if channels == 0 {
+        return None;
+    }
+    // Choose the observed terminal endpoint if the training data leave several thresholds
+    // indistinguishable.
+    for c in 0..channels {
+        let most: Span = span(&moments, c, false);
+        if most.low <= most.high {
+            return Some(Stop { channel: c, at_least: false, rhs: constant(most.low as% u8) });
+        }
+        let least: Span = span(&moments, c, true);
+        if least.low <= least.high {
+            return Some(Stop { channel: c, at_least: true, rhs: constant(least.high as% u8) });
+        }
+    }
+    for c in 0..channels {
+        match compared(&moments, c, 1, channels) {
+            Some(rule) => {
+                return Some(rule);
+            }
+            None => {}
+        }
+        match compared(&moments, c, 2, width) {
+            Some(rule) => {
+                return Some(rule);
+            }
+            None => {}
+        }
+    }
+    None
+}

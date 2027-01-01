@@ -1,0 +1,92 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// M-estimates of regression coefficients, which limit the influence of observations with large
+/// residuals (Huber; Beaton and Tukey).
+///
+/// The coefficients solve `sum psi(r_i / s) x_i = 0` for the residuals `r` and the scale
+/// `s = median |r_i| / q`, where `q` is the quantile 3/4 of the standard normal distribution, so
+/// that `s` estimates the standard deviation of normal errors. With `u = r / s`:
+///
+/// - Huber: `psi(u) = u` for `|u| <= c`, and `c sign(u)` beyond;
+/// - bisquare: `psi(u) = u (1 - (u / c)^2)^2` for `|u| <= c`, and 0 beyond.
+///
+/// They are found by iterated weighted least squares with the weights `psi(u) / u`. The scale is
+/// computed anew in every iteration. Huber's estimate starts at least squares. The equations of
+/// the bisquare can have several solutions, so its start matters: it is Huber's estimate with
+/// its usual constant, and the result is the solution that this start leads to.
+///
+/// These estimates resist outliers in the response. They do not resist an outlying row of the
+/// design, which can still draw the fit to itself.
+
+#[derive(Copy)]
+pub enum Kind {
+    Huber,
+    Bisquare,
+}
+
+#[derive(Copy)]
+pub struct Options {
+    pub kind: Kind,
+    /// `c`. `None` stands for 1.345 for Huber and 4.685 for the bisquare, the values in common
+    /// use, chosen for an efficiency of about 95 % with normal errors.
+    pub constant: Option<f64>,
+    /// The iteration ends when no fitted value changes by more than `tolerance` times `s`.
+    pub tolerance: f64,
+    pub limit: usize,
+}
+
+/// The kind, its usual constant, the tolerance 1e-10 and at most 1000 iterations.
+pub fn defaults(kind: Kind) -> Options;
+
+pub struct Robust {
+    /// `p` numbers, NaN for an aliased column.
+    pub coefficients: Vec<f64>,
+    /// The square roots of the diagonal of `covariance`, computed without its squares, NaN for
+    /// an aliased column.
+    pub errors: Vec<f64>,
+    /// The coefficients over their standard errors.
+    pub t: Vec<f64>,
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    /// The dependence of the aliased columns, as in `ml_model_linear`.
+    pub aliases: Matrix,
+    /// `K^2 s^2 (sum psi(u_i)^2 / (n - k)) / (mean psi'(u_i))^2 (X^T X)^-1` for the `k` kept
+    /// columns, with `K = 1 + (k / n) v / (mean psi'(u_i))^2` and `v` the variance of the
+    /// `psi'(u_i)` with the divisor `n` (Huber). It holds for many observations. Elements
+    /// beyond the range of binary64 are infinite or 0.
+    pub covariance: Matrix,
+    pub fitted: Vec<f64>,
+    pub residuals: Vec<f64>,
+    /// `psi(u_i) / u_i`, from 0 to 1. Small ones mark the outliers.
+    pub weights: Vec<f64>,
+    pub scale: f64,
+    /// `n - k`.
+    pub residual_df: f64,
+    pub converged: bool,
+    pub iterations: usize,
+    /// Whether at least half of the observations are fitted exactly, which here means that the
+    /// scale is at most 2^-44 of the largest `|y_i|`. Then `scale` is 0, the coefficients and
+    /// weights are those of the last fit, the standard errors are NaN, and `converged` is
+    /// false.
+    pub exact: bool,
+}
+
+/// `psi(u) / u`, and 1 for `u = 0`.
+pub fn weight(kind: Kind, c: f64, u: f64) -> f64;
+
+/// The derivative of `psi`.
+pub fn slope(kind: Kind, c: f64, u: f64) -> f64;
+
+/// Fit `y` with the columns of `x`. Columns that depend on earlier ones are aliased, as in
+/// `ml_model_linear`.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN, without
+/// observations, and for a constant or a tolerance that is not positive.
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Robust, Error>
+    uses alloc;
+
+/// The fitted means for the rows of `x`, NaN for a row in which an aliased column differs from
+/// its combination of the kept columns.
+pub fn predict(f: &Robust, x: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc;

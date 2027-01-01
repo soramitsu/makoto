@@ -1,0 +1,250 @@
+// Values of enums and records that a premise or the conclusion writes out,
+// for two preparations of makoto-linear/4.
+//
+// observe    reduces the tag, a field or a projection of such a value in the
+//            conclusion. An unconditional equation of a whole premise may
+//            give the value. Conditional, quantified and partial equations
+//            do not.
+// equality   replaces `x = constructor ...` by the tag and all fields. The
+//            evidence chooses neither the constructor nor the fields.
+use np_goal::Goal;
+use np_goal::covered;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::F_CAP;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_datatypes::Datatypes;
+use ob_datatypes::at;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::IMP;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::num;
+
+const MAX_FACTS: usize = 96;
+const MAX_CHAIN: usize = 16;
+
+// A field of a record literal, or 0.
+pub fn literal_field(a: u64, name: u64, t: &Terms) -> u64 {
+    let mut i = 1usize;
+    while i+1 < count(&t,a) { if arg(&t,a,i) == name { return arg(&t,a,i+1); } i += 2; }
+    0
+}
+// Whether a record literal has exactly the declared fields in their order.
+pub fn is_declared(d: &Datatypes, a: u64, t: &Terms) -> bool {
+    let row = ob_datatypes::record(&d,arg(&t,a,0));
+    if row == 0 { return false; }
+    let n = ob_datatypes::size(&d,row);
+    if count(&t,a) != 2*n+1 { return false; }
+    for i in 0usize..n { if at(&d,row,2*i) != arg(&t,a,2*i+1) { return false; } }
+    true
+}
+
+fn plain(c: u64, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,c);
+    let v = kind(&t,a);
+    (k == INT_C && v == INT) || (k == BOOL_C && (v == BTRUE || v == BFALSE)) || (k == UNIT_C && v == UNIT)
+}
+
+// The elements or the capacity of a vector literal of plain values whose
+// capacity is its length, as the examples of a program have it, or 0.
+pub fn vector_view(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let capacity = applies(&t,a,1) == F_CAP;
+    if !capacity && kind(&t,a) != PROJ { return 0; }
+    let base = if capacity { arg(&t,a,1) } else { arg(&t,a,0) };
+    if kind(&t,base) != STRUCT || count(&t,base) != 5 { return 0; }
+    let c = arg(&t,base,0);
+    let list = arg(&t,base,2);
+    if kind(&t,c) != VECTOR_C || kind(&t,list) != LIST { return 0; }
+    if !named(&t,arg(&t,base,1),b"elems") || !named(&t,arg(&t,base,3),b"cap") { return 0; }
+    let el = arg(&t,list,0);
+    if el != arg(&t,c,0) { return 0; }
+    let n = count(&t,list)-1;
+    let size = num(n as u64,&mut t);
+    if arg(&t,base,4) != size { return 0; }
+    for i in 0usize..n { if !plain(el,arg(&t,list,i+1),&t) { return 0; } }
+    if capacity || named(&t,arg(&t,a,1),b"cap") { return size; }
+    if named(&t,arg(&t,a,1),b"elems") { list } else { 0 }
+}
+
+struct Walk {
+    // The value of a variable by an equation of a premise.
+    equations: Table,
+    visits: usize,
+    reductions: usize,
+}
+
+// The value at the end of a chain of equations, or 0.
+fn resolve(w: &Walk, a: u64, t: &Terms) -> u64 {
+    let mut x = a;
+    for i in 0usize..MAX_CHAIN {
+        if kind(&t,x) != VAR { return x; }
+        x = get(&w.equations,arg(&t,x,0));
+        if x == 0 { return 0; }
+    }
+    0
+}
+
+// The reduction of an observation, or 0.
+fn observation(w: &Walk, d: &Datatypes, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let v = vector_view(a,&mut t);
+    if v != 0 { return v; }
+    if kind(&t,a) == APP {
+        let f = arg(&t,a,0);
+        if kind(&t,f) != CONST || count(&t,a) != 2 { return 0; }
+        let value = resolve(&w,arg(&t,a,1),&t);
+        if value == 0 { return 0; }
+        let helper = arg(&t,f,0);
+        return ob_datatypes::constructor_observation(&d,helper,value,&mut t);
+    }
+    if kind(&t,a) != PROJ { return 0; }
+    let value = resolve(&w,arg(&t,a,0),&t);
+    if value == 0 { return 0; }
+    if kind(&t,value) != STRUCT { return 0; }
+    if is_declared(&d,value,&t) { literal_field(value,arg(&t,a,1),&t) } else { 0 }
+}
+
+// The field of a constructor that is not active has no meaning but under its
+// own condition. A decided condition removes it before the scalar rules.
+fn fold(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) == NOT {
+        let k = kind(&t,arg(&t,a,0));
+        if k == TRUE { return leaf(FALSE,&mut t); }
+        if k == FALSE { return leaf(TRUE,&mut t); }
+        return a;
+    }
+    let equal = is_op(&t,a,EQ);
+    let implied = is_op(&t,a,IMP);
+    if !equal && !implied && !is_op(&t,a,AND) { return a; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    let k = kind(&t,x);
+    let m = kind(&t,y);
+    if equal {
+        if k != INT || m != INT { return a; }
+        return if x == y { leaf(TRUE,&mut t) } else { leaf(FALSE,&mut t) };
+    }
+    if implied {
+        if k == FALSE || m == TRUE { return leaf(TRUE,&mut t); }
+        return if k == TRUE { y } else { a };
+    }
+    if k == FALSE || m == FALSE { return leaf(FALSE,&mut t); }
+    if k == TRUE { return y; }
+    if m == TRUE { x } else { a }
+}
+
+// The parts first. 0 at a limit.
+fn walk(w: &mut Walk, d: &Datatypes, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if w.visits == 0 { return 0; }
+    w.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&mut w,&d,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    let v = observation(&w,&d,b,&mut t);
+    if v == 0 { return fold(b,&mut t); }
+    w.reductions += 1;
+    if w.reductions > MAX_FACTS { 0 } else { v }
+}
+
+// Reduce the conclusion. `visits` is what the preparation has left. False
+// with a reason in `g`, or without one at a limit.
+pub fn observe(d: &Datatypes, vars: &Table, visits: &mut usize, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > MAX_FACTS { return false; }
+    let mut w = Walk { equations: new_table(), visits: visits, reductions: 0 };
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        let x = left(&t,h);
+        let y = right(&t,h);
+        if kind(&t,x) != VAR { continue; }
+        let id = arg(&t,x,0);
+        if get(&vars,id) != 0 && covered(&vars,y,&t) { set(&mut w.equations,id,y); }
+    }
+    let claim = walk(&mut w,&d,g.claim,&mut t);
+    visits = w.visits;
+    if claim == 0 { return false; }
+    if w.reductions == 0 { return fail(&mut g,b"no closed constructor observation",&mut t); }
+    g.claim = claim;
+    true
+}
+
+fn applied(name: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let f = mk1(CONST,name,&mut t);
+    ob_term::mk2(APP,f,a,&mut t)
+}
+
+// Replace an equation of a variable with a complete constructor by the
+// equation of the tags and one for each active field.
+pub fn equality(d: &Datatypes, vars: &Table, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let a = g.claim;
+    if !is_op(&t,a,EQ) { return fail(&mut g,b"expected a constructor equality",&mut t); }
+    let mut x = left(&t,a);
+    let mut value = right(&t,a);
+    if kind(&t,x) != VAR { x = right(&t,a); value = left(&t,a); }
+    if kind(&t,x) != VAR { return fail(&mut g,b"expected an enum variable",&mut t); }
+    let c = get(&vars,arg(&t,x,0));
+    if c == 0 { return fail(&mut g,b"unknown enum variable",&mut t); }
+    let tag = ob_datatypes::enum_tag(&d,c);
+    if tag == 0 { return fail(&mut g,b"expected a payload enum",&mut t); }
+    let index = ob_datatypes::constructor_tag(&d,c,value,&t);
+    if index == 0 { return fail(&mut g,b"wrong constructor or arity",&mut t); }
+    let fields = ob_datatypes::constructor_fields(&d,c,value,&t);
+    let n = ob_datatypes::size(&d,fields);
+    if n > MAX_FACTS || !covered(&vars,value,&t) { return false; }
+    let position = num(index-1,&mut t);
+    let own = applied(tag,x,&mut t);
+    let mut claim = ob_term::eq(own,position,&mut t);
+    for i in 0usize..n {
+        let name = at(&d,fields,i);
+        let part = ob_datatypes::constructor_observation(&d,name,value,&mut t);
+        if part == 0 { return fail(&mut g,b"inactive constructor field",&mut t); }
+        let seen = applied(name,x,&mut t);
+        let same = ob_term::eq(seen,part,&mut t);
+        claim = ob_term::and(claim,same,&mut t);
+    }
+    g.claim = claim;
+    true
+}

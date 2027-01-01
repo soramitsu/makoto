@@ -1,0 +1,315 @@
+// Checks of `ml_decompose_sketch`. The program writes its data and results as bits, and
+// `verify.py` checks them against an exact decomposition.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose_centre;
+mod ml_decompose_print;
+mod ml_decompose_samples;
+mod ml_decompose_sketch;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_decompose_samples::normals;
+use ml_decompose_sketch::{Config, Sketch, decompose, defaults, fit, transform};
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, copied, zeros};
+use ml_matrix_columns::scale_columns;
+use ml_matrix_gram::cross;
+use ml_matrix_product::multiply;
+use ml_qr::{factor, thin_q};
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_vec::filled;
+use ml_vector::{add_scaled, largest_abs, norm};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 8, 5, 1)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 8, 5, 1)?;
+    let rows = [60usize, 12, 16];
+    let cols = [12usize, 60, 16];
+    for i in 0..3usize {
+        for kind in 0..5usize {
+            for option in 0..4usize {
+                put_case(&mut b, kind, rows[i], cols[i], option)?;
+            }
+        }
+    }
+    for kind in 0..3usize {
+        for option in 0..4usize {
+            put_large(&mut b, kind, option)?;
+        }
+    }
+    let text = b.finish()?;
+    save(&directory, &text)?;
+    edges(&mut r)
+}
+
+/// Write `text` to `results.txt` in the directory.
+fn save(directory: &[u8], text: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    Ok(())
+}
+
+/// The singular values of a kind.
+///
+/// - 0: each half of the one before
+/// - 1: one over the place, 1, 1/2, 1/3 and so on
+/// - 2: from 1 down to 1/2 in equal steps, which is hard for the method
+/// - 3: three of size 1, 2 and 3 and the others 0
+/// - 4: kind 0 times 1e200
+fn fill_values(d: &mut [f64], kind: usize) {
+    let n = d.len() as% f64;
+    let mut half = 1.0;
+    for i in 0..d.len() {
+        let t = i as% f64;
+        if kind == 0 {
+            d[i] = half;
+        }
+        if kind == 1 {
+            d[i] = 1.0 / (t + 1.0);
+        }
+        if kind == 2 {
+            d[i] = 1.0 - 0.5 * t / n;
+        }
+        if kind == 3 {
+            d[i] = if i < 3 { 3.0 - t } else { 0.0 };
+        }
+        if kind == 4 {
+            d[i] = 1e200 * half;
+        }
+        half = 0.5 * half;
+    }
+}
+
+/// An orthonormal basis of random columns.
+fn frame(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let x = normals(rows, cols, &mut g)?;
+    let f = factor(&x)?;
+    thin_q(&f)
+}
+
+struct Drawn {
+    x: Matrix,
+    values: Vec<f64>,
+}
+
+/// A table with the singular values of a kind and random singular vectors.
+fn drawn(kind: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Drawn, Error>
+    uses alloc
+{
+    let small = if rows < cols { rows } else { cols };
+    let mut u = frame(rows, small, &mut g)?;
+    let v = frame(cols, small, &mut g)?;
+    let mut d = filled(small, 0.0)?;
+    fill_values(&mut d, kind);
+    scale_columns(&mut u, &d)?;
+    let t = ml_matrix::transposed(&v)?;
+    let x = multiply(&u, &t)?;
+    Ok(Drawn { x: x, values: d })
+}
+
+/// Options 0 to 3 have 0, 1, 2 and 4 power iterations.
+fn powers(option: usize) -> usize {
+    if option == 3 { 4 } else { option }
+}
+
+fn put_case(b: &mut Buffer, kind: usize, rows: usize, cols: usize, option: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64;
+    let mut g = seeded(seed);
+    let d = drawn(kind, rows, cols, &mut g)?;
+    let o = Config { components: 3, extra: 3, power: powers(option) };
+    let s = decompose(&d.x, &o, &mut g)?;
+    begin(&mut b, "sketch", kind as u64, rows as u64, cols as u64, option as u64);
+    table(&mut b, "data", &d.x);
+    table(&mut b, "u", &s.u);
+    table(&mut b, "v", &s.v);
+    list(&mut b, "values", &s.values);
+    list(&mut b, "residuals", &s.residuals);
+    number(&mut b, "error", s.error);
+    count(&mut b, "converged", if s.converged { 1 } else { 0 });
+    if kind < 4 {
+        let p = fit(&d.x, option % 2 == 1, &o, &mut g)?;
+        table(&mut b, "pca_loadings", &p.loadings);
+        table(&mut b, "pca_scores", &p.scores);
+        list(&mut b, "pca_values", &p.values);
+        list(&mut b, "pca_variances", &p.variances);
+        list(&mut b, "pca_ratios", &p.ratios);
+        number(&mut b, "pca_total", p.total_variance);
+        list(&mut b, "pca_centre", &p.centring.centre);
+        let t = transform(&p, &d.x)?;
+        table(&mut b, "pca_transformed", &t);
+    }
+    Ok(())
+}
+
+/// Ten components of 2000 rows and 300 columns with known singular values, against
+/// `ml_decompose_svd`.
+fn put_large(b: &mut Buffer, kind: usize, option: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(kind as u64 +% 77);
+    let d = drawn(kind, 2000, 300, &mut g)?;
+    let mut o = defaults(10);
+    o.power = powers(option);
+    let s = decompose(&d.x, &o, &mut g)?;
+    let e = ml_decompose_svd::automatic(&d.x, 5.7e-14)?;
+    begin(&mut b, "large", kind as u64, 2000, 300, option as u64);
+    list(&mut b, "values", &s.values);
+    list(&mut b, "residuals", &s.residuals);
+    number(&mut b, "error", s.error);
+    list(&mut b, "planned", &d.values);
+    list(&mut b, "exact", &e.values);
+    // The sine of the largest angle between the first ten right vectors and the space found.
+    let first = ml_matrix_parts::block(&e.v, 0, 0, 300, 10)?;
+    let c = cross(&s.v, &first)?;
+    let near = multiply(&s.v, &c)?;
+    let mut rest = copied(&first)?;
+    if rest.data.len() == near.data.len() {
+        add_scaled(-1.0, &near.data, &mut rest.data);
+    }
+    let sine = ml_svd::decompose(&rest)?;
+    let most = if sine.values.len() > 0 { sine.values[0] } else { 0.0 };
+    number(&mut b, "sine", most);
+    Ok(())
+}
+
+// Inputs that are refused, and special ones
+
+fn failure(x: &Matrix, config: &Config) -> u8
+    uses alloc
+{
+    let mut g = seeded(1);
+    let f = decompose(&x, &config, &mut g);
+    match f {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn is_same(a: &Sketch, b: &Sketch) -> bool {
+    let n = a.v.data.len();
+    if b.v.data.len() != n {
+        return false;
+    }
+    for i in 0..n {
+        if i < b.v.data.len() && a.v.data[i] != b.v.data[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(6);
+    let x = normals(7, 4, &mut g)?;
+    let none = defaults(0);
+    r.expect("no components are refused", failure(&x, &none) == 6);
+    let mut bad = copied(&x)?;
+    bad.data = filled(28, NAN)?;
+    let two = defaults(2);
+    r.expect("a NaN is refused", failure(&bad, &two) == 6);
+    let flat = zeros(7, 4)?;
+    let z = decompose(&flat, &two, &mut g)?;
+    r.expect("a table of 0 has no components", z.values.len() == 0 && z.error == 0.0);
+    // With as many columns as the matrix the method is exact.
+    let all = defaults(9);
+    let f = decompose(&x, &all, &mut g)?;
+    r.expect("all components", f.values.len() == 4 && f.error < 1e-15);
+    r.expect("no residuals", largest_abs(&f.residuals) < 1e-14 * norm(&x.data));
+    let mut first = seeded(3);
+    let mut second = seeded(3);
+    let one = Config { components: 1, extra: 1, power: 0 };
+    let a = decompose(&x, &one, &mut first)?;
+    let c = decompose(&x, &one, &mut second)?;
+    r.expect("the same seed gives the same result", is_same(&a, &c));
+    Ok(())
+}

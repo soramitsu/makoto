@@ -1,0 +1,189 @@
+use learn_sequence_test::{read, usable};
+
+fn blank(kind: u8, offset: usize) -> Condition
+    ensures result.kind == kind && result.offset == offset
+{
+    let mut out: Condition = FIRST;
+    out.kind = kind;
+    out.offset = offset;
+    out
+}
+
+pub fn byte(test: Test) -> Condition {
+    let mut out = blank(0, 0);
+    out.byte = test;
+    out
+}
+
+pub fn modulo(feature: Operand, modulus: u8, remainder: u8) -> Condition {
+    let mut out = blank(1, 0);
+    out.feature = feature;
+    out.modulus = modulus;
+    out.remainder = remainder;
+    out
+}
+
+pub fn deadline(weights: [u8; 12], offset: usize) -> Condition {
+    let mut out = blank(2, offset);
+    out.weights = weights;
+    out
+}
+
+pub fn at_least(base: Operand, offset: usize) -> Condition {
+    let mut out = blank(3, offset);
+    out.feature = base;
+    out
+}
+
+pub fn at(position: usize) -> Condition {
+    blank(4, position)
+}
+
+pub fn position_bit(i: u8) -> Condition {
+    blank(5, i as usize)
+}
+
+/// Whether a head copies channel `i`.
+fn fixed(decoder: &Decoder, width: usize, i: usize) -> bool {
+    if i >= decoder.transition.len() {
+        return false;
+    }
+    if decoder.transition[i].bias != 0 {
+        return false;
+    }
+    let own: usize = width +% i;
+    for j in 0..decoder.transition[i].weights.len() {
+        if decoder.transition[i].weights[j] != (if j == own { 1 } else { 0 }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the byte of an operand stays the same.
+fn stable(decoder: &Decoder, width: usize, x: Operand) -> bool {
+    match x.kind {
+        1 => fixed(&decoder, width, x.value),
+        3 => false,
+        _ => true,
+    }
+}
+
+fn alike(a: Operand, b: Operand) -> bool {
+    a.kind == b.kind && a.value == b.value
+}
+
+impl Condition {
+    /// Whether the largest deadline fits, and only bytes that exist have a coefficient.
+    fn bounded(self, width: usize, channels: usize) -> bool {
+        let mut sum: usize = 0;
+        for i in 0..12usize {
+            let w: u8 = self.weights[i];
+            let present = if i < 4 { i < width } else { i - 4 < channels };
+            if w != 0 && !present {
+                return false;
+            }
+            sum = sum +% (w as usize);
+        }
+        self.offset <= 18446744073709551615usize -% 255 *% sum
+    }
+
+    pub fn valid(self, width: usize, channels: usize) -> bool {
+        match self.kind {
+            0 => self.byte.valid(channels, width),
+            1 => {
+                (self.feature.kind == 1 || self.feature.kind == 2)
+                    && usable(self.feature, channels, width)
+                    && self.modulus >= 2
+                    && self.remainder < self.modulus
+            }
+            2 => self.bounded(width, channels),
+            3 => {
+                self.feature.kind == 4
+                    || usable(self.feature, channels, width)
+                        && self.offset <= 18446744073709551360usize
+            }
+            4 => true,
+            5 => self.offset < 64,
+            _ => false,
+        }
+    }
+
+    pub fn can_precompute(self, decoder: &Decoder, width: usize) -> bool {
+        match self.kind {
+            0 => stable(&decoder, width, self.byte.a) && stable(&decoder, width, self.byte.b),
+            1 => stable(&decoder, width, self.feature),
+            2 => {
+                for i in 0..8usize {
+                    if self.weights[4 + i] != 0 {
+                        if !fixed(&decoder, width, i) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            3 => stable(&decoder, width, self.feature),
+            4 => true,
+            5 => true,
+            _ => false,
+        }
+    }
+
+    pub fn due(self, row: Row, context: Context, index: usize) -> usize {
+        if self.kind == 2 {
+            let mut sum: usize = self.offset;
+            for i in 0..4usize {
+                sum = sum +% (self.weights[i] as usize) * (context[i] as usize);
+            }
+            for i in 0..8usize {
+                sum = sum +% (self.weights[4 + i] as usize) * (row.bytes[i] as usize);
+            }
+            return sum;
+        }
+        if self.kind == 3 {
+            return self.offset +% (read(self.feature, row, context, index as% u8) as usize);
+        }
+        self.offset
+    }
+
+    pub fn matches(self, row: Row, context: Context, index: usize) -> bool {
+        if self.kind == 4 {
+            return index == self.offset;
+        }
+        match self.kind {
+            0 => self.byte.matches(row, context, index as% u8),
+            1 => {
+                if self.modulus == 0 {
+                    return false;
+                }
+                read(self.feature, row, context, 0) % self.modulus == self.remainder
+            }
+            2 => index >= self.due(row, context, index),
+            3 => index >= self.due(row, context, index),
+            5 => {
+                if self.offset > 63 {
+                    return false;
+                }
+                (index >> (self.offset as% u32)) & 1 != 0
+            }
+            _ => false,
+        }
+    }
+
+    pub fn same(self, other: Condition) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        for i in 0..12usize {
+            if self.weights[i] != other.weights[i] {
+                return false;
+            }
+        }
+        self.byte.same(other.byte)
+            && alike(self.feature, other.feature)
+            && self.modulus == other.modulus
+            && self.remainder == other.remainder
+            && self.offset == other.offset
+    }
+}

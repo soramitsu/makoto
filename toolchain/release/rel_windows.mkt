@@ -1,0 +1,107 @@
+// The rules of a release for Windows that depend on names and bytes alone.
+// There a file target/release with the digest of the current generation takes
+// the place of the link, because a program that runs cannot be renamed away.
+//
+// Interface
+//   is_windows(target)               whether a backend target is Windows
+//   program(name, target)            the file name of a program for it
+//   component(name, problem) -> bool whether Win32 takes a file name as it is.
+//                                    It treats device names, the names of
+//                                    other data streams and some last
+//                                    characters specially in any directory
+//   pointer(hex)                     the content of target/release
+//   generation(bytes, problem)       the digits that such a file names
+//   is_generation(name)              a directory that the store may remove, on
+//                                    every system
+//   is_retired(name)                 a generation that was renamed for its
+//                                    removal, which an open program can delay
+//
+// rel_publish has the file operations and uses this module. The numbers of volumes and files, the
+// counts of hard links, reparse points that are not followed and the lock of
+// the store come from toolchain/host. The parts of the store's path are not
+// held open during a release, as the original does it.
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::put;
+
+const TARGETS: [u8; 46] = b"aarch64-pc-windows-msvc x86_64-pc-windows-msvc";
+const DEVICES: [u8; 30] = b"CON PRN AUX NUL CONIN$ CONOUT$";
+const RETIRED: [u8; 9] = b".retired-";
+
+pub fn is_windows(target: &[u8]) -> bool {
+    match cert_text::word_index(&TARGETS,&target) { Some(i) => true, None => false, }
+}
+
+pub fn program(name: &[u8], target: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&name);
+    if is_windows(&target) { put(&mut out,b".exe"); }
+    out
+}
+
+// The part before the first dot without spaces at its end, in capitals.
+fn stem(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = 0usize;
+    while end < name.len() && name[end] != 46 { end += 1; }
+    while end > 0 && name[end-1] == 32 { end -= 1; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..end {
+        let c = name[i];
+        byte(&mut out,if c >= 97 && c <= 122 { c-32 } else { c });
+    }
+    out
+}
+
+// COM and LPT with a digit from 1 to 9, or with one of the superscripts 1, 2
+// and 3 of Latin-1, which are C2 B9, C2 B2 and C2 B3 in UTF-8.
+fn is_port(s: &[u8]) -> bool {
+    if s.len() < 4 { return false; }
+    if !std::bytes::equal(&s[0..3],b"COM") && !std::bytes::equal(&s[0..3],b"LPT") { return false; }
+    if s.len() == 4 { return s[3] >= 49 && s[3] <= 57; }
+    s.len() == 5 && s[3] == 0xc2 && (s[4] == 0xb9 || s[4] == 0xb2 || s[4] == 0xb3)
+}
+
+fn is_reserved(c: u8) -> bool {
+    c < 32 || c == 34 || c == 42 || c == 47 || c == 58 || c == 60 || c == 62 || c == 63 || c == 92 || c == 124
+}
+
+pub fn component(name: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let own = stem(&name);
+    let mut good = name.len() > 0 && !is_port(&own);
+    if good { match cert_text::word_index(&DEVICES,&own) { Some(i) => { good = false; }, None => {}, } }
+    if good { let last = name[name.len()-1]; good = last != 46 && last != 32; }
+    for i in 0usize..name.len() { if is_reserved(name[i]) { good = false; } }
+    if good { return true; }
+    put(&mut problem,b"invalid Windows file name \"");
+    cert_text::put_escaped(&mut problem,&name);
+    byte(&mut problem,34);
+    false
+}
+
+pub fn pointer(hex: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&hex);
+    byte(&mut out,10);
+    out
+}
+
+pub fn generation(bytes: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut good = bytes.len() == 65 && bytes[64] == 10;
+    if good { for i in 0usize..64 { if !cert_text::is_digit(bytes[i]) && (bytes[i] < 97 || bytes[i] > 102) { good = false; } } }
+    if good { return copy(&bytes[0..64]); }
+    put(&mut problem,b"invalid target/release generation digest");
+    vec_new()
+}
+
+/// Whether the store may remove an entry with this name.
+pub fn is_generation(name: &[u8]) -> bool {
+    if name.len() == 64 {
+        for i in 0usize..64 { if !cert_text::is_digit(name[i]) && (name[i] < 97 || name[i] > 102) { return false; } }
+        return true;
+    }
+    if name.len() < 10 || std::byte_index::compare(&name[0..9],b"previous-") != 0 { return false; }
+    for i in 9usize..name.len() { if !cert_text::is_digit(name[i]) { return false; } }
+    true
+}
+
+pub fn is_retired(name: &[u8]) -> bool {
+    name.len() > 9 && std::bytes::equal(&name[0..9],&RETIRED) && is_generation(&name[9..name.len()])
+}

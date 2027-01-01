@@ -1,0 +1,139 @@
+use element::Kind;
+use std::bytes::equal;
+use std::byte_writer::put;
+
+fn rejects(k: Kind, graph: bool, doc: &[u8]) -> bool uses alloc {
+    let outcome = inputs::load(k,graph,&doc,true);
+    match outcome { Some(_) => false, None => true, }
+}
+
+fn sequences() -> Option<()> uses alloc {
+    let signed = element::kind(b"i16")?;
+    let raw = b"[[],[-32768,0,32767],[-32768,0,32767],[0,-32768,32767]]";
+    let t = inputs::load(signed,false,&raw,true)?;
+    assert t.width == 16 && t.ends.len() == 4 && t.rows.len() == 64;
+    assert t.ends[0] == 0 && t.ends[1] == 3 && t.ends[2] == 6 && t.ends[3] == 9;
+    assert t.src.len() == 0 && t.dst.len() == 0 && t.edge_ends.len() == 0 && t.roots.len() == 0;
+    for j in 0usize..16 {
+        assert t.rows[j] == 0;
+        assert t.rows[16+j] == t.rows[32+j];
+    }
+    let row = [3i64,-32768,32767,-32768,32767,2,-1,2,0,2,0,2,0,2,1,1];
+    for j in 0usize..16 { assert t.rows[16+j] as% i64 == row[j]; }
+    assert t.rows[56] == 1 && t.values[7] == -32768;
+    let simple = inputs::load(signed,false,&raw,false)?;
+    assert simple.width == 7 && simple.rows.len() == 28;
+    assert equal(&simple.input_digest,&t.input_digest);
+    for i in 0usize..4 {
+        for j in 0usize..7 { assert simple.rows[i*7+j] == t.rows[i*16+j]; }
+    }
+
+    let bit = element::kind(b"bool")?;
+    let a = inputs::load(bit,false,b" [ [true,false], [false] ] ",true)?;
+    let b = inputs::load(bit,false,b"[[1,0],[0]]",true)?;
+    assert a.rows.len() == 32 && b.rows.len() == 32;
+    for i in 0usize..32 { assert a.rows[i] == b.rows[i]; }
+    assert !equal(&a.input_digest,&b.input_digest);
+    assert rejects(bit,false,b"[[],[2]]");
+    assert rejects(signed,false,b"[[],[false]]");
+    assert rejects(signed,false,b"[[],[32768]]");
+    assert rejects(signed,false,b"[[],[-32769]]");
+    assert rejects(signed,false,b"[[],[-0]]");
+    assert rejects(signed,false,b"[[],[1.0]]");
+    assert rejects(signed,false,b"[[]]");
+    assert rejects(signed,false,b"[[1],[]]0");
+
+    let wide = element::kind(b"u32")?;
+    let w = inputs::load(wide,false,b"[[],[4294967295,0]]",true)?;
+    assert w.width == 15 && w.rows[19] == 4294967295;
+    // No sum column for a 32-bit element. Rises and drops start at six.
+    assert w.rows[21] == 0 && w.rows[22] == 1;
+    assert rejects(wide,false,b"[[],[4294967296]]");
+    assert rejects(wide,false,b"[[],[-1]]");
+    Some(())
+}
+
+#[test]
+fn sequences_keep_arguments_and_the_original_input_identity() uses alloc {
+    assert sequences() == Some(());
+}
+
+fn graphs() -> Option<()> uses alloc {
+    let signed = element::kind(b"i8")?;
+    let raw = b"[{\"root\":1,\"edges\":[[1,0],[1,0],[1,1],[2,1],[0,2]],\"nodes\":[-7,3,2]},{\"n\\u006fdes\":[-128],\"root\":0,\"edges\":[]}]";
+    let sorted = b"[{\"edges\":[[1,0],[1,0],[1,1],[2,1],[0,2]],\"nodes\":[-7,3,2],\"root\":1},{\"edges\":[],\"nodes\":[-128],\"root\":0}]";
+    let digest = std::makoto_digest::v1(b"source",&sorted)?;
+    let g = inputs::load(signed,true,&raw,false)?;
+    assert equal(&g.input_digest,&digest);
+    assert g.width == 8 && g.rows.len() == 16 && g.ends[0] == 3 && g.ends[1] == 4;
+    assert g.roots[0] == 1 && g.roots[1] == 0 && g.edge_ends[0] == 5 && g.edge_ends[1] == 5;
+    assert g.src[0] == 1 && g.dst[0] == 0 && g.src[1] == 1 && g.dst[1] == 0;
+    let row = [3i64,5,3,3,2,1,-11,5,1,0,-128,0,0,0,0,0];
+    for j in 0usize..16 { assert g.rows[j] as% i64 == row[j]; }
+    let wide = element::kind(b"i32")?;
+    let w = inputs::load(wide,true,&raw,true)?;
+    assert w.width == 6 && w.rows.len() == 12;
+    assert equal(&w.input_digest,&digest);
+    for i in 0usize..2 {
+        for j in 0usize..6 { assert w.rows[6*i+j] == g.rows[8*i+j]; }
+    }
+    Some(())
+}
+
+#[test]
+fn directed_loops_parallel_edges_and_sorted_graph_keys() uses alloc {
+    assert graphs() == Some(());
+}
+
+fn malformed(doc: &[u8]) -> bool uses alloc {
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[{\"nodes\":[0],\"root\":0,\"edges\":[]},");
+    put(&mut out,&doc);
+    put(&mut out,b"]");
+    let data = std::byte_writer::finish(out);
+    match data {
+        Some(raw) => {
+            let kind = element::kind(b"u8");
+            match kind { Some(k) => rejects(k,true,&raw), None => false, }
+        },
+        None => false,
+    }
+}
+
+#[test]
+fn a_malformed_later_graph_refuses_the_whole_input() uses alloc {
+    assert malformed(b"{\"root\":0,\"nodes\":[],\"edges\":[]}");
+    assert malformed(b"{\"root\":1,\"nodes\":[2],\"edges\":[]}");
+    assert malformed(b"{\"root\":0,\"nodes\":[2],\"edges\":[[0,1]]}");
+    assert malformed(b"{\"root\":0,\"nodes\":[2],\"edges\":[[0,0,0]]}");
+    assert malformed(b"{\"root\":0,\"nodes\":[2],\"edges\":[[0]]}");
+    assert malformed(b"{\"root\":0,\"nodes\":[2],\"edges\":[],\"extra\":1}");
+    assert malformed(b"{\"root\":0,\"nodes\":[2],\"r\\u006fot\":0}");
+}
+
+fn limits() -> Option<()> uses alloc {
+    let k = element::kind(b"i8")?;
+    let tiny = inputs::generated(k,false,1,false);
+    match tiny { Some(_) => { return None; }, None => {}, }
+    let many = inputs::generated(k,true,4097,false);
+    match many { Some(_) => { return None; }, None => {}, }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[[],[0");
+    for i in 0usize..4096 { put(&mut out,b",0"); }
+    put(&mut out,b"]]");
+    let too_long = std::byte_writer::finish(out)?;
+    assert rejects(k,false,&too_long);
+
+    // Lock the original draw order, including the singleton graph's
+    // root draw and the two forced endpoint rows of the sequence panel.
+    let g = inputs::generated(k,true,32,true)?;
+    assert equal(&g.input_digest,b"sha256:65424cb567e9b23fa8810649981de73bff5f05c3f59f2f84077d426f5e43fbcd");
+    let s = inputs::generated(k,false,24,true)?;
+    assert equal(&s.input_digest,b"sha256:7e3d250b5af79bbda4ed5e275ef56e9ab85f3166cfd1ce17302ee73f5bee1e8f");
+    Some(())
+}
+
+#[test]
+fn generated_panels_and_size_limits() uses alloc {
+    assert limits() == Some(());
+}

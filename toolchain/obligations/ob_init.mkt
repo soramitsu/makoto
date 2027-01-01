@@ -1,0 +1,356 @@
+// Which locals are certainly initialized when a loop head is entered again.
+//
+// A mask is a table of one cell for each local: 0 unchanged, 1 initialized,
+// 2 moved out on some path. Only a local that no path moves out keeps an
+// arbitrary value at a loop cut.
+use core_ids::ARG_VALUE;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_LET;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTLET_DST;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::OPERAND_MOVE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_SOME;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_UNBOX;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSPAWN_DST;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_DST;
+use core_ids::STMT_KIND;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_render::FUEL;
+use ob_term::push;
+use ob_world::World;
+use ob_world::copy_table;
+use ob_world::shape;
+use ob_world::table;
+
+const GENERATED: u64 = 1;
+const KILLED: u64 = 2;
+
+// Masks at the jumps out of a block: kind, depth and mask, three cells each.
+struct Jumps { list: Vec<u64> }
+const JUMP_BREAK: u64 = 0;
+const JUMP_CONTINUE: u64 = 1;
+
+#[derive(Copy)]
+struct Round { pre: usize, exit: usize }
+
+fn then(w: &mut World, size: usize, mask: usize, next: usize) {
+    for i in 0usize..size { if w.heap[next+i] != 0 { w.heap[mask+i] = w.heap[next+i]; } }
+}
+fn meet(w: &mut World, size: usize, mask: usize, other: usize) {
+    for i in 0usize..size {
+        let a = w.heap[mask+i];
+        let b = w.heap[other+i];
+        if a == KILLED || b == KILLED { w.heap[mask+i] = KILLED; }
+        else if a == GENERATED && b == GENERATED { w.heap[mask+i] = GENERATED; }
+        else { w.heap[mask+i] = 0; }
+    }
+}
+
+fn jump(w: &mut World, size: usize, jumps: &mut Jumps, kind: u64, depth: u64, mask: usize) uses alloc {
+    let own = copy_table(&mut w,mask,size);
+    let mut i = 0usize;
+    while i < jumps.list.len() {
+        if jumps.list[i] == kind && jumps.list[i+1] == depth {
+            let at = jumps.list[i+2] as usize;
+            meet(&mut w,size,at,own);
+            return;
+        }
+        i += 3;
+    }
+    push(&mut jumps.list,kind);
+    push(&mut jumps.list,depth);
+    push(&mut jumps.list,own as u64);
+}
+
+fn jump_mask(jumps: &Jumps, kind: u64) -> usize {
+    let mut i = 0usize;
+    while i < jumps.list.len() {
+        if jumps.list[i] == kind && jumps.list[i+1] == 0 { return jumps.list[i+2] as usize; }
+        i += 3;
+    }
+    0
+}
+
+// One round of a loop. `exit` is 0 when the loop never ends normally.
+fn summarize(w: &mut World, size: usize, head: u64, body: u64, jumps: &mut Jumps, fuel: usize) -> Round uses alloc decreases fuel {
+    let mask = table(&mut w,size);
+    let empty = table(&mut w,size);
+    if fuel == 0 { too_deep(&mut w); return Round { pre: empty, exit: 0 }; }
+    if flow(&mut w,size,head,mask,&mut jumps,fuel-1) {
+        let after = copy_table(&mut w,mask,size);
+        if flow(&mut w,size,body,mask,&mut jumps,fuel-1) { jump(&mut w,size,&mut jumps,JUMP_CONTINUE,0,mask); }
+        jump(&mut w,size,&mut jumps,JUMP_BREAK,0,after);
+    }
+    let back = jump_mask(&jumps,JUMP_CONTINUE);
+    if back != 0 { meet(&mut w,size,empty,back); }
+    Round { pre: empty, exit: jump_mask(&jumps,JUMP_BREAK) }
+}
+
+pub fn pre_head(w: &mut World, size: usize, head: u64, body: u64) -> usize uses alloc {
+    let mut jumps = Jumps { list: vec_new() };
+    let r = summarize(&mut w,size,head,body,&mut jumps,FUEL);
+    r.pre
+}
+
+pub fn keeps(w: &World, mask: usize, l: u64) -> bool { w.heap[mask+(l as usize)] != KILLED }
+
+fn moved(w: &mut World, mask: usize, o: u64) {
+    if tag(&w.p,o) == OPERAND_MOVE { let l = payload(&w.p,o) as usize; w.heap[mask+l] = KILLED; }
+}
+fn gains(w: &mut World, mask: usize, l: u64) { w.heap[mask+(l as usize)] = GENERATED; }
+
+// The operands of a right-hand side.
+pub fn rvalue_operands(p: &Image, rv: u64, out: &mut Vec<u64>) uses alloc {
+    let k = tag(&p,rv);
+    let v = payload(&p,rv);
+    if k == RVALUE_USE || k == RVALUE_COERCE || k == RVALUE_SOME || k == RVALUE_UNBOX || k == RVALUE_UNPACK { push(&mut out,v); }
+    if k == RVALUE_UNARY { push(&mut out,get(&p,v,RVUNARY_ARG)); }
+    if k == RVALUE_CAST { push(&mut out,get(&p,v,RVCAST_ARG)); }
+    if k == RVALUE_BINARY { push(&mut out,get(&p,v,RVBINARY_LHS)); push(&mut out,get(&p,v,RVBINARY_RHS)); }
+    if k == RVALUE_REPEAT { push(&mut out,get(&p,v,RVREPEAT_ELEM)); }
+    let mut list = 0u64;
+    if k == RVALUE_STRUCT { list = get(&p,v,RVSTRUCT_FIELDS); }
+    if k == RVALUE_ARRAY { list = v; }
+    if k == RVALUE_VARIANT { list = get(&p,v,RVVARIANT_FIELDS); }
+    if list != 0 { for i in 0usize..len(&p,list) { push(&mut out,item(&p,list,i)); } }
+}
+
+fn args_moved(w: &mut World, mask: usize, args: u64) {
+    for i in 0usize..len(&w.p,args) {
+        let a = item(&w.p,args,i);
+        if tag(&w.p,a) == ARG_VALUE { let o = payload(&w.p,a); moved(&mut w,mask,o); }
+    }
+}
+
+// A step that is not seen may be the one that moves a local out, so every
+// limit here refuses the program.
+fn too_deep(w: &mut World) uses alloc { shape(&mut w,0,b"a loop that nests too deep"); }
+
+fn ghost_step(w: &mut World, size: usize, node: u64, mask: usize, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { too_deep(&mut w); return; }
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    if k == GHOSTKIND_LET { let l = get(&w.p,v,GHOSTLET_DST); gains(&mut w,mask,l); }
+    if k == GHOSTKIND_IF {
+        let other = copy_table(&mut w,mask,size);
+        let yes = get(&w.p,v,GHOSTIF_THEN_STEPS);
+        let no = get(&w.p,v,GHOSTIF_ELSE_STEPS);
+        ghosts(&mut w,size,yes,mask,fuel-1);
+        ghosts(&mut w,size,no,other,fuel-1);
+        meet(&mut w,size,mask,other);
+    }
+    if k == GHOSTKIND_MATCH {
+        let arms = get(&w.p,v,GHOSTMATCH_ARMS);
+        let start = copy_table(&mut w,mask,size);
+        for i in 0usize..len(&w.p,arms) {
+            let steps = get(&w.p,item(&w.p,arms,i),GHOSTARM_STEPS);
+            if i == 0 { ghosts(&mut w,size,steps,mask,fuel-1); continue; }
+            let own = copy_table(&mut w,start,size);
+            ghosts(&mut w,size,steps,own,fuel-1);
+            meet(&mut w,size,mask,own);
+        }
+    }
+}
+fn ghosts(w: &mut World, size: usize, steps: u64, mask: usize, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { too_deep(&mut w); return; }
+    for i in 0usize..len(&w.p,steps) { let g = get(&w.p,item(&w.p,steps,i),GHOSTSTMT_KIND); ghost_step(&mut w,size,g,mask,fuel-1); }
+}
+
+// Run a block over a mask. False when the block never completes normally.
+fn flow(w: &mut World, size: usize, block: u64, mask: usize, jumps: &mut Jumps, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { too_deep(&mut w); return false; }
+    for n in 0usize..len(&w.p,block) {
+        let s = item(&w.p,block,n);
+        let node = get(&w.p,s,STMT_KIND);
+        let k = tag(&w.p,node);
+        let v = payload(&w.p,node);
+        if k == STMTKIND_RETURN || k == STMTKIND_UNREACHABLE { return false; }
+        if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
+            let depth = get(&w.p,v,LOOPJUMP_DEPTH);
+            let kind = if k == STMTKIND_BREAK { JUMP_BREAK } else { JUMP_CONTINUE };
+            jump(&mut w,size,&mut jumps,kind,depth,mask);
+            return false;
+        }
+        if k == STMTKIND_LET {
+            let mut ops: Vec<u64> = vec_new();
+            rvalue_operands(&w.p,get(&w.p,v,STMTLET_RV),&mut ops);
+            for i in 0usize..ops.len() { moved(&mut w,mask,ops[i]); }
+            let l = get(&w.p,v,STMTLET_DST);
+            gains(&mut w,mask,l);
+        }
+        if k == STMTKIND_BOUNDSCHECK {
+            let o = get(&w.p,v,STMTBOUNDSCHECK_INDEX);
+            let l = get(&w.p,v,STMTBOUNDSCHECK_DST);
+            moved(&mut w,mask,o);
+            gains(&mut w,mask,l);
+        }
+        if k == STMTKIND_ASSIGN {
+            let o = get(&w.p,v,STMTASSIGN_SRC);
+            let pl = get(&w.p,v,STMTASSIGN_PLACE);
+            moved(&mut w,mask,o);
+            if len(&w.p,get(&w.p,pl,PLACE_PROJ)) == 0 { let l = get(&w.p,pl,PLACE_LOCAL); gains(&mut w,mask,l); }
+        }
+        if k == STMTKIND_CALL {
+            let args = get(&w.p,v,STMTCALL_ARGS);
+            let d = get(&w.p,v,STMTCALL_DST);
+            args_moved(&mut w,mask,args);
+            if d != 0 { gains(&mut w,mask,d-1); }
+        }
+        if k == STMTKIND_WITHLOCK {
+            let args = get(&w.p,v,STMTWITHLOCK_ARGS);
+            let d = get(&w.p,v,STMTWITHLOCK_DST);
+            args_moved(&mut w,mask,args);
+            if d != 0 { gains(&mut w,mask,d-1); }
+        }
+        if k == STMTKIND_SPAWN {
+            let args = get(&w.p,v,STMTSPAWN_ARGS);
+            for i in 0usize..len(&w.p,args) { let o = item(&w.p,args,i); moved(&mut w,mask,o); }
+            let d = get(&w.p,v,STMTSPAWN_DST);
+            gains(&mut w,mask,d);
+        }
+        if k == STMTKIND_RANGECHECK {
+            let lo = get(&w.p,v,STMTRANGECHECK_LO);
+            let hi = get(&w.p,v,STMTRANGECHECK_HI);
+            let a = get(&w.p,v,STMTRANGECHECK_LO_DST);
+            let b = get(&w.p,v,STMTRANGECHECK_HI_DST);
+            moved(&mut w,mask,lo);
+            moved(&mut w,mask,hi);
+            gains(&mut w,mask,a);
+            gains(&mut w,mask,b);
+        }
+        if k == STMTKIND_DROP {
+            let pl = get(&w.p,v,STMTDROP_PLACE);
+            if len(&w.p,get(&w.p,pl,PLACE_PROJ)) == 0 { let l = get(&w.p,pl,PLACE_LOCAL) as usize; w.heap[mask+l] = KILLED; }
+        }
+        if k == STMTKIND_GHOST { ghost_step(&mut w,size,v,mask,fuel-1); }
+        if k == STMTKIND_IF {
+            let other = copy_table(&mut w,mask,size);
+            let yes = get(&w.p,v,STMTIF_THEN_BLOCK);
+            let no = get(&w.p,v,STMTIF_ELSE_BLOCK);
+            let a = flow(&mut w,size,yes,mask,&mut jumps,fuel-1);
+            let b = flow(&mut w,size,no,other,&mut jumps,fuel-1);
+            if !a && !b { return false; }
+            if a && b { meet(&mut w,size,mask,other); }
+            if !a { copy_into(&mut w,size,mask,other); }
+        }
+        if k == STMTKIND_SWITCH {
+            let o = get(&w.p,v,STMTSWITCH_SCRUTINEE);
+            let arms = get(&w.p,v,STMTSWITCH_ARMS);
+            moved(&mut w,mask,o);
+            let start = copy_table(&mut w,mask,size);
+            let mut any = false;
+            for i in 0usize..len(&w.p,arms) {
+                let arm = item(&w.p,arms,i);
+                let own = copy_table(&mut w,start,size);
+                let pat = get(&w.p,arm,SWITCHARM_PATTERN);
+                let pv = payload(&w.p,pat);
+                if tag(&w.p,pat) == PATTERN_SOME && pv != 0 { gains(&mut w,own,pv-1); }
+                if tag(&w.p,pat) == PATTERN_BIND {
+                    let binds = get(&w.p,pv,PATTERNBIND_BINDS);
+                    for j in 0usize..len(&w.p,binds) { let l = item(&w.p,binds,j); if l != 0 { gains(&mut w,own,l-1); } }
+                }
+                let body = get(&w.p,arm,SWITCHARM_BODY);
+                if flow(&mut w,size,body,own,&mut jumps,fuel-1) {
+                    if any { meet(&mut w,size,mask,own); } else { copy_into(&mut w,size,mask,own); }
+                    any = true;
+                }
+            }
+            if !any { return false; }
+        }
+        if k == STMTKIND_WHILE {
+            let mut inner = Jumps { list: vec_new() };
+            let head = get(&w.p,v,STMTWHILE_HEAD);
+            let body = get(&w.p,v,STMTWHILE_BODY);
+            let r = summarize(&mut w,size,head,body,&mut inner,fuel-1);
+            then(&mut w,size,mask,r.pre);
+            let mut i = 0usize;
+            while i < inner.list.len() {
+                if inner.list[i+1] > 0 {
+                    let out = copy_table(&mut w,mask,size);
+                    then(&mut w,size,out,inner.list[i+2] as usize);
+                    jump(&mut w,size,&mut jumps,inner.list[i],inner.list[i+1]-1,out);
+                }
+                i += 3;
+            }
+            if r.exit == 0 { return false; }
+            then(&mut w,size,mask,r.exit);
+        }
+    }
+    true
+}
+
+fn copy_into(w: &mut World, size: usize, to: usize, from: usize) {
+    for i in 0usize..size { w.heap[to+i] = w.heap[from+i]; }
+}

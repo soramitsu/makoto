@@ -1,0 +1,602 @@
+// Plan lazy reuse of deterministic byte predicates on the stable input of
+// an activation. Calls keep their control flow. A memo is inherited only by
+// forwarding the same immutable bytes, under a key that accounts for every
+// other executable argument.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::push;
+use cg_unit::zeros;
+use cg_memo::Reuse;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_USE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+
+// ---- Keys ------------------------------------------------------------------
+
+const LENGTH: u64 = 0;
+const INT: u64 = 1;
+const BOOL: u64 = 2;
+
+// A memo is a root slot, a predicate and its scalar arguments, four words
+// each: the kind, the integer type and the value with its sign bit flipped.
+struct Analysis {
+    root: Vec<u64>,
+    predicate: Vec<u64>,
+    first: Vec<u64>,
+    size: Vec<u64>,
+    words: Vec<u64>,
+    // The results per function: a candidate flag and its demands.
+    candidate: Vec<u64>,
+    demand_start: Vec<u64>,
+    demand_end: Vec<u64>,
+    demands: Vec<u64>,
+    // Caller, site, callee, direct memo plus one, and a range of roots.
+    edges: Vec<u64>,
+    // Formal of the callee, root in the caller and its array length plus one.
+    roots: Vec<u64>,
+    looping: bool,
+    // The function in progress: its definitions and its stable byte inputs,
+    // 1 for a slice and the length plus two for an array.
+    index: u64,
+    defs: Vec<u64>,
+    stable: Vec<u64>,
+}
+
+fn same_words(a: &Analysis, slot: usize, words: &[u64]) -> bool {
+    if a.size[slot] as usize != words.len() { return false; }
+    let from = a.first[slot] as usize;
+    for i in 0usize..words.len() { if a.words[from+i] != words[i] { return false; } }
+    true
+}
+
+fn intern(a: &mut Analysis, root: u64, predicate: u64, words: &[u64]) -> u64 uses alloc {
+    for i in 0usize..a.root.len() {
+        if a.root[i] == root && a.predicate[i] == predicate && same_words(&a,i,&words) { return i as u64; }
+    }
+    let id = a.root.len() as u64;
+    push(&mut a.root,root);
+    push(&mut a.predicate,predicate);
+    let from = a.words.len() as u64;
+    push(&mut a.first,from);
+    push(&mut a.size,words.len() as u64);
+    for i in 0usize..words.len() { push(&mut a.words,words[i]); }
+    id
+}
+
+// Use the same memo for the length and for the known length of an array.
+fn keyed(a: &mut Analysis, root: u64, extent: u64, predicate: u64, words: &[u64]) -> u64 uses alloc {
+    let mut key: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < words.len() {
+        if extent != 0 && words[i] == LENGTH {
+            push(&mut key,INT);
+            push(&mut key,INTTY_USIZE);
+            push(&mut key,9223372036854775808);
+            push(&mut key,extent-1);
+        } else { for j in 0usize..4 { push(&mut key,words[i+j]); } }
+        i += 4;
+    }
+    intern(&mut a,root,predicate,&key)
+}
+
+fn slot_words(a: &Analysis, slot: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let from = a.first[slot] as usize;
+    for i in 0usize..a.size[slot] as usize { push(&mut out,a.words[from+i]); }
+    out
+}
+
+// The memo of the caller plus one that a memo of the callee denotes, or 0.
+fn mapped(a: &mut Analysis, edge: usize, slot: u64) -> u64 uses alloc {
+    let k = slot as usize;
+    let root = a.root[k];
+    let mut i = a.edges[edge+4] as usize;
+    let stop = a.edges[edge+5] as usize;
+    while i < stop {
+        if a.roots[i] == root {
+            let words = slot_words(&a,k);
+            let to = a.roots[i+1];
+            let extent = a.roots[i+2];
+            let predicate = a.predicate[k];
+            return keyed(&mut a,to,extent,predicate,&words)+1;
+        }
+        i += 3;
+    }
+    0
+}
+
+// Memos in the order of their root, predicate and scalars.
+fn before(a: &Analysis, x: u64, y: u64) -> bool {
+    let i = x as usize;
+    let j = y as usize;
+    if a.root[i] != a.root[j] { return a.root[i] < a.root[j]; }
+    if a.predicate[i] != a.predicate[j] { return a.predicate[i] < a.predicate[j]; }
+    let n = a.size[i];
+    let m = a.size[j];
+    let mut k = 0u64;
+    while k < n && k < m {
+        let v = a.words[(a.first[i]+k) as usize];
+        let w = a.words[(a.first[j]+k) as usize];
+        if v != w { return v < w; }
+        k += 1;
+    }
+    n < m
+}
+
+// ---- Counts ----------------------------------------------------------------
+
+// Evaluations of each memo on one path, saturated at two, as pairs.
+fn add(counts: &mut Vec<u64>, slot: u64, n: u64, sequential: bool) uses alloc {
+    let mut i = 0usize;
+    while i < counts.len() {
+        if counts[i] == slot {
+            let sum = if sequential { counts[i+1]+n } else { if counts[i+1] > n { counts[i+1] } else { n } };
+            counts[i+1] = if sum > 2 { 2 } else { sum };
+            return;
+        }
+        i += 2;
+    }
+    push(&mut counts,slot);
+    push(&mut counts,n);
+}
+fn combine(counts: &mut Vec<u64>, other: &[u64], sequential: bool) uses alloc {
+    let mut i = 0usize;
+    while i < other.len() { add(&mut counts,other[i],other[i+1],sequential); i += 2; }
+}
+
+// Early returns stay apart from continuing paths. A call on a branch that
+// returns must not justify a memo for a later call.
+struct Paths { live: bool, finished: bool, l: Vec<u64>, f: Vec<u64> }
+
+fn paths(live: bool) -> Paths uses alloc { Paths { live: live, finished: false, l: vec_new(), f: vec_new() } }
+
+fn append(a: &mut Paths, next: &Paths) uses alloc {
+    if !a.live { return; }
+    if next.finished {
+        let mut path: Vec<u64> = vec_new();
+        combine(&mut path,&a.l,true);
+        combine(&mut path,&next.f,true);
+        combine(&mut a.f,&path,false);
+        a.finished = true;
+    }
+    a.live = next.live;
+    if next.live { combine(&mut a.l,&next.l,true); } else { cg_text::cut(&mut a.l,0); }
+}
+
+fn alternative(a: &mut Paths, other: &Paths) uses alloc {
+    if other.live { combine(&mut a.l,&other.l,false); a.live = true; }
+    if other.finished { combine(&mut a.f,&other.f,false); a.finished = true; }
+}
+
+// ---- One function ----------------------------------------------------------
+
+fn is_bytes(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_INT && payload(&p,ty) == INTTY_U8 }
+fn is_byte_slice(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_SLICE && is_bytes(&p,payload(&p,ty)) }
+// The length plus one of a byte array type, or 0.
+fn byte_array(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != TY_ARRAY || !is_bytes(&p,get(&p,payload(&p,ty),ARRAYTY_0)) { return 0; }
+    get(&p,payload(&p,ty),ARRAYTY_1)+1
+}
+
+fn is_predicate(p: &Image, f: u64) -> bool {
+    if tag(&p,get(&p,f,FUNC_RET)) != TY_BOOL || cg_core::effects(&p,f) != 0 || !cg_core::has_body(&p,f) { return false; }
+    let mut slices = 0u64;
+    for i in 0usize..cg_core::param_count(&p,f) {
+        let mode = cg_core::param_mode(&p,f,i);
+        let ty = cg_core::local_type(&p,f,cg_core::param_local(&p,f,i));
+        if mode == PARAMMODE_GHOST { continue; }
+        if mode == PARAMMODE_REF && is_byte_slice(&p,ty) { slices += 1; }
+        else if mode != PARAMMODE_VALUE || (tag(&p,ty) != TY_INT && tag(&p,ty) != TY_BOOL) { return false; }
+    }
+    slices == 1
+}
+
+// A slice formal cannot be rebound, so one immutable length always denotes
+// the same value, also when a loop computes it.
+fn prepare(p: &Image, a: &mut Analysis, f: u64) uses alloc {
+    let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+    let defs = cg_const::producers(&p,f,&flat);
+    let mut stable: Vec<u64> = vec_new();
+    zeros(&mut stable,cg_core::local_count(&p,f));
+    for i in 0usize..cg_core::param_count(&p,f) {
+        let id = cg_core::param_local(&p,f,i);
+        if defs[id as usize] != cg_const::UNWRITTEN { continue; }
+        let ty = cg_core::local_type(&p,f,id);
+        let mode = cg_core::param_mode(&p,f,i);
+        let n = byte_array(&p,ty);
+        if mode == PARAMMODE_REF && is_byte_slice(&p,ty) { stable[id as usize] = 1; }
+        else if n != 0 && (mode == PARAMMODE_REF || mode == PARAMMODE_VALUE) { stable[id as usize] = n+1; }
+    }
+    // One initialization at the top level fixes the bytes for the whole
+    // activation. A store or an exclusive loan disqualifies the array.
+    let list = cg_core::body(&p,f);
+    for i in 0usize..len(&p,list) {
+        let s = item(&p,list,i);
+        if cg_core::kind(&p,s) != STMTKIND_LET { continue; }
+        let id = cg_core::dst(&p,s);
+        let n = byte_array(&p,cg_core::local_type(&p,f,id));
+        if n != 0 && cg_const::definition(&defs,id) != 0 { stable[id as usize] = n+1; }
+    }
+    a.defs = defs;
+    a.stable = stable;
+}
+
+// Append the four words of a scalar argument, or return false.
+fn scalar(p: &Image, a: &Analysis, o: u64, root: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    let mut value = o;
+    let mut left = a.defs.len()+1;
+    while left > 0 {
+        left -= 1;
+        if cg_core::is_const(&p,value) {
+            let c = payload(&p,value);
+            if tag(&p,c) == CONSTVAL_BOOL {
+                push(&mut out,BOOL);
+                push(&mut out,payload(&p,c));
+                push(&mut out,0);
+                push(&mut out,0);
+                return true;
+            }
+            match cg_core::int_value(&p,value) {
+                Some(n) => {
+                    let word = n as% u128;
+                    push(&mut out,INT);
+                    push(&mut out,cg_core::int_type(&p,value));
+                    push(&mut out,((word >> 64) as u64) ^ 9223372036854775808);
+                    push(&mut out,word as% u64);
+                    return true;
+                },
+                None => { return false; },
+            }
+        }
+        if !cg_core::is_copy(&p,value) { return false; }
+        let s = cg_const::definition(&a.defs,payload(&p,value));
+        if s == 0 { return false; }
+        if cg_core::is_let(&p,s-1,RVALUE_USE) { value = cg_core::rv(&p,s-1); continue; }
+        if !cg_core::is_let(&p,s-1,RVALUE_LEN) || !cg_core::is_root(&p,cg_core::rv(&p,s-1),root) { return false; }
+        push(&mut out,LENGTH);
+        push(&mut out,0);
+        push(&mut out,0);
+        push(&mut out,0);
+        return true;
+    }
+    false
+}
+
+fn stable_place(p: &Image, a: &Analysis, place: u64) -> u64 {
+    if !cg_core::is_whole(&p,place) { return 0; }
+    a.stable[cg_core::place_local(&p,place) as usize]
+}
+
+// The memo plus one of a direct predicate call, or 0.
+fn direct(p: &Image, a: &mut Analysis, id: u64, args: u64) -> u64 uses alloc {
+    let mut root = 0u64;
+    let mut form = 0u64;
+    for i in 0usize..len(&p,args) {
+        let arg = item(&p,args,i);
+        if tag(&p,arg) != ARG_SHARED { continue; }
+        form = stable_place(&p,&a,payload(&p,arg));
+        if form != 0 { root = cg_core::place_local(&p,payload(&p,arg)); break; }
+    }
+    if form == 0 { return 0; }
+    let mut words: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,args) {
+        let arg = item(&p,args,i);
+        if tag(&p,arg) == ARG_SHARED && cg_core::is_root(&p,payload(&p,arg),root) { continue; }
+        if tag(&p,arg) != ARG_VALUE { return 0; }
+        let known = scalar(&p,&a,payload(&p,arg),root,&mut words);
+        if !known { return 0; }
+    }
+    keyed(&mut a,root,form-1,id,&words)+1
+}
+
+fn call_paths(p: &Image, a: &mut Analysis, s: u64) -> Paths uses alloc {
+    let id = cg_core::callee(&p,s);
+    let args = cg_core::args(&p,s);
+    let callee = cg_core::func(&p,id);
+    let edge = a.edges.len();
+    let index = a.index;
+    push(&mut a.edges,index);
+    push(&mut a.edges,cg_core::site(&p,s));
+    push(&mut a.edges,id);
+    push(&mut a.edges,0);
+    let from = a.roots.len() as u64;
+    push(&mut a.edges,from);
+    let real = cg_core::real_params(&p,callee);
+    for i in 0usize..len(&p,args) {
+        if i >= real { break; }
+        let at = cg_core::real_param(&p,callee,i);
+        let mode = cg_core::param_mode(&p,callee,at);
+        let arg = item(&p,args,i);
+        let mut root = 0u64;
+        let mut form = 0u64;
+        if mode == PARAMMODE_REF && tag(&p,arg) == ARG_SHARED {
+            form = stable_place(&p,&a,payload(&p,arg));
+            root = cg_core::place_local(&p,payload(&p,arg));
+        } else if mode == PARAMMODE_VALUE && tag(&p,arg) == ARG_VALUE && cg_core::is_copy(&p,payload(&p,arg)) {
+            // A copy of a whole array has the same bytes.
+            root = payload(&p,payload(&p,arg));
+            form = a.stable[root as usize];
+            if form == 1 { form = 0; }
+        }
+        if form == 0 { continue; }
+        push(&mut a.roots,cg_core::param_local(&p,callee,at));
+        push(&mut a.roots,root);
+        push(&mut a.roots,form-1);
+    }
+    let stop = a.roots.len() as u64;
+    push(&mut a.edges,stop);
+    if a.candidate[id as usize] == 1 {
+        let memo = direct(&p,&mut a,id,args);
+        a.edges[edge+3] = memo;
+    }
+    let mut out = paths(true);
+    let mut i = a.demand_start[id as usize] as usize;
+    let end = a.demand_end[id as usize] as usize;
+    while i < end {
+        let slot = a.demands[i];
+        let n = a.demands[i+1];
+        let to = mapped(&mut a,edge,slot);
+        if to != 0 { add(&mut out.l,to-1,n,true); }
+        i += 2;
+    }
+    let own = a.edges[edge+3];
+    if own != 0 {
+        // The direct demand replaces an equal one of the callee.
+        let mut j = 0usize;
+        while j < out.l.len() && out.l[j] != own-1 { j += 2; }
+        if j < out.l.len() { out.l[j+1] = 1; } else { push(&mut out.l,own-1); push(&mut out.l,1); }
+    }
+    out
+}
+
+fn is_bool(p: &Image, o: u64, value: u64) -> bool {
+    cg_core::is_const(&p,o) && tag(&p,payload(&p,o)) == CONSTVAL_BOOL && payload(&p,payload(&p,o)) == value
+}
+
+fn block(p: &Image, a: &mut Analysis, list: u64, fuel: usize) -> Paths uses alloc decreases fuel {
+    let mut out = paths(true);
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) {
+        if !out.live { break; }
+        let s = item(&p,list,i);
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_CALL {
+            if cg_core::callee(&p,s) == a.index { continue; }
+            let next = call_paths(&p,&mut a,s);
+            append(&mut out,&next);
+        } else if k == STMTKIND_IF {
+            let r = cg_core::part(&p,s);
+            let c = get(&p,r,STMTIF_COND);
+            let yes = is_bool(&p,c,1);
+            let no = is_bool(&p,c,0);
+            let mut next = paths(false);
+            if !no {
+                let taken = block(&p,&mut a,get(&p,r,STMTIF_THEN_BLOCK),fuel-1);
+                alternative(&mut next,&taken);
+            }
+            if !yes {
+                let other = block(&p,&mut a,get(&p,r,STMTIF_ELSE_BLOCK),fuel-1);
+                alternative(&mut next,&other);
+            }
+            append(&mut out,&next);
+        } else if k == STMTKIND_SWITCH {
+            let arms = get(&p,cg_core::part(&p,s),STMTSWITCH_ARMS);
+            let mut next = paths(false);
+            for j in 0usize..len(&p,arms) {
+                let arm = block(&p,&mut a,get(&p,item(&p,arms,j),SWITCHARM_BODY),fuel-1);
+                alternative(&mut next,&arm);
+            }
+            append(&mut out,&next);
+        } else if k == STMTKIND_WHILE {
+            let mut test = block(&p,&mut a,cg_core::head(&p,s),fuel-1);
+            let c = cg_core::cond(&p,s);
+            let stops = is_bool(&p,c,0);
+            if !test.live || stops { append(&mut out,&test); continue; }
+            let iteration = block(&p,&mut a,cg_core::loop_body(&p,s),fuel-1);
+            // The back edge needs a head and a body that can fall through. A
+            // return can follow any number of complete iterations.
+            let mut exits = paths(true);
+            if iteration.live {
+                a.looping = true;
+                combine(&mut exits.l,&test.l,true);
+                combine(&mut exits.l,&iteration.l,true);
+                let mut j = 0usize;
+                while j < exits.l.len() { exits.l[j+1] = 2; j += 2; }
+            }
+            let forever = is_bool(&p,c,1);
+            let mut last = paths(!forever);
+            last.finished = iteration.finished;
+            combine(&mut last.f,&iteration.f,false);
+            append(&mut test,&last);
+            append(&mut exits,&test);
+            append(&mut out,&exits);
+        } else if k == STMTKIND_RETURN || k == STMTKIND_UNREACHABLE {
+            combine(&mut out.f,&out.l,false);
+            out.finished = true;
+            out.live = false;
+            break;
+        }
+    }
+    out
+}
+
+fn analyze_function(p: &Image, a: &mut Analysis, index: u64) uses alloc {
+    let f = cg_core::func(&p,index);
+    let from = a.demands.len() as u64;
+    a.demand_start[index as usize] = from;
+    a.demand_end[index as usize] = from;
+    if !cg_core::has_body(&p,f) { return; }
+    a.index = index;
+    a.looping = false;
+    prepare(&p,&mut a,f);
+    let mut all = block(&p,&mut a,cg_core::body(&p,f),4096);
+    if all.live { combine(&mut all.f,&all.l,false); }
+    for i in 0usize..all.f.len() { push(&mut a.demands,all.f[i]); }
+    let end = a.demands.len() as u64;
+    a.demand_end[index as usize] = end;
+    let shape = is_predicate(&p,f);
+    if a.looping && shape { a.candidate[index as usize] = 1; }
+}
+
+// Callees before their callers. Checked Core has no mutual recursion.
+fn callees_first(p: &Image) -> Vec<u64> uses alloc {
+    let count = cg_core::fn_count(&p);
+    let mut order: Vec<u64> = vec_new();
+    let mut seen: Vec<u64> = vec_new();
+    zeros(&mut seen,count);
+    let mut stack: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        push(&mut stack,i as u64);
+        while stack.len() > 0 {
+            let top = stack[stack.len()-1];
+            if seen[top as usize] != 0 {
+                cg_unit::pop(&mut stack);
+                if seen[top as usize] == 1 { seen[top as usize] = 2; push(&mut order,top); }
+                continue;
+            }
+            seen[top as usize] = 1;
+            let f = cg_core::func(&p,top);
+            if !cg_core::has_body(&p,f) { continue; }
+            let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+            for j in 0usize..flat.stmt.len() {
+                if !cg_core::is_call(&p,flat.stmt[j]) { continue; }
+                let id = cg_core::callee(&p,flat.stmt[j]);
+                if seen[id as usize] == 0 { push(&mut stack,id); }
+            }
+        }
+    }
+    order
+}
+
+pub fn analyze(p: &Image) -> Reuse uses alloc {
+    let count = cg_core::fn_count(&p);
+    let mut out = cg_memo::none();
+    let mut any = false;
+    for i in 0usize..count { if is_predicate(&p,cg_core::func(&p,i as u64)) { any = true; break; } }
+    if !any { return out; }
+    let mut a = Analysis {
+        root: vec_new(), predicate: vec_new(), first: vec_new(), size: vec_new(), words: vec_new(),
+        candidate: vec_new(), demand_start: vec_new(), demand_end: vec_new(), demands: vec_new(),
+        edges: vec_new(), roots: vec_new(), looping: false, index: 0, defs: vec_new(), stable: vec_new(),
+    };
+    zeros(&mut a.candidate,count);
+    zeros(&mut a.demand_start,count);
+    zeros(&mut a.demand_end,count);
+    let order = callees_first(&p);
+    for i in 0usize..order.len() { analyze_function(&p,&mut a,order[i]); }
+    // Pairs of a function and a memo that some path evaluates twice. A
+    // callee takes a memo only when an ancestor can reuse its result.
+    let mut active: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let mut j = a.demand_start[i] as usize;
+        while j < a.demand_end[i] as usize {
+            if a.demands[j+1] >= 2 { push(&mut active,i as u64); push(&mut active,a.demands[j]); }
+            j += 2;
+        }
+    }
+    let mut next = 0usize;
+    while next < active.len() {
+        let i = active[next];
+        let parent = active[next+1];
+        next += 2;
+        let mut e = 0usize;
+        while e < a.edges.len() {
+            if a.edges[e] == i {
+                let callee = a.edges[e+2];
+                let mut j = a.demand_start[callee as usize] as usize;
+                while j < a.demand_end[callee as usize] as usize {
+                    let child = a.demands[j];
+                    let to = mapped(&mut a,e,child);
+                    if to == parent+1 {
+                        let mut k = 0usize;
+                        while k < active.len() && !(active[k] == callee && active[k+1] == child) { k += 2; }
+                        if k >= active.len() { push(&mut active,callee); push(&mut active,child); }
+                    }
+                    j += 2;
+                }
+            }
+            e += 6;
+        }
+    }
+    for i in 0usize..count {
+        let from = out.slots.len();
+        push(&mut out.starts,from as u64);
+        let mut k = 0usize;
+        while k < active.len() {
+            if active[k] == i as u64 { push(&mut out.slots,active[k+1]); }
+            k += 2;
+        }
+        // Few functions have more than one memo.
+        for x in from..out.slots.len() {
+            for y in x+1..out.slots.len() {
+                if before(&a,out.slots[y],out.slots[x]) {
+                    let v = out.slots[x];
+                    out.slots[x] = out.slots[y];
+                    out.slots[y] = v;
+                }
+            }
+        }
+    }
+    let last = out.slots.len() as u64;
+    push(&mut out.starts,last);
+    let mut e = 0usize;
+    while e < a.edges.len() {
+        let caller = a.edges[e];
+        let callee = a.edges[e+2] as usize;
+        let own = a.edges[e+3];
+        let memo = if own == 0 { 0 } else { position(&out,caller,own-1) };
+        let from = out.forward.len() as u64;
+        for k in out.starts[callee] as usize..out.starts[callee+1] as usize {
+            let to = mapped(&mut a,e,out.slots[k]);
+            let slot = if to == 0 { 0 } else { position(&out,caller,to-1) };
+            push(&mut out.forward,slot);
+        }
+        let size = out.starts[callee+1]-out.starts[callee];
+        if memo != 0 || size != 0 {
+            push(&mut out.plans,caller);
+            push(&mut out.plans,a.edges[e+1]);
+            push(&mut out.plans,memo);
+            push(&mut out.plans,from);
+            push(&mut out.plans,size);
+        }
+        e += 6;
+    }
+    out
+}
+
+// The number plus one of a memo in its function, or 0.
+fn position(r: &Reuse, index: u64, slot: u64) -> u64 {
+    let from = r.starts[index as usize];
+    for k in from as usize..r.starts[(index as usize)+1] as usize { if r.slots[k] == slot { return (k as u64)-from+1; } }
+    0
+}

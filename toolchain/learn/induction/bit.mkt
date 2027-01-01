@@ -1,0 +1,286 @@
+// Visit both fields at each coarse resolution before paying for edge
+// scans or a finer grid. The two root cut lists survive all retries.
+use program::Step;
+use queries::Cache;
+use bit_state::Search;
+use cuts::Cuts;
+
+// The cache owns the teacher and charges every proposal. A cached label
+// with no bit still consumes an attempt. Only a fresh miss adds four.
+pub fn probe(c: &mut Cache, code: &[Step], w: usize, limit: usize, early_hit: bool) uses alloc {
+    if (w != 32 && w != 64) || queries::width(&c) != w { return; }
+    let widths = [w;2];
+    let mut s = bit_probe::start(&widths,limit,early_hit);
+    let mut row = [0u64;2];
+    while true {
+        let status = bit_probe::next(&mut s,&mut row);
+        if status == bank::FOUND { return; }
+        assert status == bank::OPEN;
+        let response = queries::bit(&mut c,&code,row[0],row[1]);
+        if response == 3 { return; }
+        let fresh = response >= 4;
+        let signal = response%4;
+        if signal == 0 { assert bit_probe::answer(&mut s,None,fresh); }
+        else { assert bit_probe::answer(&mut s,Some(signal == 2),fresh); }
+    }
+}
+
+// Retain the paired sweep as an independent reference for proposal order,
+// ordinary attempts, and the optional passes reserved before a retry.
+fn advance(s: &mut Search) -> bool {
+    if s.pass == bit_state::SPARSE {
+        s.pass = bit_state::MIDPOINTS;
+        s.depth = 4;
+    } else if s.pass == bit_state::MIDPOINTS {
+        if s.depth < 5 { s.depth += 1; }
+        else { s.pass = bit_state::FILL; }
+    } else if s.pass == bit_state::FILL {
+        s.pass = bit_state::RETRY;
+        s.depth = 8;
+    } else if s.pass == bit_state::RETRY && s.depth < 12 {
+        s.depth += 1;
+    } else { return false; }
+    true
+}
+
+fn root(s: &mut Search, c: &mut Cache, code: &[Step], a: &mut Cuts, b: &mut Cuts) -> bool uses alloc {
+    for axis in 0usize..2 {
+        if !bit_state::active(&s,axis) { continue; }
+        s.axis = axis;
+        if axis == 0 {
+            if !bit_sweep::sweep(&mut s,&mut c,&code,&mut a) { return false; }
+            // A retry has already seen both fields at the preceding
+            // resolution. Four transitions suffice to follow the guards.
+            if s.pass == bit_state::RETRY && cuts::transitions(&a) >= 4 { break; }
+        } else if !bit_sweep::sweep(&mut s,&mut c,&code,&mut b) { return false; }
+    }
+    if s.changed {
+        let x = cuts::transitions(&a);
+        let y = cuts::transitions(&b);
+        s.four_guards = (x == 4 && y == 0) || (x == 0 && y == 4);
+    }
+    true
+}
+
+fn reference(c: &mut Cache, code: &[Step], w: usize, limit: usize, early_hit: bool) uses alloc {
+    if (w != 32 && w != 64) || queries::width(&c) != w { return; }
+    let mut s = bit_state::start(w,limit,early_hit);
+    let mut a = cuts::new();
+    let mut b = cuts::new();
+    let mut saved = cuts::new();
+    let mut local = cuts::new();
+    let mut resume = 0usize;
+    let mut next = 0usize;
+    while next < s.count {
+        bit_state::anchor(&mut s,next);
+        next += 1;
+        if s.root {
+            s.single = early_hit;
+            if !root(&mut s,&mut c,&code,&mut a,&mut b) { return; }
+        } else {
+            // Exactly one field is free. A resumption adds two queue
+            // entries, neither of which represents another outer guard.
+            s.axis = if bit_state::active(&s,0) { 0usize } else { 1usize };
+            if next == resume {
+                resume = 0;
+                s.single = s.count <= 5;
+                if !bit_sweep::sweep(&mut s,&mut c,&code,&mut saved) { return; }
+            } else {
+                s.single = s.count <= 3;
+                if s.single && s.pending {
+                    // A lone change can hide another outer pair. Retain
+                    // the cuts so the resumed guard pays only for new ones.
+                    cuts::clear(&mut saved);
+                    if !bit_sweep::sweep(&mut s,&mut c,&code,&mut saved) { return; }
+                    if cuts::transitions(&saved) == 1 {
+                        bit_state::resume(&mut s,true);
+                        resume = s.count;
+                    }
+                } else {
+                    cuts::clear(&mut local);
+                    if !bit_sweep::sweep(&mut s,&mut c,&code,&mut local) { return; }
+                }
+            }
+        }
+        if next == s.count && s.hits < 3 && s.pending { bit_state::resume(&mut s,false); }
+        // An earlier disagreement cannot suppress the retry. Only a new
+        // disagreement during this visit can end a flat root sweep.
+        if next == s.count && s.root && !s.changed && !s.new_hit {
+            if !advance(&mut s) { break; }
+            next = 0;
+        }
+    }
+}
+
+fn compare(c: &mut Cache, other: &mut Cache, code: &[Step], limit: usize) uses alloc {
+    let w = queries::width(&c);
+    let early = c.count > 0;
+    probe(&mut c,&code,w,limit,early);
+    reference(&mut other,&code,w,limit,early);
+    // First-insertion order gives the exact request and label transcript.
+    // Attempts also include cache hits and any final refused proposal.
+    let n = queries::size(&c);
+    assert n == queries::size(&other) && queries::same(&c,&other,n);
+    assert c.attempts == other.attempts && c.bits == other.bits && c.calls == other.calls;
+    assert c.orders == other.orders && c.wrong_visits == other.wrong_visits;
+    assert c.count == other.count;
+    for i in 0usize..c.count { assert c.hits[i] == other.hits[i]; }
+}
+
+#[test]
+fn shared_probe_preserves_paired_transcripts_and_label_only_entries() uses alloc {
+    let modes = [queries::CONSTANT,queries::FIRST_LESS,queries::ANY_EQUAL,queries::PARITY];
+    for i in 0usize..8 {
+        let p = pairs::fixture(16*(i/4)+i%4);
+        let w = p.width;
+        let max = u64::MAX >> ((64-w) as u32);
+        let mut rows = [0u64;128];
+        pairs::training(&p,&mut rows);
+        let code = [
+            Step { op: program::FIELD, width: w, a: 0, b: 0, c: 0 },
+            Step { op: program::FIELD, width: w, a: 1, b: 0, c: 0 },
+            Step { op: program::XOR, width: w, a: 0, b: 1, c: 0 },
+        ];
+        for j in 0usize..modes.len() {
+            let mut c = queries::checked(p,modes[j],65536+64);
+            let mut other = queries::checked(p,modes[j],65536+64);
+            for k in 0usize..64 {
+                assert queries::get(&mut c,rows[2*k],rows[2*k+1]) == k;
+                assert queries::get(&mut other,rows[2*k],rows[2*k+1]) == k;
+            }
+            // Preload one endpoint on each sweep with a label but no bit.
+            assert queries::get(&mut c,0,max/7) == 64 && queries::get(&mut other,0,max/7) == 64;
+            assert queries::get(&mut c,max/7,max) == 65 && queries::get(&mut other,max/7,max) == 65;
+            if p.kind == 2 {
+                assert queries::visit(&mut c,&code,1,max-1,0);
+                assert queries::visit(&mut other,&code,1,max-1,0);
+            }
+            let limit = queries::remaining(&c);
+            compare(&mut c,&mut other,&code,limit);
+            assert c.attempts >= c.bits+2;
+        }
+    }
+}
+
+#[test]
+fn shared_probe_stops_on_the_fifth_miss_or_a_full_cache() uses alloc {
+    let p = pairs::fixture(0);
+    let code = [Step { op: program::LITERAL, width: 32, a: 0, b: 0, c: 0 }];
+    for room in 4usize..6 {
+        let mut c = queries::checked(p,queries::PARITY,64+room);
+        let mut other = queries::checked(p,queries::PARITY,64+room);
+        for i in 0usize..64 {
+            assert queries::get(&mut c,i as u64,0) == i;
+            assert queries::get(&mut other,i as u64,0) == i;
+        }
+        compare(&mut c,&mut other,&code,4096);
+        assert c.attempts == 5 && c.bits == room && c.count == room;
+    }
+}
+
+#[test]
+fn flat_retries_reserve_whole_levels() uses alloc {
+    let limits = [0usize,511,656,1800,4096,5119,5120,6144,10239,10240,14335,14336,65536];
+    let p = pairs::fixture(0);
+    let field = Step { op: program::FIELD, width: 32, a: 0, b: 0, c: 0 };
+    let mut code = [field;3];
+    code[1] = Step { op: program::FIELD, width: 32, a: 1, b: 0, c: 0 };
+    code[2] = Step { op: program::XOR, width: 32, a: 0, b: 1, c: 0 };
+    for i in 0usize..limits.len() {
+        let limit = limits[i];
+        let mut c = queries::checked(p,queries::CONSTANT,64+limit);
+        for j in 0usize..64 { assert queries::get(&mut c,j as u64,0) == j; }
+        probe(&mut c,&code,32,limit,false);
+        // Each field contributes 128 edge values and 1023 interior
+        // cuts. Two half-level and two final passes are optional.
+        let mut expected = 2*(128usize+1023);
+        if limit < expected { expected = limit; }
+        if limit >= 5120 { expected += 1024; }
+        if limit >= 6144 { expected += 1024; }
+        if limit >= 10240 { expected += 4096; }
+        if limit >= 14336 { expected += 4096; }
+        assert c.count == 0 && c.bits == expected && c.attempts == expected;
+    }
+}
+
+#[test]
+fn only_a_new_disagreement_stops_flat_retries() uses alloc {
+    let p = pairs::fixture(16);
+    let field = Step { op: program::FIELD, width: 64, a: 0, b: 0, c: 0 };
+    let mut code = [field;6];
+    code[1] = Step { op: program::FIELD, width: 64, a: 1, b: 0, c: 0 };
+    code[2] = Step { op: program::XOR, width: 64, a: 0, b: 1, c: 0 };
+    code[3] = Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 };
+    code[4] = Step { op: program::EQ, width: 1, a: 0, b: 3, c: 0 };
+    code[5] = Step { op: program::IF, width: 64, a: 4, b: 3, c: 2 };
+    let mut fresh = queries::checked(p,queries::CONSTANT,4160);
+    let mut cached = queries::checked(p,queries::CONSTANT,4160);
+    for i in 0usize..64 {
+        assert queries::get(&mut fresh,i as u64,0) == i;
+        assert queries::get(&mut cached,i as u64,0) == i;
+    }
+    assert queries::visit(&mut cached,&code,0,u64::MAX/7,0);
+    probe(&mut fresh,&code,64,4096,false);
+    probe(&mut cached,&code,64,4096,true);
+    // A fresh miss finishes just the sparse pass, thirteen cuts per
+    // field. The cached miss has a label and no bit, and never recurs.
+    assert fresh.count == 1 && fresh.bits == 26 && fresh.attempts == 26;
+    assert cached.count == 1 && cached.bits == 2301 && cached.attempts == 2302;
+}
+
+#[test]
+fn parity_follows_outer_guards() uses alloc {
+    for i in 0usize..32 {
+        let p = pairs::fixture(i);
+        let w = p.width;
+        let mut c = queries::checked(p,queries::PARITY,65536+64);
+        let mut rows = [0u64;128];
+        pairs::training(&p,&mut rows);
+        for j in 0usize..64 { assert queries::get(&mut c,rows[2*j],rows[2*j+1]) == j; }
+        let code = [Step { op: program::FIELD, width: w, a: 0, b: 0, c: 0 },
+                    Step { op: program::FIELD, width: w, a: 1, b: 0, c: 0 },
+                    Step { op: program::XOR, width: w, a: 0, b: 1, c: 0 }];
+        // The cheap boundary pass has already cached this mixed-family
+        // exception without a trace when the controller takes over.
+        if p.kind == 2 { assert queries::visit(&mut c,&code,1,(u64::MAX >> ((64-w) as u32))-1,0); }
+        let prior = c.count;
+        let limit = queries::remaining(&c);
+        probe(&mut c,&code,w,limit,prior > 0);
+        let expected = if p.kind == 0 { 4usize } else { 3usize };
+        assert c.count == expected;
+        assert c.calls == c.bits+prior && c.bits <= c.attempts && c.attempts <= 4096+30720;
+        // Each distinct exception flips exactly one distinct label bit.
+        let mut seen = 0u64;
+        for j in 0usize..c.count {
+            let r = queries::row(&c,c.hits[j]);
+            seen |= r.x ^ r.y ^ r.label;
+        }
+        assert seen == (1u64 << (expected as u32))-1;
+    }
+}
+
+#[test]
+fn parity_interval_starts_with_the_same_single_field_sweep() uses alloc {
+    let widths = [32usize,64];
+    for k in 0usize..widths.len() {
+        let w = widths[k];
+        let step = 1u64 << ((w-7) as u32);
+        let p = pairs::parity_interval(w,7*step+3,55*step+5);
+        let mut first = queries::checked(p,queries::PARITY,65536+64);
+        let mut both = queries::checked(p,queries::PARITY,65536+64);
+        for i in 0usize..64 {
+            assert queries::get(&mut first,i as u64,0) == i;
+            assert queries::get(&mut both,i as u64,0) == i;
+        }
+        let code = [
+            Step { op: program::FIELD, width: w, a: 0, b: 0, c: 0 },
+            Step { op: program::FIELD, width: w, a: 1, b: 0, c: 0 },
+            Step { op: program::XOR, width: w, a: 0, b: 1, c: 0 },
+        ];
+        let mut s = bit_state::start(w,65536,false);
+        let mut d = cuts::new();
+        assert bit_sweep::sweep(&mut s,&mut first,&code,&mut d);
+        probe(&mut both,&code,w,65536,false);
+        assert queries::same(&first,&both,queries::size(&first));
+    }
+}

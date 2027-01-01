@@ -1,3 +1,56 @@
+// Facts about the total varint size. `varints_size` adds by halves, so that evaluating it
+// stays shallow. These lemmas relate it to the count value by value.
+
+/// The definition of `varints_sum` on two values or more, split at `c`.
+lemma varints_halves(s: Seq<u64>, lo: int, c: int, hi: int)
+    requires 0 <= lo && lo < c && c < hi && hi <= s.len()
+    requires c == hi - last_half(hi - lo) && c == lo + first_half(hi - lo)
+    ensures varints_sum(s, lo, hi) == varints_sum(s, lo, c) + varints_sum(s, c, hi)
+{
+    assert last_half(hi - lo) >= 1;
+    assert first_half(hi - lo) >= 1;
+    assert varints_sum(s, lo, hi)
+        == varints_sum(s, lo, hi - last_half(hi - lo)) + varints_sum(s, lo + first_half(hi - lo), hi);
+}
+
+/// The sizes of two neighbouring ranges add up to the size of both.
+pub lemma varints_split(s: Seq<u64>, lo: int, mid: int, hi: int)
+    requires 0 <= lo && lo <= mid && mid <= hi && hi <= s.len()
+    ensures varints_sum(s, lo, hi) == varints_sum(s, lo, mid) + varints_sum(s, mid, hi)
+    decreases hi - lo
+{
+    let c: int = hi - last_half(hi - lo);
+    if lo < mid && mid < hi {
+        assert lo < c && c < hi;
+        varints_halves(s, lo, c, hi);
+        if mid < c {
+            varints_split(s, lo, mid, c);
+            varints_split(s, mid, c, hi);
+        } else if c < mid {
+            varints_split(s, c, mid, hi);
+            varints_split(s, lo, c, mid);
+        }
+    }
+}
+
+/// A range of one value has the size of that value.
+lemma varints_one(s: Seq<u64>, i: int, e: int)
+    requires 0 <= i && e == i + 1 && e <= s.len()
+    ensures varints_sum(s, i, e) == varint_len(s[i])
+{
+    assert e - i == 1;
+    assert last_half(e - i) == 0;
+}
+
+/// The last value adds its own size, which is how `varints_size` was defined before.
+pub lemma varints_step(s: Seq<u64>, n: int)
+    requires 0 < n && n <= s.len()
+    ensures varints_size(s, n) == varints_size(s, n - 1) + varint_len(s[n - 1])
+{
+    varints_split(s, 0, n - 1, n);
+    varints_one(s, n - 1, n);
+}
+
 /// The varint sizes of a prefix never exceed those of a longer prefix.
 pub lemma varints_mono(s: Seq<u64>, i: int, n: int)
     requires 0 <= i && i <= n && n <= s.len()
@@ -6,6 +59,7 @@ pub lemma varints_mono(s: Seq<u64>, i: int, n: int)
 {
     if i < n {
         varints_mono(s, i, n - 1);
+        varints_step(s, n);
         assert varint_len(s[n - 1]) >= 1;
     }
 }

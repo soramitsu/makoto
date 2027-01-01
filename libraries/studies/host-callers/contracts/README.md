@@ -44,35 +44,51 @@ it. The reference is deliberately strict. An equivalent rewrite can also
 change the digest. A matching definition alone cannot establish compliance
 with a separate protocol or cryptographic standard.
 
-To inspect the reference algorithms, use a fresh release build directory
-with exactly one `makoto_core` library. From the repository root, after
-exporting all three packages to `$work`, run
+To review an already validated Core image, use the self-hosted
+[model writer](../../../../toolchain/learn/identity/src/graph.mkt).
+This example checks the 11 pins present in the Norito fixture. Run it
+from the repository root after bootstrapping.
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/identity/build.sh target/toolchain/makoto-seed "$work/identity"
+mkdir "$work/graphs"
+pins=libraries/studies/host-callers/contracts/models.tsv
+core=crates/makoto-core/tests/golden/norito.core.json
+cut -f1 "$pins" | "$work/identity" review "$core" "$work/graphs" > "$work/rows"
+test "$(wc -l < "$work/rows")" -eq 11
+awk -F '\t' '$1 ~ /^(encoder|frame)::/ || $1 == "sha256::schema_hash" || $1 == "sha2::digest"' \
+    "$pins" | diff -u - "$work/rows"
+```
+
+`review` lists each matching name once in sorted order. It skips names
+absent from this package and refuses to replace a different saved graph.
+Use `"$work/identity" model "$core" 44` for the canonical bytes of
+`encoder::start` or `digest` in place of `model` for its pin.
+This review assumes the supplied image came from the checked program.
+It cannot validate a source tree or verify a release.
+
+To inspect all three source exports from the repository root, export
+the packages to `$work` and run
 
 ```sh
 study=libraries/studies/host-callers
-lib=target/release
-rustc --edition=2021 -L "dependency=$lib/deps" \
-  --extern "kamotsu=$lib/libkamotsu.rlib" \
-  --extern makoto_core=$(echo "$lib"/deps/libmakoto_core-*.rlib) \
-  "$study/contracts/models.rs" -o "$work/models"
-mkdir "$work/graphs"
-for name in iroha iroha_config iroha_p2p
-do
-  cut -f1 "$study/contracts/models.tsv" | "$work/models" "$work/$name/$name" \
-    "$work/graphs" > "$work/$name.tsv"
-done
-LC_ALL=C sort -u "$work"/iroha*.tsv | diff -u "$study/contracts/models.tsv" -
+sh "$study/contracts/models.sh" "$work" "$work/models"
 ```
 
-The [inspector](models.rs) emits canonical JSON under each digest.
-Function zero is the root. Compare the old and proposed graphs before
-changing a pin. The inspector leaves the source and pins unchanged.
+The [inspector](models.sh) has the Makoto front end check each package,
+then runs `review` on the Core program it prints. The union of the rows
+has to equal the 182 reviewed pins. It writes canonical JSON under each
+digest in `$work/models/graphs`. Function zero is the root. Compare the
+old and proposed graphs before changing a pin. The inspector leaves the
+source and pins unchanged. Set `TOOLS` to reuse the programs that
+[core.sh](../../core.sh) builds.
 Use the [release procedure](../README.md#modular-contract-verification)
 to check actual source and evidence.
 
 ## Symbolic callers
 
-The [symbolic caller check](symbolic.py) makes a disposable copy of an
+The [symbolic caller check](symbolic.sh) makes a disposable copy of an
 export and appends a private, ordinary function for each pinned model.
 Each function calls its model twice on arbitrary inputs satisfying the
 preconditions. Both calls may share immutable borrows. Owned values and
@@ -85,12 +101,14 @@ The reports for these augmented programs are separate from release coverage.
 ```sh
 set -eu
 work=$(mktemp -d)
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/compiler"
+sh libraries/studies/proofs.sh "$work/proofs"
+contracts=libraries/studies/host-callers/contracts
+sh "$contracts/symbolic-test.sh" "$work/proofs"
 for name in iroha_config iroha iroha_p2p
 do
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    python3 -B libraries/studies/host-callers/contracts/symbolic.py \
-        "$work/$name" "$name" --kamotsu "$work/kamotsu" \
+    sh "$contracts/symbolic.sh" "$work/compiler/bin/kamotsu" "$work/proofs" "$work/$name" "$name" \
         --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
 done
 ```
@@ -116,20 +134,32 @@ false postconditions, changed evidence and incomplete expansion.
 ## Historical regression vectors
 
 These 4,095 equations exercise the same 182 functions independently of
-the model selector. To reproduce them on a disposable export, use
-`python3 -B libraries/studies/host-callers/export.py --vectors iroha NEW_DIRECTORY`
-and `kamotsu --package NEW_DIRECTORY/iroha proof-coverage`. Repeat for
-`iroha_config` and `iroha_p2p`. The catalog export contains no finite
-contract tables.
+the model selector. [equations.sh](equations.sh) builds the generator with
+the Makoto tools in `BIN`, checks the SHA-256 of the whole table and writes
+it. Add `--test` to run the generator's own tests first.
+
+```sh
+study=libraries/studies/host-callers
+sh "$study/contracts/equations.sh" > "$work/equations"
+python3 -B "$study/export.py" --vectors "$work/equations" iroha NEW_DIRECTORY
+kamotsu --package NEW_DIRECTORY/iroha proof-coverage
+```
+
+Repeat the last two commands for `iroha_config` and `iroha_p2p`. The catalog
+export contains no finite contract tables.
 
 | Source | Equations | Construction |
 | --- | ---: | --- |
-| [BLAKE2](stream_blake2.py) | 418 | Recompute each prefix and cross-check its digest with `hashlib` |
-| [BLAKE3](stream_blake3.py) | 3,092 | Independent compression, chunk stack, key derivation and extended output |
-| [Operator settings](operator_reference.py) | 15 | Parse the fixture documents with `tomllib` and construct each settings snapshot |
-| [Ledger records and hashes](ledger_reference.py) | 115 | Encode compact authorities and an asset query, compute hashes with `hashlib` and reduce Merkle subtrees from their leaves |
-| [Resource response](frame_reference.py) | 80 | Render nested compact fields, compute CRC-64/XZ and locate the block, world and key bytes in the completed frame |
+| [BLAKE2](blake2_equations.mkt) | 418 | Apply the [compression function](../diagnostics/reference.mkt) to each prefix from the start |
+| [BLAKE3](blake3_equations.mkt) | 3,092 | Independent compression, chunk stack, key derivation and extended output |
+| [Operator settings](operator_equations.mkt) | 15 | Read the fixture documents line by line and construct each settings snapshot |
+| [Ledger records and hashes](ledger_equations.mkt) | 115 | Encode compact authorities and an asset query, compute BLAKE2b and SHA-256 digests and reduce Merkle subtrees from their leaves |
+| [Resource response](frame_equations.mkt) | 80 | Render nested compact fields, compute CRC-64/XZ and locate the block, world and key bytes in the completed frame |
 | [Other boundaries](equations.tsv) | 375 | Explicit typed input and output vectors, grouped by callee |
+
+None of these modules uses the libraries it describes. Python versions with
+`hashlib` and `tomllib` wrote the same table, byte for byte. They are in the
+history at revision `924fb0a69`.
 
 The ledger reference constructs the 79-byte authority from the fixture key.
 It tests every truncated extent, the exact extent, an extra byte, an
@@ -153,9 +183,9 @@ precondition, safety, loop and return proofs are still required.
 The [inventory](inventory.json) binds the original sources, the general
 patches and the complete model export. The final catalog digest also
 covers file modes and auxiliary files. All roots use `makoto-linear/4`.
-The [receipt comparison](receipt.py) binds the independently verified
+The [linked check](linked.sh) binds the independently verified
 evidence back to the corresponding cold coverage report. With
-`--review FILE` it also compares a candidate subject against the release
+a review file as its last argument it also compares a candidate subject against the release
 interfaces, root policy digest, capabilities and transitive module lists.
 The catalog runner checks the file digest against `kamotsu check`.
 These checks confer no approval. The
@@ -164,11 +194,13 @@ describes the trusted steps.
 
 ## Negative controls
 
-The [catalog runner](../../../../scripts/check-services-libraries.py)
-runs [these checks](controls.py) automatically for `iroha_config` and
-`iroha`. For an isolated rerun use `python3 -B libraries/studies/host-callers/contracts/controls.py --kamotsu TOOL PACKAGE`,
-where `PACKAGE` contains the exported configuration manifest or the
-client manifest and its built release. The client must fail verification
+The [catalog runner](../../../../scripts/check-services-libraries.sh)
+runs these checks automatically for `iroha_config` and `iroha`, as the last
+part of the [linked check](linked.sh). For an isolated rerun use
+`sh libraries/studies/host-callers/contracts/linked.sh KAMOTSU PROOFS EXPORT NAME`,
+where `EXPORT` holds the packages, `coverage.json` and the built release of
+`NAME`, and `PROOFS` is the program of [proofs.sh](../../proofs.sh). The
+client must fail verification
 without its explicit policy for precisely `alloc`, `net`, `rand` and `time`.
 
 On disposable configuration exports, audit

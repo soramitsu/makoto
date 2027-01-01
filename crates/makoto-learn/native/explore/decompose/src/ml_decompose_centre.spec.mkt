@@ -1,0 +1,76 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Centring and scaling of the columns of a table, with numbers that can be applied to new rows.
+///
+/// The mean of a column is kept as an unevaluated sum of two numbers with a relative error of
+/// about 2^-100. An element becomes `((x - centre) - rest) / scale`, so its relative error is at
+/// most three roundings, also when the mean is a billion times the spread.
+
+/// What was subtracted from each column and what it was divided by.
+pub struct Centring {
+    /// The mean of each column, or 0 when the table was not centred.
+    pub centre: Vec<f64>,
+    /// The mean less `centre`, which is below its last place.
+    pub rest: Vec<f64>,
+    /// The standard deviation of each column. 1 for a constant column, and for all of them when
+    /// the table was not scaled.
+    pub scale: Vec<f64>,
+}
+
+/// There are numbers for `cols` columns.
+pub spec fn centring_of(c: Centring, cols: int) -> bool {
+    c.centre.len() == cols && c.rest.len() == cols && c.scale.len() == cols
+}
+
+/// The numbers for no columns, to leave in the place of others that are moved.
+pub fn nothing() -> Centring
+    ensures centring_of(result, 0);
+
+/// A table that is ready for a decomposition.
+pub struct Prepared {
+    pub table: Matrix,
+    pub centring: Centring,
+    /// The sum of the squares of each column of `table`, divided by the divisor. For a centred
+    /// table this is the variance, which is 1 for a scaled column. The sums are compensated.
+    pub spread: Vec<f64>,
+    /// The sum of `spread`.
+    pub total: f64,
+    /// The number of columns that are zero throughout after centring. They are exactly zero.
+    pub constant: usize,
+}
+
+pub spec fn prepared_for(p: Prepared, rows: int, cols: int) -> bool {
+    shaped(p.table, rows, cols) && centring_of(p.centring, cols) && p.spread.len() == cols
+}
+
+/// Centre the columns of `x` when `centre` is true and then divide them by their standard
+/// deviations when `scale` is. The variance is the sum of the squares over `divisor`. Without
+/// centring the "standard deviation" is that about 0.
+///
+/// `Error::Shape` for a matrix that does not hold `rows * cols` elements. `Error::Domain` for an
+/// infinity or a NaN in it, for no rows, for a divisor that is not positive, and when a mean or
+/// a variance overflows.
+pub fn prepare(x: &Matrix, centre: bool, scale: bool, divisor: f64) -> Result<Prepared, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => prepared_for(p, x.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// Apply the numbers to the rows of `x`. `Error::Shape` when the columns differ in number, and
+/// `Error::Domain` for an infinity or a NaN.
+pub fn apply(c: &Centring, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => shaped(t, x.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// Undo `apply`: multiply by the scale and add the centre.
+pub fn restore(c: &Centring, t: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, t.rows as int, t.cols as int),
+        Err(_) => true,
+    };

@@ -8,13 +8,13 @@ implemented in Makoto. The package uses caller-owned buffers and returns
 ## Frame and literal conformance
 
 Run from the repository root with Python 3.12, a C11 compiler and a
-[bootstrapped seed](../../selfhost/README.md#start-without-rust).
+[bootstrapped seed](../../toolchain/README.md#start-without-rust).
 
 ```sh
 python3.12 -IB examples/norito/conformance/compare.py
 ```
 
-The [launcher](conformance/compare.py) uses the [pinned packages](../../selfhost/norito-pinned)
+The [launcher](conformance/compare.py) uses the [pinned packages](../../toolchain/norito-pinned)
 by default. Pass `--norito libraries/norito` to compare a separate local
 checkout and its declared SHA-2 and SIMD UTF-8 dependencies. Use
 `--seed PATH` to select an existing self-hosted compiler.
@@ -72,7 +72,7 @@ two corpora and six alignments produced 14,088 successful writes identical
 to the independent encoder and 7,044 one-byte-short refusals with the
 buffer and cursor preserved.
 
-On Darwin ARM64, use the [seed](../../selfhost/README.md#start-without-rust)
+On Darwin ARM64, use the [seed](../../toolchain/README.md#start-without-rust)
 and set `archive` to the directory containing the signed-source library's
 `library.core.json`, `checked` and `release`. Add `--check` to instrument
 the caller with ASan and UBSan. See also the
@@ -100,7 +100,7 @@ All 64 otherwise valid cases with 88 bytes of padding pass structural and
 payload checks but fail the view check. Another 48 structurally valid
 frames contain invalid String payloads.
 
-Run from the repository root with the [seed](../../selfhost/README.md#start-without-rust).
+Run from the repository root with the [seed](../../toolchain/README.md#start-without-rust).
 The source run uses a temporary copy of the pinned reader. For payloads over
 255 bytes it uses a [slicing-by-16 CRC](benchmark/crc_reference.mkt) to avoid
 recursive checks of every prefix. The independent reference uses the bitwise

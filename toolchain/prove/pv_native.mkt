@@ -1,0 +1,333 @@
+// Native proofs for the obligations of a package: a stored witness first,
+// then the search. A witness from the store saves a search and never a check.
+// It goes through np_check against the goal of this program like every other
+// evidence. Several processes can share the obligations of a program.
+//
+// Interface
+//   runs(w, o, closed)             the closed tests, none without `closed`
+//   attempt(k, w, r, o, b, c, i, store, key, u, out)
+//       appends the result of obligation i to `out` and says in `u` what the
+//       store and the search did. An empty `store` stands for none.
+//   rebound(bytes, named)          a stored witness under the names of another
+//                                  obligation
+//   part(k, w, r, o, b, c, s, chosen, p, out, spent)
+//                                  every p.of-th chosen obligation from p.at
+//   replayed(k, w, r, o, b, c, chosen, objects, p, out, spent)
+//                                  the same for given evidence, without search
+//   shared(arguments, p, chosen, out, spent)
+//                                  the same from p.of processes of this program
+//   answer(p, out, spent)           what such a process prints
+use cert_text::copy;
+use np_audited::ACCEPTED;
+use np_audited::INCONCLUSIVE;
+use np_audited::Kernel;
+use np_base::Bindings;
+use np_cert::equal_bytes;
+use np_compute::Rules;
+use np_receipts::Tests;
+use ob_items::Obligations;
+use ob_world::World;
+use pv_keys::Goals;
+use pv_keys::Names;
+use pv_keys::Search;
+use pv_lean::Results;
+
+// `status` is a code of pv_cache. `micros` is how long the attempt took. It
+// goes into no key and no evidence.
+#[derive(Copy)]
+pub struct Used { pub status: usize, pub searched: bool, pub replays: usize, pub stored: bool, pub read: usize, pub written: usize, pub micros: usize }
+
+pub const CODE: [u8; 6] = b"K0207 ";
+const USED: usize = 7;
+
+// What the key of every witness depends on. `toolchain` is the digest of the
+// build of this toolchain.
+pub struct Shelf { pub store: Vec<u8>, pub toolchain: Vec<u8>, pub search: Search, pub names: Names, pub goals: Goals }
+
+// This process answers for the chosen obligations at, at+of, and so on.
+#[derive(Copy)]
+pub struct Part { pub at: usize, pub of: usize }
+
+// The number of the profile of a package: 5 with closed tests, else 3 for the
+// first rules version and 4 for the second.
+pub fn version(rules: u64, closed: bool) -> u64 { if closed { 5 } else { rules+2 } }
+fn numbered(name: &[u8], version: u64) -> Vec<u8> uses alloc { let mut out = copy(&name); cert_text::number(&mut out,version); out }
+pub fn profile(version: u64) -> Vec<u8> uses alloc { numbered(b"makoto-linear/",version) }
+pub fn portfolio(version: u64) -> Vec<u8> uses alloc { numbered(b"linear-elimination/",version) }
+
+// The runs of the closed tests. The search and the check of what it found
+// never share one.
+pub struct Runs { pub producer: Tests, pub checker: Tests }
+
+pub fn runs(w: &mut World, o: &Obligations, closed: bool) -> Option<Runs> uses alloc {
+    let first = np_receipts::tests(&mut w,&o,closed)?;
+    let second = np_receipts::tests(&mut w,&o,closed)?;
+    let c = Runs { producer: first, checker: second };
+    Some(c)
+}
+
+// `version` is the number of the profile. The goals keep the version of
+// their rules, also with closed tests.
+pub fn shelf(store: &[u8], toolchain: &[u8], rules: u64, version: u64, definitions: &[u8], c: &ob_report::Seal) -> Shelf uses alloc {
+    let own = copy(&store);
+    let build = copy(&toolchain);
+    let first = profile(version);
+    let second = portfolio(version);
+    let search = Search { profile: first, portfolio: second };
+    let names = pv_keys::index(&definitions);
+    let prelude = cert_text::fill(b"sha256:{}",&c.prelude,b"",b"");
+    let digest = cert_text::fill(b"sha256:{}",&c.definitions,b"",b"");
+    let goals = Goals { rules: rules as i64, prelude: prelude, definitions: digest };
+    Shelf { store: own, toolchain: build, search: search, names: names, goals: goals }
+}
+
+fn proved(r: &mut Results, cached: usize, object: &[u8]) uses alloc {
+    cert_text::cell(&mut r.kinds,pv_lean::ACCEPTED);
+    cert_text::cell(&mut r.cached,cached);
+    cert_text::push(&mut r.problems,b"");
+    cert_text::push(&mut r.notes,b"");
+    cert_text::push(&mut r.axioms,b"");
+    cert_text::push(&mut r.objects,&object);
+}
+fn open(r: &mut Results, kind: usize, why: &[u8]) uses alloc {
+    let mut problem = copy(&CODE);
+    cert_text::put(&mut problem,&why);
+    cert_text::cell(&mut r.kinds,kind);
+    cert_text::cell(&mut r.cached,0);
+    cert_text::push(&mut r.problems,&problem);
+    cert_text::push(&mut r.notes,b"");
+    cert_text::push(&mut r.axioms,b"");
+    cert_text::push(&mut r.objects,b"");
+}
+
+// The store may hold a witness for the same statement in another package or
+// under another identity. Only the base, the identity and the goal change,
+// which `named` has (np_check::expected). The profile and every part of the
+// derivation stay. Bytes that are not canonical are not repaired. This is
+// never applied to the evidence of a release.
+pub fn rebound(bytes: &[u8], named: &[u8]) -> Vec<u8> uses alloc {
+    let mut c = np_cert::blank();
+    let mut own = np_cert::blank();
+    if !np_cert::decode(&bytes,&mut c) || !np_cert::decode(&named,&mut own) { return copy(&bytes); }
+    if equal_bytes(&c.base,&own.base) && equal_bytes(&c.id,&own.id) && equal_bytes(&c.goal,&own.goal) { return copy(&bytes); }
+    let again = np_cert::encode(&c);
+    if !equal_bytes(&again,&bytes) { return copy(&bytes); }
+    cert_text::reset(&mut c.base,&own.base);
+    cert_text::reset(&mut c.id,&own.id);
+    cert_text::reset(&mut c.goal,&own.goal);
+    np_cert::encode(&c)
+}
+
+// The receipt of a run of the closed test that obligation `i` belongs to,
+// which a second run has to confirm. OPEN when the test does not reduce.
+fn reduced(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Runs, i: usize, evidence: &mut Vec<u8>, why: &mut Vec<u8>) -> u64 uses alloc,io {
+    let id = np_base::id_of(&b,i);
+    let goal = np_base::goal_of(&b,i);
+    let bytes = match np_receipts::receipt(&mut c.producer,&w,i,&b.base,&id,&goal) { Some(made) => made, None => { return ns_search::OPEN; }, };
+    cert_text::reset(&mut why,b"");
+    let verdict = np_check::check_closed(&mut k,&mut w,&r,&o,&b,&mut c.checker,i,&bytes,&mut why);
+    if verdict == ACCEPTED { cert_text::put(&mut evidence,&bytes); }
+    verdict
+}
+
+// The place of a witness in the store, which nobody else changes meanwhile.
+fn slot(store: &[u8], key: &[u8]) -> pv_cache::Slot uses alloc,fs {
+    if store.len() == 0 { return pv_cache::Slot { held: -1, path: vec_new() }; }
+    pv_cache::acquire(&store,&key)
+}
+
+pub fn attempt(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Runs, i: usize, store: &[u8], key: &[u8], u: &mut Used, out: &mut Results) uses alloc,fs,io {
+    u.status = pv_cache::DISABLED;
+    u.searched = false;
+    u.replays = 0;
+    u.stored = false;
+    u.read = 0;
+    u.written = 0;
+    if store.len() > 0 { u.status = pv_cache::UNAVAILABLE; }
+    let held = slot(&store,&key);
+    if held.held >= 0 {
+        let mut bytes: Vec<u8> = vec_new();
+        let found = pv_cache::read(&held,&mut bytes);
+        u.status = found;
+        if found == pv_cache::HIT {
+            u.read = bytes.len();
+            u.replays = 1;
+            let named = np_check::expected(&w,&b,i);
+            let mine = rebound(&bytes,&named);
+            let mut why: Vec<u8> = vec_new();
+            let verdict = np_check::check_closed(&mut k,&mut w,&r,&o,&b,&mut c.checker,i,&mine,&mut why);
+            if verdict == ACCEPTED { proved(&mut out,1,&mine); pv_cache::release(&held); return; }
+            // A replay that this host could not finish says nothing about
+            // the witness, so it stays. A new search may find another one.
+            u.status = if verdict == INCONCLUSIVE { pv_cache::UNAVAILABLE } else { pv_cache::REJECTED };
+        }
+        if u.status == pv_cache::REJECTED { let _gone = pv_cache::discard(&held); }
+    }
+    u.searched = true;
+    let mut evidence: Vec<u8> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    let mut replays = 0usize;
+    let mut verdict = ns_search::search(&mut k,&mut w,&r,&o,&b,i,&mut evidence,&mut why,&mut replays);
+    // Contract states that decide a goal leave no other proof of it.
+    if verdict != ACCEPTED && np_receipts::site(&c.producer,i) && np_check::decided_by_contracts(&mut w,&r,&o,i) == np_prepare::ORDINARY {
+        let other = reduced(&mut k,&mut w,&r,&o,&b,&mut c,i,&mut evidence,&mut why);
+        if other != ns_search::OPEN { replays += 1; verdict = other; }
+    }
+    if verdict != ACCEPTED {
+        let before = verdict;
+        verdict = ns_search::last(&mut k,&mut w,&r,&o,&b,i,before,&mut evidence,&mut why,&mut replays);
+    }
+    u.replays += replays;
+    if verdict == ACCEPTED {
+        if held.held >= 0 && pv_cache::publish(&held,&evidence) { u.stored = true; u.written = evidence.len(); }
+        proved(&mut out,0,&evidence);
+    } else {
+        let mut kind = pv_lean::REJECTED;
+        if verdict == ns_search::OPEN { kind = pv_lean::NO_EVIDENCE; }
+        if verdict == INCONCLUSIVE { kind = pv_lean::INCONCLUSIVE; }
+        open(&mut out,kind,&why);
+    }
+    pv_cache::release(&held);
+}
+
+// Check evidence that somebody else supplied, exactly as it is. There is no
+// search and no store.
+pub fn given(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Runs, i: usize, object: &[u8], out: &mut Results) uses alloc,io {
+    let mut why: Vec<u8> = vec_new();
+    let verdict = np_check::check_closed(&mut k,&mut w,&r,&o,&b,&mut c.checker,i,&object,&mut why);
+    if verdict == ACCEPTED { proved(&mut out,0,&object); return; }
+    let mut kind = pv_lean::REJECTED;
+    if verdict == INCONCLUSIVE { kind = pv_lean::INCONCLUSIVE; }
+    open(&mut out,kind,&why);
+}
+
+// `objects` has the evidence of each chosen obligation.
+pub fn replayed(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Runs, chosen: &[usize], objects: &cert_text::List, p: Part, out: &mut Results, spent: &mut Vec<usize>) uses alloc,io {
+    let mut at = p.at;
+    while at < chosen.len() decreases chosen.len()-at {
+        let object = cert_text::entry(&objects,at);
+        given(&mut k,&mut w,&r,&o,&b,&mut c,chosen[at],&object,&mut out);
+        put_used(&mut spent,Used { status: pv_cache::DISABLED, searched: false, replays: 1, stored: false, read: 0, written: 0, micros: 0 });
+        if p.of > chosen.len()-at { return; }
+        at += p.of;
+    }
+}
+
+// The key of a goal, or nothing without a store.
+pub fn key_of(s: &Shelf, w: &mut World, o: &Obligations, b: &Bindings, c: &Runs, i: usize) -> Vec<u8> uses alloc {
+    if s.store.len() == 0 { return copy(b""); }
+    let text = match ob_goals::goal_statement(&mut w,&o,i) { Some(made) => made, None => { return copy(b""); }, };
+    if !np_receipts::site(&c.producer,i) { return pv_keys::key(&s.toolchain,&s.search,&s.names,&s.goals,&text); }
+    let id = np_base::id_of(&b,i);
+    let mut both: Vec<u8> = vec_new();
+    ob_closed::statement(&mut both,&c.producer.core,&id,&text);
+    pv_keys::key(&s.toolchain,&s.search,&s.names,&s.goals,&both)
+}
+
+fn put_used(spent: &mut Vec<usize>, u: Used) uses alloc {
+    cert_text::cell(&mut spent,u.status);
+    cert_text::cell(&mut spent,if u.searched { 1 } else { 0 });
+    cert_text::cell(&mut spent,u.replays);
+    cert_text::cell(&mut spent,if u.stored { 1 } else { 0 });
+    cert_text::cell(&mut spent,u.read);
+    cert_text::cell(&mut spent,u.written);
+    cert_text::cell(&mut spent,u.micros);
+}
+
+pub fn used_at(spent: &[usize], i: usize) -> Used {
+    let at = USED*i;
+    Used { status: spent[at], searched: spent[at+1] == 1, replays: spent[at+2], stored: spent[at+3] == 1, read: spent[at+4], written: spent[at+5], micros: spent[at+6] }
+}
+
+// `chosen` lists obligations. `out` and `spent` get one result for each that
+// belongs to this part, in order.
+pub fn part(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Runs, s: &Shelf, chosen: &[usize], p: Part, out: &mut Results, spent: &mut Vec<usize>) uses alloc,fs,io,time {
+    let mut at = p.at;
+    while at < chosen.len() decreases chosen.len()-at {
+        let mut u = Used { status: pv_cache::DISABLED, searched: false, replays: 0, stored: false, read: 0, written: 0, micros: 0 };
+        let key = key_of(&s,&mut w,&o,&b,&c,chosen[at]);
+        let mut own: Vec<u8> = vec_new();
+        if key.len() > 0 { cert_text::put(&mut own,&s.store); }
+        let from = os_steady_ns();
+        attempt(&mut k,&mut w,&r,&o,&b,&mut c,chosen[at],&own,&key,&mut u,&mut out);
+        let to = os_steady_ns();
+        if from >= 0 && to > from { u.micros = ((to-from)/1000) as usize; }
+        put_used(&mut spent,u);
+        if p.of > chosen.len()-at { return; }
+        at += p.of;
+    }
+}
+
+pub fn answer(p: Part, out: &Results, spent: &[usize]) -> Vec<u8> uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    pv_lean::answer(&mut words,p.at,&out);
+    for i in 0usize..spent.len() { pv_lean::count_field(&mut words,spent[i]); }
+    words
+}
+
+fn sizes(all: usize, of: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for at in 0usize..of { cert_text::cell(&mut out,if at < all { (all-at+of-1)/of } else { 0 }); }
+    out
+}
+
+fn child(arguments: &cert_text::List, at: usize, of: usize) -> host::Command uses alloc,env {
+    let mut path = [0u8;4096];
+    let size = host_calls::sys_program(&mut path);
+    let mut end = 0usize;
+    if size > 0 { end = size as usize; }
+    let mut c = host::command(&path[0..end]);
+    host::inherit(&mut c);
+    let mut words = copy(b"--part=");
+    cert_text::number(&mut words,at as u64);
+    cert_text::put(&mut words,b"/");
+    cert_text::number(&mut words,of as u64);
+    host::arg(&mut c,&words);
+    for i in 0usize..cert_text::entries(&arguments) {
+        let word = cert_text::entry(&arguments,i);
+        host::arg(&mut c,&word);
+    }
+    c
+}
+
+// A process that ended early leaves the goals of its part open and says
+// nothing about them.
+pub fn shared(arguments: &cert_text::List, of: usize, chosen: usize, out: &mut Results, spent: &mut Vec<usize>) uses alloc,env,fs {
+    let mut pids: Vec<usize> = vec_new();
+    let mut files: Vec<usize> = vec_new();
+    for at in 0usize..of {
+        let c = child(&arguments,at,of);
+        let h = os_tempfile();
+        let nothing = os_tempfile();
+        let pid = if h > 0 && nothing > 0 { host::start(&c,nothing,h,-1) } else { 0i64 };
+        if nothing > 0 { let _shut = os_close(nothing); }
+        cert_text::cell(&mut pids,if pid > 0 { pid as usize } else { 0 });
+        cert_text::cell(&mut files,if h > 0 { h as usize } else { 0 });
+    }
+    let each = sizes(chosen,of);
+    let mut places: Vec<usize> = vec_new();
+    for at in 0usize..of { cert_text::cell(&mut places,0); }
+    let mut done = pv_lean::results();
+    let mut counts: Vec<usize> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    for at in 0usize..of {
+        if pids[at] > 0 { let _status = host_calls::sys_wait(pids[at] as i64,host::FOREVER); }
+        let from = counts.len();
+        cert_text::cell(&mut starts,from);
+        if files[at] == 0 { continue; }
+        let all = pv_lean::printed(files[at] as i64);
+        let _shut = os_close(files[at] as i64);
+        if !pv_lean::collect_with(&all,&mut done,&mut places,&each,USED,&mut counts) { places[at] = 0; }
+    }
+    for i in 0usize..chosen {
+        let at = i%of;
+        let k = i/of;
+        if places[at] == 0 {
+            pv_lean::unanswered(&mut out);
+            put_used(&mut spent,Used { status: pv_cache::UNAVAILABLE, searched: false, replays: 0, stored: false, read: 0, written: 0, micros: 0 });
+            continue;
+        }
+        pv_lean::merge(&mut out,&done,places[at]-1+k);
+        put_used(&mut spent,used_at(&counts[starts[at]..counts.len()],k));
+    }
+}

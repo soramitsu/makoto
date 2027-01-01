@@ -1,224 +1,253 @@
-use std::byte_fields::contains_word;
-use std::byte_fields::identifier;
-use std::byte_fields::line;
+use std::byte_fields::delimited;
+use std::byte_fields::quoted;
+use std::byte_fields::split_words;
 use std::byte_writer::Writer;
-use std::byte_writer::writer;
-use std::byte_writer::put;
 use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
 use std::bytes::copy;
+use std::bytes::ends_with;
 use std::bytes::equal;
 use std::bytes::find;
 use std::bytes::starts_with;
-use std::bytes::ends_with;
-use std::json_string::decode;
-use std::json_string::encode;
-use std::unicode::trim;
-use source::block;
-use source::capture;
+use std::decimal::parse_u64;
+use source::Kinds;
+use source::between;
+use source::declared;
+use source::function;
+use source::literal;
+use source::number;
 
-struct Arm {
-    tag: Vec<u8>,
-    pattern: Vec<u8>,
-    code: Vec<u8>,
+struct Arms {
+    names: Vec<Vec<u8>>,
+    codes: Vec<Vec<u8>>,
 }
 
-fn add(arms: &mut Vec<Arm>, arm: Arm) -> Option<()> uses alloc {
-    for i in 0usize..arms.len() {
-        if i >= arms.len() || equal(&arms[i].tag,&arm.tag) { return None; }
+fn listed(names: &[Vec<u8>], name: &[u8]) -> bool {
+    for i in 0usize..names.len() { if equal(&names[i],&name) { return true; } }
+    false
+}
+
+// The interior of the arm at `pos` and the position behind its `else`.
+struct Arm { start: usize, end: usize, next: usize }
+
+fn arm_at(code: &[u8], pos: usize, brace: usize) -> Option<Arm>
+    ensures match result {
+        Some(a) => a.start <= a.end && a.end <= code.len() && pos < a.next && a.next <= code.len(),
+        None => true,
     }
-    let room = vec_try_reserve(&mut arms,1);
-    if !room { return None; }
-    vec_push(&mut arms,arm);
-    Some(())
+{
+    let inner = delimited(&code,brace,123,125)?;
+    let stop = inner.next;
+    if stop <= pos || stop > code.len() || code.len()-stop < 4 { return None; }
+    if !starts_with(&code[stop..code.len()],b"else") { return None; }
+    Some(Arm { start:inner.start, end:inner.end, next:stop+4 })
 }
 
-fn collect(term: &[u8]) -> Option<Vec<Arm>> uses alloc {
-    let data = block(&term,b"pub fn term(&mut self, t: &Term) -> Result<(), PrintError> {",true)?;
-    let marker = b"\n            Term::";
-    let mut arms: Vec<Arm> = vec_new();
-    let mut pos = find(&data,&marker,0);
-    if pos > data.len() { return None; }
-    let head = trim(&data[0..pos])?;
-    if !equal(&head,b"match t {") { return None; }
-    while pos < data.len()
-        decreases data.len()-pos
+// The arms of `put_term` that select one kind, up to the first range of
+// kinds. An earlier arm hides a later one, so a repeated kind is refused.
+fn collect(src: &[u8], kinds: &Kinds) -> Option<Arms> uses alloc {
+    let body = function(&src,b"put_term")?;
+    let code = between(&body,b"fnput_term(p:&mutPrinter,a:u64,t:&Terms,fuel:usize)usesallocdecreasesfuel{iffuel==0{p.failed=true;return;}letk=kind(&t,a);",b"}")?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut codes: Vec<Vec<u8>> = vec_new();
+    let mut pos = 0usize;
+    while pos < code.len()
+        invariant pos <= code.len()
+        decreases code.len()-pos
     {
-        if marker.len() > data.len()-pos || marker.len() == 0 { return None; }
-        let start = pos+marker.len();
-        let end = find(&data,&marker,start);
-        let arrow = find(&data,b" => ",start);
-        if end > data.len() || end <= pos || arrow <= start || arrow >= end || end-arrow < 4 { return None; }
-        let name = identifier(&data[start..arrow],0)?;
-        if name.start != 0 || name.end > arrow-start { return None; }
-        let tag = copy(&data[start..start+name.end])?;
-        let pattern = copy(&data[start+name.end..arrow])?;
-        let code = trim(&data[arrow+4..end])?;
-        add(&mut arms,Arm { tag:tag, pattern:pattern, code:code })?;
-        pos = end;
+        if !starts_with(&code[pos..code.len()],b"ifk==") { break; }
+        let brace = find(&code,b"{",pos);
+        if brace >= code.len() || brace <= pos || brace-pos <= 5 { return None; }
+        let name = copy(&code[pos+5..brace])?;
+        let known = number(&kinds,&name)?;
+        if listed(&names,&name) { return None; }
+        let one = arm_at(&code,pos,brace)?;
+        let text = copy(&code[one.start..one.end])?;
+        pos = one.next;
+        let room = vec_try_reserve(&mut names,1);
+        if !room { return None; }
+        let more = vec_try_reserve(&mut codes,1);
+        if !more { return None; }
+        vec_push(&mut names,name);
+        vec_push(&mut codes,text);
     }
-    Some(arms)
+    if !starts_with(&code[pos..code.len()],b"ifk>=FORALL&&k<=CDITE{put_binding(&mutp,a,&t,fuel-1);}else") { return None; }
+    Some(Arms { names:names, codes:codes })
 }
 
-fn body(arms: &[Arm], tag: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
-    for i in 0usize..arms.len() {
-        if i >= arms.len() { return None; }
-        if equal(&arms[i].tag,&tag) && equal(&arms[i].pattern,&pattern) { return copy(&arms[i].code); }
+fn body(arms: &Arms, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..arms.names.len() {
+        if i >= arms.names.len() || i >= arms.codes.len() { return None; }
+        if equal(&arms.names[i],&name) { return copy(&arms.codes[i]); }
     }
     None
 }
 
-fn lookup(out: &mut Writer, term: &[u8], arms: &[Arm]) -> Option<()> uses alloc {
-    let data = block(&term,b"fn lookup(&self, id: Bid) -> Result<&str, PrintError> {",true)?;
-    let shape = b"self.scope.iter()@0@.find(|(b, _)| *b == id).map(|(_, n)| n.as_str()).ok_or_else(|| PrintError(format!(\"unbound variable #{id}\")))";
-    let reverse = std::template::render_one(&shape,b".rev()")?;
-    let forward = std::template::render_one(&shape,b"")?;
+fn tag(kinds: &Kinds, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..kinds.names.len() {
+        if i >= kinds.names.len() || i >= kinds.tags.len() { return None; }
+        if equal(&kinds.names[i],&name) { return copy(&kinds.tags[i]); }
+    }
+    None
+}
+
+fn lookup(out: &mut Writer, src: &[u8], arms: &Arms) -> Option<()> uses alloc {
+    let code = function(&src,b"put_var")?;
+    let shape = b"fnput_var(p:&mutPrinter,b:u64)usesalloc{@0@ifp.ids[i]==b{letname=copy(&p.chosen[p.starts[i]..p.starts[i+1]]);put(&mutp,&name);return;}}p.failed=true;}";
+    let reverse = std::template::render_one(&shape,b"letmuti=p.ids.len();whilei>0{i-=1;")?;
+    let forward = std::template::render_one(&shape,b"foriin0usize..p.ids.len(){")?;
     put(&mut out,b"\n\ndef lookup (scope : List (Nat \xc3\x97 String)) (id : Nat) : Option String :=\n  (scope");
-    if std::rust_tokens::same(&data,&reverse) { put(&mut out,b".reverse"); }
-    else if !std::rust_tokens::same(&data,&forward) { return None; }
+    if equal(&code,&reverse) { put(&mut out,b".reverse"); }
+    else if !equal(&code,&forward) { return None; }
     put(&mut out,b".find? (fun p => p.1 == id)).map Prod.snd\n\n");
-    let variable = body(&arms,b"Var",b"(id)")?;
-    let code = std::source_text::words(&variable)?;
-    if !equal(&code,b"{ let n = self.lookup(*id)?.to_string(); self.out.push_str(&n); }") { return None; }
-    let constant = body(&arms,b"Const",b"(c)")?;
-    let carrier = body(&arms,b"Type",b"(c)")?;
-    if !equal(&constant,b"self.out.push_str(c),") || !equal(&carrier,b"self.carrier(c),") { return None; }
+    let variable = body(&arms,b"VAR")?;
+    let constant = body(&arms,b"CONST")?;
+    let carrier = body(&arms,b"TYPE")?;
+    if !equal(&variable,b"put_var(&mutp,arg(&t,a,0));") || !equal(&constant,b"put_name(&mutp,&t,arg(&t,a,0));") ||
+        !equal(&carrier,b"put_carrier(&mutp,&t,arg(&t,a,0),fuel-1);") { return None; }
     Some(())
 }
 
-fn signature(out: &mut Writer, tag: &[u8], params: &[u8]) uses alloc {
+// The end of the statement at `pos`, outside of strings.
+fn statement(code: &[u8], pos: usize) -> Option<usize> {
+    let mut i = pos;
+    while i < code.len()
+        decreases code.len()-i
+    {
+        if code[i] == 34 {
+            let text = quoted(&code,i,34,92)?;
+            i = text.next;
+        } else {
+            if code[i] == 59 { return Some(i); }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn operand(text: &[u8], params: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let digits = between(&text,b"arg(&t,a,",b")")?;
+    let n = parse_u64(&digits)?;
+    if n >= params.len() as u64 { return None; }
+    let i = n as usize;
+    if i >= params.len() { return None; }
+    copy(&params[i])
+}
+
+// One write. The byte of `forms` for an operand says how it must be written:
+// n as a name, a as an operand with its parentheses, o as an operator.
+fn instruction(text: &[u8], params: &[Vec<u8>], forms: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if starts_with(&text,b"put(&mutp,") {
+        let value = between(&text,b"put(&mutp,",b")")?;
+        return literal(&value);
+    }
+    let mut form = 110u8;
+    let mut value: Vec<u8> = vec_new();
+    if starts_with(&text,b"put_name(&mutp,&t,") { value = between(&text,b"put_name(&mutp,&t,",b")")?; }
+    else if starts_with(&text,b"put_atomic(&mutp,") { form = 97; value = between(&text,b"put_atomic(&mutp,",b",&t,fuel-1)")?; }
+    else { form = 111; value = between(&text,b"put_op(&mutp,",b")")?; }
+    let name = operand(&value,&params)?;
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= forms.len() { return None; }
+        if equal(&params[i],&name) { if forms[i] == form { return Some(name); } return None; }
+    }
+    None
+}
+
+pub fn writes(code: &[u8], names: &[u8], forms: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let params = split_words(&names)?;
+    if params.len() != forms.len() { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let end = statement(&code,pos)?;
+        if end < pos || end >= code.len() { return None; }
+        let text = copy(&code[pos..end])?;
+        let value = instruction(&text,&params,&forms)?;
+        if pos > 0 { put(&mut out,b" ++ "); }
+        put(&mut out,&value);
+        pos = end+1;
+    }
+    finish(out)
+}
+
+fn define(out: &mut Writer, kinds: &Kinds, name: &[u8], params: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let label = tag(&kinds,&name)?;
     put(&mut out,b"def text");
-    put(&mut out,&tag);
+    put(&mut out,&label);
     if params.len() != 0 {
         put(&mut out,b" (");
         put(&mut out,&params);
         put(&mut out,b" : String)");
     }
     put(&mut out,b" := ");
-}
-
-fn literal(out: &mut Writer, arms: &[Arm], tag: &[u8]) -> Option<()> uses alloc {
-    let code = body(&arms,&tag,b"")?;
-    signature(&mut out,&tag,b"");
-    if starts_with(&code,b"self.out.push('") {
-        let ch = capture(&code,b"self.out.push('@0@'),")?;
-        let text = source::quoted_char(&ch)?;
-        put(&mut out,&text);
-    } else {
-        let raw = capture(&code,b"self.out.push_str(@0@),")?;
-        let value = decode(&raw)?;
-        let text = encode(&value)?;
-        put(&mut out,&text);
-    }
-    put(&mut out,b"\n");
-    Some(())
-}
-
-pub fn interpolate(text: &[u8], params: &[u8], encoded: bool) -> Option<Vec<u8>> {
-    if text.len() == 0 { return None; }
-    let mut out = writer();
-    let mut pos = 0usize;
-    while pos < text.len()
-        decreases text.len()-pos
-    {
-        if pos != 0 { put(&mut out,b" ++ "); }
-        if text[pos] == 123 {
-            let id = identifier(&text,pos+1)?;
-            if id.start != pos+1 || id.end >= text.len() || text[id.end] != 125 ||
-                !contains_word(&params,&text[id.start..id.end]) { return None; }
-            if encoded && equal(&text[id.start..id.end],b"name") { put(&mut out,b"specSpelling "); }
-            put(&mut out,&text[id.start..id.end]);
-            pos = id.end+1;
-        } else {
-            let end = find(&text,b"{",pos);
-            if end <= pos || end > text.len() || find(&text,b"}",pos) < end { return None; }
-            let value = encode(&text[pos..end])?;
-            put(&mut out,&value);
-            pos = end;
-        }
-    }
-    finish(out)
-}
-
-fn formatted(out: &mut Writer, arms: &[Arm], tag: &[u8], pattern: &[u8], params: &[u8])
-             -> Option<()> uses alloc {
-    let mut code = body(&arms,&tag,&pattern)?;
-    if equal(&tag,b"Ctor") || equal(&tag,b"SpecFn") {
-        let inner = capture(&code,b"{@0@}")?;
-        code = trim(&inner)?;
-    }
-    let spelling = b"let name = crate::names::spec_spelling(name);";
-    let encoded = equal(&tag,b"SpecFn") && starts_with(&code,&spelling);
-    if encoded {
-        if code.len() < spelling.len() { return None; }
-        code = trim(&code[spelling.len()..code.len()])?;
-    }
-    if code.len() == 0 || (!ends_with(&code,b",") && !ends_with(&code,b";")) { return None; }
-    let raw = capture(&code[0..code.len()-1],b"self.out.push_str(&format!(@0@))")?;
-    let format = decode(&raw)?;
-    let text = interpolate(&format,&params,encoded)?;
-    signature(&mut out,&tag,&params);
     put(&mut out,&text);
     put(&mut out,b"\n");
     Some(())
 }
 
-fn instruction(stmt: &[u8], tag: &[u8], params: &[u8]) -> Option<Vec<u8>> uses alloc {
-    if starts_with(&stmt,b"self.out.push('") {
-        let ch = capture(&stmt,b"self.out.push('@0@');")?;
-        return source::quoted_char(&ch);
-    }
-    if equal(&tag,b"Proj") && equal(&stmt,b"self.out.push_str(f);") { return copy(b"f"); }
-    if equal(&tag,b"Infix") && equal(&stmt,b"self.out.push_str(op.symbol());") { return copy(b"op"); }
-    let operand = capture(&stmt,b"self.atomic(@0@)?;")?;
-    if !contains_word(&params,&operand) { return None; }
-    Some(operand)
+fn plain(out: &mut Writer, kinds: &Kinds, arms: &Arms, name: &[u8], params: &[u8], forms: &[u8]) -> Option<()> uses alloc {
+    let code = body(&arms,&name)?;
+    let text = writes(&code,&params,&forms)?;
+    define(&mut out,&kinds,&name,&params,&text)
 }
 
-fn composite(out: &mut Writer, arms: &[Arm], tag: &[u8], pattern: &[u8], params: &[u8])
-             -> Option<()> uses alloc {
-    let code = body(&arms,&tag,&pattern)?;
-    let inner = capture(&code,b"{@0@}")?;
-    let data = trim(&inner)?;
-    if data.len() == 0 { return None; }
-    signature(&mut out,&tag,&params);
-    let mut pos = 0usize;
-    while pos < data.len()
-        decreases data.len()-pos
-    {
-        let row = line(&data,pos)?;
-        let stmt = trim(&data[row.start..row.end])?;
-        let value = instruction(&stmt,&tag,&params)?;
-        if pos > 0 { put(&mut out,b" ++ "); }
-        put(&mut out,&value);
-        pos = row.next;
-    }
-    put(&mut out,b"\n");
-    Some(())
+// A constructor is the name of its type and the name of its variant. Both
+// functions take the names in the order of the operands.
+fn constructor(out: &mut Writer, src: &[u8], kinds: &Kinds, arms: &Arms) -> Option<()> uses alloc {
+    let code = body(&arms,b"CTOR")?;
+    if !equal(&code,b"put_ctor(&mutp,&t,arg(&t,a,0),arg(&t,a,1),arg(&t,a,2));") { return None; }
+    let outer = function(&src,b"put_ctor")?;
+    let rest = between(&outer,b"fnput_ctor(p:&mutPrinter,t:&Terms,module:u64,ty:u64,variant:u64)usesalloc{put_type_name(&mutp,&t,module,ty);",b"}")?;
+    let inner = function(&src,b"put_type_name")?;
+    let head = between(&inner,b"fnput_type_name(p:&mutPrinter,t:&Terms,module:u64,ty:u64)usesalloc{",b"}")?;
+    let all = std::bytes::concat(&head,&rest)?;
+    let a = std::source_text::replace_all(&all,b",module)",b",arg(&t,a,0))")?;
+    let b = std::source_text::replace_all(&a,b",ty)",b",arg(&t,a,1))")?;
+    let writes_all = std::source_text::replace_all(&b,b",variant)",b",arg(&t,a,2))")?;
+    let text = writes(&writes_all,b"module ty variant",b"nnn")?;
+    define(&mut out,&kinds,b"CTOR",b"module ty variant",&text)
 }
 
-pub fn generate(term: &[u8], names: &[u8]) -> Option<Vec<u8>> {
-    if term.len() == 0 || names.len() == 0 || !std::rust_tokens::exact_lines(&term) { return None; }
-    let arms = collect(&term)?;
-    let encoding = spelling::generate(&names)?;
+fn specification(out: &mut Writer, kinds: &Kinds, arms: &Arms) -> Option<()> uses alloc {
+    let code = body(&arms,b"SPECFN")?;
+    let tail = b"letid=arg(&t,a,1)asusize;lettext=spec_spelling(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]]);put(&mutp,&text);";
+    if !ends_with(&code,&tail) { return plain(&mut out,&kinds,&arms,b"SPECFN",b"module name",b"nn"); }
+    let head = between(&code,b"",&tail)?;
+    let mut text = writes(&head,b"module name",b"nn")?;
+    text = std::bytes::concat(&text,b" ++ specSpelling name")?;
+    define(&mut out,&kinds,b"SPECFN",b"module name",&text)
+}
+
+pub fn generate(term: &[u8]) -> Option<Vec<u8>> {
+    if term.len() == 0 { return None; }
+    let kinds = source::kinds(&term)?;
+    source::services(&term)?;
+    let arms = collect(&term,&kinds)?;
+    let encoding = spelling::generate(&term)?;
     let mut out = writer();
-    put(&mut out,b"-- Generated by statement_operand_text.py from crates/ukehi/src/{term,names}.rs.\nnamespace NativeProof.StatementOperandTextSource\n\n");
+    put(&mut out,b"-- Generated by statement_operands.sh from toolchain/obligations/ob_term.mkt.\nnamespace NativeProof.StatementOperandTextSource\n\n");
     put(&mut out,&encoding);
     lookup(&mut out,&term,&arms)?;
-    literal(&mut out,&arms,b"Hole")?;
-    literal(&mut out,&arms,b"True")?;
-    literal(&mut out,&arms,b"False")?;
-    literal(&mut out,&arms,b"BTrue")?;
-    literal(&mut out,&arms,b"BFalse")?;
-    literal(&mut out,&arms,b"Unit")?;
-    formatted(&mut out,&arms,b"Int",b"(n)",b"n")?;
-    formatted(&mut out,&arms,b"Nat",b"(n)",b"n")?;
-    formatted(&mut out,&arms,b"Ctor",b" { module, ty, variant }",b"module ty variant")?;
-    formatted(&mut out,&arms,b"SpecFn",b" { module, name }",b"module name")?;
-    composite(&mut out,&arms,b"Not",b"(a)",b"a")?;
-    composite(&mut out,&arms,b"Neg",b"(a)",b"a")?;
-    composite(&mut out,&arms,b"BNot",b"(a)",b"a")?;
-    composite(&mut out,&arms,b"Proj",b"(e, f)",b"e f")?;
-    composite(&mut out,&arms,b"Infix",b"(op, a, b)",b"op a b")?;
+    plain(&mut out,&kinds,&arms,b"HOLE",b"",b"")?;
+    plain(&mut out,&kinds,&arms,b"TRUE",b"",b"")?;
+    plain(&mut out,&kinds,&arms,b"FALSE",b"",b"")?;
+    plain(&mut out,&kinds,&arms,b"BTRUE",b"",b"")?;
+    plain(&mut out,&kinds,&arms,b"BFALSE",b"",b"")?;
+    plain(&mut out,&kinds,&arms,b"UNIT",b"",b"")?;
+    plain(&mut out,&kinds,&arms,b"INT",b"n",b"n")?;
+    plain(&mut out,&kinds,&arms,b"NAT",b"n",b"n")?;
+    constructor(&mut out,&term,&kinds,&arms)?;
+    specification(&mut out,&kinds,&arms)?;
+    plain(&mut out,&kinds,&arms,b"NOT",b"a",b"a")?;
+    plain(&mut out,&kinds,&arms,b"NEG",b"a",b"a")?;
+    plain(&mut out,&kinds,&arms,b"BNOT",b"a",b"a")?;
+    plain(&mut out,&kinds,&arms,b"PROJ",b"e f",b"an")?;
+    plain(&mut out,&kinds,&arms,b"INFIX",b"op a b",b"oaa")?;
     put(&mut out,b"\nend NativeProof.StatementOperandTextSource\n");
     finish(out)
 }

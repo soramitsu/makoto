@@ -1,0 +1,348 @@
+use ml_buffer::Buffer;
+use ml_float_format::{general, plain};
+use ml_table::{Cell, Column, Kind, Values, cell, kind, missing};
+use ml_table_columns::present;
+use ml_table_group::{Groups, ranked, sizes};
+use ml_table_numbers::{mean, quantile, sort_numbers, variance};
+use ml_texts::{Texts, append, none, span};
+use ml_vec::{filled, push};
+
+/// Cells of text, row by row, `width` to a row.
+struct Sheet {
+    cells: Texts,
+    width: usize,
+}
+
+/// The number of characters in UTF-8, or of bytes that start one.
+fn characters(s: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..s.len() {
+        if s[i] & 0xc0 != 0x80 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The number of characters of the widest cell in each column.
+fn widths(s: &Sheet) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(s.width, 0usize)?;
+    let mut c: usize = 0;
+    for i in 0..s.cells.spans.len() {
+        let at = span(&s.cells, i);
+        let n = characters(&s.cells.bytes[at.start..at.end]);
+        if c < out.len() && n > out[c] {
+            out[c] = n;
+        }
+        c = if c +% 1 >= s.width { 0 } else { c +% 1 };
+    }
+    Ok(out)
+}
+
+/// Append the sheet with two spaces between columns. Columns with a true entry in `left` start
+/// at the left, and the others end at the right.
+fn lay_out(b: &mut Buffer, s: &Sheet, left: &[bool]) -> Result<(), Error>
+    uses alloc
+{
+    let w = widths(&s)?;
+    let mut c: usize = 0;
+    let mut owed: usize = 0;
+    for i in 0..s.cells.spans.len() {
+        let at = span(&s.cells, i);
+        let n = characters(&s.cells.bytes[at.start..at.end]);
+        let gap: usize = if c < w.len() { w[c] -% n } else { 0 };
+        let first = c < left.len() && left[c];
+        if !first {
+            owed = owed +% gap;
+        }
+        if at.start < at.end {
+            // Spaces wait until something follows them, so no line ends in any.
+            b.repeat(32, owed);
+            owed = 0;
+            b.text(&s.cells.bytes[at.start..at.end]);
+        }
+        if first {
+            owed = owed +% gap;
+        }
+        owed = owed +% 2;
+        c = c +% 1;
+        if c >= s.width {
+            b.byte(10);
+            c = 0;
+            owed = 0;
+        }
+    }
+    Ok(())
+}
+
+/// Append a text of at most 24 characters. Control characters become spaces.
+fn put_short(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let long = characters(&s) > 24;
+    let mut n: usize = 0;
+    for i in 0..s.len() {
+        if s[i] & 0xc0 != 0x80 {
+            n = n +% 1;
+        }
+        if long && n > 21 {
+            break;
+        }
+        b.byte(if s[i] < 32 || s[i] == 127 { 32 } else { s[i] });
+    }
+    if long {
+        b.text("...");
+    }
+}
+
+fn add_cell(s: &mut Sheet, b: Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let bytes = b.finish()?;
+    append(&mut s.cells, &bytes)
+}
+
+fn add_word(s: &mut Sheet, x: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    append(&mut s.cells, &x)
+}
+
+fn add_short(s: &mut Sheet, x: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_short(&mut b, &x);
+    add_cell(&mut s, b)
+}
+
+fn add_count(s: &mut Sheet, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.uint(n as u64);
+    add_cell(&mut s, b)
+}
+
+/// Add a number, or an empty cell for NaN.
+fn add_number(s: &mut Sheet, x: f64, digits: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if x == x {
+        let style = plain();
+        general(&mut b, f64_to_bits(x), digits, &style);
+    }
+    add_cell(&mut s, b)
+}
+
+fn add_kind(s: &mut Sheet, k: Kind) -> Result<(), Error>
+    uses alloc
+{
+    match k {
+        Kind::Real => add_word(&mut s, "real"),
+        Kind::Integer => add_word(&mut s, "integer"),
+        Kind::Boolean => add_word(&mut s, "boolean"),
+        Kind::Category => add_word(&mut s, "category"),
+        Kind::Text => add_word(&mut s, "text"),
+    }
+}
+
+/// Add the mean, the deviation, the least value, the quartiles and the greatest value.
+fn add_statistics(s: &mut Sheet, c: &Column) -> Result<(), Error>
+    uses alloc
+{
+    let mut x = present(&c)?;
+    add_number(&mut s, mean(&x), 4)?;
+    add_number(&mut s, f64_sqrt(variance(&x)), 4)?;
+    sort_numbers(&mut x)?;
+    for i in 0..5usize {
+        add_number(&mut s, quantile(&x, (i as f64) * 0.25), 4)?;
+    }
+    Ok(())
+}
+
+/// Append the text of cell `i` of a category or a text column.
+fn put_own(b: &mut Buffer, v: &Values, i: usize)
+    uses alloc
+{
+    match v {
+        Values::Category(k) => {
+            if i < k.codes.len() {
+                let at = span(&k.labels, k.codes[i] as usize);
+                put_short(&mut b, &k.labels.bytes[at.start..at.end]);
+            }
+        }
+        Values::Text(x) => {
+            let at = span(&x, i);
+            put_short(&mut b, &x.bytes[at.start..at.end]);
+        }
+        Values::Boolean(x) => {
+            if i < x.len() && x[i] {
+                b.text("true");
+            } else {
+                b.text("false");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Add the most frequent present value and its count, as in `red (12)`.
+fn add_frequent(s: &mut Sheet, c: &Column, g: &Groups) -> Result<(), Error>
+    uses alloc
+{
+    let n = sizes(&g)?;
+    let mut best: usize = 0;
+    let mut row: usize = 0;
+    for i in 0..n.len() {
+        if i < g.firsts.len() && n[i] > best {
+            let r: usize = g.firsts[i];
+            if r < c.valid.len() && c.valid[r] {
+                best = n[i];
+                row = r;
+            }
+        }
+    }
+    let mut b = Buffer::new();
+    if best > 0 {
+        put_own(&mut b, &c.values, row);
+        b.text(" (");
+        b.uint(best as u64);
+        b.byte(41);
+    }
+    add_cell(&mut s, b)
+}
+
+/// The number of groups without that of the missing cells.
+fn different(g: &Groups, valid: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..g.firsts.len() {
+        let r: usize = g.firsts[i];
+        if r < valid.len() && valid[r] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn add_column(s: &mut Sheet, c: &Column) -> Result<(), Error>
+    uses alloc
+{
+    let g = ranked(&c)?;
+    add_short(&mut s, &c.name)?;
+    add_kind(&mut s, kind(&c))?;
+    add_count(&mut s, missing(&c))?;
+    add_count(&mut s, different(&g, &c.valid))?;
+    let numeric = match kind(&c) {
+        Kind::Real => true,
+        Kind::Integer => true,
+        _ => false,
+    };
+    if numeric {
+        add_statistics(&mut s, &c)?;
+        add_word(&mut s, "")
+    } else {
+        for _i in 0..7usize {
+            add_word(&mut s, "")?;
+        }
+        add_frequent(&mut s, &c, &g)
+    }
+}
+
+fn add_titles(s: &mut Sheet) -> Result<(), Error>
+    uses alloc
+{
+    add_word(&mut s, "column")?;
+    add_word(&mut s, "kind")?;
+    add_word(&mut s, "missing")?;
+    add_word(&mut s, "distinct")?;
+    add_word(&mut s, "mean")?;
+    add_word(&mut s, "deviation")?;
+    add_word(&mut s, "least")?;
+    add_word(&mut s, "25%")?;
+    add_word(&mut s, "median")?;
+    add_word(&mut s, "75%")?;
+    add_word(&mut s, "greatest")?;
+    add_word(&mut s, "most frequent")
+}
+
+fn put_size(b: &mut Buffer, t: &Table)
+    uses alloc
+{
+    b.uint(t.rows as u64);
+    b.text(" rows, ");
+    b.uint(t.columns.len() as u64);
+    b.text(" columns\n");
+}
+
+pub fn describe(t: &Table) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_size(&mut b, &t);
+    if t.columns.len() == 0 {
+        return b.finish();
+    }
+    let mut s = Sheet { cells: none(), width: 12 };
+    add_titles(&mut s)?;
+    for i in 0..t.columns.len() {
+        add_column(&mut s, &t.columns[i])?;
+    }
+    let mut left = filled(12, false)?;
+    left[0] = true;
+    left[1] = true;
+    left[11] = true;
+    lay_out(&mut b, &s, &left)?;
+    b.finish()
+}
+
+fn add_shown(s: &mut Sheet, t: &Table, c: usize, r: usize) -> Result<(), Error>
+    uses alloc
+{
+    match cell(&t, c, r) {
+        Cell::Missing => add_word(&mut s, "-"),
+        Cell::Real(x) => add_number(&mut s, x, 6),
+        Cell::Integer(x) => {
+            let mut b = Buffer::new();
+            b.sint(x);
+            add_cell(&mut s, b)
+        }
+        _ => {
+            let mut b = Buffer::new();
+            if c < t.columns.len() {
+                put_own(&mut b, &t.columns[c].values, r);
+            }
+            add_cell(&mut s, b)
+        }
+    }
+}
+
+pub fn preview(t: &Table, rows: usize) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_size(&mut b, &t);
+    if t.columns.len() == 0 {
+        return b.finish();
+    }
+    let mut s = Sheet { cells: none(), width: t.columns.len() };
+    let mut left: Vec<bool> = vec_new();
+    for c in 0..t.columns.len() {
+        add_short(&mut s, &t.columns[c].name)?;
+        let number = match kind(&t.columns[c]) {
+            Kind::Real => true,
+            Kind::Integer => true,
+            _ => false,
+        };
+        push(&mut left, !number)?;
+    }
+    for r in 0..rows {
+        if r >= t.rows {
+            break;
+        }
+        for c in 0..t.columns.len() {
+            add_shown(&mut s, &t, c, r)?;
+        }
+    }
+    lay_out(&mut b, &s, &left)?;
+    b.finish()
+}

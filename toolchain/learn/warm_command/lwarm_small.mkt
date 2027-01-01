@@ -1,0 +1,120 @@
+// Predictors for a search over integers of at most 32 bits. The numeric
+// learner of the ordinary functions fits them, on the rows that are not set
+// aside. The original search is observed once on all rows.
+//
+// Interface
+//   none()              before the training
+//   train(p, id, parameters, options, problem) -> Option<Small>
+//                       None is a refusal with its reason in `problem`.
+//                       `parameters` are the names in the source
+//   ranks(w) -> Vec<usize>      the predictors in the order of trial
+//   body(w, p, id, rank, out, problem) -> bool      with its braces
+//   model(d, w, rank) -> usize  its model for the report
+//   validate(q, predictor, target, w, rank, d, problem) -> usize
+//                       both new functions of the program `q`, by their
+//                       numbers. The member `validation`, or NONE when the
+//                       predictor differs from its model
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use lnum_dynamic::Encoding;
+use lnum_fit::Fit;
+use lnum_measure::Labels;
+use lnum_measure::Probes;
+use lnum_rows::Rows;
+use lnum_shape::Shape;
+use lpkg_options::Options;
+use model::signed;
+
+pub struct Small {
+    pub fit: Fit,
+    pub shape: Shape,
+    pub plain: Encoding,
+    // The observed rows, the answers and the steps of the original search.
+    pub rows: Rows,
+    pub before: Labels,
+    pub probes: Probes,
+    pub selection: Vec<usize>
+}
+
+pub fn none() -> Small uses alloc {
+    let names = cert_text::list();
+    let f = Fit { shape: lnum_shape::shape(), encoding: lnum_dynamic::plain(), rows: lnum_rows::empty(), labels: lnum_measure::labels(),
+        probes: lnum_measure::probes(), heads: lnum_heads::heads(), params: names, ranks: vec_new(), family: 0, error: 0, fold: false, exact: false };
+    Small { fit: f, shape: lnum_shape::shape(), plain: lnum_dynamic::plain(), rows: lnum_rows::empty(), before: lnum_measure::labels(),
+        probes: lnum_measure::probes(), selection: vec_new() }
+}
+
+fn observed(p: &Image, id: usize, s: &Shape, e: &mut Encoding, o: &Options, r: &mut Rows, m: &mut Labels, q: &mut Probes,
+            problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let b = lnum_shape::bounds(&s,0);
+    if !lnum_rows::choose(&o,&b,&mut r,&mut problem) { return false; }
+    if o.probes == lpkg_options::NONE { return lnum_measure::all(&p,id,&s,&r,&e,&mut m,&mut problem); }
+    lnum_measure::acquire(&p,id,&s,&mut r,&mut e,o.probes,&mut m,&mut q,&mut problem)
+}
+
+pub fn train(p: &Image, id: usize, parameters: &List, o: &Options, problem: &mut Vec<u8>) -> Option<Small> uses alloc,env,fs,io {
+    let mut s = lnum_shape::shape();
+    if !lnum_shape::read(&p,id,id,false,&mut s,&mut problem) { return None; }
+    let mut e = lnum_dynamic::plain();
+    let mut r = lnum_rows::empty();
+    let mut m = lnum_measure::labels();
+    let mut q = lnum_measure::probes();
+    if !observed(&p,id,&s,&mut e,&o,&mut r,&mut m,&mut q,&mut problem) { return None; }
+    let n = lnum_rows::count(&r);
+    let chosen = lwarm_split::selection(n);
+    if chosen.len() == 0 { put(&mut problem,&lwarm_split::TOO_FEW); return None; }
+    let others = lwarm_split::fitting(n,&chosen);
+    let mut cells: Vec<u64> = vec_new();
+    let mut answers: Vec<u64> = vec_new();
+    for i in 0usize..others.len() {
+        for j in 0usize..r.width { core_types::append(&mut cells,r.cells[others[i]*r.width+j]); }
+        core_types::append(&mut answers,m.cells[others[i]]);
+    }
+    let f = lnum_fit::from_examples(&p,id,id,&cells,&answers,&o,&parameters,&mut problem)?;
+    let made = Small { fit: f, shape: s, plain: e, rows: r, before: m, probes: q, selection: chosen };
+    Some(made)
+}
+
+pub fn ranks(w: &Small) -> Vec<usize> uses alloc { lnum_fit::seeds(&w.fit) }
+
+pub fn body(w: &Small, p: &Image, id: usize, rank: usize, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let one = [rank];
+    lnum_fit::body(&w.fit,&p,id,id,&one,false,&mut out,&mut problem)
+}
+
+pub fn model(d: &mut Doc, w: &Small, rank: usize) -> usize uses alloc {
+    let one = [rank];
+    lnum_fit::model(&mut d,&w.fit,&one)
+}
+
+pub fn validate(q: &Image, predictor: usize, target: usize, w: &Small, rank: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize
+        uses alloc,io {
+    let one = [rank];
+    let seed = lnum_fit::validate(&mut d,&w.fit,&q,predictor,&one,&mut problem);
+    if seed == NONE { return NONE; }
+    let mut after = lnum_measure::labels();
+    if !lnum_measure::all(&q,target,&w.shape,&w.rows,&w.plain,&mut after,&mut problem) { return NONE; }
+    let rows = cert_value::array(&mut d);
+    let mut s = lwarm_report::sums();
+    let width = w.rows.width;
+    for k in 0usize..w.selection.len() {
+        let i = w.selection[k];
+        let input = cert_value::array(&mut d);
+        for j in 0usize..width {
+            let n = cert_value::integer(&mut d,signed(w.rows.cells[i*width+j]));
+            cert_value::push(&mut d,input,n);
+        }
+        let teacher = cert_value::integer(&mut d,signed(w.before.cells[i]));
+        let found = cert_value::integer(&mut d,signed(after.cells[i]));
+        lwarm_report::add(&mut d,&mut s,rows,input,teacher,found,w.before.steps[i],after.steps[i]);
+    }
+    let mut asked = 0usize;
+    if w.probes.order.len() == 0 { asked = cert_value::null(&mut d); } else { asked = lnum_report::probes(&mut d,&w.probes); }
+    let mode = lnum_rows::mode_name(w.rows.mode);
+    let out = lwarm_report::begin(&mut d,lnum_rows::count(&w.rows),&mode,asked,seed);
+    lwarm_report::finish(&mut d,out,rows,&s);
+    out
+}

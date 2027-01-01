@@ -1,0 +1,48 @@
+--- a/symbols.mkt
++++ b/symbols.mkt
+@@ -415,4 +415,11 @@
+ fn indexed_import(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: usize, start: usize) -> bool {
+     if path >= s.len() { return false; }
++    // Both the section markers and the pairs advance in source order.
++    // As in indexed_section, only markers strictly before p count.
++    // Bound the walk by the size of the type table. With many functions
++    // and few imports, leave the remaining rows to the exact check below.
++    let limit = catalog.len() - start;
++    let mut slot: usize = 1;
++    let mut owned = caller == s.len();
+     let mut i: usize = start;
+     while i < catalog.len() && i < 16384
+@@ -425,8 +432,22 @@
+             if offset < 16777218 || offset > 33554434 { return false; }
+             let p: usize = (offset - 16777218) as usize;
+-            let module: usize = next(&s, p);
+-            if at(&s, p, b"use") && same_token(&s, path, module) && same_token(&s, name, next(&s, next(&s, module))) {
+-                let current: usize = section(&catalog, &s, p);
+-                if import_owner(&s, current, caller) { return true; }
++            if p < s.len() && s[p] == 117 {
++                while slot < start && slot < limit && catalog[slot] < p as u64
++                    decreases start - slot
++                {
++                    let marker = catalog[slot] as usize;
++                    if s[marker] == 35 {
++                        let current = next(&s, next(&s, marker));
++                        owned = import_owner(&s, current, caller);
++                    }
++                    slot += 1;
++                }
++                if (owned || slot >= limit) && at(&s, p, b"use") {
++                    let module = next(&s, p);
++                    if same_token(&s, path, module) && same_token(&s, name, next(&s, next(&s, module))) {
++                        let current = section(&catalog, &s, p);
++                        if import_owner(&s, current, caller) { return true; }
++                    }
++                }
+             }
+         }
+@@ -447,5 +468,5 @@
+         if a < 16777218 || b < 16777218 || a > 33554434 || b > 33554434 { return 0; }
+         let item: usize = (b - 16777218) as usize;
+-        if item > 0 && item < s.len() && item <= 16777216 && same_token(&s, item, member) {
++        if item > 0 && item < s.len() && item <= 16777216 && s[item] == s[member] && same_token(&s, item, member) {
+             let p: usize = (a - 16777218) as usize;
+             if p >= item || record_name(&s, p) != item { return 0; }

@@ -31,7 +31,7 @@ entry_tools() {
 
 compare() {
     jq -scS . "$1" "$2" >"$work/compare"
-    "$MAKOTO_MODULE_IDENTITY" compare "$work/compare" >/dev/null
+    confirm "$MAKOTO_MODULE_IDENTITY" compare "$work/compare"
 }
 generation() {
     local report=$1
@@ -60,7 +60,7 @@ merge_imports() {
     "$entry_reader" merge "$work/groups" >"$work/merge"
     jq -r '.[0][] | [.[0],.[1],.[2].source_sha256,.[2].object_sha256] | @tsv' "$work/merge" >"$work/files"
     while IFS=$'\t' read -r name group source_hash object_hash; do
-        [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
+        [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || return 1
         case $group in
             0) roots=("${first[@]}") ;;
             1) roots=("${second[@]}") ;;
@@ -77,8 +77,8 @@ merge_imports() {
         cp "$dir/$rel.olean" "$target.olean"
         if [[ $dir = "$lib" ]]; then dir=$formal; fi
         cp "$dir/$rel.lean" "$target.lean"
-        "$suite" check-hash "$target.lean" "$source_hash" >/dev/null
-        "$suite" check-hash "$target.olean" "$object_hash" >/dev/null
+        confirm "$suite" check-hash "$target.lean" "$source_hash"
+        confirm "$suite" check-hash "$target.olean" "$object_hash"
     done <"$work/files"
     jq -cS '.[0]|map({key:.[0],value:.[2]})|from_entries' "$work/merge" >"$work/bound"
 }
@@ -87,7 +87,7 @@ publish_entry() {
     local filename=$1
     "$entry_reader" pretty "$work/result" >"$tmp/$filename"
     cp "$tmp/$filename" "$stage/$filename"
-    [[ ! -e $out/${stage##*/} && ! -d $out/$filename ]]
+    [[ ! -e $out/${stage##*/} && ! -d $out/$filename ]] || return 1
     mv "$stage" "$out/"
     mv -f "$tmp/$filename" "$out/$filename"
     jq -r '.theorem' "$out/$filename"

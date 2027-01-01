@@ -1,0 +1,60 @@
+
+; Recover the high-water mark directly from the length trace.
+; The witness counts complete rows even when the last one is stale.
+(thm NvRowsExist
+  (Pi at JfAddr w BiI len BiI n BiI
+    (-> (JfStride at w) (NyHistory at w len n) (NyHolds at len n)))
+  (fn at JfAddr w BiI len BiI n BiI stride (JfStride at w) trace (NyHistory at w len n)
+    (trace (NyHolds at) (NyInit at w stride)
+      (fn size BiI k BiI more BiI next BiI prior (NyHolds at size k)
+          inc (BiEq next (BiS k)) change (NyChange (at k BiZ) size w more)
+        (left (NyHolds at more next) (NyReads at w more next)
+          (right (BiLe size more) (NySafe at w more next)
+            (NyStep at w size k more next stride prior inc change))))
+      (NyPop at))))
+(def NvFieldsSafe (-> JfAddr BiI RwAddr BiI BiI RwAddr BiI Prop)
+  (fn at JfAddr w BiI F RwAddr len BiI n BiI G RwAddr after BiI
+    (Pi i BiI j BiI (-> (BiLt i n) (BiLt j w)
+      (And (BiLt (at i j) len) (And (BiLt (at i j) after)
+        (McWordEq (F (at i j)) (G (at i j)))))))))
+(thm NvUnchanged
+  (Pi at JfAddr w BiI F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+    (-> (JfStride at w) (NyHolds at len n) (NyHolds at after m)
+      (BiEq n m) (NrKeep at w F n G) (NvFieldsSafe at w F len n G after)))
+  (fn at JfAddr w BiI F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+      stride (JfStride at w) before (NyHolds at len n) end (NyHolds at after m)
+      eq (BiEq n m) keep (NrKeep at w F n G)
+      i BiI j BiI inside (BiLt i n) col (BiLt j w)
+    (let p (at i j) (let same (McWordEq (F p) (G p))
+      (pair (BiLt p len) (And (BiLt p after) same)
+        (NyRead at w len n stride before i j inside col)
+        (pair (BiLt p after) same (NyRead at w after m stride end i j (eq (BiLt i) inside) col)
+          (keep i j inside col)))))))
+
+
+
+(thm NvStable
+  (-> BiInj BiSep (Pi op NvPut put NpAdd small Prop idx JwIndex at JfAddr w BiI
+      F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+    (-> (NvGood op put at w) (NpCorrect put small idx at w) (JfStride at w)
+        (NyHistory at w len n) (NvBalanced op F len n G after m)
+        (And (BiLe len after) (And (BiEq n m)
+          (Pi i BiI j BiI (-> (BiLt i n) (BiLt j w)
+            (And (BiLt (at i j) len) (And (BiLt (at i j) after)
+              (McWordEq (F (at i j)) (G (at i j))))))))))))
+  (fn inj BiInj sep BiSep op NvPut put NpAdd small Prop idx JwIndex at JfAddr w BiI
+      F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+      good (NvGood op put at w) correct (NpCorrect put small idx at w) stride (JfStride at w)
+      prior (NyHistory at w len n) calls (NvBalanced op F len n G after m)
+    (let before (NvRowsExist at w len n stride prior)
+    (let safe (NvFieldsSafe at w F len n G after)
+    (let out (And (BiLe len after) (And (BiEq n m) safe))
+      (NvGrow op put at w F len n G after m good before stride calls out
+        (fn le (BiLe len after) end (NyHolds at after m)
+          (NvPreserve inj sep op put PlSmallTest small idx at w (fn k BiI BiZ)
+            F len n G after m good correct stride prior calls out
+            (fn eq (BiEq n m) stable (NrKeep at w F n G)
+              (pair (BiLe len after) (And (BiEq n m) safe) le
+                (pair (BiEq n m) safe eq
+                  (NvUnchanged at w F len n G after m stride before end eq stable))))))))))))
+

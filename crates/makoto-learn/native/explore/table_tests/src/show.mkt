@@ -1,0 +1,80 @@
+use ml_table::{Cell, Column, Values, cell};
+use ml_texts::{Texts, span};
+
+/// Append `s` in hexadecimal.
+fn put_hex(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    for i in 0..s.len() {
+        b.hex(s[i] as u64, 2);
+    }
+}
+
+fn kind_letter(v: &Values) -> u8 {
+    match v {
+        Values::Real(_) => 114,
+        Values::Integer(_) => 105,
+        Values::Boolean(_) => 98,
+        Values::Category(_) => 99,
+        Values::Text(_) => 116,
+    }
+}
+
+fn put_part(b: &mut Buffer, t: &Texts, i: usize)
+    uses alloc
+{
+    let at = span(&t, i);
+    put_hex(&mut b, &t.bytes[at.start..at.end]);
+}
+
+fn put_own(b: &mut Buffer, c: &Column, i: usize)
+    uses alloc
+{
+    b.byte(116);
+    match c.values {
+        Values::Category(k) => put_part(&mut b, &k.labels, i),
+        Values::Text(x) => put_part(&mut b, &x, i),
+        _ => {}
+    }
+}
+
+fn put_cell(b: &mut Buffer, t: &Table, column: usize, row: usize)
+    uses alloc
+    requires column < t.columns.len()
+{
+    match cell(&t, column, row) {
+        Cell::Missing => b.byte(45),
+        Cell::Real(x) => {
+            b.byte(114);
+            b.hex(f64_to_bits(x), 16);
+        }
+        Cell::Integer(x) => {
+            b.byte(105);
+            b.sint(x);
+        }
+        Cell::Boolean(x) => {
+            b.byte(98);
+            b.uint(if x { 1 } else { 0 });
+        }
+        Cell::Label(i) => put_own(&mut b, &t.columns[column], i),
+        Cell::Text(i) => put_own(&mut b, &t.columns[column], i),
+    }
+}
+
+pub fn put_table(b: &mut Buffer, t: &Table) {
+    b.text("table ");
+    b.uint(t.rows as u64);
+    b.byte(32);
+    b.uint(t.columns.len() as u64);
+    b.byte(10);
+    for c in 0..t.columns.len() {
+        b.byte(kind_letter(&t.columns[c].values));
+        b.byte(32);
+        put_hex(&mut b, &t.columns[c].name);
+        for r in 0..t.rows {
+            b.byte(32);
+            put_cell(&mut b, &t, c, r);
+        }
+        b.byte(10);
+    }
+}

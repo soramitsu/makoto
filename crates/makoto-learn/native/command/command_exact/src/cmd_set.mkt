@@ -1,0 +1,99 @@
+use learn_failure::{made, plain};
+
+/// The largest prime below 2^64.
+const PRIME: BigInt = 18446744073709551557;
+
+pub fn none() -> Set {
+    Set { slots: vec_new(), count: 0 }
+}
+
+pub fn same(a: &[BigInt], b: &[BigInt]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn hash(row: &[BigInt]) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..row.len() {
+        let r: BigInt = row[i] % PRIME;
+        let r: BigInt = if r < 0 { r + PRIME } else { r };
+        let w: u64 = if r < 0 || r > 18446744073709551615 { 0 } else { r as u64 };
+        h = (h ^ w) *% 11400714819323198485;
+        h = h ^ (h >> 32);
+    }
+    h
+}
+
+/// The slot that holds the row or that is free for it, and the number of slots when there is
+/// neither.
+fn slot(slots: &[usize], rows: &[Vec<BigInt>], row: &[BigInt]) -> usize
+    ensures result <= slots.len()
+{
+    let n = slots.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut at: usize = (hash(&row) % (n as u64)) as usize;
+    for i in 0..n
+        invariant at < n
+    {
+        let k = slots[at];
+        if k == 0 || (k <= rows.len() && same(&rows[k - 1], &row)) {
+            return at;
+        }
+        at = if at + 1 < n { at + 1 } else { 0 };
+    }
+    n
+}
+
+pub fn position(set: &Set, rows: &[Vec<BigInt>], row: &[BigInt]) -> Option<usize> {
+    let at = slot(&set.slots, &rows, &row);
+    if at >= set.slots.len() {
+        return None;
+    }
+    let k = set.slots[at];
+    if k == 0 || k > rows.len() { None } else { Some(k - 1) }
+}
+
+/// Write `k` into the slot of its row.
+fn place(slots: &mut [usize], rows: &[Vec<BigInt>], k: usize)
+    ensures slots.len() == old(slots).len()
+{
+    if k == 0 || k > rows.len() {
+        return;
+    }
+    let at = slot(&slots, &rows, &rows[k - 1]);
+    if at < slots.len() {
+        slots[at] = k;
+    }
+}
+
+pub fn insert(set: &mut Set, rows: &[Vec<BigInt>], k: usize) -> Result<(), Failure> {
+    if k >= rows.len() {
+        return Err(plain(Error::Domain));
+    }
+    let size = set.slots.len();
+    // At least half of the slots stay free.
+    if set.count >= size / 2 {
+        if size > usize::MAX / 4 {
+            return Err(plain(Error::Limit));
+        }
+        let mut wider = made(if size < 8 { 16 } else { size * 2 }, 0usize)?;
+        for i in 0..size
+            invariant size == set.slots.len()
+        {
+            place(&mut wider, &rows, set.slots[i]);
+        }
+        set.slots = wider;
+    }
+    place(&mut set.slots, &rows, k + 1);
+    set.count = set.count +% 1;
+    Ok(())
+}

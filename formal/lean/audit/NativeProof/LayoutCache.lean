@@ -9,6 +9,9 @@ are recomputed. Siblings see all earlier insertions, even on failure.
 The map is indexed by slots of the dependency-ordered graph. This models
 lookup and insertion under the same program, assuming a consistent
 renaming from TypeId to the corresponding nominal slot.
+
+This is the recursion of the Rust interpreter of revision 48cecfbf, which
+also stored refinements. LayoutTable has the table of toolchain/interp.
 -/
 namespace NativeProof.LayoutCache
 open LayoutArithmetic ElementLayout

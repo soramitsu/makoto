@@ -1,0 +1,92 @@
+use ml_error::Error;
+use ml_fontfile_container::{HEAD, Part, Tables};
+
+/// The measures of a font, in font units, of which `units` make the font size. Heights count
+/// upward from the baseline, so what lies below it is negative.
+#[derive(Copy)]
+pub struct Metrics {
+    /// Units for the font size, from 16 to 16384. 1000 and 2048 are common.
+    pub units: u16,
+    /// The number of glyphs, at least 1.
+    pub glyphs: u16,
+    /// How many glyphs state an advance width, at least 1. The others are as wide as the last.
+    pub advances: u16,
+    /// The extents of a line for typographic work: `sTypoAscender` and its companions of the
+    /// table `OS/2`, or those of `hhea` in a font without it.
+    pub ascent: i16,
+    pub descent: i16,
+    pub gap: i16,
+    /// The ascender, the descender and the gap of `hhea`, by which most programs space lines.
+    pub line_ascent: i16,
+    pub line_descent: i16,
+    pub line_gap: i16,
+    /// The heights of capitals and of lower-case letters like x, as the font states them, or 0.
+    /// `ml_fontfile::open` measures `H` and `x` where a font with TrueType outlines states none.
+    pub cap: i16,
+    pub x_height: i16,
+    /// The slant in degrees counter-clockwise from upright, times 65536. Italics lean to the
+    /// right and have negative angles.
+    pub angle: i32,
+    /// The box around all glyphs.
+    pub left: i16,
+    pub bottom: i16,
+    pub right: i16,
+    pub top: i16,
+    /// 400 is regular and 700 bold. 0 in a font that does not say.
+    pub weight: u16,
+    pub bold: bool,
+    pub slanted: bool,
+    /// All glyphs are equally wide.
+    pub fixed: bool,
+    /// The entry `fsType` of `OS/2`, by which the maker restricts embedding. See
+    /// `ml_fontfile::may_embed`.
+    pub embedding: u16,
+    /// Whether the positions in `loca` have 32 bits.
+    pub long_offsets: bool,
+}
+
+/// What `open` promises of the measures.
+pub spec fn sound(m: Metrics) -> bool {
+    16 <= m.units && m.units <= 16384 && 1 <= m.advances && m.advances <= m.glyphs
+}
+
+/// Read the measures from the tables `head`, `hhea`, `maxp`, `OS/2` and `post` of the file `d`.
+///
+/// `Error::Format` holds the position of a table that is too short or of an entry with a value
+/// that has no meaning. The last two tables may be missing or short, and then their entries are 0.
+pub fn metrics(d: &[u8], t: &Tables) -> Result<Metrics, Error>
+    ensures match result {
+        Ok(m) => sound(m),
+        Err(_) => true,
+    }
+    ensures t.parts[HEAD].len < 54 ==> is_err(result);
+
+example metrics([], Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] }) == Err(
+    Error::Format(0),
+);
+example metrics([], Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] }) != Ok(
+    Metrics {
+        units: 1000,
+        glyphs: 1,
+        advances: 1,
+        ascent: 0,
+        descent: 0,
+        gap: 0,
+        line_ascent: 0,
+        line_descent: 0,
+        line_gap: 0,
+        cap: 0,
+        x_height: 0,
+        angle: 0,
+        left: 0,
+        bottom: 0,
+        right: 0,
+        top: 0,
+        weight: 0,
+        bold: false,
+        slanted: false,
+        fixed: false,
+        embedding: 0,
+        long_offsets: false,
+    },
+);

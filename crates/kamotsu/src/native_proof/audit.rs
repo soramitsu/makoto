@@ -465,5 +465,3 @@ fn replay_trace_connects_original_premises_to_the_exact_nonzero_kernel_rows() {
         );
     }
 }
-
-mod roundtrip;

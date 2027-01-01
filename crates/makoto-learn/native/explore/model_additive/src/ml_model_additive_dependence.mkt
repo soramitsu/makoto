@@ -1,0 +1,156 @@
+use ml_matrix::zeros;
+use ml_model_additive_rank::{LEAST_PART, Triangle, bare_columns, chosen, triangle};
+use ml_model_additive_rows::{Which, information};
+use ml_model_additive_state::cell;
+use ml_model_terms::NONE;
+use ml_qr::{factor, solve};
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The number of the block that column `j` of the fit belongs to, or `NONE` for the constant.
+fn block_with(l: &Layout, j: usize) -> usize {
+    let mut out = NONE;
+    for k in 0..l.blocks.len() {
+        let b = l.blocks[k];
+        if j >= b.column && j -% b.column < b.columns {
+            out = k;
+        }
+    }
+    out
+}
+
+/// The parts that take part in the best combination of the kept columns before column `c`.
+fn others(l: &Layout, t: &Triangle, columns: &[usize], kept: &[usize], c: usize) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+{
+    let m = t.r.cols;
+    let mut before: Vec<usize> = vec_new();
+    for i in 0..kept.len() {
+        if kept[i] < c {
+            push(&mut before, kept[i])?;
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    let n = before.len();
+    if n == 0 {
+        return Ok(out);
+    }
+    let mut a = zeros(m, n)?;
+    let mut b = filled(m, 0.0)?;
+    let mut size = 0.0;
+    for i in 0..m {
+        let v = cell(&t.r.data, i *% m +% c);
+        set(&mut b, i, v);
+        size = size + v * v;
+        for k in 0..n {
+            if k < before.len() {
+                let u = cell(&t.r.data, i *% m +% before[k]);
+                set(&mut a.data, i *% n +% k, u);
+            }
+        }
+    }
+    let f = factor(&a)?;
+    let z = solve(&f, &b)?;
+    for q in 0..l.blocks.len() {
+        // What the columns of this block give together.
+        let mut share = 0.0;
+        for i in 0..m {
+            let mut s = 0.0;
+            for k in 0..n {
+                if k < before.len() && before[k] < columns.len() {
+                    if block_with(&l, columns[before[k]]) == q {
+                        s = s + cell(&z, k) * cell(&a.data, i *% n +% k);
+                    }
+                }
+            }
+            share = share + s * s;
+        }
+        if q < l.blocks.len() && f64_sqrt(share) > LEAST_PART * f64_sqrt(size) {
+            let part = l.blocks[q].part;
+            if out.len() == 0 || out[out.len() - 1] != part {
+                push(&mut out, part)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Element `k`, or a number that is no place.
+fn element(v: &[usize], k: usize) -> usize {
+    if k < v.len() { v[k] } else { 18446744073709551615 }
+}
+
+fn listed(l: &Layout, t: &Triangle, columns: &[usize], bare: &[usize]) -> Result<
+    Vec<Dependence>,
+    Error,
+>
+    uses alloc
+{
+    let c = chosen(&t)?;
+    let mut out: Vec<Dependence> = vec_new();
+    for k in 0..c.aliased.len() {
+        let i = element(&c.aliased, k);
+        if i < columns.len() {
+            let j = columns[i];
+            let q = block_with(&l, j);
+            if q < l.blocks.len() {
+                let block = l.blocks[q];
+                let list = others(&l, &t, &columns, &c.kept, i)?;
+                let mut free = false;
+                for r in 0..bare.len() {
+                    if bare[r] == j {
+                        free = true;
+                    }
+                }
+                let d = Dependence {
+                    block: block,
+                    column: j -% block.column,
+                    bare: free,
+                    others: list,
+                };
+                push(&mut out, d)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn among_bare(l: &Layout, x: &Matrix, weights: &[f64], penalties: &[f64]) -> Result<
+    Vec<Dependence>,
+    Error,
+> {
+    let columns = bare_columns(&l, &penalties)?;
+    let none: [f64; 0] = [];
+    let t = triangle(&l, &x, &weights, &columns, &none)?;
+    listed(&l, &t, &columns, &columns)
+}
+
+pub fn among_all(m: &Model, x: &Matrix) -> Result<Vec<Dependence>, Error> {
+    let mut columns: Vec<usize> = vec_new();
+    let mut bare: Vec<usize> = vec_new();
+    for j in 0..m.ridge.len() {
+        if m.ridge[j] < INFINITY {
+            push(&mut columns, j)?;
+        }
+        if m.ridge[j] == 0.0 {
+            push(&mut bare, j)?;
+        }
+    }
+    let n = m.linear.len();
+    let mut ws = filled(n, 0.0)?;
+    let mut scores = filled(n, 0.0)?;
+    information(&m.response, &m.linear, Which::Expected, &mut ws, &mut scores);
+    let t = triangle(&m.layout, &x, &ws, &columns, &m.ridge)?;
+    listed(&m.layout, &t, &columns, &bare)
+}

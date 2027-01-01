@@ -1,0 +1,217 @@
+use scope::Names;
+use scope::Source;
+use scope::one;
+
+/// The state of a translation. `reads` are the reads of a document.
+/// `functions` are the translated functions, the first FOREIGN of them
+/// operations of the environment, and `first` says where the parameters of
+/// each one begin in `kinds` and `writes`. `gives` and `given` are the result
+/// and the mutable parameters of the function in translation. `before` holds
+/// text that belongs in front of an earlier place of the output.
+pub struct Lift {
+    pub at: usize,
+    pub temp: u64,
+    pub depth: usize,
+    pub out: Vec<u8>,
+    pub locals: Names,
+    pub constants: Names,
+    pub fields: Names,
+    pub reads: Names,
+    pub functions: Names,
+    pub first: Vec<u64>,
+    pub kinds: Vec<u64>,
+    pub writes: Vec<u64>,
+    pub gives: u64,
+    pub given: Vec<u8>,
+    pub places: Vec<u64>,
+    pub before: Vec<Vec<u8>>,
+}
+pub const FOREIGN: usize = 3;
+/// States without names for the examples.
+pub spec fn start() -> Lift {
+    Lift { at:0, temp:0, depth:0, out:[],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn second() -> Lift {
+    Lift { at:1, temp:0, depth:0, out:[],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn third() -> Lift {
+    Lift { at:2, temp:0, depth:0, out:[],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn inner() -> Lift {
+    Lift { at:0, temp:0, depth:1, out:[],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn innermost() -> Lift {
+    Lift { at:0, temp:0, depth:3, out:[],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn counted() -> Lift {
+    Lift { at:0, temp:1, depth:0, out:[],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn one_line() -> Lift {
+    Lift { at:0, temp:0, depth:0, out:[10,120],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+pub spec fn one_step() -> Lift {
+    Lift { at:0, temp:0, depth:0, out:[10,40,120,41,46,98,105,110,100,32,102,117,110,32,116,49,32,61,62],
+        locals:Names { names:[], homes:[], kinds:[], open:[] },
+        constants:Names { names:[], homes:[], kinds:[], open:[] },
+        fields:Names { names:[], homes:[], kinds:[], open:[] },
+        reads:Names { names:[], homes:[], kinds:[], open:[] },
+        functions:Names { names:[], homes:[], kinds:[], open:[] },
+        first:[], kinds:[], writes:[], gives:0, given:[], places:[], before:[] }
+}
+
+/// A translated expression. The level says where it needs brackets: 2
+/// nowhere, 1 as an argument, 0 also beside an operator.
+pub struct Value {
+    pub text: Vec<u8>,
+    pub kind: u64,
+    pub level: u64,
+}
+
+/// The text of a value, in brackets if its level is too low.
+pub fn at_level(v: &Value, level: u64) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(t) => (v.level >= level ==> t.len() == v.text.len()) && (v.level < level ==> t.len() == v.text.len()+2),
+        None => true,
+    };
+example at_level(Value { text:[120], kind:1, level:1 },1) admits Some([120]);
+example at_level(Value { text:[120], kind:1, level:1 },2) admits Some([40,120,41]);
+example at_level(Value { text:[120], kind:1, level:1 },2) forbids Some([120]);
+
+/// Read one token.
+pub fn expect(s: &Source, l: &mut Lift, token: &[u8]) -> Option<()>
+    ensures match result { Some(_) => old(l).at < s.marks.len()/2, None => true, };
+example expect(Source { module:[], text:[40], marks:[0,1] },start() => second(),b"(") admits Some(());
+example expect(Source { module:[], text:[40], marks:[0,1] },second() => third(),b"(") forbids Some(());
+
+/// Change the indentation.
+pub fn deeper(l: &mut Lift, n: usize) -> Option<()>
+    ensures match result { Some(_) => l.depth == old(l).depth+n, None => true, };
+example deeper(inner() => innermost(),2) admits Some(());
+example deeper(inner() => inner(),2) forbids Some(());
+pub fn back(l: &mut Lift, n: usize) -> Option<()>
+    ensures match result { Some(_) => l.depth+n == old(l).depth, None => true, };
+example back(innermost() => inner(),2) admits Some(());
+example back(innermost() => innermost(),2) forbids Some(());
+
+/// Write a new line with the present indentation.
+pub fn line(l: &mut Lift, text: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => l.out.len() > old(l).out.len(), None => true, };
+example line(start() => one_line(),b"x") admits Some(());
+example line(start() => start(),b"x") forbids Some(());
+/// A new variable of the model.
+pub fn fresh(l: &mut Lift) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => l.temp == old(l).temp+1 && t.len() >= 2, None => true, };
+example fresh(start() => counted()) admits Some([116,49]);
+example fresh(start() => start()) forbids Some([116,49]);
+/// (TEXT).bind fun PATTERN =>
+pub fn step(l: &mut Lift, text: &[u8], pattern: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => l.out.len() > old(l).out.len(), None => true, };
+example step(start() => one_step(),b"x",b"t1") admits Some(());
+example step(start() => start(),b"x",b"t1") forbids Some(());
+
+/// Two or three words. The third one can be empty.
+pub fn spaced(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => t.len() > a.len()+b.len(), None => true, };
+example spaced(b"a",b"b",b"") admits Some([97,32,98]);
+example spaced(b"a",b"b",b"") forbids Some([97,98]);
+pub fn pick(first: bool, a: &[u8], b: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => (first ==> t.len() == a.len()) && (!first ==> t.len() == b.len()), None => true, };
+example pick(true,b"a",b"bb") admits Some([97]);
+example pick(false,b"a",b"bb") forbids Some([97]);
+/// A checked operation of the model with two arguments.
+pub fn checked(l: &mut Lift, name: &[u8], a: &Value, b: &Value) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => t.len() > name.len()+a.text.len(), None => true, };
+example checked(start() => start(),b"f",Value { text:[120], kind:1, level:2 },Value { text:[121], kind:1, level:2 })
+    admits Some([102,32,120,32,121]);
+example checked(start() => start(),b"f",Value { text:[120], kind:1, level:2 },Value { text:[121], kind:1, level:2 })
+    forbids Some([102,120]);
+
+/// The name of a variable in the model. The mark keeps it apart from the
+/// words of Lean.
+pub fn local(name: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => t.len() == name.len()+1, None => true, };
+example local(b"x") admits Some([120,39]);
+example local(b"x") forbids Some([120]);
+/// The bytes of a quoted token as a list of the model, and their number.
+pub fn literal(text: &[u8], count: &mut usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => text.len() >= 2, None => true, };
+example literal([34,65,34],0 => 1) admits Some([91,54,53,93]);
+example literal([34],0 => 0) forbids Some([91,93]);
+/// A name with its module. The constants of np_cert stand without it.
+pub fn qualified(n: &Names, k: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => k < n.names.len() && k < n.homes.len(), None => true, };
+example qualified(one(),0) admits Some([46,97]);
+example qualified(one(),1) forbids Some([46,97]);
+pub fn bracketed(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => t.len() == text.len()+2, None => true, };
+example bracketed(b"x") admits Some([40,120,41]);
+example bracketed(b"x") forbids Some([120]);
+/// let NAME := { NAME with MEMBER := TEXT }
+pub fn updated(name: &[u8], member: &[u8], text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => t.len() >= text.len()+2, None => true, };
+example updated(b"c",b"m",b"1") admits Some([108,101,116,32,99,32,58,61,32,123,32,99,32,119,105,116,104,32,109,32,58,61,32,49,32,125]);
+example updated(b"c",b"m",b"1") forbids Some([49]);
+
+/// Translate the expression at the present token. Its operators bind at
+/// least as strongly as `least`. Every level of nesting needs fuel.
+pub fn value(s: &Source, l: &mut Lift, least: u64, fuel: usize) -> Option<Value>
+    uses alloc
+    ensures match result { Some(_) => fuel > 0, None => true, };
+example value(Source { module:[], text:[55], marks:[0,1] },start() => second(),0,40)
+    admits Some(Value { text:[55], kind:0, level:2 });
+example value(Source { module:[], text:[55], marks:[0,1] },start() => second(),0,0)
+    forbids Some(Value { text:[55], kind:0, level:2 });

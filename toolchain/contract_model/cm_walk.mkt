@@ -1,0 +1,318 @@
+// One walk over the executable parts of Core. It copies a value from a
+// program into the work image, copies or renumbers a value that is already
+// there, or only reads. In all of them it visits the locals and the numbers of
+// functions, constants and types in the order of `cm_work::parts`, which is
+// the order of the Rust model. Proof statements are dropped.
+//
+// The open values are in a list, so no nesting is too deep.
+use cm_work::Work;
+use image::Image;
+use wire::Type;
+use core_ids::STMT_KIND;
+use core_ids::STMTKIND_GHOST;
+
+const COPY: u64 = 0;
+const CLONE: u64 = 1;
+const PLACE: u64 = 2;
+const READ: u64 = 3;
+// Read a value of the work image.
+const LOOK: u64 = 4;
+
+// Far above every real walk. It only ends a walk over a damaged image that
+// contains itself.
+const STEPS: u64 = 1099511627776;
+
+// The numbers of one table in the order of their discovery. `index` has the
+// new number plus one. A fixed table leaves the numbers as they are.
+pub struct Table { fixed: bool, order: Vec<u64>, index: Vec<u64> }
+pub struct Ids { pub fns: Table, pub consts: Table, pub types: Table }
+
+// `map` has the new number of each local plus one, and 0 for a local that
+// may not be used. `seen` has the old numbers in the order of the visit,
+// with repetitions, when `trace` is set.
+pub struct Slots { pub map: Vec<u64>, pub trace: bool, pub seen: Vec<u64> }
+
+pub fn fixed() -> Table { Table { fixed: true, order: vec_new(), index: vec_new() } }
+
+pub fn table(size: usize) -> Option<Table> uses alloc {
+    let mut index: Vec<u64> = vec_new();
+    let ready = vec_try_reserve(&mut index,size);
+    if !ready { return None; }
+    for i in 0usize..size { vec_push(&mut index,0u64); }
+    Some(Table { fixed: false, order: vec_new(), index: index })
+}
+
+pub fn same_ids() -> Ids { Ids { fns: fixed(), consts: fixed(), types: fixed() } }
+
+pub fn intern(t: &mut Table, id: u64) -> Option<u64> uses alloc {
+    if t.fixed { return Some(id); }
+    if id >= t.index.len() as u64 { return None; }
+    let known = t.index[id as usize];
+    if known > 0 { return Some(known-1); }
+    let ready = vec_try_reserve(&mut t.order,1);
+    if !ready { return None; }
+    let next = t.order.len() as u64;
+    vec_push(&mut t.order,id);
+    t.index[id as usize] = next+1;
+    Some(next)
+}
+
+// The old numbers that a table has met.
+pub fn found(t: &Table) -> usize { t.order.len() }
+pub fn nth(t: &Table, i: usize) -> u64 { t.order[i] }
+
+// The traced locals. The trace starts again.
+pub fn take(slots: &mut Slots) -> Vec<u64> uses alloc {
+    let none: Vec<u64> = vec_new();
+    let out = mem_replace(&mut slots.seen,none);
+    out
+}
+
+// Every local keeps its number.
+pub fn all(count: usize, trace: bool) -> Option<Slots> uses alloc {
+    let mut map: Vec<u64> = vec_new();
+    let ready = vec_try_reserve(&mut map,count);
+    if !ready { return None; }
+    for i in 0usize..count { vec_push(&mut map,(i as u64)+1); }
+    Some(Slots { map: map, trace: trace, seen: vec_new() })
+}
+
+// No local may be used yet.
+pub fn none(count: usize) -> Option<Slots> uses alloc {
+    let mut slots = all(count,false)?;
+    for i in 0usize..count { slots.map[i] = 0; }
+    Some(slots)
+}
+
+pub fn allows(slots: &Slots, id: u64) -> bool { id < slots.map.len() as u64 && slots.map[id as usize] > 0 }
+
+pub fn local(slots: &mut Slots, id: u64) -> Option<u64> uses alloc {
+    if slots.trace {
+        let ready = vec_try_reserve(&mut slots.seen,1);
+        if !ready { return None; }
+        vec_push(&mut slots.seen,id);
+    }
+    if id >= slots.map.len() as u64 { return None; }
+    let known = slots.map[id as usize];
+    if known == 0 { return None; }
+    Some(known-1)
+}
+
+// A value that waits for its visit. Its result goes into the cell `to` of
+// the work image, with `plus` for the optional types around it.
+#[derive(Copy)]
+struct Open { ty: Type, role: u8, value: u64, plus: u64, to: usize }
+
+fn enter(open: &mut Vec<Open>, depth: usize, one: Open) -> Option<()> uses alloc {
+    if depth < open.len() { open[depth] = one; return Some(()); }
+    let ready = vec_try_reserve(&mut open,1);
+    if !ready { return None; }
+    vec_push(&mut open,one);
+    Some(())
+}
+
+fn cell(w: &Work, source: &[u64], mode: u64, at: u64) -> u64 {
+    if mode == COPY || mode == READ { source[at as usize] } else { w.q.cells[at as usize] }
+}
+
+fn erased(w: &Work, source: &[u64], mode: u64, statement: u64) -> bool {
+    let kind = cell(&w,&source,mode,statement+(STMT_KIND as u64));
+    cell(&w,&source,mode,kind) == STMTKIND_GHOST
+}
+
+fn refuse(w: &mut Work) -> Option<u64> {
+    w.refusal = cm_work::UNSUPPORTED;
+    None
+}
+
+fn holds(t: &Table, id: u64) -> bool { t.fixed || id < t.index.len() as u64 }
+
+// Whether a number with a role has a new number.
+fn known(ids: &Ids, slots: &Slots, role: u8, v: u64) -> bool {
+    if role == cm_work::LOCAL { return allows(&slots,v); }
+    if role == cm_work::FN { return holds(&ids.fns,v); }
+    if role == cm_work::CONST { return holds(&ids.consts,v); }
+    if role == cm_work::TYPE { return holds(&ids.types,v); }
+    true
+}
+
+fn number(ids: &mut Ids, slots: &mut Slots, role: u8, v: u64) -> Option<u64> uses alloc {
+    if role == cm_work::LOCAL { return local(&mut slots,v); }
+    if role == cm_work::FN { return intern(&mut ids.fns,v); }
+    if role == cm_work::CONST { return intern(&mut ids.consts,v); }
+    if role == cm_work::TYPE { return intern(&mut ids.types,v); }
+    Some(v)
+}
+
+// `texts` receives the cells of `q` that still hold a string of the program.
+fn run(w: &mut Work, source: &[u64], mode: u64, ids: &mut Ids, slots: &mut Slots, texts: &mut Vec<usize>, root: Type, value: u64)
+    -> Option<u64> uses alloc
+{
+    let silent = mode == READ || mode == LOOK;
+    let top = if silent { 0usize } else { image::block(&mut w.q,1)? };
+    let mut open: Vec<Open> = vec_new();
+    enter(&mut open,0,Open { ty: root, role: cm_work::COPY, value: value, plus: 0, to: top })?;
+    let mut depth = 1usize;
+    let mut left = STEPS;
+    let fresh = mode == COPY || mode == CLONE;
+    while depth > 0 decreases left {
+        if left == 0 { w.refusal = cm_work::BUDGET; return None; }
+        left -= 1;
+        depth -= 1;
+        let one = open[depth];
+        let v = one.value;
+        let mut out = v;
+        let r = cm_work::rule(&w.s,one.ty.id);
+        let wrapper = one.ty.wrappers & 3;
+        if one.role == cm_work::REFUSE { return refuse(&mut w); }
+        if one.role == cm_work::ZERO { out = 0; }
+        else if one.role == cm_work::MARK { out = w.mark; }
+        else if wrapper == wire::OPTIONAL {
+            let inner = Type { id: one.ty.id, wrappers: one.ty.wrappers >> 2 };
+            if v > 0 {
+                enter(&mut open,depth,Open { ty: inner, role: one.role, value: v-1, plus: one.plus+1, to: one.to })?;
+                depth += 1;
+                continue;
+            }
+        } else if wrapper == wire::LIST {
+            let inner = Type { id: one.ty.id, wrappers: one.ty.wrappers >> 2 };
+            let count = cell(&w,&source,mode,v) as usize;
+            let statements = inner.wrappers == 0 && inner.id == w.stmt.id;
+            let mut kept = count;
+            if statements {
+                for i in 0usize..count {
+                    if erased(&w,&source,mode,cell(&w,&source,mode,v+1+(i as u64))) { kept -= 1; }
+                }
+            }
+            if fresh {
+                out = 0;
+                if kept > 0 {
+                    let base = image::block(&mut w.q,kept+1)?;
+                    w.q.cells[base] = kept as u64;
+                    out = base as u64;
+                }
+            }
+            let mut place = kept;
+            for i in 0usize..count {
+                let item = cell(&w,&source,mode,v+((count-i) as u64));
+                if statements && erased(&w,&source,mode,item) { continue; }
+                enter(&mut open,depth,Open { ty: inner, role: one.role, value: item, plus: 0, to: (out as usize)+place })?;
+                depth += 1;
+                place -= 1;
+            }
+        } else if r.form == wire::NUMBER {
+            if !known(&ids,&slots,one.role,v) { return refuse(&mut w); }
+            out = number(&mut ids,&mut slots,one.role,v)?;
+        } else if r.form == wire::BOOLEAN {
+        } else if r.form == wire::STRING {
+            if mode == COPY {
+                if one.plus > 0 { return refuse(&mut w); }
+                let ready = vec_try_reserve(&mut texts,1);
+                if !ready { return None; }
+                vec_push(&mut texts,one.to);
+            }
+        } else if r.form == wire::CHOICE {
+            let plain = w.plain[one.ty.id] == 1;
+            let k = if plain { v } else { cell(&w,&source,mode,v) };
+            if k >= (r.end-r.first) as u64 { return refuse(&mut w); }
+            let j = r.first+(k as usize);
+            let role = w.role[j];
+            if role == cm_work::REFUSE { return refuse(&mut w); }
+            if !plain {
+                if fresh {
+                    let base = image::block(&mut w.q,2)?;
+                    w.q.cells[base] = k;
+                    out = base as u64;
+                }
+                let slot = cm_work::slot(&w.s,j);
+                if slot.id > 0 {
+                    let payload = cell(&w,&source,mode,v+1);
+                    enter(&mut open,depth,Open { ty: wire::child(slot), role: role, value: payload, plus: 0, to: (out as usize)+1 })?;
+                    depth += 1;
+                }
+            }
+        } else if r.form == wire::RECORD || r.form == wire::TUPLE {
+            if fresh {
+                let base = image::block(&mut w.q,r.end-r.first)?;
+                out = base as u64;
+            }
+            for i in r.first..r.end {
+                let j = w.visit[r.first+(r.end-1-i)];
+                let slot = cm_work::slot(&w.s,j);
+                let field = cell(&w,&source,mode,v+((j-r.first) as u64));
+                enter(&mut open,depth,Open { ty: wire::child(slot), role: w.role[j], value: field, plus: 0, to: (out as usize)+(j-r.first) })?;
+                depth += 1;
+            }
+        } else { return refuse(&mut w); }
+        if !silent { w.q.cells[one.to] = out+one.plus; }
+    }
+    if silent { return Some(value); }
+    Some(w.q.cells[top])
+}
+
+// A copy of the value `v` of the program, with new numbers.
+pub fn copy(w: &mut Work, p: &Image, ids: &mut Ids, slots: &mut Slots, ty: Type, v: u64) -> Option<u64> uses alloc {
+    let mut texts: Vec<usize> = vec_new();
+    let out = run(&mut w,&p.cells,COPY,&mut ids,&mut slots,&mut texts,ty,v)?;
+    for i in 0usize..texts.len() {
+        let at = texts[i];
+        let id = w.q.cells[at] as usize;
+        let text = image::intern(&mut w.q,&p.bytes[p.starts[id]..p.starts[id+1]])?;
+        w.q.cells[at] = text;
+    }
+    Some(out)
+}
+
+// A second copy of a value of the work image, with new numbers.
+pub fn again(w: &mut Work, ids: &mut Ids, slots: &mut Slots, ty: Type, v: u64) -> Option<u64> uses alloc {
+    let none: Vec<u64> = vec_new();
+    let mut texts: Vec<usize> = vec_new();
+    run(&mut w,&none,CLONE,&mut ids,&mut slots,&mut texts,ty,v)
+}
+
+// Give new numbers to a value of the work image, in its own cells.
+pub fn renumber(w: &mut Work, ids: &mut Ids, slots: &mut Slots, ty: Type, v: u64) -> Option<()> uses alloc {
+    let none: Vec<u64> = vec_new();
+    let mut texts: Vec<usize> = vec_new();
+    run(&mut w,&none,PLACE,&mut ids,&mut slots,&mut texts,ty,v)?;
+    Some(())
+}
+
+// Give new numbers to the locals of a block of the work image. With a trace
+// and the numbers of `all` this only collects them.
+pub fn block(w: &mut Work, slots: &mut Slots, list: u64) -> Option<()> uses alloc {
+    let mut ids = same_ids();
+    let ty = Type { id: w.stmt.id, wrappers: wire::LIST };
+    renumber(&mut w,&mut ids,&mut slots,ty,list)
+}
+
+// Collect the locals of a value of the work image. Nothing changes.
+pub fn look(w: &mut Work, slots: &mut Slots, ty: Type, v: u64) -> Option<()> uses alloc {
+    let mut ids = same_ids();
+    let none: Vec<u64> = vec_new();
+    let mut texts: Vec<usize> = vec_new();
+    run(&mut w,&none,LOOK,&mut ids,&mut slots,&mut texts,ty,v)?;
+    Some(())
+}
+
+pub fn rvalue(w: &mut Work, slots: &mut Slots, rv: u64) -> Option<()> uses alloc {
+    let mut ids = same_ids();
+    let ty = w.rvalue;
+    renumber(&mut w,&mut ids,&mut slots,ty,rv)
+}
+
+// The locals of one statement of the program in the order of the visit, with
+// repetitions. None when a local does not exist or a form has no model.
+// A proof statement uses none.
+pub fn executable(w: &mut Work, p: &Image, statement: u64, locals: usize) -> Option<Vec<u64>> uses alloc {
+    cm_work::begin(&mut w);
+    let mut slots = all(locals,true)?;
+    if !erased(&w,&p.cells,READ,statement) {
+        let mut ids = same_ids();
+        let mut texts: Vec<usize> = vec_new();
+        let ty = w.stmt;
+        run(&mut w,&p.cells,READ,&mut ids,&mut slots,&mut texts,ty,statement)?;
+    }
+    let found = take(&mut slots);
+    Some(found)
+}

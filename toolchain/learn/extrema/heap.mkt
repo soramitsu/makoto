@@ -1,0 +1,93 @@
+// A binary heap in a slice, with the largest key at the front.
+pub fn raise(heap: &mut [u64], slot: usize, key: u64) {
+    let mut at = slot;
+    while at > 0 && heap[(at - 1) / 2] < key {
+        heap[at] = heap[(at - 1) / 2];
+        at = (at - 1) / 2;
+    }
+    heap[at] = key;
+}
+
+// Replace the root with the entry at `live`, the end of the shrunken heap.
+pub fn drop_root(heap: &mut [u64], live: usize) {
+    let key = heap[live];
+    let mut at = 0usize;
+    let mut moving = true;
+    while moving && 2 * at + 1 < live {
+        let mut child = 2 * at + 1;
+        if child + 1 < live && heap[child + 1] > heap[child] { child += 1; }
+        moving = heap[child] > key;
+        if moving {
+            heap[at] = heap[child];
+            at = child;
+        }
+    }
+    heap[at] = key;
+}
+
+// Ascending order. Equal keys are indistinguishable.
+pub fn sort(values: &mut [u64]) {
+    for i in 0usize..values.len() {
+        let key = values[i];
+        raise(&mut values, i, key);
+    }
+    for i in 1usize..values.len() {
+        let live = values.len() - i;
+        let top = values[0];
+        drop_root(&mut values, live);
+        values[live] = top;
+    }
+}
+
+#[test]
+fn sorting_keeps_every_key() uses alloc {
+    for n in 0usize..40 {
+        let mut a: Vec<u64> = vec_new();
+        assert vec_try_reserve(&mut a, n);
+        for i in 0usize..n { vec_push(&mut a, ((i * 17 + n) % 23) as u64); }
+        let mut before = [0usize; 23];
+        for i in 0usize..n { before[a[i] as usize] += 1; }
+        sort(&mut a);
+        for i in 0usize..n {
+            before[a[i] as usize] -= 1;
+            assert i == 0 || a[i - 1] <= a[i];
+        }
+        for i in 0usize..23 { assert before[i] == 0; }
+    }
+}
+
+// A heap of readings by 64-bit score, highest first. Equal scores put the
+// lower reading number first. The two slices move together.
+fn ahead(a: u64, i: usize, b: u64, j: usize) -> bool { a > b || (a == b && i < j) }
+
+pub fn add_reading(scores: &mut [u64], readings: &mut [usize], live: usize, score: u64, reading: usize) {
+    let mut at = live;
+    while at > 0 && ahead(score, reading, scores[(at - 1) / 2], readings[(at - 1) / 2]) {
+        let parent = (at - 1) / 2;
+        scores[at] = scores[parent];
+        readings[at] = readings[parent];
+        at = parent;
+    }
+    scores[at] = score;
+    readings[at] = reading;
+}
+
+// Replace the root with the entry at `live`, the end of the shrunken heap.
+pub fn drop_reading(scores: &mut [u64], readings: &mut [usize], live: usize) {
+    let score = scores[live];
+    let reading = readings[live];
+    let mut at = 0usize;
+    let mut moving = true;
+    while moving && 2 * at + 1 < live {
+        let mut child = 2 * at + 1;
+        if child + 1 < live && ahead(scores[child + 1], readings[child + 1], scores[child], readings[child]) { child += 1; }
+        moving = ahead(scores[child], readings[child], score, reading);
+        if moving {
+            scores[at] = scores[child];
+            readings[at] = readings[child];
+            at = child;
+        }
+    }
+    scores[at] = score;
+    readings[at] = reading;
+}

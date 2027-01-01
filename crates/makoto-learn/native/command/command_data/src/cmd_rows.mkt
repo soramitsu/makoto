@@ -1,0 +1,282 @@
+use cmd_json::{Reason, explain, parse, place, start};
+use cmd_pool::{domain, repeated};
+use cmd_table::{entry_at, wrong};
+use cmd_value::{after, contents, count, signed, tag, unsigned};
+use learn_failure::put;
+use ml_error::Error;
+use ml_float_format::{Style, python, shortest};
+use ml_float_parse::parse_float;
+use ml_text::is_space;
+
+/// JSON values in the file. One of 16 MiB cannot hold more.
+const VALUES: usize = 8388608;
+
+pub fn beginning(s: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() && is_space(s[i])
+        invariant i <= s.len()
+        decreases s.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// Append the spelling of a value with the tag of a number.
+fn put_spelled(v: &Value, k: usize, why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    match contents(&v, k) {
+        Some(x) => if x.start <= x.end && x.end <= v.bytes.len() {
+            let done = parse_float(&v.bytes[x.start..x.end]);
+            match done {
+                Ok(bits) => {
+                    // serde_json's diagnostic keeps exponents in [-5, 15]
+                    // positional and writes a signed, unpadded exponent elsewhere.
+                    let mut style = python();
+                    style.low = -5;
+                    let mut formatted = Buffer::new();
+                    shortest(&mut formatted, bits, &style);
+                    if formatted.full {
+                        why.full = true;
+                        return;
+                    }
+                    for i in 0..formatted.data.len()
+                        invariant why.data.len() >= old(why).data.len()
+                    {
+                        if i >= 2
+                            && formatted.data[i] == 48
+                            && formatted.data[i - 1] == 45
+                            && formatted.data[i - 2] == 101 {
+                            continue;
+                        }
+                        why.byte(formatted.data[i]);
+                    }
+                }
+                Err(_) => {}
+            }
+        },
+        None => {}
+    }
+}
+
+pub fn refused(s: &[u8], v: &Value, k: usize, at: usize, expected: &[u8], why: &mut Buffer) {
+    let kind = tag(&v, k);
+    if kind != 3 && kind != 4 && kind != 10 {
+        wrong(&s, &v, k, at, &expected, &mut why);
+        return;
+    }
+    if kind != 10 {
+        why.text("invalid value: integer `");
+        match unsigned(&v, k) {
+            Some(x) => why.uint(x),
+            None => match signed(&v, k) {
+                Some(x) => why.sint(x),
+                None => {}
+            },
+        }
+    } else {
+        why.text("invalid type: floating point `");
+        put_spelled(&v, k, &mut why);
+    }
+    why.text("`, expected ");
+    why.text(&expected);
+    let mut end = at;
+    while end < s.len() && is_part(s[end])
+        decreases s.len() - end
+    {
+        end += 1;
+    }
+    place(&s, end, &mut why);
+}
+
+/// Whether a number can have this byte.
+fn is_part(b: u8) -> bool {
+    b >= 48 && b <= 57 || b == 43 || b == 45 || b == 46 || b == 69 || b == 101
+}
+
+/// Refuse the first value of another form than `[[1, 2], [3, 4]]`, in the order of the text.
+/// `open` is the node of a row that a syntax error cut off, or 0.
+fn formed(s: &[u8], v: &Value, open: usize, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let n = v.nodes.len();
+    if n == 0 {
+        return true;
+    }
+    let from = beginning(&s);
+    if tag(&v, 0) != 7 {
+        wrong(&s, &v, 0, from, "a sequence", &mut why);
+        return false;
+    }
+    let mut node: usize = 1;
+    let mut row: usize = 0;
+    while node < n
+        invariant node > 0 && why.data.len() >= old(why).data.len()
+        decreases n - node
+    {
+        if tag(&v, node) != 7 {
+            wrong(&s, &v, node, entry_at(&s, from, row), "a sequence", &mut why);
+            return false;
+        }
+        let next = after(&v, node);
+        let end: usize = if node == open || next > n || next <= node { n } else { next };
+        let mut cell = node + 1;
+        let mut i: usize = 0;
+        while cell < end
+            invariant why.data.len() >= old(why).data.len()
+            decreases end - cell
+        {
+            if signed(&v, cell) == None {
+                let at = entry_at(&s, entry_at(&s, from, row), i);
+                refused(&s, &v, cell, at, "i64", &mut why);
+                return false;
+            }
+            // Every value before it was a number, which is one node.
+            cell += 1;
+            i = i +% 1;
+        }
+        node = end;
+        row = row +% 1;
+    }
+    true
+}
+
+fn put_bounds(bounds: &[Bounds], why: &mut Buffer)
+    uses alloc
+{
+    why.byte(91);
+    for i in 0..bounds.len() {
+        if i > 0 {
+            why.text(", ");
+        }
+        why.text("Bounds { min: ");
+        why.sint(bounds[i].min);
+        why.text(", max: ");
+        why.sint(bounds[i].max);
+        why.text(" }");
+    }
+    why.byte(93);
+}
+
+/// Whether the row at node `k` has a value in each range.
+fn fits(v: &Value, k: usize, bounds: &[Bounds]) -> bool {
+    if count(&v, k) != bounds.len() {
+        return false;
+    }
+    for i in 0..bounds.len() {
+        match signed(&v, k +% 1 +% i) {
+            Some(x) => if x < bounds[i].min || x > bounds[i].max {
+                return false;
+            },
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn read(s: &[u8], bounds: &[Bounds], why: &mut Buffer) -> Option<Pool>
+    uses alloc
+{
+    let done = parse(&s, VALUES);
+    let v = match done {
+        Ok(v) => v,
+        Err(e) => {
+            if e.reason == Reason::Memory {
+                why.full = true;
+                return None;
+            }
+            why.text("--inputs expects a JSON array of integer rows: ");
+            let x = start(&s, VALUES);
+            let open: usize = if x.open.len() > 1 { x.open[1] } else { 0 };
+            let fine = formed(&s, &x.value, open, &mut why);
+            if fine {
+                explain(&s, e, &mut why);
+            }
+            return None;
+        }
+    };
+    let mut reason = Buffer::new();
+    let fine = formed(&s, &v, 0, &mut reason);
+    if !fine {
+        why.text("--inputs expects a JSON array of integer rows: ");
+        why.text(&reason.data);
+        why.full = why.full || reason.full;
+        return None;
+    }
+    let rows = count(&v, 0);
+    if rows < 2 || rows > 65536 {
+        why.text("--inputs needs 2..=65536 distinct rows");
+        return None;
+    }
+    table(&v, rows, &bounds, &mut why)
+}
+
+/// The rows of the list at node 0. The first bad row counts, and in one row its form comes first.
+fn table(v: &Value, rows: usize, bounds: &[Bounds], why: &mut Buffer) -> Option<Pool>
+    uses alloc
+{
+    let mut cells: Vec<i64> = vec_new();
+    let mut node: usize = 1;
+    let mut good: usize = 0;
+    while good < rows && fits(&v, node, &bounds)
+        decreases rows - good
+    {
+        for i in 0..bounds.len() {
+            let x: i64 = match signed(&v, node +% 1 +% i) {
+                Some(x) => x,
+                None => 0,
+            };
+            let done = put(&mut cells, x);
+            match done {
+                Ok(_) => {}
+                Err(_) => {
+                    why.full = true;
+                    return None;
+                }
+            }
+        }
+        node = after(&v, node);
+        good += 1;
+    }
+    let found = repeated(&cells, bounds.len());
+    let again = match found {
+        Ok(x) => x,
+        Err(_) => {
+            why.full = true;
+            return None;
+        }
+    };
+    match again {
+        Some(i) => {
+            why.text("duplicate --inputs row ");
+            why.uint(i as u64);
+            return None;
+        }
+        None => {}
+    }
+    if good < rows {
+        why.text("--inputs row ");
+        why.uint(good as u64);
+        why.text(" does not match ");
+        put_bounds(&bounds, &mut why);
+        return None;
+    }
+    let whole = rows as u64 == domain(&bounds);
+    let pool = Pool { cells: cells, count: rows, mode: Mode::Provided, exhaustive: whole };
+    Some(pool)
+}
+
+pub fn listed(s: &[u8], bounds: &[Bounds], why: &mut Buffer) -> Option<Pool> {
+    let mut reason = Buffer::new();
+    let made = read(&s, &bounds, &mut reason);
+    why.text(&reason.data);
+    if reason.full {
+        why.full = true;
+    }
+    made
+}

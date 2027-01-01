@@ -1,0 +1,344 @@
+mod ml_buffer;
+mod ml_cauchy;
+mod ml_check;
+mod ml_count_search;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_extreme_value;
+mod ml_family_arc;
+mod ml_family_parts;
+mod ml_family_tables;
+mod ml_gamma;
+mod ml_geometric;
+mod ml_gumbel;
+mod ml_gumbel_smallest;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_inverse_gaussian;
+mod ml_laplace;
+mod ml_log;
+mod ml_logistic;
+mod ml_negative_binomial;
+mod ml_normal;
+mod ml_pareto;
+mod ml_real;
+mod ml_special_tables;
+mod ml_student_scaled;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_weibull;
+
+use ml_check::Report;
+use ml_real::NAN;
+
+/// Answers requests from the standard input until it ends: a byte for the family, one for the
+/// function, and four numbers of eight bytes. The answer is the eight bytes of the result.
+/// `verify.py` sends them and compares. A family of 255 repeats a request for timing. Without
+/// input a few exact values are checked.
+fn main() -> u8
+    uses io, alloc
+{
+    if serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    exact_values(&mut r);
+    r.finish()
+}
+
+#[derive(Copy)]
+struct Arguments {
+    x: f64,
+    a: f64,
+    b: f64,
+    c: f64,
+}
+
+/// Results that need no rounding.
+fn exact_values(r: &mut Report)
+    uses io, alloc
+{
+    r.expect("a Weibull number with shape 1", ml_weibull::sf(0.0, 1.0, 2.0) == 1.0);
+    r.expect("the density of it at 0", ml_weibull::pdf(0.0, 1.0, 2.0) == 0.5);
+    r.expect("the middle of the logistic", ml_logistic::cdf(3.0, 3.0, 2.0) == 0.5);
+    r.expect("its density there", ml_logistic::pdf(3.0, 3.0, 2.0) == 0.125);
+    r.expect("the quarter of the Cauchy", ml_cauchy::sf(5.0, 3.0, 2.0) == 0.25);
+    r.expect("its quartile", ml_cauchy::quantile(0.75, 3.0, 2.0) == 5.0);
+    r.expect("the middle of the Laplace", ml_laplace::quantile(0.5, 3.0, 2.0) == 3.0);
+    r.expect("a Pareto tail", ml_pareto::sf(4.0, 1.0, 1.0) == 0.25);
+    r.expect(
+        "the end of an extreme value",
+        ml_extreme_value::sf_quantile(0.0, -0.5, 1.0, 2.0) == 5.0,
+    );
+    r.expect("a geometric count", ml_geometric::sf(1, 0.5) == 0.25);
+    r.expect("the variance of counts", ml_negative_binomial::variance(4.0, 2.0) == 3.0);
+    r.expect(
+        "a NaN for a bad scale",
+        ml_gumbel::cdf(0.0, 0.0, 0.0) != ml_gumbel::cdf(0.0, 0.0, 0.0),
+    );
+}
+
+fn serve() -> bool
+    uses io
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                return any;
+            }
+            Some(family) => {
+                any = true;
+                let which = byte();
+                if family == 255 {
+                    let n: u64 = word();
+                    let timed = byte();
+                    let a = arguments();
+                    let step = arguments();
+                    show(repeated(timed, which, n, &a, &step));
+                } else {
+                    show(answer(family, which, arguments()));
+                }
+            }
+        }
+    }
+    any
+}
+
+fn byte() -> u8
+    uses io
+{
+    match read_byte() {
+        Some(b) => b,
+        None => 0,
+    }
+}
+
+/// The next eight bytes.
+fn word() -> u64
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        b = (b <<% 8) | (byte() as u64);
+    }
+    b
+}
+
+fn number() -> f64
+    uses io
+{
+    f64_from_bits(word())
+}
+
+fn arguments() -> Arguments
+    uses io
+{
+    let x = number();
+    let a = number();
+    let b = number();
+    Arguments { x: x, a: a, b: b, c: number() }
+}
+
+fn show(x: f64)
+    uses io
+{
+    let b: u64 = f64_to_bits(x);
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((b >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// The sum of `n` results, for timing. The arguments run through 256 steps.
+fn repeated(family: u8, which: u8, n: u64, a: &Arguments, step: &Arguments) -> f64 {
+    let mut s: f64 = 0.0;
+    for i in 0..n {
+        let k = (i % 256) as f64;
+        let v = Arguments {
+            x: a.x + k * step.x,
+            a: a.a + k * step.a,
+            b: a.b + k * step.b,
+            c: a.c + k * step.c,
+        };
+        s = s + answer(family, which, v);
+    }
+    s
+}
+
+fn answer(family: u8, which: u8, v: Arguments) -> f64 {
+    match family {
+        0 => 0.0,
+        1 => weibull(which, v),
+        2 => logistic(which, v),
+        3 => laplace(which, v),
+        4 => gumbel(which, v),
+        5 => gumbel_smallest(which, v),
+        6 => pareto(which, v),
+        7 => cauchy(which, v),
+        8 => inverse_gaussian(which, v),
+        9 => student_scaled(which, v),
+        10 => extreme_value(which, v),
+        11 => negative_binomial(which, v),
+        _ => geometric(which, v),
+    }
+}
+
+fn weibull(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_weibull::pdf(v.x, v.a, v.b),
+        1 => ml_weibull::ln_pdf(v.x, v.a, v.b),
+        2 => ml_weibull::cdf(v.x, v.a, v.b),
+        3 => ml_weibull::sf(v.x, v.a, v.b),
+        4 => ml_weibull::quantile(v.x, v.a, v.b),
+        5 => ml_weibull::sf_quantile(v.x, v.a, v.b),
+        6 => ml_weibull::mean(v.a, v.b),
+        _ => ml_weibull::variance(v.a, v.b),
+    }
+}
+
+fn logistic(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_logistic::pdf(v.x, v.a, v.b),
+        1 => ml_logistic::ln_pdf(v.x, v.a, v.b),
+        2 => ml_logistic::cdf(v.x, v.a, v.b),
+        3 => ml_logistic::sf(v.x, v.a, v.b),
+        4 => ml_logistic::quantile(v.x, v.a, v.b),
+        5 => ml_logistic::sf_quantile(v.x, v.a, v.b),
+        6 => ml_logistic::mean(v.a, v.b),
+        _ => ml_logistic::variance(v.a, v.b),
+    }
+}
+
+fn laplace(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_laplace::pdf(v.x, v.a, v.b),
+        1 => ml_laplace::ln_pdf(v.x, v.a, v.b),
+        2 => ml_laplace::cdf(v.x, v.a, v.b),
+        3 => ml_laplace::sf(v.x, v.a, v.b),
+        4 => ml_laplace::quantile(v.x, v.a, v.b),
+        5 => ml_laplace::sf_quantile(v.x, v.a, v.b),
+        6 => ml_laplace::mean(v.a, v.b),
+        _ => ml_laplace::variance(v.a, v.b),
+    }
+}
+
+fn gumbel(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_gumbel::pdf(v.x, v.a, v.b),
+        1 => ml_gumbel::ln_pdf(v.x, v.a, v.b),
+        2 => ml_gumbel::cdf(v.x, v.a, v.b),
+        3 => ml_gumbel::sf(v.x, v.a, v.b),
+        4 => ml_gumbel::quantile(v.x, v.a, v.b),
+        5 => ml_gumbel::sf_quantile(v.x, v.a, v.b),
+        6 => ml_gumbel::mean(v.a, v.b),
+        _ => ml_gumbel::variance(v.a, v.b),
+    }
+}
+
+fn gumbel_smallest(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_gumbel_smallest::pdf(v.x, v.a, v.b),
+        1 => ml_gumbel_smallest::ln_pdf(v.x, v.a, v.b),
+        2 => ml_gumbel_smallest::cdf(v.x, v.a, v.b),
+        3 => ml_gumbel_smallest::sf(v.x, v.a, v.b),
+        4 => ml_gumbel_smallest::quantile(v.x, v.a, v.b),
+        5 => ml_gumbel_smallest::sf_quantile(v.x, v.a, v.b),
+        6 => ml_gumbel_smallest::mean(v.a, v.b),
+        _ => ml_gumbel_smallest::variance(v.a, v.b),
+    }
+}
+
+fn pareto(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_pareto::pdf(v.x, v.a, v.b),
+        1 => ml_pareto::ln_pdf(v.x, v.a, v.b),
+        2 => ml_pareto::cdf(v.x, v.a, v.b),
+        3 => ml_pareto::sf(v.x, v.a, v.b),
+        4 => ml_pareto::quantile(v.x, v.a, v.b),
+        5 => ml_pareto::sf_quantile(v.x, v.a, v.b),
+        6 => ml_pareto::mean(v.a, v.b),
+        _ => ml_pareto::variance(v.a, v.b),
+    }
+}
+
+fn cauchy(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_cauchy::pdf(v.x, v.a, v.b),
+        1 => ml_cauchy::ln_pdf(v.x, v.a, v.b),
+        2 => ml_cauchy::cdf(v.x, v.a, v.b),
+        3 => ml_cauchy::sf(v.x, v.a, v.b),
+        4 => ml_cauchy::quantile(v.x, v.a, v.b),
+        5 => ml_cauchy::sf_quantile(v.x, v.a, v.b),
+        6 => ml_cauchy::mean(v.a, v.b),
+        _ => ml_cauchy::variance(v.a, v.b),
+    }
+}
+
+fn inverse_gaussian(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_inverse_gaussian::pdf(v.x, v.a, v.b),
+        1 => ml_inverse_gaussian::ln_pdf(v.x, v.a, v.b),
+        2 => ml_inverse_gaussian::cdf(v.x, v.a, v.b),
+        3 => ml_inverse_gaussian::sf(v.x, v.a, v.b),
+        4 => ml_inverse_gaussian::quantile(v.x, v.a, v.b),
+        5 => ml_inverse_gaussian::sf_quantile(v.x, v.a, v.b),
+        _ => ml_inverse_gaussian::variance(v.a, v.b),
+    }
+}
+
+fn student_scaled(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_student_scaled::pdf(v.x, v.a, v.b, v.c),
+        1 => ml_student_scaled::ln_pdf(v.x, v.a, v.b, v.c),
+        2 => ml_student_scaled::cdf(v.x, v.a, v.b, v.c),
+        3 => ml_student_scaled::sf(v.x, v.a, v.b, v.c),
+        4 => ml_student_scaled::quantile(v.x, v.a, v.b, v.c),
+        5 => ml_student_scaled::sf_quantile(v.x, v.a, v.b, v.c),
+        6 => ml_student_scaled::mean(v.a, v.b, v.c),
+        _ => ml_student_scaled::variance(v.a, v.b, v.c),
+    }
+}
+
+fn extreme_value(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_extreme_value::pdf(v.x, v.a, v.b, v.c),
+        1 => ml_extreme_value::ln_pdf(v.x, v.a, v.b, v.c),
+        2 => ml_extreme_value::cdf(v.x, v.a, v.b, v.c),
+        3 => ml_extreme_value::sf(v.x, v.a, v.b, v.c),
+        4 => ml_extreme_value::quantile(v.x, v.a, v.b, v.c),
+        5 => ml_extreme_value::sf_quantile(v.x, v.a, v.b, v.c),
+        6 => ml_extreme_value::mean(v.a, v.b, v.c),
+        _ => ml_extreme_value::variance(v.a, v.b, v.c),
+    }
+}
+
+fn negative_binomial(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_negative_binomial::pmf(v.x as% u64, v.a, v.b),
+        1 => ml_negative_binomial::ln_pmf(v.x as% u64, v.a, v.b),
+        2 => ml_negative_binomial::cdf(v.x as% u64, v.a, v.b),
+        3 => ml_negative_binomial::sf(v.x as% u64, v.a, v.b),
+        4 => ml_negative_binomial::quantile(v.x, v.a, v.b),
+        5 => ml_negative_binomial::sf_quantile(v.x, v.a, v.b),
+        _ => ml_negative_binomial::variance(v.a, v.b),
+    }
+}
+
+fn geometric(which: u8, v: Arguments) -> f64 {
+    match which {
+        0 => ml_geometric::pmf(v.x as% u64, v.a),
+        1 => ml_geometric::ln_pmf(v.x as% u64, v.a),
+        2 => ml_geometric::cdf(v.x as% u64, v.a),
+        3 => ml_geometric::sf(v.x as% u64, v.a),
+        4 => ml_geometric::quantile(v.x, v.a),
+        5 => ml_geometric::sf_quantile(v.x, v.a),
+        6 => ml_geometric::mean(v.a),
+        _ => ml_geometric::variance(v.a),
+    }
+}

@@ -1,0 +1,616 @@
+// Fixed and randomized boundary cases. Each batch runs through the kernel,
+// the selected reference and the original checked loop from the same totals.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Rng;
+use corpus::Sums;
+use reference::Stop;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+const TOP: u64 = 0xffffffffffffffff;
+
+// Compare a reference's row rule with the published rule on every kind and
+// flag byte, twelve amount shapes and both assessment disagreements.
+fn verdict(which: u64, k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u8 {
+    if which == reference::ORIGINAL { return reference::original_code(k, s, c, w, n, ac, af, f); }
+    if which < reference::DIFFERENCE { return reference::matched_code(k, s, c, w, n, ac, af, f); }
+    if which < reference::VALID_FIRST { return reference::difference_code(k, s, c, w, n, ac, af, f); }
+    // The valid-first loop has no separate row rule. Run one row of it.
+    let ck = [k];
+    let cs = [s];
+    let cc = [c];
+    let cw = [w];
+    let cn = [n];
+    let ca = [ac];
+    let cg = [af];
+    let cf = [f];
+    let mut t = corpus::zero();
+    let got = reference::rows(&mut t, which, &ck, &cs, &cc, &cw, &cn, &ca, &cg, &cf);
+    got.code
+}
+
+pub fn decisions(which: u64) -> bool uses io {
+    let scheduled = [0u64, 1, TOP, 1, TOP, TOP, 1, 0, 1, 0, 0, TOP - 1];
+    let collected = [0u64, 1, TOP, 0, 0, TOP - 1, 0, 1, 1, TOP, 1, TOP];
+    let waived = [0u64, 0, 0, 1, TOP, 1, 0, 0, 1, 1, TOP, TOP];
+    let counts = [0u64, 1, TOP];
+    let mut checked = 0u64;
+    for k in 0u64..256 {
+        for f in 0u64..256 {
+            for a in 0usize..12 {
+                let s = scheduled[a];
+                let c = collected[a];
+                let w = waived[a];
+                for i in 0usize..3 {
+                    let n = counts[i];
+                    for shape in 0u64..4 {
+                        let ac = n ^ (shape >> 1);
+                        let af = c ^ (shape & 1);
+                        let want = reference::original_code(k as u8, s, c, w, n, ac, af, f as u8);
+                        if verdict(which, k as u8, s, c, w, n, ac, af, f as u8) != want {
+                            eprint_bytes(b"different validation decision\n");
+                            return false;
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    print_uint(checked);
+    print_str(" validation decisions against the original rule\n");
+    true
+}
+
+struct Cases { by_code: [u64; 7], accepted: u64, which: u64 }
+
+fn opening() -> Sums {
+    Sums { maintenance: 17, scheduled: 31, collected: 47, waived: 53, payments: 61, qualifying: 71, fees: 83 }
+}
+
+// Counters take the high value alone. Amounts take both words.
+fn set(t: &mut Sums, field: u64, high: u64, low: u64) {
+    let wide = native::wide(high, low);
+    if field == 0 { t.maintenance = high; }
+    if field == 1 { t.scheduled = wide; }
+    if field == 2 { t.collected = wide; }
+    if field == 3 { t.waived = wide; }
+    if field == 4 { t.payments = high; }
+    if field == 5 { t.qualifying = wide; }
+    if field == 6 { t.fees = wide; }
+}
+
+// The original loop states the outcome. Both other loops must match it.
+fn run(cases: &mut Cases, seed: &Sums, cols: &Columns, lo: usize, hi: usize, after: &mut Sums) -> Stop uses io {
+    let mut original = corpus::snapshot(&seed);
+    let want = reference::record(reference::ORIGINAL, &mut original, &cols, lo, hi);
+    let mut other = corpus::snapshot(&seed);
+    let mine = reference::record(cases.which, &mut other, &cols, lo, hi);
+    let mut words = native::totals(&seed);
+    let got = native::record(&mut words, &cols, lo, hi);
+    let sums = native::sums(&words);
+    if mine.accepted != want.accepted || mine.code != want.code || !corpus::same(&other, &original) {
+        eprint_bytes(b"different reference outcome\n");
+        assert false;
+    }
+    if got.accepted != want.accepted || got.code != want.code || !corpus::same(&sums, &original) {
+        eprint_bytes(b"different kernel outcome\n");
+        assert false;
+    }
+    let code = want.code as usize;
+    cases.by_code[code] = cases.by_code[code] + 1;
+    cases.accepted += want.accepted as u64;
+    corpus::store(&mut after, &original);
+    want
+}
+
+fn demand(got: &Stop, accepted: usize, code: u8, sums: &Sums, wanted: &Sums) {
+    assert got.accepted == accepted && got.code == code;
+    assert corpus::same(&sums, &wanted);
+}
+
+// Every row increments the selected counter or adds TOP to the selected sum.
+fn maximal(field: u64) -> Receipt {
+    if field < 3 { return corpus::maintenance(TOP, TOP); }
+    if field == 3 { return corpus::maintenance(TOP, 0); }
+    corpus::payment(TOP, TOP)
+}
+
+fn limits(cases: &mut Cases) uses alloc, io {
+    let lengths = [1usize, 2, 3, 8, 63, 64, 255, 256, 65534, 65535];
+    for field in 0u64..7 {
+        let counter = field == 0 || field == 4;
+        let overflow = if counter { 4u8 } else { 5u8 };
+        let row = maximal(field);
+        let mut cols = corpus::empty();
+        for i in 0usize..65536 { corpus::push(&mut cols, &row); }
+        // Outside the range. The limit must use hi - lo, including at 65,535.
+        cols.kind[0] = 255;
+        for j in 0usize..10 {
+            let n = lengths[j];
+            let len = n as u64;
+            let limit = TOP - len;
+            for step in 0u64..3 {
+                let high = limit - 1 + step;
+                // Starting with low = len forces one carry on every addition.
+                let mut seed = opening();
+                set(&mut seed, field, high, len);
+                let mut after = corpus::zero();
+                let got = run(&mut cases, &seed, &cols, 1, n + 1, &mut after);
+                let accepted = if step == 2 { n - 1 } else { n };
+                let code = if step == 2 { overflow } else { 0u8 };
+                let mut target = corpus::snapshot(&after);
+                set(&mut target, field, high + (accepted as u64), len - (accepted as u64));
+                demand(&got, accepted, code, &after, &target);
+            }
+            // With one fewer carry the fallback may still accept every row.
+            // Fill exactly to TOP, then require refusal without partial credit.
+            let mut seed = opening();
+            let high = if counter { limit } else { limit + 1 };
+            set(&mut seed, field, high, len - 1);
+            let mut full = corpus::zero();
+            let got = run(&mut cases, &seed, &cols, 1, n + 1, &mut full);
+            let mut target = corpus::snapshot(&full);
+            set(&mut target, field, TOP, TOP);
+            demand(&got, n, 0, &full, &target);
+            let mut again = corpus::zero();
+            let refused = run(&mut cases, &full, &cols, 1, 2, &mut again);
+            demand(&refused, 0, overflow, &again, &full);
+        }
+    }
+}
+
+fn early_stop(cases: &mut Cases) uses alloc, io {
+    let codes = [1u8, 2, 3, 6];
+    for field in 0u64..7 {
+        for side in 0usize..2 {
+            let i = 2 * side;
+            for c in 0usize..4 {
+                let code = codes[c];
+                let mut cols = corpus::empty();
+                for j in 0usize..5 {
+                    let mut row = maximal(field);
+                    if j == i {
+                        if code == 2 { row = corpus::maintenance(1, 1); } else { row = corpus::payment(1, 1); }
+                    }
+                    corpus::push(&mut cols, &row);
+                }
+                if code == 1 { cols.scheduled[i] = 0; }
+                if code == 2 || code == 3 { cols.flags[i] = 0; }
+                if code == 6 { cols.kind[i] = 255; }
+                // Test both paths. In the second case a valid maximal row
+                // at the bad position would also have exhausted the field.
+                for path in 0u64..2 {
+                    let high = if path == 0 { TOP - 5 } else { TOP - (i as u64) };
+                    let mut seed = opening();
+                    set(&mut seed, field, high, 5);
+                    let mut prefix = corpus::zero();
+                    let got = run(&mut cases, &seed, &cols, 0, i, &mut prefix);
+                    assert got.accepted == i && got.code == 0;
+                    let mut after = corpus::zero();
+                    let end = run(&mut cases, &seed, &cols, 0, 5, &mut after);
+                    demand(&end, i, code, &after, &prefix);
+                }
+            }
+        }
+    }
+}
+
+fn report(cases: &Cases) uses io {
+    let mut batches = 0u64;
+    for i in 0usize..7 { batches += cases.by_code[i]; }
+    print_uint(batches);
+    print_str(" batches, ");
+    print_uint(cases.accepted);
+    print_str(" accepted rows, outcomes 0..6 [");
+    for i in 0usize..7 {
+        if i != 0 { print_str(", "); }
+        print_uint(cases.by_code[i]);
+    }
+    print_str("]\n");
+}
+
+// Every counter and amount at the capacity limit of the fast loop.
+pub fn capacity(which: u64) uses alloc, io {
+    let mut cases = Cases { by_code: [0u64; 7], accepted: 0, which: which };
+    let mut rng = corpus::seeded(0x5287cfd9130ea65b);
+    limits(&mut cases);
+    early_stop(&mut cases);
+    let mut full = opening();
+    for field in 0u64..7 { set(&mut full, field, TOP, TOP); }
+    let mut after = corpus::zero();
+    let none = corpus::empty();
+    let got = run(&mut cases, &full, &none, 0, 0, &mut after);
+    demand(&got, 0, 0, &after, &full);
+    let pair = [corpus::maintenance(1, 1), corpus::payment(1, 1)];
+    let both = corpus::columns(&pair);
+    let got = run(&mut cases, &full, &both, 1, 1, &mut after);
+    demand(&got, 0, 0, &after, &full);
+    for i in 0usize..2 {
+        let got = run(&mut cases, &full, &both, i, i + 1, &mut after);
+        demand(&got, 0, 4, &after, &full);
+    }
+    // Independent full-width totals need not describe a reachable ledger.
+    // Force one nearly full field in half the cases.
+    for trial in 0u64..4096 {
+        let mut seed = opening();
+        for field in 0u64..7 {
+            let high = corpus::draw(&mut rng);
+            let low = corpus::draw(&mut rng);
+            set(&mut seed, field, high, low);
+        }
+        if trial % 2 == 1 {
+            let high = TOP - corpus::draw(&mut rng) % 4;
+            let low = corpus::draw(&mut rng);
+            set(&mut seed, trial % 7, high, low);
+        }
+        let n = (1 + corpus::draw(&mut rng) % 32) as usize;
+        let mut cols = corpus::empty();
+        for i in 0usize..n {
+            let r = corpus::receipt(&mut rng);
+            corpus::push(&mut cols, &r);
+        }
+        let any = run(&mut cases, &seed, &cols, 0, n, &mut after);
+    }
+    report(&cases);
+}
+
+fn alternate(switches: usize, first: bool, i: usize) -> bool {
+    if i <= 256 {
+        let mut turn = i;
+        if switches < i { turn = switches; }
+        return first != (turn % 2 != 0);
+    }
+    if switches >= 96 { return first; }
+    i % 2 == 0
+}
+
+// Exercise the change counter at the selection boundary. Reverse the
+// distribution after the sample, with both valid and invalid rows.
+pub fn selector(which: u64) uses alloc, io {
+    let mut cases = Cases { by_code: [0u64; 7], accepted: 0, which: which };
+    let lengths = [1023usize, 1024, 1025, 65535];
+    let changes = [0usize, 95, 96, 97, 256];
+    let seed = opening();
+    for a in 0usize..4 {
+        for b in 0usize..5 {
+            for order in 0u64..2 {
+                let len = lengths[a];
+                let first = order == 1;
+                let mut c = corpus::empty();
+                // An unrelated prefix gives every sample a nonzero offset.
+                let guard = corpus::maintenance(1, 1);
+                corpus::push(&mut c, &guard);
+                for i in 0usize..len {
+                    let mut row = corpus::maintenance(TOP, TOP - 7);
+                    if alternate(changes[b], first, i) { row = corpus::payment(TOP, TOP); }
+                    corpus::push(&mut c, &row);
+                }
+                let mut full = corpus::zero();
+                let got = run(&mut cases, &seed, &c, 1, len + 1, &mut full);
+                assert got.accepted == len && got.code == 0;
+                let stops = [0usize, 1, 95, 96, 255, 256, 257, len - 1];
+                for x in 0usize..8 {
+                    let i = stops[x];
+                    let j = i + 1;
+                    let mut prefix = corpus::zero();
+                    let head = run(&mut cases, &seed, &c, 1, j, &mut prefix);
+                    assert head.accepted == i && head.code == 0;
+                    let s = c.scheduled[j];
+                    let k = c.kind[j];
+                    let f = c.flags[j];
+                    let mut after = corpus::zero();
+                    // Disagreement must win over a bad kind or flags.
+                    c.flags[j] = 0;
+                    let reason = if k == 0 { 2u8 } else { 3u8 };
+                    let shape = run(&mut cases, &seed, &c, 1, len + 1, &mut after);
+                    demand(&shape, i, reason, &after, &prefix);
+                    c.kind[j] = 255;
+                    let kind = run(&mut cases, &seed, &c, 1, len + 1, &mut after);
+                    demand(&kind, i, 6, &after, &prefix);
+                    c.scheduled[j] = 0;
+                    let amount = run(&mut cases, &seed, &c, 1, len + 1, &mut after);
+                    demand(&amount, i, 1, &after, &prefix);
+                    let retry = run(&mut cases, &prefix, &c, j, len + 1, &mut after);
+                    demand(&retry, 0, 1, &after, &prefix);
+                    c.scheduled[j] = s;
+                    c.flags[j] = f;
+                    c.kind[j] = k;
+                    let rest = run(&mut cases, &prefix, &c, j, len + 1, &mut after);
+                    demand(&rest, len - i, 0, &after, &full);
+                }
+            }
+        }
+    }
+    report(&cases);
+}
+
+// One prepared batch of the deferred-publication cases. Field 0 raises all
+// three maintenance amounts to the chosen high word.
+#[derive(Copy)]
+struct Opening { seed: Sums, pattern: u64, rows: usize, code: u8 }
+
+fn edge(high: u64, field: u64, k: u64) -> u128 {
+    let word = if field == k || field == 0 { high } else { k };
+    native::wide(word, TOP - k)
+}
+
+fn started(field: u64, high: u64) -> Sums {
+    Sums {
+        maintenance: 17, scheduled: edge(high, field, 1), collected: edge(high, field, 2),
+        waived: edge(high, field, 3), payments: 37, qualifying: edge(high, field, 5), fees: edge(high, field, 6),
+    }
+}
+
+fn patterned(pattern: u64, i: usize) -> Receipt {
+    if pattern == 1 { return corpus::maintenance(TOP, 0); }
+    if pattern == 2 { return corpus::payment(TOP, TOP); }
+    if i % 4 == 0 { return corpus::maintenance(TOP, TOP); }
+    if i % 4 == 1 { return corpus::payment(TOP, TOP); }
+    if i % 4 == 2 { return corpus::maintenance(TOP, 0); }
+    corpus::maintenance(TOP, TOP / 2)
+}
+
+fn plan(all: &mut Vec<Opening>) uses alloc {
+    let limit = TOP - 131072;
+    let fields = [1u64, 2, 3, 0];
+    let lengths = [0usize, 1, 2, 3, 4, 17, 65535];
+    let stops = [0usize, 1, 5, 65532];
+    let codes = [1u8, 2, 3, 6];
+    assert vec_try_reserve(&mut all, 453);
+    for a in 0usize..4 {
+        for step in 0u64..3 {
+            let seed = started(fields[a], limit - 1 + step);
+            for pattern in 0u64..3 {
+                for i in 0usize..7 {
+                    vec_push(&mut all, Opening { seed: seed, pattern: pattern, rows: lengths[i], code: 0 });
+                }
+            }
+            for i in 0usize..4 {
+                for j in 0usize..4 {
+                    vec_push(&mut all, Opening { seed: seed, pattern: 0, rows: stops[i], code: codes[j] });
+                }
+            }
+        }
+    }
+    // Fill one field exactly, so the next maximal charge must be refused.
+    let ends = [0usize, 5, 65532];
+    for i in 0usize..3 {
+        let mut spent = corpus::zero();
+        for j in 0usize..ends[i] {
+            let r = patterned(0, j);
+            if !r.payment {
+                spent.maintenance += 1;
+                spent.scheduled += r.scheduled as u128;
+                spent.collected += r.collected as u128;
+            }
+        }
+        for field in 0u64..3 {
+            let mut seed = started(0, limit);
+            if field == 0 { seed.maintenance = TOP - spent.maintenance; }
+            if field == 1 { seed.scheduled = corpus::MAX128 - spent.scheduled; }
+            if field == 2 { seed.collected = corpus::MAX128 - spent.collected; }
+            let code = if field == 0 { 4u8 } else { 5u8 };
+            vec_push(&mut all, Opening { seed: seed, pattern: 0, rows: ends[i], code: code });
+        }
+    }
+}
+
+// Offset every slice by one. Invalid sentinels bracket the supplied range.
+fn bracketed(o: &Opening) -> Columns uses alloc {
+    let mut cols = corpus::empty();
+    let guard = corpus::maintenance(1, 0);
+    corpus::push(&mut cols, &guard);
+    cols.kind[0] = 255;
+    let mut len = o.rows;
+    if o.code != 0 { len += 3; }
+    for i in 0usize..len {
+        let r = patterned(o.pattern, i);
+        corpus::push(&mut cols, &r);
+    }
+    corpus::push(&mut cols, &guard);
+    cols.kind[len + 1] = 255;
+    if o.code != 0 {
+        let j = o.rows + 1;
+        // Distinguish amount priority from flags and malformed kinds.
+        let mut k = 0u8;
+        if o.code == 6 || o.code == 1 { k = 255; }
+        if o.code == 3 { k = 1; }
+        cols.kind[j] = k;
+        cols.flags[j] = if o.code == 3 { 11u8 } else { 4u8 };
+        cols.scheduled[j] = TOP;
+        cols.collected[j] = TOP;
+        cols.waived[j] = if o.code == 1 { 1u64 } else { 0u64 };
+        cols.count[j] = if o.code == 2 || o.code == 3 { 1u64 } else { 0u64 };
+        cols.assessed_count[j] = 1;
+        cols.assessed_fee[j] = 0;
+    }
+    cols
+}
+
+struct Lanes { native: [u64; 24], first: Sums, second: Sums, id: u64, which: u64 }
+
+// Lane 0 receives the batch in pieces and lane 1 in one call. The word
+// after each call must match, and the other lane must stay untouched.
+fn call(out: &mut Writer, lanes: &mut Lanes, c: &Columns, step: &[u8], lane: usize, lo: usize, hi: usize) uses alloc {
+    let mut before = [0u64; 24];
+    for i in 0usize..24 { before[i] = lanes.native[i]; }
+    let start = 12 * lane;
+    let mut oracle = corpus::snapshot(&lanes.first);
+    if lane == 1 { oracle = corpus::snapshot(&lanes.second); }
+    let want = reference::record(lanes.which, &mut oracle, &c, lo, hi);
+    let got = native::record(&mut lanes.native[start..start + 12], &c, lo, hi);
+    let sums = native::sums(&lanes.native[start..start + 12]);
+    assert got.accepted == want.accepted && got.code == want.code && corpus::same(&sums, &oracle);
+    for i in 0usize..24 {
+        if i < start || i >= start + 12 { assert lanes.native[i] == before[i]; }
+    }
+    if lane == 0 { corpus::store(&mut lanes.first, &oracle); } else { corpus::store(&mut lanes.second, &oracle); }
+    emit(&mut out, lanes.id, &step, &got, &sums);
+}
+
+fn emit(out: &mut Writer, id: u64, step: &[u8], got: &Stop, t: &Sums) uses alloc {
+    number(&mut out, id);
+    put(&mut out, b",");
+    put(&mut out, &step);
+    put(&mut out, b",");
+    number(&mut out, got.accepted as u64);
+    put(&mut out, b",");
+    number(&mut out, got.code as u64);
+    put(&mut out, b",");
+    mix::totals(&mut out, &t);
+    put(&mut out, b"\n");
+}
+
+fn same_words(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn deferred(out: &mut Writer, id: u64, o: &Opening, which: u64) uses alloc {
+    let c = bracketed(&o);
+    let end = c.kind.len() - 1;
+    let last = 1 + o.rows;
+    let mut cut = 3usize;
+    if o.rows < 2 { cut = last; }
+    let words = native::totals(&o.seed);
+    let mut lanes = Lanes { native: [0u64; 24], first: corpus::snapshot(&o.seed), second: corpus::snapshot(&o.seed), id: id, which: which };
+    for i in 0usize..24 { lanes.native[i] = words[i % 12]; }
+    call(&mut out, &mut lanes, &c, b"head", 0, 1, cut);
+    call(&mut out, &mut lanes, &c, b"whole", 1, 1, end);
+    call(&mut out, &mut lanes, &c, b"empty", 0, cut, cut);
+    call(&mut out, &mut lanes, &c, b"tail", 0, cut, end);
+    if o.code != 0 {
+        call(&mut out, &mut lanes, &c, b"retry", 0, last, last + 1);
+        if o.code != 4 && o.code != 5 {
+            call(&mut out, &mut lanes, &c, b"resume", 1, last + 1, end);
+            call(&mut out, &mut lanes, &c, b"resume_split", 0, last + 1, end);
+        }
+    }
+    for i in 0usize..12 { assert lanes.native[i] == lanes.native[i + 12]; }
+    // No call may change its input columns.
+    let same = bracketed(&o);
+    assert same_bytes(&same.kind, &c.kind) && same_bytes(&same.flags, &c.flags);
+    assert same_words(&same.scheduled, &c.scheduled) && same_words(&same.collected, &c.collected);
+    assert same_words(&same.waived, &c.waived) && same_words(&same.count, &c.count);
+    assert same_words(&same.assessed_count, &c.assessed_count) && same_words(&same.assessed_fee, &c.assessed_fee);
+}
+
+// Pass the nine invalid shapes to the C entry itself.
+fn shapes(out: &mut Writer, id: u64, seed: &Sums) uses alloc {
+    let mut c = corpus::empty();
+    let row = corpus::maintenance(TOP, TOP);
+    for i in 0usize..65536 { corpus::push(&mut c, &row); }
+    let mut words = native::totals(&seed);
+    for i in 0usize..9 {
+        let mut n = [4usize; 8];
+        if i == 8 { n = [65536usize; 8]; } else { n[i] = 3; }
+        let got = native::raw(&mut words, &c.kind[0..n[0]], &c.scheduled[0..n[1]], &c.collected[0..n[2]],
+                              &c.waived[0..n[3]], &c.count[0..n[4]], &c.assessed_count[0..n[5]],
+                              &c.assessed_fee[0..n[6]], &c.flags[0..n[7]]);
+        let sums = native::sums(&words);
+        assert got.accepted == 0 && got.code == 7 && corpus::same(&sums, &seed);
+        emit(&mut out, id + (i as u64), b"shape", &got, &sums);
+    }
+}
+
+pub fn publication(which: u64) -> bool uses alloc, io {
+    let mut all: Vec<Opening> = vec_new();
+    plan(&mut all);
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"case,step,accepted,code,maintenance,scheduled,collected,waived,payments,qualifying,fees\n");
+    for i in 0usize..all.len() {
+        let o = all[i];
+        deferred(&mut out, i as u64, &o, which);
+    }
+    let first = all[0];
+    shapes(&mut out, all.len() as u64, &first.seed);
+    mix::show(&mut out)
+}
+
+fn observe(out: &mut Writer, name: u64, seed: u64, part: &[u8], which: u64, cols: &Columns, lo: usize, hi: usize,
+           accepted: usize, code: u8, before: &Sums, after: &Sums) uses alloc {
+    let mut prior = corpus::snapshot(&before);
+    let a = reference::record(reference::ORIGINAL, &mut prior, &cols, lo, hi);
+    assert a.accepted == accepted && a.code == code && corpus::same(&prior, &after);
+    let mut control = corpus::snapshot(&before);
+    let b = reference::record(which, &mut control, &cols, lo, hi);
+    assert b.accepted == accepted && b.code == code && corpus::same(&control, &after);
+    let mut words = native::totals(&before);
+    let got = native::record(&mut words, &cols, lo, hi);
+    let sums = native::sums(&words);
+    assert got.accepted == accepted && got.code == code && corpus::same(&sums, &after);
+    mix::name(&mut out, name);
+    put(&mut out, b",");
+    number(&mut out, seed);
+    put(&mut out, b",");
+    put(&mut out, &part);
+    put(&mut out, b",");
+    number(&mut out, lo as u64);
+    put(&mut out, b",");
+    number(&mut out, hi as u64);
+    put(&mut out, b",");
+    number(&mut out, got.accepted as u64);
+    put(&mut out, b",");
+    number(&mut out, got.code as u64);
+    put(&mut out, b",");
+    mix::totals(&mut out, &before);
+    put(&mut out, b",");
+    mix::totals(&mut out, &sums);
+    put(&mut out, b"\n");
+}
+
+fn holdout(out: &mut Writer, name: u64, trial: u64, seed: u64, which: u64) uses alloc {
+    let mut rng = corpus::seeded(seed);
+    let mut cols = corpus::empty();
+    let mut rows: Vec<Receipt> = vec_new();
+    for i in 0usize..mix::BLOCKS {
+        let lo = i * mix::CHUNK;
+        let mut len = mix::CHUNK;
+        if mix::ROWS - lo < len { len = mix::ROWS - lo; }
+        let mut at = len - 1;
+        let turn = (i as u64 + trial) % 5;
+        if turn == 0 { at = 0; }
+        if turn == 1 { at = 1; }
+        if turn == 2 { at = len / 2; }
+        if turn == 3 { at = 2 + ((seed % (len as u64 - 3) + (i as u64)) % (len as u64 - 3)) as usize; }
+        let b = mix::block(name, &mut rng, &mut cols, lo, at, &mut rows);
+        if name == mix::CARRY {
+            // Require all five wide totals to exercise their high words.
+            let low = TOP as u128;
+            assert b.after.scheduled > low && b.after.collected > low && b.after.waived > low;
+            assert b.after.qualifying > low && b.after.fees > low;
+        }
+        observe(&mut out, name, seed, b"whole", which, &cols, b.lo, b.hi, b.accepted, b.code, &b.before, &b.after);
+        if b.code != 0 {
+            let stop = lo + b.accepted;
+            let none = corpus::zero();
+            let rest = corpus::prefix(&rows[b.accepted + 1..len], len - b.accepted - 1);
+            observe(&mut out, name, seed, b"prefix", which, &cols, lo, stop, b.accepted, 0, &b.before, &b.after);
+            observe(&mut out, name, seed, b"rejected", which, &cols, stop, stop + 1, 0, b.code, &b.after, &b.after);
+            observe(&mut out, name, seed, b"suffix", which, &cols, stop + 1, b.hi, b.hi - stop - 1, 0, &none, &rest);
+        }
+    }
+}
+
+// Twenty-one million rows from seeds fixed by their labels.
+pub fn holdouts(which: u64) -> bool uses alloc, io {
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"mix,seed,part,lo,hi,accepted,code,initial_maintenance,initial_scheduled,initial_collected,initial_waived,initial_payments,initial_qualifying,initial_fees,maintenance,scheduled,collected,waived,payments,qualifying,fees\n");
+    for name in 0u64..mix::MIXES {
+        for trial in 0u64..3 {
+            let seed = match mix::seed(name, trial) { Some(value) => value, None => { return false; }, };
+            holdout(&mut out, name, trial, seed, which);
+        }
+    }
+    mix::show(&mut out)
+}

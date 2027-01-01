@@ -1,0 +1,255 @@
+// A learned guard before every row. The caller's step budget can be of any
+// size, so it is never used as the size of an allocation.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_value::Doc;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::numbered;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+use lstr_rows::Rows;
+
+/// The kinds of a guard. Their packed rules are those of learn/stop/guard,
+/// learn/predicate/decision and learn/function/program. A custom guard is
+/// the name of a function.
+pub const COMPARISON: usize = 0;
+pub const DECISION: usize = 1;
+pub const PROGRAM: usize = 2;
+pub const CUSTOM: usize = 3;
+
+pub fn record(d: &mut Doc, rule: &[u64], limit: &[u8]) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,t,b"before_emit",true);
+    cert_value::put_integer(&mut d,t,b"channel",rule[0] as i64);
+    lgra_decision::put_limit(&mut d,t,&limit);
+    if rule[1] == 0 { cert_value::put_text(&mut d,t,b"op",b"<="); }
+    else { cert_value::put_text(&mut d,t,b"op",b">="); }
+    let rhs = cert_value::put_table(&mut d,t,b"rhs");
+    if rule[2] == 0 { cert_value::put_integer(&mut d,rhs,b"constant",rule[3] as i64); }
+    else if rule[2] == 1 { cert_value::put_integer(&mut d,rhs,b"channel",rule[3] as i64); }
+    else { cert_value::put_integer(&mut d,rhs,b"context",rule[3] as i64); }
+    t
+}
+
+fn right(rule: &[u64], row: &List, context: &List) -> Vec<u8> uses alloc {
+    if rule[2] == 1 { return entry(&row,rule[3] as usize); }
+    if rule[2] == 2 { return entry(&context,rule[3] as usize); }
+    let mut e = env();
+    set_number(&mut e,b"n",rule[3] as usize);
+    text(&e,b"@nu8")
+}
+
+// Statements of the test of one row, up to the brace of its branch.
+fn test(kind: usize, rule: &[u64], name: &[u8], p: &[u8], row: &List, context: &List) -> Vec<u8> uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"k=@pindex");
+    let k = text(&e,b"@k");
+    if kind == COMPARISON {
+        let a = entry(&row,rule[0] as usize);
+        let b = right(&rule,&row,&context);
+        set(&mut e,b"a",&a);
+        set(&mut e,b"b",&b);
+        if rule[1] == 0 { return text(&e,b"if @a <= @b"); }
+        return text(&e,b"if @a >= @b");
+    }
+    if kind == CUSTOM {
+        let mut args = lgra_text::part(&row,0,entries(&row));
+        lgra_text::extend(&mut args,&context,0,entries(&context));
+        cert_text::push(&mut args,&k);
+        let list = lgra_text::joined(&args,b", ");
+        set(&mut e,b"f",&name);
+        set(&mut e,b"a",&list);
+        define(&mut e,b"x=@f(@a)");
+    } else if kind == DECISION {
+        let x = lgra_decision::expression(&rule,&row,&context,&k);
+        set(&mut e,b"x",&x);
+    } else {
+        let x = lgra_program::expression(&rule,&row,&context,&k);
+        set(&mut e,b"x",&x);
+    }
+    text(&e,b"let @phalt = @x; if @phalt")
+}
+
+// The limit and the first row, which every form needs.
+fn begin(code: &mut Vec<u8>, p: &[u8], context: &List, model: &[u64], limit: &[u8]) -> List uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"b",&limit);
+    if limit.len() == 0 { define(&mut e,b"b=4096usize"); }
+    line(&mut code,&e,b"let @plimit = @b;");
+    let mut initial = cert_text::list();
+    for c in 0usize..lgra_loop::channels(&model) {
+        let name = numbered(&e,b"@pseed",c);
+        let value = lgra_clip::head(&mut code,&name,&model,16+14*c,&context);
+        cert_text::push(&mut initial,&value);
+    }
+    initial
+}
+
+// One reserve and one push for each row that the guard accepts.
+fn recurrent(code: &mut Vec<u8>, p: &[u8], rows: Rows, context: &List, model: &[u64], kind: usize, rule: &[u64],
+             name: &[u8], initial: &List) uses alloc
+{
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"o=@pout;k=@pindex;l=@plimit");
+    let ty = lstr_rows::ty(rows);
+    set(&mut e,b"t",&ty);
+    let out = text(&e,b"@o");
+    let done = lstr_rows::success(rows,&out);
+    set(&mut e,b"s",&done);
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    line(&mut code,&e,b"let mut @o: @t = vec_new();");
+    let mut current = cert_text::list();
+    for i in 0usize..entries(&initial) {
+        let slot = numbered(&e,b"@pcurrent",i);
+        let value = entry(&initial,i);
+        set(&mut e,b"c",&slot);
+        set(&mut e,b"v",&value);
+        line(&mut code,&e,b"let mut @c = @v;");
+        cert_text::push(&mut current,&slot);
+    }
+    let row = lstr_rows::row(rows,&current);
+    set(&mut e,b"r",&row);
+    let halt = test(kind,&rule,&name,&p,&current,&context);
+    set(&mut e,b"h",&halt);
+    define(&mut e,b"g=if @o.len() > @l {return @f");
+    line(&mut code,&e,b"let mut @k: usize = 0;
+        while @k < @l
+        invariant @k <= @l
+        decreases @l - @k {
+            @h { @g;} return @s; }
+            let @pready = vec_try_reserve(&mut @o, 1);
+            if !@pready { return @f; }
+            vec_push(&mut @o, @r);");
+    lgra_loop::advance(&mut code,&p,&context,&model,&current,true);
+    line(&mut code,&e,b"@k = @k + 1; }
+        @g;}
+        @s");
+}
+
+// For a pure test of any form, look for the stop in a bounded prefix first
+// and use the indexed decoder if it is there. The budget never sizes a
+// reserve. Otherwise the calls are made again, row by row.
+fn scan(code: &mut Vec<u8>, p: &[u8], rows: Rows, context: &List, model: &[u64], name: &[u8], initial: &List)
+    uses alloc
+{
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"q=@pscan;k=@qindex;l=@plimit");
+    let mut args = cert_text::list();
+    for i in 0usize..entries(&initial) {
+        let slot = numbered(&e,b"@qrow",i);
+        let value = entry(&initial,i);
+        set(&mut e,b"c",&slot);
+        set(&mut e,b"v",&value);
+        line(&mut code,&e,b"let mut @c = @v;");
+        cert_text::push(&mut args,&slot);
+    }
+    let mut call = lgra_text::part(&args,0,entries(&args));
+    lgra_text::extend(&mut call,&context,0,entries(&context));
+    let index = text(&e,b"@k");
+    cert_text::push(&mut call,&index);
+    let list = lgra_text::joined(&call,b", ");
+    set(&mut e,b"a",&list);
+    set(&mut e,b"n",&name);
+    line(&mut code,&e,b"let mut @k:usize=0;
+        while @k < @l && @k<1024
+        invariant @k <= @l
+        decreases @l - @k {
+            if @n(@a) { break; }");
+    let prefix = text(&e,b"@q");
+    lgra_loop::advance(&mut code,&prefix,&context,&model,&args,true);
+    line(&mut code,&e,b"@k=@k+1; }
+        if @k < 1024 || @k == @l {");
+    lgra_loop::emit(&mut code,&p,rows,&context,&model,&index,true);
+    line(&mut code,&e,b"\n} else {");
+}
+
+// Both operands approach by one or two units with each step, and neither can
+// saturate before they cross. The gap is rounded up in usize.
+fn strides(code: &mut Vec<u8>, p: &[u8], rows: Rows, rule: &[u64], step: usize, initial: &List, context: &List) -> Vec<u8>
+    uses alloc
+{
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"l=@plimit;t=@ptake");
+    let a = entry(&initial,rule[0] as usize);
+    let b = right(&rule,&initial,&context);
+    if rule[1] == 0 {
+        set(&mut e,b"h",&a);
+        set(&mut e,b"b",&b);
+    } else {
+        set(&mut e,b"h",&b);
+        set(&mut e,b"b",&a);
+    }
+    let empty = lstr_rows::success(rows,b"vec_new()");
+    set(&mut e,b"e",&empty);
+    line(&mut code,&e,b"if @h <= @b {return @e;}
+            let @pgap = (@h - @b) as usize;");
+    if step == 1 { define(&mut e,b"u=@pgap"); } else { define(&mut e,b"u=((@pgap + 1) / 2)"); }
+    line(&mut code,&e,b"let @puntil = @u;
+            let @t = if @puntil > @l { @l } else { @puntil };");
+    text(&e,b"@t")
+}
+
+/// Whether the number of rows of this guard is known before the first row,
+/// or, for a custom guard, whether a prefix can be scanned.
+pub fn planned(kind: usize, rule: &[u64], model: &[u64]) -> bool uses alloc {
+    if kind == CUSTOM { return decoder::indexable(&model); }
+    if kind == PROGRAM { return lgra_program::planned(&rule,&model); }
+    if kind == DECISION {
+        let hits = lgra_decision::plan(&rule,&model);
+        return hits.good;
+    }
+    match guard::stride(&model,&rule) {
+        Some(n) => n > 0,
+        None => false,
+    }
+}
+
+pub fn emit(code: &mut Vec<u8>, p: &[u8], rows: Rows, context: &List, model: &[u64], kind: usize, rule: &[u64],
+            name: &[u8], limit: &[u8], optimize: bool) uses alloc
+{
+    let initial = begin(&mut code,&p,&context,&model,&limit);
+    if !optimize || !planned(kind,&rule,&model) {
+        recurrent(&mut code,&p,rows,&context,&model,kind,&rule,&name,&initial);
+        return;
+    }
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    if kind == CUSTOM {
+        scan(&mut code,&p,rows,&context,&model,&name,&initial);
+        let slow = text(&e,b"@pslow");
+        let again = begin(&mut code,&slow,&context,&model,&limit);
+        recurrent(&mut code,&slow,rows,&context,&model,kind,&rule,&name,&again);
+        line(&mut code,&e,b"}");
+        return;
+    }
+    let bound = text(&e,b"@plimit");
+    let mut count = copy(b"");
+    if kind == PROGRAM {
+        let n = lgra_program::count(&mut code,&p,&rule,&initial,&context,&bound);
+        cert_text::reset(&mut count,&n);
+    } else if kind == DECISION {
+        let hits = lgra_decision::plan(&rule,&model);
+        let n = lgra_decision::count(&mut code,&p,&initial,&bound,&hits);
+        cert_text::reset(&mut count,&n);
+    } else {
+        let step = match guard::stride(&model,&rule) {
+            Some(n) => n,
+            None => 1usize,
+        };
+        let n = strides(&mut code,&p,rows,&rule,step,&initial,&context);
+        cert_text::reset(&mut count,&n);
+    }
+    lgra_loop::emit(&mut code,&p,rows,&context,&model,&count,true);
+}

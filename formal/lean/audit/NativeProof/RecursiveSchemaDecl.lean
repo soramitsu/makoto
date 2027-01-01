@@ -38,7 +38,7 @@ theorem bindAll_params (ρ0 : Nat → V) : ∀ (pids : List Nat) (a : List V), p
     rw [List.map_cons, same, ih]
     simp [bindAll, bindV]
 
-/-! The initial walk state of `Descent::new`. -/
+/-! The initial walk state of `new_descent`. -/
 
 def startStep (acc : State × List Nat) (p : Nat) : State × List Nat :=
   let (k, st) := intern acc.1 (.var p)
@@ -193,7 +193,7 @@ def Local (S : Sem V) (own : Name) (ev : Eval V) : Prop :=
   ∀ (go go' : List V → V) ρ t, (∀ b, Reach S own ev go ρ t b → go b = go' b) → ev go ρ t = ev go' ρ t
 
 /-- Success of the modelled emitted-body walk (`logic.walk` from
-`Descent::new`), with distinct parameters and the binder discipline `Scoped`.
+`new_descent`), with distinct parameters and the binder discipline `Scoped`.
 Production `assess` also selects the measure, limits the parameter count, runs
 the raw walk, checks carriers and the termination component and requires equal
 nonzero call counts; none of that is part of `Admitted`. -/
@@ -342,7 +342,7 @@ theorem assumeAll_sound (S : Sem V) {vars : List Nat} :
         rwa [n1] at this
 
 /-- **Raw Core descent.** When the requires clauses and the original body pass
-the raw walk (`Descent::check_requires` then `walk`), every call reached by
+the raw walk (`source_walk`), every call reached by
 evaluating the original body on inputs that satisfy the requires clauses
 strictly decreases the measure. -/
 theorem raw_descent (S : Sem V) {own : Name} {ev : Eval V} (L : Laws S own ev) {m : Measure}

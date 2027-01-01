@@ -200,7 +200,7 @@ unknown fields, wrong types. It needs a port of that decoder.
 | `$K --package norito_json/conformance/driver build` | passed: 4,844 obligations with its dependencies |
 | `$K --package norito_json test --native` | 119 agree with the interpreter, 0 disagree, 0 not run; every example that states an outcome observed it (`grep differs`: none) |
 | `$K --package norito_json/message test --native` | 303 agree (the 301 examples and 2 tests of the locale package), 0 disagree, 0 not run; `differs`: none |
-| `/opt/homebrew/bin/python3.12 -I -B conformance/compare.py` | ok, see below |
+| `sh libraries/norito_json/conformance/compare.sh` with the self-hosted tools | 15,824 texts of at most 1,000 bytes agree in the plain build and with contracts checked, all 15,899 with the copy without contracts; the report equals `expected.txt` |
 
 No `assume` and no `axiom` in any of the three packages. Core of the library:
 `sha256:f3a9495dd68c82e2ed2881fdbb001965f7b54cc14c193c09effdf50c46ef4f3a`.
@@ -216,14 +216,25 @@ run.sh $K --package norito_json test --native
 run.sh $K --package norito_json/message check
 run.sh $K --package norito_json/message test --native
 run.sh $K --package norito_json/conformance/driver build
-/opt/homebrew/bin/python3.12 -I -B norito_json/conformance/compare.py
+sh norito_json/conformance/compare.sh
 ```
 
 ### Conformance
 
-15,899 texts, built with a fixed seed (`conformance/corpus.py`): 4,258 accepted, **0
-different decisions, 0 different texts**. A text counts as the same only when all of
-`format_err_debug` is, byte for byte: Display, Debug, class, byte, line and column. For
+```
+sh libraries/norito_json/conformance/compare.sh
+SANITIZE=1 LONGEST=200 sh libraries/norito_json/conformance/compare.sh
+```
+
+The [script](conformance/compare.sh) needs the self-hosted tools and a C11 compiler. `BIN`
+selects the tools. `SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every
+build. That can take hours. `LONGEST=N` gives the unchanged library only the texts of at most N
+bytes, by default 1,000. Eight programs share these texts. `LONGEST=200` ran sanitized here: 15,192 texts with the unchanged
+library and all 15,899 with the copy described below.
+
+15,899 texts, built with a fixed seed (`conformance/reference/src/corpus.mkt`): 4,258
+accepted, **0 different decisions, 0 different texts**. A text counts as the same only when
+all of `format_err_debug` is, byte for byte: Display, Debug, class, byte, line and column. For
 root depth 1 `validate` is run as well.
 
 - By group: number 256, string 328, UTF-8 132, key 99, container 63, literal 37, depth
@@ -236,13 +247,26 @@ root depth 1 `validate` is run as well.
   "exponent digits never saturate", which one text shows.
 - The references for `8ad73c5c` and `db4e1e46` accept the same texts.
 
-`conformance/norito_ref.py` is an independent reading of the Rust at `8ad73c5c` in
-Python, written from the Rust source and not from the Makoto. **It is a
+The unchanged library runs the 15,824 texts of at most 1,000 bytes, as is and with contracts
+checked. Its contracts read a text again at every byte and nest one call for each, so they
+can't run on the other 75, which go up to 660,010 bytes. For the whole corpus the script
+builds a copy of the library without `requires`, `ensures`, `invariant`, `assert`, ghost
+bindings and proof blocks. The copy of `serde_urlencoded` that the driver links lacks the
+language module, which needs a package from another repository. The driver doesn't use it.
+
+[`model.mkt`](conformance/reference/src/model.mkt) is an independent reading of the Rust at
+`8ad73c5c`, written from the Rust source and not from the Makoto. **It is a
 re-implementation and not the Rust itself**: nothing in this library has been run
 against Rust, because no Rust is built in this programme. A misreading of the Rust
 that is in both the reference and the grammar would not be found.
-`norito_ref_db4e1e46.py` is a second reading, of the older revision, by the agent that
-worked here before 12-23; only its decisions are compared, not its messages.
+[`older.mkt`](conformance/reference/src/older.mkt) is a second reading, of the older revision,
+by the agent that worked here before 12-23; only its decisions are compared, not its messages.
+
+Both were ported from Python, `norito_ref.py` and `norito_ref_db4e1e46.py` at revision
+`924fb0a69`. The texts and the expected lines are the ones that `cases()` of `corpus.py`
+(seed 20261223) and `norito_ref.py` gave there, and the script pins the SHA-256 of both.
+It also pins the SHA-256 of a verdict on each number with a point or an exponent. Those
+verdicts came from CPython's correctly rounded `float()`, and `older.mkt` must give the same.
 
 The escapes in the `Debug` of a key are compared only for characters that Unicode 15
 (Python) and Unicode 17 (Rust 1.99.1) treat alike.
@@ -260,6 +284,7 @@ The escapes in the `Debug` of a key are compared only for characters that Unicod
 - **Which error is reported rests on the comparison with a re-implementation**, not on a
   proof and not on a run of the Rust. Only the text of the one 503
   `IROHA_QUERY_FAILED` depends on it. If a Rust build is ever allowed, running
-  `conformance/corpus.py` through `validate_json` once would close this.
+  the texts of `conformance/reference/src/corpus.mkt` through `validate_json` once would
+  close this.
 - `services/verify-all.toml` has no entry for `norito_json`, `norito_json/message` or
   the conformance run. That file is not edited from here.

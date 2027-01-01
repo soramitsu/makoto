@@ -1,0 +1,487 @@
+// An iterator owns a snapshot of its recurrence. State words 0..6 hold
+// remaining rows, channels, position byte, period-two flag, current row
+// and alternate row. Each row packs up to eight bytes, channel zero low.
+// The eight ten-word records hold signed offset, slope and feedback.
+pub const STATE: usize = 86;
+
+fn clip(x: i64) -> u64 {
+    if x <= 0 { return 0; }
+    if x >= 255 { return 255; }
+    x as u64
+}
+
+fn project(model: &[u64], head: usize, ctx: &[u8]) -> i64 {
+    let mut sum = (model[head+13] as i64)-255;
+    for j in 0usize..ctx.len() { sum += ((model[head+j] as i64)-255)*(ctx[j] as i64); }
+    sum
+}
+
+// Always read the complete previous row, even when channels swap.
+fn update(state: &[u64], previous: u64, position: u64) -> u64 {
+    let mut row = 0u64;
+    for c in 0usize..(state[1] as usize) {
+        let at = 6+10*c;
+        let mut sum = (state[at] as% i64)+(state[at+1] as% i64)*(position as i64);
+        for j in 0usize..(state[1] as usize) {
+            let x = (previous >> ((8*j) as u32)) & 255;
+            sum += (state[at+2+j] as% i64)*(x as i64);
+        }
+        row = row | (clip(sum) << ((8*c) as u32));
+    }
+    row
+}
+
+// n replaces the byte length. No model or context borrow survives new.
+// Keep the resulting state opaque between calls.
+pub fn new(model: &[u64], ctx: &[u8], n: usize, state: &mut [u64]) -> bool {
+    if state.len() != STATE { return false; }
+    state[0] = 0;
+    state[1] = 0;
+    if !decoder::valid_readouts(&model,ctx.len()) { return false; }
+    state[0] = n as u64;
+    state[1] = model[1];
+    state[2] = 0;
+    state[3] = 0;
+    state[4] = 0;
+    state[5] = 0;
+    let channels = model[1] as usize;
+    let mut stationary = true;
+    for c in 0usize..channels {
+        let byte = clip(project(&model,16+14*c,&ctx));
+        state[4] = state[4] | (byte << ((8*c) as u32));
+        let head = 128+14*c;
+        let inputs = head+ctx.len();
+        let at = 6+10*c;
+        state[at] = project(&model,head,&ctx) as% u64;
+        state[at+1] = ((model[inputs+channels] as i64)-255) as% u64;
+        if state[at+1] != 0 { stationary = false; }
+        for j in 0usize..channels {
+            state[at+2+j] = ((model[inputs+j] as i64)-255) as% u64;
+        }
+    }
+    // Equal rows alone prove a cycle only for time-independent heads.
+    if stationary && n >= 3 {
+        let second = update(&state,state[4],1);
+        if update(&state,second,2) == state[4] {
+            state[3] = 1;
+            state[5] = second;
+        }
+    }
+    true
+}
+
+fn ready(state: &[u64]) -> bool {
+    state.len() == STATE && state[1] > 0 && state[1] <= 8
+        && state[0] <= usize::MAX as u64 && state[2] <= 255 && state[3] <= 1
+}
+
+pub fn remaining(state: &[u64]) -> usize {
+    if !ready(&state) { return 0; }
+    state[0] as usize
+}
+
+pub fn current(state: &[u64], out: &mut [u8]) -> bool {
+    if remaining(&state) == 0 || out.len() < state[1] as usize { return false; }
+    for c in 0usize..(state[1] as usize) {
+        out[c] = ((state[4] >> ((8*c) as u32)) & 255) as u8;
+    }
+    true
+}
+
+fn swap(state: &mut [u64]) {
+    let prior = state[4];
+    state[4] = state[5];
+    state[5] = prior;
+}
+
+fn advance(state: &mut [u64]) {
+    state[0] -= 1;
+    if state[0] == 0 { return; }
+    state[2] = (state[2]+1)%256;
+    if state[3] == 1 { swap(&mut state); }
+    else { state[4] = update(&state,state[4],state[2]); }
+}
+
+pub fn next(state: &mut [u64], out: &mut [u8]) -> bool {
+    if !current(&state,&mut out) { return false; }
+    advance(&mut state);
+    true
+}
+
+// Only active channels are initialized when a reader is reopened.
+fn no_feedback(state: &[u64]) -> bool {
+    let channels = state[1] as usize;
+    for c in 0usize..channels {
+        for j in 0usize..channels {
+            if state[6+10*c+2+j] != 0 { return false; }
+        }
+    }
+    true
+}
+
+// Equal packed rows imply equal successors unless a head reads the
+// position byte. In that case compare only at the same byte offset.
+fn cycle_block(state: &[u64]) -> usize {
+    for c in 0usize..(state[1] as usize) {
+        if state[6+10*c+1] != 0 { return 256; }
+    }
+    1
+}
+
+// Keep the preceding block boundary and an older checkpoint whose
+// lifetime doubles (Brent's cycle finder).
+struct Cycle {
+    checkpoint: u64,
+    span: usize,
+    blocks: usize,
+}
+
+// Return the length of a verified cycle in complete blocks.
+fn period(cycle: &mut Cycle, first: u64, next_row: u64) -> usize {
+    if first == next_row { return 1; }
+    cycle.blocks += 1;
+    if cycle.checkpoint == next_row { return cycle.blocks; }
+    if cycle.blocks == cycle.span {
+        cycle.checkpoint = next_row;
+        cycle.blocks = 0;
+        if cycle.span <= usize::MAX/2 { cycle.span *= 2; }
+    }
+    0
+}
+
+// Skip index rows from the current position, then consume one.
+pub fn nth(state: &mut [u64], index: usize, out: &mut [u8]) -> bool {
+    if !ready(&state) || out.len() < state[1] as usize { return false; }
+    if index >= state[0] as usize { state[0] = 0; return false; }
+    // Row zero can be a distinct marker, even when the position wraps.
+    if index == 0 { return next(&mut state,&mut out); }
+    if state[3] == 1 || no_feedback(&state) {
+        state[0] -= index as u64;
+        state[2] = (state[2]+(index%256) as u64)%256;
+        if state[3] == 1 {
+            if index%2 != 0 { swap(&mut state); }
+        } else {
+            state[4] = update(&state,state[4],state[2]);
+        }
+    } else {
+        let mut left = index;
+        let block = cycle_block(&state);
+        let mut cycle = Cycle { checkpoint: state[4], span: 1, blocks: 0 };
+        while left >= block {
+            let first = state[4];
+            for i in 0usize..block { advance(&mut state); }
+            left -= block;
+            // The period cannot exceed the distance already walked.
+            let rows = period(&mut cycle,first,state[4])*block;
+            if rows != 0 {
+                let skipped = left-left%rows;
+                state[0] -= skipped as u64;
+                state[2] = (state[2]+(skipped%256) as u64)%256;
+                left -= skipped;
+                break;
+            }
+        }
+        for i in 0usize..left { advance(&mut state); }
+    }
+    next(&mut state,&mut out)
+}
+
+// Consume the remaining prefix and its last row without allocating.
+// A short output buffer leaves the reader at the same position.
+pub fn last(state: &mut [u64], out: &mut [u8]) -> bool {
+    let n = remaining(&state);
+    n > 0 && nth(&mut state,n-1,&mut out)
+}
+
+pub fn at(model: &[u64], ctx: &[u8], n: usize, index: usize, out: &mut [u8]) -> bool {
+    let mut state = [0u64;86];
+    new(&model,&ctx,n,&mut state) && nth(&mut state,index,&mut out)
+}
+
+// Extend a verified periodic suffix to size bytes. A scratch buffer
+// keeps the source separate from the mutable destination.
+pub fn repeat(out: &mut Vec<u8>, start: usize, size: usize) -> bool uses alloc {
+    if start >= out.len() || size < out.len() || size > usize::MAX/2 { return false; }
+    let extra = size-out.len();
+    if !vec_try_reserve(&mut out,extra) { return false; }
+    let period = out.len()-start;
+    let mut block = [0u8;2048];
+    // For longer stop cycles, the source stays exactly one period
+    // behind the destination. Only copy bytes already produced.
+    if period > block.len() {
+        while out.len() < size {
+            let left = size-out.len();
+            let k = if left < block.len() { left } else { block.len() };
+            let source = out.len()-period;
+            for i in 0usize..k { block[i] = out[source+i]; }
+            vec_extend_from_slice(&mut out,&block[0..k]);
+        }
+        return true;
+    }
+    // For shorter cycles each full chunk contains whole periods.
+    for i in 0usize..period { block[i] = out[start+i]; }
+    let mut used = period;
+    while used+period <= block.len() && used < extra {
+        for i in 0usize..period { block[used+i] = block[i]; }
+        used += period;
+    }
+    while out.len() < size {
+        let left = size-out.len();
+        let k = if left < used { left } else { used };
+        vec_extend_from_slice(&mut out,&block[0..k]);
+    }
+    true
+}
+
+// Reserve before moving the cursor. The byte destination also has to
+// fit a signed pointer difference, even for a single-channel stream.
+pub fn rest(state: &mut [u64], bulk: bool) -> Option<Vec<u8>> uses alloc {
+    if !ready(&state) { return None; }
+    let channels = state[1] as usize;
+    let n = state[0] as usize;
+    if n > (usize::MAX/2)/channels { return None; }
+    let size = n*channels;
+    let mut out: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut out,size) { return None; }
+    let block = if !bulk { n } else if state[3] == 1 { 2usize } else { cycle_block(&state) };
+    let mut cycle = Cycle { checkpoint: state[4], span: 1, blocks: 0 };
+    let mut row = [0u8;8];
+    while state[0] != 0 {
+        let first = state[4];
+        let left = state[0] as usize;
+        let count = if bulk && left > block { block } else { left };
+        for i in 0usize..count {
+            if !next(&mut state,&mut row) { return None; }
+            vec_extend_from_slice(&mut out,&row[0..channels]);
+        }
+        if bulk && state[0] != 0 {
+            let blocks = period(&mut cycle,first,state[4]);
+            if blocks != 0 {
+                // Each matched block has already been written in full.
+                let start = out.len()-blocks*block*channels;
+                if !repeat(&mut out,start,size) { return None; }
+                state[0] = 0;
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn collect(model: &[u64], ctx: &[u8], n: usize, bulk: bool) -> Option<Vec<u8>> uses alloc {
+    let mut state = [0u64;86];
+    if !new(&model,&ctx,n,&mut state) { return None; }
+    rest(&mut state,bulk)
+}
+
+fn materialize(state: &mut [u64], bulk: bool) -> Option<usize> uses alloc {
+    let bytes = rest(&mut state,bulk)?;
+    Some(bytes.len())
+}
+
+#[test]
+fn machine_horizon_swap_and_checked_reservation() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 2;
+    m[16] = 256;
+    m[31] = 256;
+    m[131] = 256;
+    m[144] = 256;
+    let ctx = [6u8,9];
+    let mut s = [0u64;86];
+    let mut row = [0u8;2];
+    assert new(&m,&ctx,usize::MAX,&mut s);
+    assert materialize(&mut s,true) == None;
+    assert current(&s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert !next(&mut s,&mut row[0..1]);
+    assert remaining(&s) == usize::MAX;
+    assert next(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert nth(&mut s,usize::MAX-3,&mut row) && row[0] == 9 && row[1] == 6;
+    assert remaining(&s) == 1;
+    assert last(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert !last(&mut s,&mut row);
+    assert new(&m,&ctx,usize::MAX,&mut s);
+    assert next(&mut s,&mut row) && !last(&mut s,&mut row[0..1]);
+    assert remaining(&s) == usize::MAX-1;
+    assert last(&mut s,&mut row) && row[0] == 6 && row[1] == 9;
+    assert remaining(&s) == 0;
+    assert !next(&mut s,&mut row) && !next(&mut s,&mut row);
+    assert !at(&m,&ctx,usize::MAX,usize::MAX,&mut row);
+    assert !new(&m,&ctx,2,&mut s[0..85]);
+    m[144] = 252;
+    assert !new(&m,&ctx,2,&mut s) && !current(&s,&mut row);
+}
+
+fn position(bias: usize, marker: u8) -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[29] += marker as u64;
+    m[130] = 256;
+    m[141] -= bias as u64;
+    let ctx = [0u8;1];
+    let mut s = [0u64;86];
+    let mut row = [0u8;1];
+    assert new(&m,&ctx,usize::MAX,&mut s);
+    assert materialize(&mut s,false) == None;
+    assert at(&m,&ctx,usize::MAX,usize::MAX-1,&mut row);
+    assert row[0] == (254-bias) as u8;
+    assert new(&m,&ctx,usize::MAX,&mut s);
+    assert nth(&mut s,256,&mut row);
+    assert last(&mut s,&mut row) && row[0] == (254-bias) as u8;
+    assert remaining(&s) == 0 && !last(&mut s,&mut row);
+    let single = collect(&m,&ctx,70000,false)?;
+    let bulk = collect(&m,&ctx,70000,true)?;
+    assert new(&m,&ctx,70000,&mut s);
+    assert nth(&mut s,254,&mut row) && row[0] == (254-bias) as u8;
+    let tail = rest(&mut s,true)?;
+    assert remaining(&s) == 0 && tail.len() == 70000-255;
+    assert single.len() == 70000 && bulk.len() == 70000;
+    for i in 0usize..70000 {
+        let mut want = 0u8;
+        if i == 0 { want = marker; }
+        else if i%256 > bias { want = (i%256-bias) as u8; }
+        assert bulk[i] == want && single[i] == want;
+        if i >= 255 { assert tail[i-255] == want; }
+    }
+    Some(())
+}
+
+#[test]
+fn aligned_blocks_preserve_transients() uses alloc {
+    assert position(0,201) == Some(());
+    // Rows zero through five all agree, then the position term matters.
+    assert position(5,0) == Some(());
+}
+
+#[test]
+fn relative_seeks_match_stepping_with_and_without_feedback() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[29] += 201;
+    m[43] += 99;
+    m[128] = 256;
+    m[131] = 257;
+    m[141] -= 33;
+    m[145] = 254;
+    m[155] = 510;
+    let ctx = [23u8;1];
+    let skips = [0usize,254,0,256,511,1,1025];
+    let mut n = skips.len();
+    for i in 0usize..skips.len() { n += skips[i]; }
+    for feedback in 0u64..2 {
+        // Only the last active coefficient changes. Leave unused slots dirty.
+        m[144] = 255-feedback;
+        let mut fast = [1u64;86];
+        let mut slow = [1u64;86];
+        let mut row = [0u8;2];
+        let mut want = [0u8;2];
+        assert new(&m,&ctx,n,&mut fast) && new(&m,&ctx,n,&mut slow);
+        assert !nth(&mut fast,256,&mut row[0..1]);
+        for i in 0usize..skips.len() {
+            for j in 0usize..(skips[i]+1) { assert next(&mut slow,&mut want); }
+            assert nth(&mut fast,skips[i],&mut row);
+            assert row[0] == want[0] && row[1] == want[1];
+            for j in 0usize..STATE { assert fast[j] == slow[j]; }
+        }
+        assert remaining(&fast) == 0;
+        assert new(&m,&ctx,usize::MAX,&mut fast);
+        assert !nth(&mut fast,usize::MAX,&mut row) && remaining(&fast) == 0;
+    }
+}
+
+fn cycle(channels: usize, n: usize) -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 4;
+    m[1] = channels as u64;
+    for i in 0usize..channels {
+        m[29+14*i] += (32*i) as u64;
+        m[132+14*i+(i+1)%channels] = 256;
+    }
+    let ctx = [0u8;4];
+    let mut s = [0u64;86];
+    let mut row = [0u8;8];
+    assert new(&m,&ctx,n,&mut s);
+    assert next(&mut s,&mut row) == (n != 0);
+    let tail = rest(&mut s,true)?;
+    let left = remaining(&s);
+    assert left == 0;
+    let again = rest(&mut s,true)?;
+    let more = next(&mut s,&mut row);
+    assert again.len() == 0 && !more;
+    let full = collect(&m,&ctx,n,true)?;
+    assert full.len() == n*channels;
+    for i in 0usize..n {
+        for j in 0usize..channels {
+            let want = (32*((i+j)%channels)) as u8;
+            assert full[i*channels+j] == want;
+            if i != 0 { assert tail[(i-1)*channels+j] == want; }
+        }
+    }
+    assert new(&m,&ctx,n,&mut s);
+    assert !nth(&mut s,n,&mut row) && remaining(&s) == 0;
+    if n == 2049 {
+        // A skipped cycle need not be a multiple of 256. Check the
+        // cursor after successive seeks, including the exhausting read.
+        let mut slow = [1u64;86];
+        let mut fast = [1u64;86];
+        let mut want = [0u8;8];
+        let opened = new(&m,&ctx,n,&mut fast);
+        let reference = new(&m,&ctx,n,&mut slow);
+        assert opened && reference;
+        let skips = [0usize,253,256,511,1024];
+        for k in 0usize..skips.len() {
+            for i in 0usize..(skips[k]+1) {
+                let advanced = next(&mut slow,&mut want);
+                assert advanced;
+            }
+            let found = nth(&mut fast,skips[k],&mut row);
+            assert found;
+            for j in 0usize..channels { assert row[j] == want[j]; }
+            for j in 0usize..STATE { assert fast[j] == slow[j]; }
+        }
+        let rest_count = remaining(&fast);
+        assert rest_count == 0;
+        let last = at(&m,&ctx,usize::MAX,usize::MAX-1,&mut row);
+        assert last;
+        for c in 0usize..channels {
+            let shift = (usize::MAX-1)%channels;
+            assert row[c] == (32*((shift+c)%channels)) as u8;
+        }
+    }
+    Some(())
+}
+
+fn delayed_position() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[130] = 256; // The first channel echoes the second.
+    m[145] = 256;
+    m[155] -= 5;
+    let ctx = [0u8;1];
+    let mut s = [0u64;86];
+    let mut row = [0u8;2];
+    let opened = new(&m,&ctx,513,&mut s);
+    assert opened;
+    let found = nth(&mut s,7,&mut row);
+    assert found && row[0] == 1 && row[1] == 2;
+    let bytes = collect(&m,&ctx,513,true)?;
+    assert bytes.len() == 1026 && bytes[14] == 1 && bytes[15] == 2;
+    Some(())
+}
+
+#[test]
+fn simultaneous_updates_and_partial_blocks() uses alloc {
+    // Only the last channel reads the position and the first six rows agree.
+    let delayed = delayed_position();
+    assert delayed == Some(());
+    // Three and seven do not divide 256.
+    let lengths = [0usize,1,2,3,255,256,257,2049,8193];
+    for c in 1usize..9 {
+        for i in 0usize..lengths.len() {
+            assert cycle(c,lengths[i]) == Some(());
+        }
+    }
+}

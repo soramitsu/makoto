@@ -9,11 +9,11 @@ if [ "$#" -eq 0 ]; then
     if [ -n "${KAMOTSU:-}" ]; then
         set -- --kamotsu "$KAMOTSU"
     else
-        set -- --seed "$root/target/selfhost/makoto-seed"
+        set -- --seed "$root/target/toolchain/makoto-seed"
     fi
 fi
 if [ "$#" -eq 2 ] && [ "$1" = --seed ]; then
-    sh "$root/selfhost/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/src" \
+    sh "$root/toolchain/maintainer/reference-input.sh" "$here/src/main.mkt" "$tmp/src" \
         binary64 bytes csv decimal float_parse fs json json_text sha256 -- > "$tmp/input"
     "$2" < "$tmp/input" > "$tmp/check.c"
     "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing "$tmp/check.c" -o "$tmp/check"

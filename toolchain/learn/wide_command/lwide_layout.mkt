@@ -1,0 +1,219 @@
+// The unsigned columns of a signature with any number of inputs, in the order
+// of the parameters, fields and elements. An option is a column of its own
+// for whether it is there, before the columns of its value.
+//
+// Interface
+//   read(p, teacher, target, l, problem)    the columns of the target. False
+//                         with the reason when the two signatures differ or
+//                         have a type without columns
+//   budget(l, samples, packed, problem)     whether this many samples can be
+//                         kept, with `packed` also as columns of bits
+//   same(a, b)            the same names, types and result
+//   valid(l, samples)     what the reports of the learners ask for
+//   prefix(l)             a start of new names that no parameter has
+//
+// A payload that is not there reads as zero, in the samples and in the source
+// text alike. The text of a column never reads the payload of an option that
+// is None.
+use cert_text::List;
+use cert_text::entry;
+use cert_text::entries;
+use cert_text::fill;
+use cert_text::put;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+const MOST_COLUMNS: usize = 131072;
+const MOST_BITS: usize = 131072;
+const MOST_CELLS: usize = 33554432;
+const MOST_WORDS: usize = 8388608;
+// A type and 32 levels below it.
+const LEVELS: usize = 33;
+
+pub struct Layout {
+    pub params: List,
+    pub widths: Vec<usize>,
+    // The column of each option and the end of its payload. Inner ones come
+    // before the option around them.
+    pub options: Vec<usize>,
+    // The result type, a number of core_ids, and its width.
+    pub word: u64, pub output: usize,
+    // The source text of all columns end to end, column j from paths[j] to
+    // paths[j+1], and their names in a report.
+    pub code: Vec<u8>, pub paths: Vec<usize>,
+    pub display: Vec<u8>, pub names: Vec<usize>,
+    // The tags of all types in the order of reading, each with its operand.
+    types: Vec<u64>
+}
+
+pub fn layout() -> Layout uses alloc {
+    let params = cert_text::list();
+    let mut l = Layout { params: params, widths: vec_new(), options: vec_new(), word: 0, output: 0, code: vec_new(), paths: vec_new(),
+        display: vec_new(), names: vec_new(), types: vec_new() };
+    cert_text::cell(&mut l.paths,0);
+    cert_text::cell(&mut l.names,0);
+    l
+}
+
+fn refuse(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+// What stands around the text of a column inside options.
+struct Around { before: Vec<u8>, count: usize }
+
+fn column(l: &mut Layout, width: usize, text: &[u8], name: &[u8], a: &Around) uses alloc {
+    cert_text::cell(&mut l.widths,width);
+    put(&mut l.code,&a.before);
+    put(&mut l.code,&text);
+    for i in 0usize..a.count {
+        if width == 1 { put(&mut l.code,b", None => false })"); continue; }
+        put(&mut l.code,b", None => 0u");
+        cert_text::number(&mut l.code,width as u64);
+        put(&mut l.code,b" })");
+    }
+    put(&mut l.display,&name);
+    let code = l.code.len();
+    let names = l.display.len();
+    cert_text::cell(&mut l.paths,code);
+    cert_text::cell(&mut l.names,names);
+}
+
+fn optional(l: &mut Layout, p: &Image, ty: u64, path: &[u8], name: &[u8], a: &Around, problem: &mut Vec<u8>, left: usize) -> bool
+        uses alloc decreases left {
+    if left == 0 { return false; }
+    let at = l.widths.len();
+    let tag_text = fill(b"(match {} { Some(_) => true, None => false })",&path,b"",b"");
+    let tag_name = fill(b"{}.present",&name,b"",b"");
+    column(&mut l,1,&tag_text,&tag_name,&a);
+    let mut local = cert_text::copy(b"learnPayload");
+    cert_text::number(&mut local,at as u64);
+    let arm = fill(b"{}(match {} { Some({}) => ",&a.before,&path,&local);
+    let inner = Around { before: arm, count: a.count+1 };
+    let value = fill(b"{}.value",&name,b"",b"");
+    if !unfold(&mut l,&p,core_types::ty_child(&p,ty),&local,&value,&inner,&mut problem,left-1) { return false; }
+    let end = l.widths.len();
+    cert_text::cell(&mut l.options,at);
+    cert_text::cell(&mut l.options,end);
+    true
+}
+
+fn unfold(l: &mut Layout, p: &Image, ty: u64, path: &[u8], name: &[u8], a: &Around, problem: &mut Vec<u8>, left: usize) -> bool
+        uses alloc decreases left {
+    if l.widths.len() >= MOST_COLUMNS || left == 0 {
+        return refuse(&mut problem,b"wide record learning supports 131072 scalar columns and 32 levels of nesting");
+    }
+    let k = tag(&p,ty);
+    append(&mut l.types,k);
+    if k == core_ids::TY_BOOL { column(&mut l,1,&path,&name,&a); return true; }
+    if k == core_ids::TY_INT && !core_types::int_signed(payload(&p,ty)) && !core_types::int_wide(payload(&p,ty)) {
+        append(&mut l.types,payload(&p,ty));
+        let width = core_types::int_bits(payload(&p,ty)) as usize;
+        if payload(&p,ty) == core_ids::INTTY_USIZE {
+            let word = fill(b"({} as u64)",&path,b"",b"");
+            column(&mut l,width,&word,&name,&a);
+        } else { column(&mut l,width,&path,&name,&a); }
+        return true;
+    }
+    if k == core_ids::TY_ARRAY && core_types::ty_ordinal(&p,ty) != 0 {
+        append(&mut l.types,core_types::ty_ordinal(&p,ty));
+        for i in 0u64..core_types::ty_ordinal(&p,ty) {
+            let mut place: Vec<u8> = vec_new();
+            cert_text::number(&mut place,i);
+            let inner = fill(b"{}[{}]",&path,&place,b"");
+            let shown = fill(b"{}[{}]",&name,&place,b"");
+            if !unfold(&mut l,&p,core_types::ty_child(&p,ty),&inner,&shown,&a,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    if k == core_ids::TY_STRUCT {
+        let s = payload(&p,core_types::type_def(&p,payload(&p,ty)));
+        let list = get(&p,s,core_ids::STRUCTDEF_FIELDS);
+        if get(&p,s,core_ids::STRUCTDEF_COPY) == 0 || get(&p,s,core_ids::STRUCTDEF_LINEAR) != 0
+            || get(&p,s,core_ids::STRUCTDEF_ORIGIN) != 0 || len(&p,list) == 0 {
+            return refuse(&mut problem,b"wide record learning needs nonempty named Copy records");
+        }
+        append(&mut l.types,payload(&p,ty));
+        for i in 0usize..len(&p,list) {
+            let mut field: Vec<u8> = vec_new();
+            core_types::put_text(&p,get(&p,item(&p,list,i),core_ids::FIELDDEF_NAME),&mut field);
+            let inner = fill(b"{}.{}",&path,&field,b"");
+            let shown = fill(b"{}.{}",&name,&field,b"");
+            if !unfold(&mut l,&p,int_types::field_type(&p,list,i),&inner,&shown,&a,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    if k == core_ids::TY_OPTION { return optional(&mut l,&p,ty,&path,&name,&a,&mut problem,left); }
+    put(&mut problem,b"unsupported wide record input type ");
+    lbench_types::put_debug(&p,ty,&mut problem);
+    false
+}
+
+pub fn read(p: &Image, teacher: usize, target: usize, l: &mut Layout, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !lnum_shape::check(&p,teacher,target,&mut problem) { return false; }
+    let ret = lmin_shape::output(&p,target);
+    let word = tag(&p,ret) == core_ids::TY_INT && payload(&p,ret) <= core_ids::INTTY_U64;
+    if !word { return refuse(&mut problem,b"wide record learning needs a u8, u16, u32 or u64 return value"); }
+    l.word = payload(&p,ret);
+    l.output = core_types::int_bits(l.word) as usize;
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),target);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let local = get(&p,item(&p,params,i),core_ids::PARAM_LOCAL) as usize;
+        let origin = get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),local),core_ids::LOCALDECL_ORIGIN);
+        if tag(&p,origin) != core_ids::LOCALORIGIN_SOURCE { return refuse(&mut problem,b"wide record learning needs named input parameters"); }
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,payload(&p,origin),core_ids::SOURCEORIGIN_NAME),&mut name);
+        let around = Around { before: vec_new(), count: 0 };
+        if !unfold(&mut l,&p,lmin_shape::parameter(&p,target,i),&name,&name,&around,&mut problem,LEVELS) { return false; }
+        cert_text::push(&mut l.params,&name);
+    }
+    true
+}
+
+pub fn bits(l: &Layout) -> usize {
+    let mut n = 0usize;
+    for j in 0usize..l.widths.len() { n += l.widths[j]; }
+    n
+}
+
+pub fn budget(l: &Layout, samples: usize, packed: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut fits = samples >= 2 && samples <= 65536;
+    if fits && packed { fits = bits(&l) <= MOST_BITS && bits(&l) <= MOST_WORDS/((samples+63)/64); }
+    if fits { fits = l.widths.len() <= MOST_CELLS/samples; }
+    if fits { return true; }
+    refuse(&mut problem,b"wide record learning exceeds the input or sample budget; reduce --samples")
+}
+
+// Every layout comes from `read`, and its caller has asked for the budget.
+pub fn valid(l: &Layout, samples: usize) -> bool { samples >= 2 && samples <= 65536 && l.widths.len() > 0 && l.names.len() == l.widths.len()+1 }
+
+fn alike(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+pub fn same(a: &Layout, b: &Layout) -> bool uses alloc {
+    if a.word != b.word || !alike(&a.types,&b.types) || !std::bytes::equal(&a.display,&b.display) || !std::bytes::equal(&a.code,&b.code)
+        || entries(&a.params) != entries(&b.params) { return false; }
+    for i in 0usize..entries(&a.params) {
+        let name = entry(&a.params,i);
+        if cert_text::compare_entry(&b.params,i,&name) != 0 { return false; }
+    }
+    true
+}
+
+pub fn prefix(l: &Layout) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"learn");
+    let mut i = 0usize;
+    while i < entries(&l.params) {
+        let name = entry(&l.params,i);
+        if std::bytes::starts_with(&name,&out) { cert_text::byte(&mut out,95); i = 0; continue; }
+        i += 1;
+    }
+    out
+}

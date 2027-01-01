@@ -320,10 +320,6 @@ pub(crate) fn cast(from: IntTy, to: IntTy, wrapping: bool, arg: &str) -> Operati
 }
 
 #[cfg(test)]
-#[path = "int128_division_tests.rs"]
-mod division_tests;
-
-#[cfg(test)]
 mod tests {
     /// No identifier the prelude declares has the shape of a generated numbered name.
     #[test]

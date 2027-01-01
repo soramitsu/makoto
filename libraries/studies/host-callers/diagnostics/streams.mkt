@@ -1,0 +1,459 @@
+// Check streaming digests, hexadecimal, CCM and GCM framing and marked Merkle
+// roots. Every refused call must leave its output or state as it was.
+// packages: iroha_crypto sha3 keccak hex
+// public: sm4_ccm::aad_prefix
+// append: sha3 sha3_access
+// append: iroha_merkle iroha_merkle_access
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use sha3::Algorithm;
+use sha3::Hasher;
+use hex::LetterCase;
+use hex::ErrorKind;
+use iroha_merkle::Frontier;
+
+const LIMIT: usize = 18446744073709551615;
+
+struct Totals {
+    prefix: Calls,
+    start: Calls,
+    ccm: Calls,
+    gcm: Calls,
+    encode: Calls,
+    decode: Calls,
+    bytes: Calls,
+    range: Calls,
+    append: Calls,
+    empty: Calls,
+    root: Calls,
+    f1600: Calls,
+    p1600: Calls,
+    digest: Calls,
+    finalize: Calls,
+    new: Calls,
+    read: Calls,
+    reader: Calls,
+    update: Calls,
+}
+
+fn joined(first: &[u8], second: &[u8], third: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &first);
+    put(&mut out, &second);
+    put(&mut out, &third);
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn filled(byte: u8, size: usize) -> Vec<u8> uses alloc {
+    let start = repeat(byte, size);
+    let bytes: Vec<u8> = match start {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+// Every byte differs from the expected one, so each missed write shows.
+fn complement(want: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = filled(0, want.len());
+    for i in 0usize..out.len() { out[i] = 255 - want[i]; }
+    return out;
+}
+
+// CCM length fields in the standard big-endian order. The sentinel catches
+// writes past a two- or six-byte field.
+fn aad_lengths(calls: &mut Calls) {
+    let lengths: [u64; 12] = [
+        0, 1, 255, 256, 0xfefe, 0xfeff, 0xff00, 0xff01, 0xffffffff, 0x100000000,
+        0x0123456789abcdef, 0xffffffffffffffff,
+    ];
+    for i in 0usize..12 {
+        let n = lengths[i];
+        let mut out = [0x3cu8; 10];
+        let mut want = [0x3cu8; 10];
+        let mut skip: usize = 2;
+        let mut count: usize = 10;
+        want[0] = 255;
+        want[1] = 255;
+        if n < 0xff00 {
+            skip = 0;
+            count = 2;
+        } else if n <= 0xffffffff {
+            want[1] = 254;
+            count = 6;
+        }
+        for j in 0usize..count - skip {
+            want[count - 1 - j] = ((n >> ((8 * j) as u32)) & 255) as u8;
+        }
+        let used = sm4_ccm::aad_prefix(n, &mut out);
+        probe::record(&mut calls, used == count && equal(&out, &want));
+    }
+}
+
+fn started(calls: &mut Calls, nonce: usize, size: usize, tag: usize, ok: bool) {
+    let key = [0u8; 16];
+    let iv = [1u8; 13];
+    let found = sm4_ccm::start(&key, &iv, nonce, 0, size, tag);
+    let some = match found { Some(_) => true, None => false };
+    probe::record(&mut calls, some == ok);
+}
+
+fn verified(calls: &mut Calls, ccm: bool, width: usize, wire: &[u8], at: usize, want: bool) -> bool {
+    let full = b"0123456789abcdef";
+    if !ccm {
+        let answer = sm4_gcm::verify_tag(&full, &wire, at);
+        probe::record(&mut calls, answer == want);
+        return true;
+    }
+    let key = [0u8; 16];
+    let iv = [1u8; 13];
+    let found = sm4_ccm::start(&key, &iv, 13, 0, 0, width);
+    match found {
+        Some(cipher) => {
+            let answer = sm4_ccm::verify_tag(&cipher, &full, &wire, at);
+            probe::record(&mut calls, answer == want);
+            true
+        },
+        None => {
+            probe::record(&mut calls, false);
+            false
+        },
+    }
+}
+
+fn tags(calls: &mut Calls, ccm: bool, width: usize) -> bool {
+    let full = b"0123456789abcdef";
+    let mut wire = [0xaau8; 18];
+    wire[0] = 0x55;
+    for i in 0usize..width { wire[1 + i] = full[i]; }
+    let mut ok = verified(&mut calls, ccm, width, &wire[0..width + 2], 1, true);
+    ok = verified(&mut calls, ccm, width, &wire[0..width + 1], 1, true) && ok;
+    ok = verified(&mut calls, ccm, width, &wire[0..width], 1, false) && ok;
+    ok = verified(&mut calls, ccm, width, &wire[0..width + 2], LIMIT, false) && ok;
+    let masks: [u8; 2] = [1, 128];
+    for at in 1usize..width + 1 {
+        for j in 0usize..2 {
+            wire[at] = wire[at] ^ masks[j];
+            ok = verified(&mut calls, ccm, width, &wire[0..width + 2], 1, false) && ok;
+            wire[at] = wire[at] ^ masks[j];
+        }
+    }
+    // Identical differences at both ends cancel in an XOR fold.
+    wire[1] = wire[1] ^ 128;
+    wire[width] = wire[width] ^ 128;
+    verified(&mut calls, ccm, width, &wire[0..width + 2], 1, false) && ok
+}
+
+fn ccm(t: &mut Totals) -> bool {
+    aad_lengths(&mut t.prefix);
+    // For every nonce size, the last representable payload and, where it
+    // fits a word, the first oversized one.
+    let mut last: usize = LIMIT;
+    for nonce in 7usize..14 {
+        started(&mut t.start, nonce, last, 16, true);
+        if last < LIMIT { started(&mut t.start, nonce, last + 1, 16, false); }
+        last = last / 256;
+    }
+    let nonces: [usize; 8] = [6, 14, 13, 13, 13, 13, 13, 13];
+    let sizes: [usize; 8] = [16, 16, 0, 2, 5, 15, 17, 18];
+    for i in 0usize..8 { started(&mut t.start, nonces[i], 0, sizes[i], false); }
+    let mut ok = true;
+    for half in 2usize..9 {
+        started(&mut t.start, 13, 0, 2 * half, true);
+        ok = tags(&mut t.ccm, true, 2 * half) && ok;
+    }
+    tags(&mut t.gcm, false, 16) && ok
+}
+
+fn digit(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97 { b - 87 } else if b >= 65 { b - 55 } else { b - 48 }
+}
+
+fn encodings(t: &mut Totals, upper: bool) {
+    let mut raw = [0u8; 256];
+    for i in 0usize..256 { raw[i] = i as u8; }
+    let alphabet = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let mut encoded = [0u8; 512];
+    for i in 0usize..256 {
+        encoded[2 * i] = alphabet[i / 16];
+        encoded[2 * i + 1] = alphabet[i % 16];
+    }
+    for size in 511usize..514 {
+        let mut out = [0xa5u8; 513];
+        let before = [0xa5u8; 513];
+        let answer = if upper { hex::encode(&raw, &mut out[0..size], LetterCase::Upper) }
+            else { hex::encode(&raw, &mut out[0..size], LetterCase::Lower) };
+        let same = if size == 512 { equal(&out[0..512], &encoded) } else { equal(&out, &before) };
+        probe::record(&mut t.encode, answer == (size == 512) && same);
+    }
+    let mut out = [0u8; 256];
+    let failed = hex::decode(&encoded, &mut out);
+    let none = match failed { Some(_) => false, None => true };
+    probe::record(&mut t.decode, none && equal(&out, &raw));
+}
+
+fn decodings(calls: &mut Calls) {
+    for x in 0usize..256 {
+        for i in 2usize..4 {
+            let mut input = [97u8, 66, 48, 48, 67, 68];
+            input[i] = x as u8;
+            let mut out = [0xeeu8; 3];
+            let mut want = [0xabu8, 0xee, 0xee];
+            let ok = digit(x as u8);
+            if ok {
+                want[1] = 16 * nibble(input[2]) + nibble(input[3]);
+                want[2] = 0xcd;
+            }
+            let failed = hex::decode(&input, &mut out);
+            let same = match failed {
+                Some(e) => !ok && e.kind == ErrorKind::InvalidDigit && e.offset == i,
+                None => ok,
+            };
+            probe::record(&mut calls, same && equal(&out, &want));
+        }
+    }
+    let sizes: [usize; 5] = [1, 2, 3, 5, 6];
+    for i in 0usize..5 {
+        let n = sizes[i];
+        let input = [0u8; 6];
+        let mut out = [9u8; 2];
+        let before = [9u8; 2];
+        let failed = hex::decode(&input[0..n], &mut out);
+        let same = match failed {
+            Some(e) => e.offset == n && (if n % 2 == 1 { e.kind == ErrorKind::OddLength } else { e.kind == ErrorKind::OutputLength }),
+            None => false,
+        };
+        probe::record(&mut calls, same && equal(&out, &before));
+    }
+}
+
+fn algorithm(tag: u64) -> Algorithm {
+    if tag == 0 { return Algorithm::Sha3_224; }
+    if tag == 1 { return Algorithm::Sha3_256; }
+    if tag == 2 { return Algorithm::Sha3_384; }
+    if tag == 3 { return Algorithm::Sha3_512; }
+    if tag == 4 { return Algorithm::Keccak256; }
+    if tag == 5 { return Algorithm::Shake128; }
+    Algorithm::Shake256
+}
+
+// Read a SHAKE stream in parts. The first two parts end exactly at a rate
+// boundary.
+fn streamed(t: &mut Totals, state: &Hasher, rate: usize, want: &[u8]) uses alloc {
+    let found = sha3::reader(&state);
+    match found {
+        Some(reader) => {
+            probe::record(&mut t.reader, true);
+            let mut stream = reader;
+            let sizes: [usize; 5] = [rate - 1, 1, 0, 1, rate];
+            let mut at: usize = 0;
+            for i in 0usize..5 {
+                let stop = at + sizes[i];
+                if stop > want.len() { probe::record(&mut t.read, false); return; }
+                let mut out = complement(&want[at..stop]);
+                sha3::read(&mut stream, &mut out);
+                probe::record(&mut t.read, equal(&out, &want[at..stop]));
+                at = stop;
+            }
+            if at != want.len() { probe::record(&mut t.read, false); }
+        },
+        None => { probe::record(&mut t.reader, false); },
+    }
+}
+
+fn digest(t: &mut Totals, c: &mut Cases) uses alloc {
+    let tag = probe::number(&mut c);
+    let rate = probe::number(&mut c) as usize;
+    let input = probe::octets(&mut c);
+    let want = probe::octets(&mut c);
+    if tag > 6 || rate < 72 || rate > 168 || want.len() == 0 || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut direct = complement(&want);
+    let whole = sha3::digest(algorithm(tag), &input, &mut direct);
+    probe::record(&mut t.digest, whole && equal(&direct, &want));
+    let mut state = sha3::new(algorithm(tag));
+    probe::record(&mut t.new, true);
+    let data = joined(b"\x55", &input, b"\xcc");
+    let end = input.len() + 1;
+    if data.len() != end + 1 { probe::refuse(&mut c); return; }
+    let first = if rate < end { rate } else { end };
+    let starts: [usize; 3] = [1, first, first];
+    let stops: [usize; 3] = [first, first, end];
+    for i in 0usize..3 {
+        let took = sha3::update_range(&mut state, &data, starts[i], stops[i]);
+        probe::record(&mut t.update, took);
+    }
+    probe::record(&mut t.update, sha3::range_refused(&mut state, &data, 1, data.len() + 1));
+    let mut out = complement(&want);
+    let done = sha3::finalize(&state, &mut out);
+    probe::record(&mut t.finalize, done && equal(&out, &want));
+    if tag >= 5 {
+        streamed(&mut t, &state, rate, &want);
+        return;
+    }
+    let found = sha3::reader(&state);
+    let none = match found { Some(_) => false, None => true };
+    probe::record(&mut t.reader, none);
+    for i in 0usize..2 {
+        let size = want.len() - 1 + 2 * i;
+        let before = filled(0xab, size);
+        let mut other = filled(0xab, size);
+        let took = sha3::finalize(&state, &mut other);
+        probe::record(&mut t.finalize, !took && other.len() == size && equal(&other, &before));
+    }
+}
+
+fn lanes(raw: &[u8], out: &mut [u64; 25]) -> bool {
+    if raw.len() != 200 { return false; }
+    for i in 0usize..25 {
+        let mut n: u64 = 0;
+        for j in 0usize..8 { n = (n <<% 8) | raw[8 * i + 7 - j] as u64; }
+        out[i] = n;
+    }
+    true
+}
+
+fn same_lanes(a: &[u64; 25], b: &[u64; 25]) -> bool {
+    let mut same = true;
+    for i in 0usize..25 { if a[i] != b[i] { same = false; } }
+    same
+}
+
+// Each input state takes every round count from 0 through 24 in turn.
+fn keccak_row(t: &mut Totals, c: &mut Cases, line: usize, state: &mut [u64; 25]) uses alloc {
+    let rounds = probe::number(&mut c) as usize;
+    let first = probe::octets(&mut c);
+    let second = probe::octets(&mut c);
+    let mut input = [0u64; 25];
+    let mut want = [0u64; 25];
+    if rounds != line % 25 || !lanes(&first, &mut input) || !lanes(&second, &mut want) {
+        probe::refuse(&mut c);
+        return;
+    }
+    if rounds == 0 {
+        for i in 0usize..25 { state[i] = input[i]; }
+    } else if !same_lanes(&state, &input) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut a = input;
+    let took = keccak::p1600(&mut a, rounds);
+    probe::record(&mut t.p1600, took && same_lanes(&a, &want));
+    if rounds == 24 {
+        let mut b = input;
+        keccak::f1600(&mut b);
+        probe::record(&mut t.f1600, same_lanes(&b, &want));
+        let above: [usize; 2] = [25, LIMIT];
+        for i in 0usize..2 {
+            let mut d = input;
+            let ran = keccak::p1600(&mut d, above[i]);
+            probe::record(&mut t.p1600, !ran && same_lanes(&d, &input));
+        }
+    }
+}
+
+fn ranged(calls: &mut Calls, data: &[u8], at: usize, size: usize, ok: bool, want: &[u8]) {
+    let found = iroha_hash::hash_range(&data, at, size);
+    let same = match found { Some(d) => ok && equal(&d, &want), None => !ok };
+    probe::record(&mut calls, same);
+}
+
+fn leaf(t: &mut Totals, c: &mut Cases, tree: &mut Frontier) uses alloc {
+    let raw = probe::octets(&mut c);
+    let digest = probe::octets(&mut c);
+    let root = probe::octets(&mut c);
+    if digest.len() != 32 || root.len() != 32 || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut mark = [0u8; 32];
+    for i in 0usize..32 { mark[i] = digest[i]; }
+    let direct = iroha_hash::hash_bytes(&raw);
+    probe::record(&mut t.bytes, equal(&direct, &digest));
+    let data = joined(b"\0\0\0\0\0\0\0", &raw, b"\xff");
+    ranged(&mut t.range, &data, 7, raw.len(), true, &digest);
+    ranged(&mut t.range, &data, 7, raw.len() + 2, false, &digest);
+    ranged(&mut t.range, &data, LIMIT, 1, false, &digest);
+    let blank = [0u8; 32];
+    probe::record(&mut t.append, iroha_merkle::append_refused(&mut tree, &blank));
+    let took = iroha_merkle::append(&mut tree, &mark);
+    probe::record(&mut t.append, took);
+    let found = iroha_merkle::root(&tree);
+    let same = match found { Some(r) => equal(&r, &root), None => false };
+    probe::record(&mut t.root, same);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        prefix: probe::calls(), start: probe::calls(), ccm: probe::calls(), gcm: probe::calls(),
+        encode: probe::calls(), decode: probe::calls(), bytes: probe::calls(), range: probe::calls(),
+        append: probe::calls(), empty: probe::calls(), root: probe::calls(), f1600: probe::calls(),
+        p1600: probe::calls(), digest: probe::calls(), finalize: probe::calls(), new: probe::calls(),
+        read: probe::calls(), reader: probe::calls(), update: probe::calls(),
+    };
+    encodings(&mut t, false);
+    encodings(&mut t, true);
+    decodings(&mut t.decode);
+    let mut ok = ccm(&mut t);
+    let mut tree = iroha_merkle::empty();
+    // The contract states the complete result.
+    probe::record(&mut t.empty, true);
+    let mut state = [0u64; 25];
+    let mut cases = probe::cases(262144);
+    let mut digests: usize = 0;
+    let mut permutations: usize = 0;
+    let mut leaves: usize = 0;
+    while probe::more(&cases) {
+        let kind = probe::token(&mut cases);
+        if equal(&kind, b"digest") {
+            digest(&mut t, &mut cases);
+            digests += 1;
+        } else if equal(&kind, b"keccak") {
+            keccak_row(&mut t, &mut cases, permutations, &mut state);
+            permutations += 1;
+        } else if equal(&kind, b"leaf") {
+            leaf(&mut t, &mut cases, &mut tree);
+            leaves += 1;
+        } else {
+            probe::refuse(&mut cases);
+        }
+    }
+    if digests != 56 || permutations != 125 || leaves != 68 { probe::refuse(&mut cases); }
+    ok = probe::report(&t.decode, b"hex::decode") && ok;
+    ok = probe::report(&t.encode, b"hex::encode") && ok;
+    ok = probe::report(&t.bytes, b"iroha_hash::hash_bytes") && ok;
+    ok = probe::report(&t.range, b"iroha_hash::hash_range") && ok;
+    ok = probe::report(&t.append, b"iroha_merkle::append") && ok;
+    ok = probe::report(&t.empty, b"iroha_merkle::empty") && ok;
+    ok = probe::report(&t.root, b"iroha_merkle::root") && ok;
+    ok = probe::report(&t.f1600, b"keccak::f1600") && ok;
+    ok = probe::report(&t.p1600, b"keccak::p1600") && ok;
+    ok = probe::report(&t.digest, b"sha3::digest") && ok;
+    ok = probe::report(&t.finalize, b"sha3::finalize") && ok;
+    ok = probe::report(&t.new, b"sha3::new") && ok;
+    ok = probe::report(&t.read, b"sha3::read") && ok;
+    ok = probe::report(&t.reader, b"sha3::reader") && ok;
+    ok = probe::report(&t.update, b"sha3::update_range") && ok;
+    ok = probe::report(&t.prefix, b"sm4_ccm::aad_prefix") && ok;
+    ok = probe::report(&t.start, b"sm4_ccm::start") && ok;
+    ok = probe::report(&t.ccm, b"sm4_ccm::verify_tag") && ok;
+    ok = probe::report(&t.gcm, b"sm4_gcm::verify_tag") && ok;
+    probe::status(&cases, ok)
+}

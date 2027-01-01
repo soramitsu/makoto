@@ -1,48 +1,50 @@
 #!/bin/sh
-# Compare the production interpreter and changed validators. The extra
-# disjointness harness runs only on the three loan families.
+# Run the production interpreter and changed validators on the programs of one
+# family. The obligations for calls take part only in the three loan families.
+#   call_generation.sh FAMILY TREE SCHEDULE RAW_RUNS DRIVER WORK
+# TREE is the checkout whose toolchain and generators take part. SCHEDULE has
+# FAMILY.runs with the controls and plans.json with their edits. The compiler
+# is makoto-seed in MAKOTO_TOOLS or in the target directory of TREE.
 set -eu
-family=$1 source=$2 assets=$3 bin=$4 driver=$5 work=$6
+family=$1 tree=$2 assets=$3 bin=$4 driver=$5 work=$6
 case "$family" in
-    values) example=data_call batches=100 suffix=;;
-    loans) example=data_loan batches=60 suffix=-duty;;
-    slices) example=data_slice batches=100 suffix=-duty;;
-    vectors) example=data_vec batches=80 suffix=-duty;;
+    values) batches=100 suffix=;;
+    loans) batches=60 suffix=-duty;;
+    slices) batches=100 suffix=-duty;;
+    vectors) batches=80 suffix=-duty;;
     *) exit 1;;
 esac
-tree=$work/source
-mkdir "$tree" "$work/changed" "$work/scratch"
-cp "$source"/Cargo.toml "$source"/Cargo.lock "$tree/"
-cp -R "$source/crates" "$source/std" "$tree/"
-examples=$tree/crates/makoto-interp/examples
-s1=$source/formal/lean/audit/S1
-mkdir -p "$examples"
-cp "$s1/data_call.rs" "$examples/"
+build=$tree/formal/native/raw_runs/generate/build.sh
+compiler=${MAKOTO_TOOLS:-$tree/target/toolchain}/makoto-seed
+mkdir "$work/changed" "$work/scratch" "$work/programs" "$work/generated"
+programs=$work/programs
+sh "$build" "$compiler" "$programs/calls" calls
+"$programs/calls" "$work/generated" "$family" "$batches"
 if [ -n "$suffix" ]; then
-    mkdir -p "$tree/crates/ukehi/examples" "$tree/formal/lean/Makoto"
-    cp "$s1/$example.rs" "$examples/"
-    cp "$s1/data_duty.rs" "$tree/crates/ukehi/examples/"
-    cp "$source/formal/lean/Makoto/Prelude.lean" "$tree/formal/lean/Makoto/"
+    sh "$build" "$compiler" "$programs/duty" duty
+    "$programs/duty" "$work/generated"
 fi
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$tree/target"
-run() {
-    mkdir "$1"
-    (cd "$tree" && cargo run -q -j1 --locked --offline -p makoto-interp --example "$example" -- "$1" "$family" "$2")
-}
-run "$work/generated" "$batches"
-if [ -n "$suffix" ]; then
-    (cd "$tree" && cargo run -q -j1 --locked --offline -p ukehi --example data_duty -- "$work/generated")
-fi
-file=crates/makoto-validate/src/validate.rs
 while read -r mode label cases; do
     output=$work/scratch/$label
     selected=$work/changed/$label
     mkdir "$selected"
     case "$mode" in
         validator)
-            "$driver" validator "$family" "$assets/plans.json" "$label" "$source/$file" >"$tree/$file"
-            run "$output" 0 </dev/null
-            cp "$source/$file" "$tree/$file"
+            # The text of a control occurs once in one of the two modules.
+            mkdir "$programs/$label" "$output"
+            changed=
+            for module in val_body val_flow; do
+                if "$driver" validator "$family" "$assets/plans.json" "$label" "$tree/toolchain/validate/$module.mkt" \
+                        >"$programs/$label/$module.mkt" 2>/dev/null; then
+                    changed="$changed $module"
+                fi
+            done
+            case "$changed" in
+                " val_body"|" val_flow") module=${changed# };;
+                *) echo "The control $label has no single place in the validator" >&2; exit 1;;
+            esac
+            sh "$build" "$compiler" "$programs/$label/calls" calls "$module=$programs/$label/$module" </dev/null
+            "$programs/$label/calls" "$output" "$family" 0 </dev/null
             "$bin" "$output" select-cases "$work/generated" "$selected" "$cases"
             echo "Ran changed validator $label";;
         record)

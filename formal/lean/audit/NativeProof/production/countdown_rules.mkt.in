@@ -1,0 +1,556 @@
+
+// ---- The two walks over test expressions -------------------------------------------
+//
+// Appended to copies of ob_schemas.mkt by runner/listing.sh. `observe_source`
+// gives `read_spec` Core expressions of every kind and compares the calls and
+// the scopes of the terms that come back. `observe_emitted` puts one good and
+// one bad recursive call into every place of a term that `walk` can reach.
+// Both say whether this copy has the expected results.
+
+fn given(w: &mut World, k: u64, v: u64) -> Option<u64> uses alloc {
+    let nil = 0u64;
+    let integer = [TY_MATHINT, nil];
+    let ty = image::node(&mut w.p,&integer)?;
+    let choice = [k, v];
+    let c = image::node(&mut w.p,&choice)?;
+    let whole = [c, nil, ty];
+    image::node(&mut w.p,&whole)
+}
+fn given2(w: &mut World, k: u64, a: u64, b: u64) -> Option<u64> uses alloc {
+    let fields = [a, b];
+    let v = image::node(&mut w.p,&fields)?;
+    given(&mut w,k,v)
+}
+fn given3(w: &mut World, k: u64, a: u64, b: u64, c: u64) -> Option<u64> uses alloc {
+    let fields = [a, b, c];
+    let v = image::node(&mut w.p,&fields)?;
+    given(&mut w,k,v)
+}
+fn given_int(w: &mut World, text: &[u8]) -> Option<u64> uses alloc {
+    let id = image::intern(&mut w.p,&text)?;
+    given(&mut w,SPECKIND_INT,id)
+}
+fn given_call(w: &mut World, id: u64) -> Option<u64> uses alloc {
+    let zero = given_int(&mut w,b"0")?;
+    let one = [zero];
+    let xs = image::list(&mut w.p,&one)?;
+    given2(&mut w,SPECKIND_CALL,id,xs)
+}
+fn given_calls(w: &mut World, n: u64) -> Option<u64> uses alloc {
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0u64..n { let c = given_call(&mut w,i)?; push(&mut xs,c); }
+    image::list(&mut w.p,&xs)
+}
+// `range` is 0 or the address of a pair plus one.
+fn given_binder(w: &mut World, id: u64, range: u64) -> Option<u64> uses alloc {
+    let text = image::intern(&mut w.p,b"x")?;
+    let nil = 0u64;
+    let fields = [id, text, range, nil];
+    image::node(&mut w.p,&fields)
+}
+fn given_range(w: &mut World, a: u64, b: u64) -> Option<u64> uses alloc {
+    let fields = [a, b];
+    let pair = image::node(&mut w.p,&fields)?;
+    Some(pair+1)
+}
+fn given_quantifier(w: &mut World, k: u64, a: u64, b: u64, body: u64) -> Option<u64> uses alloc {
+    let two = [a, b];
+    let list = image::list(&mut w.p,&two)?;
+    given2(&mut w,k,list,body)
+}
+
+// Three functions of one integer: `same` of the modules first, second, third.
+fn given_function(w: &mut World, module: &[u8]) -> Option<u64> uses alloc {
+    let m = image::intern(&mut w.p,&module)?;
+    let own = image::intern(&mut w.p,b"same")?;
+    let names = [m, own];
+    let q = image::node(&mut w.p,&names)?;
+    let f = image::block(&mut w.p,core_ids::SPECFN_SIZE)? as u64;
+    image::set(&mut w.p,f,core_ids::SPECFN_NAME,q);
+    let nil = 0u64;
+    let integer = [TY_MATHINT, nil];
+    let ty = image::node(&mut w.p,&integer)?;
+    let local = image::block(&mut w.p,core_ids::LOCALDECL_SIZE)? as u64;
+    image::set(&mut w.p,local,LOCALDECL_TY,ty);
+    let locals = [local];
+    let l = image::list(&mut w.p,&locals)?;
+    image::set(&mut w.p,f,SPECFN_LOCALS,l);
+    let zero = [0u64];
+    let ps = image::list(&mut w.p,&zero)?;
+    image::set(&mut w.p,f,SPECFN_PARAMS,ps);
+    image::set(&mut w.p,f,SPECFN_RET,ty);
+    Some(f)
+}
+fn given_program() -> Option<World> uses alloc {
+    let mut w = ob_world::new_world(2)?;
+    let a = given_function(&mut w,b"first")?;
+    let b = given_function(&mut w,b"second")?;
+    let c = given_function(&mut w,b"third")?;
+    let three = [a, b, c];
+    let fns = image::list(&mut w.p,&three)?;
+    let root = image::block(&mut w.p,core_ids::PROGRAM_SIZE)? as u64;
+    image::set(&mut w.p,root,PROGRAM_SPEC_FNS,fns);
+    w.p.root = root;
+    Some(w)
+}
+
+// The term of an expression, or 0 for a refusal with its reason. A finished
+// reading has left every scope.
+fn read_one(w: &mut World, param: u64, e: u64) -> Option<u64> uses alloc {
+    let mut r = Reading { params: np_map::new_table(), bound: np_map::new_table(), left: MAX_NODES, why: 0 };
+    np_map::set(&mut r.params,1,param+1);
+    let mut out = 0u64;
+    match read_spec(&mut w,&mut r,e,0) { Some(a) => { out = a; }, None => {}, }
+    if w.failed || (out == 0) != (r.why != 0) { return None; }
+    if out != 0 { for i in 0u64..16 { if np_map::get(&r.bound,i) != 0 { return None; } } }
+    Some(out)
+}
+
+// The functions of the calls in a term, arguments before the call.
+fn called(t: &Terms, a: u64, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    let k = kind(&t,a);
+    if k == APP {
+        for i in 1usize..count(&t,a) { called(&t,arg(&t,a,i),&mut out)?; }
+        let h = arg(&t,a,0);
+        if kind(&t,h) == SPECFN { push(&mut out,h); return Some(()); }
+        return called(&t,h,&mut out);
+    }
+    if k == NOT || k == NEG { return called(&t,arg(&t,a,0),&mut out); }
+    if k == INFIX { called(&t,arg(&t,a,1),&mut out)?; return called(&t,arg(&t,a,2),&mut out); }
+    if k == LET { called(&t,arg(&t,a,2),&mut out)?; return called(&t,arg(&t,a,3),&mut out); }
+    if k == ITE {
+        called(&t,arg(&t,a,0),&mut out)?;
+        called(&t,arg(&t,a,1),&mut out)?;
+        return called(&t,arg(&t,a,2),&mut out);
+    }
+    if k == VAR || k == INT || k == ob_term::TRUE || k == ob_term::FALSE || k == ob_term::CONST { return Some(()); }
+    None
+}
+fn calls_are(w: &mut World, a: u64, want: &[u8]) -> Option<bool> uses alloc {
+    let mut got: Vec<u64> = vec_new();
+    called(&w.t,a,&mut got)?;
+    if got.len() != want.len() { return Some(false); }
+    let first = name(b"first",&mut w.t);
+    let second = name(b"second",&mut w.t);
+    let third = name(b"third",&mut w.t);
+    let modules = [first, second, third];
+    let same = name(b"same",&mut w.t);
+    for i in 0usize..got.len() {
+        if arg(&w.t,got[i],0) != modules[(want[i]-48) as usize] || arg(&w.t,got[i],1) != same { return Some(false); }
+    }
+    Some(true)
+}
+fn reads(w: &mut World, param: u64, e: u64, want: &[u8]) -> Option<bool> uses alloc {
+    let a = read_one(&mut w,param,e)?;
+    if a == 0 { return Some(false); }
+    calls_are(&mut w,a,&want)
+}
+// A collection operation keeps its operands under a head without a meaning,
+// so its size is no length and its truth is no guard.
+fn reads_opaque(w: &mut World, param: u64, e: u64, arity: usize, want: &[u8]) -> Option<bool> uses alloc {
+    let a = read_one(&mut w,param,e)?;
+    if a == 0 { return Some(false); }
+    let head = cst(b"core-opaque",&mut w.t);
+    let bare = arity == 0 && a == head;
+    if !bare && (kind(&w.t,a) != APP || arg(&w.t,a,0) != head || count(&w.t,a) != arity+1) { return Some(false); }
+    calls_are(&mut w,a,&want)
+}
+// The same for each expression of a list.
+fn all_read(w: &mut World, param: u64, es: &[u64], want: &[u8]) -> Option<bool> uses alloc {
+    for i in 0usize..es.len() { let good = reads(&mut w,param,es[i],&want)?; if !good { return Some(false); } }
+    Some(true)
+}
+fn all_opaque(w: &mut World, param: u64, es: &[u64], arity: usize, want: &[u8]) -> Option<bool> uses alloc {
+    for i in 0usize..es.len() { let good = reads_opaque(&mut w,param,es[i],arity,&want)?; if !good { return Some(false); } }
+    Some(true)
+}
+
+fn leaves(w: &mut World, param: u64) -> Option<bool> uses alloc {
+    let kinds = [core_ids::SPECKIND_SELFVALUE, core_ids::SPECKIND_RESULT, core_ids::SPECKIND_UNIT, SPECKIND_BOOL, SPECKIND_BOOL, core_ids::SPECKIND_INTMIN, core_ids::SPECKIND_INTMAX, core_ids::SPECKIND_SEQEMPTY, core_ids::SPECKIND_NONE, SPECKIND_LOCAL];
+    let low = core_ids::INTTY_I8;
+    let values = [0u64, 0, 0, 0, 1, low, INTTY_U64, 0, 0, 0];
+    let mut es: Vec<u64> = vec_new();
+    for i in 0usize..10 { let e = given(&mut w,kinds[i],values[i])?; push(&mut es,e); }
+    let small = given_int(&mut w,b"0")?;
+    push(&mut es,small);
+    let large = given_int(&mut w,b"999999999999999999999999999999999999999999999")?;
+    push(&mut es,large);
+    let bare = given3(&mut w,SPECKIND_VARIANT,0,0,0)?;
+    push(&mut es,bare);
+    all_read(&mut w,param,&es,b"")
+}
+
+fn operands(w: &mut World, param: u64) -> Option<bool> uses alloc {
+    let a = given_call(&mut w,0)?;
+    let b = given_call(&mut w,1)?;
+    let c = given_call(&mut w,2)?;
+    let mut one: Vec<u64> = vec_new();
+    let ones = [SPECKIND_OLD, SPECKIND_LIFT, SPECKIND_COERCE, SPECKIND_VIEW, SPECKIND_NOT, SPECKIND_NEG, SPECKIND_SEQLEN, SPECKIND_SOME];
+    for i in 0usize..8 { let e = given(&mut w,ones[i],a)?; push(&mut one,e); }
+    let part_of = given2(&mut w,SPECKIND_FIELD,a,0)?;
+    push(&mut one,part_of);
+    let repeated = given2(&mut w,SPECKIND_REPEAT,a,2)?;
+    push(&mut one,repeated);
+    let mut two: Vec<u64> = vec_new();
+    for op in 0u64..15 { let e = given3(&mut w,SPECKIND_BINARY,op,a,b)?; push(&mut two,e); }
+    let twos = [SPECKIND_SEQINDEX, SPECKIND_SEQPUSH, SPECKIND_SEQCONCAT];
+    for i in 0usize..3 { let e = given2(&mut w,twos[i],a,b)?; push(&mut two,e); }
+    let third = given_binder(&mut w,3,0)?;
+    let bound = given3(&mut w,SPECKIND_LET,third,a,b)?;
+    push(&mut two,bound);
+    let mut three: Vec<u64> = vec_new();
+    let threes = [SPECKIND_SEQSUBRANGE, SPECKIND_SEQUPDATE, SPECKIND_IF];
+    for i in 0usize..3 { let e = given3(&mut w,threes[i],a,b,c)?; push(&mut three,e); }
+    let list = given_calls(&mut w,3)?;
+    let record = given2(&mut w,SPECKIND_STRUCT,0,list)?;
+    push(&mut three,record);
+    let literal = given(&mut w,SPECKIND_SEQLIT,list)?;
+    push(&mut three,literal);
+    let array = given(&mut w,SPECKIND_ARRAY,list)?;
+    push(&mut three,array);
+    let machine = given3(&mut w,SPECKIND_MACHINE,0,0,list)?;
+    push(&mut three,machine);
+    let bits = given2(&mut w,SPECKIND_BIGBITS,0,list)?;
+    push(&mut three,bits);
+    let inner = given_calls(&mut w,2)?;
+    let nested = given2(&mut w,SPECKIND_CALL,2,inner)?;
+    push(&mut three,nested);
+    let limits = given_range(&mut w,a,b)?;
+    let first = given_binder(&mut w,8,limits)?;
+    let second = given_binder(&mut w,9,0)?;
+    let every = given_quantifier(&mut w,SPECKIND_FORALL,first,second,c)?;
+    push(&mut three,every);
+    let some = given_quantifier(&mut w,SPECKIND_EXISTS,first,second,c)?;
+    push(&mut three,some);
+    let x = all_read(&mut w,param,&one,b"0")?;
+    let y = all_read(&mut w,param,&two,b"01")?;
+    let z = all_read(&mut w,param,&three,b"012")?;
+    Some(x && y && z)
+}
+
+// A let binds in its body and a quantifier in every later range.
+fn scopes(w: &mut World, param: u64) -> Option<bool> uses alloc {
+    let own = given(&mut w,SPECKIND_LOCAL,0)?;
+    let one = given(&mut w,SPECKIND_BOUND,1)?;
+    let two = given(&mut w,SPECKIND_BOUND,2)?;
+    let first = given_binder(&mut w,1,0)?;
+    let e = given3(&mut w,SPECKIND_LET,first,own,one)?;
+    let a = read_one(&mut w,param,e)?;
+    if a == 0 || kind(&w.t,a) != LET { return Some(false); }
+    let p = var(param,&mut w.t);
+    let inner = arg(&w.t,a,0);
+    let b = var(inner,&mut w.t);
+    if arg(&w.t,a,2) != p || arg(&w.t,a,3) != b { return Some(false); }
+    let limits = given_range(&mut w,one,one)?;
+    let later = given_binder(&mut w,2,limits)?;
+    let q = given_quantifier(&mut w,SPECKIND_FORALL,first,later,two)?;
+    let r = read_one(&mut w,param,q)?;
+    if r == 0 || kind(&w.t,r) != APP || count(&w.t,r) != 4 { return Some(false); }
+    let x = arg(&w.t,r,1);
+    let y = arg(&w.t,r,2);
+    let z = arg(&w.t,r,3);
+    Some(kind(&w.t,x) == VAR && kind(&w.t,z) == VAR && x == y && x != z)
+}
+
+fn collections(w: &mut World, param: u64) -> Option<bool> uses alloc {
+    let a = given_call(&mut w,0)?;
+    let b = given_call(&mut w,1)?;
+    let c = given_call(&mut w,2)?;
+    let mut none: Vec<u64> = vec_new();
+    let empty_map = given(&mut w,core_ids::SPECKIND_MAPEMPTY,0)?;
+    push(&mut none,empty_map);
+    let empty_set = given(&mut w,core_ids::SPECKIND_SETEMPTY,0)?;
+    push(&mut none,empty_set);
+    let mut one: Vec<u64> = vec_new();
+    let domain = given(&mut w,SPECKIND_MAPDOM,a)?;
+    push(&mut one,domain);
+    let size = given(&mut w,SPECKIND_SETLEN,a)?;
+    push(&mut one,size);
+    let mut two: Vec<u64> = vec_new();
+    let twos = [SPECKIND_MAPREMOVE, SPECKIND_MAPGET, SPECKIND_SETINSERT, SPECKIND_SETREMOVE, SPECKIND_SETCONTAINS];
+    for i in 0usize..5 { let e = given2(&mut w,twos[i],a,b)?; push(&mut two,e); }
+    let insert = given3(&mut w,SPECKIND_MAPINSERT,a,b,c)?;
+    let three = [insert];
+    let dom = given(&mut w,SPECKIND_MAPDOM,insert)?;
+    let member = given2(&mut w,SPECKIND_SETCONTAINS,dom,a)?;
+    let nested = [member];
+    let v = all_opaque(&mut w,param,&none,0,b"")?;
+    let x = all_opaque(&mut w,param,&one,1,b"0")?;
+    let y = all_opaque(&mut w,param,&two,2,b"01")?;
+    let z = all_opaque(&mut w,param,&three,3,b"012")?;
+    let deep = all_opaque(&mut w,param,&nested,2,b"0120")?;
+    Some(v && x && y && z && deep)
+}
+
+// Payloads, tags, capacities and matches have no reading, also below an
+// operation without a meaning.
+fn unread(w: &mut World, param: u64) -> Option<bool> uses alloc {
+    let a = given_call(&mut w,0)?;
+    let b = given_call(&mut w,1)?;
+    let c = given_call(&mut w,2)?;
+    let list = given_calls(&mut w,1)?;
+    let mut bad: Vec<u64> = vec_new();
+    let payload = given3(&mut w,SPECKIND_VARIANT,0,0,list)?;
+    push(&mut bad,payload);
+    let tagged = given(&mut w,SPECKIND_TAG,a)?;
+    push(&mut bad,tagged);
+    let room = given(&mut w,SPECKIND_CAPACITY,a)?;
+    push(&mut bad,room);
+    let arms = given2(&mut w,SPECKIND_MATCH,a,0)?;
+    push(&mut bad,arms);
+    let under_dom = given(&mut w,SPECKIND_MAPDOM,arms)?;
+    push(&mut bad,under_dom);
+    let under_len = given(&mut w,SPECKIND_SETLEN,room)?;
+    push(&mut bad,under_len);
+    let last = given(&mut w,SPECKIND_TAG,c)?;
+    let under_insert = given3(&mut w,SPECKIND_MAPINSERT,a,b,last)?;
+    push(&mut bad,under_insert);
+    let under_remove = given2(&mut w,SPECKIND_SETREMOVE,a,payload)?;
+    push(&mut bad,under_remove);
+    let free = given(&mut w,SPECKIND_BOUND,11)?;
+    push(&mut bad,free);
+    let local = given(&mut w,SPECKIND_LOCAL,5)?;
+    push(&mut bad,local);
+    let absent = given2(&mut w,SPECKIND_CALL,99,0)?;
+    push(&mut bad,absent);
+    let limits = given_range(&mut w,a,b)?;
+    let ranged = given_binder(&mut w,8,limits)?;
+    let let_ranged = given3(&mut w,SPECKIND_LET,ranged,a,a)?;
+    push(&mut bad,let_ranged);
+    let eight = given_binder(&mut w,8,0)?;
+    let twice = given_quantifier(&mut w,SPECKIND_FORALL,eight,eight,c)?;
+    push(&mut bad,twice);
+    let own = given(&mut w,SPECKIND_BOUND,8)?;
+    let early = given3(&mut w,SPECKIND_LET,eight,own,a)?;
+    push(&mut bad,early);
+    for i in 0usize..bad.len() { let r = read_one(&mut w,param,bad[i])?; if r != 0 { return Some(false); } }
+    Some(true)
+}
+
+pub fn observe_source() -> Option<bool> uses alloc {
+    let mut w = given_program()?;
+    let param = binder(b"n",&mut w.t);
+    let one = leaves(&mut w,param)?;
+    let two = operands(&mut w,param)?;
+    let three = scopes(&mut w,param)?;
+    let four = collections(&mut w,param)?;
+    let five = unread(&mut w,param)?;
+    Some(one && two && three && four && five)
+}
+
+fn foreign(module: &[u8], text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let m = name(&module,&mut t);
+    let own = name(&text,&mut t);
+    ob_term::mk2(SPECFN,m,own,&mut t)
+}
+fn call_of(own: u64, a: u64, t: &mut Terms) -> u64 uses alloc { let one = [a]; app(own,&one,&mut t) }
+fn add_leaf(out: &mut Vec<u64>, k: u64, t: &mut Terms) uses alloc { let a = leaf(k,&mut t); push(&mut out,a); }
+fn add1(out: &mut Vec<u64>, k: u64, a: u64, t: &mut Terms) uses alloc { let x = mk1(k,a,&mut t); push(&mut out,x); }
+fn add3(out: &mut Vec<u64>, k: u64, a: u64, b: u64, c: u64, t: &mut Terms) uses alloc { let x = mk3(k,a,b,c,&mut t); push(&mut out,x); }
+fn add4(out: &mut Vec<u64>, k: u64, a: u64, b: u64, c: u64, d: u64, t: &mut Terms) uses alloc { let x = mk4(k,a,b,c,d,&mut t); push(&mut out,x); }
+fn add5(out: &mut Vec<u64>, k: u64, a: u64, b: u64, c: u64, d: u64, e: u64, t: &mut Terms) uses alloc { let x = ob_term::mk5(k,a,b,c,d,e,&mut t); push(&mut out,x); }
+
+// Every place that a term can hold a recursive call, with `x` there.
+fn places(x: u64, n: u64, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let b = binder(b"local",&mut t);
+    let c = leaf(INT_C,&mut t);
+    let zero = np_num::lit(0,&mut t);
+    let two = np_num::lit(2,&mut t);
+    let atom = np_num::lit(4,&mut t);
+    let left = name(b"f_left",&mut t);
+    let right = name(b"f_right",&mut t);
+    add1(&mut out,NOT,x,&mut t);
+    add1(&mut out,NEG,x,&mut t);
+    add1(&mut out,ob_term::BNOT,x,&mut t);
+    let projected = ob_term::proj(x,left,&mut t);
+    push(&mut out,projected);
+    add3(&mut out,INFIX,ob_term::ADD,x,zero,&mut t);
+    add3(&mut out,INFIX,ob_term::MUL,two,x,&mut t);
+    add3(&mut out,FORALL,b,c,x,&mut t);
+    add3(&mut out,EXISTS,b,c,x,&mut t);
+    add3(&mut out,ITE,x,atom,atom,&mut t);
+    add4(&mut out,DITE,b,atom,x,atom,&mut t);
+    add4(&mut out,CITE,c,atom,atom,x,&mut t);
+    add5(&mut out,CDITE,c,b,x,atom,atom,&mut t);
+    add4(&mut out,LET,b,c,x,atom,&mut t);
+    add4(&mut out,LET,b,c,atom,x,&mut t);
+    let wild = leaf(ob_term::P_WILD,&mut t);
+    add3(&mut out,ob_term::MATCH,x,wild,zero,&mut t);
+    let none = leaf(ob_term::P_NONE,&mut t);
+    let some = mk1(ob_term::P_SOME,b+1,&mut t);
+    add5(&mut out,ob_term::MATCH,atom,none,zero,some,x,&mut t);
+    add3(&mut out,ob_term::UPDATE,x,right,atom,&mut t);
+    add3(&mut out,ob_term::UPDATE,atom,right,x,&mut t);
+    add5(&mut out,ob_term::STRUCT,c,left,zero,right,x,&mut t);
+    add3(&mut out,ob_term::LIST,c,zero,x,&mut t);
+    let other = foreign(b"other",b"counter",&mut t);
+    let outside = call_of(other,x,&mut t);
+    push(&mut out,outside);
+    let unrelated = foreign(b"sample",b"unrelated",&mut t);
+    let beside = call_of(unrelated,x,&mut t);
+    push(&mut out,beside);
+    let applied = call_of(x,n,&mut t);
+    push(&mut out,applied);
+    let size = seq_len(x,&mut t);
+    push(&mut out,size);
+    let element = seq_get(n,x,&mut t);
+    push(&mut out,element);
+    let range = call3(b"Makoto.Seq.subrange",n,zero,x,&mut t);
+    push(&mut out,range);
+}
+
+// The number of recursive calls plus one, or 0 for a refusal. `known` is a
+// condition that holds at the start, or 0.
+fn walked(own: u64, m: Measure, ids: &[u64], known: u64, a: u64, t: &mut Terms) -> Option<u64> uses alloc {
+    let mut x = new_descent(own,m,&ids,&mut t);
+    if known != 0 {
+        let v = walk(&mut x,known,0,&mut t)?;
+        assume_value(&mut x,v,true,0,&mut t)?;
+        if x.calls != 0 { return None; }
+    }
+    let mut done = false;
+    match walk(&mut x,a,0,&mut t) { Some(_) => { done = true; }, None => {}, }
+    if done == (x.why != 0) { return None; }
+    if done { return Some(x.calls+1); }
+    Some(0)
+}
+fn all_walk(own: u64, m: Measure, ids: &[u64], known: u64, terms: &[u64], want: u64, t: &mut Terms) -> Option<bool> uses alloc {
+    for i in 0usize..terms.len() { let n = walked(own,m,&ids,known,terms[i],&mut t)?; if n != want { return Some(false); } }
+    Some(true)
+}
+
+fn scalar_walks(own: u64, t: &mut Terms) -> Option<bool> uses alloc {
+    let m = Measure { form: SCALAR, a: 0, b: 0 };
+    let id = binder(b"n",&mut t);
+    let ids = [id];
+    let n = var(id,&mut t);
+    let c = leaf(INT_C,&mut t);
+    let zero = np_num::lit(0,&mut t);
+    let one = np_num::lit(1,&mut t);
+    let known = infix(LE,zero,n,&mut t);
+    let before = infix(SUB,n,one,&mut t);
+    let good = call_of(own,before,&mut t);
+    let bad = call_of(own,n,&mut t);
+    let mut held: Vec<u64> = vec_new();
+    places(good,n,&mut held,&mut t);
+    let mut wrong: Vec<u64> = vec_new();
+    places(bad,n,&mut wrong,&mut t);
+    if held.len() != 26 || wrong.len() != 26 { return None; }
+    // A let gives its value to its body and to nothing beside it.
+    let b = binder(b"alias",&mut t);
+    let vb = var(b,&mut t);
+    let through = call_of(own,vb,&mut t);
+    let alias = mk4(LET,b,c,before,through,&mut t);
+    push(&mut held,alias);
+    add3(&mut wrong,ob_term::LIST,c,alias,through,&mut t);
+    // A guard holds in its own branch only.
+    let yes_branch = mk3(ITE,known,good,zero,&mut t);
+    let guarded = [yes_branch];
+    let mut open: Vec<u64> = vec_new();
+    add3(&mut open,ITE,known,zero,good,&mut t);
+    add3(&mut open,INFIX,ob_term::ADD,yes_branch,good,&mut t);
+    add_leaf(&mut open,HOLE,&mut t);
+    push(&mut open,own);
+    add3(&mut open,FORALL,id,c,zero,&mut t);
+    add4(&mut open,LET,id,c,zero,zero,&mut t);
+    let mut quiet: Vec<u64> = vec_new();
+    let none: Vec<u64> = vec_new();
+    let other = foreign(b"other",b"counter",&mut t);
+    let empty = app(other,&none,&mut t);
+    push(&mut quiet,empty);
+    push(&mut quiet,other);
+    push(&mut quiet,n);
+    let decide = cst(b"decide",&mut t);
+    push(&mut quiet,decide);
+    let sample = name(b"sample",&mut t);
+    let type_name = name(b"T",&mut t);
+    let variant = name(b"X",&mut t);
+    add3(&mut quiet,ob_term::CTOR,sample,type_name,variant,&mut t);
+    let four = ob_term::natural(4,&mut t);
+    push(&mut quiet,four);
+    push(&mut quiet,zero);
+    add_leaf(&mut quiet,ob_term::TRUE,&mut t);
+    add_leaf(&mut quiet,ob_term::FALSE,&mut t);
+    add_leaf(&mut quiet,ob_term::BTRUE,&mut t);
+    add_leaf(&mut quiet,ob_term::BFALSE,&mut t);
+    add_leaf(&mut quiet,ob_term::UNIT,&mut t);
+    add1(&mut quiet,ob_term::TYPE,c,&mut t);
+    add1(&mut quiet,ob_term::NONE,c,&mut t);
+    let one_call = all_walk(own,m,&ids,known,&held,2,&mut t)?;
+    let refused = all_walk(own,m,&ids,known,&wrong,0,&mut t)?;
+    let in_branch = all_walk(own,m,&ids,0,&guarded,2,&mut t)?;
+    let outside = all_walk(own,m,&ids,0,&open,0,&mut t)?;
+    let silent = all_walk(own,m,&ids,0,&quiet,1,&mut t)?;
+    Some(one_call && refused && in_branch && outside && silent)
+}
+
+fn other_measures(own: u64, t: &mut Terms) -> Option<bool> uses alloc {
+    let zero = np_num::lit(0,&mut t);
+    let one = np_num::lit(1,&mut t);
+    let high = binder(b"end",&mut t);
+    let low = binder(b"at",&mut t);
+    let ends = [high, low];
+    let hi = var(high,&mut t);
+    let lo = var(low,&mut t);
+    let in_order = infix(LE,lo,hi,&mut t);
+    let next = infix(ob_term::ADD,lo,one,&mut t);
+    let smaller = [hi, next];
+    let shorter = app(own,&smaller,&mut t);
+    let interval = Measure { form: INTERVAL, a: 0, b: 1 };
+    let x = walked(own,interval,&ends,in_order,shorter,&mut t)?;
+    let id = binder(b"xs",&mut t);
+    let ids = [id];
+    let xs = var(id,&mut t);
+    let size = seq_len(xs,&mut t);
+    let nonempty = infix(LT,zero,size,&mut t);
+    let last = infix(SUB,size,one,&mut t);
+    let prefix = call3(b"Makoto.Seq.subrange",xs,zero,last,&mut t);
+    let shorten = call_of(own,prefix,&mut t);
+    let length = Measure { form: LENGTH, a: 0, b: 0 };
+    let y = walked(own,length,&ids,nonempty,shorten,&mut t)?;
+    Some(x == 2 && y == 2)
+}
+
+// The condition of a function may not call the function itself.
+fn given_clause(w: &mut World, prop: u64) -> Option<u64> uses alloc {
+    let clause = image::block(&mut w.p,core_ids::CLAUSE_SIZE)? as u64;
+    image::set(&mut w.p,clause,CLAUSE_PROP,prop);
+    Some(clause)
+}
+fn condition_calls(with_call: bool) -> Option<bool> uses alloc {
+    let mut w = given_program()?;
+    let f = item(&w.p,get(&w.p,w.p.root,PROGRAM_SPEC_FNS),0);
+    let zero = given_int(&mut w,b"0")?;
+    let one = given_int(&mut w,b"1")?;
+    let n = given(&mut w,SPECKIND_LOCAL,0)?;
+    let bound = given3(&mut w,SPECKIND_BINARY,core_ids::SPECBINOP_LE,zero,n)?;
+    let before = given3(&mut w,SPECKIND_BINARY,SPECBINOP_SUB,n,one)?;
+    let args = [before];
+    let list = image::list(&mut w.p,&args)?;
+    let own = given2(&mut w,SPECKIND_CALL,0,list)?;
+    let first = given_clause(&mut w,bound)?;
+    let mut extra = bound;
+    if with_call { extra = own; }
+    let second = given_clause(&mut w,extra)?;
+    let both = [first, second];
+    let needs = image::list(&mut w.p,&both)?;
+    image::set(&mut w.p,f,SPECFN_REQUIRES,needs);
+    image::set(&mut w.p,f,SPECFN_BODY,own);
+    let m = Measure { form: SCALAR, a: 0, b: 0 };
+    let me = spec_fn_term(&mut w,0,0)?;
+    let mut why: Vec<u64> = vec_new();
+    let mut calls = 0u64;
+    match source_calls(&mut w,f,me,m,&mut why) { Some(k) => { calls = k+1; }, None => {}, }
+    if with_call { return Some(calls == 0 && why.len() == 1); }
+    Some(calls == 2 && why.len() == 0)
+}
+
+pub fn observe_emitted() -> Option<bool> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let own = foreign(b"sample",b"counter",&mut t);
+    let one = scalar_walks(own,&mut t)?;
+    let two = other_measures(own,&mut t)?;
+    let three = condition_calls(false)?;
+    let four = condition_calls(true)?;
+    Some(one && two && three && four)
+}

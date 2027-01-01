@@ -1,0 +1,110 @@
+use cmd_json::{Reason, Refusal};
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_text::Span;
+
+// The original text of a JSON value, which keeps every digit of a number. A value is a range of
+// the text that has no blanks around it.
+
+/// Whether `s` is one JSON text, found without reading its values. This refuses what the
+/// `IgnoredAny` of `serde_json` 1.0.154 refuses, with the same reasons and positions. It has no
+/// limit for nested values and takes numbers of any size.
+pub fn check(s: &[u8]) -> Result<(), Refusal>
+    uses alloc
+    ensures s.len() == 0 ==> is_err(result);
+
+example check("[1, {}]") == Ok(());
+example check("") != Ok(());
+
+/// Append why `s` is not UTF-8, in the words of Rust's `Utf8Error`, and nothing for valid text.
+pub fn put_invalid(s: &[u8], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_invalid("a", Buffer { data: [], full: false } => Buffer { data: [], full: false });
+example put_invalid(
+    "a",
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The range `at` without blanks at its ends.
+pub fn part(s: &[u8], at: Span) -> Span
+    ensures result.start <= result.end && result.end <= s.len();
+
+example part(" 1 ", Span { start: 0, end: 3 }) == Span { start: 1, end: 2 };
+example part(" 1 ", Span { start: 0, end: 3 }) != Span { start: 0, end: 4 };
+
+/// Whether the value starts with this byte.
+pub fn starts(s: &[u8], at: Span, c: u8) -> bool
+    ensures at.start >= at.end ==> !result;
+
+example starts("[]", Span { start: 0, end: 2 }, 91) == true;
+example starts("", Span { start: 0, end: 0 }, 91) != true;
+
+/// Whether the value is spelled exactly like `text`.
+pub fn is(s: &[u8], at: Span, text: &[u8]) -> bool
+    ensures at.end > s.len() ==> !result;
+
+example is("null", Span { start: 0, end: 4 }, "null") == true;
+example is("null", Span { start: 0, end: 5 }, "null") != true;
+
+/// The parts between `separator`s that stand outside of strings and nested values.
+pub fn split(s: &[u8], at: Span, separator: u8) -> Result<Vec<Span>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 1,
+        Err(_) => true,
+    };
+
+example split("1,2", Span { start: 0, end: 3 }, 44) == Ok(
+    [Span { start: 0, end: 1 }, Span { start: 2, end: 3 }],
+);
+example split("1,2", Span { start: 0, end: 3 }, 44) != Ok([]);
+
+/// The elements of a list or the entries of a map, without its brackets.
+pub fn members(s: &[u8], at: Span) -> Result<Vec<Span>, Failure>
+    uses alloc
+    ensures at.start >= at.end
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example members("[1]", Span { start: 0, end: 3 }) == Ok([Span { start: 1, end: 2 }]);
+example members("", Span { start: 0, end: 0 }) != Ok([Span { start: 1, end: 2 }]);
+
+/// The text of a string without its quotes and escapes. Otherwise `why` gets the message of
+/// `serde_json`, whose position counts from `from`.
+pub fn string(s: &[u8], from: usize, at: Span, why: &mut Buffer) -> Option<Vec<u8>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len();
+
+example string(
+    "1",
+    0,
+    Span { start: 0, end: 0 },
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+) == None;
+example string(
+    "1",
+    0,
+    Span { start: 0, end: 0 },
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids None;
+
+/// Append the value and dots after its first 40 characters.
+pub fn put_shown(s: &[u8], at: Span, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_shown(
+    "null",
+    Span { start: 0, end: 4 },
+    Buffer { data: [], full: false } => Buffer { data: [110, 117, 108, 108], full: false },
+);
+example put_shown(
+    "null",
+    Span { start: 0, end: 4 },
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();

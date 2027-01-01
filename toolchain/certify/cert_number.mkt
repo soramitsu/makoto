@@ -1,0 +1,98 @@
+// The text of a JSON number that is not an integer, as messages show it. The
+// value is the nearest binary64 of `significand * 10^exponent`, computed by
+// one conversion and one scaling, and written with the fewest digits that
+// read back equal.
+//
+// Interface
+//   text(positive, significand, exponent)    empty when out of range
+
+use cert_text::byte;
+use cert_text::put;
+
+// 10^n, rounded to nearest even, for n up to 308. The power is held exactly
+// as 5^n in 32-bit limbs, and its top 53 bits are rounded.
+fn power(n: usize) -> u64 {
+    let mut limbs = [0u64; 24];
+    limbs[0] = 1;
+    for k in 0usize..n {
+        let mut carry = 0u64;
+        for i in 0usize..24 {
+            let v = limbs[i]*5+carry;
+            limbs[i] = v & 0xffffffff;
+            carry = v >> 32;
+        }
+    }
+    let mut top = 23usize;
+    while limbs[top] == 0 { top -= 1; }
+    let mut size = 0usize;
+    while size < 32 && (limbs[top] >> (size as u32)) != 0 { size += 1; }
+    let bits = top*32+size;
+    let mut mantissa = 0u64;
+    let mut rest = false;
+    let mut half = false;
+    for i in 0usize..bits {
+        let at = bits-1-i;
+        let bit = (limbs[at/32] >> ((at%32) as u32)) & 1;
+        if i < 53 { mantissa = mantissa*2+bit; }
+        else if i == 53 { half = bit == 1; }
+        else if bit == 1 { rest = true; }
+    }
+    for i in bits..53 { mantissa *= 2; }
+    if half && (rest || mantissa%2 == 1) { mantissa += 1; }
+    // Adding a carried mantissa of 2^53 moves to the next exponent.
+    let exponent = (1022+bits+n) as u64;
+    ((exponent-1) << 52)+mantissa
+}
+
+fn scaled(significand: u64, exponent: i64) -> Option<u64> {
+    let mut f = std::binary64::from_u64(significand);
+    let mut e = exponent;
+    if f == 0 { return Some(0); }
+    while e < -308 {
+        f = std::binary64::div(f,power(308))?;
+        if f == 0 { return Some(0); }
+        e += 308;
+    }
+    if e > 308 { return None; }
+    if e >= 0 { return std::binary64::mul(f,power(e as usize)); }
+    std::binary64::div(f,power((0-e) as usize))
+}
+
+pub fn text(positive: bool, significand: u64, exponent: i64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let made = digits_of(significand,exponent);
+    match made {
+        Some(digits) => { rewrite(&mut out,positive,&digits); },
+        None => {},
+    }
+    out
+}
+
+fn digits_of(significand: u64, exponent: i64) -> Option<Vec<u8>> uses alloc {
+    let bits = scaled(significand,exponent)?;
+    std::float_shortest::shortest(bits)
+}
+
+// std::float_shortest writes two digits in every exponent, and uses one below
+// 1e-4. Messages have `1e+16`, `1e-7` and `0.00001`.
+fn rewrite(out: &mut Vec<u8>, positive: bool, digits: &[u8]) uses alloc {
+    if !positive { byte(&mut out,45); }
+    let mut mark = 0usize;
+    while mark < digits.len() && digits[mark] != 101 { mark += 1; }
+    if mark == digits.len() {
+        put(&mut out,&digits);
+        return;
+    }
+    // The exponent has a sign and at least two digits here.
+    let small = digits[mark+1] == 45;
+    let mut start = mark+2;
+    if digits[start] == 48 { start += 1; }
+    if small && start+1 == digits.len() && digits[start] == 53 {
+        put(&mut out,b"0.0000");
+        for i in 0usize..mark { if digits[i] != 46 { byte(&mut out,digits[i]); } }
+        return;
+    }
+    put(&mut out,&digits[0..mark+1]);
+    byte(&mut out,digits[mark+1]);
+    put(&mut out,&digits[start..digits.len()]);
+}

@@ -1,0 +1,757 @@
+// Checks of `ml_trees`. The program grows trees on generated data and writes the data, the
+// configuration and the tree of each case to `cases.txt` in the directory named by argument 1.
+// `verify.py` grows the same trees from the definition with exact fractions and compares them
+// node for node. What needs two trees, such as another order of the rows, is checked here.
+//
+// Without an argument the program prints a few cases in place of the file. `verify.py` runs it
+// so in the interpreter as well.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_parts;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_trees;
+mod ml_trees_cart;
+mod ml_trees_columns;
+mod ml_trees_cut;
+mod ml_trees_grow;
+mod ml_trees_prune;
+mod ml_trees_samples;
+mod ml_trees_scan;
+mod ml_trees_tally;
+mod ml_trees_text;
+mod ml_trees_units;
+mod ml_trees_wide;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{normal, uniform};
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, assemble, is_valid, zeros};
+use ml_random::{Rng, below, next, permutation, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_trees::{LEAF, Step, Tree, importance, is_even, largest, nodes, path, predict, reached};
+use ml_trees_cart::{TreeConfig, fit_classes, fit_values, tree_default};
+use ml_trees_grow::NO_LIMIT;
+use ml_trees_prune::{Sequence, prune, sequence};
+use ml_trees_tally::Criterion;
+use ml_trees_samples::{fill_labels, fill_levels, fill_normals, fill_small, fill_uniform, pick};
+use ml_trees_text::{counts, floats, same_shape, same_tree, tree};
+use ml_trees_wide::{Sides, exceeds};
+use ml_vec::{copied, filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            let done = whole(&mut r, &d);
+            match done {
+                Ok(_) => {}
+                Err(_) => r.expect("no error", false),
+            }
+        }
+        Err(_) => {
+            let done = few(&mut r);
+            match done {
+                Ok(_) => {}
+                Err(_) => r.expect("no error", false),
+            }
+        }
+    }
+    r.finish()
+}
+
+/// The numbers of cases of each kind.
+const SMALL: usize = 4000;
+const SMOOTH: usize = 400;
+
+fn whole(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    let mut b = Buffer::new();
+    for k in 0..SMALL {
+        let c = small_case(k as u64)?;
+        write_case(&mut b, &c, k)?;
+    }
+    for k in 0..SMOOTH {
+        let c = smooth_case(k as u64)?;
+        write_case(&mut b, &c, SMALL + k)?;
+    }
+    let text = b.finish()?;
+    save(&directory, "/cases.txt", &text)?;
+    let mut w = Buffer::new();
+    wide_cases(&mut w, 20000);
+    let more = w.finish()?;
+    save(&directory, "/wide.txt", &more)?;
+    invariance(&mut r, 600)?;
+    refusals(&mut r)?;
+    extremes(&mut r)
+}
+
+fn few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    for k in 0..12usize {
+        let c = small_case(k as u64)?;
+        write_case(&mut b, &c, k)?;
+    }
+    let c = smooth_case(1)?;
+    write_case(&mut b, &c, 12)?;
+    wide_cases(&mut b, 20);
+    let text = b.finish()?;
+    print_bytes(&text);
+    invariance(&mut r, 2)?;
+    refusals(&mut r)
+}
+
+fn save(directory: &[u8], name: &[u8], text: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut place = copied(&directory)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    Ok(())
+}
+
+// ---- Data ----
+
+struct Case {
+    x: Matrix,
+    /// The labels when `classes` is not zero, and the targets otherwise.
+    classes: usize,
+    labels: Vec<usize>,
+    y: Vec<f64>,
+    weights: Vec<f64>,
+    config: TreeConfig,
+}
+
+/// Copy row 0 over some others, so that rows repeat.
+fn repeat_rows(x: &mut [f64], rows: usize, cols: usize, r: &mut Rng) {
+    if x.len() as u128 != (rows as u128) * (cols as u128) {
+        return;
+    }
+    for i in 0..rows {
+        let u = pick(&mut r, 3);
+        if u == 0 {
+            for j in 0..cols {
+                x[i * cols + j] = x[j];
+            }
+        }
+    }
+}
+
+fn chosen_config(r: &mut Rng) -> TreeConfig {
+    let mut config = tree_default();
+    let depths = [NO_LIMIT, NO_LIMIT, NO_LIMIT, 0, 1, 2, 3];
+    let d = pick(&mut r, 7);
+    config.max_depth = depths[(d % 7) as usize];
+    let splits = [2usize, 2, 2, 3, 5];
+    let s = pick(&mut r, 5);
+    config.min_split = splits[(s % 5) as usize];
+    let leaves = [1usize, 1, 1, 0, 2, 3];
+    let l = pick(&mut r, 6);
+    config.min_leaf = leaves[(l % 6) as usize];
+    let least = [0.0, 0.0, 0.0, 0.01, 0.1];
+    let m = pick(&mut r, 5);
+    config.min_decrease = least[(m % 5) as usize];
+    let c = pick(&mut r, 3);
+    if c == 2 {
+        config.criterion = Criterion::Entropy;
+    }
+    config
+}
+
+/// Few rows, few levels, small whole targets and weights: many ties, and no rounding in the
+/// reference.
+fn small_case(seed: u64) -> Result<Case, Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let a = pick(&mut r, 14);
+    let rows = 1 + (a % 14) as usize;
+    let b = pick(&mut r, 4);
+    let cols = 1 + (b % 4) as usize;
+    let g = pick(&mut r, 3);
+    let gaps: u64 = if g == 0 { 2 } else { 0 };
+    let mut x = zeros(rows, cols)?;
+    fill_levels(&mut x.data, cols, &mut r, gaps);
+    let again = pick(&mut r, 3);
+    if again == 0 {
+        repeat_rows(&mut x.data, rows, cols, &mut r);
+    }
+    let k = pick(&mut r, 5);
+    // 0 stands for a regression.
+    let classes = if k == 4 { 0 } else { 1 + (k % 4) as usize };
+    let mut labels = filled(rows, 0usize)?;
+    if classes > 0 {
+        fill_labels(&mut labels, classes, &mut r);
+    }
+    let mut y = filled(rows, 0.0)?;
+    fill_small(&mut y, &mut r, 6);
+    let mut weights: Vec<f64> = vec_new();
+    let v = pick(&mut r, 2);
+    if v == 1 {
+        weights = filled(rows, 0.0)?;
+        fill_small(&mut weights, &mut r, 4);
+        raise(&mut weights);
+    }
+    let regression = pick(&mut r, 2);
+    let config = chosen_config(&mut r);
+    Ok(
+        Case {
+            x: x,
+            classes: if regression == 0 { 0 } else { classes },
+            labels: labels,
+            y: y,
+            weights: weights,
+            config: config,
+        },
+    )
+}
+
+/// From -2..1 to 0..3, and one weight above zero.
+fn raise(w: &mut [f64]) {
+    for i in 0..w.len() {
+        w[i] = w[i] + 2.0;
+    }
+    if w.len() > 0 && w[0] == 0.0 {
+        w[0] = 1.0;
+    }
+}
+
+/// A target that depends on the first column and has noise.
+fn respond(y: &mut [f64], x: &[f64], cols: usize, r: &mut Rng, noise: f64) {
+    for i in 0..y.len() {
+        let at = (i as u128) * (cols as u128);
+        let v = if at < x.len() as u128 { x[at as usize] } else { 0.0 };
+        let e = normal(&mut r);
+        let known = if v == v { v } else { 2.0 };
+        y[i] = 100.0 + (if known > 0.3 { 3.0 } else { known }) + noise * e;
+    }
+}
+
+fn classify(y: &[f64], labels: &mut [usize], classes: usize) {
+    for i in 0..labels.len() {
+        if i < y.len() && classes > 0 {
+            let k = (f64_abs(y[i] - 99.0)) as% usize;
+            labels[i] = k % classes;
+        }
+    }
+}
+
+/// Real numbers with full mantissas and real weights.
+fn smooth_case(seed: u64) -> Result<Case, Error>
+    uses alloc
+{
+    let mut r = seeded(seed +% 1000000);
+    let a = pick(&mut r, 90);
+    let rows = 10 + (a % 90) as usize;
+    let b = pick(&mut r, 3);
+    let cols = 1 + (b % 3) as usize;
+    let mut x = zeros(rows, cols)?;
+    let g = pick(&mut r, 2);
+    fill_normals(&mut x.data, &mut r, g == 1);
+    let mut y = filled(rows, 0.0)?;
+    respond(&mut y, &x.data, cols, &mut r, 0.5);
+    let k = pick(&mut r, 3);
+    let classes = if k == 0 { 0 } else { 1 + (k % 3) as usize };
+    let mut labels = filled(rows, 0usize)?;
+    classify(&y, &mut labels, classes);
+    let mut weights: Vec<f64> = vec_new();
+    let v = pick(&mut r, 2);
+    if v == 1 {
+        weights = filled(rows, 0.0)?;
+        fill_uniform(&mut weights, &mut r);
+    }
+    let config = chosen_config(&mut r);
+    Ok(Case { x: x, classes: classes, labels: labels, y: y, weights: weights, config: config })
+}
+
+// ---- Cases as text ----
+
+fn grown(c: &Case) -> Result<Tree, Error>
+    uses alloc
+{
+    if c.classes > 0 {
+        return fit_classes(&c.x, &c.labels, c.classes, &c.weights, &c.config);
+    }
+    fit_values(&c.x, &c.y, &c.weights, &c.config)
+}
+
+fn criterion_number(c: &Case) -> u64 {
+    if c.classes == 0 {
+        return 2;
+    }
+    match c.config.criterion {
+        Criterion::Entropy => 1,
+        Criterion::Gini => 0,
+        Criterion::Squared => 0,
+    }
+}
+
+/// New rows for predictions, with missing values.
+fn queries(cols: usize, seed: u64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut r = seeded(seed +% 5000000);
+    let mut x = zeros(6, cols)?;
+    fill_levels(&mut x.data, cols, &mut r, 1);
+    Ok(x)
+}
+
+fn write_case(b: &mut Buffer, c: &Case, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    b.text("case ");
+    b.uint(k as u64);
+    b.byte(10);
+    let sizes = [c.x.rows, c.x.cols, c.classes, criterion_number(&c) as usize];
+    counts(&mut b, "sizes", &sizes);
+    let limits = [c.config.max_depth, c.config.min_split, c.config.min_leaf];
+    counts(&mut b, "limits", &limits);
+    let least = [c.config.min_decrease];
+    floats(&mut b, "least", &least);
+    floats(&mut b, "x", &c.x.data);
+    counts(&mut b, "labels", &c.labels);
+    floats(&mut b, "y", &c.y);
+    floats(&mut b, "weights", &c.weights);
+    let t = grown(&c)?;
+    tree(&mut b, &t);
+    let q = queries(c.x.cols, k as u64)?;
+    floats(&mut b, "queries", &q.data);
+    let at = reached(&t, &q)?;
+    counts(&mut b, "reached", &at);
+    let p = predict(&t, &q)?;
+    floats(&mut b, "predicted", &p.data);
+    let shares = importance(&t)?;
+    floats(&mut b, "importance", &shares);
+    let s = sequence(&t)?;
+    floats(&mut b, "alphas", &s.alphas);
+    counts(&mut b, "leaves", &s.leaves);
+    floats(&mut b, "risks", &s.risks);
+    floats(&mut b, "critical", &s.critical);
+    // The subtree in the middle of the sequence.
+    let m = s.alphas.len() / 2;
+    if m < s.alphas.len() {
+        let small = prune(&t, &s, s.alphas[m])?;
+        b.text("pruned\n");
+        tree(&mut b, &small);
+    }
+    b.text("end\n");
+    Ok(())
+}
+
+/// Random pairs of splits with their comparison, many of them equal or nearly so.
+fn wide_cases(b: &mut Buffer, count: usize)
+    uses alloc
+{
+    let mut r = seeded(77);
+    for k in 0..count {
+        let small = k % 2 == 0;
+        let squared = k % 4 < 2;
+        let s = random_sides(&mut r, small, squared);
+        let mut t = random_sides(&mut r, small, squared);
+        let u = pick(&mut r, 4);
+        if u == 0 {
+            // The same split with its sides exchanged, and perhaps one more on the left.
+            let more = pick(&mut r, 2);
+            t = Sides {
+                left: s.right +% (more as u128),
+                right: s.left,
+                left_weight: s.right_weight,
+                right_weight: s.left_weight,
+            };
+        }
+        b.text("wide ");
+        put_sides(&mut b, s);
+        put_sides(&mut b, t);
+        b.uint(if squared { 1 } else { 0 });
+        b.byte(32);
+        b.uint(if exceeds(s, t, squared) { 1 } else { 0 });
+        b.byte(32);
+        b.uint(f64_to_bits(ml_trees_wide::score(s, squared)));
+        b.byte(32);
+        b.uint(f64_to_bits(ml_trees_wide::gain(s, s.left +% s.right, squared)));
+        b.byte(10);
+    }
+}
+
+fn random_sides(r: &mut Rng, small: bool, squared: bool) -> Sides {
+    if small {
+        let a = pick(&mut r, 9);
+        let b = pick(&mut r, 9);
+        let v = pick(&mut r, 6);
+        let w = pick(&mut r, 6);
+        return Sides {
+            left: a as u128,
+            right: b as u128,
+            left_weight: v +% 1,
+            right_weight: w +% 1,
+        };
+    }
+    let a = next(&mut r);
+    let b = next(&mut r);
+    let c = next(&mut r);
+    let d = next(&mut r);
+    let v = next(&mut r);
+    let w = next(&mut r);
+    // Sums below 2^125 for the squared error and sums of squares below 2^105 otherwise.
+    let high = if squared { 3u32 } else { 23u32 };
+    Sides {
+        left: ((a as u128) <<% 64u32 | (b as u128)) >> high,
+        right: ((c as u128) <<% 64u32 | (d as u128)) >> high,
+        left_weight: (v >> 12) +% 1,
+        right_weight: (w >> 12) +% 1,
+    }
+}
+
+fn put_sides(b: &mut Buffer, s: Sides)
+    uses alloc
+{
+    b.wide(s.left);
+    b.byte(32);
+    b.wide(s.right);
+    b.byte(32);
+    b.uint(s.left_weight);
+    b.byte(32);
+    b.uint(s.right_weight);
+    b.byte(32);
+}
+
+// ---- Properties of two trees ----
+
+fn gather_counts(v: &[usize], order: &[usize], out: &mut [usize]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < v.len() {
+            out[i] = v[order[i]];
+        }
+    }
+}
+
+fn gather_floats(v: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < v.len() {
+            out[i] = v[order[i]];
+        }
+    }
+}
+
+/// The case with its rows in the order `order`.
+fn taken(c: &Case, order: &[usize]) -> Result<Case, Error>
+    uses alloc
+{
+    let x = ml_matrix_parts::take_rows(&c.x, &order)?;
+    let mut labels = filled(order.len(), 0usize)?;
+    gather_counts(&c.labels, &order, &mut labels);
+    let mut y = filled(order.len(), 0.0)?;
+    gather_floats(&c.y, &order, &mut y);
+    let mut weights: Vec<f64> = vec_new();
+    if c.weights.len() > 0 {
+        weights = filled(order.len(), 0.0)?;
+        gather_floats(&c.weights, &order, &mut weights);
+    }
+    Ok(Case { x: x, classes: c.classes, labels: labels, y: y, weights: weights, config: c.config })
+}
+
+/// The rows with a positive weight.
+fn weighted_rows(c: &Case) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..c.x.rows {
+        if i >= c.weights.len() || c.weights[i] > 0.0 {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// An increasing function of every value.
+fn bend(x: &mut [f64]) {
+    for i in 0..x.len() {
+        x[i] = ml_exp::exp(x[i] / 3.0) - 7.0;
+    }
+}
+
+/// The proportions of each node add up to 1 within `classes` units of 2^-53.
+fn adds_up(value: &[f64], classes: usize) -> bool {
+    if classes == 0 {
+        return true;
+    }
+    let mut s = 0.0;
+    let mut good: bool = true;
+    for i in 0..value.len() {
+        s = s + value[i];
+        if i % classes == classes - 1 {
+            if f64_abs(s - 1.0) > (classes as% f64) * 1.1102230246251565e-16 {
+                good = false;
+            }
+            s = 0.0;
+        }
+    }
+    good
+}
+
+/// The recorded path of every training row ends in the leaf that `reached` gives.
+fn paths_agree(t: &Tree, x: &Matrix, at: &[usize]) -> Result<bool, Error>
+    uses alloc
+{
+    for i in 0..x.rows {
+        let row = ml_matrix::row(&x, i)?;
+        let steps = path(&t, &row)?;
+        let last = end_of(&steps, &t.left, &t.right);
+        if i >= at.len() || at[i] != last {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The node after the last step.
+fn end_of(steps: &[Step], left: &[usize], right: &[usize]) -> usize {
+    let mut at: usize = 0;
+    for k in 0..steps.len() {
+        let s = steps[k];
+        if s.node != at || s.node >= left.len() || s.node >= right.len() {
+            return LEAF;
+        }
+        at = if s.left { left[s.node] } else { right[s.node] };
+    }
+    at
+}
+
+fn invariance(r: &mut Report, count: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut order: bool = true;
+    let mut absent: bool = true;
+    let mut bent: bool = true;
+    let mut sums: bool = true;
+    let mut paths: bool = true;
+    let mut nested: bool = true;
+    let mut g = seeded(404);
+    for k in 0..count {
+        let c = if k % 2 == 0 { small_case(k as u64 +% 90000)? } else { smooth_case(k as u64)? };
+        let t = grown(&c)?;
+        let turned = permutation(c.x.rows, &mut g)?;
+        let d = taken(&c, &turned)?;
+        let u = grown(&d)?;
+        order = order && same_tree(&t, &u);
+        let heavy = weighted_rows(&c)?;
+        let e = taken(&c, &heavy)?;
+        // Weights that are not whole are rounded in units that depend on the number of rows.
+        if k % 2 == 0 {
+            let v = grown(&e)?;
+            absent = absent && same_tree(&t, &v);
+        }
+        let at = reached(&t, &c.x)?;
+        paths = paths && paths_agree(&t, &c.x, &at)?;
+        sums = sums && adds_up(&t.value, c.classes);
+        nested = nested && nests(&t)?;
+        let mut f = c;
+        bend(&mut f.x.data);
+        let w = grown(&f)?;
+        bent = bent && same_shape(&t, &w);
+        let there = reached(&w, &f.x)?;
+        bent = bent && same_heavy(&at, &there, &heavy);
+    }
+    r.expect("another order of the rows gives the same tree", order);
+    r.expect("rows of weight 0 are as good as absent", absent);
+    r.expect("an increasing change of the columns gives the same division", bent);
+    r.expect("proportions add up to 1", sums);
+    r.expect("paths end where rows arrive", paths);
+    r.expect("pruned trees are nested, and the first and last are as documented", nested);
+    Ok(())
+}
+
+/// Whether two lists agree at the places `at`.
+fn same_heavy(a: &[usize], b: &[usize], at: &[usize]) -> bool {
+    for k in 0..at.len() {
+        let i = at[k];
+        if i >= a.len() || i >= b.len() || a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The subtrees of the sequence have the recorded sizes, fall in size, and end with the root.
+/// A row that two of them put in the same leaf stays so in every smaller one.
+fn nests(t: &Tree) -> Result<bool, Error>
+    uses alloc
+{
+    let s = sequence(&t)?;
+    let count = s.alphas.len();
+    let mut good: bool = count > 0;
+    let mut before: usize = nodes(&t) +% 1;
+    for k in 0..count {
+        if k < s.leaves.len() && k < s.alphas.len() {
+            let p = prune(&t, &s, s.alphas[k])?;
+            let own = ml_trees::leaves(&p);
+            good = good && own == s.leaves[k] && nodes(&p) < before && is_even(&p);
+            good = good && splits_kept(&t, &s, s.alphas[k]);
+            before = nodes(&p);
+        }
+    }
+    let whole = prune(&t, &s, -1.0)?;
+    good = good && same_tree(&whole, &t);
+    Ok(good && before == 1)
+}
+
+/// A node that is still divided has a parent that is.
+fn splits_kept(t: &Tree, s: &Sequence, alpha: f64) -> bool {
+    kept_above(&t.left, &t.right, &s.critical)
+}
+
+fn kept_above(left: &[usize], right: &[usize], critical: &[f64]) -> bool {
+    for i in 0..critical.len() {
+        if i < left.len() && i < right.len() {
+            let l = left[i];
+            let r = right[i];
+            if l < critical.len() && critical[l] > critical[i] {
+                return false;
+            }
+            if r < critical.len() && critical[r] > critical[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---- Arguments outside the domain, and extreme values ----
+
+fn refused(t: Result<Tree, Error>, shape: bool) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => shape,
+            Error::Domain => !shape,
+            Error::Memory => false,
+            Error::Io(_) => false,
+            Error::Format(_) => false,
+            Error::Limit => false,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let config = tree_default();
+    let x = ml_matrix::constant(3, 2, 1.0)?;
+    let labels = [0usize, 1, 1];
+    let y = [0.0, 1.0, 1.0];
+    let none: [f64; 0] = [];
+    let short = [0usize, 1];
+    let short_y = [0.0, 1.0];
+    r.expect("few labels", refused(fit_classes(&x, &short, 2, &none, &config), true));
+    r.expect("few targets", refused(fit_values(&x, &short_y, &none, &config), true));
+    r.expect("few weights", refused(fit_values(&x, &y, &short_y, &config), true));
+    r.expect("a label too large", refused(fit_classes(&x, &labels, 1, &none, &config), false));
+    let negative = [1.0, -1.0, 1.0];
+    r.expect("a negative weight", refused(fit_values(&x, &y, &negative, &config), false));
+    let nothing = [0.0, 0.0, 0.0];
+    r.expect("no weight", refused(fit_values(&x, &y, &nothing, &config), false));
+    let odd = [1.0, NAN, 1.0];
+    r.expect("a missing weight", refused(fit_values(&x, &y, &odd, &config), false));
+    r.expect("a missing target", refused(fit_values(&x, &odd, &none, &config), false));
+    let narrow = zeros(3, 0)?;
+    r.expect("no columns", refused(fit_values(&narrow, &y, &none, &config), false));
+    let empty = zeros(0, 2)?;
+    r.expect("no rows", refused(fit_values(&empty, &none, &none, &config), false));
+    let endless = ml_matrix::constant(3, 2, INFINITY)?;
+    r.expect("an infinity", refused(fit_values(&endless, &y, &none, &config), false));
+    let t = fit_values(&x, &y, &none, &config)?;
+    r.expect("constant columns give one leaf", nodes(&t) == 1);
+    let bad = match reached(&t, &narrow) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a matrix of another width", bad);
+    Ok(())
+}
+
+/// A tree on one column.
+fn on_column(v: Vec<f64>, y: &[f64]) -> Result<Tree, Error>
+    uses alloc
+{
+    let n = v.len();
+    if n != y.len() {
+        return Err(Error::Shape);
+    }
+    let x = ml_matrix::from_vec(v, n, 1)?;
+    let none: [f64; 0] = [];
+    let config = tree_default();
+    fit_values(&x, &y, &none, &config)
+}
+
+fn first_threshold(t: &Tree) -> f64 {
+    first(&t.threshold)
+}
+
+fn first(v: &[f64]) -> f64 {
+    if v.len() == 0 {
+        return NAN;
+    }
+    v[0]
+}
+
+fn extremes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let y = [0.0, 1.0];
+    let far = [-1.7976931348623157e308, 1.7976931348623157e308];
+    let t = on_column(copied(&far)?, &y)?;
+    r.expect("the middle of the largest numbers", first_threshold(&t) == 0.0);
+    let big = [1.7e308, 1.79e308];
+    let t = on_column(copied(&big)?, &y)?;
+    r.expect("the middle does not overflow", first_threshold(&t) == 1.745e308);
+    let near = [1.0, 1.0000000000000002];
+    let t = on_column(copied(&near)?, &y)?;
+    r.expect("neighbouring numbers are divided at the lower one", first_threshold(&t) == 1.0);
+    let small = [5e-324, 1e-323];
+    let t = on_column(copied(&small)?, &y)?;
+    r.expect("so are the least numbers", first_threshold(&t) == 5e-324);
+    let zero = [0.0, -0.0];
+    let t = on_column(copied(&zero)?, &y)?;
+    r.expect("the two zeros are one value", nodes(&t) == 1);
+    let gone = [NAN, NAN];
+    let t = on_column(copied(&gone)?, &y)?;
+    r.expect("a column without values gives one leaf", nodes(&t) == 1);
+    let half = [NAN, 3.0];
+    let t = on_column(copied(&half)?, &y)?;
+    r.expect("missing against known", first_threshold(&t) == INFINITY && nodes(&t) == 3);
+    // Targets whose squares overflow or vanish still give the right tree.
+    let up = [1.0, 2.0, 3.0, 4.0];
+    let large = [1e300, 1e300, -1e300, 1.5e300];
+    let t = on_column(copied(&up)?, &large)?;
+    r.expect("large targets", first_threshold(&t) == 3.5 || first_threshold(&t) == 2.5);
+    r.expect("large targets are kept", nodes(&t) == 5 && first(&t.value) == 6.25e299);
+    let tiny = [5e-324, 5e-324, 0.0, 0.0];
+    let t = on_column(copied(&up)?, &tiny)?;
+    r.expect("tiny targets", nodes(&t) == 3 && first_threshold(&t) == 2.5);
+    // 2^-60 beside 2^20 is below the unit of 2^-52, and 2^-40 is not.
+    let spread = [1048576.0, 9.094947017729282e-13, 0.0, 0.0];
+    let t = on_column(copied(&up)?, &spread)?;
+    r.expect("a small target beside a large one", nodes(&t) == 5);
+    Ok(())
+}

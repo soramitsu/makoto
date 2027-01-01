@@ -12,8 +12,7 @@ capabilities, allocation-free.
 | --- | --- |
 | `$K --package libraries/ipaddr check` | passed: 673 obligations proved, 0 open; 35 functions, 9 spec functions, 3 lemmas, 28 examples |
 | `$K --package libraries/ipaddr test --native` | 28 of 28 examples pass in the interpreter; 28 agree natively, 0 disagree |
-| `conformance/compare.py` (full) | 3,920,706 inputs (1,269,897 read as an address), 0 mismatches against Python 3.12 `ipaddress` |
-| `conformance/compare.py --quick` | 270,413 inputs (79,970 addresses), 0 mismatches |
+| `sh libraries/ipaddr/conformance/compare.sh` | plain build and build with contracts checked: 3,920,706 texts, 1,269,897 read as an address, 0 different from the address rules of Python 3.12 `ipaddress` |
 
 `$K = /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
 
@@ -95,11 +94,24 @@ do not establish completeness either.
 `to_ipv4_mapped`, `to_canonical`, `parse_socket`.
 
 ```sh
-K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu
-$K --package libraries/ipaddr/conformance build
-python3.12 -I libraries/ipaddr/conformance/compare.py           # ~7 min, 3.9 M inputs
-python3.12 -I libraries/ipaddr/conformance/compare.py --quick   # ~10 s
+sh libraries/ipaddr/conformance/compare.sh
 ```
+
+The [script](conformance/compare.sh) needs the [self-hosted
+tools](../../toolchain/README.md), a C11 compiler and about 575 MB of
+temporary space. `BIN` selects the tools, by default `target/toolchain`. The
+[reference](conformance/reference/src/main.mkt) transcribes Python 3.12.16's
+`ipaddress` module. It generates the 3,920,706 texts (seed 20261218, 1,269,897
+of them addresses) and compares every line, for the plain build and for the
+build with contracts checked. The script pins the SHA-256 of the records and
+of the expected lines. Both digests were computed with Python from `corpus`
+and `reference` of `conformance/compare.py` at revision `924fb0a69`.
+
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every
+build. With `SAMPLE=N` as well, only one more build has them. It reads every
+Nth text, the last and the longest ones, which the shared
+[sampler](../conformance/sample/src/main.mkt) chooses. `SAMPLE=20` ran here:
+196,081 texts.
 
 Corpus: the Rust std parser test vectors and the `client_ip` cases; every
 dotted text of three and four parts over 28 octet spellings (leading zeros,
@@ -111,7 +123,7 @@ mapped and compatible IPv4 forms; socket texts over 13 hosts and 12 ports;
 every one-byte insert, replace and delete (32-symbol alphabet) of 1,503 valid
 texts; 100,000 random texts over that alphabet; 2,000 random byte strings.
 
-Deliberate differences from the Python reference (applied in `reference()`):
+Deliberate differences from Python's module:
 
 * Python 3.12 accepts IPv6 zone ids (`fe80::1%eth0`); Rust refuses them, and so
   does `ipaddr` (the reference refuses any `%`).

@@ -1,0 +1,105 @@
+use ml_error::Error;
+use ml_impute_chain::{Chain, ChainOptions};
+use ml_infer::{Options, Test};
+use ml_matrix::Matrix;
+use ml_model_design::Term;
+use ml_table::Table;
+
+/// Analyses of all filled tables, with their results pooled by `ml_impute_pool`.
+///
+/// Columns are named by their position in the data of the chain.
+
+/// A model fitted to every table. Every vector has an entry for each coefficient, in the order of `terms`.
+pub struct PooledFit {
+    /// The intercept, and for each predictor a column of numbers, or one column for each class but the first.
+    pub terms: Vec<Term>,
+    /// The means over the tables. NaN when some table does not determine the coefficient.
+    pub coefficients: Vec<f64>,
+    /// The standard errors, which count what the holes leave open.
+    pub errors: Vec<f64>,
+    /// `coefficients / errors`, compared with Student's t distribution with `df` degrees of freedom.
+    pub t: Vec<f64>,
+    pub df: Vec<f64>,
+    /// Two-sided.
+    pub p_values: Vec<f64>,
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub level: f64,
+    /// The mean of the squared standard errors, and the variance of the coefficients between the tables.
+    pub within: Vec<f64>,
+    pub between: Vec<f64>,
+    pub missing_information: Vec<f64>,
+    /// The coefficients of each table, a row for each.
+    pub estimates: Matrix,
+    /// Their covariance matrices, one after the other.
+    pub covariances: Vec<f64>,
+    /// The degrees of freedom that the analysis has without holes.
+    pub complete_df: f64,
+    /// The number of tables whose fit left a coefficient open or did not converge. The numbers above are only good when
+    /// it is 0.
+    pub failed: usize,
+}
+
+/// Least squares for the column `response` on the columns `predictors` and an intercept.
+///
+/// `Error::Domain` for a column that is not there, for a response among the predictors, and for a response of
+/// classes. The other errors are those of `ml_model_linear::fit` and `ml_impute_pool::pool`.
+pub fn linear(
+    c: &Chain,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_linear::Options,
+    level: f64,
+) -> Result<PooledFit, Error>
+    uses alloc;
+
+/// A generalized linear model for the same. A response of two classes is 0 and 1 for the binomial family.
+pub fn glm(
+    c: &Chain,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_glm::Options,
+    level: f64,
+) -> Result<PooledFit, Error>
+    uses alloc;
+
+/// Fill a table and fit a linear model, all in one: `ml_impute_data::from_table`, `ml_impute_chain::chain` and
+/// `linear`. `columns` are those of the table that take part in the filling. `response` and `predictors` are positions
+/// in `columns`.
+pub fn linear_of_table(
+    t: &Table,
+    columns: &[usize],
+    settings: ChainOptions,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_linear::Options,
+    level: f64,
+) -> Result<PooledFit, Error>
+    uses alloc;
+
+/// The same with a generalized linear model.
+pub fn glm_of_table(
+    t: &Table,
+    columns: &[usize],
+    settings: ChainOptions,
+    response: usize,
+    predictors: &[usize],
+    options: &ml_model_glm::Options,
+    level: f64,
+) -> Result<PooledFit, Error>
+    uses alloc;
+
+/// The test that the coefficients at the places `which` are all 0, by `ml_impute_pool::joint`.
+pub fn joint_test(f: &PooledFit, which: &[usize]) -> Result<Test, Error>
+    uses alloc;
+
+/// The mean of column `j` of numbers, pooled from the means of the tables with their variances `s^2 / n`. `o.null` is
+/// the mean under the hypothesis.
+pub fn mean(c: &Chain, j: usize, o: Options) -> Result<Test, Error>
+    uses alloc;
+
+/// The correlation of two columns. `atanh r` with the variance `1 / (n - 3)` is pooled, and its interval taken
+/// back by `tanh`. `estimate` and `effect` are the correlation, `statistic` is that of the pooled `atanh r`, and
+/// `o.null` a correlation between -1 and 1. The interval rests on both columns being normal.
+pub fn correlation(c: &Chain, a: usize, b: usize, o: Options) -> Result<Test, Error>
+    uses alloc;

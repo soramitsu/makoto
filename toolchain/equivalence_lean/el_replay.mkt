@@ -1,0 +1,162 @@
+// Let the pinned Lean 4.30.0 answer the question of a text of el_module.
+// Lean compiles the text to a module, and leanchecker replays that module
+// in the kernel. Both run in a private directory with a fixed environment
+// (toolchain/lean/ln_process).
+//
+// Interface
+//   check(root, text)      root is the directory of the installation.
+//                          An ln_verdict::Verdict:
+//     ACCEPTED             both programs ended well, and the theorem depends
+//                          on nothing but the axioms that `axioms` names
+//     REJECTED             Lean did not accept the text, or it depends on
+//                          another axiom
+//     INCONCLUSIVE         the programs could not run, or this is not the
+//                          pinned installation: no word about the text
+//
+// The whole installation is measured before a program of it runs, and once
+// more at the end. This module writes no report. An accepted text is about
+// the two functions only when el_module has just made it from them.
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::put;
+use ln_process::Ran;
+use ln_verdict::Verdict;
+use src_object::below;
+use std::byte_index::compare;
+
+const FREE: [u8; 55] = b"'MakotoProof.equivalent' does not depend on any axioms\n";
+const SOME: [u8; 45] = b"'MakotoProof.equivalent' depends on axioms: [";
+const SOURCE: [u8; 21] = b"MakotoEquivalent.lean";
+const OBJECT: [u8; 22] = b"MakotoEquivalent.olean";
+const REPLAYED: [u8; 27] = b"replaying MakotoEquivalent\n";
+// The characters of Lean's own words that a problem repeats.
+const WORDS: usize = 4096;
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn accepted() -> Verdict uses alloc { Verdict { kind: ln_verdict::ACCEPTED, problem: vec_new(), axioms: vec_new() } }
+
+fn known(name: &[u8]) -> bool { is(&name,b"propext") || is(&name,b"Quot.sound") || is(&name,b"Classical.choice") }
+
+// The names after `#print axioms`, which has to be all that Lean printed.
+// They stand in the verdict in the order of bytes with one space between.
+pub fn axioms(printed: &[u8]) -> Verdict uses alloc {
+    let mut v = accepted();
+    if is(&printed,&FREE) { return v; }
+    let head = SOME.len();
+    let n = printed.len();
+    if n < head+2 || !is(&printed[0..head],&SOME) || !is(&printed[n-2..n],b"]\n") { return ln_verdict::refused(b"missing or unexpected Lean theorem dependency report"); }
+    let mut names = cert_text::list();
+    let mut from = head;
+    let mut at = head;
+    while at <= n-2 decreases n-at {
+        let last = at == n-2;
+        if last || (printed[at] == 44 && printed[at+1] == 32) {
+            let name = copy(&printed[from..at]);
+            if !known(&name) {
+                let mut words = copy(b"unapproved Lean axiom: ");
+                let shown = cert_text::lossy(&name);
+                put(&mut words,&shown);
+                return ln_verdict::refused(&words);
+            }
+            cert_text::push(&mut names,&name);
+            if !last { at += 1; }
+            from = at+1;
+        }
+        at += 1;
+    }
+    let sorted = cert_text::sorted(&names);
+    for i in 0usize..cert_text::entries(&sorted) {
+        let name = cert_text::entry(&sorted,i);
+        if i > 0 { byte(&mut v.axioms,32); }
+        put(&mut v.axioms,&name);
+    }
+    v
+}
+
+fn put_start(out: &mut Vec<u8>, text: &[u8], left: usize) -> usize uses alloc {
+    let clean = cert_text::lossy(&text);
+    let mut at = 0usize;
+    let mut rest = left;
+    while at < clean.len() && rest > 0 decreases clean.len()-at {
+        let size = cert_text::scalar_size(&clean,at);
+        if size == 0 || size > clean.len()-at { return rest; }
+        put(&mut out,&clean[at..at+size]);
+        at += size;
+        rest -= 1;
+    }
+    rest
+}
+
+// What went wrong in a program, or an accepted verdict without axioms.
+fn judged(name: &[u8], r: &Ran) -> Verdict uses alloc {
+    if r.problem.len() > 0 { return ln_verdict::unfinished(&r.problem); }
+    if ln_process::is_good(&r) && r.err.len() == 0 { return accepted(); }
+    let mut words = copy(b"Lean full-state verification failed in ");
+    put(&mut words,&name);
+    // A signal says nothing about the text.
+    let signal = r.status >= 256;
+    if signal { put(&mut words,b" (signal: "); cert_text::signed(&mut words,r.status-256); }
+    else { put(&mut words,b" (exit status: "); cert_text::signed(&mut words,r.status); }
+    put(&mut words,b"): ");
+    let left = put_start(&mut words,&r.err,WORDS);
+    let _rest = put_start(&mut words,&r.out,left);
+    if signal { return ln_verdict::unfinished(&words); }
+    ln_verdict::refused(&words)
+}
+
+fn setting(name: &[u8], value: &[u8]) -> Vec<u8> uses alloc { let mut out = copy(&name); put(&mut out,&value); out }
+
+fn start(bin: &[u8], directory: &[u8], name: &[u8], first: &[u8], second: &[u8]) -> Ran uses alloc,env,fs,time {
+    let program = below(&bin,&name);
+    let mut c = ln_process::command(&program,&directory);
+    // leanchecker finds `lean` by PATH. Neither sees another module.
+    let path = setting(b"PATH=",&bin);
+    host::set(&mut c,&path);
+    host::set(&mut c,b"LEAN_PATH=.");
+    host::args(&mut c,&first);
+    host::args(&mut c,&second);
+    ln_process::run(&c,b"",0)
+}
+
+fn both(bin: &[u8], directory: &[u8], text: &[u8]) -> Verdict uses alloc,env,fs,time {
+    let source = below(&directory,&SOURCE);
+    let written = host::write_new(&source,&text,0o600);
+    if written < 0 { return ln_verdict::unfinished(b"cannot stage Lean theorem"); }
+    let made = start(&bin,&directory,b"lean",b"-j1 -Ddebug.skipKernelTC=false -DwarningAsError=true -o",b"MakotoEquivalent.olean MakotoEquivalent.lean");
+    let first = judged(b"lean",&made);
+    if first.kind != ln_verdict::ACCEPTED { return first; }
+    let found = axioms(&made.out);
+    if found.kind != ln_verdict::ACCEPTED { return found; }
+    let object = below(&directory,&OBJECT);
+    if !host::present(&object) { return ln_verdict::unfinished(b"Lean wrote no module"); }
+    let replayed = start(&bin,&directory,b"leanchecker",b"--verbose",b"MakotoEquivalent");
+    let second = judged(b"leanchecker",&replayed);
+    if second.kind != ln_verdict::ACCEPTED { return second; }
+    if !is(&replayed.out,&REPLAYED) { return ln_verdict::refused(b"leanchecker did not replay the generated module"); }
+    found
+}
+
+// Whether the installation is the pinned one: nothing, or what is wrong.
+fn measured(root: &[u8]) -> Vec<u8> uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let digest = ln_toolchain::installation(&root,&mut problem);
+    if problem.len() > 0 { return problem; }
+    if !is(&digest,&ln_toolchain::DISTRIBUTION) { return copy(b"W0011 Lean distribution does not match the arm64 macOS 4.30.0 pin"); }
+    copy(b"")
+}
+
+pub fn check(root: &[u8], text: &[u8]) -> Verdict uses alloc,env,fs,time {
+    let whole = match host::canonical(&root) { Ok(path) => path, Err(_) => { return ln_verdict::unfinished(b"W0001 no Lean installation"); }, };
+    let before = measured(&whole);
+    if before.len() > 0 { return ln_verdict::unfinished(&before); }
+    let bin = below(&whole,b"bin");
+    let parent = ln_process::temporary();
+    let directory = ln_process::scratch(&parent);
+    if directory.len() == 0 { return ln_verdict::unfinished(b"cannot create Lean workspace"); }
+    let v = both(&bin,&directory,&text);
+    ln_process::remove(&directory);
+    let after = measured(&whole);
+    if after.len() > 0 { return ln_verdict::unfinished(b"Lean installation changed during verification"); }
+    v
+}

@@ -1,0 +1,187 @@
+use ml_error::Error;
+use ml_font_face::Face;
+use ml_label_fonts::Loaded;
+
+/// A font of a text.
+#[derive(Copy)]
+pub enum Font {
+    /// One of the standard PostScript fonts, which a viewer supplies. Codes are those of
+    /// WinAnsiEncoding, and of the built-in encoding for `Face::Symbol`.
+    Standard(Face),
+    /// A font that the program has read from a file, by its place in the slice of
+    /// `ml_label_fonts::Loaded` that was lent to the function which laid the text out. Codes are the
+    /// numbers of its glyphs, and 0 is the box that stands for a missing character.
+    Loaded(u16),
+}
+
+/// A glyph to draw.
+#[derive(Copy)]
+pub struct Glyph {
+    /// The code in the encoding of the font.
+    pub code: u16,
+    /// What to add to the advance width of this glyph before the next one. The units are 1/1000
+    /// of the font size in a standard font, and those of the font in a loaded one. PDF's `TJ` takes
+    /// the opposite sign.
+    pub kern: i16,
+}
+
+/// Neighbouring glyphs in one font and size on one baseline. Lengths are in points, and
+/// positions are relative to the left end of the baseline of the label.
+#[derive(Copy)]
+pub struct Span {
+    pub font: Font,
+    /// The checksum of a loaded font, `FontFile::seal`, and 0 for a standard one. `lent` compares it
+    /// with the fonts that a writer has.
+    pub seal: u64,
+    pub size: f64,
+    /// Where the first glyph has its origin.
+    pub x: f64,
+    pub y: f64,
+    /// The advance of the glyphs, kerning included.
+    pub width: f64,
+    /// The span is the characters `text[from..to]` and the glyphs `glyphs[start..end]` of its
+    /// label, one glyph for each character.
+    pub from: usize,
+    pub to: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A line of text that is measured and ready to draw. Lay a label out once, use its extents to
+/// find a place for it, and give it to the scene.
+pub struct Label {
+    /// The characters in UTF-8.
+    pub text: Vec<u8>,
+    pub glyphs: Vec<Glyph>,
+    /// In reading order. A superscript over a subscript begins where the subscript does.
+    pub spans: Vec<Span>,
+    /// Advance from the left end to where a further text would start, in points. It is exact.
+    /// The ink of a slanted face can pass it a little.
+    pub width: f64,
+    /// Height above and depth below the baseline, both positive, from the ascender and the
+    /// descender of the fonts used. Accented capitals reach higher.
+    pub ascent: f64,
+    pub descent: f64,
+    /// Height of the capitals of the font of the label. Digits are as high.
+    pub cap: f64,
+    /// Characters without a glyph. They are drawn and measured as `?` in a standard font, and as an
+    /// empty box in a loaded one.
+    pub missing: usize,
+}
+
+/// Which point of a label its position names, along the baseline.
+#[derive(Copy)]
+pub enum Anchor {
+    Left,
+    Center,
+    Right,
+}
+
+/// Which height of a label its position names.
+#[derive(Copy)]
+pub enum Baseline {
+    /// The line on which the letters stand.
+    Base,
+    /// Half the height of a capital, which centres digits and capitals.
+    Middle,
+    /// The ascent.
+    Top,
+    /// The descent.
+    Bottom,
+}
+
+/// Lay out `text` on one line. `kerned` applies the kerning of the font. Greek letters and
+/// signs that the face lacks come from Symbol.
+///
+/// Bytes that are not UTF-8 give `Error::Format` with their position, texts of 4 GiB and more
+/// `Error::Limit`, and a size that is not a positive number up to `ml_geometry::LIMIT`
+/// `Error::Domain`.
+pub fn plain(face: Face, size: f64, text: &[u8], kerned: bool) -> Result<Label, Error>
+    uses alloc;
+
+/// A label without text, for `append`. `cap` is the height of the capitals of `face`.
+pub fn blank(face: Face, size: f64) -> Label
+    ensures result.spans.len() == 0 && result.glyphs.len() == 0 && result.text.len() == 0;
+
+/// Add text at the horizontal position `x` with its baseline `rise` points above that of the
+/// label, and return where a further text would start. The extents of the label grow to hold
+/// it. Errors are those of `plain`.
+pub fn append(
+    label: &mut Label,
+    face: Face,
+    size: f64,
+    x: f64,
+    rise: f64,
+    text: &[u8],
+    kerned: bool,
+) -> Result<f64, Error>
+    uses alloc;
+
+/// `plain` in any font. A character that a loaded font lacks comes from the font that follows it.
+/// `Error::Domain` also means a font that is not in `fonts`.
+pub fn plain_in(fonts: &[Loaded], font: Font, size: f64, text: &[u8], kerned: bool) -> Result<
+    Label,
+    Error,
+>
+    uses alloc;
+
+/// `blank` for any font.
+pub fn blank_in(fonts: &[Loaded], font: Font, size: f64) -> Result<Label, Error>;
+
+/// `append` in any font.
+pub fn append_in(
+    label: &mut Label,
+    fonts: &[Loaded],
+    font: Font,
+    size: f64,
+    x: f64,
+    rise: f64,
+    text: &[u8],
+    kerned: bool,
+) -> Result<f64, Error>
+    uses alloc;
+
+/// The font for text that asks for a standard face: the loaded font that takes its place, as
+/// `ml_typeface_load::replace_family` sets it, and otherwise the face itself.
+pub fn font_for(fonts: &[Loaded], face: Face) -> Font
+    ensures fonts.len() == 0 ==> result == Font::Standard(face)
+    ensures match result {
+        Font::Standard(_) => true,
+        Font::Loaded(_) => fonts.len() > 0,
+    };
+
+example font_for([], Face::TimesRoman) == Font::Standard(Face::TimesRoman);
+example font_for([], Face::TimesRoman) != Font::Loaded(0);
+
+/// The height of a capital letter in `font`, in parts of the font size.
+pub fn capital(fonts: &[Loaded], font: Font) -> f64;
+
+/// The standard face of a font, or `None` for a font of another kind. Readers of a drawing call this
+/// and do not match on `Font`, so that a further kind of font does not break them.
+pub fn standard(font: Font) -> Option<Face>
+    ensures match font {
+        Font::Standard(face) => result == Some(face),
+        Font::Loaded(_) => result == None,
+    };
+
+example standard(Font::Standard(Face::TimesBold)) == Some(Face::TimesBold);
+example standard(Font::Standard(Face::TimesBold)) != Some(Face::Courier);
+example standard(Font::Standard(Face::TimesBold)) != None;
+example standard(Font::Loaded(2)) == None;
+
+/// The number of the font of a span among those that a writer is lent, or `None` for a standard font.
+/// `Error::Domain` means that this is not the font that the text was laid out with: the fonts are
+/// lent in another order, one is missing, or its file has other bytes. Writers find the font of a span with
+/// this function alone. Fonts that a drawing does not use make no difference.
+pub fn lent(span: &Span, fonts: &[Loaded]) -> Result<Option<u16>, Error>;
+
+/// The number of a loaded font, or `None` for a font of another kind.
+pub fn loaded(font: Font) -> Option<u16>
+    ensures match font {
+        Font::Standard(_) => result == None,
+        Font::Loaded(k) => result == Some(k),
+    };
+
+example loaded(Font::Loaded(2)) == Some(2);
+example loaded(Font::Loaded(2)) != Some(3);
+example loaded(Font::Standard(Face::Courier)) == None;

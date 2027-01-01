@@ -1,0 +1,428 @@
+// Controls that change one part of a side. Each has to be refused or to
+// give another program.
+use catalog::roster;
+use programs::callers;
+use programs::compiled;
+use programs::source;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use words::held;
+use words::no;
+use words::no_name;
+use words::put_row;
+use words::row;
+use words::table;
+use words::text;
+
+const NONE: usize = usize::MAX;
+
+fn member_table(doc: &[u8], name: &[u8]) -> Option<Table> uses alloc {
+    let at = std::json::field(&doc,0,&name);
+    let list = std::json_value::member_offsets(&doc,at)?;
+    let mut out = table();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let key = std::json_value::string(&doc,list[i].key)?;
+        let value = std::json_value::string(&doc,list[i].value)?;
+        let room = vec_try_reserve(&mut out.names,1);
+        if !room { return None; }
+        vec_push(&mut out.names,key);
+        let more = vec_try_reserve(&mut out.texts,1);
+        if !more { return None; }
+        vec_push(&mut out.texts,value);
+    }
+    Some(out)
+}
+
+pub fn side(record: &[u8], c: bool) -> Option<Table> {
+    if record.len() == 0 { return None; }
+    let doc = std::json_object::checked(&record)?;
+    if c { return member_table(&doc,b"code"); }
+    member_table(&doc,b"source")
+}
+
+fn quoted(out: &mut Writer, word: &[u8]) -> Option<()> uses alloc {
+    let own = std::json_string::encode_ascii(&word)?;
+    put(&mut out,&own);
+    Some(())
+}
+
+pub fn object(t: &Table) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() || i >= t.texts.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&t.names[i])?;
+        put(&mut out,b":");
+        quoted(&mut out,&t.texts[i])?;
+    }
+    put(&mut out,b"}");
+    let whole = finish(out)?;
+    if whole.len() < 2 { return None; }
+    Some(whole)
+}
+
+pub fn fixed() -> Option<Vec<u8>> {
+    let out = std::json_text::compact(b"[[false, \"host mode level\", \"ELIsInHost\", \"ELUsingAArch32(EL2)\", \"ELUsingAArch32(EL3)\"],
+[false, \"host mode conjunction\", \"ELIsInHost\", \"E2H] @\", \"TGE] @\"],
+[false, \"secure enable\", \"IsSecureEL2Enabled\", \"ELUsingAArch32(EL3)\", \"ELUsingAArch32(EL2)\"],
+[false, \"SCR NS\", \"SCRType\", \"NS : 0\", \"NS : 1\"],
+[false, \"SCR read\", \"EL2Enabled\", \"SCR_GEN_read()\", \"SCR_EL3\"],
+[false, \"VMID init\", \"VMID_NONE\", \"Zeros(16)\", \"Ones(16)\"],
+[false, \"VMID bits\", \"VTTBR_Type\", \"55..48\", \"56..49\"],
+[false, \"VMID branch\", \"VMID_read\", \"Have16bitVMID()\", \"HaveSecureEL2Ext()\"],
+[false, \"VMID legacy\", \"VTTBR_EL2_read\", \"VTTBR.bits\", \"HTTBR.bits\"],
+[false, \"EL2 availability\", \"HaveEL\", \"true\", \"false\"],
+[false, \"secure bank\", \"TTBR0_read\", \"r = TTBR0_S\", \"r = TTBR0_NS\"],
+[false, \"bank guard\", \"TTBR1_read\", \"SS_Secure\", \"SS_NonSecure\"],
+[false, \"base register\", \"TTBR0_EL2_read\", \"= _TTBR0_EL2\", \"= _TTBR0_EL1\"],
+[false, \"legacy bank\", \"TTBR0_EL1_read\", \"TTBR0_read()\", \"TTBR1_read()\"],
+[false, \"slice width\", \"TTBR1_EL1_read\", \", 0, 64\", \", 0, 63\"],
+[false, \"HTTBR endpoint\", \"TTBR0_EL2_read\", \"47 .. 1\", \"48 .. 1\"],
+[false, \"ASID width\", \"TTBR1_EL2_Type\", \"63..48\", \"55..48\"],
+[false, \"CnP offset\", \"TTBR0_EL3_Type\", \"0..0\", \"1..1\"],
+[false, \"TCR selector\", \"TCR_EL1_Type\", \"22..22\", \"21..21\"],
+[false, \"range test\", \"AArch64_GetVARange\", \"va[55]\", \"va[54]\"],
+[false, \"feature\", \"HaveCommonNotPrivateTransExt\", \"FEAT_TTCNP\", \"FEAT_UAO\"],
+[false, \"register write\", \"TTBR1_EL1_read\", \"return(r)\", \"_TTBR1_EL1 = r; return(r)\"],
+[true, \"EL2 constant\", \"EL2\", \"UINT64_C(0b10)\", \"UINT64_C(0b11)\"],
+[true, \"EL0 host getter\", \"zELIsInHost\", \"z_get_HCR_EL2_Type_TGE\", \"z_get_HCR_EL2_Type_E2H\"],
+[true, \"EL2 host guard\", \"zELIsInHost\", \"zEL2Enabled(UNIT)\", \"zHaveVirtHostExt(UNIT)\"],
+[true, \"EL2 secure guard\", \"zEL2Enabled\", \"zIsSecureEL2Enabled(UNIT)\", \"zHaveSecureEL2Ext(UNIT)\"],
+[true, \"secure bit\", \"z_get_SCR_EL3_Type_EEL2\", \"INT64_C(18)\", \"INT64_C(17)\"],
+[true, \"SCR source\", \"zSCR_GEN_read\", \"zSCR_EL3.zbits\", \"zSCR.zbits\"],
+[true, \"AA64 feature\", \"zHaveAArch64\", \"zFEAT_AA64EL2\", \"zFEAT_AA32EL2\"],
+[true, \"VMID constant\", \"VMID_NONE\", \"UINT64_C(0x0000)\", \"UINT64_C(0x0001)\"],
+[true, \"secure extension\", \"zHaveSecureEL2Ext\", \"zFEAT_SEL2\", \"zFEAT_VMID16\"],
+[true, \"VMID read order\", \"zVMID_read\", \"zEL2Enabled(UNIT)\", \"zHave16bitVMID(UNIT)\"],
+[true, \"VMID width\", \"zVMID_read\", \"INT64_C(16)\", \"INT64_C(15)\"],
+[true, \"VMID slice\", \"z_get_VTTBR_EL2_Type_VMID\", \"INT64_C(48)\", \"INT64_C(49)\"],
+[true, \"VMID arm\", \"z_get_VTCR_EL2_Type_VS\", \"INT64_C(19)\", \"INT64_C(20)\"],
+[true, \"bank label\", \"zTTBR0_read\", \"zTTBR0_NS;\", \"zTTBR0_S;\"],
+[true, \"security call\", \"zTTBR1_read\", \"zCurrentSecurityState\", \"zSecurityStateAtEL\"],
+[true, \"side effect\", \"zTTBR0_EL1_read\", \"goto cleanup_\", \"zHTTBR.zbits = 0; goto cleanup_\"],
+[true, \"legacy endpoint\", \"zTTBR1_EL1_read\", \"INT64_C(63)\", \"INT64_C(62)\"],
+[true, \"overlay shift\", \"zTTBR0_EL2_read\", \"INT64_C(1)\", \"INT64_C(0)\"],
+[true, \"overlay width\", \"zTTBR0_EL2_read\", \"UINT64_C(47)\", \"UINT64_C(46)\"],
+[true, \"ASID index\", \"z_get_TTBR0_EL1_Type_ASID\", \"INT64_C(48)\", \"INT64_C(49)\"],
+[true, \"CnP index\", \"z_get_TTBR1_EL2_Type_CnP\", \"INT64_C(0)\", \"INT64_C(2)\"],
+[true, \"AS width bit\", \"z_get_TCR_EL2_Type_AS\", \"INT64_C(36)\", \"INT64_C(35)\"],
+[true, \"address bit\", \"zAArch64_GetVARange\", \"INT64_C(55)\", \"INT64_C(56)\"],
+[true, \"feature index\", \"znum_of_Feature\", \"INT64_C(82)\", \"INT64_C(83)\"],
+[true, \"vector write\", \"vector\", \"return op.data[m]\", \"op.data[m]=false; return op.data[m]\"],
+[true, \"copy direction\", \"copy TTBR0_EL2\", \"&rop->zbits\", \"&z_TTBR0_EL2.zbits\"],
+[true, \"lifetime\", \"startup zTTBR1_EL1_read\", \"CREATE(lbits)\", \"KILL(lbits)\"],
+[true, \"VMID target\", \"zAArch64_TLBContextEL10\", \".zvmid =\", \".zasid =\"],
+[true, \"caller\", \"zAArch64_TLBContextEL20\", \"zTTBR0_EL2_read(\", \"zTTBR0_EL1_read(\"]]")?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+// One edit of one part.
+struct Edit {
+    c: bool,
+    label: Vec<u8>,
+    name: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+fn edit(doc: &[u8], at: usize) -> Option<Edit> uses alloc {
+    let c = std::json_value::boolean(&doc,std::json::item(&doc,at,0))?;
+    let label = std::json_value::string(&doc,std::json::item(&doc,at,1))?;
+    let name = std::json_value::string(&doc,std::json::item(&doc,at,2))?;
+    let before = std::json_value::string(&doc,std::json::item(&doc,at,3))?;
+    let after = std::json_value::string(&doc,std::json::item(&doc,at,4))?;
+    Some(Edit { c:c, label:label, name:name, before:before, after:after })
+}
+
+// Does an edit apply to a part of its side?
+fn applies(t: &Table, e: &Edit) -> bool {
+    let at = match row(&t,&e.name) { Some(n) => n, None => NONE, };
+    if at >= t.texts.len() { return false; }
+    e.before.len() == 0 || find(&t.texts[at],&e.before,0) < t.texts[at].len()
+}
+
+// A copy of a side with one part changed.
+fn edited(t: &Table, e: &Edit) -> Option<Table> uses alloc {
+    let mut out = table();
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() || i >= t.texts.len() { return None; }
+        let key = copy(&t.names[i])?;
+        let own = changed(&t.names[i],&t.texts[i],&e)?;
+        let room = vec_try_reserve(&mut out.names,1);
+        if !room { return None; }
+        vec_push(&mut out.names,key);
+        let more = vec_try_reserve(&mut out.texts,1);
+        if !more { return None; }
+        vec_push(&mut out.texts,own);
+    }
+    Some(out)
+}
+
+fn changed(name: &[u8], whole: &[u8], e: &Edit) -> Option<Vec<u8>> uses alloc {
+    if !equal(&name,&e.name) { return copy(&whole); }
+    if e.before.len() == 0 { return concat(&e.after,&whole); }
+    std::source_text::replace_first(&whole,&e.before,&e.after)
+}
+
+fn mode_names(c: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    if c { return roster(catalog::MODES); }
+    roster(catalog::SAIL_MODES)
+}
+
+fn group(out: &mut Writer, t: &Table, c: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let names = mode_names(c)?;
+    let mut part = table();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let own = text(&t,&names[i],&mut why)?;
+        put_row(&mut part,&names[i],&own)?;
+    }
+    if c { put(&mut out,b"generated "); } else { put(&mut out,b"sail "); }
+    let whole = object(&part)?;
+    put(&mut out,&whole);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn asks(e: &Edit) -> Option<bool> uses alloc {
+    let names = mode_names(e.c)?;
+    Some(held(&names,&e.name))
+}
+
+fn edited_side(written: &Table, code: &Table, e: &Edit) -> Option<Table> uses alloc {
+    if e.c { return edited(&code,&e); }
+    edited(&written,&e)
+}
+
+fn fits(written: &Table, code: &Table, e: &Edit) -> bool {
+    if e.c { return applies(&code,&e); }
+    applies(&written,&e)
+}
+
+pub fn groups(written: &Table, code: &Table, edits: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut out = writer();
+    group(&mut out,&written,false,&mut why)?;
+    group(&mut out,&code,true,&mut why)?;
+    let doc = std::json_text::compact(&edits)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let e = edit(&doc,rows[i])?;
+        let asked = asks(&e)?;
+        if !asked || !fits(&written,&code,&e) { continue; }
+        let side = edited_side(&written,&code,&e)?;
+        group(&mut out,&side,e.c,&mut why)?;
+    }
+    let whole = finish(out)?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}
+
+// An answer of the register path checker, empty for a refusal.
+fn answer(doc: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let at = std::json::item(&doc,0,index);
+    let raw = std::json_value::encoded(&doc,at)?;
+    if equal(&raw,b"null") { return Some(vec_new()); }
+    Some(raw)
+}
+
+// Read a side after an edit: 1 for the same program, 2 for another one
+// and 0 for a refusal, with its text.
+fn outcome(written: &Table, code: &Table, e: &Edit, asked: &[u8], wanted: &[u8], own: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let side = edited_side(&written,&code,&e)?;
+    let program = if e.c { whole(&written,&side,&asked,&mut own) } else { source(&side,&asked,&mut own) };
+    match program {
+        Some(text) => if equal(&text,&wanted) { Some(1) } else { Some(2) },
+        None => if own.len() == 0 { None } else { Some(0) },
+    }
+}
+
+// The program of a generated side after the check of the builders.
+fn whole(written: &Table, code: &Table, asked: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut slots = table();
+    let program = compiled(&code,&asked,&mut slots,&mut why)?;
+    callers(&written,&code,&slots,&mut why)?;
+    Some(program)
+}
+
+// The outcome of an edit. A refusal counts, but not one of the two index
+// errors of the syntax reader, which ended the first reader.
+fn judged(written: &Table, code: &Table, e: &Edit, asked: &[u8], wanted: &[u8], why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut own: Vec<u8> = vec_new();
+    let found = outcome(&written,&code,&e,&asked,&wanted,&mut own);
+    if found == None || equal(&own,b"list index out of range") || equal(&own,b"tuple index out of range") {
+        no(&mut why,&own)?;
+        return None;
+    }
+    found
+}
+
+fn control(out: &mut Writer, written: &Table, code: &Table, e: &Edit, asked: &[u8], wanted: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    if !fits(&written,&code,&e) { no_name(&mut why,b"missing mutation point ",&e.label)?; }
+    let kind = judged(&written,&code,&e,&asked,&wanted,&mut why)?;
+    if kind == 1 { no_name(&mut why,b"accepted mutation ",&e.label)?; }
+    if e.c { put(&mut out,b"[\"c\","); } else { put(&mut out,b"[\"sail\","); }
+    quoted(&mut out,&e.label)?;
+    if kind == 0 { put(&mut out,b",\"unsupported\"]"); } else { put(&mut out,b",\"different\"]"); }
+    Some(())
+}
+
+fn own_edit(label: &[u8], before: &[u8], after: &[u8]) -> Option<Edit> uses alloc {
+    let title = copy(&label)?;
+    let first = copy(&before)?;
+    let second = copy(&after)?;
+    let name = copy(b"zTTBR0_EL2_read")?;
+    Some(Edit { c:true, label:title, name:name, before:first, after:second })
+}
+
+fn controls(written: &Table, code: &Table, answers: &[u8], wanted: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let body = text(&code,b"zTTBR0_EL2_read",&mut why)?;
+    let cells = programs::overlay(&body)?;
+    if cells.len() != 3 { no(&mut why,b"wrong overlay scratch count")?; return None; }
+    let labels = words::between(&body,b"goto ",b";",false)?;
+    if labels.len() < 2 { return None; }
+    let doc = fixed()?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut next = 2usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let e = edit(&doc,rows[i])?;
+        let mode = asks(&e)?;
+        let place = if !mode { if e.c { 1usize } else { 0usize } } else { next };
+        if mode && next < 1000 { next += 1; }
+        if !fits(&written,&code,&e) { no_name(&mut why,b"missing mutation point ",&e.label)?; }
+        let asked = answer(&answers,place)?;
+        control(&mut out,&written,&code,&e,&asked,&wanted,&mut why)?;
+        put(&mut out,b",");
+    }
+    let plain = answer(&answers,1)?;
+    if cells.len() != 3 || labels.len() < 2 { return None; }
+    let from = concat(b"zghz3",&cells[1])?;
+    let to = concat(b"zghz3",&cells[0])?;
+    let first = own_edit(b"scratch capture",&from,&to)?;
+    control(&mut out,&written,&code,&first,&plain,&wanted,&mut why)?;
+    put(&mut out,b",");
+    if labels.len() < 2 { return None; }
+    let here = concat(b"goto ",&labels[0])?;
+    let there = concat(b"goto ",&labels[1])?;
+    let second = own_edit(b"return bypass",&here,&there)?;
+    control(&mut out,&written,&code,&second,&plain,&wanted,&mut why)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn hashes(out: &mut Writer, t: &Table) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() || i >= t.texts.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&t.names[i])?;
+        let hash = std::sha256::hex(&t.texts[i]);
+        put(&mut out,b":\"");
+        put(&mut out,&hash);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn cells_json(out: &mut Writer, slots: &Table) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..slots.names.len() {
+        if i >= slots.names.len() || i >= slots.texts.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&slots.names[i])?;
+        put(&mut out,b":[");
+        let cells = std::byte_fields::split_words(&slots.texts[i])?;
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            quoted(&mut out,&cells[j])?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn project(written: &Table, code: &Table, answers: &[u8], runtime: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&answers)?;
+    let first = answer(&doc,0)?;
+    let left = source(&written,&first,&mut why)?;
+    let second = answer(&doc,1)?;
+    let mut slots = table();
+    let right = compiled(&code,&second,&mut slots,&mut why)?;
+    if !equal(&left,&right) { no(&mut why,b"register reader programs disagree")?; }
+    callers(&written,&code,&slots,&mut why)?;
+    let rows = controls(&written,&code,&doc,&left,&mut why)?;
+    let library = std::json_text::compact(&runtime)?;
+    if equal(&library,b"null") { no(&mut why,b"invalid Arm register path")?; }
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":");
+    put(&mut out,&left);
+    put(&mut out,b",\"generated\":");
+    put(&mut out,&right);
+    put(&mut out,b",\"sites\":");
+    let sites = catalog::fields()?;
+    put(&mut out,&sites);
+    put(&mut out,b",\"scratch\":");
+    cells_json(&mut out,&slots)?;
+    put(&mut out,b",\"controls\":");
+    put(&mut out,&rows);
+    put(&mut out,b",\"runtime\":");
+    put(&mut out,&library);
+    put(&mut out,b",\"source_sha256\":");
+    hashes(&mut out,&written)?;
+    put(&mut out,b",\"generated_sha256\":");
+    hashes(&mut out,&code)?;
+    put(&mut out,b"}");
+    let whole = finish(out)?;
+    let sorted = std::json_order::sorted_ascii(&whole)?;
+    if sorted.len() == 0 { return None; }
+    Some(sorted)
+}
+
+pub fn trials(written: &Table, code: &Table, answers: &[u8], edits: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let given = std::json_text::compact(&answers)?;
+    let first = answer(&given,0)?;
+    let wanted = source(&written,&first,&mut why)?;
+    let doc = std::json_text::compact(&edits)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut next = 2usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let e = edit(&doc,rows[i])?;
+        if !fits(&written,&code,&e) { put(&mut out,b"\"missing\""); continue; }
+        let mode = asks(&e)?;
+        let place = if !mode { if e.c { 1usize } else { 0usize } } else { next };
+        if mode && next < 1000000 { next += 1; }
+        let asked = answer(&given,place)?;
+        let mut own: Vec<u8> = vec_new();
+        let kind = outcome(&written,&code,&e,&asked,&wanted,&mut own)?;
+        if kind == 1 { put(&mut out,b"\"same\""); }
+        else if kind == 2 { put(&mut out,b"\"different\""); }
+        else {
+            put(&mut out,b"[");
+            quoted(&mut out,&own)?;
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]");
+    let whole = finish(out)?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}

@@ -1,0 +1,228 @@
+// Audit the axiom boundary of a canonical Lean 4.36.0 export. Always
+// regenerate with the pinned exporter, compare against the supplied bytes
+// and replay the same file in the empty kernel. This scan alone proves
+// neither typing nor the meaning of the requested theorem's statement.
+mod digest;
+
+const ARTIN: u8 = 1;
+const EULER: u8 = 2;
+const NORM: u8 = 3;
+
+#[derive(Copy)]
+struct State {
+    mode: u8,
+    names: usize,
+    outer: usize,
+    inner: usize,
+    target: usize,
+    proved: bool,
+}
+
+fn start(mode: u8) -> State {
+    State { mode: mode, names: 39, outer: 0, inner: 0, target: 0, proved: false }
+}
+
+#[derive(Copy)]
+struct Position { at: usize }
+
+fn begins(s: &[u8], text: &[u8]) -> bool {
+    if s.len() < text.len() { return false; }
+    for i in 0usize..text.len() {
+        if s[i] != text[i] { return false; }
+    }
+    true
+}
+
+fn same(s: &[u8], text: &[u8]) -> bool {
+    s.len() == text.len() && begins(&s, &text)
+}
+
+fn consume(s: &[u8], p: &mut Position, text: &[u8]) -> bool {
+    if !begins(&s[p.at..s.len()], &text) { return false; }
+    p.at += text.len();
+    true
+}
+
+fn numeral(s: &[u8], p: &mut Position) -> Option<usize> {
+    let first = p.at;
+    let mut n = 0usize;
+    while p.at < s.len() && s[p.at] >= 48 && s[p.at] <= 57 {
+        if p.at-first >= 16 || (n == 0 && p.at != first) { return None; }
+        n = n*10+((s[p.at]-48) as usize);
+        p.at += 1;
+    }
+    if p.at == first { return None; }
+    Some(n)
+}
+
+// Name components have separate numeric identifiers. Recognize only
+// the exact namespace chain, never a suffix, substring or string literal.
+fn name(s: &[u8], state: &mut State) -> Option<()> {
+    let mut p = Position { at: 6 };
+    let id = numeral(&s, &mut p)?;
+    if id != state.names+1 { return None; }
+    state.names = id;
+    if consume(&s, &mut p, b",\"num\":{") { return Some(()); }
+    if !consume(&s, &mut p, b",\"str\":{\"pre\":") { return None; }
+    let parent = numeral(&s, &mut p)?;
+    if parent >= id || !consume(&s, &mut p, b",\"str\":\"") { return None; }
+    if parent == 0 {
+        if (state.mode == EULER && same(&s[p.at..s.len()], b"PowerSeries\"}}"))
+            || (state.mode != EULER && same(&s[p.at..s.len()], b"Makoto\"}}")) {
+            if state.outer != 0 { return None; }
+            state.outer = id;
+        }
+    } else if state.mode == EULER && parent == state.outer && same(&s[p.at..s.len()], b"WithPiTopology\"}}") {
+        if state.inner != 0 { return None; }
+        state.inner = id;
+    } else if (state.mode == EULER && parent == state.inner && same(&s[p.at..s.len()], b"hasProd_one_sub_X_pow\"}}"))
+        || (state.mode == ARTIN && parent == state.outer && same(&s[p.at..s.len()], b"unramifiedArtin\"}}"))
+        || (state.mode == NORM && parent == state.outer && same(&s[p.at..s.len()], b"unramifiedArtinNorm\"}}")) {
+        if state.target != 0 { return None; }
+        state.target = id;
+    }
+    Some(())
+}
+
+fn root(s: &[u8], id: usize) -> Option<()> {
+    let mut p = Position { at: 0 };
+    if !consume(&s, &mut p, b"{\"thm\":{\"all\":[") { return None; }
+    let first = numeral(&s, &mut p)?;
+    if first != id || !consume(&s, &mut p, b"],\"levelParams\":[") { return None; }
+    if !consume(&s, &mut p, b"]") {
+        while p.at < s.len() {
+            let level = numeral(&s, &mut p)?;
+            if level == 0 { return None; }
+            if consume(&s, &mut p, b"]") { break; }
+            if !consume(&s, &mut p, b",") { return None; }
+        }
+    }
+    if !consume(&s, &mut p, b",\"name\":") { return None; }
+    let actual = numeral(&s, &mut p)?;
+    if actual != id || !consume(&s, &mut p, b",\"type\":") { return None; }
+    let ty = numeral(&s, &mut p)?;
+    if !consume(&s, &mut p, b",\"value\":") { return None; }
+    let value = numeral(&s, &mut p)?;
+    if !same(&s[p.at..s.len()], b"}}") { return None; }
+    Some(())
+}
+
+// Only the pinned prefix may introduce axioms and quotient primitives.
+// Large inductive or literal records need only their leading tag here.
+// The kernel reader is responsible for the complete JSON and term graph.
+fn record(s: &[u8], state: &mut State) -> bool {
+    if state.proved || s.len() < 7 || s[0] != 123 || s[1] != 34 { return false; }
+    if s[2] == 97 { return begins(&s, b"{\"app\":"); }
+    if s[2] == 105 {
+        if begins(&s, b"{\"in\":") { return name(&s, &mut state) != None; }
+        return begins(&s, b"{\"ie\":") || begins(&s, b"{\"il\":") || begins(&s, b"{\"inductive\":");
+    }
+    if begins(&s, b"{\"thm\":") {
+        if state.target != 0 && s.len() < 512 && root(&s, state.target) != None {
+            state.proved = true;
+        }
+        return true;
+    }
+    begins(&s, b"{\"const\":") || begins(&s, b"{\"forallE\":") || begins(&s, b"{\"bvar\":")
+        || begins(&s, b"{\"def\":") || begins(&s, b"{\"opaque\":")
+}
+
+// leanexport Init -- propext Classical.choice Quot.sound
+// All 225 rows, including the header, primitive types, levels, generated
+// recursors and names, must occur byte-for-byte before any other records.
+fn foundation(fd: i64) -> bool uses fs {
+    let mut prefix = [0u8; 13039];
+    let mut n = 0usize;
+    while n < prefix.len() {
+        let got = os_read(fd, &mut prefix, n, 13039-n);
+        if got <= 0 { return false; }
+        n += got as usize;
+    }
+    digest::digest_matches(&prefix, b"c8c338ce27feb33493d5875c81db166175eaa4689a27cca4e94912a05a62f004")
+}
+
+fn audit(fd: i64, mode: u8) -> bool uses fs {
+    if !foundation(fd) { return false; }
+    let mut state = start(mode);
+    let mut block = [0u8; 32768];
+    let mut head = [0u8; 512];
+    let mut saved = 0usize;
+    while true {
+        let got = os_read(fd, &mut block, 0, 32768);
+        if got < 0 { return false; }
+        if got == 0 { return saved == 0 && state.proved; }
+        let n = got as usize;
+        let mut pos = 0usize;
+        while pos < n {
+            let first = pos;
+            while pos < n && block[pos] != 10 { pos += 1; }
+            if saved == 0 && pos < n {
+                if !record(&block[first..pos], &mut state) { return false; }
+            } else {
+                let mut len = pos-first;
+                if len > 512-saved { len = 512-saved; }
+                for j in 0usize..len { head[saved+j] = block[first+j]; }
+                saved += len;
+                if pos < n {
+                    if !record(&head[0..saved], &mut state) { return false; }
+                    saved = 0;
+                }
+            }
+            pos += 1;
+        }
+    }
+    false
+}
+
+fn main() -> u8 uses env, fs, io {
+    let mut arg = [0u8; 8];
+    let mut path = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(2, &mut path);
+    let len = os_arg(1, &mut arg);
+    let mut mode = 0u8;
+    if len == 5 && same(&arg[0..5], b"artin") { mode = ARTIN; }
+    if len == 5 && same(&arg[0..5], b"euler") { mode = EULER; }
+    if len == 4 && same(&arg[0..4], b"norm") { mode = NORM; }
+    if n <= 0 || os_arg(3, &mut extra) != -2 || mode == 0 {
+        eprint_bytes(b"usage: closure (artin|norm|euler) FILE.ndjson\n");
+        return 2;
+    }
+    let fd = os_open(&path, n as usize, 0);
+    if fd < 0 { return 1; }
+    let ok = audit(fd, mode);
+    if os_close(fd) != 0 || !ok {
+        eprint_bytes(b"Invalid export, unexpected axiom or missing theorem\n");
+        return 1;
+    }
+    print_str("Axiom prefix and theorem name accepted. Kernel replay required.\n");
+    0
+}
+
+#[test]
+fn exact_name() {
+    let mut state = start(ARTIN);
+    assert record(b"{\"in\":40,\"str\":{\"pre\":0,\"str\":\"Makoto\"}}", &mut state);
+    assert record(b"{\"in\":41,\"str\":{\"pre\":0,\"str\":\"unramifiedArtin\"}}", &mut state);
+    assert state.target == 0;
+    assert record(b"{\"in\":42,\"str\":{\"pre\":40,\"str\":\"unramifiedArtin\"}}", &mut state);
+    assert !record(b"{\"axiom\":{\"name\":42,\"type\":2}}", &mut state);
+    assert record(b"{\"thm\":{\"all\":[41],\"levelParams\":[],\"name\":41,\"type\":4,\"value\":5}}", &mut state);
+    assert !state.proved;
+    assert record(b"{\"thm\":{\"all\":[42],\"levelParams\":[1,2],\"name\":42,\"type\":4,\"value\":5}}", &mut state);
+    assert state.proved;
+    assert !record(b"{\"ie\":9,\"sort\":0}", &mut state);
+}
+
+#[test]
+fn separate_theorems() {
+    let mut state = start(NORM);
+    assert record(b"{\"in\":40,\"str\":{\"pre\":0,\"str\":\"Makoto\"}}", &mut state);
+    assert record(b"{\"in\":41,\"str\":{\"pre\":40,\"str\":\"unramifiedArtin\"}}", &mut state);
+    assert state.target == 0;
+    assert record(b"{\"in\":42,\"str\":{\"pre\":40,\"str\":\"unramifiedArtinNorm\"}}", &mut state);
+    assert state.target == 42;
+    assert !record(b"{\"axiom\":{\"name\":101,\"type\":4}}", &mut state);
+    assert root(b"{\"thm\":{\"all\":[42],\"levelParams\":[],\"name\":41,\"type\":4,\"value\":5}}", 42) == None;
+    assert root(b"{\"thm\":{\"all\":[42],\"levelParams\":[],\"name\":42,\"type\":4}}", 42) == None;
+}

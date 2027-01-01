@@ -1,0 +1,335 @@
+// Recognize both generated registration functions in dependent.c.
+// In rows mode return the eleven unescaped C literals in their call
+// order for direct comparison with the Makoto source literals.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use prooflex::same;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::define;
+use cpattern::eat;
+use cpattern::function;
+use cpattern::gap;
+use cpattern::keep;
+use cpattern::lex;
+use cpattern::line;
+use cpattern::number;
+use cpattern::once;
+use cpattern::pass;
+use cpattern::shape;
+use cpattern::hygiene;
+
+struct Table {
+    cursor: usize, used: usize, globals: usize, mode: usize, depth: usize,
+    end: bool, empty: usize, synth: usize, reserve: usize, rule: usize,
+    from: [usize;11], to: [usize;11],
+}
+struct Headers { proto: [usize;5], body: [usize;5] }
+// Slots 250 through 254 are outside the temporary and record ranges.
+fn role(token: &[u8]) -> usize {
+    if function(&token,b"_parse") { return 0; }
+    if function(&token,b"_synth") { return 1; }
+    if function(&token,b"_sort_of") { return 2; }
+    if function(&token,b"_telescope") { return 3; }
+    if function(&token,b"_primitives") { return 4; }
+    5
+}
+fn reference(s: &[u8], p: &mut Scan, n: &Names, k: usize) -> bool {
+    match lex(&s,&mut p) {
+        Some(i) => { return n.end[k] != 0 && same(&s[i..p.at],&s[n.at[k]..n.end[k]]); },
+        None => { return false; },
+    }
+}
+// Require a unique spelling at all calls, a prototype and a definition
+// per function. The only calls to telescope are the eleven in primitives.
+fn locate(s: &[u8], n: &mut Names, h: &mut Headers) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut cond = 0usize;
+    let mut start = 0usize;
+    let mut fresh = true;
+    let mut calls = 0usize;
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 {
+            let mut w = Scan { at: p.at };
+            if eat(&s,&mut w,&mut n,b"#endif") {
+                if cond == 0 { return None; }
+                cond -= 1;
+            } else if eat(&s,&mut w,&mut n,b"#if") || eat(&s,&mut w,&mut n,b"#ifdef")
+                || eat(&s,&mut w,&mut n,b"#ifndef") { cond += 1; }
+            pass(&s,&mut p)?;
+        } else {
+            let i = lex(&s,&mut p)?;
+            if fresh { start = i; }
+            let r = role(&s[i..p.at]);
+            if r < 5 {
+                let k = 250+r;
+                if n.end[k] == 0 {
+                    n.at[k] = i;
+                    n.end[k] = p.at;
+                } else if !same(&s[i..p.at],&s[n.at[k]..n.end[k]]) { return None; }
+                if depth == 0 {
+                    if cond != 0 || start == 0 { return None; }
+                    if h.proto[r] == 0 { h.proto[r] = start; }
+                    else if h.body[r] == 0 { h.body[r] = start; }
+                    else { return None; }
+                } else if r == 3 { calls += 1; }
+            }
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+            fresh = depth == 0 && (s[i] == 59 || s[i] == 125);
+        }
+    }
+    if depth != 0 || cond != 0 || calls != 11 { return None; }
+    Some(())
+}
+fn signature(s: &[u8], n: &mut Names, a: &mut Spans, i: usize, start: usize, proto: bool) -> Option<usize> {
+    let mut p = Scan { at: start };
+    if i < 3 {
+        if !eat(&s,&mut p,&mut n,b"m_opt_usize") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"m_opt_unit") { return None; }
+    if !reference(&s,&mut p,&n,250+i) { return None; }
+    if i == 0 {
+        if !eat(&s,&mut p,&mut n,b"(m_slice v_s,Rreader *v_p,Rarena *v_a,m_usize v_mode,m_usize v_depth)") { return None; }
+    } else if i == 1 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_t,m_usize v_depth)") { return None; }
+    } else if i == 2 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_ty)") { return None; }
+    } else if i == 3 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_slice v_s)") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"(Rarena *v_a)") { return None; }
+    if proto {
+        if !eat(&s,&mut p,&mut n,b";") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"{") { return None; }
+    keep(&mut a,start,p.at)?;
+    Some(p.at)
+}
+// initread separately checks the two slot operations. Check the exact
+// layouts, operation signatures and cleanup of the local Reader here.
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint8_t m_u8;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {const m_u8 *data; m_usize len;} m_slice;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_bool some; m_u8 value;} m_opt_unit;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_bool some; m_usize value;} m_opt_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_usize *data; m_usize len,cap;} m_slots;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_slots field_data; m_slots field_buckets; m_slots field_rules; m_usize field_fresh; m_usize field_budget; m_usize field_want; m_usize field_got; m_usize field_site;} Rarena;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_usize field_cursor; m_slots field_names; m_usize field_used; m_usize field_globals; m_usize field_declarations; m_usize field_proofs; m_usize field_checks; m_usize field_offset; m_usize field_limit;} Rreader;")?;
+    once(&s,&mut n,&mut a,b"static m_bool f_slot_vec_try_reserve(m_slots *v,m_usize n){")?;
+    once(&s,&mut n,&mut a,b"static void f_slot_vec_push(m_slots *v,m_usize x){")?;
+    once(&s,&mut n,&mut a,b"static void Xclear(Rreader *p,m_bool capture){{m_slots *v=&p->field_names;if(capture){m_words copy=saved64(WORDS(*v));v->data=(m_u64 *)copy.data;v->cap=v->len;}else{free(v->data);*v=(m_slots){0};}}}")?;
+    Some(())
+}
+fn small(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let k = number(&s,&mut p,b"ULL")?;
+    if k > 6 { return None; }
+    Some(k)
+}
+fn parse_call(s: &[u8], p: &mut Scan, n: &mut Names, t: &mut Table) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; Rreader D1 = (Rreader){0}; m_usize D2 =") { return None; }
+    t.cursor = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T1.field_cursor = T2; m_slots D3 = {0}; T1.field_names = T3; m_usize D4 =") { return None; }
+    t.used = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T1.field_used = T4; m_usize D5 =") { return None; }
+    t.globals = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T1.field_globals = T5; m_usize D6 = 0ULL; T1.field_declarations = T6;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D7 = 0ULL; T1.field_proofs = T7; m_usize D8 = 0ULL; T1.field_checks = T8;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D9 = 0ULL; T1.field_offset = T9; m_usize D10 = 0ULL; T1.field_limit = T10;")
+        || !eat(&s,&mut p,&mut n,b"Rreader v_p = T1; m_slice D11 = v_s; Rreader *D12 = &v_p; Rarena *D13 = v_a; m_usize D14 =") {
+        return None;
+    }
+    t.mode = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D15 =") { return None; }
+    t.depth = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D16 =") || !reference(&s,&mut p,&n,250)
+        || !eat(&s,&mut p,&mut n,b"(T11,T12,T13,T14,T15); if(!T16.some){ Xclear(&v_p,0); return (m_opt_unit){0}; }")
+        || !eat(&s,&mut p,&mut n,b"m_usize v_ty = T16.value; m_usize D17 = v_p.field_cursor; m_usize D18 = v_s.len;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D19 = (m_int)T17") { return None; }
+    t.end = eat(&s,&mut p,&mut n,b"!=");
+    if !t.end && !eat(&s,&mut p,&mut n,b"==") { return None; }
+    if !eat(&s,&mut p,&mut n,b"(m_int)T18; m_bool D20 = T19; if (!T20) { m_usize D21 = v_p.field_used; m_usize D22 =") {
+        return None;
+    }
+    t.empty = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D23 = (m_int)T21!=(m_int)T22; T20 = T23; }")
+        || !eat(&s,&mut p,&mut n,b"if (T20) { m_opt_unit D24 = (m_opt_unit){0}; Xclear(&v_p,0); return T24; } else { }") {
+        return None;
+    }
+    Some(())
+}
+fn register(s: &[u8], p: &mut Scan, n: &mut Names, t: &mut Table) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena *D25 = v_a; m_usize D26 = v_ty; m_usize D27 =") { return None; }
+    t.synth = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D28 =") || !reference(&s,&mut p,&n,251)
+        || !eat(&s,&mut p,&mut n,b"(T25,T26,T27); if(!T28.some){ Xclear(&v_p,0); return (m_opt_unit){0}; }")
+        || !eat(&s,&mut p,&mut n,b"m_usize v_inferred = T28.value; Rarena *D29 = v_a; m_usize D30 = v_inferred;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_usize D31 =") || !reference(&s,&mut p,&n,252)
+        || !eat(&s,&mut p,&mut n,b"(T29,T30); if(!T31.some){ Xclear(&v_p,0); return (m_opt_unit){0}; }")
+        || !eat(&s,&mut p,&mut n,b"m_usize v_universe = T31.value; m_slots *D32 = &v_a->field_rules; m_usize D33 =") {
+        return None;
+    }
+    t.reserve = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D34 = f_slot_vec_try_reserve(T32,T33); m_bool D35 = !T34;")
+        || !eat(&s,&mut p,&mut n,b"if (T35) { m_opt_unit D36 = (m_opt_unit){0}; Xclear(&v_p,0); return T36; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_slots *D37 = &v_a->field_rules; m_usize D38 =") { return None; }
+    if eat(&s,&mut p,&mut n,b"v_ty") { t.rule = 0; }
+    else if eat(&s,&mut p,&mut n,b"v_inferred") { t.rule = 1; }
+    else if eat(&s,&mut p,&mut n,b"v_universe") { t.rule = 2; }
+    else { return None; }
+    if !eat(&s,&mut p,&mut n,b"; f_slot_vec_push(T37,T38); m_opt_unit D39 = {.some=1}; Xclear(&v_p,0); return T39; }") {
+        return None;
+    }
+    Some(())
+}
+
+fn temporary(s: &[u8], p: &mut Scan, n: &mut Names, k: usize) -> bool {
+    match lex(&s,&mut p) {
+        Some(i) => { return define(&s,&mut n,k,i,p.at); },
+        None => { return false; },
+    }
+}
+// Raw printable bytes only, so the row bytes coincide with the C value.
+// Concatenated literals, escape sequences and embedded newlines fail.
+fn literal(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = lex(&s,&mut p)?;
+    if s[i] != 34 || p.at < i+3 { return None; }
+    for j in i+1..p.at-1 {
+        if s[j] < 32 || s[j] > 126 || s[j] == 92 { return None; }
+    }
+    Some(i+1)
+}
+fn primitives(s: &[u8], p: &mut Scan, n: &mut Names, t: &mut Table) -> Option<()> {
+    for j in 0usize..240 { n.end[j] = 0; }
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a;") { return None; }
+    for i in 0usize..11 {
+        let k = i*3;
+        if !eat(&s,&mut p,&mut n,b"Rarena *") || !temporary(&s,&mut p,&mut n,k)
+            || !eat(&s,&mut p,&mut n,b"= v_a; m_slice") || !temporary(&s,&mut p,&mut n,k+1)
+            || !eat(&s,&mut p,&mut n,b"= LIT(") { return None; }
+        let start = literal(&s,&mut p)?;
+        t.from[i] = start;
+        t.to[i] = p.at-1;
+        if !eat(&s,&mut p,&mut n,b"); m_opt_unit") || !temporary(&s,&mut p,&mut n,k+2)
+            || !eat(&s,&mut p,&mut n,b"=") || !reference(&s,&mut p,&n,253)
+            || !eat(&s,&mut p,&mut n,b"(") || !reference(&s,&mut p,&n,k)
+            || !eat(&s,&mut p,&mut n,b",") || !reference(&s,&mut p,&n,k+1)
+            || !eat(&s,&mut p,&mut n,b");") { return None; }
+        if i < 10 {
+            if !eat(&s,&mut p,&mut n,b"if(!") || !reference(&s,&mut p,&n,k+2)
+                || !eat(&s,&mut p,&mut n,b".some){return (m_opt_unit){0};}") { return None; }
+        } else if !eat(&s,&mut p,&mut n,b"return") || !reference(&s,&mut p,&n,k+2)
+            || !eat(&s,&mut p,&mut n,b"; }") { return None; }
+    }
+    Some(())
+}
+fn read(s: &[u8], t: &mut Table) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    let mut h = Headers { proto: [0usize;5], body: [0usize;5] };
+    locate(&s,&mut n,&mut h)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    keep(&mut a,file.words,line(&s,file.words))?;
+    for j in 0usize..5 {
+        if h.proto[j] == 0 || h.proto[j] >= h.body[j] { return None; }
+        signature(&s,&mut n,&mut a,j,h.proto[j],true)?;
+        let body = signature(&s,&mut n,&mut a,j,h.body[j],false)?;
+        h.body[j] = body;
+    }
+    if h.body[3] >= h.body[4] { return None; }
+    let first = a.count;
+    runtime(&s,&mut n,&mut a)?;
+    for j in first..a.count { if a.to[j] > h.body[3] { return None; } }
+    if file.literal >= h.body[4] || file.words >= h.body[3] { return None; }
+    let mut p = Scan { at: h.body[3] };
+    parse_call(&s,&mut p,&mut n,&mut t)?;
+    register(&s,&mut p,&mut n,&mut t)?;
+    keep(&mut a,h.body[3],p.at)?;
+    p.at = h.body[4];
+    primitives(&s,&mut p,&mut n,&mut t)?;
+    keep(&mut a,h.body[4],p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+fn value(name: &[u8], k: usize) uses io {
+    print_str("(def Lt"); print_bytes(&name); print_str(" BiI ");
+    if k == 0 { print_str("BiZ"); }
+    else { print_str("Pk"); print_uint(k as u64); }
+    print_str(")\n");
+}
+fn emit(t: &Table) uses io {
+    value(b"Cursor",t.cursor);
+    value(b"Used",t.used);
+    value(b"Globals",t.globals);
+    value(b"Mode",t.mode);
+    value(b"Depth",t.depth);
+    print_str("(def LtEnd (-> BiI BiI Prop) ");
+    if t.end { print_str("BiEq)\n"); } else { print_str("BiNe)\n"); }
+    value(b"Empty",t.empty);
+    value(b"Synth",t.synth);
+    value(b"Reserve",t.reserve);
+    print_str("(def LtRule (-> MsWord MsWord MsWord MsWord) (fn ty MsWord inferred MsWord univ MsWord ");
+    if t.rule == 0 { print_str("ty"); }
+    else if t.rule == 1 { print_str("inferred"); }
+    else { print_str("univ"); }
+    print_str("))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;8];
+    let len = os_arg(1,&mut option);
+    let rows = len == 4 && same(&option[0..4],b"rows");
+    if (!rows && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut t = Table { cursor: 0, used: 0, globals: 0, mode: 0, depth: 0,
+        end: false, empty: 0, synth: 0, reserve: 0, rule: 0, from: [0usize;11], to: [0usize;11] };
+    if read(&s,&mut t) == None { return 1; }
+    if rows {
+        for i in 0usize..11 {
+            print_bytes(&s[t.from[i]..t.to[i]]);
+            print_str("\n");
+        }
+    } else { emit(&t); }
+    0
+}
+
+#[test]
+fn literals() {
+    let mut p = Scan { at: 0 };
+    assert literal(b"\"(Pi A Type A)\"",&mut p) == Some(1usize);
+    p.at = 0;
+    assert literal(b"\"A\\012B\"",&mut p) == None;
+    p.at = 0;
+    assert literal(b"\"\"",&mut p) == None;
+    p.at = 0;
+    assert literal(b"no_quotes",&mut p) == None;
+}
+#[test]
+fn locals() {
+    let s = b"t1_2 t3_4 t1_2 t1_2";
+    let mut p = Scan { at: 0 };
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    assert temporary(&s,&mut p,&mut n,0);
+    assert temporary(&s,&mut p,&mut n,1);
+    assert !temporary(&s,&mut p,&mut n,2);
+    assert !reference(&s,&mut p,&n,1);
+    assert role(b"f_23_telescope") == 3 && role(b"f_23_primitives") == 4;
+    assert role(b"f_23_primitive") == 5 && role(b"f_parse") == 5;
+}

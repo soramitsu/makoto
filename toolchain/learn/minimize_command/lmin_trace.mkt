@@ -1,0 +1,394 @@
+// Why a saved search cannot be continued. The session reads the file again
+// and checks it on its own before it uses a measurement. It only says no.
+// This module finds the first reason, in the order and the words of the
+// command. A file that passes here and not there is still refused.
+//
+// Interface
+//   Identity, identity()              what the measurements belong to
+//   check(b, rows, me, path, best, problem)
+//                                     `best` receives the least saved output
+//                                     that lies in the domain, or stays empty
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::kind;
+use domain::Axis;
+use lmin_rows::Domain;
+
+const MOST_BYTES: usize = 1073741824;
+const FIELDS: [u8; 90] = b"schema item teacher_model input_types output_type guide domain observations outside_domain";
+
+pub struct Identity { pub item: Vec<u8>, pub model: Vec<u8>, pub inputs: List, pub output: Vec<u8>, pub domain: Vec<u8> }
+
+pub fn identity() -> Identity uses alloc {
+    let inputs = cert_text::list();
+    Identity { item: vec_new(), model: vec_new(), inputs: inputs, output: vec_new(), domain: vec_new() }
+}
+
+// The bounds of a saved box are passed beside this record.
+struct Saved { boxed: bool, rows: u64, best: Option<BigInt> }
+
+fn say(problem: &mut Vec<u8>, words: &[u8], a: &[u8], b: &[u8]) -> bool uses alloc {
+    let why = fill(&words,&a,&b,b"");
+    put(&mut problem,&why);
+    false
+}
+
+fn unknown(d: &Doc, n: usize, known: &[u8]) -> Vec<u8> uses alloc {
+    let all = cert_value::last_members(&d,n);
+    for i in 0usize..all.len() {
+        let name = cert_value::key(&d,all[i]);
+        match cert_text::word_index(&known,&name) { Some(_) => {}, None => { return name; }, }
+    }
+    vec_new()
+}
+
+// The last member of a name, as every reader of JSON sees it.
+fn member(d: &Doc, n: usize, name: &[u8]) -> usize {
+    if n == NONE || kind(&d,n) != cert_value::TABLE { return NONE; }
+    let mut found = NONE;
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        if cert_value::key_is(&d,c,&name) { found = c; }
+        c = cert_value::next(&d,c);
+    }
+    found
+}
+
+fn is_text(d: &Doc, n: usize) -> bool { n != NONE && kind(&d,n) == cert_value::STRING }
+
+// A plain decimal has no plus sign and no leading zeros.
+fn number(d: &Doc, n: usize) -> Option<BigInt> uses alloc {
+    if !is_text(&d,n) { return None; }
+    let digits = cert_value::text(&d,n);
+    saved::decimal(&digits)
+}
+
+fn numbers(d: &Doc, n: usize, out: &mut Vec<BigInt>) -> bool uses alloc {
+    if n == NONE || kind(&d,n) != cert_value::ARRAY { return false; }
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        match number(&d,c) { Some(x) => { lmin_rows::keep(&mut out,x); }, None => { return false; }, }
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+fn intervals(d: &Doc, n: usize, out: &mut Vec<Axis>) -> bool uses alloc {
+    let min = member(&d,n,b"min");
+    let max = member(&d,n,b"max");
+    if min == NONE || max == NONE || kind(&d,min) != cert_value::ARRAY || kind(&d,max) != cert_value::ARRAY { return false; }
+    let count = cert_value::size(&d,min);
+    if count == 0 || cert_value::size(&d,max) != count { return false; }
+    let mut lo = cert_value::first(&d,min);
+    let mut hi = cert_value::first(&d,max);
+    while lo != NONE {
+        let mut a = Axis { lo: 0, hi: 0, lower: kind(&d,lo) != cert_value::NULL, upper: kind(&d,hi) != cert_value::NULL };
+        if a.lower { match number(&d,lo) { Some(x) => { a.lo = x; }, None => { return false; }, } }
+        if a.upper { match number(&d,hi) { Some(x) => { a.hi = x; }, None => { return false; }, } }
+        if a.lower && a.upper && a.lo > a.hi { return false; }
+        let room = vec_try_reserve(&mut out,1);
+        assert room;
+        vec_push(&mut out,a);
+        lo = cert_value::next(&d,lo);
+        hi = cert_value::next(&d,hi);
+    }
+    true
+}
+
+fn inside(bounds: &[Axis], x: &[BigInt]) -> bool {
+    if x.len() != bounds.len() { return false; }
+    for i in 0usize..x.len() { let a = bounds[i]; if !saved::within(&a,x[i]) { return false; } }
+    true
+}
+
+fn invalid(problem: &mut Vec<u8>, name: &[u8]) -> bool uses alloc { say(&mut problem,b"invalid `{}`",&name,b"") }
+
+// The members before the rows, in the order in which they are read.
+fn head(d: &Doc, root: usize, s: &mut Saved, bounds: &mut Vec<Axis>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if kind(&d,root) != cert_value::TABLE { return say(&mut problem,b"not a saved search",b"",b""); }
+    let schema = member(&d,root,b"schema");
+    if !is_text(&d,schema) || !cert_value::text_is(&d,schema,b"makoto.learn.observations.v1") {
+        return say(&mut problem,b"expected the schema makoto.learn.observations.v1",b"",b"");
+    }
+    let other = unknown(&d,root,&FIELDS);
+    if other.len() > 0 { return say(&mut problem,b"unknown field `{}`",&other,b""); }
+    let guide = member(&d,root,b"guide");
+    if guide != NONE && kind(&d,guide) != cert_value::NULL && !is_text(&d,guide) { return invalid(&mut problem,b"guide"); }
+    let domain = member(&d,root,b"domain");
+    let form = member(&d,domain,b"kind");
+    if !is_text(&d,form) { return invalid(&mut problem,b"domain"); }
+    s.boxed = cert_value::text_is(&d,form,b"box");
+    if s.boxed { if !intervals(&d,domain,&mut bounds) { return invalid(&mut problem,b"domain"); } }
+    else {
+        match lmin_json::unsigned(&d,member(&d,domain,b"rows")) { Some(n) => { s.rows = n; }, None => { return invalid(&mut problem,b"domain"); }, }
+        if !is_text(&d,member(&d,domain,b"digest")) { return invalid(&mut problem,b"domain"); }
+    }
+    if !is_text(&d,member(&d,root,b"item")) { return invalid(&mut problem,b"item"); }
+    if !is_text(&d,member(&d,root,b"teacher_model")) { return invalid(&mut problem,b"teacher_model"); }
+    let inputs = member(&d,root,b"input_types");
+    if inputs == NONE || kind(&d,inputs) != cert_value::ARRAY { return invalid(&mut problem,b"input_types"); }
+    let mut c = cert_value::first(&d,inputs);
+    while c != NONE { if !is_text(&d,c) { return invalid(&mut problem,b"input_types"); } c = cert_value::next(&d,c); }
+    if !is_text(&d,member(&d,root,b"output_type")) { return invalid(&mut problem,b"output_type"); }
+    true
+}
+
+// One row without a look at the earlier ones. `key` identifies its input.
+fn row(d: &Doc, n: usize, s: &Saved, bounds: &[Axis], within: bool, key: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if kind(&d,n) != cert_value::TABLE { return say(&mut problem,b"expected an object",b"",b""); }
+    let other = unknown(&d,n,b"index input value");
+    if other.len() > 0 { return say(&mut problem,b"unknown field `{}`",&other,b""); }
+    if number(&d,member(&d,n,b"value")) == None { return say(&mut problem,b"the value needs a plain decimal string",b"",b""); }
+    let input = member(&d,n,b"input");
+    let mut x: Vec<BigInt> = vec_new();
+    if input != NONE && !numbers(&d,input,&mut x) { return say(&mut problem,b"the input needs plain decimal strings",b"",b""); }
+    let index = member(&d,n,b"index");
+    let at = lmin_json::unsigned(&d,index);
+    if index != NONE && at == None { return say(&mut problem,b"the index needs a nonnegative integer",b"",b""); }
+    if s.boxed {
+        if input == NONE || index != NONE { return say(&mut problem,b"the row does not match the kind of domain",b"",b""); }
+        if x.len() != bounds.len() {
+            let mut count: Vec<u8> = vec_new();
+            cert_text::number(&mut count,bounds.len() as u64);
+            return say(&mut problem,b"expected {} coordinates",&count,b"");
+        }
+        if inside(&bounds,&x) != within {
+            if within { return say(&mut problem,b"the input is outside the saved domain",b"",b""); }
+            return say(&mut problem,b"the input is inside the saved domain",b"",b"");
+        }
+        lmin_json::put_value(&mut key,&d,input);
+        return true;
+    }
+    match at {
+        Some(i) => {
+            if !within { return say(&mut problem,b"the row does not match the kind of domain",b"",b""); }
+            if i >= s.rows { return say(&mut problem,b"the index is outside the pool",b"",b""); }
+            cert_text::number(&mut key,i);
+        },
+        None => { return say(&mut problem,b"the row does not match the kind of domain",b"",b""); },
+    }
+    true
+}
+
+// The least position that repeats an earlier key, or the number of keys.
+fn repeated(keys: &List) -> usize uses alloc {
+    let order = cert_text::order(&keys);
+    let mut first = cert_text::entries(&keys);
+    for i in 1usize..order.len() {
+        if order[i] >= first { continue; }
+        let before = cert_text::entry(&keys,order[i-1]);
+        if cert_text::compare_entry(&keys,order[i],&before) == 0 { first = order[i]; }
+    }
+    first
+}
+
+fn place(problem: &mut Vec<u8>, name: &[u8], i: usize, why: &[u8]) uses alloc {
+    put(&mut problem,&name);
+    put(&mut problem,b" row ");
+    cert_text::number(&mut problem,i as u64);
+    put(&mut problem,b": ");
+    put(&mut problem,&why);
+}
+
+// Read every row up to the first bad one. A repeated input before it is the
+// reason that the reader would have met first.
+fn rows(d: &Doc, root: usize, s: &Saved, bounds: &[Axis], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut keys = cert_text::list();
+    let mut found: Vec<u8> = vec_new();
+    let mut first = 0usize;
+    for part in 0usize..2 {
+        let mut title: Vec<u8> = vec_new();
+        if part == 0 { put(&mut title,b"observations"); } else { put(&mut title,b"outside_domain"); }
+        let list = member(&d,root,&title);
+        if list == NONE || kind(&d,list) != cert_value::ARRAY {
+            if found.len() == 0 { let _bad = invalid(&mut found,&title); }
+            break;
+        }
+        if part == 0 { first = cert_value::size(&d,list); }
+        let mut c = cert_value::first(&d,list);
+        let mut i = 0usize;
+        while c != NONE {
+            let mut key: Vec<u8> = vec_new();
+            let mut why: Vec<u8> = vec_new();
+            if !row(&d,c,&s,&bounds,part == 0,&mut key,&mut why) { place(&mut found,&title,i,&why); break; }
+            cert_text::push(&mut keys,&key);
+            i += 1;
+            c = cert_value::next(&d,c);
+        }
+        if found.len() > 0 { break; }
+    }
+    let again = repeated(&keys);
+    if again < cert_text::entries(&keys) {
+        let why = b"the input was already measured in an earlier row";
+        if again < first { place(&mut problem,b"observations",again,&why); } else { place(&mut problem,b"outside_domain",again-first,&why); }
+        return false;
+    }
+    put(&mut problem,&found);
+    found.len() == 0
+}
+
+fn same_types(d: &Doc, root: usize, me: &Identity) -> bool uses alloc {
+    let list = member(&d,root,b"input_types");
+    if cert_value::size(&d,list) != cert_text::entries(&me.inputs) { return false; }
+    let mut c = cert_value::first(&d,list);
+    let mut i = 0usize;
+    while c != NONE {
+        let words = cert_text::entry(&me.inputs,i);
+        if !cert_value::text_is(&d,c,&words) { return false; }
+        i += 1;
+        c = cert_value::next(&d,c);
+    }
+    cert_value::text_is(&d,member(&d,root,b"output_type"),&me.output)
+}
+
+fn belongs(d: &Doc, root: usize, me: &Identity, problem: &mut Vec<u8>) -> bool uses alloc {
+    let item = member(&d,root,b"item");
+    if !cert_value::text_is(&d,item,&me.item) {
+        let other = cert_value::text(&d,item);
+        return say(&mut problem,b"the saved search measured {}",&other,b"");
+    }
+    if !same_types(&d,root,&me) {
+        let mut list: Vec<u8> = vec_new();
+        let all = member(&d,root,b"input_types");
+        let mut c = cert_value::first(&d,all);
+        while c != NONE {
+            if c != cert_value::first(&d,all) { put(&mut list,b", "); }
+            let words = cert_value::text(&d,c);
+            put(&mut list,&words);
+            c = cert_value::next(&d,c);
+        }
+        let output = cert_value::text(&d,member(&d,root,b"output_type"));
+        return say(&mut problem,b"the saved search has the signature ({}) -> {}",&list,&output);
+    }
+    if !cert_value::text_is(&d,member(&d,root,b"teacher_model"),&me.model) {
+        return say(&mut problem,b"{} has changed since the search was saved",&me.item,b"");
+    }
+    true
+}
+
+// Every saved value has to be one that the function can take or return.
+fn typed(b: &Domain, d: &Doc, root: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut types: Vec<Axis> = vec_new();
+    lmin_rows::ranges(&b,&mut types);
+    let output = b.output;
+    for part in 0usize..2 {
+        let list = if part == 0 { member(&d,root,b"observations") } else { member(&d,root,b"outside_domain") };
+        let mut c = cert_value::first(&d,list);
+        while c != NONE {
+            let mut x: Vec<BigInt> = vec_new();
+            let input = member(&d,c,b"input");
+            let _read = numbers(&d,input,&mut x);
+            let mut good = input == NONE || b.form == lmin_rows::ENCODED || inside(&types,&x);
+            match number(&d,member(&d,c,b"value")) { Some(y) => { if !saved::within(&output,y) { good = false; } }, None => { good = false; }, }
+            if !good { return say(&mut problem,b"a saved measurement does not fit the function's types",b"",b""); }
+            c = cert_value::next(&d,c);
+        }
+    }
+    true
+}
+
+fn fits(b: &Domain, s: &Saved, bounds: &[Axis], problem: &mut Vec<u8>) -> bool uses alloc {
+    if b.form == lmin_rows::ENCODED || !s.boxed { return true; }
+    let mut types: Vec<Axis> = vec_new();
+    lmin_rows::ranges(&b,&mut types);
+    let mut good = types.len() == bounds.len();
+    if good {
+        for i in 0usize..bounds.len() {
+            let axis = types[i];
+            let a = bounds[i];
+            if !saved::fits(&axis,&a) { good = false; }
+        }
+    }
+    if !good { return say(&mut problem,b"the saved domain does not fit the function's types",b"",b""); }
+    true
+}
+
+fn consider(s: &mut Saved, y: Option<BigInt>) {
+    let value = match y { Some(x) => x, None => { return; }, };
+    match s.best { Some(low) => { if low <= value { return; } }, None => {}, }
+    s.best = Some(value);
+}
+
+// The same candidates, and the coordinates that belong to each index.
+fn candidates(b: &Domain, all: &[BigInt], me: &Identity, d: &Doc, root: usize, s: &mut Saved, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut earlier: Vec<u8> = vec_new();
+    lmin_json::put_value(&mut earlier,&d,member(&d,root,b"domain"));
+    if std::byte_index::compare(&earlier,&me.domain) != 0 { return say(&mut problem,b"--inputs differs from the saved candidates",b"",b""); }
+    let list = member(&d,root,b"observations");
+    let mut c = cert_value::first(&d,list);
+    while c != NONE {
+        let mut x: Vec<BigInt> = vec_new();
+        let input = member(&d,c,b"input");
+        let mut good = input == NONE;
+        if b.form == lmin_rows::NUMERIC {
+            good = numbers(&d,input,&mut x) && x.len() == b.width;
+            match lmin_json::unsigned(&d,member(&d,c,b"index")) {
+                Some(i) => {
+                    if i >= b.count as u64 { good = false; }
+                    if good { for j in 0usize..b.width { if all[(i as usize)*b.width+j] != x[j] { good = false; } } }
+                },
+                None => { good = false; },
+            }
+        }
+        if !good { return say(&mut problem,b"a saved input differs from its candidate",b"",b""); }
+        consider(&mut s,number(&d,member(&d,c,b"value")));
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+// New bounds may leave out some saved rows, and may take in others.
+fn divided(b: &Domain, d: &Doc, root: usize, bounds: &[Axis], s: &mut Saved) uses alloc {
+    let mut wanted: Vec<Axis> = vec_new();
+    lmin_rows::limits(&b,&mut wanted);
+    for part in 0usize..2 {
+        let list = if part == 0 { member(&d,root,b"observations") } else { member(&d,root,b"outside_domain") };
+        let mut c = cert_value::first(&d,list);
+        while c != NONE {
+            let mut x: Vec<BigInt> = vec_new();
+            let _read = numbers(&d,member(&d,c,b"input"),&mut x);
+            let chosen = if wanted.len() > 0 { inside(&wanted,&x) } else { inside(&bounds,&x) };
+            if chosen { consider(&mut s,number(&d,member(&d,c,b"value"))); }
+            c = cert_value::next(&d,c);
+        }
+    }
+}
+
+fn parsed(b: &Domain, all: &[BigInt], me: &Identity, d: &Doc, root: usize, path: &[u8], s: &mut Saved, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut good = head(&d,root,&mut s,&mut bounds,&mut why);
+    if good { good = rows(&d,root,&s,&bounds,&mut why); }
+    if !good { return say(&mut problem,b"{}: {}",&path,&why); }
+    if !belongs(&d,root,&me,&mut problem) || !typed(&b,&d,root,&mut problem) || !fits(&b,&s,&bounds,&mut problem) { return false; }
+    if b.form == lmin_rows::BOX {
+        if !s.boxed { return say(&mut problem,b"the saved search needs its --inputs file",b"",b""); }
+        divided(&b,&d,root,&bounds,&mut s);
+        return true;
+    }
+    if s.boxed { return say(&mut problem,b"the saved search did not use --inputs",b"",b""); }
+    candidates(&b,&all,&me,&d,root,&mut s,&mut problem)
+}
+
+pub fn check(b: &Domain, all: &[BigInt], me: &Identity, path: &[u8], best: &mut Vec<BigInt>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let real = lmin_files::actual(&path);
+    let raw = match std::fs::read(&real,MOST_BYTES) {
+        Ok(data) => data,
+        Err(e) => {
+            if e == -27 { return say(&mut problem,b"{}: exceeds 1 GiB",&path,b""); }
+            let words = lmin_json::problem_of(e);
+            return say(&mut problem,b"cannot read {}: {}",&path,&words);
+        },
+    };
+    let mut d = cert_value::new();
+    let mut words: Vec<u8> = vec_new();
+    let root = cert_json::any(&raw,&mut d,&mut words);
+    if words.len() > 0 { return say(&mut problem,b"{}: not a saved search ({})",&path,&words); }
+    let mut s = Saved { boxed: false, rows: 0, best: None };
+    if !parsed(&b,&all,&me,&d,root,&path,&mut s,&mut problem) { return false; }
+    match s.best { Some(y) => { lmin_rows::keep(&mut best,y); }, None => {}, }
+    true
+}

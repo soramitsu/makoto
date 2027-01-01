@@ -1,0 +1,332 @@
+
+// Whole goals through the visitors above, with the premises that were
+// omitted, the signed roots, the dense columns and the verdicts of the
+// audited arithmetic checker. The copy is changed to add these values to
+// the term arena (observer/goal_hooks.json). No term is read from there.
+
+struct Trace { included: Vec<u64>, roots: Vec<u64>, columns: Vec<u64>, positions: Vec<u64>, terms: u64 }
+
+fn see_wrong(reason: &[u8]) -> bool uses io { eprint_bytes(&reason); eprint_bytes(b"\n"); false }
+fn see_equal(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+fn see_part(t: &Terms, from: usize, to: usize) -> Vec<u64> uses alloc { np_goal::duplicate(&t.cells[from..to]) }
+fn see_traced(from: usize, hyps: usize, t: &Terms) -> Trace uses alloc {
+    let mut pos = from+hyps;
+    let included = see_part(&t,from,pos);
+    let n = t.cells[pos] as usize;
+    let roots = see_part(&t,pos+1,pos+1+n);
+    pos += n+1;
+    let m = t.cells[pos] as usize;
+    let columns = see_part(&t,pos+1,pos+1+m);
+    pos += m+1;
+    let positions = see_part(&t,pos,pos+m-1);
+    assert t.cells.len() == pos+m;
+    let out = Trace { included: included, roots: roots, columns: columns, positions: positions, terms: t.cells[pos+m-1] };
+    out
+}
+fn see_flags(v: &[u64]) uses io {
+    print_str("[");
+    for i in 0usize..v.len() { if i > 0 { print_str(","); } see_flag(v[i]); }
+    print_str("]");
+}
+fn see_int(n: u64, t: &mut Terms) -> u64 uses alloc { ob_term::num(n,&mut t) }
+
+fn see_sparse(t: &mut Terms) -> bool uses alloc, io {
+    let xs = ob_term::binder(b"xs",&mut t);
+    let n = ob_term::binder(b"n",&mut t);
+    let u = ob_term::binder(b"unused",&mut t);
+    let v = ob_term::binder(b"unused",&mut t);
+    let no = ob_term::no(&mut t);
+    let mut g = np_goal::new_goal(no);
+    let list = see_list(&mut t);
+    np_goal::add_binder(&mut g,xs,list,0);
+    see_binder(&mut g,u,BOOL_C,&mut t);
+    see_binder(&mut g,v,INT_C,&mut t);
+    see_binder(&mut g,n,INT_C,&mut t);
+    let xv = ob_term::var(xs,&mut t);
+    let nv = ob_term::var(n,&mut t);
+    let length = ob_term::seq_len(xv,&mut t);
+    let zero = see_int(0,&mut t);
+    let one = see_int(1,&mut t);
+    let short = ob_term::infix(LE,length,nv,&mut t);
+    let first = ob_term::seq_get(xv,zero,&mut t);
+    let read = ob_term::eq(first,zero,&mut t);
+    let h = ob_term::and(short,read,&mut t);
+    push(&mut g.hyps,h);
+    let more = ob_term::infix(ADD,length,one,&mut t);
+    let long = ob_term::infix(GE,nv,more,&mut t);
+    push(&mut g.hyps,long);
+    for limit in 1u64..3 {
+        let bound = see_int(limit,&mut t);
+        g.claim = ob_term::infix(GE,nv,bound,&mut t);
+        let from = t.cells.len();
+        let mut rows = no_branches();
+        let ok = lower(&g,&mut rows,&mut t);
+        assert ok;
+        if rows.note == 0 { return see_wrong(b"omission diagnostic"); }
+        let w = see_traced(from,2,&t);
+        let roots = [3u64, 1, 1, 1, 0, 0];
+        if !see_equal(&w.roots,&roots) { return see_wrong(b"signed roots"); }
+        let included = [0u64, 1];
+        if !see_equal(&w.included,&included) { return see_wrong(b"retained premise"); }
+        let positions = [0u64, 3];
+        if !see_equal(&w.positions,&positions) { return see_wrong(b"source positions"); }
+        let columns = [0u64, 2, 1];
+        if !see_equal(&w.columns,&columns) { return see_wrong(b"column order"); }
+        let mut good = np_rows::branch_count(&rows) == 1 && rows.list[1] == 3 && rows.list[2] == 3;
+        let matrix = [0i64, 0, -1, 0, 1, 0, -1, -1, 1];
+        for i in 0usize..9 {
+            let mut want = matrix[i] as i128;
+            if i == 0 { want = (limit as i128)-1; }
+            if good { if np_rows::cell(&rows,0,i/3,i%3) != want { good = false; } }
+        }
+        if !good { return see_wrong(b"projected matrix"); }
+    }
+    let bad = ob_term::leaf(BTRUE,&mut t);
+    push(&mut g.hyps,bad);
+    let mut rows = no_branches();
+    let ok = lower(&g,&mut rows,&mut t);
+    if ok { return see_wrong(b"invalid premise was omitted"); }
+    true
+}
+
+// The verdict of the audited checker on every branch with these weights.
+fn see_verdicts(k: &mut np_audited::Kernel, b: &Branches, middle: bool) -> Vec<u64> uses alloc, io {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..np_rows::branch_count(&b) {
+        let mut weights: Vec<u64> = vec_new();
+        for r in 0usize..b.list[BRANCH*i+1] as usize { push(&mut weights,1); }
+        if !middle { assert weights.len() == 3; weights[1] = 0; }
+        let verdict = np_kernel::check(&mut k,&b,i,&weights);
+        assert verdict == np_audited::ACCEPTED || verdict == np_audited::REJECTED;
+        push(&mut out,verdict);
+    }
+    out
+}
+
+// The claim first reads position 3 and then position 0. Both unused
+// positions stay in the width of the original rows.
+fn see_mixed(k: &mut np_audited::Kernel, t: &mut Terms) -> bool uses alloc, io {
+    let x = ob_term::binder(b"x",&mut t);
+    let y = ob_term::binder(b"y",&mut t);
+    let delta = ob_term::binder(b"delta",&mut t);
+    let ordered = ob_term::binder(b"ordered",&mut t);
+    let u = ob_term::binder(b"unused1",&mut t);
+    let v = ob_term::binder(b"unused2",&mut t);
+    let xv = ob_term::var(x,&mut t);
+    let yv = ob_term::var(y,&mut t);
+    let int_c = ob_term::leaf(INT_C,&mut t);
+    let prop_c = ob_term::leaf(PROP_C,&mut t);
+    let zero = see_int(0,&mut t);
+    let two = see_int(2,&mut t);
+    for i in 0usize..2 {
+        let mut c = see_int(1,&mut t);
+        if i == 1 { c = ob_term::int_text(b"-1",&mut t); }
+        let difference = ob_term::infix(SUB,xv,yv,&mut t);
+        let dv = ob_term::var(delta,&mut t);
+        let twice = ob_term::infix(MUL,two,dv,&mut t);
+        let sum = ob_term::infix(ADD,twice,c,&mut t);
+        let bound = ob_term::mk4(LET,delta,int_c,difference,sum,&mut t);
+        let order = ob_term::infix(GE,xv,yv,&mut t);
+        let ov = ob_term::var(ordered,&mut t);
+        let premise = ob_term::mk4(LET,ordered,prop_c,order,ov,&mut t);
+        let claim = ob_term::infix(GE,bound,zero,&mut t);
+        let mut g = np_goal::new_goal(claim);
+        see_binder(&mut g,y,INT_C,&mut t);
+        see_binder(&mut g,u,INT_C,&mut t);
+        see_binder(&mut g,v,INT_C,&mut t);
+        see_binder(&mut g,x,INT_C,&mut t);
+        push(&mut g.hyps,premise);
+        let from = t.cells.len();
+        let mut rows = no_branches();
+        let ok = lower(&g,&mut rows,&mut t);
+        assert ok && rows.note == 0;
+        let w = see_traced(from,1,&t);
+        let positions = [0u64, 3];
+        let columns = [0u64, 2, 1];
+        assert w.included[0] == 1 && see_equal(&w.positions,&positions) && see_equal(&w.columns,&columns);
+        let verdicts = see_verdicts(&mut k,&rows,true);
+        print_str("{\"c\":");
+        if i == 0 { print_str("1"); } else { print_str("-1"); }
+        print_str(",\"width\":");
+        print_uint((w.columns.len() as u64)-1);
+        print_str(",\"rows\":");
+        see_branches(&rows);
+        print_str(",\"verdicts\":");
+        see_flags(&verdicts);
+        print_str("}\n");
+    }
+    true
+}
+
+fn see_five(ids: &[u64], claim: u64, t: &mut Terms) -> Goal uses alloc {
+    let mut g = np_goal::new_goal(claim);
+    for i in 0usize..5 { see_binder(&mut g,ids[i],INT_C,&mut t); }
+    g
+}
+fn see_five_names(t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut ids: Vec<u64> = vec_new();
+    let z = ob_term::binder(b"z",&mut t);
+    let b = ob_term::binder(b"b",&mut t);
+    let x = ob_term::binder(b"x",&mut t);
+    let a = ob_term::binder(b"a",&mut t);
+    let u = ob_term::binder(b"unused",&mut t);
+    push(&mut ids,z);
+    push(&mut ids,b);
+    push(&mut ids,x);
+    push(&mut ids,a);
+    push(&mut ids,u);
+    ids
+}
+
+fn see_products(k: &mut np_audited::Kernel, t: &mut Terms) -> bool uses alloc, io {
+    let ids = see_five_names(&mut t);
+    let z = ob_term::var(ids[0],&mut t);
+    let b = ob_term::var(ids[1],&mut t);
+    let x = ob_term::var(ids[2],&mut t);
+    let a = ob_term::var(ids[3],&mut t);
+    for case in 0u64..6 {
+        let mut factor = a;
+        // A constant row that is computed after a variable was read.
+        if case == 3 { factor = ob_term::infix(SUB,a,a,&mut t); }
+        // Four times this row is outside signed 128-bit arithmetic.
+        if case == 4 { let large = lit_large(&mut t); factor = ob_term::infix(MUL,large,a,&mut t); }
+        let mut other = b;
+        if case == 4 { other = see_int(4,&mut t); }
+        if case == 5 { other = see_int(2,&mut t); }
+        let both = ob_term::infix(MUL,factor,other,&mut t);
+        let product = ob_term::infix(GE,both,z,&mut t);
+        let one = see_int(1,&mut t);
+        let useful = ob_term::infix(GE,x,one,&mut t);
+        let limit = see_int(if case == 1 { 2 } else { 0 },&mut t);
+        let claim = ob_term::infix(GE,x,limit,&mut t);
+        let mut g = see_five(&ids,claim,&mut t);
+        if case == 0 { push(&mut g.hyps,useful); }
+        push(&mut g.hyps,product);
+        if case != 0 && case != 2 { push(&mut g.hyps,useful); }
+        let from = t.cells.len();
+        let mut rows = no_branches();
+        let ok = lower(&g,&mut rows,&mut t);
+        let end = t.cells.len();
+        let none: Vec<u64> = vec_new();
+        let mut again = no_branches();
+        if case == 4 {
+            if ok || !see_reason(rows.why,b"integer coefficient outside the native proof range",&t) { return see_wrong(b"product overflow must reject"); }
+            let replayed = lower_cuts(&g,&none,&mut again,&mut t);
+            if replayed { return see_wrong(b"product overflow replay"); }
+            print_str("{\"product\":4,\"result\":null}\n");
+            continue;
+        }
+        assert ok;
+        let omitted = see_reason(rows.note,b"unsupported nonlinear integer product",&t);
+        if omitted != (case < 3) || (case >= 3 && rows.note != 0) { return see_wrong(b"nonlinear product omission"); }
+        let w = see_traced(from,g.hyps.len(),&t);
+        let positions = [1u64, 2, 3];
+        if case < 3 { if !see_equal(&w.positions,&positions) { return see_wrong(b"unvisited comparison operand"); } }
+        assert end == t.cells.len();
+        let replayed = lower_cuts(&g,&none,&mut again,&mut t);
+        if !replayed || !see_same(&rows,&again) { return see_wrong(b"product replay"); }
+        let ones = see_verdicts(&mut k,&rows,true);
+        // In the two linear products the middle row constrains another variable.
+        let selected = see_verdicts(&mut k,&rows,case != 3 && case != 5);
+        let mut want = 0u64;
+        if case == 0 || case == 3 || case == 5 { want = 1; }
+        if selected.len() != 1 || selected[0] != want { return see_wrong(b"product certificate verdict"); }
+        print_str("{\"product\":");
+        print_uint(case);
+        print_str(",\"width\":");
+        print_uint((w.columns.len() as u64)-1);
+        print_str(",\"included\":");
+        see_flags(&w.included);
+        print_str(",\"positions\":");
+        see_words(&w.positions);
+        print_str(",\"columns\":");
+        see_words(&w.columns[1..w.columns.len()]);
+        print_str(",\"rows\":");
+        see_branches(&rows);
+        print_str(",\"verdicts\":");
+        see_flags(&ones);
+        print_str(",\"selected\":");
+        see_flags(&selected);
+        print_str(",\"terms\":");
+        print_uint(w.terms);
+        print_str("}\n");
+    }
+    true
+}
+fn lit_large(t: &mut Terms) -> u64 uses alloc { ob_term::int_text(b"85070591730234615865843651857942052864",&mut t) }
+
+fn see_negations(count: usize, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut out = a;
+    for i in 0usize..count { out = ob_term::mk1(NEG,out,&mut t); }
+    out
+}
+fn see_budgets(t: &mut Terms) -> bool uses alloc, io {
+    let ids = see_five_names(&mut t);
+    let z = ob_term::var(ids[0],&mut t);
+    let b = ob_term::var(ids[1],&mut t);
+    let x = ob_term::var(ids[2],&mut t);
+    let a = ob_term::var(ids[3],&mut t);
+    let deep = see_negations(160,z,&mut t);
+    let zero = see_int(0,&mut t);
+    for case in 0usize..4 {
+        let claim = ob_term::infix(GE,x,zero,&mut t);
+        let mut g = see_five(&ids,claim,&mut t);
+        // Three visits of the claim, 127 times 32 visits, then 29 or 30.
+        // In the other cases the first factor starts at depth two, and the
+        // deeper right side is never visited.
+        let total = if case < 2 { 128usize } else { 1usize };
+        for i in 0usize..total {
+            let mut n = 28usize;
+            if i+1 == total { n = if case < 2 { 25+case } else { 124+case }; }
+            let factor = see_negations(n,a,&mut t);
+            let product = ob_term::infix(MUL,factor,b,&mut t);
+            let h = ob_term::infix(GE,product,deep,&mut t);
+            push(&mut g.hyps,h);
+        }
+        let from = t.cells.len();
+        let mut rows = no_branches();
+        let ok = lower(&g,&mut rows,&mut t);
+        print_str("{\"budget\":");
+        print_uint(case as u64);
+        let none: Vec<u64> = vec_new();
+        let mut again = no_branches();
+        if case%2 == 0 {
+            if !ok { return see_wrong(b"product visit limit rejected its inclusive boundary"); }
+            assert see_reason(rows.note,b"unsupported nonlinear integer product",&t);
+            let w = see_traced(from,g.hyps.len(),&t);
+            let replayed = lower_cuts(&g,&none,&mut again,&mut t);
+            assert replayed && see_same(&rows,&again);
+            let positions = [1u64, 2, 3];
+            if !see_equal(&w.positions,&positions) { return see_wrong(b"unvisited comparison operand"); }
+            print_str(",\"terms\":");
+            print_uint(w.terms);
+            print_str("}\n");
+        } else {
+            if ok || !see_reason(rows.why,b"native proof limit: term count or depth",&t) { return see_wrong(b"product visit limit"); }
+            let replayed = lower_cuts(&g,&none,&mut again,&mut t);
+            if replayed || !see_reason(again.why,b"native proof limit: term count or depth",&t) { return see_wrong(b"product replay visit limit"); }
+            print_str(",\"terms\":null}\n");
+        }
+    }
+    true
+}
+
+fn see_everything(k: &mut np_audited::Kernel) -> Option<bool> uses alloc, io {
+    let mut t = ob_term::new_terms()?;
+    let sparse = see_sparse(&mut t);
+    if !sparse { return Some(false); }
+    let mixed = see_mixed(&mut k,&mut t);
+    if !mixed { return Some(false); }
+    let products = see_products(&mut k,&mut t);
+    if !products { return Some(false); }
+    let budgets = see_budgets(&mut t);
+    Some(budgets)
+}
+pub fn goals(k: &mut np_audited::Kernel) -> bool uses alloc, io {
+    let done = see_everything(&mut k);
+    match done { Some(ok) => ok, None => false, }
+}

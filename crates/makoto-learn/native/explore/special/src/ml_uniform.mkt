@@ -1,0 +1,84 @@
+use ml_extended::{Tail, exactly, logarithm, rounded, times, whole};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_add, pair_div, two_product, two_sum};
+
+/// 2^-60.
+const LESS: f64 = 8.673617379884035e-19;
+
+/// 2^600.
+const TWO_600: f64 = 4.149515568880993e180;
+
+fn valid(low: f64, high: f64) -> bool {
+    low < high && low > -INFINITY && high < INFINITY
+}
+
+/// A power of two that keeps the length of the interval within the range of binary64, and its
+/// quotients exact.
+fn unit(low: f64, high: f64) -> f64 {
+    let a = if -low > high { -low } else { high };
+    if a > 1e290 { LESS } else if a < 1e-150 { TWO_600 } else { 1.0 }
+}
+
+fn density(x: f64, low: f64, high: f64) -> Tail {
+    if x < low || x > high {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    let k = unit(low, high);
+    let length = two_sum(k * high, -(k * low));
+    if k > 1.0 && length.hi < 1.0 / k {
+        return Tail { log: exactly(INFINITY), factor: exactly(1.0) };
+    }
+    Tail { log: exactly(0.0), factor: pair_div(exactly(k), length) }
+}
+
+/// The share of the interval between `x` and the end `from`.
+fn part(x: f64, from: f64, low: f64, high: f64) -> f64 {
+    let k = unit(low, high);
+    let d = two_sum(k * x, -(k * from));
+    let s = pair_div(if d.hi < 0.0 { times(d, -1.0) } else { d }, two_sum(k * high, -(k * low)));
+    s.hi + s.lo
+}
+
+/// `from + p (to - from)`.
+fn between(p: f64, from: f64, to: f64) -> f64 {
+    let k = if f64_abs(from) > 1e290 || f64_abs(to) > 1e290 { LESS } else { 1.0 };
+    let d = two_sum(k * to, -(k * from));
+    let s = pair_add(pair_add(two_product(p, d.hi), exactly(k * from)), two_product(p, d.lo));
+    (s.hi + s.lo) / k
+}
+
+pub fn pdf(x: f64, low: f64, high: f64) -> f64 {
+    if x != x || !valid(low, high) { NAN } else { rounded(density(x, low, high)) }
+}
+
+pub fn ln_pdf(x: f64, low: f64, high: f64) -> f64 {
+    if x != x || !valid(low, high) { NAN } else { logarithm(density(x, low, high)) }
+}
+
+pub fn cdf(x: f64, low: f64, high: f64) -> f64 {
+    if x != x || !valid(low, high) {
+        return NAN;
+    }
+    if x <= low || x >= high { rounded(whole(x >= high)) } else { part(x, low, low, high) }
+}
+
+pub fn sf(x: f64, low: f64, high: f64) -> f64 {
+    if x != x || !valid(low, high) {
+        return NAN;
+    }
+    if x <= low || x >= high { rounded(whole(x <= low)) } else { part(x, high, low, high) }
+}
+
+pub fn quantile(p: f64, low: f64, high: f64) -> f64 {
+    if !(valid(low, high) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    if p == 1.0 { high } else { between(p, low, high) }
+}
+
+pub fn sf_quantile(q: f64, low: f64, high: f64) -> f64 {
+    if !(valid(low, high) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 1.0 { low } else { between(q, high, low) }
+}

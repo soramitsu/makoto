@@ -1,0 +1,79 @@
+use ml_error::Error;
+use ml_fit::Options;
+use ml_fit_family::Family;
+use ml_fit_result::Fit;
+use ml_fit_sample::Sample;
+
+/// Which of several families describes a column best.
+///
+/// ```
+/// let families = CONTINUOUS;
+/// let s = exact(&xs)?;
+/// let r = rank(&families, &s, options())?;
+/// // r.candidates[0].fit.family, r.hardly_better
+/// ```
+///
+/// The order is that of AIC, twice the number of parameters minus twice the logarithm of the
+/// likelihood. It rewards a close fit and charges for every parameter. The best of the list can
+/// still be a bad description when all others are worse, so look at `ml_fitness` as well.
+///
+/// **Ends of a range count twice.** The uniform distribution fits both of its ends to the least and
+/// the greatest number, and the Pareto distribution one. The likelihood gains twice as much from
+/// such an end as from another parameter, while AIC is derived for the others. With plain AIC the
+/// uniform family would come before the normal one for 3 of 4 samples of 20 normal numbers.
+/// `criterion` therefore charges 4 instead of 2 for each of these ends. It is `fit.aic` for all other
+/// families.
+
+/// All continuous families of `Family`.
+pub const CONTINUOUS: [Family; 18] = [
+    Family::Normal,
+    Family::LogNormal,
+    Family::Exponential,
+    Family::Gamma,
+    Family::Beta,
+    Family::ChiSquared,
+    Family::Student,
+    Family::Fisher,
+    Family::Uniform,
+    Family::Weibull,
+    Family::Logistic,
+    Family::Laplace,
+    Family::Gumbel,
+    Family::GumbelSmallest,
+    Family::Pareto,
+    Family::Cauchy,
+    Family::InverseGaussian,
+    Family::ExtremeValue,
+];
+
+/// The families of counts without the binomial one, which needs a number of trials.
+pub const COUNTS: [Family; 3] = [Family::Poisson, Family::NegativeBinomial, Family::Geometric];
+
+#[derive(Copy)]
+pub struct Candidate {
+    pub fit: Fit,
+    /// AIC, and 2 more for each end of the range that is an observation. NaN without estimates.
+    pub criterion: f64,
+    /// How much greater its criterion is than the least of the list. NaN without estimates.
+    pub difference: f64,
+    /// `e^(-difference / 2)` as a share of the sum over all candidates (Akaike weights). 0
+    /// without estimates.
+    pub share: f64,
+}
+
+pub struct Ranking {
+    /// From the least criterion to the greatest. Families without estimates come last, in the order in
+    /// which they were given, and `fit.outcome` says why: `Impossible` for one that cannot have
+    /// such numbers at all, like negative numbers in a gamma distribution.
+    pub candidates: Vec<Candidate>,
+    /// How many have estimates.
+    pub ranked: usize,
+    /// Whether the second is less than 2 behind the best. Such a difference is no reason to
+    /// prefer the best: other numbers from the same source could turn the order round.
+    pub hardly_better: bool,
+}
+
+/// `Error::Domain` for an empty list, and for a list with families of counts and continuous ones,
+/// because a probability and a density cannot be compared.
+pub fn rank(families: &[Family], s: &Sample, o: Options) -> Result<Ranking, Error>
+    uses alloc;

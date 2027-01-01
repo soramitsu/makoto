@@ -1,0 +1,52 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+use std::json_object::Index;
+
+/// The generated decoder and execution prototypes in file order. The
+/// arguments run from starts to stops, and a declaration ends two bytes
+/// later with its semicolon.
+pub struct Prototypes {
+    pub names: Pool,
+    pub starts: Vec<usize>,
+    pub stops: Vec<usize>,
+}
+
+/// Read every prototype that precedes its definition. Each generated
+/// decoder and execution routine must have one, and the number of names of
+/// execution routines in the model is fixed.
+pub fn prototypes(model: &[u8], spans: &[u8], table: &Index) -> Option<Prototypes> uses alloc,io
+    ensures match result {
+        Some(all) => all.starts.len() == all.stops.len() && model.len() > 0,
+        None => true,
+    };
+example prototypes(b"",b"{}",Index { names: [], keys: [] }) admits None;
+example prototypes(b"",b"{}",Index { names: [], keys: [] })
+    forbids Some(Prototypes { names: empty_pool(), starts: [], stops: [] });
+
+/// The byte range of one definition.
+pub fn definition(spans: &[u8], table: &Index, name: &[u8], limit: usize) -> Option<[usize;2]>
+    ensures match result { Some(at) => at[0] < at[1] && at[1] <= limit, None => true, };
+example definition(b"{}",Index { names: [], keys: [] },b"z",1) admits None;
+example definition(b"{}",Index { names: [], keys: [] },b"z",1) forbids Some([1,1]);
+
+/// Separate the arguments and the statements of a unit routine.
+pub fn head(text: &[u8], name: &[u8]) -> Option<[usize;4]> uses alloc,io
+    ensures match result {
+        Some(at) => at[0] < at[1] && at[1] <= at[2] && at[2] <= at[3] && at[3] <= text.len(),
+        None => true,
+    };
+example head(b"unit f(int x)\n{\n  return;\n}",b"f") admits Some([7,12,16,25]);
+example head(b"unit f()\n{\n}",b"f") forbids Some([7,7,11,11]);
+
+/// The generated enum declarations, one to a line.
+pub fn enumerations(model: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(rows) => model.len() > 0, None => true, };
+example enumerations(b"enum zA { zB };\n") admits Some([101,110,117,109,32,122,65,32,123,32,122,66,32,125,59]);
+example enumerations(b"") forbids Some([]);
+
+/// The start and arguments of the execution calls in a decoder body. Each
+/// call assigns a generated name.
+pub fn calls(text: &[u8]) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(rows) => rows.len() <= text.len(), None => true, };
+example calls(b" z1 = zexecute_f(z2);") admits Some([1]);
+example calls(b"") forbids Some([0]);

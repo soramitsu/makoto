@@ -1,0 +1,108 @@
+// A proposed multiplier or signed correction can help several values.
+// Bit i denotes target i or the gap immediately before it.
+pub struct Hits {
+    pub direct: [u64;6144],
+    pub gaps: [u64;6144],
+    // Several targets can project to the same quotient. Count their
+    // offsets independently of the sorted, deduplicated feature bits.
+    pub corrections: [u64;256],
+}
+
+pub fn factors(goals: &[u64]) -> Hits {
+    assert goals.len() <= 128;
+    let mut hits = Hits { direct: [0u64;6144], gaps: [0u64;6144], corrections: [0u64;256] };
+    for k in 256usize..3072 {
+        let m = k as u64;
+        for i in 0usize..goals.len() {
+            let bit = 1u64 << ((i%64) as u32);
+            let slot = k+3072*(i/64);
+            if goals[i]%m == 0 { hits.direct[slot] = hits.direct[slot] | bit; }
+            if i > 0 && (goals[i]-goals[i-1])%m == 0 {
+                hits.gaps[slot] = hits.gaps[slot] | bit;
+            }
+        }
+    }
+    hits
+}
+
+// If x = m*n*q ± c with m,n already pinned, retaining c permits a
+// three-instruction ending. This only predicts demand. The beam and
+// interpreter enforce the actual program and the intermediate limit.
+fn mark(values: &mut [u64], x: u64, p: u64, i: usize, limit: u64) {
+    let d = x%p;
+    let offset = 3072*(i/64);
+    let bit = 1u64 << ((i%64) as u32);
+    if x > d && d >= 256 && d < 3072 {
+        let k = offset+(d as usize);
+        values[k] = values[k] | bit;
+    }
+    if p-d >= 256 && p-d < 3072 && x+(p-d) <= limit {
+        let k = offset+((p-d) as usize);
+        values[k] = values[k] | bit;
+    }
+}
+
+pub fn pair(hits: &mut Hits, goals: &[u64], p: u64, limit: u64) {
+    if p < 650000 { return; }
+    for i in 0usize..goals.len() {
+        mark(&mut hits.direct,goals[i],p,i,limit);
+        if i > 0 { mark(&mut hits.gaps,goals[i]-goals[i-1],p,i,limit); }
+    }
+}
+
+// The complementary case has the correction c already available
+// alongside m. Look for divisors n of (x ± c)/m as candidates.
+fn divisors(hits: &mut Hits, offset: usize, bit: u64, x: u64, m: u64) {
+    let q = x/m;
+    let low = (650000/m) as usize;
+    for v in low..3072 {
+        if q%(v as u64) == 0 {
+            let k = v+offset;
+            hits.direct[k] = hits.direct[k] | bit;
+        }
+    }
+}
+
+pub fn missing(hits: &mut Hits, goals: &[u64], m: u64, c: u64, limit: u64, taken: &[u64],
+               budget: &mut [usize]) {
+    if m < 800 || m == c || budget[0] == 0 { return; }
+    let r = c%m;
+    for i in 0usize..goals.len() {
+        let bit = 1u64 << ((i%64) as u32);
+        if (taken[2*(i/64)] & bit) != 0 { continue; }
+        let x = goals[i];
+        let k = x%m;
+        let offset = 3072*(i/64);
+        if k == r && x > c {
+            divisors(&mut hits,offset,bit,x-c,m); budget[0] -= 1;
+            if budget[0] == 0 { return; }
+        }
+        if k+r == m && x+c <= limit {
+            divisors(&mut hits,offset,bit,x+c,m); budget[0] -= 1;
+            if budget[0] == 0 { return; }
+        }
+    }
+}
+
+fn count(bits: u64) -> u64 {
+    let mut k = 0u64;
+    let mut x = bits;
+    while x > 0 { x = x & (x-1); k += 1; }
+    k
+}
+
+pub fn reward(hits: &Hits, extra: &Hits, k: usize, taken: &[u64], mode: usize) -> u64 {
+    let mut direct = 0u64;
+    if k < 256 { direct = hits.corrections[k]; }
+    let mut gaps = 0u64;
+    for j in 0usize..2 {
+        let s = k+j*3072;
+        let a = hits.direct[s] | extra.direct[s];
+        let b = hits.gaps[s] | extra.gaps[s];
+        direct += count(a)-count(a & taken[2*j]);
+        gaps += count(b)-count(b & taken[2*j+1]);
+    }
+    let bump = if mode == 0 { 1u64 } else { 2u64 };
+    let scale = if k >= 1200 { 6u64 } else if k >= 650 { 5u64 } else { 4u64 };
+    (direct*3+gaps*bump)*scale*70
+}

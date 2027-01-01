@@ -1,0 +1,124 @@
+// Keep the stored 0.1 programs on their original schema. The extended
+// reader also accepts 0.2 forms and their explicitly written defaults.
+// Use separate payloads for statements, rvalues and proof steps, including
+// the different Let and If records. IDs and sites are transparent u32s.
+use wire::record;
+use wire::choice;
+use wire::tuple;
+
+// The effect declaration order is the canonical sort order. HostOp
+// includes the inherited host calls, followed by the additions at EnvGet.
+fn intrinsics(s: &mut wire::Schema) uses alloc {
+    choice(&mut s,b"Effect",b"Io Alloc Fs Net Time Rand Env Thread");
+    choice(&mut s,b"Intrinsic",b"PrintInt PrintUint PrintBool PrintStr Println ReadByte PrintBytes EprintBytes Host:HostOp Heap:HeapOp Sync:SyncOp PrintBigInt PrintBigUint");
+    choice(&mut s,b"HeapOp",b"VecNew VecTryReserve VecPush VecPop VecInsert VecRemove VecSwapRemove VecTruncate VecExtendFromSlice VecReverse VecCapacity SliceSwap BoxTryNew SharedTryNew SharedClone MemReplace MemSwap VecEnvCopy EnvLookup");
+    choice(&mut s,b"SyncOp",b"TaskJoin TaskDetach TaskCancel TaskYield TaskPark TaskUnpark TaskCurrent TaskId RuntimeWorkers MutexNew MutexIntoInner AtomicNew AtomicLoad AtomicStore AtomicSwap AtomicCompareExchange AtomicFetchAddWrap AtomicIntoInner");
+    choice(&mut s,b"HostOp",b"Arg Open Read ReadAt Write Sync Close Temporary Mkdir Link Unlink DirNext Sleep SteadyMs UnixSeconds Wipe Random Connect TlsVerified TlsConnect TlsPeerDer X25519Public X25519Shared MlKem768Public MlKem768Decap MlDsa65Verify ChachaSeal ChachaOpen Argon2id BlsSign FileSnapshot EnvGet UnixMs SleepUntil Listen LocalPort Accept Recv Send Shutdown NetClose TlsClient TlsAlpn TlsServer HardenProcess FileStat TlsServerNoClientAuth TcpNodelay UnixConnect PathStat SignalWait SteadyNs");
+}
+
+pub fn define(s: &mut wire::Schema, extended: bool) uses alloc {
+    if extended {
+        record(&mut s,b"Func",b"body:?*Stmt clear_registers:~bool contract_cases:~*str decreases:*Spec effects:*Effect ensures:*Clause inline_always:~bool intrinsic:?Intrinsic locals:*LocalDecl name:QName params:*Param partial:~bool public:bool requires:*Clause ret:Ty span:Span test:bool trait_contract:~?TraitContract");
+        record(&mut s,b"TraitContract",b"ensures:*Clause requires:*Clause");
+    } else {
+        record(&mut s,b"Func",b"body:?*Stmt decreases:*Spec effects:*Effect ensures:*Clause intrinsic:?Intrinsic locals:*LocalDecl name:QName params:*Param public:bool requires:*Clause ret:Ty span:Span test:bool");
+    }
+    record(&mut s,b"Param",b"local:u32 mode:ParamMode");
+    if extended {
+        choice(&mut s,b"ParamMode",b"Value Ref RefMut Ghost");
+        intrinsics(&mut s);
+    } else {
+        choice(&mut s,b"ParamMode",b"Value Ref RefMut");
+        choice(&mut s,b"Effect",b"Io");
+        choice(&mut s,b"Intrinsic",b"PrintInt PrintUint PrintBool PrintStr Println");
+    }
+
+    record(&mut s,b"Stmt",b"kind:StmtKind site:u32 span:Span");
+    if extended {
+        choice(&mut s,b"StmtKind",b"Let:StmtLet BoundsCheck:StmtBoundsCheck Assign:StmtAssign Call:StmtCall If:StmtIf Switch:StmtSwitch While:StmtWhile Return:StmtReturn Unreachable Ghost:GhostKind Break:LoopJump Continue:LoopJump VariantCheck:StmtVariantCheck RangeCheck:StmtRangeCheck Drop:StmtDrop Spawn:StmtSpawn WithLock:StmtWithLock");
+        record(&mut s,b"LoopJump",b"depth:u32");
+        record(&mut s,b"StmtVariantCheck",b"place:Place variant:u32");
+        record(&mut s,b"StmtRangeCheck",b"hi:Operand hi_dst:u32 lo:Operand lo_dst:u32 place:Place");
+        record(&mut s,b"StmtDrop",b"place:Place");
+        // Spawn transfers operands. WithLock also admits argument loans
+        // and the destination is null for a unit result.
+        record(&mut s,b"StmtSpawn",b"args:*Operand callee:u32 dst:u32");
+        record(&mut s,b"StmtWithLock",b"args:*Arg callee:u32 dst:?u32 mutex:Place");
+    } else {
+        choice(&mut s,b"StmtKind",b"Let:StmtLet BoundsCheck:StmtBoundsCheck Assign:StmtAssign Call:StmtCall If:StmtIf Switch:StmtSwitch While:StmtWhile Return:StmtReturn Unreachable Ghost:GhostKind");
+    }
+    record(&mut s,b"StmtLet",b"dst:u32 rv:Rvalue");
+    record(&mut s,b"StmtBoundsCheck",b"dst:u32 index:Operand place:Place");
+    record(&mut s,b"StmtAssign",b"place:Place src:Operand");
+    record(&mut s,b"StmtCall",b"args:*Arg callee:Callee dst:?u32 ghost_args:*Spec");
+    record(&mut s,b"StmtIf",b"cond:Operand else_block:*Stmt then_block:*Stmt");
+    record(&mut s,b"StmtSwitch",b"arms:*SwitchArm scrutinee:Operand");
+    if extended {
+        record(&mut s,b"StmtWhile",b"body:*Stmt cond:Operand decreases:*Spec head:*Stmt invariants:*Clause unroll:~bool");
+    } else {
+        record(&mut s,b"StmtWhile",b"body:*Stmt cond:Operand decreases:*Spec head:*Stmt invariants:*Clause");
+    }
+    record(&mut s,b"StmtReturn",b"value:?Operand");
+    record(&mut s,b"SwitchArm",b"body:*Stmt pattern:Pattern");
+    if extended {
+        choice(&mut s,b"Pattern",b"Some:?u32 None Variant:u32 Int:str Bool:bool Wildcard Bind:PatternBind");
+        record(&mut s,b"PatternBind",b"binds:*?u32 variant:u32");
+    } else {
+        choice(&mut s,b"Pattern",b"Some:?u32 None Variant:u32 Int:str Wildcard");
+    }
+    choice(&mut s,b"Callee",b"Fn:u32");
+    if extended {
+        choice(&mut s,b"Arg",b"Value:Operand Shared:Place Mut:Place Scratch:u32 Const:u32");
+        choice(&mut s,b"Rvalue",b"Use:Operand Coerce:Operand Unary:RvUnary Binary:RvBinary Cast:RvCast Load:Place Len:Place Struct:RvStruct Array:*Operand Repeat:RvRepeat Some:Operand None Variant:RvVariant Tag:Place Unbox:Operand Unpack:Operand");
+    } else {
+        choice(&mut s,b"Arg",b"Value:Operand Shared:Place Mut:Place");
+        choice(&mut s,b"Rvalue",b"Use:Operand Unary:RvUnary Binary:RvBinary Cast:RvCast Load:Place Len:Place Struct:RvStruct Array:*Operand Repeat:RvRepeat Some:Operand None Variant:RvVariant");
+    }
+    record(&mut s,b"RvUnary",b"arg:Operand op:UnOp");
+    record(&mut s,b"RvBinary",b"lhs:Operand op:BinOp rhs:Operand");
+    record(&mut s,b"RvCast",b"arg:Operand to:IntTy wrapping:bool");
+    record(&mut s,b"RvStruct",b"fields:*Operand ty:u32");
+    record(&mut s,b"RvRepeat",b"elem:Operand len:u32");
+    if extended {
+        record(&mut s,b"RvVariant",b"fields:~*Operand index:u32 ty:u32");
+        choice(&mut s,b"UnOp",b"Neg Not BitNot");
+        choice(&mut s,b"BinOp",b"Add Sub Mul AddWrap SubWrap MulWrap Div Rem Shl ShlWrap Shr BitAnd BitOr BitXor Eq Ne Lt Le Gt Ge");
+    } else {
+        record(&mut s,b"RvVariant",b"index:u32 ty:u32");
+        choice(&mut s,b"UnOp",b"Not BitNot");
+        choice(&mut s,b"BinOp",b"Add Sub Mul AddWrap MulWrap Div Rem Shl ShlWrap Shr BitAnd BitOr BitXor Eq Ne Lt Le Gt Ge");
+    }
+    choice(&mut s,b"Operand",b"Copy:u32 Move:u32 Const:ConstVal");
+    if extended {
+        choice(&mut s,b"ConstVal",b"Unit Bool:bool Int:ConstInt Bytes:*u8 BigInt:ConstBigInt");
+        record(&mut s,b"ConstBigInt",b"unsigned:bool value:str");
+    } else {
+        choice(&mut s,b"ConstVal",b"Bool:bool Int:ConstInt Bytes:*u8");
+    }
+    record(&mut s,b"ConstInt",b"ty:IntTy value:str");
+    record(&mut s,b"Place",b"local:u32 proj:*Proj");
+    if extended {
+        choice(&mut s,b"Proj",b"Field:u32 Index:u32 Deref Variant:u32 Range:ProjRange");
+        tuple(&mut s,b"ProjRange",b"u32 u32");
+    } else {
+        choice(&mut s,b"Proj",b"Field:u32 Index:u32");
+    }
+
+    record(&mut s,b"GhostStmt",b"kind:GhostKind site:u32 span:Span");
+    if extended {
+        choice(&mut s,b"GhostKind",b"Assert:GhostAssert AssertBy:GhostBy AssertForall:GhostForall Assume:GhostAssume Let:GhostLet LemmaCall:GhostCall If:GhostIf Match:GhostMatch");
+        record(&mut s,b"GhostBy",b"prop:Spec steps:*GhostStmt");
+        record(&mut s,b"GhostForall",b"binders:*Binder guard:?Spec prop:Spec steps:*GhostStmt");
+        record(&mut s,b"GhostAssume",b"prop:Spec");
+        record(&mut s,b"GhostMatch",b"arms:*GhostArm scrutinee:Spec");
+        record(&mut s,b"GhostArm",b"pattern:SpecPattern steps:*GhostStmt");
+    } else {
+        choice(&mut s,b"GhostKind",b"Assert:GhostAssert Let:GhostLet LemmaCall:GhostCall If:GhostIf");
+    }
+    record(&mut s,b"GhostAssert",b"hint:Hint prop:Spec");
+    record(&mut s,b"GhostLet",b"dst:u32 value:Spec");
+    record(&mut s,b"GhostCall",b"args:*Spec lemma:u32");
+    record(&mut s,b"GhostIf",b"cond:Spec else_steps:*GhostStmt then_steps:*GhostStmt");
+    if extended { choice(&mut s,b"Hint",b"Auto Arith Bits Compute Unfold:*u32"); }
+    else { choice(&mut s,b"Hint",b"Auto Arith Bits"); }
+}

@@ -1,0 +1,239 @@
+use ml_real::{NAN, is_finite};
+use ml_sum::{Pair, fast_two_sum, pair_add, pair_div, pair_mul, two_sum};
+
+const QUARTER_PI: f64 = 0.7853981633974483;
+
+/// `2^-27`. Below it `x - x^3 / 6` and `x + x^3 / 3` are within a fifth of a unit of `x`.
+const TINY: f64 = 7.450580596923828e-9;
+
+/// `2^20 pi / 2`, rounded down. Multiples below `2^20` leave room for 33 bits in a product.
+const MEDIUM: f64 = 1647099.0;
+
+/// `3 * 2^51`. Adding it rounds a number below `2^51` to an integer.
+const SHIFT: f64 = 6755399441055744.0;
+
+const TWO_OVER_PI: f64 = 0.6366197723675814;
+
+// pi / 2 = P1 + P2 + P2_REST = P1 + P2 + P3 + P3_REST, with 33 bits in P1, P2 and P3.
+const P1: f64 = 1.5707963267341256;
+const P2: f64 = 6.077100506303966e-11;
+const P2_REST: f64 = 2.0222662487959506e-21;
+const P3: f64 = 2.0222662487111665e-21;
+const P3_REST: f64 = 8.4784276603689e-32;
+
+const HALF_PI: f64 = 1.5707963267948966;
+const HALF_PI_REST: f64 = 6.123233995736766e-17;
+
+/// 64 zeros and then the binary digits of `2 / pi`, enough for the largest exponent.
+const DIGITS: [u64; 20] = [
+    0x0000000000000000,
+    0xa2f9836e4e441529,
+    0xfc2757d1f534ddc0,
+    0xdb6295993c439041,
+    0xfe5163abdebbc561,
+    0xb7246e3a424dd2e0,
+    0x06492eea09d1921c,
+    0xfe1deb1cb129a73e,
+    0xe88235f52ebb4484,
+    0xe99c7026b45f7e41,
+    0x3991d639835339f4,
+    0x9c845f8bbdf9283b,
+    0x1ff897ffde05980f,
+    0xef2f118b5a0a6d1f,
+    0x6d367ecf27cb09b7,
+    0x4f463f669e5fea2d,
+    0x7527bac7ebe5f17b,
+    0x3d0739f78a5292ea,
+    0x6bfb5fb11f8d5d08,
+    0x56033046fc7b6bab,
+];
+
+const TWO_M32: f64 = 2.3283064365386963e-10;
+
+// sin r = r + r z (S1 + S2 z + ..) with z = r^2. The fit is within 2^-63 of the sine.
+const S1: f64 = -0.16666666666666666;
+const S2: f64 = 0.008333333333333042;
+const S3: f64 = -0.00019841269840962473;
+const S4: f64 = 2.7557319073985374e-6;
+const S5: f64 = -2.5052070923770768e-8;
+const S6: f64 = 1.605431172202331e-10;
+const S7: f64 = -7.389473384443769e-13;
+
+// cos r = 1 - z / 2 + z^2 (C2 + C3 z + ..), within 2^-68 of the cosine.
+const C2: f64 = 0.041666666666666664;
+const C3: f64 = -0.0013888888888888389;
+const C4: f64 = 2.4801587301180814e-5;
+const C5: f64 = -2.755731906067906e-7;
+const C6: f64 = 2.0876722008242954e-9;
+const C7: f64 = -1.1466861794063774e-11;
+const C8: f64 = 4.592689963091658e-14;
+
+/// `x = n pi / 2 + r` with `|r|` at most about `pi / 4`. Only `n` modulo 4 is kept.
+struct Reduced {
+    n: u32,
+    r: Pair,
+}
+
+fn reduce(x: f64) -> Reduced {
+    if f64_abs(x) >= MEDIUM {
+        return reduce_large(x);
+    }
+    let n = (x * TWO_OVER_PI + SHIFT) - SHIFT;
+    let k: u32 = (n as% i32) as% u32;
+    // The products with P1, P2 and P3 are exact, and so is the first difference.
+    let u = two_sum(x - n * P1, -(n * P2));
+    if f64_abs(u.hi) > 1e-6 {
+        return Reduced { n: k, r: fast_two_sum(u.hi, u.lo - n * P2_REST) };
+    }
+    let v = two_sum(u.hi, -(n * P3));
+    Reduced { n: k, r: two_sum(v.hi, (v.lo + u.lo) - n * P3_REST) }
+}
+
+/// 64 of the digits, from digit `64 i + s` on.
+fn window(i: usize, s: u32) -> u64
+    requires i <= 18 && s <= 63
+{
+    (DIGITS[i] <<% s) | ((DIGITS[i + 1] >> 1) >> (63 - s))
+}
+
+/// The reduction in integers, for finite `|x| >= 2^20`.
+fn reduce_large(x: f64) -> Reduced {
+    let b: u64 = f64_to_bits(x);
+    let m: u128 = ((b & 0xfffffffffffff) | 0x10000000000000) as u128;
+    // `|x| = m 2^e`. Digits of `2 / pi` with a weight of at least `2^(2 - e)` contribute
+    // multiples of 4, which do not matter. The window starts at the next one.
+    let first: u64 = ((b >> 52) & 0x7ff) -% 1013;
+    let i: usize = if first / 64 > 16 { 16 } else { (first / 64) as usize };
+    let s: u32 = (first % 64) as u32;
+    // `m` times the 192 digits of the window, modulo 2^192. The digits after the window add
+    // less than 2^-137 to the multiple of `pi / 2`.
+    let low: u128 = m * (window(i + 2, s) as u128);
+    let mid: u128 = m *% (window(i + 1, s) as u128) +% (low >> 64);
+    let top: u64 = (m as% u64) *% window(i, s) +% ((mid >> 64) as% u64);
+    // Two bits before the point, then the fraction.
+    let mut f0: u64 = (top <<% 2) | ((mid as% u64) >> 62);
+    let mut f1: u64 = ((mid as% u64) <<% 2) | ((low as% u64) >> 62);
+    let mut f2: u64 = (low as% u64) <<% 2;
+    let mut n: u32 = (top >> 62) as u32;
+    let mut sign: f64 = if x < 0.0 { -1.0 } else { 1.0 };
+    if f0 >= 0x8000000000000000 {
+        // The next multiple is nearer. The complement is one unit of 2^-190 too small.
+        n = n + 1;
+        f0 = f0 ^ 0xffffffffffffffff;
+        f1 = f1 ^ 0xffffffffffffffff;
+        f2 = f2 ^ 0xffffffffffffffff;
+        sign = -sign;
+    }
+    if x < 0.0 {
+        n = 0 -% n;
+    }
+    let a = (f0 >> 32) as% f64;
+    let b = (f0 & 0xffffffff) as% f64 * TWO_M32;
+    let c = (f1 >> 32) as% f64 * (TWO_M32 * TWO_M32);
+    let d = (f1 & 0xffffffff) as% f64 * (TWO_M32 * TWO_M32 * TWO_M32);
+    let e = (f2 >> 32) as% f64 * (TWO_M32 * TWO_M32 * TWO_M32 * TWO_M32);
+    let f = pair_add(fast_two_sum(a, b), fast_two_sum(c, d + e));
+    let scale = sign * TWO_M32;
+    let half_pi = Pair { hi: HALF_PI * scale, lo: HALF_PI_REST * scale };
+    Reduced { n: n, r: pair_mul(f, half_pi) }
+}
+
+/// The first 26 bits of `x`. Their square is exact.
+fn head(x: f64) -> f64 {
+    f64_from_bits(f64_to_bits(x) & 0xfffffffff8000000)
+}
+
+/// The sine of `r.hi + r.lo` as `r.hi` and the rest, which is up to a tenth of it.
+fn sine(r: Pair) -> Pair {
+    let x = r.hi;
+    let z = x * x;
+    let w = z * z;
+    let p = (S2 + z * S3) + w * ((S4 + z * S5) + w * (S6 + z * S7));
+    let s = S1 + z * p;
+    // The rounding errors of `z` and `s` would be visible in the last place.
+    let h = head(x);
+    let dz = (h * h - z) + (x - h) * (x + h);
+    let ds = (S1 - s) + z * p;
+    let small = x * (z * ds + dz * S1) + (r.lo - r.lo * (0.5 * z));
+    Pair { hi: x, lo: x * (z * s) + small }
+}
+
+/// The cosine of `r.hi + r.lo` as a leading part and a rest of at most 0.02.
+fn cosine(r: Pair) -> Pair {
+    let x = r.hi;
+    let z = x * x;
+    let w = z * z;
+    let p = (C3 + z * C4) + w * ((C5 + z * C6) + w * (C7 + z * C8));
+    // Most of `x^2 / 2` is subtracted from 1 without a rounding error, for the same reason.
+    let h = head(x);
+    let a = 0.5 * (h * h);
+    let b = 0.5 * ((x - h) * (x + h));
+    let s = fast_two_sum(1.0, -a);
+    Pair { hi: s.hi, lo: (s.lo - b) + (w * (C2 + z * p) - x * r.lo) }
+}
+
+fn rounded(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+pub fn sin(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a <= QUARTER_PI {
+        return if a < TINY { x } else { rounded(sine(Pair { hi: x, lo: 0.0 })) };
+    }
+    if !is_finite(x) {
+        return NAN;
+    }
+    let q = reduce(x);
+    let y = rounded(if q.n % 2 == 0 { sine(q.r) } else { cosine(q.r) });
+    if q.n & 2 == 0 { y } else { -y }
+}
+
+pub fn cos(x: f64) -> f64 {
+    if f64_abs(x) <= QUARTER_PI {
+        return rounded(cosine(Pair { hi: x, lo: 0.0 }));
+    }
+    if !is_finite(x) {
+        return NAN;
+    }
+    let q = reduce(x);
+    let y = rounded(if q.n % 2 == 0 { cosine(q.r) } else { sine(q.r) });
+    if (q.n +% 1) & 2 == 0 { y } else { -y }
+}
+
+pub fn sin_cos(x: f64) -> SinCos {
+    let a = f64_abs(x);
+    if a <= QUARTER_PI {
+        let r = Pair { hi: x, lo: 0.0 };
+        return SinCos { sin: if a < TINY { x } else { rounded(sine(r)) }, cos: rounded(cosine(r)) };
+    }
+    if !is_finite(x) {
+        return SinCos { sin: NAN, cos: NAN };
+    }
+    let q = reduce(x);
+    let s = rounded(sine(q.r));
+    let c = rounded(cosine(q.r));
+    let y = if q.n % 2 == 0 { s } else { c };
+    let z = if q.n % 2 == 0 { c } else { s };
+    SinCos { sin: if q.n & 2 == 0 { y } else { -y }, cos: if (q.n +% 1) & 2 == 0 { z } else { -z } }
+}
+
+/// `a / b` for two results of `sine` and `cosine`.
+fn quotient(a: Pair, b: Pair) -> f64 {
+    rounded(pair_div(fast_two_sum(a.hi, a.lo), fast_two_sum(b.hi, b.lo)))
+}
+
+pub fn tan(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a <= QUARTER_PI {
+        let r = Pair { hi: x, lo: 0.0 };
+        return if a < TINY { x } else { quotient(sine(r), cosine(r)) };
+    }
+    if !is_finite(x) {
+        return NAN;
+    }
+    let q = reduce(x);
+    let s = sine(q.r);
+    let c = cosine(q.r);
+    if q.n % 2 == 0 { quotient(s, c) } else { -quotient(c, s) }
+}

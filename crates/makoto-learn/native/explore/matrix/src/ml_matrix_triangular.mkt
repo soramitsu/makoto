@@ -1,0 +1,335 @@
+use ml_matrix::{copied, is_valid, transposed};
+use ml_matrix_cells::rows_fit;
+use ml_matrix_product::{Strip, add_product, add_transposed, whole};
+use ml_vec::row_fits;
+use ml_vector::{add_scaled, dot};
+
+pub fn lower(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64]) {
+    for i in 0..x.len() {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let at = i * cols;
+        let s = x[i] - dot(&a[at..at + i], &x[0..i]);
+        x[i] = if unit { s } else { s / a[at + i] };
+    }
+}
+
+pub fn upper(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64]) {
+    let n = x.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let at = i * cols;
+        let s = x[i] - dot(&a[at + i + 1..at + n], &x[i + 1..n]);
+        x[i] = if unit { s } else { s / a[at + i] };
+    }
+}
+
+pub fn lower_transposed(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64]) {
+    let n = x.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let at = i * cols;
+        let v = if unit { x[i] } else { x[i] / a[at + i] };
+        x[i] = v;
+        add_scaled(-v, &a[at..at + i], &mut x[0..i]);
+    }
+}
+
+pub fn upper_transposed(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64]) {
+    let n = x.len();
+    for i in 0..n {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let at = i * cols;
+        let v = if unit { x[i] } else { x[i] / a[at + i] };
+        x[i] = v;
+        add_scaled(-v, &a[at + i + 1..at + n], &mut x[i + 1..n]);
+    }
+}
+
+/// Divide a row by an element of the diagonal.
+fn divide(x: &mut [f64], divisor: f64) {
+    for j in 0..x.len() {
+        x[j] = x[j] / divisor;
+    }
+}
+
+// The systems with many right sides are solved in blocks of 64 unknowns. The unknowns outside
+// a block enter through `add_product`, which keeps to the cache, and only the small triangle
+// on the diagonal is solved row by row.
+const BLOCK: usize = 64;
+
+/// Solve with the `n` by `n` lower triangle in the columns from `left` on.
+fn lower_block(
+    a: &[f64],
+    cols: usize,
+    left: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+)
+    requires a.len() == n * cols && left + n <= cols && x.len() == n * width
+{
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, cols as int);
+            row_fits(i as int, n as int, width as int);
+        }
+        let at = i * cols + left;
+        let start = i * width;
+        add_transposed(
+            -1.0,
+            &x[0..start],
+            whole(width),
+            &a[at..at + i],
+            &mut x[start..start + width],
+        );
+        if !unit {
+            divide(&mut x[start..start + width], a[at + i]);
+        }
+    }
+}
+
+/// Solve with the `n` by `n` upper triangle in the columns from `left` on.
+fn upper_block(
+    a: &[f64],
+    cols: usize,
+    left: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+)
+    requires a.len() == n * cols && left + n <= cols && x.len() == n * width
+{
+    for k in 0..n {
+        let i = n - 1 - k;
+        proof {
+            row_fits(i as int, n as int, cols as int);
+            rows_fit(i as int, i + 1, n as int, width as int);
+            rows_fit(i + 1, n as int, n as int, width as int);
+        }
+        let at = i * cols + left;
+        let start = i * width;
+        let end = (i + 1) * width;
+        add_transposed(
+            -1.0,
+            &x[end..n * width],
+            whole(width),
+            &a[at + i + 1..at + n],
+            &mut x[start..end],
+        );
+        if !unit {
+            divide(&mut x[start..end], a[at + i]);
+        }
+    }
+}
+
+/// Unknowns `top` to `end` of a lower system, when those before `top` are known.
+fn lower_step(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+    top: usize,
+    end: usize,
+)
+    requires a.len() == rows * cols && n <= rows && n <= cols && x.len() == n * width
+    requires top <= end && end <= n
+{
+    proof {
+        rows_fit(top as int, end as int, rows as int, cols as int);
+        rows_fit(top as int, end as int, n as int, width as int);
+    }
+    let h = end - top;
+    let from = top * width;
+    let to = end * width;
+    add_product(
+        -1.0,
+        &a[top * cols..end * cols],
+        whole(cols),
+        &x[0..from],
+        whole(width),
+        &mut x[from..to],
+        whole(width),
+        h,
+        top,
+        width,
+    );
+    lower_block(&a[top * cols..end * cols], cols, top, unit, &mut x[from..to], h, width);
+}
+
+/// Unknowns `top` to `end` of an upper system, when those from `end` on are known.
+fn upper_step(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+    top: usize,
+    end: usize,
+)
+    requires a.len() == rows * cols && n <= rows && n <= cols && x.len() == n * width
+    requires top <= end && end <= n
+{
+    proof {
+        rows_fit(top as int, end as int, rows as int, cols as int);
+        rows_fit(top as int, end as int, n as int, width as int);
+        rows_fit(end as int, n as int, n as int, width as int);
+    }
+    let h = end - top;
+    let from = top * width;
+    let to = end * width;
+    add_product(
+        -1.0,
+        &a[top * cols..end * cols],
+        Strip { cols: cols, left: end },
+        &x[to..n * width],
+        whole(width),
+        &mut x[from..to],
+        whole(width),
+        h,
+        n - end,
+        width,
+    );
+    upper_block(&a[top * cols..end * cols], cols, top, unit, &mut x[from..to], h, width);
+}
+
+pub fn lower_many(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+) {
+    let mut top: usize = 0;
+    while top < n
+        invariant top <= n
+        decreases n - top
+    {
+        let end: usize = if n - top > BLOCK { top + BLOCK } else { n };
+        lower_step(&a, rows, cols, unit, &mut x, n, width, top, end);
+        top = end;
+    }
+}
+
+pub fn upper_many(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+) {
+    let mut end: usize = n;
+    while end > 0
+        invariant end <= n
+        decreases end
+    {
+        let top: usize = if end > BLOCK { end - BLOCK } else { 0 };
+        upper_step(&a, rows, cols, unit, &mut x, n, width, top, end);
+        end = top;
+    }
+}
+
+/// Whether every element of the diagonal can divide.
+fn divides(a: &[f64], n: usize) -> bool
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        let d = a[i * n + i];
+        // `d - d` is zero for a finite `d` and NaN otherwise.
+        if d == 0.0 || d - d != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn solve(a: &Matrix, kind: Triangle, b: &[f64]) -> Result<Vec<f64>, Error> {
+    let n = b.len();
+    if !is_valid(&a) || a.rows != n || a.cols != n {
+        return Err(Error::Shape);
+    }
+    if !kind.unit && !divides(&a.data, n) {
+        return Err(Error::Domain);
+    }
+    let mut x = ml_vec::copied(&b)?;
+    solve_here(&a.data, n, kind, &mut x);
+    Ok(x)
+}
+
+fn solve_here(a: &[f64], n: usize, kind: Triangle, x: &mut [f64])
+    requires a.len() == n * n && x.len() == n
+{
+    if kind.lower {
+        if kind.transposed {
+            lower_transposed(&a, n, n, kind.unit, &mut x);
+        } else {
+            lower(&a, n, n, kind.unit, &mut x);
+        }
+    } else if kind.transposed {
+        upper_transposed(&a, n, n, kind.unit, &mut x);
+    } else {
+        upper(&a, n, n, kind.unit, &mut x);
+    }
+}
+
+pub fn solve_many(a: &Matrix, kind: Triangle, b: &Matrix) -> Result<Matrix, Error> {
+    let n = b.rows;
+    if !is_valid(&a) || a.rows != n || a.cols != n {
+        return Err(Error::Shape);
+    }
+    if !kind.unit && !divides(&a.data, n) {
+        return Err(Error::Domain);
+    }
+    if kind.transposed {
+        // The transpose of a lower triangle is an upper one, and the other way round.
+        let t = transposed(&a)?;
+        return solved(&t.data, n, !kind.lower, kind.unit, &b);
+    }
+    solved(&a.data, n, kind.lower, kind.unit, &b)
+}
+
+fn solved(a: &[f64], n: usize, is_lower: bool, unit: bool, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    requires a.len() == n * n && b.rows == n
+    ensures match result {
+        Ok(x) => shaped(x, b.rows as int, b.cols as int),
+        Err(_) => true,
+    }
+{
+    let mut x = copied(&b)?;
+    solve_table(&a, n, is_lower, unit, &mut x.data, x.cols);
+    proof {
+        assert shaped(x, b.rows as int, b.cols as int);
+    }
+    Ok(x)
+}
+
+fn solve_table(a: &[f64], n: usize, is_lower: bool, unit: bool, x: &mut [f64], width: usize)
+    requires a.len() == n * n && x.len() == n * width
+{
+    if is_lower {
+        lower_many(&a, n, n, unit, &mut x, n, width);
+    } else {
+        upper_many(&a, n, n, unit, &mut x, n, width);
+    }
+}

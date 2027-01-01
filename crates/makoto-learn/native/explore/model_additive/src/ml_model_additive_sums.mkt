@@ -1,0 +1,165 @@
+use ml_vec::fill;
+use ml_vector::{add_scaled, dot};
+
+pub fn add_part(alpha: f64, x: &[f64], from: usize, y: &mut [f64], to: usize, count: usize) {
+    if from <= x.len() && count <= x.len() - from && to <= y.len() && count <= y.len() - to {
+        add_scaled(alpha, &x[from..from + count], &mut y[to..to + count]);
+    }
+}
+
+pub fn dot_part(x: &[f64], from: usize, y: &[f64], to: usize, count: usize) -> f64 {
+    if from <= x.len() && count <= x.len() - from && to <= y.len() && count <= y.len() - to {
+        dot(&x[from..from + count], &y[to..to + count])
+    } else {
+        ml_real::NAN
+    }
+}
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { ml_real::NAN }
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// Whether a table with this many rows and columns has `len` elements.
+fn fits(len: usize, rows: usize, cols: usize) -> bool {
+    match ml_vec::product(rows, cols) {
+        Some(n) => n == len,
+        None => false,
+    }
+}
+
+pub fn mirror(a: &mut [f64], n: usize) {
+    for i in 0..n {
+        for j in 0..i {
+            let v = cell(&a, j *% n +% i);
+            set(&mut a, i *% n +% j, v);
+        }
+    }
+}
+
+/// `out[i, ..] = a[i, ..] T` for `rows` rows.
+fn times_turn(l: &Layout, a: &[f64], rows: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    fill(&mut out, 0.0);
+    for i in 0..rows {
+        let (from, to) = (i *% l.raws, i *% l.columns);
+        let v = cell(&a, from);
+        set(&mut out, to, v);
+        for k in 0..l.blocks.len() {
+            let b = l.blocks[k];
+            for r in 0..b.size {
+                let f = cell(&a, from +% b.raw +% r);
+                if f != 0.0 {
+                    add_part(
+                        f,
+                        &l.turns,
+                        b.turn +% r *% b.columns,
+                        &mut out,
+                        to +% b.column,
+                        b.columns,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `out = T a` for a table `a` with `cols` columns.
+fn turn_times(l: &Layout, a: &[f64], cols: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    fill(&mut out, 0.0);
+    add_part(1.0, &a, 0, &mut out, 0, cols);
+    for k in 0..l.blocks.len() {
+        let b = l.blocks[k];
+        for r in 0..b.size {
+            for j in 0..b.columns {
+                let f = cell(&l.turns, b.turn +% r *% b.columns +% j);
+                if f != 0.0 {
+                    add_part(f, &a, (b.column +% j) *% cols, &mut out, (b.raw +% r) *% cols, cols);
+                }
+            }
+        }
+    }
+}
+
+/// `out = T^T a` for a table `a` with `cols` columns.
+fn transposed_times(l: &Layout, a: &[f64], cols: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    fill(&mut out, 0.0);
+    add_part(1.0, &a, 0, &mut out, 0, cols);
+    for k in 0..l.blocks.len() {
+        let b = l.blocks[k];
+        for r in 0..b.size {
+            for j in 0..b.columns {
+                let f = cell(&l.turns, b.turn +% r *% b.columns +% j);
+                if f != 0.0 {
+                    add_part(f, &a, (b.raw +% r) *% cols, &mut out, (b.column +% j) *% cols, cols);
+                }
+            }
+        }
+    }
+}
+
+/// `out[i, ..] = a[i, ..] T^T` for `rows` rows.
+fn times_transposed(l: &Layout, a: &[f64], rows: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        let (from, to) = (i *% l.columns, i *% l.raws);
+        let v = cell(&a, from);
+        set(&mut out, to, v);
+        for k in 0..l.blocks.len() {
+            let b = l.blocks[k];
+            for r in 0..b.size {
+                let v = dot_part(
+                    &l.turns,
+                    b.turn +% r *% b.columns,
+                    &a,
+                    from +% b.column,
+                    b.columns,
+                );
+                set(&mut out, to +% b.raw +% r, v);
+            }
+        }
+    }
+}
+
+pub fn inward(l: &Layout, a: &[f64], work: &mut [f64], out: &mut [f64]) {
+    let whole = fits(a.len(), l.raws, l.raws) && fits(out.len(), l.columns, l.columns);
+    if whole && fits(work.len(), l.raws, l.columns) {
+        times_turn(&l, &a, l.raws, &mut work);
+        transposed_times(&l, &work, l.columns, &mut out);
+        mirror(&mut out, l.columns);
+    }
+}
+
+pub fn outward(l: &Layout, a: &[f64], work: &mut [f64], out: &mut [f64]) {
+    let whole = fits(a.len(), l.columns, l.columns) && fits(out.len(), l.raws, l.raws);
+    if whole && fits(work.len(), l.raws, l.columns) {
+        turn_times(&l, &a, l.columns, &mut work);
+        times_transposed(&l, &work, l.raws, &mut out);
+        mirror(&mut out, l.raws);
+    }
+}
+
+pub fn inward_vector(l: &Layout, a: &[f64], out: &mut [f64]) {
+    if a.len() == l.raws && out.len() == l.columns {
+        transposed_times(&l, &a, 1, &mut out);
+    }
+}
+
+pub fn outward_vector(l: &Layout, a: &[f64], out: &mut [f64]) {
+    if a.len() == l.columns && out.len() == l.raws {
+        turn_times(&l, &a, 1, &mut out);
+    }
+}

@@ -1,0 +1,194 @@
+// The optimizer represents finite binary64 numbers by their IEEE bits.
+// Keep integer differences exact until conversion. No host floating-point
+// mode or fused multiply-add can change the proposed integer coordinate.
+const SIGN: u64 = 0x8000000000000000;
+const FRACTION: u64 = 0x000fffffffffffff;
+const ONE: u64 = 0x3ff0000000000000;
+
+fn number(value_or_error: Option<u64>) -> u64 {
+    match value_or_error {
+        Some(value) => value,
+        None => { assert false; 0 },
+    }
+}
+
+// Fitting spends its time in sums and products. Both have a short way for
+// ordinary numbers. The standard library handles results that are tiny or
+// could overflow, and refuses infinite ones.
+const UNIT: u64 = 0x10000000000000;
+
+pub fn add(a: u64, b: u64) -> u64 {
+    let swap = abs(a) < abs(b);
+    let x = if swap { b } else { a };
+    let y = if swap { a } else { b };
+    let high = (x >> 52) & 2047;
+    let low = (y >> 52) & 2047;
+    if low == 0 || high < 64 || high > 2045 {
+        if abs(y) == 0 && abs(x) != 0 && high < 2047 { return x; }
+        return number(std::binary64::add(a, b));
+    }
+    let distance = (high -% low) as% u32;
+    if distance > 54 { return x; }
+    // Ten more bits than the significand. The last one also stands for all
+    // bits of the smaller number that do not fit.
+    let left = ((x & FRACTION) | UNIT) <<% 10;
+    let wide = ((y & FRACTION) | UNIT) <<% 10;
+    let mut right = wide >> distance;
+    if (right <<% distance) != wide { right = right | 1; }
+    let mut sum = 0u64;
+    let mut e = high -% 1;
+    if (x ^ y) < SIGN {
+        sum = left +% right;
+        if sum >= SIGN {
+            sum = (sum >> 1) | (sum & 1);
+            e = e +% 1;
+        }
+    } else {
+        sum = left -% right;
+        if sum == 0 { return 0; }
+        let mut step = 32u32;
+        while sum < 0x4000000000000000 {
+            if sum < (0x8000000000000000 >> step) {
+                sum = sum <<% step;
+                e = e -% (step as u64);
+            }
+            step = step >> 1;
+        }
+    }
+    let kept = sum >> 10;
+    let rest = sum & 1023;
+    let up = if rest > 512 || (rest == 512 && (kept & 1) == 1) { 1u64 } else { 0 };
+    (x & SIGN) | ((e <<% 52) +% kept +% up)
+}
+
+pub fn sub(a: u64, b: u64) -> u64 { add(a, neg(b)) }
+
+pub fn mul(a: u64, b: u64) -> u64 {
+    let x = (a >> 52) & 2047;
+    let y = (b >> 52) & 2047;
+    let sum = x +% y;
+    if x == 0 || y == 0 || x == 2047 || y == 2047 || sum < 1025 || sum > 3067 {
+        if (abs(a) == 0 && y != 2047) || (abs(b) == 0 && x != 2047) { return (a ^ b) & SIGN; }
+        return number(std::binary64::mul(a, b));
+    }
+    // One extra bit when the product of the significands reaches two.
+    let product = (((a & FRACTION) | UNIT) as u128) *% (((b & FRACTION) | UNIT) as u128);
+    let extra = (product >> 105) as% u64;
+    let shift = 52u32 +% (extra as% u32);
+    let kept = (product >> shift) as% u64;
+    let rest = (product as% u64) & ((1u64 <<% shift) -% 1);
+    let half = 1u64 <<% (shift -% 1);
+    let up = if rest > half || (rest == half && (kept & 1) == 1) { 1u64 } else { 0 };
+    ((a ^ b) & SIGN) | (((sum -% 1024 +% extra) <<% 52) +% kept +% up)
+}
+
+pub fn div(a: u64, b: u64) -> u64 { number(std::binary64::div(a, b)) }
+pub fn abs(a: u64) -> u64 { a & 0x7fffffffffffffff }
+pub fn neg(a: u64) -> u64 { a ^ SIGN }
+pub fn eq(a: u64, b: u64) -> bool { a == b || abs(a | b) == 0 }
+pub fn lt(a: u64, b: u64) -> bool {
+    if (a ^ b) >= SIGN { return a >= SIGN && abs(a | b) != 0; }
+    if a < SIGN { a < b } else { b < a }
+}
+pub fn gt(a: u64, b: u64) -> bool { lt(b, a) }
+pub fn le(a: u64, b: u64) -> bool { !lt(b, a) }
+pub fn ge(a: u64, b: u64) -> bool { !lt(a, b) }
+pub fn min(a: u64, b: u64) -> u64 { if lt(b, a) { b } else { a } }
+pub fn max(a: u64, b: u64) -> u64 { if lt(a, b) { b } else { a } }
+pub fn f(n: usize) -> u64 { std::binary64::from_u64(n as u64) }
+pub fn frac(n: usize, d: usize) -> u64 { div(f(n), f(d)) }
+
+// Keep the leading 53 bits, then round once to nearest, ties to even.
+// A carry out of the significand increments the exponent.
+pub fn mag(x: u128) -> u64 {
+    if x <= u64::MAX as u128 { return std::binary64::from_u64(x as u64); }
+    let mut shift = 12u32;
+    let mut top = x >> 12;
+    for i in 0usize..6 {
+        let amount = 32u32 >> (i as u32);
+        if top >> amount >= 0x10000000000000 {
+            top = top >> amount;
+            shift += amount;
+        }
+    }
+    let half = 1u128 << (shift-1);
+    let tail = x - (top << shift);
+    let extra = if tail > half || (tail == half && (top & 1) != 0) { 1u64 } else { 0u64 };
+    ((1074u64 + (shift as u64)) << 52) + (top as u64) + extra
+}
+
+pub fn delta(x: u128, y: u128) -> u64 {
+    if x >= y { mag(x-y) } else { neg(mag(y-x)) }
+}
+
+pub fn trunc(a: u64) -> u128 {
+    if a < ONE || a >= SIGN { return 0; }
+    let power = ((a >> 52) - 1023) as u32;
+    if power >= 128 { return u128::MAX; }
+    let raw = ((a & FRACTION) | 0x10000000000000) as u128;
+    if power < 52 { raw >> (52-power) } else { raw << (power-52) }
+}
+
+pub fn round(a: u64) -> u64 {
+    let x = abs(a);
+    if x < 0x3fe0000000000000 { return a & SIGN; }
+    if x < ONE { return (a & SIGN) | ONE; }
+    if x >= 0x4330000000000000 { return a; }
+    let unit = 1u64 << (1075 - ((x >> 52) as u32));
+    (a + (unit >> 1)) & !(unit-1)
+}
+
+pub fn shifted(x: u128, maximum: u128, step: u64) -> u128 {
+    let size = trunc(round(abs(step)));
+    if step >= SIGN { return if size > x { 0u128 } else { x-size }; }
+    if size > maximum - x { maximum } else { x+size }
+}
+
+// Normalize to a 105- or 106-bit integer. For floor root r, round up
+// exactly when the integral remainder is greater than r.
+pub fn sqrt(a: u64) -> u64 {
+    if abs(a) == 0 { return a; }
+    assert a < 0x7ff0000000000000;
+    let mut e = (a >> 52) + 1023;
+    let mut mantissa = (a & FRACTION) as u128;
+    if e == 1023 {
+        e += 1;
+        for i in 0usize..52 {
+            if mantissa >= 0x10000000000000 { break; }
+            mantissa = mantissa << 1;
+            e -= 1;
+        }
+    } else {
+        mantissa += 0x10000000000000;
+    }
+    let scaled = mantissa << (52u32 + ((e & 1) as u32));
+    let mut root = 1u128 << 53;
+    for i in 0usize..8 {
+        let next = (root + scaled / root) >> 1;
+        if next >= root { break; }
+        root = next;
+    }
+    let remainder = scaled - root * root;
+    assert remainder <= 2 * root;
+    if remainder > root { root += 1; }
+    (((e >> 1) - 1) << 52) + (root as u64)
+}
+
+#[test]
+fn boundaries() {
+    assert eq(neg(0), 0);
+    assert !lt(neg(0), 0) && lt(neg(ONE), 0);
+    assert gt(neg(ONE), neg(f(2)));
+    assert mag(u128::MAX) == 0x47f0000000000000;
+    assert mag((1u128 << 64) + 2048) == 0x43f0000000000000;
+    assert mag((1u128 << 64) + 2049) == 0x43f0000000000001;
+    assert mag((1u128 << 64) + 6144) == 0x43f0000000000002;
+    assert trunc(mag(u128::MAX)) == u128::MAX;
+    assert delta(u128::MAX, u128::MAX-1) == ONE;
+    assert shifted(u128::MAX-1, u128::MAX, frac(3, 2)) == u128::MAX;
+    assert shifted(2, 9, neg(frac(1, 2))) == 1;
+    assert shifted(1, 9, neg(frac(5, 2))) == 0;
+    assert sqrt(f(2)) == 0x3ff6a09e667f3bcd;
+    assert sqrt(1) == 0x1e60000000000000;
+    assert sqrt(0x7fefffffffffffff) == 0x5fefffffffffffff;
+}

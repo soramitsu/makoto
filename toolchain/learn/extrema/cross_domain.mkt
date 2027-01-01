@@ -1,0 +1,179 @@
+// Learn a search schedule from two scientific fields and apply it to a
+// third. With --strides, allow first jumps of up to 2,048 rows and compare
+// eight fixed schedules. cross_domain DATA_DIRECTORY [max|min] [--strides]
+mod real;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod walk;
+mod staged;
+mod fields;
+use cohort::Cohort;
+use staged::Schedule;
+use score::Truth;
+use fields::Fields;
+
+const EEG_RATE: usize = 160;
+// Rows of 1, 2, 4 and so on up to 2,048.
+const WIDEST: usize = 12;
+
+// Kepler has no regular rate.
+fn rate(c: &Cohort, field: usize) -> usize {
+    if field == 0 { 0 } else if field == 1 { EEG_RATE } else { cohort::rate(&c, 0) }
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+// Fill one row of losses for every group of a field.
+fn fill(c: &Cohort, first: &[usize], hz: usize, minimum: bool, budget: usize, out: &mut [u64]) uses alloc {
+    let groups = first.len() - 1;
+    let width = out.len() / groups;
+    for g in 0usize..groups {
+        staged::measure(&c, first[g], first[g + 1], hz, minimum, budget, &mut out[g * width..(g + 1) * width]);
+    }
+}
+
+fn measure(c: &Cohort, r: usize, s: Schedule, hz: usize, budget: usize, t: Truth) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let first = staged::stride(s, hz);
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    for seed in 0usize..score::SEEDS {
+        let start = os_steady_ns();
+        staged::probe(t.minimum, &c.ranks[base..end], s.eighths, first, seed as u64, &mut traces[seed * budget..(seed + 1) * budget]);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+    }
+    score::show(&c, r, t, budget, &traces);
+    print_str(",");
+    staged::show(s, hz);
+    score::field(score::median(&mut elapsed), 0);
+    print_str("\n");
+}
+
+// Search one group of the target field.
+fn evaluate(f: &Fields, target: usize, c: &Cohort, from: usize, to: usize, held: usize, own: &[u64], timed: &[u64], pair: &[u64], width: usize, minimum: bool, budget: usize) uses alloc, io, time {
+    let wide = width > staged::CANDIDATES;
+    let external = held == fields::EXTERNAL;
+    let mut groups: Vec<usize> = vec_new();
+    let count = fields::groups(target);
+    assert vec_try_reserve(&mut groups, count);
+    for g in 0usize..count { if fields::trains(target, g, held) { vec_push(&mut groups, g); } }
+    let both = [0usize, 1];
+    let grids = if wide { WIDEST + 1 - staged::LEVELS } else { 1 };
+    for r in from..to {
+        let t = score::truth(&c, r, minimum);
+        fields::describe(&c, target, external, r);
+        print_str(",-");
+        fields::task(minimum, budget);
+        print_str("refined");
+        measure(&c, r, staged::refined(), 0, budget, t);
+        for family in 0usize..2 { for grid in 0usize..grids {
+            let levels = staged::LEVELS + grid;
+            let s = if family == 0 { staged::select(&pair, width, &both, levels) }
+                else { staged::select(&own, width, &groups, levels) };
+            fields::describe(&c, target, external, r);
+            if family == 0 { fields::sources(&f, target); } else { fields::peers(&f, target, held); }
+            fields::task(minimum, budget);
+            if family == 0 { print_str("cross"); } else { print_str("same"); }
+            if grid > 0 { print_uint(1u64 << ((levels - 1) as u32)); }
+            measure(&c, r, s, 0, budget, t);
+        } }
+        if wide {
+            for k in 0usize..8 {
+                // 16 and 32 rows, then the six limits.
+                let s = Schedule { eighths: 2, level: k + 4 };
+                fields::describe(&c, target, external, r);
+                print_str(",-");
+                fields::task(minimum, budget);
+                print_str("fixed");
+                print_uint(staged::stride(s, 0) as u64);
+                measure(&c, r, s, 0, budget, t);
+            }
+        } else {
+            // The earlier studies used milliseconds where the rate allows.
+            let hz = if target == 2 { cohort::rate(&c, r) } else { rate(&c, target) };
+            let s = if target == 0 { staged::select(&own, width, &groups, staged::LEVELS) }
+                else { staged::select(&timed, width, &groups, staged::LEVELS) };
+            fields::describe(&c, target, external, r);
+            fields::peers(&f, target, held);
+            fields::task(minimum, budget);
+            print_str("native");
+            measure(&c, r, s, hz, budget, t);
+        }
+    }
+}
+
+fn compare(f: &Fields, wide: bool, minimum: bool, budget: usize) uses alloc, io, time {
+    let width = if wide { WIDEST * staged::SHARES } else { staged::CANDIDATES };
+    let mut stars = zeros(16 * width);
+    let mut people = zeros(20 * width);
+    let mut events = zeros(16 * width);
+    fill(&f.kepler, &f.stars, 0, minimum, budget, &mut stars);
+    fill(&f.eeg, &f.people, 0, minimum, budget, &mut people);
+    fill(&f.us, &f.events, 0, minimum, budget, &mut events);
+    // One row per field. Each field gets one vote whatever its size.
+    let mut means = zeros(3 * width);
+    staged::mean(&stars, &mut means[0..width]);
+    staged::mean(&people, &mut means[width..2 * width]);
+    staged::mean(&events, &mut means[2 * width..3 * width]);
+    let mut pair = zeros(2 * width);
+    for i in 0usize..2 * width { pair[i] = means[width + i]; }
+    for g in 0usize..16 { evaluate(&f, 0, &f.kepler, g, g + 1, g, &stars, &stars, &pair, width, minimum, budget); }
+    for i in 0usize..width { pair[i] = means[i]; }
+    let mut clock = zeros(20 * width);
+    if !wide { fill(&f.eeg, &f.people, EEG_RATE, minimum, budget, &mut clock); }
+    for g in 0usize..20 { evaluate(&f, 1, &f.eeg, g, g + 1, g, &people, &clock, &pair, width, minimum, budget); }
+    for i in 0usize..width { pair[width + i] = means[width + i]; }
+    // Californian recordings run at 200 Hz, where both grids coincide.
+    for g in 0usize..16 {
+        evaluate(&f, 2, &f.us, f.events[g], f.events[g + 1], g, &events, &events, &pair, width, minimum, budget);
+    }
+    evaluate(&f, 2, &f.nz, 0, f.nz.count, fields::EXTERNAL, &events, &events, &pair, width, minimum, budget);
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: cross_domain DATA_DIRECTORY [max|min] [--strides]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut path = [0u8; 4096];
+    let mut more = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    if n <= 0 || os_arg(4, &mut more) != -2 { return usage(); }
+    let mut side = 2usize;
+    let mut wide = false;
+    for i in 2usize..4 {
+        let mut word = [0u8; 16];
+        let k = os_arg(i, &mut word);
+        if k != -2 {
+            if k <= 0 { return usage(); }
+            let size = k as usize;
+            if i == 2 && fields::same(&word[0usize..size], b"max") { side = 0; }
+            else if i == 2 && fields::same(&word[0usize..size], b"min") { side = 1; }
+            else if !wide && fields::same(&word[0usize..size], b"--strides") { wide = true; }
+            else { return usage(); }
+        }
+    }
+    let f = fields::load(&path[0usize..n as usize]);
+    if !f.good { return fields::refuse(); }
+    fields::credit();
+    fields::header();
+    print_str("\n");
+    for k in 0usize..2 {
+        if side == 2 || side == k {
+            for size in 0usize..3 { compare(&f, wide, k == 1, fields::budget(size)); }
+        }
+    }
+    0
+}

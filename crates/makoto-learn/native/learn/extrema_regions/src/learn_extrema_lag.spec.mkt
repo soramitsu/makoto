@@ -1,0 +1,274 @@
+use learn_extrema_heap::Above;
+use learn_extrema_places::Places;
+use learn_extrema_region::{RegionModel, RegionRun};
+use learn_extrema_series::Run;
+use learn_extrema_types::{Direction, Observation, Reader, Report, StopReason};
+use learn_failure::Failure;
+use ml_error::Error;
+
+// Learn which signed offsets from an observed count predict extreme readings.
+
+/// The offsets that a model tries: 1, 2, 4, ... and 256 in both directions.
+pub const OFFSETS: usize = 18;
+
+/// Raw counts in bins of four, plus 256.
+pub const BINS: usize = 65;
+
+/// Offset `i` of the family: -1, 1, -2, 2, and so on to -256, 256.
+pub fn offset(i: usize) -> i64
+    ensures i == 0 ==> result == -1;
+
+example offset(0) == -1;
+example offset(0) != 1;
+
+/// An offset with the lift that a source bin gives it, in units of 1e-12.
+#[derive(Copy)]
+pub struct Choice {
+    pub rate: i64,
+    pub delta: i64,
+}
+
+/// Rank unmeasured neighbors by their learned chance of an extreme count. All pilot and follow-up
+/// measurements share a single fixed budget.
+pub struct LagModel {
+    pub direction: Direction,
+    /// `OFFSETS` choices for each of the `BINS` bins, sorted by decreasing worst training-row lift.
+    pub ranked: Vec<Choice>,
+}
+
+/// How a learned region takes part in a lag search. `Uniform` ignores it.
+#[derive(Copy)]
+pub enum Guidance {
+    Uniform,
+    /// The pilot is the search of the region.
+    RegionalPilot,
+    /// The region breaks ties of equally ranked proposals.
+    RegionalTies,
+    /// The region multiplies positive rates, and the pilot has its own length.
+    Weighted { pilot: usize, bonus_eighths: u16 },
+}
+
+/// The next offset to try from an observed count. A higher rate comes first, then a preferred
+/// target, then the earlier observation.
+#[derive(Copy)]
+pub struct Proposal {
+    pub rate: i64,
+    pub preferred: bool,
+    /// The number of the observation, from 1.
+    pub order: usize,
+    pub time: usize,
+    pub bin: usize,
+    pub choice: usize,
+}
+
+example Proposal::above(
+    Proposal { rate: 5, preferred: false, order: 1, time: 0, bin: 0, choice: 0 },
+    Proposal { rate: 5, preferred: false, order: 2, time: 0, bin: 0, choice: 0 },
+) == true;
+example Proposal::above(
+    Proposal { rate: 5, preferred: false, order: 1, time: 0, bin: 0, choice: 0 },
+    Proposal { rate: 5, preferred: false, order: 2, time: 0, bin: 0, choice: 0 },
+) != false;
+
+/// The rank of a rate, times eight. It fits even for the largest bonus. A source's multiplier is
+/// constant for all positive proposals, preserving its sorted offset order.
+pub fn priority(rate: i64, preferred: bool, bonus_eighths: u16) -> i64
+    ensures rate == 0 ==> result == 0;
+
+example priority(0, true, 4) == 0;
+example priority(0, true, 4) != 1;
+
+/// A search in progress. Ask `next` for a time and answer with `tell`.
+pub struct LagRun {
+    pub direction: Direction,
+    pub guidance: Guidance,
+    pub len: usize,
+    pub cap: usize,
+    /// The pilot, in the first of these for `RegionalPilot` and in the second one otherwise.
+    pub regional: RegionRun,
+    pub uniform: Run,
+    /// Times that fill a mixed pilot up to `total_pilot` calls before the lag proposals, and how
+    /// many of them were taken or skipped.
+    pub starts: Vec<usize>,
+    pub taken: usize,
+    pub total_pilot: usize,
+    pub seen: Places,
+    pub pending: Vec<Proposal>,
+    /// The report so far, once the pilot is over.
+    pub piloted: bool,
+    pub best: Observation,
+    pub calls: usize,
+    pub uniform_calls: usize,
+    pub stop: StopReason,
+    pub seed: Option<u64>,
+    pub current: Option<usize>,
+}
+
+impl LagModel {
+    /// Estimate conditional tail rates at offsets ±1, ±2, ..., ±256 (powers of two). Prefer effects
+    /// that recur across whole training recordings.
+    pub fn fit(direction: Direction, training: &[Vec<u16>]) -> Result<LagModel, Failure>
+        uses alloc
+        ensures training.len() == 0 ==> is_err(result);
+
+    /// Begin a guided search. After its pilot, times from `starts` fill the first `total_pilot`
+    /// calls. They use the same set of measured times, meter and heap as the follow-ups.
+    pub fn begin(
+        &self,
+        guidance: Guidance,
+        region: &RegionModel,
+        len: usize,
+        budget: usize,
+        seed: Option<u64>,
+        total_pilot: usize,
+        starts: Vec<usize>,
+    ) -> Result<LagRun, Failure>
+        uses alloc;
+
+    /// The model fitted without the training recording `omit`. `usize::MAX` omits none.
+    pub fn fit_without(direction: Direction, training: &[Vec<u16>], omit: usize) -> Result<
+        LagModel,
+        Failure,
+    >
+        uses alloc
+        ensures training.len() == 0 ==> is_err(result);
+}
+
+/// Sample three quarters uniformly, then try the highest-ranked unused offsets from all
+/// observations. Ties favor the earliest observation. A physical limit can stop either phase.
+/// Supply a report's seed to replay.
+pub fn search<T: Reader>(
+    model: &LagModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Report, Failure>
+    uses io, alloc;
+
+/// `search` with a learned region.
+pub fn search_guided<T: Reader>(
+    model: &LagModel,
+    guidance: Guidance,
+    region: &RegionModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Report, Failure>
+    uses io, alloc;
+
+example LagModel::fit(Direction::Max, []) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            108,
+            97,
+            103,
+            32,
+            102,
+            105,
+            116,
+            116,
+            105,
+            110,
+            103,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            32,
+            116,
+            114,
+            97,
+            105,
+            110,
+            105,
+            110,
+            103,
+            32,
+            114,
+            101,
+            99,
+            111,
+            114,
+            100,
+            105,
+            110,
+            103,
+        ],
+    },
+);
+example LagModel::fit(Direction::Max, []) != Ok(LagModel { direction: Direction::Max, ranked: [] });
+example LagModel::fit_without(Direction::Max, [], 0) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            108,
+            97,
+            103,
+            32,
+            102,
+            105,
+            116,
+            116,
+            105,
+            110,
+            103,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            32,
+            116,
+            114,
+            97,
+            105,
+            110,
+            105,
+            110,
+            103,
+            32,
+            114,
+            101,
+            99,
+            111,
+            114,
+            100,
+            105,
+            110,
+            103,
+        ],
+    },
+);
+example LagModel::fit_without(Direction::Max, [], 0) != Ok(
+    LagModel { direction: Direction::Max, ranked: [] },
+);
+
+/// A region model without bins, for a search that uses none.
+pub fn no_region(direction: Direction) -> RegionModel;
+
+/// The time to measure now, or `None` when the search is over. The models are those of `begin`.
+pub fn next(run: &mut LagRun, model: &LagModel, region: &RegionModel) -> Result<
+    Option<usize>,
+    Failure,
+>
+    uses alloc;
+
+/// Take the count of the time that `next` gave out. The result says whether it is the best so far.
+pub fn tell(run: &mut LagRun, model: &LagModel, region: &RegionModel, count: u16) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc;
+
+/// The report of a search that is over.
+pub fn report(run: &LagRun) -> Result<Report, Failure>;

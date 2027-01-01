@@ -1,0 +1,209 @@
+; BpParse says where a term ends. R records which handle the parse
+; returned. Correct decoding of these handles remains a separate
+; obligation. A request parses no body at all.
+(type BdReturn (-> BiI BiI MsWord Prop))
+(def BdTerm (-> ByteStream BiI BdReturn BdReturn)
+  (fn s ByteStream z BiI R BdReturn i BiI j BiI a MsWord
+    (And (BpParse s z i j) (R i j a))))
+(def BdNone BdReturn (fn i BiI j BiI x MsWord (BiEq i j)))
+(def BdFollows (-> BdReturn Prop)
+  (fn F BdReturn (Pi i BiI j BiI x MsWord (-> (F i j x) (BiLe i j)))))
+(def BdForm (-> ByteStream BiI BdReturn MdName BdReturn BcOp)
+  (fn s ByteStream z BiI R BdReturn tag MdName F BdReturn
+      u BiI v BiI n MdName a MsWord x MsWord
+    (Pi p Prop (-> (Pi i BiI j BiI h BiI k BiI b BiI c BiI e BiI f BiI
+      (-> (BlSkip s z u i) (BiNe i z) (BlAccept s z i BlOpen j)
+        (BlWord s z j h k) (BnSlice s h k tag)
+        (BlWord s z k b c) (BnSlice s b c n)
+        (BdTerm s z R c e a) (F e f x) (BlAccept s z f BlClose v) p)) p))))
+(def BdDefine (-> ByteStream BiI BdReturn BcOp)
+  (fn s ByteStream z BiI R BdReturn (BdForm s z R BnDef (BdTerm s z R))))
+(def BdSeal (-> ByteStream BiI BdReturn BcOp)
+  (fn s ByteStream z BiI R BdReturn (BdForm s z R BnThm (BdTerm s z R))))
+(def BdCheck (-> ByteStream BiI BdReturn BcOp)
+  (fn s ByteStream z BiI R BdReturn (BdForm s z R BnCheck BdNone)))
+(thm BdTermBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI R BdReturn i BiI j BiI a MsWord
+    (-> (BdTerm s z R i j a) (And (BiLt i j) (BiLe j z)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI R BdReturn i BiI j BiI a MsWord
+      call (BdTerm s z R i j a)
+    (BpBounds inj sep s z i j (left (BpParse s z i j) (R i j a) call))))
+(thm BdBody
+  (-> BiInj BiSep (Pi s ByteStream z BiI R BdReturn (BdFollows (BdTerm s z R))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI R BdReturn i BiI j BiI x MsWord
+      call (BdTerm s z R i j x)
+    (BbWeak i j (left (BiLt i j) (BiLe j z) (BdTermBounds inj sep s z R i j x call)))))
+(thm BdNoBody (BdFollows BdNone)
+  (fn i BiI j BiI x MsWord eq (BiEq i j) (eq (BiLe i) (BiSelf i))))
+(thm BdWord
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI k BiI
+    (-> (BlWord s z i j k) (BiLt i k))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI k BiI word (BlWord s z i j k)
+    (BlWordBounds inj sep s z i j k word (BiLt i k)
+      (fn le (BiLe i j) tail (And (BiLt j k) (BiLe k z))
+        (BiEarlier i j k le (left (BiLt j k) (BiLe k z) tail))))))
+(thm BdStart
+  (-> BiInj BiSep (Pi s ByteStream z BiI u BiI i BiI j BiI h BiI k BiI
+    (-> (BlSkip s z u i) (BlAccept s z i BlOpen j) (BlWord s z j h k) (BiLt u k))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI u BiI i BiI j BiI h BiI k BiI
+      skip (BlSkip s z u i) open (BlAccept s z i BlOpen j) tag (BlWord s z j h k)
+    (BiEarlier u i k (left (BiLe u i) (BiLe i z) (BlSkipBounds inj sep s z u i skip))
+      (BbAdvance i j k
+        (left (BiLt i j) (BiLe j z) (BlAcceptBounds inj sep s z i BlOpen j open))
+        (BdWord inj sep s z j h k tag)))))
+(thm BdMoves
+  (-> BiInj BiSep (Pi s ByteStream z BiI R BdReturn tag MdName F BdReturn
+    (-> (BdFollows F) (BcMoves (BdForm s z R tag F)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI R BdReturn tag MdName F BdReturn
+      follows (BdFollows F) u BiI v BiI n MdName a MsWord x MsWord cmd (BdForm s z R tag F u v n a x)
+    (cmd (BiLt u v)
+      (fn i BiI j BiI h BiI k BiI b BiI c BiI e BiI f BiI
+          skip (BlSkip s z u i) more (BiNe i z) open (BlAccept s z i BlOpen j)
+          word (BlWord s z j h k) spelling (BnSlice s h k tag)
+          name (BlWord s z k b c) key (BnSlice s b c n)
+          ty (BdTerm s z R c e a) body (F e f x) close (BlAccept s z f BlClose v)
+        (BbAdvance u k v (BdStart inj sep s z u i j h k skip open word)
+          (BbAdvance k c v (BdWord inj sep s z k b c name)
+            (BbAdvance c e v
+              (left (BiLt c e) (BiLe e z) (BdTermBounds inj sep s z R c e a ty))
+              (BiEarlier e f v (follows e f x body)
+                (left (BiLt f v) (BiLe v z) (BlAcceptBounds inj sep s z f BlClose v close))))))))))
+
+; b,c delimit the name, c,e delimit the parse call and v is just
+; past the right parenthesis. This observation uses no loop or lookup.
+(def BdUse (-> ByteStream BiI BiI BdReturn MdName MsWord Prop Prop)
+  (fn s ByteStream low BiI z BiI R BdReturn n MdName a MsWord p Prop
+    (Pi j BiI h BiI k BiI b BiI c BiI e BiI v BiI
+      (-> (BiLt low j) (BlWord s z j h k) (BnSlice s h k BnCheck)
+        (BlWord s z k b c) (BnSlice s b c n)
+        (BiLt low b) (BiLt b c) (BiLt c e) (BpParse s z c e) (R c e a)
+        (BlAccept s z e BlClose v) (BiLt e v) (BiLe v z) p))))
+(def BdLocated (-> ByteStream BiI BiI BdReturn BcTest)
+  (fn s ByteStream low BiI z BiI R BdReturn n MdName a MsWord
+    (Pi p Prop (-> (BdUse s low z R n a p) p))))
+(thm BdOrigin
+  (-> BiInj BiSep (Pi s ByteStream low BiI z BiI R BdReturn
+    (BcKeep MjRequest low (BdCheck s z R) (BdLocated s low z R))))
+  (fn inj BiInj sep BiSep s ByteStream low BiI z BiI R BdReturn gate (MtGate MjRequest MdTrue)
+      u BiI v BiI n MdName a MsWord x MsWord le (BiLe low u) cmd (BdCheck s z R u v n a x)
+    (cmd (BdLocated s low z R n a)
+      (fn i BiI j BiI h BiI k BiI b BiI c BiI e BiI f BiI
+          skip (BlSkip s z u i) more (BiNe i z) open (BlAccept s z i BlOpen j)
+          word (BlWord s z j h k) spelling (BnSlice s h k BnCheck)
+          name (BlWord s z k b c) key (BnSlice s b c n)
+          ty (BdTerm s z R c e a) same (BiEq e f) close (BlAccept s z f BlClose v)
+          p Prop give (BdUse s low z R n a p)
+        (let end (BiSym e f same (fn y BiI (BlAccept s z y BlClose v)) close)
+        (let start (BiEarlier low i j
+            (BiTrans low u i le (left (BiLe u i) (BiLe i z) (BlSkipBounds inj sep s z u i skip)))
+            (left (BiLt i j) (BiLe j z) (BlAcceptBounds inj sep s z i BlOpen j open)))
+          (BlWordBounds inj sep s z k b c name p
+            (fn before (BiLe k b) bounds (And (BiLt b c) (BiLe c z))
+              (BlAcceptBounds inj sep s z e BlClose v end p
+                (fn advance (BiLt e v) bound (BiLe v z)
+                  (give j h k b c e v start word spelling name key
+                    (BiTrans (BiS low) k b (BbAdvance low j k start (BdWord inj sep s z j h k word)) before)
+                    (left (BiLt b c) (BiLe c z) bounds)
+                    (left (BiLt c e) (BiLe e z) (BdTermBounds inj sep s z R c e a ty))
+                    (left (BpParse s z c e) (R c e a) ty)
+                    (right (BpParse s z c e) (R c e a) ty) end advance bound)))))))))))
+
+(def BdStop (-> ByteStream BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI (BlSkip s z i z)))
+(def BdSection (-> ByteStream BdReturn MjSlot BiI BiI MtInv MtInv)
+  (fn s ByteStream R BdReturn k MjSlot low BiI z BiI
+    (BcLoop k low (BdDefine s z R) (BdSeal s z R) (BdCheck s z R) (BdStop s z))))
+(thm BdStage
+  (-> BiInj BiSep (Pi s ByteStream R BdReturn k MjSlot low BiI z BiI A MtInv B MtInv H BcTest
+    (-> (BcKeep k low (BdCheck s z R) H) (MtImplies A (BcAcc H B))
+      (MtImplies (BdSection s R k low z A) (BcAcc H (MtStage k B))))))
+  (fn inj BiInj sep BiSep s ByteStream R BdReturn k MjSlot low BiI z BiI A MtInv B MtInv H BcTest
+    (BcStage inj sep k low (BdDefine s z R) (BdSeal s z R) (BdCheck s z R)
+      (BdStop s z) A B H
+      (BdMoves inj sep s z R BnDef (BdTerm s z R) (BdBody inj sep s z R))
+      (BdMoves inj sep s z R BnThm (BdTerm s z R) (BdBody inj sep s z R))
+      (BdMoves inj sep s z R BnCheck BdNone BdNoBody))))
+(def BdPrefix (-> ByteStream BdReturn BiI BiI KsTable MtInv)
+  (fn s ByteStream R BdReturn l BiI r BiI base KsTable
+    (BdSection s R MjProof (BiS l) r (BdSection s R MjLibrary BiZ l (MtInitial base)))))
+(thm BdBefore
+  (-> BiInj BiSep (Pi s ByteStream R BdReturn l BiI r BiI base KsTable H BcTest
+    (MtImplies (BdPrefix s R l r base) (BcAcc H (MtEvidence base)))))
+  (fn inj BiInj sep BiSep s ByteStream R BdReturn l BiI r BiI base KsTable H BcTest
+    (let no (Not (MtGate MjLibrary MdTrue)) (let early (Not (MtGate MjProof MdTrue))
+    (let first (BdSection s R MjLibrary BiZ l (MtInitial base))
+      (BdStage inj sep s R MjProof (BiS l) r first (MtLibrary base) H
+        (fn gate (MtGate MjProof MdTrue) u BiI v BiI n MdName a MsWord x MsWord
+            from (BiLe (BiS l) u) cmd (BdCheck s r R u v n a x)
+          (right no early MtEarly gate (H n a)))
+        (BdStage inj sep s R MjLibrary BiZ l (MtInitial base) (MtInitial base) H
+          (fn gate (MtGate MjLibrary MdTrue) u BiI v BiI n MdName a MsWord x MsWord
+              from (BiLe BiZ u) cmd (BdCheck s l R u v n a x)
+            (left no early MtEarly gate (H n a)))
+          (BcBegin H base))))))))
+(def BdStages (-> ByteStream BiI BiI BiI BdReturn KsTable MtInv)
+  (fn s ByteStream len BiI l BiI r BiI R BdReturn base KsTable
+    (BdSection s R MjRequest (BiS r) len (BdPrefix s R l r base))))
+(def BdRun (-> ByteStream BiI BiI BiI BdReturn KsTable KsTable MdNames BiI MtLog Prop)
+  (fn s ByteStream len BiI l BiI r BiI R BdReturn base KsTable T KsTable N MdNames i BiI Q MtLog
+    (Pi g Prop (-> (Pi p Prop (-> (BfSmall s len l r) (BdStages s len l r R base T N p i Q)
+      (MtExit p (BiLt BiZ i)) g)) g))))
+
+(def BdResult (-> ByteStream BiI BiI BiI BdReturn KsTable KsTable MdNames BiI MtLog Prop)
+  (fn s ByteStream len BiI l BiI r BiI R BdReturn base KsTable T KsTable N MdNames i BiI Q MtLog
+    (And (BfExact s len l r)
+      (And (MtCert base T N i Q) (BcAll (BdLocated s (BiS r) len R) Q)))))
+(thm BdCertificate
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI R BdReturn base KsTable T KsTable
+      N MdNames count BiI Q MtLog
+    (-> (BdRun s len l r R base T N count Q) (BdResult s len l r R base T N count Q))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI R BdReturn base KsTable T KsTable
+      N MdNames count BiI Q MtLog run (BdRun s len l r R base T N count Q)
+    (let H (BdLocated s (BiS r) len R) (let B (MtEvidence base) (let F (MtCert base T N count Q)
+    (let G (BdResult s len l r R base T N count Q)
+      (run G (fn p Prop frame (BfSmall s len l r) stages (BdStages s len l r R base T N p count Q)
+          exit (MtExit p (BiLt BiZ count))
+        (BdStage inj sep s R MjRequest (BiS r) len (BdPrefix s R l r base) B H
+          (BdOrigin inj sep s (BiS r) len R) (BdBefore inj sep s R l r base H)
+          T N p count Q stages G
+          (fn nat (BiNat count) all (BcAll H Q) trace (MtStage MjRequest B T N p count Q)
+            (pair (BfExact s len l r) (And F (BcAll H Q)) (BfSmallExact inj sep s len l r frame)
+              (pair F (BcAll H Q)
+                (fn g Prop give (Pi q Prop
+                    (-> (MtStage MjRequest B T N q count Q) (MtExit q (BiLt BiZ count)) g))
+                  (give p trace exit)) all))))))))))))
+(thm BdNonempty
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI R BdReturn base KsTable T KsTable
+      N MdNames count BiI Q MtLog
+    (-> (BdRun s len l r R base T N count Q)
+      (And (MtAt Q BiZ) (And (MtRange Q count) (MtFunctional Q))))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI R BdReturn base KsTable T KsTable
+      N MdNames count BiI Q MtLog run (BdRun s len l r R base T N count Q)
+    (let H (BdLocated s (BiS r) len R) (let F (MtCert base T N count Q)
+    (let cert (left F (BcAll H Q) (right (BfExact s len l r) (And F (BcAll H Q))
+          (BdCertificate inj sep s len l r R base T N count Q run)))
+    (let out (And (MtRange Q count) (MtFunctional Q))
+      (pair (MtAt Q BiZ) out
+        (left (MtAt Q BiZ) (And (MdPrefix base T N) (And (MtRange Q count) (MtAll T N Q)))
+          (MtReplay inj sep base T N count Q cert))
+        (right (BiNat count) out (MtOrderCert inj sep base T N count Q cert)))))))))
+(thm BdMeaning
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi s ByteStream len BiI l BiI r BiI R BdReturn T KsTable N MdNames count BiI Q MtLog
+      (-> (BdRun s len l r R (MbSmall (KsType h)) T N count Q)
+        (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+          (-> (Q i n role d x a w t)
+            (And (BdLocated s (BiS r) len R n a)
+              (And (MnCut (MbSmall (KsType h)) T N n x) (MtClaim h (d w x) (d w a)))))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH hierarchy (KHierarchy h)
+      bound (mem VInfinite (KsType h)) s ByteStream len BiI l BiI r BiI R BdReturn
+      T KsTable N MdNames count BiI Q MtLog run (BdRun s len l r R (MbSmall (KsType h)) T N count Q)
+      i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState row (Q i n role d x a w t)
+    (let H (BdLocated s (BiS r) len R) (let base (MbSmall (KsType h)) (let F (MtCert base T N count Q)
+    (let G (And (MnCut base T N n x) (MtClaim h (d w x) (d w a)))
+      (right (BfExact s len l r) (And F (BcAll H Q))
+        (BdCertificate inj sep s len l r R base T N count Q run) (And (H n a) G)
+        (fn cert F all (BcAll H Q)
+          (pair (H n a) G (all i n role d x a w t row)
+            (MtCertificate th inf inj sep keys h hierarchy bound T N count Q cert
+              i n role d x a w t row))))))))))

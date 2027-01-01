@@ -1,0 +1,500 @@
+use ml_buffer::Buffer;
+use ml_diagram::{Role, Spot, has_room, inside, level_spot};
+use ml_diagram_block::{STEPS, share};
+use ml_diagram_curve::boxed;
+use ml_diagram_ink::tinted;
+use ml_diagram_key::{Edge, across, along, axis, depth, marks, note, upright, write_upright};
+use ml_diagram_text::{Type, count, is_empty, number, number_label, small_type, trimmed};
+use ml_font_face::Face;
+use ml_geometry::{Point, Rect, point, quarter};
+use ml_label::{Anchor, Baseline, Label, blank};
+use ml_order_links::{nth, real};
+use ml_paint::{Cap, Rgba, fill, pen, stroke};
+use ml_path::Path;
+use ml_plot_sets::{arranged, arranged_sets, has, set_size, whole};
+use ml_plot_theme::hue;
+use ml_plot_ticks::Ticks;
+use ml_real::{clamp, max, min};
+use ml_shapes::circle;
+use ml_vec::push;
+
+/// What a diagram shows, and where.
+struct Matrix {
+    /// The combinations of the columns and the sets of the rows.
+    columns: Vec<usize>,
+    rows: Vec<usize>,
+    /// The names of the rows and the numbers of rows and columns, empty where they have no room.
+    names: Vec<Label>,
+    totals: Vec<Label>,
+    counts: Vec<Label>,
+    upright: bool,
+    /// The place of the dots.
+    grid: Rect,
+}
+
+pub fn upset(fonts: &[Loaded], all: &Overlaps, title: &[u8], what: &[u8], o: &SetOptions) -> Result<
+    Sheet,
+    Error,
+> {
+    let mut s = Sheet::new(&o.theme);
+    let mut area = ml_diagram_key::title(&mut s, &fonts, inside(&o.theme), &title)?;
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let order = arranged(&all, o.columns, o.nowhere)?;
+    let rows = arranged_sets(&all, o.rows)?;
+    if order.len() == 0 || rows.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let mut m = Matrix {
+        columns: vec_new(),
+        rows: rows,
+        names: vec_new(),
+        totals: vec_new(),
+        counts: vec_new(),
+        upright: false,
+        grid: area,
+    };
+    let row = min(1.55 * ty.size, 0.5 * (area.top - area.bottom) / (m.rows.len() as% f64));
+    row_names(&mut s, &mut m, &fonts, ty, &all, row, 0.35 * (area.right - area.left), &o)?;
+    set_totals(&mut s, &mut m, &fonts, ty, &all, row, &o)?;
+    let bars = clamp(0.16 * (area.right - area.left), 4.0 * ty.size, 9.0 * ty.size);
+    let gap = 0.5 * ty.size;
+    let mut left = area.left
+        + widest(&m.totals)
+        + 0.3 * ty.size
+        + bars
+        + gap
+        + widest(&m.names)
+        + gap;
+    // The axis of the columns has the room above the names.
+    left = max(left, area.left + 5.0 * ty.size);
+    let wide = area.right - left;
+    let digit = number_label(&fonts, ty, 0.0, 0)?;
+    let least = max(
+        0.9 * ty.size,
+        if o.numbers { 1.001 * (digit.ascent + digit.descent) } else { 0.0 },
+    );
+    let fits = f64_floor(wide / least) as% usize;
+    if fits == 0 || wide < 2.0 * ty.size {
+        return Err(Error::Limit);
+    }
+    for k in 0..order.len() {
+        if k < fits && k < o.most {
+            push(&mut m.columns, nth(&order, k))?;
+        }
+    }
+    if m.columns.len() == 0 {
+        return Err(Error::Limit);
+    }
+    let text = sentence(&all, &order, m.columns.len(), &o)?;
+    area = note(&mut s, &fonts, area, &text)?;
+    let pitch = min(wide / (m.columns.len() as% f64), 2.4 * ty.size);
+    column_counts(&mut s, &mut m, &fonts, ty, &all, pitch, &o)?;
+    m.grid = Rect {
+        left: left,
+        bottom: area.bottom,
+        right: left + pitch * (m.columns.len() as% f64),
+        top: area.bottom + row * (m.rows.len() as% f64),
+    };
+    let top = Rect {
+        left: area.left,
+        bottom: m.grid.top + 0.7 * ty.size,
+        right: m.grid.right,
+        top: area.top,
+    };
+    if !has_room(top) || top.top - top.bottom < 3.0 * ty.size {
+        return Err(Error::Limit);
+    }
+    paint_rows(&mut s, &m, &all, area.left + widest(&m.totals) + 0.3 * ty.size, bars, row, ty, &o)?;
+    paint_dots(&mut s, &m, &all, row, pitch, &o)?;
+    paint_columns(&mut s, &m, &fonts, &all, top, pitch, &what, ty, &o)?;
+    s.sound()?;
+    Ok(s)
+}
+
+fn widest(all: &[Label]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..all.len() {
+        most = max(most, all[i].width);
+    }
+    most
+}
+
+fn tallest(all: &[Label]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..all.len() {
+        most = max(most, all[i].ascent + all[i].descent);
+    }
+    most
+}
+
+fn none_of(ty: Type) -> Label
+    uses alloc
+{
+    blank(Face::Helvetica, ty.size)
+}
+
+/// The names of the rows in the first size in which all of them fit a row.
+fn row_names(
+    s: &mut Sheet,
+    m: &mut Matrix,
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    row: f64,
+    most: f64,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..STEPS {
+        let own = Type { font: ty.font, size: ty.size * share(k, o.least), markup: ty.markup };
+        let mut names: Vec<Label> = vec_new();
+        let mut cut: Vec<usize> = vec_new();
+        for r in 0..m.rows.len() {
+            let i = m.rows[r];
+            if i < all.names.len() {
+                let mut l = trimmed(&fonts, own, &all.names[i], most)?;
+                if l.cut {
+                    push(&mut cut, i)?;
+                }
+                let label = mem_replace(&mut l.label, none_of(ty));
+                push(&mut names, label)?;
+            }
+        }
+        if tallest(&names) <= row {
+            m.names = names;
+            s.cut = cut;
+            if k > 0 {
+                for r in 0..m.rows.len() {
+                    push(&mut s.reduced, m.rows[r])?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    for r in 0..m.rows.len() {
+        push(&mut m.names, none_of(ty))?;
+        push(&mut s.unnamed, nth(&m.rows, r))?;
+    }
+    Ok(())
+}
+
+/// The sizes of the sets, which have the size of the names.
+fn set_totals(
+    s: &mut Sheet,
+    m: &mut Matrix,
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    row: f64,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    if !o.numbers {
+        return Ok(());
+    }
+    for k in 0..STEPS {
+        let own = Type { font: ty.font, size: ty.size * share(k, o.least), markup: true };
+        let mut out: Vec<Label> = vec_new();
+        for r in 0..m.rows.len() {
+            push(&mut out, number_label(&fonts, own, set_size(&all, m.rows[r]), o.digits)?)?;
+        }
+        if tallest(&out) <= row {
+            m.totals = out;
+            return Ok(());
+        }
+    }
+    for r in 0..m.rows.len() {
+        push(&mut s.unnumbered, m.rows[r])?;
+    }
+    Ok(())
+}
+
+/// The numbers above the columns: level, upright or not at all.
+fn column_counts(
+    s: &mut Sheet,
+    m: &mut Matrix,
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    pitch: f64,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    if !o.numbers {
+        return Ok(());
+    }
+    let mut out: Vec<Label> = vec_new();
+    for k in 0..m.columns.len() {
+        push(&mut out, number_label(&fonts, ty, real(&all.sizes, m.columns[k]), o.digits)?)?;
+    }
+    if widest(&out) <= 0.94 * pitch {
+        m.counts = out;
+    } else {
+        if tallest(&out) <= pitch {
+            m.counts = out;
+            m.upright = true;
+        } else {
+            for k in 0..m.columns.len() {
+                push(&mut s.unnumbered, all.names.len() +% m.columns[k])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the columns do not show, in words.
+fn sentence(all: &Overlaps, order: &[usize], shown: usize, o: &SetOptions) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if shown < order.len() {
+        let mut rest: f64 = 0.0;
+        for k in 0..order.len() {
+            if k >= shown {
+                rest += real(&all.sizes, order[k]);
+            }
+        }
+        count(&mut b, order.len() -% shown);
+        b.text(" of ");
+        count(&mut b, order.len());
+        b.text(" combinations are not shown. They hold ");
+        number(&mut b, rest, 4);
+        b.text(" of ");
+        number(&mut b, whole(&all), 4);
+        b.text(". ");
+    }
+    if !o.nowhere {
+        let mut none: f64 = 0.0;
+        for k in 0..all.sizes.len() {
+            if ml_plot_sets::degree(&all, k) == 0 {
+                none = all.sizes[k];
+            }
+        }
+        if none > 0.0 {
+            number(&mut b, none, 4);
+            b.text(" in none of the sets.");
+        }
+    }
+    b.finish()
+}
+
+fn is_shown(l: &Label) -> bool {
+    !is_empty(&l)
+}
+
+/// Every second row has a stripe behind it. Bars grow from the names to the left.
+fn paint_rows(
+    s: &mut Sheet,
+    m: &Matrix,
+    all: &Overlaps,
+    left: f64,
+    bars: f64,
+    row: f64,
+    ty: Type,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut most: f64 = 0.0;
+    for r in 0..m.rows.len() {
+        most = max(most, set_size(&all, m.rows[r]));
+    }
+    let stripe = tinted(&o.theme, o.theme.quiet, 0.16);
+    let color = tinted(&o.theme, o.theme.ink, 0.5);
+    let gap = 0.5 * ty.size;
+    let end = left + bars;
+    for r in 0..m.rows.len() {
+        let y = m.grid.top - (r as% f64 + 0.5) * row;
+        if r % 2 == 1 {
+            let behind = boxed(
+                Rect {
+                    left: end + 0.5 * gap,
+                    bottom: y - 0.5 * row,
+                    right: m.grid.right,
+                    top: y + 0.5 * row,
+                },
+            );
+            s.scene.draw(&behind, fill(stripe));
+        }
+        let size = set_size(&all, m.rows[r]);
+        let long = if most > 0.0 { bars * (size / most) } else { 0.0 };
+        if long > 0.0 {
+            let bar = boxed(
+                Rect { left: end - long, bottom: y - 0.32 * row, right: end, top: y + 0.32 * row },
+            );
+            s.scene.draw(&bar, fill(color));
+        }
+        if r < m.totals.len() {
+            let spot = level_spot(end - long - 0.3 * ty.size, y, Anchor::Right, Baseline::Middle);
+            s.write(Role::Value, m.rows[r], &m.totals[r], spot, o.theme.ink)?;
+        }
+        if r < m.names.len() {
+            if is_shown(&m.names[r]) {
+                let spot = level_spot(end + gap, y, Anchor::Left, Baseline::Middle);
+                s.write(Role::Name, m.rows[r], &m.names[r], spot, o.theme.ink)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The colour of columns: their bars and dots.
+fn column_color(o: &SetOptions) -> Rgba {
+    tinted(&o.theme, hue(&o.theme, 0), 0.95)
+}
+
+fn paint_dots(
+    s: &mut Sheet,
+    m: &Matrix,
+    all: &Overlaps,
+    row: f64,
+    pitch: f64,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let r = min(0.32 * min(row, pitch), 0.6 * o.theme.marker);
+    let mut empty: Vec<Point> = vec_new();
+    let mut full: Vec<Point> = vec_new();
+    let mut path = Path::new();
+    let mut lines = false;
+    for c in 0..m.columns.len() {
+        let x = m.grid.left + (c as% f64 + 0.5) * pitch;
+        let mut first = NAN_Y;
+        let mut last = NAN_Y;
+        for i in 0..m.rows.len() {
+            let at = point(x, m.grid.top - (i as% f64 + 0.5) * row);
+            if has(&all, m.columns[c], m.rows[i]) {
+                push(&mut full, at)?;
+                if first == NAN_Y {
+                    first = at.y;
+                }
+                last = at.y;
+            } else {
+                push(&mut empty, at)?;
+            }
+        }
+        if last < first {
+            path.move_to(x, first);
+            path.line_to(x, last);
+            lines = true;
+        }
+    }
+    let mut dot = Path::new();
+    circle(&mut dot, 0.0, 0.0, r);
+    let shape = s.scene.symbol(&dot);
+    if empty.len() > 0 {
+        s.scene.marks(shape, &empty, fill(tinted(&o.theme, o.theme.quiet, 0.38)));
+    }
+    let color = column_color(&o);
+    if lines {
+        s.scene.draw(&path, stroke(color, max(0.5 * r, 0.4)));
+    }
+    if full.len() > 0 {
+        s.scene.marks(shape, &full, fill(color));
+    }
+    Ok(())
+}
+
+/// A height that no row has.
+const NAN_Y: f64 = -1e9;
+
+/// The bars above the matrix with their axis. Numbers above the bars have room below the upper edge.
+fn paint_columns(
+    s: &mut Sheet,
+    m: &Matrix,
+    fonts: &[Loaded],
+    all: &Overlaps,
+    top: Rect,
+    pitch: f64,
+    what: &[u8],
+    ty: Type,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut most: f64 = 0.0;
+    for c in 0..m.columns.len() {
+        most = max(most, real(&all.sizes, m.columns[c]));
+    }
+    let over = if m.counts.len() == 0 {
+        0.0
+    } else {
+        0.3 * ty.size + (if m.upright { widest(&m.counts) } else { tallest(&m.counts) })
+    };
+    let mut place = top;
+    place.left = m.grid.left - 0.4 * ty.size;
+    place.top = top.top - over;
+    if place.top - place.bottom < 1.5 * ty.size {
+        return Err(Error::Limit);
+    }
+    let k = marks(&s, &fonts, 0.0, most, place.top - place.bottom, Edge::Left, over == 0.0)?;
+    axis(&mut s, &k, place, Edge::Left, false)?;
+    let far = depth(&s, &k, Edge::Left);
+    name_axis(&mut s, &fonts, &k, place, top, far, &what, ty)?;
+    let color = column_color(&o);
+    for c in 0..m.columns.len() {
+        let x = m.grid.left + (c as% f64 + 0.5) * pitch;
+        let high = along(&k, real(&all.sizes, m.columns[c])) * (place.top - place.bottom);
+        let bar = boxed(
+            Rect {
+                left: x - 0.35 * pitch,
+                bottom: place.bottom,
+                right: x + 0.35 * pitch,
+                top: place.bottom + high,
+            },
+        );
+        s.scene.draw(&bar, fill(color));
+        if c < m.counts.len() {
+            let at = point(x, place.bottom + high + 0.3 * ty.size);
+            let spot = if m.upright {
+                Spot { at: at, anchor: Anchor::Left, baseline: Baseline::Middle, turn: quarter(1) }
+            } else {
+                level_spot(at.x, at.y, Anchor::Center, Baseline::Bottom)
+            };
+            s.write(Role::Value, all.names.len() +% m.columns[c], &m.counts[c], spot, o.theme.ink)?;
+        }
+    }
+    Ok(())
+}
+
+/// The name of the axis beside its numbers, with their power of ten if they have one.
+fn name_axis(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    k: &Ticks,
+    place: Rect,
+    top: Rect,
+    far: f64,
+    what: &[u8],
+    ty: Type,
+) -> Result<(), Error>
+    uses alloc
+{
+    let factor = ml_diagram_key::power(&s, &fonts, &k)?;
+    if is_shown(&factor) {
+        let spot = level_spot(
+            place.left - s.theme.tick,
+            place.top + 0.6 * ty.size,
+            Anchor::Right,
+            Baseline::Bottom,
+        );
+        let ink = s.theme.ink;
+        s.write(Role::Tick, 0, &factor, spot, ink)?;
+    }
+    if what.len() == 0 {
+        return Ok(());
+    }
+    let name = upright(&fonts, &s.theme, &what, place.top - place.bottom)?;
+    let deep = across(&name) + 0.4 * s.theme.size;
+    if name.lines.len() == 0 || place.left - far - top.left < deep {
+        s.unlabelled = true;
+        return Ok(());
+    }
+    // As near to the numbers as the lines of the name allow.
+    let y = 0.5 * (place.bottom + place.top);
+    write_upright(&mut s, &name, place.left - far - deep, y)
+}

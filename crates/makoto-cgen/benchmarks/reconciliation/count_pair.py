@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """Direct paired comparison of the count-first and grouped Makoto batches.
 
-The unmodified mixes.rs trial format calls the first arm M and the second R.
-Here M runs count-first and R runs grouped. The Rust receipt sums remain the
-independent oracle. Each link order gets all 120 pairs for every distribution.
+The archived trial format calls the first arm M and the second R. Here M runs
+count-first and R runs grouped. The archived receipt sums were the independent
+oracle. Each link order has all 120 pairs for every distribution. For a new
+pair of kernels use driver/study.sh --against.
 """
 import argparse
 import csv
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import platform
 import struct
-import subprocess
 
 import mixes
 import paired_stats
@@ -21,44 +19,48 @@ import paired_stats
 
 SAMPLES = 120
 ORDERS = ("count-first", "grouped-first")
-MIX_SOURCE = "558543d5244f7b1804a7f2ad04bbc61366b630e91acc33246a056436497edb9d"
+# The archived binding ends with this adapter for the grouped arm.
+ADAPTER = 264, "54e464da0c7a66b9f40cb6cda5e8fa7e4e11953b625a73f4fd5a5605cfeabfec"
 GROUPED_OBJ = "46eefc8fda6a8aac184dc35d7412f54e31726fa166a70553ffac28d17747e93f"
 LOOPS = {
     "count": "2380ac38f29bfa1d6f9939f78beffde3e7c5193a3826614e8c437a542f38615b",
     "grouped": "9b51d9c7f47328d5730169e674c74cc6dab53dcb0cf41eb751ef47a09aa84d24",
 }
-SYMBOL = mixes.arm.SYMBOL[1:]
+SYMBOL = "makoto_23niue_fee_reconciliation_14reconciliation_record_batch"
+WRAPPER = "_4main6corpus3ffi12record_batch"
 EXPORTS = ("record_one", "record_batch", "report_period", "close_period", "lifetime_valid",
            "maintenance_window_ok", "payment_window_ok")
 require, digest = mixes.require, mixes.digest
 
 
-def binding(text):
-    """Clone just the declaration and two wrappers, sharing all types and guards."""
-    require(sha256(text.encode()).hexdigest() == mixes.SOURCES["selfcheck.rs"], "unrecognized binding")
-    decl = next(line for line in text.splitlines() if f"pub fn {SYMBOL}(" in line)
-    text = text.replace(decl, decl + "\n" + decl.replace(SYMBOL, "grouped_" + SYMBOL))
-    for old, new in [("record_raw", "grouped_raw"), ("record_batch", "grouped_batch")]:
-        start = text.index("    pub fn " + old + "(")
-        end = text.index("\n    }", start) + len("\n    }")
-        extra = text[start:end].replace("pub fn " + old, "pub fn " + new)
-        extra = extra.replace("record_raw(", "grouped_raw(").replace(SYMBOL, "grouped_" + SYMBOL)
-        text = text[:end] + "\n" + extra + text[end:]
-    # Inline the Sums conversion so both timed arms make the same FFI call sequence.
-    return text.replace("fn ref_record(", "fn rust_record(") + """
-#[inline(always)]
-fn ref_record(t: &mut Sums, c: &ffi::Columns, lo: usize, hi: usize) -> (usize, u8) {
-    let mut native = mk_totals(t);
-    let got = ffi::grouped_batch(&mut native, c, lo, hi);
-    *t = mk_sums(&native);
-    (got.accepted as usize, got.code)
-}
-"""
+def binding(data, original):
+    """Check the archived binding against the reference that it extends.
+
+    It repeats one declaration and two wrappers of the original under grouped
+    names, renames the loop and appends a pinned adapter. All types and guards
+    are the original lines in their original order.
+    """
+    require(sha256(original).hexdigest() == mixes.SOURCES["selfcheck.rs"], "unrecognized binding")
+    size, pin = ADAPTER
+    require(sha256(data[-size:]).hexdigest() == pin and data.count(b" rust_record(") == 1,
+            "changed source selfcheck.rs")
+    lines, added, at = original.splitlines(True), [], 0
+    for line in data[:-size].replace(b" rust_record(", b" ref_record(").splitlines(True):
+        if at < len(lines) and line == lines[at]:
+            at += 1
+        else:
+            added.append(line)
+    symbol = SYMBOL.encode()
+    known = set(lines)
+    restored = [line.replace(b"grouped_raw(", b"record_raw(").replace(b"grouped_batch(", b"record_batch(")
+                .replace(b"grouped_" + symbol, symbol) for line in added]
+    require(at == len(lines) and len(added) == 10 and sum(b"grouped_" in line for line in added) == 5
+            and known.issuperset(restored), "changed source selfcheck.rs")
 
 
 def commands(order):
     require(order in ORDERS, "unknown object order")
-    cc, rust = mixes.compile_commands(True)
+    cc, rust = mixes.archived_commands("thread")
     symbols = [SYMBOL.removesuffix("record_batch") + name for name in EXPORTS]
     defines = [f"-D{s}=grouped_{s}" for s in symbols]
     second = [*cc[:cc.index("-c")], *defines, "-c", "grouped.c", "-o", "grouped.o"]
@@ -72,13 +74,10 @@ def inputs(root):
     fixtures = [mixes.count_fixture(count), mixes.grouped_fixture(grouped)]
     bodies = [mixes.check_inputs(p, f) for p, f in zip((count, grouped), fixtures)]
     programs = {
-        "kernel.c": (count / "kernel.c").read_bytes(),
-        "grouped.c": (grouped / "kernel.c").read_bytes(),
-        "main.rs": (mixes.HERE / "mixes.rs").read_bytes(),
-        "selfcheck.rs": binding((count / "selfcheck.rs").read_text()).encode(),
-        **{name: (count / name).read_bytes() for name in ("timing.rs", "oracles.rs")},
+        "kernel.c": digest(count / "kernel.c"), "grouped.c": digest(grouped / "kernel.c"),
+        "main.rs": mixes.MIX_DRIVER,
+        **{name: digest(count / name) for name in ("timing.rs", "oracles.rs")},
     }
-    require(sha256(programs["main.rs"]).hexdigest() == MIX_SOURCE, "changed trial driver")
     a, b = [json.loads((p / "manifest.json").read_bytes()) for p in (count, grouped)]
     require(a["versions"] == b["versions"] and a["platform"] == b["platform"],
             "different primary tools or platform")
@@ -87,24 +86,21 @@ def inputs(root):
 
 def links(path, order, bodies):
     """Check the linked kernels, both call adapters and matching timed loops."""
-    image = mixes.arm.Image(path)
     addresses, trace, records = [], [], {}
-    for name, symbol, adapter, flag, expected in [
-        ("count", "_" + SYMBOL, mixes.arm.WRAPPER, 1, bodies[0]),
-        ("grouped", "_grouped_" + SYMBOL, "_4main6corpus3ffi13grouped_batch", 0, bodies[1]),
-    ]:
-        target, raw = image.symbol(symbol)
-        require(raw == expected and image.function(target) == (symbol, raw), "changed " + name)
+    arms = [("count", "_" + SYMBOL, WRAPPER, 1, bodies[0]),
+            ("grouped", "_grouped_" + SYMBOL, "_4main6corpus3ffi13grouped_batch", 0, bodies[1])]
+    # One reading covers both arms. It refuses an alias of these functions
+    # and a runtime fixup inside them.
+    code = iter(mixes.functions(path, *(s for _, symbol, adapter, flag, _ in arms for s in (
+        symbol, "*" + adapter, f"*_4main6corpus5batchKb{flag}_EB4_"))))
+    for name, _, _, _, expected in arms:
+        (target, raw), (entry, binding_bytes), (start, loop) = next(code), next(code), next(code)
+        require(raw == expected, "changed " + name)
         addresses.append(target)
-        entry, binding_bytes = mixes.arm.unique(image, adapter)
-        mixes.arm.adapter_project(entry, target, binding_bytes)
-        start, loop = mixes.arm.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
+        mixes.native("batch_adapter", "project", str(entry), str(target), "-", data=binding_bytes)
         require(sha256(loop).hexdigest() == LOOPS[name], "changed " + name + " timing loop")
-        for base, data in [(target, raw), (entry, binding_bytes), (start, loop)]:
-            require(not any(base - 8 < p < base + len(data) for p in image.patches),
-                    "runtime fixup inside measured instructions")
         words = [word for word, in struct.iter_unpack("<I", loop)]
-        calls = {i: start + 4 * (i + mixes.arm.signed(word & 0x3ffffff, 26))
+        calls = {i: start + 4 * (i + mixes.signed(word & 0x3ffffff, 26))
                  for i, word in enumerate(words) if word >> 26 == 0x25}
         require(len(words) == 112 and list(calls) == [34, 79, 103]
                 and calls[34] == calls[79] == entry, "different timed call targets")
@@ -122,13 +118,14 @@ def links(path, order, bodies):
     return records
 
 
-def manifest(folder, order, source, host):
+def manifest(folder, order, source, host, original):
     programs, bodies, fixtures, meta = source
-    for name, raw in programs.items():
-        require((folder / name).read_bytes() == raw, "changed source " + name)
+    for name, pin in programs.items():
+        require(digest(folder / name) == pin, "changed source " + name)
+    binding((folder / "selfcheck.rs").read_bytes(), original)
     require(digest(folder / "kernel.o") == fixtures[0].obj and
             digest(folder / "grouped.o") == GROUPED_OBJ, "different compiled objects")
-    names = [*programs, "kernel.o", "grouped.o", "measure", "trials.csv", "prefixes.csv",
+    names = ["kernel.c", "grouped.c", "main.rs", "selfcheck.rs", "timing.rs", "oracles.rs", "kernel.o", "grouped.o", "measure", "trials.csv", "prefixes.csv",
              "measurement.log"]
     return {
         "order": order, "samples": SAMPLES, "arms": {"M": "count", "R": "grouped"},
@@ -137,36 +134,6 @@ def manifest(folder, order, source, host):
         "links": links(folder / "measure", order, bodies),
         "files": {name: digest(folder / name) for name in names},
     }
-
-
-def measure(root, out):
-    source = inputs(root)
-    programs, bodies, fixtures, meta = source
-    require(platform.system() == "Darwin" and platform.machine() == "arm64"
-            and platform.platform() == meta["platform"], "need matching Apple ARM64 host")
-    versions = {c[0]: subprocess.check_output([c[0], "--version"], text=True).strip()
-                for c in mixes.compile_commands(True)}
-    require(versions == meta["versions"], "different compiler versions")
-    cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
-    out.mkdir()
-    for order in ORDERS:
-        folder = out / order
-        folder.mkdir()
-        for name, raw in programs.items():
-            (folder / name).write_bytes(raw)
-        for command in commands(order):
-            subprocess.run(command, cwd=folder, check=True)
-        links(folder / "measure", order, bodies)
-        require(digest(folder / "kernel.o") == fixtures[0].obj and
-                digest(folder / "grouped.o") == GROUPED_OBJ, "different compiled objects")
-        image = digest(folder / "measure")
-        before = os.getloadavg()
-        with (folder / "measurement.log").open("xb") as log:
-            subprocess.run(["./measure", str(SAMPLES)], cwd=folder, check=True, stdout=log)
-        host = {"cpu": cpu, "before": before, "after": os.getloadavg()}
-        require(digest(folder / "measure") == image, "executable changed during measurement")
-        mixes.summarize(folder, SAMPLES)
-        mixes.write(folder / "manifest.json", manifest(folder, order, source, host))
 
 
 def statistics(folder, *, seen=None):
@@ -211,7 +178,7 @@ def check(root, out):
         folder = out / order
         path = folder / "manifest.json"
         host = json.loads(path.read_bytes())["host"]
-        index = manifest(folder, order, source, host)
+        index = manifest(folder, order, source, host, (root / "count-run/selfcheck.rs").read_bytes())
         require(path.read_bytes() == (json.dumps(index, indent=2) + "\n").encode(),
                 "changed direct comparison inputs or outputs")
         raw = index["files"]["trials.csv"]
@@ -295,15 +262,6 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
-def save(root, out):
-    result = check(root, out)
-    with (out / "report.json").open("x") as f:
-        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), file=f)
-    with (out / "report.md").open("x") as f:
-        f.write(markdown(result))
-    return replay(root, out)
-
-
 def replay(root, out=None):
     """Recheck inputs, linked code, raw clocks and reports as data only."""
     out = out or root / "paired"
@@ -317,17 +275,11 @@ def replay(root, out=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="directory containing count-run and grouped-run")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--out", type=Path, help="build and run in a new directory on Apple ARM64")
-    mode.add_argument("--replay", type=Path, help="recheck a retained direct comparison")
+    parser.add_argument("--replay", type=Path, required=True, help="recheck a retained direct comparison")
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--require-faster", action="store_true", help="exit 2 on any elapsed miss")
     args = parser.parse_args()
-    if args.out:
-        measure(args.root, args.out)
-        summary = save(args.root, args.out)
-    else:
-        summary = replay(args.root, args.replay)
+    summary = replay(args.root, args.replay)
     if args.markdown:
         print(markdown(summary), end="")
     else:

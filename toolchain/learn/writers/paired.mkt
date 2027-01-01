@@ -1,0 +1,194 @@
+// Compare owned row results, ignoring unused Vec capacity. These are
+// replay statistics for checked inputs, never a release certificate.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use int_state::Exec;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+#[derive(Copy)]
+pub struct Pair {
+    left: usize,
+    right: usize,
+    shape: row_layout::Layout,
+    all: bool,
+}
+
+#[derive(Copy)]
+pub struct Stats {
+    pub inputs: usize,
+    pub paths: u64,
+    pub multiple: u64,
+    pub max_queries: u64,
+    pub errors: u64,
+    pub teacher_steps: u64,
+    pub candidate_steps: u64,
+    pub rows: u64,
+}
+
+pub fn start() -> Stats {
+    Stats { inputs: 0, paths: 0, multiple: 0, max_queries: 0, errors: 0,
+            teacher_steps: 0, candidate_steps: 0, rows: 0 }
+}
+
+pub fn pair(p: &Image, left: usize, right: usize, all: bool) -> Option<Pair> {
+    if p.root == 0 || left == right { return None; }
+    let funcs = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if left >= len(&p,funcs) || right >= len(&p,funcs) { return None; }
+    let a = item(&p,funcs,left);
+    let b = item(&p,funcs,right);
+    if len(&p,get(&p,a,core_ids::FUNC_REQUIRES)) != 0 || len(&p,get(&p,b,core_ids::FUNC_REQUIRES)) != 0
+        || !core_types::same_type(&p,get(&p,a,core_ids::FUNC_RET),get(&p,b,core_ids::FUNC_RET)) { return None; }
+    let shape = row_layout::teacher(&p,left,false,false)?;
+    if !shape.owned { return None; }
+    let ap = get(&p,a,core_ids::FUNC_PARAMS);
+    let bp = get(&p,b,core_ids::FUNC_PARAMS);
+    let al = get(&p,a,core_ids::FUNC_LOCALS);
+    let bl = get(&p,b,core_ids::FUNC_LOCALS);
+    let n = len(&p,ap);
+    if n == 0 || n != len(&p,bp) || n > len(&p,al) || n > len(&p,bl) { return None; }
+    for i in 0usize..n {
+        let u = item(&p,ap,i);
+        let v = item(&p,bp,i);
+        let mode = get(&p,u,core_ids::PARAM_MODE);
+        if (mode != core_ids::PARAMMODE_REF && mode != core_ids::PARAMMODE_VALUE)
+            || mode != get(&p,v,core_ids::PARAM_MODE) || get(&p,u,core_ids::PARAM_LOCAL) != i as u64
+            || get(&p,v,core_ids::PARAM_LOCAL) != i as u64 { return None; }
+        let x = get(&p,item(&p,al,i),core_ids::LOCALDECL_TY);
+        let y = get(&p,item(&p,bl,i),core_ids::LOCALDECL_TY);
+        if !core_types::same_type(&p,x,y) { return None; }
+    }
+    Some(Pair { left: left, right: right, shape: shape, all: all })
+}
+
+fn difference(detail: &mut Writer, a: &[u8], b: &[u8], width: usize) uses alloc {
+    put(&mut detail,b"equivalence counterexample");
+    let mut k = 0usize;
+    while k < a.len() && k < b.len() && a[k] == b[k] { k += 1; }
+    put(&mut detail,b" at row ");
+    number(&mut detail,(k/width) as u64);
+    put(&mut detail,b": teacher returned ");
+    number(&mut detail,(a.len()/width) as u64);
+    put(&mut detail,b" rows, candidate returned ");
+    number(&mut detail,(b.len()/width) as u64);
+    put(&mut detail,b" rows");
+    if k < a.len() && k < b.len() {
+        put(&mut detail,b", byte ");
+        number(&mut detail,(k%width) as u64);
+        put(&mut detail,b" differs (");
+        number(&mut detail,a[k] as u64);
+        put(&mut detail,b" vs ");
+        number(&mut detail,b[k] as u64);
+        put(&mut detail,b")");
+    }
+}
+
+// Copy the teacher bytes before the second run resets the interpreter.
+// A successful zero-length vector must never match an allocation error.
+fn path(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: &mut Stats, detail: &mut Writer)
+    -> Option<u64> uses alloc, io {
+    if totals.paths >= 1000000 {
+        put(&mut detail,b"allocation equivalence exceeds 1000000 path pairs");
+        return None;
+    }
+    if !observe::run(&mut x,&p,entries.left,&args) {
+        put(&mut detail,b"teacher failed, unknown or incomplete interpreter checks");
+        return None;
+    }
+    let mut queries = x.allocations;
+    totals.teacher_steps += x.steps;
+    let shape = entries.shape;
+    let error = row_layout::allocation_error(&shape,&x.h,x.returned);
+    let mut a: Vec<u8> = vec_new();
+    if error {
+        if !entries.all { put(&mut detail,b"teacher allocation failed"); return None; }
+    } else {
+        let _rows = row_layout::rows(&shape,&x.h,x.returned,None,false,&mut a)?;
+    }
+    if !observe::run(&mut x,&p,entries.right,&args) {
+        put(&mut detail,b"candidate failed, unknown or incomplete interpreter checks");
+        return None;
+    }
+    if x.allocations > queries { queries = x.allocations; }
+    totals.candidate_steps += x.steps;
+    if totals.teacher_steps+totals.candidate_steps > 100000000 {
+        put(&mut detail,b"equivalence exceeds 100000000 combined interpreter steps");
+        return None;
+    }
+    if row_layout::allocation_error(&shape,&x.h,x.returned) != error {
+        if !entries.all { put(&mut detail,b"candidate allocation failed"); }
+        else if error { put(&mut detail,b"equivalence counterexample: only teacher returned AllocError"); }
+        else { put(&mut detail,b"equivalence counterexample: only candidate returned AllocError"); }
+        return None;
+    }
+    if error {
+        totals.errors += 1;
+    } else {
+        let mut b: Vec<u8> = vec_new();
+        let n = row_layout::rows(&shape,&x.h,x.returned,None,false,&mut b)?;
+        if !std::bytes::equal(&a,&b) {
+            difference(&mut detail,&a,&b,shape.width);
+            return None;
+        }
+        totals.rows += n as u64;
+    }
+    if x.alloc_positions.len() > 1 { totals.multiple += 1; }
+    if queries > totals.max_queries { totals.max_queries = queries; }
+    totals.paths += 1;
+    Some(queries)
+}
+
+// The caller owns the arguments. A failed comparison publishes neither
+// a partial input count nor a partial path count. Restore the session
+// even on a failed check, exhausted budget or inconsistent prefix.
+pub fn checked(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Stats, detail: &mut Writer)
+    -> Option<Stats> uses alloc, io {
+    if x.alloc_mode != int_state::NEVER_FAILS || x.alloc_positions.len() != 0
+        || totals.inputs >= 65536 || totals.teacher_steps > 100000000 || totals.candidate_steps > 100000000 {
+        return None;
+    }
+    let steps = x.max_steps;
+    let records = x.max_records;
+    if steps > 1000000 { x.max_steps = 1000000; }
+    if records > 8 { x.max_records = 8; }
+    if entries.all { x.alloc_mode = int_state::FAILS_AT_THESE; }
+    let mut next = totals;
+    let mut walk = prefixes::start();
+    let mut ok = false;
+    while true {
+        if !vec_try_reserve(&mut x.alloc_positions,walk.failures.len()) { break; }
+        for i in 0usize..walk.failures.len() { vec_push(&mut x.alloc_positions,walk.failures[i]); }
+        let queries = path(&mut x,&p,entries,&args,&mut next,&mut detail);
+        if entries.all && queries == None {
+            put(&mut detail,b" with zero-based allocation failures [");
+            for i in 0usize..walk.failures.len() {
+                if i != 0 { put(&mut detail,b","); }
+                number(&mut detail,walk.failures[i]);
+            }
+            put(&mut detail,b"]");
+        }
+        int_heap::drain(&mut x.alloc_positions);
+        let n = match queries { Some(value) => value, None => { break; }, };
+        if !entries.all { ok = true; break; }
+        match prefixes::advance(&mut walk,n) {
+            Some(more) => { if !more { ok = true; break; } },
+            None => { break; },
+        }
+    }
+    x.max_steps = steps;
+    x.max_records = records;
+    x.alloc_mode = int_state::NEVER_FAILS;
+    int_state::reset(&mut x);
+    if !ok { return None; }
+    next.inputs += 1;
+    Some(next)
+}
+
+pub fn compare(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Stats)
+    -> Option<Stats> uses alloc, io {
+    let mut detail = std::byte_writer::writer();
+    checked(&mut x,&p,entries,&args,totals,&mut detail)
+}

@@ -1,0 +1,173 @@
+// Reading a TOML document against a schema: the checks and messages that the
+// manifest, lock and policy readers share. Every problem is reported at the
+// text it is about, and reading goes on to find the others.
+//
+// Interface
+//   Reader { file, list, doc }          one document and its problems so far
+//   open(text, file, name, r) -> root   NONE when the text is not TOML
+//   at_value, at_key                    spans of a node
+//   key_error, value_error, missing     report one problem
+//   check_keys, check_tables            names outside a fixed set
+//   is_table, is_text, is_flag, is_integer, count, texts
+//                                       a value of the expected type, or a
+//                                       report of what was found instead
+//   required_text                       a required string key
+//   TYPES                               how messages name the node kinds
+
+use cert_text::fill;
+use cert_value::Doc;
+use cert_value::NONE;
+use diag::Diagnostics;
+use diag::Span;
+
+// Lines are node kinds. TOML has no null.
+pub const TYPES: [u8; 71] = b"null\na Boolean\nan integer\na string\nan array\na table\na float\na date-time";
+
+pub struct Reader { pub file: usize, pub list: Diagnostics, pub doc: Doc }
+
+pub fn reader(file: usize) -> Reader uses alloc {
+    let list = diag::diagnostics();
+    let doc = cert_value::new();
+    Reader { file: file, list: list, doc: doc }
+}
+
+/// Parse the whole text. name says what it is in the message.
+pub fn open(r: &mut Reader, source: &[u8], name: &[u8]) -> usize uses alloc {
+    let parsed = cert_toml::read(&source,&mut r.doc);
+    if parsed.root == NONE {
+        let words = fill(b"{} is not valid TOML: {}",&name,&parsed.problem,b"");
+        diag::error(&mut r.list,&cert_codes::TOML_SYNTAX,diag::span(r.file,parsed.lo,parsed.hi),&words);
+    }
+    parsed.root
+}
+
+// A node without a range of its own stands for the start of the file.
+pub fn at_key(r: &Reader, n: usize) -> Span {
+    if n == NONE { return diag::span(r.file,0,0); }
+    let lo = cert_value::get(&r.doc,n,cert_value::KEY_LO);
+    if lo == NONE { return diag::span(r.file,0,0); }
+    diag::span(r.file,lo,cert_value::get(&r.doc,n,cert_value::KEY_HI))
+}
+
+/// The value, or its key when a dotted key or longer header introduced it.
+pub fn at_value(r: &Reader, n: usize) -> Span {
+    let lo = cert_value::get(&r.doc,n,cert_value::LO);
+    if lo == NONE { return at_key(&r,n); }
+    diag::span(r.file,lo,cert_value::get(&r.doc,n,cert_value::HI))
+}
+
+pub fn key_error(r: &mut Reader, code: &[u8], n: usize, words: &[u8]) uses alloc {
+    let place = at_key(&r,n);
+    diag::error(&mut r.list,&code,place,&words);
+}
+
+pub fn value_error(r: &mut Reader, code: &[u8], n: usize, words: &[u8]) uses alloc {
+    let place = at_value(&r,n);
+    diag::error(&mut r.list,&code,place,&words);
+}
+
+/// Report a missing part at the key of the enclosing table.
+pub fn missing(r: &mut Reader, n: usize, what: &[u8]) uses alloc {
+    let words = fill(b"missing {}",&what,b"",b"");
+    key_error(&mut r,&cert_codes::MISSING,n,&words);
+}
+
+fn check_names(r: &mut Reader, table: usize, allowed: &[u8], code: &[u8], template: &[u8], context: &[u8]) uses alloc {
+    let mut c = cert_value::first(&r.doc,table);
+    while c != NONE {
+        let name = cert_value::key(&r.doc,c);
+        let known = match cert_text::word_index(&allowed,&name) { Some(_) => name.len() > 0, None => false, };
+        if !known {
+            let words = fill(&template,&name,&context,b"");
+            key_error(&mut r,&code,c,&words);
+        }
+        c = cert_value::next(&r.doc,c);
+    }
+}
+
+/// allowed is a table of names separated by spaces.
+pub fn check_keys(r: &mut Reader, table: usize, allowed: &[u8], context: &[u8]) uses alloc {
+    check_names(&mut r,table,&allowed,&cert_codes::UNKNOWN_KEY,b"unknown key `{}` in {}",&context);
+}
+
+pub fn check_tables(r: &mut Reader, table: usize, allowed: &[u8], context: &[u8]) uses alloc {
+    check_names(&mut r,table,&allowed,&cert_codes::UNKNOWN_TABLE,b"unknown table `[{}]` in {}",&context);
+}
+
+pub fn type_name(d: &Doc, n: usize) -> Vec<u8> uses alloc { cert_text::line(&TYPES,cert_value::kind(&d,n)) }
+
+fn has_kind(r: &mut Reader, n: usize, kind: usize, context: &[u8], expected: &[u8]) -> bool uses alloc {
+    if cert_value::kind(&r.doc,n) == kind { return true; }
+    let found = type_name(&r.doc,n);
+    let words = fill(b"`{}` must be {}, found {}",&context,&expected,&found);
+    value_error(&mut r,&cert_codes::WRONG_TYPE,n,&words);
+    false
+}
+
+pub fn is_table(r: &mut Reader, n: usize, context: &[u8]) -> bool uses alloc {
+    has_kind(&mut r,n,cert_value::TABLE,&context,b"a table")
+}
+
+pub fn is_text(r: &mut Reader, n: usize, context: &[u8]) -> bool uses alloc {
+    has_kind(&mut r,n,cert_value::STRING,&context,b"a string")
+}
+
+pub fn is_flag(r: &mut Reader, n: usize, context: &[u8]) -> bool uses alloc {
+    has_kind(&mut r,n,cert_value::BOOL,&context,b"a Boolean")
+}
+
+pub fn is_integer(r: &mut Reader, n: usize, context: &[u8]) -> bool uses alloc {
+    has_kind(&mut r,n,cert_value::INTEGER,&context,b"an integer")
+}
+
+/// A non-negative integer that fits in u32.
+pub fn count(r: &mut Reader, n: usize, context: &[u8]) -> Option<u32> uses alloc {
+    if !is_integer(&mut r,n,&context) { return None; }
+    let v = cert_value::value(&r.doc,n);
+    if v >= 0 && v <= 4294967295 { return Some(v as u32); }
+    let mut shown: Vec<u8> = vec_new();
+    cert_text::signed(&mut shown,v);
+    let words = fill(b"`{}` must be a non-negative integer below 2^32, found {}",&context,&shown,b"");
+    value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+    None
+}
+
+/// Whether n is an array of strings. Every element that is not is reported.
+pub fn texts(r: &mut Reader, n: usize, context: &[u8]) -> bool uses alloc {
+    if !has_kind(&mut r,n,cert_value::ARRAY,&context,b"an array of strings") { return false; }
+    let mut all = true;
+    let mut c = cert_value::first(&r.doc,n);
+    while c != NONE {
+        if cert_value::kind(&r.doc,c) != cert_value::STRING {
+            let found = type_name(&r.doc,c);
+            let words = fill(b"`{}` must be an array of strings, found {} in it",&context,&found,b"");
+            value_error(&mut r,&cert_codes::WRONG_TYPE,c,&words);
+            all = false;
+        }
+        c = cert_value::next(&r.doc,c);
+    }
+    all
+}
+
+/// The string member name of a table, or NONE after a report.
+pub fn required_text(r: &mut Reader, table: usize, context: &[u8], name: &[u8]) -> usize uses alloc {
+    let n = cert_value::find(&r.doc,table,&name);
+    if n == NONE {
+        let what = fill(b"key `{}` in [{}]",&name,&context,b"");
+        missing(&mut r,table,&what);
+        return NONE;
+    }
+    let full = fill(b"{}.{}",&context,&name,b"");
+    if !is_text(&mut r,n,&full) { return NONE; }
+    n
+}
+
+/// Report why the string n is not a valid `context.name`.
+pub fn invalid(r: &mut Reader, n: usize, context: &[u8], name: &[u8], why: &[u8]) uses alloc {
+    let full = fill(b"{}.{}",&context,&name,b"");
+    let words = cert_value::text(&r.doc,n);
+    let mut shown: Vec<u8> = vec_new();
+    cert_text::put_escaped(&mut shown,&words);
+    let message = fill(b"invalid `{}` \"{}\": {}",&full,&shown,&why);
+    value_error(&mut r,&cert_codes::INVALID_VALUE,n,&message);
+}

@@ -1,0 +1,122 @@
+lemma different(s: Seq<usize>, i: int, j: int)
+    requires distinct(s) && 0 <= j && j < i && i < s.len()
+    ensures s[j] != s[i]
+{
+    assert forall |k in 0..i| s[k] != s[i];
+}
+
+/// A row beyond all of `s` can join it.
+lemma joined(t: Seq<usize>, s: Seq<usize>, x: usize)
+    requires t == s.push(x) && within(s, x as int) && distinct(s)
+    ensures within(t, x + 1)
+    ensures distinct(t)
+{
+    assert forall |i in 0..t.len()| forall |j in 0..i| t[j] != t[i] by {
+        assert forall |j in 0..i| t[j] != t[i] by {
+            assert t[j] == s[j];
+            if i < s.len() {
+                assert t[i] == s[i];
+                different(s, i, j);
+            } else {
+                assert t[i] == x;
+                assert s[j] < x;
+            }
+        };
+    };
+}
+
+lemma wider(s: Seq<usize>, n: int)
+    requires within(s, n)
+    ensures within(s, n + 1)
+{}
+
+lemma apart_at(a: Seq<usize>, b: Seq<usize>, i: int, j: int)
+    requires apart(a, b) && 0 <= i && i < a.len() && 0 <= j && j < b.len()
+    ensures a[i] != b[j]
+{
+    assert forall |k in 0..b.len()| a[i] != b[k];
+}
+
+lemma apart_swapped(a: Seq<usize>, b: Seq<usize>)
+    requires apart(a, b)
+    ensures apart(b, a)
+{
+    assert forall |i in 0..b.len()| forall |j in 0..a.len()| b[i] != a[j] by {
+        assert forall |j in 0..a.len()| b[i] != a[j] by {
+            apart_at(a, b, j, i);
+        };
+    };
+}
+
+/// A row beyond all of `a` can join `b`.
+lemma still_apart(a: Seq<usize>, t: Seq<usize>, b: Seq<usize>, x: usize)
+    requires t == b.push(x) && within(a, x as int) && apart(a, b)
+    ensures apart(a, t)
+{
+    assert forall |i in 0..a.len()| forall |j in 0..t.len()| a[i] != t[j] by {
+        assert forall |j in 0..t.len()| a[i] != t[j] by {
+            if j < b.len() {
+                assert t[j] == b[j];
+                apart_at(a, b, i, j);
+            } else {
+                assert t[j] == x;
+                assert a[i] < x;
+            }
+        };
+    };
+}
+
+/// Different positions of a list without repetition hold different rows.
+lemma unequal(rows: Seq<usize>, p: int, q: int)
+    requires distinct(rows) && 0 <= p && p < rows.len() && 0 <= q && q < rows.len() && p != q
+    ensures rows[p] != rows[q]
+{
+    if p < q {
+        different(rows, q, p);
+    } else {
+        different(rows, p, q);
+    }
+}
+
+lemma below_bound(s: Seq<usize>, i: int, bound: int)
+    requires within(s, bound) && 0 <= i && i < s.len()
+    ensures s[i] < bound
+{}
+
+lemma chosen(t: Seq<usize>, rows: Seq<usize>, at: Seq<usize>, bound: int)
+    requires within(rows, bound) && distinct(rows)
+    requires within(at, rows.len()) && distinct(at)
+    requires t.len() == at.len() && forall |i in 0..at.len()| t[i] == rows[at[i] as int]
+    ensures within(t, bound)
+    ensures distinct(t)
+{
+    assert forall |i in 0..t.len()| t[i] < bound by {
+        assert t[i] == rows[at[i] as int];
+        assert at[i] < rows.len();
+        below_bound(rows, at[i] as int, bound);
+    };
+    assert forall |i in 0..t.len()| forall |j in 0..i| t[j] != t[i] by {
+        assert forall |j in 0..i| t[j] != t[i] by {
+            different(at, i, j);
+            assert at[i] < rows.len();
+            assert at[j] < rows.len();
+            unequal(rows, at[j] as int, at[i] as int);
+        };
+    };
+}
+
+lemma chosen_apart(a: Seq<usize>, b: Seq<usize>, rows: Seq<usize>, p: Seq<usize>, q: Seq<usize>)
+    requires distinct(rows) && within(p, rows.len()) && within(q, rows.len()) && apart(p, q)
+    requires a.len() == p.len() && forall |i in 0..p.len()| a[i] == rows[p[i] as int]
+    requires b.len() == q.len() && forall |i in 0..q.len()| b[i] == rows[q[i] as int]
+    ensures apart(a, b)
+{
+    assert forall |i in 0..a.len()| forall |j in 0..b.len()| a[i] != b[j] by {
+        assert forall |j in 0..b.len()| a[i] != b[j] by {
+            apart_at(p, q, i, j);
+            assert p[i] < rows.len();
+            assert q[j] < rows.len();
+            unequal(rows, p[i] as int, q[j] as int);
+        };
+    };
+}

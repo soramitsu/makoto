@@ -1,0 +1,338 @@
+// Load and check the package of a command. The package graph is read once.
+// The plan gate, the front end and the later stages all work on that copy.
+//
+// Interface
+//   load(r, root, f, o, gated, carried, e)  the checked package, or None
+//                                after every report
+//   regenerate(r, root, f, carried)
+//                                the same for a verification, which names its
+//                                step in every report
+//   shipped(r, dir, bound, carried, problem)
+//                                the same for a bundle, or the sources beside
+//                                a pinned certificate. The text of every
+//                                report is in `problem`, not printed
+//   bundled(r, dir, expected, carried)
+//                                `kamotsu bundle verify`, with its exit status
+//   assembled(r, t, i, tools, carried)
+//                                the package of a graph that is read already
+//   node, last, unplanned, accepted
+//                                the steps of `load`, for a command that
+//                                does not stop at the first refusal
+//
+// The functions that make a Package take the graph, the inputs and the tools
+// out of the caller's variables.
+//
+// Every package of the graph is checked with only its own dependencies, in
+// the order of the graph. The last one is the root.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_approval::Operation;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_history::Execution;
+use cmd_inputs::Inputs;
+use cmd_report::Reporter;
+use cmd_tools::Tools;
+use diag::Diagnostics;
+use diag::Sources;
+use fr_state::Env;
+use src_object::Object;
+
+const MAKOTOC: [u8; 7] = b"Makotoc";
+
+pub struct Package {
+    pub t: Loaded, pub i: Inputs,
+    // Its tools, which an approved plan has sealed.
+    pub tools: Tools,
+    pub e: Env,
+    // Its place among the nodes of the graph.
+    pub node: usize,
+    // The table of the package that rel_package describes.
+    pub k: Doc, pub table: usize,
+    pub core: Vec<u8>, pub digest: Vec<u8>
+}
+
+// Says that the caller tells what a refusal means.
+const CASE: u64 = 4;
+// Keeps the text of every report for the caller.
+const SHIPPED: u64 = 5;
+
+// The step of the reports, and the text of those that are kept.
+struct Told { step: u64, text: Vec<u8> }
+
+fn told(step: u64) -> Told uses alloc { Told { step: step, text: vec_new() } }
+
+// A blank line is between two records, also when they come one by one.
+fn keep(out: &mut Vec<u8>, list: &Diagnostics, files: &Sources) uses alloc {
+    if diag::count(&list) == 0 { return; }
+    if out.len() > 0 { put(&mut out,b"\n"); }
+    diag::render_all(&mut out,&list,&files);
+}
+
+// The errors of a verification name the step that refused.
+fn tell(r: &mut Reporter, s: &mut Told, list: &Diagnostics, files: &Sources) uses alloc,io {
+    let step = s.step;
+    if step == SHIPPED { keep(&mut s.text,&list,&files); return; }
+    if step == 0 || step == CASE { cmd_report::diagnostics(&mut r,&list,&files); return; }
+    let mut words = cert_text::copy(b"refused at verification step ");
+    cert_text::number(&mut words,step);
+    for i in 0usize..diag::count(&list) {
+        let mut one = diag::diagnostics();
+        let code = cert_report::code(&list,i);
+        let message = cert_report::message(&list,i);
+        diag::begin(&mut one,diag::severity(&list,i),&code,diag::place(&list,i),&message);
+        diag::copy_parts(&mut one,&list,i);
+        diag::note(&mut one,&words);
+        cmd_report::diagnostics(&mut r,&one,&files);
+    }
+}
+
+fn refuse(r: &mut Reporter, s: &mut Told, code: &[u8], words: &[u8]) uses alloc,io {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,&code,diag::generated(),&words);
+    let none = diag::sources();
+    tell(&mut r,&mut s,&list,&none);
+}
+
+// One package through the front end. None after a report. `named` says that
+// the paths in the report name the package.
+pub fn node(r: &mut Reporter, step: u64, t: &Loaded, name: &[u8], carried: &Object, needed: &List, kept: &mut fr_package::Kept, named: bool) -> Option<Env> uses alloc,io {
+    let mut s = told(step);
+    front(&mut r,&mut s,&t,&name,&carried,&needed,&mut kept,named)
+}
+
+fn front(r: &mut Reporter, s: &mut Told, t: &Loaded, name: &[u8], carried: &Object, needed: &List, kept: &mut fr_package::Kept, named: bool) -> Option<Env> uses alloc,io {
+    let n = src_graph::node(&t.g,&name);
+    let problem = cmd_generate::check_node(&t,n,&name);
+    if problem.len() > 0 { refuse(&mut r,&mut s,b"K0003",&problem); return None; }
+    let mut e = fr_state::env(fr_package::language_02(&t.g,n))?;
+    let mut list = diag::diagnostics();
+    let good = fr_package::check_kept(&t.g,n,&carried,&needed,&mut e,&mut list,&mut kept);
+    if !good {
+        if !named { tell(&mut r,&mut s,&list,&e.src); return None; }
+        let files = fr_strict::logical(&t.g,&name,&e.src);
+        tell(&mut r,&mut s,&list,&files);
+        return None;
+    }
+    Some(e)
+}
+
+// `findings` counts what the strict packages did wrong. They do not stop the
+// graph, so that one run shows all of them, and their files have paths that
+// name the package. So have those of a later error.
+fn strict(r: &mut Reporter, s: &mut Told, t: &Loaded, name: &[u8], e: &mut Env, findings: &mut [usize]) uses alloc,io {
+    let n = src_graph::node(&t.g,&name);
+    if !cert_value::is_true(&t.g.d,cmd_graph::of_manifest(&t,n,b"strict_dependencies")) { return; }
+    let mut own = diag::diagnostics();
+    let count = fr_strict::check(&t.g,n,cmd_graph::pin(&t,&name) != NONE,&mut e,&mut own);
+    if count == 0 { return; }
+    findings[0] += count;
+    let files = fr_strict::logical(&t.g,&name,&e.src);
+    tell(&mut r,&mut s,&own,&files);
+}
+
+fn dependency(r: &mut Reporter, s: &mut Told, t: &Loaded, name: &[u8], carried: &Object, needed: &List, findings: &mut [usize]) -> bool uses alloc,io {
+    let mut own = fr_package::kept();
+    let mut e = match front(&mut r,&mut s,&t,&name,&carried,&needed,&mut own,findings[0] > 0) { Some(made) => made, None => { return false; }, };
+    strict(&mut r,&mut s,&t,&name,&mut e,&mut findings);
+    true
+}
+
+// Only a command that builds says this. A verification has its own words.
+fn failed(r: &Reporter, step: u64) uses alloc,io { if step == 0 { cmd_report::status(&r,&MAKOTOC,b"the package did not pass the checks"); } }
+
+// A plan that stopped before the gate is incomplete.
+fn incomplete(r: &mut Reporter, f: &Flags) uses alloc,io {
+    if !cmd_flags::has(&f,b"expected") { return; }
+    cmd_report::refuse(&mut r,&rc_kept::NOT_APPROVED,b"the plan of this root is incomplete, so it cannot satisfy --expect-plan; nothing was built");
+}
+
+// What a command says when it cannot read the graph of its root.
+pub fn unplanned(r: &mut Reporter, f: &Flags) uses alloc,io { failed(&r,0); incomplete(&mut r,&f); }
+
+// NAME=DIRECTORY for each local replacement, as the build history keeps it.
+fn replaced(t: &Loaded) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut c = first(&t.r,t.replaced);
+    while c != NONE {
+        let mut words = cmd_graph::member(&t.r,c,b"package");
+        put(&mut words,b"=");
+        let dir = cmd_graph::member(&t.r,c,b"directory");
+        put(&mut words,&dir);
+        cert_text::push(&mut out,&words);
+        c = next(&t.r,c);
+    }
+    out
+}
+
+// The specification that --expect-review names.
+fn reviewed(r: &mut Reporter, f: &Flags, k: &Doc, table: usize, files: &Sources) -> bool uses alloc,io {
+    let expected = cmd_flags::value(&f,b"expected_review");
+    if expected.len() == 0 { return true; }
+    let mut list = diag::diagnostics();
+    let mut l = rel_log::log(r.json);
+    let good = rel_review::pin(&k,table,&expected,&mut list,&mut l);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if r.json_on_errors { rel_log::flush_errors(&mut l); } else { rel_log::flush(&mut l); }
+    good
+}
+
+// The root of a graph, once every other package passed. `measured` says that
+// the caller looks for undeclared dependencies.
+pub fn last(r: &mut Reporter, step: u64, t: &mut Loaded, i: &mut Inputs, u: &mut Tools, carried: &Object, needed: &List, findings: &mut [usize], measured: bool) -> Option<Package> uses alloc,io {
+    let mut s = told(step);
+    top(&mut r,&mut s,&mut t,&mut i,&mut u,&carried,&needed,&mut findings,measured)
+}
+
+fn top(r: &mut Reporter, s: &mut Told, t: &mut Loaded, i: &mut Inputs, u: &mut Tools, carried: &Object, needed: &List, findings: &mut [usize], measured: bool) -> Option<Package> uses alloc,io {
+    let name = src_graph::root_name(&t.g);
+    let n = src_graph::node(&t.g,&name);
+    let mut kept = fr_package::kept();
+    let mut e = front(&mut r,&mut s,&t,&name,&carried,&needed,&mut kept,findings[0] > 0)?;
+    if !measured { strict(&mut r,&mut s,&t,&name,&mut e,&mut findings); }
+    if findings[0] > 0 { return None; }
+    let core = match fr_program::core_json(&e) { Some(made) => made, None => { refuse(&mut r,&mut s,b"K0104",b"the checked program has no canonical Core text"); return None; }, };
+    let hex = match image::core_digest(&core) { Some(made) => made, None => { refuse(&mut r,&mut s,b"K0104",b"the checked program has no Core digest"); return None; }, };
+    let digest = fill(b"sha256:{}",&hex,b"",b"");
+    let mut k = cert_value::new();
+    let mut wrong = diag::diagnostics();
+    let table = dr_table::table(&t,n,&needed,&mut e,&kept,&mut k,&mut wrong);
+    if table == NONE { tell(&mut r,&mut s,&wrong,&e.src); return None; }
+    let graph = mem_replace(&mut t,cmd_graph::loaded());
+    let inputs = mem_replace(&mut i,cmd_inputs::unread());
+    let tools = mem_replace(&mut u,cmd_tools::tools(0));
+    let p = Package { t: graph, i: inputs, tools: tools, e: e, node: n, k: k, table: table, core: core, digest: digest };
+    Some(p)
+}
+
+// Compile the packages of a graph. Its last package is the root.
+fn compiled(r: &mut Reporter, s: &mut Told, t: &mut Loaded, i: &mut Inputs, tools: &mut Tools, carried: &Object) -> Option<Package> uses alloc,io {
+    let needed = cmd_needs::carried_modules(&t.g,&carried);
+    let mut findings = [0usize;1];
+    let mut c = first(&t.g.d,t.g.order);
+    while c != NONE && next(&t.g.d,c) != NONE {
+        let name = text(&t.g.d,c);
+        c = next(&t.g.d,c);
+        let good = dependency(&mut r,&mut s,&t,&name,&carried,&needed,&mut findings);
+        if !good { failed(&r,s.step); return None; }
+    }
+    let p = match top(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried,&needed,&mut findings,false) { Some(made) => made, None => { failed(&r,s.step); return None; }, };
+    Some(p)
+}
+
+pub fn assembled(r: &mut Reporter, t: &mut Loaded, i: &mut Inputs, tools: &mut Tools, carried: &Object) -> Option<Package> uses alloc,io {
+    let mut s = told(CASE);
+    compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried)
+}
+
+fn checked(r: &Reporter, p: &Package) uses alloc,io {
+    let name = text(&p.k,cert_value::find(&p.k,p.table,b"name"));
+    let version = text(&p.k,cert_value::find(&p.k,p.table,b"version"));
+    let mut words = fill(b"front end checked {} {} (",&name,&version,b"");
+    cert_text::number(&mut words,cert_value::size(&p.k,cert_value::find(&p.k,p.table,b"files")) as u64);
+    put(&mut words,b" source files; Core ");
+    put(&mut words,&p.digest);
+    put(&mut words,b")");
+    cmd_report::status(&r,&MAKOTOC,&words);
+}
+
+// The review that the caller expects, and then the report of the front end.
+pub fn accepted(r: &mut Reporter, f: &Flags, p: &Package) -> bool uses alloc,io {
+    if !reviewed(&mut r,&f,&p.k,p.table,&p.e.src) { return false; }
+    checked(&r,&p);
+    true
+}
+
+// `gated` says that the command takes --expect-plan. A build also keeps the
+// inputs in its history, even when the gate or the front end refuses them.
+pub fn load(r: &mut Reporter, root: &[u8], f: &Flags, o: &Operation, gated: bool, carried: &Object, h: &mut Execution) -> Option<Package> uses alloc,env,fs,io,time {
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !known { unplanned(&mut r,&f); return None; }
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut plan = cert_value::new();
+    let row = cmd_inputs::record(&i,o.release,o.asked,o.locked,&mut plan);
+    let names = replaced(&t);
+    cmd_history::observe(&mut h,&i,&plan,row,o.asked,o.locked,&names);
+    let mut tools = cmd_tools::tools(i.needs);
+    if gated && cmd_flags::has(&f,b"expected") {
+        let g = cmd_approval::gate(&mut r,&f,&root,&i,&o,&mut tools,&carried);
+        if !g.good { cmd_history::stopped(&mut h); return None; }
+        // The approved record also has the tools.
+        cmd_history::keep(&mut h,&g.d,g.record);
+    }
+    let mut s = told(0);
+    let p = compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried)?;
+    if !accepted(&mut r,&f,&p) { return None; }
+    Some(p)
+}
+
+// The sources that a certificate names, in `root`. The caller has compared
+// their selection with the certificate and takes the approvals later.
+pub fn regenerate(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let mut s = told(2);
+    let known = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    tell(&mut r,&mut s,&list,&files);
+    if !known { return None; }
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried)
+}
+
+// The sources in `dir`, a bundle or what a pinned certificate ships. `bound` is
+// the digest of its source lock, or empty. The folder keeps the name that the
+// user gave. None without a `problem` says that this program could not finish.
+pub fn shipped(r: &mut Reporter, dir: &[u8], bound: &[u8], carried: &Object, problem: &mut Vec<u8>) -> Option<Package> uses alloc,env,fs,io,time {
+    let mut t = cmd_graph::loaded();
+    t.lock = cmd_bundle::graph(&dir,&bound,&mut t.d,&mut t.g,&mut problem);
+    if t.lock == NONE { return None; }
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    let mut s = told(SHIPPED);
+    let p = match compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried) { Some(made) => made, None => { put(&mut problem,&s.text); return None; }, };
+    Some(p)
+}
+
+// `kamotsu bundle verify`: the sources of a bundle match its lock and pass the
+// front end. The exit status.
+pub fn bundled(r: &mut Reporter, dir: &[u8], expected: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let p = match shipped(&mut r,&dir,&expected,&carried,&mut problem) { Some(made) => made, None => {
+        if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0003",&problem); }
+        return 1;
+    }, };
+    let packages = cert_value::size(&p.t.d,cert_value::find(&p.t.d,p.t.lock,b"packages"));
+    let files = cert_value::size(&p.k,cert_value::find(&p.k,p.table,b"files"));
+    let name = text(&p.k,cert_value::find(&p.k,p.table,b"name"));
+    let tree = text(&p.k,cert_value::find(&p.k,p.table,b"tree"));
+    let mut words = cert_text::copy(b"checked ");
+    cert_text::number(&mut words,packages as u64);
+    let middle = fill(b" source packages for {} ({}); ",&name,&p.i.lock,b"");
+    put(&mut words,&middle);
+    cert_text::number(&mut words,files as u64);
+    let end = fill(b" linked files, tree {}, Core {}",&tree,&p.digest,b"");
+    put(&mut words,&end);
+    cmd_report::status(&r,b"Kamotsu",&words);
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"root",&name);
+    cert_value::put_text(&mut d,t,b"source_lock",&p.i.lock);
+    cert_value::put_integer(&mut d,t,b"packages",packages as i64);
+    cert_value::put_text(&mut d,t,b"linked_tree",&tree);
+    cert_value::put_integer(&mut d,t,b"files",files as i64);
+    cert_value::put_text(&mut d,t,b"core",&p.digest);
+    cmd_report::record(&r,b"source-bundle-check",&mut d,t);
+    0
+}

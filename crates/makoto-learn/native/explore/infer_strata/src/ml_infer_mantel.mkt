@@ -1,0 +1,304 @@
+use ml_extended::{Tail, ln_extended, rounded};
+use ml_infer::{
+    Alternative,
+    Caution,
+    Effect,
+    Kind,
+    Reference,
+    blank,
+    check_options,
+    left_out,
+    options,
+};
+use ml_infer_counts::wide;
+use ml_infer_tail::{chi_squared, normal, put};
+use ml_normal::sf_quantile;
+use ml_real::{INFINITY, NAN};
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+
+const LIMIT: usize = 0x100000000;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// The table of a stratum.
+#[derive(Copy)]
+struct Table {
+    a: u128,
+    b: u128,
+    c: u128,
+    d: u128,
+}
+
+fn size(t: Table) -> u128 {
+    t.a +% t.b +% t.c +% t.d
+}
+
+/// The product of the four totals, which is 0 when a row or a column is empty.
+fn totals(t: Table) -> u128 {
+    (t.a +% t.b) *% (t.c +% t.d) *% (t.a +% t.c) *% (t.b +% t.d)
+}
+
+fn read(counts: &[usize], i: usize) -> u128 {
+    if i < counts.len() { counts[i] as% u128 } else { 0 }
+}
+
+fn table(counts: &[usize], stratum: usize) -> Table {
+    let i = 4 *% stratum;
+    Table {
+        a: read(&counts, i),
+        b: read(&counts, i +% 1),
+        c: read(&counts, i +% 2),
+        d: read(&counts, i +% 3),
+    }
+}
+
+fn check(counts: &[usize]) -> Result<(), Error> {
+    if counts.len() % 4 != 0 {
+        return Err(Error::Shape);
+    }
+    for i in 0..counts.len() {
+        if counts[i] >= LIMIT {
+            return Err(Error::Limit);
+        }
+    }
+    for s in 0..counts.len() / 4 {
+        if size(table(&counts, s)) >= (LIMIT as% u128) {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(())
+}
+
+/// `x - y` for whole numbers.
+fn less(x: u128, y: u128) -> Pair {
+    if x >= y {
+        return wide(x -% y);
+    }
+    let p = wide(y -% x);
+    Pair { hi: -p.hi, lo: -p.lo }
+}
+
+/// Sums over the strata, in the notation of Robins, Breslow and Greenland: `r = a d / n`,
+/// `s = b c / n`, `p = (a + d) / n` and `q = (b + c) / n`.
+struct Sums {
+    distance: Pair,
+    variance: Pair,
+    r: Pair,
+    s: Pair,
+    pr: Pair,
+    mixed: Pair,
+    qs: Pair,
+    used: usize,
+    size: u128,
+}
+
+fn sums(counts: &[usize]) -> Sums {
+    let mut t = Sums {
+        distance: ZERO,
+        variance: ZERO,
+        r: ZERO,
+        s: ZERO,
+        pr: ZERO,
+        mixed: ZERO,
+        qs: ZERO,
+        used: 0,
+        size: 0,
+    };
+    for i in 0..counts.len() / 4 {
+        let x = table(&counts, i);
+        let product = totals(x);
+        if product > 0 {
+            let whole = size(x);
+            let n = wide(whole);
+            let square = pair_mul(n, n);
+            let ad = x.a *% x.d;
+            let bc = x.b *% x.c;
+            let p = wide(x.a +% x.d);
+            let q = wide(x.b +% x.c);
+            t.distance = pair_add(t.distance, pair_div(less(ad, bc), n));
+            t.variance = pair_add(
+                t.variance,
+                pair_div(wide(product), pair_mul(square, wide(whole -% 1))),
+            );
+            t.r = pair_add(t.r, pair_div(wide(ad), n));
+            t.s = pair_add(t.s, pair_div(wide(bc), n));
+            t.pr = pair_add(t.pr, pair_div(pair_mul(p, wide(ad)), square));
+            let cross = pair_add(pair_mul(p, wide(bc)), pair_mul(q, wide(ad)));
+            t.mixed = pair_add(t.mixed, pair_div(cross, square));
+            t.qs = pair_add(t.qs, pair_div(pair_mul(q, wide(bc)), square));
+            t.used = t.used +% 1;
+            t.size = t.size +% whole;
+        }
+    }
+    t
+}
+
+/// The ratio of odds as a number, also where it is 0, infinite or not defined.
+fn ratio(t: &Sums) -> f64 {
+    if t.s.hi > 0.0 {
+        return sum_of(pair_div(t.r, t.s));
+    }
+    if t.r.hi > 0.0 { INFINITY } else { NAN }
+}
+
+/// The variance of the logarithm of the common ratio of odds.
+fn log_variance(t: &Sums) -> Pair {
+    let first = pair_div(t.pr, pair_mul(t.r, t.r));
+    let middle = pair_div(t.mixed, pair_mul(t.r, t.s));
+    let last = pair_div(t.qs, pair_mul(t.s, t.s));
+    let sum = pair_add(pair_add(first, middle), last);
+    pair_mul(sum, plain(0.5))
+}
+
+fn put_ends(r: &mut Test, t: &Sums, o: Options) {
+    r.low = 0.0;
+    r.high = INFINITY;
+    if !(t.r.hi > 0.0 && t.s.hi > 0.0) {
+        return;
+    }
+    let centre = ln_extended(pair_div(t.r, t.s));
+    let half = pair_mul(pair_sqrt(log_variance(&t)), plain(sf_quantile(left_out(o))));
+    match o.alternative {
+        Alternative::Less => {}
+        _ => {
+            r.low = rounded(Tail { log: difference(centre, half), factor: plain(1.0) });
+        }
+    }
+    match o.alternative {
+        Alternative::Greater => {}
+        _ => {
+            r.high = rounded(Tail { log: pair_add(centre, half), factor: plain(1.0) });
+        }
+    }
+}
+
+/// The distance from 0 after the correction.
+fn moved(d: Pair, o: Options) -> Pair {
+    if !o.continuity {
+        return d;
+    }
+    match o.alternative {
+        Alternative::Less => pair_add(d, plain(0.5)),
+        Alternative::Greater => difference(d, plain(0.5)),
+        Alternative::TwoSided => {
+            let below: bool = d.hi < 0.0;
+            let less = difference(
+                if below { Pair { hi: -d.hi, lo: -d.lo } } else { d },
+                plain(0.5),
+            );
+            if !(less.hi > 0.0) {
+                return ZERO;
+            }
+            if below { Pair { hi: -less.hi, lo: -less.lo } } else { less }
+        }
+    }
+}
+
+pub fn cochran_mantel_haenszel(counts: &[usize], o: Options) -> Result<Test, Error> {
+    let mut kept = options();
+    kept.alternative = o.alternative;
+    kept.level = o.level;
+    check_options(kept)?;
+    check(&counts)?;
+    let t = sums(&counts);
+    if t.used == 0 {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(Kind::CochranMantelHaenszel, kept);
+    let z = pair_div(moved(t.distance, o), pair_sqrt(t.variance));
+    r.reference = Reference::Normal;
+    r.statistic = sum_of(z) + 0.0;
+    r.continuity = o.continuity;
+    put(&mut r, normal(z, o.alternative));
+    r.effect = ratio(&t);
+    r.effect_kind = Effect::CommonOddsRatio;
+    r.estimate = r.effect;
+    put_ends(&mut r, &t, kept);
+    r.first = t.size as% usize;
+    r.groups = t.used;
+    if t.variance.hi < 5.0 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+/// The first cell with the ratio of odds `odds` for the totals of a table: the root between 0 and
+/// the lesser of `a + b` and `a + c` of
+/// `(1 - odds) A^2 + (d - a + odds (2 a + b + c)) A - odds (a + b)(a + c) = 0`.
+fn fitted(x: Table, odds: Pair) -> Pair {
+    let quadratic = difference(plain(1.0), odds);
+    let linear = pair_add(less(x.d, x.a), pair_mul(odds, wide(2 *% x.a +% x.b +% x.c)));
+    let constant = pair_mul(odds, wide((x.a +% x.b) *% (x.a +% x.c)));
+    let four = pair_mul(pair_mul(quadratic, constant), plain(4.0));
+    let root = pair_sqrt(pair_add(pair_mul(linear, linear), four));
+    if linear.hi >= 0.0 {
+        return pair_div(pair_mul(constant, plain(2.0)), pair_add(linear, root));
+    }
+    pair_div(difference(root, linear), pair_mul(quadratic, plain(2.0)))
+}
+
+pub fn breslow_day(counts: &[usize], tarone: bool) -> Result<Test, Error> {
+    check(&counts)?;
+    let t = sums(&counts);
+    if t.used < 2 || !(t.r.hi > 0.0 && t.s.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let odds = pair_div(t.r, t.s);
+    let mut total = ZERO;
+    let mut distances = ZERO;
+    let mut variances = ZERO;
+    let mut least = INFINITY;
+    let mut small: usize = 0;
+    for i in 0..counts.len() / 4 {
+        let x = table(&counts, i);
+        if totals(x) > 0 {
+            let a = fitted(x, odds);
+            let b = difference(wide(x.a +% x.b), a);
+            let c = difference(wide(x.a +% x.c), a);
+            let d = pair_add(less(x.d, x.a), a);
+            let one = plain(1.0);
+            let sum = pair_add(
+                pair_add(pair_div(one, a), pair_div(one, b)),
+                pair_add(pair_div(one, c), pair_div(one, d)),
+            );
+            let far = difference(wide(x.a), a);
+            total = pair_add(total, pair_mul(pair_mul(far, far), sum));
+            distances = pair_add(distances, far);
+            variances = pair_add(variances, pair_div(one, sum));
+            let cells = [a.hi, b.hi, c.hi, d.hi];
+            for u in 0..4usize {
+                let cell = cells[u];
+                if cell < least {
+                    least = cell;
+                }
+                if cell < 5.0 {
+                    small = small +% 1;
+                }
+            }
+        }
+    }
+    if tarone {
+        total = difference(total, pair_div(pair_mul(distances, distances), variances));
+        if total.hi < 0.0 {
+            total = ZERO;
+        }
+    }
+    let df = (t.used -% 1) as% f64;
+    let mut r = blank(Kind::BreslowDay, options());
+    r.level = NAN;
+    r.reference = Reference::ChiSquared;
+    r.statistic = sum_of(total);
+    r.df = df;
+    put(&mut r, chi_squared(total, df));
+    r.effect = sum_of(odds);
+    r.effect_kind = Effect::CommonOddsRatio;
+    r.first = t.size as% usize;
+    r.groups = t.used;
+    if least < 1.0 || 5 *% small > 4 *% t.used {
+        r.caution = Caution::SmallExpected;
+    }
+    Ok(r)
+}

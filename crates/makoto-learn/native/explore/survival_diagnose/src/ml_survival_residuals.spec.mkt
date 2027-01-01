@@ -1,0 +1,85 @@
+use ml_error::Error;
+use ml_infer::Test;
+use ml_matrix::Matrix;
+use ml_survival_cox::Cox;
+use ml_cox_stage::Study;
+
+/// What each row contributes to a proportional hazards model, and the standard errors that follow.
+///
+/// Every function takes the study and its fit. A table has a column for each of `f.basis.kept`, the
+/// columns of the last fit, in the units of the caller. `Error::Shape` when `f` is not a fit of the
+/// study.
+///
+/// The martingale and the deviance residuals are in the record of the fit.
+
+/// The score residuals, a row for each row of the study: at its event the predictors less their
+/// mean over the rows at risk, and less the same differences times the hazard of the row over the
+/// moments at which it was at risk. Times the weights they add up to 0 at the maximum. A row of
+/// weight 0 has zeros.
+pub fn score_residuals(s: &Study, f: &Cox) -> Result<Matrix, Error>
+    uses alloc;
+
+/// About how much each coefficient would change if the row were left out, with the opposite sign:
+/// the score residuals times the weight and the covariance of the coefficients.
+pub fn influence(s: &Study, f: &Cox) -> Result<Matrix, Error>
+    uses alloc;
+
+/// A row for each event of positive weight, by stratum and time.
+pub struct Schoenfeld {
+    /// The rows of the study.
+    pub rows: Vec<usize>,
+    pub times: Vec<f64>,
+    /// The code of the stratum, 0 without strata.
+    pub strata: Vec<usize>,
+    /// The predictors less their mean over the rows at risk, where a row counts with its weight and
+    /// its hazard. With Efron's treatment of ties it is the mean of the means of the terms.
+    pub residuals: Matrix,
+    /// The coefficients plus the number of events times the covariance times the residual. If a
+    /// coefficient changes over time, these numbers follow it (Grambsch and Therneau). Their mean
+    /// is the coefficient when all weights are 1.
+    pub scaled: Matrix,
+}
+
+pub fn schoenfeld(s: &Study, f: &Cox) -> Result<Schoenfeld, Error>
+    uses alloc;
+
+/// Standard errors that hold when the rows of a cluster depend on each other, when weights are not
+/// counts, or when the model is not quite right (Lin and Wei).
+pub struct Robust {
+    /// The sum over the clusters of the products of their influences, for the columns of
+    /// `f.basis.kept`.
+    pub covariance: Matrix,
+    /// The standard error of every coefficient, NaN where the coefficient is not finite.
+    pub errors: Vec<f64>,
+    /// The coefficients over these errors.
+    pub ratios: Vec<f64>,
+    /// The number of clusters with a row of positive weight.
+    pub clusters: usize,
+    /// The triangle `R` of the influences summed in each cluster: `covariance = R' R`. The tests use it,
+    /// because it shows whether the covariance is singular and the covariance itself does not.
+    pub root: Matrix,
+    /// The size of the influences on each coefficient: the root of the sum of their squares before the
+    /// sums in the clusters or after, whichever is larger.
+    pub sizes: Vec<f64>,
+}
+
+/// `clusters` has a number for each row, equal within a cluster, or is empty when each row is one.
+/// `Error::Shape` when the length differs, and `Error::Domain` for a single cluster, whose influences add
+/// up to 0. The errors are too small for few clusters.
+pub fn robust(s: &Study, f: &Cox, clusters: &[usize]) -> Result<Robust, Error>
+    uses alloc;
+
+/// The test that all coefficients are 0 with the covariance of `robust`. `Error::Domain` when a
+/// coefficient is infinite, without a column, and when the covariance is singular.
+///
+/// The influences of all clusters add up to 0, so the covariance is singular unless there are more
+/// clusters than coefficients in the test. With enough of them it counts as singular when what the
+/// influences on the others leave of those on one coefficient is at most 10^-9 of their size.
+pub fn robust_wald(f: &Cox, r: &Robust) -> Result<Test, Error>
+    uses alloc;
+
+/// The same for the coefficients of `columns`, given the others in the model. For one column the effect
+/// is its hazard ratio for a difference of 1, with an interval for `level`. The errors are those of
+/// `ml_survival_term`.
+pub fn robust_term(f: &Cox, r: &Robust, columns: &[usize], level: f64) -> Result<Test, Error>
+    uses alloc;

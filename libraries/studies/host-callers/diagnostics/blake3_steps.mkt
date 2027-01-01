@@ -1,0 +1,389 @@
+// Run the original BLAKE3 module in the reference interpreter, compare it with
+// the archived output prefixes and count the steps and the checks held.
+//   blake3_steps CORE VECTORS
+// CORE is the output of `makotoc emit-core` for a program with the module.
+// VECTORS is blake3_vectors.txt. Every contract check on the way must be
+// decided and hold: an unknown or undefined check, an unexplored ghost branch
+// and a dropped record are errors. blake3.sh --steps runs this.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use core_types::put;
+use core_types::put_name;
+use int_heap::V;
+use int_heap::put_word;
+use int_state::Exec;
+use std::file_args::path_argument;
+
+const U8: u64 = 0;
+const U64: u64 = 3;
+const USIZE: u64 = 4;
+// The fields of a stream that hold its byte counters
+const USED: usize = 4;
+const BLOCKS: usize = 5;
+const CHUNK: usize = 6;
+const DEPTH: usize = 8;
+const NO_FUNCTION: u64 = 18446744073709551615;
+const LAST_CHUNK: u64 = 18014398509481983;
+
+fn complain(a: &[u8], b: &[u8]) uses io {
+    eprint_bytes(b"blake3_steps: ");
+    eprint_bytes(&a);
+    eprint_bytes(&b);
+    eprint_bytes(b"\n");
+}
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path, 4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    image::decode(&s, ty, &input)
+}
+
+struct Totals { steps: u64, held: u64 }
+
+fn function_name(p: &Image, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_name(&p, get(&p, item(&p, get(&p, p.root, core_ids::PROGRAM_FNS), i), core_ids::FUNC_NAME), &mut out);
+    out
+}
+
+fn function(p: &Image, name: &[u8]) -> u64 uses alloc {
+    let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p, fns) {
+        let own = function_name(&p, i);
+        if std::byte_index::compare(&own, &name) == 0 { return i as u64; }
+    }
+    NO_FUNCTION
+}
+
+// Whether the last run returned with every check held. Add its counts.
+fn counted(x: &Exec, t: &mut Totals, name: &[u8]) -> bool uses alloc, io {
+    if int_run::passed(&x) && x.failed == 0 && x.unknown == 0 && x.ill_defined == 0 && x.unexplored == 0 && x.dropped == 0 {
+        t.steps += x.steps;
+        t.held += x.held;
+        return true;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let numbers = [x.stop, x.held, x.failed, x.unknown, x.ill_defined, x.unexplored, x.dropped];
+    put(&mut out, b" stopped, held, failed, unknown, undefined, unexplored, dropped:");
+    for i in 0usize..7 { put(&mut out, b" "); put_word(&mut out, numbers[i]); }
+    complain(&name, &out);
+    false
+}
+
+fn put_counts(out: &mut Vec<u8>, steps: u64, middle: &[u8], held: u64, end: &[u8]) uses alloc {
+    put_word(&mut out, steps);
+    put(&mut out, &middle);
+    put_word(&mut out, held);
+    put(&mut out, &end);
+}
+
+fn cases(x: &mut Exec, p: &Image, t: &mut Totals) -> bool uses alloc, io {
+    let list = get(&p, p.root, core_ids::PROGRAM_EXAMPLES);
+    let examples = len(&p, list);
+    for i in 0usize..examples {
+        int_state::reset(&mut x);
+        let e = int_run::run_example(&mut x, &p, i);
+        // An example whose arguments cannot be executed did not run at all.
+        let good = e.ran && int_run::example_passed(&x, &e);
+        if !counted(&x, &mut t, b"an example") || !good { complain(b"an example failed", b""); return false; }
+        int_run::release_example(&mut x, &e);
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut tests = 0u64;
+    let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p, fns) {
+        if get(&p, item(&p, fns, i), core_ids::FUNC_TEST) == 0 { continue; }
+        int_state::reset(&mut x);
+        let frame = int_state::new_frame(&mut x, &p, i as u64);
+        let returned = int_run::call(&mut x, &p, frame, false);
+        let name = function_name(&p, i);
+        if !counted(&x, &mut t, &name) || !returned { return false; }
+        tests += 1;
+        put(&mut out, &name);
+        put(&mut out, b" passed ");
+        put_counts(&mut out, x.steps, b" steps, ", x.held, b" held checks.\n");
+    }
+    if tests != 2 || examples != 12 { complain(b"expected 2 tests and 12 examples", b""); return false; }
+    put(&mut out, b"2 tests and 12 examples passed in ");
+    put_counts(&mut out, t.steps, b" steps with ", t.held, b" checks\n");
+    print_bytes(&out);
+    true
+}
+
+// ---- Calls of the module ------------------------------------------------------
+
+fn byte_array(x: &mut Exec, data: &[u8]) -> V uses alloc {
+    let n = data.len();
+    if n == 0 { return int_heap::plain(int_heap::ARRAY); }
+    let d = int_heap::block(&mut x.h, 2 * n, n as u64);
+    for i in 0usize..n { int_heap::set(&mut x.h, d, i, int_heap::number(U8, data[i] as u64)); }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+// Call a function. Its result stays in x.returned until the next call.
+fn invoke(x: &mut Exec, p: &Image, t: &mut Totals, f: u64, name: &[u8], cells: &[u64]) -> bool uses alloc, io {
+    int_state::reset(&mut x);
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x, &p, f, &cells, &cells[0..0], &mut message);
+    if frame == 0 { complain(&name, &message); return false; }
+    let returned = int_run::call(&mut x, &p, frame, true);
+    if !returned { complain(&name, b" did not return"); return false; }
+    counted(&x, &mut t, &name)
+}
+
+// Whether the last call returned these bytes, or left them in a loan.
+fn holds(x: &mut Exec, v: V, data: &[u8]) -> bool uses alloc {
+    let wanted = byte_array(&mut x, &data);
+    let same = int_heap::same(&mut x.h, v, wanted);
+    int_heap::release(&mut x.h, wanted);
+    same
+}
+
+// The last call returned this flag and left a stream, which the caller keeps.
+fn kept(x: &mut Exec, p: &Image, wanted: bool, out: &mut V) -> bool uses alloc {
+    if x.returned.t & 31 != int_heap::BOOL || (x.returned.d == 1) != wanted { return false; }
+    let v = int_run::referent(&x, &p, 0);
+    if v.t & 31 != int_heap::STRUCT || int_heap::len(&x.h, v.d) != 9 { return false; }
+    int_heap::retain(&mut x.h, v);
+    let last = V { t: out.t, d: out.d };
+    out.t = v.t;
+    out.d = v.d;
+    int_heap::release(&mut x.h, last);
+    true
+}
+
+fn field(x: &Exec, stream: V, i: usize, ty: u64, wanted: u64) -> bool {
+    let v = int_heap::at(&x.h, stream.d, i);
+    v.t == int_heap::INT | (ty << 8) && v.d == wanted
+}
+
+// The number of one bits
+fn ones(value: u64) -> u64 {
+    let mut left = value;
+    let mut count = 0u64;
+    while left > 0 decreases left {
+        count += left % 2;
+        left = left / 2;
+    }
+    count
+}
+
+fn counters(x: &Exec, stream: V, used: u64, blocks: u64, chunk: u64, depth: u64) -> bool {
+    field(&x, stream, USED, USIZE, used) && field(&x, stream, BLOCKS, USIZE, blocks) && field(&x, stream, CHUNK, U64, chunk)
+        && field(&x, stream, DEPTH, USIZE, depth)
+}
+
+struct Functions { start: u64, derive: u64, push: u64, finish: u64, extend: u64 }
+
+fn push_byte(x: &mut Exec, p: &Image, t: &mut Totals, f: u64, stream: &mut V, byte: u8, wanted: bool) -> bool uses alloc, io {
+    let cells = [stream.t, stream.d, int_heap::INT | (U8 << 8), byte as u64];
+    if !invoke(&mut x, &p, &mut t, f, b"push", &cells) { return false; }
+    kept(&mut x, &p, wanted, &mut stream)
+}
+
+// A new stream of one of the three modes
+fn begin(x: &mut Exec, p: &Image, t: &mut Totals, f: &Functions, mode: usize, stream: &mut V) -> bool uses alloc, io {
+    let mut good = false;
+    if mode == 0 {
+        let none = [0u64; 0];
+        good = invoke(&mut x, &p, &mut t, f.start, b"start", &none);
+    } else {
+        let empty = [0u8; 0];
+        // The text "時系列/例2026"
+        let name = b"\xe6\x99\x82\xe7\xb3\xbb\xe5\x88\x97/\xe4\xbe\x8b2026";
+        let argument = if mode == 1 { byte_array(&mut x, &empty) } else { byte_array(&mut x, &name) };
+        let cells = [argument.t, argument.d];
+        good = invoke(&mut x, &p, &mut t, f.derive, b"start_derive", &cells);
+        int_heap::release(&mut x.h, argument);
+    }
+    if !good || x.returned.t & 31 != int_heap::STRUCT { return false; }
+    let v = x.returned;
+    int_heap::retain(&mut x.h, v);
+    let last = V { t: stream.t, d: stream.d };
+    stream.t = v.t;
+    stream.d = v.d;
+    int_heap::release(&mut x.h, last);
+    int_heap::len(&x.h, v.d) == 9
+}
+
+// ---- The archived prefixes ------------------------------------------------------
+
+fn digit(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    16
+}
+
+// The 193 bytes of the next line `MODE SIZE HEX`, which starts at `at`.
+fn vector(text: &[u8], at: &mut usize, mode: usize, size: usize, out: &mut [u8; 193]) -> bool uses alloc {
+    let mut head: Vec<u8> = vec_new();
+    put_word(&mut head, mode as u64);
+    put(&mut head, b" ");
+    put_word(&mut head, size as u64);
+    put(&mut head, b" ");
+    let from = at;
+    if head.len() + 387 > text.len() - from { return false; }
+    for i in 0usize..head.len() { if text[from + i] != head[i] { return false; } }
+    let hex = from + head.len();
+    for i in 0usize..193 {
+        let high = digit(text[hex + 2 * i]);
+        let low = digit(text[hex + 2 * i + 1]);
+        if high > 15 || low > 15 { return false; }
+        out[i] = high * 16 + low;
+    }
+    if text[hex + 386] != 10 { return false; }
+    at = hex + 387;
+    true
+}
+
+fn outputs(x: &mut Exec, p: &Image, t: &mut Totals, f: &Functions, stream: V, wanted: &[u8; 193]) -> bool uses alloc, io {
+    let one = [stream.t, stream.d];
+    if !invoke(&mut x, &p, &mut t, f.finish, b"finish", &one) { return false; }
+    let returned = x.returned;
+    if !holds(&mut x, returned, &wanted[0..32]) { complain(b"finish returned another digest", b""); return false; }
+    let lengths = [0usize, 1, 31, 32, 63, 64, 65, 128, 129, 193];
+    for i in 0usize..10 {
+        // An untouched byte must always disagree with the reference.
+        let mut before = [0u8; 193];
+        for j in 0usize..193 { before[j] = wanted[j] ^ 255; }
+        let buffer = byte_array(&mut x, &before[0..lengths[i]]);
+        let cells = [stream.t, stream.d, buffer.t, buffer.d];
+        if !invoke(&mut x, &p, &mut t, f.extend, b"finish_xof", &cells) { return false; }
+        let after = int_run::referent(&x, &p, 1);
+        if x.returned.t & 31 != int_heap::UNIT || !holds(&mut x, after, &wanted[0..lengths[i]]) {
+            complain(b"finish_xof wrote other bytes", b"");
+            return false;
+        }
+        int_heap::release(&mut x.h, buffer);
+    }
+    true
+}
+
+fn prefixes(x: &mut Exec, p: &Image, t: &mut Totals, f: &Functions, text: &[u8]) -> bool uses alloc, io {
+    let sizes = [0usize, 1, 31, 63, 64, 65, 256, 1023, 1024, 1025, 2048, 2049, 3072, 3073, 4096, 4097];
+    let mut place = 0usize;
+    for mode in 0usize..3 {
+        let mut stream = int_heap::plain(int_heap::UNIT);
+        if !begin(&mut x, &p, &mut t, &f, mode, &mut stream) { complain(b"no stream", b""); return false; }
+        let mut at = 0usize;
+        for k in 0usize..16 {
+            let mut wanted = [0u8; 193];
+            if !vector(&text, &mut place, mode, sizes[k], &mut wanted) { complain(b"unexpected vectors", b""); return false; }
+            while at < sizes[k] {
+                let byte = ((at * 157 + at / 13) & 255) as u8;
+                if !push_byte(&mut x, &p, &mut t, f.push, &mut stream, byte, true) { complain(b"push refused a byte", b""); return false; }
+                let chunk = (at / 1024) as u64;
+                let used = (at % 64) as u64 + 1;
+                let blocks = (at / 64 % 16) as u64;
+                let depth = ones(chunk);
+                if !counters(&x, stream, used, blocks, chunk, depth) {
+                    complain(b"push left other counters", b"");
+                    return false;
+                }
+                at += 1;
+            }
+            if !outputs(&mut x, &p, &mut t, &f, stream, &wanted) { return false; }
+        }
+        int_heap::release(&mut x.h, stream);
+    }
+    if place != text.len() { complain(b"more vectors than expected", b""); return false; }
+    print_bytes(b"Matched 48 Rust digest prefixes and 480 XOF outputs\n");
+    true
+}
+
+// ---- Carry lengths too large for actual input -------------------------------------
+
+// Only the byte counters and the stack access are checked for these states.
+fn synthetic(x: &mut Exec, empty: V, chunk: u64, depth: u64, blocks: u64, used: u64) -> V uses alloc {
+    int_heap::retain(&mut x.h, empty);
+    let v = int_heap::own(&mut x.h, empty);
+    int_heap::replace(&mut x.h, v.d, USED, int_heap::number(USIZE, used));
+    int_heap::replace(&mut x.h, v.d, BLOCKS, int_heap::number(USIZE, blocks));
+    int_heap::replace(&mut x.h, v.d, CHUNK, int_heap::number(U64, chunk));
+    int_heap::replace(&mut x.h, v.d, DEPTH, int_heap::number(USIZE, depth));
+    v
+}
+
+// push must refuse the byte and leave every field as it was.
+fn unchanged(x: &mut Exec, p: &Image, t: &mut Totals, f: u64, state: V) -> bool uses alloc, io {
+    int_heap::retain(&mut x.h, state);
+    let mut after = V { t: state.t, d: state.d };
+    if !push_byte(&mut x, &p, &mut t, f, &mut after, 42, false) { complain(b"push accepted a byte after the end", b""); return false; }
+    let same = int_heap::same(&mut x.h, state, after);
+    int_heap::release(&mut x.h, after);
+    int_heap::release(&mut x.h, state);
+    if !same { complain(b"a refused push changed the stream", b""); }
+    same
+}
+
+fn carries(x: &mut Exec, p: &Image, t: &mut Totals, f: &Functions) -> bool uses alloc, io {
+    let mut empty = int_heap::plain(int_heap::UNIT);
+    if !begin(&mut x, &p, &mut t, &f, 0, &mut empty) { complain(b"no stream", b""); return false; }
+    for level in 0u32..54 {
+        let next = 1u64 << level;
+        let mut state = synthetic(&mut x, empty, next - 1, level as u64, 15, 64);
+        if !push_byte(&mut x, &p, &mut t, f.push, &mut state, 42, true) || !counters(&x, state, 1, 0, next, 1) {
+            complain(b"wrong counters after a carry", b"");
+            return false;
+        }
+        int_heap::release(&mut x.h, state);
+    }
+    let mut full = synthetic(&mut x, empty, LAST_CHUNK, 54, 15, 63);
+    if !push_byte(&mut x, &p, &mut t, f.push, &mut full, 42, true) || !field(&x, full, USED, USIZE, 64) {
+        complain(b"push refused the last permitted byte", b"");
+        return false;
+    }
+    if !unchanged(&mut x, &p, &mut t, f.push, full) { return false; }
+    let states = [1u64, 0, 15, 64, 0, 54, 15, 64, 0, 55, 0, 0, LAST_CHUNK + 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 65];
+    for i in 0usize..6 {
+        let state = synthetic(&mut x, empty, states[4 * i], states[4 * i + 1], states[4 * i + 2], states[4 * i + 3]);
+        if !unchanged(&mut x, &p, &mut t, f.push, state) { return false; }
+    }
+    int_heap::release(&mut x.h, empty);
+    print_bytes(b"Matched 54 carry lengths, the final permitted byte and 7 atomic rejections\n");
+    true
+}
+
+fn work(core: &[u8], vectors: &[u8]) -> bool uses alloc, fs, io {
+    let p = match load(&core) { Some(p) => p, None => { complain(b"unreadable program ", &core); return false; } };
+    let text = match std::file_snapshot::read(&vectors, 1048576) {
+        Ok(data) => data,
+        Err(_) => { complain(b"cannot read ", &vectors); return false; }
+    };
+    let mut ill: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p, &mut ill) { complain(b"", &ill); return false; }
+    let mut x = int_state::exec(&p);
+    int_state::reset(&mut x);
+    let constants = int_run::check_constants(&mut x, &p);
+    if constants.bad.len() != 0 || constants.undecided.len() != 0 { complain(b"a constant is not decided", b""); return false; }
+    let mut t = Totals { steps: 0, held: 0 };
+    if !cases(&mut x, &p, &mut t) { return false; }
+    let f = Functions {
+        start: function(&p, b"blake3::start"), derive: function(&p, b"blake3::start_derive"), push: function(&p, b"blake3::push"),
+        finish: function(&p, b"blake3::finish"), extend: function(&p, b"blake3::finish_xof"),
+    };
+    if !prefixes(&mut x, &p, &mut t, &f, &text) || !carries(&mut x, &p, &mut t, &f) { return false; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"Total ");
+    put_counts(&mut out, t.steps, b" steps with ", t.held, b" checks held\n");
+    print_bytes(&out);
+    true
+}
+
+fn arguments() -> Option<bool> uses alloc, env, fs, io {
+    let core = path_argument(1)?;
+    let vectors = path_argument(2)?;
+    let mut tail = [0u8; 1];
+    if os_arg(3, &mut tail) != -2 { return None; }
+    Some(work(&core, &vectors))
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match arguments() {
+        Some(good) => { return if good { 0u8 } else { 1u8 }; }
+        None => { complain(b"usage: blake3_steps CORE VECTORS", b""); return 2; }
+    }
+}

@@ -1,0 +1,110 @@
+// Results of a function of the checked program, and their bytes.
+//
+// Interface
+//   call(x, p, fid, args, problem)      one run. The result is x.returned
+//   clean(x)                            whether it returned and nothing that
+//        was checked failed
+//   results(x, p, fid, args, cells, f, rows, length, values, counts, steps,
+//        problem)
+//        all rows. A result of width 0 is an integer. `rows` has the vertices
+//        of each input. With learned lengths `counts` gets the number of
+//        bytes of each result
+//   moved(from, to, v)                  a value on another heap
+use cert_text::fill;
+use cert_text::put;
+use image::Image;
+use image::get;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use lstr_outputs::Form;
+
+const LEVELS: usize = 1024;
+
+pub fn clean(x: &Exec) -> bool {
+    x.stop == int_state::RUNNING && int_run::contracts_ok(&x) && x.unknown == 0 && x.conformance.len() == 0 && x.dropped == 0
+}
+
+pub fn call(x: &mut Exec, p: &Image, fid: usize, args: &[u64], problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let none: [u64; 0] = [];
+    let frame = int_run::prepare(&mut x,&p,fid as u64,&args,&none,&mut problem);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop == int_state::INTERNAL {
+        let words = fill(b"internal interpreter error: {}",&x.stop_text,b"",b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    true
+}
+
+pub fn name(p: &Image, fid: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_name(&p,get(&p,lstr_outputs::function(&p,fid),core_ids::FUNC_NAME),&mut out);
+    out
+}
+
+fn integer(x: &Exec, v: V, values: &mut Vec<u64>, why: &mut Vec<u8>) -> bool uses alloc {
+    if int_heap::kind(v) != int_heap::INT { put(&mut why,b"expected scalar integer output"); return false; }
+    let n = int_heap::small(v);
+    if n < (i64::MIN as i128) || n > (i64::MAX as i128) { put(&mut why,b"integer output exceeds i64"); return false; }
+    core_types::append(&mut values,(n as i64) as% u64);
+    true
+}
+
+fn placed(row: usize, why: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut at: Vec<u8> = vec_new();
+    cert_text::number(&mut at,row as u64);
+    let words = fill(b"observation {}: {}",&at,&why,b"");
+    put(&mut problem,&words);
+    false
+}
+
+pub fn results(x: &mut Exec, p: &Image, fid: usize, args: &[u64], cells: usize, f: Form, rows: &[usize], length: usize,
+    values: &mut Vec<u64>, counts: &mut Vec<usize>, steps: &mut u64, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    for row in 0usize..args.len()/cells {
+        if !call(&mut x,&p,fid,&args[row*cells..(row+1)*cells],&mut problem) { return false; }
+        if !clean(&x) {
+            let mut at = name(&p,fid);
+            put(&mut at,b" failed on observation ");
+            cert_text::number(&mut at,row as u64);
+            put(&mut problem,&at);
+            return false;
+        }
+        steps += x.steps;
+        let v = x.returned;
+        if f.width == 0 {
+            if !integer(&x,v,&mut values,&mut problem) { return false; }
+            continue;
+        }
+        let mut bytes: Vec<u8> = vec_new();
+        let mut why: Vec<u8> = vec_new();
+        if length == lstr_task::ALIGNED {
+            if !lstr_outputs::flatten(&x.h,f,v,rows[row],&mut bytes,&mut why) { return placed(row,&why,&mut problem); }
+        } else {
+            if !f.owned { put(&mut problem,b"learned lengths require an owned vector"); return false; }
+            let most = if length == lstr_task::LEARNED { 4*rows[row] } else { usize::MAX };
+            if !lstr_outputs::flatten_free(&x.h,f.rows,v,most,&mut bytes,&mut why) { return placed(row,&why,&mut problem); }
+            core_types::append_index(&mut counts,bytes.len());
+        }
+        for i in 0usize..bytes.len() { core_types::append(&mut values,bytes[i] as u64); }
+    }
+    true
+}
+
+fn carried(a: &Heap, b: &mut Heap, v: V, left: usize) -> V uses alloc decreases left {
+    if !int_heap::is_block(v) || v.d == 0 || left == 0 { return v; }
+    let n = int_heap::len(&a,v.d);
+    let d = int_heap::block(&mut b,2*n,n as u64);
+    b.cells[(d as usize)+int_heap::EXTRA] = a.cells[(v.d as usize)+int_heap::EXTRA];
+    for i in 0usize..n { int_heap::set(&mut b,d,i,V { t: 0, d: 0 }); }
+    for i in 0usize..n {
+        let one = carried(&a,&mut b,int_heap::at(&a,v.d,i),left-1);
+        int_heap::set(&mut b,d,i,one);
+    }
+    V { t: v.t, d: d }
+}
+
+// Arguments of these learners have no numbers above 64 bits.
+pub fn moved(a: &Heap, b: &mut Heap, v: V) -> V uses alloc { carried(&a,&mut b,v,LEVELS) }

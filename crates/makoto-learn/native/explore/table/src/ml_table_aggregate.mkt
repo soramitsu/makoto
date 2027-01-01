@@ -1,0 +1,368 @@
+use ml_buffer::Buffer;
+use ml_table::{Column, Values, integer_column, real_column, reals, sealed};
+use ml_table_columns::{numbers, select};
+use ml_table_group::{Members, crossed, group, members, ranked};
+use ml_table_numbers::{mean, quantile, sort_numbers, sum, variance};
+use ml_table_order::{By, keys, sorted};
+use ml_table_rows::{gather, narrowed, take};
+use ml_vec::{copied, filled, push};
+
+/// The word for a statistic in the name of its column.
+fn put_word(b: &mut Buffer, what: Aggregate)
+    uses alloc
+{
+    match what {
+        Aggregate::Count => b.text("count"),
+        Aggregate::Missing => b.text("missing"),
+        Aggregate::Distinct => b.text("distinct"),
+        Aggregate::Sum => b.text("sum"),
+        Aggregate::Mean => b.text("mean"),
+        Aggregate::Variance => b.text("variance"),
+        Aggregate::Deviation => b.text("deviation"),
+        Aggregate::Median => b.text("median"),
+        Aggregate::Quantile(_) => b.text("quantile"),
+        Aggregate::Least => b.text("least"),
+        Aggregate::Greatest => b.text("greatest"),
+        Aggregate::First => b.text("first"),
+        Aggregate::Last => b.text("last"),
+    }
+}
+
+fn title(c: &Column, w: &Wanted) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if w.name.len() > 0 {
+        return copied(&w.name);
+    }
+    let mut b = Buffer::new();
+    b.text(&c.name);
+    b.byte(95);
+    put_word(&mut b, w.what);
+    b.finish()
+}
+
+/// The number of rows of each group whose entry in `valid` is `present`.
+fn tally(g: &Groups, valid: &[bool], present: bool) -> Result<Vec<i64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == g.firsts.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(g.firsts.len(), 0i64)?;
+    for i in 0..g.codes.len()
+        invariant out.len() == g.firsts.len()
+    {
+        let c: usize = g.codes[i];
+        if c < out.len() && i < valid.len() && valid[i] == present {
+            out[c] = out[c] +% 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The number of different present values in each group.
+fn distinct(g: &Groups, c: &Column) -> Result<Vec<i64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == g.firsts.len(),
+        Err(_) => true,
+    }
+{
+    let r = ranked(&c)?;
+    let both = crossed(&g, &r)?;
+    let mut out = filled(g.firsts.len(), 0i64)?;
+    for i in 0..both.firsts.len()
+        invariant out.len() == g.firsts.len()
+    {
+        let row: usize = both.firsts[i];
+        if row < c.valid.len() && c.valid[row] && row < g.codes.len() {
+            let k: usize = g.codes[row];
+            if k < out.len() {
+                out[k] = out[k] +% 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The sums of the integers in `x`. `Error::Limit` when one does not fit.
+fn integer_sums(g: &Groups, x: &[i64], valid: &[bool]) -> Result<Vec<i64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == g.firsts.len(),
+        Err(_) => true,
+    }
+{
+    let mut wide = filled(g.firsts.len(), 0i128)?;
+    for i in 0..g.codes.len()
+        invariant wide.len() == g.firsts.len()
+    {
+        let c: usize = g.codes[i];
+        if c < wide.len() && i < valid.len() && i < x.len() && valid[i] {
+            wide[c] = wide[c] +% (x[i] as i128);
+        }
+    }
+    let mut out = filled(g.firsts.len(), 0i64)?;
+    for i in 0..wide.len()
+        invariant wide.len() == g.firsts.len() && out.len() == g.firsts.len()
+    {
+        let v: i128 = wide[i];
+        if v < -9223372036854775808 || v > 9223372036854775807 {
+            return Err(Error::Limit);
+        }
+        out[i] = v as i64;
+    }
+    Ok(out)
+}
+
+/// A statistic of the numbers `x`, whose order may change.
+fn statistic(x: &mut [f64], what: Aggregate) -> Result<f64, Error>
+    uses alloc
+{
+    match what {
+        Aggregate::Sum => Ok(sum(&x)),
+        Aggregate::Mean => Ok(mean(&x)),
+        Aggregate::Variance => Ok(variance(&x)),
+        Aggregate::Deviation => Ok(f64_sqrt(variance(&x))),
+        Aggregate::Median => {
+            sort_numbers(&mut x)?;
+            Ok(quantile(&x, 0.5))
+        }
+        Aggregate::Quantile(p) => {
+            sort_numbers(&mut x)?;
+            Ok(quantile(&x, p))
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// Copy the numbers of a group that are present to the front of `cells` and return how many
+/// there are.
+fn fetch(x: &[f64], valid: &[bool], rows: &[usize], cells: &mut [f64]) -> usize
+    ensures cells.len() == old(cells).len() && result <= cells.len()
+{
+    let mut n: usize = 0;
+    for i in 0..rows.len()
+        invariant cells.len() == old(cells).len() && n <= cells.len()
+    {
+        let r: usize = rows[i];
+        if n < cells.len() && r < valid.len() && r < x.len() && valid[r] {
+            cells[n] = x[r];
+            n = n + 1;
+        }
+    }
+    n
+}
+
+fn put_number(out: &mut [f64], i: usize, x: f64) {
+    if i < out.len() {
+        out[i] = x;
+    }
+}
+
+/// A statistic of each group.
+fn statistics(m: &Members, x: &[f64], valid: &[bool], what: Aggregate) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires m.starts.len() > 0
+{
+    let count: usize = m.starts.len() - 1;
+    let mut out = filled(count, 0.0)?;
+    let mut cells = filled(x.len(), 0.0)?;
+    for g in 0..count {
+        let from: usize = m.starts[g];
+        let to: usize = m.starts[g + 1];
+        if from <= to && to <= m.rows.len() {
+            let n = fetch(&x, &valid, &m.rows[from..to], &mut cells);
+            let v = statistic(&mut cells[0..n], what)?;
+            put_number(&mut out, g, v);
+        }
+    }
+    Ok(out)
+}
+
+/// The row of the least or greatest present cell of each group, or of the first or last one,
+/// and `usize::MAX` for a group without a present cell.
+fn extreme(g: &Groups, k: &[u64], valid: &[bool], what: Aggregate) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == g.firsts.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(g.firsts.len(), usize::MAX)?;
+    for i in 0..g.codes.len()
+        invariant out.len() == g.firsts.len()
+    {
+        let c: usize = g.codes[i];
+        if c < out.len() && i < valid.len() && i < k.len() && valid[i] {
+            let held: usize = out[c];
+            let better = match what {
+                Aggregate::Least => held < k.len() && k[i] < k[held],
+                Aggregate::Greatest => held < k.len() && k[i] > k[held],
+                Aggregate::Last => true,
+                _ => false,
+            };
+            if held == usize::MAX || better {
+                out[c] = i;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn all_present(n: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    filled(n, true)
+}
+
+fn counts_column(name: Vec<u8>, x: Vec<i64>) -> Result<Column, Error>
+    uses alloc
+{
+    let valid = all_present(x.len())?;
+    Ok(integer_column(name, x, valid))
+}
+
+/// The cells of one group in place of a column, by the row that holds each.
+fn picked_rows(g: &Groups, c: &Column, name: Vec<u8>, what: Aggregate) -> Result<Column, Error>
+    uses alloc
+{
+    let k = keys(&c)?;
+    let rows = extreme(&g, &k, &c.valid, what)?;
+    let mut d = gather(&c, &rows)?;
+    d.name = name;
+    Ok(d)
+}
+
+/// A statistic that comes from the numbers of a column.
+fn numeric(g: &Groups, m: &Members, c: &Column, name: Vec<u8>, what: Aggregate) -> Result<
+    Column,
+    Error,
+>
+    uses alloc
+    requires m.starts.len() > 0
+{
+    let sums = match what {
+        Aggregate::Sum => true,
+        _ => false,
+    };
+    if sums {
+        match c.values {
+            Values::Integer(x) => {
+                let s = integer_sums(&g, &x, &c.valid)?;
+                return counts_column(name, s);
+            }
+            Values::Boolean(x) => {
+                // The filler of a missing cell can be true.
+                let v = narrowed(&x, &c.valid)?;
+                let s = tally(&g, &v, true)?;
+                return counts_column(name, s);
+            }
+            _ => {}
+        }
+    }
+    let x = numbers(&c)?;
+    let v = statistics(&m, &x, &c.valid, what)?;
+    reals(&name, v)
+}
+
+fn computed(g: &Groups, m: &Members, c: &Column, w: &Wanted) -> Result<Column, Error>
+    uses alloc
+    requires m.starts.len() > 0
+{
+    let name = title(&c, &w)?;
+    match w.what {
+        Aggregate::Count => {
+            let n = tally(&g, &c.valid, true)?;
+            counts_column(name, n)
+        }
+        Aggregate::Missing => {
+            let n = tally(&g, &c.valid, false)?;
+            counts_column(name, n)
+        }
+        Aggregate::Distinct => {
+            let n = distinct(&g, &c)?;
+            counts_column(name, n)
+        }
+        Aggregate::Least => picked_rows(&g, &c, name, w.what),
+        Aggregate::Greatest => picked_rows(&g, &c, name, w.what),
+        Aggregate::First => picked_rows(&g, &c, name, w.what),
+        Aggregate::Last => picked_rows(&g, &c, name, w.what),
+        _ => numeric(&g, &m, &c, name, w.what),
+    }
+}
+
+/// Append a column for each entry of `wanted`.
+fn compute(t: &Table, g: &Groups, wanted: &[Wanted], out: &mut Vec<Column>) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> out.len() == old(out).len() + wanted.len()
+{
+    if g.codes.len() != t.rows {
+        return Err(Error::Shape);
+    }
+    let m = members(&g)?;
+    for i in 0..wanted.len()
+        invariant out.len() == old(out).len() + i && m.starts.len() > 0
+    {
+        let c: usize = wanted[i].column;
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        let d = computed(&g, &m, &t.columns[c], &wanted[i])?;
+        push(&mut out, d)?;
+    }
+    Ok(())
+}
+
+pub fn aggregate(t: &Table, g: &Groups, wanted: &[Wanted]) -> Result<Table, Error> {
+    let mut out: Vec<Column> = vec_new();
+    compute(&t, &g, &wanted, &mut out)?;
+    sealed(Table { rows: g.firsts.len(), columns: out })
+}
+
+pub fn group_by(t: &Table, by_columns: &[usize], wanted: &[Wanted]) -> Result<Table, Error> {
+    let g = group(&t, &by_columns)?;
+    let chosen = select(&t, &by_columns)?;
+    let mut out = take(&chosen, &g.firsts)?;
+    compute(&t, &g, &wanted, &mut out.columns)?;
+    sealed(out)
+}
+
+fn put_sizes(n: &[usize], out: &mut [i64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < n.len() {
+            out[i] = n[i] as% i64;
+        }
+    }
+}
+
+/// The values of a column with their counts, in the order of the values.
+fn counted_values(t: &Table, column: usize) -> Result<Table, Error>
+    uses alloc
+{
+    let only: [usize; 1] = [column];
+    let g = group(&t, &only)?;
+    let sizes = ml_table_group::sizes(&g)?;
+    let chosen = select(&t, &only)?;
+    let mut out = take(&chosen, &g.firsts)?;
+    let mut n = filled(sizes.len(), 0i64)?;
+    put_sizes(&sizes, &mut n);
+    let c = ml_table::integers("count", n)?;
+    push(&mut out.columns, c)?;
+    sealed(out)
+}
+
+pub fn value_counts(t: &Table, column: usize) -> Result<Table, Error> {
+    let whole = counted_values(&t, column)?;
+    let first: [By; 1] = [By { column: 1, descending: true }];
+    sorted(&whole, &first)
+}

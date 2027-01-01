@@ -1,0 +1,179 @@
+// Preserve the induced 13-vertex graph on both spheres. Every chosen
+// diagonal has an exterior endpoint both before and after the flip.
+const N: usize = 28;
+const SIDE: usize = 784;
+const DEPTH: usize = 6;
+
+fn envelope(t: &[usize], core: u64, g: &mut [u64]) {
+    // Add all possible Moon edges from each exterior component to itself
+    // and its original core neighbors. A flip of a non-core edge stays
+    // within one such set, since both opposite vertices see its exterior end.
+    for x in 0usize..N {
+        if (core&color::bit(x)) != 0 { continue; }
+        let mut set = color::bit(x);
+        for pass in 0usize..N {
+            let prior = set;
+            for i in 0usize..N {
+                if (set&color::bit(i)) == 0 || (core&color::bit(i)) != 0 { continue; }
+                for j in 0usize..N {
+                    if t[SIDE+i*N+j] != 0 { set = set | color::bit(j); }
+                }
+            }
+            if prior == set { break; }
+        }
+        g[x] = g[x] | (set ^ color::bit(x));
+        for y in 0usize..N {
+            if x != y && (set&color::bit(y)) != 0 { g[y] = g[y] | color::bit(x); }
+        }
+    }
+}
+
+fn try_all(g: &[u64], fixed: &[u64], rows: &mut [usize]) -> usize {
+    let mut good = 0usize;
+    for r in 0usize..19 {
+        if color::extend(&g,&fixed[r*9..r*9+9],&mut rows[r*N..r*N+N]) { good += 1; }
+        else { rows[r*N] = 9; }
+    }
+    good
+}
+
+fn toggle(g: &mut [u64], x: usize, y: usize) {
+    g[x] = g[x] ^ color::bit(y);
+    g[y] = g[y] ^ color::bit(x);
+}
+
+fn walk(t: &mut [usize], g: &mut [u64], core: u64, fixed: &[u64], rows: &[usize],
+        left: usize, stats: &mut [usize]) -> bool
+    decreases left
+{
+    if left == 0 { return false; }
+    let independent = color::bit(0)|color::bit(2)|color::bit(7)|color::bit(27);
+    let mut next = [0usize;532];
+    for x in 0usize..N {
+        if color::size(g[x]) <= 9 { continue; }
+        for y in x+1..N {
+            if (g[x]&color::bit(y)) == 0 || color::size(g[y]) <= 9 { continue; }
+            let cut = x*N+y;
+            let ends = color::bit(x)|color::bit(y);
+            if (core&ends) == ends { continue; }
+            let p = if t[cut] != 0 { 0usize } else { SIDE };
+            let a = t[p+cut]-1;
+            let b = t[p+y*N+x]-1;
+            if a == b || (g[a]&color::bit(b)) != 0 { continue; }
+            let tips = color::bit(a)|color::bit(b);
+            if (core&tips) == tips || (independent&tips) == tips { continue; }
+            let add = if a < b { a*N+b } else { b*N+a };
+            assert maps::exchange(&mut t[p..p+SIDE],cut,add);
+            toggle(&mut g,x,y);
+            toggle(&mut g,a,b);
+            stats[DEPTH+1-left] += 1;
+            let mut good = 0usize;
+            for r in 0usize..19 {
+                let i = r*N;
+                if rows[i] < 9 && rows[i+a] != rows[i+b] {
+                    for j in 0usize..N { next[i+j] = rows[i+j]; }
+                    good += 1;
+                } else {
+                    stats[0] += 1;
+                    if color::extend(&g,&fixed[r*9..r*9+9],&mut next[i..i+N]) { good += 1; }
+                    else { next[i] = 9; }
+                }
+            }
+            stats[10+good] += 1;
+            if good == 0 || walk(&mut t,&mut g,core,&fixed,&next,left-1,&mut stats) { return true; }
+            toggle(&mut g,a,b);
+            toggle(&mut g,x,y);
+            assert maps::exchange(&mut t[p..p+SIDE],add,cut);
+        }
+    }
+    false
+}
+
+pub fn run(t: &mut [usize], labels: &mut [usize]) -> usize uses io {
+    let mut fixed = [0u64;171];
+    let core = critical::witness(&mut t,&mut fixed);
+    let mut g = [0u64;28];
+    maps::graph(&t,&mut g);
+    let mut rows = [0usize;532];
+    envelope(&t,core,&mut g);
+    let relaxed = try_all(&g,&fixed,&mut rows);
+    print_str("moon_envelope="); print_uint(relaxed as u64);
+    for r in 0usize..19 {
+        if rows[r*N] == 9 { continue; }
+        print_str(" colors=");
+        for v in 0usize..N { print_uint(rows[r*N+v] as u64); }
+        break;
+    }
+    maps::graph(&t,&mut g);
+    let start = try_all(&g,&fixed,&mut rows);
+    print_str(" start="); print_uint(start as u64); println();
+    assert start > 0;
+    let mut stats = [0usize;30];
+    let hit = walk(&mut t,&mut g,core,&fixed,&rows,DEPTH,&mut stats);
+    let mut audit = [0u64;28];
+    maps::graph(&t,&mut audit);
+    assert audit == g;
+    let k = color::exact(&g,&mut labels);
+    assert (k >= 10) == hit && verify::exact(&t,&labels,k);
+    print_str("rechecks="); print_uint(stats[0] as u64); print_str(" walks=");
+    for i in 1usize..DEPTH+1 { print_str(" "); print_uint(stats[i] as u64); }
+    println();
+    for j in 0usize..20 {
+        if stats[10+j] != 0 {
+            print_str("extendible="); print_uint(j as u64);
+            print_str(" visits="); print_uint(stats[10+j] as u64); println();
+        }
+    }
+    k
+}
+
+#[test]
+fn compare_precolorings_and_walk_reversal() {
+    let mut t = [0usize;1568];
+    let mut fixed = [0u64;171];
+    let core = critical::witness(&mut t,&mut fixed);
+    let mut rows = [0usize;532];
+    let mut g = [0u64;28];
+    maps::graph(&t,&mut g);
+    assert try_all(&g,&fixed,&mut rows) == 19;
+    let mut saved = [0usize;1568];
+    for i in 0usize..1568 { saved[i] = t[i]; }
+    let mut stats = [0usize;30];
+    assert !walk(&mut t,&mut g,core,&fixed,&rows,2,&mut stats);
+    assert t == saved && stats[DEPTH-1] == 3 && stats[DEPTH] == 22 && stats[29] == 25;
+    let mut check = [0u64;28];
+    maps::graph(&saved,&mut check);
+    assert check == g;
+    envelope(&t,core,&mut g);
+    assert try_all(&g,&fixed,&mut rows) == 7;
+    // Independently extend all 19 using fixed-order label search with
+    // the core first. Here the table encodes adjacency only.
+    let mut adjacency = [0usize;1568];
+    for i in 0usize..N {
+        for j in 0usize..N {
+            if (g[i]&color::bit(j)) != 0 { adjacency[i*N+j] = 1; }
+        }
+    }
+    for r in 0usize..19 {
+        let mut colors = [0usize;28];
+        let mut list = [0usize;28];
+        let mut count = 0usize;
+        for c in 0usize..9 {
+            for v in 0usize..N {
+                if (fixed[9*r+c]&color::bit(v)) == 0 { continue; }
+                list[count] = v;
+                colors[count] = c;
+                count += 1;
+            }
+        }
+        assert count == 13;
+        for v in 0usize..N {
+            if (core&color::bit(v)) == 0 { list[count] = v; count += 1; }
+        }
+        let ok = verify::partition(&adjacency,&list,&mut colors,9,9,15);
+        assert ok == (rows[N*r] < 9);
+    }
+    let mut labels = [0usize;28];
+    fixed[0] = fixed[1];
+    assert !color::extend(&g,&fixed[0..9],&mut labels);
+}

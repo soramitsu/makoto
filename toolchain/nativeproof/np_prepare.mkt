@@ -1,0 +1,667 @@
+// The preparation of a goal in makoto-linear/4 (appendix A3 section 5). It
+// opens the claim and gives four shapes of the version 2 rules a name:
+//   a list write, which becomes an update or a new list with guarded facts,
+//   the tag of an enum value, which gets its range,
+//   a product of two bounded variables, which gets its corner bounds,
+//   a number over 126 bits, which becomes q * 2^120 + r.
+// Every counterexample of the goal gives one of the prepared goal, since a
+// new variable can take the value of the term that it names. A goal without
+// these shapes stays as it is.
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_prep::MAX_FACTS;
+use np_prep::NO_NAME;
+use np_prep::Prep;
+use np_prep::called;
+use np_prep::calls;
+use np_prep::closed;
+use np_prep::conjuncts;
+use np_prep::fact;
+use np_prep::fresh;
+use np_prep::is_integer;
+use np_prep::list_carrier;
+use np_term::F_GET;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_big::arithmetic;
+use ob_big::compare;
+use ob_datatypes::tag_variants;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::IMP;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::int_text;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::num;
+use ob_term::push;
+use ob_term::t2;
+use ob_term::tm;
+use ob_unfold::Definitions;
+
+// The rewriting rules, one pass over the goal each.
+const UPDATES: u64 = 0;
+const WRITES: u64 = 1;
+const TAGS: u64 = 2;
+const PRODUCTS: u64 = 3;
+const WIDE: u64 = 4;
+const HALVES: u64 = 5;
+
+// The preparations. Each has a profile of its own, and only the evidence of
+// that profile asks for it.
+pub const ORDINARY: u64 = 0;
+pub const CONTIGUOUS: u64 = 1;
+// The states of a closed test from checked contract cases or models, and the
+// applications of checked models. np_check has the goals for these.
+pub const FINITE_CONTRACTS: u64 = 2;
+pub const CONTRACT_MODELS: u64 = 3;
+pub const SYMBOLIC_MODELS: u64 = 4;
+// Values of enums and records that are written out (np_constructor).
+pub const CLOSED_CONSTRUCTOR: u64 = 5;
+pub const CONSTRUCTOR_EQUALITY: u64 = 6;
+// These decide the whole goal: the value of a statement without variables
+// (np_store), all cases of a goal about records (np_record_cases), the
+// equation of a fold at one more record (ob_unfold) and the range of a
+// function by its definition (ob_range).
+pub const CLOSED_STORE: u64 = 7;
+pub const RECORD_CASES: u64 = 8;
+pub const FOLD_STEP: u64 = 9;
+pub const STRUCTURAL_WF: u64 = 10;
+// Equations of maps (np_maps) and of lists of records (np_sequences).
+pub const MAP_CANCEL: u64 = 11;
+pub const MAP_UPDATES: u64 = 12;
+pub const RECORD_SEQUENCES: u64 = 13;
+pub const RECORD_CONCAT: u64 = 14;
+// All paths of a goal about options, records and maps (np_record_paths).
+pub const RECORD_PATHS: u64 = 15;
+// np_guarded_data has this one and the range of a function, which need more
+// of the program than its definitions.
+pub const GUARDED_DATA: u64 = 16;
+// Reads that a write does not change (np_joined).
+pub const JOINED_READS: u64 = 17;
+pub const BRANCH_READS: u64 = 18;
+pub const FRAME_READS: u64 = 19;
+pub const OFFSET_FRAMES: u64 = 20;
+pub const SIGNED_RANGES: u64 = 21;
+// A slice that is not empty (np_windows), a push under a condition
+// (np_guarded_push) and equal results of a host function (np_host).
+pub const VECTOR_SLICE: u64 = 22;
+pub const FIELD_SLICE: u64 = 23;
+pub const GUARDED_PUSH: u64 = 24;
+pub const HOST_EQUALITY: u64 = 25;
+pub const CRYPTO_EQUALITY: u64 = 26;
+// Maps and sets that are written out (np_collections), which need the rules
+// of the evaluator, and integers of any size (np_big_integers).
+pub const FINITE_COLLECTIONS: u64 = 27;
+pub const BIG_INTEGERS: u64 = 28;
+pub const UNKNOWN: u64 = 99;
+pub fn preparation(profile: &[u8]) -> u64 uses alloc {
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4") { return ORDINARY; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-contiguous/1") { return CONTIGUOUS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-finite-contracts/1") { return FINITE_CONTRACTS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-contract-models/1") { return CONTRACT_MODELS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-symbolic-models/1") { return SYMBOLIC_MODELS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-closed-constructor/1") { return CLOSED_CONSTRUCTOR; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-constructor-equality/1") { return CONSTRUCTOR_EQUALITY; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-closed-store/1") { return CLOSED_STORE; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-record-cases/1") { return RECORD_CASES; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-fold-step/1") { return FOLD_STEP; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-structural-wf/1") { return STRUCTURAL_WF; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-map-cancel/1") { return MAP_CANCEL; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-map-updates/1") { return MAP_UPDATES; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-record-sequences/1") { return RECORD_SEQUENCES; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-record-concat/1") { return RECORD_CONCAT; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-record-paths/1") { return RECORD_PATHS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-guarded-data/1") { return GUARDED_DATA; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-joined-reads/1") { return JOINED_READS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-branch-reads/1") { return BRANCH_READS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-frame-reads/1") { return FRAME_READS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-offset-frames/1") { return OFFSET_FRAMES; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-signed-ranges/1") { return SIGNED_RANGES; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-vector-slice/1") { return VECTOR_SLICE; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-field-slice/1") { return FIELD_SLICE; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-guarded-push/1") { return GUARDED_PUSH; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-host-equality/1") { return HOST_EQUALITY; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-crypto-equality/1") { return CRYPTO_EQUALITY; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-big-integers/1") { return BIG_INTEGERS; }
+    if np_cert::equal_bytes(&profile,b"makoto-linear/4-finite-collections/1") { return FINITE_COLLECTIONS; }
+    UNKNOWN
+}
+
+// ---- Bounds of integer variables ----------------------------------------------------
+
+fn root(p: &Prep, from: u64) -> u64 {
+    let mut x = from;
+    while get(&p.same,x) != 0 { x = get(&p.same,x)-1; }
+    x
+}
+fn collect_bounds(p: &mut Prep, t: &mut Terms) uses alloc {
+    let facts = conjuncts(&p,&t);
+    for i in 0usize..facts.len() {
+        if !is_op(&t,facts[i],EQ) { continue; }
+        let a = left(&t,facts[i]);
+        let b = right(&t,facts[i]);
+        if !is_integer(&p,a,&t) || !is_integer(&p,b,&t) { continue; }
+        let x = root(&p,arg(&t,a,0));
+        let y = root(&p,arg(&t,b,0));
+        if x < y { set(&mut p.same,y,x+1); }
+        if y < x { set(&mut p.same,x,y+1); }
+    }
+    let one = num(1,&mut t);
+    for i in 0usize..facts.len() {
+        let strict = is_op(&t,facts[i],LT);
+        if !strict && !is_op(&t,facts[i],LE) { continue; }
+        let a = left(&t,facts[i]);
+        let b = right(&t,facts[i]);
+        if kind(&t,a) == INT && is_integer(&p,b,&t) {
+            let x = root(&p,arg(&t,b,0));
+            let n = if strict { arithmetic(ADD,a,one,&mut t) } else { a };
+            let known = get(&p.low,x);
+            if known == 0 { set(&mut p.low,x,n); } else if compare(n,known,&t) == 2 { set(&mut p.low,x,n); }
+        }
+        if kind(&t,b) == INT && is_integer(&p,a,&t) {
+            let x = root(&p,arg(&t,a,0));
+            let n = if strict { arithmetic(SUB,b,one,&mut t) } else { b };
+            let known = get(&p.high,x);
+            if known == 0 { set(&mut p.high,x,n); } else if compare(n,known,&t) == 0 { set(&mut p.high,x,n); }
+        }
+    }
+}
+
+// Whether a number is under 2^129 without its sign.
+fn small(n: u64, t: &mut Terms) -> bool uses alloc {
+    let top = int_text(b"680564733841876926926749214863536422912",&mut t);
+    if compare(n,top,&t) != 0 { return false; }
+    let bottom = int_text(b"-680564733841876926926749214863536422912",&mut t);
+    compare(n,bottom,&t) == 2
+}
+
+// ---- The rules. The answer is the term itself when no rule applies, and 0 at a limit.
+
+fn write_name(p: &mut Prep, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !calls(&t,a,b"Makoto.V2.list_slice",3) && !calls(&t,a,b"Makoto.V2.list_splice",4) { return a; }
+    let mut i = 0usize;
+    while i < p.names.len() { if p.names[i] == a { return p.names[i+1]; } i += 2; }
+    if !closed(&p,a,&t) { return a; }
+    let list = arg(&t,a,1);
+    let c = list_carrier(&p,list,&mut t);
+    if c == 0 { return a; }
+    let v = fresh(&mut p,b"l4_w",c,&mut t);
+    push(&mut p.names,a);
+    push(&mut p.names,v);
+    v
+}
+
+fn tag_name(p: &mut Prep, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let id = called(&t,a);
+    if id == NO_NAME || count(&t,a) != 2 { return a; }
+    let n = tag_variants(&d.bodies.types,id);
+    if n == 0 { return a; }
+    let mut i = 0usize;
+    while i < p.names.len() { if p.names[i] == a { return p.names[i+1]; } i += 3; }
+    if !closed(&p,a,&t) { return a; }
+    let c = ob_term::leaf(INT_C,&mut t);
+    let v = fresh(&mut p,b"l4_tag",c,&mut t);
+    push(&mut p.names,a);
+    push(&mut p.names,v);
+    push(&mut p.names,n-1);
+    v
+}
+
+// A named product: its variable, the factors and their bounds.
+const PRODUCT: usize = 7;
+
+fn product_name(p: &mut Prep, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,MUL) { return a; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if kind(&t,x) == INT && kind(&t,y) == INT {
+        if !small(x,&mut t) { return a; }
+        if !small(y,&mut t) { return a; }
+        let n = arithmetic(MUL,x,y,&mut t);
+        return if small(n,&mut t) { n } else { a };
+    }
+    if !is_integer(&p,x,&t) || !is_integer(&p,y,&t) { return a; }
+    let mut i = 0usize;
+    while i < p.names.len() {
+        if p.names[i+1] == x && p.names[i+2] == y { return p.names[i]; }
+        if p.names[i+1] == y && p.names[i+2] == x { return p.names[i]; }
+        i += PRODUCT;
+    }
+    let u = root(&p,arg(&t,x,0));
+    let w = root(&p,arg(&t,y,0));
+    let ends = [get(&p.low,u), get(&p.high,u), get(&p.low,w), get(&p.high,w)];
+    for k in 0usize..4 { if ends[k] == 0 { return a; } }
+    for k in 0usize..4 { if !small(ends[k],&mut t) { return a; } }
+    for k in 0usize..4 {
+        let n = arithmetic(MUL,ends[k/2],ends[2+k%2],&mut t);
+        if !small(n,&mut t) { return a; }
+    }
+    let c = ob_term::leaf(INT_C,&mut t);
+    let v = fresh(&mut p,b"l4_mul",c,&mut t);
+    push(&mut p.names,v);
+    push(&mut p.names,x);
+    push(&mut p.names,y);
+    for k in 0usize..4 { push(&mut p.names,ends[k]); }
+    v
+}
+
+fn wide_name(p: &mut Prep, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != INT { return a; }
+    let top = int_text(b"85070591730234615865843651857942052864",&mut t);
+    let bottom = int_text(b"-85070591730234615865843651857942052864",&mut t);
+    if compare(a,top,&t) != 2 && compare(a,bottom,&t) != 0 { return a; }
+    let unit = int_text(b"1329227995784915872903807060280344576",&mut t);
+    let q = arithmetic(DIV,a,unit,&mut t);
+    let r = arithmetic(MOD,a,unit,&mut t);
+    let most = num(512,&mut t);
+    let least = int_text(b"-512",&mut t);
+    if compare(q,most,&t) == 2 || compare(q,least,&t) == 0 { return a; }
+    if p.unit == 0 {
+        let c = ob_term::leaf(INT_C,&mut t);
+        let v = fresh(&mut p,b"l4_k",c,&mut t);
+        if v == 0 { return 0; }
+        p.unit = v;
+    }
+    let xs = [q, p.unit, r];
+    tm(b"(+ (* $0 $1) $2)",&xs,&mut t)
+}
+
+// ---- Two adjacent writes ------------------------------------------------------------
+//
+// new = splice(splice(old,0,b,left),c,d,right) with b = c and d = len old:
+// a half of the new list is exactly one of the two parts. All premises stay,
+// and only the claim changes. Only facts without a condition count.
+
+// Whether a premise says that two terms are equal, or they are the same.
+fn equal(p: &Prep, a: u64, b: u64, t: &Terms) -> bool {
+    if a == b { return true; }
+    for i in 0usize..p.given.len() {
+        let f = p.given[i];
+        if !is_op(&t,f,EQ) { continue; }
+        if left(&t,f) == a && right(&t,f) == b { return true; }
+        if left(&t,f) == b && right(&t,f) == a { return true; }
+    }
+    false
+}
+// The same through one more premise.
+fn linked(p: &Prep, a: u64, b: u64, t: &Terms) -> bool {
+    if equal(&p,a,b,&t) { return true; }
+    for i in 0usize..p.given.len() {
+        let f = p.given[i];
+        if !is_op(&t,f,EQ) { continue; }
+        if left(&t,f) == a && equal(&p,right(&t,f),b,&t) { return true; }
+        if right(&t,f) == a && equal(&p,left(&t,f),b,&t) { return true; }
+    }
+    false
+}
+fn has_width(p: &Prep, list: u64, from: u64, to: u64, t: &mut Terms) -> bool uses alloc {
+    let size = ob_term::seq_len(list,&mut t);
+    let width = ob_term::infix(SUB,to,from,&mut t);
+    equal(&p,size,width,&t)
+}
+// Eight words per split: the old and the new list, the bounds of both parts
+// and the parts.
+const PAIR: usize = 8;
+fn nested(t: &Terms, f: u64) -> bool {
+    if !is_op(&t,f,EQ) { return false; }
+    let body = right(&t,f);
+    calls(&t,body,b"Makoto.V2.list_splice",4) && calls(&t,arg(&t,body,1),b"Makoto.V2.list_splice",4)
+}
+fn add_split(p: &mut Prep, f: u64, t: &mut Terms) uses alloc {
+    if !nested(&t,f) { return; }
+    let body = right(&t,f);
+    let inner = arg(&t,body,1);
+    let from = arg(&t,inner,2);
+    let to = arg(&t,inner,3);
+    let first = arg(&t,inner,4);
+    let next = arg(&t,body,2);
+    let end = arg(&t,body,3);
+    let second = arg(&t,body,4);
+    let list = arg(&t,inner,1);
+    let zero = num(0,&mut t);
+    let size = ob_term::seq_len(list,&mut t);
+    let ordered = ob_term::le(from,to,&mut t);
+    let following = ob_term::le(next,end,&mut t);
+    if !closed(&p,f,&t) || !equal(&p,from,zero,&t) || !linked(&p,to,next,&t) || !linked(&p,end,size,&t) { return; }
+    if !contains(&p.given,ordered) || !contains(&p.given,following) { return; }
+    if !has_width(&p,first,from,to,&mut t) { return; }
+    if !has_width(&p,second,next,end,&mut t) { return; }
+    let row = [list, left(&t,f), from, to, next, end, first, second];
+    for i in 0usize..PAIR { push(&mut p.splits,row[i]); }
+}
+// The part or the old slice in place of a closed half of a list.
+fn half(p: &Prep, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !calls(&t,a,b"Makoto.Seq.subrange",3) || !closed(&p,a,&t) { return a; }
+    let s = arg(&t,a,1);
+    let i = arg(&t,a,2);
+    let j = arg(&t,a,3);
+    let zero = num(0,&mut t);
+    let size = ob_term::seq_len(s,&mut t);
+    let mut at = 0usize;
+    while at < p.splits.len() {
+        let list = p.splits[at];
+        let new_list = p.splits[at+1];
+        let mut side = 2usize;
+        if i == zero && equal(&p,j,p.splits[at+3],&t) { side = 0; }
+        else if equal(&p,i,p.splits[at+4],&t) && j == size { side = 1; }
+        if side < 2 {
+            if equal(&p,s,new_list,&t) { return p.splits[at+6+side]; }
+            if equal(&p,s,list,&t) { return ob_term::call3(b"Makoto.V2.list_slice",list,p.splits[at+2+2*side],p.splits[at+3+2*side],&mut t); }
+        }
+        at += PAIR;
+    }
+    a
+}
+fn contiguous(p: &mut Prep, d: &Definitions, t: &mut Terms) -> bool uses alloc {
+    let facts = conjuncts(&p,&t);
+    if facts.len() > MAX_FACTS { return false; }
+    let mut any = false;
+    for i in 0usize..facts.len() { if nested(&t,facts[i]) { any = true; } }
+    if !any { return fail(&mut p.g,b"no nested write-back",&mut t); }
+    np_map::append(&mut p.given,&facts);
+    for i in 0usize..facts.len() { add_split(&mut p,facts[i],&mut t); }
+    if p.splits.len() == 0 { return fail(&mut p.g,b"no established contiguous write-back",&mut t); }
+    let before = p.g.claim;
+    let x = walk(&mut p,&d,HALVES,before,&mut t);
+    if x == 0 { return false; }
+    if x == before { return fail(&mut p.g,b"no closed half observed in the claim",&mut t); }
+    p.g.claim = x;
+    true
+}
+
+fn replaced(p: &mut Prep, d: &Definitions, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if rule == UPDATES {
+        if !calls(&t,a,b"Makoto.V2.list_set",3) { return a; }
+        let mut xs = operands(&t,a);
+        let f = ob_term::cst(b"Makoto.Seq.update",&mut t);
+        xs[0] = f;
+        return mk(APP,&xs,&mut t);
+    }
+    if rule == WRITES { return write_name(&mut p,a,&mut t); }
+    if rule == TAGS { return tag_name(&mut p,&d,a,&mut t); }
+    if rule == PRODUCTS { return product_name(&mut p,a,&mut t); }
+    if rule == HALVES { return half(&p,a,&mut t); }
+    wide_name(&mut p,a,&mut t)
+}
+
+// Apply a rule at every place, the parts first. The order decides the order
+// of the new variables. A step is one visit of a node, shared or not.
+fn walk(p: &mut Prep, d: &Definitions, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.visits == 0 { return 0; }
+    p.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&mut p,&d,rule,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    let c = replaced(&mut p,&d,rule,b,&mut t);
+    if c != b { p.changed = true; }
+    c
+}
+fn rewrite(p: &mut Prep, d: &Definitions, rule: u64, t: &mut Terms) -> bool uses alloc {
+    while p.names.len() > 0 { let gone = pop(&mut p.names); }
+    for i in 0usize..p.g.hyps.len() {
+        let a = p.g.hyps[i];
+        let x = walk(&mut p,&d,rule,a,&mut t);
+        if x == 0 { return false; }
+        p.g.hyps[i] = x;
+    }
+    let a = p.g.claim;
+    let x = walk(&mut p,&d,rule,a,&mut t);
+    if x == 0 { return false; }
+    p.g.claim = x;
+    true
+}
+
+// ---- The facts of the new variables -------------------------------------------------
+
+// The lists equal to `v`: by a premise, or by a premise with exactly the
+// condition `window`. Every fact about them keeps that condition. Empty at
+// the limit.
+fn aliases(p: &Prep, v: u64, window: u64, t: &mut Terms) -> Vec<u64> uses alloc {
+    let facts = conjuncts(&p,&t);
+    let mut pairs: Vec<u64> = vec_new();
+    for i in 0usize..facts.len() {
+        let mut a = facts[i];
+        if is_op(&t,a,IMP) { if left(&t,a) == window { a = right(&t,a); } }
+        if !is_op(&t,a,EQ) { continue; }
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if kind(&t,x) != VAR || kind(&t,y) != VAR { continue; }
+        let c = list_carrier(&p,x,&mut t);
+        if c == 0 || get(&p.vars,arg(&t,y,0)) != c { continue; }
+        push(&mut pairs,x);
+        push(&mut pairs,y);
+    }
+    let mut out: Vec<u64> = vec_new();
+    push(&mut out,v);
+    let mut i = 0usize;
+    while i < out.len() {
+        for k in 0usize..pairs.len() {
+            if pairs[k] != out[i] { continue; }
+            let other = pairs[k ^ 1];
+            if contains(&out,other) { continue; }
+            if out.len() >= MAX_FACTS { let none: Vec<u64> = vec_new(); return none; }
+            push(&mut out,other);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_reads(p: &Prep, names: &[u64], a: u64, seen: &mut Table, out: &mut Vec<u64>, t: &Terms) uses alloc {
+    if get(&seen,a) != 0 { return; }
+    set(&mut seen,a,1);
+    if applies(&t,a,2) == F_GET {
+        let n = arg(&t,a,1);
+        let j = arg(&t,a,2);
+        if contains(&names,n) && closed(&p,j,&t) { push(&mut out,n); push(&mut out,j); }
+    }
+    let k = kind(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,count(&t,a),0);
+    while at != NO_SLOT {
+        find_reads(&p,&names,arg(&t,a,at),&mut seen,&mut out,&t);
+        i += 1;
+        at = slot(k,count(&t,a),i);
+    }
+}
+// The reads of these lists at an index without bound variables, as pairs of
+// a list and an index, each once and in the order of the goal.
+fn reads(p: &Prep, names: &[u64], t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut seen = new_table();
+    for i in 0usize..p.g.hyps.len() { find_reads(&p,&names,p.g.hyps[i],&mut seen,&mut out,&t); }
+    find_reads(&p,&names,p.g.claim,&mut seen,&mut out,&t);
+    out
+}
+
+// A slice has the length hi - lo and the elements from lo on. A splice has
+// the length of the list, and the new part between lo and hi.
+fn write_facts(p: &mut Prep, a: u64, v: u64, t: &mut Terms) -> bool uses alloc {
+    let list = arg(&t,a,1);
+    let lo = arg(&t,a,2);
+    let hi = arg(&t,a,3);
+    let splice = count(&t,a) == 5;
+    let part = if splice { arg(&t,a,4) } else { list };
+    let xs = [list, lo, hi, part];
+    let window = tm(b"(& (<= 0 $1) (& (<= $1 $2) (<= $2 (Makoto.Seq.len $0))))",&xs,&mut t);
+    let names = aliases(&p,v,window,&mut t);
+    if names.len() == 0 { return false; }
+    let found = reads(&p,&names,&t);
+    let mut guard = window;
+    if splice { guard = tm(b"(& (<= 0 $1) (& (<= $1 $2) (& (<= $2 (Makoto.Seq.len $0)) (= (Makoto.Seq.len $3) (- $2 $1)))))",&xs,&mut t); }
+    for i in 0usize..names.len() {
+        let ys = [guard, names[i], list, lo, hi];
+        let f = if splice { tm(b"(-> $0 (= (Makoto.Seq.len $1) (Makoto.Seq.len $2)))",&ys,&mut t) } else { tm(b"(-> $0 (= (Makoto.Seq.len $1) (- $4 $3)))",&ys,&mut t) };
+        if !fact(&mut p,f) { return false; }
+    }
+    let mut i = 0usize;
+    while i < found.len() {
+        let ys = [guard, found[i], found[i+1], list, lo, hi, part];
+        let f = if splice {
+            tm(b"(-> $0 (& (-> (< $2 $4) (= (Makoto.Seq.get $1 $2) (Makoto.Seq.get $3 $2))) (& (-> (& (<= $4 $2) (< $2 $5)) (= (Makoto.Seq.get $1 $2) (Makoto.Seq.get $6 (- $2 $4)))) (-> (<= $5 $2) (= (Makoto.Seq.get $1 $2) (Makoto.Seq.get $3 $2))))))",&ys,&mut t)
+        } else {
+            tm(b"(-> $0 (-> (& (<= 0 $2) (< $2 (- $5 $4))) (= (Makoto.Seq.get $1 $2) (Makoto.Seq.get $3 (+ $4 $2)))))",&ys,&mut t)
+        };
+        if !fact(&mut p,f) { return false; }
+        i += 2;
+    }
+    true
+}
+
+fn tag_facts(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < p.names.len() {
+        let n = num(p.names[i+2],&mut t);
+        let f = t2(b"(& (<= 0 $0) (< $0 $1))",p.names[i+1],n,&mut t);
+        if !fact(&mut p,f) { return false; }
+        i += 3;
+    }
+    true
+}
+
+// b*x + a*y - a*b for the bounds a of x and b of y.
+fn plane(x: u64, y: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let n = arithmetic(MUL,a,b,&mut t);
+    let xs = [a, y, b, x, n];
+    tm(b"(- (+ (* $0 $1) (* $2 $3)) $4)",&xs,&mut t)
+}
+fn product_facts(p: &mut Prep, at: usize, t: &mut Terms) -> bool uses alloc {
+    let v = p.names[at];
+    let x = p.names[at+1];
+    let y = p.names[at+2];
+    let ends = [p.names[at+3], p.names[at+4], p.names[at+5], p.names[at+6]];
+    // (x - xl)(y - yl), (xu - x)(yu - y), (xu - x)(y - yl), (x - xl)(yu - y)
+    let sides = [0usize, 2, 1, 3, 1, 2, 0, 3];
+    for k in 0usize..4 {
+        let s = plane(x,y,ends[sides[2*k]],ends[sides[2*k+1]],&mut t);
+        let f = if k < 2 { ob_term::le(s,v,&mut t) } else { ob_term::le(v,s,&mut t) };
+        if !fact(&mut p,f) { return false; }
+    }
+    let mut least = arithmetic(MUL,ends[0],ends[2],&mut t);
+    let mut most = least;
+    for k in 1usize..4 {
+        let n = arithmetic(MUL,ends[k/2],ends[2+k%2],&mut t);
+        if compare(n,least,&t) == 0 { least = n; }
+        if compare(n,most,&t) == 2 { most = n; }
+    }
+    let xs = [least, v, most];
+    let f = tm(b"(& (<= $0 $1) (<= $1 $2))",&xs,&mut t);
+    fact(&mut p,f)
+}
+
+// The names for writes to lists and for tags, with their facts.
+pub fn writes_and_tags(p: &mut Prep, d: &Definitions, t: &mut Terms) -> bool uses alloc {
+    if !rewrite(&mut p,&d,UPDATES,&mut t) { return false; }
+    if !rewrite(&mut p,&d,WRITES,&mut t) { return false; }
+    let mut i = 0usize;
+    while i < p.names.len() {
+        let a = p.names[i];
+        let v = p.names[i+1];
+        if !write_facts(&mut p,a,v,&mut t) { return false; }
+        i += 2;
+    }
+    if !rewrite(&mut p,&d,TAGS,&mut t) { return false; }
+    tag_facts(&mut p,&mut t)
+}
+
+fn rules(p: &mut Prep, d: &Definitions, how: u64, t: &mut Terms) -> bool uses alloc {
+    if how == CONTIGUOUS { if !contiguous(&mut p,&d,&mut t) { return false; } }
+    if how == CLOSED_CONSTRUCTOR {
+        let mut visits = p.visits;
+        if !np_constructor::observe(&d.bodies.types,&p.vars,&mut visits,&mut p.g,&mut t) { return false; }
+        p.visits = visits;
+        p.changed = true;
+    }
+    if how == CONSTRUCTOR_EQUALITY {
+        if !np_constructor::equality(&d.bodies.types,&p.vars,&mut p.g,&mut t) { return false; }
+        p.changed = true;
+    }
+    if how == JOINED_READS { if !np_joined::joined(&mut p,&mut t) { return false; } }
+    if how == BRANCH_READS { if !np_joined::branches(&mut p,&mut t) { return false; } }
+    if how == FRAME_READS || how == OFFSET_FRAMES { if !np_joined::frame(&mut p,how == OFFSET_FRAMES,&mut t) { return false; } }
+    if how == SIGNED_RANGES { if !np_joined::signed_ranges(&mut p,&mut t) { return false; } }
+    if how == GUARDED_PUSH { if !np_guarded_push::normalize(&mut p,&d.bodies.types,&mut t) { return false; } }
+    if how == HOST_EQUALITY || how == CRYPTO_EQUALITY { if !np_host::prepare(&mut p,how == CRYPTO_EQUALITY,&mut t) { return false; } }
+    if !writes_and_tags(&mut p,&d,&mut t) { return false; }
+    // Products read the bounds before a wide number changes its form.
+    collect_bounds(&mut p,&mut t);
+    if !rewrite(&mut p,&d,PRODUCTS,&mut t) { return false; }
+    let mut i = 0usize;
+    while i < p.names.len() { if !product_facts(&mut p,i,&mut t) { return false; } i += PRODUCT; }
+    if !rewrite(&mut p,&d,WIDE,&mut t) { return false; }
+    if p.unit == 0 { return true; }
+    // Two bounds and no equation, which would bring the wide numbers back.
+    let unit = int_text(b"1329227995784915872903807060280344576",&mut t);
+    let low = ob_term::le(unit,p.unit,&mut t);
+    if !fact(&mut p,low) { return false; }
+    let high = ob_term::le(p.unit,unit,&mut t);
+    fact(&mut p,high)
+}
+
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { prepare_as(&d,ORDINARY,&mut g,&mut t) }
+
+// The same for the evidence of one profile.
+pub fn prepare_as(d: &Definitions, how: u64, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if how == UNKNOWN || how == GUARDED_DATA || how == STRUCTURAL_WF || how == FINITE_COLLECTIONS || how == BIG_INTEGERS { return fail(&mut g,b"this checker has no rules for the profile of the evidence",&mut t); }
+    if how == VECTOR_SLICE { return np_windows::vector(&mut g,&mut t); }
+    if how == FIELD_SLICE { return np_windows::field(&d.bodies.types,&mut g,&mut t); }
+    if how == CLOSED_STORE { return np_store::prepare(&d,&mut g,&mut t); }
+    if how == RECORD_CASES { return np_record_cases::prepare(&d,&mut g,&mut t); }
+    if how == RECORD_PATHS { return np_record_paths::prepare(&d,&mut g,&mut t); }
+    if how == MAP_CANCEL { return np_maps::cancel(&d,&mut g,&mut t); }
+    if how == MAP_UPDATES { return np_maps::updates(&mut g,&mut t); }
+    if how == RECORD_SEQUENCES || how == RECORD_CONCAT { return np_sequences::prepare(&d,how == RECORD_CONCAT,&mut g,&mut t); }
+    if how == FOLD_STEP {
+        if !ob_unfold::fold_step(&d,&g,&mut t) { return fail(&mut g,b"no guarded fold step",&mut t); }
+        let done = np_goal::new_goal(ob_term::yes(&mut t));
+        replace_goal(&mut g,&done);
+        return true;
+    }
+    if how == GUARDED_PUSH && !np_guarded_push::has_vector(&g,&t) { return fail(&mut g,b"no vector binder",&mut t); }
+    let mut own = copy_goal(&g);
+    if !np_open::open(&mut own,&mut t) { replace_goal(&mut own,&g); own.why = 0; }
+    let mut p = np_prep::new_prep(&own);
+    if !rules(&mut p,&d,how,&mut t) {
+        if p.g.why != 0 { g.why = p.g.why; return false; }
+        return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t);
+    }
+    if p.changed { replace_goal(&mut g,&p.g); }
+    true
+}

@@ -1,0 +1,459 @@
+// Values that satisfy the hypotheses of a goal. The binders get theirs in
+// order. A fact that fixes a value or limits it is used where it is found,
+// and the rest is drawn.
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::proj;
+use ob_term::push;
+use ob_unfold::Definitions;
+use sg_value::DEPTH;
+use sg_value::Eval;
+use sg_value::FUEL;
+use sg_value::NO;
+use sg_value::YES;
+use sg_value::bind;
+use sg_value::child;
+use sg_value::eval;
+use sg_value::int_of;
+use sg_value::is_op;
+use sg_value::make;
+use sg_value::mentions;
+use sg_value::number;
+use sg_value::truth;
+use sg_value::truth_of;
+use sg_value::what;
+use so_random::Random;
+use so_random::below;
+use so_random::chance;
+
+// A goal as the search changes it. A binder has its identity, its carrier
+// and its origin, and a hypothesis its term and its origin.
+pub struct Sheet { pub binders: Vec<u64>, pub hyps: Vec<u64>, pub claim: u64 }
+pub const BINDER: usize = 3;
+pub const HYP: usize = 2;
+
+pub fn copy_sheet(from: &Sheet) -> Sheet uses alloc {
+    let mut s = Sheet { binders: vec_new(), hyps: vec_new(), claim: from.claim };
+    for i in 0usize..from.binders.len() { push(&mut s.binders,from.binders[i]); }
+    for i in 0usize..from.hyps.len() { push(&mut s.hyps,from.hyps[i]); }
+    s
+}
+pub fn same_sheet(a: &Sheet, b: &Sheet) -> bool {
+    if a.claim != b.claim || a.hyps.len() != b.hyps.len() || a.binders.len() != b.binders.len() { return false; }
+    for i in 0usize..a.hyps.len() { if a.hyps[i] != b.hyps[i] { return false; } }
+    for i in 0usize..a.binders.len() { if a.binders[i] != b.binders[i] { return false; } }
+    true
+}
+
+struct Facts {
+    // The conjuncts of all hypotheses in order, each with the number of
+    // binders that it needs.
+    parts: Vec<u64>,
+    needs: Vec<usize>,
+    // The conjuncts that mention binder i are about[starts[i]..starts[i+1]].
+    about: Vec<u64>,
+    starts: Vec<usize>,
+    // The integers of the goal with 0, 1 and 2, in ascending order, each with
+    // its lower and its upper half.
+    numbers: Vec<u64>,
+}
+
+fn count_to(v: &mut Vec<usize>, x: usize) uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,x);
+}
+
+// Mark the places of the goal variables of a term in `seen`.
+fn places(t: &Terms, a: u64, ids: &[u64], seen: &mut Vec<u64>) {
+    if kind(&t,a) == ob_term::VAR {
+        let id = arg(&t,a,0);
+        // Of two binders with one identity the inner one counts.
+        let mut i = seen.len();
+        while i > 0 { i -= 1; if ids[BINDER*i] == id { seen[i] = 1; return; } }
+        return;
+    }
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 { places(&t,child(&t,a,i),&ids,&mut seen); i += 1; }
+}
+
+fn number_at(numbers: &[u64], i: usize) -> i128 { sg_number::joined(numbers[2*i],numbers[2*i+1]) }
+fn put_number(numbers: &mut Vec<u64>, v: i128) uses alloc { push(&mut numbers,sg_number::low(v)); push(&mut numbers,sg_number::high(v)); }
+fn add_number(numbers: &mut Vec<u64>, v: i128) uses alloc {
+    let mut at = numbers.len()/2;
+    while at > 0 && number_at(&numbers,at-1) > v { at -= 1; }
+    if at > 0 { if number_at(&numbers,at-1) == v { return; } }
+    put_number(&mut numbers,v);
+    let mut i = numbers.len()-1;
+    while i > 2*at+1 { numbers[i] = numbers[i-2]; i -= 1; }
+    numbers[2*at] = sg_number::low(v);
+    numbers[2*at+1] = sg_number::high(v);
+}
+fn collect_numbers(t: &Terms, a: u64, numbers: &mut Vec<u64>) uses alloc {
+    if kind(&t,a) == ob_term::INT {
+        let id = arg(&t,a,0) as usize;
+        let n = sg_number::parsed(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]]);
+        if n.good { add_number(&mut numbers,n.v); }
+        return;
+    }
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 { collect_numbers(&t,child(&t,a,i),&mut numbers); i += 1; }
+}
+
+fn facts_of(g: &Sheet, t: &Terms) -> Facts uses alloc {
+    let mut f = Facts { parts: vec_new(), needs: vec_new(), about: vec_new(), starts: vec_new(), numbers: vec_new() };
+    let n = g.binders.len()/BINDER;
+    for i in 0usize..g.hyps.len()/HYP { sg_value::conjuncts(&t,g.hyps[HYP*i],&mut f.parts); }
+    // For each part a row of marks.
+    let mut marks: Vec<u64> = vec_new();
+    for k in 0usize..f.parts.len() {
+        let mut seen: Vec<u64> = vec_new();
+        for i in 0usize..n { push(&mut seen,0); }
+        places(&t,f.parts[k],&g.binders,&mut seen);
+        let mut last = 0usize;
+        for i in 0usize..n { if seen[i] == 1 { last = i+1; } push(&mut marks,seen[i]); }
+        count_to(&mut f.needs,last);
+    }
+    for i in 0usize..n {
+        count_to(&mut f.starts,f.about.len());
+        for k in 0usize..f.parts.len() { if marks[k*n+i] == 1 { push(&mut f.about,f.parts[k]); } }
+    }
+    count_to(&mut f.starts,f.about.len());
+    for v in 0u64..3 { add_number(&mut f.numbers,v as i128); }
+    for i in 0usize..g.hyps.len()/HYP { collect_numbers(&t,g.hyps[HYP*i],&mut f.numbers); }
+    collect_numbers(&t,g.claim,&mut f.numbers);
+    f
+}
+
+// ---- Questions about one fact ------------------------------------------------
+
+fn value(e: &mut Eval, d: &Definitions, a: u64, fuel: usize, t: &mut Terms) -> u64 uses alloc {
+    e.fuel = fuel;
+    eval(&mut e,&d,a,DEPTH,&mut t)
+}
+// NO, YES, or 0 when it is not known.
+pub fn holds(e: &mut Eval, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let top = sg_value::made(&e);
+    let v = value(&mut e,&d,a,FUEL,&mut t);
+    let x = truth_of(&e,v);
+    sg_value::release(&mut e,top);
+    x
+}
+// Whether a condition without the binder has this truth value.
+fn settled(e: &mut Eval, d: &Definitions, a: u64, id: u64, want: u64, t: &mut Terms) -> bool uses alloc {
+    if mentions(&t,a,id) { return false; }
+    let x = holds(&mut e,&d,a,&mut t);
+    x == want
+}
+
+// The value that a fact gives to `at` when the rest of it is known.
+fn defined(e: &mut Eval, d: &Definitions, a: u64, at: u64, id: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != ob_term::INFIX { return 0; }
+    let op = arg(&t,a,0);
+    let x = arg(&t,a,1);
+    let y = arg(&t,a,2);
+    if op == ob_term::EQ || op == ob_term::IFF {
+        if x == at && !mentions(&t,y,id) {
+            let v = value(&mut e,&d,y,FUEL,&mut t);
+            if v != 0 { return v; }
+        }
+        if y == at && !mentions(&t,x,id) { return value(&mut e,&d,x,FUEL,&mut t); }
+        return 0;
+    }
+    if op == ob_term::AND {
+        let v = defined(&mut e,&d,x,at,id,&mut t);
+        if v != 0 { return v; }
+        return defined(&mut e,&d,y,at,id,&mut t);
+    }
+    if op != ob_term::IMP && op != ob_term::OR { return 0; }
+    if !settled(&mut e,&d,x,id,if op == ob_term::IMP { YES } else { NO },&mut t) { return 0; }
+    defined(&mut e,&d,y,at,id,&mut t)
+}
+
+#[derive(Copy)]
+struct Range { lo: i128, hi: i128 }
+fn lower(r: Range, n: i128) -> Range { if n < r.hi { return Range { lo: r.lo, hi: n }; } r }
+fn raise(r: Range, n: i128) -> Range { if n > r.lo { return Range { lo: n, hi: r.hi }; } r }
+
+fn range(e: &mut Eval, d: &Definitions, a: u64, at: u64, id: u64, r: Range, t: &mut Terms) -> Range uses alloc {
+    if kind(&t,a) != ob_term::INFIX { return r; }
+    let mut op = arg(&t,a,0);
+    let x = arg(&t,a,1);
+    let y = arg(&t,a,2);
+    if op == ob_term::AND {
+        let first = range(&mut e,&d,x,at,id,r,&mut t);
+        return range(&mut e,&d,y,at,id,first,&mut t);
+    }
+    if op == ob_term::IMP { if settled(&mut e,&d,x,id,YES,&mut t) { return range(&mut e,&d,y,at,id,r,&mut t); } }
+    let mut other = y;
+    if x != at { if y != at { return r; } op = sg_value::flip(op); other = x; }
+    if mentions(&t,other,id) { return r; }
+    let top = sg_value::made(&e);
+    let v = value(&mut e,&d,other,FUEL,&mut t);
+    let n = int_of(&e,v);
+    sg_value::release(&mut e,top);
+    if !n.good { return r; }
+    if op == ob_term::LE { return lower(r,n.v); }
+    if op == ob_term::GE { return raise(r,n.v); }
+    if op == ob_term::LT { let m = sg_number::minus(n.v,1); return lower(r,if m.good { m.v } else { n.v }); }
+    if op == ob_term::GT { let m = sg_number::plus(n.v,1); return raise(r,if m.good { m.v } else { n.v }); }
+    if op == ob_term::EQ { return Range { lo: n.v, hi: n.v }; }
+    r
+}
+
+// ---- Drawing -----------------------------------------------------------------
+
+const FAR: i128 = 1180591620717411303424;
+
+fn near(r: &mut Random, v: i128) -> i128 { let k = below(&mut r,3); v +% (k as i128) -% 1 }
+fn drawn(r: &mut Random, n: usize) -> i128 { let k = below(&mut r,n); k as i128 }
+fn picked(r: &mut Random, from: &[u64]) -> i128 { let k = below(&mut r,from.len()/2); number_at(&from,k) }
+
+// An integer for `at`, a term about binder `i`.
+fn integer(e: &mut Eval, d: &Definitions, g: &Sheet, f: &Facts, at: u64, i: usize, wide: bool, r: &mut Random, t: &mut Terms) -> i128 uses alloc {
+    let id = g.binders[BINDER*i];
+    let mut b = Range { lo: if wide { 0-FAR } else { 0 }, hi: FAR };
+    for k in f.starts[i]..f.starts[i+1] { b = range(&mut e,&d,f.about[k],at,id,b,&mut t); }
+    if b.hi < b.lo { return b.lo; }
+    let way = below(&mut r,10);
+    let mut n = b.lo;
+    if way == 1 { n = b.hi; }
+    if way == 2 || way == 3 { let v = picked(&mut r,&f.numbers); n = near(&mut r,v); }
+    if way == 4 || way == 5 {
+        let mut known: Vec<u64> = vec_new();
+        for j in 0usize..i {
+            let v = int_of(&e,sg_value::value_of(&e,g.binders[BINDER*j]));
+            if !v.good { continue; }
+            put_number(&mut known,v.v);
+        }
+        if known.len() == 0 { n = drawn(&mut r,4); } else { let v = picked(&mut r,&known); n = near(&mut r,v); }
+    }
+    if way > 5 {
+        if b.lo < -2 { n = -2; }
+        let k = drawn(&mut r,5);
+        n = n +% k;
+    }
+    if n < b.lo { return b.lo; }
+    if n > b.hi { return b.hi; }
+    n
+}
+
+// The value that the facts about binder `i` give to a term, or 0.
+fn found(e: &mut Eval, d: &Definitions, f: &Facts, at: u64, i: usize, id: u64, t: &mut Terms) -> u64 uses alloc {
+    for k in f.starts[i]..f.starts[i+1] {
+        let v = defined(&mut e,&d,f.about[k],at,id,&mut t);
+        if v != 0 { return v; }
+    }
+    0
+}
+
+// A value for the carrier `c`. `at` is the term that it is for, or 0 for a
+// value inside of a list, an option or an enum.
+fn sample(e: &mut Eval, d: &Definitions, g: &Sheet, f: &Facts, c: u64, at: u64, i: usize, depth: usize, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    if depth > 5 { return sg_value::default_of(&mut e,&d,c,0,&t); }
+    let id = g.binders[BINDER*i];
+    if at != 0 {
+        let v = found(&mut e,&d,&f,at,i,id,&mut t);
+        if v != 0 { return v; }
+    }
+    let k = kind(&t,c);
+    let mut xs: Vec<u64> = vec_new();
+    if k == ob_term::UNIT_C { return make(&mut e,sg_value::V_UNIT,&xs); }
+    if k == ob_term::BOOL_C || k == ob_term::PROP_C { let yes = chance(&mut r,50); return truth(&mut e,yes); }
+    if k == ob_term::INT_C {
+        let mut n = 0i128;
+        if at != 0 { n = integer(&mut e,&d,&g,&f,at,i,true,&mut r,&mut t); }
+        else if chance(&mut r,70) { n = drawn(&mut r,4); }
+        else { n = picked(&mut r,&f.numbers); }
+        return number(&mut e,n);
+    }
+    if k == ob_term::LIST_C {
+        let of = arg(&t,c,0);
+        let mut n = 0i128;
+        if at != 0 {
+            let size = ob_term::seq_len(at,&mut t);
+            n = integer(&mut e,&d,&g,&f,size,i,false,&mut r,&mut t);
+        } else { n = drawn(&mut r,4); }
+        if n > 300 { return 0; }
+        if n < 0 { n = 0; }
+        push(&mut xs,of);
+        for j in 0usize..n as usize {
+            let v = sample(&mut e,&d,&g,&f,of,0,i,depth+1,&mut r,&mut t);
+            if v == 0 { return 0; }
+            push(&mut xs,v);
+        }
+        if at != 0 { cells(&mut e,&d,&f,at,i,id,&mut xs,&mut t); }
+        return make(&mut e,sg_value::V_LIST,&xs);
+    }
+    if k == ob_term::VECTOR_C { let h1 = arg(&t,c,0); return vector(&mut e,&d,&g,&f,h1,at,i,depth,&mut r,&mut t); }
+    if k == ob_term::OPTION_C {
+        let mut some = 0u64;
+        if at != 0 {
+            let test = call1(b"Option.isSome",at,&mut t);
+            let v = found(&mut e,&d,&f,test,i,id,&mut t);
+            some = truth_of(&e,v);
+        }
+        if some == 0 { some = if chance(&mut r,60) { YES } else { NO }; }
+        if some == YES {
+            let h2 = arg(&t,c,0);
+            let v = sample(&mut e,&d,&g,&f,h2,0,i,depth+1,&mut r,&mut t);
+            if v == 0 { return 0; }
+            push(&mut xs,v);
+        }
+        return make(&mut e,sg_value::V_OPT,&xs);
+    }
+    if k != ob_term::NAMED_C { return 0; }
+    let row = sg_value::enum_of(&e,c);
+    if row != 0 {
+        let which = below(&mut r,sg_value::variants(&e,row));
+        let block = sg_value::variant(&e,row,which);
+        push(&mut xs,sg_value::variant_name(&e,block));
+        for j in 0usize..sg_value::variant_size(&e,block) {
+            let of = sg_value::variant_carrier(&e,block,j);
+            let v = sample(&mut e,&d,&g,&f,of,0,i,depth+1,&mut r,&mut t);
+            if v == 0 { return 0; }
+            push(&mut xs,v);
+        }
+        return make(&mut e,sg_value::V_CASE,&xs);
+    }
+    let fields = sg_value::record_of(&d,c);
+    if fields == 0 { return 0; }
+    for j in 0usize..sg_value::record_size(&d,fields) {
+        let label = sg_value::record_name(&d,fields,j);
+        let mut part = 0u64;
+        if at != 0 { part = proj(at,label,&mut t); }
+        let v = sample(&mut e,&d,&g,&f,sg_value::record_carrier(&d,fields,j),part,i,depth+1,&mut r,&mut t);
+        if v == 0 { return 0; }
+        push(&mut xs,label);
+        push(&mut xs,v);
+    }
+    make(&mut e,sg_value::V_REC,&xs)
+}
+
+fn vector(e: &mut Eval, d: &Definitions, g: &Sheet, f: &Facts, of: u64, at: u64, i: usize, depth: usize, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let elems = ob_term::name(b"elems",&mut t);
+    let cap = ob_term::name(b"cap",&mut t);
+    let c = mk1(ob_term::LIST_C,of,&mut t);
+    let mut part = 0u64;
+    if at != 0 { part = proj(at,elems,&mut t); }
+    let list = sample(&mut e,&d,&g,&f,c,part,i,depth+1,&mut r,&mut t);
+    if what(&e,list) != sg_value::V_LIST { return 0; }
+    let mut room = drawn(&mut r,3)+((sg_value::size(&e,list)-1) as i128);
+    if at != 0 {
+        let named = call1(b"Makoto.V2.cap",at,&mut t);
+        for k in f.starts[i]..f.starts[i+1] {
+            let v = defined(&mut e,&d,f.about[k],named,g.binders[BINDER*i],&mut t);
+            let n = int_of(&e,v);
+            if n.good { room = n.v; }
+        }
+    }
+    let size = number(&mut e,room);
+    let xs = [elems, list, cap, size];
+    make(&mut e,sg_value::V_REC,&xs)
+}
+
+// Give a cell the value that an equation about it demands.
+fn set_cell(e: &mut Eval, d: &Definitions, a: u64, at: u64, id: u64, xs: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    if !is_op(&t,a,ob_term::EQ) { return; }
+    for side in 1usize..3 {
+        let x = arg(&t,a,side);
+        let y = arg(&t,a,3-side);
+        if kind(&t,x) != ob_term::APP { continue; }
+        if sg_value::role_of(&e,&t,x) != sg_value::GET || count(&t,x) != 3 { continue; }
+        let index = arg(&t,x,2);
+        if arg(&t,x,1) != at || mentions(&t,index,id) || mentions(&t,y,id) { continue; }
+        let k = value(&mut e,&d,index,20000,&mut t);
+        let v = value(&mut e,&d,y,20000,&mut t);
+        let n = int_of(&e,k);
+        if !n.good || v == 0 { continue; }
+        if n.v >= 0 && n.v < (xs.len()-1) as i128 { xs[(n.v as usize)+1] = v; }
+    }
+}
+
+// Give each cell the value that a fact about it demands. `xs` has the
+// carrier and then the elements.
+fn cells(e: &mut Eval, d: &Definitions, f: &Facts, at: u64, i: usize, id: u64, xs: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    for k in f.starts[i]..f.starts[i+1] {
+        let mut a = f.about[k];
+        let mut open = is_op(&t,a,ob_term::IMP);
+        while open {
+            let h3 = arg(&t,a,1);
+            if settled(&mut e,&d,h3,id,YES,&mut t) { a = arg(&t,a,2); open = is_op(&t,a,ob_term::IMP); }
+            else { open = false; }
+        }
+        let mut every = kind(&t,a) == ob_term::FORALL;
+        if every { every = kind(&t,arg(&t,a,1)) == ob_term::INT_C; }
+        if !every { set_cell(&mut e,&d,a,at,id,&mut xs,&mut t); continue; }
+        let body = arg(&t,a,2);
+        let mut list: Vec<u64> = vec_new();
+        sg_value::guards(&t,body,true,&mut list);
+        let mut last = body;
+        while is_op(&t,last,ob_term::IMP) { last = arg(&t,last,2); }
+        for j in 0usize..xs.len()-1 {
+            let v = number(&mut e,j as i128);
+            let was = bind(&mut e,arg(&t,a,0),v);
+            let mut fits = true;
+            for q in 0usize..list.len() {
+                if !fits { continue; }
+                if settled(&mut e,&d,list[q],id,NO,&mut t) { fits = false; }
+            }
+            if fits { set_cell(&mut e,&d,last,at,id,&mut xs,&mut t); }
+            let mine = bind(&mut e,arg(&t,a,0),was);
+        }
+    }
+}
+
+// Whether the facts that need the first `n` binders hold.
+fn fits(e: &mut Eval, d: &Definitions, f: &Facts, n: usize, t: &mut Terms) -> bool uses alloc {
+    for k in 0usize..f.parts.len() {
+        if f.needs[k] != n { continue; }
+        let x = holds(&mut e,&d,f.parts[k],&mut t);
+        if x != YES { return false; }
+    }
+    true
+}
+
+fn solve(e: &mut Eval, d: &Definitions, g: &Sheet, f: &Facts, r: &mut Random, t: &mut Terms) -> bool uses alloc {
+    sg_value::reset(&mut e,&g.binders,BINDER);
+    if !fits(&mut e,&d,&f,0,&mut t) { return false; }
+    for i in 0usize..g.binders.len()/BINDER {
+        let id = g.binders[BINDER*i];
+        let at = ob_term::var(id,&mut t);
+        let mut done = false;
+        for attempt in 0usize..6 {
+            if done { continue; }
+            let v = sample(&mut e,&d,&g,&f,g.binders[BINDER*i+1],at,i,0,&mut r,&mut t);
+            if v == 0 { return false; }
+            let was = bind(&mut e,id,v);
+            done = fits(&mut e,&d,&f,i+1,&mut t);
+            if !done { let mine = bind(&mut e,id,0); }
+        }
+        if !done { return false; }
+    }
+    true
+}
+
+// What the search for values found: how often they met every hypothesis, and
+// whether the last ones also falsify the claim. Those stay with the binders.
+#[derive(Copy)]
+pub struct Answer { pub hit: bool, pub met: usize }
+
+pub fn refute(e: &mut Eval, d: &Definitions, g: &Sheet, tries: usize, r: &mut Random, t: &mut Terms) -> Answer uses alloc {
+    let f = facts_of(&g,&t);
+    let mut met = 0usize;
+    for n in 0usize..tries {
+        if n >= tries/2 && met == 0 { break; }
+        if !solve(&mut e,&d,&g,&f,&mut r,&mut t) { continue; }
+        met += 1;
+        let mut hit = holds(&mut e,&d,g.claim,&mut t) == NO;
+        for k in 0usize..g.hyps.len()/HYP {
+            if hit { hit = holds(&mut e,&d,g.hyps[HYP*k],&mut t) == YES; }
+        }
+        if hit { return Answer { hit: true, met: met }; }
+    }
+    Answer { hit: false, met: met }
+}

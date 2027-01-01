@@ -1,0 +1,157 @@
+use ml_vec::push;
+
+pub fn contains(r: Rect, p: Point) -> bool {
+    r.left <= p.x && p.x <= r.right && r.bottom <= p.y && p.y <= r.top
+}
+
+/// Whether products and differences of the coordinates stay finite.
+fn usable(p: Point) -> bool {
+    f64_abs(p.x) <= 1e150 && f64_abs(p.y) <= 1e150
+}
+
+/// The part of a segment within one half plane or more: from `t0` to `t1` of its length.
+#[derive(Copy)]
+struct Part {
+    t0: f64,
+    t1: f64,
+}
+
+/// Cut `s` to where `p t <= q`. An empty part has `t0 > t1`.
+fn cut(s: Part, p: f64, q: f64) -> Part {
+    if p == 0.0 {
+        // Parallel to the border: all of it is on one side.
+        return if q < 0.0 { Part { t0: 1.0, t1: 0.0 } } else { s };
+    }
+    let t = q / p;
+    if p < 0.0 {
+        return Part { t0: if t > s.t0 { t } else { s.t0 }, t1: s.t1 };
+    }
+    Part { t0: s.t0, t1: if t < s.t1 { t } else { s.t1 } }
+}
+
+/// The point at `t` of the segment from `a` to `b`. Rounding does not take it out of `r`.
+fn between(a: Point, b: Point, t: f64, r: Rect) -> Point {
+    Point {
+        x: held(a.x + t * (b.x - a.x), r.left, r.right),
+        y: held(a.y + t * (b.y - a.y), r.bottom, r.top),
+    }
+}
+
+fn held(x: f64, low: f64, high: f64) -> f64 {
+    if x < low {
+        return low;
+    }
+    if x > high { high } else { x }
+}
+
+pub fn clip_line(path: &mut Path, points: &[Point], to: Rect) {
+    // Whether the path ends at the point before.
+    let mut there = false;
+    for i in 0..points.len() {
+        if i == 0 || !usable(points[i]) {
+            there = false;
+        } else if !usable(points[i - 1]) {
+            there = false;
+        } else {
+            there = segment(&mut path, points[i - 1], points[i], to, there);
+        }
+    }
+}
+
+/// Add the visible part of a segment and say whether the path now ends at `b`. `there` says
+/// whether it ended at `a`.
+fn segment(path: &mut Path, a: Point, b: Point, to: Rect, there: bool) -> bool
+    uses alloc
+{
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut s = Part { t0: 0.0, t1: 1.0 };
+    s = cut(s, -dx, a.x - to.left);
+    s = cut(s, dx, to.right - a.x);
+    s = cut(s, -dy, a.y - to.bottom);
+    s = cut(s, dy, to.top - a.y);
+    if !(s.t0 <= s.t1) {
+        return false;
+    }
+    if !there {
+        let p = if s.t0 > 0.0 { between(a, b, s.t0, to) } else { a };
+        path.move_to(p.x, p.y);
+    }
+    if s.t1 < 1.0 {
+        let p = between(a, b, s.t1, to);
+        path.line_to(p.x, p.y);
+        return false;
+    }
+    path.line_to(b.x, b.y);
+    true
+}
+
+/// A side of the rectangle.
+#[derive(Copy)]
+enum Side {
+    Left,
+    Right,
+    Bottom,
+    Top,
+}
+
+pub fn clip_polygon(path: &mut Path, points: &[Point], to: Rect) -> Result<(), Error> {
+    let mut kept: Vec<Point> = vec_new();
+    for i in 0..points.len() {
+        if usable(points[i]) {
+            push(&mut kept, points[i])?;
+        }
+    }
+    let left = half(&kept, to, Side::Left)?;
+    let right = half(&left, to, Side::Right)?;
+    let bottom = half(&right, to, Side::Bottom)?;
+    let top = half(&bottom, to, Side::Top)?;
+    path.polygon(&top);
+    Ok(())
+}
+
+/// The part of a polygon on the inner side of one side of `r`.
+fn half(points: &[Point], r: Rect, side: Side) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    if points.len() == 0 {
+        return Ok(out);
+    }
+    let mut last = points[points.len() - 1];
+    for i in 0..points.len() {
+        let p = points[i];
+        let here = depth(p, r, side);
+        let before = depth(last, r, side);
+        if (here >= 0.0) != (before >= 0.0) {
+            push(&mut out, crossing(last, p, before / (before - here), r, side))?;
+        }
+        if here >= 0.0 {
+            push(&mut out, p)?;
+        }
+        last = p;
+    }
+    Ok(out)
+}
+
+/// How far `p` is on the inner side.
+fn depth(p: Point, r: Rect, side: Side) -> f64 {
+    match side {
+        Side::Left => p.x - r.left,
+        Side::Right => r.right - p.x,
+        Side::Bottom => p.y - r.bottom,
+        Side::Top => r.top - p.y,
+    }
+}
+
+/// The point at `t` from `a` to `b`, which lies on the side itself.
+fn crossing(a: Point, b: Point, t: f64, r: Rect, side: Side) -> Point {
+    let x = a.x + t * (b.x - a.x);
+    let y = a.y + t * (b.y - a.y);
+    match side {
+        Side::Left => Point { x: r.left, y: y },
+        Side::Right => Point { x: r.right, y: y },
+        Side::Bottom => Point { x: x, y: r.bottom },
+        Side::Top => Point { x: x, y: r.top },
+    }
+}

@@ -1,0 +1,203 @@
+use program::Step;
+
+const WORK: usize = 16777216;
+const QUERIES: usize = 65536;
+
+// The largest two-word grid under the query limit fits in a byte per
+// coordinate. Keep a bit per point and compare the few wider pairs exactly,
+// independently of the learner's cache and its handling of collisions.
+fn mark(x: u64, y: u64, bits: &mut [u64], wide: &mut Vec<u64>) -> bool uses alloc {
+    if x < 256 && y < 256 {
+        let i = (4*y+x/64) as usize;
+        let bit = 1u64 << ((x%64) as u32);
+        if (bits[i] & bit) != 0 { return false; }
+        bits[i] = bits[i] | bit;
+        return true;
+    }
+    for i in 0usize..wide.len()/2 {
+        if wide[2*i] == x && wide[2*i+1] == y { return false; }
+    }
+    if !vec_try_reserve(&mut wide,2) { return false; }
+    vec_push(&mut wide,x);
+    vec_push(&mut wide,y);
+    true
+}
+
+fn target(compact: bool, x: u64, y: u64) -> u64 {
+    if compact {
+        if (x == 83 && y == 169) || (x == 8123 && y == 9654) { return x ^ y ^ 1; }
+        return x ^ y;
+    }
+    if x == 137 && y == 91 { return 228; }
+    if x == 129 && y == 39 { return 0; }
+    x
+}
+
+fn grid(widths: &[usize], rows: &[u64], output: usize, code: &mut Vec<Step>) uses alloc {
+    let compact = output == 64;
+    let n = rows.len()/2;
+    let mut labels = [0u64;4];
+    let mut bits = [0u64;1024];
+    let mut wide: Vec<u64> = vec_new();
+    let mut known = 0usize;
+    for i in 0usize..n {
+        let x = rows[2*i];
+        let y = rows[2*i+1];
+        labels[i] = if compact { x ^ y } else { x };
+        if mark(x,y,&mut bits,&mut wide) { known += 1; }
+    }
+    assert known == 3;
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    let mut s = checked::start(&widths,&rows,&labels[0..n],output,2,WORK,&table,
+                               checked::AUTO,&widths[0..0]);
+    let mut calls = 0usize;
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && calls < QUERIES;
+        let x = row[0];
+        let y = row[1];
+        if compact { assert x <= 4294967295 && (x != 8123 || y != 9654); }
+        else { assert x < 256 && y < 256; }
+        assert mark(x,y,&mut bits,&mut wide);
+        calls += 1;
+        assert checked::answer(&mut s,target(compact,x,y));
+    }
+    assert checked::publish(&s,&mut code);
+    assert s.stats.queries == calls && s.coverage.checked == known+calls;
+    assert s.coverage.exhaustive == !compact && s.coverage.refits == 0;
+    let mut side = 256usize;
+    if compact {
+        assert s.coverage.corrections == 1 && s.coverage.found == 1;
+        side = s.coverage.grid_side;
+        assert side > 169 && side <= 256;
+    } else {
+        assert calls == 65536-3 && s.coverage.checked == 65536;
+        assert s.coverage.corrections == 2 && s.coverage.found == 2;
+    }
+    for x in 0usize..side {
+        row[0] = x as u64;
+        for y in 0usize..side {
+            row[1] = y as u64;
+            assert (bits[4*y+x/64] & (1u64 << ((x%64) as u32))) != 0;
+            assert program::predict(&code,&row) == target(compact,row[0],row[1]) as u128;
+        }
+    }
+}
+
+fn contains(text: &[u8], word: &[u8]) -> bool {
+    if text.len() < word.len() { return false; }
+    for i in 0usize..text.len()-word.len()+1 {
+        let mut k = 0usize;
+        while k < word.len() && text[i+k] == word[k] { k += 1; }
+        if k == word.len() { return true; }
+    }
+    false
+}
+
+#[test]
+fn exhaustive_probes_repair_only_observed_exceptions_without_requerying() uses alloc {
+    let widths = [8usize;2];
+    let rows = [10u64,9, 21,15, 10,9, 34,12];
+    let mut code: Vec<Step> = vec_new();
+    grid(&widths,&rows,8,&mut code);
+    let offsets = [0usize,1,2];
+    let expression = patches::expression(&code,b"xy",&offsets);
+    match expression {
+        Some(text) => { assert contains(&text,b"137u8") && contains(&text,b"y"); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn compact_probes_cover_interior_points_without_claiming_global_coverage() uses alloc {
+    let widths = [32usize,64];
+    let rows = [901u64,555, 1600,600, 444,2345];
+    let mut code: Vec<Step> = vec_new();
+    grid(&widths,&rows,64,&mut code);
+    let missed = [8123u64,9654];
+    assert program::predict(&code,&missed) == (8123u128 ^ 9654);
+}
+
+fn exhausted(error: &[u8]) -> bool {
+    let message = b"program induction exhausted its work budget";
+    error.len() == message.len() && contains(&error,&message)
+}
+
+fn dormant(width: usize, budget: usize, table: &[usize]) -> usize uses alloc {
+    let widths = [width,width];
+    let rows = [4u64,8, 3,5, 11,6];
+    let labels = [0u64;3];
+    let policy = if width == 8 { checked::EXHAUSTIVE } else { checked::AUTO };
+    let mut s = checked::start(&widths,&rows,&labels,8,2,budget,&table,policy,&widths[0..0]);
+    let mut row = [0u64;2];
+    let mut calls = 0usize;
+    let mut code: Vec<Step> = vec_new();
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status != bank::OPEN {
+            if budget == 1 {
+                assert status == bank::WORK && exhausted(&s.error);
+                assert s.stats.selected == 0 && !checked::publish(&s,&mut code);
+            } else {
+                assert status == bank::FOUND && checked::publish(&s,&mut code);
+                let yes = [90u64,1];
+                let no = [90u64,2];
+                assert program::predict(&code,&yes) == 1 && program::predict(&code,&no) == 0;
+                if width == 64 {
+                    let max = [u64::MAX;2];
+                    assert program::predict(&code,&max) == 0 && s.coverage.queries <= 4096;
+                }
+            }
+            break;
+        }
+        assert calls < QUERIES;
+        calls += 1;
+        let value = if row[1] == 1 { 1u64 } else { 0u64 };
+        assert checked::answer(&mut s,value);
+    }
+    assert s.stats.work <= budget && s.stats.queries == calls;
+    assert s.coverage.exhaustive == (width == 8) && s.coverage.refits == 1;
+    assert s.coverage.corrections == 0 && s.coverage.found > 0;
+    calls
+}
+
+#[test]
+fn probes_reopen_dormant_fields_and_share_the_refinement_budget() uses alloc {
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    let widths = [8usize,64];
+    for i in 0usize..2 {
+        let full = dormant(widths[i],WORK,&table);
+        assert dormant(widths[i],1,&table) == full;
+    }
+}
+
+#[test]
+fn adjacent_grid_disagreements_require_a_refit() uses alloc {
+    let widths = [32usize;2];
+    let rows = [803u64,456, 900,1000];
+    let labels = [0u64;2];
+    let mut s = checked::start(&widths,&rows,&labels,32,0,1,&widths[0..0],
+                               checked::AUTO,&widths[0..0]);
+    let mut row = [0u64;2];
+    let mut calls = 0usize;
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status != bank::OPEN {
+            assert status == bank::WORK && exhausted(&s.error);
+            break;
+        }
+        assert calls < QUERIES;
+        calls += 1;
+        let hit = row[0] == 47 && (row[1] == 18 || row[1] == 19);
+        let value = if hit { 1u64 } else { 0u64 };
+        assert checked::answer(&mut s,value);
+    }
+    assert s.stats.queries == calls && s.stats.selected == 0;
+    assert s.coverage.found == 2 && s.coverage.corrections == 0 && s.coverage.refits == 1;
+    let mut code: Vec<Step> = vec_new();
+    assert !checked::publish(&s,&mut code);
+}

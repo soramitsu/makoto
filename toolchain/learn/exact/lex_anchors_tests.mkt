@@ -1,0 +1,116 @@
+use cert_text::put;
+
+fn strict() -> Option<()> uses alloc {
+    let mut text = cert_text::copy(b"{\"9999\" : [15,-15,\"-00016\",16,\"+00017\",-18,\"\\u0031\\u0039\",true,null],");
+    put(&mut text,b"\"\\u0039\\u0039\": {\"-101\": [23,22.0,21e0,2E+2,1e-40,\"24.0\",\"25e2\",");
+    put(&mut text,b"\" 26\",\"27 \",\"--28\",\"+\",\"29_0\",\"0x30\",\"31\\n\",\"-32,33\",\"\\\"34\\\"\"]}}");
+    let values = lex_anchors::collect(&text)?;
+    assert values.len() == 5;
+    assert values[0] == 23 && values[1] == 19 && values[2] == 18 && values[3] == 17 && values[4] == 16;
+    Some(())
+}
+
+#[test]
+fn only_strict_decimal_values_seed_the_sampler() uses alloc {
+    assert strict() == Some(());
+}
+
+fn permutation() -> Option<()> uses alloc {
+    // A permutation of 0..127. Repeat each value with the opposite sign.
+    let mut text = cert_text::copy(b"[");
+    for i in 0usize..128 {
+        let n = ((i*37)%128) as u64;
+        cert_text::number(&mut text,n);
+        put(&mut text,b",\"-");
+        cert_text::number(&mut text,n);
+        put(&mut text,b"\",");
+    }
+    put(&mut text,b"42,65,130,-130]");
+    let values = lex_anchors::collect(&text)?;
+    assert values.len() == 64 && values[0] == 130;
+    for i in 1usize..64 { assert values[i] == (128-i) as BigInt; }
+    Some(())
+}
+
+#[test]
+fn evict_only_the_smallest_distinct_magnitude() uses alloc {
+    assert permutation() == Some(());
+}
+
+fn wide() -> Option<()> uses alloc {
+    let mut text = cert_text::copy(b"[18446744073709551616,-18446744073709551615,340282366920938463463374607431768211457,");
+    let mut prefix = cert_text::copy(b"1");
+    let mut power = 10BigInt;
+    for i in 0usize..1299 {
+        cert_text::byte(&mut prefix,48);
+        power = power*10;
+    }
+    put(&mut text,&prefix);
+    put(&mut text,b"7,\"-");
+    put(&mut text,&prefix);
+    put(&mut text,b"8\",-");
+    put(&mut text,&prefix);
+    put(&mut text,b"7]");
+    let values = lex_anchors::collect(&text)?;
+    assert values.len() == 5;
+    assert values[0] == power+8 && values[1] == power+7;
+    assert values[2] == (1BigInt << 128)+1;
+    assert values[3] == (1BigInt << 64) && values[4] == (1BigInt << 64)-1;
+    Some(())
+}
+
+#[test]
+fn decimal_tokens_past_machine_and_binary64_limits_keep_their_low_digits() uses alloc {
+    assert wide() == Some(());
+}
+
+fn rejected(text: &[u8]) -> Option<()> uses alloc {
+    let values = lex_anchors::collect(&text)?;
+    assert values.len() == 0;
+    Some(())
+}
+
+fn malformed() -> Option<()> uses alloc {
+    assert rejected(b"") == Some(()) && rejected(b"[99,]") == Some(());
+    assert rejected(b"[99,01]") == Some(()) && rejected(b"[99] []") == Some(());
+    assert rejected(b"[99,\"\\ud800\"]") == Some(()) && rejected(b"{\"\\udc00\":99}") == Some(());
+    assert rejected(b"[99,\"\xff\"]") == Some(());
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..128 { cert_text::byte(&mut text,91); }
+    put(&mut text,b"77");
+    for i in 0usize..128 { cert_text::byte(&mut text,93); }
+    assert rejected(&text) == Some(());
+    let inside = lex_anchors::collect(&text[1..text.len()-1])?;
+    assert inside.len() == 1 && inside[0] == 77;
+    Some(())
+}
+
+#[test]
+fn malformed_or_too_deep_models_supply_no_partial_hints() uses alloc {
+    assert malformed() == Some(());
+}
+
+fn closure() -> Option<()> uses alloc {
+    let mut src = cert_text::copy(b"(bare)(package study)");
+    put(&mut src,b"(fn m::teacher () u64 (temp v u64) (do (call v m::helper ()) (return v)))");
+    put(&mut src,b"(fn m::helper () u64 (do (return 65537u64)))");
+    put(&mut src,b"(fn m::other () u64 (do (return 987654321u64)))");
+    put(&mut src,b"(fn m::partial () u64 partial (do (return 999u64)))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&a.out)?;
+    let values = lex_anchors::constants(&p,0)?;
+    // Contract models contain the dummy span file number in every statement.
+    assert values.len() == 2 && values[0] == 4294967295 && values[1] == 65537;
+    let unsupported = lex_anchors::constants(&p,3)?;
+    let absent = lex_anchors::constants(&p,u64::MAX)?;
+    assert unsupported.len() == 0 && absent.len() == 0;
+    Some(())
+}
+
+#[test]
+fn teacher_includes_called_code_but_no_unrelated_functions() uses alloc {
+    assert closure() == Some(());
+}

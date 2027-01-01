@@ -1,0 +1,131 @@
+// Link the selected scalar library functions into the existing search.
+// Module bodies, companions and proof files come from a single locked
+// stream. The search supplies the only entry point that will run.
+use lex::at;
+use lex::next;
+use lex::end;
+use shape::Objective;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+
+pub fn guide(s: &[u8], items: &[Objective], out: &mut Writer) uses alloc {
+    put(&mut out,b"\npub fn attach(s: &mut Source, name: &[u8]) -> bool {\n");
+    if items.len() == 2 {
+        put(&mut out,b"    if s.item == 0 && equal(&name,b\"");
+        let f = items[1];
+        shape::path(&mut out,&s,&f);
+        put(&mut out,b"\") { s.guide = 1; return true; }\n");
+    }
+    put(&mut out,b"    false\n}\n");
+}
+
+// Forward from inside the owning module. This keeps the original
+// visibility and lets the checked compiler enforce its contracts.
+fn bridge(s: &[u8], f: &Objective, slot: usize, out: &mut Writer) uses alloc {
+    let open = next(&s,f.name);
+    let close = tokens::closing(&s,open);
+    put(&mut out,b"\npub fn learn_probe_");
+    number(&mut out,slot as u64);
+    put(&mut out,&s[open..end(&s,f.output)]);
+    put(&mut out,b" { ");
+    put(&mut out,&s[f.name..end(&s,f.name)]);
+    put(&mut out,b"(");
+    let mut p = next(&s,open);
+    while p < close {
+        put(&mut out,&s[p..end(&s,p)]);
+        p = next(&s,symbols::param_annotation(&s,p));
+        if at(&s,p,b",") { p = next(&s,p); }
+        if p < close { put(&mut out,b","); }
+    }
+    put(&mut out,b") }\n");
+}
+
+pub fn marker(s: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() {
+        if at(&s,p,b"#") && !at(&s,next(&s,p),b"[") { return p; }
+        p = next(&s,p);
+    }
+    s.len()
+}
+
+// Only accept the resolver's empty library entry point. Never evaluate
+// an application initializer, even when it declares no effects.
+pub fn library(s: &[u8], root: usize) -> Option<usize> {
+    let name = next(&s,root);
+    let open = next(&s,name);
+    let close = next(&s,open);
+    let body = next(&s,close);
+    let stop = next(&s,body);
+    let first = next(&s,stop);
+    if !at(&s,root,b"fn") || !at(&s,name,b"main") || !at(&s,open,b"(")
+        || !at(&s,close,b")") || !at(&s,body,b"{") || !at(&s,stop,b"}")
+        || !at(&s,first,b"#") || !at(&s,next(&s,first),b"file") { return None; }
+    Some(first)
+}
+
+pub fn link(s: &[u8], items: &[Objective], adapter: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let root = modules::root_items(&s);
+    if root >= s.len() { return None; }
+    let mut file = library(&s,root)?;
+    let mut p = file;
+    while p < s.len() {
+        if at(&s,p,b"learn_probe_0") || at(&s,p,b"learn_probe_1") { return None; }
+        p = next(&s,p);
+    }
+    let mut path = [0u8;4096];
+    let n = os_arg(2,&mut path);
+    if n <= 0 { return None; }
+    let runner = match std::fs::read(&path[0..n as usize],16777216) {
+        Ok(text) => text,
+        Err(_) => { return None; },
+    };
+    let main = modules::root_items(&runner);
+    if main >= runner.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&runner[0..main]);
+    put(&mut out,&s[0..root]);
+    put(&mut out,b"\n");
+    // Keep the same ordering for mod declarations and implementation
+    // frames. Insert only the generated search calls in the score module.
+    p = marker(&runner,main);
+    let mut start = main;
+    while p < runner.len() && at(&runner,next(&runner,p),b"file") {
+        let owner = next(&runner,next(&runner,p));
+        p = marker(&runner,next(&runner,owner));
+        if at(&runner,owner,b"score") {
+            if start != main { return None; }
+            put(&mut out,&runner[start..p]);
+            put(&mut out,&adapter);
+            start = p;
+        }
+    }
+    if start == main { return None; }
+    put(&mut out,&runner[start..p]);
+    let mut linked = 0usize;
+    while file < s.len() && at(&s,next(&s,file),b"file") {
+        let owner = next(&s,next(&s,file));
+        let stop = marker(&s,next(&s,owner));
+        put(&mut out,b"\n");
+        put(&mut out,&s[file..stop]);
+        for j in 0usize..items.len() {
+            let f = items[j];
+            if f.module_name == owner {
+                bridge(&s,&f,j,&mut out);
+                linked += 1;
+            }
+        }
+        file = stop;
+    }
+    if linked != items.len() { return None; }
+    put(&mut out,b"\n");
+    put(&mut out,&runner[p..runner.len()]);
+    put(&mut out,b"\n");
+    put(&mut out,&s[file..s.len()]);
+    let combined = finish(out)?;
+    if modules::root_items(&combined) >= combined.len() { return None; }
+    Some(combined)
+}

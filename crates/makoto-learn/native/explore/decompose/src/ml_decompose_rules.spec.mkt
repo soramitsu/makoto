@@ -1,0 +1,88 @@
+use ml_decompose::Pca;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Rules for how many principal components matter. They answer different questions and often
+/// disagree, so each is a function of its own and no fit applies one. All of them count from the
+/// first component and stop at the first that fails.
+///
+/// A variance passes a limit only when it exceeds it by a part of 2^-40, so that a tie is not
+/// decided by rounding.
+
+/// The rule of Kaiser and Guttman: the components whose variance is above the average variance
+/// of the variables that are not constant. For scaled data that average is 1.
+pub fn kaiser(p: &Pca) -> usize;
+
+/// The least number of components whose running share reaches `share`, or all there are.
+pub fn reaching(p: &Pca, share: f64) -> usize;
+
+pub struct Stick {
+    /// The components whose share of the variance is above the expected one.
+    pub count: usize,
+    /// The expected share of the `k`-th longest of `q` pieces of a stick that is broken at
+    /// random, `(1/k + 1/(k+1) + .. + 1/q) / q`, for as many `k` as `p` has components. `q` is
+    /// the `rank` of `p`.
+    pub expected: Vec<f64>,
+}
+
+/// The broken stick rule.
+pub fn broken_stick(p: &Pca) -> Result<Stick, Error>
+    uses alloc;
+
+/// Where the tables without structure come from that `parallel` compares with.
+#[derive(Copy)]
+pub enum Noise {
+    /// Independent normal variables, as Horn proposed. The time does not depend on the number
+    /// of rows, because the triangle of the QR factorization of such a table is drawn directly:
+    /// row `i` begins with the root of a chi-squared number with `n - 1 - i` degrees of freedom,
+    /// and normal numbers follow (Bartlett).
+    Normal,
+    /// The columns of the data themselves, each in a random order of its own. This keeps the
+    /// distribution of every variable. Each repetition decomposes a whole table.
+    Permuted,
+}
+
+#[derive(Copy)]
+pub struct ParallelConfig {
+    /// The number of tables to draw.
+    pub repeats: usize,
+    /// The quantile of their variances that a component has to exceed, by linear interpolation
+    /// between the sorted values (the seventh definition of Hyndman and Fan).
+    pub quantile: f64,
+    pub noise: Noise,
+}
+
+/// 200 tables, the quantile 0.95 and normal noise.
+pub fn parallel_defaults() -> ParallelConfig;
+
+pub struct Parallel {
+    /// The components whose variance exceeds `limits`.
+    pub count: usize,
+    /// The variances of the components of the scaled data, the eigenvalues of the correlation
+    /// matrix. As many as `n - 1` and the number of variables that are not constant allow, with
+    /// zeros beyond the rank.
+    pub observed: Vec<f64>,
+    /// The mean of each variance over the tables without structure.
+    pub means: Vec<f64>,
+    /// The quantile of each.
+    pub limits: Vec<f64>,
+    pub repeats: usize,
+    /// The drawn tables whose iteration for the singular values stopped at its limit.
+    pub failed: usize,
+    /// False when `failed` is not 0 or the iteration for the data themselves stopped at its
+    /// limit. Then `count` rests on approximations.
+    pub converged: bool,
+}
+
+/// Horn's parallel analysis of the correlation matrix of `x`. Each table without structure has
+/// as many rows as `x` and as many columns as are not constant, and is scaled like the data.
+///
+/// `Error::Domain` for fewer than two rows, a quantile outside 0 to 1, and the errors of
+/// `ml_decompose::fit`. `Error::Limit` for no repetitions.
+pub fn parallel(x: &Matrix, config: &ParallelConfig, g: &mut Rng) -> Result<Parallel, Error>
+    uses alloc;
+
+/// A number from the chi-squared distribution with `degrees` degrees of freedom: up to 6 the sum
+/// of so many squared normal numbers, and above by the method of Marsaglia and Tsang (2000).
+pub fn chi_squared(degrees: usize, g: &mut Rng) -> f64;

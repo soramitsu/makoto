@@ -3,15 +3,13 @@ use patterns::selected;
 use std::byte_fields::identifier;
 use std::bytes::equal;
 use std::bytes::find;
-use std::bytes::starts_with;
 use std::bytes::occurrences;
+use std::bytes::starts_with;
 use std::decimal::parse_u64;
 use std::json::field;
 use std::json::item;
-use std::json_value::boolean;
-use std::json_value::unsigned;
 use std::json_value::string;
-use std::source_text::replace_all;
+use std::json_value::unsigned;
 use std::template::render_one;
 
 pub fn budget(body: &[u8], key: &[u8]) -> Option<u64> {
@@ -23,28 +21,18 @@ pub fn budget(body: &[u8], key: &[u8]) -> Option<u64> {
     let first = p+prefix.len();
     let stop = find(&body,b";",first);
     if stop <= first || stop >= body.len() { return None; }
-    let dec = replace_all(&body[first..stop],b"_",b"")?;
-    parse_u64(&dec)
+    parse_u64(&body[first..stop])
 }
 
-pub fn read(source: &[u8], rules: &[u8]) -> Option<[u64;4]> {
-    let stop = find(&source,b"#[cfg(test)]",0);
-    if stop > source.len() { return None; }
-    let body = patterns::compact(&source[0..stop])?;
+pub fn read(schemas: &[u8], rules: &[u8]) -> Option<[u64;3]> {
+    let body = source::compact(&schemas)?;
     let depth = budget(&body,b"MAX_DEPTH")?;
     let nodes = budget(&body,b"MAX_NODES")?;
-    let visit = string(&rules,field(&rules,0,b"VISIT"))?;
-    if occurrences(&body,&visit) != 1 { return None; }
-    let measure = string(&rules,field(&rules,0,b"MEASURE"))?;
-    let p = find(&body,b"fnmeasure(",0);
-    if p >= body.len() || measure.len() > body.len()-p || !starts_with(&body[p..body.len()],&measure) { return None; }
-    let choices = lift(&body[p+measure.len()..body.len()],&rules,b"ASSESS")?;
+    let code = source::function(&schemas,b"assess")?;
+    let choices = lift(&code,&rules,b"ASSESS")?;
     let rank = unsigned(&rules,selected(&choices,b"rankOffset")?)?;
-    let linked = boolean(&rules,selected(&choices,b"_linked")?)?;
-    let declaration = string(&rules,field(&rules,0,b"LINKED_MODULE"))?;
-    let count = occurrences(&body,&declaration) as u64;
-    if count != (if linked { 1u64 } else { 0u64 }) || rank > 9 || count > 1 { return None; }
-    Some([depth,nodes,rank,count])
+    if rank > 9 { return None; }
+    Some([depth,nodes,rank])
 }
 
 fn skip(text: &[u8], p: usize, expected: &[u8]) -> Option<usize> {
@@ -52,27 +40,30 @@ fn skip(text: &[u8], p: usize, expected: &[u8]) -> Option<usize> {
     Some(p+expected.len())
 }
 
-fn operator(text: &[u8], p: usize, input: bool) -> Option<usize> uses alloc {
-    let begin = skip(&text,p,b"(Op::")?;
+fn optional(text: &[u8], p: usize, expected: &[u8]) -> usize {
+    match skip(&text,p,&expected) { Some(n) => n, None => p, }
+}
+
+fn relation(text: &[u8], p: usize) -> Option<usize> uses alloc {
+    let begin = skip(&text,p,b"(op==")?;
     let op = identifier(&text,begin)?;
     if op.start != begin { return None; }
-    let i = skip(&text,op.end,b",")?;
-    if input {
-        match skip(&text,i,b"true)") { Some(n) => Some(n), None => skip(&text,i,b"false)"), }
-    } else {
-        if i > text.len() || text.len()-i < 5 { return None; }
-        if (text[i] != 97 && text[i] != 98) || text[i+1] != 44 ||
-            (text[i+2] != 97 && text[i+2] != 98) { return None; }
-        skip(&text,i+3,b"),")
-    }
+    let and = skip(&text,op.end,b"&&")?;
+    let sign = optional(&text,and,b"!");
+    skip(&text,sign,b"truth)")
 }
 
 fn arm(text: &[u8], p: usize) -> Option<usize> uses alloc {
-    let a = operator(&text,p,true)?;
-    let sep = skip(&text,a,b"|")?;
-    let b = operator(&text,sep,true)?;
-    let arrow = skip(&text,b,b"=>")?;
-    operator(&text,arrow,false)
+    let head = skip(&text,p,b"if")?;
+    let a = relation(&text,head)?;
+    let or = skip(&text,a,b"||")?;
+    let b = relation(&text,or)?;
+    let begin = skip(&text,b,b"{kept=")?;
+    let op = identifier(&text,begin)?;
+    if op.start != begin { return None; }
+    let end = skip(&text,op.end,b";")?;
+    let turned = optional(&text,end,b"l=b;r=a;");
+    skip(&text,turned,b"}")
 }
 
 pub fn comparison_arms(body: &[u8]) -> bool {
@@ -81,13 +72,17 @@ pub fn comparison_arms(body: &[u8]) -> bool {
     while p < body.len()
         decreases body.len()-p
     {
-        let next = match arm(&body,p) { Some(n) => n, None => { return false; }, };
-        if next <= p || next > body.len() { return false; }
+        let mut next = p;
+        match arm(&body,p) { Some(n) => { next = n; }, None => { return false; }, };
+        if next == body.len() { return true; }
+        match skip(&body,next,b"else") { Some(n) => { next = n; }, None => { return false; }, };
+        if next <= p || next >= body.len() { return false; }
         p = next;
     }
-    true
+    false
 }
 
+// A fact takes three words of the list.
 pub fn facts(body: &[u8], rules: &[u8]) -> Option<u64> {
     if body.len() == 0 { return None; }
     let rule = field(&rules,0,b"ASSUME");
@@ -100,5 +95,7 @@ pub fn facts(body: &[u8], rules: &[u8]) -> Option<u64> {
     if !comparison_arms(&body[start..p]) || suffix.len() > body.len() { return None; }
     let stop = body.len()-suffix.len();
     if p+middle.len() >= stop || !equal(&body[stop..body.len()],&suffix) { return None; }
-    parse_u64(&body[p+middle.len()..stop])
+    let words = parse_u64(&body[p+middle.len()..stop])?;
+    if words%3 != 0 { return None; }
+    Some(words/3)
 }

@@ -1,0 +1,97 @@
+// Check optional transaction nonces in all three Norito layouts against
+// native integer arithmetic.
+// packages: iroha_data_model norito
+// public: transaction::optional_nonzero
+mod probe;
+use probe::Calls;
+use payload::Layout;
+
+fn layout(tag: usize) -> Layout {
+    if tag == 0 { return Layout::Fixed; }
+    if tag == 1 { return Layout::Compact; }
+    Layout::Dense
+}
+
+fn check(calls: &mut Calls, tag: usize, data: &[u8], start: usize, end: usize, width: usize, want: Option<u64>) {
+    let answer = transaction::optional_nonzero(&data, start, end, layout(tag), width);
+    probe::record(&mut calls, answer == want);
+}
+
+// Two unrelated bytes, the marker, a length in the layout's form, the value
+// and one more unrelated byte. Return the total size.
+fn option(out: &mut [u8; 32], tag: usize, value: &[u8]) -> usize {
+    out[0] = 0x42;
+    out[1] = 0x22;
+    out[2] = 1;
+    out[3] = value.len() as u8;
+    let mut at: usize = 4;
+    if tag == 0 {
+        for i in 4usize..11 { out[i] = 0; }
+        at = 11;
+    }
+    for i in 0usize..value.len() { out[at + i] = value[i]; }
+    out[at + value.len()] = 0x7a;
+    at + value.len() + 1
+}
+
+fn little(value: u64) -> [u8; 8] {
+    let mut raw = [0u8; 8];
+    let mut left: u64 = value;
+    for i in 0usize..8 {
+        raw[i] = (left % 256) as u8;
+        left = left / 256;
+    }
+    return raw;
+}
+
+fn nonzero(value: u64) -> Option<u64> {
+    if value == 0 { None } else { Some(value) }
+}
+
+fn run(calls: &mut Calls, tag: usize) {
+    let mut data = [0u8; 32];
+    let zeroes = [0u8; 2];
+    check(&mut calls, tag, &zeroes[0..1], 0, 1, 4, Some(0));
+    check(&mut calls, tag, &zeroes, 0, 2, 4, None);
+    check(&mut calls, tag, b"\x01", 0, 1, 4, None);
+    check(&mut calls, tag, b"\x02", 0, 1, 4, None);
+    check(&mut calls, tag, b"", 0, 0, 4, None);
+    check(&mut calls, tag, &zeroes[0..1], usize::MAX, 0, 4, None);
+    check(&mut calls, tag, &zeroes[0..1], 0, usize::MAX, 4, None);
+    let filler = [0x11u8; 9];
+    for width in 0usize..10 {
+        if width != 4 {
+            let n = option(&mut data, tag, &filler[0..width]);
+            check(&mut calls, tag, &data[0..n], 2, n - 1, 4, None);
+        }
+    }
+    let mut scale: u64 = 1;
+    for pos in 0usize..4 {
+        for b in 0u64..256 {
+            let raw = little(b * scale);
+            let n = option(&mut data, tag, &raw[0..4]);
+            check(&mut calls, tag, &data[0..n], 2, n - 1, 4, nonzero(b * scale));
+        }
+        scale = scale * 256;
+    }
+    let narrow: [u64; 6] = [0, 1, 0x7fffffff, 0x80000000, 0x12345678, 0xffffffff];
+    for i in 0usize..6 {
+        let raw = little(narrow[i]);
+        let n = option(&mut data, tag, &raw[0..4]);
+        check(&mut calls, tag, &data[0..n], 2, n - 1, 4, nonzero(narrow[i]));
+        check(&mut calls, tag, &data[0..n], 2, n, 4, None);
+        for end in 2usize..n - 1 { check(&mut calls, tag, &data[0..n], 2, end, 4, None); }
+    }
+    let wide: [u64; 4] = [0, 1, 0x123456789abcdef0, u64::MAX];
+    for i in 0usize..4 {
+        let raw = little(wide[i]);
+        let n = option(&mut data, tag, &raw);
+        check(&mut calls, tag, &data[0..n], 2, n - 1, 8, nonzero(wide[i]));
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut calls = probe::calls();
+    for tag in 0usize..3 { run(&mut calls, tag); }
+    if probe::report(&calls, b"transaction::optional_nonzero") { 0 } else { 1 }
+}

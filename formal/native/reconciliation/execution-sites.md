@@ -166,31 +166,31 @@ d=formal/native/reconciliation
 packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 prior="$base/qualification-retry-20261221"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")
 common=(--packet "$packet" --arm "$arm" --root "$prior" --lean-bin "$leanbin")
 check_operands() {
-  local output="$1" script="$2"
+  local output="$1" stage="$2"
   shift 2
-  python3.12 -OBS "$d/$script.py" "${common[@]}" --out "$work/$output" "$@"
+  sh "$d/operand_proofs.sh" "$stage" "${common[@]}" --out "$work/$output" "$@"
 }
-check_operands scalar operand_proofs --run-scalar
-check_operands writes operand_proofs --run-writes
-check_operands helpers operand_proofs --run-helpers "${native[@]}"
-check_operands trials operand_proofs --run-trials "${native[@]}"
-check_operands condition operand_proofs --run-condition --writes "$work/writes" "${native[@]}"
-check_operands carry operand_proofs --run-carry --writes "$work/writes" "${native[@]}"
-check_operands replies operand_proofs --run-replies --writes "$work/writes"
-check_operands arithmetic operand_proofs --run-arithmetic \
+check_operands scalar --run-scalar
+check_operands writes --run-writes
+check_operands helpers --run-helpers "${native[@]}"
+check_operands trials --run-trials "${native[@]}"
+check_operands condition --run-condition --writes "$work/writes" "${native[@]}"
+check_operands carry --run-carry --writes "$work/writes" "${native[@]}"
+check_operands replies --run-replies --writes "$work/writes"
+check_operands arithmetic --run-arithmetic \
   --writes "$work/writes" --replies "$work/replies"
 families=(--scalar "$work/scalar" --writes "$work/writes")
-check_operands closure operand_proofs --run-closure "${families[@]}" --helpers "$work/helpers"
+check_operands closure --run-closure "${families[@]}" --helpers "$work/helpers"
 parts=(--closure "$work/closure" --condition "$work/condition" "${families[@]}")
-check_operands entry operand_proofs --run-entry "${parts[@]}" \
+check_operands entry --run-entry "${parts[@]}" \
   --carry "$work/carry" --replies "$work/replies"
-check_operands sites operand_proofs --run-sites "${parts[@]}" --entry "$work/entry"
+check_operands sites --run-sites "${parts[@]}" --entry "$work/entry"
 ```
 
 The final proof builds the 28 modules in a fresh directory with
@@ -202,5 +202,5 @@ For the [current checker](packets/README.md), set `root` to an extracted
 operand packet matching this checkout.
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage operands "$root" --jobs 2
+sh formal/native/reconciliation/semantics_packet.sh --stage operands "$root" --jobs 2
 ```

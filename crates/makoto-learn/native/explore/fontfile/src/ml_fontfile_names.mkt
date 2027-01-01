@@ -1,0 +1,71 @@
+use ml_fontfile_bytes::{holds, u16_at, u8_at};
+use ml_vec::push;
+
+pub fn name_of(t: &[u8], number: u16, most: usize) -> Result<Vec<u8>, Error> {
+    let n = u16_at(&t, 2) as usize;
+    if t.len() < 6 || !holds(&t, 6, 12 * n) {
+        return Ok(vec_new());
+    }
+    let mut best: usize = 0;
+    let mut wide = false;
+    for i in 0..n
+        invariant best <= 0xfffff
+    {
+        let entry: usize = 6 + 12 * i;
+        if u16_at(&t, entry + 6) == number {
+            let platform = u16_at(&t, entry);
+            let language = u16_at(&t, entry + 4);
+            if platform == 3 && language == 0x409 && !wide {
+                best = entry;
+                wide = true;
+            }
+            if platform == 1 && language == 0 && best == 0 {
+                best = entry;
+            }
+        }
+    }
+    if best == 0 {
+        return Ok(vec_new());
+    }
+    let at: usize = (u16_at(&t, 4) as usize) + (u16_at(&t, best + 10) as usize);
+    let size = u16_at(&t, best + 8) as usize;
+    if !holds(&t, at, size) {
+        return Ok(vec_new());
+    }
+    letters(&t, at, size, wide, most)
+}
+
+/// The usable characters of a name of `size` bytes. Windows has two bytes for each (`wide`).
+fn letters(t: &[u8], at: usize, size: usize, wide: bool, most: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    requires at <= 0x1ffff && size <= 0xffff
+    ensures match result {
+        Ok(v) => v.len() <= most,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<u8> = vec_new();
+
+    let count: usize = if wide { size / 2 } else { size };
+    for i in 0..count
+        invariant out.len() <= most
+    {
+        let c: u16 = if wide { u16_at(&t, at + 2 * i) } else { u8_at(&t, at + i) as u16 };
+        if out.len() < most && is_regular(c) {
+            push(&mut out, c as% u8)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a name in PostScript and PDF can have the character as it is.
+fn is_regular(c: u16) -> bool {
+    if c <= 32 || c >= 127 {
+        return false;
+    }
+    // # % ( ) / < > [ ] { }
+    if c == 35 || c == 37 || c == 40 || c == 41 || c == 47 {
+        return false;
+    }
+    !(c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125)
+}

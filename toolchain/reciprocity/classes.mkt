@@ -1,0 +1,115 @@
+// For K = Q(sqrt(-d)), w = (1+sqrt(-d))/2 has trace 1 and norm
+// h = (d+1)/4. A degree-one prime above l is evaluation at a root of
+// X^2-X+h over F_l. Its conjugate is evaluation at the other root.
+fn split(h: usize, l: usize) -> bool {
+    if h%l != 0 { return false; }
+    for r in 0usize..l {
+        if ((r*r+h-r)%l == 0) != (r == 0 || r == 1) { return false; }
+    }
+    true
+}
+
+// The shortest-vector bound for imaginary quadratic ideals is
+// 3*N(J)^2 <= d for some integral J in each class. Count *all* possible
+// representatives at those norms, without presupposing a class number.
+fn class_bound(d: usize, h: usize) -> Option<usize> {
+    let mut bound = 0usize;
+    let mut n = 1usize;
+    while 3*n*n <= d {
+        if n == 1 { bound += 1; }
+        else {
+            if !lift::prime(n) { return None; }
+            for r in 0usize..n {
+                if (r*r+h-r)%n == 0 { bound += 1; }
+            }
+        }
+        n += 1;
+    }
+    Some(bound)
+}
+
+// Enumerate all simultaneous assignments of arithmetic Frobenius to the
+// primes w -> 0 above 2 and 3. Conjugate primes have inverse symbols,
+// since each rational principal ideal maps to the identity. The same
+// principal-ideal rule applies to the supplied element of norm six.
+#[derive(Copy)]
+pub struct Symbols {
+    pub possible: [bool; 9],
+}
+
+fn conjugate(a: usize, i: usize) -> usize {
+    if i == 0 { return a; }
+    (3-a)%3
+}
+
+// General input from unramified Artin reciprocity: the prime-to-Frobenius
+// map on ideals kills principal ideals. A nontrivial value already gives
+// all three rotations. The class bound then proves injectivity.
+pub fn artin(field: &cubic::Extension, x: i64, y: i64) -> Option<Symbols> {
+    let d = field.d;
+    if d <= 4 || d > 61 || d%4 != 3 || !lift::prime(d) { return None; }
+    let h = (d+1)/4;
+    if !split(h, 2) || !split(h, 3) || class_bound(d, h) != Some(3usize) { return None; }
+    if x < -8 || x > 8 || y < -8 || y > 8 { return None; }
+    if x*x+x*y+(h as i64)*y*y != 6 { return None; }
+    if y%2 == 0 || y%3 == 0 { return None; }
+    if x%2 != 0 && (x+y)%2 != 0 { return None; }
+    if x%3 != 0 && (x+y)%3 != 0 { return None; }
+    let i = if x%2 == 0 { 0usize } else { 1usize };
+    let j = if x%3 == 0 { 0usize } else { 1usize };
+    let mut symbols = Symbols { possible: [false; 9] };
+    let mut found = false;
+    for a in 0usize..3 {
+        for b in 0usize..3 {
+            if action::fixed(a) != field.at_two || action::fixed(b) != field.at_three { continue; }
+            if (conjugate(a,i)+conjugate(b,j))%3 != 0 { continue; }
+            if a == 0 && b == 0 { return None; }
+            symbols.possible[3*a+b] = true;
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(symbols)
+}
+
+// A split rational prime contributes two distinct ideals even if both
+// lie in the principal class. Their classes t,-t are inverse. Count
+// exactly the principal products of one prime over each of 2,3,p.
+pub fn signed_ideals(t: usize, a: usize, b: usize, weights: &[i64]) -> i64 {
+    let mut total = 0i64;
+    for i in 0usize..2 {
+        for j in 0usize..2 {
+            for k in 0usize..2 {
+                let symbol = conjugate(a,i)+conjugate(b,j)+conjugate(t,k);
+                if symbol%3 == 0 { total += weights[2*i+j]; }
+            }
+        }
+    }
+    total
+}
+
+fn local_checks() -> Option<()> {
+    let bad = [23i64,3,10];
+    let field = cubic::unramified(-1, -1, 2, &bad)?;
+    let choices = artin(&field, 0, 1)?;
+    assert artin(&field, 1, -1) == Some(choices);
+    assert artin(&field, 1, 1) == None;
+    assert class_bound(23, 6) == Some(3usize);
+    let weights = [1i64,-1,-1,1];
+    for index in 0usize..9 {
+        assert choices.possible[index] == (index == 5 || index == 7);
+        if choices.possible[index] {
+            let a = index/3;
+            let b = index%3;
+            assert signed_ideals(0, a, b, &weights) == 4;
+            assert signed_ideals(1, a, b, &weights) == -2;
+            assert signed_ideals(2, a, b, &weights) == -2;
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn principal_relation() {
+    assert local_checks() == Some(());
+}

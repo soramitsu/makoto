@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Cross-check one emitted reconciliation library in a diskless Linux guest."""
+"""Cross-check one emitted reconciliation library in a diskless Linux guest.
+
+The guest runs the Makoto driver and its control with known errors. Pass a C
+compiler command that links static musl programs for the target, for example
+--cc "zig cc -target aarch64-linux-musl".
+"""
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
-import shutil
 import subprocess
 
 
 HERE = Path(__file__).resolve().parent
-INIT = b"""#!/bin/sh
+# The archived guests ran each program without arguments. payment_linux.py
+# rebuilds their pinned file system from this text.
+ARCHIVED_INIT = b"""#!/bin/sh
 export PATH=/bin
 busybox mount -t proc proc /proc
 busybox mount -t devtmpfs dev /dev
@@ -25,9 +32,10 @@ if [ -x /control ]; then
 fi
 busybox poweroff -f
 """
+INIT = ARCHIVED_INIT.replace(b"\n/check\n", b"\n@CHECK@\n").replace(b"    /control\n", b"    /control check 0 0\n")
 
 
-def initramfs(out, busybox, binaries):
+def initramfs(out, busybox, binaries, init=ARCHIVED_INIT):
     """Write a small newc archive without requiring root or host device files."""
     image = bytearray()
 
@@ -47,27 +55,24 @@ def initramfs(out, busybox, binaries):
     entry("bin/sh", 0o120777, b"busybox")
     for binary in binaries:
         entry(binary, 0o100755, (out / binary).read_bytes())
-    entry("init", 0o100755, INIT)
+    entry("init", 0o100755, init)
     entry("TRAILER!!!", 0)
     image.extend(b"\0" * (-len(image) % 512))
     (out / "initramfs.cpio").write_bytes(image)
 
 
-def stage_inputs(inputs, out):
-    manifest = inputs / "manifest.json"
-    digests = None
+def stage_kernel(source, out):
+    """Copy the emitted C, checking it against an archive manifest beside it."""
+    data = source.read_bytes()
+    manifest = source.with_name("manifest.json")
     if manifest.exists():
         index = json.loads(manifest.read_bytes())
         if (not isinstance(index, dict) or index.get("format") != 1
                 or not isinstance(index.get("files"), dict)):
             raise SystemExit("expected a format 1 benchmark archive")
-        digests = index["files"]
-    for source in ("kernel.c", "selfcheck.rs", "oracles.rs", "timing.rs"):
-        data = (inputs / source).read_bytes()
-        if digests is not None and hashlib.sha256(data).hexdigest() != digests.get(source):
-            raise SystemExit(f"archive digest mismatch for {source}")
-        (out / source).write_bytes(data)
-    shutil.copyfile(HERE / "linux.rs", out / "linux.rs")
+        if hashlib.sha256(data).hexdigest() != index["files"].get(source.name):
+            raise SystemExit(f"archive digest mismatch for {source.name}")
+    (out / "kernel.c").write_bytes(data)
 
 
 def check_console(log, arch, million_only=False):
@@ -89,9 +94,9 @@ def check_console(log, arch, million_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inputs", type=Path, help="directory with kernel.c and Rust fixture files")
+    parser.add_argument("source", type=Path, help="C file emitted for the release")
     parser.add_argument("--arch", required=True, choices=("aarch64", "x86_64"))
-    parser.add_argument("--headers", type=Path, required=True, help="target musl include dir")
+    parser.add_argument("--cc", required=True, help="C compiler command for static musl programs")
     parser.add_argument("--kernel", type=Path, required=True, help="target Linux kernel")
     parser.add_argument("--busybox", type=Path, required=True, help="target static BusyBox")
     parser.add_argument("--accel", default="tcg", choices=("tcg", "hvf", "kvm"))
@@ -105,29 +110,20 @@ def main():
         parser.error("--timeout requires a positive number of seconds")
     out = args.out.resolve()
     out.mkdir()
-    target = args.arch + "-unknown-linux-musl"
-    stage_inputs(args.inputs, out)
+    stage_kernel(args.source, out)
 
     def run(*cmd, **kwargs):
         print(*cmd, flush=True)
         return subprocess.run(cmd, cwd=out, check=True, **kwargs)
 
-    run("rustc", "--version")
-    run("clang", "--version")
-    resource = subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()
-    run("clang", "--no-default-config", "-target", target, "-nostdinc",
-        "-isystem", Path(resource) / "include", "-isystem", args.headers.resolve(),
-        "-std=c11", "-O3", "-fwrapv", "-fno-strict-aliasing", "-fno-builtin",
-        "-c", "kernel.c", "-o", "kernel.o")
-    builds = {"check": [], "control": ["--cfg", "broken_oracle"]}
-    if args.million_only:
-        builds = {"check": ["--cfg", "million_only"]}
+    compiler = dict(os.environ, CC=args.cc)
+    run(*args.cc.split(), "--version")
+    run("sh", HERE / "driver/kernel.sh", "kernel.c", "kernel.o", env=compiler)
+    builds = {"check": []} if args.million_only else {"check": [], "control": ["--control"]}
     for name, extra in builds.items():
-        run("rustc", "--edition=2021", "--target", target, "-C", "linker=rust-lld",
-            "-C", "link-self-contained=yes", "--cfg", "inline_port", *extra,
-            "-C", "opt-level=2", "-C", "link-arg=kernel.o", "linux.rs", "-o", name)
-
-    initramfs(out, args.busybox, builds)
+        run("sh", HERE / "driver/build.sh", *extra, name, "kernel.o", "-static", env=compiler)
+    steps = b"/check million" if args.million_only else b"/check check && /check million"
+    initramfs(out, args.busybox, builds, INIT.replace(b"@CHECK@", steps))
     for path in [args.kernel, args.busybox, *sorted(out.iterdir())]:
         print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
 

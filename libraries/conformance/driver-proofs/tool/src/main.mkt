@@ -1,0 +1,125 @@
+// The parts of the driver checks that shell can't do.
+//   records PROGRAM DIRECTORY FILE...   write the cases for one driver
+//   readers (records | answers)         numbers for the IVM readers
+//   libraries INVENTORY                 the inputs with their revisions and digests
+//   drivers INVENTORY                   the drivers with their recorded results
+//   compiler INVENTORY                  the digest of the recorded prover
+//   survey INVENTORY SURVEY             check survey.csv and print its packages
+//   report INVENTORY DRIVER FILE        check the prover's output for a driver
+//   package INVENTORY SURVEY NAME FILE  the same for a package of the survey
+mod inventory;
+mod readers;
+mod records;
+mod report;
+mod survey;
+use inventory::json_file;
+use inventory::refused;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+// True if argument `count` is the last one.
+fn last(count: usize) -> bool uses env {
+    let mut probe = [0u8; 1];
+    os_arg(count + 1, &mut probe) == -2
+}
+
+fn run_records() -> Option<()> uses io, env, fs, alloc {
+    let program = path_argument(2)?;
+    let directory = path_argument(3)?;
+    if records::write(&program, &directory) == Some(()) { return Some(()); }
+    refused(b"The known answers are incomplete or a case can't be written.");
+    None
+}
+
+fn run_readers() -> Option<()> uses io, env, alloc {
+    let part = path_argument(2)?;
+    let answers = equal(&part, b"answers");
+    if !answers && !equal(&part, b"records") { return None; }
+    readers::show(answers);
+    Some(())
+}
+
+// The inventory named by the second argument
+fn recorded() -> Option<Vec<u8>> uses io, env, fs, alloc {
+    let path = path_argument(2)?;
+    json_file(&path)
+}
+
+// The survey named by the third argument
+fn surveyed() -> Option<Vec<u8>> uses io, env, fs, alloc {
+    let path = path_argument(3)?;
+    survey::read(&path)
+}
+
+fn run_survey() -> Option<()> uses io, env, fs, alloc {
+    let doc = recorded()?;
+    let csv = surveyed()?;
+    survey::check(&doc, &csv, true)
+}
+
+fn run_report() -> Option<()> uses io, env, fs, alloc {
+    let doc = recorded()?;
+    let name = path_argument(3)?;
+    let file = path_argument(4)?;
+    let want = inventory::driver(&doc, &name)?;
+    let goals = report::check(&file, &want)?;
+    print_uint(goals);
+    println();
+    Some(())
+}
+
+fn run_package() -> Option<()> uses io, env, fs, alloc {
+    let doc = recorded()?;
+    let csv = surveyed()?;
+    survey::check(&doc, &csv, false)?;
+    let name = path_argument(4)?;
+    let file = path_argument(5)?;
+    let want = survey::package(&doc, &csv, &name)?;
+    let goals = report::check(&file, &want)?;
+    print_uint(goals);
+    println();
+    Some(())
+}
+
+// What a mode did: nothing for a refusal
+fn run(mode: &[u8]) -> Option<()> uses io, env, fs, alloc {
+    if equal(&mode, b"records") { return run_records(); }
+    if equal(&mode, b"readers") { return run_readers(); }
+    if equal(&mode, b"survey") { return run_survey(); }
+    if equal(&mode, b"report") { return run_report(); }
+    if equal(&mode, b"package") { return run_package(); }
+    let doc = recorded()?;
+    if equal(&mode, b"libraries") { return inventory::libraries(&doc); }
+    if equal(&mode, b"drivers") { return inventory::drivers(&doc); }
+    inventory::compiler(&doc)
+}
+
+// The number of arguments of a mode, or 0 for an unknown mode
+fn arguments(mode: &[u8]) -> usize {
+    if equal(&mode, b"libraries") || equal(&mode, b"drivers") || equal(&mode, b"compiler") || equal(&mode, b"readers") {
+        return 2;
+    }
+    if equal(&mode, b"survey") { return 3; }
+    if equal(&mode, b"report") { return 4; }
+    if equal(&mode, b"package") { return 5; }
+    0
+}
+
+// The exit status, or nothing for wrong arguments
+fn start() -> Option<u8> uses io, env, fs, alloc {
+    let mode = path_argument(1)?;
+    if !equal(&mode, b"records") && (arguments(&mode) == 0 || !last(arguments(&mode))) { return None; }
+    if run(&mode) == Some(()) { return Some(0); }
+    refused(b"driver_proofs refused the input.");
+    Some(1)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    match start() {
+        Some(status) => status,
+        None => {
+            refused(b"usage: driver_proofs (records PROGRAM DIRECTORY FILE... | readers (records | answers) | (libraries | drivers | compiler) INVENTORY | survey INVENTORY SURVEY | report INVENTORY DRIVER FILE | package INVENTORY SURVEY NAME FILE)");
+            2
+        }
+    }
+}

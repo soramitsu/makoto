@@ -1,0 +1,119 @@
+use cmd_integer::decimal;
+use ml_text::equal;
+
+fn is(args: &[Vec<u8>], i: usize, s: &[u8]) -> bool {
+    i < args.len() && equal(&args[i], &s)
+}
+
+/// A count, which may have a plus sign.
+fn counted(args: &[Vec<u8>], i: usize) -> Option<usize> {
+    if i >= args.len() {
+        return None;
+    }
+    match decimal(&args[i]) {
+        Some(n) => if n >= 0 && n <= 65536 { Some(n as usize) } else { None },
+        None => None,
+    }
+}
+
+fn family(args: &[Vec<u8>], i: usize) -> Family {
+    if is(&args, i, "constant") {
+        return Family::Constant;
+    }
+    if is(&args, i, "affine") {
+        return Family::Affine;
+    }
+    if is(&args, i, "polynomial") {
+        return Family::Polynomial;
+    }
+    if is(&args, i, "piecewise") || is(&args, i, "tree") || is(&args, i, "relu") {
+        return Family::Piecewise;
+    }
+    if is(&args, i, "table") {
+        return Family::Table;
+    }
+    Family::Auto
+}
+
+/// Take the option at `f`, whose value follows it.
+fn take(args: &[Vec<u8>], f: usize, r: &mut Request) {
+    let v: usize = f +% 1;
+    if is(&args, f, "--item") {
+        r.item = v;
+    }
+    if is(&args, f, "--examples") {
+        r.examples = v;
+    }
+    if is(&args, f, "--as") {
+        r.target = v;
+    }
+    if is(&args, f, "--inputs") {
+        r.inputs = v;
+    }
+    if is(&args, f, "--bounds") {
+        r.bounds = v;
+    }
+}
+
+/// Take an option whose value is not a name.
+fn tune(args: &[Vec<u8>], f: usize, r: &mut Request) {
+    let v: usize = f +% 1;
+    if is(&args, f, "--max-error") && v < args.len() {
+        r.max_error = match decimal(&args[v]) {
+            Some(n) => n,
+            None => 0,
+        };
+    }
+    if is(&args, f, "--architecture") {
+        r.family = family(&args, v);
+    }
+    if is(&args, f, "--optimize") {
+        r.accurate = is(&args, v, "accuracy");
+    }
+    if is(&args, f, "--samples") {
+        r.samples = counted(&args, v);
+    }
+    if is(&args, f, "--probes") {
+        r.probes = counted(&args, v);
+    }
+}
+
+pub fn requested(args: &[Vec<u8>]) -> Request {
+    let mut r = Request {
+        item: 0,
+        examples: 0,
+        target: 0,
+        max_error: 0,
+        family: Family::Auto,
+        accurate: false,
+        samples: None,
+        inputs: 0,
+        bounds: 0,
+        probes: None,
+    };
+    if args.len() == 0 {
+        return r;
+    }
+    for i in 0..args.len() {
+        if i % 2 == 0 {
+            take(&args, i, &mut r);
+            tune(&args, i, &mut r);
+        }
+    }
+    r
+}
+
+pub fn put_target(args: &[Vec<u8>], r: &Request, b: &mut Buffer) {
+    if r.target != 0 {
+        if r.target < args.len() {
+            b.text(&args[r.target]);
+        }
+    } else if r.item != 0 {
+        if r.item < args.len() {
+            b.text(&args[r.item]);
+        }
+        b.text("_learned");
+    } else {
+        b.text("model::predict");
+    }
+}

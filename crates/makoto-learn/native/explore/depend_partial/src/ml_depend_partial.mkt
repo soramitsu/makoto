@@ -1,0 +1,320 @@
+use ml_depend_centred::{centred, complete};
+use ml_exp::exp;
+use ml_infer::{Alternative, Effect, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_tail::{put, student};
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_cells::{read_column, write_column};
+use ml_matrix_parts::{beside, take_rows};
+use ml_normal::sf_quantile;
+use ml_qr::{Qr, factor_pivoted, multiply, multiply_transposed};
+use ml_real::{INFINITY, NAN};
+use ml_stats_rank::{Ties, ranks};
+use ml_sum::Pair;
+use ml_vec::{filled, row_fits};
+use ml_vector::{add_scaled, all_finite, dot, norm, scale};
+
+/// `2^-52`.
+const ROUNDING: f64 = 2.220446049250313e-16;
+
+/// `2^-100`, the square of the least share of `u` that counts as a residual.
+const NOTHING: f64 = 7.888609052210118e-31;
+
+/// The columns of a table with the mean 0 and the length 1. A constant column stays 0.
+fn unit_columns(x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let c = centred(&x)?;
+    let mut z = copied(&c.z)?;
+    let mut w = filled(z.rows, 0.0)?;
+    if !is_valid(&z) {
+        return Err(Error::Shape);
+    }
+    let (n, p) = (z.rows, z.cols);
+    for j in 0..p
+        invariant z.data.len() == n * p
+        invariant w.len() == n
+    {
+        read_column(&z.data, n, p, j, &mut w);
+        let size = norm(&w);
+        if size > 0.0 {
+            scale(1.0 / size, &mut w);
+            write_column(&mut z.data, n, p, j, &w);
+        }
+    }
+    Ok(z)
+}
+
+fn clear_rows(a: &mut [f64], rows: usize, cols: usize, count: usize)
+    requires a.len() == rows * cols
+    ensures a.len() == old(a).len()
+{
+    for i in 0..rows
+        invariant a.len() == rows * cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        if i < count {
+            scale(0.0, &mut a[i * cols..i * cols + cols]);
+        }
+    }
+}
+
+/// Take the first `rank` columns of `Q` out of the columns of `b`.
+fn without(f: &Qr, rank: usize, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut c = multiply_transposed(&f, &b)?;
+    if !is_valid(&c) {
+        return Err(Error::Shape);
+    }
+    let (rows, cols) = (c.rows, c.cols);
+    clear_rows(&mut c.data, rows, cols, rank);
+    multiply(&f, &c)
+}
+
+/// The two variables and what is left of them.
+struct Left {
+    x: Vec<f64>,
+    u: Vec<f64>,
+    v: Vec<f64>,
+    /// The columns of the other variables that do not follow from each other.
+    rank: usize,
+}
+
+fn column(m: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(m.rows, 0.0)?;
+    if !is_valid(&m) || j >= m.cols {
+        return Err(Error::Shape);
+    }
+    read_column(&m.data, m.rows, m.cols, j, &mut out);
+    Ok(out)
+}
+
+fn two_columns(xs: &[f64], ys: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut m = zeros(n, 2)?;
+    write_column(&mut m.data, n, 2, 0, &xs);
+    write_column(&mut m.data, n, 2, 1, &ys);
+    Ok(m)
+}
+
+fn left(xs: &[f64], ys: &[f64], given: &Matrix) -> Result<Left, Error>
+    uses alloc
+{
+    let n = xs.len();
+    let pair = two_columns(&xs, &ys)?;
+    if given.rows != n || !is_valid(&given) {
+        return Err(Error::Shape);
+    }
+    if n < 3 {
+        return Err(Error::Domain);
+    }
+    let b = unit_columns(&pair)?;
+    let x = column(&b, 0)?;
+    if given.cols == 0 {
+        let u = column(&b, 0)?;
+        let v = column(&b, 1)?;
+        return Ok(Left { x: x, u: u, v: v, rank: 0 });
+    }
+    let z = unit_columns(&given)?;
+    let f = factor_pivoted(&z)?;
+    let rank = ml_qr::rank(&f, ml_linalg::rank_tolerance(n, z.cols))?;
+    // The second time takes out what rounding left of the first.
+    let once = without(&f, rank, &b)?;
+    let twice = without(&f, rank, &once)?;
+    let u = column(&twice, 0)?;
+    let v = column(&twice, 1)?;
+    Ok(Left { x: x, u: u, v: v, rank: rank })
+}
+
+/// `1 - r^2`: the square of what is left of `v` after `u`, over that of `v`.
+fn unexplained(u: &[f64], v: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut e = ml_vec::copied(&v)?;
+    if e.len() != u.len() || v.len() != u.len() {
+        return Err(Error::Shape);
+    }
+    let uu = dot(&u, &u);
+    add_scaled(-(dot(&u, &v) / uu), &u, &mut e);
+    // The rest of the projection that rounding left.
+    let more = dot(&u, &e) / uu;
+    add_scaled(-more, &u, &mut e);
+    let rest = dot(&e, &e) / dot(&v, &v);
+    Ok(if rest > NOTHING { rest } else { 0.0 })
+}
+
+fn held(x: f64) -> f64 {
+    if x > 1.0 { 1.0 } else { if x < -1.0 { -1.0 } else { x } }
+}
+
+/// `tanh(atanh(r) + s / 2)`, which is `(a e^s - b) / (a e^s + b)` for `a = 1 + r` and `b = 1 - r`.
+/// `rest` is the product of `a` and `b`.
+fn moved(r: f64, rest: f64, s: f64) -> f64 {
+    let far = 1.0 + f64_abs(r);
+    let near = rest / far;
+    let a = if r >= 0.0 { far } else { near };
+    let b = if r >= 0.0 { near } else { far };
+    let e = exp(s);
+    if !(e < INFINITY) {
+        return 1.0;
+    }
+    held((a * e - b) / (a * e + b))
+}
+
+fn put_interval(t: &mut Test, r: f64, rest: f64, df: usize, o: Options) {
+    t.low = -1.0;
+    t.high = 1.0;
+    if df < 2 {
+        return;
+    }
+    let s = 2.0 * sf_quantile(left_out(o)) / f64_sqrt((df - 1) as% f64);
+    let low = if rest > 0.0 { moved(r, rest, -s) } else { r };
+    let high = if rest > 0.0 { moved(r, rest, s) } else { r };
+    match o.alternative {
+        Alternative::TwoSided => {
+            t.low = low;
+            t.high = high;
+        }
+        Alternative::Greater => {
+            t.low = low;
+        }
+        Alternative::Less => {
+            t.high = high;
+        }
+    }
+}
+
+fn plain(x: f64) -> Pair {
+    Pair { hi: x, lo: 0.0 }
+}
+
+pub fn from_coefficient(r: f64, rest: f64, n: usize, k: usize, o: Options) -> Result<Test, Error> {
+    let mut own = options();
+    own.alternative = o.alternative;
+    own.level = o.level;
+    check_options(own)?;
+    if !(r >= -1.0 && r <= 1.0 && rest >= 0.0 && rest <= 1.0) {
+        return Err(Error::Domain);
+    }
+    if n < 3 || k > n - 3 {
+        return Err(Error::Domain);
+    }
+    let df = n - 2 - k;
+    let free = df as% f64;
+    let mut t = blank(Kind::PartialCorrelation, own);
+    t.reference = Reference::Student;
+    t.effect_kind = Effect::PartialCorrelation;
+    t.effect = r + 0.0;
+    t.estimate = t.effect;
+    t.df = free;
+    t.first = n;
+    t.statistic = if rest > 0.0 {
+        r * f64_sqrt(free / rest) + 0.0
+    } else {
+        if r > 0.0 { INFINITY } else { -INFINITY }
+    };
+    put(&mut t, student(plain(r), plain(rest / free), plain(free), o.alternative));
+    put_interval(&mut t, r, rest, df, own);
+    Ok(t)
+}
+
+/// The test, and the semi-partial coefficient.
+struct Both {
+    test: Test,
+    semi: f64,
+}
+
+fn both(xs: &[f64], ys: &[f64], given: &Matrix, o: Options) -> Result<Both, Error>
+    uses alloc
+{
+    let l = left(&xs, &ys, &given)?;
+    if l.u.len() != l.v.len() || l.x.len() != l.u.len() {
+        return Err(Error::Shape);
+    }
+    let a = norm(&l.u);
+    let b = norm(&l.v);
+    let least = xs.len() as% f64 * ROUNDING;
+    if !(a > least && b > least) {
+        return Err(Error::Domain);
+    }
+    let r = held(dot(&l.u, &l.v) / a / b);
+    let rest = unexplained(&l.u, &l.v)?;
+    let t = from_coefficient(r, if rest > 1.0 { 1.0 } else { rest }, xs.len(), l.rank, o)?;
+    Ok(Both { test: t, semi: held(dot(&l.u, &l.v) / b / norm(&l.x)) })
+}
+
+pub fn partial_test(xs: &[f64], ys: &[f64], given: &Matrix, o: Options) -> Result<Test, Error> {
+    let b = both(&xs, &ys, &given, o)?;
+    Ok(b.test)
+}
+
+pub fn semipartial_test(xs: &[f64], ys: &[f64], given: &Matrix, o: Options) -> Result<Test, Error> {
+    let b = both(&xs, &ys, &given, o)?;
+    let mut t = b.test;
+    t.kind = Kind::SemipartialCorrelation;
+    t.effect_kind = Effect::SemipartialCorrelation;
+    t.effect = b.semi + 0.0;
+    t.estimate = t.effect;
+    t.low = NAN;
+    t.high = NAN;
+    Ok(t)
+}
+
+fn ranked(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut out = zeros(m.rows, m.cols)?;
+    let mut w = filled(m.rows, 0.0)?;
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let (n, p) = (m.rows, m.cols);
+    for j in 0..p
+        invariant out.data.len() == n * p
+        invariant w.len() == n
+        invariant m.data.len() == n * p
+    {
+        read_column(&m.data, n, p, j, &mut w);
+        let v = ranks(&w, Ties::Average)?;
+        write_column(&mut out.data, n, p, j, &v);
+    }
+    Ok(out)
+}
+
+pub fn partial_rank_test(xs: &[f64], ys: &[f64], given: &Matrix, o: Options) -> Result<
+    Test,
+    Error,
+> {
+    let u = ranks(&xs, Ties::Average)?;
+    let v = ranks(&ys, Ties::Average)?;
+    if !all_finite(&given.data) {
+        return Err(Error::Domain);
+    }
+    let z = ranked(&given)?;
+    partial_test(&u, &v, &z, o)
+}
+
+pub fn partial_test_present(xs: &[f64], ys: &[f64], given: &Matrix, o: Options) -> Result<
+    Test,
+    Error,
+> {
+    let pair = two_columns(&xs, &ys)?;
+    let all = beside(&pair, &given)?;
+    let kept = complete(&all)?;
+    let a = take_rows(&pair, &kept)?;
+    let z = take_rows(&given, &kept)?;
+    let u = column(&a, 0)?;
+    let v = column(&a, 1)?;
+    let mut t = partial_test(&u, &v, &z, o)?;
+    t.missing = xs.len() -% kept.len();
+    Ok(t)
+}

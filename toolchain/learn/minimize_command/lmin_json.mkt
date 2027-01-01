@@ -1,0 +1,104 @@
+// Files with candidate rows or saved measurements, read as the documents of
+// cert_json. The positions of a syntax error are the ones that the command
+// has always reported.
+//
+// Interface
+//   unsigned(d, n)           an unsigned 64-bit number, or None
+//   signed(d, n)             a signed 64-bit number, or None
+//   put_value(out, d, n)     one value with its members in the order of their
+//                            names, of repeated ones only the last
+//   put_list(out, texts)     a JSON array of strings
+//   rows(path, d, problem)   the array in a file of candidates, or NONE
+//   problem_of(code)         the words of an error of the system
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::kind;
+
+const MOST_BYTES: usize = 16777216;
+const MOST_ROWS: usize = 4096;
+const DEPTH: usize = 1024;
+
+// A number that is no signed 64-bit integer keeps its text. It has only
+// digits exactly if it is an unsigned one.
+pub fn unsigned(d: &Doc, n: usize) -> Option<u64> uses alloc {
+    if n == NONE { return None; }
+    if kind(&d,n) == cert_value::INTEGER {
+        let v = cert_value::value(&d,n);
+        if v < 0 { return None; }
+        return Some(v as u64);
+    }
+    if kind(&d,n) != cert_value::FLOAT { return None; }
+    let digits = cert_value::text(&d,n);
+    std::decimal::parse_u64(&digits)
+}
+
+pub fn signed(d: &Doc, n: usize) -> Option<i64> {
+    if n == NONE || kind(&d,n) != cert_value::INTEGER { return None; }
+    Some(cert_value::value(&d,n))
+}
+
+fn write(out: &mut Vec<u8>, d: &Doc, n: usize, depth: usize) uses alloc decreases depth {
+    assert depth > 0;
+    let k = kind(&d,n);
+    if k == cert_value::FLOAT { let digits = cert_value::text(&d,n); put(&mut out,&digits); return; }
+    if k != cert_value::ARRAY && k != cert_value::TABLE { cert_value::put_canonical(&mut out,&d,n); return; }
+    let list = k == cert_value::ARRAY;
+    if list { put(&mut out,b"["); } else { put(&mut out,b"{"); }
+    let all = cert_value::last_members(&d,n);
+    for i in 0usize..all.len() {
+        if i > 0 { put(&mut out,b","); }
+        if !list {
+            let name = cert_value::key(&d,all[i]);
+            diag::put_json_string(&mut out,&name);
+            put(&mut out,b":");
+        }
+        write(&mut out,&d,all[i],depth-1);
+    }
+    if list { put(&mut out,b"]"); } else { put(&mut out,b"}"); }
+}
+
+pub fn put_value(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc { write(&mut out,&d,n,DEPTH); }
+
+pub fn put_list(out: &mut Vec<u8>, texts: &List) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..cert_text::entries(&texts) {
+        if i > 0 { put(&mut out,b","); }
+        let words = cert_text::entry(&texts,i);
+        diag::put_json_string(&mut out,&words);
+    }
+    put(&mut out,b"]");
+}
+
+pub fn problem_of(code: i64) -> Vec<u8> uses alloc,env {
+    let words = host::message(code);
+    if words.len() > 0 { return words; }
+    cert_text::copy(b"the file cannot be read")
+}
+
+pub fn rows(path: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let raw = match std::fs::read(&path,MOST_BYTES) {
+        Ok(data) => data,
+        Err(e) => {
+            if e == -27 { put(&mut problem,b"--inputs exceeds 16 MiB"); return NONE; }
+            let words = problem_of(e);
+            let why = fill(b"cannot read {}: {}",&path,&words,b"");
+            put(&mut problem,&why);
+            return NONE;
+        },
+    };
+    let mut words: Vec<u8> = vec_new();
+    let root = cert_json::any(&raw,&mut d,&mut words);
+    if words.len() > 0 {
+        put(&mut problem,b"invalid --inputs JSON: ");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    if kind(&d,root) != cert_value::ARRAY || cert_value::size(&d,root) < 2 || cert_value::size(&d,root) > MOST_ROWS {
+        put(&mut problem,b"expected 2..=4096 dynamic input rows");
+        return NONE;
+    }
+    root
+}

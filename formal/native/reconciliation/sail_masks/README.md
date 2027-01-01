@@ -22,7 +22,7 @@ An optional first argument selects a frozen executable.
   report includes the EXT sites and the match counts.
 - `ext JSON` checks the 128-bit EXT fields and emits the destination
   and source byte selections in descending destination order. The
-  [independent comparison](../isa_crosscheck.py) uses Z3 to check these
+  [runtime observer](../runtime_observer) uses Z3 to check these
   selections against the machine-state expressions.
 
 A successful table comparison establishes the selector and slice data.

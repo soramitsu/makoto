@@ -1,0 +1,448 @@
+mod ml_buffer;
+mod ml_charts;
+mod ml_charts_calendar;
+mod ml_charts_columns;
+mod ml_charts_correlations;
+mod ml_charts_data;
+mod ml_charts_density;
+mod ml_charts_missing;
+mod ml_charts_page;
+mod ml_charts_parallel;
+mod ml_charts_record;
+mod ml_charts_ridges;
+mod ml_charts_rules;
+mod ml_charts_samples;
+mod ml_charts_scatters;
+mod ml_charts_spread;
+mod ml_charts_text;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_font_face;
+mod ml_plot;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_table;
+mod ml_table_encode;
+mod ml_text;
+mod ml_texts;
+mod ml_trig;
+mod ml_vec;
+mod tables;
+mod views;
+
+use ml_buffer::Buffer;
+use ml_charts_columns::{Role, levels_of, numbers_of, role_of};
+use ml_charts_record::{record_codes, record_layout, record_numbers, save_figure, save_text};
+use ml_charts_rules::{faults, total};
+use ml_charts_samples::{Look, look};
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::argument;
+use ml_plot::Figure;
+use ml_plot_theme::Theme;
+use ml_table::{Table, booleans, integers, masked, reals, texts};
+use ml_texts::{Texts, append, none, readable};
+use tables::{HARD, hard_table, random_table};
+use views::{VIEWS, may_refuse, view};
+
+/// How many random tables there are, each with one random chart.
+const TRIALS: usize = 600;
+
+/// Draw every chart of the hard tables into the folder that argument 1 names, and lay out those of the random tables.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let read = columns(&mut r);
+    if let Err(e) = read {
+        return stop(e);
+    }
+    let mut layout = Buffer::new();
+    let mut data = Buffer::new();
+    let mut inputs = Buffer::new();
+    print_uint(HARD as u64);
+    print_str(" hard tables with ");
+    print_uint(VIEWS as u64);
+    print_str(" charts each, and ");
+    print_uint(TRIALS as u64);
+    print_str(" random tables with one");
+    println();
+    for k in 0..HARD {
+        let noted = note_table(&mut inputs, k);
+        if let Err(e) = noted {
+            return stop(e);
+        }
+        for v in 0..VIEWS {
+            let done = hard(&folder, k, v, &mut layout, &mut data);
+            match done {
+                Ok(good) => r.expect("a chart of a hard table is drawn or refused", good),
+                Err(e) => {
+                    name(k, v);
+                    stop(e);
+                    r.expect("a chart of a hard table is drawn or refused", false);
+                }
+            }
+        }
+    }
+    let mut refused: usize = 0;
+    for k in 0..TRIALS {
+        let done = attempt(k, &mut layout);
+        match done {
+            Ok(o) => {
+                r.expect("a random chart keeps its rules", o.bad == 0);
+                if o.refused {
+                    refused = refused +% 1;
+                }
+            }
+            Err(e) => {
+                print_str("random table ");
+                print_uint(k as u64);
+                print_str(": ");
+                stop(e);
+                r.expect("a random chart is drawn", false);
+            }
+        }
+    }
+    print_uint(refused as u64);
+    print_str(" random charts refused for the kinds of their columns");
+    println();
+    let first = keep(&folder, "layout.txt", layout);
+    if let Err(e) = first {
+        return stop(e);
+    }
+    let second = keep(&folder, "data.txt", data);
+    if let Err(e) = second {
+        return stop(e);
+    }
+    let third = keep(&folder, "inputs.txt", inputs);
+    if let Err(e) = third {
+        return stop(e);
+    }
+    r.finish()
+}
+
+/// The columns of hard table `k`: `n` and the position with its numbers, and `l` and the position with its levels.
+fn note_table(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let t = hard_table(k)?;
+    b.text("figure ");
+    b.uint(20 *% k as u64);
+    b.byte(10);
+    for j in 0..t.columns.len() {
+        note_column(&mut b, &t, j)?;
+    }
+    Ok(())
+}
+
+fn note_column(b: &mut Buffer, t: &Table, j: usize) -> Result<(), Error>
+    uses alloc
+{
+    if j >= t.columns.len() {
+        return Ok(());
+    }
+    let role = role_of(&t.columns[j]);
+    let is_category = match role {
+        Role::Category => true,
+        _ => false,
+    };
+    let mut c = Buffer::new();
+    c.byte(if is_category { 108 } else { 110 });
+    c.uint(j as u64);
+    let own = c.finish()?;
+    if is_category {
+        let l = levels_of(&t.columns[j])?;
+        record_codes(&mut b, &own, &l.codes);
+    } else {
+        let x = numbers_of(&t.columns[j])?;
+        record_numbers(&mut b, &own, &x.values);
+    }
+    Ok(())
+}
+
+fn name(k: usize, v: usize)
+    uses io
+{
+    print_str("hard table ");
+    print_uint(k as u64);
+    print_str(", chart ");
+    print_uint(v as u64);
+    print_str(": ");
+}
+
+fn keep(folder: &[u8], name: &[u8], b: Buffer) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    save_text(&folder, &name, &text)
+}
+
+/// Draw chart `v` of hard table `k` as figure `20 k + v`. Whether it keeps the rules, or may be refused and is.
+fn hard(folder: &[u8], k: usize, v: usize, layout: &mut Buffer, data: &mut Buffer) -> Result<
+    bool,
+    Error,
+>
+    uses io, fs, alloc
+{
+    let t = hard_table(k)?;
+    let y: usize = if v == 0 || v == 5 || v == 8 { 0 } else { 2 };
+    let drawn = view(
+        &t,
+        v,
+        if v == 5 || v == 8 { 2 } else { 0 },
+        if t.columns.len() > y { y } else { 0 },
+        1,
+        None,
+    );
+    let refused = may_refuse(&t, v, 0, if t.columns.len() > y { y } else { 0 })
+        || t.columns.len() < 3 && (v == 3 || v == 5 || v == 8);
+    let f = match drawn {
+        Ok(f) => f,
+        Err(e) => {
+            if e == Error::Domain && refused {
+                return Ok(true);
+            }
+            return Err(e);
+        }
+    };
+    let bad = save_figure(&folder, 20 *% k +% v, &f, &mut layout, &mut data)?;
+    if bad > 0 {
+        name(k, v);
+        print_uint(bad as u64);
+        print_str(" broken rules");
+        println();
+    }
+    Ok(bad == 0)
+}
+
+#[derive(Copy)]
+struct Outcome {
+    refused: bool,
+    bad: usize,
+}
+
+/// Lay out a random chart of random table `k` and record it with a number from 10000 on.
+fn attempt(k: usize, layout: &mut Buffer) -> Result<Outcome, Error>
+    uses io, alloc
+{
+    let t = random_table(k)?;
+    let l: Look = look(k);
+    let n = t.columns.len();
+    if n == 0 {
+        return Err(Error::Shape);
+    }
+    let v = l.choice % VIEWS;
+    let x = l.choice / 12 % n;
+    let y = l.choice / 5 % n;
+    let z = l.choice / 7 % n;
+    let own: Option<Theme> = if l.choice % 2 == 0 { Some(l.theme) } else { None };
+    let mut drawn = view(&t, v, x, y, z, own);
+    // A chart that must know its layout to be made finds out itself that the page has no room.
+    let is_small = match drawn {
+        Ok(_) => false,
+        Err(e) => e == Error::Limit,
+    };
+    if is_small {
+        print_str("random table ");
+        print_uint(k as u64);
+        print_str(" gets a larger page");
+        println();
+        let mut wide = l.theme;
+        wide.width = 1.4 * wide.width;
+        wide.height = 1.6 * wide.height;
+        drawn = view(&t, v, x, y, z, Some(wide));
+    }
+    let mut f = match drawn {
+        Ok(f) => f,
+        Err(e) => {
+            if e == Error::Domain && may_refuse(&t, v, x, y) {
+                return Ok(Outcome { refused: true, bad: 0 });
+            }
+            print_str("chart ");
+            print_uint(v as u64);
+            print_str(" of ");
+            print_uint(t.rows as u64);
+            print_str(" rows: ");
+            return Err(e);
+        }
+    };
+    let first = f.drawn();
+    if let Err(e) = first {
+        if e == Error::Limit {
+            // The page has no room for the texts and the panels. A larger one must do.
+            print_str("random table ");
+            print_uint(k as u64);
+            print_str(" gets a larger page");
+            println();
+            let mut wide = f.theme;
+            wide.width = 1.4 * wide.width;
+            wide.height = 1.6 * wide.height;
+            f = view(&t, v, x, y, z, Some(wide))?;
+        }
+    }
+    let d = f.drawn()?;
+    let found = faults(&d, f.theme.width, f.theme.height)?;
+    let bad = total(found);
+    if bad > 0 {
+        print_str("random table ");
+        print_uint(k as u64);
+        print_str(", chart ");
+        print_uint(v as u64);
+        print_str(" breaks ");
+        print_uint(bad as u64);
+        print_str(" rules");
+        println();
+    }
+    record_layout(&mut layout, &d, 10000 +% k, &f)?;
+    Ok(Outcome { refused: false, bad: bad })
+}
+
+fn is_role(a: Role, b: Role) -> bool {
+    match a {
+        Role::Number => match b {
+            Role::Number => true,
+            _ => false,
+        },
+        Role::Date => match b {
+            Role::Date => true,
+            _ => false,
+        },
+        Role::Category => match b {
+            Role::Category => true,
+            _ => false,
+        },
+    }
+}
+
+/// What becomes of columns whose cells are known.
+fn columns(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let keep = [true, true, false, true, true];
+    let mut a: Vec<f64> = vec_new();
+    let mut b: Vec<i64> = vec_new();
+    let mut c: Vec<bool> = vec_new();
+    for i in 0..5usize {
+        ml_vec::push(&mut a, 2.5 * i as% f64)?;
+        ml_vec::push(&mut b, 7 -% i as% i64)?;
+        ml_vec::push(&mut c, i == 3)?;
+    }
+    let real = masked(reals("real", a)?, &keep)?;
+    let whole = masked(integers("whole", b)?, &keep)?;
+    let truth = masked(booleans("truth", c)?, &keep)?;
+    let days = texts("dates", some_days()?)?;
+    let dates = masked(days, &keep)?;
+    let others = texts("words", some_words()?)?;
+    let words = masked(others, &keep)?;
+    r.expect("reals are numbers", is_role(role_of(&real), Role::Number));
+    r.expect("integers are numbers", is_role(role_of(&whole), Role::Number));
+    r.expect("truth values are a category", is_role(role_of(&truth), Role::Category));
+    r.expect(
+        "texts of days are dates, but for a missing one",
+        is_role(role_of(&dates), Role::Date),
+    );
+    r.expect("other texts are a category", is_role(role_of(&words), Role::Category));
+    let x = numbers_of(&real)?;
+    let own1 = [0.0, 2.5, NONE, 7.5, 10.0];
+    r.expect("numbers keep their values and gaps", equal(&x.values, &own1));
+    let y = numbers_of(&whole)?;
+    let own2 = [7.0, 6.0, NONE, 4.0, 3.0];
+    r.expect("integers become numbers", equal(&y.values, &own2));
+    let z = numbers_of(&dates)?;
+    let own3 = [19782.0, 1.0, NONE, 10957.5, -1.0];
+    r.expect("days become numbers", equal(&z.values, &own3) && z.dates);
+    let refused = numbers_of(&words);
+    let is_domain = match refused {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("words are no numbers", is_domain);
+    let l = levels_of(&words)?;
+    let own4: [usize; 5] = [1, 0, 2, 1, 0];
+    r.expect("words become levels in byte order", same(&l.codes, &own4) && l.missing == 1);
+    let m = levels_of(&whole)?;
+    let own5: [usize; 5] = [3, 2, 4, 1, 0];
+    r.expect("numbers become levels in their order", same(&m.codes, &own5) && m.missing == 1);
+    let t = levels_of(&truth)?;
+    let own6: [usize; 5] = [0, 0, 2, 1, 0];
+    r.expect("truth values become two levels", same(&t.codes, &own6) && t.names.len() == 2);
+    Ok(())
+}
+
+/// Five days, of which the third is none.
+fn some_days() -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t: Texts = none();
+    append(&mut t, "2024-02-29")?;
+    append(&mut t, "1970-01-02")?;
+    append(&mut t, "no day")?;
+    append(&mut t, "2000-01-01T12:00")?;
+    append(&mut t, "1969-12-31")?;
+    Ok(t)
+}
+
+fn some_words() -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t: Texts = none();
+    append(&mut t, "b_c")?;
+    append(&mut t, "a")?;
+    append(&mut t, "z")?;
+    append(&mut t, "b_c")?;
+    append(&mut t, "a")?;
+    Ok(t)
+}
+
+const NONE: f64 = 0.0 / 0.0;
+
+fn equal(xs: &[f64], ys: &[f64]) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    for i in 0..xs.len() {
+        if i < ys.len() && xs[i] != ys[i] && (xs[i] == xs[i] || ys[i] == ys[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same(xs: &[usize], ys: &[usize]) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    for i in 0..xs.len() {
+        if i < ys.len() && xs[i] != ys[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

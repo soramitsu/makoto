@@ -1,0 +1,403 @@
+// The flow state at a program point: definite initialization (ch. 03
+// section 3) with the drop, variant and range facts of section 6.3. This is
+// the validator's own reading of those rules and shares no code with the
+// front end or the obligations.
+use core_types::append;
+use core_types::append_byte;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+
+// A place or a prefix of one: its root, the projection list in the image
+// and the number of projections that count.
+#[derive(Copy)]
+pub struct Path { pub local: u64, pub proj: u64, pub n: u64 }
+
+// Facts about places in the order they were learned, four numbers each: a
+// path and one value. Only the first `n` facts hold.
+pub struct Facts { cells: Vec<u64>, n: usize }
+
+pub struct State {
+    // Whether control reaches this point at all.
+    pub live: bool,
+    // Definitely initialized on every path, apart from the holes.
+    pub whole: Vec<u8>,
+    // Some part is initialized on some path.
+    pub maybe: Vec<u8>,
+    // Places a Drop may have left uninitialized. The value is one when the
+    // hole is on every path; only then may an owner be replaced.
+    pub holes: Facts,
+    // The variant a dominating VariantCheck found at a place.
+    pub variants: Facts,
+    // The checked indices and range ends of a Vec whose length has not
+    // changed since the check that bound them.
+    pub lens: Facts,
+}
+
+pub fn path(p: &Image, place: u64) -> Path {
+    let proj = get(&p,place,PLACE_PROJ);
+    Path { local: get(&p,place,PLACE_LOCAL), proj: proj, n: len(&p,proj) as u64 }
+}
+
+pub fn prefix(q: Path, n: usize) -> Path { Path { local: q.local, proj: q.proj, n: n as u64 } }
+pub fn root(l: u64) -> Path { Path { local: l, proj: 0, n: 0 } }
+
+fn step(p: &Image, q: Path, i: usize) -> u64 { item(&p,q.proj,i) }
+
+fn same_step(p: &Image, a: u64, b: u64) -> bool {
+    if tag(&p,a) != tag(&p,b) { return false; }
+    if tag(&p,a) == PROJ_DEREF { return true; }
+    let x = payload(&p,a);
+    let y = payload(&p,b);
+    if tag(&p,a) != PROJ_RANGE { return x == y; }
+    get(&p,x,PROJRANGE_0) == get(&p,y,PROJRANGE_0) && get(&p,x,PROJRANGE_1) == get(&p,y,PROJRANGE_1)
+}
+
+// Whether a is b or a prefix of it.
+pub fn is_prefix(p: &Image, a: Path, b: Path) -> bool {
+    if a.local != b.local || a.n > b.n { return false; }
+    for i in 0usize..a.n as usize { if !same_step(&p,step(&p,a,i),step(&p,b,i)) { return false; } }
+    true
+}
+
+pub fn same_path(p: &Image, a: Path, b: Path) -> bool { a.n == b.n && is_prefix(&p,a,b) }
+
+// Fields and variants tell two paths apart when they differ. Two index or
+// range steps may name the same element, whatever locals they use.
+fn apart(p: &Image, a: u64, b: u64) -> bool {
+    let k = tag(&p,a);
+    k == tag(&p,b) && (k == PROJ_FIELD || k == PROJ_VARIANT) && payload(&p,a) != payload(&p,b)
+}
+
+// Whether b may be a or lie below it in some run.
+pub fn may_contain(p: &Image, a: Path, b: Path) -> bool {
+    if a.local != b.local || a.n > b.n { return false; }
+    for i in 0usize..a.n as usize { if apart(&p,step(&p,a,i),step(&p,b,i)) { return false; } }
+    true
+}
+
+pub const DISJOINT: usize = 0;
+// Two index or range steps of one container: disjoint only at run time,
+// which is an obligation (ch. 04 section 9.3).
+pub const DYNAMIC: usize = 1;
+pub const NESTED: usize = 2;
+
+// How two paths relate at the first step where they differ.
+pub fn relation(p: &Image, a: Path, b: Path) -> usize {
+    if a.local != b.local { return DISJOINT; }
+    let n = if a.n < b.n { a.n } else { b.n };
+    for i in 0usize..n as usize {
+        let x = step(&p,a,i);
+        let y = step(&p,b,i);
+        if same_step(&p,x,y) { continue; }
+        if apart(&p,x,y) { return DISJOINT; }
+        let j = tag(&p,x);
+        let k = tag(&p,y);
+        if (j == PROJ_INDEX || j == PROJ_RANGE) && (k == PROJ_INDEX || k == PROJ_RANGE) { return DYNAMIC; }
+        return NESTED;
+    }
+    NESTED
+}
+
+fn mentions(p: &Image, q: Path, l: u64) -> bool {
+    for i in 0usize..q.n as usize {
+        let s = step(&p,q,i);
+        let v = payload(&p,s);
+        if tag(&p,s) == PROJ_INDEX && v == l { return true; }
+        if tag(&p,s) == PROJ_RANGE && (get(&p,v,PROJRANGE_0) == l || get(&p,v,PROJRANGE_1) == l) { return true; }
+    }
+    false
+}
+
+// ---- Facts -----------------------------------------------------------------
+
+pub fn no_facts() -> Facts uses alloc { Facts { cells: vec_new(), n: 0 } }
+
+pub fn count(f: &Facts) -> usize { f.n }
+pub fn fact_path(f: &Facts, i: usize) -> Path { Path { local: f.cells[i*4], proj: f.cells[i*4+1], n: f.cells[i*4+2] } }
+pub fn fact_value(f: &Facts, i: usize) -> u64 { f.cells[i*4+3] }
+
+fn put_cell(f: &mut Facts, at: usize, value: u64) uses alloc {
+    if at == f.cells.len() { append(&mut f.cells,value); } else { f.cells[at] = value; }
+}
+
+fn store_fact(f: &mut Facts, i: usize, q: Path, value: u64) uses alloc {
+    put_cell(&mut f,i*4,q.local);
+    put_cell(&mut f,i*4+1,q.proj);
+    put_cell(&mut f,i*4+2,q.n);
+    put_cell(&mut f,i*4+3,value);
+}
+
+pub fn learn(f: &mut Facts, q: Path, value: u64) uses alloc {
+    let at = f.n;
+    store_fact(&mut f,at,q,value);
+    f.n += 1;
+}
+
+pub fn holds(p: &Image, f: &Facts, q: Path, value: u64) -> bool {
+    for i in 0usize..f.n { if fact_value(&f,i) == value && same_path(&p,fact_path(&f,i),q) { return true; } }
+    false
+}
+
+// The position of the first fact about exactly this path, or the count.
+pub fn find_path(p: &Image, f: &Facts, q: Path) -> usize {
+    for i in 0usize..f.n { if same_path(&p,fact_path(&f,i),q) { return i; } }
+    f.n
+}
+
+pub fn forget_at(f: &mut Facts, at: usize) uses alloc {
+    for i in at+1..f.n {
+        let q = fact_path(&f,i);
+        let value = fact_value(&f,i);
+        store_fact(&mut f,i-1,q,value);
+    }
+    f.n -= 1;
+}
+
+const ABOUT_LOCAL: usize = 0;
+const BELOW: usize = 1;
+const CONTENT: usize = 2;
+
+// Keep the facts that a change does not touch: everything about local
+// `value` (ABOUT_LOCAL), every path with prefix q (BELOW), or every path
+// that may be q or lie below it (CONTENT). With `keep` a path as long as q
+// survives.
+fn retain(p: &Image, f: &mut Facts, rule: usize, q: Path, keep: bool, value: u64) uses alloc {
+    let mut to = 0usize;
+    for i in 0usize..f.n {
+        let at = fact_path(&f,i);
+        let v = fact_value(&f,i);
+        let mut gone = false;
+        if rule == ABOUT_LOCAL { gone = at.local == value || mentions(&p,at,value); }
+        if rule == BELOW { gone = is_prefix(&p,q,at); }
+        if rule == CONTENT { gone = may_contain(&p,q,at) && !(keep && at.n == q.n); }
+        if gone { continue; }
+        if to < i { store_fact(&mut f,to,at,v); }
+        to += 1;
+    }
+    f.n = to;
+}
+
+fn copy_facts(f: &Facts) -> Facts uses alloc {
+    let mut out = no_facts();
+    for i in 0usize..f.n { learn(&mut out,fact_path(&f,i),fact_value(&f,i)); }
+    out
+}
+
+fn assign_facts(to: &mut Facts, from: &Facts) uses alloc {
+    to.n = 0;
+    for i in 0usize..from.n { learn(&mut to,fact_path(&from,i),fact_value(&from,i)); }
+}
+
+fn same_facts(p: &Image, a: &Facts, b: &Facts) -> bool {
+    if a.n != b.n { return false; }
+    for i in 0usize..a.n { if fact_value(&a,i) != fact_value(&b,i) || !same_path(&p,fact_path(&a,i),fact_path(&b,i)) { return false; } }
+    true
+}
+
+// ---- States ----------------------------------------------------------------
+
+pub fn new_state(locals: usize, params: usize) -> State uses alloc {
+    let holes = no_facts();
+    let variants = no_facts();
+    let lens = no_facts();
+    let mut out = State { live: true, whole: vec_new(), maybe: vec_new(), holes: holes, variants: variants, lens: lens };
+    for i in 0usize..locals {
+        let one = if i < params { 1u8 } else { 0u8 };
+        append_byte(&mut out.whole,one);
+        append_byte(&mut out.maybe,one);
+    }
+    out
+}
+
+pub fn copy_state(s: &State) -> State uses alloc {
+    let holes = copy_facts(&s.holes);
+    let variants = copy_facts(&s.variants);
+    let lens = copy_facts(&s.lens);
+    let mut out = State { live: s.live, whole: vec_new(), maybe: vec_new(), holes: holes, variants: variants, lens: lens };
+    put(&mut out.whole,&s.whole);
+    put(&mut out.maybe,&s.maybe);
+    out
+}
+
+pub fn dead_state(s: &State) -> State uses alloc {
+    let mut out = new_state(s.whole.len(),0);
+    out.live = false;
+    out
+}
+
+pub fn assign_state(to: &mut State, from: &State) uses alloc {
+    to.live = from.live;
+    for i in 0usize..from.whole.len() {
+        to.whole[i] = from.whole[i];
+        to.maybe[i] = from.maybe[i];
+    }
+    assign_facts(&mut to.holes,&from.holes);
+    assign_facts(&mut to.variants,&from.variants);
+    assign_facts(&mut to.lens,&from.lens);
+}
+
+pub fn same_state(p: &Image, a: &State, b: &State) -> bool {
+    if a.live != b.live { return false; }
+    for i in 0usize..a.whole.len() { if a.whole[i] != b.whole[i] || a.maybe[i] != b.maybe[i] { return false; } }
+    same_facts(&p,&a.holes,&b.holes) && same_facts(&p,&a.variants,&b.variants) && same_facts(&p,&a.lens,&b.lens)
+}
+
+pub fn whole(s: &State, l: u64) -> bool { l < s.whole.len() as u64 && s.whole[l as usize] == 1 }
+pub fn maybe(s: &State, l: u64) -> bool { l < s.maybe.len() as u64 && s.maybe[l as usize] == 1 }
+
+// Definitely initialized with no dropped part.
+pub fn full(s: &State, l: u64) -> bool {
+    if !whole(&s,l) { return false; }
+    for i in 0usize..s.holes.n { if fact_path(&s.holes,i).local == l { return false; } }
+    true
+}
+
+// Forget everything about a local and mark it.
+pub fn set_local(p: &Image, s: &mut State, l: u64, init: bool) uses alloc {
+    if l < s.whole.len() as u64 {
+        let one = if init { 1u8 } else { 0u8 };
+        s.whole[l as usize] = one;
+        s.maybe[l as usize] = one;
+    }
+    let none = root(l);
+    let mut to = 0usize;
+    for i in 0usize..s.holes.n {
+        let at = fact_path(&s.holes,i);
+        let v = fact_value(&s.holes,i);
+        if at.local == l { continue; }
+        if to < i { store_fact(&mut s.holes,to,at,v); }
+        to += 1;
+    }
+    s.holes.n = to;
+    retain(&p,&mut s.variants,ABOUT_LOCAL,none,false,l);
+    retain(&p,&mut s.lens,ABOUT_LOCAL,none,false,l);
+    to = 0;
+    for i in 0usize..s.lens.n {
+        let at = fact_path(&s.lens,i);
+        let v = fact_value(&s.lens,i);
+        if v == l { continue; }
+        if to < i { store_fact(&mut s.lens,to,at,v); }
+        to += 1;
+    }
+    s.lens.n = to;
+}
+
+pub fn drop_below(p: &Image, s: &mut State, q: Path) uses alloc { retain(&p,&mut s.holes,BELOW,q,false,0); }
+
+// The place was overwritten, dropped or lent exclusively. With
+// `elements_only` it keeps its own length: a Vec lent at a slice formal.
+// The elements of a lent range do not.
+pub fn clobber(p: &Image, s: &mut State, q: Path, elements_only: bool) uses alloc {
+    let range = q.n > 0 && tag(&p,step(&p,q,q.n as usize-1)) == PROJ_RANGE;
+    let keep = elements_only && !range;
+    retain(&p,&mut s.variants,CONTENT,q,keep,0);
+    retain(&p,&mut s.lens,CONTENT,q,keep,0);
+}
+
+// Join the state of another path into this one.
+pub fn join(p: &Image, s: &mut State, o: &State) uses alloc {
+    if !o.live { return; }
+    if !s.live { assign_state(&mut s,&o); return; }
+    for i in 0usize..s.whole.len() {
+        s.whole[i] = s.whole[i] & o.whole[i];
+        s.maybe[i] = s.maybe[i] | o.maybe[i];
+    }
+    // Possible holes unite, definite holes intersect.
+    let mut holes = no_facts();
+    for i in 0usize..s.holes.n+o.holes.n {
+        let mine = i < s.holes.n;
+        let q = if mine { fact_path(&s.holes,i) } else { fact_path(&o.holes,i-s.holes.n) };
+        let definite = if mine { fact_value(&s.holes,i) } else { fact_value(&o.holes,i-s.holes.n) };
+        if !whole(&s,q.local) || find_path(&p,&holes,q) < holes.n { continue; }
+        let both = definite == 1 && holds(&p,&s.holes,q,1) && holds(&p,&o.holes,q,1);
+        learn(&mut holes,q,if both { 1 } else { 0 });
+    }
+    assign_facts(&mut s.holes,&holes);
+    let mut variants = no_facts();
+    for i in 0usize..s.variants.n {
+        let q = fact_path(&s.variants,i);
+        let v = fact_value(&s.variants,i);
+        if holds(&p,&o.variants,q,v) { learn(&mut variants,q,v); }
+    }
+    assign_facts(&mut s.variants,&variants);
+    let mut lens = no_facts();
+    for i in 0usize..s.lens.n {
+        let q = fact_path(&s.lens,i);
+        let v = fact_value(&s.lens,i);
+        if holds(&p,&o.lens,q,v) { learn(&mut lens,q,v); }
+    }
+    assign_facts(&mut s.lens,&lens);
+}
+
+// ---- Saved states ----------------------------------------------------------
+
+// States kept for the exits and back edges of the enclosing loops. Cells
+// from `top` on are free.
+pub struct Store { cells: Vec<u64>, pub top: usize }
+
+pub fn new_store() -> Store uses alloc { Store { cells: vec_new(), top: 1 } }
+
+fn keep(b: &mut Store, value: u64) uses alloc {
+    while b.cells.len() <= b.top { append(&mut b.cells,0u64); }
+    let at = b.top;
+    b.cells[at] = value;
+    b.top += 1;
+}
+
+fn keep_facts(b: &mut Store, f: &Facts) uses alloc {
+    keep(&mut b,f.n as u64);
+    for i in 0usize..f.n*4 { keep(&mut b,f.cells[i]); }
+}
+
+// Save a state and return its position, or zero for a dead one.
+pub fn save(b: &mut Store, s: &State) -> usize uses alloc {
+    if !s.live { return 0; }
+    let at = b.top;
+    for i in 0usize..s.whole.len() { keep(&mut b,(s.whole[i] + s.maybe[i]*2) as u64); }
+    keep_facts(&mut b,&s.holes);
+    keep_facts(&mut b,&s.variants);
+    keep_facts(&mut b,&s.lens);
+    at
+}
+
+fn load_facts(b: &Store, at: usize) -> Facts uses alloc {
+    let mut out = no_facts();
+    let n = b.cells[at] as usize;
+    for i in 0usize..n*4 { put_cell(&mut out,i,b.cells[at+1+i]); }
+    out.n = n;
+    out
+}
+
+pub fn load(b: &Store, at: usize, locals: usize) -> State uses alloc {
+    let mut out = new_state(locals,0);
+    if at == 0 { out.live = false; return out; }
+    for i in 0usize..locals {
+        let bits = b.cells[at+i];
+        out.whole[i] = (bits & 1) as u8;
+        out.maybe[i] = (bits >> 1) as u8;
+    }
+    let mut next = at+locals;
+    let holes = load_facts(&b,next);
+    next += 1+holes.n*4;
+    let variants = load_facts(&b,next);
+    next += 1+variants.n*4;
+    let lens = load_facts(&b,next);
+    assign_facts(&mut out.holes,&holes);
+    assign_facts(&mut out.variants,&variants);
+    assign_facts(&mut out.lens,&lens);
+    out
+}

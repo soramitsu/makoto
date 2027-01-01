@@ -2,24 +2,16 @@
 //! is fixed before trying bodies, just like an existing sealed target.
 use super::{numeric::Numeric, options::Task, Fit, Options, WorkDir};
 use makoto_base::{FileId, Span};
-use makoto_core::{IntTy, QName};
+use makoto_core::QName;
 use makoto_syntax::ast::{BinaryOp, ClauseKind, ExprKind, FileRole, FnItem, ItemKind};
 use makoto_syntax::lexer::{lex, Kw, TokenKind};
 use ofuda::{Policy, Snapshot};
 use std::fmt::Write;
 use std::{fs, io};
 
-/// `big` selects the language and proof profile with arbitrary precision.
-pub(super) fn library(module: &str, big: bool) -> io::Result<WorkDir> {
+pub(super) fn library(module: &str) -> io::Result<WorkDir> {
     let dir = WorkDir::create(&std::env::temp_dir())?;
-    let (language, profile) = if big {
-        ("0.2.0", crate::native_proof::PROFILE_4)
-    } else {
-        (
-            crate::identity::MAKOTO_VERSION,
-            crate::native_proof::PROFILE,
-        )
-    };
+    let (language, profile) = ("0.2.0", crate::native_proof::PROFILE_4);
     let manifest = format!(
         "[package]\nname = \"learned\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n\
          [toolchain]\nmakoto = \"{language}\"\nproof_profile = \"{profile}\"\n\n\
@@ -56,36 +48,6 @@ impl Addition {
         super::candidate_snapshot(source, edits)
             .map_err(|_| "invalid source inventory for generated function".into())
     }
-}
-
-pub(super) fn from_examples(
-    options: &Options,
-    numeric: &Numeric,
-    inputs: &[Option<IntTy>],
-    outputs: &[Option<IntTy>],
-    policy: &Policy,
-) -> Result<Addition, String> {
-    let ty = |t: Option<IntTy>| t.map_or("bool", IntTy::name);
-    let params: Vec<_> = inputs
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| format!("x{i}: {}", ty(t)))
-        .collect();
-    let result = if outputs.len() == 1 {
-        ty(outputs[0]).to_owned()
-    } else {
-        format!("[{}; {}]", ty(outputs[0]), outputs.len())
-    };
-    let signature = format!(
-        "pub fn {}({}) -> {result}",
-        options.target.name,
-        params.join(", ")
-    );
-    let names = (0..inputs.len())
-        .map(|i| format!("x{i}"))
-        .collect::<Vec<_>>();
-    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-    observed(options, numeric, signature, &names, None, policy)
 }
 
 fn text(source: &str, span: Span) -> &str {

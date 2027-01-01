@@ -1,0 +1,537 @@
+// Tests of cert_policy and cert_verdict. The cases and expected results are
+// those of crates/ofuda/src/policy.rs at revision ffcb95ce7.
+
+use cert_expect::codes;
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_policy::PACKAGE;
+use cert_policy::VERIFIER;
+use cert_sample::edit;
+use cert_sample::edits;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+
+fn main() { }
+
+const STRICT_TEXT: [u8; 246] = b"[policy]\nminimum_stage = \"S0\"\nkernels = []\n\n[specification]\npublic_contracts_in_spec_files = true\npositive_examples = 1\nnegative_examples = 1\nreview_attestations = 0\nreviewers = []\n\n[capabilities]\nallow = [\"io\"]\n\n[reproducibility]\nrebuild = true\n";
+const STRICT: [u8; 359] = b"{\"capabilities\":[\"io\"],\"empty_ledger\":false,\"families\":[],\"kernels\":null,\"minimum_stage\":\"S0\",\"negative_examples\":1,\"policy\":1,\"positive_examples\":1,\"public_contracts_in_spec_files\":true,\"rebuild\":true,\"review_attestations\":0,\"reviewers\":[],\"sequential_only\":false,\"unproven_assumptions_requested\":false,\"verified_codegen\":false,\"verified_dependencies\":false}";
+const NEUTRAL: [u8; 361] = b"{\"capabilities\":null,\"empty_ledger\":false,\"families\":[],\"kernels\":null,\"minimum_stage\":\"S0\",\"negative_examples\":0,\"policy\":1,\"positive_examples\":0,\"public_contracts_in_spec_files\":false,\"rebuild\":false,\"review_attestations\":0,\"reviewers\":null,\"sequential_only\":false,\"unproven_assumptions_requested\":false,\"verified_codegen\":false,\"verified_dependencies\":false}";
+// The digest of the package policy whose file asks for two positive examples.
+const TWO_POSITIVE: [u8; 71] = b"sha256:982b52e7dc0b377bf8f8d81aa329eefe3cd2cccea16769751ca83c36f2d851fc";
+
+fn record(d: &Doc, p: usize, wanted: &[u8]) uses alloc, io {
+    let got = cert_value::canonical(&d,p);
+    text(&got,&wanted);
+}
+
+fn parsed(source: &[u8], role: usize, d: &mut Doc) -> usize uses alloc, io {
+    let mut list = diag::diagnostics();
+    let p = cert_policy::read(&source,0,role,true,&mut list,&mut d);
+    let got = codes(&list);
+    text(&got,b"");
+    p
+}
+
+#[test]
+fn the_file_in_the_specification_is_the_strict_policy() uses alloc, io {
+    let mut d = cert_value::new();
+    let built = cert_policy::strict(&mut d);
+    record(&d,built,&STRICT);
+    let none = cert_policy::neutral(&mut d);
+    record(&d,none,&NEUTRAL);
+    let written = parsed(&STRICT_TEXT,VERIFIER,&mut d);
+    record(&d,written,&STRICT);
+    // Absent keys take the strict values.
+    let empty = parsed(b"",VERIFIER,&mut d);
+    record(&d,empty,&STRICT);
+    let own = parsed(b"",PACKAGE,&mut d);
+    let wanted = cert_expect::replaced(&STRICT,b"\"reviewers\":[]",b"\"reviewers\":null");
+    record(&d,own,&wanted);
+}
+
+// Lines of `ROLE LANGUAGE CODE SOURCE`, with `~` for a line end in the
+// source. v is a verifier policy, p a package's own file.
+const REFUSED: [u8; 1212] = b"v 2 O0005 [policy]~minimum_stage = \"S9\"\nv 2 O0004 [policy]~minimum_stage = 0\nv 2 O0005 [policy]~kernels = [\"sha256:ABC\"]\nv 2 O0004 [policy]~kernels = [1]\nv 2 O0003 [policy]~stage = \"S0\"\nv 2 O0002 [policies]\nv 2 O0005 [specification]~positive_examples = -1\nv 2 O0004 [specification]~positive_examples = 1.0\nv 2 O0005 [specification]~reviewers = [\"a b\"]\nv 2 O0005 [specification]~reviewers = [\"k\", \"k\"]\nv 2 O0005 [capabilities]~allow = [\"io\", \"io\"]\np 1 O0007 [capabilities]~allow = [\"net\"]\np 1 O0005 [capabilities]~allow = [\"network\"]\np 1 O0003 [policy]~allow_partial = true\nv 2 O0923 [capabilities]~allow = [\"network\"]\nv 2 O0007 [capabilities]~allow = [\"ffi\"]\nv 2 O0007 [capabilities]~allow = [\"hw\", \"io\"]\nv 2 O0005 [capabilities]~allow = [\"net\", \"net\"]\nv 2 O0004 [policy]~allow_partial = 1\nv 2 O0003 [capabilities]~deny = []\nv 2 O0004 [reproducibility]~rebuild = \"yes\"\nv 2 O0001 [reproducibility\np 2 O0201 [specification]~reviewers = []\nv 2 O0202 [updates]~require_certified = true\nv 2 O0202 [updates]~require_certified = false\nv 2 O0202 [updates]\np 2 O0004 [updates]~require_certified = \"yes\"\np 2 O0003 [updates]~require = true\np 2 O0004 updates = true\nv 2 O0004 policy = 1\nv 2 O0004 [capabilities]~allow = \"io\"";
+
+fn given(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..words.len() { cert_text::byte(&mut out,if words[i] == 126 { 10u8 } else { words[i] }); }
+    out
+}
+
+#[test]
+fn files_that_are_refused() uses alloc, io {
+    for i in 0usize..31 {
+        let row = cert_text::line(&REFUSED,i);
+        let source = given(&row[10..row.len()]);
+        let role = if row[0] == 118 { VERIFIER } else { PACKAGE };
+        let mut list = diag::diagnostics();
+        let mut d = cert_value::new();
+        that(cert_policy::read(&source,0,role,row[2] == 50,&mut list,&mut d) == NONE);
+        let got = codes(&list);
+        text(&got,&row[4..9]);
+    }
+}
+
+#[test]
+fn values_that_are_read() uses alloc, io {
+    let digest = cert_sample::d(9);
+    let source = cert_text::fill(b"[policy]\nminimum_stage = \"S3\"\nkernels = [\"{}\"]\n[specification]\nnegative_examples = 0\nreview_attestations = 2\nreviewers = [\"ed25519:ab\"]\n[capabilities]\nallow = []\n[reproducibility]\nrebuild = false\n",&digest,b"",b"");
+    let mut d = cert_value::new();
+    let p = parsed(&source,VERIFIER,&mut d);
+    let wanted = cert_text::fill(b"{\"capabilities\":[],\"empty_ledger\":false,\"families\":[],\"kernels\":[\"{}\"],\"minimum_stage\":\"S3\",\"negative_examples\":0,\"policy\":1,\"positive_examples\":1,\"public_contracts_in_spec_files\":true,\"rebuild\":false,\"review_attestations\":2,\"reviewers\":[\"ed25519:ab\"],\"sequential_only\":false,\"unproven_assumptions_requested\":false,\"verified_codegen\":false,\"verified_dependencies\":false}",&digest,b"",b"");
+    record(&d,p,&wanted);
+    // Every capability of 0.2, in the order of canonical forms.
+    let all = parsed(b"[capabilities]\nallow = [\"thread\", \"io\", \"net\", \"alloc\", \"fs\", \"time\", \"rand\", \"env\"]\n",VERIFIER,&mut d);
+    let list = cert_value::canonical(&d,find(&d,all,b"capabilities"));
+    text(&list,b"[\"alloc\",\"env\",\"fs\",\"io\",\"net\",\"rand\",\"thread\",\"time\"]");
+    let mut old_list = diag::diagnostics();
+    let old_file = cert_policy::read(b"[capabilities]\nallow = [\"io\"]\n",0,PACKAGE,false,&mut old_list,&mut d);
+    let own = cert_expect::replaced(&STRICT,b"\"reviewers\":[]",b"\"reviewers\":null");
+    record(&d,old_file,&own);
+}
+
+// Each reason as `CODE subject`, one on each line.
+fn listed(r: &cert_verdict::Reasons) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_verdict::count(&r) {
+        if i > 0 { cert_text::byte(&mut out,10); }
+        let code = cert_verdict::code(&r,i);
+        cert_text::put(&mut out,&code);
+        let subject = cert_verdict::subject(&r,i);
+        if subject.len() > 0 { cert_text::byte(&mut out,32); }
+        cert_text::put(&mut out,&subject);
+    }
+    out
+}
+
+const SAMPLE: usize = 1;
+const SERVICE: usize = 2;
+
+fn certificate(m: &mut Doc, which: usize, changes: &[u8]) -> usize uses alloc {
+    let root = if which == SERVICE { cert_sample::ofuda_02(&mut m) } else { cert_sample::ofuda(&mut m) };
+    edits(&mut m,root,&changes);
+    root
+}
+
+fn floor(changes: &[u8], rebuild: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut m = cert_value::new();
+    let root = certificate(&mut m,SAMPLE,&changes);
+    let mut f = cert_value::new();
+    let facts = cert_verdict::put_facts(&mut f,&rebuild);
+    let mut out = cert_verdict::reasons();
+    cert_verdict::floor(&m,root,&f,facts,&mut out);
+    let got = listed(&out);
+    text(&got,&wanted);
+    that(cert_verdict::only_pending(&out) == (wanted == b"O0905"));
+}
+
+#[test]
+fn the_floor() uses alloc, io {
+    floor(b"",b"reproduced",b"");
+    floor(b"set obligations.0.status \"assumed\"\nset summary.assumed 1\nset summary.proved 5",b"reproduced",b"O0901 main::main#s0.overflow.1");
+    floor(b"add assumptions {\"id\":\"main::helper#s3\",\"kind\":\"assume\",\"span\":\"src/main.mkt:9:5\",\"statement\":\"false\"}",b"reproduced",b"O0902 main::helper#s3");
+    floor(b"set obligations.1.axioms [\"Lean.ofReduceBool\"]",b"reproduced",b"O0903 main::get#s1.bounds.1");
+    floor(b"",b"pending",b"O0905");
+    floor(b"",b"differed",b"O0904");
+    floor(b"set codegen.reproducible false",b"reproduced",b"O0904");
+    floor(b"set codegen.reproducible false",b"pending",b"O0905\nO0904");
+    floor(b"set capabilities.granted []",b"reproduced",b"O0906 io");
+    floor(b"set capabilities.used []",b"reproduced",b"O0906 io");
+    floor(b"set summary.total 7",b"reproduced",b"O0907");
+}
+
+// Lines that start with `@` belong to the neutral policy, others to the
+// strict one. The first line is not used.
+fn policy(d: &mut Doc, changes: &[u8]) -> usize uses alloc {
+    let plain = changes.len() > 0 && changes[0] == 64;
+    let p = if plain { cert_policy::neutral(&mut d) } else { cert_policy::strict(&mut d) };
+    if plain { edits(&mut d,p,&changes[1..changes.len()]); } else { edits(&mut d,p,&changes); }
+    p
+}
+
+fn verdict(changes: &[u8], which: usize, to_certificate: &[u8], to_facts: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut d = cert_value::new();
+    let p = policy(&mut d,&changes);
+    let mut m = cert_value::new();
+    let root = certificate(&mut m,which,&to_certificate);
+    let mut f = cert_value::new();
+    let facts = cert_verdict::put_facts(&mut f,b"reproduced");
+    edits(&mut f,facts,&to_facts);
+    let mut out = cert_verdict::reasons();
+    cert_verdict::evaluate(&d,p,&m,root,&f,facts,&mut out);
+    let got = listed(&out);
+    text(&got,&wanted);
+}
+
+#[test]
+fn each_requirement_refuses() uses alloc, io {
+    verdict(b"",SAMPLE,b"",b"",b"");
+    verdict(b"@",SAMPLE,b"",b"",b"");
+    verdict(b"set minimum_stage \"S1\"",SAMPLE,b"",b"",b"O0910");
+    let other = cert_sample::d(77);
+    let kernel = cert_text::fill(b"O0911 {}",&other,b"",b"");
+    let own = cert_sample::d(101);
+    let refused = cert_text::fill(b"O0911 {}",&own,b"",b"");
+    verdict(b"set kernels [\"@77\"]",SAMPLE,b"",b"",&refused);
+    verdict(b"set kernels [\"@101\"]",SAMPLE,b"",b"",b"");
+    verdict(b"set review_attestations 1",SAMPLE,b"",b"",b"O0915");
+    verdict(b"set capabilities []",SAMPLE,b"",b"",b"O0916 io");
+    // Both functions of the sample have one positive example.
+    verdict(b"set positive_examples 2",SAMPLE,b"",b"",b"O0913 main::get\nO0913 main::log");
+    verdict(b"@set verified_codegen true",SAMPLE,b"",b"",b"O0918");
+    verdict(b"@set unproven_assumptions_requested true",SAMPLE,b"",b"",b"O0919");
+    verdict(b"",SAMPLE,b"",b"set outside [\"main::helper\"]",b"O0912 main::helper");
+    verdict(b"@",SAMPLE,b"",b"set outside [\"main::helper\"]",b"");
+    verdict(b"",SAMPLE,b"",b"set rebuild \"pending\"",b"O0905");
+    verdict(b"@",SAMPLE,b"",b"set rebuild \"pending\"",b"");
+}
+
+#[test]
+fn reviewers_that_signed() uses alloc, io {
+    let two = b"set review_attestations 2\nset reviewers [\"a\",\"b\"]";
+    verdict(&two,SAMPLE,b"",b"set signed [\"a\",\"b\"]",b"");
+    verdict(&two,SAMPLE,b"",b"set signed [\"a\",\"a\"]",b"O0915");
+    verdict(&two,SAMPLE,b"",b"set signed [\"a\",\"c\"]",b"O0915");
+    verdict(b"set review_attestations 2\nset reviewers null",SAMPLE,b"",b"set signed [\"a\",\"c\"]",b"");
+    verdict(&two,SAMPLE,b"set interfaces []",b"set signed [\"a\",\"b\"]",b"O0915");
+    verdict(&two,SAMPLE,b"",b"set signed [\"a\",\"b\"]\nset outside [\"main::x\"]",b"O0915\nO0912 main::x");
+}
+
+const NOT_EXEMPT: [u8; 26] = b"set examples.1.exempt null";
+const OPEN_EXAMPLE: [u8; 91] = b"set obligations.4.status \"open\"\nset obligations.4.evidence null\nset obligations.4.axioms []";
+
+#[test]
+fn example_minima_and_the_exemption() uses alloc, io {
+    // main::get has one example of each kind. main::log is exempt and has a
+    // positive one.
+    verdict(b"",SAMPLE,&NOT_EXEMPT,b"",b"O0914 main::log");
+    // An exempt function still owes its positive minimum.
+    verdict(b"",SAMPLE,b"set examples.1.positive []",b"",b"O0913 main::log");
+    // An example whose goal is not proved does not count.
+    verdict(b"",SAMPLE,&OPEN_EXAMPLE,b"",b"O0914 main::get");
+    verdict(b"set negative_examples 0",SAMPLE,&NOT_EXEMPT,b"",b"");
+    verdict(b"",SAMPLE,b"set examples.0.positive.0.goals []",b"",b"O0913 main::get");
+}
+
+fn manifest(m: &mut Doc, verification: &[u8]) -> usize uses alloc, io {
+    let source = cert_text::fill(b"[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n[verification]\n{}\n[capabilities]\nio = true\n",&verification,b"",b"");
+    let mut list = diag::diagnostics();
+    let model = cert_manifest::read(&source,0,&mut list,&mut m);
+    let got = codes(&list);
+    text(&got,b"");
+    model
+}
+
+// The shorthand alone against the sample.
+fn shorthand(verification: &[u8], to_certificate: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut m = cert_value::new();
+    let model = manifest(&mut m,&verification);
+    let mut d = cert_value::new();
+    let p = cert_policy::from_verification(&mut d,&m,model);
+    let mut o = cert_value::new();
+    let root = certificate(&mut o,SAMPLE,&to_certificate);
+    let mut f = cert_value::new();
+    let facts = cert_verdict::put_facts(&mut f,b"reproduced");
+    let mut out = cert_verdict::reasons();
+    cert_verdict::evaluate(&d,p,&o,root,&f,facts,&mut out);
+    let got = listed(&out);
+    text(&got,&wanted);
+    let mut static_reasons = cert_verdict::reasons();
+    cert_verdict::refusals(&d,p,&mut static_reasons);
+    let fixed = wanted == b"O0919" || wanted == b"O0918";
+    if fixed { that(cert_verdict::count(&static_reasons) == 1); } else { that(cert_verdict::count(&static_reasons) == 0); }
+    if got.len() > 5 && std::bytes::equal(&got[0..5],b"O0917") {
+        let what = cert_verdict::requirement(&out,0);
+        text(&what,b"family.arithmetic_safety");
+    }
+}
+
+const OPEN_OVERFLOW: [u8; 131] = b"set obligations.0.status \"open\"\nset obligations.0.evidence null\nset obligations.0.axioms []\nset summary.open 1\nset summary.proved 5";
+
+#[test]
+fn the_shorthand_of_a_manifest() uses alloc, io {
+    shorthand(b"arithmetic_safety = \"required\"",&OPEN_OVERFLOW,b"O0917 main::main#s0.overflow.1");
+    shorthand(b"memory_safety = \"required\"",&OPEN_OVERFLOW,b"");
+    let ledger = b"add assumptions {\"id\":\"main::ax\",\"kind\":\"axiom\",\"span\":\"src/main.proof.mkt:1:1\",\"statement\":\"1 == 2\"}";
+    shorthand(b"allow_unproven_assumptions = false",&ledger,b"O0902 main::ax");
+    // Refused even when there is no assumption.
+    shorthand(b"allow_unproven_assumptions = true",b"",b"O0919");
+    shorthand(b"verified_codegen = true",b"",b"O0918");
+    shorthand(b"concurrency_safety = \"required\"\nverified_dependencies = true",b"",b"");
+}
+
+fn package(verification: &[u8], own: &[u8], d: &mut Doc) -> usize uses alloc, io {
+    let mut m = cert_value::new();
+    let model = manifest(&mut m,&verification);
+    if own.len() == 0 { return cert_policy::package(&mut d,&m,model,NONE); }
+    let file = parsed(&own,PACKAGE,&mut d);
+    cert_policy::package(&mut d,&m,model,file)
+}
+
+// The table of the outline refuses a complete certificate for its demand of
+// verified code generation and for nothing else.
+#[test]
+fn the_verification_table_of_the_outline() uses alloc, io {
+    let table = b"memory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\nverified_dependencies = true\nverified_codegen = true\nallow_unproven_assumptions = false";
+    let other = cert_expect::replaced(&table,b"verified_codegen = true",b"verified_codegen = false");
+    for i in 0usize..2 {
+        let mut d = cert_value::new();
+        let p = if i == 0 { package(&table,b"",&mut d) } else { package(&other,b"",&mut d) };
+        let mut o = cert_value::new();
+        let root = certificate(&mut o,SAMPLE,b"");
+        let mut f = cert_value::new();
+        let facts = cert_verdict::put_facts(&mut f,b"reproduced");
+        let mut out = cert_verdict::reasons();
+        cert_verdict::evaluate(&d,p,&o,root,&f,facts,&mut out);
+        let got = listed(&out);
+        if i == 0 { text(&got,b"O0918"); } else { text(&got,b""); }
+        let families = cert_value::canonical(&d,find(&d,p,b"families"));
+        text(&families,b"[\"memory_safety\",\"arithmetic_safety\",\"functional_correctness\",\"termination\",\"spec_wellformedness\",\"specification_evidence\"]");
+    }
+}
+
+fn composed(a: &[u8], b: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut d = cert_value::new();
+    let p = policy(&mut d,&a);
+    let q = policy(&mut d,&b);
+    let both = cert_policy::compose(&mut d,p,q);
+    let turned = cert_policy::compose(&mut d,q,p);
+    let expected = policy(&mut d,&wanted);
+    that(cert_value::same(&d,both,&d,expected));
+    that(cert_value::same(&d,turned,&d,expected));
+    let twice = cert_policy::compose(&mut d,p,p);
+    that(cert_value::same(&d,twice,&d,p));
+}
+
+const LEFT: [u8; 150] = b"@set minimum_stage \"S1\"\nset kernels [\"@2\",\"@1\"]\nset positive_examples 3\nset capabilities [\"io\"]\nset reviewers [\"x\",\"y\"]\nset families [\"memory_safety\"]";
+const RIGHT: [u8; 164] = b"@set kernels [\"@2\",\"@3\"]\nset positive_examples 1\nset negative_examples 2\nset capabilities []\nset rebuild true\nset verified_codegen true\nset families [\"termination\"]";
+const BOTH: [u8; 222] = b"@set minimum_stage \"S1\"\nset kernels [\"@2\"]\nset positive_examples 3\nset negative_examples 2\nset capabilities []\nset reviewers [\"x\",\"y\"]\nset rebuild true\nset verified_codegen true\nset families [\"memory_safety\",\"termination\"]";
+
+#[test]
+fn composition() uses alloc, io {
+    composed(&LEFT,&RIGHT,&BOTH);
+    composed(&LEFT,b"@",&LEFT);
+    composed(b"@set kernels [\"@1\"]",b"@set kernels [\"@3\"]",b"@set kernels []");
+    composed(b"set allow_partial true",b"set allow_partial true",b"set allow_partial true");
+    composed(b"set allow_partial true",b"",b"");
+    composed(b"@set allow_partial true",b"@",b"@");
+    // Kernel lists that do not meet accept nothing, and say so at once.
+    let mut d = cert_value::new();
+    let p = policy(&mut d,b"@set kernels []");
+    let mut out = cert_verdict::reasons();
+    cert_verdict::refusals(&d,p,&mut out);
+    let got = listed(&out);
+    text(&got,b"O0911");
+}
+
+fn passes(d: &Doc, p: usize, o: &Doc, root: usize) -> bool uses alloc {
+    let mut f = cert_value::new();
+    let facts = cert_verdict::put_facts(&mut f,b"reproduced");
+    let mut out = cert_verdict::reasons();
+    cert_verdict::evaluate(&d,p,&o,root,&f,facts,&mut out);
+    cert_verdict::count(&out) == 0
+}
+
+fn conjunction(policies: &[u8], n: usize, which: usize, certificates: &[u8], m: usize) uses alloc, io {
+    let mut d = cert_value::new();
+    let mut nodes: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let line = cert_text::line(&policies,i);
+        let changes = given(&line);
+        cert_text::cell(&mut nodes,policy(&mut d,&changes));
+    }
+    for c in 0usize..m {
+        let line = cert_text::line(&certificates,c);
+        let changes = given(&line);
+        let mut o = cert_value::new();
+        let root = certificate(&mut o,which,&changes);
+        for i in 0usize..n {
+            for j in 0usize..n {
+                let both = passes(&d,nodes[i],&o,root) && passes(&d,nodes[j],&o,root);
+                let p = cert_policy::compose(&mut d,nodes[i],nodes[j]);
+                that(passes(&d,p,&o,root) == both);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_composition_accepts_what_both_accept() uses alloc, io {
+    conjunction(b"\n@\n@set minimum_stage \"S2\"\n@set families [\"memory_safety\",\"arithmetic_safety\",\"functional_correctness\",\"termination\",\"spec_wellformedness\",\"specification_evidence\"]~set public_contracts_in_spec_files true~set positive_examples 1~set negative_examples 1\nset capabilities []~set negative_examples 0",5,SAMPLE,
+        b"\nset examples.0.negative []\nset obligations.0.status \"open\"~set obligations.0.evidence null~set obligations.0.axioms []",3);
+    conjunction(b"set allow_partial true\nset allow_partial false\n@\n@set allow_partial true\n",5,SERVICE,b"\nset partial []",2);
+}
+
+#[test]
+fn package_policies_and_digests() uses alloc, io {
+    let mut d = cert_value::new();
+    let functional = package(b"functional_correctness = \"required\"",b"",&mut d);
+    that(cert_policy::flag(&d,functional,b"public_contracts_in_spec_files"));
+    that(cert_policy::count(&d,functional,b"positive_examples") == 1);
+    let implicit = package(b"",b"",&mut d);
+    let defaults = cert_policy::defaults(&mut d);
+    that(cert_value::same(&d,implicit,&d,defaults));
+    let more = package(b"functional_correctness = \"required\"",b"[specification]\npositive_examples = 2\n",&mut d);
+    that(cert_policy::count(&d,more,b"positive_examples") == 2);
+    that(cert_value::kind(&d,find(&d,more,b"reviewers")) == cert_value::NULL);
+    let one = cert_policy::digest(&d,functional);
+    let two = cert_policy::digest(&d,more);
+    that(!std::bytes::equal(&one,&two));
+    let plain = package(b"",b"[specification]\npositive_examples = 2\n",&mut d);
+    let digest = cert_policy::digest(&d,plain);
+    text(&digest,&TWO_POSITIVE);
+}
+
+#[test]
+fn partial_functions() uses alloc, io {
+    let open = b"set capabilities null";
+    verdict(&open,SERVICE,b"",b"",b"O0922 main::main\nO0922 main::serve");
+    verdict(b"set capabilities null\nset allow_partial true",SERVICE,b"",b"",b"");
+    verdict(b"@",SERVICE,b"",b"",b"O0922 main::main\nO0922 main::serve");
+    verdict(&open,SERVICE,b"set partial []",b"",b"");
+    verdict(b"set allow_partial true\nset capabilities [\"alloc\",\"io\",\"net\"]",SERVICE,b"",b"",b"O0916 thread");
+    verdict(b"set allow_partial true\nset capabilities [\"alloc\",\"env\",\"fs\",\"io\",\"net\",\"rand\",\"thread\",\"time\"]",SERVICE,b"",b"",b"");
+    // Only the package's own file can allow them. The record has the key only
+    // then.
+    let mut d = cert_value::new();
+    let without = package(b"functional_correctness = \"required\"",b"",&mut d);
+    let with = package(b"functional_correctness = \"required\"",b"[policy]\nallow_partial = true\n",&mut d);
+    let refusing = package(b"functional_correctness = \"required\"",b"[policy]\nallow_partial = false\n",&mut d);
+    that(cert_policy::flag(&d,with,b"allow_partial"));
+    let record_with = cert_value::canonical(&d,with);
+    contains(&record_with,b"\"allow_partial\":true");
+    let shorter = cert_expect::replaced(&record_with,b"\"allow_partial\":true,",b"");
+    record(&d,refusing,&shorter);
+    let record_without = cert_value::canonical(&d,without);
+    that(!cert_text::has(&record_without,b"allow_partial"));
+    let a = cert_policy::digest(&d,with);
+    let b = cert_policy::digest(&d,refusing);
+    that(!std::bytes::equal(&a,&b));
+}
+
+// What a copy of the certificate reduced to the modules would get.
+#[test]
+fn the_scope_of_a_dependency() uses alloc, io {
+    let changes = b"set examples.0.negative.0.example \"consumer::@example2\"\nset examples.1.function \"consumer::log\"\nadd partial \"consumer::run\"\nset obligations.0.status \"open\"\nset obligations.2.status \"assumed\"\nadd assumptions {\"id\":\"main::ax\",\"kind\":\"axiom\",\"span\":\"src/main.proof.mkt:1:1\",\"statement\":\"1 == 2\"}";
+    let mut o = cert_value::new();
+    let root = certificate(&mut o,SERVICE,&changes);
+    let mut f = cert_value::new();
+    let facts = cert_verdict::put_facts(&mut f,b"pending");
+    edit(&mut f,facts,b"set outside [\"consumer::log\"]");
+    let mut d = cert_value::new();
+    let p = policy(&mut d,b"set review_attestations 1\nset reviewers [\"trusted\"]\nset families [\"memory_safety\",\"arithmetic_safety\",\"specification_evidence\"]\nset empty_ledger true");
+    let scopes = b"set modules []\nset modules [\"main\"]\nset modules [\"consumer\"]\nset modules [\"consumer\",\"main\"]";
+    let always = b"O0905\nO0917 main::main#s0.overflow.1\nO0917 main::@example1#d.example.1\nO0902 main::ax";
+    let main_front = b"O0913 main::get\nO0914 main::get";
+    for i in 0usize..8 {
+        let who = if i%2 == 0 { b"set signed [\"trusted\"]" } else { b"set signed [\"unknown\"]" };
+        edit(&mut f,facts,&who);
+        let mut s = cert_value::new();
+        let scope = cert_value::table(&mut s);
+        edit(&mut s,scope,b"set capabilities {\"granted\":[\"io\"],\"reachable\":[\"io\"],\"used\":[\"io\"]}");
+        let line = cert_text::line(&scopes,i/2);
+        edit(&mut s,scope,&line);
+        let mut out = cert_verdict::reasons();
+        cert_verdict::dependency(&d,p,&o,root,&f,facts,&s,find(&s,scope,b"capabilities"),find(&s,scope,b"modules"),&mut out);
+        let got = listed(&out);
+        let consumer = i/2 >= 2;
+        let inside = i/2 == 1 || i/2 == 3;
+        let mut wanted: Vec<u8> = vec_new();
+        // An unsealed contract of the scope counts like a missing signature.
+        if consumer || i%2 == 1 { cert_text::put(&mut wanted,b"O0915\n"); }
+        if consumer { cert_text::put(&mut wanted,b"O0912 consumer::log\n"); }
+        if inside {
+            // Its positive example has a goal that is assumed. The negative
+            // one was written by the consumer.
+            cert_text::put(&mut wanted,b"O0913 main::get\n");
+            if !consumer { cert_text::put(&mut wanted,b"O0914 main::get\n"); }
+        }
+        // The example of consumer::log was written in main.
+        if consumer && !inside { cert_text::put(&mut wanted,b"O0913 consumer::log\n"); }
+        cert_text::put(&mut wanted,&always);
+        if inside { cert_text::put(&mut wanted,b"\nO0922 main::main\nO0922 main::serve"); }
+        if consumer { cert_text::put(&mut wanted,b"\nO0922 consumer::run"); }
+        text(&got,&wanted);
+    }
+}
+
+#[test]
+fn reasons_become_diagnostics() uses alloc, io {
+    let mut d = cert_value::new();
+    let p = policy(&mut d,b"");
+    let mut o = cert_value::new();
+    let root = certificate(&mut o,SAMPLE,b"");
+    let mut f = cert_value::new();
+    let facts = cert_verdict::put_facts(&mut f,b"pending");
+    edit(&mut f,facts,b"set outside [\"main::helper\"]");
+    let mut out = cert_verdict::reasons();
+    cert_verdict::evaluate(&d,p,&o,root,&f,facts,&mut out);
+    let mut list = diag::diagnostics();
+    cert_verdict::report(&out,0,b"",&mut list);
+    cert_verdict::report(&out,1,b"dependency `x`: ",&mut list);
+    let files = diag::sources();
+    let mut shown: Vec<u8> = vec_new();
+    diag::write_json(&mut shown,&list,0,&files,b"x");
+    contains(&shown,b"\"message\":\"policy refusal: public exec function `main::helper` is not declared in a .spec.mkt file\"");
+    contains(&shown,b"\"notes\":[\"requirement `specification.public_contracts_in_spec_files`\",\"declare it with a contract and examples in src/main.spec.mkt, or remove `pub` if only this package uses it\"]");
+    let mut other: Vec<u8> = vec_new();
+    diag::write_json(&mut other,&list,1,&files,b"x");
+    contains(&other,b"\"message\":\"policy refusal: dependency `x`: the artifact has not been rebuilt: native checks are pending\"");
+    contains(&other,b"\"notes\":[\"requirement `reproducibility.rebuild`\"]");
+}
+
+fn update_answer(source: &[u8]) -> Vec<u8> uses alloc {
+    let mut list = diag::diagnostics();
+    let mut out: Vec<u8> = vec_new();
+    match cert_policy::updates(&source,0,&mut list) {
+        Some(u) => {
+            if u.require_certified { cert_text::put(&mut out,b"certified"); } else { cert_text::put(&mut out,b"any"); }
+            if u.declared {
+                cert_text::byte(&mut out,32);
+                cert_text::put(&mut out,&source[u.lo..u.hi]);
+            }
+            return out;
+        },
+        None => {},
+    }
+    codes(&list)
+}
+
+fn update(source: &[u8], wanted: &[u8]) uses alloc, io {
+    let got = update_answer(&source);
+    text(&got,&wanted);
+}
+
+#[test]
+fn updates_are_no_part_of_a_policy() uses alloc, io {
+    let base = b"[specification]\npositive_examples = 2\n";
+    for i in 0usize..3 {
+        let line = cert_text::line(b"[updates]~require_certified = true~\n[updates]~require_certified = false~\n[updates]~",i);
+        let table = given(&line);
+        let source = cert_text::fill(b"{}{}",&base,&table,b"");
+        let mut d = cert_value::new();
+        let with = package(b"",&source,&mut d);
+        let digest = cert_policy::digest(&d,with);
+        text(&digest,&TWO_POSITIVE);
+    }
+    update(b"",b"any");
+    update(&base,b"any");
+    update(b"[updates]\n",b"any");
+    update(b"[updates]\nrequire_certified = true\n",b"certified require_certified");
+    update(b"[updates]\nrequire_certified = false\n",b"any require_certified");
+    update(b"[specification]\npositive_examples = 2\n[updates]\nrequire_certified = true\n",b"certified require_certified");
+    update(b"[updates]\nrequire_certified = \"yes\"\n",b"O0004");
+    update(b"[updates]\nrequire = true\n",b"O0003");
+    update(b"updates = true\n",b"O0004");
+    // Only a file that is a valid package policy has an update policy.
+    update(b"[updates]\nrequire_certified = true\n[specification]\nreviewers = []\n",b"O0201");
+    let mut list = diag::diagnostics();
+    let mut d = cert_value::new();
+    let source = cert_text::fill(b"{}[updates]\nrequire_certified = true\n",&STRICT_TEXT,b"",b"");
+    that(cert_policy::read(&source,0,VERIFIER,true,&mut list,&mut d) == NONE);
+    let got = codes(&list);
+    text(&got,b"O0202");
+}

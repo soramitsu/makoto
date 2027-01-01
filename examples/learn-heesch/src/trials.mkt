@@ -1,0 +1,153 @@
+// Controls for the stronger searches used by --survivors. Only tests use
+// this module.
+const BAR: u128 = 0x020100;
+
+fn copied(cells: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, cells.len());
+    for i in 0usize..cells.len() { vec_push(&mut out, cells[i]); }
+    out
+}
+
+fn shapes(n: usize) -> Vec<u64> uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, 0u64);
+    vec_push(&mut list, 0u64);
+    for i in 1usize..n { let next = hex::grow(&list, i); list = next; }
+    list
+}
+
+#[test]
+fn layers_reach_known_depths() uses alloc {
+    // One hexagon has a single patch of 1+3*7*8 cells at depth seven.
+    let mut one = layers::new(0, 1);
+    assert layers::run(&mut one, 7, 1000) == corona::REACHED && one.kept == 169;
+    let mut s = layers::new(BAR, 3);
+    assert layers::run(&mut s, 4, 20000) == corona::REACHED;
+    let cells = survey::placed(&s.patch[0..s.kept]);
+    assert check::patch(BAR, 3, &cells, 4);
+    assert !check::patch(BAR, 3, &cells, 3) && !check::patch(BAR, 3, &cells, 5);
+    // Dropping the last tile opens a corona. Moving a cell breaks a copy.
+    assert !check::patch(BAR, 3, &cells[0..cells.len()-6], 4);
+    let mut bent = copied(&cells);
+    bent[cells.len()-1] += 1;
+    assert !check::patch(BAR, 3, &bent, 4);
+}
+
+#[test]
+fn layers_limit_is_not_exhaustion() uses alloc {
+    let mut s = layers::new(BAR, 3);
+    assert layers::run(&mut s, 4, 5) == corona::LIMIT;
+    assert s.kept == 0 && s.steps == 5;
+    // A stopped search must leave no trace in the next one.
+    assert layers::run(&mut s, 2, 20000) == corona::REACHED;
+}
+
+// The level-by-level search and this one may each hit their limit, but they
+// never contradict each other. Count the refusals that both finish.
+fn agreed(n: usize, limit: usize) -> usize uses alloc {
+    let list = shapes(n);
+    let mut both = 0usize;
+    for i in 0usize..list.len()/2 {
+        let key = point::get(&list, i);
+        if !hex::hole_free(key, n) || survey::tiling(key, n, 1, 2) != 0 { continue; }
+        let mut plain = corona::new(key, n, 3, limit, true);
+        let code = corona::run(&mut plain);
+        let mut s = layers::new(key, n);
+        if plain.deep > 0 { assert layers::run(&mut s, plain.deep, limit) != corona::EXHAUSTED; }
+        if code == corona::REACHED { continue; }
+        let next = layers::run(&mut s, plain.deep+1, limit);
+        if code == corona::EXHAUSTED { assert next != corona::REACHED; }
+        if next == corona::EXHAUSTED {
+            // Without a loose cover there is no tiling to find.
+            if !s.loose { assert survey::tiling(key, n, 3, 4) == 0; }
+            if code == corona::EXHAUSTED { both += 1; }
+        }
+    }
+    both
+}
+
+#[test]
+fn both_corona_searches_agree() uses alloc {
+    assert agreed(6, 2000) == 3;
+    assert agreed(7, 400) == 10;
+}
+
+#[test]
+fn lattice_finds_and_refuses() uses alloc {
+    let mut s = lattice::new(1000);
+    assert lattice::find(&mut s, BAR, 3, 1);
+    let cells = lattice::placed(&s, BAR, 3);
+    assert check::periodic(BAR, 3, &cells, s.a, s.b, s.d);
+    let mut bent = copied(&cells);
+    bent[1] += 1;
+    assert !check::periodic(BAR, 3, &bent, s.a, s.b, s.d);
+    assert !check::periodic(BAR, 3, &cells, 3*s.a, s.b, s.d);
+    // A lattice abandoned at the limit is reported as cut, not refused.
+    let mut brief = lattice::new(1);
+    assert !lattice::find(&mut brief, BAR, 3, 2) && brief.cut > 0;
+}
+
+// Give the older torus search far more steps than it needs, so that both
+// decide every six-cell shape for one and two copies per period.
+#[test]
+fn both_torus_searches_agree() uses alloc {
+    let list = shapes(6);
+    let mut found = 0usize;
+    let mut refused = 0usize;
+    for i in 0usize..list.len()/2 {
+        let key = point::get(&list, i);
+        if !hex::hole_free(key, 6) { continue; }
+        let mut s = lattice::new(5000);
+        let mut plain = torus::new(key, 6, 1000000);
+        for copies in 1usize..3 {
+            let hit = lattice::find(&mut s, key, 6, copies);
+            assert hit || s.cut == 0;
+            assert hit == torus::find(&mut plain, copies);
+            if hit {
+                let cells = lattice::placed(&s, key, 6);
+                assert check::periodic(key, 6, &cells, s.a, s.b, s.d);
+                found += 1;
+            } else { refused += 1; }
+        }
+    }
+    assert found > 0 && refused > 0;
+}
+
+#[test]
+fn survivor_table_reproduces() uses alloc {
+    let mut qs = [0i64; 8];
+    let mut rs = [0i64; 8];
+    for i in 0usize..resolve::COUNT {
+        let key = resolve::key(i);
+        for j in 0usize..i { assert resolve::key(j) != key; }
+        hex::unpack(key, 8, &mut qs, &mut rs);
+        assert hex::free(&qs, &rs, 8) == key && hex::hole_free(key, 8);
+        assert resolve::listed(i);
+    }
+}
+
+#[test]
+fn study_separates_its_verdicts() uses alloc {
+    // Positive: a tiler is certified even when its coronas hit the limit.
+    let bar = resolve::study(BAR, 3, 50, 50, 1000, 2);
+    assert bar.kind == resolve::TILES && bar.copies == 1;
+    // Negative: the fifth survivor is exact after two coronas.
+    let done = resolve::study(resolve::key(4), 8, 2000, 4000, 100, 2);
+    assert done.kind == resolve::EXACT && done.coronas == 2 && !done.loose;
+    assert done.outcome == corona::EXHAUSTED && done.plain == corona::EXHAUSTED;
+    // Small limits must leave the hardest survivor open.
+    let short = resolve::study(resolve::key(2), 8, 500, 500, 100, 2);
+    assert short.kind == resolve::OPEN && short.coronas == 2;
+    assert short.outcome == corona::LIMIT && short.plain == corona::LIMIT;
+    // Its two coronas replay, and neither a third nor a damaged copy does.
+    let mut s = layers::new(resolve::key(2), 8);
+    assert layers::run(&mut s, 2, 500) == corona::REACHED;
+    let mut cells = survey::placed(&s.patch[0..s.kept]);
+    assert check::patch(resolve::key(2), 8, &cells, 2);
+    assert !check::patch(resolve::key(2), 8, &cells, 3);
+    assert !check::patch(resolve::key(4), 8, &cells, 2);
+    cells[0] += 1;
+    assert !check::patch(resolve::key(2), 8, &cells, 2);
+}

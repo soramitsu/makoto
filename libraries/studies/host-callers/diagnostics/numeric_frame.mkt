@@ -1,0 +1,36 @@
+// Replay complete numeric frames. Each line of standard input holds the
+// schema number, the range, the bytes in hexadecimal and the verdict.
+// packages: iroha_primitives
+mod probe;
+use numeric_frame::NumericKind;
+
+fn nominal(tag: u64) -> Option<NumericKind> {
+    if tag == 0 { return Some(NumericKind::Integer); }
+    if tag == 1 { return Some(NumericKind::Decimal); }
+    if tag == 2 { return Some(NumericKind::Quantity); }
+    None
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(8388608);
+    let mut calls = probe::calls();
+    while probe::more(&cases) {
+        let tag = probe::number(&mut cases);
+        let start = probe::number(&mut cases) as usize;
+        let end = probe::number(&mut cases) as usize;
+        let frame = probe::octets(&mut cases);
+        let expected = probe::flag(&mut cases);
+        if probe::complete(&cases) {
+            let found = nominal(tag);
+            match found {
+                Some(kind) => {
+                    let answer = numeric_frame::valid(kind, &frame, start, end);
+                    probe::record(&mut calls, answer == expected);
+                }
+                None => { probe::refuse(&mut cases); }
+            }
+        }
+    }
+    let same = probe::report(&calls, b"numeric_frame::valid");
+    probe::status(&cases, same)
+}

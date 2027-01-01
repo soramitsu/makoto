@@ -1,0 +1,133 @@
+// The enclosing fold validates each signed payload and packs absent
+// children as zero. A complete sum has at most sixteen payloads of
+// magnitude below 2^32 and eight child bytes, each scaled by at most two.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+const PAYLOAD: usize = 0;
+const LEFT: usize = 1;
+const RIGHT: usize = 2;
+const HIDDEN: usize = 3;
+
+fn name(out: &mut Vec<u8>, prefix: &[u8], c: usize) -> bool uses alloc {
+    append(&mut out,&prefix) && append_decimal(&mut out,c as u64)
+}
+
+fn operand(out: &mut Vec<u8>, kind: usize, j: usize) -> bool uses alloc {
+    if kind == PAYLOAD {
+        return append(&mut out,b"(input[start + ") && append_decimal(&mut out,j as u64)
+            && append(&mut out,b"usize] as% i64)");
+    }
+    if kind == HIDDEN {
+        return append(&mut out,b"(") && name(&mut out,b"h",j) && append(&mut out,b" as i64)");
+    }
+    if kind == LEFT {
+        if !append(&mut out,b"(((left >> ") { return false; }
+    } else if !append(&mut out,b"(((right >> ") { return false; }
+    append_decimal(&mut out,(8*j) as u64) && append(&mut out,b"u32) & 255u64) as i64)")
+}
+
+fn begin(out: &mut Vec<u8>, prefix: &[u8], c: usize, bias: u64) -> bool uses alloc {
+    let magnitude = if bias < 255 { 255-bias } else { bias-255 };
+    append(&mut out,b"let t") && name(&mut out,&prefix,c) && append(&mut out,b" = ")
+        && (bias >= 255 || append(&mut out,b"-")) && append_decimal(&mut out,magnitude)
+        && append(&mut out,b"i64")
+}
+
+fn terms(out: &mut Vec<u8>, weights: &[u64], kind: usize) -> bool uses alloc {
+    for j in 0usize..weights.len() {
+        let w = weights[j];
+        if w == 255 { continue; }
+        if w < 255 {
+            if !append(&mut out,b" - ") { return false; }
+        } else if !append(&mut out,b" + ") { return false; }
+        if !operand(&mut out,kind,j) { return false; }
+        if (w == 253 || w == 257) && !append(&mut out,b" * 2i64") { return false; }
+    }
+    true
+}
+
+// Child contributions can cancel signed payloads. Clamp once, after
+// all terms, even for a state that reads only one payload.
+fn finish(out: &mut Vec<u8>, prefix: &[u8], c: usize) -> bool uses alloc {
+    append(&mut out,b";\nlet ") && name(&mut out,&prefix,c)
+        && append(&mut out,b" = if t") && name(&mut out,&prefix,c)
+        && append(&mut out,b" < 0 { 0u8 } else if t") && name(&mut out,&prefix,c)
+        && append(&mut out,b" > 255 { 255u8 } else { t") && name(&mut out,&prefix,c)
+        && append(&mut out,b" as u8 };\n")
+}
+
+pub fn states(out: &mut Vec<u8>, model: &[u64], live: usize) -> bool uses alloc {
+    if !forest::valid(&model) { return false; }
+    let fields = model[140] as usize;
+    let width = model[142] as usize;
+    for c in 0usize..width {
+        if (live & (1usize << (c as u32))) == 0 { continue; }
+        let row = 16*c;
+        let left = 64+4*c;
+        let right = 80+4*c;
+        if !begin(&mut out,b"h",c,model[96+c])
+            || !terms(&mut out,&model[row..row+fields],PAYLOAD)
+            || !terms(&mut out,&model[left..left+width],LEFT)
+            || (model[141] == 2 && !terms(&mut out,&model[right..right+width],RIGHT))
+            || !finish(&mut out,b"h",c) { return false; }
+    }
+    true
+}
+
+// The sequence encoder uses an identity projection. A unit read of a
+// single hidden byte is already in range, regardless of channel order.
+pub fn outputs(out: &mut Vec<u8>, model: &[u64]) -> bool uses alloc {
+    if !forest::valid(&model) { return false; }
+    let width = model[142] as usize;
+    for c in 0usize..(model[143] as usize) {
+        let row = 100+5*c;
+        let mut active = 0usize;
+        let mut index = 0usize;
+        for j in 0usize..width {
+            if model[row+j] != 255 { active += 1; index = j; }
+        }
+        let bias = model[row+4];
+        if active == 1 && bias == 255 && model[row+index] == 256 {
+            if !append(&mut out,b"let ") || !name(&mut out,b"x",c)
+                || !append(&mut out,b" = ") || !name(&mut out,b"h",index)
+                || !append(&mut out,b";\n") { return false; }
+        } else if !begin(&mut out,b"x",c,bias) || !terms(&mut out,&model[row..row+width],HIDDEN)
+            || !finish(&mut out,b"x",c) { return false; }
+    }
+    true
+}
+
+#[test]
+fn live_channels_keep_original_packed_indices() uses alloc {
+    let mut m = [255u64;144];
+    m[140] = 16; m[141] = 2; m[142] = 4; m[143] = 2;
+    m[16] = 256;
+    m[63] = 253; m[79] = 257; m[93] = 254; m[99] = 248;
+    m[103] = 256;
+    m[106] = 254; m[108] = 257; m[109] = 510;
+    let mut hidden: Vec<u8> = vec_new();
+    assert states(&mut hidden,&m,10);
+    assert std::bytes::occurrences(&hidden,b"let h") == 2;
+    assert std::bytes::starts_with(&hidden,b"let th1 = 0i64 + (input[start + 0usize] as% i64);");
+    assert std::bytes::occurrences(&hidden,b"let th3 = -7i64 - (input[start + 15usize] as% i64) * 2i64 + (((left >> 24u32) & 255u64) as i64) * 2i64 - (((right >> 8u32) & 255u64) as i64);") == 1;
+    let mut projected: Vec<u8> = vec_new();
+    assert outputs(&mut projected,&m);
+    assert std::bytes::equal(&projected,b"let x0 = h3;\nlet tx1 = 255i64 - (h1 as i64) + (h3 as i64) * 2i64;\nlet x1 = if tx1 < 0 { 0u8 } else if tx1 > 255 { 255u8 } else { tx1 as u8 };\n");
+}
+
+#[test]
+fn unary_rows_ignore_padding_and_missing_channels() uses alloc {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 1; m[142] = 1; m[143] = 1;
+    m[1] = u64::MAX; m[64] = 254; m[80] = u64::MAX; m[101] = 256;
+    let mut text: Vec<u8> = vec_new();
+    assert states(&mut text,&m,0) && text.len() == 0;
+    assert states(&mut text,&m,1) && outputs(&mut text,&m);
+    assert std::bytes::starts_with(&text,b"let th0 = 0i64 - (((left >> 0u32) & 255u64) as i64);");
+    assert std::bytes::occurrences(&text,b"right") == 0;
+    assert std::bytes::occurrences(&text,b"input") == 0;
+    assert std::bytes::occurrences(&text,b"h1") == 0;
+    m[64] = 252;
+    assert !states(&mut text,&m,1) && !outputs(&mut text,&m[0..143]);
+}

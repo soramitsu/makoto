@@ -1,0 +1,245 @@
+use ml_geometry::{level, point, quarter};
+
+/// The distance of the control points of a quarter circle from its ends, for radius 1:
+/// `4 / 3 (sqrt(2) - 1)`.
+const KAPPA: f64 = 0.5522847498307934;
+
+pub fn circle(path: &mut Path, x: f64, y: f64, r: f64) {
+    ellipse(&mut path, x, y, r, r);
+}
+
+pub fn ellipse(path: &mut Path, x: f64, y: f64, rx: f64, ry: f64) {
+    let u = KAPPA * rx;
+    let v = KAPPA * ry;
+    path.move_to(x + rx, y);
+    path.curve_to(x + rx, y + v, x + u, y + ry, x, y + ry);
+    path.curve_to(x - u, y + ry, x - rx, y + v, x - rx, y);
+    path.curve_to(x - rx, y - v, x - u, y - ry, x, y - ry);
+    path.curve_to(x + u, y - ry, x + rx, y - v, x + rx, y);
+    path.close();
+}
+
+pub fn arc(path: &mut Path, x: f64, y: f64, r: f64, from: Turn, to: Turn, joined: bool) {
+    let x0 = x + r * from.cos;
+    let y0 = y + r * from.sin;
+    if joined && path.verbs.len() > 0 {
+        path.line_to(x0, y0);
+    } else {
+        path.move_to(x0, y0);
+    }
+    let mut a = from;
+    for k in 0..4usize {
+        // The cosine and the sine of the angle that is left.
+        let c = a.cos * to.cos + a.sin * to.sin;
+        let s = a.cos * to.sin - a.sin * to.cos;
+        if c > 0.0 && s <= 0.0 && k > 0 {
+            return;
+        }
+        if c >= 0.0 && s > 0.0 {
+            bend(&mut path, x, y, r, a, to, c, s);
+            return;
+        }
+        let b = Turn { cos: -a.sin, sin: a.cos };
+        bend(&mut path, x, y, r, a, b, 0.0, 1.0);
+        a = b;
+    }
+}
+
+/// One curve from the direction `a` to `b`. The angle between them has the cosine `c` and the
+/// sine `s` and is at most a quarter turn.
+fn bend(path: &mut Path, x: f64, y: f64, r: f64, a: Turn, b: Turn, c: f64, s: f64)
+    uses alloc
+{
+    // The cosine of half the angle t, and with it tan(t / 4) = sin(t / 2) / (1 + cos(t / 2)).
+    let half = f64_sqrt((1.0 + c) / 2.0);
+    let k = 4.0 / 3.0 * r * s / (2.0 * half * (1.0 + half));
+    path.curve_to(
+        x + r * a.cos - k * a.sin,
+        y + r * a.sin + k * a.cos,
+        x + r * b.cos + k * b.sin,
+        y + r * b.sin - k * b.cos,
+        x + r * b.cos,
+        y + r * b.sin,
+    );
+}
+
+pub fn rounded(path: &mut Path, at: Rect, r: f64) {
+    let w = (at.right - at.left) / 2.0;
+    let h = (at.top - at.bottom) / 2.0;
+    let mut c = if w < h { w } else { h };
+    if r < c {
+        c = r;
+    }
+    if !(c > 0.0) {
+        path.rect(at);
+        return;
+    }
+    path.move_to(at.left + c, at.bottom);
+    arc(&mut path, at.right - c, at.bottom + c, c, quarter(3), level(), true);
+    arc(&mut path, at.right - c, at.top - c, c, level(), quarter(1), true);
+    arc(&mut path, at.left + c, at.top - c, c, quarter(1), quarter(2), true);
+    arc(&mut path, at.left + c, at.bottom + c, c, quarter(2), quarter(3), true);
+    path.close();
+}
+
+pub fn arrow(path: &mut Path, from: Point, to: Point, head: f64, wide: f64) {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let long = f64_sqrt(dx * dx + dy * dy);
+    if !(long > 0.0) {
+        return;
+    }
+    let u = dx / long;
+    let v = dy / long;
+    let x = to.x - head * u;
+    let y = to.y - head * v;
+    if head < long {
+        path.move_to(from.x, from.y);
+        path.line_to(x, y);
+    }
+    path.move_to(to.x, to.y);
+    path.line_to(x - 0.5 * wide * v, y + 0.5 * wide * u);
+    path.line_to(x + 0.5 * wide * v, y - 0.5 * wide * u);
+    path.close();
+}
+
+pub fn is_open(kind: Marker) -> bool {
+    kind == Marker::Plus || kind == Marker::Cross || kind == Marker::Asterisk
+}
+
+// Dimensions of the closed markers for the area pi / 4 of a circle of diameter 1, from the
+// area formulas of the regular polygons. `scene_tests/verify.py` recomputes the areas.
+const SQUARE: f64 = 0.4431134627263790;
+const DIAMOND: f64 = 0.6266570686577501;
+/// From the centre of an equilateral triangle to a corner and to a side, and half a side.
+const CORNER: f64 = 0.7775601507781071;
+const SIDE: f64 = 0.3887800753890535;
+const HALF: f64 = 0.6733868435442992;
+const PENTAGON: f64 = 0.5747404630956589;
+const HEXAGON: f64 = 0.5498180553956339;
+/// The points of the star and the corners between them. A pentagram has this ratio.
+const OUTER: f64 = 0.8364466307048548;
+const INNER: f64 = 0.3194941831539232;
+
+/// Cosines and sines of 90, 126, 162 degrees and so on, all tenths of a turn.
+const TENTH_COS: [f64; 10] = [
+    0.0,
+    -0.5877852522924731,
+    -0.9510565162951535,
+    -0.9510565162951535,
+    -0.5877852522924731,
+    0.0,
+    0.5877852522924731,
+    0.9510565162951535,
+    0.9510565162951535,
+    0.5877852522924731,
+];
+const TENTH_SIN: [f64; 10] = [
+    1.0,
+    0.8090169943749475,
+    0.3090169943749474,
+    -0.3090169943749474,
+    -0.8090169943749475,
+    -1.0,
+    -0.8090169943749475,
+    -0.3090169943749474,
+    0.3090169943749474,
+    0.8090169943749475,
+];
+
+pub fn marker(kind: Marker, size: f64) -> Path {
+    let mut p = Path::new();
+    let h = 0.5 * size;
+    match kind {
+        Marker::Circle => circle(&mut p, 0.0, 0.0, h),
+        Marker::Square => {
+            let a = SQUARE * size;
+            p.rect(Rect { left: -a, bottom: -a, right: a, top: a });
+        }
+        Marker::Diamond => {
+            let a = DIAMOND * size;
+            let corners = [point(a, 0.0), point(0.0, a), point(-a, 0.0), point(0.0, -a)];
+            p.polygon(&corners);
+        }
+        Marker::Up => triangle(&mut p, size, level()),
+        Marker::Left => triangle(&mut p, size, quarter(1)),
+        Marker::Down => triangle(&mut p, size, quarter(2)),
+        Marker::Right => triangle(&mut p, size, quarter(3)),
+        Marker::Pentagon => spokes(&mut p, PENTAGON * size, 0.0),
+        Marker::Hexagon => hexagon(&mut p, HEXAGON * size),
+        Marker::Star => spokes(&mut p, OUTER * size, INNER * size),
+        Marker::Plus => upright(&mut p, h),
+        Marker::Cross => diagonal(&mut p, h),
+        Marker::Asterisk => {
+            upright(&mut p, h);
+            diagonal(&mut p, h);
+        }
+    }
+    p
+}
+
+/// A triangle whose point is up before the turn.
+fn triangle(p: &mut Path, size: f64, t: Turn)
+    uses alloc
+{
+    let corners = [
+        ml_geometry::swing(t, 0.0, CORNER * size),
+        ml_geometry::swing(t, -HALF * size, -SIDE * size),
+        ml_geometry::swing(t, HALF * size, -SIDE * size),
+    ];
+    p.polygon(&corners);
+}
+
+/// A star with five points at the distance `outer` and corners at `inner` between them, or a
+/// pentagon when `inner` is 0.
+fn spokes(p: &mut Path, outer: f64, inner: f64)
+    uses alloc
+{
+    for i in 0..10usize {
+        let r = if i % 2 == 0 { outer } else { inner };
+        let x = r * TENTH_COS[i];
+        let y = r * TENTH_SIN[i];
+        if i == 0 {
+            p.move_to(x, y);
+        } else if r != 0.0 {
+            p.line_to(x, y);
+        }
+    }
+    p.close();
+}
+
+/// A hexagon with a point at the top.
+fn hexagon(p: &mut Path, r: f64)
+    uses alloc
+{
+    let x = r * f64_sqrt(0.75);
+    let y = 0.5 * r;
+    let corners = [
+        point(0.0, r),
+        point(-x, y),
+        point(-x, -y),
+        point(0.0, -r),
+        point(x, -y),
+        point(x, y),
+    ];
+    p.polygon(&corners);
+}
+
+fn upright(p: &mut Path, h: f64)
+    uses alloc
+{
+    p.move_to(-h, 0.0);
+    p.line_to(h, 0.0);
+    p.move_to(0.0, -h);
+    p.line_to(0.0, h);
+}
+
+fn diagonal(p: &mut Path, h: f64)
+    uses alloc
+{
+    let d = h * f64_sqrt(0.5);
+    p.move_to(-d, -d);
+    p.line_to(d, d);
+    p.move_to(-d, d);
+    p.line_to(d, -d);
+}

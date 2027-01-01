@@ -1,0 +1,378 @@
+// Number of copies per node. A rule stores feature, signed threshold,
+// copies below the threshold and copies at or above it.
+pub fn valid(g: &[u64], fields: usize) -> bool {
+    g.len() == 4 && g[0] < fields as u64 && g[2] <= 4 && g[3] <= 4
+}
+
+pub fn count(g: &[u64], value: i64) -> usize {
+    if value < (g[1] as% i64) { return g[2] as usize; }
+    g[3] as usize
+}
+
+// Labels contain at most 262144 positions times four copies and eight
+// channels. Even at error 255 on every byte the sum fits in 48 bits.
+pub fn loss(expected: &[u8], actual: &[u8]) -> u64 {
+    assert expected.len() == actual.len() && actual.len() <= 8388608;
+    let mut peak = 0u64;
+    let mut sum = 0u64;
+    for i in 0usize..expected.len() {
+        let x = expected[i] as u64;
+        let y = actual[i] as u64;
+        let delta = if x > y { x-y } else { y-x };
+        if delta > peak { peak = delta; }
+        sum += delta*delta;
+    }
+    (peak << 48) | sum
+}
+
+// A prefix of the hidden bytes needs no output projection. More output
+// channels than states require the usual path, even for an identity.
+pub fn identity(heads: &[u64], width: usize) -> bool {
+    if heads.len() == 0 || heads.len()%5 != 0 || width > 4 || heads.len()/5 > width { return false; }
+    for i in 0usize..(heads.len()/5) {
+        if heads[5*i+4] != 255 { return false; }
+        for j in 0usize..width {
+            let want = if i == j { 256u64 } else { 255u64 };
+            if heads[5*i+j] != want { return false; }
+        }
+    }
+    true
+}
+
+// The caller validates the network once. Evaluate each selected row
+// once, then append any repeated copies in the same channel order.
+pub fn emit(heads: &[u64], state: &[u64], copies: usize, direct: bool, out: &mut Vec<u8>) -> bool uses alloc {
+    let channels = heads.len()/5;
+    if channels == 0 || channels > 8 || heads.len()%5 != 0 || state.len() != 4
+        || copies > 4 || (direct && channels > 4) { return false; }
+    if copies == 0 { return true; }
+    if !vec_try_reserve(&mut out,channels*copies) { return false; }
+    let mut row = [0u8;8];
+    for i in 0usize..channels {
+        if direct { row[i] = state[i] as u8; }
+        else {
+            let mut x = (heads[5*i+4] as i64)-255;
+            for j in 0usize..4 {
+                if state[j] != 0 { x += ((heads[5*i+j] as i64)-255)*(state[j] as i64); }
+            }
+            if x > 255 { x = 255; }
+            if x > 0 { row[i] = x as u8; }
+        }
+    }
+    for i in 0usize..copies {
+        for j in 0usize..channels { vec_push(&mut out,row[j]); }
+    }
+    true
+}
+
+// For n positions, a copies below and b above, solve a*k+b*(n-k)=y.
+// A nonintegral or out-of-range solution returns n+1.
+fn below(id: usize, n: usize, y: usize) -> usize {
+    let a = (id/5) as i64;
+    let b = (id%5) as i64;
+    let diff = (y as i64)-b*(n as i64);
+    let delta = a-b;
+    let k = diff/delta;
+    if k < 0 || k > n as i64 || k*delta != diff { return n+1; }
+    k as usize
+}
+
+// Ignore a split with an unobserved side. Its evidence already supports
+// the corresponding constant rule.
+fn possible(id: usize, counts: &[usize], lengths: &[usize]) -> bool {
+    let mut left = false;
+    let mut right = false;
+    for i in 0usize..counts.len() {
+        let k = below(id,counts[i],lengths[i]);
+        if k > counts[i] { return false; }
+        if k > 0 { left = true; }
+        if k < counts[i] { right = true; }
+    }
+    left && right
+}
+
+// Flipping the sign bit maps signed input order to unsigned heap order.
+const SIGN: u64 = 0x8000000000000000;
+
+fn thresholds(values: &[u64], fields: usize, field: usize, counts: &[usize], lengths: &[usize],
+              ids: &[usize], sorted: &mut Vec<u64>, cuts: &mut [u64]) {
+    let mut low = [0u64;25];
+    let mut high = [u64::MAX;25];
+    let mut start = 0usize;
+    for i in 0usize..counts.len() {
+        let n = counts[i];
+        for j in 0usize..n { sorted[j] = values[(start+j)*fields+field] ^ SIGN; }
+        start += n;
+        heap::sort(&mut sorted[0..n]);
+        let mut any = false;
+        for j in 0usize..ids.len() {
+            let id = ids[j];
+            if low[id] > high[id] { continue; }
+            let k = below(id,n,lengths[i]);
+            // The last lower value must lie strictly below the threshold.
+            // Equal values on opposite sides make the interval empty.
+            if k > 0 {
+                let last = sorted[k-1];
+                if last == u64::MAX {
+                    low[id] = 1;
+                    high[id] = 0;
+                    continue;
+                }
+                if last >= low[id] { low[id] = last+1; }
+            }
+            if k < n && sorted[k] < high[id] { high[id] = sorted[k]; }
+            if low[id] <= high[id] { any = true; }
+        }
+        if !any { return; }
+    }
+    // A feasible split has at least one lower value. Its smallest
+    // permitted threshold is therefore nonzero in unsigned order.
+    for j in 0usize..ids.len() {
+        let id = ids[j];
+        if low[id] <= high[id] { cuts[id] = low[id]; }
+    }
+}
+
+fn append(out: &mut Vec<u64>, feature: usize, threshold: u64, a: usize, b: usize) uses alloc {
+    vec_push(&mut out,feature as u64);
+    vec_push(&mut out,threshold);
+    vec_push(&mut out,a as u64);
+    vec_push(&mut out,b as u64);
+}
+
+fn limit(total: usize) -> usize {
+    let cap = 1048576usize/total;
+    if cap < 4 { return 4; }
+    if cap > 32 { return 32; }
+    cap
+}
+
+pub fn candidates(values: &[u64], fields: usize, counts: &[usize], lengths: &[usize],
+                  outputs: usize) -> Option<Vec<u64>> uses alloc {
+    if fields == 0 || fields > 16 || outputs == 0 || outputs > 8 || counts.len() == 0
+        || lengths.len() != counts.len() { return None; }
+    let mut total = 0usize;
+    let mut largest = 0usize;
+    for i in 0usize..counts.len() {
+        let n = counts[i];
+        if n == 0 || n > 262144-total || lengths[i] > 4*n { return None; }
+        if n > largest { largest = n; }
+        total += n;
+    }
+    if values.len() != total*fields { return None; }
+    let max = limit(total);
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,4*max) { return None; }
+    let mut ids = [0usize;20];
+    let mut size = 0usize;
+    for a in 0usize..5 {
+        let mut constant = true;
+        for i in 0usize..counts.len() {
+            if lengths[i] != counts[i]*a { constant = false; break; }
+        }
+        if constant { append(&mut out,0,0,a,a); }
+        for b in 0usize..5 {
+            if a != b && possible(5*a+b,&counts,&lengths) {
+                ids[size] = 5*a+b;
+                size += 1;
+            }
+        }
+    }
+    if size > 0 {
+        let mut sorted: Vec<u64> = vec_new();
+        if !vec_try_reserve(&mut sorted,largest) { return None; }
+        for i in 0usize..largest { vec_push(&mut sorted,0u64); }
+        let mut cuts = [0u64;400];
+        for f in 0usize..fields {
+            thresholds(&values,fields,f,&counts,&lengths,&ids[0..size],&mut sorted,&mut cuts[25*f..25*f+25]);
+        }
+        // Constants first, then increasing maximum copies, feature and
+        // below count. Scanning above counts in order preserves ties.
+        for copies in 1usize..5 {
+            for f in 0usize..fields {
+                for a in 0usize..(copies+1) {
+                    for b in 0usize..(copies+1) {
+                        if a != copies && b != copies { continue; }
+                        let cut = cuts[25*f+5*a+b];
+                        if cut == 0 { continue; }
+                        append(&mut out,f,cut ^ SIGN,a,b);
+                        if out.len() == 4*max { return Some(out); }
+                    }
+                }
+            }
+        }
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn check_pairs(values: &[u64], lengths: &[usize], expected: &[u64]) -> Option<()> uses alloc {
+    let counts = [3usize;2];
+    let rules = candidates(&values,1,&counts,&lengths,1)?;
+    let mut found = [0u64;25];
+    assert rules.len()%4 == 0 && rules.len() > 0;
+    for i in 0usize..(rules.len()/4) {
+        let at = 4*i;
+        assert valid(&rules[at..at+4],1);
+        let id = (5*rules[at+2]+rules[at+3]) as usize;
+        assert found[id] == 0;
+        found[id] = rules[at+1]+1;
+    }
+    for i in 0usize..25 { assert found[i] == expected[i]; }
+    Some(())
+}
+
+// Enumerate all distinct nonconstant partitions of {-1,0,1,3} directly.
+// For each pair of target lengths compare the complete set of rules,
+// including the smallest permitted threshold in the gap after 1.
+#[test]
+fn all_short_sequences_with_ties() uses alloc {
+    let mut values = [3u64,0,3,0,0,1];
+    values[1] = u64::MAX;
+    values[4] = u64::MAX;
+    for first in 0usize..13 {
+        for second in 0usize..13 {
+            let mut lengths = [0usize;2];
+            lengths[0] = first;
+            lengths[1] = second;
+            let mut expected = [0u64;25];
+            let mut found = false;
+            for cut in 0usize..3 {
+                for a in 0usize..5 {
+                    for b in 0usize..5 {
+                        if a == b && cut != 0 { continue; }
+                        let mut totals = [0usize;2];
+                        for i in 0usize..6 {
+                            if (values[i] as% i64) < cut as i64 { totals[i/3] += a; }
+                            else { totals[i/3] += b; }
+                        }
+                        if totals[0] == first && totals[1] == second {
+                            expected[5*a+b] = (cut+1) as u64;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            let got = check_pairs(&values,&lengths,&expected);
+            assert (got == Some(())) == found;
+        }
+    }
+}
+
+fn negative_split() -> Option<()> uses alloc {
+    let values = [3u64,0,4,0,2,0,5,0,3,0,2,0];
+    let mut rows = [0u64;12];
+    for i in 0usize..6 { rows[2*i+1] = ((values[2*i] as i64)-6) as% u64; }
+    let counts = [1usize,1,2,2];
+    let lengths = [4usize,0,4,8];
+    let rule = candidates(&rows,2,&counts,&lengths,8)?;
+    assert rule.len() == 4 && rule[0] == 1 && rule[1] as% i64 == -2;
+    assert rule[2] == 4 && rule[3] == 0;
+    assert count(&rule,-3) == 4 && count(&rule,-2) == 0;
+    let empty = [0usize;4];
+    let none = candidates(&rows,2,&counts,&empty,8)?;
+    assert none.len() == 4 && count(&none,-7) == 0 && count(&none,7) == 0;
+    Some(())
+}
+
+#[test]
+fn signed_and_constant_rules() uses alloc {
+    assert negative_split() == Some(());
+}
+
+// A threshold is one greater than the largest observed lower value.
+// Check both the gap above i64::MIN and equality with i64::MAX.
+fn endpoints() -> Option<()> uses alloc {
+    let counts = [1usize;2];
+    let lengths = [0usize,1];
+    let mut values = [0u64;2];
+    values[0] = SIGN;
+    values[1] = SIGN-1;
+    let first = candidates(&values,1,&counts,&lengths,1)?;
+    assert first.len() == 4 && first[1] == SIGN+1;
+    values[0] = SIGN-2;
+    let last = candidates(&values,1,&counts,&lengths,1)?;
+    assert last.len() == 4 && last[1] == SIGN-1;
+    assert count(&last,values[0] as% i64) == 0 && count(&last,values[1] as% i64) == 1;
+    Some(())
+}
+
+#[test]
+fn signed_endpoints() uses alloc {
+    assert endpoints() == Some(());
+}
+
+fn capped() -> Option<()> uses alloc {
+    // One constant followed by pairs of splits in feature order.
+    let mut small = [0u64;32];
+    for i in 16usize..32 { small[i] = 1; }
+    let counts = [2usize;1];
+    let lengths = [4usize;1];
+    let rules = candidates(&small,16,&counts,&lengths,1)?;
+    assert rules.len() == 128 && rules[0] == 0 && rules[1] == 0 && rules[2] == 2 && rules[3] == 2;
+    for i in 0usize..31 {
+        let p = 4*(i+1);
+        assert rules[p] == (i/2) as u64 && rules[p+1] == 1;
+        assert rules[p+2] == (1+2*(i%2)) as u64 && rules[p+3] == 4-rules[p+2];
+    }
+    // Five alignments fit the data, only four pass the large-input cap.
+    let mut large: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut large,262144);
+    for i in 0usize..262144 { vec_push(&mut large,(i%2) as u64); }
+    let many = [262144usize;1];
+    let twice = [524288usize;1];
+    let few = candidates(&large,1,&many,&twice,1)?;
+    let wanted = [0u64,0,2,2, 0,1,1,3, 0,1,3,1, 0,1,0,4];
+    assert few.len() == wanted.len();
+    for i in 0usize..wanted.len() { assert few[i] == wanted[i]; }
+    Some(())
+}
+
+#[test]
+fn ranked_ambiguity_limits() uses alloc {
+    assert limit(1) == 32 && limit(65536) == 16 && limit(262144) == 4;
+    assert capped() == Some(());
+}
+
+fn accepted(values: &[u64], counts: &[usize], lengths: &[usize], outputs: usize) -> Option<()> uses alloc {
+    let rules = candidates(&values,1,&counts,&lengths,outputs)?;
+    Some(())
+}
+
+#[test]
+fn invalid_evidence() uses alloc {
+    let tied = [2u64;2];
+    let counts = [2usize;1];
+    let odd = [1usize;1];
+    let over = [9usize;1];
+    assert accepted(&tied,&counts,&odd,1) == None;
+    assert accepted(&tied,&counts,&over,1) == None;
+    assert accepted(&tied,&counts,&counts,0) == None;
+    assert accepted(&tied,&counts,&counts,9) == None;
+    assert accepted(&tied,&counts,&counts[0..0],1) == None;
+    assert accepted(&tied[0..1],&counts,&counts,1) == None;
+    let bad = [0u64,0,5,1];
+    assert !valid(&bad,1) && !valid(&bad[0..3],1);
+}
+
+#[test]
+fn repeated_emission_and_loss() uses alloc {
+    let mut heads = [255u64;10];
+    heads[0] = 256;
+    heads[6] = 256;
+    let state = [30u64,120,0,0];
+    assert identity(&heads,2) && !identity(&heads,1);
+    let mut out: Vec<u8> = vec_new();
+    assert emit(&heads,&state,0,true,&mut out) && out.len() == 0;
+    assert emit(&heads,&state,1,true,&mut out);
+    heads[1] = 254;
+    heads[6] = 257;
+    heads[9] = 285;
+    assert !identity(&heads,2);
+    assert emit(&heads,&state,3,false,&mut out);
+    let expected = [30u8,120,0,255,0,255,0,255];
+    assert loss(&expected,&out) == 0;
+    let other = [20u8,121,0,255,0,255,0,255];
+    assert loss(&other,&out) == (10u64 << 48)+101;
+    assert !emit(&heads,&state,5,false,&mut out);
+}

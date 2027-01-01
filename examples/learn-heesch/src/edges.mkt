@@ -1,0 +1,153 @@
+// Look for tiles with marked edges that have many coronas and no tiling.
+// Families: bumps and dents only, the same with plain edges but rotations
+// only, and bumps and dents with left and right edges.
+pub const PAIRS: usize = 0;
+pub const TURNS: usize = 1;
+pub const SIDED: usize = 2;
+// Room for the marks of one tile, six per cell.
+pub const ROW: usize = 60;
+
+pub fn turns(family: usize) -> usize { if family == TURNS { 6 } else { 12 } }
+
+// Outer edges as 6*cell+direction.
+pub fn outer(key: u128, n: usize, edges: &mut [usize]) -> usize {
+    let mut m = 0usize;
+    for i in 0usize..n {
+        for k in 0usize..6 {
+            if hex::holds(key, n, hex::cell_q(key, i)+hex::step_q(k), hex::cell_r(key, i)+hex::step_r(k)) { continue; }
+            edges[m] = 6*i+k;
+            m += 1;
+        }
+    }
+    m
+}
+
+// Bumps minus dents. A tiling pairs every bump with a dent, so only a
+// balanced tile can have one.
+pub fn excess(marks: &[usize], n: usize) -> i64 {
+    let mut sum = 0i64;
+    for i in 0usize..6*n {
+        if marks[i] == marked::BUMP { sum += 1; }
+        if marks[i] == marked::DENT { sum -= 1; }
+    }
+    sum
+}
+
+fn draw(rng: &mut [u64], bound: usize) -> usize {
+    (history::word(&mut rng) % (bound as u64)) as usize
+}
+
+fn flat(family: usize, rng: &mut [u64]) -> usize {
+    if family == TURNS || draw(&mut rng, 2) == 0 { marked::LEFT } else { marked::RIGHT }
+}
+
+// Random marks with the given number of dents and surplus bumps. Without
+// flat edges in the family, the dents follow from the surplus.
+pub fn random(key: u128, n: usize, family: usize, dents: usize, extra: usize, rng: &mut [u64],
+              marks: &mut [usize]) -> bool {
+    let mut edges = [0usize; 60];
+    let m = outer(key, n, &mut edges);
+    let low = if family == PAIRS { (m-extra)/2 } else { dents };
+    if 2*low+extra > m || (family == PAIRS && 2*low+extra != m) { return false; }
+    for i in 0usize..6*n { marks[i] = marked::INNER; }
+    for i in 1usize..m {
+        let j = draw(&mut rng, i+1);
+        let x = edges[i];
+        edges[i] = edges[j];
+        edges[j] = x;
+    }
+    for i in 0usize..m {
+        marks[edges[i]] = if i < low { marked::DENT } else if i < 2*low+extra { marked::BUMP }
+                          else { flat(family, &mut rng) };
+    }
+    true
+}
+
+// Exchange the marks of two outer edges, or turn a bump and a dent into flat
+// edges or back. The surplus stays the same.
+pub fn mutate(key: u128, n: usize, family: usize, rng: &mut [u64], marks: &mut [usize]) {
+    let mut edges = [0usize; 60];
+    let m = outer(key, n, &mut edges);
+    let rounds = 1 + draw(&mut rng, 3)/2;
+    for round in 0usize..rounds {
+        for tries in 0usize..64 {
+            let i = edges[draw(&mut rng, m)];
+            let j = edges[draw(&mut rng, m)];
+            if i == j { continue; }
+            let a = marks[i];
+            let b = marks[j];
+            if family != PAIRS && draw(&mut rng, 3) == 0 {
+                if a <= marked::DENT && b == 1-a {
+                    marks[i] = flat(family, &mut rng);
+                    marks[j] = flat(family, &mut rng);
+                    break;
+                }
+                if a >= marked::LEFT && b >= marked::LEFT {
+                    marks[i] = marked::BUMP;
+                    marks[j] = marked::DENT;
+                    break;
+                }
+                continue;
+            }
+            if family == SIDED && a >= marked::LEFT && draw(&mut rng, 4) == 0 {
+                marks[i] = marked::mirrored(a);
+                break;
+            }
+            if a == b { continue; }
+            marks[i] = b;
+            marks[j] = a;
+            break;
+        }
+    }
+}
+
+pub struct Probe {
+    pub depth: usize,
+    pub outcome: usize,
+    pub steps: usize,
+    // Most tiles standing at the depth that was not reached.
+    pub most: usize,
+}
+
+// Checked coronas under a step limit per depth.
+pub fn probe(f: &mut marked::Field, key: u128, n: usize, marks: &[usize], family: usize,
+             steps: usize, cap: usize) -> Probe uses alloc {
+    let mut r = Probe { depth: 0, outcome: corona::REACHED, steps: 0, most: 0 };
+    marked::load(&mut f, key, n, &marks, turns(family));
+    let tile = marked::described(key, n, &marks);
+    for target in 1usize..cap+1 {
+        r.outcome = marked::run(&mut f, &tile, family != TURNS, target, steps);
+        r.steps += f.steps;
+        r.most = f.most;
+        if r.outcome != corona::REACHED { break; }
+        r.depth = target;
+    }
+    r
+}
+
+pub struct Tiling {
+    // Copies per period of a checked tiling, or zero.
+    pub copies: usize,
+    pub tried: usize,
+    pub cut: usize,
+}
+
+// Copies from low through high. The tile must be the loaded one.
+pub fn tiling(f: &marked::Field, tile: &[usize], mirror: bool, low: usize, high: usize,
+              limit: usize) -> Tiling uses alloc {
+    let mut r = Tiling { copies: 0, tried: 0, cut: 0 };
+    let mut c = marked::cycles(&f, limit);
+    for copies in low..high+1 {
+        let hit = cycle::find(&mut c, copies);
+        r.tried += c.tried;
+        r.cut += c.cut;
+        if hit {
+            let place = cycle::tiles(&c);
+            let cells = marked::repeated(&f, &place);
+            assert check::matched_periodic(&tile, mirror, &cells, c.a, c.b, c.d);
+            r.copies = copies;
+            break;
+        }
+    }
+    r
+}

@@ -1,0 +1,132 @@
+// Statements, digests and the printed forms of a list of obligations.
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_items::OB_SPAN;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::push;
+use ob_world::World;
+use ob_world::fail;
+use ob_world::name_text;
+
+pub fn oldest_first(w: &World, head: u64) -> Vec<u64> uses alloc {
+    let mut rev: Vec<u64> = vec_new();
+    let mut at = head;
+    while at != 0 { push(&mut rev,at); at = w.heap[at as usize]; }
+    let mut out: Vec<u64> = vec_new();
+    let mut i = rev.len();
+    while i > 0 { i -= 1; push(&mut out,rev[i]); }
+    out
+}
+
+// The Lean statement of obligation `k`.
+pub fn goal_statement(w: &mut World, o: &Obligations, k: usize) -> Option<Vec<u8>> uses alloc {
+    let at = OB*k;
+    let bs = oldest_first(&w,o.list[at+OB_BINDERS]);
+    let hs = oldest_first(&w,o.list[at+OB_FACTS]);
+    let mut binders: Vec<u64> = vec_new();
+    let mut hyps: Vec<u64> = vec_new();
+    for i in 0usize..bs.len() { let c = bs[i] as usize; push(&mut binders,w.heap[c+1]); push(&mut binders,w.heap[c+2]); }
+    for i in 0usize..hs.len() { push(&mut hyps,w.heap[(hs[i] as usize)+1]); }
+    let mut out: Vec<u8> = vec_new();
+    let mut done = false;
+    match printed(&binders,&hyps,o.list[at+OB_CLAIM],&w.t,&mut out) { Some(_) => { done = true; }, None => {}, }
+    if done { return Some(out); }
+    let id = name_text(&w,o.list[at+OB_ID]);
+    let mut m: Vec<u8> = vec_new();
+    cat(&mut m,b"goal `");
+    cat(&mut m,&id);
+    cat(&mut m,b"` could not be printed");
+    let span = o.list[at+OB_SPAN];
+    fail(&mut w,b"U0005",span,&m);
+    None
+}
+fn printed(binders: &[u64], hyps: &[u64], claim: u64, t: &Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let text = ob_term::statement(&binders,&hyps,claim,&t)?;
+    cat(&mut out,&text);
+    Some(())
+}
+
+// SHA-256 over a domain tag and the parts of the text.
+pub fn digest_of(kind: &[u8], text: &[u8]) -> Option<[u8;64]> uses alloc {
+    let mut s = std::sha256::stream();
+    let mut head: Vec<u8> = vec_new();
+    cat(&mut head,b"makoto.");
+    cat(&mut head,&kind);
+    cat(&mut head,b".v1\x00");
+    if !std::sha256::update(&mut s,&head) || !std::sha256::update(&mut s,&text) { return None; }
+    std::sha256::finalize(&s)
+}
+
+// The digest of a proof script in its normal form.
+pub fn script_digest(normal: &[u8]) -> Option<[u8;64]> uses alloc { digest_of(b"script",&normal) }
+
+pub fn quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    cat(&mut out,b"\"");
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c >= 32 && c != 34 && c != 92 { continue; }
+        cat(&mut out,&text[from..i]);
+        from = i+1;
+        if c == 34 { cat(&mut out,b"\\\""); }
+        else if c == 92 { cat(&mut out,b"\\\\"); }
+        else if c == 8 { cat(&mut out,b"\\b"); }
+        else if c == 9 { cat(&mut out,b"\\t"); }
+        else if c == 10 { cat(&mut out,b"\\n"); }
+        else if c == 12 { cat(&mut out,b"\\f"); }
+        else if c == 13 { cat(&mut out,b"\\r"); }
+        else {
+            let digits = b"0123456789abcdef";
+            let pair = [digits[(c >> 4) as usize], digits[(c & 15) as usize]];
+            cat(&mut out,b"\\u00");
+            cat(&mut out,&pair);
+        }
+    }
+    cat(&mut out,&text[from..text.len()]);
+    cat(&mut out,b"\"");
+}
+
+// The digest of a goal binds its statement to the rule set, the prelude and
+// the definitions. The digests are given as hexadecimal digits.
+pub fn goal_digest(rules: u64, prelude: &[u8], definitions: &[u8], text: &[u8]) -> Option<[u8;64]> uses alloc {
+    let mut record: Vec<u8> = vec_new();
+    cat(&mut record,b"{\"definitions\":\"sha256:");
+    cat(&mut record,&definitions);
+    cat(&mut record,b"\",\"prelude\":\"sha256:");
+    cat(&mut record,&prelude);
+    cat(&mut record,b"\",\"rules\":");
+    cat_number(&mut record,rules);
+    cat(&mut record,b",\"statement\":");
+    quoted(&mut record,&text);
+    cat(&mut record,b"}");
+    digest_of(b"goal",&record)
+}
+
+// The definition of goal `n` in the generated module, after an empty line.
+pub fn goal_block(out: &mut Vec<u8>, n: usize, text: &[u8]) uses alloc {
+    cat(&mut out,b"\ndef G");
+    cat_number(&mut out,n as u64);
+    cat(&mut out,b" : Prop :=\n  ");
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] != 10 { continue; }
+        cat(&mut out,&text[from..i+1]);
+        cat(&mut out,b"  ");
+        from = i+1;
+    }
+    cat(&mut out,&text[from..text.len()]);
+    cat(&mut out,b"\n");
+}
+
+pub fn goals_prologue(out: &mut Vec<u8>) uses alloc { cat(&mut out,b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n"); }
+pub fn goals_footer(out: &mut Vec<u8>) uses alloc { cat(&mut out,b"\nend MakotoPkg.Goals\n"); }
+
+// The digest of formal/lean/Makoto/Prelude.lean. check.sh compares it with
+// the file.
+pub fn prelude_digest(out: &mut Vec<u8>) uses alloc { cat(&mut out,b"e34334bf6cb7d4c13ab776306208f1026b99f853817a715413b9595721a603cf"); }

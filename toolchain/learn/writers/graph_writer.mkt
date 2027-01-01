@@ -1,0 +1,128 @@
+// Emit standalone predictors from the fixed-pitch graph models.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use counts::Layout;
+
+pub fn columns(net: &[u64]) -> Layout {
+    Layout { start: 0, fields: net[357] as usize, edges: net[358] as usize, links: 0 }
+}
+
+fn start(out: &mut Vec<u8>, label: &[u8], teacher: &[u8], shape: &Layout, rooted: bool) -> bool uses alloc {
+    loops::item(&label) && loops::item(&teacher) && !std::bytes::equal(&label,&teacher)
+        && append(&mut out,b"fn ") && append(&mut out,&label) && append(&mut out,b"(")
+        && graph_input::args(&mut out,&shape,false,rooted,true) && append(&mut out,b") -> ")
+}
+
+// Package callers supplying a teacher must also check its types and
+// effects. Arity includes both endpoint slices and the root index.
+pub fn scalar_for(label: &[u8], net: &[u64], teacher: &[u8], arity: usize, gather: bool)
+                  -> Option<Vec<u8>> uses alloc {
+    if !network::valid(&net) { return None; }
+    let shape = columns(&net);
+    if arity != shape.fields+shape.edges+3 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if !start(&mut out,&label,&teacher,&shape,true) || !append(&mut out,b"u8 {\n")
+        || !graph_input::guards(&mut out,&shape,&teacher,false,true,4096,false,graph_plan::isolated(&net))
+        || (gather && !graph_plan::gather(&mut out,&net))
+        || !propagation::root(&mut out,&net) || !append(&mut out,b"y0\n}\n") { return None; }
+    Some(out)
+}
+
+pub fn scalar(label: &[u8], net: &[u64], teacher: &[u8], gather: bool) -> Option<Vec<u8>> uses alloc {
+    if net.len() != 361 || net[357] > 8 || net[358] > 8 { return None; }
+    scalar_for(&label,&net,&teacher,(net[357]+net[358]+3) as usize,gather)
+}
+
+fn refused(net: &[u64], args: usize) -> bool uses alloc {
+    let emitted = scalar_for(b"fitted",&net,b"fallback",args,false);
+    match emitted { Some(_) => false, None => true, }
+}
+
+#[test]
+fn malformed_shapes_and_weights_do_not_emit() uses alloc {
+    let mut net = [255u64;361];
+    net[357] = 2; net[358] = 0; net[359] = 2; net[360] = 2;
+    net[0] = 256; net[9] = 256;
+    net[80] = 256; net[85] = 256; net[116] = 256; net[121] = 256;
+    net[352] = 256;
+    assert !refused(&net,5) && refused(&net,4);
+    net[69] = 252;
+    assert refused(&net,5);
+    net[69] = 254;
+    assert !refused(&net,5);
+    net[357] = 0;
+    assert refused(&net,5) && refused(&net,3) && refused(&net[0..0],0);
+}
+
+fn members(ty: &[u8], fields: &[Vec<u8>], width: usize, rooted: bool) -> bool {
+    if ty.len() == 0 { return fields.len() == 0 && (rooted || width == 1); }
+    if !source::name(&ty) || fields.len() != width { return false; }
+    for i in 0usize..fields.len() {
+        if !source::name(&fields[i]) { return false; }
+        for j in 0usize..i {
+            if std::bytes::equal(&fields[i],&fields[j]) { return false; }
+        }
+    }
+    true
+}
+
+fn construct(out: &mut Vec<u8>, ty: &[u8], fields: &[Vec<u8>], width: usize, rooted: bool)
+             -> bool uses alloc {
+    if ty.len() == 0 && !rooted { return append(&mut out,b"col0\n}\n"); }
+    if ty.len() > 0 {
+        if !append(&mut out,&ty) || !append(&mut out,b" { ") { return false; }
+    } else if !append(&mut out,b"[") { return false; }
+    for c in 0usize..width {
+        if c > 0 && !append(&mut out,b", ") { return false; }
+        if ty.len() > 0 && (!append(&mut out,&fields[c]) || !append(&mut out,b": ")) { return false; }
+        if rooted {
+            if !append(&mut out,b"y") { return false; }
+        } else if !append(&mut out,b"col") { return false; }
+        if !append_decimal(&mut out,c as u64) { return false; }
+    }
+    if ty.len() == 0 { return append(&mut out,b"]\n}\n"); }
+    append(&mut out,b" }\n}\n")
+}
+
+// A root returns one byte per head. A node table stores each head in
+// its own fixed-size column, leaving slots beyond the last vertex zero.
+pub fn multi(label: &[u8], net: &[u64], teacher: &[u8], ty: &[u8], fields: &[Vec<u8>],
+             capacity: Option<usize>) -> Option<Vec<u8>> uses alloc {
+    if !network::valid_multi(&net) { return None; }
+    let width = net[396] as usize;
+    let rooted = capacity == None;
+    let cap = match capacity { Some(n) => n, None => 4096usize, };
+    let shape = columns(&net);
+    let mut out: Vec<u8> = vec_new();
+    if cap == 0 || cap > 4096 || !members(&ty,&fields,width,rooted)
+        || !start(&mut out,&label,&teacher,&shape,rooted) { return None; }
+    if ty.len() > 0 {
+        if !append(&mut out,&ty) { return None; }
+    } else {
+        let size = if rooted { width } else { cap };
+        if !append(&mut out,b"[u8; ") || !append_decimal(&mut out,size as u64)
+            || !append(&mut out,b"]") { return None; }
+    }
+    if !append(&mut out,b" {\n")
+        || !graph_input::guards(&mut out,&shape,&teacher,false,rooted,cap,false,None) { return None; }
+    if rooted {
+        if !propagation::root(&mut out,&net) { return None; }
+    } else {
+        if !propagation::states(&mut out,&net,net[360] as usize,cap) { return None; }
+        for c in 0usize..width {
+            if !append(&mut out,b"let mut col") || !append_decimal(&mut out,c as u64)
+                || !append(&mut out,b" = [0u8; ") || !append_decimal(&mut out,cap as u64)
+                || !append(&mut out,b"];\n") { return None; }
+        }
+        if !append(&mut out,b"for vertex in 0usize..v0.len() {\n")
+            || !propagation::vertex(&mut out,&net) { return None; }
+        for c in 0usize..width {
+            if !append(&mut out,b"col") || !append_decimal(&mut out,c as u64)
+                || !append(&mut out,b"[vertex] = y") || !append_decimal(&mut out,c as u64)
+                || !append(&mut out,b";\n") { return None; }
+        }
+        if !append(&mut out,b"}\n") { return None; }
+    }
+    if !construct(&mut out,&ty,&fields,width,rooted) { return None; }
+    Some(out)
+}

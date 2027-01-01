@@ -1,0 +1,290 @@
+// Comparison operands and opaque vocabularies suggest inputs only. Answer
+// every proposal with a disagreement bit, including cache hits. A teacher
+// error ends the caller's loop immediately, leaving the check incomplete.
+const STOP: usize = 0;
+const PRODUCT: usize = 1;
+const NEIGHBORS: usize = 2;
+const VERIFIED: usize = 3;
+
+pub struct Stream {
+    phase: usize,
+    pending: bool,
+    left: usize,
+    fields: usize,
+    maxima: [u64;6],
+    row: [u64;6],
+    // Up to 64 vocabulary entries per axis. The zero slot is implicit
+    // only when there are fewer than 64 compatible nonzero values.
+    axes: [u64;384],
+    lengths: [usize;6],
+    attempts: usize,
+    index: usize,
+    // Keep the first five distinct misses. The fifth rules out repair.
+    points: [u64;30],
+    hits: usize,
+    cube: usize,
+    pattern: usize,
+}
+
+// Misses are complete records in observation order. Preserve any hits
+// from the earlier boundary and relationship passes.
+pub fn isolated(widths: &[usize], misses: &[u64], limit: usize) -> Stream {
+    let n = widths.len();
+    let mut s = Stream { phase: STOP, pending: false, left: limit, fields: n,
+                         maxima: [0u64;6], row: [0u64;6], axes: [0u64;384],
+                         lengths: [0usize;6], attempts: 0, index: 0,
+                         points: [0u64;30], hits: 0, cube: 1, pattern: 0 };
+    if n == 0 || n > 6 || limit == 0 || misses.len()%n != 0 || misses.len()/n > 5 {
+        return s;
+    }
+    for j in 0usize..n {
+        let w = widths[j];
+        if w == 0 || w > 64 { return s; }
+        s.maxima[j] = u64::MAX >> ((64-w) as u32);
+        s.cube *= 3;
+    }
+    for i in 0usize..misses.len() {
+        if misses[i] > s.maxima[i%n] { return s; }
+        s.points[i] = misses[i];
+    }
+    s.hits = misses.len()/n;
+    s.phase = NEIGHBORS;
+    s
+}
+
+pub fn combinations(widths: &[usize], values: &[u64], limit: usize, misses: &[u64]) -> Stream {
+    let mut s = isolated(&widths,&misses,limit);
+    if values.len() == 0 || values.len() > 64 { s.phase = STOP; }
+    if s.phase == STOP { return s; }
+    s.phase = PRODUCT;
+    s.attempts = 1;
+    for j in 0usize..s.fields {
+        let max = s.maxima[j];
+        let mut count = 0usize;
+        if max == 1 {
+            s.axes[64*j+1] = 1;
+            count = 2;
+        } else {
+            for i in 0usize..values.len() {
+                let x = values[i];
+                if x > 0 && x <= max {
+                    s.axes[64*j+count] = x;
+                    count += 1;
+                }
+            }
+            if count < 64 { count += 1; }
+        }
+        s.lengths[j] = count;
+        s.attempts *= count;
+        if s.attempts > 4096 { s.attempts = 4096; }
+    }
+    s
+}
+
+// The last field varies fastest for the product. The neighborhood uses
+// the first field as the low ternary digit, skipping each clipped edge.
+fn neighbor(s: &mut Stream) -> bool {
+    if s.hits == 0 || s.hits > 4 { s.phase = STOP; return false; }
+    for j in 0usize..s.fields {
+        if s.maxima[j] == 1 { s.phase = STOP; return false; }
+    }
+    while s.pattern < s.hits*s.cube {
+        let base = (s.pattern/s.cube)*s.fields;
+        let mut digits = s.pattern%s.cube;
+        s.pattern += 1;
+        let mut valid = true;
+        let mut changed = false;
+        for j in 0usize..s.fields {
+            let x = s.points[base+j];
+            let digit = digits%3;
+            digits /= 3;
+            if digit == 0 {
+                if x == 0 { valid = false; break; }
+                s.row[j] = x-1;
+                changed = true;
+            } else if digit == 2 {
+                if x == s.maxima[j] { valid = false; break; }
+                s.row[j] = x+1;
+                changed = true;
+            } else { s.row[j] = x; }
+        }
+        if valid && changed { return true; }
+    }
+    s.phase = VERIFIED;
+    false
+}
+
+pub fn next(s: &mut Stream, row: &mut [u64]) -> bool {
+    if s.phase == STOP || s.phase == VERIFIED { return false; }
+    if s.pending || row.len() != s.fields { s.phase = STOP; return false; }
+    if s.index < s.attempts {
+        let mut index = s.index;
+        for k in 0usize..s.fields {
+            let j = s.fields-1-k;
+            s.row[j] = s.axes[64*j+index%s.lengths[j]];
+            index /= s.lengths[j];
+        }
+        s.index += 1;
+    } else {
+        s.phase = NEIGHBORS;
+        if !neighbor(&mut s) { return false; }
+    }
+    // Even with no proposals left, the last valid neighbor may have just
+    // been checked. Only reject the budget when another row is required.
+    if s.left == 0 { s.phase = STOP; return false; }
+    s.left -= 1;
+    for j in 0usize..s.fields { row[j] = s.row[j]; }
+    s.pending = true;
+    true
+}
+
+fn remember(s: &mut Stream) {
+    if s.hits == 5 { return; }
+    for i in 0usize..s.hits {
+        let mut j = 0usize;
+        while j < s.fields && s.row[j] == s.points[i*s.fields+j] { j += 1; }
+        if j == s.fields { return; }
+    }
+    for j in 0usize..s.fields { s.points[s.hits*s.fields+j] = s.row[j]; }
+    s.hits += 1;
+}
+
+// Return whether the stream was waiting for this response. A disagreement
+// on any neighbor ends the check, including a diagonal or another hit.
+pub fn answer(s: &mut Stream, wrong: bool) -> bool {
+    if !s.pending || s.phase == STOP { return false; }
+    s.pending = false;
+    if wrong {
+        if s.phase == PRODUCT { remember(&mut s); }
+        else { s.phase = STOP; }
+    }
+    true
+}
+
+pub fn complete(s: &Stream) -> bool { s.phase == VERIFIED }
+
+// Product disagreements enter the repair set. A neighbor disagreement
+// disqualifies the set without extending it.
+pub fn crossing(s: &Stream) -> bool { s.pending && s.phase == PRODUCT }
+
+// Check the whole prefix independently, including clipping on the wide
+// upper edge. None represents the teacher refusing the first neighbor.
+fn replay(limit: usize, diagonal: bool, refuse: bool, calls: &mut usize) -> Option<bool> {
+    let widths = [64usize,8];
+    let m = u64::MAX;
+    let values = [63u64,m];
+    let expected = [63u64,63, 63,0, m,63, m,0, 0,63, 0,0,
+                    m-1,62, m,62, m-1,63, m-1,64, m,64];
+    let mut s = combinations(&widths,&values,limit,&values[0..0]);
+    let mut row = [0u64;2];
+    calls = 0;
+    while next(&mut s,&mut row) {
+        assert row[0] == expected[2*calls] && row[1] == expected[2*calls+1];
+        assert row[1] <= 255 && !complete(&s);
+        calls += 1;
+        if refuse && row[0] == m-1 && row[1] == 62 { return None; }
+        let point = row[0] == m && row[1] == 63;
+        let other = diagonal && row[0] == m-1 && row[1] == 64;
+        assert answer(&mut s,point || other);
+    }
+    assert !next(&mut s,&mut row);
+    Some(complete(&s))
+}
+
+#[test]
+fn guidance_checks_neighbors_and_respects_budget_and_widths() {
+    let mut calls = 0usize;
+    assert replay(100,false,false,&mut calls) == Some(true) && calls == 11;
+    assert replay(11,false,false,&mut calls) == Some(true) && calls == 11;
+    assert replay(10,false,false,&mut calls) == Some(false) && calls == 10;
+    assert replay(100,true,false,&mut calls) == Some(false) && calls == 10;
+    assert replay(100,false,true,&mut calls) == None && calls == 7;
+}
+
+#[test]
+fn full_vocabulary_keeps_the_last_pair_and_bounds_higher_products() {
+    let widths = [8usize,16,64];
+    let mut values = [0u64;64];
+    for i in 0usize..64 { values[i] = (i+1) as u64; }
+    let mut pairs = combinations(&widths[0..2],&values,4104,&values[0..0]);
+    let mut row = [0u64;3];
+    for i in 0usize..4096 {
+        assert next(&mut pairs,&mut row[0..2]);
+        assert row[0] == (i/64+1) as u64 && row[1] == (i%64+1) as u64;
+        assert answer(&mut pairs,i == 4095);
+    }
+    for i in 0usize..8 {
+        assert next(&mut pairs,&mut row[0..2]);
+        assert !complete(&pairs) && answer(&mut pairs,false);
+    }
+    assert !next(&mut pairs,&mut row[0..2]) && complete(&pairs);
+    let mut triples = combinations(&widths,&values,65536,&values[0..0]);
+    let mut calls = 0usize;
+    while next(&mut triples,&mut row) {
+        assert row[0] == 1 && row[1] == (calls/64+1) as u64 && row[2] == (calls%64+1) as u64;
+        assert answer(&mut triples,false);
+        calls += 1;
+    }
+    assert calls == 4096 && !complete(&triples);
+}
+
+#[test]
+fn boolean_axes_and_incompatible_hints_do_not_authorize_point_repairs() {
+    let widths = [1usize,8,64];
+    let values = [0u64,7,256,u64::MAX];
+    let wide = [7u64,256,u64::MAX,0];
+    let mut s = combinations(&widths,&values,100,&values[0..0]);
+    let mut row = [0u64;3];
+    for i in 0usize..16 {
+        assert next(&mut s,&mut row);
+        let byte = if i%8 < 4 { 7u64 } else { 0u64 };
+        assert row[0] == (i/8) as u64 && row[1] == byte && row[2] == wide[i%4];
+        assert answer(&mut s,i == 0);
+    }
+    assert !next(&mut s,&mut row) && !complete(&s);
+}
+
+#[test]
+fn prior_hits_share_slots_and_the_fifth_distinct_hit_blocks_repair() {
+    let widths = [8usize];
+    let values = [2u64,6,10,14,18,22];
+    let mut s = combinations(&widths,&values[0..4],13,&values[0..2]);
+    let expected = [2u64,6,10,14,0, 1,3,5,7,9,11,13,15];
+    let mut row = [0u64];
+    for i in 0usize..expected.len() {
+        assert next(&mut s,&mut row) && row[0] == expected[i];
+        assert answer(&mut s,i < 4);
+    }
+    assert !next(&mut s,&mut row) && complete(&s);
+    let mut many = combinations(&widths,&values,100,&values[0..0]);
+    let mut calls = 0usize;
+    while next(&mut many,&mut row) {
+        assert answer(&mut many,row[0] > 0);
+        calls += 1;
+    }
+    assert calls == 7 && !complete(&many);
+}
+
+#[test]
+fn standalone_neighborhood_includes_every_diagonal_and_requires_answers() {
+    let widths = [8usize,16,32,64,8,64];
+    let point = [1u64;6];
+    let mut s = isolated(&widths,&point,728);
+    let mut row = [0u64;6];
+    for i in 0usize..729 {
+        if i == 364 { continue; }
+        assert next(&mut s,&mut row);
+        let mut code = 0usize;
+        for k in 0usize..6 {
+            assert row[k] <= 2;
+            code = code*3+(row[5-k] as usize);
+        }
+        assert code == i && answer(&mut s,false);
+    }
+    assert !next(&mut s,&mut row) && complete(&s);
+    let zero = [0u64];
+    let mut missing = isolated(&widths[0..1],&zero,1);
+    assert next(&mut missing,&mut row[0..1]) && row[0] == 1;
+    assert !next(&mut missing,&mut row[0..1]) && !complete(&missing);
+    assert !answer(&mut missing,false);
+}

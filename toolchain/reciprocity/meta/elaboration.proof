@@ -1,0 +1,96 @@
+; Declarative extension of the explicit-substitution calculus. There
+; are no checker calls, mutable states, successful traces, denotations
+; or universe-model hypotheses in the typing and conversion rules.
+; A local parameter ranges over arbitrary values. To discharge it the
+; declaration of its type must be independent of the surrounding stack.
+(def KxSubject (-> KRel KRel Prop)
+  (fn R KRel E KRel (Pi g KG x KT y KT a KT (-> (R g x a) (E g x y) (R g y a)))))
+(def KxFresh (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT x KT b KT (-> (MlClosed a)
+    (Pi v V (-> (R g (BqConst v) a) (R g (KSub x (BqConst v)) (KSub b (BqConst v)))))
+    (R (KBind g a) x b)))))
+(def KxOpen (-> KRel Prop)
+  (fn E KRel (Pi g KG x KT y KT z KT (-> (MfGraphOpen x y z) (E g z (KSub x y))))))
+(def KxClose (-> KRel Prop)
+  (fn E KRel (Pi g KG v V x KT b KT (-> (MlGraphClose v x b) (E g x (KSub b (BqConst v)))))))
+(def KxSort (-> KRel Prop)
+  (fn E KRel (Pi g KG i UvCut y KT (E g (KSort i) (KSub (KSort i) y)))))
+(def KxLift (-> KRel Prop)
+  (fn E KRel (Pi g KG a KT i UvCut (E (KBind g a) (KUp (KSort i)) (KSort i)))))
+(def KxRules (-> KSig KRel KRel Prop)
+  (fn D KSig R KRel E KRel (Pi p Prop
+    (-> (-> (KRules D R E) (KxSubject R E) (KxFresh R) (KxOpening E)
+      (KxClosing E) (KxSort E) (KxLift E) p) p))))
+(def KxHas (-> KSig KRel)
+  (fn D KSig g KG x KT a KT (Pi R KRel E KRel (-> (KxRules D R E) (R g x a)))))
+(def KxEqual (-> KSig KRel)
+  (fn D KSig g KG x KT y KT (Pi R KRel E KRel (-> (KxRules D R E) (E g x y)))))
+
+; Split a fitting extended stack. The closed domain can be interpreted
+; on every stack after the split, by the closed quotation theorem.
+(thm KxDischarge
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH (KxFresh (MrT h))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH
+      g KG a KT x KT b KT closed (MlClosed a)
+      body (Pi v V (-> (MrT h g (BqConst v) a)
+        (MrT h g (KSub x (BqConst v)) (KSub b (BqConst v)))))
+    (KStackPop h g a (fn s V (mem (KDen h x s) (KDen h b s)))
+      (fn r V v V fit (KStack h g r) arg (mem v (KDen h a r))
+        (body v (MlFresh th inj sep keys h g a r v closed arg) r fit)))))
+(thm KxInvariant
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH D KSig
+    (-> (KHierarchy h) (KConstants (KDen h) (KStack h) D) (KxRules D (MrT h) (MrE h)))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH D KSig rank (KHierarchy h)
+      base (KConstants (KDen h) (KStack h) D)
+    (let I (MrT h) (let E (MrE h)
+      (fn p Prop give (-> (KRules D I E) (KxSubject I E) (KxFresh I) (KxOpening E)
+          (KxClosing E) (KxSort E) (KxLift E) p)
+        (give (KInvariant th (KDen h) (KStack h) h D rank (KBuildModel th h) base)
+          (fn g KG x KT y KT a KT typed (I g x a) eq (E g x y) r V fit (KStack h g r)
+            (VMove (KDen h x r) (KDen h y r) (KDen h a r) (eq r fit) (typed r fit)))
+          (KxDischarge th inj sep keys h)
+          (KxOpeningValid th inj sep keys h) (KxClosingValid th inj sep keys h)
+          (fn g KG i UvCut y KT r V fit (KStack h g r) (VRefl (h i)))
+          (MrWeakenSort h)))))))
+(thm KxSound
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH D KSig
+    (-> (KHierarchy h) (KConstants (KDen h) (KStack h) D)
+      (Pi g KG x KT a KT (-> (KxHas D g x a) (MrT h g x a))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH D KSig rank (KHierarchy h)
+      base (KConstants (KDen h) (KStack h) D) g KG x KT a KT derivation (KxHas D g x a)
+    (derivation (MrT h) (MrE h) (KxInvariant th inj sep keys h D rank base))))
+(thm KxAgreement
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH D KSig
+    (-> (KHierarchy h) (KConstants (KDen h) (KStack h) D)
+      (Pi g KG x KT y KT (-> (KxEqual D g x y) (MrE h g x y))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH D KSig rank (KHierarchy h)
+      base (KConstants (KDen h) (KStack h) D) g KG x KT y KT eq (KxEqual D g x y)
+    (eq (MrT h) (MrE h) (KxInvariant th inj sep keys h D rank base))))
+(thm KxConsistency
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH D KSig
+    (-> (KHierarchy h) (KConstants (KDen h) (KStack h) D)
+      (Pi x KT (Not (KxHas D KNil x KAbsurd))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH D KSig rank (KHierarchy h)
+      base (KConstants (KDen h) (KStack h) D) x KT bad (KxHas D KNil x KAbsurd)
+    (KAbsurdEmpty th (KDen h) (KStack h) h rank (KBuildModel th h) VEmpty (KDen h x VEmpty)
+      (KxSound th inj sep keys h D rank base KNil x KAbsurd bad VEmpty (VRefl VEmpty)))))
+
+; The program shortcuts disappear before constructing an equality.
+(thm KxFromOpen
+  (Pi E KRel (-> (KxOpening E) (KxOpen E)))
+  (fn E KRel equation (KxOpening E) g KG x KT z KT w KT run (MfGraphOpen x z w)
+    (run (E g w (KSub x z))
+      (fn p BsNames f BsOps a BqAtoms env BqEnv t BiT l BiI b BiI y BiT j BiI u BiT
+          tags (BsTags p f) row (BiRow t l b) le (BiLe l (BiS BiZ)) arg (BiRow y BiZ j)
+          op (BiRunOpen y BiZ t u) ix (BqQuote p a env t x) iz (BqQuote p a env y z) iw (BqQuote p a env u w)
+        (equation g p f a env t l b y j u x z w tags row le arg
+          (fn inj BiInj sep BiSep (BiOpenRefines inj sep y BiZ t u op)) ix iz iw)))))
+(thm KxFromClose
+  (Pi E KRel (-> (KxClosing E) (KxClose E)))
+  (fn E KRel equation (KxClosing E) g KG v V x KT w KT run (MlGraphClose v x w)
+    (run (E g x (KSub w (BqConst v)))
+      (fn p BsNames f BsOps a BqAtoms env BqEnv j BqEnv z BiI t BiT b BiI u BiT
+          tags (BsTags p f) keep (BqKeep env j z) row (BiRow t BiZ b) op (BiRunClose z BiZ t u)
+          ix (BqQuote p a env t x) iw (BqQuote p a j u w) eq (VEq (env z) v)
+        (equation g p f a env j z t b u x w v tags keep row
+          (fn inj BiInj sep BiSep (BiCloseRefines inj sep z BiZ t u op)) ix iw eq)))))

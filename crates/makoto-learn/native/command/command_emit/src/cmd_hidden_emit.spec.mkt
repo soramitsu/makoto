@@ -1,0 +1,151 @@
+use cmd_form::Variant;
+use cmd_rows_emit::Rows;
+use cmd_sequence_end::Readout;
+use learn_failure::Failure;
+use learn_hidden_graph::{MultiNetwork, Network};
+use learn_length_gate::Gate;
+use ml_error::Error;
+
+// Code for a graph network with a vector of hidden bytes at each vertex, as synchronous passes over
+// slices. A sum is clipped only after a whole signed row, because large sums of opposite signs can
+// still cancel. `names` are the arguments: the slices of the vertices, the senders, the receivers,
+// the slices of the edges, and then the root or the number of steps if there is one. New names begin
+// with `prefix`. For a graph that is malformed or too large the code calls `teacher`.
+
+/// Code for a network with one result, a byte at the root.
+pub fn emit(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+    ensures names.len() == 0 ==> is_err(result);
+
+example emit(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    [[97]],
+    "x",
+    "f",
+) admits Ok([]);
+example emit(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    [],
+    "x",
+    "f",
+) forbids Ok([]);
+
+/// Code that scans a short list of edges for each sender of the root, when the network allows it.
+pub fn small_graphs(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Option<Variant>,
+    Failure,
+>
+    uses alloc
+    ensures model.layers.len() != 2
+        ==> match result {
+            Ok(v) => match v {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+example small_graphs(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    [],
+    "x",
+    "f",
+) admits Ok(None);
+example small_graphs(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    [],
+    "x",
+    "f",
+) forbids Ok(Some(Variant { name: [120], body: [] }));
+
+/// A record type and its fields in order.
+pub struct Record {
+    pub ty: Vec<u8>,
+    pub fields: Vec<Vec<u8>>,
+}
+
+/// Code for a function, and other code for it that may be faster.
+pub struct Bodies {
+    pub standard: Vec<u8>,
+    pub variant: Option<Variant>,
+}
+
+/// Code for a network with several results, as an array or as a record. Without a `capacity` they are
+/// those of the root, and otherwise arrays of this length have those of each vertex.
+pub fn emit_multi(
+    model: &MultiNetwork,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    capacity: Option<usize>,
+    record: Option<Record>,
+) -> Result<Bodies, Failure>
+    uses alloc
+    ensures names.len() == 0 ==> is_err(result);
+
+example emit_multi(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    [[97]],
+    "x",
+    "f",
+    None,
+    None,
+) admits Ok(Bodies { standard: [], variant: None });
+example emit_multi(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    [],
+    "x",
+    "f",
+    None,
+    None,
+) forbids Ok(Bodies { standard: [], variant: None });
+
+/// A result with one row for each vertex, or for each time that the gate says, or with the rows of
+/// a sequence.
+pub struct Listing {
+    pub rows: Rows,
+    pub gate: Option<Gate>,
+    pub end: Option<Readout>,
+    /// Whether a proof for all arguments follows. Then the code fails on its own instead of calling
+    /// the teacher.
+    pub total: bool,
+}
+
+/// Code for a network whose results are the rows of a vector.
+pub fn emit_rows(
+    model: &MultiNetwork,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    listing: &Listing,
+) -> Result<Bodies, Failure>
+    uses alloc
+    ensures names.len() == 0 ==> is_err(result);
+
+example emit_rows(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    [[97]],
+    "x",
+    "f",
+    Listing {
+        rows: Rows { width: 1, array: false, fallible: false },
+        gate: None,
+        end: None,
+        total: false,
+    },
+) admits Ok(Bodies { standard: [], variant: None });
+example emit_rows(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    [],
+    "x",
+    "f",
+    Listing {
+        rows: Rows { width: 1, array: false, fallible: false },
+        gate: None,
+        end: None,
+        total: false,
+    },
+) forbids Ok(Bodies { standard: [], variant: None });

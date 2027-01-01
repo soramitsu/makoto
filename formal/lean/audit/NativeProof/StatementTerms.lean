@@ -7,7 +7,7 @@ set_option linter.unusedSimpArgs false
 
 namespace NativeProof.StatementTerms
 open StatementPrinter StatementCarrierSource StatementOperandRules
-open StatementTermSource (Printer PM Bv Pat push scopePush capture propagate close lookup search openB
+open StatementTermSource (Printer PM Bv Pat push scopePush close lookup search openB
   printAtomic isAtomic isNameLike carrierAtomic)
 open StatementTermSource renaming term → rterm, carrier → rcarrier, choose → rchoose
 
@@ -16,8 +16,8 @@ abbrev enc : RT → Lean.Json := StatementTermSyntax.term
 
 /-! ## State correspondence -/
 
-/-- The Rust printer state for an output buffer and an independent printer state. Rust keeps
-the innermost binder last; the independent printer keeps it first. -/
+/-- The state of the Makoto printer for an output buffer and an independent printer state. The
+Makoto printer keeps the innermost binder last; the independent printer keeps it first. -/
 def toP (out : String) (s : State) : Printer :=
   { out, scope := s.scope.reverse, nextZ := s.nextZ, nextWitness := s.witness, nextLet := s.matchLet }
 
@@ -51,7 +51,7 @@ theorem normS_run {α} (m : M α) (s : State) :
   simp only [normS, StateT.run]
   cases m s <;> rfl
 
-/-! ## Rust primitive operations on corresponding states -/
+/-! ## Primitive operations of the Makoto printer on corresponding states -/
 
 theorem push_run (x out : String) (s : State) : (push x).run (toP out s) = .ok ((), toP (out ++ x) s) := rfl
 
@@ -77,7 +77,21 @@ theorem close_zero_run (p : Printer) : (close 0).run p = .ok ((), p) := by
   simp [close, StateT.run, modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet]
   rfl
 
-/-- `let r = call; self.close(n); r?;` followed by `k` behaves as the call, the close and `k`. -/
+/-! A printer may keep the error of a nested call, close the binder and only then return the
+error. `ob_term` has no such step: it sets a flag and goes on. The two lemmas compare the
+two ways. They relate this model to the reference that kept the error. -/
+
+/-- `let r = call;` keeps the result. The state after a failed call is never observed,
+because every such `r` is returned by `r?` after closing its binders. -/
+def capture (x : PM Unit) : PM (Except String Unit) := fun p =>
+  match x p with
+  | .ok (u, q) => .ok (.ok u, q)
+  | .error e => .ok (.error e, p)
+
+/-- `r?` returns a kept error. -/
+def propagate (r : Except String Unit) : PM Unit := liftM r
+
+/-- `let r = call; close(n); r?;` followed by `k` behaves as the call, the close and `k`. -/
 theorem capture_then (x : PM Unit) (n : Nat) (k : PM Unit) :
     (do let r ← capture x; close n; propagate r; k) = (do x; close n; k) := by
   funext p
@@ -231,7 +245,7 @@ theorem depth_view : (t : RT) → StatementOperands.depth (view t) ≤ depth t
 theorem terms_isEmpty (xs : List RT) : (StatementTermSyntax.terms xs).isEmpty = xs.isEmpty := by
   cases xs <;> rfl
 
-/-- The two lifts of Rust's `is_atomic` and `is_name_like` agree on every term. -/
+/-- The two lifts of `atomic` and `name_like` agree on every term. -/
 theorem classify_view : (t : RT) → StatementOperands.classify (view t) = (isAtomic t, isNameLike t)
   | .App h args => by
     have ih := classify_view h
@@ -246,7 +260,7 @@ theorem classify_view : (t : RT) → StatementOperands.classify (view t) = (isAt
   | .Ite .. | .Dite .. | .CIte .. | .CDite .. | .Match .. | .StructLit .. | .StructUpdate ..
   | .ListLit .. | .NoneLit _ => rfl
 
-/-- A successful independent print carries Rust's classification of the term. -/
+/-- A successful independent print carries the classification of the term by `ob_term`. -/
 theorem flags {t : RT} {d : Nat} (enough : depth t ≤ d) {s s' : State} {o : Output}
     (ok : (printerTerm d (enc t)).run s = .ok (o, s')) : o.atomic = isAtomic t ∧ o.nameLike = isNameLike t := by
   rw [← raw_view] at ok
@@ -258,7 +272,7 @@ theorem flags {t : RT} {d : Nat} (enough : depth t ≤ d) {s s' : State} {o : Ou
 
 /-! ## Binder choice and lookup -/
 
-/-- The Rust `while` loop and the independent fallback search take the same steps; only
+/-- The `while` loop of `choose` and the independent fallback search take the same steps; only
 the order of the active binders differs, which `any` ignores. -/
 theorem search_fresh (sc : List (Nat × String)) (k : Nat) (w : String) (z : Nat) :
     search sc k w z = fresh sc.reverse w z k := by
@@ -275,7 +289,7 @@ theorem search_total (sc : List (Nat × String)) (w : String) (z : Nat) :
   exact h
 
 /-- Once the loop exits, a larger iteration bound changes nothing. The bounded model is
-therefore the unbounded Rust `while` loop. -/
+therefore the unbounded `while` loop. -/
 theorem search_stable (sc : List (Nat × String)) (k j : Nat) (w : String) (z : Nat) (r : String × Nat)
     (h : search sc k w z = some r) : search sc (k + j) w z = some r := by
   induction k generalizing w z with
@@ -293,7 +307,7 @@ private theorem search_toP (out : String) (s : State) (w : String) {n : String} 
   simp only [toP, search_fresh, List.reverse_reverse, List.length_reverse]
   exact hf
 
-/-- `Printer::choose` and the independent `choose` pick the same name and counters. -/
+/-- `choose` of `ob_term` and the independent `choose` pick the same name and counters. -/
 theorem choose_sim (b : Bv) (s : State) : ∃ n s1,
     (StatementPrinter.choose (StatementTermSyntax.binder b)).run s = .ok ((b.id, n), s1) ∧
     s1.scope = s.scope ∧ ∀ out, (rchoose b).run (toP out s) = .ok (n, toP out s1) := by
@@ -331,7 +345,7 @@ theorem choose_sim (b : Bv) (s : State) : ∃ n s1,
       rw [hs]
       rfl
 
-/-- `Printer::lookup` finds the innermost binder with the identity, as `resolve` does. -/
+/-- `put_var` finds the innermost binder with the identity, as `resolve` does. -/
 theorem lookup_run (id : Nat) (out : String) (s : State) :
     ((lookup id).run (toP out s)).toOption = (resolve s.scope id).map (fun b => (b.2, toP out s)) := by
   have rev : (toP out s).scope.reverse = s.scope := List.reverse_reverse _
@@ -342,13 +356,13 @@ theorem lookup_run (id : Nat) (out : String) (s : State) :
 
 /-! ## Correspondence of one term -/
 
-/-- The independent printer keeps its scope on `enc t` and the extracted Rust arm emits
+/-- The independent printer keeps its scope on `enc t` and the extracted arm emits
 exactly its text with the same naming counters. -/
 structure Agree (d : Nat) (t : RT) : Prop where
   keep : Keep (printerTerm d (enc t))
   sim : Sim (rterm t) (printerTerm d (enc t)) Output.text
 
-/-- Rust's operand wrapper emits the independent operand text. -/
+/-- `put_atomic` emits the independent operand text. -/
 theorem atomic_sim {d : Nat} {t : RT} (enough : depth t ≤ d) (a : Agree d t) :
     Sim (printAtomic t) (printerTerm d (enc t)) operand := by
   intro out s
@@ -383,7 +397,7 @@ theorem withBinder_opt {α} (b : Nat × String) (m : M α) (s : State) :
   | error e => rfl
   | ok r => rfl
 
-/-- `Printer::carrier_atomic` prints the independent operand of the carrier. -/
+/-- `put_carrier_atomic` prints the independent operand of the carrier. -/
 theorem operand_carrier (c : Ty) : operand ⟨render c, StatementCarrierSource.atomic c, false⟩ = wrap c (render c) := rfl
 
 scoped macro "run_simp" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic| simp only [seqRight_eq_bind,
@@ -393,7 +407,8 @@ scoped macro "run_simp" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
   String.append_assoc, withBinder_opt, carrier_raw, operand_carrier, $extra,*])
 
 theorem agree_leaf {d : Nat} {t : RT} {x y : String} {a n : Bool}
-    (indep : printerTerm (d+1) (enc t) = pure ⟨x, a, n⟩) (rust : rterm t = push y) (same : y = x) :
+    (indep : printerTerm (d+1) (enc t) = pure ⟨x, a, n⟩) 
+    (source : ∀ out s, ((rterm t).run (toP out s)).toOption = some ((), toP (out ++ y) s)) (same : y = x) :
     Agree (d+1) t := by
   subst same
   constructor
@@ -401,7 +416,7 @@ theorem agree_leaf {d : Nat} {t : RT} {x y : String} {a n : Bool}
     rw [indep]
     rfl
   · intro out s
-    rw [indep, rust]
+    rw [indep, source]
     rfl
 
 theorem agree_var (d id : Nat) : Agree (d+1) (.Var id) := by
@@ -435,17 +450,19 @@ theorem numeral_run (d : Nat) (n : Int) (s : State) :
     rfl
 
 theorem agree_int (d : Nat) (n : Int) : Agree (d+1) (.Int n) :=
-  agree_leaf (funext fun s => (numeral_run d n s).1) rfl (by simp only [String.append_assoc]; rfl)
+  agree_leaf (y := "(" ++ (toString n ++ " : Int)")) (funext fun s => (numeral_run d n s).1)
+    (fun out s => by simp only [rterm]; run_simp []) (by simp only [String.append_assoc]; rfl)
 
 theorem agree_nat (d : Nat) (n : Int) : Agree (d+1) (.Nat n) :=
-  agree_leaf (funext fun s => (numeral_run d n s).2) rfl (by simp only [String.append_assoc]; rfl)
+  agree_leaf (y := "(" ++ (toString n ++ " : Nat)")) (funext fun s => (numeral_run d n s).2)
+    (fun out s => by simp only [rterm]; run_simp []) (by simp only [String.append_assoc]; rfl)
 
 theorem printAtomic_def (t : RT) :
     printAtomic t = (if isAtomic t then rterm t else push "(" *> rterm t *> push ")") := rfl
 
 theorem agree_unary {d : Nat} {t a : RT} (op : String) (enough : depth a ≤ d) (ha : Agree d a)
     (indep : printerTerm (d+1) (enc t) = (do let v ← printerTerm d (enc a); pure ⟨op ++ operand v, false, false⟩))
-    (rust : rterm t = (do push op; printAtomic a)) : Agree (d+1) t := by
+    (source : rterm t = (do push op; printAtomic a)) : Agree (d+1) t := by
   have sa := atomic_sim enough ha
   rw [← normS_eq ha.keep] at indep
   simp only [Sim] at sa
@@ -454,7 +471,7 @@ theorem agree_unary {d : Nat} {t a : RT} (op : String) (enough : depth a ≤ d) 
     rw [indep]
     run_simp []
   · intro out s
-    rw [indep, rust]
+    rw [indep, source]
     run_simp [sa]
 
 theorem agree_infix {d : Nat} (op : Operator) (a b : RT) (ea : depth a ≤ d) (eb : depth b ≤ d)
@@ -507,7 +524,7 @@ theorem agree_forall {d : Nat} (sign : SignTest) (b : Bv) (c : Ty) (body : RT)
   · intro out s
     obtain ⟨n, s1, hch, hs1, hr⟩ := choose_sim b s
     rw [indep]
-    simp only [rterm, if_true, openB, capture_last, bind_assoc]
+    simp only [rterm, if_true, openB, bind_assoc]
     run_simp [hch, kc, hs1, hr, sbody, ↓reduceIte]
 
 theorem agree_exists {d : Nat} (sign : SignTest) (b : Bv) (c : Ty) (body : RT)
@@ -530,7 +547,7 @@ theorem agree_exists {d : Nat} (sign : SignTest) (b : Bv) (c : Ty) (body : RT)
   · intro out s
     obtain ⟨n, s1, hch, hs1, hr⟩ := choose_sim b s
     rw [indep]
-    simp only [rterm, Bool.false_eq_true, if_false, openB, capture_last, bind_assoc]
+    simp only [rterm, Bool.false_eq_true, if_false, openB, bind_assoc]
     run_simp [hch, kc, hs1, hr, sbody, Bool.false_eq_true, ↓reduceIte]
 
 theorem agree_let {d : Nat} (b : Bv) (c : Ty) (v body : RT)
@@ -554,7 +571,7 @@ theorem agree_let {d : Nat} (b : Bv) (c : Ty) (v body : RT)
   · intro out s
     obtain ⟨n, s1, hch, hs1, hr⟩ := choose_sim b s
     rw [indep]
-    simp only [rterm, capture_last, bind_assoc]
+    simp only [rterm, bind_assoc]
     run_simp [hch, kc, hs1, hr, sv, sbody]
 
 theorem agree_ite {d : Nat} (c a b : RT) (ea : depth a ≤ d) (eb : depth b ≤ d)
@@ -599,7 +616,7 @@ theorem agree_dite {d : Nat} (w : Bv) (c a b : RT) (ea : depth a ≤ d) (eb : de
   · intro out s
     obtain ⟨n, s1, hch, hs1, hr⟩ := choose_sim w s
     rw [indep]
-    simp only [rterm, ← printAtomic_def, capture_then, capture_last, bind_assoc]
+    simp only [rterm, ← printAtomic_def, bind_assoc]
     run_simp [hch, hs1, hr, sa, sb, sc]
 
 theorem agree_cite {d : Nat} (k : Ty) (c a b : RT) (hk : StatementCarriers.height k ≤ d+1)
@@ -651,7 +668,7 @@ theorem agree_cdite {d : Nat} (k : Ty) (w : Bv) (c a b : RT) (hk : StatementCarr
   · intro out s
     obtain ⟨n, s1, hch, hs1, hr⟩ := choose_sim w s
     rw [indep]
-    simp only [rterm, ← printAtomic_def, capture_then, capture_last, bind_assoc]
+    simp only [rterm, ← printAtomic_def, bind_assoc]
     run_simp [hch, hs1, hr, kc, sa, sb, sc]
 
 theorem agree_proj {d : Nat} (e : RT) (f : String) (ee : depth e ≤ d) (he : Agree d e) :
@@ -706,7 +723,7 @@ theorem agree_none {d : Nat} (c : Ty) (hc : StatementCarriers.height c ≤ d+1) 
 
 theorem agree_type {d : Nat} (c : Ty) (hc : StatementCarriers.height c ≤ d+1) : Agree (d+1) (.Type c) := by
   have kc := StatementCarriers.carrier_agrees c (d+1) hc
-  refine agree_leaf (x := render c) (a := StatementCarrierSource.atomic c) (n := false) ?_ rfl rfl
+  refine agree_leaf (x := render c) (a := StatementCarrierSource.atomic c) (n := false) ?_ (fun _ _ => rfl) rfl
   funext s
   show (carrier (d+1) (StatementTermSyntax.carrier c)).run s = _
   rw [carrier_raw, kc]
@@ -741,7 +758,7 @@ theorem fields_map : (xs : List (String × RT)) → StatementTermSyntax.encodeFi
     show fieldJ (f, v) :: StatementTermSyntax.encodeFields rest = fieldJ (f, v) :: rest.map fieldJ
     rw [fields_map rest]
 
-/-- A Rust loop over a list emits, element by element, the texts the independent `mapM` returns. -/
+/-- A loop over the operands emits, element by element, the texts the independent `mapM` returns. -/
 theorem loop_sim {α β} (loop : Nat → List α → PM Unit) (g : α → PM Unit) (e : α → Lean.Json)
     (f : Lean.Json → M β) (w : β → String)
     (nil : ∀ k, loop k [] = pure ())
@@ -847,8 +864,7 @@ theorem agree_match {d : Nat} (sc : RT) (arms : List (Pat × RT)) (es : depth sc
           refine ⟨fun out s => ?_, fun s => ?_⟩
           · obtain ⟨n, s1, hch, hs1, hr⟩ := choose_sim b s
             rw [fa]
-            simp only [StatementTermSource.forMatch, openB, ← printAtomic_def, capture_then, capture_last,
-              bind_assoc, pure_bind, bind_pure_unit]
+            simp only [StatementTermSource.forMatch, openB, ← printAtomic_def, bind_assoc, pure_bind, bind_pure_unit]
             run_simp [hch, hs1, hr, sb]
           · obtain ⟨n, s1, hch, hs1, -⟩ := choose_sim b s
             rw [fa]
@@ -859,8 +875,7 @@ theorem agree_match {d : Nat} (sc : RT) (arms : List (Pat × RT)) (es : depth sc
           simp only [pure_bind] at fa
           refine ⟨fun out s => ?_, fun s => ?_⟩
           · rw [fa]
-            simp only [StatementTermSource.forMatch, ← printAtomic_def, capture_then, capture_last,
-              bind_assoc, pure_bind, bind_pure_unit]
+            simp only [StatementTermSource.forMatch, ← printAtomic_def, bind_assoc, pure_bind, bind_pure_unit]
             run_simp [sb]
           · rw [fa]
             run_simp []
@@ -870,8 +885,7 @@ theorem agree_match {d : Nat} (sc : RT) (arms : List (Pat × RT)) (es : depth sc
         simp only [pure_bind] at fa
         refine ⟨fun out s => ?_, fun s => ?_⟩
         · rw [fa]
-          simp only [StatementTermSource.forMatch, ← printAtomic_def, capture_then, capture_last,
-            bind_assoc, pure_bind, bind_pure_unit]
+          simp only [StatementTermSource.forMatch, ← printAtomic_def, bind_assoc, pure_bind, bind_pure_unit]
           run_simp [sb]
         · rw [fa]
           run_simp []
@@ -882,8 +896,7 @@ theorem agree_match {d : Nat} (sc : RT) (arms : List (Pat × RT)) (es : depth sc
         simp only [pure_bind] at fa
         refine ⟨fun out s => ?_, fun s => ?_⟩
         · rw [fa]
-          simp only [StatementTermSource.forMatch, ← printAtomic_def, capture_then, capture_last,
-            bind_assoc, pure_bind, bind_pure_unit]
+          simp only [StatementTermSource.forMatch, ← printAtomic_def, bind_assoc, pure_bind, bind_pure_unit]
           run_simp [sb]
         · rw [fa]
           run_simp []
@@ -893,8 +906,7 @@ theorem agree_match {d : Nat} (sc : RT) (arms : List (Pat × RT)) (es : depth sc
         simp only [pure_bind] at fa
         refine ⟨fun out s => ?_, fun s => ?_⟩
         · rw [fa]
-          simp only [StatementTermSource.forMatch, ← printAtomic_def, capture_then, capture_last,
-            bind_assoc, pure_bind, bind_pure_unit]
+          simp only [StatementTermSource.forMatch, ← printAtomic_def, bind_assoc, pure_bind, bind_pure_unit]
           run_simp [sb]
         · rw [fa]
           run_simp [])

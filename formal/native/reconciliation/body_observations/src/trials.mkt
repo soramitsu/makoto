@@ -1,0 +1,418 @@
+use programs::trees;
+use std::byte_writer::Writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_edit::disjoint_union;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn line(out: &mut Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 1, None => true, }
+{
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    concat(&text,b"\n")
+}
+
+fn value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let text = encoded(&doc,pos)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn fields(doc: &[u8], pos: usize, n: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(row) => row.len() == n, None => true, }
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != n { return None; }
+    Some(row)
+}
+
+// A row [LABEL,MODE,[SAIL,C],KEY,ARGUMENTS] of decode_programs controls.
+fn control(doc: &[u8], index: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(row) => row.len() == 5, None => true, }
+{
+    let rows = array_offsets(&doc,0)?;
+    if index >= rows.len() { return None; }
+    fields(&doc,rows[index],5)
+}
+
+fn execution(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let mode = string(&doc,pos)?;
+    if equal(&mode,b"execution") { return Some(true); }
+    if equal(&mode,b"decoder") { return Some(false); }
+    None
+}
+
+pub fn kinds(controls: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&controls)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = fields(&doc,rows[i],5)?;
+        let mode = string(&doc,row[1])?;
+        if i != 0 { put(&mut out,b"\n"); }
+        put(&mut out,&mode);
+    }
+    line(&mut out)
+}
+
+pub fn trial(enums: &[u8], controls: &[u8], index: usize) -> Option<Vec<u8>> {
+    let names = compact(&enums)?;
+    let doc = compact(&controls)?;
+    let row = control(&doc,index)?;
+    let run = execution(&doc,row[1])?;
+    if run { return None; }
+    let both = trees(&doc,row[2])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    put(&mut out,b",0,[[");
+    put(&mut out,&both);
+    put(&mut out,b",");
+    value(&mut out,&doc,row[3])?;
+    put(&mut out,b",");
+    value(&mut out,&doc,row[4])?;
+    put(&mut out,b"]]]");
+    line(&mut out)
+}
+
+// The tag of a routine is its place in the targets, from one.
+fn tag(targets: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&targets,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let other = string(&targets,rows[i])?;
+        if equal(&name,&other) { return Some(i as u64+1); }
+    }
+    None
+}
+
+pub fn executions(targets: &[u8], controls: &[u8]) -> Option<Vec<u8>> {
+    let names = compact(&targets)?;
+    let doc = compact(&controls)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    let mut some = false;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = fields(&doc,rows[i],5)?;
+        let run = execution(&doc,row[1])?;
+        if !run { continue; }
+        let key = string(&doc,row[3])?;
+        let n = tag(&names,&key)?;
+        if some { put(&mut out,b","); }
+        some = true;
+        put(&mut out,b"[");
+        number(&mut out,n);
+        put(&mut out,b",");
+        value(&mut out,&doc,row[4])?;
+        put(&mut out,b",");
+        value(&mut out,&doc,row[2])?;
+        put(&mut out,b",true,[]]");
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+// The same words that core_binding.run_checker reported for a failed
+// command. They are the trimmed error output or a fixed text.
+fn reason(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = std::unicode::trim(&raw)?;
+    if text.len() == 0 { return std::bytes::copy(b"invalid Core inputs"); }
+    Some(text)
+}
+
+fn sentence(out: &mut Writer, label: &[u8], text: &[u8]) uses alloc {
+    put(&mut out,b"Refused ");
+    put(&mut out,&label);
+    put(&mut out,b" (");
+    let mut end = text.len();
+    if end > 100 { end = 100; }
+    put(&mut out,&text[0..end]);
+    put(&mut out,b").");
+}
+
+pub fn refused(controls: &[u8], index: usize, raw: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&controls)?;
+    let row = control(&doc,index)?;
+    let label = string(&doc,row[0])?;
+    let text = reason(&raw)?;
+    let mut end = find(&text,b"\n",0);
+    if end > text.len() { end = text.len(); }
+    let mut out = writer();
+    sentence(&mut out,&label,&text[0..end]);
+    line(&mut out)
+}
+
+fn accepted(label: &[u8]) uses io {
+    eprint_bytes(b"accepted edit ");
+    eprint_bytes(&label);
+    eprint_bytes(b"\n");
+}
+
+fn refusal(doc: &[u8], pos: usize, label: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if pos >= doc.len() { return None; }
+    if doc[pos] != 34 {
+        accepted(&label);
+        return None;
+    }
+    string(&doc,pos)
+}
+
+pub fn outcomes(controls: &[u8], states: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&controls)?;
+    let found = compact(&states)?;
+    let rows = array_offsets(&doc,0)?;
+    let top = fields(&found,0,2)?;
+    let answers = array_offsets(&found,top[1])?;
+    let mut out = writer();
+    let mut at = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = fields(&doc,rows[i],5)?;
+        let run = execution(&doc,row[1])?;
+        if !run { continue; }
+        if at >= answers.len() { return None; }
+        let label = string(&doc,row[0])?;
+        let text = refusal(&found,answers[at],&label)?;
+        sentence(&mut out,&label,&text);
+        put(&mut out,b"\n");
+        at = at+1;
+    }
+    if at != answers.len() { return None; }
+    put(&mut out,b"Rejected all ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" reached body mutations.");
+    line(&mut out)
+}
+
+pub fn explained(raw: &[u8]) -> Option<Vec<u8>> {
+    let text = reason(&raw)?;
+    let quoted = encode_ascii(&text)?;
+    if quoted.len() < 2 { return None; }
+    Some(quoted)
+}
+
+// The inputs [SAIL,C,FIELDS,EXAMPLE] of the reader plan.
+fn plan(doc: &[u8]) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(row) => row.len() == 9, None => true, }
+{
+    fields(&doc,0,9)
+}
+
+fn example_row(out: &mut Writer, sail: &[u8], c: &[u8], doc: &[u8], fields_: usize, args: usize)
+    -> Option<()> uses alloc,io
+{
+    let both = programs::source_trees(&sail,&c)?;
+    put(&mut out,b"[");
+    put(&mut out,&both);
+    put(&mut out,b",");
+    value(&mut out,&doc,fields_)?;
+    put(&mut out,b",");
+    value(&mut out,&doc,args)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn examples(enums: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let names = compact(&enums)?;
+    let doc = compact(&raw)?;
+    let top = plan(&doc)?;
+    let inputs = fields(&doc,top[0],4)?;
+    let sail = string(&doc,inputs[0])?;
+    let c = string(&doc,inputs[1])?;
+    let columns = inputs[2];
+    let args = array_offsets(&doc,top[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    put(&mut out,b",0,[");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        example_row(&mut out,&sail,&c,&doc,columns,args[i])?;
+    }
+    put(&mut out,b"]]");
+    line(&mut out)
+}
+
+pub fn damaged(enums: &[u8], raw: &[u8], index: usize) -> Option<Vec<u8>> {
+    let names = compact(&enums)?;
+    let doc = compact(&raw)?;
+    let top = plan(&doc)?;
+    let inputs = fields(&doc,top[0],4)?;
+    let sail = string(&doc,inputs[0])?;
+    let edits = array_offsets(&doc,top[3])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    put(&mut out,b",0,[");
+    if index < edits.len() {
+        let edit = fields(&doc,edits[index],2)?;
+        let c = string(&doc,edit[0])?;
+        example_row(&mut out,&sail,&c,&doc,inputs[2],edit[1])?;
+    } else {
+        if index != edits.len() { return None; }
+        let c = string(&doc,inputs[1])?;
+        example_row(&mut out,&sail,&c,&doc,inputs[2],top[4])?;
+    }
+    put(&mut out,b"]]");
+    line(&mut out)
+}
+
+pub fn probe(enums: &[u8], raw: &[u8], index: usize, nofold: bool) -> Option<Vec<u8>> {
+    let names = compact(&enums)?;
+    let doc = compact(&raw)?;
+    let top = fields(&doc,0,3)?;
+    let rows = array_offsets(&doc,top[0])?;
+    if index >= rows.len() { return None; }
+    let row = fields(&doc,rows[index],4)?;
+    let sail = string(&doc,row[0])?;
+    let c = string(&doc,row[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    if nofold { put(&mut out,b",1,["); } else { put(&mut out,b",0,["); }
+    example_row(&mut out,&sail,&c,&doc,row[2],row[3])?;
+    put(&mut out,b"]]");
+    line(&mut out)
+}
+
+fn side(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let row = fields(&doc,pos,4)?;
+    put(&mut out,b"[");
+    value(&mut out,&doc,row[0])?;
+    put(&mut out,b",");
+    value(&mut out,&doc,row[3])?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn arguments(answers: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&answers)?;
+    let pairs = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let sides = fields(&doc,pairs[i],2)?;
+        side(&mut out,&doc,sides[0])?;
+        put(&mut out,b",");
+        side(&mut out,&doc,sides[1])?;
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn run(targets: &[u8], answers: &[u8], index: usize, half: usize) -> Option<Vec<u8>> {
+    let names = compact(&targets)?;
+    let doc = compact(&answers)?;
+    let pairs = array_offsets(&doc,0)?;
+    if index >= pairs.len() || half >= 2 { return None; }
+    let sides = fields(&doc,pairs[index],2)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&names);
+    put(&mut out,b",");
+    value(&mut out,&doc,sides[half])?;
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn bindings(raw: &[u8], left: &[u8], right: &[u8], kind: usize) -> Option<Vec<u8>> {
+    let doc = compact(&raw)?;
+    let x = compact(&left)?;
+    let y = compact(&right)?;
+    let top = plan(&doc)?;
+    let args = array_offsets(&doc,top[1])?;
+    if args.len() < 2 || kind > 3 { return None; }
+    let parts = fields(&x,0,3)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if kind != 0 { put(&mut out,b"["); }
+    put(&mut out,b"[69,2,[");
+    if kind == 3 {
+        put(&mut out,b"[[],3,");
+        value(&mut out,&x,parts[2])?;
+        put(&mut out,b"],");
+    }
+    put(&mut out,&x);
+    put(&mut out,b"],[");
+    put(&mut out,&y);
+    if kind == 2 {
+        put(&mut out,b",");
+        put(&mut out,&y);
+    }
+    put(&mut out,b"]]");
+    if kind != 0 {
+        put(&mut out,b"],[[8,0,69,");
+        value(&mut out,&doc,args[1])?;
+        put(&mut out,b",2,[2,4]]]");
+    }
+    put(&mut out,b"]");
+    line(&mut out)
+}
+
+pub fn marked(source: &[u8], marker: &[u8]) -> Option<Vec<u8>> {
+    if marker.len() == 0 { return None; }
+    let at = find(&source,&marker,0);
+    if at >= source.len() { return None; }
+    let first = concat(&source[0..at],b"Z")?;
+    let all = concat(&first,&source[at+1..source.len()])?;
+    if all.len() < 1 { return None; }
+    Some(all)
+}
+
+pub fn example_files(root: &[u8], rendered: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let names = b"[\"BodyPrimitives\",\"SailFields\",\"EffectLemmas\",\"EffectLogic\",\"ConditionCode\"]";
+    let own = std::lean_sources::selected(&root,&names,1048576)?;
+    let files = compact(&rendered)?;
+    let doc = compact(&raw)?;
+    let top = plan(&doc)?;
+    let inputs = fields(&doc,top[0],4)?;
+    let both = disjoint_union(&own,&files)?;
+    let mut out = writer();
+    put(&mut out,b"{\"BodyExample\":");
+    value(&mut out,&doc,inputs[3])?;
+    put(&mut out,b"}");
+    let last = take(&mut out)?;
+    let all = disjoint_union(&both,&last)?;
+    let mut text = writer();
+    put(&mut text,&all);
+    line(&mut text)
+}
+
+pub fn definition(model: &[u8], index: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&index)?;
+    let rows = std::json_value::member_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,rows[i].key)?;
+        if !equal(&key,&name) { continue; }
+        let span = fields(&doc,rows[i].value,2)?;
+        let start = unsigned(&doc,span[0])?;
+        let end = unsigned(&doc,span[1])?;
+        if start >= end || end > model.len() as u64 { return None; }
+        let text = concat(&model[start as usize..end as usize],b"")?;
+        if text.len() == 0 { return None; }
+        return Some(text);
+    }
+    None
+}

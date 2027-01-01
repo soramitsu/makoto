@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compare serde with the independent Lean typed certificate reader.
+# Compare the decoder of toolchain/nativeproof with the independent Lean
+# reader of typed certificates.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
@@ -25,8 +26,7 @@ trap 'exit 1' HUP INT TERM
 inspect_source
 generate_payloads
 "$EVIDENCE_SCHEMA" coverage "$root" "$here/evidence_schema" > "$work/coverage"
-"$EVIDENCE_DECODER" reader "$root" "$here" "$work/schema" > "$work/reader.rs"
-compile_observer "$work/reader.rs" "$work/reader"
+production_decoder
 cases="$here/evidence_decoder/reader.json"
 mkdir "$work/cases"
 "$EVIDENCE_DECODER" samples "$work/cases" "$work/direct" "$work/services" \
@@ -45,7 +45,7 @@ fi
 "$EVIDENCE_DECODER" index "$work/paths" > "$work/files.json"
 cp "$here/evidence_decoder/Reader.lean.in" "$work/Reader.lean"
 lean=$(cd "$here/../.." && lake env which lean)
-"$work/reader" "$work/files.json" > "$work/rust"
+"$PROOF_DECODER" --read "$work/files.json" > "$work/production"
 (cd "$work" && LEAN_PATH="$lean_path${LEAN_PATH:+:$LEAN_PATH}" "$lean" -DwarningAsError=true \
-    --run Reader.lean files.json) > "$work/lean"
-"$EVIDENCE_DECODER" compare "$work/fixtures" "$work/files.json" "$work/rust" "$work/lean" "$cases"
+    --run Reader.lean files.json) > "$work/lean" || { cat "$work/lean" >&2; exit 1; }
+"$EVIDENCE_DECODER" compare "$work/fixtures" "$work/files.json" "$work/production" "$work/lean" "$cases"

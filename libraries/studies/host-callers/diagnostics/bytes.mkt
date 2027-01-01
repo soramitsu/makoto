@@ -1,0 +1,222 @@
+// Check exhaustive byte choices, bounded slice operations and the Ed25519
+// wire form against direct indexing.
+// packages: subtle arrayvec ed25519
+// append: subtle subtle_access
+// append: arrayvec arrayvec_access
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
+
+const EXTENTS: [usize; 7] = [0, 1, 2, 3, 4, 5, 18446744073709551615];
+
+// start..start+count lies inside a slice of n bytes.
+fn inside(n: usize, start: usize, count: usize) -> bool {
+    start <= n && count <= n - start
+}
+
+fn choices() -> bool uses io {
+    let mut reveal = probe::calls();
+    let mut from = probe::calls();
+    let mut byte = probe::calls();
+    let mut select = probe::calls();
+    let no = subtle::choice_of(false);
+    let hidden = subtle::reveal(no);
+    probe::record(&mut reveal, !hidden);
+    let yes = subtle::choice_of(true);
+    let shown = subtle::reveal(yes);
+    probe::record(&mut reveal, shown);
+    for i in 0usize..256 {
+        let a = i as u8;
+        let parsed = subtle::from_byte(a);
+        let same = match parsed {
+            Some(c) => a <= 1 && subtle::raw_value(c) == a,
+            None => a > 1,
+        };
+        probe::record(&mut from, same);
+        for j in 0usize..256 {
+            let b = j as u8;
+            let want: u8 = if i == j { 1 } else { 0 };
+            probe::record(&mut byte, subtle::raw_value(subtle::byte_equal(a, b)) == want);
+            probe::record(&mut select, subtle::select_byte(a, b, subtle::choice_of(false)) == a);
+            probe::record(&mut select, subtle::select_byte(a, b, subtle::choice_of(true)) == b);
+        }
+    }
+    let mut whole = probe::calls();
+    let mut part = probe::calls();
+    let a: [u8; 4] = [0, 128, 255, 0];
+    let b: [u8; 4] = [128, 255, 0, 1];
+    for i in 0usize..5 {
+        for j in i..5 {
+            for k in 0usize..5 {
+                for m in k..5 {
+                    let mut want: u8 = if j - i == m - k { 1 } else { 0 };
+                    for p in 0usize..4 {
+                        if i + p < j && k + p < m && a[i + p] != a[k + p] { want = 0; }
+                    }
+                    let c = subtle::equal(&a[i..j], &a[k..m]);
+                    probe::record(&mut whole, subtle::raw_value(c) == want);
+                }
+            }
+        }
+    }
+    for x in 0usize..7 {
+        for y in 0usize..7 {
+            for z in 0usize..7 {
+                let i = EXTENTS[x];
+                let j = EXTENTS[y];
+                let n = EXTENTS[z];
+                let fits = inside(4, i, n) && inside(4, j, n);
+                let mut want: u8 = if fits { 1 } else { 0 };
+                if fits { for p in 0usize..n { if a[i + p] != b[j + p] { want = 0; } } }
+                let c = subtle::equal_range(&a, i, &b, j, n);
+                probe::record(&mut part, subtle::raw_value(c) == want);
+            }
+        }
+    }
+    let first = probe::report(&reveal, b"subtle::reveal");
+    let second = probe::report(&from, b"subtle::from_byte");
+    let third = probe::report(&byte, b"subtle::byte_equal");
+    let fourth = probe::report(&select, b"subtle::select_byte");
+    let fifth = probe::report(&whole, b"subtle::equal");
+    let sixth = probe::report(&part, b"subtle::equal_range");
+    first && second && third && fourth && fifth && sixth
+}
+
+fn sentinel(i: usize) -> u8 {
+    (0x91 + i) as u8
+}
+
+// A caller may supply less storage than the declared capacity. Compare every
+// byte, including the kept prefix and the tail.
+fn stored(out: &[u8], length: usize, count: usize, added: &[u8]) -> bool {
+    let mut same = true;
+    for i in 0usize..length {
+        let want = if i >= count && i - count < added.len() { added[i - count] } else { sentinel(i) };
+        if out[i] != want { same = false; }
+    }
+    same
+}
+
+fn fresh(length: usize) -> [u8; 5] {
+    let mut out = [0u8; 5];
+    for i in 0usize..length { if i < 5 { out[i] = sentinel(i); } }
+    return out;
+}
+
+fn vectors() -> bool uses io {
+    let mut new = probe::calls();
+    let mut length_calls = probe::calls();
+    let mut push = probe::calls();
+    let mut pop = probe::calls();
+    let mut truncate = probe::calls();
+    let mut extend = probe::calls();
+    let src: [u8; 4] = [0, 127, 128, 255];
+    let capacities: [usize; 6] = [0, 1, 2, 3, 4, usize::MAX];
+    for x in 0usize..6 {
+        let capacity = capacities[x];
+        let made = arrayvec::new(capacity);
+        probe::record(&mut new, arrayvec::has_shape(&made, 0, capacity));
+        let most = if capacity < 4 { capacity } else { 4usize };
+        for count in 0usize..most + 1 {
+            let v = arrayvec::vector_of(count, capacity);
+            probe::record(&mut length_calls, arrayvec::len(&v) == count);
+            for y in 0usize..7 {
+                let n = EXTENTS[y];
+                let mut cut = arrayvec::vector_of(count, capacity);
+                arrayvec::truncate(&mut cut, n);
+                let left = if n < count { n } else { count };
+                probe::record(&mut truncate, arrayvec::has_shape(&cut, left, capacity));
+            }
+            for length in 0usize..6 {
+                let backed = capacity <= length;
+                let mut grown = arrayvec::vector_of(count, capacity);
+                let mut out = fresh(length);
+                let pushed = arrayvec::try_push(&mut grown, &mut out[0..length], 0xe3);
+                let accept = backed && count < capacity;
+                let after = if accept { count + 1 } else { count };
+                let added: [u8; 1] = [0xe3];
+                let kept = if accept { stored(&out, length, count, &added) } else { stored(&out, length, 0, b"") };
+                probe::record(&mut push, pushed == accept && kept && arrayvec::has_shape(&grown, after, capacity));
+                let data = fresh(length);
+                let mut shrunk = arrayvec::vector_of(count, capacity);
+                let popped = arrayvec::pop(&mut shrunk, &data[0..length]);
+                let some = backed && count > 0;
+                let right = match popped {
+                    Some(b) => some && b == sentinel(count - 1) && arrayvec::has_shape(&shrunk, count - 1, capacity),
+                    None => !some && arrayvec::has_shape(&shrunk, count, capacity),
+                };
+                probe::record(&mut pop, right);
+                for y in 0usize..7 {
+                    for z in 0usize..7 {
+                        let start = EXTENTS[y];
+                        let n = EXTENTS[z];
+                        let fits = backed && inside(4, start, n) && n <= capacity - count;
+                        let mut wide = arrayvec::vector_of(count, capacity);
+                        let mut into = fresh(length);
+                        let taken = arrayvec::try_extend_from_slice(&mut wide, &mut into[0..length], &src, start, n);
+                        let end = if fits { count + n } else { count };
+                        let whole = if fits { stored(&into, length, count, &src[start..start + n]) }
+                            else { stored(&into, length, 0, b"") };
+                        probe::record(&mut extend, taken == fits && whole && arrayvec::has_shape(&wide, end, capacity));
+                    }
+                }
+            }
+        }
+    }
+    let first = probe::report(&new, b"arrayvec::new");
+    let second = probe::report(&length_calls, b"arrayvec::len");
+    let third = probe::report(&push, b"arrayvec::try_push");
+    let fourth = probe::report(&pop, b"arrayvec::pop");
+    let fifth = probe::report(&truncate, b"arrayvec::truncate");
+    let sixth = probe::report(&extend, b"arrayvec::try_extend_from_slice");
+    first && second && third && fourth && fifth && sixth
+}
+
+// Sweep every byte value at each wire position. Compare both directions with
+// the same split, so that two swapped halves cannot cancel out.
+fn signatures() -> bool uses io {
+    let mut components = probe::calls();
+    let mut fixed = probe::calls();
+    let mut dynamic = probe::calls();
+    let mut encode = probe::calls();
+    for seed in 0usize..256 {
+        let mut wire = [0u8; 64];
+        let mut r = [0u8; 32];
+        let mut s = [0u8; 32];
+        for i in 0usize..64 { wire[i] = ((seed + 73 * i) % 256) as u8; }
+        for i in 0usize..32 { r[i] = wire[i]; s[i] = wire[32 + i]; }
+        let made = ed25519::from_components(&r, &s);
+        probe::record(&mut components, equal(&made.r, &r) && equal(&made.s, &s));
+        let split = ed25519::from_bytes(&wire);
+        probe::record(&mut fixed, equal(&split.r, &r) && equal(&split.s, &s));
+        let found = ed25519::from_slice(&wire);
+        let same = match found {
+            Some(sig) => equal(&sig.r, &r) && equal(&sig.s, &s),
+            None => false,
+        };
+        probe::record(&mut dynamic, same);
+        let given = ed25519::Signature { r: r, s: s };
+        let joined = ed25519::to_bytes(&given);
+        probe::record(&mut encode, equal(&joined, &wire));
+    }
+    let filler = [0xa5u8; 128];
+    for n in 0usize..129 {
+        if n != 64 {
+            let found = ed25519::from_slice(&filler[0..n]);
+            let refused = match found { Some(_) => false, None => true };
+            probe::record(&mut dynamic, refused);
+        }
+    }
+    let first = probe::report(&components, b"ed25519::from_components");
+    let second = probe::report(&fixed, b"ed25519::from_bytes");
+    let third = probe::report(&dynamic, b"ed25519::from_slice");
+    let fourth = probe::report(&encode, b"ed25519::to_bytes");
+    first && second && third && fourth
+}
+
+fn main() -> u8 uses io, alloc {
+    let a = choices();
+    let b = vectors();
+    let c = signatures();
+    if a && b && c { 0 } else { 1 }
+}

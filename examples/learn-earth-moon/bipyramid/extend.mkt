@@ -1,0 +1,442 @@
+// The five universal vertices are symmetric. Make one explicit (7),
+// leaving four implicit. The rim is 0..4. Apex 5 misses rim vertex 0.
+// For each common choice of five roots, contract zero or more edges
+// in each layer. Only the extra layer edges between these roots matter.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(s:usize)->usize {
+    let mut v=s;
+    let mut n=0usize;
+    while v>0 {n+=1; v=v&(v-1);}
+    n
+}
+fn link(g:&mut [usize],a:usize,b:usize){
+    g[a]=g[a]|bit(b);
+    g[b]=g[b]|bit(a);
+}
+fn color(g:&mut [usize],low:usize,high:usize) {
+    for i in 0usize..8 {g[i]=0;}
+    for i in 0usize..5 {
+        if (low&bit(i))!=0 {link(&mut g,i,(i+1)%5);}
+        if i>0 && (low&bit(i+5))!=0 {link(&mut g,i,5);}
+        if (low&bit(i+10))!=0 {link(&mut g,i,6);}
+    }
+    for i in 0usize..7 {if (high&bit(i))!=0 {link(&mut g,i,7);}}
+}
+// For a fixed set of roots A, assign each extra vertex to a root.
+// Only its component containing the root is used. Discard the rest.
+fn family(g:&[usize],a:usize,seen:&mut [usize])->usize {
+    let mut roots=[0usize;5];
+    let mut spare=[0usize;3];
+    let mut r=0usize;
+    let mut s=0usize;
+    for i in 0usize..8 {
+        if (a&bit(i))!=0 {roots[r]=i;r+=1;}
+        else {spare[s]=i;s+=1;}
+    }
+    let mut n=0usize;
+    for id in 0usize..125 {
+        let mut group=[0usize;5];
+        let mut m=id;
+        for j in 0usize..3 {
+            group[m%5]=group[m%5]|bit(spare[j]);
+            m=m/5;
+        }
+        let mut adj=[0usize;5];
+        for j in 0usize..5 {
+            let mut vertices=bit(roots[j]);
+            let mut reach=g[roots[j]];
+            let mut todo=group[j];
+            while (todo&reach)!=0 {
+                for k in 0usize..3 {
+                    let v=spare[k];
+                    if (bit(v)&todo&reach)!=0 {
+                        todo=todo^bit(v);
+                        vertices=vertices|bit(v);
+                        reach=reach|g[v];
+                    }
+                }
+            }
+            group[j]=vertices;
+            adj[j]=reach;
+        }
+        let mut mask=0usize;
+        let mut e=1usize;
+        for i in 0usize..5 {
+            for j in 0usize..i {
+                if (adj[i]&group[j])!=0 {mask=mask|e;}
+                e=e*2;
+            }
+        }
+        let mut copy=true;
+        let mut i=0usize;
+        while i<n {
+            if (seen[i]|mask)==seen[i] {copy=false;break;}
+            if (seen[i]|mask)==mask {n=n-1;seen[i]=seen[n];}
+            else {i+=1;}
+        }
+        if copy {seen[n]=mask;n+=1;}
+        if mask==1023 {return 1;}
+    }
+    n
+}
+fn possible(g:&[usize],h:&[usize])->bool {
+    let mut red=[0usize;125];
+    let mut blue=[0usize;125];
+    for roots in 1usize..256 {
+        if size(roots)!=5 {continue;}
+        let nr=family(&g,roots,&mut red);
+        let nb=family(&h,roots,&mut blue);
+        for i in 0usize..nr {
+            for j in 0usize..nb {if (red[i]|blue[j])==1023 {return true;}}
+        }
+    }
+    false
+}
+fn layer(g:&mut [usize],edges:usize){
+    for i in 0usize..7 {g[i]=0;}
+    for e in 0usize..15 {
+        if (edges&bit(e))==0 {continue;}
+        let a=e%5;
+        let b=if e<5 {(e+1)%5} else {4+e/5};
+        g[a]=g[a]|bit(b);
+        g[b]=g[b]|bit(a);
+    }
+}
+fn neighbors(g:&[usize],s:usize)->usize {
+    let mut out=0usize;
+    for i in 0usize..7 {if (bit(i)&s)!=0 {out=out|g[i];}}
+    out
+}
+fn component(g:&[usize],inside:usize,v:usize)->usize {
+    let mut m=bit(v);
+    while true {
+        let n=m|(neighbors(&g,m)&inside);
+        if n==m {return m;}
+        m=n;
+    }
+    m
+}
+// Use the same root v in each layer so the merged vertex always
+// inherits its five edges to the universal vertices.
+fn covers(g:&[usize],h:&[usize],tri:usize)->bool {
+    for i in 0usize..7 {
+        if (tri&bit(i))!=0 && (((g[i]|h[i])|bit(i))&tri)!=tri {return false;}
+    }
+    let inside=127usize^tri;
+    for r in 0usize..7 {
+        if (inside&bit(r))==0 {continue;}
+        let a=component(&g,inside,r);
+        let b=component(&h,inside,r);
+        if ((neighbors(&g,a)|neighbors(&h,b))&tri)==tri {return true;}
+    }
+    false
+}
+fn choices(red:usize,available:usize)->usize {
+    let mut g=[0usize;7];
+    let mut h=[0usize;7];
+    layer(&mut g,available&red);
+    layer(&mut h,available^(available&red));
+    let mut n=0usize;
+    for j in 5usize..7 {
+        for i in 0usize..5 {
+            if covers(&g,&h,bit(j)|bit(i)|bit((i+1)%5)){n+=1;}
+        }
+    }
+    n
+}
+// The 12-vertex graph has 59 edges, so one layer is a triangulation
+// and one is short by one edge. On the seven fixed vertices all
+// neighbors are known once the hub signatures have been chosen.
+fn fan(g:&[usize],z:usize)->bool {
+    for i in 0usize..z {
+        let a=g[z]&g[i];
+        if size(a)<3 {continue;}
+        for j in 0usize..i {if size(a&g[j])>=3 {return false;}}
+    }
+    true
+}
+fn deficits(g:&[usize],end:usize)->usize {
+    let mut bad=0usize;
+    for i in 0usize..end {
+        if size(g[i])<2 {return 5;}
+        let mut local=0usize;
+        for j in 0usize..end {
+            if (g[i]&bit(j))==0 {continue;}
+            let n=size(g[i]&g[j]);
+            if n==0 {return 5;}
+            if n==1 {local+=1;}
+        }
+        if local>2 {return 5;}
+        bad+=local;
+    }
+    bad/2
+}
+fn wire(g:&mut [usize],z:usize,mask:usize) {
+    g[z]=mask;
+    for j in 0usize..7 {
+        if (bit(j)&mask)!=0 {g[j]=g[j]|bit(z);}
+    }
+}
+fn undo(g:&mut [usize],z:usize) {
+    for j in 0usize..z {g[j]=g[j]&(bit(z)-1);}
+    g[z]=0;
+}
+// In a simple planar triangulation, contracting an edge whose ends
+// have exactly two common neighbors and merging duplicates removes
+// three edges. The result must again meet the simple planar bound.
+fn screen(g:&[usize])->bool {
+    let mut a=[0usize;12];
+    for i in 0usize..12 {a[i]=g[i];}
+    for n in 0usize..8 {
+        let mut p=12usize;
+        let mut q=12usize;
+        for i in 0usize..12 {
+            for j in 0usize..i {
+                if (a[i]&bit(j))==0 {continue;}
+                let overlap=size(a[i]&a[j]);
+                if overlap<2 {return false;}
+                if overlap==2 {p=i;q=j;}
+            }
+        }
+        if p==12 {return true;}
+        a[p]=(a[p]|a[q])&(4095^bit(p)^bit(q));
+        a[q]=0;
+        for i in 0usize..12 {
+            if (a[i]&bit(q))!=0 {a[i]=(a[i]^bit(q))|bit(p);}
+        }
+    }
+    return true;
+}
+fn almost(g:&[usize])->bool {
+    let mut a=[0usize;12];
+    for i in 0usize..12 {a[i]=g[i];}
+    for i in 0usize..12 {
+        for j in 0usize..i {
+            if (g[i]&bit(j))!=0 {continue;}
+            link(&mut a,i,j);
+            if screen(&a) {return true;}
+            a[i]=g[i];a[j]=g[j];
+        }
+    }
+    false
+}
+fn reach(g:&[usize],s:usize)->bool {
+    if s==0 {return false;}
+    let mut seen=s^(s&(s-1));
+    while true {
+        let mut prev=seen;
+        for i in 0usize..12 {
+            if (bit(i)&seen)!=0 {seen=seen|(g[i]&s);}
+        }
+        if seen==prev {return seen==s;}
+    }
+    false
+}
+// Recognize a triangulation by its nonseparating triples.
+// The accepted triples must give a connected surface with 12 vertices,
+// 30 edges, 20 faces and one cycle as the link at each vertex.
+fn sphere(g:&[usize])->bool {
+    let mut count=0usize;
+    if !reach(&g,4095) {return false;}
+    for v in 0usize..12 {
+        if (g[v]&bit(v))!=0 || g[v]>=4096 || size(g[v])<3 {return false;}
+        count+=size(g[v]);
+        let mut ring=[0usize;12];
+        for i in 0usize..12 {
+            if ((g[v]&bit(i))!=0)!=((g[i]&bit(v))!=0) {return false;}
+            if (g[v]&bit(i))==0 {continue;}
+            for j in 0usize..i {
+                if (bit(j)&g[v]&g[i])==0 {continue;}
+                if reach(&g,4095usize^bit(v)^bit(i)^bit(j)) {link(&mut ring,i,j);}
+            }
+        }
+        if !reach(&ring,g[v]) {return false;}
+        for i in 0usize..12 {
+            if (g[v]&bit(i))!=0 && size(ring[i])!=2 {return false;}
+        }
+    }
+    count==60
+}
+fn complete(g:&[usize])->usize {
+    let mut a=[0usize;12];
+    for i in 0usize..12 {a[i]=g[i];}
+    for i in 0usize..12 {
+        for j in 0usize..i {
+            if (g[i]&bit(j))!=0 {continue;}
+            link(&mut a,i,j);
+            if sphere(&a) {return bit(i)|bit(j);}
+            a[i]=g[i];a[j]=g[j];
+        }
+    }
+    0
+}
+fn write_faces(g:&[usize],extra:usize) uses io {
+    let mut a=[0usize;12];
+    for i in 0usize..12 {
+        a[i]=g[i];
+        if (extra&bit(i))!=0 {a[i]=a[i]|(extra^bit(i));}
+    }
+    assert sphere(&a);
+    let mut count=0usize;
+    for i in 0usize..12 {
+        for j in i+1..12 {
+            if (bit(j)&a[i])==0 {continue;}
+            for k in j+1..12 {
+                if (a[i]&a[j]&bit(k))==0 {continue;}
+                if !reach(&a,4095usize^bit(i)^bit(j)^bit(k)) {continue;}
+                print_uint(i as u64);print_str(" ");print_uint(j as u64);
+                print_str(" ");print_uint(k as u64);println();
+                count+=1;
+            }
+        }
+    }
+    assert count==20;
+}
+fn ok_line(g:&[usize],v:usize,cap:usize)->bool {
+    if size(g[v])+cap<3 {return false;}
+    let mut bad=0usize;
+    for i in 0usize..12 {
+        if (g[v]&bit(i))==0 {continue;}
+        let n=size(g[v]&g[i]);
+        if n<2 {
+            if cap==0 || n==0 {return false;}
+            bad+=1;
+            if bad>2 {return false;}
+        }
+    }
+    true
+}
+fn fill(g:&mut [usize],h:&mut [usize],j:usize,m:usize,dr:usize,c:&mut [usize]) uses io {
+    if j==11 {
+        if m!=0 || !ok_line(&g,11,dr) || !ok_line(&h,11,1-dr){return;}
+        c[2]+=1;
+        if deficits(&g,12)>4*dr || deficits(&h,12)>4*(1-dr) {return;}
+        c[3]+=1;
+        for k in 7usize..12 {if !fan(&g,k) || !fan(&h,k) {return;}}
+        c[4]+=1;
+        if dr==1 {
+            if !screen(&h) {return;}
+            c[5]+=1;
+            if !almost(&g) {return;}
+        }else {
+            if !screen(&g) {return;}
+            c[5]+=1;
+            if !almost(&h) {return;}
+        }
+        c[6]+=1;
+        let mut extra=0usize;
+        if dr==1 {if !sphere(&h) {return;} extra=complete(&g);}
+        else {if !sphere(&g) {return;} extra=complete(&h);}
+        if extra==0 {return;}
+        c[7]+=1;
+        if c[7]==1 {
+            assert dr==1 && extra==65;
+            write_faces(&g,extra);
+            write_faces(&h,0);
+        }
+        return;
+    }
+    let l=11usize-j;
+    let width=bit(l);
+    let oldg=g[j];
+    let oldh=h[j];
+    for mask in 0usize..width {
+        let n=size(mask);
+        if n>m || n+l*(l-1)/2<m {continue;}
+        g[j]=oldg|(mask*bit(j+1));
+        h[j]=oldh|((width-1-mask)*bit(j+1));
+        // Base edges can be tested as soon as the whole row is known.
+        let mut ok=true;
+        for k in 0usize..7 {
+            let mut a=size(g[j]&g[k]);
+            let mut cap=dr;
+            if (oldg&bit(k))==0 {a=size(h[j]&h[k]);cap=1-dr;}
+            if a+cap<2 {ok=false;break;}
+        }
+        if !ok {continue;}
+        for k in j+1..12 {
+            if (g[j]&bit(k))!=0 {g[k]=g[k]|bit(j);}
+            else {h[k]=h[k]|bit(j);}
+        }
+        fill(&mut g,&mut h,j+1,m-n,dr,&mut c);
+        for k in j+1..12 {
+            g[k]=g[k]&(bit(j)-1);
+            h[k]=h[k]&(bit(j)-1);
+        }
+    }
+    g[j]=oldg;h[j]=oldh;
+}
+fn grow(g:&mut [usize],h:&mut [usize],options:&[usize],start:usize,z:usize,e:usize,c:&mut [usize]) uses io {
+    if z==12 {
+        c[0]+=1;
+        if e<19 || e>30 {return;}
+        let a=deficits(&g,7);
+        if a>4 {return;}
+        let b=deficits(&h,7);
+        if b>4 || (a>0 && b>0) {return;}
+        c[1]+=1;
+        if a==0 && e>=20 {fill(&mut g,&mut h,7,30usize-e,0,&mut c);}
+        if b==0 && e<=29 {fill(&mut g,&mut h,7,29usize-e,1,&mut c);}
+        return;
+    }
+    for i in start..options.len(){
+        let mask=options[i];
+        wire(&mut g,z,mask);
+        wire(&mut h,z,127^mask);
+        if fan(&g,z) && fan(&h,z) {
+            grow(&mut g,&mut h,&options,i,z+1,e+size(mask),&mut c);
+        }
+        undo(&mut g,z);undo(&mut h,z);
+    }
+}
+fn main()->u8 uses io {
+    let mut g=[0usize;12];
+    let mut h=[0usize;12];
+    let mut total=0usize;
+    let mut c=[0usize;10];
+    for i in 0usize..32768 {
+        if (i&32)!=0 || choices(i,32735)!=0 {continue;}
+        let mut options=[0usize;128];
+        let mut bad=0usize;
+        for j in 0usize..128 {
+            color(&mut g,i,j);
+            color(&mut h,32735^i,127^j);
+            if !possible(&g,&h){options[bad]=j;bad+=1;}
+        }
+        color(&mut g,i,0);
+        color(&mut h,32735^i,0);
+        grow(&mut g,&mut h,&options[0..bad],0,7,size(i),&mut c);
+        print_uint(i as u64);print_str(" ");print_uint(bad as u64);
+        for k in 0usize..8 {print_str(" ");print_uint(c[k] as u64);}
+        println();
+        total+=bad;
+    }
+    print_uint(total as u64);println();
+    assert total==648 && c[7]>0;
+    0
+}
+#[test]
+fn checks(){
+    let mut g=[0usize;8];
+    let mut h=[0usize;8];
+    assert !possible(&g,&h);
+    color(&mut g,32735,127);
+    assert g[5]==158 && g[6]==159 && g[7]==127;
+    assert possible(&g,&h);
+    let mut a=[0usize;12];
+    assert !sphere(&a);
+    // A ten-cycle with a vertex on either side joined to the entire rim.
+    for i in 0usize..10 {
+        link(&mut a,i,(i+1)%10);
+        link(&mut a,i,10);
+        link(&mut a,i,11);
+    }
+    assert sphere(&a) && screen(&a);
+    a[0]=a[0]^bit(1);
+    assert !sphere(&a);
+    a[1]=a[1]^bit(0);
+    assert !sphere(&a) && complete(&a)!=0;
+    let mut d=[0usize;12];
+    for i in 0usize..3 {for j in 3usize..6 {link(&mut d,i,j);}}
+    assert !fan(&d,5);
+}

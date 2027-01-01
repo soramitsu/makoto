@@ -1,61 +1,16 @@
-// Keep the reviewed control-flow and reducer digests independent of the
-// compiled traces. Only the polarity, signed bias and four exit decisions
-// may vary when counterfactual sources are lifted.
-use rust_source::item;
-use rust_source::tokens;
-use rust_source::unique;
+// Lift the seven choices of the branch expansion that the Lean model of a
+// prefix depends on. The text around them, the reduction of a row, the
+// projection of the columns and both calls of the expansion are reviewed.
+use pinned::copy;
+use pinned::input;
+use pinned::part;
+use pinned::reviewed;
 use std::bytes::append;
 use std::bytes::find;
-use std::bytes::equal;
-use std::fs::read;
 use std::json::end;
 use std::json_text::compact;
-use std::sha256::hex;
 use std::source_text::replace_unique;
-use std::source_text::section;
-
-fn input(file: &[u8]) -> Option<Vec<u8>>
-    uses alloc, fs
-{
-    match read(&file, 16777216) {
-        Ok(data) => Some(data),
-        Err(_) => None,
-    }
-}
-
-fn copy(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>>
-    uses alloc
-{
-    if a >= b || b > s.len() {
-        return None;
-    }
-    let mut out: Vec<u8> = vec_new();
-    let ok = append(&mut out, &s[a..b]);
-    if !ok {
-        return None;
-    }
-    Some(out)
-}
-
-fn words(s: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let spaced = tokens(&s)?;
-    if spaced.len() < 2 {
-        return None;
-    }
-    copy(&spaced, 0, spaced.len() - 1)
-}
-
-fn method(s: &[u8], head: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let r = item(&s, &head)?;
-    if r[0] >= r[1] || r[1] > s.len() {
-        return None;
-    }
-    words(&s[r[0]..r[1]])
-}
+use std::source_text::unique;
 
 fn show(flag: bool)
     uses io
@@ -67,80 +22,72 @@ fn show(flag: bool)
     }
 }
 
-fn row(data: &[u8]) -> Option<bool>
+fn contains(data: &[u8], text: &[u8]) -> bool {
+    find(&data, &text, 0) < data.len()
+}
+
+// One of two forms of a choice, replaced by its name. `true` is printed for
+// the first form and `false` for the second one.
+fn choice(text: &[u8], yes: &[u8], no: &[u8], name: &[u8]) -> Option<Vec<u8>>
     uses io, alloc
 {
-    let rows = method(&data, b"fn rows(&self, formulas:")?;
-    let flipped = find(&rows, b"if ! positive {", 0) < rows.len();
-    let condition = if flipped {
-        replace_unique(&rows, b"if ! positive {", b"if CONDITION {")?
+    let first = contains(&text, &yes);
+    print_str(", ");
+    show(first);
+    if first {
+        return replace_unique(&text, &yes, &name);
+    }
+    replace_unique(&text, &no, &name)
+}
+
+// Whether a negative row is emitted unchanged, and the constant from which
+// its own constant is subtracted.
+fn row(source: &[u8]) -> Option<()>
+    uses io, alloc
+{
+    let emit = part(&source, b"fn emit(", b"\nfn exhausted(")?;
+    let sign = b"if c.rows[2*r+1] == 1 {";
+    let flipped = !contains(&emit, &sign);
+    let changed = b"if c.rows[2*r+1] == 0 {";
+    show(flipped);
+    print_str(", ");
+    let masked = if flipped {
+        replace_unique(&emit, &changed, b"SIGN")?
     } else {
-        replace_unique(&rows, b"if positive {", b"if CONDITION {")?
+        replace_unique(&emit, &sign, b"SIGN")?
     };
-    let key = b"neg [ 0 ] = ";
-    let start = unique(&condition, &key)?;
-    if start >= condition.len() || key.len() >= condition.len() - start {
+    let before = b"if i == 0 { add_cell(&mut out,";
+    let after = b" -% v)";
+    if !unique(&masked, &before) || !unique(&masked, &after) {
         return None;
     }
-    let a = start + key.len();
-    let b = unique(&condition, b" - neg [ 0 ] ;")?;
-    if b <= a || b > condition.len() {
+    let start = find(&masked, &before, 0);
+    if start >= masked.len() || before.len() > masked.len() - start {
         return None;
     }
-    let negative = find(&condition, b"- ", a) == a;
-    let first = if negative { a + 2 } else { a };
-    if first >= b {
+    let a = start + before.len();
+    let b = find(&masked, &after, 0);
+    let bias = copy(&masked, a, b)?;
+    let digits = if bias[0] == 45 { 1usize } else { 0usize };
+    if digits >= bias.len() || bias.len() - digits > 9 {
         return None;
     }
-    for i in first..b {
-        if i >= condition.len() || condition[i] < 48 || condition[i] > 57 {
+    for i in digits..bias.len() {
+        if i >= bias.len() || bias[i] < 48 || bias[i] > 57 {
             return None;
         }
     }
-    if b > condition.len() || start > b || first > b {
+    print_bytes(&bias);
+    let mut constant: Vec<u8> = vec_new();
+    let one = append(&mut constant, b"add_cell(&mut out,");
+    let two = append(&mut constant, &bias);
+    let three = append(&mut constant, &after);
+    if !one || !two || !three {
         return None;
     }
-    let body = replace_unique(&condition, &condition[start..b], b"neg [ 0 ] = CONSTANT")?;
-    let expected = words(
-        b"fn rows(&self, formulas: &[Formula]) -> Result<Branch> { self.rows.iter().copied().map(|(id, positive)| { let Formula::Nonnegative(row) = &formulas[id] else { return Err(TYPE.into()); }; if CONDITION { Ok(row.clone()) } else { let mut neg=row.clone(); neg[0]=CONSTANT-neg[0]; for x in &mut neg[1..] { *x=x.checked_neg().ok_or(OVERFLOW)?; } Ok(neg) } }).collect() }",
-    )?;
-    if !equal(&body, &expected) {
-        return None;
-    }
-    show(flipped);
-    print_str(", ");
-    if negative {
-        print_str("-");
-    }
-    print_bytes(&condition[first..b]);
-    Some(true)
-}
-
-fn exit_step(s: &[u8], site: &[u8], label: &[u8]) -> Option<Vec<u8>>
-    uses io, alloc
-{
-    let p = unique(&s, &site)?;
-    if p >= s.len() || site.len() >= s.len() - p {
-        return None;
-    }
-    let a = p + site.len();
-    let b = find(&s, b";", a);
-    if b <= a || b >= s.len() {
-        return None;
-    }
-    let keep = equal(&s[a..b + 1], b"break ' propagate ;");
-    if !keep && !equal(&s[a..b + 1], b"continue ' cases ;") {
-        return None;
-    }
-    print_str(", ");
-    show(keep);
-    let mut mask: Vec<u8> = vec_new();
-    let head = append(&mut mask, &site);
-    let tail = append(&mut mask, &label);
-    if !head || !tail {
-        return None;
-    }
-    replace_unique(&s, &s[p..b + 1], &mask)
+    let rest = replace_unique(&masked, &constant, b"CONSTANT")?;
+    reviewed(&rest,
+        b"89a871ae590a92f30d0e86462976b8bb529131bd2f7a9418e56b115a92ef02f3")
 }
 
 fn effects(source: &[u8], name: &[u8]) -> Option<bool>
@@ -150,288 +97,60 @@ fn effects(source: &[u8], name: &[u8]) -> Option<bool>
     print_bytes(&name);
     print_str(" : Effects := ⟨");
     row(&source)?;
-    let walk = method(&source, b"fn expand_with_cuts(")?;
-    // The original reviewed token stream treats these three character pairs
-    // as separate tokens. Each occurs once in the checked traversal.
-    let amps = replace_unique(&walk, b"&&", b"& &")?;
-    let pipes = replace_unique(&amps, b"||", b"| |")?;
-    let text = replace_unique(&pipes, b">>", b"> >")?;
-    if find(
-        &text,
-        b"if let Formula :: Nonnegative ( row ) = & formulas [ id ] { let positive = case . known [ id ] . expect ( \"queued assignment\" ) ;",
-        0,
-    )
-        >= text.len() {
+    let settle = part(&source, b"fn settle(", b"\nfn parents(")?;
+    let recorded = choice(&settle, b"push(&mut c.rows,1-positive);", b"push(&mut c.rows,positive);", b"RECORD")?;
+    let one = choice(&recorded, b"join(c.tight[o+1],c.tight[o+2]) { return PREFIX; }",
+        b"join(c.tight[o+1],c.tight[o+2]) { return DEAD; }", b"OPPOSITE")?;
+    reviewed(&one,
+        b"7ead7fa67b9619c633a2d38aa0823e4473153c761bf8274ae1f12a215a2d2565")?;
+    let first = b"pub fn expand(";
+    if !unique(&source, &first) {
         return None;
     }
-    let changed = find(&text, b"case . rows . push ( ( id , ! positive ) ) ;", 0) < text.len();
-    let recorded = if changed {
-        replace_unique(&text, b"case . rows . push ( ( id , ! positive ) ) ;", b"RECORD")?
-    } else {
-        replace_unique(&text, b"case . rows . push ( ( id , positive ) ) ;", b"RECORD")?
-    };
-    print_str(", ");
-    show(changed);
-    let one = exit_step(
-        &recorded,
-        b". is_some_and ( | opposite | c <= - 1 - opposite ) { ",
-        b"EXIT_opposite",
-    )?;
-    let two = exit_step(
-        &one,
-        b"let Some ( gate ) = case . splits . pop_front ( ) else { ",
-        b"EXIT_finished",
-    )?;
-    let three = exit_step(&two, b"if stop { ", b"EXIT_selected")?;
-    let four = exit_step(
-        &three,
-        b"if differences . conflicts ( & case . rows , & mut prefix_work ) { ",
-        b"EXIT_difference",
-    )?;
-    let tail = b"branches . push ( case . rows ( formulas ) ? ) ; } Ok ( branches ) }";
-    if tail.len() > four.len() || !equal(&four[four.len() - tail.len()..four.len()], &tail) {
-        return None;
-    }
-    let only = unique(&four, b"continue ' cases ;")?;
-    if find(&four, b"if ! case . propagate ( * gate , formulas ) { continue ' cases ; }", 0)
-        >= only {
-        return None;
-    }
-    let digest = hex(&four);
-    if !equal(&digest, b"84df4ce614a6d356664228fd85fff087c57ba308e7ff8debbc1951cf7b24bde8") {
-        return None;
-    }
+    let expand = copy(&source, find(&source, &first, 0), source.len())?;
+    let two = choice(&expand, b"if state == DEAD { continue; }", b"if state != PREFIX { continue; }", b"FINISHED")?;
+    let three = choice(&two, b"                state = PREFIX;", b"                state = DEAD;", b"SELECTED")?;
+    let four = choice(&three, b"if probe.found { state = PREFIX; continue; }",
+        b"if probe.found { state = DEAD; continue; }", b"DIFFERENCE")?;
+    reviewed(&four,
+        b"e3347e035c44a14af400732a10e4a2f6375cc8f24bd2150cc53bbf690335b639")?;
     print_str("⟩\n");
     Some(true)
 }
 
-fn review(source: &[u8], diff: &[u8]) -> Option<bool>
-    uses alloc
-{
-    let reducer = method(&source, b"pub(super) fn reduce_integer_row(")?;
-    let shape = replace_unique(
-        &reducer,
-        b"row [ 0 ] = row [ 0 ] . div_euclid ( positive ) ;",
-        b"FLOOR",
-    )?;
-    let digest = hex(&shape);
-    if !equal(&digest, b"0eedfb2d6fb6b49918c8d4b4f249765a57ea8795b1d6db6f4651ba6a0afec15f") {
-        return None;
-    }
-    let conflicts = method(&diff, b"pub(super) fn conflicts(")?;
-    let head = words(
-        b"pub(super) fn conflicts(&self,rows:&[(usize,bool)],budget:&mut usize)->bool {",
-    )?;
-    if find(&conflicts, &head, 0) != 0 {
-        return None;
-    }
-    let s = tokens(&diff)?;
-    let mut a = 0usize;
-    for i in 0usize..s.len() {
-        if i >= s.len() {
-            return None;
-        }
-        if s[i] == 32 {
-            if a > i {
-                return None;
-            }
-            if equal(&s[a..i], b"unsafe") {
-                return None;
-            }
-            a = i + 1;
-        }
-    }
-    let part = section(
-        &source,
-        b"let mut branches = expand_with_cuts(&ctx.formulas",
-        b"super::audit::dag(",
-    )?;
-    let code = words(&part)?;
-    let required = words(
-        b"if branches.is_empty() { branches.push(vec![ctx.constant(-1)]); } let columns: Vec<_> = std::iter::once(0).chain(ctx.columns.values().map(|(c,_)| *c)).collect(); for branch in &mut branches { for row in branch { *row=columns.iter().map(|&c|row[c]).collect(); } }",
-    )?;
-    if find(&code, &required, 0) >= code.len() {
-        return None;
-    }
-    Some(true)
-}
-
-fn drop_cut(s: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    replace_unique(
-        &s,
-        b"if stop {\n                    break 'propagate;",
-        b"if stop {\n                    continue 'cases;",
-    )
-}
-
-fn lift(source: &[u8], diff: &[u8]) -> Option<bool>
+fn review(rows: &[u8], lower: &[u8], differences: &[u8]) -> Option<()>
     uses alloc, io
 {
-    review(&source, &diff)?;
+    let reducer = part(&rows, b"pub fn reduce(", b"\n// Append a branch")?;
+    reviewed(&reducer,
+        b"445dfc407d252d1af6f181d940b8638f422b6ecc09a956de11105472d972fe01")?;
+    let project = part(&lower, b"    let mut wide = no_branches();", b"\n// The branches of a goal are added")?;
+    reviewed(&project,
+        b"a4a1268ee1db021de1299e45e49f4f8b673aabe00ac6939d3c8b4f676ae5cdfb")?;
+    // Both calls that produce the branches of a check never probe a split.
+    let calls = part(&lower, b"pub fn lower(g: &Goal, out", b"\n// For a search that chooses")?;
+    reviewed(&calls,
+        b"5a0178419432fe060570c00f5606dfee9d78315d824242fa6aa3bd941a79c7c6")?;
+    // The search for a cycle is a hint. Every row of its prefix is emitted.
+    if !unique(&differences, b"pub fn conflicts(d: &Differences, rows: &[u64], budget: usize) -> Probe uses alloc {") {
+        return None;
+    }
+    Some(())
+}
+
+fn lift(source: &[u8]) -> Option<bool>
+    uses alloc, io
+{
     print_str(
-        "-- Generated by prefix_source.py from lower.rs and lower_prefix.rs.\nnamespace NativeProof.Prefix\n\nstructure Effects where\n  flipRow : Bool\n  negBias : Int\n  flipMark : Bool\n  opposite : Bool\n  finished : Bool\n  selected : Bool\n  difference : Bool\n\n",
+        "-- Generated by observer.sh prefix_source from np_expand.mkt.\nnamespace NativeProof.Prefix\n\nstructure Effects where\n  flipRow : Bool\n  negBias : Int\n  flipMark : Bool\n  opposite : Bool\n  finished : Bool\n  selected : Bool\n  difference : Bool\n\n",
     );
     effects(&source, b"actual")?;
-    let off = replace_unique(&source, b"neg[0] = -1 - neg[0]", b"neg[0] = -2 - neg[0]")?;
+    let off = replace_unique(&source, b"add_cell(&mut out,-1 -% v)", b"add_cell(&mut out,-2 -% v)")?;
     effects(&off, b"offByTwo")?;
-    let reverse = replace_unique(
-        &source,
-        b"case.rows.push((id, positive))",
-        b"case.rows.push((id, !positive))",
-    )?;
+    let reverse = replace_unique(&source, b"push(&mut c.rows,positive);", b"push(&mut c.rows,1-positive);")?;
     effects(&reverse, b"reversedMark")?;
-    let dropped = drop_cut(&source)?;
+    let dropped = replace_unique(&source, b"                state = PREFIX;", b"                state = DEAD;")?;
     effects(&dropped, b"droppedCut")
-}
-
-fn mark(data: &[u8], site: &[u8], event: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let start = unique(&data, &site)?;
-    if start >= data.len() || site.len() >= data.len() - start {
-        return None;
-    }
-    let mut p = start + site.len();
-    while p < data.len()
-        decreases data.len() - p
-    {
-        if data[p] != 32 && data[p] != 10 && data[p] != 13 && data[p] != 9 {
-            break;
-        }
-        p += 1;
-    }
-    if p <= start
-        || p >= data.len()
-        || (find(&data, b"break 'propagate;", p) != p && find(&data, b"continue 'cases;", p) != p) {
-        return None;
-    }
-    let mut replacement = copy(&data, start, p)?;
-    let ok = append(&mut replacement, &event);
-    if !ok {
-        return None;
-    }
-    replace_unique(&data, &data[start..p], &replacement)
-}
-
-fn methods(source: &[u8]) -> Option<bool>
-    uses alloc, io
-{
-    let code = section(
-        &source,
-        b"pub(super) fn reduce_integer_row(",
-        b"#[cfg(test)]\npub(super) fn lower(",
-    )?;
-    let opposite = mark(
-        &code,
-        b"is_some_and(|opposite| c <= -1 - opposite)\n                        {",
-        b"super::event(0);",
-    )?;
-    let finished = mark(
-        &opposite,
-        b"let Some(gate) = case.splits.pop_front() else {",
-        b"super::event(1);",
-    )?;
-    let selected = mark(&finished, b"if stop {", b"super::event(2);")?;
-    let difference = mark(
-        &selected,
-        b"if differences.conflicts(&case.rows, &mut prefix_work) {",
-        b"super::event(3);",
-    )?;
-    let constant = method(&source, b"fn constant(&self, n: i128)")?;
-    let translated = section(
-        &source,
-        b"let mut branches = expand_with_cuts(&ctx.formulas",
-        b"#[cfg(test)]",
-    )?;
-    let start = unique(&translated, b"if branches.is_empty()")?;
-    if start >= translated.len() {
-        return None;
-    }
-    print_bytes(&difference);
-    print_str(
-        "\nstruct Context { width: usize, columns: BTreeMap<usize,(usize,())> }\nimpl Context { ",
-    );
-    print_bytes(&constant);
-    print_str(" }\nfn project(mut branches:Vec<Branch>,ctx:&Context)->Vec<Branch>{");
-    print_bytes(&translated[start..translated.len()]);
-    print_str("branches}\n");
-    Some(true)
-}
-
-fn prepare(source: &[u8], mode: usize, n: usize) -> Option<bool>
-    uses alloc, io
-{
-    if mode == 1 {
-        let r = item(&source, b"pub(super) enum Formula {")?;
-        if r[0] >= r[1] || r[1] > source.len() {
-            return None;
-        }
-        print_bytes(&source[r[0]..r[1]]);
-        return Some(true);
-    }
-    if n == 1 {
-        let truncated = replace_unique(
-            &source,
-            b"row[0] = row[0].div_euclid(positive);",
-            b"row[0] /= positive;",
-        )?;
-        return methods(&truncated);
-    }
-    if n == 3 {
-        let dropped = drop_cut(&source)?;
-        return methods(&dropped);
-    }
-    if n == 4 {
-        let wrong = replace_unique(
-            &source,
-            b"branches.push(vec![ctx.constant(-1)])",
-            b"branches.push(vec![ctx.constant(1)])",
-        )?;
-        return methods(&wrong);
-    }
-    if n == 5 {
-        let reversed = replace_unique(
-            &source,
-            b".chain(ctx.columns.values().map(|(c, _)| *c))",
-            b".chain(ctx.columns.values().rev().map(|(c, _)| *c))",
-        )?;
-        return methods(&reversed);
-    }
-    methods(&source)
-}
-
-fn difference(data: &[u8], n: usize) -> Option<bool>
-    uses alloc, io
-{
-    let mut s = if n == 2 {
-        replace_unique(&data, b"if round == largest {", b"if round == 0 {")?
-    } else {
-        copy(&data, 0, data.len())?
-    };
-    let mut p = 0usize;
-    let mut first = true;
-    while p < s.len()
-        decreases s.len() - p
-    {
-        let stop = find(&s, b"\n", p);
-        if stop < p || stop > s.len() {
-            return None;
-        }
-        if find(&s, b"//!", p) != p {
-            if !first {
-                println();
-            }
-            print_bytes(&s[p..stop]);
-            first = false;
-        }
-        if stop == s.len() {
-            break;
-        }
-        p = stop + 1;
-    }
-    Some(true)
 }
 
 fn line(data: &[u8], index: usize) -> Option<Vec<u8>>
@@ -557,7 +276,7 @@ fn direct(data: &[u8]) -> Option<bool>
     pair(&data, 6, b"[1,1]", false)
 }
 
-fn run(mode: usize, n: usize) -> Option<bool>
+fn run(mode: usize) -> Option<bool>
     uses io, alloc, fs
 {
     if mode >= 4 {
@@ -580,22 +299,19 @@ fn run(mode: usize, n: usize) -> Option<bool>
         }
         return direct(&data);
     }
-    let lower = input(b"lower.rs")?;
-    let diff = input(b"lower_prefix.rs")?;
-    if mode == 0 {
-        return lift(&lower, &diff);
-    }
-    if mode == 3 {
-        return difference(&diff, n);
-    }
-    prepare(&lower, mode, n)
+    let expand = input(b"np_expand.mkt")?;
+    let rows = input(b"np_rows.mkt")?;
+    let lower = input(b"np_lower.mkt")?;
+    let differences = input(b"np_prefix.mkt")?;
+    review(&rows, &lower, &differences)?;
+    lift(&expand)
 }
 
 pub fn prefix(mode: usize, n: usize) -> bool {
-    if mode > 5 || n > 5 {
+    if (mode != 0 && mode != 4 && mode != 5) || n != 0 {
         return false;
     }
-    match run(mode, n) {
+    match run(mode) {
         Some(true) => true,
         _ => false,
     }

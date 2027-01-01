@@ -9,7 +9,7 @@ usage() {
 }
 bad() { usage >&2; exit 2; }
 package=$root/libraries/norito
-compiler=$root/target/release/makotoc
+compiler=${MAKOTOC:-makotoc}
 out='' cert='' core='' presented='' release=''
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -29,6 +29,7 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 [ -n "$out" ] || bad
+compiler=$(command -v "$compiler") || { echo 'missing makotoc, see --compiler' >&2; exit 1; }
 [ -n "$cert" ] || cert=$package/target/release/norito.ofuda
 [ -n "$core" ] || core=$package/target/release/norito
 mkdir -p "$out"

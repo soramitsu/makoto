@@ -11,8 +11,8 @@ def stepLimit (after : Nat) : Bool := if allowLastStep then decide (maxSteps < a
 def alternatives (one other : α) (tail : List α) := if keepAlternative then one :: other :: tail else one :: tail
 def appendTerminal (xs : List α) (x : α) := if keepTerminal then xs ++ [x] else xs
 
-/-- The Rust harness observes queue append order using actual assign and
-propagate with abstract ports. Up to three writes and one split are representable.
+/-- The observer records the order of the queues after a visit by the actual
+assign and propagate. Up to three writes and one split are representable.
 The changed queue is popped from its back. Splits are taken in FIFO order. -/
 def queueEffects (s : Known Nat) (g : Gate Nat) : List Nat × Bool :=
   let code := (queues[g.op.ctorIdx * 5 + (aliases g.ids).ctorIdx]!).getD (pack (g.ids.map s)) 0

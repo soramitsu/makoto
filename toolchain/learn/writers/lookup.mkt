@@ -1,0 +1,183 @@
+// Terminal tables arrive in (position, row, context) order. Fixed rows
+// need (row, context, position) order to select one deadline per state.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn before(tree: &[u64], a: usize, b: usize) -> bool {
+    if tree[a+1] != tree[b+1] { return tree[a+1] < tree[b+1]; }
+    if tree[a+2] != tree[b+2] { return tree[a+2] < tree[b+2]; }
+    tree[a] < tree[b]
+}
+
+fn sink(tree: &[u64], ids: &mut [usize], start: usize, n: usize) {
+    let mut pos = start;
+    let item = ids[pos];
+    while pos < n/2 {
+        let mut child = 2*pos+1;
+        if child+1 < n && before(&tree,ids[child],ids[child+1]) { child += 1; }
+        if !before(&tree,item,ids[child]) { break; }
+        ids[pos] = ids[child];
+        pos = child;
+    }
+    ids[pos] = item;
+}
+
+// Sort word offsets in place. The first key in each run has the
+// earliest terminal position, even when later occurrences are far apart.
+fn earliest(tree: &[u64], ids: &mut [usize]) -> usize {
+    let mut n = ids.len();
+    let mut i = n/2;
+    while i > 0 {
+        i -= 1;
+        sink(&tree,&mut ids,i,n);
+    }
+    while n > 1 {
+        n -= 1;
+        let top = ids[0];
+        ids[0] = ids[n];
+        ids[n] = top;
+        sink(&tree,&mut ids,0,n);
+    }
+    let mut used = 0usize;
+    for j in 0usize..ids.len() {
+        let b = ids[j];
+        if used != 0 {
+            let a = ids[used-1];
+            if tree[a+1] == tree[b+1] && tree[a+2] == tree[b+2] { continue; }
+        }
+        ids[used] = b;
+        used += 1;
+    }
+    used
+}
+
+// Boolean lookups use the original table without allocating an index.
+fn offset(ids: &[usize], i: usize) -> usize {
+    if ids.len() == 0 { return 3*(i+1); }
+    ids[i]
+}
+
+fn column(tree: &[u64], at: usize, col: usize) -> u64 {
+    if col == 0 { return tree[at]; }
+    let channels = tree[1] as usize;
+    if col <= channels { return ordering::byte(tree[at+1],col-1); }
+    ordering::byte(tree[at+2],col-1-channels)
+}
+
+fn name(fields: &[Vec<u8>], index: &[u8], col: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if col == 0 { return append(&mut out,&index); }
+    append(&mut out,&fields[col-1])
+}
+
+// Check every column, including those used for splits. Reaching the
+// nearest terminal key does not imply that an unseen state is a hit.
+fn leaf(tree: &[u64], at: usize, fields: &[Vec<u8>], index: &[u8], start: usize,
+        out: &mut Vec<u8>) -> bool uses alloc {
+    if start == 1 && !append(&mut out,b"if ") { return false; }
+    for col in start..(fields.len()+1) {
+        if col != start && !append(&mut out,b" && ") { return false; }
+        if !name(&fields,&index,col,&mut out) || !append(&mut out,b" == ")
+            || !append_decimal(&mut out,column(&tree,at,col)) { return false; }
+    }
+    if start == 0 { return true; }
+    append(&mut out,b" { ") && append_decimal(&mut out,tree[at])
+        && append(&mut out,b"usize } else { ") && append(&mut out,&index) && append(&mut out,b" }")
+}
+
+// The caller validates the table and identifiers. In deadline mode
+// index names the limit, which the caller also applies to successful hits.
+pub fn emit(tree: &[u64], fields: &[Vec<u8>], index: &[u8], deadline: bool,
+            prefix: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if tree.len() < 3 || tree.len()%3 != 0 || tree[0] != 10 || tree[1] == 0
+        || tree[1] > 8 || tree[2] > 4 || fields.len() != (tree[1]+tree[2]) as usize { return false; }
+    let mut total = tree.len()/3-1;
+    if total == 0 {
+        if deadline { return append(&mut out,&index); }
+        return append(&mut out,b"false");
+    }
+    let mut ids: Vec<usize> = vec_new();
+    if deadline {
+        if !vec_try_reserve(&mut ids,total) { return false; }
+        for i in 0usize..total { vec_push(&mut ids,3*(i+1)); }
+        total = earliest(&tree,&mut ids);
+    }
+    let start = if deadline { 1usize } else { 0usize };
+    // Visit leaves from left to right. Only the exclusive end of each
+    // open branch needs to be stored, including repeated right edges.
+    let mut ends: Vec<usize> = vec_new();
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo < total {
+        let first = offset(&ids,lo);
+        let nested = ends.len() != 0 && (hi-lo > 1 || deadline);
+        if nested && !bindings::begin(&mut out,&prefix) { return false; }
+        if hi-lo == 1 {
+            if !leaf(&tree,first,&fields,&index,start,&mut out) { return false; }
+            if nested && !bindings::end(&mut out,&prefix) { return false; }
+            lo = hi;
+            while ends.len() != 0 && ends[ends.len()-1] == lo {
+                let last = ends.len()-1;
+                let end = vec_remove(&mut ends,last);
+                if !append(&mut out,b" }") { return false; }
+                if ends.len() != 0 && !bindings::end(&mut out,&prefix) { return false; }
+            }
+            if ends.len() == 0 { return lo == total; }
+            hi = ends[ends.len()-1];
+            if !append(&mut out,b" } else { ") { return false; }
+            continue;
+        }
+        // Split on the first differing column. Keep equal values on
+        // the same side even if the median belongs to the first run.
+        let last = offset(&ids,hi-1);
+        let mut col = start;
+        while col <= fields.len() && column(&tree,first,col) == column(&tree,last,col) { col += 1; }
+        if col > fields.len() || column(&tree,first,col) > column(&tree,last,col) { return false; }
+        let mut pivot = column(&tree,offset(&ids,lo+(hi-lo)/2),col);
+        if pivot == column(&tree,first,col) { pivot += 1; }
+        let mut left = lo;
+        let mut right = hi;
+        while left < right {
+            let mid = left+(right-left)/2;
+            if column(&tree,offset(&ids,mid),col) < pivot { left = mid+1; }
+            else { right = mid; }
+        }
+        if left == lo || left == hi || !vec_try_reserve(&mut ends,1) { return false; }
+        vec_push(&mut ends,hi);
+        hi = left;
+        if !append(&mut out,b"if ") || !name(&fields,&index,col,&mut out)
+            || !append(&mut out,b" < ") || !append_decimal(&mut out,pivot)
+            || !append(&mut out,b" { ") { return false; }
+    }
+    false
+}
+
+fn cases() -> Option<()> uses alloc {
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut fields,2) { return None; }
+    let row = std::bytes::copy(b"r")?;
+    let ctx = std::bytes::copy(b"c")?;
+    vec_push(&mut fields,row);
+    vec_push(&mut fields,ctx);
+    let empty = [10u64,1,1];
+    let mut miss: Vec<u8> = vec_new();
+    assert emit(&empty,&fields,b"k",false,b"v",&mut miss);
+    assert emit(&empty,&fields,b"limit",true,b"v",&mut miss);
+    assert std::bytes::equal(&miss,b"falselimit");
+    let bad = [10u64,1,0];
+    assert !emit(&bad,&fields,b"k",false,b"v",&mut miss);
+    let keys = [10u64,1,1, 2,4u64 << 56,1u64 << 56, 2,4u64 << 56,7u64 << 56,
+                256,3u64 << 56,9u64 << 56, 300,4u64 << 56,1u64 << 56];
+    assert program::valid(&keys,1,1);
+    let mut boolean: Vec<u8> = vec_new();
+    assert emit(&keys[0..12],&fields,b"k",false,b"v",&mut boolean);
+    assert std::bytes::equal(&boolean,b"if k < 3 { let v = if c < 7 { k == 2 && r == 4 && c == 1 } else { k == 2 && r == 4 && c == 7 }; v } else { k == 256 && r == 3 && c == 9 }");
+    let mut count: Vec<u8> = vec_new();
+    assert emit(&keys,&fields,b"limit",true,b"v",&mut count);
+    assert std::bytes::equal(&count,b"if r < 4 { let v = if r == 3 && c == 9 { 256usize } else { limit }; v } else { let v = if c < 7 { let v = if r == 4 && c == 1 { 2usize } else { limit }; v } else { let v = if r == 4 && c == 7 { 2usize } else { limit }; v }; v }");
+    Some(())
+}
+
+#[test]
+fn exact_terminal_keys_and_first_deadlines() uses alloc {
+    assert cases() == Some(());
+}

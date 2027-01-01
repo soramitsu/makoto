@@ -1,0 +1,209 @@
+use ml_category::Category;
+use ml_table::{
+    Values,
+    boolean_column,
+    category,
+    empty,
+    fitted,
+    integer_column,
+    real_column,
+    sealed,
+    text_column,
+};
+use ml_texts::picked;
+use ml_vec::{copied, filled, push};
+
+pub fn chosen<T: Copy>(x: &[T], rows: &[usize], other: T) -> Result<Vec<T>, Error> {
+    let mut out: Vec<T> = filled(rows.len(), other)?;
+    for i in 0..rows.len()
+        invariant out.len() == rows.len()
+    {
+        let r: usize = rows[i];
+        if r < x.len() {
+            out[i] = x[r];
+        }
+    }
+    Ok(out)
+}
+
+fn copy_mask(from: &[bool], out: &mut [bool])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = i < from.len() && from[i];
+    }
+}
+
+pub fn copied_mask(valid: &[bool]) -> Result<Vec<bool>, Error> {
+    let mut out = filled(valid.len(), false)?;
+    copy_mask(&valid, &mut out);
+    Ok(out)
+}
+
+pub fn narrowed(a: &[bool], b: &[bool]) -> Result<Vec<bool>, Error> {
+    let mut out = copied_mask(&a)?;
+    narrow(&mut out, &b);
+    Ok(out)
+}
+
+/// Clear `out[i]` where `valid[i]` is false or does not exist.
+fn narrow(out: &mut [bool], valid: &[bool])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = out[i] && i < valid.len() && valid[i];
+    }
+}
+
+pub fn all_below(v: &[usize], n: usize) -> bool {
+    for i in 0..v.len()
+        invariant forall |j in 0..i| v[j] < n
+    {
+        if v[i] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn listed(v: Vec<usize>, count: usize, n: usize) -> Result<Vec<usize>, Error> {
+    if v.len() != count || !all_below(&v, n) {
+        return Err(Error::Shape);
+    }
+    Ok(v)
+}
+
+pub fn gather(c: &Column, rows: &[usize]) -> Result<Column, Error> {
+    let d = gathered(&c, &rows)?;
+    fitted(d, rows.len())
+}
+
+fn gathered(c: &Column, rows: &[usize]) -> Result<Column, Error>
+    uses alloc
+{
+    let name = copied(&c.name)?;
+    let valid = chosen(&c.valid, &rows, false)?;
+    match c.values {
+        Values::Real(x) => {
+            let y = chosen(&x, &rows, 0.0 / 0.0)?;
+            Ok(real_column(name, y, valid))
+        }
+        Values::Integer(x) => {
+            let y = chosen(&x, &rows, 0i64)?;
+            Ok(integer_column(name, y, valid))
+        }
+        Values::Boolean(x) => {
+            let y = chosen(&x, &rows, false)?;
+            Ok(boolean_column(name, y, valid))
+        }
+        Values::Category(k) => gather_category(name, &k, &rows, valid),
+        Values::Text(x) => {
+            let y = picked(&x, &rows)?;
+            Ok(text_column(name, y, valid))
+        }
+    }
+}
+
+fn gather_category(name: Vec<u8>, k: &Category, rows: &[usize], valid: Vec<bool>) -> Result<
+    Column,
+    Error,
+>
+    uses alloc
+{
+    let codes = chosen(&k.codes, &rows, 0u32)?;
+    let all = ml_vec::identity(k.labels.spans.len())?;
+    let labels = picked(&k.labels, &all)?;
+    category(name, Category { codes: codes, labels: labels }, valid)
+}
+
+fn gather_all(t: &Table, rows: &[usize], out: &mut Vec<Column>) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> out.len() == old(out).len() + t.columns.len()
+{
+    for i in 0..t.columns.len()
+        invariant out.len() == old(out).len() + i
+    {
+        let c = gather(&t.columns[i], &rows)?;
+        push(&mut out, c)?;
+    }
+    Ok(())
+}
+
+pub fn take_or_missing(t: &Table, rows: &[usize]) -> Result<Table, Error> {
+    let mut out = empty();
+    out.rows = rows.len();
+    gather_all(&t, &rows, &mut out.columns)?;
+    sealed(out)
+}
+
+pub fn take(t: &Table, rows: &[usize]) -> Result<Table, Error> {
+    for i in 0..rows.len() {
+        if rows[i] >= t.rows {
+            return Err(Error::Domain);
+        }
+    }
+    take_or_missing(&t, &rows)
+}
+
+pub fn positions(keep: &[bool]) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..keep.len()
+        invariant out.len() <= i
+    {
+        if keep[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn filter(t: &Table, keep: &[bool]) -> Result<Table, Error> {
+    if keep.len() != t.rows {
+        return Err(Error::Shape);
+    }
+    let rows = positions(&keep)?;
+    take(&t, &rows)
+}
+
+pub fn slice(t: &Table, from: usize, count: usize) -> Result<Table, Error> {
+    let left: usize = if from < t.rows { t.rows - from } else { 0 };
+    let n: usize = if left < count { left } else { count };
+    let mut rows = filled(n, 0usize)?;
+    count_up(&mut rows, from);
+    take(&t, &rows)
+}
+
+/// Number the entries of `rows` from `from` on.
+fn count_up(rows: &mut [usize], from: usize) {
+    for i in 0..rows.len()
+        invariant rows.len() == old(rows).len()
+    {
+        rows[i] = from +% i;
+    }
+}
+
+pub fn sample(t: &Table, count: usize, r: &mut Rng) -> Result<Table, Error> {
+    if count > t.rows {
+        return Err(Error::Domain);
+    }
+    let rows = ml_random::sample(t.rows, count, &mut r)?;
+    take(&t, &rows)
+}
+
+pub fn complete(t: &Table, columns: &[usize]) -> Result<Vec<bool>, Error> {
+    let mut out = filled(t.rows, true)?;
+    for i in 0..columns.len()
+        invariant out.len() == t.rows
+    {
+        let c: usize = columns[i];
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        narrow(&mut out, &t.columns[c].valid);
+    }
+    Ok(out)
+}

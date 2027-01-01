@@ -1,0 +1,366 @@
+// Comparison positions are execution ordinals. They suggest inputs,
+// while the caller's teacher labels determine actual disagreements.
+const FIELD: usize = 0;
+const LOW: usize = 1;
+const LOW_RETRY: usize = 2;
+const HIGH: usize = 3;
+const HIGH_RETRY: usize = 4;
+const LOW_INNER: usize = 5;
+const HIGH_INNER: usize = 6;
+const COMPARE: usize = 7;
+const BISECT: usize = 8;
+
+pub struct Sweep {
+    status: usize,
+    pending: bool,
+    left: usize,
+    fields: usize,
+    maxima: [u64;6],
+    // Breadth-first queue. The mask locks all equalities that led to
+    // this record, so later sweeps cannot repeat a parent search.
+    anchors: [u64;192],
+    fixed: [usize;32],
+    count: usize,
+    active: usize,
+    axis: usize,
+    phase: usize,
+    low: u64,
+    high: u64,
+    a: u64,
+    b: u64,
+    move_high: bool,
+    index: usize,
+    lo: u64,
+    hi: u64,
+    attempt: usize,
+    x: u64,
+}
+
+pub fn start(widths: &[usize], limit: usize) -> Sweep {
+    let left = if limit < 4096 { limit } else { 4096usize };
+    let mut s = Sweep { status: bank::FOUND, pending: false, left: left,
+        fields: widths.len(), maxima: [0u64;6], anchors: [0u64;192],
+        fixed: [0usize;32], count: 1, active: 0, axis: 0, phase: FIELD,
+        low: 0, high: 0, a: 0, b: 0, move_high: false, index: 0,
+        lo: 0, hi: 0, attempt: 0, x: 0 };
+    if left == 0 || s.fields == 0 || s.fields > 6 { return s; }
+    for j in 0usize..s.fields {
+        let w = widths[j];
+        if w == 1 { return s; }
+        if !program::supported(w) { s.status = bank::INVALID; return s; }
+        s.maxima[j] = u64::MAX >> ((64-w) as u32);
+    }
+    s.status = bank::OPEN;
+    s
+}
+
+// Two bits per observation, earliest at the low end. Missing, less,
+// equal and greater use 0, 1, 2 and 3 respectively.
+fn order(trace: u64, index: usize) -> u64 {
+    (trace >> ((2*index) as u32)) & 3
+}
+
+fn equalities(trace: u64) -> u64 {
+    (trace >> 1) & !trace & 0x5555555555555555
+}
+
+fn same_prefix(trace: u64, other: u64, index: usize) -> bool {
+    let earlier = (1u64 << ((2*index) as u32))-1;
+    ((equalities(trace) ^ equalities(other)) & earlier) == 0
+}
+
+fn remember(s: &mut Sweep, x: u64) {
+    let base = 6*s.active;
+    if s.count == 32 || s.anchors[base+s.axis] == x { return; }
+    for i in 0usize..s.count {
+        let mut same = true;
+        for j in 0usize..s.fields {
+            let value = if j == s.axis { x } else { s.anchors[base+j] };
+            if s.anchors[6*i+j] != value { same = false; break; }
+        }
+        if same { return; }
+    }
+    for j in 0usize..s.fields {
+        let value = if j == s.axis { x } else { s.anchors[base+j] };
+        s.anchors[6*s.count+j] = value;
+    }
+    s.fixed[s.count] = s.fixed[s.active] | (1usize << (s.axis as u32));
+    s.count += 1;
+}
+
+fn field(s: &mut Sweep) -> bool {
+    while s.active < s.count {
+        if s.axis == s.fields { s.active += 1; s.axis = 0; continue; }
+        if (s.fixed[s.active] & (1usize << (s.axis as u32))) != 0 {
+            s.axis += 1;
+            continue;
+        }
+        s.low = 0;
+        s.high = s.maxima[s.axis];
+        s.index = 0;
+        s.phase = LOW;
+        return true;
+    }
+    false
+}
+
+fn upper(s: &mut Sweep) {
+    if s.move_high {
+        let x = s.high;
+        remember(&mut s,x);
+        s.high -= 1;
+        s.phase = HIGH_INNER;
+    } else { s.phase = COMPARE; }
+}
+
+// Decide both endpoint moves from the original pair of traces. Stepping
+// past a matching guard can change the meaning of every later position.
+fn endpoints(s: &mut Sweep) {
+    let left = equalities(s.a);
+    let right = equalities(s.b);
+    s.move_high = (right & !left) != 0;
+    if (left & !right) != 0 {
+        let x = s.low;
+        remember(&mut s,x);
+        s.low += 1;
+        s.phase = LOW_INNER;
+    } else { upper(&mut s); }
+}
+
+fn compare(s: &mut Sweep) {
+    while s.index < 32 {
+        let first = order(s.a,s.index);
+        let last = order(s.b,s.index);
+        if first == 0 || last == 0 { break; }
+        if first != last {
+            if first != 2 && last != 2 {
+                s.lo = s.low;
+                s.hi = s.high;
+                s.attempt = 0;
+                s.phase = BISECT;
+                return;
+            }
+            let value = if first == 2 { s.low } else { s.high };
+            remember(&mut s,value);
+        }
+        s.index += 1;
+    }
+    s.axis += 1;
+    s.phase = FIELD;
+}
+
+// If an earlier branch changes or this comparison disappears, try
+// midpoint minus one and then midpoint plus one before giving up.
+fn midpoint(s: &mut Sweep) -> bool {
+    if s.hi-s.lo > 1 {
+        let mid = s.lo+(s.hi-s.lo)/2;
+        while s.attempt < 3 {
+            let x = if s.attempt == 0 { mid } else if s.attempt == 1 { mid-1 } else { mid+1 };
+            s.attempt += 1;
+            if x > s.lo && x < s.hi { s.x = x; return true; }
+        }
+    }
+    s.index += 1;
+    s.phase = COMPARE;
+    false
+}
+
+fn narrow(s: &mut Sweep, trace: u64) {
+    if !same_prefix(trace,s.a,s.index) || !same_prefix(trace,s.b,s.index) { return; }
+    let direction = order(trace,s.index);
+    if direction == 0 { return; }
+    if direction == 2 {
+        let x = s.x;
+        remember(&mut s,x);
+        s.index += 1;
+        s.phase = COMPARE;
+        return;
+    }
+    if direction == order(s.a,s.index) { s.lo = s.x; }
+    else { s.hi = s.x; }
+    s.attempt = 0;
+}
+
+// Every pull charges a proposal, including cache hits with no trace.
+// The caller stops pulling on teacher failure or a fifth disagreement.
+pub fn next(s: &mut Sweep, row: &mut [u64]) -> usize {
+    if s.status != bank::OPEN { return s.status; }
+    if s.pending || row.len() != s.fields { s.status = bank::INVALID; return s.status; }
+    while s.left > 0 {
+        if s.phase == FIELD && !field(&mut s) { break; }
+        if s.phase == COMPARE { compare(&mut s); continue; }
+        if s.phase == BISECT {
+            if !midpoint(&mut s) { continue; }
+        } else if s.phase == LOW || s.phase == LOW_RETRY || s.phase == LOW_INNER {
+            s.x = s.low;
+        } else { s.x = s.high; }
+        for j in 0usize..s.fields { row[j] = s.anchors[6*s.active+j]; }
+        row[s.axis] = s.x;
+        s.pending = true;
+        s.left -= 1;
+        return bank::OPEN;
+    }
+    s.status = bank::FOUND;
+    s.status
+}
+
+pub fn answer(s: &mut Sweep, trace: u64) -> bool {
+    if !s.pending || s.status != bank::OPEN { return false; }
+    s.pending = false;
+    if s.phase == LOW && trace == 0 {
+        s.low = 1;
+        s.phase = LOW_RETRY;
+    } else if s.phase == LOW || s.phase == LOW_RETRY {
+        s.a = trace;
+        s.phase = HIGH;
+    } else if s.phase == HIGH && trace == 0 {
+        s.high -= 1;
+        s.phase = HIGH_RETRY;
+    } else if s.phase == HIGH || s.phase == HIGH_RETRY {
+        s.b = trace;
+        endpoints(&mut s);
+    } else if s.phase == LOW_INNER {
+        s.a = trace;
+        upper(&mut s);
+    } else if s.phase == HIGH_INNER {
+        s.b = trace;
+        s.phase = COMPARE;
+    } else { narrow(&mut s,trace); }
+    true
+}
+
+fn ordering(x: u64, y: u64) -> u64 {
+    if x < y { return 1; }
+    if x > y { return 3; }
+    2
+}
+
+#[test]
+fn missing_endpoints_retry_once_and_both_inward_steps_use_the_original_pair() {
+    let widths = [8usize];
+    let mut s = start(&widths,0);
+    let mut row = [0u64];
+    assert next(&mut s,&mut row) == bank::FOUND;
+    let xs = [0u64,1,255,254,2,253];
+    // The trace at 2 agrees with 254. It must not cancel the inward
+    // step at 253, which was decided from the traces at 1 and 254.
+    let traces = [0u64,6,0,9,9,9];
+    for cap in 1usize..8 {
+        s = start(&widths,cap);
+        for i in 0usize..xs.len() {
+            if i == cap { break; }
+            assert next(&mut s,&mut row) == bank::OPEN && row[0] == xs[i];
+            assert answer(&mut s,traces[i]);
+        }
+        assert next(&mut s,&mut row) == bank::FOUND;
+    }
+    assert s.count == 3 && s.anchors[6] == 1 && s.anchors[12] == 254;
+    s = start(&widths,100);
+    for i in 0usize..4 {
+        assert next(&mut s,&mut row) == bank::OPEN && row[0] == xs[i];
+        assert answer(&mut s,0);
+    }
+    assert next(&mut s,&mut row) == bank::FOUND;
+}
+
+#[test]
+fn changed_prefix_then_missing_trace_recover_the_reversed_comparison() {
+    let widths = [8usize];
+    let mut s = start(&widths,4096);
+    let mut row = [0u64];
+    let xs = [0u64,255,127,127,126,128,191,159,175,183,187,189,190];
+    for i in 0usize..xs.len() {
+        assert next(&mut s,&mut row) == bank::OPEN && row[0] == xs[i];
+        let x = row[0];
+        let mut trace = ordering(x,127);
+        if x != 127 { trace = trace | (ordering(190,x) << 2); }
+        if x == 126 { trace = 0; }
+        assert answer(&mut s,trace);
+    }
+    assert next(&mut s,&mut row) == bank::FOUND;
+    assert s.count == 3 && s.anchors[6] == 127 && s.anchors[12] == 190;
+}
+
+#[test]
+fn mixed_width_short_circuit_guards_keep_all_prior_fields_fixed() {
+    let widths = [8usize,16,64];
+    let mut row = [0u64;3];
+    let mut s = start(&widths,4096);
+    let mut matches = 0usize;
+    let mut calls = 0usize;
+    while true {
+        let status = next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && row[0] < 256 && row[1] < 65536;
+        if s.active >= 1 { assert row[0] == 17; }
+        if s.active >= 2 { assert row[1] == 1315; }
+        let mut trace = ordering(17,row[0]);
+        if row[0] == 17 {
+            trace = trace | (ordering(row[1],1315) << 2);
+            if row[1] == 1315 {
+                trace = trace | (ordering(u64::MAX-29,row[2]) << 4);
+                if row[2] == u64::MAX-29 { matches += 1; }
+            }
+        }
+        assert answer(&mut s,trace);
+        calls += 1;
+    }
+    assert matches == 1 && calls <= 100 && s.count == 4;
+    assert s.fixed[0] == 0 && s.fixed[1] == 1 && s.fixed[2] == 3 && s.fixed[3] == 7;
+}
+
+fn dense_trace(x: u64, stride: usize) -> u64 {
+    let mut trace = 0u64;
+    for k in 0usize..32 {
+        trace = trace | (ordering(x,(101+stride*k) as u64) << ((2*k) as u32));
+    }
+    trace
+}
+
+#[test]
+fn adjacent_equalities_can_hide_a_later_comparison() {
+    // At 103, the midpoint and both neighbors are earlier equalities
+    // when searching for 105. The original prefix is unavailable.
+    let widths = [64usize];
+    let mut s = start(&widths,4096);
+    let mut row = [0u64];
+    while next(&mut s,&mut row) == bank::OPEN {
+        assert answer(&mut s,dense_trace(row[0],1));
+    }
+    let hits = [101u64,102,103,104,111,112,127,128];
+    assert s.status == bank::FOUND && s.count == hits.len()+1;
+    for i in 0usize..hits.len() { assert s.anchors[6*(i+1)] == hits[i]; }
+}
+
+#[test]
+fn last_ordinal_and_anchor_and_attempt_limits() {
+    let widths = [64usize;3];
+    let mut s = start(&widths,usize::MAX);
+    let mut row = [0u64;3];
+    for i in 0usize..4096 {
+        assert next(&mut s,&mut row) == bank::OPEN;
+        let x = row[0] | row[1] | row[2];
+        // Leave a free neighbor for recovering the original prefix.
+        assert answer(&mut s,dense_trace(x,2));
+    }
+    assert next(&mut s,&mut row) == bank::FOUND && s.count == 32;
+    assert s.anchors[6] == 101 && s.anchors[6*31] == 161;
+    assert order(0x8000000000000039,31) == 2;
+    assert same_prefix(0x8000000000000039,0x1b,31);
+    assert !same_prefix(0x8000000000000039,0,2);
+}
+
+#[test]
+fn unsupported_records_and_unanswered_probes_stop() {
+    let widths = [8usize;7];
+    let flags = [1usize,8];
+    let mut row = [0u64;7];
+    let mut s = start(&widths,4096);
+    assert next(&mut s,&mut row) == bank::FOUND;
+    s = start(&flags,4096);
+    assert next(&mut s,&mut row[0..2]) == bank::FOUND;
+    s = start(&widths[0..6],1);
+    assert !answer(&mut s,1);
+    assert next(&mut s,&mut row[0..6]) == bank::OPEN;
+    assert next(&mut s,&mut row[0..6]) == bank::INVALID && !answer(&mut s,1);
+}

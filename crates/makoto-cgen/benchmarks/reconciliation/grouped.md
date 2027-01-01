@@ -112,16 +112,15 @@ synthetic and the release covers only this library.
 Use a trusted copy of the pinned NiuePay fixture and the matching
 `7f2d9dfc` release tools, with Lean and elan outside the native tool
 path. Supply fresh output paths. See [the primary benchmark](README.md)
-for the toolchain setup. The comparison also works with the preserved
-`grouped-run` from the bundle.
+for the toolchain setup and the Makoto driver that `run.py` starts. The
+other commands read the preserved `grouped-run` and `study` from the bundle.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 fixture=../niue-payments/niue-makoto/money/reconciliation
 python3.12 -OB "$bench/grouped.py" --checkout "$fixture" grouped-package
 python3.12 -OB "$bench/run.py" grouped-package --tools "$TOOLS" \
-  --thread-cpu --samples 120 --mutations --archive grouped-run
-python3.12 -OB "$bench/grouped_runs.py" grouped-run --out study > study.json
+  --samples 120 --references "original difference" --mutations --out new-grouped
 python3.12 -OB "$bench/grouped_runs.py" grouped-run --replay study --markdown
 python3.12 -OB "$bench/mixes_controls.py" grouped-run \
   study/comparisons/difference/first --grouped --difference

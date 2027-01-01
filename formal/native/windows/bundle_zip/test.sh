@@ -9,7 +9,7 @@ trap 'exit 1' HUP INT TERM
 case $# in
     0)
         bin=$tmp/bundle_zip
-        sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
             "$here" "$bin" >&2 ;;
     1) case $1 in /*) bin=$1 ;; *) bin=$PWD/$1 ;; esac ;;
     *) echo "usage: $0 [CHECKER]" >&2; exit 2 ;;

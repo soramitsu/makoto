@@ -1,0 +1,137 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+
+// Functions with their type arguments. Each pair of a function and a list of
+// arguments is written once, however often it is called.
+
+// The record of a function for these arguments, on the list of those that
+// need text. It is an entry of the type table, so equal pairs are one record.
+pub fn of(m: &mut Vec<usize>, item: usize, args: usize, through: usize) -> usize {
+    let list: usize = types::make(&mut m, types::CONS, through, args);
+    let made: usize = types::make(&mut m, types::INSTANCE, item, list);
+    if get(&m, made, types::STATE) != 0 { return made; }
+    put(&mut m, made, types::STATE, layout::LISTED);
+    let last: usize = global(&m, arena::INSTANCE_LAST);
+    if last == 0 { set_global(&mut m, arena::INSTANCES, made); }
+    else { put(&mut m, last, types::AFTER, made); }
+    set_global(&mut m, arena::INSTANCE_LAST, made);
+    return made;
+}
+
+fn vertex(m: &mut Vec<usize>, made: usize) -> usize uses alloc {
+    let known: usize = get(&m, made, types::FACTS);
+    if known != 0 { return known; }
+    let g: usize = global(&m, arena::CALLS);
+    let v: usize = graph::vertex(&mut m, g, made);
+    put(&mut m, made, types::FACTS, v);
+    return v;
+}
+
+// The function that a call reaches in the function that is being written.
+// `recur` has seen the calls that name their function. A member of a trait
+// is known only here, so cycles through one are found here as well.
+pub fn called(m: &mut Vec<usize>, made: usize, n: usize) -> usize {
+    let from: usize = global(&m, arena::CURRENT);
+    let to: usize = found(&mut m, made);
+    let part1: usize = vertex(&mut m, from);
+    let part2: usize = vertex(&mut m, to);
+    graph::edge(&mut m, part1, part2, n);
+    if to == from && recur::reached(&m, made) != get(&m, from, types::A) { tree::blame(&mut m, faults::MUTUAL, n); }
+    return to;
+}
+
+// A member of a trait is looked up in the implementation for the type.
+fn found(m: &mut Vec<usize>, made: usize) -> usize uses alloc {
+    let pairs: usize = global(&m, arena::PAIRS);
+    let target: usize = get(&m, made, call::TARGET);
+    let given: usize = get(&m, made, call::ARGS);
+    let own: usize = get(&m, made, call::SELF);
+    let args: usize = types::substitute(&mut m, given, pairs, 4096);
+    let owner: usize = get(&m, target, names::OWNER);
+    if get(&m, owner, names::KIND) != tree::TRAIT { return of(&mut m, target, args, 0); }
+    let through: usize = types::substitute(&mut m, own, pairs, 4096);
+    let given_by: usize = names::find(&m, owner, through);
+    let member: usize = names::find(&m, given_by, get(&m, target, names::NAME));
+    if member != 0 { return of(&mut m, member, args, 0); }
+    return of(&mut m, target, args, through);
+}
+
+// The replacements for the parameters of a function.
+pub fn pairs(m: &mut Vec<usize>, made: usize) -> usize {
+    let item: usize = get(&m, made, types::A);
+    let list: usize = get(&m, made, types::B);
+    let through: usize = get(&m, list, types::A);
+    let args: usize = get(&m, list, types::B);
+    let owner: usize = get(&m, item, names::OWNER);
+    let bound: usize = scope::bindings(&mut m, item, args);
+    if through == 0 { return bound; }
+    let own: usize = get(&m, owner, names::TYPE);
+    return types::assign(&mut m, bound, own, through);
+}
+
+fn result_type(m: &mut Vec<usize>, item: usize) -> usize uses alloc {
+    let promised: usize = get(&m, item, names::RETURNS);
+    return layout::here(&mut m, promised);
+}
+
+// The type of a parameter in C: a value, a pointer or a slice.
+fn parameter(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize) uses alloc {
+    let refers: bool = types::tag(&m, t) == types::REF;
+    let part1: usize = if refers { types::first(&m, t) } else { t };
+    let of: usize = layout::here(&mut m, part1);
+    let tag: usize = get(&m, of, types::TAG);
+    layout::name(&mut m, &mut o, of);
+    if refers && tag != types::SLICE && tag != types::STR { output::text(&mut o, b" *"); } else { output::text(&mut o, b" "); }
+}
+
+// The head of a function, with the numbers of its parameters. PAIRS holds
+// the replacements.
+pub fn head(m: &mut Vec<usize>, o: &mut Vec<u8>, made: usize) {
+    let item: usize = get(&m, made, types::A);
+    let mut node: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::PARAMS));
+    let mut list: usize = get(&m, item, names::PARAMS);
+    let returned: usize = result_type(&mut m, item);
+    let mut any: bool = false;
+    let mut fuel: usize = 4096;
+    output::text(&mut o, b"static ");
+    if get(&m, returned, types::TAG) == types::UNIT { output::text(&mut o, b"void"); }
+    else { layout::name(&mut m, &mut o, returned); }
+    output::text(&mut o, b" F");
+    output::number(&mut o, get(&m, made, types::NUMBER));
+    output::text(&mut o, b"(");
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, node, tree::A) != 1 {
+            if any { output::text(&mut o, b", "); }
+            any = true;
+            let part1: usize = get(&m, list, types::A);
+            parameter(&mut m, &mut o, part1);
+            output::text(&mut o, b"v");
+            output::number(&mut o, get(&m, get(&m, node, tree::D), local::NUMBER));
+        }
+        list = get(&m, list, types::B);
+        node = tree::next(&m, node);
+    }
+    if !any { output::text(&mut o, b"void"); }
+    output::text(&mut o, b")");
+}
+
+// Declarations of all functions, once their list is complete.
+pub fn declare(m: &mut Vec<usize>, o: &mut Vec<u8>) {
+    let mut made: usize = global(&m, arena::INSTANCES);
+    let mut fuel: usize = m.len();
+    while made != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let list: usize = pairs(&mut m, made);
+        set_global(&mut m, arena::PAIRS, list);
+        head(&mut m, &mut o, made);
+        output::text(&mut o, b";\n");
+        made = get(&m, made, types::AFTER);
+    }
+}

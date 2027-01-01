@@ -8,48 +8,50 @@ usage() {
 }
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
-native=$root/crates/kamotsu/src/native_proof
-ukehi=$root/crates/ukehi/src
-first=$native/lower.rs
+proofs=$root/toolchain/nativeproof
+obligations=$root/toolchain/obligations
 second=/dev/null
 key=${1-}
 case "$key" in
     countdown_projection|countdown_emitted|countdown_guard_keys|countdown_occurrences|source_assumptions|carrier_defaults|assumption_ledger|loop_cut)
         exec bash "$here/runner/listing.sh" "$@" ;;
-    recursive_descent) unit=DescentSource proof=- first=$ukehi/countdown/descent.rs ;;
-    statement_frame) unit=StatementFrameSource proof=StatementFrame first=$ukehi/term.rs ;;
-    statement_carriers) unit=StatementCarrierSource proof=StatementCarriers first=$ukehi/term.rs ;;
+    recursive_descent) unit=DescentSource proof=- first=$root/toolchain/obligations/ob_schemas.mkt second=$root/toolchain/obligations/ob_term.mkt ;;
+    statement_frame) unit=StatementFrameSource proof=StatementFrame first=$root/toolchain/obligations/ob_term.mkt ;;
+    statement_carriers) unit=StatementCarrierSource proof=StatementCarriers first=$root/toolchain/obligations/ob_term.mkt ;;
     scheduler|worklist_table) exec bash "$here/runner/worklist.sh" "$@" ;;
-    range_rules) unit=IntervalSource proof=- first=$native/ranges.rs ;;
-    radix_rules) unit=RadixMatchSource proof=RadixMatch first=$native/radix_equations.rs second=$native/instances.rs ;;
-    radix_codec_rules) unit=RadixCodecSource proof=- first=$ukehi/footprint/prefix.rs second=$ukehi/footprint.rs ;;
-    goal_connectives) unit=GoalConnectiveSource proof=GoalConnectives first=$ukehi/term.rs ;;
-    well_formed_types) unit=WellFormedSource proof=WellFormedDomain first=$ukehi/render.rs ;;
+    range_rules) unit=IntervalSource proof=- first=$proofs/np_ranges.mkt second=$proofs/np_num.mkt ;;
+    radix_rules) unit=RadixMatchSource proof=RadixMatch first=$proofs/np_radix.mkt second=("$proofs/np_instances.mkt" "$obligations/ob_term.mkt") ;;
+    radix_codec_rules) unit=RadixCodecSource proof=- first=$obligations/ob_footprint.mkt second=("$obligations/ob_ground.mkt" "$proofs/np_term.mkt") ;;
+    goal_connectives) unit=GoalConnectiveSource proof=GoalConnectives first=$root/toolchain/obligations/ob_term.mkt ;;
+    well_formed_types) unit=WellFormedSource proof=WellFormedDomain first=$root/toolchain/obligations/ob_render.mkt ;;
     scoped_render|field_slice|vector_slice|intern_cases) exec bash "$here/runner/sources.sh" "$@" ;;
-    binder_scope) unit=BinderSource proof=BinderScope first=$ukehi/term.rs ;;
-    context_rules) unit=ContextSource proof=ContextSubstitution first=$native/context.rs ;;
-    runtime_measure) unit=RuntimeMeasureSource proof=RuntimeMeasure first=$root/crates/makoto-interp/src/exec.rs ;;
-    list_bounds) unit=IntervalReadSource proof=IntervalRead first=$native/ranges.rs ;;
-    descent_goal) unit=MeasureSource proof=Measure first=$ukehi/symex.rs ;;
-    radix_binders) unit=RadixBinderSource proof=RadixBinding first=$ukehi/defs.rs second=$native/radix_equations.rs ;;
-    context_implications) unit=ContextImplicationSource proof=ContextImplication first=$native/context.rs second=$here/context_implication_probe.rs ;;
-    guarded_sum) unit=GuardedSumSource proof=GuardedSum first=$ukehi/sum.rs second=$native/sums.rs ;;
-    branch_goals) unit=BranchGoalSource proof=BranchGoal first=$ukehi/symex.rs ;;
-    loop_goals) unit=LoopGoalSource proof=LoopGoal first=$ukehi/symex.rs second=$ukehi/symex/initialization.rs ;;
-    structural_intern) unit=StructuralInternSource proof=StructuralControls ;;
-    goal_inventory) unit=GoalInventorySource proof=GoalInventory first=$ukehi/enumerate.rs ;;
-    initial_case) unit=InitialCaseSource proof=InitialCase ;;
-    storage_columns) unit=StorageColumnsSource proof=StorageColumns ;;
-    translate_roots) unit=TranslateRootsSource proof=TranslateRoots ;;
-    direct_sequence) unit=DirectSequenceSource proof=DirectSequence ;;
-    record_calls) unit=RecordCallSource proof=RecordCall first=$native/records.rs ;;
-    direct_equality) unit=DirectEqualitySource proof=DirectEquality ;;
-    mixed_compare) unit=MixedCompareSource proof=MixedCompare ;;
-    binder_read) unit=BinderReadSource proof=BinderRead ;;
-    pointwise_store) unit=PointwiseStoreSource proof=PointwiseStore first=$native/pointwise.rs ;;
-    pointwise_ids) unit=PointwiseIdSource proof=PointwiseIds first=$native/pointwise.rs ;;
-    pointwise_copy) unit=PointwiseCopySource proof=PointwiseCopy first=$ukehi/equations.rs second=$ukehi/unfold.rs ;;
-    countdown_measure) unit=CountdownMeasureSource proof=CountdownMeasure first=$ukehi/countdown.rs ;;
+    binder_scope) unit=BinderSource proof=BinderScope first=$root/toolchain/obligations/ob_term.mkt ;;
+    context_rules) unit=ContextSource proof=ContextSubstitution first=$proofs/np_context.mkt second=$proofs/np_term.mkt ;;
+    runtime_measure) unit=RuntimeMeasureSource proof=RuntimeMeasure first=$root/toolchain/interp/int_exec.mkt second=$root/toolchain/interp/int_heap.mkt ;;
+    list_bounds) unit=IntervalReadSource proof=IntervalRead first=$proofs/np_ranges.mkt second=$proofs/np_num.mkt ;;
+    descent_goal) unit=MeasureSource proof=Measure first=$root/toolchain/obligations/ob_state.mkt ;;
+    radix_binders) unit=RadixBinderSource proof=RadixBinding first=$obligations/ob_defs.mkt second=$proofs/np_radix.mkt ;;
+    context_implications) unit=ContextImplicationSource proof=ContextImplication first=$proofs/np_context.mkt second=$proofs/np_term.mkt ;;
+    guarded_sum) unit=GuardedSumSource proof=GuardedSum first=$obligations/ob_schemas.mkt second=$proofs/np_sums.mkt ;;
+    branch_goals) unit=BranchGoalSource proof=BranchGoal first=$root/toolchain/obligations/ob_exec.mkt ;;
+    loop_goals) unit=LoopGoalSource proof=LoopGoal first=$root/toolchain/obligations/ob_exec.mkt second=$root/toolchain/obligations/ob_init.mkt ;;
+    structural_intern) unit=StructuralInternSource proof=StructuralControls first=$proofs/np_lower.mkt second=("$proofs/np_expand.mkt" "$proofs/np_map.mkt") ;;
+    goal_inventory) unit=GoalInventorySource proof=GoalInventory first=$root/toolchain/obligations/ob_items.mkt ;;
+    initial_case) unit=InitialCaseSource proof=InitialCase first=$proofs/np_expand.mkt ;;
+    storage_columns) unit=StorageColumnsSource proof=StorageColumns first=$proofs/np_lower.mkt second=("$proofs/np_rows.mkt" "$proofs/np_expand.mkt") ;;
+    translate_roots) unit=TranslateRootsSource proof=TranslateRoots first=$proofs/np_lower.mkt second=$proofs/np_rows.mkt ;;
+    direct_sequence) unit=DirectSequenceSource proof=DirectSequence first=$proofs/np_lower.mkt second=("$proofs/np_term.mkt" "$proofs/np_num.mkt") ;;
+    record_calls) unit=RecordCallSource proof=RecordCall first=$proofs/np_records.mkt ;;
+    direct_equality) unit=DirectEqualitySource proof=DirectEquality first=$proofs/np_lower.mkt second=$proofs/np_num.mkt ;;
+    mixed_compare) unit=MixedCompareSource proof=MixedCompare first=$proofs/np_lower.mkt ;;
+    binder_read) unit=BinderReadSource proof=BinderRead first=$proofs/np_lower.mkt second=$proofs/np_rows.mkt ;;
+    pointwise_store) unit=PointwiseStoreSource proof=PointwiseStore first=$proofs/np_pointwise.mkt ;;
+    pointwise_ids) unit=PointwiseIdSource proof=PointwiseIds first=$proofs/np_pointwise.mkt second=("$proofs/np_map.mkt" "$obligations/ob_term.mkt") ;;
+    pointwise_copy) unit=PointwiseCopySource proof=PointwiseCopy first=$obligations/ob_copy.mkt second=("$proofs/np_term.mkt" "$obligations/ob_bodies.mkt") ;;
+    statement_terms) unit=StatementTermSource proof=- first=$obligations/ob_term.mkt ;;
+    statement_term_syntax) unit=StatementTermSyntax proof=- first=$proofs/observe/po_json.mkt second=("$proofs/observe/main.mkt" "$obligations/ob_goals.mkt" "$obligations/ob_term.mkt") ;;
+    selector_dispatch) unit=SelectorDispatchSource proof=SelectorDispatch first=$proofs/np_translate.mkt second=("$proofs/np_parts.mkt" "$proofs/np_goal.mkt" "$proofs/np_rows.mkt" "$proofs/np_cert.mkt") ;;
+    countdown_measure) unit=CountdownMeasureSource proof=CountdownMeasure first=$root/toolchain/obligations/ob_schemas.mkt ;;
     --help|-h) usage 0 ;;
     *) usage 2 >&2 ;;
 esac
@@ -82,44 +84,47 @@ if [[ -f "$here/lowering/$key.lean.in" ]]; then
 fi
 cp "$first" "$tmp/first"
 case "$key" in
-    goal_connectives) { printf '\n'; cat "$ukehi/render.rs"; } >> "$tmp/first" ;;
+    goal_connectives) { printf '\n'; cat "$root/toolchain/obligations/ob_render.mkt"; } >> "$tmp/first" ;;
+    branch_goals) { printf '\n'; cat "$root/toolchain/obligations/ob_state.mkt"; } >> "$tmp/first" ;;
     well_formed_types)
         {
-            printf '\n'
-            cat "$root/crates/makoto-core/src/ty.rs"
-            printf '\n'
-            cat "$root/crates/makoto-core/src/exec.rs"
+            for part in obligations/ob_world obligations/ob_term image/core_types image/core_ids; do
+                printf '\n'
+                cat "$root/toolchain/$part.mkt"
+            done
         } >> "$tmp/first"
         ;;
-    goal_inventory) { printf '\n'; cat "$ukehi/emit.rs"; } >> "$tmp/first" ;;
-    descent_goal) { printf '\n'; cat "$ukehi/term.rs"; } >> "$tmp/first" ;;
+    goal_inventory)
+        for part in ob_contract ob_goals main; do
+            printf '\n'
+            cat "$root/toolchain/obligations/$part.mkt"
+        done >> "$tmp/first"
+        ;;
+    descent_goal) { printf '\n'; cat "$root/toolchain/obligations/ob_term.mkt"; } >> "$tmp/first" ;;
     radix_binders)
-        {
-            printf '// END OF DEFS\n'
-            cat "$ukehi/ground.rs"
-            printf '// END OF GROUND\n'
-            cat "$ukehi/unfold.rs"
-            printf '// END OF UNFOLD\n'
-            cat "$ukehi/equations.rs"
-        } >> "$tmp/first"
+        for part in ob_unfold ob_bodies ob_copy; do
+            printf '\n'
+            cat "$root/toolchain/obligations/$part.mkt"
+        done >> "$tmp/first"
         ;;
 esac
-cat "$second" > "$tmp/second"
+cat "${second[@]}" > "$tmp/second"
 extract() { "$LOWERING_AUDIT" "$tmp/rules" "$tmp/first" "$tmp/second" "$1" "$tmp/template"; }
 extract 0 > "$tmp/0.lean"
 if ! "$write"; then
     diff -u "$here/$unit.lean" "$tmp/0.lean"
 fi
 if [[ $key == context_implications ]]; then
-    extract --probe > "$tmp/probe.rs"
-    rustc --edition=2021 -Dwarnings "$tmp/probe.rs" -o "$tmp/probe"
-    "$tmp/probe"
-    echo 'Checked seven compiled Rust cases including two cap exits and an absent antecedent.'
+    # The cases need the production pass of this checkout, not its text alone.
+    work=$tmp
+    . "$here/production/tools.sh"
+    production_observer implications IMPLICATIONS
+    "$IMPLICATIONS"
 fi
 if "$declaration"; then
     {
         echo 'import audit.NativeProof.GuardedSum'
-        cat "$root/crates/ukehi/tests/golden/ledger_sum/Defs.lean" "$here/lowering/LedgerSum.lean.in"
+        cat "$obligations/golden/ledger_sum/Defs.lean" "$here/lowering/LedgerSum.lean.in"
     } > "$tmp/LedgerSum.lean"
     (
         cd "$here/../.."
@@ -149,7 +154,7 @@ if "$mutations" || "$controls"; then
 fi
 if "$mutations"; then
     case "$key" in
-        loop_goals|goal_inventory|well_formed_types) extract --refusals ;;
+        loop_goals|goal_inventory|well_formed_types|selector_dispatch|statement_terms|statement_term_syntax) extract --refusals ;;
     esac
     modules=("$unit")
     case "$key" in
@@ -182,6 +187,18 @@ if "$mutations"; then
                 esac
                 echo "$target" > "$tmp/$i.broken"
             done ;;
+        statement_terms)
+            modules+=(StatementTermSyntax StatementTerms StatementTermGoal StatementTermLimit)
+            for ((i=1; i<=count; i++)); do
+                case "$i" in
+                    1|10|11) target=StatementTermGoal ;;
+                    *) target=StatementTerms ;;
+                esac
+                echo "$target" > "$tmp/$i.broken"
+            done ;;
+        statement_term_syntax)
+            modules+=(StatementTerms StatementTermGoal)
+            for ((i=1; i<=count; i++)); do echo StatementTerms > "$tmp/$i.broken"; done ;;
         structural_intern) modules+=(StructuralCache "$proof") ;;
         *) modules+=("$proof") ;;
     esac

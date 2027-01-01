@@ -1,0 +1,674 @@
+use ml_buffer::Buffer;
+use learn_failure::{described, hushed, join, made, plain, put, refuse};
+use learn_induction_operators::integer;
+use learn_induction_program::{Stats, Op, Round, Step, evaluate};
+use learn_induction_search::{attempt, Meter};
+use learn_interventions::{Learner, Log, Monitor, Tape, ask, limit, sound, support};
+
+/// The work of all searches together.
+const FUEL: usize = 16777216;
+/// The most cells that the observations of the active fields may have.
+const CELLS: usize = 33554432;
+
+pub fn learn<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    teacher: &mut T,
+) -> Result<Program, Failure> {
+    let result_of_fit = train_ranked(
+        &rows,
+        &widths,
+        &labels,
+        output,
+        Ranking::Size,
+        false,
+        &mut teacher,
+    );
+    let mut selected = result_of_fit?;
+    let empty = Program { code: vec_new(), queries: 0, rounds: vec_new() };
+    let program = mem_replace(&mut selected.program, empty);
+    Ok(program)
+}
+
+pub fn ranked<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    ranking: Ranking,
+    teacher: &mut T,
+) -> Result<Ranked, Failure> {
+    train_ranked(&rows, &widths, &labels, output, ranking, true, &mut teacher)
+}
+
+// The plain library API returns the underlying search error. Explicit
+// ranking requests include the accumulated work and teacher counters.
+fn train_ranked<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    ranking: Ranking,
+    detailed: bool,
+    teacher: &mut T,
+) -> Result<Ranked, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => rows.len() >= 2,
+        Err(f) => rows.len() < 2 ==> f.kind == Error::Domain,
+    }
+{
+    if !sound(&rows, &widths, &labels, output) || !whole(&widths, output) {
+        return Err(refuse(Error::Domain, "invalid unsigned program observations"));
+    }
+    let mut log = Log { answers: vec_new(), most: limit(output), learner: Learner::Program };
+    let zero = made(widths.len(), 0u64)?;
+    let origin = ask(&mut teacher, &mut log, &zero)?;
+    let fields = support(&rows, &labels, origin, &mut teacher, &mut log)?;
+    let data = replay(&rows, &labels, origin, &fields, &log.answers)?;
+    fit(&data, &widths, &fields, output, log.answers.len(), ranking, detailed)
+}
+
+/// Whether every width is that of a `bool` or of an unsigned integer.
+fn whole(widths: &[u32], output: u32) -> bool {
+    if integer(output) == None {
+        return false;
+    }
+    for j in 0..widths.len() {
+        if widths[j] != 1 && integer(widths[j]) == None {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every observation on the active fields: the rows, the zero row and the interventions.
+struct Data {
+    fields: usize,
+    shifts: Vec<u32>,
+    /// One row for each answer, after a first one with the column numbers.
+    cells: Vec<u64>,
+    answers: Vec<u64>,
+}
+
+/// Keeps some fields of every question. `cells` begins with the numbers of the `fields` columns
+/// to keep. Their values in each question follow, one question after the other.
+struct Collect {
+    fields: usize,
+    cells: Vec<u64>,
+}
+
+impl Collect {
+    fn keep(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses alloc
+    {
+        for j in 0..self.fields {
+            if j >= self.cells.len() || self.cells[j] >= row.len() as u64 {
+                return Err(plain(Error::Shape));
+            }
+            let x: u64 = row[self.cells[j] as usize];
+            put(&mut self.cells, x)?;
+        }
+        Ok(y as i128)
+    }
+}
+
+impl Monitor for Collect {
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+    {
+        Ok(())
+    }
+
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+    {
+        let x = self.keep(&row, y);
+        match x {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Collect::before(
+    Collect { fields: 1, cells: [1] } => Collect { fields: 1, cells: [1] },
+) == Ok(());
+example Collect::before(
+    Collect { fields: 1, cells: [1] } => Collect { fields: 1, cells: [1] },
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example Collect::after(
+    Collect { fields: 1, cells: [1] } => Collect { fields: 1, cells: [1, 9] },
+    [8, 9],
+    5,
+) == Ok(5);
+example Collect::after(
+    Collect { fields: 1, cells: [1] } => Collect { fields: 1, cells: [1, 9] },
+    [8, 9],
+    5,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+fn replay(
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    origin: i128,
+    fields: &[usize],
+    answers: &[u64],
+) -> Result<Data, Failure>
+    uses io, alloc
+{
+    let n: usize = fields.len();
+    let count: usize = rows.len() +% answers.len();
+    if count == 0 || n > CELLS / count {
+        return Err(refuse(Error::Limit, "induction exceeded the observation memory budget"));
+    }
+    let mut kept = Collect { fields: n, cells: known(&rows, &fields)? };
+    let mut tape = Tape { answers: vec_new(), at: 1, learner: Learner::Program };
+    join(&mut tape.answers, &answers)?;
+    let again = support(&rows, &labels, origin, &mut tape, &mut kept)?;
+    if !alike(&fields, &again) || tape.at < answers.len() {
+        return Err(refuse(Error::Domain, "program intervention trace changed during replay"));
+    }
+    let mut all: Vec<u64> = vec_new();
+    join(&mut all, &labels)?;
+    join(&mut all, &answers)?;
+    let cells = mem_replace(&mut kept.cells, vec_new());
+    Ok(Data { fields: n, cells: cells, answers: all, shifts: vec_new() })
+}
+
+/// The column numbers, the rows on those columns, and a row of zeros.
+fn known(rows: &[Vec<u64>], fields: &[usize]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut cells: Vec<u64> = vec_new();
+    for j in 0..fields.len() {
+        put(&mut cells, fields[j] as u64)?;
+    }
+    for i in 0..rows.len() {
+        select(&rows[i], &fields, &mut cells)?;
+    }
+    for j in 0..fields.len() {
+        put(&mut cells, 0u64)?;
+    }
+    Ok(cells)
+}
+
+fn select(row: &[u64], fields: &[usize], cells: &mut Vec<u64>) -> Result<(), Failure>
+    uses alloc
+{
+    for j in 0..fields.len() {
+        if fields[j] >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut cells, row[fields[j]])?;
+    }
+    Ok(())
+}
+
+fn alike(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Start with one witness. A representative must survive every training example and
+/// intervention. Rebuilding on a new witness recovers terms previously merged with a
+/// representative that made a different prediction.
+/// A failed pilot retains its separating examples. A second invocation
+/// replays the unfinished round, charging it to the same global budget.
+struct Track {
+    size: bool,
+    cells: Vec<u64>,
+    answers: Vec<u64>,
+    rounds: Vec<Round>,
+    correct: usize,
+    reached: usize,
+    completed: usize,
+    full: bool,
+}
+
+fn track(data: &Data, size: bool) -> Result<Track, Failure>
+    uses alloc
+{
+    let mut cells: Vec<u64> = vec_new();
+    let mut answers: Vec<u64> = vec_new();
+    witness(&data, 0, &mut cells, &mut answers)?;
+    Ok(
+        Track {
+            size: size,
+            cells: cells,
+            answers: answers,
+            rounds: vec_new(),
+            correct: 0,
+            reached: usize::MAX,
+            completed: 0,
+            full: false,
+        },
+    )
+}
+
+fn panel(code: &[Step], data: &Data) -> Result<usize, Failure>
+    uses alloc
+{
+    let none: Option<u64> = None;
+    let mut values = made(code.len(), none)?;
+    let mut hits: usize = 0;
+    for i in 0..data.answers.len() {
+        if i >= 256 {
+            break;
+        }
+        let lo = data.fields *% (i + 1);
+        let hi = lo +% data.fields;
+        if hi < lo || hi > data.cells.len() {
+            return Err(plain(Error::Shape));
+        }
+        let y = evaluate(&code, &data.cells[lo..hi], &mut values);
+        if y == Some(data.answers[i]) {
+            hits = hits +% 1;
+        }
+    }
+    Ok(hits)
+}
+
+fn record(stats: &mut Stats, size: bool, before: usize, m: Meter) -> Result<(), Failure> {
+    if m.remaining > before {
+        return Err(plain(Error::Shape));
+    }
+    let spent = before - m.remaining;
+    stats.work = stats.work +% spent;
+    stats.rounds = stats.rounds +% 1;
+    stats.candidates = stats.candidates +% m.candidates;
+    if stats.peak_classes < m.classes {
+        stats.peak_classes = m.classes;
+    }
+    if size {
+        stats.size_work = stats.size_work +% spent;
+    }
+    Ok(())
+}
+
+fn advance(
+    t: &mut Track,
+    data: &Data,
+    types: &[u32],
+    output: u32,
+    budget: usize,
+    pilot: bool,
+    inverse: bool,
+    stats: &mut Stats,
+) -> Result<Program, Failure>
+    uses alloc
+{
+    let mut fuel = budget;
+    for tries in 0..data.answers.len() {
+        let mut m = Meter { remaining: fuel, candidates: 0, classes: 0, exhausted: false };
+        let done = attempt(
+            &types,
+            output,
+            &t.cells,
+            &t.answers,
+            !t.size,
+            inverse,
+            &data.shifts,
+            &mut m,
+        );
+        record(&mut stats, t.size, fuel, m)?;
+        fuel = m.remaining;
+        let mut found = match done {
+            Ok(f) => f,
+            Err(e) => {
+                t.full = !m.exhausted && e.kind == Error::Limit;
+                return Err(e);
+            }
+        };
+        put(&mut t.rounds, found.round)?;
+        let next = refuted(&found.code, &data)?;
+        if next >= data.answers.len() {
+            stats.selected_size = t.size;
+            let code = mem_replace(&mut found.code, vec_new());
+            let rounds = mem_replace(&mut t.rounds, vec_new());
+            return Ok(Program { code: code, queries: 0, rounds: rounds });
+        }
+        if present(&data, next, &t.cells) {
+            return Err(refuse(Error::Domain, "inconsistent whole-value observations"));
+        }
+        if pilot {
+            let hits = panel(&found.code, &data)?;
+            if fuel > budget {
+                return Err(plain(Error::Shape));
+            }
+            t.completed = budget - fuel;
+            if hits > t.correct || hits == t.correct && t.completed < t.reached {
+                t.correct = hits;
+                t.reached = t.completed;
+            }
+        }
+        witness(&data, next, &mut t.cells, &mut t.answers)?;
+    }
+    Err(refuse(Error::Domain, "inconsistent whole-value observations"))
+}
+
+fn prefer(size: &Track, learned: &Track) -> bool {
+    if size.full || learned.full {
+        return learned.full;
+    }
+    if size.correct != learned.correct {
+        return size.correct > learned.correct;
+    }
+    if size.reached != learned.reached {
+        return size.reached < learned.reached;
+    }
+    if size.rounds.len() != learned.rounds.len() {
+        return size.rounds.len() > learned.rounds.len();
+    }
+    size.completed <= learned.completed
+}
+
+fn remaining(work: usize) -> usize {
+    if work >= FUEL { 0 } else { FUEL - work }
+}
+
+fn resume(
+    first: &mut Track,
+    second: &mut Track,
+    data: &Data,
+    types: &[u32],
+    output: u32,
+    stats: &mut Stats,
+) -> Result<Program, Failure>
+    uses alloc
+{
+    let can_switch = !first.full && !second.full;
+    let budget = remaining(stats.work);
+    let done = advance(&mut first, &data, &types, output, budget, false, true, &mut stats);
+    match done {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            if !can_switch || !first.full {
+                return Err(e);
+            }
+            stats.fallbacks = stats.fallbacks +% 1;
+            let rest = remaining(stats.work);
+            advance(&mut second, &data, &types, output, rest, false, true, &mut stats)
+        }
+    }
+}
+
+fn schedule(data: &Data, types: &[u32], output: u32, ranking: Ranking, stats: &mut Stats) -> Result<
+    Program,
+    Failure,
+>
+    uses alloc
+{
+    let mut primary = track(&data, ranking == Ranking::Size)?;
+    let budget = remaining(stats.work);
+    if ranking == Ranking::Size {
+        return advance(&mut primary, &data, &types, output, budget, false, false, &mut stats);
+    }
+    if ranking == Ranking::Learned {
+        let share = budget / 4 * 3 + (budget % 4 * 3) / 4;
+        let done = advance(&mut primary, &data, &types, output, share, false, false, &mut stats);
+        match done {
+            Ok(p) => {
+                return Ok(p);
+            }
+            Err(e) => {
+                if e.kind != Error::Limit {
+                    return Err(e);
+                }
+            }
+        }
+        stats.fallbacks = stats.fallbacks +% 1;
+        primary.size = true;
+        let rest = remaining(stats.work);
+        return advance(&mut primary, &data, &types, output, rest, false, false, &mut stats);
+    }
+    let pilot: usize = if budget / 8 > 65536 { 65536 } else { budget / 8 };
+    if pilot == 0 {
+        return advance(&mut primary, &data, &types, output, budget, false, false, &mut stats);
+    }
+    let learned = advance(&mut primary, &data, &types, output, pilot, true, false, &mut stats);
+    match learned {
+        Ok(p) => {
+            return Ok(p);
+        }
+        Err(e) => {
+            if e.kind != Error::Limit {
+                return Err(e);
+            }
+        }
+    }
+    let mut size = track(&data, true)?;
+    let second = advance(&mut size, &data, &types, output, pilot, true, false, &mut stats);
+    match second {
+        Ok(p) => {
+            return Ok(p);
+        }
+        Err(e) => {
+            if e.kind != Error::Limit || size.full && primary.full {
+                return Err(e);
+            }
+        }
+    }
+    if prefer(&size, &primary) {
+        resume(&mut size, &mut primary, &data, &types, output, &mut stats)
+    } else {
+        resume(&mut primary, &mut size, &data, &types, output, &mut stats)
+    }
+}
+
+fn failed(f: Failure, stats: Stats, queries: usize) -> Failure
+    uses alloc
+{
+    if f.kind == Error::Memory || f.text.len() == 0 {
+        return f;
+    }
+    let mut b = Buffer::new();
+    b.text(&f.text);
+    b.text(" (work=");
+    b.uint(stats.work as u64);
+    b.text(", candidates=");
+    b.uint(stats.candidates as u64);
+    b.text(", peak_classes=");
+    b.uint(stats.peak_classes as u64);
+    b.text(", rounds=");
+    b.uint(stats.rounds as u64);
+    b.text(", fallbacks=");
+    b.uint(stats.fallbacks as u64);
+    b.text(", queries=");
+    b.uint(queries as u64);
+    b.byte(41);
+    described(f.kind, b)
+}
+
+fn fit(
+    data: &Data,
+    widths: &[u32],
+    fields: &[usize],
+    output: u32,
+    queries: usize,
+    ranking: Ranking,
+    detailed: bool,
+) -> Result<Ranked, Failure>
+    uses alloc
+{
+    let types = chosen(&widths, &fields)?;
+    let mut stats = Stats {
+        ranking: ranking,
+        work: 0,
+        size_work: 0,
+        candidates: 0,
+        peak_classes: 0,
+        rounds: 0,
+        fallbacks: 0,
+        selected_size: false,
+    };
+    let ready = schedule(&data, &types, output, ranking, &mut stats);
+    match ready {
+        Ok(p) => {
+            let mut model = p;
+            model.queries = queries;
+            address(&mut model.code, &fields);
+            Ok(
+                Ranked {
+                    program: model,
+                    stats: stats,
+                    coverage: None,
+                    probe_digest: vec_new(),
+                    probe_count: 0,
+                },
+            )
+        }
+        Err(f) => if detailed { Err(failed(f, stats, queries)) } else { Err(f) },
+    }
+}
+
+fn chosen(widths: &[u32], fields: &[usize]) -> Result<Vec<u32>, Failure>
+    uses alloc
+{
+    let mut types: Vec<u32> = vec_new();
+    for j in 0..fields.len() {
+        if fields[j] >= widths.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut types, widths[fields[j]])?;
+    }
+    Ok(types)
+}
+
+/// Append observation `i` to the witnesses.
+fn witness(data: &Data, i: usize, cells: &mut Vec<u64>, answers: &mut Vec<u64>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let lo: usize = data.fields *% (i +% 1);
+    let hi: usize = lo +% data.fields;
+    if i >= data.answers.len() || lo > hi || hi > data.cells.len() {
+        return Err(plain(Error::Shape));
+    }
+    join(&mut cells, &data.cells[lo..hi])?;
+    put(&mut answers, data.answers[i])
+}
+
+/// The first observation that the program does not give, or their number when there is none.
+fn refuted(code: &[Step], data: &Data) -> Result<usize, Failure>
+    uses alloc
+{
+    let none: Option<u64> = None;
+    let mut values = made(code.len(), none)?;
+    let n: usize = data.fields;
+    for i in 0..data.answers.len() {
+        let lo: usize = n *% (i +% 1);
+        let hi: usize = lo +% n;
+        if lo > hi || hi > data.cells.len() {
+            return Err(plain(Error::Shape));
+        }
+        let y = evaluate(&code, &data.cells[lo..hi], &mut values);
+        if y != Some(data.answers[i]) {
+            return Ok(i);
+        }
+    }
+    Ok(data.answers.len())
+}
+
+/// Whether one of the rows in `cells` equals the row of observation `i`.
+fn present(data: &Data, i: usize, cells: &[u64]) -> bool {
+    let n: usize = data.fields;
+    if n == 0 {
+        // There is one row without fields.
+        return true;
+    }
+    let at: usize = n *% (i +% 1);
+    for k in 0..cells.len() / n {
+        if matching(&data.cells, at, &cells, k *% n, n) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matching(a: &[u64], i: usize, b: &[u64], j: usize, n: usize) -> bool {
+    for k in 0..n {
+        let x: usize = i +% k;
+        let y: usize = j +% k;
+        if x >= a.len() || y >= b.len() || a[x] != b[y] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Give the field instructions the column numbers of the original rows.
+fn address(code: &mut [Step], fields: &[usize]) {
+    for i in 0..code.len() {
+        match code[i].op {
+            Op::Field(j) => {
+                if j < fields.len() {
+                    code[i].op = Op::Field(fields[j]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn refit(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    shifts: &[u32],
+    queries: usize,
+    previous: Stats,
+) -> Result<Ranked, Failure> {
+    if !sound(&rows, &widths, &labels, output) || !whole(&widths, output) {
+        return Err(plain(Error::Domain));
+    }
+    if previous.work >= FUEL {
+        return Err(refuse(Error::Limit, "program induction exhausted its work budget"));
+    }
+    if widths.len() > CELLS / rows.len() {
+        return Err(
+            refuse(
+                Error::Limit,
+                "counterexample refinement exceeded the observation memory budget",
+            ),
+        );
+    }
+    let mut cells: Vec<u64> = vec_new();
+    for i in 0..widths.len() {
+        put(&mut cells, i as u64)?;
+    }
+    for i in 0..rows.len() {
+        join(&mut cells, &rows[i])?;
+    }
+    let data = Data {
+        fields: widths.len(),
+        cells: cells,
+        answers: learn_failure::cloned::<u64>(&labels)?,
+        shifts: learn_failure::cloned::<u32>(&shifts)?,
+    };
+    let mut stats = previous;
+    stats.selected_size = false;
+    let mut program = schedule(&data, &widths, output, previous.ranking, &mut stats)?;
+    program.queries = queries;
+    Ok(
+        Ranked {
+            program: program,
+            stats: stats,
+            coverage: None,
+            probe_digest: vec_new(),
+            probe_count: 0,
+        },
+    )
+}

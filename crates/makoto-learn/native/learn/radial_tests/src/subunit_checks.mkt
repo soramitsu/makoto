@@ -1,0 +1,318 @@
+use learn_failure::{hushed, made, put};
+use learn_radial::fit;
+use learn_radial_bands::{BandStep, Phase};
+use cases::{Table, pair, ranges, square};
+use learn_radial_queries::Stop;
+use learn_radial_subunit::{
+    BandTrace,
+    MAX_BAND_PROBES,
+    MAX_CLIPPED_PROBES,
+    clipped_order,
+    probe_subunit,
+    probe_subunit_with_order,
+    subunit_order,
+};
+use learn_sample::{Bounds, Sample};
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    let done = checked(&mut r);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn checked(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    validated(&mut r)?;
+    split(&mut r)?;
+    clipped(&mut r)?;
+    Ok(())
+}
+
+fn table(cells: Vec<i64>) -> Table {
+    Table { cells: cells, width: 1, stop: usize::MAX, counting: false, asked: 0 }
+}
+
+fn failed(found: &Result<BandTrace, Failure>) -> bool {
+    match found {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn budgeted(stop: Stop) -> bool {
+    match stop {
+        Stop::Budget => true,
+        Stop::MinimalAgreement => false,
+    }
+}
+
+fn is_split(kind: Phase) -> bool {
+    match kind {
+        Phase::Split => true,
+        _ => false,
+    }
+}
+
+fn is_cover(kind: Phase) -> bool {
+    match kind {
+        Phase::Cover => true,
+        _ => false,
+    }
+}
+
+/// Whether the search asked for the rows `order` and only covered.
+fn followed(t: &BandTrace, order: &[u16]) -> bool {
+    if t.samples.indices.len() != order.len() || t.steps.len() != order.len() {
+        return false;
+    }
+    for i in 0..order.len() {
+        if t.samples.indices[i] != order[i] as usize || !is_cover(t.steps[i].kind) {
+            return false;
+        }
+    }
+    budgeted(t.stop)
+}
+
+/// Whether a search with `budget` probes is refused without asking.
+fn unasked(rows: &[Vec<i64>], budget: usize) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let inputs = ranges(0, 255, 0, 255);
+    let mut teacher = table(vec_new());
+    let found = probe_subunit(&rows, &inputs, budget, &mut teacher);
+    Ok(failed(&found) && teacher.asked == 0)
+}
+
+/// Whether a search of 3 probes along these places is refused without asking.
+fn unordered(rows: &[Vec<i64>], order: &[u16]) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let inputs = ranges(0, 255, 0, 255);
+    let mut teacher = table(vec_new());
+    let found = probe_subunit_with_order(&rows, &inputs, 3, &order, &mut teacher);
+    Ok(failed(&found) && teacher.asked == 0)
+}
+
+/// `subunit_orders_and_grids_are_validated_before_querying`.
+fn validated(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs = ranges(0, 255, 0, 255);
+    let mut rows = square([0, 0], 65536, 1, 0)?;
+    r.expect("subunit: no probes", unasked(&rows, 0)?);
+    r.expect("subunit: one probe", unasked(&rows, 1)?);
+    r.expect("subunit: more probes than the order has", unasked(&rows, MAX_BAND_PROBES + 1)?);
+    let short: [u16; 2] = [1, 2];
+    r.expect("subunit: a short order", unordered(&rows, &short)?);
+    let twice: [u16; 3] = [1, 2, 1];
+    r.expect("subunit: a repeated place", unordered(&rows, &twice)?);
+    if rows.len() < 2 {
+        return Ok(());
+    }
+    r.expect("subunit: a missing row", unasked(&rows[1..rows.len()], 2)?);
+    let mut wide = Table {
+        cells: made(rows.len(), 0i64)?,
+        width: 2,
+        stop: usize::MAX,
+        counting: false,
+        asked: 0,
+    };
+    let double = probe_subunit(&rows, &inputs, 2, &mut wide);
+    r.expect("subunit: two outputs", failed(&double));
+    let mut counter = Table {
+        cells: vec_new(),
+        width: 1,
+        stop: usize::MAX,
+        counting: true,
+        asked: 0,
+    };
+    let third = probe_subunit(&rows, &inputs, 4, &mut counter);
+    r.expect("subunit: a third response ends the search", failed(&third) && counter.asked == 3);
+    let order = subunit_order([255, 3], usize::MAX)?;
+    r.expect("subunit: the length of the order", order.len() == MAX_BAND_PROBES);
+    r.expect("subunit: the first place moves", order.len() > 0 && order[0] == 126 + 130 * 256);
+    let mut same = table(made(rows.len(), 2i64)?);
+    let t = probe_subunit_with_order(&rows, &inputs, MAX_BAND_PROBES, &order, &mut same)?;
+    r.expect("subunit: equal responses follow the order", followed(&t, &order));
+    rows[0] = pair(1, 0)?;
+    r.expect("subunit: a repeated row", unasked(&rows, 2)?);
+    if rows.len() > 0 {
+        rows[0] = pair(-1, 0)?;
+    }
+    r.expect("subunit: a row out of range", unasked(&rows, 2)?);
+    Ok(())
+}
+
+/// The label of the narrow band around (487, 82).
+fn narrow(x: &[i64]) -> i64 {
+    if x.len() != 2 {
+        return 0;
+    }
+    let dx: i64 = x[0] -% 487;
+    let dy: i64 = x[1] -% 82;
+    let z: i64 = dx *% dx +% dy *% dy;
+    if 3906 < z && z <= 3937 { -2 } else { 7 }
+}
+
+fn labels(rows: &[Vec<i64>], flip: bool) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..rows.len() {
+        let y: i64 = narrow(&rows[i]);
+        put(&mut out, if flip { 5i64 -% y } else { y })?;
+    }
+    Ok(out)
+}
+
+/// Whether every split leaves the bands that agree with its answer.
+fn halved(t: &BandTrace) -> bool {
+    for j in 0..t.steps.len() {
+        let s = t.steps[j];
+        if is_split(s.kind) {
+            if s.votes == 0 || s.votes >= s.candidates {
+                return false;
+            }
+            if j + 1 < t.steps.len() && j < t.samples.labels.len() {
+                let n = t.steps[j + 1];
+                let y: i64 = if t.samples.labels[j].len() > 0 { t.samples.labels[j][0] } else { 0 };
+                let left: usize = if y == 7 { s.votes } else { s.candidates - s.votes };
+                if n.scale == s.scale && n.candidates != left {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn first_label(t: &BandTrace, j: usize) -> i64 {
+    if j < t.samples.labels.len() {
+        if t.samples.labels[j].len() > 0 {
+            return t.samples.labels[j][0];
+        }
+    }
+    0
+}
+
+fn starts(a: &[usize], b: &[usize]) -> bool {
+    if a.len() > b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `subunit_splits_respect_both_orientations_and_recover_observed_cutoffs`. The search begins
+/// inside the narrow band. The second observation is exterior.
+fn split(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs = ranges(300, 555, -100, 155);
+    let mut rows: Vec<Vec<i64>> = vec_new();
+    for k in 0..65536i64 {
+        let i: i64 = 65535 - k;
+        put(&mut rows, pair(300 + i % 256, i / 256 - 100)?)?;
+    }
+    let mut order = made(1, 52096u16)?;
+    for p in 0..127u16 {
+        put(&mut order, p)?;
+    }
+    let mut teacher = table(labels(&rows, false)?);
+    let t = probe_subunit_with_order(&rows, &inputs, 128, &order, &mut teacher)?;
+    r.expect("bands: the search agrees at the end", !budgeted(t.stop));
+    r.expect("bands: it starts inside", first_label(&t, 0) == -2 && first_label(&t, 1) == 7);
+    r.expect("bands: one step for each query", t.steps.len() == t.samples.indices.len());
+    r.expect("bands: the third query splits", t.steps.len() > 2 && is_split(t.steps[2].kind));
+    r.expect("bands: each split leaves the bands that agree", halved(&t));
+    let mut other = table(labels(&rows, true)?);
+    let early = probe_subunit_with_order(&rows, &inputs, 5, &order, &mut other)?;
+    r.expect(
+        "bands: exchanged labels give the same queries",
+        early.samples.indices.len() == 5 && starts(&early.samples.indices, &t.samples.indices),
+    );
+    recovered(&mut r, &rows, &inputs, &t)?;
+    Ok(())
+}
+
+/// The radial function through the measured rows covers the square.
+fn recovered(r: &mut Report, rows: &[Vec<i64>], inputs: &[Bounds], t: &BandTrace) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut data: Vec<Sample> = vec_new();
+    for k in 0..t.samples.indices.len() {
+        let i: usize = t.samples.indices[k];
+        if i < rows.len() {
+            let x = learn_failure::cloned(&rows[i])?;
+            put(&mut data, Sample { x: x, y: narrow(&rows[i]) })?;
+        }
+    }
+    let model = fit(&data, &inputs)?;
+    let mut same: bool = false;
+    match model {
+        Some(m) => {
+            same = true;
+            for i in 0..rows.len() {
+                if m.predict(&rows[i], Bounds { min: -2, max: 7 })? != Some(narrow(&rows[i])) {
+                    same = false;
+                }
+            }
+        }
+        None => {}
+    }
+    r.expect("bands: the fit covers the square", same);
+    Ok(())
+}
+
+fn distinct(order: &[u16]) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut seen = made(65536, false)?;
+    let done = mark(&order, &mut seen);
+    Ok(done)
+}
+
+fn mark(order: &[u16], seen: &mut [bool]) -> bool {
+    for i in 0..order.len() {
+        let k: usize = order[i] as usize;
+        if k < seen.len() {
+            if seen[k] {
+                return false;
+            }
+            seen[k] = true;
+        }
+    }
+    true
+}
+
+/// `clipped_coverage_is_distinct_and_preserves_the_budget`.
+fn clipped(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let path = clipped_order(usize::MAX)?;
+    r.expect("clipped: the length of the order", path.len() == MAX_CLIPPED_PROBES);
+    r.expect("clipped: the first place", path.len() > 0 && path[0] == 127 + 256 * 127);
+    r.expect("clipped: every place comes once", distinct(&path)?);
+    let rows = square([0, 0], 65536, 1, 0)?;
+    let inputs = ranges(0, 255, 0, 255);
+    let mut same = table(made(rows.len(), 4i64)?);
+    let t = probe_subunit_with_order(&rows, &inputs, path.len(), &path, &mut same)?;
+    r.expect("clipped: equal responses follow the order", followed(&t, &path));
+    let mut none = table(vec_new());
+    let more = probe_subunit_with_order(&rows, &inputs, path.len() +% 1, &path, &mut none);
+    r.expect("clipped: one probe more is refused", failed(&more) && none.asked == 0);
+    Ok(())
+}

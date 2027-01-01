@@ -1,0 +1,329 @@
+// Context width, channel count, then one length head, eight initial
+// heads and eight transition heads. Each head has thirteen weights and
+// a bias, all offset by 255. Unused weights and heads encode zero.
+pub const WORDS: usize = 240;
+
+fn head(model: &[u64], start: usize, terms: usize) -> bool {
+    if model[start+13] > 510 { return false; }
+    for i in 0usize..terms {
+        if model[start+i] < 253 || model[start+i] > 257 { return false; }
+    }
+    for i in terms..13usize {
+        if model[start+i] != 255 { return false; }
+    }
+    true
+}
+
+pub fn valid(model: &[u64], width: usize) -> bool {
+    valid_readouts(&model,width) && head(&model,2,width)
+}
+
+// A stream supplies a machine-sized count instead of evaluating the
+// byte-length head. Only its initial and transition readouts contribute.
+pub fn valid_readouts(model: &[u64], width: usize) -> bool {
+    if model.len() != WORDS || width == 0 || width > 4 || model[0] != width as u64
+        || model[1] == 0 || model[1] > 8 { return false; }
+    let channels = model[1] as usize;
+    for c in 0usize..channels {
+        if !head(&model,16+14*c,width) || !head(&model,128+14*c,width+channels+1) { return false; }
+    }
+    for i in (14*channels)..112usize {
+        if model[16+i] != 255 || model[128+i] != 255 { return false; }
+    }
+    true
+}
+
+pub fn translations(model: &[u64], width: usize, channels: usize) -> bool {
+    for c in 0usize..channels {
+        for i in 0usize..(width+channels+1) {
+            let expect = if i == width+c { 256u64 } else { 255u64 };
+            if model[128+14*c+i] != expect { return false; }
+        }
+    }
+    true
+}
+
+pub fn indexable(model: &[u64]) -> bool {
+    if model.len() != WORDS || model[0] > 4 { return false; }
+    let width = model[0] as usize;
+    valid(&model,width) && translations(&model,width,model[1] as usize)
+}
+
+fn clip(x: i64) -> u8 {
+    if x < 0 { return 0; }
+    if x > 255 { return 255; }
+    x as u8
+}
+
+// Keep this signed. A transition can cancel a large context term
+// with feedback from a previous channel or the position.
+fn offset(model: &[u64], start: usize, context: &[u8]) -> i64 {
+    let mut sum = (model[start+13] as i64)-255;
+    for i in 0usize..context.len() {
+        sum += ((model[start+i] as i64)-255)*(context[i] as i64);
+    }
+    sum
+}
+
+// Evaluate a validated initial head without stepping the recurrence.
+pub fn initial(model: &[u64], context: &[u8], channel: usize) -> u8 {
+    clip(offset(&model,16+14*channel,&context))
+}
+
+// For a fixed signed step, clipping once at row i gives the same byte
+// as clipping after each step. The initial row is already clipped.
+fn fill(model: &[u64], n: usize, channels: usize, out: &mut Vec<u8>) uses alloc {
+    let first = out[0] as i64;
+    let step = (model[141] as i64)-255;
+    if channels == 1 {
+        for i in 1usize..n { vec_push(&mut out,clip(first+(i as i64)*step)); }
+    } else {
+        let second = out[1] as i64;
+        let other = (model[155] as i64)-255;
+        for i in 1usize..n {
+            vec_push(&mut out,clip(first+(i as i64)*step));
+            vec_push(&mut out,clip(second+(i as i64)*other));
+        }
+    }
+}
+
+// Compile at most one predecessor per channel. A second nonzero
+// coefficient selects the general loop before any output is appended.
+fn sparse(model: &[u64], start: usize, channels: usize, n: usize,
+          base: &[i64], slope: &[i64], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut source = [0usize;4];
+    let mut gain = [0i64;4];
+    for c in 0usize..channels {
+        for j in 0usize..channels {
+            let w = model[start+14*c+j];
+            if w == 255 { continue; }
+            if gain[c] != 0 { return false; }
+            source[c] = j;
+            gain[c] = (w as i64)-255;
+        }
+    }
+    for i in 1usize..n {
+        let previous = (i-1)*channels;
+        for c in 0usize..channels {
+            let x = out[previous+source[c]] as i64;
+            vec_push(&mut out,clip(base[c]+slope[c]*(i as i64)+gain[c]*x));
+        }
+    }
+    true
+}
+
+// Callers that reuse a decoder validate it once against context.len().
+// The length head bounds every rollout, even for cyclic transitions.
+pub fn generate(model: &[u64], context: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = clip(offset(&model,2,&context)) as usize;
+    generate_count(&model,&context,n)
+}
+
+// As in generate, the caller has validated the readouts. A converging
+// byte comparison can compute its exact length without a length head.
+pub fn generate_count(model: &[u64], context: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    if n > 255 { return None; }
+    let channels = model[1] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if n == 0 { return Some(out); }
+    if !vec_try_reserve(&mut out,n*channels) { return None; }
+    for c in 0usize..channels {
+        vec_push(&mut out,initial(&model,&context,c));
+    }
+    if n == 1 { return Some(out); }
+    let width = context.len();
+    if channels <= 2 && translations(&model,width,channels) {
+        fill(&model,n,channels,&mut out);
+        return Some(out);
+    }
+    let start = 128+width;
+    let mut base = [0i64;8];
+    let mut slope = [0i64;8];
+    for c in 0usize..channels {
+        base[c] = offset(&model,128+14*c,&context);
+        slope[c] = (model[start+14*c+channels] as i64)-255;
+    }
+    if n >= 8 && channels <= 4 && sparse(&model,start,channels,n,&base,&slope,&mut out) {
+        return Some(out);
+    }
+    // Every update reads the entire preceding row. Appending a byte to
+    // this row cannot affect the inputs to another channel in it.
+    for i in 1usize..n {
+        let previous = (i-1)*channels;
+        for c in 0usize..channels {
+            let mut sum = base[c]+slope[c]*(i as i64);
+            for j in 0usize..channels {
+                sum += ((model[start+14*c+j] as i64)-255)*(out[previous+j] as i64);
+            }
+            vec_push(&mut out,clip(sum));
+        }
+    }
+    Some(out)
+}
+
+pub fn predict(model: &[u64], context: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !valid(&model,context.len()) { return None; }
+    generate(&model,&context)
+}
+
+fn direct(model: &[u64], step: i64, seed: usize) -> Option<()> uses alloc {
+    let context = [seed as u8,(255-seed) as u8];
+    let bytes = predict(&model,&context)?;
+    assert bytes.len() == 2*seed;
+    let mut x = seed as i64;
+    for i in 0usize..seed {
+        assert bytes[2*i] == x as u8 && bytes[2*i+1] == (255-x) as u8;
+        x += step;
+        if x < 0 { x = 0; }
+        if x > 255 { x = 255; }
+    }
+    Some(())
+}
+
+#[test]
+fn direct_matches_repeated_clipping() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 2;
+    m[2] = 256;
+    m[16] = 256;
+    m[31] = 256;
+    m[130] = 256;
+    m[145] = 256;
+    let steps = [-255i64,-23,-1,0,1,23,255];
+    for i in 0usize..steps.len() {
+        m[141] = (255+steps[i]) as u64;
+        m[155] = (255-steps[i]) as u64;
+        assert indexable(&m);
+        for seed in 0usize..256 { assert direct(&m,steps[i],seed) == Some(()); }
+    }
+    for i in 0usize..5 {
+        if i == 2 { continue; }
+        m[128+i] = 256;
+        assert !indexable(&m);
+        m[128+i] = 255;
+    }
+}
+
+// Cycle the previous channels, alternating gains +1 and -2. The
+// optional second input forces the general path on narrow rows.
+fn cycle(channels: usize, extra: bool, n: u8, b: u8) -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = channels as u64;
+    m[2] = 256;
+    for c in 0usize..channels {
+        let initial = 16+14*c;
+        m[initial] = 256;
+        m[initial+1] = 254;
+        m[initial+13] = (255+17*c) as u64;
+        let step = 128+14*c;
+        m[step] = 254;
+        m[step+1] = 256;
+        m[step+2+(c+1)%channels] = if c%2 == 0 { 256u64 } else { 253u64 };
+        m[step+2+channels] = if c%3 == 0 { 256u64 } else { 254u64 };
+        m[step+13] = 306;
+    }
+    if extra && channels > 1 { m[130] = 256; }
+    let context = [n,b];
+    let bytes = predict(&m,&context)?;
+    assert bytes.len() == (n as usize)*channels;
+    let diff = (n as i64)-(b as i64);
+    for i in 0usize..(n as usize) {
+        for c in 0usize..channels {
+            let mut x = diff+17*(c as i64);
+            if i > 0 {
+                let prev = (i-1)*channels;
+                x = bytes[prev+(c+1)%channels] as i64;
+                if c%2 != 0 { x = -2*x; }
+                if c%3 == 0 { x += i as i64; } else { x -= i as i64; }
+                if c == 0 && extra && channels > 1 { x += bytes[prev] as i64; }
+                x += 51-diff;
+            }
+            if x < 0 { x = 0; }
+            if x > 255 { x = 255; }
+            assert bytes[i*channels+c] == x as u8;
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn simultaneous_feedback_and_signed_offsets() uses alloc {
+    for channels in 1usize..9 {
+        for k in 0usize..2 {
+            assert cycle(channels,k == 1,7,201) == Some(());
+            assert cycle(channels,k == 1,8,2) == Some(());
+            assert cycle(channels,k == 1,32,16) == Some(());
+            assert cycle(channels,k == 1,255,45) == Some(());
+        }
+    }
+}
+
+fn saturated() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 4;
+    m[1] = 1;
+    m[5] = 257;
+    m[15] = 250;
+    m[29] = 510;
+    m[132] = 256;
+    m[141] = 254;
+    let mut context = [0u8;4];
+    let empty = predict(&m,&context)?;
+    assert empty.len() == 0;
+    context[3] = 200;
+    let full = predict(&m,&context)?;
+    assert full.len() == 255;
+    for i in 0usize..255 { assert full[i] == (255-i) as u8; }
+    // No predecessor, just twice the row number.
+    m[132] = 255;
+    m[133] = 257;
+    m[141] = 255;
+    let positions = predict(&m,&context)?;
+    assert positions[0] == 255 && positions[127] == 254 && positions[254] == 255;
+    Some(())
+}
+
+fn accepted(model: &[u64], context: &[u8]) -> Option<()> uses alloc {
+    let bytes = predict(&model,&context)?;
+    Some(())
+}
+
+#[test]
+fn lengths_shapes_and_bounds() uses alloc {
+    assert saturated() == Some(());
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[129] = 256;
+    let x = [0u8;2];
+    assert indexable(&m);
+    assert !indexable(&m[0..0]) && !valid(&m[0..239],1);
+    assert accepted(&m,&x) == None && accepted(&m,&x[0..0]) == None;
+    // Even if the length is zero, every head must be valid.
+    for i in 0usize..240 {
+        let saved = m[i];
+        m[i] = u64::MAX;
+        assert accepted(&m,&x[0..1]) == None && !indexable(&m);
+        m[i] = saved;
+    }
+    m[0] = 5;
+    assert !valid(&m,5);
+    m[0] = 1;
+    m[1] = 0;
+    assert !valid(&m,1);
+    m[1] = 9;
+    assert !valid(&m,1);
+    m[1] = 1;
+    m[2] = 252;
+    assert !valid(&m,1);
+    m[2] = 258;
+    assert !valid(&m,1);
+    m[2] = 256;
+    m[3] = 254;
+    assert !valid(&m,1);
+    m[3] = 255;
+    m[141] = 511;
+    assert !valid(&m,1);
+}

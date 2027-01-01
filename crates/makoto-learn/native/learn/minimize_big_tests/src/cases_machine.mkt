@@ -1,0 +1,488 @@
+use learn_failure::{described, hushed, join, plain, put};
+use learn_minimize_big_int::{abs, bits, nth};
+use ml_buffer::Buffer;
+use ml_text::{equal, split};
+use ml_vec::pop;
+
+const X: u8 = 0;
+const C: u8 = 1;
+const K: u8 = 2;
+const INDEX: u8 = 3;
+const ADD: u8 = 4;
+const SUB: u8 = 5;
+const MUL: u8 = 6;
+const DIV: u8 = 7;
+const REM: u8 = 8;
+const ABS: u8 = 9;
+const NEG: u8 = 10;
+const MIN: u8 = 11;
+const MAX: u8 = 12;
+const LOW: u8 = 13;
+const SHR: u8 = 14;
+const SHL: u8 = 15;
+const IF: u8 = 16;
+const MIX: u8 = 17;
+const DUP: u8 = 18;
+const SWAP: u8 = 19;
+const OVER: u8 = 20;
+const NO: u8 = 21;
+const BAD: u8 = 22;
+
+pub fn mixed(x: u64) -> u64 {
+    let mut z: u64 = x;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+pub fn low_word(x: BigInt) -> u64 {
+    let r: BigInt = x - ((x >> 64) << 64);
+    if 0 <= r && r <= 0xffffffffffffffff { r as u64 } else { 0 }
+}
+
+/// A shift count.
+fn count(x: BigInt) -> u32 {
+    if 0 <= x && x <= 0xffffff { x as u32 } else { 0 }
+}
+
+/// The result of an operation on two operands.
+fn combine(code: u8, a: BigInt, b: BigInt) -> BigInt {
+    if code == ADD {
+        a + b
+    } else if code == SUB {
+        a - b
+    } else if code == MUL {
+        a * b
+    } else if code == DIV {
+        if b == 0 { 0 } else { a / b }
+    } else if code == REM {
+        if b == 0 { 0 } else { a % b }
+    } else if code == MIN {
+        if b < a { b } else { a }
+    } else if code == MAX {
+        if b > a { b } else { a }
+    } else if code == LOW {
+        a - ((a >> count(b)) << count(b))
+    } else if code == SHR {
+        a >> count(b)
+    } else if code == SHL {
+        a << count(b)
+    } else {
+        mixed(low_word(a) ^ low_word(b)) as BigInt
+    }
+}
+
+fn take(s: &mut Vec<BigInt>) -> BigInt {
+    let x = pop(&mut s);
+    match x {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+/// The value of a program at `x`, or nothing where it rejects the input.
+fn evaluate(code: &[Op], consts: &[BigInt], x: &[BigInt], index: usize) -> Result<
+    Option<BigInt>,
+    Failure,
+>
+    uses alloc
+{
+    let mut s: Vec<BigInt> = vec_new();
+    for i in 0..code.len() {
+        let op: Op = code[i];
+        if op.code == X {
+            put(&mut s, nth(&x, op.at))?;
+        } else if op.code == C {
+            put(&mut s, nth(&consts, op.at))?;
+        } else if op.code == K {
+            put(&mut s, op.number)?;
+        } else if op.code == INDEX {
+            put(&mut s, index as BigInt)?;
+        } else {
+            let b: BigInt = take(&mut s);
+            if op.code == ABS {
+                put(&mut s, abs(b))?;
+            } else if op.code == NEG {
+                put(&mut s, -b)?;
+            } else if op.code == DUP {
+                put(&mut s, b)?;
+                put(&mut s, b)?;
+            } else if op.code == NO {
+                if b > 0 {
+                    return Ok(None);
+                }
+            } else {
+                let a: BigInt = take(&mut s);
+                if op.code == IF {
+                    let c: BigInt = take(&mut s);
+                    put(&mut s, if c > 0 { a } else { b })?;
+                } else if op.code == SWAP {
+                    put(&mut s, b)?;
+                    put(&mut s, a)?;
+                } else if op.code == OVER {
+                    put(&mut s, a)?;
+                    put(&mut s, b)?;
+                    put(&mut s, a)?;
+                } else {
+                    put(&mut s, combine(op.code, a, b))?;
+                }
+            }
+        }
+    }
+    let y: BigInt = take(&mut s);
+    Ok(Some(y))
+}
+
+/// A decimal number of up to 18 digits after an optional sign.
+fn decimal(s: &[u8]) -> BigInt {
+    let mut n: BigInt = 0;
+    for i in 0..s.len() {
+        if 48 <= s[i] && s[i] <= 57 {
+            n = n * 10 + ((s[i] - 48) as BigInt);
+        }
+    }
+    if s.len() > 0 && s[0] == 45 { -n } else { n }
+}
+
+fn small(x: BigInt) -> usize {
+    if 0 <= x && x <= 0xffffffffffff { x as usize } else { 0 }
+}
+
+/// The operation with this name.
+fn operation(s: &[u8]) -> Op {
+    let named: u8 = if equal(&s, "i") {
+        INDEX
+    } else if equal(&s, "+") {
+        ADD
+    } else if equal(&s, "-") {
+        SUB
+    } else if equal(&s, "*") {
+        MUL
+    } else if equal(&s, "/") {
+        DIV
+    } else if equal(&s, "%") {
+        REM
+    } else if equal(&s, "abs") {
+        ABS
+    } else if equal(&s, "neg") {
+        NEG
+    } else if equal(&s, "min") {
+        MIN
+    } else if equal(&s, "max") {
+        MAX
+    } else if equal(&s, "low") {
+        LOW
+    } else {
+        named_later(&s)
+    };
+    if named != BAD || s.len() < 2 {
+        return Op { code: named, at: 0, number: 0 };
+    }
+    let n: BigInt = decimal(&s[1..s.len()]);
+    let code: u8 = if s[0] == 120 {
+        X
+    } else if s[0] == 99 {
+        C
+    } else if s[0] == 107 {
+        K
+    } else {
+        BAD
+    };
+    Op { code: code, at: small(n), number: n }
+}
+
+fn named_later(s: &[u8]) -> u8 {
+    if equal(&s, "shr") {
+        SHR
+    } else if equal(&s, "shl") {
+        SHL
+    } else if equal(&s, "if") {
+        IF
+    } else if equal(&s, "mix") {
+        MIX
+    } else if equal(&s, "dup") {
+        DUP
+    } else if equal(&s, "swap") {
+        SWAP
+    } else if equal(&s, "over") {
+        OVER
+    } else if equal(&s, "no") {
+        NO
+    } else {
+        BAD
+    }
+}
+
+/// The words of a line.
+pub fn words(s: &[u8]) -> Result<Vec<Span>, Failure> {
+    let fields = split(&s, 32);
+    match fields {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+fn program(s: &[u8]) -> Result<Vec<Op>, Failure>
+    uses io, alloc
+{
+    let mut out: Vec<Op> = vec_new();
+    let fields = words(&s)?;
+    for i in 0..fields.len()
+        invariant inside(fields@, s.len())
+    {
+        let w: Span = field(&s, &fields, i);
+        if w.start < w.end {
+            let op: Op = operation(&s[w.start..w.end]);
+            if op.code == BAD {
+                print_str("unknown operation ");
+                print_bytes(&s[w.start..w.end]);
+                println();
+                return Err(plain(Error::Format(w.start)));
+            }
+            put(&mut out, op)?;
+        }
+    }
+    Ok(out)
+}
+
+// The digest of a sequence of calls, as the harness computes it.
+
+fn chain_word(state: &mut u64, w: u64) {
+    let h: u64 = ((state ^ w) +% 0x9e3779b97f4a7c15) *% 0xbf58476d1ce4e5b9;
+    state = h ^ (h >> 31);
+}
+
+fn chain_number(state: &mut u64, x: BigInt) {
+    let rest: BigInt = abs(x) % 0xffffffffffffffc5;
+    let w: u64 = if 0 <= rest && rest <= 0xffffffffffffffff { rest as u64 } else { 0 };
+    chain_word(&mut state, w);
+    chain_word(&mut state, bits(x) *% 2 +% (if x < 0 { 1 } else { 0 }));
+}
+
+fn chain_numbers(state: &mut u64, x: &[BigInt]) {
+    for i in 0..x.len() {
+        chain_number(&mut state, x[i]);
+    }
+}
+
+fn read(code: &[u8], guide: &[u8], consts: Vec<BigInt>) -> Result<Machine, Failure>
+    uses io, alloc
+{
+    let first = program(&code)?;
+    let second = program(&guide)?;
+    Ok(
+        Machine {
+            code: first,
+            guide: second,
+            consts: consts,
+            rows: vec_new(),
+            chain: 0,
+            trace: vec_new(),
+            guides: 0,
+        },
+    )
+}
+
+pub fn machine(code: &[u8], guide: &[u8], consts: Vec<BigInt>) -> Result<Machine, Failure> {
+    let m = read(&code, &guide, consts);
+    match m {
+        Ok(v) => Ok(v),
+        Err(f) => Err(hushed(f)),
+    }
+}
+
+/// Enter a call of kind `tag` with its input and its value.
+fn enter(m: &mut Machine, tag: u64, x: &[BigInt], index: Option<usize>, y: Option<BigInt>) {
+    chain_word(&mut m.chain, tag);
+    match index {
+        Some(i) => {
+            chain_word(&mut m.chain, i as u64);
+        }
+        None => {
+            chain_numbers(&mut m.chain, &x);
+        }
+    }
+    match y {
+        Some(v) => {
+            chain_number(&mut m.chain, v);
+        }
+        None => {
+            chain_word(&mut m.chain, 4);
+        }
+    }
+}
+
+fn measured(m: &mut Machine, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure>
+    uses alloc
+{
+    let at: usize = match index {
+        Some(i) => i,
+        None => 0,
+    };
+    let y = evaluate(&m.code, &m.consts, &x, at)?;
+    enter(&mut m, 1, &x, index, y);
+    put(&mut m.trace, (m.chain & 0xffffffff) as u32)?;
+    match y {
+        Some(v) => Ok(v),
+        None => {
+            let mut b = Buffer::new();
+            b.text("rejected call ");
+            b.uint(m.trace.len() as u64);
+            Err(described(Error::Domain, b))
+        }
+    }
+}
+
+fn guided(m: &mut Machine, x: &[BigInt], index: Option<usize>) -> Option<BigInt>
+    uses alloc
+{
+    let at: usize = match index {
+        Some(i) => i,
+        None => 0,
+    };
+    let found = evaluate(&m.guide, &m.consts, &x, at);
+    let y: Option<BigInt> = match found {
+        Ok(v) => v,
+        Err(_) => None,
+    };
+    m.guides = m.guides +% 1;
+    enter(&mut m, 2, &x, index, y);
+    y
+}
+
+impl Objective for Task {
+    fn measure(&mut self, x: &[BigInt]) -> Result<BigInt, Failure>
+        uses io, alloc
+    {
+        let taken = mem_replace(&mut self.m, None);
+        match taken {
+            None => Ok(0),
+            Some(v) => {
+                let mut m = v;
+                let y = measured(&mut m, &x, None);
+                let empty = mem_replace(&mut self.m, Some(m));
+                match y {
+                    Ok(v) => Ok(v),
+                    Err(f) => Err(hushed(f)),
+                }
+            }
+        }
+    }
+
+    fn guide(&mut self, x: &[BigInt]) -> Option<BigInt>
+        uses io, alloc
+    {
+        if x.len() == 0 {
+            return None;
+        }
+        let taken = mem_replace(&mut self.m, None);
+        match taken {
+            None => None,
+            Some(v) => {
+                let mut m = v;
+                let y = guided(&mut m, &x, None);
+                let empty = mem_replace(&mut self.m, Some(m));
+                y
+            }
+        }
+    }
+}
+
+/// Row `i`, or an empty one outside the list.
+fn row(m: &Machine, i: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    if i < m.rows.len() {
+        join(&mut out, &m.rows[i])?;
+    }
+    Ok(out)
+}
+
+fn measured_row(m: &mut Machine, i: usize) -> Result<BigInt, Failure>
+    uses alloc
+{
+    let x = row(&m, i)?;
+    measured(&mut m, &x, Some(i))
+}
+
+fn guided_row(m: &mut Machine, i: usize) -> Option<BigInt>
+    uses alloc
+{
+    let x = row(&m, i);
+    match x {
+        Ok(v) => { guided(&mut m, &v, Some(i)) }
+        Err(_) => None,
+    }
+}
+
+impl IndexObjective for Listed {
+    fn measure(&mut self, index: usize) -> Result<BigInt, Failure>
+        uses io, alloc
+    {
+        let taken = mem_replace(&mut self.m, None);
+        match taken {
+            None => Ok(0),
+            Some(v) => {
+                let mut m = v;
+                let y = measured_row(&mut m, index);
+                let empty = mem_replace(&mut self.m, Some(m));
+                match y {
+                    Ok(v) => Ok(v),
+                    Err(f) => Err(hushed(f)),
+                }
+            }
+        }
+    }
+
+    fn guide(&mut self, index: usize) -> Option<BigInt>
+        uses io, alloc
+    {
+        if index == usize::MAX {
+            return None;
+        }
+        let taken = mem_replace(&mut self.m, None);
+        match taken {
+            None => None,
+            Some(v) => {
+                let mut m = v;
+                let y = guided_row(&mut m, index);
+                let empty = mem_replace(&mut self.m, Some(m));
+                y
+            }
+        }
+    }
+}
+
+pub fn chained(x: &[BigInt]) -> u64 {
+    if x.len() == 0 {
+        return 0;
+    }
+    let mut chain: u64 = 0;
+    chain_numbers(&mut chain, &x);
+    chain
+}
+
+pub fn summary(rows: &[Observation]) -> u64 {
+    if rows.len() == 0 {
+        return 0;
+    }
+    let mut chain: u64 = 0;
+    for i in 0..rows.len() {
+        chain_word(&mut chain, 5);
+        chain_numbers(&mut chain, &rows[i].input);
+        chain_number(&mut chain, rows[i].value);
+        chain_word(
+            &mut chain,
+            match rows[i].index {
+                Some(k) => 8 +% (k as u64),
+                None => 7,
+            },
+        );
+    }
+    chain
+}
+
+pub fn field(s: &[u8], f: &[Span], i: usize) -> Span {
+    if i < f.len() { f[i] } else { Span { start: 0, end: 0 } }
+}

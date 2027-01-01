@@ -1,0 +1,207 @@
+use ml_real::INFINITY;
+use ml_trees_columns::{Columns, MISSING, middle, ordered, sort_columns, value_of};
+use ml_vec::{filled, product, push, row_fits};
+
+/// The number of rows of each rank in a column, and of all known ones.
+fn tally(order: &[u64], counts: &mut [usize]) -> usize {
+    let mut known: usize = 0;
+    for i in 0..order.len()
+        invariant known <= i
+    {
+        let rank = (order[i] >> 32) as usize;
+        if order[i] >> 32 != MISSING {
+            known = known + 1;
+            if rank < counts.len() {
+                counts[rank] = counts[rank] +% 1;
+            }
+        }
+    }
+    known
+}
+
+/// The least number of rows up to the end of bin `k`, counted from 1: `floor(k known / most)`.
+fn place(k: usize, known: usize, most: usize) -> u128 {
+    if most == 0 {
+        return 0;
+    }
+    (k as u128) * (known as u128) / (most as u128)
+}
+
+/// Write the bin of each rank to `bin`, and append the edges between them.
+fn divide(
+    c: &Columns,
+    j: usize,
+    counts: &[usize],
+    known: usize,
+    most: usize,
+    bin: &mut [u8],
+    edges: &mut Vec<f64>,
+) -> Result<(), Error>
+    uses alloc
+{
+    let size = counts.len();
+    let mut now: u8 = 0;
+    let mut reach: u128 = 0;
+    let mut k: usize = 1;
+    for rank in 0..size {
+        if rank < bin.len() {
+            bin[rank] = now;
+        }
+        reach = reach +% (counts[rank] as u128);
+        let mut ends: bool = size <= most;
+        for step in 0..most {
+            if k >= most || place(k, known, most) > reach {
+                break;
+            }
+            k = k + 1;
+            ends = true;
+        }
+        if ends && rank + 1 < size && now < 254 {
+            let low = value_of(&c, j, rank as u64);
+            let high = value_of(&c, j, rank as u64 + 1);
+            push(&mut edges, middle(low, high))?;
+            now = now + 1;
+        }
+    }
+    Ok(())
+}
+
+/// Write the bin of every row of a column.
+fn put_codes(order: &[u64], bin: &[u8], codes: &mut [u8])
+    ensures codes.len() == old(codes).len()
+{
+    for i in 0..order.len()
+        invariant codes.len() == old(codes).len()
+    {
+        let row = (order[i] & 0xffffffff) as usize;
+        let rank = (order[i] >> 32) as usize;
+        if row < codes.len() {
+            codes[row] = if rank < bin.len() { bin[rank] } else { GAP };
+        }
+    }
+}
+
+/// The number of distinct values of column `j`.
+fn distinct_values(c: &Columns, j: usize) -> usize {
+    if j as u128 + 1 >= c.starts.len() as u128 {
+        return 0;
+    }
+    c.starts[j + 1] -% c.starts[j]
+}
+
+/// Divide one column, whose sorted rows are `order` and whose codes are written to `codes`.
+fn put_column(
+    c: &Columns,
+    j: usize,
+    order: &[u64],
+    most: usize,
+    codes: &mut [u8],
+    edges: &mut Vec<f64>,
+) -> Result<(), Error>
+    uses alloc
+    ensures codes.len() == old(codes).len()
+{
+    let size = distinct_values(&c, j);
+    let mut counts = filled(size, 0usize)?;
+    let known = tally(&order, &mut counts);
+    let mut bin = filled(size, 0u8)?;
+    divide(&c, j, &counts, known, most, &mut bin, &mut edges)?;
+    put_codes(&order, &bin, &mut codes);
+    Ok(())
+}
+
+fn put_columns(
+    c: &Columns,
+    most: usize,
+    codes: &mut [u8],
+    starts: &mut Vec<usize>,
+    edges: &mut Vec<f64>,
+) -> Result<(), Error>
+    uses alloc
+    requires ordered(c) && codes.len() == c.cols * c.rows
+    ensures codes.len() == old(codes).len()
+{
+    for j in 0..c.cols
+        invariant codes.len() == c.cols * c.rows
+        invariant codes.len() == old(codes).len()
+    {
+        proof {
+            row_fits(j as int, c.cols as int, c.rows as int);
+        }
+        let from = j * c.rows;
+        put_column(
+            &c,
+            j,
+            &c.order[from..from + c.rows],
+            most,
+            &mut codes[from..from + c.rows],
+            &mut edges,
+        )?;
+        push(&mut starts, edges.len())?;
+    }
+    Ok(())
+}
+
+fn joined(rows: usize, cols: usize, codes: Vec<u8>, starts: Vec<usize>, edges: Vec<f64>) -> Bins
+    requires codes.len() == cols * rows
+    ensures binned(result) && result.rows == rows && result.cols == cols
+{
+    Bins { rows: rows, cols: cols, codes: codes, starts: starts, edges: edges }
+}
+
+fn blank(cols: usize, rows: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == cols * rows,
+        Err(_) => true,
+    }
+{
+    let Some(n) = product(cols, rows) else {
+        return Err(Error::Limit);
+    };
+    let v = filled(n, 0u8)?;
+    Ok(v)
+}
+
+fn bins_from(c: &Columns, most: usize) -> Result<Bins, Error>
+    uses alloc
+    requires ordered(c)
+    ensures match result {
+        Ok(b) => binned(b) && b.rows == c.rows && b.cols == c.cols,
+        Err(_) => true,
+    }
+{
+    let mut codes = blank(c.cols, c.rows)?;
+    let mut starts: Vec<usize> = vec_new();
+    let mut edges: Vec<f64> = vec_new();
+    push(&mut starts, 0)?;
+    put_columns(&c, most, &mut codes, &mut starts, &mut edges)?;
+    Ok(joined(c.rows, c.cols, codes, starts, edges))
+}
+
+pub fn make_bins(x: &Matrix, most: usize) -> Result<Bins, Error> {
+    if most < 2 || most > 255 {
+        return Err(Error::Domain);
+    }
+    let c = sort_columns(&x)?;
+    bins_from(&c, most)
+}
+
+pub fn bins_of(b: &Bins, j: usize) -> usize {
+    if j as u128 + 1 >= b.starts.len() as u128 {
+        return 1;
+    }
+    let n = b.starts[j + 1] -% b.starts[j];
+    if n < 255 { n + 1 } else { 255 }
+}
+
+pub fn edge_of(b: &Bins, j: usize, k: usize) -> f64 {
+    if j as u128 + 1 >= b.starts.len() as u128 {
+        return INFINITY;
+    }
+    let at = b.starts[j] as u128 + k as u128;
+    if at < b.starts[j + 1] as u128 && at < b.edges.len() as u128 {
+        return b.edges[at as usize];
+    }
+    INFINITY
+}

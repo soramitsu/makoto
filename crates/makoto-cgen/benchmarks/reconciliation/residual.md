@@ -26,7 +26,7 @@ Both matched Rust control bodies are byte-identical to payment-first.
 ## M1 Ultra results on 2026-12-17
 
 The first build passed 9/18 comparisons. The rebuild passed 11/18.
-The total was **20/36** against [the same safe Rust control](valid_first_rust.rs.in).
+The total was **20/36** against the same safe Rust control.
 The prior build passed 14/36 in a separate study. Both balanced and
 full-width carry inputs improved from zero to four passes. The
 largest observed median deficit in the new runs was 1.12% on the
@@ -75,9 +75,9 @@ run="$e/niuepay-residual"
 python3.12 -OB "$b/residual.py" --replay "$run" --repeat-archive "$run-rebuild"
 ```
 
-To build another copy, use the frozen `6f6c74ec` Makoto tool directory,
-Apple Clang 21.0.0 and rustc 1.97.1. Keep Lean and elan off the Makoto
-tool path. A new measurement exits with status 2 on a missed timing block.
+To build another copy, use the frozen `6f6c74ec` Makoto tool directory.
+Keep Lean and elan off the Makoto tool path. The
+[Makoto driver](README.md#reproduce-locally) times the new kernel.
 
 ```sh
 work=$(mktemp -d)
@@ -90,8 +90,7 @@ python3.12 -OB "$b/residual.py" --prepare "$pkg" --base "$e/niuepay-range-checks
   "$TOOLS/kamotsu" --package "$pkg" verify --unreviewed "$art.ofuda" "$art"
   "$TOOLS/makotoc" emit-c --release --library "$pkg" >"$work/kernel.c"
 )
-python3.12 -OB "$b/residual.py" --measure "$work/measure" \
-  --kernel "$work/kernel.c" --base "$e/niuepay-valid-first"
+sh "$b/driver/study.sh" --references valid-first "$work/kernel.c" "$work/measure"
 ```
 
 The [machine checks](../../../../formal/native/reconciliation/README.md#residual-credit)

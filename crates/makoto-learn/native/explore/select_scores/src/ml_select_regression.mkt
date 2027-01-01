@@ -1,0 +1,194 @@
+use ml_real::{frexp, ldexp, pair_ldexp, power_of_two};
+use ml_select_exact::{pair_subtract, whole, zero};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+use ml_vector::all_finite;
+
+/// Below this exponent and above its negative the squares of numbers can be summed as they are.
+const PLAIN: i32 = 300;
+
+const LARGE: f64 = 5e307;
+
+/// How a difference is brought to a size that can be squared: `before` is 1, or 1/2 when the
+/// difference itself would overflow, and the difference is then multiplied by `after`, a power
+/// of two. The exponent of the whole factor is `exponent`.
+#[derive(Copy)]
+struct Scale {
+    before: f64,
+    after: f64,
+    exponent: i32,
+}
+
+/// `b[i]`, or 0 past the end. An empty slice stands for zeros.
+fn entry(b: &[f64], i: usize) -> f64 {
+    if i < b.len() { b[i] } else { 0.0 }
+}
+
+/// The scale for the differences `a[i] - b[i]`.
+fn scale_of(a: &[f64], b: &[f64]) -> Scale {
+    let mut largest: f64 = 0.0;
+    for i in 0..a.len() {
+        let d = f64_abs(a[i] * 0.5 - entry(&b, i) * 0.5);
+        if d > largest {
+            largest = d;
+        }
+    }
+    let e: i32 = frexp(largest).exponent;
+    if e > PLAIN {
+        // The largest difference comes near 1. 2^-1023 and its products are exact.
+        let halved = largest > LARGE;
+        let shift: i32 = if e > 1022 { 1022 } else { e };
+        return Scale {
+            before: if halved { 0.5 } else { 1.0 },
+            after: power_of_two(-shift),
+            exponent: if halved { -1 - shift } else { -shift },
+        };
+    }
+    if e < -PLAIN {
+        let shift: i32 = if e < -900 { 900 } else { -e };
+        return Scale { before: 1.0, after: power_of_two(shift), exponent: shift };
+    }
+    Scale { before: 1.0, after: 1.0, exponent: 0 }
+}
+
+/// `a - b` times the scale.
+fn difference(a: f64, b: f64, s: Scale) -> Pair {
+    let d = two_sum(a * s.before, -(b * s.before));
+    Pair { hi: d.hi * s.after, lo: d.lo * s.after }
+}
+
+fn absolute(p: Pair) -> Pair {
+    if p.hi < 0.0 { Pair { hi: -p.hi, lo: -p.lo } } else { p }
+}
+
+fn absolute_sum(a: &[f64], b: &[f64], s: Scale) -> Pair {
+    let mut t = zero();
+    for i in 0..a.len() {
+        t = pair_add(t, absolute(difference(a[i], entry(&b, i), s)));
+    }
+    t
+}
+
+fn square_sum(a: &[f64], b: &[f64], s: Scale) -> Pair {
+    let mut t = zero();
+    for i in 0..a.len() {
+        let d = difference(a[i], entry(&b, i), s);
+        t = pair_add(t, pair_mul(d, d));
+    }
+    t
+}
+
+/// The sum of the squared distances of the differences from their mean. They are measured from
+/// their rounded mean `c`, and `(sum (d - c))^2 / n` takes away what that rounding adds.
+fn spread(a: &[f64], b: &[f64], s: Scale) -> Pair {
+    let n = whole(a.len() as u64);
+    let mut c: f64 = 0.0;
+    for i in 0..a.len() {
+        c = c + difference(a[i], entry(&b, i), s).hi / n.hi;
+    }
+    let mut first = zero();
+    let mut second = zero();
+    for i in 0..a.len() {
+        let d = pair_add(difference(a[i], entry(&b, i), s), Pair { hi: -c, lo: 0.0 });
+        first = pair_add(first, d);
+        second = pair_add(second, pair_mul(d, d));
+    }
+    pair_subtract(second, pair_div(pair_mul(first, first), n))
+}
+
+fn checked(a: &[f64], b: &[f64]) -> Result<(), Error> {
+    if a.len() != b.len() {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a) || !all_finite(&b) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+/// `sum / n * 2^-exponent`, rounded once.
+fn mean_of(sum: Pair, n: usize, exponent: i32) -> f64
+    requires exponent >= -4096 && exponent <= 4096
+{
+    if n == 0 {
+        return 0.0 / 0.0;
+    }
+    pair_ldexp(pair_div(sum, whole(n as u64)), -exponent)
+}
+
+/// An exponent that the checker knows to be small. Those of a `Scale` always are.
+fn small(e: i32) -> i32
+    ensures result >= -1024 && result <= 1024
+{
+    if e < -1024 {
+        return -1024;
+    }
+    if e > 1024 { 1024 } else { e }
+}
+
+pub fn mean_absolute_error(truth: &[f64], predicted: &[f64]) -> Result<f64, Error> {
+    checked(&truth, &predicted)?;
+    let s = scale_of(&truth, &predicted);
+    Ok(mean_of(absolute_sum(&truth, &predicted, s), truth.len(), small(s.exponent)))
+}
+
+pub fn mean_squared_error(truth: &[f64], predicted: &[f64]) -> Result<f64, Error> {
+    checked(&truth, &predicted)?;
+    let s = scale_of(&truth, &predicted);
+    Ok(mean_of(square_sum(&truth, &predicted, s), truth.len(), 2 * small(s.exponent)))
+}
+
+pub fn root_mean_squared_error(truth: &[f64], predicted: &[f64]) -> Result<f64, Error> {
+    checked(&truth, &predicted)?;
+    if truth.len() == 0 {
+        return Ok(0.0 / 0.0);
+    }
+    let s = scale_of(&truth, &predicted);
+    let mean = pair_div(square_sum(&truth, &predicted, s), whole(truth.len() as u64));
+    Ok(pair_ldexp(pair_sqrt(mean), -small(s.exponent)))
+}
+
+/// Whether all elements are the same number.
+fn constant(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if x[i] != x[0] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `1 - (top / bottom) 2^exponent`.
+fn remainder(top: Pair, bottom: Pair, exponent: i32) -> f64 {
+    let q = pair_div(top, bottom);
+    let part = Pair { hi: ldexp(q.hi, exponent), lo: ldexp(q.lo, exponent) };
+    if part.hi > LARGE {
+        return -part.hi;
+    }
+    pair_subtract(Pair { hi: 1.0, lo: 0.0 }, part).hi
+}
+
+pub fn r_squared(truth: &[f64], predicted: &[f64]) -> Result<f64, Error> {
+    checked(&truth, &predicted)?;
+    if constant(&truth) {
+        return Ok(0.0 / 0.0);
+    }
+    let zeros: [f64; 0] = [];
+    let s = scale_of(&truth, &predicted);
+    let t = scale_of(&truth, &zeros);
+    let left = square_sum(&truth, &predicted, s);
+    let all = spread(&truth, &zeros, t);
+    Ok(remainder(left, all, 2 * (small(t.exponent) - small(s.exponent))))
+}
+
+pub fn explained_variance(truth: &[f64], predicted: &[f64]) -> Result<f64, Error> {
+    checked(&truth, &predicted)?;
+    if constant(&truth) {
+        return Ok(0.0 / 0.0);
+    }
+    let zeros: [f64; 0] = [];
+    let s = scale_of(&truth, &predicted);
+    let t = scale_of(&truth, &zeros);
+    let left = spread(&truth, &predicted, s);
+    let all = spread(&truth, &zeros, t);
+    Ok(remainder(left, all, 2 * (small(t.exponent) - small(s.exponent))))
+}

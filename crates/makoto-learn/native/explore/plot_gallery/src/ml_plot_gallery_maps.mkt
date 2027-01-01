@@ -1,0 +1,243 @@
+use ml_colormap::Map;
+use ml_exp::exp;
+use ml_plot::Share;
+use ml_plot_gallery_data::{at, evenly, normals};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Frame, Grid, column, page};
+use ml_random::{Rng, seeded};
+use ml_real::max;
+use ml_trig::{cos, sin};
+use ml_vec::{filled, push};
+
+/// Correlations of eight quantities, in colours that diverge from zero.
+pub fn matrix() -> Result<Figure, Error> {
+    let mut t = column();
+    t.height = 216.0;
+    let mut f = Figure::new(t);
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..8usize {
+        for j in 0..8usize {
+            let d = f64_abs(i as% f64 - j as% f64);
+            let sign: f64 = if (i +% j) % 3 == 1 { -1.0 } else { 1.0 };
+            push(&mut z, sign * exp(-0.35 * d))?;
+        }
+    }
+    f.heat(&z, 8);
+    f.map(Map::BlueRed);
+    f.map_range(-1.0, 1.0);
+    f.equal();
+    f.bar_label("Correlation");
+    f.x_names("Age|Weight|Height|Pulse|Glucose|Insulin|HDL|LDL");
+    f.y_names("Age|Weight|Height|Pulse|Glucose|Insulin|HDL|LDL");
+    Ok(f)
+}
+
+/// The height of three hills at a place.
+fn hills(x: f64, y: f64) -> f64 {
+    let a = exp(-0.5 * ((x - 2.0) * (x - 2.0) + (y - 2.2) * (y - 2.2)));
+    let b = exp(-0.8 * ((x - 5.0) * (x - 5.0) + (y - 3.1) * (y - 3.1)));
+    let c = exp(-0.4 * ((x - 6.5) * (x - 6.5) + 2.0 * (y - 1.0) * (y - 1.0)));
+    1200.0 * a + 900.0 * b + 700.0 * c + 40.0 * x
+}
+
+fn surface(x: &[f64], y: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..y.len() {
+        for j in 0..x.len() {
+            push(&mut z, hills(at(&x, j), y[i]))?;
+        }
+    }
+    Ok(z)
+}
+
+/// One surface as a fine heat map with contour lines over it, and as filled contours.
+pub fn relief() -> Result<Figure, Error> {
+    let mut t = page();
+    t.height = 190.0;
+    let mut f = Figure::new(t);
+    f.panels(1, 2);
+    f.letters();
+    f.share_y(Share::Grid);
+    f.panel(0, 0);
+    let x = evenly(0.0, 8.0, 161)?;
+    let y = evenly(0.0, 4.5, 91)?;
+    let z = surface(&x, &y)?;
+    let xe = evenly(-0.025, 8.025, 162)?;
+    let ye = evenly(-0.025, 4.525, 92)?;
+    let levels = [200.0, 400.0, 600.0, 800.0, 1000.0, 1200.0];
+    f.heat_on(&xe, &ye, &z);
+    f.contours(&x, &y, &z, &levels);
+    f.color(ml_paint::faded(ml_paint::grey(1.0), 0.8));
+    f.width(0.6);
+    f.bar_label("Height (m)");
+    f.x_label("East (km)");
+    f.y_label("North (km)");
+    // The outer cells reach beyond the grid by half their width.
+    f.x_range(0.0, 8.0);
+    f.y_range(0.0, 4.5);
+    f.panel(0, 1);
+    f.filled_contours(&x, &y, &z, &levels);
+    f.contours(&x, &y, &z, &levels);
+    f.width(0.5);
+    f.bar_label("Height (m)");
+    f.x_label("East (km)");
+    f.y_label("North (km)");
+    Ok(f)
+}
+
+/// Counts of points in a lattice of hexagons `wide` from the centre to a side.
+struct Hive {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    n: Vec<f64>,
+}
+
+fn hive(x: &[f64], y: &[f64], wide: f64) -> Result<Hive, Error>
+    uses alloc
+{
+    let high = wide * 1.1547005383792515;
+    let mut h = Hive { x: vec_new(), y: vec_new(), n: vec_new() };
+    for row in 0..41usize {
+        for col in 0..41usize {
+            let cx = (col as% f64 - 20.0 + if row % 2 == 1 { 0.5 } else { 0.0 }) * 2.0 * wide;
+            let cy = (row as% f64 - 20.0) * 1.5 * high;
+            let mut n: f64 = 0.0;
+            for i in 0..x.len() {
+                if inside(f64_abs(at(&x, i) - cx) / wide, f64_abs(at(&y, i) - cy) / high) {
+                    n += 1.0;
+                }
+            }
+            if n > 0.0 {
+                push(&mut h.x, cx)?;
+                push(&mut h.y, cy)?;
+                push(&mut h.n, n)?;
+            }
+        }
+    }
+    Ok(h)
+}
+
+/// Whether a place lies in the hexagon with a corner at the top, in units of its half width and half
+/// height.
+fn inside(x: f64, y: f64) -> bool {
+    x <= 1.0 && y <= 1.0 - 0.5 * x
+}
+
+/// Many points as hexagons with a logarithmic scale of counts, as a density with contours, and as
+/// contour lines in colours.
+pub fn densities() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(31);
+    let mut t = page();
+    t.height = 160.0;
+    let mut f = Figure::new(t);
+    f.panels(1, 3);
+    f.letters();
+    let x = normals(&mut g, 6000, 0.0, 1.0)?;
+    let e = normals(&mut g, 6000, 0.0, 0.7)?;
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut y, 0.6 * at(&x, i) + at(&e, i))?;
+    }
+    f.panel(0, 0);
+    let h = hive(&x, &y, 0.14)?;
+    f.hexagons(&h.x, &h.y, &h.n, 0.14, 0.14 * 1.1547005383792515);
+    f.map_scale(Scale::Log);
+    f.bar_label("Cells");
+    f.x_label("CD4");
+    f.y_label("CD8");
+    let gx = evenly(-3.5, 3.5, 71)?;
+    let gy = evenly(-3.5, 3.5, 71)?;
+    let mut d: Vec<f64> = vec_new();
+    for i in 0..gy.len() {
+        for j in 0..gx.len() {
+            let u = at(&gx, j);
+            let v = (at(&gy, i) - 0.6 * u) / 0.7;
+            push(&mut d, exp(-0.5 * (u * u + v * v)) * 0.15915494309189535 / 0.7)?;
+        }
+    }
+    let levels = [0.01, 0.05, 0.1, 0.15, 0.2];
+    f.panel(0, 1);
+    f.filled_contours(&gx, &gy, &d, &levels);
+    f.map(Map::Blue);
+    f.map_reversed();
+    f.bar_label("Density");
+    f.x_label("CD4");
+    f.y_label("CD8");
+    f.panel(0, 2);
+    f.scatter(&x, &y);
+    f.fade(0.15);
+    f.contours(&gx, &gy, &d, &levels);
+    f.color(ml_paint::grey(0.0));
+    f.x_label("CD4");
+    f.y_label("CD8");
+    Ok(f)
+}
+
+/// Arrows of a flow around a cylinder with stream lines, on equal axes.
+pub fn field() -> Result<Figure, Error> {
+    let mut t = column();
+    t.frame = Frame::Box;
+    let mut f = Figure::new(t);
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut u: Vec<f64> = vec_new();
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..13usize {
+        for j in 0..9usize {
+            let a = -3.0 + 0.5 * i as% f64;
+            let b = -2.0 + 0.5 * j as% f64;
+            let r = a * a + b * b;
+            if r > 1.05 {
+                push(&mut x, a)?;
+                push(&mut y, b)?;
+                push(&mut u, 1.0 - (a * a - b * b) / (r * r))?;
+                push(&mut v, 0.0 - 2.0 * a * b / (r * r))?;
+            }
+        }
+    }
+    let mut cx: Vec<f64> = vec_new();
+    let mut cy: Vec<f64> = vec_new();
+    for i in 0..73usize {
+        push(&mut cx, cos(0.08726646259971647 * i as% f64))?;
+        push(&mut cy, sin(0.08726646259971647 * i as% f64))?;
+    }
+    f.polygon(&cx, &cy);
+    f.color(ml_paint::grey(0.45));
+    f.arrows(&x, &y, &u, &v);
+    f.equal();
+    f.x_label("\\it{x} / \\it{R}");
+    f.y_label("\\it{y} / \\it{R}");
+    Ok(f)
+}
+
+/// Points whose sizes and colours stand for two more quantities.
+pub fn encoded() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(33);
+    let mut t = column();
+    t.grid = Grid::Both;
+    let mut f = Figure::new(t);
+    let a = normals(&mut g, 70, 9.4, 1.1)?;
+    let e = normals(&mut g, 70, 0.0, 3.4)?;
+    let s = normals(&mut g, 70, 2.6, 1.3)?;
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut z: Vec<f64> = vec_new();
+    let mut c: Vec<f64> = vec_new();
+    for i in 0..70usize {
+        push(&mut x, exp(at(&a, i)))?;
+        push(&mut y, 22.0 + 5.3 * at(&a, i) + at(&e, i))?;
+        push(&mut z, exp(at(&s, i)))?;
+        push(&mut c, max(0.0, 9.0 - 0.8 * at(&a, i) + 0.2 * at(&e, i)))?;
+    }
+    f.scatter(&x, &y);
+    f.sizes(&z);
+    f.values(&c);
+    f.fade(0.8);
+    f.x_scale(Scale::Log);
+    f.x_label("Income per person ($)");
+    f.y_label("Life expectancy (years)");
+    f.bar_label("Children per woman");
+    Ok(f)
+}

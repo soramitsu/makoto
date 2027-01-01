@@ -1,0 +1,295 @@
+// Remove reservations of vector space from a model, as in Rust's
+// contract_model/reservations.rs. A reservation here is always the whole
+// chain "let f = vec_try_reserve(v, n); let t = !f; if t { ... }", with at
+// most one copy of f in between. `redundant` and `successful` differ in what
+// they assume.
+//
+// CONDITIONS of both, for every chain that is removed:
+// 1. The flag, its copy and its negation are bools that are used exactly
+//    twice, where they are written and by the next link. So nothing else
+//    can see the answer.
+// 2. The if has no else block. What it does on failure is removed with it.
+// 3. The vector is a whole local of a vector type, not a part of a value.
+//
+// `redundant` keeps the behaviour for EVERY outcome of the allocator:
+// 4. n is a constant, and the space is there already. An earlier reservation
+//    of m on the same vector stands in the same block, its failure block
+//    ends in a return, and only pushes on that vector lie in between. After
+//    k of them m-k elements still fit, and n is at most that. n = 0 needs
+//    nothing. Any other statement in between ends this knowledge, and none
+//    is carried into or out of a block. How much more a vector grows than it
+//    was asked for is never used.
+//
+// `successful` removes every reservation. IT DOES NOT KEEP THE BEHAVIOUR
+// WHEN ONE FAILS. Equal models then mean equal results only for the runs in
+// which all reservations of BOTH functions succeed, and only whoever asks
+// for the comparison can say that this is enough:
+// 5. No function of the closure asks for the capacity of a vector, since
+//    that would show how much was reserved.
+// 6. A reservation that is not such a chain has no model.
+//
+// LEFT TO THE CALLER: every push and every extension has proven space in the
+// program itself. No push, argument or index check is removed here.
+use cm_work::Work;
+use cm_blocks::add;
+use cm_blocks::kind;
+use cm_blocks::parts;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+// How often each local of a function is named, and its type.
+struct Pass { total: Vec<u64>, types: Vec<u64> }
+
+// What a function of the closure does with a vector.
+const RESERVE: u64 = 1;
+const PUSH: u64 = 2;
+const CAPACITY: u64 = 3;
+
+fn operation(q: &Image, f: u64) -> u64 {
+    let own = get(&q,f,cm_work::FUNCTION_INTRINSIC);
+    if own == 0 || tag(&q,own-1) != core_ids::INTRINSIC_HEAP { return 0; }
+    let op = payload(&q,own-1);
+    if op == core_ids::HEAPOP_VECTRYRESERVE { return RESERVE; }
+    if op == core_ids::HEAPOP_VECPUSH { return PUSH; }
+    if op == core_ids::HEAPOP_VECCAPACITY { return CAPACITY; }
+    0
+}
+
+fn private(q: &Image, pass: &Pass, id: u64) -> bool {
+    let at = id as usize;
+    at < pass.types.len() && tag(&q,pass.types[at]) == core_ids::TY_BOOL && pass.total[at] == 2
+}
+
+// The local that an operand copies plus one, or 0.
+fn copied(q: &Image, x: u64) -> u64 {
+    if tag(&q,x) != core_ids::OPERAND_COPY { return 0; }
+    payload(&q,x)+1
+}
+
+// How many statements from `at` on belong to the chain of `flag`, or 0.
+fn chain(q: &Image, pass: &Pass, flag: u64, list: u64, at: usize) -> usize {
+    let size = len(&q,list);
+    if at >= size || !private(&q,&pass,flag) { return 0; }
+    let mut own = flag;
+    let mut i = at;
+    let first = item(&q,list,i);
+    if kind(&q,first) == core_ids::STMTKIND_LET {
+        let r = parts(&q,first);
+        let rv = get(&q,r,core_ids::STMTLET_RV);
+        if tag(&q,rv) == core_ids::RVALUE_USE && copied(&q,payload(&q,rv)) > 0 {
+            let dst = get(&q,r,core_ids::STMTLET_DST);
+            if copied(&q,payload(&q,rv)) != own+1 || !private(&q,&pass,dst) { return 0; }
+            own = dst;
+            i += 1;
+        }
+    }
+    if i+1 >= size { return 0; }
+    let negation = item(&q,list,i);
+    if kind(&q,negation) != core_ids::STMTKIND_LET { return 0; }
+    let r = parts(&q,negation);
+    let rv = get(&q,r,core_ids::STMTLET_RV);
+    if tag(&q,rv) != core_ids::RVALUE_UNARY { return 0; }
+    let unary = payload(&q,rv);
+    let dst = get(&q,r,core_ids::STMTLET_DST);
+    if get(&q,unary,core_ids::RVUNARY_OP) != core_ids::UNOP_NOT
+        || copied(&q,get(&q,unary,core_ids::RVUNARY_ARG)) != own+1 || !private(&q,&pass,dst) { return 0; }
+    let test = item(&q,list,i+1);
+    if kind(&q,test) != core_ids::STMTKIND_IF { return 0; }
+    let last = parts(&q,test);
+    if copied(&q,get(&q,last,core_ids::STMTIF_COND)) != dst+1
+        || len(&q,get(&q,last,core_ids::STMTIF_ELSE_BLOCK)) > 0 { return 0; }
+    i+2-at
+}
+
+// Whether the failure block of the if ends in a return.
+fn leaves(q: &Image, test: u64) -> bool {
+    let block = get(&q,parts(&q,test),core_ids::STMTIF_THEN_BLOCK);
+    let size = len(&q,block);
+    size > 0 && kind(&q,item(&q,block,size-1)) == core_ids::STMTKIND_RETURN
+}
+
+// The two arguments of an operation on a whole vector, as [the vector plus
+// one, the operand], or zeros. The vector is lent &mut, the other is a value.
+fn arguments(q: &Image, call: u64) -> [u64; 2] {
+    let no = [0u64,0u64];
+    let args = get(&q,call,core_ids::STMTCALL_ARGS);
+    if len(&q,args) != 2 { return no; }
+    let first = item(&q,args,0);
+    let second = item(&q,args,1);
+    if tag(&q,first) != core_ids::ARG_MUT || tag(&q,second) != core_ids::ARG_VALUE { return no; }
+    let place = payload(&q,first);
+    if len(&q,get(&q,place,core_ids::PLACE_PROJ)) > 0 { return no; }
+    let out = [get(&q,place,core_ids::PLACE_LOCAL)+1,payload(&q,second)];
+    out
+}
+
+fn is_vector(q: &Image, pass: &Pass, id: u64) -> bool { tag(&q,pass.types[id as usize]) == core_ids::TY_VEC }
+
+// A usize constant plus one, or 0. Every usize constant is below 2^64, and
+// the largest one is taken for no constant.
+fn count_of(q: &Image, x: u64) -> u64 {
+    if tag(&q,x) != core_ids::OPERAND_CONST { return 0; }
+    let value = payload(&q,x);
+    if tag(&q,value) != core_ids::CONSTVAL_INT { return 0; }
+    if get(&q,payload(&q,value),core_ids::CONSTINT_TY) != core_ids::INTTY_USIZE { return 0; }
+    let n = cm_blocks::number(&q,x);
+    if !n.known || n.value >= 18446744073709551615u128 { return 0; }
+    (n.value as u64)+1
+}
+
+// One block. Adds the places of the blocks inside the statements that stay
+// and are no part of a chain. Rust does not look into the failure block of a
+// reservation that it keeps either.
+fn redundant_block(w: &mut Work, pass: &Pass, kinds: &[u64], place: u64, open: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let list = w.q.cells[place as usize];
+    let size = len(&w.q,list);
+    let mut out: Vec<u64> = vec_new();
+    let mut removed = 0u64;
+    // The vector that is known to have room, plus one, and for how many.
+    let mut vector = 0u64;
+    let mut room = 0u64;
+    let mut at = 0usize;
+    while at < size decreases size-at {
+        let s = item(&w.q,list,at);
+        at += 1;
+        let k = kind(&w.q,s);
+        if k != core_ids::STMTKIND_CALL {
+            vector = 0;
+            cm_blocks::nested(&w.q,s,&mut open)?;
+            add(&mut out,s)?;
+            continue;
+        }
+        let r = parts(&w.q,s);
+        let does = kinds[payload(&w.q,get(&w.q,r,core_ids::STMTCALL_CALLEE)) as usize];
+        let args = arguments(&w.q,r);
+        let flag = get(&w.q,r,core_ids::STMTCALL_DST);
+        if does == PUSH && (vector == 0 || args[0] != vector || room == 0) { vector = 0; }
+        else if does == PUSH { room -= 1; }
+        else if does == RESERVE && flag > 0 && args[0] > 0 && is_vector(&w.q,&pass,args[0]-1) {
+            let n = count_of(&w.q,args[1]);
+            let more = if n > 0 { chain(&w.q,&pass,flag-1,list,at) } else { 0usize };
+            let known = if vector == args[0] { room } else { 0u64 };
+            if more > 0 && n-1 <= known {
+                at += more;
+                removed += 1;
+                continue;
+            }
+            vector = 0;
+            if more > 0 && leaves(&w.q,item(&w.q,list,at+more-1)) {
+                vector = args[0];
+                room = n-1;
+                add(&mut out,s)?;
+                for i in 0usize..more { add(&mut out,item(&w.q,list,at+i))?; }
+                at += more;
+                continue;
+            }
+        } else { vector = 0; }
+        add(&mut out,s)?;
+    }
+    if removed > 0 {
+        let shorter = image::list(&mut w.q,&out)?;
+        w.q.cells[place as usize] = shorter;
+    }
+    Some(removed)
+}
+
+// One block without any reservation, or None when one is no chain.
+fn successful_block(w: &mut Work, pass: &Pass, kinds: &[u64], place: u64, open: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let list = w.q.cells[place as usize];
+    let size = len(&w.q,list);
+    let mut out: Vec<u64> = vec_new();
+    let mut removed = 0u64;
+    let mut at = 0usize;
+    while at < size decreases size-at {
+        let s = item(&w.q,list,at);
+        at += 1;
+        if kind(&w.q,s) == core_ids::STMTKIND_CALL {
+            let r = parts(&w.q,s);
+            if kinds[payload(&w.q,get(&w.q,r,core_ids::STMTCALL_CALLEE)) as usize] == RESERVE {
+                let args = arguments(&w.q,r);
+                let flag = get(&w.q,r,core_ids::STMTCALL_DST);
+                let mut more = 0usize;
+                if flag > 0 && args[0] > 0 && is_vector(&w.q,&pass,args[0]-1) && tag(&w.q,args[1]) != core_ids::OPERAND_MOVE {
+                    more = chain(&w.q,&pass,flag-1,list,at);
+                }
+                if more == 0 { w.refusal = cm_work::UNSUPPORTED; return None; }
+                at += more;
+                removed += 1;
+                continue;
+            }
+        } else { cm_blocks::nested(&w.q,s,&mut open)?; }
+        add(&mut out,s)?;
+    }
+    if removed > 0 {
+        let shorter = image::list(&mut w.q,&out)?;
+        w.q.cells[place as usize] = shorter;
+    }
+    Some(removed)
+}
+
+// Number the functions of the model again in the order of their discovery.
+// Without a reservation this order can differ, and a function can be out of
+// reach.
+fn renumber(w: &mut Work, m: u64) -> Option<()> uses alloc {
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let count = len(&w.q,fns);
+    let table = cm_walk::table(count)?;
+    let mut ids = cm_walk::Ids { fns: table, consts: cm_walk::fixed(), types: cm_walk::fixed() };
+    cm_walk::intern(&mut ids.fns,0)?;
+    let ty = cm_blocks::block_type(&w);
+    let mut own: Vec<u64> = vec_new();
+    while own.len() < cm_walk::found(&ids.fns) decreases count-own.len() {
+        let f = item(&w.q,fns,cm_walk::nth(&ids.fns,own.len()) as usize);
+        let locals = len(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS));
+        let mut slots = cm_walk::all(locals,false)?;
+        let body = get(&w.q,f,cm_work::FUNCTION_BODY);
+        cm_walk::renumber(&mut w,&mut ids,&mut slots,ty,body)?;
+        add(&mut own,f)?;
+    }
+    let list = image::list(&mut w.q,&own)?;
+    image::set(&mut w.q,m,cm_work::MODEL_FNS,list);
+    Some(())
+}
+
+fn simplify(w: &mut Work, m: u64, all: bool) -> Option<u64> uses alloc {
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let count = len(&w.q,fns);
+    let mut kinds: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let does = operation(&w.q,item(&w.q,fns,i));
+        if all && does == CAPACITY { w.refusal = cm_work::UNSUPPORTED; return None; }
+        add(&mut kinds,does)?;
+    }
+    let mut removed = 0u64;
+    for i in 0usize..count {
+        let f = item(&w.q,fns,i);
+        let total = cm_blocks::uses_of(&mut w,f)?;
+        let types = cm_blocks::items(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS))?;
+        let pass = Pass { total: total, types: types };
+        let mut open: Vec<u64> = vec_new();
+        add(&mut open,f+(cm_work::FUNCTION_BODY as u64))?;
+        // The blocks of a function do not depend on each other. Each has its
+        // place once.
+        let mut at = 0usize;
+        let most = w.q.cells.len();
+        while at < open.len() && at < most decreases most-at {
+            let place = open[at];
+            at += 1;
+            let mut here = 0u64;
+            if all { here = successful_block(&mut w,&pass,&kinds,place,&mut open)?; }
+            else { here = redundant_block(&mut w,&pass,&kinds,place,&mut open)?; }
+            removed += here;
+        }
+    }
+    if removed > 0 { renumber(&mut w,m)?; }
+    Some(removed)
+}
+
+// Both change the model `m` in the work image and return how many
+// reservations are gone.
+pub fn redundant(w: &mut Work, m: u64) -> Option<u64> uses alloc { simplify(&mut w,m,false) }
+pub fn successful(w: &mut Work, m: u64) -> Option<u64> uses alloc { simplify(&mut w,m,true) }

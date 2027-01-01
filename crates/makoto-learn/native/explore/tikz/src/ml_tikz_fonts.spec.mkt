@@ -1,0 +1,106 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_font_face::Face;
+use ml_label::Font;
+use ml_label_fonts::Loaded;
+
+/// How LaTeX is to set the text of one font.
+#[derive(Copy)]
+pub struct Cut {
+    /// 1 + the number of its family, or 0 for the font around the figure. The families are counted
+    /// in the order of the fonts, so that a list of fonts gives every figure the same numbers.
+    pub family: usize,
+    /// A face with its weight and its slant.
+    pub face: Face,
+    /// The standard face whose place it takes, or `face` where it takes none.
+    pub stands: Face,
+}
+
+/// What a writer needs to know of the fonts that it is lent. A struct cannot hold a reference, so it
+/// cannot look into them while `ml_scene::play` runs.
+pub struct Shelf {
+    /// One for each font.
+    pub cuts: Vec<Cut>,
+    /// For each text face in the order of `Face`, 1 + the number of the font that takes its place,
+    /// or 0.
+    pub instead: [u16; 12],
+}
+
+/// Fonts that `ml_typeface_load::relate` has made relatives are one family.
+pub fn shelf(fonts: &[Loaded]) -> Result<Shelf, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.cuts.len() == fonts.len() && (fonts.len() == 0 ==> s.instead[0] == 0),
+        Err(_) => true,
+    };
+
+example shelf([]) == Ok(Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });
+example shelf([]) != Ok(Shelf { cuts: [], instead: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });
+
+/// How to set text in `font`, or `None` for a font that is not on the shelf.
+pub fn cut_of(s: &Shelf, font: Font) -> Option<Cut>
+    ensures match font {
+        Font::Standard(_) => true,
+        Font::Loaded(k) => k >= s.cuts.len() ==> result == None,
+    };
+
+example cut_of(
+    Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    Font::Loaded(0),
+) == None;
+example cut_of(
+    Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    Font::Loaded(0),
+) != Some(Cut { family: 1, face: Face::Helvetica, stands: Face::Helvetica });
+
+/// The macro of a family, `\makotofontA` for 1, `\makotofontB` for 2 and `\makotofontAA` for 27.
+pub fn put_macro(b: &mut Buffer, family: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_macro(
+    Buffer { data: [], full: false } => Buffer {
+        data: [92, 109, 97, 107, 111, 116, 111, 102, 111, 110, 116, 65],
+        full: false,
+    },
+    1,
+);
+example put_macro(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    1,
+) forbids ();
+
+/// What a figure says about the families that `used` holds, the first of which is family 1: their
+/// names, and a macro for each that the document does not define.
+pub fn put_families(b: &mut Buffer, fonts: &[Loaded], s: &Shelf, used: &[bool])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_families(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    [],
+    Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    [],
+);
+example put_families(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [],
+    Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    [],
+) forbids ();
+
+/// The lines for a preamble that define the macros of all families with `fontspec`.
+pub fn put_definitions(b: &mut Buffer, fonts: &[Loaded], s: &Shelf)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_definitions(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    [],
+    Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+);
+example put_definitions(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [],
+    Shelf { cuts: [], instead: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+) forbids ();

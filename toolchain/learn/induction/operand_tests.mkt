@@ -1,0 +1,133 @@
+// Stored Core omits no operand tags. These fragments keep the executable
+// statements and local declarations, leaving out spans and source names.
+fn put(doc: &mut Vec<u8>, text: &[u8]) uses alloc {
+    assert std::bytes::append(&mut doc,&text);
+}
+
+fn literal(doc: &mut Vec<u8>, value: u64) uses alloc {
+    put(&mut doc,b"{\"Const\":{\"Int\":{\"ty\":\"U64\",\"value\":\"");
+    assert std::bytes::append_decimal(&mut doc,value);
+    put(&mut doc,b"\"}}}");
+}
+
+fn compare(doc: &mut Vec<u8>, value: u64) uses alloc {
+    put(&mut doc,b"{\"kind\":{\"Let\":{\"dst\":3,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Eq\",\"rhs\":");
+    literal(&mut doc,value);
+    put(&mut doc,b"}}}}}");
+}
+
+fn compare_temp(doc: &mut Vec<u8>) uses alloc {
+    put(&mut doc,b"{\"kind\":{\"Let\":{\"dst\":3,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Eq\",\"rhs\":{\"Copy\":2}}}}}}");
+}
+
+fn locals(doc: &mut Vec<u8>) uses alloc {
+    put(&mut doc,b"],\"locals\":[");
+    for i in 0usize..3 {
+        put(&mut doc,b"{\"ghost\":false,\"mutable\":false,\"ty\":{\"Int\":\"U64\"}},");
+    }
+    put(&mut doc,b"{\"ghost\":false,\"mutable\":false,\"ty\":\"Bool\"}]}");
+}
+
+#[test]
+fn nested_comparisons_follow_constants_and_ignore_return_literals() uses alloc {
+    let mut doc: Vec<u8> = vec_new();
+    put(&mut doc,b"{\"fns\":[{\"body\":[");
+    compare(&mut doc,11);
+    locals(&mut doc);
+    put(&mut doc,b",{\"body\":[{\"kind\":{\"Let\":{\"dst\":1,\"rv\":{\"Use\":");
+    literal(&mut doc,u64::MAX);
+    // Canonical key order puts else first. Execution visits then first.
+    put(&mut doc,b"}}}},{\"kind\":{\"If\":{\"cond\":{\"Copy\":3},\"else_block\":[");
+    compare(&mut doc,u64::MAX);
+    put(&mut doc,b",");
+    compare(&mut doc,u64::MAX);
+    put(&mut doc,b"],\"then_block\":[");
+    put(&mut doc,b"{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Cast\":{\"arg\":{\"Copy\":1},\"to\":\"U32\",\"wrapping\":true}}}}},");
+    compare_temp(&mut doc);
+    put(&mut doc,b",{\"kind\":{\"Return\":{\"value\":");
+    literal(&mut doc,42);
+    put(&mut doc,b"}}}]}}}");
+    locals(&mut doc);
+    put(&mut doc,b"]}");
+    assert std::json::end(&doc,0) == doc.len();
+    let mut out = [0u64;32];
+    assert operands::values(&doc,1,&mut out) == Some(2usize);
+    assert out[0] == 4294967295 && out[1] == u64::MAX;
+    assert operands::values(&doc,0,&mut out) == Some(1usize) && out[0] == 11;
+}
+
+#[test]
+fn branch_temporaries_do_not_escape_into_siblings_or_the_join() uses alloc {
+    let mut doc: Vec<u8> = vec_new();
+    put(&mut doc,b"{\"fns\":[{\"body\":[{\"kind\":{\"If\":{\"cond\":{\"Copy\":3},\"else_block\":[");
+    // A leaked binding from then would contribute 17 here.
+    compare_temp(&mut doc);
+    put(&mut doc,b",");
+    compare(&mut doc,41);
+    put(&mut doc,b",{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Use\":");
+    literal(&mut doc,19);
+    put(&mut doc,b"}}}}],\"then_block\":[{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Use\":");
+    literal(&mut doc,17);
+    put(&mut doc,b"}}}},");
+    compare(&mut doc,23);
+    put(&mut doc,b"]}}},");
+    // Neither branch establishes a constant at the join.
+    compare_temp(&mut doc);
+    put(&mut doc,b",");
+    compare(&mut doc,67);
+    locals(&mut doc);
+    put(&mut doc,b"]}");
+    assert std::json::end(&doc,0) == doc.len();
+    let mut out = [0u64;32];
+    assert operands::values(&doc,0,&mut out) == Some(3usize);
+    assert out[0] == 23 && out[1] == 41 && out[2] == 67;
+}
+
+#[test]
+fn comparison_values_are_bounded_in_first_occurrence_order() uses alloc {
+    let mut doc: Vec<u8> = vec_new();
+    put(&mut doc,b"{\"fns\":[{\"body\":[");
+    for i in 0usize..128 {
+        if i > 0 { put(&mut doc,b","); }
+        compare(&mut doc,127-(i as u64));
+    }
+    locals(&mut doc);
+    put(&mut doc,b"]}");
+    assert std::json::end(&doc,0) == doc.len();
+    let mut out = [0u64;32];
+    assert operands::values(&doc,0,&mut out) == Some(32usize);
+    for i in 0usize..32 { assert out[i] == 127-(i as u64); }
+}
+
+#[test]
+fn only_constant_unsigned_expressions_supply_comparison_operands() uses alloc {
+    let mut doc: Vec<u8> = vec_new();
+    put(&mut doc,b"{\"fns\":[{\"body\":[");
+    // The loop head comes first. The body computes 255 +% 2 as a byte.
+    put(&mut doc,b"{\"kind\":{\"While\":{\"body\":[");
+    put(&mut doc,b"{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Binary\":{\"lhs\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"255\"}}},\"op\":\"AddWrap\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"2\"}}}}}}}},");
+    compare_temp(&mut doc);
+    put(&mut doc,b"],\"head\":[");
+    compare(&mut doc,9);
+    put(&mut doc,b"]}}},");
+    // The checked sum overflows. Ignore signed and wide operands
+    // and the comparison inside the ghost block.
+    put(&mut doc,b"{\"kind\":{\"Let\":{\"dst\":2,\"rv\":{\"Binary\":{\"lhs\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"255\"}}},\"op\":\"Add\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"2\"}}}}}}}},");
+    compare_temp(&mut doc);
+    put(&mut doc,b",{\"kind\":{\"Let\":{\"dst\":3,\"rv\":{\"Binary\":{\"lhs\":{\"Const\":{\"Int\":{\"ty\":\"I64\",\"value\":\"7\"}}},\"op\":\"Ge\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"U128\",\"value\":\"8\"}}}}}}}},");
+    put(&mut doc,b"{\"kind\":{\"Ghost\":[");
+    compare(&mut doc,11);
+    put(&mut doc,b"]}},{\"kind\":{\"Switch\":{\"arms\":[{\"body\":[");
+    compare(&mut doc,17);
+    put(&mut doc,b"],\"pattern\":{\"Int\":\"13\"}}],\"scrutinee\":{\"Copy\":0}}}}");
+    locals(&mut doc);
+    put(&mut doc,b"]}");
+    let mut out = [0u64;33];
+    out[4] = 81;
+    assert operands::values(&doc,0,&mut out) == Some(4usize);
+    assert out[0] == 9 && out[1] == 1 && out[2] == 13 && out[3] == 17 && out[4] == 81;
+    assert operands::values(&doc,2,&mut out) == None;
+    assert operands::values(&doc,0,&mut out[0..31]) == None;
+    assert operands::values(&doc[0..doc.len()-1],0,&mut out) == None;
+    assert out[0] == 9 && out[4] == 81;
+}

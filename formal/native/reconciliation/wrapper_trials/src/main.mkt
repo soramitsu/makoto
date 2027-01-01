@@ -20,6 +20,7 @@ use std::json_order::sorted_ascii;
 use std::json_text::indented;
 use std::json_value::same_encoded;
 use std::json_value::string;
+use std::path::is_normal_relative;
 use std::path::join;
 use std::sha256::hex;
 use std::source_text::replace_first;
@@ -48,8 +49,8 @@ fn file(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
 }
 
 fn member(folder: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses fs, alloc {
-    if name.len() == 0 || equal(&name,b".") || equal(&name,b"..") ||
-       find(&name,b"/",0) < name.len() || find(&name,b"\\",0) < name.len() ||
+    // Reader sources are in subdirectories of the native packets.
+    if !is_normal_relative(&name) || find(&name,b"\\",0) < name.len() ||
        find(&name,b"\0",0) < name.len() { return None; }
     let full = path(&folder,&name)?;
     let obs = match digest(&full,u64::MAX) {
@@ -113,6 +114,42 @@ fn has_native(packet: &Probe) -> bool {
     get(&packet.files,b"wrapper_repair.lean.in") != None
 }
 
+// The scripts and reader sources of a packet from the native driver.
+fn reader(name: &[u8]) -> bool {
+    ends_with(&name,b".sh") || starts_with(&name,b"step_control/") ||
+    starts_with(&name,b"top_probes/") || starts_with(&name,b"wrapper_repair/")
+}
+
+fn readers(packet: &Probe) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..packet.files.keys.len() {
+        if i < packet.files.keys.len() && n <= i {
+            let start = packet.files.keys[i].start;
+            let end = packet.files.keys[i].end;
+            if start <= end && end <= packet.files.names.len() && reader(&packet.files.names[start..end]) { n += 1; }
+        }
+    }
+    n
+}
+
+fn drivers(a: &Probe, b: &Probe) -> Option<()> {
+    if get(&b.files,b"top_native.py") != None || get(&a.files,b"top_control.py") != None ||
+       get(&b.files,b"top_control.py") != None || has_native(&a) || has_native(&b) { return None; }
+    common(&a,&b,b"top_control.sh",true)?;
+    common(&a,&b,b"step_control/src/main.mkt",true)?;
+    common(&a,&b,b"top_probes/src/main.mkt",true)?;
+    common(&a,&b,b"wrapper_repair/src/main.mkt",true)?;
+    if readers(&a) != readers(&b) { return None; }
+    for i in 0usize..a.files.keys.len() {
+        if i >= a.files.keys.len() { return None; }
+        let start = a.files.keys[i].start;
+        let end = a.files.keys[i].end;
+        if start > end || end > a.files.names.len() { return None; }
+        if reader(&a.files.names[start..end]) { common(&a,&b,&a.files.names[start..end],true)?; }
+    }
+    Some(())
+}
+
 fn context(a: &Probe, b: &Probe) -> Option<()> {
     common(&a,&b,b"sources",false)?;
     common(&a,&b,b"instructions",false)?;
@@ -126,8 +163,11 @@ fn context(a: &Probe, b: &Probe) -> Option<()> {
     common(&a,&b,b"TopControl.lean",true)?;
     common(&a,&b,b"TopPaths.lean",true)?;
     common(&a,&b,b"top_probe.h",true)?;
-    // Historical packets bind the single reader. Current packets bind
-    // the host and both sets of native inputs. Reject mixed generations.
+    // Historical packets bind the single reader. Later packets bind the
+    // Python host and both sets of native inputs, or the native driver
+    // with all its sources. Reject mixed generations.
+    if get(&a.files,b"top_control.sh") != None { drivers(&a,&b)?; return common(&a,&b,b"controls.json",true); }
+    if get(&b.files,b"top_control.sh") != None { return None; }
     match get(&a.files,b"top_native.py") {
         Some(_) => {
             common(&a,&b,b"top_native.py",true)?;

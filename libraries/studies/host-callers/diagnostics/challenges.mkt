@@ -1,0 +1,113 @@
+// Check Ed25519 challenge ranges and hash streams on both sides of the last
+// block. Both the client and the peer link these modules.
+// packages: ed25519_dalek iroha_data_model blake3
+// public: ed25519_dalek::challenge_range
+// append: blake3 blake3_access
+// append: keyed_lookup keyed_lookup_access
+// append: keyed_schema keyed_schema_access
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+struct Totals {
+    challenge: Calls,
+    feed: Calls,
+    number: Calls,
+    absorb: Calls,
+    word: Calls,
+}
+
+fn exhaustion(t: &mut Totals) {
+    let full = blake3::near_end(0, 0);
+    let text = b"ab";
+    let starts: [usize; 4] = [0, 0, 1, 2];
+    let ends: [usize; 4] = [0, 2, 0, 2];
+    for i in 0usize..4 {
+        let same = starts[i] == ends[i];
+        probe::record(&mut t.feed, keyed_lookup::feed_is(full, &text, starts[i], ends[i], same, &full));
+        probe::record(&mut t.absorb, keyed_schema::absorb_is(full, &text, starts[i], ends[i], same, &full));
+    }
+    probe::record(&mut t.number, keyed_lookup::number_is(full, 42, 0, true, &full));
+    probe::record(&mut t.number, keyed_lookup::number_is(full, 42, 1, false, &full));
+    probe::record(&mut t.number, keyed_lookup::number_is(full, 42, 8, false, &full));
+    probe::record(&mut t.word, keyed_schema::word_is(full, 0, false, &full));
+    probe::record(&mut t.word, keyed_schema::word_is(full, 4294967295, false, &full));
+    // With one byte left, the first byte fits. A second push must fail and
+    // leave only that prefix in the stream, which the caller discards.
+    let last = blake3::near_end(1, 0);
+    let done = blake3::near_end(0, 1627389952);
+    for end in 1usize..3 {
+        let ok = end == 1;
+        probe::record(&mut t.feed, keyed_lookup::feed_is(last, &text, 0, end, ok, &done));
+        probe::record(&mut t.absorb, keyed_schema::absorb_is(last, &text, 0, end, ok, &done));
+        // 0x6261 also begins with 'a' in little-endian order.
+        probe::record(&mut t.number, keyed_lookup::number_is(last, 0x6261, end, ok, &done));
+    }
+    probe::record(&mut t.word, keyed_schema::word_is(last, 0x64636261, false, &done));
+}
+
+fn padded(before: &[u8], data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &before);
+    put(&mut out, &data);
+    put(&mut out, b"\xaa\xaa");
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn challenge(t: &mut Totals, c: &mut Cases) uses alloc {
+    let first = probe::octets(&mut c);
+    let second = probe::octets(&mut c);
+    let body = probe::octets(&mut c);
+    let expected = probe::octets(&mut c);
+    if first.len() != 32 || second.len() != 32 || expected.len() != 64 || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut r = [0u8; 32];
+    let mut key = [0u8; 32];
+    for i in 0usize..32 {
+        r[i] = first[i];
+        key[i] = second[i];
+    }
+    for i in 0usize..2 {
+        let start = 7 * i;
+        let before = b"\x55\x55\x55\x55\x55\x55\x55";
+        let data = padded(&before[0..start], &body);
+        if data.len() != start + body.len() + 2 { probe::refuse(&mut c); return; }
+        let found = ed25519_dalek::challenge_range(&r, &key, &data, start, start + body.len());
+        let same = match found { Some(d) => equal(&d, &expected), None => false };
+        probe::record(&mut t.challenge, same);
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        challenge: probe::calls(), feed: probe::calls(), number: probe::calls(),
+        absorb: probe::calls(), word: probe::calls(),
+    };
+    exhaustion(&mut t);
+    let mut cases = probe::cases(32768);
+    let mut lines: usize = 0;
+    while probe::more(&cases) {
+        let kind = probe::token(&mut cases);
+        if !equal(&kind, b"challenge") { probe::refuse(&mut cases); }
+        challenge(&mut t, &mut cases);
+        lines += 1;
+    }
+    if lines != 13 { probe::refuse(&mut cases); }
+    let a = probe::report(&t.challenge, b"ed25519_dalek::challenge_range");
+    let b = probe::report(&t.feed, b"keyed_lookup::feed");
+    let c = probe::report(&t.number, b"keyed_lookup::number");
+    let d = probe::report(&t.absorb, b"keyed_schema::absorb");
+    let e = probe::report(&t.word, b"keyed_schema::hash_word");
+    probe::status(&cases, a && b && c && d && e)
+}

@@ -1,0 +1,977 @@
+use learn_failure::{cloned, made, plain, put, refuse};
+use learn_induction_operators::{
+    BINARY,
+    BinOp,
+    IntTy,
+    UNARY,
+    UnOp,
+    integer,
+    is_comparison,
+    is_shift,
+};
+use learn_induction_program::{Op, apply};
+use learn_interventions::limit;
+use learn_interventions_index::Index;
+use ml_set::Slot;
+
+/// Core shift counts are u32 even when all data words are narrower.
+const COUNT: u32 = 32;
+/// A search ends by an answer or by its budget long before this size.
+const SIZES: usize = 16777219;
+
+/// A `Step` without its own vector. `n` says how many of the arguments it has.
+#[derive(Copy)]
+struct Node {
+    op: Op,
+    width: u32,
+    n: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+}
+
+/// The classes found so far. Class `i` is `code[i]`, the first instruction with its behavior,
+/// and sequence `i` of `index` is that behavior: the width, one bit for each example that has a
+/// value, and then the values.
+struct Bank {
+    learned: bool,
+    root_cost: usize,
+    residuals: bool,
+    exhausted: bool,
+    fields: usize,
+    output: u32,
+    cells: Vec<u64>,
+    answers: Vec<u64>,
+    fuel: usize,
+    candidates: usize,
+    index: Index,
+    code: Vec<Node>,
+    /// The behavior of the instruction under test.
+    key: Vec<u64>,
+    /// Where the classes of each syntax size begin and end in `code`.
+    begins: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+/// The number of words with one bit for each of `count` examples.
+fn marks(count: usize) -> usize
+    ensures result <= count / 64 + 1
+{
+    count / 64 + 1
+}
+
+/// The value of a class on example `k`, where `at` is the place of its marks in `words`.
+fn stored(words: &[u64], at: usize, count: usize, k: usize) -> Option<u64> {
+    let mark: usize = at +% (k / 64);
+    let place: usize = at +% marks(count) +% k;
+    if mark >= words.len() || place >= words.len() {
+        return None;
+    }
+    if (words[mark] >> ((k % 64) as u32)) & 1 == 0 {
+        return None;
+    }
+    Some(words[place])
+}
+
+/// Where the marks of class `i` are.
+fn place(i: usize, count: usize) -> usize {
+    i *% (1 +% marks(count) +% count) +% 1
+}
+
+/// Record a value in the behavior under test.
+fn record(key: &mut [u64], count: usize, k: usize, v: Option<u64>) {
+    match v {
+        Some(x) => {
+            let mark: usize = 1 +% (k / 64);
+            let place: usize = 1 +% marks(count) +% k;
+            if mark < key.len() && place < key.len() {
+                key[mark] = key[mark] | (1 <<% ((k % 64) as u32));
+                key[place] = x;
+            }
+        }
+        None => {}
+    }
+}
+
+/// Compute the behavior of `node` in `key`. The result says whether it has every answer.
+fn behave(
+    node: &Node,
+    fields: usize,
+    cells: &[u64],
+    answers: &[u64],
+    words: &[u64],
+    key: &mut [u64],
+) -> bool {
+    let count: usize = answers.len();
+    let a: usize = place(node.a, count);
+    let b: usize = place(node.b, count);
+    let c: usize = place(node.c, count);
+    let mut exact = true;
+    for k in 0..count {
+        let v = match node.op {
+            Op::Field(j) => field(&cells, k *% fields +% j, node.width),
+            _ => apply(
+                node.op,
+                node.width,
+                used(node.n > 0, &words, a, count, k),
+                used(node.n > 1, &words, b, count, k),
+                used(node.n > 2, &words, c, count, k),
+            ),
+        };
+        if v != Some(answers[k]) {
+            exact = false;
+        }
+        record(&mut key, count, k, v);
+    }
+    exact
+}
+
+fn used(yes: bool, words: &[u64], at: usize, count: usize, k: usize) -> Option<u64> {
+    if yes { stored(&words, at, count, k) } else { None }
+}
+
+fn field(cells: &[u64], at: usize, width: u32) -> Option<u64> {
+    if at >= cells.len() || cells[at] > limit(width) {
+        return None;
+    }
+    Some(cells[at])
+}
+
+fn clear(key: &mut [u64], width: u32) {
+    for i in 0..key.len() {
+        key[i] = 0;
+    }
+    if key.len() > 0 {
+        key[0] = width as u64;
+    }
+}
+
+/// Which arms of a conditional a class can be, given the values of the guard: 1 when it has
+/// the answers where the guard is false, and 2 where it is true.
+fn sides(words: &[u64], guard: usize, branch: usize, answers: &[u64]) -> u8 {
+    let count: usize = answers.len();
+    let g: usize = place(guard, count);
+    let b: usize = place(branch, count);
+    let mut no = true;
+    let mut yes = true;
+    for k in 0..count {
+        if stored(&words, b, count, k) != Some(answers[k]) {
+            if stored(&words, g, count, k) == Some(1) {
+                yes = false;
+            } else {
+                no = false;
+            }
+            if !yes && !no {
+                return 0;
+            }
+        }
+    }
+    if yes && no {
+        return 3;
+    }
+    if yes { 2 } else { 1 }
+}
+
+/// Whether a class has a value on every example.
+fn total(words: &[u64], class: usize, count: usize) -> bool {
+    let at: usize = place(class, count);
+    for k in 0..count {
+        if stored(&words, at, count, k) == None {
+            return false;
+        }
+    }
+    true
+}
+
+fn leaf(op: Op, width: u32) -> Node {
+    Node { op: op, width: width, n: 0, a: 0, b: 0, c: 0 }
+}
+
+impl Bank {
+    fn accept(&self, op: Op, input: u32, output: u32) -> bool {
+        !self.learned || self.root_cost == cost(op, input, output)
+    }
+
+    // For a reversible final integer operation, look up the signature
+    // required of the other argument on the entire panel.
+    fn inverse(&mut self, begin: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        let ty = match integer(self.output) {
+            Some(t) => t,
+            None => {
+                return Err(plain(Error::Domain));
+            }
+        };
+        let mask = limit(self.output);
+        let count = self.answers.len();
+        if begin > self.code.len() {
+            return Err(plain(Error::Shape));
+        }
+        for i in begin..self.code.len() {
+            if self.width(i) != self.output {
+                continue;
+            }
+            for k in 0..4usize {
+                self.spend(count)?;
+                let full = needed(
+                    &self.index.words,
+                    i,
+                    &self.answers,
+                    self.output,
+                    mask,
+                    k,
+                    &mut self.key,
+                );
+                if !full {
+                    break;
+                }
+                match self.index.find(&self.key) {
+                    Some(j) => {
+                        let op = if k == 0 {
+                            BinOp::AddWrap
+                        } else if k == 1 {
+                            BinOp::BitXor
+                        } else {
+                            BinOp::SubWrap
+                        };
+                        let first = if k == 3 { j } else { i };
+                        let second = if k == 3 { i } else { j };
+                        let width = self.output;
+                        return self.insert(
+                            Node {
+                                op: Op::Binary(op, ty),
+                                width: width,
+                                n: 2,
+                                a: first,
+                                b: second,
+                                c: 0,
+                            },
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn spend(&mut self, n: usize) -> Result<(), Failure>
+        uses alloc
+    {
+        if n > self.fuel {
+            self.exhausted = true;
+            return Err(refuse(Error::Limit, "program induction exhausted its work budget"));
+        }
+        self.fuel = self.fuel - n;
+        Ok(())
+    }
+
+    fn width(&self, i: usize) -> u32 {
+        if i < self.code.len() { self.code[i].width } else { 0 }
+    }
+
+    /// Try one instruction. The result is true when it has every answer. It is then the last
+    /// class of the bank.
+    fn insert(&mut self, node: Node) -> Result<bool, Failure>
+        uses alloc
+    {
+        let count: usize = self.answers.len();
+        self.spend(count)?;
+        self.candidates = self.candidates +% 1;
+        clear(&mut self.key, node.width);
+        let exact = behave(
+            &node,
+            self.fields,
+            &self.cells,
+            &self.answers,
+            &self.index.words,
+            &mut self.key,
+        );
+        let fresh = self.enter(count)?;
+        if !fresh {
+            return Ok(false);
+        }
+        put(&mut self.code, node)?;
+        Ok(exact && node.width == self.output)
+    }
+
+    /// Whether the behavior under test is new. It is then numbered.
+    fn enter(&mut self, count: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        let slot = self.index.insert(&self.key)?;
+        match slot {
+            Slot::Found(_) => Ok(false),
+            Slot::Added(id) => {
+                if id >= 262144 || (count > 0 && id >= 4194304 / count) {
+                    return Err(
+                        refuse(Error::Limit, "program induction exceeded its class storage budget"),
+                    );
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Look up a final conditional by matching the requested observations on the two subsets
+    /// that a guard induces. This shortcut avoids materializing the Cartesian product of both
+    /// arms. Conditionals can also occur inside larger expressions through the ordinary
+    /// enumeration below.
+    fn join(&mut self) -> Result<bool, Failure>
+        uses alloc
+    {
+        for guard in 0..self.code.len() {
+            if self.width(guard) == 1 && total(&self.index.words, guard, self.answers.len()) {
+                let arms = self.arms(guard)?;
+                match arms {
+                    Some(node) => {
+                        return self.insert(node);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first class for each arm of a conditional on `guard`, when both exist.
+    fn arms(&mut self, guard: usize) -> Result<Option<Node>, Failure>
+        uses alloc
+    {
+        let count: usize = self.answers.len();
+        let none: usize = self.code.len();
+        let mut no: usize = none;
+        let mut yes: usize = none;
+        for branch in 0..none {
+            self.spend(1)?;
+            if self.width(branch) == self.output {
+                self.spend(count)?;
+                let fits: u8 = sides(&self.index.words, guard, branch, &self.answers);
+                if no == none && fits & 1 != 0 {
+                    no = branch;
+                }
+                if yes == none && fits & 2 != 0 {
+                    yes = branch;
+                }
+                if no != none && yes != none {
+                    let width: u32 = self.output;
+                    return Ok(
+                        Some(Node { op: Op::If, width: width, n: 3, a: guard, b: yes, c: no }),
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Close the layer of the classes that were found from `begin` on.
+    fn close(&mut self, begin: usize) -> Result<(), Failure>
+        uses alloc
+    {
+        let end: usize = self.code.len();
+        put(&mut self.begins, begin)?;
+        put(&mut self.ends, end)
+    }
+
+    fn first(&self, size: usize) -> usize {
+        if size < self.begins.len() { self.begins[size] } else { 0 }
+    }
+
+    /// The end of a layer, which is never before its beginning.
+    fn last(&self, size: usize, first: usize) -> usize
+        ensures result >= first
+    {
+        if size < self.ends.len() && self.ends[size] >= first { self.ends[size] } else { first }
+    }
+
+    /// Find a program. It is the last class of the bank.
+    fn grow(&mut self, types: &[u32], shifts: &[u32]) -> Result<(), Failure>
+        uses alloc
+    {
+        let words = widths(&types, self.output)?;
+        // Nothing has size 0.
+        self.close(0)?;
+        let seeded = self.seed(&types, &words)?;
+        if seeded {
+            return Ok(());
+        }
+        self.close(0)?;
+        if self.residuals {
+            for k in 0..shifts.len() {
+                let done = self.insert(leaf(Op::Literal(shifts[k] as u64), COUNT))?;
+                if done {
+                    return Ok(());
+                }
+            }
+        }
+        let joined = self.join()?;
+        if joined {
+            return Ok(());
+        }
+        for size in 2..SIZES {
+            let found = self.layer(size, &words)?;
+            if found {
+                return Ok(());
+            }
+            self.spend(size)?;
+        }
+        Err(plain(Error::Limit))
+    }
+
+    /// Use one representative for each typed behavior, in increasing syntax size. Only the small
+    /// literal seeds are supplied. Larger constants can be constructed, or observed directly for
+    /// a constant function.
+    fn seed(&mut self, types: &[u32], words: &[u32]) -> Result<bool, Failure>
+        uses alloc
+    {
+        for i in 0..types.len() {
+            let found = self.insert(leaf(Op::Field(i), types[i]))?;
+            if found {
+                return Ok(true);
+            }
+        }
+        if types.len() == 0 {
+            return self.constant();
+        }
+        for i in 0..words.len() {
+            for x in 0..2u64 {
+                let found = self.insert(leaf(Op::Literal(x), words[i]))?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Without a field, the answer can only be a constant.
+    fn constant(&mut self) -> Result<bool, Failure>
+        uses alloc
+    {
+        let width: u32 = self.output;
+        if self.answers.len() > 0 {
+            let value: u64 = self.answers[0];
+            let found = self.insert(leaf(Op::Literal(value), width))?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Err(refuse(Error::Domain, "no distinguishing input field"))
+    }
+
+    // Only previously completed layers provide operands. A learned root
+    // costs one for a primitive seen in the corpus and two otherwise.
+    fn layer(&mut self, size: usize, words: &[u32]) -> Result<bool, Failure>
+        uses alloc
+        requires 2 <= size
+    {
+        let begin: usize = self.code.len();
+        let groups: usize = if self.learned && size > 2 { 2 } else { 1 };
+        for cost in 1..groups + 1 {
+            if cost >= size {
+                break;
+            }
+            self.root_cost = cost;
+            let layer = size - cost + 1;
+            let one = self.single(layer, &words)?;
+            if one {
+                return Ok(true);
+            }
+            let two = self.pairs(layer)?;
+            if two {
+                return Ok(true);
+            }
+            let three = self.choices(layer)?;
+            if three {
+                return Ok(true);
+            }
+        }
+        self.close(begin)?;
+        let found = self.join()?;
+        if found || !self.residuals || size < 3 {
+            return Ok(found);
+        }
+        self.inverse(begin)
+    }
+
+    fn single(&mut self, size: usize, words: &[u32]) -> Result<bool, Failure>
+        uses alloc
+        requires 2 <= size
+    {
+        let lo: usize = self.first(size - 1);
+        let hi: usize = self.last(size - 1, lo);
+        for i in lo..hi {
+            let negated = self.negate(i)?;
+            if negated {
+                return Ok(true);
+            }
+            let converted = self.convert(i, &words)?;
+            if converted {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn negate(&mut self, i: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        let width: u32 = self.width(i);
+        for k in 0..3usize {
+            let op: UnOp = UNARY[k];
+            let valid = match op {
+                UnOp::Not => width == 1,
+                UnOp::BitNot => width != 1,
+                UnOp::Neg => false,
+            };
+            if valid && self.accept(Op::Unary(op), width, width) {
+                let found = self.insert(
+                    Node { op: Op::Unary(op), width: width, n: 1, a: i, b: 0, c: 0 },
+                )?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn convert(&mut self, i: usize, words: &[u32]) -> Result<bool, Failure>
+        uses alloc
+    {
+        let width: u32 = self.width(i);
+        for k in 0..words.len() {
+            let to: u32 = words[k];
+            if width != 1 && to != 1 && to != width {
+                for wrapping in 0..2u8 {
+                    let op = Op::Cast { wrapping: wrapping == 1 };
+                    if !self.accept(op, width, to) {
+                        continue;
+                    }
+                    let found = self.insert(Node { op: op, width: to, n: 1, a: i, b: 0, c: 0 })?;
+                    if found {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn pairs(&mut self, size: usize) -> Result<bool, Failure>
+        uses alloc
+        requires 2 <= size
+    {
+        for a in 1..size - 1 {
+            let lo: usize = self.first(a);
+            let hi: usize = self.last(a, lo);
+            for i in lo..hi {
+                let found = self.partners(i, size - 1 - a)?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every infix instruction with left argument `i` and a right one of the given size.
+    fn partners(&mut self, i: usize, size: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        let w: u32 = self.width(i);
+        // Both equality operations on booleans have cost two. There
+        // is no pair charge for an empty binary rule group.
+        if self.learned && w == 1 && self.root_cost == 1 {
+            return Ok(false);
+        }
+        let lo: usize = self.first(size);
+        let hi: usize = self.last(size, lo);
+        for j in lo..hi {
+            self.spend(1)?;
+            let v: u32 = self.width(j);
+            if v == w || v == COUNT {
+                let found = self.combine(i, j, w, v)?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn combine(&mut self, i: usize, j: usize, w: u32, v: u32) -> Result<bool, Failure>
+        uses alloc
+    {
+        // Equality of two bools uses the same 0/1 comparison.
+        let ty: IntTy = match integer(w) {
+            Some(t) => t,
+            None => IntTy::U8,
+        };
+        for k in 0..20usize {
+            let op: BinOp = BINARY[k];
+            let right: u32 = if is_shift(op) { COUNT } else { w };
+            if v == right && (w != 1 || op == BinOp::Eq || op == BinOp::Ne) {
+                let width: u32 = if is_comparison(op) { 1 } else { w };
+                if !self.accept(Op::Binary(op, ty), w, width) {
+                    continue;
+                }
+                let found = self.insert(
+                    Node { op: Op::Binary(op, ty), width: width, n: 2, a: i, b: j, c: 0 },
+                )?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn choices(&mut self, size: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        if size < 4 {
+            return Ok(false);
+        }
+        for a in 1..size - 2 {
+            let lo: usize = self.first(a);
+            let hi: usize = self.last(a, lo);
+            for guard in lo..hi {
+                if self.width(guard) == 1 {
+                    let found = self.guarded(guard, size - 1 - a)?;
+                    if found {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every conditional on `guard` whose arms have `size` instructions in all.
+    fn guarded(&mut self, guard: usize, size: usize) -> Result<bool, Failure>
+        uses alloc
+        requires 1 <= size
+    {
+        for b in 1..size {
+            let lo: usize = self.first(b);
+            let hi: usize = self.last(b, lo);
+            for yes in lo..hi {
+                let found = self.otherwise(guard, yes, size - b)?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn otherwise(&mut self, guard: usize, yes: usize, size: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        let width: u32 = self.width(yes);
+        if !self.accept(Op::If, width, width) {
+            return Ok(false);
+        }
+        let lo: usize = self.first(size);
+        let hi: usize = self.last(size, lo);
+        for no in lo..hi {
+            self.spend(1)?;
+            if self.width(no) == width {
+                let found = self.insert(
+                    Node { op: Op::If, width: width, n: 3, a: guard, b: yes, c: no },
+                )?;
+                if found {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The widths of the fields, of a `bool`, of the answer and of a shift count, each once and in
+/// increasing order.
+fn widths(types: &[u32], output: u32) -> Result<Vec<u32>, Failure>
+    uses alloc
+{
+    let mut words: Vec<u32> = vec_new();
+    for w in 1..65u32 {
+        if w == 1 || w == output || w == COUNT || among(&types, w) {
+            put(&mut words, w)?;
+        }
+    }
+    Ok(words)
+}
+
+fn among(types: &[u32], w: u32) -> bool {
+    for i in 0..types.len() {
+        if types[i] == w {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop every unused class and renumber the shared subexpressions.
+fn finish(code: &[Node], witnesses: usize, candidates: usize) -> Result<Found, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.round.witnesses == witnesses,
+        Err(_) => true,
+    }
+{
+    let mut live = made(code.len(), false)?;
+    reach(&code, &mut live);
+    let mut ids = made(code.len(), 0usize)?;
+    let steps = gather(&code, &live, &mut ids)?;
+    let n: usize = steps.len();
+    let round = Round {
+        witnesses: witnesses,
+        candidates: candidates,
+        classes: code.len(),
+        instructions: n,
+    };
+    Ok(Found { code: steps, round: round })
+}
+
+/// Mark what the last instruction uses.
+fn reach(code: &[Node], live: &mut [bool])
+    requires live.len() == code.len()
+{
+    let n: usize = code.len();
+    if n > 0 {
+        live[n - 1] = true;
+    }
+    for k in 0..n
+        invariant live.len() == n
+    {
+        let i: usize = n - 1 - k;
+        if live[i] {
+            mark(&mut live, code[i].n > 0, code[i].a);
+            mark(&mut live, code[i].n > 1, code[i].b);
+            mark(&mut live, code[i].n > 2, code[i].c);
+        }
+    }
+}
+
+fn mark(live: &mut [bool], yes: bool, i: usize)
+    ensures live.len() == old(live).len()
+{
+    if yes && i < live.len() {
+        live[i] = true;
+    }
+}
+
+fn gather(code: &[Node], live: &[bool], ids: &mut [usize]) -> Result<Vec<Step>, Failure>
+    uses alloc
+    requires live.len() == code.len() && ids.len() == code.len()
+{
+    let mut steps: Vec<Step> = vec_new();
+    for i in 0..code.len()
+        invariant ids.len() == code.len()
+    {
+        if live[i] {
+            let args = renamed(&code[i], &ids)?;
+            ids[i] = steps.len();
+            put(&mut steps, Step { op: code[i].op, width: code[i].width, args: args })?;
+        }
+    }
+    Ok(steps)
+}
+
+fn renamed(node: &Node, ids: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut args: Vec<usize> = vec_new();
+    if node.n > 0 && node.a < ids.len() {
+        put(&mut args, ids[node.a])?;
+    }
+    if node.n > 1 && node.b < ids.len() {
+        put(&mut args, ids[node.b])?;
+    }
+    if node.n > 2 && node.c < ids.len() {
+        put(&mut args, ids[node.c])?;
+    }
+    Ok(args)
+}
+
+/// A bank without classes.
+fn bank(fields: usize, output: u32, cells: &[u64], answers: &[u64], fuel: usize) -> Result<
+    Bank,
+    Failure,
+>
+    uses alloc
+{
+    let count: usize = answers.len();
+    if count > 1048576 {
+        return Err(plain(Error::Limit));
+    }
+    Ok(
+        Bank {
+            learned: false,
+            root_cost: 1,
+            residuals: false,
+            exhausted: false,
+            fields: fields,
+            output: output,
+            cells: cloned(&cells)?,
+            answers: cloned(&answers)?,
+            fuel: fuel,
+            candidates: 0,
+            index: Index::new(),
+            code: vec_new(),
+            key: made(1 + marks(count) + count, 0u64)?,
+            begins: vec_new(),
+            ends: vec_new(),
+        },
+    )
+}
+
+pub fn solve(
+    types: &[u32],
+    output: u32,
+    cells: &[u64],
+    answers: &[u64],
+    fuel: &mut usize,
+) -> Result<Found, Failure> {
+    let mut b = bank(types.len(), output, &cells, &answers, fuel)?;
+    let no_shifts: [u32; 0] = [];
+    let found = b.grow(&types, &no_shifts);
+    fuel = b.fuel;
+    found?;
+    finish(&b.code, answers.len(), b.candidates)
+}
+
+// Each of the 46 size-solved primitive programs contains one operation.
+// Add-one smoothing makes their weights one and every other weight two.
+// A cast is a primitive only between adjacent machine widths.
+fn cost(op: Op, input: u32, output: u32) -> usize {
+    if input == 1 {
+        return 2;
+    }
+    let primitive = match op {
+        Op::Cast { wrapping } => if wrapping { input == output *% 2 } else { output == input *% 2 },
+        Op::Unary(u) => u == UnOp::BitNot,
+        Op::If => true,
+        Op::Binary(b, _) => b == BinOp::AddWrap
+            || b == BinOp::SubWrap
+            || b == BinOp::MulWrap
+            || b == BinOp::BitAnd
+            || b == BinOp::BitOr
+            || b == BinOp::BitXor
+            || b == BinOp::ShlWrap
+            || b == BinOp::Shr,
+        _ => false,
+    };
+    if primitive { 1 } else { 2 }
+}
+
+fn entry(out: &mut Buffer, input: u32, output: u32, op: Op)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    let weight = cost(op, input, output);
+    if weight < 2 {
+        out.uint(input as u64);
+        out.byte(32);
+        out.uint(output as u64);
+        out.byte(32);
+        op.name(&mut out);
+        out.byte(32);
+        out.uint(weight as u64);
+        out.byte(10);
+    }
+}
+
+pub fn put_costs(out: &mut Buffer) {
+    if out.full {
+        return;
+    }
+    out.text("induction-costs/1 smoothing=1 seed=1 unseen=2\n");
+    let words: [u32; 4] = [8, 16, 32, 64];
+    for i in 0..4usize
+        invariant out.data.len() >= old(out).data.len()
+    {
+        let w = words[i];
+        let ty = match integer(w) {
+            Some(t) => t,
+            None => {
+                out.full = true;
+                return;
+            }
+        };
+        if w > 8 {
+            entry(&mut out, w, w / 2, Op::Cast { wrapping: true });
+        }
+        entry(&mut out, w, w, Op::Unary(UnOp::BitNot));
+        entry(&mut out, w, w, Op::Binary(BinOp::BitAnd, ty));
+        entry(&mut out, w, w, Op::Binary(BinOp::MulWrap, ty));
+        entry(&mut out, w, w, Op::Binary(BinOp::AddWrap, ty));
+        entry(&mut out, w, w, Op::Binary(BinOp::SubWrap, ty));
+        entry(&mut out, w, w, Op::Binary(BinOp::ShlWrap, ty));
+        entry(&mut out, w, w, Op::Binary(BinOp::Shr, ty));
+        entry(&mut out, w, w, Op::Binary(BinOp::BitXor, ty));
+        entry(&mut out, w, w, Op::If);
+        entry(&mut out, w, w, Op::Binary(BinOp::BitOr, ty));
+        if w < 64 {
+            entry(&mut out, w, w * 2, Op::Cast { wrapping: false });
+        }
+    }
+}
+
+fn needed(
+    words: &[u64],
+    i: usize,
+    answers: &[u64],
+    width: u32,
+    mask: u64,
+    op: usize,
+    key: &mut [u64],
+) -> bool {
+    clear(&mut key, width);
+    let at = place(i, answers.len());
+    for j in 0..answers.len() {
+        let x = match stored(&words, at, answers.len(), j) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let y = answers[j];
+        let other = if op == 0 {
+            y -% x
+        } else if op == 1 {
+            y ^ x
+        } else if op == 2 {
+            x -% y
+        } else {
+            y +% x
+        };
+        record(&mut key, answers.len(), j, Some(other & mask));
+    }
+    true
+}
+
+pub fn attempt(
+    types: &[u32],
+    output: u32,
+    cells: &[u64],
+    answers: &[u64],
+    learned: bool,
+    residuals: bool,
+    shifts: &[u32],
+    meter: &mut Meter,
+) -> Result<Found, Failure> {
+    let mut b = bank(types.len(), output, &cells, &answers, meter.remaining)?;
+    b.learned = learned;
+    b.residuals = residuals;
+    let result_of_search = b.grow(&types, &shifts);
+    meter.remaining = b.fuel;
+    meter.candidates = b.candidates;
+    meter.classes = b.code.len();
+    meter.exhausted = b.exhausted;
+    result_of_search?;
+    finish(&b.code, answers.len(), b.candidates)
+}

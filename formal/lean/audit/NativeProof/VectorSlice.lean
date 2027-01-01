@@ -20,7 +20,7 @@ theorem nonempty (v : Vec α) (lo hi : Int) (h : 0 ≤ lo ∧ lo < hi ∧ hi ≤
   rw [width v lo hi ⟨h.1, by omega, h.2.2⟩]
   omega
 
-/-- Lifted from the Rust term constructors by vector_slice.py. -/
+/-- Lifted from the claim template of the rule by lowering.sh vector_slice. -/
 def production (v : Vec Int) (lo hi : Int) : Prop :=
   ((0 ≤ lo) ∧ ((lo < hi) ∧ (hi ≤ len v.elems)))
 

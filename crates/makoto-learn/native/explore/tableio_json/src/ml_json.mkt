@@ -1,0 +1,599 @@
+use ml_float_parse::{Token, parse_token};
+use ml_json_names::{Names, enter, names};
+use ml_json_scan::{Piece, Walk, describe, is_wide, limits, next, skipped_mark, spot, walk};
+use ml_json_text::{put_plain, put_quoted};
+use ml_text::equal;
+use ml_vec::push;
+
+pub fn sound() -> Defect {
+    Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0 }
+}
+
+/// The place in `b` of a string between quotes in `s`, after appending it.
+fn kept(b: &mut Buffer, s: &[u8], w: &Walk) -> Span
+    uses alloc
+{
+    let from: usize = b.data.len();
+    if w.start <= w.end && w.end <= s.len() {
+        if w.escaped {
+            put_plain(&mut b, &s, w.start, w.end);
+        } else {
+            b.text(&s[w.start..w.end]);
+        }
+    }
+    Span { start: from, end: b.data.len() }
+}
+
+fn number_of(s: &[u8]) -> f64 {
+    match parse_token(&s) {
+        Ok(t) => {
+            f64_from_bits(
+                match t {
+                    Token::Integer(v) => ml_float_bits::from_int(v).bits,
+                    Token::Large(bits) => bits,
+                    Token::Float(bits) => bits,
+                },
+            )
+        }
+        Err(_) => 0.0,
+    }
+}
+
+fn is_text(t: Piece) -> bool {
+    match t {
+        Piece::Text => true,
+        _ => false,
+    }
+}
+
+/// The kind of a value by its first token.
+fn kind_of(t: Piece) -> Kind {
+    match t {
+        Piece::OpenObject => Kind::Object,
+        Piece::OpenArray => Kind::Array,
+        Piece::Text => Kind::Text,
+        Piece::Number => Kind::Number,
+        Piece::Special => Kind::Number,
+        Piece::True => Kind::True,
+        Piece::False => Kind::False,
+        _ => Kind::Null,
+    }
+}
+
+fn is_number(k: Kind) -> bool {
+    match k {
+        Kind::Number => true,
+        _ => false,
+    }
+}
+
+/// A tree under construction, and the arrays and objects that are open.
+struct Build {
+    nodes: Vec<Node>,
+    bytes: Buffer,
+    open: Vec<usize>,
+    key: Span,
+}
+
+/// Add the value whose first token is `t`.
+fn put_value(c: &mut Build, s: &[u8], w: &Walk, t: Piece) -> Result<(), Error>
+    uses alloc
+{
+    let k = kind_of(t);
+    let mut text = Span { start: 0, end: 0 };
+    let mut value: f64 = 0.0;
+    if is_text(t) || is_number(k) {
+        text = kept(&mut c.bytes, &s, &w);
+    }
+    if is_number(k) && w.start <= w.end && w.end <= s.len() {
+        value = number_of(&s[w.start..w.end]);
+    }
+    let n = Node {
+        kind: k,
+        key: c.key,
+        text: text,
+        value: value,
+        count: 0,
+        next: c.nodes.len() +% 1,
+    };
+    c.key = Span { start: 0, end: 0 };
+    let parent: usize = innermost(&c.open, c.nodes.len());
+    if parent < c.nodes.len() {
+        c.nodes[parent].count = c.nodes[parent].count +% 1;
+    }
+    push(&mut c.nodes, n)
+}
+
+/// The array or object that was opened last ends here. The result is the first value in it whose
+/// key repeats an earlier one, or 0.
+fn put_end(c: &mut Build, n: &mut Names) -> Result<usize, Error>
+    uses alloc
+{
+    if c.open.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let i: usize = c.open[c.open.len() - 1];
+    let _last = ml_vec::pop(&mut c.open);
+    if i >= c.nodes.len() {
+        return Err(Error::Shape);
+    }
+    c.nodes[i].next = c.nodes.len();
+    match c.nodes[i].kind {
+        Kind::Object => repeated(&c.nodes, &c.bytes.data, i, &mut n),
+        _ => Ok(0),
+    }
+}
+
+/// The bytes at `at`, or none.
+fn inner(s: &[u8], at: Span) -> Span
+    ensures result.start <= result.end && result.end <= s.len()
+{
+    if at.start <= at.end && at.end <= s.len() { at } else { Span { start: 0, end: 0 } }
+}
+
+fn same_key(nodes: &[Node], bytes: &[u8], i: usize, j: usize) -> bool {
+    if i >= nodes.len() || j >= nodes.len() {
+        return false;
+    }
+    let a = inner(&bytes, nodes[i].key);
+    let b = inner(&bytes, nodes[j].key);
+    equal(&bytes[a.start..a.end], &bytes[b.start..b.end])
+}
+
+/// The node behind `i` and its parts.
+fn behind(nodes: &[Node], i: usize) -> usize {
+    if i < nodes.len() { nodes[i].next } else { i }
+}
+
+/// The first value of object `i` whose key repeats an earlier one, or 0. The keys of a small
+/// object are compared with one another.
+fn repeated(nodes: &[Node], bytes: &[u8], i: usize, n: &mut Names) -> Result<usize, Error>
+    uses alloc
+{
+    let count: usize = if i < nodes.len() { nodes[i].count } else { 0 };
+    let mut a: usize = i +% 1;
+    for k in 0..count {
+        if count <= 8 {
+            let mut b: usize = i +% 1;
+            for _l in 0..k {
+                if same_key(&nodes, &bytes, a, b) {
+                    return Ok(a);
+                }
+                b = behind(&nodes, b);
+            }
+        } else if a < nodes.len() {
+            let at = inner(&bytes, nodes[a].key);
+            let e = enter(&mut n, i, &bytes[at.start..at.end])?;
+            if !e.added {
+                return Ok(a);
+            }
+        }
+        a = behind(&nodes, a);
+    }
+    Ok(0)
+}
+
+/// The position of the key of value `node`, which is found by going through the text once more.
+fn key_place(s: &[u8], node: usize, limits: Limits) -> usize {
+    let mut w = walk(skipped_mark(&s), limits);
+    let mut n: usize = 0;
+    let mut place: usize = 0;
+    for _i in 0..s.len() {
+        let t = next(&mut w, &s);
+        match t {
+            Piece::Key => {
+                if n == node {
+                    return w.start -% 1;
+                }
+                place = w.start -% 1;
+            }
+            Piece::CloseArray => {}
+            Piece::CloseObject => {}
+            Piece::End => {
+                return place;
+            }
+            Piece::Fault => {
+                return place;
+            }
+            _ => {
+                n = n +% 1;
+            }
+        }
+    }
+    place
+}
+
+fn opens(t: Piece) -> bool {
+    match t {
+        Piece::OpenObject => true,
+        Piece::OpenArray => true,
+        _ => false,
+    }
+}
+
+/// What a token means for the tree.
+#[derive(Copy)]
+enum Step {
+    More,
+    Over,
+    Fault,
+}
+
+fn step(c: &mut Build, n: &mut Names, s: &[u8], w: &mut Walk) -> Result<Step, Error>
+    uses alloc
+{
+    let t = next(&mut w, &s);
+    match t {
+        Piece::Fault => Ok(Step::Fault),
+        Piece::End => Ok(Step::Over),
+        Piece::Key => {
+            c.key = kept(&mut c.bytes, &s, &w);
+            Ok(Step::More)
+        }
+        Piece::CloseObject => {
+            let twice = put_end(&mut c, &mut n)?;
+            if twice > 0 {
+                w.wrong = Wrong::Repeated;
+                w.place = key_place(&s, twice, w.limits);
+                return Ok(Step::Fault);
+            }
+            Ok(Step::More)
+        }
+        Piece::CloseArray => {
+            let _none = put_end(&mut c, &mut n)?;
+            Ok(Step::More)
+        }
+        _ => {
+            let at: usize = c.nodes.len();
+            put_value(&mut c, &s, &w, t)?;
+            if opens(t) {
+                push(&mut c.open, at)?;
+            }
+            Ok(Step::More)
+        }
+    }
+}
+
+/// Fill in a defect.
+fn blamed(d: &mut Defect, s: &[u8], what: Wrong, position: usize) -> Error {
+    let p = spot(&s, position);
+    d.what = what;
+    d.position = position;
+    d.line = p.line;
+    d.column = p.column;
+    Error::Format(position)
+}
+
+pub fn parse(s: &[u8], limits: &Limits, d: &mut Defect) -> Result<Document, Error> {
+    if is_wide(&s) {
+        let e = blamed(&mut d, &s, Wrong::Utf16, 0);
+        return Err(e);
+    }
+    let mut w = walk(skipped_mark(&s), limits);
+    let mut n = names();
+    let mut c = Build {
+        nodes: vec_new(),
+        bytes: Buffer::new(),
+        open: vec_new(),
+        key: Span { start: 0, end: 0 },
+    };
+    let mut over = false;
+    // Every token but the last takes at least one byte.
+    for _i in 0..s.len() +% 2 {
+        let done = step(&mut c, &mut n, &s, &mut w)?;
+        match done {
+            Step::More => {}
+            Step::Over => {
+                over = true;
+                break;
+            }
+            Step::Fault => {
+                let e = blamed(&mut d, &s, w.wrong, w.place);
+                return Err(e);
+            }
+        }
+    }
+    if !over {
+        return Err(Error::Shape);
+    }
+    let nodes = mem_replace(&mut c.nodes, vec_new());
+    let bytes = mem_replace(&mut c.bytes, Buffer::new());
+    Ok(Document { nodes: nodes, bytes: bytes.finish()? })
+}
+
+pub fn read(s: &[u8]) -> Result<Document, Error> {
+    let l = limits();
+    let mut d = sound();
+    parse(&s, &l, &mut d)
+}
+
+pub fn explain(b: &mut Buffer, d: &Defect) {
+    match d.what {
+        Wrong::Nothing => {}
+        _ => {
+            b.text("line ");
+            b.uint(d.line as u64);
+            b.text(", character ");
+            b.uint(d.column as u64);
+            b.text(": ");
+            describe(&mut b, d.what);
+        }
+    }
+}
+
+pub fn kind(d: &Document, node: usize) -> Kind {
+    if node < d.nodes.len() { d.nodes[node].kind } else { Kind::Null }
+}
+
+fn count_of(d: &Document, node: usize) -> usize {
+    if node < d.nodes.len() { d.nodes[node].count } else { 0 }
+}
+
+pub fn children(d: &Document, node: usize) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    let mut at: usize = node +% 1;
+    for _k in 0..count_of(&d, node) {
+        push(&mut out, at)?;
+        at = behind(&d.nodes, at);
+    }
+    Ok(out)
+}
+
+pub fn text(d: &Document, node: usize) -> Span {
+    if node < d.nodes.len() {
+        inner(&d.bytes, d.nodes[node].text)
+    } else {
+        Span { start: 0, end: 0 }
+    }
+}
+
+pub fn key(d: &Document, node: usize) -> Span {
+    if node < d.nodes.len() {
+        inner(&d.bytes, d.nodes[node].key)
+    } else {
+        Span { start: 0, end: 0 }
+    }
+}
+
+fn is_object(d: &Document, node: usize) -> bool {
+    match kind(&d, node) {
+        Kind::Object => true,
+        _ => false,
+    }
+}
+
+pub fn member(d: &Document, node: usize, name: &[u8]) -> Option<usize> {
+    if !is_object(&d, node) {
+        return None;
+    }
+    let mut at: usize = node +% 1;
+    for _k in 0..count_of(&d, node) {
+        let k = key(&d, at);
+        if equal(&d.bytes[k.start..k.end], &name) {
+            return Some(at);
+        }
+        at = behind(&d.nodes, at);
+    }
+    None
+}
+
+pub fn item(d: &Document, node: usize, k: usize) -> Option<usize> {
+    if k >= count_of(&d, node) {
+        return None;
+    }
+    let mut at: usize = node +% 1;
+    for _i in 0..k {
+        at = behind(&d.nodes, at);
+    }
+    Some(at)
+}
+
+pub fn matches(part: &[u8], name: &[u8]) -> bool {
+    if part.len() == 0 {
+        return name.len() == 0;
+    }
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < part.len()
+        invariant i <= part.len()
+        decreases part.len() - i
+    {
+        let mut b: u8 = part[i];
+        i = i + 1;
+        if b == 126 && i < part.len() && (part[i] == 48 || part[i] == 49) {
+            b = if part[i] == 48 { 126 } else { 47 };
+            i = i + 1;
+        }
+        if j >= name.len() || name[j] != b {
+            return false;
+        }
+        j = j + 1;
+    }
+    j == name.len()
+}
+
+/// The value that one part of a path names.
+fn part_of(d: &Document, node: usize, part: &[u8]) -> Option<usize> {
+    if is_object(&d, node) {
+        let mut at: usize = node +% 1;
+        for _k in 0..count_of(&d, node) {
+            let k = key(&d, at);
+            if matches(&part, &d.bytes[k.start..k.end]) {
+                return Some(at);
+            }
+            at = behind(&d.nodes, at);
+        }
+        return None;
+    }
+    // A number of an array has no zero in front.
+    if part.len() == 0 || part.len() > 1 && part[0] == 48 {
+        return None;
+    }
+    match ml_text::parse_uint(&part) {
+        Ok(k) => if k > 0xffffffffffffff { None } else { item(&d, node, k as% usize) },
+        Err(_) => None,
+    }
+}
+
+pub fn at_path(d: &Document, node: usize, path: &[u8]) -> Option<usize> {
+    if path.len() == 0 {
+        return if node < d.nodes.len() { Some(node) } else { None };
+    }
+    if path[0] != 47 {
+        return None;
+    }
+    let mut at: usize = node;
+    let mut from: usize = 1;
+    while from <= path.len()
+        invariant from <= path.len()
+        decreases path.len() - from
+    {
+        let end: usize = ml_text::find(&path, 47, from);
+        match part_of(&d, at, &path[from..end]) {
+            Some(n) => {
+                at = n;
+            }
+            None => {
+                return None;
+            }
+        }
+        if end >= path.len() {
+            break;
+        }
+        from = end + 1;
+    }
+    Some(at)
+}
+
+pub fn integer(d: &Document, node: usize) -> Option<i64> {
+    if !is_number(kind(&d, node)) {
+        return None;
+    }
+    let at = text(&d, node);
+    match parse_token(&d.bytes[at.start..at.end]) {
+        Ok(t) => match t {
+            Token::Integer(v) => Some(v),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+pub fn real(d: &Document, node: usize) -> Option<f64> {
+    if node < d.nodes.len() && is_number(d.nodes[node].kind) {
+        return Some(d.nodes[node].value);
+    }
+    None
+}
+
+pub fn boolean(d: &Document, node: usize) -> Option<bool> {
+    match kind(&d, node) {
+        Kind::True => Some(true),
+        Kind::False => Some(false),
+        _ => None,
+    }
+}
+
+fn is_array(d: &Document, node: usize) -> bool {
+    match kind(&d, node) {
+        Kind::Array => true,
+        _ => false,
+    }
+}
+
+/// Append a line end and the spaces before a value at this depth.
+fn put_line(b: &mut Buffer, l: Layout, depth: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if l.indent > 0 {
+        b.byte(10);
+        b.repeat(32, l.indent *% depth);
+    }
+}
+
+/// Append a value that has no parts.
+fn put_simple(b: &mut Buffer, d: &Document, node: usize, ascii: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let at = text(&d, node);
+    match kind(&d, node) {
+        Kind::Null => b.text("null"),
+        Kind::False => b.text("false"),
+        Kind::True => b.text("true"),
+        Kind::Number => b.text(&d.bytes[at.start..at.end]),
+        Kind::Text => put_quoted(&mut b, &d.bytes[at.start..at.end], ascii),
+        Kind::Array => b.text("["),
+        Kind::Object => b.text("{"),
+    }
+}
+
+pub fn write(b: &mut Buffer, d: &Document, node: usize, l: Layout) {
+    let written = put_all(&mut b, &d, node, l);
+    match written {
+        Ok(_) => {}
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+/// Close every array and object in `open` that ends before node `i`.
+fn put_closed(b: &mut Buffer, d: &Document, open: &mut Vec<usize>, i: usize, l: Layout)
+    uses alloc
+{
+    let n: usize = open.len();
+    for _k in 0..n {
+        let o: usize = innermost(&open, d.nodes.len());
+        if o >= d.nodes.len() || behind(&d.nodes, o) > i {
+            return;
+        }
+        let _last = ml_vec::pop(&mut open);
+        put_line(&mut b, l, open.len());
+        b.byte(if is_object(&d, o) { 125 } else { 93 });
+    }
+}
+
+/// The last entry, or `other` when there is none.
+fn innermost(open: &[usize], other: usize) -> usize {
+    if open.len() > 0 { open[open.len() - 1] } else { other }
+}
+
+/// The nodes stand in the order in which they are written.
+fn put_all(b: &mut Buffer, d: &Document, node: usize, l: Layout) -> Result<(), Error>
+    uses alloc
+{
+    let last: usize = behind(&d.nodes, node);
+    let mut open: Vec<usize> = vec_new();
+    let mut first = true;
+    for i in node..(if last > node { last } else { node }) {
+        put_closed(&mut b, &d, &mut open, i, l);
+        if open.len() > 0 {
+            if !first {
+                b.byte(44);
+            }
+            put_line(&mut b, l, open.len());
+            if is_object(&d, innermost(&open, d.nodes.len())) {
+                let k = key(&d, i);
+                put_quoted(&mut b, &d.bytes[k.start..k.end], l.ascii);
+                b.byte(58);
+                if l.indent > 0 {
+                    b.byte(32);
+                }
+            }
+        }
+        put_simple(&mut b, &d, i, l.ascii);
+        first = false;
+        if is_object(&d, i) || is_array(&d, i) {
+            if count_of(&d, i) == 0 {
+                b.byte(if is_object(&d, i) { 125 } else { 93 });
+            } else {
+                push(&mut open, i)?;
+                first = true;
+            }
+        }
+    }
+    put_closed(&mut b, &d, &mut open, last, l);
+    Ok(())
+}

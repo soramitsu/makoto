@@ -1,0 +1,70 @@
+// Lexer for the restricted Makoto source readers. It handles line
+// comments and escaped string literals. A failed pattern leaves the
+// cursor unchanged. This module is never linked into the HOL checker.
+pub struct Scan { pub at: usize }
+
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    true
+}
+pub fn alpha(c: u8) -> bool {
+    c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+pub fn space(c: u8) -> bool { c == 32 || c == 9 || c == 13 || c == 10 }
+pub fn skip(s: &[u8], p: &mut Scan) {
+    while p.at < s.len() {
+        if space(s[p.at]) { p.at += 1; }
+        else if s[p.at] == 47 && p.at+1 < s.len() && s[p.at+1] == 47 {
+            while p.at < s.len() && s[p.at] != 10 { p.at += 1; }
+        } else { break; }
+    }
+}
+pub fn token(s: &[u8], p: &mut Scan) -> Option<usize> {
+    skip(&s,&mut p);
+    let i = p.at;
+    if i == s.len() { return None; }
+    p.at += 1;
+    if alpha(s[i]) {
+        while p.at < s.len() && alpha(s[p.at]) { p.at += 1; }
+    } else if s[i] == 34 {
+        while p.at < s.len() {
+            let c = s[p.at];
+            p.at += 1;
+            if c == 34 { return Some(i); }
+            if c == 92 {
+                if p.at == s.len() { return None; }
+                p.at += 1;
+            }
+        }
+        return None;
+    } else if s[i] == 47 && p.at < s.len() && s[p.at] == 42 { return None; }
+    Some(i)
+}
+pub fn matches(s: &[u8], p: &mut Scan, pattern: &[u8]) -> bool {
+    let mut q = Scan { at: 0 };
+    let mut w = Scan { at: p.at };
+    while q.at < pattern.len() {
+        let mut i = 0usize;
+        let mut j = 0usize;
+        match token(&pattern,&mut q) { Some(v) => { i = v; }, None => { return false; }, }
+        match token(&s,&mut w) { Some(v) => { j = v; }, None => { return false; }, }
+        if !same(&pattern[i..q.at],&s[j..w.at]) { return false; }
+    }
+    p.at = w.at;
+    true
+}
+
+#[test]
+fn exact_tokens() {
+    let mut p = Scan { at: 0 };
+    let s = b" // fn check() {}\n fn checked(\"}\")";
+    assert !matches(&s,&mut p,b"fn check");
+    assert p.at == 0;
+    assert matches(&s,&mut p,b"fn checked ( \"}\" )");
+    assert p.at == s.len();
+    p.at = 0;
+    assert token(b"/*",&mut p) == None;
+}

@@ -1,0 +1,318 @@
+// Names and types in C, and the text of a place in Core.
+use core::Core;
+use core::NONE;
+use layout::Layout;
+
+// A word before a name includes its space. A literal without a type yet is
+// a 64-bit word.
+fn scalar(ty: usize) uses io {
+    if ty == core::UNIT { print_str("void "); }
+    else if ty == core::BOOL { print_str("m_bool "); }
+    else if ty == core::U8 { print_str("m_u8 "); }
+    else if ty == core::U16 { print_str("m_u16 "); }
+    else if ty == core::U32 { print_str("m_u32 "); }
+    else if ty == core::USIZE { print_str("m_usize "); }
+    else if ty == core::I64 { print_str("m_i64 "); }
+    else if ty == core::I8 || ty == core::I16 || ty == core::I32 { print_str("m_i32 "); }
+    else if ty == core::INT { print_str("m_z "); }
+    else { print_str("m_u64 "); }
+}
+
+// The number that names a struct, an enum or an option of either in C.
+pub fn code(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == core::OPTION { return 40000000 + code(&c, core::element(&c, ty)); }
+    let name = core::def_name_first(&c, core::definition(&c, ty));
+    if what == core::ENUM { return 20000100 + name; }
+    return 100 + name;
+}
+
+// Whether a type has such a number.
+fn named(c: &Core, ty: usize) -> bool {
+    let what = core::shape(&c, ty);
+    if what == core::OPTION {
+        let part = core::shape(&c, core::element(&c, ty));
+        return part == core::STRUCT || part == core::ENUM;
+    }
+    return what == core::STRUCT || what == core::ENUM;
+}
+
+// The number of elements of an array. C has no arrays without elements.
+pub fn extent(c: &Core, ty: usize) uses io {
+    if core::array_length(&c, ty) == 0 { print_str("1"); } else { print_uint(core::array_length(&c, ty) as u64); }
+}
+
+// Whether C holds elements of this type in 64-bit words.
+pub fn word(ty: usize) -> bool { return ty == core::U64 || ty == core::USIZE; }
+
+// The type of a value.
+pub fn type_name(c: &Core, ty: usize) uses io {
+    let what = core::shape(&c, ty);
+    if what == 0 {
+        scalar(ty);
+        return;
+    }
+    if named(&c, ty) {
+        print_str("m_record_");
+        print_uint(code(&c, ty) as u64);
+        print_str(" ");
+        return;
+    }
+    let e = core::element(&c, ty);
+    if what == core::ARRAY {
+        if e == core::U8 { print_str("m_slice "); }
+        else if e == core::U16 { print_str("m_u16buf "); }
+        else if e == core::U32 { print_str("m_u32buf "); }
+        else if e == core::BOOL { print_str("m_boolbuf "); }
+        else if e == core::I64 { print_str("m_i64buf "); }
+        else { print_str("m_mut "); }
+    } else if what == core::SLICE { print_str("m_slice "); }
+    else if what == core::VEC {
+        if e == core::U8 { print_str("m_vec "); }
+        else if core::composite(e) {
+            print_str("m_items_");
+            print_uint(code(&c, e) as u64);
+            print_str(" ");
+        } else { print_str("m_slots "); }
+    } else if core::shape(&c, e) == core::VEC {
+        if core::element(&c, e) == core::U8 { print_str("m_vec_outcome "); } else { print_str("m_slot_option "); }
+    }
+    else if e == core::UNIT { print_str("m_opt_unit "); }
+    else if e == core::BOOL { print_str("m_opt_bool "); }
+    else if e == core::U8 { print_str("m_opt_u8 "); }
+    else if e == core::U16 { print_str("m_opt_u16 "); }
+    else if e == core::U32 { print_str("m_opt_u32 "); }
+    else if e == core::USIZE { print_str("m_opt_usize "); }
+    else if e == core::I32 { print_str("m_opt_i32 "); }
+    else if e == core::I64 { print_str("m_opt_i64 "); }
+    else { print_str("m_opt_u64 "); }
+}
+
+// The type of a view of elements, without a space after it.
+pub fn view_type(e: usize, shared: bool) uses io {
+    if e == core::U8 { if shared { print_str("m_slice"); } else { print_str("m_bytes"); } }
+    else if e == core::U16 { if shared { print_str("m_u16s"); } else { print_str("m_u16buf"); } }
+    else if e == core::U32 { if shared { print_str("m_u32s"); } else { print_str("m_u32buf"); } }
+    else if e == core::BOOL { print_str("m_flags"); }
+    else if e == core::I64 { if shared { print_str("m_i64s"); } else { print_str("m_i64buf"); } }
+    else if shared { print_str("m_words"); }
+    else { print_str("m_mut"); }
+}
+
+// The type of a reference.
+pub fn loan_type(c: &Core, ty: usize, shared: bool) uses io {
+    let what = core::shape(&c, ty);
+    if what == core::ARRAY || what == core::SLICE {
+        view_type(core::element(&c, ty), shared);
+        print_str(" ");
+        return;
+    }
+    if shared { print_str("const "); }
+    type_name(&c, ty);
+    print_str("*");
+}
+
+pub fn temp(first: usize, limit: usize) uses io {
+    print_str("t");
+    print_uint(first as u64);
+    print_str("_");
+    print_uint(limit as u64);
+}
+
+pub fn variable(s: &[u8], c: &Core, f: usize, l: usize) uses io {
+    print_str("v_");
+    print_bytes(&s[core::local_first(&c, f, l)..core::local_limit(&c, f, l)]);
+}
+
+// The variable that a binding writes first. For some source locals that is
+// a temporary.
+pub fn target(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    let row = core::local_row(&c, f, l);
+    if layout::name_first(&y.names, row) == NONE { variable(&s, &c, f, l); }
+    else { temp(layout::name_first(&y.names, row), layout::name_limit(&y.names, row)); }
+}
+
+// The last parenthesized copy of a temporary, or the temporary.
+pub fn latest(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    let g = layout::group_last(&y.names, core::local_row(&c, f, l));
+    if g == NONE { target(&s, &c, &y, f, l); }
+    else { temp(layout::copy_first(&y.groups, g), layout::copy_limit(&y.groups, g)); }
+}
+
+// The variable that a use reads.
+pub fn value(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    if core::is_temp(&c, f, l) { latest(&s, &c, &y, f, l); }
+    else { variable(&s, &c, f, l); }
+}
+
+// Whether two locals have the same variable in C.
+pub fn same(c: &Core, y: &Layout, f: usize, l: usize, other: usize) -> bool {
+    if !core::is_temp(&c, f, l) || !core::is_temp(&c, f, other) { return l == other; }
+    let row = core::local_row(&c, f, l);
+    let second = core::local_row(&c, f, other);
+    return name_first(&y, row) == name_first(&y, second) && name_limit(&y, row) == name_limit(&y, second);
+}
+
+fn name_first(y: &Layout, row: usize) -> usize {
+    let g = layout::group_last(&y.names, row);
+    if g == NONE { return layout::name_first(&y.names, row); }
+    return layout::copy_first(&y.groups, g);
+}
+
+fn name_limit(y: &Layout, row: usize) -> usize {
+    let g = layout::group_last(&y.names, row);
+    if g == NONE { return layout::name_limit(&y.names, row); }
+    return layout::copy_limit(&y.groups, g);
+}
+
+// Places. C holds a parameter for a reference to a vector, a struct or a
+// scalar as a pointer, and also what an arm binds of an option it borrows.
+pub fn pointer(c: &Core, y: &Layout, f: usize, l: usize) -> bool {
+    if layout::carrier(&y.names, core::local_row(&c, f, l)) == layout::POINTER { return true; }
+    if l >= core::param_count(&c, f) || core::param_mode(&c, f, l) == core::VALUE { return false; }
+    let what = core::shape(&c, core::param_type(&c, f, l));
+    return what != core::ARRAY && what != core::SLICE;
+}
+
+// The variable of a place and its first count projections, all fields.
+pub fn path(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize) uses io {
+    let l = core::root(&c, p);
+    variable(&s, &c, f, l);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i == 0 && pointer(&c, &y, f, l) { print_str("->"); } else { print_str("."); }
+        print_str("field_");
+        let d = core::definition(&c, core::type_after(&c, f, p, i));
+        let k = core::step_a(&c, p, i);
+        print_bytes(&s[core::member_name_first(&c, d, k)..core::member_name_limit(&c, d, k)]);
+        i += 1;
+    }
+}
+
+fn whole(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize) uses io {
+    if count == 0 && pointer(&c, &y, f, core::root(&c, p)) { print_str("*"); }
+    path(&s, &c, &y, f, p, count);
+}
+
+// Whether a place is an array in a struct. C holds it without a length.
+pub fn inline_array(c: &Core, f: usize, p: usize, count: usize) -> bool {
+    return count > 0 && core::shape(&c, core::type_after(&c, f, p, count)) == core::ARRAY;
+}
+
+pub fn length(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize) uses io {
+    if inline_array(&c, f, p, count) {
+        print_uint(core::array_length(&c, core::type_after(&c, f, p, count)) as u64);
+        print_str("ULL");
+        return;
+    }
+    path(&s, &c, &y, f, p, count);
+    if count == 0 && pointer(&c, &y, f, core::root(&c, p)) { print_str("->len"); } else { print_str(".len"); }
+}
+
+// An element of a container without a check. A local array of bytes is
+// written through its buffer.
+pub fn element(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize) uses io {
+    let l = core::root(&c, p);
+    let ty = core::type_after(&c, f, p, count);
+    if count == 0 && l >= core::param_count(&c, f) && core::shape(&c, ty) == core::ARRAY && core::element(&c, ty) == core::U8 {
+        print_str("buf_");
+        print_bytes(&s[core::local_first(&c, f, l)..core::local_limit(&c, f, l)]);
+        return;
+    }
+    path(&s, &c, &y, f, p, count);
+    if inline_array(&c, f, p, count) { return; }
+    if count == 0 && pointer(&c, &y, f, l) { print_str("->data"); } else { print_str(".data"); }
+}
+
+// An array in a struct as a view, or as the initializer of one.
+pub fn inline_view(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize, shared: bool, ranged: bool) uses io {
+    let ty = core::type_after(&c, f, p, count);
+    if ranged {
+        print_str("(");
+        view_type(core::element(&c, ty), shared);
+        print_str(")");
+    }
+    print_str("{");
+    path(&s, &c, &y, f, p, count);
+    print_str(",");
+    print_uint(core::array_length(&c, ty) as u64);
+    print_str("}");
+}
+
+// A view of the elements of a container, for reading.
+pub fn shared_view(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize) uses io {
+    let ty = core::type_after(&c, f, p, count);
+    let e = core::element(&c, ty);
+    let grows = core::shape(&c, ty) == core::VEC;
+    let l = core::root(&c, p);
+    if e == core::U8 {
+        let changing = count == 0 && !grows && l < core::param_count(&c, f) && core::param_mode(&c, f, l) == core::REF_MUT;
+        if grows { print_str("view("); } else if changing { print_str("BYTES("); }
+        whole(&s, &c, &y, f, p, count);
+        if grows || changing { print_str(")"); }
+        return;
+    }
+    if grows { print_str("WORDS("); }
+    else if e == core::U16 { print_str("U16S("); }
+    else if e == core::U32 { print_str("U32S("); }
+    else if e == core::BOOL { print_str("FLAGS("); }
+    else if e == core::I64 { print_str("I64S("); }
+    else { print_str("WORDS("); }
+    if grows && count == 0 { print_str("slot_view("); }
+    whole(&s, &c, &y, f, p, count);
+    if grows && count == 0 { print_str(")"); }
+    print_str(")");
+}
+
+// A view of the elements of a container, for writing.
+pub fn changing_view(s: &[u8], c: &Core, y: &Layout, f: usize, p: usize, count: usize) uses io {
+    let ty = core::type_after(&c, f, p, count);
+    let bytes = core::element(&c, ty) == core::U8;
+    let l = core::root(&c, p);
+    if core::shape(&c, ty) == core::VEC {
+        if bytes { print_str("byte_slots("); } else { print_str("slot_view("); }
+        whole(&s, &c, &y, f, p, count);
+        print_str(")");
+    } else if bytes && count == 0 && l >= core::param_count(&c, f) {
+        print_str("(m_bytes){");
+        element(&s, &c, &y, f, p, count);
+        print_str(",");
+        length(&s, &c, &y, f, p, count);
+        print_str("}");
+    } else { whole(&s, &c, &y, f, p, count); }
+}
+
+// The function that narrows a view to a range.
+pub fn range_name(e: usize, shared: bool) uses io {
+    if shared {
+        if e == core::U8 { print_str("range("); }
+        else if e == core::U16 { print_str("range16("); }
+        else if e == core::U32 { print_str("range32("); }
+        else if e == core::BOOL { print_str("flag_range("); }
+        else if e == core::I64 { print_str("i64_range("); }
+        else { print_str("words_range("); }
+    }
+    else if e == core::U8 { print_str("mut_bytes("); }
+    else if e == core::U16 { print_str("mut16("); }
+    else if e == core::U32 { print_str("mut32("); }
+    else if e == core::I64 { print_str("mut_i64s("); }
+    else { print_str("mut_words("); }
+}
+
+// The view of a whole local, as a term of a clause reads it.
+pub fn shared_root(s: &[u8], c: &Core, y: &Layout, f: usize, l: usize) uses io {
+    let ty = core::local_type(&c, f, l);
+    let e = core::element(&c, ty);
+    let grows = core::shape(&c, ty) == core::VEC;
+    if e == core::U8 && grows { print_str("view("); }
+    if e == core::U16 { print_str("U16S("); }
+    if e == core::U32 { print_str("U32S("); }
+    if word(e) { print_str("WORDS("); }
+    if grows && e != core::U8 { print_str("slot_view("); }
+    if pointer(&c, &y, f, l) { print_str("*"); }
+    variable(&s, &c, f, l);
+    if grows && e != core::U8 { print_str(")"); }
+    if grows || e != core::U8 { print_str(")"); }
+}

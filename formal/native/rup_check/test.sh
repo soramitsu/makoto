@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     bin="$work/rup_check"
-    sh "$here/../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
+    sh "$here/../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -89,6 +89,15 @@ cmp result "$old/refutation.lrat"
 cmp formula "$MAKOTO_CORE_LRAT_DIR/problem.cnf"
 cmp result "$MAKOTO_CORE_LRAT_DIR/refutation.lrat"
 "$bin" formula result
+# Returned files may share blocks with the archive. Changing them must not
+# change the archive, and the next replay must replace the changed bytes.
+cp "$old/refutation.lrat" expected
+printf 'changed\n' >> result
+printf 'changed\n' > "$MAKOTO_CORE_LRAT_DIR/refutation.lrat"
+cmp expected "$old/refutation.lrat"
+expect_status 20
+cmp expected result
+cmp expected "$MAKOTO_CORE_LRAT_DIR/refutation.lrat"
 export MAKOTO_CORE_REPLAY_DIR="$old"
 unset MAKOTO_CORE_WITNESS_INDEX
 expect_status 20
@@ -96,4 +105,4 @@ printf 'c different bytes\n' >> formula
 expect_status 1
 grep -Fq 'regenerated DIMACS does not match retained evidence' err
 cmp "$old/problem.cnf" "$MAKOTO_CORE_LRAT_DIR/problem.cnf"
-echo 'Checked indexed and explicit evidence and rejected a changed DIMACS input.'
+echo 'Checked indexed and explicit evidence, independent copies and a changed DIMACS input.'

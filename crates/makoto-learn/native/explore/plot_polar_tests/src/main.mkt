@@ -1,0 +1,538 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_eps;
+mod ml_error;
+mod ml_files;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label_fonts;
+mod ml_path;
+mod ml_pdf;
+mod ml_plot_fonts;
+mod ml_plot_plan;
+mod ml_plot_scale;
+mod ml_plot_theme;
+mod ml_polar;
+mod ml_polar_axes;
+mod ml_polar_compose;
+mod ml_polar_marks;
+mod ml_random;
+mod ml_scene;
+mod ml_svg;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, uniform_between};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_font_face::Family;
+use ml_geometry::rect;
+use ml_label_fonts::Loaded;
+use ml_path::Path;
+use ml_plot_fonts::read_fonts;
+use ml_plot_plan::{Role, Written, quad};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Theme, column};
+use ml_polar::Polar;
+use ml_polar_axes::{Dial, bow, dial, placed};
+use ml_random::seeded;
+use ml_scene::Scene;
+use ml_vec::push;
+
+/// Draw figures with an angle and a radius, and write into the folder that argument 1 names what `verify.py` compares. Without
+/// a folder, print a few small results, for the comparison of the interpreter with native code. With the files of a family of fonts and of one
+/// for further signs as arguments 2 to 6, lay the labels out in them and write nothing else.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let folder = argument(1);
+    let regular = argument(2);
+    let further = argument(6);
+    let done = match folder {
+        Ok(f) => match regular {
+            Ok(one) => match further {
+                Ok(last) => lent(&f, &one, &last),
+                Err(e) => Err(e),
+            },
+            Err(_) => all(&f),
+        },
+        Err(_) => few(),
+    };
+    if let Err(e) = done {
+        print_str("error ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    refusals(&mut r);
+    r.finish()
+}
+
+fn bits(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+fn sized(width: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = 0.78 * width;
+    t
+}
+
+/// `n` numbers in equal steps from `from`.
+fn steps(from: f64, step: f64, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, from + step * i as% f64)?;
+    }
+    Ok(out)
+}
+
+/// `n` random numbers.
+fn noise(seed: u64, n: usize, low: f64, high: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let x = uniform_between(&mut r, low, high);
+        push(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// The kinds of figures.
+const KINDS: usize = 7;
+
+/// A figure of a kind, whose angle 0 lies at `zero`.
+fn chart(kind: usize, zero: f64, clockwise: bool, width: f64) -> Result<Polar, Error>
+    uses alloc
+{
+    let mut p = Polar::new(sized(width));
+    if kind == 0 {
+        // Two layers of sectors.
+        let at = steps(0.0, 30.0, 12)?;
+        let low = noise(1, 12, 1.0, 5.0)?;
+        let high = noise(2, 12, 0.5, 3.0)?;
+        p.series("Low");
+        p.bars(&at, &low, 26.0);
+        p.series("High");
+        p.stack(&high);
+        p.labels("", "Hours");
+    }
+    if kind == 1 {
+        // A curve around the circle and marks, two of which are missing.
+        let at = steps(0.0, 45.0, 9)?;
+        let mut far = noise(3, 9, 100.0, 1400.0)?;
+        push(&mut far, 0.0 / 0.0)?;
+        let more = steps(10.0, 40.0, 10)?;
+        if far.len() >= 9 {
+            p.line(&at, &far[0..9]);
+        }
+        p.bent();
+        p.scatter(&more, &far);
+        p.title("A title");
+    }
+    if kind == 2 {
+        // A part of a circle.
+        p.part(0.0, 110.0);
+        let at = noise(4, 40, -20.0, 130.0)?;
+        let far = noise(5, 40, 0.0, 9.0)?;
+        p.scatter(&at, &far);
+        p.values(&far);
+        p.labels("bearing", "distance (km)");
+    }
+    if kind == 3 {
+        p.radar_axes("Speed|Range|Accuracy|Memory|Cost");
+        let one = noise(6, 5, 1.0, 5.0)?;
+        let two = noise(7, 5, 1.0, 5.0)?;
+        p.range(0.0, 5.0);
+        p.series("One");
+        p.radar(&one);
+        p.series("Two");
+        p.radar(&two);
+    }
+    if kind == 4 {
+        p.scale(Scale::Log);
+        let at = steps(0.0, 3.0, 120)?;
+        let far = noise(8, 120, 0.001, 1.0)?;
+        p.line(&at, &far);
+    }
+    if kind == 5 {
+        // Hours around a hole.
+        p.unit(24.0);
+        p.ring(0.35);
+        let at = steps(0.5, 1.0, 24)?;
+        let far = noise(9, 24, 5.0, 60.0)?;
+        p.bars(&at, &far, 0.9);
+        p.values(&far);
+        p.values_label("Visitors");
+    }
+    if kind == 6 {
+        // More than half a circle in radians, with an area.
+        p.unit(6.283185307179586);
+        p.part(-2.0, 2.0);
+        let at = steps(-1.8, 0.4, 10)?;
+        let far = noise(10, 10, 1.0, 4.0)?;
+        p.area(&at, &far);
+        p.ring(0.2);
+    }
+    p.start(zero, clockwise);
+    Ok(p)
+}
+
+fn write_texts(b: &mut Buffer, texts: &[Written], mine: bool)
+    uses alloc
+{
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        let role: u64 = match texts[i].role {
+            Role::Below => 0,
+            Role::Beside => 1,
+            _ => 2,
+        };
+        b.text("text ");
+        b.uint(if mine { role } else { 3 });
+        b.byte(32);
+        bits(&mut b, q.corner.x);
+        bits(&mut b, q.corner.y);
+        bits(&mut b, q.width);
+        bits(&mut b, q.height);
+        bits(&mut b, q.turn.cos);
+        bits(&mut b, q.turn.sin);
+        b.byte(10);
+    }
+}
+
+fn write_dial(b: &mut Buffer, d: &Dial)
+    uses alloc
+{
+    bits(&mut b, d.middle.x);
+    bits(&mut b, d.middle.y);
+    bits(&mut b, d.reach);
+    bits(&mut b, d.hole);
+    bits(&mut b, d.range.low);
+    bits(&mut b, d.range.high);
+    bits(&mut b, d.zero);
+    bits(&mut b, d.slope);
+    bits(&mut b, d.from);
+    bits(&mut b, d.to);
+}
+
+/// The labels of a figure: `figure KIND WIDTH HEIGHT OMITTED DIAL`, and one line for each text.
+fn labels(
+    b: &mut Buffer,
+    fonts: &[Loaded],
+    kind: usize,
+    zero: f64,
+    clockwise: bool,
+    width: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let p = chart(kind, zero, clockwise, width)?;
+    let d = p.drawn_in(&fonts)?;
+    b.text("figure ");
+    b.uint(kind as u64);
+    b.byte(32);
+    bits(&mut b, width);
+    bits(&mut b, 0.78 * width);
+    b.uint(d.report.omitted as u64);
+    b.byte(32);
+    write_dial(&mut b, &d.dial);
+    b.byte(10);
+    write_texts(&mut b, &d.dial.texts, true);
+    write_texts(&mut b, &d.cell.texts, false);
+    // The marks at points of a line, a cloud or a radar chart.
+    if kind == 1 || kind == 3 {
+        for k in 0..p.courses.len() {
+            for i in 0..p.courses[k].angle.len() {
+                let at = placed(&d.dial, p.courses[k].angle[i], number(&p.courses[k].radius, i));
+                b.text("mark ");
+                bits(&mut b, at.x);
+                bits(&mut b, at.y);
+                b.byte(10);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Random axes with a point each: `place LOG DIAL ANGLE RADIUS PLACE`.
+fn places(b: &mut Buffer, n: usize, seed: u64, most: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    for i in 0..n {
+        let mut p = Polar::new(sized(252.0));
+        let log = chance(&mut r, 0.3);
+        let low = if log {
+            uniform_between(&mut r, 0.001, 1.0)
+        } else {
+            uniform_between(&mut r, -5.0, 5.0)
+        };
+        let more = uniform_between(&mut r, 1.0, most);
+        let high = low + more;
+        if log {
+            p.scale(Scale::Log);
+        }
+        p.range(low, high);
+        let hours = chance(&mut r, 0.3);
+        if hours {
+            p.unit(24.0);
+        }
+        let hole = uniform_between(&mut r, -0.5, 0.9);
+        if hole > 0.0 {
+            p.ring(hole);
+        }
+        let zero = uniform_between(&mut r, -900.0, 900.0);
+        let clockwise = chance(&mut r, 0.5);
+        p.start(zero, clockwise);
+        let none: Vec<Loaded> = vec_new();
+        let d = dial(&none, &p, rect(3.0, 3.0, 240.0, 180.0))?;
+        let angle = uniform_between(&mut r, 0.0, if hours { 24.0 } else { 360.0 });
+        let radius = uniform_between(&mut r, low, high);
+        let at = placed(&d, angle, radius);
+        b.text("place ");
+        b.uint(if log { 1 } else { 0 });
+        b.byte(32);
+        write_dial(&mut b, &d);
+        bits(&mut b, zero);
+        b.uint(if clockwise { 1 } else { 0 });
+        b.byte(32);
+        bits(&mut b, angle);
+        bits(&mut b, radius);
+        bits(&mut b, at.x);
+        bits(&mut b, at.y);
+        b.byte(10);
+        // An arc with the same middle, as its points.
+        let mut path = Path::new();
+        let to = uniform_between(&mut r, 0.0, if hours { 24.0 } else { 360.0 });
+        bow(&mut path, &d, d.reach, angle, to, false);
+        b.text("arc ");
+        bits(&mut b, angle);
+        bits(&mut b, to);
+        for j in 0..path.points.len() {
+            bits(&mut b, path.points[j].x);
+            bits(&mut b, path.points[j].y);
+        }
+        b.byte(10);
+    }
+    Ok(())
+}
+
+fn path(folder: &[u8], name: &[u8], n: usize, ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.uint(n as u64);
+    b.text(&ending);
+    b.finish()
+}
+
+fn svg(folder: &[u8], name: &[u8], n: usize, s: &Scene) -> Result<(), Error>
+    uses fs, alloc
+{
+    let o = ml_svg::options();
+    let d = ml_svg::write(&s, &o)?;
+    let at = path(&folder, &name, n, ".svg")?;
+    write_file(&at, &d.bytes)?;
+    Ok(())
+}
+
+fn files(folder: &[u8], name: &[u8], n: usize, s: &Scene) -> Result<(), Error>
+    uses fs, alloc
+{
+    svg(&folder, &name, n, &s)?;
+    let p = ml_pdf::options();
+    let two = ml_pdf::write(&s, &p)?;
+    let at = path(&folder, &name, n, ".pdf")?;
+    write_file(&at, &two.bytes)?;
+    let e = ml_eps::options();
+    let three = ml_eps::write(&s, &e)?;
+    let to = path(&folder, &name, n, ".eps")?;
+    write_file(&to, &three.bytes)?;
+    Ok(())
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The data of a figure whose sectors are looked for in its file: `sectors N DIAL`, and `sector ANGLE WIDTH INNER RADIUS`.
+fn sectors(b: &mut Buffer, folder: &[u8], n: usize) -> Result<(), Error>
+    uses fs, alloc
+{
+    let kind: usize = if n % 2 == 0 { 0 } else { 5 };
+    let p = chart(kind, 37.0 * n as% f64, n % 4 < 2, 252.0)?;
+    let d = p.drawn()?;
+    svg(&folder, "sectors", n, &d.scene)?;
+    b.text("sectors ");
+    b.uint(n as u64);
+    b.byte(32);
+    write_dial(&mut b, &d.dial);
+    b.byte(10);
+    for k in 0..p.courses.len() {
+        for i in 0..p.courses[k].angle.len() {
+            b.text("sector ");
+            bits(&mut b, p.courses[k].angle[i]);
+            bits(&mut b, p.courses[k].wide);
+            let from = if p.courses[k].inner.len() > 0 {
+                number(&p.courses[k].inner, i)
+            } else {
+                d.dial.range.low
+            };
+            bits(&mut b, from);
+            bits(&mut b, number(&p.courses[k].radius, i));
+            b.byte(10);
+        }
+    }
+    Ok(())
+}
+
+fn write_text(folder: &[u8], b: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    let at = path(&folder, "results", 0, ".txt")?;
+    write_file(&at, &text)?;
+    Ok(())
+}
+
+/// The labels of all kinds from 24 zero directions, in both senses and two sizes.
+fn sizes(b: &mut Buffer, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    let widths = [252.0, 160.0];
+    for kind in 0..KINDS {
+        for i in 0..24usize {
+            for j in 0..4usize {
+                labels(&mut b, &fonts, kind, 15.0 * i as% f64, j % 2 == 1, widths[j / 2])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The labels once more, in fonts that are read from files.
+fn lent(folder: &[u8], regular: &[u8], further: &[u8]) -> Result<(), Error>
+    uses env, fs, alloc
+{
+    let bold = argument(3)?;
+    let italic = argument(4)?;
+    let both = argument(5)?;
+    let fonts = read_fonts(Family::Helvetica, &regular, &bold, &italic, &both, &further)?;
+    let mut b = Buffer::new();
+    sizes(&mut b, &fonts)?;
+    let text = b.finish()?;
+    let at = path(&folder, "lent", 0, ".txt")?;
+    write_file(&at, &text)?;
+    Ok(())
+}
+
+fn all(folder: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    places(&mut b, 1500, 1, 9.0)?;
+    let none: Vec<Loaded> = vec_new();
+    sizes(&mut b, &none)?;
+    for i in 0..14usize {
+        let kind = i % KINDS;
+        let zero = 53.0 * i as% f64;
+        let p = chart(kind, zero, i % 2 == 0, 252.0)?;
+        let d = p.drawn()?;
+        files(&folder, "view", i, &d.scene)?;
+        b.text("report ");
+        b.uint(kind as u64);
+        b.byte(32);
+        b.uint(d.report.points as u64);
+        b.byte(32);
+        b.uint(d.report.missing as u64);
+        b.byte(32);
+        b.uint(d.report.outside as u64);
+        b.byte(10);
+        let more = chart(kind, zero + 360.0, i % 2 == 0, 252.0)?;
+        let turned = more.scene()?;
+        svg(&folder, "turned", i, &turned)?;
+        let less = chart(kind, zero - 1080.0, i % 2 == 0, 252.0)?;
+        let back = less.scene()?;
+        svg(&folder, "back", i, &back)?;
+    }
+    for i in 0..8usize {
+        sectors(&mut b, &folder, i)?;
+    }
+    write_text(&folder, b)
+}
+
+fn few() -> Result<(), Error>
+    uses io, alloc
+{
+    let fonts: Vec<Loaded> = vec_new();
+    let mut b = Buffer::new();
+    places(&mut b, 3, 7, 4.0)?;
+    labels(&mut b, &fonts, 0, 20.0, false, 200.0)?;
+    labels(&mut b, &fonts, 2, 100.0, true, 200.0)?;
+    labels(&mut b, &fonts, 3, 90.0, true, 200.0)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn is(r: Result<Scene, Error>, e: Error) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(x) => x == e,
+    }
+}
+
+/// What must not be drawn.
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let two = [1.0, 2.0];
+    let three = [1.0, 2.0, 3.0];
+    let mut a = Polar::new(sized(252.0));
+    a.line(&two, &three);
+    r.expect("columns of different lengths are refused", is(a.scene(), Error::Shape));
+    let mut b = Polar::new(sized(252.0));
+    b.part(90.0, 0.0);
+    r.expect("a part that ends before it begins is refused", is(b.scene(), Error::Domain));
+    let mut c = Polar::new(sized(252.0));
+    c.part(0.0, 400.0);
+    r.expect("a part of more than a circle is refused", is(c.scene(), Error::Domain));
+    let mut d = Polar::new(sized(252.0));
+    d.ring(0.95);
+    r.expect("a hole that leaves no room is refused", is(d.scene(), Error::Domain));
+    let mut e = Polar::new(sized(252.0));
+    e.bars(&two, &two, 0.0);
+    r.expect("sectors without a width are refused", is(e.scene(), Error::Domain));
+    let mut f = Polar::new(sized(252.0));
+    f.radar_axes("A|B|C");
+    f.radar(&two);
+    r.expect("a radar chart with too few values is refused", is(f.scene(), Error::Shape));
+    let mut g = Polar::new(sized(252.0));
+    g.radar_axes("A|B");
+    r.expect("a radar chart with two axes is refused", is(g.scene(), Error::Shape));
+    let mut h = Polar::new(sized(252.0));
+    h.stack(&two);
+    r.expect("a stack on nothing is refused", is(h.scene(), Error::Domain));
+    let mut i = Polar::new(sized(20.0));
+    i.line(&two, &two);
+    r.expect("a page without room is refused", is(i.scene(), Error::Limit));
+    let mut j = Polar::new(sized(252.0));
+    j.line(&two, &two);
+    j.values(&two);
+    r.expect("a line has no colours for values", is(j.scene(), Error::Domain));
+}

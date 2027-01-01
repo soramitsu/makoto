@@ -1,0 +1,142 @@
+use ml_extended::{
+    complement,
+    exactly,
+    ln_extended,
+    logarithm,
+    negated,
+    over,
+    rounded,
+    times,
+    whole,
+};
+use ml_family_arc::{arc, tangent};
+use ml_family_parts::{is_place, ln_ratio, located_tail, standard};
+use ml_family_tables::PI_INVERSE;
+use ml_real::{INFINITY, NAN};
+use ml_special_tables::{LN_PI, PI_PAIR};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_sum};
+
+/// Above it `1 + z^2` is `z^2`.
+const FAR: f64 = 1e60;
+
+fn valid(location: f64, scale: f64) -> bool {
+    is_place(location) && ml_igamma::shape(scale)
+}
+
+fn over_pi() -> Pair {
+    Pair { hi: PI_INVERSE[0], lo: PI_INVERSE[1] }
+}
+
+/// `ln |z|` for a `z` above `FAR`.
+fn ln_far(x: f64, location: f64, scale: f64) -> Pair {
+    let d = if f64_abs(x) > 1e200 { exactly(x) } else { two_sum(x, -location) };
+    ln_ratio(if d.hi < 0.0 { negated(d) } else { d }, scale)
+}
+
+pub fn density(x: f64, location: f64, scale: f64) -> Tail {
+    if f64_abs(x) == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    let z = standard(x, location, scale);
+    if f64_abs(z.hi) > FAR {
+        return over(
+            Tail { log: times(ln_far(x, location, scale), -2.0), factor: over_pi() },
+            scale,
+        );
+    }
+    let s = pair_add(exactly(1.0), pair_mul(z, z));
+    over(Tail { log: exactly(0.0), factor: pair_div(over_pi(), s) }, scale)
+}
+
+/// The probability beyond `|z|`.
+fn beyond(x: f64, location: f64, scale: f64) -> Tail {
+    if f64_abs(x) == INFINITY {
+        return whole(false);
+    }
+    let z = standard(x, location, scale);
+    let a = if z.hi < 0.0 { negated(z) } else { z };
+    if a.hi > FAR {
+        return Tail { log: negated(ln_far(x, location, scale)), factor: over_pi() };
+    }
+    let f = if a.hi > 1.0 {
+        pair_mul(arc(pair_div(exactly(1.0), a)), over_pi())
+    } else {
+        pair_add(exactly(0.5), negated(pair_mul(arc(a), over_pi())))
+    };
+    Tail { log: exactly(0.0), factor: f }
+}
+
+pub fn tail(x: f64, location: f64, scale: f64, upper: bool) -> Tail {
+    let t = beyond(x, location, scale);
+    if (x > location) == upper { t } else { complement(t) }
+}
+
+pub fn pdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(density(x, location, scale)) }
+}
+
+pub fn ln_pdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { logarithm(density(x, location, scale)) }
+}
+
+pub fn cdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(tail(x, location, scale, false)) }
+}
+
+pub fn sf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(tail(x, location, scale, true)) }
+}
+
+/// The `z >= 0` with the probability `q` beyond it, for `0 < q <= 1/2`.
+fn upper(q: f64) -> Tail {
+    if q < 1e-60 {
+        let l = negated(pair_add(ln_extended(exactly(q)), Pair { hi: LN_PI[0], lo: LN_PI[1] }));
+        return Tail { log: l, factor: exactly(1.0) };
+    }
+    let pi = Pair { hi: PI_PAIR[0], lo: PI_PAIR[1] };
+    if q < 0.25 {
+        let w = tangent(pair_mul(pi, exactly(q)));
+        return Tail { log: exactly(0.0), factor: pair_div(exactly(1.0), w) };
+    }
+    Tail { log: exactly(0.0), factor: tangent(pair_mul(pi, exactly(0.5 - q))) }
+}
+
+/// The place with the probability `q` beyond it on one side.
+fn place(q: f64, location: f64, scale: f64, below: bool) -> f64 {
+    if q == 0.0 || q == 1.0 {
+        return if (q == 0.0) == below { -INFINITY } else { INFINITY };
+    }
+    if q == 0.5 {
+        return location;
+    }
+    // `1 - q` is exact for `q` above 1/2.
+    if q < 0.5 {
+        located_tail(location, scale, upper(q), below)
+    } else {
+        located_tail(location, scale, upper(1.0 - q), !below)
+    }
+}
+
+pub fn quantile(p: f64, location: f64, scale: f64) -> f64 {
+    if valid(location, scale) && p >= 0.0 && p <= 1.0 {
+        place(p, location, scale, true)
+    } else {
+        NAN
+    }
+}
+
+pub fn sf_quantile(q: f64, location: f64, scale: f64) -> f64 {
+    if valid(location, scale) && q >= 0.0 && q <= 1.0 {
+        place(q, location, scale, false)
+    } else {
+        NAN
+    }
+}
+
+pub fn mean(location: f64, scale: f64) -> f64 {
+    NAN * (location + scale)
+}
+
+pub fn variance(location: f64, scale: f64) -> f64 {
+    NAN * (location + scale)
+}

@@ -1,0 +1,149 @@
+// Read the coverage of the host migration trials and compare it with the
+// reviewed baselines. Nothing here is evidence for a release.
+//
+//   trials report FOLDER EXPORT [OPTION]...
+//       --closed-tests --module NAME --previous REPORT --open-changes NEW_FILE
+//       --shared-with EXPORT --require-complete
+//   trials goals FOLDER EXPORT [--closed-tests]
+//   trials check FOLDER EXPORT BASELINE LINES NEW_GAPS NEW_ROWS [--closed-tests]
+//   trials remaining FOLDER ROWS DIRECTORY [--closed-tests] EXPORT...
+//   trials baselines FOLDER
+//
+// FOLDER is the directory of this file. EXPORT holds the linked packages of a
+// trial and their coverage.json. The report must belong to these sources and
+// have consistent goals, under makoto-linear/4 or, with --closed-tests,
+// makoto-linear/5.
+//
+// `report` separates local from linked goals. An earlier REPORT must have no
+// replayed goal that is open now. The new file lists the goals that entered or
+// left the open set since then.
+//
+// `goals` prints the name of the trial and the goals for diagnostics/inspect.sh.
+// `check` compares LINES, the answer of inspect.sh, with BASELINE: none, all,
+// contracts, or configuration, records, consensus, shared, streams, boundaries
+// or interfaces. NEW_GAPS gets the number of functions that miss a rule. With
+// NEW_ROWS instead of - the lines name the place of each open goal, and the
+// file gets a TSV row for each.
+//
+// `remaining` prints these rows of all exports as Markdown for a file in
+// DIRECTORY. DIRECTORY and the exports are absolute paths without links.
+//
+// `baselines` compares the baselines with each other. A goal has one baseline,
+// and every public function needs its examples.
+//
+// Exit status 1 reports a difference and 2 a wrong command. `check` ends with 3
+// if goals or rules are open and nothing else is wrong.
+use cert_text::List;
+use proof_rows::is;
+use std::file_args::path_argument;
+use trial_check::Diagnosis;
+use trial_report::Question;
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"trials: wrong command, see libraries/studies/host-callers/trials.mkt\n");
+    2
+}
+
+fn argument(at: usize) -> Vec<u8> uses alloc, env {
+    let words = match path_argument(at) { Some(words) => words, None => { return vec_new(); } };
+    words
+}
+
+// Whether the program has exactly this many arguments after its mode
+fn arguments_end(at: usize) -> bool uses alloc, env {
+    match path_argument(at) { Some(_) => false, None => true }
+}
+
+fn status(good: bool) -> u8 { if good { 0 } else { 1 } }
+
+fn report() -> u8 uses alloc, env, fs, io {
+    let folder = argument(2);
+    let export = argument(3);
+    let mut closed = false;
+    let mut complete = false;
+    let mut previous: Vec<u8> = vec_new();
+    let mut changes: Vec<u8> = vec_new();
+    let mut modules = cert_text::list();
+    let mut others = cert_text::list();
+    if folder.len() == 0 || export.len() == 0 { return usage(); }
+    let mut at = 4usize;
+    while !arguments_end(at) {
+        let name = argument(at);
+        at += 1;
+        if is(&name, b"--closed-tests") { closed = true; continue; }
+        if is(&name, b"--require-complete") { complete = true; continue; }
+        let value = argument(at);
+        at += 1;
+        if value.len() == 0 { return usage(); }
+        if is(&name, b"--module") { cert_text::push(&mut modules, &value); }
+        else if is(&name, b"--shared-with") { cert_text::push(&mut others, &value); }
+        else if is(&name, b"--previous") { cert_text::reset(&mut previous, &value); }
+        else if is(&name, b"--open-changes") { cert_text::reset(&mut changes, &value); }
+        else { return usage(); }
+    }
+    if changes.len() > 0 && previous.len() == 0 { return usage(); }
+    let q = Question {
+        export: export, closed: closed, complete: complete, previous: previous, changes: changes, modules: modules, others: others,
+    };
+    status(trial_report::report(&folder, &q))
+}
+
+fn goals() -> u8 uses alloc, env, fs, io {
+    let folder = argument(2);
+    let export = argument(3);
+    let option = argument(4);
+    let closed = is(&option, b"--closed-tests");
+    if folder.len() == 0 || export.len() == 0 || (!closed && !arguments_end(4)) || !arguments_end(5) { return usage(); }
+    status(trial_check::goals(&folder, &export, closed))
+}
+
+fn check() -> u8 uses alloc, env, fs, io {
+    let folder = argument(2);
+    let option = argument(8);
+    let closed = is(&option, b"--closed-tests");
+    let export = argument(3);
+    let baseline = argument(4);
+    let lines = argument(5);
+    let gaps = argument(6);
+    let mut places = argument(7);
+    if places.len() == 0 || (!closed && !arguments_end(8)) || !arguments_end(9) { return usage(); }
+    if is(&places, b"-") { cert_text::reset(&mut places, b""); }
+    let q = Diagnosis { export: export, closed: closed, baseline: baseline, lines: lines, gaps: gaps, places: places };
+    let found = trial_check::check(&folder, &q);
+    if found == trial_check::COMPLETE { return 0; }
+    if found == trial_check::INCOMPLETE { return 3; }
+    1
+}
+
+fn remaining() -> u8 uses alloc, env, fs, io {
+    let folder = argument(2);
+    let rows = argument(3);
+    let directory = argument(4);
+    let mut at = 5usize;
+    let option = argument(5);
+    let closed = is(&option, b"--closed-tests");
+    if closed { at = 6; }
+    let mut exports = cert_text::list();
+    while !arguments_end(at) {
+        let export = argument(at);
+        if export.len() == 0 || export[0] != 47 { return usage(); }
+        cert_text::push(&mut exports, &export);
+        at += 1;
+    }
+    if cert_text::entries(&exports) == 0 || directory.len() == 0 || directory[0] != 47 { return usage(); }
+    status(trial_remaining::remaining(&folder, &rows, &directory, &exports, closed))
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mode = argument(1);
+    if is(&mode, b"report") { return report(); }
+    if is(&mode, b"goals") { return goals(); }
+    if is(&mode, b"check") { return check(); }
+    if is(&mode, b"remaining") { return remaining(); }
+    if is(&mode, b"baselines") {
+        let folder = argument(2);
+        if folder.len() == 0 || !arguments_end(3) { return usage(); }
+        return status(trial_check::baselines(&folder));
+    }
+    usage()
+}

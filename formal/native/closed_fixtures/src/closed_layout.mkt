@@ -1,0 +1,136 @@
+// The C representation of types that closed fixtures pass and return.
+use core_value::refuse;
+use core_layout::integer_bits;
+use core_layout::members;
+use core_layout::variants;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+
+const LARGEST: u64 = 0x100000000;
+
+fn whole(size: u64, limit: u64) -> Option<Shape> uses alloc
+    ensures match result { Some(s) => s.size == size && s.alignment == size && size > 0, None => true, }
+{
+    if size == 0 { return None; }
+    let mut checks: Vec<Check> = vec_new();
+    if limit != 0 {
+        let room = vec_try_reserve(&mut checks,1);
+        if !room { return None; }
+        vec_push(&mut checks,Check { at:0,size:size,limit:limit });
+    }
+    Some(Shape { size:size,alignment:size,checks:checks })
+}
+
+fn aligned(at: u64, size: u64) -> Option<u64>
+    ensures match result { Some(n) => n >= at && n <= LARGEST, None => true, }
+{
+    if size == 0 || size > LARGEST || at > LARGEST { return None; }
+    let rest = at % size;
+    let next = if rest == 0 { at } else { at +% (size -% rest) };
+    if next < at || next > LARGEST { return None; }
+    Some(next)
+}
+
+// Append the checks of a part that starts at this offset.
+fn shifted(out: &mut Vec<Check>, from: &[Check], at: u64) -> Option<()> uses alloc {
+    for i in 0usize..from.len() {
+        let c = from[i];
+        if c.at > LARGEST || at > LARGEST { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Check { at:c.at+at,size:c.size,limit:c.limit });
+    }
+    Some(())
+}
+
+// An array of this many elements.
+fn repeated(one: &Shape, count: u64) -> Option<Shape> uses alloc
+    ensures match result { Some(s) => s.size > 0 && s.alignment == one.alignment, None => true, }
+{
+    if count == 0 || count > LARGEST || one.size > LARGEST/count { return None; }
+    let total = one.size *% count;
+    if total == 0 { return None; }
+    let mut checks: Vec<Check> = vec_new();
+    for k in 0usize..one.checks.len() {
+        let c = one.checks[k];
+        for i in 0u64..count {
+            let at = i *% one.size;
+            if at > LARGEST || c.at > LARGEST { return None; }
+            let room = vec_try_reserve(&mut checks,1);
+            if !room { return None; }
+            vec_push(&mut checks,Check { at:at+c.at,size:c.size,limit:c.limit });
+        }
+    }
+    Some(Shape { size:total,alignment:one.alignment,checks:checks })
+}
+
+// The presence byte, then the payload at its own alignment.
+fn optional(one: &Shape) -> Option<Shape> uses alloc
+    ensures match result { Some(s) => s.size > 0 && s.alignment == one.alignment, None => true, }
+{
+    if one.alignment > LARGEST || one.size == 0 || one.size > LARGEST { return None; }
+    let mut checks: Vec<Check> = vec_new();
+    let room = vec_try_reserve(&mut checks,1);
+    if !room { return None; }
+    vec_push(&mut checks,Check { at:0,size:1,limit:2 });
+    shifted(&mut checks,&one.checks,one.alignment)?;
+    Some(Shape { size:one.alignment+one.size,alignment:one.alignment,checks:checks })
+}
+
+fn laid(m: &mut Model, p: &Program, ty: usize, depth: u32) -> Option<Shape> uses alloc
+    ensures match result { Some(s) => s.size > 0 && s.alignment > 0, None => true, }
+    decreases depth
+{
+    if depth == 0 || ty >= p.doc.len() { return None; }
+    if is_value(&p.doc,ty,b"\"Unit\"") { return whole(1,0); }
+    if is_value(&p.doc,ty,b"\"Bool\"") { return whole(1,2); }
+    let number = field(&p.doc,ty,b"Int");
+    if number < p.doc.len() {
+        let bits = integer_bits(&p.doc,number);
+        return whole((bits/8) as u64,0);
+    }
+    if field(&p.doc,ty,b"Enum") < p.doc.len() {
+        let n = variants(&p,ty)? as u64;
+        // An enumeration without variants has no value.
+        if n == 0 { return None; }
+        return whole(4,n);
+    }
+    let pair = field(&p.doc,ty,b"Array");
+    if pair < p.doc.len() {
+        let count = unsigned(&p.doc,item(&p.doc,pair,1))?;
+        if count == 0 { return whole(1,0); }
+        let one = laid(&mut m,&p,item(&p.doc,pair,0),depth-1)?;
+        return repeated(&one,count);
+    }
+    let payload = field(&p.doc,ty,b"Option");
+    if payload < p.doc.len() {
+        let one = laid(&mut m,&p,payload,depth-1)?;
+        return optional(&one);
+    }
+    if field(&p.doc,ty,b"Struct") >= p.doc.len() {
+        refuse(&mut m,b"unsupported closed call ABI type");
+        return None;
+    }
+    let parts = members(&p,ty)?;
+    let mut size = 0u64;
+    let mut most = 1u64;
+    let mut checks: Vec<Check> = vec_new();
+    for i in 0usize..parts.len() invariant most > 0 {
+        if i >= parts.len() { return None; }
+        let one = laid(&mut m,&p,parts[i],depth-1)?;
+        let at = aligned(size,one.alignment)?;
+        shifted(&mut checks,&one.checks,at)?;
+        if one.size > LARGEST { return None; }
+        size = at+one.size;
+        if one.alignment > most { most = one.alignment; }
+    }
+    let end = aligned(size,most)?;
+    Some(Shape { size:if end == 0 { 1 } else { end },alignment:most,checks:checks })
+}
+
+pub fn shape(m: &mut Model, p: &Program, ty: usize) -> Option<Shape> {
+    if ty >= p.doc.len() { return None; }
+    laid(&mut m,&p,ty,200)
+}

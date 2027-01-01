@@ -1,0 +1,186 @@
+use learn_conic_cut::Cut;
+use learn_conic_space::{Gap, Space, Strip, midpoint, observe};
+use learn_failure::{plain, put, refuse};
+
+/// At most 256 values within the least `i32` and the greatest `u32`.
+fn narrow(b: Bounds) -> bool {
+    if b.min < -2147483648 || b.max > 4294967295 || b.max < b.min {
+        return false;
+    }
+    b.max - b.min <= 255
+}
+
+pub fn domain(inputs: &[Bounds]) -> Result<(), Failure> {
+    if inputs.len() == 2 {
+        if narrow(inputs[0]) && narrow(inputs[1]) {
+            return Ok(());
+        }
+    }
+    Err(refuse(Error::Domain, "conic requires two integer features with at most 256 values each"))
+}
+
+/// The first label that differs from the label of the first row.
+fn other(rows: &[Sample]) -> Option<i64> {
+    for i in 0..rows.len() {
+        if rows[i].y != rows[0].y {
+            return Some(rows[i].y);
+        }
+    }
+    None
+}
+
+/// A space with the points of both classes and no strips yet, or `None` for a third label.
+fn classes(rows: &[Sample], one: i64, two: i64) -> Result<Option<Space>, Failure>
+    uses alloc
+{
+    let mut first: Vec<[i64; 2]> = vec_new();
+    let mut second: Vec<[i64; 2]> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i].x.len() != 2 {
+            return Err(plain(Error::Shape));
+        }
+        let p: [i64; 2] = [rows[i].x[0], rows[i].x[1]];
+        if rows[i].y == one {
+            put(&mut first, p)?;
+        } else if rows[i].y == two {
+            put(&mut second, p)?;
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Space { strips: vec_new(), first: first, second: second }))
+}
+
+/// Record the next point of a class, if it has that many.
+fn add(space: &mut Space, points: &[[i64; 2]], i: usize, class: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if i >= points.len() {
+        return Ok(());
+    }
+    if class == 0 {
+        observe(&mut space.strips, &space.second, points[i], 0);
+        put(&mut space.first, points[i])?;
+    } else {
+        observe(&mut space.strips, &space.first, points[i], 1);
+        put(&mut space.second, points[i])?;
+    }
+    Ok(())
+}
+
+pub fn fit(rows: &[Sample], inputs: &[Bounds]) -> Result<Option<Model>, Failure> {
+    if rows.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let one: i64 = rows[0].y;
+    match other(&rows) {
+        Some(two) => separated(&rows, &inputs, one, two),
+        None => Ok(Some(Model::Constant(one))),
+    }
+}
+
+fn separated(rows: &[Sample], inputs: &[Bounds], one: i64, two: i64) -> Result<
+    Option<Model>,
+    Failure,
+>
+    uses alloc
+{
+    let found = classes(&rows, one, two)?;
+    match found {
+        Some(sides) => {
+            let strips = narrowed(&sides, &inputs)?;
+            match widest(&strips, &sides, midpoint(&inputs)) {
+                Some(g) => Ok(Some(Model::Conic(cut(g, one, two)))),
+                None => Ok(None),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// The feasible strips after up to 64 points of each class.
+fn narrowed(sides: &Space, inputs: &[Bounds]) -> Result<Vec<Strip>, Failure>
+    uses alloc
+{
+    let mut space = Space::new(&inputs)?;
+    // Alternate classes to prune early on imbalanced data. On large refits
+    // check the remaining points directly instead of forming all pairs.
+    for i in 0..64usize {
+        if i >= sides.first.len() && i >= sides.second.len() {
+            break;
+        }
+        add(&mut space, &sides.first, i, 0)?;
+        add(&mut space, &sides.second, i, 1)?;
+        if space.count() <= 64 {
+            break;
+        }
+    }
+    let strips = mem_replace(&mut space.strips, vec_new());
+    Ok(strips)
+}
+
+/// Whether `g` is preferred to `b`: the center of the declared box first, then a wider gap.
+fn better(g: Gap, b: Gap, center: [i64; 2]) -> bool {
+    let g_first = g.center == center;
+    let b_first = b.center == center;
+    if g_first != b_first {
+        return g_first;
+    }
+    g.hi -% g.lo > b.hi -% b.lo
+}
+
+// Within a curvature try the center of the declared box first.
+// Otherwise prefer the widest observed gap between the classes.
+fn widest(strips: &[Strip], space: &Space, center: [i64; 2]) -> Option<Gap> {
+    let mut best: Option<Gap> = None;
+    for i in 0..strips.len() {
+        let strip = strips[i];
+        match best {
+            Some(b) => {
+                if b.form != strip.form {
+                    return best;
+                }
+            }
+            None => {}
+        }
+        let mut y: i64 = strip.lo;
+        for h in 0..strip.centers() {
+            let g = Gap::new(strip.form, [strip.x, y], &space);
+            y = y +% 1;
+            if g.hi > g.lo {
+                let wins = match best {
+                    Some(b) => better(g, b, center),
+                    None => true,
+                };
+                if wins {
+                    best = Some(g);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn negative(form: [i64; 3]) -> bool {
+    for i in 0..3usize {
+        if form[i] != 0 {
+            return form[i] < 0;
+        }
+    }
+    false
+}
+
+/// Canonicalize the overall sign, retaining the largest measured coordinate of the lower class
+/// as the inclusive threshold.
+fn cut(g: Gap, one: i64, two: i64) -> Cut {
+    if negative(g.form) {
+        return Cut {
+            center: g.center,
+            weights: [0i64 -% g.form[0], 0i64 -% g.form[1], 0i64 -% g.form[2]],
+            threshold: 0i64 -% g.hi,
+            below: two,
+            above: one,
+        };
+    }
+    Cut { center: g.center, weights: g.form, threshold: g.lo, below: one, above: two }
+}

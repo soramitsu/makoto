@@ -1,0 +1,36 @@
+; A nonzero head in an in-range bucket must name a live row.
+(def ExTable (-> MsState BiI RwAddr Prop)
+  (fn S MsState L BiI D RwAddr
+    (Pi i BiI (-> (BiLt i L) (RwPointer S (D i))))))
+(thm ExInitial
+  (Pi L BiI max BiI cap BiI n BiI B ByteStream word RwAddr S MsState
+    (-> (IaDone L max cap n B) (McWordEq (word BiZ) McZero)
+        (ExTable S L (fn i BiI (word (B i))))))
+  IaPointers)
+(thm ExCarry
+  (Pi S MsState U MsState L BiI D RwAddr
+    (-> (McPrefix S U) (ExTable S L D) (ExTable U L D)))
+  (fn S MsState U MsState L BiI D RwAddr prefix (McPrefix S U) table (ExTable S L D)
+      i BiI lt (BiLt i L) nz (Not (McWordEq (D i) McZero))
+    (McKeep S U prefix (D i) (table i lt nz))))
+; Publishing a live row changes one bucket. All other heads retain
+; their old values in the enlarged arena.
+(thm ExPublish
+  (Pi S MsState U MsState L BiI D RwAddr h BiI t MsWord E RwAddr
+    (-> DzSplit (McPrefix S U) (ExTable S L D) (BiLt h L) (McLive U t)
+        (FvStore D L h t E) (ExTable U L E)))
+  (fn S MsState U MsState L BiI D RwAddr h BiI t MsWord E RwAddr
+      split DzSplit prefix (McPrefix S U) table (ExTable S L D) bound (BiLt h L)
+      live (McLive U t) store (FvStore D L h t E)
+    (let old (ExCarry S U L D prefix table)
+    (let valid (fn i BiI (RwPointer U (E i)))
+      (store (ExTable U L E)
+        (fn put (McWordEq (E h) t)
+            kept (Pi j BiI (-> (BiLt j L) (BiNe j h) (McWordEq (E j) (D j))))
+            i BiI lt (BiLt i L)
+          (split i h (valid i)
+            (fn same (BiEq i h)
+              (BiSym i h same valid
+                (McBack (E h) t put (RwPointer U) (fn nz (Not (McWordEq t McZero)) live))))
+            (fn other (BiNe i h)
+              (McBack (E i) (D i) (kept i lt other) (RwPointer U) (old i lt))))))))))

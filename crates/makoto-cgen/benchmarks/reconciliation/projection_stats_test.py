@@ -69,6 +69,17 @@ class ProjectionStats(unittest.TestCase):
             self.assertEqual(item["interval95"], [ratio, ratio])
             self.assertEqual(item["cycle_interval95"], [ratio, ratio])
 
+    def test_native_control_names(self):
+        raw = trace(8, lambda pair, order, arm: 10 if "makoto" in arm else 20)
+        old, fresh = self.read(raw), self.read(raw.replace(b"-rust,", b"-reference,"))
+        self.assertEqual(list(fresh["comparisons"]), [
+            "stream_vs_old_makoto", "stream_vs_old_reference",
+            "old_makoto_vs_reference", "stream_makoto_vs_reference"])
+        self.assertEqual(fresh["comparisons"]["old_makoto_vs_reference"]["median_ratio"], 2)
+        self.assertEqual(old["comparisons"]["old_makoto_vs_rust"]["median_ratio"], 2)
+        with self.assertRaises(ValueError):
+            self.read(raw.replace(b"-rust,", b"-reference,", 1))
+
     def test_order_effect(self):
         # The ratio of the two arm medians is 1, yet the paired median
         # differs. The complete rotation cancels this position effect.

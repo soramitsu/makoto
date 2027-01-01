@@ -1,0 +1,480 @@
+// A value that a program joins from the two cases of a condition, for the
+// evidence of makoto-linear/4-guarded-data/1. A counterexample gives the
+// condition a value, and in that case its equations and those without a
+// condition hold. The goal then has both cases. Where the condition is known
+// already, only the equations of the established case are used.
+//
+// This module also has the one entry for the preparation of any profile.
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::carriers;
+use np_goal::copy_goal;
+use np_goal::covered;
+use np_goal::fail;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_term::F_CONCAT;
+use np_term::F_LEN;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_datatypes::Datatypes;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CONST;
+use ob_term::DITE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INT;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::PROJ;
+use ob_term::P_SOME;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_ROUNDS: usize = 12;
+const MAX_COPY: usize = 128;
+const MAX_FACTS: usize = 96;
+const MAX_VISITS: usize = 262144;
+const MAX_BUDGET: usize = 65536;
+
+// The rules of one pass over a term.
+const CASE: u64 = 0;
+const ALIAS: u64 = 1;
+const VIEW: u64 = 2;
+const KEYS: u64 = 3;
+const RULES: u64 = 4;
+
+struct Pass {
+    vars: Table,
+    visits: usize,
+    budget: usize,
+    changed: bool,
+    // A value of each variable, and for CASE its size.
+    values: Table,
+    sizes: Table,
+    // The established conditions, and the equations of the cases as a term
+    // and its replacement each.
+    guards: Vec<u64>,
+    links: Vec<u64>,
+}
+
+fn new_pass(g: &Goal) -> Pass uses alloc {
+    let vars = carriers(&g);
+    Pass { vars: vars, visits: MAX_VISITS, budget: MAX_BUDGET, changed: false, values: new_table(), sizes: new_table(), guards: vec_new(), links: vec_new() }
+}
+
+// The number of subterms, or 0 for more than MAX_COPY or one that binds a
+// variable. A copy of such a term would repeat the variable.
+fn counted(a: u64, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == FORALL || k == EXISTS || k == LET || k == MATCH || k == DITE || k == CDITE || k == HOLE { return false; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if !counted(arg(&t,a,at),&mut room,&t) { return false; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    true
+}
+fn copied(a: u64, t: &Terms) -> usize {
+    let mut room = MAX_COPY;
+    if counted(a,&mut room,&t) { MAX_COPY-room } else { 0 }
+}
+
+// Whether a term has a variable, also one that a pattern binds.
+fn mentions(a: u64, id: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { return arg(&t,a,0) == id; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if k == MATCH && at >= 2 { if np_term::pattern_binder(&t,arg(&t,a,at-1)) == id && kind(&t,arg(&t,a,at-1)) == P_SOME { return true; } }
+        if mentions(arg(&t,a,at),id,&t) { return true; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+// The carrier of a variable term, or 0.
+fn carrier(vars: &Table, a: u64, t: &Terms) -> u64 { if kind(&t,a) == VAR { get(&vars,arg(&t,a,0)) } else { 0 } }
+fn is_carrier(vars: &Table, a: u64, k: u64, t: &Terms) -> bool {
+    let c = carrier(&vars,a,&t);
+    if c == 0 { false } else { kind(&t,c) == k }
+}
+// Whether a term is the equation of a variable.
+fn assigns(a: u64, t: &Terms) -> bool { is_op(&t,a,EQ) && kind(&t,left(&t,a)) == VAR }
+
+// The condition of the last joined value in the conclusion, or 0.
+fn discriminant(p: &Pass, g: &Goal, t: &Terms) -> u64 {
+    let mut i = g.hyps.len();
+    while i > 0 {
+        i -= 1;
+        let h = g.hyps[i];
+        if !is_op(&t,h,IMP) { continue; }
+        let guard = left(&t,h);
+        let body = right(&t,h);
+        if !assigns(body,&t) || !assigns(guard,&t) { continue; }
+        let x = left(&t,body);
+        if !is_carrier(&p.vars,x,NAMED_C,&t) || !mentions(g.claim,arg(&t,x,0),&t) { continue; }
+        let value = kind(&t,right(&t,guard));
+        if value != BTRUE && value != BFALSE { continue; }
+        if is_carrier(&p.vars,left(&t,guard),BOOL_C,&t) { return left(&t,guard); }
+    }
+    0
+}
+
+fn truth(b: bool, t: &mut Terms) -> u64 uses alloc { if b { leaf(TRUE,&mut t) } else { leaf(FALSE,&mut t) } }
+
+// 0 when no rule applies.
+fn simplify(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let first = choice(kind(&t,a));
+    if first != NO_SLOT {
+        let k = kind(&t,arg(&t,a,first));
+        if k == TRUE { return arg(&t,a,first+1); }
+        return if k == FALSE { arg(&t,a,first+2) } else { 0 };
+    }
+    let same = is_op(&t,a,EQ);
+    let both = is_op(&t,a,IFF);
+    if !same && !both && !is_op(&t,a,IMP) { return 0; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    let k = kind(&t,x);
+    let m = kind(&t,y);
+    if same {
+        let known = (k == INT && m == INT) || ((k == BTRUE || k == BFALSE) && (m == BTRUE || m == BFALSE));
+        return if known { truth(x == y,&mut t) } else { 0 };
+    }
+    if both {
+        if k == TRUE { return y; }
+        if m == TRUE { return x; }
+        if k == FALSE { return ob_term::not(y,&mut t); }
+        return if m == FALSE { ob_term::not(x,&mut t) } else { 0 };
+    }
+    if k == FALSE || m == TRUE { return truth(true,&mut t); }
+    if k == TRUE { y } else { 0 }
+}
+
+// The end of a chain of equal variables.
+fn root(p: &Pass, from: u64) -> u64 {
+    let mut x = from;
+    for i in 0usize..MAX_ROUNDS {
+        let next = get(&p.values,x);
+        if next == 0 { return x; }
+        x = next-1;
+    }
+    x
+}
+
+// The replacement of a term by the rule of a pass, the term itself, or 0 at
+// a limit.
+fn applied(p: &mut Pass, d: &Datatypes, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if rule == ALIAS {
+        if k != VAR { return a; }
+        let x = root(&p,arg(&t,a,0));
+        return var(x,&mut t);
+    }
+    if rule == VIEW {
+        if choice(k) == NO_SLOT { return a; }
+        let v = simplify(a,&mut t);
+        if v != 0 { p.changed = true; return v; }
+        return a;
+    }
+    if rule == KEYS {
+        let first = choice(k);
+        if first == NO_SLOT { return a; }
+        return if contains(&p.guards,arg(&t,a,first)) { arg(&t,a,first+1) } else { a };
+    }
+    if rule == RULES {
+        if is_op(&t,a,EQ) { if left(&t,a) == right(&t,a) && kind(&t,left(&t,a)) == VAR { return truth(true,&mut t); } }
+        if applies(&t,a,2) == F_CONCAT {
+            let first = arg(&t,a,1);
+            if kind(&t,first) == LIST && count(&t,first) == 1 { p.changed = true; return arg(&t,a,2); }
+        }
+        let mut i = 0usize;
+        while i < p.links.len() {
+            if p.links[i] == a {
+                if p.budget < MAX_COPY { return 0; }
+                p.budget -= MAX_COPY;
+                p.changed = true;
+                return p.links[i+1];
+            }
+            i += 2;
+        }
+        return a;
+    }
+    let mut v = 0u64;
+    if k == VAR {
+        v = get(&p.values,arg(&t,a,0));
+        if v == 0 { return a; }
+        let size = get(&p.sizes,arg(&t,a,0)) as usize;
+        if p.budget < size { return 0; }
+        p.budget -= size;
+    } else if k == APP {
+        let f = arg(&t,a,0);
+        if kind(&t,f) != CONST || count(&t,a) != 2 { return a; }
+        let helper = arg(&t,f,0);
+        let x = arg(&t,a,1);
+        v = ob_datatypes::constructor_observation(&d,helper,x,&mut t);
+    } else { v = simplify(a,&mut t); }
+    if v == 0 { return a; }
+    p.changed = true;
+    v
+}
+
+// The parts first. 0 at a limit.
+fn walk(p: &mut Pass, d: &Datatypes, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.visits == 0 { return 0; }
+    p.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&mut p,&d,rule,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    applied(&mut p,&d,rule,b,&mut t)
+}
+
+// Repeat a rule until a pass changes nothing. 0 at a limit.
+fn settle(p: &mut Pass, d: &Datatypes, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut x = a;
+    for i in 0usize..MAX_ROUNDS {
+        p.changed = false;
+        x = walk(&mut p,&d,rule,x,&mut t);
+        if x == 0 || !p.changed { return x; }
+    }
+    0
+}
+
+// The conclusion in the case that `guard` holds.
+fn case_of(p: &mut Pass, d: &Datatypes, g: &Goal, guard: u64, t: &mut Terms) -> u64 uses alloc {
+    p.values = new_table();
+    p.sizes = new_table();
+    for i in 0usize..g.hyps.len() {
+        let mut f = g.hyps[i];
+        if is_op(&t,f,IMP) { if left(&t,f) == guard { f = right(&t,f); } }
+        if !assigns(f,&t) { continue; }
+        let id = arg(&t,left(&t,f),0);
+        let value = right(&t,f);
+        if get(&p.vars,id) == 0 || !covered(&p.vars,value,&t) { continue; }
+        let size = copied(value,&t);
+        if size == 0 { continue; }
+        set(&mut p.values,id,value);
+        set(&mut p.sizes,id,size as u64);
+    }
+    settle(&mut p,&d,CASE,g.claim,&mut t)
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t) }
+
+fn finish(r: &Rules, g: &mut Goal, own: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !np_prepare::prepare(&r.d,&mut own,&mut t) { g.why = own.why; return false; }
+    replace_goal(&mut g,&own);
+    true
+}
+
+fn has_named(vars: &Table, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { return is_carrier(&vars,a,NAMED_C,&t); }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if has_named(&vars,arg(&t,a,at),&t) { return true; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+pub fn prepare(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > MAX_FACTS { return limit(&mut g,&mut t); }
+    let mut p = new_pass(&g);
+    let b = discriminant(&p,&g,&t);
+    if b == 0 { return reached(&r,&mut p,&mut g,&mut t); }
+    let one = leaf(BTRUE,&mut t);
+    let zero = leaf(BFALSE,&mut t);
+    let yes = eq(b,one,&mut t);
+    let no = eq(b,zero,&mut t);
+    let x = case_of(&mut p,&r.d.bodies.types,&g,yes,&mut t);
+    if x == 0 { return limit(&mut g,&mut t); }
+    let y = case_of(&mut p,&r.d.bodies.types,&g,no,&mut t);
+    if y == 0 { return limit(&mut g,&mut t); }
+    if x == y || x == g.claim || y == g.claim { return fail(&mut g,b"no distinct reductions in both arms",&mut t); }
+    let first = imp(yes,x,&mut t);
+    let second = imp(no,y,&mut t);
+    let mut own = copy_goal(&g);
+    own.claim = ob_term::and(first,second,&mut t);
+    // The premises about whole values are not used.
+    while own.hyps.len() > 0 { let _gone = pop(&mut own.hyps); }
+    for i in 0usize..g.hyps.len() { if !has_named(&p.vars,g.hyps[i],&t) { push(&mut own.hyps,g.hyps[i]); } }
+    finish(&r,&mut g,&mut own,&mut t)
+}
+
+// ---- A condition that is known already --------------------------------------------------
+
+fn is_elems(a: u64, t: &Terms) -> bool { if kind(&t,a) == PROJ { named(&t,arg(&t,a,1),b"elems") } else { false } }
+
+// Whether the conclusion has the elements of a chosen value below a condition.
+fn is_view(a: u64, t: &Terms) -> bool {
+    if !is_op(&t,a,IMP) { return false; }
+    let body = right(&t,a);
+    if !is_op(&t,body,EQ) { return false; }
+    let x = left(&t,body);
+    is_elems(x,&t) && choice(kind(&t,arg(&t,x,0))) != NO_SLOT
+}
+// Whether the conclusion bounds the length of the elements of a value.
+fn is_length_bound(a: u64, t: &Terms) -> bool {
+    if !is_op(&t,a,LE) { return false; }
+    let x = left(&t,a);
+    applies(&t,x,1) == F_LEN && is_elems(arg(&t,x,1),&t)
+}
+// Whether a fact gives the constructor of a variable.
+fn is_tag(p: &Pass, d: &Datatypes, f: u64, t: &Terms) -> bool {
+    if !is_op(&t,f,EQ) { return false; }
+    let x = left(&t,f);
+    if kind(&t,x) != APP || kind(&t,right(&t,f)) != INT { return false; }
+    if count(&t,x) != 2 || kind(&t,arg(&t,x,0)) != CONST { return false; }
+    let c = carrier(&p.vars,arg(&t,x,1),&t);
+    if c == 0 { return false; }
+    let tag = ob_datatypes::enum_tag(&d,c);
+    tag != 0 && tag == arg(&t,arg(&t,x,0),0)
+}
+// A value moved out of a match, or the elements of a view. The converse of
+// a condition is never used.
+fn is_use(x: u64, y: u64, t: &Terms) -> bool {
+    let k = kind(&t,y);
+    if kind(&t,x) == VAR { return k == APP; }
+    if !is_elems(x,&t) { return false; }
+    k == VAR || k == LIST || k == PROJ || applies(&t,y,2) == F_CONCAT
+}
+
+fn reached(r: &Rules, p: &mut Pass, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let implication = is_op(&t,g.claim,IMP);
+    let view = is_view(g.claim,&t);
+    let mut own = copy_goal(&g);
+    let mut visits = p.visits;
+    if !np_constructor::observe(&r.d.bodies.types,&p.vars,&mut visits,&mut own,&mut t) {
+        if own.why != 0 { g.why = own.why; return false; }
+        return limit(&mut g,&mut t);
+    }
+    p.visits = visits;
+    let done = kind(&t,own.claim) == TRUE;
+    if implication && done {
+        // A known constructor refutes the condition of the conclusion.
+        let mut next = new_goal(own.claim);
+        append(&mut next.binders,&g.binders);
+        replace_goal(&mut g,&next);
+        return true;
+    }
+    for i in 0usize..own.hyps.len() {
+        let h = own.hyps[i];
+        if !assigns(h,&t) { continue; }
+        let c = carrier(&p.vars,left(&t,h),&t);
+        if c != 0 && c == carrier(&p.vars,right(&t,h),&t) { set(&mut p.values,arg(&t,left(&t,h),0),arg(&t,right(&t,h),0)+1); }
+    }
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..own.hyps.len() {
+        let h = own.hyps[i];
+        if copied(h,&t) == 0 || !covered(&p.vars,h,&t) { continue; }
+        let f = walk(&mut p,&r.d.bodies.types,ALIAS,h,&mut t);
+        if f == 0 { return limit(&mut g,&mut t); }
+        if is_tag(&p,&r.d.bodies.types,f,&t) { push(&mut p.guards,f); }
+        push(&mut facts,f);
+    }
+    // A bound of a length can follow from the view without a condition. The
+    // premises with a condition still need exactly theirs.
+    let length_bound = is_length_bound(own.claim,&t);
+    p.changed = false;
+    let mut claim = own.claim;
+    if view { claim = walk(&mut p,&r.d.bodies.types,VIEW,claim,&mut t); if claim == 0 { return limit(&mut g,&mut t); } }
+    let mut active = p.changed;
+    for i in 0usize..facts.len() {
+        let mut f = facts[i];
+        if is_op(&t,f,IMP) { if contains(&p.guards,left(&t,f)) { active = true; f = right(&t,f); } }
+        if !is_op(&t,f,EQ) { continue; }
+        let x = left(&t,f);
+        let y = right(&t,f);
+        if !is_use(x,y,&t) { continue; }
+        let key = walk(&mut p,&r.d.bodies.types,KEYS,x,&mut t);
+        if key == 0 { return limit(&mut g,&mut t); }
+        push(&mut p.links,key);
+        push(&mut p.links,y);
+    }
+    if (!active && !length_bound) || p.links.len() == 0 { return fail(&mut g,b"no established arm equation",&mut t); }
+    claim = walk(&mut p,&r.d.bodies.types,ALIAS,claim,&mut t);
+    if claim == 0 { return limit(&mut g,&mut t); }
+    p.budget = MAX_BUDGET;
+    claim = settle(&mut p,&r.d.bodies.types,RULES,claim,&mut t);
+    if claim == 0 { return limit(&mut g,&mut t); }
+    // Only a conclusion that needs no premise can end the proof.
+    let mut next = new_goal(claim);
+    append(&mut next.binders,&g.binders);
+    np_compute::compute(&r,&mut next,&mut t);
+    finish(&r,&mut g,&mut next,&mut t)
+}
+
+// ---- All profiles ------------------------------------------------------------------------
+
+// The preparation for the evidence of one profile (np_prepare::preparation).
+pub fn prepare_as(r: &Rules, how: u64, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if how == np_prepare::GUARDED_DATA { return prepare(&r,&mut g,&mut t); }
+    if how == np_prepare::STRUCTURAL_WF {
+        if !ob_range::structural_result(&r.ranges,&g,&t) { return fail(&mut g,b"no structural well-formedness derivation",&mut t); }
+        let done = new_goal(leaf(TRUE,&mut t));
+        replace_goal(&mut g,&done);
+        return true;
+    }
+    if how == np_prepare::BIG_INTEGERS { return np_big_integers::prepare(&r.d,&mut g,&mut t); }
+    if how == np_prepare::FINITE_COLLECTIONS { return np_collections::prepare(&r,&mut g,&mut t); }
+    np_prepare::prepare_as(&r.d,how,&mut g,&mut t)
+}

@@ -1,0 +1,254 @@
+use ml_fontfile_outline::Form;
+
+/// Append `x / units` of a font size in thousandths, with up to three decimals.
+fn put_scaled(b: &mut Buffer, x: i64, units: u16)
+    uses alloc
+{
+    if units == 0 {
+        b.byte(48);
+        return;
+    }
+    let u = units as i64;
+    let far = x *% 2000000 +% (if x < 0 { 0 - u } else { u });
+    put_thousandths(&mut b, far / (2 * u));
+}
+
+/// Append `n / 1000` with as many decimals as it needs.
+fn put_thousandths(b: &mut Buffer, n: i64)
+    uses alloc
+{
+    let whole = n / 1000;
+    let rest = n -% whole *% 1000;
+    let part = if rest < 0 { 0 -% rest } else { rest };
+    if n < 0 && whole == 0 {
+        b.byte(45);
+    }
+    b.sint(whole);
+    if part != 0 {
+        let digits = part as% u64;
+        b.byte(46);
+        b.byte(48 + (digits / 100 % 10) as u8);
+        if digits % 100 != 0 {
+            b.byte(48 + (digits / 10 % 10) as u8);
+        }
+        if digits % 10 != 0 {
+            b.byte(48 + (digits % 10) as u8);
+        }
+    }
+}
+
+fn put_reference(b: &mut Buffer, name: &[u8], n: usize)
+    uses alloc
+{
+    b.text(&name);
+    b.byte(32);
+    b.uint(n as% u64);
+    b.text(" 0 R\n");
+}
+
+/// The name of an entry and the name of the font.
+fn put_name(b: &mut Buffer, entry: &[u8], s: &Subset)
+    uses alloc
+{
+    b.text(&entry);
+    b.text(" /");
+    b.text(&s.name);
+    b.byte(10);
+}
+
+pub fn put_font(b: &mut Buffer, s: &Subset, n: Numbers) -> Result<(), Error> {
+    if s.glyphs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    b.text("<< /Type /Font /Subtype /Type0\n");
+    put_name(&mut b, "/BaseFont", &s);
+    b.text("/Encoding /Identity-H\n");
+    b.text("/DescendantFonts [");
+    b.uint(n.descendant as% u64);
+    b.text(" 0 R]\n");
+    put_reference(&mut b, "/ToUnicode", n.unicode);
+    b.text(">>");
+    Ok(())
+}
+
+pub fn put_descendant(b: &mut Buffer, s: &Subset, n: Numbers) -> Result<(), Error> {
+    if s.glyphs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let quadratic = s.form == Form::TrueType;
+    b.text("<< /Type /Font /Subtype ");
+    if quadratic {
+        b.text("/CIDFontType2 /CIDToGIDMap /Identity\n");
+    } else {
+        b.text("/CIDFontType0\n");
+    }
+    put_name(&mut b, "/BaseFont", &s);
+    b.text("/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n");
+    put_reference(&mut b, "/FontDescriptor", n.descriptor);
+    b.text("/W [0 [");
+    for i in 0..s.widths.len() {
+        if i > 0 {
+            b.byte(if i % 16 == 0 { 10 } else { 32 });
+        }
+        put_scaled(&mut b, s.widths[i] as i64, s.units);
+    }
+    b.text("]]\n>>");
+    Ok(())
+}
+
+pub fn put_descriptor(b: &mut Buffer, s: &Subset, n: Numbers) -> Result<(), Error> {
+    if s.glyphs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let m = s.measures;
+    b.text("<< /Type /FontDescriptor\n");
+    put_name(&mut b, "/FontName", &s);
+    // Symbolic, which means that no standard set of letters is promised.
+    let mut flags: u64 = 4;
+    if m.fixed {
+        flags = flags + 1;
+    }
+    if m.slanted || m.angle != 0 {
+        flags = flags + 64;
+    }
+    b.text("/Flags ");
+    b.uint(flags);
+    b.text("\n/FontBBox [");
+    let sides: [i16; 4] = [m.left, m.bottom, m.right, m.top];
+    for i in 0..4usize {
+        if i > 0 {
+            b.byte(32);
+        }
+        put_scaled(&mut b, sides[i] as i64, s.units);
+    }
+    b.text("]\n/ItalicAngle ");
+    put_thousandths(&mut b, (m.angle as i64) *% 1000 / 65536);
+    b.text("\n/Ascent ");
+    put_scaled(&mut b, m.ascent as i64, s.units);
+    b.text("\n/Descent ");
+    put_scaled(&mut b, m.descent as i64, s.units);
+    b.text("\n/CapHeight ");
+    put_scaled(&mut b, if m.cap != 0 { m.cap as i64 } else { m.ascent as i64 }, s.units);
+    b.text("\n/StemV ");
+    b.uint(10 + (if m.weight > 50 { (m.weight as u64) - 50 } else { 0 }) * 22 / 90);
+    b.byte(10);
+    let entry = s.form == Form::TrueType;
+    if entry {
+        put_reference(&mut b, "/FontFile2", n.program);
+    } else {
+        put_reference(&mut b, "/FontFile3", n.program);
+    }
+    put_reference(&mut b, "/CIDSet", n.set);
+    b.text(">>");
+    Ok(())
+}
+
+pub fn put_program_entries(b: &mut Buffer, s: &Subset, data: &[u8]) {
+    if s.form == Form::TrueType {
+        b.text("/Length1 ");
+        b.uint(data.len() as% u64);
+    } else {
+        b.text("/Subtype /CIDFontType0C");
+    }
+}
+
+pub fn glyph_set(s: &Subset) -> Result<Vec<u8>, Error> {
+    let n = s.glyphs.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut b = Buffer::new();
+    b.repeat(255, n / 8);
+    if n % 8 != 0 {
+        // The first glyph has the highest bit.
+        let tops: [u8; 8] = [0, 128, 192, 224, 240, 248, 252, 254];
+        b.byte(tops[n % 8]);
+    }
+    b.finish()
+}
+
+pub fn unicode_map(characters: &[u32]) -> Result<Vec<u8>, Error> {
+    if characters.len() == 0 {
+        return Err(Error::Domain);
+    }
+    if characters.len() > 65536 {
+        return Err(Error::Limit);
+    }
+    let mut known: Vec<usize> = vec_new();
+    for i in 0..characters.len() {
+        if (characters[i] != 0 || i == 0) && characters[i] < 0x110000 {
+            ml_vec::push(&mut known, i)?;
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("/CIDInit /ProcSet findresource begin\n");
+    b.text("12 dict begin\nbegincmap\n");
+    b.text("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+    b.text("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n");
+    b.text("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    put_characters(&mut b, &characters, &known);
+    b.text("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    b.finish()
+}
+
+/// The characters in blocks of at most 100, as the format demands.
+fn put_characters(b: &mut Buffer, characters: &[u32], known: &[usize])
+    uses alloc
+{
+    for i in 0..known.len() {
+        if i % 100 == 0 {
+            let left = known.len() - i;
+            b.uint((if left < 100 { left } else { 100 }) as u64);
+            b.text(" beginbfchar\n");
+        }
+        let g = known[i];
+        if g < characters.len() {
+            b.byte(60);
+            put_hex(&mut b, g as% u32);
+            b.text("> <");
+            let c = if g == 0 { 0xfffd } else { characters[g] };
+            if c < 0x10000 {
+                put_hex(&mut b, c);
+            } else {
+                // Two halves in UTF-16.
+                put_hex(&mut b, 0xd800 +% (c -% 0x10000) / 1024);
+                put_hex(&mut b, 0xdc00 +% (c -% 0x10000) % 1024);
+            }
+            b.text(">\n");
+        }
+        if i % 100 == 99 || i + 1 == known.len() {
+            b.text("endbfchar\n");
+        }
+    }
+}
+
+/// The lower 16 bits as four digits.
+fn put_hex(b: &mut Buffer, x: u32)
+    uses alloc
+{
+    let digits: [u32; 4] = [x / 4096 % 16, x / 256 % 16, x / 16 % 16, x % 16];
+    for i in 0..4usize {
+        let d = (digits[i] % 16) as u8;
+        b.byte(if d < 10 { 48 + d } else { 55 + d });
+    }
+}
+
+pub fn put_line(b: &mut Buffer, glyphs: &[u16], kerns: &[i16], units: u16) -> Result<(), Error> {
+    if glyphs.len() != kerns.len() {
+        return Err(Error::Shape);
+    }
+    if units == 0 {
+        return Err(Error::Domain);
+    }
+    b.text("[<");
+    for i in 0..glyphs.len() {
+        put_hex(&mut b, glyphs[i] as u32);
+        if kerns[i] != 0 && i + 1 < glyphs.len() {
+            b.byte(62);
+            put_scaled(&mut b, 0 -% (kerns[i] as i64), units);
+            b.byte(60);
+        }
+    }
+    b.text(">] TJ\n");
+    Ok(())
+}

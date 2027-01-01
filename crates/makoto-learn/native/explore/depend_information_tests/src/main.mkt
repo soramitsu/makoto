@@ -1,0 +1,960 @@
+// Checks of `ml_depend_information`. The program draws tables from seeds and writes them with every
+// result to the directory named by argument 1. `verify.py` computes the same from the definitions in fractions
+// or in 50 digits. The simulations that follow show the values of every measure for independent
+// numbers, its errors for normal ones, and how often its test finds each of five shapes in noise.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_chi_squared;
+mod ml_depend_cells;
+mod ml_depend_counts;
+mod ml_depend_hoeffding;
+mod ml_depend_maximal;
+mod ml_depend_measure;
+mod ml_depend_near;
+mod ml_depend_text;
+mod ml_depend_xi;
+mod ml_draw;
+mod ml_eigen;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_gamma_distribution;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_infer;
+mod ml_infer_permutation;
+mod ml_infer_spread;
+mod ml_infer_statistic;
+mod ml_infer_tail;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_category;
+mod ml_stats_distance;
+mod ml_stats_kendall;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_pearson;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_svd;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_depend_cells::{Cells, cells_default, information_cells, information_cells_present};
+use ml_depend_counts::{Counted, counted, counted_test};
+use ml_depend_hoeffding::{Hoeffding, hoeffding, hoeffding_present};
+use ml_depend_maximal::{Maximal, maximal, maximal_binned};
+use ml_depend_measure::{Measure, independence, measured};
+use ml_depend_near::{
+    Near,
+    Scale,
+    Shared,
+    information_between,
+    information_near,
+    information_near_present,
+    near_default,
+};
+use ml_depend_text::{counts, floats, same_bits};
+use ml_depend_xi::{Xi, xi, xi_present, xi_test};
+use ml_draw::{normal, uniform, uniform_between};
+use ml_error::Error;
+use ml_files::write_file;
+use ml_infer::Test;
+use ml_infer_permutation::Permuted;
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_stats_category::{Contingency, contingency};
+use ml_vec::{copied, filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn write(name: &[u8], b: Buffer, r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut own = b;
+    let text = own.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    Ok(())
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut a = Buffer::new();
+    for k in 0..900usize {
+        pair_case(&mut a, k)?;
+    }
+    write("/pairs.txt", a, &mut r)?;
+    let mut b = Buffer::new();
+    for k in 0..400usize {
+        table_case(&mut b, k)?;
+    }
+    write("/tables.txt", b, &mut r)?;
+    let mut c = Buffer::new();
+    for k in 0..150usize {
+        cells_case(&mut c, k)?;
+    }
+    write("/cells.txt", c, &mut r)?;
+    let mut d = Buffer::new();
+    for k in 0..48usize {
+        order_case(&mut d, k)?;
+    }
+    write("/orders.txt", d, &mut r)?;
+    refusals(&mut r)?;
+    edges(&mut r)?;
+    let mut e = Buffer::new();
+    levels(&mut e, 1000)?;
+    write("/levels.txt", e, &mut r)?;
+    let mut f = Buffer::new();
+    unrelated(&mut f, 2000)?;
+    correlated(&mut f, 200)?;
+    coded(&mut f, 1000)?;
+    write("/bias.txt", f, &mut r)?;
+    let mut g = Buffer::new();
+    shapes(&mut g, 100, 1000, 400)?;
+    shapes(&mut g, 400, 500, 200)?;
+    write("/shapes.txt", g, &mut r)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..24usize {
+        pair_case(&mut b, k)?;
+    }
+    for k in 0..12usize {
+        table_case(&mut b, k)?;
+    }
+    cells_case(&mut b, 0)?;
+    cells_case(&mut b, 2)?;
+    order_case(&mut b, 0)?;
+    order_case(&mut b, 9)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)?;
+    edges(&mut r)
+}
+
+fn pick(r: &mut Rng, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let k = below(&mut r, n as u64);
+    k as% usize
+}
+
+// ---- Pairs ----
+
+/// The two variables of a table.
+struct Two {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+/// 0 independent normal numbers, 1 few whole numbers in both, 2 few in `x` alone, 3 few in `y` alone, 4 a parabola, 5 a
+/// correlation of about 0.9, 6 numbers of very unlike sizes, 7 a line, 8 constant `y`.
+fn drawn(kind: usize, n: usize, g: &mut Rng) -> Result<Two, Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..n {
+        let a = normal(&mut g);
+        let b = normal(&mut g);
+        let c = pick(&mut g, 4);
+        let d = pick(&mut g, 3);
+        let (u, v) = (c as% f64, d as% f64);
+        let first = if kind == 1 || kind == 2 { u } else { a };
+        let second = if kind == 1 || kind == 3 {
+            v
+        } else {
+            if kind == 4 {
+                a * a + 0.01 * b
+            } else {
+                if kind == 5 {
+                    a + 0.5 * b
+                } else {
+                    if kind == 6 {
+                        ml_real::ldexp(b, 40 *% (i % 5) as% i32 -% 80)
+                    } else {
+                        if kind == 7 { 3.0 - 2.0 * a } else { if kind == 8 { 1.0 } else { b } }
+                    }
+                }
+            }
+        };
+        push(&mut x, first)?;
+        push(&mut y, second)?;
+    }
+    Ok(Two { x: x, y: y })
+}
+
+fn no_numbers(b: &mut Buffer, name: &[u8])
+    uses alloc
+{
+    let v: Vec<f64> = vec_new();
+    floats(&mut b, &name, &v);
+}
+
+fn put_xi(b: &mut Buffer, x: Result<Xi, Error>)
+    uses alloc
+{
+    match x {
+        Ok(v) => {
+            let w = [v.value, v.mean, v.deviation];
+            floats(&mut b, "xi", &w);
+            let c = [v.used, v.missing, v.tied, v.tied_second];
+            counts(&mut b, "xicounts", &c);
+        }
+        Err(_) => no_numbers(&mut b, "xi"),
+    }
+}
+
+fn put_test(b: &mut Buffer, name: &[u8], t: Result<Test, Error>)
+    uses alloc
+{
+    match t {
+        Ok(v) => {
+            let w = [v.estimate, v.statistic, v.df, v.p_value, v.effect, v.ln_p];
+            floats(&mut b, &name, &w);
+        }
+        Err(_) => no_numbers(&mut b, &name),
+    }
+}
+
+fn put_hoeffding(b: &mut Buffer, h: Result<Hoeffding, Error>)
+    uses alloc
+{
+    match h {
+        Ok(v) => {
+            let w = [v.value];
+            floats(&mut b, "hoeffding", &w);
+        }
+        Err(_) => no_numbers(&mut b, "hoeffding"),
+    }
+}
+
+fn put_shared(b: &mut Buffer, name: &[u8], s: Result<Shared, Error>)
+    uses alloc
+{
+    match s {
+        Ok(v) => {
+            let w = [
+                v.information,
+                v.correlation,
+                v.tied as% f64,
+                v.used as% f64,
+                v.missing as% f64,
+            ];
+            floats(&mut b, &name, &w);
+        }
+        Err(_) => no_numbers(&mut b, &name),
+    }
+}
+
+fn put_maximal(b: &mut Buffer, m: Result<Maximal, Error>)
+    uses alloc
+{
+    match m {
+        Ok(v) => {
+            let w = [v.value];
+            floats(&mut b, "maximal", &w);
+            floats(&mut b, "first", &v.first);
+            floats(&mut b, "second", &v.second);
+        }
+        Err(_) => no_numbers(&mut b, "maximal"),
+    }
+}
+
+fn pair_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 1000);
+    let kind = k % 9;
+    let more = pick(&mut g, if k % 2 == 0 { 5 } else { 24 });
+    let n = 2 +% more;
+    let t = drawn(kind, n, &mut g)?;
+    let head = [k, kind, n];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &t.x);
+    floats(&mut b, "y", &t.y);
+    put_xi(&mut b, xi(&t.x, &t.y));
+    put_test(&mut b, "xitest", xi_test(&t.x, &t.y));
+    put_hoeffding(&mut b, hoeffding(&t.x, &t.y));
+    let near = 1 +% k % 4;
+    put_shared(
+        &mut b,
+        "normal",
+        information_near(&t.x, &t.y, Near { k: near, scale: Scale::Normal }),
+    );
+    put_shared(
+        &mut b,
+        "deviation",
+        information_near(&t.x, &t.y, Near { k: near, scale: Scale::Deviation }),
+    );
+    let mut codes: Vec<usize> = vec_new();
+    for _i in 0..n {
+        let c = pick(&mut g, 3);
+        push(&mut codes, 7 *% c)?;
+    }
+    counts(&mut b, "codes", &codes);
+    put_shared(&mut b, "between", information_between(&codes, &t.y, near));
+    put_maximal(&mut b, maximal_binned(&t.x, &t.y, 2 +% k % 4));
+    Ok(())
+}
+
+// ---- Tables of counts ----
+
+fn put_counted(b: &mut Buffer, c: Result<Counted, Error>)
+    uses alloc
+{
+    match c {
+        Ok(v) => {
+            let w = [v.plugin, v.miller, v.jackknife, v.chance, v.adjusted, v.most];
+            floats(&mut b, "counted", &w);
+        }
+        Err(_) => no_numbers(&mut b, "counted"),
+    }
+}
+
+fn table_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 2000);
+    let more_rows = pick(&mut g, 4);
+    let more_cols = pick(&mut g, 4);
+    let (rows, cols) = (1 +% more_rows, 1 +% more_cols);
+    // Every third table is small enough to visit all orders.
+    let most: usize = if k % 3 == 0 { 7 } else { if k % 3 == 1 { 40 } else { 3000 } };
+    let more = pick(&mut g, most);
+    let n = 1 +% more;
+    let mut first: Vec<usize> = vec_new();
+    let mut second: Vec<usize> = vec_new();
+    for _i in 0..n {
+        let a = pick(&mut g, rows);
+        let c = pick(&mut g, cols);
+        let u = uniform(&mut g);
+        push(&mut first, a)?;
+        push(&mut second, if k % 2 == 0 && u < 0.5 && cols > 0 { a % cols } else { c })?;
+    }
+    let t = contingency(&first, rows, &second, cols)?;
+    let head = [k, rows, cols, n];
+    counts(&mut b, "case", &head);
+    counts(&mut b, "counts", &t.counts);
+    put_counted(&mut b, counted(&t));
+    put_test(&mut b, "ratio", counted_test(&t));
+    put_maximal(&mut b, maximal(&t));
+    Ok(())
+}
+
+// ---- Cells ----
+
+fn cells_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 3000);
+    let kind = [0usize, 1, 5, 4, 7, 3];
+    let size = [40usize, 150, 400, 7, 1000];
+    let n = size[(k / 6) % 5];
+    let t = drawn(kind[k % 6], n, &mut g)?;
+    let o = if k % 7 == 3 { Cells { level: 0.2, least: 1 } } else { cells_default() };
+    let head = [k, kind[k % 6], n, o.least];
+    counts(&mut b, "case", &head);
+    let level = [o.level];
+    floats(&mut b, "level", &level);
+    floats(&mut b, "x", &t.x);
+    floats(&mut b, "y", &t.y);
+    put_shared(&mut b, "cells", information_cells(&t.x, &t.y, o));
+    Ok(())
+}
+
+// ---- Orders ----
+
+fn measure_of(k: usize) -> Measure {
+    if k < 4 {
+        return if k == 0 {
+            Measure::Pearson
+        } else {
+            if k == 1 {
+                Measure::Spearman
+            } else {
+                if k == 2 { Measure::Distance } else { Measure::Xi }
+            }
+        };
+    }
+    if k == 4 {
+        Measure::Hoeffding
+    } else {
+        if k == 5 {
+            Measure::Near(3)
+        } else {
+            if k == 6 { Measure::Cells } else { Measure::Maximal(5) }
+        }
+    }
+}
+
+const MEASURES: usize = 8;
+
+/// All 120 orders of five pairs, and the value of the measure for the data.
+fn order_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 4000);
+    let t = drawn(if k % 3 == 1 { 1 } else { 5 }, 5, &mut g)?;
+    let which = k % MEASURES;
+    let m = measure_of(which);
+    let head = [k, which, 5];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &t.x);
+    floats(&mut b, "y", &t.y);
+    let v = measured(&t.x, &t.y, m)?;
+    let one = [v];
+    floats(&mut b, "value", &one);
+    let p = independence(&t.x, &t.y, m, 200, &mut g);
+    match p {
+        Ok(q) => put_permuted(&mut b, &q),
+        Err(_) => no_numbers(&mut b, "permuted"),
+    }
+    Ok(())
+}
+
+fn put_permuted(b: &mut Buffer, p: &Permuted)
+    uses alloc
+{
+    let w = [p.test.p_value, p.test.statistic, p.test.effect];
+    floats(&mut b, "permuted", &w);
+    let c = [p.extreme as usize, p.arrangements as usize];
+    counts(&mut b, "visited", &c);
+}
+
+// ---- Refusals and edges ----
+
+fn refused(m: Result<f64, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn missing(m: Result<f64, Error>) -> bool {
+    match m {
+        Ok(v) => v != v,
+        Err(_) => false,
+    }
+}
+
+fn no_shared(s: Result<Shared, Error>) -> bool {
+    match s {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(77);
+    let t = drawn(0, 12, &mut g)?;
+    let short = filled(11, 1.0)?;
+    let mut bad = copied(&t.y)?;
+    let flat = filled(12, 1.0)?;
+    let nothing: Vec<f64> = vec_new();
+    for k in 0..MEASURES {
+        let m = measure_of(k);
+        r.expect("other lengths", refused(measured(&t.x, &short, m)));
+        r.expect("nothing", missing(measured(&nothing, &nothing, m)));
+        if bad.len() > 3 {
+            bad[3] = NAN;
+        }
+        r.expect("a missing value", refused(measured(&t.x, &bad, m)));
+        if bad.len() > 3 {
+            bad[3] = INFINITY;
+        }
+        r.expect("an infinity", refused(measured(&t.x, &bad, m)));
+        // Without a finite value the measure is a NaN or a number, and not an error.
+        r.expect("a constant variable", !refused(measured(&t.x, &flat, m)));
+    }
+    let o = near_default();
+    r.expect(
+        "no neighbours",
+        no_shared(information_near(&t.x, &t.y, Near { k: 0, scale: o.scale })),
+    );
+    r.expect(
+        "as many neighbours as pairs",
+        no_shared(information_near(&t.x, &t.y, Near { k: 12, scale: o.scale })),
+    );
+    r.expect(
+        "a level of 1",
+        no_shared(information_cells(&t.x, &t.y, Cells { level: 1.0, least: 8 })),
+    );
+    let codes: Vec<usize> = filled(12, 4usize)?;
+    r.expect("no neighbours in a category", no_shared(information_between(&codes, &t.y, 0)));
+    let few = filled(11, 4usize)?;
+    r.expect("fewer codes", no_shared(information_between(&few, &t.y, 3)));
+    Ok(())
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(78);
+    let t = drawn(5, 40, &mut g)?;
+    let mut x = copied(&t.x)?;
+    let mut y = copied(&t.y)?;
+    push(&mut x, NAN)?;
+    push(&mut y, 1.0)?;
+    push(&mut x, 0.0)?;
+    push(&mut y, NAN)?;
+    let a = xi(&t.x, &t.y)?;
+    let b = xi_present(&x, &y)?;
+    r.expect("xi without the missing pairs", a.value == b.value && b.missing == 2 && b.used == 40);
+    let c = hoeffding(&t.x, &t.y)?;
+    let d = hoeffding_present(&x, &y)?;
+    r.expect("D without the missing pairs", c.value == d.value && d.missing == 2);
+    let e = information_near(&t.x, &t.y, near_default())?;
+    let f = information_near_present(&x, &y, near_default())?;
+    r.expect(
+        "neighbours without the missing pairs",
+        e.information == f.information && f.missing == 2,
+    );
+    let h = information_cells(&t.x, &t.y, cells_default())?;
+    let i = information_cells_present(&x, &y, cells_default())?;
+    r.expect("cells without the missing pairs", h.information == i.information && i.missing == 2);
+    // The ranks alone matter, so a rising change of a variable changes nothing.
+    let mut u: Vec<f64> = vec_new();
+    for k in 0..t.x.len() {
+        if k < t.x.len() {
+            push(&mut u, ml_exp::exp(t.x[k]))?;
+        }
+    }
+    for k in 3..MEASURES {
+        let m = measure_of(k);
+        let v = measured(&t.x, &t.y, m)?;
+        let w = measured(&u, &t.y, m)?;
+        r.expect("the same for the exponentials", v == w);
+    }
+    // One order of the pairs or another.
+    let mut p: Vec<f64> = vec_new();
+    let mut q: Vec<f64> = vec_new();
+    let size = t.x.len();
+    for k in 0..size {
+        let back = size -% 1 -% k;
+        if back < t.x.len() && back < t.y.len() {
+            push(&mut p, t.x[back])?;
+            push(&mut q, t.y[back])?;
+        }
+    }
+    let mut first: Vec<f64> = vec_new();
+    let mut second: Vec<f64> = vec_new();
+    for k in 3..MEASURES {
+        let m = measure_of(k);
+        let v = measured(&t.x, &t.y, m)?;
+        let w = measured(&p, &q, m)?;
+        push(&mut first, v)?;
+        push(&mut second, if f64_abs(v - w) < 1e-13 { v } else { w })?;
+    }
+    r.expect("the order of the pairs", same_bits(&first, &second));
+    Ok(())
+}
+
+// ---- Simulation ----
+
+/// How often each test rejects at 0.05 for 20 independent pairs, with 99 random orders.
+fn levels(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..MEASURES {
+        let mut g = seeded(k as u64 +% 5000);
+        let mut rejected: usize = 0;
+        for i in 0..tables {
+            let t = drawn(if i % 2 == 0 { 0 } else { 1 }, 20, &mut g)?;
+            let p = independence(&t.x, &t.y, measure_of(k), 99, &mut g)?;
+            if p.test.p_value <= 0.05 {
+                rejected = rejected +% 1;
+            }
+        }
+        let line = [k, tables, rejected];
+        counts(&mut b, "level", &line);
+    }
+    // The normal approximation of the test of xi.
+    let sizes = [10usize, 20, 50, 200, 1000];
+    for s in 0..5usize {
+        let mut g = seeded(s as u64 +% 5100);
+        let mut rejected: usize = 0;
+        for _i in 0..20 *% tables {
+            let t = drawn(0, sizes[s], &mut g)?;
+            let p = xi_test(&t.x, &t.y)?;
+            if p.p_value <= 0.05 {
+                rejected = rejected +% 1;
+            }
+        }
+        let line = [sizes[s], 20 *% tables, rejected];
+        counts(&mut b, "xilevel", &line);
+    }
+    Ok(())
+}
+
+/// The mean and the mean square of every measure for independent uniform numbers.
+fn unrelated(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [20usize, 50, 100, 200, 1000, 5000];
+    for s in 0..6usize {
+        let n = sizes[s];
+        let many = if n > 200 { tables / 10 } else { tables };
+        let mut g = seeded(s as u64 +% 6000);
+        let mut sums = filled(MEASURES, 0.0)?;
+        let mut squares = filled(MEASURES, 0.0)?;
+        for _i in 0..many {
+            let t = shaped_pairs(5, n, 0.0, &mut g)?;
+            add_measures(&t, &mut sums, &mut squares)?;
+        }
+        let head = [n, many];
+        counts(&mut b, "unrelated", &head);
+        floats(&mut b, "sums", &sums);
+        floats(&mut b, "squares", &squares);
+    }
+    Ok(())
+}
+
+fn add_measures(t: &Two, sums: &mut Vec<f64>, squares: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..MEASURES {
+        let v = measured(&t.x, &t.y, measure_of(k))?;
+        if k < sums.len() && k < squares.len() {
+            sums[k] = sums[k] + v;
+            squares[k] = squares[k] + v * v;
+        }
+    }
+    Ok(())
+}
+
+/// Normal pairs, whose mutual information is `-ln(1 - r^2) / 2`.
+fn correlated(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [100usize, 1000];
+    let share = [0.3, 0.6, 0.9, 0.99];
+    for s in 0..2usize {
+        for c in 0..4usize {
+            let mut g = seeded((10 *% s +% c) as u64 +% 7000);
+            let mut sums = filled(MEASURES, 0.0)?;
+            let mut squares = filled(MEASURES, 0.0)?;
+            for _i in 0..tables {
+                let mut x: Vec<f64> = vec_new();
+                let mut y: Vec<f64> = vec_new();
+                for _j in 0..sizes[s] {
+                    let u = normal(&mut g);
+                    let v = normal(&mut g);
+                    push(&mut x, u)?;
+                    push(&mut y, share[c] * u + f64_sqrt(1.0 - share[c] * share[c]) * v)?;
+                }
+                let t = Two { x: x, y: y };
+                add_measures(&t, &mut sums, &mut squares)?;
+            }
+            let head = [sizes[s], tables, c];
+            counts(&mut b, "correlated", &head);
+            floats(&mut b, "sums", &sums);
+            floats(&mut b, "squares", &squares);
+        }
+    }
+    Ok(())
+}
+
+/// `n` pairs around a shape: 0 the line `y = x`, 1 the parabola `y = 2 x^2 - 1`, 2 a circle, 3 the sine
+/// `y = sin(2 pi x)`, 4 two clumps at (-1, -1) and (1, 1), 5 none. `x` is uniform from -1 to 1 for the functions, and
+/// the angle is uniform for the circle. Normal noise is added to `y`, and for the circle and the clumps to `x` as well.
+fn shaped_pairs(shape: usize, n: usize, noise: f64, g: &mut Rng) -> Result<Two, Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = uniform_between(&mut g, -1.0, 1.0);
+        let w = uniform_between(&mut g, -1.0, 1.0);
+        let a = normal(&mut g);
+        let c = normal(&mut g);
+        let half = 3.141592653589793 * u;
+        let side = if u < 0.0 { -1.0 } else { 1.0 };
+        let both = shape == 2 || shape == 4;
+        let first = if shape == 2 { ml_trig::cos(half) } else { if shape == 4 { side } else { u } };
+        let second = if shape == 0 {
+            u
+        } else {
+            if shape == 1 {
+                2.0 * u * u - 1.0
+            } else {
+                if shape == 2 {
+                    ml_trig::sin(half)
+                } else {
+                    if shape == 3 {
+                        ml_trig::sin(2.0 * half)
+                    } else {
+                        if shape == 4 { side } else { w }
+                    }
+                }
+            }
+        };
+        push(&mut x, if both { first + noise * a } else { first })?;
+        push(&mut y, second + noise * c)?;
+    }
+    Ok(Two { x: x, y: y })
+}
+
+fn shuffled(v: &[f64], g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = copied(&v)?;
+    let n = out.len();
+    for i in 0..n
+        invariant out.len() == n
+    {
+        let more = below(&mut g, (n - i) as u64);
+        let j = i +% more as% usize;
+        if j < n {
+            let t = out[i];
+            out[i] = out[j];
+            out[j] = t;
+        }
+    }
+    Ok(out)
+}
+
+/// The size of a measure as its test counts it.
+fn strength(k: usize, v: f64) -> f64 {
+    if k < 2 { f64_abs(v) } else { v }
+}
+
+/// For every shape, noise and measure the mean value, and the share of tables that a test of size 0.05 finds. The value
+/// that must be exceeded is the 0.95 quantile of the measure over `shuffles` tables whose `y` are in random order.
+fn shapes(b: &mut Buffer, n: usize, shuffles: usize, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let noise = [0.0, 0.1, 0.3, 0.6, 1.0];
+    for shape in 0..5usize {
+        for s in 0..5usize {
+            let mut g = seeded((100 *% shape +% 10 *% s) as u64 +% 8000 +% n as u64 *% 1000);
+            let mut limits: Vec<f64> = vec_new();
+            for k in 0..MEASURES {
+                let mut own: Vec<f64> = vec_new();
+                for _i in 0..shuffles {
+                    let t = shaped_pairs(shape, n, noise[s], &mut g)?;
+                    let y = shuffled(&t.y, &mut g)?;
+                    let v = measured(&t.x, &y, measure_of(k))?;
+                    push(&mut own, strength(k, v))?;
+                }
+                let w = ml_stats_order::sorted(&own)?;
+                let place = shuffles -% shuffles / 20;
+                push(&mut limits, if place < w.len() { w[place] } else { NAN })?;
+            }
+            let mut sums = filled(MEASURES, 0.0)?;
+            let mut found = filled(MEASURES, 0.0)?;
+            for _i in 0..tables {
+                let t = shaped_pairs(shape, n, noise[s], &mut g)?;
+                for k in 0..MEASURES {
+                    let v = measured(&t.x, &t.y, measure_of(k))?;
+                    let above = k < limits.len() && strength(k, v) > limits[k];
+                    if k < sums.len() && k < found.len() {
+                        sums[k] = sums[k] + strength(k, v);
+                        found[k] = found[k] + if above { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+            let head = [shape, s, n, tables, shuffles];
+            counts(&mut b, "shape", &head);
+            let own = [noise[s]];
+            floats(&mut b, "noise", &own);
+            floats(&mut b, "limits", &limits);
+            floats(&mut b, "sums", &sums);
+            floats(&mut b, "found", &found);
+        }
+    }
+    Ok(())
+}
+
+// ---- Codes ----
+
+/// Add numbers and their squares.
+fn add(v: &[f64], sums: &mut Vec<f64>, squares: &mut Vec<f64>) {
+    for k in 0..v.len() {
+        if k < sums.len() && k < squares.len() {
+            sums[k] = sums[k] + v[k];
+            squares[k] = squares[k] + v[k] * v[k];
+        }
+    }
+}
+
+fn put_sums(b: &mut Buffer, name: &[u8], head: &[usize], sums: &[f64], squares: &[f64])
+    uses alloc
+{
+    counts(&mut b, &name, &head);
+    floats(&mut b, "sums", &sums);
+    floats(&mut b, "squares", &squares);
+}
+
+fn categories(b: &mut Buffer, n: usize, way: usize, tables: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let mut sums = filled(5, 0.0)?;
+    let mut squares = filled(5, 0.0)?;
+    for _t in 0..tables {
+        let mut first: Vec<usize> = vec_new();
+        let mut second: Vec<usize> = vec_new();
+        for _i in 0..n {
+            let u = pick(&mut g, 5);
+            let v = pick(&mut g, 5);
+            let agree = pick(&mut g, 2);
+            push(&mut first, u)?;
+            push(&mut second, if way == 1 && agree == 1 { u } else { v })?;
+        }
+        let table = contingency(&first, 5, &second, 5)?;
+        let c = counted(&table)?;
+        let own = [c.plugin, c.miller, c.jackknife, c.plugin - c.chance, c.adjusted];
+        add(&own, &mut sums, &mut squares);
+    }
+    let head = [n, way, tables];
+    put_sums(&mut b, "categories", &head, &sums, &squares);
+    Ok(())
+}
+
+fn groups(b: &mut Buffer, n: usize, way: usize, tables: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let mut sums = filled(1, 0.0)?;
+    let mut squares = filled(1, 0.0)?;
+    for _t in 0..tables {
+        let mut codes: Vec<usize> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        for _i in 0..n {
+            let u = pick(&mut g, 3);
+            let z = normal(&mut g);
+            push(&mut codes, u)?;
+            push(&mut y, if way == 1 { z + u as% f64 } else { z })?;
+        }
+        let s = information_between(&codes, &y, 3)?;
+        let own = [s.information];
+        add(&own, &mut sums, &mut squares);
+    }
+    let head = [n, way, tables];
+    put_sums(&mut b, "groups", &head, &sums, &squares);
+    Ok(())
+}
+
+fn whole(b: &mut Buffer, levels: usize, tables: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let mut sums = filled(3, 0.0)?;
+    let mut squares = filled(3, 0.0)?;
+    for _t in 0..tables {
+        let mut x: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        for _i in 0..100usize {
+            let u = pick(&mut g, levels);
+            let v = pick(&mut g, levels);
+            push(&mut x, u as% f64)?;
+            push(&mut y, v as% f64)?;
+        }
+        let s = information_near(&x, &y, near_default())?;
+        let c = information_cells(&x, &y, cells_default())?;
+        let own = [s.information, c.information, s.tied as% f64];
+        add(&own, &mut sums, &mut squares);
+    }
+    let head = [levels, tables];
+    put_sums(&mut b, "whole", &head, &sums, &squares);
+    Ok(())
+}
+
+/// Append for 50, 200 and 1,000 rows, each for unrelated variables and for related ones, the sums and the sums of squares over `tables` tables of
+///
+/// - `categories`: the plug-in estimate, that of Miller and Madow, the jackknife, the plug-in estimate less `chance`, and `adjusted`, for two categories with
+///   five equally probable levels. The related ones agree with the probability 1/2 and are unrelated otherwise.
+/// - `groups`: `information_between` for three groups and a normal number. The means of the related ones are 0, 1 and 2.
+///
+/// and `whole`: `information_near` and `information_cells` for 100 pairs of unrelated whole numbers from 1 to 2, 5, 10, 30 and 100.
+fn coded(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [50usize, 200, 1000];
+    for s in 0..3usize {
+        for way in 0..2usize {
+            let mut g = seeded((10 *% s +% way) as u64 +% 9000);
+            categories(&mut b, sizes[s], way, tables, &mut g)?;
+            groups(&mut b, sizes[s], way, tables, &mut g)?;
+        }
+    }
+    let levels = [2usize, 5, 10, 30, 100];
+    for s in 0..5usize {
+        let mut g = seeded(s as u64 +% 9100);
+        whole(&mut b, levels[s], tables, &mut g)?;
+    }
+    Ok(())
+}

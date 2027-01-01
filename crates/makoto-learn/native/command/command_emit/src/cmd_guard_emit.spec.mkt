@@ -1,0 +1,100 @@
+use cmd_form::Words;
+use learn_failure::Failure;
+use learn_sequence_decoder::{Decoder, Head};
+use learn_sequence_program::Function;
+use learn_sequence_rule::Stop;
+use learn_sequence_tree::Predicate;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Code for the test that ends a sequence before a row. The test reads the row, the context and the
+// position.
+
+pub enum Guard {
+    /// One comparison.
+    Simple(Stop),
+    /// A tree of tests on bytes.
+    Decision(Predicate),
+    /// A tree of tests that can read the whole position, or a table of states.
+    Learned(Function),
+    /// A function that the package has, as in `model::stop`.
+    Custom(Vec<u8>),
+}
+
+/// The start of a function's name after its module.
+pub fn bare(name: &[u8]) -> usize
+    ensures result <= name.len();
+
+example bare([109, 58, 58, 102]) == 3;
+example bare([109, 58, 58, 102]) != 5;
+
+/// The start of an `if` that passes when the sequence ends. The current row is in `row` and the
+/// position in `{p}index`.
+pub fn condition(g: &Guard, w: &Words, row: &[Vec<u8>], context: &[Vec<u8>]) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+    ensures row.len() == 0 ==> is_err(result);
+
+example condition(
+    Guard::Custom([102]),
+    Words { keys: [], values: [], full: false },
+    [],
+    [],
+) admits Err(Failure { kind: Error::Shape, text: [] });
+example condition(
+    Guard::Custom([102]),
+    Words { keys: [], values: [], full: false },
+    [],
+    [],
+) forbids Ok([]);
+
+/// Whether the first row gives the number of rows.
+pub fn known(g: &Guard, d: &Decoder) -> Result<bool, Failure>
+    uses alloc
+    ensures d.initial.len() == 0
+        ==> match result {
+            Ok(x) => !x,
+            Err(_) => true,
+        };
+
+example known(
+    Guard::Custom([102]),
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) admits Ok(false);
+example known(
+    Guard::Custom([102]),
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) forbids Ok(true);
+
+/// Append the statements that compute the number of rows from the first row, whose values are in
+/// `row`, and return an expression for it. `None` unless it is `known`. The names of `w` have to
+/// include those of `name_rows` and `limit`.
+pub fn counted(
+    code: &mut Buffer,
+    g: &Guard,
+    w: &Words,
+    row: &[Vec<u8>],
+    context: &[Vec<u8>],
+    d: &Decoder,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    ensures row.len() == 0 ==> is_err(result);
+
+example counted(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    Guard::Custom([102]),
+    Words { keys: [], values: [], full: false },
+    [[97]],
+    [],
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) admits Ok(None);
+example counted(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    Guard::Custom([102]),
+    Words { keys: [], values: [], full: false },
+    [],
+    [],
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) forbids Ok(None);

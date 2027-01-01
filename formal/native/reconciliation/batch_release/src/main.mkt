@@ -50,19 +50,20 @@ fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
     concat(&text,b"\n")
 }
 
-// The trusted benchmark supplies both commands. The manifest selects
-// the same CPU-time option validated by baseline_checks inputs.
-fn arguments(work: &[u8], compiler: bool) -> Option<Vec<u8>> uses alloc,fs {
+// The trusted benchmark supplies both recorded commands. The manifest
+// selects the same CPU-time option validated by baseline_checks inputs.
+// Only the C command is ever given out to run.
+fn arguments(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let pins = doc(&work,b"recipe")?;
     let manifest = doc(&work,b"manifest")?;
     let cpu = std::json_value::boolean(&manifest,field(&manifest,0,b"thread_cpu"))?;
     let plan = if cpu { take(&pins,b"thread")? } else { take(&pins,b"plain")? };
     let rows = array_offsets(&plan,0)?;
     if rows.len() != 2 { return None; }
-    let row = if compiler { rows[0] } else { rows[1] };
-    let tool = string(&plan,item(&plan,row,0))?;
-    if (compiler && !equal(&tool,b"clang")) || (!compiler && !equal(&tool,b"rustc")) { return None; }
-    let args = array_offsets(&plan,row)?;
+    let tool = string(&plan,item(&plan,rows[0],0))?;
+    let other = string(&plan,item(&plan,rows[1],0))?;
+    if !equal(&tool,b"clang") || !equal(&other,b"rustc") { return None; }
+    let args = array_offsets(&plan,rows[0])?;
     let mut out = writer();
     for i in 0usize..args.len() {
         if i >= args.len() { return None; }
@@ -96,20 +97,51 @@ fn source(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
     std::json_edit::disjoint_union(&projection,&details)
 }
 
-fn rebuild(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+// The sources of the archived caller, as recorded. Nothing compiles them.
+fn caller_sources(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let names = b"[\"main.rs\",\"oracles.rs\",\"selfcheck.rs\",\"timing.rs\",\"kernel.c\"]";
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..5usize {
+        let name = string(&names,item(&names,0,i))?;
+        let file = concat(b"archive/",&name)?;
+        let actual = digest(&work,&file)?;
+        add(&mut fields,&name,&actual,true)?;
+    }
+    object(&fields)
+}
+
+// The reader compared the archived image with itself, so its report says
+// nothing about a new link. Keep the facts about the one image, tie them
+// to the recorded files and say that the caller was not rebuilt.
+fn image(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
     let archived = digest(&work,b"archive/kernel.o")?;
     let fresh = digest(&work,b"build/kernel.o")?;
     if !equal(&archived,&fresh) { eprint_bytes(b"changed C object\n"); return None; }
     let layout = doc(&work,b"comparison")?;
-    let before = digest(&work,b"archive/measure")?;
-    let after = digest(&work,b"build/measure")?;
-    let expected = string(&layout,field(&layout,0,b"image_sha256"))?;
-    let checked = string(&layout,field(&layout,0,b"rebuild_sha256"))?;
-    if !equal(&before,&expected) || !equal(&after,&checked) { return None; }
+    let actual = digest(&work,b"archive/measure")?;
+    let first = string(&layout,field(&layout,0,b"image_sha256"))?;
+    let second = string(&layout,field(&layout,0,b"rebuild_sha256"))?;
+    if !equal(&actual,&first) || !equal(&actual,&second) { eprint_bytes(b"changed archived image\n"); return None; }
+    let sources = caller_sources(&work)?;
     let mut fields: Vec<u8> = vec_new();
-    add(&mut fields,b"object_sha256",&fresh,true)?;
-    let details = object(&fields)?;
-    std::json_edit::disjoint_union(&layout,&details)
+    add(&mut fields,b"kernel.o",&fresh,true)?;
+    add(&mut fields,b"measure",&actual,true)?;
+    let built = object(&fields)?;
+    let files = std::json_edit::disjoint_union(&sources,&built)?;
+    let manifest = doc(&work,b"manifest")?;
+    let names = b"[\"main.rs\",\"oracles.rs\",\"selfcheck.rs\",\"timing.rs\",\"kernel.c\",\"kernel.o\",\"measure\"]";
+    let all = take(&manifest,b"files")?;
+    let recorded = std::json_members::select_fields(&all,0,&names)?;
+    let expected = std::json_order::sorted_ascii(&recorded)?;
+    let observed = std::json_order::sorted_ascii(&files)?;
+    if !equal(&expected,&observed) { eprint_bytes(b"archived caller or image differs from its record\n"); return None; }
+    let facts = std::json_members::omit_fields(&layout,0,b"[\"rebuild_sha256\",\"whole_file_identical\"]")?;
+    let mut extra: Vec<u8> = vec_new();
+    add(&mut extra,b"object_sha256",&fresh,true)?;
+    add(&mut extra,b"caller_sources",&sources,false)?;
+    add(&mut extra,b"caller_rebuilt",b"false",false)?;
+    let details = object(&extra)?;
+    std::json_edit::disjoint_union(&facts,&details)
 }
 
 fn report(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
@@ -117,13 +149,13 @@ fn report(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
     let base = digest(&work,b"base/manifest.json")?;
     let timing = doc(&work,b"timing")?;
     let release = doc(&work,b"source")?;
-    let link = doc(&work,b"rebuild")?;
+    let link = doc(&work,b"image")?;
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"manifest_sha256",&input,true)?;
     add(&mut fields,b"baseline_manifest_sha256",&base,true)?;
     add(&mut fields,b"timing",&timing,false)?;
     add(&mut fields,b"source",&release,false)?;
-    add(&mut fields,b"rebuild",&link,false)?;
+    add(&mut fields,b"image",&link,false)?;
     if !equal(&family,b"carry") && !equal(&family,b"payment") {
         let name = if equal(&family,b"room") { copy(b"payment_manifest_sha256")? }
             else if equal(&family,b"grouped") { copy(b"capacity_manifest_sha256")? }
@@ -136,7 +168,7 @@ fn report(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
         let fixture = doc(&work,b"fixture")?;
         let expected = string(&fixture,field(&fixture,0,b"function_sha256"))?;
         if !equal(&observed,&expected) {
-            eprint_bytes(b"rebuilt linked body changed\n"); return None;
+            eprint_bytes(b"archived linked body changed\n"); return None;
         }
     }
     object(&fields)
@@ -144,7 +176,7 @@ fn report(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
 
 fn summary(family: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let release = doc(&work,b"source")?;
-    let link = doc(&work,b"rebuild")?;
+    let link = doc(&work,b"image")?;
     let info = take(&release,b"summary")?;
     let locked = take(&release,b"locked_files")?;
     let body = string(&link,field(&link,0,b"function_sha256"))?;
@@ -223,7 +255,11 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
     let mut extra = [0u8;1];
     let last = os_arg(4,&mut extra);
     if last != -2 { return None; }
-    if equal(&mode,b"clang") || equal(&mode,b"rustc") { return arguments(&work,equal(&mode,b"clang")); }
+    if equal(&mode,b"clang") { return arguments(&work); }
+    if equal(&mode,b"rustc") || equal(&mode,b"rebuild") {
+        eprint_bytes(b"the archived Rust caller cannot be built again\n");
+        return None;
+    }
     if equal(&mode,b"edits") {
         let data = raw(&work,b"project-edits")?;
         return std::binary_records::stage(&data,&work,b"proof-",count(&family)?,3);
@@ -232,7 +268,7 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
     if equal(&mode,b"observe") { return observation(&family,&work); }
     let data = if equal(&mode,b"report") { report(&family,&work)? }
         else if equal(&mode,b"source") { source(&work)? }
-        else if equal(&mode,b"rebuild") { rebuild(&work)? }
+        else if equal(&mode,b"image") { image(&work)? }
         else if equal(&mode,b"controls") { controls(&family,&work)? }
         else { return None; };
     pretty(&data)

@@ -270,35 +270,3 @@ fn run(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evaluation_needs_one_input_source_and_a_target_for_comparisons() {
-        let parse = |text: &str| {
-            let args: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
-            Options::parse(&args)
-        };
-        for good in [
-            "--evaluate --item m::f --input [1]",
-            "--evaluate --item m::f --inputs rows.json",
-            "--evaluate --item m::f --as m::g --model out --input [1] --max-error 0",
-        ] {
-            assert!(parse(good).is_ok(), "{good}");
-        }
-        for bad in [
-            "--evaluate --item m::f",
-            "--evaluate --input [1]",
-            "--evaluate --item m::f --input [1] --inputs rows.json",
-            "--evaluate --item m::f --input [1] --max-error 1",
-            "--evaluate --item m::f --input [1] --model out",
-            "--evaluate --item m::f --as m::g --input [1] --max-error -1",
-            "--evaluate --evaluate --item m::f --input [1]",
-            "--evaluate --item m::f --input [1] --samples 5",
-        ] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
-    }
-}

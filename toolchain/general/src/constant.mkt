@@ -1,0 +1,82 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+
+// The values of array lengths and of size arguments. Their expressions are
+// needed before any type is known, so this evaluation works on the tree. The
+// type checker sees the same expressions again and requires `usize`.
+
+fn operate(m: &mut [usize], node: usize, a: usize, b: usize) -> usize {
+    let kind: usize = get(&m, node, tree::A);
+    let limit: usize = 18446744073709551615;
+    if kind == 43 && a <= limit - b { return a + b; }
+    if kind == 45 && b <= a { return a - b; }
+    if kind == 42 && (b == 0 || a <= limit / b) { return a *% b; }
+    if kind == 47 && b != 0 { return a / b; }
+    if kind == 37 && b != 0 { return a % b; }
+    if kind == 38 { return a & b; }
+    if kind == 124 { return a | b; }
+    if kind == 94 { return a ^ b; }
+    blame(&mut m, faults::CONSTANT, node);
+    return 0;
+}
+
+fn number(m: &mut [usize], node: usize) -> usize {
+    let record: usize = get(&m, get(&m, node, tree::A), scanner::NAME);
+    let value: u128 = literal::value(&m, record);
+    let suffix: usize = get(&m, record, literal::SUFFIX);
+    if suffix != 0 && suffix != types::USIZE { blame(&mut m, faults::KIND, node); }
+    if value > 18446744073709551615 { blame(&mut m, faults::RANGE, node); return 0; }
+    return value as% usize;
+}
+
+// A constant is evaluated in the module that defines it.
+fn value(m: &mut [usize], node: usize, fuel: usize) -> usize decreases fuel {
+    if fuel == 0 { blame(&mut m, faults::CYCLE, node); return 0; }
+    let kind: usize = tree::kind(&m, node);
+    if kind == tree::NUMBER { return number(&mut m, node); }
+    if kind == tree::BINARY {
+        let left: usize = tree::first(&m, node);
+        let right: usize = tree::second(&m, node);
+        let a: usize = value(&mut m, left, fuel - 1);
+        let b: usize = value(&mut m, right, fuel - 1);
+        return operate(&mut m, node, a, b);
+    }
+    if kind == tree::CAST {
+        let inner: usize = tree::first(&m, node);
+        let same: usize = value(&mut m, inner, fuel - 1);
+        return same;
+    }
+    if kind != tree::NAME && kind != tree::TYPE_NAME { blame(&mut m, faults::CONSTANT, node); return 0; }
+    let item: usize = scope::path(&mut m, node);
+    if get(&m, item, names::KIND) != tree::CONST { blame(&mut m, faults::CONSTANT, node); return 0; }
+    let home: usize = global(&m, arena::HOME);
+    let part: usize = global(&m, arena::PART);
+    let within: usize = global(&m, arena::WITHIN);
+    let section: usize = get(&m, item, names::SECTION);
+    let body: usize = tree::second(&m, get(&m, item, names::NODE));
+    scope::enter(&mut m, item, section);
+    let found: usize = value(&mut m, body, fuel - 1);
+    set_global(&mut m, arena::HOME, home);
+    set_global(&mut m, arena::PART, part);
+    set_global(&mut m, arena::WITHIN, within);
+    return found;
+}
+
+// A size as a type: a number, or a size parameter that is in scope.
+pub fn size(m: &mut Vec<usize>, node: usize) -> usize {
+    let kind: usize = tree::kind(&m, node);
+    if (kind == tree::NAME || kind == tree::TYPE_NAME) && get(&m, node, tree::B) == 0 {
+        let name: usize = get(&m, node, tree::A);
+        let param: usize = scope::parameter(&mut m, name);
+        if param != 0 {
+            if get(&m, global(&m, arena::PARAMETER), tree::A) != 1 { blame(&mut m, faults::KIND, node); }
+            return param;
+        }
+    }
+    let count: usize = value(&mut m, node, 256);
+    if count > 65535 { blame(&mut m, faults::RANGE, node); }
+    return types::make(&mut m, types::SIZE, count, 0);
+}

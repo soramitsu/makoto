@@ -1,0 +1,321 @@
+use ml_model_points::segment;
+use ml_real::{frexp, is_finite, ldexp, order_key};
+use ml_sort::argsort;
+use ml_sum::{Pair, accumulate_product, pair_add, pair_div, pair_mul, total, two_product};
+use ml_vec::{filled, push};
+
+/// Neighbouring predictors with one value: the sums of `w y` and of `w`.
+#[derive(Copy)]
+struct Block {
+    start: usize,
+    moment: Pair,
+    weight: Pair,
+}
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// Whether the mean of `a` is at least that of `b`. True when either has no weight.
+fn not_below(a: Block, b: Block) -> bool {
+    let p = pair_mul(a.moment, b.weight);
+    let q = pair_mul(b.moment, a.weight);
+    p.hi > q.hi || (p.hi == q.hi && p.lo >= q.lo)
+}
+
+fn joined(a: Block, b: Block) -> Block {
+    Block {
+        start: a.start,
+        moment: pair_add(a.moment, b.moment),
+        weight: pair_add(a.weight, b.weight),
+    }
+}
+
+/// Add a block at the end and pool as long as the last two are in the wrong order. `n` blocks at
+/// the front of `stack` are in use, and the new number of them is returned.
+fn pooled(stack: &mut [Block], n: usize, next: Block) -> usize
+    requires n < stack.len()
+    ensures stack.len() == old(stack).len()
+    ensures result <= n + 1
+    ensures result > 0
+{
+    let mut b = next;
+    let mut k = n;
+    while k > 0
+        invariant k <= n && n < stack.len() && stack.len() == old(stack).len()
+        decreases k
+    {
+        let a = stack[k - 1];
+        if !not_below(a, b) {
+            break;
+        }
+        b = joined(a, b);
+        k = k - 1;
+    }
+    stack[k] = b;
+    k + 1
+}
+
+struct Rows {
+    order: Vec<usize>,
+    /// The start of each group of equal predictors in `order`, and the number of rows.
+    start: Vec<usize>,
+    y_scale: i32,
+    w_scale: i32,
+}
+
+fn scale_of(v: &[f64]) -> i32 {
+    let mut most = 0.0;
+    for i in 0..v.len() {
+        let a = f64_abs(v[i]);
+        most = if a > most { a } else { most };
+    }
+    let s = frexp(most);
+    s.exponent
+}
+
+fn keys(xs: &[f64], out: &mut [i64])
+    requires xs.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..xs.len() {
+        out[i] = order_key(xs[i] + 0.0);
+    }
+}
+
+fn starts(xs: &[f64], order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut last = 0.0;
+    for i in 0..order.len() {
+        let row = order[i];
+        let x = if row < xs.len() { xs[row] } else { last };
+        if i == 0 || x != last {
+            push(&mut out, i)?;
+        }
+        last = x;
+    }
+    push(&mut out, order.len())?;
+    Ok(out)
+}
+
+/// The sums of the rows `order[a..b]`, with the responses times `sign`.
+fn gathered(
+    ys: &[f64],
+    weights: &[f64],
+    r: &Rows,
+    a: usize,
+    b: usize,
+    sign: f64,
+    start: usize,
+) -> Block {
+    let mut s = Block { start: start, moment: ZERO, weight: ZERO };
+    if a <= b {
+        for i in a..b {
+            if i < r.order.len() {
+                let row = r.order[i];
+                if row < ys.len() {
+                    let w = if weights.len() == 0 {
+                        1.0
+                    } else {
+                        if row < weights.len() { ldexp(weights[row], 0 -% r.w_scale) } else { 0.0 }
+                    };
+                    let y = sign * ldexp(ys[row], 0 -% r.y_scale);
+                    s.moment = pair_add(s.moment, two_product(w, y));
+                    s.weight = pair_add(s.weight, Pair { hi: w, lo: 0.0 });
+                }
+            }
+        }
+    }
+    s
+}
+
+/// The blocks of the groups. `stack` has a place for each group. Returns their number.
+fn pool(ys: &[f64], weights: &[f64], r: &Rows, sign: f64, stack: &mut [Block]) -> usize
+    ensures stack.len() == old(stack).len()
+    ensures result <= stack.len()
+{
+    let mut n: usize = 0;
+    for k in 0..stack.len()
+        invariant stack.len() == old(stack).len()
+        invariant n <= k
+    {
+        if k + 1 >= r.start.len() {
+            break;
+        }
+        let b = gathered(&ys, &weights, &r, r.start[k], r.start[k + 1], sign, k);
+        n = pooled(&mut stack, n, b);
+    }
+    n
+}
+
+/// Write the values of the blocks to the groups.
+fn spread(stack: &[Block], n: usize, sign: f64, scale: i32, values: &mut [f64])
+    requires n <= stack.len()
+    ensures values.len() == old(values).len()
+{
+    for b in 0..n
+        invariant values.len() == old(values).len() && n <= stack.len()
+    {
+        let mean = pair_div(stack[b].moment, stack[b].weight);
+        let v = sign * ldexp(mean.hi, scale) + 0.0;
+        let from = stack[b].start;
+        let end = if b + 1 < n { stack[b + 1].start } else { values.len() };
+        if from <= end && end <= values.len() {
+            for k in from..end {
+                values[k] = v;
+            }
+        }
+    }
+}
+
+/// The first position of each run of equal values.
+fn runs(values: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..values.len() {
+        if k == 0 || values[k] != values[k - 1] {
+            push(&mut out, k)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The value at each row, and the sum of the weighted squares.
+fn back(ys: &[f64], weights: &[f64], r: &Rows, values: &[f64], fitted: &mut [f64]) -> f64
+    ensures fitted.len() == old(fitted).len()
+{
+    let mut s = ZERO;
+    for k in 0..values.len()
+        invariant fitted.len() == old(fitted).len()
+    {
+        if k + 1 < r.start.len() && r.start[k] <= r.start[k + 1] {
+            for i in r.start[k]..r.start[k + 1]
+                invariant fitted.len() == old(fitted).len() && k < values.len()
+            {
+                if i < r.order.len() {
+                    let row = r.order[i];
+                    if row < fitted.len() && row < ys.len() {
+                        fitted[row] = values[k];
+                        let e = ys[row] - values[k];
+                        let w = if row < weights.len() { weights[row] } else { 1.0 };
+                        accumulate_product(&mut s, w * e, e);
+                    }
+                }
+            }
+        }
+    }
+    total(s)
+}
+
+fn accepted(v: &[f64], least: f64) -> bool {
+    let mut good = true;
+    for i in 0..v.len() {
+        if !is_finite(v[i]) || v[i] < least {
+            good = false;
+        }
+    }
+    good
+}
+
+fn some_positive(v: &[f64]) -> bool {
+    let mut found = v.len() == 0;
+    for i in 0..v.len() {
+        if v[i] > 0.0 {
+            found = true;
+        }
+    }
+    found
+}
+
+fn groups(xs: &[f64], r: &Rows, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < r.start.len() && r.start[k] < r.order.len() {
+            let row = r.order[r.start[k]];
+            if row < xs.len() {
+                out[k] = xs[row] + 0.0;
+            }
+        }
+    }
+}
+
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], direction: Direction) -> Result<
+    Isotonic,
+    Error,
+> {
+    let c = fitted_curve(&xs, &ys, &weights, direction)?;
+    if c.fitted.len() != xs.len() || c.values.len() != c.xs.len() {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn fitted_curve(xs: &[f64], ys: &[f64], weights: &[f64], direction: Direction) -> Result<
+    Isotonic,
+    Error,
+>
+    uses alloc
+{
+    let n = xs.len();
+    if ys.len() != n || (weights.len() != n && weights.len() != 0) {
+        return Err(Error::Shape);
+    }
+    if n == 0 || !accepted(&xs, -1.0 / 0.0) || !accepted(&ys, -1.0 / 0.0) {
+        return Err(Error::Domain);
+    }
+    if !accepted(&weights, 0.0) || !some_positive(&weights) {
+        return Err(Error::Domain);
+    }
+    let sign = match direction {
+        Direction::Rising => 1.0,
+        Direction::Falling => -1.0,
+    };
+    let mut key = filled(n, 0i64)?;
+    keys(&xs, &mut key);
+    let order = argsort(&key)?;
+    let start = starts(&xs, &order)?;
+    let m = if start.len() > 0 { start.len() - 1 } else { 0 };
+    let r = Rows {
+        order: order,
+        start: start,
+        y_scale: scale_of(&ys),
+        w_scale: scale_of(&weights),
+    };
+    let mut stack = filled(m, Block { start: 0, moment: ZERO, weight: ZERO })?;
+    let count = pool(&ys, &weights, &r, sign, &mut stack);
+    let mut values = filled(m, 0.0)?;
+    spread(&stack, count, sign, r.y_scale, &mut values);
+    let mut places = filled(m, 0.0)?;
+    groups(&xs, &r, &mut places);
+    let mut fitted = filled(n, 0.0)?;
+    let squares = back(&ys, &weights, &r, &values, &mut fitted);
+    let blocks = runs(&values)?;
+    Ok(
+        Isotonic {
+            xs: places,
+            values: values,
+            blocks: blocks,
+            fitted: fitted,
+            residual_squares: squares,
+        },
+    )
+}
+
+pub fn at(c: &Isotonic, x: f64) -> f64 {
+    let m = c.xs.len();
+    if m == 0 || c.values.len() != m || !(x == x) {
+        return 0.0 / 0.0;
+    }
+    let k = segment(&c.xs, x);
+    if k >= m {
+        return 0.0 / 0.0;
+    }
+    if k + 1 >= m || x <= c.xs[k] {
+        return c.values[k];
+    }
+    // Halves, because the difference of two far predictors can overflow.
+    let u = (0.5 * x - 0.5 * c.xs[k]) / (0.5 * c.xs[k + 1] - 0.5 * c.xs[k]);
+    (1.0 - u) * c.values[k] + u * c.values[k + 1]
+}

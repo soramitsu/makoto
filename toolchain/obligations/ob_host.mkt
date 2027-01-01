@@ -1,0 +1,615 @@
+// Contracts of host records. Rules version 2 applies an intrinsic only
+// through its trusted contract, and a host contract has exactly the shapes
+// H1 to H6 of kotowari/04-verification.md section 9.12.
+use core_ids::BINDER_ID;
+use core_ids::BINDER_RANGE;
+use core_ids::CLAUSEORIGIN_INTRINSIC;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_SPAN;
+use core_ids::HOSTOP_ARGON2ID;
+use core_ids::HOSTOP_BLSSIGN;
+use core_ids::HOSTOP_CHACHAOPEN;
+use core_ids::HOSTOP_CHACHASEAL;
+use core_ids::HOSTOP_MLKEM768DECAP;
+use core_ids::HOSTOP_MLKEM768PUBLIC;
+use core_ids::HOSTOP_UNIXMS;
+use core_ids::HOSTOP_UNIXSECONDS;
+use core_ids::HOSTOP_WIPE;
+use core_ids::HOSTOP_X25519PUBLIC;
+use core_ids::HOSTOP_X25519SHARED;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::INTTY_U8;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::QNAME_NAME;
+use core_ids::QUANTIFIER_0;
+use core_ids::QUANTIFIER_1;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECBINOP_EQ;
+use core_ids::SPECBINOP_GE;
+use core_ids::SPECBINOP_GT;
+use core_ids::SPECBINOP_IMPLIES;
+use core_ids::SPECBINOP_LE;
+use core_ids::SPECBINOP_LT;
+use core_ids::SPECBINOP_MUL;
+use core_ids::SPECBINOP_OR;
+use core_ids::SPECBINOP_SUB;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_NEG;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_RESULT;
+use core_ids::SPECKIND_SEQINDEX;
+use core_ids::SPECKIND_SEQLEN;
+use core_ids::SPECKIND_SEQSUBRANGE;
+use core_ids::SPECKIND_VIEW;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_SPAN;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SPAN;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_same::same;
+use ob_term::cat;
+use ob_term::cst;
+use ob_term::push;
+use ob_world::Pair;
+use ob_world::World;
+use ob_world::cell;
+use ob_world::fail;
+
+pub const RANGE_CLAUSE: u64 = 0;
+pub const CRYPTO_CLAUSE: u64 = 1;
+// Window i is WINDOW_CLAUSE + i.
+pub const WINDOW_CLAUSE: u64 = 2;
+
+pub struct HostContract {
+    // The kind of each ensures clause.
+    pub kinds: Vec<u64>,
+    // A buffer and the ends of its window, three cells each.
+    pub windows: Vec<u64>,
+    pub ranged: bool,
+    // The buffer of the determinism clause plus one, and its arguments.
+    pub crypto: u64,
+    pub args: u64,
+}
+
+pub fn crypto_symbol(op: u64, w: &mut World) -> u64 uses alloc {
+    if op == HOSTOP_X25519PUBLIC { return cst(b"Makoto.V2.Host.os_x25519_public",&mut w.t); }
+    if op == HOSTOP_X25519SHARED { return cst(b"Makoto.V2.Host.os_x25519_shared",&mut w.t); }
+    if op == HOSTOP_MLKEM768PUBLIC { return cst(b"Makoto.V2.Host.os_mlkem768_public",&mut w.t); }
+    if op == HOSTOP_MLKEM768DECAP { return cst(b"Makoto.V2.Host.os_mlkem768_decap",&mut w.t); }
+    if op == HOSTOP_CHACHASEAL { return cst(b"Makoto.V2.Host.os_chacha_seal",&mut w.t); }
+    if op == HOSTOP_CHACHAOPEN { return cst(b"Makoto.V2.Host.os_chacha_open",&mut w.t); }
+    if op == HOSTOP_ARGON2ID { return cst(b"Makoto.V2.Host.os_argon2id",&mut w.t); }
+    if op == HOSTOP_BLSSIGN { return cst(b"Makoto.V2.Host.os_bls_sign",&mut w.t); }
+    0
+}
+
+fn kind_of(p: &Image, e: u64) -> u64 { tag(&p,get(&p,bare(&p,e),SPEC_KIND)) }
+fn value_of(p: &Image, e: u64) -> u64 { payload(&p,get(&p,bare(&p,e),SPEC_KIND)) }
+fn own_kind(p: &Image, e: u64) -> u64 { tag(&p,get(&p,e,SPEC_KIND)) }
+fn own_value(p: &Image, e: u64) -> u64 { payload(&p,get(&p,e,SPEC_KIND)) }
+
+fn bare(p: &Image, e: u64) -> u64 {
+    let mut at = e;
+    while own_kind(&p,at) == SPECKIND_LIFT || own_kind(&p,at) == SPECKIND_COERCE || own_kind(&p,at) == SPECKIND_VIEW { at = own_value(&p,at); }
+    at
+}
+
+// The parts of a conjunction from left to right. No part may be left out,
+// so nothing bounds their number.
+fn conjuncts(p: &Image, e: u64, out: &mut Vec<u64>) uses alloc {
+    let mut open: Vec<u64> = vec_new();
+    let mut waiting = 0usize;
+    let mut at = e;
+    let mut more = true;
+    while more {
+        if is_op(&p,at,SPECBINOP_AND) {
+            let v = value_of(&p,at);
+            let next = get(&p,v,SPECBINARY_2);
+            if waiting == open.len() { push(&mut open,next); } else { open[waiting] = next; }
+            waiting += 1;
+            at = get(&p,v,SPECBINARY_1);
+            continue;
+        }
+        push(&mut out,bare(&p,at));
+        more = waiting > 0;
+        if more { waiting -= 1; at = open[waiting]; }
+    }
+}
+
+fn is_op(p: &Image, e: u64, op: u64) -> bool {
+    kind_of(&p,e) == SPECKIND_BINARY && get(&p,value_of(&p,e),SPECBINARY_0) == op
+}
+// The expression itself, without lifts, is the operation.
+fn own_op(p: &Image, e: u64, op: u64) -> bool {
+    own_kind(&p,e) == SPECKIND_BINARY && get(&p,own_value(&p,e),SPECBINARY_0) == op
+}
+fn left(p: &Image, e: u64) -> u64 { get(&p,value_of(&p,e),SPECBINARY_1) }
+fn right(p: &Image, e: u64) -> u64 { get(&p,value_of(&p,e),SPECBINARY_2) }
+
+// A decimal literal, possibly under negations.
+fn is_literal(p: &Image, e: u64, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    if kind_of(&p,e) == SPECKIND_INT { return true; }
+    kind_of(&p,e) == SPECKIND_NEG && is_literal(&p,value_of(&p,e),fuel-1)
+}
+fn is_digits(p: &Image, e: u64, n: &[u8]) -> bool {
+    if kind_of(&p,e) != SPECKIND_INT { return false; }
+    let i = value_of(&p,e) as usize;
+    std::bytes::equal(&p.bytes[p.starts[i]..p.starts[i+1]],&n)
+}
+fn is_zero(p: &Image, e: u64) -> bool {
+    let mut at = e;
+    while kind_of(&p,at) == SPECKIND_NEG { at = value_of(&p,at); }
+    is_digits(&p,at,b"0")
+}
+fn is_minus(p: &Image, e: u64, n: &[u8]) -> bool {
+    if kind_of(&p,e) == SPECKIND_NEG { return is_digits(&p,value_of(&p,e),&n); }
+    if kind_of(&p,e) != SPECKIND_INT { return false; }
+    let i = value_of(&p,e) as usize;
+    let a = p.starts[i];
+    let b = p.starts[i+1];
+    b > a && p.bytes[a] == 45 && std::bytes::equal(&p.bytes[a+1..b],&n)
+}
+fn is_result(p: &Image, e: u64) -> bool { kind_of(&p,e) == SPECKIND_RESULT }
+
+// The parameter with this local: its mode plus one, or 0.
+fn mode_of(p: &Image, f: u64, l: u64) -> u64 {
+    let ps = get(&p,f,FUNC_PARAMS);
+    for i in 0usize..len(&p,ps) {
+        let a = item(&p,ps,i);
+        if get(&p,a,PARAM_LOCAL) == l { return get(&p,a,PARAM_MODE)+1; }
+    }
+    0
+}
+fn type_of(p: &Image, f: u64, l: u64) -> u64 { get(&p,item(&p,get(&p,f,FUNC_LOCALS),l as usize),LOCALDECL_TY) }
+fn is_byte_slice(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_SLICE && core_types::is_int(&p,payload(&p,ty),INTTY_U8) }
+
+// `buf`, or `old(buf)`.
+fn is_buffer(p: &Image, e: u64, buf: u64, prior: bool) -> bool {
+    let mut at = e;
+    if prior {
+        if kind_of(&p,at) != SPECKIND_OLD { return false; }
+        at = value_of(&p,at);
+    }
+    kind_of(&p,at) == SPECKIND_LOCAL && value_of(&p,at) == buf
+}
+// The exclusive byte slice named by an expression, plus one.
+fn buffer_of(p: &Image, f: u64, e: u64, prior: bool) -> u64 {
+    let mut at = e;
+    if prior {
+        if kind_of(&p,at) != SPECKIND_OLD { return 0; }
+        at = value_of(&p,at);
+    }
+    if kind_of(&p,at) != SPECKIND_LOCAL { return 0; }
+    let l = value_of(&p,at);
+    if mode_of(&p,f,l) != PARAMMODE_REFMUT+1 || !is_byte_slice(&p,type_of(&p,f,l)) { return 0; }
+    l+1
+}
+
+const NOT_LINEAR: u64 = 0;
+const WITHOUT_RESULT: u64 = 1;
+const WITH_RESULT: u64 = 2;
+
+fn slice_param(p: &Image, f: u64, e: u64) -> u64 {
+    if kind_of(&p,e) != SPECKIND_LOCAL { return NOT_LINEAR; }
+    let l = value_of(&p,e);
+    if mode_of(&p,f,l) == 0 || tag(&p,type_of(&p,f,l)) != TY_SLICE { return NOT_LINEAR; }
+    WITHOUT_RESULT
+}
+
+fn linear(p: &Image, f: u64, e: u64, with_result: bool, fuel: usize) -> u64 decreases fuel {
+    if fuel == 0 { return NOT_LINEAR; }
+    let k = kind_of(&p,e);
+    let v = value_of(&p,e);
+    if k == SPECKIND_INT { return WITHOUT_RESULT; }
+    if k == SPECKIND_RESULT { if with_result { return WITH_RESULT; } return NOT_LINEAR; }
+    if k == SPECKIND_OLD { return linear(&p,f,v,false,fuel-1); }
+    if k == SPECKIND_LOCAL {
+        if mode_of(&p,f,v) == PARAMMODE_VALUE+1 && tag(&p,type_of(&p,f,v)) == TY_INT { return WITHOUT_RESULT; }
+        return NOT_LINEAR;
+    }
+    if k == SPECKIND_SEQLEN {
+        if kind_of(&p,v) == SPECKIND_OLD { return slice_param(&p,f,value_of(&p,v)); }
+        return slice_param(&p,f,v);
+    }
+    if k == SPECKIND_NEG { return linear(&p,f,v,with_result,fuel-1); }
+    if is_op(&p,e,SPECBINOP_ADD) || is_op(&p,e,SPECBINOP_SUB) {
+        let a = linear(&p,f,left(&p,e),with_result,fuel-1);
+        let b = linear(&p,f,right(&p,e),with_result,fuel-1);
+        if a == NOT_LINEAR || b == NOT_LINEAR { return NOT_LINEAR; }
+        if a > b { return a; }
+        return b;
+    }
+    if is_op(&p,e,SPECBINOP_MUL) {
+        if is_literal(&p,left(&p,e),64) { return linear(&p,f,right(&p,e),with_result,fuel-1); }
+        if is_literal(&p,right(&p,e),64) { return linear(&p,f,left(&p,e),with_result,fuel-1); }
+    }
+    NOT_LINEAR
+}
+fn plain(p: &Image, f: u64, e: u64) -> bool { linear(&p,f,e,false,256) == WITHOUT_RESULT }
+
+fn result_formula(p: &Image, f: u64, e: u64, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 || kind_of(&p,e) != SPECKIND_BINARY { return false; }
+    let a = left(&p,e);
+    let b = right(&p,e);
+    if is_op(&p,e,SPECBINOP_AND) || is_op(&p,e,SPECBINOP_OR) { return result_formula(&p,f,a,fuel-1) && result_formula(&p,f,b,fuel-1); }
+    if !is_op(&p,e,SPECBINOP_LT) && !is_op(&p,e,SPECBINOP_LE) && !is_op(&p,e,SPECBINOP_GT) && !is_op(&p,e,SPECBINOP_GE) && !is_op(&p,e,SPECBINOP_EQ) { return false; }
+    let x = linear(&p,f,a,true,256);
+    let y = linear(&p,f,b,true,256);
+    x != NOT_LINEAR && y != NOT_LINEAR && (x == WITH_RESULT || y == WITH_RESULT)
+}
+
+fn error_interval(p: &Image, e: u64) -> bool uses alloc {
+    let mut cs: Vec<u64> = vec_new();
+    conjuncts(&p,e,&mut cs);
+    if cs.len() != 2 || !own_op(&p,cs[0],SPECBINOP_LE) || !own_op(&p,cs[1],SPECBINOP_LE) { return false; }
+    is_minus(&p,left(&p,cs[0]),b"4095") && is_result(&p,right(&p,cs[0])) && is_result(&p,left(&p,cs[1])) && is_minus(&p,right(&p,cs[1]),b"1")
+}
+
+fn length_of(p: &Image, e: u64, buf: u64, prior: bool) -> bool { kind_of(&p,e) == SPECKIND_SEQLEN && is_buffer(&p,value_of(&p,e),buf,prior) }
+
+// `buf[lo..hi] == old(buf)[lo'..hi']`, given by the two subranges.
+fn kept(p: &Image, e: u64, buf: u64) -> Option<Pair> {
+    if !own_op(&p,e,SPECBINOP_EQ) { return None; }
+    let l = left(&p,e);
+    let r = right(&p,e);
+    if kind_of(&p,l) != SPECKIND_SEQSUBRANGE || kind_of(&p,r) != SPECKIND_SEQSUBRANGE { return None; }
+    if !is_buffer(&p,get(&p,value_of(&p,l),SPECTRIPLE_0),buf,false) || !is_buffer(&p,get(&p,value_of(&p,r),SPECTRIPLE_0),buf,true) { return None; }
+    let out = Pair { a: value_of(&p,l), b: value_of(&p,r) };
+    Some(out)
+}
+
+// The window clause: its buffer and ends as a block of the heap, or 0.
+fn window(w: &mut World, f: u64, e: u64) -> u64 uses alloc {
+    if kind_of(&w.p,e) != SPECKIND_IF { return 0; }
+    let v = value_of(&w.p,e);
+    let mut gs: Vec<u64> = vec_new();
+    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_0),&mut gs);
+    if gs.len() != 3 || !own_op(&w.p,gs[0],SPECBINOP_LE) || !own_op(&w.p,gs[1],SPECBINOP_LE) || !own_op(&w.p,gs[2],SPECBINOP_LE) { return 0; }
+    if !is_zero(&w.p,left(&w.p,gs[0])) { return 0; }
+    let a = right(&w.p,gs[0]);
+    let b = right(&w.p,gs[1]);
+    let size = right(&w.p,gs[2]);
+    if kind_of(&w.p,size) != SPECKIND_SEQLEN { return 0; }
+    let found = buffer_of(&w.p,f,value_of(&w.p,size),true);
+    if found == 0 { return 0; }
+    let buf = found-1;
+    if !same(&w.p,a,left(&w.p,gs[1])) || !same(&w.p,b,left(&w.p,gs[2])) || !plain(&w.p,f,a) || !plain(&w.p,f,b) { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_1),&mut xs);
+    if xs.len() != 3 || !own_op(&w.p,xs[0],SPECBINOP_EQ) { return 0; }
+    if !length_of(&w.p,left(&w.p,xs[0]),buf,false) || !length_of(&w.p,right(&w.p,xs[0]),buf,true) { return 0; }
+    let mut l = Pair { a: 0, b: 0 };
+    match kept(&w.p,xs[1],buf) { Some(x) => { l = x; }, None => { return 0; }, }
+    if !is_zero(&w.p,get(&w.p,l.a,SPECTRIPLE_1)) || !is_zero(&w.p,get(&w.p,l.b,SPECTRIPLE_1))
+        || !same(&w.p,get(&w.p,l.a,SPECTRIPLE_2),a) || !same(&w.p,get(&w.p,l.b,SPECTRIPLE_2),a) { return 0; }
+    match kept(&w.p,xs[2],buf) { Some(x) => { l = x; }, None => { return 0; }, }
+    if !same(&w.p,get(&w.p,l.a,SPECTRIPLE_1),b) || !same(&w.p,get(&w.p,l.b,SPECTRIPLE_1),b)
+        || !length_of(&w.p,get(&w.p,l.a,SPECTRIPLE_2),buf,false) || !length_of(&w.p,get(&w.p,l.b,SPECTRIPLE_2),buf,true) { return 0; }
+    let mut ys: Vec<u64> = vec_new();
+    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_2),&mut ys);
+    if ys.len() != 2 || !own_op(&w.p,ys[0],SPECBINOP_EQ) || !own_op(&w.p,ys[1],SPECBINOP_LT) { return 0; }
+    if !is_buffer(&w.p,left(&w.p,ys[0]),buf,false) || !is_buffer(&w.p,right(&w.p,ys[0]),buf,true)
+        || !is_result(&w.p,left(&w.p,ys[1])) || !is_zero(&w.p,right(&w.p,ys[1])) { return 0; }
+    let cells = [buf, a, b];
+    cell(&mut w,&cells)
+}
+
+fn is_input(p: &Image, f: u64, e: u64) -> bool {
+    if kind_of(&p,e) != SPECKIND_LOCAL { return false; }
+    let l = value_of(&p,e);
+    mode_of(&p,f,l) == PARAMMODE_REF+1 && is_byte_slice(&p,type_of(&p,f,l))
+}
+fn input_bytes(p: &Image, f: u64, e: u64) -> bool {
+    let v = value_of(&p,e);
+    if kind_of(&p,e) == SPECKIND_SEQSUBRANGE {
+        return is_input(&p,f,get(&p,v,SPECTRIPLE_0)) && plain(&p,f,get(&p,v,SPECTRIPLE_1)) && plain(&p,f,get(&p,v,SPECTRIPLE_2));
+    }
+    if kind_of(&p,e) == SPECKIND_CALL {
+        let fns = get(&p,p.root,PROGRAM_SPEC_FNS);
+        let id = get(&p,v,SPECCALL_0);
+        let xs = get(&p,v,SPECCALL_1);
+        if id >= len(&p,fns) as u64 || len(&p,xs) != 2 { return false; }
+        let i = get(&p,get(&p,item(&p,fns,id as usize),SPECFN_NAME),QNAME_NAME) as usize;
+        return std::bytes::equal(&p.bytes[p.starts[i]..p.starts[i+1]],b"prefix") && is_input(&p,f,item(&p,xs,0)) && plain(&p,f,item(&p,xs,1));
+    }
+    is_input(&p,f,e)
+}
+
+// The determinism clause: its buffer, arguments and range, or 0.
+fn crypto(w: &mut World, f: u64, e: u64) -> u64 uses alloc {
+    if !is_op(&w.p,e,SPECBINOP_IMPLIES) { return 0; }
+    let g = left(&w.p,e);
+    let body = right(&w.p,e);
+    let ge = is_op(&w.p,g,SPECBINOP_GE) && is_result(&w.p,left(&w.p,g)) && is_zero(&w.p,right(&w.p,g));
+    let le = is_op(&w.p,g,SPECBINOP_LE) && is_result(&w.p,right(&w.p,g)) && is_zero(&w.p,left(&w.p,g));
+    if (!ge && !le) || !is_op(&w.p,body,SPECBINOP_EQ) { return 0; }
+    let l = left(&w.p,body);
+    let r = right(&w.p,body);
+    if kind_of(&w.p,l) != SPECKIND_SEQSUBRANGE || kind_of(&w.p,r) != SPECKIND_CALL { return 0; }
+    let lv = value_of(&w.p,l);
+    let buf = buffer_of(&w.p,f,get(&w.p,lv,SPECTRIPLE_0),false);
+    let a = get(&w.p,lv,SPECTRIPLE_1);
+    let b = get(&w.p,lv,SPECTRIPLE_2);
+    if buf == 0 || !plain(&w.p,f,a) || !plain(&w.p,f,b) { return 0; }
+    let args = get(&w.p,value_of(&w.p,r),SPECCALL_1);
+    for i in 0usize..len(&w.p,args) {
+        let x = item(&w.p,args,i);
+        if !plain(&w.p,f,x) && !input_bytes(&w.p,f,x) { return 0; }
+    }
+    let cells = [buf-1, args, a, b];
+    cell(&mut w,&cells)
+}
+
+fn refuse(w: &mut World, f: u64, span: u64, message: &[u8]) uses alloc {
+    let mut m: Vec<u8> = vec_new();
+    cat(&mut m,b"host record `");
+    core_types::put_name(&w.p,get(&w.p,f,FUNC_NAME),&mut m);
+    cat(&mut m,b"`: ");
+    cat(&mut m,&message);
+    fail(&mut w,b"U0008",span,&m);
+}
+
+fn wipe_cleared(p: &Image, e: u64, buf: u64) -> bool {
+    if kind_of(&p,e) != SPECKIND_FORALL { return false; }
+    let bs = get(&p,value_of(&p,e),QUANTIFIER_0);
+    let body = get(&p,value_of(&p,e),QUANTIFIER_1);
+    if len(&p,bs) != 1 { return false; }
+    let k = item(&p,bs,0);
+    let limits = get(&p,k,BINDER_RANGE);
+    if limits == 0 { return false; }
+    if !is_zero(&p,get(&p,limits-1,SPECPAIR_0)) || !length_of(&p,get(&p,limits-1,SPECPAIR_1),buf,false) { return false; }
+    if !is_op(&p,body,SPECBINOP_EQ) || !is_zero(&p,right(&p,body)) || kind_of(&p,left(&p,body)) != SPECKIND_SEQINDEX { return false; }
+    let v = value_of(&p,left(&p,body));
+    let i = get(&p,v,SPECPAIR_1);
+    is_buffer(&p,get(&p,v,SPECPAIR_0),buf,false) && kind_of(&p,i) == SPECKIND_BOUND && value_of(&p,i) == get(&p,k,BINDER_ID)
+}
+
+pub fn host_contract(w: &mut World, f: u64, op: u64) -> Option<HostContract> uses alloc {
+    let own = get(&w.p,f,FUNC_SPAN);
+    let needs = get(&w.p,f,FUNC_REQUIRES);
+    let gives = get(&w.p,f,FUNC_ENSURES);
+    let params = get(&w.p,f,FUNC_PARAMS);
+    let mut out = HostContract { kinds: vec_new(), windows: vec_new(), ranged: false, crypto: 0, args: 0 };
+    if len(&w.p,needs) > 0 {
+        let span = get(&w.p,item(&w.p,needs,0),CLAUSE_SPAN);
+        refuse(&mut w,f,span,b"a `requires` clause (H1: the runtime validates every argument)");
+        return None;
+    }
+    if op == HOSTOP_WIPE {
+        if len(&w.p,params) != 1 { refuse(&mut w,f,own,b"`os_wipe` takes one buffer"); return None; }
+        if len(&w.p,gives) == 0 { return Some(out); }
+        let buf = get(&w.p,item(&w.p,params,0),PARAM_LOCAL);
+        let mut fits = false;
+        if len(&w.p,gives) == 2 {
+            let zero = item(&w.p,gives,0);
+            let cleared = item(&w.p,gives,1);
+            let status = get(&w.p,zero,CLAUSE_PROP);
+            fits = is_op(&w.p,status,SPECBINOP_EQ) && is_result(&w.p,left(&w.p,status)) && is_zero(&w.p,right(&w.p,status))
+                && wipe_cleared(&w.p,get(&w.p,cleared,CLAUSE_PROP),buf)
+                && get(&w.p,zero,CLAUSE_ORIGIN) == CLAUSEORIGIN_INTRINSIC && get(&w.p,cleared,CLAUSE_ORIGIN) == CLAUSEORIGIN_INTRINSIC;
+        }
+        if !fits {
+            let span = get(&w.p,item(&w.p,gives,0),CLAUSE_SPAN);
+            refuse(&mut w,f,span,b"`os_wipe` carries exactly its 0.1 contract: `ensures result == 0` and `ensures forall |k in 0..out.len()| out[k] == 0` (H6)");
+            return None;
+        }
+        return Some(out);
+    }
+    let mut named = 0u64;
+    let mut named_span = 0u64;
+    for i in 0usize..len(&w.p,gives) {
+        let c = item(&w.p,gives,i);
+        let span = get(&w.p,c,CLAUSE_SPAN);
+        let prop = get(&w.p,c,CLAUSE_PROP);
+        if get(&w.p,c,CLAUSE_ORIGIN) != CLAUSEORIGIN_INTRINSIC {
+            refuse(&mut w,f,span,b"a clause that is not of origin `Intrinsic`");
+            return None;
+        }
+        let found = window(&mut w,f,prop) as usize;
+        if found != 0 {
+            let mut k = 0usize;
+            while k < out.windows.len() {
+                if out.windows[k] == w.heap[found] { refuse(&mut w,f,span,b"a second window clause for one buffer"); return None; }
+                k += 3;
+            }
+            let part = WINDOW_CLAUSE+((out.windows.len()/3) as u64);
+            push(&mut out.kinds,part);
+            for j in 0usize..3 { push(&mut out.windows,w.heap[found+j]); }
+            continue;
+        }
+        let known = crypto(&mut w,f,prop) as usize;
+        if known != 0 {
+            if !core_types::host_crypto(op) { refuse(&mut w,f,span,b"`written(out)` outside the eight crypto records (H4)"); return None; }
+            if out.crypto != 0 { refuse(&mut w,f,span,b"a second determinism clause (H4)"); return None; }
+            out.crypto = w.heap[known]+1;
+            out.args = w.heap[known+1];
+            named = known as u64;
+            named_span = get(&w.p,prop,SPEC_SPAN);
+            push(&mut out.kinds,CRYPTO_CLAUSE);
+            continue;
+        }
+        let clock = (op == HOSTOP_UNIXSECONDS || op == HOSTOP_UNIXMS) && kind_of(&w.p,prop) == SPECKIND_BOOL && value_of(&w.p,prop) == 1;
+        let bounded = is_op(&w.p,prop,SPECBINOP_OR) && error_interval(&w.p,left(&w.p,prop)) && result_formula(&w.p,f,right(&w.p,prop),256);
+        if !clock && !bounded { refuse(&mut w,f,span,b"a clause outside the shapes H2\xe2\x80\x93H4"); return None; }
+        if out.ranged { refuse(&mut w,f,span,b"a second result-range clause (H2)"); return None; }
+        out.ranged = true;
+        push(&mut out.kinds,RANGE_CLAUSE);
+    }
+    for i in 0usize..len(&w.p,params) {
+        let a = item(&w.p,params,i);
+        if get(&w.p,a,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        if window_index(&out,get(&w.p,a,PARAM_LOCAL)) == 0 {
+            let mut m: Vec<u8> = vec_new();
+            cat(&mut m,b"buffer `");
+            ob_state::put_local_source(&w,get(&w.p,f,FUNC_LOCALS),get(&w.p,a,PARAM_LOCAL),&mut m);
+            cat(&mut m,b"` has no window clause (H3)");
+            refuse(&mut w,f,own,&m);
+            return None;
+        }
+    }
+    if out.crypto != 0 {
+        let k = window_index(&out,out.crypto-1) as usize;
+        if k == 0 { refuse(&mut w,f,own,b"the determinism clause names a buffer without a window"); return None; }
+        let at = named as usize;
+        if !same(&w.p,w.heap[at+2],out.windows[3*k-2]) || !same(&w.p,w.heap[at+3],out.windows[3*k-1]) {
+            refuse(&mut w,f,named_span,b"`written(out)` names a range other than the buffer's window (H4)");
+            return None;
+        }
+    }
+    Some(out)
+}
+
+// The window of a buffer, counted from 1. 0 when there is none.
+pub fn window_index(c: &HostContract, buf: u64) -> u64 {
+    let mut k = 0usize;
+    while k < c.windows.len() {
+        if c.windows[k] == buf { return ((k/3)+1) as u64; }
+        k += 3;
+    }
+    0
+}
+
+fn needs_contract(p: &Image, i: u64) -> bool {
+    let k = tag(&p,i);
+    k == INTRINSIC_HEAP || k == INTRINSIC_SYNC || (k == INTRINSIC_HOST && payload(&p,i) != HOSTOP_WIPE)
+}
+
+fn call_span(p: &Image, block: u64, f: u64, fuel: usize) -> u64 decreases fuel {
+    if fuel == 0 { return 0; }
+    for i in 0usize..len(&p,block) {
+        let s = item(&p,block,i);
+        let node = get(&p,s,STMT_KIND);
+        let k = tag(&p,node);
+        let v = payload(&p,node);
+        let mut hit = 0u64;
+        if k == STMTKIND_CALL && payload(&p,get(&p,v,STMTCALL_CALLEE)) == f { return get(&p,s,STMT_SPAN); }
+        if k == STMTKIND_SPAWN && get(&p,v,STMTSPAWN_CALLEE) == f { return get(&p,s,STMT_SPAN); }
+        if k == STMTKIND_WITHLOCK && get(&p,v,STMTWITHLOCK_CALLEE) == f { return get(&p,s,STMT_SPAN); }
+        if k == STMTKIND_IF {
+            hit = call_span(&p,get(&p,v,STMTIF_THEN_BLOCK),f,fuel-1);
+            if hit == 0 { hit = call_span(&p,get(&p,v,STMTIF_ELSE_BLOCK),f,fuel-1); }
+        }
+        if k == STMTKIND_WHILE {
+            hit = call_span(&p,get(&p,v,STMTWHILE_HEAD),f,fuel-1);
+            if hit == 0 { hit = call_span(&p,get(&p,v,STMTWHILE_BODY),f,fuel-1); }
+        }
+        if k == STMTKIND_SWITCH {
+            let arms = get(&p,v,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) { if hit == 0 { hit = call_span(&p,get(&p,item(&p,arms,j),SWITCHARM_BODY),f,fuel-1); } }
+        }
+        if hit != 0 { return hit; }
+    }
+    0
+}
+
+// Every intrinsic of the program has an accepted contract.
+pub fn check(w: &mut World) -> Option<()> uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let slot = get(&w.p,f,FUNC_INTRINSIC);
+        if slot == 0 { continue; }
+        let op = slot-1;
+        if needs_contract(&w.p,op) {
+            let mut has = false;
+            for side in 0usize..2 {
+                let cs = if side == 0 { get(&w.p,f,FUNC_REQUIRES) } else { get(&w.p,f,FUNC_ENSURES) };
+                for k in 0usize..len(&w.p,cs) { if get(&w.p,item(&w.p,cs,k),CLAUSE_ORIGIN) == CLAUSEORIGIN_INTRINSIC { has = true; } }
+            }
+            if !has {
+                let mut span = 0u64;
+                for k in 0usize..len(&w.p,fns) {
+                    let body = get(&w.p,item(&w.p,fns,k),FUNC_BODY);
+                    if span == 0 && body != 0 { span = call_span(&w.p,body-1,i as u64,256); }
+                }
+                if span == 0 { span = get(&w.p,f,FUNC_SPAN); }
+                let mut m: Vec<u8> = vec_new();
+                cat(&mut m,b"intrinsic record `");
+                core_types::put_name(&w.p,get(&w.p,f,FUNC_NAME),&mut m);
+                cat(&mut m,b"` has no contract from `std::intrinsics`");
+                fail(&mut w,b"U0007",span,&m);
+                return None;
+            }
+        }
+        if tag(&w.p,op) == INTRINSIC_HOST { let inner = payload(&w.p,op); let c = host_contract(&mut w,f,inner)?; }
+    }
+    Some(())
+}
+
+// The parts of a host contract as one block:
+//   kinds, window count, windows, crypto buffer plus one, arguments
+pub const LAYOUT_KINDS: usize = 0;
+pub const LAYOUT_COUNT: usize = 1;
+pub const LAYOUT_WINDOWS: usize = 2;
+pub const LAYOUT_CRYPTO: usize = 3;
+pub const LAYOUT_ARGS: usize = 4;
+
+pub fn layout(w: &mut World, f: u64, op: u64) -> Option<u64> uses alloc {
+    let c = host_contract(&mut w,f,op)?;
+    let kinds = cell(&mut w,&c.kinds);
+    let windows = cell(&mut w,&c.windows);
+    let xs = [kinds, (c.windows.len()/3) as u64, windows, c.crypto, c.args];
+    Some(cell(&mut w,&xs))
+}

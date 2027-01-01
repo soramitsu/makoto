@@ -1,0 +1,408 @@
+use learn_case_draw::{below, bias, biases, forest, matrix, weights};
+use learn_case_part::mine;
+use learn_case_show::{bytes, failure, ints, number, rows, title};
+use learn_failure::{made, put};
+use learn_fold_node::Node;
+use learn_hidden_fold::{MultiNetwork, Network};
+use learn_hidden_fold_fit::{fit, fit_multi};
+
+fn links(state: &mut u64, count: usize, width: usize) -> Result<Vec<Vec<Vec<i32>>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<Vec<i32>>> = vec_new();
+    for k in 0..count {
+        let one = matrix(&mut state, width, width)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn network(state: &mut u64, fields: usize, children: usize, width: usize) -> Result<
+    Network,
+    Failure,
+>
+    uses alloc
+{
+    let payload = matrix(&mut state, width, fields)?;
+    let steps = links(&mut state, children, width)?;
+    let b = biases(&mut state, width)?;
+    let readout = weights(&mut state, width)?;
+    let last = bias(&mut state);
+    Ok(Network { payload: payload, children: steps, bias: b, readout: readout, output_bias: last })
+}
+
+fn multi_network(
+    state: &mut u64,
+    fields: usize,
+    children: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<MultiNetwork, Failure>
+    uses alloc
+{
+    let payload = matrix(&mut state, width, fields)?;
+    let steps = links(&mut state, children, width)?;
+    let b = biases(&mut state, width)?;
+    let readout = matrix(&mut state, outputs, width)?;
+    let last = biases(&mut state, outputs)?;
+    Ok(
+        MultiNetwork {
+            payload: payload,
+            children: steps,
+            bias: b,
+            readout: readout,
+            output_bias: last,
+        },
+    )
+}
+
+/// Break one part that both kinds of network have.
+fn spoil(
+    payload: &mut Vec<Vec<i32>>,
+    steps: &mut Vec<Vec<Vec<i32>>>,
+    b: &mut Vec<i32>,
+    kind: u64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    match kind {
+        0 => {
+            put(&mut payload, vec_new())?;
+        }
+        1 => {
+            if payload.len() > 0 {
+                put(&mut payload[0], 3i32)?;
+            }
+        }
+        2 => {
+            if steps.len() > 0 {
+                put(&mut steps[0], vec_new())?;
+            }
+        }
+        3 => {
+            put(&mut b, 0i32)?;
+        }
+        4 => {
+            if b.len() > 0 {
+                b[0] = 256;
+            }
+        }
+        5 => {
+            put(&mut steps, vec_new())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn show_body(payload: &[Vec<i32>], steps: &[Vec<Vec<i32>>], b: &[i32])
+    uses io
+{
+    print_str(" net");
+    learn_case_show::matrix(&payload);
+    for k in 0..steps.len() {
+        learn_case_show::matrix(&steps[k]);
+    }
+    ints(&b);
+}
+
+fn show(net: &Network)
+    uses io
+{
+    show_body(&net.payload, &net.children, &net.bias);
+    ints(&net.readout);
+    number(net.output_bias as i64);
+}
+
+fn show_multi(net: &MultiNetwork)
+    uses io
+{
+    show_body(&net.payload, &net.children, &net.bias);
+    learn_case_show::matrix(&net.readout);
+    ints(&net.output_bias);
+}
+
+fn prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 2);
+    let children: usize = (l as% usize) +% 1;
+    let w = below(&mut state, 9);
+    let width: usize = ((w / 2) as% usize) +% 1;
+    let nodes = forest(&mut state, 2, 12, fields, children, true)?;
+    let mut net = network(&mut state, fields, children, width)?;
+    let kind = below(&mut state, 24);
+    spoil(&mut net.payload, &mut net.children, &mut net.bias, kind)?;
+    if !on {
+        return Ok(());
+    }
+    title("predict", i);
+    if !net.valid() {
+        print_str(" invalid");
+    }
+    match net.predict(&nodes.nodes)? {
+        Some(ys) => bytes(&ys),
+        None => print_str(" none"),
+    }
+    println();
+    Ok(())
+}
+
+fn multi_prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 2);
+    let children: usize = (l as% usize) +% 1;
+    let w = below(&mut state, 9);
+    let width: usize = ((w / 2) as% usize) +% 1;
+    let o = below(&mut state, 10);
+    let nodes = forest(&mut state, 1, 9, fields, children, true)?;
+    let mut net = multi_network(&mut state, fields, children, width, o as% usize)?;
+    let kind = below(&mut state, 24);
+    spoil(&mut net.payload, &mut net.children, &mut net.bias, kind)?;
+    if !on {
+        return Ok(());
+    }
+    title("rows", i);
+    if !net.valid() {
+        print_str(" invalid");
+    }
+    match net.predict(&nodes.nodes)? {
+        Some(ys) => rows(&ys),
+        None => print_str(" none"),
+    }
+    match net.predict_flat(&nodes.nodes)? {
+        Some(ys) => bytes(&ys),
+        None => print_str(" none"),
+    }
+    match net.predict_root(&nodes.nodes)? {
+        Some(ys) => bytes(&ys),
+        None => print_str(" none"),
+    }
+    println();
+    Ok(())
+}
+
+struct Task {
+    nodes: Vec<Node>,
+    labels: Vec<u8>,
+}
+
+fn task(
+    state: &mut u64,
+    trees: usize,
+    most: u64,
+    fields: usize,
+    children: usize,
+    width: usize,
+) -> Result<Task, Failure>
+    uses alloc
+{
+    let teacher = network(&mut state, fields, children, width)?;
+    let kind = below(&mut state, 3);
+    let mut drawn = forest(&mut state, trees, most, fields, children, false)?;
+    let none: Vec<Node> = vec_new();
+    let nodes = mem_replace(&mut drawn.nodes, none);
+    let mut labels: Vec<u8> = vec_new();
+    for v in 0..nodes.len() {
+        let y = below(&mut state, 256);
+        put(&mut labels, y as% u8)?;
+    }
+    if kind < 2 {
+        match teacher.predict(&nodes)? {
+            Some(ys) => {
+                labels = ys;
+            }
+            None => {}
+        }
+    }
+    Ok(Task { nodes: nodes, labels: labels })
+}
+
+/// Break the link or the payload of the first node.
+fn spoil_first(nodes: &mut [Node], kind: u64) {
+    if nodes.len() > 0 {
+        if kind == 0 && nodes[0].children.len() > 0 {
+            nodes[0].children[0] = Some(0);
+        }
+        if kind == 1 && nodes[0].payload.len() > 0 {
+            nodes[0].payload[0] = 1099511627776;
+        }
+    }
+}
+
+fn fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 2);
+    let children: usize = (l as% usize) +% 1;
+    let w = below(&mut state, 3);
+    let mut width: usize = (w as% usize) +% 2;
+    let trees = below(&mut state, 5);
+    let mut t = task(&mut state, (trees as% usize) +% 1, 6, fields, children, width)?;
+    let kind = below(&mut state, 16);
+    match kind {
+        2 => {
+            put(&mut t.labels, 0u8)?;
+        }
+        3 => {
+            width = 1;
+        }
+        4 => {
+            width = 5;
+        }
+        _ => {
+            spoil_first(&mut t.nodes, kind);
+        }
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fit", i);
+    match fit(&t.nodes, &t.labels, width) {
+        Ok(net) => show(&net),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+struct MultiTask {
+    nodes: Vec<Node>,
+    labels: Vec<Vec<u8>>,
+}
+
+fn multi_task(
+    state: &mut u64,
+    trees: usize,
+    most: u64,
+    fields: usize,
+    children: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<MultiTask, Failure>
+    uses alloc
+{
+    let teacher = multi_network(&mut state, fields, children, width, outputs)?;
+    let kind = below(&mut state, 3);
+    let mut drawn = forest(&mut state, trees, most, fields, children, false)?;
+    let none: Vec<Node> = vec_new();
+    let nodes = mem_replace(&mut drawn.nodes, none);
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    for v in 0..nodes.len() {
+        let mut one: Vec<u8> = vec_new();
+        for o in 0..outputs {
+            let y = below(&mut state, 256);
+            put(&mut one, y as% u8)?;
+        }
+        put(&mut labels, one)?;
+    }
+    if kind < 2 {
+        match teacher.predict(&nodes)? {
+            Some(ys) => {
+                labels = ys;
+            }
+            None => {}
+        }
+    }
+    Ok(MultiTask { nodes: nodes, labels: labels })
+}
+
+fn multi_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 2);
+    let children: usize = (l as% usize) +% 1;
+    let w = below(&mut state, 4);
+    let mut width: usize = (w as% usize) +% 1;
+    let o = below(&mut state, 4);
+    let outputs: usize = (o as% usize) +% 1;
+    let trees = below(&mut state, 4);
+    let mut t = multi_task(
+        &mut state,
+        (trees as% usize) +% 1,
+        6,
+        fields,
+        children,
+        width,
+        outputs,
+    )?;
+    let kind = below(&mut state, 16);
+    match kind {
+        2 => {
+            put(&mut t.labels, vec_new())?;
+        }
+        3 => {
+            width = 0;
+        }
+        4 => {
+            width = 5;
+        }
+        5 => {
+            if t.labels.len() > 0 {
+                t.labels[0] = made(9, 1u8)?;
+            }
+        }
+        _ => {
+            spoil_first(&mut t.nodes, kind);
+        }
+    }
+    if !on {
+        return Ok(());
+    }
+    title("multi", i);
+    match fit_multi(&t.nodes, &t.labels, width) {
+        Ok(net) => show_multi(&net),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    for i in 0..20u64 {
+        let t = task(&mut state, 24, 16, 3, 2, 2)?;
+        let net = fit(&t.nodes, &t.labels, 2)?;
+        show(&net);
+        println();
+        let m = multi_task(&mut state, 24, 16, 3, 2, 3, 3)?;
+        let shared = fit_multi(&m.nodes, &m.labels, 3)?;
+        show_multi(&shared);
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20260917;
+    for i in 0..600u64 {
+        prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..400u64 {
+        multi_prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..120u64 {
+        fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..120u64 {
+        multi_fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

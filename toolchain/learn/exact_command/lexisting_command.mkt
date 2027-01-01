@@ -1,0 +1,623 @@
+// `kamotsu learn` for a module that the package already has. The original is
+// a function of the package, or a table of labeled examples. The learned
+// function gets a declaration of its own or the body of a declared one, and
+// the package that is written contains everything else unchanged.
+//
+// Interface
+//   run(r, root, f, carried, request)   the exit status after every report
+//
+// Measured errors choose a model and prove nothing. A package is written only
+// after its front end, its proofs and its tests have passed and the compiled
+// function gave the model's answer on every measured input. Every version is
+// made in memory, and the package of the user is never changed.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use domain::Axis;
+use dr_load::Package;
+use image::Image;
+use leval_cells::Cells;
+use leval_table::Examples;
+use leval_table::Table;
+use lex_decl::Declared;
+use lex_observed::Fit;
+use lex_request::Request;
+use lex_select::Selection;
+use lex_signature::Signature;
+use lexisting_draft::Asked;
+use lexisting_draft::Draft;
+use lexisting_report::Facts;
+use lexisting_tree::Layout;
+use lexisting_trial::Bench;
+use lexisting_trial::Checked;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use src_object::Object;
+
+fn refuse(r: &mut Reporter, why: &[u8]) -> i32 uses alloc,io { cmd_report::refuse(&mut r,b"K0603",&why); 1 }
+
+// ---- The package -----------------------------------------------------------------
+
+struct Target { destination: Vec<u8>, module: Vec<u8>, name: Vec<u8> }
+
+fn target(root: &[u8], q: &Request, problem: &mut Vec<u8>) -> Option<Target> uses alloc,env,fs {
+    let cut = std::bytes::find(&q.target,b"::",0);
+    if cut == 0 || cut+2 >= q.target.len() { put(&mut problem,b"expected a target MODULE::FN"); return None; }
+    let module = cert_text::copy(&q.target[0..cut]);
+    let name = cert_text::copy(&q.target[cut+2..q.target.len()]);
+    let mut path = cert_text::copy(&q.out);
+    if path.len() == 0 { let own = lpkg_publish::destination(&root,&module,&name); put(&mut path,&own); }
+    let why = lpkg_publish::output_problem(&root,&path);
+    if why.len() > 0 { let words = lpkg_publish::invalid(&path,&why); put(&mut problem,&words); return None; }
+    let made = Target { destination: path, module: module, name: name };
+    Some(made)
+}
+
+// A library names its modules. Another package has those of its files.
+fn owns(t: &Loaded, n: usize, module: &[u8]) -> bool uses alloc {
+    let library = cmd_graph::of_manifest(&t,n,b"library");
+    if library != NONE && cert_value::kind(&t.g.d,library) != cert_value::NULL { return cert_value::has_text(&t.g.d,library,&module); }
+    let mut p = cert_value::first(&t.g.d,find(&t.g.d,n,b"paths"));
+    while p != NONE {
+        let path = cert_value::text(&t.g.d,p);
+        let name = src_graph::source_module(&path);
+        if std::bytes::equal(&name,&module) { return true; }
+        p = cert_value::next(&t.g.d,p);
+    }
+    false
+}
+
+fn editable(t: &Loaded, n: usize, module: &[u8]) -> Vec<u8> uses alloc {
+    let generator = cmd_graph::of_manifest(&t,n,b"generator");
+    let generated = generator != NONE && cert_value::kind(&t.g.d,generator) != cert_value::NULL;
+    if cert_value::size(&t.g.d,t.g.order) != 1 || t.lock != NONE || generated {
+        return cert_text::copy(b"learn needs an editable standalone package without dependencies or a pinned generator");
+    }
+    if !owns(&t,n,&module) { return cert_text::copy(b"the target module must belong to this package"); }
+    if !fr_package::language_02(&t.g,n) { return cert_text::copy(b"these integers need BigInt, which requires `makoto = \"0.2.0\"` in Kamotsu.toml"); }
+    vec_new()
+}
+
+// What the command keeps of the package of the user.
+struct Before {
+    image: Image,
+    tree: Vec<u8>,
+    subject: Vec<u8>,
+    node: usize,
+    code: Vec<u8>,
+    interface: Vec<u8>,
+    // The policy's minima for the examples of a public function.
+    positive: usize,
+    negative: usize,
+}
+
+fn minimum(p: &Package, name: &[u8]) -> usize uses alloc {
+    let n = cert_policy::count(&p.k,find(&p.k,p.table,b"policy"),&name);
+    if n < 0 { 0usize } else { n as usize }
+}
+
+fn source(t: &Loaded, n: usize, module: &[u8], tail: &[u8]) -> Vec<u8> uses alloc {
+    let v = lpkg_snapshot::whole(&t.g,n);
+    let path = cert_text::fill(b"src/{}{}",&module,&tail,b"");
+    let at = match lpkg_snapshot::find(&t.g.files,&v,&path) { Some(found) => found, None => { return vec_new(); }, };
+    lpkg_snapshot::contents(&t.g.files,&v,at)
+}
+
+fn proved(r: &mut Reporter, root: &[u8], p: &Package, carried: &Object) -> i32 uses alloc,env,fs,io {
+    let s = dr_stage::stages(&carried);
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() == 0 { return 1; }
+    let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
+    dr_stage::remove(&dir);
+    code
+}
+
+// Why an original or its package cannot be used, in the order of the checks.
+fn unusable(root: &[u8], q: &Request, t: &Loaded, n: usize, i: &Image, problem: &mut Vec<u8>) uses alloc,env,fs {
+    if leval_pure::function(&i,&q.item) == leval_pure::NOWHERE {
+        let words = cert_text::fill(b"unknown function `{}`",&q.item,b"",b"");
+        put(&mut problem,&words);
+        return;
+    }
+    let _known = target(&root,&q,&mut problem);
+    if problem.len() > 0 { return; }
+    let why = editable(&t,n,&q.target[0..std::bytes::find(&q.target,b"::",0)]);
+    put(&mut problem,&why);
+}
+
+// The graph, its front end and its proofs, with the messages of any build.
+// `code` is the exit status of a refusal, which has been reported. The name of
+// an original is looked up before anything else is said about its package.
+fn opened(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request, t: &mut Loaded, code: &mut i64)
+        -> Option<Before> uses alloc,env,fs,io,time {
+    code = 1;
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !known { if q.item.len() > 0 { dr_load::unplanned(&mut r,&f); } return None; }
+    let name = src_graph::root_name(&t.g);
+    let n = src_graph::node(&t.g,&name);
+    let module = cert_text::copy(&q.target[0..std::bytes::find(&q.target,b"::",0)]);
+    let mut problem: Vec<u8> = vec_new();
+    if q.item.len() == 0 { let why = editable(&t,n,&module); put(&mut problem,&why); }
+    if problem.len() > 0 { let _status = refuse(&mut r,&problem); return None; }
+    let mut p = match lexisting_trial::assemble(&mut r,&mut t,&carried) { Some(made) => made, None => { dr_load::unplanned(&mut r,&f); return None; }, };
+    let image = match dr_build::image_of(&p.core) { Some(made) => made, None => { let _status = refuse(&mut r,b"the checked program cannot be read again"); return None; }, };
+    if q.item.len() > 0 { unusable(&root,&q,&p.t,n,&image,&mut problem); }
+    if problem.len() > 0 { let _status = refuse(&mut r,&problem); return None; }
+    if !dr_load::accepted(&mut r,&f,&p) { return None; }
+    code = proved(&mut r,&root,&p,&carried) as i64;
+    if code != 0 { return None; }
+    code = 1;
+    let tree = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    let subject = lexisting_trial::subject(&p);
+    let positive = minimum(&p,b"positive_examples");
+    let negative = minimum(&p,b"negative_examples");
+    lexisting_trial::release(&mut t,&mut p);
+    let text = source(&t,n,&module,b".mkt");
+    let interface = source(&t,n,&module,b".spec.mkt");
+    let made = Before { image: image, tree: tree, subject: subject, node: n, code: text, interface: interface, positive: positive, negative: negative };
+    Some(made)
+}
+
+// ---- The interface ------------------------------------------------------------------
+
+// The layout and the written signature of a function of this module.
+struct Shape { layout: Layout, signature: Signature }
+
+fn nothing() -> Shape uses alloc {
+    let none: Vec<u64> = vec_new();
+    let layout = lexisting_tree::columns(&none,leval_types::BOOL,0);
+    let names = cert_text::list();
+    let signature = Signature { parameters: vec_new(), result_type: vec_new(), names: names };
+    Shape { layout: layout, signature: signature }
+}
+
+fn shape(b: &Before, f: usize, name: &[u8], problem: &mut Vec<u8>) -> Option<Shape> uses alloc {
+    let layout = lexisting_tree::of(&b.image,f,&mut problem)?;
+    let signature = lex_signature::of(&b.code,&name,&mut problem)?;
+    let made = Shape { layout: layout, signature: signature };
+    Some(made)
+}
+
+// The declared target, and nothing when the package has none.
+fn declared(b: &Before, q: &Request, g: &Target, existing: bool, problem: &mut Vec<u8>) -> Option<Shape> uses alloc {
+    if !existing { let none = nothing(); return Some(none); }
+    let f = lexisting_trial::function(&b.image,&q.target,&mut problem);
+    if f == leval_pure::NOWHERE { return None; }
+    shape(&b,f,&g.name,&mut problem)
+}
+
+// Names x0, x1 and so on for the columns of a table.
+fn columns(e: &Examples) -> Shape uses alloc {
+    let layout = lexisting_tree::columns(&e.inputs,e.output,e.outputs);
+    let mut names = cert_text::list();
+    let mut parameters = cert_text::copy(b"(");
+    for i in 0usize..e.inputs.len() {
+        let mut name = cert_text::copy(b"x");
+        cert_text::number(&mut name,i as u64);
+        if i > 0 { put(&mut parameters,b", "); }
+        let ty = leval_types::name(e.inputs[i]);
+        let one = cert_text::fill(b"{}: {}",&name,&ty,b"");
+        put(&mut parameters,&one);
+        cert_text::push(&mut names,&name);
+    }
+    put(&mut parameters,b") -> ");
+    let mut result_type = leval_types::name(e.output);
+    if e.outputs > 1 {
+        let mut count: Vec<u8> = vec_new();
+        cert_text::number(&mut count,e.outputs as u64);
+        let array = cert_text::fill(b"[{}; {}]",&result_type,&count,b"");
+        cert_text::reset(&mut result_type,&array);
+    }
+    let signature = Signature { parameters: parameters, result_type: result_type, names: names };
+    Shape { layout: layout, signature: signature }
+}
+
+// What the command wants, with the interface of a new target or of a declared one.
+fn asked(q: &Request, g: &Target, clauses: &Declared, existing: bool, own: &Shape) -> Asked uses alloc {
+    let module = cert_text::copy(&g.module);
+    let name = cert_text::copy(&g.name);
+    let origin = cert_text::copy(&q.item);
+    let layout = lexisting_tree::twin(&own.layout);
+    let parameters = cert_text::copy(&own.signature.parameters);
+    let result_type = cert_text::copy(&own.signature.result_type);
+    let names = lexisting_draft::copied(&own.signature.names);
+    let signature = Signature { parameters: parameters, result_type: result_type, names: names };
+    let before = lexisting_draft::copied(&clauses.preconditions);
+    let after = lexisting_draft::copied(&clauses.postconditions);
+    let examples = lexisting_draft::copied(&clauses.examples);
+    let declared_by = Declared { preconditions: before, postconditions: after, examples: examples };
+    Asked { module: module, target: name, origin: origin, layout: layout, signature: signature, declared: declared_by, existing: existing, bound: 0 }
+}
+
+// The original function: its clauses, its identity and the interface that it
+// gives to a new target.
+fn taught(b: &Before, q: &Request, g: &Target, existing: bool, own: &Shape, model: &mut Vec<u8>, problem: &mut Vec<u8>) -> Option<Asked> uses alloc {
+    let cut = std::bytes::find(&q.item,b"::",0);
+    if std::bytes::equal(&q.item,&q.target) || cut >= q.item.len() || !std::bytes::equal(&q.item[0..cut],&g.module) {
+        put(&mut problem,b"choose two distinct functions in the same module owned by this package");
+        return None;
+    }
+    let f = lexisting_trial::teacher(&b.image,&q.item,&mut problem);
+    if f == leval_pure::NOWHERE { return None; }
+    let layout = lexisting_tree::of(&b.image,f,&mut problem)?;
+    let digest = lexisting_trial::identity(&b.image,f);
+    if digest.len() == 0 { put(&mut problem,b"cannot identify the teacher's executable closure"); return None; }
+    put(&mut model,&digest);
+    let mut clauses = lex_decl::empty();
+    if !lex_decl::read(&b.interface,&b.code,&g.module,&q.item[cut+2..q.item.len()],&mut clauses,&mut problem) { return None; }
+    if existing {
+        if !lexisting_tree::same(&own.layout,&layout) { put(&mut problem,b"learning needs matching parameter and result types"); return None; }
+        let made = asked(&q,&g,&clauses,existing,&own);
+        return Some(made);
+    }
+    let signature = lex_signature::of(&b.code,&q.item[cut+2..q.item.len()],&mut problem)?;
+    let s = Shape { layout: layout, signature: signature };
+    let made = asked(&q,&g,&clauses,existing,&s);
+    Some(made)
+}
+
+fn decoded(table: &Table, problem: &mut Vec<u8>) -> Option<Examples> uses alloc {
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() == 0 { Some(e) } else { None }
+}
+
+fn labeled(q: &Request, g: &Target, table: &Table, existing: bool, own: &Shape, e: &Examples, problem: &mut Vec<u8>) -> Option<Asked> uses alloc {
+    let none = lex_decl::empty();
+    if existing {
+        if !leval_table::check_types(&table,&e,&own.layout.inputs.types,&own.layout.outputs.types,&mut problem) { return None; }
+        let made = asked(&q,&g,&none,existing,&own);
+        return Some(made);
+    }
+    let s = columns(&e);
+    let made = asked(&q,&g,&none,existing,&s);
+    Some(made)
+}
+
+// ---- The fit --------------------------------------------------------------------------
+
+// The observations of both sources in one form, with the model for them.
+struct Work { e: Examples, fit: Fit, usage: lex_oracle::Usage, sampling: Vec<u8>, exhaustive: bool, boundary: usize, exhausted: bool }
+
+fn digits(out: &mut Cells, values: &[BigInt], at: usize, n: usize) -> Option<()> uses alloc {
+    for j in at..at+n { let text = lex_formula::literal(values[j],b"")?; leval_cells::push(&mut out,&text); }
+    Some(())
+}
+
+fn twin(f: &Fit) -> Fit uses alloc {
+    let mut bounds: Vec<Axis> = vec_new();
+    let room = vec_try_reserve(&mut bounds,f.bounds.len());
+    assert room;
+    for i in 0usize..f.bounds.len() { let one = f.bounds[i]; vec_push(&mut bounds,one); }
+    let mut train: Vec<usize> = vec_new();
+    for i in 0usize..f.train.len() { core_types::append_index(&mut train,f.train[i]); }
+    let mut held: Vec<usize> = vec_new();
+    for i in 0usize..f.held.len() { core_types::append_index(&mut held,f.held[i]); }
+    let made = Fit { bounds: bounds, train: train, held: held, rounds: f.rounds, counterexamples: f.counterexamples, training: f.training, holdout: f.holdout };
+    made
+}
+
+// A teacher was also asked at inputs that no longer count. Keep the rows of
+// the training set and then those held back, each in its order.
+fn compact(a: &Asked, fit: &mut Fit, xs: &[BigInt], ys: &[BigInt]) -> Option<Examples> uses alloc {
+    let d = a.layout.inputs.types.len();
+    let m = a.layout.outputs.types.len();
+    let mut inputs: Vec<u64> = vec_new();
+    for j in 0usize..d { core_types::append(&mut inputs,a.layout.inputs.types[j]); }
+    let mut rows = leval_cells::cells();
+    let mut labels = leval_cells::cells();
+    let count = fit.train.len();
+    for i in 0usize..count {
+        digits(&mut rows,&xs,fit.train[i]*d,d)?;
+        digits(&mut labels,&ys,fit.train[i]*m,m)?;
+        fit.train[i] = i;
+    }
+    for i in 0usize..fit.held.len() {
+        digits(&mut rows,&xs,fit.held[i]*d,d)?;
+        digits(&mut labels,&ys,fit.held[i]*m,m)?;
+        fit.held[i] = count+i;
+    }
+    let e = Examples { count: count+fit.held.len(), width: d, outputs: m, inputs: inputs, output: a.layout.outputs.types[0], rows: rows, labels: labels };
+    Some(e)
+}
+
+fn queried(b: &Before, q: &Request, a: &Asked, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, choices: &mut Vec<Candidate>, problem: &mut Vec<u8>) -> Option<Work> uses alloc,env,fs,io {
+    let mut xs: Vec<BigInt> = vec_new();
+    let mut ys: Vec<BigInt> = vec_new();
+    let learned = lex_adaptive::settle(&b.image,&q,&mut xs,&mut ys,&mut nodes,&mut terms,&mut choices,&mut problem)?;
+    let kind = learned.sampling;
+    let mut fit = twin(&learned.fit);
+    let e = compact(&a,&mut fit,&xs,&ys)?;
+    let sampling = cert_text::word(b"provided generated exhaustive",kind);
+    let made = Work { e: e, fit: fit, usage: learned.usage, sampling: sampling, exhaustive: kind == lex_collect::EXHAUSTIVE,
+        boundary: learned.boundary_queries, exhausted: learned.exhausted };
+    Some(made)
+}
+
+fn tabulated(q: &Request, a: &Asked, e: &mut Examples, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, choices: &mut Vec<Candidate>,
+             problem: &mut Vec<u8>) -> Option<Fit> uses alloc {
+    let mut policy = options::defaults();
+    policy.family = q.family;
+    policy.accurate = q.accurate;
+    policy.max_error = q.max_error;
+    let fit = lex_observed::settle(&e,&a.layout.outputs.types,&policy,&mut nodes,&mut terms,&mut choices,&mut problem)?;
+    // A declared target can have narrower types than the table.
+    for j in 0usize..e.inputs.len() { let ty = a.layout.inputs.types[j]; e.inputs[j] = ty; }
+    let ty = a.layout.outputs.types[0];
+    e.output = ty;
+    Some(fit)
+}
+
+fn exact(w: &Work) -> bool {
+    let a = w.fit.training;
+    let b = w.fit.holdout;
+    a.max_error == 0 && b.max_error == 0
+}
+
+fn announced(r: &Reporter, nodes: &[Node], terms: &[Term], choices: &[Candidate]) uses alloc,io {
+    for k in 0usize..choices.len() {
+        let one = choices[k];
+        let kind = lex_miss::describe_kind(&nodes,&terms,&one);
+        let words = cert_text::fill(b"fitted {}",&kind,b"",b"");
+        cmd_report::status(&r,b"Kamotsu",&words);
+    }
+}
+
+// ---- Proposed interfaces ------------------------------------------------------------------
+
+// Each has the same code. They differ in the contract, in its examples and
+// in the account of these. `formula+teacher` also has the clauses of the
+// original.
+struct Plan { d: Doc, attempts: usize, contracts: List, examples: List, accounts: Vec<usize> }
+
+const BOTH: [u8; 15] = b"formula+teacher";
+
+fn propose(plan: &mut Plan, contract: &[u8], examples: &[u8], account: usize) uses alloc {
+    cert_text::push(&mut plan.contracts,&contract);
+    cert_text::push(&mut plan.examples,&examples);
+    core_types::append_index(&mut plan.accounts,account);
+}
+
+fn specified(a: &Asked, d: &Draft, b: &Before, restated: bool, examples: &[u8]) -> Vec<u8> uses alloc {
+    if restated { return lexisting_draft::interface(&d,&b.interface,&a.declared.postconditions,&examples); }
+    let none = cert_text::list();
+    lexisting_draft::interface(&d,&b.interface,&none,&examples)
+}
+
+// The checker cannot evaluate every example with large values. Ask it about
+// several before sealing those that it accepts.
+fn selected(bench: &mut Bench, f: &Flags, carried: &Object, q: &Request, a: &Asked, d: &Draft, b: &Before, w: &Work, nodes: &[Node], terms: &[Term], choices: &[Candidate], count: &mut usize,
+            broken: &mut bool, problem: &mut Vec<u8>) -> Option<Selection> uses alloc,env,fs,io {
+    let mut xs: Vec<BigInt> = vec_new();
+    let mut ys: Vec<BigInt> = vec_new();
+    let observed = lex_samples::gather(&w.e,&w.fit,&nodes,&terms,&choices,a.origin.len() == 0,&mut xs,&mut ys)?;
+    let lines = lexisting_samples::lines(&a.target,&a.layout,&xs,&ys)?;
+    count = cert_text::entries(&lines);
+    let mut all: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&lines) { let one = cert_text::entry(&lines,i); put(&mut all,&one); }
+    let text = specified(&a,&d,&b,false,&all);
+    let v = lexisting_trial::version(&mut bench,&a,&d.code,&text,&mut problem)?;
+    let mut failures = cert_text::list();
+    let mut why: Vec<u8> = vec_new();
+    let code = lexisting_trial::probe(&mut bench,&f,&carried,&a,&v,&mut failures,&mut why);
+    if code != lexisting_trial::PASSED {
+        broken = code == lexisting_trial::BROKEN;
+        put(&mut problem,b"the generated function did not compile: ");
+        put(&mut problem,&why);
+        return None;
+    }
+    lex_select::choose(&q.target,&lines,observed,&failures,b.positive,b.negative,&mut problem)
+}
+
+// The examples of the original with the name of the learned function.
+fn restated(a: &Asked) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&a.declared.examples) {
+        put(&mut out,b"\nexample ");
+        put(&mut out,&a.target);
+        let rest = cert_text::entry(&a.declared.examples,i);
+        put(&mut out,&rest);
+    }
+    out
+}
+
+fn proposals(bench: &mut Bench, f: &Flags, carried: &Object, q: &Request, a: &Asked, d: &Draft, b: &Before, w: &Work, nodes: &[Node], terms: &[Term], choices: &[Candidate], plan: &mut Plan,
+             broken: &mut bool, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    if a.existing { propose(&mut plan,b"declared",b"",NONE); return Some(()); }
+    let mut count = 0usize;
+    let chosen = selected(&mut bench,&f,&carried,&q,&a,&d,&b,&w,&nodes,&terms,&choices,&mut count,&mut broken,&mut problem)?;
+    let account = lexisting_report::observed(&mut plan.d,&chosen,count);
+    if a.origin.len() > 0 && exact(&w) && cert_text::entries(&a.declared.postconditions) > 0 {
+        let own = cert_text::entries(&a.declared.examples);
+        if own > 0 {
+            let lines = restated(&a);
+            let theirs = lexisting_report::original(&mut plan.d,own);
+            propose(&mut plan,&BOTH,&lines,theirs);
+        }
+        propose(&mut plan,&BOTH,&chosen.text,account);
+    }
+    propose(&mut plan,b"formula",&chosen.text,account);
+    Some(())
+}
+
+// ---- The search for a version that passes --------------------------------------------------
+
+struct Best { at: usize, compared: bool, version: lpkg_snapshot::Version, done: Checked }
+
+// Each contract has two steps. The first also compares with the original. A
+// contract whose comparison alone is not proved is tried without it, and then
+// the published package does not contain it. `left` is more than the steps
+// that remain.
+fn versions(left: usize, step: usize, last: &[u8], bench: &mut Bench, f: &Flags, carried: &Object, a: &Asked, d: &Draft, b: &Before, w: &Work, nodes: &[Node], terms: &[Term],
+            choices: &[Candidate], plan: &mut Plan, broken: &mut bool, problem: &mut Vec<u8>) -> Option<Best> uses alloc,env,fs,io decreases left {
+    let at = step/2;
+    if left == 0 || at >= plan.accounts.len() {
+        let words = cert_text::fill(b"no generated interface passed the checks. The last one was rejected: {}. Nothing was written",&last,b"",b"");
+        put(&mut problem,&words);
+        return None;
+    }
+    let compared = step%2 == 0;
+    if compared && d.agreement.len() == 0 {
+        return versions(left-1,step+1,&last,&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem);
+    }
+    let contract = cert_text::entry(&plan.contracts,at);
+    let lines = cert_text::entry(&plan.examples,at);
+    let account = plan.accounts[at];
+    let text = specified(&a,&d,&b,std::bytes::equal(&contract,&BOTH),&lines);
+    let mut code_text = cert_text::copy(&d.code);
+    if compared { let with = lexisting_draft::joined(&d.code,&d.agreement); cert_text::reset(&mut code_text,&with); }
+    let v = lexisting_trial::version(&mut bench,&a,&code_text,&text,&mut problem)?;
+    let mut why: Vec<u8> = vec_new();
+    let mut code = 0i64;
+    let c = match lexisting_trial::check(&mut bench,&f,&carried,&a,&d,&v,compared,&nodes,&terms,&choices,&w.e,&mut code,&mut why) { Some(made) => made, None => {
+        if code == lexisting_trial::BROKEN {
+            broken = true;
+            put(&mut problem,b"could not check the learned package: ");
+            put(&mut problem,&why);
+            return None;
+        }
+        let none = lexisting_proof::empty();
+        lexisting_report::tried(&mut plan.d,plan.attempts,&contract,compared,account,&none,&why);
+        let next = if code == lexisting_trial::COMPARISON { step+1 } else { 2*at+2 };
+        return versions(left-1,next,&why,&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem);
+    }, };
+    lexisting_report::tried(&mut plan.d,plan.attempts,&contract,compared,account,&c.found,b"");
+    let best = Best { at: at, compared: compared, version: v, done: c };
+    Some(best)
+}
+
+// ---- The result -------------------------------------------------------------------------------
+
+fn facts(q: &Request, b: &Before, w: &Work, d: &Draft, model: &[u8], digest: &[u8], plan: &Plan, best: &Best, p: &Package) -> Facts uses alloc {
+    let output = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    let review = rel_review::candidate(&p.k,p.table);
+    let target = cert_text::copy(&q.target);
+    let table = cert_text::copy(&digest);
+    let teacher = cert_text::copy(&model);
+    let input = cert_text::copy(&b.tree);
+    let sampling = cert_text::copy(&w.sampling);
+    let contract = cert_text::entry(&plan.contracts,best.at);
+    let account = plan.accounts[best.at];
+    let comparison = cert_text::copy(&d.comparison);
+    Facts { target: target, budget: q.max_error, accurate: q.accurate, digest: table, model: teacher, input: input, output: output, review: review,
+        sampling: sampling, exhaustive: w.exhaustive, usage: w.usage, boundary: w.boundary, exhausted: w.exhausted,
+        contract: contract, account: account, compared: best.compared, proved: best.compared && best.done.promised,
+        comparison: comparison, attempts: plan.attempts }
+}
+
+// The whole answer is ready before the package becomes visible.
+fn published(r: &Reporter, root: &[u8], g: &Target, a: &Asked, w: &Work, nodes: &[Node], terms: &[Term], choices: &[Candidate], x: &Facts, plan: &mut Plan, best: &Best, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let record = cert_value::table(&mut plan.d);
+    cert_value::put_text(&mut plan.d,record,b"output",&g.destination);
+    let report = cert_value::put_table(&mut plan.d,record,b"report");
+    lexisting_report::add(&mut plan.d,report,&a,&w.e,&w.fit,&nodes,&terms,&choices,&best.done.found,&x)?;
+    let saved = lex_report::saved(&plan.d,report);
+    let shown = lexisting_report::human(&plan.d,&a,&w.fit,&nodes,&terms,&choices,&best.done.found,&x)?;
+    let why = lpkg_publish::publish(&root,&g.destination,&best.done.p.t.g.files,&best.version,&saved,b"",b"");
+    if why.len() > 0 { let words = lpkg_publish::unpublished(&g.destination,&why); put(&mut problem,&words); return None; }
+    if r.json { cmd_report::record(&r,b"learn",&mut plan.d,record); return Some(()); }
+    cmd_report::text(&r,&shown);
+    let path = cert_text::lossy(&g.destination);
+    let end = cert_text::fill(b"Checked package and learn.json written to {}\n",&path,b"",b"");
+    cmd_report::text(&r,&end);
+    Some(())
+}
+
+fn concluded(r: &Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request, g: &Target, a: &Asked, b: &Before, w: &Work, nodes: &[Node], terms: &[Term], choices: &[Candidate], digest: &[u8],
+             bench: &mut Bench, broken: &mut bool, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let d = lexisting_draft::draft(&a,&b.code,&b.interface,&nodes,&terms,&choices,&mut problem)?;
+    let mut doc = cert_value::new();
+    let attempts = cert_value::array(&mut doc);
+    let contracts = cert_text::list();
+    let examples = cert_text::list();
+    let mut plan = Plan { d: doc, attempts: attempts, contracts: contracts, examples: examples, accounts: vec_new() };
+    proposals(&mut bench,&f,&carried,&q,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem)?;
+    let steps = 2*plan.accounts.len()+1;
+    let best = versions(steps,0,b"",&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem)?;
+    let x = facts(&q,&b,&w,&d,&bench.model,&digest,&plan,&best,&best.done.p);
+    published(&r,&root,&g,&a,&w,&nodes,&terms,&choices,&x,&mut plan,&best,&mut problem)
+}
+
+struct Posed { a: Asked, w: Work }
+
+fn posed(b: &Before, q: &Request, g: &Target, existing: bool, table: &Table, nodes: &mut Vec<Node>, terms: &mut Vec<Term>,
+         choices: &mut Vec<Candidate>, model: &mut Vec<u8>, problem: &mut Vec<u8>) -> Option<Posed> uses alloc,env,fs,io {
+    let own = declared(&b,&q,&g,existing,&mut problem)?;
+    if q.item.len() > 0 {
+        let asked_for = taught(&b,&q,&g,existing,&own,&mut model,&mut problem)?;
+        let found = queried(&b,&q,&asked_for,&mut nodes,&mut terms,&mut choices,&mut problem)?;
+        let both = Posed { a: asked_for, w: found };
+        return Some(both);
+    }
+    let mut e = decoded(&table,&mut problem)?;
+    let a = labeled(&q,&g,&table,existing,&own,&e,&mut problem)?;
+    let fit = tabulated(&q,&a,&mut e,&mut nodes,&mut terms,&mut choices,&mut problem)?;
+    let none = lex_oracle::Usage { calls: 0, steps: 0, skipped: 0 };
+    let sampling = cert_text::copy(b"examples");
+    let w = Work { e: e, fit: fit, usage: none, sampling: sampling, exhaustive: false, boundary: 0, exhausted: false };
+    let made = Posed { a: a, w: w };
+    Some(made)
+}
+
+// From the sources of the package to the answer. None with the reason.
+fn learned(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request, g: &Target, table: &Table, b: &Before, t: &mut Loaded,
+           broken: &mut bool, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let existing = leval_pure::function(&b.image,&q.target) != leval_pure::NOWHERE;
+    if existing && q.implicit_target {
+        let words = cert_text::fill(b"{} already exists. Choose a target explicitly with --as",&q.target,b"",b"");
+        put(&mut problem,&words);
+        return None;
+    }
+    let mut model: Vec<u8> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    let mut all = posed(&b,&q,&g,existing,&table,&mut nodes,&mut terms,&mut choices,&mut model,&mut problem)?;
+    if !exact(&all.w) { all.a.bound = q.max_error; }
+    announced(&r,&nodes,&terms,&choices);
+    let scratch = dr_stage::apart(&mut r);
+    if scratch.len() == 0 { broken = true; return None; }
+    let mut bench = lexisting_trial::bench(&mut t,b.node,&b.subject,&model,&scratch);
+    let done = concluded(&r,&root,&f,&carried,&q,&g,&all.a,&b,&all.w,&nodes,&terms,&choices,&table.digest,&mut bench,&mut broken,&mut problem);
+    dr_stage::remove(&scratch);
+    done
+}
+
+// The rest of the command, when there is a module to join.
+fn joining(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request, table: &Table) -> i32 uses alloc,env,fs,io,time {
+    let mut t = cmd_graph::loaded();
+    let mut code = 1i64;
+    let b = match opened(&mut r,&root,&f,&carried,&q,&mut t,&mut code) { Some(made) => made, None => { return code as i32; }, };
+    let mut broken = false;
+    let mut problem: Vec<u8> = vec_new();
+    let g = match target(&root,&q,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
+    let done = learned(&mut r,&root,&f,&carried,&q,&g,&table,&b,&mut t,&mut broken,&mut problem);
+    match done { Some(_) => { return 0; }, None => {}, }
+    if problem.len() == 0 && !broken { put(&mut problem,b"could not check the learned package"); }
+    if problem.len() > 0 { let _status = refuse(&mut r,&problem); }
+    if broken { dr_stage::INFRASTRUCTURE } else { 1 }
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    if q.item.len() > 0 {
+        let none = leval_table::parse(b"[[0, 0]]",&mut problem);
+        return joining(&mut r,&root,&f,&carried,&q,&none);
+    }
+    let g = match target(&root,&q,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
+    let table = leval_table::read(&q.examples,&mut problem);
+    if problem.len() > 0 { return refuse(&mut r,&problem); }
+    let fresh = lpkg_scratch::standalone(&root,&g.module,q.implicit_target,&mut problem);
+    if problem.len() > 0 { return refuse(&mut r,&problem); }
+    // There is no module to join. The same arguments have their own command.
+    if fresh { return lex_standalone::run(&mut r,&root,&f,&carried); }
+    joining(&mut r,&root,&f,&carried,&q,&table)
+}

@@ -1,0 +1,116 @@
+; A successful head call opens the body before chasing the answer.
+; For an unchanged rebuilt archive term the final head judgement
+; may be reflexivity. The recursive calls otherwise preserve denotation.
+(type MhLetCode (-> KSig MfOpen KT KT MfResult))
+(type MhBetaCode (-> KSig MfOpen KT KT KT KT KT Prop))
+(def MhZetaSpec (-> MhLetCode Prop)
+  (fn program MhLetCode (Pi h KH o MfOpen r V w KSig x KT y KT result KT
+    (-> (MfSub h o) (MfBelow w (MfEq h r)) (program w o x y result)
+        (MfEq h r (KLet x y) result)))))
+(thm MhOpened
+  (Pi h KH o MfOpen r V w KSig body KT arg KT out KT
+    (-> (MfSub h o) (MfBelow w (MfEq h r)) (MfSeq (o body arg) w out)
+        (MfEq h r (KSub body arg) out)))
+  (fn h KH o MfOpen r V w KSig body KT arg KT out KT
+      sub (MfSub h o) wh (MfBelow w (MfEq h r)) path (MfSeq (o body arg) w out)
+    (let d (KDen h) (let X (KSub body arg)
+      (path (MfEq h r X out)
+        (fn z KT opened (o body arg z) rest (w z out)
+          (VTrans (d X r) (d z r) (d out r)
+            (VSym (d z r) (d X r) (sub body arg z opened r)) (wh z out rest))))))))
+(thm MhSmallZeta (MhZetaSpec MhSmallLet)
+  (fn h KH o MfOpen r V w KSig x KT y KT result KT (MhOpened h o r w y x result)))
+(thm MhArchiveZeta (MhZetaSpec MhArchiveLet) MhSmallZeta)
+(def MhBetaSpec (-> MhBetaCode Prop)
+  (fn program MhBetaCode (-> VTheory (Pi h KH o MfOpen r V w KSig x KT y KT a KT b KT result KT
+    (-> (MfSub h o) (MfBelow w (MfEq h r)) (MfIn h r y a) (program w o x y a b result)
+        (MfEq h r (KApp x y) result))))))
+(thm MhSmallStep (MhBetaSpec MhSmallBeta)
+  (fn t VTheory h KH o MfOpen r V w KSig x KT y KT a KT b KT result KT
+      sub (MfSub h o) wh (MfBelow w (MfEq h r)) typed (MfIn h r y a) run (MhSmallBeta w o x y a b result)
+    (let d (KDen h) (let F (KLam a b) (let B (KBody d b r)
+      (run (MfEq h r (KApp x y) result)
+        (fn fun (w x F) rest (MfSeq (o b y) w result)
+          (VTrans (d (KApp x y) r) (d (KApp F y) r) (d result r)
+            (VAppCong (d x r) (d F r) (d y r) (d y r) (wh x F fun) (VRefl (d y r)))
+            (VTrans (d (KApp F y) r) (d (KSub b y) r) (d result r)
+              (VBeta t (d a r) B (d y r) typed)
+              (MhOpened h o r w b y result sub wh rest))))))))))
+(thm MhArchiveStep (MhBetaSpec MhArchiveBeta) MhSmallStep)
+
+; The input to head is not accompanied by a type at runtime. Recover
+; the argument premise from the earlier inference of this application.
+; Only domain inclusion is needed. A proof of that inclusion from the
+; concrete origin of the weak-head lambda remains a separate obligation.
+(def MhAligned (-> KH V KSig KSig KT KT Prop)
+  (fn h KH r V infer KSig head KSig f KT a KT
+    (Pi ty KT u KT c KT (-> (infer f ty) (head ty (KPi u c))
+        (VIncl (KDen h u r) (KDen h a r))))))
+(thm MhSmallArgument
+  (Pi h KH r V i KSig w KSig e KSig o MfOpen x KT y KT z KT a KT
+    (-> (MfBelow i (MfIn h r)) (MfBelow e (MfEq h r))
+        (MhAligned h r i w x a) (MfSmallApp i w e o x y z) (MfIn h r y a)))
+  (fn h KH r V i KSig w KSig e KSig o MfOpen x KT y KT z KT a KT
+      ih (MfBelow i (MfIn h r)) eh (MfBelow e (MfEq h r)) align (MhAligned h r i w x a)
+      run (MfSmallApp i w e o x y z)
+    (let d (KDen h) (let G (MfIn h r y a)
+    (let next (fn u KT b KT (MfSeq (i y) (fn arg KT (MfNeed (e u arg) (o b y)))))
+      (run G (fn ty KT fnc (i x ty) rest (MfProduct (w ty) next z)
+        (rest G (fn u KT b KT prod (w ty (KPi u b)) args (next u b z)
+          (args G (fn arg KT known (i y arg) ok (MfNeed (e u arg) (o b y) z)
+            (align ty u b fnc prod (d y r)
+              (VCast (d arg r) (d u r) (d y r)
+                (VSym (d u r) (d arg r) (eh u arg (left (e u arg) (o b y z) ok)))
+                (ih y arg known))))))))))))))
+(thm MhArchiveArgument
+  (Pi h KH r V i KSig w KSig check KSig o MfOpen x KT y KT z KT a KT
+    (-> (MfBelow check (MfIn h r)) (MhAligned h r i w x a) (MfArchiveApp i w check o x y z)
+        (MfIn h r y a)))
+  (fn h KH r V i KSig w KSig check KSig o MfOpen x KT y KT z KT a KT
+      ch (MfBelow check (MfIn h r)) align (MhAligned h r i w x a) run (MfArchiveApp i w check o x y z)
+    (let G (MfIn h r y a)
+    (let next (fn u KT b KT (MfNeed (check y u) (o b y)))
+      (run G (fn ty KT fnc (i x ty) rest (MfProduct (w ty) next z)
+        (rest G (fn u KT b KT prod (w ty (KPi u b)) args (next u b z)
+          (align ty u b fnc prod (KDen h y r)
+            (ch y u (left (check y u) (o b y z) args)))))))))))
+
+; Composition with the opening graph is uniform in the current stack.
+; The head call's output has the type that application inference returned.
+(def MhResult (-> KH V KT KT KT KT Prop)
+  (fn h KH r V x KT y KT ty KT out KT
+    (And (MfEq h r (KApp x y) out) (MfIn h r out ty))))
+(thm MhValue
+  (Pi h KH r V x KT y KT z KT v KT
+    (-> (MfIn h r (KApp x y) z) (MfEq h r (KApp x y) v) (MhResult h r x y z v)))
+  (fn h KH r V x KT y KT z KT v KT m (MfIn h r (KApp x y) z) e (MfEq h r (KApp x y) v)
+    (pair (MfEq h r (KApp x y) v) (MfIn h r v z) e
+      (VMove (KDen h (KApp x y) r) (KDen h v r) (KDen h z r) e m))))
+(thm MhSmallJoin
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH r V i KSig w KSig e KSig x KT y KT a KT b KT z KT v KT
+    (-> (MfBelow i (MfIn h r)) (MfBelow w (MfEq h r)) (MfBelow e (MfEq h r)) (MhAligned h r i w x a)
+        (MfSmallApp i w e MfGraphOpen x y z) (MhSmallBeta w MfGraphOpen x y a b v)
+        (MhResult h r x y z v))))
+  (fn t VTheory inj BiInj sep BiSep keys BiKeys h KH r V i KSig w KSig e KSig x KT y KT a KT b KT z KT v KT
+      ih (MfBelow i (MfIn h r)) wh (MfBelow w (MfEq h r)) eh (MfBelow e (MfEq h r))
+      align (MhAligned h r i w x a)
+      app (MfSmallApp i w e MfGraphOpen x y z) step (MhSmallBeta w MfGraphOpen x y a b v)
+    (let sub (MfOpenOk t inj sep keys h)
+      (MhValue h r x y z v
+        (MfSmallApply t h MfGraphOpen sub r i w e ih wh eh x y z app)
+        (MhSmallStep t h MfGraphOpen r w x y a b v sub wh
+          (MhSmallArgument h r i w e MfGraphOpen x y z a ih eh align app) step)))))
+(thm MhArchiveJoin
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH r V i KSig w KSig check KSig x KT y KT a KT b KT z KT v KT
+    (-> (MfBelow i (MfIn h r)) (MfBelow w (MfEq h r)) (MfBelow check (MfIn h r)) (MhAligned h r i w x a)
+        (MfArchiveApp i w check MfGraphOpen x y z) (MhArchiveBeta w MfGraphOpen x y a b v)
+        (MhResult h r x y z v))))
+  (fn t VTheory inj BiInj sep BiSep keys BiKeys h KH r V i KSig w KSig check KSig x KT y KT a KT b KT z KT v KT
+      ih (MfBelow i (MfIn h r)) wh (MfBelow w (MfEq h r)) ch (MfBelow check (MfIn h r))
+      align (MhAligned h r i w x a)
+      app (MfArchiveApp i w check MfGraphOpen x y z) step (MhArchiveBeta w MfGraphOpen x y a b v)
+    (let sub (MfOpenOk t inj sep keys h)
+      (MhValue h r x y z v
+        (MfArchiveApply t h MfGraphOpen sub r i w check ih wh ch x y z app)
+        (MhArchiveStep t h MfGraphOpen r w x y a b v sub wh
+          (MhArchiveArgument h r i w check MfGraphOpen x y z a ch align app) step)))))

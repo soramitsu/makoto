@@ -1,0 +1,161 @@
+fn bit(i:usize)->usize { 1usize << (i as u32) }
+fn size(src:usize)->usize { let mut a=src;
+    let mut n=0usize;
+    while a!=0 { n+=1; a=a&(a-1); }
+    n
+}
+fn add(g:&mut [usize],a:usize,b:usize){
+    g[a]=g[a]|bit(b);
+    g[b]=g[b]|bit(a);
+}
+fn matchable(g:&[usize],d:&mut [usize],s:usize)->bool{
+    if s==0 {return true;}
+    if d[s]>0 {return d[s]==2;}
+    let mut i=0usize;
+    while (bit(i)&s)==0 {i+=1;}
+    let rest=s^bit(i);
+    let mut js=rest&g[i];
+    while js>0 {
+        let j=js^(js&(js-1));
+        js=js^j;
+        if matchable(&g,&mut d,rest^j){ d[s]=2; return true; }
+    }
+    d[s]=1;
+    false
+}
+
+// As in split-a, masks[13*i+j] records all vertices exposable with ij paired.
+fn maximal(g:&[usize],d:&mut [usize],masks:&mut [usize])->bool{
+    for i in 0usize..13 {
+        if size(g[i])>6 || !matchable(&g,&mut d,8191^bit(i)){return false;}
+        for j in i+1..13 {
+            if (g[i]&bit(j))==0 {continue;}
+            let mut z=0usize;
+            for k in 0usize..13 {
+               if k!=i && k!=j && matchable(&g,&mut d,8191^bit(i)^bit(j)^bit(k)){z=z|bit(k);}
+            }
+            masks[i*13+j]=z; masks[j*13+i]=z;
+        }
+    }
+    true
+}
+fn independent(g:&[usize],p:usize)->bool{
+    for i in 0usize..13{if (p&bit(i))!=0 && (p&g[i])!=0{return false;}}
+    true
+}
+fn placement(g:&[usize],p:usize,f:usize,masks:&[usize])->bool{
+    for x in 0usize..13{
+        if (p&bit(x))==0 || (g[x]&bit(f))==0{continue;}
+        let mut corners=g[x];
+        while corners!=0{
+            let a=corners;
+            corners=(corners-1)&g[x];
+            if size(a)!=3 || (a&bit(f))==0{continue;}
+            for u in 0usize..13{
+                if ((p|a)&bit(u))!=0 || (masks[u*13+f]&p)!=0 {continue;}
+                let mut ok=true;
+                for i in 0usize..13{
+                    if (p&bit(i))!=0 && (masks[u*13+i]&p)!=0{ok=false;}
+                }
+                if !ok{continue;}
+                let y=p|bit(u);
+                for i in 1usize..8192{
+                    if size(i)!=6 || !independent(&g,i){continue;}
+                    if (i&(a|p))==0 || size(i&y)>4 || (i&(8191^(y|a)))==0 {ok=false;break;}
+                    if (i&bit(x))==0 && (size(i&g[x])<2 || (i&(g[x]^a))==0){ok=false;break;}
+                }
+                if ok{return true;}
+            }
+        }
+    }
+    false
+}
+fn evaluate(g:&[usize],c:&mut [usize]) uses io {
+    let mut d=[0usize;8192];
+    let mut masks=[0usize;169];
+    if !maximal(&g,&mut d,&mut masks){return;}
+    c[0]+=1;
+    for p in 1usize..8192{
+        if size(p)!=5 || !independent(&g,p){continue;}
+        c[1]+=1;
+        for f in 0usize..13{
+            if (p&bit(f))!=0 || (g[f]&p)==0{continue;}
+            let mut possible=0usize;
+            for i in 0usize..13{if (masks[f*13+i]&p)!=0{possible=possible|bit(i);}}
+            if (possible&p)!=0 || size(possible)>2{continue;}
+            c[2]+=1;
+            let pool=8191^p^bit(f)^possible;
+            let mut n=pool;
+            while n!=0{
+                if size(n)==5{
+                    let mut ok=true;
+                    for i in 0usize..13{
+                        if (n&bit(i))!=0{
+                            for j in i+1..13{if (n&bit(j))!=0 && (masks[i*13+j]&p)!=0{ok=false;}}
+                        }
+                    }
+                    if ok && placement(&g,p,f,&masks){
+                        c[3]+=1;
+                        if c[3]<=3{
+                            print_uint(p as u64);print_str(" ");print_uint(f as u64);print_str(" ");print_uint(n as u64);println();
+                            for i in 0usize..13{print_uint(g[i] as u64); print_str(" ");}println();
+                        }
+                    }
+                }
+                n=(n-1)&pool;
+            }
+        }
+    }
+}
+fn labels(j:usize,s:&mut [usize],c:&mut [usize]) uses io {
+    if j==8 {
+       let mut g=[0usize;13];
+       for i in 0usize..5 {add(&mut g,i,(i+1)%5);}
+       for i in 0usize..8 {
+         for a in 0usize..5 { if (s[i]&bit(a))!=0 {add(&mut g,i+5,a);} }
+       }
+       for i in 0usize..4 {
+          for a in 4usize..8 {add(&mut g,i+5,a+5);}
+       }
+       evaluate(&g,&mut c);
+       return;
+    }
+    for z in 1usize..32 {
+        let n=size(z);
+        if n!=2 {continue;}
+        if (z&(z<<1u32))!=0 || (z&17)==17 {continue;}
+        if j%4>0 && z<s[j-1] {continue;}
+        let mut ok=true;
+        if j>=4 {for a in 0usize..4 {if (z&s[a])!=0 {ok=false;}}}
+        if ok {s[j]=z; labels(j+1,&mut s,&mut c);}
+    }
+}
+fn main()->u8 uses io{
+    let mut c=[0usize;4];
+    let mut s=[0usize;8];
+    labels(0,&mut s,&mut c);
+    for i in 0usize..4{if i>0{print_str(" ");}print_uint(c[i] as u64);}println();
+    assert c[0]>0 && c[2]>0 && c[3]==0;
+    0
+}
+#[test]
+fn controls(){
+    let mut g=[0usize;13];
+    let mut d=[0usize;8192];
+    let mut masks=[0usize;169];
+    for i in 0usize..12{add(&mut g,i,i+1);}
+    assert !maximal(&g,&mut d,&mut masks);
+    add(&mut g,12,0);
+    let mut cache=[0usize;8192];
+    assert maximal(&g,&mut cache,&mut masks);
+    assert masks[1]==5460 && masks[13]==5460;
+    assert independent(&g,341) && !independent(&g,343);
+    // A synthetic placement control with no independent six.
+    let mut t=[0usize;13];
+    let empty=[0usize;169];
+    for i in 1usize..13 {for j in i+1..13{if j!=5{add(&mut t,i,j);}}}
+    add(&mut t,0,5);add(&mut t,0,6);
+    assert !placement(&t,31,5,&empty);
+    add(&mut t,0,7);
+    assert placement(&t,31,5,&empty);
+}

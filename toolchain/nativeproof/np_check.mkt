@@ -1,0 +1,224 @@
+// Replay the evidence of one obligation. The goal comes from the program and
+// never from the evidence. Everything that is not understood is refused.
+use np_audited::ACCEPTED;
+use np_audited::INCONCLUSIVE;
+use np_audited::Kernel;
+use np_audited::REJECTED;
+use np_base::Bindings;
+use np_base::goal_of;
+use np_base::id_of;
+use np_cert::Certificate;
+use np_cert::equal_bytes;
+use np_receipts::Tests;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_goal::new_goal;
+use np_goal::single_scope;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::push;
+use ob_world::World;
+
+fn has_origin(w: &World, name: u64, text: &[u8]) -> bool uses alloc {
+    let own = ob_world::name_text(&w,name);
+    equal_bytes(&own,&text)
+}
+
+fn has_symbolic(w: &World, facts: &[u64]) -> bool uses alloc {
+    for i in 0usize..facts.len() { if has_origin(&w,w.heap[(facts[i] as usize)+2],&ob_state::SYMBOLIC_MODEL) { return true; } }
+    false
+}
+
+// Whether a checked contract model was applied for obligation `k`.
+pub fn symbolic(w: &World, o: &Obligations, k: usize) -> bool uses alloc {
+    let facts = ob_goals::oldest_first(&w,o.list[OB*k+OB_FACTS]);
+    has_symbolic(&w,&facts)
+}
+
+// The goal of obligation `k` as the generator made it. The applications of
+// checked contract models take part only when `symbolic`. Without them and
+// their own binders it is a stronger goal, which an ordinary proof is for.
+pub fn goal_with(w: &World, o: &Obligations, k: usize, symbolic: bool) -> Goal uses alloc {
+    let at = OB*k;
+    let bs = ob_goals::oldest_first(&w,o.list[at+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[at+OB_FACTS]);
+    let mut g = new_goal(o.list[at+OB_CLAIM]);
+    let drop = !symbolic && has_symbolic(&w,&hs);
+    for i in 0usize..bs.len() {
+        let c = bs[i] as usize;
+        if drop && has_origin(&w,w.heap[c+3],&ob_state::SYMBOLIC_MODEL) { continue; }
+        add_binder(&mut g,w.heap[c+1],w.heap[c+2],np_goal::PLAIN);
+    }
+    for i in 0usize..hs.len() {
+        let c = hs[i] as usize;
+        if drop && has_origin(&w,w.heap[c+2],&ob_state::SYMBOLIC_MODEL) { continue; }
+        push(&mut g.hyps,w.heap[c+1]);
+    }
+    g
+}
+pub fn goal_at(w: &World, o: &Obligations, k: usize) -> Goal uses alloc { goal_with(&w,&o,k,false) }
+
+// The preparation that decides obligation `k` from the projected states of a
+// closed test, which are its last premise, or ORDINARY. Every state has to
+// bind enough variables to compute the claim, and the claim has to be true.
+pub fn decided_by_contracts(w: &mut World, r: &Rules, o: &Obligations, k: usize) -> u64 uses alloc {
+    if w.rules != 2 { return np_prepare::ORDINARY; }
+    let last = o.list[OB*k+OB_FACTS] as usize;
+    if last == 0 { return np_prepare::ORDINARY; }
+    let mut how = np_prepare::ORDINARY;
+    if has_origin(&w,w.heap[last+2],&ob_state::CASE_STATES) { how = np_prepare::FINITE_CONTRACTS; }
+    if has_origin(&w,w.heap[last+2],&ob_state::MODEL_STATES) { how = np_prepare::CONTRACT_MODELS; }
+    if how == np_prepare::ORDINARY { return how; }
+    let g = goal_with(&w,&o,k,true);
+    if !ob_ground::projected_contract(&r.d.bodies,&g,&mut w.t) { return np_prepare::ORDINARY; }
+    how
+}
+
+fn because(why: &mut Vec<u8>, message: &[u8], verdict: u64) -> u64 uses alloc { cat(&mut why,&message); verdict }
+
+// Check the weights of every branch.
+fn weigh(k: &mut Kernel, b: &Branches, c: &Certificate, why: &mut Vec<u8>) -> u64 uses alloc,io {
+    let n = branch_count(&b);
+    if n == 0 || n != c.ends.len() { return because(&mut why,b"native evidence has the wrong number of branches",REJECTED); }
+    let mut from = 0usize;
+    for i in 0usize..n {
+        let to = c.ends[i] as usize;
+        let v = np_kernel::check(&mut k,&b,i,&c.weights[from..to]);
+        if v == INCONCLUSIVE { return because(&mut why,b"the arithmetic checker reached no verdict within its limits",v); }
+        if v != ACCEPTED { return because(&mut why,b"Makoto rejected the arithmetic witness",REJECTED); }
+        from = to;
+    }
+    ACCEPTED
+}
+
+fn profile_of(rules: u64) -> Vec<u8> uses alloc {
+    let mut p: Vec<u8> = vec_new();
+    if rules == 1 { cat(&mut p,b"makoto-linear/3"); } else { cat(&mut p,b"makoto-linear/4"); }
+    p
+}
+
+// Whether a profile is one of the special preparations of version 4, such as
+// makoto-linear/4-contiguous/1.
+fn special(p: &[u8]) -> bool {
+    let start = b"makoto-linear/4-";
+    if p.len() <= start.len() { return false; }
+    equal_bytes(&p[0..start.len()],&start)
+}
+
+// The profile, base, goal and identity that evidence for obligation `i` has to
+// name, as the evidence without any translation or weight.
+pub fn expected(w: &World, b: &Bindings, i: usize) -> Vec<u8> uses alloc {
+    let profile = profile_of(w.rules);
+    let base = ob_term::copy(&b.base);
+    let id = id_of(&b,i);
+    let goal = goal_of(&b,i);
+    let c = Certificate { profile: profile, base: base, id: id, goal: goal, translation: np_cert::DIRECT, components: vec_new(), cuts: vec_new(), steps: vec_new(), prepared: false, weights: vec_new(), ends: vec_new() };
+    np_cert::encode(&c)
+}
+
+// Whether evidence selects the translation for products of branch rows.
+fn names_products(c: &Certificate) -> bool {
+    if c.translation == np_cert::LIFTED_PRODUCTS { return true; }
+    for i in 0usize..c.components.len() { if c.components[i] == np_cert::LIFTED_PRODUCTS { return true; } }
+    let mut i = 0usize;
+    while i < c.steps.len() { if c.steps[i] == np_cert::BY && c.steps[i+1] == np_cert::LIFTED_PRODUCTS { return true; } i += np_cert::STEP; }
+    false
+}
+
+// The abstraction with a prefix in place of each selected split.
+fn pruned(r: &Rules, g: &mut Goal, cuts: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if cuts.len() == 0 { return refuse(&mut out,b"invalid native prefix derivation",&mut t); }
+    if !np_abstract::prepare(&r.d,&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_lower::lower_cuts(&g,&cuts,&mut out,&mut t)
+}
+
+// The branches of every part of a composite translation.
+fn parts(r: &Rules, g: &mut Goal, c: &Certificate, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut all = ob_induction::new_goals();
+    if !np_parts::goals(&r,c.translation,&mut g,&mut all,&mut t) { return refuse_with(&mut out,g.why); }
+    if all.starts.len() != c.components.len() { return refuse(&mut out,b"native component count does not match the regenerated goal",&mut t); }
+    for i in 0usize..all.starts.len() {
+        let mut p = ob_induction::goal_at(&all,i);
+        if !np_translate::matrices(&r,c.components[i],&mut p,&mut out,&mut t) { return false; }
+        if branch_count(&out) > c.ends.len() { return refuse(&mut out,b"native component is missing its witnesses",&mut t); }
+    }
+    true
+}
+
+// The verdict of the arithmetic checker, with the reason of a refusal in
+// `why`. ACCEPTED is given in one place only, and for the receipt of a closed
+// test in np_receipts.
+//
+// A goal that the states of a checked contract decide has a proof under the
+// profile of that rule only, even when another proof would be possible.
+pub fn check(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc,io {
+    if bytes.len() > np_cert::MAX_BYTES { return because(&mut why,b"native proof exceeds the evidence byte limit",REJECTED); }
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&bytes,&mut c) { return because(&mut why,b"invalid native evidence",REJECTED); }
+    let profile = profile_of(w.rules);
+    let id = id_of(&b,i);
+    let digest = goal_of(&b,i);
+    // A special preparation of version 4 has a profile of its own.
+    let mut how = np_prepare::ORDINARY;
+    if w.rules == 2 && c.prepared && special(&c.profile) {
+        how = np_prepare::preparation(&c.profile);
+        // Every preparation has a rule. Another profile is not one of this goal.
+        if how == np_prepare::UNKNOWN { return because(&mut why,b"native evidence does not match the regenerated profile, base or obligation",REJECTED); }
+    }
+    let decided = decided_by_contracts(&mut w,&r,&o,i);
+    if decided != np_prepare::ORDINARY && decided != how || (how == np_prepare::ORDINARY && !equal_bytes(&c.profile,&profile)) || !equal_bytes(&c.base,&b.base) || !equal_bytes(&c.id,&id) || !equal_bytes(&c.goal,&digest) {
+        return because(&mut why,b"native evidence does not match the regenerated profile, base or obligation",REJECTED);
+    }
+    let again = np_cert::encode(&c);
+    if !equal_bytes(&again,&bytes) { return because(&mut why,b"noncanonical native evidence",REJECTED); }
+    if c.prepared && w.rules != 2 { return because(&mut why,b"native goal preparation outside makoto-linear/4",REJECTED); }
+    if how != np_prepare::BIG_INTEGERS && names_products(&c) { return because(&mut why,b"lifted products outside the big integer interpretation",REJECTED); }
+    let mut g = goal_with(&w,&o,i,how == np_prepare::SYMBOLIC_MODELS);
+    if !single_scope(&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+    if how == np_prepare::FINITE_CONTRACTS || how == np_prepare::CONTRACT_MODELS {
+        if decided != how && how == np_prepare::FINITE_CONTRACTS { return because(&mut why,b"finite contract cases do not establish the assertion",REJECTED); }
+        if decided != how { return because(&mut why,b"contract models do not establish the assertion",REJECTED); }
+        g = new_goal(ob_term::yes(&mut w.t));
+    }
+    else if c.prepared {
+        if how == np_prepare::SYMBOLIC_MODELS && !symbolic(&w,&o,i) { return because(&mut why,b"no symbolic contract application",REJECTED); }
+        if !np_guarded_data::prepare_as(&r,how,&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+        // A preparation can copy a quantifier into another scope.
+        if !single_scope(&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+    }
+    if c.translation != np_cert::PRUNED && c.cuts.len() > 0 { return because(&mut why,b"unexpected native prefix selections",REJECTED); }
+    if c.translation != np_cert::TREE && c.steps.len() > 0 { return because(&mut why,b"unexpected native proof tree",REJECTED); }
+    let composite = np_parts::is_composite(c.translation);
+    if !composite && c.components.len() > 0 { return because(&mut why,b"unexpected native component selections",REJECTED); }
+    let mut out = no_branches();
+    let mut ok = false;
+    if composite { ok = parts(&r,&mut g,&c,&mut out,&mut w.t); }
+    else if c.translation == np_cert::TREE { ok = np_tree::replay(&r,&mut g,&c.steps,c.ends.len(),&mut out,&mut w.t); }
+    else if c.translation == np_cert::PRUNED { ok = pruned(&r,&mut g,&c.cuts,&mut out,&mut w.t); }
+    else { ok = np_translate::matrices(&r,c.translation,&mut g,&mut out,&mut w.t); }
+    if !ok { let m = ob_world::name_text(&w,out.why); return because(&mut why,&m,REJECTED); }
+    weigh(&mut k,&out,&c,&mut why)
+}
+
+// The same for a program with the goals of closed tests, which `b` has to
+// come from (np_base::closed_bindings). Evidence in any other form than a
+// receipt goes to the ordinary rules, which prove the first disjunct.
+pub fn check_closed(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Tests, i: usize, bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc,io {
+    let id = id_of(&b,i);
+    let goal = goal_of(&b,i);
+    let v = np_receipts::check(&mut c,&w,i,&b.base,&id,&goal,&bytes,&mut why);
+    if v != np_receipts::NOT_A_RECEIPT { return v; }
+    check(&mut k,&mut w,&r,&o,&b,i,&bytes,&mut why)
+}

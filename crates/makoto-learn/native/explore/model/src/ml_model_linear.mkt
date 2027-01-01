@@ -1,0 +1,340 @@
+use ml_linalg::rank_tolerance;
+use ml_matrix::is_valid;
+use ml_model_estimates::{
+    Estimated,
+    Observed,
+    Tables,
+    deviation,
+    estimated,
+    log_sum,
+    observed,
+    tables,
+};
+use ml_model_frame::{frame, is_shaped};
+use ml_model_row::evaluate;
+use ml_model_solve::solve;
+use ml_model_statistics::{Account, holds_constant, statistics};
+use ml_real::NAN;
+use ml_vec::{filled, row_fits};
+
+pub fn defaults() -> Options {
+    Options { tolerance: None, weighting: Weighting::Precision }
+}
+
+fn all_whole(w: &[f64]) -> bool {
+    for i in 0..w.len() {
+        if w[i] != f64_floor(w[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_sized(f: &Linear) -> bool {
+    let (n, p, k) = (f.weights.len(), f.coefficients.len(), f.kept.len());
+    if f.errors.len() != p || f.t.len() != p || f.inflation.len() != p {
+        return false;
+    }
+    if !is_shaped(&f.aliases, f.aliased.len(), k) || !is_shaped(&f.covariance, k, k) {
+        return false;
+    }
+    if !is_shaped(&f.root, k, k) || f.fitted.len() != n {
+        return false;
+    }
+    f.residuals.len() == n && f.leverage.len() == n && f.margin.len() == n
+}
+
+/// `f` when its parts fit together.
+fn sealed(f: Linear, n: usize, p: usize) -> Result<Linear, Error>
+    ensures match result {
+        Ok(g) => sized(g, n as int, p as int, g.kept.len()),
+        Err(_) => true,
+    }
+{
+    if !is_sized(&f) || f.weights.len() != n || f.coefficients.len() != p {
+        return Err(Error::Shape);
+    }
+    if !finite_at(&f.coefficients, &f.kept) {
+        return Err(Error::Domain);
+    }
+    Ok(f)
+}
+
+/// Whether the numbers at the given positions are finite.
+fn finite_at(x: &[f64], at: &[usize]) -> bool {
+    for l in 0..at.len() {
+        let j = at[l];
+        if j < x.len() && !ml_real::is_finite(x[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The fitted values, and the residuals of the observations of weight 0.
+fn finish(
+    x: &[f64],
+    n: usize,
+    p: usize,
+    y: &[f64],
+    f: &Linear,
+    residuals: &mut [f64],
+    fitted: &mut [f64],
+    picked: &mut [f64],
+    spare: &mut [f64],
+)
+    requires x.len() == n * p && y.len() == n && residuals.len() == n && fitted.len() == n
+    requires sized(f, n as int, p as int, f.kept.len())
+    requires picked.len() == f.kept.len() && spare.len() == f.kept.len()
+    ensures residuals.len() == old(residuals).len()
+    ensures fitted.len() == old(fitted).len()
+{
+    for i in 0..n
+        invariant picked.len() == f.kept.len() && spare.len() == f.kept.len()
+    {
+        if f.weights[i] > 0.0 {
+            fitted[i] = y[i] - residuals[i];
+        } else {
+            proof {
+                row_fits(i as int, n as int, p as int);
+            }
+            let v = evaluate(
+                &x[i * p..i * p + p],
+                &f.kept,
+                &f.aliased,
+                &f.aliases.data,
+                &f.coefficients,
+                &f.root.data,
+                &mut picked,
+                &mut spare,
+            );
+            fitted[i] = if v.determined { v.mean } else { NAN };
+            residuals[i] = y[i] - fitted[i];
+        }
+    }
+}
+
+pub fn assembled(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    f: &Frame,
+    r: &Solution,
+    kind: Assembly,
+) -> Result<Linear, Error> {
+    let g = put_together(&x, &y, &weights, &f, &r, kind)?;
+    sealed(g, x.rows, x.cols)
+}
+
+/// The record before its lengths are tested.
+fn put_together(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    f: &Frame,
+    r: &Solution,
+    kind: Assembly,
+) -> Result<Linear, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    requires solves(r, f.a.rows as int, r.choice.kept.len())
+{
+    let n = x.rows;
+    let copies = match kind.weighting {
+        Weighting::Frequency => true,
+        Weighting::Precision => false,
+    };
+    let account = Account {
+        observations: if copies { ml_sum::sum(&weights) } else { f.a.rows as% f64 },
+        log_weights: if copies { 0.0 } else { log_sum(&weights) },
+        centred: kind.centred,
+        parameters: kind.parameters,
+        penalized: kind.penalized,
+    };
+    let all = statistics(&f, &r, account)?;
+    let s = deviation(&r.residuals, all.residual_df);
+    let mut c = estimated(&f, &r, s, kind.centred, kind.tolerance)?;
+    let mut o = observed(&f, &r, n, copies, !kind.penalized)?;
+    let t = tables(&f, &r, s)?;
+    let coefficients = mem_replace(&mut c.coefficients, vec_new());
+    let errors = mem_replace(&mut c.errors, vec_new());
+    let ratios = mem_replace(&mut c.t, vec_new());
+    let inflation = mem_replace(&mut c.inflation, vec_new());
+    let leverage = mem_replace(&mut o.leverage, vec_new());
+    let margin = mem_replace(&mut o.margin, vec_new());
+    let mut g = Linear {
+        coefficients: coefficients,
+        errors: errors,
+        t: ratios,
+        inflation: inflation,
+        kept: ml_vec::copied(&r.choice.kept)?,
+        aliased: ml_vec::copied(&r.choice.aliased)?,
+        aliases: ml_matrix::copied(&t.aliases)?,
+        covariance: ml_matrix::copied(&t.covariance)?,
+        root: ml_matrix::copied(&t.root)?,
+        fitted: filled(n, 0.0)?,
+        residuals: filled(n, 0.0)?,
+        leverage: leverage,
+        margin: margin,
+        weights: ml_vec::copied(&weights)?,
+        weighting: kind.weighting,
+        statistics: all,
+    };
+    complete(&x, &y, &o.residuals, &mut g)?;
+    Ok(g)
+}
+
+/// Fill in the fitted values and the residuals.
+fn complete(x: &Matrix, y: &[f64], known: &[f64], g: &mut Linear) -> Result<(), Error>
+    uses alloc
+{
+    let (n, p) = (x.rows, x.cols);
+    let mut residuals = ml_vec::copied(&known)?;
+    let mut fitted = filled(n, 0.0)?;
+    let mut picked = filled(g.kept.len(), 0.0)?;
+    let mut spare = filled(g.kept.len(), 0.0)?;
+    if !is_sized(&g) || g.weights.len() != n || g.coefficients.len() != p {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&x) || y.len() != n || residuals.len() != n {
+        return Err(Error::Shape);
+    }
+    finish(&x.data, n, p, &y, &g, &mut residuals, &mut fitted, &mut picked, &mut spare);
+    g.residuals = residuals;
+    g.fitted = fitted;
+    Ok(())
+}
+
+pub fn prepared(x: &Matrix, y: &[f64], weights: &[f64], weighting: Weighting) -> Result<
+    Frame,
+    Error,
+> {
+    if weights.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let whole = match weighting {
+        Weighting::Frequency => all_whole(&weights),
+        Weighting::Precision => true,
+    };
+    if !whole {
+        return Err(Error::Domain);
+    }
+    frame(&x, &y, &weights)
+}
+
+pub fn fit_weighted(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<
+    Linear,
+    Error,
+> {
+    let f = prepared(&x, &y, &weights, options.weighting)?;
+    let tolerance = match options.tolerance {
+        Some(v) => v,
+        None => rank_tolerance(f.a.rows, f.a.cols),
+    };
+    if !(tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let r = solve(&f, tolerance)?;
+    let kind = Assembly {
+        weighting: options.weighting,
+        tolerance: tolerance,
+        centred: holds_constant(&r.q, &f.roots, tolerance)?,
+        parameters: r.choice.kept.len() as% f64,
+        penalized: false,
+    };
+    assembled(&x, &y, &weights, &f, &r, kind)
+}
+
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Linear, Error> {
+    let ones = filled(x.rows, 1.0)?;
+    let plain = Options { tolerance: options.tolerance, weighting: Weighting::Precision };
+    fit_weighted(&x, &y, &ones, &plain)
+}
+
+/// One prediction for each row of `x`. Returns the number of rows without one.
+fn predict_rows(
+    f: &Linear,
+    x: &[f64],
+    n: usize,
+    p: usize,
+    out: &mut Prediction,
+    picked: &mut [f64],
+    spare: &mut [f64],
+) -> usize
+    requires x.len() == n * p && sized(f, f.weights.len(), p as int, f.kept.len())
+    requires picked.len() == f.kept.len() && spare.len() == f.kept.len()
+    ensures result <= n
+{
+    let s = f.statistics.deviation;
+    let mut missing: usize = 0;
+    for i in 0..n
+        invariant missing <= i
+        invariant picked.len() == f.kept.len() && spare.len() == f.kept.len()
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let v = evaluate(
+            &x[i * p..i * p + p],
+            &f.kept,
+            &f.aliased,
+            &f.aliases.data,
+            &f.coefficients,
+            &f.root.data,
+            &mut picked,
+            &mut spare,
+        );
+        if !v.determined {
+            missing = missing + 1;
+        }
+        let mean = if v.determined { v.mean } else { NAN };
+        let error = if v.determined { s * v.lever } else { NAN };
+        record(&mut out.mean, i, mean);
+        record(&mut out.mean_error, i, error);
+        record(&mut out.new_error, i, ml_pow::hypot(error, s));
+    }
+    missing
+}
+
+/// `out[i] = v` where there is such an element.
+fn record(out: &mut [f64], i: usize, v: f64) {
+    if i < out.len() {
+        out[i] = v;
+    }
+}
+
+pub fn predict(f: &Linear, x: &Matrix) -> Result<Prediction, Error> {
+    let (n, p) = (x.rows, x.cols);
+    if !is_sized(&f) || !is_valid(&x) || p != f.coefficients.len() {
+        return Err(Error::Shape);
+    }
+    if !ml_vector::all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    let out = predicted(&f, &x.data, n, p)?;
+    if out.mean.len() != n || out.mean_error.len() != n || out.new_error.len() != n {
+        return Err(Error::Shape);
+    }
+    if out.undetermined > n {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+/// The predictions for the `n` rows of the table `x`.
+fn predicted(f: &Linear, x: &[f64], n: usize, p: usize) -> Result<Prediction, Error>
+    uses alloc
+    requires x.len() == n * p && sized(f, f.weights.len(), p as int, f.kept.len())
+{
+    let mut picked = filled(f.kept.len(), 0.0)?;
+    let mut spare = filled(f.kept.len(), 0.0)?;
+    let mut out = Prediction {
+        mean: filled(n, 0.0)?,
+        mean_error: filled(n, 0.0)?,
+        new_error: filled(n, 0.0)?,
+        undetermined: 0,
+    };
+    let missing = predict_rows(&f, &x, n, p, &mut out, &mut picked, &mut spare);
+    out.undetermined = missing;
+    Ok(out)
+}

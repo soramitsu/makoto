@@ -1,0 +1,169 @@
+use cmd_integer::{big, fixed, put_big, put_decimal, put_fixed};
+use ml_text::equal;
+
+pub fn named(s: &[u8]) -> Option<Kind> {
+    if s.len() == 0 {
+        return None;
+    }
+    if equal(&s, "bool") {
+        return Some(Kind::Bool);
+    }
+    if equal(&s, "BigInt") {
+        return Some(Kind::BigInt);
+    }
+    if equal(&s, "BigUint") {
+        return Some(Kind::BigUint);
+    }
+    if s[0] == 105 { signed(&s) } else { unsigned(&s) }
+}
+
+fn unsigned(s: &[u8]) -> Option<Kind> {
+    if equal(&s, "u8") {
+        Some(Kind::U8)
+    } else if equal(&s, "u16") {
+        Some(Kind::U16)
+    } else if equal(&s, "u32") {
+        Some(Kind::U32)
+    } else if equal(&s, "u64") {
+        Some(Kind::U64)
+    } else if equal(&s, "u128") {
+        Some(Kind::U128)
+    } else if equal(&s, "usize") {
+        Some(Kind::Usize)
+    } else {
+        None
+    }
+}
+
+fn signed(s: &[u8]) -> Option<Kind> {
+    if equal(&s, "i8") {
+        Some(Kind::I8)
+    } else if equal(&s, "i16") {
+        Some(Kind::I16)
+    } else if equal(&s, "i32") {
+        Some(Kind::I32)
+    } else if equal(&s, "i64") {
+        Some(Kind::I64)
+    } else if equal(&s, "i128") {
+        Some(Kind::I128)
+    } else {
+        None
+    }
+}
+
+pub fn put_kind(k: Kind, b: &mut Buffer) {
+    match k {
+        Kind::Bool => b.text("bool"),
+        Kind::U8 => b.text("u8"),
+        Kind::U16 => b.text("u16"),
+        Kind::U32 => b.text("u32"),
+        Kind::U64 => b.text("u64"),
+        Kind::U128 => b.text("u128"),
+        Kind::Usize => b.text("usize"),
+        Kind::I8 => b.text("i8"),
+        Kind::I16 => b.text("i16"),
+        Kind::I32 => b.text("i32"),
+        Kind::I64 => b.text("i64"),
+        Kind::I128 => b.text("i128"),
+        Kind::BigInt => b.text("BigInt"),
+        Kind::BigUint => b.text("BigUint"),
+    }
+}
+
+pub fn size(k: Kind) -> usize {
+    match k {
+        Kind::Bool => 1,
+        Kind::U8 => 1,
+        Kind::I8 => 1,
+        Kind::U16 => 2,
+        Kind::I16 => 2,
+        Kind::U32 => 4,
+        Kind::I32 => 4,
+        Kind::U128 => 16,
+        Kind::I128 => 16,
+        Kind::BigInt => 0,
+        Kind::BigUint => 0,
+        _ => 8,
+    }
+}
+
+fn negative(k: Kind) -> bool {
+    match k {
+        Kind::I8 => true,
+        Kind::I16 => true,
+        Kind::I32 => true,
+        Kind::I64 => true,
+        Kind::I128 => true,
+        _ => false,
+    }
+}
+
+pub fn range(k: Kind) -> Range {
+    if k == Kind::BigInt {
+        return Range { min: None, max: None };
+    }
+    if k == Kind::BigUint {
+        return Range { min: Some(0), max: None };
+    }
+    if k == Kind::Bool {
+        return Range { min: Some(0), max: Some(1) };
+    }
+    let bits: u32 = (size(k) * 8) as u32;
+    if negative(k) {
+        let half: BigInt = 1BigInt << (if bits > 0 { bits - 1 } else { 0 });
+        return Range { min: Some(-half), max: Some(half - 1) };
+    }
+    Range { min: Some(0), max: Some((1BigInt << bits) - 1) }
+}
+
+pub fn wide(k: Kind) -> bool {
+    if k == Kind::BigInt {
+        return true;
+    }
+    k == Kind::BigUint || size(k) > 4
+}
+
+pub fn put_value(k: Kind, n: BigInt, b: &mut Buffer) {
+    if k == Kind::Bool {
+        if n == 0 {
+            b.text("false");
+        } else {
+            b.text("true");
+        }
+    } else {
+        put_decimal(n, &mut b);
+    }
+}
+
+pub fn put_scalar(k: Kind, n: BigInt, b: &mut Buffer) {
+    if k == Kind::BigInt || k == Kind::BigUint {
+        put_big(n, &mut b);
+    } else {
+        put_fixed(n, size(k), &mut b);
+    }
+}
+
+pub fn scalar_at(k: Kind, s: &[u8], at: usize) -> Option<Found> {
+    if at >= s.len() {
+        return None;
+    }
+    let mut found: Option<Found> = None;
+    if k == Kind::BigInt || k == Kind::BigUint {
+        found = big(&s, at);
+    } else {
+        let n = size(k);
+        match fixed(&s, at, n, negative(k)) {
+            Some(x) => {
+                found = Some(Found { value: x, end: at +% n });
+            }
+            None => {}
+        }
+    }
+    match found {
+        Some(x) => {
+            let whole = range(k);
+            if whole.contains(x.value) { Some(x) } else { None }
+        }
+        None => None,
+    }
+}

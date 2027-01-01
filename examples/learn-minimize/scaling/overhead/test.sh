@@ -5,12 +5,14 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 case "$#:${1:-}" in 0:|1:--live) ;; *) exit 2 ;; esac
 root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
-seed=${MAKOTO_SEED:-$root/target/selfhost/makoto-seed}
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 case $seed in /*) ;; *) seed="$PWD/$seed" ;; esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cost-test.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-sh "$root/selfhost/learn/build.sh" "$seed" "$tmp/pack" pack
+sh "$root/toolchain/learn/build.sh" "$seed" "$tmp/block-tests" block-tests
+"$tmp/block-tests"
+sh "$root/toolchain/learn/build.sh" "$seed" "$tmp/pack" pack
 cd "$tmp"
 driver=./pack
 "$driver" 0 > plan
@@ -113,7 +115,7 @@ if [ "${1:-}" = --live ]; then
     sed '/^    \/\/ PROFILES$/r choices
     ' "$here/compare.mkt" >> baseline/comparison.mkt
     modules=$(sed -n 's/^#file \([a-z_0-9]*\)$/\1/p' baseline/right.input | grep -v '^__std_')
-    sh "$root/selfhost/maintainer/reference-input.sh" baseline/comparison.mkt matrix-src binary64 -- $modules > matrix.input
+    sh "$root/toolchain/maintainer/reference-input.sh" baseline/comparison.mkt matrix-src binary64 -- $modules > matrix.input
     "$seed" < matrix.input > matrix.c
     "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing matrix.c -o matrix
     ./matrix < costs.bin

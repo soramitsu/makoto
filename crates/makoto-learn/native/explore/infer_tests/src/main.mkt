@@ -1,0 +1,475 @@
+// Checks of `ml_infer`. With an argument the program runs its own checks: what the tests
+// refuse, the agreement with `ml_stats_groups`, and the coverage of the intervals in a seeded
+// simulation. Without one it answers the requests of `verify.py` from the standard input, as
+// `ml_infer_requests` describes them.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_adjust;
+mod ml_infer_anova;
+mod ml_infer_groups;
+mod ml_infer_names;
+mod ml_infer_requests;
+mod ml_infer_t;
+mod ml_infer_variance;
+mod ml_random;
+mod ml_real;
+mod ml_stats_groups;
+mod ml_vec;
+mod names;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::fill_normal;
+use ml_error::Error;
+use ml_infer::{Alternative, Options, Test, options};
+use ml_infer_adjust::{Adjustment, adjusted, adjusted_present};
+use ml_infer_anova::{omega_squared, one_way, one_way_present, one_way_welch, one_way_welch_present};
+use ml_infer_groups::About;
+use ml_infer_names::{effect, kind, reference};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_numbers,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_infer_t::{
+    hedges_factor,
+    one_sample,
+    one_sample_present,
+    paired,
+    paired_present,
+    pooled,
+    pooled_present,
+    welch,
+    welch_present,
+};
+use ml_infer_variance::{
+    bartlett,
+    bartlett_present,
+    levene,
+    levene_present,
+    variance_ratio,
+    variance_ratio_present,
+};
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN, next_up};
+use ml_stats_groups::correlation_ratio;
+use ml_vec::filled;
+use names::{effect_at, kind_at, reference_at};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 20 {
+            of_numbers(op, &mut i, &mut b)?;
+        } else {
+            if op < 40 {
+                of_groups(op, &mut i, &mut b)?;
+            } else {
+                others(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+/// The tests of one sample and of two. An odd code allows for missing values.
+fn of_numbers(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let o = take_options(&mut i);
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let r = match op {
+        0 => one_sample(&xs, o),
+        1 => one_sample_present(&xs, o),
+        2 => paired(&xs, &ys, o),
+        3 => paired_present(&xs, &ys, o),
+        4 => welch(&xs, &ys, o),
+        5 => welch_present(&xs, &ys, o),
+        6 => pooled(&xs, &ys, o),
+        7 => pooled_present(&xs, &ys, o),
+        8 => variance_ratio(&xs, &ys, o),
+        9 => variance_ratio_present(&xs, &ys, o),
+        _ => Err(Error::Limit),
+    };
+    show_test(&mut b, &r);
+    Ok(())
+}
+
+fn of_groups(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let levels = take_count(&mut i);
+    let codes = take_counts(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let r = match op {
+        20 => one_way(&codes, levels, &ys),
+        21 => one_way_present(&codes, levels, &ys),
+        22 => one_way_welch(&codes, levels, &ys),
+        23 => one_way_welch_present(&codes, levels, &ys),
+        24 => levene(&codes, levels, &ys, About::Mean),
+        25 => levene_present(&codes, levels, &ys, About::Mean),
+        26 => levene(&codes, levels, &ys, About::Median),
+        27 => levene_present(&codes, levels, &ys, About::Median),
+        28 => bartlett(&codes, levels, &ys),
+        29 => bartlett_present(&codes, levels, &ys),
+        _ => Err(Error::Limit),
+    };
+    show_test(&mut b, &r);
+    match r {
+        Ok(t) => {
+            b.byte(124);
+            show_number(&mut b, omega_squared(&t));
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn others(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    if op == 40 {
+        let how = take_byte(&mut i);
+        let gaps = take_byte(&mut i);
+        let ps = take_numbers(&mut i)?;
+        let a = match how {
+            0 => Adjustment::Bonferroni,
+            1 => Adjustment::Holm,
+            2 => Adjustment::Hochberg,
+            3 => Adjustment::BenjaminiHochberg,
+            _ => Adjustment::BenjaminiYekutieli,
+        };
+        let r = if gaps == 1 { adjusted_present(&ps, a) } else { adjusted(&ps, a) };
+        show_numbers(&mut b, &r);
+        return Ok(());
+    }
+    if op == 41 {
+        let df = take_number(&mut i);
+        show_number(&mut b, hedges_factor(df));
+        return Ok(());
+    }
+    if op == 42 {
+        show_names(&mut b);
+        return Ok(());
+    }
+    // Repeated work, for its processor time.
+    let n = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(1);
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(n, 0.0)?;
+    fill_normal(&mut xs, &mut g);
+    fill_normal(&mut ys, &mut g);
+    let mut s = 0.0;
+    for _k in 0..times {
+        s = s + welch(&xs, &ys, options())?.p_value;
+    }
+    show_number(&mut b, s);
+    Ok(())
+}
+
+/// The names of all tests, effects and distributions, with a bar after each.
+fn show_names(b: &mut Buffer)
+    uses alloc
+{
+    for i in 0..1000usize {
+        match kind_at(i) {
+            Some(k) => {
+                kind(&mut b, k);
+                b.byte(124);
+            }
+            None => {}
+        }
+    }
+    for i in 0..1000usize {
+        match effect_at(i) {
+            Some(e) => {
+                effect(&mut b, e);
+                b.byte(124);
+            }
+            None => {}
+        }
+    }
+    for i in 0..1000usize {
+        match reference_at(i) {
+            Some(d) => {
+                reference(&mut b, d);
+                b.byte(124);
+            }
+            None => {}
+        }
+    }
+}
+
+fn refused(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn unequal(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    agreement(&mut r)?;
+    coverage(&mut r, 20000)
+}
+
+/// Whether two positive numbers are equal or neighbours.
+fn same(a: f64, b: f64) -> bool {
+    a == b || next_up(a) == b || next_up(b) == a
+}
+
+/// Put every number in a random group, and move the groups apart.
+fn divide(codes: &mut [usize], ys: &mut [f64], levels: u64, step: f64, g: &mut Rng)
+    ensures codes.len() == old(codes).len()
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..codes.len()
+        invariant ys.len() == old(ys).len()
+    {
+        if i < ys.len() && levels > 0 {
+            let c = below(&mut g, levels);
+            codes[i] = c as% usize;
+            ys[i] = ys[i] + step * (c as% f64);
+        }
+    }
+}
+
+/// `ml_infer_anova` keeps its sums of squares as pairs, which `ml_stats_groups` rounds. Both must
+/// give the same share of the variation, and the same groups.
+fn agreement(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(41);
+    let mut ys = filled(60, 0.0)?;
+    let mut codes = filled(60, 0usize)?;
+    let mut shares = true;
+    let mut ratios = true;
+    let mut groups = true;
+    for k in 0..300usize {
+        fill_normal(&mut ys, &mut g);
+        divide(&mut codes, &mut ys, 2 + (k % 6) as u64, (k / 100) as% f64 * 3.0, &mut g);
+        let t = one_way(&codes, 8, &ys)?;
+        let c = correlation_ratio(&codes, 8, &ys)?;
+        shares = shares && same(t.effect, c.squared);
+        // Two rounded sums and three more operations.
+        let f = c.between * t.df_within / (c.within * t.df);
+        ratios = ratios && f64_abs(f - t.statistic) <= 0.000000000000001 * t.statistic;
+        groups = groups && t.groups == c.groups && t.first == c.used;
+    }
+    r.expect("eta squared is that of ml_stats_groups", shares);
+    r.expect("F follows from the sums of ml_stats_groups", ratios);
+    r.expect("the groups are those of ml_stats_groups", groups);
+    Ok(())
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let none: [f64; 0] = [];
+    let single = [1.0];
+    let flat = [2.5, 2.5, 2.5];
+    let some = [1.0, 2.0, 4.0];
+    let hole = [1.0, NAN, 4.0];
+    let wild = [1.0, INFINITY, 4.0];
+    let pair = [1.0, 2.0];
+    r.expect("no values", refused(one_sample(&none, o)));
+    r.expect("one value", refused(one_sample(&single, o)));
+    r.expect("equal values", refused(one_sample(&flat, o)));
+    r.expect("a missing value", refused(one_sample(&hole, o)));
+    r.expect("an infinity", refused(one_sample(&wild, o)));
+    r.expect("an infinity among gaps", refused(one_sample_present(&wild, o)));
+    r.expect("equal differences", refused(paired(&some, &some, o)));
+    r.expect("lengths that differ", unequal(paired(&some, &pair, o)));
+    r.expect("two constant samples", refused(welch(&flat, &flat, o)));
+    r.expect("a sample of one for Welch", refused(welch(&single, &some, o)));
+    r.expect("two single values", refused(pooled(&single, &single, o)));
+    r.expect("a constant sample for a ratio", refused(variance_ratio(&flat, &some, o)));
+    let mut wrong = options();
+    wrong.level = 1.0;
+    r.expect("a level of 1", refused(one_sample(&some, wrong)));
+    wrong.level = NAN;
+    r.expect("a level that is no number", refused(welch(&some, &some, wrong)));
+    wrong.level = 0.9;
+    wrong.null = INFINITY;
+    r.expect("an infinite null value", refused(pooled(&some, &some, wrong)));
+    let codes = [0usize, 0, 1];
+    let same = [0usize, 0, 0];
+    let beyond = [0usize, 0, 3];
+    let apart = [0usize, 1, 2];
+    r.expect("one group", refused(one_way(&same, 2, &some)));
+    r.expect("a code beyond the levels", refused(one_way(&beyond, 2, &some)));
+    r.expect("a missing category", refused(one_way(&codes, 1, &some)));
+    r.expect("groups of one value", refused(one_way(&apart, 3, &some)));
+    r.expect("a group of one value for Welch", refused(one_way_welch(&codes, 2, &some)));
+    r.expect("a group of one value for Bartlett", refused(bartlett(&codes, 2, &some)));
+    r.expect("no distances", refused(levene(&codes, 2, &some, About::Nothing)));
+    r.expect("codes and values that differ", unequal(one_way(&codes, 2, &pair)));
+    r.expect("an unequal pair is allowed", !refused(pooled(&single, &some, o)));
+    let above = [0.5, 1.5];
+    let bad = match adjusted(&above, Adjustment::Holm) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a probability above 1", bad);
+    Ok(())
+}
+
+/// How often the intervals of a test contained the true value.
+struct Hits {
+    one: usize,
+    paired: usize,
+    welch: usize,
+    pooled: usize,
+    ratio: usize,
+}
+
+fn inside(t: &Test, x: f64) -> usize {
+    if t.low <= x && x <= t.high { 1 } else { 0 }
+}
+
+/// Add a multiple of one sample to another and shift it.
+fn change(xs: &mut [f64], scale: f64, shift: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = scale * xs[i] + shift;
+    }
+}
+
+fn round(h: &mut Hits, xs: &[f64], ys: &[f64], zs: &[f64], o: Options) -> Result<(), Error>
+    uses alloc
+{
+    // Means 1, 0.5 and -2 and standard deviations 2, 2 and 6.
+    let a = one_sample(&xs, o)?;
+    h.one = h.one +% inside(&a, 1.0);
+    let b = paired(&xs, &ys, o)?;
+    h.paired = h.paired +% inside(&b, 0.5);
+    let c = welch(&xs, &zs, o)?;
+    h.welch = h.welch +% inside(&c, 3.0);
+    let d = pooled(&xs, &ys, o)?;
+    h.pooled = h.pooled +% inside(&d, 0.5);
+    let e = variance_ratio(&xs, &zs, o)?;
+    h.ratio = h.ratio +% inside(&e, 4.0 / 36.0);
+    Ok(())
+}
+
+fn simulate(n: usize, m: usize, rounds: usize, o: Options, g: &mut Rng) -> Result<Hits, Error>
+    uses alloc
+{
+    let mut h = Hits { one: 0, paired: 0, welch: 0, pooled: 0, ratio: 0 };
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(n, 0.0)?;
+    let mut zs = filled(m, 0.0)?;
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        fill_normal(&mut ys, &mut g);
+        fill_normal(&mut zs, &mut g);
+        change(&mut xs, 2.0, 1.0);
+        change(&mut ys, 2.0, 0.5);
+        change(&mut zs, 6.0, -2.0);
+        round(&mut h, &xs, &ys, &zs, o)?;
+    }
+    Ok(h)
+}
+
+/// Whether the share of hits is within four standard errors of `level`.
+fn fair(r: &mut Report, name: &[u8], hits: usize, rounds: usize, level: f64)
+    uses io, alloc
+{
+    let n = rounds as% f64;
+    let error = f64_sqrt(level * (1.0 - level) / n);
+    let share = hits as% f64 / n;
+    r.expect(&name, f64_abs(share - level) <= 4.0 * error);
+    let mut b = Buffer::new();
+    b.text("coverage ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    let done = print_line(b);
+    r.expect("no memory", is_done(done));
+}
+
+fn is_done(r: Result<(), Error>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn coverage(r: &mut Report, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(2027);
+    let mut o = options();
+    for side in 0..2usize {
+        if side == 1 {
+            o.level = 0.8;
+            o.alternative = Alternative::Greater;
+        }
+        let h = simulate(9, 14, rounds, o, &mut g)?;
+        let level = o.level;
+        fair(&mut r, "one sample", h.one, rounds, level);
+        fair(&mut r, "pairs", h.paired, rounds, level);
+        fair(&mut r, "Welch", h.welch, rounds, level);
+        fair(&mut r, "pooled", h.pooled, rounds, level);
+        fair(&mut r, "ratio of variances", h.ratio, rounds, level);
+    }
+    Ok(())
+}

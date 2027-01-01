@@ -1,0 +1,97 @@
+// The caller checks the element count, reserves size elements and checks
+// the final length. A flat row occupies channels elements, an array one.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+pub fn failure(out: &mut Vec<u8>, fallible: bool) -> bool uses alloc {
+    if fallible { return append(&mut out,b" { return Err(AllocError); }\n"); }
+    append(&mut out,b" { return vec_new(); }\n")
+}
+
+// Count in destination elements throughout. k already includes any
+// countdown prefix. Check both the slice and remaining space on the tail.
+fn copies(out: &mut Vec<u8>, fallible: bool) -> bool uses alloc {
+    append(&mut out,b"while size-k >= block.len()\n")
+        && append(&mut out,b"    invariant k <= size\n    invariant size <= capacity(out)\n")
+        && append(&mut out,b"    decreases size-k {\n")
+        && append(&mut out,b"    if out.len() > size || block.len() > size-out.len()")
+        && failure(&mut out,fallible)
+        && append(&mut out,b"    vec_extend_from_slice(&mut out,&block);\n    k += block.len();\n}\n")
+        && append(&mut out,b"let take = size-k;\nif take > 0 {\n")
+        && append(&mut out,b"    if take > block.len() || out.len() > size || take > size-out.len()")
+        && failure(&mut out,fallible)
+        && append(&mut out,b"    vec_extend_from_slice(&mut out,&block[0..take]);\n}\n")
+}
+
+fn row(out: &mut Vec<u8>, channels: usize, array: bool, second: bool) -> bool uses alloc {
+    if array && !append(&mut out,b"[") { return false; }
+    for i in 0usize..channels {
+        if i > 0 && !append(&mut out,b", ") { return false; }
+        if second {
+            if !append(&mut out,b"n") { return false; }
+        } else if !append(&mut out,b"r") { return false; }
+        if !append_decimal(&mut out,i as u64) { return false; }
+    }
+    !array || append(&mut out,b"]")
+}
+
+// Avoid materializing sixteen rows just to emit the initial row.
+pub fn pairs(out: &mut Vec<u8>, channels: usize, array: bool, fallible: bool) -> bool uses alloc {
+    if channels == 0 || channels > 8 || !append(&mut out,b"if count == 1 {\n") { return false; }
+    if array || channels == 1 {
+        if !append(&mut out,b"    if out.len() >= size") || !failure(&mut out,fallible)
+            || !append(&mut out,b"    vec_push(&mut out,") || !row(&mut out,channels,array,false)
+            || !append(&mut out,b");\n") { return false; }
+    } else {
+        if !append(&mut out,b"    let first = ") || !row(&mut out,channels,true,false)
+            || !append(&mut out,b";\n    if out.len() > size || first.len() > size-out.len()")
+            || !failure(&mut out,fallible)
+            || !append(&mut out,b"    vec_extend_from_slice(&mut out,&first);\n") { return false; }
+    }
+    if !append(&mut out,b"} else {\nlet block = [") { return false; }
+    for i in 0usize..16 {
+        if i > 0 && !append(&mut out,b", ") { return false; }
+        if !row(&mut out,channels,array,i%2 == 1) { return false; }
+    }
+    append(&mut out,b"];\nlet mut k = 0usize;\n") && copies(&mut out,fallible)
+        && append(&mut out,b"}\n")
+}
+
+pub fn countdown(out: &mut Vec<u8>, fallible: bool) -> bool uses alloc {
+    append(&mut out,b"let prefix = r0 as usize;\nlet mut k = 0usize;\n")
+        && append(&mut out,b"while k < size && k < prefix\n")
+        && append(&mut out,b"    invariant k <= size\n    invariant size <= capacity(out)\n")
+        && append(&mut out,b"    decreases size-k {\n    if out.len() >= size")
+        && failure(&mut out,fallible)
+        && append(&mut out,b"    let item = (prefix-k) as u8;\n    vec_push(&mut out,item);\n    k += 1;\n}\n")
+        && append(&mut out,b"let block = [0u8;64];\n") && copies(&mut out,fallible)
+}
+
+#[test]
+fn alternating_blocks_preserve_row_boundaries() uses alloc {
+    let mut flat: Vec<u8> = vec_new();
+    assert !pairs(&mut flat,0,false,false) && !pairs(&mut flat,9,true,true);
+    assert flat.len() == 0 && pairs(&mut flat,2,false,false);
+    assert std::bytes::occurrences(&flat,b"r0, r1, n0, n1") == 8;
+    assert std::bytes::occurrences(&flat,b"let first = [r0, r1];") == 1;
+    assert std::bytes::occurrences(&flat,b"return vec_new();") == 3;
+    let mut arrays: Vec<u8> = vec_new();
+    assert pairs(&mut arrays,8,true,true);
+    assert std::bytes::occurrences(&arrays,b"[r0, r1, r2, r3, r4, r5, r6, r7], [n0, n1, n2, n3, n4, n5, n6, n7]") == 8;
+    assert std::bytes::occurrences(&arrays,b"vec_push(&mut out,[r0, r1, r2, r3, r4, r5, r6, r7]);") == 1;
+    assert std::bytes::occurrences(&arrays,b"return Err(AllocError);") == 3;
+}
+
+#[test]
+fn scalar_blocks_check_the_last_slice() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    assert pairs(&mut text,1,false,true);
+    assert std::bytes::occurrences(&text,b"vec_push(&mut out,r0);") == 1;
+    assert std::bytes::occurrences(&text,b"r0, n0") == 8;
+    let mut zeros: Vec<u8> = vec_new();
+    assert countdown(&mut zeros,false);
+    assert std::bytes::occurrences(&zeros,b"let mut k = 0usize;") == 1;
+    assert std::bytes::occurrences(&zeros,b"let block = [0u8;64];") == 1;
+    assert std::bytes::occurrences(&zeros,b"if take > block.len() || out.len() > size || take > size-out.len()") == 1;
+    assert std::bytes::occurrences(&zeros,b"vec_extend_from_slice(&mut out,&block[0..take]);") == 1;
+}

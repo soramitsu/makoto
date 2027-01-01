@@ -1,0 +1,62 @@
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// The scalars of a record as anonymous columns of fixed width, whatever its depth. A search sees
+// the columns only. Names of fields are for the source text and for the report.
+
+/// The columns of the parameters of a function, and its result.
+pub struct Layout {
+    /// The bits of a column: 1 for a `bool`, and otherwise 8, 16, 32 or 64.
+    pub widths: Vec<u32>,
+    /// For a column that says whether an option has a value, the end of the columns of that
+    /// value, which follow. 0 for any other column.
+    pub ends: Vec<usize>,
+    /// The bits of the result.
+    pub answer: u32,
+}
+
+/// The columns of the function that `v` describes.
+pub fn layout(v: &Value) -> Result<Layout, Failure>
+    uses alloc
+    ensures match result {
+        Ok(l) => l.widths.len() == l.ends.len(),
+        Err(_) => true,
+    };
+
+example layout(Value { bytes: [], nodes: [] }) admits Err(Failure { kind: Error::Shape, text: [] });
+example layout(Value { bytes: [], nodes: [] }) forbids Ok(
+    Layout { widths: [1], ends: [], answer: 8 },
+);
+
+/// For each column its name in a report or, with `emitted`, an expression for its value in the
+/// source of a body. A column of an absent value is zero there.
+pub fn names(v: &Value, emitted: bool) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result);
+
+example names(Value { bytes: [], nodes: [] }, false) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example names(Value { bytes: [], nodes: [] }, false) forbids Ok([]);
+
+/// The next record of a stream. With `boundary` each number is one of eight that lie at the ends
+/// and in the middle of its range, or that alternate its bits.
+pub fn draw(l: &Layout, state: &mut u64, boundary: bool) -> Result<Vec<u64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(row) => row.len() == l.widths.len(),
+        Err(_) => true,
+    };
+
+example draw(Layout { widths: [], ends: [], answer: 8 }, 7 => 7, false) admits Ok([]);
+example draw(Layout { widths: [], ends: [], answer: 8 }, 7 => 7, false) forbids Ok([1]);
+
+/// Append the arguments for a record, as the host reads them. The columns of an absent value
+/// have no bytes.
+pub fn put_row(l: &Layout, row: &[u64], out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+    ensures out.len() >= old(out).len();
+
+example put_row(Layout { widths: [], ends: [], answer: 8 }, [], [5] => [5]) admits Ok(());
+example put_row(Layout { widths: [], ends: [], answer: 8 }, [], [5] => []) forbids Ok(());

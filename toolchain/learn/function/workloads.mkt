@@ -1,0 +1,153 @@
+// Identifiers in the shared sequence timing report.
+pub const GRAPH: usize = 18;
+pub const TREE: usize = 19;
+pub const BIT: usize = 20;
+pub const PARITY: usize = 21;
+
+// Thresholds use the full index. With y = 255 the second threshold
+// cannot fire before the first, as required by the graph teacher.
+fn count(x: u8, y: u8, steps: usize) -> usize {
+    if x == 0 { return 0; }
+    let mut n = steps;
+    let first = (x as usize)+257;
+    let second = (y as usize)+300;
+    if first < n { n = first; }
+    if second < n { n = second; }
+    n
+}
+
+pub fn graph(input: &mut Vec<u64>, x: u8) uses alloc {
+    let record = [1u64,1,0,0,x as u64,0,0];
+    assert vec_try_reserve(&mut input,record.len());
+    for i in 0usize..record.len() { vec_push(&mut input,record[i]); }
+}
+
+// Only the leaf carries a nonzero payload. The first parent points to
+// its right child, and each later parent switches the active link.
+pub fn tree(input: &mut Vec<u64>, depth: usize, x: u8, y: u8) uses alloc {
+    assert depth > 0 && depth <= 262144 && vec_try_reserve(&mut input,4*depth);
+    for i in 0usize..depth {
+        let mut left = u64::MAX;
+        let mut right = u64::MAX;
+        if i != 0 {
+            let child = (input.len()/4-1) as u64;
+            if i%2 == 0 { left = child; } else { right = child; }
+        }
+        vec_push(&mut input,if i == 0 { x as u64 } else { 0u64 });
+        vec_push(&mut input,if i == 0 { y as u64 } else { 0u64 });
+        vec_push(&mut input,left);
+        vec_push(&mut input,right);
+    }
+}
+
+pub fn append(kind: usize, depth: usize, x: u8, y: u8, steps: usize, input: &mut Vec<u64>,
+              labels: &mut Vec<u8>) -> usize uses alloc {
+    let n = count(x,y,steps);
+    if kind == GRAPH {
+        assert y == 255;
+        graph(&mut input,x);
+        assert vec_try_reserve(&mut labels,n);
+    } else {
+        assert kind == TREE;
+        tree(&mut input,depth,x,y);
+        assert vec_try_reserve(&mut labels,2*n);
+    }
+    for i in 0usize..n {
+        vec_push(&mut labels,x);
+        if kind == TREE { vec_push(&mut labels,y); }
+    }
+    n
+}
+
+pub fn training(kind: usize, inputs: &mut Vec<u64>, labels: &mut Vec<u8>, roots: &mut [usize],
+                lengths: &mut [usize], limits: &mut [usize]) -> usize uses alloc {
+    if kind == GRAPH {
+        let x = [0u8,1,1,1,7,7,7,255,40];
+        let caps = [600usize,257,258,259,0,1,265,513,900];
+        for i in 0usize..9 {
+            limits[i] = caps[i];
+            lengths[i] = append(kind,1,x[i],255,caps[i],&mut inputs,&mut labels);
+        }
+        return 9;
+    }
+    let a = [0u8,0,1,7,40,90,90,190,255,255];
+    let b = [0u8,12,0,99,16,0,1,8,255,100];
+    for i in 0usize..10 {
+        roots[i] = i;
+        lengths[i] = append(kind,1,a[i],b[i],900,&mut inputs,&mut labels);
+    }
+    10
+}
+
+fn parity(index: usize) -> bool {
+    let mut odd = false;
+    let mut x = index;
+    while x != 0 {
+        if x%2 == 1 { odd = !odd; }
+        x = x/2;
+    }
+    odd
+}
+
+// One zero-valued row channel and no context. Both packed words are
+// therefore zero. Keep the complete index, including the upper bits.
+pub fn examples(kind: usize, data: &mut Vec<u64>) uses alloc {
+    assert kind == BIT || kind == PARITY;
+    assert vec_try_reserve(&mut data,4*2048);
+    for i in 0usize..2048 {
+        let stop = if kind == PARITY { parity(i) } else { (i&512) != 0 };
+        vec_push(&mut data,i as u64);
+        vec_push(&mut data,0u64);
+        vec_push(&mut data,0u64);
+        vec_push(&mut data,if stop { 1u64 } else { 0u64 });
+    }
+}
+
+#[test]
+fn full_position_thresholds() uses alloc {
+    assert count(0,255,65536) == 0;
+    assert count(1,255,257) == 257 && count(1,255,259) == 258;
+    assert count(255,255,usize::MAX) == 512;
+    assert count(200,31,usize::MAX) == 331;
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    assert append(TREE,3,250,5,usize::MAX,&mut inputs,&mut labels) == 305;
+    assert labels.len() == 610 && labels[0] == 250 && labels[1] == 5 && labels[609] == 5;
+    assert inputs[7] == 0 && inputs[10] == 1 && inputs[11] == u64::MAX;
+}
+
+#[test]
+fn training_counts_and_resets() uses alloc {
+    let graph_counts = [0usize,257,258,258,0,1,264,512,297];
+    let tree_counts = [0usize,0,258,264,297,300,301,308,512,400];
+    for kind in GRAPH..(TREE+1) {
+        let mut inputs: Vec<u64> = vec_new();
+        let mut labels: Vec<u8> = vec_new();
+        let mut roots = [0usize;10];
+        let mut lengths = [0usize;10];
+        let mut limits = [0usize;10];
+        let n = training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+        let mut bytes = 0usize;
+        for i in 0usize..n {
+            if kind == GRAPH {
+                assert lengths[i] == graph_counts[i] && lengths[i] <= limits[i];
+                assert data::valid(&inputs[7*i..7*i+7],1,0);
+                bytes += lengths[i];
+            } else {
+                assert lengths[i] == tree_counts[i] && roots[i] == i;
+                assert inputs[4*i+2] == u64::MAX && inputs[4*i+3] == u64::MAX;
+                bytes += 2*lengths[i];
+            }
+        }
+        assert labels.len() == bytes;
+    }
+}
+
+#[test]
+fn distinct_indices_with_identical_low_bytes() uses alloc {
+    let mut data: Vec<u64> = vec_new();
+    examples(BIT,&mut data);
+    assert data.len() == 8192 && data[3] == 0 && data[4*256+3] == 0;
+    assert data[4*512] == 512 && data[4*512+3] == 1 && data[4*1024+3] == 0;
+    assert !parity(0) && parity(512) && !parity(1536) && parity(2047);
+}

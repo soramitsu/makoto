@@ -1,0 +1,285 @@
+// Inputs of the Edwards comparison: a count, rows of a key, a nonce, a scalar,
+// a 512-bit challenge and ten field words, then a count and encodings. The
+// caller compares the SHA-256 of all bytes with its pin.
+use std::bytes::append;
+use std::sha512::digest;
+
+pub struct Cases {
+    pub data: Vec<u8>,
+    // For each row 2 * admitted + equation, or 255 without a known answer
+    pub known: Vec<u8>,
+    pub rows: usize,
+    pub encodings: usize,
+}
+
+fn put(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = append(&mut out, &data);
+    assert done;
+}
+
+// Append the low bytes of an integer, lowest first.
+fn little(out: &mut Vec<u8>, value: BigUint, size: usize) uses alloc {
+    let mut left = value;
+    for i in 0..size {
+        let byte: [u8; 1] = [(left % 256) as u8];
+        put(&mut out, &byte);
+        left = left / 256;
+    }
+    assert left == 0;
+}
+
+fn integer(data: &[u8]) -> BigUint {
+    let mut n: BigUint = 0;
+    let mut i = data.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        n = n * 256 + (data[i] as BigUint);
+    }
+    n
+}
+
+fn sha512(data: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let done = digest(&data, &mut out);
+    assert done;
+    return out;
+}
+
+fn sign() -> BigUint {
+    let one: BigUint = 1;
+    one << 255
+}
+
+fn prime() -> BigUint {
+    sign() - 19
+}
+
+fn order() -> BigUint {
+    let one: BigUint = 1;
+    (one << 252) + 27742317777372353535851937790883648493
+}
+
+// y = 4 / 5 of the base point: 5 * base = 4 + 4 * p
+fn base() -> BigUint {
+    (4 * prime() + 4) / 5
+}
+
+const KEY: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+const NONCE: [u8; 32] = [
+    0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+    0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+];
+const SCALAR: [u8; 32] = [
+    0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+    0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+];
+
+// The ten field words of a row. Raw inputs use the full range of a word.
+fn field(out: &mut Vec<u8>, row: usize) uses alloc {
+    let full: u64 = 18446744073709551615;
+    let mut words = [0u64; 10];
+    if row < 6 {
+        let edges: [u64; 6] = [0, full, 4294967295, full - 4294967295, 1, 4294967296];
+        for i in 0usize..10 { words[i] = edges[row]; }
+    } else if row < 13 {
+        // Digits of 2^255 - 1 in both halves around the modulus, then one with
+        // a carry out of bit 255 that forces another wrap
+        let deltas: [u64; 6] = [0, 1, 2, 19, 20, 38];
+        for i in 0usize..10 {
+            let digit: u64 = if i % 2 == 0 { 67108863 } else { 33554431 };
+            words[i] = digit;
+            if row < 12 {
+                let low = if i == 0 { digit + deltas[row - 6] - 19 } else { digit };
+                words[i] = low + 4294967296 * digit;
+            } else if i == 9 { words[i] = digit + 33554432; }
+        }
+    } else if row < 23 {
+        words[row - 13] = full;
+    } else {
+        let mut seed: [u8; 7] = b"field0\0";
+        seed[6] = (row - 23) as u8;
+        let first = sha512(&seed);
+        seed[5] = 49;
+        let second = sha512(&seed);
+        put(&mut out, &first);
+        put(&mut out, &second[0..16]);
+        return;
+    }
+    for i in 0usize..10 { little(&mut out, words[i] as BigUint, 8); }
+}
+
+fn finish_row(c: &mut Cases, known: u8) uses alloc {
+    let byte: [u8; 1] = [known];
+    put(&mut c.known, &byte);
+    field(&mut c.data, c.rows);
+    c.rows = c.rows + 1;
+}
+
+fn row(c: &mut Cases, key: BigUint, nonce: BigUint, scalar: BigUint, challenge: BigUint, known: u8) uses alloc {
+    little(&mut c.data, key, 32);
+    little(&mut c.data, nonce, 32);
+    little(&mut c.data, scalar, 32);
+    little(&mut c.data, challenge, 64);
+    finish_row(&mut c, known);
+}
+
+const NONE: u8 = 0;
+const EQUATION: u8 = 1;
+const ADMITTED: u8 = 2;
+const BOTH: u8 = 3;
+const UNKNOWN: u8 = 255;
+
+// RFC 8032 section 7.1, test 1, another message and a scalar with the order added.
+fn rfc(c: &mut Cases) uses alloc {
+    let mut signed = [0u8; 65];
+    for i in 0usize..32 {
+        signed[i] = NONCE[i];
+        signed[32 + i] = KEY[i];
+    }
+    signed[64] = 120;
+    let empty = sha512(&signed[0..64]);
+    let other = sha512(&signed);
+    let key = integer(&KEY);
+    let nonce = integer(&NONCE);
+    let scalar = integer(&SCALAR);
+    let challenge = integer(&empty);
+    row(&mut c, key, nonce, scalar, challenge, BOTH);
+    row(&mut c, key, nonce, scalar, integer(&other), ADMITTED);
+    row(&mut c, key, nonce, scalar + order(), challenge, ADMITTED);
+}
+
+// Group and encoding decisions that do not depend on a message digest. Adding
+// the point (0, -1) of order two sends (x, y) to (-x, -y).
+fn groups(c: &mut Cases) uses alloc {
+    let p = prime();
+    let l = order();
+    let b = base();
+    let s = sign();
+    let one: BigUint = 1;
+    let mixed = s + p - b;
+    row(&mut c, mixed, mixed, 2, l + 1, EQUATION);
+    row(&mut c, mixed, b, 3, l + 2, EQUATION);
+    row(&mut c, b, mixed, 2, 1, ADMITTED);
+    row(&mut c, p + 3, s + 3, 0, 1, EQUATION);
+    row(&mut c, s + 3, p + 3, 0, 1, NONE);
+    row(&mut c, b, b + s, 2, 1, ADMITTED);
+    row(&mut c, b + s, b, 0, 1, BOTH);
+    row(&mut c, b, b + s, l, 1, ADMITTED);
+    row(&mut c, b, b, (one << 256) - 1, 1, ADMITTED);
+    for i in 0usize..6 {
+        let mut y: BigUint = i as BigUint;
+        if i > 2 { y = p + (i as BigUint) - 4; }
+        for negative in 0usize..2 {
+            let point = y + (negative as BigUint) * s;
+            row(&mut c, point, b, 1, 0, NONE);
+            row(&mut c, b, point, 1, 1, ADMITTED);
+        }
+    }
+}
+
+fn sample(at: usize) -> [u8; 64] {
+    let mut seed: [u8; 16] = b"public equation\0";
+    seed[15] = at as u8;
+    return sha512(&seed);
+}
+
+// The equation of the base point with itself for one challenge, then a wrong scalar
+fn wide(c: &mut Cases, challenge: BigUint) uses alloc {
+    let b = base();
+    let l = order();
+    row(&mut c, b, b, (challenge + 1) % l, challenge, BOTH);
+    row(&mut c, b, b, (challenge + 2) % l, challenge, ADMITTED);
+}
+
+fn challenges(c: &mut Cases) uses alloc {
+    let one: BigUint = 1;
+    let zero: BigUint = 0;
+    let b = base();
+    let l = order();
+    let s = sign();
+    for i in 0usize..24 {
+        // Decompression and subgroup decisions on unrelated encodings
+        let bytes = sample(i);
+        let key = integer(&bytes[0..32]);
+        let turned = if key >= s { key - s } else { key + s };
+        row(&mut c, key, b, one, zero, UNKNOWN);
+        row(&mut c, key, turned, zero, one, UNKNOWN);
+    }
+    wide(&mut c, zero);
+    wide(&mut c, one);
+    wide(&mut c, l - 2);
+    wide(&mut c, l - 1);
+    wide(&mut c, l);
+    wide(&mut c, l + 1);
+    wide(&mut c, one << 511);
+    wide(&mut c, (one << 512) - 1);
+    for i in 0usize..24 {
+        let bytes = sample(i);
+        wide(&mut c, integer(&bytes));
+    }
+}
+
+fn edge(at: usize) -> BigUint {
+    let one: BigUint = 1;
+    let small: [u64; 8] = [0, 1, 2, 8, 9, 19, 255, 256];
+    if at < 8 { return small[at] as BigUint; }
+    if at == 8 { return one << 128; }
+    if at < 12 { return order() + (at as BigUint) - 10; }
+    if at == 12 { return one << 254; }
+    if at < 16 { return prime() + (at as BigUint) - 14; }
+    if at < 18 { return sign() + (at as BigUint) - 17; }
+    if at == 18 { return sign() + 9; }
+    (one << 256) + (at as BigUint) - 21
+}
+
+fn boundaries(c: &mut Cases) uses alloc {
+    let one: BigUint = 1;
+    let mask = (one << 256) - 1;
+    for i in 0usize..21 {
+        let x = edge(i);
+        row(&mut c, x, x, x, x * (one << 256) + x, UNKNOWN);
+        row(&mut c, x, mask - x, mask, x, UNKNOWN);
+    }
+    row(&mut c, mask, mask, mask, (one << 512) - 1, UNKNOWN);
+    for i in 0usize..64 {
+        let mut seed: [u8; 20] = b"edwards arithmetic\0\0";
+        seed[18] = i as u8;
+        for j in 0usize..3 {
+            seed[19] = j as u8;
+            let bytes = sha512(&seed);
+            if j < 2 { put(&mut c.data, &bytes); } else { put(&mut c.data, &bytes[0..32]); }
+        }
+        finish_row(&mut c, UNKNOWN);
+    }
+}
+
+// Every y at and above p, its predecessor and one unsaturated byte per position,
+// under both sign bits
+fn encodings(c: &mut Cases) uses alloc {
+    let one: BigUint = 1;
+    let count: [u8; 1] = [102];
+    put(&mut c.data, &count);
+    for sign_bit in 0usize..2 {
+        let high = (sign_bit as BigUint) * sign();
+        for i in 0usize..20 { little(&mut c.data, high + prime() + (i as BigUint) - 1, 32); }
+        for i in 1usize..32 { little(&mut c.data, high + sign() - 1 - (one << ((8 * i) as u32)), 32); }
+    }
+    c.encodings = 102;
+}
+
+pub fn cases() -> Cases uses alloc {
+    let mut c = Cases { data: vec_new(), known: vec_new(), rows: 0, encodings: 0 };
+    let count: [u8; 1] = [255];
+    put(&mut c.data, &count);
+    rfc(&mut c);
+    groups(&mut c);
+    challenges(&mut c);
+    boundaries(&mut c);
+    encodings(&mut c);
+    return c;
+}

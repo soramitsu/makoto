@@ -1,0 +1,307 @@
+; Atom observations carry only the current byte range, packed table,
+; active length and machine transition. The scope and the declaration
+; names enter separately, once, in the refinement judgment.
+(type PtRead (-> ByteStream BiI BiI MdName PlTable BiI MsState MsWord MsState Prop))
+(def PtCompatible (-> PzGlobal PzBind PtRead MdNames PaRead Prop)
+  (fn decl PzGlobal bind PzBind atom PtRead N MdNames read PaRead
+    (Pi s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState T PlStack L PaCtx
+      (-> (BiNat i) (BnSlice s i j n) (PzPacked decl bind A u T N L)
+          (atom s i j n A u S x U) (read L n S x U)))))
+
+; The first-byte test and the independent spelling test are equivalent
+; for nonempty slices. For the negative branch we need the converse, so
+; invert a slice ending in an appended byte, using constructor separation.
+(thm PtFirst
+  (-> BiInj BiSep (Pi s ByteStream i BiI j BiI n MdName
+    (-> (BiNat i) (BiLt i j) (BnSlice s i j n) (PkStarts n (s i)))))
+  (fn inj BiInj sep BiSep s ByteStream i BiI j BiI n MdName ni (BiNat i)
+      lt (BiLt i j) bytes (BnSlice s i j n)
+    (let init (fn k BiI x MdName (PdInitial s i k x Pk1))
+    (let head (PkStarts n (s i))
+      (bytes init
+        (inl (And (BiEq i i) (BiSame BnNil BnNil)) (And (BiLt BiZ Pk1) (PkStarts BnNil (s i)))
+          (pair (BiEq i i) (BiSame BnNil BnNil) (BiRefl i) (BiId BnNil)))
+        (fn k BiI x MdName old (init k x)
+          (let short (And (BiEq (BiS k) i) (BiSame (BnPut x (s k)) BnNil))
+          (let P (PkStarts (BnPut x (s k)) (s i))
+            (PdInitialPush s i k x Pk1 (BiNext BiZ BiZ (BiSelf BiZ)) old
+              (init (BiS k) (BnPut x (s k)))
+              (inl short (And (BiLt BiZ Pk1) P))
+              (fn more (And (BiLt BiZ Pk2) P)
+                (inr short (And (BiLt BiZ Pk1) P)
+                  (pair (BiLt BiZ Pk1) P (BiSelf Pk1) (right (BiLt BiZ Pk2) P more))))))))
+        head
+        (fn nil (And (BiEq j i) (BiSame n BnNil))
+          (BiStrict inj sep i ni (left (BiEq j i) (BiSame n BnNil) nil (BiLt i) lt) head))
+        (right (BiLt BiZ Pk1) head))))))
+(thm PtPrefix
+  (-> BiKeys (Pi s ByteStream i BiI j BiI n MdName c BiI
+    (-> (BnSlice s i j (BnPut n c)) (Pi g Prop
+      (-> (Pi k BiI (-> (BnSlice s i k n) (BiEq (s k) c) g)) g)))))
+  (fn keys BiKeys s ByteStream i BiI j BiI n MdName c BiI bytes (BnSlice s i j (BnPut n c))
+      g Prop use (Pi k BiI (-> (BnSlice s i k n) (BiEq (s k) c) g))
+    (BnLast s i j (BnPut n c) (fn k BiI x MdName (-> (BiSame x (BnPut n c)) g)) bytes
+      (fn nil (BiSame BnNil (BnPut n c)) (BnNotNil keys n c nil g))
+      (fn k BiI x MdName prev (BnSlice s i k x) eq (BiSame (BnPut x (s k)) (BnPut n c))
+        (BnUncons keys x (s k) n c eq g
+          (fn name (BiSame x n) last (BiEq (s k) c) (use k (name (BnSlice s i k) prev) last))))
+      (BiId (BnPut n c)))))
+(thm PtFirstOnly
+  (-> BiKeys (Pi s ByteStream i BiI j BiI n MdName b BiI
+    (-> (BnSlice s i j n) (PkStarts n b) (BiEq (s i) b))))
+  (fn keys BiKeys s ByteStream i BiI j BiI n MdName b BiI bytes (BnSlice s i j n) starts (PkStarts n b)
+    (let G (BiEq (s i) b)
+    (let P (fn x MdName (Pi k BiI (-> (BnSlice s i k x) G)))
+      (starts P
+        (fn k BiI one (BnSlice s i k (BnPut BnNil b))
+          (PtPrefix keys s i k BnNil b one G
+            (fn a BiI nil (BnSlice s i a BnNil) first (BiEq (s a) b)
+              (BnEndUnique keys s s i a i BnNil nil (BnStart s i)
+                (fn u BiI (BiEq (s u) b)) first))))
+        (fn x MdName c BiI prev (P x) k BiI more (BnSlice s i k (BnPut x c))
+          (PtPrefix keys s i k x c more G
+            (fn a BiI prefix (BnSlice s i a x) last (BiEq (s a) c) (prev a prefix))))
+        j bytes)))))
+
+(type PtTest (-> BiI MdName Prop))
+(def PtGuard (-> PtTest PkTest Prop)
+  (fn test PtTest predicate PkTest
+    (Pi s ByteStream i BiI j BiI n MdName (-> (BiNat i) (BiLt i j) (BnSlice s i j n)
+      (Iff (test (s i) n) (predicate n))))))
+(def PtAt PtTest (fn b BiI n MdName (BiEq b Pk64)))
+(def PtDigit PtTest (fn b BiI n MdName (And (BiLe Pk48 b) (BiLe b Pk57))))
+(def PtKnown (-> PkTable PtTest) (fn table PkTable b BiI (PkKnown table)))
+(thm PtAtOk
+  (-> BiInj BiSep BiKeys (PtGuard PtAt PkAt))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream i BiI j BiI n MdName ni (BiNat i)
+      lt (BiLt i j) bytes (BnSlice s i j n)
+    (pair (-> (PtAt (s i) n) (PkAt n)) (-> (PkAt n) (PtAt (s i) n))
+      (fn eq (BiEq (s i) Pk64) (eq (PkStarts n) (PtFirst inj sep s i j n ni lt bytes)))
+      (PtFirstOnly keys s i j n Pk64 bytes))))
+(thm PtDigitOk
+  (-> BiInj BiSep BiKeys (PtGuard PtDigit PkDigit))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream i BiI j BiI n MdName ni (BiNat i)
+      lt (BiLt i j) bytes (BnSlice s i j n)
+    (let digit (fn b BiI (PtDigit b n)) (let b (s i)
+      (pair (-> (digit b) (PkDigit n)) (-> (PkDigit n) (digit b))
+        (fn test (digit b) g Prop use (Pi c BiI (-> (PkStarts n c) (BiLe Pk48 c) (BiLe c Pk57) g))
+          (test g (use b (PtFirst inj sep s i j n ni lt bytes))))
+        (fn hit (PkDigit n)
+          (hit (digit b) (fn c BiI starts (PkStarts n c) low (BiLe Pk48 c) high (BiLe c Pk57)
+            (BiSym b c (PtFirstOnly keys s i j n c bytes starts) digit
+              (pair (BiLe Pk48 c) (BiLe c Pk57) low high))))))))))
+(thm PtKnownOk
+  (Pi table PkTable (PtGuard (PtKnown table) (PkKnown table)))
+  (fn table PkTable s ByteStream i BiI j BiI n MdName ni (BiNat i) lt (BiLt i j) bytes (BnSlice s i j n)
+    (let P (PkKnown table n) (let id (fn h P h) (pair (-> P P) (-> P P) id id)))))
+(def PtIf (-> PtTest PtRead PtRead PtRead)
+  (fn test PtTest yes PtRead no PtRead s ByteStream i BiI j BiI n MdName
+      A PlTable u BiI S MsState x MsWord U MsState
+    (And (BiLt i j) (PkIf (test (s i) n) (yes s i j n A u S x U) (no s i j n A u S x U)))))
+(thm PtBranches
+  (Pi B Prop C Prop Y Prop Z Prop V Prop W Prop
+    (-> (Iff B C) (-> Y V) (-> Z W) (PkIf B Y Z) (PkIf C V W)))
+  (fn B Prop C Prop Y Prop Z Prop V Prop W Prop exact (Iff B C)
+      good (-> Y V) bad (-> Z W) selected (PkIf B Y Z)
+    (let G (PkIf C V W)
+      (exact G (fn forward (-> B C) back (-> C B)
+        (selected G
+          (fn hit (And B Y)
+            (inl (And C V) (And (Not C) W)
+              (pair C V (forward (left B Y hit)) (good (right B Y hit)))))
+          (fn miss (And (Not B) Z)
+            (inr (And C V) (And (Not C) W)
+              (pair (Not C) W (fn c C (left (Not B) Z miss (back c)))
+                (bad (right (Not B) Z miss)))))))))))
+(thm PtIfOk
+  (Pi decl PzGlobal bind PzBind N MdNames test PtTest predicate PkTest yes PtRead no PtRead
+      leftRead PaRead rightRead PaRead
+    (-> (PtGuard test predicate) (PtCompatible decl bind yes N leftRead)
+        (PtCompatible decl bind no N rightRead)
+        (PtCompatible decl bind (PtIf test yes no) N (PkReadIf predicate leftRead rightRead))))
+  (fn decl PzGlobal bind PzBind N MdNames test PtTest predicate PkTest yes PtRead no PtRead
+      leftRead PaRead rightRead PaRead exact (PtGuard test predicate)
+      good (PtCompatible decl bind yes N leftRead) bad (PtCompatible decl bind no N rightRead)
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState T PlStack L PaCtx
+      ni (BiNat i) bytes (BnSlice s i j n) packed (PzPacked decl bind A u T N L)
+      run (PtIf test yes no s i j n A u S x U)
+    (let B (test (s i) n) (let Y (yes s i j n A u S x U) (let Z (no s i j n A u S x U)
+      (run (PkReadIf predicate leftRead rightRead L n S x U)
+        (fn lt (BiLt i j) selected (PkIf B Y Z)
+          (PtBranches B (predicate n) Y Z (leftRead L n S x U) (rightRead L n S x U)
+            (exact s i j n ni lt bytes)
+            (good s i j n A u S x U T L ni bytes packed)
+            (bad s i j n A u S x U T L ni bytes packed) selected))))))))
+
+; The lookup may select only a row of the active prefix. Its fold is
+; computed here and identified with the packed history by PtUnique.
+(def PtHit (-> PzLocalCall PzOuterCall ByteStream BiI BiI MsState MsWord MsState PlStack Prop)
+  (fn local PzLocalCall outer PzOuterCall s ByteStream i BiI j BiI S MsState x MsWord U MsState V PlStack
+    (Pi g Prop
+      (-> (Pi index BiI (-> (PlLocal V s i j index) (local index S x U) g))
+          (Pi id MsWord a Prop b Prop (-> (PlGlobal V s i j id a b MdTrue) (outer id S x U) g))
+          g))))
+(def PtLookup (-> PzLocalCall PzOuterCall PtRead)
+  (fn local PzLocalCall outer PzOuterCall s ByteStream i BiI j BiI n MdName
+      A PlTable u BiI S MsState x MsWord U MsState
+    (Pi g Prop (-> (Pi V PlStack (-> (PlRows A u V) (PtHit local outer s i j S x U V) g)) g))))
+(thm PtLookupOk
+  (-> BiInj BiSep (Pi decl PzGlobal bind PzBind N MdNames local PzLocalCall outer PzOuterCall
+    (PtCompatible decl bind (PtLookup local outer) N (PzScan decl bind N local outer))))
+  (fn inj BiInj sep BiSep decl PzGlobal bind PzBind N MdNames local PzLocalCall outer PzOuterCall
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState T PlStack L PaCtx
+      ni (BiNat i) bytes (BnSlice s i j n) packed (PzPacked decl bind A u T N L)
+      run (PtLookup local outer s i j n A u S x U)
+      g Prop use (Pi B PlTable k BiI W PlStack text ByteStream a BiI b BiI
+        (-> (PzPacked decl bind B k W N L) (BiNat a) (BnSlice text a b n)
+            (PtHit local outer text a b S x U W) g))
+    (let P (PtHit local outer s i j S x U)
+      (run g (fn V PlStack rows (PlRows A u V) hit (P V)
+        (use A u T s i j packed ni bytes (PtUnique inj sep decl bind A u T N L V packed rows P hit)))))))
+(def PtFixed (-> PkTable PkEmit PtRead)
+  (fn table PkTable emit PkEmit s ByteStream i BiI j BiI n MdName
+      A PlTable u BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi k BiI a BiI (-> (table n k a) (emit k a S x U) p)) p))))
+(thm PtFixedOk
+  (Pi decl PzGlobal bind PzBind N MdNames table PkTable emit PkEmit
+    (PtCompatible decl bind (PtFixed table emit) N (PkWrite table emit)))
+  (fn decl PzGlobal bind PzBind N MdNames table PkTable emit PkEmit
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState T PlStack L PaCtx
+      ni (BiNat i) bytes (BnSlice s i j n) packed (PzPacked decl bind A u T N L)
+      run (PtFixed table emit s i j n A u S x U) run))
+
+; Both numerical readers scan the current slice. The joint one copies
+; the bytes into the graph's pool and carries the resulting offsets.
+(def PtLiteral (-> PkEmit PtRead)
+  (fn emit PkEmit s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState
+    (Pi g Prop (-> (Pi len BiI v BiI
+      (-> (BiLt i j) (PdSmallGate (s i) len) (PdScan s i j len v) (emit Pk5 v S x U) g)) g))))
+(thm PtLiteralOk
+  (Pi N MdNames emit PkEmit (PtCompatible PlSmallGlobal PlSmallBind (PtLiteral emit) N (PdSmallRead emit)))
+  (fn N MdNames emit PkEmit s ByteStream i BiI j BiI n MdName A PlTable u BiI
+      S MsState x MsWord U MsState T PlStack L PaCtx ni (BiNat i) bytes (BnSlice s i j n)
+      packed (PzPacked PlSmallGlobal PlSmallBind A u T N L) run (PtLiteral emit s i j n A u S x U)
+      g Prop use (Pi src ByteStream a BiI b BiI len BiI v BiI
+        (-> (BiNat a) (BiLt a b) (BnSlice src a b n)
+            (PdSmallGate (src a) len) (PdScan src a b len v) (emit Pk5 v S x U) g))
+    (run g (fn len BiI v BiI lt (BiLt i j) (use s i j len v ni lt bytes)))))
+(def PtCopy (-> PdGraph PtRead)
+  (fn write PdGraph s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState
+    (Pi g Prop (-> (Pi len BiI pool ByteStream a BiI b BiI
+      (-> (BiLt i j) (PdJointGate (s i) len) (PdCopy s i j pool a b len) (write pool a len S x U) g)) g))))
+(thm PtCopyOk
+  (Pi N MdNames write PdGraph (PtCompatible PlJointGlobal PlJointBind (PtCopy write) N (PdJointRead write)))
+  (fn N MdNames write PdGraph s ByteStream i BiI j BiI n MdName A PlTable u BiI
+      S MsState x MsWord U MsState T PlStack L PaCtx ni (BiNat i) bytes (BnSlice s i j n)
+      packed (PzPacked PlJointGlobal PlJointBind A u T N L) run (PtCopy write s i j n A u S x U)
+      g Prop use (Pi src ByteStream c BiI e BiI len BiI pool ByteStream a BiI b BiI
+        (-> (BiNat c) (BiLt c e) (BnSlice src c e n)
+            (PdJointGate (src c) len) (PdCopy src c e pool a b len) (write pool a len S x U) g))
+    (run g (fn len BiI pool ByteStream a BiI b BiI lt (BiLt i j)
+      (use s i j len pool a b ni lt bytes)))))
+
+; External receives the sub-slice with cursor zero. Synchronized byte
+; comparison relates this local view to the actual caller's [i,j).
+(def PtExternal (-> MsDecode RwMemory RwKey RwAddr PhTable PeCounts RwAddr RwAddr PtRead)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr table PhTable arity PeCounts sorts RwAddr levels RwAddr
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi text ByteStream z BiI at BiI id MsWord first BiI count BiI
+      (-> (BiLt i j) (BiEq (s i) Pk64) (BnJointSame s i j text BiZ z)
+          (PeWalk table text z PxOffset PxRoot at id)
+          (BiNat first) (PuLoop text at z sorts levels first count)
+          (PeGuard table arity id count)
+          (PeEmit d m key word id first count S x U) p)) p))))
+(thm PtExternalOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      table PhTable arity PeCounts sorts RwAddr levels RwAddr
+    (PtCompatible PlJointGlobal PlJointBind
+      (PtExternal d m key word table arity sorts levels) N
+      (PeExternal d m key word table arity sorts levels))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      table PhTable arity PeCounts sorts RwAddr levels RwAddr
+      s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord U MsState T PlStack L PaCtx
+      ni (BiNat i) bytes (BnSlice s i j n) packed (PzPacked PlJointGlobal PlJointBind A u T N L)
+      run (PtExternal d m key word table arity sorts levels s i j n A u S x U)
+      p Prop use (Pi text ByteStream z BiI at BiI id MsWord first BiI count BiI
+        (-> (BnSlice text BiZ z n) (BiEq (text BiZ) Pk64)
+            (PeWalk table text z PxOffset PxRoot at id)
+            (BiNat first) (PuLoop text at z sorts levels first count)
+            (PeGuard table arity id count) (PeEmit d m key word id first count S x U) p))
+    (run p (fn text ByteStream z BiI at BiI id MsWord first BiI count BiI
+        lt (BiLt i j) mark (BiEq (s i) Pk64) same (BnJointSame s i j text BiZ z)
+        walk (PeWalk table text z PxOffset PxRoot at id)
+        nf (BiNat first) loop (PuLoop text at z sorts levels first count)
+        ar (PeGuard table arity id count) emit (PeEmit d m key word id first count S x U)
+      (BnJointCommon s i j text BiZ z same p
+        (fn name MdName src (BnSlice s i j name) view (BnSlice text BiZ z name)
+          (let local (BnUnique inj sep s i j name n ni src bytes (BnSlice text BiZ z) view)
+          (let starts (mark (PkStarts n) (PtFirst inj sep s i j n ni lt bytes))
+            (use text z at id first count local (PtFirstOnly keys text BiZ z n Pk64 local starts)
+              walk nf loop ar emit)))))))))
+
+; Fixed entries precede numbers. A lookup is reached only on a miss
+; by both earlier tests, and in the joint reader also by the '@' test.
+(def PtNamed (-> PkTable PkEmit PtRead PzLocalCall PzOuterCall PtRead)
+  (fn table PkTable emit PkEmit number PtRead local PzLocalCall outer PzOuterCall
+    (PtIf (PtKnown table) (PtFixed table emit) (PtIf PtDigit number (PtLookup local outer)))))
+(thm PtNamedOk
+  (-> BiInj BiSep BiKeys (Pi decl PzGlobal bind PzBind N MdNames table PkTable emit PkEmit
+      number PtRead local PzLocalCall outer PzOuterCall num PaRead
+    (-> (PtCompatible decl bind number N num)
+        (PtCompatible decl bind (PtNamed table emit number local outer) N
+          (PkReadIf (PkKnown table) (PkWrite table emit)
+            (PkFallback num (PzScan decl bind N local outer)))))))
+  (fn inj BiInj sep BiSep keys BiKeys decl PzGlobal bind PzBind N MdNames table PkTable emit PkEmit
+      number PtRead local PzLocalCall outer PzOuterCall num PaRead
+      numeric (PtCompatible decl bind number N num)
+    (let search (PtLookup local outer) (let scan (PzScan decl bind N local outer)
+      (PtIfOk decl bind N (PtKnown table) (PkKnown table)
+        (PtFixed table emit) (PtIf PtDigit number search)
+        (PkWrite table emit) (PkFallback num scan)
+        (PtKnownOk table) (PtFixedOk decl bind N table emit)
+        (PtIfOk decl bind N PtDigit PkDigit number search num scan
+          (PtDigitOk inj sep keys) numeric (PtLookupOk inj sep decl bind N local outer)))))))
+
+(def PtCompact (-> MsDecode RwMemory RwKey RwFlag RwAddr MsState PtRead)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState
+    (let node (PnArena d m key flag word)
+      (PtNamed PkSmallFixed (PzEmit node word PkSmallFixed) (PtLiteral (PvLiteral node word))
+        (PzBound node word) (PzReuse d base)))))
+(thm PtCompactOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames
+    (PtCompatible PlSmallGlobal PlSmallBind (PtCompact d m key flag word base) N
+      (PvCompactRead d m key flag word base N))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames
+    (let node (PnArena d m key flag word) (let emit (PvLiteral node word)
+      (PtNamedOk inj sep keys PlSmallGlobal PlSmallBind N PkSmallFixed
+        (PzEmit node word PkSmallFixed) (PtLiteral emit) (PzBound node word) (PzReuse d base)
+        (PdSmallRead emit) (PtLiteralOk N emit))))))
+(def PtGraph (-> MsDecode RwMemory RwKey RwAddr RwAddr ByteStream PhTable PeCounts RwAddr PtRead)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr sorts RwAddr pool ByteStream
+      table PhTable arity PeCounts levels RwAddr
+    (let node (PnGraph d m key word)
+      (PtIf PtAt (PtExternal d m key word table arity sorts levels)
+        (PtNamed PkJointFixed (PzEmit node sorts PkJointFixed)
+          (PtCopy (PvPool pool node word)) (PzBound node word) (PzCst node))))))
+(thm PtGraphOk
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+    (PtCompatible PlJointGlobal PlJointBind (PtGraph d m key word sorts pool table arity levels) N
+      (PvGraphRead d m key word N sorts pool (PeExternal d m key word table arity sorts levels)))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+    (let node (PnGraph d m key word) (let copy (PvPool pool node word)
+    (let emit (PzEmit node sorts PkJointFixed)
+    (let local (PzBound node word) (let outer (PzCst node)
+      (PtIfOk PlJointGlobal PlJointBind N PtAt PkAt
+        (PtExternal d m key word table arity sorts levels)
+        (PtNamed PkJointFixed emit (PtCopy copy) local outer)
+        (PeExternal d m key word table arity sorts levels)
+        (PkReadIf (PkKnown PkJointFixed) (PkWrite PkJointFixed emit)
+          (PkFallback (PdJointRead copy) (PzJoint d m key word N)))
+        (PtAtOk inj sep keys)
+        (PtExternalOk inj sep keys d m key word N table arity sorts levels)
+        (PtNamedOk inj sep keys PlJointGlobal PlJointBind N PkJointFixed
+          emit (PtCopy copy) local outer (PdJointRead copy) (PtCopyOk N copy))))))))))

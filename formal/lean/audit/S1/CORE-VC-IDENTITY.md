@@ -46,9 +46,9 @@ full command to repeat the kernel checks.
 
 The [SHA-256 implementation](CoreVCNativeSHA.lean) places the ASCII
 bytes `makoto.` before the domain name and appends `.v1` and one zero
-octet before the payload. The tags follow
-[the compiler digest implementation](../../../../crates/makoto-base/src/digest.rs).
-The [goal and replay base records](../../../../crates/ukehi/src/emit.rs)
+octet before the payload. The tags and the goal records follow
+[the compiler](../../../../toolchain/obligations/ob_goals.mkt). They and the
+[replay base records](../../../../toolchain/nativeproof/np_base.mkt)
 use compact canonical JSON in UTF-8. Strings escape controls, quotes
 and reverse solidus, preserving the bytes of all multibyte characters.
 

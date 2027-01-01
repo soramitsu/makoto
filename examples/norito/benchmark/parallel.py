@@ -15,7 +15,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-SEED = ROOT / "target/selfhost/makoto-seed"
+SEED = ROOT / "target/toolchain/makoto-seed"
 
 
 def run(args, **kwargs):

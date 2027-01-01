@@ -1,0 +1,653 @@
+use learn_extrema_key::{Key, number};
+use learn_extrema_lines::same_claim;
+use learn_extrema_multiscale::{Model, RowModel, TrainingGroup, candidate, search};
+use learn_extrema_points::{bounds, distance};
+use learn_extrema_series::{Goal, Rows, Strategy, begin, plan};
+use learn_extrema_types::{Claim, Direction, StopReason};
+use learn_failure::{cloned, hushed, made, put, refuse};
+use ml_real::{min, order_key};
+use ml_text::equal;
+use unit_probe::{Shape, agree, alike, item, probe, probe_numbers, proper};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+/// A recording whose reads all give one value, or all fail.
+struct Same {
+    value: f64,
+    valid: bool,
+    reads: usize,
+}
+
+impl Rows for Same {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        self.reads = self.reads +% 1;
+        if self.valid {
+            return Ok(number(self.value));
+        }
+        Err(hushed(refuse(Error::Domain, "read failed")))
+    }
+}
+
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Min } else { Direction::Max }
+}
+
+fn certain(c: Claim) -> bool {
+    same_claim(c, Claim::Deterministic { gap: 0 })
+}
+
+fn same_model(a: Model, b: Model) -> bool {
+    a.direction == b.direction
+        && a.budget == b.budget
+        && a.eighths == b.eighths
+        && a.level == b.level
+}
+
+fn quarter(n: usize) -> usize {
+    n / 4 +% (if n % 4 == 0 { 0 } else { 1 })
+}
+
+fn least(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// Whether two lists of losses have the same bits.
+fn same_losses(a: &[f64], b: &[f64], n: usize) -> bool {
+    if a.len() < n || b.len() < n {
+        return false;
+    }
+    for i in 0..n {
+        if order_key(a[i]) != order_key(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn one(values: &[f64]) -> Result<Vec<Vec<f64>>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Vec<f64>> = vec_new();
+    let row = cloned(&values)?;
+    put(&mut v, row)?;
+    Ok(v)
+}
+
+fn copy_of(g: &TrainingGroup) -> Result<TrainingGroup, Failure>
+    uses alloc
+{
+    let losses = cloned(&g.losses)?;
+    Ok(TrainingGroup { direction: g.direction, budget: g.budget, grid: g.grid, losses: losses })
+}
+
+fn both(a: &TrainingGroup, b: &TrainingGroup) -> Result<Vec<TrainingGroup>, Failure>
+    uses alloc
+{
+    let mut v: Vec<TrainingGroup> = vec_new();
+    let x = copy_of(&a)?;
+    put(&mut v, x)?;
+    let y = copy_of(&b)?;
+    put(&mut v, y)?;
+    Ok(v)
+}
+
+fn alone(a: &TrainingGroup) -> Result<Vec<TrainingGroup>, Failure>
+    uses alloc
+{
+    let mut v: Vec<TrainingGroup> = vec_new();
+    let x = copy_of(&a)?;
+    put(&mut v, x)?;
+    Ok(v)
+}
+
+/// The best row of those that were read: the lowest for falling values and Max or rising values and
+/// Min.
+fn extreme(times: &[usize], lowest: bool) -> usize {
+    let mut best: usize = item(&times, 0);
+    for i in 0..times.len() {
+        if (times[i] < best) == lowest && times[i] != best {
+            best = times[i];
+        }
+    }
+    best
+}
+
+fn visited(r: &mut Report, d: Direction, len: usize, hz: u32, budget: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let model = Model::fixed(d, budget)?;
+    let mut times: Vec<usize> = vec_new();
+    let mut run = model.begin(len, hz, Some(55))?;
+    let got = probe(&mut run, Shape::Falling, &mut times)?;
+    let cap: usize = least(budget, len);
+    r.expect("rows of the recording once", proper(&times, len) && times.len() == cap);
+    r.expect("the calls", got.calls == cap && got.uniform_calls == quarter(cap));
+    r.expect("the winner", got.index == extreme(&times, d == Direction::Max));
+    if cap == len {
+        r.expect("exhausted", got.stop == StopReason::Exhausted && certain(got.claim));
+    } else {
+        r.expect("the budget", got.stop == StopReason::BudgetReached);
+        r.expect("empirical", same_claim(got.claim, Claim::Empirical));
+    }
+    Ok(())
+}
+
+fn every_stride_reaches_exhaustion_even_in_short_or_disconnected_rows(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let lens = [1usize, 2, 6, 15, 32, 37];
+    let rates = [1u32, 50, 200, 4294967295];
+    let budgets = [1usize, 3, 9, 16, 38];
+    for d in 0..2usize {
+        for i in 0..6usize {
+            for j in 0..4usize {
+                for k in 0..5usize {
+                    visited(&mut r, way(d), lens[i], rates[j], budgets[k])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn trace(hz: u32, seed: u64) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let model = Model::fixed(Direction::Max, 16)?;
+    let mut times: Vec<usize> = vec_new();
+    let mut run = model.begin(4096, hz, Some(seed))?;
+    let got = probe(&mut run, Shape::First, &mut times)?;
+    Ok(times)
+}
+
+/// Whether the first read of a pilot of four has a clear neighborhood.
+fn clear(t: &[usize]) -> bool {
+    let a: usize = item(&t, 0);
+    a > 32
+        && a < 4064
+        && distance(a, item(&t, 1)) > 32
+        && distance(a, item(&t, 2)) > 32
+        && distance(a, item(&t, 3)) > 32
+}
+
+fn time_stride_scales_with_rate_and_returns_to_the_best_observation(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // Arrange for a known first, winning pilot with a clear neighborhood.
+    let mut seed: u64 = 100;
+    for s in 0..100u64 {
+        let t = trace(200, s)?;
+        if clear(&t) {
+            seed = s;
+            break;
+        }
+    }
+    r.expect("a seed", seed < 100);
+    let fast = trace(200, seed)?;
+    let slow = trace(50, seed)?;
+    let a: usize = item(&fast, 0);
+    r.expect("the same pilot", agree(&fast, &slow, 4));
+    r.expect("16 rows", item(&fast, 4) == a -% 16 && item(&fast, 5) == a +% 16);
+    r.expect("then 4", item(&fast, 8) == a -% 4);
+    r.expect("then 1", item(&fast, 12) == a -% 1);
+    r.expect("4 rows at first", item(&slow, 4) == a -% 4);
+    r.expect("then 1 row", item(&slow, 10) == a -% 1);
+    let again = trace(200, seed)?;
+    r.expect("replay", agree(&again, &fast, fast.len()) && again.len() == fast.len());
+    Ok(())
+}
+
+fn first_series() -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let a = [0.0f64, 2.0, 6.0, 1.0, 10.0, 3.0, 1.0, 2.0, 9.0, 0.0, 0.0, 1.0];
+    cloned(&a)
+}
+
+fn second_series() -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let b = [0.0f64, 1.0, 0.0, 2.0, 3.0, 0.0, 0.0, 2.0, 4.0, 1.0, 0.0, 1.0];
+    cloned(&b)
+}
+
+fn fill(v: &mut [f64], x: f64) {
+    for i in 0..v.len() {
+        v[i] = x;
+    }
+}
+
+fn set(v: &mut [f64], i: usize, x: f64) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn tuning_has_equal_group_weights_and_can_select_a_new_stride(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let a = first_series()?;
+    let b = second_series()?;
+    let seeds = [0u64, 1, 2, 3];
+    let max = Direction::Max;
+    let fast = [200u32];
+    let slow = [50u32];
+    let twice = [50u32, 50];
+    let row_a = one(&a)?;
+    let row_b = one(&b)?;
+    let mut rows_b = one(&b)?;
+    let more = cloned(&b)?;
+    put(&mut rows_b, more)?;
+    let mut first = TrainingGroup::measure(max, 6, &fast, &row_a, &seeds)?;
+    let second = TrainingGroup::measure(max, 6, &slow, &row_b, &seeds)?;
+    let repeated = TrainingGroup::measure(max, 6, &twice, &rows_b, &seeds)?;
+    r.expect("the same losses", same_losses(&second.losses, &repeated.losses, 35));
+    let x = both(&first, &second)?;
+    let y = both(&first, &repeated)?;
+    let fit_x = Model::fit(&x)?;
+    let fit_y = Model::fit(&y)?;
+    r.expect("the same fit", same_model(fit_x, fit_y));
+    // Exercise selection independently of the random draws in measure().
+    fill(&mut first.losses, 0.8);
+    set(&mut first.losses, 1, 0.2);
+    set(&mut first.losses, 7, 0.05);
+    let scores = alone(&first)?;
+    let refined = Model::fit_refined(&scores)?;
+    r.expect("a share", same_model(refined, candidate(max, 6, 1)));
+    let whole = Model::fit(&scores)?;
+    r.expect("a stride", same_model(whole, candidate(max, 6, 7)));
+    r.expect("the direction", whole.direction == max);
+    Ok(())
+}
+
+fn constant_data_falls_back_to_original_refinement_and_extreme_ranges_are_finite(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let level = [1.0f64; 32];
+    let rows = one(&level)?;
+    let slow = [50u32];
+    let zero = [0u64];
+    let group = TrainingGroup::measure(Direction::Min, 8, &slow, &rows, &zero)?;
+    let groups = alone(&group)?;
+    let model = Model::fit(&groups)?;
+    r.expect("the first candidate", model.pilot_eighths() == 6 && model.start_ms() == 0);
+    let mut p = plan(Direction::Min, 8, Goal::Best);
+    p.strategy = Strategy::Refined { uniform_budget: 6 };
+    p.seed = Some(42);
+    let mut plain = begin(p, 32)?;
+    let mut times: Vec<usize> = vec_new();
+    let expected = probe(&mut plain, Shape::Rising, &mut times)?;
+    let mut run = model.begin(32, 200, Some(42))?;
+    let mut others: Vec<usize> = vec_new();
+    let got = probe(&mut run, Shape::Rising, &mut others)?;
+    r.expect("ordinary refinement", alike(&got, &expected) && agree(&times, &others, 8));
+    let wide = [-1.7976931348623157e308f64, 0.0, 1.7976931348623157e308];
+    let extremes = one(&wide)?;
+    let seven = [7u64];
+    let g = TrainingGroup::measure(Direction::Max, 2, &slow, &extremes, &seven)?;
+    for i in 0..g.losses.len() {
+        r.expect("a fraction", 0.0 <= g.losses[i] && g.losses[i] <= 1.0);
+    }
+    Ok(())
+}
+
+fn invalid_training_and_search_inputs_fail(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let min = Direction::Min;
+    let seeds = [42u64];
+    let ten = [10u32];
+    let none = [0u32];
+    let step = [0.0f64, 1.0];
+    let values = one(&step)?;
+    let zero_rate = TrainingGroup::measure(min, 1, &none, &values, &seeds);
+    r.expect("no rate", failed(&zero_rate));
+    let mut empty: Vec<Vec<f64>> = vec_new();
+    let no_rates: Vec<u32> = vec_new();
+    let missing = TrainingGroup::measure(min, 1, &no_rates, &empty, &seeds);
+    r.expect("no recording", failed(&missing));
+    put(&mut empty, vec_new())?;
+    let blank = TrainingGroup::measure(min, 1, &ten, &empty, &seeds);
+    r.expect("an empty recording", failed(&blank));
+    let odd = [0.0f64 / 0.0];
+    let nan = one(&odd)?;
+    let unordered = TrainingGroup::measure(min, 1, &ten, &nan, &seeds);
+    r.expect("a NaN", failed(&unordered));
+    let free = TrainingGroup::measure(min, 0, &ten, &values, &seeds);
+    r.expect("no budget", failed(&free));
+    let no_seeds: Vec<u64> = vec_new();
+    let unseeded = TrainingGroup::measure(min, 1, &ten, &values, &no_seeds);
+    r.expect("no seed", failed(&unseeded));
+
+    let groups: Vec<TrainingGroup> = vec_new();
+    let unfit = Model::fit(&groups);
+    r.expect("no group", failed(&unfit));
+    let a = TrainingGroup::measure(min, 1, &ten, &values, &seeds)?;
+    let b = TrainingGroup::measure(Direction::Max, 1, &ten, &values, &seeds)?;
+    let c = TrainingGroup::measure(min, 2, &ten, &values, &seeds)?;
+    let ab = both(&a, &b)?;
+    let turned = Model::fit(&ab);
+    r.expect("two directions", failed(&turned));
+    let ac = both(&a, &c)?;
+    let mixed = Model::fit(&ac);
+    r.expect("two budgets", failed(&mixed));
+    let unpaid = Model::fixed(Direction::Max, 0);
+    r.expect("a model without a budget", failed(&unpaid));
+    let model = Model::fixed(Direction::Max, 2)?;
+    let mut t = Same { value: 0.0 / 0.0, valid: true, reads: 0 };
+    let nothing = search(model, 0, 50, None, &mut t);
+    r.expect("nothing to search", failed(&nothing));
+    let still = search(model, 5, 0, None, &mut t);
+    r.expect("a search without a rate", failed(&still) && t.reads == 0);
+    let bad = search(model, 5, 50, None, &mut t);
+    r.expect("an invalid value", failed(&bad));
+    t.valid = false;
+    let off = search(model, 5, 50, None, &mut t);
+    r.expect("the message of the reader", says(&off, "read failed"));
+    Ok(())
+}
+
+fn row_grid_and_time_grid_cannot_be_mixed(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let max = Direction::Max;
+    let x = [1.0f64, 3.0, 5.0, 2.0];
+    let v = one(&x)?;
+    let rate = [160u32];
+    let seeds = [1u64];
+    let rows = TrainingGroup::measure_rows(max, 2, &v, &seeds)?;
+    let time = TrainingGroup::measure(max, 2, &rate, &v, &seeds)?;
+    let only_rows = alone(&rows)?;
+    let only_time = alone(&time)?;
+    let a = Model::fit(&only_rows);
+    r.expect("rows for a time model", failed(&a));
+    let b = RowModel::fit(&only_time);
+    r.expect("time for a row model", failed(&b));
+    let time_rows = both(&time, &rows)?;
+    let c = Model::fit_refined(&time_rows);
+    r.expect("time, then rows", failed(&c));
+    let rows_time = both(&rows, &time)?;
+    let d = RowModel::fit_refined(&rows_time);
+    r.expect("rows, then time", failed(&d));
+    let empty: Vec<Vec<f64>> = vec_new();
+    let e = TrainingGroup::measure_rows(max, 2, &empty, &seeds);
+    r.expect("no recording", failed(&e));
+    let odd = [0.0f64 / 0.0];
+    let nan = one(&odd)?;
+    let f = TrainingGroup::measure_rows(max, 2, &nan, &seeds);
+    r.expect("a NaN", failed(&f));
+    Ok(())
+}
+
+fn item_of(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 / 0.0 }
+}
+
+fn reproduced(r: &mut Report, d: Direction, values: &[f64]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let seeds = [27u64, 28, 29];
+    let v = one(&values)?;
+    let group = TrainingGroup::measure_rows(d, 31, &v, &seeds)?;
+    let groups = alone(&group)?;
+    let b = bounds(&values);
+    let optimum: f64 = if d == Direction::Min { b.low } else { b.high };
+    let model = RowModel::fit(&groups)?;
+    let mut total: f64 = 0.0;
+    for i in 0..3usize {
+        let mut times: Vec<usize> = vec_new();
+        let mut run = model.begin(values.len(), Some(seeds[i]))?;
+        let got = probe_numbers(&mut run, &values, &mut times)?;
+        r.expect("31 rows", times.len() == 31 && proper(&times, values.len()));
+        let best: f64 = item_of(&values, got.index);
+        r.expect("the value", learn_extrema_key::as_number(got.key) == best);
+        total = total + f64_abs(best - optimum) / (b.high - b.low);
+    }
+    let mut lowest: f64 = 1.0 / 0.0;
+    for i in 0..group.losses.len() {
+        lowest = min(lowest, group.losses[i]);
+    }
+    r.expect("the training loss", total / 3.0 == lowest);
+    let refined = RowModel::fit_refined(&groups)?;
+    r.expect("one row", refined.start_rows() == 1);
+    Ok(())
+}
+
+fn row_search_reproduces_training_losses_and_preserves_selected_records(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut values: Vec<f64> = vec_new();
+    for i in 0..233usize {
+        put(&mut values, ((i * i + 5 * i) % 97) as% f64)?;
+    }
+    reproduced(&mut r, Direction::Min, &values)?;
+    reproduced(&mut r, Direction::Max, &values)
+}
+
+fn start_up_to(groups: &[TrainingGroup], limit: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    let m = RowModel::fit_up_to(&groups, limit)?;
+    Ok(m.start_rows())
+}
+
+fn wider_grids_preserve_the_original_losses_and_fit_nested_limits(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let max = Direction::Max;
+    let seeds = [7u64, 8];
+    let mut x: Vec<f64> = vec_new();
+    for i in 0..5000usize {
+        put(&mut x, (i * 17 % 149) as% f64)?;
+    }
+    let v = one(&x)?;
+    let original = TrainingGroup::measure_rows(max, 32, &v, &seeds)?;
+    let mut wide = TrainingGroup::measure_rows_up_to(max, 32, &v, &seeds, 2048)?;
+    let count: usize = original.losses.len();
+    r.expect("the same losses", same_losses(&original.losses, &wide.losses, count) && count == 35);
+    let just_original = alone(&original)?;
+    let just_wide = alone(&wide)?;
+    let a = RowModel::fit(&just_original)?;
+    let b = RowModel::fit_up_to(&just_wide, 64)?;
+    r.expect("a nested fit", same_model(a.model, b.model));
+    let two = both(&original, &wide)?;
+    let c = RowModel::fit(&two);
+    r.expect("two grids", failed(&c));
+    let d = TrainingGroup::mean(&two);
+    r.expect("a mean of two grids", failed(&d));
+    let e = RowModel::fit_up_to(&just_wide, 4096);
+    r.expect("beyond the grid", failed(&e));
+    for i in 0..3usize {
+        let stride: usize = [0usize, 3, 127][i];
+        let f = RowModel::fixed_stride(max, 32, stride);
+        r.expect("not a power of two", failed(&f));
+        let g = RowModel::fit_up_to(&just_wide, stride);
+        r.expect("a fit to no power of two", failed(&g));
+        let h = TrainingGroup::measure_rows_up_to(max, 32, &v, &seeds, stride);
+        r.expect("a grid to no power of two", failed(&h));
+    }
+
+    // Force the widest candidate to win only when it is eligible.
+    fill(&mut wide.losses, 1.0);
+    set(&mut wide.losses, 36, 0.5);
+    set(&mut wide.losses, 57, 0.25);
+    let groups = alone(&wide)?;
+    let short = start_up_to(&groups, 64)?;
+    r.expect("64 rows", short == 1);
+    let middle = start_up_to(&groups, 1024)?;
+    r.expect("1024 rows", middle == 128);
+    let far = RowModel::fit_up_to(&groups, 2048)?;
+    let fixed = RowModel::fixed_stride(max, 32, 2048)?;
+    r.expect("2048 rows", same_model(far.model, fixed.model));
+    let whole = RowModel::fit(&groups)?;
+    r.expect("the whole grid", same_model(far.model, whole.model));
+    Ok(())
+}
+
+fn large_starting_strides_reach_adjacent_rows_without_repeated_reads(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    for i in 0..3usize {
+        let stride: usize = [128usize, 2048, 9223372036854775808][i];
+        let model = RowModel::fixed_stride(Direction::Min, 64, stride)?;
+        r.expect("the stride", model.start_rows() == stride);
+        for j in 0..2usize {
+            let len: usize = [23usize, 10000][j];
+            let mut times: Vec<usize> = vec_new();
+            let mut run = model.begin(len, Some(13))?;
+            let got = probe(&mut run, Shape::Rising, &mut times)?;
+            let cap: usize = least(len, 64);
+            r.expect("rows once", proper(&times, len) && times.len() == cap);
+            r.expect("the pilot", got.uniform_calls == quarter(cap));
+            r.expect("the least row", got.index == extreme(&times, true));
+            r.expect("exhausted", (got.stop == StopReason::Exhausted) == (len <= 64));
+        }
+    }
+    Ok(())
+}
+
+fn equivalent_rows_and_time_strides_have_the_same_probe_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let min = Direction::Min;
+    let mut x: Vec<f64> = vec_new();
+    for i in 0..700usize {
+        put(&mut x, ((i * 83) % 47) as% f64)?;
+    }
+    let v = one(&x)?;
+    let rate = [200u32];
+    let seeds = [0u64, 1];
+    // At 200 Hz the time candidates map exactly to 1, 2, 4, ..., 64 rows.
+    let rows = TrainingGroup::measure_rows(min, 64, &v, &seeds)?;
+    let time = TrainingGroup::measure(min, 64, &rate, &v, &seeds)?;
+    r.expect("the same losses", same_losses(&rows.losses, &time.losses, 35));
+    let model = RowModel::fixed(min, 64)?;
+    r.expect("the fixed model", model.pilot_eighths() == 2 && model.start_rows() == 16);
+    let mut row_times: Vec<usize> = vec_new();
+    let mut run = model.begin(x.len(), Some(12))?;
+    let a = probe_numbers(&mut run, &x, &mut row_times)?;
+    let other = Model::fixed(min, 64)?;
+    let mut time_rows: Vec<usize> = vec_new();
+    let mut timed = other.begin(x.len(), 200, Some(12))?;
+    let b = probe_numbers(&mut timed, &x, &mut time_rows)?;
+    r.expect("the same report", alike(&a, &b));
+    r.expect("the same order", agree(&row_times, &time_rows, 64) && row_times.len() == 64);
+    Ok(())
+}
+
+fn equal_domain_weights_can_change_the_winning_schedule(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Three groups prefer a 1-row stride. A single group in a second
+    // domain prefers 2 rows strongly enough to win with equal domain weights.
+    let level = [0.0f64; 10];
+    let v = one(&level)?;
+    let seeds = [1u64];
+    let mut a = TrainingGroup::measure_rows(Direction::Max, 8, &v, &seeds)?;
+    fill(&mut a.losses, 1.0);
+    set(&mut a.losses, 0, 0.0);
+    set(&mut a.losses, 5, 0.25);
+    let mut b = copy_of(&a)?;
+    set(&mut b.losses, 0, 0.5);
+    set(&mut b.losses, 5, 0.0);
+    let mut pool = both(&a, &a)?;
+    let third = copy_of(&a)?;
+    put(&mut pool, third)?;
+    let stars = TrainingGroup::mean(&pool)?;
+    let fourth = copy_of(&b)?;
+    put(&mut pool, fourth)?;
+    let pooled = RowModel::fit(&pool)?;
+    let just_b = alone(&b)?;
+    let events = TrainingGroup::mean(&just_b)?;
+    let domains = both(&stars, &events)?;
+    let balanced = RowModel::fit(&domains)?;
+    r.expect("the pooled stride", pooled.start_rows() == 1);
+    r.expect("the balanced stride", balanced.start_rows() == 2);
+    let average = TrainingGroup::mean(&domains)?;
+    r.expect("the first mean", item_of(&average.losses, 0) == 0.25);
+    r.expect("the other mean", item_of(&average.losses, 5) == 0.125);
+    Ok(())
+}
+
+fn averaging_rejects_mixed_training_objectives(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let x = [1.0f64, 2.0];
+    let v = one(&x)?;
+    let rate = [160u32];
+    let seeds = [1u64];
+    let a = TrainingGroup::measure_rows(Direction::Min, 1, &v, &seeds)?;
+    let b = TrainingGroup::measure_rows(Direction::Max, 1, &v, &seeds)?;
+    let c = TrainingGroup::measure_rows(Direction::Min, 2, &v, &seeds)?;
+    let time = TrainingGroup::measure(Direction::Min, 1, &rate, &v, &seeds)?;
+    let none: Vec<TrainingGroup> = vec_new();
+    let d = TrainingGroup::mean(&none);
+    r.expect("no group", failed(&d));
+    let units = both(&a, &time)?;
+    let e = TrainingGroup::mean(&units);
+    r.expect("two units", failed(&e));
+    let ways = both(&a, &b)?;
+    let f = TrainingGroup::mean(&ways);
+    r.expect("two directions", failed(&f));
+    let budgets = both(&a, &c)?;
+    let g = TrainingGroup::mean(&budgets);
+    r.expect("two budgets", failed(&g));
+    let just_time = alone(&time)?;
+    let timed = TrainingGroup::mean(&just_time)?;
+    let mean_time = alone(&timed)?;
+    let h = Model::fit(&mean_time)?;
+    let i = Model::fit(&just_time)?;
+    r.expect("the mean of one", same_model(h, i));
+    Ok(())
+}
+
+pub fn scale_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    every_stride_reaches_exhaustion_even_in_short_or_disconnected_rows(&mut r)?;
+    time_stride_scales_with_rate_and_returns_to_the_best_observation(&mut r)?;
+    tuning_has_equal_group_weights_and_can_select_a_new_stride(&mut r)?;
+    constant_data_falls_back_to_original_refinement_and_extreme_ranges_are_finite(&mut r)?;
+    invalid_training_and_search_inputs_fail(&mut r)?;
+    row_grid_and_time_grid_cannot_be_mixed(&mut r)?;
+    row_search_reproduces_training_losses_and_preserves_selected_records(&mut r)?;
+    wider_grids_preserve_the_original_losses_and_fit_nested_limits(&mut r)?;
+    large_starting_strides_reach_adjacent_rows_without_repeated_reads(&mut r)?;
+    equivalent_rows_and_time_strides_have_the_same_probe_order(&mut r)?;
+    equal_domain_weights_can_change_the_winning_schedule(&mut r)?;
+    averaging_rejects_mixed_training_objectives(&mut r)
+}

@@ -1,0 +1,245 @@
+use ml_extended::{exactly, ln_extended};
+use ml_stats_sums::{ZERO, number, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+use ml_vec::filled;
+
+/// `2^500` and its reciprocal.
+const LIFT: f64 = 3.273390607896142e150;
+const SMALL: f64 = 3.054936363499605e-151;
+
+/// `value * 2^(500 steps)`.
+#[derive(Copy)]
+struct Weight {
+    value: Pair,
+    steps: i64,
+}
+
+fn scaled(p: Pair, x: f64) -> Pair {
+    Pair { hi: p.hi * x, lo: p.lo * x }
+}
+
+/// Keep the value between the two limits.
+fn level(w: Weight) -> Weight {
+    if w.value.hi >= LIFT {
+        return Weight { value: scaled(w.value, SMALL), steps: w.steps +% 1 };
+    }
+    if w.value.hi < SMALL && w.value.hi > 0.0 {
+        return Weight { value: scaled(w.value, LIFT), steps: w.steps -% 1 };
+    }
+    w
+}
+
+fn product_of(w: Weight, p: Pair) -> Weight {
+    level(Weight { value: pair_mul(w.value, p), steps: w.steps })
+}
+
+fn sum_of(a: Weight, b: Weight) -> Weight {
+    if !(a.value.hi > 0.0) {
+        return b;
+    }
+    if !(b.value.hi > 0.0) {
+        return a;
+    }
+    if a.steps < b.steps {
+        return sum_of_ordered(b, a);
+    }
+    sum_of_ordered(a, b)
+}
+
+/// The sum when `a` has at least as many steps.
+fn sum_of_ordered(a: Weight, b: Weight) -> Weight {
+    let gap = a.steps -% b.steps;
+    if gap > 1 {
+        return a;
+    }
+    let part = if gap == 1 { scaled(b.value, SMALL) } else { b.value };
+    level(Weight { value: pair_add(a.value, part), steps: a.steps })
+}
+
+/// The probability that a path without restriction is at `(i, j)`, followed from place to place.
+struct Place {
+    n1: usize,
+    n2: usize,
+    i: usize,
+    j: usize,
+    weight: Weight,
+}
+
+/// `(a / b) (c / d)`.
+fn ratio(a: usize, b: usize, c: usize, d: usize) -> Pair {
+    pair_div(pair_mul(number(a), number(c)), pair_mul(number(b), number(d)))
+}
+
+/// Move to the next `i`. The probability is
+/// `binomial(n1, i) binomial(n2, j) / binomial(n1 + n2, i + j)`.
+fn step_first(p: &mut Place) {
+    let s = p.i +% p.j;
+    let rest = p.n1 +% p.n2 -% s;
+    p.weight = product_of(p.weight, ratio(p.n1 -% p.i, p.i +% 1, s +% 1, rest));
+    p.i = p.i +% 1;
+}
+
+fn step_second(p: &mut Place) {
+    let s = p.i +% p.j;
+    let rest = p.n1 +% p.n2 -% s;
+    p.weight = product_of(p.weight, ratio(p.n2 -% p.j, p.j +% 1, s +% 1, rest));
+    p.j = p.j +% 1;
+}
+
+fn step_back(p: &mut Place) {
+    let s = p.i +% p.j;
+    let rest = p.n1 +% p.n2 -% s;
+    p.weight = product_of(p.weight, ratio(p.j, p.n2 -% p.j +% 1, rest +% 1, s));
+    p.j = p.j -% 1;
+}
+
+fn go(p: &mut Place, i: usize, j: usize) {
+    for _step in 0..p.n1 {
+        if p.i >= i {
+            break;
+        }
+        step_first(&mut p);
+    }
+    for _step in 0..p.n2 {
+        if p.j == j {
+            break;
+        }
+        if p.j < j {
+            step_second(&mut p);
+        } else {
+            step_back(&mut p);
+        }
+    }
+}
+
+/// Whether the place counts as far.
+fn is_far(i: usize, j: usize, n1: usize, n2: usize, far: u64, side: Alternative) -> bool {
+    let a = (i as% u64) *% (n2 as% u64);
+    let b = (j as% u64) *% (n1 as% u64);
+    match side {
+        Alternative::Less => a >= b && a -% b >= far,
+        Alternative::Greater => b >= a && b -% a >= far,
+        Alternative::TwoSided => (if a > b { a -% b } else { b -% a }) >= far,
+    }
+}
+
+/// The share of the paths to `(i, j)` that were never far before, from the shares of the two
+/// places before it. The last step is of the first kind for `i` of the `i + j` orders.
+fn mixed(first: Pair, second: Pair, i: usize, j: usize) -> Pair {
+    let a = pair_mul(first, plain(i as% f64));
+    let b = pair_mul(second, plain(j as% f64));
+    pair_div(pair_add(a, b), plain((i +% j) as% f64))
+}
+
+/// Go through the places with `i` steps of the first kind. `row[j]` holds the share for `i - 1`
+/// and then that for `i`.
+fn pass(
+    row: &mut [Pair],
+    i: usize,
+    n1: usize,
+    n2: usize,
+    far: u64,
+    open: &[bool],
+    side: Alternative,
+    p: &mut Place,
+    q: &mut Place,
+    sum: Weight,
+) -> Weight
+    ensures row.len() == old(row).len()
+{
+    let mut out = sum;
+    let mut left = ZERO;
+    for j in 0..row.len() {
+        let above = if i > 0 { row[j] } else { ZERO };
+        let share = if i +% j == 0 { exactly(1.0) } else { mixed(above, left, i, j) };
+        let s = i +% j;
+        let mut kept = share;
+        if s < open.len() && open[s] && is_far(i, j, n1, n2, far, side) {
+            if share.hi > 0.0 {
+                // Each side of the diagonal has its own place to go on from.
+                if is_far(i, j, n1, n2, 0, Alternative::Less) {
+                    go(&mut p, i, j);
+                    out = sum_of(out, product_of(p.weight, share));
+                } else {
+                    go(&mut q, i, j);
+                    out = sum_of(out, product_of(q.weight, share));
+                }
+            }
+            kept = ZERO;
+        }
+        row[j] = kept;
+        left = kept;
+    }
+    out
+}
+
+/// Go through the places with `i` steps of the first kind as `pass` does, for the shares alone. The
+/// result is the greatest of them.
+fn keep(
+    row: &mut [Pair],
+    i: usize,
+    n1: usize,
+    n2: usize,
+    far: u64,
+    open: &[bool],
+    side: Alternative,
+) -> f64
+    ensures row.len() == old(row).len()
+{
+    let mut most = 0.0;
+    let mut left = ZERO;
+    for j in 0..row.len() {
+        let above = if i > 0 { row[j] } else { ZERO };
+        let share = if i +% j == 0 { exactly(1.0) } else { mixed(above, left, i, j) };
+        let s = i +% j;
+        let out = s < open.len() && open[s] && is_far(i, j, n1, n2, far, side);
+        left = if out { ZERO } else { share };
+        row[j] = left;
+        if left.hi > most {
+            most = left.hi;
+        }
+    }
+    most
+}
+
+fn lift(row: &mut [Pair])
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len() {
+        row[j] = scaled(row[j], LIFT);
+    }
+}
+
+pub fn path_rest(n1: usize, n2: usize, far: u64, open: &[bool], side: Alternative) -> Result<
+    Tail,
+    Error,
+> {
+    let mut row = filled(n2 +% 1, ZERO)?;
+    let mut lifts: usize = 0;
+    for i in 0..n1 +% 1 {
+        let most = keep(&mut row, i, n1, n2, far, &open, side);
+        if most > 0.0 && most < SMALL {
+            lift(&mut row);
+            lifts = lifts +% 1;
+        }
+    }
+    let end = if n2 < row.len() { row[n2] } else { ZERO };
+    let l = pair_mul(ln_extended(exactly(2.0)), plain(-500.0 * (lifts as% f64)));
+    Ok(Tail { log: if lifts == 0 { ZERO } else { l }, factor: end })
+}
+
+pub fn path_tail(n1: usize, n2: usize, far: u64, open: &[bool], side: Alternative) -> Result<
+    Tail,
+    Error,
+> {
+    let mut row = filled(n2 +% 1, ZERO)?;
+    let one = Weight { value: exactly(1.0), steps: 0 };
+    let mut p = Place { n1: n1, n2: n2, i: 0, j: 0, weight: one };
+    let mut q = Place { n1: n1, n2: n2, i: 0, j: 0, weight: one };
+    let mut sum = Weight { value: ZERO, steps: 0 };
+    for i in 0..n1 +% 1 {
+        sum = pass(&mut row, i, n1, n2, far, &open, side, &mut p, &mut q, sum);
+    }
+    let l = pair_mul(ln_extended(exactly(2.0)), plain(500.0 * (sum.steps as% f64)));
+    Ok(Tail { log: if sum.steps == 0 { ZERO } else { l }, factor: sum.value })
+}

@@ -167,7 +167,31 @@ done
 study rows - evidence >stage/rows
 study report >stage/report
 test "$(study gate)" = true
-grep -Fq '"source_replay_and_relink": false' stage/report
+grep -Fq '"source_replay": false' stage/report
+grep -Fq '"caller_rebuilt": false' stage/report
+# With local tools the report also carries the source replay and the checks
+# of the archived image. It never says that the Rust caller was rebuilt.
+cp stage/options stage/without
+sed 's/"replay":false/"replay":true/' stage/without >stage/options
+for build in adaptive valid-first; do
+    deny report
+    echo '{"locked_files":3}' >"stage/$build/replay"
+    for kind in chain slices; do
+        printf '{"image_sha256":"%s","object_sha256":"%s","caller_rebuilt":false}' "$image" "$image" >"stage/$build/$kind.image"
+    done
+done
+study report >stage/full
+grep -Fq '"source_replay": true' stage/full
+grep -Fq '"locked_files": 3' stage/full
+test "$(grep -c '"caller_rebuilt": false' stage/full)" = 5
+if grep -q relink stage/full; then exit 1; fi
+for field in image_sha256 object_sha256; do
+    cp stage/valid-first/slices.image stage/kept
+    sed "s/\"$field\":\"/&a/" stage/kept >stage/valid-first/slices.image
+    deny report
+    cp stage/kept stage/valid-first/slices.image
+done
+mv stage/without stage/options
 grep -Fq '"core_row": {' stage/report
 grep -Fq '"controls": [' stage/report
 echo '{"archives":{"first":{"runs":{"first":{"missed":[]}}},"repeat":{"runs":{"second":{"missed":["changed"]}}}}}' >stage/timing

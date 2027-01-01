@@ -1,0 +1,601 @@
+; Cases for the rules about unchanged parts of lists, moved from the tests in
+; frames.rs and frames/ of crates/kamotsu/src/native_proof. Each group has one
+; true goal and variants of it that are false or lack a premise.
+; cases/lower.cases describes the form.
+; ---- frames.rs
+
+== a failed return leaves a false negative contract open
+(package fr)
+(spec fr::positive ((x int)) bool (is (> x 0)))
+--
+var v$1 (Option Int)
+var v$2 Int
+hyp (= v$1 (none Int))
+claim (match v$1 (some _) False none (! (fn fr positive v$2)))
+hyp (= v$2 0)
+by frames yes
+no-hyp
+hyp (= v$2 1)
+by frames no
+
+== a store keeps a prefix before it and not its own cell
+--
+var a (List Int)
+var b (List Int)
+var k Int
+hyp (all j Int (-> (& (<= 0 j) (< j k)) (= (get a j) (get b j))))
+hyp (<= 0 k)
+hyp (< k (len a))
+claim (all j Int (-> (& (<= 0 j) (< j k)) (= (get (Makoto.Seq.update a k 42) j) (get b j))))
+by frames yes
+claim (all j Int (-> (& (<= 0 j) (< j (+ k 1))) (= (get (Makoto.Seq.update a k 42) j) (get b j))))
+by frames no
+; ---- frames/accepted.rs
+
+== guarded alternatives cover the values between and outside
+--
+var bytes (List Int)
+claim (| (& (= (get bytes 0) 0) (= (get bytes 1) 2)) (& (= (get bytes 0) 1) (= (get bytes 1) 0)))
+hyp (<= 0 (get bytes 0))
+hyp (-> (= (get bytes 0) 1) (= (get bytes 1) 0))
+hyp (<= (get bytes 0) 1)
+hyp (-> (= (get bytes 0) 0) (= (get bytes 1) 2))
+rows yes alternatives
+no-hyp
+no-hyp
+hyp (<= (get bytes 0) 2)
+hyp (-> (= (get bytes 0) 0) (= (get bytes 1) 2))
+rows no alternatives
+no-hyp
+no-hyp
+hyp (<= (get bytes 0) 1)
+hyp (-> (= (get bytes 0) 0) (= (get bytes 1) 1))
+rows no alternatives
+no-hyp
+no-hyp
+
+== a failure that can happen does not keep the list
+--
+var before (List Int)
+var after (List Int)
+var end Int
+var limit Int
+claim (& (= after before) (<= end limit))
+hyp (<= end limit)
+hyp (> end limit)
+rows yes decompose
+no-hyp
+hyp (>= end limit)
+rows no decompose
+; ---- frames/cells.rs
+
+== shifted reads need the whole copied range and the right index
+--
+var old (List Int)
+var next (List Int)
+var from Int
+var delta Int
+hyp (all j Int (-> (& (<= from j) (< j (+ from 5))) (= (get next (+ j delta)) (get old j))))
+claim (all q Int (-> (& (<= 0 q) (< q 5)) (= (get next (+ (+ delta from) (+ q 0))) (get old (+ from q)))))
+rows yes shift
+no-hyp
+hyp (all j Int (-> (& (<= from j) (< j (+ from 4))) (= (get next (+ j delta)) (get old j))))
+claim (all q Int (-> (& (<= 0 q) (< q 5)) (= (get next (+ (+ delta from) (+ q 0))) (get old (+ from q)))))
+rows open shift
+no-hyp
+hyp (all j Int (-> (& (<= from j) (< j (+ from 5))) (= (get next (+ j delta)) (get old j))))
+claim (all q Int (-> (& (<= 0 q) (< q 5)) (= (get next (+ (+ delta from) (+ q 1))) (get old (+ from q)))))
+rows open shift
+no-hyp
+; ---- frames/counterexample.rs
+
+== a different cell refutes only its own guarded universal
+(package cells)
+(spec main::zeroes ((s (Seq u8)) (limit int)) bool (is (forall ((j$0 0 limit)) (== (lift (at s j$0)) 0))))
+--
+var data (List Int)
+var other (List Int)
+var index Int
+var end Int
+claim (! (fn main zeroes data end))
+hyp (<= 0 index)
+hyp (< index end)
+hyp (!= (get data index) 0)
+by rejected_cell yes
+no-hyp
+no-hyp
+hyp (<= end index)
+hyp (!= (get data index) 0)
+by rejected_cell open
+no-hyp
+no-hyp
+hyp (< index end)
+hyp (!= (get other index) 0)
+by rejected_cell open
+no-hyp
+no-hyp
+hyp (< index end)
+hyp (= (get data index) 0)
+by rejected_cell open
+no-hyp
+no-hyp
+; ---- frames/footprints.rs
+
+== a prefix reads the cells that its body reads for its length
+(package f)
+(spec f::prefix ((s (Seq u8)) (n int)) int rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) 0 (+ (f::prefix s (- n 1)) (lift (at s (- n 1)))))))
+--
+var s (List Int)
+var i Int
+var n Int
+hyp (all q Int (-> (<= 0 q) (-> (< q (len s)) (& (<= 0 (get s q)) (<= (get s q) 255)))))
+; of length 3 they are 0, 1 and 2
+hyp (= (fn f prefix s 3) 7)
+hyp (= i 3)
+claim (= (fn f prefix (Makoto.Seq.update s i 10) 3) 7)
+by frames yes
+no-hyp
+hyp (= i 2)
+claim (= (fn f prefix (Makoto.Seq.update s i 10) 3) 7)
+by frames no
+no-hyp
+hyp (= i 0)
+claim (= (fn f prefix (Makoto.Seq.update s i 10) 3) 7)
+by frames no
+no-hyp
+no-hyp
+; the calls of this length are too many
+hyp (= (fn f prefix s 1000) 7)
+hyp (= i 1000)
+claim (= (fn f prefix (Makoto.Seq.update s i 10) 1000) 7)
+by frames no
+no-hyp
+no-hyp
+; no cells are known for a length that is not a number
+hyp (= (fn f prefix s n) 7)
+hyp (= i n)
+claim (= (fn f prefix (Makoto.Seq.update s i 10) n) 7)
+by frames no
+
+== a change that a prefix reads or a byte outside its range can change the value
+(package f)
+(spec f::prefix ((s (Seq u8)) (n int)) int rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) 0 (+ (f::prefix s (- n 1)) (lift (at s (- n 1)))))))
+--
+var s (List Int)
+var i Int
+hyp (all q Int (-> (<= 0 q) (-> (< q (len s)) (& (<= 0 (get s q)) (<= (get s q) 255)))))
+hyp (= (fn f prefix s 1) 7)
+hyp (= i 1)
+claim (= (fn f prefix (Makoto.Seq.update s i 10) 1) 7)
+by frames yes
+no-hyp
+hyp (= i 0)
+claim (= (fn f prefix (Makoto.Seq.update s i 8) 1) 7)
+by frames no
+no-hyp
+hyp (= i 1)
+claim (= (fn f prefix (Makoto.Seq.update s i 256) 1) 7)
+by frames no
+no-hyp
+; ---- frames/joins.rs
+
+== a guard that moved leaves a branch with another payload
+(package p)
+--
+var o (Option Int)
+var o$2 (Option Int)
+claim (match o$2 (some o$3) (= o$3 1) none True)
+hyp (-> (= (Option.isSome o) false) (= o$2 (none Int)))
+hyp (-> (= (Option.isSome o) true) (= o$2 (some 1)))
+tree split:0 by:congruence by:congruence yes
+no-hyp
+hyp (-> (= (Option.isSome o) false) (= o$2 (some 1)))
+tree split:0 by:congruence by:congruence open
+
+== a step keeps the guards and their direction
+--
+var number Int
+var flag Bool
+var flag$2 Bool
+claim (<= number 10)
+hyp (= flag (decide (> number 10)))
+hyp (-> (= flag true) (= flag$2 true))
+hyp (= flag$2 false)
+tree guards by:frames yes
+no-hyp
+hyp (= flag$2 true)
+tree guards by:frames no
+; ---- frames/observations.rs
+
+== equal reads at other offsets keep their whole guard
+--
+var bytes (List Int)
+var bytes$2 (List Int)
+hyp (all position Int (-> (& (<= 0 position) (< position 3)) (= (get bytes (+ 6 position)) (get bytes$2 position))))
+claim (all position Int (-> (& (<= 0 position) (< position 3)) (= (get (Makoto.Seq.update bytes 10 99) (+ 6 position)) (get bytes$2 position))))
+by frame_observations yes
+rows yes pointwise
+no-hyp
+hyp (all position Int (-> (& (<= 0 position) (< position 3)) (= (get bytes (+ 6 position)) (get bytes$2 position))))
+claim (all position Int (-> (& (<= 0 position) (< position 3)) (= (get (Makoto.Seq.update bytes 7 99) (+ 6 position)) (get bytes$2 position))))
+by frame_observations no
+rows open pointwise
+no-hyp
+hyp (all position Int (-> (& (<= 0 position) (< position 2)) (= (get bytes (+ 6 position)) (get bytes$2 position))))
+claim (all position Int (-> (& (<= 0 position) (< position 3)) (= (get (Makoto.Seq.update bytes 10 99) (+ 6 position)) (get bytes$2 position))))
+by frame_observations no
+rows open pointwise
+no-hyp
+hyp (! (all position Int (-> (& (<= 0 position) (< position 3)) (= (get bytes (+ 6 position)) (get bytes$2 position)))))
+claim (all position Int (-> (& (<= 0 position) (< position 3)) (= (get (Makoto.Seq.update bytes 10 99) (+ 6 position)) (get bytes$2 position))))
+by frame_observations no
+rows open pointwise
+no-hyp
+
+== a longer prefix needs its value and its index in range
+--
+var list$1 (List Int)
+var base Int
+var count Int
+hyp (all j Int (-> (& (<= 0 j) (< j count)) (= (get list$1 (+ base j)) j)))
+hyp (<= 0 base)
+hyp (<= 0 count)
+hyp (< (+ base count) (len list$1))
+claim (all j Int (-> (& (<= 0 j) (< j (+ count 1))) (= (get (Makoto.Seq.update list$1 (+ base count) count) (+ base j)) j)))
+by frame_observations yes
+no-hyp
+hyp (< (+ base count) (len list$1))
+claim (all j Int (-> (& (<= 0 j) (< j (+ count 1))) (= (get (Makoto.Seq.update list$1 (+ base count) (+ count 1)) (+ base j)) j)))
+by frame_observations no
+no-hyp
+claim (all j Int (-> (& (<= 0 j) (< j (+ count 1))) (= (get (Makoto.Seq.update list$1 (+ base count) count) (+ base j)) j)))
+by frame_observations no
+
+== a copy from the end needs the right source and room
+--
+var original (List Int)
+var current (List Int)
+var position Int
+var amount Int
+var end Int
+hyp (all index Int (-> (& (<= 0 index) (< index (len current))) (-> (< index (+ position amount)) (= (get current index) (get original index)))))
+hyp (all index Int (-> (& (<= position index) (< index end)) (= (get current (+ index amount)) (get original index))))
+hyp (<= 1 position)
+hyp (<= 0 amount)
+hyp (<= position end)
+hyp (<= end (len current))
+hyp (< (+ (- position 1) amount) (len current))
+claim (all index Int (-> (& (<= (- position 1) index) (< index end)) (= (get (Makoto.Seq.update current (+ (- position 1) amount) (get current (- position 1))) (+ index amount)) (get original index))))
+by copy_step yes
+no-hyp
+hyp (< (+ (- position 1) amount) (len current))
+claim (all index Int (-> (& (<= (- position 1) index) (< index end)) (= (get (Makoto.Seq.update current (+ (- position 1) amount) (get current position)) (+ index amount)) (get original index))))
+by copy_step open
+no-hyp
+claim (all index Int (-> (& (<= (- position 1) index) (< index end)) (= (get (Makoto.Seq.update current (+ (- position 1) amount) (get current (- position 1))) (+ index amount)) (get original index))))
+by copy_step open
+; ---- frames/packed.rs
+
+== packed bytes give back the word
+(package words)
+(spec main::gather ((s (Seq u8)) (at int) (n int)) u64 rec
+  (requires (&& (&& (<= 0 at) (&& (<= 0 n) (<= n 8))) (<= (+ at n) (len s))))
+  (decreases n)
+  (is (ite (== n 0) 0u64 (where (last$0 int) (- n 1)
+    (machine BitOr u64 (main::gather s at last$0) (machine ShlWrap u64 (machine Cast u64 (lift (at s (+ at last$0)))) (machine Cast u32 (* last$0 8))))))))
+--
+var bytes (List Int)
+var at Int
+var value Int
+hyp (all byte Int (-> (<= 0 byte) (-> (< byte (len bytes)) (& (<= 0 (get bytes byte)) (<= (get bytes byte) 255)))))
+hyp (all byte Int (-> (& (<= 0 byte) (< byte 8)) (= (get bytes (+ at byte)) (% (/ value (Makoto.pow2 (* byte 8))) 256))))
+hyp (<= 0 at)
+hyp (<= (+ at 8) (len bytes))
+hyp (<= 0 value)
+hyp (< value 18446744073709551616)
+claim (= (fn main gather bytes at 8) value)
+by packed_word yes
+
+== a wrong distance of the digits leaves the word open
+(package words)
+(spec main::gather ((s (Seq u8)) (at int) (n int)) u64 rec
+  (requires (&& (&& (<= 0 at) (&& (<= 0 n) (<= n 8))) (<= (+ at n) (len s))))
+  (decreases n)
+  (is (ite (== n 0) 0u64 (where (last$0 int) (- n 1)
+    (machine BitOr u64 (main::gather s at last$0) (machine ShlWrap u64 (machine Cast u64 (lift (at s (+ at last$0)))) (machine Cast u32 (* last$0 8))))))))
+--
+var bytes (List Int)
+var at Int
+var value Int
+hyp (all byte Int (-> (<= 0 byte) (-> (< byte (len bytes)) (& (<= 0 (get bytes byte)) (<= (get bytes byte) 255)))))
+hyp (all byte Int (-> (& (<= 0 byte) (< byte 8)) (= (get bytes (+ at byte)) (% (/ value (Makoto.pow2 (* byte 7))) 256))))
+hyp (<= 0 at)
+hyp (<= (+ at 8) (len bytes))
+hyp (<= 0 value)
+hyp (< value 18446744073709551616)
+claim (= (fn main gather bytes at 8) value)
+by packed_word open
+
+== a read at the end leaves the word open
+(package words)
+(spec main::gather ((s (Seq u8)) (at int) (n int)) u64 rec
+  (requires (&& (&& (<= 0 at) (&& (<= 0 n) (<= n 8))) (<= (+ at n) (len s))))
+  (decreases n)
+  (is (ite (== n 0) 0u64 (where (last$0 int) (- n 1)
+    (machine BitOr u64 (main::gather s at last$0) (machine ShlWrap u64 (machine Cast u64 (lift (at s (+ at n)))) (machine Cast u32 (* last$0 8))))))))
+--
+var bytes (List Int)
+var at Int
+var value Int
+hyp (all byte Int (-> (<= 0 byte) (-> (< byte (len bytes)) (& (<= 0 (get bytes byte)) (<= (get bytes byte) 255)))))
+hyp (all byte Int (-> (& (<= 0 byte) (< byte 8)) (= (get bytes (+ at byte)) (% (/ value (Makoto.pow2 (* byte 8))) 256))))
+hyp (<= 0 at)
+hyp (<= (+ at 8) (len bytes))
+hyp (<= 0 value)
+hyp (< value 18446744073709551616)
+claim (= (fn main gather bytes at 8) value)
+by packed_word open
+
+== a wrong shift leaves the word open
+(package words)
+(spec main::gather ((s (Seq u8)) (at int) (n int)) u64 rec
+  (requires (&& (&& (<= 0 at) (&& (<= 0 n) (<= n 8))) (<= (+ at n) (len s))))
+  (decreases n)
+  (is (ite (== n 0) 0u64 (where (last$0 int) (- n 1)
+    (machine BitOr u64 (main::gather s at last$0) (machine ShlWrap u64 (machine Cast u64 (lift (at s (+ at last$0)))) (machine Cast u32 (* last$0 7))))))))
+--
+var bytes (List Int)
+var at Int
+var value Int
+hyp (all byte Int (-> (<= 0 byte) (-> (< byte (len bytes)) (& (<= 0 (get bytes byte)) (<= (get bytes byte) 255)))))
+hyp (all byte Int (-> (& (<= 0 byte) (< byte 8)) (= (get bytes (+ at byte)) (% (/ value (Makoto.pow2 (* byte 8))) 256))))
+hyp (<= 0 at)
+hyp (<= (+ at 8) (len bytes))
+hyp (<= 0 value)
+hyp (< value 18446744073709551616)
+claim (= (fn main gather bytes at 8) value)
+by packed_word open
+
+== a smaller domain leaves the word open
+(package words)
+(spec main::gather ((s (Seq u8)) (at int) (n int)) u64 rec
+  (requires (&& (&& (&& (<= 0 at) (&& (<= 0 n) (<= n 8))) (<= (+ at n) (len s))) (< n 8)))
+  (decreases n)
+  (is (ite (== n 0) 0u64 (where (last$0 int) (- n 1)
+    (machine BitOr u64 (main::gather s at last$0) (machine ShlWrap u64 (machine Cast u64 (lift (at s (+ at last$0)))) (machine Cast u32 (* last$0 8))))))))
+--
+var bytes (List Int)
+var at Int
+var value Int
+hyp (all byte Int (-> (<= 0 byte) (-> (< byte (len bytes)) (& (<= 0 (get bytes byte)) (<= (get bytes byte) 255)))))
+hyp (all byte Int (-> (& (<= 0 byte) (< byte 8)) (= (get bytes (+ at byte)) (% (/ value (Makoto.pow2 (* byte 8))) 256))))
+hyp (<= 0 at)
+hyp (<= (+ at 8) (len bytes))
+hyp (<= 0 value)
+hyp (< value 18446744073709551616)
+claim (= (fn main gather bytes at 8) value)
+by packed_word open
+; ---- frames/read_chain.rs
+
+== a path of reads needs the whole ranges and stores elsewhere
+(package p)
+--
+var list$1 (List Int)
+var list$2 (List Int)
+var list$3 (List Int)
+var index Int
+hyp (all index$2 Int (-> (& (<= 0 index$2) (< index$2 4)) (= (get list$1 index$2) (get list$2 index$2))))
+hyp (= index 3)
+hyp (all index$2 Int (-> (& (<= 0 index$2) (< index$2 4)) (= (get list$2 index$2) (get list$3 index$2))))
+claim (= (get (Makoto.Seq.update list$1 1 7) index) (get list$3 index))
+by read_chain yes
+no-hyp
+hyp (all index$2 Int (-> (& (<= 0 index$2) (< index$2 4)) (= (get list$2 index$2) (get list$3 index$2))))
+claim (= (get (Makoto.Seq.update list$1 3 7) index) (get list$3 index))
+by read_chain open
+no-hyp
+hyp (all index$2 Int (-> (& (<= 0 index$2) (< index$2 3)) (= (get list$2 index$2) (get list$3 index$2))))
+claim (= (get (Makoto.Seq.update list$1 1 7) index) (get list$3 index))
+by read_chain open
+no-hyp
+hyp (! (all index$2 Int (-> (& (<= 0 index$2) (< index$2 4)) (= (get list$2 index$2) (get list$3 index$2)))))
+claim (= (get (Makoto.Seq.update list$1 1 7) index) (get list$3 index))
+by read_chain open
+no-hyp
+
+== both sides of an unchanged interval stay
+--
+var list$1 (List Int)
+var list$2 (List Int)
+hyp (all index Int (-> (& (<= 0 index) (< index (len list$1))) (-> (| (< index 2) (<= 4 index)) (= (get list$2 index) (get list$1 index)))))
+claim (all index Int (-> (& (<= 0 index) (< index (len list$1))) (-> (| (< index 2) (<= 5 index)) (= (get (Makoto.Seq.update list$2 4 9) index) (get list$1 index)))))
+by read_chain yes
+claim (all index Int (-> (& (<= 0 index) (< index (len list$1))) (-> (| (< index 2) (<= 5 index)) (= (get (Makoto.Seq.update list$2 5 9) index) (get list$1 index)))))
+by read_chain no
+; ---- frames/recurrence.rs
+
+== the next value of a fold needs its domain and the last value
+(package folds)
+(spec main::step ((v int) (b int)) int (is (+ (+ v 1) b)))
+(spec main::fold ((s (Seq u8)) (a int) (n int)) int rec
+  (requires (&& (&& (<= 0 a) (<= a n)) (<= n (len s))))
+  (decreases (- n a))
+  (is (ite (== n a) 0 (main::step (main::fold s a (- n 1)) (lift (at s (- n 1)))))))
+--
+var s (List Int)
+var at Int
+var i Int
+var old Int
+hyp (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255)))))
+hyp (<= 0 at)
+hyp (<= at i)
+claim (= (fn main fold s at (+ i 1)) (+ (+ old 1) (get s i)))
+hyp (= (fn main fold s at i) old)
+hyp (< i (len s))
+by guarded_calculation yes
+no-hyp
+no-hyp
+hyp (= (fn main fold s at i) old)
+by guarded_calculation open
+no-hyp
+hyp (! (= (fn main fold s at i) old))
+hyp (< i (len s))
+by guarded_calculation open
+no-hyp
+no-hyp
+
+== another step of a fold gives another value
+(package folds)
+(spec main::step ((v int) (b int)) int (is (+ (+ v 2) b)))
+(spec main::fold ((s (Seq u8)) (a int) (n int)) int rec
+  (requires (&& (&& (<= 0 a) (<= a n)) (<= n (len s))))
+  (decreases (- n a))
+  (is (ite (== n a) 0 (main::step (main::fold s a (- n 1)) (lift (at s (- n 1)))))))
+--
+var s (List Int)
+var at Int
+var i Int
+var old Int
+hyp (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255)))))
+hyp (<= 0 at)
+hyp (<= at i)
+claim (= (fn main fold s at (+ i 1)) (+ (+ old 1) (get s i)))
+hyp (= (fn main fold s at i) old)
+hyp (< i (len s))
+by guarded_calculation open
+no-hyp
+no-hyp
+; ---- frames/transport.rs
+
+== every byte that a fold reads has to be the same
+(package slices)
+(spec main::fold ((s (Seq u8)) (a int) (b int)) int rec
+  (requires (&& (&& (<= 0 a) (<= a b)) (<= b (len s))))
+  (decreases (- b a))
+  (is (ite (== b a) 0 (+ (main::fold s a (- b 1)) (lift (at s (- b 1)))))))
+--
+var s (List Int)
+var r (List Int)
+var end Int
+call yes fold-shape (fn main fold)
+hyp (<= 1 end)
+hyp (<= end (len s))
+hyp (= (len s) (len r))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255)))))
+claim (= (fn main fold s 1 end) (fn main fold r 1 end))
+hyp (all j Int (-> (& (<= 1 j) (< j end)) (= (get s j) (get r j))))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len r)) (& (<= 0 (get r j)) (<= (get r j) 255)))))
+by call_footprint yes
+no-hyp
+no-hyp
+hyp (all j Int (-> (& (<= 2 j) (< j end)) (= (get s j) (get r j))))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len r)) (& (<= 0 (get r j)) (<= (get r j) 255)))))
+by call_footprint open
+no-hyp
+no-hyp
+hyp (all j Int (-> (& (<= 1 j) (< j end)) (= (get s j) (get r j))))
+by call_footprint open
+no-hyp
+
+== a fold that reads another byte has no range of reads
+(package slices)
+(spec main::fold ((s (Seq u8)) (a int) (b int)) int rec
+  (requires (&& (&& (<= 0 a) (<= a b)) (<= b (len s))))
+  (decreases (- b a))
+  (is (ite (== b a) 0 (+ (main::fold s a (- b 1)) (lift (at s 0))))))
+--
+var s (List Int)
+var r (List Int)
+var end Int
+call no fold-shape (fn main fold)
+hyp (<= 1 end)
+hyp (<= end (len s))
+hyp (= (len s) (len r))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255)))))
+claim (= (fn main fold s 1 end) (fn main fold r 1 end))
+hyp (all j Int (-> (& (<= 1 j) (< j end)) (= (get s j) (get r j))))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len r)) (& (<= 0 (get r j)) (<= (get r j) 255)))))
+by call_footprint open
+no-hyp
+no-hyp
+
+== a fold at another place needs every corresponding cell
+(package folds)
+(spec main::mix ((v int) (b int)) int (is (+ v b)))
+(spec main::fold ((s (Seq u8)) (a int) (b int)) int rec
+  (requires (&& (&& (<= 0 a) (<= a b)) (<= b (len s))))
+  (decreases (- b a))
+  (is (ite (== b a) 0 (main::mix (main::fold s a (- b 1)) (lift (at s (- b 1)))))))
+--
+var xs (List Int)
+var ys (List Int)
+var start Int
+gives fold-shape (fn main fold) 1
+hyp (all j Int (-> (<= 0 j) (-> (< j (len xs)) (& (<= 0 (get xs j)) (<= (get xs j) 255)))))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len ys)) (& (<= 0 (get ys j)) (<= (get ys j) 255)))))
+hyp (<= 7 (len xs))
+hyp (<= 2 (len ys))
+claim (= (fn main fold xs start (+ 5 2)) (fn main fold ys 0 2))
+hyp (= start 5)
+hyp (all j Int (-> (& (<= 0 j) (< j 2)) (= (get xs (+ 5 j)) (get ys j))))
+by call_footprint yes
+no-hyp
+no-hyp
+hyp (= start 5)
+hyp (all j Int (-> (& (<= 0 j) (< j 2)) (= (get xs (+ 6 j)) (get ys j))))
+by call_footprint open
+no-hyp
+no-hyp
+hyp (= start 4)
+hyp (all j Int (-> (& (<= 0 j) (< j 2)) (= (get xs (+ 5 j)) (get ys j))))
+by call_footprint open
+no-hyp
+no-hyp
+
+== a fold that uses its place cannot move
+(package folds)
+(spec main::mix ((v int) (b int)) int (is (+ v b)))
+(spec main::fold ((s (Seq u8)) (a int) (b int)) int rec
+  (requires (&& (&& (<= 0 a) (<= a b)) (<= b (len s))))
+  (decreases (- b a))
+  (is (ite (== b a) 0 (main::mix (main::fold s a (- b 1)) (+ (lift (at s (- b 1))) a)))))
+--
+var xs (List Int)
+var ys (List Int)
+var start Int
+gives fold-shape (fn main fold) 0
+hyp (all j Int (-> (<= 0 j) (-> (< j (len xs)) (& (<= 0 (get xs j)) (<= (get xs j) 255)))))
+hyp (all j Int (-> (<= 0 j) (-> (< j (len ys)) (& (<= 0 (get ys j)) (<= (get ys j) 255)))))
+hyp (<= 7 (len xs))
+hyp (<= 2 (len ys))
+claim (= (fn main fold xs start (+ 5 2)) (fn main fold ys 0 2))
+hyp (= start 5)
+hyp (all j Int (-> (& (<= 0 j) (< j 2)) (= (get xs (+ 5 j)) (get ys j))))
+by call_footprint open
+no-hyp
+no-hyp
+; ---- frames/transport/value.rs
+
+== a stored byte keeps only reads elsewhere of a call with a known value
+(package word)
+(spec main::word ((s (Seq u8)) (at int) (n int)) int rec
+  (requires (&& (&& (<= 0 at) (<= 0 n)) (<= (+ at n) (len s))))
+  (decreases n)
+  (is (ite (== n 0) 0 (+ (lift (at s at)) (* 256 (main::word s (+ at 1) (- n 1)))))))
+--
+var s (List Int)
+hyp (= (len s) 2)
+hyp (& (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255))))) (& (all j Int (-> (<= 0 j) (-> (< j (len (Makoto.Seq.update s 1 42))) (& (<= 0 (get (Makoto.Seq.update s 1 42) j)) (<= (get (Makoto.Seq.update s 1 42) j) 255))))) (= (fn main word s 0 1) 7)))
+claim (= (fn main word (Makoto.Seq.update s 1 42) 0 1) 7)
+by checked_call_value yes
+no-hyp
+hyp (& (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255))))) (& (all j Int (-> (<= 0 j) (-> (< j (len (Makoto.Seq.update s 0 42))) (& (<= 0 (get (Makoto.Seq.update s 0 42) j)) (<= (get (Makoto.Seq.update s 0 42) j) 255))))) (= (fn main word s 0 1) 7)))
+claim (= (fn main word (Makoto.Seq.update s 0 42) 0 1) 7)
+by checked_call_value open
+no-hyp
+hyp (& (all j Int (-> (<= 0 j) (-> (< j (len s)) (& (<= 0 (get s j)) (<= (get s j) 255))))) (& (all j Int (-> (<= 0 j) (-> (< j (len (Makoto.Seq.update s 1 42))) (& (<= 0 (get (Makoto.Seq.update s 1 42) j)) (<= (get (Makoto.Seq.update s 1 42) j) 255))))) (-> False (= (fn main word s 0 1) 7))))
+claim (= (fn main word (Makoto.Seq.update s 1 42) 0 1) 7)
+by checked_call_value open
+no-hyp

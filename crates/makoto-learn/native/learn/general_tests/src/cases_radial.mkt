@@ -1,0 +1,175 @@
+use cases_draw::{below, broken, next, signed};
+use cases_search::search_text;
+use learn_config::{Architecture, Config, Objective};
+use learn_failure::{hushed, put};
+use learn_sample::{Bounds, Sample};
+
+/// The ranges of one radial case. Most get two features.
+fn boxes(state: &mut u64) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let k = below(&mut state, 16);
+    let cols: u64 = if k == 0 { 1 } else if k == 1 { 3 } else { 2 };
+    let mut inputs: Vec<Bounds> = vec_new();
+    for i in 0..cols {
+        let min = signed(&mut state, 40);
+        let w = below(&mut state, 40);
+        let common: i64 = match w % 9 {
+            0 => 1,
+            1 => 7,
+            2 => 11,
+            3 => 15,
+            4 => 15,
+            5 => 30,
+            6 => 30,
+            7 => 63,
+            _ => 255,
+        };
+        let width: i64 = if w == 39 { 256 } else { common };
+        put(&mut inputs, Bounds { min: min, max: min + width })?;
+    }
+    Ok(inputs)
+}
+
+fn cells(state: &mut u64, inputs: &[Bounds]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut x: Vec<i64> = vec_new();
+    for i in 0..inputs.len() {
+        let b = inputs[i];
+        if b.min < -1000 || b.max > 1000 || b.max < b.min {
+            return Err(broken());
+        }
+        let v = below(&mut state, (b.max - b.min + 1) as u64);
+        put(&mut x, b.min + ((v % 65536) as i64))?;
+    }
+    Ok(x)
+}
+
+/// `v` to an even power up to 6.
+fn power(v: i64, degree: u64) -> i64 {
+    let s: i64 = v *% v;
+    if degree == 2 { s } else if degree == 4 { s *% s } else { s *% s *% s }
+}
+
+/// The parameters of a case: its kind, a center, a degree and the inclusive ends of the rings.
+struct Rings {
+    kind: u64,
+    center: [i64; 2],
+    degree: u64,
+    ends: Vec<i64>,
+}
+
+/// The label of a point among rings of an even power distance. Kind 0 gives noise, kind 1 has
+/// more labels than a radial function can have, and kind 2 has one wrong label in twenty.
+fn ring(rings: &Rings, x: &[i64], noise: u64) -> i64 {
+    if x.len() == 0 {
+        return 0;
+    }
+    let dx: i64 = x[0] -% rings.center[0];
+    let dy: i64 = x[x.len() - 1] -% rings.center[1];
+    let u: i64 = power(dx, rings.degree) +% power(dy, rings.degree);
+    let mut class: i64 = 0;
+    if rings.kind == 0 {
+        class = (noise % 2) as i64;
+    } else if rings.kind == 1 {
+        class = (if dx < 0 { 0i64 -% dx } else { dx }) % 9;
+    } else if rings.kind == 2 && noise % 20 == 0 {
+        class = 6;
+    } else {
+        for i in 0..rings.ends.len() {
+            if u > power(rings.ends[i], rings.degree) {
+                class = class +% 1;
+            }
+        }
+    }
+    match class {
+        0 => -2,
+        1 => 3,
+        2 => 5,
+        3 => -2,
+        4 => 9,
+        5 => 0,
+        6 => -7,
+        7 => 1,
+        _ => 4,
+    }
+}
+
+/// `offset` moved into the range by a multiple of its width.
+fn placed(offset: u64, b: Bounds) -> Result<i64, Failure> {
+    if b.min < -1000 || b.max > 1000 || b.max < b.min || offset > 1000 {
+        return Err(broken());
+    }
+    Ok(b.min + (offset as i64) % (b.max - b.min + 1))
+}
+
+fn rings(state: &mut u64, inputs: &[Bounds]) -> Result<Rings, Failure>
+    uses alloc
+{
+    if inputs.len() == 0 {
+        return Err(broken());
+    }
+    let kind = below(&mut state, 12);
+    let h = below(&mut state, 80);
+    let k = below(&mut state, 80);
+    let x = placed(h, inputs[0])?;
+    let y = placed(k, inputs[inputs.len() - 1])?;
+    let p = below(&mut state, 3);
+    let count = below(&mut state, 7);
+    let s = below(&mut state, 3);
+    let step: u64 = if s == 0 { 3 } else if s == 1 { 6 } else { 20 };
+    let mut ends: Vec<i64> = vec_new();
+    let mut at: i64 = 0;
+    for i in 0..count {
+        put(&mut ends, at)?;
+        let more = below(&mut state, step);
+        at = at +% 1 +% ((more % 100) as i64);
+    }
+    Ok(Rings { kind: kind, center: [x, y], degree: 2 * p + 2, ends: ends })
+}
+
+fn searched(out: &mut Buffer, state: &mut u64, count: u64, most: u64) -> Result<(), Failure>
+    uses alloc
+    requires most > 0
+{
+    for i in 0..count {
+        let inputs = boxes(&mut state)?;
+        let shape = rings(&mut state, &inputs)?;
+        let fewer = below(&mut state, most);
+        let mut rows: Vec<Sample> = vec_new();
+        for j in 0..fewer + 1 {
+            let x = cells(&mut state, &inputs)?;
+            let noise = next(&mut state);
+            let y = ring(&shape, &x, noise);
+            put(&mut rows, Sample { x: x, y: y })?;
+        }
+        let o = below(&mut state, 3);
+        let e = below(&mut state, 3);
+        let config = Config {
+            architecture: Architecture::Radial,
+            objective: match o {
+                0 => Objective::Latency,
+                1 => Objective::Accuracy,
+                _ => Objective::Size,
+            },
+            max_error: match e {
+                0 => 0,
+                1 => 5,
+                _ => u32::MAX,
+            },
+        };
+        out.text("radial ");
+        out.uint(i);
+        search_text(&mut out, &rows, &inputs, Bounds { min: -7, max: 9 }, config);
+    }
+    Ok(())
+}
+
+pub fn radials(out: &mut Buffer, state: &mut u64, count: u64, most: u64) -> Result<(), Failure> {
+    let done = searched(&mut out, &mut state, count, most);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}

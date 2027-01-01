@@ -1,0 +1,190 @@
+// Two sets of twenty unoriented faces on labels 0..11. Each line is
+// three increasing labels, with single spaces and a final LF.
+fn byte()->usize uses io {
+    match read_byte(){
+        Some(b)=>b as usize,
+        None=>256usize,
+    }
+}
+fn label(end:usize)->usize uses io {
+    let a=byte();
+    if a<48 || a>57 {return 12;}
+    let b=byte();
+    if b==end {return a-48;}
+    if a!=49 || b<48 || b>49 || byte()!=end {return 12;}
+    10usize+(b-48)
+}
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(mask:usize)->usize {
+    let mut s=mask;
+    let mut total=0usize;
+    while s!=0 {s=s&(s-1);total+=1;}
+    total
+}
+fn connected(g:&[usize],vertices:usize)->bool {
+    if vertices==0 {return false;}
+    let mut seen=vertices^(vertices&(vertices-1));
+    while true {
+        let prior=seen;
+        for i in 0usize..12 {
+            if (seen&bit(i))!=0 {seen=seen|(g[i]&vertices);}
+        }
+        if seen==prior {return seen==vertices;}
+    }
+    false
+}
+// Opposite edges in the triangles at v form its link. A single cycle
+// at each vertex and two faces at each edge give a closed surface.
+// Connectedness and Euler characteristic two then identify the sphere.
+fn sphere(faces:&[usize],adj:&mut [usize])->bool {
+    if faces.len()!=60 {return false;}
+    let mut link=[0usize;144];
+    for v in 0usize..12 {adj[v]=0;}
+    for f in 0usize..20 {
+        let start=3*f;
+        if faces[start]>=faces[start+1] || faces[start+1]>=faces[start+2] || faces[start+2]>=12 {return false;}
+        for j in 0usize..3 {
+            let v=faces[start+j];
+            let x=faces[start+(j+1)%3];
+            let y=faces[start+(j+2)%3];
+            // A second copy of this link edge repeats the whole face.
+            if (link[12*v+x]&bit(y))!=0 {return false;}
+            link[12*v+x]=link[12*v+x]|bit(y);
+            link[12*v+y]=link[12*v+y]|bit(x);
+            adj[v]=adj[v]|bit(x)|bit(y);
+        }
+    }
+    let mut edges=0usize;
+    for v in 0usize..12 {
+        if (adj[v]&bit(v))!=0 || size(adj[v])<3 {return false;}
+        for w in 0usize..12 {
+            let present=(adj[v]&bit(w))!=0;
+            if present!=((adj[w]&bit(v))!=0) {return false;}
+            if present && v<w {edges+=1;}
+            let expected=if present {2usize} else {0usize};
+            if size(link[12*v+w])!=expected {return false;}
+        }
+        if !connected(&link[12*v..12*v+12],adj[v]) {return false;}
+    }
+    12usize+faces.len()/3==edges+2 && connected(&adj,4095)
+}
+// Argument order i<j. Vertex 5 misses precisely 0 and 6.
+fn required(i:usize,j:usize)->bool {
+    if j==5 {return i!=0;}
+    if i==5 {return j!=6;}
+    if j>=6 {return true;}
+    j==i+1 || (i==0 && j==4)
+}
+fn exact(red:&[usize],blue:&[usize],g:&mut [usize])->bool {
+    let mut edges=0usize;
+    for i in 0usize..12 {
+        g[i]=red[i]|blue[i];
+        for j in i+1..12 {
+            let duplicate=(red[i]&blue[i]&bit(j))!=0;
+            if duplicate!=(i==0 && j==6) {return false;}
+            let present=(g[i]&bit(j))!=0;
+            if present!=required(i,j) {return false;}
+            if present {edges+=1;}
+        }
+    }
+    // Removing the shared edge from red leaves the same union.
+    edges==59
+}
+fn lower(g:&[usize])->bool {
+    // The six-clique uses six colors unavailable on the whole rim.
+    for i in 6usize..12 {
+        for j in 0usize..i {
+            if j!=5 && (g[i]&bit(j))==0 {return false;}
+        }
+    }
+    // Test each putative two-color assignment to the remaining rim.
+    for colors in 0usize..32 {
+        let mut conflict=false;
+        for i in 0usize..5 {
+            let j=(i+1)%5;
+            if (g[i]&bit(j))!=0 && ((colors&bit(i))==0)==((colors&bit(j))==0) {conflict=true;}
+        }
+        if !conflict {return false;}
+    }
+    true
+}
+fn proper(g:&[usize],colors:&[usize])->bool {
+    for i in 0usize..12 {
+        if colors[i]>=9 {return false;}
+        for j in i+1..12 {
+            if (g[i]&bit(j))!=0 && colors[i]==colors[j] {return false;}
+        }
+    }
+    true
+}
+fn check()->bool uses io {
+    let mut faces=[0usize;120];
+    for i in 0usize..120 {
+        let end=if i%3==2 {10usize} else {32usize};
+        let n=label(end);
+        if n>=12 {return false;}
+        faces[i]=n;
+    }
+    if byte()!=256 {return false;}
+    let mut red=[0usize;12];
+    let mut blue=[0usize;12];
+    let mut g=[0usize;12];
+    let colors=[0usize,1,0,1,2,3,3,4,5,6,7,8];
+    sphere(&faces[0..60],&mut red) && sphere(&faces[60..120],&mut blue)
+        && exact(&red,&blue,&mut g) && lower(&g) && proper(&g,&colors)
+}
+fn main()->u8 uses io {
+    if !check() {print_str("invalid decomposition");println();return 1;}
+    print_str("spheres=2 edges=59 shared=0-6 colors=9");println();
+    0
+}
+#[test]
+fn surface_controls(){
+    // Bipyramid over a decagon, independent of the target decomposition.
+    let mut faces=[0usize;60];
+    let mut g=[0usize;12];
+    for i in 0usize..10 {
+        let first=if i==9 {0usize} else {i};
+        let last=if i==9 {9usize} else {i+1};
+        for j in 0usize..2 {
+            let n=6*i+3*j;
+            faces[n]=first;faces[n+1]=last;faces[n+2]=10+j;
+        }
+    }
+    assert sphere(&faces,&mut g);
+    assert !sphere(&faces[0..57],&mut g);
+    faces[2]=11;
+    assert !sphere(&faces,&mut g);
+    faces[2]=12;
+    assert !sphere(&faces,&mut g);
+    faces[2]=10;faces[1]=2;
+    assert !sphere(&faces,&mut g);
+    // Two triangles alone do not make one connected cycle.
+    let cycles=[6usize,5,3,48,40,24,0,0,0,0,0,0];
+    assert connected(&cycles,7) && !connected(&cycles,63);
+}
+#[test]
+fn graph_controls(){
+    // Test graph and color checks in isolation from the surface check.
+    let mut red=[0usize;12];
+    let mut blue=[0usize;12];
+    let mut g=[0usize;12];
+    for i in 0usize..12 {
+        for j in i+1..12 {
+            if required(i,j) {red[i]=red[i]|bit(j);red[j]=red[j]|bit(i);}
+        }
+    }
+    assert !exact(&red,&blue,&mut g);
+    blue[0]=bit(6);blue[6]=bit(0);
+    assert exact(&red,&blue,&mut g) && lower(&g);
+    let mut colors=[0usize,1,0,1,2,3,3,4,5,6,7,8];
+    assert proper(&g,&colors);
+    colors[5]=4;
+    assert !proper(&g,&colors);
+    g[0]=g[0]^bit(1);g[1]=g[1]^bit(0);
+    assert !lower(&g);
+    blue[0]=blue[0]|bit(1);blue[1]=bit(0);
+    assert !exact(&red,&blue,&mut g);
+    blue[0]=bit(6)|bit(5);blue[1]=0;blue[5]=bit(0);
+    assert !exact(&red,&blue,&mut g);
+}

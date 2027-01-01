@@ -1,0 +1,263 @@
+use cmd_bench::{Build, measure, prepare, retune};
+use cmd_claim::{Proved, prove};
+use cmd_host::{Class, finish, publish, refuse};
+use cmd_paired::{Candidate, Choice, put_rule, select};
+use cmd_value::{put_key, put_list, put_map, put_text, put_uint};
+use learn_failure::{Failure, hushed, plain, put};
+use learn_minimize::{IndexObjective, minimize_pool};
+use learn_minimize_block_model::Observation;
+use ml_buffer::Buffer;
+use ml_float_format::{fixed, python};
+
+/// The thresholds that are tried. 0 is the default of the compiler, which is measured first.
+const UNROLL: [u64; 4] = [0, 800, 1600, 2000];
+const INLINE: [u64; 4] = [0, 2000, 6000, 10000];
+/// The number of settings that are tried.
+const TRIALS: usize = 6;
+
+/// The search for settings, as the objective of the minimizer.
+struct Tuning {
+    /// The libraries with code of their own.
+    pool: Vec<Candidate>,
+    /// The settings that were tried so far.
+    attempts: usize,
+    tie_rows: u64,
+}
+
+/// The library for the settings in row `index`, or the reason why the host has none.
+fn library(t: &mut Tuning, index: usize) -> Result<Result<Build, Vec<u8>>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    if t.attempts == 0 {
+        let first = prepare(&mut t.tie_rows);
+        return first;
+    }
+    retune(UNROLL[index / 4 % 4], INLINE[index % 4])
+}
+
+/// The time at the screening, as bits. A library with the code of an earlier one takes its time.
+fn screen(t: &mut Tuning, build: Build) -> Result<u64, Failure>
+    uses io, alloc
+{
+    for i in 0..t.pool.len() {
+        if t.pool[i].build == build.representative {
+            return Ok(t.pool[i].score);
+        }
+    }
+    let timed = match measure(build.number) {
+        Ok(a) => a,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let score = match timed {
+        Ok(t) => t.p05,
+        Err(reason) => {
+            return Err(Failure { kind: Error::Domain, text: reason });
+        }
+    };
+    let candidate = Candidate {
+        attempt: t.attempts,
+        build: build.number,
+        score: score,
+        speedup: f64_to_bits(1.0),
+    };
+    put(&mut t.pool, candidate)?;
+    Ok(score)
+}
+
+/// A time in millionths of a nanosecond, to the nearest one and at least 1.
+fn cost(ns: u64) -> u128 {
+    let x = f64_from_bits(ns) * 1000000.0;
+    let whole = f64_trunc(x);
+    let near = if x - whole >= 0.5 { whole + 1.0 } else { whole };
+    let n = near as% u128;
+    if n == 0 { 1 } else { n }
+}
+
+fn attempt(t: &mut Tuning, index: usize) -> Result<u128, Failure>
+    uses io, alloc
+{
+    let answer = library(&mut t, index);
+    let made = match answer {
+        Ok(a) => a,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let build = match made {
+        Ok(b) => b,
+        Err(reason) => {
+            return Err(Failure { kind: Error::Domain, text: reason });
+        }
+    };
+    let score = screen(&mut t, build)?;
+    if t.attempts < TRIALS {
+        t.attempts += 1;
+    }
+    Ok(cost(score))
+}
+
+impl IndexObjective for Tuning {
+    fn measure(&mut self, index: usize) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        let done = attempt(&mut self, index);
+        match done {
+            Ok(n) => Ok(n),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Tuning::measure(
+    Tuning { pool: [], attempts: 0, tie_rows: 0 } => Tuning { pool: [], attempts: 0, tie_rows: 0 },
+    0,
+) == Err(Failure { kind: Error::Io(-5), text: [] });
+example Tuning::measure(
+    Tuning { pool: [], attempts: 0, tie_rows: 0 } => Tuning { pool: [], attempts: 0, tie_rows: 0 },
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+pub fn tune(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error> {
+    let done = command(&args, r, &path);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+/// Every pair of thresholds, the unrolling first.
+fn settings() -> Result<Vec<Vec<u128>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u128>> = vec_new();
+    for i in 0..UNROLL.len() {
+        for j in 0..INLINE.len() {
+            let mut row: Vec<u128> = vec_new();
+            put(&mut row, UNROLL[i] as u128)?;
+            put(&mut row, INLINE[j] as u128)?;
+            put(&mut rows, row)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn command(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let proved = prove()?;
+    let sentence = match proved {
+        Proved::Sentence(s) => s,
+        Proved::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let made = settings();
+    let rows = match made {
+        Ok(v) => v,
+        Err(f) => {
+            return Err(f.kind);
+        }
+    };
+    let mut t = Tuning { pool: vec_new(), attempts: 0, tie_rows: 0 };
+    let searched = minimize_pool(&rows, TRIALS, None, &mut t);
+    let found = match searched {
+        Ok(m) => m,
+        Err(f) => {
+            // Without a reason of the host the conversation itself has failed.
+            if f.text.len() == 0 {
+                return Err(f.kind);
+            }
+            refuse(&f.text)?;
+            return finish(Class::Failure);
+        }
+    };
+    let selected = select(&t.pool, t.tie_rows, false)?;
+    let choice = match selected {
+        Ok(c) => c,
+        Err(reason) => {
+            refuse(&reason)?;
+            return finish(Class::Failure);
+        }
+    };
+    let text = describe(&args, r, &path, &sentence, &found.model.observations, &choice)?;
+    let report = report(&choice, t.tie_rows)?;
+    let stopped = publish(0, &report, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+fn describe(
+    args: &[Vec<u8>],
+    r: Request,
+    path: &[u8],
+    sentence: &[u8],
+    tried: &[Observation],
+    c: &Choice,
+) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_argument(&args, r.item, &mut b);
+    b.text(" → ");
+    put_argument(&args, r.target, &mut b);
+    b.text(". ");
+    b.text(&sentence);
+    b.text("\nChecked package and learn.json written to ");
+    b.text(&path);
+    b.text("\nSelected native settings [");
+    if c.attempt < tried.len() && tried[c.attempt].input.len() == 2 {
+        b.uint(tried[c.attempt].input[0] as% u64);
+        b.byte(44);
+        b.uint(tried[c.attempt].input[1] as% u64);
+    }
+    b.text("] (attempt ");
+    b.uint(c.attempt as u64);
+    b.text("). Paired ratio ");
+    let style = python();
+    fixed(&mut b, c.speedup, 4, &style);
+    b.text("×. See latency.json.\n");
+    b.finish()
+}
+
+/// The part of `latency.json` that says how the settings were searched. The host adds the
+/// attempts with their times.
+fn report(c: &Choice, tie_rows: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 6);
+    put_key(&mut b, "axes");
+    put_list(&mut b, 2);
+    put_text(&mut b, "unroll-threshold");
+    put_text(&mut b, "inline-threshold");
+    put_key(&mut b, "objective");
+    put_text(&mut b, "median paired teacher_ns / candidate_ns over all confirmation pairs");
+    put_key(&mut b, "pool_size");
+    put_uint(&mut b, 16);
+    put_key(&mut b, "search");
+    put_text(&mut b, "minimize_pool");
+    put_key(&mut b, "selected_attempt");
+    put_uint(&mut b, c.attempt as u64);
+    put_key(&mut b, "selection_rule");
+    put_rule(&mut b, &c, tie_rows);
+    b.finish()
+}

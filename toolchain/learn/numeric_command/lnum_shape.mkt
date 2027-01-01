@@ -1,0 +1,238 @@
+// The scalar coordinates of a teacher and its target: ranges for fitting and
+// source text for the new body.
+//
+// Interface
+//   check(p, teacher, target, problem)      whether both have one signature
+//        without preconditions, and only values and shared references
+//   read(p, teacher, target, encoded, s, problem)     the coordinates of the
+//        target. With `encoded` the inputs are features, which the caller
+//        adds with `input`
+//   input(s, low, high)       one more feature
+//   bounds(s, output) -> Box  the ranges for the search of one output
+//   expressions(p, target, names) -> List   an i64 for each input
+//   answer(p, target, leaves) -> Vec<u8>    the result from an i64 for each
+//        output
+//
+// The types have the codes of leval_types, which has the same order of
+// coordinates in leval_layout.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use model::bits;
+use model::signed;
+use write::Box;
+
+const MOST_INPUTS: usize = 16;
+const MOST_OUTPUTS: usize = 8;
+// A type and 32 levels below it.
+const LEVELS: usize = 33;
+
+pub struct Shape {
+    // Empty when the inputs are features.
+    pub inputs: Vec<u64>,
+    pub outputs: Vec<u64>,
+    // The ends of the inputs by their bits.
+    pub lows: Vec<u64>,
+    pub highs: Vec<u64>,
+    // fn(u16) -> u8 with its input by value.
+    pub channel: bool
+}
+
+pub fn shape() -> Shape uses alloc { Shape { inputs: vec_new(), outputs: vec_new(), lows: vec_new(), highs: vec_new(), channel: false } }
+
+pub fn features(s: &Shape) -> usize { s.lows.len() }
+
+pub fn low(ty: u64) -> i64 { if ty == leval_types::BOOL { 0 } else { core_types::int_min(ty) as i64 } }
+pub fn high(ty: u64) -> i64 { if ty == leval_types::BOOL { 1 } else { core_types::int_max(ty) as i64 } }
+
+pub fn input(s: &mut Shape, low: i64, high: i64) uses alloc {
+    append(&mut s.lows,bits(low));
+    append(&mut s.highs,bits(high));
+}
+
+pub fn bounds(s: &Shape, output: usize) -> Box {
+    let mut b = Box { count: s.lows.len(), lows: [0i64; 16], highs: [0i64; 16], low: low(s.outputs[output]), high: high(s.outputs[output]) };
+    for j in 0usize..s.lows.len() { b.lows[j] = signed(s.lows[j]); b.highs[j] = signed(s.highs[j]); }
+    b
+}
+
+fn refuse(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+pub fn check(p: &Image, teacher: usize, target: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let count = lmin_shape::arity(&p,target);
+    if lmin_shape::guarded(&p,teacher) || lmin_shape::guarded(&p,target) {
+        return refuse(&mut problem,b"general learning needs functions without preconditions");
+    }
+    if count != lmin_shape::arity(&p,teacher) || !core_types::same_type(&p,lmin_shape::output(&p,teacher),lmin_shape::output(&p,target)) {
+        return refuse(&mut problem,b"learning needs matching parameter and result types");
+    }
+    if count == 0 { return refuse(&mut problem,b"learning needs at least one input"); }
+    let mut writes = false;
+    for i in 0usize..count {
+        let mode = lmin_shape::mode(&p,target,i);
+        if mode != lmin_shape::mode(&p,teacher,i) || !core_types::same_type(&p,lmin_shape::parameter(&p,teacher,i),lmin_shape::parameter(&p,target,i)) {
+            return refuse(&mut problem,b"learning needs matching parameter types and modes");
+        }
+        if mode == core_ids::PARAMMODE_GHOST { return refuse(&mut problem,b"learning requires executable parameters"); }
+        if mode != core_ids::PARAMMODE_VALUE && mode != core_ids::PARAMMODE_REF { writes = true; }
+    }
+    if !writes { return true; }
+    refuse(&mut problem,b"learning accepts only values and shared references in this mode. For mutable transitions use learn --synthesize with --equivalence full-state or --equivalence lean-full-state")
+}
+
+// The code of a scalar that fits, or NONE.
+fn scalar(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) == core_ids::TY_BOOL { return leval_types::BOOL; }
+    if tag(&p,ty) != core_ids::TY_INT || core_types::int_bits(payload(&p,ty)) > 32 { return leval_types::NONE; }
+    payload(&p,ty)
+}
+
+// Stop before an oversized type is unfolded.
+fn unfold(p: &Image, ty: u64, most: usize, types: &mut Vec<u64>, problem: &mut Vec<u8>, left: usize) -> bool uses alloc decreases left {
+    if types.len() >= most { return refuse(&mut problem,b"learning supports at most 16 input and 8 result coordinates"); }
+    if left == 0 { return refuse(&mut problem,b"learning supports up to 32 levels of nesting"); }
+    let one = scalar(&p,ty);
+    if one != leval_types::NONE { append(&mut types,one); return true; }
+    if tag(&p,ty) == core_ids::TY_ARRAY && core_types::ty_ordinal(&p,ty) != 0 {
+        let inner = core_types::ty_child(&p,ty);
+        for i in 0u64..core_types::ty_ordinal(&p,ty) {
+            if !unfold(&p,inner,most,&mut types,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    if tag(&p,ty) == core_ids::TY_STRUCT {
+        let s = payload(&p,core_types::type_def(&p,payload(&p,ty)));
+        let list = get(&p,s,core_ids::STRUCTDEF_FIELDS);
+        if get(&p,s,core_ids::STRUCTDEF_COPY) == 0 || get(&p,s,core_ids::STRUCTDEF_LINEAR) != 0
+            || get(&p,s,core_ids::STRUCTDEF_ORIGIN) != 0 || len(&p,list) == 0 {
+            put(&mut problem,b"learning requires a nonempty named Copy struct, got ");
+            core_types::put_name(&p,get(&p,s,core_ids::STRUCTDEF_NAME),&mut problem);
+            return false;
+        }
+        for i in 0usize..len(&p,list) {
+            if !unfold(&p,int_types::field_type(&p,list,i),most,&mut types,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    put(&mut problem,b"unsupported type ");
+    lmin_shape::describe(&p,ty,&mut problem,1024);
+    refuse(&mut problem,b", expected bool, an 8/16/32-bit integer, a nonempty fixed array or a Copy struct")
+}
+
+pub fn read(p: &Image, teacher: usize, target: usize, encoded: bool, s: &mut Shape, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !check(&p,teacher,target,&mut problem) { return false; }
+    let count = lmin_shape::arity(&p,target);
+    if !encoded {
+        for i in 0usize..count {
+            if !unfold(&p,lmin_shape::parameter(&p,target,i),MOST_INPUTS,&mut s.inputs,&mut problem,LEVELS) { return false; }
+        }
+        for i in 0usize..s.inputs.len() {
+            append(&mut s.lows,bits(low(s.inputs[i])));
+            append(&mut s.highs,bits(high(s.inputs[i])));
+        }
+    }
+    if !unfold(&p,lmin_shape::output(&p,target),MOST_OUTPUTS,&mut s.outputs,&mut problem,LEVELS) { return false; }
+    s.channel = count == 1 && lmin_shape::mode(&p,target,0) == core_ids::PARAMMODE_VALUE
+        && core_types::is_int(&p,lmin_shape::parameter(&p,target,0),core_ids::INTTY_U16)
+        && core_types::is_int(&p,lmin_shape::output(&p,target),core_ids::INTTY_U8);
+    true
+}
+
+// ---- Source text --------------------------------------------------------------
+
+fn name_of(p: &Image, id: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_text(&p,id,&mut out);
+    out
+}
+
+fn field_name(p: &Image, list: u64, i: usize) -> Vec<u8> uses alloc { name_of(&p,get(&p,item(&p,list,i),core_ids::FIELDDEF_NAME)) }
+
+fn spread(p: &Image, ty: u64, path: &[u8], out: &mut List, left: usize) uses alloc decreases left {
+    if left == 0 { return; }
+    let one = scalar(&p,ty);
+    if one != leval_types::NONE {
+        let truth = fill(b"(if {} { 1i64 } else { 0i64 })",&path,b"",b"");
+        let words = fill(b"({} as i64)",&path,b"",b"");
+        if one == leval_types::BOOL { cert_text::push(&mut out,&truth); } else { cert_text::push(&mut out,&words); }
+        return;
+    }
+    if tag(&p,ty) == core_ids::TY_ARRAY {
+        for i in 0u64..core_types::ty_ordinal(&p,ty) {
+            let mut place: Vec<u8> = vec_new();
+            cert_text::number(&mut place,i);
+            let inner = fill(b"{}[{}]",&path,&place,b"");
+            spread(&p,core_types::ty_child(&p,ty),&inner,&mut out,left-1);
+        }
+        return;
+    }
+    let list = int_types::struct_fields(&p,payload(&p,ty));
+    for i in 0usize..len(&p,list) {
+        let name = field_name(&p,list,i);
+        let inner = fill(b"{}.{}",&path,&name,b"");
+        spread(&p,int_types::field_type(&p,list,i),&inner,&mut out,left-1);
+    }
+}
+
+pub fn expressions(p: &Image, target: usize, names: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..lmin_shape::arity(&p,target) {
+        let name = cert_text::entry(&names,i);
+        spread(&p,lmin_shape::parameter(&p,target,i),&name,&mut out,LEVELS);
+    }
+    out
+}
+
+fn build(p: &Image, ty: u64, module: u64, leaves: &List, next: &mut usize, out: &mut Vec<u8>, left: usize) uses alloc decreases left {
+    if left == 0 { return; }
+    let one = scalar(&p,ty);
+    if one != leval_types::NONE {
+        let leaf = cert_text::entry(&leaves,next);
+        next += 1;
+        cert_text::byte(&mut out,40);
+        put(&mut out,&leaf);
+        if one == leval_types::BOOL { put(&mut out,b") != 0"); return; }
+        put(&mut out,b") as ");
+        core_types::int_name(one,&mut out);
+        return;
+    }
+    if tag(&p,ty) == core_ids::TY_ARRAY {
+        cert_text::byte(&mut out,91);
+        for i in 0u64..core_types::ty_ordinal(&p,ty) {
+            if i > 0 { put(&mut out,b", "); }
+            build(&p,core_types::ty_child(&p,ty),module,&leaves,&mut next,&mut out,left-1);
+        }
+        cert_text::byte(&mut out,93);
+        return;
+    }
+    // A type of another module keeps its path.
+    let name = core_types::type_name(&p,payload(&p,ty));
+    if get(&p,name,core_ids::QNAME_MODULE) == module { core_types::put_text(&p,get(&p,name,core_ids::QNAME_NAME),&mut out); }
+    else { core_types::put_name(&p,name,&mut out); }
+    put(&mut out,b" { ");
+    let list = int_types::struct_fields(&p,payload(&p,ty));
+    for i in 0usize..len(&p,list) {
+        if i > 0 { put(&mut out,b", "); }
+        let field = field_name(&p,list,i);
+        put(&mut out,&field);
+        put(&mut out,b": ");
+        build(&p,int_types::field_type(&p,list,i),module,&leaves,&mut next,&mut out,left-1);
+    }
+    put(&mut out,b" }");
+}
+
+pub fn answer(p: &Image, target: usize, leaves: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),target);
+    let module = get(&p,get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE);
+    let mut next = 0usize;
+    build(&p,lmin_shape::output(&p,target),module,&leaves,&mut next,&mut out,LEVELS);
+    out
+}

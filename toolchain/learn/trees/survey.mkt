@@ -1,0 +1,123 @@
+// Independent partition search for a depth-two tree on eight ordered
+// inputs. Each pass adds up to one constant leaf. Visit starts in reverse
+// so that newly reached endpoints cannot be reused in the same pass.
+fn feasible(y: &[u8], error: usize) -> bool {
+    assert y.len() == 8 && error <= 255;
+    let mut reached = [false;9];
+    reached[0] = true;
+    for leaves in 0usize..4 {
+        for k in 0usize..8 {
+            let first = 7-k;
+            if !reached[first] { continue; }
+            let mut low = y[first] as usize;
+            let mut high = low;
+            for j in first..8 {
+                let v = y[j] as usize;
+                if v < low { low = v; }
+                if v > high { high = v; }
+                if high-low > 2*error { break; }
+                reached[j+1] = true;
+            }
+        }
+        if reached[8] { return true; }
+    }
+    false
+}
+
+fn labels(code: usize, y: &mut [u8]) {
+    for i in 0usize..8 { y[i] = ((code >> ((2*i) as u32)) & 3) as u8; }
+}
+
+// The half-open range lets focused runs accumulate into the same counts.
+pub fn tables(start: usize, end: usize, counts: &mut [usize]) {
+    assert start <= end && end <= 65536 && counts.len() == 8;
+    let x = [0u8,1,2,3,4,5,6,7];
+    let mut y = [0u8;8];
+    for code in start..end {
+        labels(code,&mut y);
+        let possible = feasible(&y,1);
+        assert ranking::record(&x,&y,1,255,1,possible,&mut counts);
+    }
+}
+
+// Three cuts on the byte axis give four constant intervals.
+fn bands(counts: &mut [usize]) {
+    let mut x = [0u8;256];
+    let mut y = [0u8;256];
+    for i in 0usize..256 { x[i] = i as u8; }
+    for a in 1usize..16 {
+        for b in (a+1)..16 {
+            for c in (b+1)..16 {
+                for i in 0usize..256 {
+                    y[i] = if i < 16*a { 0u8 } else if i < 16*b { 1u8 }
+                           else if i < 16*c { 2u8 } else { 3u8 };
+                }
+                assert ranking::record(&x,&y,1,255,0,true,&mut counts);
+            }
+        }
+    }
+}
+
+// Every pair has a depth-two witness. Split on a, then on b in both
+// children. The seven remaining bits are irrelevant to the target.
+fn pairs(counts: &mut [usize]) {
+    let mut x = [0u8;4608];
+    let mut y = [0u8;512];
+    for i in 0usize..512 {
+        for j in 0usize..9 { x[9*i+j] = ((i >> (j as u32)) & 1) as u8; }
+    }
+    for a in 0usize..9 {
+        for b in (a+1)..9 {
+            for i in 0usize..512 { y[i] = x[9*i+a] ^ x[9*i+b]; }
+            assert ranking::record(&x,&y,9,1,0,true,&mut counts);
+        }
+    }
+}
+
+fn report(counts: &[usize]) uses io {
+    for i in 0usize..counts.len() {
+        print_str(",");
+        print_uint(counts[i] as u64);
+    }
+    println();
+}
+
+pub fn run() uses io {
+    print_str("family,tables,bounded_d2,tree_d2,pruned_d2,tree_any,auto_any,bounded_cheaper,cheaper_no_extra_error");
+    println();
+    let mut four = [0usize;8];
+    bands(&mut four);
+    print_str("four_bands");
+    report(&four);
+    let mut eight = [0usize;8];
+    tables(0,65536,&mut eight);
+    print_str("eight_levels");
+    report(&eight);
+    let mut xor = [0usize;8];
+    pairs(&mut xor);
+    print_str("two_of_nine_xor");
+    report(&xor);
+}
+
+#[test]
+fn interval_budget() {
+    let four = [0u8,2,3,1,0,2,3,1];
+    let five = [0u8,3,0,3,0,0,0,0];
+    let extreme = [0u8,255,0,255,0,255,0,255];
+    assert feasible(&four,1) && !feasible(&four,0);
+    assert !feasible(&five,1) && feasible(&five,2);
+    assert !feasible(&extreme,127) && feasible(&extreme,128);
+}
+
+#[test]
+fn all_eight_point_labels() {
+    let mut y = [0u8;8];
+    labels(0xe4e4,&mut y);
+    for i in 0usize..8 { assert y[i] == (i%4) as u8; }
+    let mut count = 0usize;
+    for code in 0usize..65536 {
+        labels(code,&mut y);
+        if feasible(&y,1) { count += 1; }
+    }
+    assert count == 62464;
+}

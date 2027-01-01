@@ -436,8 +436,10 @@ within four rounds for each local and 64 more.
 The theorems are about the Lean generator. That Ukehi generates the same
 obligations for executable functions is tested, not proved.
 
-[data_goal.rs](data_goal.rs) builds programs with the production builders,
-passes them through the production validator and runs the production generator.
+[programs.mkt](observers/programs.mkt) builds programs with the production
+builders, passes them through the production validator and runs the production
+generator. [programs.txt](observers/programs.txt) holds the directed ones, and
+`s1_random.mkt`, `s1_owners.mkt` and `s1_speech.mkt` draw the others.
 It writes each obligation with its variables replaced by the positions of
 their binders. [DataGoalVM](DataGoalVM.lean) decodes the same Core bytes, runs
 `goals` and compares the text of every line: site, class, names and
@@ -586,7 +588,7 @@ against Ukehi and separately records the static check and a bounded run of
 
 ```sh
 sh formal/lean/audit/S1/real_goals.sh --work /path/to/new/folder \
-  --suite acceptance --makotoc target/release/makotoc --print-controls
+  --suite acceptance --makotoc target/makoto/bin/makotoc --print-controls
 ```
 
 | Package | Bodies matching Ukehi | Matching obligations | `Calls.accepts handed` | Entry result |
@@ -678,7 +680,8 @@ leaves `x` in the first element. `keeping` concludes that `keeps(n)` returns `n`
 
 `multiplies`, `fills`, `takes`, `adding`, `descending`, `lending`, `lifting`,
 `raising`, `summing`, `writing` and `keeping` have a premise that the bytes decode
-to the program. For the bytes that Rust writes this is tested by the comparison
+to the program. For the bytes that the
+compiler writes this is tested by the comparison
 and not proved.
 
 ## Controls
@@ -760,8 +763,8 @@ and not proved.
 
 ## Reproduction
 
-Use a Kamotsu built from this checkout. A fresh replay needs the offline
-Cargo dependencies, Lean 4.30.0 and `leanchecker`. The
+Use a Kamotsu built from this checkout. A fresh replay needs
+`MAKOTO_SEED`, Lean 4.30.0 and `leanchecker`. The
 [Makoto driver](../../../native/raw_runs/src/obligations.mkt) inventories
 the canonical Core and ordered obligations. It checks the Lean results
 and assembles the complete report. The shell starts the independent
@@ -785,7 +788,7 @@ validate a report from before those changes.
 
 `--work` builds the harness in a copy of the source tree, replays all modules
 with `leanchecker`, audits their assumptions, runs the comparison and all
-controls. `--archive` needs neither Rust nor Lean. It checks the report digest,
+controls. `--archive` needs neither the compiler nor Lean. It checks the report digest,
 the selected sources and every recorded observation.
 
 The report records the sources of `makoto-base`, `makoto-core`,

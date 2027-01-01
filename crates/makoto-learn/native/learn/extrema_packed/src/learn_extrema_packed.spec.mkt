@@ -1,0 +1,170 @@
+use learn_extrema_combined::CombinedModel;
+use learn_extrema_key::Key;
+use learn_extrema_lag::LagRun;
+use learn_extrema_phase::Phases;
+use learn_extrema_region::RegionModel;
+use learn_extrema_series::Found;
+use learn_extrema_types::Direction;
+use learn_failure::{Failure, silent};
+
+// Learn where to measure an unsigned 256-bit reading, 32 bytes with the most significant one first.
+// A compact feature guides the probes. Only the original bytes decide the winner.
+
+/// Allocation of a single budget over distinct times.
+#[derive(Copy)]
+pub enum Strategy {
+    /// Use the learned regional allocation for all calls.
+    Region,
+    /// Uniform pilot, then learned offsets.
+    Lag,
+    /// Regional pilot, then learned offsets.
+    Combined,
+    /// Uniform pilot, then prefer regional targets among tied offset proposals.
+    Tiebreak,
+    /// Half uniform, then favor positive lag predictions from learned sections.
+    Weighted,
+    /// Same split as Weighted, with the original lag ranking.
+    HalfLag,
+}
+
+/// The pilot of a weighted search in sixteenths of the calls, and the extra weight for positive
+/// lift in a preferred source section in eighths.
+#[derive(Copy)]
+pub struct Allocation {
+    pub share: usize,
+    pub bonus: u16,
+}
+
+/// The allocation of `Strategy::Weighted`.
+pub fn fixed() -> Allocation
+    ensures result.share == 8 && result.bonus == 2;
+
+example fixed() == Allocation { share: 8, bonus: 2 };
+example fixed() != Allocation { share: 7, bonus: 2 };
+
+/// The calls of the pilot out of `cap`, rounded up.
+pub fn pilot_of(a: Allocation, cap: usize) -> usize
+    ensures cap == 0 ==> result == 0;
+
+example pilot_of(Allocation { share: 8, bonus: 2 }, 0) == 0;
+example pilot_of(Allocation { share: 8, bonus: 2 }, 0) != 1;
+
+/// The readings of a recording, measured one at a time: the closure `read` of the Rust searches.
+pub trait Readings {
+    /// The 32 bytes at `time`. A failure ends the search.
+    fn read(&mut self, time: usize) -> Result<[u8; 32], Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// The lag and region models share a feature scale fixed before any probes. This is Rust
+/// `packed::Model`.
+pub struct PackedModel {
+    pub direction: Direction,
+    /// Its region holds the time bins for Region, Combined and Tiebreak.
+    pub learned: CombinedModel,
+    /// Source sections used by `Strategy::Weighted`. Positive lag lift from the preferred four of
+    /// sixteen sections receives a 25% boost.
+    pub sections: RegionModel,
+}
+
+impl PackedModel {
+    /// Learn from at least two nonempty recordings aligned to a common origin. Exclude the
+    /// recording to be searched. No training data or per-time scores are retained in the model.
+    pub fn fit(direction: Direction, training: &[Vec<[u8; 32]>]) -> Result<PackedModel, Failure>
+        uses alloc;
+
+    /// The same from the features of the recordings.
+    pub fn from_features(direction: Direction, codes: &[Vec<u16>]) -> Result<PackedModel, Failure>
+        uses alloc;
+}
+
+/// A copy.
+pub fn copied_model(m: &PackedModel) -> Result<PackedModel, Failure>
+    uses alloc;
+
+/// A search in progress. Ask `next` for a time and answer with `tell`.
+pub struct PackedRun {
+    pub strategy: Strategy,
+    /// For `Strategy::Region` its regional pilot is the whole search.
+    pub lag: LagRun,
+    pub best: usize,
+    /// The larger, the better, for both directions.
+    pub score: Key,
+    pub reads: usize,
+}
+
+/// Begin a search. Weighted and HalfLag reserve half the calls for adaptive probes. Lag, Combined
+/// and Tiebreak reserve one quarter. Both fractions round down.
+pub fn begin(
+    model: &PackedModel,
+    strategy: Strategy,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+) -> Result<PackedRun, Failure>
+    uses alloc;
+
+/// Begin a weighted search with this allocation. A part of the pilot starts in the phases, if there
+/// are any, by their weights if `by_weight`.
+pub fn begin_allocated(
+    model: &PackedModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    allocation: Allocation,
+    phases: &Option<Phases>,
+    by_weight: bool,
+) -> Result<PackedRun, Failure>
+    uses alloc;
+
+/// The time to measure now, or `None` when the search is over. The model is that of `begin`.
+pub fn next(run: &mut PackedRun, model: &PackedModel) -> Result<Option<usize>, Failure>
+    uses alloc;
+
+/// Take the reading of the time that `next` gave out. The result says whether it is the best so
+/// far. The first measured winner is retained on exact ties.
+pub fn tell(run: &mut PackedRun, model: &PackedModel, value: &[u8; 32]) -> Result<bool, Failure>
+    uses alloc;
+
+/// The report of a search that is over. Only exhaustion certifies the optimum. Supply the reported
+/// seed to replay a search.
+pub fn report(run: &PackedRun, model: &PackedModel) -> Result<Found, Failure>;
+
+/// Finish a search.
+pub fn complete<T: Readings>(run: &mut PackedRun, model: &PackedModel, read: &mut T) -> Result<
+    Found,
+    Failure,
+>
+    uses io, alloc;
+
+/// Measure exactly `min(len, budget)` readings on success.
+pub fn search<T: Readings>(
+    model: &PackedModel,
+    strategy: Strategy,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Found, Failure>
+    uses io, alloc;
+
+/// `search` in a recording that is in memory.
+pub fn search_readings(
+    model: &PackedModel,
+    strategy: Strategy,
+    row: &[[u8; 32]],
+    budget: usize,
+    seed: Option<u64>,
+) -> Result<Found, Failure>
+    uses alloc;
+
+/// `complete` for a recording that is in memory.
+pub fn complete_readings(run: &mut PackedRun, model: &PackedModel, row: &[[u8; 32]]) -> Result<
+    Found,
+    Failure,
+>
+    uses alloc;

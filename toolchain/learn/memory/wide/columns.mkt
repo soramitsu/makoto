@@ -1,0 +1,276 @@
+// Lower a checked signature into the anonymous layout and actual calls
+// together. Keep the parameter names of the target for source and reports.
+// Only the teacher and target bridges consume reconstructed typed inputs.
+use lex::at;
+use lex::next;
+use lex::end;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const MAX_COLUMNS: usize = 131072;
+const MAX_SOURCE: usize = 16777216;
+
+#[derive(Copy)]
+struct Cursor {
+    local: usize,
+    column: usize,
+}
+
+fn width(s: &[u8], p: usize) -> usize {
+    if at(&s,p,b"bool") { return 1; }
+    if at(&s,p,b"u8") { return 8; }
+    if at(&s,p,b"u16") { return 16; }
+    if at(&s,p,b"u32") { return 32; }
+    if at(&s,p,b"u64") || at(&s,p,b"usize") { return 64; }
+    0
+}
+
+fn token(out: &mut Writer, s: &[u8], p: usize) uses alloc {
+    put(&mut out,&s[p..end(&s,p)]);
+}
+
+fn local(out: &mut Writer, id: usize) uses alloc {
+    put(&mut out,b"wide_arg");
+    number(&mut out,id as u64);
+}
+
+fn indexed(path: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&path);
+    put(&mut out,b"[");
+    number(&mut out,i as u64);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn member(path: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&path);
+    put(&mut out,b".");
+    put(&mut out,&name);
+    finish(out)
+}
+
+fn present(path: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"match ");
+    put(&mut out,&path);
+    put(&mut out,b" { Some(_) => true, None => false }");
+    finish(out)
+}
+
+// The paths consist only of resolved identifiers, constant offsets
+// and generated syntax. Never interpolate a caller-supplied expression.
+fn field(out: &mut Writer, display: &[u8], path: &[u8], guard: &[u8],
+         nesting: usize, bits: usize, cast: bool) uses alloc {
+    put(&mut out,b"    if !mw_data::field(&mut l, ");
+    number(&mut out,bits as u64);
+    put(&mut out,b", b\"");
+    put(&mut out,&display);
+    put(&mut out,b"\", b\"");
+    put(&mut out,&guard);
+    if cast { put(&mut out,b"("); }
+    put(&mut out,&path);
+    if cast { put(&mut out,b" as u64)"); }
+    for i in 0usize..nesting {
+        put(&mut out,b", None => ");
+        if bits == 1 { put(&mut out,b"false"); }
+        else { put(&mut out,b"0u"); number(&mut out,bits as u64); }
+        put(&mut out,b" }");
+    }
+    put(&mut out,b"\") { return None; }\n");
+}
+
+// Require the compiler's nominal identity and a Copy declaration.
+// Plain, owning and linear records cannot be reconstructed this way.
+fn record(s: &[u8], ann: usize) -> Option<usize> {
+    let code = symbols::type_code(&s,ann);
+    if code < 100 || code-100 >= s.len() { return None; }
+    let name = code-100;
+    if !lex::ident(&s,ann) || !lex::same_token(&s,ann,name) { return None; }
+    let mut p = lex::skip(&s,0);
+    while p < name {
+        if at(&s,p,b"#") && symbols::record_name(&s,p) == name {
+            let attr = next(&s,p);
+            let mut item = next(&s,tokens::closing(&s,attr));
+            if at(&s,item,b"pub") { item = next(&s,item); }
+            if at(&s,next(&s,attr),b"derive") && at(&s,item,b"struct") { return Some(name); }
+            return None;
+        }
+        p = next(&s,p);
+    }
+    None
+}
+
+fn lower(s: &[u8], ann: usize, display: &[u8], path: &[u8], guard: &[u8],
+         nesting: usize, depth: usize, c: &mut Cursor, layout: &mut Writer,
+         code: &mut Writer) -> Option<usize> uses alloc {
+    if depth > 32 || ann >= s.len() || c.column >= MAX_COLUMNS { return None; }
+    let id = c.local;
+    c.local += 1;
+    let mut value = writer();
+    let bits = width(&s,ann);
+    let array = at(&s,ann,b"[");
+    let optional = at(&s,ann,b"Option");
+    if bits != 0 {
+        field(&mut layout,&display,&path,&guard,nesting,bits,at(&s,ann,b"usize"));
+        put(&mut value,b"wide_row[");
+        number(&mut value,c.column as u64);
+        put(&mut value,b"]");
+        if bits == 1 { put(&mut value,b" != 0"); }
+        else { put(&mut value,b" as "); token(&mut value,&s,ann); }
+        c.column += 1;
+    } else if array {
+        let length = symbols::array_len(&s,ann);
+        if length == 0 || length > (MAX_COLUMNS-c.column) as u64 { return None; }
+        let elem = next(&s,ann);
+        put(&mut value,b"[");
+        for i in 0usize..(length as usize) {
+            let label = indexed(&display,i)?;
+            let access = indexed(&path,i)?;
+            let child = lower(&s,elem,&label,&access,&guard,nesting,depth+1,&mut c,&mut layout,&mut code)?;
+            if i != 0 { put(&mut value,b", "); }
+            local(&mut value,child);
+        }
+        put(&mut value,b"]");
+    } else if optional {
+        let tag = c.column;
+        let name = member(&display,b"present")?;
+        let test = present(&path)?;
+        field(&mut layout,&name,&test,&guard,nesting,1,false);
+        c.column += 1;
+        let mut binder = writer();
+        put(&mut binder,b"wide_value");
+        number(&mut binder,tag as u64);
+        let bound = finish(binder)?;
+        let mut arm = writer();
+        put(&mut arm,&guard);
+        put(&mut arm,b"match ");
+        put(&mut arm,&path);
+        put(&mut arm,b" { Some(");
+        put(&mut arm,&bound);
+        put(&mut arm,b") => ");
+        let prefix = finish(arm)?;
+        let label = member(&display,b"value")?;
+        let elem = next(&s,next(&s,ann));
+        let child = lower(&s,elem,&label,&bound,&prefix,nesting+1,depth+1,&mut c,&mut layout,&mut code)?;
+        put(&mut value,b"if wide_row[");
+        number(&mut value,tag as u64);
+        put(&mut value,b"] == 0 { None } else { Some(");
+        local(&mut value,child);
+        put(&mut value,b") }");
+        put(&mut layout,b"    if !mw_data::optional(&mut l, ");
+        number(&mut layout,tag as u64);
+        put(&mut layout,b", ");
+        number(&mut layout,c.column as u64);
+        put(&mut layout,b") { return None; }\n");
+    } else {
+        let decl = record(&s,ann)?;
+        token(&mut value,&s,decl);
+        put(&mut value,b" { ");
+        let mut p = next(&s,next(&s,decl));
+        let mut count = 0usize;
+        while p < s.len() && !at(&s,p,b"}") {
+            if at(&s,p,b"pub") { p = next(&s,p); }
+            if !lex::ident(&s,p) || !at(&s,next(&s,p),b":") { return None; }
+            let ty = symbols::param_annotation(&s,p);
+            let label = member(&display,&s[p..end(&s,p)])?;
+            let access = member(&path,&s[p..end(&s,p)])?;
+            let child = lower(&s,ty,&label,&access,&guard,nesting,depth+1,&mut c,&mut layout,&mut code)?;
+            if count > 0 { put(&mut value,b", "); }
+            token(&mut value,&s,p);
+            put(&mut value,b": ");
+            local(&mut value,child);
+            count += 1;
+            p = symbols::after_type(&s,ty);
+            if at(&s,p,b",") { p = next(&s,p); }
+            else if !at(&s,p,b"}") { return None; }
+        }
+        if count == 0 || p >= s.len() { return None; }
+        put(&mut value,b" }");
+    }
+    let expr = finish(value)?;
+    put(&mut code,b"    let ");
+    local(&mut code,id);
+    if array || optional {
+        put(&mut code,b": ");
+        let stop = symbols::after_type(&s,ann);
+        if stop >= s.len() { return None; }
+        let mut p = ann;
+        while p < stop { token(&mut code,&s,p); p = next(&s,p); }
+    }
+    put(&mut code,b" = ");
+    put(&mut code,&expr);
+    put(&mut code,b";\n");
+    let a = std::byte_writer::length(&layout)?;
+    let b = std::byte_writer::length(&code)?;
+    if a+b > MAX_SOURCE { return None; }
+    Some(id)
+}
+
+fn same_type(s: &[u8], a: usize, b: usize) -> bool {
+    let stop = symbols::after_type(&s,a);
+    let mut i = a;
+    let mut j = b;
+    while i < stop {
+        if !lex::same_token(&s,i,j) { return false; }
+        i = next(&s,i);
+        j = next(&s,j);
+    }
+    stop < s.len() && symbols::after_type(&s,b) == j
+}
+
+fn arg_next(s: &[u8], ty: usize) -> usize {
+    let p = symbols::after_type(&s,ty);
+    if at(&s,p,b",") { next(&s,p) } else { p }
+}
+
+pub fn bridge(s: &[u8], teacher: usize, target: usize, layout: &mut Writer,
+              code: &mut Writer) -> Option<()> uses alloc {
+    let a = next(&s,teacher);
+    let b = next(&s,target);
+    if !at(&s,a,b"(") || !at(&s,b,b"(") { return None; }
+    let left = next(&s,next(&s,tokens::closing(&s,a)));
+    let right = next(&s,next(&s,tokens::closing(&s,b)));
+    let output = width(&s,right);
+    if output < 8 || at(&s,right,b"usize") || !lex::same_token(&s,left,right) { return None; }
+    put(&mut layout,b"pub fn layout() -> Option<mw_data::Layout> uses alloc {\n    let mut l = mw_data::layout(");
+    number(&mut layout,output as u64);
+    put(&mut layout,b");\n");
+    put(&mut code,b"\npub fn memory_observe(wide_row: &[u64], wide_check: bool) -> u64 {\n");
+    let mut args = writer();
+    let mut c = Cursor { local: 0, column: 0 };
+    let mut x = next(&s,a);
+    let mut y = next(&s,b);
+    while !at(&s,y,b")") {
+        if !lex::ident(&s,x) || !lex::ident(&s,y) || !at(&s,next(&s,x),b":")
+            || !at(&s,next(&s,y),b":") { return None; }
+        let ta = symbols::param_annotation(&s,x);
+        let tb = symbols::param_annotation(&s,y);
+        if !same_type(&s,ta,tb) { return None; }
+        let borrow = at(&s,tb,b"&");
+        let ty = if borrow { next(&s,tb) } else { tb };
+        if c.column > 0 { put(&mut args,b", "); }
+        if borrow { put(&mut args,b"&"); }
+        let id = lower(&s,ty,&s[y..end(&s,y)],&s[y..end(&s,y)],b"",0,0,&mut c,&mut layout,&mut code)?;
+        local(&mut args,id);
+        x = arg_next(&s,ta);
+        y = arg_next(&s,tb);
+    }
+    if !at(&s,x,b")") || c.column == 0 { return None; }
+    let list = finish(args)?;
+    put(&mut code,b"    if wide_check { ");
+    token(&mut code,&s,target);
+    put(&mut code,b"(");
+    put(&mut code,&list);
+    put(&mut code,b") as u64 } else { ");
+    token(&mut code,&s,teacher);
+    put(&mut code,b"(");
+    put(&mut code,&list);
+    put(&mut code,b") as u64 }\n}\n");
+    put(&mut layout,b"    Some(l)\n}\n");
+    Some(())
+}

@@ -1,0 +1,56 @@
+; An empty loop retains the original stream A. The first write
+; may choose B since the earlier prefix is empty. Later stores at
+; i keep B and use the supplied zero at i, even with spare capacity.
+(thm ZkLoop
+  (-> BiSep
+    (Pi n BiI cap BiI A ByteStream B ByteStream P IaState
+      (-> (BiNat n) (BiLe n cap) (IaZeros B n) (P BiZ BiZ A)
+          (Pi i BiI k BiI V ByteStream W ByteStream
+            (-> (P i k V) (BiLt i n) (IaRoom k cap) (EcStore V (IaAt k) BiZ W)
+                (P (BiS i) (BiS k) W)))
+          (Pi R Prop (-> (-> (BiEq n BiZ) (P n n A) R) (-> (P n n B) R) R)))))
+  (fn sep BiSep n BiI cap BiI A ByteStream B ByteStream P IaState
+      nat (BiNat n) fits (BiLe n cap) clear (IaZeros B n) start (P BiZ BiZ A)
+      step (Pi i BiI k BiI V ByteStream W ByteStream
+        (-> (P i k V) (BiLt i n) (IaRoom k cap) (EcStore V (IaAt k) BiZ W)
+            (P (BiS i) (BiS k) W)))
+    (let stage (fn i BiI
+          (-> (BiLe i n) (Pi R Prop (-> (-> (BiEq i BiZ) (P i i A) R) (-> (P i i B) R) R))))
+      (nat stage
+        (fn le (BiLe BiZ n) R Prop stop (-> (BiEq BiZ BiZ) (P BiZ BiZ A) R)
+            done (-> (P BiZ BiZ B) R)
+          (stop (BiRefl BiZ) start))
+        (fn i BiI prev (stage i) lt (BiLe (BiS i) n)
+            R Prop stop (-> (BiEq (BiS i) BiZ) (P (BiS i) (BiS i) A) R)
+            done (-> (P (BiS i) (BiS i) B) R)
+          (let same (fn V ByteStream (Pi j BiI (-> (BiLt j i) (BiEq (V j) (B j)))))
+          (let room (BiTrans (BiS i) n cap lt fits)
+            (done (prev (BlBefore i n lt) (P (BiS i) (BiS i) B)
+              (fn empty (BiEq i BiZ) initial (P i i A)
+                (step i i A B initial lt room
+                  (pair (BiEq BiZ (B i)) (same A) (clear i lt)
+                    (fn j BiI earlier (BiLt j i)
+                      (sep j (BiZeroOnly sep (BiS j) (empty (BiLe (BiS j)) earlier))
+                        (BiEq (A j) (B j)))))))
+              (fn filled (P i i B)
+                (step i i B B filled lt room
+                  (pair (BiEq BiZ (B i)) (same B) (clear i lt)
+                    (fn j BiI earlier (BiLt j i) (BiRefl (B j)))))))))))
+        (BiSelf n)))))
+
+; IaFill admits all initial streams. Choose B also for an empty
+; vector and discharge the exact exit test at the loop bound.
+(thm ZkFill
+  (-> BiInj BiSep (Pi n BiI B ByteStream
+    (-> (BiNat n) (IaZeros B n) (IaFill BiZ BiZ n n n B))))
+  (fn inj BiInj sep BiSep n BiI B ByteStream nat (BiNat n) clear (IaZeros B n)
+      g Prop P IaState start (Pi A ByteStream (P BiZ BiZ A))
+      step (Pi i BiI k BiI V ByteStream W ByteStream
+        (-> (P i k V) (BiLt i n) (IaRoom k n) (EcStore V (IaAt k) BiZ W)
+            (P (BiS i) (BiS k) W)))
+      exit (Pi i BiI (-> (P i n B) (Not (BiLt i n)) g))
+    (exit n
+      (ZkLoop sep n n B B P nat (BiSelf n) clear (start B) step (P n n B)
+        (fn empty (BiEq n BiZ) initial (P n n B) initial)
+        (fn filled (P n n B) filled))
+      (BiStrict inj sep n nat))))

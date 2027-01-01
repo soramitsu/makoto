@@ -1,0 +1,309 @@
+use ml_eps_data::{ascii85, run_length};
+use ml_eps_field::over;
+use ml_palette::{Palette, color_at, gather, index_of};
+use ml_vec::{copied, product, push, row_fits};
+
+pub fn opacity_of(samples: &[u8], pixels: Pixels) -> Opacity {
+    if pixels == Pixels::Rgb {
+        return Opacity::Full;
+    }
+    let mut holes = false;
+    for i in 0..samples.len() {
+        if i % 4 == 3 && samples[i] != 255 {
+            if samples[i] != 0 {
+                return Opacity::Partial;
+            }
+            holes = true;
+        }
+    }
+    if holes { Opacity::Holes } else { Opacity::Full }
+}
+
+pub fn blended(
+    samples: &[u8],
+    pixels: Pixels,
+    width: usize,
+    bleed: bool,
+    beneath: Rgba,
+    field: &Field,
+) -> Result<Vec<u8>, Error> {
+    let channels: usize = match pixels {
+        Pixels::Rgb => 3,
+        Pixels::Rgba => 4,
+    };
+    let mut out: Vec<u8> = vec_new();
+    let n = samples.len() / channels;
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, channels as int);
+        }
+        let mut at = i * channels;
+        if bleed && channels == 4 {
+            at = 4 * visible(&samples, i, width);
+        }
+        let c = Rgba {
+            r: samples[at] as f64 / 255.0,
+            g: samples[at + 1] as f64 / 255.0,
+            b: samples[at + 2] as f64 / 255.0,
+            a: if channels == 4 { samples[at + 3] as f64 / 255.0 } else { 1.0 },
+        };
+        let k = field.shown(over(c, beneath));
+        push(&mut out, byte(k.r))?;
+        push(&mut out, byte(k.g))?;
+        push(&mut out, byte(k.b))?;
+    }
+    Ok(out)
+}
+
+/// Sample `i`, or one beside it if it is transparent and that one is not.
+fn visible(samples: &[u8], i: usize, width: usize) -> usize
+    requires i < samples.len() / 4
+    ensures result < samples.len() / 4
+{
+    let n = samples.len() / 4;
+    if samples[4 * i + 3] != 0 || width == 0 {
+        return i;
+    }
+    let x = i % width;
+    if x > 0 && samples[4 * (i - 1) + 3] != 0 {
+        return i - 1;
+    }
+    if width - x > 1 && n - i > 1 && samples[4 * (i + 1) + 3] != 0 {
+        return i + 1;
+    }
+    if i >= width && samples[4 * (i - width) + 3] != 0 {
+        return i - width;
+    }
+    if n - i > width && samples[4 * (i + width) + 3] != 0 {
+        return i + width;
+    }
+    i
+}
+
+fn byte(x: f64) -> u8 {
+    (x * 255.0 + 0.5) as% u8
+}
+
+pub fn put_visible(b: &mut Buffer, samples: &[u8], width: usize, height: usize) {
+    let Some(stride) = product(width, 4) else {
+        return;
+    };
+    match product(height, stride) {
+        Some(n) => {
+            if n != samples.len() {
+                return;
+            }
+        }
+        None => {
+            return;
+        }
+    }
+    // Rows with the same samples visible share their rectangles.
+    let mut top: usize = 0;
+    for y in 0..height
+        invariant top <= y
+        invariant b.data.len() >= old(b).data.len()
+    {
+        proof {
+            row_fits(y as int, height as int, stride as int);
+        }
+        let row = y * stride;
+        let mut last = true;
+        if height - y > 1 {
+            proof {
+                row_fits(y as int + 1, height as int, stride as int);
+            }
+            let next = (y + 1) * stride;
+            last = !same_holes(&samples[row..row + stride], &samples[next..next + stride]);
+        }
+        if last {
+            put_row(&mut b, &samples[row..row + stride], top, y + 1);
+            top = y + 1;
+        }
+    }
+}
+
+/// Whether two rows are transparent at the same places.
+fn same_holes(a: &[u8], b: &[u8]) -> bool
+    requires a.len() == b.len()
+{
+    for i in 0..a.len() {
+        if i % 4 == 3 && (a[i] == 0) != (b[i] == 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A rectangle from `y0` to `y1` for each run of visible samples.
+fn put_row(b: &mut Buffer, row: &[u8], y0: usize, y1: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    // Where the present run begins, if there is one.
+    let mut from: usize = 0;
+    let mut inside = false;
+    let n = row.len() / 4;
+    for x in 0..n
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let seen = row[4 * x + 3] != 0;
+        if seen && !inside {
+            from = x;
+        }
+        if inside && !seen {
+            put_run(&mut b, from, x, y0, y1);
+        }
+        inside = seen;
+    }
+    if inside {
+        put_run(&mut b, from, n, y0, y1);
+    }
+}
+
+fn put_run(b: &mut Buffer, x0: usize, x1: usize, y0: usize, y1: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.uint(x0 as u64);
+    b.byte(32);
+    b.uint(y0 as u64);
+    b.byte(32);
+    b.uint(x1 as u64);
+    b.byte(32);
+    b.uint(y1 as u64);
+    b.text(" r\n");
+}
+
+pub fn put_image(
+    b: &mut Buffer,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    smooth: bool,
+    flate: Option<Level>,
+) {
+    if is_grey(&rgb) {
+        b.text("/DeviceGray setcolorspace\n");
+        put_size(&mut b, width, height);
+        b.text("[0 1]");
+        put_samples(&mut b, thirds(&rgb), smooth, flate);
+        return;
+    }
+    let found: Option<Palette> = if smooth { None } else { gather(&rgb, 3) };
+    match found {
+        Some(p) => {
+            put_colors(&mut b, &p);
+            put_size(&mut b, width, height);
+            b.text("[0 255]");
+            put_samples(&mut b, indices(&rgb, &p), false, flate);
+        }
+        None => {
+            b.text("/DeviceRGB setcolorspace\n");
+            put_size(&mut b, width, height);
+            b.text("[0 1 0 1 0 1]");
+            put_samples(&mut b, copied::<u8>(&rgb), smooth, flate);
+        }
+    }
+}
+
+fn put_size(b: &mut Buffer, width: usize, height: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.uint(width as u64);
+    b.byte(32);
+    b.uint(height as u64);
+}
+
+fn put_samples(b: &mut Buffer, made: Result<Vec<u8>, Error>, smooth: bool, flate: Option<Level>)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if smooth {
+        b.text("true I\n");
+    } else {
+        b.text("false I\n");
+    }
+    match made {
+        Ok(data) => put_data(&mut b, &data, flate),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+    b.byte(10);
+}
+
+fn put_data(b: &mut Buffer, data: &[u8], flate: Option<Level>)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut packed = Buffer::new();
+    match flate {
+        Some(level) => {
+            ml_zlib::append(&mut packed, &data, level);
+        }
+        None => {
+            run_length(&mut packed, &data);
+        }
+    }
+    if packed.full {
+        b.full = true;
+    }
+    ascii85(&mut b, &packed.data);
+}
+
+fn is_grey(rgb: &[u8]) -> bool {
+    for i in 0..rgb.len() {
+        if i % 3 != 0 && i > 0 {
+            if rgb[i] != rgb[i - 1] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Every third byte.
+fn thirds(rgb: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..rgb.len() / 3 {
+        push(&mut out, rgb[3 * i])?;
+    }
+    Ok(out)
+}
+
+fn indices(rgb: &[u8], p: &Palette) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..rgb.len() / 3 {
+        let k = index_of(&p, color_at(&rgb, 3 * i, 3));
+        push(&mut out, k as u8)?;
+    }
+    Ok(out)
+}
+
+/// The colour space of indices into a palette, with 32 colours to a line.
+fn put_colors(b: &mut Buffer, p: &Palette)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if p.count == 0 || p.count > 256 {
+        return;
+    }
+    b.text("[/Indexed/DeviceRGB ");
+    b.uint((p.count - 1) as u64);
+    b.byte(60);
+    for i in 0..p.count
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if i % 32 == 0 {
+            b.byte(10);
+        }
+        b.hex((p.colors[i] % 16777216) as u64, 6);
+    }
+    b.text(">]setcolorspace\n");
+}

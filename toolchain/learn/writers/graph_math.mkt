@@ -1,0 +1,164 @@
+// The caller validates the network and supplies its local binding names.
+// Vertices and edges are columns indexed by at. An empty index denotes
+// an already loaded state byte or an accumulated incoming sum.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn name(out: &mut Vec<u8>, prefix: &[u8], i: usize) -> bool uses alloc {
+    append(&mut out,&prefix) && append_decimal(&mut out,i as u64)
+}
+
+fn operand(out: &mut Vec<u8>, source: &[u8], j: usize, at: &[u8]) -> bool uses alloc {
+    if !name(&mut out,&source,j) { return false; }
+    at.len() == 0 || (append(&mut out,b"[") && append(&mut out,&at) && append(&mut out,b"]"))
+}
+
+fn bind(out: &mut Vec<u8>, prefix: &[u8], c: usize) -> bool uses alloc {
+    append(&mut out,b"let ") && name(&mut out,&prefix,c) && append(&mut out,b" = ")
+}
+
+fn begin(out: &mut Vec<u8>, prefix: &[u8], c: usize, bias: u64) -> bool uses alloc {
+    let magnitude = if bias < 255 { 255-bias } else { bias-255 };
+    append(&mut out,b"let t") && name(&mut out,&prefix,c) && append(&mut out,b" = ")
+        && (bias >= 255 || append(&mut out,b"-")) && append_decimal(&mut out,magnitude)
+        && append(&mut out,b"i32")
+}
+
+fn terms(out: &mut Vec<u8>, weights: &[u64], source: &[u8], at: &[u8]) -> bool uses alloc {
+    for j in 0usize..weights.len() {
+        let w = weights[j];
+        if w == 255 { continue; }
+        if w < 255 {
+            if !append(&mut out,b" - (") { return false; }
+        } else if !append(&mut out,b" + (") { return false; }
+        if !operand(&mut out,&source,j,&at) || !append(&mut out,b" as i32)") { return false; }
+        if (w == 253 || w == 257) && !append(&mut out,b" * 2i32") { return false; }
+    }
+    true
+}
+
+fn clip(out: &mut Vec<u8>, prefix: &[u8], c: usize) -> bool uses alloc {
+    bind(&mut out,&prefix,c) && append(&mut out,b"if t") && name(&mut out,&prefix,c)
+        && append(&mut out,b" < 0 { 0u8 } else if t") && name(&mut out,&prefix,c)
+        && append(&mut out,b" > 255 { 255u8 } else { t") && name(&mut out,&prefix,c)
+        && append(&mut out,b" as u8 };\n")
+}
+
+// Both the input projection and the output heads read bytes. A single
+// unit term with no offset can be copied without a cast or clamp.
+fn byte_head(out: &mut Vec<u8>, weights: &[u64], bias: u64, source: &[u8], at: &[u8],
+             prefix: &[u8], c: usize) -> bool uses alloc {
+    let mut active = 0usize;
+    let mut column = 0usize;
+    for j in 0usize..weights.len() {
+        if weights[j] != 255 { active += 1; column = j; }
+    }
+    if active == 0 {
+        let value = if bias < 255 { 0u64 } else { bias-255 };
+        return bind(&mut out,&prefix,c) && append_decimal(&mut out,value) && append(&mut out,b"u8;\n");
+    }
+    if active == 1 && weights[column] == 256 && bias == 255 {
+        return bind(&mut out,&prefix,c) && operand(&mut out,&source,column,&at) && append(&mut out,b";\n");
+    }
+    begin(&mut out,&prefix,c,bias) && terms(&mut out,&weights,&source,&at)
+        && append(&mut out,b";\n") && clip(&mut out,&prefix,c)
+}
+
+pub fn project(out: &mut Vec<u8>, net: &[u64], at: &[u8], prefix: &[u8]) -> bool uses alloc {
+    let fields = net[357] as usize;
+    for c in 0usize..(net[359] as usize) {
+        let row = 8*c;
+        if !byte_head(&mut out,&net[row..row+fields],255,b"v",&at,&prefix,c) { return false; }
+    }
+    true
+}
+
+// A negative edge offset can cancel the sender. Do not clip the offset
+// separately. With no contributing edge columns, relay the sender byte.
+pub fn message(out: &mut Vec<u8>, net: &[u64], at: &[u8], prior: &[u8],
+               prefix: &[u8]) -> bool uses alloc {
+    let fields = net[358] as usize;
+    for c in 0usize..(net[359] as usize) {
+        let row = 32+8*c;
+        let mut changed = false;
+        for j in 0usize..fields {
+            if net[row+j] != 255 { changed = true; break; }
+        }
+        if !changed {
+            if !bind(&mut out,&prefix,c) || !name(&mut out,&prior,c)
+                || !append(&mut out,b";\n") { return false; }
+        } else if !append(&mut out,b"let t") || !name(&mut out,&prefix,c)
+            || !append(&mut out,b" = (") || !name(&mut out,&prior,c) || !append(&mut out,b" as i32)")
+            || !terms(&mut out,&net[row..row+fields],b"e",&at)
+            || !append(&mut out,b";\n") || !clip(&mut out,&prefix,c) { return false; }
+    }
+    true
+}
+
+// Each sum covers at most 4096 bytes. Four such sums, four previous
+// bytes, coefficients of magnitude two and the bias fit in i32. Read
+// all previous channels before introducing any new state bytes.
+pub fn update(out: &mut Vec<u8>, net: &[u64], layer: usize, prior: &[u8],
+              sums: &[u8], prefix: &[u8]) -> bool uses alloc {
+    if layer >= net[360] as usize { return false; }
+    let base = 64+36*layer;
+    let width = net[359] as usize;
+    for c in 0usize..width {
+        let row = base+4*c;
+        if !begin(&mut out,&prefix,c,net[base+32+c])
+            || !terms(&mut out,&net[row..row+width],&prior,b"")
+            || !terms(&mut out,&net[row+16..row+16+width],&sums,b"")
+            || !append(&mut out,b";\n") { return false; }
+    }
+    for c in 0usize..width {
+        if !clip(&mut out,&prefix,c) { return false; }
+    }
+    true
+}
+
+pub fn outputs(out: &mut Vec<u8>, net: &[u64], prior: &[u8], prefix: &[u8]) -> bool uses alloc {
+    let heads = if net.len() == 361 { 1usize } else { net[396] as usize };
+    let width = net[359] as usize;
+    for c in 0usize..heads {
+        let row = network::head(c);
+        if !byte_head(&mut out,&net[row..row+width],net[row+4],&prior,b"",&prefix,c) { return false; }
+    }
+    true
+}
+
+#[test]
+fn graph_columns_and_signed_edge_offsets() uses alloc {
+    let mut m = [255u64;361];
+    m[357] = 2; m[358] = 2; m[359] = 2; m[360] = 1;
+    m[1] = 256; m[8] = 253; m[9] = 256;
+    m[32] = 256; m[33] = 253;
+    m[353] = 256;
+    assert network::valid(&m);
+    let mut nodes: Vec<u8> = vec_new();
+    assert project(&mut nodes,&m,b"i",b"h");
+    assert std::bytes::starts_with(&nodes,b"let h0 = v1[i];\nlet th1 = 0i32 - (v0[i] as i32) * 2i32 + (v1[i] as i32);\n");
+    let mut edges: Vec<u8> = vec_new();
+    assert message(&mut edges,&m,b"j",b"h",b"m");
+    assert std::bytes::equal(&edges,b"let tm0 = (h0 as i32) + (e0[j] as i32) - (e1[j] as i32) * 2i32;\nlet m0 = if tm0 < 0 { 0u8 } else if tm0 > 255 { 255u8 } else { tm0 as u8 };\nlet m1 = h1;\n");
+    let mut scalar: Vec<u8> = vec_new();
+    assert outputs(&mut scalar,&m,b"h",b"x");
+    assert std::bytes::equal(&scalar,b"let x0 = h1;\n");
+}
+
+#[test]
+fn graph_full_sums_and_multiple_readouts() uses alloc {
+    let mut m = [255u64;397];
+    m[357] = 1; m[358] = 0; m[359] = 2; m[360] = 2; m[396] = 3;
+    m[101] = 256; m[104] = 256;
+    m[116] = 257; m[117] = 253; m[132] = 251;
+    m[352] = 256; m[365] = 0;
+    m[366] = 254; m[367] = 256; m[370] = 262;
+    assert network::valid_multi(&m);
+    let mut layer: Vec<u8> = vec_new();
+    assert !update(&mut layer,&m,2,b"h",b"sum",b"n");
+    assert update(&mut layer,&m,1,b"h",b"sum",b"n");
+    assert std::bytes::starts_with(&layer,b"let tn0 = -4i32 + (h1 as i32) + (sum0 as i32) * 2i32 - (sum1 as i32) * 2i32;\nlet tn1 = 0i32 + (h0 as i32);\nlet n0 = ");
+    let mut heads: Vec<u8> = vec_new();
+    assert outputs(&mut heads,&m,b"n",b"y");
+    assert std::bytes::starts_with(&heads,b"let y0 = n0;\nlet y1 = 0u8;\nlet ty2 = 7i32 - (n0 as i32) + (n1 as i32);\n");
+}

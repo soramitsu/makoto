@@ -1,0 +1,228 @@
+use learn_sequence_decoder::{Context, Decoder, Head};
+use learn_sequence_rows::{FIVE, NONE, Row, Rows, START};
+
+// Rows up to a stop test. Each row is tested before it is emitted.
+
+/// Maximum emitted rows when the caller supplies no limit.
+pub const DEFAULT_LIMIT: usize = 4096;
+
+/// A state that a decoder reaches on a training input, and whether the sequence ends before it.
+#[derive(Copy)]
+pub struct Moment {
+    pub row: Row,
+    pub context: Context,
+    /// The zero-based position of the row.
+    pub index: usize,
+    pub stop: bool,
+}
+
+/// A stop test.
+pub trait Guard {
+    /// Whether the sequence ends before this row, which has the zero-based position `index`. A
+    /// row without channels ends nothing.
+    fn stops(&self, row: Row, context: Context, index: usize) -> bool
+        ensures row.width == 0 ==> !result;
+}
+
+/// A test with one answer for every row. It shows how to implement the trait.
+pub struct Always {
+    pub answer: bool,
+}
+
+example Always::stops(Always { answer: true }, FIVE, [0, 0, 0, 0], 0) == true;
+example Always::stops(Always { answer: true }, NONE, [0, 0, 0, 0], 0) != true;
+
+/// The accepted rows of a decoder. Every step takes the decoder and the test, which must be the
+/// same ones each time.
+#[derive(Copy)]
+pub struct GuardedRows {
+    /// The rows within the safety budget.
+    pub inner: Rows,
+    pub context: Context,
+    /// How many rows have been taken.
+    pub index: usize,
+    /// Whether the test has ended the sequence.
+    pub done: bool,
+}
+
+/// At most `n` rows for a context. Assumes `decoder.valid_readouts(context.len())`.
+pub fn guarded(decoder: &Decoder, context: &[u8], n: usize) -> GuardedRows
+    ensures !result.done && result.index == 0;
+
+example guarded(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    0,
+) == GuardedRows {
+    inner: Rows {
+        inputs: START,
+        context_width: 0,
+        row: NONE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    context: [0, 0, 0, 0],
+    index: 0,
+    done: false,
+};
+example guarded(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    0,
+) != GuardedRows {
+    inner: Rows {
+        inputs: START,
+        context_width: 0,
+        row: NONE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    context: [0, 0, 0, 0],
+    index: 0,
+    done: true,
+};
+
+/// Take the next row. `None` at the first row that the test stops, and from then on.
+pub fn next<G: Guard>(rows: &mut GuardedRows, decoder: &Decoder, guard: &G) -> Option<Row>
+    ensures old(rows).done ==> result == None
+    ensures old(rows).inner.remaining == 0 ==> result == None
+    ensures rows.inner.remaining <= old(rows).inner.remaining
+    ensures is_taken(result) ==> rows.inner.remaining < old(rows).inner.remaining;
+
+example next(
+    GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    } => GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Always { answer: true },
+) == None;
+example next(
+    GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    } => GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Always { answer: true },
+) != Some(FIVE);
+
+/// Whether there is a row.
+pub spec fn is_taken(row: Option<Row>) -> bool {
+    match row {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Collect the remaining rows of a test that reads no more of the position than its low byte.
+/// It does not reserve the full budget. `None` if the result cannot be reserved.
+pub fn collect<G: Guard>(rows: &mut GuardedRows, decoder: &Decoder, guard: &G) -> Option<Vec<u8>>
+    uses alloc
+    ensures old(rows).done
+        ==> match result {
+            Some(v) => v.len() == 0,
+            None => true,
+        };
+
+example collect(
+    GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    } => GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Always { answer: true },
+) == Some([]);
+example collect(
+    GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    } => GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Always { answer: true },
+) != Some([5]);

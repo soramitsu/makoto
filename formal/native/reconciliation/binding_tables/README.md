@@ -1,7 +1,7 @@
 # Argument bounds and reply choices
 
 The [checker](src/main.mkt) builds the two sets of Lean source tables.
-The [archive driver](../operand_proofs.py) checks the pinned inputs, runs
+The [archive driver](../operand_proofs.sh) checks the pinned inputs, runs
 the checker, and either replays the Lean modules or compares the archive
 with the regenerated files and report.
 

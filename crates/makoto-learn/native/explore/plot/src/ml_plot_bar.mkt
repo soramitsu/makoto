@@ -1,0 +1,153 @@
+use ml_buffer::Buffer;
+use ml_geometry::{Point, Rect, quarter};
+use ml_label::{Anchor, Baseline, font_for};
+use ml_markup::markup_in;
+use ml_plot_axes::{apart_from_name, value_side_in, write_ticks};
+use ml_plot_model::{Kind, Mark};
+use ml_plot_names::broken_in;
+use ml_plot_plan::{Role, Side, Spot, around, duplicate, quad, straight_spot, widest, write};
+use ml_plot_scale::{Range, Scale};
+use ml_plot_theme::face;
+use ml_plot_ticks::fall;
+use ml_real::max;
+
+pub fn power(t: &Theme, n: i32) -> Result<Label, Error> {
+    let none: Vec<Loaded> = vec_new();
+    power_in(&none, &t, n)
+}
+
+pub fn power_in(fonts: &[Loaded], t: &Theme, n: i32) -> Result<Label, Error> {
+    let mut b = Buffer::new();
+    b.text("\\times 10^{");
+    b.sint(n as i64);
+    b.byte(125);
+    let text = b.finish()?;
+    markup_in(&fonts, font_for(&fonts, face(&t)), t.small, &text)
+}
+
+pub fn write_power(texts: &mut Vec<Written>, t: &Theme, l: Label, x: f64, top: f64) -> Result<
+    (),
+    Error,
+> {
+    let spot = straight_spot(x, top + 0.75 * t.small, Anchor::Left, Baseline::Base);
+    write(&mut texts, Role::Power, l, spot)
+}
+
+pub fn reach(texts: &[Written], up: bool, from: f64) -> f64 {
+    let mut far = from;
+    for i in 0..texts.len() {
+        let r = around(quad(&texts[i].label, texts[i].spot));
+        far = max(far, if up { r.top } else { r.right });
+    }
+    far
+}
+
+fn scale_of(marks: &[Mark], i: usize) -> Scale {
+    if i < marks.len() { marks[i].look.scale } else { Scale::Linear }
+}
+
+pub fn write_bar(c: &mut Cell, f: &Figure, need: &Need) -> Result<(), Error> {
+    let none: Vec<Loaded> = vec_new();
+    write_bar_in(&none, &mut c, &f, &need)
+}
+
+pub fn write_bar_in(fonts: &[Loaded], c: &mut Cell, f: &Figure, need: &Need) -> Result<(), Error> {
+    let t = f.theme;
+    let left = max(reach(&c.texts, false, c.plot.right), c.plot.right + 0.5 * t.size)
+        + 0.5 * t.size;
+    let bar = Rect {
+        left: left,
+        bottom: c.plot.bottom,
+        right: left + 0.9 * t.size,
+        top: c.plot.top,
+    };
+    let a = bar_side(&fonts, &t, &f.marks, need.valued, need.values, bar.top - bar.bottom)?;
+    write_ticks(&mut c.texts, &t, &a, bar, true)?;
+    if a.ticks.power != 0 {
+        let l = power_in(&fonts, &t, a.ticks.power)?;
+        write_power(&mut c.texts, &t, l, bar.left, bar.top)?;
+    }
+    if c.panel < f.panels.len() && f.panels[c.panel].values.len() > 0 {
+        let lines = broken_in(
+            &fonts,
+            &f.panels[c.panel].values,
+            face(&t),
+            t.size,
+            max(bar.top - bar.bottom, 6.0 * t.size),
+            3,
+        )?;
+        let beside = widest_bar(&c.texts, bar.right) + apart_from_name(&t);
+        let middle = (bar.bottom + bar.top) / 2.0;
+        let end = middle + widest(&lines) / 2.0;
+        let start = past_power(&c.texts, bar.left, beside, end, apart_from_name(&t));
+        write_bar_name(&mut c.texts, &t, &lines, start, middle)?;
+    }
+    c.bar = Some(bar);
+    ml_vec::push(&mut c.scale, a)
+}
+
+/// Write the name of a colour bar, turned, with its first line next to `start`.
+fn write_bar_name(
+    texts: &mut Vec<Written>,
+    t: &Theme,
+    lines: &[Label],
+    start: f64,
+    middle: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..lines.len() {
+        let x = start + lines[0].ascent + fall(&lines, 0, i, t.size);
+        let spot = Spot {
+            at: Point { x: x, y: middle },
+            anchor: Anchor::Center,
+            baseline: Baseline::Base,
+            turn: quarter(1),
+        };
+        write(&mut texts, Role::NameBar, duplicate(&lines[i])?, spot)?;
+    }
+    Ok(())
+}
+
+/// Where the name of a bar begins that reaches up to `end`: at `start`, or behind the power of ten above the bar
+/// where a long name would run into it.
+fn past_power(texts: &[Written], left: f64, start: f64, end: f64, gap: f64) -> f64 {
+    let mut out = start;
+    for i in 0..texts.len() {
+        if texts[i].role == Role::Power {
+            let r = around(quad(&texts[i].label, texts[i].spot));
+            if r.left > left - 1.0 && r.bottom < end && r.right > start {
+                out = max(out, r.right + gap);
+            }
+        }
+    }
+    out
+}
+
+fn widest_bar(texts: &[Written], from: f64) -> f64 {
+    let mut far = from;
+    for i in 0..texts.len() {
+        if texts[i].role == Role::Bar {
+            far = max(far, around(quad(&texts[i].label, texts[i].spot)).right);
+        }
+    }
+    far
+}
+
+/// The axis of a colour bar. That of filled contours has its ticks at the levels.
+fn bar_side(
+    fonts: &[Loaded],
+    t: &Theme,
+    marks: &[Mark],
+    i: usize,
+    range: Range,
+    length: f64,
+) -> Result<Side, Error>
+    uses alloc
+{
+    if i < marks.len() && marks[i].kind == Kind::Regions {
+        return value_side_in(&fonts, &t, range, marks[i].look.scale, &marks[i].u, length);
+    }
+    let none: [f64; 0] = [];
+    value_side_in(&fonts, &t, range, scale_of(&marks, i), &none, length)
+}

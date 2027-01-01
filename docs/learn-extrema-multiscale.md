@@ -1,6 +1,6 @@
 # Multiscale search on unseen stars and EEG participants
 
-The [benchmark](../selfhost/learn/extrema/multiscale.mkt) fits
+The [benchmark](../toolchain/learn/extrema/multiscale.mkt) fits
 the [multiscale search strategy](learn-extrema-earthquakes.md#fitting-the-schedule)
 separately on Kepler flux and resting EEG. It reuses the stars, participants,
 folds and adaptive refinement baseline of the [transfer benchmark](learn-extrema-transfer.md).
@@ -91,7 +91,7 @@ mean gaps under multiscale search were EEG participants S007 and S015.
 * **Stars.** The [Kepler cohort](../crates/makoto-learn/examples/extrema/data/astronomy/cohort/README.md)
   contains 77,889 retained Q1 and Q2 flux samples in electrons/s.
   Gaps and removed observations make the time between neighboring rows
-  variable. The [row schedules](../selfhost/learn/extrema/staged.mkt)
+  variable. The [row schedules](../toolchain/learn/extrema/staged.mkt)
   use strides of 1, 2, 4, 8, 16, 32 or 64 retained observations. A jump
   can cross a gap between quarters. The fixed control uses a 25% pilot
   and a 16-row stride. Twenty of 24 learned schedules started at 64 rows.
@@ -114,7 +114,7 @@ does not classify transits or physiological events.
 
 ## Reproduce offline
 
-From the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+From the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust)
 and Python 3, run
 
 ```sh
@@ -124,9 +124,9 @@ do
 done
 mkdir -p target/extrema
 work=$(mktemp -d)
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/multiscale" multiscale
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/multiscale" multiscale
 "$work/multiscale" crates/makoto-learn/examples/extrema/data > target/extrema/multiscale.csv
-sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/studies-check.sh target/toolchain/makoto-seed
 report=crates/makoto-learn/examples/extrema/transfer.py
 python3 -B "$report" --multiscale < target/extrema/multiscale.csv > target/extrema/multiscale-summary.csv
 python3 -B "$report" --multiscale --overview < target/extrema/multiscale.csv > target/extrema/multiscale-overview.csv
@@ -140,7 +140,7 @@ The [report script](../crates/makoto-learn/examples/extrema/transfer.py)
 checks memberships, budgets and frozen schedules. Negative gap deltas
 favor the listed method. Median timings cover the search alone, over
 values ranked in advance. Use read counts to compare measurement cost.
-The [check](../selfhost/learn/extrema/studies-check.sh) compares the averages
+The [check](../toolchain/learn/extrema/studies-check.sh) compares the averages
 with the first table and tests every row.
 
 ## Credits

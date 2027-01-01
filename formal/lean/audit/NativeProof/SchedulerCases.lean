@@ -70,8 +70,8 @@ private def observed (width : Nat) : Answer → Option (List (List (List Int)))
   | .complete bs => some (bs.map (List.map (fun r => (List.range (width+1)).map r)))
   | _ => none
 
-/-- Compare against the actual Rust traversal matrices already regenerated
-by prefix_source.py, including row order and a negative signed atom. -/
+/-- Compare against the matrices that the actual expansion printed for
+PrefixSource.lean, including row order and a negative signed atom. -/
 theorem compiled_finished :
     observed 2 (beginRun [.atom (rowOf [3,2,-3]),.atom (rowOf [-4,1,2])] [(0,false),(1,true)]
       .disabled quiet 2 60) = some finishedRows := by decide

@@ -1,6 +1,7 @@
 # Shared orchestration for branch_execution.sh and loop_execution.sh.
-# Keep the Rust reference interpreter separate from the Makoto checks.
+# Keep the reference interpreter separate from the checks of its observations.
 source "$here/scalar_sources/replay.sh"
+source "$here/production/tools.sh"
 
 setup_execution() {
     local -a args
@@ -24,72 +25,51 @@ setup_execution() {
         esac
     done
     setup_receipts ${args[@]+"${args[@]}"}
-    if [[ -z $driver ]]; then driver=$(cargo_binary bin build --release --locked --offline -p makotoc --bin makotoc); fi
-    cp "$driver" "$work/makotoc"
+    if [[ -n $driver ]]; then MAKOTOC=$driver; fi
+    production_makotoc
+    # The front end of toolchain/front is one program and takes --std. An
+    # installed makotoc has neither property.
+    if [[ -d $(dirname "$MAKOTOC")/../libexec/makoto ]]; then
+        echo "$MAKOTOC is an installed compiler, --makotoc takes the program of toolchain/front/check.sh" >&2
+        return 2
+    fi
+    cp "$MAKOTOC" "$work/makotoc"
     if [[ -z ${EXECUTION:-} ]]; then
         build_kernel_tool execution
         EXECUTION=$work/execution/target/debug/execution
-    fi
-    if [[ -z ${RUNTIME_RVALUES:-} ]]; then
-        build_kernel_tool runtime_rvalues
-        RUNTIME_RVALUES=$work/runtime_rvalues/target/debug/runtime_rvalues
     fi
     if [[ $execution_kind == loop ]]; then
         if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
             build_kernel_tool receipt_identity
             RECEIPT_IDENTITY=$work/receipt_identity/target/debug/receipt_identity
         fi
-        if [[ -z ${RUNTIME_FRAMES:-} ]]; then
-            build_kernel_tool runtime_frames
-            RUNTIME_FRAMES=$work/runtime_frames/target/debug/runtime_frames
-        fi
     fi
 }
 
+# The statement, loop and contract rules that the proofs assume are pinned in
+# host_call/reviewed.txt. host_call/test.sh has their controls.
 check_interpreter() {
-    local runtime=$root/crates/makoto-interp/src
-    "$RUNTIME_RVALUES" slots "$runtime/value.rs" "$runtime/exec.rs" "$here"
-    if [[ $1 == Executed ]]; then
-        KAMOTSU=$KAMOTSU bash "$here/lowering.sh" loop_goals
-        "$RUNTIME_FRAMES" fold "$here/runtime_frames/guards.rs.in" "$runtime/exec/fold.rs"
-    fi
-    "$EXECUTION" rules "$1" "$here/execution/Rules.json" "$runtime"/{exec,value,spec_eval}.rs \
-        "$here/runtime_arithmetic"/{big_binary,big_shift}.rs.in
+    . "$here/host_call/tools.sh"
+    host_call_program
+    host_reviewed
+    if [[ $1 == Executed ]]; then KAMOTSU=$KAMOTSU bash "$here/lowering.sh" loop_goals; fi
 }
-
-# Resolve the precise dependency files reported by this Cargo build.
-build_interpreter() (
-    local name lib deps=
-    local -a libraries
-    libraries=()
-    cd "$root"
-    cargo build --locked --offline -p makoto-interp --message-format=json-render-diagnostics > "$work/libraries.json"
-    for name in makoto_core makoto_interp serde_json; do
-        lib=$(jq -ser --arg name "$name" '
-            [.[] | select(.reason == "compiler-artifact" and .target.name == $name) |
-              .filenames[] | select(endswith(".rlib"))] |
-              if length == 1 then .[0] else error("missing interpreter dependency") end' "$work/libraries.json")
-        libraries+=(--extern "$name=$lib")
-        deps=$(dirname "$lib")
-    done
-    rustc --edition=2021 "$here/${execution_kind}_execution.rs" -o "$work/execute" \
-        -L "dependency=$deps" "${libraries[@]}"
-)
 
 release_core() {
     local original=$1 pkg=$2 archive=$3 dir=$4
-    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work" "$work/makotoc" emit-core "$pkg" > "$dir/emitted"
+    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work" "$work/makotoc" emit-core --std "$root/std" "$pkg" > "$dir/emitted"
     "$EXECUTION" release "$original" "$dir/emitted" "$archive" > "$dir/$original.json"
-    build_interpreter
+    production_observer execution EXECUTION_OBSERVER
 }
 
 prove_execution() (
-    local dir=$1 original=$2 name=$3 inventory=$4 template=$5 goal=$6
+    local dir=$1 original=$2 name=$3 inventory=$4 template=$5 goal=$6 observed
     cd "$dir"
     if [[ $name != "$original" ]]; then
         "$EXECUTION" mutate "$name" "$original.json" > "$name.json"
     fi
-    "$work/execute" < "$name.json" > "$name.events"
+    if [[ $execution_kind == branch ]]; then observed=compare; else observed=countdown; fi
+    "$EXECUTION_OBSERVER" "$observed" "$name.json" > "$name.events"
     "$EXECUTION" events "$name" "$name.events" "$goal"
     "$EXECUTION" "$execution_kind" "$name" "$name.json" "$inventory" "$template" "$goal" > "$name.lean"
     export PATH=$lean_bin:$PATH LEAN_PATH=$dir:$modules:$formal/.lake/build/lib/lean

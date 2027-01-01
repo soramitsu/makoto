@@ -1,0 +1,551 @@
+use learn_failure::{put, refuse};
+use learn_sequence_affine::{arranged, explained};
+use learn_sequence_condition::{Condition, ZERO, at, at_least, byte, position_bit};
+use learn_sequence_program::{Key, MAX_DECISIONS, MAX_DEPTH, MAX_NODES, Step, alternatives, closing};
+use learn_sequence_rows::Row;
+use learn_sequence_rule::{Operand, channel, encoded};
+use learn_sequence_test::{Test, equal, read};
+use learn_sequence_tree::{Part, Predicate};
+use learn_sequence_tree_fit::classified;
+use ml_error::Error;
+
+/// A test and the number of terminal moments that it finds.
+#[derive(Copy)]
+struct Hit {
+    hits: usize,
+    test: Condition,
+}
+
+/// The distance of a position from the base.
+fn gap(m: Moment, base: Operand) -> Option<usize> {
+    let b: usize = read(base, m.row, m.context, 0) as usize;
+    if m.index < b {
+        return None;
+    }
+    Some(m.index - b)
+}
+
+/// A threshold beyond the largest continuing gap accepts every possible terminal for a given base
+/// without introducing any false stops.
+fn threshold(data: &[Moment], base: Operand) -> Option<Hit> {
+    let mut offset: usize = 0;
+    for i in 0..data.len() {
+        let m: Moment = data[i];
+        if !m.stop {
+            match gap(m, base) {
+                Some(n) => {
+                    if n >= offset {
+                        if n == 18446744073709551615usize {
+                            return None;
+                        }
+                        offset = n + 1;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if base.kind != ZERO.kind && offset > 18446744073709551360usize {
+        return None;
+    }
+    let mut hits: usize = 0;
+    for i in 0..data.len() {
+        let m: Moment = data[i];
+        if m.stop {
+            match gap(m, base) {
+                Some(n) => {
+                    if n >= offset {
+                        hits = hits +% 1;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if hits == 0 {
+        return None;
+    }
+    Some(Hit { hits: hits, test: at_least(base, offset) })
+}
+
+/// The threshold that finds the most terminal moments.
+fn best_threshold(data: &[Moment], width: usize, channels: usize) -> Option<Hit> {
+    let mut best: Option<Hit> = None;
+    let mut most: usize = 0;
+    for k in 0..13usize {
+        let used = k <= width +% channels;
+        if used {
+            let mut base: Operand = ZERO;
+            if k > 0 {
+                base = if k <= width { encoded(k - 1) } else { channel(k - 1 - width) };
+            }
+            match threshold(&data, base) {
+                Some(hit) => {
+                    if hit.hits > most {
+                        most = hit.hits;
+                        best = Some(hit);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    best
+}
+
+/// An exact test of the position, or else a bit that separates mixed data.
+#[derive(Copy)]
+struct Positions {
+    exact: Option<Condition>,
+    split: Option<Condition>,
+}
+
+/// The position of the first terminal moment.
+fn first_stop(data: &[Moment]) -> usize {
+    for i in 0..data.len() {
+        if data[i].stop {
+            return data[i].index;
+        }
+    }
+    0
+}
+
+/// Prefer an exact single bit or singleton position to many isolated thresholds. When position
+/// aliases under byte reduction, a high bit can also separate mixed data so each side learns its
+/// own byte rule.
+fn positions(data: &[Moment], stops: usize) -> Positions {
+    let first = first_stop(&data);
+    let mut singular = true;
+    let mut varied: usize = 0;
+    for i in 0..data.len() {
+        let m: Moment = data[i];
+        singular = singular && m.stop == (m.index == first);
+        varied = varied | (m.index ^ first);
+    }
+    if singular {
+        return Positions { exact: Some(at(first)), split: None };
+    }
+    let mut split: Option<Condition> = None;
+    let mut found = false;
+    let mut gain: u64 = 0;
+    for b in 0..64u32 {
+        if (varied >> b) & 1 != 0 {
+            let mut yes: usize = 0;
+            let mut positive: usize = 0;
+            for i in 0..data.len() {
+                if (data[i].index >> b) & 1 != 0 {
+                    yes = yes +% 1;
+                    if data[i].stop {
+                        positive = positive +% 1;
+                    }
+                }
+            }
+            let test = position_bit(b as% u8);
+            if yes == stops && positive == stops {
+                return Positions { exact: Some(test), split: None };
+            }
+            let p: u64 = (positive as u64) *% (data.len() as u64);
+            let q: u64 = (yes as u64) *% (stops as u64);
+            let delta: u64 = if p > q { p - q } else { q - p };
+            if b >= 8 && (delta > gain || !found) {
+                gain = delta;
+                found = true;
+                split = Some(test);
+            }
+        }
+    }
+    Positions { exact: None, split: split }
+}
+
+/// Move the moments that pass the test to the front, and count them.
+fn partition(data: &mut [Moment], test: Condition) -> usize
+    ensures result <= data.len()
+{
+    let mut mid: usize = 0;
+    for i in 0..data.len()
+        invariant mid <= i
+    {
+        let one: Moment = data[i];
+        if test.matches(one.row, one.context, one.index) {
+            data[i] = data[mid];
+            data[mid] = one;
+            mid = mid + 1;
+        }
+    }
+    mid
+}
+
+/// A byte test in the words of a program.
+fn translated(test: Test) -> Condition {
+    if test.kind == 0 && test.b.kind == 0 && test.b.value == 0 {
+        return byte(equal(test.a, test.b));
+    }
+    if test.kind == 2 && test.a.kind == 3 {
+        return position_bit(test.bit);
+    }
+    byte(test)
+}
+
+/// Append a byte tree below `depth`. False when the tree becomes too large or too deep.
+fn grafted(steps: &mut Vec<Step>, tree: &Predicate, depth: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let from: usize = steps.len();
+    let mut depths: [usize; 12] = [0; 12];
+    let mut pending: usize = 0;
+    let mut level: usize = depth;
+    for i in 0..tree.parts.len()
+        invariant pending <= 12
+    {
+        let part: Part = tree.parts[i];
+        if part.kind == 2 {
+            if level >= MAX_DEPTH || pending >= 12 {
+                return Ok(false);
+            }
+            level = level +% 1;
+            depths[pending] = level;
+            pending = pending + 1;
+            let after: usize = part.no +% from;
+            put(&mut steps, Step { kind: 2, test: translated(part.test), no: after })?;
+        } else {
+            put(&mut steps, closing(part.kind == 1))?;
+            if pending > 0 {
+                pending = pending - 1;
+                level = depths[pending];
+            }
+        }
+    }
+    Ok(steps.len() <= MAX_NODES)
+}
+
+/// A part of the data that waits for its subtree.
+#[derive(Copy)]
+struct Task {
+    start: usize,
+    end: usize,
+    depth: usize,
+    /// The branch that leads to the subtree.
+    parent: usize,
+}
+
+fn attach(steps: &mut [Step], parent: usize, at: usize) {
+    if parent < steps.len() {
+        steps[parent].no = at;
+    }
+}
+
+fn stopping(data: &[Moment]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..data.len() {
+        if data[i].stop {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// What to do with a part of the data that is mixed.
+struct Choice {
+    test: Option<Condition>,
+    /// A complete tree, if there is no test.
+    tree: Option<Predicate>,
+}
+
+fn choice(data: &[Moment], width: usize, channels: usize, stops: usize) -> Result<Choice, Failure>
+    uses alloc
+{
+    let best = best_threshold(&data, width, channels);
+    let mut found = Positions { exact: None, split: None };
+    let mut kept: Option<Condition> = None;
+    match best {
+        Some(hit) => {
+            if hit.hits != stops {
+                found = positions(&data, stops);
+            }
+            // Avoid making a long chain of singleton exceptions when only a tiny suffix happens to
+            // be positive in a large truth table.
+            if hit.hits >= stops / 32 {
+                kept = Some(hit.test);
+            }
+        }
+        None => {
+            found = positions(&data, stops);
+        }
+    }
+    match found.exact {
+        Some(test) => {
+            return Ok(Choice { test: Some(test), tree: None });
+        }
+        None => {}
+    }
+    match kept {
+        Some(test) => {
+            return Ok(Choice { test: Some(test), tree: None });
+        }
+        None => {}
+    }
+    let tree = classified(&data, width, channels)?;
+    match tree {
+        Some(p) => Ok(Choice { test: None, tree: Some(p) }),
+        None => Ok(Choice { test: found.split, tree: None }),
+    }
+}
+
+/// The steps for all data, in preorder. `None` when there would be too many or too deep ones, or
+/// when the decisions are in conflict.
+fn build(data: &mut [Moment], width: usize, channels: usize) -> Result<Option<Vec<Step>>, Failure>
+    uses alloc
+{
+    let mut steps: Vec<Step> = vec_new();
+    let mut waiting: Vec<Task> = vec_new();
+    let mut now: Task = Task { start: 0, end: data.len(), depth: 0, parent: MAX_NODES };
+    for k in 0..MAX_NODES {
+        if now.start > now.end || now.end > data.len() || steps.len() >= MAX_NODES {
+            return Ok(None);
+        }
+        let all: usize = now.end - now.start;
+        let stops = stopping(&data[now.start..now.end]);
+        let mut complete = false;
+        if stops == 0 || stops == all {
+            put(&mut steps, closing(stops != 0))?;
+            complete = true;
+        } else {
+            if now.depth == MAX_DEPTH {
+                return Ok(None);
+            }
+            let next = choice(&data[now.start..now.end], width, channels, stops)?;
+            match next.tree {
+                Some(p) => {
+                    let fits = grafted(&mut steps, &p, now.depth)?;
+                    if !fits {
+                        return Ok(None);
+                    }
+                    complete = true;
+                }
+                None => {}
+            }
+            match next.test {
+                Some(test) => {
+                    let passed = partition(&mut data[now.start..now.end], test);
+                    let mid: usize = now.start +% passed;
+                    let below: usize = now.depth +% 1;
+                    let parent: usize = steps.len();
+                    let later = Task { start: mid, end: now.end, depth: below, parent: parent };
+                    put(&mut waiting, later)?;
+                    put(&mut steps, Step { kind: 2, test: test, no: 0 })?;
+                    now = Task { start: now.start, end: mid, depth: below, parent: parent };
+                }
+                None => {
+                    if !complete {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        if complete {
+            let next = ml_vec::pop(&mut waiting);
+            match next {
+                Some(task) => {
+                    let place: usize = steps.len();
+                    attach(&mut steps, task.parent, place);
+                    now = task;
+                }
+                None => {
+                    return Ok(Some(steps));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The place of a test among alternatives.
+fn rank(t: Condition) -> u64 {
+    if t.kind == 0 {
+        return 0;
+    }
+    if t.kind == 3 && t.feature.kind == 2 && t.feature.value < 4 {
+        return 1 + (t.feature.value as u64);
+    }
+    10
+}
+
+/// Put the tests of a simple chain of alternatives in order: byte tests, thresholds with a context
+/// byte, and others.
+fn canonical(f: Function) -> Result<Function, Failure>
+    uses alloc
+{
+    match f.any_of()? {
+        Some(tests) => {
+            let mut sorted: Vec<Condition> = vec_new();
+            for r in 0..11u64 {
+                for i in 0..tests.len() {
+                    if i < tests.len() {
+                        let t: Condition = tests[i];
+                        if rank(t) == r {
+                            put(&mut sorted, t)?;
+                        }
+                    }
+                }
+            }
+            alternatives(&sorted)
+        }
+        None => Ok(f),
+    }
+}
+
+fn same_state(a: Key, b: Key) -> bool {
+    !a.before(b) && !b.before(a)
+}
+
+/// The table of the terminal states. `None` when decisions are in conflict.
+fn table(data: &[Moment], width: usize) -> Result<Option<Function>, Failure>
+    uses alloc
+{
+    // Sorting also puts contradictory decisions next to each other.
+    let order = arranged(&data, true)?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut last: Key = Key {
+        index: 0,
+        row: Row { bytes: [0; 8], width: 0 },
+        context: [0; 4],
+        context_width: 9,
+    };
+    let mut stop = false;
+    for i in 0..order.len() {
+        if i < order.len() {
+            let k: usize = order[i];
+            if k < data.len() {
+                let m: Moment = data[k];
+                let key = Key {
+                    index: m.index,
+                    row: m.row,
+                    context: m.context,
+                    context_width: width,
+                };
+                if same_state(last, key) {
+                    if m.stop != stop {
+                        return Ok(None);
+                    }
+                } else {
+                    if m.stop {
+                        put(&mut keys, key)?;
+                    }
+                    last = key;
+                    stop = m.stop;
+                }
+            }
+        }
+    }
+    Ok(Some(Function { steps: vec_new(), keys: keys }))
+}
+
+fn selected(data: &[Moment], width: usize, channels: usize, symbolic: bool) -> Result<
+    Option<Function>,
+    Failure,
+>
+    uses alloc
+{
+    let rule = explained(&data, width, channels)?;
+    match rule {
+        Some(f) => {
+            return Ok(Some(f));
+        }
+        None => {}
+    }
+    let mut own: Vec<Moment> = vec_new();
+    for i in 0..data.len() {
+        put(&mut own, data[i])?;
+    }
+    let built = build(&mut own, width, channels)?;
+    match built {
+        Some(steps) => {
+            let f = canonical(Function { steps: steps, keys: vec_new() })?;
+            return Ok(Some(f));
+        }
+        None => {}
+    }
+    if symbolic {
+        return Ok(None);
+    }
+    table(&own, width)
+}
+
+fn moment(d: &Decision) -> Moment {
+    let mut row: Row = Row { bytes: [0; 8], width: d.row.len() };
+    for i in 0..8usize {
+        if i < d.row.len() {
+            row.bytes[i] = d.row[i];
+        }
+    }
+    let mut context: [u8; 4] = [0; 4];
+    for i in 0..4usize {
+        if i < d.context.len() {
+            context[i] = d.context[i];
+        }
+    }
+    Moment { row: row, context: context, index: d.index, stop: d.stop }
+}
+
+fn fitted(samples: &[Decision], symbolic: bool) -> Result<Function, Failure>
+    uses alloc
+    ensures samples.len() == 0 ==> is_err(result)
+{
+    if samples.len() == 0 {
+        return Err(refuse(Error::Domain, "expected a decision"));
+    }
+    let width: usize = samples[0].context.len();
+    let channels: usize = samples[0].row.len();
+    if width > 4 || channels == 0 || channels > 8 || samples.len() > MAX_DECISIONS {
+        return Err(refuse(Error::Domain, "invalid decision dimensions or sample count"));
+    }
+    let mut data: Vec<Moment> = vec_new();
+    for i in 0..samples.len() {
+        if samples[i].row.len() != channels || samples[i].context.len() != width {
+            return Err(refuse(Error::Domain, "inconsistent decision dimensions"));
+        }
+        put(&mut data, moment(&samples[i]))?;
+    }
+    match selected(&data, width, channels, symbolic)? {
+        Some(f) => Ok(f),
+        None => Err(conflict(symbolic)),
+    }
+}
+
+fn conflict(symbolic: bool) -> Failure
+    uses alloc
+{
+    if symbolic {
+        return refuse(
+            Error::Domain,
+            "conflicting decisions or no symbolic stop rule found within the search budget",
+        );
+    }
+    refuse(Error::Domain, "conflicting decisions at the same state and position")
+}
+
+pub fn fit(samples: &[Decision]) -> Result<Function, Failure> {
+    fitted(&samples, false)
+}
+
+pub fn fit_generalizing(samples: &[Decision]) -> Result<Function, Failure> {
+    fitted(&samples, true)
+}
+
+impl Learner for Programs {
+    fn learn(&mut self, moments: &[Moment]) -> Result<bool, Failure>
+        uses alloc
+    {
+        if moments.len() == 0 || self.width > 4 || self.channels > 8 {
+            return Ok(false);
+        }
+        let f = selected(&moments, self.width, self.channels, self.symbolic)?;
+        match f {
+            Some(g) => {
+                self.best = Some(g);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}

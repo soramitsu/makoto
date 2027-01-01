@@ -1,0 +1,228 @@
+// Single functions of the proof rules by name, for the case files. The tests
+// in crates/kamotsu/src/native_proof call the same functions directly. The
+// checker does not use this module.
+use np_cases::simplify;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_num::int_value;
+use np_num::lit;
+use np_rows::Branches;
+use ob_term::Terms;
+use ob_term::push;
+use ob_term::var;
+
+pub struct Reply { pub known: bool, pub yes: bool, pub terms: Vec<u64> }
+
+fn is(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// A single term, or no answer.
+fn give(a: u64, out: &mut Reply) uses alloc { out.yes = a != 0; if a != 0 { push(&mut out.terms,a); } }
+
+// The number of arguments of a function by its name, or 99.
+fn arguments(f: &[u8]) -> usize {
+    if is(&f,b"tail-range") || is(&f,b"specialize") || is(&f,b"fixed-difference") || is(&f,b"literals") || is(&f,b"prefix-laws") || is(&f,b"slice-parts") { return 2; }
+    if is(&f,b"multiple") { return 4; }
+    if is(&f,b"length-in") { return 3; }
+    if is(&f,b"sufficient") || is(&f,b"pointwise-copy") || is(&f,b"function-ranges") || is(&f,b"refutation") || is(&f,b"arithmetic-laws") { return 0; }
+    if is(&f,b"observed-instances") || is(&f,b"stored-claim") || is(&f,b"quotient-facts") || is(&f,b"payloads") || is(&f,b"vector-window") { return 0; }
+    if is(&f,b"cases") || is(&f,b"joined-option") || is(&f,b"stride") || is(&f,b"argument") || is(&f,b"guards") || is(&f,b"copied-integers") || is(&f,b"construction") || is(&f,b"separate-claim") || is(&f,b"products") { return 0; }
+    if is(&f,b"endpoints") { return 0; }
+    if is(&f,b"branch-reads") || is(&f,b"point") { return 1; }
+    if is(&f,b"successor") || is(&f,b"fold-count") || is(&f,b"word-facts") || is(&f,b"consequences") || is(&f,b"counterexamples") { return 1; }
+    if is(&f,b"vector-view") || is(&f,b"digits-radix") || is(&f,b"encoded-prefix") || is(&f,b"prefix-codec") || is(&f,b"fold-shape") || is(&f,b"fold-ranges") || is(&f,b"length-base") { return 1; }
+    if is(&f,b"domain") || is(&f,b"logical-form") || is(&f,b"exact") || is(&f,b"lengths") { return 1; }
+    99
+}
+
+// Functions of one or more terms.
+fn of_terms(f: &[u8], xs: &[u64], g: &mut Goal, r: &Rules, out: &mut Reply, t: &mut Terms) -> bool uses alloc {
+    let mut room = 128usize;
+    if is(&f,b"successor") { let a = np_prefix_copy::successor(xs[0],&mut t); give(a,&mut out); return true; }
+    if is(&f,b"tail-range") { let a = np_prefix_copy::tail_range(xs[0],xs[1],&mut t); give(a,&mut out); return true; }
+    if is(&f,b"fold-count") { let a = np_countdown::simple(xs[0],&mut t); give(a,&mut out); return true; }
+    if is(&f,b"domain") { let a = np_sums::domain_premise(xs[0],&mut t); give(a,&mut out); return true; }
+    if is(&f,b"logical-form") { let a = np_path::logical(xs[0],&mut room,&mut t); give(a,&mut out); return true; }
+    if is(&f,b"lengths") { let a = np_frames::lengths(xs[0],&mut room,0,&mut t); give(a,&mut out); return true; }
+    if is(&f,b"vector-view") { let a = np_constructor::vector_view(xs[0],&mut t); give(a,&mut out); return true; }
+    if is(&f,b"digits-radix") {
+        let v = ob_footprint::radix_codec_radix(&r.d,xs[0],&mut t);
+        let a = if v.good { lit(v.v,&mut t) } else { 0 };
+        give(a,&mut out);
+        return true;
+    }
+    if is(&f,b"length-base") {
+        let b = np_radix::length_base(&r.d,xs[0],&mut t);
+        let a = if b != 0 { lit(b as i128,&mut t) } else { 0 };
+        give(a,&mut out);
+        return true;
+    }
+    if is(&f,b"length-in") {
+        let b = np_radix::length_in(&r.d,xs[0],xs[1],xs[2],&mut t);
+        let a = if b != 0 { lit(b as i128,&mut t) } else { 0 };
+        give(a,&mut out);
+        return true;
+    }
+    if is(&f,b"prefix-codec") { let a = ob_footprint::prefix_codec(&r.d,xs[0],&mut t); give(a,&mut out); return true; }
+    if is(&f,b"encoded-prefix") {
+        // The ranges of the elements, each as two numerals.
+        let mut ranges: Vec<u64> = vec_new();
+        out.yes = ob_footprint::encoded_prefix_ranges(&r.d,xs[0],&mut ranges,&mut t);
+        for i in 0usize..ranges.len() { let v = ob_ground::int_of(ranges[i],&t); push(&mut out.terms,lit(v,&mut t)); }
+        return true;
+    }
+    if is(&f,b"fold-shape") {
+        // Whether the step uses no position, for a function that is a fold.
+        let fp = ob_footprint::fold_footprint(&r.d,xs[0],&mut t);
+        out.yes = fp.good;
+        let shifted = if fp.shifted { 1i128 } else { 0i128 };
+        if fp.good { push(&mut out.terms,lit(shifted,&mut t)); }
+        return true;
+    }
+    if is(&f,b"fold-ranges") {
+        // The bounds that a fold asks of the elements, each as two numerals.
+        let fp = ob_footprint::fold_footprint(&r.d,xs[0],&mut t);
+        out.yes = fp.good;
+        for i in 0usize..fp.ranges.len() { let v = ob_ground::int_of(fp.ranges[i],&t); push(&mut out.terms,lit(v,&mut t)); }
+        return true;
+    }
+    if is(&f,b"exact") {
+        let mut e = np_exact::new_exact();
+        let a = np_exact::fold(&mut e,&r.d,xs[0],&mut t);
+        give(a,&mut out);
+        return true;
+    }
+    if is(&f,b"multiple") {
+        let sign = int_value(&t,xs[2]);
+        let k = int_value(&t,xs[3]);
+        let a = np_affine::multiple(&g,xs[0],xs[1],sign.v,k.v,&mut t);
+        give(a,&mut out);
+        return true;
+    }
+    if is(&f,b"literals") {
+        room = 64;
+        let id = ob_term::arg(&t,xs[1],0);
+        out.yes = np_discrete::literals(xs[0],id,&mut out.terms,&mut room,&t);
+        return true;
+    }
+    if is(&f,b"word-facts") { let all = np_word_fields::facts(xs[0],&mut t); np_map::append(&mut out.terms,&all); out.yes = all.len() > 0; return true; }
+    if is(&f,b"consequences") { let all = np_invert::consequences(&r,&g,xs[0],&mut t); np_map::append(&mut out.terms,&all); return true; }
+    if is(&f,b"counterexamples") { let all = np_logic::counterexamples(&g,xs[0],&mut t); np_map::append(&mut out.terms,&all); return true; }
+    if is(&f,b"slice-parts") { np_frame_parts::subrange_parts(xs[0],xs[1],&mut out.terms,&mut t); return true; }
+    if is(&f,b"prefix-laws") { np_prefix_fold::laws(&mut g,xs[0],xs[1],&mut t); return true; }
+    if is(&f,b"specialize") {
+        let premise = int_value(&t,xs[0]);
+        let variable = int_value(&t,xs[1]);
+        out.yes = np_logic::specialize(&mut g,premise.v as% u64,variable.v as% u64,&mut t);
+        return true;
+    }
+    if is(&f,b"branch-reads") {
+        // The argument is the number of premises before the universals.
+        let n = int_value(&t,xs[0]);
+        let before = (n.v as% u64) as usize;
+        let s = np_instantiate::branch_reads(&mut g,before,&mut t);
+        out.yes = s == 2;
+        return s != 0;
+    }
+    if is(&f,b"point") {
+        let index = ob_term::arg(&t,xs[0],0);
+        out.yes = np_instantiate::point_observation(&mut g,index,&mut t);
+        return true;
+    }
+    if is(&f,b"fixed-difference") {
+        let v = int_value(&t,xs[1]);
+        out.yes = np_finite::specialize(&mut g,xs[0],v.v,&mut t);
+        return true;
+    }
+    false
+}
+
+// Functions of the whole goal.
+fn of_goal(f: &[u8], g: &mut Goal, r: &Rules, out: &mut Reply, t: &mut Terms) -> bool uses alloc {
+    if is(&f,b"endpoints") { out.yes = np_instantiate::bounded_endpoints(&mut g,&mut t); return true; }
+    if is(&f,b"sufficient") { let a = np_prefix_copy::sufficient(&g,&mut t); give(a,&mut out); return true; }
+    if is(&f,b"pointwise-copy") { let a = np_prefix_copy::pointwise(&g,&mut t); give(a,&mut out); return true; }
+    if is(&f,b"function-ranges") { np_prefix_copy::function_ranges(&mut g,&mut t); return true; }
+    if is(&f,b"refutation") { out.yes = np_logic::refutation(&mut g,&mut t); return true; }
+    if is(&f,b"arithmetic-laws") { np_discrete::arithmetic_laws(&r,&mut g,&mut t); return true; }
+    if is(&f,b"observed-instances") { out.yes = np_specialize::extend(&mut g,&mut t); return true; }
+    if is(&f,b"stored-claim") { np_stored::on_claim(&mut g,&mut t); return true; }
+    if is(&f,b"quotient-facts") { np_discrete_ranges::quotient_facts(&mut g,&mut t); return true; }
+    if is(&f,b"payloads") { out.yes = np_refuted::payloads(&mut g,&mut t); return true; }
+    if is(&f,b"vector-window") { out.yes = np_windows::vector(&mut g,&mut t); return true; }
+    if is(&f,b"guards") { np_guards::simplify(&mut g,&mut t); return true; }
+    if is(&f,b"copied-integers") { out.yes = np_frame_parts::copied_integers(&mut g,&mut t); return true; }
+    if is(&f,b"cases") { let none: Vec<u64> = vec_new(); out.yes = simplify(&mut g,&none,&mut t); return true; }
+    if is(&f,b"construction") { let all = np_radix::construction(&r.d,&g,&mut t); np_map::append(&mut out.terms,&all); out.yes = all.len() > 0; return true; }
+    if is(&f,b"separate-claim") { let a = ob_equations::separate_predicate_claim(&g,&mut t); give(a,&mut out); return true; }
+    if is(&f,b"products") {
+        // How many products of names get a variable of their own.
+        let mut q = np_products::new_products();
+        out.yes = np_abstract::prepare_products(&r.d,&mut g,&mut q,&mut t);
+        let n = ob_term::num(q.named as u64,&mut t);
+        give(n,&mut out);
+        return true;
+    }
+    if is(&f,b"joined-option") {
+        let id = np_steps::joined_option(&g,&t);
+        out.yes = id != 0;
+        if id != 0 { let x = var(id,&mut t); push(&mut out.terms,x); }
+        return true;
+    }
+    if is(&f,b"stride") {
+        let s = np_finite::stride_of(&g,&t);
+        out.yes = s.x != 0;
+        if s.x == 0 { return true; }
+        let step = lit(s.step,&mut t);
+        let max = lit(s.max,&mut t);
+        let all = [s.x,s.index,step,max];
+        np_map::append(&mut out.terms,&all);
+        return true;
+    }
+    if is(&f,b"argument") {
+        let s = np_finite::argument_of(&g,&t);
+        out.yes = s.good;
+        if !s.good { return true; }
+        let x = var(s.id,&mut t);
+        let low = lit(s.low,&mut t);
+        let high = lit(s.high,&mut t);
+        let all = [x,low,high];
+        np_map::append(&mut out.terms,&all);
+        return true;
+    }
+    false
+}
+
+// The answer of a function: whether it has one, its terms, and what it does
+// to the goal.
+pub fn call(f: &[u8], xs: &[u64], g: &mut Goal, r: &Rules, t: &mut Terms) -> Reply uses alloc {
+    let mut out = Reply { known: false, yes: true, terms: vec_new() };
+    if xs.len() != arguments(&f) { return out; }
+    let known = if xs.len() == 0 { of_goal(&f,&mut g,&r,&mut out,&mut t) } else { of_terms(&f,&xs,&mut g,&r,&mut out,&mut t) };
+    out.known = known;
+    out
+}
+
+pub const YES: u64 = 0;
+pub const NO: u64 = 1;
+pub const UNKNOWN: u64 = 2;
+fn state(ok: bool) -> u64 { if ok { YES } else { NO } }
+
+// The rows of a function that a translation tries among others.
+pub fn rows(f: &[u8], xs: &[u64], g: &Goal, r: &Rules, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if is(&f,b"classified") { let ok = np_path::classified(&r.d,&g,&xs,&mut out,&mut t); return state(ok); }
+    if is(&f,b"without") && xs.len() == 1 { let ok = np_refuted::without(&r,&g,xs[0],&mut out,&mut t); return state(ok); }
+    if xs.len() != 0 { return UNKNOWN; }
+    if is(&f,b"linear-slice") { let ok = np_linear_slice::branches(&g,&mut out,&mut t); return state(ok); }
+    if is(&f,b"symbolic-hit") { let ok = np_stored::symbolic_hit(&r,&g,&mut out,&mut t); return state(ok); }
+    if is(&f,b"alternatives") { let s = np_returns::alternatives(&r,&g,&g,&mut out,&mut t); return state(s == np_returns::DONE); }
+    if is(&f,b"decompose") { let ok = np_returns::decompose(&r,&g,false,&mut out,&mut t); return state(ok); }
+    if is(&f,b"shift") { let ok = np_observations::shift(&r,&g,&mut out,&mut t); return state(ok); }
+    if is(&f,b"preserved") { let s = np_returns::preserved(&r,&g,&mut out,&mut t); return state(s == np_returns::DONE); }
+    if is(&f,b"construction") { let ok = np_refuted::construction(&r,&g,&mut out,&mut t); return state(ok); }
+    if is(&f,b"pointwise") { let ok = np_observations::pointwise(&r,&g,&mut out,&mut t); return state(ok); }
+    UNKNOWN
+}

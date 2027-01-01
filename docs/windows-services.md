@@ -12,7 +12,7 @@ program needing the services runtime, Kamotsu selects `cc-windows-x86_64/2`
 or `cc-windows-arm64/2`. These recipes measure the base recipe, compile
 flags, ABI headers, runtime sources, import definitions and linker arguments.
 The Ofuda records `windows-host-runtime/1`. Direct system calls from the
-generated object are refused. The [PE reader](../crates/makoto-cgen/src/recipe/pe.rs)
+generated object are refused. The [PE reader](../toolchain/recipe/rc_pe.mkt)
 checks the named imports separately for Kernel32, Ntdll, Advapi32, BCrypt,
 Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
 
@@ -70,31 +70,41 @@ Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
 
 ## Reproduce on each native host
 
-The portable C tests use the Windows SDK and MSVC runtime. If Clang and
-LLD are installed outside the release directory, set
-`$env:MAKOTO_TEST_CLANG` to the absolute path of `clang.exe` and run
-`cargo test --release --locked -p makoto-cgen`. The tests use binary
-streams and trap on undefined behavior without a separate sanitizer runtime.
-The release recipes and freestanding ABI tests still require the pinned
-tools in `C:/Program Files/LLVM/bin`.
+Follow the [Windows build instructions](../formal/native/windows/README.md#build-the-tools-on-windows)
+for Kamotsu and `makotoc`. Set `$bin` to their directory. The portable C tests
+of the back end and the checks of the Windows recipe that need no Windows
+tools run on macOS and Linux.
+
+```sh
+sh toolchain/check-tools.sh target/toolchain/makoto-seed cgen recipe
+```
+
+The release recipes and freestanding ABI tests require the pinned tools in
+`C:/Program Files/LLVM/bin`.
 
 Run these commands in a disposable checkout. Select `aarch64` for Windows
 on ARM64. Keep the same compiler executable for each complete sequence.
 
 ```powershell
 $arch = "x86_64"
-cargo build --release --locked -p kamotsu -p makotoc
-cargo build --release --locked -p kamotsu --example echo_core
-cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
-python -B formal/native/windows/scheduler.py --architecture $arch
-python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
+$bin = "target\makoto\bin"
+$env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
+sh formal/native/windows/scheduler.sh --architecture $arch
+python -B scripts/check-windows-services.py --kamotsu $bin/kamotsu.exe --architecture $arch --observer $bin/makotoc.exe
 ```
 
-The C ABI regression builds the client twice, compares PE bytes, checks
-import restrictions and runs it against real files, clocks, tasks and TCP
-sockets. The same test command runs a generated program with four workers
-in both checked and release mode. Each worker updates a shared mutex
-payload and a shared atomic 1,000 times. Both totals must equal 4,000.
+The C ABI regression is the part `windows_services` of
+[the recipe checks](../toolchain/recipe/check.sh). It
+builds the client twice, compares PE bytes and checks
+import restrictions. On Windows it also runs the client against real files,
+clocks, tasks and TCP sockets.
+The same part builds a generated program with four workers, each of which
+updates a shared mutex payload and a shared atomic 1,000 times, in checked and
+release mode. Both totals must equal 4,000. Its C is in
+`toolchain/recipe/cases/contention-checked.c` and `contention-release.c`, and
+[the back end checks](../toolchain/cgen/check.sh) compare those files with what
+the emitter writes. The program has not run on Windows yet. Only a Windows host
+starts it.
 The package gate checks `gate`, a file and process-input fixture
 and `echo`. An additional unreviewed run of `host_additions` exercises
 modes 6 and 7, IPv4 and IPv6 listeners, `TCP_NODELAY` and the unsupported
@@ -131,15 +141,16 @@ The [setup script](../scripts/windows-crypto/setup.ps1) selects the OS
 architecture, builds the provider, recompiles the bridge to check the bytes
 and sets `MAKOTO_WINDOWS_CRYPTO` in the current session. For an existing
 cache use `-Offline`. Add `-Check` to compare a complete rebuild with
-the installed inputs. To exercise the resulting compiler and provider run
+the installed inputs. To exercise the provider with a Windows build of Kamotsu
+in `$bin` run
 
 ```powershell
 $arch = Split-Path $env:MAKOTO_WINDOWS_CRYPTO -Leaf
-python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu target/release/kamotsu.exe
+python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu $bin/kamotsu.exe
 & ./formal/native/windows/provider_cases/run.ps1 -Architecture $arch
-python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe
-python -B scripts/windows-crypto/check-tls.py --architecture $arch
-$env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu $bin/kamotsu.exe
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu $bin/kamotsu.exe
+$env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
 python -B scripts/windows-crypto/check-tls.py --architecture $arch --trace-output target/tls-trace.json
 ```
 
@@ -162,7 +173,7 @@ does not establish their provenance. Rebuild them from trusted inputs or
 compare the plan against an independently approved digest.
 
 Kamotsu checks each file again when copying it into a private link stage.
-The [recipe](../crates/makoto-cgen/src/recipe/windows/provider.rs) uses the
+The [recipe](../toolchain/recipe/rc_win_provider.mkt) uses the
 static CRT entry, separate names for freestanding I/O and allocation, and
 an explicit link list with default libraries disabled. Winsock imports are
 generated by name. The PE reader checks the extra [DLL and symbol pairs](../crates/makoto-cgen/src/recipe/windows/provider-imports.txt)
@@ -234,20 +245,20 @@ sign on behalf of the operator or alter the inputs to the machine audit.
 The [Makoto packet checker](../formal/native/windows/receipt_checks/src/packet.mkt) collects
 the exact review subjects and sealed specifications for all 15 packages,
 including the linked interface of `echo`. Start with fresh local exports.
-Use the [provider setup](#static-tls-and-cryptography) and build the release
-tools first. Run from the checkout with the release tools on the path.
+Use the [provider setup](#static-tls-and-cryptography) first and set `$bin` to the
+directory of the Windows tools. Run from the checkout with that directory on the path.
 
 ```powershell
 $arch = Split-Path $env:MAKOTO_WINDOWS_CRYPTO -Leaf
-python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
-python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
-python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
-$env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
+python -B scripts/check-windows-reviews.py --kamotsu $bin/kamotsu.exe --observer $bin/makotoc.exe --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu $bin/kamotsu.exe --export target/windows-provider
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu $bin/kamotsu.exe --export target/windows-provider
+$env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
 python -B scripts/windows-crypto/check-tls.py --architecture $arch --trace-output target/windows-provider/tls-trace.json
-python -B formal/native/windows/release_bundle.py packet $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
+sh formal/native/windows/release_bundle.sh packet $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
 ```
 
-The [release adapter](../formal/native/windows/release_bundle.py) checks the
+The [release adapter](../formal/native/windows/release_bundle.sh) checks the
 ZIP archives and supplies only the verified subjects and Ofuda to Makoto.
 The checker reads the checkout specifications, reconstructs the sealed
 interfaces and writes a fresh directory. The portable comparison runs with
@@ -270,8 +281,10 @@ CI runs both architectures with [console and services signatures](../scripts/win
 15 specifications as a contributor. For a delegated review the repository
 variable `MAKOTO_WINDOWS_DELEGATED_REVIEW` pins a SHA-256 digest of both
 signature collections, including reviewer keys and subject digests, and all
-six policy files. [The review checker](../formal/native/windows/approval.py)
-compares this value before the native builds and again at qualification.
+six policy files. [The review checker](../formal/native/windows/approval.sh)
+rebuilds and compares this value with jq before the native builds, when no
+compiler exists yet. Qualification compares it again with the Makoto policy
+reader.
 The pin must come from the approved review packet outside the candidate
 checkout. A change to the scope requires a fresh review.
 
@@ -323,16 +336,14 @@ targets. Its `reviewed` field is always false. It contributes no goals to
 the 847 reviewed obligations. Verify older version 2 reports with their
 matching checkout. To verify a report, check out its expected commit
 with LF line endings, authenticate `gh` and supply the expected run, attempt
-and full Git object ID. Use a fresh directory. For a delegated run set
+and full Git object ID. The shell hosts need jq 1.7 or later, OpenSSL 3,
+unzip and xxd on PATH. Use a fresh directory. For a delegated run set
 `$pin` to the digest from the approval packet. Leave it empty when the
-run has no delegation. To require production also append `"--operator-env"`
+run has no delegation. Set `$bin` as above. To require production also append `"--operator-env"`
 to `$review` and supply the two operator variables.
 
 ```powershell
-python -m pip install --only-binary=:all: cryptography
-cargo build --locked -p kamotsu -p makotoc
-if ($LASTEXITCODE) { throw "Checker build failed" }
-$env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
+$env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
 $review = @()
 if ($pin) { $review += @("--delegated-review", $pin) }
 $root = "target/$run-$attempt"
@@ -348,7 +359,7 @@ foreach ($arch in "x86_64", "aarch64") {
 }
 gh run download $run --repo soramitsu/makoto --name "windows-qualification-$attempt" --dir "$root/final"
 if ($LASTEXITCODE) { throw "Qualification download failed" }
-python -B formal/native/windows/compare_targets.py --qualify --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
+sh formal/native/windows/compare_targets.sh --qualify --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
 if ($LASTEXITCODE) { throw "Release verification failed" }
 ```
 

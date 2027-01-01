@@ -1,0 +1,364 @@
+// Read the normalized inputs and the two independent result streams in
+// lockstep. The launcher stages stdout until the streams have all ended.
+// report human|json ITEM OTHER|- LIMIT|- INPUT_TYPES OUTPUT_TYPES
+//        ROWS ORIGINAL ACTUAL|- ORIGINAL_ID OTHER_ID|-
+// ID is a lock digest, optionally followed by :sources:review (or :-).
+mod streams;
+use streams::argument;
+use streams::grow;
+use streams::named;
+use streams::stream;
+use streams::row;
+use streams::read;
+use streams::types;
+use streams::Types;
+use streams::Row;
+use streams::BOOLEAN;
+use std::bytes::equal;
+use std::byte_index::compare;
+use std::decimal::is_canonical_integer;
+
+fn hex_digest(s: &[u8]) -> bool {
+    if s.len() != 64 { return false; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !(48 <= c && c <= 57) && !(97 <= c && c <= 102) { return false; }
+    }
+    true
+}
+
+fn valid_identity(s: &[u8]) -> bool {
+    if s.len() == 64 { return hex_digest(&s); }
+    if s.len() != 131 && s.len() != 194 { return false; }
+    if s[64] != 58 || s[129] != 58 || !hex_digest(&s[0..64]) || !hex_digest(&s[65..129]) { return false; }
+    if s.len() == 131 { return s[130] == 45; }
+    hex_digest(&s[130..194])
+}
+
+// Decimal magnitudes stay in the same radix as the source and the
+// report. Subtraction, carry propagation and formatting each take
+// linear time even for coordinates far wider than the machine words.
+fn larger(a: &[u8], b: &[u8]) -> bool {
+    a.len() > b.len() || (a.len() == b.len() && compare(&a,&b) > 0)
+}
+
+fn digit(s: &[u8], k: usize) -> u8 {
+    if k >= s.len() { return 0; }
+    s[s.len()-1-k]-48
+}
+
+// Combine magnitudes, with a >= b for subtraction. Store just the
+// significant digits in decimal order after the previous columns.
+fn combine(a: &[u8], b: &[u8], negative: bool, sum: bool, out: &mut [u8], start: usize)
+    -> Option<usize> uses alloc
+{
+    let first = if negative { start+1 } else { start };
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let end = first+n+1;
+    let mut carry = 0usize;
+    for j in 0usize..n {
+        let x = digit(&a,j) as usize;
+        let y = digit(&b,j) as usize;
+        if sum {
+            let v = x+y+carry;
+            out[end-1-j] = (48usize+v%10) as u8;
+            carry = v/10;
+        } else {
+            let v = 10usize+x-y-carry;
+            out[end-1-j] = (48usize+v%10) as u8;
+            carry = if v < 10 { 1usize } else { 0usize };
+        }
+    }
+    if !sum && carry != 0 { return None; }
+    out[first] = 48u8+(carry as u8);
+    let mut at = first;
+    while at+1 < end && out[at] == 48 { at += 1; }
+    if negative { out[start] = 45; }
+    for j in 0usize..end-at { out[first+j] = out[at+j]; }
+    Some(first + (end-at))
+}
+
+// The error is the learned answer minus the original answer. For
+// opposite signs the magnitudes add, with the learned answer's sign.
+fn difference(a: &[u8], b: &[u8], out: &mut Vec<u8>, start: usize) -> Option<usize> uses alloc {
+    grow(&mut out,start+a.len()+b.len()+1)?;
+    let x = if a[0] == 45 { 1usize } else { 0usize };
+    let y = if b[0] == 45 { 1usize } else { 0usize };
+    if x != y { return combine(&a[x..a.len()],&b[y..b.len()],x != 0,true,&mut out,start); }
+    if larger(&b[y..b.len()],&a[x..a.len()]) {
+        return combine(&b[y..b.len()],&a[x..a.len()],y == 0,false,&mut out,start);
+    }
+    let negative = x != 0 && compare(&a,&b) != 0;
+    combine(&a[x..a.len()],&b[y..b.len()],negative,false,&mut out,start)
+}
+
+struct Score { exact: usize, maximum: Vec<u8>, total: Vec<u8> }
+
+// The total holds decimal digits in little-endian order. Adding a small
+// error normally leaves all of the higher digits untouched.
+fn include(s: &mut Score, magnitude: &[u8]) -> Option<()> uses alloc {
+    if larger(&magnitude,&s.maximum) {
+        grow(&mut s.maximum,magnitude.len())?;
+        for i in 0usize..magnitude.len() { s.maximum[i] = magnitude[i]; }
+    }
+    let mut carry = 0usize;
+    let mut i = 0usize;
+    while i < magnitude.len() || carry != 0 {
+        grow(&mut s.total,i+1)?;
+        let v = (s.total[i] as usize)+(digit(&magnitude,i) as usize)+carry;
+        s.total[i] = (v%10) as u8;
+        carry = v/10;
+        i += 1;
+    }
+    Some(())
+}
+
+fn score(learned: &Row, original: &Row, n: usize, errors: &mut Row, s: &mut Score)
+    -> Option<bool> uses alloc
+{
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut start = 0usize;
+    let mut same = true;
+    for i in 0usize..n {
+        let end = difference(&learned.data[a..learned.ends[i]],&original.data[b..original.ends[i]],&mut errors.data,start)?;
+        errors.ends[i] = end;
+        if errors.data[start] == 45 { start += 1; }
+        if errors.data[start] != 48 { same = false; }
+        include(&mut s,&errors.data[start..end])?;
+        a = learned.ends[i];
+        b = original.ends[i];
+        start = end;
+    }
+    if same { s.exact += 1; }
+    Some(same)
+}
+
+fn boolean(value: bool) uses io {
+    if value { print_str("true"); } else { print_str("false"); }
+}
+
+fn number(text: &[u8], json: bool) uses io {
+    if json { print_str("\""); }
+    print_bytes(&text);
+    if json { print_str("\""); }
+}
+
+fn type_names(s: &[u8]) uses io {
+    let mut start = 0usize;
+    print_str("[");
+    for i in 0usize..s.len()+1 {
+        if i == s.len() || s[i] == 32 {
+            if start != 0 { print_str(","); }
+            number(&s[start..i],true);
+            start = i+1;
+        }
+    }
+    print_str("]");
+}
+
+fn identity(item: &[u8], pin: &[u8]) uses io {
+    print_str("{\"item\":\"");
+    print_bytes(&item);
+    print_str("\",\"source_lock_digest\":\"sha256:");
+    print_bytes(&pin[0..64]);
+    print_str("\"");
+    if pin.len() > 64 {
+        print_str(",\"sources\":\"sha256:");
+        print_bytes(&pin[65..129]);
+        print_str("\",\"review_digest\":");
+        if pin.len() == 131 { print_str("null"); }
+        else {
+            print_str("\"sha256:");
+            print_bytes(&pin[130..194]);
+            print_str("\"");
+        }
+    }
+    print_str("}");
+}
+
+const VALUES: usize = 0;
+const SIGNED: usize = 1;
+const ABSOLUTE: usize = 2;
+
+fn values(r: &Row, t: &Types, json: bool, arguments: bool, mode: usize) uses io {
+    let brackets = json || (!arguments && t.n != 1);
+    if brackets { print_str("["); }
+    let mut start = 0usize;
+    for i in 0usize..t.n {
+        if i != 0 {
+            if json { print_str(","); } else { print_str(", "); }
+        }
+        if mode == VALUES && t.codes[i] == BOOLEAN {
+            boolean(r.data[start] == 49);
+        } else {
+            if mode == ABSOLUTE && r.data[start] == 45 { start += 1; }
+            number(&r.data[start..r.ends[i]],json);
+        }
+        start = r.ends[i];
+    }
+    if brackets { print_str("]"); }
+}
+
+fn summary(s: &mut Score, count: usize, limit: &[u8], json: bool) -> u8 uses io {
+    let limited = !equal(&limit,b"-");
+    let met = !limited || !larger(&s.maximum,&limit);
+    // Convert the accumulated digits once, after the last row.
+    let n = s.total.len();
+    for i in 0usize..(n+1)/2 {
+        let x = s.total[i];
+        let y = s.total[n-1-i];
+        s.total[i] = 48u8+y;
+        s.total[n-1-i] = 48u8+x;
+    }
+    if json {
+        print_str(",\"comparison\":{\"inputs\":");
+        print_uint(count as u64);
+        print_str(",\"exact\":");
+        print_uint(s.exact as u64);
+        print_str(",\"max_error\":");
+        number(&s.maximum,true);
+        print_str(",\"total_error\":");
+        number(&s.total,true);
+        if limited {
+            print_str(",\"limit\":");
+            number(&limit,true);
+            print_str(",\"within_limit\":");
+            boolean(met);
+        } else { print_str(",\"limit\":null,\"within_limit\":null"); }
+        print_str("}}\n");
+    } else {
+        print_uint(s.exact as u64);
+        print_str(" of ");
+        print_uint(count as u64);
+        print_str(" inputs exact, maximum error ");
+        print_bytes(&s.maximum);
+        print_str(", total error ");
+        print_bytes(&s.total);
+        print_str(".\n");
+    }
+    if met { return 0; }
+    eprint_bytes(b"learn: maximum error ");
+    eprint_bytes(&s.maximum);
+    eprint_bytes(b" exceeds --max-error ");
+    eprint_bytes(&limit);
+    eprint_bytes(b"\n");
+    1
+}
+
+fn report(json: bool, item: &[u8], limit: &[u8], inputs: &Types, outputs: &Types,
+          a: i64, b: i64, c: i64) -> Option<u8> uses alloc,io,fs {
+    let mut rows = stream(a);
+    let mut original = stream(b);
+    let mut learned = stream(c);
+    let mut x = row();
+    let mut y = row();
+    let mut z = row();
+    let mut errors = row();
+    let mut stat = Score { exact:0, maximum:vec_new(), total:vec_new() };
+    let mut count = 0usize;
+    while true {
+        let present = streams::read_input(&mut rows,&mut x,&inputs)?;
+        if present != read(&mut original,&mut y,&outputs)? { return None; }
+        if c >= 0 {
+            let has = read(&mut learned,&mut z,&outputs)?;
+            if present != has { return None; }
+        }
+        if !present { break; }
+        if count >= 65536 { return None; }
+        if json {
+            if count != 0 { print_str(","); }
+            print_str("{\"input\":");
+        } else if c < 0 {
+            print_bytes(&item);
+            print_str("(");
+        } else { print_str("input "); }
+        values(&x,&inputs,json,c < 0,VALUES);
+        if c < 0 {
+            if json { print_str(",\"output\":"); } else { print_str(") = "); }
+            values(&y,&outputs,json,false,VALUES);
+        } else {
+            let same = score(&z,&y,outputs.n,&mut errors,&mut stat)?;
+            if json { print_str(",\"original\":"); } else { print_str("\n  original "); }
+            values(&y,&outputs,json,false,VALUES);
+            if json { print_str(",\"learned\":"); } else { print_str("\n  learned  "); }
+            values(&z,&outputs,json,false,VALUES);
+            if json { print_str(",\"signed_error\":"); } else { print_str("\n  error    "); }
+            values(&errors,&outputs,json,false,SIGNED);
+            if json {
+                print_str(",\"absolute_error\":");
+                values(&errors,&outputs,true,false,ABSOLUTE);
+                print_str(",\"exact\":");
+                boolean(same);
+            }
+        }
+        if json { print_str("}"); } else { println(); }
+        count += 1;
+    }
+    if count == 0 { return None; }
+    if json { print_str("]"); }
+    if c >= 0 { return Some(summary(&mut stat,count,&limit,json)); }
+    if json { print_str("}\n"); }
+    Some(0)
+}
+
+fn run() -> Option<u8> uses alloc,io,env,fs {
+    let mut tail = [0u8;1];
+    if os_arg(12,&mut tail) != -2 { return None; }
+    let mode = argument(1)?;
+    let json = equal(&mode,b"json");
+    if !json && !equal(&mode,b"human") { return None; }
+    let item = argument(2)?;
+    let other = argument(3)?;
+    let limit = streams::bounded_argument(4,65536)?;
+    let xs = argument(5)?;
+    let ys = argument(6)?;
+    let rows = argument(7)?;
+    let original = argument(8)?;
+    let actual = argument(9)?;
+    let pin = argument(10)?;
+    let saved = argument(11)?;
+    let both = !equal(&other,b"-");
+    if !named(&item) || !valid_identity(&pin) || (!json && pin.len() != 64) { return None; }
+    if both {
+        if !named(&other) || !valid_identity(&saved) || equal(&actual,b"-")
+            || (pin.len() == 64) != (saved.len() == 64) { return None; }
+        if !equal(&limit,b"-") && (!is_canonical_integer(&limit) || limit[0] == 45) { return None; }
+    } else if !equal(&saved,b"-") || !equal(&actual,b"-") || !equal(&limit,b"-") { return None; }
+    let mut inputs = Types { n:0, codes:[0usize;256] };
+    let mut outputs = Types { n:0, codes:[0usize;256] };
+    types(&xs,&mut inputs)?;
+    types(&ys,&mut outputs)?;
+    if json {
+        print_str("{\"schema\":\"makoto-evaluate/1\",\"original\":");
+        identity(&item,&pin);
+        if both {
+            print_str(",\"learned\":");
+            identity(&other,&saved);
+        }
+        print_str(",\"input_types\":");
+        type_names(&xs);
+        print_str(",\"output_types\":");
+        type_names(&ys);
+        print_str(",\"rows\":[");
+    }
+    let a = os_open(&rows,rows.len(),0);
+    let b = os_open(&original,original.len(),0);
+    let c = if both { os_open(&actual,actual.len(),0) } else { -1i64 };
+    let mut outcome: Option<u8> = None;
+    if a >= 0 && b >= 0 && (!both || c >= 0) {
+        outcome = report(json,&item,&limit,&inputs,&outputs,a,b,c);
+    }
+    let fail_a = a >= 0 && os_close(a) < 0;
+    let fail_b = b >= 0 && os_close(b) < 0;
+    let fail_c = c >= 0 && os_close(c) < 0;
+    if fail_a || fail_b || fail_c { return None; }
+    outcome
+}
+
+fn main() -> u8 uses alloc,io,env,fs {
+    match run() {
+        Some(code) => code,
+        None => { eprint_bytes(b"learn: invalid evaluation arguments or incomplete or invalid rows\n"); 2 },
+    }
+}

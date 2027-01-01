@@ -1,0 +1,590 @@
+use ml_bounds::{mapped, union};
+use ml_eps_canvas::canvas;
+use ml_eps_field::{Beneath, over, paper, upright};
+use ml_eps_head::{foot, head};
+use ml_eps_marks::{Plan, define, hull, marks_seen, some_faint};
+use ml_eps_image::{Opacity, blended, opacity_of, put_image, put_visible};
+use ml_eps_reach::{
+    Margin,
+    crowded,
+    face_index,
+    is_faint,
+    label_map,
+    magnification,
+    path_boxes,
+    span_box,
+    style_margin,
+};
+use ml_eps_shape::{Shape, corners, shape};
+use ml_error::Error;
+use ml_geometry::{Affine, turned};
+use ml_label::{Font, Glyph, Span};
+use ml_paint::{Fill, Rgba, Rule, Stroke, Style};
+use ml_path::Verb;
+use ml_scene::{Device, Group, Image, Lost, Pixels, Text, origin};
+use ml_vec::push;
+
+/// How many marks of a run are told apart when what lies beneath differs from mark to mark.
+const EACH: usize = 4096;
+
+/// How many marks of a run are told apart by what is painted on them later.
+const APART: usize = 256;
+
+pub fn writer(page: &Page, seen: Survey, choice: Choice) -> Writer {
+    Writer {
+        canvas: canvas(choice.places),
+        field: Field::new(&page),
+        lost: vec_new(),
+        seen: seen,
+        choice: choice,
+        groups: 0,
+        start: Point { x: 0.0, y: 0.0 },
+        turned: false,
+        item: 0,
+        boxes: vec_new(),
+        unsure: false,
+    }
+}
+
+impl Writer {
+    pub fn named(&mut self) -> Vec<Named> {
+        let out = mem_replace(&mut self.seen.press.named, vec_new());
+        out
+    }
+
+    fn lose(&mut self, item: usize, what: Lost)
+        uses alloc
+    {
+        let done = push(&mut self.lost, Loss { item: item, what: what });
+        self.check(done);
+    }
+
+    fn check(&mut self, done: Result<(), Error>) {
+        if let Err(_) = done {
+            self.canvas.out.full = true;
+        }
+    }
+
+    /// Make a colour of the drawing, whose opacity is resolved, that of what follows.
+    fn color(&mut self, c: Rgba)
+        uses alloc
+    {
+        let k = self.field.shown(c);
+        self.canvas.color(k);
+    }
+
+    /// The same for one operator within a line of the file.
+    fn tint(&mut self, c: Rgba)
+        uses alloc
+    {
+        let k = self.field.shown(c);
+        self.canvas.tint(k);
+        self.canvas.out.byte(32);
+    }
+
+    fn put(&mut self, s: &[u8])
+        uses alloc
+    {
+        self.canvas.out.text(&s);
+    }
+
+    /// Set the precision for the present group.
+    fn rescale(&mut self) {
+        let scale = magnification(&self.field.now.map);
+        self.canvas.rescale(scale);
+    }
+
+    /// Record what has been painted, if anything in the drawing is translucent.
+    fn painted(&mut self, boxes: &[Rect])
+        uses alloc
+    {
+        if !self.seen.faint {
+            return;
+        }
+        for i in 0..boxes.len() {
+            self.field.paint(boxes[i]);
+        }
+    }
+
+    /// The visible parts of boxes.
+    fn cut(&self, boxes: &[Rect]) -> Result<Vec<Rect>, Error>
+        uses alloc
+    {
+        let mut out: Vec<Rect> = vec_new();
+        for i in 0..boxes.len() {
+            if let Some(r) = self.field.visible(&boxes[i]) {
+                push(&mut out, r)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paint a path that has only a fill or only a line in `under`.
+    fn single(&mut self, form: &Shape, s: &Style, verbs: &[Verb], points: &[Point], under: Rgba)
+        uses alloc
+    {
+        if let Some(f) = s.fill {
+            self.color(over(f.color, under));
+            self.canvas.outline(&verbs, &points, !form.mixed);
+            match f.rule {
+                Rule::NonZero => self.put("f\n"),
+                Rule::EvenOdd => self.put("F\n"),
+            }
+            return;
+        }
+        if let Some(t) = s.stroke {
+            self.color(over(t.color, under));
+            self.canvas.line(&t);
+            self.canvas.outline(&verbs, &points, true);
+            self.put("s\n");
+        }
+    }
+
+    /// Paint the inside of a path and then its line. Where the line is translucent, its inner
+    /// half lies on the fill and its outer half on `under`.
+    fn double(&mut self, f: &Fill, t: &Stroke, verbs: &[Verb], points: &[Point], under: Rgba)
+        uses alloc
+    {
+        let inside = over(f.color, under);
+        let edge = over(t.color, under);
+        self.canvas.line(&t);
+        if t.color.a >= 1.0 {
+            self.color(edge);
+        } else {
+            self.put("q\n");
+        }
+        self.canvas.outline(&verbs, &points, true);
+        self.put("q ");
+        self.tint(inside);
+        self.canvas.fill(f.rule);
+        if t.color.a >= 1.0 {
+            self.put("Q s\n");
+            return;
+        }
+        self.put("Q q ");
+        self.tint(edge);
+        self.put("s Q ");
+        self.canvas.clip(f.rule);
+        self.tint(over(t.color, inside));
+        self.put("s\nQ\n");
+    }
+
+    /// Record a rectangle filled in one colour, without the inner half of its line.
+    fn flooded(&mut self, r: Rect, ink: Margin, color: Rgba)
+        uses alloc
+    {
+        let area = mapped(r, self.field.now.map);
+        let inner = Rect {
+            left: area.left + ink.x,
+            bottom: area.bottom + ink.y,
+            right: area.right - ink.x,
+            top: area.top - ink.y,
+        };
+        if inner.left < inner.right && inner.bottom < inner.top {
+            self.field.flood(inner, color);
+        }
+    }
+}
+
+impl Device for Writer {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        head(&mut self.canvas, &self.seen, &self.choice, &page, &title, &about);
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if index >= self.seen.scales.len() || index >= self.seen.shapes.len() {
+            return;
+        }
+        let scale = self.seen.scales[index];
+        let form = self.seen.shapes[index];
+        if !(scale > 0.0) {
+            return;
+        }
+        self.canvas.rescale(scale);
+        self.put("/s");
+        self.canvas.out.uint(index as u64);
+        self.put("{\n");
+        self.canvas.outline(&verbs, &points, true);
+        self.put("}b\n");
+        if form.mixed {
+            self.put("/a");
+            self.canvas.out.uint(index as u64);
+            self.put("{\n");
+            self.canvas.outline(&verbs, &points, false);
+            self.put("}b\n");
+        }
+        self.canvas.rescale(1.0);
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.field.now.hidden {
+            return;
+        }
+        let form = shape(&verbs, &points);
+        let mut s: Style = style;
+        if form.flat {
+            s.fill = None;
+            match s.stroke {
+                Some(_) => {}
+                None => {
+                    return;
+                }
+            }
+        }
+        let map = self.field.now.map;
+        let found = path_boxes(&s, &form, &verbs, &points, &map);
+        let Ok(all) = found else {
+            self.canvas.out.full = true;
+            return;
+        };
+        let kept = self.cut(&all);
+        let Ok(boxes) = kept else {
+            self.canvas.out.full = true;
+            return;
+        };
+        if boxes.len() == 0 {
+            return;
+        }
+        let mut under = Beneath { color: paper(), exact: true };
+        if is_faint(&s) {
+            under = self.field.beneath_all(&boxes);
+            if !under.exact {
+                self.lose(item, Lost::Opacity);
+            }
+        }
+        match s.fill {
+            None => self.single(&form, &s, &verbs, &points, under.color),
+            Some(f) => {
+                match s.stroke {
+                    None => self.single(&form, &s, &verbs, &points, under.color),
+                    Some(t) => self.double(&f, &t, &verbs, &points, under.color),
+                }
+                if self.seen.faint {
+                    self.painted(&boxes);
+                    if let Some(r) = corners(&verbs, &points) {
+                        if upright(&map) && under.exact {
+                            let ink = style_margin(&s, &form, &map);
+                            self.flooded(r, ink, over(f.color, under.color));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.painted(&boxes);
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if self.field.now.hidden || symbol >= self.seen.shapes.len() {
+            return;
+        }
+        let form = self.seen.shapes[symbol];
+        let mut s: Style = style;
+        let mut own = colors.len() > 0;
+        if form.flat {
+            if let Some(_) = s.fill {
+                // The colours are those of the fill, which has nothing to fill.
+                s.fill = None;
+                own = false;
+            }
+        }
+        let mut main: Rgba = paper();
+        match s.fill {
+            Some(f) => {
+                main = f.color;
+            }
+            None => match s.stroke {
+                Some(t) => {
+                    main = t.color;
+                }
+                None => {
+                    return;
+                }
+            },
+        }
+        let ink = style_margin(&s, &form, &self.field.now.map);
+        let found = marks_seen(&self.field, &form, ink, &at, &sizes);
+        let Ok(m) = found else {
+            self.canvas.out.full = true;
+            return;
+        };
+        let Some(area) = hull(&m.boxes) else {
+            return;
+        };
+        let mut under = Beneath { color: paper(), exact: true };
+        let mut each = false;
+        let mut sure = true;
+        if is_faint(&s) || (own && some_faint(&colors, &m.which)) {
+            under = self.field.beneath(&area);
+            if !under.exact && m.boxes.len() <= EACH {
+                under = self.field.beneath_all(&m.boxes);
+                each = !under.exact;
+            }
+            // Marks that meet add up to a colour of their own there.
+            sure = (under.exact || each) && !crowded(&m.boxes);
+        }
+        // The size of a point does not matter.
+        let sized = sizes.len() > 0 && form.reach > 0.0;
+        let mut p = Plan { fill: s.fill, stroke: s.stroke, sized: sized, inner: None };
+        if let Some(t) = s.stroke {
+            self.canvas.line(&t);
+            if let Some(_) = s.fill {
+                let mut edge: Stroke = t;
+                edge.color = over(t.color, under.color);
+                p.stroke = Some(edge);
+                if t.color.a < 1.0 {
+                    if own || each {
+                        sure = false;
+                    }
+                    p.inner = Some(over(t.color, over(main, under.color)));
+                }
+            }
+        }
+        define(&mut self.canvas, &self.field, symbol, &form, &p);
+        for k in 0..m.which.len() {
+            let i = m.which[k];
+            if i < at.len() && k < m.boxes.len() {
+                let mut c = if own && i < colors.len() { colors[i] } else { main };
+                if c.a < 1.0 {
+                    let mut b = under;
+                    if each {
+                        b = self.field.beneath(&m.boxes[k]);
+                        sure = sure && b.exact;
+                    }
+                    c = over(c, b.color);
+                }
+                self.color(c);
+                self.canvas.pair(at[i].x, at[i].y);
+                if sized && i < sizes.len() {
+                    self.canvas.factor(sizes[i]);
+                    self.canvas.out.byte(32);
+                }
+                self.put("o\n");
+            }
+        }
+        if !sure {
+            self.lose(item, Lost::Opacity);
+        }
+        if m.boxes.len() <= APART {
+            self.painted(&m.boxes);
+        } else if self.seen.faint {
+            self.field.paint(area);
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        if self.field.now.hidden {
+            return;
+        }
+        let r = image.place;
+        let whole = mapped(r, self.field.now.map);
+        let seen = self.field.visible(&whole);
+        let Some(area) = seen else {
+            return;
+        };
+        let kind = opacity_of(&samples, image.pixels);
+        let mut under = Beneath { color: paper(), exact: true };
+        if kind != Opacity::Full {
+            under = self.field.beneath(&area);
+        }
+        if kind == Opacity::Partial && !under.exact {
+            self.lose(item, Lost::Opacity);
+        }
+        if image.smooth {
+            self.lose(item, Lost::Smoothing);
+        }
+        self.canvas.save();
+        // One unit is a sample, and y runs downward.
+        let m = Affine {
+            a: (r.right - r.left) / image.width as% f64,
+            b: 0.0,
+            c: 0.0,
+            d: (r.bottom - r.top) / image.height as% f64,
+            e: r.left,
+            f: r.top,
+        };
+        self.canvas.enter(&m);
+        let cut = kind != Opacity::Full && !under.exact;
+        if cut {
+            put_visible(&mut self.canvas.out, &samples, image.width, image.height);
+            self.put("W n\n");
+        }
+        let made = blended(&samples, image.pixels, image.width, cut, under.color, &self.field);
+        match made {
+            Ok(rgb) => put_image(
+                &mut self.canvas.out,
+                &rgb,
+                image.width,
+                image.height,
+                image.smooth,
+                self.choice.flate,
+            ),
+            Err(_) => {
+                self.canvas.out.full = true;
+            }
+        }
+        self.canvas.restore();
+        if self.seen.faint {
+            self.field.paint(area);
+        }
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.boxes = vec_new();
+        self.item = item;
+        self.unsure = false;
+        if self.field.now.hidden {
+            return;
+        }
+        let t = text.turn;
+        self.start = origin(&text);
+        self.turned = !(t.cos == 1.0 && t.sin == 0.0);
+        if self.turned {
+            let mut m = turned(t);
+            m.e = self.start.x;
+            m.f = self.start.y;
+            self.canvas.save();
+            self.canvas.enter(&m);
+            self.start = Point { x: 0.0, y: 0.0 };
+        }
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let run = self.seen.press.take();
+        if self.field.now.hidden {
+            return;
+        }
+        let map = label_map(&text, &self.field.now.map);
+        let whole = if run.font > 0 {
+            self.seen.press.area(&run, &span, &map)
+        } else {
+            span_box(&span, &glyphs, &map)
+        };
+        let seen = self.field.visible(&whole);
+        let Some(area) = seen else {
+            return;
+        };
+        let mut c = text.color;
+        if c.a < 1.0 {
+            let b = self.field.beneath(&area);
+            self.unsure = self.unsure || !b.exact;
+            c = over(c, b.color);
+        }
+        self.color(c);
+        let x = self.start.x + span.x;
+        let y = self.start.y + span.y;
+        if run.font > 0 {
+            let from = x + self.seen.press.shift(&run) * span.size;
+            let shown = self.canvas.cast(from, y, &self.seen.press, &run, span.size);
+            self.check(shown);
+        } else {
+            match span.font {
+                Font::Standard(face) => {
+                    self.canvas.font(face_index(face), span.size);
+                    self.canvas.show(x, y, &glyphs, span.size);
+                    let noted = self.seen.press.name(&run, self.item, face, glyphs.len());
+                    self.check(noted);
+                }
+                // `ml_typeface::cast` has made a run of it.
+                Font::Loaded(_) => {
+                    self.canvas.out.full = true;
+                }
+            }
+        }
+        // Spans are told apart from what lies beneath the label, not from each other.
+        let done = push(&mut self.boxes, area);
+        self.check(done);
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        if self.field.now.hidden {
+            return;
+        }
+        if self.turned {
+            self.canvas.restore();
+        }
+        let item = self.item;
+        if self.unsure {
+            self.lose(item, Lost::Opacity);
+        }
+        let boxes = mem_replace(&mut self.boxes, vec_new());
+        if text.missing > 0 && boxes.len() > 0 {
+            self.lose(item, Lost::Glyph);
+        }
+        self.painted(&boxes);
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.field.enter(&group, &verbs, &points);
+        let k = self.groups;
+        self.groups = k +% 1;
+        if k >= self.seen.groups.len() {
+            self.field.now.hidden = true;
+            return;
+        }
+        let extent = self.seen.groups[k];
+        if !extent.some {
+            self.field.now.hidden = true;
+        }
+        if self.field.now.hidden {
+            return;
+        }
+        self.canvas.save();
+        self.canvas.enter(&group.transform);
+        self.rescale();
+        if let Some(rule) = group.clip {
+            self.canvas.outline(&verbs, &points, false);
+            self.canvas.clip(rule);
+            self.put("n\n");
+        }
+        if group.opacity < 1.0 {
+            let exact = self.field.isolate(group.opacity, &extent.area);
+            if !exact {
+                self.lose(item, Lost::Opacity);
+            }
+        }
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let hidden = self.field.now.hidden;
+        self.field.leave();
+        if !hidden {
+            self.canvas.restore();
+            self.rescale();
+        }
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {
+        foot(&mut self.canvas);
+    }
+}

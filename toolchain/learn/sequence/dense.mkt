@@ -1,0 +1,87 @@
+// Independent timing reference. Materialize the ordinary network
+// readouts before pooling and evaluate every feedback dot product,
+// including coefficients that are zero. Only fitted models enter here.
+fn project(model: &[u64], pos: usize, x: &[u8]) -> u8 {
+    let mut sum = (model[pos+13] as i64)-255;
+    for i in 0usize..x.len() {
+        sum += ((model[pos+i] as i64)-255)*(x[i] as i64);
+    }
+    if sum < 0 { return 0; }
+    if sum > 255 { return 255; }
+    sum as u8
+}
+
+fn decode(model: &[u64], context: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let width = context.len();
+    if model.len() != 240 || width == 0 || width > 4 || model[0] != width as u64
+        || model[1] == 0 || model[1] > 8 { return None; }
+    let channels = model[1] as usize;
+    let count = project(&model,2,&context) as usize;
+    let mut out: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut out,count*channels) { return None; }
+    let mut x = [0u8;13];
+    for j in 0usize..width { x[j] = context[j]; }
+    for i in 0usize..count {
+        if i == 0 {
+            for c in 0usize..channels {
+                vec_push(&mut out,project(&model,16+14*c,&context));
+            }
+        } else {
+            for c in 0usize..channels { x[width+c] = out[(i-1)*channels+c]; }
+            x[width+channels] = i as u8;
+            for c in 0usize..channels {
+                vec_push(&mut out,project(&model,128+14*c,&x[0..width+channels+1]));
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn predict(input: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if model.len() == 144+240 {
+        let context = forest::predict_root(&input,&model[0..144])?;
+        return decode(&model[144..model.len()],&context);
+    }
+    if model.len() != 397+240 { return None; }
+    let rows = network::predict_multi(&input,&model[0..397],true)?;
+    let width = model[396] as usize;
+    if width > 4 { return None; }
+    let mut context = [0u8;4];
+    for i in 0usize..rows.len() {
+        let j = i%width;
+        let sum = (context[j] as u64)+(rows[i] as u64);
+        context[j] = if sum > 255 { 255u8 } else { sum as u8 };
+    }
+    decode(&model[397..model.len()],&context[0..width])
+}
+
+fn cross_check() -> Option<()> uses alloc {
+    // Include one dense update with two predecessors. The other rows
+    // depend on context, time and signed offsets before saturation.
+    let mut model = [255u64;240];
+    model[0] = 2;
+    model[1] = 3;
+    model[2] = 256;
+    model[16] = 256;
+    model[31] = 256;
+    model[128+3] = 256;
+    model[142+2] = 256;
+    model[156] = 257;
+    model[157] = 254;
+    model[161] = 256;
+    model[169] = 245;
+    for mode in 0usize..2 {
+        if mode != 0 { model[159] = 256; model[160] = 254; }
+        for n in 0usize..256 {
+            let ctx = [n as u8,(255-n) as u8];
+            let literal = decode(&model,&ctx)?;
+            let actual = decoder::predict(&model,&ctx)?;
+            assert literal.len() == 3*n && actual.len() == literal.len();
+            for j in 0usize..literal.len() { assert actual[j] == literal[j]; }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn feedback_reference() uses alloc { assert cross_check() == Some(()); }

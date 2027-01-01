@@ -1,0 +1,357 @@
+// Reflect successful primitive rewrites in kernel.mkt::head. No claim
+// is made here that a cache hit is sound, or a node handle has the
+// advertised decoding. An arity/primitive pair denotes a successful
+// spine lookup. Its typed interpretation is explicit in reductions.proof.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+
+fn locate(s: &[u8], name: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,&name) {
+            if found != 0 { return None; }
+            found = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+fn signature(s: &[u8]) -> Option<()> {
+    let spine = locate(&s,b"fn spine")?;
+    let mut a = Scan { at: spine };
+    if !matches(&s,&mut a,b"(a:&Arena,t:usize,n:usize)->usize{let mut h=t;for i in 0usize..n{")
+        || !matches(&s,&mut a,b"if tag(&a,h)!=APP{return 0;}h=first(&a,h);}")
+        || !matches(&s,&mut a,b"if tag(&a,h)!=PRIM{return 0;}first(&a,h)}") { return None; }
+    let primitive = locate(&s,b"fn primitive")?;
+    let mut b = Scan { at: primitive };
+    if !matches(&s,&mut b,b"(x:&[u8])->usize{if same(&x,b\"Sub\"){return 1;}")
+        || !matches(&s,&mut b,b"if same(&x,b\"pack\"){return 2;}if same(&x,b\"val\"){return 3;}")
+        || !matches(&s,&mut b,b"if same(&x,b\"sat\"){return 4;}if same(&x,b\"subInd\"){return 5;}")
+        || !matches(&s,&mut b,b"if same(&x,b\"proofIrrel\"){return 6;}if same(&x,b\"Prod\"){return 7;}")
+        || !matches(&s,&mut b,b"if same(&x,b\"mkPair\"){return 8;}if same(&x,b\"fst\"){return 9;}")
+        || !matches(&s,&mut b,b"if same(&x,b\"snd\"){return 10;}if same(&x,b\"prodInd\"){return 11;}0}") {
+        return None;
+    }
+    Some(())
+}
+// Zero is the failure sentinel for spine and must never count as a hit.
+fn positive(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if s[i] == 48 || p.at-i > 2 { return None; }
+    let mut n = 0usize;
+    for j in i..p.at {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        n = 10*n + ((s[j]-48) as usize);
+    }
+    if n > 11 { return None; }
+    Some(n)
+}
+struct Group { left: usize, right: usize, elim: usize }
+fn group(s: &[u8], p: &mut Scan) -> Option<Group> {
+    if !matches(&s,&mut p,b"=op==") { return None; }
+    let left = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"||op==") { return None; }
+    let right = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"||elim==") { return None; }
+    let elim = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b";") { return None; }
+    Some(Group { left: left, right: right, elim: elim })
+}
+fn field(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"second(&a,first(&a,v))") { return Some(true); }
+    if matches(&s,&mut p,b"second(&a,v)") { return Some(false); }
+    None
+}
+fn choose(s: &[u8], p: &mut Scan, point: bool, evidence: bool) -> Option<bool> {
+    if matches(&s,&mut p,b"point") { return Some(point); }
+    if matches(&s,&mut p,b"evidence") { return Some(evidence); }
+    None
+}
+struct Dispatch {
+    op: usize, elim: usize, ctor: usize, pack: usize, pair: usize,
+    val: usize, sat: usize, subcase: usize, fst: usize, snd: usize, prodcase: usize,
+    test1: usize, test2: usize, yes: bool, no: bool,
+    case1: usize, case2: usize, x: bool, y: bool,
+}
+fn projections(s: &[u8], p: &mut Scan, d: &mut Dispatch) -> Option<()> {
+    if !matches(&s,&mut p,b"let op=spine(&a,f,") { return None; }
+    let op = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b");let elim=spine(&a,f,") { return None; }
+    let elim = positive(&s,&mut p)?;
+    if op == elim || !matches(&s,&mut p,b");let member") { return None; }
+    let sub = group(&s,&mut p)?;
+    if !matches(&s,&mut p,b"let product") { return None; }
+    let prod = group(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if member||product{let v=head(&mut a,y,depth+1)?;let ctor=spine(&a,v,") {
+        return None;
+    }
+    let ctor = positive(&s,&mut p)?;
+    if ctor < 2 || !matches(&s,&mut p,b");if(member&&ctor==") { return None; }
+    let pack = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b")||(product&&ctor==") { return None; }
+    let pair = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"){let point=") { return None; }
+    let point = field(&s,&mut p)?;
+    if !matches(&s,&mut p,b";let evidence=") { return None; }
+    let evidence = field(&s,&mut p)?;
+    if !matches(&s,&mut p,b";let mut reduced=if op==") { return None; }
+    let test1 = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"||op==") { return None; }
+    let test2 = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{") { return None; }
+    let yes = choose(&s,&mut p,point,evidence)?;
+    if !matches(&s,&mut p,b"}else{") { return None; }
+    let no = choose(&s,&mut p,point,evidence)?;
+    if !matches(&s,&mut p,b"};if elim==") { return None; }
+    let case1 = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"||elim==") { return None; }
+    let case2 = positive(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{let step=second(&a,f);let body=node(&mut a,APP,step,") { return None; }
+    let x = choose(&s,&mut p,point,evidence)?;
+    if !matches(&s,&mut p,b")?;let term=node(&mut a,APP,body,") { return None; }
+    let y = choose(&s,&mut p,point,evidence)?;
+    if !matches(&s,&mut p,b")?;reduced=term;}let normal=head(&mut a,reduced,depth+1)?;out=normal;}}") {
+        return None;
+    }
+    d.op = op;
+    d.elim = elim;
+    d.ctor = ctor;
+    d.val = sub.left;
+    d.sat = sub.right;
+    d.subcase = sub.elim;
+    d.fst = prod.left;
+    d.snd = prod.right;
+    d.prodcase = prod.elim;
+    d.pack = pack;
+    d.pair = pair;
+    d.test1 = test1;
+    d.test2 = test2;
+    d.yes = yes;
+    d.no = no;
+    d.case1 = case1;
+    d.case2 = case2;
+    d.x = x;
+    d.y = y;
+    Some(())
+}
+
+const BASE: usize = 0;
+const STEP: usize = 1;
+const MOTIVE: usize = 2;
+const REC: usize = 3;
+const MAJOR: usize = 4;
+const PRED: usize = 5;
+const S: usize = 6;
+const IH: usize = 7;
+fn spelt(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"second(&a,bases)") { return Some(BASE); }
+    if matches(&s,&mut p,b"second(&a,f)") { return Some(STEP); }
+    if matches(&s,&mut p,b"second(&a,motive)") { return Some(MOTIVE); }
+    None
+}
+fn operand(s: &[u8], p: &mut Scan, step: usize, built: bool) -> Option<usize> {
+    if matches(&s,&mut p,b"step") { return Some(step); }
+    if matches(&s,&mut p,b"f") { return Some(REC); }
+    if matches(&s,&mut p,b"v") { return Some(MAJOR); }
+    if matches(&s,&mut p,b"pred") { return Some(PRED); }
+    if built && matches(&s,&mut p,b"s") { return Some(S); }
+    if built && matches(&s,&mut p,b"ih") { return Some(IH); }
+    None
+}
+struct App { lhs: usize, rhs: usize }
+fn app(s: &[u8], p: &mut Scan, step: usize, built: bool) -> Option<App> {
+    if !matches(&s,&mut p,b"=node(&mut a,APP,") { return None; }
+    let lhs = operand(&s,&mut p,step,built)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let rhs = operand(&s,&mut p,step,built)?;
+    if !matches(&s,&mut p,b")?;") { return None; }
+    Some(App { lhs: lhs, rhs: rhs })
+}
+struct Recursion { zero: usize, decrement: bool, step: usize, arg: usize, rec: usize, pred: usize, f: usize, x: usize }
+fn natural(s: &[u8], p: &mut Scan, n: &mut Recursion) -> Option<()> {
+    if !matches(&s,&mut p,b"if tag(&a,f)==APP{let bases=first(&a,f);")
+        || !matches(&s,&mut p,b"if tag(&a,bases)==APP{let motive=first(&a,bases);")
+        || !matches(&s,&mut p,b"if tag(&a,motive)==APP&&tag(&a,first(&a,motive))==REC{")
+        || !matches(&s,&mut p,b"let v=head(&mut a,y,depth+1)?;")
+        || !matches(&s,&mut p,b"if tag(&a,v)==LIT&&first(&a,v)==0{let z=") { return None; }
+    let zero = spelt(&s,&mut p)?;
+    if !matches(&s,&mut p,b";let r=head(&mut a,z,depth+1)?;out=r;}")
+        || !matches(&s,&mut p,b"else if tag(&a,v)==LIT||(tag(&a,v)==APP&&tag(&a,first(&a,v))==SUCC){")
+        || !matches(&s,&mut p,b"let mut pred=second(&a,v);if tag(&a,v)==LIT{let i=first(&a,v);")
+        || !matches(&s,&mut p,b"let m=node(&mut a,LIT,i-") { return None; }
+    let decrement = matches(&s,&mut p,b"1");
+    if !decrement && !matches(&s,&mut p,b"0") { return None; }
+    if !matches(&s,&mut p,b",0)?;pred=m;}let step=") { return None; }
+    let step = spelt(&s,&mut p)?;
+    if !matches(&s,&mut p,b";let s") { return None; }
+    let a = app(&s,&mut p,step,false)?;
+    if !matches(&s,&mut p,b"let ih") { return None; }
+    let b = app(&s,&mut p,step,false)?;
+    if !matches(&s,&mut p,b"let z") { return None; }
+    let c = app(&s,&mut p,step,true)?;
+    if !matches(&s,&mut p,b"let r=head(&mut a,z,depth+1)?;out=r;}}}}") { return None; }
+    n.zero = zero;
+    n.decrement = decrement;
+    n.step = a.lhs;
+    n.arg = a.rhs;
+    n.rec = b.lhs;
+    n.pred = b.rhs;
+    n.f = c.lhs;
+    n.x = c.rhs;
+    Some(())
+}
+fn read(s: &[u8]) -> Option<()> uses io {
+    signature(&s)?;
+    let start = locate(&s,b"fn head")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(a:&mut Arena,t:usize,depth:usize)->Option<usize> uses alloc{")
+        || !matches(&s,&mut p,b"if depth>4096||a.budget==0||a.data[t+3]!=0{return None;}a.budget-=1;")
+        || !matches(&s,&mut p,b"if a.data[t+5]!=0{return Some(a.data[t+5]);}")
+        || !matches(&s,&mut p,b"let k=tag(&a,t);let x=first(&a,t);let y=second(&a,t);let mut out=t;")
+        || !matches(&s,&mut p,b"if k==LET{let z=open_body(&mut a,y,x)?;let r=head(&mut a,z,depth+1)?;out=r;}")
+        || !matches(&s,&mut p,b"else if k==APP{let f=head(&mut a,x,depth+1)?;if tag(&a,f)==LAM{")
+        || !matches(&s,&mut p,b"let body=second(&a,f);let z=open_body(&mut a,body,y)?;")
+        || !matches(&s,&mut p,b"let r=head(&mut a,z,depth+1)?;out=r;}else if tag(&a,f)==SUCC{")
+        || !matches(&s,&mut p,b"let n=head(&mut a,y,depth+1)?;if tag(&a,n)==LIT{let v=first(&a,n);")
+        || !matches(&s,&mut p,b"if v>=1000000000{return None;}let r=node(&mut a,LIT,v+") { return None; }
+    let inc = matches(&s,&mut p,b"1");
+    if !inc && !matches(&s,&mut p,b"0") { return None; }
+    if !matches(&s,&mut p,b",0)?;out=r;}else{let r=node(&mut a,APP,f,n)?;out=r;}}")
+        || !matches(&s,&mut p,b"else{let rebuilt=node(&mut a,APP,f,y)?;out=rebuilt;") { return None; }
+    let mut pair = Dispatch { op: 0, elim: 0, ctor: 0, pack: 0, pair: 0,
+        val: 0, sat: 0, subcase: 0, fst: 0, snd: 0, prodcase: 0, test1: 0, test2: 0,
+        yes: false, no: false, case1: 0, case2: 0, x: false, y: false };
+    let mut arithmetic = Recursion { zero: 0, decrement: false, step: 0, arg: 0, rec: 0, pred: 0, f: 0, x: 0 };
+    projections(&s,&mut p,&mut pair)?;
+    natural(&s,&mut p,&mut arithmetic)?;
+    if !matches(&s,&mut p,b"}}a.data[t+5]=out;Some(out)}") { return None; }
+    emit(&pair,&arithmetic,inc);
+    Some(())
+}
+
+// Spine succeeds only for an exact arity. Since the two arities are
+// different, at most one of op and elim is nonzero. Each disjunct of
+// member/product therefore supplies one complete routing row.
+fn numeral(k: usize) uses io {
+    for i in 0usize..k { print_str("(VNext "); }
+    print_str("VEmpty");
+    for i in 0usize..k { print_str(")"); }
+}
+fn value(first: bool) uses io {
+    if first { print_str("x"); } else { print_str("y"); }
+}
+fn path(d: &Dispatch, major: usize, id: usize, elim: bool) uses io {
+    print_str("    (-> (F ");
+    if elim { numeral(d.elim); } else { numeral(d.op); }
+    print_str(" ");
+    numeral(id);
+    print_str(") (C ");
+    numeral(d.ctor);
+    print_str(" ");
+    numeral(major);
+    print_str(") (H ");
+    if elim && (id == d.case1 || id == d.case2) {
+        print_str("(VApp (VApp step ");
+        value(d.x);
+        print_str(") ");
+        value(d.y);
+        print_str(")");
+    } else if !elim && (id == d.test1 || id == d.test2) { value(d.yes); }
+    else { value(d.no); }
+    print_str(" out) G)\n");
+}
+fn write_operand(a: usize) uses io {
+    if a == BASE { print_str("z"); }
+    else if a == STEP { print_str("step"); }
+    else if a == MOTIVE { print_str("P"); }
+    else if a == REC { print_str("f"); }
+    else if a == MAJOR { print_str("v"); }
+    else if a == PRED { print_str("pred"); }
+    else if a == S { print_str("s"); }
+    else { print_str("ih"); }
+}
+fn write_app(lhs: usize, rhs: usize) uses io {
+    print_str("(VApp ");
+    write_operand(lhs);
+    print_str(" ");
+    write_operand(rhs);
+    print_str(")");
+}
+fn emit(d: &Dispatch, n: &Recursion, inc: bool) uses io {
+    print_str("(def RdPaths (-> VNRel VNRel VNRel V V V V Prop)\n");
+    print_str("  (fn F VNRel C VNRel H VNRel x V y V step V out V (Pi G Prop (->\n");
+    path(&d,d.pack,d.val,false);
+    path(&d,d.pack,d.sat,false);
+    path(&d,d.pack,d.subcase,true);
+    path(&d,d.pair,d.fst,false);
+    path(&d,d.pair,d.snd,false);
+    path(&d,d.pair,d.prodcase,true);
+    print_str("    G))))\n");
+    print_str("(def RdBody (-> V V V V V V V) (fn f V P V z V step V v V pred V\n  (let s ");
+    write_app(n.step,n.arg);
+    print_str(" (let ih ");
+    write_app(n.rec,n.pred);
+    print_str(" ");
+    write_app(n.f,n.x);
+    print_str("))))\n");
+    print_str("(def RdNatural (-> VNRel V V V V V V Prop)\n");
+    print_str("  (fn H VNRel f V P V z V step V v V out V (Pi G Prop (->\n");
+    print_str("    (-> (VEq v VEmpty) (H ");
+    write_operand(n.zero);
+    print_str(" out) G)\n");
+    print_str("    (-> (mem v VNat) (Not (VEq v VEmpty)) (H (RdBody f P z step v ");
+    if n.decrement { print_str("(VUnion v)"); } else { print_str("v"); }
+    print_str(") out) G)\n");
+    print_str("    (Pi p V (-> (mem p VNat) (VEq v (VApp VSucc p)) (H (RdBody f P z step v p) out) G))\n");
+    print_str("    G))))\n");
+    // The literal guard can only shrink the successful step relation.
+    print_str("(def RdSuccessor (-> V V Prop) (fn n V out V (Or (VEq ");
+    if inc { print_str("(VNext n)"); } else { print_str("n"); }
+    print_str(" out) (VEq (VApp VSucc n) out))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    if read(&s) == None { return 1; }
+    0
+}
+#[test]
+fn exact_spine_and_fields() {
+    let mut p = Scan { at: 0 };
+    assert positive(b"0",&mut p) == None;
+    p.at = 0;
+    assert positive(b"11",&mut p) == Some(11usize);
+    p.at = 0;
+    assert positive(b"12",&mut p) == None;
+    p.at = 0;
+    assert field(b"second(&a,first(&a,v))",&mut p) == Some(true);
+    p.at = 0;
+    assert field(b"second(&a,v)",&mut p) == Some(false);
+    p.at = 0;
+    assert operand(b"ih",&mut p,STEP,false) == None;
+    assert operand(b"ih",&mut p,STEP,true) == Some(IH);
+}

@@ -1,0 +1,183 @@
+// At most 4096 byte differences sum to less than 2^20. Keep peak
+// and total absolute error together during the survey.
+const UNIT: usize = 1048576;
+
+fn score(tree: &[u64], x: &[u8], y: &[u8], width: usize) -> usize {
+    let mut peak = 0usize;
+    let mut total = 0usize;
+    for i in 0usize..y.len() {
+        let v = nodes::predict(&tree,&x[i*width..(i+1)*width]);
+        let diff = if v > y[i] { v-y[i] } else { y[i]-v };
+        if diff as usize > peak { peak = diff as usize; }
+        total += diff as usize;
+    }
+    peak*UNIT+total
+}
+
+// Independent pruning control. Keep each already-fitted leaf and the
+// first two tests on every path. At any remaining branch, a replacement
+// constant must work for all labels reaching that same path.
+fn prunable(tree: &[u64], x: &[u8], y: &[u8], width: usize, error: usize) -> bool {
+    let mut low = [255u8;4];
+    let mut high = [0u8;4];
+    for i in 0usize..y.len() {
+        let mut at = 1+4*((tree[0] as usize)-1);
+        let mut path = 0usize;
+        for level in 0usize..2 {
+            if tree[at] == 255 { break; }
+            let value = x[i*width+(tree[at] as usize)] as u64;
+            let side = if value <= tree[at+1] { 0usize } else { 1usize };
+            path = 2*path+side;
+            at = 1+4*(tree[at+2+side] as usize);
+        }
+        if tree[at] == 255 { continue; }
+        if y[i] < low[path] { low[path] = y[i]; }
+        if y[i] > high[path] { high[path] = y[i]; }
+        if (high[path]-low[path]) as usize > 2*error { return false; }
+    }
+    true
+}
+
+// Greedy growth emits contiguous postorder records with deterministic
+// child IDs, so comparing the live words tests structural equality.
+fn duplicate(saved: &[u64], tree: &[u64]) -> bool {
+    let mut start = 0usize;
+    while start < saved.len() {
+        let size = 1+4*(saved[start] as usize);
+        if saved[start] == tree[0] {
+            let mut same = true;
+            for j in 1usize..size {
+                if saved[start+j] != tree[j] { same = false; break; }
+            }
+            if same { return true; }
+        }
+        start += size;
+    }
+    false
+}
+
+fn improves(stats: &[usize], cost: usize, validation: usize, errors: usize) -> bool {
+    if cost != stats[7] { return cost < stats[7]; }
+    if validation != stats[8] { return validation < stats[8]; }
+    if errors/UNIT != stats[9] { return errors/UNIT < stats[9]; }
+    errors%UNIT < stats[10]
+}
+
+// 0..4 bounded depth, cost, peak and total. 4..7 greedy shallow,
+// prunable, feasible. 7..11 best greedy latency tuple (cost, validation
+// total, peak, total). Keep the independent bounded proposal even when
+// it is identical to a greedy refit.
+pub fn compare(x: &[u8], y: &[u8], width: usize, error: usize,
+               train_x: &[u8], train_y: &[u8], valid_x: &[u8], valid_y: &[u8],
+               stats: &mut [usize]) -> bool {
+    if stats.len() < 11 || !nodes::valid(&train_x,&train_y,width)
+        || valid_y.len() > 4096 || valid_x.len() != valid_y.len()*width { return false; }
+    let mut tree = [0u64;2045];
+    if !bounded::fit(&x,&y,width,error,&mut tree) { return false; }
+    let bounded_score = score(&tree,&x,&y,width);
+    if bounded_score/UNIT > error { return false; }
+    stats[0] = nodes::depth(&tree);
+    stats[1] = 3*stats[0];
+    stats[2] = bounded_score/UNIT;
+    stats[3] = bounded_score%UNIT;
+    for i in 4usize..7 { stats[i] = 0; }
+    for i in 7usize..11 { stats[i] = usize::MAX; }
+    let depths = [1usize,2,3,4,6,8];
+    // Before the last trial at most 3+7+15+31+127 nodes, four words
+    // per node and one length per tree.
+    let mut saved = [0u64;737];
+    let mut used = 0usize;
+    for i in 0usize..depths.len() {
+        let depth = depths[i];
+        if !greedy::fit(&x,&y,width,depth,&mut tree) { return false; }
+        if duplicate(&saved[0..used],&tree) { continue; }
+        let errors = score(&tree,&x,&y,width);
+        if errors/UNIT > error { continue; }
+        if i+1 < depths.len() {
+            let size = 1+4*(tree[0] as usize);
+            for j in 0usize..size { saved[used+j] = tree[j]; }
+            used += size;
+        }
+        stats[6] = 1;
+        let actual = nodes::depth(&tree);
+        if actual <= 2 { stats[4] = 1; }
+        if stats[5] == 0 && prunable(&tree,&x,&y,width,error) { stats[5] = 1; }
+        // A strictly larger cost cannot win, but its tree still counts
+        // toward the pruning and feasibility controls above.
+        let cost = 3*actual;
+        if cost > stats[7] { continue; }
+        let mut validation = usize::MAX;
+        if valid_y.len() != 0 {
+            if !greedy::fit(&train_x,&train_y,width,depth,&mut tree) { return false; }
+            validation = score(&tree,&valid_x,&valid_y,width)%UNIT;
+        }
+        if improves(&stats,cost,validation,errors) {
+            stats[7] = cost;
+            stats[8] = validation;
+            stats[9] = errors/UNIT;
+            stats[10] = errors%UNIT;
+        }
+    }
+    true
+}
+
+#[test]
+fn duplicated_refit_retains_first_validation() {
+    // Both depths refit to the same stump. The deeper training tree
+    // predicts both held-out ones correctly. The first predicts zeros.
+    let x = [0u8,1,2,3,4,5,6,7];
+    let y = [1u8,0,1,0,0,1,1,1];
+    let mut stats = [0usize;11];
+    assert compare(&x,&y,1,1,&x[0..6],&y[0..6],&x[6..8],&y[6..8],&mut stats);
+    let expected = [0usize,0,1,5, 1,1,1, 3,2,1,2];
+    for i in 0usize..11 { assert stats[i] == expected[i]; }
+    let mut tree = [0u64;2045];
+    assert greedy::fit(&x[0..6],&y[0..6],1,2,&mut tree);
+    assert score(&tree,&x[6..8],&y[6..8],1) == 0;
+}
+
+#[test]
+fn deeper_greedy_tree_needs_all_its_tests() {
+    let x = [0u8,1,2,3,4,5,6,7];
+    let y = [0u8,1,2,3,0,1,2,3];
+    let mut stats = [0usize;11];
+    assert compare(&x,&y,1,1,&x[0..6],&y[0..6],&x[6..8],&y[6..8],&mut stats);
+    let expected = [2usize,6,1,4, 0,0,1, 9,3,1,3];
+    for i in 0usize..11 { assert stats[i] == expected[i]; }
+    assert !compare(&x,&y,1,1,&x,&y,&x[0..0],&y[0..1],&mut stats);
+    assert !compare(&x,&y,1,1,&x,&y,&x[0..0],&y[0..0],&mut stats[0..10]);
+}
+
+#[test]
+fn pruning_checks_the_four_paths_separately() {
+    let x = [0u8,1,2,3,4,5,6,7];
+    let mut y = [0u8,2,3,1,0,2,3,1];
+    let mut tree = [0u64;61];
+    let mut pairs = [0usize;4];
+    for i in 0usize..4 {
+        let a = nodes::leaf(&mut tree,y[2*i]);
+        let b = nodes::leaf(&mut tree,y[2*i+1]);
+        pairs[i] = nodes::branch(&mut tree,0,(2*i) as u8,a,b);
+    }
+    let a = nodes::branch(&mut tree,0,1,pairs[0],pairs[1]);
+    let b = nodes::branch(&mut tree,0,5,pairs[2],pairs[3]);
+    nodes::branch(&mut tree,0,3,a,b);
+    assert prunable(&tree,&x,&y,1,1) && !prunable(&tree,&x,&y,1,0);
+    y[7] = 0;
+    assert !prunable(&tree,&x,&y,1,1);
+}
+
+#[test]
+fn distractors_exhaust_greedy_depth() {
+    let mut x = [0u8;4608];
+    let mut y = [0u8;512];
+    for i in 0usize..512 {
+        for j in 0usize..9 { x[9*i+j] = ((i >> (j as u32)) & 1) as u8; }
+        y[i] = x[9*i+7] ^ x[9*i+8];
+    }
+    let mut stats = [0usize;11];
+    assert compare(&x,&y,9,0,&x,&y,&x[0..0],&y[0..0],&mut stats);
+    assert stats[0] == 2 && stats[1] == 6;
+    for i in 2usize..7 { assert stats[i] == 0; }
+    for i in 7usize..11 { assert stats[i] == usize::MAX; }
+}

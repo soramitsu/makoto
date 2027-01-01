@@ -1,0 +1,71 @@
+// Use the dependency closure of the requested heads, then project
+// once after the final pop.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn unpack(out: &mut Vec<u8>, mask: usize, prefix: &[u8]) -> bool uses alloc {
+    for j in 0usize..4 {
+        if (mask & (1usize << (j as u32))) == 0 { continue; }
+        if !append(&mut out,b"let ") || !append(&mut out,&prefix) || !append_decimal(&mut out,j as u64)
+            || !append(&mut out,b" = ((root >> ") || !append_decimal(&mut out,(8*j) as u64)
+            || !append(&mut out,b"u32) & 255) as u8;\n") { return false; }
+    }
+    true
+}
+
+// Counted decoders ignore the byte-length head. Both the initial row
+// and every transition can still observe encoder outputs.
+fn observed(dec: &[u64]) -> usize {
+    let mut mask = 0usize;
+    for c in 0usize..(dec[1] as usize) {
+        for j in 0usize..(dec[0] as usize) {
+            if dec[16+14*c+j] != 255 || dec[128+14*c+j] != 255 {
+                mask |= 1usize << (j as u32);
+            }
+        }
+    }
+    mask
+}
+
+// Count has already checked framing. Sequence encoders project every
+// state through an unbiased identity head.
+pub fn context(out: &mut Vec<u8>, net: &[u64], dec: &[u64], fallible: bool) -> bool uses alloc {
+    if !encoder::tree_valid(&net) || !decoder::valid_readouts(&dec,net[142] as usize) {
+        return false;
+    }
+    let roots = observed(&dec);
+    let fields = net[140] as usize;
+    let links = net[141] as usize;
+    if roots == 0 { return postorder::check(&mut out,fields,links,fallible); }
+    let live = match fold_plan::required(&net,roots) { Some(n) => n, None => { return false; }, };
+    postorder::traverse(&mut out,fields,links,fallible,&net,live) && unpack(&mut out,roots,b"x")
+}
+
+// A checked network fixes the stride and number of output channels.
+pub fn header(out: &mut Vec<u8>, label: &[u8], net: &[u64], array: bool, fallible: bool)
+        -> bool uses alloc {
+    loops::item(&label) && forest::valid(&net)
+        && append(&mut out,b"fn ") && append(&mut out,&label) && append(&mut out,b"(input: &[u64]")
+        && materialize::signature(&mut out,net[143] as usize,array,fallible)
+        && append(&mut out,b"if input.len() == 0 || input.len() % ")
+        && append_decimal(&mut out,net[140]+net[141])
+        && append(&mut out,b"usize != 0") && blocks::failure(&mut out,fallible)
+}
+
+// Standalone multi-output fold. Leave optimization off to evaluate
+// every hidden channel, including cycles unobservable at the root.
+pub fn project(label: &[u8], net: &[u64], fallible: bool, optimize: bool) -> Option<Vec<u8>> uses alloc {
+    let needed = fold_plan::live(&net)?;
+    let all = (1usize << (net[142] as u32))-1;
+    let live = if optimize { needed } else { all };
+    let width = net[143] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if !header(&mut out,&label,&net,false,fallible)
+        || !postorder::traverse(&mut out,net[140] as usize,net[141] as usize,fallible,&net,live)
+        || !unpack(&mut out,live,b"h") || !fold_math::outputs(&mut out,&net)
+        || !append(&mut out,b"let mut out: Vec<u8> = vec_new();\nif !vec_try_reserve(&mut out, ")
+        || !append_decimal(&mut out,width as u64) || !append(&mut out,b"usize)")
+        || !blocks::failure(&mut out,fallible) || !materialize::push(&mut out,width,false,b"x")
+        || !materialize::finish(&mut out,fallible) { return None; }
+    Some(out)
+}

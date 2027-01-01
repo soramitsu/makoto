@@ -1,0 +1,174 @@
+// Pick a small nonsingular subsystem before doing the full integer solve.
+// Reduction modulo a prime can discard a useful column. Every resulting
+// formula must still predict all observations with exact integers.
+const PRIME: u64 = 2305843009213693951;
+
+pub struct Basis {
+    pub rows: Vec<usize>,
+    pub columns: Vec<usize>,
+}
+
+// Sort by total input magnitude in bits, breaking ties in table order.
+// The remainder of each key recovers the original row index.
+pub fn order(rows: &[BigInt], d: usize) -> Option<Vec<u64>> uses alloc {
+    if d == 0 || d > 16 || rows.len()%d != 0 { return None; }
+    let count = rows.len()/d;
+    if count == 0 { return None; }
+    let mut keys: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut keys,count) { return None; }
+    let n = count as u64;
+    for i in 0usize..count {
+        let mut bits = 0u64;
+        for j in 0usize..d {
+            let width = domain::bits(rows[i*d+j]) as u64;
+            if width > u64::MAX-bits { return None; }
+            bits += width;
+        }
+        if bits > (u64::MAX-(i as u64))/n { return None; }
+        vec_push(&mut keys,bits*n+(i as u64));
+    }
+    heap::sort(&mut keys);
+    for i in 0usize..count { keys[i] = keys[i]%n; }
+    Some(keys)
+}
+
+fn residue(x: BigInt) -> u64 {
+    let a = x%(PRIME as BigInt);
+    if a < 0 { return (a+(PRIME as BigInt)) as u64; }
+    a as u64
+}
+
+fn mul(a: u64, b: u64) -> u64 {
+    (((a as u128)*(b as u128))%(PRIME as u128)) as u64
+}
+
+fn inverse(a: u64) -> u64 {
+    let mut p = a;
+    let mut e = PRIME-2;
+    let mut v = 1u64;
+    while e > 0
+        decreases e
+    {
+        if (e & 1) != 0 { v = mul(v,p); }
+        p = mul(p,p);
+        e >>= 1;
+    }
+    v
+}
+
+// There are at most 45 terms, including the intercept. Keep the pivot
+// order until elimination finishes. Interpolation needs the selected
+// columns back in increasing order.
+pub fn independent(matrix: &[BigInt], order: &[u64], width: usize)
+        -> Option<Basis> uses alloc {
+    if width == 0 || width > 45 || order.len() == 0 || matrix.len()%width != 0
+        || matrix.len()/width != order.len() { return None; }
+    let mut basis: Vec<u64> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    let mut columns: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut basis,width*width) || !vec_try_reserve(&mut rows,width)
+        || !vec_try_reserve(&mut columns,width) { return None; }
+    let mut work = [0u64;45];
+    for i in 0usize..order.len() {
+        if order[i] >= (order.len() as u64) { return None; }
+        if rows.len() == width { break; }
+        let r = order[i] as usize;
+        for j in 0usize..width { work[j] = residue(matrix[r*width+j]); }
+        for k in 0usize..columns.len() {
+            let factor = work[columns[k]];
+            if factor == 0 { continue; }
+            for j in 0usize..width {
+                let delta = mul(factor,basis[k*width+j]);
+                let v = work[j]+PRIME-delta;
+                work[j] = if v >= PRIME { v-PRIME } else { v };
+            }
+        }
+        let mut pivot = 0usize;
+        while pivot < width && work[pivot] == 0 { pivot += 1; }
+        if pivot == width { continue; }
+        let scale = inverse(work[pivot]);
+        for j in 0usize..width { vec_push(&mut basis,mul(scale,work[j])); }
+        vec_push(&mut rows,r);
+        vec_push(&mut columns,pivot);
+    }
+    if rows.len() == 0 { return None; }
+    for j in 1usize..columns.len() {
+        let pivot = columns[j];
+        let mut pos = j;
+        while pos > 0 && columns[pos-1] > pivot {
+            columns[pos] = columns[pos-1];
+            pos -= 1;
+        }
+        columns[pos] = pivot;
+    }
+    let chosen = Basis { rows: rows, columns: columns };
+    Some(chosen)
+}
+
+pub fn gcd(x: BigInt, y: BigInt) -> BigInt {
+    let mut a = domain::abs(x);
+    let mut b = domain::abs(y);
+    let mut skip = 0usize;
+    while b > 0
+        decreases b
+    {
+        let step = ratio::divide(a,b,&mut skip);
+        a = b;
+        b = step.rest;
+    }
+    a
+}
+
+// Restore omitted terms with zero coefficients. Reduce the common
+// divisor once for the complete vector, including the intercept.
+pub fn interpolate(matrix: &[BigInt], labels: &[BigInt], chosen: &Basis,
+                   coeff: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
+    let n = chosen.rows.len();
+    if n == 0 || n > 45 || n != chosen.columns.len() || labels.len() == 0
+        || matrix.len()%labels.len() != 0 || coeff.len() != 0 { return None; }
+    let width = matrix.len()/labels.len();
+    if width < n || width > 45 { return None; }
+    let mut square: Vec<BigInt> = vec_new();
+    let mut rhs: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut square,n*n) || !vec_try_reserve(&mut rhs,n) { return None; }
+    for i in 0usize..n {
+        let id = chosen.rows[i];
+        if id >= labels.len() { return None; }
+        vec_push(&mut rhs,labels[id]);
+        for j in 0usize..n {
+            let col = chosen.columns[j];
+            if col >= width || (j > 0 && col <= chosen.columns[j-1]) { return None; }
+            vec_push(&mut square,matrix[id*width+col]);
+        }
+    }
+    let mut answer: Vec<BigInt> = vec_new();
+    let divisor = linear::solve(&square,&rhs,n,&mut answer)?;
+    let mut common = divisor;
+    for i in 0usize..n {
+        if common == 1 { break; }
+        common = gcd(common,answer[i]);
+    }
+    if !vec_try_reserve(&mut coeff,width) { return None; }
+    for j in 0usize..width { vec_push(&mut coeff,0); }
+    for i in 0usize..n { coeff[chosen.columns[i]] = quotient::divide(answer[i],common); }
+    Some(quotient::divide(divisor,common))
+}
+
+fn selection() -> Option<()> uses alloc {
+    let x: [BigInt;6] = [9,0,0,1,0,-1];
+    let ids = order(&x,2)?;
+    assert ids[0] == 1 && ids[1] == 2 && ids[2] == 0;
+    let m: [BigInt;9] = [1,9,0,1,0,1,1,0,-1];
+    let b = independent(&m,&ids,3)?;
+    assert b.columns.len() == 3 && b.columns[0] == 0 && b.columns[1] == 1 && b.columns[2] == 2;
+    let y: [BigInt;3] = [19,0,2];
+    let mut c: Vec<BigInt> = vec_new();
+    assert interpolate(&m,&y,&b,&mut c) == Some(1BigInt);
+    assert c[0] == 1 && c[1] == 2 && c[2] == -1;
+    Some(())
+}
+
+#[test]
+fn late_pivots_restore_the_original_coordinate_order() uses alloc {
+    assert selection() == Some(());
+}

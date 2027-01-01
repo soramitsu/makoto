@@ -1,0 +1,115 @@
+// Write one linked search report. The caller publishes the buffer only
+// after the solver, checkpoint and measurement count checks all succeed.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::json_object::get;
+use recorder::decimal;
+use domain::Axis;
+use run::Run;
+
+// The identity is built from the linked sources and the entire candidate
+// pool. A box instead uses the effective bounds after resume.
+pub fn begin(out: &mut Writer, id: &[u8], bounds: &[Axis], spans: &[u8],
+             machine: bool, budget: usize) -> Option<()> uses alloc {
+    let root = std::json_object::index(&id,0)?;
+    let item = get(&root,b"item")?;
+    let teacher = get(&root,b"teacher_model")?;
+    let inputs = get(&root,b"input_types")?;
+    let output = get(&root,b"output_type")?;
+    put(&mut out,b"{\"kind\":\"learn\",\"report\":{\"schema\":\"makoto.learn.linked-minimize.v1\",\"item\":");
+    put_json(&mut out,&id,item)?;
+    put(&mut out,b",\"teacher_model\":");
+    put_json(&mut out,&id,teacher)?;
+    put(&mut out,b",\"input_types\":");
+    put_json(&mut out,&id,inputs)?;
+    put(&mut out,b",\"output_type\":");
+    put_json(&mut out,&id,output)?;
+    put(&mut out,b",\"budget\":");
+    number(&mut out,budget as u64);
+    put(&mut out,b",\"domain\":");
+    let pool = bounds.len() == 0;
+    if pool {
+        let at = get(&root,b"domain")?;
+        put_json(&mut out,&id,at)?;
+    } else { recorder::describe(&mut out,&bounds)?; }
+    put(&mut out,b",\"model\":{\"family\":\"");
+    if machine {
+        if pool { put(&mut out,b"nearest-pool-v1"); }
+        else { put(&mut out,b"nearest-lines-v1"); }
+    } else {
+        if pool { put(&mut out,b"big-pool-v2"); }
+        else { put(&mut out,b"big-models-v2"); }
+    }
+    put(&mut out,b"\",\"spans\":");
+    put(&mut out,&spans);
+    put(&mut out,b",\"observations\":[");
+    Some(())
+}
+
+fn header(out: &mut Writer, i: usize, index: Option<usize>, encoded: bool) uses alloc {
+    if i > 0 { put(&mut out,b","); }
+    put(&mut out,b"{\"index\":");
+    match index {
+        Some(k) => { number(&mut out,k as u64); },
+        None => { put(&mut out,b"null"); },
+    }
+    if encoded { put(&mut out,b",\"features\":["); }
+    else { put(&mut out,b",\"input\":["); }
+}
+
+fn cost(out: &mut Writer, y: BigInt) -> Option<()> uses alloc {
+    put(&mut out,b"],\"value\":");
+    decimal(&mut out,y)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Numeric rows use the supplied signed coordinates. Encoded rows expose
+// the feature offsets used for ranking, alongside the original row index.
+pub fn row(out: &mut Writer, i: usize, index: Option<usize>, encoded: bool,
+           x: &[BigInt], y: BigInt) -> Option<()> uses alloc {
+    header(&mut out,i,index,encoded);
+    for j in 0usize..x.len() {
+        if j > 0 { put(&mut out,b","); }
+        decimal(&mut out,x[j])?;
+    }
+    cost(&mut out,y)
+}
+
+pub fn bounded(out: &mut Writer) uses alloc {
+    put(&mut out,b"]},\"unbounded_evidence\":null");
+}
+
+// Prior storage can precede the active observation table. Read through
+// the solver so that retained measurements appear exactly once, in the
+// same order in which the current search accepted them.
+pub fn exact_box(out: &mut Writer, r: &Run, bounds: &[Axis], data: &[BigInt]) -> Option<()> uses alloc {
+    for i in 0usize..r.calls {
+        header(&mut out,i,None,false);
+        for j in 0usize..r.d {
+            if j > 0 { put(&mut out,b","); }
+            decimal(&mut out,run::input(&r,&data,i,j))?;
+        }
+        cost(&mut out,run::value(&r,&data,i))?;
+    }
+    put(&mut out,b"]},\"unbounded_evidence\":");
+    let mut most = 0usize;
+    for j in 0usize..r.d {
+        let n = run::steps(&r,&bounds,&data,j);
+        if n > 0 {
+            if most == 0 { put(&mut out,b"{\"coordinates\":["); }
+            else { put(&mut out,b","); }
+            number(&mut out,j as u64);
+            if n > most { most = n; }
+        }
+    }
+    if most == 0 { put(&mut out,b"null"); }
+    else {
+        put(&mut out,b"],\"improvements\":");
+        number(&mut out,most as u64);
+        put(&mut out,b"}");
+    }
+    Some(())
+}

@@ -7,7 +7,6 @@ use std::byte_writer::writer;
 use std::byte_writer::finish;
 use std::byte_writer::put;
 use std::byte_writer::number;
-use std::bytes::copy;
 use std::bytes::concat;
 use std::bytes::equal;
 use std::bytes::find;
@@ -25,14 +24,6 @@ use std::json_value::same_encoded;
 use std::path::join;
 use std::source_text::replace_unique;
 use std::source_text::find_last;
-use std::template::render;
-
-pub fn observer(items: &Items, template: &[u8]) -> Option<Vec<u8>> {
-    if template.len() == 0 { return None; }
-    let fields = [copy(&items.step)?,copy(&items.limit)?,copy(&items.selectors)?,
-                  copy(&items.cert)?,copy(&items.encode)?];
-    render(&template,&fields)
-}
 
 fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
     if name.len() == 0 || find(&name,b"/",0) < name.len() || find(&name,b"\\",0) < name.len() { return None; }
@@ -114,7 +105,7 @@ fn pinned(cases: &[u8], key: &[u8], names: &[u8], expected: usize) -> Option<()>
     Some(())
 }
 
-pub fn compare(fixtures: &[u8], index: &[u8], rust: &[u8], lean: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+pub fn compare(fixtures: &[u8], index: &[u8], production: &[u8], lean: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
     if fixtures.len() == 0 || index.len() == 0 { return None; }
     let controls = array_offsets(&fixtures,0)?;
     let paths = array_offsets(&index,0)?;
@@ -126,11 +117,11 @@ pub fn compare(fixtures: &[u8], index: &[u8], rust: &[u8], lean: &[u8], cases: &
     let mut l = 0usize;
     for i in 0usize..paths.len() {
         if i >= paths.len() { return None; }
-        let a = line(&rust,r)?;
+        let a = line(&production,r)?;
         let b = line(&lean,l)?;
-        if !equal(&rust[r..a.end],&lean[l..b.end]) { return None; }
-        let accepted = equal(&rust[r..a.end],b"true");
-        if !accepted && !equal(&rust[r..a.end],b"false") { return None; }
+        if !equal(&production[r..a.end],&lean[l..b.end]) { return None; }
+        let accepted = equal(&production[r..a.end],b"true");
+        if !accepted && !equal(&production[r..a.end],b"false") { return None; }
         if i < controls.len() {
             if !same_encoded(&fixtures,controls[i],&index,paths[i]) { return None; }
             let file = string(&fixtures,controls[i])?;
@@ -143,7 +134,7 @@ pub fn compare(fixtures: &[u8], index: &[u8], rust: &[u8], lean: &[u8], cases: &
         r = a.next;
         l = b.next;
     }
-    if r != rust.len() || l != lean.len() { return None; }
+    if r != production.len() || l != lean.len() { return None; }
     let positive = finish(good)?;
     let negative = finish(bad)?;
     pinned(&cases,b"accepted",&positive,100)?;

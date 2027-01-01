@@ -1,0 +1,178 @@
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Source text with names in it. A pattern writes a name in braces, as in `let {name} = 0u8;`, and
+// a brace of the text twice, as in the Rust learner. So both have the same patterns.
+
+/// Names and what they stand for.
+pub struct Words {
+    pub keys: Vec<Vec<u8>>,
+    pub values: Vec<Vec<u8>>,
+    /// Whether memory ran out.
+    pub full: bool,
+}
+
+/// No names.
+pub fn words() -> Words
+    ensures result.keys.len() == 0 && !result.full;
+
+example words() admits Words { keys: [], values: [], full: false };
+example words() forbids Words { keys: [], values: [], full: true };
+
+/// A copy.
+pub fn twin(w: &Words) -> Words
+    uses alloc
+    ensures w.full ==> result.full;
+
+example twin(Words { keys: [], values: [], full: true }) admits Words {
+    keys: [],
+    values: [],
+    full: true,
+};
+example twin(Words { keys: [], values: [], full: true }) forbids Words {
+    keys: [],
+    values: [],
+    full: false,
+};
+
+/// Let `key` stand for `value` from now on.
+pub fn name(w: &mut Words, key: &[u8], value: &[u8])
+    uses alloc
+    ensures old(w).full ==> w.full;
+
+example name(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: true },
+    "i",
+    "learni",
+);
+example name(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: false },
+    "i",
+    "learni",
+) forbids ();
+
+/// Let `key` stand for a number.
+pub fn number(w: &mut Words, key: &[u8], n: i64)
+    uses alloc
+    ensures old(w).full ==> w.full;
+
+example number(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: true },
+    "n",
+    4,
+);
+example number(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: false },
+    "n",
+    4,
+) forbids ();
+
+/// Let `key` stand for the text of a pattern with the present names.
+pub fn set(w: &mut Words, key: &[u8], pattern: &[u8])
+    uses alloc
+    ensures old(w).full ==> w.full;
+
+example set(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: true },
+    "i",
+    "{p}i",
+);
+example set(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: false },
+    "i",
+    "{p}i",
+) forbids ();
+
+/// Append the text of a pattern. A name that stands for nothing stays as it is.
+pub fn fill(b: &mut Buffer, pattern: &[u8], w: &Words)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example fill(
+    Buffer { data: [7], full: true } => Buffer { data: [7], full: true },
+    "{i}",
+    Words { keys: [], values: [], full: false },
+);
+example fill(
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+    "{i}",
+    Words { keys: [], values: [], full: false },
+) forbids ();
+
+/// The text of a pattern.
+pub fn made(pattern: &[u8], w: &Words) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures w.full ==> is_err(result);
+
+example made("a", Words { keys: [], values: [], full: true }) admits Err(
+    Failure { kind: Error::Memory, text: [] },
+);
+example made("a", Words { keys: [], values: [], full: true }) forbids Ok([97]);
+
+/// The names of parameters in one text, with `, &` between them.
+pub fn references(names: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures names.len() == 0
+        ==> match result {
+            Ok(s) => s.len() == 0,
+            Err(_) => true,
+        };
+
+example references([]) admits Ok([]);
+example references([]) forbids Ok([38]);
+
+/// The texts with `, ` between them.
+pub fn joined(parts: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures parts.len() == 0
+        ==> match result {
+            Ok(s) => s.len() == 0,
+            Err(_) => true,
+        };
+
+example joined([]) admits Ok([]);
+example joined([]) forbids Ok([44]);
+
+/// Another body for the same function, which may be faster.
+pub struct Variant {
+    /// Its name in a report.
+    pub name: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// A copy of each text.
+pub fn copied(list: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures list.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example copied([]) admits Ok([]);
+example copied([]) forbids Ok([[1]]);
+
+/// Text `i`, or nothing after the last one.
+pub fn item(list: &[Vec<u8>], i: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures i >= list.len()
+        ==> match result {
+            Ok(s) => s.len() == 0,
+            Err(_) => true,
+        };
+
+example item([], 0) admits Ok([]);
+example item([], 0) forbids Ok([1]);
+
+/// The texts from `from` up to `to`, or nothing when the list ends before.
+pub fn items(list: &[Vec<u8>], from: usize, to: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures to > list.len()
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example items([], 0, 1) admits Ok([]);
+example items([], 0, 1) forbids Ok([[1]]);

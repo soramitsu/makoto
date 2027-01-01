@@ -1,0 +1,222 @@
+// Checks of `ml_decompose_scaling`. The program writes its distances and results as bits, and
+// `verify.py` compares them with Jacobi's method in 130 digits.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose_print;
+mod ml_decompose_samples;
+mod ml_decompose_scaling;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_tridiagonal;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_decompose_samples::sample;
+use ml_decompose_scaling::{Classical, classical, distances_of};
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 5, 2)?;
+    put_case(&mut b, 5, 4, 2)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    let points = [5usize, 4, 1, 2, 3, 8, 12, 14, 9];
+    let axes = [2usize, 2, 2, 3, 1, 3, 4, 13, 20];
+    for i in 0..9usize {
+        for kind in 0..9usize {
+            put_case(&mut b, kind, points[i], axes[i])?;
+        }
+    }
+    let text = b.finish()?;
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    edges(&mut r)
+}
+
+/// Distances of a kind between `n` points.
+///
+/// - 0: between points of normal numbers with `axes` coordinates
+/// - 1: between such points on axes of very different lengths
+/// - 2: the same as 0 times 1e150
+/// - 3: the same as 0 times 1e-150
+/// - 4: between points with whole coordinates, some of which coincide
+/// - 5: numbers from 1 to 2 that belong to no points
+/// - 6: all 1, a simplex, whose eigenvalues are equal
+/// - 7: all 0
+/// - 8: numbers from 0 to 1, which break the triangle inequality
+fn distances(kind: usize, n: usize, axes: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let own = if kind == 1 { 1usize } else { if kind == 4 { 6 } else { 0 } };
+    let x = sample(own, n, axes, &mut g)?;
+    let mut d = distances_of(&x)?;
+    change(&mut d, kind, &mut g);
+    Ok(d)
+}
+
+fn change(d: &mut [f64], kind: usize, g: &mut Rng) {
+    for i in 0..d.len() {
+        let u = uniform(&mut g);
+        if kind == 2 {
+            d[i] = d[i] * 1e150;
+        }
+        if kind == 3 {
+            d[i] = d[i] * 1e-150;
+        }
+        if kind == 5 {
+            d[i] = 1.0 + u;
+        }
+        if kind == 6 {
+            d[i] = 1.0;
+        }
+        if kind == 7 {
+            d[i] = 0.0;
+        }
+        if kind == 8 {
+            d[i] = u;
+        }
+    }
+}
+
+fn put_case(b: &mut Buffer, kind: usize, n: usize, axes: usize) -> Result<(), Error>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (n as u64) *% 1009 +% axes as u64;
+    let mut g = seeded(seed);
+    let d = distances(kind, n, axes, &mut g)?;
+    begin(&mut b, "classical", kind as u64, n as u64, axes as u64, 0);
+    list(&mut b, "distances", &d);
+    let fitted = classical(&d, n, 0);
+    match fitted {
+        Ok(c) => put_result(&mut b, &c),
+        Err(_) => {
+            count(&mut b, "refused", 1);
+            Ok(())
+        }
+    }
+}
+
+fn put_result(b: &mut Buffer, c: &Classical) -> Result<(), Error>
+    uses alloc
+{
+    table(&mut b, "points", &c.points);
+    list(&mut b, "values", &c.values);
+    count(&mut b, "positive", c.positive);
+    count(&mut b, "negative", c.negative);
+    number(&mut b, "negative_share", c.negative_share);
+    number(&mut b, "fit", c.fit);
+    number(&mut b, "fit_positive", c.fit_positive);
+    count(&mut b, "converged", if c.converged { 1 } else { 0 });
+    let again = distances_of(&c.points)?;
+    list(&mut b, "again", &again);
+    Ok(())
+}
+
+// Inputs that are refused, and the choice of axes
+
+fn failure(x: Result<Classical, Error>) -> u8 {
+    match x {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+/// Whether every number is `value` up to rounding.
+fn near(x: &[f64], value: f64) -> bool {
+    for i in 0..x.len() {
+        if !(f64_abs(x[i] / value - 1.0) < 1e-14) {
+            return false;
+        }
+    }
+    true
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let six = filled(6, 1.0)?;
+    r.expect("no points are refused", failure(classical(&six[0..0], 0, 0)) == 6);
+    r.expect("a wrong number of distances is refused", failure(classical(&six, 5, 0)) == 5);
+    let bad = filled(6, -1.0)?;
+    r.expect("negative distances are refused", failure(classical(&bad, 4, 0)) == 6);
+    let nan = filled(6, NAN)?;
+    r.expect("a NaN is refused", failure(classical(&nan, 4, 0)) == 6);
+    let far = filled(6, INFINITY)?;
+    r.expect("an infinity is refused", failure(classical(&far, 4, 0)) == 6);
+    // The square of 1e200 is above all numbers, and that of 1e-200 is 0.
+    let large = filled(6, 1e200)?;
+    r.expect("eigenvalues that overflow are refused", failure(classical(&large, 4, 0)) == 6);
+    let tiny = filled(6, 1e-200)?;
+    let t = classical(&tiny, 4, 0)?;
+    let again = distances_of(&t.points)?;
+    r.expect("tiny distances have three axes", t.positive == 3 && t.values[0] == 0.0);
+    r.expect("tiny distances are given back", near(&again, 1e-200));
+    let two = classical(&six, 4, 2)?;
+    r.expect("two of three axes", two.points.cols == 2 && two.positive == 3);
+    r.expect("two of three equal axes show 2/3", f64_abs(two.fit - 2.0 / 3.0) < 1e-15);
+    Ok(())
+}

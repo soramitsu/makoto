@@ -28,9 +28,7 @@ fn options(item: &str, target: &str, input: &Path, flags: &[&str]) -> Options {
 }
 
 fn teacher_name(options: &Options) -> &QName {
-    let Source::Teacher(name) = &options.source else {
-        unreachable!()
-    };
+    let Source::Teacher(name) = &options.source;
     name
 }
 

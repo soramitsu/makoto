@@ -21,7 +21,7 @@ The [driver](drive.sh) freezes the image and library Core for the run.
 [The binder](src/main.mkt) rejects duplicate Core fields and binds
 [the ten frame observations](observe.sh) by name before publishing the
 receipt. It checks the original program, benchmark log and instruction
-identities. The [independent interpreter](../../prepared_frame.py) still
+identities. The [independent interpreter](../../encoder_frame.sh) still
 supplies the preflight equations and execution paths. The driver invokes
 the [CRC proof](../../crc64_edges.sh) and
 [progress check](../crc64_progress.sh) directly.
@@ -62,7 +62,7 @@ benchmark program and prerequisite proofs to the three stages. It checks
 the compiled modules and publishes a report for each stage. The
 [driver](../prepared_seal.sh) supplies the files and templates. The
 [projection driver](project.sh) compares the original and changed entries
-using the [ARM interpreter](../../core_verify.py) for the 40-byte
+using the [ARM interpreter](../../core_observe.sh) for the 40-byte
 initializer and [frame observer](../../frame_trace) for the callee refusal.
 The [replay driver](replay.sh) resolves the transitive imports, compiles
 the Lean modules, checks the retained and regenerated SAT evidence, and

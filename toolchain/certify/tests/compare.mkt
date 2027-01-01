@@ -1,0 +1,337 @@
+// Tests of cert_compare. The cases and expected results are those of
+// crates/ofuda/src/compare.rs at revision ffcb95ce7.
+
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_sample::d;
+use cert_sample::edit;
+use cert_value::Doc;
+use cert_value::at;
+
+fn main() { }
+
+// Every difference as `code field`, one on each line.
+fn listed(f: &cert_compare::Differences) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_compare::count(&f) {
+        if i > 0 { cert_text::byte(&mut out,10); }
+        let code = cert_compare::code(&f,i);
+        let field = cert_compare::field(&f,i);
+        cert_text::put(&mut out,&code);
+        cert_text::byte(&mut out,32);
+        cert_text::put(&mut out,&field);
+    }
+    out
+}
+
+fn between(a: &Doc, i: usize, b: &Doc, j: usize, parts: &[u8], wanted: &[u8]) uses alloc, io {
+    let found = cert_compare::compare(&a,i,&b,j,&parts);
+    let got = listed(&found);
+    text(&got,&wanted);
+}
+
+// A part alone lists what all parts together list for it.
+fn parts_agree(a: &Doc, i: usize, b: &Doc, j: usize) uses alloc, io {
+    let all = cert_compare::compare(&a,i,&b,j,b"SRNP");
+    for k in 0usize..4 {
+        let letter = cert_compare::ALL[k];
+        let one_part = [letter];
+        let one = cert_compare::compare(&a,i,&b,j,&one_part);
+        let mut n = 0usize;
+        for m in 0usize..cert_compare::count(&all) {
+            if cert_compare::part(&all,m) != cert_compare::ALL[k] { continue; }
+            let x = cert_compare::field(&all,m);
+            let y = cert_compare::field(&one,n);
+            text(&y,&x);
+            n += 1;
+        }
+        that(n == cert_compare::count(&one));
+    }
+}
+
+fn sample(m: &mut Doc, services: bool) -> usize uses alloc {
+    if services { return cert_sample::ofuda_02(&mut m); }
+    cert_sample::ofuda(&mut m)
+}
+
+// The sample against itself after these edits.
+fn tampered(services: bool, edits: &[u8], parts: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut a = cert_value::new();
+    let i = sample(&mut a,services);
+    let mut b = cert_value::new();
+    let j = sample(&mut b,services);
+    cert_sample::edits(&mut b,j,&edits);
+    between(&a,i,&b,j,&parts,&wanted);
+    parts_agree(&a,i,&b,j);
+}
+
+#[test]
+fn identical_certificates() uses alloc, io {
+    tampered(false,b"",b"SRNP",b"");
+    tampered(true,b"",b"SRNP",b"");
+}
+
+#[test]
+fn evidence_is_not_normative() uses alloc, io { tampered(false,b"set obligations.0.evidence \"@4242\"",b"SRNP",b""); }
+
+#[test]
+fn source_mode() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda(&mut a);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda(&mut b);
+    cert_sample::edits(&mut b,j,b"set ofuda 3\nset sources.lock \"@241\"");
+    between(&a,i,&b,j,b"SRNP",b"O0701 ofuda\nO0701 sources.lock");
+    let found = cert_compare::compare(&a,i,&b,j,b"SRNP");
+    let one = cert_compare::regenerated(&found,0);
+    let three = cert_compare::presented(&found,0);
+    let none = cert_compare::regenerated(&found,1);
+    text(&one,b"1");
+    text(&three,b"3");
+    text(&none,b"null");
+    let shown = cert_compare::presented(&found,1);
+    let pin = cert_sample::expand(b"\"@241\"");
+    text(&shown,&pin);
+    cert_sample::edits(&mut a,i,b"set ofuda 2\nset sources.lock \"@241\"");
+    between(&a,i,&b,j,b"SRNP",b"O0701 ofuda");
+    between(&b,j,&a,i,b"SRNP",b"O0701 ofuda");
+    edit(&mut b,j,b"set ofuda 2");
+    edit(&mut b,j,b"set sources.lock \"@242\"");
+    between(&a,i,&b,j,b"SRNP",b"O0701 sources.lock");
+}
+
+#[test]
+fn an_obligation_removed() uses alloc, io {
+    tampered(false,b"del obligations.1",b"S",b"O0702 obligations[main::get#s1.bounds.1]");
+    tampered(false,b"del obligations.1",b"R",b"");
+    tampered(false,b"del obligations.1\nset summary.proved 5\nset summary.total 5",b"R",b"O0701 summary.proved\nO0701 summary.total");
+}
+
+#[test]
+fn goals_extra_moved_and_changed() uses alloc, io {
+    tampered(false,b"add obligations {\"axioms\":[\"propext\"],\"class\":\"overflow\",\"depends_on\":[],\"evidence\":\"@e0\",\"goal\":\"@1\",\"id\":\"main::main#s9.overflow.1\",\"span\":\"src/main.mkt:3:13\",\"status\":\"proved\"}\nswap obligations 0 1\nset obligations.0.goal \"@999\"",b"S",b"O0703 obligations[main::main#s9.overflow.1]\nO0704 obligations\nO0701 obligations[main::get#s1.bounds.1].goal");
+}
+
+#[test]
+fn identity_edits() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda(&mut a);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda(&mut b);
+    cert_sample::edits(&mut b,j,b"set stage \"S1\"\nset entry_points [\"main::start\"]\nset toolchain.kernel.build \"@31\"\nset codegen.tools.cc.version \"Apple clang 99\"");
+    between(&a,i,&b,j,b"SRNP",b"O0701 stage\nO0701 entry_points\nO0701 toolchain.kernel.build\nO0701 codegen.tools.cc.version");
+    let found = cert_compare::compare(&a,i,&b,j,b"SRNP");
+    that(cert_compare::part(&found,3) == 78);
+    let mut list = diag::diagnostics();
+    cert_compare::report(&found,0,&mut list);
+    let mut out: Vec<u8> = vec_new();
+    let files = diag::sources();
+    diag::write_json(&mut out,&list,0,&files,b"x");
+    contains(&out,b"\"notes\":[\"regenerated: \\\"S0\\\"\",\"presented:   \\\"S1\\\"\"]");
+    contains(&out,b"Ofuda field `stage` differs from what was regenerated");
+}
+
+const MANY: [u8; 198] = b"set sources.files.2.digest \"@5\"\nset interfaces.0.digest \"@6\"\ndel sources.files.0\nset obligations.0.status \"assumed\"\nset obligations.0.axioms []\nset artifact.size 33609\nset package_policy.digest \"@7\"";
+
+#[test]
+fn every_part() uses alloc, io {
+    tampered(false,&MANY,b"SRNP",b"O0702 sources.files[Kamotsu.toml]\nO0701 sources.files[src/main.spec.mkt].digest\nO0701 interfaces[main].digest\nO0701 obligations[main::main#s0.overflow.1].status\nO0701 obligations[main::main#s0.overflow.1].axioms\nO0701 artifact.size\nO0701 package_policy.digest");
+    tampered(false,&MANY,b"P",b"O0701 package_policy.digest");
+    tampered(false,&MANY,b"",b"");
+    let base = b"set base \"@8\"\nset obligations.1.depends_on [\"main::ax\"]";
+    tampered(false,&base,b"S",b"O0701 base");
+    tampered(false,&base,b"R",b"O0701 obligations[main::get#s1.bounds.1].depends_on");
+}
+
+#[test]
+fn examples_and_ledger() uses alloc, io {
+    tampered(false,b"set examples.1.exempt null\nset examples.0.negative []",b"SRNP",b"O0701 examples[main::get].negative\nO0701 examples[main::log].exempt");
+    tampered(false,b"set assumptions [{\"id\":\"main::f#s1\",\"kind\":\"assume\",\"span\":\"src/main.mkt:2:3\",\"statement\":\"false\"}]",b"SRNP",b"O0703 assumptions[main::f#s1]");
+}
+
+#[test]
+fn service_fields_belong_to_the_source() uses alloc, io {
+    tampered(true,b"del intrinsics.0",b"SRNP",b"O0702 intrinsics[os_recv]");
+    tampered(true,b"add intrinsics {\"contract\":\"@9\",\"name\":\"vec_try_reserve<u64>\"}",b"SRNP",b"O0703 intrinsics[vec_try_reserve<u64>]");
+    tampered(true,b"set intrinsics.1.contract \"@9\"",b"SRNP",b"O0701 intrinsics[vec_try_reserve<u8>].contract");
+    tampered(true,b"del partial.1",b"SRNP",b"O0702 partial[main::serve]");
+    tampered(true,b"add partial \"main::extra\"",b"SRNP",b"O0703 partial[main::extra]");
+    tampered(true,b"swap partial 0 1",b"SRNP",b"O0704 partial");
+    tampered(true,b"set runtime.task_stack_kib 512",b"SRNP",b"O0701 runtime.task_stack_kib");
+    tampered(true,b"set runtime.workers 2",b"SRNP",b"O0701 runtime.workers");
+    tampered(true,b"set runtime.max_handles 128",b"SRNP",b"O0701 runtime.max_handles");
+    tampered(true,b"set runtime.components.1.digest \"@9\"",b"SRNP",b"O0701 runtime.components[host-runtime/2].digest");
+    tampered(true,b"del runtime.components.2",b"SRNP",b"O0702 runtime.components[scheduler/1]");
+    tampered(true,b"add runtime.components {\"digest\":\"@9\",\"id\":\"openssl\"}",b"SRNP",b"O0703 runtime.components[openssl]");
+    tampered(true,b"del runtime",b"SRNP",b"O0701 runtime");
+    tampered(true,b"set toolchain.std \"@9\"",b"SRNP",b"O0701 toolchain.std");
+    tampered(true,b"set toolchain.intrinsic_contracts \"@9\"",b"SRNP",b"O0701 toolchain.intrinsic_contracts");
+}
+
+#[test]
+fn the_linked_provider_is_named() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda_02(&mut a);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda_02(&mut b);
+    edit(&mut a,i,b"add runtime.components {\"digest\":\"@1\",\"id\":\"unix-static-crypto/1\"}");
+    between(&a,i,&b,j,b"SRNP",b"O0702 runtime.components[unix-static-crypto/1]");
+    between(&b,j,&a,i,b"SRNP",b"O0703 runtime.components[unix-static-crypto/1]");
+    edit(&mut b,j,b"add runtime.components {\"digest\":\"@2\",\"id\":\"unix-static-crypto/1\"}");
+    between(&a,i,&b,j,b"SRNP",b"O0701 runtime.components[unix-static-crypto/1].digest");
+}
+
+#[test]
+fn another_language() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda_02(&mut a);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda(&mut b);
+    let found = cert_compare::compare(&a,i,&b,j,b"S");
+    let got = listed(&found);
+    contains(&got,b"O0701 toolchain\n");
+    contains(&got,b"O0701 runtime\n");
+    parts_agree(&a,i,&b,j);
+}
+
+#[test]
+fn names_keep_their_order() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda_02(&mut a);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda_02(&mut b);
+    edit(&mut a,i,b"set partial [\"z\",\"one\",\"a\",\"two\"]");
+    edit(&mut b,j,b"set partial [\"two\",\"y\",\"b\",\"one\"]");
+    between(&a,i,&b,j,b"S",b"O0702 partial[z]\nO0702 partial[a]\nO0703 partial[y]\nO0703 partial[b]\nO0704 partial");
+    let found = cert_compare::compare(&a,i,&b,j,b"S");
+    let left = cert_compare::regenerated(&found,4);
+    let right = cert_compare::presented(&found,4);
+    text(&left,b"[\"one\",\"two\"]");
+    text(&right,b"[\"two\",\"one\"]");
+}
+
+// Before replay the regenerated side has no statuses, evidence or artifact.
+#[test]
+fn goals_are_compared_before_replay() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda_02(&mut a);
+    for k in 0usize..7 {
+        let list = at(&a,i,b"obligations");
+        let n = cert_value::nth(&a,list,k);
+        edit(&mut a,n,b"set status \"open\"");
+        edit(&mut a,n,b"set evidence null");
+        edit(&mut a,n,b"set axioms []");
+    }
+    cert_sample::edits(&mut a,i,b"set codegen.generated_c \"@999\"\nset codegen.reproducible false\nset artifact.size 0\nset package_policy.verdict \"fail\"");
+    cert_ofuda::summarize(&mut a,i);
+    let cases = b"del obligations.6 O0702 obligations[main::swap<u64>#s0.disjoint.1]|swap obligations 0 1 O0704 obligations|set obligations.0.class \"bounds\" O0701 obligations[main::main#s0.overflow.1].class|set obligations.0.span \"src/main.mkt:3:131\" O0701 obligations[main::main#s0.overflow.1].span|set obligations.0.goal \"@999\" O0701 obligations[main::main#s0.overflow.1].goal|set codegen.target \"x\" O0701 codegen.target|swap sources.files 0 2 |";
+    let mut start = 0usize;
+    for at_end in 0usize..cases.len() {
+        if cases[at_end] != 124 { continue; }
+        let line = cert_text::copy(&cases[start..at_end]);
+        start = at_end+1;
+        let mut split = line.len();
+        for k in 0usize..line.len()-1 { if line[k] == 32 && line[k+1] == 79 && split == line.len() { split = k; } }
+        let mut b = cert_value::new();
+        let j = cert_sample::ofuda_02(&mut b);
+        if split == line.len() {
+            edit(&mut b,j,&line[0..line.len()-1]);
+            between(&a,i,&b,j,b"S",b"");
+        } else {
+            edit(&mut b,j,&line[0..split]);
+            between(&a,i,&b,j,b"S",&line[split+1..line.len()]);
+        }
+    }
+}
+
+// Of two entries for one id only the first one counts. A reader refuses such
+// a list, so this is about values that have not been read.
+#[test]
+fn the_first_entry_of_an_id_counts() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda(&mut a);
+    edit(&mut a,i,b"dup obligations 0");
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda(&mut b);
+    edit(&mut b,j,b"dup obligations 0");
+    edit(&mut b,j,b"set obligations.6.goal \"@808\"");
+    between(&a,i,&b,j,b"SR",b"");
+    edit(&mut b,j,b"swap obligations 0 6");
+    between(&a,i,&b,j,b"SR",b"O0701 obligations[main::main#s0.overflow.1].goal");
+}
+
+// Every selection of parts, also with a part twice, lists what its parts list
+// in the order in which they are asked for.
+fn selections_agree(a: &Doc, i: usize, b: &Doc, j: usize) uses alloc, io {
+    let order: &[u8] = b"RNSPR";
+    for mask in 0usize..32 {
+        let mut parts: Vec<u8> = vec_new();
+        let mut wanted: Vec<u8> = vec_new();
+        let mut left = mask;
+        for k in 0usize..5 {
+            let chosen = left%2;
+            left /= 2;
+            if chosen == 0 { continue; }
+            let letter = [order[k]];
+            cert_text::byte(&mut parts,order[k]);
+            let one = cert_compare::compare(&a,i,&b,j,&letter);
+            let lines = listed(&one);
+            if lines.len() == 0 { continue; }
+            if wanted.len() > 0 { cert_text::byte(&mut wanted,10); }
+            cert_text::put(&mut wanted,&lines);
+        }
+        between(&a,i,&b,j,&parts,&wanted);
+    }
+}
+
+const TURNED: [u8; 62] = b"swap obligations 0 5\nswap obligations 1 4\nswap obligations 2 3";
+const CHANGED: [u8; 307] = b"set obligations.0.status \"open\"\nset obligations.0.axioms [\"new\",\"propext\"]\nset obligations.0.goal \"@808\"\nset obligations.1.evidence \"@809\"\nset obligations.1.span \"src/main.mkt:9:50\"\nset obligations.1.depends_on [\"main::assumption\"]\nset summary.open 1\nset artifact.size 33609\nset package_policy.digest \"@810\"";
+
+// Entries are listed by their ids, whatever the order of the rows is.
+#[test]
+fn every_selection_of_parts() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda(&mut a);
+    cert_sample::edits(&mut a,i,&TURNED);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda(&mut b);
+    cert_sample::edits(&mut b,j,&TURNED);
+    cert_sample::edits(&mut b,j,&CHANGED);
+    let source = b"O0701 obligations[main::@example2#d.example.1].span\nO0701 obligations[main::@example3#d.example.1].goal";
+    let replay = b"O0701 obligations[main::@example2#d.example.1].depends_on\nO0701 obligations[main::@example3#d.example.1].status\nO0701 obligations[main::@example3#d.example.1].axioms\nO0701 summary.open";
+    between(&a,i,&b,j,b"S",&source);
+    between(&a,i,&b,j,b"R",&replay);
+    between(&a,i,&b,j,b"N",b"O0701 artifact.size");
+    between(&a,i,&b,j,b"P",b"O0701 package_policy.digest");
+    selections_agree(&a,i,&b,j);
+
+    // Only the second copy of an id differs.
+    let mut c = cert_value::new();
+    let k = cert_sample::ofuda(&mut c);
+    cert_sample::edits(&mut c,k,&TURNED);
+    cert_sample::edits(&mut c,k,b"dup obligations 0\ndup obligations 1");
+    let mut d = cert_value::new();
+    let l = cert_sample::ofuda(&mut d);
+    cert_sample::edits(&mut d,l,&TURNED);
+    cert_sample::edits(&mut d,l,b"dup obligations 0\ndup obligations 1");
+    cert_sample::edits(&mut d,l,b"set obligations.6.status \"open\"\nset obligations.6.goal \"@808\"\nset obligations.7.span \"src/main.mkt:9:50\"");
+    between(&c,k,&d,l,b"SRNP",b"");
+    selections_agree(&c,k,&d,l);
+    // Then the first one does.
+    cert_sample::edits(&mut d,l,b"swap obligations 0 6\nswap obligations 1 7");
+    between(&c,k,&d,l,b"S",&source);
+    between(&c,k,&d,l,b"R",b"O0701 obligations[main::@example3#d.example.1].status");
+    selections_agree(&c,k,&d,l);
+
+    // Rows in the other order, and one row less.
+    cert_sample::edits(&mut b,j,&TURNED);
+    let turned = cert_text::fill(b"O0704 obligations\n{}",&source,b"",b"");
+    between(&a,i,&b,j,b"S",&turned);
+    between(&a,i,&b,j,b"R",&replay);
+    selections_agree(&a,i,&b,j);
+    edit(&mut b,j,b"del obligations.5");
+    between(&a,i,&b,j,b"S",b"O0702 obligations[main::@example3#d.example.1]\nO0704 obligations\nO0701 obligations[main::@example2#d.example.1].span");
+    between(&a,i,&b,j,b"R",b"O0701 obligations[main::@example2#d.example.1].depends_on\nO0701 summary.open");
+    selections_agree(&a,i,&b,j);
+}

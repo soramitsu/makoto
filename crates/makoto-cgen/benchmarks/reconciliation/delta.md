@@ -54,7 +54,7 @@ per-row Rust implementation with guarded subtraction.
 
 The new loop was compared with two Rust implementations. Both use guarded
 subtraction, local accumulation and a single writeback. The
-[matched Rust implementation](delta.rs.in) also defers the same two
+matched Rust implementation also defers the same two
 fields and uses the same capacity guard. Giving both languages the
 algorithm isolates a much smaller difference.
 
@@ -203,14 +203,12 @@ audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 PYTHON=python3.12 bash "$audit/deferred_timing.sh" --scope chains \
   --previous "$v/arm" --campaign "$v/chains"
-KAMOTSU="$PWD/target/release/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
 python3.12 -OB "$bench/delta_runs.py" "$v/arm/validation/delta-run" \
   --replay "$v/chains/study" --require-faster
 ```
 
-To repeat that scope on the pinned Apple toolchain, run the
-`delta_runs.py --out` step below. The subsequent `seed_timing.py`
-commands belong to the larger study.
+To time the same algorithms again, use the `study.sh` step below.
 
 ## Fourth measurement
 
@@ -289,8 +287,7 @@ in 6,534 cases. This result depends on the order of writes in that port.
 The batch uses pairs of 64-bit words and does not exercise the compiler's
 128-bit division helper.
 
-Point `v` at the matched archive. For a fresh run, replace
-`--replay "$v/matched"` with `--out new-matched`. The replay checks the
+Point `v` at the matched archive. The replay checks the
 primary batch, both linked Rust loops and distinct paired clock records
 before calculating the results. The saved run returns 2 with
 `--require-faster` because both missed mixes count toward the gate.
@@ -373,25 +370,21 @@ python3.12 -OB "$bench/seed_timing.py" "$v/delta-run" --delta \
   --replay "$v/hold-difference" --markdown
 ```
 
-For fresh timings on the pinned Apple ARM64 toolchain, use new paths.
-The generator also accepts `--checkout "$fixture" package` for the
+For fresh timings with the [Makoto driver](README.md#reproduce-locally), use
+new paths. The generator also accepts `--checkout "$fixture" package` for the
 corresponding original NiuePay source. The benchmark compiles a disposable
-copy. Keep the same tools throughout.
+copy. Keep the same tools throughout. The study times the `delta` and
+`difference` references on the chain, the seven mixes and the holdout
+seeds, and checks the thresholds and snapshots first.
 
 ```sh
 python3.12 -OB "$bench/delta.py" "$v/run" package --mutants "$v/mutants.py"
-python3.12 -OB "$bench/run.py" package --tools "$TOOLS" --thread-cpu \
-  --samples 120 --archive delta-run --mutations
-python3.12 -OB "$bench/delta_checks.py" delta-run --out threshold --controls
-python3.12 -OB "$bench/seed_checks.py" delta-run --delta --out seeds --independent
-python3.12 -OB "$bench/delta_runs.py" delta-run --out study > study.json
-python3.12 -OB "$bench/mixes_controls.py" delta-run study/comparisons/delta/first \
-  --delta --rust-delta
-python3.12 -OB "$bench/seed_timing.py" delta-run --delta --rust-delta --out hold-delta
-python3.12 -OB "$bench/seed_timing.py" delta-run --delta --out hold-difference
+python3.12 -OB "$bench/run.py" package --tools "$TOOLS" --samples 120 \
+  --references "delta difference" --mutations --out new-delta
+sh "$bench/driver/study.sh" --references "delta difference" new-delta/kernel.c repeat
 ```
 
-Append `--require-faster` to the comparison or additional timing commands
-to exit with status 2 if any elapsed comparison misses its gate. Retain
-the original files and full run order when repeating a measurement.
+Append `--require-faster` to a replay command to exit with status 2 if any
+elapsed comparison misses its gate. With `run.py` a miss exits with status 1.
+Retain the original files and full run order when repeating a measurement.
 

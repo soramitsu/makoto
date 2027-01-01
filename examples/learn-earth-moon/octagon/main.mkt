@@ -1,0 +1,284 @@
+// Trial of three consecutive runs on eight-position walks.
+// A surviving necessary condition need not come from any biplanar graph.
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+fn edge(i: usize, j: usize) -> u64 {
+    if i == j { return 0; }
+    let a = if i < j { i } else { j };
+    let b = if i < j { j } else { i };
+    bit(b*(b-1)/2+a)
+}
+
+fn legal(p: &[usize]) -> bool {
+    for i in 0usize..8 {
+        if p[i] == p[(i+1)%8] { return false; }
+        for j in i+1..8 {
+            if p[i] == p[j] { continue; }
+            for k in j+1..8 {
+                if p[i] != p[k] { continue; }
+                for l in k+1..8 {
+                    if p[j] == p[l] { return false; }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn noncrossing(e: u64) -> bool {
+    for a in 0usize..8 {
+        for b in a+1..8 {
+            for c in b+1..8 {
+                if (edge(a,c) & e) == 0 { continue; }
+                for d in c+1..8 {
+                    if (edge(b,d) & e) != 0 { return false; }
+                }
+            }
+        }
+    }
+    true
+}
+
+// Chords that become loops may simply be omitted.
+fn graph(p: &[usize], chords: u64) -> u64 {
+    let mut g = 0u64;
+    for i in 0usize..8 {
+        g = g | edge(p[i],p[(i+1)%8]);
+        for j in i+1..8 {
+            if (chords & edge(i,j)) != 0 { g = g | edge(p[i],p[j]); }
+        }
+    }
+    g
+}
+
+fn choose(e: u64, depth: usize, next: usize, out: &mut [u64], start: usize) -> usize {
+    if depth == 5 {
+        for j in 0usize..start { assert out[j] != e; }
+        out[start] = e;
+        return start+1;
+    }
+    let mut n = start;
+    for i in 0usize..8 {
+        for j in i+2..8 {
+            if j-i == 7 || 8*i+j < next { continue; }
+            let trial = e | edge(i,j);
+            if noncrossing(trial) { n = choose(trial,depth+1,8*i+j+1,&mut out,n); }
+        }
+    }
+    n
+}
+
+fn edges(x: u64) -> u64 {
+    let mut g = 0u64;
+    for i in 0usize..8 {
+        if (x & bit(i)) == 0 { continue; }
+        for j in 0usize..i { if (x & bit(j)) != 0 { g = g | edge(i,j); } }
+    }
+    g
+}
+
+// Runs in cyclic order, each followed by its gap in boundary steps.
+fn shape(k: usize) -> [usize;6] {
+    if k == 0 { return [2usize,0,2,0,4,0]; }
+    if k == 1 { return [2usize,0,3,0,3,0]; }
+    if k == 2 { return [2usize,0,2,0,3,1]; }
+    if k == 3 { return [2usize,0,3,0,2,1]; }
+    if k == 4 { return [2usize,0,2,0,2,2]; }
+    [2usize,0,2,1,2,1]
+}
+
+// Return the potential common-color witnesses as pairs of independent
+// sets, encoded by the edges that would invalidate either set.
+// The keys are the graph on vertices, not the order chosen to redraw it.
+fn witnesses(p: &[usize], n: usize, k: usize, conflicts: &mut [u64]) -> usize {
+    let steps = shape(k);
+    let mut sets = [0u64;3];
+    let mut junctions = 0u64;
+    let mut extra = 0u64;
+    let mut pos = 0usize;
+    for i in 0usize..3 {
+        junctions = junctions | bit(p[pos]);
+        for j in 0usize..steps[2*i]+1 {
+            let z = bit(p[(pos+j)%8]);
+            if (sets[i] & z) != 0 { return 0; }
+            sets[i] = sets[i] | z;
+        }
+        if steps[2*i+1] > 0 {
+            for j in 0usize..steps[2*i+1]+1 {
+                extra = extra | bit(p[(pos+steps[2*i]+j)%8]);
+            }
+        }
+        pos += steps[2*i]+steps[2*i+1];
+    }
+    let common = sets[0] & sets[1] & sets[2] & junctions;
+    if k < 2 && common == 0 { return 0; }
+    let e = graph(&p,0);
+    let mut count = 0usize;
+    for a in 1u64..bit(n) {
+        if (sets[0]&a)==0 || (sets[1]&a)==0 || (sets[2]&a)==0 { continue; }
+        let ea = edges(a);
+        if (e & ea) != 0 { continue; }
+        for b in 1u64..a {
+            if (a&b)!=0 || (sets[0]&b)==0 || (sets[1]&b)==0 || (sets[2]&b)==0 { continue; }
+            let eb = edges(b);
+            if (e & eb) != 0 { continue; }
+            if k < 2 && ((a|b) & common) == 0 { continue; }
+            if k >= 2 && ((a|b) & extra) == 0 { continue; }
+            conflicts[count] = ea|eb;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn blocks(p: &[usize], conflict: &[u64], chords: &[u64], certificate: &mut [u64]) -> bool {
+    for i in 0usize..chords.len() {
+        let g = graph(&p,chords[i]);
+        let mut ok = true;
+        for j in 0usize..conflict.len() {
+            if (g & conflict[j]) == 0 { ok = false; break; }
+        }
+        if ok { certificate[0] = g; return true; }
+    }
+    false
+}
+
+// Reverse the vertices strictly between two visits to the same vertex.
+fn found(p: &[usize], conflict: &[u64], chords: &[u64], depth: usize, certificate: &mut [u64]) -> bool {
+    if blocks(&p,&conflict,&chords,&mut certificate) { return true; }
+    if depth == 0 { return false; }
+    for i in 0usize..8 {
+        for j in i+2..8 {
+            if p[i] != p[j] { continue; }
+            for t in 0usize..2 {
+                let mut q = [0usize;8];
+                for h in 0usize..8 {
+                    if (h>i && h<j) == (t==0) { q[h] = p[(i+j+8-h)%8]; }
+                    else { q[h] = p[h]; }
+                }
+                if graph(&q,0) != graph(&p,0) { assert false; }
+                if found(&q,&conflict,&chords,depth-1,&mut certificate) { return true; }
+            }
+        }
+    }
+    false
+}
+
+// Direct partition test. Color the vertices of the augmented graph and
+// check the palettes on the original runs, independent of the search.
+fn feasible(p: &[usize], n: usize, k: usize, g: u64, c: &mut [usize], at: usize, used: usize) -> bool {
+    if at < n {
+        for color in 0usize..used+1 {
+            let mut valid = true;
+            for i in 0usize..at {
+                if (g & edge(i,at)) != 0 && c[i] == color { valid = false; }
+            }
+            if !valid { continue; }
+            c[at] = color;
+            let next = if color == used { used+1 } else { used };
+            if feasible(&p,n,k,g,&mut c,at+1,next) { return true; }
+        }
+        return false;
+    }
+    let form = shape(k);
+    let mut colors = 255u64;
+    let mut vertices = 255u64;
+    let mut ends = 0u64;
+    let mut gap = 0u64;
+    let mut pos = 0usize;
+    for i in 0usize..3 {
+        let mut a = 0u64;
+        let mut b = 0u64;
+        ends = ends | bit(p[pos]);
+        for j in 0usize..form[2*i]+1 {
+            let v = p[(pos+j)%8];
+            if (b & bit(v)) != 0 { return false; }
+            a = a | bit(c[v]);
+            b = b | bit(v);
+        }
+        pos += form[2*i];
+        colors = colors & a;
+        vertices = vertices & b;
+        for j in 0usize..form[2*i+1] {
+            gap = gap | bit(c[p[pos%8]]) | bit(c[p[(pos+1)%8]]);
+            pos += 1;
+        }
+    }
+    assert pos == 8;
+    if colors == 0 || (colors & (colors-1)) == 0 { return false; }
+    if gap != 0 { return (gap & colors) != 0; }
+    return (vertices & ends) != 0;
+}
+
+fn audit(p: &[usize], n: usize, all: &[u64], sums: &mut [usize]) uses io {
+    if n < 6 { return; }
+    for k in 0usize..6 {
+        let mut out = [0u64;4000];
+        let m = witnesses(&p,n,k,&mut out);
+        let mut c = [0usize;8];
+        assert feasible(&p,n,k,graph(&p,0),&mut c,0,0) == (m > 0);
+        if m == 0 { continue; }
+        sums[k*3] += 1;
+        let mut certificate = [0u64];
+        let mut ok = found(&p,&out[0..m],&all,0,&mut certificate);
+        if !ok {
+            sums[k*3+1] += 1;
+            ok = found(&p,&out[0..m],&all,3,&mut certificate);
+        }
+        if ok {
+            assert (certificate[0] & graph(&p,0)) == graph(&p,0);
+            assert !feasible(&p,n,k,certificate[0],&mut c,0,0);
+            continue;
+        }
+        sums[k*3+2] += 1;
+        print_uint(k as u64);print_str(" ");
+        for i in 0usize..8 { print_uint(p[i] as u64); }
+        print_str(" "); print_uint(m as u64);println();
+    }
+}
+
+fn enumerate(p: &mut [usize], i: usize, n: usize, all: &[u64], sums: &mut [usize]) uses io {
+    if i == 8 {
+        if legal(&p) { audit(&p,n,&all,&mut sums); }
+        return;
+    }
+    for v in 0usize..n+1 {
+        p[i] = v;
+        enumerate(&mut p,i+1,if v == n { n+1 } else { n },&all,&mut sums);
+    }
+}
+
+fn main() -> u8 uses io {
+    let mut p = [0usize;8];
+    let mut totals = [0usize;18];
+    let mut all = [0u64;132];
+    assert choose(0,0,0,&mut all,0) == 132;
+    enumerate(&mut p,0,0,&all,&mut totals);
+    let expected = [11usize,5,0,11,11,4,38,9,3,38,6,0,50,4,0,50,0,0];
+    print_str("# initially_possible fixed_order_survivors reversal_survivors"); println();
+    for i in 0usize..18 {
+        assert expected[i] == totals[i];
+        if i%3 > 0 { print_str(" "); }
+        print_uint(totals[i] as u64);
+        if i%3 == 2 { println(); }
+    }
+    0
+}
+#[test]
+fn controls() {
+    let mut all = [0u64;132];
+    assert choose(0,0,0,&mut all,0) == 132;
+    let simple = [0usize,1,2,3,4,5,6,7];
+    let bad = [0usize,1,2,3,0,1,4,5];
+    let residual = [0usize,1,2,1,0,3,4,5];
+    let mut cert = [0u64];
+    let mut out = [0u64;4000];
+    let mut c = [0usize;8];
+    assert legal(&simple) && !legal(&bad) && legal(&residual);
+    let m = witnesses(&simple,8,3,&mut out);
+    assert m > 0 && feasible(&simple,8,3,graph(&simple,0),&mut c,0,0);
+    assert found(&simple,&out[0..m],&all,0,&mut cert);
+    assert !feasible(&simple,8,3,cert[0],&mut c,0,0);
+    let r = witnesses(&residual,6,1,&mut out);
+    assert r == 21 && !found(&residual,&out[0..r],&all,3,&mut cert);
+    assert !noncrossing(edge(1,5)|edge(2,6));
+}

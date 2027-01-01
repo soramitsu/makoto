@@ -1,0 +1,217 @@
+// The programs that a command runs after the front end. Each works in a
+// process of its own, from a Core file, so what it needs is gone when it
+// ends. They are in libexec/makoto beside the directory of this program,
+// with the arithmetic checker. No setting can name another place. This
+// program carries the SHA-256 of each file there (recipe/archive.sh), because
+// its evidence and certificates name one build for all of them. Every command
+// looks for all of the files, and a file is read and compared just before it
+// is used. So a command does not read programs that it never starts.
+//
+// Interface
+//   stages(carried)           where they are, or a problem: a file is missing
+//   command(s, name)          a program with this process's environment
+//   messages(c, r)            its options for the form of the messages
+//   pass(r, s, c, name)       run it with the caller's streams. The exit
+//                             status, or 3 after a report, which a file of
+//                             another build gets too
+//   report(r, s, c, name)     the same for one whose output is messages, which
+//                             go where those of this program go
+//   into(r, s, c, name, path) the same with its output in a new file
+//   filed(r, s, c, name, path, errors)
+//                             and what it writes to standard error in another
+//   work(r, target, name)     a new directory below target/kamotsu
+//   apart(r)                  a new private directory for temporary files
+//                             outside the package, which a check never changes
+//   keep(r, path, data)       write a new file in it
+use cert_text::fill;
+use cert_text::put;
+use cmd_report::Reporter;
+use host::Command;
+use src_object::Object;
+
+pub const INFRASTRUCTURE: i32 = 3;
+const IO: [u8; 5] = b"K0002";
+
+pub struct Stages { pub folder: Vec<u8>, pub listed: Vec<u8>, pub problem: Vec<u8> }
+
+const NAMES: [u8; 101] = b"kernel.core.json proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage";
+
+fn plain(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    match std::file_snapshot::digest(&path,1073741824) { Ok(found) => cert_text::copy(&found.hash), Err(_) => vec_new(), }
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+const KERNEL: [u8; 16] = b"kernel.core.json";
+
+fn placed(folder: &[u8], name: &[u8]) -> Vec<u8> uses alloc,env {
+    let mut path = src_object::below(&folder,&name);
+    if rc_target::is_windows(rc_target::native()) && !is(&name,&KERNEL) { put(&mut path,b".exe"); }
+    path
+}
+
+// Why a file of the installation cannot be used. Empty when it can.
+fn unfit(folder: &[u8], name: &[u8], listed: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let path = placed(&folder,&name);
+    let digest = plain(&path);
+    if digest.len() == 0 { return fill(b"this installation is not complete: {} is missing",&path,b"",b""); }
+    let mut i = 0usize;
+    counted(&listed,&name,&digest,&mut i);
+    if i == 1 { return vec_new(); }
+    fill(b"{} does not belong to this build of kamotsu",&path,b"",b"")
+}
+
+// Count the lines with this name and digest. Another digest for the name
+// counts twice.
+fn counted(listed: &[u8], name: &[u8], digest: &[u8], count: &mut usize) uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..listed.len() {
+        if listed[i] != 10 { continue; }
+        let first = cert_text::word(&listed[from..i],0);
+        let second = cert_text::word(&listed[from..i],1);
+        if is(&first,&name) { if is(&second,&digest) { count += 1; } else { count += 2; } }
+        from = i+1;
+    }
+}
+
+pub fn stages(carried: &Object) -> Stages uses alloc,env,fs {
+    let mut words = [0u8;4096];
+    let size = host_calls::sys_program(&mut words);
+    if size <= 0 { let none: Vec<u8> = vec_new(); let empty: Vec<u8> = vec_new(); let why = cert_text::copy(b"this program cannot find its own place"); return Stages { folder: none, listed: empty, problem: why }; }
+    let program = cert_text::copy(&words[0..size as usize]);
+    let folder = rc_base::parent(&program);
+    let prefix = rc_base::parent(&folder);
+    let place = src_object::below(&prefix,b"libexec/makoto");
+    let found = match host::look(&place,true) { Ok(f) => f.kind == host::DIRECTORY, Err(_) => false, };
+    let mut problem: Vec<u8> = vec_new();
+    if !found { let why = fill(b"this installation is not complete: {} is missing",&place,b"",b""); put(&mut problem,&why); }
+    let listed = rc_archive::file(&carried,b"stages");
+    if listed.len() == 0 && problem.len() == 0 { put(&mut problem,b"this program was built without the programs that it starts"); }
+    for i in 0usize..8 {
+        if problem.len() > 0 { continue; }
+        let name = cert_text::word(&NAMES,i);
+        let path = placed(&place,&name);
+        let there = match host::look(&path,true) { Ok(f) => f.kind == host::REGULAR, Err(_) => false, };
+        if !there { let why = fill(b"this installation is not complete: {} is missing",&path,b"",b""); put(&mut problem,&why); }
+    }
+    let lines = cert_text::copy(&listed);
+    Stages { folder: place, listed: lines, problem: problem }
+}
+
+// A file of the installation.
+pub fn part(s: &Stages, name: &[u8]) -> Vec<u8> uses alloc { src_object::below(&s.folder,&name) }
+
+pub fn command(s: &Stages, name: &[u8]) -> Command uses alloc,env {
+    let path = placed(&s.folder,&name);
+    let mut c = host::command(&path);
+    host::inherit(&mut c);
+    c
+}
+
+pub fn messages(c: &mut Command, r: &Reporter) uses alloc { if r.json { host::arg(&mut c,b"--message-format=json"); } }
+
+fn broken(r: &mut Reporter, name: &[u8], words: &[u8]) -> i32 uses alloc,io {
+    let line = fill(b"{} could not finish: {}",&name,&words,b"");
+    cmd_report::refuse(&mut r,b"K0101",&line);
+    INFRASTRUCTURE
+}
+
+// A program that a signal ended gave no verdict.
+fn ended(r: &mut Reporter, name: &[u8], status: i64) -> i32 uses alloc,env,io {
+    if status < 0 { let why = host::message(status); return broken(&mut r,&name,&why); }
+    if status < 256 { return status as i32; }
+    let mut why = cert_text::copy(b"signal ");
+    cert_text::number(&mut why,(status-256) as u64);
+    broken(&mut r,&name,&why)
+}
+
+// Whether the program, and the arithmetic checker that the two proof programs
+// read, belong to this build. False after a report.
+fn fit(r: &mut Reporter, s: &Stages, name: &[u8]) -> bool uses alloc,env,fs,io {
+    let mut why = cert_text::copy(&s.problem);
+    if why.len() == 0 { let own = unfit(&s.folder,&name,&s.listed); put(&mut why,&own); }
+    if why.len() == 0 && (is(&name,b"proof-stage") || is(&name,b"compat-stage")) { let own = unfit(&s.folder,&KERNEL,&s.listed); put(&mut why,&own); }
+    if why.len() == 0 { return true; }
+    cmd_report::refuse(&mut r,b"K0101",&why);
+    false
+}
+
+pub fn pass(r: &mut Reporter, s: &Stages, c: &Command, name: &[u8]) -> i32 uses alloc,env,fs,io {
+    if !fit(&mut r,&s,&name) { return INFRASTRUCTURE; }
+    let status = host::pass(&c);
+    ended(&mut r,&name,status)
+}
+
+// The child's messages belong to this reporter. A quiet one, for an attempt
+// that may fail, drops them. With `json_on_errors` they stay visible.
+pub fn report(r: &mut Reporter, s: &Stages, c: &Command, name: &[u8]) -> i32 uses alloc,env,fs,io {
+    if r.quiet && !r.json_on_errors {
+        let dir = apart(&mut r);
+        if dir.len() == 0 { return INFRASTRUCTURE; }
+        let out = src_object::below(&dir,b"stdout");
+        let err = src_object::below(&dir,b"stderr");
+        let status = filed(&mut r,&s,&c,&name,&out,&err);
+        remove(&dir);
+        return status;
+    }
+    if !fit(&mut r,&s,&name) { return INFRASTRUCTURE; }
+    let to = if r.json_on_errors { -2i64 } else { -1i64 };
+    let status = host::pass_into(&c,to);
+    ended(&mut r,&name,status)
+}
+
+pub fn into(r: &mut Reporter, s: &Stages, c: &Command, name: &[u8], path: &[u8]) -> i32 uses alloc,env,fs,io { filed(&mut r,&s,&c,&name,&path,b"") }
+
+// `errors` is a new file for what it writes to standard error. Without one
+// that goes to the standard error of this program.
+pub fn filed(r: &mut Reporter, s: &Stages, c: &Command, name: &[u8], path: &[u8], errors: &[u8]) -> i32 uses alloc,env,fs,io {
+    if !fit(&mut r,&s,&name) { return INFRASTRUCTURE; }
+    let out = host_calls::sys_create(&path,0o600);
+    if out < 0 { let why = host::message(out); return broken(&mut r,&name,&why); }
+    let mut err = -1i64;
+    if errors.len() > 0 { err = host_calls::sys_create(&errors,0o600); }
+    if errors.len() > 0 && err < 0 { let _shut = os_close(out); let why = host::message(err); return broken(&mut r,&name,&why); }
+    let pid = host::start(&c,-1,out,err);
+    let mut shut = os_close(out);
+    if errors.len() > 0 { let last = os_close(err); if shut == 0 { shut = last; } }
+    if pid < 0 { let why = host::message(pid); return broken(&mut r,&name,&why); }
+    let status = host_calls::sys_wait(pid,host::FOREVER);
+    if shut != 0 { let why = host::message(shut); return broken(&mut r,&name,&why); }
+    ended(&mut r,&name,status)
+}
+
+// Empty after a report.
+pub fn work(r: &mut Reporter, root: &[u8], name: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
+    let place = fill(b"target/kamotsu/{}",&name,b"",b"");
+    let parent = src_object::below(&root,&place);
+    made(&mut r,&parent,b"")
+}
+
+pub fn apart(r: &mut Reporter) -> Vec<u8> uses alloc,env,fs,io {
+    let parent = host::temporary();
+    made(&mut r,&parent,b"kamotsu-")
+}
+
+fn made(r: &mut Reporter, parent: &[u8], prefix: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
+    let made = match host::work_directory(&parent,&prefix) {
+        Ok(path) => path,
+        Err(code) => {
+            let why = host::message(code);
+            let words = fill(b"cannot create a directory in {}: {}",&parent,&why,b"");
+            cmd_report::refuse(&mut r,&IO,&words);
+            return vec_new();
+        },
+    };
+    made
+}
+
+pub fn keep(r: &mut Reporter, path: &[u8], data: &[u8]) -> bool uses alloc,env,fs,io {
+    let done = host::write_new(&path,&data,0o600);
+    if done >= 0 { return true; }
+    let why = host::message(done);
+    let words = fill(b"cannot write {}: {}",&path,&why,b"");
+    cmd_report::refuse(&mut r,&IO,&words);
+    false
+}
+
+pub fn remove(path: &[u8]) uses alloc,fs { if path.len() > 0 { let _gone = host::remove_tree(&path,16); } }

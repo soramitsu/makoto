@@ -1,0 +1,349 @@
+use ml_aft_shapes::Life;
+use ml_exp::exp_pair;
+use ml_extended::{exactly, negated, times, ln_extended, log1p_extended};
+use ml_infer::Alternative;
+use ml_sum::{Pair, total, pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_normal::extended_sf_quantile;
+use ml_matrix::is_valid;
+use ml_model_basis::{Place, is_based, place};
+use ml_real::{INFINITY, LARGEST, NAN, is_nan};
+use ml_survival_parametric::is_fitted;
+use ml_vec::{copied, filled, push};
+
+fn is_level(x: f64) -> bool {
+    x > 0.0 && x < 1.0
+}
+
+fn check_all(f: &Parametric, xs: &Matrix) -> Result<(), Error> {
+    if !is_valid(&xs) || xs.cols != f.coefficients.len() || !is_fitted(&f) || !is_based(&f.basis) {
+        Err(Error::Shape)
+    } else {
+        Ok(())
+    }
+}
+
+/// Where the logarithm of the time of a row lies.
+fn located(f: &Parametric, row: &[f64]) -> Result<Place, Error>
+    uses alloc
+{
+    if !is_based(&f.basis) || f.basis.coefficients.len() != row.len() {
+        return Err(Error::Shape);
+    }
+    let mut picked = filled(f.basis.kept.len(), 0.0)?;
+    let mut spare = filled(f.basis.kept.len(), 0.0)?;
+    if picked.len() != f.basis.kept.len() || spare.len() != f.basis.kept.len() {
+        return Err(Error::Shape);
+    }
+    if f.basis.directions.rows > 0
+        && !ml_aft_refine::in_design(&row, &f.kept, &f.aliased, &f.aliases) {
+        return Ok(Place { u: NAN, lever: NAN, determined: false });
+    }
+    let x = place(&f.basis, &row, &mut picked, &mut spare);
+    Ok(x)
+}
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+const ONE: Pair = Pair { hi: 1.0, lo: 0.0 };
+
+fn sub(x: Pair, y: Pair) -> Pair {
+    pair_add(x, negated(y))
+}
+
+/// The standard error from the covariance factor with the last component
+/// of the gradient in log-scale units. Accumulate the inner products
+/// before rounding either the coordinates or their norm.
+fn norm_of(f: &Parametric, x: &[Pair]) -> Result<Pair, Error> {
+    let n = f.root.cols;
+    if x.len() != f.root.rows || !is_valid(&f.root) {
+        return Err(Error::Shape);
+    }
+    let mut v = ZERO;
+    for col in 0..n {
+        let mut y = ZERO;
+        for row in 0..x.len() {
+            let k = row *% n +% col;
+            if k < f.root.data.len() {
+                y = pair_add(y, pair_mul(x[row], exactly(f.root.data[k])));
+            }
+        }
+        v = pair_add(v, pair_mul(y, y));
+    }
+    Ok(pair_sqrt(v))
+}
+
+fn spread_of(f: &Parametric, row: &[f64], w: Pair) -> Result<Pair, Error>
+    uses alloc
+{
+    let mut g: Vec<Pair> = vec_new();
+    for l in 0..f.basis.kept.len() {
+        let j = f.basis.kept[l];
+        push(&mut g, if j < row.len() { exactly(row[j]) } else { ZERO })?;
+    }
+    push(&mut g, pair_mul(w, ml_aft_refine::scale_of(&f.root, &f.rounding, f.scale)))?;
+    norm_of(&f, &g)
+}
+
+fn location(f: &Parametric, row: &[f64], x: Place) -> Pair {
+    if !x.determined || !ml_real::is_finite(x.u) {
+        return exactly(x.u);
+    }
+    let mut u = ZERO;
+    for l in 0..f.basis.kept.len() {
+        let j = f.basis.kept[l];
+        if j < row.len() && j < f.basis.coefficients.len() {
+            let b = ml_aft_refine::estimate(&f.root, &f.rounding, l, f.basis.coefficients[j]);
+            u = pair_add(u, pair_mul(exactly(row[j]), b));
+        }
+    }
+    u
+}
+
+fn softplus(z: Pair) -> Pair {
+    let small = if z.hi > 0.0 { negated(z) } else { z };
+    let e = ml_extended::value(ml_extended::Tail { log: small, factor: ONE });
+    let p = log1p_extended(e);
+    if z.hi > 0.0 { pair_add(z, p) } else { p }
+}
+
+fn log_survival(l: Life, z: Pair) -> Pair {
+    match l {
+        Life::LogNormal => {
+            let t = ml_infer_tail::normal(z, Alternative::Greater);
+            pair_add(t.log, ln_extended(t.factor))
+        }
+        Life::LogLogistic => negated(softplus(z)),
+        _ => {
+            if z.hi > 7.0 {
+                return exactly(0.0 - exp_pair(z));
+            }
+            let q = ml_extended::exp_extended(z);
+            negated(times(q.value, ml_real::power_of_two(q.exponent)))
+        }
+    }
+}
+
+fn hazard_at(l: Life, z: Pair, s: Pair, log_t: Pair) -> f64 {
+    let log_h = match l {
+        Life::LogNormal => {
+            let c = Pair {
+                hi: ml_special_tables::HALF_LN_TAU[0],
+                lo: ml_special_tables::HALF_LN_TAU[1],
+            };
+            let d = sub(times(pair_mul(z, z), -0.5), c);
+            sub(d, log_survival(l, z))
+        }
+        Life::LogLogistic => negated(softplus(negated(z))),
+        _ => z,
+    };
+    exp_pair(sub(log_h, pair_add(ln_extended(s), log_t)))
+}
+
+/// Invert the requested lower probability directly, avoiding the loss of
+/// significant digits in its upper complement.
+fn place_of(l: Life, share: f64) -> Pair {
+    let p = exactly(share);
+    match l {
+        Life::LogNormal => negated(extended_sf_quantile(share)),
+        Life::LogLogistic => sub(ln_extended(p), log1p_extended(negated(p))),
+        _ => ln_extended(negated(log1p_extended(negated(p)))),
+    }
+}
+
+fn add_time(
+    f: &Parametric,
+    row: &[f64],
+    x: Place,
+    u: Pair,
+    t: f64,
+    half: Pair,
+    c: &mut LifeCurve,
+) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut c.times, t)?;
+    if !x.determined || t == 0.0 || f64_abs(x.u) > LARGEST {
+        let s = if !x.determined { NAN } else if t == 0.0 || x.u > 0.0 { 1.0 } else { 0.0 };
+        push(&mut c.survival, s)?;
+        push(&mut c.low, if t == 0.0 { s } else { NAN })?;
+        push(&mut c.high, if t == 0.0 { s } else { NAN })?;
+        return push(&mut c.hazard, NAN);
+    }
+    let log_t = ln_extended(exactly(t));
+    let s = ml_aft_refine::scale_of(&f.root, &f.rounding, f.scale);
+    let z = pair_div(sub(log_t, u), s);
+    let e = pair_mul(half, pair_div(spread_of(&f, &row, z)?, s));
+    push(&mut c.survival, exp_pair(log_survival(f.life, z)))?;
+    push(&mut c.low, exp_pair(log_survival(f.life, pair_add(z, e))))?;
+    push(&mut c.high, exp_pair(log_survival(f.life, sub(z, e))))?;
+    push(&mut c.hazard, hazard_at(f.life, z, s, log_t))
+}
+
+fn are_times(times: &[f64]) -> bool {
+    for k in 0..times.len() {
+        if !(times[k] >= 0.0 && times[k] <= LARGEST) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn life_curves(f: &Parametric, xs: &Matrix, times: &[f64], level: f64) -> Result<
+    Vec<LifeCurve>,
+    Error,
+> {
+    check_all(&f, &xs)?;
+    if !is_level(level) || !are_times(&times) {
+        return Err(Error::Domain);
+    }
+    let half = extended_sf_quantile(0.5 * (1.0 - level));
+    let mut out: Vec<LifeCurve> = vec_new();
+    for i in 0..xs.rows {
+        let row = ml_matrix::row(&xs, i)?;
+        let x = located(&f, &row)?;
+        let u = location(&f, &row, x);
+        let mut c = LifeCurve {
+            times: vec_new(),
+            survival: vec_new(),
+            low: vec_new(),
+            high: vec_new(),
+            hazard: vec_new(),
+            level: level,
+        };
+        for k in 0..times.len() {
+            add_time(&f, &row, x, u, times[k], half, &mut c)?;
+        }
+        push(&mut out, c)?;
+    }
+    Ok(out)
+}
+
+pub fn life_quantiles(f: &Parametric, xs: &Matrix, share: f64, level: f64) -> Result<
+    Vec<LifeQuantile>,
+    Error,
+> {
+    check_all(&f, &xs)?;
+    if !is_level(level) || !is_level(share) {
+        return Err(Error::Domain);
+    }
+    let half = extended_sf_quantile(0.5 * (1.0 - level));
+    let w = place_of(f.life, share);
+    let mut out: Vec<LifeQuantile> = vec_new();
+    for i in 0..xs.rows {
+        let row = ml_matrix::row(&xs, i)?;
+        let x = located(&f, &row)?;
+        let mut q = LifeQuantile { share: share, estimate: NAN, low: NAN, high: NAN, level: level };
+        if x.determined && f64_abs(x.u) > LARGEST {
+            q.estimate = if x.u > 0.0 { INFINITY } else { 0.0 };
+        } else if x.determined {
+            let u = pair_add(
+                location(&f, &row, x),
+                pair_mul(w, ml_aft_refine::scale_of(&f.root, &f.rounding, f.scale)),
+            );
+            let e = pair_mul(half, spread_of(&f, &row, w)?);
+            q.estimate = exp_pair(u);
+            q.low = exp_pair(sub(u, e));
+            q.high = exp_pair(pair_add(u, e));
+        }
+        push(&mut out, q)?;
+    }
+    Ok(out)
+}
+
+fn has_ratios(l: Life) -> bool {
+    match l {
+        Life::Exponential => true,
+        Life::Weibull => true,
+        _ => false,
+    }
+}
+
+fn put_at(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The error of `-b / s` for the kept column `l` with the coefficient `b`: its derivatives are
+/// `-1 / s` by `b` and `b / s` by `ln s`.
+fn ratio_error(f: &Parametric, l: usize, b: Pair) -> Result<f64, Error>
+    uses alloc
+{
+    let mut g = filled(f.root.rows, ZERO)?;
+    let last = f.basis.kept.len();
+    if l >= g.len() || last >= g.len() {
+        return Err(Error::Shape);
+    }
+    g[l] = negated(ONE);
+    if last < g.len() {
+        g[last] = b;
+    }
+    Ok(total(pair_div(norm_of(&f, &g)?, ml_aft_refine::scale_of(&f.root, &f.rounding, f.scale))))
+}
+
+pub fn hazard_ratios(f: &Parametric) -> Result<Hazards, Error> {
+    if !has_ratios(f.life) {
+        return Err(Error::Domain);
+    }
+    let mut c: Vec<f64> = vec_new();
+    for j in 0..f.coefficients.len() {
+        push(&mut c, 0.0 - f.coefficients[j] / f.scale)?;
+    }
+    let mut e = filled(c.len(), NAN)?;
+    for l in 0..f.basis.kept.len() {
+        let j = f.basis.kept[l];
+        if j < f.errors.len() && j < f.coefficients.len() && j < e.len() && !is_nan(f.errors[j]) {
+            let beta = ml_aft_refine::estimate(&f.root, &f.rounding, l, f.coefficients[j]);
+            e[j] = ratio_error(&f, l, beta)?;
+            put_at(
+                &mut c,
+                j,
+                0.0 - total(pair_div(beta, ml_aft_refine::scale_of(&f.root, &f.rounding, f.scale))),
+            );
+        }
+    }
+    Ok(Hazards { coefficients: c, errors: e })
+}
+
+fn hazard_up_to(f: &Parametric, x: Place, u: Pair, t: f64) -> f64 {
+    if !x.determined {
+        NAN
+    } else if t == 0.0 {
+        0.0
+    } else if t > LARGEST {
+        INFINITY
+    } else if f64_abs(x.u) > LARGEST {
+        // Complete separation leaves no scale. Use the limit before dividing.
+        if x.u > 0.0 { 0.0 } else { INFINITY }
+    } else {
+        0.0
+            - total(
+                log_survival(
+                    f.life,
+                    pair_div(
+                        sub(ln_extended(exactly(t)), u),
+                        ml_aft_refine::scale_of(&f.root, &f.rounding, f.scale),
+                    ),
+                ),
+            )
+    }
+}
+
+pub fn cumulative_hazards(f: &Parametric, design: &Matrix, s: &Spans) -> Result<Spans, Error> {
+    check_all(&f, &design)?;
+    let n = design.rows;
+    if s.low.len() != n || s.high.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut low: Vec<f64> = vec_new();
+    let mut high: Vec<f64> = vec_new();
+    for i in 0..n {
+        let row = ml_matrix::row(&design, i)?;
+        let x = located(&f, &row)?;
+        let u = location(&f, &row, x);
+        push(&mut low, hazard_up_to(&f, x, u, s.low[i]))?;
+        push(&mut high, hazard_up_to(&f, x, u, s.high[i]))?;
+    }
+    Ok(Spans { low: low, high: high, weights: copied(&s.weights)? })
+}

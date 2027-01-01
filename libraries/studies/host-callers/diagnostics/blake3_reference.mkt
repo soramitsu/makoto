@@ -1,156 +1,199 @@
-// Independent one-shot BLAKE3 oracle for blake3_vectors.txt. Each output
-// block is computed from the original input by splitting the tree top down.
-// This test never imports the streaming implementation under study.
+// Independent, one-shot BLAKE3 reference for the host-caller vectors.
+// Reduce whole levels of at most five chunks. The streaming implementation
+// under test maintains a stack as it accepts individual bytes.
+const START: u32 = 1;
+const END: u32 = 2;
+const PARENT: u32 = 4;
+const ROOT: u32 = 8;
+const CONTEXT: u32 = 32;
+const MATERIAL: u32 = 64;
+
 fn iv() -> [u32; 8] {
     [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
 }
 
-fn rotate(x: u32, n: u32) -> u32 {
-    (x >> n) | (x <<% (32 - n))
+fn right(x: u32, n: u32) -> u32 {
+    (x >> n) | (x <<% (32u32 - n))
 }
 
-fn mix(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-    s[a] = s[a] +% s[b] +% x;
-    s[d] = rotate(s[d] ^ s[a], 16);
-    s[c] = s[c] +% s[d];
-    s[b] = rotate(s[b] ^ s[c], 12);
-    s[a] = s[a] +% s[b] +% y;
-    s[d] = rotate(s[d] ^ s[a], 8);
-    s[c] = s[c] +% s[d];
-    s[b] = rotate(s[b] ^ s[c], 7);
+fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] = v[a] +% v[b] +% x;
+    v[d] = right(v[d] ^ v[a], 16);
+    v[c] = v[c] +% v[d];
+    v[b] = right(v[b] ^ v[c], 12);
+    v[a] = v[a] +% v[b] +% y;
+    v[d] = right(v[d] ^ v[a], 8);
+    v[c] = v[c] +% v[d];
+    v[b] = right(v[b] ^ v[c], 7);
 }
 
-// The high counter word is zero for every input and output in this study.
-fn compress(cv: [u32; 8], words: [u32; 16], counter: u32, size: u32, flags: u32) -> [u32; 16] {
-    let init = iv();
-    let perm = [2usize,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8];
-    let mut m = words;
-    let mut s = [0u32; 16];
-    for i in 0usize..8 { s[i] = cv[i]; }
-    for i in 0usize..4 { s[8 + i] = init[i]; }
-    s[12] = counter;
-    s[14] = size;
-    s[15] = flags;
+#[derive(Copy)]
+struct Node {
+    cv: [u32; 8],
+    block: [u32; 16],
+    length: u32,
+    flags: u32,
+}
+
+// Counters fit in the low word for the bounded inputs and XOF lengths.
+fn compress(node: &Node, counter: u32) -> [u32; 16] {
+    let initial = iv();
+    let mut v = [0u32; 16];
+    for i in 0usize..8 { v[i] = node.cv[i]; }
+    for i in 0usize..4 { v[8+i] = initial[i]; }
+    v[12] = counter;
+    v[14] = node.length;
+    v[15] = node.flags;
+    let mut m = node.block;
+    let permutation = [2usize,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8];
     for round in 0usize..7 {
-        mix(&mut s, 0, 4, 8, 12, m[0], m[1]);
-        mix(&mut s, 1, 5, 9, 13, m[2], m[3]);
-        mix(&mut s, 2, 6, 10, 14, m[4], m[5]);
-        mix(&mut s, 3, 7, 11, 15, m[6], m[7]);
-        mix(&mut s, 0, 5, 10, 15, m[8], m[9]);
-        mix(&mut s, 1, 6, 11, 12, m[10], m[11]);
-        mix(&mut s, 2, 7, 8, 13, m[12], m[13]);
-        mix(&mut s, 3, 4, 9, 14, m[14], m[15]);
+        for i in 0usize..4 {
+            mix(&mut v, i, 4+i, 8+i, 12+i, m[2*i], m[2*i+1]);
+        }
+        for i in 0usize..4 {
+            mix(&mut v, i, 4+(i+1)%4, 8+(i+2)%4, 12+(i+3)%4, m[8+2*i], m[9+2*i]);
+        }
         if round < 6 {
             let previous = m;
-            for i in 0usize..16 { m[i] = previous[perm[i]]; }
+            for i in 0usize..16 { m[i] = previous[permutation[i]]; }
         }
     }
     for i in 0usize..8 {
-        s[i] = s[i] ^ s[i + 8];
-        s[i + 8] = s[i + 8] ^ cv[i];
+        v[i] = v[i] ^ v[8+i];
+        v[8+i] = v[8+i] ^ node.cv[i];
     }
-    s
+    v
 }
 
-fn first_half(words: [u32; 16]) -> [u32; 8] {
-    let mut prefix = [0u32; 8];
-    for i in 0usize..8 { prefix[i] = words[i]; }
-    prefix
-}
-
-fn chunk(data: &[u8], key: [u32; 8], mode: u32, index: u32, root: bool, output: u32) -> [u32; 16] {
-    let mut cv = key;
+fn chunk(key: [u32; 8], flags: u32, index: u32, data: &[u8]) -> Node {
+    assert data.len() <= 1024;
+    let mut node = Node { cv: key, block: [0u32; 16], length: 0, flags: flags | START };
     let mut pos = 0usize;
-    // Empty input has one zero-length block. A full block at the end of
-    // a chunk carries CHUNK_END itself, with no padding block after it.
-    while pos <= data.len()
-        decreases data.len() - pos
-    {
-        let mut size = data.len() - pos;
+    // An empty input still ends a chunk. The final block may be full.
+    while true {
+        let mut size = data.len()-pos;
         if size > 64 { size = 64; }
-        let mut m = [0u32; 16];
+        let mut words = [0u32; 16];
         for i in 0usize..size {
-            let shift = ((i % 4) * 8) as u32;
-            m[i / 4] = m[i / 4] | ((data[pos + i] as u32) <<% shift);
+            words[i/4] |= (data[pos+i] as u32) << ((8*(i%4)) as u32);
         }
-        let mut flags = mode;
-        if pos == 0 { flags = flags | 1; }
+        node.block = words;
+        node.length = size as u32;
         pos += size;
-        if pos == data.len() {
-            if root { return compress(cv, m, output, size as u32, flags | 10); }
-            return compress(cv, m, index, size as u32, flags | 2);
-        }
-        cv = first_half(compress(cv, m, index, 64, flags));
+        if pos == data.len() { break; }
+        let output = compress(&node, index);
+        for i in 0usize..8 { node.cv[i] = output[i]; }
+        node.flags = flags;
     }
-    assert false;
-    [0u32; 16]
+    node.flags |= END;
+    node
 }
 
-fn tree(data: &[u8], key: [u32; 8], mode: u32, index: u32, root: bool, output: u32, fuel: usize) -> [u32; 16]
-    decreases fuel
-{
-    assert fuel > 0;
-    if data.len() <= 1024 { return chunk(&data, key, mode, index, root, output); }
-    // The left child is the largest complete subtree strictly smaller
-    // than this input, even when the input ends on a chunk boundary.
-    let mut split = 1024usize;
-    while split <= (data.len() - 1) / 2
-        decreases data.len() - split
-    {
-        split *= 2;
+// Keep the final node uncompressed. Each root output block uses a
+// different counter, including the first block past the 192-byte prefix.
+fn root(key: [u32; 8], flags: u32, data: &[u8]) -> Node {
+    assert data.len() <= 4097;
+    if data.len() <= 1024 { return chunk(key, flags, 0, &data); }
+    let mut n = (data.len()+1023)/1024;
+    let mut level = [0u32; 40];
+    for i in 0usize..n {
+        let mut end = (i+1)*1024;
+        if end > data.len() { end = data.len(); }
+        let leaf = chunk(key, flags, i as u32, &data[i*1024..end]);
+        let words = compress(&leaf, i as u32);
+        for j in 0usize..8 { level[8*i+j] = words[j]; }
     }
-    let left = tree(&data[0..split], key, mode, index, false, 0, fuel - 1);
-    let right = tree(&data[split..data.len()], key, mode, index + (split / 1024) as u32, false, 0, fuel - 1);
-    let mut block = [0u32; 16];
-    for i in 0usize..8 {
-        block[i] = left[i];
-        block[8 + i] = right[i];
+    let mut parent = Node { cv: key, block: [0u32; 16], length: 64, flags: flags | PARENT };
+    while n > 2 {
+        for i in 0usize..(n/2) {
+            for j in 0usize..16 { parent.block[j] = level[16*i+j]; }
+            let words = compress(&parent, 0);
+            for j in 0usize..8 { level[8*i+j] = words[j]; }
+        }
+        if n%2 == 1 {
+            for j in 0usize..8 { level[8*(n/2)+j] = level[8*(n-1)+j]; }
+        }
+        n = (n+1)/2;
     }
-    if root { return compress(key, block, output, 64, mode | 12); }
-    compress(key, block, 0, 64, mode | 4)
+    for j in 0usize..16 { parent.block[j] = level[j]; }
+    parent
 }
 
-fn emit(data: &[u8], key: [u32; 8], flags: u32) uses io {
-    let digits = b"0123456789abcdef";
-    let mut hex = [0u8; 386];
-    for block in 0usize..4 {
-        let words = tree(&data, key, flags, 0, true, block as u32, 4);
-        for i in 0usize..64 {
-            let at = 64 * block + i;
-            if at < 193 {
-                let byte = (words[i / 4] >> (((i % 4) * 8) as u32)) & 255;
-                hex[2 * at] = digits[(byte / 16) as usize];
-                hex[2 * at + 1] = digits[(byte % 16) as usize];
-            }
+fn context_key(text: &[u8]) -> [u32; 8] {
+    let mut node = root(iv(), CONTEXT, &text);
+    node.flags |= ROOT;
+    let words = compress(&node, 0);
+    let mut key = [0u32; 8];
+    for i in 0usize..8 { key[i] = words[i]; }
+    key
+}
+
+fn prefix(key: [u32; 8], flags: u32, data: &[u8]) -> [u8; 193] {
+    let mut output = [0u8; 193];
+    let mut node = root(key, flags, &data);
+    node.flags |= ROOT;
+    for i in 0usize..4 {
+        let words = compress(&node, i as u32);
+        for j in 0usize..64 {
+            if i*64+j == output.len() { break; }
+            let byte = words[j/4] >> ((8*(j%4)) as u32);
+            output[i*64+j] = (byte & 255) as u8;
         }
     }
-    print_bytes(&hex);
-    println();
+    output
+}
+
+fn message() -> [u8; 4097] {
+    let mut data = [0u8; 4097];
+    for i in 0usize..data.len() { data[i] = ((i*157+i/13)%256) as u8; }
+    data
 }
 
 fn main() uses io {
-    let lengths = [0usize,1,31,63,64,65,256,1023,1024,1025,2048,2049,3072,3073,4096,4097];
-    // UTF-8 encoding of 時系列/例2026.
-    let context = [230u8,153,130,231,179,187,229,136,151,47,228,190,139,50,48,50,54];
-    let mut data = [0u8; 4097];
-    for i in 0usize..4097 { data[i] = ((i * 157 + i / 13) % 256) as u8; }
+    let data = message();
+    let sizes = [0usize,1,31,63,64,65,256,1023,1024,1025,2048,2049,3072,3073,4096,4097];
+    let digits = b"0123456789abcdef";
     for mode in 0usize..3 {
         let mut key = iv();
-        let mut flags = 0u32;
-        if mode > 0 {
-            let mut end = 0usize;
-            if mode == 2 { end = context.len(); }
-            key = first_half(tree(&context[0..end], iv(), 32, 0, true, 0, 1));
-            flags = 64;
-        }
-        for i in 0usize..16 {
-            let n = lengths[i];
-            print_int(mode as i64);
+        if mode == 1 { key = context_key(b""); }
+        if mode == 2 { key = context_key(b"時系列/例2026"); }
+        let flags = if mode == 0 { 0u32 } else { MATERIAL };
+        for i in 0usize..sizes.len() {
+            let n = sizes[i];
+            let bytes = prefix(key, flags, &data[0..n]);
+            let mut hex = [0u8; 386];
+            for j in 0usize..bytes.len() {
+                let value = bytes[j] as usize;
+                hex[2*j] = digits[value/16];
+                hex[2*j+1] = digits[value%16];
+            }
+            print_uint(mode as u64);
             print_str(" ");
-            print_int(n as i64);
+            print_uint(n as u64);
             print_str(" ");
-            emit(&data[0..n], key, flags);
+            print_bytes(&hex);
+            println();
         }
     }
+}
+
+#[test]
+fn chunk_boundaries_and_unpaired_children() {
+    let data = message();
+    let sizes = [0usize, 1024, 1025, 2049, 3073, 4097];
+    let first = [0xafu8, 0x6b, 0x35, 0xf3, 0xfb, 0x08];
+    let last = [0x89u8, 0x11, 0x2d, 0xf2, 0x4e, 0xfc];
+    for i in 0usize..sizes.len() {
+        let bytes = prefix(iv(), 0, &data[0..sizes[i]]);
+        assert bytes[0] == first[i] && bytes[192] == last[i];
+    }
+}
+
+#[test]
+fn distinct_derive_contexts_and_output_counters() {
+    let empty = prefix(context_key(b""), MATERIAL, b"");
+    let text = prefix(context_key(b"時系列/例2026"), MATERIAL, b"");
+    assert empty[0] == 0x74 && empty[64] == 0xc8 && empty[192] == 0x74;
+    assert text[0] == 0xdd && text[64] == 0x24 && text[192] == 0;
 }

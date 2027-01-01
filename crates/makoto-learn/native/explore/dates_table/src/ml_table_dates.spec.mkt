@@ -1,0 +1,129 @@
+use ml_date_column::{Form, Found, Times};
+use ml_date_moment::Unit;
+use ml_date_parts::Part;
+use ml_date_steps::Step;
+use ml_date_write::Style;
+use ml_error::Error;
+use ml_table::{Column, Table, proper, sound};
+
+/// Columns of dates and times in a table.
+///
+/// A table has no kind of its own for times. Here they are a column of integers that count days or
+/// smaller units from 1 January 1970 on, and the unit is kept beside the table, in `Dated::unit`.
+
+/// Find out how a column of texts or a category writes its dates, as `ml_date_column::infer` does.
+/// Counts are rows of the table. `Error::Domain` when `t` has no such column or it holds something
+/// else.
+pub fn infer_dates(t: &Table, column: usize, century: i32) -> Result<Found, Error>
+    uses alloc
+    ensures column >= t.columns.len() ==> is_err(result);
+
+/// Read a column of texts or a category in a given form. The errors are those of `infer_dates`.
+pub fn read_dates(t: &Table, column: usize, form: &Form) -> Result<Times, Error>
+    uses alloc
+    ensures column >= t.columns.len() ==> is_err(result);
+
+/// A column of whole numbers from the times that were read.
+pub fn times_column(name: Vec<u8>, x: Times) -> Result<Column, Error>
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == x.valid.len(),
+        Err(_) => true,
+    };
+
+/// What `convert_dates` did with a column.
+#[derive(Copy)]
+pub struct Dated {
+    pub column: usize,
+    pub found: Found,
+    /// Whether the column now holds counts of `unit`. It is unchanged otherwise.
+    pub converted: bool,
+    pub unit: Unit,
+    /// Present cells that are missing now, since they could not be read.
+    pub lost: usize,
+}
+
+/// Turn the columns of texts and categories that hold dates into columns of whole numbers, which
+/// keep their names, and report on each column in which at least half of the present texts can be
+/// read as a date or a time. The others are left alone without a word.
+///
+/// A column is converted when its verdict is `Clear`, when either all of its times have an offset
+/// from UTC or none has, and when at most `lose` of its texts are lost. So a column in which day
+/// and month cannot be told apart stays as it is and is reported as `Ambiguous`. To settle it,
+/// call `read_dates` with the order that the source of the data states.
+pub fn convert_dates(t: &mut Table, century: i32, lose: usize) -> Result<Vec<Dated>, Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t);
+
+/// Read whole numbers such as 20240331 as dates. That is how a column of `20240331` arrives, since
+/// its cells are numbers. Years have four digits. A number that is no such day is refused.
+/// `Error::Shape` when the lengths differ.
+pub fn compact_dates(x: &[i64], valid: &[bool]) -> Result<Times, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.counts.len() == x.len() && t.valid.len() == x.len(),
+        Err(_) => true,
+    };
+
+example compact_dates([19700102, 20230229], [true, true]) == Ok(
+    Times { unit: Unit::Day, counts: [1, 0], valid: [true, false], refused: 1, first_refused: 1 },
+);
+example compact_dates([19700102, 20230229], [true, true]) != Ok(
+    Times { unit: Unit::Day, counts: [1], valid: [true, false], refused: 1, first_refused: 1 },
+);
+
+/// One part of each time in column `column`, which counts units of `u`, as a column of whole
+/// numbers. `Error::Domain` when `t` has no such column of integers, and for a time beyond the
+/// calendar.
+pub fn part_column(t: &Table, column: usize, u: Unit, p: Part, name: &[u8]) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures column >= t.columns.len() ==> is_err(result);
+
+/// The month or the day of the week of each time as a category with the labels `Jan` to `Dec` or
+/// `Mon` to `Sun`, all of them and in this order, so that figures and tables keep it. The errors
+/// are those of `part_column`.
+pub fn named_column(t: &Table, column: usize, u: Unit, weekdays: bool, name: &[u8]) -> Result<
+    Column,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures column >= t.columns.len() ==> is_err(result);
+
+/// The beginning of the period that holds each time, as a column of the same unit to group by.
+/// `Error::Domain` as for `part_column`, and when a beginning is no whole number of `u`, as for
+/// hours in a column of days.
+pub fn period_column(t: &Table, column: usize, u: Unit, s: Step, name: &[u8]) -> Result<
+    Column,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures column >= t.columns.len() ==> is_err(result);
+
+/// The times as texts in a style, to be read by people or written to a file. Missing times stay
+/// missing. The errors are those of `part_column` and of `ml_date_write::put_moment`.
+pub fn written_column(t: &Table, column: usize, u: Unit, s: &Style, name: &[u8]) -> Result<
+    Column,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures column >= t.columns.len() ==> is_err(result);

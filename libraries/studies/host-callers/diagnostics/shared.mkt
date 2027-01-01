@@ -1,0 +1,725 @@
+// Modules: sm3 sm2_verify secp256k1 iroha_secp256k1 bech32_checksum i105_account profile_identity? profile_bootstrap? credit_session? credit_record? receive_credit? delegation? soranet_session? http_status? http_field? httparse?
+// Depth: 2048
+// Shared readers and arithmetic against rows of independent integers,
+// checksums, digests and credit frames, with closed boundary cases.
+use bech32_checksum::Variant;
+// With credit_record
+use credit_record::Header;
+use profile_identity::Profiles;
+use receive_credit::Offer;
+// End
+// With httparse
+use http_field::ValueKind;
+use httparse::Response;
+// End
+
+#[derive(Copy)]
+struct Counts {
+    digits: [usize; 2],
+    integer: [usize; 2],
+    ge: [usize; 2],
+    plus: [usize; 2],
+    sub: [usize; 2],
+    mul: [usize; 2],
+    checksum: usize,
+    encoded: usize,
+    decoded: usize,
+    sentinel: usize,
+    prehash: usize,
+    identity: usize,
+    verified: usize,
+    sm3: usize,
+    record_out: usize,
+    record_in: usize,
+    offer_out: usize,
+    offer_in: usize,
+    profile: usize,
+    name_byte: usize,
+    name: usize,
+    value: usize,
+    status_out: usize,
+    status_in: usize,
+    chunk: usize,
+    window: usize,
+    response: usize,
+}
+
+fn limbs(bytes: &[u8; 32]) -> [u32; 8] {
+    let mut out: [u32; 8] = [0; 8];
+    for i in 0usize..8 {
+        let at: usize = 28 - 4 * i;
+        out[i] = bytes[at] as u32 * 16777216 + bytes[at + 1] as u32 * 65536 + bytes[at + 2] as u32 * 256 + bytes[at + 3] as u32;
+    }
+    return out;
+}
+
+fn at_least(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    for i in 0usize..32 { if a[i] != b[i] { return a[i] > b[i]; } }
+    return true;
+}
+
+// Place the operand after one other byte and leave another after it.
+fn arithmetic(which: usize, data: &[u8], row: &trial::Row, n: &mut Counts) uses io {
+    assert row.count == 6;
+    let a: [u8; 32] = trial::decode32(&data[row.start[1]..row.stop[1]]);
+    let b: [u8; 32] = trial::decode32(&data[row.start[2]..row.stop[2]]);
+    let sum: [u8; 32] = trial::decode32(&data[row.start[3]..row.stop[3]]);
+    let difference: [u8; 32] = trial::decode32(&data[row.start[4]..row.stop[4]]);
+    let product: [u8; 32] = trial::decode32(&data[row.start[5]..row.stop[5]]);
+    let mut padded: [u8; 34] = [255; 34];
+    for i in 0usize..32 { padded[1 + i] = a[i]; }
+    let x: [u32; 8] = limbs(&a);
+    let y: [u32; 8] = limbs(&b);
+    let plus: [u32; 8] = limbs(&sum);
+    let minus: [u32; 8] = limbs(&difference);
+    let times: [u32; 8] = limbs(&product);
+    if which == 0 {
+        trial::agree(secp256k1::trial_integer(&padded, 1) == x, b"secp256k1::integer", n.integer[0]);
+        trial::agree(secp256k1::trial_ge(x, y) == at_least(&a, &b), b"secp256k1::ge", n.ge[0]);
+        trial::agree(secp256k1::trial_plus(x, y) == plus, b"secp256k1::plus", n.plus[0]);
+        trial::agree(secp256k1::trial_sub(x, y) == minus, b"secp256k1::sub", n.sub[0]);
+        trial::agree(secp256k1::trial_mul(x, y) == times, b"secp256k1::mul", n.mul[0]);
+    } else {
+        trial::agree(sm2_verify::trial_integer(&padded, 1) == x, b"sm2_verify::integer", n.integer[1]);
+        trial::agree(sm2_verify::trial_ge(x, y) == at_least(&a, &b), b"sm2_verify::ge", n.ge[1]);
+        trial::agree(sm2_verify::trial_plus(x, y) == plus, b"sm2_verify::plus", n.plus[1]);
+        trial::agree(sm2_verify::trial_sub(x, y) == minus, b"sm2_verify::sub", n.sub[1]);
+        trial::agree(sm2_verify::trial_mul(x, y) == times, b"sm2_verify::mul", n.mul[1]);
+    }
+    n.integer[which] += 1;
+    n.ge[which] += 1;
+    n.plus[which] += 1;
+    n.sub[which] += 1;
+    n.mul[which] += 1;
+}
+
+fn variant(tag: u64) -> Variant {
+    if tag == 0 { return Variant::Bech32; }
+    assert tag == 1;
+    return Variant::Bech32m;
+}
+
+// The destination holds the inverse of the expected bytes and three more.
+fn coded(encode: bool, tag: u64, hrp: &[u8], input: &[u8], want: &[u8], some: bool, n: &mut Counts) uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut after: Vec<u8> = vec_new();
+    for i in 0usize..want.len() {
+        trial::fill(&mut out, 1, want[i] ^ 255);
+        if some { trial::fill(&mut after, 1, want[i]); } else { trial::fill(&mut after, 1, want[i] ^ 255); }
+    }
+    trial::fill(&mut out, 3, 0x5a);
+    trial::fill(&mut after, 3, 0x5a);
+    let mut answer: Option<usize> = None;
+    if encode { answer = bech32_checksum::encode(variant(tag), &hrp, hrp.len(), &input, input.len(), &mut out); }
+    else { answer = bech32_checksum::decode(variant(tag), &hrp, hrp.len(), &input, input.len(), &mut out); }
+    let mut good: bool = false;
+    match answer {
+        Some(size) => { good = some && size == want.len(); }
+        None => { good = !some; }
+    }
+    good = good && trial::same(&out, &after);
+    if encode {
+        trial::agree(good, b"bech32_checksum::encode", n.encoded);
+        n.encoded += 1;
+    } else {
+        trial::agree(good, b"bech32_checksum::decode", n.decoded);
+        n.decoded += 1;
+    }
+    if some && want.len() > 0 {
+        let mut short: Vec<u8> = vec_new();
+        trial::fill(&mut short, want.len() - 1, 0xa5);
+        let mut again: Option<usize> = None;
+        if encode { again = bech32_checksum::encode(variant(tag), &hrp, hrp.len(), &input, input.len(), &mut short); }
+        else { again = bech32_checksum::decode(variant(tag), &hrp, hrp.len(), &input, input.len(), &mut short); }
+        let mut refused: bool = false;
+        match again {
+            Some(size) => { let _size: usize = size; }
+            None => { refused = true; }
+        }
+        refused = refused && trial::starts(&short, b"", 0xa5);
+        if encode {
+            trial::agree(refused, b"bech32_checksum::encode", n.encoded);
+            n.encoded += 1;
+        } else {
+            trial::agree(refused, b"bech32_checksum::decode", n.decoded);
+            n.decoded += 1;
+        }
+    }
+}
+
+fn lowered(b: u8) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+fn checksums(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
+    assert row.count == 6;
+    let tag: u64 = trial::number(&data[row.start[1]..row.stop[1]]);
+    let mut hrp: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[2]..row.stop[2]], &mut hrp);
+    let mut raw: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[3]..row.stop[3]], &mut raw);
+    let mut text: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[5]..row.stop[5]], &mut text);
+    let mut good: bool = false;
+    match bech32_checksum::digits(variant(tag), &hrp, hrp.len(), &raw, raw.len()) {
+        Some(check) => { good = trial::shows(&data[row.start[4]..row.stop[4]], &check); }
+        None => {}
+    }
+    trial::agree(good, b"bech32_checksum::digits", n.checksum);
+    n.checksum += 1;
+    coded(true, tag, &hrp, &raw, &text, true, &mut n);
+    coded(false, tag, &hrp, &text, &raw, true, &mut n);
+    let mut upper: Vec<u8> = vec_new();
+    for i in 0usize..text.len() {
+        let mut b: u8 = text[i];
+        if lowered(b) { b = b - 32; }
+        trial::fill(&mut upper, 1, b);
+    }
+    coded(false, tag, &hrp, &upper, &raw, true, &mut n);
+    let last: usize = text.len() - 1;
+    let kept: u8 = text[last];
+    if kept == 113 { text[last] = 112; } else { text[last] = 113; }
+    coded(false, tag, &hrp, &text, &raw, false, &mut n);
+    text[last] = kept;
+    // One capital letter among lowercase letters mixes the cases.
+    let mut mixed: bool = false;
+    for i in 1usize..text.len() { if lowered(text[i]) { mixed = true; } }
+    if lowered(text[0]) { text[0] = text[0] - 32; }
+    if mixed { coded(false, tag, &hrp, &text, &raw, false, &mut n); }
+    let excess: usize = (1023 - hrp.len() - 7) * 5 / 8 + 1;
+    if excess == raw.len() + 1 {
+        let mut zero: Vec<u8> = vec_new();
+        trial::fill(&mut zero, excess, 0);
+        let mut none: Vec<u8> = vec_new();
+        trial::fill(&mut none, 1026, 0);
+        coded(true, tag, &hrp, &zero, &none, false, &mut n);
+    }
+}
+
+fn sentinel(value: u16, text: &[u8], n: &mut Counts) uses io {
+    let mut out: [u8; 6] = [0xa5; 6];
+    let size: usize = i105_account::trial_sentinel(value, &mut out);
+    trial::agree(size == text.len() && trial::starts(&out, &text, 0xa5), b"i105_account::sentinel", n.sentinel);
+    n.sentinel += 1;
+}
+
+fn sentinels(n: &mut Counts) uses io {
+    sentinel(0, b"dev", &mut n);
+    sentinel(1, b"n1", &mut n);
+    sentinel(9, b"n9", &mut n);
+    sentinel(10, b"n10", &mut n);
+    sentinel(99, b"n99", &mut n);
+    sentinel(100, b"n100", &mut n);
+    sentinel(369, b"test", &mut n);
+    sentinel(753, b"sora", &mut n);
+    sentinel(999, b"n999", &mut n);
+    sentinel(1000, b"n1000", &mut n);
+    sentinel(9999, b"n9999", &mut n);
+    sentinel(10000, b"n10000", &mut n);
+    sentinel(65535, b"n65535", &mut n);
+}
+
+fn signatures(sm2: bool, data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
+    let mut key: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[1]..row.stop[1]], &mut key);
+    let mut text: Vec<u8> = vec_new();
+    trial::fill(&mut text, 1, 0xa5);
+    trial::decode(&data[row.start[2]..row.stop[2]], &mut text);
+    let end: usize = text.len();
+    trial::fill(&mut text, 1, 0x5a);
+    let mut raw: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[3]..row.stop[3]], &mut raw);
+    assert raw.len() == 64;
+    let mut signature: [u8; 64] = [0; 64];
+    for i in 0usize..64 { signature[i] = raw[i]; }
+    if sm2 {
+        assert row.count == 5;
+        let mut good: bool = false;
+        match sm2_verify::identity_hash(&key, key.len()) {
+            Some(z) => { good = trial::shows(&data[row.start[4]..row.stop[4]], &z); }
+            None => {}
+        }
+        trial::agree(good, b"sm2_verify::identity_hash", n.identity);
+        n.identity += 1;
+    } else { assert row.count == 4 && end == 33; }
+    for altered in 0usize..2 {
+        text[1] = text[1] ^ altered as u8;
+        if sm2 {
+            let ok: bool = sm2_verify::verify(&key, key.len(), &text, 1, end, &signature, 64);
+            trial::agree(ok == (altered == 0), b"sm2_verify::verify", n.verified);
+            n.verified += 1;
+        } else {
+            let mut digest: [u8; 32] = [0; 32];
+            for i in 0usize..32 { digest[i] = text[1 + i]; }
+            let ok: bool = secp256k1::verify_prehash(&key, key.len(), &digest, &signature);
+            trial::agree(ok == (altered == 0), b"secp256k1::verify_prehash", n.prehash);
+            n.prehash += 1;
+        }
+    }
+}
+
+// With credit_record
+fn counting() -> [u8; 32] {
+    let mut out: [u8; 32] = [0; 32];
+    for i in 0usize..32 { out[i] = i as u8; }
+    return out;
+}
+
+fn header(wire: &[u8], want: &Header, some: bool, n: &mut Counts) uses io {
+    assert wire.len() == 97;
+    let mut raw: [u8; 97] = [0; 97];
+    for i in 0usize..97 { raw[i] = wire[i]; }
+    let mut good: bool = false;
+    match credit_record::decode(&raw) {
+        Some(h) => {
+            good = some && h.kind == want.kind && h.class == want.class && h.binding == want.binding
+                && h.sequence == want.sequence && h.plaintext == want.plaintext;
+        }
+        None => { good = !some; }
+    }
+    trial::agree(good, b"credit_record::decode", n.record_in);
+    n.record_in += 1;
+}
+
+fn record(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
+    assert row.count == 6;
+    let sent: Header = Header {
+        kind: trial::number(&data[row.start[1]..row.stop[1]]) as u8,
+        class: trial::number(&data[row.start[2]..row.stop[2]]) as u8,
+        binding: counting(),
+        sequence: trial::number(&data[row.start[3]..row.stop[3]]),
+        plaintext: trial::number(&data[row.start[4]..row.stop[4]]),
+    };
+    let mut good: bool = false;
+    match credit_record::encode(&sent) {
+        Some(wire) => { good = trial::shows(&data[row.start[5]..row.stop[5]], &wire); }
+        None => {}
+    }
+    trial::agree(good, b"credit_record::encode", n.record_out);
+    n.record_out += 1;
+    let mut wire: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[5]..row.stop[5]], &mut wire);
+    header(&wire, &sent, true, &mut n);
+    let places: [usize; 7] = [0, 6, 23, 31, 39, 40, wire.len() - 1];
+    for k in 0usize..7 {
+        wire[places[k]] = wire[places[k]] ^ 1;
+        header(&wire, &sent, false, &mut n);
+        wire[places[k]] = wire[places[k]] ^ 1;
+    }
+}
+
+fn geometry(wire: &[u8], want: &Offer, some: bool, n: &mut Counts) uses io {
+    let mut good: bool = false;
+    match receive_credit::decode(&wire, wire.len()) {
+        Some(o) => {
+            good = some && o.counts == want.counts && o.primary_bytes == want.primary_bytes
+                && o.private_bytes == want.private_bytes && o.maximum == want.maximum && o.pool_identity == want.pool_identity;
+        }
+        None => { good = !some; }
+    }
+    trial::agree(good, b"receive_credit::decode", n.offer_in);
+    n.offer_in += 1;
+}
+
+fn offer(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
+    assert row.count == 27;
+    let valid: bool = trial::same(&data[row.start[1]..row.stop[1]], b"1");
+    assert valid || trial::same(&data[row.start[1]..row.stop[1]], b"0");
+    let mut cells: [u64; 24] = [0; 24];
+    for i in 0usize..24 { cells[i] = trial::number(&data[row.start[2 + i]..row.stop[2 + i]]); }
+    let mut o: Offer = Offer { counts: [0; 6], primary_bytes: [0; 6], private_bytes: [0; 6], maximum: [0; 6], pool_identity: counting() };
+    for i in 0usize..6 {
+        o.counts[i] = cells[i];
+        o.primary_bytes[i] = cells[6 + i];
+        o.private_bytes[i] = cells[12 + i];
+        o.maximum[i] = cells[18 + i];
+    }
+    let mut good: bool = false;
+    match receive_credit::encode(&o) {
+        Some(wire) => { good = valid && trial::shows(&data[row.start[26]..row.stop[26]], &wire); }
+        None => { good = !valid; }
+    }
+    trial::agree(good, b"receive_credit::encode", n.offer_out);
+    n.offer_out += 1;
+    let mut wire: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[26]..row.stop[26]], &mut wire);
+    geometry(&wire, &o, valid, &mut n);
+    if valid {
+        let places: [usize; 7] = [0, 6, 23, 31, 39, 40, wire.len() - 1];
+        for k in 0usize..7 {
+            wire[places[k]] = wire[places[k]] ^ 1;
+            geometry(&wire, &o, false, &mut n);
+            wire[places[k]] = wire[places[k]] ^ 1;
+        }
+    }
+}
+
+// Each identity repeats one byte. Unused storage is zero.
+fn profiles(ids: &[u8; 8], held: usize, count: usize) -> Profiles {
+    let mut out: [u8; 256] = [0; 256];
+    for i in 0..held { for j in 0usize..32 { out[32 * i + j] = ids[i]; } }
+    return Profiles { ids: out, count: count };
+}
+
+fn insertion(before: &Profiles, id: u8, want: bool, after: &Profiles, n: &mut Counts) uses io {
+    let mut key: [u8; 32] = [0; 32];
+    for i in 0usize..32 { key[i] = id; }
+    let mut set: Profiles = before;
+    let ok: bool = profile_identity::insert(&mut set, &key);
+    trial::agree(ok == want && set.ids == after.ids && set.count == after.count, b"profile_identity::insert", n.profile);
+    n.profile += 1;
+}
+
+fn identities(n: &mut Counts) uses io {
+    let order: [u8; 10] = [5, 9, 7, 0, 1, 8, 6, 3, 6, 2];
+    let mut ids: [u8; 8] = [0; 8];
+    let mut held: usize = 0;
+    for k in 0usize..10 {
+        let before: Profiles = profiles(&ids, held, held);
+        let mut place: usize = 0;
+        for i in 0..held { if ids[i] < order[k] { place = i + 1; } }
+        let mut known: bool = false;
+        for i in 0..held { if ids[i] == order[k] { known = true; } }
+        let want: bool = known || held < 8;
+        if want && !known {
+            let mut i: usize = held;
+            while i > place
+                decreases i
+            {
+                ids[i] = ids[i - 1];
+                i -= 1;
+            }
+            ids[place] = order[k];
+            held += 1;
+        }
+        let after: Profiles = profiles(&ids, held, held);
+        insertion(&before, order[k], want, &after, &mut n);
+    }
+    // Repeated, descending and uncounted identities and an impossible count.
+    let first: [u8; 4] = [1, 2, 1, 0];
+    let second: [u8; 4] = [1, 1, 2, 0];
+    let sizes: [usize; 4] = [2, 2, 2, 0];
+    let counts: [usize; 4] = [2, 2, 1, 9];
+    for k in 0usize..4 {
+        let two: [u8; 8] = [first[k], second[k], 0, 0, 0, 0, 0, 0];
+        let malformed: Profiles = profiles(&two, sizes[k], counts[k]);
+        insertion(&malformed, 3, false, &malformed, &mut n);
+    }
+}
+// End
+
+// With httparse
+fn token(b: u8) -> bool {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return true; }
+    let marks: [u8; 15] = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126];
+    for i in 0usize..15 { if marks[i] == b { return true; } }
+    return false;
+}
+
+fn class(kind: ValueKind) -> usize {
+    match kind {
+        ValueKind::Invalid => { return 0; }
+        ValueKind::Text => { return 1; }
+        ValueKind::Opaque => { return 2; }
+    }
+}
+
+fn names(n: &mut Counts) uses io {
+    for k in 0usize..256 {
+        let b: u8 = k as u8;
+        let mut lower: u8 = b;
+        if b >= 65 && b <= 90 { lower = b + 32; }
+        let mut good: bool = false;
+        match http_field::name_byte(b) {
+            Some(found) => { good = token(b) && found == lower; }
+            None => { good = !token(b); }
+        }
+        trial::agree(good, b"http_field::name_byte", n.name_byte);
+        n.name_byte += 1;
+        // A rejected last byte must leave even the first two bytes intact.
+        let input: [u8; 5] = [0, 88, 45, b, 0];
+        let mut out: [u8; 5] = [0xa5; 5];
+        let mut want: [u8; 5] = [0xa5; 5];
+        if token(b) {
+            want[0] = 120;
+            want[1] = 45;
+            want[2] = lower;
+        }
+        good = false;
+        match http_field::normalize_name(&input, 1, 4, &mut out) {
+            Some(size) => { good = token(b) && size == 3; }
+            None => { good = !token(b); }
+        }
+        trial::agree(good && out == want, b"http_field::normalize_name", n.name);
+        n.name += 1;
+        // A control byte wins over a preceding opaque byte. Bytes outside the
+        // candidate value never contribute to its classification.
+        for j in 0usize..2 {
+            let mut prefix: u8 = 32;
+            if j == 1 { prefix = 255; }
+            let mut index: usize = 2;
+            if b < 128 && prefix < 128 { index = 1; }
+            if (b < 32 || b == 127) && b != 9 { index = 0; }
+            let field: [u8; 5] = [0, prefix, b, 32, 0];
+            trial::agree(class(http_field::value(&field, 1, 4)) == index, b"http_field::value", n.value);
+            n.value += 1;
+        }
+    }
+}
+
+fn ends(data: &[u8], at: usize) -> bool {
+    return data[at] == 13 && data[at + 1] == 10 && data[at + 2] == 13 && data[at + 3] == 10;
+}
+
+fn window(data: &[u8], start: usize, used: usize, n: &mut Counts) uses io {
+    let mut want: usize = 0;
+    if start <= used && used <= data.len() {
+        let mut i: usize = start;
+        while want == 0 && used - i >= 4
+            decreases used - i
+        {
+            if ends(&data, i) { want = i + 4; }
+            i += 1;
+        }
+    }
+    let mut good: bool = false;
+    match httparse::header_end(&data, start, used) {
+        Some(found) => { good = want > 0 && found == want; }
+        None => { good = want == 0; }
+    }
+    trial::agree(good, b"httparse::header_end", n.window);
+    n.window += 1;
+}
+
+fn windows(n: &mut Counts) uses io, alloc {
+    // Overlapping delimiters, a partial suffix, invalid windows and a caller
+    // that resumes its search past the first match.
+    let raw: [u8; 11] = [120, 13, 10, 13, 10, 13, 10, 121, 13, 10, 13];
+    for start in 0usize..13 { for used in 0usize..13 { window(&raw, start, used, &mut n); } }
+    window(&raw, 18446744073709551615, 18446744073709551615, &mut n);
+    window(&raw, 18446744073709551615, 6, &mut n);
+    window(&raw, 1, 18446744073709551615, &mut n);
+    // Every CR and LF string through two full delimiters.
+    let mut patterns: usize = 1;
+    for size in 0usize..9 {
+        for pattern in 0..patterns {
+            let mut data: [u8; 8] = [0; 8];
+            let mut rest: usize = pattern;
+            for i in 0..size {
+                if rest % 2 == 0 { data[i] = 13; } else { data[i] = 10; }
+                rest = rest / 2;
+            }
+            window(&data[0..size], 0, size, &mut n);
+        }
+        patterns = patterns * 2;
+    }
+    let mut long: Vec<u8> = vec_new();
+    trial::fill(&mut long, 1071, 65);
+    trial::append(&mut long, b"\r\n\r\n\r\n");
+    window(&long, 2, long.len() - 3, &mut n);
+    window(&long, 2, long.len(), &mut n);
+}
+
+fn statuses(n: &mut Counts) uses io {
+    for code in 0usize..1001 {
+        let mut raw: [u8; 6] = [33; 6];
+        let mut size: usize = 3;
+        if code == 1000 { size = 4; }
+        let mut rest: usize = code;
+        for i in 0..size {
+            raw[size - i] = (48 + rest % 10) as u8;
+            rest = rest / 10;
+        }
+        let valid: bool = code >= 100 && code <= 999;
+        let mut good: bool = false;
+        match http_status::read(&raw[0..size + 2], 1, size + 1) {
+            Some(found) => { good = valid && found as usize == code; }
+            None => { good = !valid; }
+        }
+        trial::agree(good, b"http_status::read", n.status_in);
+        n.status_in += 1;
+        good = false;
+        match http_status::digits(code as u16) {
+            Some(found) => { good = valid && found[0] == raw[1] && found[1] == raw[2] && found[2] == raw[3]; }
+            None => { good = !valid; }
+        }
+        trial::agree(good, b"http_status::digits", n.status_out);
+        n.status_out += 1;
+    }
+}
+
+fn chunks(n: &mut Counts) uses io {
+    let letters: [u8; 4] = [48, 102, 65, 103];
+    let digits: [u64; 4] = [0, 15, 10, 16];
+    for size in 0usize..18 {
+        for k in 0usize..4 {
+            let mut raw: [u8; 17] = [0; 17];
+            let mut want: u64 = 0;
+            for i in 0..size {
+                raw[i] = letters[k];
+                if size <= 16 && digits[k] < 16 { want = want * 16 + digits[k]; }
+            }
+            let valid: bool = size >= 1 && size <= 16 && digits[k] < 16;
+            let mut good: bool = false;
+            match httparse::chunk_size(&raw[0..size], size) {
+                Some(found) => { good = valid && found == want; }
+                None => { good = !valid; }
+            }
+            trial::agree(good, b"httparse::chunk_size", n.chunk);
+            n.chunk += 1;
+        }
+    }
+}
+
+fn response(raw: &[u8], used: usize, some: bool, header: usize, chunked: bool, length: u64, n: &mut Counts) uses io {
+    let mut good: bool = false;
+    match httparse::response(&raw, used) {
+        Some(r) => {
+            good = some && r.status == 200 && r.header_bytes == header && r.chunked == chunked
+                && r.content_length == length && r.content_type_start == 0 && r.content_type_end == 0;
+        }
+        None => { good = !some; }
+    }
+    trial::agree(good, b"httparse::response", n.response);
+    n.response += 1;
+}
+
+fn fields(text: &[u8], some: bool, chunked: bool, length: u64, n: &mut Counts) uses io, alloc {
+    let mut raw: Vec<u8> = vec_new();
+    trial::append(&mut raw, b"HTTP/1.1 200 OK\r\n");
+    trial::append(&mut raw, &text);
+    trial::append(&mut raw, b"\r\n\r\n");
+    for end in 0..raw.len() + 2 {
+        response(&raw, end, some && end == raw.len(), end, chunked, length, &mut n);
+    }
+}
+
+fn responses(n: &mut Counts) uses io, alloc {
+    fields(b"Content-Length: 0", true, false, 0, &mut n);
+    fields(b"Content-Length: 18446744073709551615", true, false, 18446744073709551615, &mut n);
+    fields(b"Content-Length: 18446744073709551616", false, false, 0, &mut n);
+    fields(b"Transfer-Encoding: chunked", true, true, 0, &mut n);
+    fields(b"Transfer-Encoding: chunked\r\nContent-Length: 1", false, false, 0, &mut n);
+    fields(b"Content-Length: 1\r\nContent-Length: 2", false, false, 0, &mut n);
+    let padding: [usize; 4] = [0, 461, 462, 1024];
+    let sizes: [usize; 4] = [51, 512, 513, 1075];
+    for k in 0usize..4 {
+        let mut raw: Vec<u8> = vec_new();
+        trial::append(&mut raw, b"HTTP/1.1 200 OK\r\nX-Pad: ");
+        trial::fill(&mut raw, padding[k], 65);
+        trial::append(&mut raw, b"\r\nContent-Length: 65536\r\n\r\n");
+        assert raw.len() == sizes[k];
+        trial::fill(&mut raw, 65536, 120);
+        response(&raw, raw.len(), true, sizes[k], false, 65536, &mut n);
+    }
+}
+// End
+
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut n: Counts = Counts {
+        digits: [0; 2], integer: [0; 2], ge: [0; 2], plus: [0; 2], sub: [0; 2], mul: [0; 2],
+        checksum: 0, encoded: 0, decoded: 0, sentinel: 0, prehash: 0, identity: 0, verified: 0, sm3: 0,
+        record_out: 0, record_in: 0, offer_out: 0, offer_in: 0, profile: 0,
+        name_byte: 0, name: 0, value: 0, status_out: 0, status_in: 0, chunk: 0, window: 0, response: 0,
+    };
+    let top: u32 = 4294967295;
+    trial::agree(secp256k1::trial_digit(top, top, top, top) == 18446744073709551615, b"secp256k1::multiply_digit", 0);
+    trial::agree(sm2_verify::trial_digit(top, top, top, top) == 18446744073709551615, b"sm2_verify::multiply_digit", 0);
+    n.digits = [1, 1];
+    sentinels(&mut n);
+    let mut kinds: [usize; 8] = [0; 8];
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let stop: usize = trial::find(&data, at, data.len(), 10);
+        let row: trial::Row = trial::row(&data, at, stop);
+        let a: usize = row.start[0];
+        let b: usize = row.stop[0];
+        let mut kind: usize = 8;
+        if trial::same(&data[a..b], b"secp256k1") {
+            kind = 0;
+            arithmetic(0, &data, &row, &mut n);
+        } else if trial::same(&data[a..b], b"sm2_verify") {
+            kind = 1;
+            arithmetic(1, &data, &row, &mut n);
+        } else if trial::same(&data[a..b], b"bech") {
+            kind = 2;
+            checksums(&data, &row, &mut n);
+        } else if trial::same(&data[a..b], b"sm3") {
+            kind = 3;
+            assert row.count == 3;
+            let mut input: Vec<u8> = vec_new();
+            trial::decode(&data[row.start[1]..row.stop[1]], &mut input);
+            let digest: [u8; 32] = sm3::digest(&input);
+            trial::agree(trial::shows(&data[row.start[2]..row.stop[2]], &digest), b"sm3::digest", n.sm3);
+            n.sm3 += 1;
+        } else if trial::same(&data[a..b], b"ecdsa") {
+            kind = 6;
+            signatures(false, &data, &row, &mut n);
+        } else if trial::same(&data[a..b], b"sm2") {
+            kind = 7;
+            signatures(true, &data, &row, &mut n);
+        }
+        // With credit_record
+        else if trial::same(&data[a..b], b"record") {
+            kind = 4;
+            record(&data, &row, &mut n);
+        } else if trial::same(&data[a..b], b"offer") {
+            kind = 5;
+            offer(&data, &row, &mut n);
+        }
+        // End
+        assert kind < 8;
+        kinds[kind] += 1;
+        at = stop + 1;
+    }
+    assert kinds[0] == 128 && kinds[1] == 128 && kinds[2] == 84 && kinds[3] == 14 && kinds[6] == 1 && kinds[7] == 1;
+    // With credit_record
+    assert kinds[4] == 5 && kinds[5] == 68;
+    identities(&mut n);
+    trial::matched(b"credit_record::decode", n.record_in);
+    trial::matched(b"credit_record::encode", n.record_out);
+    trial::matched(b"profile_identity::insert", n.profile);
+    trial::matched(b"receive_credit::decode", n.offer_in);
+    trial::matched(b"receive_credit::encode", n.offer_out);
+    // End
+    // With httparse
+    assert kinds[4] == 0 && kinds[5] == 0;
+    names(&mut n);
+    windows(&mut n);
+    statuses(&mut n);
+    chunks(&mut n);
+    responses(&mut n);
+    trial::matched(b"http_field::name_byte", n.name_byte);
+    trial::matched(b"http_field::normalize_name", n.name);
+    trial::matched(b"http_field::value", n.value);
+    trial::matched(b"http_status::digits", n.status_out);
+    trial::matched(b"http_status::read", n.status_in);
+    trial::matched(b"httparse::chunk_size", n.chunk);
+    trial::matched(b"httparse::header_end", n.window);
+    trial::matched(b"httparse::response", n.response);
+    // End
+    trial::matched(b"bech32_checksum::decode", n.decoded);
+    trial::matched(b"bech32_checksum::digits", n.checksum);
+    trial::matched(b"bech32_checksum::encode", n.encoded);
+    trial::matched(b"i105_account::sentinel", n.sentinel);
+    trial::matched(b"secp256k1::ge", n.ge[0]);
+    trial::matched(b"secp256k1::integer", n.integer[0]);
+    trial::matched(b"secp256k1::mul", n.mul[0]);
+    trial::matched(b"secp256k1::multiply_digit", n.digits[0]);
+    trial::matched(b"secp256k1::plus", n.plus[0]);
+    trial::matched(b"secp256k1::sub", n.sub[0]);
+    trial::matched(b"secp256k1::verify_prehash", n.prehash);
+    trial::matched(b"sm2_verify::ge", n.ge[1]);
+    trial::matched(b"sm2_verify::identity_hash", n.identity);
+    trial::matched(b"sm2_verify::integer", n.integer[1]);
+    trial::matched(b"sm2_verify::mul", n.mul[1]);
+    trial::matched(b"sm2_verify::multiply_digit", n.digits[1]);
+    trial::matched(b"sm2_verify::plus", n.plus[1]);
+    trial::matched(b"sm2_verify::sub", n.sub[1]);
+    trial::matched(b"sm2_verify::verify", n.verified);
+    trial::matched(b"sm3::digest", n.sm3);
+}

@@ -1,0 +1,155 @@
+// Input is the executable part of a validated Core program. This pass
+// projects that program, without inferring purity from observed calls.
+use ids::Graph;
+use ids::comma;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+
+fn locals(d: &[u8], p: usize, g: &mut Graph, out: &mut Writer) -> Option<Vec<usize>> uses alloc {
+    let xs = array_offsets(&d,p)?;
+    let mut s: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut s,xs.len()) { return None; }
+    let mut next = 0usize;
+    for i in 0usize..xs.len() {
+        let erased = std::json_value::boolean(&d,field(&d,xs[i],b"ghost"))?;
+        if erased {
+            g.straight = false;
+            vec_push(&mut s,usize::MAX);
+        } else {
+            comma(&mut out,next);
+            layout::ty(&d,field(&d,xs[i],b"ty"),&mut g.types,&mut out,512)?;
+            vec_push(&mut s,next);
+            next += 1;
+        }
+    }
+    Some(s)
+}
+
+// Match the complete Core variant. Other heap operations, even ones that
+// build a vector by reading the environment, are outside this model.
+fn vector_operation(d: &[u8], p: usize) -> bool {
+    is_value(&d,p,b"{\"Heap\":\"VecNew\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecTryReserve\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecPush\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecExtendFromSlice\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecCapacity\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecTruncate\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecReverse\"}")
+        || is_value(&d,p,b"{\"Heap\":\"VecPop\"}")
+}
+
+fn function(d: &[u8], p: usize, vector: bool, g: &mut Graph, out: &mut Writer) -> Option<()> uses alloc {
+    let incomplete = ids::optional_bool(&d,field(&d,p,b"partial"))?;
+    if incomplete || !is_value(&d,field(&d,p,b"test"),b"false") { return None; }
+    let effects = field(&d,p,b"effects");
+    let allocates = !is_value(&d,effects,b"[]");
+    if allocates {
+        if !vector { return None; }
+        let xs = array_offsets(&d,effects)?;
+        for i in 0usize..xs.len() {
+            if !is_value(&d,xs[i],b"\"Alloc\"") { return None; }
+        }
+    }
+    let intrinsic = field(&d,p,b"intrinsic");
+    let builtin = !is_value(&d,intrinsic,b"null");
+    let body = field(&d,p,b"body");
+    if builtin && (!vector || !is_value(&d,body,b"null") || !vector_operation(&d,intrinsic)) {
+        return None;
+    }
+    put(&mut out,b"{\"locals\":[");
+    let s = locals(&d,field(&d,p,b"locals"),&mut g,&mut out)?;
+    put(&mut out,b"],\"params\":[");
+    let args = array_offsets(&d,field(&d,p,b"params"))?;
+    let mut count = 0usize;
+    for j in 0usize..args.len() {
+        let mode = field(&d,args[j],b"mode");
+        if is_value(&d,mode,b"\"Ghost\"") { g.straight = false; continue; }
+        if !is_value(&d,mode,b"\"Ref\"") && !is_value(&d,mode,b"\"RefMut\"")
+            && !is_value(&d,mode,b"\"Value\"") { return None; }
+        comma(&mut out,count);
+        count += 1;
+        put(&mut out,b"{\"mode\":");
+        put_json(&mut out,&d,mode)?;
+        put(&mut out,b",\"local\":");
+        values::local(&d,field(&d,args[j],b"local"),&s,&mut out)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"ret\":");
+    layout::ty(&d,field(&d,p,b"ret"),&mut g.types,&mut out,512)?;
+    put(&mut out,b",\"body\":");
+    if builtin {
+        put(&mut out,b"[],\"intrinsic\":");
+        put_json(&mut out,&d,intrinsic)?;
+    } else {
+        blocks::block(&d,body,&s,&mut g,&mut out,512)?;
+    }
+    if allocates {
+        put(&mut out,b",\"effects\":");
+        put_json(&mut out,&d,effects)?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn tables(d: &[u8]) -> Option<Graph> uses alloc {
+    let functions = ids::table(&d,field(&d,0,b"fns"))?;
+    let types = ids::table(&d,field(&d,0,b"types"))?;
+    let constants = ids::table(&d,field(&d,0,b"consts"))?;
+    let g = Graph { functions: functions, types: types, constants: constants, straight: true };
+    Some(g)
+}
+
+pub fn model(d: &[u8], root: usize, require_cost: bool, g: &mut Graph)
+    -> Option<Vec<u8>> uses alloc {
+    project(&d,root,require_cost,false,&mut g)
+}
+
+pub fn vector_model(d: &[u8], root: usize, g: &mut Graph) -> Option<Vec<u8>> uses alloc {
+    project(&d,root,false,true,&mut g)
+}
+
+fn project(d: &[u8], root: usize, require_cost: bool, vector: bool, g: &mut Graph)
+    -> Option<Vec<u8>> uses alloc {
+    ids::reset(&mut g.functions);
+    ids::reset(&mut g.types);
+    ids::reset(&mut g.constants);
+    g.straight = true;
+    let _entry = ids::intern(&mut g.functions,root)?;
+    let mut out = writer();
+    if vector {
+        put(&mut out,b"{\"format\":\"makoto.vector-model.v1\",\"fns\":[");
+    } else {
+        put(&mut out,b"{\"format\":\"makoto.contract-model.v1\",\"fns\":[");
+    }
+    let mut i = 0usize;
+    while i < g.functions.used {
+        let p = g.functions.order[i];
+        comma(&mut out,i);
+        function(&d,p,vector,&mut g,&mut out)?;
+        i += 1;
+    }
+    if require_cost && !g.straight { return None; }
+    put(&mut out,b"],\"consts\":[");
+    literals::definitions(&d,&g.constants.order[0..g.constants.used],&mut g.types,&mut out)?;
+    put(&mut out,b"],\"types\":[");
+    layout::definitions(&d,&mut g.types,&mut out)?;
+    put(&mut out,b"]}");
+    // Sorting happens only after all encounter-order IDs have been fixed.
+    let raw = finish(out)?;
+    std::json_order::sorted_utf8(&raw)
+}
+
+pub fn digest(data: &[u8]) -> Option<[u8;64]> uses alloc {
+    let mut hash = std::sha256::stream();
+    let zero = [0u8];
+    if !std::sha256::update(&mut hash,b"makoto.core.v1")
+        || !std::sha256::update(&mut hash,&zero)
+        || !std::sha256::update(&mut hash,&data) { return None; }
+    std::sha256::finalize(&hash)
+}

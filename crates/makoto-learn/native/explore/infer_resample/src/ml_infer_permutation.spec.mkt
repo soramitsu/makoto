@@ -1,0 +1,106 @@
+use ml_error::Error;
+use ml_infer::{Options, Test};
+use ml_infer_statistic::{PairStatistic, Statistic, TwoSampleStatistic};
+use ml_random::Rng;
+
+/// Permutation tests: how often a statistic is as extreme as the one of the data when the data are
+/// rearranged in a way that would change nothing under the hypothesis.
+///
+/// - When the number of arrangements is at most `permutations`, all of them are visited and the
+///   probability is exact, `extreme / arrangements`. The data are one of the arrangements. Equal
+///   values count as different, which changes no share. `Method::Exact` visits all in any case, and
+///   gives `Error::Limit` for more than 2^26. `Method::Asymptotic` never does.
+/// - Otherwise `permutations` random arrangements are drawn and the probability is
+///   `(extreme + 1) / (permutations + 1)`, which is never 0 and keeps the level of the test
+///   (Phipson and Smyth, 2010). Its standard error is about `sqrt(p (1 - p) / permutations)`.
+/// - `Greater` counts the arrangements whose statistic is at least that of the data, `Less` those
+///   where it is at most that, and `TwoSided` those where it is at least as far from 0. So a
+///   two-sided test needs a statistic with the value 0 under the hypothesis, such as a difference
+///   or a correlation. Rounding may separate equal statistics, so a difference up to 2^-40 of
+///   the statistic of the data does not count.
+/// - An arrangement for which the statistic is a NaN counts as extreme.
+///
+/// `test.statistic` and `test.estimate` are the statistic of the data, and `test.reference` is
+/// `Exact` or `Simulated`. There is no interval. `o.level` and `o.continuity` are ignored.
+#[derive(Copy)]
+pub struct Permuted {
+    pub test: Test,
+    /// How many arrangements were as extreme as the data.
+    pub extreme: u64,
+    /// How many arrangements were visited, or drawn at random.
+    pub arrangements: u64,
+}
+
+/// Whether two independent samples come from the same distribution: every division of all values
+/// into samples of these sizes is equally probable. At random, the places `i` up to the size of the
+/// first sample exchange their value in turn with the place `i + below(r, n - i)`, where `n` is the
+/// size of both. The values are not put back between arrangements. `o.null` is taken from the
+/// first sample beforehand.
+///
+/// `Error::Domain` for an empty sample, for NaN and infinities, and when the data have no value.
+/// `Error::Domain` also when random arrangements are needed and `permutations` is 0.
+pub fn permutation_two<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error>
+    uses alloc;
+
+/// Whether two variables are independent: every order of the second is equally probable. At
+/// random, the places `i` but the last exchange their value in turn with the place
+/// `i + below(r, n - i)`. `Error::Shape` when the lengths differ. `o.null` is ignored.
+pub fn permutation_pairs<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error>
+    uses alloc;
+
+/// Whether a distribution is symmetric about `o.null`, such as that of the differences of pairs:
+/// every choice of signs for the differences from it is equally probable. At random, a value
+/// changes its sign when its bit of `ml_random::next(r)` is set. The lowest bit belongs to the
+/// first of 64 values, and the next 64 values take another number.
+pub fn permutation_signs<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error>
+    uses alloc;
+
+/// The same without the missing values.
+pub fn permutation_two_present<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error>
+    uses alloc;
+
+pub fn permutation_pairs_present<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error>
+    uses alloc;
+
+pub fn permutation_signs_present<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error>
+    uses alloc;

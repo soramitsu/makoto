@@ -91,6 +91,9 @@ fn clause(out: &mut Writer, values: &[i64], json: bool) uses alloc {
 fn clauses(out: &mut Writer, c: &Network, json: bool) -> Option<()> uses alloc {
     if json { put(&mut out,b"[[1]"); }
     else { put(&mut out,b"1 0\n"); }
+    // A checked append compares the entire prefix. Build a small group
+    // of gates separately so each literal only checks a bounded prefix.
+    let mut batch = writer();
     for i in 0usize..c.records.len() {
         let r = c.records[i];
         let a = r[0] as% i64;
@@ -104,18 +107,22 @@ fn clauses(out: &mut Writer, c: &Network, json: bool) -> Option<()> uses alloc {
             let first = [a,nv];
             let second = [b,nv];
             let last = [na,nb,v];
-            clause(&mut out,&first,json);
-            clause(&mut out,&second,json);
-            clause(&mut out,&last,json);
+            clause(&mut batch,&first,json);
+            clause(&mut batch,&second,json);
+            clause(&mut batch,&last,json);
         } else {
             let low = [a,b,nv];
             let high = [na,nb,nv];
             let left = [a,nb,v];
             let right = [na,b,v];
-            clause(&mut out,&low,json);
-            clause(&mut out,&high,json);
-            clause(&mut out,&left,json);
-            clause(&mut out,&right,json);
+            clause(&mut batch,&low,json);
+            clause(&mut batch,&high,json);
+            clause(&mut batch,&left,json);
+            clause(&mut batch,&right,json);
+        }
+        if i%32 == 31 || i+1 == c.records.len() {
+            let chunk = std::byte_writer::take(&mut batch)?;
+            put(&mut out,&chunk);
         }
     }
     if json { put(&mut out,b"]"); }

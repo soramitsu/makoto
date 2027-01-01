@@ -1,0 +1,298 @@
+// Write native pointwise limits and every predictor and response. An
+// independent program reconstructs both the data and the coverage counts.
+mod ml_check;
+mod ml_model_enclosure;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_matrix;
+mod ml_model_additive;
+mod ml_model_choice;
+mod ml_model_family;
+mod ml_model_firth;
+mod ml_model_terms;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_model_enclosure::{enclosing, logit};
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_exp::exp;
+use ml_matrix::{Matrix, from_vec};
+use ml_model_choice::Band;
+use ml_model_family::Family;
+use ml_model_terms::{Grid, Part};
+use ml_random::seeded;
+use ml_vec::{filled, push};
+
+fn vector(xs: &[f64])
+    uses io
+{
+    for i in 0..xs.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(xs[i]));
+    }
+}
+
+fn band(b: &Band)
+    uses io
+{
+    vector(&b.low);
+    vector(&b.high);
+    println();
+}
+
+fn alternate(parts: &[Part], x: &Matrix, y: &[f64], xs: &[f64]) -> Result<(), Error>
+    uses alloc, io
+{
+    let grid = Grid { segments: ml_model_firth::segments(x.rows), sides: 2, degree: 3, order: 2 };
+    let f = ml_model_firth::fit(&parts, &x, &y, &grid)?;
+    let b = ml_model_firth::curve(&f, 2, &xs, 0.95, false)?;
+    print_str("firth");
+    band(&b);
+    Ok(())
+}
+
+fn original(parts: &[Part], x: &Matrix, y: &[f64], xs: &[f64]) -> Result<(), Error>
+    uses alloc, io
+{
+    let o = ml_model_additive::defaults(Family::Binomial);
+    let none: [f64; 0] = [];
+    let f = ml_model_additive::fit(&parts, &x, &y, &none, &none, &none, &o)?;
+    let b = ml_model_additive::curve(&f, 2, &xs, 0.95, false)?;
+    print_str("default ");
+    print_uint(if f.statistics.settled { 1 } else { 0 });
+    print_str(" ");
+    print_uint(if f.statistics.converged { 1 } else { 0 });
+    print_str(" ");
+    print_uint(if f.penalties.len() == 3 && f.penalties[1] == ml_real::INFINITY { 1 } else { 0 });
+    band(&b);
+    Ok(())
+}
+
+fn refused(e: Error)
+    uses io
+{
+    print_str("refused ");
+    print_uint(ml_error::status(e) as% u64);
+    println();
+}
+
+// Give a failed comparison its own refusal and report each component
+// independently. Never replace the comparison with a surviving fit.
+fn comparison(parts: &[Part], x: &Matrix, y: &[f64], xs: &[f64])
+    uses alloc, io
+{
+    match logit(&parts, &x, &y, 2, &xs, 0.95) {
+        Ok(ans) => {
+            print_str("default ");
+            print_uint(if ans.settled { 1 } else { 0 });
+            print_str(" ");
+            print_uint(if ans.converged { 1 } else { 0 });
+            print_str(" ");
+            print_uint(
+                if ans.penalties.len() == 3 && ans.penalties[1] == ml_real::INFINITY {
+                    1
+                } else {
+                    0
+                },
+            );
+            band(&ans.smooth);
+            print_str("firth");
+            band(&ans.fixed);
+            print_str("combined");
+            vector(&ans.limits.low);
+            vector(&ans.limits.high);
+            println();
+        }
+        Err(e) => {
+            match original(&parts, &x, &y, &xs) {
+                Ok(_) => {}
+                Err(a) => {
+                    refused(a);
+                }
+            }
+            match alternate(&parts, &x, &y, &xs) {
+                Ok(_) => {}
+                Err(b) => {
+                    refused(b);
+                }
+            }
+            refused(e);
+        }
+    }
+}
+
+fn one(m: f64, l: f64, h: f64, z: f64) -> Result<Band, Error>
+    uses alloc
+{
+    Ok(Band { values: filled(1, m)?, low: filled(1, l)?, high: filled(1, h)?, factor: z })
+}
+
+fn invalid(a: &Band, b: &Band) -> bool
+    uses alloc
+{
+    match enclosing(&a, &b) {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn controls(r: &mut Report) -> Result<(), Error>
+    uses alloc, io
+{
+    let a = one(1.0, 0.0, 2.0, 1.0)?;
+    let bad = one(2.0, 3.0, 4.0, 1.0)?;
+    r.expect("estimate below interval", invalid(&a, &bad));
+    let bad = one(5.0, 3.0, 4.0, 1.0)?;
+    r.expect("estimate above interval", invalid(&bad, &a));
+    let bad = one(2.0, 2.0, 1.0, 1.0)?;
+    r.expect("reversed limits", invalid(&a, &bad));
+    let bad = one(2.0, 1.0, ml_real::INFINITY, 1.0)?;
+    r.expect("nonfinite limit", invalid(&a, &bad));
+    let bad = one(ml_real::NAN, 0.0, 2.0, 1.0)?;
+    r.expect("nonfinite estimate", invalid(&a, &bad));
+    let bad = one(2.0, 1.0, 3.0, ml_real::NAN)?;
+    r.expect("nonfinite factor", invalid(&bad, &a));
+    let bad = one(2.0, 1.0, 3.0, 0.0)?;
+    r.expect("zero factor", invalid(&bad, &a));
+    let short = Band {
+        values: filled(1, 0.0)?,
+        low: vec_new(),
+        high: filled(1, 1.0)?,
+        factor: 1.0,
+    };
+    r.expect(
+        "missing lower",
+        match enclosing(&a, &short) {
+            Err(Error::Shape) => true,
+            _ => false,
+        },
+    );
+    let empty = Band { values: vec_new(), low: vec_new(), high: vec_new(), factor: 1.0 };
+    r.expect(
+        "different lengths",
+        match enclosing(&a, &empty) {
+            Err(Error::Shape) => true,
+            _ => false,
+        },
+    );
+    let none = enclosing(&empty, &empty)?;
+    r.expect("no points", none.low.len() == 0 && none.high.len() == 0);
+    let x = from_vec(filled(4, 0.0)?, 4, 1)?;
+    let y = [1.0, 1.0, 0.0, 0.0];
+    let parts = [Part::Line(0)];
+    let xs = [0.0];
+    r.expect(
+        "invalid nominal level",
+        match logit(&parts, &x, &y, 0, &xs, 1.0) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    for i in 0..5usize {
+        for j in 0..5usize {
+            for m in 0..3usize {
+                for n in 0..3usize {
+                    let u = (i as% f64) - 2.0;
+                    let v = (j as% f64) - 2.0;
+                    let left = one(u, u - (m as% f64), u + (m as% f64), 1.0)?;
+                    let right = one(v, v - (n as% f64), v + (n as% f64), 1.0)?;
+                    let first = enclosing(&left, &right)?;
+                    let second = enclosing(&right, &left)?;
+                    print_str("pair");
+                    vector(&first.low);
+                    vector(&first.high);
+                    vector(&second.low);
+                    vector(&second.high);
+                    println();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn study(n: usize, runs: usize, slope: f64, offset: f64, seed: u64) -> Result<(), Error>
+    uses alloc, io
+{
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2), Part::Curve(3)];
+    let mut g = seeded(seed);
+    for k in 0..runs {
+        let mut data: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        let mut xs: Vec<f64> = vec_new();
+        for _i in 0..n {
+            let a = uniform(&mut g);
+            let b = uniform(&mut g);
+            let c = uniform(&mut g);
+            let d = uniform(&mut g);
+            let s = uniform(&mut g);
+            let rise = 2.0 / (1.0 + exp(-(c - 0.5) * slope)) - 1.0;
+            let u = a + 6.0 * (b - 0.5) * (b - 0.5) + rise - offset;
+            push(&mut data, a)?;
+            push(&mut data, b)?;
+            push(&mut data, c)?;
+            push(&mut data, d)?;
+            push(&mut xs, c)?;
+            push(&mut y, if s < 1.0 / (1.0 + exp(-u)) { 1.0 } else { 0.0 })?;
+        }
+        print_uint(seed);
+        print_str(" ");
+        print_uint(k as% u64);
+        vector(&data);
+        vector(&y);
+        println();
+        let x = from_vec(data, n, 4)?;
+        comparison(&parts, &x, &y, &xs);
+    }
+    Ok(())
+}
+
+fn holdout() -> Result<(), Error>
+    uses alloc, io
+{
+    study(200, 120, 8.0, 0.5, 20270211)?;
+    study(200, 120, 16.0, 0.5, 20270212)?;
+    study(200, 120, 32.0, 0.5, 20270213)?;
+    study(200, 120, 16.0, 2.5, 20270214)?;
+    study(1000, 120, 8.0, 0.5, 20270215)?;
+    study(1000, 120, 16.0, 0.5, 20270216)?;
+    study(1000, 120, 32.0, 0.5, 20270217)?;
+    study(1000, 120, 16.0, 2.5, 20270218)?;
+    Ok(())
+}
+
+fn cases(r: &mut Report, full: bool) -> Result<(), Error>
+    uses alloc, io
+{
+    controls(&mut r)?;
+    if full {
+        study(200, 4, 16.0, 0.5, 5)?;
+        study(1000, 2, 16.0, 0.5, 6)?;
+    }
+    Ok(())
+}
+
+fn main() -> u8
+    uses alloc, io, env
+{
+    let mut arg = [0u8; 4096];
+    let count = os_arg(1, &mut arg);
+    if count == 1 && arg[0] == 49 {
+        return match holdout() {
+            Ok(_) => 0,
+            Err(fault) => ml_error::status(fault),
+        };
+    }
+    if count != -2 && !(count > 0 && arg[0] == 47) {
+        return 2;
+    }
+    let mut r = Report::new();
+    let done = cases(&mut r, count > 0);
+    match done {
+        Ok(_) => r.finish(),
+        Err(fault) => ml_error::status(fault),
+    }
+}

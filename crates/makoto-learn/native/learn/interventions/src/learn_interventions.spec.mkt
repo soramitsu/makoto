@@ -1,0 +1,210 @@
+//! Isolate anonymous input fields by changing full records.
+
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// Labels one complete record. This is the `impl FnMut(&[u64]) -> Result<u64, String>` that the
+/// Rust learners take. The method may use the console, so that a teacher in another process can
+/// be asked through standard input and output.
+pub trait Teacher {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// What a learner does around each call to its teacher: keep to a budget, record the answers, or
+/// compare them with an earlier run. In the Rust crate a closure around the teacher did this.
+pub trait Monitor {
+    /// Before the call. A failure prevents it.
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+    /// After the call. The result is the answer that the learner works with.
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// The most additional teacher queries of one learning run.
+pub const QUERIES: usize = 65536;
+
+/// The largest value of a word of `width` bits, for widths 1 to 64. Any other width gives 0.
+pub fn limit(width: u32) -> u64
+    ensures width == 0 || width > 64 ==> result == 0
+    ensures width == 64 ==> result == u64::MAX;
+
+example limit(64) == u64::MAX;
+example limit(64) != 1;
+
+/// The learner that asks. Each has its own words for the same refusals.
+#[derive(Copy)]
+pub enum Learner {
+    Program,
+    Memory,
+    Representation,
+}
+
+/// One question to the teacher, with the monitor around it.
+pub fn ask<T: Teacher, M: Monitor>(teacher: &mut T, monitor: &mut M, row: &[u64]) -> Result<
+    i128,
+    Failure,
+>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example ask(
+    Always { answer: 4 } => Always { answer: 4 },
+    Count { calls: 0 } => Count { calls: 1 },
+    [1],
+) == Ok(4);
+example ask(
+    Always { answer: 4 } => Always { answer: 4 },
+    Count { calls: 0 } => Count { calls: 1 },
+    [1],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Whether the observations are complete: at least two rows, a label for each, rows of one
+/// length, widths from 1 to 64 for the fields and the answer, and no value that exceeds its
+/// width.
+pub fn sound(rows: &[Vec<u64>], widths: &[u32], labels: &[u64], output: u32) -> bool
+    ensures result ==> rows.len() >= 2 && rows.len() == labels.len() && widths.len() > 0
+    ensures result ==> 1 <= output && output <= 64;
+
+example sound([[1], [0]], [1], [1, 0], 1) == true;
+example sound([[1]], [1], [1], 1) != true;
+
+/// A teacher that repeats recorded answers in order, and refuses the first question without one.
+pub struct Tape {
+    pub answers: Vec<u64>,
+    /// The number of answers given.
+    pub at: usize,
+    pub learner: Learner,
+}
+
+example Tape::answer(
+    Tape { answers: [5, 6], at: 1, learner: Learner::Memory } => Tape {
+        answers: [5, 6],
+        at: 2,
+        learner: Learner::Memory,
+    },
+    [1],
+) == Ok(6);
+example Tape::answer(
+    Tape { answers: [5], at: 1, learner: Learner::Memory } => Tape {
+        answers: [5],
+        at: 1,
+        learner: Learner::Memory,
+    },
+    [1],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// A teacher with one answer for every record.
+pub struct Always {
+    pub answer: u64,
+}
+
+example Always::answer(Always { answer: 5 } => Always { answer: 5 }, [1]) == Ok(5);
+example Always::answer(Always { answer: 5 } => Always { answer: 5 }, [1]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Counts the questions and passes every answer on.
+pub struct Count {
+    pub calls: u64,
+}
+
+example Count::before(Count { calls: 1 } => Count { calls: 2 }) == Ok(());
+example Count::before(Count { calls: 1 } => Count { calls: 2 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Count::after(Count { calls: 2 } => Count { calls: 2 }, [1], 5) == Ok(5);
+example Count::after(Count { calls: 2 } => Count { calls: 2 }, [1], 5) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Records every answer. It refuses a question once `QUERIES` answers are recorded, and an
+/// answer above `most`.
+pub struct Log {
+    pub answers: Vec<u64>,
+    pub most: u64,
+    pub learner: Learner,
+}
+
+example Log::before(
+    Log { answers: [], most: 9, learner: Learner::Memory } => Log {
+        answers: [],
+        most: 9,
+        learner: Learner::Memory,
+    },
+) == Ok(());
+example Log::before(
+    Log { answers: [], most: 9, learner: Learner::Memory } => Log {
+        answers: [],
+        most: 9,
+        learner: Learner::Memory,
+    },
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example Log::after(
+    Log { answers: [], most: 9, learner: Learner::Memory } => Log {
+        answers: [4],
+        most: 9,
+        learner: Learner::Memory,
+    },
+    [1],
+    4,
+) == Ok(4);
+example Log::after(
+    Log { answers: [], most: 9, learner: Learner::Memory } => Log {
+        answers: [],
+        most: 9,
+        learner: Learner::Memory,
+    },
+    [1],
+    4,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The fields that the labels depend on, in increasing order. `rows` are complete records of
+/// one length, `labels` are their answers and `origin` is the answer for the record of zeros.
+///
+/// Compare each observed row with the same row projected onto the fields known so far. Bisect
+/// any discrepancy to find two records differing in exactly one causal field. No ranking, top-k
+/// or field names are involved.
+///
+/// Both learners that replay their questions call this twice and compare the results, so its
+/// questions depend on the arguments and the answers only.
+pub fn support<T: Teacher, M: Monitor>(
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    origin: i128,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Vec<usize>, Failure>
+    uses io, alloc
+    ensures rows.len() == 0 || rows.len() != labels.len() ==> is_err(result);
+
+example support(
+    [[4]],
+    [4],
+    0,
+    Always { answer: 4 } => Always { answer: 4 },
+    Count { calls: 0 } => Count { calls: 0 },
+) == Ok([0]);
+example support(
+    [[4]],
+    [],
+    0,
+    Always { answer: 4 } => Always { answer: 4 },
+    Count { calls: 0 } => Count { calls: 0 },
+) != Ok([]);

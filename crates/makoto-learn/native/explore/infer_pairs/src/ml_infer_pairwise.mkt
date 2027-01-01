@@ -1,0 +1,223 @@
+use ml_infer::{Effect, Kind, Reference, Test, blank, check_options, left_out};
+use ml_infer_groups::{About, Grouped, grouped, parts, spreads};
+use ml_infer_mann_whitney::mann_whitney;
+use ml_infer_pairs::{adjust, codes_used};
+use ml_infer_spread::{Spread, put_interval};
+use ml_infer_t::{pooled, welch};
+use ml_infer_tail::{put, student};
+use ml_real::{NAN, power_of_two};
+use ml_stats_sums::{difference, number, plain};
+use ml_student::sf_quantile;
+use ml_sum::{Pair, pair_div, pair_mul, pair_sqrt};
+use ml_vec::push;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+fn name(codes: &[usize], i: usize) -> usize {
+    if i < codes.len() { codes[i] } else { 0 }
+}
+
+/// Which test is made of the values of a pair.
+#[derive(Copy)]
+enum Two {
+    Pooled,
+    Welch,
+    MannWhitney,
+}
+
+fn made(xs: &[f64], ys: &[f64], which: Two, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    match which {
+        Two::Pooled => pooled(&xs, &ys, o),
+        Two::Welch => welch(&xs, &ys, o),
+        Two::MannWhitney => mann_whitney(&xs, &ys, o),
+    }
+}
+
+/// The test of the groups `i` and `j` alone.
+fn of_two(g: &Grouped, i: usize, j: usize, which: Two, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    if i >= g.starts.len() || j >= g.starts.len() {
+        return Err(Error::Domain);
+    }
+    if i + 1 >= g.starts.len() || j + 1 >= g.starts.len() {
+        return Err(Error::Domain);
+    }
+    let a = g.starts[i];
+    let b = g.starts[i + 1];
+    let c = g.starts[j];
+    let d = g.starts[j + 1];
+    if a > b || b > g.values.len() || c > d || d > g.values.len() {
+        return Err(Error::Domain);
+    }
+    let mut r = made(&g.values[a..b], &g.values[c..d], which, o)?;
+    r.groups = g.groups;
+    r.missing = g.missing;
+    Ok(r)
+}
+
+fn each(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    which: Two,
+    o: Options,
+    how: Adjustment,
+    gaps: bool,
+) -> Result<Vec<Comparison>, Error>
+    uses alloc
+{
+    let g = grouped(&codes, levels, &ys, gaps)?;
+    if g.groups < 2 {
+        return Err(Error::Domain);
+    }
+    let names = codes_used(&codes, levels, &ys)?;
+    let mut out: Vec<Comparison> = vec_new();
+    for i in 0..g.groups {
+        for j in 0..g.groups {
+            if i < j {
+                let t = of_two(&g, i, j, which, o)?;
+                push(
+                    &mut out,
+                    Comparison {
+                        one: name(&names, i),
+                        other: name(&names, j),
+                        test: t,
+                        adjusted: NAN,
+                    },
+                )?;
+            }
+        }
+    }
+    adjust(&mut out, how)?;
+    Ok(out)
+}
+
+/// The comparison of two groups with the variance of all.
+fn shared(s: Spread, t: Spread, variance: Pair, df: Pair, g: &Grouped, o: Options) -> Test {
+    let share = pair_div(number(s.size +% t.size), pair_mul(number(s.size), number(t.size)));
+    let squared = pair_mul(variance, share);
+    let centre = difference(s.mean, t.mean);
+    let d = difference(centre, plain(o.null * power_of_two(0 -% g.exponent)));
+    let error = pair_sqrt(squared);
+    let mut r = blank(Kind::CommonVarianceT, o);
+    r.reference = Reference::Student;
+    r.statistic = sum_of(pair_div(d, error)) + 0.0;
+    r.df = df.hi;
+    r.effect = sum_of(pair_div(d, pair_sqrt(variance))) + 0.0;
+    r.effect_kind = Effect::CohenD;
+    put(&mut r, student(d, squared, df, o.alternative));
+    let q = sf_quantile(left_out(o), df.hi);
+    put_interval(&mut r, o, centre, pair_mul(error, plain(q)), g.exponent);
+    r.first = s.size;
+    r.second = t.size;
+    r.groups = g.groups;
+    r.missing = g.missing;
+    r
+}
+
+fn with_all(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    o: Options,
+    how: Adjustment,
+    gaps: bool,
+) -> Result<Vec<Comparison>, Error>
+    uses alloc
+{
+    check_options(o)?;
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    let p = parts(&s);
+    let k = s.len();
+    if k < 2 || p.used <= k || !(p.within.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let names = codes_used(&codes, levels, &ys)?;
+    let df = number(p.used -% k);
+    let variance = pair_div(p.within, df);
+    let mut out: Vec<Comparison> = vec_new();
+    for i in 0..k {
+        for j in 0..k {
+            if i < j && i < s.len() && j < s.len() {
+                let t = shared(s[i], s[j], variance, df, &g, o);
+                push(
+                    &mut out,
+                    Comparison {
+                        one: name(&names, i),
+                        other: name(&names, j),
+                        test: t,
+                        adjusted: NAN,
+                    },
+                )?;
+            }
+        }
+    }
+    adjust(&mut out, how)?;
+    Ok(out)
+}
+
+fn t_tests(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    from: Variance,
+    o: Options,
+    how: Adjustment,
+    gaps: bool,
+) -> Result<Vec<Comparison>, Error>
+    uses alloc
+{
+    match from {
+        Variance::OfAll => with_all(&codes, levels, &ys, o, how, gaps),
+        Variance::OfPair => each(&codes, levels, &ys, Two::Pooled, o, how, gaps),
+        Variance::Each => each(&codes, levels, &ys, Two::Welch, o, how, gaps),
+    }
+}
+
+pub fn pairwise_t(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    from: Variance,
+    o: Options,
+    how: Adjustment,
+) -> Result<Vec<Comparison>, Error> {
+    t_tests(&codes, levels, &ys, from, o, how, false)
+}
+
+pub fn pairwise_t_present(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    from: Variance,
+    o: Options,
+    how: Adjustment,
+) -> Result<Vec<Comparison>, Error> {
+    t_tests(&codes, levels, &ys, from, o, how, true)
+}
+
+pub fn pairwise_mann_whitney(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    o: Options,
+    how: Adjustment,
+) -> Result<Vec<Comparison>, Error> {
+    each(&codes, levels, &ys, Two::MannWhitney, o, how, false)
+}
+
+pub fn pairwise_mann_whitney_present(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    o: Options,
+    how: Adjustment,
+) -> Result<Vec<Comparison>, Error> {
+    each(&codes, levels, &ys, Two::MannWhitney, o, how, true)
+}

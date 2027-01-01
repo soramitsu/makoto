@@ -1,0 +1,84 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_model_columns::Choice;
+use ml_model_frame::{Frame, framed};
+
+/// Weighted least squares on a frame, with the last digits right.
+///
+/// The weighted design is factored as `Q R` by `ml_qr::factor`, and the dependent columns are
+/// found and left out as `ml_model_columns` describes. The coefficients `z` and the residuals
+/// `r` are then improved together. They solve `r + D A z = D b` and `(D A)^T r = 0`, where `D`
+/// holds the square roots of the weights. Both left-over parts are summed with twice the
+/// precision, and the factorization gives the correction (Björck). A step reduces the error by
+/// about `2^-53` times the condition number, so the two or three steps that are usual leave
+/// `z` and `r` with errors near one rounding, unless the condition number exceeds about 1e14.
+
+pub struct Solution {
+    /// The columns that were fitted, and those that are combinations of them.
+    pub choice: Choice,
+    /// Row `i` holds the factors that give the frame's column `choice.aliased[i]` from its kept
+    /// columns. A factor below the tolerance is 0.
+    pub aliases: Matrix,
+    /// The coefficients of the kept columns of the frame.
+    pub z: Vec<f64>,
+    /// The residuals of the frame times the square roots of the weights.
+    pub residuals: Vec<f64>,
+    /// `Q`, with a row for each observation and a column for each kept column.
+    pub q: Matrix,
+    /// The inverse of `R`. The inverse of `A^T W A` is this times its transpose.
+    pub root: Matrix,
+    /// The norms of the kept columns of `D A`.
+    pub norms: Vec<f64>,
+    /// The number of solutions with the factors. 1 would be the plain solution.
+    pub steps: usize,
+    /// Whether the last step was no larger than rounding.
+    pub settled: bool,
+    /// Whether the residuals are no larger than changes of 4 units in the last place of the
+    /// data would make them. They are then set to zero.
+    pub perfect: bool,
+}
+
+/// The parts of `s` belong to `m` observations and `k` kept columns.
+pub spec fn solves(s: Solution, m: int, k: int) -> bool {
+    s.choice.kept.len() == k
+        && s.z.len() == k
+        && s.norms.len() == k
+        && s.residuals.len() == m
+        && shaped(s.q, m, k)
+        && shaped(s.root, k, k)
+        && shaped(s.aliases, s.choice.aliased.len(), k)
+}
+
+/// Whether the parts of `s` fit together for `m` observations.
+pub fn is_solved(s: &Solution, m: usize) -> bool
+    ensures result == solves(s, m as int, s.choice.kept.len());
+
+/// Fit `f.b` with the columns of `f.a`. `tolerance` is that of
+/// `ml_model_columns::choose_among`.
+pub fn solve(f: &Frame, tolerance: f64) -> Result<Solution, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    ensures match result {
+        Ok(s) => solves(s, f.a.rows as int, s.choice.kept.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.choice.kept.len() <= f.a.rows && s.choice.kept.len() <= f.a.cols,
+        Err(_) => true,
+    };
+
+/// The factors of a table: `D A = Q R`, with the inverse of `R` in `root`.
+pub struct Orthogonal {
+    pub q: Matrix,
+    pub root: Matrix,
+}
+
+/// Factor the table `a` with its rows times `roots`. The columns must be independent, as those
+/// that `solve` keeps are.
+pub fn orthogonal(a: &Matrix, roots: &[f64]) -> Result<Orthogonal, Error>
+    uses alloc
+    ensures match result {
+        Ok(o) => shaped(o.q, a.rows as int, a.cols as int)
+            && shaped(o.root, a.cols as int, a.cols as int),
+        Err(_) => true,
+    };

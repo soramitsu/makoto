@@ -1,0 +1,283 @@
+use learn_minimize_big_envelope::Interval;
+use learn_minimize_big_shared::{Halt, SEED, Stop};
+use learn_minimize_big_table::Table;
+use learn_minimize_big_types::{Bound, Constant, Descent, Guidance, Objective, Observation};
+
+/// How a search that minimizes a guide uses it. Rust passes a closure over this state.
+pub struct Trial {
+    /// Every call goes to the guide instead of the objective.
+    pub on: bool,
+    /// The widest coordinate of the guide's domain, in bits.
+    pub limit: u64,
+    pub escaped: bool,
+    /// The guide did not apply to some input.
+    pub rejected: bool,
+    /// Where the guide was lowest, and its value there.
+    pub low: Option<BigInt>,
+    pub at: Vec<BigInt>,
+}
+
+/// The state of a search that uses the objective, for examples.
+pub spec fn untried() -> Trial {
+    Trial { on: false, limit: 0, escaped: false, rejected: false, low: None, at: [] }
+}
+
+/// The state of a search.
+pub struct Run {
+    pub bounds: Vec<Bound>,
+    pub budget: usize,
+    pub target: Option<BigInt>,
+    pub floor: Option<BigInt>,
+    /// Whether to consult the guide.
+    pub guide: bool,
+    pub prior: Vec<Observation>,
+    /// Coordinates with more than one legal value.
+    pub axes: Vec<usize>,
+    pub origin: Vec<BigInt>,
+    pub observations: Vec<Observation>,
+    /// The rows of `observations` and of `prior`.
+    pub seen: Table,
+    pub saved: Table,
+    pub waiting: usize,
+    pub reused: usize,
+    pub best: usize,
+    /// Bit lengths that limit the next coordinates.
+    pub widest: u64,
+    pub loudest: u64,
+    /// The first step on an axis where unit steps change nothing.
+    pub grain: BigInt,
+    /// The last point where moves along a ridge failed, and how often.
+    pub ridge_at: usize,
+    pub ridge_count: u32,
+    /// Distant points do not fit a curve before this many observations.
+    pub doubtful: usize,
+    /// The improvement from the last successful descent.
+    pub gain: Option<BigInt>,
+    pub rng: u64,
+    pub cursor: Vec<BigInt>,
+    pub guidance: Guidance,
+    /// Leaps that only a guide considers draw from their own stream, so a rejected guide leaves
+    /// the other choices as they were.
+    pub spare: u64,
+    /// Proposals in a row that did not improve the result as predicted.
+    pub doubt: usize,
+    pub trial: Trial,
+}
+
+/// A search over no coordinates that has measured its only input, for examples.
+pub spec fn idle() -> Run {
+    Run {
+        bounds: [],
+        budget: 1,
+        target: None,
+        floor: None,
+        guide: false,
+        prior: [],
+        axes: [],
+        origin: [],
+        observations: [Observation { input: [], value: 5, index: None }],
+        seen: Table { keys: [0], slots: [1, 0] },
+        saved: Table { keys: [], slots: [] },
+        waiting: 0,
+        reused: 0,
+        best: 0,
+        widest: 64,
+        loudest: 3,
+        grain: 1,
+        ridge_at: 0,
+        ridge_count: 0,
+        doubtful: 0,
+        gain: None,
+        rng: SEED,
+        cursor: [],
+        guidance: Guidance { evaluations: 0, start: None, proposals: 0, improvements: 0 },
+        spare: SEED,
+        doubt: 0,
+        trial: untried(),
+    }
+}
+
+/// `idle` with a wrong best observation, for examples of what cannot happen.
+pub spec fn astray() -> Run {
+    Run {
+        bounds: [],
+        budget: 1,
+        target: None,
+        floor: None,
+        guide: false,
+        prior: [],
+        axes: [],
+        origin: [],
+        observations: [Observation { input: [], value: 5, index: None }],
+        seen: Table { keys: [0], slots: [1, 0] },
+        saved: Table { keys: [], slots: [] },
+        waiting: 0,
+        reused: 0,
+        best: 1,
+        widest: 64,
+        loudest: 3,
+        grain: 1,
+        ridge_at: 0,
+        ridge_count: 0,
+        doubtful: 0,
+        gain: None,
+        rng: SEED,
+        cursor: [],
+        guidance: Guidance { evaluations: 0, start: None, proposals: 0, improvements: 0 },
+        spare: SEED,
+        doubt: 0,
+        trial: untried(),
+    }
+}
+
+/// A search over one coordinate that is always zero, after its only measurement, for examples.
+pub spec fn single() -> Run {
+    Run {
+        bounds: [(Some(0), Some(0))],
+        budget: 1,
+        target: None,
+        floor: None,
+        guide: false,
+        prior: [],
+        axes: [],
+        origin: [0],
+        observations: [Observation { input: [0], value: 5, index: None }],
+        seen: Table { keys: [0xd67411c5c06e57a5], slots: [0, 1] },
+        saved: Table { keys: [], slots: [] },
+        waiting: 0,
+        reused: 0,
+        best: 0,
+        widest: 64,
+        loudest: 3,
+        grain: 1,
+        ridge_at: 0,
+        ridge_count: 0,
+        doubtful: 0,
+        gain: None,
+        rng: SEED,
+        cursor: [],
+        guidance: Guidance { evaluations: 0, start: None, proposals: 0, improvements: 0 },
+        spare: SEED,
+        doubt: 0,
+        trial: untried(),
+    }
+}
+
+/// Failed predictions in a row after which a guide no longer proposes inputs.
+pub const PATIENCE: usize = 2;
+
+/// Coordinates beyond this many bits grow slowly.
+pub const WIDE_BITS: u64 = 65536;
+
+/// Whether `x` is an input within the bounds.
+pub fn inside(bounds: &[Bound], x: &[BigInt]) -> bool
+    ensures x.len() != bounds.len() ==> !result;
+
+example inside([(Some(1), None)], [1]) == true;
+example inside([(Some(1), None)], []) != true;
+
+/// The observation of the input `x`.
+pub fn known(r: &Run, x: &[BigInt]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < r.observations.len(),
+        None => true,
+    };
+
+example known(idle(), []) == Some(0);
+example known(idle(), []) != Some(1);
+
+/// The value of observation `i`.
+pub fn value(r: &Run, i: usize) -> Result<BigInt, Halt>
+    ensures i < r.observations.len() ==> result == Ok(r.observations[i].value);
+
+example value(idle(), 0) == Ok(5);
+example value(idle(), 0) != Ok(6);
+
+/// Coordinate `j` of observation `i`.
+pub fn coordinate(r: &Run, i: usize, j: usize) -> Result<BigInt, Halt>
+    ensures i >= r.observations.len() ==> is_err(result);
+
+example coordinate(single(), 0, 0) == Ok(0);
+example coordinate(single(), 1, 0) != Ok(0);
+
+/// The input of observation `i`.
+pub fn input(r: &Run, i: usize) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+    ensures match result {
+        Ok(x) => i < r.observations.len() && x.len() == r.observations[i].input.len(),
+        Err(_) => true,
+    };
+
+example input(idle(), 0) == Ok([]);
+example input(idle(), 0) != Ok([5]);
+
+/// Bits allowed in the next coordinate. Prevents an objective without a minimum from turning a
+/// small budget into unlimited memory use.
+pub fn reach(r: &Run) -> u64
+    ensures r.widest <= 0xffffffffffff ==> result >= r.widest;
+
+example reach(idle()) == 128;
+example reach(idle()) != 3;
+
+/// Legal values of coordinate `j` under the bounds and the growth limit.
+pub fn range(r: &Run, j: usize) -> Result<Interval, Halt>
+    ensures j >= r.bounds.len() ==> is_err(result);
+
+example range(single(), 0) == Ok(Interval { lo: 0, hi: 0 });
+example range(idle(), 0) != Ok(Interval { lo: 0, hi: 0 });
+
+/// Move `x` into the legal range.
+pub fn admit(r: &Run, x: &mut Vec<BigInt>) -> Result<(), Halt>
+    ensures x.len() == old(x).len();
+
+example admit(idle(), [] => []) == Ok(());
+example admit(idle(), [] => [1]) != Ok(());
+
+/// The observation at `x`, which lies within the bounds. Only an input that has never been
+/// measured uses the budget.
+pub fn probe<O: Objective>(r: &mut Run, o: &mut O, x: Vec<BigInt>) -> Result<usize, Halt>
+    uses io, alloc
+    ensures match result {
+        Ok(i) => i < r.observations.len(),
+        Err(_) => true,
+    };
+
+example probe(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) == Ok(0);
+example probe(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) != Ok(1);
+
+/// The guide's value at `x`.
+pub fn consult<O: Objective>(r: &mut Run, o: &mut O, x: &[BigInt]) -> Option<BigInt>
+    uses io, alloc
+    ensures !old(r).guide ==> result == None;
+
+example consult(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) == None;
+example consult(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) != Some(5);
+
+/// Measure a point that the guide prefers.
+pub fn suggest<O: Objective>(r: &mut Run, o: &mut O, x: Vec<BigInt>) -> Result<usize, Halt>
+    uses io, alloc
+    ensures match result {
+        Ok(i) => i < r.observations.len(),
+        Err(_) => true,
+    };
+
+example suggest(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) == Ok(0);
+example suggest(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, []) != Ok(1);
+
+/// The next unmeasured point of a finite box in odometer order. The cursor advances once per
+/// measured input and never materializes the product.
+pub fn next_unseen(r: &mut Run) -> Result<Option<Vec<BigInt>>, Halt>
+    uses alloc
+    ensures r.best == old(r).best;
+
+example next_unseen(idle() => idle()) == Ok(None);
+example next_unseen(idle() => astray()) != Ok(None);
+
+/// Count the improvements that at least doubled the distance to the start along an axis whose
+/// farthest measured point is also the best one.
+pub fn descent(r: &Run) -> Result<Option<Descent>, Halt>
+    uses alloc
+    ensures r.axes.len() == 0 && is_ok(result) ==> result == Ok(None);
+
+example descent(idle()) == Ok(None);
+example descent(idle()) != Ok(Some(Descent { steps: 4, axes: [0] }));

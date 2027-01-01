@@ -1,0 +1,272 @@
+use ml_geometry::Rect;
+use ml_real::{clamp, from_order_key, max, min, order_key};
+use ml_sort::sort;
+use ml_space_bins::{bins, column, entry, row};
+use ml_space_facet::{Facet, corner_at, depth, facet_at};
+use ml_vec::{filled, push};
+
+pub fn screen(o: &Order) -> Result<Screen, Error> {
+    let mut boxes: Vec<Rect> = vec_new();
+    for i in 0..o.facets.all.len() {
+        let mut r = o.facets.all[i].bounds;
+        if o.facets.all[i].count == 0 {
+            r = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+        }
+        push(&mut boxes, r)?;
+    }
+    let n = boxes.len();
+    let mut ranks = filled(n, 0usize)?;
+    rank_all(&mut ranks, &o.turns);
+    Ok(Screen { bins: bins(&boxes)?, ranks: ranks, met: filled(n, 0usize)?, search: 0 })
+}
+
+fn rank_all(ranks: &mut [usize], turns: &[usize]) {
+    for i in 0..turns.len() {
+        let k = turns[i];
+        if k < ranks.len() {
+            ranks[k] = i;
+        }
+    }
+}
+
+/// How far outside a facet a point still counts as covered, in points. It closes the joints between
+/// neighbours, whose sides are rounded.
+const JOINT: f64 = 1e-7;
+
+/// How far a point lies inside side `i` of a facet, times the length of the side, with the joint added.
+fn within(corners: &[Place], f: &Facet, i: usize, x: f64, y: f64) -> f64 {
+    let next: usize = if i +% 1 < f.count { i +% 1 } else { 0 };
+    let p = corner_at(&corners, f.first +% i);
+    let q = corner_at(&corners, f.first +% next);
+    let dx = q.x - p.x;
+    let dy = q.y - p.y;
+    let d = dx * (y - p.y) - dy * (x - p.x);
+    (if f.area > 0.0 { d } else { 0.0 - d }) + JOINT * (f64_abs(dx) + f64_abs(dy))
+}
+
+fn covers(corners: &[Place], f: &Facet, x: f64, y: f64) -> bool {
+    if f.count == 0 {
+        return false;
+    }
+    for i in 0..f.count {
+        if within(&corners, &f, i, x, y) < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sight(o: &Order, s: &Screen, p: Place, lift: f64) -> Sight {
+    let mut out = Sight { hidden: false, slot: o.turns.len() };
+    let k: usize = row(&s.bins, p.y) *% s.bins.wide +% column(&s.bins, p.x);
+    let from = entry(&s.bins.starts, k);
+    let to = entry(&s.bins.starts, k +% 1);
+    if from > to {
+        return out;
+    }
+    for i in from..to {
+        let n = entry(&s.bins.items, i);
+        let f = facet_at(&o.facets.all, n);
+        if depth(&f, p.x, p.y) > p.z + lift && covers(&o.facets.corners, &f, p.x, p.y) {
+            let rank = entry(&s.ranks, n);
+            if rank < out.slot {
+                out.slot = rank;
+            }
+            out.hidden = out.hidden || !f.clear;
+        }
+    }
+    out
+}
+
+/// The part of a segment that one facet is in front of.
+#[derive(Copy)]
+struct Shade {
+    from: f64,
+    to: f64,
+    rank: usize,
+    clear: bool,
+}
+
+/// Where a value that changes evenly from `a` at `from` 0 to `b` at 1 is not negative.
+fn kept(s: Shade, a: f64, b: f64) -> Shade {
+    let mut out = s;
+    if a < 0.0 && b < 0.0 {
+        out.to = -1.0;
+        return out;
+    }
+    if a < 0.0 {
+        out.from = max(out.from, a / (a - b));
+    }
+    if b < 0.0 {
+        out.to = min(out.to, a / (a - b));
+    }
+    out
+}
+
+/// The part of the segment that facet `n` hides, or shines through on.
+fn shaded(o: &Order, n: usize, rank: usize, a: Place, b: Place, lift: f64) -> Option<Shade> {
+    let f = facet_at(&o.facets.all, n);
+    let mut out = Shade { from: 0.0, to: 1.0, rank: rank, clear: f.clear };
+    if f.count == 0 {
+        return None;
+    }
+    let da = depth(&f, a.x, a.y) - a.z - lift;
+    let db = depth(&f, b.x, b.y) - b.z - lift;
+    out = kept(out, da, db);
+    if !(out.from < out.to) {
+        return None;
+    }
+    for i in 0..f.count {
+        let p = within(&o.facets.corners, &f, i, a.x, a.y);
+        let q = within(&o.facets.corners, &f, i, b.x, b.y);
+        out = kept(out, p, q);
+        if !(out.from < out.to) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The shades of all facets on a segment.
+fn shades(o: &Order, s: &mut Screen, a: Place, b: Place, lift: f64) -> Result<Vec<Shade>, Error>
+    uses alloc
+{
+    let mut out: Vec<Shade> = vec_new();
+    s.search = s.search +% 1;
+    let now = s.search;
+    let low = min(a.y, b.y);
+    let high = max(a.y, b.y);
+    let first = row(&s.bins, low);
+    let last = row(&s.bins, high);
+    if first > last || last >= 100000000 {
+        return Ok(out);
+    }
+    for i in first..last + 1 {
+        // The columns that the segment meets in this row of squares, with a little room.
+        let step = s.bins.step;
+        let under = s.bins.bottom + (i as% f64 - 0.01) * step;
+        let over = under + 1.02 * step;
+        let mut p = a.x;
+        let mut q = b.x;
+        if f64_abs(b.y - a.y) > step {
+            let t = clamp((under - a.y) / (b.y - a.y), 0.0, 1.0);
+            let u = clamp((over - a.y) / (b.y - a.y), 0.0, 1.0);
+            p = a.x + t * (b.x - a.x);
+            q = a.x + u * (b.x - a.x);
+        }
+        let from = column(&s.bins, min(p, q) - 0.01 * step);
+        let to = column(&s.bins, max(p, q) + 0.01 * step);
+        if from <= to && to < 100000000 {
+            for j in from..to + 1 {
+                let k: usize = i *% s.bins.wide +% j;
+                shade_square(&o, &mut s, k, now, a, b, lift, &mut out)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn shade_square(
+    o: &Order,
+    s: &mut Screen,
+    k: usize,
+    now: usize,
+    a: Place,
+    b: Place,
+    lift: f64,
+    out: &mut Vec<Shade>,
+) -> Result<(), Error>
+    uses alloc
+{
+    let from = entry(&s.bins.starts, k);
+    let to = entry(&s.bins.starts, k +% 1);
+    if from > to {
+        return Ok(());
+    }
+    for i in from..to {
+        let n = entry(&s.bins.items, i);
+        if n < s.met.len() && entry(&s.met, n) != now {
+            mark(&mut s.met, n, now);
+            let found = shaded(&o, n, entry(&s.ranks, n), a, b, lift);
+            if let Some(x) = found {
+                push(&mut out, x)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark(met: &mut [usize], n: usize, now: usize) {
+    if n < met.len() {
+        met[n] = now;
+    }
+}
+
+/// How the middle of a stretch without a change is seen.
+fn seen_at(all: &[Shade], t: f64, count: usize) -> Sight {
+    let mut out = Sight { hidden: false, slot: count };
+    for i in 0..all.len() {
+        if all[i].from <= t && t <= all[i].to {
+            if all[i].rank < out.slot {
+                out.slot = all[i].rank;
+            }
+            out.hidden = out.hidden || !all[i].clear;
+        }
+    }
+    out
+}
+
+/// The ends of all shades in rising order, with 0 before and 1 after them.
+fn ends(all: &[Shade]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    push(&mut keys, order_key(0.0))?;
+    push(&mut keys, order_key(1.0))?;
+    for i in 0..all.len() {
+        push(&mut keys, order_key(max(all[i].from, 0.0)))?;
+        push(&mut keys, order_key(min(all[i].to, 1.0)))?;
+    }
+    sort(&mut keys)?;
+    Ok(keys)
+}
+
+fn key_at(keys: &[i64], i: usize) -> i64 {
+    if i < keys.len() { keys[i] } else { 0 }
+}
+
+pub fn stretches(o: &Order, s: &mut Screen, a: Place, b: Place, lift: f64) -> Result<
+    Vec<Stretch>,
+    Error,
+> {
+    let all = shades(&o, &mut s, a, b, lift)?;
+    let long = max(f64_abs(b.x - a.x), f64_abs(b.y - a.y));
+    let keys = ends(&all)?;
+    let count = o.turns.len();
+    let mut out: Vec<Stretch> = vec_new();
+    let mut open = Stretch { from: 0.0, to: 0.0, hidden: false, slot: count };
+    let mut begun = false;
+    for i in 0..keys.len() {
+        let t = from_order_key(key_at(&keys, i));
+        if (t - open.to) * long > SHORTEST {
+            let how = seen_at(&all, (open.to + t) / 2.0, count);
+            if begun && how.hidden == open.hidden && (how.hidden || how.slot == open.slot) {
+                open.to = t;
+            } else {
+                if begun {
+                    push(&mut out, open)?;
+                }
+                open = Stretch { from: open.to, to: t, hidden: how.hidden, slot: how.slot };
+                begun = true;
+            }
+        }
+    }
+    if !begun {
+        // The whole segment is shorter than a stretch.
+        let how = seen_at(&all, 0.5, count);
+        open = Stretch { from: 0.0, to: 1.0, hidden: how.hidden, slot: how.slot };
+    }
+    open.to = 1.0;
+    push(&mut out, open)?;
+    Ok(out)
+}

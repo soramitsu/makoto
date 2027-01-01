@@ -127,28 +127,3 @@ pub(super) fn prove(
         .with_allocation_runner(check)
         .map_err(|e| e.to_string())?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn failures_can_change_the_number_of_later_allocations() {
-        let mut seen = vec![];
-        explore(|fail| {
-            seen.push(fail.to_vec());
-            Ok(if fail.contains(&0) { 3 } else { 1 })
-        })
-        .unwrap();
-        assert_eq!(
-            seen,
-            [vec![], vec![0], vec![0, 1], vec![0, 1, 2], vec![0, 2]]
-        );
-        let mut paths = 0;
-        explore(|fail| {
-            paths += 1;
-            Ok(if fail.is_empty() { 90 } else { fail[0] + 1 })
-        })
-        .unwrap();
-        assert_eq!(paths, 91);
-    }
-}

@@ -1,0 +1,360 @@
+// Types, spans and bodiless records of the Core programs that the generators
+// of this directory write.
+//
+// A type is one word, so that a generator can build and compare types without
+// a program: the low five bits hold its constructor, an ordinal TY_* of
+// core_ids, and the bits above hold its argument. An array keeps its length
+// in bits 5..16 and its element from bit 17 on.
+use image::Image;
+use core_ids::CLAUSEORIGIN_INTRINSIC;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SIZE;
+use core_ids::FUNC_SPAN;
+use core_ids::HEAPOP_MEMREPLACE;
+use core_ids::HEAPOP_SLICESWAP;
+use core_ids::HEAPOP_VECCAPACITY;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECNEW;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECREMOVE;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_EQ;
+use core_ids::SPECBINOP_LE;
+use core_ids::SPECBINOP_LT;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_CAPACITY;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_RESULT;
+use core_ids::SPECKIND_SEQCONCAT;
+use core_ids::SPECKIND_SEQEMPTY;
+use core_ids::SPECKIND_SEQINDEX;
+use core_ids::SPECKIND_SEQLEN;
+use core_ids::SPECKIND_SEQPUSH;
+use core_ids::SPECKIND_SEQSUBRANGE;
+use core_ids::SPECKIND_SEQUPDATE;
+use core_ids::SPECKIND_VIEW;
+use core_ids::SPEC_TY;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_OPTION;
+use core_ids::TY_SEQ;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_VEC;
+
+pub const UNIT: u64 = 0;
+pub const BOOL: u64 = 1;
+pub const BYTE: u64 = 2;
+pub const WORD: u64 = 66;
+pub const SIZE: u64 = 130;
+
+fn above(kind: u64, x: u64) -> u64 { assert x < 144115188075855872; kind | (x << 5) }
+pub fn integer(k: u64) -> u64 { above(TY_INT,k) }
+pub fn boxed(t: u64) -> u64 { above(TY_BOX,t) }
+pub fn maybe(t: u64) -> u64 { above(TY_OPTION,t) }
+pub fn slice(t: u64) -> u64 { above(TY_SLICE,t) }
+pub fn vector(t: u64) -> u64 { above(TY_VEC,t) }
+pub fn record_type(id: u64) -> u64 { above(TY_STRUCT,id) }
+pub fn enum_type(id: u64) -> u64 { above(TY_ENUM,id) }
+pub fn array(t: u64, n: u64) -> u64 { assert n < 4096 && t < 35184372088832; TY_ARRAY | (n << 5) | (t << 17) }
+
+pub fn kind(t: u64) -> u64 { t & 31 }
+// The element or content of a type, the integer type, or the definition.
+pub fn inner(t: u64) -> u64 { if kind(t) == TY_ARRAY { t >> 17 } else { t >> 5 } }
+
+pub fn node(p: &mut Image, fields: &[u64]) -> u64 uses alloc {
+    match image::node(&mut p,&fields) { Some(at) => at, None => { assert false; 0 }, }
+}
+pub fn list(p: &mut Image, items: &[u64]) -> u64 uses alloc {
+    match image::list(&mut p,&items) { Some(at) => at, None => { assert false; 0 }, }
+}
+pub fn text(p: &mut Image, bytes: &[u8]) -> u64 uses alloc {
+    match image::intern(&mut p,&bytes) { Some(at) => at, None => { assert false; 0 }, }
+}
+pub fn pair(p: &mut Image, a: u64, b: u64) -> u64 uses alloc {
+    let two = [a,b];
+    node(&mut p,&two)
+}
+// Variant k of a choice with the payload x, or 0.
+pub fn choice(p: &mut Image, k: u64, x: u64) -> u64 uses alloc { pair(&mut p,k,x) }
+pub fn dummy(p: &mut Image) -> u64 uses alloc {
+    let span = [4294967295u64,0u64,0u64];
+    node(&mut p,&span)
+}
+
+fn converted(p: &mut Image, t: u64, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = kind(t);
+    if k == TY_ARRAY {
+        let element = converted(&mut p,inner(t),fuel-1);
+        let at = pair(&mut p,element,(t >> 5) & 4095);
+        return choice(&mut p,k,at);
+    }
+    let nested = k == TY_BOX || k == TY_OPTION || k == TY_SLICE || k == TY_VEC || k == TY_SEQ;
+    let argument = if nested { 0u64 } else { inner(t) };
+    if !nested { return choice(&mut p,k,argument); }
+    let content = converted(&mut p,inner(t),fuel-1);
+    choice(&mut p,k,content)
+}
+pub fn type_node(p: &mut Image, t: u64) -> u64 uses alloc { converted(&mut p,t,13) }
+
+pub fn full_name(p: &mut Image, module: &[u8], name: &[u8]) -> u64 uses alloc {
+    let m = text(&mut p,&module);
+    let n = text(&mut p,&name);
+    pair(&mut p,m,n)
+}
+
+// ---- Records of the operations -------------------------------------------------
+
+// The name of a heap operation at an element type.
+pub fn heap_record_name(p: &mut Image, op: u64, t: u64) -> Vec<u8> uses alloc {
+    let mut base: Vec<u8> = vec_new();
+    core_types::heap_name(op,&mut base);
+    let one = [type_node(&mut p,t)];
+    let mut out: Vec<u8> = vec_new();
+    core_types::instance_name(&p,&base,&one,&mut out);
+    out
+}
+
+// The bodiless record of an operation. `op` is a block of the choice
+// Intrinsic and `t` a type word, or MISSING for an operation without one.
+pub const MISSING: u64 = 31;
+pub fn record(p: &mut Image, op: u64, t: u64, name: &[u8]) -> u64 uses alloc {
+    match made(&mut p,op,t,&name) { Some(at) => at, None => { assert false; 0 }, }
+}
+fn made(p: &mut Image, op: u64, t: u64, name: &[u8]) -> Option<u64> uses alloc {
+    let mut argument = 0u64;
+    if t != MISSING { argument = type_node(&mut p,t); }
+    let sig = core_types::signature(&mut p,op,argument)?;
+    let span = dummy(&mut p);
+    let mut locals = [0u64;4];
+    let mut params = [0u64;4];
+    let n = sig.names.len();
+    assert n <= 4;
+    for i in 0usize..n {
+        let named = pair(&mut p,sig.names[i],0);
+        let origin = choice(&mut p,LOCALORIGIN_SOURCE,named);
+        let local = [0u64,0u64,origin,span,sig.types[i]];
+        locals[i] = node(&mut p,&local);
+        params[i] = pair(&mut p,i as u64,sig.modes[i]);
+    }
+    let mut f = [0u64;18];
+    assert FUNC_SIZE == 18;
+    let set = core_types::intrinsic_effects(&p,op);
+    let mut effects = [0u64;8];
+    let mut count = 0usize;
+    for e in 0u64..8 {
+        if set & core_types::effect_bit(e) != 0 { effects[count] = e; count += 1; }
+    }
+    f[FUNC_EFFECTS] = list(&mut p,&effects[0..count]);
+    f[FUNC_INTRINSIC] = op+1;
+    f[FUNC_LOCALS] = list(&mut p,&locals[0..n]);
+    f[FUNC_NAME] = full_name(&mut p,b"@builtin",&name);
+    f[FUNC_PARAMS] = list(&mut p,&params[0..n]);
+    f[FUNC_PUBLIC] = 1;
+    f[FUNC_RET] = sig.ret;
+    f[FUNC_SPAN] = span;
+    Some(node(&mut p,&f))
+}
+
+// ---- Published contracts -------------------------------------------------------
+// The clauses of std/intrinsics.spec.mkt for the operations that have some, as
+// Core expressions over the locals of the record. Every span is the dummy.
+
+struct Terms { span: u64, math: u64, ret: u64 }
+
+fn term(p: &mut Image, s: &Terms, k: u64, x: u64, ty: u64) -> u64 uses alloc {
+    let what = choice(&mut p,k,x);
+    let one = [what,s.span,ty];
+    node(&mut p,&one)
+}
+fn type_of(p: &Image, e: u64) -> u64 { image::get(&p,e,SPEC_TY) }
+fn local(p: &mut Image, s: &Terms, f: u64, k: usize) -> u64 uses alloc {
+    let decl = image::item(&p,image::get(&p,f,FUNC_LOCALS),k);
+    let ty = image::get(&p,decl,core_ids::LOCALDECL_TY);
+    term(&mut p,&s,SPECKIND_LOCAL,k as u64,ty)
+}
+fn word(p: &mut Image, s: &Terms, f: u64, k: usize) -> u64 uses alloc {
+    let x = local(&mut p,&s,f,k);
+    term(&mut p,&s,SPECKIND_LIFT,x,s.math)
+}
+fn answer(p: &mut Image, s: &Terms) -> u64 uses alloc { term(&mut p,&s,SPECKIND_RESULT,0,s.ret) }
+fn earlier(p: &mut Image, s: &Terms, f: u64) -> u64 uses alloc {
+    let x = local(&mut p,&s,f,0);
+    let ty = type_of(&p,x);
+    term(&mut p,&s,SPECKIND_OLD,x,ty)
+}
+fn capacity(p: &mut Image, s: &Terms, x: u64) -> u64 uses alloc { term(&mut p,&s,SPECKIND_CAPACITY,x,s.math) }
+// The elements of a vector or a slice.
+fn view(p: &mut Image, s: &Terms, x: u64) -> u64 uses alloc {
+    let element = image::payload(&p,type_of(&p,x));
+    let ty = choice(&mut p,TY_SEQ,element);
+    term(&mut p,&s,SPECKIND_VIEW,x,ty)
+}
+fn now(p: &mut Image, s: &Terms, f: u64, k: usize) -> u64 uses alloc { let x = local(&mut p,&s,f,k); view(&mut p,&s,x) }
+fn before(p: &mut Image, s: &Terms, f: u64) -> u64 uses alloc { let x = earlier(&mut p,&s,f); view(&mut p,&s,x) }
+fn length(p: &mut Image, s: &Terms, x: u64) -> u64 uses alloc { term(&mut p,&s,SPECKIND_SEQLEN,x,s.math) }
+fn digit(p: &mut Image, s: &Terms, n: u8) -> u64 uses alloc {
+    let one = 48+n;
+    let digits = [one];
+    let id = text(&mut p,&digits);
+    term(&mut p,&s,SPECKIND_INT,id,s.math)
+}
+fn binary(p: &mut Image, s: &Terms, op: u64, a: u64, b: u64, ty: u64) -> u64 uses alloc {
+    let three = [op,a,b];
+    let at = node(&mut p,&three);
+    term(&mut p,&s,SPECKIND_BINARY,at,ty)
+}
+fn claim(p: &mut Image, s: &Terms, op: u64, a: u64, b: u64) -> u64 uses alloc {
+    let ty = type_node(&mut p,BOOL);
+    binary(&mut p,&s,op,a,b,ty)
+}
+fn sum(p: &mut Image, s: &Terms, a: u64, b: u64) -> u64 uses alloc { binary(&mut p,&s,SPECBINOP_ADD,a,b,s.math) }
+// An operation on a sequence and one or two other operands.
+fn sequence(p: &mut Image, s: &Terms, k: u64, x: u64, y: u64, z: u64) -> u64 uses alloc {
+    let ty = if k == SPECKIND_SEQINDEX { image::payload(&p,type_of(&p,x)) } else { type_of(&p,x) };
+    let three = [x,y,z];
+    let n = if z == 0 { 2usize } else { 3usize };
+    let at = node(&mut p,&three[0..n]);
+    term(&mut p,&s,k,at,ty)
+}
+// The capacity of the first parameter is what it was.
+fn stable(p: &mut Image, s: &Terms, f: u64) -> u64 uses alloc {
+    let x = local(&mut p,&s,f,0);
+    let a = capacity(&mut p,&s,x);
+    let y = earlier(&mut p,&s,f);
+    let b = capacity(&mut p,&s,y);
+    claim(&mut p,&s,SPECBINOP_EQ,a,b)
+}
+fn clauses(p: &mut Image, s: &Terms, props: &[u64]) -> u64 uses alloc {
+    let mut out = [0u64;4];
+    for i in 0usize..props.len() {
+        let one = [CLAUSEORIGIN_INTRINSIC,props[i],s.span];
+        out[i] = node(&mut p,&one);
+    }
+    list(&mut p,&out[0..props.len()])
+}
+
+// Add the clauses to the record of a heap operation. An operation without a
+// published contract stays as it is.
+pub fn publish(p: &mut Image, op: u64, f: u64) uses alloc {
+    let span = dummy(&mut p);
+    let math = choice(&mut p,TY_MATHINT,0);
+    let s = Terms { span: span, math: math, ret: image::get(&p,f,FUNC_RET) };
+    let mut pre = [0u64;4];
+    let mut post = [0u64;4];
+    let mut m = 0usize;
+    let mut n = 0usize;
+    if op == HEAPOP_VECNEW {
+        let r = answer(&mut p,&s);
+        let a = view(&mut p,&s,r);
+        let element = type_of(&p,a);
+        let none = term(&mut p,&s,SPECKIND_SEQEMPTY,0,element);
+        post[0] = claim(&mut p,&s,SPECBINOP_EQ,a,none);
+        let again = answer(&mut p,&s);
+        let c = capacity(&mut p,&s,again);
+        let zero = digit(&mut p,&s,0);
+        post[1] = claim(&mut p,&s,SPECBINOP_EQ,c,zero);
+        n = 2;
+    } else if op == HEAPOP_VECPUSH || op == HEAPOP_VECEXTENDFROMSLICE {
+        let xs = now(&mut p,&s,f,0);
+        let mut size = length(&mut p,&s,xs);
+        if op == HEAPOP_VECEXTENDFROMSLICE {
+            let ys = now(&mut p,&s,f,1);
+            let more = length(&mut p,&s,ys);
+            size = sum(&mut p,&s,size,more);
+        }
+        let v = local(&mut p,&s,f,0);
+        let c = capacity(&mut p,&s,v);
+        pre[0] = claim(&mut p,&s,if op == HEAPOP_VECPUSH { SPECBINOP_LT } else { SPECBINOP_LE },size,c);
+        m = 1;
+        let a = now(&mut p,&s,f,0);
+        let b = before(&mut p,&s,f);
+        let mut longer = 0u64;
+        if op == HEAPOP_VECPUSH {
+            let x = local(&mut p,&s,f,1);
+            longer = sequence(&mut p,&s,SPECKIND_SEQPUSH,b,x,0);
+        } else {
+            let x = now(&mut p,&s,f,1);
+            longer = sequence(&mut p,&s,SPECKIND_SEQCONCAT,b,x,0);
+        }
+        post[0] = claim(&mut p,&s,SPECBINOP_EQ,a,longer);
+        post[1] = stable(&mut p,&s,f);
+        n = 2;
+    } else if op == HEAPOP_VECREMOVE {
+        let i = word(&mut p,&s,f,1);
+        let xs = now(&mut p,&s,f,0);
+        let size = length(&mut p,&s,xs);
+        pre[0] = claim(&mut p,&s,SPECBINOP_LT,i,size);
+        m = 1;
+        let was = before(&mut p,&s,f);
+        let zero = digit(&mut p,&s,0);
+        let left = sequence(&mut p,&s,SPECKIND_SEQSUBRANGE,was,zero,i);
+        let one = digit(&mut p,&s,1);
+        let next = sum(&mut p,&s,i,one);
+        let end = length(&mut p,&s,was);
+        let right = sequence(&mut p,&s,SPECKIND_SEQSUBRANGE,was,next,end);
+        let r = answer(&mut p,&s);
+        let taken = sequence(&mut p,&s,SPECKIND_SEQINDEX,was,i,0);
+        post[0] = claim(&mut p,&s,SPECBINOP_EQ,r,taken);
+        let rest = sequence(&mut p,&s,SPECKIND_SEQCONCAT,left,right,0);
+        post[1] = claim(&mut p,&s,SPECBINOP_EQ,xs,rest);
+        post[2] = stable(&mut p,&s,f);
+        n = 3;
+    } else if op == HEAPOP_VECCAPACITY {
+        let r = answer(&mut p,&s);
+        let a = term(&mut p,&s,SPECKIND_LIFT,r,s.math);
+        let v = local(&mut p,&s,f,0);
+        let c = capacity(&mut p,&s,v);
+        post[0] = claim(&mut p,&s,SPECBINOP_EQ,a,c);
+        n = 1;
+    } else if op == HEAPOP_SLICESWAP {
+        let xs = now(&mut p,&s,f,0);
+        let size = length(&mut p,&s,xs);
+        let i = word(&mut p,&s,f,1);
+        let j = word(&mut p,&s,f,2);
+        pre[0] = claim(&mut p,&s,SPECBINOP_LT,i,size);
+        pre[1] = claim(&mut p,&s,SPECBINOP_LT,j,size);
+        m = 2;
+        let was = before(&mut p,&s,f);
+        let same = length(&mut p,&s,was);
+        post[0] = claim(&mut p,&s,SPECBINOP_EQ,size,same);
+        let y = sequence(&mut p,&s,SPECKIND_SEQINDEX,was,j,0);
+        let once = sequence(&mut p,&s,SPECKIND_SEQUPDATE,was,i,y);
+        let x = sequence(&mut p,&s,SPECKIND_SEQINDEX,was,i,0);
+        let twice = sequence(&mut p,&s,SPECKIND_SEQUPDATE,once,j,x);
+        post[1] = claim(&mut p,&s,SPECBINOP_EQ,xs,twice);
+        n = 2;
+    } else if op == HEAPOP_MEMREPLACE {
+        let ty = image::get(&p,image::item(&p,image::get(&p,f,FUNC_LOCALS),0),core_ids::LOCALDECL_TY);
+        let r = term(&mut p,&s,SPECKIND_RESULT,0,ty);
+        let was = earlier(&mut p,&s,f);
+        post[0] = claim(&mut p,&s,SPECBINOP_EQ,r,was);
+        let a = local(&mut p,&s,f,0);
+        let b = local(&mut p,&s,f,1);
+        post[1] = claim(&mut p,&s,SPECBINOP_EQ,a,b);
+        n = 2;
+    } else { return; }
+    let requires_list = clauses(&mut p,&s,&pre[0..m]);
+    let ensures_list = clauses(&mut p,&s,&post[0..n]);
+    image::set(&mut p,f,FUNC_REQUIRES,requires_list);
+    image::set(&mut p,f,FUNC_ENSURES,ensures_list);
+}

@@ -1,0 +1,345 @@
+// The source inventory of kotowari/05-toolchain.md section 6.3 step 2 with
+// its tree digest, and the interface digests of 02-specification.md section
+// 10.1.
+//
+// Interface
+//   inventory(sources, d, declared, list, out) -> node
+//       The records {path, role, digest} of a sealed or scanned snapshot, as
+//       an array of out in the order of paths, or NONE. declared is a table
+//         modules     the names in `mod x;` of src/main.mkt, in their order
+//         items       optional, {module: [item]} with `main` included.
+//                     Without it a script is checked against its module only
+//   tree_digest(d, records) -> text
+//   interface_digests(edition, d, inputs, list, out) -> node
+//       inputs is an array of {module, spec, uses}: a module with a spec file,
+//       the bytes of that file, and the modules whose specifications it uses.
+//       The result is an array of {module, digest} in the order of names, or
+//       NONE after one diagnostic
+//
+// Both report problems without a position, in the order of cert_report.
+
+use cert_sources::Snapshot;
+use cert_text::List;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::locate;
+use cert_text::put;
+use cert_text::push;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+
+fn say(list: &mut Diagnostics, code: &[u8], template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    let words = fill(&template,&a,&b,&c);
+    diag::error(&mut list,&code,diag::generated(),&words);
+}
+
+fn escaped(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::put_escaped(&mut out,&s);
+    out
+}
+
+/// The kind `source-tree` over the canonical records in the order of paths.
+pub fn tree_digest(d: &Doc, records: usize) -> Vec<u8> uses alloc {
+    let nodes = cert_value::children(&d,records);
+    let mut paths: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() { cell(&mut paths,find(&d,nodes[i],b"path")); }
+    let order = cert_value::text_order(&d,&paths);
+    let mut bytes = copy(b"[");
+    for i in 0usize..order.len() {
+        if i > 0 { put(&mut bytes,b","); }
+        cert_value::put_canonical(&mut bytes,&d,nodes[order[i]]);
+    }
+    put(&mut bytes,b"]");
+    cert_digest::of(b"source-tree",&bytes)
+}
+
+// Read the declared modules, with `main` in front. known collects the ones
+// that may have files.
+fn declare(d: &Doc, declared: usize, list: &mut Diagnostics, known: &mut List) uses alloc {
+    let mut names = cert_text::list();
+    let mut folded = cert_text::list();
+    push(&mut names,b"main");
+    push(&mut folded,b"main");
+    let modules = cert_value::children(&d,find(&d,declared,b"modules"));
+    for i in 0usize..modules.len() {
+        let name = text(&d,modules[i]);
+        let small = cert_sources::lower(&name);
+        push(&mut names,&name);
+        push(&mut folded,&small);
+    }
+    // Refuse what is no identifier and what repeats an earlier name.
+    let mut good: Vec<usize> = vec_new();
+    for i in 0usize..modules.len()+1 { cell(&mut good,1); }
+    let order = cert_text::order(&names);
+    for k in 0usize..order.len() {
+        let i = order[k];
+        let name = entry(&names,i);
+        if i > 0 && !cert_names::is_identifier(&name) {
+            let shown = escaped(&name);
+            say(&mut list,&cert_codes::INVALID_MODULE,b"`mod {}` does not name a module (an ASCII identifier)",&shown,b"",b"");
+            good[i] = 0;
+        } else if i > 0 && std::bytes::equal(&name,b"main") {
+            say(&mut list,&cert_codes::INVALID_MODULE,b"`main` is the root module and cannot be declared with `mod`",b"",b"",b"");
+            good[i] = 0;
+        } else if k > 0 && cert_text::compare_entry(&names,order[k-1],&name) == 0 {
+            say(&mut list,&cert_codes::INVALID_MODULE,b"module `{}` is declared twice",&name,b"",b"");
+            good[i] = 0;
+        }
+    }
+    // The rest must also differ without regard to case. Equal ones follow each
+    // other here in the order of their declarations.
+    let ranked = cert_text::order(&folded);
+    let mut previous = NONE;
+    for k in 0usize..ranked.len() {
+        let i = ranked[k];
+        if good[i] == 0 { continue; }
+        let name = entry(&names,i);
+        let small = entry(&folded,i);
+        if previous != NONE && cert_text::compare_entry(&folded,previous,&small) == 0 {
+            let was = entry(&names,previous);
+            say(&mut list,&cert_codes::INVALID_MODULE,b"modules `{}` and `{}` collide under case folding",&was,&name,b"");
+        }
+        previous = i;
+        push(&mut known,&name);
+    }
+}
+
+fn has(l: &List, name: &[u8]) -> bool { match locate(&l,&name) { Some(_) => true, None => false, } }
+
+// Why a file with this module belongs to no declaration.
+fn stray(folded: &List, module: &[u8], otherwise: &[u8]) -> Vec<u8> uses alloc {
+    let small = cert_sources::lower(&module);
+    if has(&folded,&small) { return copy(&cert_codes::CASE_COLLISION); }
+    copy(&otherwise)
+}
+
+fn require(s: &Snapshot, path: &[u8], list: &mut Diagnostics) uses alloc {
+    match cert_sources::find(&s,&path) {
+        Some(_) => {},
+        None => { say(&mut list,&cert_codes::MISSING_SOURCE,b"`{}` is missing",&path,b"",b""); },
+    }
+}
+
+const NO_MODULE: [u8; 65] = b"`{}` belongs to no declared module (no `mod {};` in src/main.mkt)";
+
+pub fn inventory(s: &Snapshot, d: &Doc, declared: usize, list: &mut Diagnostics, out: &mut Doc) -> usize uses alloc {
+    let mut found = diag::diagnostics();
+    let mut names = cert_text::list();
+    declare(&d,declared,&mut found,&mut names);
+    let known = cert_text::sorted(&names);
+    let mut small = cert_text::list();
+    for i in 0usize..cert_text::entries(&known) {
+        let name = entry(&known,i);
+        let low = cert_sources::lower(&name);
+        push(&mut small,&low);
+    }
+    let folded = cert_text::sorted(&small);
+    let items = find(&d,declared,b"items");
+    let records = cert_value::array(&mut out);
+    for i in 0usize..cert_sources::count(&s) {
+        let path = cert_sources::path(&s,i);
+        let c = cert_sources::classify(&path,&mut found);
+        if c.role == cert_sources::NONE { continue; }
+        let module = copy(&path[c.module..c.module_end]);
+        let item = copy(&path[c.item..c.item_end]);
+        let script = c.role == cert_sources::SCRIPT;
+        if module.len() > 0 && !has(&known,&module) {
+            if script {
+                let code = stray(&folded,&module,&cert_codes::SCRIPT_UNDECLARED_MODULE);
+                say(&mut found,&code,b"proof script `{}` belongs to no declared module",&path,b"",b"");
+            } else {
+                let code = stray(&folded,&module,&cert_codes::UNDECLARED_COMPANION);
+                say(&mut found,&code,&NO_MODULE,&path,&module,b"");
+            }
+            continue;
+        }
+        if script && items != NONE {
+            let known_items = find(&d,items,&module);
+            if known_items == NONE || !cert_value::has_text(&d,known_items,&item) {
+                say(&mut found,&cert_codes::SCRIPT_UNDECLARED_ITEM,b"proof script `{}`: module `{}` has no item `{}`",&path,&module,&item);
+                continue;
+            }
+        }
+        let bytes = cert_sources::contents(&s,i);
+        let digest = cert_digest::of(b"source",&bytes);
+        let role = cert_text::word(&cert_sources::ROLES,c.role);
+        let r = cert_value::table(&mut out);
+        cert_value::put_text(&mut out,r,b"digest",&digest);
+        cert_value::put_text(&mut out,r,b"path",&path);
+        cert_value::put_text(&mut out,r,b"role",&role);
+        cert_value::push(&mut out,records,r);
+    }
+    require(&s,b"Kamotsu.toml",&mut found);
+    for i in 0usize..cert_text::entries(&known) {
+        let name = entry(&known,i);
+        let path = fill(b"src/{}.mkt",&name,b"",b"");
+        require(&s,&path,&mut found);
+    }
+    cert_report::finish(&mut list,&found);
+    if diag::count(&found) > 0 { return NONE; }
+    records
+}
+
+// The modules in inputs and what they use, as indices into them.
+struct Graph { modules: List, order: Vec<usize>, starts: Vec<usize>, links: Vec<usize> }
+
+fn module_at(g: &Graph, i: usize) -> Vec<u8> uses alloc { entry(&g.modules,i) }
+
+// Find the uses of one module. Its own name counts for nothing.
+fn resolve(g: &mut Graph, names: &List, d: &Doc, input: usize, module: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let links = cert_value::children(&d,find(&d,input,b"uses"));
+    let order = cert_value::text_order(&d,&links);
+    for k in 0usize..order.len() {
+        if k > 0 && cert_value::compare_text(&d,links[order[k-1]],&d,links[order[k]]) == 0 { continue; }
+        let name = text(&d,links[order[k]]);
+        if std::bytes::equal(&name,&module) { continue; }
+        match locate(&names,&name) {
+            Some(at) => { cell(&mut g.links,g.order[at]); },
+            None => {
+                say(&mut list,&cert_codes::INTERFACE_UNKNOWN_USE,b"the spec file of `{}` uses module `{}`, which has no spec file",&module,&name,b"");
+                return false;
+            },
+        }
+    }
+    true
+}
+
+fn graph(g: &mut Graph, d: &Doc, inputs: &[usize], list: &mut Diagnostics) -> bool uses alloc {
+    for i in 0usize..inputs.len() {
+        let name = text(&d,find(&d,inputs[i],b"module"));
+        push(&mut g.modules,&name);
+    }
+    let order = cert_text::order(&g.modules);
+    let mut again: Vec<usize> = vec_new();
+    for i in 0usize..order.len() { cell(&mut again,0); }
+    for k in 1usize..order.len() {
+        let name = module_at(&g,order[k]);
+        if cert_text::compare_entry(&g.modules,order[k-1],&name) == 0 { again[order[k]] = 1; }
+    }
+    for i in 0usize..inputs.len() {
+        let name = module_at(&g,i);
+        if !cert_names::is_identifier(&name) {
+            let shown = escaped(&name);
+            say(&mut list,&cert_codes::INTERFACE_INVALID,b"`{}` is not a module name",&shown,b"",b"");
+            return false;
+        }
+        if again[i] == 1 {
+            say(&mut list,&cert_codes::INTERFACE_DUPLICATE,b"module `{}` is given twice",&name,b"",b"");
+            return false;
+        }
+    }
+    for k in 0usize..order.len() { cell(&mut g.order,order[k]); }
+    let names = cert_text::sorted(&g.modules);
+    for i in 0usize..inputs.len() {
+        cell(&mut g.starts,g.links.len());
+        let name = module_at(&g,i);
+        if !resolve(&mut g,&names,&d,inputs[i],&name,&mut list) { return false; }
+    }
+    cell(&mut g.starts,g.links.len());
+    true
+}
+
+// The digest of one module whose uses are done, as a string node of out.
+fn finish_module(g: &Graph, i: usize, edition: &[u8], body: &[u8], done: &[usize], out: &mut Doc) -> usize uses alloc {
+    let mut r = cert_value::new();
+    let record = cert_value::table(&mut r);
+    let source = cert_digest::of(b"source",&body);
+    cert_value::put_text(&mut r,record,b"edition",&edition);
+    cert_value::put_text(&mut r,record,b"spec",&source);
+    let links = cert_value::put_array(&mut r,record,b"uses");
+    for k in g.starts[i]..g.starts[i+1] {
+        let name = module_at(&g,g.links[k]);
+        let digest = text(&out,done[g.links[k]]);
+        let u = cert_value::table(&mut r);
+        cert_value::put_text(&mut r,u,b"interface",&digest);
+        cert_value::put_text(&mut r,u,b"module",&name);
+        cert_value::push(&mut r,links,u);
+    }
+    let bytes = cert_value::canonical(&r,record);
+    let digest = cert_digest::of(b"interface",&bytes);
+    cert_value::string(&mut out,&digest)
+}
+
+fn cycle(g: &Graph, stack: &[usize], repeated: usize, list: &mut Diagnostics) uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    for k in 0usize..stack.len() {
+        let name = module_at(&g,stack[k]);
+        put(&mut names,&name);
+        put(&mut names,b" -> ");
+    }
+    let name = module_at(&g,repeated);
+    put(&mut names,&name);
+    say(&mut list,&cert_codes::INTERFACE_CYCLE,b"spec files use each other in a cycle: {}",&names,b"",b"");
+}
+
+pub fn interface_digests(edition: &[u8], d: &Doc, inputs: usize, list: &mut Diagnostics, out: &mut Doc) -> usize uses alloc {
+    if edition != b"2027" {
+        let shown = escaped(&edition);
+        say(&mut list,&cert_codes::INTERFACE_INVALID,b"unknown edition \"{}\"",&shown,b"",b"");
+        return NONE;
+    }
+    let nodes = cert_value::children(&d,inputs);
+    let n = nodes.len();
+    let modules = cert_text::list();
+    let mut g = Graph { modules: modules, order: vec_new(), starts: vec_new(), links: vec_new() };
+    if !graph(&mut g,&d,&nodes,&mut list) { return NONE; }
+    // done holds a digest for each finished module, place its height in the
+    // stack, and at the next use to visit. The stack is not the call stack,
+    // for a chain of modules may be thousands long.
+    let mut done: Vec<usize> = vec_new();
+    let mut place: Vec<usize> = vec_new();
+    let mut at: Vec<usize> = vec_new();
+    let mut stack: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        cell(&mut done,NONE);
+        cell(&mut place,NONE);
+        cell(&mut at,g.starts[i]);
+        cell(&mut stack,0);
+    }
+    for r in 0usize..n {
+        if done[g.order[r]] != NONE { continue; }
+        let mut height = 1usize;
+        stack[0] = g.order[r];
+        place[stack[0]] = 0;
+        while height > 0 {
+            let i = stack[height-1];
+            if at[i] == g.starts[i+1] {
+                let body = text(&d,find(&d,nodes[i],b"spec"));
+                let digest = finish_module(&g,i,&edition,&body,&done,&mut out);
+                done[i] = digest;
+                place[i] = NONE;
+                height -= 1;
+                continue;
+            }
+            let used = g.links[at[i]];
+            at[i] += 1;
+            if done[used] != NONE { continue; }
+            if place[used] != NONE {
+                cycle(&g,&stack[place[used]..height],used,&mut list);
+                return NONE;
+            }
+            place[used] = height;
+            stack[height] = used;
+            height += 1;
+        }
+    }
+    let records = cert_value::array(&mut out);
+    for r in 0usize..n {
+        let i = g.order[r];
+        let name = module_at(&g,i);
+        let digest = text(&out,done[i]);
+        let record = cert_value::table(&mut out);
+        cert_value::put_text(&mut out,record,b"digest",&digest);
+        cert_value::put_text(&mut out,record,b"module",&name);
+        cert_value::push(&mut out,records,record);
+    }
+    records
+}

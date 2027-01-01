@@ -1,0 +1,41 @@
+use ml_manifold::check;
+use ml_manifold_links::{largest, members, parts, restricted};
+use ml_neighbors::{around_own, build, choose, nearest_own};
+use ml_neighbors_graph::{Join, graph, sorted, symmetric};
+use ml_vec::identity;
+
+fn directed(x: &Matrix, metric: &Metric, reach: Reach) -> Result<Links, Error>
+    uses alloc
+{
+    let ix = build(&x, &metric, choose(x.rows, x.cols, &metric))?;
+    match reach {
+        Reach::Nearest(k) => {
+            if k == 0 {
+                return Err(Error::Domain);
+            }
+            let near = nearest_own(&ix, k, false)?;
+            graph(&near, x.rows)
+        }
+        Reach::Radius(radius) => {
+            let near = around_own(&ix, radius, false)?;
+            sorted(&near, x.rows)
+        }
+    }
+}
+
+pub fn joined(x: &Matrix, metric: &Metric, reach: Reach, broken: Broken) -> Result<Joined, Error> {
+    check(&x)?;
+    let g = directed(&x, &metric, reach)?;
+    let whole = symmetric(&g, Join::Union)?;
+    let p = parts(&whole)?;
+    if p.count <= 1 {
+        let rows = identity(x.rows)?;
+        return Ok(Joined { links: whole, rows: rows, parts: p });
+    }
+    let rows = match broken {
+        Broken::Refuse => identity(0),
+        Broken::Largest => members(&p, largest(&p.sizes)),
+    }?;
+    let some = restricted(&whole, &rows)?;
+    Ok(Joined { links: some, rows: rows, parts: p })
+}

@@ -1,0 +1,622 @@
+mod ml_bounds;
+mod ml_buffer;
+mod ml_check;
+mod ml_clip;
+mod ml_color;
+mod ml_colormap;
+mod ml_error;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_geometry;
+mod ml_label;
+mod ml_markup;
+mod ml_paint;
+mod ml_path;
+mod ml_random;
+mod ml_scene;
+mod ml_shapes;
+mod ml_simplify;
+mod ml_swatches;
+mod ml_vec;
+
+use ml_bounds::bounds;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_clip::{clip_line, clip_polygon, contains};
+use ml_color::{Vision, cielab, contrast, from_cielab, from_oklab, light, luminance, oklab, seen};
+use ml_colormap::{Map, blend, colors, pick};
+use ml_error::{Error, status};
+use ml_font_face::Face;
+use ml_geometry::{Point, Rect, level, point, quarter, rect, shifted, turn, unmoved};
+use ml_label::{Anchor, Baseline, Glyph, Span, plain};
+use ml_markup::{escape, markup, scientific, signed};
+use ml_paint::{Rgba, Rule, Style, fill, grey, hex, outlined, pen, stroke};
+use ml_path::{Path, Verb};
+use ml_random::{Rng, next, seeded};
+use ml_scene::{Device, Group, Image, Page, Pixels, Scene, Text, origin, play};
+use ml_shapes::{Marker, arc, circle, is_open, marker};
+use ml_simplify::{simplified, thinned};
+use ml_swatches::{okabe_ito, ten};
+use ml_text::equal;
+use ml_vec::push;
+
+mod ml_text;
+
+/// With an argument, or without input, run the checks. Without an argument, a byte on the
+/// standard input asks for the numbers that `verify.py` compares.
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 {
+        let asked = read_byte();
+        if let Some(_) = asked {
+            let shown = numbers();
+            if let Err(e) = shown {
+                return status(e);
+            }
+            return 0;
+        }
+    }
+    let mut r = Report::new();
+    let done = walk(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            r.expect("no error", false);
+        }
+    }
+    faults(&mut r);
+    let drawn = sketch();
+    if let Ok(d) = drawn {
+        r.expect("the drawing of the README", has(&d, 0) && d.count() == 3);
+    } else {
+        r.expect("the drawing of the README", false);
+    }
+    labels(&mut r);
+    clips(&mut r);
+    r.finish()
+}
+
+/// A frame, a few marks and a label with its middle on the upper side.
+fn sketch() -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(200.0, 120.0);
+    let mut frame = Path::new();
+    frame.rect(rect(30.0, 20.0, 190.0, 100.0));
+    s.draw(&frame, stroke(grey(0.0), 0.75));
+    let shape = marker(Marker::Circle, 5.0);
+    let dot = s.symbol(&shape);
+    let at = [point(60.0, 40.0), point(110.0, 75.0), point(160.0, 60.0)];
+    s.marks(dot, &at, fill(hex(0x0072B2)));
+    let l = markup(Face::Helvetica, 10.0, "Flux \\Phi / 10^3 W m^-2")?;
+    s.label(&l, point(110.0, 104.0), Anchor::Center, Baseline::Bottom, level(), grey(0.0));
+    Ok(s)
+}
+
+/// Writes one letter for each call, with the lengths of what came with it.
+struct Log {
+    out: Buffer,
+}
+
+impl Log {
+    fn sizes(&mut self, name: u8, a: usize, b: usize)
+        uses alloc
+    {
+        self.out.byte(name);
+        self.out.uint(a as u64);
+        self.out.byte(44);
+        self.out.uint(b as u64);
+        self.out.byte(32);
+    }
+}
+
+impl Device for Log {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        self.sizes(115, title.len(), about.len());
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.sizes(121, verbs.len(), points.len());
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.sizes(112, verbs.len(), points.len());
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        self.sizes(109, at.len(), sizes.len() +% colors.len());
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        self.sizes(105, image.width, samples.len());
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.sizes(116, item, text.spans);
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        self.sizes(110, glyphs.len(), letters.len());
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        self.out.text("u ");
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.sizes(103, item, verbs.len());
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        self.out.text("h ");
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {
+        self.out.text("f");
+    }
+}
+
+/// Every kind of item reaches a device in order, with what belongs to it.
+fn walk(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut s = Scene::new(200.0, 100.0);
+    s.describe("title", "description");
+    let mut box = Path::new();
+    let frame = rect(10.0, 10.0, 60.0, 40.0);
+    box.rect(frame);
+    let dot = s.symbol(&box);
+    s.draw(&box, outlined(hex(0xE69F00), pen(grey(0.0), 1.0)));
+    s.begin_clip(shifted(5.0, 5.0), 0.5, &box, Rule::NonZero);
+    let at = [point(1.0, 2.0), point(3.0, 4.0), point(5.0, 6.0)];
+    s.marks(dot, &at, fill(grey(0.5)));
+    let sizes = [1.0, 2.0, 3.0];
+    let none: [Rgba; 0] = [];
+    s.varied(dot, &at, &sizes, &none, fill(grey(0.5)));
+    s.end();
+    let l = plain(Face::Helvetica, 10.0, "AVα", true)?;
+    s.label(&l, point(100.0, 50.0), Anchor::Center, Baseline::Middle, quarter(1), grey(0.0));
+    let samples: [u8; 6] = [255, 0, 0, 0, 255, 0];
+    s.image(
+        Image {
+            width: 2,
+            height: 1,
+            pixels: Pixels::Rgb,
+            place: rect(0.0, 0.0, 20.0, 10.0),
+            smooth: false,
+        },
+        &samples,
+    );
+    let mut log = Log { out: Buffer::new() };
+    play(&s, &mut log)?;
+    let out = mem_replace(&mut log.out, Buffer::new());
+    let text = out.finish()?;
+    print_bytes(&text);
+    println();
+    r.expect("the walk", equal(&text, "s5,11 y5,4 p5,4 g1,5 m3,0 m3,3 h t5,2 n2,2 n1,2 u i2,6 f"));
+    Ok(())
+}
+
+fn has(s: &Scene, code: u8) -> bool {
+    match s.fault() {
+        Some(e) => status(e) == code,
+        None => code == 0,
+    }
+}
+
+/// What a scene refuses, and that it refuses to play after that.
+fn faults(r: &mut Report)
+    uses io, alloc
+{
+    let nan = 0.0 / 0.0;
+    let mut a = Scene::new(200.0, 100.0);
+    let mut p = Path::new();
+    p.move_to(0.0, 0.0);
+    p.line_to(nan, 1.0);
+    a.draw(&p, stroke(grey(0.0), 1.0));
+    r.expect("a NaN in a path", has(&a, 6) && a.count() == 0);
+    let mut log = Log { out: Buffer::new() };
+    let played = play(&a, &mut log);
+    r.expect("a scene with a fault does not play", log.out.data.len() == 0);
+    match played {
+        Ok(_) => r.expect("the fault is returned", false),
+        Err(e) => r.expect("the fault is returned", status(e) == 6),
+    }
+    let mut b = Scene::new(200.0, 100.0);
+    b.begin(unmoved(), 1.0);
+    let open = play(&b, &mut log);
+    match open {
+        Ok(_) => r.expect("an open group", false),
+        Err(e) => r.expect("an open group", status(e) == 5),
+    }
+}
+
+/// Whether markup fails with a format error at `at`.
+fn wrong(text: &[u8], at: usize) -> bool
+    uses alloc
+{
+    let l = markup(Face::Helvetica, 10.0, &text);
+    match l {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Format(i) => i == at,
+            _ => false,
+        },
+    }
+}
+
+/// Whether the text of a label without its styles is `want`.
+fn reads(text: &[u8], want: &[u8]) -> bool
+    uses alloc
+{
+    let l = markup(Face::Helvetica, 10.0, &text);
+    match l {
+        Ok(label) => equal(&label.text, &want),
+        Err(_) => false,
+    }
+}
+
+/// Whether two labels have the same width, height and depth.
+fn alike(a: &[u8], b: &[u8]) -> bool
+    uses alloc
+{
+    let l = markup(Face::TimesRoman, 10.0, &a);
+    let m = markup(Face::TimesRoman, 10.0, &b);
+    if let Ok(p) = l {
+        if let Ok(q) = m {
+            return p.width == q.width && p.ascent == q.ascent && p.descent == q.descent;
+        }
+    }
+    false
+}
+
+/// What markup shows, what it refuses and where.
+fn labels(r: &mut Report)
+    uses io, alloc
+{
+    r.expect("micro", reads("\\mu m", "μm"));
+    r.expect("an operator keeps its spaces", reads("a \\le b", "a ≤ b"));
+    r.expect("a letter before a sign", reads("\\Phi / 2", "Φ / 2"));
+    r.expect("escapes", reads("\\\\\\^\\_\\{\\}\\-1", "\\^_{}-1"));
+    r.expect("minus", reads("-1 -.5 (-2) 3-4 a-1 x^-1", "−1 −.5 (−2) 3-4 a-1 x−1"));
+    r.expect("minus before a letter", reads("-log e^{-x} a - b", "−log e−x a − b"));
+    r.expect("an ion", reads("Cl^- Na^+ Cl^{-}", "Cl− Na+ Cl−"));
+    r.expect(
+        "hyphens",
+        reads("dose-response pre- and post- --x", "dose-response pre- and post- --x"),
+    );
+    r.expect("a script of one character", alike("x^2y", "x^{2}y"));
+    r.expect("a script of a number", alike("10^-12 s", "10^{-12} s"));
+    r.expect("either order", alike("x_i^2", "x^2_i"));
+    r.expect("a stack is as wide as its widest", !alike("x_i^2", "x_{i}{}^2"));
+    r.expect("no text", reads("", ""));
+    r.expect("an unknown name", wrong("a\\foo", 1));
+    r.expect("an open brace", wrong("a{b", 3));
+    r.expect("a closed brace", wrong("ab}", 2));
+    r.expect("a script without content", wrong("ab^", 2));
+    r.expect("two signs", wrong("a^_b", 2));
+    let bad: [u8; 2] = [97, 255];
+    r.expect("bytes that are not UTF-8", wrong(&bad, 1));
+    let deep = markup(Face::Helvetica, 10.0, "{{{{{{{{{{{{{{{{a}}}}}}}}}}}}}}}}");
+    r.expect("too deep", if let Err(e) = deep { status(e) == status(Error::Limit) } else { false });
+    let mut b = Buffer::new();
+    escape(&mut b, "a_b-1^{x}\\");
+    r.expect("escaped text comes back", reads(&b.data, "a_b-1^{x}\\"));
+    let mut t = Buffer::new();
+    signed(&mut t, "-0.5");
+    r.expect("a signed number", equal(&t.data, "−0.5"));
+    let mut n = Buffer::new();
+    scientific(&mut n, -299792458.0, 3);
+    n.byte(32);
+    scientific(&mut n, 0.001, 3);
+    n.byte(32);
+    scientific(&mut n, 1.5, 3);
+    r.expect("powers of ten", equal(&n.data, "-3 \\times 10^{8} 10^{-3} 1.5"));
+}
+
+/// Clipping at its corners.
+fn clips(r: &mut Report)
+    uses io, alloc
+{
+    let to = rect(0.0, 0.0, 10.0, 10.0);
+    let nan = 0.0 / 0.0;
+    r.expect("a corner is inside", contains(to, point(10.0, 0.0)));
+    r.expect("a NaN is not", !contains(to, point(nan, 5.0)));
+    let mut p = Path::new();
+    let past = [point(-5.0, 5.0), point(5.0, 15.1)];
+    clip_line(&mut p, &past, to);
+    r.expect("a line past a corner", p.verbs.len() == 0);
+    let through = [point(-5.0, 5.0), point(15.0, 5.0)];
+    clip_line(&mut p, &through, to);
+    r.expect(
+        "a line through",
+        p.points.len() == 2 && p.points[0].x == 0.0 && p.points[1].x == 10.0,
+    );
+    let mut q = Path::new();
+    let far = [point(20.0, 20.0), point(30.0, 20.0), point(30.0, 30.0)];
+    let done = clip_polygon(&mut q, &far, to);
+    r.expect("a polygon outside", q.verbs.len() == 0);
+    if let Err(_) = done {
+        r.expect("clipping a polygon", false);
+    }
+    let around = [point(-9.0, -9.0), point(99.0, -9.0), point(99.0, 99.0), point(-9.0, 99.0)];
+    let more = clip_polygon(&mut q, &around, to);
+    r.expect("a polygon around", q.points.len() == 4);
+    if let Err(_) = more {
+        r.expect("clipping a polygon", false);
+    }
+}
+
+/// A number from `low` to `high`.
+fn draw(g: &mut Rng, low: f64, high: f64) -> f64 {
+    let r = next(&mut g);
+    low + (high - low) * ((r >> 11) as% f64 / 9007199254740992.0)
+}
+
+/// A point of a rectangle.
+fn spot(g: &mut Rng, within: Rect) -> Point {
+    let x = draw(&mut g, within.left, within.right);
+    let y = draw(&mut g, within.bottom, within.top);
+    point(x, y)
+}
+
+/// The numbers for `verify.py`: a line with `= name`, then one line with the bits of each.
+fn put(x: f64)
+    uses io
+{
+    print_uint(f64_to_bits(x));
+    println();
+}
+
+fn put_color(c: Rgba)
+    uses io
+{
+    put(c.r);
+    put(c.g);
+    put(c.b);
+}
+
+fn title(name: &[u8], n: usize)
+    uses io
+{
+    print_str("= ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(n as u64);
+    println();
+}
+
+fn put_path(p: &Path)
+    uses io
+{
+    for i in 0..p.verbs.len() {
+        put(
+            match p.verbs[i] {
+                Verb::Move => 0.0,
+                Verb::Line => 1.0,
+                Verb::Curve => 2.0,
+                Verb::Close => 3.0,
+            },
+        );
+    }
+    println();
+    for i in 0..p.points.len() {
+        put(p.points[i].x);
+        put(p.points[i].y);
+    }
+}
+
+fn put_points(p: &[Point])
+    uses io
+{
+    for i in 0..p.len() {
+        put(p[i].x);
+        put(p[i].y);
+    }
+}
+
+fn numbers() -> Result<(), Error>
+    uses io, alloc
+{
+    let kinds = [
+        Marker::Circle,
+        Marker::Square,
+        Marker::Diamond,
+        Marker::Up,
+        Marker::Down,
+        Marker::Left,
+        Marker::Right,
+        Marker::Pentagon,
+        Marker::Hexagon,
+        Marker::Star,
+        Marker::Plus,
+        Marker::Cross,
+        Marker::Asterisk,
+    ];
+    for i in 0..13usize {
+        title("marker", if is_open(kinds[i]) { 1 } else { 0 });
+        let m = marker(kinds[i], 10.0);
+        put_path(&m);
+    }
+    let mut g: Rng = seeded(11);
+    for i in 0..8usize {
+        let from = draw(&mut g, -400.0, 400.0);
+        let to = draw(&mut g, -400.0, 400.0);
+        title("arc", i);
+        put(from);
+        put(to);
+        println();
+        let mut a = Path::new();
+        arc(&mut a, 3.0, -2.0, 7.0, turn(from), turn(to), false);
+        put_path(&a);
+    }
+    title("turn", 0);
+    for i in 0..60usize {
+        let d = if i < 20 { 90.0 * i as% f64 - 900.0 } else { draw(&mut g, -1000.0, 1000.0) };
+        let t = turn(d);
+        put(d);
+        put(t.cos);
+        put(t.sin);
+    }
+    for i in 0..20usize {
+        title("bounds", i);
+        let mut c = Path::new();
+        let square = rect(0.0, 0.0, 9.0, 9.0);
+        let start = spot(&mut g, square);
+        c.move_to(start.x, start.y);
+        for j in 0..2usize {
+            let u = spot(&mut g, square);
+            let v = spot(&mut g, square);
+            let w = spot(&mut g, square);
+            c.curve_to(u.x, u.y, v.x, v.y, w.x, w.y);
+        }
+        put_path(&c);
+        println();
+        if let Some(b) = bounds(&c) {
+            put(b.left);
+            put(b.bottom);
+            put(b.right);
+            put(b.top);
+        }
+    }
+    let to = rect(0.0, 0.0, 10.0, 6.0);
+    for i in 0..12usize {
+        let mut points: Vec<Point> = vec_new();
+        for j in 0..7usize {
+            let p = spot(&mut g, rect(-5.0, -4.0, 15.0, 10.0));
+            push(&mut points, p)?;
+        }
+        title("clip", i);
+        put_points(&points);
+        println();
+        let mut p = Path::new();
+        clip_line(&mut p, &points, to);
+        put_path(&p);
+        println();
+        let mut q = Path::new();
+        clip_polygon(&mut q, &points, to)?;
+        put_points(&q.points);
+    }
+    let mut walk: Vec<Point> = vec_new();
+    let mut y: f64 = 0.0;
+    for i in 0..300usize {
+        y += draw(&mut g, -1.0, 1.0);
+        push(&mut walk, point(i as% f64, y))?;
+    }
+    title("simplify", 0);
+    put_points(&walk);
+    println();
+    let few = simplified(&walk, 0.75)?;
+    put_points(&few);
+    println();
+    let thin = thinned(&walk, 1.5)?;
+    put_points(&thin);
+    paints()
+}
+
+fn paints() -> Result<(), Error>
+    uses io, alloc
+{
+    let eight = okabe_ito();
+    let more = ten();
+    for i in 0..18usize {
+        let c = if i < 8 { eight[i] } else { more[i - 8] };
+        title("color", i);
+        put_color(c);
+        let x = light(c);
+        put(x.r);
+        put(x.g);
+        put(x.b);
+        let o = oklab(x);
+        put(o.l);
+        put(o.a);
+        put(o.b);
+        let l = cielab(x);
+        put(l.l);
+        put(l.a);
+        put(l.b);
+        let m = from_oklab(o);
+        put(m.r);
+        put(m.g);
+        put(m.b);
+        let n = from_cielab(l);
+        put(n.r);
+        put(n.g);
+        put(n.b);
+        put_color(seen(c, Vision::Protan));
+        put_color(seen(c, Vision::Deutan));
+        put_color(seen(c, Vision::Tritan));
+        put(luminance(c));
+        put(contrast(c, grey(1.0)));
+    }
+    let maps = [
+        Map::Lagoon,
+        Map::Ember,
+        Map::Blue,
+        Map::Grey,
+        Map::BlueRed,
+        Map::PurpleGreen,
+        Map::Cycle,
+    ];
+    for i in 0..7usize {
+        title("map", i);
+        let table = colors(maps[i], 65)?;
+        for j in 0..table.len() {
+            put_color(table[j]);
+        }
+    }
+    let stops = [hex(0xFFFFFF), hex(0xE69F00), hex(0x000000)];
+    let table = blend(&stops, 9)?;
+    title("blend", 0);
+    for j in 0..table.len() {
+        put_color(table[j]);
+    }
+    title("pick", 0);
+    for j in 0..23usize {
+        let t = 0.1 * j as% f64 - 0.6;
+        if let Some(c) = pick(&table, t) {
+            put(t);
+            put_color(c);
+        }
+    }
+    Ok(())
+}

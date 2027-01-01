@@ -1,0 +1,136 @@
+// The header blocks of RFC 7541, Appendix C, with the fields, the dynamic
+// table and its size after each.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use lists::add;
+use lists::built;
+
+pub const COUNT: usize = 16;
+
+#[derive(Copy)]
+pub struct Facts {
+    /// The limit of a new table, or 0 to go on with the last one.
+    pub limit: usize,
+    /// The size of the table after the block.
+    pub size: usize,
+}
+
+const LIMITS: [usize; 16] = [4096, 4096, 4096, 4096, 4096, 0, 0, 4096, 0, 0, 256, 0, 0, 256, 0, 0];
+const SIZES: [usize; 16] = [55, 0, 0, 0, 57, 110, 164, 57, 110, 164, 222, 222, 215, 222, 222, 215];
+
+pub fn facts(i: usize) -> Facts { Facts { limit: LIMITS[i], size: SIZES[i] } }
+
+fn bytes(text: &[u8]) -> Vec<u8> uses alloc {
+    let done = std::hex::decode(&text);
+    let out: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return out;
+}
+
+pub fn block(i: usize) -> Vec<u8> uses alloc {
+    // C.2.1
+    if i == 0 { return bytes(b"400a637573746f6d2d6b65790d637573746f6d2d686561646572"); }
+    // C.2.2
+    if i == 1 { return bytes(b"040c2f73616d706c652f70617468"); }
+    // C.2.3
+    if i == 2 { return bytes(b"100870617373776f726406736563726574"); }
+    // C.2.4
+    if i == 3 { return bytes(b"82"); }
+    // C.3.1
+    if i == 4 { return bytes(b"828684410f7777772e6578616d706c652e636f6d"); }
+    // C.3.2
+    if i == 5 { return bytes(b"828684be58086e6f2d6361636865"); }
+    // C.3.3
+    if i == 6 { return bytes(b"828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"); }
+    // C.4.1
+    if i == 7 { return bytes(b"828684418cf1e3c2e5f23a6ba0ab90f4ff"); }
+    // C.4.2
+    if i == 8 { return bytes(b"828684be5886a8eb10649cbf"); }
+    // C.4.3
+    if i == 9 { return bytes(b"828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"); }
+    // C.5.1
+    if i == 10 { return bytes(b"4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"); }
+    // C.5.2
+    if i == 11 { return bytes(b"4803333037c1c0bf"); }
+    // C.5.3
+    if i == 12 { return bytes(b"88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31"); }
+    // C.6.1
+    if i == 13 { return bytes(b"488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3"); }
+    // C.6.2
+    if i == 14 { return bytes(b"4883640effc1c0bf"); }
+    // C.6.3
+    return bytes(b"88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007");
+}
+
+fn dated(out: &mut Writer, later: bool) uses alloc {
+    if later { add(&mut out, b"date", b"Mon, 21 Oct 2013 20:13:22 GMT"); }
+    else { add(&mut out, b"date", b"Mon, 21 Oct 2013 20:13:21 GMT"); }
+}
+
+fn request(out: &mut Writer, i: usize) uses alloc {
+    add(&mut out, b":method", b"GET");
+    if i == 2 { add(&mut out, b":scheme", b"https"); } else { add(&mut out, b":scheme", b"http"); }
+    if i == 2 { add(&mut out, b":path", b"/index.html"); } else { add(&mut out, b":path", b"/"); }
+    add(&mut out, b":authority", b"www.example.com");
+    if i == 1 { add(&mut out, b"cache-control", b"no-cache"); }
+    if i == 2 { add(&mut out, b"custom-key", b"custom-value"); }
+}
+
+fn location(out: &mut Writer) uses alloc { add(&mut out, b"location", b"https://www.example.com"); }
+
+fn cookie(out: &mut Writer) uses alloc {
+    add(&mut out, b"set-cookie", b"foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1");
+}
+
+fn response(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { add(&mut out, b":status", b"302"); }
+    else if i == 1 { add(&mut out, b":status", b"307"); }
+    else { add(&mut out, b":status", b"200"); }
+    add(&mut out, b"cache-control", b"private");
+    dated(&mut out, i == 2);
+    location(&mut out);
+    if i == 2 {
+        add(&mut out, b"content-encoding", b"gzip");
+        cookie(&mut out);
+    }
+}
+
+/// The decoded fields.
+pub fn fields(i: usize) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    if i == 0 { add(&mut out, b"custom-key", b"custom-header"); }
+    else if i == 1 { add(&mut out, b":path", b"/sample/path"); }
+    else if i == 2 { add(&mut out, b"password", b"secret"); }
+    else if i == 3 { add(&mut out, b":method", b"GET"); }
+    else if i < 10 { request(&mut out, (i - 4) % 3); }
+    else { response(&mut out, (i - 10) % 3); }
+    built(&mut out)
+}
+
+/// The table after the block, newest entry first.
+pub fn table(i: usize) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    if i == 0 { add(&mut out, b"custom-key", b"custom-header"); }
+    else if i >= 10 {
+        let k = (i - 10) % 3;
+        if k == 1 { add(&mut out, b":status", b"307"); }
+        if k == 2 {
+            cookie(&mut out);
+            add(&mut out, b"content-encoding", b"gzip");
+            dated(&mut out, true);
+        } else {
+            location(&mut out);
+            dated(&mut out, false);
+            add(&mut out, b"cache-control", b"private");
+        }
+        if k == 0 { add(&mut out, b":status", b"302"); }
+    } else if i >= 4 {
+        let k = (i - 4) % 3;
+        if k == 2 { add(&mut out, b"custom-key", b"custom-value"); }
+        if k > 0 { add(&mut out, b"cache-control", b"no-cache"); }
+        add(&mut out, b":authority", b"www.example.com");
+    }
+    built(&mut out)
+}

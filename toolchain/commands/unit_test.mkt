@@ -1,0 +1,135 @@
+// Cases of the package tool that no package reaches. unit_check.sh runs them.
+//   unit_test select                         the modules of a small standard
+//                                            library that a program names
+//   unit_test generic                        the names of generic items
+//   unit_test fetch|update ARGUMENT ...      these commands of kamotsu, with
+//                                            stand_in/dr_compat.mkt
+use cert_text::List;
+use src_object::Object;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return vec_new(); }
+    cert_text::copy(&words[0..n as usize])
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+// A graph with one program of language 0.2 that has this source.
+fn program(source: &[u8]) -> src_graph::Graph uses alloc {
+    let mut g = src_graph::graph();
+    let n = cert_value::table(&mut g.d);
+    let manifest = cert_value::table(&mut g.d);
+    cert_value::put_text(&mut g.d,manifest,b"name",b"app");
+    cert_value::put_text(&mut g.d,manifest,b"language",b"0.2.0");
+    cert_value::member(&mut g.d,n,b"manifest",manifest);
+    let paths = cert_value::put_array(&mut g.d,n,b"paths");
+    cert_value::push_text(&mut g.d,paths,b"src/main.mkt");
+    src_object::add(&mut g.files,b"app/src/main.mkt",&source,false);
+    src_graph::attach(&mut g,n);
+    g
+}
+
+fn holds(library: &Object, source: &[u8], want: &[u8]) -> bool uses alloc,io {
+    let g = program(&source);
+    let list = cmd_needs::carried_modules(&g,&library);
+    let mut got: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&list) {
+        let name = cert_text::entry(&list,i);
+        if i > 0 { cert_text::put(&mut got,b" "); }
+        cert_text::put(&mut got,&name);
+    }
+    if is(&got,&want) { return true; }
+    eprint_bytes(b"unit_test: ");
+    eprint_bytes(&source);
+    eprint_bytes(b" selects `");
+    eprint_bytes(&got);
+    eprint_bytes(b"` and not `");
+    eprint_bytes(&want);
+    eprint_bytes(b"`\n");
+    false
+}
+
+// std::env and std::bytes name each other here. The selection ends, and the
+// companions come with their module.
+fn cycles() -> bool uses alloc,io {
+    let mut o = src_object::empty();
+    src_object::add(&mut o,b"std/env.mkt",b"use std::bytes;",false);
+    src_object::add(&mut o,b"std/env.spec.mkt",b"",false);
+    src_object::add(&mut o,b"std/bytes.mkt",b"use std::env;",false);
+    src_object::add(&mut o,b"std/unused.mkt",b"",false);
+    src_object::add(&mut o,b"std/intrinsics.spec.mkt",b"",false);
+    let both = b"std/bytes.mkt std/env.mkt std/env.spec.mkt";
+    let mut good = holds(&o,b"use std /* comment */ :: env;",&both);
+    if !holds(&o,b"std::env::snapshot()",&both) { good = false; }
+    if !holds(&o,b"use std::bytes;",&both) { good = false; }
+    if !holds(&o,b"// use std::env;\nfn main() { let s = b\"std::unused\"; } /* std::env */",b"") { good = false; }
+    if !holds(&o,b"use std::intrinsics;",b"") { good = false; }
+    good
+}
+
+fn derived() -> bool uses alloc,io {
+    let mut o = src_object::empty();
+    src_object::add(&mut o,b"std/cmp.mkt",b"",false);
+    src_object::add(&mut o,b"std/cmp.spec.mkt",b"",false);
+    let both = b"std/cmp.mkt std/cmp.spec.mkt";
+    let mut good = holds(&o,b"#[derive(Copy, Clone, Eq)]",&both);
+    if !holds(&o,b"#[derive(Eq)]",&both) { good = false; }
+    if !holds(&o,b"#[derive(Clone)]",&both) { good = false; }
+    if !holds(&o,b"#[derive(Copy)]",b"") { good = false; }
+    if !holds(&o,b"// #[derive(Clone)]",b"") { good = false; }
+    if !holds(&o,b"let name = \"#[derive(Eq)]\";",b"") { good = false; }
+    good
+}
+
+fn generic(item: &[u8], want: &[u8]) -> bool uses io {
+    let end = dr_explain::template(&item);
+    if is(&item[0..end],&want) { return true; }
+    eprint_bytes(b"unit_test: ");
+    eprint_bytes(&item);
+    eprint_bytes(b" belongs to `");
+    eprint_bytes(&item[0..end]);
+    eprint_bytes(b"` and not `");
+    eprint_bytes(&want);
+    eprint_bytes(b"`\n");
+    false
+}
+
+// Nested types neither split nor merge generic items.
+fn templates() -> bool uses io {
+    let mut good = generic(b"m::pass<Vec<Option<p::Entry>>,3>",b"m::pass");
+    if !generic(b"m::Box<u8>::map<u16>",b"m::Box<u8>::map") { good = false; }
+    if !generic(b"m::<m::Key as sort::Ord>::cmp",b"") { good = false; }
+    if !generic(b"m::pass<u8>::{closure#0}",b"") { good = false; }
+    good
+}
+
+// The status of the command.
+fn run() -> i32 uses alloc,env,fs,io,time {
+    let command = argument(1);
+    if is(&command,b"select") {
+        let one = cycles();
+        let two = derived();
+        return if one && two { 0i32 } else { 1i32 };
+    }
+    if is(&command,b"generic") { return if templates() { 0i32 } else { 1i32 }; }
+    let mut args = cert_text::list();
+    let mut i = 2usize;
+    while true {
+        let word = argument(i);
+        if word.len() == 0 { break; }
+        cert_text::push(&mut args,&word);
+        i += 1;
+    }
+    let mut r = cmd_report::reporter(false,false);
+    let root = match host::canonical(b".") { Ok(p) => p, Err(_) => { return 3; }, };
+    if is(&command,b"fetch") { return cmd_sources::run(&mut r,&root,&command,&args); }
+    if is(&command,b"update") { return cmd_update::run(&mut r,&root,&args); }
+    2
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let status = run();
+    if status != 0 { let _never = host_calls::sys_exit(status); }
+}

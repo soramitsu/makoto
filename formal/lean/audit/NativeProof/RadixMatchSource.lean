@@ -1,4 +1,4 @@
-/- Generated from the verifier's actual recursive expression builders. -/
+/- Generated from the bodies that np_radix.mkt compares. -/
 import audit.NativeProof.RadixSyntax
 namespace NativeProof.RadixSyntax
 

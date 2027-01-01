@@ -1,0 +1,456 @@
+use ml_neighbors_kernel::{Rule, lowered};
+use ml_pow::pow;
+use ml_real::{INFINITY, LARGEST};
+use ml_vec::row_fits;
+
+const WIDE: usize = 8;
+
+/// 2^-900 and 2^-450.
+const SMALL: f64 = 1.1830521861667747e-271;
+
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+// Centres
+
+fn read_centre(pair: &[f64], side: usize, centre: &mut [f64])
+    requires pair.len() == 2 * centre.len() + 2 && side < 2
+    ensures centre.len() == old(centre).len()
+{
+    for j in 0..centre.len()
+        invariant centre.len() == old(centre).len()
+    {
+        centre[j] = pair[2 * j + side + 2];
+    }
+}
+
+fn write_centre(pair: &mut [f64], side: usize, centre: &[f64])
+    requires pair.len() == 2 * centre.len() + 2 && side < 2
+    ensures pair.len() == old(pair).len()
+{
+    for j in 0..centre.len()
+        invariant pair.len() == old(pair).len()
+    {
+        pair[2 * j + side + 2] = centre[j];
+    }
+}
+
+fn add_part(centre: &mut [f64], row: &[f64], part: f64)
+    requires centre.len() == row.len()
+    ensures centre.len() == old(centre).len()
+{
+    for j in 0..row.len()
+        invariant centre.len() == old(centre).len()
+    {
+        centre[j] = centre[j] + row[j] * part;
+    }
+}
+
+/// The mean, added up from parts so that it does not overflow.
+fn middle(rows: &[f64], count: usize, dims: usize, ids: &[usize], centre: &mut [f64])
+    requires rows.len() == count * dims && centre.len() == dims
+    ensures centre.len() == old(centre).len()
+{
+    for j in 0..dims
+        invariant centre.len() == dims
+    {
+        centre[j] = 0.0;
+    }
+    let part = 1.0 / ids.len() as% f64;
+    for t in 0..ids.len()
+        invariant centre.len() == dims
+    {
+        let i = ids[t];
+        if i < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+            }
+            add_part(&mut centre, &rows[i * dims..i * dims + dims], part);
+        }
+    }
+}
+
+// Lengths in units of totals. The order of the additions is not that of the kernel. Only the
+// size of the error counts here.
+
+fn square_eight(s: &mut [f64], x: &[f64], y: &[f64])
+    requires s.len() == 8 && x.len() == 8 && y.len() == 8
+{
+    for b in 0..WIDE {
+        let d = x[b] - y[b];
+        s[b] = s[b] + d * d;
+    }
+}
+
+fn magnitude_eight(s: &mut [f64], x: &[f64], y: &[f64])
+    requires s.len() == 8 && x.len() == 8 && y.len() == 8
+{
+    for b in 0..WIDE {
+        s[b] = s[b] + f64_abs(x[b] - y[b]);
+    }
+}
+
+fn sum_of(s: &[f64]) -> f64
+    requires s.len() == 8
+{
+    ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]))
+}
+
+fn squares(x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    let steps = x.len() / WIDE;
+    let mut s: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        square_eight(&mut s, &x[8 * k..8 * k + 8], &y[8 * k..8 * k + 8]);
+    }
+    let mut total = sum_of(&s);
+    for j in WIDE * steps..x.len() {
+        let d = x[j] - y[j];
+        total = total + d * d;
+    }
+    total
+}
+
+fn magnitudes(x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    let steps = x.len() / WIDE;
+    let mut s: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        magnitude_eight(&mut s, &x[8 * k..8 * k + 8], &y[8 * k..8 * k + 8]);
+    }
+    let mut total = sum_of(&s);
+    for j in WIDE * steps..x.len() {
+        total = total + f64_abs(x[j] - y[j]);
+    }
+    total
+}
+
+fn largest(x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    let mut most = 0.0;
+    for j in 0..x.len() {
+        most = larger(f64_abs(x[j] - y[j]), most);
+    }
+    most
+}
+
+fn power(m: Measure, x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    let top = largest(&x, &y);
+    if top == 0.0 || !(top <= LARGEST) {
+        return top;
+    }
+    let mut s = 0.0;
+    for j in 0..x.len() {
+        s = s + pow(f64_abs(x[j] - y[j]) / top, m.p);
+    }
+    top * pow(s, m.inverse)
+}
+
+fn length(m: Measure, x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    match m.rule {
+        Rule::Root => squares(&x, &y),
+        Rule::Half => squares(&x, &y),
+        Rule::Sum => magnitudes(&x, &y),
+        Rule::Largest => largest(&x, &y),
+        Rule::Power => power(m, &x, &y),
+    }
+}
+
+/// The row that is farthest from `centre`, with its length.
+struct Far {
+    row: usize,
+    length: f64,
+}
+
+/// A length that is not a number counts as infinite.
+fn farthest(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    centre: &[f64],
+) -> Far
+    requires rows.len() == count * dims && centre.len() == dims
+{
+    let mut row: usize = 0;
+    let mut most = 0.0;
+    for t in 0..ids.len() {
+        let i = ids[t];
+        if i < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+            }
+            let l = length(m, &rows[i * dims..i * dims + dims], &centre);
+            if !(l <= most) {
+                row = i;
+                most = if l <= LARGEST { l } else { INFINITY };
+            }
+        }
+    }
+    Far { row: row, length: most }
+}
+
+/// Whether totals are squares.
+fn is_squared(m: Measure) -> bool {
+    match m.rule {
+        Rule::Root => true,
+        Rule::Half => true,
+        Rule::Sum => false,
+        Rule::Largest => false,
+        Rule::Power => false,
+    }
+}
+
+pub fn write_ball(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    side: usize,
+    pair: &mut [f64],
+    centre: &mut [f64],
+) {
+    middle(&rows, count, dims, &ids, &mut centre);
+    write_centre(&mut pair, side, &centre);
+    let far = farthest(m, &rows, count, dims, &ids, &centre);
+    pair[side] = if is_squared(m) { f64_sqrt(larger(far.length, SMALL)) } else { far.length };
+}
+
+fn copy_row(rows: &[f64], count: usize, dims: usize, i: usize, to: &mut [f64])
+    requires rows.len() == count * dims && to.len() == dims
+    ensures to.len() == old(to).len()
+{
+    if i < count {
+        proof {
+            row_fits(i as int, count as int, dims as int);
+        }
+        for j in 0..dims
+            invariant to.len() == dims
+        {
+            to[j] = rows[i * dims + j];
+        }
+    }
+}
+
+/// Turn the point in `from` into the direction to `to`, with a largest magnitude of 1.
+fn point_to(from: &mut [f64], to: &[f64])
+    requires from.len() == to.len()
+    ensures from.len() == old(from).len()
+{
+    let most = largest(&from, &to);
+    // Half of each, because the difference can overflow.
+    let factor = if most > 0.0 && most <= LARGEST { 1.0 / most } else { 0.5 };
+    for j in 0..to.len()
+        invariant from.len() == old(from).len()
+    {
+        from[j] = to[j] * factor - from[j] * factor;
+    }
+}
+
+pub fn along(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    side: usize,
+    pair: &[f64],
+    centre: &mut [f64],
+    keys: &mut [f64],
+) {
+    read_centre(&pair, side, &mut centre);
+    let a = farthest(m, &rows, count, dims, &ids, &centre);
+    copy_row(&rows, count, dims, a.row, &mut centre);
+    let b = farthest(m, &rows, count, dims, &ids, &centre);
+    if b.row < count {
+        proof {
+            row_fits(b.row as int, count as int, dims as int);
+        }
+        point_to(&mut centre, &rows[b.row * dims..b.row * dims + dims]);
+    }
+    for t in 0..ids.len()
+        invariant keys.len() == old(keys).len()
+        invariant centre.len() == dims
+    {
+        let i = ids[t];
+        if i < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+            }
+            keys[t] = ml_vector::dot(&rows[i * dims..i * dims + dims], &centre);
+        }
+    }
+}
+
+// Bounds
+
+fn two_powers(m: Measure, centres: &[f64], q: &[f64], s: &mut [f64])
+    requires centres.len() == 2 * q.len() && s.len() == 2
+{
+    let mut top: [f64; 2] = [0.0; 2];
+    for j in 0..q.len() {
+        for i in 0..2usize {
+            top[i] = larger(f64_abs(centres[2 * j + i] - q[j]), top[i]);
+        }
+    }
+    for i in 0..2usize {
+        if top[i] > 0.0 && top[i] <= LARGEST {
+            let mut sum = 0.0;
+            for j in 0..q.len() {
+                sum = sum + pow(f64_abs(centres[2 * j + i] - q[j]) / top[i], m.p);
+            }
+            s[i] = top[i] * pow(sum, m.inverse);
+        } else {
+            s[i] = top[i];
+        }
+    }
+}
+
+fn square_four(s: &mut [f64], c: &[f64], y: &[f64])
+    requires s.len() == 8 && c.len() == 8 && y.len() == 4
+{
+    for i in 0..4usize {
+        for b in 0..2usize {
+            let d = c[2 * i + b] - y[i];
+            s[2 * i + b] = s[2 * i + b] + d * d;
+        }
+    }
+}
+
+fn square_one(s: &mut [f64], c: &[f64], y: f64)
+    requires s.len() == 2 && c.len() == 2
+{
+    for b in 0..2usize {
+        let d = c[b] - y;
+        s[b] = s[b] + d * d;
+    }
+}
+
+fn two_squares(centres: &[f64], q: &[f64], total: &mut [f64])
+    requires centres.len() == 2 * q.len() && total.len() == 2
+{
+    let steps = q.len() / 4;
+    let mut s: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        square_four(&mut s, &centres[8 * k..8 * k + 8], &q[4 * k..4 * k + 4]);
+    }
+    let mut sums: [f64; 2] = [0.0; 2];
+    for i in 0..4usize {
+        for b in 0..2usize {
+            sums[b] = sums[b] + s[2 * i + b];
+        }
+    }
+    for j in 4 * steps..q.len() {
+        square_one(&mut sums, &centres[2 * j..2 * j + 2], q[j]);
+    }
+    total[0] = sums[0];
+    total[1] = sums[1];
+}
+
+fn magnitude_four(s: &mut [f64], c: &[f64], y: &[f64])
+    requires s.len() == 8 && c.len() == 8 && y.len() == 4
+{
+    for i in 0..4usize {
+        for b in 0..2usize {
+            s[2 * i + b] = s[2 * i + b] + f64_abs(c[2 * i + b] - y[i]);
+        }
+    }
+}
+
+fn magnitude_one(s: &mut [f64], c: &[f64], y: f64)
+    requires s.len() == 2 && c.len() == 2
+{
+    for b in 0..2usize {
+        s[b] = s[b] + f64_abs(c[b] - y);
+    }
+}
+
+fn two_magnitudes(centres: &[f64], q: &[f64], total: &mut [f64])
+    requires centres.len() == 2 * q.len() && total.len() == 2
+{
+    let steps = q.len() / 4;
+    let mut s: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        magnitude_four(&mut s, &centres[8 * k..8 * k + 8], &q[4 * k..4 * k + 4]);
+    }
+    let mut sums: [f64; 2] = [0.0; 2];
+    for i in 0..4usize {
+        for b in 0..2usize {
+            sums[b] = sums[b] + s[2 * i + b];
+        }
+    }
+    for j in 4 * steps..q.len() {
+        magnitude_one(&mut sums, &centres[2 * j..2 * j + 2], q[j]);
+    }
+    total[0] = sums[0];
+    total[1] = sums[1];
+}
+
+fn largest_one(s: &mut [f64], c: &[f64], y: f64)
+    requires s.len() == 2 && c.len() == 2
+{
+    for b in 0..2usize {
+        s[b] = larger(f64_abs(c[b] - y), s[b]);
+    }
+}
+
+fn two_largest(centres: &[f64], q: &[f64], total: &mut [f64])
+    requires centres.len() == 2 * q.len() && total.len() == 2
+{
+    let mut most: [f64; 2] = [0.0; 2];
+    for j in 0..q.len() {
+        largest_one(&mut most, &centres[2 * j..2 * j + 2], q[j]);
+    }
+    total[0] = most[0];
+    total[1] = most[1];
+}
+
+/// The totals from the query to both centres.
+fn to_centres(m: Measure, centres: &[f64], q: &[f64], total: &mut [f64])
+    requires centres.len() == 2 * q.len() && total.len() == 2
+{
+    match m.rule {
+        Rule::Root => two_squares(&centres, &q, &mut total),
+        Rule::Half => two_squares(&centres, &q, &mut total),
+        Rule::Sum => two_magnitudes(&centres, &q, &mut total),
+        Rule::Largest => two_largest(&centres, &q, &mut total),
+        Rule::Power => two_powers(m, &centres, &q, &mut total),
+    }
+}
+
+/// The bound for a ball of `radius` whose centre has the total `s`.
+fn beyond(m: Measure, s: f64, radius: f64) -> f64 {
+    let squared = is_squared(m);
+    // The comparisons are false for a NaN.
+    if !(s <= LARGEST) || (squared && s < SMALL) {
+        return 0.0;
+    }
+    let d = if squared { f64_sqrt(s) } else { s };
+    let gap = ((d - radius) - m.slack * (d + radius)) - 2e-323;
+    if !(gap > 0.0) {
+        return 0.0;
+    }
+    if !squared {
+        return lowered(m, gap);
+    }
+    let square = gap * gap;
+    lowered(m, if square <= LARGEST { square } else { LARGEST })
+}
+
+pub fn ball_totals(m: Measure, pair: &[f64], q: &[f64], low: &mut [f64], near: &mut [f64]) {
+    let n = pair.len();
+    to_centres(m, &pair[2..n], &q, &mut near);
+    for i in 0..2usize {
+        low[i] = beyond(m, near[i], pair[i]);
+    }
+}

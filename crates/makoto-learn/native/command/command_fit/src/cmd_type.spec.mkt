@@ -1,0 +1,147 @@
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_text::Span;
+
+// The description of a function by the host, whose form is in `host/describe.rs`. A node is an
+// index into the nodes of the message, and `types` is the node of the list of definitions.
+
+/// Types inside each other that a description is followed into, the outermost included.
+pub const LEVELS: usize = 33;
+
+/// The host sent something other than a description.
+pub fn malformed() -> Failure
+    uses alloc
+    ensures result.kind == Error::Shape || result.kind == Error::Memory;
+
+example malformed() admits Failure { kind: Error::Memory, text: [] };
+example malformed() forbids Failure { kind: Error::Domain, text: [] };
+
+/// The node of the entry `key`, which every description has.
+pub fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, Failure>
+    uses alloc
+    ensures k >= v.nodes.len() ==> is_err(result);
+
+example need(Value { bytes: [], nodes: [] }, 0, "a") admits Err(
+    Failure { kind: Error::Memory, text: [] },
+);
+example need(Value { bytes: [], nodes: [] }, 0, "a") forbids Ok(1);
+
+/// The first entry of the list at node `k`.
+pub fn after_head(k: usize) -> usize
+    ensures result >= k
+    ensures k < usize::MAX ==> result == k + 1;
+
+example after_head(3) == 4;
+example after_head(3) != 3;
+
+/// Whether node `k` is this text.
+pub fn says(v: &Value, k: usize, text: &[u8]) -> bool
+    ensures k >= v.nodes.len() ==> !result;
+
+example says(Value { bytes: [], nodes: [] }, 0, "a") == false;
+example says(Value { bytes: [], nodes: [] }, 0, "a") != true;
+
+/// Whether the entry `key` at node `d` has this truth value.
+pub fn holds(v: &Value, d: usize, key: &[u8], wanted: bool) -> bool
+    ensures v.nodes.len() == 0 ==> !result;
+
+example holds(Value { bytes: [], nodes: [] }, 0, "a", true) == false;
+example holds(Value { bytes: [], nodes: [] }, 0, "a", true) != true;
+
+/// Append the text at node `k`.
+pub fn put_contents(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_contents(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example put_contents(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Whether a parameter is passed this way.
+pub fn mode(v: &Value, param: usize, name: &[u8]) -> bool
+    ensures v.nodes.len() == 0 ==> !result;
+
+example mode(Value { bytes: [], nodes: [] }, 0, "ref") == false;
+example mode(Value { bytes: [], nodes: [] }, 0, "ref") != true;
+
+/// The definition that a type refers to by its number. `k` is the node of the kind in front of
+/// the number.
+pub fn definition(v: &Value, types: usize, k: usize) -> Option<usize>
+    ensures v.nodes.len() == 0 ==> result == None;
+
+example definition(Value { bytes: [], nodes: [] }, 0, 0) == None;
+example definition(Value { bytes: [], nodes: [] }, 0, 0) != Some(1);
+
+/// The length of the module in `module::name`.
+pub fn prefix(s: &[u8]) -> usize
+    ensures result <= s.len();
+
+example prefix("ab::c") admits 2;
+example prefix("ab::c") forbids 7;
+
+/// The module in the name of the function at node `f`.
+pub fn home(v: &Value, f: usize) -> Span
+    ensures v.nodes.len() == 0 ==> result.start == 0 && result.end == 0;
+
+example home(Value { bytes: [], nodes: [] }, 0) == Span { start: 0, end: 0 };
+example home(Value { bytes: [], nodes: [] }, 0) != Span { start: 0, end: 1 };
+
+/// Append the name of the type defined at node `d` as the module at `module` writes it.
+pub fn put_type_name(v: &Value, d: usize, module: Span, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_type_name(
+    Value { bytes: [], nodes: [] },
+    0,
+    Span { start: 0, end: 0 },
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example put_type_name(
+    Value { bytes: [], nodes: [] },
+    0,
+    Span { start: 0, end: 0 },
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append the type at node `k` as a message of the Rust learner prints it. `fuel` bounds the
+/// types inside each other.
+pub fn put_unknown(v: &Value, types: usize, k: usize, fuel: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    decreases fuel;
+
+example put_unknown(
+    Value { bytes: [], nodes: [] },
+    0,
+    0,
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example put_unknown(
+    Value { bytes: [], nodes: [] },
+    0,
+    0,
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Whether the parameters of the function at node `f` can be learned at all, in the order of the
+/// checks in Rust.
+pub fn eligible(v: &Value, f: usize, params: usize) -> Result<(), Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result);
+
+example eligible(Value { bytes: [], nodes: [] }, 0, 0) admits Err(
+    Failure { kind: Error::Memory, text: [] },
+);
+example eligible(Value { bytes: [], nodes: [] }, 0, 0) forbids Ok(());

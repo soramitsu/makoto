@@ -1,17 +1,17 @@
 # RS16 geometry and recovery
 
-Run from the Makoto workspace root with Python 3.11 or later, a C11 compiler
-and the pinned `libraries/iroha_primitives` Git object. To reproduce the
-Apple ARM64 run, use the same [compiler settings](../../../../docs/native-proof-tasks.md#library-host-effects)
-for both tools in a fresh target directory.
+Run from the Makoto workspace root with a C11 compiler and an export that
+contains `iroha_primitives`, made with `--original` as in the
+[trial instructions](../README.md#reproduce-the-trials). Use the toolchain
+from the same build throughout the run.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-python3 -B libraries/studies/host-callers/rs16/check.py --sanitize --controls
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/rs16/check.sh target/makoto/bin/kamotsu "$work/proofs" "$work/iroha_config" \
+    --sanitize --controls
 ```
 
-Pass `--kamotsu PATH --makotoc PATH` for a separate target directory.
-Omit `--sanitize` on other hosts. The [runner](check.py) verifies the
+Omit `--sanitize` on other hosts. The [runner](check.sh) verifies the
 pinned upstream tree and the [trial patch](../sources.toml) and runs in a
 temporary directory with the evidence cache disabled and Lean hidden.
 
@@ -37,9 +37,9 @@ temporary directory with the evidence cache disabled and Lean hidden.
   A separate control zeros the weights in a bounds certificate for
   `denominators` and recomputes its address. Verification must reject
   the arithmetic with K0207.
-* **Encoded bytes.** The [comparison](compare.py) links the C emitted by
-  `makotoc` to a small adapter. A Python implementation uses arbitrary
-  precision integer division for geometry and elimination of a Vandermonde
+* **Encoded bytes.** The [comparison](compare.mkt) compiles the module
+  together with an [independent reference](reference.mkt). The reference
+  uses 128-bit integer division for geometry and elimination of a Vandermonde
   matrix over GF(2¹⁶) for parity. It checks five pinned Rust vectors before
   testing recovery, padding, extra rows, insufficient input, scratch space
   and byte preservation outside the output. The inventory includes 3,053
@@ -51,6 +51,18 @@ temporary directory with the evidence cache disabled and Lean hidden.
   parity dimensions with 1,279 recovery masks. It checks the first and last
   possible sets of consecutive sources, every row supplied, one missing
   source too many and a bit above the last row when it fits in the mask.
+
+Run the comparison alone with a package that holds `src/rs16.mkt` and with
+`conformance/rs16_vectors.txt` of the same `iroha_primitives` export.
+
+```sh
+sh libraries/studies/host-callers/rs16/compare.sh PACKAGE VECTORS
+```
+
+`BIN` names the Makoto tools. The default build [leaves out](../plain.awk) the
+contracts and loop invariants of a scratch copy, as a release does. With
+`CHECKED=1` it evaluates them all, and `SANITIZE=1` adds the address and
+undefined behavior sanitizers.
 
 ## Linked assertions
 

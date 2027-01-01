@@ -1,0 +1,32 @@
+// Decode compact signature frames before any cryptographic check, with the
+// linked reader and the one it replaced. Each line of standard input holds a
+// frame and the expected bytes, or a minus sign.
+// packages: iroha_data_model norito
+// public: signed_payload::decode_signature
+mod probe;
+mod wire_prior;
+use std::bytes::equal;
+
+fn same(found: Option<[u8; 64]>, expected: &[u8]) -> bool {
+    match found {
+        Some(raw) => equal(&raw, &expected),
+        None => expected.len() == 0,
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(1048576);
+    let mut calls = probe::calls();
+    while probe::more(&cases) {
+        let wire = probe::octets(&mut cases);
+        let expected = probe::octets(&mut cases);
+        if expected.len() != 0 && expected.len() != 64 { probe::refuse(&mut cases); }
+        if probe::complete(&cases) {
+            let now = same(signed_payload::decode_signature(&wire), &expected);
+            let before = same(wire_prior::decode_signature(&wire), &expected);
+            probe::record(&mut calls, now && before);
+        }
+    }
+    let matched = probe::report(&calls, b"signed_payload::decode_signature");
+    probe::status(&cases, matched)
+}

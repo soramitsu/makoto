@@ -1,0 +1,1318 @@
+// The proof stage of the package commands: a Core program goes in, evidence
+// for its obligations and the verdict on each of them come out.
+//
+//   proof-stage [OPTIONS] KERNEL BUILD CORE
+//
+// It answers in one of two forms. `kamotsu check`, `build` and all commands
+// that go on to the back end pass --compile: assumptions refuse the program
+// before any proof, and every obligation has to be proved. Without it the
+// answer is that of `kamotsu prove`: each obligation is reported on its own,
+// also under assumptions, and with --lock the lock of the package is written.
+//
+// KERNEL holds the Core of the audited arithmetic checker (np_audited) and
+// BUILD the digest of the toolchain build that the evidence names, as 64
+// hexadecimal digits on its first line. Options, before the operands:
+//   --rules=1|2        the rules version of the goals
+//   --closed-tests     the goals of makoto-linear/5, for a root package that
+//                      asks for them. It needs --rules=2
+//   --closed-tests=held
+//                      the root asks for them, but its lock keeps the older
+//                      profile. This only changes the advice
+//   --root=DIR         a package directory with source files of the program.
+//                      It can be repeated. The first that has a file counts
+//   --item=ITEM        only the obligations of one item
+//   --store=DIR        the store of witnesses
+//   --jobs=N           how many processes search
+//   --output=DIR       writes goals.json, outcomes.json, report.json, uses
+//                      and the directory evidence there. DIR must be new
+//   --package=NAME     the name in messages
+//   --compile          see above
+//   --goals            only write goals.json into the output directory
+//   --goals=told       the same. With --lean it says how many goals there are
+//                      before it looks for Lean, if nothing is assumed
+//   --goals=admitted   the same. It also refuses a recursive definition that no
+//                      schema admits, as a replay does
+//   --explain=ID       the same, and what is known about one obligation in the
+//                      file `explained`, which an unknown one does not get.
+//                      With --lean the file `provenance` names its script
+//   --release          write the output for a release, which judges it. The
+//                      exit status is 0 also when a goal stays open
+//   --replay=DIR       the same for given evidence, with no search and no
+//                      store. DIR/list has a line for each obligation, `-` or
+//                      any other word, and DIR/N the object of number N
+//   --step=N           with --goals or --replay, the step of the verification
+//                      that runs this. Each error that refuses names it
+//   --coverage         the same as --release for `kamotsu proof-coverage`. It
+//                      also goes on after a definition that no schema admits.
+//                      The file `unadmitted` has a line for each of them
+//   --report=FILE      writes the proof report, laid out for people
+//   --export=DIR       writes a request for each open obligation
+//   --lock=FILE        writes Kamotsu.lock there
+//   --pins=FILE        the trees of the dependencies for it, a JSON table
+//   --message-format=json, --classroom
+//                      what cmd_report prints
+//   --part=K/N         answer for another process of this program
+//   --lean=DIR         the package has the profile saniwa/0.1, and DIR takes
+//                      the audited modules of its goals. With --compile the
+//                      pinned Lean proves only what the native checker left
+//                      open. Otherwise it proves or replays every goal
+//   --scripts=FILE     with --lean, the committed scripts: a line `own PATH`
+//                      or `linked PATH` for each, below a root
+//   --evidence=DIR     with --lean, the store of accepted objects
+//   --sources=DIR      with --lean, the package whose stale scripts get the
+//                      current goals in their headers once they are accepted
+//   --approved=DIGEST  with --lean, the kernel that --expect-plan approved
+//   --bases=FILE       a new file for the replay bases that were prepared,
+//                      a line `native DIGEST` or `lean DIGEST` for each
+//   --refused=FILE, --lean-refused=FILE
+//                      with --compile, why the policy of the package refuses
+//                      the native checker or Lean: a list {code, message,
+//                      notes} from the driver
+//
+// The exit status is 0 when every obligation is proved, 1 when one is not,
+// 2 for a wrong call and 3 when only this machine is in the way.
+//
+// A run with Lean also writes `kernel.json`, the identity of the pinned Lean
+// {kernel, proof_library, support}, and `plans.json`, a list with {proof,
+// stale} for each obligation. The worker processes of the Lean profile are
+// this program with an argument of pv_lean or ln_measure.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use diag::Sources;
+use ln_base::Base;
+use ln_toolchain::Toolchain;
+use ob_items::OB;
+use ob_items::OB_ID;
+use ob_items::OB_ROW;
+use ob_items::OB_SPAN;
+use ob_items::Obligations;
+use ob_ledger::Ledger;
+use ob_report::Seal;
+use ob_world::World;
+use ob_world::name_text;
+use pv_lean::Results;
+use pv_native::Part;
+use pv_scripts::Plans;
+use pv_second::Place;
+use src_object::Object;
+use std::byte_index::compare;
+
+const LIMIT: usize = 268435456;
+// What this program was started for.
+const PROVE: usize = 0;
+const GOALS: usize = 1;
+const RELEASE: usize = 2;
+const REPLAY: usize = 3;
+const COVERAGE: usize = 4;
+const NATIVE: [u8; 5] = b"K0207";
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+const INFRASTRUCTURE: i32 = 3;
+
+struct Options {
+    rules: u64, closed: bool, held: bool, told: bool, admitted: bool, jobs: usize, part: Part, mode: usize, compile: bool, json: bool, classroom: bool,
+    item: Vec<u8>, store: Vec<u8>, output: Vec<u8>, package: Vec<u8>, report: Vec<u8>, export: Vec<u8>,
+    lock: Vec<u8>, pins: Vec<u8>, given: Vec<u8>, explain: Vec<u8>, step: Vec<u8>,
+    lean: Vec<u8>, scripts: Vec<u8>, evidence: Vec<u8>, sources: Vec<u8>, approved: Vec<u8>,
+    bases: Vec<u8>, refused: Vec<u8>, lean_refused: Vec<u8>,
+    kernel: Vec<u8>, build: Vec<u8>, core: Vec<u8>,
+    roots: cert_text::List,
+    // The digest of the build, with its prefix.
+    toolchain: Vec<u8>,
+    // All words but --jobs and --output, for the processes that help.
+    again: cert_text::List
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+// The value of `--name=value`.
+fn value(word: &[u8], name: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if word.len() <= name.len() || !is(&word[0..name.len()],&name) { return false; }
+    cert_text::reset(&mut out,&word[name.len()..word.len()]);
+    true
+}
+
+fn number(word: &[u8]) -> usize {
+    match cert_names::parse_decimal(&word) { Some(n) => { if n < 4096 { return n as usize; } }, None => {}, }
+    0
+}
+
+fn parted(word: &[u8]) -> Option<Part> {
+    for i in 1usize..word.len() {
+        if word[i] != 47 { continue; }
+        let of = number(&word[i+1..word.len()]);
+        let at = number(&word[0..i]);
+        if of == 0 || at >= of || (at == 0 && !is(&word[0..i],b"0")) { return None; }
+        return Some(Part { at: at, of: of });
+    }
+    None
+}
+
+fn option(o: &mut Options, word: &[u8]) -> bool uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    if is(&word,b"--rules=1") { o.rules = 1; return true; }
+    if is(&word,b"--rules=2") { o.rules = 2; return true; }
+    if is(&word,b"--closed-tests") { o.closed = true; return true; }
+    if is(&word,b"--closed-tests=held") { o.held = true; return true; }
+    if is(&word,b"--compile") { o.compile = true; return true; }
+    if is(&word,b"--goals") { o.mode = GOALS; return true; }
+    if is(&word,b"--goals=told") { o.mode = GOALS; o.told = true; return true; }
+    if is(&word,b"--goals=admitted") { o.mode = GOALS; o.admitted = true; return true; }
+    if value(&word,b"--explain=",&mut o.explain) { o.mode = GOALS; return true; }
+    if is(&word,b"--release") { o.mode = RELEASE; return true; }
+    if is(&word,b"--coverage") { o.mode = COVERAGE; return true; }
+    if value(&word,b"--replay=",&mut o.given) { o.mode = REPLAY; return true; }
+    if is(&word,b"--classroom") { o.classroom = true; return true; }
+    if is(&word,b"--message-format=json") { o.json = true; return true; }
+    if value(&word,b"--root=",&mut v) { cert_text::push(&mut o.roots,&v); return true; }
+    if value(&word,b"--item=",&mut o.item) { return true; }
+    if value(&word,b"--step=",&mut o.step) { return number(&o.step) > 0; }
+    if value(&word,b"--store=",&mut o.store) { return true; }
+    if value(&word,b"--output=",&mut o.output) { return true; }
+    if value(&word,b"--package=",&mut o.package) { return true; }
+    if value(&word,b"--report=",&mut o.report) { return true; }
+    if value(&word,b"--export=",&mut o.export) { return true; }
+    if value(&word,b"--lock=",&mut o.lock) { return true; }
+    if value(&word,b"--pins=",&mut o.pins) { return true; }
+    if value(&word,b"--lean=",&mut o.lean) { return true; }
+    if value(&word,b"--scripts=",&mut o.scripts) { return true; }
+    if value(&word,b"--evidence=",&mut o.evidence) { return true; }
+    if value(&word,b"--sources=",&mut o.sources) { return true; }
+    if value(&word,b"--approved=",&mut o.approved) { return true; }
+    if value(&word,b"--bases=",&mut o.bases) { return true; }
+    if value(&word,b"--refused=",&mut o.refused) { return true; }
+    if value(&word,b"--lean-refused=",&mut o.lean_refused) { return true; }
+    if value(&word,b"--jobs=",&mut v) { o.jobs = number(&v); return o.jobs > 0; }
+    if value(&word,b"--part=",&mut v) {
+        match parted(&v) { Some(p) => { o.part = p; return true; }, None => { return false; }, }
+    }
+    false
+}
+
+fn blank() -> Options uses alloc {
+    let roots = cert_text::list();
+    let again = cert_text::list();
+    Options {
+        rules: 1, closed: false, held: false, told: false, admitted: false, jobs: 1, part: Part { at: 0, of: 0 }, mode: PROVE, compile: false, json: false, classroom: false,
+        item: vec_new(), store: vec_new(), output: vec_new(), package: vec_new(), report: vec_new(), export: vec_new(),
+        lock: vec_new(), pins: vec_new(), given: vec_new(), explain: vec_new(), step: vec_new(),
+        lean: vec_new(), scripts: vec_new(), evidence: vec_new(), sources: vec_new(), approved: vec_new(),
+        bases: vec_new(), refused: vec_new(), lean_refused: vec_new(),
+        kernel: vec_new(), build: vec_new(), core: vec_new(), roots: roots, toolchain: vec_new(), again: again
+    }
+}
+
+// Lean has goals of its own only for the first rules, and needs the scripts.
+fn fits(o: &Options) -> bool {
+    if o.closed && o.rules != 2 || o.held && o.rules != 2 { return false; }
+    if o.step.len() > 0 && o.mode != GOALS && o.mode != REPLAY { return false; }
+    if o.lean.len() == 0 { return o.scripts.len() == 0 && o.evidence.len() == 0 && o.sources.len() == 0 && o.approved.len() == 0; }
+    o.scripts.len() > 0 && !o.closed && o.mode != COVERAGE
+}
+
+fn options(o: &mut Options) -> bool uses alloc,env {
+    let mut places = 0usize;
+    for i in 1usize..256 {
+        let mut one = [0u8;1];
+        if os_arg(i,&mut one) == -2 { return places == 3 && fits(&o); }
+        let word = match std::file_args::path_argument(i) { Some(w) => w, None => { return false; }, };
+        if word.len() == 0 { return false; }
+        if word[0] == 45 {
+            if places > 0 || !option(&mut o,&word) { return false; }
+            if (word.len() > 7 && is(&word[0..7],b"--jobs=")) || (word.len() > 9 && is(&word[0..9],b"--output=")) { continue; }
+        } else {
+            if places == 0 { put(&mut o.kernel,&word); }
+            if places == 1 { put(&mut o.build,&word); }
+            if places == 2 { put(&mut o.core,&word); }
+            if places == 3 { return false; }
+            places += 1;
+        }
+        cert_text::push(&mut o.again,&word);
+    }
+    false
+}
+
+// The number of the native profile of this package.
+fn version(o: &Options) -> u64 { pv_native::version(o.rules,o.closed) }
+
+// Whether every verdict comes from Lean.
+fn by_lean(o: &Options) -> bool { o.lean.len() > 0 && !o.compile }
+
+fn profile(o: &Options) -> Vec<u8> uses alloc {
+    if by_lean(&o) { return copy(&rel_profile::SANIWA); }
+    pv_native::profile(version(&o))
+}
+
+fn complain(r: &mut Reporter, words: &[u8]) uses alloc,io { cmd_report::refuse(&mut r,b"K0002",&words); }
+
+fn file(r: &mut Reporter, path: &[u8], out: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let bytes = match std::file_snapshot::read(&path,LIMIT) {
+        Ok(v) => v,
+        Err(e) => {
+            let why = host::message(e);
+            let words = fill(b"cannot read {}: {}",&path,&why,b"");
+            complain(&mut r,&words);
+            return false;
+        },
+    };
+    put(&mut out,&bytes);
+    true
+}
+
+// Errors that refuse the program. A verification wants its step in each.
+fn refuse(r: &mut Reporter, o: &Options, list: &Diagnostics, files: &Sources) uses alloc,io {
+    if o.step.len() == 0 { cmd_report::diagnostics(&mut r,&list,&files); return; }
+    let words = fill(b"refused at verification step {}",&o.step,b"",b"");
+    let mut out = diag::diagnostics();
+    for i in 0usize..diag::count(&list) { diag::copy_record(&mut out,&list,i); diag::note(&mut out,&words); }
+    cmd_report::diagnostics(&mut r,&out,&files);
+}
+
+// The refusal of the obligation generator at its place, if there is one.
+fn refused(r: &mut Reporter, o: &Options, w: &World) -> bool uses alloc,fs,io {
+    if !w.failed { return false; }
+    let mut code = name_text(&w,w.code);
+    if code.len() == 0 { put(&mut code,b"K0002"); }
+    let words = name_text(&w,w.message);
+    let mut files = diag::sources();
+    let _whole = pv_open::sources(&w,&o.roots,&mut files);
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,&code,pv_open::place(&w,w.span),&words);
+    refuse(&mut r,&o,&list,&files);
+    true
+}
+
+fn broken(r: &mut Reporter, o: &Options, w: &World) -> i32 uses alloc,fs,io {
+    if refused(&mut r,&o,&w) { return FAILURE; }
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,b"K0002",diag::generated(),b"the Core program is not valid");
+    let files = diag::sources();
+    refuse(&mut r,&o,&list,&files);
+    FAILURE
+}
+
+// A recursive definition outside the supported forms gives no goal a meaning.
+// The words of the refusal, or nothing.
+fn inadmissible(w: &World, rules: &np_compute::Rules, version: u64) -> Vec<u8> uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    if np_compute::unadmitted(&w,&rules,&mut all) == 0 { return vec_new(); }
+    // The first line without the name of the other program that prints it.
+    let mut from = 0usize;
+    let mut end = 0usize;
+    while end < all.len() && all[end] != 10 decreases all.len()-end {
+        if from == 0 && all[end] == 58 { from = end+2; }
+        end += 1;
+    }
+    if from > end { from = end; }
+    let name = pv_native::profile(version);
+    fill(b"{} {}",&name,&all[from..end],b"")
+}
+
+// Each such definition as `NAME: REASON`.
+fn unadmitted(w: &World, rules: &np_compute::Rules) -> Vec<u8> uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    let _count = np_compute::unadmitted(&w,&rules,&mut all);
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..all.len() {
+        if all[i] != 10 { continue; }
+        let mut a = from;
+        while a < i && all[a] != 96 decreases i-a { a += 1; }
+        let mut b = a+1;
+        while b < i && all[b] != 96 decreases i-b { b += 1; }
+        if b < i { put(&mut out,&all[a+1..b]); put(&mut out,&all[b+1..i+1]); }
+        from = i+1;
+    }
+    out
+}
+
+// The number of the obligation with this identity.
+fn numbered(w: &World, o: &Obligations, id: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..o.list.len()/OB { let own = name_text(&w,o.list[OB*i+OB_ID]); if is(&own,&id) { return Some(i); } }
+    None
+}
+
+// The obligations that were asked for.
+fn chosen(w: &World, o: &Obligations, item: &[u8], out: &mut Vec<usize>) uses alloc {
+    for i in 0usize..o.list.len()/OB {
+        if item.len() > 0 { let own = pv_open::item_of(&w,&o,i); if !is(&own,&item) { continue; } }
+        cert_text::cell(&mut out,i);
+    }
+}
+
+// The axioms of a proof with commas between them.
+fn axioms_of(some: &Results, at: usize) -> Vec<u8> uses alloc {
+    let own = cert_text::entry(&some.axioms,at);
+    if own.len() == 0 { return copy(b"none"); }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..own.len() { if own[i] == 32 { put(&mut out,b", "); } else { cert_text::byte(&mut out,own[i]); } }
+    out
+}
+
+fn released(r: &Reporter, w: &World, o: &Obligations, i: usize, some: &Results, at: usize) uses alloc,io {
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    if some.kinds[at] == pv_lean::ACCEPTED {
+        let mut words = fill(b"accepted {}",&id,b"",b"");
+        if some.cached[at] == 1 { put(&mut words,b" (cached evidence, replayed)"); }
+        let axioms = axioms_of(&some,at);
+        let more = fill(b" (axioms: {})",&axioms,b"",b"");
+        put(&mut words,&more);
+        cmd_report::status(&r,b"Saniwa",&words);
+        return;
+    }
+    let reason = pv_lean::reason(some.kinds[at]);
+    let problem = cert_text::entry(&some.problems,at);
+    let code = pv_open::code(&problem);
+    let words = fill(b"no accepted evidence for {}: {} [{}]",&id,&reason,&code);
+    cmd_report::status(&r,b"Saniwa",&words);
+}
+
+// `via` is how the proof was searched: script or portfolio.
+fn told(r: &Reporter, w: &World, o: &Obligations, i: usize, some: &Results, at: usize, via: &[u8]) uses alloc,io {
+    let id = name_text(&w,o.list[OB*i+OB_ID]);
+    if some.kinds[at] == pv_lean::ACCEPTED {
+        let axioms = axioms_of(&some,at);
+        let way = rc_base::either(some.cached[at] == 1,b", cached evidence",b"");
+        let mut words = fill(b"accepted {} ({}{}; axioms: ",&id,&via,&way);
+        put(&mut words,&axioms);
+        put(&mut words,b")");
+        cmd_report::status(&r,b"Saniwa",&words);
+        return;
+    }
+    let reason = pv_lean::reason(some.kinds[at]);
+    let problem = cert_text::entry(&some.problems,at);
+    let code = pv_open::code(&problem);
+    let mut words = fill(b"no accepted evidence for {} ({}): {} [",&id,&via,&reason);
+    put(&mut words,&code);
+    put(&mut words,b"]");
+    cmd_report::status(&r,b"Saniwa",&words);
+}
+
+// What the searches and the store did.
+fn summary(r: &Reporter, o: &Options, spent: &[usize], count: usize) uses alloc,io {
+    let mut searches = 0u64;
+    let mut replays = 0u64;
+    let mut hits = 0u64;
+    let mut rejected = 0u64;
+    let mut read = 0u64;
+    let mut written = 0u64;
+    for i in 0usize..count {
+        let u = pv_native::used_at(&spent,i);
+        if u.searched { searches += 1; }
+        replays += u.replays as u64;
+        if u.status == pv_cache::HIT { hits += 1; }
+        if u.status == pv_cache::REJECTED { rejected += 1; }
+        read += u.read as u64;
+        written += u.written as u64;
+    }
+    let mut words = fill(b"native witnesses for {}: ",&o.package,b"",b"");
+    cert_text::number(&mut words,searches);
+    put(&mut words,b" searches, ");
+    cert_text::number(&mut words,replays);
+    put(&mut words,b" replays, ");
+    cert_text::number(&mut words,hits);
+    put(&mut words,b" cache hits, ");
+    cert_text::number(&mut words,rejected);
+    put(&mut words,b" rejected candidates");
+    cmd_report::status(&r,b"Kamotsu",&words);
+    let name = pv_native::profile(version(&o));
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,t,b"bytes_read",read as i64);
+    cert_value::put_integer(&mut d,t,b"bytes_written",written as i64);
+    cert_value::put_integer(&mut d,t,b"cache_hits",hits as i64);
+    cert_value::put_text(&mut d,t,b"package",&o.package);
+    cert_value::put_text(&mut d,t,b"profile",&name);
+    cert_value::put_integer(&mut d,t,b"rejected",rejected as i64);
+    cert_value::put_integer(&mut d,t,b"replays",replays as i64);
+    cert_value::put_integer(&mut d,t,b"searches",searches as i64);
+    cmd_report::record(&r,b"witness-cache",&mut d,t);
+}
+
+// Every obligation in order. One that was not chosen was not attempted.
+fn whole(total: usize, picked: &[usize], some: &Results) -> Results uses alloc {
+    let mut out = pv_lean::results();
+    let mut at = 0usize;
+    for i in 0usize..total {
+        if at < picked.len() && picked[at] == i { pv_lean::merge(&mut out,&some,at); at += 1; continue; }
+        pv_lean::open(&mut out,pv_open::NOT_ATTEMPTED,b"",b"");
+    }
+    out
+}
+
+fn kept(r: &mut Reporter, dir: &[u8], name: &[u8], data: &[u8]) -> bool uses alloc,env,fs,io {
+    let path = src_object::below(&dir,&name);
+    let done = host::write_new(&path,&data,0o600);
+    if done >= 0 { return true; }
+    let why = host::message(done);
+    let words = fill(b"cannot write {}: {}",&path,&why,b"");
+    complain(&mut r,&words);
+    false
+}
+
+// What the process that started this one reads.
+struct Made { goals: Vec<u8>, outcomes: Vec<u8>, report: Vec<u8>, spent: Vec<u8>, kernel: Vec<u8>, plans: Vec<u8> }
+
+fn opened(r: &mut Reporter, dir: &[u8]) -> bool uses alloc,env,fs,io {
+    let made = host_calls::sys_mkdir(&dir,0o700);
+    if made >= 0 { return true; }
+    let why = host::message(made);
+    let words = fill(b"cannot create {}: {}",&dir,&why,b"");
+    complain(&mut r,&words);
+    false
+}
+
+fn written(r: &mut Reporter, dir: &[u8], m: &Made, all: &Results) -> bool uses alloc,env,fs,io {
+    if !opened(&mut r,&dir) { return false; }
+    let mut b = cert_evidence::bundle();
+    pv_goals::evidence(&all,&mut b);
+    let mut list = diag::diagnostics();
+    let folder = src_object::below(&dir,b"evidence");
+    let stored = cert_evidence::write(&b,&folder,&mut list);
+    let files = diag::sources();
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !stored { return false; }
+    kept(&mut r,&dir,b"goals.json",&m.goals) && kept(&mut r,&dir,b"outcomes.json",&m.outcomes)
+        && kept(&mut r,&dir,b"report.json",&m.report) && kept(&mut r,&dir,b"uses",&m.spent)
+        && by_kernel(&mut r,&dir,&m.kernel,&m.plans)
+}
+
+fn by_kernel(r: &mut Reporter, dir: &[u8], kernel: &[u8], plans: &[u8]) -> bool uses alloc,env,fs,io {
+    kernel.len() == 0 || kept(&mut r,&dir,b"kernel.json",&kernel) && kept(&mut r,&dir,b"plans.json",&plans)
+}
+
+// A line for each attempted obligation: its identity, its key in the store
+// and the numbers of pv_native, with tabs between them.
+fn use_lines(w: &mut World, o: &Obligations, b: &np_base::Bindings, c: &pv_native::Runs, s: &pv_native::Shelf, picked: &[usize], spent: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for at in 0usize..picked.len() {
+        let id = name_text(&w,o.list[OB*picked[at]+OB_ID]);
+        let key = pv_native::key_of(&s,&mut w,&o,&b,&c,picked[at]);
+        let u = pv_native::used_at(&spent,at);
+        let status = pv_cache::status(u.status);
+        put(&mut out,&id);
+        put(&mut out,b"\t");
+        put(&mut out,&key);
+        put(&mut out,b"\t");
+        put(&mut out,&status);
+        if u.stored { put(&mut out,b"\tstored\t"); } else { put(&mut out,b"\t-\t"); }
+        if u.searched { put(&mut out,b"searched\t"); } else { put(&mut out,b"-\t"); }
+        cert_text::number(&mut out,u.replays as u64);
+        put(&mut out,b"\t");
+        cert_text::number(&mut out,u.micros as u64);
+        put(&mut out,b"\n");
+    }
+    out
+}
+
+// The files of the program for ob_report. It writes byte offsets when one is
+// missing.
+fn texts(files: &Sources, whole: bool) -> ob_report::Sources uses alloc {
+    if !whole { return ob_report::no_sources(); }
+    let mut text: Vec<u8> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    cert_text::cell(&mut starts,0);
+    for i in 0usize..diag::source_count(&files) {
+        put(&mut text,&files.texts[i]);
+        let end = text.len();
+        cert_text::cell(&mut starts,end);
+    }
+    ob_report::sources_from(&text,&starts)
+}
+
+fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &ob_report::Sources, all: &Results, core: &[u8], closed: &[u64]) -> Vec<u8> uses alloc {
+    let lines = pv_open::verdicts(&w,&o,&all);
+    let text = match ob_report::proof_report(&mut w,&o,&l,&c,&s,&lines,&core,&closed) { Some(made) => made, None => { return copy(b""); }, };
+    text
+}
+
+// How one attempt ended, for the next search for a proof.
+fn tried(all: &Results, i: usize) -> Vec<u8> uses alloc {
+    if all.kinds[i] == pv_open::NOT_ATTEMPTED { return copy(b"[]"); }
+    let problem = cert_text::entry(&all.problems,i);
+    let code = pv_open::code(&problem);
+    let message = ln_process::message(&problem);
+    let reason = pv_lean::reason(all.kinds[i]);
+    let mut d = cert_value::new();
+    let list = cert_value::array(&mut d);
+    let row = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,row,b"code",&code);
+    cert_value::put_text(&mut d,row,b"message",&message);
+    cert_value::put_text(&mut d,row,b"reason",&reason);
+    cert_value::push(&mut d,list,row);
+    cert_value::canonical(&d,list)
+}
+
+fn residue(all: &Results, i: usize) -> Vec<u8> uses alloc {
+    let notes = cert_text::entry(&all.notes,i);
+    let mut end = 0usize;
+    while end < notes.len() && notes[end] != 0 decreases notes.len()-end { end += 1; }
+    if end == 0 { return copy(b"null"); }
+    let mut d = cert_value::new();
+    let n = cert_value::string(&mut d,&notes[0..end]);
+    cert_value::canonical(&d,n)
+}
+
+// The name of a file for an obligation.
+fn filed(id: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..id.len() {
+        let c = id[i];
+        let plain = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 46 || c == 95 || c == 45;
+        // One mark for a character of several bytes.
+        if plain { cert_text::byte(&mut out,c); } else if c < 128 || c >= 192 { cert_text::byte(&mut out,95); }
+    }
+    put(&mut out,b".json");
+    out
+}
+
+fn overwritten(r: &mut Reporter, path: &[u8], text: &[u8], what: &[u8]) -> bool uses alloc,env,fs,io {
+    let mut whole = pv_pretty::pretty(&text);
+    cert_text::byte(&mut whole,10);
+    let mut done = host::publish(&path,&whole);
+    if done >= 0 { return true; }
+    // The path names something else than a file.
+    if done == -22 { done = -21; }
+    let why = host::message(done);
+    let words = fill(b"cannot write {}: {}",&what,&why,b"");
+    cmd_report::refuse(&mut r,b"K0002",&words);
+    false
+}
+
+// A request for each obligation of `picked` that is not proved.
+fn requests(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, all: &Results, picked: &[usize], s: &ob_report::Sources) -> bool uses alloc,env,fs,io {
+    let made = host::create_directories(&o.export);
+    if made < 0 {
+        let why = host::message(made);
+        let words = fill(b"cannot create {}: {}",&o.export,&why,b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return false;
+    }
+    for at in 0usize..picked.len() {
+        let i = picked[at];
+        if pv_open::status(&x.ledger,x.list.list[OB*i+OB_ROW],all.kinds[i]) == pv_open::PROVED { continue; }
+        let left = residue(&all,i);
+        let history = tried(&all,i);
+        let text = match ob_report::request(&mut w,&x.list,&x.ledger,&x.seal,&s,&x.definitions,i,&left,&history,&x.core,&x.closed) { Some(t) => t, None => { return false; }, };
+        let id = name_text(&w,x.list.list[OB*i+OB_ID]);
+        let name = filed(&id);
+        let path = src_object::below(&o.export,&name);
+        if !overwritten(&mut r,&path,&text,b"a request") { return false; }
+    }
+    true
+}
+
+// Everything that the generator makes from a program.
+struct Whole { list: Obligations, definitions: Vec<u8>, seal: Seal, rules: np_compute::Rules, bound: np_base::Bindings, ledger: Ledger, core: Vec<u8>, closed: Vec<u64> }
+
+fn generated(w: &mut World, build: &[u8], closed: bool) -> Option<Whole> uses alloc,io {
+    ob_contract::check(&mut w)?;
+    let list = ob_items::enumerate(&mut w)?;
+    let words = ob_defs::defs_text(&mut w)?;
+    let seal = ob_report::seal(&words)?;
+    let rules = np_compute::rules(&mut w,&list)?;
+    let tests = np_receipts::tests(&mut w,&list,closed)?;
+    let bound = np_base::closed_bindings(&mut w,&list,&seal,&build,&tests.core,&tests.rows)?;
+    let ledger = ob_ledger::ledger(&mut w);
+    if w.failed { return None; }
+    let core = copy(&tests.core);
+    let rows = np_goal::duplicate(&tests.rows);
+    let x = Whole { list: list, definitions: words, seal: seal, rules: rules, bound: bound, ledger: ledger, core: core, closed: rows };
+    Some(x)
+}
+
+// The steps of `kamotsu prove` before the first search.
+fn amount(x: &Whole) -> Vec<u8> uses alloc {
+    let mut words = copy(b"generated ");
+    cert_text::number(&mut words,(x.list.list.len()/OB) as u64);
+    put(&mut words,b" obligations and their goals (definitions sha256:");
+    put(&mut words,&x.seal.definitions);
+    put(&mut words,b")");
+    words
+}
+
+fn counted(r: &Reporter, x: &Whole, scripts: usize) uses alloc,io {
+    let mut words = amount(&x);
+    put(&mut words,b"; ");
+    cert_text::number(&mut words,scripts as u64);
+    put(&mut words,b" have committed scripts");
+    cmd_report::status(&r,b"Ukehi",&words);
+}
+
+fn producing(r: &Reporter, count: usize, jobs: usize) uses alloc,io {
+    let mut words = copy(b"producing evidence for ");
+    cert_text::number(&mut words,count as u64);
+    put(&mut words,b" goals (");
+    cert_text::number(&mut words,jobs as u64);
+    put(&mut words,b" at a time)");
+    cmd_report::status(&r,b"Producer",&words);
+}
+
+// A release names the profile of its replay base, once that is prepared.
+fn attempting(r: &Reporter, o: &Options, digest: &[u8], count: usize) uses alloc,io {
+    let own = profile(&o);
+    let words = fill(b"prepared {} replay base {}",&own,&digest,b"");
+    cmd_report::status(&r,b"Saniwa",&words);
+    producing(&r,count,o.jobs);
+}
+
+fn chosen_kernel(r: &Reporter, o: &Options) uses alloc,io {
+    let mut own: Vec<u8> = vec_new();
+    cert_text::number(&mut own,version(&o));
+    let kernel = fill(b"using kernel makoto-linear {} (build {})",&own,&o.toolchain,b"");
+    cmd_report::status(&r,b"Saniwa",&kernel);
+}
+
+fn announced(r: &Reporter, o: &Options, x: &Whole, count: usize) uses alloc,io {
+    let build = copy(&x.bound.base);
+    let base = fill(b"prepared replay base {}",&build,b"",b"");
+    cmd_report::status(&r,b"Saniwa",&base);
+    producing(&r,count,o.jobs);
+}
+
+// The given evidence: which obligations have some, and the objects.
+fn supplied(r: &mut Reporter, dir: &[u8], count: usize, picked: &mut Vec<usize>, objects: &mut cert_text::List) -> bool uses alloc,env,fs,io {
+    let path = src_object::below(&dir,b"list");
+    let mut lines: Vec<u8> = vec_new();
+    if !file(&mut r,&path,&mut lines) { return false; }
+    let mut at = 0usize;
+    let mut from = 0usize;
+    for i in 0usize..lines.len() {
+        if lines[i] != 10 { continue; }
+        if !is(&lines[from..i],b"-") {
+            let mut name: Vec<u8> = vec_new();
+            cert_text::number(&mut name,at as u64);
+            let own = src_object::below(&dir,&name);
+            let mut object: Vec<u8> = vec_new();
+            if !file(&mut r,&own,&mut object) { return false; }
+            cert_text::cell(&mut picked,at);
+            cert_text::push(&mut objects,&object);
+        }
+        at += 1;
+        from = i+1;
+    }
+    if at == count && from == lines.len() { return true; }
+    cmd_report::refuse(&mut r,b"K0104",b"the list of the given evidence does not fit the obligations");
+    false
+}
+
+const LEDGER_REFUSED: [u8; 62] = b"compilation refused: the package contains unproven assumptions";
+const PROOFS_REFUSED: [u8; 69] = b"compilation refused: the required proofs could not all be established";
+
+fn stage(r: &mut Reporter, o: &mut Options) -> i32 uses alloc,env,fs,io,time {
+    let mut program: Vec<u8> = vec_new();
+    let mut build: Vec<u8> = vec_new();
+    let mut core: Vec<u8> = vec_new();
+    if !file(&mut r,&o.kernel,&mut program) { return INFRASTRUCTURE; }
+    if !file(&mut r,&o.build,&mut build) { return INFRASTRUCTURE; }
+    if !file(&mut r,&o.core,&mut core) { return INFRASTRUCTURE; }
+    if !np_audited::is_audited(&program) {
+        cmd_report::refuse(&mut r,&NATIVE,b"the arithmetic checker of this installation is not the audited one");
+        return INFRASTRUCTURE;
+    }
+    if build.len() < 64 || build.len() > 64 && build[64] != 10 { complain(&mut r,b"the build file holds no digest"); return USAGE; }
+    put(&mut o.toolchain,b"sha256:");
+    put(&mut o.toolchain,&build[0..64]);
+    let mut prior = pv_lock::previous(&o.lock);
+    if o.item.len() > 0 && o.part.of == 0 {
+        let name = profile(&o);
+        if !pv_lock::extends(&mut r,&prior,&name) { return FAILURE; }
+    }
+    let mut k = match np_audited::kernel(&program) { Some(made) => made, None => { complain(&mut r,b"the arithmetic checker is not valid"); return INFRASTRUCTURE; }, };
+    let mut w = match ob_world::load(&core,o.rules) { Some(made) => made, None => { complain(&mut r,b"the Core program is not valid"); return FAILURE; }, };
+    if refused(&mut r,&o,&w) { return FAILURE; }
+    let x = match generated(&mut w,&build[0..64],o.closed) { Some(made) => made, None => { return broken(&mut r,&o,&w); }, };
+    let mut files = diag::sources();
+    let whole_text = pv_open::sources(&w,&o.roots,&mut files);
+    if o.compile && x.ledger.width > 0 {
+        let mut list = diag::diagnostics();
+        pv_open::ledger(&w,&x.ledger,true,&mut list);
+        cmd_report::diagnostics(&mut r,&list,&files);
+        cmd_report::refuse(&mut r,b"K0208",&LEDGER_REFUSED);
+        return FAILURE;
+    }
+    if by_lean(&o) && o.explain.len() == 0 { return leaned(&mut r,&o,&mut w,&x,&files,whole_text,&mut prior); }
+    let alone = !o.compile && o.mode == PROVE;
+    let mut native = diag::diagnostics();
+    // The goals have a meaning without a schema. Only a replay needs one.
+    if o.mode != COVERAGE && (o.mode != GOALS || o.admitted) {
+        let known = refusal(&mut r,&o.refused,&mut native);
+        if !known { return INFRASTRUCTURE; }
+        if diag::count(&native) == 0 {
+            let words = inadmissible(&w,&x.rules,version(&o));
+            if words.len() > 0 { diag::error(&mut native,&NATIVE,diag::generated(),&words); }
+        }
+        if diag::count(&native) > 0 && !alone {
+            if o.lean.len() > 0 && o.part.of == 0 {
+                let none = pv_lean::results();
+                let code = second(&mut r,&o,&mut w,&x,&files,&native,FAILURE,&none);
+                if code != 0 || o.output.len() == 0 { return code; }
+                // Native replay never started. The driver still checks the
+                // specification policy against the goals of the Lean base.
+                let mut d = cert_value::new();
+                let g = listed(&w,&x,&files,&mut d);
+                let goals = cert_value::canonical(&d,g);
+                if !opened(&mut r,&o.output) || !kept(&mut r,&o.output,b"goals.json",&goals) { return INFRASTRUCTURE; }
+                return 0;
+            }
+            refuse(&mut r,&o,&native,&files);
+            return closed(&mut r,&o,FAILURE);
+        }
+    }
+    let shelf = pv_native::shelf(&o.store,&o.toolchain,o.rules,version(&o),&x.definitions,&x.seal);
+    if o.mode == GOALS {
+        let mut d = cert_value::new();
+        let g = pv_goals::goals(&w,&x.list,&x.ledger,&x.bound.goals,&shelf.goals.definitions,&files,o.closed,&mut d);
+        let words = cert_value::canonical(&d,g);
+        if !opened(&mut r,&o.output) { return INFRASTRUCTURE; }
+        if !kept(&mut r,&o.output,b"goals.json",&words) { return INFRASTRUCTURE; }
+        if o.explain.len() == 0 { return 0; }
+        let i = match numbered(&w,&x.list,&o.explain) { Some(found) => found, None => { return 0; }, };
+        let s = texts(&files,whole_text);
+        let text = match ob_report::explain(&mut w,&x.list,&x.ledger,&x.seal,&s,i,&x.core,&x.closed) { Some(made) => made, None => { return broken(&mut r,&o,&w); }, };
+        let mut good = kept(&mut r,&o.output,b"explained",&text);
+        if good && o.lean.len() > 0 { good = originated(&mut r,&o,&w,&x,i); }
+        if good { return 0; }
+        return INFRASTRUCTURE;
+    }
+    let mut runs = match pv_native::runs(&mut w,&x.list,o.closed) { Some(made) => made, None => { return broken(&mut r,&o,&w); }, };
+    let mut picked: Vec<usize> = vec_new();
+    let mut objects = cert_text::list();
+    if o.mode == REPLAY {
+        if !supplied(&mut r,&o.given,x.list.list.len()/OB,&mut picked,&mut objects) { return INFRASTRUCTURE; }
+    } else { chosen(&w,&x.list,&o.item,&mut picked); }
+    let mut some = pv_lean::results();
+    let mut spent: Vec<usize> = vec_new();
+    if o.part.of > 0 {
+        if o.mode == REPLAY { pv_native::replayed(&mut k,&mut w,&x.rules,&x.list,&x.bound,&mut runs,&picked,&objects,o.part,&mut some,&mut spent); }
+        else { pv_native::part(&mut k,&mut w,&x.rules,&x.list,&x.bound,&mut runs,&shelf,&picked,o.part,&mut some,&mut spent); }
+        let answer = pv_native::answer(o.part,&some,&spent);
+        print_bytes(&answer);
+        return 0;
+    }
+    if alone { counted(&r,&x,0); }
+    if unknown(&mut r,&o,picked.len()) { return FAILURE; }
+    if alone {
+        chosen_kernel(&r,&o);
+        if diag::count(&native) > 0 { cmd_report::diagnostics(&mut r,&native,&files); return FAILURE; }
+        announced(&r,&o,&x,picked.len());
+    }
+    if !noted(&mut r,&o.bases,b"native ",&x.bound.base) { return INFRASTRUCTURE; }
+    if o.mode == RELEASE { attempting(&r,&o,&x.bound.base,picked.len()); }
+    if o.jobs > 1 && picked.len() > 1 {
+        let processes = if o.jobs < picked.len() { o.jobs } else { picked.len() };
+        pv_native::shared(&o.again,processes,picked.len(),&mut some,&mut spent);
+    } else if o.mode == REPLAY {
+        pv_native::replayed(&mut k,&mut w,&x.rules,&x.list,&x.bound,&mut runs,&picked,&objects,Part { at: 0, of: 1 },&mut some,&mut spent);
+    } else {
+        pv_native::part(&mut k,&mut w,&x.rules,&x.list,&x.bound,&mut runs,&shelf,&picked,Part { at: 0, of: 1 },&mut some,&mut spent);
+    }
+    if refused(&mut r,&o,&w) { return FAILURE; }
+    if alone { for at in 0usize..picked.len() { told(&r,&w,&x.list,picked[at],&some,at,b"portfolio"); } }
+    if o.mode == RELEASE { for at in 0usize..picked.len() { released(&r,&w,&x.list,picked[at],&some,at); } }
+    if o.mode != REPLAY && o.mode != COVERAGE { summary(&r,&o,&spent,picked.len()); }
+    trimmed(&o.store,&spent,picked.len());
+    let all = whole(x.list.list.len()/OB,&picked,&some);
+    let s = texts(&files,whole_text);
+    let mut d = cert_value::new();
+    let g = pv_goals::goals(&w,&x.list,&x.ledger,&x.bound.goals,&shelf.goals.definitions,&files,o.closed,&mut d);
+    let q = pv_goals::outcomes(&all,&mut d);
+    let methods = cert_text::list();
+    if o.lock.len() > 0 && !o.compile && !locked(&mut r,&o,&mut prior,&d,g,q,b"",&methods) { return FAILURE; }
+    if o.output.len() > 0 {
+        let goals = cert_value::canonical(&d,g);
+        let outcomes = cert_value::canonical(&d,q);
+        let report = proof_report(&mut w,&x.list,&x.ledger,&x.seal,&s,&all,&x.core,&x.closed);
+        let lines = use_lines(&mut w,&x.list,&x.bound,&runs,&shelf,&picked,&spent);
+        let m = Made { goals: goals, outcomes: outcomes, report: report, spent: lines, kernel: vec_new(), plans: vec_new() };
+        if !written(&mut r,&o.output,&m,&all) { return INFRASTRUCTURE; }
+        if o.mode == COVERAGE {
+            let rest = unadmitted(&w,&x.rules);
+            if !kept(&mut r,&o.output,b"unadmitted",&rest) { return INFRASTRUCTURE; }
+        }
+    }
+    if o.mode != PROVE { return 0; }
+    if o.compile { compiled(&mut r,&o,&mut w,&x,&all,&files) } else { proved(&mut r,&o,&mut w,&x,&all,&picked,&files,&s,&methods) }
+}
+
+// An item without obligations is a mistake of the caller.
+fn unknown(r: &mut Reporter, o: &Options, count: usize) -> bool uses alloc,io {
+    if o.item.len() == 0 || count > 0 { return false; }
+    let why = fill(b"`{}` is not an item with obligations (expected `<module>::<item>`, e.g. `main::main`)",&o.item,b"",b"");
+    cmd_report::refuse(&mut r,b"K0206",&why);
+    true
+}
+
+fn locked(r: &mut Reporter, o: &Options, prior: &mut pv_lock::Old, d: &cert_value::Doc, goals: usize, outcomes: usize, lean: &[u8], methods: &cert_text::List) -> bool uses alloc,env,fs,io {
+    let mut pins: Vec<u8> = vec_new();
+    if o.pins.len() == 0 { put(&mut pins,b"{}"); } else if !file(&mut r,&o.pins,&mut pins) { return false; }
+    let build = copy(&o.toolchain);
+    let name = profile(&o);
+    let item = copy(&o.item);
+    let kernel = copy(&lean);
+    let mut ways = cert_text::list();
+    for i in 0usize..cert_text::entries(&methods) { let own = cert_text::entry(&methods,i); cert_text::push(&mut ways,&own); }
+    let a = pv_lock::About { build: build, profile: name, pins: pins, item: item, lean: kernel, methods: ways };
+    pv_lock::write(&mut r,&o.lock,&a,&mut prior,&d,goals,outcomes)
+}
+
+fn hinted(o: &Options) -> pv_open::Hints uses alloc {
+    let mut advice = pv_open::NO_ADVICE;
+    if version(&o) == 4 && !by_lean(&o) { advice = if o.held { pv_open::HELD } else { pv_open::OFFERED }; }
+    pv_open::hints(o.classroom,advice)
+}
+
+// Compilation names its refusal last.
+fn closed(r: &mut Reporter, o: &Options, code: i32) -> i32 uses alloc,io {
+    if o.compile { cmd_report::refuse(&mut r,b"K0208",&PROOFS_REFUSED); }
+    code
+}
+
+fn compiled(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, all: &Results, files: &Sources) -> i32 uses alloc,env,fs,io,time {
+    let mut hints = hinted(&o);
+    let mut out = diag::diagnostics();
+    let c = pv_open::admit(&w,&x.list,&x.ledger,&all,&mut hints,&mut out);
+    let code = pv_open::exit_status(c);
+    if code != 0 && o.lean.len() > 0 { return second(&mut r,&o,&mut w,&x,&files,&out,code,&all); }
+    cmd_report::diagnostics(&mut r,&out,&files);
+    if code != 0 { return closed(&mut r,&o,code); }
+    let name = pv_native::profile(version(&o));
+    accepted(&r,&x,&name);
+    0
+}
+
+fn accepted(r: &Reporter, x: &Whole, way: &[u8]) uses alloc,io {
+    let mut words = copy(b"proof replay accepted all ");
+    cert_text::number(&mut words,(x.list.list.len()/OB) as u64);
+    let more = fill(b" obligations ({})",&way,b"",b"");
+    put(&mut words,&more);
+    cmd_report::status(&r,b"Makotoc",&words);
+}
+
+// ---- The Lean profile -----------------------------------------------------------
+
+fn before(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,65536) { Ok(all) => all, Err(_) => { return vec_new(); }, };
+    data
+}
+
+// Add a line to the list of the replay bases.
+fn noted(r: &mut Reporter, path: &[u8], kind: &[u8], digest: &[u8]) -> bool uses alloc,env,fs,io {
+    if path.len() == 0 { return true; }
+    let mut all = before(&path);
+    let line = fill(b"{}{}\n",&kind,&digest,b"");
+    put(&mut all,&line);
+    let done = host::publish(&path,&all);
+    if done >= 0 { return true; }
+    let why = host::message(done);
+    let words = fill(b"cannot write {}: {}",&path,&why,b"");
+    complain(&mut r,&words);
+    false
+}
+
+// The refusals of a policy that the driver wrote. No file means none.
+fn refusal(r: &mut Reporter, path: &[u8], out: &mut Diagnostics) -> bool uses alloc,env,fs,io {
+    if path.len() == 0 { return true; }
+    let mut bytes: Vec<u8> = vec_new();
+    if !file(&mut r,&path,&mut bytes) { return false; }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let all = cert_json::read(&bytes,&mut d,&mut problem);
+    if all == cert_value::NONE { complain(&mut r,&problem); return false; }
+    let mut n = cert_value::first(&d,all);
+    while n != cert_value::NONE {
+        let code = cert_value::text(&d,cert_value::find(&d,n,b"code"));
+        let message = cert_value::text(&d,cert_value::find(&d,n,b"message"));
+        diag::error(&mut out,&code,diag::generated(),&message);
+        let mut m = cert_value::first(&d,cert_value::find(&d,n,b"notes"));
+        while m != cert_value::NONE {
+            let words = cert_value::text(&d,m);
+            diag::note(&mut out,&words);
+            m = cert_value::next(&d,m);
+        }
+        n = cert_value::next(&d,n);
+    }
+    true
+}
+
+fn placed(r: &mut Reporter, o: &Options) -> Option<Place> uses alloc,env,fs,io {
+    let mut at = pv_second::place();
+    if !file(&mut r,&o.scripts,&mut at.list) { return None; }
+    put(&mut at.dir,&o.lean);
+    put(&mut at.store,&o.evidence);
+    put(&mut at.approved,&o.approved);
+    put(&mut at.build,&o.toolchain);
+    at.jobs = o.jobs;
+    Some(at)
+}
+
+// The table of pv_goals, which the replay base has to agree with.
+fn listed(w: &World, x: &Whole, files: &Sources, d: &mut cert_value::Doc) -> usize uses alloc {
+    let definitions = fill(b"sha256:{}",&x.seal.definitions,b"",b"");
+    pv_goals::goals(&w,&x.list,&x.ledger,&x.bound.goals,&definitions,&files,false,&mut d)
+}
+
+fn based(t: &Toolchain, identity: &[u8], w: &mut World, x: &Whole, files: &Sources, at: &Place, keep: usize, out: &mut Diagnostics) -> Base uses alloc,env,fs,time {
+    let mut d = cert_value::new();
+    let g = listed(&w,&x,&files,&mut d);
+    pv_second::base(&mut w,&x.list,&t,&identity,&x.definitions,&d,g,&x.bound.goals,&at,keep,&mut out)
+}
+
+fn carrier() -> Object uses alloc,env,fs {
+    let mut problem: Vec<u8> = vec_new();
+    rc_archive::load(&mut problem)
+}
+
+// The results of Lean for the goals that the native checker left open, each
+// in its place. Nothing when the run did not come to a verdict, with the
+// reasons in `failed`.
+fn completed(failed: &mut Diagnostics, r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sources, open: &[usize], native: &Results) -> Option<Results> uses alloc,env,fs,io,time {
+    let at = placed(&mut r,&o)?;
+    // A script that an earlier revision left behind is only a hint here.
+    let p = pv_scripts::plans(&w,&x.list,&x.bound.goals,&at.list,&o.roots,true,&mut failed)?;
+    let carried = carrier();
+    let t = pv_kernel::authenticated(&r,&carried,&at.approved,true,&mut failed);
+    if !t.good { return None; }
+    let known = refusal(&mut r,&o.lean_refused,&mut failed);
+    if !known || diag::count(&failed) > 0 { return None; }
+    let identity = pv_kernel::identity(&t,&carried);
+    // A run that --expect-plan approved keeps no copy of the modules.
+    let keep = if at.approved.len() > 0 { ln_base::LIVE } else { ln_base::CACHE };
+    let b = based(&t,&identity,&mut w,&x,&files,&at,keep,&mut failed);
+    if !b.good { return None; }
+    let some = pv_second::search(&w,&x.list,&p,&t,&b,&carried,&open,&at,true,true);
+    let same = pv_second::settle(&r,&t,&b,&at,&mut failed);
+    if !same { return None; }
+    let told_of = noted(&mut r,&o.bases,b"lean ",&b.digest);
+    if !told_of { return None; }
+    let mut out = pv_lean::results();
+    let mut next = 0usize;
+    for i in 0usize..x.list.list.len()/OB {
+        if next < open.len() && open[next] == i { pv_lean::merge(&mut out,&some,next); next += 1; continue; }
+        pv_lean::merge(&mut out,&native,i);
+    }
+    Some(out)
+}
+
+// A build whose native proofs are not complete. `refusal` says why. When
+// Lean cannot start on this machine, it stays the answer.
+fn second(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sources, refusal: &Diagnostics, status: i32, native: &Results) -> i32 uses alloc,env,fs,io,time {
+    let count = x.list.list.len()/OB;
+    let mut open: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        if pv_lean::count(&native) == count && pv_open::status(&x.ledger,x.list.list[OB*i+OB_ROW],native.kinds[i]) == pv_open::PROVED { continue; }
+        cert_text::cell(&mut open,i);
+    }
+    let mut words = copy(b"using the Lean profile for ");
+    cert_text::number(&mut words,open.len() as u64);
+    put(&mut words,b" remaining obligations");
+    cmd_report::status(&r,b"Makotoc",&words);
+    let mut failed = diag::diagnostics();
+    let made = match completed(&mut failed,&mut r,&o,&mut w,&x,&files,&open,&native) { Some(all) => all, None => {
+        return unfinished(&mut r,&failed,&refusal,status,&files);
+    }, };
+    let mut hints = pv_open::hints(o.classroom,pv_open::NO_ADVICE);
+    let mut out = diag::diagnostics();
+    let c = pv_open::admit(&w,&x.list,&x.ledger,&made,&mut hints,&mut out);
+    let code = pv_open::exit_status(c);
+    cmd_report::diagnostics(&mut r,&out,&files);
+    if code != 0 { return closed(&mut r,&o,code); }
+    if open.len() == count { accepted(&r,&x,&rel_profile::SANIWA); return 0; }
+    let mut way: Vec<u8> = vec_new();
+    cert_text::number(&mut way,(count-open.len()) as u64);
+    put(&mut way,b" native, ");
+    cert_text::number(&mut way,open.len() as u64);
+    put(&mut way,b" Lean");
+    accepted(&r,&x,&way);
+    0
+}
+
+fn unfinished(r: &mut Reporter, failed: &Diagnostics, refusal: &Diagnostics, status: i32, files: &Sources) -> i32 uses alloc,io {
+    let code = pv_second::status(&failed);
+    let kept = code == INFRASTRUCTURE;
+    if kept { cmd_report::diagnostics(&mut r,&refusal,&files); } else { cmd_report::diagnostics(&mut r,&failed,&files); }
+    // The kernel changed during an approved run, which says nothing about
+    // the proofs.
+    for i in 0usize..diag::count(&failed) { if !kept && diag::has_code(&failed,i,b"K0007") { return FAILURE; } }
+    let mut out = diag::diagnostics();
+    diag::error(&mut out,b"K0208",diag::generated(),&PROOFS_REFUSED);
+    if kept && diag::count(&failed) > 0 {
+        let own = cert_report::code(&failed,0);
+        let message = cert_report::message(&failed,0);
+        let words = fill(b"Lean fallback: {} [{}]",&message,&own,b"");
+        diag::note(&mut out,&words);
+    }
+    cmd_report::diagnostics(&mut r,&out,&files);
+    if kept { status } else { code }
+}
+
+// This machine gives no verdict, and so no step refuses.
+fn reported(r: &mut Reporter, o: &Options, failed: &Diagnostics, files: &Sources) -> i32 uses alloc,io {
+    let code = pv_second::status(&failed);
+    if code == FAILURE { refuse(&mut r,&o,&failed,&files); } else { cmd_report::diagnostics(&mut r,&failed,&files); }
+    code
+}
+
+// A script and its goal have changed apart. `kamotsu prove` tries it again.
+fn warned(r: &mut Reporter, p: &Plans, w: &World, x: &Whole, files: &Sources) uses alloc,io {
+    let mut out = diag::diagnostics();
+    for i in 0usize..p.stale.len() {
+        if p.stale[i] == 0 { continue; }
+        let id = name_text(&w,x.list.list[OB*i+OB_ID]);
+        let before = pv_scripts::recorded(&p,i);
+        let goal = np_base::goal_of(&x.bound,i);
+        let words = fill(b"the script for `{}` was written for goal {}; the goal is now {}; retrying it",&id,&before,&goal);
+        diag::warning(&mut out,b"K0204",diag::generated(),&words);
+    }
+    cmd_report::diagnostics(&mut r,&out,&files);
+}
+
+fn plan_list(p: &Plans) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let all = cert_value::array(&mut d);
+    for i in 0usize..p.stale.len() {
+        let row = cert_value::table(&mut d);
+        let way = cert_text::entry(&p.methods,i);
+        cert_value::put_text(&mut d,row,b"proof",&way);
+        cert_value::put_flag(&mut d,row,b"stale",p.stale[i] == 1);
+        cert_value::push(&mut d,all,row);
+    }
+    cert_value::canonical(&d,all)
+}
+
+// Search or replay the picked goals, and say how it went.
+fn judged(r: &Reporter, o: &Options, w: &World, x: &Whole, p: &Plans, t: &Toolchain, b: &Base, carried: &Object, picked: &[usize], objects: &cert_text::List, at: &Place) -> Results uses alloc,env,fs,io,time {
+    if o.mode == REPLAY { return pv_kernel::replay(&t,&b,&picked,&objects); }
+    let alone = o.mode == PROVE;
+    let some = pv_second::search(&w,&x.list,&p,&t,&b,&carried,&picked,&at,!alone,false);
+    for k in 0usize..picked.len() {
+        let via = rc_base::either(pv_scripts::is_committed(&p,picked[k]),b"script",b"portfolio");
+        if alone { told(&r,&w,&x.list,picked[k],&some,k,&via); } else { released(&r,&w,&x.list,picked[k],&some,k); }
+    }
+    some
+}
+
+// Where the script of an obligation comes from, or why that is not known.
+fn originated(r: &mut Reporter, o: &Options, w: &World, x: &Whole, i: usize) -> bool uses alloc,env,fs,io {
+    let mut list: Vec<u8> = vec_new();
+    if !file(&mut r,&o.scripts,&mut list) { return false; }
+    let mut failed = diag::diagnostics();
+    let p = match pv_scripts::plans(&w,&x.list,&x.bound.goals,&list,&o.roots,true,&mut failed) { Some(made) => made, None => {
+        let mut all = copy(b"Lean proof script index unavailable: ");
+        for k in 0usize..diag::count(&failed) {
+            if k > 0 { put(&mut all,b", "); }
+            diag::put_message(&mut all,&failed,k);
+        }
+        return kept(&mut r,&o.output,b"provenance",&all);
+    }, };
+    let words = pv_scripts::origin(&p,i);
+    kept(&mut r,&o.output,b"provenance",&words)
+}
+
+// Every verdict from Lean: `kamotsu prove`, a release or a verification.
+fn leaned(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sources, whole_text: bool, prior: &mut pv_lock::Old) -> i32 uses alloc,env,fs,io,time {
+    let at = match placed(&mut r,&o) { Some(made) => made, None => { return INFRASTRUCTURE; }, };
+    let mut failed = diag::diagnostics();
+    let p = match pv_scripts::plans(&w,&x.list,&x.bound.goals,&at.list,&o.roots,false,&mut failed) { Some(made) => made, None => {
+        return reported(&mut r,&o,&failed,&files);
+    }, };
+    let alone = o.mode == PROVE;
+    let mut picked: Vec<usize> = vec_new();
+    let mut objects = cert_text::list();
+    if o.mode == REPLAY {
+        let good = supplied(&mut r,&o.given,x.list.list.len()/OB,&mut picked,&mut objects);
+        if !good { return INFRASTRUCTURE; }
+    } else { chosen(&w,&x.list,&o.item,&mut picked); }
+    if alone { counted(&r,&x,pv_scripts::committed(&p)); }
+    if unknown(&mut r,&o,picked.len()) { return FAILURE; }
+    let mut d = cert_value::new();
+    let g = listed(&w,&x,&files,&mut d);
+    let goals = cert_value::canonical(&d,g);
+    if o.mode == GOALS {
+        if !opened(&mut r,&o.output) || !kept(&mut r,&o.output,b"goals.json",&goals) { return INFRASTRUCTURE; }
+        // A release refuses the assumptions first. That needs no Lean.
+        if x.ledger.entries.len() > 0 { return 0; }
+        if o.told { let words = amount(&x); cmd_report::status(&r,b"Ukehi",&words); }
+    }
+    let carried = carrier();
+    let t = pv_kernel::authenticated(&r,&carried,&at.approved,o.mode != GOALS,&mut failed);
+    if !t.good { return reported(&mut r,&o,&failed,&files); }
+    let identity = pv_kernel::identity(&t,&carried);
+    let plans = plan_list(&p);
+    if o.mode == GOALS {
+        if !by_kernel(&mut r,&o.output,&identity,&plans) { return INFRASTRUCTURE; }
+        return 0;
+    }
+    if alone { let words = fill(b"using kernel lean4 4.30.0 (build {})",&t.kernel,b"",b""); cmd_report::status(&r,b"Saniwa",&words); }
+    let keep = if alone { ln_base::CACHE } else { ln_base::LIVE };
+    let b = based(&t,&identity,&mut w,&x,&files,&at,keep,&mut failed);
+    if !b.good { return reported(&mut r,&o,&failed,&files); }
+    if alone {
+        let words = fill(b"prepared replay base {}",&b.digest,b"",b"");
+        cmd_report::status(&r,b"Saniwa",&words);
+        warned(&mut r,&p,&w,&x,&files);
+        producing(&r,picked.len(),o.jobs);
+    }
+    if o.mode == RELEASE { attempting(&r,&o,&b.digest,picked.len()); }
+    let some = judged(&r,&o,&w,&x,&p,&t,&b,&carried,&picked,&objects,&at);
+    let same = pv_second::settle(&r,&t,&b,&at,&mut failed);
+    if !same { return reported(&mut r,&o,&failed,&files); }
+    if !noted(&mut r,&o.bases,b"lean ",&b.digest) { return INFRASTRUCTURE; }
+    let all = whole(x.list.list.len()/OB,&picked,&some);
+    let s = texts(&files,whole_text);
+    let q = pv_goals::outcomes(&all,&mut d);
+    if o.lock.len() > 0 {
+        let good = locked(&mut r,&o,&mut prior,&d,g,q,&identity,&p.methods);
+        if !good { return FAILURE; }
+    }
+    if o.output.len() > 0 {
+        let outcomes = cert_value::canonical(&d,q);
+        let report = proof_report(&mut w,&x.list,&x.ledger,&x.seal,&s,&all,&x.core,&x.closed);
+        let m = Made { goals: goals, outcomes: outcomes, report: report, spent: vec_new(), kernel: identity, plans: plans };
+        let good = written(&mut r,&o.output,&m,&all);
+        if !good { return INFRASTRUCTURE; }
+    }
+    if !alone { return 0; }
+    if o.sources.len() > 0 { pv_scripts::refresh(&mut r,&p,&x.list,&w,&all.kinds,&x.bound.goals,&o.roots,&o.sources); }
+    proved(&mut r,&o,&mut w,&x,&all,&picked,&files,&s,&p.methods)
+}
+
+const STATES: [u8; 19] = b"proved assumed open";
+
+fn row(r: &Reporter, o: &Options, w: &World, x: &Whole, all: &Results, i: usize, files: &Sources, methods: &cert_text::List) uses alloc,io {
+    let id = name_text(&w,x.list.list[OB*i+OB_ID]);
+    let class = pv_open::class_of(&x.list,i);
+    let search = pv_native::portfolio(version(&o));
+    let mut way = fill(b"portfolio/{}",&search,b"",b"");
+    if cert_text::entries(&methods) > 0 { let own = cert_text::entry(&methods,i); cert_text::reset(&mut way,&own); }
+    let state = cert_text::word(&STATES,pv_open::status(&x.ledger,x.list.list[OB*i+OB_ROW],all.kinds[i]));
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"class",&class);
+    cert_value::put_text(&mut d,t,b"id",&id);
+    cert_value::put_text(&mut d,t,b"proof",&way);
+    if all.kinds[i] == pv_lean::ACCEPTED {
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,t,b"reason",none);
+    } else {
+        let mut kind = all.kinds[i];
+        if kind == pv_open::NOT_ATTEMPTED { kind = pv_lean::NO_EVIDENCE; }
+        let reason = pv_lean::reason(kind);
+        cert_value::put_text(&mut d,t,b"reason",&reason);
+    }
+    let place = pv_open::place(&w,x.list.list[OB*i+OB_SPAN]);
+    if diag::is_generated(place) {
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,t,b"span",none);
+    } else {
+        let mut words: Vec<u8> = vec_new();
+        diag::location(&mut words,&files,place);
+        cert_value::put_text(&mut d,t,b"span",&words);
+    }
+    cert_value::put_text(&mut d,t,b"status",&state);
+    cmd_report::record(&r,b"obligation",&mut d,t);
+}
+
+fn proved(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, all: &Results, picked: &[usize], files: &Sources, s: &ob_report::Sources, methods: &cert_text::List) -> i32 uses alloc,env,fs,io {
+    let mut hints = hinted(&o);
+    let mut c = pv_open::Counts { open: 0, inconclusive: 0 };
+    for at in 0usize..picked.len() {
+        let i = picked[at];
+        let mut out = diag::diagnostics();
+        if pv_open::judge(&w,&x.list,&x.ledger,&all,i,&mut hints,&mut out) {
+            c.open += 1;
+            if all.kinds[i] == pv_lean::INCONCLUSIVE { c.inconclusive += 1; }
+            cmd_report::diagnostics(&mut r,&out,&files);
+        }
+        if r.json { row(&r,&o,&w,&x,&all,i,&files,&methods); }
+    }
+    let mut list = diag::diagnostics();
+    pv_open::ledger(&w,&x.ledger,false,&mut list);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if o.report.len() > 0 {
+        let text = proof_report(&mut w,&x.list,&x.ledger,&x.seal,&s,&all,&x.core,&x.closed);
+        if text.len() == 0 { return broken(&mut r,&o,&w); }
+        if !overwritten(&mut r,&o.report,&text,b"the proof report") { return FAILURE; }
+        let words = fill(b"wrote the proof report {}",&o.report,b"",b"");
+        cmd_report::status(&r,b"Ukehi",&words);
+    }
+    if o.export.len() > 0 {
+        if !requests(&mut r,&o,&mut w,&x,&all,&picked,&s) { return FAILURE; }
+        let mut words = copy(b"wrote ");
+        cert_text::number(&mut words,c.open as u64);
+        let more = fill(b" AI-protocol requests to {}",&o.export,b"",b"");
+        put(&mut words,&more);
+        cmd_report::status(&r,b"Ukehi",&words);
+    }
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,(picked.len()-c.open) as u64);
+    put(&mut words,b" of ");
+    cert_text::number(&mut words,picked.len() as u64);
+    put(&mut words,b" attempted obligations proved; ");
+    cert_text::number(&mut words,c.open as u64);
+    put(&mut words,b" open");
+    if c.inconclusive > 0 {
+        put(&mut words,b" (");
+        cert_text::number(&mut words,c.inconclusive as u64);
+        put(&mut words,b" of them inconclusive: the host ran out, no verdict on the goal)");
+    }
+    cmd_report::status(&r,b"Kamotsu",&words);
+    pv_open::exit_status(c)
+}
+
+// The bytes above which the oldest witnesses are removed.
+fn budget() -> u64 uses alloc,env {
+    let mut words: Vec<u8> = vec_new();
+    if host::variable(b"KAMOTSU_WITNESS_CACHE_BYTES",&mut words) {
+        let mut n = 0u64;
+        let mut good = words.len() > 0 && words.len() < 20;
+        for i in 0usize..words.len() {
+            if words[i] < 48 || words[i] > 57 { good = false; }
+            if good { n = n*10+(words[i]-48) as u64; }
+        }
+        if good { return n; }
+    }
+    LIMIT as u64
+}
+
+fn trimmed(store: &[u8], spent: &[usize], count: usize) uses alloc,env,fs,time {
+    let mut stored = false;
+    for i in 0usize..count { let u = pv_native::used_at(&spent,i); if u.stored { stored = true; } }
+    if !stored { return; }
+    let now = os_unix_seconds();
+    if now <= 0 || !pv_cache::trim_due(&store,now as u64) { return; }
+    pv_cache::trim(&store,budget());
+}
+
+// The processes that the Lean profile starts are this program too.
+fn helped(word: &[u8]) -> i32 uses alloc,env,fs,io,time {
+    if is(&word,&ln_measure::CHILD) { return if ln_measure::child() { 0i32 } else { FAILURE }; }
+    if !is(&word,&pv_lean::WORKER) { return -1; }
+    let carried = carrier();
+    let mut failed = diag::diagnostics();
+    let t = ln_toolchain::required(&carried,&mut failed);
+    if !t.good { return FAILURE; }
+    let good = pv_lean::worker(&t);
+    if good { 0 } else { FAILURE }
+}
+
+fn first_word() -> Vec<u8> uses alloc,env {
+    let word = match std::file_args::path_argument(1) { Some(all) => all, None => { return vec_new(); }, };
+    word
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time {
+    let first = first_word();
+    let done = helped(&first);
+    if done >= 0 { return done as u8; }
+    let mut o = blank();
+    if !options(&mut o) {
+        eprint_bytes(b"proof-stage: the arguments are not valid\n");
+        return USAGE as u8;
+    }
+    let mut r = cmd_report::reporter(o.json,o.classroom);
+    stage(&mut r,&mut o) as u8
+}

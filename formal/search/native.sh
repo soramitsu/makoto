@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The Makoto checker assembles the corpus, plans controls, joins observations
-# and formats the verdict. The two Rust observers build independently.
+# The checker assembles the corpus, plans controls, joins observations and
+# formats the verdict. The observers are built from the production modules by
+# the compiler at MAKOTO_SEED, by default target/toolchain/makoto-seed.
 set -eo pipefail
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -87,15 +88,15 @@ mkdir "$stage/programs"
 (
     cd "$root"
     {
-        find crates/makoto-cgen/src crates/makoto-cgen/tests -type f -name '*.rs'
-        printf '%s\n' crates/kamotsu/tests/*.rs
-    } >"$stage/rust"
+        find formal/search/samples/makoto-cgen -type f -name '*.txt'
+        printf '%s\n' formal/search/samples/kamotsu-tests/*.txt
+    } >"$stage/samples"
     printf '%s\n' examples/norito/benchmark/*.mkt formal/search/targets/*.mkt examples/*/src/main.mkt >"$stage/examples"
     count=$generated
     if [[ $count == 0 ]]; then count=1; fi
     "$generator" data-range 0 "$count" "$here/programs/templates/data.mkt.in" >"$stage/data"
     "$generator" collections-range 0 "$count" 6 - >"$stage/collections"
-    "$checker" corpus "$libs" "$stage/rust" "$stage/examples" "$stage/data" "$stage/collections" "$count" "$stage/programs"
+    "$checker" corpus "$libs" "$stage/samples" "$stage/examples" "$stage/data" "$stage/collections" "$count" "$stage/programs"
 )
 replace_dir() {
     local name=$1
@@ -115,31 +116,20 @@ files+=("${core[@]}")
 : >"$stage/core"
 for p in "${core[@]}"; do printf '%s\n' "$p" >>"$stage/core"; done
 
-build() {
-    local side=$1 tree=$2 package=$stage/$1
-    local target=$work/target src=native_claims.rs
-    if [[ $side != driver ]]; then target=$work/target-$side; src=emitted.rs; fi
-    mkdir -p "$package/src"
-    cp "$here/$src" "$package/src/main.rs"
-    cp "$tree/Cargo.lock" "$package/"
-    "$checker" manifest "$tree" "$side" >"$package/Cargo.toml"
-    (
-        cd "$package"
-        CARGO_TARGET_DIR=$target cargo build --release --offline --quiet -j "${CARGO_BUILD_JOBS:-4}"
-    )
-}
+compiler=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 
 if [[ -n $base ]]; then
-    observer=emitted.rs
+    observer=emitted
+    own=(observers/so_{program,emit}.mkt)
     mode=emissions
     extra=()
     for side in before after; do
         tree=$root
         if [[ $side == before ]]; then tree=$base; fi
-        build "$side" "$tree"
+        driver=$stage/emitted-$side
+        sh "$here/observers/build.sh" "$compiler" "$driver" "$observer" "$tree"
         mkdir "$stage/c-$side"
         replace_dir "c-$side"
-        driver=$work/target-$side/release/emitted_$side
         # Use the same strided batches on both sides.
         batch=0
         pids=()
@@ -161,13 +151,13 @@ if [[ -n $base ]]; then
     done
     "$checker" emissions "$stage/before.lines" "$stage/after.lines" "${#files[@]}" "$checks" >"$stage/input"
 else
-    observer=native_claims.rs
+    observer=native_claims
+    own=(observers/so_{program,emit,input,text,driver,compile,mutate,claims}.mkt)
     mode=calls
     extra=("$cases" "$mutations" "$seed")
     driver=$work/native_claims
     if (( !built )); then
-        build driver "$root"
-        cp "$work/target/release/native_claims" "$stage/native_claims"
+        sh "$here/observers/build.sh" "$compiler" "$stage/native_claims" "$observer"
         mv -f "$stage/native_claims" "$driver"
     fi
     [[ -f $driver && -x $driver && ! -L $work/runs ]] || bad
@@ -200,7 +190,7 @@ fi
 code=0
 (
     cd "$here"
-    printf '%s\n' native.sh "$observer" programs/{build.sh,Kamotsu.toml,templates/data.mkt.in,src/*.mkt} \
+    printf '%s\n' native.sh observers/{build.sh,"$observer.mkt"} "${own[@]}" programs/{build.sh,Kamotsu.toml,templates/data.mkt.in,src/*.mkt} \
         compiler_checks/{build.sh,worker.sh,Kamotsu.toml,src/*.mkt} >"$stage/sources"
     "$checker" report "$mode" "$stage/checked" "$stage/sources" "$stage/core" "$generated" "$stage/report" "${extra[@]}"
 ) || code=$?

@@ -1,0 +1,125 @@
+// Rule number truth table indexed by the binary neighborhood.
+fn cell(l: usize, c: usize, r: usize) -> usize {
+    let table = [0usize,1,1,1,1,0,0,0];
+    table[4*l+2*c+r]
+}
+
+// State stores the neighbor in its most significant place. Apply one step.
+fn evolve(state: usize, width: usize, center: usize, edge: usize) -> usize {
+    let mut row = [0usize;12];
+    row[0] = center;
+    row[width+1] = edge;
+    let mut bits = state;
+    for j in 0usize..width {
+        row[width-j] = bits%2;
+        bits /= 2;
+    }
+    let mut answer = 0usize;
+    for j in 1usize..width+1 {
+        answer = 2*answer + cell(row[j-1],row[j],row[j+1]);
+    }
+    answer
+}
+
+// Reverse space-time triangle by descending time. Guess each new
+// left neighbor by trying both truth-table entries separately.
+fn distance(trace: &[usize], horizon: usize) -> usize {
+    let mut next = [0usize;64];
+    next[0] = 1;
+    for n in 1usize..horizon {
+        let t = horizon-1-n;
+        let mut r = trace[t];
+        let mut c = t%2;
+        for j in 0usize..n {
+            let zero = cell(0,c,r) == next[j];
+            let one = cell(1,c,r) == next[j];
+            assert zero != one;
+            next[j] = c;
+            r = c;
+            c = if zero { 0usize } else { 1usize };
+        }
+        next[n] = c;
+    }
+    for j in 1usize..horizon {
+        if next[horizon-j] == 1 { return horizon-j; }
+    }
+    0
+}
+
+// Suffix DP. An earlier state can reach the suffix if either edge
+// bit gives any successor in the current suffix set.
+fn back(set: &[u8], dest: &mut [u8], edges: &[usize], offset: usize) {
+    for s in 0usize..set.len() {
+        let i = offset+2*s;
+        dest[s] = set[edges[i]] | set[edges[i+1]];
+    }
+}
+
+fn descend(t: usize, horizon: usize, set: &[u8], edges: &[usize],
+           trace: &mut [usize], stats: &mut [usize]) {
+    let mut filtered = [0u8;1024];
+    let mut odd = [0u8;1024];
+    let mut even = [0u8;1024];
+    let m = set.len();
+    for bit in 0usize..2 {
+        let mut any = false;
+        trace[t] = bit;
+        for s in 0usize..m {
+            filtered[s] = if s/(m/2) == bit { set[s] } else { 0u8 };
+            if filtered[s] != 0 { any = true; }
+        }
+        if !any { continue; }
+        if t == 0 {
+            let d = distance(&trace,horizon);
+            stats[0] += 1;
+            if d < stats[1] { stats[1] = d; stats[2] = 0; }
+            if d == stats[1] { stats[2] += 1; }
+        } else {
+            back(&filtered[0..m],&mut odd[0..m],&edges,2*m);
+            back(&odd[0..m],&mut even[0..m],&edges,0);
+            descend(t-2,horizon,&even[0..m],&edges,&mut trace,&mut stats);
+        }
+    }
+}
+
+fn main() uses io {
+    for width in 6usize..11 {
+        let m = 1usize << (width as u32);
+        let mut edges = [0usize;4096];
+        for i in 0usize..4*m {
+            edges[i] = evolve(i/2%m,width,i/(2*m),i%2);
+        }
+        let end = [1u8;1024];
+        let mut trace = [0usize;64];
+        for block in 1usize..9 {
+            if width > 6 && block < 8 { continue; }
+            let h = block*8;
+            let mut stats = [0usize,64,0];
+            descend(h-2,h,&end[0..m],&edges,&mut trace,&mut stats);
+            print_uint(width as u64); print_str(","); print_uint(h as u64);
+            for j in 0usize..3 { print_str(","); print_uint(stats[j] as u64); }
+            println();
+        }
+    }
+}
+
+#[test]
+fn outside_signals() {
+    assert evolve(0,6,0,0) == 0;
+    assert evolve(0,6,0,1) == 1;
+    assert evolve(0,6,1,0) == 32;
+    assert evolve(0,6,1,1) == 33;
+    assert evolve(63,6,1,1) == 0;
+}
+
+#[test]
+fn short_traces() {
+    let mut trace = [0usize;4];
+    assert distance(&trace,4) == 3;
+    trace[2] = 1;
+    assert distance(&trace,4) == 1;
+    trace[1] = 1;
+    assert distance(&trace,4) == 1;
+    trace[2] = 0;
+    assert distance(&trace,4) != 1;
+}

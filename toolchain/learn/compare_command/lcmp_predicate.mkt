@@ -1,0 +1,221 @@
+// A checked predicate on the values at one pair of returns.
+//
+// The predicate and its helpers run on arguments that they can only read,
+// in frames of their own. They bring no new arbitrary value and change
+// neither compared run.
+use bdd::ONE;
+use bdd::ZERO;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CALLEE_FN;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::SWITCHARM_PATTERN;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lcmp_sym::Cx;
+use lcmp_sym::Frame;
+
+const CALLS: usize = 32;
+// The cells of a caller: its frame, where the answer goes and its caller.
+const CALLER: usize = 7;
+// The cells of a waiting part: its frame, inputs, callers and their number.
+const PART: usize = 8;
+
+#[derive(Copy)]
+struct Walk { frame: Frame, live: usize, caller: usize, deep: usize }
+
+struct Stacks { callers: Vec<u64>, waiting: Vec<u64> }
+
+fn wait(s: &mut Stacks, w: &Walk) uses alloc {
+    let at = s.waiting.len();
+    for i in 0usize..PART { append(&mut s.waiting,0); }
+    lcmp_sym::pack(&w.frame,&mut s.waiting,at);
+    s.waiting[at+5] = w.live as u64;
+    s.waiting[at+6] = w.caller as u64;
+    s.waiting[at+7] = w.deep as u64;
+}
+
+fn below(s: &mut Stacks, f: &Frame, dst: u64, caller: usize) -> usize uses alloc {
+    let at = s.callers.len();
+    for i in 0usize..CALLER { append(&mut s.callers,0); }
+    lcmp_sym::pack(&f,&mut s.callers,at);
+    s.callers[at+5] = dst;
+    s.callers[at+6] = caller as u64;
+    at/CALLER+1
+}
+
+fn frame_at(s: &Stacks, id: usize) -> Frame { let at = (id-1)*CALLER; lcmp_sym::unpack(&s.callers[at..at+5]) }
+
+fn enter(c: &mut Cx, q: &Image, f: u64, args: &[u64]) -> Option<Frame> uses alloc {
+    let params = get(&q,f,FUNC_PARAMS);
+    if len(&q,params) != args.len() || get(&q,f,FUNC_PARTIAL) != 0 || len(&q,get(&q,f,FUNC_EFFECTS)) != 0 || get(&q,f,FUNC_INTRINSIC) != 0 { return None; }
+    let out = lcmp_sym::frame(&mut c,&q,f)?;
+    for i in 0usize..args.len() {
+        let one = item(&q,params,i);
+        let mode = get(&q,one,PARAM_MODE);
+        if mode != PARAMMODE_VALUE && mode != PARAMMODE_REF { return None; }
+        if !lcmp_sym::set(&mut c,&out,get(&q,one,PARAM_LOCAL),args[i]) { return None; }
+    }
+    Some(out)
+}
+
+// The same part for other inputs, with frames of its own up to the entry.
+fn fork(c: &mut Cx, s: &mut Stacks, w: &Walk, live: usize) -> Option<Walk> uses alloc {
+    if !lcmp_sym::charge(&mut c,lcmp_sym::weight(&w.frame)) { return None; }
+    let mut chain: Vec<u64> = vec_new();
+    let mut at = w.caller;
+    while at != 0 { append(&mut chain,at as u64); at = s.callers[(at-1)*CALLER+6] as usize; }
+    let mut caller = 0usize;
+    let mut i = chain.len();
+    while i > 0 {
+        i -= 1;
+        let id = chain[i] as usize;
+        let f = frame_at(&s,id);
+        if !lcmp_sym::charge(&mut c,lcmp_sym::weight(&f)) { return None; }
+        let own = lcmp_sym::copy(&mut c,f);
+        let dst = s.callers[(id-1)*CALLER+5];
+        caller = below(&mut s,&own,dst,caller);
+    }
+    let frame = lcmp_sym::copy(&mut c,w.frame);
+    Some(Walk { frame: frame, live: live, caller: caller, deep: w.deep })
+}
+
+fn switch(c: &mut Cx, q: &Image, s: &mut Stacks, w: &mut Walk, v: u64, arms: u64) -> bool uses alloc {
+    for i in 0usize..len(&q,arms) {
+        if !lcmp_sym::charge(&mut c,1) { return false; }
+        let arm = item(&q,arms,i);
+        let test = match lcmp_path::matches(&mut c,&q,get(&q,arm,SWITCHARM_PATTERN),v) { Some(x) => x, None => { return false; } };
+        let hit = match bdd::band(&mut c.b,w.live,test) { Some(x) => x, None => { return false; } };
+        if hit == ZERO { continue; }
+        if hit == w.live { return lcmp_path::take(&mut c,&q,&mut w.frame,arm,v); }
+        let mut other = match fork(&mut c,&mut s,&w,hit) { Some(x) => x, None => { return false; } };
+        if !lcmp_path::take(&mut c,&q,&mut other.frame,arm,v) { return false; }
+        wait(&mut s,&other);
+        w.live = match bdd::bxor(&mut c.b,w.live,hit) { Some(x) => x, None => { return false; } };
+    }
+    // Some input fits no arm.
+    false
+}
+
+fn split(c: &mut Cx, q: &Image, s: &mut Stacks, w: &mut Walk, a: u64) -> bool uses alloc {
+    let v = match lcmp_sym::read(&mut c,&q,&w.frame,get(&q,a,STMTIF_COND)) { Some(x) => x, None => { return false; } };
+    let test = match lcmp_sym::condition(&mut c,&q,v) { Some(x) => x, None => { return false; } };
+    let yes = match bdd::band(&mut c.b,w.live,test) { Some(x) => x, None => { return false; } };
+    let otherwise = get(&q,a,STMTIF_ELSE_BLOCK);
+    if yes == ZERO { lcmp_sym::enter(&mut c,&mut w.frame,otherwise); return true; }
+    if yes != w.live {
+        let no = match bdd::bxor(&mut c.b,w.live,yes) { Some(x) => x, None => { return false; } };
+        let mut other = match fork(&mut c,&mut s,&w,no) { Some(x) => x, None => { return false; } };
+        lcmp_sym::enter(&mut c,&mut other.frame,otherwise);
+        wait(&mut s,&other);
+    }
+    w.live = yes;
+    lcmp_sym::enter(&mut c,&mut w.frame,get(&q,a,STMTIF_THEN_BLOCK));
+    true
+}
+
+fn call(c: &mut Cx, q: &Image, s: &mut Stacks, w: &mut Walk, a: u64) -> bool uses alloc {
+    let callee = get(&q,a,STMTCALL_CALLEE);
+    let args = get(&q,a,STMTCALL_ARGS);
+    if tag(&q,callee) != CALLEE_FN || w.deep >= CALLS || !lcmp_sym::charge(&mut c,len(&q,args)) { return false; }
+    let mut values: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,args) {
+        let arg = item(&q,args,i);
+        let k = tag(&q,arg);
+        if k != ARG_VALUE && k != ARG_SHARED { return false; }
+        let v = match lcmp_sym::argument(&mut c,&q,&w.frame,arg) { Some(x) => x, None => { return false; } };
+        append(&mut values,v);
+    }
+    let f = item(&q,get(&q,q.root,PROGRAM_FNS),payload(&q,callee) as usize);
+    let inner = match enter(&mut c,&q,f,&values) { Some(x) => x, None => { return false; } };
+    let caller = below(&mut s,&w.frame,get(&q,a,STMTCALL_DST),w.caller);
+    w.caller = caller;
+    w.frame = inner;
+    w.deep += 1;
+    true
+}
+
+// Leave a helper with its answer.
+fn back(c: &mut Cx, q: &Image, s: &Stacks, w: &mut Walk, value: u64) -> bool uses alloc {
+    let id = w.caller;
+    let f = frame_at(&s,id);
+    let dst = s.callers[(id-1)*CALLER+5];
+    if (dst == 0) != (value == 0) { return false; }
+    if dst != 0 {
+        let v = match lcmp_sym::read(&mut c,&q,&w.frame,value-1) { Some(x) => x, None => { return false; } };
+        if !lcmp_sym::set(&mut c,&f,dst-1,v) { return false; }
+    }
+    w.caller = s.callers[(id-1)*CALLER+6] as usize;
+    w.frame = f;
+    w.deep -= 1;
+    true
+}
+
+// Exactly the part of `live` on which the predicate says yes. A fault, an
+// end without an answer or an unsupported operation ends the whole proof.
+pub fn evaluate(c: &mut Cx, q: &Image, func: u64, live: usize, args: &[u64]) -> Option<usize> uses alloc {
+    if live == ZERO { return Some(ZERO); }
+    let mut s = Stacks { callers: vec_new(), waiting: vec_new() };
+    let first = enter(&mut c,&q,func,&args)?;
+    let mut w = Walk { frame: first, live: live, caller: 0, deep: 0 };
+    let mut covered = ZERO;
+    let mut yes = ZERO;
+    while lcmp_sym::charge(&mut c,1) {
+        let stmt = lcmp_sym::next(&c,&q,&mut w.frame);
+        if stmt == 0 { return None; }
+        lcmp_sym::consume(&mut c,&mut w.frame);
+        let k = lcmp_code::kind(&q,stmt);
+        let a = lcmp_code::body(&q,stmt);
+        if k == STMTKIND_IF { if !split(&mut c,&q,&mut s,&mut w,a) { return None; } }
+        else if k == STMTKIND_SWITCH {
+            let v = lcmp_sym::read(&mut c,&q,&w.frame,get(&q,a,STMTSWITCH_SCRUTINEE))?;
+            if !switch(&mut c,&q,&mut s,&mut w,v,get(&q,a,STMTSWITCH_ARMS)) { return None; }
+        }
+        else if k == STMTKIND_CALL { if !call(&mut c,&q,&mut s,&mut w,a) { return None; } }
+        else if k == STMTKIND_RETURN && w.caller != 0 { if !back(&mut c,&q,&s,&mut w,get(&q,a,STMTRETURN_VALUE)) { return None; } }
+        else if k == STMTKIND_RETURN {
+            let value = get(&q,a,STMTRETURN_VALUE);
+            if value == 0 { return None; }
+            let v = lcmp_sym::read(&mut c,&q,&w.frame,value-1)?;
+            let answer = lcmp_sym::condition(&mut c,&q,v)?;
+            let accepted = bdd::band(&mut c.b,w.live,answer)?;
+            yes = bdd::bor(&mut c.b,yes,accepted)?;
+            covered = bdd::bor(&mut c.b,covered,w.live)?;
+            if s.waiting.len() == 0 {
+                if covered != live { return None; }
+                return Some(yes);
+            }
+            let at = s.waiting.len()-PART;
+            w = Walk { frame: lcmp_sym::unpack(&s.waiting[at..at+5]), live: s.waiting[at+5] as usize, caller: s.waiting[at+6] as usize, deep: s.waiting[at+7] as usize };
+            lcmp_code::truncate(&mut s.waiting,at);
+        }
+        else if !lcmp_sym::step(&mut c,&q,&w.frame,w.live,stmt) { return None; }
+    }
+    None
+}

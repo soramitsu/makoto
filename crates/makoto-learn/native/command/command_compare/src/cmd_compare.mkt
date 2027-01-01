@@ -1,0 +1,51 @@
+use cmd_claim::{Proved, prove};
+use cmd_host::{Class, finish, publish};
+use cmd_value::put_map;
+use ml_buffer::Buffer;
+
+pub fn compare(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error> {
+    let done = check(&args, r, &path);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+fn check(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let proved = prove()?;
+    let sentence = match proved {
+        Proved::Sentence(s) => s,
+        Proved::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let mut b = Buffer::new();
+    put_argument(&args, r.item, &mut b);
+    b.text(" → ");
+    put_argument(&args, r.target, &mut b);
+    b.text(". ");
+    b.text(&sentence);
+    b.text("\nChecked package and learn.json written to ");
+    b.text(&path);
+    b.byte(10);
+    let text = b.finish()?;
+    // The host makes the whole report.
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let report = b.finish()?;
+    let stopped = publish(0, &report, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}

@@ -1,0 +1,37 @@
+; Inclusion preserves the entire call, including both heaps and budgets.
+(def UzSubset (-> SzPositive SzPositive Prop)
+  (fn small SzPositive large SzPositive
+    (Pi t MsWord v MsWord depth BiI h RwAddr b BiI H RwAddr n BiI
+      (-> (small t v depth h b H n) (large t v depth h b H n)))))
+; An induction predicate must accept a step over any call relation
+; already contained in it. This formulation needs no monotonicity axiom.
+(def UzTree (-> (-> SzPositive SzPositive) SzPositive)
+  (fn step (-> SzPositive SzPositive) t MsWord v MsWord depth BiI h RwAddr b BiI H RwAddr n BiI
+    (Pi P SzPositive
+      (-> (Pi rec SzPositive (-> (UzSubset rec P) (UzSubset (step rec) P)))
+          (P t v depth h b H n)))))
+(thm UzGrow
+  (Pi step (-> SzPositive SzPositive) (UzSubset (step (UzTree step)) (UzTree step)))
+  (fn step (-> SzPositive SzPositive) t MsWord v MsWord depth BiI h RwAddr b BiI H RwAddr n BiI
+      run (step (UzTree step) t v depth h b H n)
+      P SzPositive closed (Pi rec SzPositive (-> (UzSubset rec P) (UzSubset (step rec) P)))
+    (closed (UzTree step)
+      (fn x MsWord y MsWord j BiI before RwAddr fuel BiI after RwAddr rest BiI
+          child (UzTree step x y j before fuel after rest)
+        (child P closed))
+      t v depth h b H n run)))
+; Specialize induction to the true comparison contract. The
+; input invariants and natural depth are supplied independently per call.
+(thm UzInduct
+  (Pi D KSig d MsDecode view CxView safe JzSafe step (-> SzPositive SzPositive)
+    (-> (Pi rec SzPositive
+          (-> (UzValid D d view safe rec) (UzValid D d view safe (step rec))))
+        (UzValid D d view safe (UzTree step))))
+  (fn D KSig d MsDecode view CxView safe JzSafe step (-> SzPositive SzPositive)
+      advance (Pi rec SzPositive (-> (UzValid D d view safe rec) (UzValid D d view safe (step rec))))
+      t MsWord v MsWord depth BiI h RwAddr b BiI H RwAddr n BiI
+      run (UzTree step t v depth h b H n)
+    (let invariant (fn x MsWord y MsWord j BiI before RwAddr fuel BiI after RwAddr rest BiI
+          (-> (BiNat j) (JzIn D d view safe before x) (JzIn D d view safe before y)
+              (And (safe after) (MmCompare D KNil d x y (view before) MdTrue (view after)))))
+      (run invariant advance))))

@@ -1,0 +1,170 @@
+// The seven input distributions and the million-row ledgers built on them.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Rng;
+use corpus::Sums;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+
+pub const RETAIL: u64 = 0;
+pub const BALANCED: u64 = 1;
+pub const PAYMENT95: u64 = 2;
+pub const MAINTENANCE95: u64 = 3;
+pub const CARRY: u64 = 4;
+pub const MISMATCH: u64 = 5;
+pub const OVERFLOW: u64 = 6;
+pub const MIXES: u64 = 7;
+pub const ROWS: usize = 1000000;
+pub const CHUNK: usize = 65535;
+pub const BLOCKS: usize = 16;
+
+// One independent batch: its opening totals and the predicted outcome.
+#[derive(Copy)]
+pub struct Block {
+    pub lo: usize,
+    pub hi: usize,
+    pub accepted: usize,
+    pub code: u8,
+    pub before: Sums,
+    pub after: Sums,
+}
+
+pub fn name(out: &mut Writer, mix: u64) uses alloc {
+    if mix == RETAIL { put(&mut out, b"retail"); }
+    if mix == BALANCED { put(&mut out, b"balanced"); }
+    if mix == PAYMENT95 { put(&mut out, b"payment95"); }
+    if mix == MAINTENANCE95 { put(&mut out, b"maintenance95"); }
+    if mix == CARRY { put(&mut out, b"carry"); }
+    if mix == MISMATCH { put(&mut out, b"mismatch"); }
+    if mix == OVERFLOW { put(&mut out, b"overflow"); }
+}
+
+fn maximum(a: u64, b: u64) -> u64 {
+    if a < b { return b; }
+    a
+}
+
+pub fn receipt(mix: u64, rng: &mut Rng) -> Receipt {
+    if mix == RETAIL || mix == MISMATCH || mix == OVERFLOW { return corpus::retail(&mut rng); }
+    let first = corpus::draw(&mut rng);
+    let mut upkeep = first % 2 == 0;
+    if mix == PAYMENT95 { upkeep = first % 20 == 0; }
+    if mix == MAINTENANCE95 { upkeep = first % 20 != 0; }
+    if mix == CARRY {
+        let s = corpus::draw(&mut rng);
+        let n = corpus::draw(&mut rng);
+        // Divide by s+1 in u128 to include both endpoints.
+        if upkeep { return corpus::maintenance(s, ((n as u128) % ((s as u128) + 1)) as u64); }
+        return corpus::payment(s, maximum(n, 1));
+    }
+    // Only the kind probability differs from the retail distribution.
+    if upkeep { return corpus::upkeep(&mut rng); }
+    corpus::fee(&mut rng)
+}
+
+// The refusal that ends a mismatch or an overflow batch.
+pub fn refused(mix: u64) -> Receipt {
+    if mix == MISMATCH {
+        let mut r = corpus::payment(10, 1);
+        r.signed_fee = 11;
+        return r;
+    }
+    corpus::payment(1, 1)
+}
+
+pub fn code(mix: u64) -> u8 {
+    if mix == MISMATCH { return 3; }
+    if mix == OVERFLOW { return 5; }
+    0
+}
+
+// Append one batch. The refused receipt replaces row `at`. The predicted
+// totals come from the receipts alone.
+pub fn block(mix: u64, rng: &mut Rng, cols: &mut Columns, lo: usize, at: usize,
+             rows: &mut Vec<Receipt>) -> Block uses alloc {
+    let mut hi = ROWS;
+    if ROWS - lo > CHUNK { hi = lo + CHUNK; }
+    let len = hi - lo;
+    for i in 0usize..len {
+        let r = receipt(mix, &mut rng);
+        if rows.len() <= i {
+            if rows.len() >= vec_capacity(&rows) { assert vec_try_reserve(&mut rows, CHUNK); }
+            vec_push(&mut rows, r);
+        } else {
+            rows[i] = r;
+        }
+    }
+    let why = code(mix);
+    let mut accepted = len;
+    if why != 0 {
+        accepted = at;
+        rows[at] = refused(mix);
+    }
+    corpus::append(&mut cols, &rows[0..len]);
+    let mut before = corpus::zero();
+    let mut after = corpus::prefix(&rows, accepted);
+    if why == 5 {
+        // Fill the final amount exactly before the failing one-unit credit.
+        // The counter and the qualifying count must also stay uncommitted.
+        before.fees = corpus::MAX128 - after.fees;
+        after.fees = corpus::MAX128;
+    }
+    Block { lo: lo, hi: hi, accepted: accepted, code: why, before: before, after: after }
+}
+
+pub fn totals(out: &mut Writer, t: &Sums) uses alloc {
+    number(&mut out, t.maintenance);
+    put(&mut out, b",");
+    number128(&mut out, t.scheduled);
+    put(&mut out, b",");
+    number128(&mut out, t.collected);
+    put(&mut out, b",");
+    number128(&mut out, t.waived);
+    put(&mut out, b",");
+    number(&mut out, t.payments);
+    put(&mut out, b",");
+    number128(&mut out, t.qualifying);
+    put(&mut out, b",");
+    number128(&mut out, t.fees);
+}
+
+// The first eight digest bytes of a fixed label, read most significant first.
+pub fn seed(mix: u64, trial: u64) -> Option<u64> uses alloc {
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"makoto/reconciliation/holdout/v1/");
+    name(&mut out, mix);
+    put(&mut out, b"/");
+    number(&mut out, trial);
+    let label = std::byte_writer::finish(out)?;
+    let digits = std::sha256::hex(&label);
+    let mut value = 0u64;
+    for i in 0usize..16 {
+        let c = digits[i];
+        let digit = if c < 58 { c - 48 } else { c - 87 };
+        value = (value << 4) | (digit as u64);
+    }
+    Some(value)
+}
+
+// Print the collected text, or report a failed allocation.
+pub fn show(out: &mut Writer) -> bool uses alloc, io {
+    let data = match std::byte_writer::take(&mut out) { Some(bytes) => bytes, None => { return false; }, };
+    print_bytes(&data);
+    true
+}
+
+pub fn warn(out: &mut Writer) -> bool uses alloc, io {
+    let data = match std::byte_writer::take(&mut out) { Some(bytes) => bytes, None => { return false; }, };
+    eprint_bytes(&data);
+    true
+}
+
+pub fn save(path: &[u8], out: &mut Writer) -> bool uses alloc, fs {
+    let data = match std::byte_writer::take(&mut out) { Some(bytes) => bytes, None => { return false; }, };
+    match std::fs::write_new(&path, &data) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}

@@ -1,0 +1,308 @@
+use ml_fit_data::likelihood;
+use ml_fit_family::Family;
+use ml_fit_terms::moved;
+use ml_real::{INFINITY, NAN};
+
+const CLOSE: f64 = 1e-9;
+
+/// Below this distance a Newton step is taken without a look at the likelihood.
+const NEAR: f64 = 1e-3;
+
+/// A step longer than this is shortened.
+const LONGEST: f64 = 2.0;
+
+const FAR: f64 = 1e9;
+
+/// With 1 on the diagonal in the rows from `n` on, so that all sizes are solved as three.
+fn padded(m: [f64; 6], n: usize) -> [f64; 6] {
+    let mut p = m;
+    if n < 2 {
+        p[1] = 0.0;
+        p[3] = 1.0;
+    }
+    if n < 3 {
+        p[2] = 0.0;
+        p[4] = 0.0;
+        p[5] = 1.0;
+    }
+    p
+}
+
+/// The factor `L` of `m = L L'` as 00, 10, 20, 11, 21, 22.
+fn factor(m: [f64; 6]) -> Option<[f64; 6]> {
+    if !(m[0] > 0.0) || !(m[3] > 0.0) || !(m[5] > 0.0) {
+        return None;
+    }
+    let a = f64_sqrt(m[0]);
+    let b = m[1] / a;
+    let c = m[2] / a;
+    let d = m[3] - b * b;
+    if !(d > 1e-14 * m[3]) {
+        return None;
+    }
+    let e = f64_sqrt(d);
+    let f = (m[4] - b * c) / e;
+    let g = m[5] - c * c - f * f;
+    if !(g > 1e-14 * m[5]) || !(g < INFINITY) {
+        return None;
+    }
+    Some([a, b, c, e, f, f64_sqrt(g)])
+}
+
+fn solved(l: [f64; 6], s: [f64; 3]) -> [f64; 3] {
+    let x = s[0] / l[0];
+    let y = (s[1] - l[1] * x) / l[3];
+    let z = (s[2] - l[2] * x - l[4] * y) / l[5];
+    let c = z / l[5];
+    let b = (y - l[4] * c) / l[3];
+    [(x - l[1] * b - l[2] * c) / l[0], b, c]
+}
+
+pub fn inverse(m: [f64; 6], n: usize) -> Option<[f64; 6]> {
+    match factor(padded(m, n)) {
+        None => None,
+        Some(l) => {
+            let a = solved(l, [1.0, 0.0, 0.0]);
+            let b = solved(l, [0.0, 1.0, 0.0]);
+            let c = solved(l, [0.0, 0.0, 1.0]);
+            Some([a[0], a[1], a[2], b[1], b[2], c[2]])
+        }
+    }
+}
+
+/// `-H + guard D`.
+fn guarded(bend: [f64; 6], guard: f64) -> [f64; 6] {
+    let mut m: [f64; 6] = [0.0; 6];
+    for i in 0..6usize {
+        m[i] = -bend[i];
+    }
+    m[0] = m[0] + guard * f64_abs(m[0]);
+    m[3] = m[3] + guard * f64_abs(m[3]);
+    m[5] = m[5] + guard * f64_abs(m[5]);
+    m
+}
+
+struct Step {
+    way: [f64; 3],
+    distance: f64,
+    /// Whether it is a Newton step without a guard.
+    free: bool,
+}
+
+fn step(t: Terms, guard: f64, n: usize) -> Option<Step> {
+    match factor(padded(guarded(t.bend, guard), n)) {
+        None => None,
+        Some(l) => {
+            let d = solved(l, t.slope);
+            let q = d[0] * t.slope[0] + d[1] * t.slope[1] + d[2] * t.slope[2];
+            let longest = ml_real::max(f64_abs(d[0]), ml_real::max(f64_abs(d[1]), f64_abs(d[2])));
+            let c = if longest > LONGEST { LONGEST / longest } else { 1.0 };
+            Some(Step {
+                way: [c * d[0], c * d[1], c * d[2]],
+                distance: f64_sqrt(q),
+                free: guard == 0.0,
+            })
+        }
+    }
+}
+
+/// What an inner parameter is, which decides when it has left the range where the family changes
+/// with it.
+#[derive(Copy)]
+enum Part {
+    /// In units of the scale.
+    Place,
+    /// Beside its value at the start.
+    Scale,
+    /// Beside 1.
+    Shape,
+    /// The shape of the extreme value distribution, which can be negative.
+    Signed,
+}
+
+fn part(family: Family, i: usize) -> Part {
+    match family {
+        Family::Gamma => if i == 0 { Part::Shape } else { Part::Scale },
+        Family::NegativeBinomial => if i == 0 { Part::Shape } else { Part::Scale },
+        Family::Beta => Part::Shape,
+        Family::Fisher => Part::Shape,
+        Family::ChiSquared => Part::Shape,
+        Family::Exponential => Part::Scale,
+        Family::Poisson => Part::Scale,
+        Family::Geometric => Part::Scale,
+        Family::Binomial(_) => Part::Scale,
+        Family::InverseGaussian => Part::Scale,
+        Family::Student => if i == 2 { Part::Shape } else { place_or_scale(i) },
+        Family::ExtremeValue => if i == 2 { Part::Signed } else { place_or_scale(i) },
+        _ => place_or_scale(i),
+    }
+}
+
+fn place_or_scale(i: usize) -> Part {
+    if i == 0 { Part::Place } else { Part::Scale }
+}
+
+/// Whether a parameter has moved farther than by the factor `far`, or a location by more than
+/// `places` scales from the middle of the data. The scale comes before the location, because the
+/// location of a normal distribution without a limit of its scale moves as well.
+fn wandered(
+    family: Family,
+    at: [f64; 3],
+    start: [f64; 3],
+    n: usize,
+    far: f64,
+    places: f64,
+) -> Option<Ended> {
+    for k in 0..3usize {
+        let i = 2 - k;
+        if i < n {
+            let low: f64 = match part(family, i) {
+                Part::Place => at[i] / at[1] / places,
+                Part::Signed => if at[i] < -0.99 {
+                    -2.0
+                } else {
+                    at[i] / (if far > 1e6 { 1e4 } else { 1.5 })
+                },
+                Part::Scale => relative(at[i] / start[i], far),
+                Part::Shape => relative(at[i], far),
+            };
+            if low > 1.0 {
+                return Some(Ended::Grown(i));
+            }
+            if low < -1.0 {
+                return Some(Ended::Shrunk(i));
+            }
+        }
+    }
+    None
+}
+
+/// Above 1 for a ratio above `far`, and below -1 for one below its reciprocal.
+fn relative(r: f64, far: f64) -> f64 {
+    if r > far { 2.0 } else if r * far < 1.0 { -2.0 } else { 0.0 }
+}
+
+/// Whether the likelihood can have a maximum there. An extreme value distribution of a shape
+/// below -1 has an infinite density at its end, and the likelihood has no maximum with a slope of
+/// 0 (Smith 1985).
+fn is_open(family: Family, at: [f64; 3]) -> bool {
+    match family {
+        Family::ExtremeValue => at[2] > -1.0,
+        _ => true,
+    }
+}
+
+pub fn settled(d: &Data, at: [f64; 3]) -> Found {
+    let t = likelihood(&d, at);
+    let distance = match step(t, 0.0, d.free) {
+        None => NAN,
+        Some(s) => s.distance,
+    };
+    Found { at: at, terms: t, distance: distance, steps: 0, ended: Ended::Settled }
+}
+
+/// The step with the guard, or without it as soon as the maximum is near, where rounding hides
+/// whether a guarded step gains anything.
+fn chosen(t: Terms, guard: f64, n: usize) -> Option<Step> {
+    let s = step(t, guard, n)?;
+    if guard > 0.0 && s.distance < NEAR {
+        if let Some(free) = step(t, 0.0, n) {
+            if free.distance < NEAR {
+                return Some(free);
+            }
+        }
+    }
+    Some(s)
+}
+
+/// On a finite range the factor exp(shape / mean) cancels from the conditional
+/// density. Its only remaining dependence on the mean is exp(-q x), with
+/// q = shape / (2 mean^2). Once the change of its logarithm across the whole
+/// range is below one rounding unit, a growing mean cannot be resolved.
+fn beyond_range(d: &Data, at: [f64; 3], start: [f64; 3]) -> bool {
+    match d.family {
+        Family::InverseGaussian => {
+            let low = ml_real::max(d.from, 0.0);
+            let mean = at[0];
+            if mean > d.to && d.to > low && mean > start[0] {
+                let variation = (at[1] / mean) * ((d.to - low) / mean);
+                return variation <= 2.220446049250313e-16;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn search(d: &Data, start: [f64; 3], most: usize) -> Found {
+    let n = d.free;
+    let mut at = start;
+    let mut t = likelihood(&d, at);
+    let mut guard: f64 = 0.0;
+    let mut distance: f64 = INFINITY;
+    let mut steps: usize = 0;
+    let mut last: bool = false;
+    for _try in 0..most {
+        match chosen(t, guard, n) {
+            None => {
+                guard = if guard > 0.0 { 4.0 * guard } else { 1e-3 };
+            }
+            Some(s) => {
+                let there = moved(d.family, at, s.way);
+                let u = likelihood(&d, there);
+                let newton: bool = s.free && s.distance < NEAR;
+                let fine: bool = u.value > t.value || (newton && u.value > -INFINITY);
+                if fine && is_open(d.family, there) {
+                    at = there;
+                    t = u;
+                    steps = steps +% 1;
+                    if newton {
+                        distance = s.distance;
+                    }
+                    if beyond_range(&d, at, start) {
+                        return Found {
+                            at: at,
+                            terms: t,
+                            distance: distance,
+                            steps: steps,
+                            ended: Ended::Grown(0),
+                        };
+                    }
+                    // The last step can leave the region of negative curvature,
+                    // for example on approach to the infinite-mean limit of a
+                    // truncated inverse Gaussian. Test the reported point itself.
+                    if last && newton {
+                        if let Some(finish) = step(t, 0.0, n) {
+                            if finish.distance < NEAR {
+                                return Found {
+                                    at: at,
+                                    terms: t,
+                                    distance: finish.distance,
+                                    steps: steps,
+                                    ended: Ended::Settled,
+                                };
+                            }
+                        }
+                    }
+                    last = newton && s.distance < CLOSE;
+                    guard = if guard > 1e-4 { 0.1 * guard } else { 0.0 };
+                } else {
+                    guard = if guard > 0.0 { 4.0 * guard } else { 1e-3 };
+                }
+            }
+        }
+        if let Some(e) = wandered(d.family, at, start, n, FAR, FAR) {
+            return Found { at: at, terms: t, distance: distance, steps: steps, ended: e };
+        }
+        if guard > 1e12 {
+            break;
+        }
+    }
+    // Where the gain is lost in rounding, or after the last step, a parameter that is far away
+    // was still leaving.
+    let ended = match wandered(d.family, at, start, n, 10.0, 15.0) {
+        Some(e) => e,
+        None => Ended::Stopped,
+    };
+    Found { at: at, terms: t, distance: distance, steps: steps, ended: ended }
+}

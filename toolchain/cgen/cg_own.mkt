@@ -1,0 +1,265 @@
+// Ownership: which types hold heap storage or big integers, and the drop
+// and copy functions of the unit. A managed type holds big integers that
+// the emitter, not a Core drop, releases.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use cg_types::Types;
+use cg_unit::Unit;
+use cg_unit::bad;
+use cg_unit::push;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::named;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::FIELDDEF_TY;
+use core_ids::REFINEDEF_BASE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SHARED;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_VEC;
+
+const INLINE: u64 = 0;
+const AFFINE: u64 = 1;
+const OWNS: u64 = 2;
+
+// Whether storage of this type itself contains a big integer (INLINE), has
+// an affine or linear part (AFFINE) or owns a heap container (OWNS). Core
+// has no by-value cycles, so the depth limit is never the answer.
+fn part(p: &Image, ts: &mut Types, t: u64, what: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = cg_types::kind(&ts,t);
+    let inner = cg_types::inner(&ts,t);
+    if k == TY_BIGINT || k == TY_BIGUINT { return what == INLINE; }
+    if k == TY_BOX || k == TY_VEC || k == TY_SHARED { return what != INLINE; }
+    if k == TY_ATOMIC || k == TY_TASK { return what == AFFINE; }
+    if k == TY_MUTEX && what == AFFINE { return true; }
+    if k == TY_OPTION || k == TY_MUTEX || (k == TY_ARRAY && cg_types::count(&ts,t) > 0) {
+        return part(&p,&mut ts,inner,what,fuel-1);
+    }
+    if k != TY_STRUCT && k != TY_ENUM && k != TY_REFINED { return false; }
+    let dk = cg_types::def_kind(&p,inner);
+    let d = cg_types::def(&p,inner);
+    if dk == TYPEDEF_REFINE {
+        let b = cg_types::at(&mut ts,&p,get(&p,d,REFINEDEF_BASE));
+        return part(&p,&mut ts,b,what,fuel-1);
+    }
+    if dk == TYPEDEF_STRUCT {
+        if what == AFFINE && get(&p,d,STRUCTDEF_LINEAR) == 1 { return true; }
+        let fields = get(&p,d,STRUCTDEF_FIELDS);
+        for i in 0usize..len(&p,fields) {
+            let field = cg_types::at(&mut ts,&p,get(&p,item(&p,fields,i),FIELDDEF_TY));
+            let found = part(&p,&mut ts,field,what,fuel-1);
+            if found { return true; }
+        }
+        return false;
+    }
+    let payloads = get(&p,d,ENUMDEF_PAYLOADS);
+    for i in 0usize..len(&p,payloads) {
+        let payload = item(&p,payloads,i);
+        for j in 0usize..len(&p,payload) {
+            let field = cg_types::at(&mut ts,&p,item(&p,payload,j));
+            let found = part(&p,&mut ts,field,what,fuel-1);
+            if found { return true; }
+        }
+    }
+    false
+}
+
+pub fn inline(p: &Image, ts: &mut Types, t: u64) -> bool uses alloc { part(&p,&mut ts,t,INLINE,64) }
+pub fn owns_container(p: &Image, ts: &mut Types, t: u64) -> bool uses alloc { part(&p,&mut ts,t,OWNS,64) }
+pub fn managed(p: &Image, ts: &mut Types, t: u64) -> bool uses alloc {
+    let big = part(&p,&mut ts,t,INLINE,64);
+    if !big { return false; }
+    let affine = part(&p,&mut ts,t,AFFINE,64);
+    !affine
+}
+
+// The drop function of a type plus one, or 0 when it owns no heap storage.
+pub fn drop_name(p: &Image, u: &mut Unit, ty: u64) -> Option<u64> uses alloc {
+    let mut t = cg_types::base(&mut u.ty,&p,ty);
+    // The glue of a pointer already ignores null, so it also serves an
+    // Option that is the pointer itself.
+    let niche = cg_layout::niche(&p,&mut u,t);
+    if niche { let inside = cg_types::inner(&u.ty,t); t = cg_types::base(&mut u.ty,&p,inside); }
+    let owns = inline(&p,&mut u.ty,t);
+    if !owns {
+        let container = owns_container(&p,&mut u.ty,t);
+        if !container { return Some(0); }
+    }
+    let c = cg_layout::name(&p,&mut u,t)?;
+    let name = f1(&mut u.t,b"mk_drop_#",c);
+    if !cg_unit::listed(&u.t,&u.extra.drops,name) {
+        push(&mut u.extra.drops,name);
+        push(&mut u.extra.drop_types,t);
+    }
+    Some(name)
+}
+
+// The statement that releases the value at a C lvalue, or 0.
+pub fn release(p: &Image, u: &mut Unit, ty: u64, place: u64) -> Option<u64> uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,ty);
+    if cg_types::is_big(&u.ty,b) { return Some(f1(&mut u.t,b"mk_big_release(#);",place)); }
+    let name = drop_name(&p,&mut u,ty)?;
+    if name == 0 { return Some(0); }
+    Some(f2(&mut u.t,b"#(&(#));",name,place))
+}
+
+// The statement that counts another copy of the managed value, or 0.
+pub fn keep(p: &Image, u: &mut Unit, ty: u64, place: u64) -> Option<u64> uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,ty);
+    if cg_types::is_big(&u.ty,b) { return Some(f1(&mut u.t,b"mk_big_retain(#);",place)); }
+    let is_managed = managed(&p,&mut u.ty,b);
+    if !is_managed { return Some(0); }
+    let c = cg_layout::name(&p,&mut u,b)?;
+    let name = f1(&mut u.t,b"mk_keep_#",c);
+    if !cg_unit::listed(&u.t,&u.extra.keeps,name) {
+        push(&mut u.extra.keeps,name);
+        push(&mut u.extra.keep_types,b);
+    }
+    Some(f2(&mut u.t,b"#(&(#));",name,place))
+}
+
+// The void * form of a drop function for the runtime, or the constant 0.
+pub fn adapter(p: &Image, u: &mut Unit, ty: u64) -> Option<u64> uses alloc {
+    let glue = drop_name(&p,&mut u,ty)?;
+    if glue == 0 { return Some(lit(&mut u.t,b"0")); }
+    if !cg_unit::listed(&u.t,&u.extra.adapters,glue) { push(&mut u.extra.adapters,glue); }
+    Some(f1(&mut u.t,b"mk_dropv_#",cg_text::after(glue,8)))
+}
+
+fn step(p: &Image, u: &mut Unit, keeping: bool, ty: u64, place: u64) -> Option<u64> uses alloc {
+    if keeping { return keep(&p,&mut u,ty,place); }
+    release(&p,&mut u,ty,place)
+}
+
+fn add(u: &mut Unit, out: u64, text: u64) -> u64 uses alloc { f2(&mut u.t,b"#    #\n",out,text) }
+
+// Release or count each owned component of *x.
+fn body(p: &Image, u: &mut Unit, t: u64, keeping: bool) -> Option<u64> uses alloc {
+    let k = cg_types::kind(&u.ty,t);
+    let inner = cg_types::inner(&u.ty,t);
+    let mut out = lit(&mut u.t,b"");
+    if k == TY_BIGINT || k == TY_BIGUINT { return Some(lit(&mut u.t,b"    mk_big_release(*x);\n")); }
+    if k == TY_BOX {
+        let c = cg_layout::name(&p,&mut u,inner)?;
+        out = f1(&mut u.t,b"    # *p = *x;\n    if (!p) return;\n",c);
+        let place = lit(&mut u.t,b"*p");
+        let s = release(&p,&mut u,inner,place)?;
+        if s != 0 { out = add(&mut u,out,s); }
+        return Some(f3(&mut u.t,b"#    mk_heap_free(p, sizeof(#), _Alignof(#));\n",out,c,c));
+    }
+    if k == TY_VEC {
+        let c = cg_layout::name(&p,&mut u,inner)?;
+        let place = lit(&mut u.t,b"x->ptr[i]");
+        let s = release(&p,&mut u,inner,place)?;
+        if s != 0 { out = f1(&mut u.t,b"    for (uint64_t i = 0; i < x->len; ++i) #\n",s); }
+        return Some(f3(&mut u.t,b"#    if (x->cap) mk_heap_free(x->ptr, x->cap * sizeof(#), _Alignof(#));\n",out,c,c));
+    }
+    if k == TY_SHARED {
+        let c = cg_layout::name(&p,&mut u,inner)?;
+        // The last owner observes the count reach zero and releases the payload.
+        out = f1(&mut u.t,b"    mk_rc_# *p = *x;\n    if (!p || MK_ATOMIC_FETCH_SUB(&p->rc, 1) != 1) return;\n",c);
+        let place = lit(&mut u.t,b"p->value");
+        let s = release(&p,&mut u,inner,place)?;
+        if s != 0 { out = add(&mut u,out,s); }
+        return Some(f3(&mut u.t,b"#    mk_heap_free(p, sizeof(mk_rc_#), _Alignof(mk_rc_#));\n",out,c,c));
+    }
+    if k == TY_MUTEX {
+        let place = lit(&mut u.t,b"x->value");
+        let s = release(&p,&mut u,inner,place)?;
+        return Some(if s != 0 { add(&mut u,out,s) } else { out });
+    }
+    if k == TY_ARRAY {
+        let place = lit(&mut u.t,b"x->data[i]");
+        let s = step(&p,&mut u,keeping,inner,place)?;
+        if s == 0 { return Some(out); }
+        let n = num(&mut u.t,cg_types::count(&u.ty,t));
+        return Some(f2(&mut u.t,b"    for (size_t i = 0; i < #; ++i) #\n",n,s));
+    }
+    if k == TY_OPTION {
+        let place = lit(&mut u.t,b"x->value");
+        let s = step(&p,&mut u,keeping,inner,place)?;
+        return Some(if s != 0 { f1(&mut u.t,b"    if (x->tag) #\n",s) } else { out });
+    }
+    if k == TY_STRUCT {
+        let fields = get(&p,cg_types::def(&p,inner),STRUCTDEF_FIELDS);
+        for i in 0usize..len(&p,fields) {
+            let field = cg_types::at(&mut u.ty,&p,get(&p,item(&p,fields,i),FIELDDEF_TY));
+            let place = named(&mut u.t,b"x->f",i as u64);
+            let s = step(&p,&mut u,keeping,field,place)?;
+            if s != 0 { out = add(&mut u,out,s); }
+        }
+        return Some(out);
+    }
+    if k != TY_ENUM { bad(&mut u,b"drop glue for a type without heap storage"); return None; }
+    let payloads = get(&p,cg_types::def(&p,inner),ENUMDEF_PAYLOADS);
+    for i in 0usize..len(&p,payloads) {
+        let payload = item(&p,payloads,i);
+        let variant = num(&mut u.t,i as u64);
+        let mut releases = 0u64;
+        for j in 0usize..len(&p,payload) {
+            let field = cg_types::at(&mut u.ty,&p,item(&p,payload,j));
+            let n = num(&mut u.t,j as u64);
+            let place = f2(&mut u.t,b"x->u.v#.f#",variant,n);
+            let s = step(&p,&mut u,keeping,field,place)?;
+            if s != 0 { releases = if releases == 0 { s } else { f2(&mut u.t,b"# #",releases,s) }; }
+        }
+        if releases != 0 { out = f3(&mut u.t,b"#    if (x->tag == UINT32_C(#)) { # }\n",out,variant,releases); }
+    }
+    Some(out)
+}
+
+// Every requested function, in the order of the first request. A body can
+// request more, which the loops also reach.
+pub fn finish(p: &Image, u: &mut Unit, prototypes: &mut Vec<u8>, definitions: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < u.extra.drops.len() {
+        let name = u.extra.drops[i];
+        let t = u.extra.drop_types[i];
+        i += 1;
+        let c = cg_layout::name(&p,&mut u,t)?;
+        let text = body(&p,&mut u,t,false)?;
+        let head = f2(&mut u.t,b"static void #(# *x);\n",name,c);
+        cg_text::puts(&mut prototypes,&u.t,head);
+        let all = f3(&mut u.t,b"static void #(# *x) {\n#}\n",name,c,text);
+        cg_text::puts(&mut definitions,&u.t,all);
+    }
+    i = 0;
+    while i < u.extra.keeps.len() {
+        let name = u.extra.keeps[i];
+        let t = u.extra.keep_types[i];
+        i += 1;
+        let c = cg_layout::name(&p,&mut u,t)?;
+        // A managed type has no container, so this reaches only big integers.
+        let text = body(&p,&mut u,t,true)?;
+        let head = f2(&mut u.t,b"static void #(const # *x);\n",name,c);
+        cg_text::puts(&mut prototypes,&u.t,head);
+        let all = f3(&mut u.t,b"static void #(const # *x) {\n#}\n",name,c,text);
+        cg_text::puts(&mut definitions,&u.t,all);
+    }
+    for j in 0usize..u.extra.adapters.len() {
+        let glue = u.extra.adapters[j];
+        let c = cg_text::after(glue,8);
+        let all = f3(&mut u.t,b"static void mk_dropv_#(void *x) {\n    #((# *)x);\n}\n",c,glue,c);
+        cg_text::puts(&mut definitions,&u.t,all);
+    }
+    Some(())
+}

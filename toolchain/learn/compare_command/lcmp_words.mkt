@@ -1,0 +1,117 @@
+// Scalar values of Core as words of a decision diagram.
+use bdd::Bdd;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_OP;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVUNARY_OP;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use image::Image;
+use image::get;
+use image::tag;
+use image::payload;
+use word::Computed;
+use word::Word;
+
+// Stored words. A word of a scalar type has at most 128 bits.
+pub struct Bank { bits: Vec<usize>, at: Vec<usize>, width: Vec<usize>, signed: Vec<u8> }
+
+pub fn bank() -> Bank uses alloc { Bank { bits: vec_new(), at: vec_new(), width: vec_new(), signed: vec_new() } }
+
+fn number(v: &mut Vec<usize>, n: usize) uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,n);
+}
+
+pub fn store(k: &mut Bank, w: &Word) -> usize uses alloc {
+    let id = k.at.len();
+    let at = k.bits.len();
+    number(&mut k.at,at);
+    number(&mut k.width,w.width);
+    core_types::append_byte(&mut k.signed,if w.signed { 1u8 } else { 0u8 });
+    for i in 0usize..w.width { number(&mut k.bits,w.bits[i]); }
+    id
+}
+
+pub fn load(k: &Bank, id: usize) -> Word {
+    let mut out = Word { bits: [0usize; 256], width: k.width[id], signed: k.signed[id] == 1 };
+    let at = k.at[id];
+    for i in 0usize..out.width { out.bits[i] = k.bits[at+i]; }
+    out
+}
+
+pub fn bit(k: &Bank, id: usize, i: usize) -> usize { k.bits[k.at[id]+i] }
+pub fn set_bit(k: &mut Bank, id: usize, i: usize, value: usize) { let at = k.at[id]+i; k.bits[at] = value; }
+pub fn width(k: &Bank, id: usize) -> usize { k.width[id] }
+
+pub fn same(k: &Bank, a: usize, l: &Bank, b: usize) -> bool {
+    if k.width[a] != l.width[b] || k.signed[a] != l.signed[b] { return false; }
+    for i in 0usize..k.width[a] { if bit(&k,a,i) != bit(&l,b,i) { return false; } }
+    true
+}
+
+pub fn copy(w: &Word) -> Word {
+    let mut out = Word { bits: [0usize; 256], width: w.width, signed: w.signed };
+    for i in 0usize..w.width { out.bits[i] = w.bits[i]; }
+    out
+}
+
+pub fn same_words(a: &Word, b: &Word) -> bool {
+    if a.width != b.width || a.signed != b.signed { return false; }
+    for i in 0usize..a.width { if a.bits[i] != b.bits[i] { return false; } }
+    true
+}
+
+// The number of bits of a scalar type, or zero.
+pub fn bits_of(q: &Image, t: u64) -> usize {
+    let k = tag(&q,t);
+    if k == TY_BOOL { return 1; }
+    if k == TY_INT { return core_types::int_bits(payload(&q,t)) as usize; }
+    0
+}
+pub fn signed_of(q: &Image, t: u64) -> bool { tag(&q,t) == TY_INT && core_types::int_signed(payload(&q,t)) }
+
+// Fresh bits for a local of a scalar type.
+pub fn input(b: &mut Bdd, q: &Image, slot: u64, t: u64) -> Option<Word> uses alloc {
+    let n = bits_of(&q,t);
+    if n == 0 { return None; }
+    word::input(&mut b,slot as usize,n,signed_of(&q,t))
+}
+
+pub fn boolean(on: bool) -> Word {
+    let mut out = Word { bits: [0usize; 256], width: 1, signed: false };
+    if on { out.bits[0] = bdd::ONE; }
+    out
+}
+
+pub fn constant(q: &Image, c: u64) -> Option<Word> {
+    let k = tag(&q,c);
+    if k == CONSTVAL_BOOL { return Some(boolean(payload(&q,c) == 1)); }
+    if k != CONSTVAL_INT { return None; }
+    let n = payload(&q,c);
+    let ty = get(&q,n,CONSTINT_TY);
+    let id = get(&q,n,CONSTINT_VALUE) as usize;
+    word::literal(&q.bytes[q.starts[id]..q.starts[id+1]],core_types::int_bits(ty) as usize,core_types::int_signed(ty))
+}
+
+// The result of a scalar operation with these operands and the condition of
+// its overflow. The second operand counts for a binary operation only.
+pub fn apply(b: &mut Bdd, q: &Image, rv: u64, x: &Word, y: &Word) -> Option<Computed> uses alloc {
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    if k == RVALUE_USE { return Some(Computed { word: copy(&x), fault: bdd::ZERO }); }
+    if k == RVALUE_UNARY { return word::unary(&mut b,get(&q,a,RVUNARY_OP) as usize,&x); }
+    if k == RVALUE_BINARY { return word::binary(&mut b,get(&q,a,RVBINARY_OP) as usize,&x,&y); }
+    if k != RVALUE_CAST { return None; }
+    let to = get(&q,a,RVCAST_TO);
+    word::cast(&mut b,&x,core_types::int_bits(to) as usize,core_types::int_signed(to),get(&q,a,RVCAST_WRAPPING) == 1)
+}

@@ -4,7 +4,7 @@
 
 ## What is checked
 
-The [host](semantics_link.py) reconstructs the LLVM symbol order from the pinned `armv9.ll` and checks the symbol digest. The [Makoto reader](flow_paths/src/main.mkt) compares every `Proc` record to the header of `flow.bin`. The file `index.json` records each selected symbol's original ordinal, byte range, body digest and size. The reader decodes the exact blocks in that range, with the original successor ordering, reset masks, operations, calls and exception tests. It follows call indices transitively before replacing references by the summaries used in [SemanticsCheck](SemanticsCheck.lean).
+The [host](semantics_link.sh) reconstructs the LLVM symbol order from the pinned `armv9.ll` and checks the symbol digest. The [Makoto reader](flow_paths/src/main.mkt) compares every `Proc` record to the header of `flow.bin`. The file `index.json` records each selected symbol's original ordinal, byte range, body digest and size. The reader decodes the exact blocks in that range, with the original successor ordering, reset masks, operations, calls and exception tests. It follows call indices transitively before replacing references by the summaries used in [SemanticsCheck](SemanticsCheck.lean).
 
 | Population | Checked quantity |
 | --- | ---: |
@@ -64,7 +64,7 @@ Run the portable check from the repository root. It authenticates the parent rec
 e=target/services-02
 res="$e/qualification-semantics-20261222"
 d=formal/native/reconciliation
-python3.12 -OBS "$d/semantics_link.py" \
+sh "$d/semantics_link.sh" \
   --semantics "$res" --integrated "$e/qualification-integrated-20261222" \
   --archive "$res/link"
 ```
@@ -73,7 +73,7 @@ For a fresh check use Lean 4.30.0 and its `leanchecker`. The replay includes the
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/semantics_link.py" \
+sh "$d/semantics_link.sh" \
   --semantics "$res" --integrated "$e/qualification-integrated-20261222" \
   --packet "$e/qualification-sail-20261221" \
   --arm "$e/qualification-dispatch-20261221/arm64" \

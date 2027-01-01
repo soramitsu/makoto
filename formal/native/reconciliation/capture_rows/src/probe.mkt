@@ -1,5 +1,5 @@
-// Only the five named measured inputs and the separately pinned local
-// observer may enter the build. Never copy a module tree from a run.
+// Identify only the five named measured inputs and the kernel object.
+// Never copy a module tree from a run.
 use std::bytes::copy;
 use std::bytes::concat;
 use std::bytes::equal;
@@ -20,16 +20,15 @@ fn identities() -> Option<Vec<u8>> uses alloc {
 fn matches(name:&[u8], data:&[u8], pins:&[u8]) -> Option<bool> uses alloc {
     let mut pos = field(&pins,field(&pins,0,b"sources"),&name);
     if equal(&name,b"kernel.o") { pos = field(&pins,0,b"kernel_object_sha256"); }
-    if equal(&name,b"capture_probe.rs") { pos = field(&pins,0,b"probe_sha256"); }
     let key = string(&pins,pos)?;
     let sum = std::sha256::hex(&data);
     Some(equal(&sum,&key))
 }
 
 fn check(name:&[u8], data:&[u8], pins:&[u8]) -> Option<()> uses alloc,io {
-    if matches(&name,&data,&pins)? { return Some(()); }
+    let accepted = matches(&name,&data,&pins)?;
+    if accepted { return Some(()); }
     if equal(&name,b"kernel.o") { eprint_bytes(b"capture probe different freshly built object\n"); }
-    else if equal(&name,b"capture_probe.rs") { eprint_bytes(b"capture probe local Rust observer changed\n"); }
     else {
         eprint_bytes(b"capture probe different ");
         eprint_bytes(&name);
@@ -66,39 +65,20 @@ pub fn snapshot(root:&[u8], dest:&[u8], controls:bool) -> Option<Vec<u8>> {
         check(&name,&data,&pins)?;
         if controls {
             let edited = concat(&data,b" ")?;
-            if matches(&name,&edited,&pins)? { return None; }
+            let accepted = matches(&name,&edited,&pins)?;
+            if accepted { return None; }
         }
         if dest.len() != 0 {
             let to = path(&dest,&name)?;
-            match std::fs::write_new(&to,&data) { Ok(_) => (), Err(_) => { return None; }, }
+            match std::fs::write_new(&to,&data) { Ok(_) => {}, Err(_) => { return None; }, }
         }
     }
     Some(names)
 }
 
-pub fn compiler(version:&[u8]) -> Option<Vec<u8>> {
-    if version.len() == 0 { return None; }
+pub fn flags() -> Option<Vec<u8>> {
     let pins = model::replay(3,b"")?;
-    let rustc = string(&pins,field(&pins,0,b"rustc"))?;
-    let target = string(&pins,field(&pins,0,b"host"))?;
-    let host = concat(b"host: ",&target)?;
-    let mut at = 0usize;
-    let mut seen = false;
-    while at < version.len() decreases version.len()-at {
-        let row = std::byte_fields::line(&version,at)?;
-        if row.start > row.end || row.end > version.len() || row.next <= at { return None; }
-        if at == 0 && !equal(&version[row.start..row.end],&rustc) { return None; }
-        if equal(&version[row.start..row.end],&host) { seen = true; }
-        at = row.next;
-    }
-    if !seen { return None; }
-    copy(b"true")
-}
-
-pub fn flags(rust:bool) -> Option<Vec<u8>> {
-    let pins = model::replay(3,b"")?;
-    let at = if rust { field(&pins,0,b"flags") } else { field(&pins,0,b"cc_flags") };
-    let rows = std::json_array::join_strings(&pins,at,b"\n")?;
+    let rows = std::json_array::join_strings(&pins,field(&pins,0,b"cc_flags"),b"\n")?;
     let data = concat(&rows,b"\n")?;
     if data.len() <= 1 { return None; }
     Some(data)
@@ -126,7 +106,8 @@ pub fn summary(raw:&[u8], controls:bool, labels:bool) -> Option<Vec<u8>> {
     if controls {
         let all = std::json_array::concat(&changes,&names)?;
         if labels { return Some(all); }
-        put(&mut out,b"Rejected "); number(&mut out,count(&all,0)? as u64);
+        let n = count(&all,0)?;
+        put(&mut out,b"Rejected "); number(&mut out,n as u64);
         put(&mut out,b" mutations\n");
     }
     finish(out)

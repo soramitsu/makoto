@@ -1,0 +1,157 @@
+use ml_buffer::Buffer;
+use ml_delimited_look::{Look, Words, look, words};
+use ml_float_format::{plain, shortest};
+use ml_table::{Cell, Values, cell};
+use ml_text::{Span, trim};
+use ml_texts::{Texts, span};
+
+pub fn style() -> Style {
+    Style { delimiter: 44, quote: 34, returns: false, header: true }
+}
+
+/// Whether the text would be read as something else without quotes.
+fn special(x: &[u8], s: &Style, w: &Words) -> bool {
+    let t = trim(&x, Span { start: 0, end: x.len() });
+    if t.start == t.end || t.start > 0 || t.end < x.len() {
+        return true;
+    }
+    for i in 0..x.len() {
+        let b: u8 = x[i];
+        if b == s.delimiter || b == s.quote || b == 10 || b == 13 {
+            return true;
+        }
+    }
+    match look(&x, &w) {
+        Look::Word => false,
+        Look::Code => false,
+        _ => true,
+    }
+}
+
+/// Append a text. The first cell of a file is quoted when its first byte could belong to a
+/// byte-order mark or a gzip file.
+fn put_text(b: &mut Buffer, x: &[u8], s: &Style, w: &Words)
+    uses alloc
+{
+    let first = b.data.len() == 0 && x.len() > 0 && (x[0] >= 128 || x[0] < 32);
+    if !first && !special(&x, &s, &w) {
+        b.text(&x);
+        return;
+    }
+    b.byte(s.quote);
+    let mut from: usize = 0;
+    for i in 0..x.len()
+        invariant from <= i
+    {
+        if x[i] == s.quote {
+            // The quote goes out twice: here, and at the start of the next piece.
+            b.text(&x[from..i + 1]);
+            from = i;
+        }
+    }
+    b.text(&x[from..x.len()]);
+    b.byte(s.quote);
+}
+
+fn put_span(b: &mut Buffer, t: &Texts, i: usize, s: &Style, w: &Words)
+    uses alloc
+{
+    let at = span(&t, i);
+    put_text(&mut b, &t.bytes[at.start..at.end], &s, &w);
+}
+
+/// Append a label or a text of the column with these values.
+fn put_own(b: &mut Buffer, v: &Values, i: usize, s: &Style, w: &Words)
+    uses alloc
+{
+    match v {
+        Values::Text(x) => put_span(&mut b, &x, i, &s, &w),
+        Values::Category(k) => put_span(&mut b, &k.labels, i, &s, &w),
+        _ => {}
+    }
+}
+
+fn put_cell(b: &mut Buffer, t: &Table, column: usize, row: usize, s: &Style, w: &Words)
+    uses alloc
+{
+    match cell(&t, column, row) {
+        Cell::Missing => {
+            if t.columns.len() == 1 {
+                b.text("NA");
+            }
+        }
+        Cell::Real(x) => {
+            let mut f = plain();
+            f.point = true;
+            f.zero_sign = true;
+            shortest(&mut b, f64_to_bits(x), &f);
+        }
+        Cell::Integer(x) => {
+            b.sint(x);
+        }
+        Cell::Boolean(x) => {
+            if x {
+                b.text("true");
+            } else {
+                b.text("false");
+            }
+        }
+        Cell::Label(i) => {
+            if column < t.columns.len() {
+                put_own(&mut b, &t.columns[column].values, i, &s, &w);
+            }
+        }
+        Cell::Text(i) => {
+            if column < t.columns.len() {
+                put_own(&mut b, &t.columns[column].values, i, &s, &w);
+            }
+        }
+    }
+}
+
+fn end_line(b: &mut Buffer, s: &Style)
+    uses alloc
+{
+    if s.returns {
+        b.byte(13);
+    }
+    b.byte(10);
+}
+
+fn usable(b: u8) -> bool {
+    b != 0 && b != 10 && b != 13
+}
+
+pub fn write(t: &Table, s: &Style) -> Result<Vec<u8>, Error> {
+    if !usable(s.delimiter) || !usable(s.quote) || s.delimiter == s.quote {
+        return Err(Error::Domain);
+    }
+    let usual: [u8; 0] = [];
+    let w = words(&usual)?;
+    let mut b = Buffer::new();
+    if t.columns.len() == 0 {
+        return b.finish();
+    }
+    if s.header {
+        for c in 0..t.columns.len() {
+            if c > 0 {
+                b.byte(s.delimiter);
+            }
+            put_text(&mut b, &t.columns[c].name, &s, &w);
+        }
+        end_line(&mut b, &s);
+    }
+    for r in 0..t.rows {
+        for c in 0..t.columns.len() {
+            if c > 0 {
+                b.byte(s.delimiter);
+            }
+            put_cell(&mut b, &t, c, r, &s, &w);
+        }
+        end_line(&mut b, &s);
+        if b.full {
+            break;
+        }
+    }
+    b.finish()
+}

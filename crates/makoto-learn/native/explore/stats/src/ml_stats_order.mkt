@@ -1,0 +1,284 @@
+use ml_real::{INFINITY, order_key};
+use ml_sort::argsort;
+use ml_stats::extent;
+use ml_vec::filled;
+
+/// Slices up to this length are sorted by insertion.
+const SHORT: usize = 24;
+
+/// Passes before the heap takes over.
+const PASSES: u32 = 64;
+
+fn insertion_sort(a: &mut [f64])
+    ensures a.len() == old(a).len()
+{
+    for i in 0..a.len() {
+        let x = a[i];
+        let mut j: usize = i;
+        while j > 0 && a[j - 1] > x
+            invariant j <= i
+            decreases j
+        {
+            a[j] = a[j - 1];
+            j = j - 1;
+        }
+        a[j] = x;
+    }
+}
+
+/// Let the element at `root` sink in the heap `a`, whose largest element comes first.
+fn sink(a: &mut [f64], root: usize)
+    ensures a.len() == old(a).len()
+{
+    let n = a.len();
+    let mut i = root;
+    while i < n / 2
+        decreases n - i
+    {
+        let left = 2 * i + 1;
+        let child = if left + 1 < n && a[left + 1] > a[left] { left + 1 } else { left };
+        let x = a[i];
+        if !(a[child] > x) {
+            return;
+        }
+        a[i] = a[child];
+        a[child] = x;
+        i = child;
+    }
+}
+
+fn heap_sort(a: &mut [f64])
+    ensures a.len() == old(a).len()
+{
+    let n = a.len();
+    let half = n / 2;
+    for k in 0..half {
+        sink(&mut a, half - 1 - k);
+    }
+    for k in 0..n {
+        let last = n - 1 - k;
+        let x = a[0];
+        a[0] = a[last];
+        a[last] = x;
+        sink(&mut a[0..last], 0);
+    }
+}
+
+/// Move the elements below `p` to the front and return their number. The loop has no branch
+/// that depends on the data.
+fn split_below(a: &mut [f64], p: f64) -> usize
+    ensures result <= a.len()
+    ensures a.len() == old(a).len()
+{
+    let mut m: usize = 0;
+    for i in 0..a.len()
+        invariant m <= i
+    {
+        let x = a[i];
+        a[i] = a[m];
+        a[m] = x;
+        m = if x < p { m + 1 } else { m };
+    }
+    m
+}
+
+/// Move the elements up to `p` to the front and return their number.
+fn split_up_to(a: &mut [f64], p: f64) -> usize
+    ensures result <= a.len()
+    ensures a.len() == old(a).len()
+{
+    let mut m: usize = 0;
+    for i in 0..a.len()
+        invariant m <= i
+    {
+        let x = a[i];
+        a[i] = a[m];
+        a[m] = x;
+        m = if x <= p { m + 1 } else { m };
+    }
+    m
+}
+
+/// `count` elements of `a` from evenly spaced places.
+fn take_sample(a: &[f64], sample: &mut [f64])
+    ensures sample.len() == old(sample).len()
+{
+    let count = sample.len();
+    if count == 0 || a.len() < count {
+        return;
+    }
+    let step = a.len() / count;
+    for i in 0..count {
+        let at = i *% step +% step / 2;
+        if at < a.len() {
+            sample[i] = a[at];
+        }
+    }
+}
+
+/// An element of `a` that probably has a few more elements than needed between it and rank
+/// `k`, so that `k` falls into the smaller part.
+fn pivot(a: &[f64], k: usize) -> f64
+    requires a.len() > 24 && k < a.len()
+{
+    let mut store: [f64; 127] = [0.0; 127];
+    let wanted = a.len() / 8;
+    let count: usize = if wanted > 127 { 127 } else { wanted };
+    take_sample(&a, &mut store[0..count]);
+    insertion_sort(&mut store[0..count]);
+    // The place of rank `k` in the sample.
+    let at = ((k as u128) * (count as u128) / (a.len() as u128)) as% usize;
+    let margin = count / 20;
+    let place: usize = if at < count / 2 {
+        at +% margin
+    } else {
+        if at >= margin { at - margin } else { 0 }
+    };
+    if place < count { store[place] } else { store[count - 1] }
+}
+
+pub fn select(xs: &mut [f64], k: usize) -> f64 {
+    select_within(&mut xs, k, PASSES)
+}
+
+pub fn select_within(xs: &mut [f64], k: usize, passes: u32) -> f64 {
+    let n = xs.len();
+    let mut lo: usize = 0;
+    let mut hi: usize = n;
+    // No element of `xs[lo..hi]` is below this one, once a pivot has been to the left.
+    let mut least = -INFINITY;
+    for _pass in 0..passes
+        invariant lo <= k && k < hi && hi <= n
+        invariant xs.len() == n
+    {
+        if hi - lo <= SHORT {
+            break;
+        }
+        let p = pivot(&xs[lo..hi], k - lo);
+        if p > least {
+            let m = split_below(&mut xs[lo..hi], p);
+            if k < lo + m {
+                hi = lo + m;
+            } else {
+                lo = lo + m;
+                least = p;
+            }
+        } else {
+            // The pivot is the least element again, so it probably occurs many times.
+            let m = split_up_to(&mut xs[lo..hi], p);
+            if k < lo + m {
+                return xs[k];
+            }
+            lo = lo + m;
+        }
+    }
+    if hi - lo <= SHORT {
+        insertion_sort(&mut xs[lo..hi]);
+    } else {
+        heap_sort(&mut xs[lo..hi]);
+    }
+    xs[k]
+}
+
+/// `select_all` for the part of the data whose first element has the rank `offset`.
+fn select_part(xs: &mut [f64], ranks: &[usize], offset: usize)
+    ensures xs.len() == old(xs).len()
+    decreases ranks.len()
+{
+    let n = xs.len();
+    let count = ranks.len();
+    if count == 0 {
+        return;
+    }
+    let middle = count / 2;
+    let rank = ranks[middle];
+    if rank < offset || rank - offset >= n {
+        return;
+    }
+    let k = rank - offset;
+    select(&mut xs, k);
+    select_part(&mut xs[0..k], &ranks[0..middle], offset);
+    select_part(&mut xs[k + 1..n], &ranks[middle + 1..count], rank +% 1);
+}
+
+pub fn select_all(xs: &mut [f64], ranks: &[usize]) {
+    select_part(&mut xs, &ranks, 0);
+}
+
+/// `depth` bounds the recursion. When it runs out the heap sorts the rest.
+fn sort_part(a: &mut [f64], least: f64, depth: u32)
+    ensures a.len() == old(a).len()
+    decreases depth
+{
+    let n = a.len();
+    if n <= SHORT {
+        insertion_sort(&mut a);
+        return;
+    }
+    if depth == 0 {
+        heap_sort(&mut a);
+        return;
+    }
+    let p = pivot(&a, n / 2);
+    if p > least {
+        let m = split_below(&mut a, p);
+        sort_part(&mut a[0..m], least, depth - 1);
+        sort_part(&mut a[m..n], p, depth - 1);
+    } else {
+        // Every element up to `p` equals it.
+        let m = split_up_to(&mut a, p);
+        sort_part(&mut a[m..n], p, depth - 1);
+    }
+}
+
+pub fn sort(xs: &mut [f64]) {
+    sort_part(&mut xs, -INFINITY, PASSES);
+}
+
+pub fn sort_within(xs: &mut [f64], depth: u32) {
+    sort_part(&mut xs, -INFINITY, depth);
+}
+
+/// `out[i] = xs[i] + 0`, which makes a zero positive and changes nothing else.
+fn copy_unsigned(xs: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    if xs.len() != n {
+        return;
+    }
+    for i in 0..n {
+        out[i] = xs[i] + 0.0;
+    }
+}
+
+pub fn sorted(xs: &[f64]) -> Result<Vec<f64>, Error> {
+    if xs.len() > 0 {
+        extent(&xs)?;
+    }
+    let mut v = filled(xs.len(), 0.0)?;
+    copy_unsigned(&xs, &mut v);
+    sort(&mut v);
+    Ok(v)
+}
+
+fn fill_keys(xs: &[f64], keys: &mut [i64])
+    ensures keys.len() == old(keys).len()
+{
+    let n = keys.len();
+    if xs.len() != n {
+        return;
+    }
+    for i in 0..n {
+        keys[i] = order_key(xs[i] + 0.0);
+    }
+}
+
+pub fn order(xs: &[f64]) -> Result<Vec<usize>, Error> {
+    if xs.len() > 0 {
+        extent(&xs)?;
+    }
+    let mut keys = filled(xs.len(), 0i64)?;
+    fill_keys(&xs, &mut keys);
+    argsort(&keys)
+}

@@ -3,10 +3,10 @@
 This companion to the [retail benchmark](README.md) compares two implementations
 of the same batch operation on eight shared input columns. It reuses the
 generated C, FFI, optimized transactional Rust `ref_record` and compiler flags
-from the archived `7f2d9dfc-batch` run. The only new executable is the driver
-linked with that C object. It checks the object digest and uses
-[`arm.linked`](../../../../formal/native/reconciliation/arm.py) to compare all
-728 bytes of `record_batch` with the audited executable before measuring.
+from the archived `7f2d9dfc-batch` run. The archive adds one executable, a
+driver linked with that C object. The reader checks the object digest and uses
+the native [image host](../../../../formal/native/reconciliation/batch_image/README.md)
+to compare all 728 bytes of `record_batch` with the audited executable.
 This identity check covers the kernel. It does not extend a source certificate
 to the driver, the reference implementation or the timings.
 
@@ -20,21 +20,28 @@ Its six runs use a separately pinned 1,160-byte linked function.
 
 ## Reproduce
 
-Use the original archive on Apple ARM64 with the matching toolchain. These
-commands build only the two local benchmark components. The driver pins its
-four input files, the original executable and the C object by SHA-256. It
-never runs the archived executable. Supply a fresh output directory.
+The first commands read the original archive. The reader pins the archived
+driver, its three helper files, the original executable and the C object by
+SHA-256. It never runs an archived executable. The last command times the
+same seven distributions again with the [Makoto driver](README.md#reproduce-locally).
+Supply a fresh output directory.
+
+All scripts in this directory call the Makoto readers through
+[native.sh](native.sh). Set `KAMOTSU` to a package compiler that matches the
+checkout. The launcher then builds each reader once per process. To use built
+readers, set `MACHO_IMAGE`, `TIMED_CLOSURE`, `BATCH_ADAPTER` and the other
+variables that `sh native.sh --help` names.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation
 base=target/services-02/7f2d9dfc-batch/run
-out="$(mktemp -d)/results"
-python3 -B "$bench/mixes.py" "$base" --out "$out" --samples 120
+out=DIRECTORY   # the retained trials of these seven distributions
 python3 -B "$bench/mixes.py" "$base" --replay "$out"
 python3 -B "$bench/mixes_controls.py" "$base" "$out"
+sh "$bench/driver/study.sh" --references original "$base/kernel.c" new-mixes
 ```
 
-For a fresh relink of the original run, pass `--rebuilt` to all three
+For an archived relink of the original run, pass `--rebuilt` to the first two
 commands. This accepts differences in whole-file linker metadata. The
 original source, C object, driver, flags and linked function must still
 match their pins. Replay requires the primary executable used for that
@@ -44,10 +51,10 @@ The replay checks the input hashes, linked instructions, exact prefix trace,
 measurement log, trial count, run order, positive clocks and recomputed
 statistics. The manifest helps detect accidental changes. Authenticating the
 host and the original clock readings remains outside the check. The controls
-reconstruct every expected prefix in Python with unbounded arithmetic,
-exercise malformed records and a mismatched body, and compile a separate
-fixture with `broken_oracle`. Crediting a maintenance waiver as collected
-must fail before the first timed pair.
+reconstruct every expected prefix in Python with unbounded arithmetic and
+exercise malformed records and a mismatched body. The driver test builds a
+separate program with an altered [oracle](driver/control.mkt). Crediting a
+maintenance waiver as collected must fail before the first timed pair.
 
 ## Workloads and checks
 
@@ -156,8 +163,7 @@ fixture=../niue-payments/niue-makoto/money/reconciliation
 python3.12 -OB "$bench/carry.py" "$base" carry-package \
   --mutants "$fixture/rejection/mutants.py"
 python3.12 -OB "$bench/run.py" carry-package --tools "$TOOLS" --samples 120 \
-  --thread-cpu --archive carry-run --mutations
-python3.12 -OB "$bench/mixes.py" carry-run --carry --out carry-mixes --samples 120
+  --references original --mutations --out new-carry
 python3.12 -OB "$bench/mixes.py" carry-run --carry --replay carry-mixes
 python3.12 -OB "$bench/mixes_controls.py" carry-run carry-mixes --carry
 ```

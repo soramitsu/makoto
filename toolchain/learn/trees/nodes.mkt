@@ -1,0 +1,93 @@
+// Postorder tree. Word zero counts the nodes. Each node stores its
+// feature (255 for a leaf), cut or leaf value, left child and right child.
+// An eight-level tree has at most 511 nodes. Children precede the parent.
+pub const WORDS: usize = 2045;
+
+pub fn valid(x: &[u8], y: &[u8], width: usize) -> bool {
+    width > 0 && width <= 16 && y.len() > 0 && y.len() <= 4096 && x.len() == width*y.len()
+}
+
+fn push(out: &mut [u64], feature: usize, value: u8, left: usize, right: usize) -> usize {
+    let id = out[0] as usize;
+    let at = 1+4*id;
+    assert id < 511 && at+4 <= out.len();
+    out[at] = feature as u64;
+    out[at+1] = value as u64;
+    out[at+2] = left as u64;
+    out[at+3] = right as u64;
+    out[0] += 1;
+    id
+}
+
+pub fn leaf(out: &mut [u64], value: u8) -> usize {
+    push(&mut out,255,value,0,0)
+}
+
+pub fn branch(out: &mut [u64], feature: usize, threshold: u8, left: usize, right: usize) -> usize {
+    assert feature < 16 && (left as u64) < out[0] && (right as u64) < out[0];
+    push(&mut out,feature,threshold,left,right)
+}
+
+// Compare structure, ignoring differences in node numbering.
+pub fn equal(tree: &[u64], a: usize, b: usize) -> bool {
+    let mut pending = [0usize;18];
+    let mut top = 2usize;
+    pending[0] = a;
+    pending[1] = b;
+    while top != 0 {
+        top -= 2;
+        let i = 1+4*pending[top];
+        let j = 1+4*pending[top+1];
+        if i == j { continue; }
+        if tree[i] != tree[j] || tree[i+1] != tree[j+1] { return false; }
+        if tree[i] != 255 {
+            for k in 2usize..4 {
+                pending[top] = tree[i+k] as usize;
+                pending[top+1] = tree[j+k] as usize;
+                top += 2;
+            }
+        }
+    }
+    true
+}
+
+pub fn depth(tree: &[u64]) -> usize {
+    let mut depths = [0u8;511];
+    let n = tree[0] as usize;
+    for id in 0usize..n {
+        let at = 1+4*id;
+        if tree[at] == 255 { continue; }
+        let a = depths[tree[at+2] as usize];
+        let b = depths[tree[at+3] as usize];
+        depths[id] = if a > b { a+1 } else { b+1 };
+    }
+    depths[n-1] as usize
+}
+
+pub fn predict(tree: &[u64], row: &[u8]) -> u8 {
+    let mut at = 1+4*((tree[0] as usize)-1);
+    while tree[at] != 255 {
+        let x = row[tree[at] as usize] as u64;
+        let child = if x <= tree[at+1] { tree[at+2] } else { tree[at+3] };
+        at = 1+4*(child as usize);
+    }
+    tree[at+1] as u8
+}
+
+#[test]
+fn equal_subtrees_and_cut_endpoints() {
+    let mut tree = [0u64;29];
+    for i in 0usize..2 {
+        let a = leaf(&mut tree,5);
+        let b = leaf(&mut tree,3);
+        branch(&mut tree,0,100,a,b);
+    }
+    branch(&mut tree,1,1,2,5);
+    assert equal(&tree,2,5) && !equal(&tree,2,6);
+    assert !equal(&tree,1,3) && depth(&tree) == 2;
+    let a = [100u8,1];
+    let b = [101u8,2];
+    assert predict(&tree,&a) == 5 && predict(&tree,&b) == 3;
+    assert valid(&a,&b,1) && !valid(&a,&b,2);
+    assert !valid(&a,&b[0..0],1) && !valid(&a,&b,0);
+}

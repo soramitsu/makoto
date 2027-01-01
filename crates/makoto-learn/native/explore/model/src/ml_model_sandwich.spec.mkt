@@ -1,0 +1,48 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_model_linear::Linear;
+
+/// Covariances of least squares coefficients that hold when the observations have different
+/// variances (White, and MacKinnon and White).
+///
+/// With `u_i = (X^T W X)^-1 x_i w_i` the covariance is the sum over the observations of
+/// `v_i u_i u_i^T`, where `v_i` stands for the variance of the response `i` and comes from its
+/// residual `e_i` and leverage `h_i`. Observations of weight 0 do not take part. For weights of
+/// the kind `Frequency` the sum runs over all copies, each with `w_i = 1`.
+///
+/// `Hc3` is the usual choice for a few hundred observations or fewer (Long and Ervin). The
+/// variants differ little for many observations without large leverage.
+#[derive(Copy)]
+pub enum Kind {
+    /// `v_i = e_i^2`.
+    Hc0,
+    /// `v_i = e_i^2 n / (n - k)`.
+    Hc1,
+    /// `v_i = e_i^2 / (1 - h_i)`.
+    Hc2,
+    /// `v_i = e_i^2 / (1 - h_i)^2`.
+    Hc3,
+}
+
+pub struct Robust {
+    /// The covariance of the coefficients of the kept columns, in the order of `Linear::kept`.
+    /// Symmetric to the bit.
+    pub covariance: Matrix,
+    /// The standard error of every coefficient, NaN for an aliased column.
+    pub errors: Vec<f64>,
+    /// The coefficients over these errors. NaN where the error is 0.
+    pub t: Vec<f64>,
+}
+
+/// The covariance of the fit `f` of the design `x`. The design is factored again, so the work
+/// is that of another fit.
+///
+/// `Error::Shape` when `x` is not of the shape of the design. `Error::Domain` when `v_i` does
+/// not exist: for `Hc1` without residual degrees of freedom, and for `Hc2` and `Hc3` when an
+/// observation has the leverage 1.
+pub fn robust(x: &Matrix, f: &Linear, kind: Kind) -> Result<Robust, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.errors.len() == x.cols && r.t.len() == x.cols,
+        Err(_) => true,
+    };

@@ -1,0 +1,114 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_samples;
+mod ml_scene;
+mod ml_svg;
+mod ml_text;
+
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_samples::{COUNT, build};
+use ml_scene::Scene;
+use ml_text::equal;
+
+/// With an argument, or without input, write every scene in memory and check what the writer
+/// promises. Without an argument, the number of a scene on the standard input asks for its
+/// file, after a line `== number items losses`.
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 {
+        if let Some(n) = request() {
+            return show(n);
+        }
+    }
+    let mut r = Report::new();
+    for i in 0..COUNT {
+        let done = promises(&mut r, i);
+        if let Err(e) = done {
+            return stop(e);
+        }
+    }
+    r.finish()
+}
+
+/// The number on the standard input, or `None` when there is no input.
+fn request() -> Option<usize>
+    uses io
+{
+    let mut n: usize = 0;
+    let mut some = false;
+    for i in 0..4usize {
+        let b = read_byte();
+        let Some(d) = b else {
+            break;
+        };
+        if d < 48 || d > 57 {
+            break;
+        }
+        n = n *% 10 +% (d - 48) as usize;
+        some = true;
+    }
+    if some { Some(n) } else { None }
+}
+
+/// The same scene and options give the same file, and options change what they name.
+fn promises(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let s = build(n)?;
+    let mut choice = ml_svg::options();
+    let first = ml_svg::write(&s, &choice)?;
+    let again = ml_svg::write(&s, &choice)?;
+    r.expect("equal files", equal(&first.bytes, &again.bytes));
+    choice.declaration = false;
+    choice.fit = false;
+    choice.places = 1;
+    let short = ml_svg::write(&s, &choice)?;
+    r.expect("a shorter file", short.bytes.len() < first.bytes.len());
+    r.expect("no declaration", short.bytes.len() > 4 && short.bytes[1] == 115);
+    r.expect("the same losses", short.lost.len() == first.lost.len());
+    Ok(())
+}
+
+/// Build scene `n` and write its file. The result is the exit status.
+fn show(n: usize) -> u8
+    uses io, alloc
+{
+    let built = build(n);
+    let s = match built {
+        Ok(s) => s,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let choice = ml_svg::options();
+    match ml_svg::write(&s, &choice) {
+        Ok(d) => {
+            print_str("== ");
+            print_uint(n as u64);
+            print_str(" ");
+            print_uint(s.count() as u64);
+            for i in 0..d.lost.len() {
+                print_str(" ");
+                print_uint(d.lost[i].item as u64);
+            }
+            println();
+            print_bytes(&d.bytes);
+            0
+        }
+        Err(e) => stop(e),
+    }
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("== error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

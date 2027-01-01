@@ -1,0 +1,362 @@
+use ml_buffer::Buffer;
+use ml_delimited_cells::Notes;
+use ml_explore_book::{Book, Plate, bound};
+use ml_explore_columns::{columns, overview};
+use ml_explore_findings::{Finding, Kind, findings};
+use ml_explore_marked::plain_of;
+use ml_explore_method::method;
+use ml_explore_record::{Drawn, Shown, Typeset, record};
+use ml_explore_relations::{associations, missing, pair_of};
+use ml_explore_say::{Said, said};
+use ml_explore_sheets::a4;
+use ml_explore_survey::{Survey, survey};
+use ml_explore_view::place;
+use ml_explore_whole::{apart, common};
+use ml_explore_words::{LONGEST, count, counted, shown};
+use ml_vec::{copied, filled, push};
+
+pub fn length() -> Length {
+    Length { findings: 15, columns: 60 }
+}
+
+pub fn report(
+    t: &Table,
+    p: Profile,
+    from: &Source,
+    o: &Choices,
+    l: Length,
+    fonts: Vec<Loaded>,
+) -> Result<Report, Error> {
+    let s = survey(&t, p, &o)?;
+    let found = findings(&s, &from.read.columns, t.rows)?;
+    let first = beginning(&found, l.findings)?;
+    let mut told: Vec<Said> = vec_new();
+    tell(&mut told, &t, &s, &from.read.columns, &first)?;
+    let foot = shown(&from.name, LONGEST)?;
+    let wanted = chosen(&told, t.columns.len(), l.columns)?;
+    // The length of the first pages does not depend on the numbers of the others.
+    let unknown: Vec<usize> = vec_new();
+    let mut trial = Book::new(a4(), 1, &foot);
+    trial.sheets.fonts = fonts;
+    front(&mut trial, &t, &from, &s, &found, &first, &told, &unknown)?;
+    trial.close();
+    let before = trial.sheets.pages.len();
+    let mut body = Book::new(a4(), before +% 1, &foot);
+    body.sheets.fonts = mem_replace(&mut trial.sheets.fonts, vec_new());
+    overview(&mut body, &t, &s, &from.read)?;
+    associations(&mut body, &t, &s, &first)?;
+    missing(&mut body, &t, &s, &first)?;
+    apart(&mut body, &t, &s)?;
+    common(&mut body, &t, &s)?;
+    let mut paged: usize = 0;
+    for c in 0..wanted.len() {
+        if wanted[c] {
+            paged = paged +% 1;
+        }
+    }
+    if paged > 0 {
+        columns(&mut body, &t, &s, &from.read.columns, &wanted)?;
+    }
+    method(&mut body, &t, &from, &s, &o, paged)?;
+    body.close();
+    let pages = pages_of(&s, &first, &told, &body)?;
+    let mut head = Book::new(a4(), 1, &foot);
+    head.sheets.fonts = mem_replace(&mut body.sheets.fonts, vec_new());
+    front(&mut head, &t, &from, &s, &found, &first, &told, &pages)?;
+    head.close();
+    let mut title = Buffer::new();
+    title.text("Report on ");
+    title.text(&from.name);
+    let name = title.finish()?;
+    let made = bound(
+        &head,
+        &body,
+        &name,
+        "An exploratory report made by ml_explore of Makoto Learn",
+    )?;
+    let own = names_of(&head.sheets.fonts)?;
+    let set = Typeset { fonts: own, blank: made.blank, named: made.named };
+    gathered(&t, &from, &s, &o, &found, &pages, told, body, made, &set)
+}
+
+/// The names that the fonts have for PDF files.
+fn names_of(fonts: &[Loaded]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..fonts.len() {
+        push(&mut out, copied(&fonts[i].file.name)?)?;
+    }
+    Ok(out)
+}
+
+/// Put findings into words.
+fn tell(told: &mut Vec<Said>, t: &Table, s: &Survey, notes: &[Notes], first: &[Finding]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for i in 0..first.len() {
+        let one = said(&t, &s, &notes, &first[i])?;
+        push(&mut told, one)?;
+    }
+    Ok(())
+}
+
+/// The first `most` findings.
+fn beginning(v: &[Finding], most: usize) -> Result<Vec<Finding>, Error>
+    uses alloc
+{
+    let mut out: Vec<Finding> = vec_new();
+    for i in 0..v.len() {
+        if i < most {
+            push(&mut out, v[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The columns that get a section: those of the findings, and then the first of the table.
+fn chosen(told: &[Said], all: usize, most: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut on: Vec<bool> = filled(all, false)?;
+    let mut n: usize = 0;
+    for i in 0..told.len() {
+        n = marked(&mut on, &told[i].columns, n, most);
+    }
+    for c in 0..on.len() {
+        if n < most && c < on.len() && !on[c] {
+            on[c] = true;
+            n = n +% 1;
+        }
+    }
+    Ok(on)
+}
+
+fn marked(on: &mut [bool], columns: &[usize], before: usize, most: usize) -> usize {
+    let mut n = before;
+    for k in 0..columns.len() {
+        let c = columns[k];
+        if n < most && c < on.len() && !on[c] {
+            on[c] = true;
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Where the reader finds more about a finding.
+fn target(s: &Survey, f: &Finding, columns: &[usize]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if let Some(k) = pair_of(&s, &f) {
+        return place("about-pair-", k);
+    }
+    match f.kind {
+        Kind::Repeated => copied("table"),
+        Kind::Together => place("about-block-", f.at),
+        Kind::Strange => copied("strange"),
+        Kind::Grouped => copied("groups"),
+        Kind::Condensed => copied("components"),
+        _ => if columns.len() > 0 { place("about-column-", columns[0]) } else { copied("table") },
+    }
+}
+
+/// The pages where the reader finds more about each finding, or 0 for one without a place.
+fn pages_of(s: &Survey, first: &[Finding], told: &[Said], body: &Book) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..told.len() {
+        let mut page: usize = 0;
+        if i < first.len() {
+            let anchor = target(&s, &first[i], &told[i].columns)?;
+            match body.sheets.page_of(&anchor) {
+                Some(p) => {
+                    page = p;
+                }
+                None => {}
+            }
+        }
+        push(&mut v, page)?;
+    }
+    Ok(v)
+}
+
+/// `35 pairs of columns were looked at`
+fn looked_at(m: &mut Buffer, pairs: usize)
+    uses alloc
+{
+    counted(&mut m, pairs, "pair");
+    if pairs == 1 {
+        m.text(" of columns was looked at");
+    } else {
+        m.text(" of columns were looked at");
+    }
+}
+
+/// The findings on the first pages. A finding without an entry in `pages` refers to page 1.
+fn front(
+    b: &mut Book,
+    t: &Table,
+    from: &Source,
+    s: &Survey,
+    found: &[Finding],
+    first: &[Finding],
+    told: &[Said],
+    pages: &[usize],
+) -> Result<(), Error>
+    uses alloc
+{
+    let name = shown(&from.name, LONGEST)?;
+    let mut title = Buffer::new();
+    title.text("What stands out in ");
+    title.text(&name);
+    let own = title.finish()?;
+    b.chapter(&own, "findings");
+    let mut m = Buffer::new();
+    counted(&mut m, t.rows, "row");
+    m.text(" and ");
+    counted(&mut m, t.columns.len(), "column");
+    m.text(". ");
+    if found.len() == 0 {
+        m.text("\\bf{Nothing stands out.} ");
+        if s.pairs.tests > 0 {
+            looked_at(&mut m, s.pairs.tests);
+            m.text(
+                ", and none is a finding after the adjustment for their number. That does not show that the columns are independent.",
+            );
+        } else {
+            m.text("No pair of columns could be tested.");
+        }
+        b.text_from(m);
+        return Ok(());
+    }
+    counted(&mut m, found.len(), "finding");
+    if found.len() > first.len() {
+        m.text(", of which the ");
+        count(&mut m, first.len());
+        m.text(" that matter most are here");
+    }
+    m.text(", the weightiest first. ");
+    if s.pairs.tests > 0 {
+        looked_at(&mut m, s.pairs.tests);
+        m.text(", and the probabilities are adjusted for that. ");
+    }
+    m.text("An association does not say what causes what.");
+    b.text_from(m);
+    for i in 0..told.len() {
+        if i < first.len() {
+            let anchor = target(&s, &first[i], &told[i].columns)?;
+            let page = if i < pages.len() { pages[i] } else { 1 };
+            b.finding(i +% 1, &told[i].lead, &told[i].more, &anchor, page);
+        }
+    }
+    Ok(())
+}
+
+/// The files and what the program prints.
+fn gathered(
+    t: &Table,
+    from: &Source,
+    s: &Survey,
+    o: &Choices,
+    found: &[Finding],
+    pages: &[usize],
+    told: Vec<Said>,
+    body: Book,
+    made: ml_explore_book::Bound,
+    set: &Typeset,
+) -> Result<Report, Error>
+    uses alloc
+{
+    let mut out = Report {
+        files: vec_new(),
+        pages: made.pages,
+        leads: vec_new(),
+        all: found.len(),
+        tests: s.pairs.tests,
+        blank: made.blank,
+        named: made.named,
+    };
+    for i in 0..body.plates.len() {
+        out.named = out.named +% body.plates[i].named;
+    }
+    let mut rest = told;
+    let mut shown: Vec<Shown> = vec_new();
+    show(&mut shown, &mut out.leads, &mut rest, &pages)?;
+    let mut drawn: Vec<Drawn> = vec_new();
+    draw(&mut drawn, &body.plates)?;
+    let json = record(&t, &from, &s, &o, &found, &shown, &drawn, &set)?;
+    let mut both = made;
+    let pdf = mem_replace(&mut both.pdf, vec_new());
+    let html = mem_replace(&mut both.html, vec_new());
+    filed(&mut out.files, "report.pdf", pdf)?;
+    filed(&mut out.files, "report.html", html)?;
+    filed(&mut out.files, "summary.json", json)?;
+    let mut last = body;
+    moved(&mut out.files, &mut last.files)?;
+    Ok(out)
+}
+
+/// Move findings into the record, and keep their leads as plain text.
+fn show(
+    shown: &mut Vec<Shown>,
+    leads: &mut Vec<Vec<u8>>,
+    told: &mut [Said],
+    pages: &[usize],
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..told.len() {
+        let none = Said {
+            lead: vec_new(),
+            more: vec_new(),
+            numbers: vec_new(),
+            columns: vec_new(),
+        };
+        let one = mem_replace(&mut told[i], none);
+        let lead = plain_of(&one.lead)?;
+        push(&mut leads, lead)?;
+        let page = if i < pages.len() { pages[i] } else { 0 };
+        push(&mut shown, Shown { said: one, page: page })?;
+    }
+    Ok(())
+}
+
+fn draw(drawn: &mut Vec<Drawn>, plates: &[Plate]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..plates.len() {
+        push(
+            &mut drawn,
+            Drawn {
+                name: copied(&plates[i].name)?,
+                page: plates[i].page,
+                lost: plates[i].lost,
+                named: plates[i].named,
+                window: plates[i].window,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Move files to the end of others.
+fn moved(to: &mut Vec<File>, from: &mut [File]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..from.len() {
+        let one = mem_replace(&mut from[i], File { name: vec_new(), bytes: vec_new() });
+        push(&mut to, one)?;
+    }
+    Ok(())
+}
+
+fn filed(files: &mut Vec<File>, name: &[u8], bytes: Vec<u8>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut files, File { name: copied(&name)?, bytes: bytes })
+}

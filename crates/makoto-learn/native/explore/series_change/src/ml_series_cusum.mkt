@@ -1,0 +1,193 @@
+use ml_extended::rounded;
+use ml_infer::{Caution, Kind, Reference, blank, options};
+use ml_infer_band::limit_tail;
+use ml_infer_tail::put;
+use ml_real::{INFINITY, NAN, is_infinite, ldexp, max, min};
+use ml_stats_sums::{ZERO, collect, deviation, number, plain, settled, unit};
+use ml_sum::{Pair, pair_div, two_square};
+use ml_vec::filled;
+
+/// The number of values, their extent and their mean.
+#[derive(Copy)]
+struct Whole {
+    count: usize,
+    low: f64,
+    high: f64,
+    mean: Pair,
+}
+
+fn whole(xs: &[f64]) -> Whole {
+    let mut s = ZERO;
+    let mut n: usize = 0;
+    let mut low = INFINITY;
+    let mut high = 0.0 - INFINITY;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            collect(&mut s, plain(xs[i]));
+            n = n +% 1;
+            low = min(low, xs[i]);
+            high = max(high, xs[i]);
+        }
+    }
+    Whole {
+        count: n,
+        low: low,
+        high: high,
+        mean: if n == 0 { ZERO } else { pair_div(settled(s), number(n)) },
+    }
+}
+
+/// `out[i] = xs[i] / 2^k`.
+fn scale(out: &mut [f64], xs: &[f64], k: i32)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < xs.len() {
+            out[i] = ldexp(xs[i], 0 -% k);
+        }
+    }
+}
+
+fn square_deviations(xs: &mut [f64], mean: Pair)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        let d = deviation(xs[i], mean).hi;
+        xs[i] = d * d;
+    }
+}
+
+/// The path of the sums, not divided yet, and the largest magnitude with the step after it.
+#[derive(Copy)]
+struct Top {
+    size: f64,
+    place: usize,
+    /// The sum of the squared deviations.
+    squares: f64,
+}
+
+fn walk(xs: &[f64], mean: Pair, path: &mut [f64]) -> Top
+    ensures path.len() == old(path).len()
+{
+    let mut s = ZERO;
+    let mut q = ZERO;
+    let mut size = 0.0;
+    let mut place: usize = 0;
+    let mut waiting = false;
+    for i in 0..xs.len()
+        invariant path.len() == old(path).len()
+    {
+        if xs[i] == xs[i] && i < path.len() {
+            if waiting {
+                place = i;
+                waiting = false;
+            }
+            let d = deviation(xs[i], mean);
+            collect(&mut s, d);
+            collect(&mut q, two_square(d.hi));
+            let x = settled(s).hi;
+            path[i] = x;
+            if f64_abs(x) > size {
+                size = f64_abs(x);
+                waiting = true;
+            }
+        }
+    }
+    Top { size: size, place: place, squares: settled(q).hi }
+}
+
+fn divide(xs: &mut [f64], factor: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = xs[i] / factor;
+    }
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..xs.len() {
+        if is_infinite(xs[i]) {
+            return INFINITY;
+        }
+        m = max(m, f64_abs(xs[i]));
+    }
+    m
+}
+
+fn cusum(xs: &[f64]) -> Result<Cusum, Error>
+    uses alloc
+{
+    let w = whole(&xs);
+    // Numbers that differ by rounding alone are the same.
+    if w.count < 2 || !(w.high - w.low > 1e-14 * f64_abs(w.high)) {
+        return Err(Error::Domain);
+    }
+    let mut path = filled(xs.len(), NAN)?;
+    let t = walk(&xs, w.mean, &mut path);
+    let size = f64_sqrt(t.squares);
+    divide(&mut path, size);
+    let z = t.size / size;
+    Ok(
+        Cusum {
+            path: path,
+            statistic: z,
+            place: t.place,
+            p_value: rounded(limit_tail(plain(z), true)),
+        },
+    )
+}
+
+fn scaled(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let m = largest(&xs);
+    if is_infinite(m) {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(xs.len(), 0.0)?;
+    scale(&mut out, &xs, unit(m));
+    Ok(out)
+}
+
+pub fn cusum_mean(xs: &[f64]) -> Result<Cusum, Error> {
+    let ys = scaled(&xs)?;
+    cusum(&ys)
+}
+
+pub fn cusum_variance(xs: &[f64]) -> Result<Cusum, Error> {
+    let mut ys = scaled(&xs)?;
+    let mean = whole(&ys).mean;
+    square_deviations(&mut ys, mean);
+    cusum(&ys)
+}
+
+fn shared(kind: Kind, c: &Cusum) -> Test {
+    let mut t = blank(kind, options());
+    t.level = NAN;
+    t.reference = Reference::Kolmogorov;
+    t.statistic = c.statistic;
+    put(&mut t, limit_tail(plain(c.statistic), true));
+    t.estimate = c.place as% f64;
+    for i in 0..c.path.len() {
+        if c.path[i] == c.path[i] {
+            t.first = t.first +% 1;
+        } else {
+            t.missing = t.missing +% 1;
+        }
+    }
+    if t.first < 100 {
+        t.caution = Caution::SmallSample;
+    }
+    t
+}
+
+pub fn cusum_mean_test(xs: &[f64]) -> Result<Test, Error> {
+    let c = cusum_mean(&xs)?;
+    Ok(shared(Kind::CusumMean, &c))
+}
+
+pub fn cusum_variance_test(xs: &[f64]) -> Result<Test, Error> {
+    let c = cusum_variance(&xs)?;
+    Ok(shared(Kind::CusumVariance, &c))
+}

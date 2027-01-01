@@ -1,0 +1,475 @@
+use learn_bit_tree::{Tree, TreeNode, check, fit_checked};
+use learn_failure::{cloned, closed, described, hushed, plain, put, refuse};
+use learn_general::Candidate;
+use learn_partition::partition;
+use learn_wide_numeric::{Numeric, ranked};
+
+impl Model {
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure> {
+        match self {
+            Model::BitTree(forest) => Ok(forest.predict(&row)),
+            Model::Graph(g) => g.predict(&row),
+            Model::Expansion(m) => Ok(m.predict(&row)),
+            Model::Program(m) => m.predict(&row),
+            Model::Ranked(m) => m.program.predict(&row),
+            Model::Memory(m) => m.predict(&row),
+            Model::Numeric { model, columns, output, .. } => {
+                numeric(&model, &columns, output, &row)
+            }
+        }
+    }
+}
+
+fn numeric(model: &learn_model::Model, columns: &[usize], output: Bounds, row: &[u64]) -> Result<
+    Option<u64>,
+    Failure,
+>
+    uses alloc
+{
+    let mut values: Vec<i64> = vec_new();
+    for i in 0..columns.len() {
+        let j: usize = columns[i];
+        if j >= row.len() {
+            return Ok(None);
+        }
+        if row[j] > 0x7fffffffffffffff {
+            return Ok(None);
+        }
+        put(&mut values, row[j] as i64)?;
+    }
+    match model.predict(&values, output)? {
+        Some(y) => {
+            if y < 0 {
+                return Ok(None);
+            }
+            Ok(Some(y as u64))
+        }
+        None => Ok(None),
+    }
+}
+
+impl Family {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Family::Numeric(a) => a.name(&mut out),
+            Family::BitTree => out.text("bit-tree"),
+        }
+    }
+}
+
+/// Whether a column or, unless it is a `bool`, an output of this width is a type of the language.
+fn typed(width: u32) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+fn all_typed(widths: &[u32]) -> bool {
+    for i in 0..widths.len() {
+        if widths[i] != 1 && !typed(widths[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn search(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    objective: Objective,
+) -> Result<(Model, Report), Failure> {
+    match compared(&rows, &widths, &outputs, output_width, objective) {
+        Ok(found) => placed(found, rows.len()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+/// Run both searches and select.
+fn compared(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    objective: Objective,
+) -> Result<(Model, Report), Failure>
+    uses alloc
+{
+    check(&rows, &widths, &outputs, output_width)?;
+    if rows.len() < 2 || !typed(output_width) || !all_typed(&widths) {
+        return Err(
+            refuse(Error::Domain, "wide search needs at least two rows and Makoto unsigned widths"),
+        );
+    }
+    let parts = partition(rows.len())?;
+    let n: usize = if parts.order.len() < 4096 { parts.order.len() } else { 4096 };
+    if parts.split > n {
+        return Err(plain(Error::Shape));
+    }
+    let numeric = learn_wide_numeric::search(
+        &rows,
+        &widths,
+        &outputs,
+        output_width,
+        objective,
+        &parts.order[0..parts.split],
+    )?;
+    let mut forest: Option<Forest> = None;
+    let trial = grown(
+        &rows,
+        &widths,
+        &outputs,
+        output_width,
+        &parts.order,
+        parts.split,
+        n,
+        &mut forest,
+    )?;
+    choose(&numeric, trial, forest, parts.split, n - parts.split, objective)
+}
+
+/// The result of a search of `rows` rows, whose selected position is always that of a trial.
+fn placed(found: (Model, Report), rows: usize) -> Result<(Model, Report), Failure>
+    ensures match result {
+        Ok(found) => found.1.selected < found.1.trials.len() && rows >= 2,
+        Err(e) => silent(e),
+    }
+{
+    if rows >= 2 && found.1.selected < found.1.trials.len() {
+        return Ok(found);
+    }
+    Err(plain(Error::Shape))
+}
+
+/// Fit bit trees on the training rows for the validation error, then on every row. The first
+/// `split` places of `order` are for training and those up to `n` for validation. `kept`
+/// receives the final forest if it is exact on every row.
+fn grown(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    order: &[usize],
+    split: usize,
+    n: usize,
+    kept: &mut Option<Forest>,
+) -> Result<Trial, Failure>
+    uses alloc
+    requires split <= n && n <= order.len()
+{
+    let validation = match fit_checked(&rows, &widths, &outputs, output_width, &order[0..split]) {
+        Ok(f) => measured(&f, &rows, &outputs, &order[split..n]),
+        Err(e) => {
+            lost(&e)?;
+            None
+        }
+    };
+    let mut trial = Trial {
+        family: Family::BitTree,
+        capacity: None,
+        depth_limit: None,
+        refit_rows: rows.len(),
+        validation: validation,
+        score: None,
+        cost: None,
+        size: None,
+        rejection: None,
+    };
+    match fit_checked(&rows, &widths, &outputs, output_width, &order) {
+        Ok(forest) => {
+            let names = labels(widths.len())?;
+            let text = forest.expression(&names, &widths)?;
+            trial.size = Some(text.len());
+            trial.cost = Some(splits(&forest.trees));
+            trial.score = measured(&forest, &rows, &outputs, &order);
+            if exact(trial.score, rows.len()) {
+                kept = Some(forest);
+                return Ok(trial);
+            }
+            trial.rejection = Some(cloned::<u8>("error budget")?);
+        }
+        Err(e) => {
+            lost(&e)?;
+            trial.rejection = Some(cloned(&e.text)?);
+        }
+    }
+    Ok(trial)
+}
+
+/// Pass a refused reservation on. Other failures of a fit are a result of the search.
+fn lost(e: &Failure) -> Result<(), Failure> {
+    if e.kind == Error::Memory {
+        return Err(plain(Error::Memory));
+    }
+    Ok(())
+}
+
+/// The error of a forest on some rows, or `None` when it has no value on one of them.
+fn measured(
+    forest: &Forest,
+    rows: &[Vec<u64>],
+    outputs: &[u64],
+    subset: &[usize],
+) -> Option<Metrics> {
+    let mut exact: usize = 0;
+    let mut greatest: u64 = 0;
+    for k in 0..subset.len()
+        invariant exact <= k
+    {
+        let i: usize = subset[k];
+        if i >= rows.len() || i >= outputs.len() {
+            return None;
+        }
+        let y: u64 = match forest.predict(&rows[i]) {
+            Some(y) => y,
+            None => {
+                return None;
+            }
+        };
+        let error: u64 = if y < outputs[i] { outputs[i] - y } else { y - outputs[i] };
+        if error == 0 {
+            exact = exact + 1;
+        }
+        if error > greatest {
+            greatest = error;
+        }
+    }
+    Some(Metrics { exact: exact, max_error: greatest })
+}
+
+fn exact(score: Option<Metrics>, rows: usize) -> bool {
+    match score {
+        Some(s) => s.exact == rows,
+        None => false,
+    }
+}
+
+/// The names `x0`, `x1` and so on, for measuring the emitted source.
+fn labels(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        let mut b = Buffer::new();
+        b.text("x");
+        b.uint(i as u64);
+        put(&mut out, closed(b)?)?;
+    }
+    Ok(out)
+}
+
+fn splits(trees: &[Tree]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..trees.len() {
+        n = n +% tests(&trees[i].nodes);
+    }
+    n
+}
+
+fn tests(nodes: &[TreeNode]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            TreeNode::Split { .. } => {
+                n = n +% 1;
+            }
+            TreeNode::Leaf(_) => {}
+        }
+    }
+    n
+}
+
+/// Select among the feasible proposals, and make the report.
+fn choose(
+    numeric: &Option<Numeric>,
+    binary: Trial,
+    forest: Option<Forest>,
+    training: usize,
+    validation: usize,
+    objective: Objective,
+) -> Result<(Model, Report), Failure>
+    uses alloc
+{
+    let mut report = Report {
+        training_rows: training,
+        validation_rows: validation,
+        numeric_columns: vec_new(),
+        trials: vec_new(),
+        selected: 0,
+    };
+    let mut best: Option<[u64; 5]> = None;
+    match numeric {
+        Some(n) => {
+            report.numeric_columns = cloned(&n.columns)?;
+            describe(&n.found.trials, &mut report.trials)?;
+            best = leader(&n.found.ranked, &report.trials, validation, objective);
+        }
+        None => {}
+    }
+    let last: usize = report.trials.len();
+    match forest {
+        Some(_) => {
+            best = Some(lesser(best, key(&binary, validation, objective, last)));
+        }
+        None => {}
+    }
+    put(&mut report.trials, binary)?;
+    match best {
+        Some(k) => {
+            report.selected = k[4] as% usize;
+        }
+        None => {
+            return Err(missing(&report.trials));
+        }
+    }
+    if report.selected == last {
+        match forest {
+            Some(f) => {
+                return Ok((Model::BitTree(f), report));
+            }
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        }
+    }
+    match numeric {
+        Some(n) => {
+            let model = proposal(&n, report.selected)?;
+            Ok((model, report))
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn metrics(s: Option<learn_config::Score>) -> Option<Metrics> {
+    match s {
+        Some(v) => Some(Metrics { exact: v.exact, max_error: v.max_error }),
+        None => None,
+    }
+}
+
+/// Append the numeric trials in the form of this report.
+fn describe(found: &[learn_general::Trial], trials: &mut Vec<Trial>) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..found.len() {
+        let t = found[i];
+        let mut why: Option<Vec<u8>> = None;
+        match t.rejection {
+            Some(r) => {
+                let mut text = Buffer::new();
+                r.name(&mut text);
+                why = Some(closed(text)?);
+            }
+            None => {}
+        }
+        put(
+            &mut trials,
+            Trial {
+                family: Family::Numeric(t.architecture),
+                capacity: Some(t.capacity),
+                depth_limit: t.depth_limit,
+                refit_rows: t.refit_rows,
+                validation: metrics(t.validation),
+                score: metrics(t.score),
+                cost: t.cost,
+                size: t.size,
+                rejection: why,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn counted(n: Option<usize>) -> u64 {
+    match n {
+        Some(v) => v as u64,
+        None => u64::MAX,
+    }
+}
+
+/// What selection compares, first to last. Less is better. The last entry is the position of the
+/// trial, so no two keys are equal.
+fn key(t: &Trial, validation: usize, objective: Objective, i: usize) -> [u64; 5] {
+    let v = match t.validation {
+        Some(m) => m,
+        None => Metrics { exact: 0, max_error: u64::MAX },
+    };
+    let missed: u64 = if v.exact < validation { (validation - v.exact) as u64 } else { 0 };
+    let cost = counted(t.cost);
+    let size = counted(t.size);
+    if objective == Objective::Size {
+        [missed, v.max_error, size, cost, i as u64]
+    } else {
+        [missed, v.max_error, cost, size, i as u64]
+    }
+}
+
+fn lesser(best: Option<[u64; 5]>, own: [u64; 5]) -> [u64; 5] {
+    match best {
+        Some(b) => {
+            for i in 0..5usize {
+                if b[i] != own[i] {
+                    return if b[i] < own[i] { b } else { own };
+                }
+            }
+            b
+        }
+        None => own,
+    }
+}
+
+/// The least key among the ranked numeric models.
+fn leader(
+    ranked: &[Candidate],
+    trials: &[Trial],
+    validation: usize,
+    objective: Objective,
+) -> Option<[u64; 5]> {
+    let mut best: Option<[u64; 5]> = None;
+    for c in 0..ranked.len() {
+        let i: usize = ranked[c].trial;
+        if i < trials.len() {
+            best = Some(lesser(best, key(&trials[i], validation, objective, i)));
+        }
+    }
+    best
+}
+
+/// The model of a ranked numeric trial, with the columns that it reads.
+fn proposal(n: &Numeric, trial: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    match ranked(&n.found.ranked, trial)? {
+        Some(model) => {
+            let columns = cloned(&n.columns)?;
+            let inputs = again(&n.inputs)?;
+            Ok(Model::Numeric { model: model, columns: columns, inputs: inputs, output: n.output })
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn again(inputs: &[Bounds]) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bounds> = vec_new();
+    for i in 0..inputs.len() {
+        put(&mut out, inputs[i])?;
+    }
+    Ok(out)
+}
+
+/// The refusal when no proposal is exact. It names the reason of the last trial, the bit trees.
+fn missing(trials: &[Trial]) -> Failure
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("no exact wide-record model: ");
+    if trials.len() > 0 {
+        match trials[trials.len() - 1].rejection {
+            Some(why) => text.text(&why),
+            None => text.text("error budget"),
+        }
+    }
+    described(Error::Domain, text)
+}

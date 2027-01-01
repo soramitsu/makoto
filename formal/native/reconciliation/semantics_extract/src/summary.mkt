@@ -1,0 +1,257 @@
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use cells::lifetime;
+use links::Links;
+use links::ranks;
+use links::reachable;
+use links::reversed;
+use listing::called;
+use note::filled;
+use note::marks;
+use note::push;
+use note::push_mark;
+use note::push_pair;
+use note::refuse;
+
+pub fn raises() -> [u8;42] { b"  store i8 1, ptr @have_exception, align 1" }
+pub fn clears() -> [u8;42] { b"  store i8 0, ptr @have_exception, align 1" }
+
+fn has(text: &[u8], part: &[u8]) -> bool {
+    find(&text,&part,0) < text.len()
+}
+
+fn harness(name: &[u8]) -> bool {
+    equal(&name,b"model_test") || equal(&name,b"model_main") || equal(&name,b"armv9main") ||
+        equal(&name,b"model_init") || equal(&name,b"model_fini") || lifetime(&name)
+}
+
+// A number for the name, with an empty row if the name is new.
+fn node(names: &mut Pool, g: &mut Links, s: &mut Marks, name: &[u8]) -> Option<usize> uses alloc {
+    let id = intern(&mut names,&name)?;
+    if id == g.first.len() {
+        push_pair(&mut g.first,[0,0])?;
+        push(&mut s.role,0)?;
+        push(&mut s.stamp,0)?;
+        push_mark(&mut s.throws,false)?;
+        push_mark(&mut s.catches,false)?;
+        push_mark(&mut s.used,false)?;
+    }
+    if id >= g.first.len() { return None; }
+    Some(id)
+}
+
+struct Marks {
+    role: Vec<usize>,
+    stamp: Vec<usize>,
+    throws: Vec<bool>,
+    catches: Vec<bool>,
+    used: Vec<bool>,
+}
+
+fn callees(names: &mut Pool, g: &mut Links, s: &mut Marks, body: &[u8], stamp: usize) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < body.len()
+        decreases body.len()-p
+    {
+        match called(&body,p) {
+            Some(key) => {
+                if key.start > key.end || key.end > body.len() || key.next <= p { return None; }
+                let id = node(&mut names,&mut g,&mut s,&body[key.start..key.end])?;
+                if id >= s.stamp.len() || id >= s.used.len() { return None; }
+                s.used[id] = true;
+                if s.stamp[id] != stamp {
+                    s.stamp[id] = stamp;
+                    push(&mut g.calls,id)?;
+                }
+                p = key.next;
+            },
+            None => { break; },
+        }
+    }
+    Some(())
+}
+
+// Mark names that need not occur in the listing.
+fn seed(names: &mut Pool, g: &mut Links, s: &mut Marks, list: &[Vec<u8>]) -> Option<()> uses alloc {
+    for i in 0usize..list.len() { node(&mut names,&mut g,&mut s,&list[i])?; }
+    Some(())
+}
+
+fn text_of(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,name.len());
+    if !room { return None; }
+    vec_extend_from_slice(&mut out,&name);
+    Some(out)
+}
+
+fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let copy = text_of(&name)?;
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,copy);
+    Some(())
+}
+
+fn put_row(rows: &mut Vec<[usize;5]>, row: [usize;5]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+fn either(rows: &[bool], more: &[bool]) -> bool {
+    for i in 0usize..rows.len() { if i < more.len() && rows[i] && more[i] { return true; } }
+    false
+}
+
+fn at(rows: &[bool], i: usize) -> bool { i < rows.len() && rows[i] }
+fn unit(value: bool) -> usize { if value { 1 } else { 0 } }
+
+struct Kinds { risk: Vec<bool>, cleanup: Vec<bool>, decoder: Vec<bool>, rank: Vec<usize> }
+
+fn table(names: &Pool, g: &Links, cells: &Cells, role: &[usize], kinds: &Kinds) -> Option<Summary>
+    uses alloc,io
+{
+    let all = ordered(&names)?;
+    let mut order: Vec<usize> = vec_new();
+    let mut symbol = filled(role.len(),usize::MAX)?;
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let id = all[i];
+        if id >= role.len() || id >= symbol.len() { return None; }
+        if role[id] > 0 {
+            symbol[id] = order.len();
+            push(&mut order,id)?;
+        }
+    }
+    if order.len() >= 65532 { refuse(b"symbol overflow",b""); return None; }
+    let mut rows: Vec<[usize;5]> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= kinds.rank.len() || id >= g.first.len() { return None; }
+        let mut size = 0usize;
+        if id < cells.owned.len() && cells.owned[id] > 0 { size = cells.owned[id]-1; }
+        let range = g.first[id];
+        let mut itself = false;
+        if range[0] <= range[1] && range[1] <= g.calls.len() {
+            for k in range[0]..range[1] { if k < g.calls.len() && g.calls[k] == id { itself = true; } }
+        }
+        if size >= 65536 || (size > 0 && itself) { refuse(b"recursive scratch",b""); return None; }
+        put_row(&mut rows,[kinds.rank[id],size,unit(at(&kinds.risk,id)),unit(at(&kinds.cleanup,id)),
+                           unit(at(&kinds.decoder,id))])?;
+    }
+    if rows.len() != order.len() || symbol.len() != role.len() { return None; }
+    // The caller adds the names, the roles and the decoders.
+    Some(Summary { names: pool(), role: vec_new(), order: order, symbol: symbol, rows: rows, decoder: vec_new() })
+}
+
+pub fn summaries(text: &[u8], funcs: &Listing, cells: &Cells) -> Option<Summary> {
+    let raise = raises();
+    let clear = clears();
+    let mut names = pool();
+    let mut g = Links { first: vec_new(), calls: vec_new() };
+    let mut s = Marks { role: vec_new(), stamp: vec_new(), throws: vec_new(), catches: vec_new(), used: vec_new() };
+    let count = funcs.bodies.len();
+    for f in 0usize..count {
+        let name = entry(&funcs.names,f)?;
+        let id = node(&mut names,&mut g,&mut s,&name)?;
+        if id != f || id >= s.role.len() { return None; }
+        if !harness(&name) { s.role[id] = 1; }
+    }
+    for f in 0usize..count {
+        if f >= s.role.len() || f >= funcs.bodies.len() || f > 1099511627776 { return None; }
+        if s.role[f] != 1 { continue; }
+        let span = funcs.bodies[f];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        let start = g.calls.len();
+        callees(&mut names,&mut g,&mut s,&text[span[0]..span[1]],f+1)?;
+        if f >= g.first.len() || f >= s.throws.len() || f >= s.catches.len() { return None; }
+        g.first[f] = [start,g.calls.len()];
+        s.throws[f] = has(&text[span[0]..span[1]],&raise);
+        s.catches[f] = has(&text[span[0]..span[1]],&clear);
+    }
+    let known = g.first.len();
+    for i in 0usize..known {
+        if i >= s.role.len() || i >= s.used.len() { return None; }
+        if s.role[i] == 0 && s.used[i] {
+            if i < count { refuse(b"unexpected harness call",b""); return None; }
+            s.role[i] = 2;
+        }
+    }
+    // These functions count even when the listing does not name them.
+    let mut roots: Vec<Vec<u8>> = vec_new();
+    add(&mut roots,b"z__DecodeA64")?;
+    add(&mut roots,b"z__DecodeA32")?;
+    add(&mut roots,b"z__DecodeT16")?;
+    add(&mut roots,b"z__DecodeT32")?;
+    let mut clean: Vec<Vec<u8>> = vec_new();
+    add(&mut clean,b"copy_sail_string")?;
+    add(&mut clean,b"undefined_sbits")?;
+    add(&mut clean,b"llvm.memcpy.p0.p0.i64")?;
+    add(&mut clean,b"llvm.memset.p0.i64")?;
+    seed(&mut names,&mut g,&mut s,&roots)?;
+    seed(&mut names,&mut g,&mut s,&clean)?;
+    let total = g.first.len();
+    let mut below = marks(total)?;
+    for i in 0usize..total {
+        if i >= s.role.len() || i >= below.len() { return None; }
+        if s.role[i] > 0 {
+            let name = entry(&names,i)?;
+            if starts_with(&name,b"kill_") { below[i] = true; }
+        }
+    }
+    for i in 0usize..clean.len() {
+        if i >= clean.len() { return None; }
+        let id = locate(&names,&clean[i])?;
+        if id >= below.len() { return None; }
+        below[id] = true;
+    }
+    let cleanup = reachable(&g,&below)?;
+    let mut entries = marks(total)?;
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        let id = locate(&names,&roots[i])?;
+        if id >= entries.len() { return None; }
+        entries[id] = true;
+    }
+    let decoder = reachable(&g,&entries)?;
+    let callers = reversed(&g)?;
+    let risk = reachable(&callers,&s.throws)?;
+    if either(&risk,&cleanup) || either(&decoder,&s.catches) {
+        refuse(b"nontransparent cleanup or decoder catch",b"");
+        return None;
+    }
+    let mut leaf = marks(total)?;
+    for i in 0usize..total {
+        if i >= s.role.len() || i >= leaf.len() { return None; }
+        if s.role[i] != 1 { leaf[i] = true; }
+    }
+    let rank = ranks(&g,&leaf)?;
+    if rank.len() == 0 && total > 0 { refuse(b"recursive calls",b""); return None; }
+    let kinds = Kinds { risk: risk, cleanup: cleanup, decoder: decoder, rank: rank };
+    let mut out = table(&names,&g,&cells,&s.role,&kinds)?;
+    let mut decoders: Vec<bool> = vec_new();
+    for i in 0usize..kinds.decoder.len() {
+        if i >= kinds.decoder.len() { return None; }
+        push_mark(&mut decoders,kinds.decoder[i])?;
+    }
+    let mut role: Vec<usize> = vec_new();
+    for i in 0usize..s.role.len() {
+        if i >= s.role.len() { return None; }
+        push(&mut role,s.role[i])?;
+    }
+    out.names = names;
+    out.role = role;
+    out.decoder = decoders;
+    if out.rows.len() != out.order.len() || out.symbol.len() != out.role.len() ||
+        out.decoder.len() != out.role.len() { return None; }
+    Some(out)
+}

@@ -1,0 +1,216 @@
+use ml_real::max;
+use ml_stats_lowess::{ROUNDS, SKIP, lowess};
+use ml_stats_order::order;
+use ml_vec::push;
+
+/// The number of parts of the cross-validation.
+const PARTS: usize = 5;
+
+/// The shares, from the largest to the least.
+const SHARES: [f64; 8] = [
+    0.6666666666666666,
+    0.5,
+    0.3333333333333333,
+    0.25,
+    0.16666666666666666,
+    0.125,
+    0.08333333333333333,
+    0.0625,
+];
+
+/// The least number of points in a window of a share that is tried.
+const LEAST: f64 = 10.0;
+
+struct Points {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn picked(xs: &[f64], rows: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows.len() {
+        push(&mut out, at(&xs, rows[i]))?;
+    }
+    Ok(out)
+}
+
+/// The points in the order of `x`, and of `y` where `x` is equal.
+fn ordered(xs: &[f64], ys: &[f64]) -> Result<Points, Error>
+    uses alloc
+{
+    let first = order(&ys)?;
+    let x = picked(&xs, &first)?;
+    let y = picked(&ys, &first)?;
+    // Equal numbers keep their order.
+    let second = order(&x)?;
+    Ok(Points { x: picked(&x, &second)?, y: picked(&y, &second)? })
+}
+
+/// All of `n` points if they are not more than `most`, and otherwise `most` of them at equal steps from the first to the
+/// last one.
+fn thinned(p: &Points, most: usize) -> Result<Points, Error>
+    uses alloc
+{
+    let n = p.x.len();
+    let k = if n > most { most } else { n };
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..k {
+        let place = i as% f64 * (n as% f64 - 1.0) / max(k as% f64 - 1.0, 1.0);
+        push(&mut rows, if n > most { f64_floor(place + 0.5) as% usize } else { i })?;
+    }
+    Ok(Points { x: picked(&p.x, &rows)?, y: picked(&p.y, &rows)? })
+}
+
+/// Whether point `i` of `n` is predicted with part `part`.
+fn is_held(i: usize, n: usize, part: usize) -> bool {
+    i % PARTS == part && i > 0 && i +% 1 < n
+}
+
+fn part_of(p: &Points, part: usize, held: bool) -> Result<Points, Error>
+    uses alloc
+{
+    let mut out = Points { x: vec_new(), y: vec_new() };
+    for i in 0..p.x.len() {
+        if is_held(i, p.x.len(), part) == held {
+            push(&mut out.x, at(&p.x, i))?;
+            push(&mut out.y, at(&p.y, i))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The absolute errors of the points of a part, put at their places in `errors`.
+fn predict(p: &Points, part: usize, share: f64, errors: &mut [f64]) -> Result<(), Error>
+    uses alloc
+{
+    let rest = part_of(&p, part, false)?;
+    let s = lowess(&rest.x, &rest.y, share, ROUNDS, SKIP)?;
+    let mut k: usize = 0;
+    for i in 0..p.x.len() {
+        let x = at(&p.x, i);
+        for step in 0..PARTS {
+            // The next point of the curve that is beyond this one. At most one point of a part lies between two others.
+            if at(&s.xs, k) <= x {
+                k = k +% 1;
+            }
+        }
+        if is_held(i, p.x.len(), part) && i < errors.len() {
+            errors[i] = f64_abs(at(&p.y, i) - between(&s.xs, &s.values, k, x));
+        }
+    }
+    Ok(())
+}
+
+/// The value at `x` on the line from point `k - 1` to point `k`.
+fn between(xs: &[f64], values: &[f64], k: usize, x: f64) -> f64 {
+    if k == 0 {
+        return at(&values, 0);
+    }
+    let a = at(&xs, k - 1);
+    let low = at(&values, k - 1);
+    if k >= xs.len() || !(a < x) {
+        return low;
+    }
+    let part = (x - a) / (at(&xs, k) - a);
+    (1.0 - part) * low + part * at(&values, k)
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for i in 0..xs.len() {
+        sum = sum + xs[i];
+    }
+    sum / max(xs.len() as% f64, 1.0)
+}
+
+/// Whether the errors `a` are larger than `b` by more than a quarter of the standard error of the mean difference.
+fn is_worse(a: &[f64], b: &[f64]) -> bool {
+    let d = mean(&a) - mean(&b);
+    let mut sum: f64 = 0.0;
+    for i in 0..a.len() {
+        let e = at(&a, i) - at(&b, i) - d;
+        sum = sum + e * e;
+    }
+    d > 0.25 * f64_sqrt(sum) / max(a.len() as% f64, 1.0)
+}
+
+/// How many of the shares have windows of at least `LEAST` points among those of four parts.
+fn usable(n: usize) -> usize {
+    let mut k: usize = 0;
+    for j in 0..8usize {
+        if j < SHARES.len() && SHARES[j] * 0.8 * n as% f64 >= LEAST {
+            k = k +% 1;
+        }
+    }
+    k
+}
+
+/// The place of the share that the rule takes, among the first `k`.
+fn choose(p: &Points, k: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let mut all: Vec<Vec<f64>> = vec_new();
+    let mut best: usize = 0;
+    let mut least: f64 = 1.0 / 0.0;
+    for j in 0..k {
+        let own = errors_of(&p, j)?;
+        let loss = mean(&own);
+        if loss < least {
+            least = loss;
+            best = j;
+        }
+        push(&mut all, own)?;
+    }
+    Ok(first_close(&all, best))
+}
+
+/// The first of the lists of errors that is not worse than that at `best`.
+fn first_close(all: &[Vec<f64>], best: usize) -> usize {
+    for j in 0..all.len() {
+        if best < all.len() && !is_worse(&all[j], &all[best]) {
+            return j;
+        }
+    }
+    best
+}
+
+fn errors_of(p: &Points, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut errors = ml_vec::filled(p.x.len(), 0.0)?;
+    let share = if j < SHARES.len() { SHARES[j] } else { SHARES[0] };
+    for part in 0..PARTS {
+        predict(&p, part, share, &mut errors)?;
+    }
+    Ok(errors)
+}
+
+pub fn curve_through(xs: &[f64], ys: &[f64], share: f64) -> Result<Curve, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let p = ordered(&xs, &ys)?;
+    let mut own = share;
+    let mut tried: usize = 0;
+    let mut used: usize = 0;
+    if share != share {
+        let few = thinned(&p, MOST)?;
+        own = SHARES[0];
+        tried = usable(few.x.len());
+        if tried > 0 {
+            used = few.x.len();
+            let j = choose(&few, tried)?;
+            own = if j < SHARES.len() { SHARES[j] } else { SHARES[0] };
+        }
+    }
+    let mut s = lowess(&p.x, &p.y, own, ROUNDS, SKIP)?;
+    let x = mem_replace(&mut s.xs, vec_new());
+    let y = mem_replace(&mut s.values, vec_new());
+    Ok(Curve { x: x, y: y, share: own, tried: tried, used: used })
+}

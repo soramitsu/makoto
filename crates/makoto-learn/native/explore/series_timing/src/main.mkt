@@ -1,0 +1,224 @@
+// The cost of the `series` packages for 10^4, 10^5 and 10^6 values.
+//
+// `series_timing CASE SIZE` makes a series of `10^SIZE` values and runs a case on it.
+// `series_timing CASE SIZE data` only makes the series, so that the difference of the two CPU times is
+// the cost of the case. `measure.py` runs all of them. Without two such arguments every case runs at a
+// small size.
+
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_random;
+mod ml_real;
+mod ml_series;
+mod ml_series_change;
+mod ml_series_classical;
+mod ml_series_cross;
+mod ml_series_cusum;
+mod ml_series_forecast;
+mod ml_series_partial;
+mod ml_series_periods;
+mod ml_series_segments;
+mod ml_series_smoothing;
+mod ml_series_spectrum;
+mod ml_series_stl;
+mod ml_series_tapers;
+mod ml_series_windows;
+mod ml_trig;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_random::seeded;
+use ml_series_change::{Rule, best_segments, noise_deviation, penalty, split_segments};
+use ml_series_classical::classical;
+use ml_series_cross::cross_correlation;
+use ml_series_cusum::cusum_mean;
+use ml_series_forecast::forecast;
+use ml_series_partial::partial_autocorrelation;
+use ml_series_periods::{Noise, cycles};
+use ml_series_segments::Shift;
+use ml_series_smoothing::{Parts, Slope, Weights, fit_smoothing, smooth};
+use ml_series_spectrum::{Trend, averaged, halves, periodogram};
+use ml_series_stl::{Season, advised, several, stl};
+use ml_series_tapers::Taper;
+use ml_trig::sin;
+use ml_vec::push;
+
+const CASES: usize = 17;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut r = Report::new();
+    let which = given(1);
+    let size = given(2);
+    let done = if which < CASES && size < 8 {
+        run_one(&mut r, which, power(size), given(3) == 98)
+    } else {
+        run_small(&mut r)
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The number that an argument of one or two digits stands for, 98 for another text and 99 for none.
+fn given(place: usize) -> usize
+    uses env
+{
+    let mut text = [0u8; 64];
+    let n = os_arg(place, &mut text);
+    if n <= 0 {
+        return 99;
+    }
+    let a = text[0];
+    let b = text[1];
+    if a < 48 || a > 57 || n > 2 {
+        return 98;
+    }
+    let first = (a - 48) as usize;
+    if n == 1 {
+        return first;
+    }
+    if b < 48 || b > 57 { 98 } else { 10 *% first +% (b - 48) as usize }
+}
+
+fn power(size: usize) -> usize {
+    let mut n: usize = 1;
+    for _k in 0..size {
+        n = n *% 10;
+    }
+    n
+}
+
+fn run_one(r: &mut Report, which: usize, n: usize, data_only: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let xs = series(which, n)?;
+    if !data_only {
+        r.expect("a result", run_case(which, &xs)?);
+    }
+    Ok(())
+}
+
+fn run_small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: all for 1,000 values, because no case is given");
+    println();
+    for which in 0..CASES {
+        let xs = series(which, 1000)?;
+        r.expect("a result", run_case(which, &xs)?);
+    }
+    Ok(())
+}
+
+/// A slow trend, a season of 24 steps and normal noise. For the cases of change points: noise alone in
+/// the case 11, and else a mean that jumps by 3 every 500 steps.
+fn series(which: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(7);
+    let mut out: Vec<f64> = vec_new();
+    let changes = which >= 10 && which <= 13;
+    for i in 0..n {
+        let e = normal(&mut g);
+        let x = if changes {
+            if which == 11 || i / 500 % 2 == 0 { 0.0 } else { 3.0 }
+        } else {
+            0.001 * i as% f64 + 2.0 * sin(0.2617993877991494 * (i % 24) as% f64)
+        };
+        push(&mut out, x + e)?;
+    }
+    Ok(out)
+}
+
+fn run_case(which: usize, xs: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    if which < 5 {
+        return run_lags(which, &xs);
+    }
+    if which < 10 {
+        return run_parts(which, &xs);
+    }
+    if which < 14 {
+        return run_changes(which, &xs);
+    }
+    run_forecasts(which, &xs)
+}
+
+fn run_lags(which: usize, xs: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    if which == 0 {
+        return Ok(partial_autocorrelation(&xs, 50)?.values.len() > 0);
+    }
+    if which == 1 {
+        return Ok(cross_correlation(&xs, &xs, 50)?.values.len() > 0);
+    }
+    if which == 2 {
+        return Ok(periodogram(&xs, Taper::Flat, Trend::Mean)?.power.len() > 0);
+    }
+    if which == 3 {
+        let s = averaged(
+            &xs,
+            halves(if xs.len() < 1024 { 256 } else { 1024 }),
+            Taper::Hann,
+            Trend::Mean,
+        )?;
+        return Ok(s.segments > 0);
+    }
+    Ok(cycles(&xs, Noise::White, 0.05, 2)?.found.len() > 0)
+}
+
+fn run_parts(which: usize, xs: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    if which == 5 {
+        return Ok(classical(&xs, 24, false)?.rest.len() > 0);
+    }
+    if which == 6 {
+        return Ok(stl(&xs, 24, advised(24, Season::Fixed, false))?.rest.len() > 0);
+    }
+    if which == 7 {
+        return Ok(stl(&xs, 24, advised(24, Season::Span(13), false))?.rest.len() > 0);
+    }
+    if which == 8 {
+        return Ok(stl(&xs, 24, advised(24, Season::Span(13), true))?.rest.len() > 0);
+    }
+    let periods = [24usize, 168];
+    Ok(several(&xs, &periods, Season::Fixed, false, 2)?.rest.len() > 0)
+}
+
+fn run_changes(which: usize, xs: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    if which == 13 {
+        return Ok(cusum_mean(&xs)?.path.len() > 0);
+    }
+    let shift = Shift::Mean(noise_deviation(&xs)?);
+    let p = penalty(Rule::Schwarz, shift, xs.len());
+    if which == 12 {
+        return Ok(split_segments(&xs, shift, p, 5, xs.len())?.segments.len() > 0);
+    }
+    Ok(best_segments(&xs, shift, p, 5)?.segments.len() > 0)
+}
+
+fn run_forecasts(which: usize, xs: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let season = Parts { slope: Slope::Steady, period: 24, product: false };
+    let line = Parts { slope: Slope::Steady, period: 0, product: false };
+    let w = Weights { level: 0.1, slope: 0.05, season: 0.1, damping: 1.0 };
+    let s = if which == 14 {
+        smooth(&xs, season, w)?
+    } else {
+        fit_smoothing(&xs, if which == 15 { line } else { season })?
+    };
+    Ok(forecast(&s, 48, 0.95)?.middle.len() > 0)
+}

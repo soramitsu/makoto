@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep the compiled Rust validator independent of the Lean graph probes.
+# Compare the production validator with the rows of the Lean graph probes.
 set -eu
 set -f
 export LC_ALL=C
@@ -21,7 +21,9 @@ done
 [ -n "$work" ] && [ -n "$checked" ] || { usage >&2; exit 2; }
 checked=$(CDPATH='' cd -- "$checked" && pwd -P)
 parent=$(CDPATH='' cd -- "$(dirname "$work")" && pwd -P)
-case "$parent" in "$root/crates"|"$root/crates/"*) fail 'work inside Rust sources' ;; esac
+case "$parent" in "$root/toolchain"|"$root/toolchain/"*|"$root/std"|"$root/std/"*|"$here/observers"|"$here/observers/"*)
+    fail 'work inside the validator sources' ;;
+esac
 mkdir -- "$work"
 work=$(CDPATH='' cd -- "$work" && pwd -P)
 build() { sh "$here/service_build.sh" "$1" "$work/tools"; }
@@ -55,28 +57,13 @@ probe ValidatorBridgeLinearityProbe.lean --rows "$@" >>"$work/declarations.txt"
 probe ValidatorBridgeCopyProbe.lean --rows "$@" >>"$work/declarations.txt"
 "$driver" rows "$work" "$work/packages" "$work/edges.txt" "$work/declarations.txt" >"$work/rows"
 
-"$driver" sources "$root" >"$work/rust-inputs"
+# Build the observer against a copy of the production validator.
+compiler=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 src=$work/source
-mkdir "$src"
-cp "$root/Cargo.toml" "$root/Cargo.lock" "$src/"
-tar -cf "$work/crates.tar" --exclude .git --exclude target -C "$root" crates
-tar -xf "$work/crates.tar" -C "$src"
-rm "$work/crates.tar"
-examples=$src/crates/makoto-validate/examples
-mkdir -p "$examples"
-example=$examples/validator_bridge.rs
-[ ! -e "$example" ] || fail 'unexpected Rust example'
-cp "$here/validator_bridge.rs" "$work/original.rs"
-cp "$work/original.rs" "$example"
-(
-    cd "$src"
-    CARGO_TARGET_DIR="$work/target" cargo build --locked --offline -j2 -p makoto-validate --example validator_bridge
-)
-cmp "$here/validator_bridge.rs" "$work/original.rs"
-cmp "$work/original.rs" "$example"
-binary=$work/target/debug/examples/validator_bridge
-if [ -x "$binary.exe" ]; then binary=$binary.exe; fi
-"$binary" "$@" <"$work/rows" >"$work/result" 2>"$work/error" || { cat "$work/error" >&2; exit 1; }
+sh "$here/observers/freeze.sh" copy "$root" "$src" toolchain/core toolchain/image toolchain/validate
+binary=$work/validator
+sh "$src/formal/lean/audit/S1/observers/build.sh" "$compiler" "$binary" validator
+"$binary" bridge "$work/rows" "$@" >"$work/result" 2>"$work/error" || { cat "$work/error" >&2; exit 1; }
 [ ! -s "$work/error" ] || fail 'unexpected validator diagnostics'
 cmp "$root/formal/native/s1_validator/expected.txt" "$work/result"
 cat "$work/result"
@@ -87,18 +74,13 @@ while [ "$i" -lt 14 ]; do
     sed -n '2p' "$work/packet" >"$work/expected"
     tail -n +3 "$work/packet" >"$work/edited"
     status=0
-    "$binary" "$work/$name.json" <"$work/edited" >"$work/observed" 2>"$work/error" || status=$?
+    "$binary" bridge "$work/edited" "$work/$name.json" >"$work/observed" 2>"$work/error" || status=$?
     if [ "$status" != 2 ] || [ -s "$work/observed" ] || ! cmp "$work/expected" "$work/error"; then
         fail "did not detect changed row $(cat "$work/expected")"
     fi
     i=$((i+1))
 done
-for dir in "$src" "$root"; do
-    "$driver" sources "$dir" >"$work/current-inputs"
-    cmp "$work/rust-inputs" "$work/current-inputs" || fail 'changed Rust validator'
-done
-cmp "$here/validator_bridge.rs" "$work/original.rs"
-cmp "$work/original.rs" "$example"
+sh "$here/observers/freeze.sh" check "$root" "$src" || fail 'changed validator or observer'
 mkdir "$work/after"
 "$package" collect "$work/probes" "$here" "$work/after" >"$work/after/modules"
 cmp "$work/modules" "$work/after/modules"

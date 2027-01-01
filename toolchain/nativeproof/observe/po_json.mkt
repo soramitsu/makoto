@@ -1,0 +1,506 @@
+// Terms, goals and rows as JSON. The keys of every object are in order and
+// there is no space, as in the canonical form.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_num::join;
+use np_num::magnitude;
+use ob_goals::quoted;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::DEPTH;
+use ob_term::DITE;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SET_C;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+
+pub fn name(out: &mut Vec<u8>, id: u64, t: &Terms) uses alloc {
+    let i = id as usize;
+    quoted(&mut out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+}
+
+fn comma(out: &mut Vec<u8>, i: usize) uses alloc { if i > 0 { cat(&mut out,b","); } }
+
+pub fn boolean(out: &mut Vec<u8>, v: bool) uses alloc { if v { cat(&mut out,b"true"); } else { cat(&mut out,b"false"); } }
+
+pub fn numbers(out: &mut Vec<u8>, xs: &[u64]) uses alloc {
+    cat(&mut out,b"[");
+    for i in 0usize..xs.len() { comma(&mut out,i); cat_number(&mut out,xs[i]); }
+    cat(&mut out,b"]");
+}
+
+// An integer as a string of decimal digits.
+pub fn integer(out: &mut Vec<u8>, v: i128) uses alloc {
+    let mut digits = [0u8;40];
+    let mut at = 40usize;
+    let mut m = magnitude(v);
+    let mut more = true;
+    while more {
+        at -= 1;
+        digits[at] = 48+((m%10) as% u8);
+        m = m/10;
+        more = m != 0;
+    }
+    cat(&mut out,b"\"");
+    if v < 0 { cat(&mut out,b"-"); }
+    cat(&mut out,&digits[at..40]);
+    cat(&mut out,b"\"");
+}
+
+fn operator(out: &mut Vec<u8>, op: u64) uses alloc {
+    let names = b"Add Sub Mul Div Mod Eq  Ne  Lt  Le  Gt  Ge  And Or  Imp Iff ";
+    let at = 4*(op as usize);
+    let mut end = at+3;
+    if names[end-1] == 32 { end -= 1; }
+    cat(&mut out,b"\"");
+    cat(&mut out,&names[at..end]);
+    cat(&mut out,b"\"");
+}
+
+fn scalar(out: &mut Vec<u8>, c: u64, t: &Terms) -> bool uses alloc {
+    let k = kind(&t,c);
+    if k == INT_C { cat(&mut out,b"\"Int\""); return true; }
+    if k == BOOL_C { cat(&mut out,b"\"Bool\""); return true; }
+    if k == PROP_C { cat(&mut out,b"\"Prop\""); return true; }
+    false
+}
+
+fn raw_parts(out: &mut Vec<u8>, a: u64, from: usize, t: &Terms) -> bool uses alloc {
+    for i in from..count(&t,a) {
+        if i > from { cat(&mut out,b","); }
+        if !raw_into(&mut out,arg(&t,a,i),&t) { return false; }
+    }
+    true
+}
+
+fn raw_into(out: &mut Vec<u8>, a: u64, t: &Terms) -> bool uses alloc {
+    let k = kind(&t,a);
+    let mut ok = true;
+    if k == VAR { cat(&mut out,b"[\"Var\","); cat_number(&mut out,arg(&t,a,0)); }
+    else if k == INT { cat(&mut out,b"[\"Int\","); name(&mut out,arg(&t,a,0),&t); }
+    else if k == TRUE { cat(&mut out,b"[\"Prop\",true"); }
+    else if k == FALSE { cat(&mut out,b"[\"Prop\",false"); }
+    else if k == BTRUE { cat(&mut out,b"[\"Bool\",true"); }
+    else if k == BFALSE { cat(&mut out,b"[\"Bool\",false"); }
+    else if k == INFIX { cat(&mut out,b"[\"Infix\","); operator(&mut out,arg(&t,a,0)); cat(&mut out,b","); ok = raw_parts(&mut out,a,1,&t); }
+    else if k == NOT { cat(&mut out,b"[\"Not\","); ok = raw_parts(&mut out,a,0,&t); }
+    else if k == BNOT { cat(&mut out,b"[\"BNot\","); ok = raw_parts(&mut out,a,0,&t); }
+    else if k == NEG { cat(&mut out,b"[\"Neg\","); ok = raw_parts(&mut out,a,0,&t); }
+    else if k == LET {
+        cat(&mut out,b"[\"Let\",");
+        cat_number(&mut out,arg(&t,a,0));
+        cat(&mut out,b",");
+        if !scalar(&mut out,arg(&t,a,1),&t) { return false; }
+        cat(&mut out,b",");
+        ok = raw_parts(&mut out,a,2,&t);
+    }
+    else if k == CONST { cat(&mut out,b"[\"Const\","); name(&mut out,arg(&t,a,0),&t); }
+    else if k == SPECFN { cat(&mut out,b"[\"SpecFn\","); name(&mut out,arg(&t,a,0),&t); cat(&mut out,b","); name(&mut out,arg(&t,a,1),&t); }
+    else if k == PROJ {
+        cat(&mut out,b"[\"Proj\",");
+        if !raw_into(&mut out,arg(&t,a,0),&t) { return false; }
+        cat(&mut out,b",");
+        name(&mut out,arg(&t,a,1),&t);
+    }
+    else if k == APP {
+        cat(&mut out,b"[\"App\",");
+        if !raw_into(&mut out,arg(&t,a,0),&t) { return false; }
+        cat(&mut out,b",[");
+        ok = raw_parts(&mut out,a,1,&t);
+        cat(&mut out,b"]");
+    }
+    else { return false; }
+    cat(&mut out,b"]");
+    ok
+}
+
+// The term in the scalar form of the exports, or null for a term outside it.
+// The answer is whether it has this form.
+pub fn raw(out: &mut Vec<u8>, a: u64, t: &Terms) -> bool uses alloc {
+    let mut own: Vec<u8> = vec_new();
+    if !raw_into(&mut own,a,&t) { cat(&mut out,b"null"); return false; }
+    cat(&mut out,&own);
+    true
+}
+
+// The scalar form of a whole goal, or null.
+pub fn mixed(out: &mut Vec<u8>, g: &Goal, t: &Terms) uses alloc {
+    let mut own: Vec<u8> = vec_new();
+    let mut ok = true;
+    cat(&mut own,b"{\"binders\":[");
+    let n = g.binders.len()/BIND;
+    for i in 0usize..n {
+        comma(&mut own,i);
+        cat(&mut own,b"[");
+        cat_number(&mut own,g.binders[BIND*i]);
+        cat(&mut own,b",");
+        if ok && !scalar(&mut own,g.binders[BIND*i+1],&t) { ok = false; }
+        cat(&mut own,b"]");
+    }
+    cat(&mut own,b"],\"claim\":");
+    if ok && !raw(&mut own,g.claim,&t) { ok = false; }
+    cat(&mut own,b",\"hyps\":[");
+    for i in 0usize..g.hyps.len() {
+        comma(&mut own,i);
+        if ok && !raw(&mut own,g.hyps[i],&t) { ok = false; }
+    }
+    cat(&mut own,b"],\"spellings\":");
+    spellings(&mut own,&g.binders,&t);
+    cat(&mut own,b"}");
+    if ok { cat(&mut out,&own); } else { cat(&mut out,b"null"); }
+}
+
+fn spellings(out: &mut Vec<u8>, binders: &[u64], t: &Terms) uses alloc {
+    cat(&mut out,b"[");
+    for i in 0usize..binders.len()/BIND {
+        comma(&mut out,i);
+        let s = t.spelling[binders[BIND*i] as usize];
+        if s == 0 { cat(&mut out,b"\"c?\""); } else if s == 1 { cat(&mut out,b"\"m?\""); } else { name(&mut out,s-2,&t); }
+    }
+    cat(&mut out,b"]");
+}
+
+fn pairs(binders: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..binders.len()/BIND { push(&mut out,binders[BIND*i]); push(&mut out,binders[BIND*i+1]); }
+    out
+}
+fn printed_binders(binders: &[u64], t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut ids: Vec<u64> = vec_new();
+    for i in 0usize..binders.len()/BIND { push(&mut ids,binders[BIND*i]); }
+    ob_term::printed_names(&ids,&mut t)
+}
+
+pub fn statement(g: &Goal, t: &Terms) -> Option<Vec<u8>> uses alloc {
+    let bs = pairs(&g.binders);
+    ob_term::statement(&bs,&g.hyps,g.claim,&t)
+}
+
+// A term printed in the scope of binders. False for an occurrence without
+// a binder.
+pub fn scoped(out: &mut Vec<u8>, binders: &[u64], a: u64, t: &Terms) -> bool uses alloc {
+    let mut p = ob_term::printer();
+    for i in 0usize..binders.len()/BIND { ob_term::open(&mut p,binders[BIND*i],&t); }
+    ob_term::put_term(&mut p,a,&t,DEPTH);
+    quoted(&mut out,&p.out);
+    ob_term::printed(&p)
+}
+
+fn put_carrier_text(out: &mut Vec<u8>, c: u64, t: &Terms) -> Option<()> uses alloc {
+    let text = ob_term::carrier_text(c,&t)?;
+    quoted(&mut out,&text);
+    Some(())
+}
+
+// A goal with its binders and terms in print.
+pub fn describe(out: &mut Vec<u8>, g: &Goal, t: &mut Terms) -> Option<()> uses alloc {
+    let names = printed_binders(&g.binders,&mut t);
+    cat(&mut out,b"{\"binders\":[");
+    for i in 0usize..names.len() {
+        comma(&mut out,i);
+        cat(&mut out,b"[");
+        name(&mut out,names[i],&t);
+        cat(&mut out,b",");
+        put_carrier_text(&mut out,g.binders[BIND*i+1],&t)?;
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"],\"claim\":");
+    let mut ok = scoped(&mut out,&g.binders,g.claim,&t);
+    cat(&mut out,b",\"hyps\":[");
+    for i in 0usize..g.hyps.len() {
+        comma(&mut out,i);
+        if !scoped(&mut out,&g.binders,g.hyps[i],&t) { ok = false; }
+    }
+    if !ok { return None; }
+    cat(&mut out,b"],\"statement\":");
+    let text = statement(&g,&t)?;
+    quoted(&mut out,&text);
+    cat(&mut out,b"}");
+    Some(())
+}
+
+// The leaves of the positive conjunctions of premise `i` that have a scalar
+// form, each with the way to it.
+fn conjuncts(out: &mut Vec<u8>, i: usize, a: u64, path: &mut Vec<u64>, first: &mut bool, t: &Terms) uses alloc {
+    if kind(&t,a) == INFIX && arg(&t,a,0) == ob_term::AND {
+        for side in 0u64..2 {
+            push(&mut path,side);
+            conjuncts(&mut out,i,arg(&t,a,(side as usize)+1),&mut path,&mut first,&t);
+            let _side = np_map::pop(&mut path);
+        }
+        return;
+    }
+    let mut own: Vec<u8> = vec_new();
+    if !raw(&mut own,a,&t) { return; }
+    if !first { cat(&mut out,b","); }
+    first = false;
+    cat(&mut out,b"[");
+    cat_number(&mut out,i as u64);
+    cat(&mut out,b",");
+    numbers(&mut out,&path);
+    cat(&mut out,b",");
+    cat(&mut out,&own);
+    cat(&mut out,b"]");
+}
+
+// The source of a selected goal. `matrices` is the text of its branches, or
+// empty.
+pub fn selected(out: &mut Vec<u8>, g: &Goal, matrices: &[u8], t: &mut Terms) -> Option<()> uses alloc {
+    let names = printed_binders(&g.binders,&mut t);
+    cat(&mut out,b"{\"binders\":[");
+    for i in 0usize..names.len() {
+        comma(&mut out,i);
+        cat(&mut out,b"[");
+        cat_number(&mut out,g.binders[BIND*i]);
+        cat(&mut out,b",");
+        put_carrier_text(&mut out,g.binders[BIND*i+1],&t)?;
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"],\"claim\":");
+    let _claim = raw(&mut out,g.claim,&t);
+    cat(&mut out,b",\"conjuncts\":[");
+    let mut first = true;
+    let mut path: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() { conjuncts(&mut out,i,g.hyps[i],&mut path,&mut first,&t); }
+    cat(&mut out,b"]");
+    if matrices.len() > 0 { cat(&mut out,b",\"matrices\":"); cat(&mut out,&matrices); }
+    cat(&mut out,b",\"names\":");
+    name_list(&mut out,&names,&t);
+    cat(&mut out,b",\"premises\":");
+    cat_number(&mut out,g.hyps.len() as u64);
+    cat(&mut out,b",\"rawPremises\":[");
+    for i in 0usize..g.hyps.len() { comma(&mut out,i); let _premise = raw(&mut out,g.hyps[i],&t); }
+    cat(&mut out,b"],\"spellings\":");
+    spellings(&mut out,&g.binders,&t);
+    cat(&mut out,b",\"statement\":");
+    let text = statement(&g,&t)?;
+    quoted(&mut out,&text);
+    cat(&mut out,b"}");
+    Some(())
+}
+
+fn name_list(out: &mut Vec<u8>, names: &[u64], t: &Terms) uses alloc {
+    cat(&mut out,b"[");
+    for i in 0usize..names.len() { comma(&mut out,i); name(&mut out,names[i],&t); }
+    cat(&mut out,b"]");
+}
+
+// Branches from the words of a record: three for each branch and two for
+// each cell (np_rows).
+pub fn rows(out: &mut Vec<u8>, list: &[u64], cells: &[u64]) uses alloc {
+    cat(&mut out,b"[");
+    for i in 0usize..list.len()/3 {
+        comma(&mut out,i);
+        cat(&mut out,b"[");
+        let from = list[3*i] as usize;
+        let width = list[3*i+2] as usize;
+        for r in 0usize..list[3*i+1] as usize {
+            comma(&mut out,r);
+            cat(&mut out,b"[");
+            for c in 0usize..width {
+                comma(&mut out,c);
+                let at = 2*(from+r*width+c);
+                integer(&mut out,join(cells[at],cells[at+1]));
+            }
+            cat(&mut out,b"]");
+        }
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"]");
+}
+
+// The complete syntax of terms, for the independent printer.
+fn binder(out: &mut Vec<u8>, b: u64, t: &Terms) uses alloc {
+    cat(&mut out,b"[");
+    cat_number(&mut out,b);
+    let s = t.spelling[b as usize];
+    if s == 0 { cat(&mut out,b",[\"Witness\"]]"); return; }
+    if s == 1 { cat(&mut out,b",[\"MatchLet\"]]"); return; }
+    cat(&mut out,b",[\"Fixed\",");
+    name(&mut out,s-2,&t);
+    cat(&mut out,b"]]");
+}
+
+fn tag(out: &mut Vec<u8>, text: &[u8]) uses alloc { cat(&mut out,b"[\""); cat(&mut out,&text); cat(&mut out,b"\""); }
+
+pub fn carrier(out: &mut Vec<u8>, c: u64, t: &Terms) uses alloc {
+    let k = kind(&t,c);
+    if k == UNIT_C { tag(&mut out,b"Unit"); }
+    else if k == BOOL_C { tag(&mut out,b"Bool"); }
+    else if k == INT_C { tag(&mut out,b"Int"); }
+    else if k == PROP_C { tag(&mut out,b"Prop"); }
+    else if k == LIST_C { tag(&mut out,b"List"); }
+    else if k == VECTOR_C { tag(&mut out,b"Vector"); }
+    else if k == MAP_C { tag(&mut out,b"Map"); }
+    else if k == SET_C { tag(&mut out,b"Set"); }
+    else if k == OPTION_C { tag(&mut out,b"Option"); }
+    else {
+        assert k == NAMED_C;
+        tag(&mut out,b"Named");
+        for i in 0usize..2 { cat(&mut out,b","); name(&mut out,arg(&t,c,i),&t); }
+        cat(&mut out,b"]");
+        return;
+    }
+    for i in 0usize..count(&t,c) { cat(&mut out,b","); carrier(&mut out,arg(&t,c,i),&t); }
+    cat(&mut out,b"]");
+}
+
+fn pattern(out: &mut Vec<u8>, p: u64, t: &Terms) uses alloc {
+    let k = kind(&t,p);
+    if k == P_SOME {
+        tag(&mut out,b"Some");
+        cat(&mut out,b",");
+        let b = arg(&t,p,0);
+        if b == 0 { cat(&mut out,b"null"); } else { binder(&mut out,b-1,&t); }
+    }
+    else if k == P_NONE { tag(&mut out,b"None"); }
+    else if k == P_CTOR { tag(&mut out,b"Ctor"); for i in 0usize..3 { cat(&mut out,b","); name(&mut out,arg(&t,p,i),&t); } }
+    else { assert k == P_WILD; tag(&mut out,b"Wild"); }
+    cat(&mut out,b"]");
+}
+
+pub fn terms(out: &mut Vec<u8>, xs: &[u64], t: &Terms) uses alloc {
+    cat(&mut out,b"[");
+    for i in 0usize..xs.len() { comma(&mut out,i); term(&mut out,xs[i],&t); }
+    cat(&mut out,b"]");
+}
+fn rest(out: &mut Vec<u8>, a: u64, from: usize, t: &Terms) uses alloc {
+    for i in from..count(&t,a) { cat(&mut out,b","); term(&mut out,arg(&t,a,i),&t); }
+}
+fn listed(out: &mut Vec<u8>, a: u64, from: usize, t: &Terms) uses alloc {
+    cat(&mut out,b",[");
+    for i in from..count(&t,a) { if i > from { cat(&mut out,b","); } term(&mut out,arg(&t,a,i),&t); }
+    cat(&mut out,b"]");
+}
+fn put_binder(out: &mut Vec<u8>, a: u64, i: usize, t: &Terms) uses alloc { cat(&mut out,b","); binder(&mut out,arg(&t,a,i),&t); }
+fn put_carrier(out: &mut Vec<u8>, a: u64, i: usize, t: &Terms) uses alloc { cat(&mut out,b","); carrier(&mut out,arg(&t,a,i),&t); }
+fn put_name(out: &mut Vec<u8>, a: u64, i: usize, t: &Terms) uses alloc { cat(&mut out,b","); name(&mut out,arg(&t,a,i),&t); }
+// The pairs of a match or a record from operand `from` on.
+fn cases(out: &mut Vec<u8>, a: u64, from: usize, named: bool, t: &Terms) uses alloc {
+    cat(&mut out,b",[");
+    let mut i = from;
+    while i+1 < count(&t,a) {
+        if i > from { cat(&mut out,b","); }
+        cat(&mut out,b"[");
+        if named { name(&mut out,arg(&t,a,i),&t); } else { pattern(&mut out,arg(&t,a,i),&t); }
+        cat(&mut out,b",");
+        term(&mut out,arg(&t,a,i+1),&t);
+        cat(&mut out,b"]");
+        i += 2;
+    }
+    cat(&mut out,b"]");
+}
+
+pub fn term(out: &mut Vec<u8>, a: u64, t: &Terms) uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { tag(&mut out,b"Var"); cat(&mut out,b","); cat_number(&mut out,arg(&t,a,0)); }
+    else if k == CONST { tag(&mut out,b"Const"); put_name(&mut out,a,0,&t); }
+    else if k == HOLE { tag(&mut out,b"Hole"); }
+    else if k == CTOR { tag(&mut out,b"Ctor"); for i in 0usize..3 { put_name(&mut out,a,i,&t); } }
+    else if k == SPECFN { tag(&mut out,b"SpecFn"); for i in 0usize..2 { put_name(&mut out,a,i,&t); } }
+    else if k == INT { tag(&mut out,b"Int"); put_name(&mut out,a,0,&t); }
+    else if k == NAT { tag(&mut out,b"Nat"); put_name(&mut out,a,0,&t); }
+    else if k == TRUE { tag(&mut out,b"True"); }
+    else if k == FALSE { tag(&mut out,b"False"); }
+    else if k == BTRUE { tag(&mut out,b"BTrue"); }
+    else if k == BFALSE { tag(&mut out,b"BFalse"); }
+    else if k == UNIT { tag(&mut out,b"Unit"); }
+    else if k == TYPE { tag(&mut out,b"Type"); put_carrier(&mut out,a,0,&t); }
+    else if k == APP { tag(&mut out,b"App"); cat(&mut out,b","); term(&mut out,arg(&t,a,0),&t); listed(&mut out,a,1,&t); }
+    else if k == INFIX { tag(&mut out,b"Infix"); cat(&mut out,b","); operator(&mut out,arg(&t,a,0)); rest(&mut out,a,1,&t); }
+    else if k == NOT { tag(&mut out,b"Not"); rest(&mut out,a,0,&t); }
+    else if k == NEG { tag(&mut out,b"Neg"); rest(&mut out,a,0,&t); }
+    else if k == BNOT { tag(&mut out,b"BNot"); rest(&mut out,a,0,&t); }
+    else if k == FORALL || k == EXISTS || k == LET {
+        if k == FORALL { tag(&mut out,b"Forall"); } else if k == EXISTS { tag(&mut out,b"Exists"); } else { tag(&mut out,b"Let"); }
+        put_binder(&mut out,a,0,&t);
+        put_carrier(&mut out,a,1,&t);
+        rest(&mut out,a,2,&t);
+    }
+    else if k == ITE { tag(&mut out,b"Ite"); rest(&mut out,a,0,&t); }
+    else if k == DITE { tag(&mut out,b"Dite"); put_binder(&mut out,a,0,&t); rest(&mut out,a,1,&t); }
+    else if k == CITE { tag(&mut out,b"CIte"); put_carrier(&mut out,a,0,&t); rest(&mut out,a,1,&t); }
+    else if k == CDITE { tag(&mut out,b"CDite"); put_carrier(&mut out,a,0,&t); put_binder(&mut out,a,1,&t); rest(&mut out,a,2,&t); }
+    else if k == MATCH { tag(&mut out,b"Match"); cat(&mut out,b","); term(&mut out,arg(&t,a,0),&t); cases(&mut out,a,1,false,&t); }
+    else if k == PROJ { tag(&mut out,b"Proj"); cat(&mut out,b","); term(&mut out,arg(&t,a,0),&t); put_name(&mut out,a,1,&t); }
+    else if k == STRUCT { tag(&mut out,b"StructLit"); put_carrier(&mut out,a,0,&t); cases(&mut out,a,1,true,&t); }
+    else if k == UPDATE { tag(&mut out,b"StructUpdate"); cat(&mut out,b","); term(&mut out,arg(&t,a,0),&t); put_name(&mut out,a,1,&t); rest(&mut out,a,2,&t); }
+    else if k == LIST { tag(&mut out,b"ListLit"); put_carrier(&mut out,a,0,&t); listed(&mut out,a,1,&t); }
+    else { assert k == NONE; tag(&mut out,b"NoneLit"); put_carrier(&mut out,a,0,&t); }
+    cat(&mut out,b"]");
+}
+
+// A goal in the complete syntax, after its identity: the binders, premises
+// and claim, and with `printed` the statement and the names of the binders.
+pub fn syntax(out: &mut Vec<u8>, id: &[u8], g: &Goal, printed: bool, t: &mut Terms) -> Option<()> uses alloc {
+    cat(&mut out,b"[");
+    quoted(&mut out,&id);
+    cat(&mut out,b",[");
+    for i in 0usize..g.binders.len()/BIND {
+        comma(&mut out,i);
+        cat(&mut out,b"[");
+        binder(&mut out,g.binders[BIND*i],&t);
+        cat(&mut out,b",");
+        carrier(&mut out,g.binders[BIND*i+1],&t);
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"],");
+    terms(&mut out,&g.hyps,&t);
+    cat(&mut out,b",");
+    term(&mut out,g.claim,&t);
+    if printed {
+        let text = statement(&g,&t)?;
+        let names = printed_binders(&g.binders,&mut t);
+        cat(&mut out,b",");
+        quoted(&mut out,&text);
+        cat(&mut out,b",");
+        name_list(&mut out,&names,&t);
+    }
+    cat(&mut out,b"]");
+    Some(())
+}

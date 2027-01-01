@@ -1,0 +1,200 @@
+use ml_infer::{Alternative, Method};
+use ml_infer_names::{alternative, caution, effect, kind, reference};
+use ml_vec::push;
+
+pub fn read_input() -> Result<Input, Error> {
+    let mut data: Vec<u8> = vec_new();
+    for _i in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                break;
+            }
+            Some(b) => {
+                push(&mut data, b)?;
+            }
+        }
+    }
+    Ok(Input { data: data, at: 0 })
+}
+
+pub fn at_end(i: &Input) -> bool {
+    i.at >= i.data.len()
+}
+
+pub fn take_byte(i: &mut Input) -> usize {
+    if i.at >= i.data.len() {
+        return 0;
+    }
+    let b = i.data[i.at];
+    i.at = i.at + 1;
+    b as usize
+}
+
+fn word(i: &mut Input) -> u64
+    ensures i.data.len() == old(i).data.len()
+{
+    let mut w: u64 = 0;
+    for _k in 0..8u32
+        invariant i.data.len() == old(i).data.len()
+    {
+        let b = take_byte(&mut i);
+        w = (w <<% 8) | (b as% u64);
+    }
+    w
+}
+
+pub fn take_count(i: &mut Input) -> usize {
+    let w = word(&mut i);
+    w as% usize
+}
+
+pub fn take_counts(i: &mut Input) -> Result<Vec<usize>, Error> {
+    let n = take_count(&mut i);
+    let mut v: Vec<usize> = vec_new();
+    for _k in 0..n
+        invariant i.data.len() == old(i).data.len()
+    {
+        if i.at >= i.data.len() {
+            break;
+        }
+        let x = take_count(&mut i);
+        push(&mut v, x)?;
+    }
+    Ok(v)
+}
+
+pub fn take_number(i: &mut Input) -> f64 {
+    let w = word(&mut i);
+    f64_from_bits(w)
+}
+
+pub fn take_numbers(i: &mut Input) -> Result<Vec<f64>, Error> {
+    let n = take_count(&mut i);
+    let mut v: Vec<f64> = vec_new();
+    for _k in 0..n {
+        if i.at >= i.data.len() {
+            break;
+        }
+        let x = take_number(&mut i);
+        push(&mut v, x)?;
+    }
+    Ok(v)
+}
+
+pub fn take_options(i: &mut Input) -> Options {
+    let a = take_byte(&mut i);
+    let m = take_byte(&mut i);
+    let c = take_byte(&mut i);
+    let level = take_number(&mut i);
+    let null = take_number(&mut i);
+    Options {
+        alternative: if a == 1 {
+            Alternative::Less
+        } else {
+            if a == 2 { Alternative::Greater } else { Alternative::TwoSided }
+        },
+        level: level,
+        null: null,
+        method: if m == 1 {
+            Method::Exact
+        } else {
+            if m == 2 { Method::Asymptotic } else { Method::Automatic }
+        },
+        continuity: c == 1,
+    }
+}
+
+fn bar(b: &mut Buffer)
+    uses alloc
+{
+    b.byte(124);
+}
+
+pub fn show_number(b: &mut Buffer, x: f64) {
+    b.uint(f64_to_bits(x));
+}
+
+fn number(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    bar(&mut b);
+    show_number(&mut b, x);
+}
+
+fn count(b: &mut Buffer, n: usize)
+    uses alloc
+{
+    bar(&mut b);
+    b.uint(n as% u64);
+}
+
+fn show(b: &mut Buffer, t: &Test)
+    uses alloc
+{
+    kind(&mut b, t.kind);
+    number(&mut b, t.statistic);
+    number(&mut b, t.df);
+    number(&mut b, t.df_within);
+    number(&mut b, t.p_value);
+    number(&mut b, t.ln_p);
+    bar(&mut b);
+    alternative(&mut b, t.alternative);
+    bar(&mut b);
+    reference(&mut b, t.reference);
+    number(&mut b, t.effect);
+    bar(&mut b);
+    effect(&mut b, t.effect_kind);
+    number(&mut b, t.estimate);
+    number(&mut b, t.low);
+    number(&mut b, t.high);
+    number(&mut b, t.level);
+    count(&mut b, t.first);
+    count(&mut b, t.second);
+    count(&mut b, t.groups);
+    count(&mut b, t.missing);
+    count(&mut b, t.tied);
+    count(&mut b, t.zeros);
+    count(&mut b, if t.continuity { 1 } else { 0 });
+    bar(&mut b);
+    caution(&mut b, t.caution);
+}
+
+pub fn show_error(b: &mut Buffer, e: Error) {
+    match e {
+        Error::Memory => b.text("memory"),
+        Error::Shape => b.text("shape"),
+        Error::Domain => b.text("domain"),
+        Error::Limit => b.text("limit"),
+        _ => b.text("other"),
+    }
+}
+
+pub fn show_test(b: &mut Buffer, r: &Result<Test, Error>) {
+    match r {
+        Ok(t) => show(&mut b, &t),
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn list(b: &mut Buffer, v: &[f64])
+    uses alloc
+{
+    for i in 0..v.len() {
+        show_number(&mut b, v[i]);
+        b.byte(44);
+    }
+}
+
+pub fn show_numbers(b: &mut Buffer, r: &Result<Vec<f64>, Error>) {
+    match r {
+        Ok(v) => list(&mut b, &v),
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+pub fn print_line(b: Buffer) -> Result<(), Error> {
+    let v = b.finish()?;
+    print_bytes(&v);
+    println();
+    Ok(())
+}

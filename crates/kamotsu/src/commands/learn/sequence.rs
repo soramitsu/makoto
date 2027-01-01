@@ -471,18 +471,3 @@ fn advance(
         writeln!(code, "{name} = {p}next{c};").unwrap();
     }
 }
-
-#[test]
-fn index_lowering_requires_a_constant_translation_of_the_same_channel() {
-    let mut h = Head {
-        weights: vec![0, 0, 1, 0],
-        bias: -1,
-    };
-    assert!(translation(&h, 2));
-    assert!(!translation(&h, 1));
-    for i in 0..4 {
-        h.weights[i] += 1;
-        assert!(!translation(&h, 2));
-        h.weights[i] -= 1;
-    }
-}

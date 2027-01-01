@@ -1,0 +1,64 @@
+// Parse the emitted implementation, including row types outside the
+// bootstrap seed's executable subset. This checks syntax only.
+mod utf8;
+mod diag;
+mod syn_ast;
+mod syn_unicode;
+mod syn_codes;
+mod syn_lex;
+mod syn_check;
+mod syn_parse;
+
+fn check(source: &[u8]) -> u8 uses io, alloc {
+    if !utf8::valid(&source) {
+        eprint_bytes(b"rows.mkt: invalid UTF-8\n");
+        return 1;
+    }
+    let mut p = syn_parse::parser();
+    let file = syn_parse::parse(&mut p,&source,0,syn_ast::ROLE_IMPL);
+    if diag::error_count(&p.diags) != 0 {
+        let mut files = diag::sources();
+        let _ = diag::add_source(&mut files,b"rows.mkt",&source);
+        let mut out: Vec<u8> = vec_new();
+        for i in 0usize..diag::count(&p.diags) {
+            if diag::severity(&p.diags,i) == diag::ERROR {
+                diag::render(&mut out,&p.diags,i,&files);
+                break;
+            }
+        }
+        eprint_bytes(&out);
+        return 1;
+    }
+    let items = syn_ast::get(&p.tree,file,syn_ast::FILE_ITEMS);
+    if syn_ast::len(&p.tree,items) == 0 {
+        eprint_bytes(b"rows.mkt: expected an implementation item\n");
+        return 1;
+    }
+    0
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut source: Vec<u8> = vec_new();
+    // Match the seed's 16 MiB limit, plus one read to distinguish EOF.
+    let mut remaining = 16777217usize;
+    while remaining > 0
+        decreases remaining
+    {
+        remaining -= 1;
+        match read_byte() {
+            Some(byte) => {
+                if remaining == 0 {
+                    eprint_bytes(b"rows.mkt: source exceeds 16 MiB\n");
+                    return 2;
+                }
+                if !vec_try_reserve(&mut source,1) {
+                    eprint_bytes(b"rows.mkt: allocation failed\n");
+                    return 2;
+                }
+                vec_push(&mut source,byte);
+            }
+            None => { return check(&source); }
+        }
+    }
+    2
+}

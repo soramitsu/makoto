@@ -1,0 +1,527 @@
+// Checks of `ml_cluster_hdbscan`, `ml_cluster_condensed` and `ml_cluster_reach`.
+//
+// The program records small data sets with their results in `cases.txt`, and `verify.py` works them
+// out again from the definitions. Without a directory it prints a few cases for the interpreter.
+
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_buffer;
+mod ml_check;
+mod ml_cluster;
+mod ml_cluster_boruvka;
+mod ml_cluster_chain;
+mod ml_cluster_condensed;
+mod ml_cluster_dbscan;
+mod ml_cluster_dendrogram;
+mod ml_cluster_edge;
+mod ml_cluster_frame;
+mod ml_cluster_hdbscan;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_linkage;
+mod ml_cluster_optics;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_range;
+mod ml_cluster_ratio;
+mod ml_cluster_reach;
+mod ml_cluster_samples;
+mod ml_cluster_silhouette;
+mod ml_cluster_spanning;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_cluster_tree;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_text;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster_condensed::{Condensed, chosen};
+use ml_cluster_hdbscan::{Hdbscan, Plan, hdbscan};
+use ml_cluster_linkage::{Linkage, spanned};
+use ml_cluster_reach::{core_distances, spanning, spanning_plain};
+use ml_cluster_samples::{clumps, grid, pick, scattered};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{Index, Method, build};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled, push};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            let mut g = seeded(71);
+            cases(&mut b, 1200, 50, &mut g)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            choices(&mut r)?;
+            trees(&mut r)?;
+            symmetries(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let mut g = seeded(71);
+            cases(&mut b, 14, 12, &mut g)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+/// Fill `out` with random numbers below `n`.
+fn draw(out: &mut [usize], n: usize, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let x = pick(&mut g, n);
+        out[t] = x;
+    }
+}
+
+/// Whole numbers on a small grid, uniform numbers, clumps, and rows that repeat each other.
+fn data_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut owner = filled(rows, 0usize)?;
+    if i % 4 == 0 {
+        return grid(rows, cols, if cols == 1 { 40 } else { 9 }, &mut g);
+    }
+    if i % 4 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    if i % 4 == 2 {
+        return clumps(rows, cols, 4, 1.0, &mut owner, &mut g);
+    }
+    let few = scattered(12, cols, &mut g)?;
+    let mut chosen = filled(rows, 0usize)?;
+    draw(&mut chosen, 12, &mut g);
+    take_rows(&few, &chosen)
+}
+
+fn method_of(i: usize) -> Method {
+    match i % 3 {
+        0 => Method::Brute,
+        1 => Method::KdTree,
+        _ => Method::BallTree,
+    }
+}
+
+fn cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        case_of(&mut b, i, most, &mut g)?;
+    }
+    Ok(())
+}
+
+fn case_of(b: &mut Buffer, i: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let extra = pick(&mut g, most);
+    let rows = extra +% 1;
+    let c = pick(&mut g, 3);
+    let cols = c +% 1;
+    let m = data_rows(i, rows, cols, &mut g)?;
+    let s = pick(&mut g, 5);
+    let l = pick(&mut g, 6);
+    let plan = Plan { size: s +% 2, least: l +% 1, whole: i % 3 == 0 };
+    let ix = indexed(&m, i / 4)?;
+    let h = hdbscan(&ix, plan)?;
+    b.text("case hdbscan\n");
+    count(&mut b, "cols", cols);
+    floats(&mut b, "rows", &m.data);
+    let settings = [plan.size, plan.least, if plan.whole { 1 } else { 0 }];
+    counts(&mut b, "settings", &settings);
+    counts(&mut b, "labels", &h.clusters.labels);
+    count(&mut b, "count", h.clusters.count);
+    floats(&mut b, "strengths", &h.strengths);
+    floats(&mut b, "core_distances", &h.core_distances);
+    counts(&mut b, "parents", &h.tree.parents);
+    floats(&mut b, "begins", &h.tree.begins);
+    floats(&mut b, "ends", &h.tree.ends);
+    counts(&mut b, "sizes", &h.tree.sizes);
+    floats(&mut b, "stabilities", &h.tree.stabilities);
+    counts(&mut b, "last", &h.tree.last);
+    floats(&mut b, "leaves", &h.tree.leaves);
+    counts(&mut b, "numbers", &h.numbers);
+    Ok(())
+}
+
+// Refusals and special cases
+
+fn is_domain<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+fn plan_of(size: usize, least: usize, whole: bool) -> Plan {
+    Plan { size: size, least: least, whole: whole }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(72);
+    let metric = Metric::Euclidean;
+    let m = scattered(10, 2, &mut g)?;
+    let ix = build(&m, &metric, Method::KdTree)?;
+    r.expect("clusters of one row are refused", is_domain(hdbscan(&ix, plan_of(1, 2, false))));
+    r.expect("no near rows are refused", is_domain(hdbscan(&ix, plan_of(2, 0, false))));
+    let none = zeros(0, 2)?;
+    let empty = build(&none, &metric, Method::Brute)?;
+    r.expect("no rows are refused", is_domain(hdbscan(&empty, plan_of(2, 2, false))));
+    let mut bad = scattered(10, 2, &mut g)?;
+    if bad.data.len() > 3 {
+        bad.data[3] = NAN;
+    }
+    r.expect("a NaN is refused", is_domain(build(&bad, &metric, Method::KdTree)));
+    Ok(())
+}
+
+fn has_labels(h: &Hdbscan, label: usize, clusters: usize) -> bool {
+    for i in 0..h.clusters.labels.len() {
+        if h.clusters.labels[i] != label {
+            return false;
+        }
+    }
+    h.clusters.count == clusters
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(73);
+    for i in 0..3usize {
+        let one = zeros(1, 2)?;
+        let single = indexed(&one, i)?;
+        let x = hdbscan(&single, plan_of(2, 1, false))?;
+        r.expect("one row is noise", has_labels(&x, 0, 0));
+        let flat = zeros(9, 2)?;
+        let same = indexed(&flat, i)?;
+        let y = hdbscan(&same, plan_of(3, 3, false))?;
+        r.expect("equal rows never fall apart", has_labels(&y, 0, 0));
+        let z = hdbscan(&same, plan_of(3, 3, true))?;
+        r.expect("equal rows can be one cluster", has_labels(&z, 0, 1));
+        let sure = filled(9, 1.0)?;
+        r.expect("equal rows belong to it fully", same_floats(&z.strengths, &sure));
+        let m = scattered(12, 2, &mut g)?;
+        let ix = indexed(&m, i)?;
+        let few = hdbscan(&ix, plan_of(3, 13, true))?;
+        r.expect("without enough rows all are noise", has_labels(&few, 0, 0));
+        let mut owner = filled(300, 0usize)?;
+        let many = clumps(300, 2, 2, 0.05, &mut owner, &mut g)?;
+        let far = indexed(&many, i)?;
+        let two = hdbscan(&far, plan_of(20, 5, false))?;
+        let named = ml_cluster::renumbered(&owner, 2)?;
+        r.expect("two narrow clumps are two clusters", two.clusters.count == 2);
+        r.expect("they have the right rows", agree(&two.clusters.labels, &named.labels));
+    }
+    Ok(())
+}
+
+/// Whether the labels are equal except for noise, the label 2, which few rows may be.
+fn agree(found: &[usize], wanted: &[usize]) -> bool {
+    let mut noise: usize = 0;
+    for i in 0..found.len() {
+        if i >= wanted.len() {
+            return false;
+        }
+        if found[i] == 2 {
+            noise = noise +% 1;
+        } else if found[i] != wanted[i] {
+            return false;
+        }
+    }
+    noise < 60
+}
+
+fn indexed(m: &Matrix, i: usize) -> Result<Index, Error>
+    uses alloc
+{
+    let metric = Metric::Euclidean;
+    build(&m, &metric, method_of(i))
+}
+
+fn same_linkage(a: &Linkage, b: &Linkage) -> bool {
+    same_counts(&a.first, &b.first)
+        && same_counts(&a.second, &b.second)
+        && same_floats(&a.heights, &b.heights)
+}
+
+/// Whether the clusters 0, 1 to 4 are chosen as `wanted` says when cluster 1 has the stability `inner`
+/// and its children 3 and 4 have 1 and 2. Cluster 0 has the stability `outer`, and cluster 2 has 5.
+fn chooses(outer: f64, inner: f64, whole: bool, wanted: [bool; 5]) -> Result<bool, Error>
+    uses alloc
+{
+    let parents = [usize::MAX, 0, 0, 1, 1];
+    let own = [outer, inner, 5.0, 1.0, 2.0];
+    let up = copied(&parents)?;
+    let stable = copied(&own)?;
+    let some = filled(5, 1.0)?;
+    let more = filled(5, 2.0)?;
+    let sizes = filled(5, 2usize)?;
+    let last = filled(5, 0usize)?;
+    let gone = filled(5, 1.0)?;
+    let t = Condensed {
+        parents: up,
+        begins: some,
+        ends: more,
+        sizes: sizes,
+        stabilities: stable,
+        last: last,
+        leaves: gone,
+    };
+    let c = chosen(&t, whole)?;
+    if c.len() != 5 {
+        return Ok(false);
+    }
+    let mut same: bool = true;
+    for i in 0..5usize {
+        same = same && i < c.len() && c[i] == wanted[i];
+    }
+    Ok(same)
+}
+
+/// Equal sums, which the random data do not have.
+fn choices(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let parts = chooses(1.0, 2.5, true, [false, false, true, true, true])?;
+    r.expect("more stable children are chosen", parts);
+    let equal = chooses(1.0, 3.0, true, [false, true, true, false, false])?;
+    r.expect("a cluster stays when its children have the same sum", equal);
+    let nearly = chooses(1.0, 2.9999999999999996, true, [false, true, true, false, false])?;
+    r.expect("and when their sum is only larger by rounding", nearly);
+    let all = chooses(8.0, 3.0, true, [true, false, false, false, false])?;
+    r.expect("the whole can be chosen", all);
+    let never = chooses(9.0, 3.0, false, [false, true, true, false, false])?;
+    r.expect("unless the plan forbids it", never);
+    Ok(())
+}
+
+/// Larger data: the search in a tree must find the same tree as Prim's algorithm.
+fn trees(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(74);
+    let mut same: bool = true;
+    let mut plain: bool = true;
+    for i in 0..60usize {
+        let extra = pick(&mut g, 3000);
+        let rows = extra +% 1;
+        let c = pick(&mut g, 5);
+        let m = data_rows(i, rows, c +% 1, &mut g)?;
+        let l = pick(&mut g, 12);
+        let least = if l < rows { l +% 1 } else { rows };
+        let brute = indexed(&m, 0)?;
+        let core = core_distances(&brute, least)?;
+        let a = spanning_plain(&brute, &core)?;
+        let x = spanned(rows, &a)?;
+        for j in 1..3usize {
+            let ix = indexed(&m, j)?;
+            let near = core_distances(&ix, least)?;
+            let e = spanning(&ix, &near)?;
+            let y = spanned(rows, &e)?;
+            same = same && same_floats(&near, &core) && same_linkage(&x, &y);
+        }
+        // Without core distances it is the tree of single linkage.
+        if rows <= 800 && i % 4 != 0 {
+            let zero = filled(rows, 0.0)?;
+            let e = spanning_plain(&brute, &zero)?;
+            let y = spanned(rows, &e)?;
+            let metric = Metric::Euclidean;
+            let condensed = ml_neighbors_pairs::pairwise(&m, &metric)?;
+            let s = ml_cluster_spanning::spanning(&condensed, rows)?;
+            let z = spanned(rows, &s)?;
+            plain = plain && same_linkage(&y, &z);
+        }
+    }
+    r.expect("both ways find the same spanning tree", same);
+    r.expect("without core distances it is that of single linkage", plain);
+    Ok(())
+}
+
+/// The labels `x` for the rows in another order.
+fn picked(x: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// Another order of the rows, another unit and another origin.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(75);
+    let mut order_kept: bool = true;
+    let mut unit_kept: bool = true;
+    let mut origin_kept: bool = true;
+    for i in 0..300usize {
+        // Every other data set is on a grid, where many distances are equal.
+        let m = if i % 2 == 0 { grid(80, 2, 9, &mut g)? } else { scattered(80, 2, &mut g)? };
+        let ix = indexed(&m, i)?;
+        let plan = plan_of(3 + i % 5, 1 + i % 4, i % 7 == 0);
+        let h = hdbscan(&ix, plan)?;
+        let order = ml_random::permutation(80, &mut g)?;
+        let m2 = take_rows(&m, &order)?;
+        let ix2 = indexed(&m2, i)?;
+        let h2 = hdbscan(&ix2, plan)?;
+        // The clusters have other numbers, because other rows are the lowest.
+        let mut x2 = filled(80, 0usize)?;
+        picked(&h.clusters.labels, &order, &mut x2);
+        let again = ml_cluster::renumbered(&x2, h.clusters.count)?;
+        order_kept = order_kept && same_counts(&again.labels, &h2.clusters.labels);
+        let mut larger = ml_matrix::copied(&m)?;
+        let four = filled(2, 4.0)?;
+        ml_matrix_columns::scale_columns(&mut larger, &four)?;
+        let ix3 = indexed(&larger, i)?;
+        let h3 = hdbscan(&ix3, plan)?;
+        unit_kept = unit_kept
+            && same_counts(&h3.clusters.labels, &h.clusters.labels)
+            && same_floats(&h3.strengths, &h.strengths);
+        let whole = grid(80, 2, 12, &mut g)?;
+        let mut far = ml_matrix::copied(&whole)?;
+        let away = filled(2, 1048576.0)?;
+        ml_matrix_columns::centre(&mut far, &away)?;
+        let ix4 = indexed(&whole, i)?;
+        let ix5 = indexed(&far, i)?;
+        let h4 = hdbscan(&ix4, plan)?;
+        let h5 = hdbscan(&ix5, plan)?;
+        origin_kept = origin_kept
+            && same_counts(&h4.clusters.labels, &h5.clusters.labels)
+            && same_floats(&h4.strengths, &h5.strengths);
+    }
+    r.expect("the order of the rows does not matter", order_kept);
+    r.expect("the unit does not matter", unit_kept);
+    r.expect("the origin does not matter", origin_kept);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task, the numbers of
+/// rows and columns, and the kind of data.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let shape = number(5)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let mut m = zeros(0, 0)?;
+    if shape == 0 {
+        m = scattered(rows, cols, &mut g)?;
+    } else {
+        m = clumps(rows, cols, 50, 0.5, &mut owner, &mut g)?;
+    }
+    if task == 0 {
+        println();
+        return Ok(());
+    }
+    let ix = indexed(&m, 1)?;
+    let mut b = Buffer::new();
+    if task == 1 {
+        let h = hdbscan(&ix, plan_of(50, 10, false))?;
+        count(&mut b, "clusters", h.clusters.count);
+    } else {
+        let core = core_distances(&ix, 10)?;
+        let e = if task == 2 { spanning(&ix, &core)? } else { spanning_plain(&ix, &core)? };
+        count(&mut b, "edges", e.heights.len());
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

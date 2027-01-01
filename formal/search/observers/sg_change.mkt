@@ -1,0 +1,461 @@
+// Changed versions of a goal. The draws and their order are part of the
+// search, so a program and a goal always give the same versions.
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::int_text;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::num;
+use ob_term::push;
+use sg_facts::BINDER;
+use sg_facts::HYP;
+use sg_facts::Sheet;
+use sg_facts::copy_sheet;
+use sg_value::Eval;
+use sg_value::child;
+use sg_value::place;
+use sg_value::role_of;
+use sg_value::term_size;
+use so_random::Random;
+use so_random::below;
+use so_random::chance;
+
+fn pick(r: &mut Random, from: &[u64]) -> u64 { let k = below(&mut r,from.len()); from[k] }
+
+// A block with the operands of `a`.
+fn operands(t: &Terms, a: u64) -> Vec<u64> uses alloc {
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..count(&t,a) { push(&mut xs,arg(&t,a,i)); }
+    xs
+}
+fn with(a: u64, at: usize, x: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    xs[at] = x;
+    let h1 = kind(&t,a);
+    mk(h1,&xs,&mut t)
+}
+fn swapped(a: u64, i: usize, j: usize, t: &mut Terms) -> u64 uses alloc {
+    let h2 = arg(&t,a,j);
+    let first = with(a,i,h2,&mut t);
+    let h3 = arg(&t,a,i);
+    with(first,j,h3,&mut t)
+}
+
+// Subterm `n` in the order of a walk that visits each term before its parts.
+fn node_at(t: &Terms, a: u64, n: usize) -> u64 {
+    let mut left = n;
+    let mut at = a;
+    while left > 0 {
+        left -= 1;
+        let mut i = 0usize;
+        let mut open = true;
+        while open {
+            let x = child(&t,at,i);
+            assert x != 0;
+            let size = term_size(&t,x);
+            if left < size { at = x; open = false; } else { left -= size; i += 1; }
+        }
+    }
+    at
+}
+// The term with another subterm there.
+fn put_at(a: u64, n: usize, x: u64, t: &mut Terms) -> u64 uses alloc {
+    if n == 0 { return x; }
+    let mut left = n-1;
+    let mut i = 0usize;
+    let mut c = child(&t,a,0);
+    assert c != 0;
+    while left >= term_size(&t,c) {
+        left -= term_size(&t,c);
+        i += 1;
+        c = child(&t,a,i);
+        assert c != 0;
+    }
+    let new = put_at(c,left,x,&mut t);
+    let h4 = place(kind(&t,a),count(&t,a),i);
+    with(a,h4,new,&mut t)
+}
+
+// ---- One change of a term ----------------------------------------------------
+
+fn is_number(e: &Eval, t: &Terms, a: u64) -> bool {
+    let k = kind(&t,a);
+    if k == ob_term::INT || k == ob_term::NEG { return true; }
+    if k == ob_term::INFIX { return arg(&t,a,0) <= ob_term::MOD; }
+    k == ob_term::APP && role_of(&e,&t,a) == sg_value::LEN
+}
+
+fn numeral(t: &Terms, a: u64) -> Vec<u8> uses alloc {
+    let i = arg(&t,a,0) as usize;
+    ob_term::copy(&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]])
+}
+fn other_text(text: &[u8], way: usize) -> Vec<u8> uses alloc {
+    if way < 4 { return sg_number::next(&text,way > 1); }
+    if way == 4 { return ob_term::copy(b"0"); }
+    if way == 5 { return sg_number::negated(&text); }
+    if way == 6 { return ob_term::copy(b"-1"); }
+    // A mask with one more bit.
+    sg_number::doubled(&text)
+}
+fn other_number(a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let text = numeral(&t,a);
+    let way = below(&mut r,8);
+    let out = other_text(&text,way);
+    int_text(&out,&mut t)
+}
+
+// The place of a goal variable, or the number of binders.
+fn binder_at(g: &Sheet, id: u64) -> usize {
+    let n = g.binders.len()/BINDER;
+    for i in 0usize..n { if g.binders[BINDER*i] == id { return i; } }
+    n
+}
+
+fn other_operator(e: &Eval, a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let op = arg(&t,a,0);
+    let x = arg(&t,a,1);
+    let y = arg(&t,a,2);
+    let mut to = op;
+    if op == ob_term::LE || op == ob_term::LT || op == ob_term::GE || op == ob_term::GT {
+        let all = [ob_term::LE, ob_term::LT, ob_term::GE, ob_term::GT, ob_term::EQ, ob_term::NE];
+        to = pick(&mut r,&all);
+    }
+    if op == ob_term::EQ {
+        to = ob_term::NE;
+        if is_number(&e,&t,x) || is_number(&e,&t,y) {
+            let all = [ob_term::LE, ob_term::LT, ob_term::GE, ob_term::NE];
+            to = pick(&mut r,&all);
+        }
+    }
+    if op == ob_term::NE { to = ob_term::EQ; }
+    if op == ob_term::ADD || op == ob_term::SUB {
+        let drop = below(&mut r,2);
+        if drop == 0 { let side = below(&mut r,2); return if side == 0 { x } else { y }; }
+        to = ob_term::ADD;
+        if op == ob_term::ADD { let all = [ob_term::SUB, ob_term::MUL]; to = pick(&mut r,&all); }
+    }
+    if op == ob_term::MUL { let all = [ob_term::ADD, ob_term::DIV]; to = pick(&mut r,&all); }
+    if op == ob_term::DIV { to = ob_term::MOD; }
+    if op == ob_term::MOD { to = ob_term::DIV; }
+    if op == ob_term::AND || op == ob_term::OR {
+        let way = below(&mut r,3);
+        if way == 0 { return x; }
+        if way == 1 { return y; }
+        to = if op == ob_term::AND { ob_term::OR } else { ob_term::AND };
+    }
+    if op == ob_term::IMP {
+        let way = below(&mut r,4);
+        if way == 0 { return y; }
+        if way == 1 { return infix(ob_term::IMP,y,x,&mut t); }
+        to = if way == 2 { ob_term::AND } else { ob_term::IFF };
+    }
+    if op == ob_term::IFF { let all = [ob_term::IMP, ob_term::AND, ob_term::OR]; to = pick(&mut r,&all); }
+    infix(to,x,y,&mut t)
+}
+
+// Whether a pattern binds a name.
+fn binds(t: &Terms, p: u64) -> bool { if kind(&t,p) == ob_term::P_SOME { arg(&t,p,0) != 0 } else { false } }
+
+fn other_match(a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    let n = xs.len()/2;
+    let last = 2*n-1;
+    let wild = leaf(ob_term::P_WILD,&mut t);
+    // A wildcard cannot replace a pattern that binds a name.
+    let names = binds(&t,xs[last]);
+    let way = below(&mut r,3);
+    let first = kind(&t,xs[1]);
+    if way == 0 && !names { xs[last] = wild; return mk(ob_term::MATCH,&xs,&mut t); }
+    if way == 1 && (first == ob_term::P_NONE || first == ob_term::P_CTOR || n > 2) {
+        let mut k = below(&mut r,n);
+        if k == 0 { k = 1; }
+        let mut out: Vec<u64> = vec_new();
+        push(&mut out,xs[0]);
+        for i in 0usize..n {
+            let from = 2*((i+k)%n)+1;
+            push(&mut out,xs[from]);
+            push(&mut out,xs[from+1]);
+        }
+        return mk(ob_term::MATCH,&out,&mut t);
+    }
+    let mut plain: Vec<u64> = vec_new();
+    for i in 0usize..n { if !binds(&t,xs[2*i+1]) { push(&mut plain,i as u64); } }
+    if plain.len() >= 2 {
+        let i = 2*(plain[0] as usize)+2;
+        let j = 2*(plain[plain.len()-1] as usize)+2;
+        return swapped(a,i,j,&mut t);
+    }
+    let mut out: Vec<u64> = vec_new();
+    push(&mut out,xs[0]);
+    for i in 0usize..n {
+        let from = if names { 2*(n-1-i)+1 } else { 2*i+1 };
+        push(&mut out,xs[from]);
+        push(&mut out,xs[from+1]);
+    }
+    if binds(&t,out[last]) { return 0; }
+    out[last] = wild;
+    mk(ob_term::MATCH,&out,&mut t)
+}
+
+// Operand `at` plus or minus one.
+fn moved(a: u64, at: usize, op: u64, t: &mut Terms) -> u64 uses alloc {
+    let one = num(1,&mut t);
+    let h5 = arg(&t,a,at);
+    let x = infix(op,h5,one,&mut t);
+    with(a,at,x,&mut t)
+}
+fn other_head(a: u64, text: &[u8], t: &mut Terms) -> u64 uses alloc { let f = ob_term::cst(&text,&mut t); with(a,0,f,&mut t) }
+
+fn other_call(e: &Eval, a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let role = role_of(&e,&t,a);
+    let n = count(&t,a)-1;
+    let signs = [ob_term::ADD, ob_term::SUB];
+    if role == sg_value::GET && n == 2 { let op = pick(&mut r,&signs); return moved(a,2,op,&mut t); }
+    if role == sg_value::UPDATE && n == 3 {
+        if chance(&mut r,50) { return arg(&t,a,1); }
+        return moved(a,2,ob_term::ADD,&mut t);
+    }
+    if role == sg_value::SUBRANGE && n == 3 {
+        let at = 2+below(&mut r,2);
+        let op = pick(&mut r,&signs);
+        return moved(a,at,op,&mut t);
+    }
+    if role == sg_value::BAND { return other_head(a,b"Makoto.bor",&mut t); }
+    if role == sg_value::BOR { return other_head(a,b"Makoto.band",&mut t); }
+    if role == sg_value::TDIV { return other_head(a,b"Int.tmod",&mut t); }
+    if role == sg_value::TMOD { return other_head(a,b"Int.tdiv",&mut t); }
+    0
+}
+
+// Another term in place of this one, or 0.
+fn alter(e: &Eval, g: &Sheet, a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == ob_term::INT { return other_number(a,&mut r,&mut t); }
+    if k == ob_term::BTRUE { return leaf(ob_term::BFALSE,&mut t); }
+    if k == ob_term::BFALSE { return leaf(ob_term::BTRUE,&mut t); }
+    if k == ob_term::TRUE { return leaf(ob_term::FALSE,&mut t); }
+    if k == ob_term::FALSE { return leaf(ob_term::TRUE,&mut t); }
+    if k == ob_term::NOT || k == ob_term::UPDATE { return arg(&t,a,0); }
+    if k == ob_term::VAR {
+        let id = arg(&t,a,0);
+        let own = binder_at(&g,id);
+        if own == g.binders.len()/BINDER { return 0; }
+        let alike = like(&g,g.binders[BINDER*own+1],id);
+        if alike.len() == 0 { return 0; }
+        let to = pick(&mut r,&alike);
+        return mk1(ob_term::VAR,to,&mut t);
+    }
+    if k == ob_term::INFIX { return other_operator(&e,a,&mut r,&mut t); }
+    if k == ob_term::ITE { return swapped(a,1,2,&mut t); }
+    if k == ob_term::CITE { return swapped(a,2,3,&mut t); }
+    if k == ob_term::MATCH { return other_match(a,&mut r,&mut t); }
+    if k == ob_term::APP { return other_call(&e,a,&mut r,&mut t); }
+    0
+}
+
+// The goal variables of a carrier without one of them.
+fn like(g: &Sheet, c: u64, without: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < g.binders.len() {
+        if g.binders[i+1] == c && g.binders[i] != without { push(&mut out,g.binders[i]); }
+        i += BINDER;
+    }
+    out
+}
+
+fn alter_in(e: &Eval, g: &Sheet, a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    for attempt in 0usize..8 {
+        let n = below(&mut r,term_size(&t,a));
+        let h6 = node_at(&t,a,n);
+        let new = alter(&e,&g,h6,&mut r,&mut t);
+        if new != 0 { return put_at(a,n,new,&mut t); }
+    }
+    a
+}
+
+// ---- Claims about the terms of a goal ----------------------------------------
+
+fn candidates(e: &Eval, t: &Terms, a: u64, out: &mut Vec<u64>) uses alloc {
+    let k = kind(&t,a);
+    if k == ob_term::INFIX {
+        let op = arg(&t,a,0);
+        if op <= ob_term::MOD || op >= ob_term::LT && op <= ob_term::GE { push(&mut out,arg(&t,a,1)); push(&mut out,arg(&t,a,2)); }
+    }
+    // Elements need not be integers. The evaluator then finds no values.
+    if k == ob_term::APP { let role = role_of(&e,&t,a); if role == sg_value::GET || role == sg_value::LEN { push(&mut out,a); } }
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 { candidates(&e,&t,child(&t,a,i),&mut out); i += 1; }
+}
+fn is_outer(g: &Sheet, t: &Terms, a: u64) -> bool {
+    if kind(&t,a) == ob_term::VAR { return binder_at(&g,arg(&t,a,0)) < g.binders.len()/BINDER; }
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 { if !is_outer(&g,&t,child(&t,a,i)) { return false; } i += 1; }
+    true
+}
+
+// A comparison of two integer terms of the goal, or of one with a number. It
+// asks directly what the rules let the checker conclude about these terms.
+fn probe(e: &Eval, g: &Sheet, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let mut terms: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len()/HYP { candidates(&e,&t,g.hyps[HYP*i],&mut terms); }
+    candidates(&e,&t,g.claim,&mut terms);
+    // A term that stands in many places should not hide the others. Only one
+    // without local variables keeps its meaning in the claim.
+    let mut kinds: Vec<u64> = vec_new();
+    for i in 0usize..terms.len() {
+        let a = terms[i];
+        if kinds.len() >= 200 || kind(&t,a) == ob_term::INT { continue; }
+        let mut seen = false;
+        for j in 0usize..kinds.len() { if kinds[j] == a { seen = true; } }
+        if seen { continue; }
+        if is_outer(&g,&t,a) && term_size(&t,a) <= 60 { push(&mut kinds,a); }
+    }
+    if kinds.len() == 0 { return 0; }
+    let x = pick(&mut r,&kinds);
+    let way = below(&mut r,5);
+    let mut y = 0u64;
+    if way < 2 { y = num(0,&mut t); }
+    if way == 2 {
+        let k = below(&mut r,9);
+        if k >= 4 { y = num((k-4) as u64,&mut t); }
+        else { let text = [45u8, 48+((4-k) as u8)]; y = int_text(&text,&mut t); }
+    }
+    if way == 3 { y = pick(&mut r,&kinds); }
+    if way == 4 {
+        let signs = [ob_term::ADD, ob_term::SUB];
+        let op = pick(&mut r,&signs);
+        let from = pick(&mut r,&kinds);
+        let one = num(1,&mut t);
+        y = infix(op,from,one,&mut t);
+    }
+    let all = [ob_term::LE, ob_term::LT, ob_term::GE, ob_term::GT, ob_term::EQ, ob_term::NE];
+    let op = pick(&mut r,&all);
+    infix(op,x,y,&mut t)
+}
+
+// ---- Hidden variables --------------------------------------------------------
+
+fn rename(a: u64, from: u64, to: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) == ob_term::VAR {
+        if arg(&t,a,0) != from { return a; }
+        return mk1(ob_term::VAR,to,&mut t);
+    }
+    let mut out = a;
+    let mut i = 0usize;
+    while child(&t,a,i) != 0 {
+        let x = child(&t,a,i);
+        let y = rename(x,from,to,&mut t);
+        if x != y { let h7 = place(kind(&t,a),count(&t,a),i); out = with(out,h7,y,&mut t); }
+        i += 1;
+    }
+    out
+}
+
+// Give a bound variable the identity of a variable of the goal. The inner one
+// hides the outer one, as in any scoped language. The generator never writes
+// this, but copies of a term share their bound variables, and some rules turn
+// one of them into a variable of the goal.
+fn hide(g: &Sheet, a: u64, r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == ob_term::FORALL || k == ob_term::EXISTS || k == ob_term::LET {
+        let alike = like(&g,arg(&t,a,1),0);
+        if alike.len() == 0 { return 0; }
+        let to = pick(&mut r,&alike);
+        let at = count(&t,a)-1;
+        let h8 = arg(&t,a,at);
+        let h9 = arg(&t,a,0);
+        let body = rename(h8,h9,to,&mut t);
+        let out = with(a,at,body,&mut t);
+        return with(out,0,to,&mut t);
+    }
+    if k != ob_term::MATCH { return 0; }
+    let s = arg(&t,a,0);
+    if kind(&t,s) != ob_term::VAR { return 0; }
+    let own = binder_at(&g,arg(&t,s,0));
+    if own == g.binders.len()/BINDER { return 0; }
+    let c = g.binders[BINDER*own+1];
+    if kind(&t,c) != ob_term::OPTION_C { return 0; }
+    let alike = like(&g,arg(&t,c,0),0);
+    if alike.len() == 0 { return 0; }
+    let to = pick(&mut r,&alike);
+    let mut i = 1usize;
+    while i+1 < count(&t,a) {
+        let p = arg(&t,a,i);
+        if binds(&t,p) {
+            let h10 = arg(&t,a,i+1);
+            let h11 = arg(&t,p,0)-1;
+            let body = rename(h10,h11,to,&mut t);
+            let out = with(a,i+1,body,&mut t);
+            let pattern = mk1(ob_term::P_SOME,to+1,&mut t);
+            return with(out,i,pattern,&mut t);
+        }
+        i += 2;
+    }
+    0
+}
+
+// ---- A changed goal ----------------------------------------------------------
+
+fn hide_one(s: &mut Sheet, g: &Sheet, r: &mut Random, t: &mut Terms) uses alloc {
+    let n = s.hyps.len()/HYP;
+    for attempt in 0usize..60 {
+        let i = below(&mut r,n+1);
+        let a = if i == n { s.claim } else { s.hyps[HYP*i] };
+        let at = below(&mut r,term_size(&t,a));
+        let h12 = node_at(&t,a,at);
+        let new = hide(&g,h12,&mut r,&mut t);
+        if new == 0 { continue; }
+        let whole = put_at(a,at,new,&mut t);
+        if i == n { s.claim = whole; } else { s.hyps[HYP*i] = whole; }
+        return;
+    }
+}
+
+pub fn change(e: &Eval, g: &Sheet, hides: bool, r: &mut Random, t: &mut Terms) -> Sheet uses alloc {
+    let mut s = copy_sheet(&g);
+    let n = s.hyps.len()/HYP;
+    if hides { hide_one(&mut s,&g,&mut r,&mut t); }
+    let way = below(&mut r,12);
+    if way == 0 && n > 0 {
+        let i = HYP*below(&mut r,n);
+        let term = vec_remove(&mut s.hyps,i);
+        let origin = vec_remove(&mut s.hyps,i);
+    }
+    // The claim becomes a changed copy of a hypothesis. Both use the same
+    // bound names.
+    if (way == 1 || way == 2) && n > 0 { let i = below(&mut r,n); s.claim = s.hyps[HYP*i]; }
+    if way == 3 && n > 0 {
+        let i = below(&mut r,n);
+        let all = [ob_term::IMP, ob_term::OR, ob_term::AND];
+        let op = pick(&mut r,&all);
+        s.claim = infix(op,s.hyps[HYP*i],s.claim,&mut t);
+    }
+    if way == 4 && n > 0 {
+        let i = below(&mut r,n);
+        let extra = alter_in(&e,&g,s.claim,&mut r,&mut t);
+        let origin = s.hyps[HYP*i+1];
+        push(&mut s.hyps,extra);
+        push(&mut s.hyps,origin);
+    }
+    if way == 5 { s.claim = ob_term::not(s.claim,&mut t); }
+    if way >= 6 && way <= 8 {
+        let claim = probe(&e,&g,&mut r,&mut t);
+        if claim != 0 { s.claim = claim; return s; }
+    }
+    let times = 1+below(&mut r,3);
+    for k in 0usize..times {
+        let m = s.hyps.len()/HYP;
+        let mut other = false;
+        if m > 0 { other = chance(&mut r,35); }
+        if other {
+            let i = below(&mut r,m);
+            s.hyps[HYP*i] = alter_in(&e,&g,s.hyps[HYP*i],&mut r,&mut t);
+        } else { s.claim = alter_in(&e,&g,s.claim,&mut r,&mut t); }
+    }
+    s
+}

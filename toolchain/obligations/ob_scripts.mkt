@@ -1,0 +1,552 @@
+// Proof scripts in files proofs/MODULE/ITEM.proof (appendix A2 section 7).
+//
+// A script is text that nothing here interprets. It is found by the identity
+// of its obligation and is stale when the digest of the goal has changed.
+use std::byte_index::Key;
+use std::bytes::equal;
+use ob_class::CLASSES;
+use ob_class::class_name;
+use ob_term::cat;
+use ob_term::cat_number;
+
+// The parts of an identity as positions in its text.
+#[derive(Copy)]
+pub struct Identity { pub good: bool, pub module_end: usize, pub item_end: usize, pub declared: bool, pub site: u64, pub class: u64, pub n: u64 }
+
+fn is_letter(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn is_name(s: &[u8]) -> bool {
+    if s.len() == 0 || !is_letter(s[0]) { return false; }
+    for i in 0usize..s.len() { if !is_letter(s[i]) && !is_digit(s[i]) { return false; } }
+    true
+}
+// A decimal number without a leading zero that fits 32 bits.
+fn small_number(s: &[u8]) -> Option<u64> {
+    if s.len() == 0 || s.len() > 10 || (s.len() > 1 && s[0] == 48) { return None; }
+    let mut n = 0u64;
+    for i in 0usize..s.len() { if !is_digit(s[i]) { return None; } n = n*10+((s[i]-48) as u64); }
+    if n > 4294967295 { return None; }
+    Some(n)
+}
+fn begins(s: &[u8], head: &[u8]) -> bool { s.len() >= head.len() && equal(&s[0..head.len()],&head) }
+fn is_item(s: &[u8]) -> bool {
+    if is_name(&s) { return true; }
+    if !begins(&s,b"@example") || s.len() == 8 || s[8] == 48 { return false; }
+    for i in 8usize..s.len() { if !is_digit(s[i]) { return false; } }
+    true
+}
+// The first position of a byte from `from`, or the length.
+fn position(s: &[u8], c: u8, from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != c { i += 1; }
+    i
+}
+
+fn read_identity(s: &[u8]) -> Option<Identity> uses alloc {
+    let hash = position(&s,35,0);
+    if hash == s.len() { return None; }
+    let mut m = 0usize;
+    while m+1 < hash && (s[m] != 58 || s[m+1] != 58) { m += 1; }
+    if m+1 >= hash || !is_name(&s[0..m]) || !is_item(&s[m+2..hash]) { return None; }
+    let a = position(&s,46,hash+1);
+    if a == s.len() { return None; }
+    let b = position(&s,46,a+1);
+    if b == s.len() || position(&s,46,b+1) != s.len() { return None; }
+    let declared = equal(&s[hash+1..a],b"d");
+    let mut site = 0u64;
+    if !declared {
+        if a == hash+1 || s[hash+1] != 115 { return None; }
+        site = small_number(&s[hash+2..a])?;
+    }
+    let n = small_number(&s[b+1..s.len()])?;
+    if n == 0 { return None; }
+    for k in 0u64..CLASSES {
+        let mut own: Vec<u8> = vec_new();
+        class_name(k,&mut own);
+        if equal(&own,&s[a+1..b]) { return Some(Identity { good: true, module_end: m, item_end: hash, declared: declared, site: site, class: k, n: n }); }
+    }
+    None
+}
+pub fn parse_id(s: &[u8]) -> Identity uses alloc {
+    match read_identity(&s) { Some(v) => v, None => Identity { good: false, module_end: 0, item_end: 0, declared: false, site: 0, class: 0, n: 0 }, }
+}
+
+// ---- Scripts ----------------------------------------------------------------------
+
+// CRLF becomes LF.
+fn unix_text(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] != 13 || i+1 == s.len() || s[i+1] != 10 { continue; }
+        cat(&mut out,&s[from..i]);
+        from = i+1;
+    }
+    cat(&mut out,&s[from..s.len()]);
+    out
+}
+// The end without the last lines that have only spaces and tabs, and
+// without the last line feed.
+fn script_end(s: &[u8]) -> usize {
+    let mut end = s.len();
+    while true {
+        let mut i = end;
+        while i > 0 && (s[i-1] == 32 || s[i-1] == 9) { i -= 1; }
+        if i == 0 { return 0; }
+        if s[i-1] != 10 { return end; }
+        end = i-1;
+    }
+    end
+}
+pub fn normalize(s: &[u8]) -> Vec<u8> uses alloc {
+    let text = unix_text(&s);
+    let mut out: Vec<u8> = vec_new();
+    let end = script_end(&text);
+    cat(&mut out,&text[0..end]);
+    out
+}
+
+// ---- Files ------------------------------------------------------------------------
+
+pub struct Store {
+    // Paths, identities, digests and scripts, all as positions in `text`.
+    pub text: Vec<u8>,
+    // For each file its path and its module and item with "::" between them.
+    pub files: Vec<usize>,
+    // For each entry the file, the identity, the digits of the digest, the
+    // script and the line of the header.
+    pub entries: Vec<usize>,
+    pub errors: Vec<u8>,
+}
+pub const FILE: usize = 4;
+pub const ENTRY: usize = 7;
+pub const E_ID: usize = 1;
+pub const E_DIGEST: usize = 3;
+pub const E_SCRIPT: usize = 4;
+pub const E_LINE: usize = 6;
+
+pub fn new_store() -> Store uses alloc { let s = Store { text: vec_new(), files: vec_new(), entries: vec_new(), errors: vec_new() }; s }
+
+fn put(v: &mut Vec<usize>, x: usize) uses alloc { let ok = vec_try_reserve(&mut v,1); assert ok; vec_push(&mut v,x); }
+fn keep(s: &mut Store, part: &[u8], v: &mut Vec<usize>) uses alloc {
+    put(&mut v,s.text.len());
+    cat(&mut s.text,&part);
+    put(&mut v,s.text.len());
+}
+fn mistake(s: &mut Store, code: &[u8], path: &[u8], line: usize, message: &[u8]) uses alloc {
+    cat(&mut s.errors,&code);
+    cat(&mut s.errors,b" ");
+    cat(&mut s.errors,&path);
+    cat(&mut s.errors,b":");
+    cat_number(&mut s.errors,line as u64);
+    cat(&mut s.errors,b": ");
+    cat(&mut s.errors,&message);
+    cat(&mut s.errors,b"\n");
+}
+
+// The end of the identity in `-- @goal ID sha256:DIGITS`, or 0. The parts
+// have exactly one space between them.
+fn header(line: &[u8]) -> usize uses alloc {
+    if !begins(&line,b"-- @goal ") { return 0; }
+    let end = position(&line,32,9);
+    if end == 9 || line.len() != end+72 || !equal(&line[end+1..end+8],b"sha256:") { return 0; }
+    for i in end+8..line.len() { let c = line[i]; if !is_digit(c) && (c < 97 || c > 102) { return 0; } }
+    if !parse_id(&line[9..end]).good { return 0; }
+    end
+}
+
+fn blank(line: &[u8]) -> bool {
+    for i in 0usize..line.len() { if line[i] != 32 && line[i] != 9 { return false; } }
+    true
+}
+
+// Read one file. Every mistake is added to the errors: U0106 for the path,
+// U0101 for a header and U0102 for text before the first header.
+pub fn parse_file(s: &mut Store, path: &[u8], source: &[u8]) -> bool uses alloc {
+    let before = s.errors.len();
+    let slash = position(&path,47,7);
+    let mut named = begins(&path,b"proofs/") && slash < path.len() && path.len() > slash+7;
+    if named { named = equal(&path[path.len()-6..path.len()],b".proof") && is_name(&path[7..slash]) && is_item(&path[slash+1..path.len()-6]); }
+    if !named { mistake(&mut s,b"U0106",&path,0,b"a proof-script file must be named `proofs/<module>/<item>.proof`"); return false; }
+    let file = s.files.len()/FILE;
+    let mut row: Vec<usize> = vec_new();
+    keep(&mut s,&path,&mut row);
+    let mut owner: Vec<u8> = vec_new();
+    cat(&mut owner,&path[7..slash]);
+    cat(&mut owner,b"::");
+    cat(&mut owner,&path[slash+1..path.len()-6]);
+    keep(&mut s,&owner,&mut row);
+    for i in 0usize..row.len() { put(&mut s.files,row[i]); }
+    let text = unix_text(&source);
+    let mut at = 0usize;
+    let mut line = 0usize;
+    // The start of the current script, when there is one.
+    let mut open = false;
+    let mut from = 0usize;
+    while at <= text.len() {
+        let end = position(&text,10,at);
+        line += 1;
+        if begins(&text[at..end],b"-- @goal") {
+            let id_end = header(&text[at..end]);
+            if id_end == 0 { mistake(&mut s,b"U0101",&path,line,b"malformed header: expected `-- @goal <obligation id> sha256:<64 hex digits>`"); }
+            else {
+                if open { close(&mut s,&text[from..at-1]); }
+                open = true;
+                from = if end < text.len() { end+1 } else { end };
+                let mut entry: Vec<usize> = vec_new();
+                put(&mut entry,file);
+                keep(&mut s,&text[at+9..at+id_end],&mut entry);
+                put(&mut entry,s.text.len());
+                cat(&mut s.text,&text[at+id_end+8..end]);
+                for i in 0usize..entry.len() { put(&mut s.entries,entry[i]); }
+                put(&mut s.entries,0);
+                put(&mut s.entries,0);
+                put(&mut s.entries,line);
+            }
+        } else if !open && !blank(&text[at..end]) && !begins(&text[at..end],b"--") {
+            mistake(&mut s,b"U0102",&path,line,b"only blank lines and `--` comments may precede the first header");
+        }
+        at = end+1;
+    }
+    if open { close(&mut s,&text[from..text.len()]); }
+    s.errors.len() == before
+}
+fn close(s: &mut Store, script: &[u8]) uses alloc {
+    let at = s.entries.len()-ENTRY;
+    let end = script_end(&script);
+    s.entries[at+E_SCRIPT] = s.text.len();
+    cat(&mut s.text,&script[0..end]);
+    s.entries[at+E_SCRIPT+1] = s.text.len();
+}
+
+// ---- Scripts and goals ------------------------------------------------------------
+
+// The goals of a package: a line `ID DIGITS` for each obligation.
+pub struct Goals { text: Vec<u8>, keys: Vec<Key> }
+
+pub fn goals(lines: &[u8]) -> Option<Goals> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    cat(&mut text,&lines);
+    let mut at = 0usize;
+    while at < text.len() {
+        let end = position(&text,32,at);
+        let stop = position(&text,10,at);
+        if end >= stop || stop != end+65 || stop == text.len() { return None; }
+        if !vec_try_reserve(&mut keys,1) { return None; }
+        vec_push(&mut keys,Key { start: at, end: end, value: end+1 });
+        at = stop+1;
+    }
+    if !std::byte_index::sort_unique(&text,&mut keys) { return None; }
+    let g = Goals { text: text, keys: keys };
+    Some(g)
+}
+// The position of the digest of a goal.
+fn goal(g: &Goals, id: &[u8]) -> Option<usize> { std::byte_index::lookup(&g.text,&g.keys,&id) }
+
+// The entry of an obligation, or the number of entries.
+pub fn lookup(s: &Store, id: &[u8]) -> usize {
+    let n = s.entries.len()/ENTRY;
+    for i in 0usize..n { let e = ENTRY*i; if equal(&s.text[s.entries[e+E_ID]..s.entries[e+E_ID+1]],&id) { return i; } }
+    n
+}
+
+// Report a second entry (U0103), an entry without an obligation (U0104) and
+// an entry in the file of another item (U0105).
+pub fn check(s: &mut Store, g: &Goals) -> bool uses alloc {
+    let before = s.errors.len();
+    let n = s.entries.len()/ENTRY;
+    let mut counted: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let e = ENTRY*i;
+        let mut id: Vec<u8> = vec_new();
+        cat(&mut id,&s.text[s.entries[e+E_ID]..s.entries[e+E_ID+1]]);
+        let f = FILE*s.entries[e];
+        let mut path: Vec<u8> = vec_new();
+        cat(&mut path,&s.text[s.files[f]..s.files[f+1]]);
+        let mut owner: Vec<u8> = vec_new();
+        cat(&mut owner,&s.text[s.files[f+2]..s.files[f+3]]);
+        let line = s.entries[e+E_LINE];
+        let mut m: Vec<u8> = vec_new();
+        let mut first = n;
+        for k in 0usize..counted.len() {
+            let c = ENTRY*counted[k];
+            if first == n && equal(&s.text[s.entries[c+E_ID]..s.entries[c+E_ID+1]],&id) { first = counted[k]; }
+        }
+        if first < n {
+            let c = ENTRY*first;
+            let other = FILE*s.entries[c];
+            cat(&mut m,b"a second entry for `");
+            cat(&mut m,&id);
+            cat(&mut m,b"` (the first is ");
+            cat(&mut m,&s.text[s.files[other]..s.files[other+1]]);
+            cat(&mut m,b":");
+            cat_number(&mut m,s.entries[c+E_LINE] as u64);
+            cat(&mut m,b")");
+            mistake(&mut s,b"U0103",&path,line,&m);
+            continue;
+        }
+        let known = goal(&g,&id);
+        let mut found = false;
+        match known { Some(at) => { found = true; }, None => {}, }
+        cat(&mut m,b"`");
+        cat(&mut m,&id);
+        if !found {
+            cat(&mut m,b"` is not an obligation of this package");
+            mistake(&mut s,b"U0104",&path,line,&m);
+            continue;
+        }
+        if id.len() <= owner.len() || !begins(&id,&owner) || id[owner.len()] != 35 {
+            cat(&mut m,b"` does not belong to `");
+            cat(&mut m,&owner);
+            cat(&mut m,b"`");
+            mistake(&mut s,b"U0105",&path,line,&m);
+            continue;
+        }
+        put(&mut counted,i);
+    }
+    s.errors.len() == before
+}
+
+// Whether the goal is the one that the script was written for.
+pub const MISSING: u64 = 0;
+pub const CURRENT: u64 = 1;
+pub const STALE: u64 = 2;
+pub fn state(s: &Store, g: &Goals, i: usize) -> u64 {
+    if i >= s.entries.len()/ENTRY { return MISSING; }
+    let e = ENTRY*i;
+    match goal(&g,&s.text[s.entries[e+E_ID]..s.entries[e+E_ID+1]]) {
+        Some(at) => if equal(&g.text[at..at+64],&s.text[s.entries[e+E_DIGEST]..s.entries[e+E_DIGEST]+64]) { CURRENT } else { STALE },
+        None => MISSING,
+    }
+}
+
+// ---- Writing ----------------------------------------------------------------------
+
+// Add one entry to a file, after an empty line unless it is the first.
+pub fn write_entry(out: &mut Vec<u8>, id: &[u8], digits: &[u8], script: &[u8]) uses alloc {
+    if out.len() > 0 { cat(&mut out,b"\n"); }
+    cat(&mut out,b"-- @goal ");
+    cat(&mut out,&id);
+    cat(&mut out,b" sha256:");
+    cat(&mut out,&digits);
+    cat(&mut out,b"\n");
+    let text = normalize(&script);
+    if text.len() > 0 { cat(&mut out,&text); cat(&mut out,b"\n"); }
+}
+
+// Change the digest in the header of one entry and no other byte. None when
+// the file has no such header.
+pub fn rewrite_digest(source: &[u8], id: &[u8], digits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    while at < source.len() {
+        let end = position(&source,10,at);
+        let stop = if end > at && source[end-1] == 13 { end-1 } else { end };
+        let id_end = header(&source[at..stop]);
+        if id_end != 0 && equal(&source[at+9..at+id_end],&id) {
+            let mut out: Vec<u8> = vec_new();
+            cat(&mut out,&source[0..at+id_end+8]);
+            cat(&mut out,&digits);
+            cat(&mut out,&source[stop..source.len()]);
+            return Some(out);
+        }
+        at = end+1;
+    }
+    None
+}
+
+// The elaboration wrapper of goal `n` (appendix A1 section 8.7).
+pub fn wrapper(n: u64, script: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"import Makoto.Proof.Auto\nimport MakotoPkg.Defs\nimport MakotoPkg.Goals\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G");
+    cat_number(&mut out,n);
+    cat(&mut out,b" := by\n  unfold MakotoPkg.Goals.G");
+    cat_number(&mut out,n);
+    cat(&mut out,b"\n");
+    let text = normalize(&script);
+    let mut at = 0usize;
+    while at <= text.len() {
+        let end = position(&text,10,at);
+        if end > at { cat(&mut out,b"  "); }
+        cat(&mut out,&text[at..end]);
+        cat(&mut out,b"\n");
+        at = end+1;
+    }
+    out
+}
+
+// ---- Tests ------------------------------------------------------------------------
+
+fn sixty_four(digit: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let one = [digit];
+    for i in 0usize..64 { cat(&mut out,&one); }
+    out
+}
+
+#[test]
+fn normal_test() uses alloc {
+    let v1 = normalize(b"a\r\nb\r\n");
+    assert equal(&v1,b"a\nb");
+    let v2 = normalize(b"a\n \t\n\n");
+    assert equal(&v2,b"a");
+    let v3 = normalize(b"  a\n\n  b\n");
+    assert equal(&v3,b"  a\n\n  b");
+    let none = normalize(b"");
+    assert none.len() == 0;
+}
+
+fn refused(path: &[u8], source: &[u8], code: &[u8]) -> bool uses alloc {
+    let mut s = new_store();
+    if parse_file(&mut s,&path,&source) { return code.len() == 0; }
+    begins(&s.errors,&code)
+}
+fn with_digest(head: &[u8], tail: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&head);
+    cat(&mut out,b"sha256:");
+    let zeros = sixty_four(48);
+    cat(&mut out,&zeros);
+    cat(&mut out,&tail);
+    out
+}
+
+#[test]
+fn malformed_test() uses alloc {
+    assert refused(b"proofs/main/x.proof",b"intros\n",b"U0102");
+    assert refused(b"proofs/main/x.proof",b"-- @goal main::x#s0.bounds.1\n",b"U0101");
+    let two = with_digest(b"-- @goal main::x#s0.bounds.1  ",b"\n");
+    assert refused(b"proofs/main/x.proof",&two,b"U0101");
+    let early = with_digest(b"-- @goal  main::x#s0.bounds.1 ",b"\n");
+    assert refused(b"proofs/main/x.proof",&early,b"U0101");
+    let class = with_digest(b"-- @goal main::x#s0.bogus.1 ",b"\n");
+    assert refused(b"proofs/main/x.proof",&class,b"U0101");
+    let number = with_digest(b"-- @goal main::x#s0.bounds.0 ",b"\n");
+    assert refused(b"proofs/main/x.proof",&number,b"U0101");
+    let loud = with_digest(b"-- @goal main::x#s0.bounds.1 SHA256:0",b"\n");
+    assert refused(b"proofs/main/x.proof",&loud,b"U0101");
+    let second = with_digest(b"-- @goal main::x#s0.bounds.1 ",b"\nx\n-- @goalx\n");
+    assert refused(b"proofs/main/x.proof",&second,b"U0101");
+    assert refused(b"proofs/x.proof",b"",b"U0106");
+    assert refused(b"proofs/main/x.lean",b"",b"U0106");
+    assert refused(b"proofs/main/../x.proof",b"",b"U0106");
+    assert refused(b"proofs/main/@example2.proof",b"-- c\n\n",b"");
+}
+
+fn named(s: &[u8]) -> bool uses alloc { let v = parse_id(&s); v.good }
+#[test]
+fn identity_test() uses alloc {
+    let a = parse_id(b"main::f#s12.overflow.3");
+    assert a.good && a.module_end == 4 && a.item_end == 7 && !a.declared && a.site == 12 && a.n == 3;
+    let b = parse_id(b"main::@example2#d.example.1");
+    assert b.good && b.declared && b.n == 1;
+    assert !named(b"main::f#s.overflow.1") && !named(b"main::f#s01.overflow.1") && !named(b"main::f#x1.overflow.1");
+    assert !named(b"f#s1.overflow.1") && !named(b"main::f#s1.overflow") && !named(b"main::f-g#s1.bounds.1");
+}
+
+#[test]
+fn store_test() uses alloc {
+    let ones = sixty_four(49);
+    let zeros = sixty_four(48);
+    let mut lines: Vec<u8> = vec_new();
+    cat(&mut lines,b"main::g#s3.bounds.1 ");
+    cat(&mut lines,&ones);
+    cat(&mut lines,b"\nmain::g#d.spec_wf.1 ");
+    cat(&mut lines,&ones);
+    cat(&mut lines,b"\n");
+    let known = goals(&lines);
+    match known {
+        Some(g) => {
+            let mut text: Vec<u8> = vec_new();
+            write_entry(&mut text,b"main::g#s3.bounds.1",&ones,b"intros\nomega\n\n");
+            write_entry(&mut text,b"main::g#d.spec_wf.1",&zeros,b"exact trivial");
+            let mut s = new_store();
+            assert parse_file(&mut s,b"proofs/main/g.proof",&text) && check(&mut s,&g);
+            assert s.entries.len() == 2*ENTRY && s.entries[E_LINE] == 1 && s.entries[ENTRY+E_LINE] == 5;
+            assert equal(&s.text[s.entries[E_SCRIPT]..s.entries[E_SCRIPT+1]],b"intros\nomega");
+            assert equal(&s.text[s.entries[ENTRY+E_SCRIPT]..s.entries[ENTRY+E_SCRIPT+1]],b"exact trivial");
+            assert state(&s,&g,0) == CURRENT && state(&s,&g,1) == STALE && lookup(&s,b"main::g#s5.postcondition.1") == 2;
+            let changed = rewrite_digest(&text,b"main::g#d.spec_wf.1",&ones);
+            match changed {
+                Some(fixed) => {
+                    let mut again = new_store();
+                    assert fixed.len() == text.len() && parse_file(&mut again,b"proofs/main/g.proof",&fixed) && state(&again,&g,1) == CURRENT;
+                },
+                None => { assert false; },
+            }
+            // The same text in the file of another item, twice, and with an
+            // identity that the package does not have.
+            let mut other = new_store();
+            assert parse_file(&mut other,b"proofs/main/main.proof",&text) && !check(&mut other,&g) && begins(&other.errors,b"U0105");
+            let mut double = new_store();
+            assert parse_file(&mut double,b"proofs/main/g.proof",&text) && parse_file(&mut double,b"proofs/main/g.proof",&text);
+            assert !check(&mut double,&g) && begins(&double.errors,b"U0103");
+            let mut orphan: Vec<u8> = vec_new();
+            write_entry(&mut orphan,b"main::g#s9.bounds.1",&ones,b"omega");
+            let mut lost = new_store();
+            assert parse_file(&mut lost,b"proofs/main/g.proof",&orphan) && !check(&mut lost,&g) && begins(&lost.errors,b"U0104");
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn wrapper_test() uses alloc {
+    let v4 = wrapper(7,b"intro h\n\nomega\n");
+    assert equal(&v4,b"import Makoto.Proof.Auto\nimport MakotoPkg.Defs\nimport MakotoPkg.Goals\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G7 := by\n  unfold MakotoPkg.Goals.G7\n  intro h\n\n  omega\n");
+}
+
+// The digests of the goals of report/src/main.mkt before and after `<` in its
+// second assertion became `<=`, from the reference. The file has CRLF line
+// ends and a comment that holds the old digest.
+#[test]
+fn edited_test() uses alloc {
+    let first = b"187a4330c77b5455288a33967e88f6f154d30eab523716f82dbfb1bac7926106";
+    let before = b"c590355dbcc034f39c8901db7a7a2770af67124a30c48d750d2205f1f71818cd";
+    let after = b"a05d7ccd2c5c170c18f6910b049808c839e64c59f5eafcee9cf77d979bdc034d";
+    let mut lines: Vec<u8> = vec_new();
+    cat(&mut lines,b"main::check#s1.assert.1 ");
+    cat(&mut lines,&first);
+    cat(&mut lines,b"\nmain::check#s2.assert.1 ");
+    cat(&mut lines,&after);
+    cat(&mut lines,b"\n");
+    let mut plain: Vec<u8> = vec_new();
+    write_entry(&mut plain,b"main::check#s1.assert.1",&first,b"intros\nomega");
+    write_entry(&mut plain,b"main::check#s2.assert.1",&before,b"intros\nunfold MakotoPkg.m_main.sf_previous\nomega");
+    let mut text: Vec<u8> = vec_new();
+    cat(&mut text,b"-- Previous digest sha256:");
+    cat(&mut text,&before);
+    cat(&mut text,b"\r\n");
+    for i in 0usize..plain.len() {
+        if plain[i] == 10 { cat(&mut text,b"\r"); }
+        cat(&mut text,&plain[i..i+1]);
+    }
+    let known = goals(&lines);
+    match known {
+        Some(g) => {
+            let mut s = new_store();
+            assert parse_file(&mut s,b"proofs/main/check.proof",&text) && check(&mut s,&g);
+            assert state(&s,&g,0) == CURRENT && state(&s,&g,1) == STALE;
+            let absent = rewrite_digest(&text,b"missing",&after);
+            match absent { Some(_) => { assert false; }, None => {}, }
+            let changed = rewrite_digest(&text,b"main::check#s2.assert.1",&after);
+            match changed {
+                Some(fixed) => {
+                    // Only the second digest of the text changed.
+                    assert fixed.len() == text.len();
+                    let mut last = 0usize;
+                    let mut start = text.len();
+                    for i in 0usize..text.len() { if fixed[i] != text[i] { last = i+1; if start == text.len() { start = i; } } }
+                    assert start > 100 && last <= start+64 && begins(&text[start..text.len()],&before) && begins(&fixed[start..fixed.len()],&after);
+                    let mut again = new_store();
+                    assert parse_file(&mut again,b"proofs/main/check.proof",&fixed) && check(&mut again,&g);
+                    assert state(&again,&g,0) == CURRENT && state(&again,&g,1) == CURRENT;
+                    let e = ENTRY+E_SCRIPT;
+                    assert equal(&s.text[s.entries[e]..s.entries[e+1]],&again.text[again.entries[e]..again.entries[e+1]]);
+                },
+                None => { assert false; },
+            }
+        },
+        None => { assert false; },
+    }
+}

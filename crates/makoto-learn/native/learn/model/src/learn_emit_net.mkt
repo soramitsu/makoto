@@ -1,0 +1,416 @@
+use learn_emit_sum::{fitting, linear, named, paste, plus_scaled, product, unsafe_model};
+use learn_failure::{cloned, join, put};
+use learn_model_int::{checked_mul, checked_neg, max, min};
+
+/// `r`, with `None` for a part that has no safe lowering.
+fn tried(r: Result<Sum, Failure>) -> Result<Option<Sum>, Failure> {
+    match r {
+        Ok(s) => Ok(Some(s)),
+        Err(e) => {
+            if e.kind == Error::Domain {
+                return Ok(None);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The range of the positive part of a value.
+fn rectified(r: Bounds) -> Bounds {
+    Bounds { min: max(r.min, 0), max: max(r.max, 0) }
+}
+
+/// Bind `{prefix}h{i}` to a unit and add its weighted positive part.
+fn add_unit(
+    sum: &mut Sum,
+    unit: &(Linear, i64),
+    i: usize,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let h = linear(&unit.0, &features, &inputs)?;
+    let name = named(&prefix, "h", i)?;
+    statements.text("let ");
+    statements.text(&name);
+    statements.text(" = ");
+    paste(&mut statements, &h.text);
+    statements.text(";\n");
+    let mut ramp = Buffer::new();
+    ramp.text("(if ");
+    ramp.text(&name);
+    ramp.text(" > 0 { ");
+    ramp.text(&name);
+    ramp.text(" } else { 0i64 })");
+    if ramp.full {
+        sum.text.full = true;
+    }
+    sum.cost = sum.cost +% h.cost +% 2;
+    product(&mut sum, &ramp.data, rectified(h.range), unit.1)
+}
+
+pub fn relu(
+    form: &Linear,
+    hidden: &[(Linear, i64)],
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<Sum, Failure> {
+    if form.weights.len() != inputs.len() {
+        return Err(unsafe_model());
+    }
+    let mut sum = linear(&form, &features, &inputs)?;
+    let mut code = Buffer::new();
+    for i in 0..hidden.len() {
+        add_unit(&mut sum, &hidden[i], i, &features, &inputs, &prefix, &mut code)?;
+    }
+    // Keep the original lowering if a combined coefficient
+    // or a regrouped intermediate may exceed i64.
+    if hidden.len() == 1 {
+        let folded = tried(piecewise(&form, &hidden[0].0, hidden[0].1, &features, &inputs))?;
+        match folded {
+            Some(f) => {
+                return Ok(f);
+            }
+            None => {}
+        }
+    }
+    paste(&mut statements, &code);
+    Ok(sum)
+}
+
+/// The positive part of every coefficient of `sign * unit`.
+fn part(unit: &Linear, sign: i64, features: &[Vec<u8>], inputs: &[Bounds]) -> Result<Sum, Failure>
+    uses alloc
+{
+    let bias = fitting(checked_mul(unit.bias, sign))?;
+    let mut weights: Vec<i64> = vec_new();
+    for i in 0..unit.weights.len() {
+        let w = fitting(checked_mul(unit.weights[i], sign))?;
+        put(&mut weights, max(w, 0))?;
+    }
+    let half = Linear { bias: max(bias, 0), weights: weights };
+    linear(&half, &features, &inputs)
+}
+
+/// Whether `b` is `-a` without overflow.
+fn negated(a: i64, b: i64) -> bool {
+    match checked_neg(a) {
+        Some(n) => n == b,
+        None => false,
+    }
+}
+
+fn opposite(a: &Linear, b: &Linear) -> bool {
+    if !negated(a.bias, b.bias) || a.weights.len() != b.weights.len() {
+        return false;
+    }
+    for i in 0..a.weights.len() {
+        if !negated(a.weights[i], b.weights[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The range of the greater of two values, or of the smaller.
+fn envelope(a: Bounds, b: Bounds, greater: bool) -> Bounds {
+    if greater {
+        Bounds { min: max(a.min, b.min), max: max(a.max, b.max) }
+    } else {
+        Bounds { min: min(a.min, b.min), max: min(a.max, b.max) }
+    }
+}
+
+/// The range of a value and its negation joined by `envelope`, which is on one side of zero.
+fn one_sided(r: Bounds, greater: bool) -> Bounds {
+    if greater {
+        Bounds { min: max(r.min, 0), max: r.max }
+    } else {
+        Bounds { min: r.min, max: min(r.max, 0) }
+    }
+}
+
+// Fold a single rectifier into two affine branches. The active
+// branch is L + wH. Testing H >= 0 avoids evaluating both branches,
+// and the resulting envelope often removes both saturating clamps.
+fn piecewise(
+    form: &Linear,
+    unit: &Linear,
+    weight: i64,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+) -> Result<Sum, Failure>
+    uses alloc
+{
+    let active = plus_scaled(&form, &unit, weight)?;
+    let a = linear(&active, &features, &inputs)?;
+    let b = linear(&form, &features, &inputs)?;
+    // Compare the positive and negative parts directly so a simple
+    // comparison of two coordinates stays a comparison after lowering.
+    let left = part(&unit, 1, &features, &inputs)?;
+    let right = part(&unit, -1, &features, &inputs)?;
+    // For w >= 0 the result is max(a,b); for w < 0 it is min(a,b).
+    let greater = weight >= 0;
+    let mut range = envelope(a.range, b.range, greater);
+    if opposite(&form, &active) {
+        range = one_sided(range, greater);
+    }
+    let mut text = Buffer::new();
+    text.text("(");
+    comparison(&mut text, &left.text, true, &right.text, &a.text, &b.text);
+    text.text(")");
+    let branch: usize = if a.cost > b.cost { a.cost } else { b.cost };
+    Ok(Sum { text: text, range: range, cost: left.cost +% right.cost +% branch +% 3 })
+}
+
+/// `if {left} >= {right} { {a} } else { {b} }`, or with `<=`.
+fn comparison(
+    out: &mut Buffer,
+    left: &Buffer,
+    greater: bool,
+    right: &Buffer,
+    a: &Buffer,
+    b: &Buffer,
+)
+    uses alloc
+{
+    out.text("if ");
+    paste(&mut out, &left);
+    out.text(" ");
+    out.byte(if greater { 62 } else { 60 });
+    out.text("= ");
+    paste(&mut out, &right);
+    out.text(" { ");
+    paste(&mut out, &a);
+    out.text(" } else { ");
+    paste(&mut out, &b);
+    out.text(" }");
+}
+
+/// Names and ranges of the inputs and of the units bound so far.
+struct Scope {
+    names: Vec<Vec<u8>>,
+    ranges: Vec<Bounds>,
+    cost: usize,
+}
+
+fn scope(features: &[Vec<u8>], inputs: &[Bounds]) -> Result<Scope, Failure>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..features.len() {
+        put(&mut names, cloned(&features[i])?)?;
+    }
+    let mut ranges: Vec<Bounds> = vec_new();
+    join(&mut ranges, &inputs)?;
+    Ok(Scope { names: names, ranges: ranges, cost: 0 })
+}
+
+/// Bind `{prefix}h{i}` to the positive part of a unit, and `{prefix}z{i}` to the unit first when
+/// its sign is unknown.
+fn bind_unit(out: &mut Buffer, sum: &Sum, name: &[u8], raw: &[u8], cost: usize) -> usize
+    uses alloc
+{
+    if sum.range.max <= 0 {
+        assign(&mut out, &name, "0i64");
+        return cost;
+    }
+    if sum.range.min >= 0 {
+        out.text("let ");
+        out.text(&name);
+        out.text(" = ");
+        paste(&mut out, &sum.text);
+        out.text(";\n");
+        return cost +% sum.cost;
+    }
+    out.text("let ");
+    out.text(&raw);
+    out.text(" = ");
+    paste(&mut out, &sum.text);
+    out.text(";\nlet ");
+    out.text(&name);
+    out.text(" = if ");
+    out.text(&raw);
+    out.text(" > 0 { ");
+    out.text(&raw);
+    out.text(" } else { 0i64 };\n");
+    cost +% sum.cost +% 2
+}
+
+/// `let {name} = {value};`
+fn assign(out: &mut Buffer, name: &[u8], value: &[u8])
+    uses alloc
+{
+    out.text("let ");
+    out.text(&name);
+    out.text(" = ");
+    out.text(&value);
+    out.text(";\n");
+}
+
+/// Lower one layer. Units within a layer cannot observe one another.
+fn layer_code(
+    layer: &[Linear],
+    scope: &mut Scope,
+    first: usize,
+    prefix: &[u8],
+    out: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let start: usize = scope.names.len();
+    let known: usize = scope.ranges.len();
+    if start != known || start < first {
+        return Err(unsafe_model());
+    }
+    for k in 0..layer.len() {
+        if start > scope.names.len() || start > scope.ranges.len() {
+            return Err(unsafe_model());
+        }
+        let sum = linear(&layer[k], &scope.names[0..start], &scope.ranges[0..start])?;
+        let i: usize = (start - first) +% k;
+        let name = named(&prefix, "h", i)?;
+        let raw = named(&prefix, "z", i)?;
+        scope.cost = bind_unit(&mut out, &sum, &name, &raw, scope.cost);
+        put(&mut scope.names, name)?;
+        put(&mut scope.ranges, rectified(sum.range))?;
+    }
+    Ok(())
+}
+
+pub fn deep(
+    layers: &[Vec<Linear>],
+    readout: &Linear,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<Sum, Failure> {
+    if layers.len() < 2 {
+        return Err(unsafe_model());
+    }
+    let mut scope = scope(&features, &inputs)?;
+    let mut code = Buffer::new();
+    for i in 0..layers.len() {
+        if layers[i].len() == 0 {
+            return Err(unsafe_model());
+        }
+        layer_code(&layers[i], &mut scope, features.len(), &prefix, &mut code)?;
+    }
+    let mut out = linear(&readout, &scope.names, &scope.ranges)?;
+    out.cost = out.cost +% scope.cost;
+    let mut chain = Buffer::new();
+    let folded = fold_chain(&layers, &readout, &features, &inputs, &prefix, &mut chain);
+    match tried(folded)? {
+        Some(f) => {
+            if f.cost <= out.cost {
+                paste(&mut statements, &chain);
+                return Ok(f);
+            }
+        }
+        None => {}
+    }
+    paste(&mut statements, &code);
+    Ok(out)
+}
+
+/// The function on the inputs that remains when the last unit is inactive, or `None` when it
+/// reads another unit.
+fn inactive(next: &Linear, inputs: usize) -> Result<Option<Linear>, Failure>
+    uses alloc
+{
+    let mut weights: Vec<i64> = vec_new();
+    for i in 0..next.weights.len() {
+        if i < inputs {
+            put(&mut weights, next.weights[i])?;
+        } else if next.weights[i] != 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Linear { bias: next.bias, weights: weights }))
+}
+
+/// The weight of the last value, and the function without it.
+fn popped(f: &Linear) -> Result<(Linear, i64), Failure>
+    uses alloc
+{
+    let n: usize = f.weights.len();
+    if n == 0 {
+        return Err(unsafe_model());
+    }
+    let weights = cloned::<i64>(&f.weights[0..n - 1])?;
+    Ok((Linear { bias: f.bias, weights: weights }, f.weights[n - 1]))
+}
+
+// L + w * ReLU(H) = max(L, L+wH) for positive w, min for negative
+// w. If the inactive branch uses only original inputs at every step,
+// repeated substitution yields a linear-size chain of comparisons.
+// Its tighter range can eliminate unnecessary saturation branches.
+fn fold_chain(
+    layers: &[Vec<Linear>],
+    readout: &Linear,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    code: &mut Buffer,
+) -> Result<Sum, Failure>
+    uses alloc
+{
+    let mut next = readout.copied()?;
+    let mut branches: Vec<(Sum, bool)> = vec_new();
+    for back in 0..layers.len() {
+        let k: usize = layers.len() - 1 - back;
+        if layers[k].len() != 1 {
+            return Err(unsafe_model());
+        }
+        let (rest, w) = popped(&next)?;
+        if w == 0 {
+            return Err(unsafe_model());
+        }
+        let base = match inactive(&rest, inputs.len())? {
+            Some(b) => b,
+            None => {
+                return Err(unsafe_model());
+            }
+        };
+        put(&mut branches, (linear(&base, &features, &inputs)?, w > 0))?;
+        next = plus_scaled(&rest, &layers[k][0], w)?;
+    }
+    let mut total = linear(&next, &features, &inputs)?;
+    let n: usize = branches.len();
+    for i in 0..n {
+        if i >= branches.len() {
+            return Err(unsafe_model());
+        }
+        let last: usize = branches.len() - 1 - i;
+        fold_step(&mut total, &branches[last], i, &prefix, &mut code)?;
+    }
+    Ok(total)
+}
+
+/// Bind `{prefix}h{i}` to the greater or the smaller of the value so far and a branch.
+fn fold_step(
+    total: &mut Sum,
+    branch: &(Sum, bool),
+    i: usize,
+    prefix: &[u8],
+    code: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let name = named(&prefix, "h", i)?;
+    code.text("let ");
+    code.text(&name);
+    code.text(" = ");
+    comparison(&mut code, &total.text, branch.1, &branch.0.text, &total.text, &branch.0.text);
+    code.text(";\n");
+    total.range = envelope(total.range, branch.0.range, branch.1);
+    total.cost = total.cost +% branch.0.cost +% 3;
+    total.text = Buffer { data: name, full: false };
+    Ok(())
+}

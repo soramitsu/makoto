@@ -1,0 +1,96 @@
+; A forward parse supplies the reachability of its *input*. After
+; parsing, only the allocated handle and preservation are needed.
+(def GaEffect (-> MsDecode MsState MsWord MsState Prop)
+  (fn d MsDecode S MsState x MsWord W MsState
+    (And (PnReach d S) (And (McPrefix S W) (McLive W x)))))
+(def GaNodes (-> MsDecode PaNode Prop)
+  (fn d MsDecode graph PaNode
+    (Pi k BiI x MsWord y MsWord S MsState a MsWord W MsState
+      (-> (graph k x y S a W) (GaEffect d S a W)))))
+(def GaAtoms (-> MsDecode PtRead Prop)
+  (fn d MsDecode atom PtRead
+    (Pi s ByteStream i BiI j BiI n MdName A PlTable u BiI S MsState x MsWord W MsState
+      (-> (atom s i j n A u S x W) (GaEffect d S x W)))))
+(def GaParse (-> MsDecode PtRead PaNode Prop)
+  (fn d MsDecode atom PtRead graph PaNode
+    (Pi s ByteStream z BiI depth BiI mode BiI i BiI j BiI A PlTable u BiI S MsState
+        x MsWord B PlTable v BiI W MsState
+      (-> (AjParse s z atom graph depth mode i j A u S x B v W) (GaEffect d S x W)))))
+(def GaCstEnd (-> MsDecode PaNode Prop)
+  (fn d MsDecode graph PaNode
+    (Pi id MsWord S MsState x MsWord W MsState (-> (PzCst graph id S x W) (PnReach d W)))))
+
+(def GaPair (-> MsDecode MsState MsWord MsWord MsState Prop)
+  (fn d MsDecode S MsState a MsWord x MsWord W MsState
+    (And (PnReach d S) (And (McPrefix S W) (And (McLive W a) (McLive W x))))))
+(thm GaChain
+  (Pi d MsDecode S MsState a MsWord U MsState x MsWord W MsState
+    (-> (GaEffect d S a U) (GaEffect d U x W) (GaPair d S a x W)))
+  (fn d MsDecode S MsState a MsWord U MsState x MsWord W MsState
+      first (GaEffect d S a U) second (GaEffect d U x W)
+    (let leftUp (And (McPrefix S U) (McLive U a))
+    (let rightUp (And (McPrefix U W) (McLive W x))
+    (let live (And (McLive W a) (McLive W x))
+    (let before (right (PnReach d S) leftUp first)
+    (let after (right (PnReach d U) rightUp second)
+    (let tail (left (McPrefix U W) (McLive W x) after)
+      (pair (PnReach d S) (And (McPrefix S W) live) (left (PnReach d S) leftUp first)
+        (pair (McPrefix S W) live (McPrefixes S U W (left (McPrefix S U) (McLive U a) before) tail)
+          (pair (McLive W a) (McLive W x)
+            (McKeep U W tail a (right (McPrefix S U) (McLive U a) before))
+            (right (McPrefix U W) (McLive W x) after))))))))))))
+
+(thm GaBack
+  (Pi d MsDecode S MsState a MsWord x MsWord W MsState Y MsState
+    (-> (GaPair d S a x W) (PnReach d W) (McPrefix W Y)
+      (Pi p Prop (-> (-> (PnReach d S) (McPrefix S Y) (JgPayload d W Y a x) p) p))))
+  (fn d MsDecode S MsState a MsWord x MsWord W MsState Y MsState
+      both (GaPair d S a x W) reach (PnReach d W) tail (McPrefix W Y)
+      p Prop give (-> (PnReach d S) (McPrefix S Y) (JgPayload d W Y a x) p)
+    (let live (And (McLive W a) (McLive W x))
+      (both p (fn start (PnReach d S) result (And (McPrefix S W) live)
+        (result p (fn prefix (McPrefix S W) rows live
+          (give start (McPrefixes S W Y prefix tail)
+            (fn g Prop out (-> (PnReach d W) (McLive W a) (McLive W x) (McPrefix W Y) g)
+              (out reach (left (McLive W a) (McLive W x) rows)
+                  (right (McLive W a) (McLive W x) rows) tail))))))))))
+
+(thm GaDecl
+  (Pi d MsDecode s ByteStream z BiI atom PtRead graph PaNode u BiI v BiI
+      C PlTable size BiI S MsState L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord
+    (-> (GaParse d atom graph) (JpRaw s z atom graph u v C size S L used W b c name role a x)
+        (GaPair d S a x W)))
+  (fn d MsDecode s ByteStream z BiI atom PtRead graph PaNode u BiI v BiI
+      C PlTable size BiI S MsState L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord
+      parse (GaParse d atom graph) raw (JpRaw s z atom graph u v C size S L used W b c name role a x)
+    (let goal (GaPair d S a x W)
+      (raw goal (fn i BiI j BiI h BiI k BiI V PlStack e BiI f BiI
+          skip (BlSkip s z u i) more (BiNe i z) start (BlAccept s z i JyOpen j)
+          tag (BlWord s z j h k) verb (JpVerb s h k role)
+          token (BlWord s z k b c) slice (BnSlice s (JyDeclareLo b c) (JyDeclareHi b c) name)
+          user (Not (PkJointBuiltin name)) rows (PlRows C size V)
+          fresh (PlGlobal V s (JyLookupLo b c) (JyLookupHi b c) McZero False False False)
+          terms (JpPair s z atom graph c e f C size S a L used W x)
+          end (BlAccept s z f JyClose v)
+        (terms goal (fn B PlTable mid BiI U MsState
+            ty (AjParse s z atom graph JyDepth JyMode c e C size S a B mid U)
+            body (AjParse s z atom graph JyBodyDepth JyBodyMode e f B mid U x L used W)
+          (GaChain d S a U x W
+            (parse s z JyDepth JyMode c e C size S a B mid U ty)
+            (parse s z JyBodyDepth JyBodyMode e f B mid U x L used W body)))))))))
+
+(thm GaAsk
+  (Pi d MsDecode s ByteStream z BiI atom PtRead graph PaNode c BiI e BiI
+      C PlTable size BiI S MsState a MsWord L PlTable used BiI U MsState id MsWord x MsWord W MsState
+    (-> (GaParse d atom graph) (GaNodes d graph)
+        (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+        (PzCst graph id U x W) (GaPair d S a x W)))
+  (fn d MsDecode s ByteStream z BiI atom PtRead graph PaNode c BiI e BiI
+      C PlTable size BiI S MsState a MsWord L PlTable used BiI U MsState id MsWord x MsWord W MsState
+      parse (GaParse d atom graph) nodes (GaNodes d graph)
+      call (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+      cst (PzCst graph id U x W)
+    (GaChain d S a U x W
+      (parse s z PfDepth PfMode c e C size S a L used U call)
+      (nodes Pk3 id McZero U x W cst))))
+

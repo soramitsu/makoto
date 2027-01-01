@@ -1,0 +1,143 @@
+use learn_sequence_decoder::Context;
+use learn_sequence_rows::Row;
+use learn_sequence_rule::Operand;
+
+// Byte tests on the current row, the encoder context and the low byte of the position.
+
+/// The zero-based position modulo 256.
+pub const INDEX: Operand = Operand { kind: 3, value: 0 };
+
+/// Whether an operand exists for these widths.
+pub fn usable(x: Operand, channels: usize, width: usize) -> bool
+    ensures x.kind == 1 && x.value >= channels ==> !result
+    ensures x.kind > 3 ==> !result;
+
+example usable(Operand { kind: 1, value: 1 }, 2, 0) == true;
+example usable(Operand { kind: 1, value: 1 }, 1, 0) != true;
+
+/// The byte of an operand.
+pub fn read(x: Operand, row: Row, context: Context, index: u8) -> u8
+    ensures x.kind == 3 ==> result == index;
+
+example read(Operand { kind: 3, value: 0 }, Row { bytes: [0; 8], width: 1 }, [0; 4], 9) == 9;
+example read(Operand { kind: 3, value: 0 }, Row { bytes: [0; 8], width: 1 }, [0; 4], 9) != 0;
+
+/// One test. `at_most`, `equal` and `bit` make them.
+#[derive(Copy)]
+pub struct Test {
+    /// 0 when the first operand must be at most the second, 1 when both must be equal, and 2
+    /// when a bit of the first one must be set.
+    pub kind: u8,
+    pub a: Operand,
+    /// The second operand, and otherwise a constant 0.
+    pub b: Operand,
+    /// The number of the bit, from 0 for the least significant one, and otherwise 0.
+    pub bit: u8,
+}
+
+pub fn at_most(a: Operand, b: Operand) -> Test
+    ensures result.kind == 0;
+
+example at_most(Operand { kind: 1, value: 0 }, Operand { kind: 0, value: 7 }) == Test {
+    kind: 0,
+    a: Operand { kind: 1, value: 0 },
+    b: Operand { kind: 0, value: 7 },
+    bit: 0,
+};
+example at_most(Operand { kind: 1, value: 0 }, Operand { kind: 0, value: 7 }) != Test {
+    kind: 1,
+    a: Operand { kind: 1, value: 0 },
+    b: Operand { kind: 0, value: 7 },
+    bit: 0,
+};
+
+pub fn equal(a: Operand, b: Operand) -> Test
+    ensures result.kind == 1;
+
+example equal(Operand { kind: 1, value: 0 }, Operand { kind: 0, value: 7 }) == Test {
+    kind: 1,
+    a: Operand { kind: 1, value: 0 },
+    b: Operand { kind: 0, value: 7 },
+    bit: 0,
+};
+example equal(Operand { kind: 1, value: 0 }, Operand { kind: 0, value: 7 }) != Test {
+    kind: 0,
+    a: Operand { kind: 1, value: 0 },
+    b: Operand { kind: 0, value: 7 },
+    bit: 0,
+};
+
+pub fn bit(a: Operand, i: u8) -> Test
+    ensures result.kind == 2 && result.bit == i;
+
+example bit(Operand { kind: 1, value: 0 }, 3) == Test {
+    kind: 2,
+    a: Operand { kind: 1, value: 0 },
+    b: Operand { kind: 0, value: 0 },
+    bit: 3,
+};
+example bit(Operand { kind: 1, value: 0 }, 3) != Test {
+    kind: 2,
+    a: Operand { kind: 1, value: 0 },
+    b: Operand { kind: 0, value: 0 },
+    bit: 4,
+};
+
+impl Test {
+    /// Whether the operands exist for these widths.
+    pub fn valid(self, channels: usize, width: usize) -> bool
+        ensures self.kind > 2 ==> !result
+        ensures self.kind == 2 && self.bit > 7 ==> !result;
+
+    /// The test on the two bytes of its operands.
+    pub fn holds(self, a: u8, b: u8) -> bool
+        ensures self.kind == 0 && a <= b ==> result
+        ensures self.kind == 0 && a > b ==> !result;
+
+    pub fn matches(self, row: Row, context: Context, index: u8) -> bool
+        ensures self.kind > 2 ==> !result;
+
+    pub fn same(self, other: Test) -> bool
+        ensures self.kind != other.kind ==> !result;
+}
+
+example Test::valid(
+    Test { kind: 2, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 0 }, bit: 7 },
+    1,
+    0,
+) == true;
+example Test::valid(
+    Test { kind: 2, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 0 }, bit: 8 },
+    1,
+    0,
+) != true;
+example Test::holds(
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 0 }, bit: 0 },
+    1,
+    1,
+) == true;
+example Test::holds(
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 0 }, bit: 0 },
+    2,
+    1,
+) != true;
+example Test::matches(
+    Test { kind: 1, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 5 }, bit: 0 },
+    Row { bytes: [5, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0; 4],
+    0,
+) == true;
+example Test::matches(
+    Test { kind: 3, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 5 }, bit: 0 },
+    Row { bytes: [5, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0; 4],
+    0,
+) != true;
+example Test::same(
+    Test { kind: 1, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 5 }, bit: 0 },
+    Test { kind: 1, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 5 }, bit: 0 },
+) == true;
+example Test::same(
+    Test { kind: 1, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 5 }, bit: 0 },
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 5 }, bit: 0 },
+) != true;

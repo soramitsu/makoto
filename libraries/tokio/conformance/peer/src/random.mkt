@@ -1,0 +1,69 @@
+// The draws of Python's random.Random that the clients and the name cases use.
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::fraction53;
+use std::mt19937::next_word;
+
+pub struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+/// Random(key) for a key below 2^32.
+pub fn random(key: u32) -> Random {
+    let mut state = [0u32; 624];
+    seed(&mut state, key);
+    return Random { state: state, cursor: [0usize; 1] };
+}
+
+/// randrange(low, high).
+pub fn range(r: &mut Random, low: usize, high: usize) -> usize {
+    let span = high - low;
+    let n = below(&mut r.state, &mut r.cursor, span);
+    assert n < span;
+    low + n
+}
+
+/// random() * 2^53 < limit. For random() < p the limit is p * 2^53, rounded up.
+pub fn chance(r: &mut Random, limit: u64) -> bool {
+    let n = fraction53(&mut r.state, &mut r.cursor);
+    n < limit
+}
+
+/// random() < 0.3.
+pub fn three_tenths(r: &mut Random) -> bool {
+    let yes = chance(&mut r, 2702159776422298);
+    yes
+}
+
+/// Append randbytes(n).
+pub fn bytes(r: &mut Random, out: &mut Vec<u8>, n: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, n);
+    assert room;
+    let mut left = n;
+    while left > 0
+        decreases left
+    {
+        let i = r.cursor[0];
+        let mut word = next_word(&mut r.state, i);
+        r.cursor[0] = (i + 1) % 624;
+        let take = if left < 4 { left } else { 4usize };
+        // A short last word keeps its high bits.
+        if take < 4 { word = word >> (32 - 8 * (take as u32)); }
+        for k in 0usize..take {
+            vec_push(&mut out, (word % 256) as u8);
+            word = word / 256;
+        }
+        left -= take;
+    }
+}
+
+/// Append choice(items) `n` times.
+pub fn text(r: &mut Random, out: &mut Vec<u8>, items: &[u8], n: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, n);
+    assert room;
+    for i in 0usize..n {
+        let k = range(&mut r, 0, items.len());
+        vec_push(&mut out, items[k]);
+    }
+}

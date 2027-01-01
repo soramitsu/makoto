@@ -1,0 +1,83 @@
+use ml_error::Error;
+use ml_fontfile::FontFile;
+use ml_fontfile_cff::Cff;
+use ml_fontfile_characters::{Coding, Map};
+use ml_fontfile_container::{Part, Tables};
+use ml_fontfile_glyf::Glyf;
+use ml_path::Path;
+
+/// The outlines of a font, as places in its file. `outlines` makes it, once for each font.
+pub struct Outlines {
+    pub form: Form,
+    pub quadratic: Glyf,
+    pub cubic: Cff,
+}
+
+/// How a font has its outlines. Of the two entries of `Outlines`, the other one is empty.
+#[derive(Copy)]
+pub enum Form {
+    /// Quadratic curves, in the table `glyf`.
+    TrueType,
+    /// Cubic curves, in the table `CFF `.
+    Cff,
+}
+
+/// Find the outlines of a font. `Error::Format` holds the position in the file of what is
+/// malformed.
+pub fn outlines(f: &FontFile) -> Result<Outlines, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => f.data.len() >= 4,
+        Err(e) => match e {
+            Error::Format(at) => f.data.len() >= 4 || at == 0,
+            _ => f.data.len() >= 4,
+        },
+    };
+
+example outlines(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) == Err(Error::Format(0));
+example outlines(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) != Err(Error::Format(3));
+
+/// The outline of a glyph as closed contours in font units, with the origin of the glyph at
+/// (0, 0). The inside is what the non-zero rule says. A glyph without ink, such as a space, has
+/// an empty path, and so has a number that no glyph has.
+///
+/// Glyph 0, which stands for missing characters, is always an empty box, whatever the font has in
+/// its place: some fonts have nothing there, and a reader would see a gap. The box is as high as a
+/// capital, or 0.7 em in a font that does not state this height. Its lines are 1/25 em thick, and
+/// on each side it leaves a tenth of the advance width.
+///
+/// `Error::Format` holds the position in the file of a glyph that is malformed, and
+/// `Error::Limit` means one that takes more work than `ml_fontfile_glyf` and
+/// `ml_fontfile_charstring` allow. `Error::Memory` is a refused allocation.
+pub fn outline(f: &FontFile, o: &Outlines, g: u16) -> Result<Path, Error>
+    uses alloc;

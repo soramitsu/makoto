@@ -1,0 +1,186 @@
+use ml_plot::Axis;
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::{Scale, joined, mapping, nothing, place, placed, spanned, usable, widened};
+use ml_plot_steps::Held;
+use ml_plot_theme::face;
+use ml_plot_ticker::ticks_in;
+use ml_real::{clamp, max, min};
+use ml_space::{Body, Shape};
+use ml_space_camera::solid;
+
+/// The length of the axis whose ticks give the ends of the box, in points.
+const LENGTH: f64 = 150.0;
+
+/// The range of a column, with half a bar on both sides.
+fn padded(r: Range, xs: &[f64], scale: Scale, room: f64) -> Range {
+    if room == 0.0 {
+        return spanned(r, scale, &xs);
+    }
+    let mut out = r;
+    for i in 0..xs.len() {
+        out = widened(out, scale, xs[i] - room);
+        out = widened(out, scale, xs[i] + room);
+    }
+    out
+}
+
+fn is_bars(b: &Body) -> bool {
+    match b.shape {
+        Shape::Bars => true,
+        _ => false,
+    }
+}
+
+/// The least and the greatest value of an axis.
+fn reach(s: &Space, axis: usize, scale: Scale) -> Range {
+    let mut out = nothing();
+    for i in 0..s.bodies.len() {
+        let bars = is_bars(&s.bodies[i]);
+        if axis == 0 {
+            let half = if bars { s.bodies[i].wide / 2.0 } else { 0.0 };
+            out = padded(out, &s.bodies[i].x, scale, half);
+        } else {
+            if axis == 1 {
+                let half = if bars { s.bodies[i].deep / 2.0 } else { 0.0 };
+                out = padded(out, &s.bodies[i].y, scale, half);
+            } else {
+                out = spanned(out, scale, &s.bodies[i].z);
+                if bars {
+                    out = widened(out, scale, 0.0);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The ends of an axis.
+fn ends(fonts: &[Loaded], s: &Space, a: &Axis, axis: usize) -> Result<Range, Error>
+    uses alloc
+{
+    let found = reach(&s, axis, a.scale);
+    let mut whole = found;
+    for i in 0..a.ticks.len() {
+        whole = widened(whole, a.scale, a.ticks[i]);
+    }
+    if a.names.len() > 0 {
+        whole = joined(whole, Range { low: -0.5, high: a.names.len() as% f64 - 0.5 });
+    }
+    let mut out = usable(whole, a.scale);
+    let held = Held { low: is_given(a.low), high: is_given(a.high) };
+    out.low = given(a.low, out.low);
+    out.high = given(a.high, out.high);
+    if !(out.low < out.high) || !placed(a.scale, out.low) || !placed(a.scale, out.high) {
+        return Err(Error::Domain);
+    }
+    if a.names.len() > 0 || a.chosen {
+        return Ok(out);
+    }
+    let t = s.flat.theme;
+    let r = Ruler {
+        scale: a.scale,
+        length: LENGTH,
+        across: false,
+        face: face(&t),
+        size: t.small,
+        gap: 0.5 * t.small,
+        pitch: LENGTH / 5.0,
+    };
+    let k = ticks_in(&fonts, out, held, &r)?;
+    Ok(k.range)
+}
+
+fn is_given(x: Option<f64>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn given(x: Option<f64>, otherwise: f64) -> f64 {
+    match x {
+        Some(v) => v,
+        None => otherwise,
+    }
+}
+
+fn is_linear(s: Scale) -> bool {
+    match s {
+        Scale::Linear => true,
+        _ => false,
+    }
+}
+
+/// The mapping of an axis whose first end is at place 0.
+fn mapped(a: &Axis, r: Range) -> Result<Mapping, Error> {
+    let m = if a.reversed {
+        mapping(a.scale, r.high, r.low)
+    } else {
+        mapping(a.scale, r.low, r.high)
+    };
+    match m {
+        Some(p) => Ok(p),
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn room(fonts: &[Loaded], s: &Space) -> Result<Room, Error> {
+    if s.flat.panels.len() == 0 || s.high.panels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let x = ends(&fonts, &s, &s.flat.panels[0].x, 0)?;
+    let y = ends(&fonts, &s, &s.flat.panels[0].y, 1)?;
+    let z = ends(&fonts, &s, &s.high.panels[0].y, 2)?;
+    let mx = mapped(&s.flat.panels[0].x, x)?;
+    let my = mapped(&s.flat.panels[0].y, y)?;
+    let mz = mapped(&s.high.panels[0].y, z)?;
+    let mut a = s.sides[0];
+    let mut b = s.sides[1];
+    let mut c = s.sides[2];
+    if s.equal {
+        if !is_linear(mx.scale) || !is_linear(my.scale) || !is_linear(mz.scale) {
+            return Err(Error::Domain);
+        }
+        a = x.high - x.low;
+        b = y.high - y.low;
+        c = z.high - z.low;
+    }
+    let most = max(a, max(b, c));
+    if !(most > 0.0) || !(most < 1.0 / 0.0) {
+        return Err(Error::Domain);
+    }
+    let half = solid(a / most / 2.0, b / most / 2.0, c / most / 2.0);
+    // A box thinner than this has no faces to draw on.
+    if !(min(half.x, min(half.y, half.z)) > 1e-3) {
+        return Err(Error::Domain);
+    }
+    Ok(Room { x: mx, y: my, z: mz, ranges: [x, y, z], half: half })
+}
+
+pub fn settled(r: &Room, x: f64, y: f64, z: f64) -> Solid {
+    solid(
+        (2.0 * place(&r.x, x) - 1.0) * r.half.x,
+        (2.0 * place(&r.y, y) - 1.0) * r.half.y,
+        (2.0 * place(&r.z, z) - 1.0) * r.half.z,
+    )
+}
+
+pub fn axis_map(r: &Room, axis: usize) -> Mapping {
+    if axis == 0 { r.x } else { if axis == 1 { r.y } else { r.z } }
+}
+
+pub fn half_of(r: &Room, axis: usize) -> f64 {
+    if axis == 0 { r.half.x } else { if axis == 1 { r.half.y } else { r.half.z } }
+}
+
+pub fn within(r: &Room, p: Solid) -> bool {
+    let room = 1e-9;
+    f64_abs(p.x) <= r.half.x + room
+        && f64_abs(p.y) <= r.half.y + room
+        && f64_abs(p.z) <= r.half.z + room
+}
+
+pub fn ground(r: &Room) -> f64 {
+    let t = place(&r.z, 0.0);
+    if t == t { (2.0 * clamp(t, 0.0, 1.0) - 1.0) * r.half.z } else { 0.0 - r.half.z }
+}

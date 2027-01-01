@@ -1,0 +1,108 @@
+use ml_error::Error;
+
+/// How well a score ranks the rows of one class above the others: the areas under the receiver
+/// operating characteristic (ROC) and the precision-recall curve, and the curves themselves.
+///
+/// `truth[i]` says whether row `i` belongs to the class, and a larger `scores[i]` speaks for it.
+/// Only the order of the scores matters. Rows with equal scores are always taken together, so no
+/// result depends on the order of the rows. Zeros of both signs are equal, infinities are allowed.
+///
+/// Every function returns `Error::Shape` when the lengths differ and `Error::Domain` for a score
+/// that is a NaN. The scores are sorted once, in O(n log n).
+
+/// The area under the ROC curve: the probability that a row of the class has a higher score than
+/// a row outside it, with one half for equal scores. That is `(W + T / 2) / (P N)`, where `W`
+/// counts the pairs of the `P` rows of the class and the `N` others in which the first has the
+/// higher score, and `T` the pairs with equal scores (the Mann-Whitney statistic).
+///
+/// `2 W + T` is counted in whole numbers and divided once, so the result is within 0.501 units in
+/// the last place of the exact value. NaN when `P` or `N` is zero.
+pub fn roc_area(truth: &[bool], scores: &[f64]) -> Result<f64, Error>
+    uses alloc;
+
+/// The area under the steps of the precision-recall curve, called average precision:
+/// `sum over s of (R(s) - R(s')) P(s)`. Here `s` runs through the different scores from the
+/// highest down, `s'` is the one before it, and `P(s)` and `R(s)` are the precision and the recall
+/// when the rows with a score of at least `s` are predicted, with `R = 0` before the first.
+///
+/// The points are not joined by straight lines, which would claim precisions that no cutoff
+/// reaches. The terms are summed with twice the precision. NaN when no row belongs to the class.
+pub fn average_precision(truth: &[bool], scores: &[f64]) -> Result<f64, Error>
+    uses alloc;
+
+/// What happens at every cutoff that makes a difference, from the highest down. If the rows with
+/// `score >= at[i]` are predicted as the class, `true_positives[i]` of them belong to it and
+/// `false_positives[i]` do not.
+pub struct Cutoffs {
+    pub at: Vec<f64>,
+    pub true_positives: Vec<u64>,
+    pub false_positives: Vec<u64>,
+    /// The number of rows of the class.
+    pub positives: u64,
+    /// The number of other rows.
+    pub negatives: u64,
+}
+
+/// The three vectors of `c` have the same length.
+pub spec fn even(c: Cutoffs) -> bool {
+    c.true_positives.len() == c.at.len() && c.false_positives.len() == c.at.len()
+}
+
+/// The counts at each different score, from the highest score down.
+pub fn cutoffs(truth: &[bool], scores: &[f64]) -> Result<Cutoffs, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => even(c),
+        Err(_) => true,
+    };
+
+/// The cutoffs at which the ROC curve bends, and the last one. The curve through them is the same
+/// line with the same area, and usually far fewer points. The precision-recall curve needs all
+/// cutoffs.
+pub fn corners(c: &Cutoffs) -> Result<Cutoffs, Error>
+    uses alloc
+    requires even(c)
+    ensures match result {
+        Ok(d) => even(d),
+        Err(_) => true,
+    };
+
+/// Points to plot, with the cutoff that gives each.
+pub struct Curve {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub at: Vec<f64>,
+}
+
+/// The ROC curve: at each cutoff the false positive rate `false_positives / negatives` as `x` and
+/// the true positive rate `true_positives / positives` as `y`. The first point is (0, 0) with the
+/// cutoff infinity, where nothing is predicted. Join the points by straight lines: the area under
+/// them is `roc_area`. `Error::Domain` when there are no positives or no negatives.
+pub fn roc_curve(c: &Cutoffs) -> Result<Curve, Error>
+    uses alloc
+    requires even(c)
+    ensures match result {
+        Ok(d) => d.x.len() == c.at.len() + 1 && d.y.len() == c.at.len() + 1,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => d.at.len() == c.at.len() + 1,
+        Err(_) => true,
+    };
+
+/// The precision-recall curve: at each cutoff the recall `true_positives / positives` as `x` and
+/// the precision `true_positives / (true_positives + false_positives)` as `y`. No point is made up
+/// for the recall 0. Draw it as steps: `y[i]` holds from `x[i - 1]`, or 0 for the first point, to
+/// `x[i]`, and the area under the steps is `average_precision`. `Error::Domain` when there are no
+/// positives.
+pub fn precision_recall_curve(c: &Cutoffs) -> Result<Curve, Error>
+    uses alloc
+    requires even(c)
+    ensures match result {
+        Ok(d) => d.x.len() == c.at.len() && d.y.len() == c.at.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => d.at.len() == c.at.len(),
+        Err(_) => true,
+    };

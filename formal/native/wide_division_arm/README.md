@@ -11,9 +11,10 @@ sh formal/native/wide_division_arm/test.sh
 The [host adapter](check.sh) invokes Clang with the benchmark flags, calls
 the [Mach-O reader](../image/src/main.mkt) and runs Lean 4.30.0 and
 `leanchecker` in a temporary tree. The [driver](src/main.mkt) checks the
-benchmark fixture and the helper bodies in the legacy emitter, when
-present. It verifies the exported address, layout and linked instruction
-hashes before generating any proof.
+benchmark fixture against the helper bodies that the
+[C generator](../../../toolchain/cgen/fragments.c) writes. It verifies the
+exported address, layout and linked instruction hashes before generating
+any proof.
 
 The [lifter](src/machine.mkt) follows all three wrapper paths and five
 quotient paths in each image. Each decision sequence has to reach the

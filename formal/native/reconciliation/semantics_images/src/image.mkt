@@ -1,0 +1,1814 @@
+// Lower the -O0 text without simplifying or reordering an instruction.
+// Symbols, cells and strings are numbered at their first use, so every
+// operand is read in the order that the recorded images fixed.
+use std::byte_fields::Span;
+use std::byte_fields::split_ranges;
+use std::byte_fields::split_words;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::byte_writer::length;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_i128;
+use std::decimal::parse_u64;
+use listing::body;
+use listing::definition;
+use listing::single;
+use scan::Operand;
+use scan::Place;
+use scan::Scan;
+use scan::complete;
+use scan::digits;
+use scan::kind;
+use scan::literal;
+use scan::name;
+use scan::one_of;
+use scan::operand;
+use scan::optional;
+use scan::place;
+use scan::start;
+
+// Types 0 to 4 come from the scanner. Type 5 is void and type 6 is the
+// pair of words that passes a structure by value.
+struct Image {
+    wide: bool,
+    runtime: bool,
+    symbols: Pool,
+    sizes: Vec<usize>,
+    cells: Vec<[usize;4]>,
+    strings: Pool,
+    owners: Vec<usize>,
+    contents: Vec<Vec<u8>>,
+    names: Pool,
+    shapes: Pool,
+    calls: Vec<[usize;2]>,
+}
+
+// A row has the name, signature, parameter count, listing and range.
+struct Work {
+    queue: Vec<usize>,
+    done: Vec<[usize;4]>,
+    spans: Vec<[usize;2]>,
+    bodies: Vec<Vec<u8>>,
+}
+
+fn refuse(head: &[u8], detail: &[u8]) uses io {
+    eprint_bytes(&head);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+}
+
+fn piece(s: &[u8], from: usize, to: usize) -> Option<Vec<u8>> uses alloc {
+    if from > to || to > s.len() { return None; }
+    copy(&s[from..to])
+}
+
+fn part(s: &[u8], at: &Span) -> Option<Vec<u8>> uses alloc {
+    if at.start > at.end || at.end > s.len() { return None; }
+    copy(&s[at.start..at.end])
+}
+
+fn put_part(out: &mut Writer, s: &[u8], at: &Span) -> Option<()> uses alloc {
+    if at.start > at.end || at.end > s.len() { return None; }
+    put(&mut out,&s[at.start..at.end]);
+    Some(())
+}
+
+// The end of the text without its trailing decimal digits.
+fn before_digits(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    let mut end = s.len();
+    while end > 0
+        invariant end <= s.len()
+        decreases end
+    {
+        let c = s[end-1];
+        if c < 48 || c > 57 { break; }
+        end -= 1;
+    }
+    end
+}
+
+// Signatures keep a type as a letter and cells keep it as a word.
+fn letter_type(c: u8) -> u8 { if c >= 97 { c-97 } else { 9 } }
+fn word_type(n: usize) -> u8 { if n < 10 { n as u8 } else { 9 } }
+
+fn round_up(at: usize, align: usize) -> Option<usize> {
+    if align == 0 || align > 1048576 || at > 1099511627776 { return None; }
+    let rest = at % align;
+    if rest == 0 || rest > align { return Some(at); }
+    Some(at+(align-rest))
+}
+
+// The element types between the braces of a structure definition.
+fn members(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    if text.len() < 9 { return None; }
+    let body = piece(&text,7,text.len()-2)?;
+    let fields = split_ranges(&body,b", ")?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let field = part(&body,&fields[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,field);
+    }
+    Some(out)
+}
+
+fn again(at: &Span) -> Span { Span { start: at.start, end: at.end, next: at.next } }
+
+fn amount(s: &[u8], at: &Span) -> Option<usize> uses alloc {
+    let text = part(&s,&at)?;
+    let n = parse_u64(&text)?;
+    Some(n as usize)
+}
+
+fn width(ty: u8) -> usize {
+    if ty < 2 { 1 } else if ty == 2 { 4 } else { 8 }
+}
+
+fn put_type(out: &mut Writer, ty: u8) uses alloc {
+    if ty == 0 { put(&mut out,b"i1"); }
+    else if ty == 1 { put(&mut out,b"i8"); }
+    else if ty == 2 { put(&mut out,b"i32"); }
+    else if ty == 3 { put(&mut out,b"i64"); }
+    else if ty == 4 { put(&mut out,b"ptr"); }
+    else { put(&mut out,b"void"); }
+}
+
+// The narrow machine keeps a pointer as an integer that it never reads.
+fn held(wide: bool, ty: u8) -> u8 {
+    if !wide && ty == 4 { 3 } else { ty }
+}
+
+fn push(rows: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,n);
+    Some(())
+}
+
+fn push_cell(rows: &mut Vec<[usize;4]>, row: [usize;4]) -> Option<usize> uses alloc {
+    for i in 0usize..rows.len() {
+        let r = rows[i];
+        if r[0] == row[0] && r[1] == row[1] && r[2] == row[2] { return Some(i); }
+    }
+    let id = rows.len();
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(id)
+}
+
+fn put_cell(out: &mut Writer, cell: usize) uses alloc {
+    put(&mut out,b".cell ");
+    number(&mut out,cell as u64);
+}
+
+fn global(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    concat(b"@",&name)
+}
+
+// Narrow globals: words, bytes and structures that hold only words.
+
+fn layout_error(owner: &[u8]) -> Option<usize> uses io {
+    if owner.len() > 8 { refuse(b"struct layout ",&owner[8..owner.len()]); }
+    None
+}
+
+fn words(l: &Listing, owner: &[u8]) -> Option<usize> uses alloc,io {
+    let mut row = 0usize;
+    let mut fuel = l.rows.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let at = match definition(&l,&owner,row) { Some(x) => x, None => { break; }, };
+        row = at.next;
+        let text = part(&l.text,&at)?;
+        if !starts_with(&text,b"type { ") || !ends_with(&text,b" }") || text.len() < 9 { continue; }
+        let fields = members(&text)?;
+        for i in 0usize..fields.len() {
+            if i >= fields.len() { return None; }
+            if !equal(&fields[i],b"i64") { return layout_error(&owner); }
+        }
+        return Some(fields.len());
+    }
+    layout_error(&owner)
+}
+
+fn global_kind(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut c = start(0);
+    optional(&value,&mut c,b"common ");
+    literal(&value,&mut c,b"global ");
+    let from = c.at;
+    while c.ok && c.at < value.len() && value[c.at] > 32
+        decreases value.len()-c.at
+    {
+        c.at += 1;
+    }
+    let ty = Span { start: from, end: c.at, next: c.at };
+    if ty.end == from { return None; }
+    literal(&value,&mut c,b" ");
+    let found = optional(&value,&mut c,b"zeroinitializer");
+    if !found { literal(&value,&mut c,b"0"); }
+    literal(&value,&mut c,b", align 8");
+    if !complete(&value,&c) { return None; }
+    part(&value,&ty)
+}
+
+// Every global has one definition with the type that the access states.
+fn symbol(im: &mut Image, l: &Listing, name: &[u8], want: &[u8]) -> Option<usize> uses alloc,io {
+    let key = global(&name)?;
+    let mut found = writer();
+    let mut count = 0usize;
+    let mut same = false;
+    let mut row = 0usize;
+    let mut fuel = l.rows.len();
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let at = match definition(&l,&key,row) { Some(x) => x, None => { break; }, };
+        row = at.next;
+        let value = part(&l.text,&at)?;
+        match global_kind(&value) {
+            Some(ty) => {
+                if count > 0 { put(&mut found,b", "); }
+                put(&mut found,b"'");
+                put(&mut found,&ty);
+                put(&mut found,b"'");
+                if count < 2 { count += 1; }
+                same = equal(&ty,&want);
+            },
+            None => (),
+        }
+    }
+    if count != 1 || !same {
+        let rows = finish(found)?;
+        eprint_bytes(b"global ");
+        eprint_bytes(&name);
+        eprint_bytes(b" [");
+        eprint_bytes(&rows);
+        eprint_bytes(b"]\n");
+        return None;
+    }
+    let bytes = if starts_with(&want,b"%") {
+        let n = words(&l,&want)?;
+        if n > 1048576 { return None; }
+        8*n
+    } else {
+        let mut c = start(0);
+        let ty = kind(&want,&mut c);
+        width(ty)
+    };
+    let known = size(&im.symbols);
+    let id = intern(&mut im.symbols,&name)?;
+    if id == known { push(&mut im.sizes,bytes)?; }
+    Some(id)
+}
+
+fn narrow_cell(im: &mut Image, l: &Listing, s: &[u8], p: &Place, ty: u8) -> Option<usize> uses alloc,io {
+    let base = part(&s,&p.base)?;
+    if p.form == 3 {
+        let owner = part(&s,&p.owner)?;
+        let index = amount(&s,&p.index)?;
+        let mut inside = false;
+        if ty == 3 {
+            let n = words(&l,&owner)?;
+            inside = index < n;
+        }
+        if !inside {
+            let text = part(&s,&p.text)?;
+            refuse(b"field ",&text);
+            return None;
+        }
+        let id = symbol(&mut im,&l,&base,&owner)?;
+        if index > 1048576 { return None; }
+        return push_cell(&mut im.cells,[id,8*index,ty as usize,0]);
+    }
+    let mut want = writer();
+    put_type(&mut want,ty);
+    let text = finish(want)?;
+    let id = symbol(&mut im,&l,&base,&text)?;
+    push_cell(&mut im.cells,[id,0,ty as usize,0])
+}
+
+// Wide globals: any structure layout, string constants and arrays.
+
+fn named(l: &Listing, key: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    match single(&l,&key) {
+        Some(at) => part(&l.text,&at),
+        None => { refuse(b"definition of ",&key); None },
+    }
+}
+
+// The result is the size and alignment. Offsets receives the fields of
+// an outer structure and stays empty for any other type.
+fn layout(l: &Listing, ty: &[u8], offsets: &mut Vec<usize>, depth: usize) -> Option<[usize;2]>
+    uses alloc,io
+    decreases depth
+{
+    if depth == 0 || ty.len() == 0 { refuse(b"type ",&ty); return None; }
+    let mut c = start(0);
+    let scalar = kind(&ty,&mut c);
+    if complete(&ty,&c) { return Some([width(scalar),width(scalar)]); }
+    let last = ty.len()-1;
+    let mut a = start(0);
+    literal(&ty,&mut a,b"[");
+    let count = digits(&ty,&mut a);
+    literal(&ty,&mut a,b" x ");
+    if a.ok && a.at < last && ty[last] == 93 {
+        let mut inner: Vec<usize> = vec_new();
+        let item = layout(&l,&ty[a.at..last],&mut inner,depth-1)?;
+        let n = amount(&ty,&count)?;
+        let each = item[0];
+        if n > 1048576 { refuse(b"type ",&ty); return None; }
+        if each > 1048576 { refuse(b"type ",&ty); return None; }
+        return Some([n*each,item[1]]);
+    }
+    let mut b = start(0);
+    let found = optional(&ty,&mut b,b"%struct.");
+    if !found { literal(&ty,&mut b,b"%union."); }
+    name(&ty,&mut b);
+    if !complete(&ty,&b) { refuse(b"type ",&ty); return None; }
+    let text = named(&l,&ty)?;
+    if !starts_with(&text,b"type { ") || !ends_with(&text,b" }") || text.len() < 9 {
+        refuse(b"type ",&ty);
+        return None;
+    }
+    let fields = members(&text)?;
+    let mut at = 0usize;
+    let mut align = 1usize;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let mut inner: Vec<usize> = vec_new();
+        let item = layout(&l,&fields[i],&mut inner,depth-1)?;
+        let from = round_up(at,item[1])?;
+        let bytes = item[0];
+        if from > 1099511627776 { refuse(b"type ",&ty); return None; }
+        if bytes > 1099511627776 { refuse(b"type ",&ty); return None; }
+        push(&mut offsets,from)?;
+        at = from+bytes;
+        if item[1] > align { align = item[1]; }
+    }
+    let total = round_up(at,align)?;
+    Some([total,align])
+}
+
+fn hex_digit(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { c-48 } else if c >= 65 && c <= 70 { c-55 } else { 16 }
+}
+
+fn string_bytes(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,text.len());
+    if !room { return None; }
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let mut c = text[i];
+        i += 1;
+        if c == 92 && text.len()-i >= 2 {
+            let high = hex_digit(text[i]);
+            let low = hex_digit(text[i+1]);
+            if high < 16 && low < 16 {
+                c = high*16+low;
+                i += 2;
+            }
+        }
+        let more = vec_try_reserve(&mut out,1);
+        if !more { return None; }
+        vec_push(&mut out,c);
+    }
+    Some(out)
+}
+
+fn back(text: &[u8], end: usize, tail: &[u8]) -> Option<usize> {
+    if end > text.len() || tail.len() > end || !equal(&text[end-tail.len()..end],&tail) { return None; }
+    Some(end-tail.len())
+}
+
+// The type and alignment of a zero global. The type may contain spaces.
+fn zero_global(value: &[u8]) -> Option<[usize;4]> {
+    let end = before_digits(&value);
+    let digits_at = end;
+    if digits_at == value.len() { return None; }
+    let mut stop = back(&value,end,b", align ")?;
+    let mut cut = 0usize;
+    match back(&value,stop,b" zeroinitializer") { Some(n) => { cut = n; }, None => (), }
+    if cut == 0 { match back(&value,stop,b" null") { Some(n) => { cut = n; }, None => (), } }
+    if cut == 0 { match back(&value,stop,b" 0") { Some(n) => { cut = n; }, None => (), } }
+    stop = cut;
+    let mut c = start(0);
+    optional(&value,&mut c,b"common ");
+    literal(&value,&mut c,b"global ");
+    if !c.ok || c.at >= stop { return None; }
+    Some([c.at,stop,digits_at,value.len()])
+}
+
+fn define(im: &mut Image, l: &Listing, name: &[u8]) -> Option<usize> uses alloc,io {
+    if im.runtime { refuse(b"global of the runtime ",&name); return None; }
+    let key = global(&name)?;
+    let value = named(&l,&key)?;
+    let mut c = start(0);
+    literal(&value,&mut c,b"private unnamed_addr constant [");
+    let count = digits(&value,&mut c);
+    literal(&value,&mut c,b" x i8] c\"");
+    let mut bytes = 0usize;
+    let mut data: Vec<u8> = vec_new();
+    let mut text = false;
+    if c.ok {
+        match back(&value,value.len(),b"\", align 1") {
+            Some(end) => if c.at <= end {
+                let quoted = piece(&value,c.at,end)?;
+                data = string_bytes(&quoted)?;
+                text = true;
+            },
+            None => (),
+        }
+    }
+    if text {
+        bytes = data.len();
+        let n = amount(&value,&count)?;
+        if bytes != n || bytes == 0 || occurrences(&data,b"\0") != 1 || data[bytes-1] != 0 {
+            refuse(b"string ",&name);
+            return None;
+        }
+    } else {
+        let at = match zero_global(&value) {
+            Some(x) => x,
+            None => { refuse(b"global ",&name); return None; },
+        };
+        let mut fields: Vec<usize> = vec_new();
+        let ty = piece(&value,at[0],at[1])?;
+        let alignment = piece(&value,at[2],at[3])?;
+        let shape = layout(&l,&ty,&mut fields,16)?;
+        let stated = parse_u64(&alignment)?;
+        if shape[1] != stated as usize { refuse(b"alignment of ",&name); return None; }
+        bytes = shape[0];
+    }
+    let known = size(&im.symbols);
+    let id = intern(&mut im.symbols,&name)?;
+    if id != known { return None; }
+    push(&mut im.sizes,bytes)?;
+    if text {
+        push(&mut im.owners,id)?;
+        let room = vec_try_reserve(&mut im.contents,1);
+        if !room { return None; }
+        vec_push(&mut im.contents,data);
+    }
+    Some(id)
+}
+
+fn wide_entry(im: &mut Image, l: &Listing, name: &[u8], offset: usize, bytes: usize) -> Option<usize>
+    uses alloc,io
+{
+    let id = match locate(&im.symbols,&name) {
+        Some(x) => x,
+        None => define(&mut im,&l,&name)?,
+    };
+    if id >= im.sizes.len() { return None; }
+    let limit = im.sizes[id];
+    if bytes > limit || offset > limit-bytes { refuse(b"field outside ",&name); return None; }
+    push_cell(&mut im.cells,[id,offset,bytes,0])
+}
+
+fn whole(im: &mut Image, l: &Listing, name: &[u8]) -> Option<usize> uses alloc,io {
+    let id = match locate(&im.symbols,&name) {
+        Some(x) => x,
+        None => define(&mut im,&l,&name)?,
+    };
+    if id >= im.sizes.len() { return None; }
+    let bytes = im.sizes[id];
+    push_cell(&mut im.cells,[id,0,bytes,0])
+}
+
+fn wide_field(im: &mut Image, l: &Listing, s: &[u8], p: &Place, ty: u8) -> Option<usize> uses alloc,io {
+    let owner = part(&s,&p.owner)?;
+    let base = part(&s,&p.base)?;
+    let mut offsets: Vec<usize> = vec_new();
+    layout(&l,&owner,&mut offsets,16)?;
+    let key = global(&base)?;
+    let have = named(&l,&key)?;
+    let mut want = writer();
+    put(&mut want,b"common global ");
+    put(&mut want,&owner);
+    put(&mut want,b" zeroinitializer, align 8");
+    let text = finish(want)?;
+    let index = amount(&s,&p.index)?;
+    if !equal(&have,&text) || index >= offsets.len() || ty > 4 {
+        let shown = part(&s,&p.text)?;
+        refuse(b"field ",&shown);
+        return None;
+    }
+    let offset = offsets[index];
+    wide_entry(&mut im,&l,&base,offset,width(ty))
+}
+
+// Operands
+
+fn pointer(im: &mut Image, l: &Listing, s: &[u8], p: &Place, ty: u8, out: &mut Writer) -> Option<()>
+    uses alloc,io
+{
+    if p.form == 1 {
+        put(&mut out,b".reg ");
+        put_part(&mut out,&s,&p.base)?;
+        return Some(());
+    }
+    let cell = if !im.wide { narrow_cell(&mut im,&l,&s,&p,ty)? }
+        else if p.form == 3 { wide_field(&mut im,&l,&s,&p,ty)? }
+        else {
+            let base = part(&s,&p.base)?;
+            whole(&mut im,&l,&base)?
+        };
+    put_cell(&mut out,cell);
+    Some(())
+}
+
+fn literal_error(ty: u8, text: &[u8]) uses alloc,io {
+    let mut shown = writer();
+    put_type(&mut shown,ty);
+    put(&mut shown,b" ");
+    put(&mut shown,&text);
+    match finish(shown) { Some(d) => refuse(b"literal ",&d), None => (), }
+}
+
+fn value(im: &mut Image, l: &Listing, s: &[u8], v: &Operand, ty: u8, out: &mut Writer) -> Option<()>
+    uses alloc,io
+{
+    let text = part(&s,&v.text)?;
+    if im.wide && ty == 4 {
+        eprint_bytes(b"pointer as an integer ");
+        if v.form == 1 { eprint_bytes(b"%"); }
+        refuse(b"",&text);
+        return None;
+    }
+    if v.form == 1 {
+        put(&mut out,b".reg ");
+        put(&mut out,&text);
+        return Some(());
+    }
+    if (v.form == 4) != (ty == 4) || (v.form == 3 && ty != 0) {
+        literal_error(ty,&text);
+        return None;
+    }
+    if v.form == 4 {
+        let mut row = 0usize;
+        let mut fuel = l.rows.len();
+        let mut found = false;
+        while fuel > 0 && !found
+            decreases fuel
+        {
+            fuel -= 1;
+            let at = match definition(&l,&text,row) { Some(x) => x, None => { break; }, };
+            row = at.next;
+            let line = part(&l.text,&at)?;
+            found = starts_with(&line,b"private unnamed_addr constant [");
+        }
+        if !found { refuse(b"string ",&text); return None; }
+        let id = intern(&mut im.strings,&text)?;
+        put(&mut out,b".lit (text ");
+        number(&mut out,id as u64);
+        put(&mut out,b")");
+        return Some(());
+    }
+    put(&mut out,b".lit ");
+    if v.form == 3 {
+        if equal(&text,b"true") { put(&mut out,b"1"); } else { put(&mut out,b"0"); }
+        return Some(());
+    }
+    // An i1 literal is -1, 0 or 1. Negative words are printed modulo 2^n.
+    let span = if ty == 0 { 2i128 } else if ty == 1 { 256i128 }
+        else if ty == 2 { 4294967296i128 } else { 18446744073709551616i128 };
+    let n = match parse_i128(&text) {
+        Some(x) => x,
+        None => { refuse(b"literal ",&text); return None; },
+    };
+    if n < -(span/2) || n >= span { refuse(b"literal ",&text); return None; }
+    let word = if n < 0 { n+span } else { n };
+    number128(&mut out,word as u128);
+    Some(())
+}
+
+// Instructions
+
+fn row(code: &mut Writer) -> Option<()> uses alloc {
+    if length(&code)? > 0 { put(&mut code,b",\n    "); }
+    Some(())
+}
+
+fn aligned(s: &[u8], at: &Span, ty: u8) -> Option<()> uses alloc,io {
+    let n = amount(&s,&at)?;
+    if n == width(ty) { return Some(()); }
+    let shown = part(&s,&at)?;
+    let mut text = writer();
+    put_type(&mut text,ty);
+    put(&mut text,b" ");
+    put(&mut text,&shown);
+    let detail = finish(text)?;
+    refuse(b"alignment ",&detail);
+    None
+}
+
+fn unknown(s: &[u8]) -> Option<()> uses io {
+    refuse(b"instruction ",&s);
+    None
+}
+
+// The operations without memory are the same in both images. False
+// means that the line has another opcode or an operand out of place.
+fn scalar(im: &mut Image, l: &Listing, s: &[u8], code: &mut Writer) -> Option<bool> uses alloc,io {
+    let mut c = start(0);
+    literal(&s,&mut c,b"%");
+    let id = digits(&s,&mut c);
+    literal(&s,&mut c,b" = ");
+    if !c.ok { return Some(false); }
+    let mut out = writer();
+    let form = one_of(&s,&mut c,b"alloca |zext |trunc ");
+    if form == 1 {
+        let ty = kind(&s,&mut c);
+        literal(&s,&mut c,b", align ");
+        let n = digits(&s,&mut c);
+        if !complete(&s,&c) { return Some(false); }
+        aligned(&s,&n,ty)?;
+        put(&mut out,b".alloca ");
+        put_part(&mut out,&s,&id)?;
+        put(&mut out,b" .");
+        put_type(&mut out,held(im.wide,ty));
+    } else if form > 1 {
+        let narrow = form == 3;
+        let from = kind(&s,&mut c);
+        literal(&s,&mut c,b" %");
+        if c.ok && c.at > 0 { c.at -= 1; }
+        let v = operand(&s,&mut c);
+        literal(&s,&mut c,b" to ");
+        let to = kind(&s,&mut c);
+        if !complete(&s,&c) || from == 4 || to == 4 { return Some(false); }
+        if (!narrow && from >= to) || (narrow && from <= to) {
+            refuse(b"conversion ",&s);
+            return None;
+        }
+        if narrow { put(&mut out,b".trunc "); } else { put(&mut out,b".zext "); }
+        put_part(&mut out,&s,&id)?;
+        put(&mut out,b" .");
+        put_type(&mut out,from);
+        put(&mut out,b" .");
+        put_type(&mut out,to);
+        put(&mut out,b" (");
+        value(&mut im,&l,&s,&v,from,&mut out)?;
+        put(&mut out,b")");
+    } else {
+        let compare = optional(&s,&mut c,b"icmp ");
+        let from = c.at;
+        let mut known = 0usize;
+        if compare { known = one_of(&s,&mut c,b"eq |ne |uge "); }
+        else { known = one_of(&s,&mut c,b"and |or |xor |shl |lshr "); }
+        if known == 0 || c.at <= from { return Some(false); }
+        let op = Span { start: from, end: c.at-1, next: c.at-1 };
+        let ty = kind(&s,&mut c);
+        literal(&s,&mut c,b" ");
+        let left = operand(&s,&mut c);
+        literal(&s,&mut c,b", ");
+        let right = operand(&s,&mut c);
+        if !complete(&s,&c) || ty == 4 { return Some(false); }
+        if compare { put(&mut out,b".cmp "); } else { put(&mut out,b".bin "); }
+        put_part(&mut out,&s,&id)?;
+        put(&mut out,b" .");
+        put_part(&mut out,&s,&op)?;
+        put(&mut out,b" .");
+        put_type(&mut out,ty);
+        put(&mut out,b" (");
+        value(&mut im,&l,&s,&left,ty,&mut out)?;
+        put(&mut out,b") (");
+        value(&mut im,&l,&s,&right,ty,&mut out)?;
+        put(&mut out,b")");
+    }
+    let text = finish(out)?;
+    row(&mut code)?;
+    if im.wide { put(&mut code,b".base ("); }
+    put(&mut code,&text);
+    if im.wide { put(&mut code,b")"); }
+    Some(true)
+}
+
+fn record(im: &mut Image, name: &[u8], shape: &[u8]) -> Option<()> uses alloc {
+    let key = intern(&mut im.names,&name)?;
+    let sig = intern(&mut im.shapes,&shape)?;
+    let room = vec_try_reserve(&mut im.calls,1);
+    if !room { return None; }
+    vec_push(&mut im.calls,[key,sig]);
+    Some(())
+}
+
+fn letter(ty: u8) -> [u8;1] {
+    [97+ty%8]
+}
+
+fn argument_error(text: &[u8]) -> Option<()> uses io {
+    refuse(b"argument ",&text);
+    None
+}
+
+fn narrow_argument(im: &mut Image, l: &Listing, a: &[u8], out: &mut Writer, shape: &mut Writer) -> Option<()>
+    uses alloc,io
+{
+    let mut c = start(0);
+    let ty = kind(&a,&mut c);
+    literal(&a,&mut c,b" noundef ");
+    if ty == 0 { optional(&a,&mut c,b"zeroext "); }
+    let v = operand(&a,&mut c);
+    if !complete(&a,&c) { return argument_error(&a); }
+    put(&mut out,b"(.");
+    put_type(&mut out,held(false,ty));
+    put(&mut out,b", ");
+    value(&mut im,&l,&a,&v,ty,&mut out)?;
+    put(&mut out,b")");
+    let tag = letter(held(false,ty));
+    put(&mut shape,&tag);
+    Some(())
+}
+
+fn wide_argument(im: &mut Image, l: &Listing, a: &[u8], out: &mut Writer, shape: &mut Writer) -> Option<()>
+    uses alloc,io
+{
+    let mut c = start(0);
+    let found = optional(&a,&mut c,b"[2 x i64] %");
+    if found {
+        let n = digits(&a,&mut c);
+        if !complete(&a,&c) { return argument_error(&a); }
+        put(&mut out,b".raw ");
+        put_part(&mut out,&a,&n)?;
+        put(&mut shape,b"g");
+        return Some(());
+    }
+    let found = optional(&a,&mut c,b"ptr");
+    if found {
+        optional(&a,&mut c,b" noundef");
+        literal(&a,&mut c,b" ");
+        let p = place(&a,&mut c);
+        if !complete(&a,&c) || p.form == 3 { return argument_error(&a); }
+        put(&mut out,b".ptr (");
+        pointer(&mut im,&l,&a,&p,9,&mut out)?;
+        put(&mut out,b")");
+        put(&mut shape,b"e");
+        return Some(());
+    }
+    let ty = kind(&a,&mut c);
+    let defined = optional(&a,&mut c,b" noundef");
+    let extended = optional(&a,&mut c,b" zeroext");
+    literal(&a,&mut c,b" ");
+    let v = operand(&a,&mut c);
+    if !complete(&a,&c) || extended != (ty == 0 && defined) { return argument_error(&a); }
+    put(&mut out,b".int .");
+    put_type(&mut out,ty);
+    put(&mut out,b" (");
+    value(&mut im,&l,&a,&v,ty,&mut out)?;
+    put(&mut out,b")");
+    let tag = letter(ty);
+    put(&mut shape,&tag);
+    Some(())
+}
+
+fn call(im: &mut Image, l: &Listing, s: &[u8], code: &mut Writer) -> Option<()> uses alloc,io {
+    let mut c = start(0);
+    let stored = optional(&s,&mut c,b"%");
+    let mut id = Span { start: 0, end: 0, next: 0 };
+    if stored {
+        id = digits(&s,&mut c);
+        literal(&s,&mut c,b" = ");
+    } else if !im.wide { return unknown(&s); }
+    literal(&s,&mut c,b"call ");
+    let mut ty = 5u8;
+    let mut empty = false;
+    if im.wide { empty = optional(&s,&mut c,b"void"); }
+    if !empty {
+        let extended = optional(&s,&mut c,b"zeroext ");
+        ty = kind(&s,&mut c);
+        if extended && ty != 0 { return unknown(&s); }
+    }
+    literal(&s,&mut c,b" @");
+    let target = name(&s,&mut c);
+    literal(&s,&mut c,b"(");
+    let mut end = s.len();
+    if im.wide && end > 0 && s[end-1] != 41 {
+        end = before_digits(&s);
+        if end == s.len() { return unknown(&s); }
+        end = match back(&s,end,b" #") { Some(n) => n, None => { return unknown(&s); }, };
+    }
+    if !c.ok || end <= c.at || end > s.len() || s[end-1] != 41 { return unknown(&s); }
+    let inner = Span { start: c.at, end: end-1, next: end };
+    let text = part(&s,&inner)?;
+    let key = part(&s,&target)?;
+    let mut args = writer();
+    let mut shape = writer();
+    let tag = letter(ty);
+    put(&mut shape,&tag);
+    if text.len() > 0 {
+        let fields = split_ranges(&text,b", ")?;
+        for i in 0usize..fields.len() {
+            if i >= fields.len() { return None; }
+            let a = part(&text,&fields[i])?;
+            if i > 0 { put(&mut args,b", "); }
+            if im.wide { wide_argument(&mut im,&l,&a,&mut args,&mut shape)?; }
+            else { narrow_argument(&mut im,&l,&a,&mut args,&mut shape)?; }
+        }
+    }
+    if (ty == 5) == stored { refuse(b"result ",&s); return None; }
+    let sig = finish(shape)?;
+    let list = finish(args)?;
+    record(&mut im,&key,&sig)?;
+    row(&mut code)?;
+    put(&mut code,b".call ");
+    if !im.wide {
+        put_part(&mut code,&s,&id)?;
+        put(&mut code,b" .");
+        put_type(&mut code,ty);
+    } else if ty == 5 {
+        put(&mut code,b".nothing");
+    } else if ty == 4 {
+        put(&mut code,b"(.ptr ");
+        put_part(&mut code,&s,&id)?;
+        put(&mut code,b")");
+    } else {
+        put(&mut code,b"(.int ");
+        put_part(&mut code,&s,&id)?;
+        put(&mut code,b" .");
+        put_type(&mut code,ty);
+        put(&mut code,b")");
+    }
+    put(&mut code,b" \"");
+    put(&mut code,&key);
+    put(&mut code,b"\" [");
+    put(&mut code,&list);
+    put(&mut code,b"]");
+    Some(())
+}
+
+fn narrow_step(im: &mut Image, l: &Listing, s: &[u8], code: &mut Writer) -> Option<()> uses alloc,io {
+    let mut c = start(0);
+    let found = optional(&s,&mut c,b"store ");
+    if found {
+        let ty = kind(&s,&mut c);
+        literal(&s,&mut c,b" ");
+        let v = operand(&s,&mut c);
+        literal(&s,&mut c,b", ptr ");
+        let p = place(&s,&mut c);
+        literal(&s,&mut c,b", align ");
+        let n = digits(&s,&mut c);
+        if !complete(&s,&c) { return unknown(&s); }
+        aligned(&s,&n,ty)?;
+        row(&mut code)?;
+        put(&mut code,b".store .");
+        put_type(&mut code,held(false,ty));
+        put(&mut code,b" (");
+        value(&mut im,&l,&s,&v,ty,&mut code)?;
+        put(&mut code,b") (");
+        pointer(&mut im,&l,&s,&p,ty,&mut code)?;
+        put(&mut code,b")");
+        return Some(());
+    }
+    literal(&s,&mut c,b"%");
+    let id = digits(&s,&mut c);
+    literal(&s,&mut c,b" = ");
+    let found = optional(&s,&mut c,b"load ");
+    if found {
+        let ty = kind(&s,&mut c);
+        literal(&s,&mut c,b", ptr ");
+        let p = place(&s,&mut c);
+        literal(&s,&mut c,b", align ");
+        let n = digits(&s,&mut c);
+        if !complete(&s,&c) { return unknown(&s); }
+        aligned(&s,&n,ty)?;
+        row(&mut code)?;
+        put(&mut code,b".load ");
+        put_part(&mut code,&s,&id)?;
+        put(&mut code,b" .");
+        put_type(&mut code,held(false,ty));
+        put(&mut code,b" (");
+        pointer(&mut im,&l,&s,&p,ty,&mut code)?;
+        put(&mut code,b")");
+        return Some(());
+    }
+    let found = optional(&s,&mut c,b"call ");
+    if found { return call(&mut im,&l,&s,&mut code); }
+    let done = scalar(&mut im,&l,&s,&mut code)?;
+    if done { return Some(()); }
+    unknown(&s)
+}
+
+// An alignment above the natural one is a separate check in the proof.
+fn access(code: &mut Writer, p: &[u8], natural: usize, stated: usize) -> Option<()> uses alloc,io {
+    if stated == natural { return Some(()); }
+    if stated < natural || (stated != 2 && stated != 4 && stated != 8) {
+        let mut shown = writer();
+        number(&mut shown,stated as u64);
+        let text = finish(shown)?;
+        refuse(b"alignment ",&text);
+        return None;
+    }
+    row(&mut code)?;
+    put(&mut code,b".aligned ");
+    number(&mut code,stated as u64);
+    put(&mut code,b" (");
+    put(&mut code,&p);
+    put(&mut code,b")");
+    Some(())
+}
+
+fn address(im: &mut Image, l: &Listing, s: &[u8], p: &Place, ty: u8) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    pointer(&mut im,&l,&s,&p,ty,&mut out)?;
+    finish(out)
+}
+
+fn wide_store(im: &mut Image, l: &Listing, s: &[u8], code: &mut Writer) -> Option<()> uses alloc,io {
+    let mut c = start(6);
+    let found = optional(&s,&mut c,b"[2 x i64] %");
+    if found {
+        let id = digits(&s,&mut c);
+        literal(&s,&mut c,b", ptr ");
+        let p = place(&s,&mut c);
+        literal(&s,&mut c,b", align 8");
+        if !complete(&s,&c) { return unknown(&s); }
+        let to = address(&mut im,&l,&s,&p,9)?;
+        row(&mut code)?;
+        put(&mut code,b".give 16 ");
+        put_part(&mut code,&s,&id)?;
+        put(&mut code,b" (");
+        put(&mut code,&to);
+        put(&mut code,b")");
+        return Some(());
+    }
+    let mut d = start(6);
+    let found = optional(&s,&mut d,b"ptr ");
+    if found {
+        let from = place(&s,&mut d);
+        literal(&s,&mut d,b", ptr ");
+        let p = place(&s,&mut d);
+        literal(&s,&mut d,b", align ");
+        let n = digits(&s,&mut d);
+        if complete(&s,&d) && from.form != 3 {
+            let to = address(&mut im,&l,&s,&p,4)?;
+            let stated = amount(&s,&n)?;
+            access(&mut code,&to,8,stated)?;
+            let source = address(&mut im,&l,&s,&from,9)?;
+            row(&mut code)?;
+            put(&mut code,b".storep (");
+            put(&mut code,&source);
+            put(&mut code,b") (");
+            put(&mut code,&to);
+            put(&mut code,b")");
+            return Some(());
+        }
+    }
+    let ty = kind(&s,&mut c);
+    literal(&s,&mut c,b" ");
+    let v = operand(&s,&mut c);
+    literal(&s,&mut c,b", ptr ");
+    let p = place(&s,&mut c);
+    literal(&s,&mut c,b", align ");
+    let n = digits(&s,&mut c);
+    if !complete(&s,&c) { return unknown(&s); }
+    let stated = amount(&s,&n)?;
+    if ty == 4 {
+        // An integer is no pointer, even with the right alignment.
+        aligned(&s,&n,ty)?;
+        let mut unused = writer();
+        return value(&mut im,&l,&s,&v,ty,&mut unused);
+    }
+    let to = address(&mut im,&l,&s,&p,ty)?;
+    access(&mut code,&to,width(ty),stated)?;
+    row(&mut code)?;
+    put(&mut code,b".base (.store .");
+    put_type(&mut code,ty);
+    put(&mut code,b" (");
+    value(&mut im,&l,&s,&v,ty,&mut code)?;
+    put(&mut code,b") (");
+    put(&mut code,&to);
+    put(&mut code,b"))");
+    Some(())
+}
+
+fn wide_load(im: &mut Image, l: &Listing, s: &[u8], id: &Span, at: usize, code: &mut Writer) -> Option<()>
+    uses alloc,io
+{
+    let mut c = start(at);
+    let found = optional(&s,&mut c,b"[2 x i64]");
+    if found {
+        literal(&s,&mut c,b", ptr ");
+        let p = place(&s,&mut c);
+        literal(&s,&mut c,b", align 8");
+        if !complete(&s,&c) { return unknown(&s); }
+        let from = address(&mut im,&l,&s,&p,9)?;
+        row(&mut code)?;
+        put(&mut code,b".take ");
+        put_part(&mut code,&s,&id)?;
+        put(&mut code,b" 16 (");
+        put(&mut code,&from);
+        put(&mut code,b")");
+        return Some(());
+    }
+    let ty = kind(&s,&mut c);
+    literal(&s,&mut c,b", ptr ");
+    let p = place(&s,&mut c);
+    literal(&s,&mut c,b", align ");
+    let n = digits(&s,&mut c);
+    if !complete(&s,&c) { return unknown(&s); }
+    let from = address(&mut im,&l,&s,&p,ty)?;
+    let stated = amount(&s,&n)?;
+    access(&mut code,&from,width(ty),stated)?;
+    row(&mut code)?;
+    if ty == 4 { put(&mut code,b".loadp "); } else { put(&mut code,b".base (.load "); }
+    put_part(&mut code,&s,&id)?;
+    if ty != 4 {
+        put(&mut code,b" .");
+        put_type(&mut code,ty);
+    }
+    put(&mut code,b" (");
+    put(&mut code,&from);
+    if ty == 4 { put(&mut code,b")"); } else { put(&mut code,b"))"); }
+    Some(())
+}
+
+fn shift(im: &mut Image, l: &Listing, s: &[u8], id: &Span, at: usize, code: &mut Writer) -> Option<()>
+    uses alloc,io
+{
+    let mut c = start(at);
+    let field = optional(&s,&mut c,b"nuw ");
+    let from = c.at;
+    let mut offset = writer();
+    let mut base = Place { form: 0, text: again(&id), base: again(&id), owner: again(&id), index: again(&id) };
+    let mut single_element = false;
+    if !field { single_element = optional(&s,&mut c,b"[1 x %struct."); }
+    if field {
+        let found = optional(&s,&mut c,b"%struct.");
+        if !found { literal(&s,&mut c,b"%union."); }
+        let tail = name(&s,&mut c);
+        literal(&s,&mut c,b", ptr ");
+        base = place(&s,&mut c);
+        literal(&s,&mut c,b", i32 0, i32 ");
+        let n = digits(&s,&mut c);
+        if !complete(&s,&c) || base.form != 1 { return unknown(&s); }
+        let owner = piece(&s,from,tail.end)?;
+        let mut offsets: Vec<usize> = vec_new();
+        layout(&l,&owner,&mut offsets,16)?;
+        let index = amount(&s,&n)?;
+        if index >= offsets.len() { refuse(b"field ",&s); return None; }
+        put(&mut offset,b".lit ");
+        number(&mut offset,offsets[index] as u64);
+    } else if single_element {
+        let tail = name(&s,&mut c);
+        literal(&s,&mut c,b"], ptr ");
+        base = place(&s,&mut c);
+        literal(&s,&mut c,b", i64 0, i64 0");
+        if !complete(&s,&c) || base.form != 1 { return unknown(&s); }
+        if tail.end >= s.len() { return unknown(&s); }
+        let owner = piece(&s,from,tail.end+1)?;
+        let mut offsets: Vec<usize> = vec_new();
+        layout(&l,&owner,&mut offsets,16)?;
+        put(&mut offset,b".lit 0");
+    } else {
+        literal(&s,&mut c,b"i8, ptr ");
+        base = place(&s,&mut c);
+        literal(&s,&mut c,b", i64 ");
+        let v = operand(&s,&mut c);
+        if !complete(&s,&c) || base.form != 1 || v.form == 0 || v.form > 2 ||
+           v.text.start >= s.len() || s[v.text.start] == 45 { return unknown(&s); }
+        value(&mut im,&l,&s,&v,3,&mut offset)?;
+    }
+    let amount_text = finish(offset)?;
+    let from_text = address(&mut im,&l,&s,&base,9)?;
+    row(&mut code)?;
+    put(&mut code,b".shift ");
+    put_part(&mut code,&s,&id)?;
+    put(&mut code,b" (");
+    put(&mut code,&from_text);
+    put(&mut code,b") (");
+    put(&mut code,&amount_text);
+    put(&mut code,b")");
+    Some(())
+}
+
+fn room(l: &Listing, s: &[u8], id: &Span, at: usize, code: &mut Writer) -> Option<bool> uses alloc,io {
+    let mut c = start(at);
+    let found = optional(&s,&mut c,b"ptr");
+    if !found {
+        literal(&s,&mut c,b"%struct.");
+        name(&s,&mut c);
+    }
+    let end = c.at;
+    literal(&s,&mut c,b", align ");
+    let n = digits(&s,&mut c);
+    if !complete(&s,&c) {
+        if find(&s,b"ptr",0) < s.len() { refuse(b"slot ",&s); return None; }
+        return Some(false);
+    }
+    let ty = piece(&s,at,end)?;
+    let mut offsets: Vec<usize> = vec_new();
+    let shape = layout(&l,&ty,&mut offsets,16)?;
+    let stated = amount(&s,&n)?;
+    if shape[1] != stated || shape[0] > 16 { refuse(b"slot ",&s); return None; }
+    row(&mut code)?;
+    put(&mut code,b".room ");
+    put_part(&mut code,&s,&id)?;
+    put(&mut code,b" ");
+    number(&mut code,shape[0] as u64);
+    put(&mut code,b" ");
+    number(&mut code,shape[1] as u64);
+    Some(true)
+}
+
+fn wide_step(im: &mut Image, l: &Listing, s: &[u8], code: &mut Writer) -> Option<()> uses alloc,io {
+    if starts_with(&s,b"store ") { return wide_store(&mut im,&l,&s,&mut code); }
+    if starts_with(&s,b"call ") { return call(&mut im,&l,&s,&mut code); }
+    let mut c = start(0);
+    literal(&s,&mut c,b"%");
+    let id = digits(&s,&mut c);
+    literal(&s,&mut c,b" = ");
+    let load = optional(&s,&mut c,b"load ");
+    if load { return wide_load(&mut im,&l,&s,&id,c.at,&mut code); }
+    let calls = optional(&s,&mut c,b"call ");
+    if calls { return call(&mut im,&l,&s,&mut code); }
+    let element = optional(&s,&mut c,b"getelementptr inbounds ");
+    if element { return shift(&mut im,&l,&s,&id,c.at,&mut code); }
+    let space = optional(&s,&mut c,b"alloca ");
+    let mut extends = false;
+    let mut sum = false;
+    if !space { extends = optional(&s,&mut c,b"sext i32 "); }
+    if !space && !extends { sum = optional(&s,&mut c,b"add i64 "); }
+    if space {
+        let kept = room(&l,&s,&id,c.at,&mut code)?;
+        if kept { return Some(()); }
+    } else if extends || sum {
+        let v = operand(&s,&mut c);
+        let mut amount_at = Operand { form: 2, text: again(&id) };
+        if sum {
+            literal(&s,&mut c,b", ");
+            amount_at = operand(&s,&mut c);
+        } else { literal(&s,&mut c,b" to i64"); }
+        if !complete(&s,&c) || v.form != 1 || amount_at.form != 2 ||
+           amount_at.text.start >= s.len() || s[amount_at.text.start] == 45 { return unknown(&s); }
+        row(&mut code)?;
+        if sum { put(&mut code,b".add "); } else { put(&mut code,b".sext "); }
+        put_part(&mut code,&s,&id)?;
+        if sum { put(&mut code,b" .i64 ("); } else { put(&mut code,b" .i32 .i64 ("); }
+        value(&mut im,&l,&s,&v,3,&mut code)?;
+        if sum {
+            put(&mut code,b") (");
+            value(&mut im,&l,&s,&amount_at,3,&mut code)?;
+        }
+        put(&mut code,b")");
+        return Some(());
+    }
+    let done = scalar(&mut im,&l,&s,&mut code)?;
+    if done { return Some(()); }
+    unknown(&s)
+}
+
+// Functions
+
+// The failing branch of sail_assert prints a message and calls exit(1).
+fn abort_text() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"  %10 = load ptr, ptr @__stderrp, align 8\n  %11 = load ptr, ptr %4, align 8\n");
+    put(&mut out,b"  %12 = call i32 (ptr, ptr, ...) @fprintf(ptr noundef %10, ptr noundef @.str.1, ptr noundef %11) #3\n");
+    put(&mut out,b"  call void @exit(i32 noundef 1) #4\n  unreachable\n");
+    finish(out)
+}
+
+// The label of a block line, or a failed scan for any other line.
+fn block_label(s: &[u8], c: &mut Scan) -> Span {
+    let n = digits(&s,&mut c);
+    literal(&s,&mut c,b": ");
+    while c.ok && c.at < s.len() && s[c.at] == 32
+        decreases s.len()-c.at
+    {
+        c.at += 1;
+    }
+    literal(&s,&mut c,b"; ");
+    let found = optional(&s,&mut c,b"No predecessors!");
+    if found { return n; }
+    literal(&s,&mut c,b"preds = ");
+    let from = c.at;
+    while c.ok && c.at < s.len() && (s[c.at] == 37 || s[c.at] == 44 || s[c.at] == 32 || (s[c.at] >= 48 && s[c.at] <= 57))
+        decreases s.len()-c.at
+    {
+        c.at += 1;
+    }
+    if c.at == from { c.ok = false; }
+    n
+}
+
+fn header(im: &Image, line: &[u8], want: &[u8], shape: &mut Writer) -> Option<usize> uses alloc,io {
+    let mut c = start(0);
+    literal(&line,&mut c,b"define ");
+    optional(&line,&mut c,b"internal ");
+    let mut ty = 5u8;
+    let mut empty = false;
+    if im.wide { empty = optional(&line,&mut c,b"void"); }
+    if !empty {
+        let extended = optional(&line,&mut c,b"zeroext ");
+        ty = kind(&line,&mut c);
+        if extended && ty != 0 { c.ok = false; }
+    }
+    literal(&line,&mut c,b" @");
+    let key = name(&line,&mut c);
+    literal(&line,&mut c,b"(");
+    // The parameters end at the last parenthesis before the attributes.
+    let mut end = 0usize;
+    match back(&line,line.len(),b" {") { Some(n) => { end = n; }, None => (), }
+    let tail = end;
+    if end > line.len() { return None; }
+    end = before_digits(&line[0..end]);
+    let mut close = 0usize;
+    if end < tail { match back(&line,end,b") #") { Some(n) => { close = n; }, None => (), } }
+    let given = piece(&line,key.start,key.end)?;
+    if !c.ok || close < c.at || !equal(&given,&want) {
+        refuse(b"header ",&line);
+        return None;
+    }
+    let tag = letter(ty);
+    put(&mut shape,&tag);
+    let params = piece(&line,c.at,close)?;
+    if params.len() == 0 { return Some(0); }
+    let fields = split_ranges(&params,b", ")?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let p = part(&params,&fields[i])?;
+        let mut d = start(0);
+        let mut held_as = 6u8;
+        let mut pair = false;
+        if im.wide { pair = optional(&p,&mut d,b"[2 x i64] %"); }
+        if !pair {
+            let given = kind(&p,&mut d);
+            literal(&p,&mut d,b" noundef ");
+            if given == 0 { optional(&p,&mut d,b"zeroext "); }
+            literal(&p,&mut d,b"%");
+            held_as = held(im.wide,given);
+        }
+        let n = digits(&p,&mut d);
+        let mut same = complete(&p,&d);
+        if same { same = amount(&p,&n)? == i; }
+        if !same { refuse(b"parameter ",&p); return None; }
+        let tag = letter(held_as);
+        put(&mut shape,&tag);
+    }
+    Some(fields.len())
+}
+
+fn terminator(im: &mut Image, l: &Listing, s: &[u8], returned: u8, targets: &mut Vec<usize>, out: &mut Writer)
+    -> Option<bool> uses alloc,io
+{
+    let mut c = start(0);
+    let found = optional(&s,&mut c,b"br label %");
+    if found {
+        let n = digits(&s,&mut c);
+        if !complete(&s,&c) { return Some(false); }
+        let to = amount(&s,&n)?;
+        push(&mut targets,to)?;
+        if im.wide { put(&mut out,b".base ("); }
+        put(&mut out,b".jump ");
+        put_part(&mut out,&s,&n)?;
+        if im.wide { put(&mut out,b")"); }
+        return Some(true);
+    }
+    let found = optional(&s,&mut c,b"br i1 %");
+    if found {
+        let v = digits(&s,&mut c);
+        literal(&s,&mut c,b", label %");
+        let yes = digits(&s,&mut c);
+        literal(&s,&mut c,b", label %");
+        let no = digits(&s,&mut c);
+        if !complete(&s,&c) { return Some(false); }
+        let first = amount(&s,&yes)?;
+        let second = amount(&s,&no)?;
+        push(&mut targets,first)?;
+        push(&mut targets,second)?;
+        if im.wide { put(&mut out,b".base ("); }
+        put(&mut out,b".branch (.reg ");
+        put_part(&mut out,&s,&v)?;
+        put(&mut out,b") ");
+        put_part(&mut out,&s,&yes)?;
+        put(&mut out,b" ");
+        put_part(&mut out,&s,&no)?;
+        if im.wide { put(&mut out,b")"); }
+        return Some(true);
+    }
+    let found = optional(&s,&mut c,b"ret ");
+    if !found { return Some(false); }
+    let mut ty = 5u8;
+    let mut v = Operand { form: 0, text: Span { start: 0, end: 0, next: 0 } };
+    let mut empty = false;
+    if im.wide { empty = optional(&s,&mut c,b"void"); }
+    if !empty {
+        ty = kind(&s,&mut c);
+        literal(&s,&mut c,b" ");
+        v = operand(&s,&mut c);
+    }
+    if !complete(&s,&c) { return Some(false); }
+    if ty != returned { refuse(b"return type",b""); return None; }
+    if im.wide && ty == 5 { put(&mut out,b".void"); return Some(true); }
+    if im.wide && ty == 4 {
+        put(&mut out,b".retp (");
+        if v.form == 1 {
+            put(&mut out,b".reg ");
+            put_part(&mut out,&s,&v.text)?;
+        } else {
+            let text = part(&s,&v.text)?;
+            if text.len() == 0 { return None; }
+            let cell = whole(&mut im,&l,&text[1..text.len()])?;
+            put_cell(&mut out,cell);
+        }
+        put(&mut out,b")");
+        return Some(true);
+    }
+    if im.wide { put(&mut out,b".base ("); }
+    put(&mut out,b".ret .");
+    put_type(&mut out,ty);
+    put(&mut out,b" (");
+    value(&mut im,&l,&s,&v,ty,&mut out)?;
+    put(&mut out,b")");
+    if im.wide { put(&mut out,b")"); }
+    Some(true)
+}
+
+fn close_block(blocks: &mut Writer, label: usize, code: Writer, last: &[u8]) -> Option<()> uses alloc {
+    if length(&blocks)? > 0 { put(&mut blocks,b",\n"); }
+    let text = finish(code)?;
+    put(&mut blocks,b"  \xe2\x9f\xa8");
+    number(&mut blocks,label as u64);
+    put(&mut blocks,b", [");
+    put(&mut blocks,&text);
+    put(&mut blocks,b"], ");
+    put(&mut blocks,&last);
+    put(&mut blocks,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn contains(rows: &[usize], n: usize) -> bool {
+    for i in 0usize..rows.len() { if rows[i] == n { return true; } }
+    false
+}
+
+// The result is the signature and parameter count. The blocks go to out.
+fn function(im: &mut Image, l: &Listing, key: &[u8], text: &[u8], out: &mut Writer) -> Option<[usize;2]>
+    uses alloc,io
+{
+    for i in 0usize..text.len() {
+        if text[i] > 126 || (text[i] < 32 && text[i] != 10) { refuse(b"byte in ",&key); return None; }
+    }
+    let asserts = equal(&key,b"sail_assert");
+    let abort = abort_text()?;
+    let mut abort_at = text.len();
+    if asserts {
+        if occurrences(&text,&abort) != 1 { refuse(b"assertion failure path",b""); return None; }
+        abort_at = find(&text,&abort,0);
+    }
+    let mut end = find(&text,b"\n",0);
+    let mut shape = writer();
+    let count = header(&im,&text[0..end],&key,&mut shape)?;
+    let sig = finish(shape)?;
+    if sig.len() == 0 { return None; }
+    let returned = letter_type(sig[0]);
+    let mut labels: Vec<usize> = vec_new();
+    let mut targets: Vec<usize> = vec_new();
+    let mut label = count;
+    let mut code = writer();
+    let mut last: Vec<u8> = vec_new();
+    // The body ends before its closing brace and newline.
+    if text.len() < 3 || end >= text.len() { return None; }
+    let stop = text.len()-2;
+    let mut p = end+1;
+    while p < stop
+        decreases stop-p
+    {
+        if p == abort_at {
+            if last.len() != 0 { refuse(b"line ",b"  abort"); return None; }
+            last = if im.wide { copy(b".base .abort")? } else { copy(b".abort")? };
+            if abort.len() == 0 || abort.len() > stop-p { return None; }
+            p += abort.len();
+            continue;
+        }
+        end = find(&text,b"\n",p);
+        if end >= stop { end = stop-1; }
+        if end < p { return None; }
+        let line = copy(&text[p..end])?;
+        p = end+1;
+        if line.len() == 0 { continue; }
+        let mut c = start(0);
+        let n = block_label(&line,&mut c);
+        if complete(&line,&c) {
+            if last.len() == 0 { refuse(b"open block",b""); return None; }
+            push(&mut labels,label)?;
+            close_block(&mut out,label,code,&last)?;
+            label = amount(&line,&n)?;
+            code = writer();
+            last = vec_new();
+            continue;
+        }
+        if last.len() != 0 || !starts_with(&line,b"  ") { refuse(b"line ",&line); return None; }
+        let mut ending = writer();
+        let ends = terminator(&mut im,&l,&line[2..line.len()],returned,&mut targets,&mut ending)?;
+        if ends {
+            last = finish(ending)?;
+        } else if im.wide { wide_step(&mut im,&l,&line[2..line.len()],&mut code)?; }
+        else { narrow_step(&mut im,&l,&line[2..line.len()],&mut code)?; }
+    }
+    if last.len() == 0 { refuse(b"open function",b""); return None; }
+    push(&mut labels,label)?;
+    close_block(&mut out,label,code,&last)?;
+    let mut good = true;
+    for i in 0usize..labels.len() {
+        if contains(&labels[0..i],labels[i]) { good = false; }
+    }
+    for i in 0usize..targets.len() {
+        if !contains(&labels,targets[i]) { good = false; }
+    }
+    if !good { refuse(b"labels",b""); return None; }
+    let id = intern(&mut im.shapes,&sig)?;
+    Some([id,count])
+}
+
+// Reachable functions
+
+fn helper(wide: bool, key: &[u8]) -> Option<usize> uses alloc {
+    if equal(&key,b"sail_assert") { return Some(2); }
+    let known = if wide {
+        split_words(b"safe_rshift kill_sail_string copy_sail_string create_sail_string sail_int_get_ui convert_sail_int_of_mach_int recreate_sail_int sail_free sail_malloc")?
+    } else { split_words(b"safe_rshift update_fbits")? };
+    for i in 0usize..known.len() {
+        if i >= known.len() { return None; }
+        if equal(&known[i],&key) { return Some(1); }
+    }
+    Some(3)
+}
+
+// Library names with the letters of the result and parameter types. The
+// memory models define these functions. The names are in sorted order.
+fn library() -> Option<Vec<Vec<u8>>> uses alloc {
+    split_words(b"__gmpz_get_ui de __gmpz_set_si fed __gmpz_set_ui fed __strcpy_chk eeed free fe llvm.objectsize.i64.p0 deaaa malloc ed realloc eed strlen de")
+}
+
+fn library_shape(rows: &[Vec<u8>], key: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < rows.len()
+        decreases rows.len()-i
+    {
+        if equal(&rows[i],&key) { return i+1; }
+        if rows.len()-i < 2 { return 0; }
+        i += 2;
+    }
+    0
+}
+
+fn targets(wide: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    if wide {
+        return split_words(b"zdecode_cfinv_aarch64_instrs_integer_flags_cfinv zdecode_axflag_aarch64_instrs_integer_flags_axflag zdecode_xaflag_aarch64_instrs_integer_flags_xaflag zdecode_aarch32_instrs_SETPAN_A1enc_A_txt zdecode_aarch32_instrs_SETPAN_T1enc_A_txt");
+    }
+    split_words(b"zexecute_aarch64_instrs_integer_flags_cfinv zexecute_aarch64_instrs_integer_flags_axflag zexecute_aarch64_instrs_integer_flags_xaflag zexecute_aarch32_instrs_SETPAN_Op_A_txt zexecute_aarch32_instrs_SEVL_Op_A_txt zdecode_aarch32_instrs_SEVL_A1enc_A_txt zdecode_aarch32_instrs_SEVL_T1enc_A_txt zdecode_aarch32_instrs_SEVL_T2enc_A_txt")
+}
+
+fn is_done(work: &Work, id: usize) -> bool {
+    for i in 0usize..work.done.len() { if work.done[i][0] == id { return true; } }
+    false
+}
+
+fn lower_one(im: &mut Image, work: &mut Work, l: &Listing, from: usize, id: usize, key: &[u8]) -> Option<()>
+    uses alloc,io
+{
+    let at = match body(&l,&key) {
+        Some(x) => x,
+        None => { refuse(b"external ",&key); return None; },
+    };
+    let text = part(&l.text,&at)?;
+    let first = im.calls.len();
+    let mut out = writer();
+    im.runtime = from != 0;
+    let found = function(&mut im,&l,&key,&text,&mut out)?;
+    let blocks = finish(out)?;
+    let ready = vec_try_reserve(&mut work.done,1);
+    let space = vec_try_reserve(&mut work.bodies,1);
+    let more = vec_try_reserve(&mut work.spans,1);
+    if !ready || !space || !more { return None; }
+    vec_push(&mut work.done,[id,found[0],found[1],from]);
+    vec_push(&mut work.spans,[at.start,at.end]);
+    vec_push(&mut work.bodies,blocks);
+    if first > im.calls.len() { return None; }
+    for i in first..im.calls.len() { push(&mut work.queue,im.calls[i][0])?; }
+    Some(())
+}
+
+fn reach(im: &mut Image, m: &Listing, s: &Listing, f: &Listing) -> Option<Work> uses alloc,io {
+    let mut work = Work { queue: vec_new(), done: vec_new(), spans: vec_new(), bodies: vec_new() };
+    let outside = library()?;
+    let roots = targets(im.wide)?;
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        let id = intern(&mut im.names,&roots[i])?;
+        push(&mut work.queue,id)?;
+    }
+    let mut at = 0usize;
+    // Every function in the image is a different definition.
+    let mut fuel = 1000000usize;
+    while at < work.queue.len() && fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let id = work.queue[at];
+        at += 1;
+        if is_done(&work,id) { continue; }
+        let key = entry(&im.names,id)?;
+        if im.wide && library_shape(&outside,&key) != 0 { continue; }
+        let mut from = 0usize;
+        match body(&m,&key) { Some(_) => (), None => { from = helper(im.wide,&key)?; }, }
+        if from == 0 { lower_one(&mut im,&mut work,&m,0,id,&key)?; }
+        else if from == 1 { lower_one(&mut im,&mut work,&s,1,id,&key)?; }
+        else if from == 2 { lower_one(&mut im,&mut work,&f,2,id,&key)?; }
+        else { refuse(b"external ",&key); return None; }
+    }
+    if at != work.queue.len() { return None; }
+    Some(work)
+}
+
+// Every call agrees with the definition on its result and parameters.
+fn signatures(im: &Image, work: &Work, m: &Listing, s: &Listing, f: &Listing) -> Option<()> uses alloc,io {
+    let outside = library()?;
+    for i in 0usize..im.calls.len() {
+        let c = im.calls[i];
+        let key = entry(&im.names,c[0])?;
+        let mut same = false;
+        let known = if im.wide { library_shape(&outside,&key) } else { 0usize };
+        if known > 0 {
+            if known >= outside.len() { return None; }
+            let have = entry(&im.shapes,c[1])?;
+            same = equal(&have,&outside[known]);
+        } else {
+            for j in 0usize..work.done.len() {
+                let d = work.done[j];
+                if d[0] == c[0] { same = d[1] == c[1]; }
+            }
+        }
+        if !same { refuse(b"signature ",&key); return None; }
+    }
+    if !im.wide { return Some(()); }
+    for i in 0usize..im.calls.len() {
+        let key = entry(&im.names,im.calls[i][0])?;
+        if library_shape(&outside,&key) == 0 { continue; }
+        let mut defined = false;
+        match body(&m,&key) { Some(_) => { defined = true; }, None => (), }
+        match body(&s,&key) { Some(_) => { defined = true; }, None => (), }
+        match body(&f,&key) { Some(_) => { defined = true; }, None => (), }
+        if defined { refuse(b"library function with a body ",&key); return None; }
+    }
+    Some(())
+}
+
+// Lean output
+
+fn put_symbols(out: &mut Writer, im: &Image, json: bool) -> Option<()> uses alloc {
+    for i in 0usize..im.sizes.len() {
+        let key = entry(&im.symbols,i)?;
+        if i > 0 { if json { put(&mut out,b","); } else { put(&mut out,b", "); } }
+        if json { put(&mut out,b"[\""); } else { put(&mut out,b"(\""); }
+        put(&mut out,&key);
+        if json { put(&mut out,b"\","); } else { put(&mut out,b"\", "); }
+        number(&mut out,im.sizes[i] as u64);
+        if json { put(&mut out,b"]"); } else { put(&mut out,b")"); }
+    }
+    Some(())
+}
+
+fn put_cells(out: &mut Writer, im: &Image, json: bool) uses alloc {
+    for i in 0usize..im.cells.len() {
+        let c = im.cells[i];
+        if i > 0 { if json { put(&mut out,b","); } else { put(&mut out,b", "); } }
+        if json { put(&mut out,b"["); } else { put(&mut out,b"("); }
+        number(&mut out,c[0] as u64);
+        if json { put(&mut out,b","); } else { put(&mut out,b", "); }
+        number(&mut out,c[1] as u64);
+        if json { put(&mut out,b","); } else { put(&mut out,b", "); }
+        if im.wide { number(&mut out,c[2] as u64); }
+        else {
+            if json { put(&mut out,b"\""); } else { put(&mut out,b"."); }
+            put_type(&mut out,word_type(c[2]));
+            if json { put(&mut out,b"\""); }
+        }
+        if json { put(&mut out,b"]"); } else { put(&mut out,b")"); }
+    }
+}
+
+fn digest_line(out: &mut Writer, text: &[u8]) uses alloc {
+    let digest = std::sha256::hex(&text);
+    put(&mut out,b"/-- SHA-256 of the function text: ");
+    put(&mut out,&digest);
+    put(&mut out,b" -/\n");
+}
+
+// The recorded images name the script that first generated them. Keep
+// that line, because the reports pin the digest of the whole file.
+fn narrow_source(im: &Image, work: &Work, m: &Listing, s: &Listing, f: &Listing) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import SemanticsMachine\n\n/-! Generated by semantics_image.py from the pinned LLVM text. -/\n");
+    put(&mut out,b"namespace NiuePay.SemanticsImage\nopen SemanticsMachine\nset_option autoImplicit false\n\n");
+    put(&mut out,b"def symbols : List (String \xc3\x97 Nat) := [");
+    put_symbols(&mut out,&im,false)?;
+    put(&mut out,b"]\n\n/-- Symbol index, byte offset and type of every global cell. -/\n");
+    put(&mut out,b"def table : List (Nat \xc3\x97 Nat \xc3\x97 Ty) := [");
+    put_cells(&mut out,&im,false);
+    put(&mut out,b"]\n\n");
+    let mut labels = writer();
+    for i in 0usize..work.done.len() {
+        if i >= work.bodies.len() || i >= work.spans.len() { return None; }
+        let d = work.done[i];
+        let key = entry(&im.names,d[0])?;
+        let sig = entry(&im.shapes,d[1])?;
+        if sig.len() == 0 { return None; }
+        let at = Span { start: work.spans[i][0], end: work.spans[i][1], next: work.spans[i][1] };
+        let text = if d[3] == 0 { part(&m.text,&at)? } else if d[3] == 1 { part(&s.text,&at)? }
+            else { part(&f.text,&at)? };
+        let messages = find(&work.bodies[i],b"(text ",0) < work.bodies[i].len();
+        digest_line(&mut out,&text);
+        put(&mut out,b"def f");
+        number(&mut out,i as u64);
+        if messages { put(&mut out,b" (text : Nat \xe2\x86\x92 Word)"); }
+        put(&mut out,b" : Func := \xe2\x9f\xa8\"");
+        put(&mut out,&key);
+        put(&mut out,b"\", .");
+        put_type(&mut out,letter_type(sig[0]));
+        put(&mut out,b", [");
+        for j in 1usize..sig.len() {
+            if j > 1 { put(&mut out,b", "); }
+            put(&mut out,b".");
+            put_type(&mut out,letter_type(sig[j]));
+        }
+        put(&mut out,b"], [\n");
+        put(&mut out,&work.bodies[i]);
+        put(&mut out,b"]\xe2\x9f\xa9\n\n");
+        if i > 0 { put(&mut labels,b", "); }
+        put(&mut labels,b"f");
+        number(&mut labels,i as u64);
+        if messages { put(&mut labels,b" text"); }
+    }
+    let list = finish(labels)?;
+    put(&mut out,b"/-- `text` gives the unknown addresses of the assertion messages. -/\n");
+    put(&mut out,b"def program (text : Nat \xe2\x86\x92 Word) : List Func :=\n  [");
+    put(&mut out,&list);
+    put(&mut out,b"]\n\nend NiuePay.SemanticsImage\n");
+    finish(out)
+}
+
+fn wide_source(im: &Image, work: &Work, m: &Listing, s: &Listing, f: &Listing) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import SemanticsFlagMachine\n\n/-! Generated by semantics_flags_image.py from the pinned LLVM text. -/\n");
+    put(&mut out,b"namespace NiuePay.SemanticsFlagImage\nopen SemanticsMachine SemanticsFlagMachine\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxRecDepth 65536\n\n/-- Name and size of every global object. -/\n");
+    put(&mut out,b"def symbols : List (String \xc3\x97 Nat) := [");
+    put_symbols(&mut out,&im,false)?;
+    put(&mut out,b"]\n\n/-- Symbol index, byte offset and size of every constant address. -/\n");
+    put(&mut out,b"def table : List (Nat \xc3\x97 Nat \xc3\x97 Nat) := [");
+    put_cells(&mut out,&im,false);
+    put(&mut out,b"]\n\n/-- Table index and bytes of every string constant. -/\ndef texts : List (Nat \xc3\x97 List Nat) := [\n");
+    for i in 0usize..im.contents.len() {
+        if i >= im.owners.len() { return None; }
+        let mut cell = im.cells.len();
+        for j in 0usize..im.cells.len() {
+            let c = im.cells[j];
+            if cell == im.cells.len() && c[0] == im.owners[i] && c[1] == 0 && c[2] == im.contents[i].len() { cell = j; }
+        }
+        if cell == im.cells.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"  (");
+        number(&mut out,cell as u64);
+        put(&mut out,b", ");
+        decimal_bytes(&mut out,&im.contents[i],true);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\n\n");
+    for i in 0usize..work.done.len() {
+        if i >= work.bodies.len() || i >= work.spans.len() { return None; }
+        let d = work.done[i];
+        let key = entry(&im.names,d[0])?;
+        let at = Span { start: work.spans[i][0], end: work.spans[i][1], next: work.spans[i][1] };
+        let text = if d[3] == 0 { part(&m.text,&at)? } else if d[3] == 1 { part(&s.text,&at)? }
+            else { part(&f.text,&at)? };
+        digest_line(&mut out,&text);
+        put(&mut out,b"def p");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Proc := \xe2\x9f\xa8\"");
+        put(&mut out,&key);
+        put(&mut out,b"\", ");
+        number(&mut out,d[2] as u64);
+        put(&mut out,b", [\n");
+        put(&mut out,&work.bodies[i]);
+        put(&mut out,b"]\xe2\x9f\xa9\n\n");
+    }
+    put(&mut out,b"def program : List Proc := [");
+    for i in 0usize..work.done.len() {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"p");
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"]\n\nend NiuePay.SemanticsFlagImage\n");
+    finish(out)
+}
+
+fn put_name(out: &mut Writer, first: bool, key: &[u8]) uses alloc {
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&key);
+    put(&mut out,b"\"");
+}
+
+fn summary(out: &mut Writer, im: &Image, work: &Work) -> Option<()> uses alloc {
+    put(&mut out,b"{\"symbols\":[");
+    put_symbols(&mut out,&im,true)?;
+    put(&mut out,b"],\"cells\":[");
+    put_cells(&mut out,&im,true);
+    put(&mut out,b"],\"functions\":[");
+    for i in 0usize..work.done.len() {
+        let key = entry(&im.names,work.done[i][0])?;
+        put_name(&mut out,i == 0,&key);
+    }
+    if im.wide {
+        put(&mut out,b"],\"outside\":[");
+        let outside = library()?;
+        let mut first = true;
+        let mut i = 0usize;
+        while i < outside.len()
+            decreases outside.len()-i
+        {
+            let mut used = false;
+            match locate(&im.names,&outside[i]) { Some(_) => { used = true; }, None => (), }
+            if used { put_name(&mut out,first,&outside[i]); first = false; }
+            if outside.len()-i < 2 { return None; }
+            i += 2;
+        }
+    }
+    put(&mut out,b"],\"strings\":[");
+    if im.wide {
+        for i in 0usize..im.owners.len() {
+            let key = entry(&im.symbols,im.owners[i])?;
+            put_name(&mut out,i == 0,&key);
+        }
+    } else {
+        for i in 0usize..size(&im.strings) {
+            let key = entry(&im.strings,i)?;
+            put_name(&mut out,i == 0,&key);
+        }
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+pub fn packet(wide: bool, model: &Listing, sail: &Listing, failure: &Listing) -> Option<Vec<u8>> {
+    if model.text.len() == 0 { eprint_bytes(b"empty listing\n"); return None; }
+    let mut im = Image { wide: false, runtime: false, symbols: pool(), sizes: vec_new(), cells: vec_new(),
+                         strings: pool(), owners: vec_new(), contents: vec_new(), names: pool(),
+                         shapes: pool(), calls: vec_new() };
+    let mut work = reach(&mut im,&model,&sail,&failure)?;
+    if wide {
+        // The register cells keep the numbers of the narrow image. Their
+        // types become sizes. Everything else starts again.
+        for i in 0usize..im.cells.len() {
+            if i >= im.cells.len() { return None; }
+            let c = im.cells[i];
+            im.cells[i] = [c[0],c[1],width(word_type(c[2])),0];
+        }
+        im.wide = true;
+        im.names = pool();
+        im.shapes = pool();
+        im.calls = vec_new();
+        work = reach(&mut im,&model,&sail,&failure)?;
+    }
+    signatures(&im,&work,&model,&sail,&failure)?;
+    let source = if wide { wide_source(&im,&work,&model,&sail,&failure)? }
+        else { narrow_source(&im,&work,&model,&sail,&failure)? };
+    let quoted = std::json_string::encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"{\"source\":");
+    put(&mut out,&quoted);
+    put(&mut out,b",\"summary\":");
+    summary(&mut out,&im,&work)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}

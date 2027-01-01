@@ -1,0 +1,151 @@
+// Generate a small set of definitional equalities from the checked helpers
+// fixture. Their right sides are independent of the Core-to-Lean printer.
+// This is a printer test, never a certificate of program equivalence.
+mod core_integer;
+mod lean_terms;
+mod lean_expr;
+mod lean_places;
+mod lean_term_tests;
+mod lean_arrays;
+mod lean_layout;
+mod lean_rank;
+mod lean_countdown;
+
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+
+fn named(d: &[u8], name: &[u8]) -> Option<usize> {
+    let array = field(&d,0,b"fns");
+    let n = std::json::count(&d,array)?;
+    let mut f = array+1;
+    for i in 0usize..n {
+        let elem = std::json::element(&d,f)?;
+        let q = field(&d,f,b"name");
+        if std::json::is_value(&d,field(&d,q,b"module"),b"\"main\"")
+            && std::json::is_value(&d,field(&d,q,b"name"),&name) { return Some(f); }
+        f = elem.next;
+    }
+    None
+}
+
+fn statement(d: &[u8], f: usize, index: usize, kind: &[u8]) -> Option<usize> {
+    let s = item(&d,field(&d,f,b"body"),index);
+    let p = field(&d,field(&d,s,b"kind"),&kind);
+    if p == d.len() { return None; }
+    Some(p)
+}
+
+fn local(d: &[u8], locals: usize, i: usize) -> usize {
+    field(&d,item(&d,locals,i),b"ty")
+}
+
+fn records(d: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let f = named(&d,b"\"exchange\"")?;
+    let locals = field(&d,f,b"locals");
+    let pair = lean_terms::ty(&d,local(&d,locals,0))?;
+    let call = statement(&d,f,0,b"Call")?;
+    let args = field(&d,call,b"args");
+    let x = field(&d,item(&d,args,0),b"Mut");
+    let y = field(&d,item(&d,args,1),b"Mut");
+    let value = lean_places::load(&d,locals,y)?;
+    let updated = lean_places::store(&d,locals,x,&value)?;
+    put(&mut out,b"theorem copyField (v0 : ");
+    put(&mut out,&pair);
+    put(&mut out,b") :\n    ");
+    put(&mut out,&updated);
+    put(&mut out,b" = (v0.2.1, v0.2.1, v0.2.2) := by rfl\n#print axioms copyField\n");
+    Some(())
+}
+
+fn guard(d: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let f = named(&d,b"\"bump\"")?;
+    let locals = field(&d,f,b"locals");
+    let t = lean_terms::ty(&d,local(&d,locals,0))?;
+    let stmt = statement(&d,f,0,b"Let")?;
+    let dst = lean_terms::uint(&d,field(&d,stmt,b"dst"))?;
+    let test = lean_expr::rvalue(&d,locals,field(&d,stmt,b"rv"),local(&d,locals,dst))?;
+    put(&mut out,b"theorem overflowGuard (v0 : ");
+    put(&mut out,&t);
+    put(&mut out,b") :\n    ");
+    put(&mut out,&test);
+    put(&mut out,b" = (v0 == (255 : BitVec 8)) := by rfl\n#print axioms overflowGuard\n");
+    Some(())
+}
+
+fn vectors(d: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let f = named(&d,b"\"replace\"")?;
+    let locals = field(&d,f,b"locals");
+    let t = lean_terms::ty(&d,local(&d,locals,0))?;
+    let assign = statement(&d,f,1,b"Assign")?;
+    let value = lean_expr::operand(&d,field(&d,assign,b"src"))?;
+    let updated = lean_places::store(&d,locals,field(&d,assign,b"place"),&value)?;
+    let stmt = statement(&d,f,3,b"Let")?;
+    let dst = lean_terms::uint(&d,field(&d,stmt,b"dst"))?;
+    let read = lean_expr::rvalue(&d,locals,field(&d,stmt,b"rv"),local(&d,locals,dst))?;
+    put(&mut out,b"theorem vectorTerms (v0 : ");
+    put(&mut out,&t);
+    put(&mut out,b") (v2 : BitVec 8) (v3 v4 : BitVec 64) :\n    (");
+    put(&mut out,&updated);
+    put(&mut out,b", ");
+    put(&mut out,&read);
+    put(&mut out,b") =\n    ((v0.setIfInBounds v3.toNat v2 : Vector (BitVec 8) 129), v0.getD v4.toNat default) := by rfl\n#print axioms vectorTerms\n");
+    Some(())
+}
+
+fn examples(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import Std\n");
+    records(&d,&mut out)?;
+    guard(&d,&mut out)?;
+    vectors(&d,&mut out)?;
+    finish(out)
+}
+
+fn comparison(d: &[u8], flag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if std::bytes::equal(&flag,b"--signed") {
+        let f = named(&d,b"\"signed_count\"")?;
+        return lean_countdown::comparison(&d,f,true,false);
+    }
+    if std::bytes::equal(&flag,b"--unsigned") {
+        let f = named(&d,b"\"unsigned_count\"")?;
+        return lean_countdown::comparison(&d,f,false,false);
+    }
+    if std::bytes::equal(&flag,b"--forward") {
+        let f = named(&d,b"\"forward_count\"")?;
+        return lean_countdown::comparison(&d,f,false,true);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, io, env {
+    let mut arg = [0u8;16];
+    let n = os_arg(1,&mut arg);
+    if n != -2 && (n <= 0 || n > 16) { return 2; }
+    let mut extra = [0u8;1];
+    if os_arg(2,&mut extra) != -2 { return 2; }
+    let mut d: Vec<u8> = vec_new();
+    while true {
+        let byte = match read_byte() { Some(b) => b, None => { break; }, };
+        if d.len() == 1048576 || !vec_try_reserve(&mut d,1) { return 1; }
+        vec_push(&mut d,byte);
+    }
+    if n != -2 {
+        let generated = comparison(&d,&arg[0..n as usize]);
+        match generated {
+            Some(source) => {
+                eprint_bytes(b"{\"status\":\"pending\",\"method\":\"core-lean-full-state-v1\"}\n");
+                print_bytes(&source);
+                return 0;
+            },
+            None => { eprint_bytes(b"unsupported Lean countdown fixture\n"); return 1; },
+        }
+    }
+    match examples(&d) {
+        Some(source) => { print_bytes(&source); 0 },
+        None => { eprint_bytes(b"unsupported Lean value fixture\n"); 1 },
+    }
+}

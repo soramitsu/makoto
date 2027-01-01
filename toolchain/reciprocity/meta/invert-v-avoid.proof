@@ -1,0 +1,24 @@
+; Restrict projection to a different tag at this particular read.
+; Pointer and length are taken from the current heap on every call.
+(def VzAvoid (-> RwAddr JwIndex JzAddr JzSize MsWord BiI CxCmd CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize f MsWord tag BiI next CxCmd h RwAddr
+    (CxGet (addr h) (len h) (idx f)
+      (fn k MsWord (CxIf (McWordEq k (word tag)) CxNone next)) h)))
+
+; Invert the tag check and retain the continuation at the same budget.
+(thm VzAvoided
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize f MsWord tag BiI next CxCmd
+      h RwAddr b BiI ok CxEnd
+    (let i (idx f) (let k (h (addr h i))
+      (-> (CxOk (VzAvoid word idx addr len f tag next) h b ok)
+          (And (BiLt i (len h)) (And (Not (McWordEq k (word tag))) (CxOk next h b ok)))))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize f MsWord tag BiI next CxCmd
+      h RwAddr b BiI ok CxEnd
+    (let i (idx f) (let k (h (addr h i))
+    (fn run (CxOk (VzAvoid word idx addr len f tag next) h b ok)
+      (let branch (fn t MsWord (CxIf (McWordEq t (word tag)) CxNone next))
+      (let below (BiLt i (len h))
+      (let rest (And (Not (McWordEq k (word tag))) (CxOk next h b ok))
+        (CxRead (addr h) (len h) i branch h b ok run (And below rest)
+          (fn bound below read (CxOk (branch k) h b ok)
+            (pair below rest bound (CxBypass (McWordEq k (word tag)) next h b ok read))))))))))))

@@ -1,0 +1,369 @@
+; Product and subtype are both dependent pairs. The set of pairs (x,y)
+; where x belongs to A and y to R x is exactly the trace VLam A R.
+; These two selectors are defined on every set, even non-pairs.
+(def VContainsLeft (-> V V Prop)
+  (fn z V a V (Pi p Prop (-> (Pi b V (-> (VEq z (VPair a b)) p)) p))))
+(def VContainsRight (-> V V Prop)
+  (fn z V b V (Pi p Prop (-> (Pi a V (-> (VEq z (VPair a b)) p)) p))))
+(def VCar (-> V V)
+  (fn z V (VUnion (VSep (VUnion z) (VContainsLeft z)))))
+(def VCdr (-> V V)
+  (fn z V (VUnion (VSep (VUnion z) (VContainsRight z)))))
+(thm VSelect
+  (-> VTheory (Pi A V x V P (-> V Prop)
+    (-> (mem x A) (P x) (Pi z V (-> (P z) (VEq z x))) (VEq (VUnion (VSep A P)) x))))
+  (fn t VTheory A V x V P (-> V Prop) hx (mem x A) px (P x) uniq (Pi z V (-> (P z) (VEq z x)))
+    (VExt t (VUnion (VSep A P)) x
+      (fn y V hy (mem y (VUnion (VSep A P)))
+        (VUnionOut t (VSep A P) y hy (mem y x)
+          (fn z V hz (mem z (VSep A P)) h (mem y z)
+            (uniq z (VSepOut t A P z hz) (mem y) h))))
+      (fn y V hy (mem y x)
+        (VUnionIn t (VSep A P) x y (VSepIn t A P x hx px) hy)))))
+(thm VCarPair (-> VTheory (Pi x V y V (VEq (VCar (VPair x y)) x)))
+  (fn t VTheory x V y V
+    (let z (VPair x y)
+      (VSelect t (VUnion z) x (VContainsLeft z)
+        (VUnionIn t z (VOne x) x (VTwoL t (VOne x) (VTwo x y)) (VOneIn t x))
+        (fn p Prop k (Pi b V (-> (VEq z (VPair x b)) p)) (k y (VRefl z)))
+        (fn a V h (VContainsLeft z a)
+          (h (VEq a x) (fn b V e (VEq z (VPair a b)) (VSym x a (VPairFirst t x y a b e)))))))))
+(thm VCdrPair (-> VTheory (Pi x V y V (VEq (VCdr (VPair x y)) y)))
+  (fn t VTheory x V y V
+    (let z (VPair x y)
+      (VSelect t (VUnion z) y (VContainsRight z)
+        (VUnionIn t z (VTwo x y) y (VTwoR t (VOne x) (VTwo x y)) (VTwoR t x y))
+        (fn p Prop k (Pi a V (-> (VEq z (VPair a y)) p)) (k x (VRefl z)))
+        (fn b V h (VContainsRight z b)
+          (h (VEq b y) (fn a V e (VEq z (VPair a b)) (VSym y b (VPairLast t x y a b e)))))))))
+
+; Curried denotations used to spell out the kernel's signatures.
+(def VArr (-> V V V) (fn A V B V (VProd A (fn x V B))))
+(def VPred (-> V V) (fn A V (VArr A VProp)))
+(def VApply2 (-> V V V V) (fn f V x V y V (VApp (VApp f x) y)))
+(def VApply3 (-> V V V V V) (fn f V x V y V z V (VApp (VApply2 f x y) z)))
+(def VApply4 (-> V V V V V V) (fn f V x V y V z V w V (VApply2 (VApply2 f x y) z w)))
+(def VPi2 (-> V (-> V V) (-> V V V) V)
+  (fn A V B (-> V V) C (-> V V V) (VProd A (fn x V (VProd (B x) (C x))))))
+(def VFn2 (-> V (-> V V) (-> V V V) V)
+  (fn A V B (-> V V) f (-> V V V) (VLam A (fn x V (VLam (B x) (f x))))))
+(thm VIntro2
+  (-> VTheory (Pi A V B (-> V V) C (-> V V V) f (-> V V V)
+    (-> (Pi x V y V (-> (mem x A) (mem y (B x)) (mem (f x y) (C x y))))
+      (mem (VFn2 A B f) (VPi2 A B C)))))
+  (fn t VTheory A V B (-> V V) C (-> V V V) f (-> V V V)
+      h (Pi x V y V (-> (mem x A) (mem y (B x)) (mem (f x y) (C x y))))
+    (VIntro t A (fn x V (VProd (B x) (C x))) (fn x V (VLam (B x) (f x)))
+      (fn x V hx (mem x A)
+        (VIntro t (B x) (C x) (f x) (fn y V hy (mem y (B x)) (h x y hx hy)))))))
+(thm VElim2
+  (-> VTheory (Pi A V B (-> V V) C (-> V V V) f V x V y V
+    (-> (mem f (VPi2 A B C)) (mem x A) (mem y (B x)) (mem (VApply2 f x y) (C x y)))))
+  (fn t VTheory A V B (-> V V) C (-> V V V) f V x V y V
+      hf (mem f (VPi2 A B C)) hx (mem x A) hy (mem y (B x))
+    (VElim t (B x) (C x) (VApp f x) y
+      (VElim t A (fn a V (VProd (B a) (C a))) f x hf hx) hy)))
+(thm VBeta2
+  (-> VTheory (Pi A V B (-> V V) f (-> V V V) x V y V
+    (-> (mem x A) (mem y (B x)) (VEq (VApply2 (VFn2 A B f) x y) (f x y)))))
+  (fn t VTheory A V B (-> V V) f (-> V V V) x V y V hx (mem x A) hy (mem y (B x))
+    (VTrans (VApply2 (VFn2 A B f) x y) (VApp (VLam (B x) (f x)) y) (f x y)
+      (VCong (fn u V (VApp u y)) (VApp (VFn2 A B f) x) (VLam (B x) (f x))
+        (VBeta t A (fn a V (VLam (B a) (f a))) x hx))
+      (VBeta t (B x) (f x) y hy))))
+(thm VAllIn
+  (-> VTheory (Pi A V B (-> V V)
+    (-> (Pi x V (-> (mem x A) (mem VEmpty (B x)))) (mem VEmpty (VProd A B)))))
+  (fn t VTheory A V B (-> V V)
+    (mpr (mem VEmpty (VProd A B)) (Pi x V (-> (mem x A) (mem VEmpty (B x)))) (VForall t A B))))
+(thm VAllIn2
+  (-> VTheory (Pi A V B (-> V V) C (-> V V V)
+    (-> (Pi x V y V (-> (mem x A) (mem y (B x)) (mem VEmpty (C x y))))
+        (mem VEmpty (VPi2 A B C)))))
+  (fn t VTheory A V B (-> V V) C (-> V V V)
+      h (Pi x V y V (-> (mem x A) (mem y (B x)) (mem VEmpty (C x y))))
+    (VAllIn t A (fn x V (VProd (B x) (C x)))
+      (fn x V hx (mem x A) (VAllIn t (B x) (C x) (fn y V hy (mem y (B x)) (h x y hx hy)))))))
+(thm VPredAt
+  (-> VTheory (Pi A V P V x V (-> (mem P (VPred A)) (mem x A) (mem (VApp P x) VProp))))
+  (fn t VTheory A V P V x V (VElim t A (fn a V VProp) P x)))
+(thm VEmptyApp (-> VTheory (Pi x V (VEq (VApp VEmpty x) VEmpty)))
+  (fn t VTheory x V
+    (VExt t (VApp VEmpty x) VEmpty
+      (fn y V hy (mem y (VApp VEmpty x))
+        (VVoid t (VPair x y) (VAppOut t VEmpty x y hy) (mem y VEmpty)))
+      (fn y V hy (mem y VEmpty) (VVoid t y hy (mem y (VApp VEmpty x)))))))
+(thm VEmptyApp2 (-> VTheory (Pi x V y V (VEq (VApply2 VEmpty x y) VEmpty)))
+  (fn t VTheory x V y V
+    (VTrans (VApply2 VEmpty x y) (VApp VEmpty y) VEmpty
+      (VCong (fn f V (VApp f y)) (VApp VEmpty x) VEmpty (VEmptyApp t x))
+      (VEmptyApp t y))))
+
+; A type former takes A in U and a parameter B in D A. Its second
+; field over x has type R A B x. For Sub take D=VPred, R A P x=P x.
+; For Prod take D A=U, R A B x=B.
+(type VPDomain (-> V V))
+(type VPFields (-> V V V V))
+(def VPBound (-> V VPDomain VPFields Prop)
+  (fn U V D VPDomain R VPFields
+    (Pi A V B V (-> (mem A U) (mem B (D A)) (VOver A (R A B) U)))))
+(def VPForm (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields (VFn2 U D (fn A V B V (VLam A (R A B))))))
+(def VPSpace (-> V VPDomain VPFields V V V)
+  (fn U V D VPDomain R VPFields (VApply2 (VPForm U D R))))
+(def VPFormTy (-> V VPDomain V)
+  (fn U V D VPDomain (VPi2 U D (fn A V B V U))))
+(def VPMake (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields (VFn2 U D (fn A V B V (VFn2 A (R A B) VPair)))))
+(def VPMakeTy (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields
+    (VPi2 U D (fn A V B V (VPi2 A (R A B) (fn x V y V (VPSpace U D R A B)))))))
+(def VPFirst (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields
+    (VFn2 U D (fn A V B V (VLam (VPSpace U D R A B) VCar)))))
+(def VPFirstTy (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields (VPi2 U D (fn A V B V (VArr (VPSpace U D R A B) A)))))
+(def VPLast (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields
+    (VFn2 U D (fn A V B V (VLam (VPSpace U D R A B) VCdr)))))
+(def VPLastTy (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields
+    (VPi2 U D (fn A V B V
+      (VProd (VPSpace U D R A B) (fn z V (R A B (VApply3 (VPFirst U D R) A B z))))))))
+(def VPStep (-> V VPDomain VPFields V V V V)
+  (fn U V D VPDomain R VPFields A V B V Q V
+    (VPi2 A (R A B) (fn x V y V (VApp Q (VApply4 (VPMake U D R) A B x y))))))
+(def VPCaseTy (-> V VPDomain VPFields V)
+  (fn U V D VPDomain R VPFields
+    (VPi2 U D (fn A V B V
+      (VPi2 (VPred (VPSpace U D R A B)) (VPStep U D R A B)
+        (fn Q V k V (VProd (VPSpace U D R A B) (VApp Q))))))))
+(thm VPFormOk
+  (-> VTheory (Pi U V D VPDomain R VPFields
+    (-> (VUniverse U) (VPBound U D R) (mem (VPForm U D R) (VPFormTy U D)))))
+  (fn t VTheory U V D VPDomain R VPFields u (VUniverse U) b (VPBound U D R)
+    (VIntro2 t U D (fn A V B V U) (fn A V B V (VLam A (R A B)))
+      (fn A V B V ha (mem A U) hb (mem B (D A))
+        (VULam U A (R A B) u ha (b A B ha hb))))))
+(thm VPSpaceEq
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V
+    (-> (mem A U) (mem B (D A)) (VEq (VPSpace U D R A B) (VLam A (R A B))))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V
+    (VBeta2 t U D (fn a V b V (VLam a (R a b))) A B)))
+(thm VPIn
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V x V y V
+    (-> (mem A U) (mem B (D A)) (mem x A) (mem y (R A B x))
+      (mem (VPair x y) (VPSpace U D R A B)))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V x V y V
+      ha (mem A U) hb (mem B (D A)) hx (mem x A) hy (mem y (R A B x))
+    (VSym (VPSpace U D R A B) (VLam A (R A B)) (VPSpaceEq t U D R A B ha hb)
+      (mem (VPair x y)) (VLamIn t A (R A B) x y hx hy))))
+(thm VPOut
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V z V
+    (-> (mem A U) (mem B (D A)) (mem z (VPSpace U D R A B)) (VAt A (R A B) z))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V z V
+      ha (mem A U) hb (mem B (D A)) hz (mem z (VPSpace U D R A B))
+    (VLamOut t A (R A B) z (VPSpaceEq t U D R A B ha hb (mem z) hz))))
+(thm VPMakeOk
+  (-> VTheory (Pi U V D VPDomain R VPFields (mem (VPMake U D R) (VPMakeTy U D R))))
+  (fn t VTheory U V D VPDomain R VPFields
+    (VIntro2 t U D (fn A V B V (VPi2 A (R A B) (fn x V y V (VPSpace U D R A B))))
+      (fn A V B V (VFn2 A (R A B) VPair))
+      (fn A V B V ha (mem A U) hb (mem B (D A))
+        (VIntro2 t A (R A B) (fn x V y V (VPSpace U D R A B)) VPair
+          (fn x V y V (VPIn t U D R A B x y ha hb)))))))
+(thm VPMakeEq
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V x V y V
+    (-> (mem A U) (mem B (D A)) (mem x A) (mem y (R A B x))
+      (VEq (VApply4 (VPMake U D R) A B x y) (VPair x y)))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V x V y V
+      ha (mem A U) hb (mem B (D A)) hx (mem x A) hy (mem y (R A B x))
+    (VTrans (VApply4 (VPMake U D R) A B x y) (VApply2 (VFn2 A (R A B) VPair) x y) (VPair x y)
+      (VCong (fn f V (VApply2 f x y)) (VApply2 (VPMake U D R) A B) (VFn2 A (R A B) VPair)
+        (VBeta2 t U D (fn a V b V (VFn2 a (R a b) VPair)) A B ha hb))
+      (VBeta2 t A (R A B) VPair x y hx hy))))
+(thm VPSelEq
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V z V f (-> V V)
+    (-> (mem A U) (mem B (D A)) (mem z (VPSpace U D R A B))
+      (VEq (VApply3 (VFn2 U D (fn a V b V (VLam (VPSpace U D R a b) f))) A B z) (f z)))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V z V f (-> V V)
+      ha (mem A U) hb (mem B (D A)) hz (mem z (VPSpace U D R A B))
+    (let k (fn a V b V (VLam (VPSpace U D R a b) f))
+      (VTrans (VApply3 (VFn2 U D k) A B z) (VApp (k A B) z) (f z)
+        (VCong (fn g V (VApp g z)) (VApply2 (VFn2 U D k) A B) (k A B)
+          (VBeta2 t U D k A B ha hb))
+        (VBeta t (VPSpace U D R A B) f z hz)))))
+(thm VPFirstOk
+  (-> VTheory (Pi U V D VPDomain R VPFields (mem (VPFirst U D R) (VPFirstTy U D R))))
+  (fn t VTheory U V D VPDomain R VPFields
+    (VIntro2 t U D (fn A V B V (VArr (VPSpace U D R A B) A))
+      (fn A V B V (VLam (VPSpace U D R A B) VCar))
+      (fn A V B V ha (mem A U) hb (mem B (D A))
+        (VIntro t (VPSpace U D R A B) (fn z V A) VCar
+          (fn z V hz (mem z (VPSpace U D R A B))
+            (VPOut t U D R A B z ha hb hz (mem (VCar z) A)
+              (fn x V y V hx (mem x A) hy (mem y (R A B x)) e (VEq z (VPair x y))
+                (VMove x (VCar z) A
+                  (VSym (VCar z) x (VTrans (VCar z) (VCar (VPair x y)) x
+                    (VCong VCar z (VPair x y) e) (VCarPair t x y))) hx)))))))))
+(thm VPFirstAt
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V x V y V
+    (-> (mem A U) (mem B (D A)) (mem x A) (mem y (R A B x))
+      (VEq (VApply3 (VPFirst U D R) A B (VPair x y)) x))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V x V y V
+      ha (mem A U) hb (mem B (D A)) hx (mem x A) hy (mem y (R A B x))
+    (VTrans (VApply3 (VPFirst U D R) A B (VPair x y)) (VCar (VPair x y)) x
+      (VPSelEq t U D R A B (VPair x y) VCar ha hb (VPIn t U D R A B x y ha hb hx hy))
+      (VCarPair t x y))))
+(thm VPLastOk
+  (-> VTheory (Pi U V D VPDomain R VPFields (mem (VPLast U D R) (VPLastTy U D R))))
+  (fn t VTheory U V D VPDomain R VPFields
+    (let K (fn A V B V z V (R A B (VApply3 (VPFirst U D R) A B z)))
+      (VIntro2 t U D (fn A V B V (VProd (VPSpace U D R A B) (K A B)))
+        (fn A V B V (VLam (VPSpace U D R A B) VCdr))
+        (fn A V B V ha (mem A U) hb (mem B (D A))
+          (VIntro t (VPSpace U D R A B) (K A B) VCdr
+            (fn z V hz (mem z (VPSpace U D R A B))
+              (VPOut t U D R A B z ha hb hz (mem (VCdr z) (K A B z))
+                (fn x V y V hx (mem x A) hy (mem y (R A B x)) e (VEq z (VPair x y))
+                  (VSym z (VPair x y) e (fn u V (mem (VCdr u) (K A B u)))
+                    (VMove y (VCdr (VPair x y)) (K A B (VPair x y))
+                      (VSym (VCdr (VPair x y)) y (VCdrPair t x y))
+                      (VSym (VApply3 (VPFirst U D R) A B (VPair x y)) x
+                        (VPFirstAt t U D R A B x y ha hb hx hy)
+                        (fn a V (mem y (R A B a))) hy))))))))))))
+
+; Induction into Prop has the unique proof as its denotation. The
+; step section supplies actual evidence for each pair in the domain.
+(thm VPStepAt
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V Q V k V x V y V
+    (-> (mem k (VPStep U D R A B Q)) (mem x A) (mem y (R A B x))
+      (mem (VApply2 k x y) (VApp Q (VApply4 (VPMake U D R) A B x y))))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V Q V k V x V y V
+    (VElim2 t A (R A B) (fn a V b V (VApp Q (VApply4 (VPMake U D R) A B a b))) k x y)))
+(thm VPStepEmpty
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V Q V k V x V y V
+    (-> (mem A U) (mem B (D A)) (mem Q (VPred (VPSpace U D R A B)))
+      (mem k (VPStep U D R A B Q)) (mem x A) (mem y (R A B x))
+      (VEq (VApply2 k x y) VEmpty))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V Q V k V x V y V
+      ha (mem A U) hb (mem B (D A)) hq (mem Q (VPred (VPSpace U D R A B)))
+      hk (mem k (VPStep U D R A B Q)) hx (mem x A) hy (mem y (R A B x))
+    (let z (VApply4 (VPMake U D R) A B x y)
+      (VProofEmpty t (VApp Q z) (VApply2 k x y)
+        (VPredAt t (VPSpace U D R A B) Q z hq
+          (VMove (VPair x y) z (VPSpace U D R A B)
+            (VSym z (VPair x y) (VPMakeEq t U D R A B x y ha hb hx hy))
+            (VPIn t U D R A B x y ha hb hx hy)))
+        (VPStepAt t U D R A B Q k x y hk hx hy)))))
+(thm VPCaseAt
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V Q V k V z V
+    (-> (mem A U) (mem B (D A)) (mem Q (VPred (VPSpace U D R A B)))
+      (mem k (VPStep U D R A B Q)) (mem z (VPSpace U D R A B)) (mem VEmpty (VApp Q z)))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V Q V k V z V
+      ha (mem A U) hb (mem B (D A)) hq (mem Q (VPred (VPSpace U D R A B)))
+      hk (mem k (VPStep U D R A B Q)) hz (mem z (VPSpace U D R A B))
+    (VPOut t U D R A B z ha hb hz (mem VEmpty (VApp Q z))
+      (fn x V y V hx (mem x A) hy (mem y (R A B x)) e (VEq z (VPair x y))
+        (let w (VApply4 (VPMake U D R) A B x y)
+          (VTrans w (VPair x y) z (VPMakeEq t U D R A B x y ha hb hx hy) (VSym z (VPair x y) e)
+            (fn a V (mem VEmpty (VApp Q a)))
+            (VMove (VApply2 k x y) VEmpty (VApp Q w)
+              (VPStepEmpty t U D R A B Q k x y ha hb hq hk hx hy)
+              (VPStepAt t U D R A B Q k x y hk hx hy))))))))
+(thm VPCaseOk
+  (-> VTheory (Pi U V D VPDomain R VPFields (mem VEmpty (VPCaseTy U D R))))
+  (fn t VTheory U V D VPDomain R VPFields
+    (let S (VPSpace U D R)
+      (VAllIn2 t U D (fn A V B V
+          (VPi2 (VPred (S A B)) (VPStep U D R A B) (fn Q V k V (VProd (S A B) (VApp Q)))))
+        (fn A V B V ha (mem A U) hb (mem B (D A))
+          (VAllIn2 t (VPred (S A B)) (VPStep U D R A B) (fn Q V k V (VProd (S A B) (VApp Q)))
+            (fn Q V k V hq (mem Q (VPred (S A B))) hk (mem k (VPStep U D R A B Q))
+              (VAllIn t (S A B) (VApp Q)
+                (fn z V (VPCaseAt t U D R A B Q k z ha hb hq hk))))))))))
+(thm VPFirstIota
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V x V y V
+    (-> (mem A U) (mem B (D A)) (mem x A) (mem y (R A B x))
+      (VEq (VApply3 (VPFirst U D R) A B (VApply4 (VPMake U D R) A B x y)) x))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V x V y V
+      ha (mem A U) hb (mem B (D A)) hx (mem x A) hy (mem y (R A B x))
+    (VSym (VApply4 (VPMake U D R) A B x y) (VPair x y) (VPMakeEq t U D R A B x y ha hb hx hy)
+      (fn z V (VEq (VApply3 (VPFirst U D R) A B z) x))
+      (VPFirstAt t U D R A B x y ha hb hx hy))))
+(thm VPLastIota
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V x V y V
+    (-> (mem A U) (mem B (D A)) (mem x A) (mem y (R A B x))
+      (VEq (VApply3 (VPLast U D R) A B (VApply4 (VPMake U D R) A B x y)) y))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V x V y V
+      ha (mem A U) hb (mem B (D A)) hx (mem x A) hy (mem y (R A B x))
+    (VSym (VApply4 (VPMake U D R) A B x y) (VPair x y) (VPMakeEq t U D R A B x y ha hb hx hy)
+      (fn z V (VEq (VApply3 (VPLast U D R) A B z) y))
+      (VTrans (VApply3 (VPLast U D R) A B (VPair x y)) (VCdr (VPair x y)) y
+        (VPSelEq t U D R A B (VPair x y) VCdr ha hb (VPIn t U D R A B x y ha hb hx hy))
+        (VCdrPair t x y)))))
+(thm VPCaseIota
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V Q V k V x V y V
+    (-> (mem A U) (mem B (D A)) (mem Q (VPred (VPSpace U D R A B)))
+      (mem k (VPStep U D R A B Q)) (mem x A) (mem y (R A B x))
+      (VEq (VApp (VApply4 VEmpty A B Q k) (VApply4 (VPMake U D R) A B x y)) (VApply2 k x y)))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V Q V k V x V y V
+      ha (mem A U) hb (mem B (D A)) hq (mem Q (VPred (VPSpace U D R A B)))
+      hk (mem k (VPStep U D R A B Q)) hx (mem x A) hy (mem y (R A B x))
+    (let z (VApply4 (VPMake U D R) A B x y)
+      (VSym (VApply2 VEmpty A B) VEmpty (VEmptyApp2 t A B)
+        (fn f V (VEq (VApp (VApply2 f Q k) z) (VApply2 k x y)))
+        (VSym (VApply2 VEmpty Q k) VEmpty (VEmptyApp2 t Q k)
+          (fn g V (VEq (VApp g z) (VApply2 k x y)))
+          (VTrans (VApp VEmpty z) VEmpty (VApply2 k x y) (VEmptyApp t z)
+            (VSym (VApply2 k x y) VEmpty (VPStepEmpty t U D R A B Q k x y ha hb hq hk hx hy))))))))
+
+; The eleven primitive values and their declared types in kernel.mkt.
+(def VSubR VPFields (fn A V P V x V (VApp P x)))
+(def VProdD (-> V VPDomain) (fn U V A V U))
+(def VProdR VPFields (fn A V B V x V B))
+(thm VSubBound
+  (-> VTheory (Pi U V (-> (VUniverse U) (VPBound U VPred VSubR))))
+  (fn t VTheory U V u (VUniverse U) A V P V ha (mem A U) hp (mem P (VPred A)) x V hx (mem x A)
+    (VUT U u VProp (VSmallProp U u) (VApp P x) (VPredAt t A P x hp hx))))
+(thm VProdBound (Pi U V (VPBound U (VProdD U) VProdR))
+  (fn U V A V B V ha (mem A U) hb (mem B U) x V hx (mem x A) hb))
+(def VIrrelTy V
+  (VProd VProp (fn P V (VPi2 P (fn x V P) (fn x V y V
+    (VProd (VPred P) (fn Q V (VArr (VApp Q x) (VApp Q y)))))))))
+(thm VIrrelOk (-> VTheory (mem VEmpty VIrrelTy))
+  (fn t VTheory
+    (VAllIn t VProp (fn P V (VPi2 P (fn x V P) (fn x V y V
+        (VProd (VPred P) (fn Q V (VArr (VApp Q x) (VApp Q y)))))))
+      (fn P V hp (mem P VProp)
+        (VAllIn2 t P (fn x V P)
+          (fn x V y V (VProd (VPred P) (fn Q V (VArr (VApp Q x) (VApp Q y)))))
+          (fn x V y V hx (mem x P) hy (mem y P)
+            (VAllIn t (VPred P) (fn Q V (VArr (VApp Q x) (VApp Q y)))
+              (fn Q V hq (mem Q (VPred P))
+                (VAllIn t (VApp Q x) (fn h V (VApp Q y))
+                  (fn h V hh (mem h (VApp Q x))
+                    (VIrrel t P x y hp hx hy (fn z V (mem VEmpty (VApp Q z)))
+                      (VMove h VEmpty (VApp Q x)
+                        (VProofEmpty t (VApp Q x) h (VPredAt t P Q x hq hx) hh) hh))))))))))))
+(def VPairLaws (-> V VPDomain VPFields Prop)
+  (fn U V D VPDomain R VPFields
+    (Pi p Prop (-> (-> (mem (VPForm U D R) (VPFormTy U D))
+                         (mem (VPMake U D R) (VPMakeTy U D R))
+                         (mem (VPFirst U D R) (VPFirstTy U D R))
+                         (mem (VPLast U D R) (VPLastTy U D R))
+                         (mem VEmpty (VPCaseTy U D R)) p) p))))
+(thm VPAll
+  (-> VTheory (Pi U V D VPDomain R VPFields (-> (VUniverse U) (VPBound U D R) (VPairLaws U D R))))
+  (fn t VTheory U V D VPDomain R VPFields u (VUniverse U) b (VPBound U D R)
+      p Prop k (-> (mem (VPForm U D R) (VPFormTy U D))
+                   (mem (VPMake U D R) (VPMakeTy U D R))
+                   (mem (VPFirst U D R) (VPFirstTy U D R))
+                   (mem (VPLast U D R) (VPLastTy U D R))
+                   (mem VEmpty (VPCaseTy U D R)) p)
+    (k (VPFormOk t U D R u b) (VPMakeOk t U D R) (VPFirstOk t U D R)
+       (VPLastOk t U D R) (VPCaseOk t U D R))))
+(thm VSubLaws (-> VTheory (Pi U V (-> (VUniverse U) (VPairLaws U VPred VSubR))))
+  (fn t VTheory U V u (VUniverse U) (VPAll t U VPred VSubR u (VSubBound t U u))))
+(thm VBinaryLaws (-> VTheory (Pi U V (-> (VUniverse U) (VPairLaws U (VProdD U) VProdR))))
+  (fn t VTheory U V u (VUniverse U) (VPAll t U (VProdD U) VProdR u (VProdBound U))))

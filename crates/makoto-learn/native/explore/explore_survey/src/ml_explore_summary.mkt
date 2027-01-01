@@ -1,0 +1,103 @@
+use ml_real::is_nan;
+use ml_stats::Estimate;
+use ml_stats_moments::{kurtosis_of, mean_of, moments, skewness_of, standard_deviation_of};
+use ml_stats_quantile::{Method, quantiles_in_place};
+use ml_stats_robust::{NORMAL_SCALE, median_absolute_deviation, trimmed_mean};
+use ml_vec::push;
+
+fn missing() -> f64 {
+    f64_from_bits(0x7ff8000000000000)
+}
+
+/// The number, or NaN for a statistic that is not defined.
+fn or_missing(r: Result<f64, Error>) -> f64 {
+    match r {
+        Ok(x) => x,
+        Err(_) => missing(),
+    }
+}
+
+pub fn summary(xs: &[f64]) -> Result<Summary, Error> {
+    let none = missing();
+    let mut s = Summary {
+        used: 0,
+        mean: none,
+        deviation: none,
+        skewness: none,
+        kurtosis: none,
+        least: none,
+        greatest: none,
+        twentieth: none,
+        lower: none,
+        median: none,
+        upper: none,
+        last_twentieth: none,
+        robust: none,
+        trimmed: none,
+        zeros: 0,
+        negative: 0,
+        outside: 0,
+        far: 0,
+        far_value: f64_from_bits(0x7ff8000000000000),
+    };
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if !is_nan(xs[i]) {
+            push(&mut v, xs[i])?;
+        }
+    }
+    s.used = v.len();
+    if v.len() == 0 {
+        return Ok(s);
+    }
+    let m = moments(&v)?;
+    s.mean = or_missing(mean_of(m));
+    s.deviation = or_missing(standard_deviation_of(m, Estimate::Sample));
+    s.skewness = or_missing(skewness_of(m, Estimate::Sample));
+    s.kurtosis = or_missing(kurtosis_of(m, Estimate::Sample));
+    s.least = m.low;
+    s.greatest = m.high;
+    s.robust = or_missing(median_absolute_deviation(&v)) * NORMAL_SCALE;
+    s.trimmed = or_missing(trimmed_mean(&v, 0.1));
+    let ps = [0.05, 0.25, 0.5, 0.75, 0.95];
+    let q = quantiles_in_place(&mut v, &ps, Method::Linear)?;
+    if q.len() == 5 {
+        s.twentieth = q[0];
+        s.lower = q[1];
+        s.median = q[2];
+        s.upper = q[3];
+        s.last_twentieth = q[4];
+    }
+    beyond(&mut s, &v);
+    Ok(s)
+}
+
+fn beyond(s: &mut Summary, v: &[f64]) {
+    let q = s.upper - s.lower;
+    for i in 0..v.len() {
+        if v[i] == 0.0 {
+            s.zeros = s.zeros +% 1;
+        }
+        if v[i] < 0.0 {
+            s.negative = s.negative +% 1;
+        }
+        if v[i] < s.lower - 1.5 * q || v[i] > s.upper + 1.5 * q {
+            s.outside = s.outside +% 1;
+        }
+        if v[i] < s.lower - 3.0 * q || v[i] > s.upper + 3.0 * q {
+            s.far = s.far +% 1;
+            if s.far == 1 {
+                s.far_value = v[i];
+            } else if v[i] != s.far_value {
+                s.far_value = f64_from_bits(0x7ff8000000000000);
+            }
+        }
+    }
+}
+
+pub fn disagree(s: &Summary) -> bool {
+    if s.used < 10 || s.far == 0 || !(s.robust > 0.0) {
+        return false;
+    }
+    s.deviation >= 1.5 * s.robust || f64_abs(s.mean - s.median) >= 0.25 * s.robust
+}

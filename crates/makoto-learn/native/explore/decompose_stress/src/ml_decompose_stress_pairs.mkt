@@ -1,0 +1,175 @@
+use ml_matrix_cells::cell_fits;
+use ml_vec::{filled, row_fits};
+use ml_vector::distance_squared;
+
+/// The distances of point `i` from those after it.
+fn distances_from(x: &[f64], n: usize, k: usize, i: usize, out: &mut [f64])
+    requires x.len() == n * k && i < n && out.len() == n - i - 1
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(i as int, n as int, k as int);
+    }
+    for j in i + 1..n {
+        proof {
+            row_fits(j as int, n as int, k as int);
+        }
+        out[j - i - 1] = f64_sqrt(distance_squared(&x[i * k..i * k + k], &x[j * k..j * k + k]));
+    }
+}
+
+pub fn distances(x: &[f64], n: usize, k: usize, out: &mut [f64]) {
+    let mut at = 0usize;
+    for i in 0..n
+        invariant at <= out.len()
+    {
+        let wide = n - i - 1;
+        if out.len() - at < wide {
+            return;
+        }
+        distances_from(&x, n, k, i, &mut out[at..at + wide]);
+        at = at + wide;
+    }
+}
+
+/// `a = a + r (x - y)` and `b = b - r (x - y)`.
+fn pull_two(x: &[f64], y: &[f64], r: f64, a: &mut [f64], b: &mut [f64])
+    ensures a.len() == old(a).len()
+    ensures b.len() == old(b).len()
+{
+    let k = x.len();
+    if y.len() != k || a.len() != k || b.len() != k {
+        return;
+    }
+    for c in 0..k {
+        let t = r * (x[c] - y[c]);
+        a[c] = a[c] + t;
+        b[c] = b[c] - t;
+    }
+}
+
+/// Add the pulls between point `i` and those after it to `out`: `ratio` has `w D / d`.
+fn pull_from(x: &[f64], n: usize, k: usize, i: usize, ratio: &[f64], out: &mut [f64])
+    requires x.len() == n * k && out.len() == n * k && i < n && ratio.len() == n - i - 1
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(i as int, n as int, k as int);
+    }
+    for j in i + 1..n {
+        proof {
+            row_fits(j as int, n as int, k as int);
+            row_fits(i as int, j as int, k as int);
+        }
+        pull_two(
+            &x[i * k..i * k + k],
+            &x[j * k..j * k + k],
+            ratio[j - i - 1],
+            &mut out[i * k..i * k + k],
+            &mut out[j * k..j * k + k],
+        );
+    }
+}
+
+pub fn pull(x: &[f64], n: usize, k: usize, ratio: &[f64], out: &mut [f64]) {
+    let mut at = 0usize;
+    for i in 0..n
+        invariant at <= ratio.len()
+    {
+        let wide = n - i - 1;
+        if ratio.len() - at < wide {
+            return;
+        }
+        pull_from(&x, n, k, i, &ratio[at..at + wide], &mut out);
+        at = at + wide;
+    }
+}
+
+/// Subtract the weights of point `i` and those after it from the table `v`, and add them to its
+/// diagonal.
+fn weigh_from(w: &[f64], v: &mut [f64], n: usize, i: usize)
+    requires v.len() == n * n && i < n && w.len() == n - i - 1
+    ensures v.len() == old(v).len()
+{
+    for j in i + 1..n {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+            cell_fits(j as int, i as int, n as int, n as int);
+            cell_fits(i as int, i as int, n as int, n as int);
+            cell_fits(j as int, j as int, n as int, n as int);
+        }
+        let own = w[j - i - 1];
+        v[i * n + j] = v[i * n + j] - own;
+        v[j * n + i] = v[j * n + i] - own;
+        v[i * n + i] = v[i * n + i] + own;
+        v[j * n + j] = v[j * n + j] + own;
+    }
+}
+
+pub fn weigh(w: &[f64], v: &mut [f64], n: usize) {
+    let mut at = 0usize;
+    for i in 0..n
+        invariant at <= w.len()
+    {
+        let wide = n - i - 1;
+        if w.len() - at < wide {
+            return;
+        }
+        weigh_from(&w[at..at + wide], &mut v, n, i);
+        at = at + wide;
+    }
+}
+
+/// Mark the points that a pair with a weight joins to point `i`, or `i` itself if one of them is
+/// marked. The number of new marks.
+fn spread_from(w: &[f64], seen: &mut [bool], i: usize) -> usize
+    ensures seen.len() == old(seen).len()
+{
+    let mut new = 0usize;
+    let n = seen.len();
+    for t in 0..w.len() {
+        let j = i +% 1 +% t;
+        if i < n && j < n && w[t] > 0.0 && seen[i] != seen[j] {
+            seen[i] = true;
+            seen[j] = true;
+            new = new +% 1;
+        }
+    }
+    new
+}
+
+fn spread_all(w: &[f64], seen: &mut [bool]) -> usize
+    ensures seen.len() == old(seen).len()
+{
+    let n = seen.len();
+    let mut new = 0usize;
+    let mut at = 0usize;
+    for i in 0..n
+        invariant at <= w.len()
+    {
+        let wide = n - i - 1;
+        if w.len() - at < wide {
+            return new;
+        }
+        let more = spread_from(&w[at..at + wide], &mut seen, i);
+        new = new +% more;
+        at = at + wide;
+    }
+    new
+}
+
+pub fn joined(w: &[f64], n: usize) -> Result<bool, Error> {
+    let mut seen = filled(n, false)?;
+    if n > 0 && n <= seen.len() {
+        seen[0] = true;
+    }
+    let mut marks = 1usize;
+    for _pass in 0..n {
+        let new = spread_all(&w, &mut seen);
+        marks = marks +% new;
+        if new == 0 {
+            return Ok(marks == n);
+        }
+    }
+    Ok(marks == n)
+}

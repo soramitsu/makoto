@@ -1,0 +1,84 @@
+use ml_buffer::Buffer;
+use ml_text::Span;
+
+// Integers of any size as decimal text and as the bytes of a row. The host's `rows.rs` describes
+// the bytes.
+
+/// The value of decimal digits with an optional sign, and `None` for any other text.
+pub fn decimal(s: &[u8]) -> Option<BigInt>
+    ensures s.len() == 0 ==> result == None;
+
+example decimal("-120") == Some(-120);
+example decimal("") != Some(0);
+
+/// Append `n` in decimal. A number of more than 18 million digits marks `b` as full.
+pub fn put_decimal(n: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_decimal(-7, Buffer { data: [], full: false } => Buffer { data: [45, 55], full: false });
+example put_decimal(
+    1000000000000000000,
+    Buffer { data: [], full: false } => Buffer {
+        data: [49, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
+        full: false,
+    },
+);
+example put_decimal(
+    -7,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append `n` as the bytes of a `BigInt` or a `BigUint`.
+pub fn put_big(n: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_big(
+    -258,
+    Buffer { data: [], full: false } => Buffer { data: [1, 2, 0, 0, 0, 2, 1], full: false },
+);
+example put_big(
+    -258,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append `n` in `size` bytes, which wrap.
+pub fn put_fixed(n: BigInt, size: usize, b: &mut Buffer)
+    uses alloc
+    requires size <= 16
+    ensures b.data.len() >= old(b).data.len();
+
+example put_fixed(
+    -2,
+    2,
+    Buffer { data: [], full: false } => Buffer { data: [254, 255], full: false },
+);
+example put_fixed(
+    -2,
+    2,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The integer in `size` bytes from `at` on, or `None` when they are not there.
+pub fn fixed(s: &[u8], at: usize, size: usize, signed: bool) -> Option<BigInt>
+    requires size <= 16
+    ensures at > s.len() ==> result == None;
+
+example fixed([254, 255], 0, 2, true) == Some(-2);
+example fixed([], 1, 1, true) != Some(0);
+
+/// A number and the offset after it.
+#[derive(Copy)]
+pub struct Found {
+    pub value: BigInt,
+    pub end: usize,
+}
+
+/// The `BigInt` or `BigUint` that starts at `at`.
+pub fn big(s: &[u8], at: usize) -> Option<Found>
+    uses alloc
+    ensures at >= s.len() ==> result == None;
+
+example big([1, 2, 0, 0, 0, 2, 1], 0) == Some(Found { value: -258, end: 7 });
+example big([], 0) != Some(Found { value: 0, end: 0 });

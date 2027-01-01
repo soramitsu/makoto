@@ -1,0 +1,241 @@
+// Suggestions from one previously checked, canonical Core function.
+// A comparison can suggest an input. Only an external teacher can label
+// it. No contract, example, callee body or return literal is traversed.
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json::end;
+use std::json::element;
+use std::decimal::parse_u64;
+
+const LIMIT: usize = 32;
+const STEPS: usize = 4096;
+
+#[derive(Copy)]
+struct Word { width: usize, bits: u64 }
+
+// A zero width means that the operand is not known at this point.
+fn unknown() -> Word { Word { width: 0, bits: 0 } }
+
+struct Scan {
+    declarations: Vec<usize>,
+    widths: Vec<usize>,
+    bits: Vec<u64>,
+    bound: Vec<usize>,
+    top: usize,
+    remaining: usize,
+    values: [u64;32],
+    count: usize,
+}
+
+fn word(width: usize, value: u128) -> Word {
+    if width < 8 || width > 64 || value >= (1u128 << (width as u32)) { return unknown(); }
+    Word { width: width, bits: value as u64 }
+}
+
+fn width(d: &[u8], ty: usize) -> usize {
+    if is_value(&d,ty,b"\"U8\"") { return 8; }
+    if is_value(&d,ty,b"\"U16\"") { return 16; }
+    if is_value(&d,ty,b"\"U32\"") { return 32; }
+    if is_value(&d,ty,b"\"U64\"") || is_value(&d,ty,b"\"Usize\"") { return 64; }
+    0
+}
+
+fn id(d: &[u8], p: usize) -> usize {
+    if p >= d.len() { return usize::MAX; }
+    let n = parse_u64(&d[p..end(&d,p)]);
+    match n { Some(k) => k as usize, None => usize::MAX }
+}
+
+fn number(d: &[u8], p: usize, w: usize) -> Word {
+    if w == 0 || p >= d.len() || d[p] != 34 { return unknown(); }
+    let stop = end(&d,p);
+    if stop <= p+2 || stop-p > 22 { return unknown(); }
+    let n = parse_u64(&d[p+1..stop-1]);
+    match n { Some(v) => word(w,v as u128), None => unknown() }
+}
+
+fn local(s: &Scan, k: usize) -> Word {
+    if k >= s.widths.len() { return unknown(); }
+    Word { width: s.widths[k], bits: s.bits[k] }
+}
+
+fn operand(s: &Scan, d: &[u8], p: usize) -> Word {
+    let copy = field(&d,p,b"Copy");
+    if copy < d.len() { return local(&s,id(&d,copy)); }
+    let integer = field(&d,field(&d,p,b"Const"),b"Int");
+    let w = width(&d,field(&d,integer,b"ty"));
+    number(&d,field(&d,integer,b"value"),w)
+}
+
+fn binary(d: &[u8], op: usize) -> usize {
+    if is_value(&d,op,b"\"Add\"") { return program::ADD; }
+    if is_value(&d,op,b"\"Sub\"") { return program::SUB; }
+    if is_value(&d,op,b"\"Mul\"") { return program::MUL; }
+    if is_value(&d,op,b"\"AddWrap\"") { return program::ADD_WRAP; }
+    if is_value(&d,op,b"\"SubWrap\"") { return program::SUB_WRAP; }
+    if is_value(&d,op,b"\"MulWrap\"") { return program::MUL_WRAP; }
+    if is_value(&d,op,b"\"Div\"") { return program::DIV; }
+    if is_value(&d,op,b"\"Rem\"") { return program::REM; }
+    if is_value(&d,op,b"\"Shl\"") { return program::SHL; }
+    if is_value(&d,op,b"\"ShlWrap\"") { return program::SHL_WRAP; }
+    if is_value(&d,op,b"\"Shr\"") { return program::SHR; }
+    if is_value(&d,op,b"\"BitAnd\"") { return program::AND; }
+    if is_value(&d,op,b"\"BitOr\"") { return program::OR; }
+    if is_value(&d,op,b"\"BitXor\"") { return program::XOR; }
+    0
+}
+
+fn comparison(d: &[u8], op: usize) -> bool {
+    is_value(&d,op,b"\"Eq\"") || is_value(&d,op,b"\"Ne\"") || is_value(&d,op,b"\"Lt\"")
+        || is_value(&d,op,b"\"Le\"") || is_value(&d,op,b"\"Gt\"") || is_value(&d,op,b"\"Ge\"")
+}
+
+fn operation(s: &Scan, d: &[u8], key: usize, p: usize) -> Word {
+    if is_value(&d,key,b"\"Use\"") || is_value(&d,key,b"\"Coerce\"") {
+        return operand(&s,&d,p);
+    }
+    if is_value(&d,key,b"\"Load\"") && is_value(&d,field(&d,p,b"proj"),b"[]") {
+        return local(&s,id(&d,field(&d,p,b"local")));
+    }
+    if is_value(&d,key,b"\"Binary\"") {
+        let op = binary(&d,field(&d,p,b"op"));
+        let x = operand(&s,&d,field(&d,p,b"lhs"));
+        let y = operand(&s,&d,field(&d,p,b"rhs"));
+        if op == 0 || x.width == 0 || y.width == 0 { return unknown(); }
+        return word(x.width,program::eval(op,x.width,x.bits as u128,y.bits as u128,0));
+    }
+    let x = operand(&s,&d,field(&d,p,b"arg"));
+    if x.width == 0 { return unknown(); }
+    if is_value(&d,key,b"\"Cast\"") {
+        let w = width(&d,field(&d,p,b"to"));
+        let wrap = is_value(&d,field(&d,p,b"wrapping"),b"true");
+        let op = if wrap { program::WRAP } else { program::CAST };
+        return word(w,program::eval(op,w,x.bits as u128,0,0));
+    }
+    if is_value(&d,key,b"\"Unary\"") && is_value(&d,field(&d,p,b"op"),b"\"BitNot\"") {
+        return word(x.width,program::eval(program::NOT,x.width,x.bits as u128,0,0));
+    }
+    unknown()
+}
+
+fn add(s: &mut Scan, x: Word) {
+    if x.width == 0 || s.count == LIMIT { return; }
+    for i in 0usize..s.count { if s.values[i] == x.bits { return; } }
+    s.values[s.count] = x.bits;
+    s.count += 1;
+}
+
+fn binding(s: &mut Scan, d: &[u8], p: usize) -> Option<()> {
+    let k = id(&d,field(&d,p,b"dst"));
+    let decl = if k < s.declarations.len() { s.declarations[k] } else { d.len() };
+    if is_value(&d,field(&d,decl,b"ghost"),b"true") { return Some(()); }
+    let rv = field(&d,p,b"rv");
+    if rv >= d.len() || d[rv] != 123 { return Some(()); }
+    let entry = std::json::only_member(&d,rv)?;
+    let expr = entry.value;
+    if is_value(&d,entry.key,b"\"Binary\"") && comparison(&d,field(&d,expr,b"op")) {
+        let a = operand(&s,&d,field(&d,expr,b"lhs"));
+        let b = operand(&s,&d,field(&d,expr,b"rhs"));
+        add(&mut s,a);
+        add(&mut s,b);
+    } else if decl < d.len() && is_value(&d,field(&d,decl,b"mutable"),b"false") {
+        let value = operation(&s,&d,entry.key,entry.value);
+        if value.width != 0 {
+            s.widths[k] = value.width;
+            s.bits[k] = value.bits;
+            s.bound[s.top] = k;
+            s.top += 1;
+        }
+    }
+    Some(())
+}
+
+fn unsigned(s: &Scan, d: &[u8], p: usize) -> bool {
+    let k = id(&d,field(&d,p,b"Copy"));
+    if k < s.declarations.len() {
+        let ty = field(&d,s.declarations[k],b"ty");
+        return width(&d,field(&d,ty,b"Int")) != 0;
+    }
+    let x = operand(&s,&d,p);
+    x.width != 0
+}
+
+// Traverse the checked statement order. The two branches inherit the same
+// incoming bindings. A temporary assigned in one arm expires at that exit.
+fn block(s: &mut Scan, d: &[u8], p: usize, fuel: usize) -> Option<()>
+    decreases fuel
+{
+    if fuel == 0 { return Some(()); }
+    if p >= d.len() || d[p] != 91 { return None; }
+    let mark = s.top;
+    let mut at = p+1;
+    while at < d.len() && d[at] != 93 && s.remaining > 0 && s.count < LIMIT {
+        let stmt = element(&d,at)?;
+        s.remaining -= 1;
+        at = stmt.next;
+        let kind = field(&d,stmt.start,b"kind");
+        if is_value(&d,kind,b"\"Unreachable\"") { continue; }
+        let m = std::json::only_member(&d,kind)?;
+        let v = m.value;
+        if is_value(&d,m.key,b"\"Let\"") {
+            binding(&mut s,&d,v)?;
+        } else if is_value(&d,m.key,b"\"If\"") {
+            block(&mut s,&d,field(&d,v,b"then_block"),fuel-1)?;
+            block(&mut s,&d,field(&d,v,b"else_block"),fuel-1)?;
+        } else if is_value(&d,m.key,b"\"While\"") {
+            block(&mut s,&d,field(&d,v,b"head"),fuel-1)?;
+            block(&mut s,&d,field(&d,v,b"body"),fuel-1)?;
+        } else if is_value(&d,m.key,b"\"Switch\"") {
+            let include = unsigned(&s,&d,field(&d,v,b"scrutinee"));
+            let arms = field(&d,v,b"arms");
+            if arms >= d.len() || d[arms] != 91 { return None; }
+            let mut pos = arms+1;
+            while pos < d.len() && d[pos] != 93 && s.remaining > 0 && s.count < LIMIT {
+                let arm = element(&d,pos)?;
+                pos = arm.next;
+                s.remaining -= 1;
+                if include {
+                    let pat = field(&d,arm.start,b"pattern");
+                    add(&mut s,number(&d,field(&d,pat,b"Int"),64));
+                }
+                block(&mut s,&d,field(&d,arm.start,b"body"),fuel-1)?;
+            }
+        }
+    }
+    while s.top > mark {
+        s.top -= 1;
+        s.widths[s.bound[s.top]] = 0;
+    }
+    Some(())
+}
+
+// The caller supplies a validated image and the selected function index.
+// Refuse a missing body and never partially fill the caller's buffer.
+pub fn values(d: &[u8], root: usize, out: &mut [u64]) -> Option<usize> uses alloc {
+    if out.len() < LIMIT { return None; }
+    let stop = end(&d,0);
+    if stop != d.len() && (stop+1 != d.len() || d[stop] != 10) { return None; }
+    let f = item(&d,field(&d,0,b"fns"),root);
+    let body = field(&d,f,b"body");
+    let locals = field(&d,f,b"locals");
+    if body >= d.len() || d[body] != 91 || locals >= d.len() || d[locals] != 91 { return None; }
+    let mut s = Scan { declarations: vec_new(), widths: vec_new(), bits: vec_new(),
+        bound: vec_new(), top: 0, remaining: STEPS, values: [0u64;32], count: 0 };
+    if !vec_try_reserve(&mut s.bound,STEPS) { return None; }
+    for i in 0usize..STEPS { vec_push(&mut s.bound,0usize); }
+    let count = std::json::count(&d,locals)?;
+    if !vec_try_reserve(&mut s.declarations,count) || !vec_try_reserve(&mut s.widths,count)
+        || !vec_try_reserve(&mut s.bits,count) { return None; }
+    let mut at = locals+1;
+    for i in 0usize..count {
+        let decl = element(&d,at)?;
+        vec_push(&mut s.declarations,decl.start);
+        vec_push(&mut s.widths,0usize);
+        vec_push(&mut s.bits,0u64);
+        at = decl.next;
+    }
+    block(&mut s,&d,body,64)?;
+    for i in 0usize..s.count { out[i] = s.values[i]; }
+    Some(s.count)
+}

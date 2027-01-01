@@ -1,0 +1,515 @@
+// The observations of a graph or tree teacher, the models that were tried on
+// them and the order of the usable ones.
+//
+// Interface
+//   start(t, s, f, generated) -> Fit
+//   observe(fit, x, p, s, problem)      ask the teacher on all arguments
+//   propose(fit, params, capacity, predictions, d, problem)
+//        measure a model. `params` is its table in fit.doc. A model above the
+//        error limit is only recorded
+//   finish(fit)                         order the usable models
+//   best_error(fit)                     the least error of any trial, or NONE
+//   choices(fit, native)                the models to compile, by their place
+//   optimization, body, helper(fit, rank ..)
+//   model(d, fit, rank), validate(d, fit, from, x, p, fid, rank, problem)
+//        tables of the report
+//   horizons(fit, x)                    the step count of each input
+//   benchmark(fit)                      the rows for a benchmark
+//   spread(rows, limit)                 some rows, with both ends
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use lpkg_options::Options;
+use lstr_outputs::Form;
+use lstr_task::Setting;
+use lstr_vector::Drawn;
+
+const NONE: u64 = 18446744073709551615;
+const ATTEMPTS: usize = 16;
+// The numbers that one usable model has in Fit.
+const CELLS: usize = 10;
+
+#[derive(Copy)]
+struct Usable {
+    trial: usize, params: usize,
+    // The first of four texts: body, helper, name and body of the second form.
+    text: usize, second: bool,
+    expected: usize, most: u64, width: u64,
+    first: u64, next: u64, last: u64
+}
+
+pub struct Fit {
+    // Two cells for each argument, `cells` for each input.
+    pub args: Vec<u64>, pub cells: usize,
+    // The rows of an input: its vertices, or one.
+    pub rows: Vec<usize>,
+    pub labels: Vec<u64>, pub counts: Vec<usize>,
+    pub length: usize, pub form: Form, pub steps: u64,
+    pub digest: Vec<u8>, pub generated: bool,
+    most: u64, objective: usize,
+    pub doc: Doc,
+    trials: Vec<usize>, usable: Vec<u64>, texts: List, pub expected: Vec<u64>
+}
+
+pub fn start(t: &Options, s: &Setting, f: Form) -> Fit uses alloc {
+    Fit { args: vec_new(), cells: 0, rows: vec_new(), labels: vec_new(), counts: vec_new(), length: s.length, form: f, steps: 0,
+        digest: vec_new(), generated: t.sampling != lpkg_options::PROVIDED, most: t.max_error, objective: t.objective, doc: cert_value::new(),
+        trials: vec_new(), usable: vec_new(), texts: cert_text::list(), expected: vec_new() }
+}
+
+// ---- Usable models -----------------------------------------------------------
+
+fn usable_at(f: &Fit, rank: usize) -> Usable {
+    let k = rank*CELLS;
+    Usable { trial: f.usable[k] as usize, params: f.usable[k+1] as usize, text: f.usable[k+2] as usize, second: f.usable[k+3] == 1,
+        expected: f.usable[k+4] as usize, most: f.usable[k+5], width: f.usable[k+6],
+        first: f.usable[k+7], next: f.usable[k+8], last: f.usable[k+9] }
+}
+
+// Exchange a model with the one before it.
+fn rise(f: &mut Fit, rank: usize) {
+    for i in rank*CELLS..(rank+1)*CELLS {
+        let one = f.usable[i];
+        f.usable[i] = f.usable[i-CELLS];
+        f.usable[i-CELLS] = one;
+    }
+}
+
+pub fn inputs(f: &Fit) -> usize { if f.cells == 0 { 0 } else { f.args.len()/f.cells } }
+pub fn models(f: &Fit) -> usize { f.usable.len()/CELLS }
+
+// The step count of an input, or NONE when the last argument is none.
+fn horizon(f: &Fit, row: usize) -> u64 {
+    let at = (row+1)*f.cells-2;
+    let v = V { t: f.args[at], d: f.args[at+1] };
+    if f.cells < 4 || int_heap::kind(v) != int_heap::INT || int_heap::int_type(v) != core_ids::INTTY_USIZE { return NONE; }
+    v.d
+}
+
+pub fn horizons(f: &Fit) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if f.cells < 4 { return out; }
+    let at = f.cells-2;
+    if f.args[at] & 31 != int_heap::INT || (f.args[at] >> 8) & 15 != core_ids::INTTY_USIZE { return out; }
+    for row in 0usize..inputs(&f) { core_types::append_index(&mut out,horizon(&f,row) as usize); }
+    out
+}
+
+// Whether every observed result ends at its limit, so nothing shows a stop.
+fn never_stops(f: &Fit) -> bool {
+    for row in 0usize..inputs(&f) {
+        let own = horizon(&f,row);
+        let limit = if own == NONE { sequence::DEFAULT_LIMIT as u64 } else { own };
+        if (f.counts[row]/f.form.width) as u64 != limit { return false; }
+    }
+    true
+}
+
+pub fn observe(f: &mut Fit, x: &mut Exec, p: &Image, s: &Setting, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let form = f.form;
+    let mut steps = 0u64;
+    if !lstr_observe::results(&mut x,&p,s.teacher,&f.args,f.cells,form,&f.rows,f.length,&mut f.labels,&mut f.counts,&mut steps,&mut problem) {
+        return false;
+    }
+    f.steps = steps;
+    if s.stop == lstr_task::NONE && lstr_task::stops(f.length) && never_stops(&f) {
+        put(&mut problem,b"learning a stop test needs an example that ends before its safety limit");
+        return false;
+    }
+    // Short observations keep the lengths of one byte. A longer one needs a
+    // count of the size of the machine.
+    if f.length == lstr_task::SEQUENCE {
+        let mut long = false;
+        for i in 0usize..f.counts.len() { if f.counts[i] > 255*f.form.width { long = true; } }
+        if long { f.length = lstr_task::STREAM; }
+    }
+    true
+}
+
+// ---- Trials ------------------------------------------------------------------
+
+fn put_count(d: &mut Doc, t: usize, name: &[u8], n: u64) uses alloc { cert_value::put_integer(&mut d,t,&name,n as i64); }
+
+fn far(a: u64, b: u64) -> u64 {
+    let x = a as% i64;
+    let y = b as% i64;
+    if x > y { (x-y) as u64 } else { (y-x) as u64 }
+}
+
+// How many labels one input has.
+fn share(f: &Fit, row: usize) -> usize {
+    if f.counts.len() > 0 { return f.counts[row]; }
+    f.rows[row]*f.form.width
+}
+
+fn exact_rows(f: &Fit, predictions: &[u64]) -> usize {
+    let mut from = 0usize;
+    let mut exact = 0usize;
+    for row in 0usize..inputs(&f) {
+        let to = from+share(&f,row);
+        let mut same = true;
+        for i in from..to { if f.labels[i] != predictions[i] { same = false; } }
+        if same { exact += 1; }
+        from = to;
+    }
+    exact
+}
+
+// The number that a table of parameters has under a name, or NONE.
+fn noted(d: &Doc, params: usize, name: &[u8]) -> u64 {
+    let n = cert_value::find(&d,params,&name);
+    if n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::INTEGER { return NONE; }
+    cert_value::value(&d,n) as u64
+}
+
+fn keep(f: &mut Fit, trial: usize, params: usize, order: &[u64], most: u64, predictions: &[u64], d: &Drawn, problem: &mut Vec<u8>) -> bool uses alloc {
+    let text = cert_text::entries(&f.texts);
+    let mut body: Vec<u8> = vec_new();
+    let mut other: Vec<u8> = vec_new();
+    let mut helper: Vec<u8> = vec_new();
+    if !lstr_body::body(&d.body,&mut body) || (d.variant.len() > 0 && !lstr_body::body(&d.other,&mut other)) {
+        put(&mut problem,b"could not format structured model");
+        return false;
+    }
+    if d.helper.len() > 0 && !lstr_body::items(&d.helper,&mut helper) { put(&mut problem,b"could not format fold helper"); return false; }
+    cert_text::push(&mut f.texts,&body);
+    cert_text::push(&mut f.texts,&helper);
+    cert_text::push(&mut f.texts,&d.variant);
+    cert_text::push(&mut f.texts,&other);
+    let from = f.expected.len();
+    for i in 0usize..predictions.len() { core_types::append(&mut f.expected,predictions[i]); }
+    let second = if d.variant.len() > 0 { 1u64 } else { 0u64 };
+    let cells = [trial as u64,params as u64,text as u64,second,from as u64,most,noted(&f.doc,params,b"hidden_width"),order[0],order[1],order[2]];
+    for i in 0usize..CELLS { core_types::append(&mut f.usable,cells[i]); }
+    true
+}
+
+pub fn propose(f: &mut Fit, params: usize, capacity: usize, predictions: &[u64], d: &Drawn, problem: &mut Vec<u8>) -> bool uses alloc {
+    if predictions.len() != f.labels.len() { put(&mut problem,b"wrong number of predictions"); return false; }
+    let mut exact = 0usize;
+    let mut total = 0u64;
+    let mut most = 0u64;
+    for i in 0usize..predictions.len() {
+        let e = far(predictions[i],f.labels[i]);
+        if e == 0 { exact += 1; }
+        if e > most { most = e; }
+        total += e;
+    }
+    let several = f.form.width > 0;
+    let rows = if several { exact_rows(&f,&predictions) } else { exact };
+    // A wrong subtree can hide behind a parent at its end. The limit holds
+    // at every node.
+    let below = noted(&f.doc,params,b"subtree_max_error");
+    let worst = if below != NONE && below > most { below } else { most };
+    let accepted = worst <= f.most;
+    let size = (d.body.len()+d.helper.len()) as u64;
+
+    let t = cert_value::table(&mut f.doc);
+    let family = cert_value::find(&f.doc,params,b"family");
+    let gnn = cert_value::text_is(&f.doc,family,b"gnn");
+    let word = cert_value::text(&f.doc,family);
+    cert_value::put_text(&mut f.doc,t,b"family",&word);
+    put_count(&mut f.doc,t,b"capacity",capacity as u64);
+    let score = cert_value::put_table(&mut f.doc,t,b"score");
+    put_count(&mut f.doc,score,b"exact",rows as u64);
+    put_count(&mut f.doc,score,b"max_error",most);
+    put_count(&mut f.doc,score,b"total_error",total);
+    if several {
+        put_count(&mut f.doc,score,b"exact_coordinates",exact as u64);
+        put_count(&mut f.doc,score,b"coordinates",predictions.len() as u64);
+    }
+    put_count(&mut f.doc,t,b"size",size);
+    if accepted {
+        let none = cert_value::null(&mut f.doc);
+        cert_value::member(&mut f.doc,t,b"rejection",none);
+    } else { cert_value::put_text(&mut f.doc,t,b"rejection",b"error budget"); }
+    if below != NONE { put_count(&mut f.doc,t,b"subtree_max_error",below); }
+    let width = noted(&f.doc,params,b"hidden_width");
+    if width != NONE { put_count(&mut f.doc,t,b"hidden_width",width); }
+    if gnn { let hops = noted(&f.doc,params,b"hops"); if hops != NONE { put_count(&mut f.doc,t,b"hops",hops); } }
+    let trial = f.trials.len();
+    core_types::append_index(&mut f.trials,t);
+    if !accepted { return true; }
+
+    let mut order = [capacity as u64,size,total];
+    if f.objective == general_search::ACCURACY { order[0] = worst; order[1] = total; order[2] = size; }
+    if f.objective == general_search::SIZE { order[0] = size; order[1] = worst; order[2] = total; }
+    keep(&mut f,trial,params,&order,worst,&predictions,&d,&mut problem)
+}
+
+fn before(a: &Usable, b: &Usable) -> bool {
+    if a.first != b.first { return a.first < b.first; }
+    if a.next != b.next { return a.next < b.next; }
+    a.last < b.last
+}
+
+pub fn finish(f: &mut Fit) uses alloc {
+    for i in 1usize..models(&f) {
+        let mut k = i;
+        while k > 0 decreases k {
+            let one = usable_at(&f,k);
+            let other = usable_at(&f,k-1);
+            if !before(&one,&other) { break; }
+            rise(&mut f,k);
+            k -= 1;
+        }
+    }
+    let none = NONE;
+    for t in 0usize..f.trials.len() {
+        let mut rank = none;
+        for i in 0usize..models(&f) { let one = usable_at(&f,i); if one.trial == t { rank = i as u64; } }
+        let at = f.trials[t];
+        if rank == none {
+            let empty = cert_value::null(&mut f.doc);
+            cert_value::member(&mut f.doc,at,b"rank",empty);
+        } else { put_count(&mut f.doc,at,b"rank",rank); }
+    }
+}
+
+pub fn best_error(f: &Fit) -> u64 {
+    let mut best = NONE;
+    for t in 0usize..f.trials.len() {
+        let at = f.trials[t];
+        let root = noted(&f.doc,cert_value::find(&f.doc,at,b"score"),b"max_error");
+        let below = noted(&f.doc,at,b"subtree_max_error");
+        let worst = if below != NONE && below > root { below } else { root };
+        if worst < best { best = worst; }
+    }
+    best
+}
+
+// ---- Choices -----------------------------------------------------------------
+
+// Many shallow models can meet a loose limit and then fail the contract. The
+// most exact model of each width is kept, with both of its forms, and the
+// rest of the places go to the others in their order.
+fn shortlist(widths: &[u64], errors: &[u64], forms: &[usize]) -> Vec<usize> uses alloc {
+    let n = widths.len();
+    let mut taken: Vec<usize> = vec_new();
+    let mut left = ATTEMPTS;
+    for pass in 0usize..2 {
+        for i in 0usize..n {
+            let mut least = true;
+            for k in 0usize..n {
+                if widths[k] == widths[i] && (errors[k] < errors[i] || (errors[k] == errors[i] && k < i)) { least = false; }
+            }
+            if least != (pass == 0) { continue; }
+            if forms[i] > left { continue; }
+            left -= forms[i];
+            core_types::append_index(&mut taken,i);
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        for k in 0usize..taken.len() { if taken[k] == i { core_types::append_index(&mut out,i); } }
+    }
+    out
+}
+
+pub fn choices(f: &Fit, native: bool) -> Vec<usize> uses alloc {
+    if native {
+        let mut widths: Vec<u64> = vec_new();
+        let mut errors: Vec<u64> = vec_new();
+        let mut forms: Vec<usize> = vec_new();
+        for i in 0usize..models(&f) {
+            let one = usable_at(&f,i);
+            core_types::append(&mut widths,one.width);
+            core_types::append(&mut errors,one.most);
+            core_types::append_index(&mut forms,if one.second { 2usize } else { 1usize });
+        }
+        return shortlist(&widths,&errors,&forms);
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..models(&f) { if i < ATTEMPTS { core_types::append_index(&mut out,i); } }
+    out
+}
+
+fn words(f: &Fit, rank: usize, k: usize) -> Vec<u8> uses alloc {
+    let one = usable_at(&f,rank);
+    cert_text::entry(&f.texts,one.text+k)
+}
+
+// The name of the second form, or empty.
+pub fn optimization(f: &Fit, rank: usize) -> Vec<u8> uses alloc { words(&f,rank,2) }
+pub fn helper(f: &Fit, rank: usize) -> Vec<u8> uses alloc { words(&f,rank,1) }
+pub fn body(f: &Fit, rank: usize, optimized: bool) -> Vec<u8> uses alloc {
+    let one = usable_at(&f,rank);
+    if optimized && one.second { return words(&f,rank,3); }
+    words(&f,rank,0)
+}
+
+pub fn model(d: &mut Doc, f: &Fit, rank: usize) -> usize uses alloc {
+    let one = usable_at(&f,rank);
+    let t = cert_value::graft(&mut d,&f.doc,one.params);
+    let all = cert_value::put_array(&mut d,t,b"trials");
+    for i in 0usize..f.trials.len() {
+        let trial = cert_value::graft(&mut d,&f.doc,f.trials[i]);
+        cert_value::push(&mut d,all,trial);
+    }
+    put_count(&mut d,t,b"selected_trial",one.trial as u64);
+    put_count(&mut d,t,b"observations",inputs(&f) as u64);
+    let limit = cert_value::integer(&mut d,f.most as i64);
+    cert_value::set(&mut d,t,b"max_error",limit);
+    t
+}
+
+// ---- Validation --------------------------------------------------------------
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn same_counts(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// The place of the results of a model in `expected`.
+pub fn expected_at(f: &Fit, rank: usize) -> usize { let one = usable_at(&f,rank); one.expected }
+
+// Run the new function on all inputs. `from` is the heap of f.args and `x`
+// belongs to the program with the new function.
+pub fn validate(d: &mut Doc, f: &Fit, from: &Heap, x: &mut Exec, p: &Image, fid: usize, rank: usize, problem: &mut Vec<u8>) -> usize uses alloc,io {
+    let one = usable_at(&f,rank);
+    let mut args: Vec<u64> = vec_new();
+    let mut k = 0usize;
+    while k < f.args.len() {
+        let v = lstr_observe::moved(&from,&mut x.h,V { t: f.args[k], d: f.args[k+1] });
+        core_types::append(&mut args,v.t);
+        core_types::append(&mut args,v.d);
+        k += 2;
+    }
+    let mut values: Vec<u64> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let mut steps = 0u64;
+    if !lstr_observe::results(&mut x,&p,fid,&args,f.cells,f.form,&f.rows,f.length,&mut values,&mut counts,&mut steps,&mut problem) { return cert_value::NONE; }
+    if !same_counts(&counts,&f.counts) { put(&mut problem,b"generated output lengths disagree with the teacher"); return cert_value::NONE; }
+    if !same(&values,&f.expected[one.expected..one.expected+f.labels.len()]) {
+        put(&mut problem,b"emitted code disagrees with structured predictions");
+        return cert_value::NONE;
+    }
+    let t = cert_value::graft(&mut d,&f.doc,cert_value::find(&f.doc,f.trials[one.trial],b"score"));
+    if f.counts.len() > 0 {
+        let mut rows = 0usize;
+        let mut empty = 0usize;
+        for i in 0usize..counts.len() { rows += counts[i]; if counts[i] == 0 { empty += 1; } }
+        put_count(&mut d,t,b"exact_lengths",counts.len() as u64);
+        put_count(&mut d,t,b"output_rows",(rows/f.form.width) as u64);
+        put_count(&mut d,t,b"empty_outputs",empty as u64);
+    }
+    put_count(&mut d,t,b"inputs",inputs(&f) as u64);
+    put_count(&mut d,t,b"teacher_steps",f.steps);
+    put_count(&mut d,t,b"candidate_steps",steps);
+    if f.generated { cert_value::put_text(&mut d,t,b"sampling",b"generated"); } else { cert_value::put_text(&mut d,t,b"sampling",b"provided"); }
+    cert_value::put_flag(&mut d,t,b"exhaustive",false);
+    cert_value::put_text(&mut d,t,b"inputs_digest",&f.digest);
+    t
+}
+
+// ---- Benchmarks --------------------------------------------------------------
+
+fn splitmix(state: &mut u64) -> u64 {
+    state = state +% 11400714819323198485;
+    let mut z = state;
+    z = (z ^ (z >> 30)) *% 13787848793156543929;
+    z = (z ^ (z >> 27)) *% 10723151780598845931;
+    z ^ (z >> 31)
+}
+
+// Rows spread over all inputs, with the first and the last one.
+pub fn spread(rows: usize, limit: usize) -> Vec<usize> uses alloc {
+    let n = if rows < limit { rows } else { limit };
+    let mut state = 93u64;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let start = i*rows/n;
+        let width = (i+1)*rows/n-start;
+        let mut at = 0usize;
+        if i > 0 && i+1 == n { at = rows-1; }
+        else if i > 0 { let draw = splitmix(&mut state); at = start+((draw % (width as u64)) as usize); }
+        core_types::append_index(&mut out,at);
+    }
+    out
+}
+
+// The lengths of sequences are known, so 64 of them are the first guess.
+// Results with more than one row for each vertex can be long, and one of
+// them is always kept.
+pub fn benchmark(f: &Fit) -> Vec<usize> uses alloc {
+    let mut limit = 64usize;
+    if f.form.width > 0 && !lstr_task::sequential(f.length) { limit = lstr_outputs::batch_limit(f.form); }
+    if f.counts.len() > 0 {
+        let mut longest = 1usize;
+        for i in 0usize..f.counts.len() { if f.counts[i] > longest { longest = f.counts[i]; } }
+        let most = 65536/longest;
+        if most < limit { limit = if most == 0 { 1usize } else { most }; }
+    }
+    spread(inputs(&f),limit)
+}
+
+// ---- Tests -------------------------------------------------------------------
+
+#[test]
+fn exact_wide_models_stay_after_many_reducers() uses alloc {
+    let mut widths: Vec<u64> = vec_new();
+    let mut errors: Vec<u64> = vec_new();
+    let mut forms: Vec<usize> = vec_new();
+    for i in 0usize..20 { core_types::append(&mut widths,NONE); core_types::append(&mut errors,1); core_types::append_index(&mut forms,1); }
+    for w in 1u64..5 {
+        for e in 0usize..3 { core_types::append(&mut widths,w); core_types::append(&mut errors,if e == 0 { 7u64 } else { 0u64 }); core_types::append_index(&mut forms,2); }
+    }
+    let got = shortlist(&widths,&errors,&forms);
+    let want = [0usize,1,2,3,4,5,6,7,21,24,27,30];
+    assert same_counts(&got,&want);
+}
+
+fn table(f: &mut Fit, below: u64) -> usize uses alloc {
+    let t = cert_value::table(&mut f.doc);
+    cert_value::put_text(&mut f.doc,t,b"family",b"fold");
+    put_count(&mut f.doc,t,b"hidden_width",2);
+    put_count(&mut f.doc,t,b"subtree_max_error",below);
+    t
+}
+
+#[test]
+fn right_roots_cannot_hide_errors_at_other_subtrees() uses alloc {
+    let mut words = cert_text::list();
+    let given = b"--item a::b --max-error 2 --optimize accuracy --samples 2";
+    for i in 0usize..8 { let one = cert_text::word(&given,i); cert_text::push(&mut words,&one); }
+    let t = lpkg_options::parse(&words);
+    assert t.problem.len() == 0;
+    let s = Setting { teacher: 0, name: vec_new(), args: cert_text::list(), prefix: vec_new(), low: 0, high: 255, ty: 0,
+        length: lstr_task::ALIGNED, hidden: lstr_task::ADAPTIVE, stop: lstr_task::NONE };
+    let rows = lstr_rows::Rows { width: 0, array: false, fallible: false };
+    let form = Form { width: 0, capacity: 0, record: lstr_outputs::NONE, owned: false, rows: rows };
+    let mut f = start(&t,&s,form);
+    f.cells = 2;
+    core_types::append(&mut f.args,0);
+    core_types::append(&mut f.args,0);
+    core_types::append_index(&mut f.rows,1);
+    core_types::append(&mut f.labels,255);
+    let answer = [255u64];
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = Drawn { body: vec_new(), helper: vec_new(), variant: vec_new(), other: vec_new() };
+    put(&mut d.body,b"255u8");
+    let first = table(&mut f,3);
+    let one = propose(&mut f,first,2,&answer,&d,&mut problem);
+    let second = table(&mut f,2);
+    let two = propose(&mut f,second,2,&answer,&d,&mut problem);
+    assert one && two && problem.len() == 0;
+    let why = cert_value::find(&f.doc,f.trials[0],b"rejection");
+    assert cert_value::text_is(&f.doc,why,b"error budget");
+    assert noted(&f.doc,f.trials[0],b"subtree_max_error") == 3;
+    assert models(&f) == 1;
+    let kept = usable_at(&f,0);
+    assert kept.most == 2 && kept.trial == 1;
+    assert best_error(&f) == 2;
+}

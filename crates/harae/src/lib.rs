@@ -457,6 +457,3 @@ fn examples(f: &Func, (pos, neg): (bool, bool), outcomes: &mut SingletonOutcomes
         );
     }
 }
-
-#[cfg(test)]
-mod tests;

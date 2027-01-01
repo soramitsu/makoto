@@ -1,0 +1,137 @@
+use cmd_kind::Kind;
+use cmd_set::Set;
+use learn_exact_model::{Candidate, Family, Score};
+use learn_exact_sample::Axis;
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+// Collect labels, fit a model and look for inputs that refute it. A model is accepted only after
+// it meets the budget on inputs that never took part in its fit. Failing inputs join the training
+// set for the next round, and the round after that validates on fresh ones.
+
+/// Labeled rows without repetition.
+pub struct Data {
+    pub rows: Vec<Vec<BigInt>>,
+    pub labels: Vec<Vec<BigInt>>,
+    /// The number of each row at the host. It numbers the rows that a function labels in the
+    /// order in which they are asked, and those of a table in the order of the file.
+    pub numbers: Vec<u64>,
+    pub seen: Set,
+}
+
+/// What to learn, and from which rows.
+pub struct Problem {
+    /// Whether a function labels rows. Otherwise the labels are those of a table.
+    pub live: bool,
+    /// Whether that function has a label for every input.
+    pub total: bool,
+    pub name: Vec<u8>,
+    pub inputs: Vec<Kind>,
+    pub outputs: Vec<Kind>,
+    /// Whether the user provided the rows. Otherwise they are generated on the axes.
+    pub given: bool,
+    /// The rows of a table end with their labels.
+    pub rows: Vec<Vec<BigInt>>,
+    pub axes: Vec<Axis>,
+    /// Constants of the function. They only seed samples.
+    pub anchors: Vec<BigInt>,
+    pub samples: Option<usize>,
+    pub probes: Option<usize>,
+    pub family: Family,
+    /// Prefer the lowest error to the smallest model.
+    pub accurate: bool,
+    pub max_error: BigInt,
+}
+
+/// A model for each output, scored on the training set.
+pub struct Found {
+    pub models: Vec<Candidate>,
+    pub train: Data,
+    pub holdout: Data,
+    /// The errors over all outputs. A row is exact if all of them are.
+    pub training: Score,
+    pub validation: Score,
+    pub rounds: u64,
+    pub counterexamples: u64,
+    pub boundary_queries: u64,
+    /// A boundary search ran out of queries.
+    pub exhausted: bool,
+}
+
+/// The closest family and the rows it was fitted to.
+#[derive(Copy)]
+pub struct Miss {
+    pub family: Family,
+    pub rows: usize,
+}
+
+/// The result for the requested budget, or for the smallest larger one that was found.
+pub struct Explored {
+    /// Whether `found` has models. Otherwise it is empty.
+    pub hit: bool,
+    pub found: Found,
+    pub budget: BigInt,
+    /// Set when no model met the requested budget.
+    pub missed: Option<Miss>,
+    /// Whether the training set has every input.
+    pub exhaustive: bool,
+    /// Observations before any adaptive query.
+    pub size: usize,
+}
+
+/// Search for a model of each output.
+pub fn explore(p: Problem) -> Result<Explored, Failure>
+    uses io, alloc
+    ensures p.outputs.len() == 0
+        ==> match result {
+            Ok(_) => false,
+            Err(e) => e.kind == Error::Shape && e.text.len() == 0,
+        };
+
+example explore(
+    Problem {
+        live: false,
+        total: true,
+        name: [],
+        inputs: [],
+        outputs: [],
+        given: true,
+        rows: [],
+        axes: [],
+        anchors: [],
+        samples: None,
+        probes: None,
+        family: Family::Auto,
+        accurate: false,
+        max_error: 0,
+    },
+) == Err(Failure { kind: Error::Shape, text: [] });
+example explore(
+    Problem {
+        live: false,
+        total: true,
+        name: [],
+        inputs: [],
+        outputs: [],
+        given: true,
+        rows: [],
+        axes: [],
+        anchors: [],
+        samples: None,
+        probes: None,
+        family: Family::Auto,
+        accurate: false,
+        max_error: 0,
+    },
+) != Err(Failure { kind: Error::Shape, text: [65] });
+
+/// A copy of a list of types.
+pub fn kinds(v: &[Kind]) -> Result<Vec<Kind>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(k) => k.len() == v.len(),
+        Err(e) => silent(e),
+    };
+
+example kinds([]) == Ok([]);
+example kinds([]) != Err(Failure { kind: Error::Memory, text: [65] });

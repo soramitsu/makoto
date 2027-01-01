@@ -1,0 +1,1042 @@
+// Checks of `ml_manifold_spectral`: eigenvalues from products, shortest paths, Isomap and the
+// spectral embedding.
+//
+// With a directory as argument 1 the program runs all checks and writes tables to `tables.txt`
+// there, which `verify.py` computes again. Without an argument it prints the small tables only,
+// which `verify.py` asks of the interpreter. `bench.py` passes `-` and a task.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_manifold;
+mod ml_manifold_graph;
+mod ml_manifold_isomap;
+mod ml_manifold_judge;
+mod ml_manifold_lanczos;
+mod ml_manifold_lle;
+mod ml_manifold_laplacian;
+mod ml_manifold_links;
+mod ml_manifold_paths;
+mod ml_manifold_samples;
+mod ml_manifold_scores;
+mod ml_manifold_shepard;
+mod ml_manifold_spectrum;
+mod ml_manifold_text;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_set;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_columns;
+mod ml_stats_means;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_stats_weighted;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_manifold_graph::{Broken, Reach};
+use ml_manifold_isomap::{Isomap, IsomapConfig, isomap, isomap_default, residual_variances, scaling};
+use ml_manifold_judge::{alike, correlation, eighths, furthest};
+use ml_manifold_lanczos::{Effort, Extreme, Operator, largest};
+use ml_manifold_laplacian::harmonics;
+use ml_manifold_lle::{Lle, LleConfig, lle, lle_default};
+use ml_manifold_paths::paths;
+use ml_manifold_samples::{Sample, circle, clusters, roll, sheet};
+use ml_manifold_scores::faithfulness;
+use ml_manifold_spectrum::{Spectral, SpectralConfig, Weight, spectral, spectral_default, weighted};
+use ml_manifold_text::{counts, floats, same, same_counts};
+use ml_matrix::{Matrix, constant, copied, from_vec, zeros};
+use ml_matrix_parts::take_rows;
+use ml_matrix_product::multiply_vector;
+use ml_neighbors::{Links, distances, link};
+use ml_neighbors_graph::{Join, symmetric};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, below, permutation, seeded};
+use ml_real::NAN;
+use ml_text::parse_uint;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(1) {
+        Ok(a) => { if ml_text::equal(&a, "-") { bench() } else { all(&mut r, &a) } }
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { small() } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+/// The small tables, for the interpreter.
+fn small() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    print_str("all checks and tables");
+    println();
+    against_dense(&mut r)?;
+    edges(&mut r)?;
+    refusals(&mut r)?;
+    torn(&mut r)?;
+    rings(&mut r)?;
+    sheets(&mut r)?;
+    rolls(&mut r)?;
+    clouds(&mut r)?;
+    order_free(&mut r)?;
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    large_tables(&mut b)?;
+    let text = b.finish()?;
+    let mut path = ml_vec::copied(&directory)?;
+    ml_vec::extend(&mut path, "/tables.txt")?;
+    let _n = write_file(&path, &text)?;
+    Ok(())
+}
+
+// Tables
+
+/// A graph with `edges` random edges in both directions whose lengths are whole numbers.
+fn graph_case(b: &mut Buffer, seed: u64, n: usize, edges: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut w = filled(n *% n, 0usize)?;
+    for _t in 0..edges {
+        let i = some(&mut g, n);
+        let j = some(&mut g, n);
+        let length = some(&mut g, 20);
+        if i != j {
+            set(&mut w, i *% n +% j, length + 1);
+            set(&mut w, j *% n +% i, length + 1);
+        }
+    }
+    let mut offsets: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    let mut lengths: Vec<f64> = vec_new();
+    push(&mut offsets, 0usize)?;
+    for i in 0..n {
+        for j in 0..n {
+            let at = i *% n +% j;
+            if at < w.len() && w[at] > 0 {
+                push(&mut to, j)?;
+                // An edge of length 0 is an edge as well.
+                push(&mut lengths, (w[at] as% f64) - 1.0)?;
+            }
+        }
+        push(&mut offsets, to.len())?;
+    }
+    let l = link(offsets, to, lengths, n, n)?;
+    let d = paths(&l)?;
+    let shape = [n];
+    counts(&mut b, "graph", &shape);
+    write_links(&mut b, &l);
+    floats(&mut b, "paths", &d.data);
+    Ok(())
+}
+
+fn some(g: &mut Rng, n: usize) -> usize
+    ensures n > 0 ==> result < n
+{
+    if n == 0 {
+        return 0;
+    }
+    let k = below(&mut g, n as u64);
+    k as usize
+}
+
+fn set(w: &mut [usize], at: usize, v: usize)
+    ensures w.len() == old(w).len()
+{
+    if at < w.len() {
+        w[at] = v;
+    }
+}
+
+fn write_links(b: &mut Buffer, l: &Links)
+    uses alloc
+{
+    counts(&mut b, "offsets", &l.offsets);
+    counts(&mut b, "indices", &l.indices);
+    floats(&mut b, "weights", &l.distances);
+}
+
+fn isomap_case(b: &mut Buffer, seed: u64, n: usize, d: usize, dims: usize, k: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let x = eighths(n, d, &mut g)?;
+    let mut c = isomap_default();
+    c.dims = dims;
+    c.reach = Reach::Nearest(k);
+    c.broken = Broken::Largest;
+    let m = isomap(&x, &c, &mut g)?;
+    let shape = [n, d, dims, k, m.rows.len(), if m.embedding.converged { 1 } else { 0 }];
+    counts(&mut b, "isomap", &shape);
+    floats(&mut b, "x", &x.data);
+    counts(&mut b, "rows", &m.rows);
+    counts(&mut b, "part", &m.parts.part);
+    floats(&mut b, "paths", &m.paths.data);
+    floats(&mut b, "values", &m.values);
+    floats(&mut b, "places", &m.embedding.points.data);
+    floats(&mut b, "unexplained", &m.residual_variances);
+    Ok(())
+}
+
+fn weight_of(which: usize) -> Weight {
+    if which == 0 { Weight::One } else if which == 1 { Weight::Heat(1.25) } else { Weight::Local }
+}
+
+fn spectral_case(
+    b: &mut Buffer,
+    seed: u64,
+    n: usize,
+    d: usize,
+    dims: usize,
+    k: usize,
+    which: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let x = eighths(n, d, &mut g)?;
+    let mut c = spectral_default();
+    c.dims = dims;
+    c.reach = Reach::Nearest(k);
+    c.broken = Broken::Largest;
+    c.weight = weight_of(which);
+    let j = ml_manifold_graph::joined(&x, &c.metric, c.reach, c.broken)?;
+    let w = weighted(&j.links, c.weight)?;
+    let m = spectral(&x, &c, &mut g)?;
+    let shape = [n, d, dims, k, which, m.rows.len(), if m.embedding.converged { 1 } else { 0 }];
+    counts(&mut b, "spectral", &shape);
+    floats(&mut b, "x", &x.data);
+    counts(&mut b, "rows", &m.rows);
+    write_links(&mut b, &w);
+    floats(&mut b, "values", &m.values);
+    floats(&mut b, "places", &m.embedding.points.data);
+    Ok(())
+}
+
+/// `repeat` gives the last rows equal to the first.
+fn lle_case(
+    b: &mut Buffer,
+    seed: u64,
+    n: usize,
+    d: usize,
+    dims: usize,
+    k: usize,
+    repeat: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut x = eighths(n, d, &mut g)?;
+    if repeat {
+        let mut order: Vec<usize> = vec_new();
+        for i in 0..n {
+            push(&mut order, i % (n - n / 3))?;
+        }
+        x = take_rows(&x, &order)?;
+    }
+    let mut c = lle_default();
+    c.dims = dims;
+    c.neighbours = k;
+    c.broken = Broken::Largest;
+    let m = lle(&x, &c, &mut g)?;
+    let shape = [n, d, dims, k, m.rows.len(), if m.embedding.converged { 1 } else { 0 }];
+    counts(&mut b, "lle", &shape);
+    floats(&mut b, "x", &x.data);
+    counts(&mut b, "rows", &m.rows);
+    write_links(&mut b, &m.weights);
+    floats(&mut b, "values", &m.values);
+    floats(&mut b, "places", &m.embedding.points.data);
+    Ok(())
+}
+
+fn small_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    graph_case(&mut b, 1, 7, 9)?;
+    isomap_case(&mut b, 2, 10, 3, 2, 3)?;
+    spectral_case(&mut b, 3, 10, 3, 2, 3, 2)?;
+    lle_case(&mut b, 4, 10, 3, 2, 4, false)
+}
+
+fn large_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    for t in 0..12usize {
+        let n = 1 +% 5 *% t;
+        graph_case(&mut b, 100 +% (t as u64), n, n *% (1 +% t % 3))?;
+        isomap_case(&mut b, 200 +% (t as u64), 1 +% 4 *% t, 1 +% t % 4, 1 +% t % 3, 2 +% t % 5)?;
+        spectral_case(
+            &mut b,
+            300 +% (t as u64),
+            2 +% 4 *% t,
+            1 +% t % 4,
+            1 +% t % 3,
+            2 +% t % 5,
+            t % 3,
+        )?;
+        lle_case(
+            &mut b,
+            400 +% (t as u64),
+            2 +% 4 *% t,
+            1 +% t % 4,
+            1 +% t % 3,
+            3 +% t % 6,
+            t % 4 == 3,
+        )?;
+    }
+    Ok(())
+}
+
+// Checks
+
+fn failed<T>(outcome: &Result<T, Error>, code: u8) -> bool {
+    match outcome {
+        Ok(_) => false,
+        Err(e) => status(e) == code,
+    }
+}
+
+/// A symmetric matrix as an operator.
+struct Held {
+    a: Matrix,
+}
+
+impl Operator for Held {
+    fn apply(&self, x: &[f64], y: &mut [f64]) -> Result<(), Error>
+        uses alloc
+    {
+        let z = multiply_vector(&self.a, &x)?;
+        if z.len() != y.len() {
+            return Err(Error::Shape);
+        }
+        ml_matrix_cells::copy(&z, &mut y);
+        Ok(())
+    }
+}
+
+/// `B^T D B` for a random `B` with orthogonal columns is hard to make exactly. This takes a
+/// block diagonal matrix instead: `copies` times the same random symmetric block, with the rows
+/// and columns in another order, so that every eigenvalue occurs `copies` times.
+fn repeated(size: usize, copies: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let half = eighths(size, size, &mut g)?;
+    let n = size *% copies;
+    let order = permutation(n, &mut g)?;
+    let mut data = filled(n *% n, 0.0)?;
+    spread_blocks(&half, size, copies, &order, &mut data);
+    from_vec(data, n, n)
+}
+
+fn spread_blocks(half: &Matrix, size: usize, copies: usize, order: &[usize], data: &mut [f64])
+    ensures data.len() == old(data).len()
+{
+    let n = order.len();
+    for c in 0..copies
+        invariant data.len() == old(data).len()
+    {
+        for i in 0..size
+            invariant data.len() == old(data).len()
+        {
+            for j in 0..size
+                invariant data.len() == old(data).len()
+            {
+                let p = c *% size +% i;
+                let q = c *% size +% j;
+                if p < n && q < n {
+                    let at = order[p] *% n +% order[q];
+                    let v = cell(&half, i, j) + cell(&half, j, i);
+                    if at < data.len() {
+                        data[at] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cell(x: &Matrix, i: usize, j: usize) -> f64 {
+    let at = i *% x.cols +% j;
+    if at < x.data.len() { x.data[at] } else { NAN }
+}
+
+/// The largest values from the products against the dense solver, and the residual of every
+/// vector.
+fn dense_case(r: &mut Report, size: usize, copies: usize, count: usize, seed: u64) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let mut g = seeded(seed);
+    let a = repeated(size, copies, &mut g)?;
+    let n = a.rows;
+    let whole = ml_eigen::values(&a)?;
+    let held = Held { a: a };
+    let none: [f64; 0] = [];
+    let effort = Effort { tolerance: 1e-12, limit: 300, again: true };
+    let e = largest(&held, n, count, &none, effort, &mut g)?;
+    let wanted = if count < n { count } else { n };
+    r.expect("the number of eigenvalues", e.values.len() == wanted && e.converged);
+    let mut size_of = 0.0;
+    for i in 0..whole.values.len() {
+        size_of = if f64_abs(whole.values[i]) > size_of {
+            f64_abs(whole.values[i])
+        } else {
+            size_of
+        };
+    }
+    let mut off = 0.0;
+    for i in 0..e.values.len() {
+        if i < whole.values.len() && i < e.values.len() {
+            let d = f64_abs(e.values[i] - whole.values[i]);
+            off = if d > off { d } else { off };
+        }
+        let miss = residual(&held, &e, i, n)?;
+        off = if miss > off { miss } else { off };
+    }
+    if !(off <= 1e-11 * size_of) {
+        print_str("off by ");
+        print_uint(f64_to_bits(off / size_of));
+        println();
+    }
+    r.expect("eigenvalues of the dense solver", off <= 1e-11 * size_of);
+    r.expect("orthonormal vectors", crooked(&e, n) <= 1e-11);
+    Ok(())
+}
+
+fn residual(held: &Held, e: &Extreme, i: usize, n: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let v = vector(&e, i, n)?;
+    let y = multiply_vector(&held.a, &v)?;
+    let mut s = 0.0;
+    for t in 0..y.len() {
+        if t < v.len() && i < e.values.len() {
+            let d = y[t] - e.values[i] * v[t];
+            s = s + d * d;
+        }
+    }
+    Ok(f64_sqrt(s))
+}
+
+fn vector(e: &Extreme, i: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let at = i *% n;
+    if at > e.vectors.len() || e.vectors.len() - at < n {
+        return Err(Error::Shape);
+    }
+    ml_vec::copied(&e.vectors[at..at + n])
+}
+
+/// The largest difference between a product of two vectors and that of the unit matrix.
+fn crooked(e: &Extreme, n: usize) -> f64 {
+    let mut most = 0.0;
+    for i in 0..e.values.len() {
+        for j in 0..e.values.len() {
+            let mut s = if i == j { -1.0 } else { 0.0 };
+            for t in 0..n {
+                let p = i *% n +% t;
+                let q = j *% n +% t;
+                if p < e.vectors.len() && q < e.vectors.len() {
+                    s = s + e.vectors[p] * e.vectors[q];
+                }
+            }
+            most = if f64_abs(s) > most { f64_abs(s) } else { most };
+        }
+    }
+    most
+}
+
+fn against_dense(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    dense_case(&mut r, 1, 1, 3, 1)?;
+    dense_case(&mut r, 2, 1, 2, 2)?;
+    dense_case(&mut r, 7, 1, 9, 3)?;
+    dense_case(&mut r, 60, 1, 4, 4)?;
+    dense_case(&mut r, 1, 9, 4, 5)?;
+    dense_case(&mut r, 20, 2, 5, 6)?;
+    dense_case(&mut r, 15, 4, 6, 7)?;
+    dense_case(&mut r, 150, 1, 6, 8)?;
+    // The zero matrix has every vector as an eigenvector.
+    let mut g = seeded(9);
+    let zero = Held { a: zeros(6, 6)? };
+    let none: [f64; 0] = [];
+    let effort = Effort { tolerance: 1e-12, limit: 300, again: true };
+    let e = largest(&zero, 6, 2, &none, effort, &mut g)?;
+    r.expect("a zero matrix", e.values.len() == 2 && e.values[0] == 0.0 && crooked(&e, 6) < 1e-12);
+    let e = largest(&zero, 0, 2, &none, effort, &mut g)?;
+    r.expect("no rows", e.values.len() == 0 && e.converged);
+    // Too few steps are reported.
+    let some_matrix = repeated(80, 1, &mut g)?;
+    let a = Held { a: some_matrix };
+    let short = Effort { tolerance: 1e-12, limit: 8, again: false };
+    let e = largest(&a, 80, 3, &none, short, &mut g)?;
+    r.expect("too few steps", !e.converged && e.residual > 1e-12);
+    Ok(())
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(20);
+    let i = isomap_default();
+    let s = spectral_default();
+    let none = zeros(0, 3)?;
+    let one = eighths(1, 3, &mut g)?;
+    let equal = constant(12, 3, 0.5)?;
+    let few = eighths(5, 3, &mut g)?;
+    let m = isomap(&none, &i, &mut g)?;
+    r.expect("isomap of no rows", m.embedding.points.rows == 0 && m.embedding.converged);
+    let m = isomap(&one, &i, &mut g)?;
+    r.expect("isomap of one row", zero(&m.embedding.points, 1) && m.embedding.converged);
+    let m = isomap(&equal, &i, &mut g)?;
+    r.expect("isomap of equal rows", zero(&m.embedding.points, 12) && m.embedding.converged);
+    let m = isomap(&few, &i, &mut g)?;
+    r.expect("isomap of few rows", m.embedding.points.rows == 5 && m.embedding.converged);
+    let m = spectral(&none, &s, &mut g)?;
+    r.expect("spectral embedding of no rows", m.embedding.points.rows == 0);
+    let m = spectral(&one, &s, &mut g)?;
+    r.expect("spectral embedding of one row", zero(&m.embedding.points, 1) && m.values.len() == 0);
+    let m = spectral(&equal, &s, &mut g)?;
+    r.expect("spectral embedding of equal rows", m.embedding.points.rows == 12);
+    let m = spectral(&few, &s, &mut g)?;
+    r.expect("spectral embedding of few rows", m.values.len() == 2 && m.embedding.converged);
+    let l = lle_default();
+    let m = lle(&none, &l, &mut g)?;
+    r.expect("lle of no rows", m.embedding.points.rows == 0 && m.embedding.converged);
+    let m = lle(&one, &l, &mut g)?;
+    r.expect("lle of one row", zero(&m.embedding.points, 1) && m.values.len() == 0);
+    let m = lle(&equal, &l, &mut g)?;
+    r.expect("lle of equal rows", m.embedding.points.rows == 12);
+    let m = lle(&few, &l, &mut g)?;
+    r.expect("lle of few rows", m.values.len() == 2 && m.embedding.converged);
+    // Repeated rows have edges of length 0, and get the same place.
+    let x = eighths(20, 3, &mut g)?;
+    let twice = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1];
+    let u = take_rows(&x, &twice)?;
+    let mut c = isomap_default();
+    c.reach = Reach::Nearest(6);
+    let m = isomap(&u, &c, &mut g)?;
+    let p = copied(&m.embedding.points)?;
+    r.expect(
+        "a repeated row in isomap",
+        m.embedding.converged
+            && f64_abs(cell(&p, 0, 0) - cell(&p, 16, 0)) < 1e-9
+            && f64_abs(cell(&p, 1, 1) - cell(&p, 17, 1)) < 1e-9,
+    );
+    Ok(())
+}
+
+fn zero(y: &Matrix, rows: usize) -> bool {
+    let mut most = 0.0;
+    for t in 0..y.data.len() {
+        most = if f64_abs(y.data[t]) > most { f64_abs(y.data[t]) } else { most };
+    }
+    y.rows == rows && y.cols == 2 && most == 0.0
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(21);
+    let x = eighths(9, 3, &mut g)?;
+    let mut bad = copied(&x)?;
+    poke(&mut bad.data, 4, NAN);
+    let c = isomap_default();
+    let s = spectral_default();
+    let outcome = isomap(&bad, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN in isomap", refused);
+    let outcome = spectral(&bad, &s, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN in the spectral embedding", refused);
+    let l = lle_default();
+    let outcome = lle(&bad, &l, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN in lle", refused);
+    let mut l = lle_default();
+    l.regularization = 0.0;
+    let outcome = lle(&x, &l, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no regularization", refused);
+    let mut l = lle_default();
+    l.neighbours = 0;
+    let outcome = lle(&x, &l, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no neighbours in lle", refused);
+    let mut l = lle_default();
+    l.dims = 0;
+    let outcome = lle(&x, &l, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no axes in lle", refused);
+    let mut c = isomap_default();
+    c.dims = 0;
+    let outcome = isomap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no axes", refused);
+    let mut c = isomap_default();
+    c.reach = Reach::Nearest(0);
+    let outcome = isomap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no neighbours", refused);
+    let mut c = isomap_default();
+    c.reach = Reach::Radius(-1.0);
+    let outcome = isomap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a negative radius", refused);
+    let mut s = spectral_default();
+    s.weight = Weight::Heat(0.0);
+    let outcome = spectral(&x, &s, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a scale of 0", refused);
+    let mut s = spectral_default();
+    s.weight = Weight::Heat(1e-3);
+    let outcome = spectral(&x, &s, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("weights that vanish", refused);
+    Ok(())
+}
+
+fn poke(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Clusters without an edge between them.
+fn torn(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(22);
+    let s: Sample = clusters(90, 3, 5, 40.0, &mut g)?;
+    let mut c = isomap_default();
+    let m = isomap(&s.x, &c, &mut g)?;
+    r.expect(
+        "the parts of a torn graph",
+        m.parts.count == 3 && same_counts(&m.parts.part, &s.label),
+    );
+    r.expect("nothing embedded", m.embedding.points.rows == 0 && !m.embedding.converged);
+    c.broken = Broken::Largest;
+    let m = isomap(&s.x, &c, &mut g)?;
+    r.expect("the largest part", m.rows.len() == 30 && m.parts.count == 3 && m.embedding.converged);
+    r.expect("the first of equal parts", m.rows.len() > 1 && m.rows[1] == 3);
+    let mut c = spectral_default();
+    let m = spectral(&s.x, &c, &mut g)?;
+    r.expect("nothing embedded by the spectrum", m.rows.len() == 0 && !m.embedding.converged);
+    r.expect("its parts", m.parts.count == 3);
+    c.broken = Broken::Largest;
+    let m = spectral(&s.x, &c, &mut g)?;
+    r.expect("the largest part by the spectrum", m.rows.len() == 30 && m.embedding.converged);
+    let mut c = lle_default();
+    let m = lle(&s.x, &c, &mut g)?;
+    r.expect("nothing embedded by lle", m.rows.len() == 0 && !m.embedding.converged);
+    c.broken = Broken::Largest;
+    let m = lle(&s.x, &c, &mut g)?;
+    r.expect("the largest part by lle", m.rows.len() == 30 && m.embedding.converged);
+    // Two sets of 15 points and one between them. The graph is connected, but each set can have
+    // a place of its own at no cost.
+    let two = clusters(30, 2, 2, 40.0, &mut g)?;
+    let mut half: Vec<f64> = vec_new();
+    for a in 0..2usize {
+        push(&mut half, 0.5 * (cell(&two.x, 0, a) + cell(&two.x, 1, a)))?;
+    }
+    let middle = from_vec(half, 1, 2)?;
+    let bridged = ml_matrix_parts::stack(&two.x, &middle)?;
+    let m = lle(&bridged, &c, &mut g)?;
+    r.expect("a bridge", m.parts.count == 1 && m.rows.len() == 31);
+    if m.values.len() > 0 {
+        at_most(&mut r, "two sets with a bridge", m.values[0], 1e-15);
+    }
+    // The same with a radius.
+    let mut c = isomap_default();
+    c.reach = Reach::Radius(20.0);
+    let m = isomap(&s.x, &c, &mut g)?;
+    r.expect("a radius below the gap", m.parts.count == 3 && m.rows.len() == 0);
+    c.reach = Reach::Radius(100.0);
+    let m = isomap(&s.x, &c, &mut g)?;
+    r.expect("a radius above the gap", m.parts.count == 1 && m.rows.len() == 90);
+    Ok(())
+}
+
+/// Print a line for the README: trustworthiness, continuity and the share of neighbours kept in
+/// millionths, for 10 neighbours.
+fn judge(name: &[u8], x: &Matrix, y: &Matrix) -> Result<f64, Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    let f = faithfulness(&x, &plain, &y, 10)?;
+    print_str("scores ");
+    print_bytes(&name);
+    millionths(f.trustworthiness);
+    millionths(f.continuity);
+    millionths(f.kept);
+    println();
+    Ok(f.trustworthiness)
+}
+
+/// Check that `value` is at most `bound`, and print it when it is not.
+fn at_most(r: &mut Report, name: &[u8], value: f64, bound: f64)
+    uses io
+{
+    if !(value <= bound) {
+        print_str("value in 10^-12:");
+        print_str(" ");
+        print_uint((value * 1000000000000.0) as% u64);
+        println();
+    }
+    r.expect(&name, value <= bound);
+}
+
+fn millionths(v: f64)
+    uses io
+{
+    print_str(" ");
+    print_uint((v * 1000000.0 + 0.5) as% u64);
+}
+
+/// The spectrum of points on a circle is a circle.
+fn rings(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(23);
+    let n: usize = 200;
+    let s = circle(n, &mut g)?;
+    let mut c = spectral_default();
+    c.reach = Reach::Nearest(4);
+    let m = spectral(&s.x, &c, &mut g)?;
+    let y = copied(&m.embedding.points)?;
+    r.expect("a circle converged", m.embedding.converged && m.values.len() == 2);
+    // Each point has two neighbours on either side, so the eigenvalues are those of a circulant
+    // matrix, 1 - (cos a + cos 2 a) / 2 with a = 2 pi / n.
+    let step = 6.283185307179586 / (n as% f64);
+    let one = ml_trig::sin_cos(step);
+    let two = ml_trig::sin_cos(2.0 * step);
+    let value = 1.0 - (one.cos + two.cos) / 2.0;
+    let mut off = 0.0;
+    for a in 0..m.values.len() {
+        let d = f64_abs(m.values[a] - value) / value;
+        off = if d > off { d } else { off };
+    }
+    r.expect("the double eigenvalue of a circle", off < 1e-9);
+    let mut wobble = 0.0;
+    for i in 0..y.rows {
+        let u = cell(&y, i, 0);
+        let v = cell(&y, i, 1);
+        let d = f64_abs(u * u + v * v - 2.0);
+        wobble = if d > wobble { d } else { wobble };
+    }
+    r.expect("a circle of radius sqrt 2", wobble < 1e-7);
+    let t = judge("spectral circle", &s.x, &y)?;
+    r.expect("the neighbours on the circle", t > 0.9999);
+    let mut c = isomap_default();
+    c.reach = Reach::Nearest(4);
+    let m = isomap(&s.x, &c, &mut g)?;
+    let t = judge("isomap circle", &s.x, &m.embedding.points)?;
+    r.expect("isomap of a circle", t > 0.9999 && m.embedding.converged);
+    let mut c = lle_default();
+    c.neighbours = 4;
+    let m = lle(&s.x, &c, &mut g)?;
+    let t = judge("lle circle", &s.x, &m.embedding.points)?;
+    r.expect("lle of a circle", t > 0.9999 && m.embedding.converged);
+    Ok(())
+}
+
+/// Classical scaling gives the distances in a flat sheet back.
+/// The largest share of the variance of a column of `y` that no affine map of the two columns of
+/// `z` gives.
+fn unexplained(y: &Matrix, z: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let one = correlation(&z, 0, &z, 1);
+    let mut worst = 0.0;
+    for a in 0..y.cols {
+        let u = correlation(&y, a, &z, 0);
+        let v = correlation(&y, a, &z, 1);
+        let left = 1.0 - (u * u + v * v - 2.0 * u * v * one) / (1.0 - one * one);
+        worst = if left > worst { left } else { worst };
+    }
+    Ok(worst)
+}
+
+fn sheets(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(24);
+    let n: usize = 300;
+    let s = sheet(n, &mut g)?;
+    let plain = Metric::Euclidean;
+    let flat = distances(&s.hidden, &s.hidden, &plain)?;
+    let q = scaling(&flat, 2, &mut g)?;
+    let back = distances(&q.points, &q.points, &plain)?;
+    r.expect("the distances of a sheet", furthest(&flat.data, &back.data) < 1e-9 && q.converged);
+    let mut c = isomap_default();
+    c.dims = 3;
+    c.reach = Reach::Nearest(n);
+    let m = isomap(&s.x, &c, &mut g)?;
+    let back = distances(&m.embedding.points, &m.embedding.points, &plain)?;
+    r.expect("isomap with all edges", furthest(&flat.data, &back.data) < 1e-6);
+    r.expect(
+        "a sheet has two dimensions",
+        m.residual_variances.len() == 3
+            && m.residual_variances[1] < 1e-9
+            && m.residual_variances[0] > 0.05,
+    );
+    let c = isomap_default();
+    let m = isomap(&s.x, &c, &mut g)?;
+    let across = f64_abs(correlation(&m.embedding.points, 0, &s.hidden, 1));
+    let t = judge("isomap sheet", &s.x, &m.embedding.points)?;
+    r.expect("isomap of a sheet", across > 0.999 && t > 0.99);
+    // Every affine map of the sheet is reproduced by the weights, but for the regularization.
+    let c = lle_default();
+    let m = lle(&s.x, &c, &mut g)?;
+    let t = judge("lle sheet", &s.x, &m.embedding.points)?;
+    let left = unexplained(&m.embedding.points, &s.hidden)?;
+    print_str("lle sheet unexplained");
+    millionths(left);
+    println();
+    r.expect("lle of a sheet", left < 0.05 && t > 0.98 && m.embedding.converged);
+    at_most(&mut r, "the residual of lle", m.residual, 1e-9);
+    Ok(())
+}
+
+fn rolls(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(25);
+    let s = roll(1000, &mut g)?;
+    let mut c = isomap_default();
+    c.dims = 3;
+    let m = isomap(&s.x, &c, &mut g)?;
+    let y = copied(&m.embedding.points)?;
+    let along = f64_abs(correlation(&y, 0, &s.hidden, 0));
+    let across = f64_abs(correlation(&y, 1, &s.hidden, 1));
+    print_str("roll");
+    millionths(along);
+    millionths(across);
+    for a in 0..m.residual_variances.len() {
+        millionths(m.residual_variances[a]);
+    }
+    println();
+    r.expect("isomap unrolls the roll", along > 0.99 && across > 0.95 && m.embedding.converged);
+    let first = ml_matrix_parts::block(&y, 0, 0, 1000, 2)?;
+    let t = judge("isomap roll", &s.hidden, &first)?;
+    r.expect("the neighbours on the roll", t > 0.95);
+    let c = spectral_default();
+    let m = spectral(&s.x, &c, &mut g)?;
+    let along = f64_abs(correlation(&m.embedding.points, 0, &s.hidden, 0));
+    let t = judge("spectral roll", &s.hidden, &m.embedding.points)?;
+    r.expect("the spectrum follows the roll", along > 0.9 && t > 0.7 && m.embedding.converged);
+    let c = lle_default();
+    let m = lle(&s.x, &c, &mut g)?;
+    let along = f64_abs(correlation(&m.embedding.points, 0, &s.hidden, 0));
+    let t = judge("lle roll", &s.hidden, &m.embedding.points)?;
+    print_str("lle roll");
+    millionths(along);
+    println();
+    r.expect("lle follows the roll", along > 0.9 && t > 0.7 && m.embedding.converged);
+    Ok(())
+}
+
+/// Clusters stay apart, with so many neighbours that they are joined.
+fn clouds(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(26);
+    let s = clusters(180, 3, 10, 6.0, &mut g)?;
+    let mut c = isomap_default();
+    c.reach = Reach::Nearest(70);
+    let m = isomap(&s.x, &c, &mut g)?;
+    let share = alike(&m.embedding.points, &s.label, 10)?;
+    let t = judge("isomap clusters", &s.x, &m.embedding.points)?;
+    r.expect("clusters in isomap", share > 0.99 && t > 0.7 && m.rows.len() == 180);
+    let mut c = spectral_default();
+    c.reach = Reach::Nearest(70);
+    c.weight = Weight::Local;
+    let m = spectral(&s.x, &c, &mut g)?;
+    let share = alike(&m.embedding.points, &s.label, 10)?;
+    let t = judge("spectral clusters", &s.x, &m.embedding.points)?;
+    at_most(&mut r, "clusters in the spectrum", 1.0 - share, 0.01);
+    r.expect("the scores of the clusters", t > 0.7 && m.rows.len() == 180);
+    let mut c = lle_default();
+    c.neighbours = 70;
+    let m = lle(&s.x, &c, &mut g)?;
+    let share = alike(&m.embedding.points, &s.label, 10)?;
+    let t = judge("lle clusters", &s.x, &m.embedding.points)?;
+    at_most(&mut r, "clusters in lle", 1.0 - share, 0.01);
+    r.expect("the scores of the clusters in lle", t > 0.7 && m.rows.len() == 180);
+    Ok(())
+}
+
+/// Rows in another order give the same places, up to the tolerance of the eigenvalue problem,
+/// and the same seed gives the same bits.
+fn order_free(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(27);
+    let s = roll(300, &mut g)?;
+    let order = permutation(300, &mut g)?;
+    let u = take_rows(&s.x, &order)?;
+    let i = isomap_default();
+    let a = isomap(&s.x, &i, &mut g)?;
+    let b = isomap(&u, &i, &mut g)?;
+    let wanted = take_rows(&a.embedding.points, &order)?;
+    r.expect("isomap in another order", furthest(&wanted.data, &b.embedding.points.data) < 1e-5);
+    let mut c = spectral_default();
+    c.weight = Weight::Local;
+    let a = spectral(&s.x, &c, &mut g)?;
+    let b = spectral(&u, &c, &mut g)?;
+    let wanted = take_rows(&a.embedding.points, &order)?;
+    r.expect(
+        "the spectrum in another order",
+        furthest(&wanted.data, &b.embedding.points.data) < 1e-5,
+    );
+    let l = lle_default();
+    let a = lle(&s.x, &l, &mut g)?;
+    let b = lle(&u, &l, &mut g)?;
+    let wanted = take_rows(&a.embedding.points, &order)?;
+    at_most(&mut r, "lle in another order", furthest(&wanted.data, &b.embedding.points.data), 1e-5);
+    let mut g1 = seeded(28);
+    let mut g2 = seeded(28);
+    let a = isomap(&s.x, &i, &mut g1)?;
+    let b = isomap(&s.x, &i, &mut g2)?;
+    r.expect("isomap twice", same(&a.embedding.points.data, &b.embedding.points.data));
+    let a = spectral(&s.x, &c, &mut g1)?;
+    let b = spectral(&s.x, &c, &mut g2)?;
+    r.expect("the spectrum twice", same(&a.embedding.points.data, &b.embedding.points.data));
+    let a = lle(&s.x, &l, &mut g1)?;
+    let b = lle(&s.x, &l, &mut g2)?;
+    r.expect("lle twice", same(&a.embedding.points.data, &b.embedding.points.data));
+    Ok(())
+}
+
+// Timing
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let a = argument(i)?;
+    let n = parse_uint(&a)?;
+    Ok(n as usize)
+}
+
+/// `- WORK ROWS`: a roll of so many points, and with 1 isomap of it, with 2 the spectral
+/// embedding. The products of the eigenvalue problem are printed.
+fn bench() -> Result<(), Error>
+    uses io, env, alloc
+{
+    let work = number(2)?;
+    let n = number(3)?;
+    let mut g = seeded(1);
+    let s = roll(n, &mut g)?;
+    if work == 1 {
+        let c = isomap_default();
+        let m = isomap(&s.x, &c, &mut g)?;
+        print_uint(m.embedding.iterations as u64);
+        millionths(if m.embedding.converged { 1.0 } else { 0.0 });
+    } else if work == 2 {
+        let c = spectral_default();
+        let m = spectral(&s.x, &c, &mut g)?;
+        print_uint(m.embedding.iterations as u64);
+        millionths(if m.embedding.converged { 1.0 } else { 0.0 });
+    } else if work == 3 {
+        let c = lle_default();
+        let m = lle(&s.x, &c, &mut g)?;
+        print_uint(m.embedding.iterations as u64);
+        millionths(if m.embedding.converged { 1.0 } else { 0.0 });
+    } else {
+        print_uint(s.x.rows as u64);
+    }
+    println();
+    Ok(())
+}

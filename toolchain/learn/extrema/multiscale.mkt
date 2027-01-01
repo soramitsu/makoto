@@ -1,0 +1,136 @@
+// Learn how many uniform reads to take and how far to jump around the best
+// ones. Fit on three quarters of the stars or participants and search all of
+// them. multiscale DATA_DIRECTORY [kepler|eeg]
+mod real;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod walk;
+mod staged;
+use cohort::Cohort;
+use staged::Schedule;
+use score::field;
+
+const FOLDS: usize = 4;
+const POLICIES: usize = 4;
+const EEG_RATE: usize = 160;
+
+fn name(c: &Cohort, r: usize) uses io { print_bytes(&c.names[c.ends[r]..c.ends[r + 1]]); }
+
+fn policy(k: usize) uses io {
+    if k == 0 { print_str(",refined"); }
+    else if k == 1 { print_str(",tuned"); }
+    else if k == 2 { print_str(",fixed"); }
+    else { print_str(",multiscale"); }
+}
+
+fn budget(size: usize) -> usize { if size == 0 { 64 } else if size == 1 { 256 } else { 512 } }
+
+fn measure(c: &Cohort, r: usize, hz: usize, s: Schedule, budget: usize, t: score::Truth) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let first = staged::stride(s, hz);
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    for seed in 0usize..score::SEEDS {
+        let start = os_steady_ns();
+        staged::probe(t.minimum, &c.ranks[base..end], s.eighths, first, seed as u64, &mut traces[seed * budget..(seed + 1) * budget]);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+    }
+    score::show(&c, r, t, budget, &traces);
+    field(score::median(&mut elapsed), 0);
+}
+
+fn compare(c: &Cohort, source: usize) uses alloc, io, time {
+    // Gaps between Kepler samples vary, so distances count rows.
+    let hz = if source == cohort::EEG { EEG_RATE } else { 0 };
+    // One table of losses per recording, direction and budget. A fold only
+    // reads the tables of its training recordings.
+    let block = c.count * staged::CANDIDATES;
+    let mut losses: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut losses, 6 * block);
+    for i in 0usize..6 * block { vec_push(&mut losses, 0u64); }
+    for task in 0usize..6 { for r in 0usize..c.count {
+        let at = task * block + r * staged::CANDIDATES;
+        staged::measure(&c, r, r + 1, hz, task < 3, budget(task % 3), &mut losses[at..at + staged::CANDIDATES]);
+    } }
+    for fold in 0usize..FOLDS {
+        let mut rows: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut rows, c.count);
+        for r in 0usize..c.count { if r % FOLDS != fold { vec_push(&mut rows, r); } }
+        for task in 0usize..6 {
+            let minimum = task < 3;
+            let cap = budget(task % 3);
+            let tuned = staged::select(&losses[task * block..(task + 1) * block], staged::CANDIDATES, &rows, 1);
+            let learned = staged::select(&losses[task * block..(task + 1) * block], staged::CANDIDATES, &rows, staged::LEVELS);
+            for r in 0usize..c.count {
+                let t = score::truth(&c, r, minimum);
+                for k in 0usize..POLICIES {
+                    let mut s = staged::refined();
+                    if k == 1 { s = tuned; }
+                    if k == 2 { s = staged::fixed(); }
+                    if k == 3 { s = learned; }
+                    if source == cohort::EEG { print_str("eeg"); } else { print_str("kepler"); }
+                    field(fold as u64, 0);
+                    if r % FOLDS == fold { print_str(",test,"); } else { print_str(",train,"); }
+                    name(&c, r);
+                    for i in 0usize..rows.len() {
+                        if i == 0 { print_str(","); } else { print_str("|"); }
+                        name(&c, rows[i]);
+                    }
+                    field((c.starts[r + 1] - c.starts[r]) as u64, 0);
+                    if minimum { print_str(",Min"); } else { print_str(",Max"); }
+                    field(cap as u64, 0);
+                    policy(k);
+                    measure(&c, r, hz, s, cap, t);
+                    print_str(",");
+                    staged::show(s, hz);
+                    print_str("\n");
+                }
+            }
+        }
+    }
+}
+
+fn same(word: &[u8], expected: &[u8]) -> bool {
+    if word.len() != expected.len() { return false; }
+    for i in 0usize..word.len() { if word[i] != expected[i] { return false; } }
+    true
+}
+
+fn chosen(word: &[u8]) -> usize {
+    if same(&word, b"kepler") { cohort::KEPLER } else if same(&word, b"eeg") { cohort::EEG } else { 2 }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: multiscale DATA_DIRECTORY [kepler|eeg]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut path = [0u8; 4096];
+    let mut word = [0u8; 16];
+    let mut more = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    let k = os_arg(2, &mut word);
+    if n <= 0 || (k != -2 && k <= 0) || os_arg(3, &mut more) != -2 { return usage(); }
+    let only = if k == -2 { 2usize } else { chosen(&word[0usize..k as usize]) };
+    if k != -2 && only == 2 { return usage(); }
+    eprint_bytes(b"NASA Kepler via MAST. G. Schalk, EEG Motor Movement/Imagery Dataset v1.0.0, PhysioNet (2009) https://physionet.org/content/eegmmidb/1.0.0/ under ODC-By https://physionet.org/content/eegmmidb/view-license/1.0.0/\n");
+    print_str("domain,fold,split,id,train_ids,len,direction,budget,method,seeds,calls,mean_gap,gap_pct,exact_pct,tail_pct,median_ns,schedule\n");
+    for source in 0usize..2 {
+        if only == 2 || only == source {
+            let c = cohort::load(&path[0usize..n as usize], source);
+            if c.count == 0 {
+                eprint_bytes(b"missing or malformed recordings\n");
+                return 1;
+            }
+            compare(&c, source);
+        }
+    }
+    0
+}

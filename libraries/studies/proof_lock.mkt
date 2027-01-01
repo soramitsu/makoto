@@ -1,0 +1,277 @@
+// Compare a receipt with the lock of its build and with the review subject.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use proof_rows::complain;
+use proof_rows::is;
+use proof_rows::names_text;
+use proof_rows::parse_canonical;
+use proof_rows::read_file;
+use proof_rows::read_json;
+use proof_rows::same_list;
+
+/// The root of a TOML file, or NONE after a complaint.
+fn read_toml(path: &[u8], d: &mut Doc) -> usize uses alloc, fs, io {
+    let text = match read_file(&path) { Some(data) => data, None => { return NONE; } };
+    // The reader needs valid UTF-8 and doesn't check it.
+    let bad = cert_json::utf8_problem(&text);
+    if bad.len() > 0 { complain(b"unreadable TOML: ", &bad); complain(b"  in ", &path); return NONE; }
+    let parsed = cert_toml::read(&text, &mut d);
+    if parsed.root == NONE { complain(b"unreadable TOML: ", &parsed.problem); complain(b"  in ", &path); }
+    parsed.root
+}
+
+// The member `goal` of each row after its identity, sorted
+fn goal_pairs(d: &Doc, rows: usize, pairs: &mut List) -> bool uses alloc {
+    if rows == NONE || cert_value::kind(&d, rows) != cert_value::ARRAY { return false; }
+    let mut row = cert_value::first(&d, rows);
+    while row != NONE {
+        let id = cert_value::find(&d, row, b"id");
+        let goal = cert_value::find(&d, row, b"goal");
+        if id == NONE || goal == NONE { return false; }
+        let mut words = cert_value::text(&d, id);
+        let digest = cert_value::text(&d, goal);
+        cert_text::byte(&mut words, 9);
+        cert_text::put(&mut words, &digest);
+        cert_text::push(&mut pairs, &words);
+        row = cert_value::next(&d, row);
+    }
+    true
+}
+
+/// The lock names the proof rules and the kernel version, the toolchain of the
+/// receipt and each of its goals.
+pub fn lock(ofuda: &[u8], path: &[u8], rules: &[u8], kernel: &[u8]) -> bool uses alloc, fs, io {
+    let mut o = cert_value::new();
+    let top = read_json(&ofuda, &mut o);
+    if top == NONE { return false; }
+    let mut l = cert_value::new();
+    let root = read_toml(&path, &mut l);
+    if root == NONE { return false; }
+    let used = cert_value::find(&o, top, b"toolchain");
+    let locked = cert_value::find(&l, root, b"toolchain");
+    if used == NONE || locked == NONE { complain(b"no toolchain for ", &path); return false; }
+    let mut same = true;
+    let names = b"saniwa_profile ukehi_rules kernel build portfolio prelude proof_library";
+    for i in 0usize..7 {
+        let name = cert_text::word(&names, i);
+        let a = cert_value::find(&o, used, &name);
+        if a == NONE || !cert_value::same(&o, a, &l, cert_value::find(&l, locked, &name)) { same = false; }
+    }
+    if !same || !proof_rows::is_count(&o, used, b"ukehi_rules", &rules)
+        || !names_text(&o, cert_value::find(&o, used, b"kernel"), b"version", &kernel) {
+        complain(b"unexpected toolchain in the receipt or in ", &path);
+        return false;
+    }
+    let mut proved = cert_text::list();
+    let mut kept = cert_text::list();
+    if !goal_pairs(&o, cert_value::find(&o, top, b"obligations"), &mut proved)
+        || !goal_pairs(&l, cert_value::find(&l, root, b"obligation"), &mut kept) {
+        complain(b"unreadable goals in the receipt or in ", &path);
+        return false;
+    }
+    let a = cert_text::sorted(&proved);
+    let b = cert_text::sorted(&kept);
+    if !same_list(&a, &b) { complain(b"other goals in ", &path); return false; }
+    true
+}
+
+// ---- The review subject -----------------------------------------------------
+
+// The manifests of an export. The directory has the name of the package.
+pub struct Manifests { pub names: List, pub roots: Vec<usize>, pub d: Doc }
+
+fn present(path: &[u8]) -> bool uses alloc, fs {
+    let data = match std::fs::read(&path, 16777216) { Ok(data) => data, Err(_) => { return false; } };
+    data.len() > 0
+}
+
+pub fn read_manifests(export: &[u8], m: &mut Manifests) -> bool uses alloc, fs, io {
+    let found = match std::directory::names(&export, 4096) {
+        Ok(list) => list,
+        Err(_) => {
+            complain(b"cannot list ", &export);
+            return false;
+        }
+    };
+    let mut all = cert_text::list();
+    for i in 0usize..found.len() { cert_text::push(&mut all, &found[i]); }
+    let names = cert_text::sorted(&all);
+    for i in 0usize..cert_text::entries(&names) {
+        let name = cert_text::entry(&names, i);
+        let path = cert_text::fill(b"{}/{}/Kamotsu.toml", &export, &name, b"");
+        if !present(&path) { continue; }
+        let mut one = cert_value::new();
+        let root = read_toml(&path, &mut one);
+        if root == NONE { return false; }
+        let kept = cert_value::graft(&mut m.d, &one, root);
+        cert_text::push(&mut m.names, &name);
+        cert_text::cell(&mut m.roots, kept);
+    }
+    true
+}
+
+pub fn manifest(m: &Manifests, name: &[u8]) -> usize {
+    match cert_text::locate(&m.names, &name) { Some(i) => m.roots[i], None => NONE }
+}
+
+// The sorted modules of a package and of everything that it needs
+fn modules(m: &Manifests, name: &[u8], out: &mut List) -> bool uses alloc {
+    let mut todo = cert_text::list();
+    cert_text::push(&mut todo, &name);
+    let mut all = cert_text::list();
+    let mut i = 0usize;
+    while i < cert_text::entries(&todo) {
+        let package = cert_text::entry(&todo, i);
+        i += 1;
+        let root = manifest(&m, &package);
+        if root == NONE { return false; }
+        let library = cert_value::find(&m.d, root, b"library");
+        if library == NONE { return false; }
+        let listed = cert_value::find(&m.d, library, b"modules");
+        if listed == NONE || cert_value::kind(&m.d, listed) != cert_value::ARRAY { return false; }
+        let mut at = cert_value::first(&m.d, listed);
+        while at != NONE {
+            let word = cert_value::text(&m.d, at);
+            cert_text::push(&mut all, &word);
+            at = cert_value::next(&m.d, at);
+        }
+        let needs = cert_value::find(&m.d, root, b"dependencies");
+        if needs != NONE {
+            let mut need = cert_value::first(&m.d, needs);
+            while need != NONE {
+                let word = cert_value::key(&m.d, need);
+                let mut known = false;
+                for j in 0usize..cert_text::entries(&todo) { if cert_text::compare_entry(&todo, j, &word) == 0 { known = true; } }
+                if !known { cert_text::push(&mut todo, &word); }
+                need = cert_value::next(&m.d, need);
+            }
+        }
+    }
+    let sorted = cert_text::sorted(&all);
+    for j in 0usize..cert_text::entries(&sorted) {
+        let word = cert_text::entry(&sorted, j);
+        if j > 0 && cert_text::compare_entry(&sorted, j - 1, &word) == 0 { continue; }
+        cert_text::push(&mut out, &word);
+    }
+    true
+}
+
+// The sorted capabilities that a manifest declares. A value that is not a
+// boolean counts as declared, so that no subject can match it by leaving it out.
+fn grants(m: &Manifests, name: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let root = manifest(&m, &name);
+    if root == NONE { return out; }
+    let table = cert_value::find(&m.d, root, b"capabilities");
+    if table == NONE { return out; }
+    let mut at = cert_value::first(&m.d, table);
+    while at != NONE {
+        if cert_value::kind(&m.d, at) != cert_value::BOOL || cert_value::is_true(&m.d, at) {
+            let word = cert_value::key(&m.d, at);
+            cert_text::push(&mut out, &word);
+        }
+        at = cert_value::next(&m.d, at);
+    }
+    cert_text::sorted(&out)
+}
+
+fn same_member(a: &Doc, x: usize, first: &[u8], b: &Doc, y: usize, second: &[u8]) -> bool uses alloc {
+    if x == NONE || y == NONE { return false; }
+    let m = cert_value::find(&a, x, &first);
+    m != NONE && cert_value::same(&a, m, &b, cert_value::find(&b, y, &second))
+}
+
+// The texts of an array, or of a member of its tables
+fn texts(d: &Doc, n: usize, name: &[u8], out: &mut List) -> bool uses alloc {
+    if n == NONE || cert_value::kind(&d, n) != cert_value::ARRAY { return false; }
+    let mut at = cert_value::first(&d, n);
+    while at != NONE {
+        let one = if name.len() == 0 { at } else { cert_value::find(&d, at, &name) };
+        if one == NONE || cert_value::kind(&d, one) != cert_value::STRING { return false; }
+        let word = cert_value::text(&d, one);
+        cert_text::push(&mut out, &word);
+        at = cert_value::next(&d, at);
+    }
+    true
+}
+
+/// The unsigned review subject covers the interfaces, grants and dependencies of
+/// the receipt, of the lock and of the manifests in the export.
+pub fn subject(file: &[u8], ofuda: &[u8], path: &[u8], export: &[u8]) -> bool uses alloc, fs, io {
+    let data = match read_file(&file) { Some(data) => data, None => { return false; } };
+    let mut s = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = parse_canonical(&data, &mut s, &mut problem);
+    if root == NONE { complain(b"the review subject is not canonical JSON: ", &problem); return false; }
+    let mut o = cert_value::new();
+    let top = read_json(&ofuda, &mut o);
+    if top == NONE { return false; }
+    let mut l = cert_value::new();
+    let locked = read_toml(&path, &mut l);
+    if locked == NONE { return false; }
+    let mut m = Manifests { names: cert_text::list(), roots: vec_new(), d: cert_value::new() };
+    if !read_manifests(&export, &mut m) { return false; }
+    let named = cert_value::find(&s, root, b"package");
+    if named == NONE { complain(b"no package in ", &file); return false; }
+    let name = cert_value::text(&s, named);
+    let own = manifest(&m, &name);
+    if own == NONE { complain(b"no manifest for ", &name); return false; }
+    let mut wanted = cert_text::list();
+    let mut covered = cert_text::list();
+    let mut granted = cert_text::list();
+    let declared = grants(&m, &name);
+    let package = cert_value::find(&o, top, b"package");
+    if !names_text(&s, root, b"schema", b"makoto.specification-review.v1")
+        || !same_member(&s, root, b"package", &o, package, b"name") || !same_member(&s, root, b"kind", &o, package, b"kind")
+        || !same_member(&s, root, b"edition", &o, top, b"edition")
+        || !same_member(&s, root, b"language", &m.d, cert_value::find(&m.d, own, b"toolchain"), b"makoto")
+        || !same_member(&s, root, b"policy", &o, cert_value::find(&o, top, b"package_policy"), b"digest")
+        || !same_member(&s, root, b"grants", &o, cert_value::find(&o, top, b"capabilities"), b"granted")
+        || !same_member(&s, root, b"interfaces", &o, top, b"interfaces")
+        || !texts(&s, cert_value::find(&s, root, b"interfaces"), b"module", &mut covered)
+        || !modules(&m, &name, &mut wanted) || !same_list(&wanted, &covered)
+        || !texts(&s, cert_value::find(&s, root, b"grants"), b"", &mut granted) || !same_list(&declared, &granted) {
+        complain(b"the review subject differs from the release of ", &name);
+        return false;
+    }
+    // Every other package of the export, in order, as the lock has them
+    let mut others = cert_text::list();
+    for i in 0usize..cert_text::entries(&m.names) {
+        let other = cert_text::entry(&m.names, i);
+        if !is(&other, &name) { cert_text::push(&mut others, &other); }
+    }
+    let rows = cert_value::find(&s, root, b"dependencies");
+    let mut listed = cert_text::list();
+    let mut pinned = cert_text::list();
+    let table = cert_value::find(&l, locked, b"dependencies");
+    if table != NONE {
+        let mut at = cert_value::first(&l, table);
+        while at != NONE {
+            let word = cert_value::key(&l, at);
+            cert_text::push(&mut pinned, &word);
+            at = cert_value::next(&l, at);
+        }
+    }
+    let sorted = cert_text::sorted(&pinned);
+    if !texts(&s, rows, b"package", &mut listed) || !same_list(&others, &listed) || !same_list(&others, &sorted) {
+        complain(b"other dependencies in the review subject of ", &name);
+        return false;
+    }
+    let mut row = cert_value::first(&s, rows);
+    while row != NONE {
+        let other = cert_value::text(&s, cert_value::find(&s, row, b"package"));
+        let mut own_modules = cert_text::list();
+        let mut own_grants = cert_text::list();
+        let mut needed = cert_text::list();
+        let declared = grants(&m, &other);
+        if !texts(&s, cert_value::find(&s, row, b"modules"), b"", &mut own_modules)
+            || !texts(&s, cert_value::find(&s, row, b"grants"), b"", &mut own_grants)
+            || !modules(&m, &other, &mut needed) || !same_list(&needed, &own_modules) || !same_list(&declared, &own_grants) {
+            complain(b"other modules or capabilities in the review subject for ", &other);
+            return false;
+        }
+        row = cert_value::next(&s, row);
+    }
+    true
+}

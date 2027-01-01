@@ -1,0 +1,212 @@
+use learn_config::{Architecture, Objective};
+use learn_induction_program::{Checks, Ranking};
+use ml_buffer::Buffer;
+
+/// The values of `--architecture` that are not numeric models.
+#[derive(Copy)]
+pub enum Structure {
+    Auto,
+    BitTree,
+    Gnn,
+    Fold,
+}
+
+#[derive(Copy)]
+pub enum Hidden {
+    /// Widen only if no smaller model meets the requested budget.
+    Adaptive,
+    Compare,
+    Fixed(u64),
+}
+
+#[derive(Copy)]
+pub enum Length {
+    Aligned,
+    Learned,
+    Sequence,
+    Stream,
+    Stop,
+    Predicate,
+    Function,
+    Generalize,
+}
+
+#[derive(Copy)]
+pub enum Prior {
+    Subunit,
+    Clipped,
+}
+
+/// The modes that learn a program from whole values.
+#[derive(Copy)]
+pub enum Policy {
+    /// Fit a model.
+    Numeric,
+    Discover,
+    Representation,
+    Induce,
+    Memory,
+}
+
+/// The options of a command that fits a function. A name or a file is the index of its argument,
+/// and 0 stands for an absent one, because an option comes before its value.
+pub struct Options {
+    /// The function to learn from, or 0 with `examples`.
+    pub item: usize,
+    pub examples: usize,
+    /// The function to write. `put_target` knows its default.
+    pub target: usize,
+    pub out: usize,
+    pub keys: usize,
+    pub max_error: u32,
+    /// The budget of a warm start, which can exceed 32 bits.
+    pub wide_error: usize,
+    pub samples: Option<u64>,
+    /// The file of `--inputs`. Without it and without `samples` all inputs are used.
+    pub inputs: usize,
+    pub prior: Option<Prior>,
+    pub shift: [u8; 2],
+    pub probes: Option<u64>,
+    pub hops: Option<u64>,
+    pub hidden: Hidden,
+    pub architecture: Option<Architecture>,
+    pub structure: Structure,
+    pub stop: usize,
+    pub length: Length,
+    pub equivalence: usize,
+    /// `None` leaves the choice until the inputs are known.
+    pub native: Option<bool>,
+    pub objective: Objective,
+    pub policy: Policy,
+    pub ranking: Option<Ranking>,
+    pub counterexamples: Option<Checks>,
+    pub probe_limit: Option<usize>,
+    pub probe_values: usize,
+    pub warm: bool,
+}
+
+/// Read the arguments after `learn` of a command that fits a function. A refusal appends the
+/// usage message of the learner written in Rust to `why`.
+pub fn parse(args: &[Vec<u8>], why: &mut Buffer) -> Option<Options>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len();
+
+example parse([], Buffer { data: [], full: true } => Buffer { data: [], full: true }) == None;
+example parse(
+    [],
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids None;
+
+/// Append the name of the function to write, as in `model::predict`.
+pub fn put_target(args: &[Vec<u8>], o: &Options, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_target(
+    [],
+    Options {
+        item: 0,
+        examples: 2,
+        target: 0,
+        out: 0,
+        keys: 0,
+        max_error: 0,
+        wide_error: 0,
+        samples: None,
+        inputs: 0,
+        prior: None,
+        shift: [0, 0],
+        probes: None,
+        hops: None,
+        hidden: Hidden::Adaptive,
+        architecture: None,
+        structure: Structure::Auto,
+        stop: 0,
+        length: Length::Aligned,
+        equivalence: 0,
+        native: None,
+        objective: Objective::Latency,
+        policy: Policy::Numeric,
+        ranking: None,
+        counterexamples: None,
+        probe_limit: None,
+        probe_values: 0,
+        warm: false,
+    },
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_target(
+    [],
+    Options {
+        item: 0,
+        examples: 2,
+        target: 0,
+        out: 0,
+        keys: 0,
+        max_error: 0,
+        wide_error: 0,
+        samples: None,
+        inputs: 0,
+        prior: None,
+        shift: [0, 0],
+        probes: None,
+        hops: None,
+        hidden: Hidden::Adaptive,
+        architecture: None,
+        structure: Structure::Auto,
+        stop: 0,
+        length: Length::Aligned,
+        equivalence: 0,
+        native: None,
+        objective: Objective::Latency,
+        policy: Policy::Numeric,
+        ranking: None,
+        counterexamples: None,
+        probe_limit: None,
+        probe_values: 0,
+        warm: false,
+    },
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The architecture with this name.
+pub fn architecture(s: &[u8]) -> Option<Architecture>
+    ensures s.len() == 0 ==> result == None;
+
+example architecture("tree") == Some(Architecture::Tree);
+example architecture("") != Some(Architecture::Auto);
+
+/// Whether exact learning reads these arguments too. A command that the other learner cannot
+/// read goes there when it can.
+pub fn exact(args: &[Vec<u8>]) -> bool
+    uses alloc
+    ensures args.len() == 0 ==> !result;
+
+example exact([]) == false;
+example exact([]) != true;
+
+/// Whether argument `i` names a function as `module::function`. Otherwise `why` says that it does
+/// not.
+pub fn qualified(args: &[Vec<u8>], i: usize, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+    ensures i >= args.len() ==> !result;
+
+example qualified(
+    [],
+    0,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+) == false;
+example qualified(
+    [],
+    0,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids false;
+
+/// Whether argument `i` can be the value of an option, so that it is not empty and does not start
+/// with two dashes.
+pub fn value(args: &[Vec<u8>], i: usize) -> bool
+    ensures i >= args.len() ==> !result;
+
+example value([[45]], 0) == true;
+example value([[45]], 1) != true;

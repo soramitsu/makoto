@@ -1,0 +1,99 @@
+use learn_extrema_features::Predictors;
+use learn_extrema_key::Key;
+use learn_extrema_pilot::{Group, PilotModel, PilotRun};
+use learn_extrema_points::Signals;
+use learn_extrema_series::Found;
+use learn_failure::Failure;
+
+// Compare one proposed change of the starting stride against the static policy.
+
+/// The choice made before spending any of the refinement budget.
+#[derive(Copy)]
+pub struct Decision {
+    /// Starting stride actually used, in retained rows.
+    pub stride: usize,
+    /// Lowest predicted cost before the confidence check.
+    pub proposed: usize,
+    /// Predicted improvement over the static choice, in fractions of range.
+    pub gain: f64,
+    /// Group jackknife standard error of that predicted difference.
+    pub uncertainty: f64,
+    /// Local correlation length in rows when requested and estimable.
+    pub length: Option<f64>,
+}
+
+/// A stride model with its jackknife replicates. The optional gate uses training stability as a
+/// heuristic. It provides no calibrated probability of success.
+pub struct SwitchModel {
+    pub predictors: Predictors,
+    pub full: PilotModel,
+    /// For each domain, the model without each of its groups.
+    pub omitted: Vec<Vec<PilotModel>>,
+}
+
+/// A search in progress. Ask `next` for a row and answer with `tell`.
+pub struct SwitchRun {
+    pub pilot: PilotRun,
+    pub guarded: bool,
+    pub decision: Decision,
+}
+
+impl SwitchModel {
+    /// Each domain gets one vote. Supply at least two independent groups per domain so a jackknife
+    /// replicate can omit any complete group.
+    pub fn fit(domains: &[Vec<Group>], predictors: Predictors) -> Result<SwitchModel, Failure>
+        uses alloc;
+
+    /// Stride with the smallest mean training error for this task.
+    pub fn static_stride(&self) -> usize;
+
+    /// The choice for these features of a pilot.
+    pub fn decide(&self, x: &[f64; 11], length: Option<f64>, guarded: bool) -> Decision;
+
+    /// Begin the search of `len` rows. When guarded, require a predicted gain larger than twice the
+    /// group jackknife standard error.
+    pub fn begin(&self, len: usize, seed: Option<u64>, guarded: bool) -> Result<SwitchRun, Failure>
+        uses alloc;
+}
+
+/// The row to measure now, or `None` when the search is over.
+pub fn next(run: &mut SwitchRun) -> Result<Option<usize>, Failure>
+    uses alloc;
+
+/// Whether the projection of the present row takes part in the choice of the stride.
+pub fn wanted(run: &SwitchRun) -> bool;
+
+/// Take the key of the row that `next` gave out, and its projection. The result says whether it is
+/// the best so far. The model is that of `begin`.
+pub fn tell(run: &mut SwitchRun, model: &SwitchModel, key: Option<Key>, projection: f64) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc;
+
+/// The outcome of a search with the choice that followed its pilot.
+#[derive(Copy)]
+pub struct Switched {
+    pub decision: Decision,
+    pub found: Found,
+}
+
+/// Search with the budget of the model. All pilot observations count as reads. This is Rust
+/// `SwitchModel::search_by`.
+pub fn search<T: Signals>(
+    model: &SwitchModel,
+    len: usize,
+    seed: Option<u64>,
+    guarded: bool,
+    signals: &mut T,
+) -> Result<Switched, Failure>
+    uses io, alloc;
+
+/// `search` over numbers in memory, which are their own projections.
+pub fn search_numbers(
+    model: &SwitchModel,
+    values: &[f64],
+    seed: Option<u64>,
+    guarded: bool,
+) -> Result<Switched, Failure>
+    uses alloc;

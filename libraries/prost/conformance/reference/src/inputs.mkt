@@ -1,0 +1,127 @@
+// The random inputs, in the order of compare.py at revision 924fb0a69.
+use std::bytes::append;
+use random::Random;
+use random::below;
+use random::bits;
+use random::byte;
+use wire::put_byte;
+use wire::put_varint;
+use wire::put_key;
+use wire::put_little;
+use wire::put_length;
+
+const WIDTHS: [u32; 15] = [0, 1, 7, 8, 14, 15, 21, 28, 32, 35, 42, 49, 56, 63, 64];
+const NUMBERS: [u64; 9] = [1, 2, 15, 16, 2047, 2048, 262143, 262144, 536870911];
+const KINDS: [u8; 5] = [0, 1, 5, 2, 6];
+const SIZES: [usize; 6] = [0, 1, 5, 127, 128, 300];
+const COUNTS: [usize; 4] = [0, 1, 3, 40];
+
+/// A number of a random width, the values at the varint length steps included.
+pub fn value(r: &mut Random) -> u64 {
+    let width = WIDTHS[below(&mut r, 15)];
+    if width == 0 { return 0; }
+    bits(&mut r, width)
+}
+
+fn number(r: &mut Random) -> u64 {
+    let any = 1 + below(&mut r, 536870911) as u64;
+    let i = below(&mut r, 10);
+    if i < 9 { NUMBERS[i] } else { any }
+}
+
+pub fn text(r: &mut Random, size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for _i in 0usize..size { put_byte(&mut out, byte(&mut r)); }
+    return out;
+}
+
+pub fn put_big(out: &mut Vec<u8>, value: u64, width: usize) uses alloc {
+    let mut i = width;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        put_byte(&mut out, ((value >> ((8 * i) as u32)) % 256) as u8);
+    }
+}
+
+/// One field: the driver's entry in `entry` and its encoding in `message`.
+fn field(r: &mut Random, entry: &mut Vec<u8>, message: &mut Vec<u8>) uses alloc {
+    let kind = KINDS[below(&mut r, 5)];
+    let number = number(&mut r);
+    put_byte(&mut entry, kind);
+    put_big(&mut entry, number, 4);
+    if kind == 0 {
+        let v = value(&mut r);
+        put_big(&mut entry, v, 8);
+        put_key(&mut message, number, 0);
+        put_varint(&mut message, v);
+    } else if kind == 1 {
+        let v = bits(&mut r, 64);
+        put_big(&mut entry, v, 8);
+        put_key(&mut message, number, 1);
+        put_little(&mut message, v, 8);
+    } else if kind == 5 {
+        let v = bits(&mut r, 32);
+        put_big(&mut entry, v, 4);
+        put_key(&mut message, number, 5);
+        put_little(&mut message, v, 4);
+    } else if kind == 2 {
+        let size = SIZES[below(&mut r, 6)];
+        let payload = text(&mut r, size);
+        put_big(&mut entry, size as u64, 4);
+        let _fits = append(&mut entry, &payload);
+        put_length(&mut message, number, &payload);
+    } else {
+        packed_field(&mut r, number, &mut entry, &mut message);
+    }
+}
+
+fn packed_field(r: &mut Random, number: u64, entry: &mut Vec<u8>, message: &mut Vec<u8>) uses alloc {
+    let count = COUNTS[below(&mut r, 4)];
+    let mut payload: Vec<u8> = vec_new();
+    put_big(&mut entry, count as u64, 4);
+    for _i in 0usize..count {
+        let v = value(&mut r);
+        put_big(&mut entry, v, 8);
+        put_varint(&mut payload, v);
+    }
+    if count > 0 { put_length(&mut message, number, &payload); }
+}
+
+pub fn message(r: &mut Random, entry: &mut Vec<u8>, encoded: &mut Vec<u8>) uses alloc {
+    let count = below(&mut r, 7);
+    for _i in 0usize..count { field(&mut r, &mut entry, &mut encoded); }
+}
+
+/// One random edit: replace a byte, flip a bit, insert a byte or delete one.
+pub fn mutation(r: &mut Random, data: &[u8]) -> Vec<u8> uses alloc
+    requires data.len() > 0
+{
+    let edit = below(&mut r, 4);
+    let at = below(&mut r, data.len());
+    let mut new = data[at];
+    if edit == 0 || edit == 2 { new = byte(&mut r); }
+    if edit == 1 { new = new ^ (1u8 << (below(&mut r, 8) as u32)); }
+    let mut out: Vec<u8> = vec_new();
+    let _head = append(&mut out, &data[0..at]);
+    if edit != 3 { put_byte(&mut out, new); }
+    let rest = if edit == 2 { at } else { at + 1 };
+    let _tail = append(&mut out, &data[rest..data.len()]);
+    return out;
+}
+
+/// A varint with a random number of bytes after its value, the last one zero.
+pub fn padded(r: &mut Random) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let v = value(&mut r);
+    put_varint(&mut out, v);
+    let size = out.len();
+    if size < 10 {
+        let pad = 1 + below(&mut r, 10 - size);
+        out[size - 1] = out[size - 1] + 128;
+        for _i in 1usize..pad { put_byte(&mut out, 128); }
+        put_byte(&mut out, 0);
+    }
+    return out;
+}

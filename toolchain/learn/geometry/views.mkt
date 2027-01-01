@@ -1,0 +1,403 @@
+// Choose rows to measure without assuming a boundary. Several views predict
+// each output by interpolation and compete on the outputs they predicted
+// before each measurement. The next row is where their mixture is least
+// certain. All arithmetic is IEEE binary64 on the bits of each number.
+use forms::NONE;
+use real::add;
+use real::sub;
+use real::mul;
+use real::div;
+use real::lt;
+use real::eq;
+
+const ZERO: u64 = 0;
+const ONE: u64 = 0x3ff0000000000000;
+const FOUR: u64 = 0x4010000000000000;
+const INFINITY: u64 = 0x7ff0000000000000;
+// The nearest number to 0.005.
+const COVERAGE: u64 = 0x3f747ae147ae147b;
+
+// A view of all inputs uses the two nearest measurements. Another fits a
+// direction. The others look at one input each, numbered from zero.
+pub const NEAREST: usize = 1000;
+pub const DIRECTION: usize = 1001;
+pub const MAX_PROBES: usize = 256;
+
+pub struct State {
+    // The row to measure, or NONE when the budget is spent.
+    pub next: usize,
+    pub order: Vec<usize>,
+    // Labels in measurement order. The first answer determines the width.
+    pub outputs: Vec<u64>,
+    width: usize,
+    budget: usize,
+    features: usize,
+    // How many inputs vary, and at least one.
+    varying: usize,
+    // Inputs scaled to [0, 1] within the pool.
+    pool: Vec<u64>,
+    seen: Vec<u64>,
+    // Each output uses only the range of its own measured values.
+    low: [u64; 8],
+    high: [u64; 8],
+    scaled: Vec<u64>,
+    // Two nearest measurements of each row, as distances and slots.
+    near: Vec<u64>,
+    far: Vec<u64>,
+    near_slot: Vec<usize>,
+    far_slot: Vec<usize>,
+    kinds: Vec<usize>,
+    weights: Vec<u64>,
+    slope: Vec<u64>,
+    // Sorted places and slots of the measurements in each view. A view with
+    // no knots falls back to the nearest measurements.
+    places: Vec<u64>,
+    slots: Vec<usize>,
+    knots: Vec<usize>,
+}
+
+// Mix the outputs of two measurements, with p as the share of the second.
+#[derive(Copy)]
+struct Blend { a: usize, b: usize, p: u64 }
+
+fn numbers(count: usize, fill: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, fill); }
+    out
+}
+
+fn indices(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, 0usize); }
+    out
+}
+
+fn mean(a: u64, b: u64, p: u64) -> u64 {
+    add(a, mul(p, sub(b, a)))
+}
+
+// Bias signed coordinates into increasing unsigned order. Differences over
+// the entire i64 range then fit without overflowing a signed subtraction.
+pub fn ordered(x: i64) -> u64 { (x as% u64) ^ 0x8000000000000000 }
+
+pub fn count(s: &State) -> usize { s.kinds.len() }
+pub fn kind(s: &State, i: usize) -> usize { s.kinds[i] }
+pub fn weight(s: &State, i: usize) -> u64 { s.weights[i] }
+pub fn coefficient(s: &State, j: usize) -> u64 { s.slope[j] }
+
+fn place(s: &State, view: usize, row: usize) -> u64 {
+    let kind = s.kinds[view];
+    let at = row * s.features;
+    if kind != DIRECTION { return s.pool[at + kind]; }
+    let mut total = mul(s.slope[0], s.pool[at]);
+    for j in 1usize..s.features { total = add(total, mul(s.slope[j], s.pool[at + j])); }
+    total
+}
+
+fn closest(s: &State, row: usize) -> Blend {
+    let u = s.near[row];
+    let v = s.far[row];
+    let a = s.near_slot[row];
+    if eq(u, ZERO) || v == INFINITY { return Blend { a: a, b: a, p: ZERO }; }
+    Blend { a: a, b: s.far_slot[row], p: div(u, add(u, v)) }
+}
+
+fn predict(s: &State, view: usize, row: usize) -> Blend {
+    let count = s.knots[view];
+    if count == 0 { return closest(&s, row); }
+    let q = place(&s, view, row);
+    let base = view * s.budget;
+    // The first knot at or after this row.
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if lt(s.places[base + mid], q) { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 || lo == count {
+        let end = if lo == 0 { 0 } else { lo - 1 };
+        let a = s.slots[base + end];
+        return Blend { a: a, b: a, p: ZERO };
+    }
+    let left = s.places[base + lo - 1];
+    let right = s.places[base + lo];
+    Blend { a: s.slots[base + lo - 1], b: s.slots[base + lo], p: div(sub(q, left), sub(right, left)) }
+}
+
+// Share the strongest covariance vector across all outputs. In a tie
+// keep the earlier output. A zero vector falls back to the joint view.
+fn aim(s: &mut State) -> bool {
+    let count = s.order.len();
+    let mut best = ZERO;
+    for j in 0usize..s.features { s.slope[j] = ZERO; }
+    for column in 0usize..s.width {
+        let mut total = ZERO;
+        for k in 0usize..count { total = add(total, s.scaled[k*s.width + column]); }
+        let average = div(total, real::f(count));
+        let mut cov = [0u64; 16];
+        for k in 0usize..count {
+            let lift = sub(s.scaled[k*s.width + column], average);
+            let start = s.order[k] * s.features;
+            for j in 0usize..s.features {
+                cov[j] = add(cov[j], mul(s.pool[start+j], lift));
+            }
+        }
+        let mut energy = ZERO;
+        for j in 0usize..s.features { energy = add(energy, mul(cov[j], cov[j])); }
+        if lt(best, energy) {
+            best = energy;
+            for j in 0usize..s.features { s.slope[j] = cov[j]; }
+        }
+    }
+    !eq(best, ZERO)
+}
+
+// Sort the measurements along each view. The earliest wins equal places.
+fn refresh(s: &mut State) {
+    for view in 0usize..s.kinds.len() {
+        if s.kinds[view] == NEAREST { continue; }
+        let base = view * s.budget;
+        // Axis positions never change. Only a refitted direction needs
+        // to sort earlier measurements again.
+        let mut kept = s.knots[view];
+        let mut first = s.order.len()-1;
+        if s.kinds[view] == DIRECTION {
+            s.knots[view] = 0;
+            if !aim(&mut s) { continue; }
+            first = 0;
+            kept = 0;
+        }
+        for slot in first..s.order.len() {
+            let q = place(&s, view, s.order[slot]);
+            let mut k = kept;
+            while k > 0 && lt(q, s.places[base + k - 1]) { k -= 1; }
+            if k == 0 || !eq(q, s.places[base + k - 1]) {
+                let mut m = kept;
+                while m > k {
+                    s.places[base + m] = s.places[base + m - 1];
+                    s.slots[base + m] = s.slots[base + m - 1];
+                    m -= 1;
+                }
+                s.places[base + k] = q;
+                s.slots[base + k] = slot;
+                kept += 1;
+            }
+        }
+        s.knots[view] = kept;
+    }
+}
+
+// The variance of the mixed prediction covers local doubt and conflict
+// between the views. Distance adds a small preference for open ground.
+fn priority(s: &State, row: usize, distance: u64) -> u64 {
+    let mut first = [0u64; 8];
+    let mut second = ZERO;
+    for view in 0usize..s.kinds.len() {
+        let blend = predict(&s, view, row);
+        for j in 0usize..s.width {
+            let a = s.scaled[blend.a*s.width + j];
+            let b = s.scaled[blend.b*s.width + j];
+            // A single knot or two identical responses have exact moments.
+            // Keep the original interpolation order for unequal responses.
+            if a == ZERO && b == ZERO { continue; }
+            let value = if a == b { a } else { mean(a, b, blend.p) };
+            let aa = mul(a, a);
+            let square = if a == b { aa } else { mean(aa, mul(b, b), blend.p) };
+            first[j] = add(first[j], mul(s.weights[view], value));
+            second = add(second, mul(s.weights[view], square));
+        }
+    }
+    let mut norm = mul(first[0], first[0]);
+    for j in 1usize..s.width { norm = add(norm, mul(first[j], first[j])); }
+    let spread = sub(second, norm);
+    let variance = if lt(spread, ZERO) { ZERO } else if s.width == 1 { spread }
+                   else { div(spread, real::f(s.width)) };
+    add(variance, mul(COVERAGE, distance))
+}
+
+// Start near the low corner, then visit the farthest row. Every eighth
+// question also goes to the farthest one. Equal scores keep the first row.
+fn choose(s: &mut State) {
+    let slot = s.order.len();
+    s.next = NONE;
+    if slot == s.budget { return; }
+    let spread = slot == 1 || (slot + 1) % 8 == 0;
+    let share = real::f(s.varying);
+    let mut best = ZERO;
+    for row in 0usize..s.seen.len() {
+        if s.seen[row] == 0 {
+            let mut score = ZERO;
+            if slot == 0 {
+                for j in 0usize..s.features {
+                    let u = s.pool[row * s.features + j];
+                    score = sub(score, mul(u, u));
+                }
+            } else {
+                let distance = div(s.near[row], share);
+                score = if spread { distance } else { priority(&s, row, distance) };
+            }
+            if s.next == NONE || lt(best, score) { best = score; s.next = row; }
+        }
+    }
+}
+
+fn learn(s: &mut State, row: usize, outputs: &[u64]) uses alloc {
+    let slot = s.order.len();
+    assert s.seen[row] == 0;
+    if slot == 0 {
+        s.width = outputs.len();
+        assert vec_try_reserve(&mut s.outputs, s.width * s.budget);
+        assert vec_try_reserve(&mut s.scaled, s.width * s.budget);
+    }
+    s.seen[row] = 1;
+    vec_push(&mut s.order, row);
+    for j in 0usize..s.width {
+        let y = outputs[j];
+        vec_push(&mut s.outputs, y);
+        vec_push(&mut s.scaled, ZERO);
+        // Earlier labels only need rescaling when an endpoint moves.
+        let mut first = slot;
+        if slot == 0 || y < s.low[j] { s.low[j] = y; first = 0; }
+        if slot == 0 || y > s.high[j] { s.high[j] = y; first = 0; }
+        let range = s.high[j] - s.low[j];
+        if range > 0 {
+            for k in first..slot + 1 {
+                let i = k*s.width + j;
+                s.scaled[i] = real::frac((s.outputs[i] - s.low[j]) as usize, range as usize);
+            }
+        }
+    }
+    if slot > 0 {
+        // Judge each view on what it predicted before this measurement.
+        let mut total = ZERO;
+        for view in 0usize..s.kinds.len() {
+            let blend = predict(&s, view, row);
+            let mut loss = ZERO;
+            for j in 0usize..s.width {
+                let a = s.scaled[blend.a*s.width + j];
+                let b = s.scaled[blend.b*s.width + j];
+                let value = if a == b { a } else { mean(a, b, blend.p) };
+                let error = sub(value, s.scaled[slot*s.width + j]);
+                loss = add(loss, mul(error, error));
+            }
+            if s.width > 1 { loss = div(loss, real::f(s.width)); }
+            s.weights[view] = div(s.weights[view], add(ONE, mul(FOUR, loss)));
+            total = add(total, s.weights[view]);
+        }
+        for view in 0usize..s.kinds.len() { s.weights[view] = div(s.weights[view], total); }
+    }
+    refresh(&mut s);
+    for i in 0usize..s.seen.len() {
+        if s.seen[i] == 0 {
+            let mut d = ZERO;
+            for j in 0usize..s.features {
+                let u = sub(s.pool[i * s.features + j], s.pool[row * s.features + j]);
+                d = add(d, mul(u, u));
+            }
+            if lt(d, s.near[i]) {
+                s.far[i] = s.near[i];
+                s.far_slot[i] = s.near_slot[i];
+                s.near[i] = d;
+                s.near_slot[i] = slot;
+            } else if lt(d, s.far[i]) {
+                s.far[i] = d;
+                s.far_slot[i] = slot;
+            }
+        }
+    }
+}
+
+fn valid(cells: usize, features: usize, budget: usize) -> bool {
+    if features == 0 || features > 16 || cells % features != 0 { return false; }
+    let rows = cells / features;
+    rows <= 65536 && budget >= 2 && budget <= MAX_PROBES && budget <= rows
+}
+
+// Start the default sampler on a row-major pool. Supply signed cells
+// through ordered(). Labels enter the sampler only through observe().
+pub fn start(pool: &[u64], features: usize, budget: usize) -> Option<State> uses alloc {
+    if !valid(pool.len(), features, budget) { return None; }
+    let order: Vec<usize> = vec_new();
+    let labels: Vec<u64> = vec_new();
+    let state = resume(&pool, features, budget, &order, &labels);
+    Some(state)
+}
+
+// Scalar interpolation may resume a prefix obtained by the cut sampler.
+pub fn resume(pool: &[u64], features: usize, budget: usize, order: &[usize], outputs: &[u64]) -> State uses alloc {
+    assert valid(pool.len(), features, budget);
+    assert order.len() <= budget && order.len() == outputs.len();
+    let rows = pool.len() / features;
+    let mut scale = numbers(pool.len(), ZERO);
+    let mut axes = indices(0);
+    assert vec_try_reserve(&mut axes, features);
+    for j in 0usize..features {
+        let mut low = pool[j];
+        let mut high = pool[j];
+        for i in 0usize..rows {
+            let v = pool[i * features + j];
+            if v < low { low = v; }
+            if v > high { high = v; }
+        }
+        if high > low {
+            vec_push(&mut axes, j);
+            for i in 0usize..rows {
+                scale[i * features + j] = real::frac((pool[i * features + j] - low) as usize, (high - low) as usize);
+            }
+        }
+    }
+    // One varying input needs no other view. Several share a third of the
+    // weight. The order matters, since it decides how the weights round.
+    let varying = if axes.len() == 0 { 1 } else { axes.len() };
+    let mut kinds = indices(0);
+    let mut weights = numbers(0, ZERO);
+    assert vec_try_reserve(&mut kinds, features + 2) && vec_try_reserve(&mut weights, features + 2);
+    if axes.len() == 0 { vec_push(&mut kinds, NEAREST); vec_push(&mut weights, ONE); }
+    if axes.len() > 1 {
+        vec_push(&mut kinds, NEAREST);
+        vec_push(&mut kinds, DIRECTION);
+        for i in 0usize..2 { vec_push(&mut weights, real::frac(1, 3)); }
+    }
+    for k in 0usize..axes.len() {
+        vec_push(&mut kinds, axes[k]);
+        vec_push(&mut weights, if axes.len() == 1 { ONE } else { real::frac(1, 3 * varying) });
+    }
+    let views = kinds.len();
+    let near = numbers(rows, INFINITY);
+    let far = numbers(rows, INFINITY);
+    let near_slot = indices(rows);
+    let far_slot = indices(rows);
+    let seen = numbers(rows, 0);
+    let scaled = numbers(0, ZERO);
+    let slope = numbers(features, ZERO);
+    let places = numbers(views * budget, ZERO);
+    let slots = indices(views * budget);
+    let knots = indices(views);
+    let mut asked = indices(0);
+    assert vec_try_reserve(&mut asked, budget);
+    let answers = numbers(0, 0);
+    let mut s = State { next: NONE, order: asked, outputs: answers, budget: budget, features: features, varying: varying,
+        width: 0, low: [0u64; 8], high: [0u64; 8],
+        pool: scale, seen: seen, scaled: scaled, near: near, far: far, near_slot: near_slot, far_slot: far_slot,
+        kinds: kinds, weights: weights, slope: slope, places: places, slots: slots, knots: knots };
+    for k in 0usize..order.len() { learn(&mut s, order[k], &outputs[k..k+1]); }
+    choose(&mut s);
+    s
+}
+
+// A stale answer or malformed label must leave the request outstanding.
+pub fn observe(s: &mut State, row: usize, outputs: &[u64]) -> bool uses alloc {
+    if row != s.next || row == NONE || outputs.len() == 0 || outputs.len() > 8 { return false; }
+    if s.width != 0 && s.width != outputs.len() { return false; }
+    learn(&mut s, row, &outputs);
+    choose(&mut s);
+    true
+}
+
+pub fn tell(s: &mut State, output: u64) uses alloc {
+    let row = s.next;
+    let outputs = [output];
+    assert observe(&mut s, row, &outputs);
+}

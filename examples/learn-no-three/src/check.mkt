@@ -1,0 +1,159 @@
+// Independent final checker. It shares no code with the search. Three
+// points are collinear exactly when two of them lie in the same reduced
+// direction, up to sign, from the first one in the list.
+fn divisor(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { divisor(b,a % b) }
+}
+
+pub fn accepts(n: usize, xs: &[usize], ys: &[usize]) -> bool uses alloc {
+    if n == 0 || n > 4096 || xs.len() != ys.len() { return false; }
+    let side = n as i64;
+    // Entry (dx,dy+side) holds one plus the last base point that used it.
+    let width = 2*n;
+    let mut used: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut used,n*width);
+    for i in 0usize..n*width { vec_push(&mut used,0usize); }
+    for i in 0usize..xs.len() {
+        if !(xs[i] < n && ys[i] < n) { return false; }
+    }
+    for i in 0usize..xs.len() {
+        for j in (i+1)..xs.len() {
+            let mut dx = xs[j] as i64-xs[i] as i64;
+            let mut dy = ys[j] as i64-ys[i] as i64;
+            if dx == 0 && dy == 0 { return false; }
+            if dx < 0 || (dx == 0 && dy < 0) { dx = -dx; dy = -dy; }
+            let g = divisor(dx,if dy < 0 { -dy } else { dy });
+            let at = ((dx/g) as usize)*width+((dy/g+side) as usize);
+            if used[at] == i+1 { return false; }
+            used[at] = i+1;
+        }
+    }
+    true
+}
+
+fn load(flat: &[usize], xs: &mut Vec<usize>, ys: &mut Vec<usize>) uses alloc {
+    assert vec_try_reserve(&mut xs,flat.len()/2) && vec_try_reserve(&mut ys,flat.len()/2);
+    for i in 0usize..flat.len()/2 {
+        vec_push(&mut xs,flat[2*i]);
+        vec_push(&mut ys,flat[2*i+1]);
+    }
+}
+
+fn verdict(n: usize, flat: &[usize]) -> bool uses alloc {
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    load(&flat,&mut xs,&mut ys);
+    let answer = accepts(n,&xs,&ys);
+    assert plane::valid(n,&xs,&ys) == answer;
+    answer
+}
+
+#[test]
+fn known_full_grid_is_accepted() uses alloc {
+    // A strictly convex octagon gives 2n points for n = 4.
+    let octagon = [1usize,0,2,0,0,1,3,1,0,2,3,2,1,3,2,3];
+    assert verdict(4,&octagon);
+    assert verdict(5,&octagon);
+    // The same points do not fit in a smaller grid.
+    assert !verdict(3,&octagon);
+    let square = [0usize,0,1,0,0,1,1,1];
+    assert verdict(2,&square);
+}
+
+#[test]
+fn planted_lines_are_rejected() uses alloc {
+    let gentle = [0usize,0,2,1,4,2];
+    let uneven = [0usize,0,2,1,6,3];
+    let falling = [1usize,9,4,7,10,3];
+    let row = [0usize,5,3,5,9,5];
+    let column = [6usize,0,6,1,6,9];
+    let hidden = [9usize,1,0,0,5,8,3,2,8,8,6,4];
+    assert !verdict(10,&gentle) && !verdict(10,&uneven) && !verdict(11,&falling);
+    assert !verdict(10,&row) && !verdict(10,&column) && !verdict(10,&hidden);
+    let near = [0usize,0,2,1,4,3];
+    assert verdict(10,&near);
+}
+
+#[test]
+fn malformed_sets_are_rejected() uses alloc {
+    let twice = [1usize,2,3,0,1,2];
+    let outside = [0usize,0,1,2,4,1];
+    let above = [0usize,0,1,4];
+    assert !verdict(4,&twice) && !verdict(4,&outside) && !verdict(4,&above);
+    assert !verdict(1,&above);
+    assert verdict(5,&outside);
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    assert accepts(3,&xs,&ys) && plane::valid(3,&xs,&ys);
+    assert !accepts(0,&xs,&ys) && !plane::valid(0,&xs,&ys);
+    assert vec_try_reserve(&mut xs,1);
+    vec_push(&mut xs,0usize);
+    assert !accepts(3,&xs,&ys) && !plane::valid(3,&xs,&ys);
+}
+
+fn scatter(rng: &mut [u64], n: usize, m: usize, xs: &mut Vec<usize>, ys: &mut Vec<usize>) uses alloc {
+    assert vec_try_reserve(&mut xs,m) && vec_try_reserve(&mut ys,m);
+    while xs.len() < m {
+        let x = (history::word(&mut rng)%(n as u64)) as usize;
+        let y = (history::word(&mut rng)%(n as u64)) as usize;
+        let mut fresh = true;
+        for i in 0usize..xs.len() { if xs[i] == x && ys[i] == y { fresh = false; } }
+        if fresh { vec_push(&mut xs,x); vec_push(&mut ys,y); }
+    }
+}
+
+#[test]
+fn checkers_agree_and_deletion_ends_valid() uses alloc {
+    let mut rng = [2026u64];
+    let mut good = 0usize;
+    let mut bad = 0usize;
+    for trial in 0usize..400 {
+        let n = 5+trial%9;
+        let mut xs: Vec<usize> = vec_new();
+        let mut ys: Vec<usize> = vec_new();
+        scatter(&mut rng,n,3+trial%13,&mut xs,&mut ys);
+        let answer = accepts(n,&xs,&ys);
+        assert plane::valid(n,&xs,&ys) == answer;
+        if answer { good += 1; } else { bad += 1; }
+        let mut alive: Vec<usize> = vec_new();
+        let kept = plane::prune(&xs,&ys,&mut alive);
+        let mut keptx = plane::select(&xs,&alive);
+        let mut kepty = plane::select(&ys,&alive);
+        assert keptx.len() == kept && accepts(n,&keptx,&kepty) && plane::valid(n,&keptx,&kepty);
+        assert (kept == xs.len()) == answer;
+        // Filling stays valid and leaves no grid point that could be added.
+        let added = plane::fill(n,&mut keptx,&mut kepty);
+        assert keptx.len() == kept+added && keptx.len() <= 2*n && accepts(n,&keptx,&kepty);
+        if trial < 40 {
+            for y in 0usize..n {
+                for x in 0usize..n {
+                    let every = ones(keptx.len());
+                    let mut morex = plane::select(&keptx,&every);
+                    let mut morey = plane::select(&kepty,&every);
+                    assert vec_try_reserve(&mut morex,1) && vec_try_reserve(&mut morey,1);
+                    vec_push(&mut morex,x);
+                    vec_push(&mut morey,y);
+                    assert !accepts(n,&morex,&morey);
+                }
+            }
+        }
+    }
+    assert good > 40 && bad > 40;
+}
+
+fn ones(count: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut v,count);
+    for i in 0usize..count { vec_push(&mut v,1usize); }
+    v
+}
+
+#[test]
+fn a_line_keeps_two_points() uses alloc {
+    let line = [0usize,0,2,1,4,2,6,3,8,4,1,7];
+    let mut xs: Vec<usize> = vec_new();
+    let mut ys: Vec<usize> = vec_new();
+    load(&line,&mut xs,&mut ys);
+    let mut alive: Vec<usize> = vec_new();
+    assert plane::prune(&xs,&ys,&mut alive) == 3 && alive[5] == 1;
+}

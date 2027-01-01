@@ -1,0 +1,84 @@
+use ml_error::Error;
+use ml_series_tapers::Taper;
+
+/// How the variance of a series is spread over frequencies.
+///
+/// A frequency is in cycles per step, from 0 to 1/2, and its period is `1 / frequency` steps. All
+/// spectra are one-sided densities: the power at `k / n` is `c |X[k]|^2 / sum w[j]^2` for the
+/// transform `X` of the values times the weights `w` of the taper, with `c` 2 for the frequencies
+/// between 0 and 1/2 and 1 at these two. The sum of all powers divided by `n` is the mean square of
+/// the values without a taper. Independent values with the variance `v` have the density `2 v`.
+///
+/// A gap or an infinity anywhere in a series is `Error::Domain`. Fill gaps first, as with
+/// `fill_gaps` of `../series`, and keep in mind that filled values have less variance than others.
+
+/// What is subtracted from a stretch before it is tapered.
+#[derive(Copy)]
+pub enum Trend {
+    Keep,
+    Mean,
+    /// The line with the smallest sum of squares.
+    Line,
+}
+
+pub struct Spectrum {
+    pub frequencies: Vec<f64>,
+    pub power: Vec<f64>,
+    /// `df` times the power, divided by the true density, has nearly a chi-squared distribution with
+    /// `df` degrees of freedom, where the true density is about constant over neighbours. At the
+    /// frequencies 0 and 1/2 it is about half of `df`.
+    pub df: f64,
+    /// The number of steps in each transform. Frequencies are `1 / n` apart.
+    pub n: usize,
+    /// The number of transforms averaged.
+    pub segments: usize,
+    /// The correlation of the powers of frequencies `d / n` apart, for independent values.
+    pub shared: Vec<f64>,
+    /// Whether the mean was subtracted, so that the power at 0 says nothing.
+    pub centred: bool,
+}
+
+/// The spectrum of the whole series from one transform. Its powers scatter as much for long series
+/// as for short ones, so average or smooth them before reading a density from them. `Error::Domain`
+/// for fewer than 2 values.
+pub fn periodogram(xs: &[f64], kind: Taper, trend: Trend) -> Result<Spectrum, Error>
+    uses alloc;
+
+/// Stretches of `width` steps that begin every `step` steps.
+#[derive(Copy)]
+pub struct Segments {
+    pub width: usize,
+    pub step: usize,
+}
+
+/// Stretches of this width that overlap by half.
+pub fn halves(width: usize) -> Segments
+    ensures result.width == width
+    ensures result.step > 0;
+
+example halves(256) == Segments { width: 256, step: 128 };
+example halves(256) != Segments { width: 256, step: 0 };
+
+/// The mean of the periodograms of stretches (Welch, 1967). The trend is subtracted from each.
+/// Values after the last full stretch are not used. `df` allows for the overlap by Welch's formula.
+/// `Error::Domain` for a step of 0, a width below 2, or one beyond the length of the series.
+pub fn averaged(xs: &[f64], s: Segments, kind: Taper, trend: Trend) -> Result<Spectrum, Error>
+    uses alloc;
+
+/// Means over neighbouring frequencies, by one modified window of Daniell for each half width `h` in
+/// `halves`: weights of `1 / (2 h)`, and half of that at both ends. The spectrum continues as its
+/// mirror image beyond 0 and 1/2. After a trend was subtracted the power at 0 is left out of every
+/// mean. This takes as many steps for each frequency as the sum of `halves`. `Error::Domain` when
+/// this sum exceeds the number of frequencies less 1.
+pub fn smoothed(s: &Spectrum, halves: &[usize]) -> Result<Spectrum, Error>
+    uses alloc;
+
+/// Factors for an interval: the true density is between `low` and `high` times the power with the
+/// probability `level`, at each frequency alone. `Error::Domain` unless `0 < level < 1`.
+#[derive(Copy)]
+pub struct Interval {
+    pub low: f64,
+    pub high: f64,
+}
+
+pub fn interval(s: &Spectrum, level: f64) -> Result<Interval, Error>;

@@ -1,0 +1,265 @@
+// Infer a complete local map for each output bit. Each column has one
+// bit per row, packed low bit first. All output positions share a budget.
+const PARENTS: usize = 10;
+const SCANS: usize = 536870912;
+
+fn ones(word: u64) -> u64 {
+    let a = word - ((word >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333) + ((a >> 2) & 0x3333333333333333);
+    let c = (b + (b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    (c *% 0x0101010101010101) >> 56
+}
+
+// Sum fixed-point Gini reductions over mixed cells. With at most
+// 65,536 rows the squared numerator shifted by 48 fits in u128.
+// Keep real splits even with zero gain, as needed for parity. Rank
+// ties by total balance, then retain the earliest input bit.
+fn choose(columns: &[u64], cells: &[u64], yes: &[u64], mixed: &[usize],
+          count: &[u64], positive: &[u64]) -> usize {
+    let words = yes.len();
+    let bits = columns.len()/words;
+    let mut best = bits;
+    let mut top = 0u128;
+    let mut balance = 0u64;
+    for bit in 0usize..bits {
+        let mut gain = 0u128;
+        let mut total = 0u64;
+        for j in 0usize..mixed.len() {
+            let g = mixed[j];
+            let mut high = 0u64;
+            let mut hits = 0u64;
+            for i in 0usize..words {
+                let x = cells[g*words+i] & columns[bit*words+i];
+                high += ones(x);
+                hits += ones(x & yes[i]);
+            }
+            let n = count[g];
+            let split = high*(n-high);
+            if split == 0 { continue; }
+            let a = n*hits;
+            let b = positive[g]*high;
+            let d = (if a > b { a-b } else { b-a }) as u128;
+            gain += ((d*d) << 48) / ((n*split) as u128);
+            total += split;
+        }
+        if total > 0 && (gain > top || (gain == top && total > balance)) {
+            best = bit;
+            top = gain;
+            balance = total;
+        }
+    }
+    best
+}
+
+// The table holds 0 for unseen, 1 for false and 2 for true. Remove
+// parents in reverse selection order so each remaining lower address
+// bit keeps its stride. Two unseen cells stay unseen after a merge.
+fn prune(table: &mut [u8], parents: &mut [usize], active: &mut [u64]) -> u8 {
+    let mut merged = [0u8;512];
+    let mut size = table.len();
+    let mut j = parents.len();
+    while j > 0 {
+        j -= 1;
+        let stride = 1usize << (j as u32);
+        let mut conflict = false;
+        for k in 0usize..size/2 {
+            let lo = k + (k/stride)*stride;
+            let pair = table[lo] | table[lo+stride];
+            if pair == 3 { conflict = true; break; }
+            merged[k] = pair;
+        }
+        if !conflict {
+            parents[j] = active.len();
+            size /= 2;
+            for k in 0usize..size { table[k] = merged[k]; }
+        }
+    }
+    for k in 0usize..size {
+        if table[k] == 0 { return 5; }
+    }
+    for k in 0usize..parents.len() {
+        if parents[k] < active.len() { active[parents[k]] = 1; }
+    }
+    0
+}
+
+fn fit(columns: &[u64], labels: &[u64], width: usize, active: &mut [u64],
+       budget: usize) -> u8 uses alloc {
+    let words = (labels.len()+63)/64;
+    let mut remaining = budget;
+    let mut cells: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut cells, words) { return 1; }
+    for i in 0usize..words { vec_push(&mut cells, 0u64); }
+    let mut yes = [0u64;1024];
+    let mut mixed = [0usize;1024];
+    let mut count = [0u64;1024];
+    let mut positive = [0u64;1024];
+    let mut table = [0u8;1024];
+    let mut parents = [0usize;10];
+    for output in 0usize..width {
+        for i in 0usize..words { cells[i] = u64::MAX; yes[i] = 0; }
+        let tail = labels.len()%64;
+        if tail != 0 { cells[words-1] = (1u64 << (tail as u32))-1; }
+        for i in 0usize..labels.len() {
+            let value = (labels[i] >> (output as u32)) & 1;
+            yes[i/64] |= value << ((i%64) as u32);
+        }
+        let mut groups = 1usize;
+        let mut depth = 0usize;
+        while true {
+            let mut pending = 0usize;
+            for g in 0usize..groups {
+                let mut n = 0u64;
+                let mut p = 0u64;
+                for i in 0usize..words {
+                    let mask = cells[g*words+i];
+                    n += ones(mask);
+                    p += ones(mask & yes[i]);
+                }
+                if p == 0 || p == n {
+                    table[g] = if n == 0 { 0u8 } else if p == 0 { 1u8 } else { 2u8 };
+                } else {
+                    count[g] = n;
+                    positive[g] = p;
+                    mixed[pending] = g;
+                    pending += 1;
+                }
+            }
+            if pending == 0 {
+                let status = prune(&mut table[0..groups], &mut parents[0..depth], &mut active);
+                if status != 0 { return status; }
+                break;
+            }
+            if depth == PARENTS { return 3; }
+            if columns.len() > remaining/pending { return 4; }
+            remaining -= columns.len()*pending;
+            let bit = choose(&columns, &cells, &yes[0..words], &mixed[0..pending], &count, &positive);
+            if bit == active.len() { return 2; }
+            parents[depth] = bit;
+            depth += 1;
+            // Appending a parent sets the next address bit. Split each
+            // existing mask in place and store its high half after them.
+            let size = groups*words;
+            if cells.len() < 2*size {
+                if !vec_try_reserve(&mut cells, size) { return 1; }
+                for k in 0usize..size { vec_push(&mut cells, 0u64); }
+            }
+            for g in 0usize..groups {
+                for i in 0usize..words {
+                    let k = g*words+i;
+                    let feature = columns[bit*words+i];
+                    let old_mask = cells[k];
+                    cells[k] = old_mask & !feature;
+                    cells[size+k] = old_mask & feature;
+                }
+            }
+            groups *= 2;
+        }
+    }
+    0
+}
+
+// The caller validates labels and supplies a zeroed flag for each input
+// bit. Emit their union in column order only after all local maps succeed.
+// Status 1 means invalid dimensions or allocation failure, 2 conflicting
+// rows, 3 too many parents, 4 exhausted scans and 5 incomplete coverage.
+pub fn infer(columns: &[u64], labels: &[u64], width: usize, active: &mut [u64]) -> u8 uses alloc {
+    if labels.len() == 0 || labels.len() > 65536 || width == 0 || width > 64 { return 1; }
+    if active.len() == 0 || active.len() > 131072 || columns.len() > 8388608
+        || columns.len() != active.len()*((labels.len()+63)/64) { return 1; }
+    let status = fit(&columns, &labels, width, &mut active, SCANS);
+    if status != 0 {
+        for i in 0usize..active.len() { active[i] = 0; }
+    }
+    status
+}
+
+#[test]
+fn across_word_boundaries() uses alloc {
+    // The second bit of a byte and the last bit of the following u64.
+    let mut columns = [0u64;144];
+    columns[2] = 0xcccccccccccccccc;
+    columns[3] = 12;
+    columns[142] = 0xaaaaaaaaaaaaaaaa;
+    columns[143] = 10;
+    let mut labels = [0u64;68];
+    for i in 0usize..68 {
+        let high = (i%2) as u64;
+        labels[i] = 4 | high | ((i as u64) & (high << 1));
+    }
+    let mut active = [0u64;72];
+    assert infer(&columns, &labels, 3, &mut active) == 0;
+    for i in 0usize..72 { assert (active[i] == 1) == (i == 1 || i == 71); }
+}
+
+#[test]
+fn tie_order_and_shared_scan_budget() uses alloc {
+    // Both outputs are XOR. Each needs three words for the root and
+    // six for the next two mixed cells. The last column repeats bit 0.
+    let columns = [10u64,12,10];
+    let labels = [0u64,3,3,0];
+    let mut active = [0u64;3];
+    assert fit(&columns, &labels, 2, &mut active, 18) == 0;
+    assert active[0] == 1 && active[1] == 1 && active[2] == 0;
+    assert fit(&columns, &labels, 2, &mut active, 17) == 4;
+}
+
+#[test]
+fn maximum_row_gain() {
+    // Two balanced cuts of 65,536 rows. Only the second matches the
+    // labels, with a shifted numerator of 2^108.
+    let cells = [u64::MAX;1024];
+    let mut columns = [0u64;2048];
+    let mut yes = [0u64;1024];
+    for i in 0usize..1024 {
+        columns[i] = 0x5555555555555555;
+        if i >= 512 { yes[i] = u64::MAX; columns[1024+i] = u64::MAX; }
+    }
+    let mixed = [0usize];
+    let count = [65536u64];
+    let positive = [32768u64];
+    assert choose(&columns, &cells, &yes, &mixed, &count, &positive) == 1;
+}
+
+#[test]
+fn parity_parent_limit() uses alloc {
+    let mut columns = [0u64;352];
+    let mut labels = [0u64;2048];
+    let mut active = [0u64;11];
+    for i in 0usize..2048 {
+        for j in 0usize..11 {
+            let bit = ((i as u64) >> (j as u32)) & 1;
+            columns[j*32+i/64] |= bit << ((i%64) as u32);
+            labels[i] ^= bit;
+        }
+    }
+    assert infer(&columns, &labels, 1, &mut active) == 3;
+    for i in 0usize..2048 { labels[i] ^= (i as u64) >> 10; }
+    assert infer(&columns, &labels, 1, &mut active) == 0;
+    for k in 0usize..10 { assert active[k] == 1; }
+    assert active[10] == 0;
+}
+
+#[test]
+fn prune_correlated_parent() uses alloc {
+    // The first column predicts seven answers and wins the first
+    // split. Once both XOR inputs are present it is redundant.
+    let columns = [0x67u64,0xaa,0xcc];
+    let labels = [0u64,1,1,0,0,1,1,0];
+    let mut active = [0u64;3];
+    assert infer(&columns, &labels, 1, &mut active) == 0;
+    assert active[0] == 0 && active[1] == 1 && active[2] == 1;
+}
+
+#[test]
+fn incomplete_and_conflicting() uses alloc {
+    let columns = [2u64,4];
+    let labels = [0u64,1,1];
+    let mut active = [0u64;2];
+    assert infer(&columns, &labels, 1, &mut active) == 5;
+    let repeated = [10u64];
+    let different = [0u64,1,2,1];
+    assert infer(&repeated, &different, 2, &mut active[0..1]) == 2;
+    assert active[0] == 0;
+    assert infer(&repeated, &different, 2, &mut active) == 1;
+}

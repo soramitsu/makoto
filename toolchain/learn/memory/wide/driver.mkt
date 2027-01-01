@@ -1,0 +1,191 @@
+// Link twice against the same teacher. Validation also links the emitted
+// function and compares all three answers on regenerated input streams.
+mod data;
+mod oracle;
+mod adapter;
+mod paths;
+mod panels;
+mod render;
+mod report;
+
+use data::Layout;
+use adapter::Fitted;
+use data::diagnostic;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+const RANDOM_ROWS: usize = 4096;
+const BOUNDARY_ROWS: usize = 512;
+
+fn fit(l: &Layout, samples: usize) -> Option<Fitted> uses alloc, io {
+    if !adapter::allowed(&l, samples) {
+        eprint_bytes(b"invalid wide record layout or training budget exceeded\n");
+        return None;
+    }
+    let n = l.widths.len();
+    let mut rows: Vec<u64> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut rows, n*samples) || !vec_try_reserve(&mut labels, samples) {
+        eprint_bytes(b"cannot allocate wide record training matrix\n");
+        return None;
+    }
+    let mut state = panels::TRAIN;
+    for i in 0usize..samples {
+        for j in 0usize..n { vec_push(&mut rows, 0u64); }
+        if !panels::row(&l.widths, &l.options, &mut state, false, &mut rows[i*n..(i+1)*n]) {
+            eprint_bytes(b"invalid training layout or sample count\n");
+            return None;
+        }
+        let y = oracle::teacher(&rows[i*n..(i+1)*n]);
+        if y > panels::limit(l.output) {
+            eprint_bytes(b"teacher output out of range at training row ");
+            diagnostic(i as u64);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        vec_push(&mut labels, y);
+    }
+    adapter::train(&l,&rows,&labels)
+}
+
+// Reuse one input row, its little-endian serialization and the model's
+// lookup workspace. The row digest excludes labels and predictions.
+fn panel(l: &Layout, m: &Fitted, name: &[u8], seed: u64, count: usize)
+        -> Option<[u8;64]> uses alloc, io {
+    let n = l.widths.len();
+    let mut row: Vec<u64> = vec_new();
+    let mut bytes: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut row, n) || !vec_try_reserve(&mut bytes, 8*n) { return None; }
+    for i in 0usize..n { vec_push(&mut row, 0u64); }
+    for i in 0usize..8*n { vec_push(&mut bytes, 0u8); }
+    let mut work = adapter::workspace(&m);
+    let mut hash = std::sha256::stream();
+    let mut state = seed;
+    for i in 0usize..count {
+        if !panels::row(&l.widths, &l.options, &mut state, seed == panels::BOUNDARY, &mut row) {
+            return None;
+        }
+        let expected = oracle::teacher(&row);
+        let actual = oracle::candidate(&row);
+        let predicted = adapter::predict(&m, &row, &mut work);
+        let same = match predicted {
+            Some(y) => y == expected,
+            None => false,
+        };
+        if !same || actual != expected {
+            eprint_bytes(b"wide record ");
+            eprint_bytes(&name);
+            eprint_bytes(b" row ");
+            diagnostic(i as u64);
+            eprint_bytes(b": teacher ");
+            diagnostic(expected);
+            eprint_bytes(b", model ");
+            match predicted {
+                Some(y) => { diagnostic(y); },
+                None => { eprint_bytes(b"None"); },
+            }
+            eprint_bytes(b", emitted ");
+            diagnostic(actual);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        // The checked store snapshots its mutable slice for old(data).
+        // Borrow only one word so hashing stays linear in the row width.
+        for j in 0usize..n {
+            if !std::little_endian::store64(&mut bytes[j*8..j*8+8], 0, row[j]) { return None; }
+        }
+        if !std::sha256::update(&mut hash, &bytes) { return None; }
+    }
+    std::sha256::finalize(&hash)
+}
+
+fn metrics(out: &mut Writer, seed: u64, count: usize, digest: &[u8]) uses alloc {
+    put(&mut out, b"{\"exact\":");
+    number(&mut out, count as u64);
+    put(&mut out, b",\"inputs\":");
+    number(&mut out, count as u64);
+    put(&mut out, b",\"rows_digest\":\"sha256:");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"seed\":");
+    number(&mut out, seed);
+    put(&mut out, b"}");
+}
+
+fn validate(l: &Layout, m: &Fitted, samples: usize) -> Option<Vec<u8>> uses alloc, io {
+    let training = panel(&l, &m, b"training", panels::TRAIN, samples)?;
+    let random = panel(&l, &m, b"random_holdout", panels::RANDOM, RANDOM_ROWS)?;
+    let boundary = panel(&l, &m, b"boundary_holdout", panels::BOUNDARY, BOUNDARY_ROWS)?;
+    let total = samples + RANDOM_ROWS + BOUNDARY_ROWS;
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"{\"boundary_holdout\":");
+    metrics(&mut out, panels::BOUNDARY, BOUNDARY_ROWS, &boundary);
+    put(&mut out, b",\"exact\":");
+    number(&mut out, total as u64);
+    put(&mut out, b",\"exhaustive\":false,\"inputs\":");
+    number(&mut out, total as u64);
+    put(&mut out, b",\"max_error\":0,\"random_holdout\":");
+    metrics(&mut out, panels::RANDOM, RANDOM_ROWS, &random);
+    put(&mut out, b",\"sampling\":\"generated\",\"total_error\":0,\"training\":");
+    metrics(&mut out, panels::TRAIN, samples, &training);
+    put(&mut out, b"}");
+    std::byte_writer::finish(out)
+}
+
+fn publish(parameters: &[u8], body: &[u8]) uses io {
+    print_bytes(&parameters);
+    println();
+    print_bytes(&body);
+    println();
+}
+
+fn run(samples: usize, check: bool, stage: &mut usize) -> Option<()> uses alloc, io {
+    let l = oracle::layout()?;
+    stage = 1;
+    let m = fit(&l, samples)?;
+    stage = 2;
+    let parameters = adapter::parameters(&m, samples, &l)?;
+    stage = 3;
+    let body = adapter::body(&m, &l)?;
+    if check {
+        stage = 4;
+        let verification = validate(&l, &m, samples)?;
+        publish(&parameters, &body);
+        print_bytes(&verification);
+        println();
+    } else {
+        publish(&parameters, &body);
+    }
+    Some(())
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: wide train|validate SAMPLES (2..65536)\n");
+    2
+}
+
+fn main() -> u8 uses env, alloc, io {
+    let mut command = [0u8;8];
+    let mut extra = [0u8;1];
+    let size = os_arg(1, &mut command);
+    if size <= 0 || size > command.len() as i64 || os_arg(3, &mut extra) != -2 { return usage(); }
+    let check = std::bytes::equal(&command[0..size as usize], b"validate");
+    if !check && !std::bytes::equal(&command[0..size as usize], b"train") { return usage(); }
+    let samples = match std::decimal::argument(2, 65536) {
+        Some(n) => n as usize,
+        None => { return usage(); },
+    };
+    if samples < 2 { return usage(); }
+    let mut stage = 0usize;
+    match run(samples, check, &mut stage) {
+        Some(_) => 0,
+        None => {
+            // The fit itself reports the precise failed check and its diagnostic.
+            if stage == 0 { eprint_bytes(b"cannot build wide record layout\n"); }
+            if stage == 2 { eprint_bytes(b"cannot report wide record parameters\n"); }
+            if stage == 3 { eprint_bytes(b"cannot emit wide record body within the source budget\n"); }
+            if stage == 4 { eprint_bytes(b"wide record validation failed\n"); }
+            1
+        },
+    }
+}

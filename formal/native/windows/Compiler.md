@@ -8,7 +8,7 @@ the decoded fragment. `*_validated` proves that the linked Windows entry
 implements the Core entry under the modeled I/O conditions. The drivers
 check both conclusions, their conjunction and the original `*_release`
 entry correspondence in Lean and `leanchecker`. The
-[archive check](compare_targets.py) reconstructs these declarations and
+[archive check](compare_targets.sh) reconstructs these declarations and
 compares Core bytes between targets.
 
 [CoreBytes](CoreBytes.lean) proves that two successful serializations to
@@ -21,7 +21,7 @@ projection into the selected Core fragment.
 
 ## Public function correctness
 
-[Receipt binding](receipt.py) recomputes the source and interface digests
+[Receipt binding](receipt.sh) recomputes the source and interface digests
 for 11 sealed specification files. [Sealed](Sealed.lean) reconstructs both
 the declarations' spelling and their typed Core expressions from the
 same [ten interface descriptions](Interfaces.lean). It checks public
@@ -48,13 +48,13 @@ premises.
 | [transfer, ledger, fill, search](WriterContracts.lean) | 4 | Balance conservation and failed transfers, untouched elements, range updates and search on sorted input |
 
 To replay just these proofs from a trusted local export and its
-`refine.py` output, run the following at the repository root with the
+`refine.sh` output, run the following at the repository root with the
 [pinned Lean tools](../../lean/lean-toolchain) on PATH.
 
 ```sh
-cargo build --locked -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/debug/kamotsu"
-python3 -B formal/native/windows/refine.py contracts x86_64 --unsigned --mutations \
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+sh formal/native/windows/refine.sh contracts x86_64 --unsigned --mutations \
   --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64
 ```
 
@@ -115,10 +115,11 @@ the chunk bytes from the unique source output. The
 can change which bytes survive a failed write.
 
 With the pinned Lean tools on the path, run these checks from this directory.
-Use Kamotsu and makotoc built together from this checkout.
+Use Kamotsu and makotoc built together from this checkout and export
+`MAKOTO_DRIVER` as in the [portable controls](README.md#portable-self-hosted-controls).
 
 ```sh
-export KAMOTSU="$PWD/../../../target/debug/kamotsu"
+export KAMOTSU="$PWD/../../../target/makoto/bin/kamotsu"
 sh projection/test.sh
 sh core_sources/test.sh
 sh core_links/test.sh
@@ -164,10 +165,10 @@ directory to the Lean host. From the repository root use a fresh compiler
 for the same source revision.
 
 ```sh
-cargo build --locked -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/debug/kamotsu"
-python3 -B formal/native/windows/refine.py reader x86_64 --bound 2 --jobs 3 \
-  --inputs target/windows-reader --makotoc target/debug/makotoc --unsigned \
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+sh formal/native/windows/refine.sh reader x86_64 --bound 2 --jobs 3 \
+  --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --unsigned \
   --output target/windows-proofs/x86_64/reader
 ```
 

@@ -1,0 +1,466 @@
+use learn_failure::{described, made, put, refuse};
+use learn_sequence_decoder::{copied, same};
+use learn_sequence_encoder::pools;
+use learn_sequence_heads::{first_rows, steps};
+use learn_sequence_limit::entry;
+use learn_sequence_proposals::{graph_network, graph_plans, tree_network, tree_plans};
+use learn_sequence_rows::{Rows, rows};
+use learn_sequence_search::{Verdict, contains};
+use ml_buffer::Buffer;
+
+impl Learner for Always {
+    fn learn(&mut self, moments: &[Moment]) -> Result<bool, Failure>
+        uses alloc
+    {
+        if moments.len() == 0 {
+            return Ok(false);
+        }
+        for i in 0..moments.len() {
+            if moments[i].stop != moments[0].stop {
+                return Ok(false);
+            }
+        }
+        self.answer = moments[0].stop;
+        Ok(true)
+    }
+}
+
+fn too_long(i: usize, limit: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("sequence ");
+    b.uint(i as u64);
+    b.text(" exceeds its safety limit of ");
+    b.uint(limit as u64);
+    b.text(" rows");
+    described(Error::Domain, b)
+}
+
+fn equal_counts(n: usize, count: usize) -> Result<(), Failure>
+    uses alloc
+    ensures n != count ==> is_err(result)
+{
+    if n != count {
+        return Err(refuse(Error::Domain, "expected one safety limit per input"));
+    }
+    Ok(())
+}
+
+fn check_limits(limits: &Option<Vec<usize>>, count: usize) -> Result<(), Failure>
+    uses alloc
+    ensures match limits {
+        Some(xs) => xs.len() != count ==> is_err(result),
+        None => true,
+    }
+{
+    match limits {
+        Some(xs) => equal_counts(xs.len(), count),
+        None => Ok(()),
+    }
+}
+
+pub fn terminals(labels: &[Vec<Vec<u8>>], limits: &Option<Vec<usize>>) -> Result<
+    Vec<bool>,
+    Failure,
+> {
+    check_limits(&limits, labels.len())?;
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..labels.len() {
+        let most: usize = entry(&limits, i);
+        if labels[i].len() > most {
+            return Err(too_long(i, most));
+        }
+        put(&mut out, labels[i].len() < most)?;
+    }
+    Ok(out)
+}
+
+pub fn any(terminal: &[bool]) -> bool {
+    for i in 0..terminal.len() {
+        if terminal[i] {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn trials(
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+) -> Result<Trials, Failure> {
+    let initial = first_rows(&labels, &contexts, width, channels)?;
+    let transition = steps(&labels, &contexts, width, channels, true)?;
+    let out = Trials {
+        width: width,
+        channels: channels,
+        initial: initial,
+        transition: transition,
+        step: 0,
+    };
+    Ok(out)
+}
+
+/// Whether byte `j` of the context is the first byte of channel `c` for every sequence that is not
+/// empty.
+fn projects(labels: &[Vec<Vec<u8>>], contexts: &[Context], c: usize, j: usize) -> bool {
+    for i in 0..labels.len() {
+        if i < contexts.len() && labels[i].len() > 0 && j < 4 {
+            if c < labels[i][0].len() {
+                if labels[i][0][c] != contexts[i][j] {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A head that copies byte `j` of the context.
+fn projection(width: usize, j: usize) -> Result<Head, Failure>
+    uses alloc
+{
+    let mut weights = made(width, 0i32)?;
+    if j < weights.len() {
+        weights[j] = 1;
+    }
+    Ok(Head { weights: weights, bias: 0 })
+}
+
+impl Trials {
+    /// The initial heads of a round. If a channel starts at the same value on every visible row,
+    /// its fitted constant and a context projection may agree. Only the empty sequences can then
+    /// distinguish their first states. `None` if the round changes nothing.
+    fn start(&self, labels: &[Vec<Vec<u8>>], contexts: &[Context], offset: usize) -> Result<
+        Option<Vec<Head>>,
+        Failure,
+    >
+        uses alloc
+    {
+        if offset == 0 || self.width == 0 {
+            let all = copied(&self.initial)?;
+            return Ok(Some(all));
+        }
+        let mut out: Vec<Head> = vec_new();
+        let mut changed = false;
+        for c in 0..self.initial.len() {
+            let j: usize = (c +% offset -% 1) % self.width;
+            if c < self.initial.len() {
+                if projects(&labels, &contexts, c, j) {
+                    let head = projection(self.width, j)?;
+                    changed = changed || !head.same(&self.initial[c]);
+                    put(&mut out, head)?;
+                } else {
+                    let head = self.initial[c].copied()?;
+                    put(&mut out, head)?;
+                }
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// The decoder of one round.
+    fn proposed(&self, labels: &[Vec<Vec<u8>>], contexts: &[Context], offset: usize) -> Result<
+        Option<Decoder>,
+        Failure,
+    >
+        uses alloc
+    {
+        match self.start(&labels, &contexts, offset)? {
+            Some(initial) => {
+                let transition = copied(&self.transition)?;
+                let weights = made(self.width, 0i32)?;
+                let length = Head { weights: weights, bias: 0 };
+                let out = Decoder { length: length, initial: initial, transition: transition };
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Go on to the transition that reads the context and the position alone. False if it is the
+    /// recurrent one.
+    fn alone(&mut self, labels: &[Vec<Vec<u8>>], contexts: &[Context]) -> Result<bool, Failure>
+        uses alloc
+        ensures self.step == old(self).step && self.width == old(self).width
+    {
+        let other = steps(&labels, &contexts, self.width, self.channels, false)?;
+        if same(&other, &self.transition) {
+            return Ok(false);
+        }
+        self.transition = other;
+        Ok(true)
+    }
+
+    pub fn next(&mut self, labels: &[Vec<Vec<u8>>], contexts: &[Context]) -> Result<
+        Option<Decoder>,
+        Failure,
+    > {
+        if self.width > 4 {
+            return Ok(None);
+        }
+        let rounds: usize = self.width + 1;
+        while self.step < 2 * rounds
+            invariant rounds <= 5
+            decreases 2 * rounds - self.step
+        {
+            let step: usize = self.step;
+            if step == rounds {
+                let more = self.alone(&labels, &contexts)?;
+                if !more {
+                    self.step = 2 * rounds;
+                    return Ok(None);
+                }
+            }
+            self.step = step + 1;
+            let offset: usize = if step < rounds { step } else { step - rounds };
+            let one = self.proposed(&labels, &contexts, offset)?;
+            match one {
+                Some(decoder) => {
+                    return Ok(Some(decoder));
+                }
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub fn compared(row: Row, target: &[u8], from: Loss) -> Loss {
+    if target.len() == 0 {
+        return from;
+    }
+    let mut out: Loss = from;
+    for c in 0..target.len() {
+        if c < 8 && c < row.width {
+            out = out.with(row.bytes[c], target[c]);
+        }
+    }
+    out
+}
+
+impl Trace {
+    fn add(&mut self, row: Row, context: Context, index: usize, stop: bool) -> Result<(), Failure>
+        uses alloc
+    {
+        put(&mut self.moments, Moment { row: row, context: context, index: index, stop: stop })
+    }
+
+    /// Follow the decoder for one input. False once the loss is not below `best`.
+    fn follow(
+        &mut self,
+        decoder: &Decoder,
+        ys: &[Vec<u8>],
+        terminal: bool,
+        context: Context,
+        width: usize,
+        best: Loss,
+    ) -> Result<bool, Failure>
+        uses alloc
+    {
+        if width > 4 {
+            return Ok(false);
+        }
+        let n: usize = if terminal { ys.len() +% 1 } else { ys.len() };
+        let mut all: Rows = rows(&decoder, &context[0..width], n);
+        for i in 0..ys.len() {
+            let one = all.next(&decoder);
+            match one {
+                Some(row) => {
+                    self.loss = compared(row, &ys[i], self.loss);
+                    if !self.loss.less(best) {
+                        return Ok(false);
+                    }
+                    self.add(row, context, i, false)?;
+                }
+                None => {
+                    return Ok(false);
+                }
+            }
+        }
+        if terminal {
+            let last = all.next(&decoder);
+            match last {
+                Some(row) => {
+                    self.add(row, context, ys.len(), true)?;
+                }
+                None => {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub fn trace(
+    decoder: &Decoder,
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    contexts: &[Context],
+    width: usize,
+    best: Loss,
+) -> Result<Option<Trace>, Failure> {
+    if width > 4 {
+        return Ok(None);
+    }
+    let mut out = Trace { moments: vec_new(), loss: Loss { max: 0, squared: 0 } };
+    for i in 0..labels.len() {
+        if i < terminal.len() && i < contexts.len() {
+            let on = out.follow(&decoder, &labels[i], terminal[i], contexts[i], width, best)?;
+            if !on {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The best decoder so far.
+struct Search {
+    width: usize,
+    channels: usize,
+    best_error: Loss,
+    /// The contexts of all encoders so far.
+    seen: Vec<Vec<Context>>,
+    best: Option<Decoder>,
+}
+
+const NOTHING: Verdict = Verdict { improved: false, exact: false };
+
+fn search(width: usize, channels: usize) -> Search {
+    Search { width: width, channels: channels, best_error: WORST, seen: vec_new(), best: None }
+}
+
+/// Try one decoder.
+fn tried<L: Learner>(
+    all: &mut Search,
+    decoder: Decoder,
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    contexts: &[Context],
+    learner: &mut L,
+) -> Result<Verdict, Failure>
+    uses alloc
+{
+    match trace(&decoder, &labels, &terminal, &contexts, all.width, all.best_error)? {
+        Some(seen) => {
+            let learned = learner.learn(&seen.moments)?;
+            if !learned {
+                return Ok(NOTHING);
+            }
+            all.best_error = seen.loss;
+            all.best = Some(decoder);
+            Ok(Verdict { improved: true, exact: seen.loss.max == 0 })
+        }
+        None => Ok(NOTHING),
+    }
+}
+
+/// Try the decoders for the contexts that an encoder gives for the training inputs.
+fn consider<L: Learner>(
+    all: &mut Search,
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    contexts: Vec<Context>,
+    learner: &mut L,
+) -> Result<Verdict, Failure>
+    uses alloc
+{
+    if contains(&all.seen, &contexts) {
+        return Ok(NOTHING);
+    }
+    let mut proposals = trials(&labels, &contexts, all.width, all.channels)?;
+    let mut improved = false;
+    // At most two transitions with five initial states each.
+    for k in 0..10usize {
+        let one = proposals.next(&labels, &contexts)?;
+        match one {
+            Some(decoder) => {
+                let state = tried(&mut all, decoder, &labels, &terminal, &contexts, &mut learner)?;
+                if state.exact {
+                    return Ok(state);
+                }
+                improved = improved || state.improved;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    put(&mut all.seen, contexts)?;
+    Ok(Verdict { improved: improved, exact: false })
+}
+
+pub fn search_graphs<L: Learner>(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    learner: &mut L,
+) -> Result<GraphParts, Failure> {
+    if graphs.len() == 0 {
+        return Ok(GraphParts { network: None, decoder: None });
+    }
+    let mut all = search(width, channels);
+    let mut best: Option<learn_hidden_graph::MultiNetwork> = None;
+    let plans = graph_plans(node_width, edge_width, width, max_hops)?;
+    for k in 0..plans.len() {
+        if k < plans.len() {
+            let net = graph_network(plans[k], node_width, edge_width, width)?;
+            let contexts = pools(&net, &graphs)?;
+            let verdict = consider(&mut all, &labels, &terminal, contexts, &mut learner)?;
+            if verdict.improved {
+                best = Some(net);
+            }
+            if verdict.exact {
+                break;
+            }
+        }
+    }
+    let decoder = mem_replace(&mut all.best, None);
+    Ok(GraphParts { network: best, decoder: decoder })
+}
+
+pub fn search_trees<L: Learner>(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    trees: Trees,
+    width: usize,
+    channels: usize,
+    learner: &mut L,
+) -> Result<TreeParts, Failure> {
+    if nodes.len() == 0 {
+        return Ok(TreeParts { network: None, decoder: None });
+    }
+    let mut all = search(width, channels);
+    let mut input = trees;
+    let mut best: Option<learn_hidden_fold::MultiNetwork> = None;
+    let plans = tree_plans(input.fields, input.links, width)?;
+    for k in 0..plans.len() {
+        if k < plans.len() {
+            let net = tree_network(plans[k], input.fields, input.links, width)?;
+            let contexts = input.forest.contexts(&net, &nodes, &roots)?;
+            let verdict = consider(&mut all, &labels, &terminal, contexts, &mut learner)?;
+            if verdict.improved {
+                best = Some(net);
+            }
+            if verdict.exact {
+                break;
+            }
+        }
+    }
+    let decoder = mem_replace(&mut all.best, None);
+    Ok(TreeParts { network: best, decoder: decoder })
+}

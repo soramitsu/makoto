@@ -1,0 +1,129 @@
+use cmd_order::sorted;
+use cmd_value::{Value, after, count, decode, put_key, put_map, put_text, put_uint};
+use ml_text::Span;
+use ml_vec::{extend, push};
+
+pub fn none() -> Entries {
+    Entries { keys: vec_new(), values: vec_new() }
+}
+
+pub fn add(e: &mut Entries, key: &[u8], value: Buffer) -> Result<(), Error> {
+    let bytes = value.finish()?;
+    kept(&mut e, &key, bytes)
+}
+
+fn kept(e: &mut Entries, key: &[u8], value: Vec<u8>) -> Result<(), Error>
+    uses alloc
+{
+    let mut name: Vec<u8> = vec_new();
+    extend(&mut name, &key)?;
+    push(&mut e.keys, name)?;
+    push(&mut e.values, value)
+}
+
+/// `add` for a value whose only fault can be a refused reservation.
+fn add_built(e: &mut Entries, key: &[u8], value: Buffer) -> Result<(), Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(x) => x == Error::Memory,
+    }
+{
+    let done = add(&mut e, &key, value);
+    match done {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn add_uint(e: &mut Entries, key: &[u8], n: u64) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_uint(&mut b, n);
+    add_built(&mut e, &key, b)
+}
+
+pub fn add_text(e: &mut Entries, key: &[u8], s: &[u8]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_text(&mut b, &s);
+    add_built(&mut e, &key, b)
+}
+
+fn order(e: &Entries) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut bytes: Vec<u8> = vec_new();
+    let mut spans: Vec<Span> = vec_new();
+    for i in 0..e.keys.len() {
+        let start = bytes.len();
+        extend(&mut bytes, &e.keys[i])?;
+        push(&mut spans, Span { start: start, end: bytes.len() })?;
+    }
+    sorted(&bytes, &spans)
+}
+
+pub fn put_entries(e: &Entries, b: &mut Buffer) {
+    let done = order(&e);
+    let order = match done {
+        Ok(v) => v,
+        Err(_) => {
+            b.full = true;
+            return;
+        }
+    };
+    put_map(&mut b, order.len());
+    for i in 0..order.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let k = order[i];
+        if k < e.keys.len() && k < e.values.len() {
+            put_key(&mut b, &e.keys[k]);
+            b.text(&e.values[k]);
+        }
+    }
+}
+
+/// The bytes of node `k`, its tag included. The contents of a list or map end where the next node
+/// after it starts, and the last node ends with the message.
+fn encoded(v: &Value, k: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let next = after(&v, k);
+    let to: usize = if next < v.nodes.len() {
+        // In a map the key of the next entry comes first, with its length in 4 bytes.
+        let x = v.nodes[next].key;
+        if x.start >= 4 { x.start - 4 } else { v.bytes.len() }
+    } else {
+        v.bytes.len()
+    };
+    if k < v.nodes.len() {
+        let from = v.nodes[k].key.end;
+        if from <= to && to <= v.bytes.len() {
+            extend(&mut out, &v.bytes[from..to])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn add_all(e: &mut Entries, map: Buffer) -> Result<(), Error> {
+    let bytes = map.finish()?;
+    let read = decode(bytes);
+    let v = match read {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Shape);
+        }
+    };
+    let mut at: usize = 1;
+    for i in 0..count(&v, 0) {
+        if at < v.nodes.len() {
+            let x = v.nodes[at].key;
+            let value = encoded(&v, at)?;
+            if x.start <= x.end && x.end <= v.bytes.len() {
+                kept(&mut e, &v.bytes[x.start..x.end], value)?;
+            }
+        }
+        at = after(&v, at);
+    }
+    Ok(())
+}

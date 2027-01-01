@@ -1,0 +1,117 @@
+use ml_error::Error;
+
+/// How often each class was predicted for each true class, in rows of `classes` counts: entry
+/// `(t, p)` is `counts[t * classes + p]`, the number of rows of class `t` that were predicted as
+/// class `p`. Classes are the numbers from 0 to `classes - 1`.
+pub struct Confusion {
+    pub classes: usize,
+    pub counts: Vec<u64>,
+}
+
+/// `c` has a count for each pair of classes. `confusion` returns such a value. The functions that
+/// take one ask for it.
+pub spec fn square(c: Confusion) -> bool {
+    c.counts.len() == c.classes * c.classes
+}
+
+/// The confusion matrix of predicted classes against the true ones.
+///
+/// `Error::Shape` when the lengths differ, `Error::Domain` for a class that is not below
+/// `classes`, and `Error::Limit` for more than 4096 classes. No rows give a matrix of zeros.
+pub fn confusion(truth: &[usize], predicted: &[usize], classes: usize) -> Result<Confusion, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => square(c) && c.classes == classes,
+        Err(_) => true,
+    };
+
+example confusion([1], [0], 2) == Ok(Confusion { classes: 2, counts: [0, 0, 1, 0] });
+example confusion([1], [0], 2) != Ok(Confusion { classes: 2, counts: [0, 0, 1] });
+
+/// The number of rows of class `t` predicted as `p`, and 0 for numbers that are no classes.
+pub fn count(c: &Confusion, t: usize, p: usize) -> u64
+    ensures c.counts.len() == 0 ==> result == 0;
+
+example count(Confusion { classes: 2, counts: [5, 6, 7, 8] }, 1, 0) == 7;
+example count(Confusion { classes: 0, counts: [] }, 1, 0) != 7;
+
+/// The four counts of one class against all the others.
+#[derive(Copy)]
+pub struct Outcomes {
+    /// Rows of the class that were predicted as the class.
+    pub true_positives: u64,
+    /// Rows of other classes that were predicted as the class.
+    pub false_positives: u64,
+    /// Rows of the class that were predicted as another.
+    pub false_negatives: u64,
+    /// Rows of other classes that were predicted as others.
+    pub true_negatives: u64,
+}
+
+/// The outcomes for class `k`, all 0 when there is no such class. A sum that does not fit is
+/// the largest `u64`, which no count of rows reaches.
+pub fn outcomes(c: &Confusion, k: usize) -> Outcomes
+    ensures c.counts.len() == 0 ==> result.true_positives == 0;
+
+example outcomes(Confusion { classes: 2, counts: [5, 6, 7, 8] }, 1) == Outcomes {
+    true_positives: 8,
+    false_positives: 6,
+    false_negatives: 7,
+    true_negatives: 5,
+};
+example outcomes(Confusion { classes: 0, counts: [] }, 1) != Outcomes {
+    true_positives: 8,
+    false_positives: 6,
+    false_negatives: 7,
+    true_negatives: 5,
+};
+
+/// The number of rows, the sum of all counts.
+pub fn rows(c: &Confusion) -> u64
+    ensures c.counts.len() == 0 ==> result == 0;
+
+example rows(Confusion { classes: 2, counts: [5, 6, 7, 8] }) == 26;
+example rows(Confusion { classes: 0, counts: [] }) != 26;
+
+/// The number of rows of class `k`, and 0 when there is no such class.
+pub fn true_rows(c: &Confusion, k: usize) -> u64
+    ensures c.counts.len() == 0 ==> result == 0;
+
+example true_rows(Confusion { classes: 2, counts: [5, 6, 7, 8] }, 1) == 15;
+example true_rows(Confusion { classes: 0, counts: [] }, 1) != 15;
+
+/// The number of rows predicted as class `k`, and 0 when there is no such class.
+pub fn predicted_rows(c: &Confusion, k: usize) -> u64
+    ensures c.counts.len() == 0 ==> result == 0;
+
+example predicted_rows(Confusion { classes: 2, counts: [5, 6, 7, 8] }, 1) == 14;
+example predicted_rows(Confusion { classes: 0, counts: [] }, 1) != 14;
+
+/// `a + b`, or the largest `u64` when that does not fit.
+pub fn plus(a: u64, b: u64) -> u64
+    ensures a <= result && b <= result
+    ensures a + b <= 0xffffffffffffffff ==> result == a + b;
+
+example plus(2, 3) == 5;
+example plus(2, 3) != 1;
+
+/// What a count is divided by.
+#[derive(Copy)]
+pub enum Share {
+    /// The number of rows of the true class. The diagonal then holds the recalls.
+    OfTruth,
+    /// The number of rows predicted as the class. The diagonal then holds the precisions.
+    OfPredicted,
+    /// The number of all rows.
+    OfAll,
+}
+
+/// The counts as fractions, in the order of `counts`, for a heat map. NaN where the divisor is
+/// zero.
+pub fn shares(c: &Confusion, of: Share) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires square(c)
+    ensures match result {
+        Ok(v) => v.len() == c.counts.len(),
+        Err(_) => true,
+    };

@@ -1,0 +1,97 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+
+// The variables of a body. The innermost variable of a name stands in the
+// SCOPE word of the name record, and each variable remembers the one that it
+// hides. Leaving a block removes its variables in reverse order.
+
+pub const NAME: usize = 0;
+pub const TYPE: usize = 1;
+pub const FLAGS: usize = 2;
+pub const NODE: usize = 3;
+pub const HIDDEN: usize = 4;
+pub const UNDER: usize = 5;
+pub const NUMBER: usize = 6;
+pub const SOURCE: usize = 7;
+// What `track` knows at the current point, and two words for joining it.
+pub const FLOW: usize = 8;
+pub const SEEN: usize = 9;
+pub const CELL: usize = 10;
+pub const LOCAL_SIZE: usize = 11;
+
+pub const MUTABLE: usize = 1;
+pub const GHOST: usize = 2;
+// A `&` or `&mut` parameter.
+pub const SHARED: usize = 4;
+pub const UNIQUE: usize = 8;
+pub const PARAMETER: usize = 16;
+// Another name for a part of the place in SOURCE.
+pub const ALIAS: usize = 32;
+// Bound inside a specification, and therefore also visible inside `old`.
+pub const LOGICAL: usize = 64;
+// Stands for a part of a place that is only lent for reading.
+pub const FROZEN: usize = 128;
+
+pub fn declare(m: &mut Vec<usize>, name: usize, t: usize, flags: usize, node: usize) -> usize {
+    let made: usize = take(&mut m, LOCAL_SIZE);
+    let number: usize = global(&m, arena::LOCAL_COUNT) +% 1;
+    let hidden: usize = get(&m, name, scanner::SCOPE);
+    let under: usize = global(&m, arena::LOCALS);
+    put(&mut m, made, NAME, name);
+    put(&mut m, made, TYPE, t);
+    put(&mut m, made, FLAGS, flags);
+    put(&mut m, made, NODE, node);
+    put(&mut m, made, HIDDEN, hidden);
+    put(&mut m, made, UNDER, under);
+    put(&mut m, made, NUMBER, number);
+    put(&mut m, name, scanner::SCOPE, made);
+    set_global(&mut m, arena::LOCAL_COUNT, number);
+    set_global(&mut m, arena::LOCALS, made);
+    return made;
+}
+
+pub fn mark(m: &[usize]) -> usize { return global(&m, arena::LOCALS); }
+
+pub fn leave(m: &mut [usize], to: usize) {
+    let mut at: usize = global(&m, arena::LOCALS);
+    let mut fuel: usize = m.len();
+    while at != to && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, at, NAME);
+        let hidden: usize = get(&m, at, HIDDEN);
+        put(&mut m, name, scanner::SCOPE, hidden);
+        at = get(&m, at, UNDER);
+    }
+    set_global(&mut m, arena::LOCALS, to);
+}
+
+pub fn find(m: &[usize], name: usize) -> usize { return get(&m, name, scanner::SCOPE); }
+
+pub fn has(m: &[usize], local: usize, flag: usize) -> bool {
+    return tree::has(get(&m, local, FLAGS), flag);
+}
+
+pub fn mark_as(m: &mut [usize], local: usize, flag: usize) {
+    let flags: usize = get(&m, local, FLAGS) | flag;
+    put(&mut m, local, FLAGS, flags);
+}
+
+// Whether a name is already bound between the top and `to`. Two parts of one
+// pattern, and two parameters, need different names.
+pub fn repeated(m: &[usize], name: usize, to: usize) -> bool {
+    let mut at: usize = global(&m, arena::LOCALS);
+    let mut fuel: usize = m.len();
+    while at != to && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, at, NAME) == name { return true; }
+        at = get(&m, at, UNDER);
+    }
+    return false;
+}

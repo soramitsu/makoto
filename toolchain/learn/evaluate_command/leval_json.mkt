@@ -1,0 +1,431 @@
+// JSON whose numbers keep their digits. A checked text is cut into spans at
+// its commas and colons, and no number is converted.
+//
+// Interface
+//   check(text, problem)              whether the text is one JSON value
+//   whole(text)                       the text without the spaces around it
+//   first(text, value)                the byte that starts a value
+//   members(text, value, list)        the elements of an array, or the
+//                                     entries of an object
+//   nth(list, i), length(list)        a list of spans has two cells for each
+//   fields(text, value, out, problem) the keys and values of an object
+//   string(text, base, value, out, problem)   the characters of a string
+//   mistyped(text, base, value, expected, problem)
+//                                     what stands where another type belongs
+//
+// Every function after `check` needs a text that passed it. A place in a
+// message is a line and a column in bytes, counted from `base`. The nesting
+// has no limit but the size of the text.
+use cert_text::byte;
+use cert_text::number;
+use cert_text::put;
+
+#[derive(Copy)]
+pub struct Span { pub start: usize, pub end: usize }
+
+pub struct Fields { pub names: cert_text::List, pub values: Vec<usize> }
+
+const MESSAGES: [u8; 389] = b"\nEOF while parsing a list\nEOF while parsing an object\nEOF while parsing a string\nEOF while parsing a value\nexpected `:`\nexpected `,` or `]`\nexpected `,` or `}`\nexpected ident\nexpected value\ninvalid escape\ninvalid number\ncontrol character (\\u0000-\\u001F) found while parsing a string\nkey must be a string\nlone leading surrogate in hex escape\ntrailing characters\nunexpected end of hex escape";
+const END_LIST: usize = 1;
+const END_OBJECT: usize = 2;
+const END_STRING: usize = 3;
+const END_VALUE: usize = 4;
+const COLON: usize = 5;
+const LIST_COMMA: usize = 6;
+const OBJECT_COMMA: usize = 7;
+const IDENT: usize = 8;
+const VALUE: usize = 9;
+const ESCAPE: usize = 10;
+const NUMBER: usize = 11;
+const CONTROL: usize = 12;
+const KEY: usize = 13;
+const SURROGATE: usize = 14;
+const TRAILING: usize = 15;
+const END_HEX: usize = 16;
+
+struct Cursor { at: usize, problem: usize, place: usize }
+
+fn cursor(at: usize) -> Cursor { Cursor { at: at, problem: 0, place: 0 } }
+
+fn fail(c: &mut Cursor, problem: usize) -> bool {
+    c.problem = problem;
+    c.place = c.at;
+    false
+}
+
+// A problem with the next byte, which is not consumed yet.
+fn fail_next(c: &mut Cursor, s: &[u8], problem: usize) -> bool {
+    c.problem = problem;
+    c.place = if c.at < s.len() { c.at+1 } else { s.len() };
+    false
+}
+
+fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+// The next byte, or 0 at the end. A zero byte is no JSON.
+fn peek(c: &Cursor, s: &[u8]) -> u8 { if c.at < s.len() { s[c.at] } else { 0u8 } }
+
+fn skip(c: &mut Cursor, s: &[u8]) -> u8 {
+    while c.at < s.len() && is_space(s[c.at]) decreases s.len()-c.at { c.at += 1; }
+    peek(&c,&s)
+}
+
+fn digit(c: &Cursor, s: &[u8]) -> bool { cert_text::is_digit(peek(&c,&s)) }
+
+fn digits(c: &mut Cursor, s: &[u8]) { while digit(&c,&s) decreases s.len()-c.at { c.at += 1; } }
+
+fn word(c: &mut Cursor, s: &[u8], rest: &[u8]) -> bool {
+    c.at += 1;
+    for i in 0usize..rest.len() {
+        if c.at == s.len() { return fail(&mut c,END_VALUE); }
+        c.at += 1;
+        if s[c.at-1] != rest[i] { return fail(&mut c,IDENT); }
+    }
+    true
+}
+
+fn exponent(c: &mut Cursor, s: &[u8]) -> bool {
+    c.at += 1;
+    if peek(&c,&s) == 43 || peek(&c,&s) == 45 { c.at += 1; }
+    let there = digit(&c,&s);
+    if c.at < s.len() { c.at += 1; }
+    if !there { return fail(&mut c,NUMBER); }
+    digits(&mut c,&s);
+    true
+}
+
+fn numeral(c: &mut Cursor, s: &[u8]) -> bool {
+    if peek(&c,&s) == 45 { c.at += 1; }
+    let b = peek(&c,&s);
+    if c.at < s.len() { c.at += 1; }
+    if !cert_text::is_digit(b) { return fail(&mut c,NUMBER); }
+    if b == 48 && digit(&c,&s) { return fail_next(&mut c,&s,NUMBER); }
+    digits(&mut c,&s);
+    if peek(&c,&s) == 46 {
+        c.at += 1;
+        if !digit(&c,&s) { return fail_next(&mut c,&s,NUMBER); }
+        digits(&mut c,&s);
+    }
+    if peek(&c,&s) == 101 || peek(&c,&s) == 69 { return exponent(&mut c,&s); }
+    true
+}
+
+// The value of a hexadecimal digit, or 16.
+fn nibble(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b-48) as u32; }
+    if b >= 97 && b <= 102 { return (b-87) as u32; }
+    if b >= 65 && b <= 70 { return (b-55) as u32; }
+    16
+}
+
+fn four(s: &[u8], at: usize) -> u32 { (nibble(s[at]) << 12)+(nibble(s[at+1]) << 8)+(nibble(s[at+2]) << 4)+nibble(s[at+3]) }
+
+fn escape(c: &mut Cursor, s: &[u8]) -> bool {
+    c.at += 1;
+    if c.at == s.len() { return fail(&mut c,END_STRING); }
+    let b = s[c.at];
+    c.at += 1;
+    if b == 117 {
+        if s.len()-c.at < 4 { c.at = s.len(); return fail(&mut c,END_STRING); }
+        let mut good = true;
+        for i in 0usize..4 { if nibble(s[c.at+i]) == 16 { good = false; } }
+        c.at += 4;
+        if !good { return fail(&mut c,ESCAPE); }
+        return true;
+    }
+    if b == 34 || b == 92 || b == 47 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116 { return true; }
+    fail(&mut c,ESCAPE)
+}
+
+// Pass the string that starts here. Halves of surrogate pairs are accepted:
+// they are a fault of the characters, which `string` reports.
+fn quoted(c: &mut Cursor, s: &[u8]) -> bool {
+    c.at += 1;
+    while c.at < s.len() {
+        let b = s[c.at];
+        if b == 34 { c.at += 1; return true; }
+        if b < 32 { return fail(&mut c,CONTROL); }
+        if b == 92 { if !escape(&mut c,&s) { return false; } }
+        else { c.at += 1; }
+    }
+    fail(&mut c,END_STRING)
+}
+
+fn scalar(c: &mut Cursor, s: &[u8], b: u8) -> bool {
+    if b == 110 { return word(&mut c,&s,b"ull"); }
+    if b == 116 { return word(&mut c,&s,b"rue"); }
+    if b == 102 { return word(&mut c,&s,b"alse"); }
+    if b == 34 { return quoted(&mut c,&s); }
+    if b == 45 || cert_text::is_digit(b) { return numeral(&mut c,&s); }
+    fail_next(&mut c,&s,VALUE)
+}
+
+fn key(c: &mut Cursor, s: &[u8]) -> bool {
+    let b = skip(&mut c,&s);
+    if c.at == s.len() { return fail_next(&mut c,&s,END_OBJECT); }
+    if b != 34 { return fail_next(&mut c,&s,KEY); }
+    if !quoted(&mut c,&s) { return false; }
+    let next = skip(&mut c,&s);
+    if c.at == s.len() { return fail_next(&mut c,&s,END_OBJECT); }
+    if next != 58 { return fail_next(&mut c,&s,COLON); }
+    c.at += 1;
+    true
+}
+
+// Close lists and objects up to the next member. `comma` tells that a member
+// came before. False at the end of the value and at a fault.
+fn advance(c: &mut Cursor, s: &[u8], open: &mut Vec<u8>, after: bool) -> bool {
+    let mut comma = after;
+    while open.len() > 0 {
+        let frame = open[open.len()-1];
+        let b = skip(&mut c,&s);
+        if c.at == s.len() { return fail_next(&mut c,&s,if frame == 91 { END_LIST } else { END_OBJECT }); }
+        if b == frame+2 {
+            c.at += 1;
+            let last = open.len()-1;
+            let gone = vec_remove(&mut open,last);
+            comma = true;
+        } else {
+            if comma && b != 44 { return fail_next(&mut c,&s,if frame == 91 { LIST_COMMA } else { OBJECT_COMMA }); }
+            if comma { c.at += 1; }
+            if frame == 91 { return true; }
+            return key(&mut c,&s);
+        }
+    }
+    false
+}
+
+fn value(c: &mut Cursor, s: &[u8]) uses alloc {
+    let mut open: Vec<u8> = vec_new();
+    let mut more = true;
+    while more {
+        let b = skip(&mut c,&s);
+        if c.at == s.len() { let _end = fail_next(&mut c,&s,END_VALUE); return; }
+        let nested = b == 91 || b == 123;
+        if nested { byte(&mut open,b); c.at += 1; }
+        else if !scalar(&mut c,&s,b) { return; }
+        more = advance(&mut c,&s,&mut open,!nested);
+    }
+}
+
+fn put_place(out: &mut Vec<u8>, s: &[u8], base: usize, at: usize) uses alloc {
+    let mut line = 1u64;
+    let mut start = base;
+    let mut i = base;
+    while i < at decreases at-i { if s[i] == 10 { line += 1; start = i+1; } i += 1; }
+    put(&mut out,b" at line ");
+    number(&mut out,line);
+    put(&mut out,b" column ");
+    number(&mut out,(at-start) as u64);
+}
+
+fn report(problem: &mut Vec<u8>, s: &[u8], base: usize, c: &Cursor) -> bool uses alloc {
+    if c.problem == 0 { return true; }
+    let words = cert_text::line(&MESSAGES,c.problem);
+    put(&mut problem,&words);
+    put_place(&mut problem,&s,base,c.place);
+    false
+}
+
+pub fn check(s: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut c = cursor(0);
+    value(&mut c,&s);
+    if c.problem == 0 {
+        let _next = skip(&mut c,&s);
+        if c.at < s.len() { let _more = fail_next(&mut c,&s,TRAILING); }
+    }
+    report(&mut problem,&s,0,&c)
+}
+
+fn trimmed(s: &[u8], from: usize, to: usize) -> Span {
+    let mut start = from;
+    let mut end = to;
+    while start < end && is_space(s[start]) decreases end-start { start += 1; }
+    while end > start && is_space(s[end-1]) decreases end-start { end -= 1; }
+    Span { start: start, end: end }
+}
+
+pub fn whole(s: &[u8]) -> Span { trimmed(&s,0,s.len()) }
+
+pub fn first(s: &[u8], v: Span) -> u8 { s[v.start] }
+
+pub fn size(v: Span) -> usize { v.end-v.start }
+
+// Cut at the marks that stand outside strings and nested values.
+fn split(s: &[u8], v: Span, mark: u8, out: &mut Vec<usize>) uses alloc {
+    let mut start = v.start;
+    let mut depth = 0usize;
+    let mut inside = false;
+    let mut i = v.start;
+    while i < v.end {
+        let b = s[i];
+        i += 1;
+        if inside {
+            if b == 92 { i += 1; } else if b == 34 { inside = false; }
+        } else if b == 34 { inside = true; }
+        else if b == 91 || b == 123 { depth += 1; }
+        else if b == 93 || b == 125 { depth -= 1; }
+        else if b == mark && depth == 0 {
+            push(&mut out,trimmed(&s,start,i-1));
+            start = i;
+        }
+    }
+    push(&mut out,trimmed(&s,start,v.end));
+}
+
+pub fn push(list: &mut Vec<usize>, v: Span) uses alloc {
+    cert_text::cell(&mut list,v.start);
+    cert_text::cell(&mut list,v.end);
+}
+
+pub fn length(list: &[usize]) -> usize { list.len()/2 }
+
+pub fn nth(list: &[usize], i: usize) -> Span { Span { start: list[2*i], end: list[2*i+1] } }
+
+pub fn members(s: &[u8], v: Span, out: &mut Vec<usize>) uses alloc {
+    let inner = trimmed(&s,v.start+1,v.end-1);
+    if inner.start < inner.end { split(&s,inner,44,&mut out); }
+}
+
+// The value of the escape after a backslash. A pair of halves is one character.
+fn escaped(c: &mut Cursor, s: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let b = s[c.at];
+    c.at += 1;
+    if b != 117 {
+        let plain = if b == 98 { 8u8 } else if b == 102 { 12u8 } else if b == 110 { 10u8 } else if b == 114 { 13u8 }
+            else if b == 116 { 9u8 } else { b };
+        byte(&mut out,plain);
+        return true;
+    }
+    let a = four(&s,c.at);
+    c.at += 4;
+    if a >= 0xdc00 && a <= 0xdfff { return fail(&mut c,SURROGATE); }
+    if a < 0xd800 || a > 0xdfff { cert_text::put_scalar(&mut out,a); return true; }
+    c.at += 1;
+    if s[c.at-1] != 92 { return fail(&mut c,END_HEX); }
+    c.at += 1;
+    if s[c.at-1] != 117 { return fail(&mut c,END_HEX); }
+    let low = four(&s,c.at);
+    c.at += 4;
+    if low < 0xdc00 || low > 0xdfff { return fail(&mut c,SURROGATE); }
+    cert_text::put_scalar(&mut out,((a-0xd800) << 10)+(low-0xdc00)+0x10000);
+    true
+}
+
+pub fn string(s: &[u8], base: usize, v: Span, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut c = cursor(v.start+1);
+    let mut start = c.at;
+    while c.at < v.end-1 {
+        if s[c.at] == 92 {
+            put(&mut out,&s[start..c.at]);
+            c.at += 1;
+            if !escaped(&mut c,&s,&mut out) { return report(&mut problem,&s,base,&c); }
+            start = c.at;
+        } else { c.at += 1; }
+    }
+    put(&mut out,&s[start..v.end-1]);
+    true
+}
+
+// The first name, in the order of the entries, that repeats an earlier one.
+// Without one the answer is the number of names.
+fn repeated(names: &cert_text::List) -> usize uses alloc {
+    let n = cert_text::entries(&names);
+    if n < 2 { return n; }
+    let ranks = cert_text::order(&names);
+    let mut found = n;
+    let mut last = cert_text::entry(&names,ranks[0]);
+    for i in 1usize..n {
+        // Equal names stay in the order of their entries.
+        if cert_text::compare_entry(&names,ranks[i],&last) == 0 { if ranks[i] < found { found = ranks[i]; } }
+        else { let next = cert_text::entry(&names,ranks[i]); cert_text::reset(&mut last,&next); }
+    }
+    found
+}
+
+pub fn fields(s: &[u8], v: Span, problem: &mut Vec<u8>) -> Fields uses alloc {
+    let names = cert_text::list();
+    let mut f = Fields { names: names, values: vec_new() };
+    let mut entries: Vec<usize> = vec_new();
+    members(&s,v,&mut entries);
+    let mut fault: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < length(&entries) && fault.len() == 0 {
+        let mut parts: Vec<usize> = vec_new();
+        split(&s,nth(&entries,i),58,&mut parts);
+        let mut name: Vec<u8> = vec_new();
+        let name_at = nth(&parts,0);
+        let good = string(&s,name_at.start,name_at,&mut name,&mut fault);
+        if good {
+            cert_text::push(&mut f.names,&name);
+            push(&mut f.values,nth(&parts,1));
+        }
+        i += 1;
+    }
+    let again = repeated(&f.names);
+    if again < length(&f.values) {
+        let name = cert_text::entry(&f.names,again);
+        let words = cert_text::fill(b"repeated key `{}`",&name,b"",b"");
+        put(&mut problem,&words);
+    } else { put(&mut problem,&fault); }
+    f
+}
+
+/// The number of a field, or the number of fields.
+pub fn find(f: &Fields, name: &[u8]) -> usize {
+    let n = length(&f.values);
+    for i in 0usize..n { if cert_text::compare_entry(&f.names,i,&name) == 0 { return i; } }
+    n
+}
+
+// A number as the original reader shows it: an integer below 2^64, or the
+// nearest binary64.
+fn put_number(out: &mut Vec<u8>, s: &[u8], v: Span, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_json::any(&s[v.start..v.end],&mut d,&mut problem);
+    if n == cert_value::NONE { return false; }
+    let mut shown: Vec<u8> = vec_new();
+    if cert_value::kind(&d,n) == cert_value::INTEGER { cert_text::signed(&mut shown,cert_value::value(&d,n)); }
+    else { let words = cert_value::text(&d,n); put(&mut shown,&words); }
+    let mut whole = true;
+    for i in 0usize..shown.len() { if shown[i] == 46 || shown[i] == 101 { whole = false; } }
+    if whole { put(&mut out,b"integer `"); } else { put(&mut out,b"floating point `"); }
+    put(&mut out,&shown);
+    byte(&mut out,96);
+    true
+}
+
+// Text between double quotes, where an apostrophe needs no backslash.
+fn put_debug(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    byte(&mut out,34);
+    let mut start = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] != 39 { continue; }
+        cert_text::put_escaped(&mut out,&words[start..i]);
+        byte(&mut out,39);
+        start = i+1;
+    }
+    cert_text::put_escaped(&mut out,&words[start..words.len()]);
+    byte(&mut out,34);
+}
+
+pub fn mistyped(s: &[u8], base: usize, v: Span, expected: &[u8], problem: &mut Vec<u8>) uses alloc {
+    let b = first(&s,v);
+    // A list or an object is refused before it is read.
+    let mut at = v.end;
+    let mut found: Vec<u8> = vec_new();
+    if b == 91 { put(&mut found,b"sequence"); at = v.start; }
+    else if b == 123 { put(&mut found,b"map"); at = v.start; }
+    else if b == 110 { put(&mut found,b"null"); }
+    else if b == 116 { put(&mut found,b"boolean `true`"); }
+    else if b == 102 { put(&mut found,b"boolean `false`"); }
+    else if b == 34 {
+        let mut words: Vec<u8> = vec_new();
+        if !string(&s,base,v,&mut words,&mut problem) { return; }
+        put(&mut found,b"string ");
+        put_debug(&mut found,&words);
+    } else if !put_number(&mut found,&s,v,&mut problem) { return; }
+    let words = cert_text::fill(b"invalid type: {}, expected {}",&found,&expected,b"");
+    put(&mut problem,&words);
+    put_place(&mut problem,&s,base,at);
+}

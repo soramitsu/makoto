@@ -1,0 +1,135 @@
+use cmd_value::Value;
+use ml_buffer::Buffer;
+
+/// The type of a column.
+#[derive(Copy)]
+pub enum Type {
+    Bool,
+    U8,
+    U16,
+    U32,
+    I8,
+    I16,
+    I32,
+}
+
+/// Labeled observations. A row has `inputs` values in `rows` and `outputs` values in `labels`,
+/// and a boolean is 0 or 1.
+pub struct Table {
+    pub count: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub rows: Vec<i64>,
+    pub labels: Vec<i64>,
+    /// The types of the inputs, then the one type of all outputs.
+    pub types: Vec<Type>,
+    /// Whether the file names the types, so that they are not inferred from the values.
+    pub declared_inputs: bool,
+    pub declared_output: bool,
+}
+
+/// The type of the outputs. Only a table that `decode` did not make can lack one.
+pub fn output(t: &Table) -> Type
+    ensures t.types.len() == 0 ==> result == Type::Bool;
+
+example output(
+    Table {
+        count: 0,
+        inputs: 0,
+        outputs: 0,
+        rows: [],
+        labels: [],
+        types: [],
+        declared_inputs: false,
+        declared_output: false,
+    },
+) == Type::Bool;
+example output(
+    Table {
+        count: 0,
+        inputs: 0,
+        outputs: 0,
+        rows: [],
+        labels: [],
+        types: [],
+        declared_inputs: false,
+        declared_output: false,
+    },
+) != Type::U8;
+
+pub fn least(t: Type) -> i64
+    ensures result <= 0;
+
+example least(Type::I8) == -128;
+example least(Type::I8) != 1;
+
+pub fn greatest(t: Type) -> i64
+    ensures result >= 1;
+
+example greatest(Type::U32) == 4294967295;
+example greatest(Type::Bool) != 0;
+
+/// Append the name of the type.
+pub fn put_type(t: Type, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_type(
+    Type::U8,
+    Buffer { data: [], full: false } => Buffer { data: [117, 56], full: false },
+);
+example put_type(
+    Type::U8,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Read the text of a file for `--examples`. A refusal appends its reason to `why`, in the words
+/// of the learner written in Rust. `why` is full when a reservation was refused.
+pub fn decode(s: &[u8], why: &mut Buffer) -> Option<Table>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len();
+
+example decode("", Buffer { data: [], full: true } => Buffer { data: [], full: true }) == None;
+example decode(
+    "[",
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids None;
+
+/// Whether the table has integers that are quoted or need more than 32 bits, or declares a type
+/// that does. Such a table goes to exact learning.
+pub fn needs_exact(s: &[u8]) -> bool
+    uses alloc
+    ensures s.len() == 0 ==> !result;
+
+example needs_exact("[[1,4294967296]]") == true;
+example needs_exact("") != true;
+
+/// Append the message of `serde` for the value at node `k` of the text `s`, which should be of
+/// the kind `expected`. The value starts at `at`.
+pub fn wrong(s: &[u8], v: &Value, k: usize, at: usize, expected: &[u8], why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len();
+
+example wrong(
+    "",
+    Value { bytes: [], nodes: [] },
+    0,
+    0,
+    "a string",
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example wrong(
+    "",
+    Value { bytes: [], nodes: [] },
+    0,
+    0,
+    "a string",
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// Where the entry `i` of the list that starts at `from` starts.
+pub fn entry_at(s: &[u8], from: usize, i: usize) -> usize
+    ensures i == 0 && from < s.len() ==> result > from;
+
+example entry_at("[1", 0, 0) == 1;
+example entry_at("[1", 0, 0) forbids 0;

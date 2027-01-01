@@ -1,0 +1,105 @@
+use ml_error::Error;
+use ml_survival_band::Scale;
+use ml_survival_sample::Sample;
+
+/// The survival by Kaplan and Meier and the cumulative hazard by Nelson and Aalen.
+///
+/// At each distinct time let `n` be the weight under observation and `d` that of the events. The
+/// survival is the product of `1 - d / n` over the times up to `t`, and the cumulative hazard is the
+/// sum of `d / n`. Their variances are in `ml_survival_spread`. The survival, the hazard and their
+/// standard errors are rounded once from pairs of numbers.
+///
+/// The curve stands for the probability only if being cut off says nothing about the time of the
+/// event, and entering late neither.
+
+#[derive(Copy)]
+pub struct CurveOptions {
+    /// The confidence at each time by itself, above 0 and below 1. A band that holds for all
+    /// times together would be wider.
+    pub level: f64,
+    /// `LogLog` keeps close to its level in small samples for which the others do not.
+    pub scale: Scale,
+    /// Whether a row is one observation whatever its weight, as for weights that make up for how
+    /// the sample was drawn. Otherwise a weight counts equal observations. This changes the
+    /// standard errors and what follows from them. See `ml_survival_spread`.
+    pub robust: bool,
+}
+
+/// The level 0.95, `LogLog`, and weights that are counts.
+pub fn curve_options() -> CurveOptions;
+
+/// A curve with a row for each distinct time at which an observation ended, with or without the
+/// event. Between two rows it is constant, and it includes the step at its time. Before the
+/// first row the survival is 1 and the hazard 0.
+pub struct Curve {
+    pub times: Vec<f64>,
+    /// The weight under observation at the time, the events there included.
+    pub at_risk: Vec<f64>,
+    pub events: Vec<f64>,
+    /// The weight that was cut off at the time.
+    pub cut: Vec<f64>,
+    pub survival: Vec<f64>,
+    /// The standard error of the survival, `S e`. It is a NaN, and so are the ends of the
+    /// interval, where the survival is 0: the formula has no value there.
+    pub error: Vec<f64>,
+    pub low: Vec<f64>,
+    pub high: Vec<f64>,
+    pub hazard: Vec<f64>,
+    pub hazard_error: Vec<f64>,
+    /// `H -+ z f` for the standard error `f` of the hazard `H`, cut at 0, for the scale `Plain`,
+    /// and `H exp(-+ z f / H)` for the others.
+    pub hazard_low: Vec<f64>,
+    pub hazard_high: Vec<f64>,
+    pub level: f64,
+    /// As in the options.
+    pub robust: bool,
+    /// The number of rows of positive weight.
+    pub observations: usize,
+    /// Whether the survival fell to 0 while others were still to enter or to end. Then a few early
+    /// observations decide the whole curve. This can happen only with late entry.
+    pub emptied: bool,
+}
+
+/// All lists of `c` have a number for each time.
+pub spec fn lined(c: Curve) -> bool {
+    c.at_risk.len() == c.times.len()
+        && c.events.len() == c.times.len()
+        && c.cut.len() == c.times.len()
+        && c.survival.len() == c.times.len()
+        && c.error.len() == c.times.len()
+        && c.low.len() == c.times.len()
+        && c.high.len() == c.times.len()
+        && c.hazard.len() == c.times.len()
+        && c.hazard_error.len() == c.times.len()
+        && c.hazard_low.len() == c.times.len()
+        && c.hazard_high.len() == c.times.len()
+}
+
+pub fn is_lined(c: &Curve) -> bool
+    ensures result == lined(c);
+
+/// The curve of a sample. `Error::Domain` also for a level that is not between 0 and 1.
+pub fn curve(s: &Sample, o: CurveOptions) -> Result<Curve, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => lined(c),
+        Err(_) => true,
+    };
+
+/// A curve for each code below `levels`, from the rows with that code. `Error::Shape` when there is
+/// not one code for each row, and `Error::Domain` for a code beyond the levels or a level without a
+/// row of positive weight.
+pub fn curves(s: &Sample, codes: &[usize], levels: usize, o: CurveOptions) -> Result<
+    Vec<Curve>,
+    Error,
+>
+    uses alloc;
+
+/// The survival at each `x` of `at`: 1 before the first row, and a NaN after the last one unless
+/// the survival is 0 by then, because nothing is known there.
+pub fn survival_at(c: &Curve, at: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == at.len(),
+        Err(_) => true,
+    };

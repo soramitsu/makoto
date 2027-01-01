@@ -1,0 +1,786 @@
+use learn_case_text::{edges, graph, row, weights};
+use learn_failure::{cloned, made, put};
+use learn_feature_graph::{Graph, MAX_CHANNELS};
+use learn_graph_layer::MAX_HOPS;
+use learn_hidden_graph::{Layer, MultiNetwork, Network, Scope};
+use learn_hidden_graph_fit::{fit, fit_multi};
+use learn_hidden_readout::MAX_WIDTH;
+use learn_matrix::equal;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    fits_two_independently_clipped_channels_from_root_labels(&mut r)?;
+    signed_matrices_mix_previous_and_incoming_vectors_synchronously(&mut r)?;
+    clipping_before_matrix_multiplication_would_lose_large_cancellations(&mut r)?;
+    all_four_channels_contribute_to_the_learned_signed_readout(&mut r)?;
+    eight_hops_recover_both_distances_from_one_scalar_channel(&mut r)?;
+    refinement_learns_an_off_diagonal_connection_before_clipping(&mut r)?;
+    dimensions_weights_biases_and_graph_indices_are_checked(&mut r)?;
+    wide_inputs_use_channels_outside_the_initial_projections_and_refit_all_rows(&mut r)?;
+    shared_heads_read_vertices_and_root_in_order(&mut r)?;
+    fits_joint_two_round_readouts_with_variable_vertex_counts(&mut r)?;
+    multi_output_rejects_malformed_labels_and_invalid_heads(&mut r)?;
+    documentation_example(&mut r)
+}
+
+/// A graph of three vertices in a line. The first vertex and both edges have two features.
+fn chain(source: [u8; 2], first: [u8; 2], last: [u8; 2]) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, cloned(&source)?)?;
+    let middle: [u8; 2] = [1, 2];
+    put(&mut nodes, cloned(&middle)?)?;
+    let end: [u8; 2] = [4, 2];
+    put(&mut nodes, cloned(&end)?)?;
+    let mut features: Vec<Vec<u8>> = vec_new();
+    put(&mut features, cloned(&first)?)?;
+    put(&mut features, cloned(&last)?)?;
+    Ok(Graph { nodes: nodes, edges: edges("0 1; 1 2")?, edge_features: features, root: 2 })
+}
+
+fn layer(own: &[u8], incoming: &[u8], bias: &[u8]) -> Result<Layer, Failure>
+    uses alloc
+{
+    let values = weights(&bias)?;
+    let mut biases: Vec<i32> = vec_new();
+    if values.len() > 0 {
+        biases = cloned(&values[0])?;
+    }
+    Ok(Layer { own: weights(&own)?, incoming: weights(&incoming)?, bias: biases })
+}
+
+fn difference() -> Result<Network, Failure>
+    uses alloc
+{
+    let mut layers: Vec<Layer> = vec_new();
+    put(&mut layers, layer("0 0; 0 0", "1 0; 0 1", "0 0")?)?;
+    put(&mut layers, layer("0 0; 0 0", "1 0; 0 1", "0 0")?)?;
+    let head: [i32; 2] = [1, -1];
+    Ok(
+        Network {
+            node_weights: weights("1 0; 0 1")?,
+            edge_weights: weights("1 0; 0 1")?,
+            layers: layers,
+            readout: cloned(&head)?,
+            bias: 0,
+        },
+    )
+}
+
+fn gives(net: &Network, g: &Graph, y: u8) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g)? {
+        Some(v) => Ok(v == y),
+        None => Ok(false),
+    }
+}
+
+/// `gives` for one of the networks of a fit.
+fn gives_at(nets: &[Network], i: usize, g: &Graph, y: u8) -> Result<bool, Failure>
+    uses alloc
+{
+    if i < nets.len() { gives(&nets[i], &g, y) } else { Ok(false) }
+}
+
+fn refuses(net: &Network, g: &Graph) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g)? {
+        Some(v) => Ok(false),
+        None => Ok(true),
+    }
+}
+
+fn same_models(a: &[Network], b: &[Network]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if !a[i].same(&b[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn fits_two_independently_clipped_channels_from_root_labels(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, chain([0, 0], [0, 0], [0, 0])?)?;
+    put(&mut graphs, chain([3, 1], [0, 0], [0, 0])?)?;
+    put(&mut graphs, chain([3, 0], [0, 0], [0, 0])?)?;
+    put(&mut graphs, chain([0, 10], [5, 0], [0, 0])?)?;
+    put(&mut graphs, chain([1, 12], [3, 0], [10, 0])?)?;
+    put(&mut graphs, chain([250, 130], [30, 10], [15, 15])?)?;
+    put(&mut graphs, chain([230, 110], [30, 10], [15, 15])?)?;
+    put(&mut graphs, chain([17, 230], [100, 10], [13, 105])?)?;
+    let labels: [i64; 8] = [0, 2, 3, 0, 2, 100, 120, 0];
+    let models = fit(&graphs, &labels, 2, 2, MAX_HOPS, 2)?;
+    r.expect("two depths", models.len() == 2);
+    if models.len() != 2 {
+        return Ok(());
+    }
+    let wanted = difference()?;
+    r.expect("the difference of two channels", models[1].same(&wanted));
+    let again = fit(&graphs, &labels, 2, 2, 2, 2)?;
+    r.expect("a deeper limit changes nothing", same_models(&models, &again));
+    for i in 0..graphs.len() {
+        if i < 8 && i < graphs.len() {
+            r.expect("a training label", gives(&wanted, &graphs[i], labels[i] as% u8)?);
+        }
+    }
+    // A negative difference at the intermediate vertex becomes positive.
+    let holdout = chain([4, 40], [1, 7], [60, 12])?;
+    r.expect("an unseen chain", gives_at(&models, 1, &holdout, 6)?);
+    for width in 3..MAX_WIDTH + 1 {
+        let wider = fit(&graphs, &labels, 2, 2, 2, width)?;
+        r.expect("two depths of a wider network", wider.len() == 2);
+        if wider.len() == 2 {
+            r.expect("a wider readout", wider[1].readout.len() == width);
+            r.expect("an unseen chain of a wider network", gives(&wider[1], &holdout, 6)?);
+        }
+    }
+    Ok(())
+}
+
+fn signed_matrices_mix_previous_and_incoming_vectors_synchronously(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let g = graph("7 3; 2 8", "0 1; 0 1; 1 0; 1 1", "5 7; 0 40; 1 2; 3 4", 1)?;
+    let mut net = difference()?;
+    net.node_weights = weights("2 -1; 1 1")?;
+    net.edge_weights = weights("1 -1; 1 0")?;
+    if net.layers.len() > 0 {
+        net.layers[0] = layer("0 1; 1 0", "-1 1; 1 0", "3 -4")?;
+    }
+    // Starting states [11,10] and [0,10]. Receiver 0 gets [0,11],
+    // receiver 1 gets [9,15] + [0,10] + [0,13]. First updates are
+    // [24,7] and [42,5]. The second sum at 1 is [22,12]+[0,7]+[41,8].
+    r.expect("two rounds", gives(&net, &g, 36)?);
+    let reversed = graph("7 3; 2 8", "1 1; 1 0; 0 1; 0 1", "3 4; 1 2; 0 40; 5 7", 1)?;
+    r.expect("two rounds with the edges reversed", gives(&net, &reversed, 36)?);
+    net.bias = 240;
+    r.expect("a clipped output", gives(&net, &reversed, 255)?);
+    let bare = graph("7 3; 2 8", "", "", 1)?;
+    r.expect("a graph without edges", gives(&net, &bare, 240)?);
+    Ok(())
+}
+
+fn clipping_before_matrix_multiplication_would_lose_large_cancellations(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut links: Vec<[usize; 2]> = vec_new();
+    for j in 0..4096usize {
+        put(&mut links, [if j == 0 { 1 } else { 0 }, 0])?;
+    }
+    let mut g = graph("255 255; 255 252", "", "", 0)?;
+    g.edges = links;
+    let mut net = difference()?;
+    net.edge_weights = weights(";;")?;
+    let mut layers: Vec<Layer> = vec_new();
+    put(&mut layers, layer("0 0; 0 0", "2 -2; 0 0", "0 0")?)?;
+    net.layers = layers;
+    r.expect("a small difference of large sums", gives(&net, &g, 6)?);
+    Ok(())
+}
+
+/// One vertex with four features and an edge to itself.
+fn point(x: [u8; 4]) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, cloned(&x)?)?;
+    Ok(Graph { nodes: nodes, edges: edges("0 0")?, edge_features: vec_new(), root: 0 })
+}
+
+fn all_four_channels_contribute_to_the_learned_signed_readout(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows: [[u8; 4]; 8] = [
+        [0, 0, 0, 0],
+        [1, 0, 0, 0],
+        [0, 1, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 1],
+        [15, 3, 2, 4],
+        [0, 255, 1, 3],
+        [13, 7, 255, 2],
+    ];
+    let labels: [i64; 8] = [13, 14, 12, 15, 11, 21, 0, 255];
+    let mut graphs: Vec<Graph> = vec_new();
+    for i in 0..8usize {
+        put(&mut graphs, point(rows[i])?)?;
+    }
+    let models = fit(&graphs, &labels, 4, 0, 1, 4)?;
+    r.expect("a network of width four", models.len() > 0);
+    if models.len() > 0 {
+        let wanted: [i32; 4] = [1, -1, 2, -2];
+        r.expect("the readout of four channels", equal(&models[0].readout, &wanted));
+        r.expect("the bias of the readout", models[0].bias == 13);
+        let unseen = point([4, 2, 12, 1])?;
+        r.expect("an unseen vertex", gives_at(&models, 0, &unseen, 37)?);
+    }
+    Ok(())
+}
+
+/// 1024 vertices. The first nine are a line, and each of the others has an edge to itself.
+fn distant(x: u8, y: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    let mut links: Vec<[usize; 2]> = vec_new();
+    for i in 0..1024usize {
+        put(&mut nodes, made(1, if i == 0 { x } else if i == 1 { y } else { 0u8 })?)?;
+        if i < 8 {
+            put(&mut links, [i, i +% 1])?;
+        } else if i > 8 {
+            put(&mut links, [i, i])?;
+        }
+    }
+    Ok(Graph { nodes: nodes, edges: links, edge_features: vec_new(), root: 8 })
+}
+
+fn eight_hops_recover_both_distances_from_one_scalar_channel(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, distant(0, 0)?)?;
+    put(&mut graphs, distant(12, 0)?)?;
+    put(&mut graphs, distant(12, 4)?)?;
+    put(&mut graphs, distant(0, 5)?)?;
+    put(&mut graphs, distant(1, 1)?)?;
+    put(&mut graphs, distant(200, 250)?)?;
+    let labels: [i64; 6] = [0, 12, 16, 5, 2, 255];
+    let models = fit(&graphs, &labels, 1, 0, 8, 2)?;
+    r.expect("eight depths", models.len() == MAX_HOPS);
+    if models.len() < 8 {
+        return Ok(());
+    }
+    let wanted: [i32; 2] = [1, 1];
+    r.expect("the sum of both channels", equal(&models[7].readout, &wanted));
+    let mut kept = false;
+    if models[7].layers.len() > 5 {
+        kept = cell(&models[7].layers[5].own, 1, 0) == 1;
+    }
+    r.expect("the nearer value moves to the second channel", kept);
+    let mut unseen = distant(19, 71)?;
+    for i in 0..unseen.edges.len() {
+        put(&mut unseen.edge_features, vec_new())?;
+    }
+    r.expect("both values", gives_at(&models, 7, &unseen, 90)?);
+    Ok(())
+}
+
+/// Entry `[i][j]`, and a number that no weight has if there is none.
+fn cell(m: &[Vec<i32>], i: usize, j: usize) -> i32 {
+    if i < m.len() {
+        if j < m[i].len() {
+            return m[i][j];
+        }
+    }
+    1000
+}
+
+fn meeting(a: u8, b: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let first: [u8; 2] = [a, 0];
+    let second: [u8; 2] = [0, b];
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, cloned(&first)?)?;
+    put(&mut nodes, cloned(&second)?)?;
+    put(&mut nodes, made(2, 0u8)?)?;
+    Ok(Graph { nodes: nodes, edges: edges("0 2; 1 2")?, edge_features: vec_new(), root: 2 })
+}
+
+fn refinement_learns_an_off_diagonal_connection_before_clipping(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let left: [u8; 6] = [0, 10, 30, 120, 200, 251];
+    let right: [u8; 6] = [0, 10, 80, 170, 235, 255];
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..6usize {
+        for j in 0..6usize {
+            put(&mut graphs, meeting(left[i], right[j])?)?;
+            let rest: u8 = 255 - right[j];
+            put(&mut labels, (if left[i] < rest { left[i] } else { rest }) as i64)?;
+        }
+    }
+    let models = fit(&graphs, &labels, 2, 0, 1, 2)?;
+    r.expect("one depth", models.len() == 1);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    // Saturating a+b before subtracting b produces min(a,255-b).
+    let mut crossed = false;
+    if models[0].layers.len() > 0 {
+        crossed = cell(&models[0].layers[0].incoming, 0, 1) == 1;
+    }
+    r.expect("an off-diagonal weight", crossed);
+    let wanted: [i32; 2] = [1, -1];
+    r.expect("the difference of the channels", equal(&models[0].readout, &wanted));
+    let unseen = meeting(200, 100)?;
+    r.expect("an unseen pair", gives_at(&models, 0, &unseen, 155)?);
+    Ok(())
+}
+
+/// Change part `i` of a network to something that is not valid.
+fn mutate(m: &mut Network, i: u32) -> Result<(), Failure>
+    uses alloc
+{
+    let none: Vec<i32> = vec_new();
+    match i {
+        0 => {
+            m.layers = vec_new();
+        }
+        1 => {
+            for k in 0..7u32 {
+                put(&mut m.layers, layer("0 0; 0 0", "1 0; 0 1", "0 0")?)?;
+            }
+        }
+        2 => {
+            replace(&mut m.layers, 0, layer("0 0; ;", "1 0; 0 1", "0 0")?);
+        }
+        3 => {
+            replace(&mut m.layers, 0, layer("0 0; 0 0", "3 0; 0 1", "0 0")?);
+        }
+        4 => {
+            replace(&mut m.layers, 1, layer("0 0; 0 0", "1 0; 0 1", "-256 0")?);
+        }
+        5 => {
+            m.node_weights = weights("1 0; 0 1 0")?;
+        }
+        6 => {
+            m.edge_weights = weights("-2147483648 0; 0 1")?;
+        }
+        7 => {
+            m.node_weights = vec_new();
+        }
+        8 => {
+            m.edge_weights = vec_new();
+        }
+        9 => {
+            m.readout = none;
+        }
+        10 => {
+            let large: [i32; 2] = [1, 2147483647];
+            m.readout = cloned(&large)?;
+        }
+        _ => {
+            m.bias = 256;
+        }
+    }
+    Ok(())
+}
+
+fn replace(layers: &mut [Layer], i: usize, l: Layer) {
+    if i < layers.len() {
+        layers[i] = l;
+    }
+}
+
+/// Whether the fit of one graph is refused.
+fn unfit(g: &Graph, labels: &[i64], n: usize, e: usize, h: usize, w: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, g.copied()?)?;
+    match fit(&graphs, &labels, n, e, h, w) {
+        Ok(_) => Ok(false),
+        Err(_) => Ok(true),
+    }
+}
+
+fn bad_graph(r: &mut Report, net: &Network, g: &Graph) -> Result<(), Failure>
+    uses io, alloc
+{
+    let zero: [i64; 1] = [0];
+    r.expect("a malformed graph", refuses(&net, &g)?);
+    r.expect("a fit of a malformed graph", unfit(&g, &zero, 2, 2, 2, 2)?);
+    Ok(())
+}
+
+fn dimensions_weights_biases_and_graph_indices_are_checked(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let g = chain([3, 1], [0, 1], [0, 0])?;
+    let net = difference()?;
+    r.expect("a valid network", net.valid());
+    for i in 0..12u32 {
+        let mut m = difference()?;
+        mutate(&mut m, i)?;
+        r.expect("an invalid network", !m.valid());
+        r.expect("a prediction of an invalid network", refuses(&m, &g)?);
+    }
+    let v1 = graph("3 1; 1 2; 4 2", "0 1; 1 2", "0 1; 0 0", 3)?;
+    bad_graph(&mut r, &net, &v1)?;
+    let v2 = graph("", "0 1; 1 2", "0 1; 0 0", 2)?;
+    bad_graph(&mut r, &net, &v2)?;
+    let v3 = graph("3 1; 1 2; ;", "0 1; 1 2", "0 1; 0 0", 2)?;
+    bad_graph(&mut r, &net, &v3)?;
+    let v4 = graph("3 1; 1 2; 4 2", "0 3; 1 2", "0 1; 0 0", 2)?;
+    bad_graph(&mut r, &net, &v4)?;
+    let v5 = graph("3 1; 1 2; 4 2", "0 1; 1 2", "", 2)?;
+    bad_graph(&mut r, &net, &v5)?;
+    let v6 = graph("3 1; 1 2; 4 2", "0 1; 1 2", "; 0 0", 2)?;
+    bad_graph(&mut r, &net, &v6)?;
+    let mut large = chain([3, 1], [0, 1], [0, 0])?;
+    for i in 0..4094u32 {
+        put(&mut large.nodes, made(2, 0u8)?)?;
+    }
+    bad_graph(&mut r, &net, &large)?;
+    let zero: [i64; 1] = [0];
+    r.expect("width one", unfit(&g, &zero, 2, 2, 1, 1)?);
+    r.expect("width five", unfit(&g, &zero, 2, 2, 1, 5)?);
+    r.expect("nine hops", unfit(&g, &zero, 2, 2, 9, 2)?);
+    r.expect("no hops", unfit(&g, &zero, 2, 2, 0, 2)?);
+    r.expect("no node channels", unfit(&g, &zero, 0, 2, 1, 2)?);
+    r.expect("nine node channels", unfit(&g, &zero, 9, 2, 1, 2)?);
+    r.expect("nine edge channels", unfit(&g, &zero, 2, 9, 1, 2)?);
+    let v7 = row("")?;
+    r.expect("no labels", unfit(&g, &v7, 2, 2, 2, 2)?);
+    let v8 = row("0 0")?;
+    r.expect("two labels", unfit(&g, &v8, 2, 2, 2, 2)?);
+    let v9 = row("-1")?;
+    r.expect("a negative label", unfit(&g, &v9, 2, 2, 2, 2)?);
+    let v10 = row("256")?;
+    r.expect("a label above a byte", unfit(&g, &v10, 2, 2, 2, 2)?);
+    let none: Vec<Graph> = vec_new();
+    let empty: Vec<i64> = vec_new();
+    match fit(&none, &empty, 2, 2, 2, 2) {
+        Ok(_) => r.expect("no graphs", false),
+        Err(_) => r.expect("no graphs", true),
+    }
+    Ok(())
+}
+
+/// A sender with feature 7 and an edge with feature 5. The other ones are zero.
+fn outside(a: u8, b: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut sender = made(MAX_CHANNELS, 0u8)?;
+    if sender.len() > 7 {
+        sender[7] = a;
+    }
+    let mut offset = made(MAX_CHANNELS, 0u8)?;
+    if offset.len() > 5 {
+        offset[5] = b;
+    }
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, sender)?;
+    put(&mut nodes, made(MAX_CHANNELS, 0u8)?)?;
+    let mut features: Vec<Vec<u8>> = vec_new();
+    put(&mut features, offset)?;
+    Ok(Graph { nodes: nodes, edges: edges("0 1")?, edge_features: features, root: 1 })
+}
+
+fn wide_inputs_use_channels_outside_the_initial_projections_and_refit_all_rows(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The first two node and edge coordinates are always zero. A width-two
+    // network must learn to select features outside its identity seed.
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..17u32 {
+        for j in 0..15u32 {
+            put(&mut graphs, outside((i * 9) as% u8, (j * 4) as% u8)?)?;
+            let sum: u32 = i * 9 + j * 8;
+            put(&mut labels, (if sum < 255 { sum } else { 255 }) as i64)?;
+        }
+    }
+    let models = fit(&graphs, &labels, 8, 8, 1, 2)?;
+    r.expect("one depth for wide inputs", models.len() == 1);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    let mut exact = true;
+    for i in 0..graphs.len() {
+        if i < labels.len() && i < graphs.len() {
+            exact = exact && gives_at(&models, 0, &graphs[i], labels[i] as% u8)?;
+        }
+    }
+    r.expect("every row of the wide inputs", exact);
+    let one = outside(25, 57)?;
+    r.expect("an unseen wide input", gives_at(&models, 0, &one, 139)?);
+    let two = outside(223, 39)?;
+    r.expect("an unseen wide input that clips", gives_at(&models, 0, &two, 255)?);
+    Ok(())
+}
+
+fn same_rows(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if a[i].len() != b[i].len() {
+                return false;
+            }
+            for j in 0..a[i].len() {
+                if j < b[i].len() {
+                    if a[i][j] != b[i][j] {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn gives_rows(net: &MultiNetwork, g: &Graph, scope: Scope, wanted: &[Vec<u8>]) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc
+{
+    match net.predict(&g, scope)? {
+        Some(rows) => Ok(same_rows(&rows, &wanted)),
+        None => Ok(false),
+    }
+}
+
+/// `gives_rows` for one of the networks of a fit.
+fn gives_rows_at(
+    nets: &[MultiNetwork],
+    i: usize,
+    g: &Graph,
+    scope: Scope,
+    wanted: &[Vec<u8>],
+) -> Result<bool, Failure>
+    uses alloc
+{
+    if i < nets.len() { gives_rows(&nets[i], &g, scope, &wanted) } else { Ok(false) }
+}
+
+fn shared_heads_read_vertices_and_root_in_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut g = graph(
+        "240 220; 1 2; 4 2",
+        "0 1; 1 2; 1 2; 2 2; 2 0",
+        "30 5; 20 2; 0 0; 1 4; 3 9",
+        2,
+    )?;
+    let mut layers: Vec<Layer> = vec_new();
+    put(&mut layers, layer("0 0; 0 0", "1 0; 0 1", "0 0")?)?;
+    put(&mut layers, layer("0 0; 0 0", "1 0; 0 1", "0 0")?)?;
+    let bias: [i32; 3] = [0, 0, 7];
+    let model = MultiNetwork {
+        node_weights: weights("1 0; 0 1")?,
+        edge_weights: weights("1 0; 0 1")?,
+        layers: layers,
+        readout: weights("1 0; 0 1; 1 -1")?,
+        bias: cloned(&bias)?,
+    };
+    match model.predict(&g, Scope::Nodes)? {
+        Some(rows) => {
+            r.expect("a row for every vertex", rows.len() == 3);
+            for i in 0..rows.len() {
+                if i < rows.len() {
+                    g.root = i;
+                    let mut one: Vec<Vec<u8>> = vec_new();
+                    put(&mut one, cloned(&rows[i])?)?;
+                    r.expect("the root alone", gives_rows(&model, &g, Scope::Root, &one)?);
+                    r.expect("another root", gives_rows(&model, &g, Scope::Nodes, &rows)?);
+                    r.expect("the third head", third(&rows[i]));
+                }
+            }
+            let last = learn_case_text::bytes("255 255 7")?;
+            let mut got: Vec<Vec<u8>> = vec_new();
+            if rows.len() == 3 {
+                put(&mut got, cloned(&rows[2])?)?;
+            }
+            r.expect("the last vertex", same_rows(&got, &last));
+        }
+        None => r.expect("three heads", false),
+    }
+    Ok(())
+}
+
+/// Whether the third of three values is the clipped difference of the others plus 7.
+fn third(row: &[u8]) -> bool {
+    if row.len() != 3 {
+        return false;
+    }
+    let y: i32 = row[0] as i32 - row[1] as i32 + 7;
+    row[2] as i32 == if y < 0 { 0 } else if y > 255 { 255 } else { y }
+}
+
+fn capped(a: u8, b: u8) -> u8 {
+    if a < 255 - b { a + b } else { 255 }
+}
+
+/// Labels of the vertices of `joint`.
+fn joint_rows(a: u8, b: u8, more: bool) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out = learn_case_text::bytes("0 0; 7 1")?;
+    let last: [u8; 2] = [capped(a, 16), capped(b, 3)];
+    put(&mut out, cloned(&last)?)?;
+    if more {
+        put(&mut out, made(2, 0u8)?)?;
+    }
+    Ok(out)
+}
+
+fn joint(r: &mut Report, scope: Scope, root: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..32u32 {
+        let a: u8 = (i * 47 % 256) as% u8;
+        let b: u8 = (i * 13 % 256) as% u8;
+        let mut g = chain([a, b], [7, 1], [9, 2])?;
+        if i % 2 == 1 {
+            let extra: [u8; 2] = [22, 11];
+            put(&mut g.nodes, cloned(&extra)?)?;
+        }
+        put(&mut graphs, g)?;
+        let ys = joint_rows(a, b, i % 2 == 1)?;
+        if root {
+            let mut one: Vec<Vec<u8>> = vec_new();
+            if ys.len() > 2 {
+                put(&mut one, cloned(&ys[2])?)?;
+            }
+            put(&mut labels, one)?;
+        } else {
+            put(&mut labels, ys)?;
+        }
+    }
+    let models = fit_multi(&graphs, &labels, 2, 2, 2, 2, scope)?;
+    r.expect("two depths for joint readouts", models.len() == 2);
+    if models.len() != 2 {
+        return Ok(());
+    }
+    let mut exact = true;
+    for i in 0..graphs.len() {
+        if i < labels.len() && i < graphs.len() {
+            exact = exact && gives_rows_at(&models, 1, &graphs[i], scope, &labels[i])?;
+        }
+    }
+    r.expect("every joint label", exact);
+    let unseen = chain([230, 14], [22, 1], [40, 2])?;
+    let last = if models.len() > 1 { ends(&models[1], &unseen, scope)? } else { false };
+    r.expect("the last row of an unseen graph", last);
+    Ok(())
+}
+
+/// Whether the last row of a prediction is `[255, 17]`.
+fn ends(net: &MultiNetwork, g: &Graph, scope: Scope) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g, scope)? {
+        Some(rows) => {
+            if rows.len() > 0 {
+                return Ok(pair(&rows[rows.len() - 1], 255, 17));
+            }
+        }
+        None => {}
+    }
+    Ok(false)
+}
+
+fn pair(row: &[u8], a: u8, b: u8) -> bool {
+    if row.len() != 2 {
+        return false;
+    }
+    row[0] == a && row[1] == b
+}
+
+fn fits_joint_two_round_readouts_with_variable_vertex_counts(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    joint(&mut r, Scope::Nodes, false)?;
+    joint(&mut r, Scope::Root, true)
+}
+
+fn malformed(r: &mut Report, graphs: &[Graph], text: &[u8]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    put(&mut labels, learn_case_text::bytes(&text)?)?;
+    match fit_multi(&graphs, &labels, 2, 2, 1, 2, Scope::Nodes) {
+        Ok(_) => r.expect("malformed label rows", false),
+        Err(_) => r.expect("malformed label rows", true),
+    }
+    Ok(())
+}
+
+fn multi_output_rejects_malformed_labels_and_invalid_heads(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, chain([1, 2], [2, 3], [3, 4])?)?;
+    malformed(&mut r, &graphs, "")?;
+    malformed(&mut r, &graphs, ";")?;
+    malformed(&mut r, &graphs, "1 1 1 1 1 1 1 1 1")?;
+    malformed(&mut r, &graphs, "1; 1; 2 3")?;
+    let ones = learn_case_text::bytes("1 1 1 1 1 1 1 1")?;
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    put(&mut labels, learn_case_text::bytes("1 1 1 1 1 1 1 1")?)?;
+    let models = fit_multi(&graphs, &labels, 2, 2, 1, 1, Scope::Root)?;
+    r.expect("eight heads", models.len() == 1);
+    if models.len() == 0 || graphs.len() == 0 {
+        return Ok(());
+    }
+    r.expect("eight outputs", gives_rows_at(&models, 0, &graphs[0], Scope::Root, &ones)?);
+    let mut m = models[0].copied()?;
+    m.bias = made(7, 0i32)?;
+    r.expect("a head without a bias", !m.valid());
+    m.bias = made(8, 0i32)?;
+    if m.readout.len() > 7 {
+        m.readout[7] = made(1, 3i32)?;
+    }
+    match m.predict(&graphs[0], Scope::Nodes)? {
+        Some(_) => r.expect("a large readout weight", false),
+        None => r.expect("a large readout weight", true),
+    }
+    Ok(())
+}
+
+/// A sender with two features and a root without any.
+fn sender(a: u8, b: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let first: [u8; 2] = [a, b];
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, cloned(&first)?)?;
+    put(&mut nodes, made(2, 0u8)?)?;
+    Ok(Graph { nodes: nodes, edges: edges("0 1")?, edge_features: vec_new(), root: 1 })
+}
+
+fn documentation_example(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Graph> = vec_new();
+    put(&mut rows, sender(0, 0)?)?;
+    put(&mut rows, sender(7, 0)?)?;
+    put(&mut rows, sender(11, 3)?)?;
+    put(&mut rows, sender(1, 9)?)?;
+    let labels: [i64; 4] = [0, 7, 8, 0];
+    let models = fit(&rows, &labels, 2, 0, 1, 2)?;
+    let unseen = sender(42, 9)?;
+    r.expect("the example of the documentation", gives_at(&models, 0, &unseen, 33)?);
+    Ok(())
+}

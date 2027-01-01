@@ -1,0 +1,76 @@
+use ml_survival_sample::chosen;
+use ml_vec::{copied, push};
+
+pub fn risks(times: Vec<f64>, causes: Vec<usize>) -> Risks {
+    Risks { times: times, causes: causes, entries: vec_new(), weights: vec_new() }
+}
+
+/// The marks for the cause, or for all when it is 0.
+fn marks(causes: &[usize], cause: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..causes.len() {
+        push(&mut out, causes[i] > 0 && (cause == 0 || causes[i] == cause))?;
+    }
+    Ok(out)
+}
+
+fn marked(r: &Risks, cause: usize) -> Result<Sample, Error>
+    uses alloc
+{
+    if r.causes.len() != r.times.len() {
+        return Err(Error::Shape);
+    }
+    let s = Sample {
+        times: copied(&r.times)?,
+        seen: marks(&r.causes, cause)?,
+        entries: copied(&r.entries)?,
+        weights: copied(&r.weights)?,
+    };
+    ml_survival_sample::check(&s)?;
+    Ok(s)
+}
+
+pub fn any_cause(r: &Risks) -> Result<Sample, Error> {
+    marked(&r, 0)
+}
+
+pub fn one_cause(r: &Risks, cause: usize) -> Result<Sample, Error> {
+    if cause == 0 {
+        return Err(Error::Domain);
+    }
+    marked(&r, cause)
+}
+
+pub fn chosen_risks(r: &Risks, rows: &[usize]) -> Result<Risks, Error> {
+    let all = Sample {
+        times: copied(&r.times)?,
+        seen: marks(&r.causes, 0)?,
+        entries: copied(&r.entries)?,
+        weights: copied(&r.weights)?,
+    };
+    let s = chosen(&all, &rows)?;
+    let mut causes: Vec<usize> = vec_new();
+    for k in 0..rows.len() {
+        push(&mut causes, if rows[k] < r.causes.len() { r.causes[rows[k]] } else { 0 })?;
+    }
+    Ok(
+        Risks {
+            times: copied(&s.times)?,
+            causes: causes,
+            entries: copied(&s.entries)?,
+            weights: copied(&s.weights)?,
+        },
+    )
+}
+
+pub fn last_cause(r: &Risks) -> usize {
+    let mut m: usize = 0;
+    for i in 0..r.causes.len() {
+        if r.causes[i] > m {
+            m = r.causes[i];
+        }
+    }
+    m
+}

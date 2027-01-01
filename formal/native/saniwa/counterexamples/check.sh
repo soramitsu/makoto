@@ -39,6 +39,10 @@ MAKOTO_IMAGE_READER=${MAKOTO_IMAGE_READER:-$(build_reader image)}
 MAKOTO_NATIVE_ENTRIES=${MAKOTO_NATIVE_ENTRIES:-$(build_reader saniwa/native_entries)}
 export MAKOTO_IMAGE_READER MAKOTO_NATIVE_ENTRIES
 "$MAKOTO_IMAGE_READER" ranges image core >./ranges
+case $family in entry|widths|crc-step)
+    MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(build_reader core_observer)}
+    export MAKOTO_CORE_OBSERVER ;;
+esac
 case $family in
     guards) bash "$here/goals.sh" guard-controls image core >guards ;;
     widths|crc-step)
@@ -69,8 +73,7 @@ esac
                     exit 1
                 fi ;;
             terms)
-                MACHO_IMAGE=$MAKOTO_IMAGE_READER "${PYTHON:-python3}" -IB "$here/../core_verify.py" \
-                    --observe-terms "$candidate" core "$label.ids" >"$label.goal" ;;
+                sh "$here/../core_observe.sh" terms "$candidate" core "$label.ids" >"$label.goal" ;;
             loop) sh "$here/length_loop.sh" "$candidate" core >"$label.goal" ;;
             image) bash "$here/goals.sh" "$family" "$candidate" core >"$label.goal" ;;
             source) bash "$here/goals.sh" "$family" image "$candidate" >"$label.goal" ;;

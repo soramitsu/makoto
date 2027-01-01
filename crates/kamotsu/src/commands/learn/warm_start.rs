@@ -11,7 +11,6 @@ use super::shape::Shape;
 use super::{fit, graph, Options};
 use makoto_core::{FnId, Program, QName, Ty};
 use makoto_interp::Value;
-use makoto_learn::Architecture;
 use rewrite::{Loop, Strategy};
 use serde_json::{json, Value as Json};
 
@@ -244,7 +243,6 @@ impl Small {
         let Task::Approx {
             sampling,
             probes,
-            architecture,
             ..
         } = &options.task
         else {
@@ -252,14 +250,7 @@ impl Small {
         };
         let shape = Shape::with_inputs(p, teacher, teacher, None)?;
         let mut data = Observations::new(&shape.inputs(), sampling)?;
-        let baseline = data.acquire(
-            p,
-            teacher,
-            &shape,
-            *probes,
-            architecture.unwrap_or(Architecture::Auto),
-            None,
-        )?;
+        let baseline = data.acquire(p, teacher, &shape, *probes)?;
         let selection = selection_rows(data.rows.len())?;
         let (inputs, labels) = data
             .rows

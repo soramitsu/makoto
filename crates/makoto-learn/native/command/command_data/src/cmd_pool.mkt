@@ -1,0 +1,298 @@
+use cmd_order::sorted;
+use learn_failure::{plain, put, refuse};
+use ml_error::Error;
+use ml_random::split_mix;
+use ml_text::Span;
+
+/// The largest domain that is used as a whole.
+const WHOLE: u64 = 65536;
+
+/// The number of values in a range.
+fn length(b: Bounds) -> u64
+    ensures result >= 1
+{
+    let n = (b.max -% b.min) as% u64 +% 1;
+    if n == 0 { 1 } else { n }
+}
+
+pub fn domain(bounds: &[Bounds]) -> u64 {
+    let mut n: u64 = 1;
+    for i in 0..bounds.len()
+        invariant bounds.len() == 0 ==> n == 1
+    {
+        let l = length(bounds[i]);
+        n = if n > u64::MAX / l { u64::MAX } else { n *% l };
+    }
+    n
+}
+
+/// Append row `index` of the domain, whose first column changes fastest.
+fn put_row(bounds: &[Bounds], index: u64, cells: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut left = index;
+    for k in 0..bounds.len() {
+        let l = length(bounds[k]);
+        put(&mut cells, bounds[k].min +% (left % l) as% i64)?;
+        left = left / l;
+    }
+    Ok(())
+}
+
+/// Append a row whose cells are `x` or the end of a range that is nearest to it.
+fn put_near(bounds: &[Bounds], x: i64, cells: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..bounds.len() {
+        let b = bounds[k];
+        put(&mut cells, if x < b.min { b.min } else if x > b.max { b.max } else { x })?;
+    }
+    Ok(())
+}
+
+fn put_drawn(bounds: &[Bounds], state: &mut u64, cells: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..bounds.len() {
+        let word = split_mix(&mut state);
+        put(&mut cells, bounds[k].min +% (word % length(bounds[k])) as% i64)?;
+    }
+    Ok(())
+}
+
+/// The rows in increasing order. Equal rows keep their order.
+fn order(cells: &[i64], width: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => width == 0 ==> v.len() == 0,
+        Err(_) => true,
+    }
+{
+    let mut bytes: Vec<u8> = vec_new();
+    let mut spans: Vec<Span> = vec_new();
+    if width == 0 {
+        return Ok(vec_new());
+    }
+    // The bytes of a cell sort like its value when the sign is flipped and the high byte is first.
+    for i in 0..cells.len() {
+        let x = cells[i] as% u64 ^ 0x8000000000000000;
+        for k in 0..8u32 {
+            put(&mut bytes, (x >> (56 - 8 * k) & 255) as u8)?;
+        }
+    }
+    let size = width *% 8;
+    let mut at: usize = 0;
+    for i in 0..cells.len() / width {
+        put(&mut spans, Span { start: at, end: at +% size })?;
+        at = at +% size;
+    }
+    let done = sorted(&bytes, &spans);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// Whether rows `a` and `b` are equal.
+fn alike(cells: &[i64], width: usize, a: usize, b: usize) -> bool {
+    for k in 0..width {
+        let x = a *% width +% k;
+        let y = b *% width +% k;
+        if x >= cells.len() || y >= cells.len() || cells[x] != cells[y] {
+            return false;
+        }
+    }
+    true
+}
+
+/// For each row whether an earlier one is equal to it.
+fn repeats(cells: &[i64], width: usize, order: &[usize]) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..order.len() {
+        put(&mut out, false)?;
+    }
+    if order.len() == 0 {
+        return Ok(out);
+    }
+    for i in 1..order.len()
+        invariant order.len() >= 1
+    {
+        let own = order[i];
+        if own < out.len() && alike(&cells, width, order[i - 1], own) {
+            out[own] = true;
+        }
+    }
+    Ok(out)
+}
+
+fn put_cells(cells: &[i64], width: usize, i: usize, out: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..width {
+        let x = i *% width +% k;
+        if x < cells.len() {
+            put(&mut out, cells[x])?;
+        }
+    }
+    Ok(())
+}
+
+/// The first `most` different rows in the order of the table.
+fn different(cells: &[i64], width: usize, most: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let order = order(&cells, width)?;
+    let again = repeats(&cells, width, &order)?;
+    let mut out: Vec<i64> = vec_new();
+    let mut n: usize = 0;
+    let count = again.len();
+    for i in 0..count
+        invariant count == again.len()
+    {
+        if !again[i] && n < most {
+            put_cells(&cells, width, i, &mut out)?;
+            n = n +% 1;
+        }
+    }
+    Ok(out)
+}
+
+fn arranged(cells: &[i64], width: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let order = order(&cells, width)?;
+    let mut out: Vec<i64> = vec_new();
+    let count = order.len();
+    for i in 0..count
+        invariant count == order.len()
+    {
+        put_cells(&cells, width, order[i], &mut out)?;
+    }
+    Ok(out)
+}
+
+/// The first `n` different rows of this sequence: five rows at the ends and around zero, `4 * n`
+/// random rows, and the domain from its start.
+fn sample(bounds: &[Bounds], n: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let width = bounds.len();
+    if width == 0 || n > WHOLE as usize {
+        return Err(plain(Error::Shape));
+    }
+    let mut cells: Vec<i64> = vec_new();
+    put_near(&bounds, i64::MIN, &mut cells)?;
+    put_near(&bounds, i64::MAX, &mut cells)?;
+    put_near(&bounds, 0, &mut cells)?;
+    put_near(&bounds, -1, &mut cells)?;
+    put_near(&bounds, 1, &mut cells)?;
+    cells = different(&cells, width, n)?;
+    let mut state: u64 = 42;
+    let mut left: usize = 4 * n;
+    while left > 0 && cells.len() / width < n
+        invariant width > 0
+        decreases left
+    {
+        // More rows than are missing do no harm, because the first `n` stay.
+        let missing: usize = n - cells.len() / width;
+        let half: usize = n / 2 + 1;
+        let wanted: usize = if missing > half { missing } else { half };
+        let part: usize = if wanted < left { wanted } else { left };
+        for i in 0..part {
+            put_drawn(&bounds, &mut state, &mut cells)?;
+        }
+        cells = different(&cells, width, n)?;
+        left -= part;
+    }
+    if cells.len() / width < n {
+        for i in 0..n {
+            put_row(&bounds, i as u64, &mut cells)?;
+        }
+        cells = different(&cells, width, n)?;
+    }
+    arranged(&cells, width)
+}
+
+pub fn drawn(bounds: &[Bounds], samples: Option<u64>) -> Result<Pool, Failure> {
+    let all = domain(&bounds);
+    match samples {
+        Some(n) => if n < all && n <= WHOLE {
+            let cells = sample(&bounds, n as usize)?;
+            let count = if bounds.len() == 0 { 0 } else { cells.len() / bounds.len() };
+            return Ok(
+                Pool { cells: cells, count: count, mode: Mode::Generated, exhaustive: false },
+            );
+        },
+        None => {}
+    }
+    if all > WHOLE {
+        let e = refuse(
+            Error::Domain,
+            "domain exceeds 65536 inputs. Choose --samples N or --inputs FILE to check error on observations only",
+        );
+        return Err(e);
+    }
+    let mut cells: Vec<i64> = vec_new();
+    for i in 0..all {
+        put_row(&bounds, i, &mut cells)?;
+    }
+    Ok(Pool { cells: cells, count: all as usize, mode: Mode::Exhaustive, exhaustive: true })
+}
+
+pub fn repeated(cells: &[i64], width: usize) -> Result<Option<usize>, Failure> {
+    if width == 0 {
+        return Ok(None);
+    }
+    let order = order(&cells, width)?;
+    let again = repeats(&cells, width, &order)?;
+    let count = again.len();
+    for i in 0..count
+        invariant count == again.len()
+    {
+        if again[i] {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+fn parts(rows: usize, limit: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let n: usize = if rows < limit { rows } else { limit };
+    let mut out: Vec<usize> = vec_new();
+    let mut state: u64 = 93;
+    for i in 0..n
+        invariant out.len() <= i && n <= rows && n <= limit
+    {
+        let at: usize = if i == 0 {
+            0
+        } else if i + 1 == n {
+            rows - 1
+        } else {
+            let start = i *% rows / n;
+            let width = ((i + 1) *% rows / n -% start) as u64;
+            let word = split_mix(&mut state);
+            start +% (if width == 0 { 0 } else { word % width }) as usize
+        };
+        put(&mut out, at)?;
+    }
+    Ok(out)
+}
+
+pub fn spread(rows: usize, limit: usize) -> Result<Vec<usize>, Failure> {
+    let made = parts(rows, limit);
+    match made {
+        Ok(v) => {
+            if v.len() > limit {
+                return Err(plain(Error::Shape));
+            }
+            return Ok(v);
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
+}

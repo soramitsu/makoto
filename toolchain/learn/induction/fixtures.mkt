@@ -1,0 +1,367 @@
+// The 21 comparison teachers are separate from the 46 primitive teachers
+// used to learn costs. Neither depends on the search grammar or evaluator.
+pub fn name(task: usize) uses io {
+    match task {
+        0 => print_str("saturating_sub"),
+        1 => print_str("absolute_difference"),
+        2 => print_str("divide_or_zero"),
+        3 => print_str("remainder_or_input"),
+        4 => print_str("multiply_add"),
+        5 => print_str("half_wrapped_sum"),
+        6 => print_str("clear_bits"),
+        7 => print_str("masked_xor"),
+        8 => print_str("bit_blend"),
+        9 => print_str("wide_sum"),
+        10 => print_str("wide_product"),
+        11 => print_str("narrow_sum"),
+        12 => print_str("guarded_div_rem_xor"),
+        13 => print_str("guarded_half_quotient"),
+        14 => print_str("half_distance"),
+        15 => print_str("u32_divide_or_input"),
+        16 => print_str("u64_distance"),
+        17 => print_str("u32_mix"),
+        18 => print_str("u32_wide_sum"),
+        19 => print_str("u64_half_sum"),
+        20 => print_str("xor_half"),
+        _ => {
+            assert task < 67;
+            print_str("primitive_");
+            print_uint((task-21) as u64);
+        },
+    }
+}
+
+fn mask(width: usize) -> u64 {
+    u64::MAX >> ((64usize-width) as u32)
+}
+
+fn source(task: usize) -> usize {
+    if task < 32 { return 8; }
+    if task < 44 { return 16; }
+    if task < 56 { return 32; }
+    64
+}
+
+// The middle widths have both casts. Skip narrowing u8 and widening u64.
+fn operator(task: usize) -> usize {
+    if task < 32 {
+        if task < 28 { return task-21; }
+        return task-20;
+    }
+    if task >= 64 { return task-55; }
+    (task-32)%12
+}
+
+pub fn rows(task: usize) -> usize {
+    if task < 21 { return 64; }
+    if task >= 67 { return 0; }
+    if operator(task) == 11 { 14 } else { 7 }
+}
+
+pub fn fields(task: usize) -> usize {
+    if task >= 67 { return 0; }
+    if task < 21 {
+        if task == 4 || task == 7 || task == 8 { return 3; }
+        return 2;
+    }
+    let op = operator(task);
+    if op == 11 { return 3; }
+    if op >= 6 && op <= 8 { return 1; }
+    2
+}
+
+pub fn shift(task: usize) -> bool {
+    if task < 21 || task >= 67 { return false; }
+    let op = operator(task);
+    op == 9 || op == 10
+}
+
+pub fn width(task: usize, j: usize) -> usize {
+    if j >= fields(task) { return 0; }
+    if task >= 21 {
+        if j == 0 && operator(task) == 11 { return 1; }
+        if j == 1 && shift(task) { return 32; }
+        return source(task);
+    }
+    if task == 11 && j == 0 { return 16; }
+    if task == 16 || task == 19 { return 64; }
+    if task >= 15 && task <= 18 { return 32; }
+    8
+}
+
+pub fn output(task: usize) -> usize {
+    if task >= 67 { return 0; }
+    if task >= 21 {
+        let w = source(task);
+        return match operator(task) {
+            7 => w/2,
+            8 => w*2,
+            _ => w,
+        };
+    }
+    if task == 9 || task == 10 { return 16; }
+    if task == 15 || task == 17 { return 32; }
+    if task == 16 || task == 18 || task == 19 { return 64; }
+    8
+}
+
+fn primitive(task: usize, row: &[u64]) -> u64 {
+    let a = row[0];
+    let op = operator(task);
+    let limit = mask(output(task));
+    if op == 6 { return a ^ limit; }
+    if op == 7 || op == 8 { return a & limit; }
+    let b = row[1];
+    match op {
+        0 => (a +% b) & limit,
+        1 => (a -% b) & limit,
+        2 => (a *% b) & limit,
+        3 => a & b,
+        4 => a | b,
+        5 => a ^ b,
+        9 => (a <<% (b as u32)) & limit,
+        10 => a >> (b as u32),
+        _ => if a == 1 { b } else { row[2] },
+    }
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a < b { b-a } else { a-b }
+}
+
+pub fn target(task: usize, row: &[u64]) -> u64 {
+    assert task < 67;
+    if task >= 21 { return primitive(task,&row); }
+    let a = row[0];
+    let b = row[1];
+    match task {
+        0 => if a < b { 0 } else { a-b },
+        1 => distance(a,b),
+        2 => if b == 0 { 0 } else { a/b },
+        3 => if b == 0 { a } else { a%b },
+        4 => (a*b+row[2]) & 255,
+        5 => ((a+b) & 255) >> 1,
+        6 => a & (255 ^ b),
+        7 => (a ^ b) & row[2],
+        8 => (a & row[2]) | (b & (255 ^ row[2])),
+        9 => a+b,
+        10 => a*b,
+        11 => (a+b) & 255,
+        12 => if b == 0 { 0 } else { (a/b) ^ (a%b) },
+        13 => if b == 0 { 0 } else { (a/b) >> 1 },
+        14 => distance(a,b) >> 1,
+        15 => if b == 0 { a } else { a/b },
+        16 => distance(a,b),
+        17 => ((a ^ b)+a) & 0xffffffff,
+        18 => a+b,
+        19 => (a +% b) >> 1,
+        _ => ((a ^ (a >> 1))+(b ^ (b >> 1))) & 255,
+    }
+}
+
+fn draw(state: u64) -> u64 {
+    let a = state ^ (state <<% 13);
+    let b = a ^ (a >> 7);
+    b ^ (b <<% 17)
+}
+
+fn observations(widths: &[usize], x: &mut [u64]) {
+    let max = mask(widths[1]);
+    let initial = [21u64,34,7, 231,89,137, 0,max,1, max,0,255, max,max,255,
+                   89,89,42, 157,0,11, 0,0,0];
+    let n = widths.len();
+    for i in 0usize..8 {
+        for j in 0usize..n { x[i*n+j] = initial[3*i+j]; }
+    }
+    let mut state = 0x9f852b73692c451bu64;
+    let mut count = 8usize;
+    while count < 64 {
+        for j in 0usize..n {
+            state = draw(state);
+            x[count*n+j] = state & mask(widths[j]);
+        }
+        let mut fresh = true;
+        for i in 0usize..count {
+            let mut same = true;
+            for j in 0usize..n {
+                if x[i*n+j] != x[count*n+j] { same = false; break; }
+            }
+            if same { fresh = false; break; }
+        }
+        if fresh { count += 1; }
+    }
+}
+
+fn corpus(task: usize, x: &mut [u64]) {
+    let w = source(task);
+    let op = operator(task);
+    let max = mask(w);
+    let pairs = [21u64,34, max-4,7, max/3,max/5, 1,max, max,1, 0,0, max,max];
+    if op == 11 {
+        for i in 0usize..14 {
+            x[3*i] = (i%2) as u64;
+            x[3*i+1] = pairs[2*(i/2)];
+            x[3*i+2] = pairs[2*(i/2)+1];
+        }
+        return;
+    }
+    if op >= 6 && op <= 8 {
+        // Keep duplicates in the projected unary observations.
+        for i in 0usize..7 { x[i] = pairs[2*i]; }
+        return;
+    }
+    for i in 0usize..14 { x[i] = pairs[i]; }
+    if op >= 9 {
+        for i in 0usize..7 { x[2*i+1] = pairs[2*i+1]%(w as u64); }
+    }
+}
+
+pub fn prepare(task: usize, widths: &mut [usize], x: &mut [u64], y: &mut [u64]) -> usize {
+    let count = rows(task);
+    let n = fields(task);
+    if n == 0 || widths.len() < n || x.len() < n*count || y.len() < count { return 0; }
+    for j in 0usize..n { widths[j] = width(task,j); }
+    if task >= 21 { corpus(task,&mut x); }
+    else { observations(&widths[0..n],&mut x); }
+    for i in 0usize..count { y[i] = target(task,&x[i*n..(i+1)*n]); }
+    n
+}
+
+fn insert(out: &mut [u64], count: usize, value: u64) -> usize {
+    let mut at = 0usize;
+    while at < count && out[at] < value { at += 1; }
+    if at < count && out[at] == value { return count; }
+    let mut pos = count;
+    while pos > at { out[pos] = out[pos-1]; pos -= 1; }
+    out[at] = value;
+    count+1
+}
+
+pub fn words(width: usize, out: &mut [u64]) {
+    if width < 32 { return; }
+    assert (width == 32 || width == 64) && out.len() >= 256;
+    out[0] = mask(width);
+    let mut count = 1usize;
+    for bit in 0usize..width {
+        let p = 1u64 << (bit as u32);
+        count = insert(&mut out,count,p-1);
+        count = insert(&mut out,count,p);
+        count = insert(&mut out,count,p+1);
+    }
+    let mut state = 0x8a5c14b67d320ef9u64;
+    while count < 256 {
+        state = draw(state);
+        count = insert(&mut out,count,state & mask(width));
+    }
+}
+
+pub fn grid(widths: &[usize], words: &[u64], i: usize, row: &mut [u64]) {
+    assert i < 65536;
+    if widths[0] >= 32 {
+        row[0] = words[i >> 8];
+        row[1] = words[i & 255];
+        return;
+    }
+    if widths[0] == 8 && widths.len() == 2 {
+        row[0] = (i >> 8) as u64;
+        row[1] = (i & 255) as u64;
+        return;
+    }
+    let levels = [0u64,1,2,3,7,8,15,16,31,63,64,127,128,200,254,255];
+    let a = levels[i >> 12];
+    let b = levels[(i >> 8) & 15];
+    let c = (i & 255) as u64;
+    if widths[0] == 16 {
+        row[0] = 256*a+b;
+        row[1] = c;
+    } else {
+        row[0] = a;
+        row[1] = b;
+        row[2] = c;
+    }
+}
+
+#[test]
+fn comparison_labels_and_seeded_rows() {
+    let answers = [142u64,142,2,53,216,32,166,136,209,320,20559,64,
+                   55,1,71,2,142,421,320,160,9];
+    let mut widths = [0usize;3];
+    let mut x = [0u64;192];
+    let mut y = [0u64;64];
+    for task in 0usize..21 {
+        let n = prepare(task,&mut widths,&mut x,&mut y);
+        assert rows(task) == 64 && (n == 2 || n == 3);
+        assert y[1] == answers[task];
+        assert x[8*n] == (0x1b2a08423aee3b51u64 & mask(widths[0]));
+        if n == 3 {
+            assert x[189] == 5 && x[190] == 125 && x[191] == 239;
+        } else {
+            assert x[126] == (0xc8aa903fc0b25b4fu64 & mask(widths[0]));
+            assert x[127] == (0xfe6b8361c0be0c39u64 & mask(widths[1]));
+        }
+    }
+    let zero = [157u64,0];
+    assert target(2,&zero) == 0 && target(3,&zero) == 157;
+    assert target(12,&zero) == 0 && target(13,&zero) == 0 && target(15,&zero) == 157;
+    let wide = [u64::MAX,1];
+    assert target(16,&wide) == u64::MAX-1 && target(19,&wide) == 0;
+    assert prepare(67,&mut widths,&mut x,&mut y) == 0;
+    assert prepare(4,&mut widths,&mut x[0..191],&mut y) == 0;
+}
+
+#[test]
+fn primitive_types_and_wrapping() {
+    let mut widths = [0usize;3];
+    let mut x = [0u64;192];
+    let mut y = [0u64;64];
+    let starts = [21usize,32,44,56];
+    let choices = [31usize,43,55,66];
+    for k in 0usize..4 {
+        let w = 8usize << (k as u32);
+        let max = mask(w);
+        for t in starts[k]..(choices[k]+1) {
+            let n = prepare(t,&mut widths,&mut x,&mut y);
+            if t == choices[k] {
+                assert n == 3 && rows(t) == 14;
+                assert widths[0] == 1 && widths[1] == w && widths[2] == w;
+                assert y[0] == 34 && y[1] == 21 && y[2] == 7 && y[3] == max-4;
+            } else {
+                assert rows(t) == 7 && widths[0] == w;
+                if t == starts[k] { assert y[1] == 2 && y[6] == max-1; }
+                if t == starts[k]+1 { assert y[0] == max-12; }
+                if t == starts[k]+2 { assert y[6] == 1; }
+                if t == starts[k]+6 { assert n == 1 && x[6] == max && y[6] == 0; }
+                if t >= choices[k]-2 {
+                    assert shift(t) && n == 2 && widths[1] == 32 && x[7] == (w-1) as u64;
+                    if t == choices[k]-2 { assert y[6] == 1u64 << ((w-1) as u32); }
+                    else { assert y[6] == 1; }
+                }
+            }
+        }
+    }
+    assert output(28) == 16 && output(39) == 8 && output(40) == 32;
+    assert output(51) == 16 && output(52) == 64 && output(63) == 32;
+}
+
+#[test]
+fn independent_grid_levels_and_sorted_words() {
+    let mut table = [0u64;256];
+    let mut row = [0u64;3];
+    let bytes = [8usize,8,8];
+    let narrow = [16usize,8];
+    grid(&bytes[0..2],&table,0xd47a,&mut row);
+    assert row[0] == 212 && row[1] == 122;
+    grid(&bytes,&table,0xd47a,&mut row);
+    assert row[0] == 200 && row[1] == 7 && row[2] == 122;
+    grid(&narrow,&table,0xd47a,&mut row);
+    assert row[0] == 51207 && row[1] == 122;
+    for k in 1usize..3 {
+        let widths = [32usize*k,32usize*k];
+        words(widths[0],&mut table);
+        for j in 1usize..256 { assert table[j-1] < table[j]; }
+        assert table[0] == 0 && table[255] == mask(widths[0]);
+        grid(&widths,&table,0x7ffa,&mut row);
+        if k == 1 { assert row[0] == 0x3f890f3a && row[1] == 0xf9552b2e; }
+        else { assert row[0] == 0x80000000000 && row[1] == 0xf357064b1ca85ec5; }
+    }
+}

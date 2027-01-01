@@ -1,0 +1,180 @@
+// Fit hidden graph networks and check them against independent formulas.
+mod data;
+mod network;
+mod readout;
+mod search;
+mod fit_checks;
+mod refusals;
+mod timing;
+
+use search::WORDS;
+
+// Pack each graph with a blank label. Only training calls write the
+// answer into the graph. A predictor never receives a held-out answer.
+fn chain(rows: &mut Vec<u64>, i: usize, width: usize, n: usize) -> u8 uses alloc {
+    let mut node = 0u64;
+    let mut edge = 0u64;
+    let mut place = 1u64;
+    let mut sum = 0i64;
+    for c in 0usize..width {
+        let reading = (i * (7 + 6*c) + 17*c) % 185;
+        let gain = if i < 2 { 0usize } else { (i * (11 + 2*c) + 7*c) % 94 };
+        node += (reading as u64) * place;
+        edge += (gain as u64) * place;
+        place = place * 256;
+        let value = if reading + gain > 255 { 255i64 } else { (reading + gain) as i64 };
+        if c % 2 == 0 { sum += value; } else { sum -= value; }
+    }
+    assert vec_try_reserve(&mut rows, 4 + n + 2*(n-1));
+    vec_push(&mut rows, n as u64);
+    vec_push(&mut rows, (n-1) as u64);
+    vec_push(&mut rows, 8u64);
+    vec_push(&mut rows, 0u64);
+    vec_push(&mut rows, node);
+    for j in 1usize..n { vec_push(&mut rows, 0u64); }
+    for j in 0usize..8 {
+        vec_push(&mut rows, (j + 65536*(j+1)) as u64);
+        let gain = if j == i % 8 { edge } else { 0u64 };
+        vec_push(&mut rows, gain);
+    }
+    // Vertices after the root have only self-loops.
+    for j in 9usize..n {
+        vec_push(&mut rows, (j * 65537) as u64);
+        vec_push(&mut rows, 0u64);
+    }
+    if sum <= 0 { return 0u8; }
+    if sum >= 255 { return 255u8; }
+    sum as u8
+}
+
+// Separate senders force the model to mix channels before clipping.
+// min(255, a+b) - b equals min(a, 255-b) for byte inputs.
+fn pair(rows: &mut Vec<u64>, a: u64, b: u64) -> u8 uses alloc {
+    assert vec_try_reserve(&mut rows, 11);
+    vec_push(&mut rows, 3u64);
+    vec_push(&mut rows, 2u64);
+    vec_push(&mut rows, 2u64);
+    vec_push(&mut rows, 0u64);
+    vec_push(&mut rows, a);
+    vec_push(&mut rows, 256*b);
+    vec_push(&mut rows, 0u64);
+    for i in 0usize..2 {
+        vec_push(&mut rows, 131072 + (i as u64));
+        vec_push(&mut rows, 0u64);
+    }
+    if a < 255-b { a as u8 } else { (255-b) as u8 }
+}
+
+fn report(n: usize, width: usize, ns: u64) uses io {
+    let mut length = 52usize;
+    if n == 3 {
+        print_str("Fit 36 graphs, off-diagonal mixing before saturation");
+    } else {
+        print_str("Fit 48 graphs, ");
+        print_uint(width as u64);
+        print_str(" hidden channels, 8 hops, ");
+        print_uint(n as u64);
+        print_str(" vertices");
+        length = 50 + timing::digits(width as u64) + timing::digits(n as u64);
+    }
+    timing::finish(length, 58, ns);
+}
+
+// Keep graph generation, model comparisons and predictions outside the
+// timed intervals. Save the final network from the warm-up fit.
+fn timed(rows: &[u64], n: usize, width: usize, edges: usize, hops: usize)
+         -> Option<Vec<u64>> uses alloc, time, io {
+    let first = search::fit(&rows, width, edges, hops, width)?;
+    assert first.len() >= WORDS && first.len() % WORDS == 0;
+    let last = first.len() - WORDS;
+    let mut times = [0u64;9];
+    for i in 0usize..9 {
+        let start = os_steady_ns();
+        let models = search::fit(&rows, width, edges, hops, width)?;
+        timing::record(&mut times, i, start);
+        assert models.len() == first.len();
+        for j in last..first.len() { assert models[j] == first[j]; }
+    }
+    report(n, width, times[4]);
+    Some(first)
+}
+
+fn paths(n: usize, width: usize) -> Option<()> uses alloc, time, io {
+    let mut rows: Vec<u64> = vec_new();
+    for i in 0usize..48 {
+        let label = rows.len() + 3;
+        let y = chain(&mut rows, i, width, n);
+        rows[label] = y as u64;
+    }
+    let models = timed(&rows, n, width, width, 8)?;
+    let last = models.len() - WORDS;
+    assert models[models.len()-1] == 8;
+    for i in 48usize..128 {
+        let mut graph: Vec<u64> = vec_new();
+        let y = chain(&mut graph, i, width, 9);
+        assert network::predict(&graph, &models[last..models.len()]) == Some(y);
+    }
+    Some(())
+}
+
+fn mixing() -> Option<()> uses alloc, time, io {
+    let left = [0u64,10,30,120,200,251];
+    let right = [0u64,10,80,170,235,255];
+    let mut rows: Vec<u64> = vec_new();
+    for i in 0usize..6 {
+        for j in 0usize..6 {
+            let label = rows.len() + 3;
+            let y = pair(&mut rows, left[i], right[j]);
+            rows[label] = y as u64;
+        }
+    }
+    let models = timed(&rows, 3, 2, 0, 1)?;
+    let last = models.len() - WORDS;
+    // The learned head subtracts b after clipping a+b. The 3-by-5
+    // grid below does not include the original held-out a = 200.
+    assert models[last+81] == 256;
+    assert models[last+352] == 256 && models[last+353] == 254;
+    let mut held: Vec<u64> = vec_new();
+    let y = pair(&mut held,200,100);
+    assert y == 155 && network::predict(&held,&models[last..models.len()]) == Some(y);
+    for a in 0u64..86 {
+        for b in 0u64..52 {
+            let mut graph: Vec<u64> = vec_new();
+            let y = pair(&mut graph, 3*a, 5*b);
+            assert network::predict(&graph, &models[last..models.len()]) == Some(y);
+        }
+    }
+    Some(())
+}
+
+fn main() uses alloc, time, io {
+    assert paths(9, 2) == Some(());
+    assert paths(9, 3) == Some(());
+    assert paths(9, 4) == Some(());
+    assert paths(4096, 2) == Some(());
+    assert mixing() == Some(());
+}
+
+#[test]
+fn path_inputs() uses alloc {
+    let mut g: Vec<u64> = vec_new();
+    assert chain(&mut g, 25, 2, 10) == 48;
+    assert g.len() == 32 && g[0] == 10 && g[1] == 9 && g[2] == 8 && g[3] == 0;
+    // Channel 0 clips 175+87 to 255. Channel 1 sums 157+50 to 207.
+    assert g[4] == 175 + 256*157;
+    assert g[15] == 0 && g[17] == 87 + 256*50;
+    assert g[28] == 7 + 8*65536 && g[30] == 9*65537 && g[31] == 0;
+    assert chain(&mut g, 0, 4, 9) == 0;
+    assert g[36] == 857870592 && g[46] == 0;
+    assert chain(&mut g, 51, 4, 9) == 150;
+}
+
+#[test]
+fn independent_senders() uses alloc {
+    let mut g: Vec<u64> = vec_new();
+    assert pair(&mut g, 200, 170) == 85;
+    assert g.len() == 11 && g[3] == 0 && g[4] == 200 && g[5] == 170*256;
+    assert g[7] == 131072 && g[8] == 0 && g[9] == 131073 && g[10] == 0;
+    assert pair(&mut g, 10, 80) == 10;
+    assert pair(&mut g, 255, 255) == 0;
+}

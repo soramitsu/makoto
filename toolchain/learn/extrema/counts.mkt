@@ -1,0 +1,248 @@
+// Learned searches of sensor counts, one reading at a time. A model comes
+// from learned::fit on the counts of past recordings. The method is
+// learned::REGION, LAG, COMBINED or TIEBREAK.
+use lag::Chase;
+use lag::Ties;
+use learned::Model;
+use search::Report;
+
+pub struct Search {
+    minimum: bool,
+    tied: bool,
+    len: usize,
+    cap: usize,
+    // Calls whose times are chosen before any reading.
+    pilot: usize,
+    uniform: usize,
+    chase: Chase,
+    plain: Ties,
+    pub report: Report,
+}
+
+// The trace has one slot for each call, at most one per time. It starts
+// with the times of the pilot.
+pub fn start(m: &Model, method: usize, len: usize, seed: u64, trace: &mut [usize]) -> Search uses alloc {
+    let cap = trace.len();
+    assert cap > 0 && cap <= len && method >= learned::REGION && method <= learned::TIEBREAK;
+    let pilot = if method == learned::REGION { cap } else { cap - cap / 4 };
+    let regional = method == learned::REGION || method == learned::COMBINED;
+    if regional {
+        region::draw(m.region.feature, &m.region.mask, len, pilot, seed, &mut trace[0usize..pilot]);
+    } else {
+        let mut order = draws::new(len, pilot, seed);
+        for i in 0usize..pilot { trace[i] = draws::next(&mut order); }
+    }
+    let chase = lag::chase(len, if pilot < cap { cap } else { 0 });
+    let plain = lag::untied();
+    let report = Report { time: 0, score: 0, calls: 0, uniform: 0, stop: search::BUDGET, gap: search::NONE };
+    Search { minimum: m.minimum, tied: method == learned::TIEBREAK, len: len, cap: cap, pilot: pilot,
+        uniform: if regional { 0 } else { pilot }, chase: chase, plain: plain, report: report }
+}
+
+pub fn more(s: &Search) -> bool { s.report.stop == search::BUDGET && s.report.calls < s.cap }
+
+// Every call after the pilot commits to its time, so tell the search about
+// it before the next call.
+pub fn next(s: &mut Search, m: &Model, trace: &[usize]) -> usize {
+    let calls = s.report.calls;
+    if calls < s.pilot { return trace[calls]; }
+    if s.tied { return lag::next(&mut s.chase, &m.ranked, &trace, &m.region); }
+    lag::next(&mut s.chase, &m.ranked, &trace, &s.plain)
+}
+
+// Record the count at a time from `next`. A count above the limit is refused
+// and leaves the search as it was, so the time can be read again.
+pub fn tell(s: &mut Search, m: &Model, time: usize, count: u64, trace: &mut [usize]) -> bool {
+    if count > search::LIMIT { return false; }
+    let score = search::score(s.minimum, count);
+    let calls = s.report.calls;
+    trace[calls] = time;
+    if calls == 0 || score > s.report.score { s.report.time = time; s.report.score = score; }
+    s.report.calls = calls + 1;
+    if calls < s.uniform { s.report.uniform = calls + 1; }
+    if score == search::LIMIT { s.report.stop = search::PHYSICAL; s.report.gap = 0; }
+    else if calls + 1 == s.len { s.report.stop = search::EXHAUSTED; s.report.gap = 0; }
+    else if s.pilot < s.cap {
+        let group = (count / 4) as usize;
+        if s.tied { lag::note(&mut s.chase, &m.ranked, time, group, lag::WHOLE, &m.region); }
+        else { lag::note(&mut s.chase, &m.ranked, time, group, lag::WHOLE, &s.plain); }
+    }
+    true
+}
+
+// Search the `len` counts in memory starting at `base`.
+pub fn run(m: &Model, method: usize, rows: &[u64], base: usize, len: usize, seed: u64, trace: &mut [usize]) -> Report uses alloc {
+    let mut s = start(&m, method, len, seed, &mut trace);
+    while more(&s) {
+        let time = next(&mut s, &m, &trace);
+        assert tell(&mut s, &m, time, rows[base + time], &mut trace);
+    }
+    s.report
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+fn level(n: usize, value: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, value); }
+    out
+}
+
+// Fit a short row and the same row repeated. Events are scores by time.
+fn train(minimum: bool, size: usize, times: usize, at: &[usize], scores: &[u64]) -> Model uses alloc {
+    let mut rows = level(size * (times + 1), 128);
+    for i in 0usize..times + 1 {
+        for j in 0usize..at.len() { rows[i * size + at[j]] = search::score(minimum, scores[j]); }
+    }
+    let starts = [0usize, size, size * (times + 1)];
+    let both = [0usize, 1];
+    learned::fit(minimum, &rows, &starts, &both)
+}
+
+#[test]
+fn a_marker_predicts_an_extreme_eight_steps_later() uses alloc {
+    for side in 0usize..2 {
+        let at = [3usize, 11];
+        let scores = [80u64, 200];
+        let m = train(side == 1, 100, 20, &at, &scores);
+        let mut order = draws::new(10000, 3, 1234);
+        let mut pilot = [0usize; 3];
+        for i in 0usize..3 { pilot[i] = draws::next(&mut order); }
+        let target = pilot[0] + 8;
+        assert target < 10000 && pilot[1] != target && pilot[2] != target;
+        let mut row = level(10000, 128);
+        row[pilot[0]] = search::score(side == 1, 80);
+        row[target] = search::score(side == 1, 200);
+        let mut trace = blank(4);
+        let r = run(&m, learned::LAG, &row, 0, 10000, 1234, &mut trace);
+        assert trace[0] == pilot[0] && trace[1] == pilot[1] && trace[2] == pilot[2] && trace[3] == target;
+        assert r.time == target && r.score == 200 && r.calls == 4 && r.uniform == 3 && r.stop == search::BUDGET;
+    }
+}
+
+#[test]
+fn a_regional_pilot_can_start_two_learned_steps() uses alloc {
+    // The first marker predicts a tail reading at +8. Only that reading
+    // predicts the winner at +16, since +24 is not a learned offset.
+    let at = [3usize, 11, 27];
+    let scores = [80u64, 190, 200];
+    for side in 0usize..2 {
+        let m = train(side == 1, 200, 5, &at, &scores);
+        let mut pilot = blank(6);
+        region::draw(m.region.feature, &m.region.mask, 10000, 6, 1234, &mut pilot);
+        let source = pilot[0];
+        for i in 0usize..6 { assert pilot[i] != source + 8 && pilot[i] != source + 24; }
+        // No training reading is near 124, so it has no learned offsets.
+        let mut row = level(10000, 124);
+        row[source] = search::score(side == 1, 80);
+        row[source + 8] = search::score(side == 1, 190);
+        row[source + 24] = search::score(side == 1, 200);
+        let mut trace = blank(8);
+        let r = run(&m, learned::COMBINED, &row, 0, 10000, 1234, &mut trace);
+        for i in 0usize..6 { assert trace[i] == pilot[i]; }
+        assert trace[6] == source + 8 && trace[7] == source + 24;
+        assert r.time == source + 24 && r.score == 200 && r.calls == 8 && r.uniform == 0;
+    }
+}
+
+#[test]
+fn ties_prefer_targets_in_the_learned_region() uses alloc {
+    let at = [3usize, 11, 27];
+    let scores = [80u64, 190, 200];
+    let m = train(false, 200, 5, &at, &scores);
+    let row = level(10000, 80);
+    let mut plain = blank(4);
+    let mut guided = blank(4);
+    let first = run(&m, learned::LAG, &row, 0, 10000, 3, &mut plain);
+    let second = run(&m, learned::TIEBREAK, &row, 0, 10000, 3, &mut guided);
+    assert plain[3] == plain[0] + 8 && guided[3] == plain[2] + 8;
+    for i in 0usize..3 {
+        assert guided[i] == plain[i];
+        let liked = m.region.mask[region::bin(m.region.feature, plain[i] + 8, 10000)] != 0;
+        assert liked == (i == 2);
+    }
+    assert first.uniform == 3 && second.uniform == 3 && second.calls == 4;
+}
+
+#[test]
+fn every_call_reads_a_new_time() uses alloc {
+    let none: [usize; 1] = [0];
+    let flat = [128u64];
+    let caps = [1usize, 7, 21, 40];
+    for side in 0usize..2 {
+        let m = train(side == 1, 100, 1, &none, &flat);
+        for len in 1usize..40 { for k in 0usize..4 { for method in learned::REGION..learned::TIEBREAK + 1 {
+            let cap = if caps[k] < len { caps[k] } else { len };
+            let mut row = level(len, 0);
+            for t in 0usize..len { row[t] = (100 + t % 5) as u64; }
+            let mut trace = blank(cap);
+            let r = run(&m, method, &row, 0, len, 7, &mut trace);
+            assert r.calls == cap;
+            let mut best = trace[0];
+            for i in 0usize..cap {
+                assert trace[i] < len;
+                for j in 0usize..i { assert trace[i] != trace[j]; }
+                if search::score(side == 1, row[trace[i]]) > search::score(side == 1, row[best]) { best = trace[i]; }
+            }
+            assert r.time == best && r.score == search::score(side == 1, row[best]);
+            let even = method == learned::LAG || method == learned::TIEBREAK;
+            assert r.uniform == if even { cap - cap / 4 } else { 0 };
+            assert r.stop == if cap == len { search::EXHAUSTED } else { search::BUDGET };
+            assert r.gap == if cap == len { 0 } else { search::NONE };
+        } } }
+    }
+}
+
+#[test]
+fn limits_and_refusals_hold_on_both_sides_of_the_pilot() uses alloc {
+    let none: [usize; 1] = [0];
+    let flat = [128u64];
+    let stops = [1usize, 6, 7];
+    for side in 0usize..2 {
+        let m = train(side == 1, 20, 1, &none, &flat);
+        for k in 0usize..3 { for method in learned::REGION..learned::TIEBREAK + 1 {
+            let mut trace = blank(8);
+            let mut s = start(&m, method, 20, 42, &mut trace);
+            while more(&s) {
+                let calls = s.report.calls;
+                let time = next(&mut s, &m, &trace);
+                assert !tell(&mut s, &m, time, search::LIMIT + 1, &mut trace) && s.report.calls == calls;
+                let end = search::score(side == 1, search::LIMIT);
+                assert tell(&mut s, &m, time, if calls + 1 == stops[k] { end } else { 128 }, &mut trace);
+            }
+            assert s.report.calls == stops[k] && s.report.stop == search::PHYSICAL && s.report.gap == 0;
+            assert s.report.score == search::LIMIT && s.report.time == trace[stops[k] - 1];
+        } }
+    }
+}
+
+#[test]
+fn a_learned_region_transfers_to_a_longer_recording() uses alloc {
+    for side in 0usize..2 { for kind in 0usize..2 {
+        // The signal fills one sixteenth of the time, by position or phase.
+        let feature = if kind == 0 { 0usize } else { 2 };
+        let mut rows = level(4096 + 8192 + 16384, 128);
+        let starts = [0usize, 4096, 12288, 28672];
+        for r in 0usize..3 {
+            let len = starts[r + 1] - starts[r];
+            for t in 0usize..len {
+                if region::bin(feature, t, len) == 7 { rows[starts[r] + t] = search::score(side == 1, 200); }
+            }
+        }
+        let past = [0usize, 1];
+        let m = learned::fit(side == 1, &rows, &starts, &past);
+        let mut hits = 0usize;
+        for seed in 0u64..256 {
+            let mut trace = blank(1);
+            if run(&m, learned::REGION, &rows, 12288, 16384, seed, &mut trace).score == 200 { hits += 1; }
+        }
+        // One in four preferred times holds the signal.
+        assert hits > 40;
+    } }
+}

@@ -1,0 +1,221 @@
+use ml_cluster::renumbered;
+use ml_matrix::{is_valid, zeros};
+use ml_neighbors::{Index, Links, around, build, choose};
+use ml_neighbors_metric::Metric;
+use ml_real::INFINITY;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push};
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { usize::MAX }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { ml_real::NAN }
+}
+
+fn set(xs: &mut [usize], i: usize, x: usize) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// Where the walks are.
+struct Walks {
+    places: Matrix,
+    /// The walks that go on, by their rows, and the number of rows within the radius at the last
+    /// step.
+    going: Vec<usize>,
+    weights: Vec<usize>,
+    longest: usize,
+}
+
+/// The most walks that are looked at together.
+const BLOCK: usize = 256;
+
+/// The mean of column `j` over the entries `from` to `to` of a list.
+fn mean_of(points: &Matrix, l: &Links, from: usize, to: usize, j: usize) -> f64 {
+    let mut sum = Pair { hi: 0.0, lo: 0.0 };
+    for t in from..(if to < from { from } else { to }) {
+        let x = number(&points.data, get(&l.indices, t) *% points.cols +% j);
+        accumulate(&mut sum, x);
+    }
+    total(sum) / (to -% from) as% f64
+}
+
+/// Do one step of walk `i`, and return whether it moved.
+fn step(points: &Matrix, l: &Links, from: usize, to: usize, i: usize, w: &mut Walks) -> bool {
+    let cols = points.cols;
+    let mut moved: bool = false;
+    for j in 0..cols {
+        let x = mean_of(&points, &l, from, to, j);
+        if x != number(&w.places.data, i *% cols +% j) {
+            moved = true;
+        }
+        put(&mut w.places.data, i *% cols +% j, x);
+    }
+    set(&mut w.weights, i, to -% from);
+    moved
+}
+
+/// Do one step of the walks `going[from]` to `going[to]`, and append those that moved to `left`.
+fn step_block(
+    points: &Matrix,
+    ix: &Index,
+    radius: f64,
+    w: &mut Walks,
+    from: usize,
+    to: usize,
+    left: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut some: Vec<usize> = vec_new();
+    for t in from..(if to < from { from } else { to }) {
+        push(&mut some, get(&w.going, t))?;
+    }
+    let queries = ml_matrix_parts::take_rows(&w.places, &some)?;
+    let l = around(&ix, &queries, radius)?;
+    for t in 0..some.len() {
+        let i = get(&some, t);
+        let start = get(&l.offsets, t);
+        let end = get(&l.offsets, t +% 1);
+        let moved = step(&points, &l, start, end, i, &mut w);
+        if moved {
+            push(&mut left, i)?;
+        }
+    }
+    Ok(())
+}
+
+/// Do one step of all walks that go on.
+fn step_all(points: &Matrix, ix: &Index, radius: f64, w: &mut Walks) -> Result<(), Error>
+    uses alloc
+{
+    let mut left: Vec<usize> = vec_new();
+    let count = w.going.len();
+    for b in 0..count / BLOCK +% 1 {
+        let from = b *% BLOCK;
+        let to = if count -% from < BLOCK { count } else { from +% BLOCK };
+        if from < count {
+            step_block(&points, &ix, radius, &mut w, from, to, &mut left)?;
+        }
+    }
+    w.going = left;
+    Ok(())
+}
+
+/// The distance between row `i` of `a` and row `k` of `b`.
+fn apart(a: &Matrix, i: usize, b: &Matrix, k: usize) -> f64 {
+    let mut s: f64 = 0.0;
+    for j in 0..a.cols {
+        let d = number(&a.data, i *% a.cols +% j) - number(&b.data, k *% b.cols +% j);
+        s = s + d * d;
+    }
+    f64_sqrt(s)
+}
+
+/// The rows by falling weights, and for equal ones by their numbers.
+fn by_weight(weights: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<usize> = vec_new();
+    for i in 0..weights.len() {
+        push(&mut keys, usize::MAX -% weights[i])?;
+    }
+    ml_sort::argsort(&keys)
+}
+
+/// The rows whose ends are modes.
+fn modes_of(ends: &Matrix, weights: &[usize], radius: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let order = by_weight(&weights)?;
+    let mut modes: Vec<usize> = vec_new();
+    for t in 0..order.len() {
+        let i = get(&order, t);
+        let mut free: bool = true;
+        for c in 0..modes.len() {
+            if free && apart(&ends, i, &ends, get(&modes, c)) < radius {
+                free = false;
+            }
+        }
+        if free {
+            push(&mut modes, i)?;
+        }
+    }
+    Ok(modes)
+}
+
+/// The place in `modes` of the mode nearest to the end of walk `i`.
+fn nearest_mode(ends: &Matrix, modes: &[usize], i: usize) -> usize {
+    let mut best = INFINITY;
+    let mut at: usize = 0;
+    for c in 0..modes.len() {
+        let d = apart(&ends, i, &ends, modes[c]);
+        if d < best {
+            best = d;
+            at = c;
+        }
+    }
+    at
+}
+
+fn finish(w: &Walks, radius: f64, converged: bool) -> Result<Shift, Error>
+    uses alloc
+{
+    let found = modes_of(&w.places, &w.weights, radius)?;
+    let mut names: Vec<usize> = vec_new();
+    for i in 0..w.places.rows {
+        push(&mut names, nearest_mode(&w.places, &found, i))?;
+    }
+    let clusters = renumbered(&names, found.len())?;
+    let mut kept = filled(clusters.count, 0usize)?;
+    for i in 0..names.len() {
+        set(&mut kept, get(&clusters.labels, i), get(&found, get(&names, i)));
+    }
+    let modes = ml_matrix_parts::take_rows(&w.places, &kept)?;
+    let mut weights: Vec<usize> = vec_new();
+    for c in 0..kept.len() {
+        push(&mut weights, get(&w.weights, get(&kept, c)))?;
+    }
+    Ok(
+        Shift {
+            clusters: clusters,
+            modes: modes,
+            weights: weights,
+            iterations: w.longest,
+            converged: converged,
+        },
+    )
+}
+
+pub fn mean_shift(points: &Matrix, radius: f64, steps: usize) -> Result<Shift, Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    if !(radius > 0.0) || steps == 0 {
+        return Err(Error::Domain);
+    }
+    let metric = Metric::Euclidean;
+    let how = choose(points.rows, points.cols, &metric);
+    let ix = build(&points, &metric, how)?;
+    let places = ml_matrix::copied(&points)?;
+    let going = ml_vec::identity(points.rows)?;
+    let weights = filled(points.rows, 0usize)?;
+    let mut w = Walks { places: places, going: going, weights: weights, longest: 0 };
+    for _s in 0..steps {
+        if w.going.len() == 0 {
+            break;
+        }
+        step_all(&points, &ix, radius, &mut w)?;
+        w.longest = w.longest +% 1;
+    }
+    finish(&w, radius, w.going.len() == 0)
+}

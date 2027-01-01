@@ -1,0 +1,237 @@
+use ml_infer::{Caution, Effect, Kind, Method, Reference, blank, check_options, left_out};
+use ml_infer_counts::{put_exact, put_normal, reach, reach_of_normal, subsets, wide};
+use ml_infer_pairing::{Pairing, put_middle};
+use ml_stats::{extent, present, present_pairs};
+use ml_stats_order::{order, sorted};
+use ml_stats_sums::difference;
+use ml_sum::{Pair, pair_div};
+use ml_vec::{filled, push};
+
+/// The largest number of values for the exact distribution.
+const LARGEST: usize = 126;
+
+const LIMIT: usize = 0x80000000;
+
+/// Twice the ranks of the distances from 0, and what the ties add up to.
+struct Distances {
+    // Twice the sum of the ranks of the positive values.
+    twice: u64,
+    cubes: u128,
+    tied: usize,
+    ranks: Vec<usize>,
+}
+
+/// Twice the statistic for the values of a sample visited in the order of their distances.
+fn ranked(ds: &[f64], far: &[f64], places: &[usize], keep: bool) -> Result<Distances, Error>
+    uses alloc
+{
+    let mut r = Distances { twice: 0, cubes: 0, tied: 0, ranks: vec_new() };
+    let n = places.len();
+    let mut lo: usize = 0;
+    for _group in 0..n {
+        if lo >= n {
+            break;
+        }
+        let v = at(&far, places[lo]);
+        let mut hi = lo + 1;
+        for k in lo + 1..n
+            invariant hi <= n
+            invariant lo < hi
+        {
+            if at(&far, places[k]) != v {
+                break;
+            }
+            hi = k + 1;
+        }
+        // The places from `lo + 1` to `hi` have this mean, twice.
+        let rank = lo +% hi +% 1;
+        for k in lo..hi {
+            if k < places.len() && at(&ds, places[k]) > 0.0 {
+                r.twice = r.twice +% (rank as% u64);
+            }
+            if keep {
+                push(&mut r.ranks, rank)?;
+            }
+        }
+        let t = hi -% lo;
+        if t > 1 {
+            let c = t as% u128;
+            r.tied = r.tied +% t;
+            r.cubes = r.cubes +% (c *% c *% c -% c);
+        }
+        lo = hi;
+    }
+    Ok(r)
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// The values less `c` that are not 0.
+fn moved(xs: &[f64], c: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let d = xs[i] - c;
+        if d != 0.0 {
+            push(&mut v, d)?;
+        }
+    }
+    Ok(v)
+}
+
+fn put_distances(v: &mut [f64], ds: &[f64])
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = f64_abs(at(&ds, i));
+    }
+}
+
+fn distances(ds: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == ds.len(),
+        Err(_) => true,
+    }
+{
+    let mut v = filled(ds.len(), 0.0)?;
+    put_distances(&mut v, &ds);
+    Ok(v)
+}
+
+fn count_up(v: &mut [usize])
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = i +% 1;
+    }
+}
+
+/// The weights 1 to `n`.
+fn whole_ranks(n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v = filled(n, 0usize)?;
+    count_up(&mut v);
+    Ok(v)
+}
+
+/// `n (n + 1) (2 n + 1) / 24 - cubes / 48`.
+fn variance(n: usize, cubes: u128) -> Pair {
+    let m = n as% u128;
+    let p = wide(2 *% m *% (m +% 1) *% (2 *% m +% 1) -% cubes);
+    pair_div(p, Pair { hi: 48.0, lo: 0.0 })
+}
+
+/// `n (n + 1) / 4`.
+fn mean(n: usize) -> Pair {
+    let m = n as% u128;
+    let p = wide(m *% (m +% 1));
+    Pair { hi: 0.25 * p.hi, lo: 0.25 * p.lo }
+}
+
+/// Whether to use the exact distribution.
+fn chosen(m: Method, small: bool) -> Result<bool, Error> {
+    match m {
+        Method::Automatic => Ok(small),
+        Method::Asymptotic => Ok(false),
+        Method::Exact => if small { Ok(true) } else { Err(Error::Limit) },
+    }
+}
+
+fn judged(r: &mut Test, k: &Distances, n: usize, exact: bool, o: Options) -> Result<(), Error>
+    uses alloc
+{
+    if exact {
+        r.reference = Reference::Exact;
+        // Twice the ranks add up to `n (n + 1)`.
+        let mut counts = filled(n *% (n +% 1) +% 1, 0u128)?;
+        subsets(&mut counts, &k.ranks);
+        put_exact(&mut r, &counts, k.twice as% usize, o.alternative);
+        return Ok(());
+    }
+    let twice = wide(k.twice as% u128);
+    let w = Pair { hi: 0.5 * twice.hi, lo: 0.5 * twice.lo };
+    put_normal(&mut r, difference(w, mean(n)), variance(n, k.cubes), o);
+    Ok(())
+}
+
+pub fn signed_rank(xs: &[f64], o: Options) -> Result<Test, Error> {
+    check_options(o)?;
+    extent(&xs)?;
+    if xs.len() >= LIMIT {
+        return Err(Error::Limit);
+    }
+    let ds = moved(&xs, o.null)?;
+    let n = ds.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let exact = chosen(o.method, n <= LARGEST)?;
+    let far = distances(&ds)?;
+    let places = order(&far)?;
+    let k = ranked(&ds, &far, &places, exact)?;
+    let mut r = blank(Kind::SignedRank, o);
+    r.statistic = 0.5 * (k.twice as% f64);
+    r.first = n;
+    r.zeros = xs.len() -% n;
+    r.tied = k.tied;
+    // Twice the sum of all ranks is `n (n + 1)`.
+    let all = wide((n as% u128) *% ((n as% u128) +% 1));
+    let share = pair_div(difference(wide(2 *% (k.twice as% u128)), all), all);
+    r.effect = share.hi + share.lo;
+    r.effect_kind = Effect::RankBiserial;
+    if r.tied > 0 || r.zeros > 0 {
+        r.caution = Caution::Ties;
+    }
+    judged(&mut r, &k, n, exact, o)?;
+    if !exact && n < 20 {
+        r.caution = Caution::SmallSample;
+    }
+    let a = sorted(&xs)?;
+    let size = a.len();
+    let c = if exact && size <= LARGEST {
+        let weights = whole_ranks(size)?;
+        let mut counts = filled(size *% (size +% 1) / 2 +% 1, 0u128)?;
+        subsets(&mut counts, &weights);
+        reach(&counts, left_out(o))
+    } else {
+        reach_of_normal(mean(size), variance(size, 0), left_out(o), o.continuity)
+    };
+    put_middle(&mut r, &a, &a, Pairing::Averages, c, o);
+    Ok(r)
+}
+
+pub fn signed_rank_present(xs: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut r = signed_rank(&p.values, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+fn put_differences(v: &mut [f64], xs: &[f64], ys: &[f64])
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = at(&xs, i) - at(&ys, i);
+    }
+}
+
+pub fn signed_rank_pairs(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut v = filled(xs.len(), 0.0)?;
+    put_differences(&mut v, &xs, &ys);
+    signed_rank(&v, o)
+}
+
+pub fn signed_rank_pairs_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = signed_rank_pairs(&p.first, &p.second, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}

@@ -1,0 +1,424 @@
+// What a loop takes from the code around it, what it changes, and how it can
+// leave. Rust's equivalence/lean/layout.rs.
+//
+// Only the executable slots of the loop count. Scope is lexical: a local of
+// the body can be carried by a loop inside it, but not by the loop itself.
+//
+// A layout is a record in `cells`, with lists of locals and of jumps. A list
+// is its length and its items in ascending order.
+use cm_work::Work;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use core_types::append;
+use core_types::put;
+use core_types::put_number;
+use el_tree::pop;
+use el_values::name;
+
+pub struct Layouts { pub cells: Vec<u64> }
+
+// The fields of a layout. A capture is only read, and a carried local is
+// written somewhere in the loop.
+pub const INDEX: usize = 0;
+pub const CAPTURES: usize = 1;
+pub const CARRIED: usize = 2;
+pub const JUMPS: usize = 3;
+
+// A jump out of a loop: RETURN, or BREAK or CONTINUE plus the number of
+// loops between it and its target. The order of these numbers is that of
+// the constructors in Lean.
+pub const RETURN: u64 = 0;
+pub const BREAK: u64 = 4294967296;
+pub const CONTINUE: u64 = 8589934592;
+
+pub fn open() -> Layouts uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    append(&mut cells,0);
+    Layouts { cells: cells }
+}
+
+pub fn cell(ls: &Layouts, lp: u64, at: usize) -> u64 { ls.cells[lp as usize+at] }
+pub fn count(ls: &Layouts, list: u64) -> usize { ls.cells[list as usize] as usize }
+pub fn nth(ls: &Layouts, list: u64, i: usize) -> u64 { ls.cells[list as usize+1+i] }
+
+pub fn contains(ls: &Layouts, list: u64, value: u64) -> bool {
+    for i in 0usize..count(&ls,list) { if nth(&ls,list,i) == value { return true; } }
+    false
+}
+
+pub fn add(ls: &mut Layouts, items: &[u64]) -> u64 uses alloc {
+    let at = ls.cells.len() as u64;
+    append(&mut ls.cells,items.len() as u64);
+    for i in 0usize..items.len() { append(&mut ls.cells,items[i]); }
+    at
+}
+
+// ---- Reading a loop --------------------------------------------------------
+
+const USED: u64 = 1;
+// Introduced inside the loop.
+const FRESH: u64 = 2;
+const WRITTEN: u64 = 4;
+
+fn mark(marks: &mut Vec<u64>, local: u64, bit: u64) -> Option<()> {
+    if local >= marks.len() as u64 { return None; }
+    marks[local as usize] = marks[local as usize]|bit;
+    Some(())
+}
+
+// `?LocalId`: 0 or the number plus one.
+fn mark_optional(marks: &mut Vec<u64>, value: u64) -> Option<()> {
+    if value == 0 { return Some(()); }
+    mark(&mut marks,value-1,FRESH)
+}
+
+fn visit(p: &Image, func: u64, s: u64, depth: u64, marks: &mut Vec<u64>, jumps: &mut Vec<u64>, todo: &mut Vec<u64>) -> Option<()> uses alloc {
+    let k = tag(&p,get(&p,s,core_ids::STMT_KIND));
+    let r = payload(&p,get(&p,s,core_ids::STMT_KIND));
+    if k == core_ids::STMTKIND_LET { return mark(&mut marks,get(&p,r,core_ids::STMTLET_DST),FRESH); }
+    if k == core_ids::STMTKIND_BOUNDSCHECK { return mark(&mut marks,get(&p,r,core_ids::STMTBOUNDSCHECK_DST),FRESH); }
+    if k == core_ids::STMTKIND_ASSIGN {
+        return mark(&mut marks,get(&p,get(&p,r,core_ids::STMTASSIGN_PLACE),core_ids::PLACE_LOCAL),WRITTEN);
+    }
+    if k == core_ids::STMTKIND_CALL {
+        mark_optional(&mut marks,get(&p,r,core_ids::STMTCALL_DST))?;
+        let args = get(&p,r,core_ids::STMTCALL_ARGS);
+        for i in 0usize..len(&p,args) {
+            let arg = item(&p,args,i);
+            if tag(&p,arg) == core_ids::ARG_MUT { mark(&mut marks,get(&p,payload(&p,arg),core_ids::PLACE_LOCAL),WRITTEN)?; }
+        }
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_IF {
+        append(&mut todo,depth);
+        append(&mut todo,get(&p,r,core_ids::STMTIF_THEN_BLOCK));
+        append(&mut todo,depth);
+        append(&mut todo,get(&p,r,core_ids::STMTIF_ELSE_BLOCK));
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_WHILE {
+        append(&mut todo,depth+1);
+        append(&mut todo,get(&p,r,core_ids::STMTWHILE_HEAD));
+        append(&mut todo,depth+1);
+        append(&mut todo,get(&p,r,core_ids::STMTWHILE_BODY));
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_SWITCH {
+        let arms = get(&p,r,core_ids::STMTSWITCH_ARMS);
+        for i in 0usize..len(&p,arms) {
+            let arm = item(&p,arms,i);
+            let pattern = get(&p,arm,core_ids::SWITCHARM_PATTERN);
+            if tag(&p,pattern) == core_ids::PATTERN_SOME { mark_optional(&mut marks,payload(&p,pattern))?; }
+            if tag(&p,pattern) == core_ids::PATTERN_BIND {
+                let binds = get(&p,payload(&p,pattern),core_ids::PATTERNBIND_BINDS);
+                for j in 0usize..len(&p,binds) { mark_optional(&mut marks,item(&p,binds,j))?; }
+            }
+            append(&mut todo,depth);
+            append(&mut todo,get(&p,arm,core_ids::SWITCHARM_BODY));
+        }
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_RETURN {
+        // A return shows the final values of all mutable parameters.
+        el_tree::insert(&mut jumps,RETURN);
+        let params = get(&p,func,core_ids::FUNC_PARAMS);
+        for i in 0usize..len(&p,params) {
+            let param = item(&p,params,i);
+            if get(&p,param,core_ids::PARAM_MODE) == core_ids::PARAMMODE_REFMUT { mark(&mut marks,get(&p,param,core_ids::PARAM_LOCAL),USED)?; }
+        }
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_BREAK || k == core_ids::STMTKIND_CONTINUE {
+        let target = get(&p,r,core_ids::LOOPJUMP_DEPTH);
+        if target >= BREAK { return None; }
+        let form = if k == core_ids::STMTKIND_BREAK { BREAK } else { CONTINUE };
+        if target > depth { el_tree::insert(&mut jumps,form+(target-depth)); }
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_GHOST || k == core_ids::STMTKIND_UNREACHABLE { return Some(()); }
+    None
+}
+
+// The layout of a loop, without its number.
+pub fn read(ls: &mut Layouts, w: &mut Work, p: &Image, func: u64, s: u64) -> Option<u64> uses alloc {
+    let locals = len(&p,get(&p,func,core_ids::FUNC_LOCALS));
+    let used = cm_walk::executable(&mut w,&p,s,locals)?;
+    let mut marks: Vec<u64> = vec_new();
+    for i in 0usize..locals { append(&mut marks,0); }
+    for i in 0usize..used.len() { mark(&mut marks,used[i],USED)?; }
+    let mut jumps: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    let r = payload(&p,get(&p,s,core_ids::STMT_KIND));
+    append(&mut todo,0);
+    append(&mut todo,get(&p,r,core_ids::STMTWHILE_HEAD));
+    append(&mut todo,0);
+    append(&mut todo,get(&p,r,core_ids::STMTWHILE_BODY));
+    // No program has more blocks than cells.
+    let mut steps = p.cells.len()+2;
+    while todo.len() > 1 && steps > 0
+        decreases steps
+    {
+        steps -= 1;
+        let list = pop(&mut todo);
+        let depth = pop(&mut todo);
+        for i in 0usize..len(&p,list) { visit(&p,func,item(&p,list,i),depth,&mut marks,&mut jumps,&mut todo)?; }
+    }
+    if todo.len() > 0 { return None; }
+    let mut captures: Vec<u64> = vec_new();
+    let mut carried: Vec<u64> = vec_new();
+    for i in 0usize..locals {
+        if (marks[i]&(USED|FRESH)) != USED { continue; }
+        if (marks[i]&WRITTEN) != 0 { append(&mut carried,i as u64); } else { append(&mut captures,i as u64); }
+    }
+    let a = add(&mut ls,&captures);
+    let b = add(&mut ls,&carried);
+    let c = add(&mut ls,&jumps);
+    let lp = ls.cells.len() as u64;
+    append(&mut ls.cells,0);
+    append(&mut ls.cells,a);
+    append(&mut ls.cells,b);
+    append(&mut ls.cells,c);
+    Some(lp)
+}
+
+// ---- Names in the terms ----------------------------------------------------
+
+// The locals of a list as one tuple, after the clock if `tick` is set.
+pub fn pack(ls: &Layouts, list: u64, tick: bool, out: &mut Vec<u8>) uses alloc {
+    let first = if tick { 1usize } else { 0usize };
+    let all = count(&ls,list)+first;
+    el_values::begin(all,&mut out);
+    if tick { put(&mut out,b"tick"); }
+    for i in 0usize..count(&ls,list) {
+        el_values::comma(i+first,&mut out);
+        name(nth(&ls,list,i),&mut out);
+    }
+    el_values::end(all,&mut out);
+}
+
+// A let for each component of `source`.
+pub fn unpack(ls: &Layouts, list: u64, tick: bool, source: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let first = if tick { 1usize } else { 0usize };
+    let all = count(&ls,list)+first;
+    for i in 0usize..all {
+        put(&mut out,b"let ");
+        if i < first { put(&mut out,b"tick"); } else { name(nth(&ls,list,i-first),&mut out); }
+        put(&mut out,b" := ");
+        el_values::field(&source,i,all,&mut out)?;
+        put(&mut out,b"; ");
+    }
+    Some(())
+}
+
+pub fn state(ls: &Layouts, lp: u64, out: &mut Vec<u8>) uses alloc { pack(&ls,cell(&ls,lp,CARRIED),true,&mut out); }
+
+pub fn bind(ls: &Layouts, lp: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    unpack(&ls,cell(&ls,lp,CAPTURES),false,b"c",&mut out)?;
+    unpack(&ls,cell(&ls,lp,CARRIED),true,b"s",&mut out)
+}
+
+pub fn jumps(ls: &Layouts, lp: u64) -> u64 { cell(&ls,lp,JUMPS) }
+
+// The end of a loop whose guard is false.
+pub fn finish(ls: &Layouts, lp: u64, out: &mut Vec<u8>) uses alloc {
+    let plain = count(&ls,jumps(&ls,lp)) == 0;
+    if plain { put(&mut out,b"some (.inr "); } else { put(&mut out,b"some (.inr (.done "); }
+    state(&ls,lp,&mut out);
+    if plain { put(&mut out,b")"); } else { put(&mut out,b"))"); }
+}
+
+pub fn jump_name(jump: u64, out: &mut Vec<u8>) uses alloc {
+    if jump == RETURN { put(&mut out,b"ret"); return; }
+    if jump < CONTINUE { put(&mut out,b"br"); } else { put(&mut out,b"cont"); }
+    put_number(jump%BREAK,&mut out);
+}
+
+// ---- Induction -------------------------------------------------------------
+
+// The specification without the lifts around it.
+fn stripped(p: &Image, term: u64) -> u64 {
+    let mut at = term;
+    let mut steps = p.cells.len();
+    while steps > 0
+        decreases steps
+    {
+        steps -= 1;
+        let kind = get(&p,at,core_ids::SPEC_KIND);
+        if tag(&p,kind) != core_ids::SPECKIND_LIFT && tag(&p,kind) != core_ids::SPECKIND_COERCE { return kind; }
+        at = payload(&p,kind);
+    }
+    get(&p,at,core_ids::SPEC_KIND)
+}
+
+fn is_local(p: &Image, term: u64, local: u64) -> bool {
+    let kind = stripped(&p,term);
+    tag(&p,kind) == core_ids::SPECKIND_LOCAL && payload(&p,kind) == local
+}
+
+// Whether a measure is the local, or the local minus something.
+fn counts_down(p: &Image, term: u64, local: u64) -> bool {
+    if is_local(&p,term,local) { return true; }
+    let kind = stripped(&p,term);
+    if tag(&p,kind) != core_ids::SPECKIND_BINARY { return false; }
+    let r = payload(&p,kind);
+    get(&p,r,core_ids::SPECBINARY_0) == core_ids::SPECBINOP_SUB && is_local(&p,get(&p,r,core_ids::SPECBINARY_1),local)
+}
+
+fn known(ls: &Layouts, lp: u64, local: u64) -> bool {
+    contains(&ls,cell(&ls,lp,CAPTURES),local) || contains(&ls,cell(&ls,lp,CARRIED),local)
+}
+
+const WHOLE: u64 = 0;
+const SIGN: u64 = 1;
+const CLOSE: u64 = 2;
+
+// A measure as a Lean integer: sums, differences and products of locals of
+// the loop and of numbers. The open parts are in a list.
+fn measure(ls: &Layouts, p: &Image, lp: u64, term: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,WHOLE);
+    append(&mut todo,term);
+    let mut steps = 4*p.cells.len()+4;
+    while todo.len() > 1 && steps > 0
+        decreases steps
+    {
+        steps -= 1;
+        let at = pop(&mut todo);
+        let part = pop(&mut todo);
+        if part == CLOSE { put(&mut out,b")"); continue; }
+        if part == SIGN {
+            if at == core_ids::SPECBINOP_ADD { put(&mut out,b" + "); }
+            else if at == core_ids::SPECBINOP_SUB { put(&mut out,b" - "); }
+            else if at == core_ids::SPECBINOP_MUL { put(&mut out,b" * "); }
+            else { return None; }
+            continue;
+        }
+        let kind = stripped(&p,at);
+        let v = payload(&p,kind);
+        if tag(&p,kind) == core_ids::SPECKIND_LOCAL {
+            if !known(&ls,lp,v) { return None; }
+            // One lift changes the type, and what is below it has the local's.
+            let outer = get(&p,at,core_ids::SPEC_KIND);
+            let own = if tag(&p,outer) == core_ids::SPECKIND_LIFT { payload(&p,outer) } else { at };
+            let t = get(&p,own,core_ids::SPEC_TY);
+            if tag(&p,t) != core_ids::TY_INT { return None; }
+            let signed = core_types::int_signed(payload(&p,t));
+            if signed { put(&mut out,b"("); } else { put(&mut out,b"(Int.ofNat "); }
+            name(v,&mut out);
+            if signed { put(&mut out,b".toInt)"); } else { put(&mut out,b".toNat)"); }
+        } else if tag(&p,kind) == core_ids::SPECKIND_INT {
+            let id = v as usize;
+            if !core_types::canonical_decimal(&p.bytes[p.starts[id]..p.starts[id+1]]) { return None; }
+            put(&mut out,b"(");
+            core_types::put_text(&p,v,&mut out);
+            put(&mut out,b" : Int)");
+        } else if tag(&p,kind) == core_ids::SPECKIND_BINARY {
+            put(&mut out,b"(");
+            append(&mut todo,CLOSE);
+            append(&mut todo,0);
+            append(&mut todo,WHOLE);
+            append(&mut todo,get(&p,v,core_ids::SPECBINARY_2));
+            append(&mut todo,SIGN);
+            append(&mut todo,get(&p,v,core_ids::SPECBINARY_0));
+            append(&mut todo,WHOLE);
+            append(&mut todo,get(&p,v,core_ids::SPECBINARY_1));
+        } else {
+            return None;
+        }
+    }
+    if todo.len() > 0 { return None; }
+    Some(())
+}
+
+// The operand that a comparison in a loop's head compares with a carried
+// local. `turned` means that the local is on the right.
+#[derive(Copy)]
+pub struct Guard { pub local: u64, pub bound: u64, pub turned: bool }
+
+// `rv` is the record of a binary operation.
+pub fn guard(ls: &Layouts, p: &Image, lp: u64, rv: u64) -> Option<Guard> {
+    let carried = cell(&ls,lp,CARRIED);
+    let lhs = get(&p,rv,core_ids::RVBINARY_LHS);
+    let rhs = get(&p,rv,core_ids::RVBINARY_RHS);
+    if tag(&p,lhs) == core_ids::OPERAND_COPY && contains(&ls,carried,payload(&p,lhs)) {
+        return Some(Guard { local: payload(&p,lhs), bound: rhs, turned: false });
+    }
+    if tag(&p,rhs) == core_ids::OPERAND_COPY && contains(&ls,carried,payload(&p,rhs)) {
+        return Some(Guard { local: payload(&p,rhs), bound: lhs, turned: true });
+    }
+    None
+}
+
+// The record of the binary operation that a statement binds, or 0.
+pub fn bound_binary(p: &Image, s: u64) -> u64 {
+    let kind = get(&p,s,core_ids::STMT_KIND);
+    if tag(&p,kind) != core_ids::STMTKIND_LET { return 0; }
+    let rv = get(&p,payload(&p,kind),core_ids::STMTLET_RV);
+    if tag(&p,rv) != core_ids::RVALUE_BINARY { return 0; }
+    payload(&p,rv)
+}
+
+// The invariant and the rank that the theorem of a pair proposes. They are
+// a guess: Lean has to prove that the rank falls on every way back to the
+// head, whatever the helpers answer. `r` is the record of the loop.
+pub fn induction(ls: &Layouts, p: &Image, func: u64, lp: u64, r: u64, inv: &mut Vec<u8>, rank: &mut Vec<u8>) -> Option<()> uses alloc {
+    let locals = get(&p,func,core_ids::FUNC_LOCALS);
+    let head = get(&p,r,core_ids::STMTWHILE_HEAD);
+    let measures = get(&p,r,core_ids::STMTWHILE_DECREASES);
+    let mut i = len(&p,head);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let rv = bound_binary(&p,item(&p,head,i));
+        if rv == 0 { continue; }
+        let op = get(&p,rv,core_ids::RVBINARY_OP);
+        if op < core_ids::BINOP_NE || op > core_ids::BINOP_GE { continue; }
+        let found = guard(&ls,&p,lp,rv);
+        let g = match found { Some(g) => g, None => { continue; }, };
+        if tag(&p,g.bound) == core_ids::OPERAND_COPY && !known(&ls,lp,payload(&p,g.bound)) { continue; }
+        let t = el_values::local_type(&p,locals,g.local)?;
+        if tag(&p,t) != core_ids::TY_INT || core_types::int_signed(payload(&p,t)) { continue; }
+        let mut bound: Vec<u8> = vec_new();
+        el_values::operand(&p,g.bound,&mut bound)?;
+        let down = if op == core_ids::BINOP_NE { len(&p,measures) > 0 && counts_down(&p,item(&p,measures,0),g.local) }
+            else { (op == core_ids::BINOP_GT || op == core_ids::BINOP_GE) != g.turned };
+        if down {
+            name(g.local,&mut rank);
+            put(&mut rank,b".toNat");
+            if op != core_ids::BINOP_NE { put(&mut inv,b"True"); return Some(()); }
+            put(&mut inv,&bound);
+            put(&mut inv,b" ≤ ");
+            name(g.local,&mut inv);
+            return Some(());
+        }
+        put(&mut rank,b"(~~~");
+        name(g.local,&mut rank);
+        put(&mut rank,b").toNat");
+        if op == core_ids::BINOP_LE || op == core_ids::BINOP_GE { put(&mut inv,b"True"); return Some(()); }
+        name(g.local,&mut inv);
+        put(&mut inv,b" ≤ ");
+        put(&mut inv,&bound);
+        return Some(());
+    }
+    let mut term: Vec<u8> = vec_new();
+    let mut good = len(&p,measures) > 0;
+    if good {
+        let written = measure(&ls,&p,lp,item(&p,measures,0),&mut term);
+        good = match written { Some(_) => true, None => false, };
+    }
+    if !good {
+        put(&mut inv,b"True");
+        put(&mut rank,b"0");
+        return Some(());
+    }
+    put(&mut rank,b"Int.toNat ");
+    put(&mut rank,&term);
+    put(&mut inv,b"(0 : Int) ≤ ");
+    put(&mut inv,&term);
+    Some(())
+}

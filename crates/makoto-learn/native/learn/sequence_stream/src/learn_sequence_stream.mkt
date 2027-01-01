@@ -1,0 +1,225 @@
+use learn_failure::put;
+use learn_sequence_count::tree_value;
+use learn_sequence_decoder::Context;
+use learn_sequence_encoder::{Forest, forest, graph_encoder, pool, tree_context, tree_encoder};
+use learn_sequence_rows::rows;
+
+/// `n` rows for the first `width` channels of a context.
+fn started(decoder: &Decoder, context: Context, width: usize, n: usize) -> Option<Rows> {
+    if width > 4 {
+        return None;
+    }
+    Some(rows(&decoder, &context[0..width], n))
+}
+
+/// The rows of a rule applied to the statistic of an input.
+fn counted(
+    count: Length,
+    x: Option<usize>,
+    decoder: &Decoder,
+    context: Context,
+    width: usize,
+) -> Option<Rows> {
+    match x {
+        Some(value) => match count.apply(value) {
+            Some(n) => started(&decoder, context, width, n),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// All bytes of some rows.
+fn collected(stream: Option<Rows>, decoder: &Decoder) -> Option<Vec<u8>>
+    uses alloc
+{
+    match stream {
+        Some(rows) => {
+            let mut own: Rows = rows;
+            let out = own.try_collect_flat(&decoder);
+            out
+        }
+        None => None,
+    }
+}
+
+/// The rows, each in a vector of its own.
+fn separate(stream: Option<Rows>, decoder: &Decoder) -> Option<Vec<Vec<u8>>>
+    uses alloc
+{
+    match stream {
+        Some(rows) => {
+            let mut own: Rows = rows;
+            let out = own.collect_rows(&decoder);
+            out
+        }
+        None => None,
+    }
+}
+
+impl GraphModel {
+    pub fn valid(&self) -> bool {
+        graph_encoder(&self.network)
+            && self.decoder.valid_readouts(self.network.node_weights.len())
+            && self.count.valid(self.network.node_width(), true)
+    }
+
+    pub fn stream(&self, graph: &Graph, horizon: Option<usize>) -> Result<Option<Rows>, Failure> {
+        if graph.root >= graph.nodes.len() {
+            return Ok(None);
+        }
+        if !self.valid() || !graph.valid(self.network.node_width(), self.network.edge_width()) {
+            return Ok(None);
+        }
+        let context = pool(&self.network, &graph)?;
+        let x = self.count.source.graph(&graph, horizon);
+        Ok(counted(self.count, x, &self.decoder, context, self.network.node_weights.len()))
+    }
+
+    pub fn predict_flat(&self, graph: &Graph, horizon: Option<usize>) -> Result<
+        Option<Vec<u8>>,
+        Failure,
+    > {
+        if graph.root >= graph.nodes.len() {
+            return Ok(None);
+        }
+        let stream = self.stream(&graph, horizon)?;
+        Ok(collected(stream, &self.decoder))
+    }
+
+    pub fn predict(&self, graph: &Graph, horizon: Option<usize>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    > {
+        if graph.root >= graph.nodes.len() {
+            return Ok(None);
+        }
+        let stream = self.stream(&graph, horizon)?;
+        Ok(separate(stream, &self.decoder))
+    }
+
+    pub fn same(&self, other: &GraphModel) -> bool {
+        self.count.same(other.count)
+            && self.decoder.same(&other.decoder)
+            && self.network.same(&other.network)
+    }
+}
+
+/// Whether the horizons, if there are any, are one per tree.
+fn matched(horizons: &Option<Vec<usize>>, trees: usize) -> bool {
+    match horizons {
+        Some(hs) => hs.len() == trees,
+        None => true,
+    }
+}
+
+impl TreeModel {
+    pub fn valid(&self) -> bool {
+        tree_encoder(&self.network)
+            && self.decoder.valid_readouts(self.network.payload.len())
+            && self.count.valid(self.network.fields(), false)
+    }
+
+    pub fn stream(&self, nodes: &[Node], horizon: Option<usize>) -> Result<Option<Rows>, Failure> {
+        if nodes.len() == 0 || !self.valid() {
+            return Ok(None);
+        }
+        let encoded = tree_context(&self.network, &nodes)?;
+        match encoded {
+            Some(context) => {
+                let x = self.count.source.tree(&nodes, horizon);
+                Ok(counted(self.count, x, &self.decoder, context, self.network.payload.len()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict_flat(&self, nodes: &[Node], horizon: Option<usize>) -> Result<
+        Option<Vec<u8>>,
+        Failure,
+    > {
+        if nodes.len() == 0 {
+            return Ok(None);
+        }
+        let stream = self.stream(&nodes, horizon)?;
+        Ok(collected(stream, &self.decoder))
+    }
+
+    pub fn predict(&self, nodes: &[Node], horizon: Option<usize>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    > {
+        if nodes.len() == 0 {
+            return Ok(None);
+        }
+        let stream = self.stream(&nodes, horizon)?;
+        Ok(separate(stream, &self.decoder))
+    }
+
+    /// The rows of every tree of a valid forest.
+    fn each(
+        &self,
+        nodes: &[Node],
+        roots: &[usize],
+        horizons: &Option<Vec<usize>>,
+        contexts: &[Context],
+    ) -> Result<Option<Vec<Vec<u8>>>, Failure>
+        uses alloc
+    {
+        let width: usize = self.network.payload.len();
+        let mut out: Vec<Vec<u8>> = vec_new();
+        for i in 0..contexts.len() {
+            let x = tree_value(self.count.source, &nodes, &roots, i, &horizons);
+            let stream = counted(self.count, x, &self.decoder, contexts[i], width);
+            match collected(stream, &self.decoder) {
+                Some(ys) => {
+                    put(&mut out, ys)?;
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    pub fn predict_forest_flat(
+        &self,
+        nodes: &[Node],
+        roots: &[usize],
+        horizons: &Option<Vec<usize>>,
+    ) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if nodes.len() == 0 || !self.valid() || !matched(&horizons, roots.len()) {
+            return Ok(None);
+        }
+        let net_width: usize = self.network.payload.len();
+        let links: usize = self.network.children.len();
+        let checked = forest(&nodes, &roots, self.network.fields(), links, net_width)?;
+        self.from_forest(&nodes, &roots, &horizons, checked)
+    }
+
+    fn from_forest(
+        &self,
+        nodes: &[Node],
+        roots: &[usize],
+        horizons: &Option<Vec<usize>>,
+        checked: Option<Forest>,
+    ) -> Result<Option<Vec<Vec<u8>>>, Failure>
+        uses alloc
+    {
+        match checked {
+            Some(f) => {
+                let mut own = f;
+                let contexts = own.contexts(&self.network, &nodes, &roots)?;
+                self.each(&nodes, &roots, &horizons, &contexts)
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn same(&self, other: &TreeModel) -> bool {
+        self.count.same(other.count)
+            && self.decoder.same(&other.decoder)
+            && self.network.same(&other.network)
+    }
+}

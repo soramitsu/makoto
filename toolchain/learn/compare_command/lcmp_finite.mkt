@@ -1,0 +1,245 @@
+// A finite set of inputs for two functions on graphs or on trees.
+//
+//   {"kind": "graph", "max_nodes": N, "max_edges": M, "values": [..]}
+//   {"kind": "tree", "max_nodes": N, "values": [..]}
+//
+// Both may have "steps", the numbers for a last argument that counts, and
+// "allocation": "all" for every way in which allocations fail. A set is
+// refused when it is empty or not small, or has a repeated or unknown member.
+//
+// Interface
+//   read(text, out, problem)         a file. `out` gets the set in the form
+//                                    that a proof records
+//   parse(text, d, placed, problem)  the same as a record
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use lcmp_typed::NONE;
+use leval_json::Span;
+use leval_json::first;
+
+pub const MOST: usize = 16;
+
+pub struct Domain {
+    pub tree: bool,
+    pub nodes: usize,
+    pub edges: usize,
+    pub values: Vec<i64>,
+    pub fails: bool,
+    pub stepped: bool,
+    pub steps: Vec<usize>
+}
+
+const KINDS: [u8; 10] = b"graph tree";
+const GRAPH: [u8; 43] = b"max_nodes max_edges values allocation steps";
+const TREE: [u8; 33] = b"max_nodes values allocation steps";
+
+pub fn domain() -> Domain uses alloc { Domain { tree: false, nodes: 0, edges: 0, values: vec_new(), fails: false, stepped: false, steps: vec_new() } }
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn size(digits: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..digits.len() { n = n*10+(digits[i]-48) as usize; }
+    n
+}
+
+fn append(out: &mut Vec<i64>, value: i64) uses alloc {
+    let grown = vec_try_reserve(&mut out,1);
+    assert grown;
+    vec_push(&mut out,value);
+}
+
+// The value of `kind`, wherever it stands. NONE with the reason.
+fn tagged(s: &[u8], list: &[usize], v: Span, placed: bool, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut kind = NONE;
+    for i in 0usize..list.len()/2 {
+        let mut name: Vec<u8> = vec_new();
+        let one = lcmp_typed::entry(&s,&list,i,&mut name,&mut problem);
+        if problem.len() > 0 { return NONE; }
+        if !std::bytes::equal(&name,b"kind") { continue; }
+        if kind != NONE {
+            put(&mut problem,b"duplicate field `kind`");
+            if placed { lcmp_typed::at(&s,lcmp_typed::colon_of(&s,&list,i),&mut problem); }
+            return NONE;
+        }
+        if first(&s,one) != 34 { lcmp_typed::wrong(&s,one,b"variant identifier",placed,&mut problem); return NONE; }
+        let mut words: Vec<u8> = vec_new();
+        if !leval_json::string(&s,0,one,&mut words,&mut problem) { return NONE; }
+        kind = match cert_text::word_index(&KINDS,&words) { Some(found) => found, None => NONE };
+        if kind == NONE {
+            lcmp_typed::unknown(b"variant",&words,&KINDS,&mut problem);
+            if placed { lcmp_typed::at(&s,one.end,&mut problem); }
+            return NONE;
+        }
+    }
+    if kind == NONE {
+        lcmp_typed::missing(b"kind",&mut problem);
+        if placed { lcmp_typed::at(&s,v.end,&mut problem); }
+    }
+    kind
+}
+
+fn numbers(s: &[u8], v: Span, out: &mut Vec<i64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if first(&s,v) != 91 { lcmp_typed::wrong(&s,v,b"a sequence",false,&mut problem); return false; }
+    let mut list: Vec<usize> = vec_new();
+    leval_json::members(&s,v,&mut list);
+    for i in 0usize..list.len()/2 {
+        let n = lcmp_typed::signed(&s,leval_json::nth(&list,i),false,&mut problem);
+        if problem.len() > 0 { return false; }
+        append(&mut out,n);
+    }
+    true
+}
+
+fn sizes(s: &[u8], v: Span, out: &mut Vec<usize>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if first(&s,v) != 91 { lcmp_typed::wrong(&s,v,b"a sequence",false,&mut problem); return false; }
+    let mut list: Vec<usize> = vec_new();
+    leval_json::members(&s,v,&mut list);
+    for i in 0usize..list.len()/2 {
+        let digits = lcmp_typed::natural(&s,leval_json::nth(&list,i),b"usize",false,&mut problem);
+        if problem.len() > 0 { return false; }
+        cert_text::cell(&mut out,size(&digits));
+    }
+    true
+}
+
+fn allocation(s: &[u8], v: Span, problem: &mut Vec<u8>) -> bool uses alloc {
+    if first(&s,v) != 34 { lcmp_typed::wrong(&s,v,b"string or map",false,&mut problem); return false; }
+    let mut words: Vec<u8> = vec_new();
+    if !leval_json::string(&s,0,v,&mut words,&mut problem) { return false; }
+    if std::bytes::equal(&words,b"all") { return true; }
+    if !std::bytes::equal(&words,b"success") { lcmp_typed::unknown(b"variant",&words,b"success all",&mut problem); }
+    false
+}
+
+fn count(s: &[u8], v: Span, problem: &mut Vec<u8>) -> usize uses alloc {
+    let digits = lcmp_typed::natural(&s,v,b"usize",false,&mut problem);
+    size(&digits)
+}
+
+fn part(s: &[u8], v: Span, name: &[u8], d: &mut Domain, problem: &mut Vec<u8>) uses alloc {
+    if std::bytes::equal(&name,b"max_nodes") { d.nodes = count(&s,v,&mut problem); return; }
+    if std::bytes::equal(&name,b"max_edges") { d.edges = count(&s,v,&mut problem); return; }
+    if std::bytes::equal(&name,b"values") { let _good = numbers(&s,v,&mut d.values,&mut problem); return; }
+    if std::bytes::equal(&name,b"allocation") { d.fails = allocation(&s,v,&mut problem); return; }
+    d.stepped = true;
+    let _good = sizes(&s,v,&mut d.steps,&mut problem);
+}
+
+fn names(tree: bool) -> Vec<u8> uses alloc {
+    if tree { return copy(&TREE); }
+    copy(&GRAPH)
+}
+
+fn typed(s: &[u8], d: &mut Domain, placed: bool, problem: &mut Vec<u8>) uses alloc {
+    if !leval_json::check(&s,&mut problem) { return; }
+    let v = leval_json::whole(&s);
+    let mut items: Vec<usize> = vec_new();
+    if first(&s,v) == 91 { leval_json::members(&s,v,&mut items); }
+    if first(&s,v) == 91 && items.len() == 0 {
+        lcmp_typed::missing(b"kind",&mut problem);
+        if placed { lcmp_typed::at(&s,v.end,&mut problem); }
+        return;
+    }
+    if first(&s,v) != 123 { lcmp_typed::wrong(&s,v,b"internally tagged enum Domain",placed,&mut problem); return; }
+    let list = lcmp_typed::entries(&s,v);
+    let kind = tagged(&s,&list,v,placed,&mut problem);
+    if kind == NONE { return; }
+    d.tree = kind == 1;
+    let table = names(d.tree);
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..list.len()/2 {
+        let mut name: Vec<u8> = vec_new();
+        let one = lcmp_typed::entry(&s,&list,i,&mut name,&mut problem);
+        if std::bytes::equal(&name,b"kind") { continue; }
+        if lcmp_typed::member(&s,&list,i,&name,&table,&mut seen,false,&mut problem) == NONE { return; }
+        part(&s,one,&name,&mut d,&mut problem);
+        if problem.len() > 0 { return; }
+    }
+    // The others may be absent.
+    let needed = if d.tree { 2usize } else { 3usize };
+    for k in 0usize..needed {
+        if lcmp_typed::has(&seen,k) { continue; }
+        let name = cert_text::word(&table,k);
+        lcmp_typed::missing(&name,&mut problem);
+        return;
+    }
+}
+
+fn repeats(d: &Domain) -> bool {
+    for i in 0usize..d.values.len() { for j in 0usize..i { if d.values[i] == d.values[j] { return true; } } }
+    false
+}
+
+fn repeated(steps: &[usize]) -> bool {
+    for i in 0usize..steps.len() { for j in 0usize..i { if steps[i] == steps[j] { return true; } } }
+    false
+}
+
+fn sound(d: &Domain, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !d.tree {
+        let mut bytes = d.edges <= MOST;
+        for i in 0usize..d.values.len() { if d.values[i] < 0 || d.values[i] > 255 { bytes = false; } }
+        if !bytes { return fail(&mut problem,b"graph equivalence needs 0..=16 edges and byte values"); }
+    }
+    // Only a list of at most 65,536 bytes was read.
+    if d.stepped && (d.steps.len() == 0 || repeated(&d.steps)) { return fail(&mut problem,b"equivalence needs a nonempty list of distinct steps"); }
+    let count = d.values.len();
+    let placed = d.nodes > 0 && d.nodes <= MOST;
+    if !placed || count == 0 || count > 256 || repeats(&d) {
+        return fail(&mut problem,b"equivalence needs 1..=16 nodes and 1..=256 distinct values");
+    }
+    true
+}
+
+/// Read a set. False with the reason.
+pub fn parse(s: &[u8], d: &mut Domain, placed: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    typed(&s,&mut d,placed,&mut why);
+    if why.len() > 0 { let words = fill(b"invalid equivalence domain: {}",&why,b"",b""); return fail(&mut problem,&words); }
+    sound(&d,&mut problem)
+}
+
+pub fn read(s: &[u8], out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut d = domain();
+    if !parse(&s,&mut d,true,&mut problem) { return false; }
+    let mut j = cert_value::new();
+    let t = cert_value::table(&mut j);
+    if d.fails { cert_value::put_text(&mut j,t,b"allocation",b"all"); }
+    if d.tree { cert_value::put_text(&mut j,t,b"kind",b"tree"); }
+    else {
+        cert_value::put_text(&mut j,t,b"kind",b"graph");
+        lbench_json::put_count(&mut j,t,b"max_edges",d.edges as u64);
+    }
+    lbench_json::put_count(&mut j,t,b"max_nodes",d.nodes as u64);
+    if d.stepped {
+        let steps = cert_value::put_array(&mut j,t,b"steps");
+        for i in 0usize..d.steps.len() { let n = lbench_json::count(&mut j,d.steps[i] as u64); cert_value::push(&mut j,steps,n); }
+    }
+    let values = cert_value::put_array(&mut j,t,b"values");
+    for i in 0usize..d.values.len() { let n = cert_value::integer(&mut j,d.values[i]); cert_value::push(&mut j,values,n); }
+    let text = lbench_json::text(&j,t);
+    put(&mut out,&text);
+    true
+}
+
+fn refused(text: &[u8], reason: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    if read(&text,&mut out,&mut why) { return false; }
+    std::bytes::equal(&why,&reason)
+}
+
+#[test]
+fn a_set_of_inputs_has_one_meaning() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    let good = read(b"{\"max_nodes\":2, \"kind\":\"graph\",\"max_edges\":0,\"values\":[5,0],\"allocation\":\"success\"}",&mut out,&mut why);
+    assert good && why.len() == 0;
+    assert std::bytes::equal(&out,b"{\"kind\":\"graph\",\"max_edges\":0,\"max_nodes\":2,\"values\":[5,0]}");
+    assert refused(b"{\"max_nodes\":2}",b"invalid equivalence domain: missing field `kind` at line 1 column 15");
+    assert refused(b"{\"kind\":\"tree\",\"max_nodes\":2,\"max_edges\":0}",b"invalid equivalence domain: unknown field `max_edges`, expected one of `max_nodes`, `values`, `allocation`, `steps`");
+    assert refused(b"{\"kind\":\"tree\",\"max_nodes\":2,\"values\":[1,1]}",b"equivalence needs 1..=16 nodes and 1..=256 distinct values");
+    assert refused(b"{\"kind\":\"tree\",\"max_nodes\":2,\"values\":[1],\"steps\":[]}",b"equivalence needs a nonempty list of distinct steps");
+}

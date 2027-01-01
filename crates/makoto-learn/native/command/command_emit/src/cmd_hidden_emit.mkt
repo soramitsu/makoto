@@ -1,0 +1,1662 @@
+use cmd_clip::{add, add_all, clip, nearest, put_probe, terms};
+use cmd_count_emit::graph_count;
+use cmd_form::{Words, fill, item, items, joined, made, name, number, references, set, twin, words};
+use cmd_rows_emit::{append, name_rows, row};
+use cmd_sequence_end::{counting, End, positions, put_sequence};
+use learn_failure::{cloned, closed, plain, put, refuse};
+use learn_hidden_graph::Layer;
+use ml_buffer::Buffer;
+
+/// The length of a text that is still worth having twice, for small and for large graphs.
+const MODEST: usize = 16384;
+
+/// A network and the names of its arguments.
+struct Columns {
+    net: MultiNetwork,
+    nodes: Vec<Vec<u8>>,
+    features: Vec<Vec<u8>>,
+    /// The names `p`, `base`, `src`, `dst`, `root`, `fallback`, and for the sums of messages their
+    /// type `ty` and their greatest value `limit`.
+    words: Words,
+    /// Whether the whole sum of messages is kept.
+    wide: bool,
+    /// Whether the result is one byte.
+    scalar: bool,
+    record: Option<Record>,
+    /// The check of the arguments.
+    guards: Vec<u8>,
+}
+
+/// A name, a label and a number.
+fn part(own: &[u8], label: &[u8], c: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&own);
+    b.text(&label);
+    b.uint(c as u64);
+    closed(b)
+}
+
+fn labelled(own: &[u8], label: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&own);
+    b.text(&label);
+    closed(b)
+}
+
+/// `part` for each number below `count`.
+fn parts(own: &[u8], label: &[u8], count: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for c in 0..count {
+        let x = part(&own, &label, c)?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+fn indexed(columns: &[Vec<u8>], index: &[u8]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut w = words();
+    name(&mut w, "index", &index);
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..columns.len() {
+        name(&mut w, "x", &columns[i]);
+        let own = made("{x}[{index}]", &w)?;
+        put(&mut out, own)?;
+    }
+    Ok(out)
+}
+
+fn zero(m: &[Vec<i32>]) -> bool {
+    for i in 0..m.len() {
+        for j in 0..m[i].len()
+            invariant i < m.len()
+        {
+            if m[i][j] != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn identity(m: &[Vec<i32>], width: usize) -> bool {
+    if m.len() != width {
+        return false;
+    }
+    for i in 0..m.len() {
+        for j in 0..m[i].len()
+            invariant i < m.len()
+        {
+            if m[i][j] != (if i == j { 1 } else { 0 }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn unbiased(bias: &[i32]) -> bool {
+    for i in 0..bias.len() {
+        if bias[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the state after layer `k` depends on the state before it.
+fn keeps(h: &Columns, k: usize) -> bool {
+    if k < h.net.layers.len() { !zero(&h.net.layers[k].own) } else { false }
+}
+
+/// The greatest sum of messages is 4096 * 255. The whole sum is necessary when a row subtracts one
+/// channel from another. Otherwise 2550 in one channel saturates the result, even against four bytes
+/// with the weight -2 and the bias -255.
+fn mixed(layers: &[Layer], count: usize) -> bool {
+    for k in 0..layers.len() {
+        if k < count {
+            for i in 0..layers[k].incoming.len()
+                invariant k < layers.len()
+            {
+                let mut below = false;
+                let mut above = false;
+                for j in 0..layers[k].incoming[i].len()
+                    invariant k < layers.len() && i < layers[k].incoming.len()
+                {
+                    below = below || layers[k].incoming[i][j] < 0;
+                    above = above || layers[k].incoming[i][j] > 0;
+                }
+                if below && above {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Between which values a weighted sum lies when each term does.
+struct Range {
+    low: Vec<i32>,
+    high: Vec<i32>,
+}
+
+fn widen(r: &mut Range, weights: &[i32], from: &Range, bias: i32) -> Result<(), Failure>
+    uses alloc
+{
+    let mut low = bias;
+    let mut high = bias;
+    for i in 0..weights.len() {
+        if i < from.low.len() && i < from.high.len() {
+            let a = weights[i] *% from.low[i];
+            let b = weights[i] *% from.high[i];
+            low = low +% if a < b { a } else { b };
+            high = high +% if a < b { b } else { a };
+        }
+    }
+    put(&mut r.low, nearest(low))?;
+    put(&mut r.high, nearest(high))
+}
+
+/// The result at a vertex without incoming edges, if it is the same for every value there. The
+/// intervals follow the matrices of the own state through all layers, because the state can fade out
+/// over several rounds.
+fn isolated(layers: &[Layer], readout: &[i32], bias: i32) -> Result<Option<i32>, Failure>
+    uses alloc
+{
+    let mut state = Range { low: vec_new(), high: vec_new() };
+    for _ in 0..readout.len() {
+        put(&mut state.low, 0)?;
+        put(&mut state.high, 255)?;
+    }
+    for k in 0..layers.len() {
+        let mut next = Range { low: vec_new(), high: vec_new() };
+        for i in 0..layers[k].own.len()
+            invariant k < layers.len()
+        {
+            if i < layers[k].bias.len() {
+                widen(&mut next, &layers[k].own[i], &state, layers[k].bias[i])?;
+            }
+        }
+        state = next;
+    }
+    let mut last = Range { low: vec_new(), high: vec_new() };
+    widen(&mut last, &readout, &state, bias)?;
+    if last.low.len() > 0 && last.high.len() > 0 && last.low[0] == last.high[0] {
+        return Ok(Some(last.low[0]));
+    }
+    Ok(None)
+}
+
+/// Expressions for the state of the vertex `at` before layer `k`.
+fn state(h: &Columns, code: &mut Buffer, k: usize, at: &[u8], local: &[u8]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let width = h.net.node_weights.len();
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if k != 0 {
+        let mut w = twin(&h.words);
+        name(&mut w, "at", &at);
+        for c in 0..width {
+            number(&mut w, "c", c as% i64);
+            let own = made("{p}state{c}[{at}]", &w)?;
+            put(&mut out, own)?;
+        }
+        return Ok(out);
+    }
+    let values = indexed(&h.nodes, &at)?;
+    for c in 0..h.net.node_weights.len() {
+        let mut t = terms();
+        add_all(&mut t, &h.net.node_weights[c], &values);
+        let own = part(&local, "node", c)?;
+        let x = clip(&mut code, &t, &own, 0, true)?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// Expressions for the messages of the edge `i` whose sender has the state `prior`.
+fn messages(h: &Columns, code: &mut Buffer, prior: &[Vec<u8>], i: &[u8]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let values = indexed(&h.features, &i)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for c in 0..h.net.edge_weights.len() {
+        let mut t = terms();
+        if c < prior.len() {
+            add(&mut t, 1, &prior[c]);
+        }
+        add_all(&mut t, &h.net.edge_weights[c], &values);
+        let own = part(&i, "msg", c)?;
+        let x = clip(&mut code, &t, &own, 0, true)?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// Expressions for the state after a layer.
+fn mix(
+    layer: &Layer,
+    code: &mut Buffer,
+    prior: &[Vec<u8>],
+    sums: &[Vec<u8>],
+    local: &[u8],
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for c in 0..layer.bias.len() {
+        let mut t = terms();
+        if c < layer.own.len() {
+            add_all(&mut t, &layer.own[c], &prior);
+        }
+        if c < layer.incoming.len() {
+            add_all(&mut t, &layer.incoming[c], &sums);
+        }
+        let own = part(&local, "out", c)?;
+        let x = clip(&mut code, &t, &own, layer.bias[c], false)?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// Expressions for the state of the vertex `at` after layer `k`, from the sums of its messages.
+fn update(h: &Columns, code: &mut Buffer, k: usize, at: &[u8], local: &[u8]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut prior: Vec<Vec<u8>> = vec_new();
+    if keeps(&h, k) {
+        prior = state(&h, &mut code, k, &at, &local)?;
+    }
+    let mut w = twin(&h.words);
+    name(&mut w, "at", &at);
+    let mut sums: Vec<Vec<u8>> = vec_new();
+    for c in 0..h.net.node_weights.len() {
+        number(&mut w, "c", c as% i64);
+        let value = made("{p}sum{c}[{at}]", &w)?;
+        if h.wide {
+            // No graph exceeds this bound. It stands here for the check of the signed sum below.
+            let bound = part(&local, "bound", c)?;
+            name(&mut w, "bound", &bound);
+            name(&mut w, "value", &value);
+            fill(
+                &mut code,
+                "let {bound} = {value};
+                if {bound} > {limit}u32 {{ {fallback} }}
+",
+                &w,
+            );
+            put(&mut sums, bound)?;
+        } else {
+            put(&mut sums, value)?;
+        }
+    }
+    if k >= h.net.layers.len() {
+        return Err(plain(Error::Shape));
+    }
+    mix(&h.net.layers[k], &mut code, &prior, &sums, &local)
+}
+
+/// Append a pass over the edges that adds the messages of layer `k` for each receiver.
+fn scatter(h: &Columns, code: &mut Buffer, k: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&h.words);
+    number(&mut w, "k", k as% i64);
+    set(&mut w, "i", "{p}i{k}");
+    set(&mut w, "u", "{p}u{k}");
+    set(&mut w, "v", "{p}v{k}");
+    fill(
+        &mut code,
+        "let mut {i}: usize = 0;
+            while {i} < {src}.len()
+                invariant {i} <= {src}.len()
+                decreases {src}.len() - {i}
+            {{
+                let {u} = {src}[{i}] as usize;
+                let {v} = {dst}[{i}] as usize;
+                if {u} >= {base}.len() || {v} >= {base}.len() {{ {fallback} }}
+",
+        &w,
+    );
+    let i = made("{i}", &w)?;
+    let u = made("{u}", &w)?;
+    let prior = state(&h, &mut code, k, &u, &i)?;
+    let sent = messages(&h, &mut code, &prior, &i)?;
+    for c in 0..sent.len() {
+        number(&mut w, "c", c as% i64);
+        set(&mut w, "old", "{i}old{c}");
+        name(&mut w, "msg", &sent[c]);
+        fill(
+            &mut code,
+            "let {old} = {p}sum{c}[{v}];
+                if {old} < {limit} {{
+                    {p}sum{c}[{v}] = {old} + ({msg} as {ty});
+                }}
+",
+            &w,
+        );
+    }
+    fill(&mut code, "{i} = {i} + 1; }}\n", &w);
+    Ok(())
+}
+
+/// Append a pass over the vertices that ends layer `k`. Every row is computed before any channel is
+/// written, because a later row can use the old value of the first channel.
+fn advance(h: &Columns, code: &mut Buffer, k: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&h.words);
+    number(&mut w, "k", k as% i64);
+    set(&mut w, "j", "{p}j{k}");
+    fill(
+        &mut code,
+        "let mut {j}: usize = 0;
+            while {j} < {base}.len()
+                invariant {j} <= {base}.len()
+                decreases {base}.len() - {j}
+            {{
+",
+        &w,
+    );
+    let j = made("{j}", &w)?;
+    let next = update(&h, &mut code, k, &j, &j)?;
+    for c in 0..next.len() {
+        number(&mut w, "c", c as% i64);
+        name(&mut w, "value", &next[c]);
+        fill(
+            &mut code,
+            "{p}state{c}[{j}] = {value};
+                {p}sum{c}[{j}] = 0{ty};
+",
+            &w,
+        );
+    }
+    fill(&mut code, "{j} = {j} + 1; }}\n", &w);
+    Ok(())
+}
+
+/// Append a loop that sums the messages of layer `k` for the vertex `at` alone, and return
+/// expressions for its state after that layer. With `direct` the state of a sender comes from a loop
+/// of its own, and otherwise from the arrays.
+fn gather(
+    h: &Columns,
+    code: &mut Buffer,
+    k: usize,
+    at: &[u8],
+    local: &[u8],
+    direct: bool,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    decreases k
+{
+    if k >= h.net.layers.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut w = twin(&h.words);
+    name(&mut w, "p", &local);
+    name(&mut w, "at", &at);
+    set(&mut w, "i", "{p}edge");
+    set(&mut w, "u", "{p}sender");
+    let totals = parts(&local, "total", h.net.node_weights.len())?;
+    for c in 0..totals.len() {
+        name(&mut w, "total", &totals[c]);
+        fill(&mut code, "let mut {total} = 0u32;\n", &w);
+    }
+    fill(
+        &mut code,
+        "let mut {i}: usize = 0;
+            while {i} < {src}.len()
+                invariant {i} <= {src}.len()
+",
+        &w,
+    );
+    for c in 0..totals.len() {
+        name(&mut w, "total", &totals[c]);
+        fill(&mut code, "invariant {total} <= 255 * {i}\n", &w);
+    }
+    fill(&mut code, "decreases {src}.len() - {i} {{\n", &w);
+    if h.net.layers.len() == 1 || direct {
+        fill(
+            &mut code,
+            "if ({src}[{i}] as usize) >= {base}.len() ||
+                ({dst}[{i}] as usize) >= {base}.len() {{ {fallback} }}
+",
+            &w,
+        );
+    }
+    fill(
+        &mut code,
+        "if ({dst}[{i}] as usize) == {at} {{
+            let {u} = {src}[{i}] as usize;
+            if {u} >= {base}.len() {{ {fallback} }}
+",
+        &w,
+    );
+    let i = made("{i}", &w)?;
+    let u = made("{u}", &w)?;
+    let source = labelled(&local, "source")?;
+    let sender = if k == 0 {
+        state(&h, &mut code, 0, &u, &source)?
+    } else if direct {
+        gather(&h, &mut code, 0, &u, &source, false)?
+    } else {
+        update(&h, &mut code, k - 1, &u, &source)?
+    };
+    let sent = messages(&h, &mut code, &sender, &i)?;
+    for c in 0..sent.len() {
+        if c < totals.len() {
+            name(&mut w, "total", &totals[c]);
+            name(&mut w, "msg", &sent[c]);
+            fill(&mut code, "{total} = {total} + ({msg} as u32);\n", &w);
+        }
+    }
+    fill(&mut code, "}} {i} = {i} + 1; }}\n", &w);
+    let mut own: Vec<Vec<u8>> = vec_new();
+    if keeps(&h, k) {
+        let root = labelled(&local, "root")?;
+        own = if k == 0 {
+            state(&h, &mut code, 0, &at, &root)?
+        } else if direct {
+            gather(&h, &mut code, 0, &at, &root, false)?
+        } else {
+            update(&h, &mut code, k - 1, &at, &root)?
+        };
+    }
+    let last = labelled(&local, "last")?;
+    mix(&h.net.layers[k], &mut code, &own, &totals, &last)
+}
+
+/// Expressions for the results at a vertex with this state.
+fn outputs(h: &Columns, code: &mut Buffer, state: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let p = made("{p}", &h.words)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..h.net.readout.len() {
+        let mut t = terms();
+        add_all(&mut t, &h.net.readout[i], &state);
+        let bias: i32 = if i < h.net.bias.len() { h.net.bias[i] } else { 0 };
+        let own = part(&p, "answer", i)?;
+        let x = clip(&mut code, &t, &own, bias, true)?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// The result of a function from its values: a record, or for the root an array.
+fn construct(record: &Option<Record>, values: &[Vec<u8>], rooted: bool) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut w = words();
+    match record {
+        Some(r) => {
+            let mut members: Vec<Vec<u8>> = vec_new();
+            for i in 0..r.fields.len() {
+                if i < values.len() {
+                    name(&mut w, "name", &r.fields[i]);
+                    name(&mut w, "val", &values[i]);
+                    let own = made("{name}: {val}", &w)?;
+                    put(&mut members, own)?;
+                }
+            }
+            let list = joined(&members)?;
+            name(&mut w, "members", &list);
+            name(&mut w, "ty", &r.ty);
+            return made("{ty} {{ {members} }}", &w);
+        }
+        None => {}
+    }
+    if rooted {
+        let list = joined(&values)?;
+        name(&mut w, "list", &list);
+        return made("[{list}]", &w);
+    }
+    item(&values, 0)
+}
+
+/// Append the last layer for the root, and the result.
+fn put_readout(h: &Columns, code: &mut Buffer, direct: bool) -> Result<(), Failure>
+    uses alloc
+{
+    let n = h.net.layers.len();
+    if n == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let root = made("{root} as usize", &h.words)?;
+    let p = made("{p}", &h.words)?;
+    let state = gather(&h, &mut code, n - 1, &root, &p, direct)?;
+    let values = outputs(&h, &mut code, &state)?;
+    let y = if h.scalar { item(&values, 0)? } else { construct(&h.record, &values, true)? };
+    code.text(&y);
+    Ok(())
+}
+
+/// The end of the equal layers from `k` on, which share their code. The first layer reads the
+/// arguments, and the last but one is computed only at the senders of the root.
+fn group(layers: &[Layer], k: usize) -> usize {
+    let n = layers.len();
+    let mut end = k +% 1;
+    if k == 0 {
+        return end;
+    }
+    while end < n && k < n && end +% 2 < n && layers[end].same(&layers[k])
+        invariant n == layers.len()
+        decreases n - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// Append all layers and the result for the root, with arrays of this length.
+fn pass(h: &Columns, code: &mut Buffer, capacity: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let n = h.net.layers.len();
+    let mut w = twin(&h.words);
+    number(&mut w, "capacity", capacity as% i64);
+    for c in 0..h.net.node_weights.len() {
+        number(&mut w, "c", c as% i64);
+        if n > 1 {
+            fill(&mut code, "let mut {p}sum{c} = [0{ty}; {capacity}];\n", &w);
+        }
+        if n > 2 {
+            fill(&mut code, "let mut {p}state{c} = [0u8; {capacity}];\n", &w);
+        }
+    }
+    let mut next: usize = 0;
+    for k in 0..n {
+        if k == next && k +% 1 < n {
+            let end = group(&h.net.layers, k);
+            let count = end -% k;
+            number(&mut w, "k", k as% i64);
+            number(&mut w, "count", count as% i64);
+            set(&mut w, "step", "{p}step{k}");
+            if count > 1 {
+                fill(
+                    &mut code,
+                    "let mut {step}: usize = 0;
+                    while {step} < {count}
+                        invariant {step} <= {count}
+                        decreases {count} - {step}
+                    {{
+",
+                    &w,
+                );
+            }
+            scatter(&h, &mut code, k)?;
+            if k +% 2 < n {
+                advance(&h, &mut code, k)?;
+            }
+            if count > 1 {
+                fill(&mut code, "{step} = {step} + 1; }}\n", &w);
+            }
+            next = end;
+        }
+    }
+    put_readout(&h, &mut code, false)
+}
+
+/// A network with one row of weights for its result.
+fn single(model: &Network) -> Result<MultiNetwork, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Vec<i32>> = vec_new();
+    for c in 0..model.node_weights.len() {
+        let own = cloned::<i32>(&model.node_weights[c])?;
+        put(&mut nodes, own)?;
+    }
+    let mut edges: Vec<Vec<i32>> = vec_new();
+    for c in 0..model.edge_weights.len() {
+        let own = cloned::<i32>(&model.edge_weights[c])?;
+        put(&mut edges, own)?;
+    }
+    let mut layers: Vec<Layer> = vec_new();
+    for k in 0..model.layers.len() {
+        let own = model.layers[k].copied()?;
+        put(&mut layers, own)?;
+    }
+    let mut readout: Vec<Vec<i32>> = vec_new();
+    let own = cloned::<i32>(&model.readout)?;
+    put(&mut readout, own)?;
+    let mut bias: Vec<i32> = vec_new();
+    put(&mut bias, model.bias)?;
+    Ok(
+        MultiNetwork {
+            node_weights: nodes,
+            edge_weights: edges,
+            layers: layers,
+            readout: readout,
+            bias: bias,
+        },
+    )
+}
+
+/// Let `ty` and `limit` stand for the type and the greatest value of the sums.
+fn name_sums(w: &mut Words, wide: bool)
+    uses alloc
+{
+    if wide {
+        name(&mut w, "ty", "u32");
+        number(&mut w, "limit", 1044480);
+    } else {
+        name(&mut w, "ty", "u16");
+        number(&mut w, "limit", 2550);
+    }
+}
+
+fn render(
+    model: &Network,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    direct: bool,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if !model.valid() {
+        return Err(refuse(Error::Domain, "invalid hidden graph dimensions or coefficients"));
+    }
+    let net = single(&model)?;
+    let n = net.node_width();
+    let e = net.edge_width();
+    let last = n +% e +% 2;
+    if names.len() != last +% 1 {
+        return Err(refuse(Error::Domain, "wrong argument count for hidden graph network"));
+    }
+    let shared = items(&names, 0, last)?;
+    let args = references(&shared)?;
+    let mut w = words();
+    name(&mut w, "p", &prefix);
+    name(&mut w, "teacher", &teacher);
+    name(&mut w, "args", &args);
+    let own = item(&names, 0)?;
+    name(&mut w, "base", &own);
+    name(&mut w, "nodes", &own);
+    let own = item(&names, n)?;
+    name(&mut w, "src", &own);
+    let own = item(&names, n +% 1)?;
+    name(&mut w, "dst", &own);
+    let own = item(&names, last)?;
+    name(&mut w, "root", &own);
+    set(&mut w, "fallback", "return {teacher}(&{args}, {root});");
+    let depth = net.layers.len();
+    let wide = mixed(&net.layers, depth -% 1);
+    name_sums(&mut w, wide);
+    let nodes = items(&names, 0, n)?;
+    let features = items(&names, n +% 2, last)?;
+    let mut code = Buffer::new();
+    fill(
+        &mut code,
+        "if {base}.len() > 4096 || {src}.len() > 4096 ||
+         ({root} as usize) >= {base}.len() || {src}.len() != {dst}.len()",
+        &w,
+    );
+    put_lengths(&mut code, &w, &nodes, &features);
+    let alone = isolated(&net.layers, &model.readout, model.bias)?;
+    match alone {
+        Some(y) => {
+            number(&mut w, "y", y as i64);
+            fill(&mut code, "if {src}.len() == 0 {{ return {y}u8; }}\n", &w);
+        }
+        None => {}
+    }
+    let h = Columns {
+        net: net,
+        nodes: nodes,
+        features: features,
+        words: w,
+        wide: wide,
+        scalar: true,
+        record: None,
+        guards: vec_new(),
+    };
+    if direct {
+        fill(&mut code, "if {src}.len() <= 16 {{\n", &h.words);
+        put_readout(&h, &mut code, true)?;
+        fill(&mut code, "}} else {{\n", &h.words);
+    }
+    // Small graphs get small arrays when the source stays modest. A network with one layer has no
+    // arrays.
+    let mut full = Buffer::new();
+    pass(&h, &mut full, 4096)?;
+    let small = depth > 1 && full.data.len() <= MODEST;
+    if small {
+        fill(&mut code, "if {base}.len() <= 64 {{\n", &h.words);
+        pass(&h, &mut code, 64)?;
+        fill(&mut code, "}} else {{\n", &h.words);
+    }
+    if depth > 1 {
+        match alone {
+            Some(y) => {
+                put_probe(&mut code, &h.words, y);
+            }
+            None => {}
+        }
+    }
+    let rest = closed(full)?;
+    code.text(&rest);
+    if small {
+        code.byte(125);
+    }
+    if direct {
+        code.byte(125);
+    }
+    closed(code)
+}
+
+/// Append the comparisons of the lengths of all slices, and the call for a malformed graph.
+fn put_lengths(code: &mut Buffer, w: &Words, nodes: &[Vec<u8>], features: &[Vec<u8>])
+    uses alloc
+{
+    let mut w = twin(&w);
+    for i in 0..nodes.len() {
+        if i > 0 {
+            name(&mut w, "name", &nodes[i]);
+            fill(&mut code, " || {base}.len() != {name}.len()", &w);
+        }
+    }
+    for i in 0..features.len() {
+        name(&mut w, "name", &features[i]);
+        fill(&mut code, " || {src}.len() != {name}.len()", &w);
+    }
+    fill(&mut code, " {{ {fallback} }}\n", &w);
+}
+
+pub fn emit(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+> {
+    if names.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    render(&model, &names, &prefix, &teacher, false)
+}
+
+pub fn small_graphs(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Option<Variant>,
+    Failure,
+> {
+    if model.layers.len() != 2 {
+        return Ok(None);
+    }
+    if !zero(&model.layers[1].own) {
+        return Ok(None);
+    }
+    let body = render(&model, &names, &prefix, &teacher, true)?;
+    let own = cloned::<u8>("small-graph-gather")?;
+    Ok(Some(Variant { name: own, body: body }))
+}
+
+/// Whether the last layer and the readout only add the messages.
+fn sums_directly(h: &Columns) -> bool {
+    let n = h.net.layers.len();
+    let width = h.net.node_weights.len();
+    if n == 0 {
+        return false;
+    }
+    identity(&h.net.layers[n - 1].incoming, width)
+        && identity(&h.net.readout, width)
+        && zero(&h.net.layers[n - 1].own)
+        && unbiased(&h.net.layers[n - 1].bias)
+        && unbiased(&h.net.bias)
+}
+
+/// Whether the first of two layers only adds the messages.
+fn fused(h: &Columns) -> bool {
+    h.net.layers.len() == 2
+        && unbiased(&h.net.layers[0].bias)
+        && zero(&h.net.layers[0].own)
+        && identity(&h.net.layers[0].incoming, h.net.node_weights.len())
+}
+
+/// The sum of a row of weights, or `None` when one is negative.
+fn total(weights: &[Vec<i32>], c: usize) -> Option<i32> {
+    let mut sum: i32 = 0;
+    if c < weights.len() {
+        for j in 0..weights[c].len()
+            invariant c < weights.len()
+        {
+            if weights[c][j] < 0 {
+                return None;
+            }
+            sum = sum +% weights[c][j];
+        }
+    }
+    Some(sum)
+}
+
+/// Append a pass over the edges that adds the messages of layer `k`, without a sum above a byte. They
+/// go to the arrays `buffer` of the receivers, or without one into a single sum for each channel.
+/// The features of the edges can join that sum when no weight is negative, and otherwise each
+/// message is clipped on its own. 4096 messages of (1 + 8 * 2) bytes fit in a `u32`.
+fn put_direct(h: &Columns, code: &mut Buffer, k: usize, buffer: &[u8]) -> Result<(), Failure>
+    uses alloc
+{
+    let pool = buffer.len() == 0;
+    let width = h.net.edge_weights.len();
+    let mut merged = pool;
+    for c in 0..width {
+        if total(&h.net.edge_weights, c) == None {
+            merged = false;
+        }
+    }
+    let mut w = twin(&h.words);
+    number(&mut w, "k", k as% i64);
+    name(&mut w, "buffer", &buffer);
+    set(&mut w, "i", "{p}edge{k}");
+    set(&mut w, "u", "{p}from{k}");
+    set(&mut w, "v", "{p}to{k}");
+    let mut bounds = Buffer::new();
+    if pool {
+        for c in 0..width {
+            let more: i32 = if merged {
+                match total(&h.net.edge_weights, c) {
+                    Some(x) => x,
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            number(&mut w, "c", c as% i64);
+            number(&mut w, "max_msg", 255 *% (1 +% more as i64));
+            fill(&mut code, "let mut {p}wide{c} = 0u32;\n", &w);
+            fill(&mut bounds, "invariant {p}wide{c} <= ({i} as u32) * {max_msg}u32\n", &w);
+        }
+    }
+    let list = closed(bounds)?;
+    name(&mut w, "bounds", &list);
+    fill(
+        &mut code,
+        "let mut {i}: usize = 0;
+            while {i} < {src}.len()
+            invariant {i} <= {src}.len()
+            {bounds}decreases {src}.len() - {i} {{
+            let {u} = {src}[{i}] as usize;
+            let {v} = {dst}[{i}] as usize;
+            if {u} >= {base}.len() || {v} >= {base}.len() {{ {fallback} }}
+",
+        &w,
+    );
+    let i = made("{i}", &w)?;
+    let u = made("{u}", &w)?;
+    let from = state(&h, &mut code, k, &u, &i)?;
+    let sent = if merged { from } else { messages(&h, &mut code, &from, &i)? };
+    for c in 0..sent.len() {
+        number(&mut w, "c", c as% i64);
+        name(&mut w, "msg", &sent[c]);
+        if pool {
+            fill(&mut code, "{p}wide{c} = {p}wide{c} + ({msg} as u32)", &w);
+            if merged {
+                put_features(&h, &mut code, c, &i);
+            }
+            fill(&mut code, ";\n", &w);
+        } else {
+            set(&mut w, "old", "{p}{buffer}{c}[{v}]");
+            set(&mut w, "sum", "{p}new{k}c{c}");
+            fill(
+                &mut code,
+                "let {sum}=({old} as u16) + ({msg} as u16);
+                    {old} = if {sum} > 255 {{255u8}} else {{{sum} as u8}};
+",
+                &w,
+            );
+        }
+    }
+    fill(&mut code, "{i} = {i} + 1; }}\n", &w);
+    if pool {
+        for c in 0..width {
+            number(&mut w, "c", c as% i64);
+            fill(
+                &mut code,
+                "let {p}pool{c} = if {p}wide{c} > 255 {{ 255u8 }} else {{ {p}wide{c} as u8 }};\n",
+                &w,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Append each feature of the edge `i` as often as its weight says.
+fn put_features(h: &Columns, code: &mut Buffer, c: usize, i: &[u8])
+    uses alloc
+{
+    let mut w = words();
+    name(&mut w, "i", &i);
+    if c < h.net.edge_weights.len() {
+        for j in 0..h.net.edge_weights[c].len()
+            invariant c < h.net.edge_weights.len()
+        {
+            if j < h.features.len() {
+                name(&mut w, "x", &h.features[j]);
+                for n in 0..2i32
+                    invariant c < h.net.edge_weights.len() && j < h.net.edge_weights[c].len()
+                {
+                    if n < h.net.edge_weights[c][j] {
+                        fill(&mut code, " + ({x}[{i}] as u32)", &w);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Append all layers but the last one. With `direct` the last one adds its messages in place.
+fn put_layers(h: &Columns, code: &mut Buffer, capacity: usize, direct: bool) -> Result<(), Failure>
+    uses alloc
+{
+    let depth = h.net.layers.len();
+    // A sum of sums can go into the bytes of the state in both passes.
+    let fuse = direct && fused(&h);
+    let mut w = twin(&h.words);
+    number(&mut w, "cap", capacity as% i64);
+    for c in 0..h.net.node_weights.len() {
+        number(&mut w, "c", c as% i64);
+        if !direct || (depth > 1 && !fuse) {
+            fill(&mut code, "let mut {p}sum{c} = [0{ty}; {cap}];\n", &w);
+        }
+        if depth > 1 {
+            fill(&mut code, "let mut {p}state{c} = [0u8; {cap}];\n", &w);
+        }
+    }
+    for k in 0..depth {
+        if k +% 1 < depth {
+            if fuse {
+                put_direct(&h, &mut code, k, "state")?;
+            } else {
+                scatter(&h, &mut code, k)?;
+                advance(&h, &mut code, k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Append an array for each of `count` results.
+fn put_results(code: &mut Buffer, w: &Words, count: usize)
+    uses alloc
+{
+    let mut w = twin(&w);
+    for c in 0..count {
+        number(&mut w, "c", c as% i64);
+        fill(&mut code, "let mut {p}result{c} = [0u8; {cap}];\n", &w);
+    }
+}
+
+/// Expressions for the results at the vertex `j`.
+fn results(h: &Columns, code: &mut Buffer, w: &Words, direct: bool, count: usize) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    if direct {
+        let mut out: Vec<Vec<u8>> = vec_new();
+        for c in 0..count {
+            number(&mut w, "c", c as% i64);
+            let own = made("{p}result{c}[{j}]", &w)?;
+            put(&mut out, own)?;
+        }
+        return Ok(out);
+    }
+    let j = made("{j}", &w)?;
+    update(&h, &mut code, h.net.layers.len() -% 1, &j, &j)
+}
+
+/// Code for the rows of a sequence, whose context is the sum of the states of all vertices. With
+/// `fuse` the messages go into that sum without an array. No message is negative, so clipping at the
+/// receivers first changes nothing.
+fn sequence(h: &Columns, r: &Option<Readout>, rows: Rows, capacity: usize, fuse: bool) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut code = Buffer::new();
+    let direct = sums_directly(&h);
+    let last = h.net.layers.len() -% 1;
+    let width = h.net.node_weights.len();
+    let mut w = twin(&h.words);
+    number(&mut w, "cap", capacity as% i64);
+    put_layers(&h, &mut code, capacity, direct)?;
+    let p = made("{p}", &w)?;
+    let context = parts(&p, "pool", width)?;
+    if fuse {
+        put_direct(&h, &mut code, last, "")?;
+    } else {
+        if direct {
+            put_results(&mut code, &w, width);
+            put_direct(&h, &mut code, last, "result")?;
+        } else {
+            scatter(&h, &mut code, last)?;
+        }
+        for c in 0..context.len() {
+            name(&mut w, "name", &context[c]);
+            fill(&mut code, "let mut {name} = 0u8;\n", &w);
+        }
+        set(&mut w, "j", "{p}row");
+        fill(
+            &mut code,
+            "let mut {j}: usize = 0;
+                while {j} < {base}.len()
+                invariant {j} <= {base}.len()
+                decreases {base}.len() - {j} {{
+",
+            &w,
+        );
+        let states = results(&h, &mut code, &w, direct, width)?;
+        for c in 0..context.len() {
+            if c < states.len() {
+                number(&mut w, "c", c as% i64);
+                name(&mut w, "name", &context[c]);
+                name(&mut w, "value", &states[c]);
+                fill(
+                    &mut code,
+                    "let {p}total{c} = ({name} as u16) + ({value} as u16);
+                    {name} = if {p}total{c} > 255 {{255u8}} else {{{p}total{c} as u8}};
+",
+                    &w,
+                );
+            }
+        }
+        fill(&mut code, "{j} = {j} + 1; }}\n", &w);
+    }
+    let count = stream_count(&h, &mut code, &r, rows)?;
+    put_sequence(&mut code, &r, &h.words, rows, &context, &count, fuse || capacity == 64)?;
+    closed(code)
+}
+
+/// Append the statements for the number of rows, if the size of the graph gives it, and return an
+/// expression for it.
+fn stream_count(h: &Columns, code: &mut Buffer, r: &Option<Readout>, rows: Rows) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    match counting(&r) {
+        Some(rule) => {
+            let mut w = twin(&h.words);
+            name_rows(&mut w, rows);
+            let src = made("{src}", &w)?;
+            let root = made("{root}", &w)?;
+            graph_count(&mut code, &w, rule, &h.nodes, &src, &root)
+        }
+        None => Ok(vec_new()),
+    }
+}
+
+/// Code for one row for each vertex, or for as many as the gate says. The space is reserved once.
+/// With `optimize` a result of single bytes is copied as a whole.
+fn listed(h: &Columns, rows: Rows, gate: Option<Gate>, capacity: usize, optimize: bool) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let last = h.net.layers.len() -% 1;
+    let gated = gate != None;
+    let direct = (gated || optimize) && sums_directly(&h);
+    let mut code = Buffer::new();
+    let mut w = twin(&h.words);
+    number(&mut w, "cap", capacity as% i64);
+    put_layers(&h, &mut code, capacity, direct)?;
+    if direct {
+        put_results(&mut code, &w, rows.width);
+        put_direct(&h, &mut code, last, "result")?;
+    } else {
+        scatter(&h, &mut code, last)?;
+    }
+    name_rows(&mut w, rows);
+    set(&mut w, "j", "{p}row");
+    match gate {
+        Some(g) => {
+            put_gated(&h, &mut code, &w, rows, g, direct, optimize)?;
+        }
+        None => {
+            fill(
+                &mut code,
+                "let mut {out}: {ty} = vec_new();
+            let {p}reserved = vec_try_reserve(&mut {out}, {base}.len());
+            if !{p}reserved {{ return {failure}; }}
+",
+                &w,
+            );
+            if direct && !rows.array {
+                fill(
+                    &mut code,
+                    "vec_extend_from_slice(&mut {out}, &{p}result0[0..{base}.len()]); if {out}.len() != {base}.len() {{ return {failure}; }}\n",
+                    &w,
+                );
+            } else {
+                fill(
+                    &mut code,
+                    "let mut {j}: usize = 0;
+                while {j} < {base}.len()
+                invariant {j} <= {base}.len()
+                invariant {base}.len() <= capacity({out})
+                decreases {base}.len() - {j} {{
+                if {out}.len() >= {base}.len() {{ return {failure}; }}
+",
+                    &w,
+                );
+                let own = produced(&h, &mut code, &w, rows, direct)?;
+                name(&mut w, "row", &own);
+                fill(
+                    &mut code,
+                    "vec_push(&mut {out},{row}); {j} = {j} + 1; }}
+                if {out}.len() != {base}.len() {{ return {failure}; }}
+",
+                    &w,
+                );
+            }
+        }
+    }
+    fill(&mut code, "{success}", &w);
+    closed(code)
+}
+
+/// The row of the vertex `j`.
+fn produced(h: &Columns, code: &mut Buffer, w: &Words, rows: Rows, direct: bool) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let found = results(&h, &mut code, &w, direct, rows.width)?;
+    if direct {
+        return row(rows, &found);
+    }
+    let values = outputs(&h, &mut code, &found)?;
+    row(rows, &values)
+}
+
+fn put_gated(
+    h: &Columns,
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    gate: Gate,
+    direct: bool,
+    optimize: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    fill(&mut code, "let mut {out}: {ty} = vec_new();\n", &w);
+    let copies = if gate.above > gate.below { gate.above } else { gate.below };
+    name(&mut w, "invariant", "");
+    name(&mut w, "reserved", "");
+    if optimize && copies > 0 {
+        fill(&mut code, "let {p}hint = vec_try_reserve(&mut {out}, {base}.len());\n", &w);
+        if copies == 1 {
+            // A filter needs at most one row for each vertex. When there is no room for all, the
+            // teacher can still grow its vector step by step.
+            fill(&mut code, "if !{p}hint {{ {fallback} }}\n", &w);
+            set(&mut w, "invariant", "invariant {base}.len() <= capacity({out})");
+            set(&mut w, "reserved", "{base}.len()");
+        }
+    }
+    fill(
+        &mut code,
+        "let mut {j}: usize = 0;
+                while {j} < {base}.len()
+                invariant {j} <= {base}.len()
+                {invariant}
+                decreases {base}.len() - {j} {{
+",
+        &w,
+    );
+    let own = produced(&h, &mut code, &w, rows, direct)?;
+    let field = item(&h.nodes, gate.feature)?;
+    name(&mut w, "field", &field);
+    let feature = made("{field}[{j}]", &w)?;
+    let out = made("{out}", &w)?;
+    let failure = made("{failure}", &w)?;
+    let p = made("{p}", &w)?;
+    let reserved = made("{reserved}", &w)?;
+    let text = append(gate, &feature, &own, &out, &failure, &p, &reserved)?;
+    code.text(&text);
+    fill(&mut code, "{j} = {j} + 1; }}\n", &w);
+    Ok(())
+}
+
+/// Append code for arrays with the results of each vertex.
+fn put_vertices(h: &Columns, code: &mut Buffer, capacity: usize, direct: bool) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let last = h.net.layers.len() -% 1;
+    let mut w = twin(&h.words);
+    number(&mut w, "cap", capacity as% i64);
+    let p = made("{p}", &w)?;
+    let arrays = parts(&p, "result", h.net.readout.len())?;
+    put_results(&mut code, &w, arrays.len());
+    put_layers(&h, &mut code, capacity, direct)?;
+    if direct {
+        put_direct(&h, &mut code, last, "result")?;
+    } else {
+        scatter(&h, &mut code, last)?;
+        set(&mut w, "j", "{p}row");
+        fill(
+            &mut code,
+            "let mut {j}: usize = 0;
+                while {j} < {base}.len()
+                invariant {j} <= {base}.len()
+                decreases {base}.len() - {j} {{
+",
+            &w,
+        );
+        let j = made("{j}", &w)?;
+        let state = update(&h, &mut code, last, &j, &j)?;
+        let values = outputs(&h, &mut code, &state)?;
+        for c in 0..arrays.len() {
+            if c < values.len() {
+                name(&mut w, "array", &arrays[c]);
+                name(&mut w, "y", &values[c]);
+                fill(&mut code, "{array}[{j}] = {y};\n", &w);
+            }
+        }
+        fill(&mut code, "{j} = {j} + 1; }}\n", &w);
+    }
+    let y = construct(&h.record, &arrays, false)?;
+    code.text(&y);
+    Ok(())
+}
+
+/// `capacity` is the greatest number of vertices, or 0 for a function of the root. With `last` there
+/// is one more argument than the slices. `failure` is the result for a malformed graph, or empty
+/// for that of the teacher.
+fn prepared(
+    model: &MultiNetwork,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    capacity: usize,
+    last: bool,
+    failure: &[u8],
+    record: Option<Record>,
+) -> Result<Columns, Failure>
+    uses alloc
+{
+    let n = model.node_width();
+    let slices = n +% model.edge_width() +% 2;
+    let expected = if last { slices +% 1 } else { slices };
+    if names.len() != expected || capacity > 4096 {
+        return Err(refuse(Error::Domain, "wrong output capacity or graph arguments"));
+    }
+    let shared = items(&names, 0, slices)?;
+    let args = references(&shared)?;
+    let mut w = words();
+    name(&mut w, "p", &prefix);
+    name(&mut w, "teacher", &teacher);
+    name(&mut w, "args", &args);
+    let own = item(&names, 0)?;
+    name(&mut w, "base", &own);
+    name(&mut w, "nodes", &own);
+    let own = item(&names, n)?;
+    name(&mut w, "src", &own);
+    let own = item(&names, n +% 1)?;
+    name(&mut w, "dst", &own);
+    let own = item(&names, slices)?;
+    name(&mut w, "root", &own);
+    if last {
+        set(&mut w, "args", "{args}, {root}");
+    }
+    number(&mut w, "cap", capacity as% i64);
+    if capacity == 0 {
+        set(&mut w, "invalid", "({root} as usize) >= {base}.len() || {base}.len() > 4096");
+    } else {
+        set(&mut w, "invalid", "{base}.len() == 0 || {base}.len() > {cap}");
+    }
+    if failure.len() > 0 {
+        name(&mut w, "failure", &failure);
+        set(&mut w, "fallback", "return {failure};");
+    } else {
+        set(&mut w, "fallback", "return {teacher}(&{args});");
+    }
+    let depth = model.layers.len();
+    let wide = mixed(&model.layers, if capacity == 0 { depth -% 1 } else { depth });
+    name_sums(&mut w, wide);
+    let nodes = items(&names, 0, n)?;
+    let features = items(&names, n +% 2, slices)?;
+    let mut code = Buffer::new();
+    fill(&mut code, "if {invalid} || {src}.len() > 4096 || {src}.len() != {dst}.len()", &w);
+    put_lengths(&mut code, &w, &nodes, &features);
+    let guards = closed(code)?;
+    let net = model.copied()?;
+    Ok(
+        Columns {
+            net: net,
+            nodes: nodes,
+            features: features,
+            words: w,
+            wide: wide,
+            scalar: false,
+            record: record,
+            guards: guards,
+        },
+    )
+}
+
+fn invalid() -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, "invalid multi-output network")
+}
+
+fn variant(label: &[u8], body: Buffer) -> Result<Option<Variant>, Failure>
+    uses alloc
+{
+    let own = cloned::<u8>(&label)?;
+    let text = closed(body)?;
+    Ok(Some(Variant { name: own, body: text }))
+}
+
+/// Append the result of a graph without edges, if it is the same for all values of its vertices. For
+/// arrays it has to be zero, since that is what stands after the last vertex.
+fn put_edgeless(h: &Columns, guards: &mut Buffer, capacity: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&h.words);
+    number(&mut w, "n", capacity as% i64);
+    let mut values: Vec<Vec<u8>> = vec_new();
+    for i in 0..h.net.readout.len() {
+        let bias: i32 = if i < h.net.bias.len() { h.net.bias[i] } else { 0 };
+        let alone = isolated(&h.net.layers, &h.net.readout[i], bias)?;
+        match alone {
+            Some(y) => {
+                if capacity > 0 {
+                    if y != 0 {
+                        return Ok(());
+                    }
+                    let own = made("[0u8; {n}]", &w)?;
+                    put(&mut values, own)?;
+                } else {
+                    number(&mut w, "y", y as i64);
+                    let own = made("{y}u8", &w)?;
+                    put(&mut values, own)?;
+                }
+            }
+            None => {
+                return Ok(());
+            }
+        }
+    }
+    let answer = construct(&h.record, &values, capacity == 0)?;
+    name(&mut w, "answer", &answer);
+    fill(&mut guards, "if {src}.len() == 0 {{ return {answer}; }}\n", &w);
+    Ok(())
+}
+
+/// The number of fields.
+fn members(record: &Option<Record>) -> Option<usize> {
+    match record {
+        Some(r) => Some(r.fields.len()),
+        None => None,
+    }
+}
+
+pub fn emit_multi(
+    model: &MultiNetwork,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    capacity: Option<usize>,
+    record: Option<Record>,
+) -> Result<Bodies, Failure> {
+    if names.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if !model.valid() {
+        return Err(invalid());
+    }
+    let fields = members(&record);
+    let cap: usize = match capacity {
+        Some(n) => {
+            if n == 0 {
+                return Err(refuse(Error::Domain, "wrong output capacity or graph arguments"));
+            }
+            n
+        }
+        None => 0,
+    };
+    let fits = match fields {
+        Some(n) => n == model.readout.len(),
+        None => cap == 0 || model.readout.len() == 1,
+    };
+    if !fits {
+        return Err(invalid());
+    }
+    let h = prepared(&model, &names, &prefix, &teacher, cap, cap == 0, "", record)?;
+    let mut guards = Buffer::new();
+    guards.text(&h.guards);
+    put_edgeless(&h, &mut guards, cap)?;
+    let guards = closed(guards)?;
+    if cap > 0 { over_vertices(&h, &guards, cap) } else { at_root(&h, &guards) }
+}
+
+/// The results of each vertex. The last sum can go straight into the arrays when it is the result.
+fn over_vertices(h: &Columns, guards: &[u8], capacity: usize) -> Result<Bodies, Failure>
+    uses alloc
+{
+    let mut code = Buffer::new();
+    code.text(&guards);
+    put_vertices(&h, &mut code, capacity, false)?;
+    let standard = closed(code)?;
+    if !sums_directly(&h) {
+        return Ok(Bodies { standard: standard, variant: None });
+    }
+    let mut code = Buffer::new();
+    code.text(&guards);
+    put_vertices(&h, &mut code, capacity, true)?;
+    let other = variant("direct-output-scatter", code)?;
+    Ok(Bodies { standard: standard, variant: other })
+}
+
+fn at_root(h: &Columns, guards: &[u8]) -> Result<Bodies, Failure>
+    uses alloc
+{
+    let depth = h.net.layers.len();
+    let mut full = Buffer::new();
+    pass(&h, &mut full, 4096)?;
+    let body = closed(full)?;
+    let mut w = twin(&h.words);
+    name(&mut w, "guards", &guards);
+    let mut code = Buffer::new();
+    if depth > 1 && body.len() <= MODEST {
+        fill(&mut code, "if {base}.len() <= 64 {{\n", &w);
+        pass(&h, &mut code, 64)?;
+        name(&mut w, "body", &body);
+        fill(&mut code, "}} else {{ {body} }}\n", &w);
+    } else {
+        code.text(&body);
+    }
+    let rest = closed(code)?;
+    let mut code = Buffer::new();
+    code.text(&guards);
+    code.text(&rest);
+    let standard = closed(code)?;
+    if depth != 2 || keeps(&h, 1) {
+        return Ok(Bodies { standard: standard, variant: None });
+    }
+    let mut tiny = Buffer::new();
+    fill(&mut tiny, "{guards} if {src}.len() <= 16 {{", &w);
+    put_readout(&h, &mut tiny, true)?;
+    name(&mut w, "standard", &rest);
+    fill(&mut tiny, "}} else {{ {standard} }}", &w);
+    let other = variant("small-graph-gather", tiny)?;
+    Ok(Bodies { standard: standard, variant: other })
+}
+
+pub fn emit_rows(
+    model: &MultiNetwork,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    listing: &Listing,
+) -> Result<Bodies, Failure> {
+    if names.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if !model.valid() {
+        return Err(invalid());
+    }
+    let rows = listing.rows;
+    let mut width = model.readout.len();
+    let mut last = false;
+    let ended = match listing.end {
+        Some(r) => {
+            width = r.decoder.initial.len();
+            last = names.len() == model.node_width() +% model.edge_width() +% 3
+                && match r.end {
+                    End::Byte => false,
+                    End::Count(_) => true,
+                    End::Guarded(_) => true,
+                };
+            true
+        }
+        None => false,
+    };
+    if rows.width != width {
+        return Err(invalid());
+    }
+    let mut w = words();
+    name(&mut w, "p", &prefix);
+    name_rows(&mut w, rows);
+    let failure = if listing.total && (ended || listing.gate != None) {
+        made("{failure}", &w)?
+    } else {
+        vec_new()
+    };
+    let h = prepared(&model, &names, &prefix, &teacher, 4096, last, &failure, None)?;
+    match listing.end {
+        Some(_) => sequences(&h, &listing.end, rows, listing.total),
+        None => vectors(&h, rows, listing.gate),
+    }
+}
+
+/// `{guards}{body}`
+fn guarded(h: &Columns, body: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&h.guards);
+    b.text(&body);
+    closed(b)
+}
+
+/// Code that has small arrays for a small graph.
+fn compact(h: &Columns, small: &[u8], large: &[u8]) -> Result<Option<Variant>, Failure>
+    uses alloc
+{
+    let mut w = words();
+    name(&mut w, "guards", &h.guards);
+    let base = item(&h.nodes, 0)?;
+    name(&mut w, "base", &base);
+    name(&mut w, "small", &small);
+    name(&mut w, "large", &large);
+    let mut b = Buffer::new();
+    fill(&mut b, "{guards} if {base}.len() <= 64 {{ {small} }} else {{ {large} }}", &w);
+    variant("compact-node-buffers", b)
+}
+
+/// The rows of the vertices. All messages arrive before the first row is chosen.
+fn vectors(h: &Columns, rows: Rows, gate: Option<Gate>) -> Result<Bodies, Failure>
+    uses alloc
+{
+    let standard = listed(&h, rows, gate, 4096, false)?;
+    let small = listed(&h, rows, gate, 64, true)?;
+    let whole = guarded(&h, &standard)?;
+    if sums_directly(&h) {
+        let large = listed(&h, rows, gate, 4096, true)?;
+        let other = compact(&h, &small, &large)?;
+        return Ok(Bodies { standard: whole, variant: other });
+    }
+    let other = compact(&h, &small, &standard)?;
+    Ok(Bodies { standard: whole, variant: other })
+}
+
+fn sequences(h: &Columns, r: &Option<Readout>, rows: Rows, total: bool) -> Result<Bodies, Failure>
+    uses alloc
+{
+    if positions(&r) {
+        return positional(&h, &r, rows, total);
+    }
+    let body = sequence(&h, &r, rows, 4096, false)?;
+    let standard = guarded(&h, &body)?;
+    if sums_directly(&h) {
+        let fused = sequence(&h, &r, rows, 4096, true)?;
+        let mut b = Buffer::new();
+        b.text(&h.guards);
+        b.text(&fused);
+        let other = variant("fused-message-pool", b)?;
+        return Ok(Bodies { standard: standard, variant: other });
+    }
+    let small = sequence(&h, &r, rows, 64, false)?;
+    let other = compact(&h, &small, &body)?;
+    Ok(Bodies { standard: standard, variant: other })
+}
+
+/// Rows that depend on the position alone need no network. The ends of the edges are still checked.
+fn positional(h: &Columns, r: &Option<Readout>, rows: Rows, total: bool) -> Result<Bodies, Failure>
+    uses alloc
+{
+    let mut fast = Buffer::new();
+    fast.text(&h.guards);
+    fill(
+        &mut fast,
+        "let mut {p}j=0usize;
+                    while {p}j<{src}.len()
+                    invariant {p}j<={src}.len()
+                    decreases {src}.len()-{p}j {{
+                        if ({src}[{p}j] as usize)>={base}.len() || ({dst}[{p}j] as usize)>={base}.len() {{ {fallback} }}
+                        {p}j={p}j+1;
+                    }}
+",
+        &h.words,
+    );
+    let count = stream_count(&h, &mut fast, &r, rows)?;
+    let checked = closed(fast)?;
+    let mut fast = Buffer::new();
+    fast.text(&checked);
+    let mut context: Vec<Vec<u8>> = vec_new();
+    put_sequence(&mut fast, &r, &h.words, rows, &context, &count, true)?;
+    let other = variant("position-sequence", fast)?;
+    if total {
+        let body = sequence(&h, &r, rows, 4096, false)?;
+        let standard = guarded(&h, &body)?;
+        return Ok(Bodies { standard: standard, variant: other });
+    }
+    // The other code can also leave the network out. Zeros take the places of the context, so that
+    // the previous row and the position keep theirs.
+    for _ in 0..h.net.node_weights.len() {
+        let own = cloned::<u8>("0u8")?;
+        put(&mut context, own)?;
+    }
+    let mut code = Buffer::new();
+    code.text(&checked);
+    put_sequence(&mut code, &r, &h.words, rows, &context, &count, false)?;
+    let standard = closed(code)?;
+    Ok(Bodies { standard: standard, variant: other })
+}

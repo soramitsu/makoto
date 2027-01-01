@@ -1,0 +1,459 @@
+// Published examples in source order. First 20 are kiro_dioph7,
+// Paper 124, Table 1. The last seven are from Dujella's survey
+// (Gibbs 1..3, Dujella–Kazalicki–Petričević 1..4).
+pub fn fixture(id: usize, row: &mut [u64]) {
+    let entries = [
+        -6292363i64,3240,-188800,1089,-3267,40,-2975,968,-4094,5445,-67,360,-29403,408040,
+        -4529448,2405,-546975,8288,-1007177,43680,-7474,1365,-7511,6240,-14152,50505,-236600,1417359,
+        -1495,66,-7238,375,-48112,4125,-71280,16129,-7888,19965,-119392,1136685,11,270,
+        -13224,637,-2717,216,-39864,6175,-90454,115425,-9990675,17739176,-75400,226233,-255633,1235000,
+        -11680,1599,-37975,6396,-101867,31980,-44239,26460,-20387,31980,205,1911,44928,344605,
+        -80040,12493,-57855,9568,-1134,299,-60918,22103,-6721,19872,-851,11232,34840,328509,
+        -515840,184877,-30117120,12178327,-11445,5456,-37851,27440,-471195,611072,343,1705,98571,277760,
+        -1224,455,-3502,1365,-255708999,105560480,-35525,21216,-5560,4641,3898440,11015761,6903,19040,
+        -5244,2233,-1980636,887777,-76659,39788,-4092,4669,-13489,29348,2813,7084,616308,1471369,
+        -3355,1836,-62835,36652,-19551,14960,-8381,23760,3070336,5893965,121472,227205,1815,3332,
+        -1495,1232,-69120,64757,-4543,4500,-3824128,5799645,45353,72000,5084105,6655572,1269,1540,
+        -6336176,5408325,-189,208,-182000,239121,-2457,7225,485584,845325,247,400,2059,1872,
+        -5103,1000,-18125,4536,-31304,10125,-209592,186515,-84847,139240,399355,3306744,1408,7875,
+        -57577,1932,-10822336,964275,-1297568,170625,-2363581,627900,-5175,3913,-1137861,8999900,-637,11868,
+        -328776,3655,-7225,1376,-2850,731,-26061,6880,-3311,2720,-11352,116365,231168,43941685,
+        -4865,1716,-13536,5005,-7007,4335,-547371,525980,166464,605605,4519515,13235044,325,924,
+        -48841,4860,-10788,1105,-2235,884,-42612,27625,-1180,5967,2652,31205,2375,23868,
+        -3143525,307632,-692714880,72719353,-49300,6279,-298207,93840,-488988,303485,24955,307632,616473,6349840,
+        -1760,39,-129664717,42736452,-1395,572,-930083,580476,-73372,61017,-55744,114873,-6068205,27730756,
+        -38703,4,-35581,108,-1350048,80089,-4867,756,-1807,1701,-129,1372,-2784,367087,
+        243,560,1147,5040,1100,63,7820,567,95,112,38269,6480,196,45,
+        7657,420,480,91,441,260,425,1092,191840,273,13,105,43953,39605,
+        518,45,7344,185,4004,1665,25900,690561,216,185,100,333,166600,37,
+        -8415,2366,1575,6728,-256,105,943,3360,1085,4056,-531,280,-242515,80736,
+        -7119,9280,-1131,1280,164,145,1925,1856,2100,24389,-18444,22445,1532244,1584845,
+        13,3,2223,3136,4048,1911,4851,832,7696,147,-47,2496,23616,148837,
+        -629,3828,108,319,1276,243,2457,1276,15776,3993,-13156,73167,102641,28188
+    ];
+    let mut s = [0u64;14];
+    for i in 0usize..14 { s[i] = entries[id*14+i] as% u64; }
+    assert fraction::replay(&s) == 20;
+    let mut count = 0usize;
+    let mut end = 5usize;
+    for i in 0usize..7 {
+        let x = fraction::read(&s,i);
+        let mut misses = 0usize;
+        for j in 0usize..7 {
+            if i != j && !fraction::edge(x,fraction::read(&s,j)) { misses += 1; }
+        }
+        if misses == 0 { fraction::write(&mut row,count,x); count += 1; }
+        else { assert misses == 1; fraction::write(&mut row,end,x); end += 1; }
+    }
+    assert count == 5 && end == 7;
+}
+
+const HEIGHT: usize = 10000000000;
+
+fn append(pool: &mut Vec<u64>, x: fraction::Q) uses alloc {
+    assert vec_try_reserve(&mut pool,2);
+    vec_push(&mut pool,(x.n as i64) as% u64);
+    vec_push(&mut pool,x.d as u64);
+}
+
+fn try_value(seed: &[u64], x: fraction::Q, values: &mut Vec<u64>, stats: &mut [usize]) uses alloc {
+    if fraction::gcd(x.n,x.d) != 1 || fraction::contains(&seed,x) { return; }
+    stats[2] += 1;
+    for i in 0usize..seed.len()/2 {
+        if !fraction::edge(x,fraction::read(&seed,i)) { return; }
+    }
+    append(&mut values,x);
+}
+
+// Put u=step*(j-n) for 0<=j<=2n. Accumulate possible j modulo a
+// product of primes. Each allowed x = u/v mod p determines exactly
+// one lift of each old residue when p divides neither v nor step.
+// The two 4096-entry buffers alternate. When another lift would grow
+// too large, check every surviving progression against all unused primes.
+fn progressions(seed: &[u64], values: &mut Vec<u64>, stats: &mut [usize], primes: &[usize], slots: &mut [usize], table: &[usize]) uses alloc {
+    let step = slots[8192];
+    let v = slots[8193];
+    let n = slots[8194];
+    let mut count = 1usize;
+    let mut period = 1usize;
+    let mut offset = 0usize;
+    slots[0] = 0;
+    let mut start = 0usize;
+    for i in 0usize..24 {
+        let p = primes[i];
+        let size = primes[i+24];
+        if period > n || count*size > 4096 { break; }
+        start = i+1;
+        if v%p == 0 || step%p == 0 { continue; }
+        let factor = (v%p)*table[200*i+step%p]%p;
+        let shift = table[200*i+period%p];
+        let next = 4096-offset;
+        let mut used = 0usize;
+        for a in 0usize..size {
+            let x = (factor*table[200*i+100+a]+n)%p;
+            for j in 0usize..count {
+                let r = slots[offset+j];
+                let lift = (x+p-r%p)*shift%p;
+                let y = r+period*lift;
+                if y <= 2*n { slots[next+used] = y; used += 1; }
+            }
+        }
+        period *= p;
+        count = used;
+        offset = next;
+    }
+    let mut coefficients = [0usize;24];
+    for i in start..24 {
+        let p = primes[i];
+        coefficients[i] = (step%p)*table[200*i+v%p]%p;
+    }
+    for i in 0usize..count {
+        let mut j = slots[offset+i];
+        while j <= 2*n {
+            let mut ok = j != n;
+            for l in start..24 {
+                let p = primes[l];
+                let x = (j+p-n%p)*coefficients[l]%p;
+                if table[4800+100*l+x] == 0 { ok = false; break; }
+            }
+            if ok {
+                let u = ((j as i128)-(n as i128))*(step as i128);
+                try_value(&seed,fraction::Q { n: u, d: v as i128 },&mut values,&mut stats);
+            }
+            j += period;
+        }
+    }
+}
+
+// For each divisor h of gcd(n_i*d_i) which is squarefree,
+// enumerate v=h*t^2. These sets of denominators are disjoint.
+pub fn sweep(seed: &[u64], limit: usize, values: &mut Vec<u64>, stats: &mut [usize]) uses alloc {
+    assert limit <= HEIGHT;
+    let mut odd = [0u64;6];
+    let common = wide::prepare(&seed,&mut odd);
+    let m = wide::forced(&seed);
+    let candidates = [97usize,89,83,79,73,71,67,61,59,53,47,43,41,37,31,29,23,19,17,13,11,7,5,3];
+    // Prime and residue count in parallel blocks. Each prime's 200
+    // entries hold inverses (0 disables the test) and allowed residues.
+    // The last 2400 entries store membership flags for direct tests.
+    let mut primes = [0usize;48];
+    let mut data = [0usize;7200];
+    let mut slots = [0usize;8195];
+    let mut table = [0u128;24];
+    let mut lengths = [0usize;24];
+    for i in 0usize..24 {
+        table[i] = wide::allowed(&seed,candidates[i] as i128);
+        for j in 0usize..candidates[i] {
+            if (table[i] & (1u128 << (j as u32))) != 0 { lengths[i] += 1; }
+        }
+    }
+    let mut row = 0usize;
+    for count in 1usize..98 {
+        for i in 0usize..24 {
+            if lengths[i] != count { continue; }
+            let p = candidates[i];
+            primes[row] = p;
+            for j in 0usize..p {
+                data[200*row+j] = wide::coefficient(1,j,p);
+                if (table[i] & (1u128 << (j as u32))) != 0 {
+                    data[200*row+100+primes[row+24]] = j;
+                    data[4800+100*row+j] = 1;
+                    primes[row+24] += 1;
+                }
+            }
+            row += 1;
+        }
+    }
+    let mut divisor = 0i128;
+    while (divisor+1)*(divisor+1) <= common {
+        divisor += 1;
+        if common%divisor != 0 { continue; }
+        for side in 0usize..2 {
+            let h = if side == 0 { divisor } else { common/divisor };
+            if h > limit as i128 || (side == 1 && divisor == h) || wide::kernel(h) != h { continue; }
+            let mut t = 0usize;
+            while true {
+                t += 1;
+                let v = (h as usize)*t*t;
+                if v > limit { break; }
+                let base = wide::step(&seed,&odd,v as i128,limit as i128);
+                let step = wide::join(base,m,v as i128,limit as i128) as usize;
+                if step == 0 { continue; }
+                let n = limit/step;
+                stats[0] += 1;
+                stats[1] += 2*n;
+                slots[8192] = step;
+                slots[8193] = v;
+                slots[8194] = n;
+                progressions(&seed,&mut values,&mut stats,&primes,&mut slots,&data);
+            }
+        }
+    }
+}
+
+fn add(pool: &mut Vec<BigInt>, z: interpolate::Ratio) uses alloc {
+    if !sixths::member(&pool,z) { parabola::put(&mut pool,z.n,z.d); }
+}
+
+// Intersect b(U^2-1)=a(V^2-1) with the line through a known solution
+// at x and of slope r/s in (U,V). A,B have common denominator D.
+// The two known ordinates have common denominator D*q.
+#[derive(Copy)]
+struct Base { a: BigInt, b: BigInt, dq: BigInt, p: BigInt, q: BigInt, u: BigInt, v: BigInt }
+
+fn point(a: fraction::Q, b: fraction::Q, x: fraction::Q) -> Base {
+    Base {
+        a: (a.n*b.d) as BigInt, b: (a.d*b.n) as BigInt,
+        dq: ((a.d*b.d) as BigInt)*(x.d as BigInt), p: x.n as BigInt, q: x.d as BigInt,
+        u: interpolate::scaled_root(a,x)*(b.d as BigInt),
+        v: interpolate::scaled_root(b,x)*(a.d as BigInt)
+    }
+}
+
+fn chord(t: Base, r: BigInt, s: BigInt) -> interpolate::Ratio {
+    let w = t.b*s*s-t.a*r*r;
+    let den = t.dq*w*w;
+    let delta = 4*r*s*(t.v*s-t.u*r)*(t.a*r*t.v-t.b*s*t.u);
+    interpolate::Ratio { n: t.p*den+delta, d: t.q*den }
+}
+
+// Counts include multiplicity, but only distinct sixths enter the cross test.
+fn through(seed: &[u64], x: fraction::Q, masks: &[u64], pool: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    for i in 0usize..5 {
+        for j in (i+1)..5 {
+            let t = point(fraction::read(&seed,i),fraction::read(&seed,j),x);
+            for k in 0usize..33 {
+                let r = (k as i128)-16;
+                if r == 0 { continue; }
+                for l0 in 1usize..17 {
+                    let s = l0 as i128;
+                    if fraction::gcd(r,s) != 1 { continue; }
+                    let z = chord(t,r as BigInt,s as BigInt);
+                    if z.n == 0 || z.d == 0 || interpolate::member(z,x) { continue; }
+                    let mut ok = true;
+                    for l in 0usize..5 {
+                        if interpolate::member(z,fraction::read(&seed,l)) { ok = false; break; }
+                    }
+                    if !ok { continue; }
+                    stats[0] += 1;
+                    for l in 0usize..5 {
+                        if l != i && l != j && !interpolate::edge(z,fraction::read(&seed,l),&masks) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok { continue; }
+                    let value = interpolate::reduced(z);
+                    for l in 0usize..5 { assert interpolate::confirm(value,fraction::read(&seed,l)); }
+                    stats[1] += 1;
+                    add(&mut pool,value);
+                }
+            }
+        }
+    }
+}
+
+// The missing endpoint is withheld. Measure compatibility with the five
+// fixed numbers, without using the sixth edge to rank proposals.
+fn regular(seed: &[u64], pool: &mut Vec<BigInt>, policy: &mut fifths::Summary, rng: &mut [u64], stats: &mut [usize]) uses alloc {
+    let mut six: Vec<BigInt> = vec_new();
+    sixths::convert(&seed,&mut six);
+    let mut vals: Vec<BigInt> = vec_new();
+    sixths::propose(&six,4,&mut vals);
+    let first = vals.len()/2;
+    sixths::propose(&six,3,&mut vals);
+    sixths::propose(&six,5,&mut vals);
+    let count = vals.len()/2;
+    let mut order = [0usize;82];
+    for i in 0usize..count { order[i] = i; }
+    let mut n = count;
+    while n > 1 {
+        let j = (history::word(&mut rng)%(n as u64)) as usize;
+        n -= 1;
+        let a = order[n];
+        order[n] = order[j];
+        order[j] = a;
+    }
+    let mut scores: Vec<usize> = vec_new();
+    let mut features: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut scores,count);
+    assert vec_try_reserve(&mut features,4*count);
+    stats[0] += count;
+    for i in 0usize..count {
+        let z = sixths::get(&vals,order[i]);
+        let mut score = 0usize;
+        for j in 0usize..5 {
+            if sixths::edge(z,sixths::get(&six,j)) { score += 1; }
+        }
+        if score == 5 {
+            stats[1] += 1;
+            add(&mut pool,z);
+        }
+        vec_push(&mut scores,score);
+        vec_push(&mut features,fifths::bits(z.n));
+        vec_push(&mut features,fifths::bits(z.d));
+        vec_push(&mut features,if z.n < 0 { 1u128 } else { 0u128 });
+        vec_push(&mut features,if order[i] < first { 1u128 } else { 0u128 });
+    }
+    fifths::policies(&features,&scores,&mut policy);
+}
+
+fn report(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+pub fn run() uses alloc, io {
+    let masks = interpolate::filters();
+    let mut rng = [42u64];
+    let mut policy = fifths::empty();
+    let mut totals = [0usize;12];
+    print_str("id,denominators,signed_multiples,exact_checks,bounded_sixths,zero_lines,zero_hits,shifted_lines,shifted_hits,regular,regular_hits,distinct_sixths,cross_pairs");
+    println();
+    for i in 0usize..27 {
+        let mut row = [0u64;14];
+        fixture(i,&mut row);
+        let mut stats = [0usize;12];
+        let mut found: Vec<u64> = vec_new();
+        sweep(&row[0..10],HEIGHT,&mut found,&mut stats);
+        assert fraction::contains(&found,fraction::read(&row,5)) && fraction::contains(&found,fraction::read(&row,6));
+        stats[3] = found.len()/2;
+        let mut pool: Vec<BigInt> = vec_new();
+        for j in 0usize..stats[3] {
+            let x = fraction::read(&found,j);
+            parabola::put(&mut pool,x.n as BigInt,x.d as BigInt);
+        }
+        let mut zero = [0usize;2];
+        let mut shifted = [0usize;2];
+        let mut reg = [0usize;2];
+        let origin = fraction::zero();
+        through(&row[0..10],origin,&masks,&mut pool,&mut zero);
+        let mut seed = [0u64;12];
+        for j in 0usize..10 { seed[j] = row[j]; }
+        for end in 5usize..7 {
+            let x = fraction::read(&row,end);
+            fraction::write(&mut seed,5,x);
+            assert fraction::replay(&seed) == 15;
+            through(&row[0..10],x,&masks,&mut pool,&mut shifted);
+            regular(&seed,&mut pool,&mut policy,&mut rng,&mut reg);
+        }
+        for j in 0usize..2 { stats[4+j] = zero[j]; stats[6+j] = shifted[j]; stats[8+j] = reg[j]; }
+        stats[10] = pool.len()/2;
+        let mut six: Vec<BigInt> = vec_new();
+        sixths::convert(&seed,&mut six);
+        for j in 0usize..stats[10] {
+            let x = sixths::get(&pool,j);
+            six[10] = x.n;
+            six[11] = x.d;
+            for k in 0usize..j {
+                let y = sixths::get(&pool,k);
+                stats[11] += 1;
+                let score = if sixths::edge(x,y) { 21usize } else { 20usize };
+                assert sixths::audit(&six,y) == score;
+                let left = interpolate::member(x,fraction::read(&row,5)) || interpolate::member(x,fraction::read(&row,6));
+                let right = interpolate::member(y,fraction::read(&row,5)) || interpolate::member(y,fraction::read(&row,6));
+                if score == 21 || !left || !right {
+                    print_str("candidate,"); sixths::witness(&six,y,score);
+                    if score == 21 { return; }
+                }
+            }
+        }
+        print_uint((i+1) as u64);
+        for j in 0usize..12 { report(stats[j]); totals[j] += stats[j]; }
+        println();
+    }
+    print_str("# totals");
+    for j in 0usize..12 { report(totals[j]); }
+    println();
+    print_str("# 54 orientations,learn8,shuffle8,fifths8"); println();
+    print_str("# hits"); fifths::hits(&policy); println();
+}
+
+// Compare complete sets against the binary-root verifier. The direct
+// loop makes no denominator, congruence or sign assumptions.
+fn direct(seed: &[u64], limit: usize) uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    let mut stats = [0usize;3];
+    sweep(&seed,limit,&mut values,&mut stats);
+    let mut row = [0u64;14];
+    for i in 0usize..seed.len() { row[i] = seed[i]; }
+    let k = seed.len()/2;
+    let mut count = 0usize;
+    for d in 1usize..(limit+1) {
+        for i in 0usize..(2*limit+1) {
+            let z = fraction::Q { n: (i as i128)-(limit as i128), d: d as i128 };
+            fraction::write(&mut row,k,z);
+            if fraction::replay(&row[0..seed.len()+2]) == (k*(k+1)/2) as i64 {
+                assert fraction::contains(&values,z);
+                count += 1;
+            }
+        }
+    }
+    assert count == values.len()/2;
+}
+
+#[test]
+fn no_missing_or_repeated_extensions() uses alloc {
+    let triple = [1u64,1,3,1,8,1];
+    direct(&triple,120);
+    let mut mixed = [0u64;4];
+    fraction::write(&mut mixed,0,fraction::reduced(-3,4));
+    fraction::write(&mut mixed,1,fraction::reduced(4,3));
+    direct(&mixed,91);
+    direct(&mixed[0..2],67);
+    let mut row = [0u64;14];
+    fixture(20,&mut row);
+    let mut found: Vec<u64> = vec_new();
+    let mut stats = [0usize;3];
+    sweep(&row[0..10],38269,&mut found,&mut stats);
+    assert found.len() == 4;
+    assert fraction::contains(&found,fraction::read(&row,5));
+    assert fraction::contains(&found,fraction::read(&row,6));
+    assert !fraction::contains(&found,fraction::reduced(38270,6480));
+}
+
+#[test]
+fn second_intersection_and_pole() {
+    let a = fraction::reduced(1,1);
+    let b = fraction::reduced(3,1);
+    let x = fraction::reduced(8,1);
+    let t = point(a,b,x);
+    let y = interpolate::reduced(chord(t,7,4));
+    assert y.n == 120 && y.d == 1;
+    assert interpolate::confirm(y,a) && interpolate::confirm(y,b);
+    assert !interpolate::confirm(interpolate::Ratio { n: 121, d: 1 },a);
+    let base = point(a,b,fraction::zero());
+    let pole = point(a,fraction::reduced(4,1),fraction::zero());
+    assert chord(pole,2,1).d == 0;
+    for i in 0usize..33 {
+        let r = (i as i128)-16;
+        for j in 1usize..17 {
+            let z = chord(base,r as BigInt,j as BigInt);
+            assert interpolate::member(z,extensions::slope(a,b,r,j as i128));
+            let shifted = interpolate::reduced(chord(t,r as BigInt,j as BigInt));
+            assert interpolate::confirm(shifted,a) && interpolate::confirm(shifted,b);
+        }
+    }
+}
+
+#[test]
+fn opposite_endpoints_and_cross_pairs() uses alloc {
+    let mut row = [0u64;14];
+    for i in 0usize..27 { fixture(i,&mut row); }
+    fixture(0,&mut row);
+    let mut pool: Vec<BigInt> = vec_new();
+    let mut stats = [0usize;2];
+    let masks = interpolate::filters();
+    through(&row[0..10],fraction::read(&row,5),&masks,&mut pool,&mut stats);
+    assert pool.len() == 2 && interpolate::member(sixths::get(&pool,0),fraction::read(&row,6));
+    // With four fixed entries the fifth and the two endpoints are
+    // three eligible extensions, with precisely two compatible pairs.
+    let mut six: Vec<BigInt> = vec_new();
+    sixths::convert(&row[0..12],&mut six);
+    let z = sixths::get(&pool,0);
+    assert sixths::audit(&six,z) == 20;
+    let x = sixths::get(&six,4);
+    let y = sixths::get(&six,5);
+    assert sixths::edge(x,y) && sixths::edge(x,z) && !sixths::edge(y,z);
+    add(&mut pool,x);
+    add(&mut pool,y);
+    add(&mut pool,z);
+    assert pool.len() == 6;
+}

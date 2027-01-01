@@ -1,0 +1,49 @@
+; A history records inputs and successful node calls. Safety of the
+; resulting heap and stability of the fresh counter follow from the call.
+(def ZiStable (-> JzSafe KzNode BiI Prop)
+  (fn safe JzSafe node KzNode slot BiI
+    (Pi k MsWord x MsWord y MsWord F RwAddr start BiI G RwAddr b BiI v MsWord
+      (-> (safe F) (node k x y F start G b v) (McWordEq (F slot) (G slot))))))
+(def ZiIssued (-> RwKey RwAddr CxView JzSafe BiI KzNode JzSafe Prop)
+  (fn key RwKey word RwAddr view CxView safe JzSafe slot BiI node KzNode P JzSafe
+    (Pi h RwAddr G RwAddr i BiI x MsWord y MsWord b BiI c BiI v MsWord
+      (-> (safe h)
+          (McSyntax (key (word i) x y McZero))
+          (McOlder (view h) (key (word i) x y McZero))
+          (ZbInputs view word slot h (word i) x y)
+          (node (word i) x y h b G c v) (P h) (P G)))))
+(def ZiTrace (-> RwKey RwAddr JwIndex JzAddr JzSize CxView JzSafe BiI CxMux
+                BiI BiI PdUnary KzNode JzSafe)
+  (fn key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize
+      view CxView safe JzSafe max BiI pick CxMux slot BiI L BiI ptr PdUnary node KzNode H RwAddr
+    (Pi P JzSafe
+      (-> (ZcStart key word view max slot L ptr P)
+          (ZfChange view safe idx addr len max pick P)
+          (ZbIncr safe word idx max pick slot P)
+          (ZiIssued key word view safe slot node P) (P H)))))
+
+(thm ZiHistory
+  (Pi key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize
+      view CxView safe JzSafe max BiI pick CxMux slot BiI L BiI ptr PdUnary node KzNode H RwAddr
+    (-> (ZiClosed safe node) (ZiStable safe node slot)
+        (ZiTrace key word idx addr len view safe max pick slot L ptr node H)
+        (ZfTrace key word idx addr len view safe max pick slot L ptr node H)))
+  (fn key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize
+      view CxView safe JzSafe max BiI pick CxMux slot BiI L BiI ptr PdUnary node KzNode H RwAddr
+      closure (ZiClosed safe node) stable (ZiStable safe node slot)
+      trace (ZiTrace key word idx addr len view safe max pick slot L ptr node H)
+      P JzSafe init (ZcStart key word view max slot L ptr P)
+      change (ZfChange view safe idx addr len max pick P)
+      incr (ZbIncr safe word idx max pick slot P)
+      issue (ZfIssued key word view safe slot node P)
+    (trace P init change incr
+      (fn h RwAddr G RwAddr i BiI x MsWord y MsWord b BiI c BiI v MsWord
+          before (safe h)
+          syntax (McSyntax (key (word i) x y McZero))
+          older (McOlder (view h) (key (word i) x y McZero))
+          input (ZbInputs view word slot h (word i) x y)
+          made (node (word i) x y h b G c v) prev (P h)
+        (issue h G i x y b c v before
+          (closure (word i) x y h b G c v before made)
+          (stable (word i) x y h b G c v before made)
+          syntax older input made prev)))))

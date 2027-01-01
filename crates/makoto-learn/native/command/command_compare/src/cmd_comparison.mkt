@@ -1,0 +1,787 @@
+use cmd_argument::{is, number, position, qualified};
+use cmd_claim::unusable;
+use ml_text::equal;
+
+/// The options of a refinement. `validate` counts most of them.
+#[derive(Copy)]
+struct Order {
+    /// The argument with the name of the mode, or 0.
+    mode: usize,
+    predicates: u64,
+    states: u64,
+    metrics: u64,
+    deadline: Option<u64>,
+    policy: bool,
+    resources: bool,
+    laws: bool,
+    contracts: bool,
+    pin: bool,
+    via: bool,
+}
+
+/// The options as they were read.
+#[derive(Copy)]
+struct Draft {
+    item: usize,
+    target: usize,
+    out: usize,
+    inputs: usize,
+    tie_inputs: usize,
+    families: usize,
+    /// The value of `--prove-equivalent`.
+    scope: usize,
+    /// `--semantic`, which stands for the mode `full-state`.
+    semantic: bool,
+    /// The value of `--equivalence`.
+    mode: usize,
+    /// Whether there is an `--observe`.
+    observed: bool,
+    latency: bool,
+    native: bool,
+    opaque: bool,
+    machine: bool,
+    budget: Option<u64>,
+    confidence: Option<u8>,
+    tuned: Option<bool>,
+    /// The ceilings in the order of `CEILINGS`.
+    ceilings: [bool; 5],
+    order: Order,
+}
+
+fn empty() -> Draft {
+    Draft {
+        item: 0,
+        target: 0,
+        out: 0,
+        inputs: 0,
+        tie_inputs: 0,
+        families: 0,
+        scope: 0,
+        semantic: false,
+        mode: 0,
+        observed: false,
+        latency: false,
+        native: false,
+        opaque: false,
+        machine: false,
+        budget: None,
+        confidence: None,
+        tuned: None,
+        ceilings: [false; 5],
+        order: Order {
+            mode: 0,
+            predicates: 0,
+            states: 0,
+            metrics: 0,
+            deadline: None,
+            policy: false,
+            resources: false,
+            laws: false,
+            contracts: false,
+            pin: false,
+            via: false,
+        },
+    }
+}
+
+/// What became of an option.
+#[derive(Copy)]
+enum Taken {
+    Yes,
+    /// It is wrong, and the reason has been given.
+    No,
+    /// It is another one.
+    Other,
+}
+
+fn no(reason: &[u8], why: &mut Buffer) -> Taken
+    uses alloc
+{
+    why.text(&reason);
+    Taken::No
+}
+
+/// The refusal of argument `f`, which was not expected here.
+fn unexpected(before: &[u8], args: &[Vec<u8>], f: usize, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    why.text(&before);
+    if f < args.len() {
+        why.text(&args[f]);
+    }
+    Taken::No
+}
+
+/// Read every argument after the first in turn.
+fn collect(
+    args: &[Vec<u8>],
+    action: Action,
+    architecture: &[u8],
+    d: &mut Draft,
+    why: &mut Buffer,
+) -> Result<bool, Error>
+    uses io, alloc
+{
+    let mut i: usize = 1;
+    while i < args.len()
+        decreases args.len() - i
+    {
+        let mut taken = flag(&args, i, action, &mut d, &mut why);
+        if taken == Taken::Other {
+            if args.len() - i < 2 {
+                why.text("missing value for ");
+                why.text(&args[i]);
+                return Ok(false);
+            }
+            taken = option(&args, i, i + 1, action, &architecture, &mut d, &mut why)?;
+            i += 1;
+        }
+        if taken != Taken::Yes {
+            return Ok(false);
+        }
+        i += 1;
+    }
+    Ok(true)
+}
+
+/// Take an option without a value.
+fn flag(args: &[Vec<u8>], f: usize, action: Action, d: &mut Draft, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    if action == Action::Superoptimize && is(&args, f, "--opaque-callees") && !d.opaque {
+        d.opaque = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--use-contracts") {
+        if d.order.contracts {
+            let t = unexpected("unexpected or repeated refinement option ", &args, f, &mut why);
+            return t;
+        }
+        d.order.contracts = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--semantic") {
+        if d.semantic || d.mode != 0 {
+            let t = no("unexpected or repeated equivalence option --equivalence", &mut why);
+            return t;
+        }
+        d.semantic = true;
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+/// Take the option `f` with the value `v`.
+fn option(
+    args: &[Vec<u8>],
+    f: usize,
+    v: usize,
+    action: Action,
+    architecture: &[u8],
+    d: &mut Draft,
+    why: &mut Buffer,
+) -> Result<Taken, Error>
+    uses io, alloc
+{
+    if v >= args.len() {
+        return Ok(Taken::Other);
+    }
+    let mut taken = Taken::Other;
+    if action == Action::Superoptimize {
+        taken = tuning(&args, f, &args[v], &architecture, &mut d, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = names(&args, f, v, action, &mut d, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = ceiling(&args, f, &args[v], &mut d, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = objective(&args, f, v, &mut d.order, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = rule(&args, f, &args[v], &mut d.order, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = file(&args, f, v, &mut d, &mut why)?;
+    }
+    if taken == Taken::Other {
+        taken = unexpected("unexpected or repeated comparison option ", &args, f, &mut why);
+    }
+    Ok(taken)
+}
+
+/// The options of `--superoptimize`.
+fn tuning(
+    args: &[Vec<u8>],
+    f: usize,
+    s: &[u8],
+    architecture: &[u8],
+    d: &mut Draft,
+    why: &mut Buffer,
+) -> Taken
+    uses alloc
+{
+    if is(&args, f, "--compiler-profile") && d.tuned == None {
+        if equal(&s, "release") {
+            d.tuned = Some(false);
+        } else if equal(&s, "auto") {
+            d.tuned = Some(true);
+        } else {
+            let t = no("--compiler-profile takes release or auto", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--search-budget") && d.budget == None {
+        match number(&s) {
+            Some(n) => {
+                if 1 <= n && n <= 128 {
+                    d.budget = Some(n);
+                }
+            }
+            None => {}
+        }
+        if d.budget == None {
+            let t = no("--search-budget takes 1..=128", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--confidence") && d.confidence == None {
+        if equal(&s, "95") {
+            d.confidence = Some(95);
+        } else if equal(&s, "99") {
+            d.confidence = Some(99);
+        } else {
+            let t = no("--confidence takes 95 or 99", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--target") && !d.machine {
+        let arm = equal(&s, "arm64") && equal(&architecture, "aarch64");
+        if !arm && !equal(&s, "native") && !equal(&s, &architecture) {
+            let t = no("native superoptimization requires the host --target", &mut why);
+            return t;
+        }
+        d.machine = true;
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+/// The functions, the files and what they are for.
+fn names(
+    args: &[Vec<u8>],
+    f: usize,
+    v: usize,
+    action: Action,
+    d: &mut Draft,
+    why: &mut Buffer,
+) -> Taken
+    uses alloc
+{
+    let item = is(&args, f, "--item") && d.item == 0;
+    let target = is(&args, f, "--as") && d.target == 0;
+    if (item || target) && v < args.len() {
+        let fine = qualified(&args[v], &mut why);
+        if !fine {
+            return Taken::No;
+        }
+        if item {
+            d.item = v;
+        } else {
+            d.target = v;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--out") && d.out == 0 {
+        d.out = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--inputs") && d.inputs == 0 {
+        d.inputs = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--tie-inputs") && d.tie_inputs == 0 {
+        d.tie_inputs = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--schedule-families") && d.families == 0 && action == Action::Synthesize {
+        d.families = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--optimize") && !d.latency && is(&args, v, "latency") {
+        d.latency = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--selection") && !d.native && is(&args, v, "native") {
+        d.native = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--observe") {
+        d.observed = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--equivalence") {
+        if d.semantic || d.mode != 0 {
+            let t = unexpected("unexpected or repeated equivalence option ", &args, f, &mut why);
+            return t;
+        }
+        d.mode = v;
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+/// The place of a ceiling in `Draft`, or 5.
+fn which(args: &[Vec<u8>], f: usize) -> usize
+    ensures result <= 5
+{
+    if is(&args, f, "--max-ns") {
+        return 0;
+    }
+    if is(&args, f, "--max-call-ns") {
+        return 1;
+    }
+    if is(&args, f, "--max-allocations") {
+        return 2;
+    }
+    if is(&args, f, "--max-memory-bytes") {
+        return 3;
+    }
+    if is(&args, f, "--max-io-bytes") { 4 } else { 5 }
+}
+
+fn ceiling(args: &[Vec<u8>], f: usize, s: &[u8], d: &mut Draft, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    let k = which(&args, f);
+    if k >= 5 {
+        return Taken::Other;
+    }
+    match number(&s) {
+        Some(n) => {
+            // Only a time has to be positive.
+            if d.ceilings[k] || (n == 0 && k < 2) {
+                let t = unexpected("invalid or repeated limit for ", &args, f, &mut why);
+                return t;
+            }
+        }
+        None => {
+            let t = unexpected("invalid limit for ", &args, f, &mut why);
+            return t;
+        }
+    }
+    d.ceilings[k] = true;
+    Taken::Yes
+}
+
+fn is_metric(s: &[u8]) -> bool {
+    if equal(&s, "steps") || equal(&s, "writes") || equal(&s, "branches") {
+        return true;
+    }
+    if equal(&s, "nanoseconds") || equal(&s, "memory_bytes") {
+        return true;
+    }
+    equal(&s, "allocations") || equal(&s, "io_bytes")
+}
+
+/// What a refinement compares.
+fn objective(args: &[Vec<u8>], f: usize, v: usize, o: &mut Order, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    if v >= args.len() {
+        return Taken::Other;
+    }
+    if is(&args, f, "--prove-refinement") && o.mode == 0 {
+        o.mode = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--predicate") {
+        let fine = qualified(&args[v], &mut why);
+        if !fine {
+            return Taken::No;
+        }
+        o.predicates = o.predicates +% 1;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--via") {
+        let fine = qualified(&args[v], &mut why);
+        if !fine {
+            return Taken::No;
+        }
+        o.via = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--state-predicate") {
+        let fine = state(&args[v], &mut why);
+        if !fine {
+            return Taken::No;
+        }
+        o.states = o.states +% 1;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--metric") {
+        if !is_metric(&args[v]) {
+            let t = no("unknown refinement metric", &mut why);
+            return t;
+        }
+        o.metrics = o.metrics +% 1;
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+/// Read `INDEX=MODULE::FN`.
+fn state(s: &[u8], why: &mut Buffer) -> bool
+    uses alloc
+{
+    let at = position(&s, 61);
+    if at >= s.len() {
+        why.text("expected --state-predicate INDEX=MODULE::FN");
+        return false;
+    }
+    if number(&s[0..at]) == None {
+        why.text("invalid parameter index");
+        return false;
+    }
+    let fine = qualified(&s[at + 1..s.len()], &mut why);
+    fine
+}
+
+fn is_hex(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        let b = s[i];
+        let digit = 48 <= b && b <= 57;
+        let letter = (65 <= b && b <= 70) || (97 <= b && b <= 102);
+        if !digit && !letter {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `s` is a digest, which can start with `sha256:`.
+fn is_digest(s: &[u8]) -> bool {
+    if s.len() == 71 {
+        return equal(&s[0..7], "sha256:") && is_hex(&s[7..71]);
+    }
+    s.len() == 64 && is_hex(&s)
+}
+
+/// The conditions of a refinement.
+fn rule(args: &[Vec<u8>], f: usize, s: &[u8], o: &mut Order, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    if is(&args, f, "--expect-policy") && !o.pin {
+        if !is_digest(&s) {
+            let t = no("expected 64 hex digits for --expect-policy", &mut why);
+            return t;
+        }
+        o.pin = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--laws") && !o.laws {
+        let some = equal(&s, "preorder") || equal(&s, "partial-order");
+        if !some && !equal(&s, "total-preorder") && !equal(&s, "total-order") {
+            let t = no(
+                "expected --laws preorder|total-preorder|partial-order|total-order",
+                &mut why,
+            );
+            return t;
+        }
+        o.laws = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--deadline-policy") && !o.policy {
+        if !equal(&s, "meet") && !equal(&s, "improve") {
+            let t = no("expected --deadline-policy meet|improve", &mut why);
+            return t;
+        }
+        o.policy = true;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--deadline") && o.deadline == None {
+        o.deadline = number(&s);
+        if o.deadline == None {
+            let t = no("expected a positive Core step deadline", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+/// The files that state a part of the claim, and the refinement options that are left. These are
+/// repeated here, since every other place for them has been passed.
+fn file(args: &[Vec<u8>], f: usize, v: usize, d: &mut Draft, why: &mut Buffer) -> Result<
+    Taken,
+    Error,
+>
+    uses io, alloc
+{
+    if v >= args.len() {
+        return Ok(Taken::Other);
+    }
+    let mut reason: Option<Vec<u8>> = None;
+    if is(&args, f, "--prove-equivalent") && d.scope == 0 {
+        if !is(&args, v, "all") && !is(&args, v, "all-success") {
+            reason = unusable("domain", &args[v])?;
+        }
+        d.scope = v;
+    } else if is(&args, f, "--resources") && !d.order.resources {
+        reason = unusable("resources", &args[v])?;
+        d.order.resources = true;
+    } else {
+        if is_rule(&args, f) {
+            let t = unexpected("unexpected or repeated refinement option ", &args, f, &mut why);
+            return Ok(t);
+        }
+        return Ok(Taken::Other);
+    }
+    match reason {
+        Some(s) => {
+            why.text(&s);
+            Ok(Taken::No)
+        }
+        None => Ok(Taken::Yes),
+    }
+}
+
+/// Whether argument `f` is a refinement option that may stand only once.
+fn is_rule(args: &[Vec<u8>], f: usize) -> bool {
+    if is(&args, f, "--prove-refinement") || is(&args, f, "--expect-policy") {
+        return true;
+    }
+    if is(&args, f, "--laws") || is(&args, f, "--deadline-policy") {
+        return true;
+    }
+    is(&args, f, "--deadline") || is(&args, f, "--resources")
+}
+
+/// How equivalence is proved, as far as other options depend on it.
+#[derive(Copy)]
+enum Mode {
+    /// By any method.
+    Auto,
+    /// With the final state of every mutable argument.
+    Full,
+    Other,
+}
+
+fn is_mode(s: &[u8]) -> bool {
+    if equal(&s, "syntactic") || equal(&s, "structural") || equal(&s, "scalar") {
+        return true;
+    }
+    equal(&s, "control-flow") || equal(&s, "loop") || equal(&s, "return-value")
+}
+
+fn mode(args: &[Vec<u8>], d: &Draft, why: &mut Buffer) -> Option<Mode>
+    uses alloc
+{
+    let observational = d.mode != 0 && is(&args, d.mode, "observational");
+    if d.observed && !observational {
+        why.text("--observe requires --equivalence observational");
+        return None;
+    }
+    if d.semantic {
+        return Some(Mode::Full);
+    }
+    if d.mode == 0 || d.mode >= args.len() {
+        return Some(Mode::Auto);
+    }
+    if is(&args, d.mode, "full-state") || is(&args, d.mode, "lean-full-state") {
+        return Some(Mode::Full);
+    }
+    if observational {
+        if d.observed {
+            return Some(Mode::Other);
+        }
+        why.text("observational equivalence requires at least one --observe PATH");
+        return None;
+    }
+    if is_mode(&args[d.mode]) {
+        return Some(Mode::Other);
+    }
+    why.text("unknown equivalence mode `");
+    why.text(&args[d.mode]);
+    why.byte(96);
+    None
+}
+
+/// Whether there is any option of a refinement.
+fn requested(o: &Order) -> bool {
+    let counted = o.predicates != 0 || o.states != 0 || o.metrics != 0;
+    let ruled = o.policy || o.resources || o.laws || o.contracts || o.pin || o.via;
+    o.mode != 0 || counted || ruled || o.deadline != None
+}
+
+/// Whether the options of a refinement fit together.
+fn validate(args: &[Vec<u8>], o: &Order, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if o.deadline == Some(0) || (o.policy && o.deadline == None) {
+        why.text("expected a positive --deadline");
+        return false;
+    }
+    let mut fine = false;
+    if is(&args, o.mode, "behavioral") || is(&args, o.mode, "strict") {
+        fine = o.predicates <= 1 && o.metrics == 0 && (o.predicates != 0 || o.states != 0);
+    } else if is(&args, o.mode, "cost") {
+        // Without a metric it counts the steps.
+        fine = o.predicates == 0 && o.metrics <= 1;
+    } else if is(&args, o.mode, "timed") {
+        fine = o.predicates <= 1 && o.metrics == 0 && o.deadline != None;
+    } else if is(&args, o.mode, "pareto") {
+        fine = o.predicates +% o.metrics +% o.states >= 2;
+    }
+    if !fine {
+        why.text(
+            "expected behavioral or strict with a result or state predicate, cost with an optional metric, timed with a deadline, or pareto with at least two objectives",
+        );
+    }
+    fine
+}
+
+fn limited(d: &Draft) -> bool {
+    let c = d.ceilings;
+    c[0] || c[1] || c[2] || c[3] || c[4]
+}
+
+/// Whether the options fit together.
+fn agree(args: &[Vec<u8>], action: Action, d: &Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if d.item == 0 || d.target == 0 || d.out == 0 {
+        why.text("expected --item, --as and --out");
+        return false;
+    }
+    let known = mode(&args, &d, &mut why);
+    let kind = match known {
+        Some(m) => m,
+        None => {
+            return false;
+        }
+    };
+    let full = kind == Mode::Full;
+    let refines = requested(&d.order);
+    if d.families != 0 && (!full || refines) {
+        why.text("--schedule-families requires mutable full-state synthesis");
+        return false;
+    }
+    let timed = d.inputs != 0 && d.latency && d.native;
+    if d.tie_inputs != 0 && (!full || refines || !timed) {
+        why.text(
+            "--tie-inputs requires mutable full-state synthesis or tuning with native latency selection",
+        );
+        return false;
+    }
+    if action == Action::Superoptimize && (refines || !full) {
+        why.text(
+            "--superoptimize requires --semantic or --equivalence lean-full-state, with opaque callees",
+        );
+        return false;
+    }
+    if refines {
+        let fine = refinement(&args, &d, kind, timed, &mut why);
+        return fine;
+    }
+    let fine = equivalence(&args, action, &d, kind, timed, &mut why);
+    fine
+}
+
+fn refinement(args: &[Vec<u8>], d: &Draft, kind: Mode, timed: bool, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if kind != Mode::Auto || d.scope != 0 {
+        why.text("refinement is a separate all-input comparison");
+        return false;
+    }
+    let measured = d.inputs != 0 || d.latency || d.native || limited(&d);
+    if measured && !timed {
+        why.text(
+            "native refinement measurement needs --inputs FILE --optimize latency --selection native",
+        );
+        return false;
+    }
+    let fine = validate(&args, &d.order, &mut why);
+    fine
+}
+
+fn equivalence(
+    args: &[Vec<u8>],
+    action: Action,
+    d: &Draft,
+    kind: Mode,
+    timed: bool,
+    why: &mut Buffer,
+) -> bool
+    uses alloc
+{
+    if d.scope == 0 {
+        why.text("expected --prove-equivalent or --prove-refinement");
+        return false;
+    }
+    if kind != Mode::Auto && !is(&args, d.scope, "all") {
+        why.text("explicit equivalence modes require --prove-equivalent all");
+        return false;
+    }
+    let measured = action != Action::Compare || d.inputs != 0 || d.latency || d.native;
+    if limited(&d) || (measured && !(kind == Mode::Full && timed)) {
+        why.text(
+            "mutable tuning and synthesis require --equivalence full-state (or --semantic) or --equivalence lean-full-state, with --prove-equivalent all --optimize latency --selection native --inputs FILE",
+        );
+        return false;
+    }
+    true
+}
+
+fn read(args: &[Vec<u8>], action: Action, architecture: &[u8], why: &mut Buffer) -> Result<
+    Option<Request>,
+    Error,
+>
+    uses io, alloc
+{
+    let mut d = empty();
+    let taken = collect(&args, action, &architecture, &mut d, &mut why)?;
+    if !taken {
+        return Ok(None);
+    }
+    let fine = agree(&args, action, &d, &mut why);
+    if !fine {
+        return Ok(None);
+    }
+    let request = Request {
+        action: action,
+        item: d.item,
+        target: d.target,
+        out: d.out,
+        inputs: d.inputs,
+        tie_inputs: d.tie_inputs,
+        families: d.families,
+        refinement: requested(&d.order),
+        budget: match d.budget {
+            Some(n) => n,
+            None => 16,
+        },
+        confidence: match d.confidence {
+            Some(n) => n,
+            None => 95,
+        },
+        tuned: d.tuned == Some(true),
+    };
+    Ok(Some(request))
+}
+
+pub fn parse(args: &[Vec<u8>], action: Action, architecture: &[u8], why: &mut Buffer) -> Result<
+    Option<Request>,
+    Error,
+> {
+    let done = read(&args, action, &architecture, &mut why);
+    match done {
+        Ok(r) => Ok(r),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}

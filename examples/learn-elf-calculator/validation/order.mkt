@@ -1,0 +1,267 @@
+// Private synthetic holdout. No contest records, solver imports or timing.
+const TOP: u64 = 1000000000000000000;
+
+// SplitMix64. Arithmetic in the mixer is explicitly modulo 2^64.
+fn draw(state: &mut [u64]) -> u64 {
+    state[0] = state[0] +% 11400714819323198485;
+    let x = state[0];
+    let y = (x^(x>>30)) *% 13787848793156543929;
+    let z = (y^(y>>27)) *% 10723151780598845931;
+    z^(z>>31)
+}
+
+// Family, target count, bank size, magnitude, limit policy, step scale.
+// The first five families together cover every pair of profiles once.
+fn plan(k: usize) -> [usize;6] {
+    let index = (11*k+24)%35;
+    let f = index/5;
+    let r = index%5;
+    [f,r,(r+f)%5,(r+2*f)%5,(r+3*f)%5,(r+4*f)%5]
+}
+
+fn add(xs: &mut [u64], n: usize, value: u64) -> bool {
+    if n >= xs.len() || value == 0 || value > TOP { return false; }
+    let mut pos = n;
+    while pos > 0 && xs[pos-1] > value { pos -= 1; }
+    if pos > 0 && xs[pos-1] == value { return false; }
+    let mut i = n;
+    while i > pos { xs[i] = xs[i-1]; i -= 1; }
+    xs[pos] = value;
+    true
+}
+
+fn valid(bank: &[u64], goals: &[u64], cap: u64) -> bool {
+    if bank.len() == 0 || bank.len() > 48 || goals.len() < 32 ||
+       goals.len() > 120 || cap > TOP || cap < 32 { return false; }
+    for i in 0usize..bank.len() {
+        if bank[i] == 0 || bank[i] > cap { return false; }
+    }
+    for i in 0usize..goals.len() {
+        if goals[i] == 0 || goals[i] > cap ||
+           (i > 0 && goals[i-1] >= goals[i]) { return false; }
+    }
+    // A self-division and 31 increments give 1..32. A scratch register
+    // suffices for at most eleven base-32 multiply-add pairs per target.
+    32+22*goals.len() <= 4096
+}
+
+fn generate(k: usize, bank: &mut [u64], goals: &mut [u64]) -> Option<[u64;6]> {
+    if k >= 35 { return None; }
+    let p = plan(k);
+    let f = p[0];
+    let lengths = [36usize,52,68,88,112];
+    let sizes = [1usize,3,12,35,48];
+    let scales = [1000000000u64,100000000000,10000000000000,10000000000000000,TOP];
+    let gaps = [1u64,8,79,653,4597];
+    let ratios = [2u64,3,7,19,43];
+    let m = lengths[p[1]];
+    let n = sizes[p[2]];
+    if bank.len() < n || goals.len() < m { return None; }
+    let scale = scales[p[3]];
+    let ratio = ratios[p[4]];
+    let mut state = [897920549723u64+3168925631*(k as u64)];
+    let unit = scale/(512*gaps[p[5]]);
+    let d = unit+draw(&mut state)%unit;
+    let e = 2*unit+draw(&mut state)%unit;
+    let g = 3*unit+draw(&mut state)%unit;
+    let a = scale/10+draw(&mut state)%(scale/10);
+    let mut count = 0usize;
+    if f == 0 || f == 4 {
+        let mut x = a;
+        let span = 4+draw(&mut state)%8;
+        for i in 0usize..m {
+            if f == 0 {
+                // Blocks with a second, larger transition and sparse holes.
+                let j = i as u64;
+                x = a+j*d+(j/span)*e;
+                if i%9 == 6 { continue; }
+            } else {
+                // An uneven walk, with deletions and displaced points.
+                if i%2 == 0 { x += d; }
+                else if draw(&mut state)%2 == 0 { x += e; }
+                else { x += g; }
+                if i%7 == 5 { continue; }
+            }
+            let jitter = if f == 4 && i%11 == 2 { 1+draw(&mut state)%(d/4) } else { 0u64 };
+            if !add(&mut goals,count,x+jitter) { return None; }
+            count += 1;
+        }
+    } else if f == 1 {
+        // Short separated clusters. A fixed pattern omits several terms.
+        let ticks = [0u64,1,3,4,8,11];
+        for j in 0usize..m/6 {
+            let root = scale/10+draw(&mut state)%(7*(scale/10));
+            for i in 0usize..6 {
+                if !add(&mut goals,count,root+ticks[i]*d) { return None; }
+                count += 1;
+            }
+        }
+    } else if f == 2 || f == 5 {
+        // Exact ratio pairs. Only family 2 includes translated copies.
+        let copies = if f == 2 { 2usize } else { 1usize };
+        let range = scale/ratio;
+        for j in 0usize..m/(2*copies) {
+            let z = range/3+draw(&mut state)%(range/2);
+            for i in 0usize..copies {
+                let shift = (i as u64)*d;
+                if !add(&mut goals,count,z+shift) ||
+                   !add(&mut goals,count+1,z*ratio+shift) { return None; }
+                count += 2;
+            }
+        }
+    } else if f == 3 {
+        // Repeated four-point shapes, each with an independent origin.
+        let ticks = [0u64,d,d+e,d+e+g];
+        for j in 0usize..m/4 {
+            let root = scale/10+draw(&mut state)%(7*(scale/10));
+            for i in 0usize..4 {
+                if !add(&mut goals,count,root+ticks[i]) { return None; }
+                count += 1;
+            }
+        }
+    } else {
+        // A rectangular multiplication table with irregular factors.
+        let mut factors = [0u64;4];
+        for i in 0usize..4 { factors[i] = 83+317*(i as u64)+draw(&mut state)%239; }
+        for j in 0usize..m/4 {
+            let root = scale/5000+draw(&mut state)%(scale/2700);
+            for i in 0usize..4 {
+                if !add(&mut goals,count,root*factors[i]) { return None; }
+                count += 1;
+            }
+        }
+    }
+    // Replace missing terms with unrelated values from the same scale.
+    let missing = m-count;
+    for trial in 0usize..256 {
+        if count == m { break; }
+        let x = scale/100+draw(&mut state)%(scale/2);
+        if add(&mut goals,count,x) { count += 1; }
+    }
+    if count != m || goals[m-1] > scale { return None; }
+    let high = goals[m-1];
+    let caps = [high,high+(scale-high)/271,high+(scale-high)/3,scale,TOP];
+    let cap = caps[p[4]];
+    let widths = [163u64,997,1907,7607,951133];
+    let mut filled = 0usize;
+    for trial in 0usize..512 {
+        if filled == n { break; }
+        let x = 1+draw(&mut state)%widths[(p[1]+3*f+2)%5];
+        if add(&mut bank,filled,x) { filled += 1; }
+    }
+    if filled != n { return None; }
+    for i in 1usize..n {
+        let j = (draw(&mut state)%((i+1) as u64)) as usize;
+        let t = bank[i]; bank[i] = bank[j]; bank[j] = t;
+    }
+    if !valid(&bank[0..n],&goals[0..m],cap) { return None; }
+    Some([n as u64,m as u64,cap,d,ratio,missing as u64])
+}
+
+fn numbers(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..35 {
+        match generate(k,&mut bank,&mut xs) {
+            None => { return 1; },
+            Some(row) => {
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                numbers(&bank[0..row[0] as usize]); print_str(",");
+                numbers(&xs[0..row[1] as usize]); print_str(",");
+                print_uint(row[2]); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+fn relations(xs: &[u64], multiplier: u64, gap: u64) -> usize {
+    let mut n = 0usize;
+    let mut j = 1usize;
+    for i in 0usize..xs.len() {
+        if xs[i] > (TOP-gap)/multiplier { break; }
+        let z = xs[i]*multiplier+gap;
+        if j <= i { j = i+1; }
+        while j < xs.len() && xs[j] < z { j += 1; }
+        if j < xs.len() && xs[j] == z { n += 1; }
+    }
+    n
+}
+
+#[test]
+fn balance_and_signal() {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    let mut first = [0u64;35];
+    let mut balance = [0usize;175];
+    let mut pairs = [0usize;900];
+    for k in 0usize..35 {
+        let p = plan(k);
+        let f = p[0];
+        for i in 1usize..6 {
+            balance[25*f+5*(i-1)+p[i]] += 1;
+            if f < 5 {
+                for j in i+1..6 {
+                    let index = 25*(6*i+j)+5*p[i]+p[j];
+                    assert pairs[index] == 0;
+                    pairs[index] += 1;
+                }
+            }
+        }
+        match generate(k,&mut bank,&mut xs) {
+            None => { assert false; },
+            Some(row) => {
+                let n = row[0] as usize;
+                let m = row[1] as usize;
+                assert valid(&bank[0..n],&xs[0..m],row[2]);
+                assert !valid(&bank[0..n],&xs[0..m],xs[m-1]-1);
+                for i in 0usize..k { assert first[i] != xs[0]; }
+                first[k] = xs[0];
+                if f < 5 { assert relations(&xs[0..m],1,row[3]) >= m/5; }
+                if f == 0 || f == 4 { assert row[5] >= 3; }
+                if f == 2 || f == 5 {
+                    let groups = if f == 2 { m/4 } else { m/2 };
+                    assert relations(&xs[0..m],row[4],0) >= groups;
+                }
+                if f >= 5 {
+                    for i in 0usize..m {
+                        for j in i+1..m { assert relations(&xs[0..m],1,xs[j]-xs[i]) < 3; }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..balance.len() { assert balance[i] == 1; }
+}
+
+#[test]
+fn rejects_bad_rows() {
+    let mut state = [0u64];
+    assert draw(&mut state) == 16294208416658607535;
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    assert generate(35,&mut bank,&mut xs) == None;
+    assert generate(0,&mut bank[0..0],&mut xs) == None;
+    assert generate(0,&mut bank,&mut xs[0..31]) == None;
+    assert !add(&mut bank,0,0) && !add(&mut bank,0,TOP+1);
+    assert add(&mut bank,0,6) && !add(&mut bank,1,6);
+    for i in 0usize..32 { xs[i] = 1+(i as u64); }
+    assert valid(&bank[0..1],&xs[0..32],32);
+    xs[2] = xs[1];
+    assert !valid(&bank[0..1],&xs[0..32],32);
+    xs[2] = 3;
+    bank[0] = 0;
+    assert !valid(&bank[0..1],&xs[0..32],32);
+}

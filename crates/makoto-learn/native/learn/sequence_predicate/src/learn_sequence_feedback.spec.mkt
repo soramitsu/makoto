@@ -1,0 +1,311 @@
+use learn_failure::{Failure, silent};
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_decoder::{Decoder, Head};
+use learn_sequence_guard::{Always, GuardedRows};
+use learn_sequence_rows::{FIVE, NONE, Row, Rows, START};
+use ml_error::Error;
+
+// Use an existing stop function during generation, and during the selection of an encoder and a
+// decoder.
+
+/// A stop function of the caller, which may ask someone else. It sees the current row, the encoder
+/// context and the full zero-based position of the row.
+pub trait Stopper {
+    /// Whether the sequence ends before this row. During a fit `None` rejects the candidate. In
+    /// a prediction it ends the rows. Distinct trial decoders can visit the same state repeatedly,
+    /// so give the same answer for the same arguments.
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+example Always::stop(Always { answer: true } => Always { answer: true }, [5], [], 0) == Ok(
+    Some(true),
+);
+example Always::stop(Always { answer: true } => Always { answer: true }, [5], [], 0) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// A stop function of the caller for whole sequences. The rows of a candidate do not depend on the
+/// answers, so a caller that asks another process needs one round trip for a sequence, where a
+/// `Stopper` needs one for each row.
+pub trait Judge {
+    /// Whether the function decides a whole sequence as observed. `run` has the rows from position
+    /// 0 on, each with `channels` bytes. The function must go on at each of them, except that it
+    /// must stop at the last one if `ends`. Ask it about the rows in order, and return false at
+    /// the first other decision, so that it never sees a state after its own stop.
+    fn agrees(&mut self, run: &[u8], channels: usize, context: &[u8], ends: bool) -> Result<
+        bool,
+        Failure,
+    >
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+example Always::agrees(Always { answer: true } => Always { answer: true }, [5], 1, [], true) == Ok(
+    true,
+);
+example Always::agrees(Always { answer: true } => Always { answer: true }, [5], 1, [], true) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Take the next row, using a stop function in place of a learned test. The rows are those of
+/// `stream` of a model. The function is called exactly once per checked row, and not at all once
+/// the safety limit is reached or it has ended the sequence. No repeated state is skipped, because
+/// the function may read the full position or keep a state of its own.
+pub fn next_until<S: Stopper>(
+    rows: &mut GuardedRows,
+    decoder: &Decoder,
+    context_width: usize,
+    stopper: &mut S,
+) -> Result<Option<Row>, Failure>
+    uses io, alloc
+    ensures old(rows).done
+        ==> match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example next_until(
+    GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    } => GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    0,
+    Always { answer: true } => Always { answer: true },
+) == Ok(None);
+example next_until(
+    GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    } => GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    0,
+    Always { answer: true } => Always { answer: true },
+) != Ok(Some(FIVE));
+
+/// A fitted graph encoder and its decoder, whose length head is unused.
+pub struct GraphFit {
+    pub network: learn_hidden_graph::MultiNetwork,
+    pub decoder: Decoder,
+    /// The accepted rows of every input as contiguous bytes, in input order.
+    pub predictions: Vec<Vec<u8>>,
+}
+
+/// A fitted tree encoder and its decoder, whose length head is unused.
+pub struct TreeFit {
+    pub network: learn_hidden_fold::MultiNetwork,
+    pub decoder: Decoder,
+    /// The accepted rows of every input as contiguous bytes, in input order.
+    pub predictions: Vec<Vec<u8>>,
+}
+
+/// Fit graph sequences using a supplied stop function. It receives the candidate's current row,
+/// pooled context and full position. Every decision must match the observed length exactly.
+///
+/// Truncated sequences have no omitted state to check, and all examples may be truncated. Supply
+/// one limit per graph, or use the default of 4,096 rows per graph. The result is the best
+/// candidate by row error, or an empty list. To run it again, install the network and the decoder
+/// in a model with a false leaf, and use `next_until` with its rows.
+pub fn fit_graph_until<S: Stopper>(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    stopper: &mut S,
+) -> Result<Vec<GraphFit>, Failure>
+    uses io, alloc
+    ensures width == 0 ==> is_err(result);
+
+example fit_graph_until(
+    [
+        Graph { nodes: [[0]], edges: [[0, 0]], edge_features: [], root: 0 },
+        Graph { nodes: [[0]], edges: [[0, 0]], edge_features: [], root: 0 },
+    ],
+    [[], [[5]]],
+    1,
+    0,
+    1,
+    1,
+    1,
+    Some([1, 1]),
+    Always { answer: true } => Always { answer: true },
+) == Ok([]);
+example fit_graph_until(
+    [],
+    [],
+    1,
+    0,
+    1,
+    0,
+    1,
+    None,
+    Always { answer: true } => Always { answer: true },
+) != Ok([]);
+
+/// Fit tree sequences in the same way. Children and roots are absolute indices into the postorder
+/// forest. The context is the root state, and the position starts again at each new tree.
+pub fn fit_tree_until<S: Stopper>(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    stopper: &mut S,
+) -> Result<Vec<TreeFit>, Failure>
+    uses io, alloc
+    ensures width == 0 ==> is_err(result);
+
+example fit_tree_until(
+    [Node { payload: [0], children: [None] }, Node { payload: [0], children: [None] }],
+    [0, 1],
+    [[], [[5]]],
+    1,
+    1,
+    Some([1, 1]),
+    Always { answer: true } => Always { answer: true },
+) == Ok([]);
+example fit_tree_until(
+    [],
+    [],
+    [],
+    0,
+    1,
+    None,
+    Always { answer: true } => Always { answer: true },
+) != Ok([]);
+
+/// `fit_graph_until` with one question for each candidate and training sequence. It gives the same
+/// result for a stop function that has the same answer for the same arguments. A candidate is only
+/// asked about if its error is less than that of the best one, and a truncated sequence without
+/// rows is not asked about.
+pub fn fit_graph_runs<J: Judge>(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    judge: &mut J,
+) -> Result<Vec<GraphFit>, Failure>
+    uses io, alloc
+    ensures width == 0 ==> is_err(result);
+
+example fit_graph_runs(
+    [
+        Graph { nodes: [[0]], edges: [[0, 0]], edge_features: [], root: 0 },
+        Graph { nodes: [[0]], edges: [[0, 0]], edge_features: [], root: 0 },
+    ],
+    [[], [[5]]],
+    1,
+    0,
+    1,
+    1,
+    1,
+    Some([1, 1]),
+    Always { answer: true } => Always { answer: true },
+) == Ok([]);
+example fit_graph_runs(
+    [],
+    [],
+    1,
+    0,
+    1,
+    0,
+    1,
+    None,
+    Always { answer: true } => Always { answer: true },
+) != Ok([]);
+
+/// `fit_tree_until` with one question for each candidate and training sequence, as in
+/// `fit_graph_runs`.
+pub fn fit_tree_runs<J: Judge>(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    limits: &Option<Vec<usize>>,
+    judge: &mut J,
+) -> Result<Vec<TreeFit>, Failure>
+    uses io, alloc
+    ensures width == 0 ==> is_err(result);
+
+example fit_tree_runs(
+    [Node { payload: [0], children: [None] }, Node { payload: [0], children: [None] }],
+    [0, 1],
+    [[], [[5]]],
+    1,
+    1,
+    Some([1, 1]),
+    Always { answer: true } => Always { answer: true },
+) == Ok([]);
+example fit_tree_runs(
+    [],
+    [],
+    [],
+    0,
+    1,
+    None,
+    Always { answer: true } => Always { answer: true },
+) != Ok([]);

@@ -1,0 +1,181 @@
+use learn_failure::{made, plain, put};
+use learn_regression_basis::{center, dot};
+use learn_regression_readout::{Loss, accumulate, bias, loss};
+use ml_error::Error;
+use ml_real::round;
+use ml_sort::sort;
+
+/// 1, 0 or -1.
+fn signum(n: i64) -> i64 {
+    if n > 0 { 1 } else if n < 0 { -1 } else { 0 }
+}
+
+/// The projections of some numbers on every column.
+fn projections(fit: &Fit, target: &[f64]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..fit.basis.len() {
+        put(&mut out, dot(&fit.basis[k].q, &target))?;
+    }
+    Ok(out)
+}
+
+fn coefficients(fit: &Fit) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..fit.basis.len() {
+        put(&mut out, fit.basis[k].coefficient)?;
+    }
+    Ok(out)
+}
+
+/// The centered signs of the labels.
+fn signs(train: &[Sample]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..train.len() {
+        put(&mut out, signum(train[i].y))?;
+    }
+    center(&out)
+}
+
+pub fn readout(fit: &Fit, train: &[Sample], output: Bounds, width: usize) -> Result<
+    Option<Readout>,
+    Failure,
+> {
+    let real = fit.solve(coefficients(&fit)?);
+    // Division truncates toward zero. The center of the integer
+    // numerator interval for label y is d*y + (d-1)*sign(y)/2.
+    // Project the correction once for all candidate denominators.
+    let middle = signs(&train)?;
+    let correction = fit.solve(projections(&fit, &middle)?);
+    let scales = divisors(&real)?;
+    let mut best: Option<Readout> = None;
+    let mut score = Loss::most();
+    for k in 0..scales.len() {
+        if k >= scales.len() {
+            break;
+        }
+        let d: i64 = scales[k];
+        let mut sums = made(train.len(), 0i128)?;
+        let weights = rounded(&fit, &real, &correction, d, width, &mut sums)?;
+        match bias(&sums, &train, output, d) {
+            Some(b) => {
+                let found = loss(&sums, b, d, &train, output);
+                if found.below(score) {
+                    best = Some(Readout { weights: weights, bias: b, divisor: d });
+                    score = found;
+                    if score.worst == 0 {
+                        break;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(best)
+}
+
+/// The integer weights for one divisor. `sums` gets the numerators of the rows.
+fn rounded(
+    fit: &Fit,
+    real: &[f64],
+    correction: &[f64],
+    d: i64,
+    width: usize,
+    sums: &mut Vec<i128>,
+) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut weights = made(width, 0i64)?;
+    for j in 0..fit.basis.len() {
+        if j < real.len() && j < correction.len() {
+            let w: f64 = real[j];
+            let delta: f64 = correction[j];
+            let near: f64 = w * (d as% f64) + delta * ((d -% 1) as% f64) / 2.0;
+            let a: i64 = round(near) as% i64;
+            let slot: usize = fit.basis[j].slot;
+            if slot < weights.len() {
+                weights[slot] = a;
+            }
+            if a != 0 {
+                accumulate(&mut sums, a, &fit.basis[j].raw);
+            }
+        }
+    }
+    Ok(weights)
+}
+
+// Try small denominators, fixed-point scales and the convergents of each
+// fitted weight. This can recover an uncommon exact rational cheaply.
+fn divisors(weights: &[f64]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut scales: Vec<i64> = vec_new();
+    for d in 1..129i64 {
+        put(&mut scales, d)?;
+    }
+    let more: [i64; 8] = [255, 256, 257, 512, 1024, 4096, 65536, 1048576];
+    for i in 0..8usize {
+        put(&mut scales, more[i])?;
+    }
+    for i in 0..weights.len() {
+        convergents(&mut scales, weights[i])?;
+    }
+    let sorted = sort(&mut scales);
+    match sorted {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(plain(e));
+        }
+    }
+    distinct(&scales)
+}
+
+/// The first of every run of equal numbers. All of them are positive.
+fn distinct(sorted: &[i64]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    let mut last: i64 = 0;
+    for i in 0..sorted.len() {
+        if sorted[i] != last {
+            put(&mut out, sorted[i])?;
+            last = sorted[i];
+        }
+    }
+    Ok(out)
+}
+
+/// `x` less its whole part.
+fn fract(x: f64) -> f64 {
+    x - f64_trunc(x)
+}
+
+/// The denominators up to 2^20 of the continued fraction of a weight. They grow at least like
+/// the Fibonacci numbers, so 64 steps are more than there can be.
+fn convergents(scales: &mut Vec<i64>, w: f64) -> Result<(), Failure>
+    uses alloc
+{
+    let mut fraction: f64 = fract(f64_abs(w));
+    let mut prev: i64 = 0;
+    let mut curr: i64 = 1;
+    for step in 0..64u32 {
+        if !(fraction >= 1e-6) {
+            break;
+        }
+        let r: f64 = 1.0 / fraction;
+        let next: i64 = curr *% (f64_floor(r) as% i64) +% prev;
+        if next > 1048576 {
+            break;
+        }
+        put(&mut scales, next)?;
+        prev = curr;
+        curr = next;
+        fraction = fract(r);
+    }
+    Ok(())
+}

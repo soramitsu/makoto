@@ -1,0 +1,432 @@
+// Each family has its own exception stream. Training and scoring restart
+// from separate seeds and never advance those streams.
+#[derive(Copy)]
+pub struct Pair {
+    pub width: usize,
+    pub seed: u64,
+    pub kind: usize,
+    pub guards: usize,
+    pub y_first: bool,
+    points: [u64;8],
+}
+
+pub fn draw(state: &mut u64, max: u64) -> u64 {
+    state ^= state <<% 13;
+    state ^= state >> 7;
+    state ^= state <<% 17;
+    state & max
+}
+
+fn mask(width: usize) -> u64 {
+    u64::MAX >> ((64-width) as u32)
+}
+
+// One predicate per wide fixture. Its two parameters hold a target point,
+// a shift count, or the inclusive endpoints of a range.
+pub fn wide(width: usize, seed: u64, kind: usize, a: u64, b: u64) -> Pair {
+    assert (width == 32 || width == 64) && kind >= 4 && kind <= 15;
+    assert a <= mask(width) && b <= mask(width);
+    if kind == 10 || kind == 11 { assert a < width as u64; }
+    if kind >= 14 { assert a > 0 && a <= b; }
+    return Pair { width: width, seed: seed, kind: kind, guards: 1,
+        y_first: false, points: [a,b,0,0,0,0,0,0] };
+}
+
+// Store points in (x,y) order regardless of the first comparison.
+pub fn coordinate(p: &Pair, index: usize) -> u64 {
+    assert index < 2*p.guards;
+    p.points[index]
+}
+
+fn separate(used: &[u64], v: u64) -> bool {
+    for j in 0usize..used.len() {
+        let u = used[j];
+        let gap = if v < u { u-v } else { v-u };
+        if gap <= 2 { return false; }
+    }
+    true
+}
+
+// Leave room for all eight neighbors. The tail stream samples near
+// the maximum, with the same separation test as the interior streams.
+fn coordinates(state: &mut u64, max: u64, tail: bool, out: &mut [u64]) {
+    for i in 0usize..out.len() {
+        let mut accepted = false;
+        for attempt in 0usize..1024 {
+            let v = if tail { max-(2+draw(&mut state,u64::MAX)%63) }
+                    else { draw(&mut state,max) };
+            if !tail && (v <= 3 || v >= max-3) { continue; }
+            if separate(&out[0..i],v) { out[i] = v; accepted = true; break; }
+        }
+        assert accepted;
+    }
+}
+
+pub fn fixture(index: usize) -> Pair {
+    assert index < 32;
+    let seeds = [73u64,937,5197,8279];
+    let streams = [0x0d95748f728eb658u64,0x718bcd5882154aee,0x2ffd72dbd01adfb7,0xb8e1afed6a267e96];
+    let kind = index%4;
+    let trial = index/4;
+    let mut state = streams[kind];
+    // The paired audit accesses teachers by ordinal. Replay only
+    // earlier draws of this family, continuing across both widths.
+    for i in 0usize..trial {
+        let bits = if i < 4 { 32usize } else { 64usize };
+        let skipped = next(&mut state,bits,kind,seeds[i%4]);
+    }
+    let width = if trial < 4 { 32usize } else { 64usize };
+    next(&mut state,width,kind,seeds[trial%4])
+}
+
+pub fn next(state: &mut u64, width: usize, kind: usize, seed: u64) -> Pair {
+    assert (width == 32 || width == 64) && kind < 4;
+    let guards = if kind == 0 { 4usize } else { 3usize };
+    let mut pair = Pair { width: width, seed: seed, kind: kind,
+        guards: guards, y_first: false, points: [0u64;8] };
+    let mut raw = [0u64;8];
+    let n = if kind == 0 { 8usize } else if kind == 3 { 6usize } else { 4usize };
+    coordinates(&mut state,mask(width),kind == 3,&mut raw[0..n]);
+    if kind == 1 {
+        for i in 0usize..3 {
+            pair.points[2*i] = raw[0];
+            pair.points[2*i+1] = raw[i+1];
+        }
+    } else if kind == 2 {
+        pair.points[0] = 1;
+        pair.points[1] = mask(width)-1;
+        for i in 0usize..4 { pair.points[i+2] = raw[i]; }
+    } else {
+        for i in 0usize..n { pair.points[i] = raw[i]; }
+    }
+    pair
+}
+
+// Both bins are drawn even for the independent stream. The first
+// comparison uses the first draw, including when y is tested first.
+pub fn binned(state: &mut u64, width: usize, seed: u64, per_bin: usize, independent: bool) -> Pair {
+    assert (width == 32 || width == 64) && (per_bin == 1 || per_bin == 2) && state != 0;
+    let max = mask(width);
+    let span = 1u64 << ((width-7) as u32);
+    let a = 1+draw(&mut state,u64::MAX)%126;
+    let mut b = 1+draw(&mut state,u64::MAX)%126;
+    while b == a { b = 1+draw(&mut state,u64::MAX)%126; }
+    let mut pair = Pair { width: width, seed: seed, kind: 0, guards: 2*per_bin,
+        y_first: seed%2 == 1, points: [0u64;8] };
+    let field = if pair.y_first { 1usize } else { 0usize };
+    for i in 0usize..pair.guards {
+        let bin = if i < per_bin { a } else { b };
+        let first = if independent { draw(&mut state,max) }
+                    else { bin*span+draw(&mut state,span-1) };
+        let second = draw(&mut state,max);
+        pair.points[2*i+field] = first;
+        pair.points[2*i+1-field] = second;
+    }
+    for j in 0usize..2*pair.guards {
+        let v = pair.points[j];
+        assert v > 3 && v < max-3 && separate(&pair.points[0..j],v);
+    }
+    pair
+}
+
+fn matches32(p: &Pair, at: usize, x: u32, y: u32) -> bool {
+    if p.y_first { return y == p.points[at+1] as u32 && x == p.points[at] as u32; }
+    x == p.points[at] as u32 && y == p.points[at+1] as u32
+}
+
+fn matches64(p: &Pair, at: usize, x: u64, y: u64) -> bool {
+    if p.y_first { return y == p.points[at+1] && x == p.points[at]; }
+    x == p.points[at] && y == p.points[at+1]
+}
+
+// Preserve the separate typed branches of the checked teachers. The
+// shared family tests x once, then branches on y alone.
+fn teacher32(p: &Pair, x: u32, y: u32) -> u32 {
+    let base = x ^ y;
+    if p.kind >= 4 {
+        let a = p.points[0] as u32;
+        let b = p.points[1] as u32;
+        if p.kind == 4 { return if x == y { 0 } else { x }; }
+        if p.kind == 5 { return if y == 1 { 1 } else { 0 }; }
+        if p.kind == 6 { return if x == u32::MAX { 0 } else { x }; }
+        if p.kind == 7 { return if x == 137 && y == 91 { x +% y } else { base }; }
+        if p.kind == 10 || p.kind == 11 { return if y == (x >> a) { y } else { 0 }; }
+        if p.kind == 14 { return if x >= a { 1 } else { 0 }; }
+        if p.kind == 15 { return if x >= a && x <= b { 1 } else { 0 }; }
+        return if x == a && y == b { base ^ 1 } else { base };
+    }
+    if p.kind == 1 {
+        if x != p.points[0] as u32 { return base; }
+        if y == p.points[1] as u32 { return base ^ 1; }
+        if y == p.points[3] as u32 { return base ^ 2; }
+        if y == p.points[5] as u32 { return base ^ 4; }
+        return base;
+    }
+    if matches32(&p,0,x,y) { return base ^ 1; }
+    if matches32(&p,2,x,y) { return base ^ 2; }
+    if p.guards >= 3 && matches32(&p,4,x,y) { return base ^ 4; }
+    if p.guards == 4 && matches32(&p,6,x,y) { return base ^ 8; }
+    base
+}
+
+fn teacher64(p: &Pair, x: u64, y: u64) -> u64 {
+    let base = x ^ y;
+    if p.kind >= 4 {
+        let a = p.points[0];
+        let b = p.points[1];
+        if p.kind == 4 { return if x == y { 0 } else { x }; }
+        if p.kind == 5 { return if y == 1 { 1 } else { 0 }; }
+        if p.kind == 6 { return if x == u64::MAX { 0 } else { x }; }
+        if p.kind == 7 { return if x == 137 && y == 91 { x +% y } else { base }; }
+        if p.kind == 10 || p.kind == 11 { return if y == (x >> (a as u32)) { y } else { 0 }; }
+        if p.kind == 14 { return if x >= a { 1 } else { 0 }; }
+        if p.kind == 15 { return if x >= a && x <= b { 1 } else { 0 }; }
+        return if x == a && y == b { base ^ 1 } else { base };
+    }
+    if p.kind == 1 {
+        if x != p.points[0] { return base; }
+        if y == p.points[1] { return base ^ 1; }
+        if y == p.points[3] { return base ^ 2; }
+        if y == p.points[5] { return base ^ 4; }
+        return base;
+    }
+    if matches64(&p,0,x,y) { return base ^ 1; }
+    if matches64(&p,2,x,y) { return base ^ 2; }
+    if p.guards >= 3 && matches64(&p,4,x,y) { return base ^ 4; }
+    if p.guards == 4 && matches64(&p,6,x,y) { return base ^ 8; }
+    base
+}
+
+pub fn reference(p: &Pair, x: u64, y: u64) -> u64 {
+    if p.kind >= 4 {
+        let a = p.points[0];
+        let b = p.points[1];
+        if p.kind == 4 || p.kind == 6 {
+            let excluded = if p.kind == 4 { y } else { mask(p.width) };
+            return if x != excluded { x } else { 0 };
+        }
+        if p.kind == 5 { return if y == 1 { y } else { 0 }; }
+        if p.kind == 10 || p.kind == 11 {
+            let quotient = x/(1u64 << (a as u32));
+            return if y == quotient { quotient } else { 0 };
+        }
+        if p.kind >= 14 { return if x < a || x > b { 0 } else { 1 }; }
+        if x != a || y != b { return x ^ y; }
+        if p.kind == 7 { return 228; }
+        return x ^ y ^ 1;
+    }
+    for i in 0usize..p.guards {
+        if p.points[2*i] == x && p.points[2*i+1] == y {
+            return x ^ y ^ (1u64 << (i as u32));
+        }
+    }
+    x ^ y
+}
+
+pub fn teacher(p: &Pair, x: u64, y: u64) -> u64 {
+    let answer = if p.width == 32 { teacher32(&p,x as u32,y as u32) as u64 }
+                 else { teacher64(&p,x,y) };
+    assert answer == reference(&p,x,y);
+    answer
+}
+
+// Permute the flipped bits at the same coordinates, preserving the
+// mixed family's observable boundary exception.
+pub fn alternate(kind: usize, x: u64, y: u64, label: u64) -> u64 {
+    let base = x ^ y;
+    let flip = label ^ base;
+    if flip == 0 || (kind == 2 && flip == 1) { return label; }
+    if kind == 2 && flip == 4 { return base ^ 2; }
+    if kind == 0 && flip == 4 { return base ^ 8; }
+    if flip == 1 { return base ^ 2; }
+    if flip == 2 { return base ^ 4; }
+    assert flip == 4 || flip == 8;
+    base ^ 1
+}
+
+pub fn inputs(width: usize, seed: u64, rows: &mut [u64]) {
+    let max = mask(width);
+    let mut state = seed;
+    for i in 0usize..64 {
+        let x = draw(&mut state,max);
+        let y = draw(&mut state,max);
+        rows[2*i] = x;
+        rows[2*i+1] = y;
+    }
+}
+
+pub fn training(p: &Pair, rows: &mut [u64]) {
+    inputs(p.width,p.seed,&mut rows);
+    if p.kind < 4 {
+        for i in 0usize..64 {
+            let x = rows[2*i];
+            let y = rows[2*i+1];
+            assert reference(&p,x,y) == (x ^ y);
+        }
+    }
+}
+
+pub fn push(rows: &mut [u64], count: &mut usize, x: u64, y: u64) {
+    rows[2*count] = x;
+    rows[2*count+1] = y;
+    count += 1;
+}
+
+pub fn base_panel(width: usize, rows: &mut [u64]) -> usize {
+    let max = mask(width);
+    let mut state = 0x123456789abcdef0u64;
+    let mut count = 0usize;
+    push(&mut rows,&mut count,137,91);
+    push(&mut rows,&mut count,0,0);
+    push(&mut rows,&mut count,max,max);
+    for i in 0usize..1024 {
+        let x = draw(&mut state,max);
+        let y = draw(&mut state,max);
+        push(&mut rows,&mut count,x,y);
+        push(&mut rows,&mut count,x,x);
+        push(&mut rows,&mut count,x,1);
+        push(&mut rows,&mut count,max,y);
+        push(&mut rows,&mut count,x,(x +% 1) & max);
+    }
+    count
+}
+
+pub fn panel(p: &Pair, rows: &mut [u64]) -> usize {
+    assert p.kind < 4;
+    let mut count = base_panel(p.width,&mut rows);
+    // Visit exceptions in reverse order. Append each 3x3 neighborhood,
+    // its reversal, then negative crosses with every other exception.
+    let n = p.guards;
+    for i in 0usize..n {
+        let at = 2*(n-1-i);
+        let x = p.points[at];
+        let y = p.points[at+1];
+        for a in 0usize..3 {
+            for b in 0usize..3 {
+                push(&mut rows,&mut count,x-1+(a as u64),y-1+(b as u64));
+            }
+        }
+        push(&mut rows,&mut count,y,x);
+        for j in 0usize..n {
+            let a = p.points[2*j];
+            let b = p.points[2*j+1];
+            if a != x { push(&mut rows,&mut count,a,y); }
+            else if b != y { push(&mut rows,&mut count,b,y); }
+        }
+    }
+    count
+}
+
+#[test]
+fn streams_continue_across_word_widths() {
+    let first = fixture(0);
+    assert first.points[0] == 0x63653d34 && first.points[7] == 0x5c3f7e3e;
+    let wide = fixture(28);
+    assert wide.points[0] == 0xbd5e00ad4536a772 && wide.points[7] == 0xd423c2c1b168c46d;
+    let shared = fixture(29);
+    assert shared.points[0] == 0x40d2f5d6c15304e4 && shared.points[5] == 0x42b6c140581505c3;
+    let mixed = fixture(30);
+    assert mixed.points[2] == 0x09af7eb1f51db20e && mixed.points[5] == 0xd73fd2faba3e4464;
+    let tail = fixture(31);
+    assert tail.points[0] == u64::MAX-51 && tail.points[5] == u64::MAX-56;
+}
+
+#[test]
+fn paired_two_and_independent_streams() {
+    let streams = [0x6a09e667f3bcc909u64,0xb12ec35df019b744,0x745c00fc5d72d259];
+    let starts = [5001u64,8001,9001];
+    let first_y = [0x601433cdu64,0xef0d3b1c,0x54f927d5];
+    let final_x = [0x3452e9520b1cbc1bu64,0xf5446019e0cd0fed,0xb4efc46b07f3bfdb];
+    let mut checks = [0u64;10400];
+    for family in 0usize..3 {
+        let mut state = streams[family];
+        let per_bin = if family == 0 { 2usize } else { 1usize };
+        let trials = if family == 2 { 128usize } else { 32usize };
+        for i in 0usize..2*trials {
+            let width = if i < trials { 32usize } else { 64usize };
+            let seed = starts[family]+((i%trials) as u64);
+            let p = binned(&mut state,width,seed,per_bin,family == 2);
+            let n = 2*per_bin;
+            assert p.kind == 0 && p.guards == n && p.y_first == (i%2 == 0);
+            if i == 0 { assert p.points[1] == first_y[family]; }
+            // The later coordinates also pin retries on equal bin draws.
+            if i+1 == 2*trials { assert p.points[0] == final_x[family]; }
+            if family != 2 {
+                let field = if p.y_first { 1usize } else { 0usize };
+                let shift = (width-7) as u32;
+                let first = p.points[field] >> shift;
+                let last = p.points[field+2*per_bin] >> shift;
+                assert first != last && first > 0 && last > 0 && first < 127 && last < 127;
+                if per_bin == 2 {
+                    assert (p.points[field+2] >> shift) == first;
+                    assert (p.points[field+6] >> shift) == last;
+                }
+            }
+            let count = panel(&p,&mut checks);
+            assert count == 5123+n*(9+n);
+            let mut hits = 0usize;
+            for j in 0usize..count {
+                let x = checks[2*j];
+                let y = checks[2*j+1];
+                let flip = teacher(&p,x,y) ^ x ^ y;
+                if flip == 0 { continue; }
+                assert hits < n && j == 5127+(9+n)*hits;
+                assert flip == 1u64 << ((n-1-hits) as u32);
+                hits += 1;
+            }
+            assert hits == n;
+        }
+    }
+}
+
+#[test]
+fn training_has_no_exceptions_and_panels_have_them_all() {
+    let mut inputs = [0u64;128];
+    let mut checks = [0u64;10400];
+    let last = [0x6d740c2d8a7a18dbu64,0x88967039e3d386af,0x7bb0e5884069729f,0x16351dd50f8badbd];
+    let flips = [2u64,4,8,1, 2,4,1,0, 1,4,2,0, 2,4,1,0];
+    for i in 0usize..32 {
+        let p = fixture(i);
+        let max = if i < 16 { 0xffffffffu64 } else { u64::MAX };
+        assert p.kind == i%4 && mask(p.width) == max;
+        training(&p,&mut inputs);
+        assert inputs[127] == (last[(i/4)%4] & max);
+        for j in 0usize..64 {
+            let x = inputs[2*j];
+            let y = inputs[2*j+1];
+            let label = teacher(&p,x,y);
+            assert label == (x ^ y) && alternate(p.kind,x,y,label) == label;
+        }
+        let count = panel(&p,&mut checks);
+        let n = if p.kind == 0 { 4usize } else { 3usize };
+        assert count == 5123+n*(9+n);
+        assert checks[6] == (0xfe800d6569fa1b4du64 & max);
+        assert checks[7] == (0x0ce7c497a6b09c3bu64 & max);
+        let mut found = 0usize;
+        let mut different = 0usize;
+        for j in 0usize..count {
+            let x = checks[2*j];
+            let y = checks[2*j+1];
+            let label = teacher(&p,x,y);
+            let other = alternate(p.kind,x,y,label);
+            if other != label { different += 1; }
+            if label == (x ^ y) { continue; }
+            assert found < n && j == 5123+(9+n)*found+4;
+            let k = n-1-found;
+            assert (label ^ x ^ y) == 1u64 << (k as u32);
+            assert (other ^ x ^ y) == flips[4*p.kind+k];
+            if p.kind == 2 && k == 0 { assert x == 1 && y == max-1; }
+            found += 1;
+        }
+        assert found == n;
+        assert different == if p.kind == 2 { 2usize } else { n };
+    }
+}
+
+// When the second field is fixed above zero, these two guards return
+// XOR throughout. Their less-than parity is exactly lo <= x < hi.
+pub fn parity_interval(width: usize, lo: u64, hi: u64) -> Pair {
+    assert (width == 32 || width == 64) && lo < hi && hi <= mask(width);
+    Pair { width: width, seed: 1, kind: 0, guards: 2,
+           y_first: false, points: [lo,0,hi,0,0,0,0,0] }
+}

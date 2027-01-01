@@ -23,7 +23,7 @@ use std::json_text::compact;
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
-    // Large fresh Rust traces are already private temporary files.
+    // Large fresh traces are already private temporary files.
     // Use one immutable snapshot per trace and hash its column slices.
     if equal(&mode,b"trace") {
         let path = path_argument(2)?;
@@ -38,7 +38,12 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         let fresh = std::bytes::ends_with(&mode,b"-fresh");
         if fresh {
             let replayed = read_argument(5,1048576)?;
-            if !equal(&raw,&replayed) { return None; }
+            let pushing = std::bytes::starts_with(&mode,b"push-");
+            if !audit::reproduces(&raw,&replayed,pushing) {
+                if pushing { eprint_bytes(b"different fresh push replay\n"); }
+                else { eprint_bytes(b"different fresh generator replay\n"); }
+                return None;
+            }
         }
         return observations::project(&raw,&prior,&other,std::bytes::starts_with(&mode,b"push-"),fresh);
     }
@@ -59,7 +64,10 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     if equal(&mode,b"push-trace") {
         let path = path_argument(3)?;
         let data = match read(&path,67108864) { Ok(bytes) => bytes, Err(_) => { return None; }, };
-        return push_report(&data,&raw);
+        let report = push_report(&data,&raw)?;
+        // Reject a mixture of historical generator and current push identities.
+        let checked = validate(&report,false,true)?;
+        return Some(report);
     }
     if equal(&mode,b"check") || equal(&mode,b"controls") {
         return validate(&raw,equal(&mode,b"controls"),false);

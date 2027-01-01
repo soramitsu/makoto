@@ -1,0 +1,389 @@
+use ml_explore_chances::{
+    Joint,
+    adjusted,
+    around,
+    either,
+    of_counts,
+    of_distance,
+    of_groups,
+    of_spearman,
+    of_table,
+};
+use ml_explore_fields::of_numbers;
+use ml_explore_values::sampled;
+use ml_real::is_nan;
+use ml_stats_category::{contingency_present, cramers_v_corrected};
+use ml_stats_distance::distance_correlation_present;
+use ml_stats_groups::correlation_ratio_present;
+use ml_stats_pearson::pearson_present;
+use ml_vec::{filled, push};
+
+pub fn effort() -> Effort {
+    Effort { rows: 20000, work: 40000000, least: 10, seed: 1 }
+}
+
+fn missing() -> f64 {
+    f64_from_bits(0x7ff8000000000000)
+}
+
+/// A pair about which nothing is known yet.
+fn unknown(sort: Sort, rows: usize) -> Pair {
+    let none = missing();
+    Pair {
+        a: 0,
+        b: 0,
+        sort: sort,
+        rows: rows,
+        pearson: none,
+        spearman: none,
+        low: none,
+        high: none,
+        distance: none,
+        distance_rows: 0,
+        ratio: none,
+        ratio_corrected: none,
+        cramer: none,
+        statistic: none,
+        freedom: none,
+        chance: none,
+        adjusted: none,
+        test: Kind::Spearman,
+        tested: none,
+        ln_tested: none,
+        reference: Reference::Exact,
+        caution: Caution::Clear,
+        of_distance: none,
+        from_table: false,
+        strength: 0.0,
+    }
+}
+
+pub fn pairs(f: &Fields, rows: usize, o: &Effort) -> Result<Pairs, Error> {
+    let mut all = Pairs { pairs: vec_new(), tests: 0, untested: 0, distance_rows: 0 };
+    let count = numeric_pairs(&f.fields);
+    let mut near = if count == 0 { 0 } else { o.work / count };
+    if near > o.rows {
+        near = o.rows;
+    }
+    if near > rows {
+        near = rows;
+    }
+    if near < 100 && near < rows {
+        near = 0;
+    }
+    all.distance_rows = if count == 0 { 0 } else { near };
+    let some = sampled(rows, near, o.seed)?;
+    let thin = thinned(&f.fields, &some)?;
+    for i in 0..f.fields.len() {
+        for j in 0..i {
+            if j < f.fields.len() && f.fields[i].column != f.fields[j].column {
+                // The earlier field first, except that a category comes before a number.
+                let turned = f.fields[j].numeric && !f.fields[i].numeric;
+                let mut p = if turned {
+                    measured_with(&f.fields[i], &f.fields[j], &thin, i, j, &o)?
+                } else {
+                    measured_with(&f.fields[j], &f.fields[i], &thin, j, i, &o)?
+                };
+                p.a = if turned { i } else { j };
+                p.b = if turned { j } else { i };
+                if is_nan(p.chance) {
+                    all.untested = all.untested +% 1;
+                } else {
+                    all.tests = all.tests +% 1;
+                    push(&mut all.pairs, p)?;
+                }
+            }
+        }
+    }
+    adjust(&mut all.pairs)?;
+    Ok(all)
+}
+
+fn numeric_pairs(f: &[Field]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..f.len() {
+        if f[i].numeric {
+            n = n +% 1;
+        }
+    }
+    if n < 2 { 0 } else { n *% (n -% 1) / 2 }
+}
+
+/// The ranks of the fields in the given rows, one vector for each field.
+fn thinned(f: &[Field], rows: &[usize]) -> Result<Vec<Vec<f64>>, Error>
+    uses alloc
+{
+    let mut all: Vec<Vec<f64>> = vec_new();
+    for i in 0..f.len() {
+        let mut v: Vec<f64> = vec_new();
+        for k in 0..rows.len() {
+            if rows[k] < f[i].ranks.len() {
+                push(&mut v, f[i].ranks[rows[k]])?;
+            }
+        }
+        push(&mut all, v)?;
+    }
+    Ok(all)
+}
+
+fn adjust(pairs: &mut [Pair]) -> Result<(), Error>
+    uses alloc
+{
+    let mut ps: Vec<f64> = vec_new();
+    for i in 0..pairs.len() {
+        push(&mut ps, pairs[i].chance)?;
+    }
+    let qs = adjusted(&ps)?;
+    for i in 0..pairs.len() {
+        if i < qs.len() {
+            pairs[i].adjusted = qs[i];
+        }
+    }
+    Ok(())
+}
+
+pub fn measured(a: &Field, b: &Field, o: &Effort) -> Result<Pair, Error> {
+    let mut thin: Vec<Vec<f64>> = vec_new();
+    let x = ml_vec::copied(&a.ranks)?;
+    push(&mut thin, x)?;
+    let y = ml_vec::copied(&b.ranks)?;
+    push(&mut thin, y)?;
+    measured_with(&a, &b, &thin, 0, 1, &o)
+}
+
+fn measured_with(a: &Field, b: &Field, thin: &[Vec<f64>], i: usize, j: usize, o: &Effort) -> Result<
+    Pair,
+    Error,
+>
+    uses alloc
+{
+    if a.numeric && b.numeric {
+        let mut p = numbers(&a, &b, &o)?;
+        if !is_nan(p.chance) && i < thin.len() && j < thin.len() && thin[i].len() > 0 {
+            bent(&mut p, &thin[i], &thin[j])?;
+        }
+        return checked(p, &a, &b);
+    }
+    if b.numeric {
+        let p = mixed(&a, &b, &o)?;
+        return checked(p, &a, &b);
+    }
+    categories(&a, &b, &o)
+}
+
+/// How many rows have a value in both.
+fn common(a: &Field, b: &Field) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.codes.len() {
+        if i < b.codes.len() && a.codes[i] < a.levels && b.codes[i] < b.levels {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The numbers of `b` in the rows in which `a` has a value, and NaN elsewhere.
+fn within(a: &Field, b: &Field) -> Result<Field, Error>
+    uses alloc
+{
+    let mut xs: Vec<f64> = vec_new();
+    for i in 0..b.numbers.len() {
+        let there = i < a.codes.len() && a.codes[i] < a.levels;
+        push(&mut xs, if there { b.numbers[i] } else { missing() })?;
+    }
+    of_numbers(b.column, xs)
+}
+
+pub fn answered(p: &mut Pair, t: &Test) {
+    p.test = t.kind;
+    p.tested = t.p_value;
+    p.ln_tested = t.ln_p;
+    p.reference = t.reference;
+    p.caution = t.caution;
+    p.chance = t.p_value;
+}
+
+/// Two lists of the same length without missing numbers.
+struct Both {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+fn dense(x: &[f64], y: &[f64]) -> Result<Both, Error>
+    uses alloc
+{
+    let mut b = Both { x: vec_new(), y: vec_new() };
+    for i in 0..x.len() {
+        if i < y.len() && !is_nan(x[i]) && !is_nan(y[i]) {
+            push(&mut b.x, x[i])?;
+            push(&mut b.y, y[i])?;
+        }
+    }
+    Ok(b)
+}
+
+/// The rank correlation and its test, from ranks without missing ones.
+fn judged(p: &mut Pair, x: &[f64], y: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let made = of_spearman(&x, &y);
+    match made {
+        Ok(t) => {
+            p.spearman = t.effect;
+            answered(&mut p, &t);
+            Ok(())
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(()) },
+    }
+}
+
+fn numbers(a: &Field, b: &Field, o: &Effort) -> Result<Pair, Error>
+    uses alloc
+{
+    let n = common(&a, &b);
+    let mut p = unknown(Sort::Numbers, n);
+    if n < o.least {
+        return Ok(p);
+    }
+    // Ranks are those among the rows of the pair.
+    if n == a.ranks.len() && n == b.ranks.len() {
+        judged(&mut p, &a.ranks, &b.ranks)?;
+    } else if n == a.present && n == b.present {
+        let both = dense(&a.ranks, &b.ranks)?;
+        judged(&mut p, &both.x, &both.y)?;
+    } else {
+        let x = within(&b, &a)?;
+        let y = within(&a, &b)?;
+        let both = dense(&x.ranks, &y.ranks)?;
+        judged(&mut p, &both.x, &both.y)?;
+    }
+    if is_nan(p.spearman) || is_nan(p.chance) {
+        return Ok(p);
+    }
+    let r = pearson_present(&a.numbers, &b.numbers);
+    if let Ok(v) = r {
+        p.pearson = v.value;
+    }
+    let i = around(p.spearman, n);
+    p.low = i.low;
+    p.high = i.high;
+    p.strength = f64_abs(p.spearman);
+    Ok(p)
+}
+
+/// Add the distance correlation.
+fn bent(p: &mut Pair, x: &[f64], y: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let d = distance_correlation_present(&x, &y);
+    if let Err(e) = d {
+        return if e == Error::Memory { Err(e) } else { Ok(()) };
+    }
+    if let Ok(v) = d {
+        if is_nan(v.corrected) {
+            return Ok(());
+        }
+        let mut n: usize = 0;
+        for i in 0..x.len() {
+            if i < y.len() && !is_nan(x[i]) && !is_nan(y[i]) {
+                n = n +% 1;
+            }
+        }
+        p.distance = v.corrected;
+        p.distance_rows = n;
+        p.of_distance = of_distance(v.corrected, n);
+        p.chance = either(p.tested, p.of_distance);
+        let root = if v.corrected > 0.0 { f64_sqrt(v.corrected) } else { 0.0 };
+        if root > p.strength {
+            p.strength = root;
+        }
+    }
+    Ok(())
+}
+
+fn mixed(a: &Field, b: &Field, o: &Effort) -> Result<Pair, Error>
+    uses alloc
+{
+    let n = common(&a, &b);
+    let mut p = unknown(Sort::Mixed, n);
+    if n < o.least {
+        return Ok(p);
+    }
+    let made = of_groups(&a.codes, a.levels, &b.numbers);
+    if let Err(e) = made {
+        return if e == Error::Memory { Err(e) } else { Ok(p) };
+    }
+    let Ok(t) = made else {
+        return Ok(p);
+    };
+    if t.groups < 2 || t.groups >= n {
+        return Ok(p);
+    }
+    p.statistic = t.statistic;
+    p.freedom = t.df;
+    answered(&mut p, &t);
+    let k = t.groups as% f64;
+    let all = n as% f64;
+    let share = (p.statistic - k + 1.0) / (all - k);
+    p.strength = if share > 0.0 { f64_sqrt(share) } else { 0.0 };
+    let raw = correlation_ratio_present(&a.codes, a.levels, &b.numbers);
+    if let Ok(v) = raw {
+        p.ratio = v.value;
+        let rest = 1.0 - (1.0 - v.squared) * (all - 1.0) / (all - k);
+        p.ratio_corrected = if rest > 0.0 { f64_sqrt(rest) } else { 0.0 };
+    }
+    Ok(p)
+}
+
+fn categories(a: &Field, b: &Field, o: &Effort) -> Result<Pair, Error>
+    uses alloc
+{
+    let t = contingency_present(&a.codes, a.levels, &b.codes, b.levels)?;
+    let mut p = unknown(Sort::Categories, t.used);
+    if t.used < o.least {
+        return Ok(p);
+    }
+    let v = cramers_v_corrected(&t);
+    let x = of_counts(&t);
+    let Ok(cramer) = v else {
+        return Ok(p);
+    };
+    let Ok(test) = x else {
+        return Ok(p);
+    };
+    p.cramer = cramer;
+    p.strength = cramer;
+    p.statistic = test.statistic;
+    p.freedom = test.df;
+    answered(&mut p, &test);
+    checked(p, &a, &b)
+}
+
+/// Raise the probability of a test to that of the table where an approximation cannot be relied on:
+/// in small samples, and when most rows of a variable have one value.
+fn checked(p: Pair, a: &Field, b: &Field) -> Result<Pair, Error>
+    uses alloc
+{
+    let mut q = p;
+    if !(p.chance < 0.05)
+        || !uneven(&a) && !uneven(&b) && p.rows >= 100 && p.sort != Sort::Categories {
+        return Ok(q);
+    }
+    let mut j = Joint { keys: vec_new(), width: (b.levels as u64) +% 1 };
+    for i in 0..a.codes.len() {
+        if i < b.codes.len() && a.codes[i] < a.levels && b.codes[i] < b.levels {
+            push(&mut j.keys, (a.codes[i] as u64) *% j.width +% b.codes[i] as u64)?;
+        }
+    }
+    let least = of_table(&mut j)?;
+    if least > q.chance {
+        q.chance = least;
+        q.from_table = true;
+    }
+    Ok(q)
+}
+
+/// Whether at least half of the rows with a value have the same one.
+fn uneven(f: &Field) -> bool {
+    f.heaviest >= f.present -% f.heaviest
+}

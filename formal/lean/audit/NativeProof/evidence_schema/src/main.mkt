@@ -1,28 +1,31 @@
-// Extract the actual certificate and derivation enums. Match the
-// independently reviewed writer and routing paths before trusting them.
+// Read the certificate schema of the production decoder: the names of the
+// translations and proof steps with their codes, the composite
+// translations, the byte limit and the profiles of the preparations. The
+// functions that give these lists their meaning have to be the reviewed ones.
+//   evidence_schema schema|coverage ROOT DATA
+use std::byte_fields::Span;
 use std::byte_fields::line;
 use std::byte_fields::word;
-use std::byte_fields::separated;
-use std::byte_fields::Span;
 use std::byte_writer::Writer;
-use std::byte_writer::writer;
-use std::byte_writer::put;
 use std::byte_writer::finish;
-use std::bytes::copy;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
 use std::bytes::concat;
-use std::bytes::find;
+use std::bytes::copy;
 use std::bytes::equal;
-use std::bytes::ends_with;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::decimal::digits;
 use std::fs::read;
 use std::json_object::index;
 use std::json_order::sorted_ascii;
 use std::path::join;
-use std::source_text::find_last;
 use std::source_text::unique;
-use std::source_text::snake_case;
 use std::source_tokens::block;
-use std::source_tokens::same;
 use std::source_tokens::next;
+use std::source_tokens::starts_with;
+use std::template::render_two;
 
 fn load(arg: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
     let mut path = [0u8;4096];
@@ -32,312 +35,365 @@ fn load(arg: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
     match read(&file,16777216) { Ok(data) => Some(data), Err(_) => None, }
 }
 
-fn check(guards: &[u8], name: &[u8], actual: &[u8]) -> Option<()> uses alloc {
-    let start = concat(b"@@",&name)?;
-    let tag = concat(&start,b"\n")?;
-    let a = find(&guards,&tag,0);
-    if a >= guards.len() || tag.len() > guards.len()-a || !unique(&guards,&tag) { return None; }
-    let b = find(&guards,b"\n@@",a+tag.len());
-    if b <= a+tag.len() || b > guards.len() || !same(&actual,&guards[a+tag.len()..b]) { return None; }
-    Some(())
+fn source(file: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = concat(b"toolchain/",&file)?;
+    load(2,&path)
 }
 
-fn body(text: &[u8], signature: &[u8]) -> Option<Span> {
-    let pos = find(&text,&signature,0);
-    if pos >= text.len() || !unique(&text,&signature) { return None; }
-    let open = find(&text,b"{",pos);
+// The braces of the only item that starts with a text.
+fn braces(text: &[u8], signature: &[u8]) -> Option<Span> uses alloc {
+    if !unique(&text,&signature) { return None; }
+    let at = find(&text,&signature,0);
+    let open = find(&text,b"{",at);
     block(&text,open,123,125)
 }
 
-fn method(guards: &[u8], text: &[u8], name: &[u8], signature: &[u8]) -> Option<()> uses alloc {
-    let s = body(&text,&signature)?;
-    if s.start > s.end || s.end > text.len() { return None; }
-    let start = find(&text,&signature,0);
-    if !ends_with(&signature,b"{") && find(&text,b"->",start) >= s.start { return None; }
-    check(&guards,&name,&text[s.start..s.end])
+fn function(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = concat(b"fn ",&name)?;
+    concat(&a,b"(")
 }
 
-fn whole(guards: &[u8], text: &[u8], name: &[u8], signature: &[u8]) -> Option<()> uses alloc {
-    let a = find(&text,&signature,0);
-    let s = body(&text,&signature)?;
-    if a >= s.next || s.next > text.len() { return None; }
-    check(&guards,&name,&text[a..s.next])
-}
-
-fn between(guards: &[u8], text: &[u8], name: &[u8], first: &[u8], limit: &[u8]) -> Option<()> uses alloc {
-    let a = find(&text,&first,0);
-    let b = find(&text,&limit,0);
-    if a >= b || b >= text.len() { return None; }
-    check(&guards,&name,&text[a..b])
-}
-
-fn writer_paths(guards: &[u8]) -> Option<()> uses alloc,env,fs {
-    let canon = load(2,b"crates/makoto-base/src/canon.rs")?;
-    method(&guards,&canon,b"to_canonical",b"fn to_canonical(")?;
-    method(&guards,&canon,b"write_value",b"fn write_value(out: &mut String, value: &Value) -> Result<(), CanonError> {")?;
-    method(&guards,&canon,b"write_members<'a>",b"fn write_members<'a>(")?;
-    method(&guards,&canon,b"write_string",b"fn write_string(out: &mut String, s: &str) {")?;
-    let digest = load(2,b"crates/makoto-base/src/digest.rs")?;
-    between(&guards,&digest,b"digest_constants",b"const PREFIX:",b"impl Digest {")?;
-    whole(&guards,&digest,b"render",b"fn render<'a>(")?;
-    method(&guards,&digest,b"to_hex",b"pub fn to_hex(&self) -> String {")?;
-    whole(&guards,&digest,b"Display",b"impl fmt::Display for Digest {")?;
-    whole(&guards,&digest,b"Serialize",b"impl Serialize for Digest {")
-}
-
-fn projections(guards: &[u8]) -> Option<()> uses alloc,env,fs {
-    let model = load(2,b"crates/ukehi/src/model.rs")?;
-    if !unique(&model,b"pub(crate) const SYMBOLIC_MODEL: &str = \"symbolic application of a checked contract model\";") {
-        return None;
-    }
-    method(&guards,&model,b"has_symbolic_models",b"fn has_symbolic_models(")?;
-    method(&guards,&model,b"for_model_proof",b"fn for_model_proof(")?;
-    let linear = load(2,b"crates/kamotsu/src/native_proof/linear4.rs")?;
-    method(&guards,&linear,b"prepare_contract_models",b"fn prepare_contract_models(")?;
-    method(&guards,&linear,b"prepare_contract_cases",b"fn prepare_contract_cases(")?;
-    method(&guards,&linear,b"prepare_symbolic_models",b"fn prepare_symbolic_models(")
-}
-
-// Check the entire declaration prefix, including serde attributes, and
-// the complete Certificate body. The enum contents are decoded below.
-fn declaration(guards: &[u8], text: &[u8], name: &[u8], signature: &[u8],
-               fixed: bool) -> Option<Vec<u8>> uses alloc {
-    let a = find(&text,&signature,0);
-    if a >= text.len() { return None; }
-    let attr = find_last(&text[0..a],b"#[derive(");
-    let s = body(&text,&signature)?;
-    if attr >= a || s.start <= a || s.start > s.end || s.end >= s.next || s.next > text.len() {
-        return None;
-    }
-    let last = if fixed { s.next } else { s.start-1 };
-    if last < attr || last > text.len() { return None; }
-    check(&guards,&name,&text[attr..last])?;
-    copy(&text[s.start..s.end])
-}
-
-fn profiles(text: &[u8], declarations: bool) -> Option<Vec<u8>> uses alloc,env,fs {
-    if !declarations && !unique(&text,b"const MAX_EVIDENCE_BYTES: usize = 1 << 20;") { return None; }
-    let review = load(3,b"profiles.rs.in")?;
-    let mut out = writer();
-    put(&mut out,b"[");
-    let mut p = 0usize;
-    let mut count = 0usize;
-    while p < review.len()
-        invariant count <= p
-        decreases review.len()-p
+// Whether two texts have the same tokens. FAIL in the reviewed one stands
+// for a quoted text without an escape.
+fn conforms(text: &[u8], expected: &[u8]) -> bool {
+    let mut a = 0usize;
+    let mut b = 0usize;
+    while b < expected.len()
+        decreases expected.len()-b
     {
-        let s = line(&review,p)?;
-        if !unique(&text,&review[p..s.end]) || !ends_with(&review[p..s.end],b"\";") { return None; }
-        let a = find(&review,b"\"",p);
-        if a >= s.end || s.end-a <= 2 { return None; }
-        if count > 0 {
-            if count > 1 { put(&mut out,b","); }
-            put(&mut out,&review[a..s.end-1]);
+        let key = match next(&expected,b) { Some(s) => s, None => { break; }, };
+        let actual = match next(&text,a) { Some(s) => s, None => { return false; }, };
+        if equal(&expected[key.start..key.end],b"FAIL") {
+            if text[actual.start] != 34 || find(&text,b"\\",actual.start) < actual.end { return false; }
+        } else if !equal(&text[actual.start..actual.end],&expected[key.start..key.end]) { return false; }
+        if key.end <= b { return false; }
+        a = actual.end;
+        b = key.end;
+    }
+    match next(&text,a) { Some(_) => false, None => true, }
+}
+
+fn reviewed_item(file: &[u8], how: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc,env,fs {
+    let text = source(&file)?;
+    if equal(&how,b"struct") {
+        let a = concat(b"struct ",&name)?;
+        let signature = concat(&a,b" {")?;
+        let s = braces(&text,&signature)?;
+        let at = find(&text,&signature,0);
+        if !conforms(&text[at..s.next],&expected) { return None; }
+        return Some(());
+    }
+    let signature = function(&name)?;
+    let s = braces(&text,&signature)?;
+    let at = find(&text,&signature,0);
+    if equal(&how,b"starts") {
+        if !starts_with(&text[s.start..s.end],&expected) { return None; }
+        return Some(());
+    }
+    if !equal(&how,b"whole") || !conforms(&text[at..s.next],&expected) { return None; }
+    Some(())
+}
+
+// Every section `@@ FILE HOW NAME` of the reviewed text.
+fn reviewed() -> Option<()> uses alloc,env,fs,io {
+    let all = load(3,b"reviewed.mkt.in")?;
+    let mark = b"\n@@ ";
+    let mut p = find(&all,&mark,0);
+    let mut count = 0usize;
+    while p < all.len()
+        decreases all.len()-p
+    {
+        let head = line(&all,p+1)?;
+        let last = find(&all,&mark,head.end);
+        let title = copy(&all[p+4..head.end])?;
+        let a = word(&title,0)?;
+        let b = word(&title,a.end)?;
+        let c = word(&title,b.end)?;
+        if head.next > last || c.end != title.len() { return None; }
+        let ok = reviewed_item(&title[a.start..a.end],&title[b.start..b.end],&title[c.start..c.end],&all[head.next..last]);
+        match ok {
+            Some(_) => {},
+            None => {
+                eprint_bytes(b"changed ");
+                eprint_bytes(&title);
+                eprint_bytes(b"\n");
+                return None;
+            },
         }
         count += 1;
-        p = s.next;
+        if last <= p { return None; }
+        p = last;
     }
-    if count != 30 { return None; }
+    if count < 30 { return None; }
+    Some(())
+}
+
+// The words of a constant list. Each ends with a space.
+fn words(text: &[u8], name: &[u8], out: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    let a = concat(b"const ",&name)?;
+    let start = concat(&a,b": [u8; ")?;
+    if !unique(&text,&start) { return None; }
+    let open = find(&text,b"b\"",find(&text,&start,0));
+    let close = find(&text,b"\";",open+2);
+    let mut from = open+2;
+    if close >= text.len() || find(&text,b"\n",open) < close { return None; }
+    for i in open+2..close {
+        let c = text[i];
+        if c != 32 {
+            if c != 95 && (c < 97 || c > 122) { return None; }
+            continue;
+        }
+        if i == from { return None; }
+        let one = copy(&text[from..i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,one);
+        from = i+1;
+    }
+    if from != close { return None; }
+    Some(())
+}
+
+fn uppercase(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,name.len());
+    if !room { return None; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        vec_push(&mut out,if 97 <= c && c <= 122 { c-32 } else { c });
+    }
+    Some(out)
+}
+
+fn constant(text: &[u8], name: &[u8], value: u64) -> Option<()> uses alloc {
+    let n = digits(value)?;
+    let row = render_two(b"const @0@: u64 = @1@;\n",&name,&n)?;
+    if !unique(&text,&row) { return None; }
+    Some(())
+}
+
+// `recursive_core` is RecursiveCore in the output.
+fn put_name(out: &mut Writer, name: &[u8]) uses alloc {
+    let mut start = true;
+    for i in 0usize..name.len() {
+        if name[i] == 95 { start = true; continue; }
+        let letter = if start { name[i]-32 } else { name[i] };
+        let c = [letter];
+        put(&mut out,&c);
+        start = false;
+    }
+}
+
+fn translations(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    words(&text,b"TRANSLATIONS",&mut out)?;
+    constant(&text,b"FIRST",out.len() as u64)?;
+    words(&text,b"MORE",&mut out)?;
+    for i in 0usize..out.len() {
+        let name = uppercase(&out[i])?;
+        constant(&text,&name,i as u64)?;
+        for j in 0usize..i { if equal(&out[i],&out[j]) { return None; } }
+    }
+    Some(out)
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+fn put_names(out: &mut Writer, names: &[Vec<u8>]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put_name(&mut out,&names[i]);
+        put(&mut out,b"\"");
+    }
     put(&mut out,b"]");
-    finish(out)
 }
 
-fn variant(word: &[u8]) -> bool {
-    if word.len() == 0 || word[0] < 65 || word[0] > 90 { return false; }
-    for i in 1usize..word.len() {
-        let c = word[i];
-        if !(65 <= c && c <= 90) && !(97 <= c && c <= 122) && !(48 <= c && c <= 57) {
-            return false;
-        }
-    }
-    true
-}
-
-fn quoted(out: &mut Writer, word: &[u8], comma: bool) uses alloc {
-    if comma { put(&mut out,b","); }
-    put(&mut out,b"\"");
-    put(&mut out,&word);
-    put(&mut out,b"\"");
-}
-
-fn snake(word: &[u8]) -> Option<Vec<u8>> uses alloc {
-    if !variant(&word) { return None; }
-    snake_case(&word)
-}
-
-struct Selectors {
-    names: Vec<u8>,
-    sorted: Vec<u8>,
-}
-
-fn selectors(text: &[u8]) -> Option<Selectors> uses alloc {
-    let mut names = writer();
-    let mut keys = writer();
-    put(&mut names,b"[");
-    put(&mut keys,b"{");
+// The translations in `code == A || code == B ...`.
+fn composites(out: &mut Writer, names: &[Vec<u8>]) -> Option<()> uses alloc,env,fs {
+    let text = source(b"nativeproof/np_cert.mkt")?;
+    let s = braces(&text,b"fn is_composite(")?;
+    let list = copy(&text[s.start..s.end])?;
     let mut p = 0usize;
-    let mut comma = false;
-    while p < text.len()
-        decreases text.len()-p
+    let mut count = 0usize;
+    put(&mut out,b"[");
+    while p < list.len()
+        decreases list.len()-p
     {
-        let s = separated(&text,p,44)?;
-        match word(&text[p..s.end],0) {
-            Some(id) => {
-                if id.start >= id.end || id.end > s.end-p { return None; }
-                match word(&text[p..s.end],id.end) {
-                    Some(_) => { return None; },
-                    None => {},
-                }
-                let name = snake(&text[p+id.start..p+id.end])?;
-                quoted(&mut names,&text[p+id.start..p+id.end],comma);
-                quoted(&mut keys,&name,comma);
-                put(&mut keys,b":0");
-                comma = true;
+        let code = next(&list,p)?;
+        let is = next(&list,code.end)?;
+        let name = next(&list,is.end)?;
+        if !equal(&list[code.start..code.end],b"code") || !equal(&list[is.start..is.end],b"==") { return None; }
+        let constant = render_two(b"@1@pub const @0@: u64 = ",&list[name.start..name.end],b"\n")?;
+        if !unique(&text,&constant) { return None; }
+        let mut found = false;
+        for i in 0usize..names.len() {
+            let upper = uppercase(&names[i])?;
+            if !equal(&upper,&list[name.start..name.end]) { continue; }
+            if count > 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            put_name(&mut out,&names[i]);
+            put(&mut out,b"\"");
+            found = true;
+        }
+        if !found { return None; }
+        count += 1;
+        match next(&list,name.end) {
+            None => { break; },
+            Some(or) => {
+                if !equal(&list[or.start..or.end],b"||") || or.end <= p { return None; }
+                p = or.end;
             },
-            None => {},
         }
-        p = s.next;
     }
-    if !comma { return None; }
-    put(&mut names,b"]");
-    put(&mut keys,b"}");
-    let raw = finish(keys)?;
-    let ordered = index(&raw,0)?;
-    let mut sorted = writer();
-    put(&mut sorted,b"[");
-    for i in 0usize..ordered.keys.len() {
-        if i >= ordered.keys.len() { return None; }
-        let a = ordered.keys[i].start;
-        let b = ordered.keys[i].end;
-        if a >= b || b > ordered.names.len() { return None; }
-        quoted(&mut sorted,&ordered.names[a..b],i != 0);
-    }
-    put(&mut sorted,b"]");
-    Some(Selectors { names: finish(names)?, sorted: finish(sorted)? })
+    put(&mut out,b"]");
+    Some(())
 }
 
-fn kinds(text: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let mut out = writer();
-    put(&mut out,b"{");
+// The operands of each step, and the steps in the order of their codes.
+fn steps(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc,env,fs {
+    let list = load(3,b"steps.txt")?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    words(&text,b"STEPS",&mut names)?;
+    let mut kinds = writer();
+    let mut order = writer();
+    put(&mut kinds,b"{");
+    put(&mut order,b"[");
     let mut p = 0usize;
-    let mut comma = false;
-    while p < text.len()
-        decreases text.len()-p
-    {
-        let s = line(&text,p)?;
-        if p > 0 && s.end == p { return None; }
-        if s.end > p {
-            let id = next(&text[p..s.end],0)?;
-            if id.start >= id.end || id.end >= s.end-p || text[s.end-1] != 44 { return None; }
-            let name = snake(&text[p+id.start..p+id.end])?;
-            quoted(&mut out,&name,comma);
-            put(&mut out,b":");
-            let tail = copy(&text[p+id.end..s.end-1])?;
-            if tail.len() == 0 { put(&mut out,b"null"); }
-            else if equal(&tail,b"(Translation)") { put(&mut out,b"\"Translation\""); }
-            else if equal(&tail,b"(u16)") { put(&mut out,b"\"u16\""); }
-            else if equal(&tail,b"(i16)") { put(&mut out,b"\"i16\""); }
-            else if equal(&tail,b"(u16, u16)") { put(&mut out,b"\"u16, u16\""); }
-            else { return None; }
-            comma = true;
-        }
-        p = s.next;
+    for i in 0usize..names.len() {
+        let row = line(&list,p)?;
+        let name = word(&list[p..row.end],0)?;
+        if name.start != 0 || !equal(&list[p..p+name.end],&names[i]) || name.end+1 >= row.end-p { return None; }
+        let upper = if equal(&names[i],b"exists") { copy(b"EXISTS_VALUE")? } else { uppercase(&names[i])? };
+        constant(&text,&upper,i as u64)?;
+        if i > 0 { put(&mut kinds,b","); put(&mut order,b","); }
+        quoted(&mut kinds,&names[i]);
+        quoted(&mut order,&names[i]);
+        put(&mut kinds,b":");
+        let kind = p+name.end+1;
+        if equal(&list[kind..row.end],b"-") { put(&mut kinds,b"null"); } else { quoted(&mut kinds,&list[kind..row.end]); }
+        p = row.next;
     }
-    if !comma { return None; }
-    put(&mut out,b"}");
-    let raw = finish(out)?;
-    let checked = index(&raw,0)?;
-    sorted_ascii(&raw)
+    if p != list.len() { return None; }
+    put(&mut kinds,b"}");
+    put(&mut order,b"]");
+    let raw = finish(kinds)?;
+    let sorted = sorted_ascii(&raw)?;
+    let ordered = finish(order)?;
+    put(&mut out,&sorted);
+    put(&mut out,b",");
+    put(&mut out,&ordered);
+    Some(())
 }
 
-fn composite(text: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let mut out = writer();
+// Every profile selects the preparation of its own name, and no other text
+// selects one. The code of version 3 has no preparation.
+fn profiles(out: &mut Writer) -> Option<()> uses alloc,env,fs {
+    let list = load(3,b"profiles.txt")?;
+    let text = source(b"nativeproof/np_prepare.mkt")?;
+    let s = braces(&text,b"fn preparation(")?;
+    let table = copy(&text[s.start..s.end])?;
+    let mut codes: Vec<u64> = vec_new();
     put(&mut out,b"[");
     let mut p = 0usize;
-    let mut seen = false;
-    let marker = b"else if matches!(";
-    while p < text.len()
-        decreases text.len()-p
+    let mut q = 0usize;
+    let mut row = 0usize;
+    while p < list.len()
+        decreases list.len()-p
     {
-        let a = find(&text,&marker,p);
-        if a >= text.len() { break; }
-        let call = block(&text,a+marker.len()-1,40,41)?;
-        if call.start > call.end || call.end > text.len() { return None; }
-        let bar = find(&text,b"|",call.start);
-        let key = find(&text,b",",call.start);
-        if bar < call.end && key < bar && same(&text[call.start..key],b"cert.translation") {
-            if seen { return None; }
-            let brace = next(&text,call.next)?;
-            if !equal(&text[brace.start..brace.end],b"{") { return None; }
-            let mut i = key+1;
-            while i < call.end && call.end <= text.len()
-                decreases call.end-i
-            {
-                let path = next(&text,i)?;
-                if !equal(&text[path.start..path.end],b"Translation") { return None; }
-                let sep = next(&text,path.end)?;
-                if !equal(&text[sep.start..sep.end],b"::") { return None; }
-                let id = next(&text,sep.end)?;
-                if id.end > call.end || !variant(&text[id.start..id.end]) { return None; }
-                let word = concat(b"\"",&text[id.start..id.end])?;
-                let tag = concat(&word,b"\"")?;
-                if find(&names,&tag,0) == names.len() { return None; }
-                quoted(&mut out,&text[id.start..id.end],seen);
-                seen = true;
-                let end = next(&text,id.end)?;
-                if end.start == call.end { break; }
-                if end.end >= call.end || !equal(&text[end.start..end.end],b"|") { return None; }
-                i = end.end;
-            }
+        let r = line(&list,p)?;
+        let name = word(&list[p..r.end],0)?;
+        if name.start != 0 || name.end+3 > r.end-p || r.next <= p { return None; }
+        let own = copy(&list[p..p+name.end])?;
+        let value = copy(&list[p+name.end+1..r.end])?;
+        if row == 0 && !equal(&own,b"PROFILE") { return None; }
+        if row == 1 && !equal(&own,b"PROFILE_4") { return None; }
+        if row > 0 {
+            if row > 1 { put(&mut out,b","); }
+            put(&mut out,&value);
+            let code = if row == 1 { copy(b"ORDINARY")? } else { own };
+            let choice = render_two(b"if np_cert::equal_bytes(&profile,b@0@) { return @1@; }\n",&value,&code)?;
+            if !unique(&table,&choice) { return None; }
+            q += choice.len();
+            let start = render_two(b"const @0@: u64 = @1@",&code,b"")?;
+            if !unique(&text,&start) { return None; }
+            let from = find(&text,&start,0)+start.len();
+            let n = canonical_u64(&text[from..find(&text,b";",from)])?;
+            for k in 0usize..codes.len() { if codes[k] == n { return None; } }
+            let room = vec_try_reserve(&mut codes,1);
+            if !room { return None; }
+            vec_push(&mut codes,n);
         }
-        p = call.next;
+        row += 1;
+        p = r.next;
     }
-    if !seen { return None; }
     put(&mut out,b"]");
-    finish(out)
+    // The rows, their indentation and the last line are the whole table.
+    let rest = b"\n    UNKNOWN\n";
+    if row != 30 || table.len() != q+4*(row-1)+rest.len() { return None; }
+    if !equal(&table[table.len()-rest.len()+1..table.len()],&rest[1..rest.len()]) { return None; }
+    constant(&text,b"UNKNOWN",99)?;
+    for k in 0usize..codes.len() { if codes[k] == 99 { return None; } }
+    Some(())
 }
 
-fn run(coverage: bool, declarations: bool, stage: &mut [u8;1]) -> Option<Vec<u8>> uses alloc,fs,env {
-    let guards = load(3,b"guards.rs.in")?;
-    writer_paths(&guards)?;
-    stage[0] = 2;
-    projections(&guards)?;
-    stage[0] = 3;
-    let module = load(2,b"crates/kamotsu/src/native_proof/mod.rs")?;
-    let derivation = load(2,b"crates/kamotsu/src/native_proof/derivation.rs")?;
-    let certificate = declaration(&guards,&module,b"Certificate",b"struct Certificate ",true)?;
-    whole(&guards,&module,b"encode",b"impl Certificate {")?;
-    let registered = profiles(&module,declarations)?;
-    stage[0] = 4;
-    let ids = declaration(&guards,&module,b"Translation",b"enum Translation ",false)?;
-    let names = selectors(&ids)?;
-    stage[0] = 5;
-    let rules = declaration(&guards,&derivation,b"Step",b"pub(super) enum Step ",false)?;
-    let steps = kinds(&rules)?;
-    stage[0] = 6;
-    let s = body(&module,b"fn check(")?;
-    if s.start > s.end || s.end > module.len() { return None; }
-    let check_body = copy(&module[s.start..s.end])?;
-    // The decoder checks the full body with diagnostic text abstracted.
-    if !declarations {
-        between(&guards,&check_body,b"profile",b"let version =",b"if cert.encode()")?;
-        whole(&guards,&check_body,b"prepared",b"if cert.prepared && version != Version::V4 {")?;
-        between(&guards,&check_body,b"dispatch",b"let selected =",b"} else if halves")?;
+// The byte limit as a power of two.
+fn limit(text: &[u8]) -> Option<u64> uses alloc {
+    let start = b"\npub const MAX_BYTES: usize = ";
+    if !unique(&text,&start) { return None; }
+    let from = find(&text,&start,0)+start.len();
+    let n = canonical_u64(&text[from..find(&text,b";",from)])?;
+    let mut power = 1u64;
+    for e in 0u64..63u64 {
+        if power == n { return Some(e); }
+        power *= 2;
     }
-    stage[0] = 7;
-    let group = composite(&check_body,&names.names)?;
+    None
+}
+
+fn run(coverage: bool) -> Option<Vec<u8>> uses alloc,fs,env,io {
+    reviewed()?;
+    let text = source(b"nativeproof/np_cert.mkt")?;
+    let names = translations(&text)?;
+    let mut registered = writer();
+    profiles(&mut registered)?;
+    let rules = finish(registered)?;
     let mut out = writer();
     put(&mut out,b"[");
     if coverage {
-        put(&mut out,&names.sorted);
-        put(&mut out,b",");
-        put(&mut out,&registered);
+        let mut keys = writer();
+        put(&mut keys,b"{");
+        for i in 0usize..names.len() {
+            if i > 0 { put(&mut keys,b","); }
+            quoted(&mut keys,&names[i]);
+            put(&mut keys,b":0");
+        }
+        put(&mut keys,b"}");
+        let raw = finish(keys)?;
+        let ordered = index(&raw,0)?;
+        put(&mut out,b"[");
+        for i in 0usize..ordered.keys.len() {
+            if i > 0 { put(&mut out,b","); }
+            let a = ordered.keys[i].start;
+            let b = ordered.keys[i].end;
+            quoted(&mut out,&ordered.names[a..b]);
+        }
+        put(&mut out,b"],");
+        put(&mut out,&rules);
     } else {
-        put(&mut out,&names.names);
+        put_names(&mut out,&names);
         put(&mut out,b",");
-        put(&mut out,&group);
+        composites(&mut out,&names)?;
         put(&mut out,b",");
-        put(&mut out,&steps);
+        steps(&mut out,&text)?;
+        put(&mut out,b",");
+        let exponent = limit(&text)?;
+        number(&mut out,exponent);
     }
     put(&mut out,b"]");
     finish(out)
@@ -346,23 +402,12 @@ fn run(coverage: bool, declarations: bool, stage: &mut [u8;1]) -> Option<Vec<u8>
 fn main() -> u8 uses alloc,env,fs,io {
     let mut mode = [0u8;32];
     let n = os_arg(1,&mut mode);
-    if n <= 0 { return 1; }
+    if n <= 0 { return 2; }
     let coverage = equal(&mode[0..n as usize],b"coverage");
-    let declarations = equal(&mode[0..n as usize],b"declarations");
-    if !declarations && !coverage && !equal(&mode[0..n as usize],b"schema") { return 1; }
-    let mut stage = [1u8];
-    let done = run(coverage,declarations,&mut stage);
+    if !coverage && !equal(&mode[0..n as usize],b"schema") { return 2; }
+    let done = run(coverage);
     match done {
         Some(data) => { print_bytes(&data); 0 },
-        None => {
-            if stage[0] == 1 { eprint_bytes(b"changed canonical writer\n"); }
-            if stage[0] == 2 { eprint_bytes(b"changed contract projections\n"); }
-            if stage[0] == 3 { eprint_bytes(b"changed certificate or profile\n"); }
-            if stage[0] == 4 { eprint_bytes(b"changed translation selector\n"); }
-            if stage[0] == 5 { eprint_bytes(b"changed derivation step\n"); }
-            if stage[0] == 6 { eprint_bytes(b"changed certificate routing\n"); }
-            if stage[0] == 7 { eprint_bytes(b"changed component dispatch\n"); }
-            stage[0]
-        },
+        None => { eprint_bytes(b"the certificate schema is not the reviewed one\n"); 1 },
     }
 }

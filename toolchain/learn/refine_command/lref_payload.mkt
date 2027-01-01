@@ -1,0 +1,218 @@
+// Fields that a successful return reads, and where else to read them.
+//
+// Only fields of a variable and total operations on two of them can be read
+// earlier or later without a new way to fail. A field of the result of the
+// call is left out because it does not exist before the call.
+//
+// Interface
+//   fields(r) -> Fields          the value of the return in the exit, a call
+//                                of a constructor with a path, and up to two
+//                                arguments that may move
+//   variants(r) -> usize         one choice of these arguments for each number
+//                                from 0, first alone, second alone, both
+//   variant(r, i)                sets the pieces `reads` and `value` for it
+//   left(r, n), right(r, n)      the operands of a total operation, or 0
+//   snapshot(r) -> bool          the first field that the condition of the exit
+//                                borrows: the piece `snapshot` copies it, and
+//                                `guard` is the condition with the copy
+//   capture(r, tag, hit, picks, prefix)
+//                                read some expressions at chosen points. For
+//                                each one `picks` has the node and its points
+//                                in the first and in the second arm. The
+//                                nodes must be in the order of the text. Sets
+//                                the pieces `shared` (before the match),
+//                                `before0`, `before1` (the call), `after0`,
+//                                `after1`, and `result0`, `result1`, the value
+//                                to return, all with the tag before the name
+//   capture1, capture2, capture3 the same for one, two or three expressions
+use cert_text::copy;
+use cert_text::number;
+use cert_text::put;
+use lref_rules::Rules;
+use lref_rules::at;
+use lref_rules::hi;
+use lref_rules::lo;
+use lref_rules::say;
+use lref_rules::what;
+
+// Before the match, before the call, after it, or where it was.
+pub const MATCH: usize = 0;
+pub const BEFORE: usize = 1;
+pub const AFTER: usize = 2;
+pub const RETURN: usize = 3;
+
+#[derive(Copy)]
+pub struct Fields { pub good: bool, pub hit: usize, pub count: usize, pub first: usize, pub second: usize }
+
+fn total(op: usize) -> bool {
+    op == syn_ast::OP_BIT_AND || op == syn_ast::OP_BIT_OR || op == syn_ast::OP_BIT_XOR
+        || op == syn_ast::OP_ADD_WRAP || op == syn_ast::OP_SUB_WRAP || op == syn_ast::OP_MUL_WRAP
+}
+
+fn field(r: &Rules, n: usize) -> bool uses alloc {
+    if what(&r,n) != syn_ast::FIELD { return false; }
+    let mut e = n;
+    while what(&r,e) == syn_ast::FIELD { e = at(&r,e,syn_ast::BASE); }
+    if what(&r,e) != syn_ast::PATH { return false; }
+    let output = lref_text::get(&r.w,b"name");
+    let name = at(&r,e,syn_ast::PATH_NAME);
+    !syn_ast::named(&r.parser.tree,name,&output)
+}
+
+fn eligible(r: &Rules, n: usize) -> bool uses alloc {
+    if what(&r,n) == syn_ast::BINARY && total(at(&r,n,syn_ast::BINARY_OP)) {
+        return field(&r,at(&r,n,syn_ast::BINARY_LEFT)) && field(&r,at(&r,n,syn_ast::BINARY_RIGHT));
+    }
+    field(&r,n)
+}
+
+pub fn fields(r: &Rules) -> Fields uses alloc {
+    let mut f = Fields { good: false, hit: 0, count: 0, first: 0, second: 0 };
+    let list = at(&r,at(&r,r.guard,syn_ast::IF_THEN),syn_ast::BLOCK_STATEMENTS);
+    if lref_rules::length(&r,list) != 1 { return f; }
+    let ret = lref_rules::nth(&r,list,0);
+    if what(&r,ret) != syn_ast::RETURN { return f; }
+    let hit = at(&r,ret,syn_ast::RETURN_VALUE);
+    if hit == 0 || what(&r,hit) != syn_ast::CALL { return f; }
+    if at(&r,at(&r,hit,syn_ast::CALL_CALLEE),syn_ast::PATH_PREFIX) == 0 { return f; }
+    f.good = true;
+    f.hit = hit;
+    let args = at(&r,hit,syn_ast::CALL_ARGS);
+    for i in 0usize..lref_rules::length(&r,args) {
+        if f.count == 2 { break; }
+        let arg = lref_rules::nth(&r,args,i);
+        if at(&r,arg,syn_ast::ARG_BORROW) != syn_ast::BORROW_NONE { continue; }
+        let e = at(&r,arg,syn_ast::ARG_EXPR);
+        if !eligible(&r,e) { continue; }
+        if f.count == 0 { f.first = e; } else { f.second = e; }
+        f.count += 1;
+    }
+    f
+}
+
+// Only this argument is replaced. Every other use of the same field stays.
+pub fn snapshot(r: &mut Rules) -> bool uses alloc {
+    let cond = at(&r,r.guard,syn_ast::IF_COND);
+    if what(&r,cond) != syn_ast::CALL { return false; }
+    let args = at(&r,cond,syn_ast::CALL_ARGS);
+    for i in 0usize..lref_rules::length(&r,args) {
+        let arg = lref_rules::nth(&r,args,i);
+        if at(&r,arg,syn_ast::ARG_BORROW) != syn_ast::BORROW_SHARED { continue; }
+        let e = at(&r,arg,syn_ast::ARG_EXPR);
+        if what(&r,e) != syn_ast::FIELD { continue; }
+        let mut save: Vec<u8> = vec_new();
+        put_binding(&r,&mut save,b"learn_input",e);
+        let mut guard = copy(&r.source[lo(&r,cond)..lo(&r,e)]);
+        put(&mut guard,b"learn_input");
+        put(&mut guard,&r.source[hi(&r,e)..hi(&r,cond)]);
+        say(&mut r,b"snapshot",&save);
+        say(&mut r,b"guard",&guard);
+        return true;
+    }
+    false
+}
+
+pub fn left(r: &Rules, n: usize) -> usize { if n != 0 && what(&r,n) == syn_ast::BINARY { at(&r,n,syn_ast::BINARY_LEFT) } else { 0 } }
+
+pub fn right(r: &Rules, n: usize) -> usize { if n != 0 && what(&r,n) == syn_ast::BINARY { at(&r,n,syn_ast::BINARY_RIGHT) } else { 0 } }
+
+pub fn variants(r: &Rules) -> usize uses alloc {
+    let f = fields(&r);
+    if !f.good { return 0; }
+    (1usize << (f.count as u32))-1
+}
+
+fn put_name(out: &mut Vec<u8>, prefix: &[u8], i: usize) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,i as u64);
+}
+
+fn put_binding(r: &Rules, out: &mut Vec<u8>, name: &[u8], node: usize) uses alloc {
+    put(&mut out,b"let ");
+    put(&mut out,&name);
+    put(&mut out,b" = ");
+    put(&mut out,&r.source[lo(&r,node)..hi(&r,node)]);
+    put(&mut out,b";\n");
+}
+
+pub fn variant(r: &mut Rules, i: usize) uses alloc {
+    let f = fields(&r);
+    let mut reads: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let mut start = lo(&r,f.hit);
+    for k in 0usize..f.count {
+        if (i+1) >> (k as u32) & 1 == 0 { continue; }
+        let node = if k == 0 { f.first } else { f.second };
+        let mut local: Vec<u8> = vec_new();
+        put_name(&mut local,b"learn_payload",k);
+        put_binding(&r,&mut reads,&local,node);
+        put(&mut value,&r.source[start..lo(&r,node)]);
+        put(&mut value,&local);
+        start = hi(&r,node);
+    }
+    put(&mut value,&r.source[start..hi(&r,f.hit)]);
+    say(&mut r,b"reads",&reads);
+    say(&mut r,b"value",&value);
+}
+
+fn say_tagged(r: &mut Rules, tag: &[u8], name: &[u8], value: &[u8]) uses alloc {
+    let mut whole = copy(&tag);
+    put(&mut whole,&name);
+    say(&mut r,&whole,&value);
+}
+
+// The reads of one arm.
+fn capture_arm(r: &mut Rules, tag: &[u8], hit: usize, picks: &[usize], prefix: &[u8], arm: usize) uses alloc {
+    let mut shared: Vec<u8> = vec_new();
+    let mut before: Vec<u8> = vec_new();
+    let mut after: Vec<u8> = vec_new();
+    let mut result_text: Vec<u8> = vec_new();
+    let mut start = lo(&r,hit);
+    for i in 0usize..picks.len()/3 {
+        let node = picks[3*i];
+        let point = picks[3*i+1+arm];
+        if point == RETURN { continue; }
+        let mut local: Vec<u8> = vec_new();
+        // A second read of the same expression needs its own name.
+        if arm == 1 && picks[3*i+1] == MATCH && point != MATCH { put_name(&mut local,b"learn_local",i); }
+        else { put_name(&mut local,&prefix,i); }
+        if point == MATCH { put_binding(&r,&mut shared,&local,node); }
+        else if point == BEFORE { put_binding(&r,&mut before,&local,node); }
+        else { put_binding(&r,&mut after,&local,node); }
+        assert lo(&r,node) >= start;
+        put(&mut result_text,&r.source[start..lo(&r,node)]);
+        put(&mut result_text,&local);
+        start = hi(&r,node);
+    }
+    put(&mut result_text,&r.source[start..hi(&r,hit)]);
+    if arm == 0 {
+        say_tagged(&mut r,&tag,b"shared",&shared);
+        say_tagged(&mut r,&tag,b"before0",&before);
+        say_tagged(&mut r,&tag,b"after0",&after);
+        say_tagged(&mut r,&tag,b"result0",&result_text);
+    } else {
+        say_tagged(&mut r,&tag,b"before1",&before);
+        say_tagged(&mut r,&tag,b"after1",&after);
+        say_tagged(&mut r,&tag,b"result1",&result_text);
+    }
+}
+
+pub fn capture(r: &mut Rules, tag: &[u8], hit: usize, picks: &[usize], prefix: &[u8]) uses alloc {
+    capture_arm(&mut r,&tag,hit,&picks,&prefix,0);
+    capture_arm(&mut r,&tag,hit,&picks,&prefix,1);
+}
+
+pub fn capture1(r: &mut Rules, tag: &[u8], hit: usize, a: usize, a0: usize, a1: usize, prefix: &[u8]) uses alloc {
+    let picks = [a,a0,a1];
+    capture(&mut r,&tag,hit,&picks,&prefix);
+}
+
+pub fn capture2(r: &mut Rules, tag: &[u8], hit: usize, a: usize, a0: usize, a1: usize, b: usize, b0: usize, b1: usize, prefix: &[u8]) uses alloc {
+    let picks = [a,a0,a1,b,b0,b1];
+    capture(&mut r,&tag,hit,&picks,&prefix);
+}
+
+pub fn capture3(r: &mut Rules, tag: &[u8], hit: usize, a: usize, a0: usize, a1: usize, b: usize, b0: usize, b1: usize, c: usize, c0: usize, c1: usize, prefix: &[u8]) uses alloc {
+    let picks = [a,a0,a1,b,b0,b1,c,c0,c1];
+    capture(&mut r,&tag,hit,&picks,&prefix);
+}

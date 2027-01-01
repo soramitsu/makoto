@@ -1,0 +1,568 @@
+// Function bodies as linear code for the executor, with what the checks at
+// calls and returns need to know about each function.
+//
+// A statement is one word, its kind in bits 0..8 and the address of the
+// statement above. Control flow adds the words noted here:
+//   If       target of the else block
+//   Switch   number of arms, one target each
+//   While    none; TOP with the loop's slot follows
+//   Break, Continue   target, or 0 and 1 for the two ways to be misplaced
+//   Drop     whether the place's type is linear
+// JUMP, TOP, TEST and END do not count as statements.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::PROGRAM_FNS;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_U64;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_BOX;
+use core_ids::TY_VEC;
+use core_ids::TY_SHARED;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_TY;
+use core_ids::SPEC_KIND;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_OLD;
+use core_ids::CLAUSEORIGIN_REFINEMENT;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_RET;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::EFFECT_ALLOC;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::STMT_KIND;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_DROP;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::SWITCHARM_BODY;
+use core_ids::ARG_VALUE;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_MUT;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_VARIANT;
+use core_types::int_bits;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use core_types::is_int;
+use core_types::spec_nodes;
+
+pub const JUMP: u64 = 32;    // target above the kind
+pub const TOP: u64 = 33;     // statement; loop slot
+pub const TEST: u64 = 34;    // statement; target when the condition is false
+pub const END: u64 = 35;
+
+// What is known of a function, at INFO*fid.
+pub const INFO: usize = 16;
+pub const START: usize = 0;
+pub const LOCALS: usize = 1;
+pub const PARAMS: usize = 2;
+pub const LOOPS: usize = 3;
+pub const SNAPSHOT: usize = 4;       // bit i keeps parameter i, ALL keeps every parameter
+pub const ALL: u64 = 18446744073709551615;
+pub const OWNING: usize = 5;         // list of locals to inspect at Return: 2*local+linear
+pub const CLAUSES: usize = 6;        // one word per ensures clause: 0 or class<<32|ordinal
+pub const REFINED: usize = 7;        // number of refinement clauses raised
+pub const SHAPES: usize = 8;         // list of values with refinements: 0 result, k+1 parameter
+pub const FOLD: usize = 9;           // a direct fold over a borrowed record
+pub const FUNC: usize = 10;
+
+pub struct Body {
+    pub words: Vec<u64>,
+    pub info: Vec<u64>,
+    // Lists: a length, then the items. Word 0 is the empty list.
+    pub lists: Vec<u64>,
+    // Loops around the current statement: address of TOP, phase, slot.
+    around: Vec<u64>,
+    depth: usize,
+    // Jumps to the end of a loop: its depth and the word to fill.
+    holes: Vec<u64>,
+    loops: u64,
+}
+
+pub fn body(p: &Image) -> Body uses alloc {
+    let mut b = Body { words: vec_new(), info: vec_new(), lists: vec_new(), around: vec_new(), depth: 0, holes: vec_new(), loops: 0 };
+    int_heap::widen(&mut b.info,INFO*(len(&p,get(&p,p.root,PROGRAM_FNS))+1));
+    int_heap::widen(&mut b.around,48);
+    add(&mut b.lists,0);
+    add(&mut b.words,END);
+    add(&mut b.words,END);
+    b
+}
+
+fn add(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+fn here(b: &Body) -> u64 { b.words.len() as u64 }
+
+// The type of a place through its projections, 0 where it cannot be told.
+pub fn place_type(p: &Image, func: u64, pl: u64) -> u64 {
+    let locals = get(&p,func,FUNC_LOCALS);
+    let local = get(&p,pl,PLACE_LOCAL) as usize;
+    if local >= len(&p,locals) { return 0; }
+    let mut t = get(&p,item(&p,locals,local),LOCALDECL_TY);
+    let list = get(&p,pl,PLACE_PROJ);
+    let n = len(&p,list);
+    let mut i = 0usize;
+    while i < n {
+        let k = tag(&p,item(&p,list,i));
+        let a = payload(&p,item(&p,list,i));
+        i += 1;
+        t = int_types::strip(&p,t);
+        let g = tag(&p,t);
+        if k == PROJ_FIELD {
+            if g != TY_STRUCT { return 0; }
+            let fields = int_types::struct_fields(&p,payload(&p,t));
+            if a >= len(&p,fields) as u64 { return 0; }
+            t = int_types::field_type(&p,fields,a as usize);
+        }
+        else if k == PROJ_INDEX {
+            if g != TY_ARRAY && g != TY_SLICE && g != TY_VEC { return 0; }
+            t = ty_child(&p,t);
+        }
+        else if k == PROJ_DEREF {
+            if g != TY_BOX && g != TY_SHARED { return 0; }
+            t = ty_child(&p,t);
+        }
+        else if k == PROJ_VARIANT {
+            if i == n || tag(&p,item(&p,list,i)) != PROJ_FIELD { return 0; }
+            let f = payload(&p,item(&p,list,i));
+            i += 1;
+            if g == TY_OPTION && a == 1 && f == 0 { t = ty_child(&p,t); }
+            else if g == TY_ENUM {
+                let types = int_types::variant_types(&p,payload(&p,t),a);
+                if f >= len(&p,types) as u64 { return 0; }
+                t = item(&p,types,f as usize);
+            }
+            else { return 0; }
+        }
+        // A window has no nominal type of its own. Its elements are scalars.
+        else { return 0; }
+    }
+    t
+}
+
+fn block(b: &mut Body, p: &Image, func: u64, list: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) { statement(&mut b,&p,func,item(&p,list,i),fuel-1); }
+}
+
+fn statement(b: &mut Body, p: &Image, func: u64, s: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let kind = get(&p,s,STMT_KIND);
+    let k = tag(&p,kind);
+    let v = payload(&p,kind);
+    add(&mut b.words,k | (s << 8));
+    if k == STMTKIND_IF {
+        let other = b.words.len();
+        add(&mut b.words,0);
+        block(&mut b,&p,func,get(&p,v,STMTIF_THEN_BLOCK),fuel-1);
+        let end = b.words.len();
+        add(&mut b.words,0);
+        b.words[other] = here(&b);
+        block(&mut b,&p,func,get(&p,v,STMTIF_ELSE_BLOCK),fuel-1);
+        b.words[end] = JUMP | (here(&b) << 8);
+    }
+    else if k == STMTKIND_SWITCH {
+        let arms = get(&p,v,STMTSWITCH_ARMS);
+        let n = len(&p,arms);
+        add(&mut b.words,n as u64);
+        let first = b.words.len();
+        for i in 0usize..n { add(&mut b.words,0); }
+        let mut ends: Vec<u64> = vec_new();
+        for i in 0usize..n {
+            b.words[first+i] = here(&b);
+            block(&mut b,&p,func,get(&p,item(&p,arms,i),SWITCHARM_BODY),fuel-1);
+            add(&mut ends,here(&b));
+            add(&mut b.words,0);
+        }
+        for i in 0usize..n { b.words[ends[i] as usize] = JUMP | (here(&b) << 8); }
+    }
+    else if k == STMTKIND_WHILE {
+        let top = here(&b);
+        let slot = b.loops;
+        b.loops += 1;
+        add(&mut b.words,TOP | (s << 8));
+        add(&mut b.words,slot);
+        let at = 2*b.depth;
+        int_heap::grow(&mut b.around,at+2);
+        b.around[at] = top;
+        b.around[at+1] = 0;
+        b.depth += 1;
+        let first = b.holes.len();
+        block(&mut b,&p,func,get(&p,v,STMTWHILE_HEAD),fuel-1);
+        add(&mut b.words,TEST | (s << 8));
+        let test = b.words.len();
+        add(&mut b.words,0);
+        b.around[at+1] = 1;
+        block(&mut b,&p,func,get(&p,v,STMTWHILE_BODY),fuel-1);
+        add(&mut b.words,JUMP | (top << 8));
+        b.depth -= 1;
+        b.words[test] = here(&b);
+        let mut i = first;
+        while i < b.holes.len() {
+            if b.holes[i] == b.depth as u64 {
+                let hole = b.holes[i+1] as usize;
+                b.words[hole] = here(&b);
+                b.holes[i] = u64::MAX;
+            }
+            i += 2;
+        }
+    }
+    else if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
+        let up = get(&p,v,LOOPJUMP_DEPTH);
+        if up >= b.depth as u64 { add(&mut b.words,1); return; }
+        let at = b.depth-1-(up as usize);
+        if b.around[2*at+1] == 0 { add(&mut b.words,0); return; }
+        if k == STMTKIND_CONTINUE { let top = b.around[2*at]; add(&mut b.words,top); return; }
+        add(&mut b.holes,at as u64);
+        let hole = here(&b);
+        add(&mut b.holes,hole);
+        add(&mut b.words,0);
+    }
+    else if k == STMTKIND_DROP {
+        let t = place_type(&p,func,get(&p,v,STMTDROP_PLACE));
+        add(&mut b.words,if t != 0 && int_types::mentions(&p,t,int_types::LINEAR) { 1u64 } else { 0u64 });
+    }
+}
+
+// ---- What a function's snapshots and checks need -------------------------------
+
+fn uses_old(p: &Image, e: u64) -> bool uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,e,&mut nodes);
+    for i in 0usize..nodes.len() { if tag(&p,get(&p,nodes[i],SPEC_KIND)) == SPECKIND_OLD { return true; } }
+    false
+}
+
+fn any_old(p: &Image, list: u64, clauses: bool) -> bool uses alloc {
+    for i in 0usize..len(&p,list) {
+        let x = item(&p,list,i);
+        if uses_old(&p,if clauses { get(&p,x,CLAUSE_PROP) } else { x }) { return true; }
+    }
+    false
+}
+
+// For simple writers, old(Local i) compiles to LOCAL_OLD i. Every other
+// local read in a postcondition uses the return view. Restrict the smaller
+// snapshot to flat integer buffers and scalar parameters, with no binders,
+// indirect reads or unrecognised expressions.
+fn old_parameters(p: &Image, params: u64, locals: u64, clauses: u64) -> u64 uses alloc {
+    let n = len(&p,params);
+    if n > 64 || n > len(&p,locals) { return ALL; }
+    for i in 0usize..n {
+        let param = item(&p,params,i);
+        let mode = get(&p,param,PARAM_MODE);
+        if get(&p,param,PARAM_LOCAL) != i as u64 || mode != PARAMMODE_VALUE && mode != PARAMMODE_REFMUT { return ALL; }
+        let local = item(&p,locals,i);
+        if get(&p,local,LOCALDECL_GHOST) != 0 { return ALL; }
+        let t = get(&p,local,LOCALDECL_TY);
+        let k = tag(&p,t);
+        if k == TY_INT || k == TY_BOOL { continue; }
+        if mode != PARAMMODE_REFMUT || k != TY_ARRAY && k != TY_SLICE || tag(&p,ty_child(&p,t)) != TY_INT { return ALL; }
+    }
+    let mut mask = 0u64;
+    for i in 0usize..len(&p,clauses) {
+        let mut nodes: Vec<u64> = vec_new();
+        spec_nodes(&p,get(&p,item(&p,clauses,i),CLAUSE_PROP),&mut nodes);
+        for j in 0usize..nodes.len() {
+            let kind = get(&p,nodes[j],SPEC_KIND);
+            let k = tag(&p,kind);
+            if k == SPECKIND_OLD {
+                let inner = get(&p,payload(&p,kind),SPEC_KIND);
+                if tag(&p,inner) != SPECKIND_LOCAL || payload(&p,inner) >= n as u64 { return ALL; }
+                mask = mask | (1u64 << (payload(&p,inner) as u32));
+            }
+            else if k != SPECKIND_LOCAL && k != core_ids::SPECKIND_RESULT && k != core_ids::SPECKIND_INT
+                && k != core_ids::SPECKIND_BOOL && k != core_ids::SPECKIND_LIFT && k != core_ids::SPECKIND_BINARY
+                && k != core_ids::SPECKIND_VIEW && k != core_ids::SPECKIND_SEQLEN && k != core_ids::SPECKIND_SEQINDEX { return ALL; }
+        }
+    }
+    mask
+}
+
+// After the preconditions only an old expression, the measure of a
+// recursive call or a proof block can observe an entry value.
+fn needs_entry(p: &Image, list: u64, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) {
+        let kind = get(&p,item(&p,list,i),STMT_KIND);
+        let k = tag(&p,kind);
+        let v = payload(&p,kind);
+        if k == STMTKIND_GHOST { return true; }
+        if k == STMTKIND_WHILE {
+            if any_old(&p,get(&p,v,STMTWHILE_INVARIANTS),true) || any_old(&p,get(&p,v,STMTWHILE_DECREASES),false)
+                || needs_entry(&p,get(&p,v,STMTWHILE_HEAD),fuel-1) || needs_entry(&p,get(&p,v,STMTWHILE_BODY),fuel-1) { return true; }
+        }
+        if k == STMTKIND_IF {
+            if needs_entry(&p,get(&p,v,STMTIF_THEN_BLOCK),fuel-1) || needs_entry(&p,get(&p,v,STMTIF_ELSE_BLOCK),fuel-1) { return true; }
+        }
+        if k == STMTKIND_SWITCH {
+            let arms = get(&p,v,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) {
+                if needs_entry(&p,get(&p,item(&p,arms,j),SWITCHARM_BODY),fuel-1) { return true; }
+            }
+        }
+        if k == STMTKIND_CALL && any_old(&p,get(&p,v,STMTCALL_GHOST_ARGS),false) { return true; }
+    }
+    false
+}
+
+fn list(b: &mut Body, items: &Vec<u64>) -> u64 uses alloc {
+    if items.len() == 0 { return 0; }
+    let at = b.lists.len() as u64;
+    add(&mut b.lists,items.len() as u64);
+    for i in 0usize..items.len() { add(&mut b.lists,items[i]); }
+    at
+}
+
+pub const REFINEMENT_CLASS: u64 = 4;
+pub const POSTCONDITION_CLASS: u64 = 1;
+
+fn parameter_mode(p: &Image, func: u64, k: usize) -> u64 {
+    let params = get(&p,func,FUNC_PARAMS);
+    if k >= len(&p,params) { return PARAMMODE_VALUE; }
+    get(&p,item(&p,params,k),PARAM_MODE)
+}
+
+fn describe(b: &mut Body, p: &Image, at: usize, func: u64) uses alloc {
+    let locals = get(&p,func,FUNC_LOCALS);
+    let params = get(&p,func,FUNC_PARAMS);
+    b.info[at+LOCALS] = len(&p,locals) as u64;
+    b.info[at+PARAMS] = len(&p,params) as u64;
+    b.info[at+FUNC] = func;
+    let clauses = get(&p,func,FUNC_ENSURES);
+    let code = get(&p,func,FUNC_BODY);
+    if code == 0 { return; }
+    if len(&p,get(&p,func,FUNC_DECREASES)) > 0 || needs_entry(&p,code-1,4096) { b.info[at+SNAPSHOT] = ALL; }
+    else if any_old(&p,clauses,true) { b.info[at+SNAPSHOT] = old_parameters(&p,params,locals,clauses); }
+    let mut found: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,locals) {
+        let l = item(&p,locals,i);
+        if get(&p,l,LOCALDECL_GHOST) == 1 || parameter_mode(&p,func,i) != PARAMMODE_VALUE { continue; }
+        let t = get(&p,l,LOCALDECL_TY);
+        if int_types::mentions(&p,t,int_types::LINEAR) { add(&mut found,(2*i+1) as u64); }
+        else if int_types::mentions(&p,t,int_types::STORAGE) { add(&mut found,(2*i) as u64); }
+    }
+    b.info[at+OWNING] = list(&mut b,&found);
+    // An expanded refinement clause identical to an earlier one is raised once.
+    let mut raised: Vec<u64> = vec_new();
+    let mut classes: Vec<u64> = vec_new();
+    let mut plain = 0u64;
+    for i in 0usize..len(&p,clauses) {
+        let c = item(&p,clauses,i);
+        if get(&p,c,CLAUSE_ORIGIN) != CLAUSEORIGIN_REFINEMENT {
+            plain += 1;
+            add(&mut classes,(POSTCONDITION_CLASS << 32) | plain);
+            continue;
+        }
+        let mut seen = false;
+        for j in 0usize..raised.len() { if !seen && int_eval::same_expression(&p,raised[j],get(&p,c,CLAUSE_PROP)) { seen = true; } }
+        if seen { add(&mut classes,0); continue; }
+        add(&mut raised,get(&p,c,CLAUSE_PROP));
+        add(&mut classes,(REFINEMENT_CLASS << 32) | raised.len() as u64);
+    }
+    b.info[at+CLAUSES] = list(&mut b,&classes);
+    b.info[at+REFINED] = raised.len() as u64;
+    let mut shapes: Vec<u64> = vec_new();
+    let ret = get(&p,func,FUNC_RET);
+    if int_types::is_aggregate(&p,ret) && int_types::mentions(&p,ret,int_types::REFINEMENT) { add(&mut shapes,0); }
+    for i in 0usize..len(&p,params) {
+        let t = get(&p,item(&p,locals,i),LOCALDECL_TY);
+        if parameter_mode(&p,func,i) == PARAMMODE_REFMUT && int_types::is_aggregate(&p,t) && int_types::mentions(&p,t,int_types::REFINEMENT) {
+            add(&mut shapes,(i+1) as u64);
+        }
+    }
+    b.info[at+SHAPES] = list(&mut b,&shapes);
+}
+
+// The row of a function, with its code when it has a body.
+pub fn function(b: &mut Body, p: &Image, fid: u64) -> usize uses alloc {
+    let at = INFO*(fid as usize);
+    if b.info[at+FUNC] != 0 { return at; }
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
+    describe(&mut b,&p,at,func);
+    let code = get(&p,func,FUNC_BODY);
+    if code == 0 { return at; }
+    b.loops = 0;
+    b.depth = 0;
+    let start = here(&b);
+    block(&mut b,&p,func,code-1,4096);
+    add(&mut b.words,END);
+    b.info[at+START] = start;
+    b.info[at+LOOPS] = b.loops;
+    if fold(&p,fid,func) { b.info[at+FOLD] = 1; }
+    at
+}
+
+// ---- Folds ------------------------------------------------------------------------
+//
+// A function that only calls itself on a child of its borrowed first
+// parameter, and appends to at most one output vector, is bounded by its
+// input tree. The default call depth limit does not apply to it.
+
+fn byte_row(p: &Image, t: u64) -> bool {
+    if tag(&p,t) == TY_INT { return payload(&p,t) == INTTY_U8; }
+    if tag(&p,t) != TY_ARRAY { return false; }
+    let inner = ty_child(&p,t);
+    let n = ty_ordinal(&p,t);
+    tag(&p,inner) == TY_INT && payload(&p,inner) == INTTY_U8 && n >= 1 && n <= 8
+}
+
+fn bare_local(p: &Image, arg: u64, kind: u64, local: u64) -> bool {
+    if tag(&p,arg) != kind { return false; }
+    let pl = payload(&p,arg);
+    get(&p,pl,PLACE_LOCAL) == local && len(&p,get(&p,pl,PLACE_PROJ)) == 0
+}
+
+fn child_argument(p: &Image, arg: u64) -> bool {
+    if tag(&p,arg) != ARG_SHARED { return false; }
+    let pl = payload(&p,arg);
+    let proj = get(&p,pl,PLACE_PROJ);
+    if get(&p,pl,PLACE_LOCAL) != 0 || len(&p,proj) != 4 { return false; }
+    let a = item(&p,proj,0);
+    let b = item(&p,proj,1);
+    let c = item(&p,proj,2);
+    let d = item(&p,proj,3);
+    tag(&p,a) == PROJ_FIELD && tag(&p,b) == PROJ_VARIANT && payload(&p,b) == 1
+        && tag(&p,c) == PROJ_FIELD && payload(&p,c) == 0 && tag(&p,d) == PROJ_DEREF
+}
+
+fn fold_block(p: &Image, fid: u64, stream: bool, list: u64, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) {
+        let kind = get(&p,item(&p,list,i),STMT_KIND);
+        let k = tag(&p,kind);
+        let v = payload(&p,kind);
+        if k == STMTKIND_LET || k == STMTKIND_RETURN || k == STMTKIND_VARIANTCHECK || k == STMTKIND_GHOST { continue; }
+        if k == STMTKIND_IF {
+            if !fold_block(&p,fid,stream,get(&p,v,STMTIF_THEN_BLOCK),fuel-1) { return false; }
+            if !fold_block(&p,fid,stream,get(&p,v,STMTIF_ELSE_BLOCK),fuel-1) { return false; }
+            continue;
+        }
+        if k == STMTKIND_SWITCH {
+            let arms = get(&p,v,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) {
+                if !fold_block(&p,fid,stream,get(&p,item(&p,arms,j),SWITCHARM_BODY),fuel-1) { return false; }
+            }
+            continue;
+        }
+        if k != STMTKIND_CALL { return false; }
+        let args = get(&p,v,STMTCALL_ARGS);
+        let n = len(&p,args);
+        let target = payload(&p,get(&p,v,STMTCALL_CALLEE));
+        if target == fid && get(&p,v,STMTCALL_DST) != 0 {
+            if n != (if stream { 3usize } else { 2usize }) { return false; }
+            if !child_argument(&p,item(&p,args,0)) || tag(&p,item(&p,args,1)) != ARG_VALUE { return false; }
+            if stream && !bare_local(&p,item(&p,args,2),ARG_MUT,2) { return false; }
+            continue;
+        }
+        if !stream || n != 2 || !bare_local(&p,item(&p,args,0),ARG_MUT,2) || tag(&p,item(&p,args,1)) != ARG_VALUE { return false; }
+        let intrinsic = get(&p,item(&p,get(&p,p.root,PROGRAM_FNS),target as usize),FUNC_INTRINSIC);
+        if intrinsic == 0 || tag(&p,intrinsic-1) != INTRINSIC_HEAP { return false; }
+        let o = payload(&p,intrinsic-1);
+        if o != HEAPOP_VECTRYRESERVE && o != HEAPOP_VECPUSH { return false; }
+    }
+    true
+}
+
+fn mentions_local(p: &Image, list: u64, local: u64) -> bool uses alloc {
+    for i in 0usize..len(&p,list) {
+        let mut nodes: Vec<u64> = vec_new();
+        spec_nodes(&p,item(&p,list,i),&mut nodes);
+        for j in 0usize..nodes.len() {
+            let kind = get(&p,nodes[j],SPEC_KIND);
+            if tag(&p,kind) == SPECKIND_LOCAL && payload(&p,kind) == local { return true; }
+        }
+    }
+    false
+}
+
+fn fold(p: &Image, fid: u64, func: u64) -> bool uses alloc {
+    let params = get(&p,func,FUNC_PARAMS);
+    let locals = get(&p,func,FUNC_LOCALS);
+    let n = len(&p,params);
+    if n != 2 && n != 3 { return false; }
+    for i in 0usize..n { if get(&p,item(&p,params,i),PARAM_LOCAL) != i as u64 { return false; } }
+    let code = get(&p,func,FUNC_BODY)-1;
+    let decreases_list = get(&p,func,FUNC_DECREASES);
+    let stream = n == 3;
+    let effects = get(&p,func,FUNC_EFFECTS);
+    if stream {
+        let t = get(&p,item(&p,locals,2),LOCALDECL_TY);
+        if parameter_mode(&p,func,2) != PARAMMODE_REFMUT || tag(&p,t) != TY_VEC || !byte_row(&p,ty_child(&p,t)) { return false; }
+        if mentions_local(&p,decreases_list,2) || any_old(&p,get(&p,func,FUNC_ENSURES),true) || needs_entry(&p,code,4096) { return false; }
+        if len(&p,effects) > 1 || len(&p,effects) == 1 && item(&p,effects,0) != EFFECT_ALLOC { return false; }
+    } else if len(&p,effects) != 0 { return false; }
+    if parameter_mode(&p,func,0) != PARAMMODE_REF || parameter_mode(&p,func,1) != PARAMMODE_VALUE { return false; }
+    if get(&p,func,FUNC_PARTIAL) == 1 || len(&p,decreases_list) == 0 { return false; }
+    let ret = tag(&p,get(&p,func,FUNC_RET));
+    if ret != TY_INT && ret != TY_BOOL { return false; }
+    if tag(&p,get(&p,item(&p,locals,0),LOCALDECL_TY)) != TY_STRUCT || !is_int(&p,get(&p,item(&p,locals,1),LOCALDECL_TY),INTTY_U64) { return false; }
+    for i in n..len(&p,locals) {
+        let l = item(&p,locals,i);
+        let t = get(&p,l,LOCALDECL_TY);
+        let word = tag(&p,t) == TY_BOOL || stream && byte_row(&p,t) || tag(&p,t) == TY_INT && int_bits(payload(&p,t)) <= 64;
+        if get(&p,l,LOCALDECL_GHOST) == 1 || !word { return false; }
+    }
+    fold_block(&p,fid,stream,code,4096)
+}

@@ -1,0 +1,433 @@
+use arena::get;
+use arena::put;
+use frame::look;
+use frame::bump;
+use frame::accept;
+use frame::expect;
+use frame::ask;
+use frame::again;
+use frame::refuse;
+use frame::open;
+use frame::wrap;
+
+// Expressions. The parser accepts the forms of specifications everywhere and
+// leaves their contexts to the checks that know them.
+
+const POSTFIX: usize = 2;
+const INFIX: usize = 3;
+const PAREN: usize = 4;
+const TUPLE: usize = 5;
+const TUPLE_NEXT: usize = 6;
+const ARRAY: usize = 7;
+const ARRAY_NEXT: usize = 8;
+const REPEAT_END: usize = 9;
+const ARGS: usize = 10;
+const ARGS_NEXT: usize = 11;
+const INDEX: usize = 12;
+const SLICE_END: usize = 13;
+const RECORD: usize = 14;
+const RECORD_NEXT: usize = 15;
+const TYPES: usize = 16;
+const TYPES_NEXT: usize = 17;
+const QUANTIFIER: usize = 18;
+const QUANTIFIER_NEXT: usize = 19;
+const OPERAND_END: usize = 20;
+
+// The binding strength of a binary operator, or zero.
+pub fn level(kind: usize) -> usize {
+    if kind == scanner::IFF { return 2; }
+    if kind == scanner::IMPLIES { return 3; }
+    if kind == scanner::OR_OR { return 4; }
+    if kind == scanner::AND_AND { return 5; }
+    if comparison(kind) { return 6; }
+    if kind == 124 { return 7; }
+    if kind == 94 { return 8; }
+    if kind == 38 { return 9; }
+    if kind == scanner::SHIFT_LEFT || kind == scanner::SHIFT_RIGHT || kind == scanner::WRAP_SHIFT { return 10; }
+    if kind == 43 || kind == 45 || kind == scanner::WRAP_ADD || kind == scanner::WRAP_SUB { return 11; }
+    if kind == 42 || kind == 47 || kind == 37 || kind == scanner::WRAP_MUL { return 12; }
+    if kind == scanner::WORD + words::AS || kind == scanner::AS_WRAP { return 13; }
+    return 0;
+}
+
+pub fn comparison(kind: usize) -> bool {
+    return kind == scanner::EQ_EQ || kind == scanner::NOT_EQ || kind == 60 || kind == scanner::LESS_EQ || kind == 62 || kind == scanner::MORE_EQ;
+}
+
+// The argument for a part that stands between delimiters of its own.
+const INSIDE: usize = 2;
+
+fn restriction(m: &[usize], f: usize) -> usize {
+    if get(&m, f, frame::ARG) >= frame::NO_RECORD { return frame::NO_RECORD; }
+    return 0;
+}
+
+// A node that is nothing but its token.
+fn leaf(m: &mut Vec<usize>, f: usize, kind: usize, value: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, kind);
+    put(&mut m, node, tree::A, value);
+    bump(&mut m);
+    return again(&mut m, f, POSTFIX);
+}
+
+fn prefix(m: &mut Vec<usize>, f: usize, kind: usize) -> usize uses alloc {
+    let limit: usize = restriction(&m, f);
+    if kind == 42 {
+        let place: usize = open(&mut m, f, tree::DEREF);
+    } else {
+        let node: usize = open(&mut m, f, tree::UNARY);
+        put(&mut m, node, tree::A, kind);
+    }
+    bump(&mut m);
+    return ask(&mut m, f, INFIX, frame::EXPR, 14 +% limit);
+}
+
+fn quantifier(m: &mut Vec<usize>, f: usize, kind: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, kind);
+    bump(&mut m);
+    expect(&mut m, 124);
+    return again(&mut m, f, QUANTIFIER);
+}
+
+fn quantifier_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == QUANTIFIER { return ask(&mut m, f, QUANTIFIER_NEXT, frame::BINDER, 0); }
+    let more: bool = accept(&mut m, 44);
+    if more { return again(&mut m, f, QUANTIFIER); }
+    expect(&mut m, 124);
+    let limit: usize = restriction(&m, f);
+    return ask(&mut m, f, INFIX, frame::EXPR, frame::LOWEST +% limit);
+}
+
+fn name_start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, tree::NAME);
+    pattern::path(&mut m, node);
+    if look(&m) == scanner::COLONS {
+        bump(&mut m);
+        expect(&mut m, 60);
+        return again(&mut m, f, TYPES);
+    }
+    return again(&mut m, f, POSTFIX);
+}
+
+fn delimited(m: &mut Vec<usize>, f: usize, kind: usize) -> usize uses alloc {
+    if kind == 40 {
+        bump(&mut m);
+        if look(&m) == 41 { return leaf(&mut m, f, tree::UNIT, 0); }
+        return ask(&mut m, f, PAREN, frame::EXPR, INSIDE);
+    }
+    if kind == 91 {
+        let node: usize = open(&mut m, f, tree::ARRAY);
+        bump(&mut m);
+        return again(&mut m, f, ARRAY);
+    }
+    if restriction(&m, f) != 0 { return refuse(&mut m, faults::SYNTAX); }
+    return ask(&mut m, f, POSTFIX, frame::BLOCK, 0);
+}
+
+fn keyword(m: &mut Vec<usize>, f: usize, word: usize) -> usize uses alloc {
+    if word == words::TRUE { return leaf(&mut m, f, tree::BOOL, 1); }
+    if word == words::FALSE { return leaf(&mut m, f, tree::BOOL, 0); }
+    if word == words::RESULT { return leaf(&mut m, f, tree::RESULT, 0); }
+    if word == words::UNREACHABLE { return leaf(&mut m, f, tree::UNREACHABLE, 0); }
+    if word == words::SELF_TYPE || word == words::SELF_VALUE { return name_start(&mut m, f); }
+    if word == words::IF {
+        if frame::ahead(&m, 1) == scanner::WORD + words::LET { return ask(&mut m, f, POSTFIX, frame::IF_LET, 0); }
+        return ask(&mut m, f, POSTFIX, frame::IF, 0);
+    }
+    if word == words::MATCH { return ask(&mut m, f, POSTFIX, frame::MATCH, 0); }
+    if word == words::FORALL { return quantifier(&mut m, f, tree::FORALL); }
+    if word == words::EXISTS { return quantifier(&mut m, f, tree::EXISTS); }
+    if word == words::OLD {
+        let node: usize = open(&mut m, f, tree::OLD);
+        bump(&mut m);
+        expect(&mut m, 40);
+        return ask(&mut m, f, OPERAND_END, frame::EXPR, INSIDE);
+    }
+    if word == words::MOVE { return refuse(&mut m, faults::UNSUPPORTED); }
+    return refuse(&mut m, faults::SYNTAX);
+}
+
+fn start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let kind: usize = look(&m);
+    let token: usize = frame::here(&m);
+    if kind == scanner::IDENT { return name_start(&mut m, f); }
+    if kind == scanner::NUMBER { return leaf(&mut m, f, tree::NUMBER, token); }
+    if kind == scanner::FLOAT { return leaf(&mut m, f, tree::FLOAT, token); }
+    if kind == scanner::STRING { return leaf(&mut m, f, tree::STRING, token); }
+    if kind == scanner::BYTES { return leaf(&mut m, f, tree::BYTES, token); }
+    if kind == 40 || kind == 91 || kind == 123 { return delimited(&mut m, f, kind); }
+    if kind == 33 || kind == 42 || kind == 45 { return prefix(&mut m, f, kind); }
+    if kind > scanner::WORD { return keyword(&mut m, f, kind - scanner::WORD); }
+    if kind == 124 || kind == scanner::OR_OR { return refuse(&mut m, faults::UNSUPPORTED); }
+    return refuse(&mut m, faults::SYNTAX);
+}
+
+fn bracket(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == REPEAT_END { expect(&mut m, 93); return again(&mut m, f, POSTFIX); }
+    if state == ARRAY {
+        let ended: bool = accept(&mut m, 93);
+        if ended { return again(&mut m, f, POSTFIX); }
+        return ask(&mut m, f, ARRAY_NEXT, frame::EXPR, INSIDE);
+    }
+    if look(&m) == 59 && tree::first(&m, node) == tree::last(&m, node) {
+        bump(&mut m);
+        put(&mut m, node, tree::KIND, tree::REPEAT);
+        return ask(&mut m, f, REPEAT_END, frame::EXPR, INSIDE);
+    }
+    let comma: bool = accept(&mut m, 44);
+    if comma { return again(&mut m, f, ARRAY); }
+    expect(&mut m, 93);
+    return again(&mut m, f, POSTFIX);
+}
+
+fn paren(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == TUPLE {
+        let ended: bool = accept(&mut m, 41);
+        if ended { return again(&mut m, f, POSTFIX); }
+        return ask(&mut m, f, TUPLE_NEXT, frame::EXPR, INSIDE);
+    }
+    if look(&m) == 44 {
+        if state == PAREN { let node: usize = wrap(&mut m, f, tree::TUPLE); }
+        bump(&mut m);
+        return again(&mut m, f, TUPLE);
+    }
+    expect(&mut m, 41);
+    if state == PAREN {
+        let inner: usize = get(&m, f, frame::NODE);
+        put(&mut m, inner, tree::NOTE, 1);
+    }
+    return again(&mut m, f, POSTFIX);
+}
+
+fn arguments(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == ARGS_NEXT {
+        let more: bool = accept(&mut m, 44);
+        if !more { expect(&mut m, 41); return again(&mut m, f, POSTFIX); }
+    }
+    let ended: bool = accept(&mut m, 41);
+    if ended { return again(&mut m, f, POSTFIX); }
+    return ask(&mut m, f, ARGS_NEXT, frame::ARGUMENT, 0);
+}
+
+fn record(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == RECORD_NEXT {
+        let more: bool = accept(&mut m, 44);
+        if !more { expect(&mut m, 125); return again(&mut m, f, POSTFIX); }
+    }
+    let ended: bool = accept(&mut m, 125);
+    if ended { return again(&mut m, f, POSTFIX); }
+    if look(&m) == scanner::DOTS { return refuse(&mut m, faults::UNSUPPORTED); }
+    return ask(&mut m, f, RECORD_NEXT, frame::FIELD_VALUE, 0);
+}
+
+// Type arguments of a name, or of a method, which counts them in B.
+fn types(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == TYPES { return ask(&mut m, f, TYPES_NEXT, frame::TYPE, 0); }
+    let node: usize = get(&m, f, frame::NODE);
+    let method: bool = tree::kind(&m, node) == tree::METHOD;
+    if method {
+        let count: usize = get(&m, node, tree::B);
+        put(&mut m, node, tree::B, count +% 1);
+    }
+    let more: bool = accept(&mut m, 44);
+    if more && !frame::closes(&m) { return again(&mut m, f, TYPES); }
+    frame::close_angle(&mut m);
+    if method { expect(&mut m, 40); return again(&mut m, f, ARGS); }
+    return again(&mut m, f, POSTFIX);
+}
+
+fn index(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == INDEX && look(&m) == scanner::DOTS {
+        bump(&mut m);
+        put(&mut m, node, tree::KIND, tree::SLICE);
+        if look(&m) == 93 { frame::absent(&mut m, f); }
+        else { return ask(&mut m, f, SLICE_END, frame::EXPR, INSIDE); }
+    }
+    expect(&mut m, 93);
+    return again(&mut m, f, POSTFIX);
+}
+
+fn dot(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let node: usize = wrap(&mut m, f, tree::FIELD);
+    bump(&mut m);
+    if look(&m) == scanner::NUMBER {
+        put(&mut m, node, tree::KIND, tree::ELEMENT);
+        let token: usize = frame::here(&m);
+        put(&mut m, node, tree::A, token);
+        bump(&mut m);
+        return again(&mut m, f, POSTFIX);
+    }
+    let name: usize = frame::name(&mut m);
+    put(&mut m, node, tree::A, name);
+    if look(&m) == scanner::COLONS {
+        bump(&mut m);
+        expect(&mut m, 60);
+        put(&mut m, node, tree::KIND, tree::METHOD);
+        return again(&mut m, f, TYPES);
+    }
+    if look(&m) != 40 { return again(&mut m, f, POSTFIX); }
+    bump(&mut m);
+    put(&mut m, node, tree::KIND, tree::METHOD);
+    return again(&mut m, f, ARGS);
+}
+
+fn postfix(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let kind: usize = look(&m);
+    let node: usize = get(&m, f, frame::NODE);
+    let name: bool = tree::kind(&m, node) == tree::NAME && get(&m, node, tree::NOTE) == 0;
+    if kind == 46 || kind == 91 || kind == 63 || kind == 64 || kind == 40 { lengthen(&mut m, f); }
+    if kind == 46 { return dot(&mut m, f); }
+    if kind == 91 {
+        let place: usize = wrap(&mut m, f, tree::INDEX);
+        bump(&mut m);
+        if look(&m) == scanner::DOTS { frame::absent(&mut m, f); return again(&mut m, f, INDEX); }
+        return ask(&mut m, f, INDEX, frame::EXPR, INSIDE);
+    }
+    if kind == 63 || kind == 64 {
+        let made: usize = wrap(&mut m, f, if kind == 63 { tree::TRY } else { tree::VIEW });
+        bump(&mut m);
+        return again(&mut m, f, POSTFIX);
+    }
+    if kind == 40 {
+        if !name { return again(&mut m, f, INFIX); }
+        let call: usize = wrap(&mut m, f, tree::CALL);
+        bump(&mut m);
+        return again(&mut m, f, ARGS);
+    }
+    if kind == 123 && name && restriction(&m, f) == 0 {
+        let made: usize = wrap(&mut m, f, tree::RECORD);
+        bump(&mut m);
+        return again(&mut m, f, RECORD);
+    }
+    put(&mut m, f, frame::COUNT, 0);
+    return again(&mut m, f, INFIX);
+}
+
+// Every operator of a chain counts as one level of nesting. Suffixes, casts
+// and binary operators are separate chains.
+fn lengthen(m: &mut [usize], f: usize) {
+    let count: usize = get(&m, f, frame::COUNT) +% 1;
+    put(&mut m, f, frame::COUNT, count);
+    if count +% get(&m, f, frame::DEPTH) > 64 { frame::wrong(&mut m, faults::DEEP); }
+}
+
+// The second comparison turns `a < b` into a chain of its operands.
+fn chain(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let before: usize = get(&m, f, frame::NODE);
+    if tree::kind(&m, before) == tree::BINARY {
+        let left: usize = tree::first(&m, before);
+        let right: usize = tree::second(&m, before);
+        let operator: usize = get(&m, before, tree::A);
+        let token: usize = get(&m, before, tree::AT);
+        let link: usize = tree::node(&mut m, tree::LINK, token);
+        put(&mut m, left, tree::NEXT, 0);
+        put(&mut m, link, tree::A, operator);
+        tree::adopt(&mut m, link, right);
+        let made: usize = open(&mut m, f, tree::CHAIN);
+        tree::adopt(&mut m, made, left);
+        tree::adopt(&mut m, made, link);
+    }
+    let limit: usize = restriction(&m, f);
+    return ask(&mut m, f, INFIX, frame::LINK, limit);
+}
+
+fn infix(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let kind: usize = look(&m);
+    let strength: usize = level(kind);
+    let limit: usize = restriction(&m, f);
+    if strength == 0 || strength < get(&m, f, frame::ARG) -% limit { return frame::DONE; }
+    let casts: bool = tree::kind(&m, get(&m, f, frame::NODE)) == tree::CAST;
+    if casts && strength != 13 { put(&mut m, f, frame::COUNT, 0); }
+    lengthen(&mut m, f);
+    if strength == 13 {
+        let cast: usize = wrap(&mut m, f, tree::CAST);
+        if kind == scanner::AS_WRAP { put(&mut m, cast, tree::A, 1); }
+        bump(&mut m);
+        return ask(&mut m, f, INFIX, frame::TYPE, 1);
+    }
+    let left: usize = get(&m, f, frame::NODE);
+    let operator: usize = get(&m, left, tree::A);
+    let bare: bool = get(&m, left, tree::NOTE) == 0;
+    if strength == 6 && bare && (tree::kind(&m, left) == tree::CHAIN || (tree::kind(&m, left) == tree::BINARY && comparison(operator))) {
+        return chain(&mut m, f);
+    }
+    if strength == 2 && bare && tree::kind(&m, left) == tree::BINARY && operator == kind { return refuse(&mut m, faults::SYNTAX); }
+    let made: usize = wrap(&mut m, f, tree::BINARY);
+    put(&mut m, made, tree::A, kind);
+    bump(&mut m);
+    // An implication takes further implications on its right.
+    let next: usize = if strength == 3 { 3 } else { strength +% 1 };
+    return ask(&mut m, f, INFIX, frame::EXPR, next +% limit);
+}
+
+pub fn step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 { return start(&mut m, f); }
+    if state == POSTFIX { return postfix(&mut m, f); }
+    if state == INFIX { return infix(&mut m, f); }
+    if state >= PAREN && state <= TUPLE_NEXT { return paren(&mut m, f, state); }
+    if state >= ARRAY && state <= REPEAT_END { return bracket(&mut m, f, state); }
+    if state == ARGS || state == ARGS_NEXT { return arguments(&mut m, f, state); }
+    if state == INDEX || state == SLICE_END { return index(&mut m, f, state); }
+    if state == RECORD || state == RECORD_NEXT { return record(&mut m, f, state); }
+    if state == TYPES || state == TYPES_NEXT { return types(&mut m, f, state); }
+    if state == QUANTIFIER || state == QUANTIFIER_NEXT { return quantifier_step(&mut m, f, state); }
+    if state == OPERAND_END { expect(&mut m, 41); return again(&mut m, f, POSTFIX); }
+    return refuse(&mut m, faults::NEVER_ENDS);
+}
+
+// `& place`, `& mut place` or a plain expression.
+pub fn argument_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    if look(&m) == 38 {
+        let node: usize = open(&mut m, f, tree::BORROW);
+        bump(&mut m);
+        let unique: bool = accept(&mut m, scanner::WORD + words::MUT);
+        if unique { put(&mut m, node, tree::A, 1); }
+        return ask(&mut m, f, 1, frame::EXPR, 14);
+    }
+    return ask(&mut m, f, 1, frame::EXPR, INSIDE);
+}
+
+pub fn value_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    let node: usize = open(&mut m, f, tree::FIELD_VALUE);
+    let name: usize = frame::name(&mut m);
+    put(&mut m, node, tree::A, name);
+    expect(&mut m, 58);
+    return ask(&mut m, f, 1, frame::EXPR, INSIDE);
+}
+
+pub fn link_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    let kind: usize = look(&m);
+    let limit: usize = get(&m, f, frame::ARG);
+    let node: usize = open(&mut m, f, tree::LINK);
+    put(&mut m, node, tree::A, kind);
+    bump(&mut m);
+    return ask(&mut m, f, 1, frame::EXPR, 7 +% limit);
+}
+
+// `name: type`, or `name in a..b`, whose ends hold no loose `|`.
+pub fn binder_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 {
+        let node: usize = open(&mut m, f, tree::BINDER);
+        let name: usize = frame::name(&mut m);
+        put(&mut m, node, tree::A, name);
+        let ranged: bool = accept(&mut m, scanner::WORD + words::IN);
+        if ranged {
+            put(&mut m, node, tree::B, 1);
+            return ask(&mut m, f, 1, frame::EXPR, 8);
+        }
+        expect(&mut m, 58);
+        return ask(&mut m, f, 2, frame::TYPE, 0);
+    }
+    if state == 1 {
+        expect(&mut m, scanner::DOTS);
+        return ask(&mut m, f, 2, frame::EXPR, 8);
+    }
+    return frame::DONE;
+}

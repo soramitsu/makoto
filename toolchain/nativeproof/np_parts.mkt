@@ -1,0 +1,56 @@
+// The goals of a composite translation, always in the same order. The
+// evidence chooses a translation for each of them and none can be left out.
+use np_cert::CASES;
+use np_cert::CASE_COMPONENTS;
+use np_cert::COMPONENTS;
+use np_cert::CONTRACT_CASES;
+use np_cert::CONTROL;
+use np_cert::DISCRETE_CASES;
+use np_cert::DISCRETE_RANGES;
+use np_cert::FINITE_RANGE;
+use np_cert::INDUCTION;
+use np_cert::INVERTED_CASES;
+use np_cert::WORD_CASES;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::single_scope;
+use ob_induction::Goals;
+use ob_induction::goal_at;
+use ob_term::Terms;
+
+pub fn is_composite(code: u64) -> bool { np_cert::is_composite(code) }
+
+fn induction(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let mut why = 0u64;
+    let steps = ob_induction::recursive_induction_goals(&r.d,&r.induction,&g,&mut why,&mut t);
+    let n = steps.starts.len();
+    if n == 0 && why != 0 { if g.why == 0 { g.why = why; } return false; }
+    if n < 2 || n > 64 { return fail(&mut g,b"invalid number of induction steps",&mut t); }
+    for i in 0usize..n {
+        let mut p = goal_at(&steps,i);
+        if !np_sequent::components(&r,&mut p,&mut out,&mut t) { g.why = p.why; return false; }
+        if out.starts.len() > 128 { return fail(&mut g,b"native proof limit: induction subgoals",&mut t); }
+    }
+    true
+}
+
+// `out` starts empty. A rule that this checker lacks refuses the goal.
+pub fn goals(r: &Rules, code: u64, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if !single_scope(&mut g,&mut t) { return false; }
+    let mut ok = false;
+    if code == COMPONENTS { ok = np_sequent::components(&r,&mut g,&mut out,&mut t); }
+    else if code == CASES { ok = np_split::goals(&r,&mut g,&mut out,&mut t); }
+    else if code == CASE_COMPONENTS { ok = np_split::components(&r,&mut g,&mut out,&mut t); }
+    else if code == CONTROL { ok = np_split::control(&r,&mut g,&mut out,&mut t); }
+    else if code == INDUCTION { ok = induction(&r,&mut g,&mut out,&mut t); }
+    else if code == INVERTED_CASES { ok = np_invert::split_goals(&r,&mut g,&mut out,&mut t); }
+    else if code == CONTRACT_CASES { ok = np_invert::contract_goals(&r,&mut g,&mut out,&mut t); }
+    else if code == DISCRETE_CASES { ok = np_discrete::goals(&r,&mut g,&mut out,&mut t); }
+    else if code == DISCRETE_RANGES { ok = np_discrete_ranges::goals(&r,&mut g,&mut out,&mut t); }
+    else if code == FINITE_RANGE { ok = np_finite::goals(&r,&mut g,&mut out,&mut t); }
+    else if code == WORD_CASES { ok = np_masks::goals(&r,&mut g,&mut out,&mut t); }
+    else { return fail(&mut g,b"this checker has no rules for the composite translation",&mut t); }
+    if ok && out.starts.len() == 0 { return fail(&mut g,b"native composite derivation has no subgoals",&mut t); }
+    ok
+}

@@ -1,0 +1,514 @@
+use learn_extrema::{begin_counts, policy, tell_count};
+use learn_extrema_calibration::{Tail, tail};
+use learn_extrema_heap::{dequeue, enqueue};
+use learn_extrema_places::{holds, nowhere, place};
+use learn_extrema_region::RegionFeature;
+use learn_extrema_types::{Claim, MAX_COUNT, Target, checked, checked_read, lost, score};
+use learn_failure::{made, plain, put, refuse};
+use ml_real::{min, round};
+use ml_sort::argsort;
+
+const PRIOR: f64 = 4096.0;
+
+/// `BINS * OFFSETS`.
+const CELLS: usize = 1170;
+
+/// The largest offset.
+const REACH: usize = 256;
+
+impl Above for Proposal {
+    spec fn over(a: Proposal, b: Proposal) -> bool {
+        a.rate > b.rate
+            || (a.rate == b.rate && a.preferred && !b.preferred)
+            || (a.rate == b.rate && a.preferred == b.preferred && a.order < b.order)
+    }
+    fn above(&self, other: &Proposal) -> bool {
+        self.rate > other.rate
+            || (self.rate == other.rate && self.preferred && !other.preferred)
+            || (self.rate == other.rate
+                && self.preferred == other.preferred
+                && self.order < other.order)
+    }
+}
+
+pub fn offset(i: usize) -> i64 {
+    let deltas = [-1i64, 1, -2, 2, -4, 4, -8, 8, -16, 16, -32, 32, -64, 64, -128, 128, -256, 256];
+    if i < 18 { deltas[i] } else { 256 }
+}
+
+pub fn priority(rate: i64, preferred: bool, bonus_eighths: u16) -> i64 {
+    if rate > 0 && preferred { rate *% (8 + bonus_eighths as i64) } else { rate *% 8 }
+}
+
+/// The length of an offset.
+fn far(i: usize) -> usize
+    ensures result <= 256
+{
+    let powers = [1usize, 2, 4, 8, 16, 32, 64, 128, 256];
+    if i / 2 < 9 { powers[i / 2] } else { REACH }
+}
+
+fn raise(n: &mut [usize], b: usize) {
+    if b < n.len() {
+        n[b] = n[b] +% 1;
+    }
+}
+
+/// For each bin of counts, how many times have a neighbor at offset `i`, and how many of those
+/// neighbors are in the tail.
+fn tally(
+    direction: Direction,
+    row: &[u16],
+    cutoff: u16,
+    i: usize,
+    n: &mut [usize],
+    k: &mut [usize],
+) {
+    let d: usize = far(i);
+    let back: bool = i % 2 == 0;
+    let pairs: usize = if row.len() > d { row.len() - d } else { 0 };
+    for t in 0..pairs {
+        if t < row.len() && d < row.len() - t {
+            // The time that is observed and the one that it may predict.
+            let from: u16 = if back { row[t + d] } else { row[t] };
+            let to: u16 = if back { row[t] } else { row[t + d] };
+            raise(&mut n, (from / 4) as usize);
+            if to <= 256 && score(direction, to) >= cutoff {
+                raise(&mut k, (from / 4) as usize);
+            }
+        }
+    }
+}
+
+/// Lower the lift of each bin at offset `i` to the excess in one recording. The conditional rate is
+/// shrunk toward the row's baseline.
+fn shrink(lift: &mut [f64], i: usize, n: &[usize], k: &[usize], base: f64) {
+    for b in 0..n.len() {
+        let at: usize = b *% OFFSETS +% i;
+        if b < k.len() && at < lift.len() {
+            let count: f64 = n[b] as% f64;
+            let excess: f64 = ((k[b] as% f64) - base * count) / (count + PRIOR);
+            lift[at] = min(lift[at], excess);
+        }
+    }
+}
+
+fn learn(lift: &mut [f64], direction: Direction, row: &[u16]) -> Result<(), Failure>
+    uses alloc
+{
+    let t: Tail = tail(direction, &row)?;
+    let base: f64 = (t.hits as% f64) / (row.len() as% f64);
+    for i in 0..OFFSETS {
+        let mut n = [0usize; 65];
+        let mut k = [0usize; 65];
+        tally(direction, &row, t.cutoff, i, &mut n, &mut k);
+        shrink(&mut lift, i, &n, &k, base);
+    }
+    Ok(())
+}
+
+/// The choices of one bin, by decreasing rate. Equal rates keep the order of the family.
+fn rank(lift: &[f64], b: usize, ranked: &mut Vec<Choice>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rates = [0i64; 18];
+    let mut keys = [0i64; 18];
+    for i in 0..18usize {
+        let at: usize = b *% OFFSETS +% i;
+        let x: f64 = if at < lift.len() { lift[at] } else { 0.0 };
+        rates[i] = round(x * 1e12) as% i64;
+        keys[i] = rates[i] ^ -1;
+    }
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    for j in 0..18usize {
+        if j < order.len() && order[j] < 18 {
+            put(&mut ranked, Choice { rate: rates[order[j]], delta: offset(order[j]) })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn no_region(direction: Direction) -> RegionModel {
+    RegionModel {
+        direction: direction,
+        feature: RegionFeature::Position(16),
+        preferred: vec_new(),
+        validation_gain: 0.0,
+        preferred_eighths: 4,
+    }
+}
+
+/// The proposal of an observation in bin `b` for its choice `i`.
+fn proposal(
+    guidance: Guidance,
+    model: &LagModel,
+    region: &RegionModel,
+    len: usize,
+    time: usize,
+    b: usize,
+    order: usize,
+    i: usize,
+) -> Result<Proposal, Failure> {
+    let at: usize = b *% OFFSETS +% i;
+    if at >= model.ranked.len() {
+        return Err(lost());
+    }
+    let c: Choice = model.ranked[at];
+    let mut rate: i64 = c.rate;
+    let mut preferred: bool = false;
+    match guidance {
+        Guidance::Weighted { pilot, bonus_eighths } => {
+            rate = priority(rate, region.prefers(time, len), bonus_eighths);
+        }
+        Guidance::RegionalTies => {
+            if let Some(t) = moved(time, c.delta) {
+                preferred = region.prefers(t, len);
+            }
+        }
+        _ => {}
+    }
+    Ok(Proposal { rate: rate, preferred: preferred, order: order, time: time, bin: b, choice: i })
+}
+
+/// The time at an offset, if there is one.
+fn moved(time: usize, delta: i64) -> Option<usize> {
+    if delta < 0 {
+        if delta < -256 {
+            return None;
+        }
+        let back: usize = (0 - delta) as usize;
+        return if back > time { None } else { Some(time - back) };
+    }
+    let on: usize = delta as usize;
+    if on > usize::MAX - time { None } else { Some(time + on) }
+}
+
+fn insert(seen: &mut Places, time: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let before = place(&mut seen, time, 0, usize::MAX)?;
+    Ok(())
+}
+
+/// The next of the listed times that is new.
+fn started(run: &mut LagRun) -> Result<usize, Failure>
+    uses alloc
+{
+    for _ in 0..usize::MAX {
+        if run.taken >= run.starts.len() {
+            break;
+        }
+        let t: usize = run.starts[run.taken];
+        run.taken = run.taken + 1;
+        if t < run.len && !holds(&run.seen, t) {
+            return Ok(t);
+        }
+    }
+    Err(lost())
+}
+
+/// Take the best proposal, queue the next one from the same observation, and return the target if
+/// it is a new time.
+fn proposed(run: &mut LagRun, model: &LagModel, region: &RegionModel) -> Result<
+    Option<usize>,
+    Failure,
+>
+    uses alloc
+{
+    let best = dequeue(&mut run.pending);
+    let p: Proposal = match best {
+        Some(x) => x,
+        None => {
+            return Err(lost());
+        }
+    };
+    if p.choice < OFFSETS - 1 {
+        let more = proposal(
+            run.guidance,
+            &model,
+            &region,
+            run.len,
+            p.time,
+            p.bin,
+            p.order,
+            p.choice + 1,
+        )?;
+        enqueue(&mut run.pending, more)?;
+    }
+    let at: usize = p.bin *% OFFSETS +% p.choice;
+    if at >= model.ranked.len() {
+        return Err(lost());
+    }
+    match moved(p.time, model.ranked[at].delta) {
+        Some(t) => Ok(if t < run.len && !holds(&run.seen, t) { Some(t) } else { None }),
+        None => Ok(None),
+    }
+}
+
+/// A time after the pilot. An offset of 1 in both directions ensures an edge from a measured time
+/// to an unmeasured one.
+fn follow_up(run: &mut LagRun, model: &LagModel, region: &RegionModel) -> Result<usize, Failure>
+    uses alloc
+{
+    if run.seen.count < run.total_pilot {
+        return started(&mut run);
+    }
+    for _ in 0..usize::MAX {
+        let t = proposed(&mut run, &model, &region)?;
+        if let Some(time) = t {
+            return Ok(time);
+        }
+    }
+    Err(lost())
+}
+
+/// The time that the pilot measures next.
+fn pilot_next(run: &mut LagRun, region: &RegionModel) -> Result<Option<usize>, Failure>
+    uses alloc
+{
+    if run.guidance == Guidance::RegionalPilot {
+        return learn_extrema_region::next(&mut run.regional, &region);
+    }
+    learn_extrema_series::next(&mut run.uniform)
+}
+
+fn pilot_tell(run: &mut LagRun, region: &RegionModel, count: u16) -> Result<bool, Failure>
+    uses alloc
+{
+    if run.guidance == Guidance::RegionalPilot {
+        return learn_extrema_region::tell(&mut run.regional, &region, count);
+    }
+    tell_count(&mut run.uniform, count)
+}
+
+fn pilot_report(run: &LagRun) -> Result<Report, Failure> {
+    if run.guidance == Guidance::RegionalPilot {
+        return learn_extrema_region::report(&run.regional);
+    }
+    learn_extrema::report(&run.uniform)
+}
+
+fn conclude_pilot(run: &mut LagRun) -> Result<(), Failure> {
+    let r = pilot_report(&run)?;
+    run.piloted = true;
+    run.best = r.best;
+    run.calls = r.calls;
+    run.uniform_calls = r.uniform_calls;
+    run.stop = r.stop;
+    run.seed = r.seed;
+    Ok(())
+}
+
+pub fn next(run: &mut LagRun, model: &LagModel, region: &RegionModel) -> Result<
+    Option<usize>,
+    Failure,
+> {
+    if run.current != None {
+        return Ok(run.current);
+    }
+    if !run.piloted {
+        let t = pilot_next(&mut run, &region)?;
+        if t != None {
+            run.current = t;
+            return Ok(t);
+        }
+        conclude_pilot(&mut run)?;
+    }
+    if run.stop != StopReason::BudgetReached || run.seen.count >= run.cap {
+        return Ok(None);
+    }
+    let t = follow_up(&mut run, &model, &region)?;
+    insert(&mut run.seen, t)?;
+    run.current = Some(t);
+    Ok(Some(t))
+}
+
+/// Queue the first proposal of an observation.
+fn explore(
+    run: &mut LagRun,
+    model: &LagModel,
+    region: &RegionModel,
+    time: usize,
+    count: u16,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let order: usize = run.seen.count;
+    let p = proposal(run.guidance, &model, &region, run.len, time, (count / 4) as usize, order, 0)?;
+    enqueue(&mut run.pending, p)
+}
+
+/// Rate a measurement after the pilot. The result says whether it is the best so far.
+fn rate(run: &mut LagRun, time: usize, count: u16) -> bool
+    requires count <= 256
+{
+    run.calls = run.calls +% 1;
+    let s: u16 = score(run.direction, count);
+    let top: u16 = if run.best.count <= 256 { score(run.direction, run.best.count) } else { 0 };
+    if s > top {
+        run.best = Observation { time: time, count: count };
+    }
+    if s == MAX_COUNT {
+        run.stop = StopReason::PhysicalLimit;
+    } else if run.calls == run.len {
+        run.stop = StopReason::Exhausted;
+    }
+    s > top
+}
+
+pub fn tell(run: &mut LagRun, model: &LagModel, region: &RegionModel, count: u16) -> Result<
+    bool,
+    Failure,
+> {
+    let time: usize = match run.current {
+        Some(t) => t,
+        None => {
+            return Err(lost());
+        }
+    };
+    let c = checked(count, time)?;
+    run.current = None;
+    if !run.piloted {
+        insert(&mut run.seen, time)?;
+        explore(&mut run, &model, &region, time, c)?;
+        return pilot_tell(&mut run, &region, c);
+    }
+    let better: bool = rate(&mut run, time, c);
+    if run.stop == StopReason::BudgetReached {
+        explore(&mut run, &model, &region, time, c)?;
+    }
+    Ok(better)
+}
+
+pub fn report(run: &LagRun) -> Result<Report, Failure> {
+    if !run.piloted {
+        return pilot_report(&run);
+    }
+    Ok(
+        Report {
+            best: run.best,
+            calls: run.calls,
+            uniform_calls: run.uniform_calls,
+            stop: run.stop,
+            threshold_hit: None,
+            claim: if run.stop == StopReason::BudgetReached {
+                Claim::Empirical
+            } else {
+                Claim::Deterministic { gap: 0 }
+            },
+            seed: run.seed,
+        },
+    )
+}
+
+impl LagModel {
+    pub fn fit(direction: Direction, training: &[Vec<u16>]) -> Result<LagModel, Failure> {
+        LagModel::fit_without(direction, &training, usize::MAX)
+    }
+
+    pub fn fit_without(direction: Direction, training: &[Vec<u16>], omit: usize) -> Result<
+        LagModel,
+        Failure,
+    > {
+        if training.len() == 0 || (training.len() == 1 && omit == 0) {
+            return Err(refuse(Error::Domain, "lag fitting needs a training recording"));
+        }
+        let mut lift = made(CELLS, 1.0f64 / 0.0)?;
+        for r in 0..training.len() {
+            if r != omit {
+                learn(&mut lift, direction, &training[r])?;
+            }
+        }
+        let mut ranked: Vec<Choice> = vec_new();
+        for b in 0..BINS {
+            rank(&lift, b, &mut ranked)?;
+        }
+        Ok(LagModel { direction: direction, ranked: ranked })
+    }
+
+    pub fn begin(
+        &self,
+        guidance: Guidance,
+        region: &RegionModel,
+        len: usize,
+        budget: usize,
+        seed: Option<u64>,
+        total_pilot: usize,
+        starts: Vec<usize>,
+    ) -> Result<LagRun, Failure> {
+        let cap: usize = if budget < len { budget } else { len };
+        let pilot: usize = match guidance {
+            Guidance::Weighted { pilot: n, bonus_eighths } => n,
+            _ => cap - cap / 4,
+        };
+        let whole: bool = guidance == Guidance::RegionalPilot;
+        // The search that is not the pilot has one time and is never asked.
+        let first = if whole { region.begin(len, pilot, seed)? } else { region.begin(1, 1, seed)? };
+        let mut p = policy(self.direction, if whole { 1 } else { pilot }, Target::Best);
+        p.seed = seed;
+        let second = begin_counts(p, if whole { 1 } else { len }, None)?;
+        Ok(
+            LagRun {
+                direction: self.direction,
+                guidance: guidance,
+                len: len,
+                cap: cap,
+                regional: first,
+                uniform: second,
+                starts: starts,
+                taken: 0,
+                total_pilot: total_pilot,
+                seen: nowhere(),
+                pending: vec_new(),
+                piloted: false,
+                best: Observation { time: 0, count: 0 },
+                calls: 0,
+                uniform_calls: 0,
+                stop: StopReason::BudgetReached,
+                seed: None,
+                current: None,
+            },
+        )
+    }
+}
+
+pub fn search<T: Reader>(
+    model: &LagModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Report, Failure> {
+    let region = no_region(model.direction);
+    search_guided(&model, Guidance::Uniform, &region, len, budget, seed, &mut read)
+}
+
+pub fn search_guided<T: Reader>(
+    model: &LagModel,
+    guidance: Guidance,
+    region: &RegionModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Report, Failure> {
+    let mut run = model.begin(guidance, &region, len, budget, seed, 0, vec_new())?;
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &model, &region)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                let count = checked_read(&mut read, t)?;
+                let better = tell(&mut run, &model, &region, count)?;
+            }
+        }
+    }
+    report(&run)
+}

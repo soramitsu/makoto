@@ -1,0 +1,277 @@
+use cmd_form::{Variant, Words, fill, made, name, number, set, words};
+use cmd_table::{least, put_type};
+use learn_emit::emit;
+use learn_failure::{cloned, closed, plain, put};
+use ml_buffer::Buffer;
+
+/// Append the name of a link or a field of `t`.
+fn title(t: &Tree, i: usize, w: &mut Words, key: &[u8])
+    uses alloc
+{
+    if i < t.fields.len() {
+        name(&mut w, &key, &t.fields[i].name);
+    }
+}
+
+/// The expressions for the fields, the values of the children, and their bits. The names of `w`
+/// have to include `arg`.
+fn columns(t: &Tree, w: &Words) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut w = cmd_form::twin(&w);
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..t.fields.len() {
+        if !t.fields[i].link {
+            title(&t, i, &mut w, "name");
+            let own = if t.fields[i].kind == Some(Type::Bool) {
+                made("(if {arg}.{name} {{ 1i64 }} else {{ 0i64 }})", &w)?
+            } else {
+                made("({arg}.{name} as i64)", &w)?
+            };
+            put(&mut out, own)?;
+        }
+    }
+    let mut j: i64 = 0;
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            number(&mut w, "j", j);
+            set(&mut w, "child", "{p}value{j}");
+            let own = made("({child} as i64)", &w)?;
+            put(&mut out, own)?;
+            j = j +% 1;
+        }
+    }
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            title(&t, i, &mut w, "link");
+            let own = made("(match {arg}.{link} {{ Some(_) => 1i64, None => 0i64, }})", &w)?;
+            put(&mut out, own)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The fields that are no links.
+fn scalars(t: &Tree) -> usize {
+    let mut n: usize = 0;
+    for i in 0..t.fields.len() {
+        if !t.fields[i].link {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// One step for the record `arg`. The number of further steps of a call is `fuel`.
+fn step(
+    t: &Tree,
+    m: &Model,
+    inputs: &[Bounds],
+    output: Bounds,
+    used: &[bool],
+    w: &Words,
+    arg: &[u8],
+    fuel: &[u8],
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut w = cmd_form::twin(&w);
+    name(&mut w, "arg", &arg);
+    name(&mut w, "fuel", &fuel);
+    let mut code = Buffer::new();
+    let payload = scalars(&t);
+    let mut j: usize = 0;
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            let k = payload +% j;
+            if k < used.len() && used[k] {
+                number(&mut w, "j", j as% i64);
+                set(&mut w, "child", "{p}value{j}");
+                title(&t, i, &mut w, "link");
+                fill(
+                    &mut code,
+                    "let {child} = match {arg}.{link} {{
+                    Some({p}child) => {helper}(&(*{p}child), {fuel}), None => 0{result},
+                }};
+",
+                    &w,
+                );
+            }
+            j = j +% 1;
+        }
+    }
+    let features = columns(&t, &w)?;
+    let target = made("{p}out", &w)?;
+    let done = emit(&m, &features, &inputs, output, &target)?;
+    match done {
+        Some(x) => {
+            name(&mut w, "a", &x.statements);
+            name(&mut w, "b", &x.value);
+            fill(&mut code, "{a}({b}) as {result}", &w);
+            let own = closed(code)?;
+            Ok(Some(own))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Whether no term of the sum can be negative.
+fn rising(t: &Tree, m: &Model, output: Bounds) -> bool {
+    match m {
+        Model::Affine { linear, divisor } => {
+            if divisor != 1 || output.min != 0 || linear.bias < 0 {
+                return false;
+            }
+            for i in 0..linear.weights.len() {
+                if linear.weights[i] < 0 {
+                    return false;
+                }
+            }
+        }
+        _ => {
+            return false;
+        }
+    }
+    for i in 0..t.fields.len() {
+        if !t.fields[i].link {
+            match t.fields[i].kind {
+                Some(x) => if x != Type::Bool && least(x) < 0 {
+                    return false;
+                },
+                None => {}
+            }
+        }
+    }
+    true
+}
+
+/// Whether the weight of feature `i` is above zero.
+fn counts(m: &Model, i: usize) -> bool {
+    match m {
+        Model::Affine { linear, divisor } => divisor == 1
+            && i < linear.weights.len()
+            && linear.weights[i] > 0,
+        _ => false,
+    }
+}
+
+/// A sum of terms that are never negative cannot fall below a field that is at the limit. The other
+/// body then needs no children.
+fn short(t: &Tree, answer: Type, m: &Model, output: Bounds, w: &Words, body: &[u8]) -> Result<
+    Option<Variant>,
+    Failure,
+>
+    uses alloc
+{
+    if !rising(&t, &m, output) {
+        return Ok(None);
+    }
+    let mut w = cmd_form::twin(&w);
+    let mut some = false;
+    let mut n: usize = 0;
+    for i in 0..t.fields.len() {
+        if !t.fields[i].link {
+            if !some && t.fields[i].kind == Some(answer) && counts(&m, n) {
+                some = true;
+                title(&t, i, &mut w, "field");
+            }
+            n = n +% 1;
+        }
+    }
+    let payload = n;
+    let mut deep = false;
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            deep = deep || counts(&m, n);
+            n = n +% 1;
+        }
+    }
+    if !some || !deep || t.args.len() == 0 {
+        return Ok(None);
+    }
+    name(&mut w, "arg", &t.args[0]);
+    number(&mut w, "max", output.max);
+    name(&mut w, "body", &body);
+    let code = made("if {arg}.{field} == {max} {{ return {max}; }} {body}", &w)?;
+    let title = cloned::<u8>("saturated-root")?;
+    Ok(Some(Variant { name: title, body: code }))
+}
+
+/// Whether the model reads the value of a child.
+fn recursive(t: &Tree, used: &[bool]) -> bool {
+    let mut k = scalars(&t);
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            if k < used.len() && used[k] {
+                return true;
+            }
+            k = k +% 1;
+        }
+    }
+    false
+}
+
+fn written(
+    t: &Tree,
+    answer: Type,
+    m: &Model,
+    inputs: &[Bounds],
+    output: Bounds,
+    used: &[bool],
+    arg: &[u8],
+) -> Result<Option<Folded>, Failure>
+    uses alloc
+{
+    let mut w = words();
+    name(&mut w, "p", &t.prefix);
+    set(&mut w, "helper", "{p}fold");
+    let mut b = Buffer::new();
+    put_type(answer, &mut b);
+    let own = closed(b)?;
+    name(&mut w, "result", &own);
+    name(&mut w, "name", &t.ty);
+    let first = step(&t, &m, &inputs, output, &used, &w, &arg, "u64::MAX")?;
+    let body = match first {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut helper: Vec<u8> = vec_new();
+    if recursive(&t, &used) {
+        let more = step(&t, &m, &inputs, output, &used, &w, "node", "remaining - 1")?;
+        match more {
+            Some(x) => {
+                name(&mut w, "recursive", &x);
+                helper = made(
+                    "fn {helper}(node: &{name}, remaining: u64) -> {result}
+        decreases remaining
+    {{
+        if remaining == 0 {{ return 0{result}; }}
+        {recursive}
+    }}",
+                    &w,
+                )?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    let other = short(&t, answer, &m, output, &w, &body)?;
+    Ok(Some(Folded { body: body, helper: helper, variant: other }))
+}
+
+pub fn emit_rule(
+    t: &Tree,
+    answer: Type,
+    m: &Model,
+    inputs: &[Bounds],
+    output: Bounds,
+    used: &[bool],
+) -> Result<Option<Folded>, Failure> {
+    if t.args.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    written(&t, answer, &m, &inputs, output, &used, &t.args[0])
+}

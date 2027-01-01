@@ -1,0 +1,79 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// Lloyd's iteration for k-means, one step at a time, plain and with bounds.
+///
+/// A step gives each row the label of its nearest centre, the lowest number among equally near
+/// ones, and then moves every centre to the mean of its rows. Nearest is by the squared distance
+/// as `ml_cluster_lanes` computes it. A mean is the compensated sum of the rows in their order,
+/// divided once.
+///
+/// A cluster that has lost all rows takes the row that is farthest from its own centre, by the
+/// same squared distances and before the centres move, the lowest row among equally far ones.
+/// Rows that are alone in their cluster are not taken. Empty clusters are served in the order of
+/// their numbers. When every row lies on its centre nothing is gained, and the cluster stays
+/// empty and keeps its centre.
+///
+/// The accelerated step (Hamerly 2010) keeps for each row an upper bound on the distance to its
+/// centre and a lower bound on the distance to every other one, and moves the bounds by as much
+/// as the centres move. While the bounds do not meet, the label cannot change. The bounds
+/// hold for exact distances, and they are widened by at least eight times what rounding can add,
+/// so a row is passed over only when the plain step would keep its label. Labels and centres are
+/// then the same after every step, to the bit.
+
+/// Where the iteration stands.
+pub struct Walk {
+    pub rows: usize,
+    pub cols: usize,
+    /// The number of clusters.
+    pub count: usize,
+    /// The label of each row, and `usize::MAX` before the first step.
+    pub labels: Vec<usize>,
+    pub sizes: Vec<usize>,
+    /// The centres, `count` rows of `cols` numbers, and those before the last step.
+    pub centres: Vec<f64>,
+    pub before: Vec<f64>,
+    /// How many squared distances were computed between a row and a centre or two centres.
+    pub evaluations: u64,
+    pub accelerated: bool,
+    /// The bounds for each row.
+    pub upper: Vec<f64>,
+    pub lower: Vec<f64>,
+    /// A bound on how far each centre moved in the last step.
+    pub drift: Vec<f64>,
+    /// Room for the parts of a step: the centres in panels, half the distance from each centre to
+    /// the next, which clusters changed, the lower parts of their sums, and a number for each row.
+    pub panels: Vec<f64>,
+    pub half: Vec<f64>,
+    pub touched: Vec<bool>,
+    pub low: Vec<f64>,
+    pub spare: Vec<f64>,
+}
+
+/// The lengths agree. Every step tests this first.
+pub spec fn walks(w: Walk) -> bool {
+    w.labels.len() == w.rows
+        && w.upper.len() == w.rows
+        && w.lower.len() == w.rows
+        && w.spare.len() == w.rows
+        && w.sizes.len() == w.count
+        && w.drift.len() == w.count
+        && w.half.len() == w.count
+        && w.touched.len() == w.count
+        && w.low.len() == w.count * w.cols
+        && w.centres.len() == w.count * w.cols
+        && w.before.len() == w.count * w.cols
+}
+
+/// The iteration before its first step, for `rows` rows and the centres `centres`.
+pub fn begin(rows: usize, centres: &Matrix, accelerated: bool) -> Result<Walk, Error>
+    uses alloc;
+
+/// One step for the rows `data`, which are the same for all steps. The result is the number of
+/// changes of labels, where a row that an empty cluster took away from its nearest centre
+/// counts for each of the two. When it is 0 the centres have not moved, and nothing changes in
+/// any further step.
+///
+/// The numbers must be finite and small enough that no squared distance overflows.
+/// `Error::Shape` when the lengths do not agree. The walk is then of no more use.
+pub fn step(data: &[f64], w: &mut Walk) -> Result<usize, Error>;

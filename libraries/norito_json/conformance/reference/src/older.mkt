@@ -1,0 +1,370 @@
+// A second reading, of an older revision by another author: Iroha at
+// db4e1e461d8eb75c1c3254fb69379a3214be5a95, crates/norito/src/lib.rs
+// (validate_json_at_depth, skip_value_at_depth, parse_number_value) and
+// crates/norito/src/json/preflight.rs (Scanner). Only its decisions are
+// compared, so its functions tell nothing else about a refusal. The two
+// readings share the store for keys and the overflow digits.
+use std::utf8::valid;
+use pool::add;
+use pool::add_byte;
+use pool::add_new;
+use pool::clear;
+
+const NESTING: usize = 33;
+const NONE: usize = 256;
+const REFUSED: usize = usize::MAX;
+
+// The states of a container in the preflight.
+const ARRAY_FIRST: usize = 0;
+const ARRAY_VALUE: usize = 1;
+const ARRAY_COMMA: usize = 2;
+const OBJECT_FIRST: usize = 3;
+const OBJECT_KEY: usize = 4;
+const OBJECT_COLON: usize = 5;
+const OBJECT_VALUE: usize = 6;
+const OBJECT_COMMA: usize = 7;
+
+fn peek(b: &[u8], i: usize) -> usize {
+    if i < b.len() { b[i] as usize } else { NONE }
+}
+
+fn is_digit(c: usize) -> bool { 48 <= c && c <= 57 }
+
+fn skip_space(b: &[u8], from: usize) -> usize {
+    for i in from..b.len() {
+        if b[i] != 32 && b[i] != 10 && b[i] != 13 && b[i] != 9 { return i; }
+    }
+    b.len()
+}
+
+fn skip_digits(b: &[u8], from: usize) -> usize {
+    for i in from..b.len() { if !is_digit(b[i] as usize) { return i; } }
+    b.len()
+}
+
+// ---- The preflight ----
+
+fn literal(b: &[u8], i: usize, word: &[u8]) -> usize {
+    if b.len() - i < word.len() { return REFUSED; }
+    for j in 0usize..word.len() { if b[i + j] != word[j] { return REFUSED; } }
+    i + word.len()
+}
+
+fn number(b: &[u8], from: usize) -> usize {
+    let mut i = from;
+    if peek(&b, i) == 45 { i += 1; }
+    if peek(&b, i) == 48 {
+        i += 1;
+        if is_digit(peek(&b, i)) { return REFUSED; }
+    } else if is_digit(peek(&b, i)) {
+        i = skip_digits(&b, i);
+    } else {
+        return REFUSED;
+    }
+    if peek(&b, i) == 46 {
+        let d = i + 1;
+        if !is_digit(peek(&b, d)) { return REFUSED; }
+        i = skip_digits(&b, d);
+    }
+    if peek(&b, i) == 101 || peek(&b, i) == 69 {
+        i += 1;
+        if peek(&b, i) == 43 || peek(&b, i) == 45 { i += 1; }
+        if !is_digit(peek(&b, i)) { return REFUSED; }
+        i = skip_digits(&b, i);
+    }
+    i
+}
+
+fn hex_quad(b: &[u8], i: usize) -> usize {
+    if i > b.len() || b.len() - i < 4 { return REFUSED; }
+    let mut value: usize = 0;
+    for j in 0usize..4 {
+        let c = b[i + j] as usize;
+        let mut n = NONE;
+        if is_digit(c) { n = c - 48; }
+        else if 97 <= c && c <= 102 { n = c - 97 + 10; }
+        else if 65 <= c && c <= 70 { n = c - 65 + 10; }
+        if n == NONE { return REFUSED; }
+        value = value * 16 + n;
+    }
+    value
+}
+
+fn surrogate(value: usize, first: usize) -> bool { value >= first && value < first + 1024 }
+
+fn string(b: &[u8], from: usize) -> usize {
+    if peek(&b, from) != 34 { return REFUSED; }
+    let mut i = from + 1;
+    while i < b.len()
+        decreases b.len() - i
+    {
+        let c = b[i];
+        if c == 34 { return i + 1; }
+        if c < 32 { return REFUSED; }
+        i += 1;
+        if c == 92 {
+            let e = peek(&b, i);
+            i += 1;
+            if e == 117 {
+                let high = hex_quad(&b, i);
+                if high == REFUSED || surrogate(high, 0xdc00) { return REFUSED; }
+                i += 4;
+                if surrogate(high, 0xd800) {
+                    if peek(&b, i) != 92 || peek(&b, i + 1) != 117 { return REFUSED; }
+                    let low = hex_quad(&b, i + 2);
+                    if low == REFUSED || !surrogate(low, 0xdc00) { return REFUSED; }
+                    i += 6;
+                }
+            } else if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 {
+                return REFUSED;
+            }
+        }
+    }
+    REFUSED
+}
+
+fn start_value(b: &[u8], from: usize, depth: usize) -> usize {
+    if depth > NESTING { return REFUSED; }
+    let c = peek(&b, from);
+    if c == 123 || c == 91 { return from + 1; }
+    if c == 34 { return string(&b, from); }
+    if c == 116 { return literal(&b, from, b"true"); }
+    if c == 102 { return literal(&b, from, b"false"); }
+    if c == 110 { return literal(&b, from, b"null"); }
+    if c == 45 || is_digit(c) { return number(&b, from); }
+    REFUSED
+}
+
+// Scanner::run, one state at a time.
+fn preflight(b: &[u8], start: usize, root: usize) -> bool {
+    let mut states = [0usize; 64];
+    let mut n: usize = 0;
+    let mut i = start;
+    let mut starting = true;
+    // Each byte takes at most two steps.
+    let mut left = 4 * b.len() + 4;
+    while starting || n > 0
+        decreases left
+    {
+        left -= 1;
+        i = skip_space(&b, i);
+        if starting {
+            starting = false;
+            let c = peek(&b, i);
+            let next = start_value(&b, i, root + n);
+            if next == REFUSED { return false; }
+            if c == 123 || c == 91 {
+                if n >= NESTING { return false; }
+                states[n] = if c == 91 { ARRAY_FIRST } else { OBJECT_FIRST };
+                n += 1;
+            }
+            i = next;
+        } else {
+            let state = states[n - 1];
+            let c = peek(&b, i);
+            if (state == ARRAY_FIRST && c == 93) || (state == OBJECT_FIRST && c == 125) {
+                i += 1;
+                n -= 1;
+            } else if state == ARRAY_FIRST || state == ARRAY_VALUE {
+                if c == 93 { return false; }
+                states[n - 1] = ARRAY_COMMA;
+                starting = true;
+            } else if state == ARRAY_COMMA || state == OBJECT_COMMA {
+                i += 1;
+                if c == 44 {
+                    states[n - 1] = if state == ARRAY_COMMA { ARRAY_VALUE } else { OBJECT_KEY };
+                } else if (state == ARRAY_COMMA && c == 93) || (state == OBJECT_COMMA && c == 125) {
+                    n -= 1;
+                } else {
+                    return false;
+                }
+            } else if state == OBJECT_FIRST || state == OBJECT_KEY {
+                // A closing brace after a comma is not a string.
+                i = string(&b, i);
+                if i == REFUSED { return false; }
+                states[n - 1] = OBJECT_COLON;
+            } else if state == OBJECT_COLON {
+                if c != 58 { return false; }
+                i += 1;
+                states[n - 1] = OBJECT_VALUE;
+            } else {
+                states[n - 1] = OBJECT_COMMA;
+                starting = true;
+            }
+        }
+    }
+    true
+}
+
+// ---- The walk ----
+
+// The preflight has passed, so the walk finds only repeated keys and numbers
+// out of range.
+
+fn is_infinite(b: &[u8], from: usize, end: usize, digits: &[u8]) -> bool {
+    // The integer before the exponent, without its point and leading zeros.
+    let mut size: usize = 0;
+    let mut fraction: usize = 0;
+    let mut dotted = false;
+    let mut greater = false;
+    let mut less = false;
+    let mut split = end;
+    for i in from..end {
+        let c = b[i];
+        if split == end {
+            if c == 101 || c == 69 { split = i; }
+            else if c == 46 { dotted = true; }
+            else {
+                if dotted { fraction += 1; }
+                if size > 0 || c != 48 {
+                    // Compare with the threshold, which goes on with zeros.
+                    let t = if size < digits.len() { digits[size] } else { 48 };
+                    if !greater && !less {
+                        greater = c > t;
+                        less = c < t;
+                    }
+                    size += 1;
+                }
+            }
+        }
+    }
+    if size == 0 { return false; }
+    let mut exponent: i64 = 0;
+    let mut negative = false;
+    for i in split..end {
+        if b[i] == 45 { negative = true; }
+        if is_digit(b[i] as usize) && exponent < 65536 { exponent = 10 * exponent + (b[i] - 48) as i64; }
+    }
+    if negative { exponent = 0 - exponent; }
+    // The number lies between 10^(order - 1) and 10^order.
+    let order = size as i64 + exponent - fraction as i64;
+    if order != 309 { return order > 309; }
+    for i in 0usize..digits.len() {
+        if i >= size && digits[i] != 48 && !greater { less = true; }
+    }
+    !less
+}
+
+fn integer_out(b: &[u8], from: usize, end: usize, limit: u128) -> bool {
+    let mut value: u128 = 0;
+    for i in from..end {
+        let d = (b[i] - 48) as u128;
+        if value > (limit - d) / 10 { return true; }
+        value = value * 10 + d;
+    }
+    false
+}
+
+fn number_out(b: &[u8], i: usize, end: usize, digits: &[u8], floats: &mut Vec<u8>) -> bool uses alloc {
+    let negative = b[i] == 45;
+    let from = if negative { i + 1 } else { i };
+    for j in from..end {
+        if b[j] == 46 || b[j] == 101 || b[j] == 69 {
+            let infinite = is_infinite(&b, from, end, &digits);
+            let bit: u8 = if infinite { 49 } else { 48 };
+            add_byte(&mut floats, bit);
+            add_byte(&mut floats, 32);
+            add(&mut floats, &b[i..end]);
+            add_byte(&mut floats, 10);
+            return infinite;
+        }
+    }
+    if negative { integer_out(&b, from, end, 9223372036854775808) } else { integer_out(&b, from, end, u128::MAX) }
+}
+
+fn add_scalar(out: &mut Vec<u8>, v: usize) uses alloc {
+    if v < 128 {
+        add_byte(&mut out, v as u8);
+        return;
+    }
+    let size = if v < 0x800 { 2usize } else if v < 0x10000 { 3 } else { 4 };
+    let marks = [0usize, 0, 0xc0, 0xe0, 0xf0];
+    for i in 0usize..size {
+        let part = v >> ((6 * (size - 1 - i)) as u32);
+        let byte = if i == 0 { marks[size] + part } else { 128 + part % 64 };
+        add_byte(&mut out, byte as u8);
+    }
+}
+
+// Append the key at a quote.
+fn decode(b: &[u8], quote: usize, end: usize, out: &mut Vec<u8>) uses alloc {
+    let mut i = quote + 1;
+    while i < end - 1
+        decreases end - i
+    {
+        let c = b[i];
+        i += 1;
+        if c != 92 {
+            add_byte(&mut out, c);
+        } else {
+            let e = b[i];
+            i += 1;
+            if e == 117 {
+                let mut v = hex_quad(&b, i);
+                i += 4;
+                if surrogate(v, 0xd800) {
+                    let low = hex_quad(&b, i + 2);
+                    v = 0x10000 + (v - 0xd800) * 1024 + (low - 0xdc00);
+                    i += 6;
+                }
+                add_scalar(&mut out, v);
+            } else {
+                let plain: u8 = if e == 98 { 8 } else if e == 102 { 12 } else if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e };
+                add_byte(&mut out, plain);
+            }
+        }
+    }
+}
+
+// The end of the value at a position, or REFUSED. The start of an object is
+// its number.
+fn walk(b: &[u8], from: usize, levels: usize, keys: &mut Pool, digits: &[u8], floats: &mut Vec<u8>) -> usize uses alloc
+    decreases levels
+{
+    assert levels > 0;
+    let mut i = skip_space(&b, from);
+    let c = peek(&b, i);
+    if c == 34 { return string(&b, i); }
+    if c == 116 || c == 110 { return i + 4; }
+    if c == 102 { return i + 5; }
+    if c != 91 && c != 123 {
+        let end = number(&b, i);
+        let out = number_out(&b, i, end, &digits, &mut floats);
+        if out { return REFUSED; }
+        return end;
+    }
+    let object = i;
+    i = skip_space(&b, i + 1);
+    if peek(&b, i) == c + 2 { return i + 1; }
+    while peek(&b, i) != c + 2
+        decreases b.len() + 1 - i
+    {
+        let mut name: Vec<u8> = vec_new();
+        if c == 123 {
+            let quote = skip_space(&b, i);
+            let end = string(&b, quote);
+            decode(&b, quote, end, &mut name);
+            i = skip_space(&b, end) + 1;
+        }
+        i = walk(&b, i, levels - 1, &mut keys, &digits, &mut floats);
+        if i == REFUSED { return REFUSED; }
+        if c == 123 {
+            // A key counts once its value has ended.
+            let new = add_new(&mut keys, object, &name);
+            if !new { return REFUSED; }
+        }
+        i = skip_space(&b, i);
+        if peek(&b, i) == 44 { i = skip_space(&b, i + 1); }
+    }
+    i + 1
+}
+
+pub fn accepts(text: &[u8], root: usize, keys: &mut Pool, digits: &[u8], floats: &mut Vec<u8>) -> bool {
+    if !valid(&text) || root == 0 { return false; }
+    let start = skip_space(&text, 0);
+    if !preflight(&text, start, root) { return false; }
+    clear(&mut keys);
+    let end = walk(&text, start, 64, &mut keys, &digits, &mut floats);
+    if end == REFUSED { return false; }
+    skip_space(&text, end) == text.len()
+}

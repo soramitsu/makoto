@@ -27,7 +27,7 @@ to 1,107.25 versus 828.75 calls, a 25.2% reduction.
 
 ## Why the four runs fell short
 
-The [search](../../../../selfhost/learn/projection.mkt)
+The [search](../../../../toolchain/learn/projection.mkt)
 can move from local changes to probing many coordinates together. It
 uses batches of 16 probes to fit a new center. The timing of the switch,
 how much of the best point to retain, and the choice of probe directions
@@ -154,7 +154,7 @@ also affect timing.
 The original Rust implementation checked for equal spans in groups of
 32. Its [visited-point table](../overhead/index.mkt) used zero-filled
 links and reused the lookup slot unless the table grew.
-[Block search](../../../../selfhost/learn/projection.mkt)
+[Block search](../../../../toolchain/learn/projection.mkt)
 weights each changed coordinate's difference once, using modular
 arithmetic. For equal spans fitting in 64 bits, flipping the sign bit
 lets a signed saturating addition and a clamp implement the same bounds.
@@ -269,7 +269,7 @@ best costs tied on the other 23 functions at 640D across
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `fourlate` and `crossing`.

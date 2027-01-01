@@ -1,0 +1,83 @@
+// Cases, observations and controls for the multiple-precision runtime
+// helpers.
+//
+//   valid                         input of the compiled test
+//   expected                      the output of the oracle for this input
+//   check OUTPUT                  compare a compiled output, print the count
+//   noticed OUTPUT                count the wrong cases of each helper
+//   outside                       input rows that no theorem covers
+//   table                         input rows for Lean
+//   lean TEMPLATE TABLE OUTSIDE   a Lean module with both compiled outputs
+mod draws;
+mod text;
+mod cases;
+mod oracle;
+mod raw;
+mod rows;
+
+use std::bytes::append;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::signed_decimal::format_integer;
+use rows::compare;
+use text::extend;
+
+fn load(index: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = path_argument(index)?;
+    let data = match std::file_snapshot::read(&path,limit) { Ok(text) => text, Err(_) => { return None; }, };
+    Some(data)
+}
+
+fn say(note: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+}
+
+fn check(note: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let output = load(2,268435456)?;
+    let mut counts: Vec<usize> = vec_new();
+    let mut first: Vec<u8> = vec_new();
+    let ok = compare(&output,&mut counts,&mut first);
+    if !ok { say(&mut note,b"helper output rows"); return None; }
+    if first.len() > 0 {
+        say(&mut note,b"helper result differs from the oracle ");
+        say(&mut note,&first);
+        return None;
+    }
+    let number = format_integer((cases::HELPERS as BigInt)*(cases::CASES as BigInt))?;
+    std::bytes::concat(&number,b"\n")
+}
+
+fn work(note: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"valid") { return rows::valid(); }
+    if equal(&mode,b"outside") { return rows::outside(); }
+    if equal(&mode,b"table") { return rows::table(); }
+    if equal(&mode,b"expected") { return rows::answers(); }
+    if equal(&mode,b"check") { return check(&mut note); }
+    if equal(&mode,b"noticed") {
+        let output = load(2,268435456)?;
+        return rows::noticed(&output,&mut note);
+    }
+    if equal(&mode,b"lean") {
+        let template = load(2,1048576)?;
+        let compiled = load(3,16777216)?;
+        let alone = load(4,16777216)?;
+        let blocks = rows::lean(&compiled,&alone,&mut note)?;
+        return rows::module(&template,&blocks);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut note: Vec<u8> = vec_new();
+    let done = work(&mut note);
+    match done {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if note.len() == 0 { say(&mut note,b"invalid runtime case inputs"); }
+            eprint_bytes(&note);
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

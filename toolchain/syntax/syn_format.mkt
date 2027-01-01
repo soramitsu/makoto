@@ -1,0 +1,1821 @@
+// Misogi, the canonical formatter (kotowari/05-toolchain.md, section 9).
+//
+// One style, no options. The printer walks the tree. For every token it prints
+// it takes the next token of the source, so it can neither drop, add nor
+// reorder one. Only a trailing comma may come or go. A comment on the line of
+// the token before it stays at the end of that line. Every other comment gets
+// a line of its own. One blank line between items, statements, arms, fields
+// and proof steps is kept. The style decides all other white space.
+//
+// The printer writes a layout: groups that go on one line when they fit in
+// WIDTH columns, and break otherwise. `format` checks the result before it
+// gives it out. It must have the same tokens but for trailing commas, the
+// same tree and the same comments. If not, the formatter refuses with E0199.
+use diag::Diagnostics;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+use syn_codes::put;
+use syn_lex::Tokens;
+use syn_parse::Parser;
+
+// The width of a line in characters.
+pub const WIDTH: usize = 100;
+const INDENT: usize = 4;
+
+// The entries of a layout. Two cells each: what it is, and a packed range of
+// `text` for WORD and SUFFIX, or whether a GROUP must break.
+const WORD: usize = 0;
+const SPACE: usize = 1;
+const COMMA: usize = 2;
+// A space in a flat group, else a line break.
+const LINE: usize = 3;
+// Nothing in a flat group, else a line break.
+const SOFT: usize = 4;
+// Always a line break, and one with an empty line. All groups around break.
+const HARD: usize = 5;
+const BLANK: usize = 6;
+// A comma unless the group is flat.
+const BROKEN_COMMA: usize = 7;
+// A comment for the end of the line, with a space before it.
+const SUFFIX: usize = 8;
+const GROUP: usize = 9;
+// One more level of indentation for the line breaks inside.
+const NEST: usize = 10;
+const END: usize = 11;
+
+struct Printer {
+    lexed: Tokens,
+    // The source, then comments whose text is not that of the source.
+    text: Vec<u8>,
+    doc: Vec<usize>,
+    // Open groups and nests: the entry, shifted, and whether it must break.
+    open: Vec<usize>,
+    fault: Vec<u8>,
+    // The next token and the next comment to print.
+    pos: usize,
+    next: usize,
+    // The end in the source of what was printed last.
+    cursor: usize,
+    after_text: bool,
+    // An inline comment was printed, so the next token needs a space.
+    pending: bool,
+    // The next token starts an element, so a blank line before it is kept.
+    boundary: bool,
+}
+
+fn cell(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+fn fail(o: &mut Printer, a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if o.fault.len() > 0 { return; }
+    put(&mut o.fault, &a);
+    put(&mut o.fault, &b);
+    put(&mut o.fault, &c);
+}
+
+// ---- Building the layout ---------------------------------------------------
+
+fn has_newline(text: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i] == 10 { return true; }
+        i += 1;
+    }
+    false
+}
+
+// The innermost open entry must break. `close` tells the ones around it.
+fn force(o: &mut Printer) {
+    let top = o.open.len() - 1;
+    o.open[top] = o.open[top] | 1;
+}
+
+fn emit(o: &mut Printer, what: usize, value: usize) uses alloc {
+    cell(&mut o.doc, what);
+    cell(&mut o.doc, value);
+    if what == HARD || what == BLANK { force(&mut o); }
+    if what == WORD && has_newline(&o.text[value & 4294967295..value >> 32]) { force(&mut o); }
+    if what <= BLANK {
+        o.after_text = what == WORD || what == COMMA;
+        o.pending = false;
+    }
+}
+
+fn open(o: &mut Printer, what: usize) uses alloc {
+    let at = o.doc.len();
+    emit(&mut o, what, 0);
+    cell(&mut o.open, at << 1);
+}
+
+fn close(o: &mut Printer) uses alloc {
+    let top = o.open.len() - 1;
+    let entry = vec_remove(&mut o.open, top);
+    emit(&mut o, END, 0);
+    if entry & 1 == 0 { return; }
+    o.doc[(entry >> 1) + 1] = 1;
+    if top > 0 { force(&mut o); }
+}
+
+fn space(o: &mut Printer) uses alloc {
+    emit(&mut o, SPACE, 0);
+}
+
+fn line(o: &mut Printer) uses alloc {
+    emit(&mut o, LINE, 0);
+}
+
+fn hard(o: &mut Printer) uses alloc {
+    emit(&mut o, HARD, 0);
+}
+
+fn hard_or_blank(o: &mut Printer, blank: bool) uses alloc {
+    if blank { emit(&mut o, BLANK, 0); } else { emit(&mut o, HARD, 0); }
+}
+
+// ---- Comments --------------------------------------------------------------
+
+// The range of comment k as it is printed: a line comment without white space
+// at its end, a block comment with LF line ends.
+fn comment(o: &mut Printer, k: usize) -> usize uses alloc {
+    let lo = syn_lex::comment_lo(&o.lexed, k);
+    let hi = syn_lex::comment_hi(&o.lexed, k);
+    if syn_lex::comment_kind(&o.lexed, k) != syn_lex::BLOCK_COMMENT { return syn_ast::pack(lo, trimmed(&o.text, lo, hi)); }
+    let mut returns = false;
+    for i in lo..hi { if o.text[i] == 13 { returns = true; } }
+    if !returns { return syn_ast::pack(lo, hi); }
+    let from = o.text.len();
+    let mut i = lo;
+    while i < hi {
+        let c = [o.text[i]];
+        let mut drop = false;
+        if c[0] == 13 && i + 1 < hi { drop = o.text[i + 1] == 10; }
+        if !drop { put(&mut o.text, &c); }
+        i += 1;
+    }
+    syn_ast::pack(from, o.text.len())
+}
+
+// The end of text[lo..hi] without the white space that ends it.
+fn trimmed(text: &[u8], lo: usize, hi: usize) -> usize {
+    let mut end = hi;
+    while end > lo {
+        let mut start = end - 1;
+        while start > lo && text[start] >= 128 && text[start] < 192 { start -= 1; }
+        if !syn_unicode::white_space(syn_lex::scalar_value(&text, start)) { return end; }
+        end = start;
+    }
+    end
+}
+
+fn last(o: &Printer) -> usize {
+    syn_lex::count(&o.lexed) - 1
+}
+
+fn next_kind(o: &Printer) -> usize {
+    syn_lex::kind(&o.lexed, o.pos)
+}
+
+fn has_comment(o: &Printer) -> bool {
+    if o.next >= syn_lex::comment_count(&o.lexed) { return false; }
+    syn_lex::comment_lo(&o.lexed, o.next) < syn_lex::lo(&o.lexed, o.pos)
+}
+
+// Whether the source has at least `n` line ends between two places.
+fn newlines(o: &Printer, from: usize, to: usize, n: usize) -> bool {
+    let mut found = 0usize;
+    let mut i = from;
+    while i < to {
+        if o.text[i] == 10 {
+            found += 1;
+            if found == n { return true; }
+        }
+        i += 1;
+    }
+    false
+}
+
+// The comments before the next token on lines of their own. `before_token`:
+// a line break follows the last one, else the caller decides.
+fn leading(o: &mut Printer, before_token: bool) uses alloc {
+    let mut printed = false;
+    while has_comment(&o) {
+        let k = o.next;
+        let lo = syn_lex::comment_lo(&o.lexed, k);
+        let hi = syn_lex::comment_hi(&o.lexed, k);
+        let text = comment(&mut o, k);
+        let kept = (o.boundary || printed) && newlines(&o, o.cursor, lo, 2);
+        hard_or_blank(&mut o, kept);
+        emit(&mut o, WORD, text);
+        o.cursor = hi;
+        o.next += 1;
+        printed = true;
+    }
+    if printed && before_token {
+        let kept = o.boundary && newlines(&o, o.cursor, syn_lex::lo(&o.lexed, o.pos), 2);
+        hard_or_blank(&mut o, kept);
+    }
+}
+
+// The comments on the line of the token just printed. A line comment waits
+// for the end of the output line, a block comment stays where it is.
+fn trailing(o: &mut Printer) uses alloc {
+    while has_comment(&o) {
+        let lo = syn_lex::comment_lo(&o.lexed, o.next);
+        if newlines(&o, o.cursor, lo, 1) { return; }
+        let k = o.next;
+        let text = comment(&mut o, k);
+        o.cursor = syn_lex::comment_hi(&o.lexed, k);
+        o.next += 1;
+        if syn_lex::comment_kind(&o.lexed, k) != syn_lex::BLOCK_COMMENT {
+            emit(&mut o, SUFFIX, text);
+            return;
+        }
+        let mut opener = false;
+        if o.pos > 0 {
+            let before = syn_lex::kind(&o.lexed, o.pos - 1);
+            opener = before == syn_lex::P_LPAREN || before == syn_lex::P_LBRACKET;
+        }
+        if !opener { space(&mut o); }
+        emit(&mut o, WORD, text);
+        o.pending = true;
+    }
+}
+
+// Comments before a closing bracket or the end of the file. The caller prints
+// the line break after them.
+fn dangling(o: &mut Printer, after_element: bool) uses alloc {
+    if !has_comment(&o) { return; }
+    o.boundary = after_element;
+    leading(&mut o, false);
+    o.boundary = false;
+}
+
+// The break between two elements.
+fn between(o: &mut Printer) uses alloc {
+    let mut next = syn_lex::lo(&o.lexed, o.pos);
+    if has_comment(&o) { next = syn_lex::comment_lo(&o.lexed, o.next); }
+    let kept = newlines(&o, o.cursor, next, 2);
+    hard_or_blank(&mut o, kept);
+    o.boundary = true;
+}
+
+// Before element i of a sequence with one element on each line.
+fn element(o: &mut Printer, i: usize) uses alloc {
+    if i == 0 { hard(&mut o); } else { between(&mut o); }
+}
+
+// ---- Tokens ----------------------------------------------------------------
+
+fn no_space_before(k: usize) -> bool {
+    k == syn_lex::P_COMMA || k == syn_lex::P_SEMI || k == syn_lex::P_RPAREN || k == syn_lex::P_RBRACKET
+        || k == syn_lex::P_DOT || k == syn_lex::P_COLON
+}
+
+// Print the next token of the source with its comments. `right` says whether
+// it is the one that the tree calls for.
+fn print(o: &mut Printer, right: bool) uses alloc {
+    if o.pos >= last(&o) {
+        fail(&mut o, b"the source has no more tokens", b"", b"");
+        return;
+    }
+    let lo = syn_lex::lo(&o.lexed, o.pos);
+    let hi = syn_lex::hi(&o.lexed, o.pos);
+    if !right {
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text, &o.text[lo..hi]);
+        fail(&mut o, b"token `", &text, b"` is not the one that the tree has next");
+    }
+    if o.pending && o.after_text && !no_space_before(next_kind(&o)) { space(&mut o); }
+    emit(&mut o, WORD, syn_ast::pack(lo, hi));
+    o.cursor = hi;
+    o.pos += 1;
+    o.boundary = false;
+    trailing(&mut o);
+}
+
+// The next token has kind k.
+fn tok(o: &mut Printer, k: usize) uses alloc {
+    leading(&mut o, true);
+    let right = next_kind(&o) == k;
+    print(&mut o, right);
+}
+
+// A keyword and a space.
+fn lead(o: &mut Printer, k: usize) uses alloc {
+    tok(&mut o, k);
+    space(&mut o);
+}
+
+// ` k `
+fn spaced(o: &mut Printer, k: usize) uses alloc {
+    space(&mut o);
+    tok(&mut o, k);
+    space(&mut o);
+}
+
+// A comma of the source that the layout prints only when it breaks.
+fn skip_comma(o: &mut Printer) uses alloc {
+    leading(&mut o, true);
+    if next_kind(&o) != syn_lex::P_COMMA {
+        fail(&mut o, b"expected a trailing comma", b"", b"");
+        return;
+    }
+    o.cursor = syn_lex::hi(&o.lexed, o.pos);
+    o.pos += 1;
+    trailing(&mut o);
+}
+
+fn spelled(o: &Printer, text: &[u8]) -> bool {
+    let lo = syn_lex::lo(&o.lexed, o.pos);
+    if syn_lex::hi(&o.lexed, o.pos) - lo != text.len() { return false; }
+    let mut i = 0usize;
+    while i < text.len() {
+        if o.text[lo + i] != text[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The next token has this spelling.
+fn word(o: &mut Printer, text: &[u8]) uses alloc {
+    leading(&mut o, true);
+    let right = spelled(&o, &text);
+    print(&mut o, right);
+}
+
+// The next token is the IDENT n.
+fn name(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    word(&mut o, &a.texts[syn_ast::name(&a, n)]);
+}
+
+// The next token is where the packed span says.
+fn token_at(o: &mut Printer, place: usize) uses alloc {
+    leading(&mut o, true);
+    let right = syn_ast::pack(syn_lex::lo(&o.lexed, o.pos), syn_lex::hi(&o.lexed, o.pos)) == place;
+    print(&mut o, right);
+}
+
+fn token_of(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    token_at(&mut o, get(&a, n, 1));
+}
+
+// Open a group that starts at the next token. Comments on lines before that
+// token go first, so that they do not break the group.
+fn group(o: &mut Printer) uses alloc {
+    leading(&mut o, true);
+    open(&mut o, GROUP);
+}
+
+// ---- Lists -----------------------------------------------------------------
+
+// A list between brackets, with commas: on one line if it fits, else one
+// element on each line. `trailing_comma`: the language allows one. `first` is
+// an element before the list, the receiver of a function, or 0.
+fn list(o: &mut Printer, a: &Ast, left: usize, right: usize, first: usize, all: usize, trailing_comma: bool) uses alloc {
+    tok(&mut o, left);
+    if first == 0 && all == 0 {
+        if has_comment(&o) {
+            open(&mut o, NEST);
+            dangling(&mut o, false);
+            close(&mut o);
+            hard(&mut o);
+        }
+        tok(&mut o, right);
+        return;
+    }
+    open(&mut o, GROUP);
+    open(&mut o, NEST);
+    emit(&mut o, SOFT, 0);
+    if first > 0 { node(&mut o, &a, first); }
+    for i in 0usize..len(&a, all) {
+        if i > 0 || first > 0 {
+            tok(&mut o, syn_lex::P_COMMA);
+            line(&mut o);
+        }
+        node(&mut o, &a, item(&a, all, i));
+    }
+    if trailing_comma {
+        emit(&mut o, BROKEN_COMMA, 0);
+        if next_kind(&o) == syn_lex::P_COMMA { skip_comma(&mut o); }
+    }
+    dangling(&mut o, true);
+    close(&mut o);
+    emit(&mut o, SOFT, 0);
+    close(&mut o);
+    tok(&mut o, right);
+}
+
+fn arguments(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    list(&mut o, &a, syn_lex::P_LPAREN, syn_lex::P_RPAREN, 0, all, true);
+}
+
+// The same without a trailing comma.
+fn short_arguments(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    list(&mut o, &a, syn_lex::P_LPAREN, syn_lex::P_RPAREN, 0, all, false);
+}
+
+fn angles(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    list(&mut o, &a, syn_lex::P_LT, syn_lex::P_GT, 0, all, true);
+}
+
+// The comma after an element of a list that always breaks.
+fn vertical_comma(o: &mut Printer, final_one: bool) uses alloc {
+    if !final_one || next_kind(&o) == syn_lex::P_COMMA { tok(&mut o, syn_lex::P_COMMA); } else { emit(&mut o, COMMA, 0); }
+}
+
+// Print `{}` for an empty body without comments. False if there is a body.
+fn empty_braces(o: &mut Printer, nothing: bool) -> bool uses alloc {
+    tok(&mut o, syn_lex::P_LBRACE);
+    if !nothing || has_comment(&o) { return false; }
+    tok(&mut o, syn_lex::P_RBRACE);
+    true
+}
+
+fn end_braces(o: &mut Printer, filled: bool) uses alloc {
+    dangling(&mut o, filled);
+    close(&mut o);
+    hard(&mut o);
+    tok(&mut o, syn_lex::P_RBRACE);
+}
+
+// Braces around one element on each line, with commas or without.
+fn vertical(o: &mut Printer, a: &Ast, all: usize, commas: bool) uses alloc {
+    if empty_braces(&mut o, all == 0) { return; }
+    open(&mut o, NEST);
+    let n = len(&a, all);
+    for i in 0usize..n {
+        element(&mut o, i);
+        node(&mut o, &a, item(&a, all, i));
+        if commas { vertical_comma(&mut o, i + 1 == n); }
+    }
+    end_braces(&mut o, n > 0);
+}
+
+// Braces around a list that goes on one line if it fits. With `rest` it ends
+// in `..`, followed by the expression `base` of a struct literal if not 0.
+fn brace_list(o: &mut Printer, a: &Ast, all: usize, rest: bool, base: usize) uses alloc {
+    if empty_braces(&mut o, all == 0 && !rest) { return; }
+    open(&mut o, GROUP);
+    open(&mut o, NEST);
+    line(&mut o);
+    for i in 0usize..len(&a, all) {
+        if i > 0 {
+            tok(&mut o, syn_lex::P_COMMA);
+            line(&mut o);
+        }
+        node(&mut o, &a, item(&a, all, i));
+    }
+    if rest {
+        if all > 0 {
+            tok(&mut o, syn_lex::P_COMMA);
+            line(&mut o);
+        }
+        tok(&mut o, syn_lex::P_DOT_DOT);
+        if base > 0 { expression(&mut o, &a, base); }
+        else if next_kind(&o) == syn_lex::P_COMMA { skip_comma(&mut o); }
+    } else if all > 0 {
+        emit(&mut o, BROKEN_COMMA, 0);
+        if next_kind(&o) == syn_lex::P_COMMA { skip_comma(&mut o); }
+    }
+    dangling(&mut o, all > 0 || rest);
+    close(&mut o);
+    line(&mut o);
+    close(&mut o);
+    tok(&mut o, syn_lex::P_RBRACE);
+}
+
+// Any node that can be an element of a list.
+fn node(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::IDENT { name(&mut o, &a, n); }
+    else if k == syn_ast::PATH { path(&mut o, &a, n); }
+    else if k >= syn_ast::PAT_WILDCARD { pattern(&mut o, &a, n); }
+    else if k >= syn_ast::INT { expression(&mut o, &a, n); }
+    else if k >= syn_ast::BLOCK { if k == syn_ast::BLOCK { expression(&mut o, &a, n); } else { statement(&mut o, &a, n); } }
+    else if k >= syn_ast::TY_BOOL { type_node(&mut o, &a, n); }
+    else if k >= syn_ast::FN_ITEM { item_node(&mut o, &a, n); }
+    else { part(&mut o, &a, n, k); }
+}
+
+// ---- Items -----------------------------------------------------------------
+
+// `name: type`
+fn typed(o: &mut Printer, a: &Ast, ident: usize, t: usize) uses alloc {
+    name(&mut o, &a, ident);
+    annotation(&mut o, &a, t);
+}
+
+// `: type`, if there is one.
+fn annotation(o: &mut Printer, a: &Ast, t: usize) uses alloc {
+    if t == 0 { return; }
+    lead(&mut o, syn_lex::P_COLON);
+    node(&mut o, &a, t);
+}
+
+// ` -> type`, if there is one.
+fn returned(o: &mut Printer, a: &Ast, t: usize) uses alloc {
+    if t == 0 { return; }
+    spaced(&mut o, syn_lex::P_ARROW);
+    node(&mut o, &a, t);
+}
+
+fn part(o: &mut Printer, a: &Ast, n: usize, k: usize) uses alloc {
+    if k == syn_ast::PARAM {
+        if get(&a, n, syn_ast::PARAM_GHOST) > 0 { lead(&mut o, syn_lex::KW_GHOST); }
+        typed(&mut o, &a, get(&a, n, syn_ast::PARAM_NAME), get(&a, n, syn_ast::PARAM_TYPE));
+    } else if k == syn_ast::FIELD_DECL {
+        if get(&a, n, syn_ast::FIELD_DECL_PUB) > 0 { lead(&mut o, syn_lex::KW_PUB); }
+        typed(&mut o, &a, get(&a, n, syn_ast::FIELD_DECL_NAME), get(&a, n, syn_ast::FIELD_DECL_TYPE));
+    } else if k == syn_ast::SELF_PARAM {
+        let how = get(&a, n, syn_ast::SELF_PARAM_MODE);
+        if how != syn_ast::SELF_BY_VALUE { tok(&mut o, syn_lex::P_AND); }
+        if how == syn_ast::SELF_BY_MUT { lead(&mut o, syn_lex::KW_MUT); }
+        tok(&mut o, syn_lex::KW_SELF_VALUE);
+    } else if k == syn_ast::TYPE_PARAM {
+        name(&mut o, &a, get(&a, n, syn_ast::TYPE_PARAM_NAME));
+        bounds(&mut o, &a, get(&a, n, syn_ast::TYPE_PARAM_BOUNDS));
+    } else if k == syn_ast::CONST_PARAM {
+        lead(&mut o, syn_lex::KW_CONST);
+        name(&mut o, &a, get(&a, n, syn_ast::CONST_PARAM_NAME));
+        lead(&mut o, syn_lex::P_COLON);
+        tok(&mut o, syn_lex::KW_USIZE);
+    } else if k == syn_ast::VARIANT {
+        name(&mut o, &a, get(&a, n, syn_ast::VARIANT_NAME));
+        let shape = get(&a, n, syn_ast::VARIANT_SHAPE);
+        let payload = get(&a, n, syn_ast::VARIANT_FIELDS);
+        if shape == syn_ast::SHAPE_TUPLE { arguments(&mut o, &a, payload); }
+        if shape == syn_ast::SHAPE_NAMED {
+            space(&mut o);
+            brace_list(&mut o, &a, payload, false, 0);
+        }
+    } else if k == syn_ast::EXAMPLE_ARG {
+        expression(&mut o, &a, get(&a, n, syn_ast::EXAMPLE_ARG_BEFORE));
+        let after = get(&a, n, syn_ast::EXAMPLE_ARG_AFTER);
+        if after > 0 {
+            spaced(&mut o, syn_lex::P_FAT_ARROW);
+            expression(&mut o, &a, after);
+        }
+    } else {
+        assert k == syn_ast::TRAIT_REF;
+        trait_ref(&mut o, &a, n);
+    }
+}
+
+fn trait_ref(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    path(&mut o, &a, get(&a, n, syn_ast::TRAIT_REF_PATH));
+    generic_args(&mut o, &a, get(&a, n, syn_ast::TRAIT_REF_ARGS));
+}
+
+// `: A + B`, if there are bounds.
+fn bounds(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    if all == 0 { return; }
+    lead(&mut o, syn_lex::P_COLON);
+    for i in 0usize..len(&a, all) {
+        if i > 0 { spaced(&mut o, syn_lex::P_PLUS); }
+        let b = item(&a, all, i);
+        if kind(&a, b) == syn_ast::TRAIT_REF {
+            trait_ref(&mut o, &a, b);
+        } else {
+            let which = get(&a, b, syn_ast::FN_BOUND_TRAIT);
+            if which == syn_ast::CLOSURE_FN { word(&mut o, b"Fn"); }
+            else if which == syn_ast::CLOSURE_FN_MUT { word(&mut o, b"FnMut"); }
+            else { word(&mut o, b"FnOnce"); }
+            short_arguments(&mut o, &a, get(&a, b, syn_ast::FN_BOUND_PARAMS));
+            returned(&mut o, &a, get(&a, b, syn_ast::FN_BOUND_RET));
+        }
+    }
+}
+
+fn generics(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if n > 0 { angles(&mut o, &a, get(&a, n, syn_ast::GENERICS_PARAMS)); }
+}
+
+fn generic_args(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if n > 0 { angles(&mut o, &a, get(&a, n, syn_ast::GENERIC_ARGS_LIST)); }
+}
+
+fn attributes(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    for i in 0usize..len(&a, all) {
+        let attr = item(&a, all, i);
+        tok(&mut o, syn_lex::P_HASH);
+        tok(&mut o, syn_lex::P_LBRACKET);
+        name(&mut o, &a, get(&a, attr, syn_ast::ATTR_NAME));
+        let cases = get(&a, attr, syn_ast::ATTR_CASES);
+        if cases > 0 { short_arguments(&mut o, &a, cases); }
+        let args = get(&a, attr, syn_ast::ATTR_ARGS);
+        if args > 0 { short_arguments(&mut o, &a, args); }
+        tok(&mut o, syn_lex::P_RBRACKET);
+        hard(&mut o);
+    }
+}
+
+// Expressions separated by commas in a clause.
+fn row(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    for i in 0usize..len(&a, all) {
+        if i > 0 { lead(&mut o, syn_lex::P_COMMA); }
+        node(&mut o, &a, item(&a, all, i));
+    }
+}
+
+fn clauses(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    if all == 0 { return; }
+    open(&mut o, NEST);
+    for i in 0usize..len(&a, all) {
+        let c = item(&a, all, i);
+        let k = kind(&a, c);
+        hard(&mut o);
+        if k == syn_ast::DECREASES {
+            lead(&mut o, syn_lex::KW_DECREASES);
+            row(&mut o, &a, get(&a, c, syn_ast::CLAUSE_LIST));
+        } else if k == syn_ast::USES {
+            lead(&mut o, syn_lex::KW_USES);
+            row(&mut o, &a, get(&a, c, syn_ast::CLAUSE_LIST));
+        } else if k == syn_ast::WRITES {
+            word(&mut o, b"writes");
+            space(&mut o);
+            name(&mut o, &a, get(&a, c, syn_ast::WRITES_BUFFER));
+            tok(&mut o, syn_lex::P_LBRACKET);
+            expression(&mut o, &a, get(&a, c, syn_ast::WRITES_LO));
+            tok(&mut o, syn_lex::P_DOT_DOT);
+            expression(&mut o, &a, get(&a, c, syn_ast::WRITES_HI));
+            tok(&mut o, syn_lex::P_RBRACKET);
+        } else {
+            if k == syn_ast::REQUIRES { lead(&mut o, syn_lex::KW_REQUIRES); }
+            else if k == syn_ast::ENSURES { lead(&mut o, syn_lex::KW_ENSURES); }
+            else { lead(&mut o, syn_lex::KW_INVARIANT); }
+            expression(&mut o, &a, get(&a, c, syn_ast::CLAUSE_EXPR));
+        }
+    }
+    close(&mut o);
+}
+
+// Clauses, then the block on a line of its own if there were any.
+fn body(o: &mut Printer, a: &Ast, contract: usize, n: usize) uses alloc {
+    clauses(&mut o, &a, contract);
+    if contract == 0 { space(&mut o); } else { hard(&mut o); }
+    if kind(&a, n) == syn_ast::PROOF_BLOCK { proof_block(&mut o, &a, n); }
+    else if kind(&a, n) == syn_ast::BLOCK { body_block(&mut o, &a, n); }
+    else { fail(&mut o, b"a body is not a block", b"", b""); }
+}
+
+fn function(o: &mut Printer, a: &Ast, n: usize, k: usize) uses alloc {
+    if k == syn_ast::FN_ITEM {
+        if get(&a, n, syn_ast::FN_CONST) > 0 { lead(&mut o, syn_lex::KW_CONST); }
+        if get(&a, n, syn_ast::FN_PARTIAL) > 0 { lead(&mut o, syn_lex::KW_PARTIAL); }
+        lead(&mut o, syn_lex::KW_FN);
+    } else if k == syn_ast::SPEC_FN_ITEM {
+        lead(&mut o, syn_lex::KW_SPEC);
+        lead(&mut o, syn_lex::KW_FN);
+    } else if k == syn_ast::LEMMA_ITEM {
+        lead(&mut o, syn_lex::KW_LEMMA);
+    } else {
+        lead(&mut o, syn_lex::KW_AXIOM);
+    }
+    name(&mut o, &a, get(&a, n, syn_ast::ITEM_NAME));
+    generics(&mut o, &a, get(&a, n, syn_ast::ITEM_GENERICS));
+    list(&mut o, &a, syn_lex::P_LPAREN, syn_lex::P_RPAREN, get(&a, n, syn_ast::FN_SELF), get(&a, n, syn_ast::FN_PARAMS), true);
+    returned(&mut o, &a, get(&a, n, syn_ast::FN_RET));
+    let contract = get(&a, n, syn_ast::FN_CLAUSES);
+    let b = get(&a, n, syn_ast::FN_BODY);
+    if b > 0 { body(&mut o, &a, contract, b); return; }
+    clauses(&mut o, &a, contract);
+    tok(&mut o, syn_lex::P_SEMI);
+}
+
+fn struct_node(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    lead(&mut o, syn_lex::KW_STRUCT);
+    name(&mut o, &a, get(&a, n, syn_ast::ITEM_NAME));
+    generics(&mut o, &a, get(&a, n, syn_ast::ITEM_GENERICS));
+    let tuple = get(&a, n, syn_ast::STRUCT_TUPLE);
+    if tuple > 0 {
+        arguments(&mut o, &a, tuple);
+        tok(&mut o, syn_lex::P_SEMI);
+        return;
+    }
+    space(&mut o);
+    vertical(&mut o, &a, get(&a, n, syn_ast::STRUCT_FIELDS), true);
+    let predicate = get(&a, n, syn_ast::STRUCT_PREDICATE);
+    if predicate == 0 { return; }
+    space(&mut o);
+    open(&mut o, GROUP);
+    lead(&mut o, syn_lex::KW_INVARIANT);
+    tok(&mut o, syn_lex::P_OR);
+    name(&mut o, &a, get(&a, predicate, syn_ast::STRUCT_INVARIANT_BINDER));
+    tok(&mut o, syn_lex::P_OR);
+    open(&mut o, NEST);
+    line(&mut o);
+    expression(&mut o, &a, get(&a, predicate, syn_ast::STRUCT_INVARIANT_PRED));
+    close(&mut o);
+    close(&mut o);
+}
+
+fn use_node(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    lead(&mut o, syn_lex::KW_USE);
+    prefix(&mut o, &a, get(&a, n, syn_ast::USE_MODULE));
+    let names = get(&a, n, syn_ast::USE_NAMES);
+    let braces = get(&a, n, syn_ast::USE_GROUP);
+    if braces == 0 {
+        name(&mut o, &a, item(&a, names, 0));
+    } else {
+        // A note on an imported name stays beside that name, even when the
+        // whole group would fit on one line.
+        let mut noted = o.next < syn_lex::comment_count(&o.lexed);
+        if noted { noted = syn_lex::comment_lo(&o.lexed, o.next) < syn_ast::hi(&a, braces); }
+        if noted { vertical(&mut o, &a, names, true); }
+        else { list(&mut o, &a, syn_lex::P_LBRACE, syn_lex::P_RBRACE, 0, names, true); }
+    }
+    tok(&mut o, syn_lex::P_SEMI);
+}
+
+fn sample(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    lead(&mut o, syn_lex::KW_EXAMPLE);
+    path(&mut o, &a, get(&a, n, syn_ast::EXAMPLE_CALLEE));
+    arguments(&mut o, &a, get(&a, n, syn_ast::EXAMPLE_ARGS));
+    let outcome = get(&a, n, syn_ast::EXAMPLE_RESULT);
+    if outcome > 0 {
+        space(&mut o);
+        token_of(&mut o, &a, outcome);
+        space(&mut o);
+        expression(&mut o, &a, get(&a, outcome, syn_ast::EXAMPLE_OUTCOME_VALUE));
+    }
+    tok(&mut o, syn_lex::P_SEMI);
+}
+
+fn item_node(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    attributes(&mut o, &a, get(&a, n, syn_ast::ITEM_ATTRS));
+    if get(&a, n, syn_ast::ITEM_PUB) > 0 { lead(&mut o, syn_lex::KW_PUB); }
+    if k <= syn_ast::AXIOM_ITEM { function(&mut o, &a, n, k); return; }
+    if k == syn_ast::STRUCT_ITEM { struct_node(&mut o, &a, n); return; }
+    if k == syn_ast::USE_ITEM { use_node(&mut o, &a, n); return; }
+    if k == syn_ast::EXAMPLE_ITEM { sample(&mut o, &a, n); return; }
+    if k == syn_ast::IMPL_ITEM {
+        tok(&mut o, syn_lex::KW_IMPL);
+        generics(&mut o, &a, get(&a, n, syn_ast::ITEM_GENERICS));
+        space(&mut o);
+        let of = get(&a, n, syn_ast::IMPL_TRAIT);
+        if of > 0 {
+            trait_ref(&mut o, &a, of);
+            spaced(&mut o, syn_lex::KW_FOR);
+        }
+        node(&mut o, &a, get(&a, n, syn_ast::IMPL_TYPE));
+        space(&mut o);
+        vertical(&mut o, &a, get(&a, n, syn_ast::IMPL_ITEMS), false);
+        return;
+    }
+    if k == syn_ast::MOD_ITEM { lead(&mut o, syn_lex::KW_MOD); }
+    if k == syn_ast::ENUM_ITEM { lead(&mut o, syn_lex::KW_ENUM); }
+    if k == syn_ast::TRAIT_ITEM { lead(&mut o, syn_lex::KW_TRAIT); }
+    if k == syn_ast::TYPE_ITEM { lead(&mut o, syn_lex::KW_TYPE); }
+    if k == syn_ast::CONST_ITEM { lead(&mut o, syn_lex::KW_CONST); }
+    name(&mut o, &a, get(&a, n, syn_ast::ITEM_NAME));
+    generics(&mut o, &a, get(&a, n, syn_ast::ITEM_GENERICS));
+    if k == syn_ast::ENUM_ITEM {
+        space(&mut o);
+        vertical(&mut o, &a, get(&a, n, syn_ast::ENUM_VARIANTS), true);
+        return;
+    }
+    if k == syn_ast::TRAIT_ITEM {
+        bounds(&mut o, &a, get(&a, n, syn_ast::TRAIT_BOUNDS));
+        space(&mut o);
+        vertical(&mut o, &a, get(&a, n, syn_ast::TRAIT_ITEMS), false);
+        return;
+    }
+    if k == syn_ast::TYPE_ITEM {
+        spaced(&mut o, syn_lex::P_EQ);
+        node(&mut o, &a, get(&a, n, syn_ast::ALIAS_TYPE));
+        let predicate = get(&a, n, syn_ast::ALIAS_WHERE);
+        if predicate > 0 {
+            spaced(&mut o, syn_lex::KW_WHERE);
+            expression(&mut o, &a, predicate);
+        }
+        clauses(&mut o, &a, get(&a, n, syn_ast::ALIAS_CLAUSES));
+    }
+    if k == syn_ast::CONST_ITEM {
+        annotation(&mut o, &a, get(&a, n, syn_ast::CONST_TYPE));
+        spaced(&mut o, syn_lex::P_EQ);
+        expression(&mut o, &a, get(&a, n, syn_ast::CONST_VALUE));
+    }
+    tok(&mut o, syn_lex::P_SEMI);
+}
+
+// ---- Names and types -------------------------------------------------------
+
+// `module::` or `std::module::`
+fn prefix(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let text = syn_codes::text_of(&a, syn_ast::name(&a, n));
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] == 58 {
+            if from < i {
+                word(&mut o, &text[from..i]);
+                tok(&mut o, syn_lex::P_COLON_COLON);
+            }
+            from = i + 1;
+        }
+    }
+    word(&mut o, &text[from..text.len()]);
+    tok(&mut o, syn_lex::P_COLON_COLON);
+}
+
+fn path(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let module = get(&a, n, syn_ast::PATH_PREFIX);
+    if module > 0 { prefix(&mut o, &a, module); }
+    name(&mut o, &a, get(&a, n, syn_ast::PATH_NAME));
+}
+
+fn unit(o: &mut Printer) uses alloc {
+    tok(&mut o, syn_lex::P_LPAREN);
+    tok(&mut o, syn_lex::P_RPAREN);
+}
+
+// `&` or `&mut `
+fn borrow(o: &mut Printer, changes: bool) uses alloc {
+    tok(&mut o, syn_lex::P_AND);
+    if changes { lead(&mut o, syn_lex::KW_MUT); }
+}
+
+fn type_node(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::TY_UNIT {
+        unit(&mut o);
+    } else if k == syn_ast::TY_ARRAY {
+        tok(&mut o, syn_lex::P_LBRACKET);
+        node(&mut o, &a, get(&a, n, syn_ast::TY_ELEMENT));
+        lead(&mut o, syn_lex::P_SEMI);
+        expression(&mut o, &a, get(&a, n, syn_ast::TY_ARRAY_LEN));
+        tok(&mut o, syn_lex::P_RBRACKET);
+    } else if k == syn_ast::TY_REF || k == syn_ast::TY_SLICE {
+        borrow(&mut o, get(&a, n, syn_ast::TY_MUTABLE) > 0);
+        if k == syn_ast::TY_SLICE { tok(&mut o, syn_lex::P_LBRACKET); }
+        node(&mut o, &a, get(&a, n, syn_ast::TY_ELEMENT));
+        if k == syn_ast::TY_SLICE { tok(&mut o, syn_lex::P_RBRACKET); }
+    } else if k == syn_ast::TY_OPTION || k == syn_ast::TY_SEQ {
+        if k == syn_ast::TY_OPTION { tok(&mut o, syn_lex::KW_OPTION); } else { tok(&mut o, syn_lex::KW_SEQ); }
+        tok(&mut o, syn_lex::P_LT);
+        node(&mut o, &a, get(&a, n, syn_ast::TY_ELEMENT));
+        tok(&mut o, syn_lex::P_GT);
+    } else if k == syn_ast::TY_TUPLE {
+        arguments(&mut o, &a, get(&a, n, syn_ast::TY_TUPLE_ELEMENTS));
+    } else if k == syn_ast::TY_INSTANCE {
+        path(&mut o, &a, get(&a, n, syn_ast::TY_INSTANCE_PATH));
+        generic_args(&mut o, &a, get(&a, n, syn_ast::TY_INSTANCE_ARGS));
+    } else if k == syn_ast::TY_FN {
+        if get(&a, n, syn_ast::TY_FN_PARTIAL) > 0 { lead(&mut o, syn_lex::KW_PARTIAL); }
+        tok(&mut o, syn_lex::KW_FN);
+        arguments(&mut o, &a, get(&a, n, syn_ast::TY_FN_PARAMS));
+        returned(&mut o, &a, get(&a, n, syn_ast::TY_FN_RET));
+    } else if k == syn_ast::FN_TYPE_PARAM {
+        let known = get(&a, n, syn_ast::FN_TYPE_PARAM_NAME);
+        let t = get(&a, n, syn_ast::FN_TYPE_PARAM_TYPE);
+        if known > 0 { typed(&mut o, &a, known, t); } else { node(&mut o, &a, t); }
+    } else {
+        // The others are one word.
+        token_of(&mut o, &a, n);
+    }
+}
+
+// ---- Blocks and statements -------------------------------------------------
+
+fn block_contents(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let all = get(&a, n, syn_ast::BLOCK_STATEMENTS);
+    let count = len(&a, all);
+    for i in 0usize..count {
+        element(&mut o, i);
+        statement(&mut o, &a, item(&a, all, i));
+    }
+    let value = get(&a, n, syn_ast::BLOCK_TAIL);
+    if value > 0 {
+        element(&mut o, count);
+        expression(&mut o, &a, value);
+    }
+    dangling(&mut o, count > 0 || value > 0);
+}
+
+fn is_empty(a: &Ast, n: usize) -> bool {
+    get(&a, n, syn_ast::BLOCK_STATEMENTS) == 0 && get(&a, n, syn_ast::BLOCK_TAIL) == 0
+}
+
+// The body of a function or loop: always one statement on each line.
+fn body_block(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if empty_braces(&mut o, is_empty(&a, n)) { return; }
+    open(&mut o, NEST);
+    block_contents(&mut o, &a, n);
+    close(&mut o);
+    hard(&mut o);
+    tok(&mut o, syn_lex::P_RBRACE);
+}
+
+// A block inside an expression. The group around it decides: without
+// statements it is `{ value }` on one line when that fits.
+fn inline_block(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if empty_braces(&mut o, is_empty(&a, n)) { return; }
+    open(&mut o, NEST);
+    let value = get(&a, n, syn_ast::BLOCK_TAIL);
+    if get(&a, n, syn_ast::BLOCK_STATEMENTS) > 0 {
+        block_contents(&mut o, &a, n);
+    } else {
+        if value > 0 {
+            line(&mut o);
+            expression(&mut o, &a, value);
+        }
+        dangling(&mut o, value > 0);
+    }
+    close(&mut o);
+    line(&mut o);
+    tok(&mut o, syn_lex::P_RBRACE);
+}
+
+fn label(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if n == 0 { return; }
+    token_of(&mut o, &a, n);
+    lead(&mut o, syn_lex::P_COLON);
+}
+
+// `let pattern = ` of `if let` and `while let`.
+fn let_condition(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if n == 0 { return; }
+    lead(&mut o, syn_lex::KW_LET);
+    pattern(&mut o, &a, n);
+    spaced(&mut o, syn_lex::P_EQ);
+}
+
+fn loop_node(o: &mut Printer, a: &Ast, n: usize, k: usize) uses alloc {
+    if k == syn_ast::WHILE && get(&a, n, syn_ast::WHILE_UNROLL) > 0 {
+        tok(&mut o, syn_lex::P_HASH);
+        tok(&mut o, syn_lex::P_LBRACKET);
+        word(&mut o, b"unroll");
+        tok(&mut o, syn_lex::P_RBRACKET);
+        hard(&mut o);
+    }
+    label(&mut o, &a, get(&a, n, syn_ast::LOOP_LABEL));
+    if k == syn_ast::LOOP { tok(&mut o, syn_lex::KW_LOOP); }
+    if k == syn_ast::WHILE {
+        lead(&mut o, syn_lex::KW_WHILE);
+        let_condition(&mut o, &a, get(&a, n, syn_ast::WHILE_PATTERN));
+        expression(&mut o, &a, get(&a, n, syn_ast::WHILE_COND));
+    }
+    if k == syn_ast::FOR {
+        lead(&mut o, syn_lex::KW_FOR);
+        let names = get(&a, n, syn_ast::FOR_PATTERN);
+        if kind(&a, names) == syn_ast::FOR_NAMES { short_arguments(&mut o, &a, get(&a, names, syn_ast::FOR_NAMES_LIST)); }
+        else { node(&mut o, &a, names); }
+        spaced(&mut o, syn_lex::KW_IN);
+        iterated(&mut o, &a, get(&a, n, syn_ast::FOR_ITER));
+    }
+    body(&mut o, &a, get(&a, n, syn_ast::LOOP_CLAUSES), get(&a, n, syn_ast::LOOP_BODY));
+}
+
+fn iterated(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::RANGE_ITER {
+        expression(&mut o, &a, get(&a, n, syn_ast::RANGE_ITER_LO));
+        if get(&a, n, syn_ast::RANGE_ITER_INCLUSIVE) > 0 { tok(&mut o, syn_lex::P_DOT_DOT_EQ); } else { tok(&mut o, syn_lex::P_DOT_DOT); }
+        expression(&mut o, &a, get(&a, n, syn_ast::RANGE_ITER_HI));
+    } else if k == syn_ast::BORROW_ITER {
+        borrow(&mut o, get(&a, n, syn_ast::BORROW_ITER_MUTABLE) > 0);
+        expression(&mut o, &a, get(&a, n, syn_ast::BORROW_ITER_PLACE));
+    } else {
+        expression(&mut o, &a, n);
+    }
+}
+
+// A statement, or a step of a proof block.
+fn statement(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k <= syn_ast::PROOF_LET {
+        if k == syn_ast::GHOST_LET { lead(&mut o, syn_lex::KW_GHOST); }
+        lead(&mut o, syn_lex::KW_LET);
+        if get(&a, n, syn_ast::LET_MUT) > 0 { lead(&mut o, syn_lex::KW_MUT); }
+        typed(&mut o, &a, get(&a, n, syn_ast::LET_NAME), get(&a, n, syn_ast::LET_TYPE));
+        spaced(&mut o, syn_lex::P_EQ);
+        expression(&mut o, &a, get(&a, n, syn_ast::LET_VALUE));
+    } else if k == syn_ast::LET_PATTERN {
+        lead(&mut o, syn_lex::KW_LET);
+        pattern(&mut o, &a, get(&a, n, syn_ast::LET_PATTERN_PATTERN));
+        annotation(&mut o, &a, get(&a, n, syn_ast::LET_PATTERN_TYPE));
+        spaced(&mut o, syn_lex::P_EQ);
+        expression(&mut o, &a, get(&a, n, syn_ast::LET_PATTERN_VALUE));
+        let other = get(&a, n, syn_ast::LET_PATTERN_ELSE);
+        if other > 0 {
+            spaced(&mut o, syn_lex::KW_ELSE);
+            body_block(&mut o, &a, other);
+        }
+    } else if k == syn_ast::ASSIGN {
+        expression(&mut o, &a, get(&a, n, syn_ast::ASSIGN_PLACE));
+        spaced(&mut o, syn_lex::assignment(get(&a, n, syn_ast::ASSIGN_OP)));
+        expression(&mut o, &a, get(&a, n, syn_ast::ASSIGN_VALUE));
+    } else if k == syn_ast::EXPR_STATEMENT {
+        expression(&mut o, &a, get(&a, n, syn_ast::EXPR_STATEMENT_EXPR));
+        if get(&a, n, syn_ast::EXPR_STATEMENT_SEMI) == 0 { return; }
+    } else if k == syn_ast::WHILE || k == syn_ast::LOOP || k == syn_ast::FOR {
+        loop_node(&mut o, &a, n, k);
+        return;
+    } else if k == syn_ast::BREAK || k == syn_ast::CONTINUE {
+        if k == syn_ast::BREAK { tok(&mut o, syn_lex::KW_BREAK); } else { tok(&mut o, syn_lex::KW_CONTINUE); }
+        let target = get(&a, n, syn_ast::JUMP_LABEL);
+        if target > 0 {
+            space(&mut o);
+            token_of(&mut o, &a, target);
+        }
+    } else if k == syn_ast::RETURN {
+        tok(&mut o, syn_lex::KW_RETURN);
+        let value = get(&a, n, syn_ast::RETURN_VALUE);
+        if value > 0 {
+            space(&mut o);
+            expression(&mut o, &a, value);
+        }
+    } else if k == syn_ast::ASSERT {
+        lead(&mut o, syn_lex::KW_ASSERT);
+        expression(&mut o, &a, get(&a, n, syn_ast::ASSERT_EXPR));
+        hint(&mut o, &a, get(&a, n, syn_ast::ASSERT_HINT));
+    } else if k == syn_ast::ASSUME {
+        lead(&mut o, syn_lex::KW_ASSUME);
+        expression(&mut o, &a, get(&a, n, syn_ast::ASSUME_EXPR));
+    } else if k == syn_ast::PROOF_STATEMENT {
+        lead(&mut o, syn_lex::KW_PROOF);
+        proof_block(&mut o, &a, get(&a, n, syn_ast::PROOF_STATEMENT_BLOCK));
+        return;
+    } else if k == syn_ast::PROOF_CALL {
+        path(&mut o, &a, get(&a, n, syn_ast::PROOF_CALL_CALLEE));
+        arguments(&mut o, &a, get(&a, n, syn_ast::PROOF_CALL_ARGS));
+    } else {
+        if k == syn_ast::PROOF_IF { proof_if(&mut o, &a, n); } else { proof_match(&mut o, &a, n); }
+        return;
+    }
+    tok(&mut o, syn_lex::P_SEMI);
+}
+
+fn hint(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if n == 0 { return; }
+    spaced(&mut o, syn_lex::KW_BY);
+    if kind(&a, n) == syn_ast::PROOF_BLOCK {
+        proof_block(&mut o, &a, n);
+    } else if kind(&a, n) == syn_ast::HINT_UNFOLD {
+        word(&mut o, b"unfold");
+        short_arguments(&mut o, &a, get(&a, n, syn_ast::HINT_UNFOLD_PATHS));
+    } else {
+        token_of(&mut o, &a, n);
+    }
+}
+
+fn proof_block(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    vertical(&mut o, &a, get(&a, n, syn_ast::PROOF_BLOCK_STEPS), false);
+}
+
+fn proof_if(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    lead(&mut o, syn_lex::KW_IF);
+    expression(&mut o, &a, get(&a, n, syn_ast::PROOF_IF_COND));
+    space(&mut o);
+    proof_block(&mut o, &a, get(&a, n, syn_ast::PROOF_IF_THEN));
+    let other = get(&a, n, syn_ast::PROOF_IF_ELSE);
+    if other == 0 { return; }
+    spaced(&mut o, syn_lex::KW_ELSE);
+    if kind(&a, other) == syn_ast::PROOF_IF { proof_if(&mut o, &a, other); } else { proof_block(&mut o, &a, other); }
+}
+
+fn proof_match(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    lead(&mut o, syn_lex::KW_MATCH);
+    expression(&mut o, &a, get(&a, n, syn_ast::PROOF_MATCH_VALUE));
+    space(&mut o);
+    arms(&mut o, &a, get(&a, n, syn_ast::PROOF_MATCH_ARMS));
+}
+
+fn arms(o: &mut Printer, a: &Ast, all: usize) uses alloc {
+    if empty_braces(&mut o, all == 0) { return; }
+    open(&mut o, NEST);
+    let count = len(&a, all);
+    for i in 0usize..count {
+        let arm = item(&a, all, i);
+        let value = get(&a, arm, syn_ast::ARM_BODY);
+        element(&mut o, i);
+        pattern(&mut o, &a, get(&a, arm, syn_ast::ARM_PATTERN));
+        spaced(&mut o, syn_lex::P_FAT_ARROW);
+        let block = kind(&a, value) == syn_ast::BLOCK || kind(&a, value) == syn_ast::PROOF_BLOCK;
+        if kind(&a, value) == syn_ast::PROOF_BLOCK { proof_block(&mut o, &a, value); } else { expression(&mut o, &a, value); }
+        if !block { vertical_comma(&mut o, i + 1 == count); }
+        else if get(&a, arm, syn_ast::ARM_COMMA) > 0 { tok(&mut o, syn_lex::P_COMMA); }
+    }
+    end_braces(&mut o, count > 0);
+}
+
+// ---- Patterns --------------------------------------------------------------
+
+fn signed(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if get(&a, n, syn_ast::PAT_INT_NEGATIVE) > 0 { tok(&mut o, syn_lex::P_MINUS); }
+    token_of(&mut o, &a, get(&a, n, syn_ast::PAT_INT_LITERAL));
+}
+
+fn pattern(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::IDENT {
+        name(&mut o, &a, n);
+    } else if k == syn_ast::PAT_SOME {
+        tok(&mut o, syn_lex::KW_SOME);
+        tok(&mut o, syn_lex::P_LPAREN);
+        pattern(&mut o, &a, get(&a, n, syn_ast::PAT_SOME_PAYLOAD));
+        tok(&mut o, syn_lex::P_RPAREN);
+    } else if k == syn_ast::PAT_VARIANT {
+        prefix(&mut o, &a, get(&a, n, syn_ast::PAT_VARIANT_ENUM));
+        name(&mut o, &a, get(&a, n, syn_ast::PAT_VARIANT_NAME));
+    } else if k == syn_ast::PAT_INT {
+        signed(&mut o, &a, n);
+    } else if k == syn_ast::PAT_BINDING {
+        if get(&a, n, syn_ast::PAT_BINDING_MUT) > 0 { lead(&mut o, syn_lex::KW_MUT); }
+        name(&mut o, &a, get(&a, n, syn_ast::PAT_BINDING_NAME));
+    } else if k == syn_ast::PAT_TUPLE_STRUCT {
+        path(&mut o, &a, get(&a, n, syn_ast::PAT_PATH));
+        arguments(&mut o, &a, get(&a, n, syn_ast::PAT_FIELDS));
+    } else if k == syn_ast::PAT_STRUCT {
+        path(&mut o, &a, get(&a, n, syn_ast::PAT_PATH));
+        space(&mut o);
+        brace_list(&mut o, &a, get(&a, n, syn_ast::PAT_FIELDS), get(&a, n, syn_ast::PAT_REST) > 0, 0);
+    } else if k == syn_ast::FIELD_PATTERN {
+        name(&mut o, &a, get(&a, n, syn_ast::FIELD_PATTERN_NAME));
+        let inner = get(&a, n, syn_ast::FIELD_PATTERN_PATTERN);
+        if inner > 0 {
+            lead(&mut o, syn_lex::P_COLON);
+            pattern(&mut o, &a, inner);
+        }
+    } else if k == syn_ast::PAT_TUPLE {
+        arguments(&mut o, &a, get(&a, n, syn_ast::PAT_LIST));
+    } else if k == syn_ast::PAT_OR {
+        let all = get(&a, n, syn_ast::PAT_LIST);
+        for i in 0usize..len(&a, all) {
+            if i > 0 { spaced(&mut o, syn_lex::P_OR); }
+            pattern(&mut o, &a, item(&a, all, i));
+        }
+    } else if k == syn_ast::PAT_RANGE {
+        signed(&mut o, &a, get(&a, n, syn_ast::PAT_RANGE_LO));
+        tok(&mut o, syn_lex::P_DOT_DOT_EQ);
+        signed(&mut o, &a, get(&a, n, syn_ast::PAT_RANGE_HI));
+    } else {
+        // `_`, `None`, `true` and `false`.
+        token_of(&mut o, &a, n);
+    }
+}
+
+// ---- Expressions -----------------------------------------------------------
+
+// `word(value)` and the parentheses alone.
+fn wrapped(o: &mut Printer, a: &Ast, value: usize) uses alloc {
+    tok(&mut o, syn_lex::P_LPAREN);
+    expression(&mut o, &a, value);
+    tok(&mut o, syn_lex::P_RPAREN);
+}
+
+fn if_chain(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    lead(&mut o, syn_lex::KW_IF);
+    let_condition(&mut o, &a, get(&a, n, syn_ast::IF_PATTERN));
+    expression(&mut o, &a, get(&a, n, syn_ast::IF_COND));
+    space(&mut o);
+    inline_block(&mut o, &a, get(&a, n, syn_ast::IF_THEN));
+    let other = get(&a, n, syn_ast::IF_ELSE);
+    if other == 0 { return; }
+    spaced(&mut o, syn_lex::KW_ELSE);
+    if kind(&a, other) == syn_ast::IF { if_chain(&mut o, &a, other); } else { inline_block(&mut o, &a, other); }
+}
+
+// The operands and operators of a run of operators of one level, in the order
+// of the source.
+fn flatten(a: &Ast, n: usize, level: usize, operands: &mut Vec<usize>, tokens: &mut Vec<usize>) uses alloc {
+    if kind(&a, n) != syn_ast::BINARY { cell(&mut operands, n); return; }
+    let op = get(&a, n, syn_ast::BINARY_OP);
+    if syn_ast::op_level(op) != level { cell(&mut operands, n); return; }
+    let left = get(&a, n, syn_ast::BINARY_LEFT);
+    let right = get(&a, n, syn_ast::BINARY_RIGHT);
+    // `==>` groups to the right. `<==>` and comparisons do not group.
+    let single = op == syn_ast::OP_IFF || syn_ast::is_comparison(op);
+    if single || op == syn_ast::OP_IMPLIES { cell(&mut operands, left); } else { flatten(&a, left, level, &mut operands, &mut tokens); }
+    cell(&mut tokens, syn_lex::operator(op));
+    if op == syn_ast::OP_IMPLIES { flatten(&a, right, level, &mut operands, &mut tokens); } else { cell(&mut operands, right); }
+}
+
+// A run of operators, broken before the operators when it does not fit.
+fn operators(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let mut operands: Vec<usize> = vec_new();
+    let mut tokens: Vec<usize> = vec_new();
+    if kind(&a, n) == syn_ast::CHAIN {
+        cell(&mut operands, get(&a, n, syn_ast::CHAIN_FIRST));
+        let links = get(&a, n, syn_ast::CHAIN_LINKS);
+        for i in 0usize..len(&a, links) {
+            let l = item(&a, links, i);
+            cell(&mut tokens, syn_lex::operator(get(&a, l, syn_ast::CHAIN_LINK_OP)));
+            cell(&mut operands, get(&a, l, syn_ast::CHAIN_LINK_OPERAND));
+        }
+    } else {
+        flatten(&a, n, syn_ast::op_level(get(&a, n, syn_ast::BINARY_OP)), &mut operands, &mut tokens);
+    }
+    group(&mut o);
+    expression(&mut o, &a, operands[0]);
+    open(&mut o, NEST);
+    for i in 0usize..tokens.len() {
+        line(&mut o);
+        lead(&mut o, tokens[i]);
+        expression(&mut o, &a, operands[i + 1]);
+    }
+    close(&mut o);
+    close(&mut o);
+}
+
+fn quantifier(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    group(&mut o);
+    if get(&a, n, syn_ast::QUANT_EXISTS) > 0 { lead(&mut o, syn_lex::KW_EXISTS); } else { lead(&mut o, syn_lex::KW_FORALL); }
+    tok(&mut o, syn_lex::P_OR);
+    row(&mut o, &a, get(&a, n, syn_ast::QUANT_BINDERS));
+    tok(&mut o, syn_lex::P_OR);
+    open(&mut o, NEST);
+    line(&mut o);
+    expression(&mut o, &a, get(&a, n, syn_ast::QUANT_BODY));
+    close(&mut o);
+    close(&mut o);
+}
+
+fn closure(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if get(&a, n, syn_ast::CLOSURE_MOVE) > 0 { lead(&mut o, syn_lex::KW_MOVE); }
+    let params = get(&a, n, syn_ast::CLOSURE_PARAMS);
+    if params == 0 && next_kind(&o) == syn_lex::P_OR_OR {
+        tok(&mut o, syn_lex::P_OR_OR);
+    } else {
+        tok(&mut o, syn_lex::P_OR);
+        row(&mut o, &a, params);
+        tok(&mut o, syn_lex::P_OR);
+    }
+    let ret = get(&a, n, syn_ast::CLOSURE_RET);
+    let value = get(&a, n, syn_ast::CLOSURE_BODY);
+    if ret > 0 {
+        returned(&mut o, &a, ret);
+        body(&mut o, &a, get(&a, n, syn_ast::CLOSURE_CLAUSES), value);
+    } else {
+        space(&mut o);
+        expression(&mut o, &a, value);
+    }
+}
+
+fn index(o: &mut Printer, a: &Ast, lo: usize, range: bool, hi: usize) uses alloc {
+    tok(&mut o, syn_lex::P_LBRACKET);
+    if lo > 0 { expression(&mut o, &a, lo); }
+    if range { tok(&mut o, syn_lex::P_DOT_DOT); }
+    if hi > 0 { expression(&mut o, &a, hi); }
+    tok(&mut o, syn_lex::P_RBRACKET);
+}
+
+// `.name(one, two)` of a sequence. `two` may be absent.
+fn sequence_call(o: &mut Printer, a: &Ast, text: &[u8], one: usize, two: usize) uses alloc {
+    tok(&mut o, syn_lex::P_DOT);
+    word(&mut o, &text);
+    tok(&mut o, syn_lex::P_LPAREN);
+    open(&mut o, GROUP);
+    open(&mut o, NEST);
+    emit(&mut o, SOFT, 0);
+    expression(&mut o, &a, one);
+    if two > 0 {
+        tok(&mut o, syn_lex::P_COMMA);
+        line(&mut o);
+        expression(&mut o, &a, two);
+    }
+    dangling(&mut o, true);
+    close(&mut o);
+    emit(&mut o, SOFT, 0);
+    close(&mut o);
+    tok(&mut o, syn_lex::P_RPAREN);
+}
+
+// What follows its base: fields, indices, calls and postfix operators.
+fn selection(o: &mut Printer, a: &Ast, n: usize, k: usize) uses alloc {
+    expression(&mut o, &a, get(&a, n, syn_ast::BASE));
+    if k == syn_ast::FIELD {
+        tok(&mut o, syn_lex::P_DOT);
+        name(&mut o, &a, get(&a, n, syn_ast::FIELD_NAME));
+    } else if k == syn_ast::TUPLE_FIELD {
+        tok(&mut o, syn_lex::P_DOT);
+        token_at(&mut o, get(&a, n, syn_ast::TUPLE_FIELD_AT));
+    } else if k == syn_ast::INDEX {
+        index(&mut o, &a, get(&a, n, syn_ast::INDEX_VALUE), false, 0);
+    } else if k == syn_ast::SUBSLICE {
+        index(&mut o, &a, get(&a, n, syn_ast::SUBSLICE_LO), true, get(&a, n, syn_ast::SUBSLICE_HI));
+    } else if k == syn_ast::LEN {
+        tok(&mut o, syn_lex::P_DOT);
+        word(&mut o, b"len");
+        unit(&mut o);
+    } else if k == syn_ast::TRY {
+        tok(&mut o, syn_lex::P_QUESTION);
+    } else if k == syn_ast::VIEW {
+        tok(&mut o, syn_lex::P_AT);
+    } else if k == syn_ast::METHOD_CALL {
+        tok(&mut o, syn_lex::P_DOT);
+        name(&mut o, &a, get(&a, n, syn_ast::METHOD_NAME));
+        turbofish(&mut o, &a, get(&a, n, syn_ast::METHOD_GENERICS));
+        arguments(&mut o, &a, get(&a, n, syn_ast::METHOD_ARGS));
+    } else if k == syn_ast::SEQ_UPDATE {
+        sequence_call(&mut o, &a, b"update", get(&a, n, syn_ast::SEQ_UPDATE_INDEX), get(&a, n, syn_ast::SEQ_UPDATE_VALUE));
+    } else if k == syn_ast::SEQ_SUBRANGE {
+        sequence_call(&mut o, &a, b"subrange", get(&a, n, syn_ast::SEQ_SUBRANGE_LO), get(&a, n, syn_ast::SEQ_SUBRANGE_HI));
+    } else if k == syn_ast::SEQ_PUSH {
+        sequence_call(&mut o, &a, b"push", get(&a, n, syn_ast::SEQ_OTHER), 0);
+    } else {
+        sequence_call(&mut o, &a, b"concat", get(&a, n, syn_ast::SEQ_OTHER), 0);
+    }
+}
+
+fn is_selection(k: usize) -> bool {
+    k == syn_ast::LEN || k == syn_ast::TRY || k == syn_ast::VIEW || k >= syn_ast::FIELD && k <= syn_ast::METHOD_CALL
+}
+
+fn turbofish(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    if n == 0 { return; }
+    tok(&mut o, syn_lex::P_COLON_COLON);
+    generic_args(&mut o, &a, n);
+}
+
+// An expression, or a part of one that stands in a list.
+fn expression(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    let k = kind(&a, n);
+    if k == syn_ast::PATH {
+        path(&mut o, &a, n);
+    } else if k == syn_ast::BINARY || k == syn_ast::CHAIN {
+        operators(&mut o, &a, n);
+    } else if is_selection(k) {
+        selection(&mut o, &a, n, k);
+    } else if k == syn_ast::CALL {
+        path(&mut o, &a, get(&a, n, syn_ast::CALL_CALLEE));
+        turbofish(&mut o, &a, get(&a, n, syn_ast::CALL_GENERICS));
+        arguments(&mut o, &a, get(&a, n, syn_ast::CALL_ARGS));
+    } else if k == syn_ast::ARG {
+        let how = get(&a, n, syn_ast::ARG_BORROW);
+        if how != syn_ast::BORROW_NONE { borrow(&mut o, how == syn_ast::BORROW_MUT); }
+        expression(&mut o, &a, get(&a, n, syn_ast::ARG_EXPR));
+    } else if k == syn_ast::PAREN {
+        wrapped(&mut o, &a, get(&a, n, syn_ast::OPERAND));
+    } else if k == syn_ast::SOME {
+        tok(&mut o, syn_lex::KW_SOME);
+        wrapped(&mut o, &a, get(&a, n, syn_ast::OPERAND));
+    } else if k == syn_ast::OLD {
+        tok(&mut o, syn_lex::KW_OLD);
+        wrapped(&mut o, &a, get(&a, n, syn_ast::OPERAND));
+    } else if k == syn_ast::DEREF {
+        tok(&mut o, syn_lex::P_STAR);
+        expression(&mut o, &a, get(&a, n, syn_ast::OPERAND));
+    } else if k == syn_ast::UNARY {
+        if get(&a, n, syn_ast::UNARY_NOT) > 0 { tok(&mut o, syn_lex::P_BANG); } else { tok(&mut o, syn_lex::P_MINUS); }
+        expression(&mut o, &a, get(&a, n, syn_ast::UNARY_OPERAND));
+    } else if k == syn_ast::CAST {
+        expression(&mut o, &a, get(&a, n, syn_ast::CAST_EXPR));
+        if get(&a, n, syn_ast::CAST_WRAP) > 0 { spaced(&mut o, syn_lex::P_AS_WRAP); } else { spaced(&mut o, syn_lex::KW_AS); }
+        node(&mut o, &a, get(&a, n, syn_ast::CAST_TYPE));
+    } else if k == syn_ast::IF {
+        group(&mut o);
+        if_chain(&mut o, &a, n);
+        close(&mut o);
+    } else if k == syn_ast::BLOCK {
+        group(&mut o);
+        inline_block(&mut o, &a, n);
+        close(&mut o);
+    } else if k == syn_ast::MATCH {
+        lead(&mut o, syn_lex::KW_MATCH);
+        expression(&mut o, &a, get(&a, n, syn_ast::MATCH_VALUE));
+        space(&mut o);
+        arms(&mut o, &a, get(&a, n, syn_ast::MATCH_ARMS));
+    } else if k == syn_ast::STRUCT_LIT {
+        path(&mut o, &a, get(&a, n, syn_ast::STRUCT_LIT_PATH));
+        space(&mut o);
+        let base = get(&a, n, syn_ast::STRUCT_LIT_BASE);
+        brace_list(&mut o, &a, get(&a, n, syn_ast::STRUCT_LIT_FIELDS), base > 0, base);
+    } else if k == syn_ast::FIELD_INIT {
+        name(&mut o, &a, get(&a, n, syn_ast::FIELD_INIT_NAME));
+        lead(&mut o, syn_lex::P_COLON);
+        expression(&mut o, &a, get(&a, n, syn_ast::FIELD_INIT_VALUE));
+    } else if k == syn_ast::ARRAY {
+        list(&mut o, &a, syn_lex::P_LBRACKET, syn_lex::P_RBRACKET, 0, get(&a, n, syn_ast::ARRAY_ELEMENTS), true);
+    } else if k == syn_ast::REPEAT {
+        tok(&mut o, syn_lex::P_LBRACKET);
+        expression(&mut o, &a, get(&a, n, syn_ast::REPEAT_ELEMENT));
+        lead(&mut o, syn_lex::P_SEMI);
+        expression(&mut o, &a, get(&a, n, syn_ast::REPEAT_LEN));
+        tok(&mut o, syn_lex::P_RBRACKET);
+    } else if k == syn_ast::TUPLE {
+        arguments(&mut o, &a, get(&a, n, syn_ast::TUPLE_ELEMENTS));
+    } else if k == syn_ast::UNIT {
+        unit(&mut o);
+    } else if k == syn_ast::INT_BOUND {
+        tok(&mut o, syn_lex::int_keyword(get(&a, n, syn_ast::INT_BOUND_TYPE)));
+        tok(&mut o, syn_lex::P_COLON_COLON);
+        if get(&a, n, syn_ast::INT_BOUND_MAX) > 0 { word(&mut o, b"MAX"); } else { word(&mut o, b"MIN"); }
+    } else if k == syn_ast::SEQ_EMPTY {
+        tok(&mut o, syn_lex::KW_SEQ);
+        tok(&mut o, syn_lex::P_COLON_COLON);
+        word(&mut o, b"empty");
+        unit(&mut o);
+    } else if k == syn_ast::QUANT {
+        quantifier(&mut o, &a, n);
+    } else if k == syn_ast::TYPED_BINDER {
+        typed(&mut o, &a, get(&a, n, syn_ast::BINDER_NAME), get(&a, n, syn_ast::BINDER_TYPE));
+    } else if k == syn_ast::RANGE_BINDER {
+        name(&mut o, &a, get(&a, n, syn_ast::BINDER_NAME));
+        spaced(&mut o, syn_lex::KW_IN);
+        expression(&mut o, &a, get(&a, n, syn_ast::BINDER_LO));
+        tok(&mut o, syn_lex::P_DOT_DOT);
+        expression(&mut o, &a, get(&a, n, syn_ast::BINDER_HI));
+    } else if k == syn_ast::CLOSURE {
+        closure(&mut o, &a, n);
+    } else if k == syn_ast::CLOSURE_PARAM {
+        typed(&mut o, &a, get(&a, n, syn_ast::CLOSURE_PARAM_NAME), get(&a, n, syn_ast::CLOSURE_PARAM_TYPE));
+    } else {
+        // Literals and words.
+        token_of(&mut o, &a, n);
+    }
+}
+
+// ---- Rendering -------------------------------------------------------------
+
+struct Page { out: Vec<u8>, column: usize, held: Vec<usize> }
+
+fn pop_byte(page: &mut Page) {
+    let last = page.out.len() - 1;
+    let _ = vec_remove(&mut page.out, last);
+}
+
+fn flush(page: &mut Page, text: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while i < page.held.len() {
+        let range = page.held[i];
+        put(&mut page.out, b" ");
+        put(&mut page.out, &text[range & 4294967295..range >> 32]);
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        let _ = vec_remove(&mut page.held, i);
+    }
+}
+
+// End the line and indent the next. Line breaks in a row collapse: at most
+// one empty line, and none at the start.
+fn newline(page: &mut Page, text: &[u8], indent: usize, blank: bool) uses alloc {
+    flush(&mut page, &text);
+    let mut n = page.out.len();
+    while n > 0 && (page.out[n - 1] == 32 || page.out[n - 1] == 9) {
+        pop_byte(&mut page);
+        n -= 1;
+    }
+    page.column = 0;
+    if n == 0 { return; }
+    let mut have = 0usize;
+    if page.out[n - 1] == 10 { have = 1; }
+    if have == 1 && n > 1 && page.out[n - 2] == 10 { have = 2; }
+    if have == 0 { put(&mut page.out, b"\n"); }
+    if have < 2 && blank { put(&mut page.out, b"\n"); }
+    for i in 0usize..indent { put(&mut page.out, b" "); }
+    page.column = indent;
+}
+
+// Columns up to the first line end of text[lo..hi], and whether there is one.
+// Counting stops above `limit`.
+#[derive(Copy)]
+struct Extent { columns: usize, ends: bool }
+
+fn extent(text: &[u8], lo: usize, hi: usize, limit: usize) -> Extent {
+    let mut columns = 0usize;
+    let mut i = lo;
+    while i < hi && columns <= limit {
+        let c = text[i];
+        if c == 10 { return Extent { columns: columns, ends: true }; }
+        // Continuation bytes take no column.
+        if c < 128 || c > 191 { columns += 1; }
+        i += 1;
+    }
+    Extent { columns: columns, ends: false }
+}
+
+// Whether the group whose first entry is at `start`, printed flat, and what
+// follows it up to the next possible line break fit in `room` columns. `frames`
+// are the entries open around it, with 1 for the flat ones.
+fn fits(o: &Printer, frames: &[usize], start: usize, room: usize) -> bool {
+    let mut used = 0usize;
+    let mut flat = true;
+    let mut inside = 1usize;
+    let mut level = frames.len();
+    let mut i = start;
+    while used <= room {
+        if i >= o.doc.len() { return true; }
+        let what = o.doc[i];
+        let value = o.doc[i + 1];
+        if what == WORD {
+            let e = extent(&o.text, value & 4294967295, value >> 32, room - used);
+            used += e.columns;
+            if e.ends { return used <= room; }
+        } else if what == SPACE || what == COMMA {
+            used += 1;
+        } else if what == LINE && flat {
+            used += 1;
+        } else if what >= LINE && what <= BLANK {
+            if !(what == SOFT && flat) { return true; }
+        } else if what == BROKEN_COMMA {
+            if !flat { used += 1; }
+        } else if what == GROUP || what == NEST {
+            // A flat entry has no group inside that must break.
+            inside += 1;
+        } else if what == END {
+            if inside > 0 { inside -= 1; } else { level -= 1; }
+            if inside == 0 && level > 0 { flat = frames[level - 1] & 1 == 1; }
+        }
+        i += 2;
+    }
+    false
+}
+
+fn render(o: &Printer) -> Vec<u8> uses alloc {
+    let mut page = Page { out: vec_new(), column: 0, held: vec_new() };
+    // For each open entry its indentation, shifted, and whether it is flat.
+    let mut frames: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < o.doc.len() {
+        let what = o.doc[i];
+        let value = o.doc[i + 1];
+        let top = if frames.len() > 0 { frames[frames.len() - 1] } else { 0usize };
+        let flat = top & 1 == 1;
+        if what == WORD {
+            let mut from = value & 4294967295;
+            let to = value >> 32;
+            put(&mut page.out, &o.text[from..to]);
+            let mut e = extent(&o.text, from, to, to);
+            while e.ends {
+                while o.text[from] != 10 { from += 1; }
+                from += 1;
+                page.column = 0;
+                e = extent(&o.text, from, to, to);
+            }
+            page.column += e.columns;
+        } else if what == SPACE || what == LINE && flat {
+            put(&mut page.out, b" ");
+            page.column += 1;
+        } else if what == COMMA || what == BROKEN_COMMA {
+            if what == COMMA || !flat {
+                put(&mut page.out, b",");
+                page.column += 1;
+            }
+        } else if what == SOFT && flat {
+            // Nothing.
+        } else if what <= BLANK {
+            newline(&mut page, &o.text, top >> 1, what == BLANK);
+        } else if what == SUFFIX {
+            cell(&mut page.held, value);
+        } else if what == NEST {
+            cell(&mut frames, top + 2 * INDENT);
+        } else if what == GROUP {
+            let mut one_line = flat;
+            if !flat && value == 0 {
+                let room = if page.column < WIDTH { WIDTH - page.column } else { 0usize };
+                one_line = fits(&o, &frames, i + 2, room);
+            }
+            let mode = if one_line { 1usize } else { 0usize };
+            cell(&mut frames, top >> 1 << 1 | mode);
+        } else {
+            let depth = frames.len() - 1;
+            let _ = vec_remove(&mut frames, depth);
+        }
+        i += 2;
+    }
+    flush(&mut page, &o.text);
+    finished(&page)
+}
+
+// The page without white space at its end, and one line end if it is not empty.
+fn finished(page: &Page) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let end = trimmed(&page.out, 0, page.out.len());
+    put(&mut out, &page.out[0..end]);
+    if end > 0 { put(&mut out, b"\n"); }
+    out
+}
+
+// ---- The check of the result -----------------------------------------------
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// A place in a sequence of tokens: the token, and the byte in it for one that
+// counts as several.
+#[derive(Copy)]
+struct Place { token: usize, byte: usize }
+
+fn is_split(k: usize) -> bool {
+    k == syn_lex::P_SHR || k == syn_lex::P_GE || k == syn_lex::P_SHR_ASSIGN || k == syn_lex::P_OR_OR
+}
+
+// Skip a comma right before a closing bracket.
+fn settle(t: &Tokens, at: Place) -> Place {
+    let mut i = at.token;
+    if syn_lex::kind(&t, i) != syn_lex::P_COMMA { return at; }
+    while syn_lex::kind(&t, i) == syn_lex::P_COMMA {
+        let k = syn_lex::kind(&t, i + 1);
+        let closes = k == syn_lex::P_RPAREN || k == syn_lex::P_RBRACKET || k == syn_lex::P_RBRACE || k == syn_lex::P_GT
+            || k != syn_lex::P_OR_OR && is_split(k);
+        if !closes { return Place { token: i, byte: 0 }; }
+        i += 1;
+    }
+    Place { token: i, byte: 0 }
+}
+
+// The bytes that this place stands for, packed.
+fn piece(t: &Tokens, at: Place) -> usize {
+    let lo = syn_lex::lo(&t, at.token);
+    if is_split(syn_lex::kind(&t, at.token)) { return syn_ast::pack(lo + at.byte, lo + at.byte + 1); }
+    syn_ast::pack(lo, syn_lex::hi(&t, at.token))
+}
+
+fn advance(t: &Tokens, at: Place) -> Place {
+    let size = syn_lex::hi(&t, at.token) - syn_lex::lo(&t, at.token);
+    if is_split(syn_lex::kind(&t, at.token)) && at.byte + 1 < size { return Place { token: at.token, byte: at.byte + 1 }; }
+    Place { token: at.token + 1, byte: 0 }
+}
+
+// Whether two texts have the same tokens. `>>`, `>=`, `>>=` and `||` count as
+// single characters, because some of them close type arguments or stand for the
+// two bars of a closure. A comma before a closing bracket does not count.
+fn same_tokens(a: &Tokens, x: &[u8], b: &Tokens, y: &[u8]) -> bool {
+    let mut i = settle(&a, Place { token: 0, byte: 0 });
+    let mut j = settle(&b, Place { token: 0, byte: 0 });
+    while syn_lex::kind(&a, i.token) != syn_lex::EOF && syn_lex::kind(&b, j.token) != syn_lex::EOF {
+        let p = piece(&a, i);
+        let q = piece(&b, j);
+        if !equal(&x[p & 4294967295..p >> 32], &y[q & 4294967295..q >> 32]) { return false; }
+        i = settle(&a, advance(&a, i));
+        j = settle(&b, advance(&b, j));
+    }
+    syn_lex::kind(&a, i.token) == syn_lex::kind(&b, j.token)
+}
+
+// Whether two trees agree in everything but spans and the comma of an arm.
+fn same_tree(a: &Ast, n: usize, m: usize) -> bool {
+    if n == 0 || m == 0 { return n == m; }
+    let k = kind(&a, n);
+    if kind(&a, m) != k { return false; }
+    let mut i = 0usize;
+    let mut form = syn_ast::layout(k, 0);
+    while form != 0 {
+        let x = get(&a, n, syn_ast::HEADER + i);
+        let y = get(&a, m, syn_ast::HEADER + i);
+        if form == 110 || form == 111 {
+            if !same_tree(&a, x, y) { return false; }
+        } else if form == 108 {
+            if len(&a, x) != len(&a, y) { return false; }
+            for j in 0usize..len(&a, x) { if !same_tree(&a, item(&a, x, j), item(&a, y, j)) { return false; } }
+        } else if form != 115 && x != y {
+            if k != syn_ast::ARM && k != syn_ast::PROOF_ARM { return false; }
+        }
+        i += 1;
+        form = syn_ast::layout(k, i);
+    }
+    true
+}
+
+fn same_comments(o: &mut Printer, other: &mut Printer) -> bool uses alloc {
+    let n = syn_lex::comment_count(&o.lexed);
+    if syn_lex::comment_count(&other.lexed) != n { return false; }
+    for i in 0usize..n {
+        let p = comment(&mut o, i);
+        let q = comment(&mut other, i);
+        if !equal(&o.text[p & 4294967295..p >> 32], &other.text[q & 4294967295..q >> 32]) { return false; }
+    }
+    true
+}
+
+fn printer(p: &Parser, text: &[u8]) -> Printer uses alloc {
+    let lexed = syn_lex::copy(&p.lexed);
+    let mut source: Vec<u8> = vec_new();
+    put(&mut source, &text);
+    let o = Printer {
+        lexed: lexed, text: source, doc: vec_new(), open: vec_new(), fault: vec_new(),
+        pos: 0, next: 0, cursor: 0, after_text: false, pending: false, boundary: true,
+    };
+    o
+}
+
+// Refuse with an error at the start of the file.
+fn internal(p: &mut Parser, file: usize, why: &[u8]) uses alloc {
+    p.diags = diag::diagnostics();
+    syn_codes::report3(&mut p.diags, syn_codes::FORMATTER_INTERNAL, diag::span(file, 0, 0),
+        b"internal formatter error: ", &why, b"; the file was left unchanged");
+}
+
+// Whether `out` is the same program as the tree n of `text`, which `p` has
+// just parsed. If not, `p.diags` says what differs.
+pub fn verify(p: &mut Parser, file: usize, text: &[u8], n: usize, out: &[u8]) -> bool uses alloc {
+    let mut first = printer(&p, &text);
+    let m = syn_parse::parse(&mut p, &out, file, syn_parse::ANY_ROLE);
+    if diag::error_count(&p.diags) > 0 {
+        internal(&mut p, file, b"the formatted text does not parse");
+        return false;
+    }
+    let mut second = printer(&p, &out);
+    if !same_tokens(&first.lexed, &text, &second.lexed, &out) {
+        internal(&mut p, file, b"formatting would change the token sequence");
+        return false;
+    }
+    if !same_tree(&p.tree, n, m) {
+        internal(&mut p, file, b"formatting would change the syntax tree");
+        return false;
+    }
+    if !same_comments(&mut first, &mut second) {
+        internal(&mut p, file, b"formatting would change the comments");
+        return false;
+    }
+    true
+}
+
+fn print_file(o: &mut Printer, a: &Ast, n: usize) uses alloc {
+    // The root is a group that breaks.
+    open(&mut o, GROUP);
+    force(&mut o);
+    let all = get(&a, n, syn_ast::FILE_ITEMS);
+    for i in 0usize..len(&a, all) {
+        if i > 0 { between(&mut o); }
+        item_node(&mut o, &a, item(&a, all, i));
+    }
+    dangling(&mut o, all > 0);
+    if o.pos != last(&o) { fail(&mut o, b"not every token was printed", b"", b""); }
+    close(&mut o);
+    if o.open.len() > 0 { fail(&mut o, b"unbalanced layout groups", b"", b""); }
+}
+
+// The canonical form of a well-formed UTF-8 text, appended to the empty `out`.
+// Formatting it again gives it back. If the text has errors, or in the case of
+// E0199, the result is false and `p.diags` holds the diagnostics. The rules
+// about which item belongs in which file are not checked.
+pub fn format(p: &mut Parser, out: &mut Vec<u8>, text: &[u8], file: usize) -> bool uses alloc {
+    let n = syn_parse::parse(&mut p, &text, file, syn_parse::ANY_ROLE);
+    if diag::error_count(&p.diags) > 0 { return false; }
+    let mut o = printer(&p, &text);
+    print_file(&mut o, &p.tree, n);
+    if o.fault.len() > 0 {
+        internal(&mut p, file, &o.fault);
+        return false;
+    }
+    let done = render(&o);
+    if !verify(&mut p, file, &text, n, &done) { return false; }
+    put(&mut out, &done);
+    true
+}
+
+// ---- Tests of the parts ----------------------------------------------------
+
+#[test]
+fn rendering_collapses_newlines_and_trims() uses alloc {
+    let p = syn_parse::parser();
+    let mut o = printer(&p, b"a  b // c;");
+    open(&mut o, GROUP);
+    emit(&mut o, WORD, syn_ast::pack(0, 3));
+    hard(&mut o);
+    hard(&mut o);
+    emit(&mut o, BLANK, 0);
+    emit(&mut o, BLANK, 0);
+    emit(&mut o, WORD, syn_ast::pack(3, 4));
+    emit(&mut o, SUFFIX, syn_ast::pack(5, 9));
+    emit(&mut o, WORD, syn_ast::pack(9, 10));
+    o.open[0] = o.open[0] | 1;
+    let _ = vec_remove(&mut o.open, 0);
+    emit(&mut o, END, 0);
+    o.doc[1] = 1;
+    let out = render(&o);
+    let same = equal(&out, b"a\n\nb; // c\n");
+    assert same;
+}
+
+#[test]
+fn only_trailing_commas_and_split_closers_are_free() uses alloc {
+    let text = b"a,>>=x || b,>=y, \"\xc3\xa9\", b\">>=\",";
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &text, 1);
+    let mut out: Vec<u8> = vec_new();
+    let mut at = settle(&t, Place { token: 0, byte: 0 });
+    while syn_lex::kind(&t, at.token) != syn_lex::EOF {
+        let range = piece(&t, at);
+        put(&mut out, &text[range & 4294967295..range >> 32]);
+        put(&mut out, b" ");
+        at = settle(&t, advance(&t, at));
+    }
+    let same = equal(&out, b"a > > = x | | b > = y , \"\xc3\xa9\" , b\">>=\" , ");
+    assert same;
+    // A type argument list that is closed by `>>`, and one by `> >`.
+    let joined = b"x: Seq<Seq<int>>= e";
+    let apart = b"x: Seq<Seq<int> > = e";
+    let one = syn_lex::lex(&mut tree, &mut list, &joined, 1);
+    let two = syn_lex::lex(&mut tree, &mut list, &apart, 1);
+    assert same_tokens(&one, &joined, &two, &apart);
+    assert !same_tokens(&one, &joined, &t, &text);
+}

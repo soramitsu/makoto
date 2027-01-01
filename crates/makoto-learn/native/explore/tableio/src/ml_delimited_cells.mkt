@@ -1,0 +1,554 @@
+use ml_buffer::Buffer;
+use ml_delimited::{Field, Stop, field, unquoted, utf8};
+use ml_delimited_look::{Look, Words, look, words};
+use ml_float_bits::from_int;
+use ml_text::{Span, trim};
+use ml_texts::{append, none};
+use ml_vec::push;
+
+pub fn no_rows() -> Tally {
+    Tally {
+        rows: 0,
+        blank: 0,
+        filled: 0,
+        cut: 0,
+        fault: Fault { what: SOUND, position: 0, row: 0, found: 0, expected: 0 },
+    }
+}
+
+fn no_notes() -> Notes {
+    Notes {
+        numbers: 0,
+        large: 0,
+        reals: 0,
+        codes: 0,
+        booleans: 0,
+        words: 0,
+        missing: 0,
+        quoted: 0,
+        invalid: 0,
+        first_number: 0,
+        first_word: 0,
+        renamed: false,
+    }
+}
+
+fn fresh(infer: bool) -> Cells {
+    Cells {
+        guess: if infer { Guess::Unknown } else { Guess::Text },
+        numbers: vec_new(),
+        valid: vec_new(),
+        texts: none(),
+        again: false,
+        notes: no_notes(),
+    }
+}
+
+/// Count a cell of row `row`.
+fn note(n: &mut Notes, seen: Look, quoted: bool, row: usize) {
+    match seen {
+        Look::Missing => {
+            n.missing = n.missing +% 1;
+            if quoted {
+                n.quoted = n.quoted +% 1;
+            }
+        }
+        Look::Boolean(_) => {
+            n.booleans = n.booleans +% 1;
+        }
+        Look::Code => {
+            n.codes = n.codes +% 1;
+            if n.first_word == 0 {
+                n.first_word = row;
+            }
+        }
+        Look::Word => {
+            n.words = n.words +% 1;
+            if n.first_word == 0 {
+                n.first_word = row;
+            }
+        }
+        _ => {
+            n.numbers = n.numbers +% 1;
+            if n.first_number == 0 {
+                n.first_number = row;
+            }
+        }
+    }
+    match seen {
+        Look::Large(_) => {
+            n.large = n.large +% 1;
+        }
+        Look::Real(_) => {
+            n.reals = n.reals +% 1;
+        }
+        _ => {}
+    }
+}
+
+/// Append a number, or a filler when `present` is false.
+fn store(c: &mut Cells, bits: u64, present: bool) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut c.numbers, bits)?;
+    push(&mut c.valid, present)?;
+    Ok(())
+}
+
+/// Append the text of a cell, or an empty one when `present` is false.
+fn store_text(c: &mut Cells, s: &[u8], f: &Field, quote: u8, present: bool) -> Result<(), Error>
+    uses alloc
+    requires f.start <= f.end && f.end <= s.len()
+{
+    push(&mut c.valid, present)?;
+    if !present {
+        return append(&mut c.texts, &s[0..0]);
+    }
+    if !utf8(&s[f.start..f.end]) {
+        c.notes.invalid = c.notes.invalid +% 1;
+    }
+    if !f.doubled {
+        return append(&mut c.texts, &s[f.start..f.end]);
+    }
+    let mut b = Buffer::new();
+    unquoted(&mut b, &s[f.start..f.end], quote);
+    let bytes = b.finish()?;
+    append(&mut c.texts, &bytes)
+}
+
+/// Make a column text. When cells were read before that a text column would keep, they are
+/// left to a second pass.
+fn demote(c: &mut Cells) -> Result<(), Error>
+    uses alloc
+{
+    let rows: usize = c.valid.len();
+    c.numbers = vec_new();
+    c.guess = Guess::Text;
+    if c.notes.missing != rows || c.notes.quoted > 0 {
+        c.again = true;
+        c.valid = vec_new();
+        return Ok(());
+    }
+    let nothing: [u8; 1] = [0];
+    for _i in 0..rows {
+        append(&mut c.texts, &nothing[0..0])?;
+    }
+    Ok(())
+}
+
+/// Turn the integers read so far into reals.
+fn widen(numbers: &mut [u64], valid: &[bool]) {
+    for i in 0..numbers.len() {
+        if i < valid.len() && valid[i] {
+            numbers[i] = from_int(numbers[i] as% i64).bits;
+        }
+    }
+}
+
+/// Add a number that is no integer.
+fn store_real(c: &mut Cells, bits: u64) -> Result<bool, Error>
+    uses alloc
+{
+    match c.guess {
+        Guess::Unknown => {}
+        Guess::Real => {}
+        Guess::Integer => {
+            widen(&mut c.numbers, &c.valid);
+        }
+        _ => {
+            return Ok(false);
+        }
+    }
+    c.guess = Guess::Real;
+    store(&mut c, bits, true)?;
+    Ok(true)
+}
+
+fn store_integer(c: &mut Cells, v: i64) -> Result<bool, Error>
+    uses alloc
+{
+    match c.guess {
+        Guess::Unknown => {
+            c.guess = Guess::Integer;
+        }
+        Guess::Integer => {}
+        Guess::Real => {
+            store(&mut c, from_int(v).bits, true)?;
+            return Ok(true);
+        }
+        _ => {
+            return Ok(false);
+        }
+    }
+    store(&mut c, v as% u64, true)?;
+    Ok(true)
+}
+
+fn store_boolean(c: &mut Cells, b: bool) -> Result<bool, Error>
+    uses alloc
+{
+    match c.guess {
+        Guess::Unknown => {
+            c.guess = Guess::Boolean;
+        }
+        Guess::Boolean => {}
+        _ => {
+            return Ok(false);
+        }
+    }
+    store(&mut c, if b { 1 } else { 0 }, true)?;
+    Ok(true)
+}
+
+/// Add a cell to a column that is not text so far. The result is false when it has to be.
+fn settle(c: &mut Cells, seen: Look) -> Result<bool, Error>
+    uses alloc
+{
+    match seen {
+        Look::Missing => {
+            store(&mut c, 0, false)?;
+            Ok(true)
+        }
+        Look::Boolean(b) => store_boolean(&mut c, b),
+        Look::Integer(v) => store_integer(&mut c, v),
+        Look::Large(bits) => store_real(&mut c, bits),
+        Look::Real(bits) => store_real(&mut c, bits),
+        _ => Ok(false),
+    }
+}
+
+/// Look at a cell. Quotes doubled inside make it a word.
+fn seen(s: &[u8], f: &Field, w: &Words, p: &Policy) -> Look
+    requires f.start <= f.end && f.end <= s.len()
+{
+    if f.doubled || (f.quoted && p.quoted_text) {
+        return Look::Word;
+    }
+    let t = trim(&s, Span { start: f.start, end: f.end });
+    look(&s[t.start..t.end], &w)
+}
+
+/// Whether a cell with this look is missing in a text column.
+fn absent(l: Look, quoted: bool, p: &Policy) -> bool {
+    match l {
+        Look::Missing => !quoted || p.quoted_missing,
+        _ => false,
+    }
+}
+
+/// Add a cell to its column in the first pass.
+fn absorb(
+    c: &mut Cells,
+    s: &[u8],
+    f: &Field,
+    quote: u8,
+    w: &Words,
+    p: &Policy,
+    row: usize,
+) -> Result<(), Error>
+    uses alloc
+    requires f.start <= f.end && f.end <= s.len()
+{
+    let l = seen(&s, &f, &w, &p);
+    let is_text = match c.guess {
+        Guess::Text => true,
+        _ => false,
+    };
+    if !is_text {
+        let kept = settle(&mut c, l)?;
+        if kept {
+            note(&mut c.notes, l, f.quoted, row);
+            return Ok(());
+        }
+        demote(&mut c)?;
+    }
+    note(&mut c.notes, l, f.quoted, row);
+    if c.again {
+        return Ok(());
+    }
+    store_text(&mut c, &s, &f, quote, !absent(l, f.quoted, &p))
+}
+
+/// Add a cell to its column in the second pass, which only texts found late need.
+fn absorb_text(c: &mut Cells, s: &[u8], f: &Field, quote: u8, w: &Words, p: &Policy) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    requires f.start <= f.end && f.end <= s.len()
+{
+    if !c.again {
+        return Ok(());
+    }
+    let l = seen(&s, &f, &w, &p);
+    store_text(&mut c, &s, &f, quote, !absent(l, f.quoted, &p))
+}
+
+/// The end of a row, its number of cells, and the number up to the last one that was not empty.
+#[derive(Copy)]
+struct Row {
+    next: usize,
+    cells: usize,
+    used: usize,
+    blank: bool,
+    what: u8,
+}
+
+/// No more cells than this start between `at` and the end `n`: one at each byte and one behind
+/// a delimiter at the end.
+fn most(n: usize, at: usize) -> usize
+    requires at <= n
+{
+    let left: usize = n - at;
+    if left < usize::MAX { left + 1 } else { left }
+}
+
+/// Read the row that starts at `at`.
+fn row(
+    s: &[u8],
+    at: usize,
+    columns: &mut [Cells],
+    d: &Dialect,
+    w: &Words,
+    p: &Policy,
+    number: usize,
+    second: bool,
+) -> Result<Row, Error>
+    uses alloc
+    requires at <= s.len()
+{
+    let mut r = Row { next: at, cells: 0, used: 0, blank: false, what: SOUND };
+    let mut from: usize = at;
+    for c in 0..most(s.len(), at)
+        invariant from <= s.len()
+    {
+        let f = field(&s, from, &d);
+        from = f.next;
+        r.next = f.next;
+        match f.stop {
+            Stop::Open => {
+                r.what = OPEN_QUOTE;
+                return Ok(r);
+            }
+            Stop::Trailing => {
+                r.what = AFTER_QUOTE;
+                return Ok(r);
+            }
+            _ => {}
+        }
+        let empty = f.start == f.end && !f.quoted;
+        let last = match f.stop {
+            Stop::Delimiter => false,
+            _ => true,
+        };
+        if c == 0 && last && empty {
+            r.blank = true;
+            return Ok(r);
+        }
+        if c < columns.len() {
+            if second {
+                absorb_text(&mut columns[c], &s, &f, d.quote, &w, &p)?;
+            } else {
+                absorb(&mut columns[c], &s, &f, d.quote, &w, &p, number)?;
+            }
+        }
+        r.cells = c +% 1;
+        if !empty {
+            r.used = c +% 1;
+        }
+        if last {
+            break;
+        }
+    }
+    Ok(r)
+}
+
+/// Add a missing cell to every column from `from` on.
+fn complete(columns: &mut [Cells], from: usize, second: bool) -> Result<(), Error>
+    uses alloc
+{
+    let nothing: [u8; 1] = [0];
+    for c in 0..columns.len() {
+        if c >= from {
+            blank(&mut columns[c], &nothing, second)?;
+        }
+    }
+    Ok(())
+}
+
+fn blank(c: &mut Cells, nothing: &[u8], second: bool) -> Result<(), Error>
+    uses alloc
+    requires nothing.len() > 0
+{
+    if second {
+        if !c.again {
+            return Ok(());
+        }
+    } else {
+        c.notes.missing = c.notes.missing +% 1;
+        if c.again {
+            return Ok(());
+        }
+    }
+    let text = match c.guess {
+        Guess::Text => true,
+        _ => false,
+    };
+    if text {
+        push(&mut c.valid, false)?;
+        return append(&mut c.texts, &nothing[0..0]);
+    }
+    store(&mut c, 0, false)
+}
+
+/// Whether a row of `r.cells` cells has to be refused for a table of `count` columns.
+fn uneven(r: Row, count: usize, fill: bool) -> u8 {
+    if r.cells < count && !fill {
+        return SHORT_ROW;
+    }
+    if r.cells > count && (!fill || r.used > count) {
+        return LONG_ROW;
+    }
+    SOUND
+}
+
+/// Read all rows into `columns`, up to the first problem.
+fn pass(
+    s: &[u8],
+    start: usize,
+    columns: &mut [Cells],
+    d: &Dialect,
+    w: &Words,
+    p: &Policy,
+    second: bool,
+) -> Result<Tally, Error>
+    uses alloc
+    requires start <= s.len()
+{
+    let count: usize = columns.len();
+    let mut tally = no_rows();
+    let mut at: usize = start;
+    while at < s.len()
+        invariant at <= s.len()
+        decreases s.len() - at
+    {
+        let number: usize = tally.rows +% 1;
+        let r = row(&s, at, &mut columns, &d, &w, &p, number, second)?;
+        let broken = r.what != SOUND;
+        let what = if broken || r.blank { r.what } else { uneven(r, count, p.fill) };
+        if what != SOUND {
+            tally.fault = Fault {
+                what: what,
+                position: if broken { r.next } else { at },
+                row: number,
+                found: r.cells,
+                expected: count,
+            };
+            return Ok(tally);
+        }
+        if r.blank {
+            tally.blank = tally.blank +% 1;
+        } else {
+            tally.rows = number;
+            if r.cells < count {
+                complete(&mut columns, r.cells, second)?;
+                tally.filled = tally.filled +% 1;
+            }
+            if r.cells > count {
+                tally.cut = tally.cut +% 1;
+            }
+        }
+        if r.next <= at || r.next > s.len() {
+            // Every row ends behind its start, so this does not happen.
+            return Err(Error::Format(at));
+        }
+        at = r.next;
+    }
+    Ok(tally)
+}
+
+/// Decide the columns that no cell decided, and find those that need a second pass. Integers
+/// that fit no `i64` stay text, so that none of their digits is lost, unless the column also has
+/// numbers with a point or an exponent.
+fn conclude(columns: &mut [Cells]) -> Result<bool, Error>
+    uses alloc
+{
+    let mut again = false;
+    for c in 0..columns.len() {
+        let more = decide(&mut columns[c])?;
+        if more {
+            again = true;
+        }
+    }
+    Ok(again)
+}
+
+fn decide(c: &mut Cells) -> Result<bool, Error>
+    uses alloc
+{
+    match c.guess {
+        Guess::Unknown => {
+            demote(&mut c)?;
+        }
+        Guess::Real => {
+            if c.notes.large > 0 && c.notes.reals == 0 {
+                demote(&mut c)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(c.again)
+}
+
+pub fn cells(
+    s: &[u8],
+    from: usize,
+    count: usize,
+    d: &Dialect,
+    missing: &[u8],
+    p: &Policy,
+) -> Result<Reading, Error> {
+    let w = words(&missing)?;
+    let mut columns = blanks(count, p.infer)?;
+    let tally = passes(&s, from, &mut columns, &d, &w, &p)?;
+    Ok(Reading { columns: columns, tally: tally })
+}
+
+/// Read all rows, and read them again for the columns that need it.
+fn passes(
+    s: &[u8],
+    from: usize,
+    columns: &mut [Cells],
+    d: &Dialect,
+    w: &Words,
+    p: &Policy,
+) -> Result<Tally, Error>
+    uses alloc
+    requires from <= s.len()
+{
+    let tally = pass(&s, from, &mut columns, &d, &w, &p, false)?;
+    if tally.fault.what != SOUND {
+        return Ok(tally);
+    }
+    let again = conclude(&mut columns)?;
+    if again {
+        pass(&s, from, &mut columns, &d, &w, &p, true)?;
+    }
+    Ok(tally)
+}
+
+fn blanks(count: usize, infer: bool) -> Result<Vec<Cells>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == count,
+        Err(_) => true,
+    }
+{
+    let mut columns: Vec<Cells> = vec_new();
+    for i in 0..count
+        invariant columns.len() == i
+    {
+        push(&mut columns, fresh(infer))?;
+    }
+    Ok(columns)
+}

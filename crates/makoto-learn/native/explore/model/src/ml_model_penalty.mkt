@@ -1,0 +1,301 @@
+use ml_matrix::zeros;
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_matrix_parts::{put_block, take_columns};
+use ml_model_frame::{is_framed, is_shaped, near_exponent};
+use ml_model_statistics::spread;
+use ml_real::ldexp;
+use ml_sum::sum;
+use ml_vec::filled;
+use ml_vector::norm;
+
+/// Exponent `j` when it is within the range of a frame.
+fn exponent_at(exponents: &[i32], j: usize) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    if j < exponents.len() {
+        let e = exponents[j];
+        if e >= -1000 && e <= 1000 {
+            return e;
+        }
+    }
+    0
+}
+
+/// The square roots of the penalties in the units of the frame, 0 for a constant column, and
+/// the penalties in those of the caller. Returns whether a column is constant and not 0.
+fn measure(
+    f: &Frame,
+    a: &[f64],
+    m: usize,
+    p: usize,
+    lambda: f64,
+    standardize: bool,
+    tolerance: f64,
+    column: &mut [f64],
+    roots: &mut [f64],
+    penalties: &mut [f64],
+) -> bool
+    requires a.len() == m * p && column.len() == m && f.weights.len() == m && f.roots.len() == m
+    requires roots.len() == p && penalties.len() == p
+    ensures roots.len() == old(roots).len()
+    ensures penalties.len() == old(penalties).len()
+{
+    let weight = sum(&f.weights);
+    let g = if f.weight_exponent >= -1000 && f.weight_exponent <= 1000 {
+        f.weight_exponent
+    } else {
+        0
+    };
+    let mut constant = false;
+    for j in 0..p {
+        read_column(&a, m, p, j, &mut column);
+        let squares = spread(&column, &f.weights);
+        ml_model_frame::multiply_each(&mut column, &f.roots);
+        let size = norm(&column);
+        let e = exponent_at(&f.exponents, j);
+        let mut deviation = 0.0;
+        if squares > (tolerance * size) * (tolerance * size) {
+            deviation = if standardize { f64_sqrt(squares / weight) } else { ldexp(1.0, -e) };
+        } else if size > 0.0 {
+            constant = true;
+        }
+        roots[j] = ldexp(f64_sqrt(lambda) * deviation, -g);
+        penalties[j] = lambda * ldexp(deviation * deviation, 2 * e);
+    }
+    constant
+}
+
+/// Multiply the columns whose penalty has a root above 1 by a power of two, so that they have a
+/// size near 1 with the penalty, and the roots with them. Otherwise the solution would hold
+/// numbers of very different sizes, and the small ones would lose their digits. `heavy` marks
+/// these columns.
+fn balance(
+    a: &mut [f64],
+    m: usize,
+    p: usize,
+    exponents: &mut [i32],
+    roots: &mut [f64],
+    heavy: &mut [bool],
+)
+    requires a.len() == m * p && exponents.len() == p && roots.len() == p && heavy.len() == p
+    ensures heavy.len() == old(heavy).len()
+    ensures a.len() == old(a).len()
+    ensures exponents.len() == old(exponents).len()
+    ensures roots.len() == old(roots).len()
+{
+    for j in 0..p
+        invariant a.len() == m * p && exponents.len() == p && roots.len() == p
+        invariant heavy.len() == p
+    {
+        heavy[j] = roots[j] > 1.0;
+        let e = exponent_at(&exponents, j);
+        let mut g = if roots[j] > 1.0 { near_exponent(roots[j]) } else { 0 };
+        if e + g > 1000 {
+            g = 1000 - e;
+        }
+        if g > 0 {
+            roots[j] = ldexp(roots[j], -g);
+            exponents[j] = e + g;
+            shift_column(&mut a, m, p, j, -g);
+        }
+    }
+}
+
+/// Column `j` times `2^e`.
+fn shift_column(a: &mut [f64], m: usize, p: usize, j: usize, e: i32)
+    requires a.len() == m * p && j < p && -2000 <= e && e <= 2000
+    ensures a.len() == old(a).len()
+{
+    for i in 0..m
+        invariant a.len() == m * p
+    {
+        proof {
+            cell_fits(i as int, j as int, m as int, p as int);
+        }
+        a[i * p + j] = ldexp(a[i * p + j], e);
+    }
+}
+
+/// Write the marked positions and then the others. Returns the number of marked ones.
+fn arrange(heavy: &[bool], order: &mut [usize]) -> usize
+    requires order.len() == heavy.len()
+    ensures result <= heavy.len()
+    ensures order.len() == old(order).len()
+{
+    let mut at: usize = 0;
+    for j in 0..heavy.len()
+        invariant at <= j && order.len() == heavy.len()
+    {
+        if heavy[j] {
+            order[at] = j;
+            at = at + 1;
+        }
+    }
+    let count = at;
+    for j in 0..heavy.len()
+        invariant order.len() == heavy.len() && count <= heavy.len()
+    {
+        if !heavy[j] && at < order.len() {
+            order[at] = j;
+            at = at + 1;
+        }
+    }
+    count
+}
+
+pub fn penalize(f: &mut Frame, lambda: f64, standardize: bool, tolerance: f64) -> Result<
+    Penalty,
+    Error,
+> {
+    if !is_framed(&f) {
+        return Err(Error::Shape);
+    }
+    let (m, p) = (f.a.rows, f.a.cols);
+    let mut column = filled(m, 0.0)?;
+    let mut roots = filled(p, 0.0)?;
+    let mut penalties = filled(p, 0.0)?;
+    let constant = measure(
+        &f,
+        &f.a.data,
+        m,
+        p,
+        lambda,
+        standardize,
+        tolerance,
+        &mut column,
+        &mut roots,
+        &mut penalties,
+    );
+    let mut heavy = filled(p, false)?;
+    let mut order = filled(p, 0usize)?;
+    balance(&mut f.a.data, m, p, &mut f.exponents, &mut roots, &mut heavy);
+    let count = arrange(&heavy, &mut order);
+    Ok(
+        Penalty {
+            roots: roots,
+            penalties: penalties,
+            order: order,
+            heavy: count,
+            constant: constant,
+        },
+    )
+}
+
+// The rows of the penalty
+
+fn count_positive(x: &[f64]) -> usize
+    ensures result <= x.len()
+{
+    let mut n: usize = 0;
+    for i in 0..x.len()
+        invariant n <= i
+    {
+        if x[i] > 0.0 {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Write the rows of the penalty: a 1 in its column, and the root of the penalty as the root of
+/// the weight. The first `heavy` columns have theirs in the first rows, the others from row
+/// `at` on.
+fn add_rows(
+    a: &mut [f64],
+    roots: &mut [f64],
+    weights: &mut [f64],
+    n: usize,
+    p: usize,
+    t: &Penalty,
+    from: usize,
+)
+    requires a.len() == n * p && roots.len() == n && weights.len() == n
+{
+    let mut at = from;
+    for c in 0..t.order.len()
+        invariant a.len() == n * p && roots.len() == n && weights.len() == n
+    {
+        let j = t.order[c];
+        let i = if c < t.heavy { c } else { at };
+        if c < p && j < t.roots.len() && i < n && t.roots[j] > 0.0 {
+            proof {
+                cell_fits(i as int, c as int, n as int, p as int);
+            }
+            a[i * p + c] = 1.0;
+            roots[i] = t.roots[j];
+            weights[i] = t.roots[j] * t.roots[j];
+            if c >= t.heavy {
+                at = i + 1;
+            }
+        }
+    }
+}
+
+/// Copy `x` over the elements of `out` from `from` on.
+fn copy_at(x: &[f64], from: usize, out: &mut [f64])
+    requires from + x.len() <= out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..x.len()
+        invariant from + x.len() <= out.len()
+    {
+        out[from + i] = x[i];
+    }
+}
+
+/// `x` with zeros around it, `n` numbers in all, the first at `from`.
+fn padded(x: &[f64], from: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(n, 0.0)?;
+    let m = x.len();
+    if v.len() < m || from > v.len() - m {
+        return Err(Error::Shape);
+    }
+    copy_at(&x, from, &mut v);
+    Ok(v)
+}
+
+/// The frame with the rows of the penalty, before its lengths are tested.
+fn joined(f: &Frame, t: &Penalty) -> Result<Frame, Error>
+    uses alloc
+{
+    let (m, p) = (f.a.rows, f.a.cols);
+    let more = count_positive(&t.roots);
+    if m > usize::MAX - more {
+        return Err(Error::Limit);
+    }
+    let n = m + more;
+    let mut a = zeros(n, p)?;
+    let own = take_columns(&f.a, &t.order)?;
+    put_block(&mut a, t.heavy, 0, &own)?;
+    let mut roots = padded(&f.roots, t.heavy, n)?;
+    let mut weights = padded(&f.weights, t.heavy, n)?;
+    if !is_shaped(&a, n, p) || roots.len() != n || weights.len() != n {
+        return Err(Error::Shape);
+    }
+    if t.heavy > more {
+        return Err(Error::Shape);
+    }
+    add_rows(&mut a.data, &mut roots, &mut weights, n, p, &t, m + t.heavy);
+    Ok(
+        Frame {
+            a: a,
+            b: padded(&f.b, t.heavy, n)?,
+            weights: weights,
+            roots: roots,
+            rows: filled(n, 0usize)?,
+            exponents: ml_vec::copied(&f.exponents)?,
+            response_exponent: f.response_exponent,
+            weight_exponent: f.weight_exponent,
+        },
+    )
+}
+
+pub fn stretched(f: &Frame, t: &Penalty) -> Result<Frame, Error> {
+    let g = joined(&f, &t)?;
+    if !is_framed(&g) {
+        return Err(Error::Shape);
+    }
+    Ok(g)
+}

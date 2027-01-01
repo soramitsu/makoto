@@ -1,6 +1,7 @@
 """Offline regression tests for comparing the configuration proof inventory."""
 from collections import Counter
 from contextlib import redirect_stdout
+import hashlib
 import io
 import unittest
 
@@ -76,14 +77,29 @@ class InventoryTests(unittest.TestCase):
 class ControlTests(unittest.TestCase):
     def test_decoded_path_limits_and_component_limits_are_independent(self):
         rows = list(vectors.path_boundaries())
-        self.assertEqual(len({(doc, key) for _, doc, key, _, _ in rows}), 456)
+        self.assertEqual(len({(doc, key) for _, doc, key, *_ in rows}), 456)
         accepted, refused = b"ok([()])", b"refused"
-        self.assertEqual(Counter((native, rust) for _, _, _, native, rust in rows), {
+        # The original reference, Rust toml 1.1.8+spec-1.1.0, stops at 80 components.
+        table = {
             (accepted, accepted): 48,
             (refused, refused): 298,
             (accepted, refused): 74,
             (refused, accepted): 36,
+        }
+        self.assertEqual(Counter((native, crate) for _, _, _, native, _, crate in rows), table)
+        self.assertEqual(vectors.CRATE_PATHS, table)
+        # The recorded reference is another program, tomllib in Python 3.15.3, because
+        # only Cargo builds the crate. It has no limit, so it accepts 144 more paths.
+        self.assertEqual(Counter((native, recorded) for _, _, _, native, recorded, _ in rows), {
+            (accepted, accepted): 122,
+            (refused, refused): 228,
+            (refused, accepted): 106,
         })
+
+    def test_recorded_answers_cover_every_query(self):
+        answers = vectors.RECORDED.read_bytes()
+        self.assertEqual(hashlib.sha256(answers).hexdigest(), vectors.RECORDED_SHA256)
+        self.assertEqual(len(answers.splitlines()), 2016)
 
     def test_mutation_must_be_unique_in_the_selected_function(self):
         text = "fn a() {\n    ok();\n}\nfn b() {\n    ok();\n}\n"

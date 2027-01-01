@@ -1,0 +1,73 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_select_transform::Transform;
+
+/// Centring and scaling of columns: `z = (x - centre) / scale`.
+///
+/// `transform` (from `ml_select_transform::Transform`) applies it and `invert` undoes it. An
+/// infinity stays an infinity or becomes a NaN, and a NaN stays a NaN.
+pub struct Scaling {
+    pub centre: Vec<f64>,
+    pub scale: Vec<f64>,
+    /// The columns whose spread was 0. Their scale is 1, so that they become 0 and not NaN. For
+    /// `robust` that is any column in which the middle half of the values are equal.
+    pub flat: Vec<bool>,
+}
+
+/// One centre, one scale and one mark for each of `cols` columns.
+pub spec fn scales(s: Scaling, cols: int) -> bool {
+    s.centre.len() == cols && s.scale.len() == cols && s.flat.len() == cols
+}
+
+/// What the sum of the squared distances from the mean is divided by.
+#[derive(Copy)]
+pub enum Divisor {
+    /// The number of values, so that the scaled training column has a mean square of 1.
+    Count,
+    /// The number of values less one, as in the sample variance.
+    CountLessOne,
+}
+
+/// The mean, and the standard deviation as the scale.
+///
+/// Common to the three functions: they learn from the given rows and leave missing values out.
+/// `Error::Domain` for an infinity, for a row that `x` does not have and for a column without any
+/// value in these rows, which `extents` finds. `Error::Limit` when the greatest value of a column
+/// less the smallest overflows.
+pub fn standard(x: &Matrix, rows: &[usize], divisor: Divisor) -> Result<Scaling, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => scales(s, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The median, and the distance between the quartiles as the scale. A few extreme values change
+/// neither much. The quartile `q` of `n` sorted values is at position `q (n - 1) / 4`, between
+/// two values by interpolation.
+pub fn robust(x: &Matrix, rows: &[usize]) -> Result<Scaling, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => scales(s, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The smallest value, and the greatest less the smallest as the scale. The training values fall
+/// between 0 and 1, and both ends are exact. Other rows can fall outside.
+pub fn unit_range(x: &Matrix, rows: &[usize]) -> Result<Scaling, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => scales(s, x.cols as int),
+        Err(_) => true,
+    };
+
+impl Scaling {
+    /// `x = z * scale + centre`. With `u = 2^-53`, `invert` after `transform` differs from `x` by
+    /// at most `u (3 |x - centre| + |x|)` up to terms in `u^2`, unless a step overflows or
+    /// falls below 2^-1022.
+    pub fn invert(&self, z: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+        ensures match result {
+            Ok(r) => shaped(r, z.rows as int, z.cols as int),
+            Err(_) => true,
+        };
+}

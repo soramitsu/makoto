@@ -1,0 +1,346 @@
+// One search for each output of a teacher, and the order in which their
+// models are tried together.
+//
+// Interface
+//   heads()                        nothing yet
+//   run(x, y, s, family, objective, error, columns, h, problem)
+//        search every output. False when one has no usable model.
+//        `columns` also tries single columns, for sequences
+//   choices(h) -> Vec<usize>       at most 16 lists with the rank of each
+//        output, one after the other
+//   trial(h, output, rank)         the number of that trial
+//   record(h, n), first_cell(h, n), end_cell(h, n)     the trial and its model
+//   seeds(h) -> Vec<usize>         the ranks of a scalar output for a warm
+//        start: the best fit, the first of each kind, and the others
+//
+// The trials come from general/general_search. Their sizes there are those of another
+// text, so this module measures the text of lstr_model and orders them again,
+// as structured_command/lstr_ranks does for searches without `columns`.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use core_types::append;
+use core_types::append_index;
+use lnum_shape::Shape;
+use model::Models;
+use general_search::Config;
+use general_search::Trial;
+use write::Box;
+
+pub const MOST_CHOICES: usize = 16;
+
+// How to search. The columns of a sequence have an order of their own.
+// EARLIER is revision 48cecfbf, which had neither error trees nor sums of
+// trees, for comparisons with its reports.
+pub const PLAIN: usize = 0;
+pub const ORDERED: usize = 1;
+pub const EARLIER: usize = 2;
+// The numbers of one trial.
+const ROW: usize = 15;
+
+pub struct Heads {
+    pub outputs: usize,
+    trials: Vec<u64>,
+    pub kept: Models,
+    // The numbers of the usable trials, best first.
+    pub ranked: Vec<usize>,
+    // Where the trials and the ranks of each output end.
+    pub trial_ends: Vec<usize>,
+    pub ranked_ends: Vec<usize>,
+    pub training: usize,
+    pub validation: usize
+}
+
+pub fn heads() -> Heads uses alloc {
+    let kept = model::empty();
+    Heads { outputs: 0, trials: vec_new(), kept: kept, ranked: vec_new(), trial_ends: vec_new(), ranked_ends: vec_new(), training: 0, validation: 0 }
+}
+
+pub fn from(ends: &[usize], output: usize) -> usize { if output == 0 { 0 } else { ends[output-1] } }
+
+pub fn ranks(h: &Heads, output: usize) -> usize { h.ranked_ends[output]-from(&h.ranked_ends,output) }
+
+pub fn trial(h: &Heads, output: usize, rank: usize) -> usize { h.ranked[from(&h.ranked_ends,output)+rank] }
+
+fn count(h: &Heads) -> usize { h.trials.len()/ROW }
+
+pub fn record(h: &Heads, n: usize) -> Trial {
+    let at = n*ROW;
+    Trial { family: h.trials[at] as usize, capacity: h.trials[at+1] as usize, limit: h.trials[at+2] as usize, refit: h.trials[at+3] as usize,
+        model: h.trials[at+4] as usize, outcome: h.trials[at+5] as usize, validated: h.trials[at+6] != 0, before_most: h.trials[at+7],
+        before_total: h.trials[at+8], before_exact: h.trials[at+9] as usize, most: h.trials[at+10], total: h.trials[at+11],
+        exact: h.trials[at+12] as usize, cost: h.trials[at+13] as usize, size: h.trials[at+14] as usize }
+}
+
+fn add(h: &mut Heads, t: &Trial) uses alloc {
+    let validated = if t.validated { 1u64 } else { 0u64 };
+    let row = [t.family as u64,t.capacity as u64,t.limit as u64,t.refit as u64,t.model as u64,t.outcome as u64,validated,t.before_most,
+        t.before_total,t.before_exact as u64,t.most,t.total,t.exact as u64,t.cost as u64,t.size as u64];
+    for i in 0usize..ROW { append(&mut h.trials,row[i]); }
+}
+
+// Where the model of a trial is in kept.cells.
+pub fn first_cell(h: &Heads, n: usize) -> usize { model::first(&h.kept,h.trials[n*ROW+4] as usize) }
+pub fn end_cell(h: &Heads, n: usize) -> usize { h.kept.ends[h.trials[n*ROW+4] as usize] }
+
+// ---- Ranks ----------------------------------------------------------------------
+
+fn numbered(count: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    for j in 0usize..count {
+        let mut one = cert_text::copy(b"x");
+        cert_text::number(&mut one,j as u64);
+        cert_text::push(&mut out,&one);
+    }
+    out
+}
+
+// The numbers that order usable trials, most important first.
+fn key(t: &Trial, objective: usize, i: usize) -> u64 {
+    let before = if t.validated { t.before_total } else { u64::MAX };
+    let cost = t.cost as u64;
+    let size = t.size as u64;
+    if objective == general_search::ACCURACY {
+        if i == 0 { return t.most; }
+        if i == 1 { return t.total; }
+        if i == 2 { return before; }
+        return if i == 3 { cost } else { size };
+    }
+    let small = objective == general_search::SIZE;
+    if i == 0 { return if small { size } else { cost }; }
+    if i == 1 { return before; }
+    if i == 2 { return t.most; }
+    if i == 3 { return t.total; }
+    if small { cost } else { size }
+}
+
+fn better(a: &Trial, b: &Trial, objective: usize) -> bool {
+    for i in 0usize..5 {
+        let p = key(&a,objective,i);
+        let q = key(&b,objective,i);
+        if p != q { return p < q; }
+    }
+    false
+}
+
+fn equal(kept: &Models, i: usize, k: usize) -> bool {
+    model::same(&kept.cells[model::first(&kept,i)..kept.ends[i]],&kept.cells[model::first(&kept,k)..kept.ends[k]])
+}
+
+// Measure one trial again with the text of the package. general/general_search has
+// scored the model unless its own text could overflow.
+fn measure(t: &Trial, h: &Heads, x: &[u64], y: &[u64], s: &Shape, b: &Box, error: i64, names: &List) -> Trial uses alloc {
+    let mut out = Trial { family: t.family, capacity: t.capacity, limit: t.limit, refit: t.refit, model: t.model, outcome: t.outcome,
+        validated: t.validated, before_most: t.before_most, before_total: t.before_total, before_exact: t.before_exact,
+        most: t.most, total: t.total, exact: t.exact, cost: 0, size: 0 };
+    let at = model::first(&h.kept,t.model);
+    let end = h.kept.ends[t.model];
+    if at == end { return out; }
+    let code = lstr_model::emit(&h.kept.cells[at..end],&names,&s.lows,&s.highs,b.low,b.high,b"v");
+    if !code.good { out.outcome = general_search::UNSAFE; return out; }
+    if t.outcome == general_search::UNSAFE {
+        let score = model::score(&h.kept.cells[at..end],&x,&y,b.count,b.low,b.high);
+        assert score.valid;
+        out.most = score.most;
+        out.total = score.total;
+        out.exact = score.exact;
+    }
+    out.cost = code.cost;
+    out.size = code.statements.len()+code.value.len();
+    out.outcome = if out.most > error as u64 { general_search::OVER_BUDGET } else { general_search::RANKED };
+    out
+}
+
+fn rank(x: &[u64], y: &[u64], s: &Shape, b: &Box, c: &Config, trials: &[Trial], h: &mut Heads) uses alloc {
+    let names = numbered(b.count);
+    let begin = h.ranked.len();
+    for k in 0usize..trials.len() {
+        let one = trials[k];
+        let mut t = measure(&one,&h,&x,&y,&s,&b,c.error,&names);
+        for i in begin..h.ranked.len() {
+            let other = record(&h,h.ranked[i]);
+            if t.outcome == general_search::RANKED && equal(&h.kept,other.model,t.model) { t.outcome = general_search::DUPLICATE; }
+        }
+        let n = count(&h);
+        add(&mut h,&t);
+        if t.outcome != general_search::RANKED { continue; }
+        // Equal ones keep the order of their trials.
+        append_index(&mut h.ranked,n);
+        let mut place = h.ranked.len()-1;
+        while place > begin {
+            let other = record(&h,h.ranked[place-1]);
+            if !better(&t,&other,c.objective) { break; }
+            h.ranked[place] = h.ranked[place-1];
+            place -= 1;
+        }
+        h.ranked[place] = n;
+    }
+}
+
+// ---- The searches -----------------------------------------------------------------
+
+// The names in the order of the constants of general/general_search.
+const FAMILIES: [u8; 60] = b"auto constant scale affine tree relu deep error-tree boosted";
+
+pub fn family_name(family: usize) -> Vec<u8> uses alloc { cert_text::word(&FAMILIES,family) }
+
+fn unfit(h: &Heads, output: usize, c: &Config, rows: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut best = u64::MAX;
+    let mut some = false;
+    for n in from(&h.trial_ends,output)..h.trial_ends[output] {
+        let t = record(&h,n);
+        if t.outcome == general_search::NO_FIT || t.outcome == general_search::UNSAFE { continue; }
+        some = true;
+        if t.most < best { best = t.most; }
+    }
+    let family = family_name(c.family);
+    let mut place: Vec<u8> = vec_new();
+    cert_text::number(&mut place,output as u64);
+    let first = fill(b"no {} model for output {} fits --max-error ",&family,&place,b"");
+    let mut limit: Vec<u8> = vec_new();
+    cert_text::signed(&mut limit,c.error);
+    let mut count: Vec<u8> = vec_new();
+    cert_text::number(&mut count,rows as u64);
+    let words = fill(b"{}{} on {} inputs",&first,&limit,&count);
+    put(&mut problem,&words);
+    if some {
+        let mut least: Vec<u8> = vec_new();
+        cert_text::number(&mut least,best);
+        let more = fill(b" (best measured error {})",&least,b"",b"");
+        put(&mut problem,&more);
+    }
+    false
+}
+
+fn lacks(family: usize, wanted: usize) -> bool {
+    family == general_search::ERROR_TREE && wanted != general_search::ERROR_TREE || family == general_search::BOOSTED && wanted != general_search::BOOSTED
+}
+
+fn one(x: &[u64], y: &[u64], s: &Shape, b: &Box, c: &Config, way: usize, h: &mut Heads, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut trials: Vec<Trial> = vec_new();
+    let mut found = general_search::start();
+    if way == ORDERED { general_search::ordered(&x,&y,&b,&c,&mut found,&mut trials,&mut h.kept); }
+    else { general_search::run(&x,&y,&b,&c,&mut found,&mut trials,&mut h.kept); }
+    if found.trial_ends.len() == 0 {
+        put(&mut problem,b"expected 1..=65536 bounded observations with 1..=16 integer features");
+        return false;
+    }
+    if trials.len() == 0 && c.family == general_search::SCALE { put(&mut problem,b"scale requires a u16 input and u8 output"); return false; }
+    h.training = found.training;
+    h.validation = found.validation;
+    if way == EARLIER {
+        let mut few: Vec<Trial> = vec_new();
+        assert vec_try_reserve(&mut few,trials.len());
+        for i in 0usize..trials.len() { let t = trials[i]; if !lacks(t.family,c.family) { vec_push(&mut few,t); } }
+        rank(&x,&y,&s,&b,&c,&few,&mut h);
+    } else { rank(&x,&y,&s,&b,&c,&trials,&mut h); }
+    let end = count(&h);
+    append_index(&mut h.trial_ends,end);
+    let last = h.ranked.len();
+    append_index(&mut h.ranked_ends,last);
+    h.outputs += 1;
+    true
+}
+
+pub fn run(x: &[u64], y: &[u64], s: &Shape, family: usize, objective: usize, error: i64, way: usize, h: &mut Heads, problem: &mut Vec<u8>) -> bool uses alloc {
+    let outputs = s.outputs.len();
+    let rows = x.len()/lnum_shape::features(&s);
+    if y.len() != rows*outputs { put(&mut problem,b"expected a complete output for each input row"); return false; }
+    for output in 0usize..outputs {
+        let b = lnum_shape::bounds(&s,output);
+        // A boolean has no error but 1.
+        let truth = b.low == 0 && b.high == 1;
+        let c = Config { family: family, objective: objective, error: if truth { 0i64 } else { error } };
+        let mut labels: Vec<u64> = vec_new();
+        for i in 0usize..rows { append(&mut labels,y[i*outputs+output]); }
+        if !one(&x,&labels,&s,&b,&c,way,&mut h,&mut problem) { return false; }
+        if ranks(&h,output) == 0 { return unfit(&h,output,&c,rows,&mut problem); }
+    }
+    true
+}
+
+// ---- Choices ----------------------------------------------------------------------
+
+// Compare two lists of ranks by their sum, and then from the first output on.
+fn before(all: &[usize], width: usize, i: usize, j: usize) -> i32 {
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for k in 0usize..width { a += all[i*width+k]; b += all[j*width+k]; }
+    if a != b { return if a < b { -1 } else { 1 }; }
+    for k in 0usize..width {
+        let u = all[i*width+k];
+        let v = all[j*width+k];
+        if u != v { return if u < v { -1 } else { 1 }; }
+    }
+    0
+}
+
+pub fn choices(h: &Heads) -> Vec<usize> uses alloc {
+    let width = h.outputs;
+    let mut out: Vec<usize> = vec_new();
+    // Lists that were found, and whether they were taken already.
+    let mut all: Vec<usize> = vec_new();
+    let mut taken: Vec<usize> = vec_new();
+    for k in 0usize..width { append_index(&mut all,0); }
+    append_index(&mut taken,0);
+    while out.len() < MOST_CHOICES*width {
+        let mut next = taken.len();
+        for i in 0usize..taken.len() {
+            if taken[i] == 0 && (next == taken.len() || before(&all,width,i,next) < 0) { next = i; }
+        }
+        if next == taken.len() { break; }
+        taken[next] = 1;
+        for k in 0usize..width { append_index(&mut out,all[next*width+k]); }
+        for k in 0usize..width {
+            if all[next*width+k]+1 >= ranks(&h,k) { continue; }
+            let last = taken.len();
+            for j in 0usize..width {
+                let more = if j == k { 1usize } else { 0usize };
+                let rank = all[next*width+j]+more;
+                append_index(&mut all,rank);
+            }
+            // Another way may lead to the same list. The copy is never taken.
+            let mut known = 0usize;
+            for i in 0usize..last { if before(&all,width,i,last) == 0 { known = 1; } }
+            append_index(&mut taken,known);
+        }
+    }
+    out
+}
+
+fn has(list: &[usize], n: usize) -> bool {
+    for i in 0usize..list.len() { if list[i] == n { return true; } }
+    false
+}
+
+fn closer(h: &Heads, i: usize, j: usize) -> bool {
+    let a = record(&h,trial(&h,0,i));
+    let b = record(&h,trial(&h,0,j));
+    if a.total != b.total { return a.total < b.total; }
+    if a.most != b.most { return a.most < b.most; }
+    i < j
+}
+
+pub fn seeds(h: &Heads) -> Vec<usize> uses alloc {
+    let n = ranks(&h,0);
+    let mut by_error: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        append_index(&mut by_error,i);
+        let mut at = i;
+        while at > 0 && closer(&h,i,by_error[at-1]) { by_error[at] = by_error[at-1]; at -= 1; }
+        by_error[at] = i;
+    }
+    let mut out: Vec<usize> = vec_new();
+    if n == 0 { return out; }
+    append_index(&mut out,by_error[0]);
+    let mut families: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let one = record(&h,trial(&h,0,i));
+        let family = one.family;
+        if has(&families,family) { continue; }
+        append_index(&mut families,family);
+        if i != by_error[0] { append_index(&mut out,i); }
+    }
+    for i in 0usize..n { if !has(&out,by_error[i]) { append_index(&mut out,by_error[i]); } }
+    out
+}

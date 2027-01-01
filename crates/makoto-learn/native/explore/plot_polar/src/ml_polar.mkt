@@ -1,0 +1,152 @@
+use ml_plot::checked;
+use ml_real::{fmod, is_finite, round};
+use ml_vec::push;
+
+impl Polar {
+    pub fn new(theme: Theme) -> Polar {
+        Polar {
+            flat: Figure::new(theme),
+            zero: 0.0,
+            clockwise: false,
+            from: 0.0,
+            to: 360.0,
+            circle: 360.0,
+            hole: 0.0,
+            names: vec_new(),
+            web: false,
+            angle_name: vec_new(),
+            courses: vec_new(),
+        }
+    }
+
+    pub fn compass(&mut self) {
+        self.zero = 90.0;
+        self.clockwise = true;
+    }
+
+    pub fn start(&mut self, degrees: f64, clockwise: bool) {
+        if !is_finite(degrees) {
+            self.failed(Error::Domain);
+            return;
+        }
+        // A turn by a full circle gives the same figure to the last bit.
+        let part = fmod(degrees, 360.0);
+        let near = round((if part < 0.0 { part + 360.0 } else { part }) * 1e9) / 1e9;
+        self.zero = if near >= 360.0 { 0.0 } else { near };
+        self.clockwise = clockwise;
+    }
+
+    pub fn unit(&mut self, circle: f64) {
+        if !(circle > 0.0) || !is_finite(circle) {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.circle = circle;
+        self.from = 0.0;
+        self.to = circle;
+    }
+
+    pub fn part(&mut self, from: f64, to: f64) {
+        if !(from < to) || !(to - from <= self.circle * (1.0 + 1e-12)) || !is_finite(from) {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.from = from;
+        self.to = to;
+    }
+
+    pub fn ring(&mut self, hole: f64) {
+        if !(hole >= 0.0 && hole <= 0.9) {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.hole = hole;
+    }
+
+    fn name(&mut self, text: &[u8])
+        uses alloc
+    {
+        let good = checked(&self.flat.theme, &text);
+        match good {
+            Ok(v) => {
+                let added = push(&mut self.names, v);
+                if let Err(e) = added {
+                    self.failed(e);
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn names(&mut self, names: &[u8]) {
+        self.names = vec_new();
+        let mut from: usize = 0;
+        for i in 0..names.len()
+            invariant from <= i
+        {
+            if names[i] == 124 {
+                self.name(&names[from..i]);
+                from = i + 1;
+            }
+        }
+        self.name(&names[from..names.len()]);
+        let n = self.names.len() as% f64;
+        self.unit(n);
+    }
+
+    pub fn radar_axes(&mut self, names: &[u8]) {
+        self.names(&names);
+        if self.names.len() < 3 {
+            self.failed(Error::Shape);
+        }
+        self.compass();
+        self.web = true;
+    }
+
+    pub fn labels(&mut self, angle: &[u8], radius: &[u8]) {
+        self.flat.y_label(&radius);
+        let good = checked(&self.flat.theme, &angle);
+        match good {
+            Ok(v) => {
+                self.angle_name = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn title(&mut self, text: &[u8]) {
+        self.flat.title(&text);
+    }
+
+    pub fn values_label(&mut self, text: &[u8]) {
+        self.flat.bar_label(&text);
+    }
+
+    pub fn legend(&mut self, place: Place) {
+        self.flat.legend(place);
+    }
+
+    pub fn range(&mut self, low: f64, high: f64) {
+        if !(low < high) {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.flat.y_range(low, high);
+    }
+
+    pub fn scale(&mut self, scale: Scale) {
+        self.flat.y_scale(scale);
+    }
+
+    pub fn ticks(&mut self, values: &[f64]) {
+        self.flat.y_ticks(&values);
+    }
+
+    pub fn series(&mut self, name: &[u8]) {
+        self.flat.series(&name);
+    }
+
+    pub fn failed(&mut self, e: Error) {
+        self.flat.failed(e);
+    }
+}

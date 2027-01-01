@@ -1,0 +1,626 @@
+// Small polyhexes whose outer edges carry matching rules. A bump meets only
+// a dent. A left edge meets only a left edge, and so does a right edge.
+// A mirror image swaps left and right. A tile may be limited to rotations.
+//
+// The corona search is the any-order search of layers.mkt with one change.
+// A placement is blocked when it overlaps a tile or touches it with edges
+// that do not match, so matching costs nothing extra during the search.
+pub const BUMP: usize = 0;
+pub const DENT: usize = 1;
+pub const LEFT: usize = 2;
+pub const RIGHT: usize = 3;
+// An edge between two cells of the same tile.
+pub const INNER: usize = 4;
+// A bump keeps both halves of its edge, a dent neither, and a left or right
+// edge one of them. Where two edges meet, the left half of one faces the
+// right half of the other, and exactly one side may keep it. Marks from here
+// on name the two halves by numbers below HALF. Halves with equal numbers
+// have equal states, and other halves may still differ.
+pub const OWN: usize = 8;
+pub const HALF: usize = 128;
+// Cells per tile. Two bits for each of 6*10 edges fit one u128.
+pub const MOST: usize = 10;
+
+pub const SIDE: usize = 256;
+const TILES: usize = 1600;
+const FRONT: usize = 32768;
+const LOG: usize = 32768;
+const POCKET: usize = 64;
+const CLASHES: usize = 80000;
+// Relative anchors lie in a box of this side around zero.
+const BOX: usize = 64;
+
+pub struct Field {
+    pub n: usize,
+    pub kinds: usize,
+    reach: usize,
+    // Per orientation, cell offsets from the first cell and six marks a cell.
+    off: Vec<usize>,
+    paint: Vec<usize>,
+    // Anchors of orientation b that cannot stand with orientation a at zero
+    // are clash[from[a*kinds+b]..from[a*kinds+b+1]].
+    from: Vec<usize>,
+    clash: Vec<usize>,
+    // The edge 6*cell+direction of the tile behind each entry of paint.
+    ids: Vec<usize>,
+    box_mark: Vec<usize>,
+    box_stamp: usize,
+    grid: Vec<usize>,
+    mark: Vec<usize>,
+    stamp: usize,
+    // Tiles that rule out a placement, and ruled out placements per cell.
+    blocked: Vec<u8>,
+    lost: Vec<usize>,
+    tiles: Vec<usize>,
+    level: Vec<usize>,
+    count: usize,
+    front: Vec<usize>,
+    top: usize,
+    log: Vec<usize>,
+    logged: usize,
+    queue: Vec<usize>,
+    // Whether an orientation is a mirror image.
+    turned: [bool; 12],
+    pocket: [usize; 64],
+    target: usize,
+    limit: usize,
+    pub steps: usize,
+    // Most tiles standing at once, a finer measure than whole coronas.
+    pub most: usize,
+    pub loose: bool,
+    // Orientation and anchor of every tile, while searching and when kept.
+    place: Vec<usize>,
+    pub patch: Vec<usize>,
+    pub kept: usize,
+}
+
+pub fn halves(left: usize, right: usize) -> usize { OWN + left + HALF*right }
+
+pub fn mirrored(m: usize) -> usize {
+    if m >= OWN { halves((m-OWN)/HALF, (m-OWN)%HALF) }
+    else if m == LEFT { RIGHT } else if m == RIGHT { LEFT } else { m }
+}
+
+pub fn mates(a: usize, b: usize) -> bool {
+    if a >= OWN && b >= OWN {
+        return (a-OWN)%HALF != (b-OWN)/HALF && (a-OWN)/HALF != (b-OWN)%HALF;
+    }
+    (a == BUMP && b == DENT) || (a == DENT && b == BUMP) || (a == b && (a == LEFT || a == RIGHT))
+}
+
+fn near(k: usize) -> usize {
+    if k == 0 { 1 } else if k == 1 { SIDE } else if k == 2 { SIDE-1 }
+    else if k == 3 { usize::MAX } else if k == 4 { 0usize -% SIDE } else { 1usize -% SIDE }
+}
+
+// Six turns, then the same after swapping the axes, as in hex.mkt.
+fn turn(q: i64, r: i64, t: usize, second: bool) -> i64 {
+    let a = if t >= 6 { r } else { q };
+    let b = if t >= 6 { q } else { r };
+    let k = t % 6;
+    let x = if k == 0 { a } else if k == 1 { 0-b } else if k == 2 { 0-a-b }
+            else if k == 3 { 0-a } else if k == 4 { b } else { a+b };
+    let y = if k == 0 { b } else if k == 1 { a+b } else if k == 2 { a }
+            else if k == 3 { 0-b } else if k == 4 { 0-a-b } else { 0-a };
+    if second { y } else { x }
+}
+
+fn heading(k: usize, t: usize) -> usize {
+    if t < 6 { (k+t) % 6 } else { (7+t-k) % 6 }
+}
+
+// Cells q+16*r of one orientation in ascending order, and their marks.
+pub fn orient(key: u128, n: usize, marks: &[usize], t: usize, cells: &mut [usize],
+              paint: &mut [usize]) {
+    let mut low_q = i64::MAX;
+    let mut low_r = i64::MAX;
+    for i in 0usize..n {
+        let q = turn(hex::cell_q(key, i), hex::cell_r(key, i), t, false);
+        let r = turn(hex::cell_q(key, i), hex::cell_r(key, i), t, true);
+        if q < low_q { low_q = q; }
+        if r < low_r { low_r = r; }
+    }
+    let mut origin = [0usize; 16];
+    for i in 0usize..n {
+        let q = (turn(hex::cell_q(key, i), hex::cell_r(key, i), t, false) - low_q) as usize;
+        let r = (turn(hex::cell_q(key, i), hex::cell_r(key, i), t, true) - low_r) as usize;
+        assert q < 16 && r < 16;
+        let value = q + 16*r;
+        let mut j = i;
+        while j > 0 && cells[j-1] > value {
+            cells[j] = cells[j-1];
+            origin[j] = origin[j-1];
+            j -= 1;
+        }
+        cells[j] = value;
+        origin[j] = i;
+    }
+    for j in 0usize..n {
+        for k in 0usize..6 {
+            let m = marks[6*origin[j]+k];
+            paint[6*j+heading(k, t)] = if t >= 6 { mirrored(m) } else { m };
+        }
+    }
+}
+
+// The marks as one number. Equal codes on one shape are equal markings.
+fn code(paint: &[usize], n: usize, swap: usize) -> u128 {
+    let mut out = 0u128;
+    for i in 0usize..6*n {
+        let mut m = paint[i];
+        if m == INNER { continue; }
+        if swap % 2 == 1 && m <= DENT { m = 1-m; }
+        if swap / 2 == 1 { m = mirrored(m); }
+        out = out | ((m as u128) << ((2*i) as u32));
+    }
+    out
+}
+
+// The same number for markings that differ by a symmetry of the shape, by
+// exchanging all bumps and dents, or by exchanging all left and right edges.
+// None of these changes a corona number, with or without mirror images.
+pub fn canonical(key: u128, n: usize, marks: &[usize]) -> u128 {
+    assert n > 0 && n <= MOST;
+    let mut best = u128::MAX;
+    let mut cells = [0usize; 16];
+    let mut paint = [0usize; 96];
+    for t in 0usize..12 {
+        orient(key, n, &marks, t, &mut cells, &mut paint);
+        let mut same = true;
+        for i in 0usize..n { if cells[i] != hex::cell(key, i) { same = false; } }
+        if !same { continue; }
+        for swap in 0usize..4 {
+            let value = code(&paint, n, swap);
+            if value < best { best = value; }
+        }
+    }
+    best
+}
+
+fn filled(n: usize, value: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut v, n);
+    for i in 0usize..n { vec_push(&mut v, value); }
+    v
+}
+
+pub fn new() -> Field uses alloc {
+    let mut blocked: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut blocked, 12*SIDE*SIDE);
+    for i in 0usize..12*SIDE*SIDE { vec_push(&mut blocked, 0u8); }
+    let off = filled(12*MOST, 0);
+    let paint = filled(72*MOST, 0);
+    let from = filled(145, 0);
+    let ids = filled(72*MOST, 0);
+    let clash = filled(CLASHES, 0);
+    let box_mark = filled(BOX*BOX, 0);
+    let grid = filled(SIDE*SIDE, 0);
+    let mark = filled(SIDE*SIDE, 0);
+    let lost = filled(SIDE*SIDE, 0);
+    let tiles = filled(TILES*MOST, 0);
+    let level = filled(TILES, 0);
+    let front = filled(FRONT, 0);
+    let log = filled(LOG, 0);
+    let queue = filled(TILES, 0);
+    let place = filled(2*TILES, 0);
+    let patch = filled(2*TILES, 0);
+    Field { n: 0, kinds: 0, reach: 0, off: off, paint: paint, from: from, clash: clash,
+            ids: ids, box_mark: box_mark, box_stamp: 0, grid: grid, mark: mark, stamp: 0, blocked: blocked,
+            lost: lost, tiles: tiles, level: level, count: 0, front: front, top: 0, log: log,
+            logged: 0, queue: queue, turned: [false; 12], pocket: [0usize; 64], target: 0, limit: 0, steps: 0,
+            most: 0, loose: false, place: place, patch: patch, kept: 0 }
+}
+
+// Take a new tile. The grids are already clean because every run restores
+// them. turns is 6 for rotations only and 12 with mirror images.
+pub fn load(s: &mut Field, key: u128, n: usize, marks: &[usize], turns: usize) {
+    assert n > 0 && n <= MOST && (turns == 6 || turns == 12) && marks.len() >= 6*n;
+    assert s.count == 0 && s.top == 0 && s.logged == 0;
+    s.n = n;
+    s.kinds = 0;
+    s.reach = hex::reach(key, n);
+    s.kept = 0;
+    let mut cells = [0usize; 16];
+    let mut paint = [0usize; 96];
+    let mut own = [0usize; 96];
+    let mut names = [0usize; 96];
+    for i in 0usize..6*n { own[i] = halves(i, i); }
+    for t in 0usize..turns {
+        orient(key, n, &own, t, &mut cells, &mut names);
+        orient(key, n, &marks, t, &mut cells, &mut paint);
+        let mut known = false;
+        for o in 0usize..s.kinds {
+            let mut same = true;
+            for i in 0usize..n {
+                let place = (cells[i] & 15) + SIDE*(cells[i] >> 4) -% ((cells[0] & 15) + SIDE*(cells[0] >> 4));
+                if s.off[o*n+i] != place { same = false; }
+            }
+            for i in 0usize..6*n { if s.paint[6*o*n+i] != paint[i] { same = false; } }
+            if same { known = true; }
+        }
+        if known { continue; }
+        let o = s.kinds;
+        for i in 0usize..n {
+            s.off[o*n+i] = (cells[i] & 15) + SIDE*(cells[i] >> 4) -% ((cells[0] & 15) + SIDE*(cells[0] >> 4));
+        }
+        for i in 0usize..6*n { s.paint[6*o*n+i] = paint[i]; s.ids[6*o*n+i] = if names[i] < OWN { 0 } else { (names[i]-OWN)%HALF }; }
+        s.turned[o] = t >= 6;
+        s.kinds += 1;
+    }
+    let mut end = 0usize;
+    for a in 0usize..s.kinds {
+        for b in 0usize..s.kinds {
+            s.from[a*s.kinds+b] = end;
+            s.box_stamp += 1;
+            for i in 0usize..n {
+                let x = s.off[a*n+i];
+                for j in 0usize..n {
+                    let y = s.off[b*n+j];
+                    for k in 0usize..7 {
+                        // Six marked neighbours, then the cell itself.
+                        let mut at = x;
+                        if k < 6 {
+                            let m = s.paint[6*(a*n+i)+k];
+                            if m == INNER || mates(m, s.paint[6*(b*n+j)+(k+3)%6]) { continue; }
+                            at = x +% near(k);
+                        }
+                        let delta = at -% y;
+                        let cell = delta +% (BOX/2)*SIDE + BOX/2;
+                        assert cell < BOX*SIDE && cell % SIDE < BOX;
+                        let slot = BOX*(cell/SIDE) + cell % SIDE;
+                        if s.box_mark[slot] == s.box_stamp { continue; }
+                        s.box_mark[slot] = s.box_stamp;
+                        s.clash[end] = delta;
+                        end += 1;
+                    }
+                }
+            }
+        }
+    }
+    s.from[s.kinds*s.kinds] = end;
+}
+
+fn relax(s: &mut Field) {
+    let t = s.count-1;
+    let mut low = if t == 0 { 0usize } else { usize::MAX };
+    for i in t*s.n..(t+1)*s.n {
+        for k in 0usize..6 {
+            let owner = s.grid[s.tiles[i] +% near(k)];
+            if owner == 0 || owner == t+1 { continue; }
+            if s.level[owner-1]+1 < low { low = s.level[owner-1]+1; }
+        }
+    }
+    assert low != usize::MAX;
+    s.level[t] = low;
+    s.queue[0] = t;
+    let mut head = 0usize;
+    let mut tail = 1usize;
+    while head < tail {
+        let from = s.queue[head];
+        head += 1;
+        let next = s.level[from]+1;
+        for i in from*s.n..(from+1)*s.n {
+            for k in 0usize..6 {
+                let owner = s.grid[s.tiles[i] +% near(k)];
+                if owner == 0 || s.level[owner-1] <= next { continue; }
+                s.log[s.logged] = owner-1;
+                s.log[s.logged+1] = s.level[owner-1];
+                s.logged += 2;
+                s.level[owner-1] = next;
+                s.queue[tail] = owner-1;
+                tail += 1;
+            }
+        }
+    }
+}
+
+// Returns the change in Euler characteristic of the covered cells.
+fn put(s: &mut Field, kind: usize, anchor: usize) -> i64 {
+    let to = s.count*s.n;
+    let mut change = 0i64;
+    for i in 0usize..s.n {
+        let y = anchor +% s.off[kind*s.n+i];
+        assert s.grid[y] == 0;
+        let mut runs = 0i64;
+        let mut last = s.grid[y +% near(5)] != 0;
+        for k in 0usize..6 {
+            let now = s.grid[y +% near(k)] != 0;
+            if now && !last { runs += 1; }
+            last = now;
+        }
+        change += 1 - runs;
+        s.grid[y] = s.count+1;
+        s.tiles[to+i] = y;
+    }
+    for o in 0usize..s.kinds {
+        for c in s.from[kind*s.kinds+o]..s.from[kind*s.kinds+o+1] {
+            let base = anchor +% s.clash[c];
+            let id = o*SIDE*SIDE + base;
+            if s.blocked[id] == 0 {
+                for i in o*s.n..(o+1)*s.n {
+                    let x = base +% s.off[i];
+                    s.lost[x] += 1;
+                }
+            }
+            s.blocked[id] += 1;
+        }
+    }
+    s.stamp += 1;
+    for i in 0usize..s.n {
+        for k in 0usize..6 {
+            let y = s.tiles[to+i] +% near(k);
+            if s.grid[y] != 0 || s.mark[y] == s.stamp { continue; }
+            s.mark[y] = s.stamp;
+            let mut fresh = true;
+            for e in 0usize..6 {
+                let owner = s.grid[y +% near(e)];
+                if owner != 0 && owner <= s.count { fresh = false; break; }
+            }
+            if fresh { s.front[s.top] = y; s.top += 1; }
+        }
+    }
+    s.place[2*s.count] = kind;
+    s.place[2*s.count+1] = anchor;
+    s.count += 1;
+    relax(&mut s);
+    change
+}
+
+fn lift(s: &mut Field, top: usize, logged: usize) {
+    while s.logged > logged {
+        s.logged -= 2;
+        let t = s.log[s.logged];
+        s.level[t] = s.log[s.logged+1];
+    }
+    s.top = top;
+    s.count -= 1;
+    let from = s.count*s.n;
+    for i in 0usize..s.n { s.grid[s.tiles[from+i]] = 0; }
+    let kind = s.place[2*s.count];
+    let anchor = s.place[2*s.count+1];
+    for o in 0usize..s.kinds {
+        for c in s.from[kind*s.kinds+o]..s.from[kind*s.kinds+o+1] {
+            let base = anchor +% s.clash[c];
+            let id = o*SIDE*SIDE + base;
+            s.blocked[id] -= 1;
+            if s.blocked[id] == 0 {
+                for i in o*s.n..(o+1)*s.n {
+                    let x = base +% s.off[i];
+                    s.lost[x] -= 1;
+                }
+            }
+        }
+    }
+}
+
+// A closed gap must have room for whole tiles, as in layers.mkt.
+fn pockets(s: &mut Field) -> bool {
+    let from = (s.count-1)*s.n;
+    s.stamp += 1;
+    for i in from..from+s.n {
+        for k in 0usize..6 {
+            let start = s.tiles[i] +% near(k);
+            if s.grid[start] != 0 || s.mark[start] == s.stamp { continue; }
+            s.mark[start] = s.stamp;
+            s.pocket[0] = start;
+            let mut head = 0usize;
+            let mut tail = 1usize;
+            while head < tail {
+                let x = s.pocket[head];
+                head += 1;
+                for e in 0usize..6 {
+                    let y = x +% near(e);
+                    if s.grid[y] != 0 || s.mark[y] == s.stamp { continue; }
+                    if tail == POCKET { return true; }
+                    s.mark[y] = s.stamp;
+                    s.pocket[tail] = y;
+                    tail += 1;
+                }
+            }
+            if tail % s.n != 0 { return false; }
+        }
+    }
+    true
+}
+
+fn due(s: &Field, x: usize) -> bool {
+    for k in 0usize..6 {
+        let owner = s.grid[x +% near(k)];
+        if owner != 0 && s.level[owner-1] < s.target { return true; }
+    }
+    false
+}
+
+// Eight numbers per cell: q, r and the six marks. This is all the checker
+// gets to see.
+pub fn listed(s: &Field, place: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, 4*place.len()*s.n);
+    for t in 0usize..place.len()/2 {
+        for i in place[2*t]*s.n..(place[2*t]+1)*s.n {
+            let x = place[2*t+1] +% s.off[i];
+            vec_push(&mut out, x % SIDE);
+            vec_push(&mut out, x / SIDE);
+            for k in 0usize..6 { vec_push(&mut out, s.paint[6*i+k]); }
+        }
+    }
+    out
+}
+
+// The tile itself in the same form.
+pub fn described(key: u128, n: usize, marks: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, 8*n);
+    for i in 0usize..n {
+        vec_push(&mut out, hex::cell(key, i) & 15);
+        vec_push(&mut out, hex::cell(key, i) >> 4);
+        for k in 0usize..6 { vec_push(&mut out, marks[6*i+k]); }
+    }
+    out
+}
+
+fn extend(s: &mut Field, tile: &[usize], mirror: bool, euler: i64) -> usize uses alloc {
+    if s.steps >= s.limit { return corona::LIMIT; }
+    s.steps += 1;
+    if s.count > s.most { s.most = s.count; }
+    let whole = s.kinds*s.n;
+    let mut pick = 0usize;
+    let mut fewest = usize::MAX;
+    for i in 0usize..s.top {
+        let x = s.front[i];
+        if s.grid[x] == 0 && whole-s.lost[x] < fewest && due(&s, x) {
+            fewest = whole-s.lost[x];
+            pick = x;
+            if fewest == 0 { return corona::EXHAUSTED; }
+        }
+    }
+    if fewest == usize::MAX {
+        let size = 2*s.count;
+        let cells = listed(&s, &s.place[0..size]);
+        if tile.len() == 0 {
+            if euler != 1 { return corona::EXHAUSTED; }
+        } else if !check::matched(&tile, mirror, &cells, s.target) {
+            s.loose = true;
+            return corona::EXHAUSTED;
+        }
+        for i in 0usize..size { s.patch[i] = s.place[i]; }
+        s.kept = size;
+        return corona::REACHED;
+    }
+    for o in 0usize..s.kinds {
+        for j in 0usize..s.n {
+            let anchor = pick -% s.off[o*s.n+j];
+            if s.blocked[o*SIDE*SIDE + anchor] != 0 { continue; }
+            if s.count >= TILES || s.top + 6*s.n > FRONT || s.logged + 2*TILES > LOG {
+                return corona::LIMIT;
+            }
+            let top = s.top;
+            let logged = s.logged;
+            let now = euler + put(&mut s, o, anchor);
+            let mut outcome = corona::EXHAUSTED;
+            if now == 1 || pockets(&mut s) { outcome = extend(&mut s, &tile, mirror, now); }
+            lift(&mut s, top, logged);
+            if outcome != corona::EXHAUSTED { return outcome; }
+        }
+    }
+    corona::EXHAUSTED
+}
+
+// Outcomes as in layers.mkt, for the marked tile only. They say nothing
+// about a plain shape made from it. tile is its described form. An empty one
+// skips the checker, for tiles with unmarked edges. REACHED then only means
+// that no reason against the marks set so far was found.
+pub fn run(s: &mut Field, tile: &[usize], mirror: bool, target: usize, limit: usize)
+        -> usize uses alloc {
+    assert target > 0 && s.n > 0 && (tile.len() == 8*s.n || tile.len() == 0);
+    s.target = target;
+    s.limit = limit;
+    s.steps = 0;
+    s.most = 0;
+    s.loose = false;
+    s.kept = 0;
+    if (target+3)*(s.reach+1) + target + 2 >= SIDE/2 { return corona::LIMIT; }
+    let euler = put(&mut s, 0, (SIDE/2)*SIDE + SIDE/2);
+    let outcome = if euler == 1 { extend(&mut s, &tile, mirror, euler) } else { corona::EXHAUSTED };
+    lift(&mut s, 0, 0);
+    assert s.count == 0 && s.top == 0 && s.logged == 0;
+    outcome
+}
+
+// The period search for the loaded tile. It shares the lists of placements
+// that cannot stand together.
+pub fn cycles(s: &Field, limit: usize) -> cycle::Cycle uses alloc {
+    cycle::new(s.kinds, s.n, SIDE, &s.off, &s.from, &s.clash, limit)
+}
+
+// The tiles of one period, eight numbers per cell, with a common offset.
+pub fn repeated(s: &Field, place: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, 8*s.n*(place.len()/3));
+    for t in 0usize..place.len()/3 {
+        for i in place[3*t]*s.n..(place[3*t]+1)*s.n {
+            let shifted = s.off[i] +% 64*SIDE + 64;
+            vec_push(&mut out, place[3*t+1] + shifted % SIDE);
+            vec_push(&mut out, place[3*t+2] + shifted / SIDE);
+            for k in 0usize..6 { vec_push(&mut out, s.paint[6*i+k]); }
+        }
+    }
+    out
+}
+
+// Pairs of edge halves that face each other in the patch last reached, each
+// once, as a*12n+b with a <= b. Half 2e is the left one of edge e in the tile
+// itself, and 2e+1 the right one. Pairs near the centre come first.
+pub fn contacts(s: &mut Field, out: &mut Vec<usize>) uses alloc {
+    let count = s.kept/2;
+    for t in 0usize..count {
+        for i in 0usize..s.n {
+            let x = s.patch[2*t+1] +% s.off[s.patch[2*t]*s.n+i];
+            s.grid[x] = t*s.n+i+1;
+        }
+    }
+    let mut seen = filled(144*s.n*s.n, 0);
+    for t in 0usize..count {
+        let o = s.patch[2*t];
+        for i in 0usize..s.n {
+            let x = s.patch[2*t+1] +% s.off[o*s.n+i];
+            for k in 0usize..6 {
+                let c = s.grid[x +% near(k)];
+                if c == 0 || (c-1)/s.n == t { continue; }
+                let p = s.patch[2*((c-1)/s.n)];
+                let e = s.ids[6*(o*s.n+i)+k];
+                let g = s.ids[6*(p*s.n+(c-1)%s.n)+(k+3)%6];
+                meet(&mut seen, 12*s.n, e, s.turned[o], g, s.turned[p], &mut out);
+            }
+        }
+    }
+    for t in 0usize..count {
+        for i in 0usize..s.n {
+            let x = s.patch[2*t+1] +% s.off[s.patch[2*t]*s.n+i];
+            s.grid[x] = 0;
+        }
+    }
+}
+
+// Edges e and g face each other. In a mirror image left and right change.
+fn meet(seen: &mut [usize], wide: usize, e: usize, back: bool, g: usize, away: bool,
+        out: &mut Vec<usize>) uses alloc {
+    for side in 0usize..2 {
+        let a = 2*e + if back { 1-side } else { side };
+        let b = 2*g + if away { side } else { 1-side };
+        let low = if a < b { a } else { b };
+        let high = if a < b { b } else { a };
+        if seen[low*wide+high] != 0 { continue; }
+        seen[low*wide+high] = 1;
+        assert vec_try_reserve(&mut out, 1);
+        vec_push(&mut out, low*wide+high);
+    }
+}
+
+// The same for a periodic tiling found by the period search.
+pub fn repeated_contacts(s: &Field, c: &cycle::Cycle, out: &mut Vec<usize>) uses alloc {
+    let place = cycle::tiles(&c);
+    let cells = repeated(&s, &place);
+    let count = cells.len()/8;
+    let mut seen = filled(144*s.n*s.n, 0);
+    for x in 0usize..count {
+        for k in 0usize..6 {
+            // An edge inside the tile meets its own other side.
+            if cells[8*x+2+k] == INNER { continue; }
+            let q = cells[8*x] as i64 + hex::step_q(k);
+            let r = cells[8*x+1] as i64 + hex::step_r(k);
+            for y in 0usize..count {
+                let dr = r - cells[8*y+1] as i64;
+                if dr % (c.d as i64) != 0 { continue; }
+                let dq = q - cells[8*y] as i64 - (c.b as i64)*(dr/(c.d as i64));
+                if dq % (c.a as i64) != 0 { continue; }
+                let o = place[3*(x/s.n)];
+                let p = place[3*(y/s.n)];
+                let e = s.ids[6*(o*s.n + x%s.n)+k];
+                let g = s.ids[6*(p*s.n + y%s.n)+(k+3)%6];
+                meet(&mut seen, 12*s.n, e, s.turned[o], g, s.turned[p], &mut out);
+                break;
+            }
+        }
+    }
+}

@@ -1,0 +1,68 @@
+// What the text of a tree fold needs to know about the teacher: the record
+// with its links, the names of the arguments and the type of the result.
+//
+// The features of a rule on one value are the fields that are no links, then
+// the result of each link, then for each link whether it is there.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use lstr_text::Words;
+
+pub const SCALAR: usize = 0;
+pub const ARRAY: usize = 1;
+pub const RECORD: usize = 2;
+pub const ROWS: usize = 3;
+
+pub struct Tree {
+    // The parameters, and a prefix that none of them has.
+    pub arg: Vec<u8>, pub steps: Vec<u8>, pub prefix: Vec<u8>,
+    pub record: Vec<u8>,
+    pub fields: List, pub types: Vec<u64>,
+    // The fields that are links, in their order.
+    pub links: Vec<usize>
+}
+
+// The form of the result, and for a record its name and its fields.
+pub struct Output { pub kind: usize, pub width: usize, pub rows: lstr_rows::Rows, pub name: Vec<u8>, pub fields: List }
+
+pub fn scalar() -> Output uses alloc {
+    let rows = lstr_rows::Rows { width: 0, array: false, fallible: false };
+    let fields = cert_text::list();
+    Output { kind: SCALAR, width: 1, rows: rows, name: vec_new(), fields: fields }
+}
+
+pub fn is_link(t: &Tree, i: usize) -> bool {
+    for j in 0usize..t.links.len() { if t.links[j] == i { return true; } }
+    false
+}
+
+pub fn link(t: &Tree, j: usize) -> Vec<u8> uses alloc { entry(&t.fields,t.links[j]) }
+
+// The fields that are no links.
+pub fn plain(t: &Tree) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..t.types.len() { if !is_link(&t,i) { core_types::append_index(&mut out,i); } }
+    out
+}
+
+pub fn helper(t: &Tree) -> Vec<u8> uses alloc { cert_text::fill(b"{}fold",&t.prefix,b"",b"") }
+
+// a the argument, p the prefix, h the helper, f the fuel, n the record.
+pub fn words(t: &Tree, arg: &[u8], fuel: &[u8]) -> Words uses alloc {
+    let mut w = lstr_text::words();
+    let h = helper(&t);
+    lstr_text::set(&mut w,97,&arg);
+    lstr_text::set(&mut w,112,&t.prefix);
+    lstr_text::set(&mut w,104,&h);
+    lstr_text::set(&mut w,102,&fuel);
+    lstr_text::set(&mut w,110,&t.record);
+    w
+}
+
+// A field as a number of this type, i64 or u64.
+pub fn number(t: &Tree, i: usize, arg: &[u8], ty: &[u8]) -> Vec<u8> uses alloc {
+    let name = entry(&t.fields,i);
+    let path = cert_text::fill(b"{}.{}",&arg,&name,b"");
+    if t.types[i] == leval_types::BOOL { return cert_text::fill(b"(if {} { 1i64 } else { 0i64 })",&path,b"",b""); }
+    cert_text::fill(b"({} as {})",&path,&ty,b"")
+}

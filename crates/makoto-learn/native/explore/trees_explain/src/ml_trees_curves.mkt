@@ -1,0 +1,287 @@
+use ml_matrix::{from_vec, zeros};
+use ml_matrix_cells::write_column;
+use ml_matrix_parts::take_rows;
+use ml_real::{is_infinite, is_nan, order_key};
+use ml_sort::argsort;
+use ml_sum::{Pair, accumulate, total};
+use ml_trees_model::{features, predict};
+use ml_vec::{filled, identity, product, push, row_fits};
+
+/// The known values of a column, or an error for an infinity.
+fn known_values(x: &Matrix, feature: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..x.rows {
+        let at = (i as u128) * (x.cols as u128) + (feature as u128);
+        if at < x.data.len() as u128 {
+            let a = x.data[at as usize];
+            if is_infinite(a) {
+                return Err(Error::Domain);
+            }
+            if !is_nan(a) {
+                // The sum turns -0 into 0.
+                push(&mut v, a + 0.0)?;
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn put_keys(v: &[f64], out: &mut [i64]) {
+    for i in 0..out.len() {
+        if i < v.len() {
+            out[i] = order_key(v[i]);
+        }
+    }
+}
+
+fn gather(v: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < v.len() {
+            out[i] = v[order[i]];
+        }
+    }
+}
+
+fn sorted(v: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut keys = filled(v.len(), 0i64)?;
+    put_keys(&v, &mut keys);
+    let order = argsort::<i64>(&keys)?;
+    let mut out = filled(v.len(), 0.0)?;
+    gather(&v, &order, &mut out);
+    Ok(out)
+}
+
+/// The number of different elements of a sorted vector.
+fn levels(v: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..v.len() {
+        if i == 0 || v[i] != v[i - 1] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Append `a` unless it is the last element.
+fn push_new(out: &mut Vec<f64>, a: f64) -> Result<(), Error>
+    uses alloc
+{
+    let n = out.len();
+    if n > 0 && out[n - 1] == a {
+        return Ok(());
+    }
+    push(&mut out, a)
+}
+
+/// Every different element of a sorted vector.
+fn all_levels(v: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..v.len() {
+        push_new(&mut out, v[i])?;
+    }
+    Ok(out)
+}
+
+/// The elements of a sorted vector at `points` places from the first to the last.
+fn spaced(v: &[f64], points: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    if v.len() == 0 || points < 2 {
+        return Ok(out);
+    }
+    for k in 0..points {
+        let at = (k as u128) * ((v.len() - 1) as u128) / ((points - 1) as u128);
+        if at < v.len() as u128 {
+            push_new(&mut out, v[at as usize])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn grid_of(x: &Matrix, feature: usize, points: usize) -> Result<Vec<f64>, Error> {
+    if feature >= x.cols {
+        return Err(Error::Shape);
+    }
+    if points < 2 {
+        return Err(Error::Domain);
+    }
+    let some = known_values(&x, feature)?;
+    let v = sorted(&some)?;
+    if levels(&v) <= points {
+        return all_levels(&v);
+    }
+    spaced(&v, points)
+}
+
+/// Set column `j` to `v` in every row.
+fn set_column(x: &mut Matrix, j: usize, v: f64, spare: &mut [f64]) {
+    for i in 0..spare.len() {
+        spare[i] = v;
+    }
+    put_column(&mut x, j, &spare);
+}
+
+fn put_column(x: &mut Matrix, j: usize, v: &[f64]) {
+    if x.data.len() as u128 == (x.rows as u128) * (x.cols as u128) && j < x.cols {
+        if v.len() == x.rows {
+            write_column(&mut x.data, x.rows, x.cols, j, &v);
+        }
+    }
+}
+
+/// The weighted mean of column `c` of a table of `cols` columns.
+fn column_mean(p: &[f64], cols: usize, c: usize, weights: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    if cols == 0 {
+        return 0.0;
+    }
+    let mut i: usize = 0;
+    for k in 0..p.len() {
+        if k % cols == c {
+            let w = if i < weights.len() { weights[i] } else { 1.0 };
+            accumulate(&mut s, w * p[k]);
+            accumulate(&mut all, w);
+            i = i +% 1;
+        }
+    }
+    total(s) / total(all)
+}
+
+fn fits(m: &Model, x: &Matrix, feature: usize, weights: &[f64]) -> bool {
+    x.cols == features(&m)
+        && feature < x.cols
+        && x.rows > 0
+        && (weights.len() == 0 || weights.len() == x.rows)
+}
+
+fn copy_of(x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let every = identity(x.rows)?;
+    take_rows(&x, &every)
+}
+
+pub fn mean_curve(m: &Model, x: &Matrix, feature: usize, grid: &[f64], weights: &[f64]) -> Result<
+    Matrix,
+    Error,
+> {
+    if !fits(&m, &x, feature, &weights) {
+        return Err(Error::Shape);
+    }
+    let mut changed = copy_of(&x)?;
+    let mut spare = filled(x.rows, 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    let mut outputs: usize = 1;
+    for k in 0..grid.len() {
+        set_column(&mut changed, feature, grid[k], &mut spare);
+        let p = predict(&m, &changed)?;
+        outputs = p.cols;
+        for c in 0..p.cols {
+            push(&mut out, column_mean(&p.data, p.cols, c, &weights))?;
+        }
+    }
+    from_vec(out, grid.len(), outputs)
+}
+
+/// Write column `output` of the predictions `p` to column `k` of `out`.
+fn put_output(p: &Matrix, output: usize, k: usize, out: &mut [f64], rows: usize, cols: usize)
+    requires out.len() == rows * cols && k < cols
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows
+        invariant out.len() == rows * cols
+        invariant out.len() == old(out).len()
+    {
+        let at = (i as u128) * (p.cols as u128) + (output as u128);
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        if at < p.data.len() as u128 {
+            out[i * cols + k] = p.data[at as usize];
+        }
+    }
+}
+
+fn put_rows(
+    m: &Model,
+    changed: &mut Matrix,
+    feature: usize,
+    grid: &[f64],
+    output: usize,
+    out: &mut [f64],
+    rows: usize,
+    spare: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires out.len() == rows * grid.len()
+    ensures out.len() == old(out).len()
+{
+    for k in 0..grid.len()
+        invariant out.len() == rows * grid.len()
+        invariant out.len() == old(out).len()
+    {
+        set_column(&mut changed, feature, grid[k], &mut spare);
+        let p = predict(&m, &changed)?;
+        if output >= p.cols {
+            return Err(Error::Shape);
+        }
+        put_output(&p, output, k, &mut out, rows, grid.len());
+    }
+    Ok(())
+}
+
+pub fn row_curves(m: &Model, x: &Matrix, feature: usize, grid: &[f64], output: usize) -> Result<
+    Matrix,
+    Error,
+> {
+    let none: [f64; 0] = [];
+    if !fits(&m, &x, feature, &none) {
+        return Err(Error::Shape);
+    }
+    let Some(n) = product(x.rows, grid.len()) else {
+        return Err(Error::Limit);
+    };
+    let mut changed = copy_of(&x)?;
+    let mut spare = filled(x.rows, 0.0)?;
+    let mut out = filled(n, 0.0)?;
+    put_rows(&m, &mut changed, feature, &grid, output, &mut out, x.rows, &mut spare)?;
+    from_vec(out, x.rows, grid.len())
+}
+
+pub fn mean_surface(
+    m: &Model,
+    x: &Matrix,
+    first: usize,
+    first_grid: &[f64],
+    second: usize,
+    second_grid: &[f64],
+    output: usize,
+    weights: &[f64],
+) -> Result<Matrix, Error> {
+    if !fits(&m, &x, first, &weights) || second >= x.cols || first == second {
+        return Err(Error::Shape);
+    }
+    let mut changed = copy_of(&x)?;
+    let mut spare = filled(x.rows, 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    for a in 0..first_grid.len() {
+        set_column(&mut changed, first, first_grid[a], &mut spare);
+        for b in 0..second_grid.len() {
+            set_column(&mut changed, second, second_grid[b], &mut spare);
+            let p = predict(&m, &changed)?;
+            if output >= p.cols {
+                return Err(Error::Shape);
+            }
+            push(&mut out, column_mean(&p.data, p.cols, output, &weights))?;
+        }
+    }
+    from_vec(out, first_grid.len(), second_grid.len())
+}

@@ -1,0 +1,218 @@
+// Checks of `ml_survival_risks`. With an argument the program runs its own checks. Without one it
+// answers the requests of `verify.py` from the standard input.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_random;
+mod ml_real;
+mod ml_survival_band;
+mod ml_survival_causes;
+mod ml_survival_compare;
+mod ml_survival_curve;
+mod ml_survival_gray;
+mod ml_survival_incidence;
+mod ml_survival_requests;
+mod ml_survival_sample;
+mod ml_survival_weighting;
+mod ml_vec;
+mod trials;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+};
+use ml_random::seeded;
+use ml_survival_band::Scale;
+use ml_survival_causes::Risks;
+use ml_survival_gray::gray;
+use ml_survival_incidence::{IncidenceOptions, incidence_at, incidences};
+use ml_survival_requests::{field, field_count, fields, fields_of_test};
+use ml_vec::push;
+use trials::{drawn, joined, own_checks};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r, 0.95) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        match op {
+            0 => curves(&mut i, &mut b)?,
+            1 => values(&mut i, &mut b)?,
+            2 => test(&mut i, &mut b)?,
+            _ => repeated(op, &mut i, &mut b)?,
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn take_risks(i: &mut Input) -> Result<Risks, Error>
+    uses alloc
+{
+    let times = take_numbers(&mut i)?;
+    let causes = take_counts(&mut i)?;
+    let entries = take_numbers(&mut i)?;
+    let weights = take_numbers(&mut i)?;
+    Ok(Risks { times: times, causes: causes, entries: entries, weights: weights })
+}
+
+fn take_options(i: &mut Input) -> IncidenceOptions {
+    let level = take_number(&mut i);
+    let scale = take_byte(&mut i);
+    IncidenceOptions {
+        level: level,
+        scale: match scale {
+            0 => Scale::Plain,
+            1 => Scale::Log,
+            _ => Scale::LogLog,
+        },
+    }
+}
+
+fn curves(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let r = take_risks(&mut i)?;
+    let count = take_count(&mut i);
+    let o = take_options(&mut i);
+    match incidences(&r, count, o) {
+        Ok(c) => {
+            b.text("incidences");
+            field_count(&mut b, c.times.len());
+            fields(&mut b, &c.times);
+            fields(&mut b, &c.at_risk);
+            fields(&mut b, &c.cut);
+            fields(&mut b, &c.survival);
+            field_count(&mut b, c.causes.len());
+            for k in 0..c.causes.len() {
+                field_count(&mut b, c.causes[k].cause);
+                fields(&mut b, &c.causes[k].events);
+                fields(&mut b, &c.causes[k].value);
+                fields(&mut b, &c.causes[k].error);
+                fields(&mut b, &c.causes[k].low);
+                fields(&mut b, &c.causes[k].high);
+            }
+            field(&mut b, c.level);
+            field_count(&mut b, c.observations);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn values(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let r = take_risks(&mut i)?;
+    let count = take_count(&mut i);
+    let o = take_options(&mut i);
+    let cause = take_count(&mut i);
+    let t = take_number(&mut i);
+    let c = incidences(&r, count, o)?;
+    match incidence_at(&c, cause, t) {
+        Ok(x) => {
+            b.text("at");
+            field(&mut b, x.time);
+            field(&mut b, x.value);
+            field(&mut b, x.error);
+            field(&mut b, x.low);
+            field(&mut b, x.high);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn test(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let r = take_risks(&mut i)?;
+    let codes = take_counts(&mut i)?;
+    let levels = take_count(&mut i);
+    let strata = take_counts(&mut i)?;
+    let cause = take_count(&mut i);
+    let rho = take_number(&mut i);
+    let level = take_number(&mut i);
+    match gray(&r, &codes, levels, &strata, cause, rho, level) {
+        Ok(c) => {
+            fields_of_test(&mut b, &c.test);
+            field_count(&mut b, c.sizes.len());
+            fields(&mut b, &c.sizes);
+            fields(&mut b, &c.observed);
+            fields(&mut b, &c.expected);
+            fields(&mut b, &c.score);
+            fields(&mut b, &c.covariance.data);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+/// Repeated work on a simulated sample, for its processor time. Op 10 only draws it.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let none: [usize; 0] = [];
+    let one = drawn(n / 2, 0.4, 1.0, 0.3, &mut g)?;
+    let two = drawn(n -% n / 2, 0.4, 2.0, 0.3, &mut g)?;
+    let s = joined(&one, &two)?;
+    let mut codes: Vec<usize> = vec_new();
+    for k in 0..n {
+        push(&mut codes, if k < n / 2 { 0 } else { 1 })?;
+    }
+    let o = IncidenceOptions { level: 0.95, scale: Scale::LogLog };
+    let mut sum = 0.0;
+    for _k in 0..times {
+        if op == 11 {
+            let c = incidences(&s, 2, o)?;
+            sum = sum + c.causes.len() as% f64;
+        } else if op == 12 {
+            let t = gray(&s, &codes, 2, &none, 1, 0.0, 0.95)?;
+            sum = sum + t.test.statistic;
+        }
+    }
+    b.text("sum");
+    field(&mut b, sum);
+    Ok(())
+}

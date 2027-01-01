@@ -1,0 +1,284 @@
+// Observations of the interpreter for the raw control and data semantics.
+//   runs control SAMPLES PROGRAMS NEW_DIRECTORY
+//     the Core of twelve programs in NAME.json, and in positions.txt the
+//     control positions of each one under four limits
+//   runs data PROGRAMS NEW_DIRECTORY
+//     eight programs with owned fields or a checked index, and in NAME.runs
+//     the outcome of each on its inputs
+//   runs full FULL NEW_DIRECTORY [NAMES]
+//     the programs of run_full.mkt and of full.txt, which is FULL, with
+//     NAME.runs, or NAME.refused for a program that the validator refuses.
+//     NAMES selects some of them, separated by spaces
+//   runs static STATIC NEW_DIRECTORY [named]
+//     the programs of static.txt, which is STATIC, and of run_static.mkt, as
+//     NAME.accepted.json with NAME.accepted.seen, and the same for refused.
+//     With `named` only those of static.txt
+//   changed --change LABEL data|full|static ...
+//     the same with one rule broken. build.sh makes this program from changed
+//     copies of the modules, and changed/run_change.mkt has the labels
+// SAMPLES is toolchain/validate/cases/samples.txt and PROGRAMS programs.txt
+// of this directory, both in the notation of toolchain/validate/val_asm.mkt.
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use run_lab::assembled;
+use run_lab::contents;
+use run_lab::decoded;
+use run_lab::is;
+use run_lab::number;
+use run_lab::put;
+use run_lab::refuse;
+use run_lab::store;
+use std::file_args::path_argument;
+
+const CONTROL: usize = 12;
+const NAMES: [u8; 118] = b"binary_search transfer faults factorial aggregates tagged_union owned_values threads shared_value loop_exits nest trap";
+const BASES: [u8; 111] = b"search transfer faults factorial aggregates tagged_union owned_values threads shared_value loop_exits nest trap";
+const SHARED: usize = 10;
+const DATA: usize = 8;
+const OWNED: [u8; 62] = b"fields whole overwrite stale missing double countdown unproven";
+
+// ---- Control positions -------------------------------------------------------
+
+// One run of the entry point, with its positions.
+fn traced(name: &[u8], p: &Image, x: &mut Exec, steps: u64, depth: u64, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    int_state::reset(&mut x);
+    int_heap::drain(&mut x.trail);
+    x.max_steps = steps;
+    x.max_call_depth = depth;
+    put(&mut out,b"R ");
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    number(&mut out,steps);
+    put(&mut out,b" ");
+    number(&mut out,depth);
+    put(&mut out,b"\n");
+    let entry = image::get(&p,p.root,core_ids::PROGRAM_ENTRY);
+    if entry == 0 { return refuse(&name,b"the program has no entry point"); }
+    let frame = int_state::new_frame(&mut x,&p,entry-1);
+    let returned = int_run::call(&mut x,&p,frame,false);
+    let mut outcome = 0u64;
+    if !returned {
+        outcome = 4;
+        if x.stop == int_state::FAULTED { outcome = 1; }
+        if x.stop == int_state::STEPS { outcome = 2; }
+        if x.stop == int_state::CALL_DEPTH { outcome = 3; }
+        if outcome == 4 { return refuse(&name,b"the run stopped in another way"); }
+    }
+    match run_control::positions(&x,&p,&mut out) {
+        Some(_) => {},
+        None => { return refuse(&name,b"the run is not one of this program"); },
+    }
+    put(&mut out,b"F ");
+    number(&mut out,outcome);
+    put(&mut out,b" ");
+    number(&mut out,x.steps);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn control(samples: &[u8], programs: &[u8], folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let shared = contents(&samples)?;
+    let own = contents(&programs)?;
+    let mut log: Vec<u8> = vec_new();
+    for i in 0usize..CONTROL {
+        let name = cert_text::word(&NAMES,i);
+        let base = cert_text::word(&BASES,i);
+        let core = if i < SHARED { assembled(&shared,&base)? } else { assembled(&own,&base)? };
+        let p = decoded(&name,&core)?;
+        let mut message: Vec<u8> = vec_new();
+        if !int_admit::admitted(&p,&mut message) { return refuse(&name,&message); }
+        store(&folder,&name,b".json",&core)?;
+        let mut x = int_state::exec(&p);
+        traced(&name,&p,&mut x,5000,128,&mut log)?;
+        traced(&name,&p,&mut x,0,128,&mut log)?;
+        traced(&name,&p,&mut x,4,128,&mut log)?;
+        traced(&name,&p,&mut x,5000,1,&mut log)?;
+    }
+    store(&folder,b"positions.txt",b"",&log)
+}
+
+// ---- Data --------------------------------------------------------------------
+
+fn give(args: &mut Vec<u64>, v: V) uses alloc {
+    let n = args.len();
+    int_heap::widen(&mut args,n+2);
+    args[n] = v.t;
+    args[n+1] = v.d;
+}
+
+fn owner(x: &mut Exec, n: u64) -> V uses alloc { int_heap::wrap_one(&mut x.h,int_heap::BOXED,int_heap::number(INTTY_U8,n)) }
+
+// The outcome of function `fid` on `args`, after what `facts` says of them:
+//   [facts, "byte" or the class of the fault, the byte or the statement,
+//    steps, deviations from the language's rules]
+// The arguments are released.
+fn outcome(name: &[u8], p: &Image, x: &mut Exec, fid: u64, args: &Vec<u64>, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let none = [0u64;1];
+    let mut said: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,fid,&args,&none[0..0],&mut said);
+    if frame == 0 { return refuse(&name,&said); }
+    let returned = int_run::call(&mut x,&p,frame,true);
+    if returned {
+        if x.returned.t != int_heap::INT | (INTTY_U8 << 8) { return refuse(&name,b"the result is not a byte"); }
+        put(&mut out,b",\"byte\",");
+        number(&mut out,x.returned.d);
+    } else {
+        if x.stop != int_state::FAULTED { return refuse(&name,b"the run stopped in another way"); }
+        put(&mut out,b",\"");
+        int_run::put_class(x.stop_class,&mut out);
+        put(&mut out,b"\",");
+        number(&mut out,image::get(&p,x.stop_statement,core_ids::STMT_SITE));
+    }
+    put(&mut out,b",");
+    number(&mut out,x.steps);
+    put(&mut out,b",");
+    match run_lab::issues(&x,&mut out) {
+        Some(_) => {},
+        None => { return refuse(&name,b"too many deviations"); },
+    }
+    put(&mut out,b"]");
+    let mut k = 0usize;
+    while k < args.len() { int_heap::release(&mut x.h,V { t: args[k], d: args[k+1] }); k += 2; }
+    Some(())
+}
+
+struct Rows { text: Vec<u8>, count: usize }
+
+fn row(r: &mut Rows, facts: &[u8]) uses alloc {
+    if r.count > 0 { put(&mut r.text,b","); }
+    r.count += 1;
+    put(&mut r.text,b"[");
+    put(&mut r.text,&facts);
+}
+
+// Pair { l: 7, r: 11 }, a new owner and the side to replace.
+fn pairs(name: &[u8], p: &Image, x: &mut Exec, valid: bool, fid: u64, r: &mut Rows) -> Option<()> uses alloc,io {
+    let bytes = [0u64,1,25,128,250,255];
+    for side in 0u64..2 {
+        for i in 0usize..6 {
+            let mut facts: Vec<u8> = vec_new();
+            put(&mut facts,b"[[4,0,[[3,0,[0,7]],[3,1,[0,11]]]],[3,2,[0,");
+            number(&mut facts,bytes[i]);
+            put(&mut facts,b"]],[2,");
+            if side == 1 { put(&mut facts,b"true"); } else { put(&mut facts,b"false"); }
+            put(&mut facts,b"]]");
+            row(&mut r,&facts);
+            if !valid { put(&mut r.text,b",\"invalid\",0,0,[]]"); continue; }
+            int_state::reset(&mut x);
+            let both = int_heap::block(&mut x.h,4,2);
+            let l = owner(&mut x,7);
+            int_heap::set(&mut x.h,both,0,l);
+            let right = owner(&mut x,11);
+            int_heap::set(&mut x.h,both,1,right);
+            let new = owner(&mut x,bytes[i]);
+            let mut args: Vec<u64> = vec_new();
+            give(&mut args,V { t: int_heap::STRUCT, d: both });
+            give(&mut args,new);
+            give(&mut args,int_heap::boolean(side == 1));
+            outcome(&name,&p,&mut x,fid,&args,&mut r.text)?;
+        }
+    }
+    Some(())
+}
+
+// [0, 42, 254], an index and a number of steps.
+fn counts(name: &[u8], p: &Image, x: &mut Exec, valid: bool, fid: u64, r: &mut Rows) -> Option<()> uses alloc,io {
+    let times = [0u64,1,4,16,255];
+    let bytes = [0u64,42,254];
+    for index in 0u64..4 {
+        for i in 0usize..5 {
+            let mut facts: Vec<u8> = vec_new();
+            put(&mut facts,b"[[5,[[0,0],[0,42],[0,254]]],[1,");
+            number(&mut facts,index);
+            put(&mut facts,b"],[0,");
+            number(&mut facts,times[i]);
+            put(&mut facts,b"]]");
+            row(&mut r,&facts);
+            if !valid { put(&mut r.text,b",\"invalid\",0,0,[]]"); continue; }
+            int_state::reset(&mut x);
+            let data = int_heap::block(&mut x.h,6,3);
+            for k in 0usize..3 { int_heap::set(&mut x.h,data,k,int_heap::number(INTTY_U8,bytes[k])); }
+            let mut args: Vec<u64> = vec_new();
+            give(&mut args,V { t: int_heap::ARRAY, d: data });
+            give(&mut args,int_heap::number(INTTY_USIZE,index));
+            give(&mut args,int_heap::number(INTTY_U8,times[i]));
+            outcome(&name,&p,&mut x,fid,&args,&mut r.text)?;
+        }
+    }
+    Some(())
+}
+
+fn data(programs: &[u8], folder: &[u8], change: u64) -> Option<()> uses alloc,fs,io {
+    let own = contents(&programs)?;
+    for i in 0usize..DATA {
+        let name = cert_text::word(&OWNED,i);
+        let core = assembled(&own,&name)?;
+        let mut p = decoded(&name,&core)?;
+        run_change::program(&mut p,change);
+        store(&folder,&name,b".json",&core)?;
+        let mut message: Vec<u8> = vec_new();
+        let valid = int_admit::admitted(&p,&mut message);
+        // The function follows the console operations.
+        let fid = image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS)) as u64-1;
+        let mut x = int_state::exec(&p);
+        run_change::values(&mut x.h,change);
+        let mut r = Rows { text: vec_new(), count: 0 };
+        if i < 6 { pairs(&name,&p,&mut x,valid,fid,&mut r)?; } else { counts(&name,&p,&mut x,valid,fid,&mut r)?; }
+        let mut out: Vec<u8> = vec_new();
+        put(&mut out,b"[");
+        number(&mut out,fid);
+        put(&mut out,b",[");
+        put(&mut out,&r.text);
+        put(&mut out,b"]]");
+        store(&folder,&name,b".runs",&out)?;
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let head = path_argument(1)?;
+    let mut at = 0usize;
+    let mut change = 0u64;
+    if is(&head,b"--change") {
+        let label = path_argument(2)?;
+        change = run_change::known(&label)?;
+        if change == 0 { return None; }
+        at = 2;
+    }
+    let mode = path_argument(at+1)?;
+    let first = path_argument(at+2)?;
+    let second = path_argument(at+3)?;
+    let mut last = [0u8;1];
+    let more = os_arg(at+4,&mut last) != -2;
+    let mut extra: Vec<u8> = vec_new();
+    if more {
+        extra = path_argument(at+4)?;
+        if extra.len() == 0 || os_arg(at+5,&mut last) != -2 { return None; }
+    }
+    if is(&mode,b"control") {
+        if !more || change != 0 { return None; }
+        return control(&first,&second,&extra);
+    }
+    if is(&mode,b"full") {
+        let text = contents(&first)?;
+        let lab = run_full::lab(&second,&extra,change);
+        return run_full::observe(&lab,&text);
+    }
+    if is(&mode,b"static") {
+        if more && !is(&extra,b"named") { return None; }
+        let text = contents(&first)?;
+        return run_static::observe(&text,&second,more,change);
+    }
+    if !is(&mode,b"data") || more { return None; }
+    data(&first,&second,change)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"usage: runs [--change LABEL] control SAMPLES PROGRAMS NEW_DIRECTORY | data PROGRAMS NEW_DIRECTORY | full FULL NEW_DIRECTORY [NAMES] | static STATIC NEW_DIRECTORY [named]\n"); 1 },
+    }
+}

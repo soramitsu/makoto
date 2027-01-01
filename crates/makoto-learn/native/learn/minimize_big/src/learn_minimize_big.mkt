@@ -1,0 +1,503 @@
+use learn_failure::{plain, refuse};
+use learn_minimize_big_int::bits;
+use learn_minimize_big_joint::{BLOCK, Block, oppose, ridge, settle};
+use learn_minimize_big_run::{
+    PATIENCE,
+    Run,
+    Trial,
+    WIDE_BITS,
+    descent,
+    inside,
+    next_unseen,
+    probe,
+    reach,
+    suggest,
+    value,
+};
+use learn_minimize_big_shared::{Halt, SEED, add, lost, same};
+use learn_minimize_big_table::{enter, lookup, table};
+use learn_minimize_big_types::{Guidance, Observation};
+use learn_minimize_big_wander::wander;
+
+/// Calls to minimize the guide before the first descent.
+const GUIDE_CALLS: usize = 1024;
+
+fn refused(text: &[u8]) -> Halt
+    uses alloc
+{
+    Halt::Failed(refuse(Error::Domain, &text))
+}
+
+fn no_guidance() -> Guidance {
+    Guidance { evaluations: 0, start: None, proposals: 0, improvements: 0 }
+}
+
+/// A search that has not measured anything.
+fn begin(
+    bounds: Vec<Bound>,
+    budget: usize,
+    axes: Vec<usize>,
+    origin: Vec<BigInt>,
+    widest: u64,
+) -> Run {
+    Run {
+        bounds: bounds,
+        budget: budget,
+        target: None,
+        floor: None,
+        guide: false,
+        prior: vec_new(),
+        axes: axes,
+        origin: origin,
+        observations: vec_new(),
+        seen: table(),
+        saved: table(),
+        waiting: 0,
+        reused: 0,
+        best: 0,
+        widest: widest,
+        loudest: 0,
+        grain: 1,
+        ridge_at: 0,
+        ridge_count: 0,
+        doubtful: 0,
+        gain: None,
+        rng: SEED,
+        cursor: vec_new(),
+        guidance: no_guidance(),
+        spare: SEED,
+        doubt: 0,
+        trial: Trial {
+            on: false,
+            limit: 0,
+            escaped: false,
+            rejected: false,
+            low: None,
+            at: vec_new(),
+        },
+    }
+}
+
+fn is_finite(bounds: &[Bound]) -> bool {
+    for j in 0..bounds.len() {
+        let (lo, hi) = bounds[j];
+        if lo == None || hi == None {
+            return false;
+        }
+    }
+    true
+}
+
+/// The coordinates in groups that one joint model can treat.
+fn grouped(axes: &[usize]) -> Result<Vec<Block>, Halt>
+    uses alloc
+{
+    let mut out: Vec<Block> = vec_new();
+    let mut group: Vec<usize> = vec_new();
+    for i in 0..axes.len() {
+        add(&mut group, axes[i])?;
+        if group.len() == BLOCK || i +% 1 == axes.len() {
+            let full: Vec<usize> = mem_replace(&mut group, vec_new());
+            add(&mut out, Block { axes: full, lines: None, settled: None, opposed: None })?;
+        }
+    }
+    Ok(out)
+}
+
+/// Descend within one block. `stuck` is a point from which every model failed before.
+fn visit<O: Objective>(r: &mut Run, o: &mut O, b: &mut Block, stuck: Option<usize>) -> Result<
+    (),
+    Halt,
+>
+    uses io, alloc
+{
+    let start: usize = r.best;
+    if b.settled == Some(start) {
+        return Ok(());
+    }
+    settle(&mut r, &mut o, &mut b)?;
+    if stuck == Some(start) && r.best == start && has_lines(&b) {
+        let acts = oppose(&mut r, &mut o, &mut b)?;
+        if acts {
+            b.lines = None;
+        }
+    }
+    if r.best == start && !has_lines(&b) && b.settled == None {
+        ridge(&mut r, &mut o, &b.axes)?;
+    }
+    if r.best != start {
+        let was = value(&r, start)?;
+        let now = value(&r, r.best)?;
+        r.gain = Some(was - now);
+    }
+    Ok(())
+}
+
+fn has_lines(b: &Block) -> bool {
+    match b.lines {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Descend from the best input while it pays.
+fn descend<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    blocks: &mut Vec<Block>,
+    stuck: Option<usize>,
+) -> Result<(), Halt>
+    uses io, alloc
+{
+    for _ in 0..u64::MAX {
+        let before: usize = r.best;
+        for b in 0..blocks.len() {
+            if b >= blocks.len() {
+                return Err(lost());
+            }
+            visit(&mut r, &mut o, &mut blocks[b], stuck)?;
+        }
+        if r.best == before {
+            return Ok(());
+        }
+    }
+    Err(lost())
+}
+
+/// Alternate between models that descend from the best input and points that no model asked for.
+/// Some measurement ends the search with an error.
+fn rounds<O: Objective>(r: &mut Run, o: &mut O) -> Result<(), Halt>
+    uses io, alloc
+{
+    let mut blocks = grouped(&r.axes)?;
+    let mut round: usize = 0;
+    let mut stuck: Option<usize> = None;
+    for _ in 0..u64::MAX {
+        let calls: usize = r.observations.len();
+        descend(&mut r, &mut o, &mut blocks, stuck)?;
+        let before: usize = r.best;
+        stuck = Some(before);
+        for _ in 0..4u32 {
+            wander(&mut r, &mut o, &mut blocks, round)?;
+            round = round +% 1;
+            if r.best != before {
+                break;
+            }
+        }
+        if r.observations.len() == calls {
+            let unseen = next_unseen(&mut r)?;
+            match unseen {
+                Some(x) => {
+                    probe(&mut r, &mut o, x)?;
+                }
+                None => {
+                    // Growing scales always reach new points on an open side.
+                    if is_finite(&r.bounds) {
+                        return Err(Halt::Stop(Stop::Exhausted));
+                    }
+                }
+            }
+        }
+    }
+    Err(lost())
+}
+
+/// Search until something stops it.
+fn explore<O: Objective>(r: &mut Run, o: &mut O) -> Result<(), Halt>
+    uses io, alloc
+{
+    let x = same(&r.origin)?;
+    probe(&mut r, &mut o, x)?;
+    if r.guide {
+        guided_start(&mut r, &mut o)?;
+    }
+    rounds(&mut r, &mut o)
+}
+
+/// Whether a search that minimizes the guide ran off its domain or seems to decrease forever.
+/// `end` says how it ended. A failure of the search itself is passed on.
+fn runaway(t: &Run, end: Result<(), Halt>) -> Result<bool, Halt>
+    uses alloc
+{
+    match end {
+        Ok(_) => Err(lost()),
+        Err(h) => match h {
+            Halt::Stop(_) => {
+                let d = descent(&t)?;
+                match d {
+                    Some(_) => Ok(true),
+                    None => Ok(false),
+                }
+            }
+            Halt::Failed(f) => {
+                if t.trial.escaped || t.trial.rejected {
+                    return Ok(t.trial.escaped);
+                }
+                Err(Halt::Failed(f))
+            }
+        },
+    }
+}
+
+/// Search like `explore` for a guide, which has no guide of its own.
+fn explore_guide<O: Objective>(t: &mut Run, o: &mut O) -> Result<(), Halt>
+    uses io, alloc
+{
+    let x = same(&t.origin)?;
+    probe(&mut t, &mut o, x)?;
+    rounds(&mut t, &mut o)
+}
+
+/// Minimize the guide itself and measure its best input. This jump may reach 65,536 bits at once.
+fn guided_start<O: Objective>(r: &mut Run, o: &mut O) -> Result<(), Halt>
+    uses io, alloc
+{
+    let bounds = same(&r.bounds)?;
+    let axes = same(&r.axes)?;
+    let origin = same(&r.origin)?;
+    let mut t: Run = begin(bounds, GUIDE_CALLS, axes, origin, start_width(&r.bounds));
+    let bits: u64 = reach(&r);
+    t.trial.on = true;
+    t.trial.limit = if bits < WIDE_BITS { WIDE_BITS } else { bits };
+    let end = explore_guide(&mut t, &mut o);
+    r.guidance.evaluations = r.guidance.evaluations +% t.guidance.evaluations;
+    let away = runaway(&t, end)?;
+    if away || t.trial.low == None {
+        return Ok(());
+    }
+    let x = same(&t.trial.at)?;
+    r.guidance.start = Some(same(&x)?);
+    let origin_at: usize = r.best;
+    suggest(&mut r, &mut o, x)?;
+    if r.best == origin_at {
+        r.doubt = PATIENCE;
+    }
+    Ok(())
+}
+
+/// The bits of the widest endpoint, and at least 64.
+fn start_width(bounds: &[Bound]) -> u64 {
+    let mut most: u64 = 64;
+    for j in 0..bounds.len() {
+        let (lo, hi) = bounds[j];
+        most = wider(wider(most, lo), hi);
+    }
+    most
+}
+
+fn wider(n: u64, x: Option<BigInt>) -> u64 {
+    match x {
+        Some(v) => if bits(v) > n { bits(v) } else { n },
+        None => n,
+    }
+}
+
+/// The first coordinate of a search: the middle of an interval, its only end, or 0. Nothing for
+/// an empty interval.
+fn middle(b: Bound) -> Option<BigInt> {
+    let (lo, hi) = b;
+    match lo {
+        Some(l) => match hi {
+            Some(h) => if h < l { None } else { Some((l + h + 1) >> 1) },
+            None => Some(l),
+        },
+        None => match hi {
+            Some(h) => Some(h),
+            None => Some(0),
+        },
+    }
+}
+
+fn origin_of(bounds: &[Bound]) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for j in 0..bounds.len() {
+        match middle(bounds[j]) {
+            Some(x) => {
+                add(&mut out, x)?;
+            }
+            None => {
+                return Err(refused("minimum exceeds maximum"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The coordinates with more than one legal value.
+fn axes_of(bounds: &[Bound]) -> Result<Vec<usize>, Halt>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..bounds.len() {
+        let (lo, hi) = bounds[j];
+        if lo == None || lo != hi {
+            add(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Enter the measurements of an earlier search.
+fn remember(r: &mut Run, prior: &[(Vec<BigInt>, BigInt)]) -> Result<(), Halt>
+    uses alloc
+{
+    for i in 0..prior.len() {
+        if !inside(&r.bounds, &prior[i].0) {
+            return Err(refused("a prior measurement is outside the bounds"));
+        }
+        if lookup(&r.saved, &r.prior, &prior[i].0) != None {
+            return Err(refused("a prior measurement is repeated"));
+        }
+        let x = same(&prior[i].0)?;
+        enter(&mut r.saved, &x)?;
+        add(&mut r.prior, Observation { input: x, value: prior[i].1, index: None })?;
+    }
+    r.waiting = r.prior.len();
+    Ok(())
+}
+
+/// The first lowest of some measurements.
+fn lowest(rows: &[Observation]) -> usize {
+    let mut best: usize = 0;
+    let mut low: BigInt = 0;
+    for i in 0..rows.len() {
+        if i == 0 || rows[i].value < low {
+            low = rows[i].value;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Whether measurements already answer the question.
+fn answered(rows: &[Observation], target: Option<BigInt>, floor: Option<BigInt>) -> Option<Stop> {
+    if let Some(t) = target {
+        for i in 0..rows.len() {
+            if rows[i].value <= t {
+                return Some(Stop::Target);
+            }
+        }
+    }
+    if let Some(f) = floor {
+        for i in 0..rows.len() {
+            if rows[i].value == f {
+                return Some(Stop::LowerBound);
+            }
+        }
+    }
+    None
+}
+
+fn attempt<O: Objective>(s: Search, o: &mut O) -> Result<Minimum, Halt>
+    uses io, alloc
+    ensures s.budget == 0 ==> is_err(result)
+{
+    if s.budget == 0 || s.bounds.len() == 0 {
+        return Err(refused("minimization needs a positive budget and at least one coordinate"));
+    }
+    let origin = origin_of(&s.bounds)?;
+    let axes = axes_of(&s.bounds)?;
+    let bounds = same(&s.bounds)?;
+    let mut r: Run = begin(bounds, s.budget, axes, origin, start_width(&s.bounds));
+    r.target = s.target;
+    r.floor = s.floor;
+    r.guide = s.guide;
+    remember(&mut r, &s.prior)?;
+    // Earlier measurements may already suffice. Report the best of all.
+    if let Some(stop) = answered(&r.prior, s.target, s.floor) {
+        let count: usize = r.prior.len();
+        let best: usize = lowest(&r.prior);
+        let rows: Vec<Observation> = mem_replace(&mut r.prior, vec_new());
+        return Ok(
+            Minimum {
+                best: best,
+                observations: rows,
+                stop: stop,
+                reused: count,
+                descent: None,
+                guidance: if s.guide { Some(no_guidance()) } else { None },
+            },
+        );
+    }
+    let end = explore(&mut r, &mut o);
+    let stop: Stop = stopped(end)?;
+    let falling = descent(&r)?;
+    let rows: Vec<Observation> = mem_replace(&mut r.observations, vec_new());
+    let guidance: Guidance = mem_replace(&mut r.guidance, no_guidance());
+    Ok(
+        Minimum {
+            best: r.best,
+            observations: rows,
+            stop: stop,
+            reused: r.reused,
+            descent: falling,
+            guidance: if s.guide { Some(guidance) } else { None },
+        },
+    )
+}
+
+/// Why the search ended, unless it failed.
+fn stopped(end: Result<(), Halt>) -> Result<Stop, Halt> {
+    match end {
+        Ok(_) => Err(lost()),
+        Err(h) => match h {
+            Halt::Stop(s) => Ok(s),
+            Halt::Failed(f) => Err(Halt::Failed(f)),
+        },
+    }
+}
+
+pub fn minimize<O: Objective>(
+    bounds: &[Bound],
+    budget: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    o: &mut O,
+) -> Result<Minimum, Failure> {
+    let own = same(&bounds);
+    match own {
+        Ok(b) => {
+            let s: Search = Search {
+                bounds: b,
+                budget: budget,
+                target: target,
+                floor: floor,
+                prior: vec_new(),
+                guide: false,
+            };
+            run(s, &mut o)
+        }
+        Err(h) => Err(failure(h)),
+    }
+}
+
+/// The failure that ended a search. Only a mistake here would let a normal end arrive.
+fn failure(h: Halt) -> Failure {
+    match h {
+        Halt::Failed(f) => f,
+        Halt::Stop(_) => plain(Error::Limit),
+    }
+}
+
+impl Search {
+    pub fn new(bounds: Vec<Bound>, budget: usize) -> Search {
+        Search {
+            bounds: bounds,
+            budget: budget,
+            target: None,
+            floor: None,
+            prior: vec_new(),
+            guide: false,
+        }
+    }
+}
+
+pub fn run<O: Objective>(s: Search, o: &mut O) -> Result<Minimum, Failure> {
+    let end = attempt(s, &mut o);
+    match end {
+        Ok(m) => Ok(m),
+        Err(h) => Err(failure(h)),
+    }
+}

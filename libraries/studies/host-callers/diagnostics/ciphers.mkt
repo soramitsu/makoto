@@ -1,0 +1,179 @@
+// Modules: chacha20 poly1305 argon2id
+// Peer ciphers against rows of independent keystreams, authenticators and
+// digests. Every buffer that a caller can see is compared.
+use poly1305::Mac;
+
+fn little32(bytes: &[u8; 16]) -> u32 {
+    return bytes[0] as u32 + bytes[1] as u32 * 256 + bytes[2] as u32 * 65536 + bytes[3] as u32 * 16777216;
+}
+
+fn stream(key: &[u8; 32], nonce: &[u8; 12], counter: u32, source: &[u8], length: usize, capacity: usize, some: bool, want: &[u8], n: &mut usize) uses io, alloc {
+    // The inverse of each expected byte shows a missed write.
+    let mut out: Vec<u8> = vec_new();
+    let mut left: Vec<u8> = vec_new();
+    for i in 0..capacity {
+        let mut before: u8 = 0xa5;
+        let mut after: u8 = 0xa5;
+        if some && i < want.len() {
+            before = want[i] ^ 255;
+            after = want[i];
+        }
+        let room: bool = vec_try_reserve(&mut out, 1);
+        assert room;
+        vec_push(&mut out, before);
+        let more: bool = vec_try_reserve(&mut left, 1);
+        assert more;
+        vec_push(&mut left, after);
+    }
+    let ok: bool = chacha20::xor_prefix(&key, &nonce, counter, &source, length, &mut out);
+    trial::check(ok == some && trial::same(&out, &left), b"chacha20::xor_prefix", &mut n);
+}
+
+fn chacha(data: &[u8], row: &trial::Row, n: &mut usize) uses io, alloc {
+    assert row.count == 8;
+    let key: [u8; 32] = trial::decode32(&data[row.start[1]..row.stop[1]]);
+    let mut raw: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[2]..row.stop[2]], &mut raw);
+    assert raw.len() == 16;
+    let mut tail: [u8; 16] = [0; 16];
+    let mut nonce: [u8; 12] = [0; 12];
+    for i in 0usize..16 {
+        tail[i] = raw[i];
+        if i >= 4 { nonce[i - 4] = raw[i]; }
+    }
+    let counter: u32 = little32(&tail);
+    let block: [u8; 64] = chacha20::block(&key, &nonce, counter);
+    trial::check(trial::shows(&data[row.start[3]..row.stop[3]], &block), b"chacha20::block", &mut n);
+    let subkey: [u8; 32] = chacha20::hchacha(&key, &tail);
+    trial::check(trial::shows(&data[row.start[4]..row.stop[4]], &subkey), b"chacha20::hchacha", &mut n);
+    let mut input: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[5]..row.stop[5]], &mut input);
+    let size: usize = input.len();
+    trial::append(&mut input, b"\x01\x02\x03");
+    let verdict: u8 = data[row.start[6]];
+    assert row.stop[6] - row.start[6] == 1 && (verdict == 48 || verdict == 49);
+    let some: bool = verdict == 49;
+    let mut want: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[7]..row.stop[7]], &mut want);
+    if some { assert want.len() == size; } else { assert want.len() == 0; }
+    stream(&key, &nonce, counter, &input[0..size], size, size, some, &want, &mut n);
+    stream(&key, &nonce, counter, &input, size, size + 7, some, &want, &mut n);
+    if size > 0 { stream(&key, &nonce, counter, &input, size, size - 1, false, b"", &mut n); }
+    stream(&key, &nonce, counter, &input, size + 4, size + 7, false, b"", &mut n);
+}
+
+fn part(state: &mut Mac, text: &[u8], tag: &[u8], n: &mut usize) uses io, alloc {
+    let mut padded: Vec<u8> = vec_new();
+    trial::append(&mut padded, &text);
+    trial::append(&mut padded, b"\x55\xaa");
+    let ok: bool = poly1305::update(&mut state, &padded, text.len());
+    trial::check(ok, b"poly1305::update", &mut n);
+    let mut next: Mac = state;
+    let refused: bool = !poly1305::update(&mut next, &padded, padded.len() + 1);
+    trial::check(refused && poly1305::trial_same(&next, &state), b"poly1305::update", &mut n);
+    let answer: [u8; 16] = poly1305::finish(&state);
+    trial::check(trial::shows(&tag, &answer), b"poly1305::finish", &mut n);
+}
+
+fn poly(data: &[u8], row: &trial::Row, n: &mut usize) uses io, alloc {
+    assert row.count == 6;
+    let key: [u8; 32] = trial::decode32(&data[row.start[1]..row.stop[1]]);
+    let mut text: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[2]..row.stop[2]], &mut text);
+    let cut: usize = trial::number(&data[row.start[3]..row.stop[3]]) as usize;
+    let mut state: Mac = poly1305::new(&key);
+    n += 1;
+    part(&mut state, &text[0..cut], &data[row.start[4]..row.stop[4]], &mut n);
+    part(&mut state, &text[cut..text.len()], &data[row.start[5]..row.stop[5]], &mut n);
+}
+
+fn argon(data: &[u8], row: &trial::Row, n: &mut usize) uses io, alloc {
+    assert row.count == 8;
+    let memory: usize = trial::number(&data[row.start[1]..row.stop[1]]) as usize;
+    let passes: u64 = trial::number(&data[row.start[2]..row.stop[2]]);
+    let lanes: usize = trial::number(&data[row.start[3]..row.stop[3]]) as usize;
+    let split: usize = trial::number(&data[row.start[4]..row.stop[4]]) as usize;
+    let mut message: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[5]..row.stop[5]], &mut message);
+    let mut salt: Vec<u8> = vec_new();
+    trial::decode(&data[row.start[6]..row.stop[6]], &mut salt);
+    let want: [u8; 32] = trial::decode32(&data[row.start[7]..row.stop[7]]);
+    let blocks: usize = memory / (4 * lanes) * (4 * lanes);
+    let right: usize = 1024 * (blocks - split);
+    for spare in 0usize..2 {
+        let mut first: Vec<u8> = vec_new();
+        trial::fill(&mut first, 1024 * split, 0x5a);
+        let mut second: Vec<u8> = vec_new();
+        trial::fill(&mut second, right + 1024 * spare, 0xa5);
+        let mut out: [u8; 32] = [0; 32];
+        for i in 0usize..32 { out[i] = want[i] ^ 255; }
+        let ok: bool = argon2id::hash32(&message, &salt, memory as u32, passes as u32, lanes as u32, &mut first, &mut second, &mut out);
+        trial::check(ok && out == want && trial::starts(&second[right..second.len()], b"", 0xa5),
+            b"argon2id::hash32", &mut n);
+    }
+}
+
+fn refusals(n: &mut usize) uses io, alloc {
+    let memory: [u32; 11] = [7, 8, 8, 8, 8, 8, 8, 16, 15, 4294967295, 4294967295];
+    let passes: [u32; 11] = [1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    let lanes: [u32; 11] = [1, 1, 0, 1, 1, 1, 1, 2, 1, 1, 16777216];
+    let salts: [usize; 11] = [8, 8, 8, 7, 8, 8, 8, 8, 8, 8, 8];
+    let firsts: [usize; 11] = [4096, 4096, 4096, 4096, 4097, 4096, 4096, 7168, 4096, 4096, 4096];
+    let seconds: [usize; 11] = [4096, 4096, 4096, 4096, 4096, 4097, 3072, 8192, 7168, 4096, 4096];
+    let salt: [u8; 8] = [1; 8];
+    for i in 0usize..11 {
+        let mut first: Vec<u8> = vec_new();
+        trial::fill(&mut first, firsts[i], 77);
+        let mut second: Vec<u8> = vec_new();
+        trial::fill(&mut second, seconds[i], 66);
+        let mut out: [u8; 32] = [55; 32];
+        let ok: bool = argon2id::hash32(b"test", &salt[0..salts[i]], memory[i], passes[i], lanes[i], &mut first, &mut second, &mut out);
+        trial::check(!ok && trial::starts(&first, b"", 77) && trial::starts(&second, b"", 66) && trial::starts(&out, b"", 55),
+            b"argon2id::hash32 refusal", &mut n);
+    }
+}
+
+// A one-byte credit record leaves 524,303 bytes for each suffix check to
+// visit. The first keystream byte comes from ciphers.py.
+fn scratch() uses io, alloc {
+    let key: [u8; 32] = [0; 32];
+    let nonce: [u8; 12] = [0; 12];
+    let mut out: Vec<u8> = vec_new();
+    trial::fill(&mut out, 524304, 0);
+    let mut n: usize = 0;
+    let ok: bool = chacha20::xor_prefix(&key, &nonce, 1, b"\x00", 1, &mut out);
+    trial::check(ok && trial::starts(&out, b"\x9f", 0), b"peer scratch", &mut n);
+    trial::matched(b"peer scratch", n);
+}
+
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut n: usize = 0;
+    let mut streams: usize = 0;
+    let mut macs: usize = 0;
+    let mut digests: usize = 0;
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let stop: usize = trial::find(&data, at, data.len(), 10);
+        let row: trial::Row = trial::row(&data, at, stop);
+        if trial::same(&data[row.start[0]..row.stop[0]], b"chacha") {
+            chacha(&data, &row, &mut n);
+            streams += 1;
+        } else if trial::same(&data[row.start[0]..row.stop[0]], b"poly") {
+            poly(&data, &row, &mut n);
+            macs += 1;
+        } else {
+            assert trial::same(&data[row.start[0]..row.stop[0]], b"argon");
+            argon(&data, &row, &mut n);
+            digests += 1;
+        }
+        at = stop + 1;
+    }
+    assert streams == 30 && macs == 150 && digests == 5;
+    refusals(&mut n);
+    trial::matched(b"total", n);
+    scratch();
+}

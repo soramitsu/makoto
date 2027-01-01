@@ -1,0 +1,189 @@
+use std::byte_pool::empty_pool;
+use std::byte_pool::Pool;
+
+/// Polynomials over interned atoms, in flat tables. A polynomial is a
+/// position in words. The word there is zero for an unknown value and one
+/// more than the number of terms otherwise. A term takes three words: its
+/// monomial and the two halves of its coefficient. Terms keep the order in
+/// which they were made.
+///
+/// atoms: four words each. The tag, then for a variable (0) or parameter
+/// (1) its function, its name in names, and one for a length. For an
+/// operation (2 + code) the first argument in args, their number, and zero.
+/// texts and text_ends: the printed tuple of each atom, which identifies
+/// it and orders the atoms of a monomial.
+/// members and member_ends: the atoms of each monomial. Monomial zero is
+/// the empty product.
+pub struct Table {
+    pub words: Vec<usize>,
+    pub atoms: Vec<usize>,
+    pub args: Vec<usize>,
+    pub names: Pool,
+    pub keys: Pool,
+    pub texts: Vec<u8>,
+    pub text_ends: Vec<usize>,
+    pub products: Pool,
+    pub members: Vec<usize>,
+    pub member_ends: Vec<usize>,
+}
+
+/// A table for examples.
+pub spec fn empty_table() -> Table {
+    Table { words:[], atoms:[], args:[], names:empty_pool(), keys:empty_pool(), texts:[], text_ends:[],
+            products:empty_pool(), members:[], member_ends:[] }
+}
+
+pub const EDIV: u8 = 0;
+pub const EMOD: u8 = 1;
+pub const MAX: u8 = 2;
+pub const MIN: u8 = 3;
+pub const SHL_INT: u8 = 4;
+pub const SHR_INT: u8 = 5;
+pub const SHL: u8 = 6;
+pub const SHR: u8 = 7;
+pub const POW2: u8 = 8;
+pub const UINT: u8 = 9;
+pub const RANGE: u8 = 10;
+
+/// The name of an operation in the text of an atom.
+pub fn operation(code: u8) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(s) => code <= RANGE, None => true, };
+example operation(11) admits None;
+example operation(11) forbids Some([112]);
+
+/// Byte order of two texts, as a strict comparison.
+pub fn less(a: &[u8], b: &[u8]) -> bool
+    ensures b.len() == 0 ==> !result;
+example less(b"ab",b"abc") == true;
+example less(b"b",b"abc") == false;
+example less(b"b",b"") != true;
+
+/// The low and high half of a number with 128 bits in two's complement.
+/// Numbers outside that range are refused.
+pub fn halves(n: BigInt) -> Option<[usize;2]>
+    ensures match result {
+        Some(w) => n >= -170141183460469231731687303715884105728 && n <= 170141183460469231731687303715884105727,
+        None => true,
+    };
+example halves(5) admits Some([5,0]);
+example halves(-1) admits Some([18446744073709551615,18446744073709551615]);
+example halves(170141183460469231731687303715884105728) forbids Some([0,9223372036854775808]);
+
+pub fn whole(low: usize, high: usize) -> BigInt
+    ensures result == if high >= 9223372036854775808 { high * 18446744073709551616 + low - 340282366920938463463374607431768211456 }
+                      else { high * 18446744073709551616 + low };
+example whole(5,0) == 5;
+example whole(18446744073709551615,18446744073709551615) == -1;
+example whole(5,0) != -5;
+
+pub fn table() -> Option<Table>
+    uses alloc
+    ensures match result { Some(t) => t.words.len() == 0, None => true, };
+example table() admits None;
+example table() forbids Some(Table { words:[1], atoms:[], args:[], names:empty_pool(), keys:empty_pool(),
+    texts:[], text_ends:[], products:empty_pool(), members:[], member_ends:[] });
+
+/// Whether the value at a position is known.
+pub fn known(t: &Table, p: usize) -> bool
+    ensures result ==> p < t.words.len();
+example known(empty_table(),0) == false;
+example known(empty_table(),0) != true;
+
+/// The number of terms.
+pub fn terms(t: &Table, p: usize) -> usize
+    ensures p >= t.words.len() ==> result == 0;
+example terms(empty_table(),0) == 0;
+example terms(empty_table(),0) != 1;
+
+/// The monomial of a term.
+pub fn monomial(t: &Table, p: usize, i: usize) -> Option<usize>
+    ensures match result { Some(_) => p < t.words.len(), None => true, };
+example monomial(empty_table(),0,0) admits None;
+example monomial(empty_table(),0,0) forbids Some(0);
+
+/// The coefficient of a term.
+pub fn coefficient(t: &Table, p: usize, i: usize) -> Option<BigInt>
+    ensures match result { Some(_) => p < t.words.len(), None => true, };
+example coefficient(empty_table(),0,0) admits None;
+example coefficient(empty_table(),0,0) forbids Some(0);
+
+pub fn unknown(t: &mut Table) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example unknown(empty_table() => empty_table()) admits None;
+example unknown(empty_table() => empty_table()) forbids Some(0);
+
+/// A number. Zero has no terms.
+pub fn number(t: &mut Table, n: BigInt) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example number(empty_table() => empty_table(),5) admits None;
+example number(empty_table() => empty_table(),5) forbids Some(0);
+
+/// a + s * b. The terms of a keep their places, new ones follow, and a
+/// term that becomes zero goes away. Unknown operands stay unknown.
+pub fn add(t: &mut Table, a: usize, b: usize, s: BigInt) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example add(empty_table() => empty_table(),0,0,1) admits None;
+example add(empty_table() => empty_table(),0,0,1) forbids Some(0);
+
+/// The product of two polynomials, unknown if a factor is.
+pub fn multiply(t: &mut Table, a: usize, b: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example multiply(empty_table() => empty_table(),0,0) admits None;
+example multiply(empty_table() => empty_table(),0,0) forbids Some(0);
+
+/// The same terms in any order, or both unknown.
+pub fn same(t: &Table, a: usize, b: usize) -> bool
+    ensures a == b ==> result;
+example same(empty_table(),0,0) == true;
+example same(empty_table(),0,0) != false;
+
+/// The value of a polynomial without atoms.
+pub fn constant(t: &Table, p: usize) -> Option<BigInt>
+    ensures match result { Some(_) => p < t.words.len(), None => true, };
+example constant(empty_table(),0) admits None;
+example constant(empty_table(),0) forbids Some(0);
+
+/// The polynomial of one variable (tag 0) or parameter (tag 1).
+pub fn variable(t: &mut Table, tag: usize, f: usize, function: &[u8], name: &[u8], length: bool) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example variable(empty_table() => empty_table(),0,0,b"zf",b"zx",false) admits None;
+example variable(empty_table() => empty_table(),0,0,b"zf",b"zx",false) forbids Some(0);
+
+/// The polynomial of one operation, unknown if an operand is.
+pub fn operate(t: &mut Table, code: u8, args: &[usize]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example operate(empty_table() => empty_table(),MAX,[0,0]) admits None;
+example operate(empty_table() => empty_table(),MAX,[0,0]) forbids Some(0);
+
+/// The polynomial of an atom that the table already holds.
+pub fn atom(t: &mut Table, a: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(p) => p < t.words.len(), None => true, };
+example atom(empty_table() => empty_table(),0) admits None;
+example atom(empty_table() => empty_table(),0) forbids Some(0);
+
+/// The number of atoms.
+pub fn size(t: &Table) -> usize
+    ensures result == t.text_ends.len();
+example size(empty_table()) == 0;
+example size(empty_table()) != 1;
+
+/// The first position and the end of the atoms of a monomial in members.
+pub fn factors(t: &Table, m: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= t.members.len(), None => true, };
+example factors(empty_table(),0) admits None;
+example factors(empty_table(),0) forbids Some([0,1]);
+
+/// The printed text of an atom, as a range of texts.
+pub fn text(t: &Table, a: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] <= r[1] && r[1] <= t.texts.len(), None => true, };
+example text(empty_table(),0) admits None;
+example text(empty_table(),0) forbids Some([0,1]);
+

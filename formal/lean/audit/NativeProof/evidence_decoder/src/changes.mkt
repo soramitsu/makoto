@@ -1,0 +1,58 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_unique;
+
+pub fn count(changes: &[u8]) -> Option<Vec<u8>> {
+    if changes.len() == 0 { return None; }
+    let rows = array_offsets(&changes,0)?;
+    if rows.len() == 0 { return None; }
+    digits(rows.len() as u64)
+}
+
+fn mark(i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    let open = concat(b"@@",&n)?;
+    concat(&open,b"@@")
+}
+
+// Every edit is found in the text as it was, so that two texts can change
+// places. The sites are marked first and filled in afterwards.
+pub fn changed(changes: &[u8], index: usize, module: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if changes.len() == 0 || text.len() == 0 { return None; }
+    if !equal(&module,b"check") && !equal(&module,b"prepare") && !equal(&module,b"data") { return None; }
+    let rows = array_offsets(&changes,0)?;
+    if index >= rows.len() { return None; }
+    let edits = array_offsets(&changes,field(&changes,rows[index],b"changes"))?;
+    if edits.len() == 0 { return None; }
+    if find(&text,b"@@",0) < text.len() { return None; }
+    let mut out = copy(&text)?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let name = string(&changes,item(&changes,edits[i],0))?;
+        if !equal(&name,b"check") && !equal(&name,b"prepare") && !equal(&name,b"data") { return None; }
+        if !equal(&name,&module) { continue; }
+        let before = string(&changes,item(&changes,edits[i],1))?;
+        let after = string(&changes,item(&changes,edits[i],2))?;
+        if equal(&before,&after) { return None; }
+        let place = mark(i)?;
+        let next = replace_unique(&out,&before,&place)?;
+        out = next;
+    }
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let name = string(&changes,item(&changes,edits[i],0))?;
+        if !equal(&name,&module) { continue; }
+        let after = string(&changes,item(&changes,edits[i],2))?;
+        let place = mark(i)?;
+        let next = replace_unique(&out,&place,&after)?;
+        out = next;
+    }
+    Some(out)
+}

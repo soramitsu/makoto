@@ -1,0 +1,115 @@
+use learn_failure::{Failure, silent};
+use learn_sample::{Bounds, Linear};
+use learn_tree::Tree;
+use ml_error::Error;
+
+/// The coordinate is `first`, or `max(first, second)` when both are present. Taking opposite
+/// forms gives a folded coordinate without signed abs overflow.
+pub struct Coordinate {
+    pub first: Linear,
+    pub second: Option<Linear>,
+}
+
+impl Coordinate {
+    /// The value on `row`, or `None` when one of the forms has none.
+    pub fn value(&self, row: &[i64]) -> Option<i64>
+        ensures row.len() != self.first.weights.len() ==> result == None;
+
+    /// Whether both have the same forms.
+    pub fn same(&self, other: &Coordinate) -> bool
+        ensures self.first.bias != other.first.bias ==> !result;
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Coordinate, Failure>
+        uses alloc
+        ensures match result {
+            Ok(c) => c.first.bias == self.first.bias,
+            Err(_) => true,
+        };
+}
+
+/// An integer model of one output.
+pub enum Model {
+    Constant(i64),
+    Affine { linear: Linear, divisor: i64 },
+    /// A skip connection and a weighted sum of rectified affine functions.
+    Relu { linear: Linear, hidden: Vec<(Linear, i64)>, divisor: i64 },
+    /// Rectified hidden layers with skip connections. Each unit consumes the inputs followed by
+    /// all earlier layers in layer-major order. The affine readout consumes that vector
+    /// including the last layer.
+    Deep { layers: Vec<Vec<Linear>>, readout: Linear, divisor: i64 },
+    Tree(Tree),
+    /// Signed residual corrections in training order, saturated only after the last tree.
+    Boosted { bias: i64, trees: Vec<Tree> },
+    Conic(learn_conic_cut::Cut),
+    Radial(learn_radial_cut::Cut),
+    /// Learn a decision tree in integer coordinates derived from the inputs.
+    Geometry { coordinates: Vec<Coordinate>, tree: Tree },
+}
+
+impl Model {
+    /// Checked integer arithmetic, truncating division and final saturation to `output`. The
+    /// value is `None` where the Rust library returns `None`: for an empty output range, a
+    /// malformed model, a row of another length and an intermediate that does not fit. The
+    /// error is a refused allocation, which only `Deep` can meet.
+    pub fn predict(&self, row: &[i64], output: Bounds) -> Result<Option<i64>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(r) => match r {
+                Some(y) => output.min <= y && y <= output.max,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+    /// Whether both are of one family with equal parameters.
+    pub fn same(&self, other: &Model) -> bool
+        ensures match self {
+            Model::Constant(a) => match other {
+                Model::Constant(b) => result == (a == b),
+                _ => !result,
+            },
+            _ => true,
+        };
+
+    /// Replace `out` by a copy. A refused allocation leaves `out` as it was. The contract says
+    /// only that such a failure has no message. That the copy is equal is tested, because three
+    /// models in one claim are more than the checker can follow.
+    pub fn copy_to(&self, out: &mut Model) -> Result<(), Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+example Model::predict(Model::Constant(300), [5], Bounds { min: 0, max: 255 }) == Ok(Some(255));
+example Model::predict(Model::Constant(300), [5], Bounds { min: 0, max: 255 }) != Ok(Some(300));
+example Model::same(Model::Constant(3), Model::Constant(3)) == true;
+example Model::same(Model::Constant(3), Model::Constant(4)) != true;
+example Model::copy_to(Model::Constant(3), Model::Constant(0) => Model::Constant(3)) == Ok(());
+example Model::copy_to(Model::Constant(3), Model::Constant(0) => Model::Constant(0)) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Coordinate::value(
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+    [5],
+) == Some(11);
+example Coordinate::value(
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+    [],
+) != Some(1);
+example Coordinate::same(
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+) == true;
+example Coordinate::same(
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+    Coordinate { first: Linear { bias: 3, weights: [2] }, second: None },
+) != true;
+example Coordinate::copied(
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+) == Ok(Coordinate { first: Linear { bias: 1, weights: [2] }, second: None });
+example Coordinate::copied(
+    Coordinate { first: Linear { bias: 1, weights: [2] }, second: None },
+) != Ok(Coordinate { first: Linear { bias: 3, weights: [2] }, second: None });

@@ -1,0 +1,123 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use batch_model::layout;
+use batch_model::Layout;
+
+fn refuted(out: &mut Writer, start: i64, pc: usize, mask: u32, label: &[u8]) uses alloc {
+    put(&mut out,b"counterexample\t");
+    integer(&mut out,start);
+    put(&mut out,b"\t");
+    number(&mut out,pc as u64);
+    put(&mut out,b"\t");
+    number(&mut out,mask as u64);
+    put(&mut out,b"\t");
+    put(&mut out,&label);
+    put(&mut out,b"\t-\n");
+}
+
+// The label and the reason have a tab between them.
+fn malformed(out: &mut Writer, start: i64, pc: usize, mask: u32, text: &[u8]) uses alloc {
+    put(&mut out,b"structural\t");
+    integer(&mut out,start);
+    put(&mut out,b"\t");
+    number(&mut out,pc as u64);
+    put(&mut out,b"\t");
+    number(&mut out,mask as u64);
+    put(&mut out,b"\t");
+    put(&mut out,&text);
+    put(&mut out,b"\n");
+}
+
+fn adaptive(out: &mut Writer, at: Layout) uses alloc {
+    refuted(&mut out,0,8,1,b"shape");
+    refuted(&mut out,0,59,0x400,b"capacity");
+    refuted(&mut out,0,756,0x400,b"sample threshold");
+    refuted(&mut out,at.slow,104,0x10000,b"maintenance flags");
+    refuted(&mut out,at.slow,109,1,b"counter overflow");
+    refuted(&mut out,at.slow,111,0x20000000,b"high carry");
+    refuted(&mut out,at.regular,783,0x340,b"waiver as credit");
+    refuted(&mut out,at.mixed,864,0x1000,b"fee carry");
+    refuted(&mut out,at.mixed,869,0x400,b"cursor");
+    refuted(&mut out,at.regular,879,0x11000000,b"publication carry");
+    refuted(&mut out,at.regular,973,0x11000000,b"refusal carry");
+    refuted(&mut out,at.mixed,916,32,b"invalid kind");
+    refuted(&mut out,at.regular,984,0x400,b"published limb");
+    refuted(&mut out,0,995,0x8000,b"SIMD restore");
+}
+
+fn valid_first(out: &mut Writer, at: Layout) uses alloc {
+    refuted(&mut out,0,8,1,b"shape");
+    refuted(&mut out,0,58,0x400,b"capacity");
+    refuted(&mut out,0,756,0x400,b"sample threshold");
+    refuted(&mut out,at.slow,99,0x10000,b"maintenance flags");
+    refuted(&mut out,at.slow,103,1,b"counter overflow");
+    refuted(&mut out,at.slow,111,0x20000000,b"high carry");
+    refuted(&mut out,at.regular,799,0x280,b"waiver as credit");
+    refuted(&mut out,at.mixed,860,0x1000,b"fee carry");
+    refuted(&mut out,at.mixed,865,0x400,b"cursor");
+    refuted(&mut out,at.regular,879,0x11000000,b"publication carry");
+    refuted(&mut out,at.regular,920,0x11000000,b"refusal carry");
+    refuted(&mut out,at.mixed,934,32,b"invalid kind");
+    refuted(&mut out,at.regular,991,0x400,b"published limb");
+    refuted(&mut out,0,1002,0x8000,b"SIMD restore");
+}
+
+// The residual form has one more subtraction, SUB X11, X4, X13.
+fn payment_first(out: &mut Writer, at: Layout, residual: bool) uses alloc {
+    refuted(&mut out,0,8,1,b"shape");
+    refuted(&mut out,0,58,0x400,b"capacity");
+    refuted(&mut out,0,749,0x400,b"sample threshold");
+    refuted(&mut out,at.slow,95,0x400,b"maintenance flags");
+    refuted(&mut out,at.slow,100,0x400,b"counter overflow");
+    refuted(&mut out,at.slow,108,0x20000000,b"high carry");
+    refuted(&mut out,at.regular,777,0x220,b"waiver as credit");
+    refuted(&mut out,at.mixed,if residual { 841 } else { 842 },0x1000,b"fee carry");
+    refuted(&mut out,at.mixed,847,0x400,b"cursor");
+    refuted(&mut out,at.regular,861,0x11000000,b"publication carry");
+    refuted(&mut out,at.regular,918,0x11000000,b"refusal carry");
+    refuted(&mut out,at.mixed,904,32,b"invalid kind");
+    refuted(&mut out,at.regular,974,0x400,b"published limb");
+    refuted(&mut out,0,983,0x8000,b"SIMD restore");
+    if residual { refuted(&mut out,at.mixed,842,0x40000000,b"add paid to maintenance"); }
+}
+
+pub fn table(raw: &[u8]) -> Option<Vec<u8>> {
+    let count = raw.len()/4;
+    let at = layout(count);
+    if raw.len() % 4 != 0 || count > 1008 || at.frame == 0 { return None; }
+    let mut out = writer();
+    if count == 989 { payment_first(&mut out,at,load32(&raw,842*4) == 0xcb0d008b); }
+    else if count == 1008 { valid_first(&mut out,at); }
+    else { adaptive(&mut out,at); }
+    let last = count-1;
+    let pair = if count == 989 { 174usize } else if count == 1008 { 181 } else { 180 };
+    let output = if count == 989 { 974usize } else if count == 1008 { 991 } else { 984 };
+    // A branch from the last word to the word before the first.
+    let back = 0x14000000u32 | (0x4000000-count as u32);
+    malformed(&mut out,0,pair,0x10000,b"vector pair\tdifferent vector count");
+    malformed(&mut out,0,34,0x400,b"stack depth\tstack pointer out of range");
+    malformed(&mut out,0,last,32,b"return register\tunsupported instruction");
+    malformed(&mut out,0,last,load32(&raw,last*4) ^ back,b"branch before entry\tbranch before function");
+    malformed(&mut out,at.regular,output,0x8000,b"output offset\tincomplete publication");
+    finish(out)
+}
+
+pub fn replaced(raw: &[u8], pc: usize, word: u32) -> Option<Vec<u8>> {
+    if raw.len() % 4 != 0 || pc >= raw.len()/4 { return None; }
+    let mut out = copy(&raw)?;
+    let stored = store32(&mut out,pc*4,word);
+    if !stored { return None; }
+    Some(out)
+}
+
+pub fn altered(raw: &[u8], pc: usize, mask: u32) -> Option<Vec<u8>> {
+    if raw.len() % 4 != 0 || pc >= raw.len()/4 { return None; }
+    replaced(&raw,pc,load32(&raw,pc*4) ^ mask)
+}

@@ -1,0 +1,189 @@
+use ml_neighbors_ball::ball_totals;
+use ml_neighbors_box::box_totals;
+use ml_neighbors_kernel::{Measure, reach};
+use ml_neighbors_scan::{gather, scan};
+use ml_vec::row_fits;
+
+/// The nodes to look at, with the bound of each.
+struct Stack {
+    depth: usize,
+    nodes: [usize; 64],
+    lows: [f64; 64],
+}
+
+fn put(v: &mut [usize], lows: &mut [f64], at: usize, node: usize, low: f64)
+    requires v.len() == lows.len()
+{
+    if at < v.len() {
+        v[at] = node;
+        lows[at] = low;
+    }
+}
+
+/// Put a node on the stack unless its bound is above the limit. False when there is no room.
+fn add(stack: &mut Stack, node: usize, low: f64, limit: f64) -> bool {
+    if low > limit {
+        return true;
+    }
+    let at = stack.depth;
+    if at >= 64 {
+        return false;
+    }
+    put(&mut stack.nodes, &mut stack.lows, at, node, low);
+    stack.depth = at + 1;
+    true
+}
+
+/// The bounds of pair `p`, and the order in which to look at its children: the nearer one has
+/// the smaller number in `near`.
+fn bound_pair(
+    m: Measure,
+    bounds: &[f64],
+    pairs: usize,
+    width: usize,
+    p: usize,
+    q: &[f64],
+    limit: f64,
+    round: bool,
+    low: &mut [f64],
+    near: &mut [f64],
+)
+    requires bounds.len() == pairs * width && low.len() == 2 && near.len() == 2
+    requires round ==> width == 2 * q.len() + 2
+    requires !round ==> width == 4 * q.len()
+    ensures low.len() == old(low).len()
+    ensures near.len() == old(near).len()
+{
+    if p < pairs {
+        proof {
+            row_fits(p as int, pairs as int, width as int);
+        }
+        if round {
+            ball_totals(m, &bounds[p * width..p * width + width], &q, &mut low, &mut near);
+        } else {
+            box_totals(m, &bounds[p * width..p * width + width], &q, limit, &mut low);
+            near[0] = low[0];
+            near[1] = low[1];
+        }
+    }
+}
+
+/// Put the children `child` and `child + 1` on the stack, the nearer one last.
+fn open(t: &Tree, m: Measure, child: usize, q: &[f64], limit: f64, stack: &mut Stack) -> bool
+    requires fits(t, q.len() as int) && t.nodes > 0 && child > 0
+{
+    if child == usize::MAX {
+        return false;
+    }
+    let mut low: [f64; 2] = [0.0; 2];
+    let mut near: [f64; 2] = [0.0; 2];
+    bound_pair(
+        m,
+        &t.bounds,
+        t.pairs,
+        t.width,
+        (child - 1) / 2,
+        &q,
+        limit,
+        t.round,
+        &mut low,
+        &mut near,
+    );
+    if near[1] < near[0] {
+        let first = add(&mut stack, child, low[0], limit);
+        let second = add(&mut stack, child + 1, low[1], limit);
+        return first && second;
+    }
+    let first = add(&mut stack, child + 1, low[1], limit);
+    let second = add(&mut stack, child, low[0], limit);
+    first && second
+}
+
+fn root() -> Stack {
+    Stack { depth: 1, nodes: [0; 64], lows: [0.0; 64] }
+}
+
+pub fn walk(
+    t: &Tree,
+    s: &Store,
+    q: &[f64],
+    skipped: usize,
+    ds: &mut [f64],
+    rows: &mut [usize],
+) -> bool {
+    let m = s.measure;
+    let mut stack = root();
+    let mut limit = reach(m, ds[0]);
+    for _step in 0..t.nodes
+        invariant ds.len() == old(ds).len()
+        invariant rows.len() == old(rows).len()
+    {
+        if stack.depth == 0 || stack.depth > 64 {
+            return stack.depth == 0;
+        }
+        let at = stack.depth - 1;
+        stack.depth = at;
+        let i = stack.nodes[at];
+        if !(stack.lows[at] > limit) && i < t.nodes {
+            let child = t.child[i];
+            if child == 0 {
+                let from = t.from[i];
+                let to = t.to[i];
+                if from <= to && to <= s.panels {
+                    scan(&s, from, to, &q, skipped, &mut ds, &mut rows);
+                    limit = reach(m, ds[0]);
+                }
+            } else {
+                let fits = open(&t, m, child, &q, limit, &mut stack);
+                if !fits {
+                    return false;
+                }
+            }
+        }
+    }
+    stack.depth == 0
+}
+
+pub fn walk_around(
+    t: &Tree,
+    s: &Store,
+    q: &[f64],
+    skipped: usize,
+    radius: f64,
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error> {
+    let m = s.measure;
+    let mut stack = root();
+    let limit = reach(m, radius);
+    for _step in 0..t.nodes {
+        if stack.depth == 0 {
+            return Ok(());
+        }
+        if stack.depth > 64 {
+            return Err(Error::Limit);
+        }
+        let at = stack.depth - 1;
+        stack.depth = at;
+        let i = stack.nodes[at];
+        if i < t.nodes {
+            let child = t.child[i];
+            if child == 0 {
+                let from = t.from[i];
+                let to = t.to[i];
+                if from <= to && to <= s.panels {
+                    gather(&s, from, to, &q, skipped, radius, &mut ds, &mut rows)?;
+                }
+            } else {
+                let fits = open(&t, m, child, &q, limit, &mut stack);
+                if !fits {
+                    return Err(Error::Limit);
+                }
+            }
+        }
+    }
+    if stack.depth != 0 {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}

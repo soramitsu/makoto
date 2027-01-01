@@ -1,0 +1,199 @@
+use ml_model_numbers::{middle_of, sort_numbers};
+use ml_random::{below, seeded};
+use ml_real::INFINITY;
+use ml_vec::push;
+use ml_vector::all_finite;
+
+/// Up to this many pairs all slopes are kept and sorted. It is also the size of the sample.
+const FEW: usize = 65536;
+
+/// How far the limits lie from the middle of the sample. The rank of the median in it has a
+/// standard deviation of 128.
+const REACH: usize = 640;
+
+/// The slopes below the lower limit, at the limits, and between them.
+struct Tally {
+    pairs: usize,
+    below: usize,
+    at_low: usize,
+    at_high: usize,
+    between: Vec<f64>,
+}
+
+fn more(n: usize) -> usize {
+    if n < usize::MAX { n + 1 } else { n }
+}
+
+/// Count the slopes against the limits, and keep those between them.
+fn tally(x: &[f64], y: &[f64], low: f64, high: f64) -> Result<Tally, Error>
+    uses alloc
+    requires x.len() == y.len()
+{
+    let mut t = Tally { pairs: 0, below: 0, at_low: 0, at_high: 0, between: vec_new() };
+    for i in 0..x.len() {
+        for j in i + 1..x.len() {
+            if x[i] != x[j] {
+                let v = (y[j] - y[i]) / (x[j] - x[i]);
+                t.pairs = more(t.pairs);
+                if v < low {
+                    t.below = more(t.below);
+                } else if v == low {
+                    t.at_low = more(t.at_low);
+                } else if v < high {
+                    push(&mut t.between, v)?;
+                } else if v == high {
+                    t.at_high = more(t.at_high);
+                }
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// Whether the difference of the largest and the least number is finite.
+fn spans(v: &[f64]) -> bool {
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..v.len() {
+        low = if v[i] < low { v[i] } else { low };
+        high = if v[i] > high { v[i] } else { high };
+    }
+    high - low < INFINITY
+}
+
+/// The number of pairs with different `x`.
+fn count_pairs(x: &[f64]) -> Result<usize, Error>
+    uses alloc
+{
+    let mut v = ml_vec::copied(&x)?;
+    sort_numbers(&mut v)?;
+    let mut n: usize = 0;
+    let mut start: usize = 0;
+    for i in 0..v.len() {
+        if start < v.len() && v[i] != v[start] {
+            start = i;
+        }
+        // Every earlier number that differs lies before `start`.
+        n = if n <= usize::MAX - start { n + start } else { usize::MAX };
+    }
+    Ok(n)
+}
+
+/// A sorted sample of slopes, drawn with replacement.
+fn sample(x: &[f64], y: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires x.len() == y.len()
+{
+    let mut g = seeded(1);
+    let mut out: Vec<f64> = vec_new();
+    let n = x.len() as u64;
+    // Pairs with equal `x` are passed over. The number of tries has a limit in case they
+    // are nearly all.
+    for k in 0..16 * FEW {
+        if out.len() >= FEW || n == 0 {
+            break;
+        }
+        let one = below(&mut g, n);
+        let two = below(&mut g, n);
+        let (i, j) = (one as usize, two as usize);
+        if i < x.len() && j < x.len() && x[i] != x[j] {
+            push(&mut out, (y[j] - y[i]) / (x[j] - x[i]))?;
+        }
+    }
+    sort_numbers(&mut out)?;
+    Ok(out)
+}
+
+/// The slope of rank `k` from 0 on, or nothing when it lies outside of the limits.
+fn ranked(t: &Tally, low: f64, high: f64, k: usize) -> Option<f64> {
+    if k < t.below {
+        return None;
+    }
+    let mut left = k - t.below;
+    if left < t.at_low {
+        return Some(low);
+    }
+    left = left - t.at_low;
+    if left < t.between.len() {
+        return Some(t.between[left]);
+    }
+    left = left - t.between.len();
+    if left < t.at_high { Some(high) } else { None }
+}
+
+/// The mean of the slopes of the two middle ranks, or nothing when one lies outside.
+fn middle(x: &[f64], y: &[f64], low: f64, high: f64, pairs: usize) -> Result<Option<f64>, Error>
+    uses alloc
+    requires x.len() == y.len()
+{
+    let mut t = tally(&x, &y, low, high)?;
+    sort_numbers(&mut t.between)?;
+    if pairs == 0 {
+        return Ok(None);
+    }
+    let a = ranked(&t, low, high, (pairs - 1) / 2);
+    let b = ranked(&t, low, high, pairs / 2);
+    Ok(mean(a, b))
+}
+
+fn mean(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a {
+        Some(u) => match b {
+            Some(v) => Some(if u == v { u } else { 0.5 * u + 0.5 * v }),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn median(v: &mut Vec<f64>) -> Result<f64, Error>
+    uses alloc
+{
+    sort_numbers(&mut v)?;
+    Ok(middle_of(&v))
+}
+
+pub fn fit(x: &[f64], y: &[f64]) -> Result<Line, Error> {
+    if x.len() != y.len() {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&x) || !all_finite(&y) {
+        return Err(Error::Domain);
+    }
+    if !spans(&x) || !spans(&y) {
+        return Err(Error::Domain);
+    }
+    let pairs = count_pairs(&x)?;
+    if pairs == 0 {
+        return Err(Error::Domain);
+    }
+    let mut found: Option<f64> = None;
+    if pairs > FEW {
+        let s = sample(&x, &y)?;
+        let m = s.len() / 2;
+        if m > REACH && m + REACH < s.len() {
+            found = middle(&x, &y, s[m - REACH], s[m + REACH], pairs)?;
+        }
+    }
+    let slope = match found {
+        Some(v) => v,
+        // No sample, or the median was not between its limits: keep every slope.
+        None => match middle(&x, &y, -INFINITY, INFINITY, pairs)? {
+            Some(v) => v,
+            None => {
+                return Err(Error::Domain);
+            }
+        },
+    };
+    if !(f64_abs(slope) < INFINITY) {
+        return Err(Error::Domain);
+    }
+    let mut rest: Vec<f64> = vec_new();
+    for i in 0..x.len()
+        invariant x.len() == y.len()
+    {
+        push(&mut rest, y[i] - slope * x[i])?;
+    }
+    let intercept = median(&mut rest)?;
+    Ok(Line { slope: slope, intercept: intercept, pairs: pairs })
+}

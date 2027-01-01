@@ -1,0 +1,253 @@
+use cmd_host::{Class, finish, refuse, request};
+use cmd_kind::scalar_at;
+use cmd_fields::put_scalars;
+use cmd_value::{contents, field, put_bytes, put_key, put_map, put_text, put_uint};
+use ml_vec::{copied, extend, push};
+
+const RUN: u8 = 12;
+
+pub fn inquire(kind: u8, mode: &[u8], key: &[u8], value: &[u8]) -> Result<Value, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "mode");
+    put_text(&mut b, &mode);
+    put_key(&mut b, &key);
+    put_text(&mut b, &value);
+    request(kind, b)
+}
+
+pub fn text_at(v: &Value, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    if v.nodes.len() == 0 {
+        return Ok(None);
+    }
+    let at = match field(&v, 0, &key) {
+        Some(k) => contents(&v, k),
+        None => None,
+    };
+    match at {
+        Some(x) => {
+            let own = copied::<u8>(&v.bytes[x.start..x.end]);
+            match own {
+                Ok(s) => Ok(Some(s)),
+                Err(e) => Err(e),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn lost() -> Error {
+    let memory = complain();
+    if memory {
+        return Error::Memory;
+    }
+    Error::Io(-5)
+}
+
+/// Print the reason, and tell whether a reservation was refused.
+fn complain() -> bool
+    uses io, alloc
+{
+    let said = refuse("internal error: kamotsu answered the learner wrongly");
+    match said {
+        Ok(_) => false,
+        Err(e) => e == Error::Memory,
+    }
+}
+
+pub fn fail(message: Buffer) -> Result<(), Error> {
+    if message.full {
+        return Err(Error::Memory);
+    }
+    refuse(&message.data)?;
+    finish(Class::Failure)
+}
+
+fn little(s: &[u8], at: usize, size: usize) -> Option<u64> {
+    if at > s.len() || size > s.len() - at {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for k in 0..size {
+        n = n *% 256 +% (s[at + (size - 1 - k)] as u64);
+    }
+    Some(n)
+}
+
+fn nothing() -> Answers {
+    Answers { rows: vec_new(), inside: vec_new(), end: Ending::Done, reason: vec_new() }
+}
+
+/// Take the outputs at `at`, and give the offset after them. `Error::Shape` stands for bytes that
+/// are no answer.
+fn row_at(outputs: &[Kind], s: &[u8], at: usize, out: &mut Answers) -> Result<usize, Error>
+    uses alloc
+{
+    let mut end: usize = at;
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..outputs.len() {
+        match scalar_at(outputs[j], &s, end) {
+            Some(x) => {
+                push(&mut row, x.value)?;
+                end = x.end;
+            }
+            None => {
+                return Err(Error::Shape);
+            }
+        }
+    }
+    push(&mut out.rows, row)?;
+    push(&mut out.inside, true)?;
+    Ok(end)
+}
+
+/// Take the answer at `at` in the same way.
+fn answer_at(outputs: &[Kind], s: &[u8], at: usize, out: &mut Answers) -> Result<usize, Error>
+    uses alloc
+{
+    if at >= s.len() {
+        return Err(Error::Shape);
+    }
+    let class = s[at];
+    if class == 1 {
+        push(&mut out.rows, vec_new())?;
+        push(&mut out.inside, false)?;
+        return Ok(at + 1);
+    }
+    if class == 2 {
+        let size = match little(&s, at + 1, 4) {
+            Some(n) => n,
+            None => {
+                return Err(Error::Shape);
+            }
+        };
+        let from: usize = at +% 5;
+        if from > s.len() || size > (s.len() - from) as u64 {
+            return Err(Error::Shape);
+        }
+        let end: usize = from + (size as usize);
+        out.reason = copied::<u8>(&s[from..end])?;
+        out.end = Ending::Failed;
+        return Ok(end);
+    }
+    // The steps of the run take 8 bytes.
+    if class != 0 || s.len() - at < 9 {
+        return Err(Error::Shape);
+    }
+    row_at(&outputs, &s, at + 9, &mut out)
+}
+
+/// Read all answers in `s`, at most `most`.
+fn gather(outputs: &[Kind], s: &[u8], most: usize) -> Result<Answers, Error>
+    uses alloc
+{
+    let mut out = nothing();
+    let mut at: usize = 0;
+    for i in 0..most {
+        if at >= s.len() {
+            break;
+        }
+        at = answer_at(&outputs, &s, at, &mut out)?;
+    }
+    if at != s.len() || at == 0 {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+/// The request for `count` rows from `start` on.
+fn asked(
+    mode: &[u8],
+    of: &[u8],
+    inputs: &[Kind],
+    rows: &[Vec<BigInt>],
+    start: usize,
+    count: usize,
+) -> Result<Buffer, Error>
+    uses alloc
+    requires start + count <= rows.len()
+{
+    let mut encoded: Vec<u8> = vec_new();
+    for i in 0..count {
+        let mut part = Buffer::new();
+        put_scalars(&inputs, &rows[start + i], &mut part);
+        if part.full {
+            return Err(Error::Memory);
+        }
+        extend(&mut encoded, &part.data)?;
+    }
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_key(&mut b, "count");
+    put_uint(&mut b, count as u64);
+    put_key(&mut b, "mode");
+    put_text(&mut b, &mode);
+    put_key(&mut b, "of");
+    put_text(&mut b, &of);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &encoded);
+    Ok(b)
+}
+
+fn exchange(
+    mode: &[u8],
+    of: &[u8],
+    inputs: &[Kind],
+    outputs: &[Kind],
+    rows: &[Vec<BigInt>],
+    start: usize,
+) -> Result<Answers, Error>
+    uses io, alloc
+    requires start < rows.len()
+{
+    let left: usize = rows.len() - start;
+    let count: usize = if left < BATCH { left } else { BATCH };
+    let b = asked(&mode, &of, &inputs, &rows, start, count)?;
+    let v = request(RUN, b)?;
+    let reason = text_at(&v, "error")?;
+    match reason {
+        Some(s) => {
+            let mut out = nothing();
+            out.end = Ending::Broken;
+            out.reason = s;
+            return Ok(out);
+        }
+        None => {}
+    }
+    let at = match field(&v, 0, "rows") {
+        Some(k) => contents(&v, k),
+        None => None,
+    };
+    let done = match at {
+        Some(x) => gather(&outputs, &v.bytes[x.start..x.end], count),
+        None => Err(Error::Shape),
+    };
+    match done {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            let why = lost();
+            Err(why)
+        }
+    }
+}
+
+pub fn answers(
+    mode: &[u8],
+    of: &[u8],
+    inputs: &[Kind],
+    outputs: &[Kind],
+    rows: &[Vec<BigInt>],
+    start: usize,
+) -> Result<Answers, Error> {
+    if start >= rows.len() {
+        return Ok(nothing());
+    }
+    match exchange(&mode, &of, &inputs, &outputs, &rows, start) {
+        Ok(out) => Ok(out),
+        // Only a refused reservation has its own exit status.
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}

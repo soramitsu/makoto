@@ -1,0 +1,451 @@
+use learn_exact_algebra::solve;
+use learn_exact_grid::{along, cells, grid, line};
+use learn_exact_integer::{magnitude, positive};
+use learn_exact_model::dot;
+use learn_failure::{made, plain, put};
+use ml_error::Error;
+use ml_vec::{pop, product, row_fits};
+
+const MAX_PIVOTS: usize = 400;
+// Dantzig's rule converges quickly but can cycle on ties. Bland's rule always terminates.
+// Switch after this many pivots without progress.
+const STALLED: usize = 24;
+
+/// Observation and residual sign of one basic column.
+#[derive(Copy)]
+struct Column {
+    row: usize,
+    positive: bool,
+}
+
+struct Basis {
+    columns: Vec<Column>,
+    /// `determinant * inverse(basis)`, one row per basic column.
+    inverse: Vec<BigInt>,
+    determinant: Positive,
+    /// Pivots since the level last rose.
+    stalled: usize,
+}
+
+/// The parts have the lengths for `n` basic columns. This is tested before each step, because
+/// the checker loses the lengths of vectors in a loop.
+fn sound(b: &Basis, n: usize) -> bool
+    ensures result ==> b.columns.len() == n && b.inverse.len() == n * n
+{
+    match product(n, n) {
+        Some(size) => b.columns.len() == n && b.inverse.len() == size,
+        None => false,
+    }
+}
+
+fn signed(positive: bool, n: BigInt) -> BigInt {
+    if positive { n } else { -n }
+}
+
+/// Columns are ordered by observation, with the negative residual first.
+fn before(a: Column, b: Column) -> bool {
+    a.row < b.row || (a.row == b.row && !a.positive && b.positive)
+}
+
+fn diagonal(data: &mut [BigInt], n: usize)
+    requires data.len() == n * n
+{
+    for i in 0..n {
+        data[i * n + i] = 1;
+    }
+}
+
+/// Column `j` of the basis matrix: the signed features of its observation, which are the `m`
+/// values from `start` on, and a last 1.
+fn fill(
+    a: &mut [BigInt],
+    n: usize,
+    j: usize,
+    positive: bool,
+    data: &[BigInt],
+    start: usize,
+    m: usize,
+)
+    requires a.len() == n * n && j < n && m + 1 == n && start + m <= data.len()
+{
+    for k in 0..m {
+        a[k * n + j] = signed(positive, data[start + k]);
+    }
+    a[(n - 1) * n + j] = 1;
+}
+
+/// Opposite signs of one residual are feasible with weight one half. The other observations
+/// enter with a positive residual.
+fn opening(rows: &[usize]) -> Result<Vec<Column>, Failure>
+    uses alloc
+{
+    let mut columns: Vec<Column> = vec_new();
+    for i in 0..rows.len() {
+        if i == 0 {
+            put(&mut columns, Column { row: rows[i], positive: false })?;
+        }
+        put(&mut columns, Column { row: rows[i], positive: true })?;
+    }
+    Ok(columns)
+}
+
+/// All columns of the basis matrix. The result is false when one names no row.
+fn fill_all(
+    a: &mut [BigInt],
+    n: usize,
+    columns: &[Column],
+    data: &[BigInt],
+    count: usize,
+    m: usize,
+) -> bool
+    requires a.len() == n * n && m + 1 == n && data.len() == count * m
+{
+    for j in 0..n {
+        if j >= columns.len() || columns[j].row >= count {
+            return false;
+        }
+        proof {
+            row_fits(columns[j].row as int, count as int, m as int);
+        }
+        fill(&mut a, n, j, columns[j].positive, &data, columns[j].row * m, m);
+    }
+    true
+}
+
+/// The basis of `rows`, which are linearly independent and as many as the coefficients.
+fn start(matrix: &Grid, rows: &[usize]) -> Result<Option<Basis>, Failure>
+    uses alloc
+    requires full(matrix) && matrix.cols < usize::MAX
+{
+    if rows.len() == 0 || rows.len() != matrix.cols {
+        return Err(plain(Error::Shape));
+    }
+    let n: usize = matrix.cols + 1;
+    let columns = opening(&rows)?;
+    let size: usize = match product(n, n) {
+        Some(size) => size,
+        None => {
+            return Err(plain(Error::Limit));
+        }
+    };
+    let mut data = made(size, 0BigInt)?;
+    let filled = fill_all(&mut data, n, &columns, &matrix.data, matrix.rows, matrix.cols);
+    if !filled {
+        return Err(plain(Error::Shape));
+    }
+    let mut unit = made(size, 0BigInt)?;
+    diagonal(&mut unit, n);
+    let mut a = grid(data, n, n);
+    let mut inverse = grid(unit, n, n);
+    let found = solve(&mut a, &mut inverse)?;
+    match found {
+        Some(d) => Ok(
+            Some(Basis { columns: columns, inverse: cells(inverse), determinant: d, stalled: 0 }),
+        ),
+        None => Ok(None),
+    }
+}
+
+/// `sum += weight * row`, where the row is the values from `start` on.
+fn add(sum: &mut [BigInt], data: &[BigInt], start: usize, weight: BigInt)
+    requires start + sum.len() <= data.len()
+{
+    for j in 0..sum.len() {
+        sum[j] = sum[j] + weight * data[start + j];
+    }
+}
+
+/// Add up the rows of the inverse, weighted by the signed labels of the basic columns. The
+/// result is false when a column names no label.
+fn combine_labels(
+    total: &mut [BigInt],
+    columns: &[Column],
+    inverse: &[BigInt],
+    labels: &[BigInt],
+    n: usize,
+) -> bool
+    requires total.len() == n && columns.len() == n && inverse.len() == n * n
+{
+    for i in 0..n {
+        let c: Column = columns[i];
+        if c.row >= labels.len() {
+            return false;
+        }
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        add(&mut total, &inverse, i * n, signed(c.positive, labels[c.row]));
+    }
+    true
+}
+
+/// Multipliers over the determinant: the coefficients, then the level.
+fn multipliers(b: &Basis, labels: &[BigInt], n: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    if !sound(&b, n) {
+        return Err(plain(Error::Shape));
+    }
+    let mut total = made(n, 0BigInt)?;
+    let complete = combine_labels(&mut total, &b.columns, &b.inverse, &labels, n);
+    if !complete {
+        return Err(plain(Error::Shape));
+    }
+    Ok(total)
+}
+
+/// The entering column in terms of the basic ones, over the determinant.
+fn direction(inverse: &[BigInt], positive: bool, features: &[BigInt], n: usize) -> Result<
+    Vec<BigInt>,
+    Failure,
+>
+    uses alloc
+    requires inverse.len() == n * n && n >= 1
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        let s = dot(&features, &inverse[i * n..i * n + n]);
+        put(&mut out, signed(positive, s) + inverse[i * n + (n - 1)])?;
+    }
+    Ok(out)
+}
+
+/// The basic column that limits the step, by the smallest ratio of the last column to the
+/// direction. Ties go to the first column in order.
+fn leaving(columns: &[Column], inverse: &[BigInt], direction: &[BigInt], n: usize) -> Option<usize>
+    requires inverse.len() == n * n && columns.len() == n && direction.len() == n && n >= 1
+    ensures match result {
+        Some(r) => r < n,
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    for r in 0..n
+        invariant match best {
+            Some(k) => k < n,
+            None => true,
+        }
+    {
+        if direction[r] > 0 {
+            let better = match best {
+                None => true,
+                Some(k) => sooner(&columns, &inverse, &direction, n, r, k),
+            };
+            if better {
+                best = Some(r);
+            }
+        }
+    }
+    best
+}
+
+/// Whether column `r` limits the step more than column `k`.
+fn sooner(
+    columns: &[Column],
+    inverse: &[BigInt],
+    direction: &[BigInt],
+    n: usize,
+    r: usize,
+    k: usize,
+) -> bool
+    requires inverse.len() == n * n && columns.len() == n && direction.len() == n
+    requires n >= 1 && r < n && k < n
+{
+    let left: BigInt = inverse[r * n + (n - 1)] * direction[k];
+    let right: BigInt = inverse[k * n + (n - 1)] * direction[r];
+    left < right || (left == right && before(columns[r], columns[k]))
+}
+
+/// `(row * pivot - factor * base) / determinant`, which leaves no remainder.
+fn combine(
+    row: &mut [BigInt],
+    base: &[BigInt],
+    pivot: BigInt,
+    factor: BigInt,
+    determinant: Positive,
+)
+    requires row.len() == base.len()
+{
+    for j in 0..row.len() {
+        row[j] = (row[j] * pivot - factor * base[j]) / determinant;
+    }
+}
+
+/// Exchange basic column `r`, whose row is `base`.
+fn exchange(
+    inverse: &mut [BigInt],
+    n: usize,
+    r: usize,
+    base: &[BigInt],
+    direction: &[BigInt],
+    determinant: Positive,
+)
+    requires inverse.len() == n * n && r < n && base.len() == n && direction.len() == n
+{
+    for i in 0..n {
+        if i != r {
+            proof {
+                row_fits(i as int, n as int, n as int);
+            }
+            combine(&mut inverse[i * n..i * n + n], &base, direction[r], direction[i], determinant);
+        }
+    }
+}
+
+fn set(columns: &mut [Column], r: usize, c: Column)
+    requires r < columns.len()
+{
+    columns[r] = c;
+}
+
+/// One pivot. `None` would need an unbounded dual, and the dual is bounded by its convexity row.
+fn enter(given: Basis, column: Column, features: &[BigInt], n: usize) -> Result<
+    Option<Basis>,
+    Failure,
+>
+    uses alloc
+{
+    let mut b = given;
+    if n == 0 || !sound(&b, n) {
+        return Err(plain(Error::Shape));
+    }
+    let way = direction(&b.inverse, column.positive, &features, n)?;
+    if way.len() != n {
+        return Err(plain(Error::Shape));
+    }
+    match leaving(&b.columns, &b.inverse, &way, n) {
+        None => {
+            return Ok(None);
+        }
+        Some(r) => {
+            let base = line(&b.inverse, n, n, r)?;
+            b.stalled = if base[n - 1] != 0 { 0 } else { b.stalled +% 1 };
+            let pivot = positive(way[r])?;
+            exchange(&mut b.inverse, n, r, &base, &way, b.determinant);
+            set(&mut b.columns, r, column);
+            b.determinant = pivot;
+            return Ok(Some(b));
+        }
+    }
+}
+
+/// An observation whose residual exceeds the level, and its sign. The largest residual wins and
+/// among equals the first, or the first one of all when `hurry` is set. `total` holds the
+/// coefficients and the level.
+fn violated(
+    matrix: &Grid,
+    labels: &[BigInt],
+    total: &[BigInt],
+    determinant: BigInt,
+    hurry: bool,
+) -> Option<Column>
+    requires full(matrix) && labels.len() == matrix.rows && total.len() >= 1
+    ensures match result {
+        Some(c) => c.row < matrix.rows,
+        None => true,
+    }
+{
+    let last: usize = total.len() - 1;
+    let mut entering: Option<Column> = None;
+    let mut worst: BigInt = total[last];
+    for i in 0..matrix.rows
+        invariant match entering {
+            Some(c) => c.row < matrix.rows,
+            None => true,
+        }
+    {
+        let residual: BigInt = labels[i] * determinant - along(&matrix, i, &total[0..last]);
+        let size = magnitude(residual);
+        if size > worst {
+            entering = Some(Column { row: i, positive: residual > 0 });
+            worst = size;
+            if hurry {
+                break;
+            }
+        }
+    }
+    entering
+}
+
+/// The model that the multipliers define.
+fn model(total: Vec<BigInt>, determinant: Positive) -> Result<Fit, Failure>
+    uses alloc
+{
+    let mut coefficients = total;
+    let last = pop(&mut coefficients);
+    match last {
+        Some(level) => Ok(Fit { coefficients: coefficients, level: level, divisor: determinant }),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+/// Exchange columns until no residual exceeds the level.
+fn descend(matrix: &Grid, labels: &[BigInt], first: Basis) -> Result<Option<Fit>, Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows && matrix.cols < usize::MAX
+{
+    let n: usize = matrix.cols + 1;
+    let mut b = first;
+    for step in 0..MAX_PIVOTS {
+        let total = multipliers(&b, &labels, n)?;
+        if total.len() == 0 {
+            return Err(plain(Error::Shape));
+        }
+        match violated(&matrix, &labels, &total, b.determinant, b.stalled >= STALLED) {
+            None => {
+                let f = model(total, b.determinant)?;
+                return Ok(Some(f));
+            }
+            Some(c) => {
+                let features = line(&matrix.data, matrix.rows, matrix.cols, c.row)?;
+                let next = enter(b, c, &features, n)?;
+                match next {
+                    None => {
+                        return Ok(None);
+                    }
+                    Some(after) => {
+                        b = after;
+                    }
+                }
+            }
+        }
+    }
+    // The current multipliers still define a model and a valid lower bound.
+    let total = multipliers(&b, &labels, n)?;
+    let f = model(total, b.determinant)?;
+    Ok(Some(f))
+}
+
+/// `found`, after a test that it has `m` coefficients.
+fn sized(found: Option<Fit>, m: usize) -> Result<Option<Fit>, Failure>
+    ensures match result {
+        Ok(found) => match found {
+            Some(f) => f.coefficients.len() == m,
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if let Some(f) = found {
+        if f.coefficients.len() != m {
+            return Err(plain(Error::Shape));
+        }
+        return Ok(Some(f));
+    }
+    Ok(None)
+}
+
+pub fn fit(matrix: &Grid, labels: &[BigInt], rows: &[usize]) -> Result<Option<Fit>, Failure> {
+    if matrix.cols == usize::MAX {
+        return Err(plain(Error::Limit));
+    }
+    let started = start(&matrix, &rows)?;
+    let mut found: Option<Fit> = None;
+    if let Some(b) = started {
+        found = descend(&matrix, &labels, b)?;
+    }
+    sized(found, matrix.cols)
+}

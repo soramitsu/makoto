@@ -6,12 +6,12 @@ The separate [applications](../scripts/check-services-frameworks.py) exercise
 larger inputs such as a full HTTP exchange.
 
 Run from a frozen checkout with the native recipe, TLS provider and Python
-3.11 or newer available. The driver copies the executable into a private
+3.11 or newer available. The driver copies the compiler into a private
 directory and uses that copy for the whole sequence.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1
-cargo build --release --locked --offline -p kamotsu
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 python3 -B scripts/check-services-frameworks.py --native-examples
 ```
 
@@ -85,9 +85,8 @@ resource acquisition and shutdown separately.
 Run the construction, observation, refusal and mismatch controls with
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --lib native::harness
-cargo test --release --locked --offline -p kamotsu --test host \
-  sanitizers_run_every_harnessed_case_before_refusing_a_skipped_one -- --ignored
+sh toolchain/check-tools.sh target/toolchain/makoto-seed harness
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu host-tests
 ```
 
 The unit controls validate the generated Core, emit the checked C suite
@@ -108,7 +107,7 @@ and ThreadSanitizer modes. Use the same immutable executable as above.
 ```sh
 set -eu
 work=$(mktemp -d)
-tool="$PWD/target/release/kamotsu"
+tool="$PWD/target/makoto/bin/kamotsu"
 export KAMOTSU_EVIDENCE_CACHE=off
 for lib in serde_json tokio http1 actix_web; do
     mkdir "$work/$lib"

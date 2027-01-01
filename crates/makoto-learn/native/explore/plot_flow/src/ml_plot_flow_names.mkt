@@ -1,0 +1,167 @@
+use ml_diagram_block::{Block, Room, STEPS, block_quad, fitted, share, write_fitted};
+use ml_diagram_place::{is_free, take};
+use ml_diagram_text::{is_empty, trimmed};
+use ml_geometry::{level, point, quarter};
+use ml_font_face::Face;
+use ml_label::{Anchor, Label, blank};
+use ml_real::max;
+use ml_vec::push;
+
+pub fn sized(ty: Type, k: usize, least: f64) -> Type {
+    Type { font: ty.font, size: ty.size * share(k, least), markup: ty.markup }
+}
+
+/// A block in one size, with the number if it is one, or without lines.
+fn made(fonts: &[Loaded], ty: Type, name: &[u8], number: f64, digits: usize, most: Most) -> Result<
+    Block,
+    Error,
+>
+    uses alloc
+{
+    // One line has room at every thing.
+    let rooms = [Room::Cell(most.wide, max(most.high, 1.2 * ty.size))];
+    let mut b = fitted(&fonts, ty, &name, number, digits, &rooms, 0.0, 2, 1.0)?;
+    if ml_real::is_finite(number) && b.lines.len() == b.named {
+        b.lines = vec_new();
+        b.named = 0;
+    }
+    Ok(b)
+}
+
+pub fn name_size(
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    number: f64,
+    most: Most,
+    o: &FlowOptions,
+) -> Result<Most, Error> {
+    let none = 0.0 / 0.0;
+    let mut b = made(&fonts, ty, &name, none, 0, most)?;
+    if o.numbers {
+        let both = made(&fonts, ty, &name, number, o.digits, most)?;
+        if both.lines.len() > 0 {
+            b = both;
+        }
+    }
+    if b.lines.len() == 0 && name.len() > 0 {
+        return Ok(Most { wide: most.wide, high: ty.size });
+    }
+    Ok(Most { wide: b.wide, high: b.tall })
+}
+
+/// Which ends of the lines are at the thing.
+fn side_for(seat: Seat) -> Anchor {
+    // How far the direction goes along the lines.
+    let along = if seat.upward { seat.out.sin } else { seat.out.cos };
+    if along > 0.5 {
+        return Anchor::Left;
+    }
+    if along < -0.5 { Anchor::Right } else { Anchor::Center }
+}
+
+/// The point of the upper edge that `side_for` names, for a block of this size.
+fn spot_for(seat: Seat, wide: f64, tall: f64) -> Point {
+    let c = seat.out.cos;
+    let s = seat.out.sin;
+    // Half the sides of the box on the page.
+    let a = 0.5 * (if seat.upward { tall } else { wide });
+    let b = 0.5 * (if seat.upward { wide } else { tall });
+    let far = f64_abs(c) * a + f64_abs(s) * b;
+    let x = seat.at.x + c * far;
+    let y = seat.at.y + s * far;
+    let shift = match side_for(seat) {
+        Anchor::Left => 0.0 - 0.5 * wide,
+        Anchor::Center => 0.0,
+        Anchor::Right => 0.5 * wide,
+    };
+    // Upward, the upper edge of the block is at its left.
+    if seat.upward { point(x - 0.5 * tall, y + shift) } else { point(x + shift, y + 0.5 * tall) }
+}
+
+fn turn_for(seat: Seat) -> Turn {
+    if seat.upward { quarter(1) } else { level() }
+}
+
+pub fn name_beside(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    number: f64,
+    owner: usize,
+    seat: Seat,
+    most: Most,
+    o: &FlowOptions,
+) -> Result<(), Error> {
+    let none = 0.0 / 0.0;
+    let wanted = if o.numbers { number } else { none };
+    for with in 0..2usize {
+        if with == 1 || o.numbers {
+            for k in 0..STEPS {
+                let own = sized(ty, k, o.least);
+                let b = made(
+                    &fonts,
+                    own,
+                    &name,
+                    if with == 0 { number } else { none },
+                    o.digits,
+                    most,
+                )?;
+                let done = settled(&mut s, &mut page, &b, owner, seat, ty.size, &name, wanted)?;
+                if done {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if name.len() == 0 {
+        return Ok(());
+    }
+    let mut l = trimmed(&fonts, ty, &name, most.wide)?;
+    if l.cut && !is_empty(&l.label) {
+        let mut lines: Vec<Label> = vec_new();
+        let wide = l.label.width;
+        let tall = l.label.ascent + l.label.descent;
+        let own = mem_replace(&mut l.label, blank(Face::Helvetica, ty.size));
+        push(&mut lines, own)?;
+        let b = Block { lines: lines, named: 1, size: ty.size, wide: wide, tall: tall, room: 0 };
+        let done = settled(&mut s, &mut page, &b, owner, seat, ty.size, &name, wanted)?;
+        if done {
+            return push(&mut s.cut, owner);
+        }
+    }
+    push(&mut s.unnamed, owner)?;
+    if o.numbers {
+        push(&mut s.unnumbered, owner)?;
+    }
+    Ok(())
+}
+
+/// Write a block if it has lines and its place is free, and tell whether that was so.
+fn settled(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    b: &Block,
+    owner: usize,
+    seat: Seat,
+    full: f64,
+    name: &[u8],
+    number: f64,
+) -> Result<bool, Error>
+    uses alloc
+{
+    if b.lines.len() == 0 {
+        return Ok(false);
+    }
+    let at = spot_for(seat, b.wide, b.tall);
+    let q = block_quad(&b, at, turn_for(seat), side_for(seat));
+    if !is_free(&page, q) {
+        return Ok(false);
+    }
+    take(&mut page, q, false)?;
+    let ink = s.theme.ink;
+    write_fitted(&mut s, &b, owner, at, turn_for(seat), side_for(seat), ink, full, &name, number)?;
+    Ok(true)
+}

@@ -1724,6 +1724,33 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   a setting to add to it (whoever controls the environment could name their own archive);
   cross-building the Linux recipe on macOS (the verifier rebuilds with the same measured
   tools).
+- **D-219. The toolchain emits no Rust.** The repository keeps no Rust, and generated
+  Rust counts. `makotoc emit-c --inline-rust` is gone with its table of inlinable
+  definitions, and the `makotoc emit-rust` of D-192 and D-201 is withdrawn before it was
+  built. A host in any language calls the C interface of `emit-c --library` and
+  `--header`, which keeps its symbols and layouts. Rejected: keeping the inline output
+  because a call then costs nothing (it needs a second emitter for another language, whose
+  compiler would join the trusted base, and nothing outside the compiler's own tests used
+  it any more).
+- **D-220. Conformance is judged by the Makoto toolchain.** Chapter 06 §5 and chapter 09
+  §7 required `cargo build --workspace` and `cargo test --workspace` without warnings.
+  Those crates are gone (D-219). The first item is now that the toolchain builds from its
+  stored snapshot (`toolchain/bootstrap.sh`), which reproduces the snapshot itself, and
+  that `toolchain/check-tools.sh`, `toolchain/commands/check.sh` and
+  `toolchain/package-tests/check.sh` pass. Their expected results were recorded with the
+  last Rust toolchain, and `corrections.awk` in each directory names every line that
+  differs from it with the reason. No other item of either list changes.
+- **D-221. The proof about the Rust certificate writer is a record.** For the writer of
+  revision `48cecfbf` an audit expanded the derived serde implementations and proved in
+  Lean that the output for every typed certificate is the canonical byte sequence of the
+  independent encoder. The crates and their locked dependencies are gone (D-219), so that
+  audit cannot run again. Its result describes that revision only. The writer and decoder
+  of `toolchain/nativeproof` are compared with the independent typed reader and encoder
+  on 1,405 accepted and refused byte strings, 198 encodings and 1,393 decoder inputs over
+  51 selectors, and the string writer on all 1,112,064 Unicode scalars. Cases are weaker
+  than a theorem. The same theorem for the Makoto writer, over a model lifted from its
+  source, is required and stays an open item until it is proved. A wrong writer cannot
+  make a false goal pass, because the verifier decodes the bytes and replays them.
 
 ## Release verification
 

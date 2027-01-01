@@ -1,0 +1,171 @@
+// Test-only scalar reference. Count unlike label pairs within each
+// child, minimizing L0*L1/L + R0*R1/R. This is the weighted impurity
+// after a split, so we never need the parent's gain formula.
+use forest::Forest;
+
+fn choose(rows: &[u64], widths: &[usize], outputs: &[u64], mask: u64, ids: &[usize]) -> usize {
+    let mut best = usize::MAX;
+    let mut cost = 0u128;
+    let mut scale = 1u128;
+    let mut balance = 0u128;
+    for col in 0usize..widths.len() {
+        for bit in 0usize..widths[col] {
+            let flag = 1u64 << (bit as u32);
+            let mut counts = [0u128;4];
+            for i in 0usize..ids.len() {
+                let row = ids[i];
+                let mut bin = 0usize;
+                if (rows[row*widths.len()+col] & flag) != 0 { bin += 2; }
+                if (outputs[row] & mask) != 0 { bin += 1; }
+                counts[bin] += 1;
+            }
+            let left = counts[0]+counts[1];
+            let right = counts[2]+counts[3];
+            if left == 0 || right == 0 { continue; }
+            let a = counts[0]*counts[1]*right + counts[2]*counts[3]*left;
+            let b = left*right;
+            let small = if left < right { left } else { right };
+            // On equal impurity prefer the larger minority branch.
+            // Exact ties retain the first column, then the first bit.
+            if best == usize::MAX || a*scale < cost*b || (a*scale == cost*b && small > balance) {
+                best = 64*col+bit;
+                cost = a;
+                scale = b;
+                balance = small;
+            }
+        }
+    }
+    best
+}
+
+fn partition(rows: &[u64], width: usize, test: usize, ids: &mut [usize]) -> usize {
+    let mask = 1u64 << ((test%64) as u32);
+    let mut n = 0usize;
+    for i in 0usize..ids.len() {
+        let row = ids[i];
+        if (rows[row*width+test/64] & mask) == 0 {
+            ids[i] = ids[n];
+            ids[n] = row;
+            n += 1;
+        }
+    }
+    n
+}
+
+// Split both the training indices and a separate list of prediction
+// queries by the scalar choice. Only the training rows supply labels.
+fn visit(rows: &[u64], widths: &[usize], outputs: &[u64], mask: u64,
+         train: &mut [usize], query: &mut [usize], answers: &mut [u64],
+         f: &Forest, node: usize, depth: usize) -> usize
+    decreases depth
+{
+    assert train.len() != 0;
+    let label = outputs[train[0]] & mask;
+    let mut pure = true;
+    for i in 1usize..train.len() {
+        if (outputs[train[i]] & mask) != label { pure = false; }
+    }
+    if pure {
+        if label == 0 { assert node == 0; }
+        else { assert node == 1; }
+        for i in 0usize..query.len() { answers[query[i]] += label; }
+        return 0;
+    }
+    let test = choose(&rows,&widths,&outputs,mask,&train);
+    assert depth > 0 && test != usize::MAX;
+    assert node >= 2 && node < f.tests.len() && f.tests[node] == test;
+    assert f.low[node] < node && f.high[node] < node;
+    let n = train.len();
+    let m = query.len();
+    let a = partition(&rows,widths.len(),test,&mut train);
+    let b = partition(&rows,widths.len(),test,&mut query);
+    let low = visit(&rows,&widths,&outputs,mask,&mut train[0..a],&mut query[0..b],
+                    &mut answers,&f,f.low[node],depth-1);
+    let high = visit(&rows,&widths,&outputs,mask,&mut train[a..n],&mut query[b..m],
+                     &mut answers,&f,f.high[node],depth-1);
+    1+low+high
+}
+
+// An empty selection here requests the full fit.
+fn compare(rows: &[u64], widths: &[usize], outputs: &[u64], bits: usize, ids: &[usize]) uses alloc {
+    let mut f = forest::empty();
+    if ids.len() == 0 { assert forest::fit(&rows,&widths,&outputs,bits,&mut f) == 0; }
+    else { assert forest::subset(&rows,&widths,&outputs,bits,&ids,&mut f) == 0; }
+    let count = outputs.len();
+    let n = if ids.len() == 0 { count } else { ids.len() };
+    assert n <= 256 && count <= 256 && f.roots.len() == bits;
+    assert f.tests.len() == f.low.len() && f.tests.len() == f.high.len();
+    let mut train = [0usize;256];
+    let mut query = [0usize;256];
+    let mut expected = [0u64;256];
+    for i in 0usize..n { train[i] = if ids.len() == 0 { i } else { ids[i] }; }
+    for i in 0usize..count { query[i] = i; }
+    let mut splits = 0usize;
+    for bit in 0usize..bits {
+        splits += visit(&rows,&widths,&outputs,1u64 << (bit as u32),&mut train[0..n],
+                        &mut query[0..count],&mut expected,&f,f.roots[bit],32);
+    }
+    assert f.tests.len() == 2+splits;
+    for i in 0usize..n { assert expected[train[i]] == outputs[train[i]]; }
+    for i in 0usize..count {
+        let start = i*widths.len();
+        assert forest::predict(&f,&rows[start..start+widths.len()]) == Some(expected[i]);
+    }
+}
+
+#[test]
+fn all_three_bit_functions_including_xor() uses alloc {
+    let rows = [0u64,1,2,3,4,5,6,7];
+    let widths = [3usize];
+    let mut outputs = [0u64;8];
+    for table in 0u64..256 {
+        for i in 0usize..8 { outputs[i] = (table >> (i as u32)) & 1; }
+        compare(&rows,&widths,&outputs,1,&widths[0..0]);
+    }
+}
+
+#[test]
+fn positive_gain_ties_on_different_sized_branches() uses alloc {
+    // Bit zero isolates one negative. Each other bit isolates one
+    // positive and two negatives. Their gain is identical, so bit one
+    // wins by balance and then by order.
+    let rows = [10u64,20,1,6,6,24,24,0,0];
+    let outputs = [1u64,1,0,0,0,0,0,0,0];
+    let widths = [5usize];
+    let order = [0usize,1,2,3,4,5,6,7,8];
+    assert choose(&rows,&widths,&outputs,1,&order) == 1;
+    compare(&rows,&widths,&outputs,1,&order[0..0]);
+}
+
+#[test]
+fn column_order_breaks_a_tie_before_bit_order() uses alloc {
+    // Both tests fit the first two rows perfectly. The two held-out
+    // rows distinguish column zero's high bit from column one's low bit.
+    let rows = [0u64,0, 2,1, 2,0, 0,1];
+    let widths = [2usize,1];
+    let outputs = [0u64,1,0,1];
+    let order = [1usize,0];
+    compare(&rows,&widths,&outputs,1,&order);
+}
+
+#[test]
+fn shuffled_subsets_and_unseen_predictions() uses alloc {
+    let widths = [3usize,3,64];
+    let mut rows = [0u64;768];
+    let mut outputs = [0u64;256];
+    let mut order = [0usize;256];
+    for i in 0usize..256 {
+        let x = (i%8) as u64;
+        let y = ((i/8)%8) as u64;
+        let z = (i/64) as u64;
+        rows[3*i] = x;
+        rows[3*i+1] = y;
+        rows[3*i+2] = (z%2) | ((z/2) << 63);
+        outputs[i] = (x+y+z) | (((x ^ y ^ (z/2)) & 1) << 63);
+        order[i] = (73*i+19)%256;
+    }
+    let sizes = [1usize,31,63,64,65,127,128,129,255,256];
+    for i in 0usize..sizes.len() {
+        compare(&rows,&widths,&outputs,64,&order[0..sizes[i]]);
+    }
+}

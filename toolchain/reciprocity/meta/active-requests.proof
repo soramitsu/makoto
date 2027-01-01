@@ -1,0 +1,212 @@
+; Requests run with the table and arena returned by the preceding
+; command. The lookup is a fresh fold of the active rows. Neither a
+; packed history nor a context-indexed parse is an input to a step.
+(thm PyProbeProp
+  (Pi D KSig d MsDecode a MsWord U MsState w MsState ty KT
+    (-> (PyProbe D d a U w (PyZero ty)) (MmProp D d a U w ty)))
+  (fn D KSig d MsDecode a MsWord U MsState w MsState ty KT
+      probe (PyProbe D d a U w (PyZero ty))
+    (PySortProp D d a U w w ty
+      (pair (PyProbe D d a U w (PyZero ty)) (PyAlloc d w w) probe (PyStay d w)))))
+(thm PtGrowing
+  (Pi i BiI (MtGate MjRequest (BiLt i (BiS i))))
+  (fn i BiI
+    (pair (-> MdTrue (BiLt i (BiS i))) (-> (BiLt i (BiS i)) MdTrue)
+      (fn witness MdTrue (BiSelf (BiS i))) (fn count (BiLt i (BiS i)) f False f))))
+(type PtState (-> BiI PlTable BiI MsState BiI MtLog Prop))
+(def PtRequest (-> ByteStream BiI MsDecode PtRead PaNode KsTable PtState Prop)
+  (fn s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable P PtState
+    (Pi u BiI h BiI b BiI c BiI e BiI v BiI A PlTable size BiI S MsState B PlTable used BiI U MsState
+        i BiI Q MtLog n MdName r Prop x MsWord a MsWord w MsState t MsState bit Prop ty KT V PlStack
+      (-> (P u A size S i Q) (PqReadHeader s z u h b c n) (Not (PkSmallBuiltin n))
+          (PlRows A size V) (PlGlobal V s (PfStart h b) (PfEnd b c) x r bit MdTrue)
+          (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode c e A size S a B used U)
+          (PyProbe (KsLookup T) d a U w (PyZero ty)) (MdSelect bit)
+          (BlAccept s z e PfClose v) (MdCall (KsLookup T) d x a w t)
+          (P v B used t (BiS i) (MtAdd Q i n r d x a w t))))))
+(def PtRequests (-> ByteStream BiI MsDecode PtRead PaNode KsTable BiI PlTable BiI MsState BiI MtLog PtState)
+  (fn s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI A PlTable size BiI S MsState i BiI Q MtLog last BiI B PlTable used BiI U MsState j BiI J MtLog
+    (Pi P PtState (-> (P low A size S i Q) (PtRequest s z d atom node T P) (P last B used U j J)))))
+
+; A prefix can be extended by the next command from exactly its
+; endpoint. In particular the arena for the next command is the one
+; returned by check, after both parse and proposition checking.
+(thm PtAppend
+  (Pi s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI C PlTable k BiI D MsState j BiI J MtLog
+      u BiI h BiI b BiI c BiI e BiI v BiI A PlTable size BiI S MsState B PlTable used BiI U MsState
+      i BiI Q MtLog n MdName r Prop x MsWord a MsWord w MsState t MsState bit Prop ty KT V PlStack
+    (-> (PtRequests s z d atom node T low C k D j J u A size S i Q)
+        (PqReadHeader s z u h b c n) (Not (PkSmallBuiltin n))
+        (PlRows A size V) (PlGlobal V s (PfStart h b) (PfEnd b c) x r bit MdTrue)
+        (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode c e A size S a B used U)
+        (PyProbe (KsLookup T) d a U w (PyZero ty)) (MdSelect bit)
+        (BlAccept s z e PfClose v) (MdCall (KsLookup T) d x a w t)
+        (PtRequests s z d atom node T low C k D j J v B used t (BiS i) (MtAdd Q i n r d x a w t))))
+  (fn s ByteStream z BiI d MsDecode atom PtRead node PaNode T KsTable
+      low BiI C PlTable k BiI D MsState j BiI J MtLog
+      u BiI h BiI b BiI c BiI e BiI v BiI A PlTable size BiI S MsState B PlTable used BiI U MsState
+      i BiI Q MtLog n MdName r Prop x MsWord a MsWord w MsState t MsState bit Prop ty KT V PlStack
+      prev (PtRequests s z d atom node T low C k D j J u A size S i Q)
+      header (PqReadHeader s z u h b c n) fresh (Not (PkSmallBuiltin n))
+      rows (PlRows A size V) hit (PlGlobal V s (PfStart h b) (PfEnd b c) x r bit MdTrue)
+      call (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode c e A size S a B used U)
+      prop (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+      close (BlAccept s z e PfClose v) body (MdCall (KsLookup T) d x a w t)
+      P PtState init (P low C k D j J) step (PtRequest s z d atom node T P)
+    (step u h b c e v A size S B used U i Q n r x a w t bit ty V
+      (prev P init step) header fresh rows hit call prop flag close body)))
+
+; Reuse a single history at entry. Accumulate the frame of the entire
+; loop, so the restored count and the lower bound on *all* intervening
+; writes are available even when the loop is empty.
+(def PtHold (-> PlTable BiI BcState KsTable MdNames Prop PtState)
+  (fn initial PlTable globals BiI P BcState T KsTable N MdNames p Prop
+      u BiI A PlTable size BiI S MsState i BiI Q MtLog
+    (PtFrame initial globals A size (P u T N p i Q))))
+(thm PtAdvance
+  (-> BiInj BiSep (Pi s ByteStream z BiI d MsDecode atom PtRead node PaNode N MdNames read PaRead
+      F PqReader T KsTable p Prop initial PlTable globals BiI G PlStack P BcState
+    (-> (BiNat z) (PtCompatible PlSmallGlobal PlSmallBind atom N read)
+        (F d read node) (PzPacked PlSmallGlobal PlSmallBind initial globals G N PaEmpty)
+        (PqStep s z F P) (PtRequest s z d atom node T (PtHold initial globals P T N p)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI d MsDecode atom PtRead node PaNode N MdNames read PaRead
+      F PqReader T KsTable p Prop initial PlTable globals BiI G PlStack P BcState
+      nat (BiNat z) ok (PtCompatible PlSmallGlobal PlSmallBind atom N read)
+      select (F d read node) history (PzPacked PlSmallGlobal PlSmallBind initial globals G N PaEmpty)
+      step (PqStep s z F P)
+      u BiI h BiI b BiI c BiI e BiI v BiI A PlTable size BiI S MsState B PlTable used BiI U MsState
+      i BiI Q MtLog n MdName r Prop x MsWord a MsWord w MsState t MsState bit Prop ty KT V PlStack
+      prev (PtHold initial globals P T N p u A size S i Q)
+      header (PqReadHeader s z u h b c n) fresh (Not (PkSmallBuiltin n))
+      rows (PlRows A size V) hit (PlGlobal V s (PfStart h b) (PfEnd b c) x r bit MdTrue)
+      call (PtCall s z PlSmallBind PkSmallBuiltin atom node PfDepth PfMode c e A size S a B used U)
+      prop (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+      close (BlAccept s z e PfClose v) body (MdCall (KsLookup T) d x a w t)
+      result Prop give (-> (BiEq globals used) (PlUpdates globals initial B)
+                            (P v T N p (BiS i) (MtAdd Q i n r d x a w t)) result)
+    (prev result (fn eq (BiEq globals size) writes (PlUpdates globals initial A) old (P u T N p i Q)
+      (let packed (eq (fn k BiI (PzPacked PlSmallGlobal PlSmallBind A k G N PaEmpty))
+                    (PtStale PlSmallGlobal PlSmallBind initial globals G N PaEmpty A history writes))
+      (let found (PtUnique inj sep PlSmallGlobal PlSmallBind A size G N PaEmpty V packed rows
+                    (fn H PlStack (PlGlobal H s (PfStart h b) (PfEnd b c) x r bit MdTrue)) hit)
+        (PtProject inj sep s z PlSmallGlobal PlSmallBind PkSmallBuiltin atom node N read
+          PfDepth PfMode c e A size S a B used U G PaEmpty nat ok packed call
+          result (fn restored (BiEq size used) edits (PlUpdates size A B)
+              parse (PrCall s z PkKey read node PfDepth PaEmpty PfMode c e S a U)
+            (give (restored (BiEq globals) eq)
+              (PtJoin globals initial A B writes (BiSym globals size eq (fn k BiI (PlUpdates k A B)) edits))
+              (step u h b c e v T N p i Q n r d x a w t bit S U ty G A size read node
+                old header fresh packed found select parse
+                (PyProbeProp (KsLookup T) d a U w ty prop) flag close body (PtGrowing i)))))))))))
+
+; The declarations are still described by BdPrefix. Only the beginning
+; of the request segment requires a packed history of their global names.
+(def PtRun (-> ByteStream BiI BiI BiI BdReturn MsDecode PtRead PaNode MsState
+               KsTable KsTable MdNames BiI MtLog Prop)
+  (fn s ByteStream len BiI l BiI r BiI R BdReturn d MsDecode atom PtRead node PaNode entry MsState
+      base KsTable T KsTable N MdNames count BiI Q MtLog
+    (Pi g Prop (-> (Pi p Prop i BiI old MtLog A PlTable size BiI G PlStack last BiI B PlTable used BiI U MsState
+      (-> (BfSmall s len l r) (BdPrefix s R l r base T N p i old)
+          (PzPacked PlSmallGlobal PlSmallBind A size G N PaEmpty)
+          (PtRequests s len d atom node T (BiS r) A size entry i old last B used U count Q)
+          (BdStop s len last) (MtExit p (BiLt BiZ count)) g)) g))))
+(thm PtReplay
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI R BdReturn d MsDecode atom PtRead node PaNode
+      entry MsState base KsTable T KsTable N MdNames count BiI Q MtLog read PaRead F PqReader
+    (-> (PtCompatible PlSmallGlobal PlSmallBind atom N read) (F d read node)
+        (PtRun s len l r R d atom node entry base T N count Q)
+        (PqRun s len l r R F base T N count Q))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI R BdReturn d MsDecode atom PtRead node PaNode
+      entry MsState base KsTable T KsTable N MdNames count BiI Q MtLog read PaRead F PqReader
+      ok (PtCompatible PlSmallGlobal PlSmallBind atom N read) select (F d read node)
+      run (PtRun s len l r R d atom node entry base T N count Q)
+      g Prop give (Pi p Prop (-> (BfSmall s len l r)
+        (PqLoop s (BiS r) len F (BdPrefix s R l r base) T N p count Q)
+        (MtExit p (BiLt BiZ count)) g))
+    (run g (fn p Prop i BiI old MtLog A PlTable size BiI G PlStack last BiI B PlTable used BiI U MsState
+        frame (BfSmall s len l r) prefix (BdPrefix s R l r base T N p i old)
+        packed (PzPacked PlSmallGlobal PlSmallBind A size G N PaEmpty)
+        loop (PtRequests s len d atom node T (BiS r) A size entry i old last B used U count Q)
+        stop (BdStop s len last) exit (MtExit p (BiLt BiZ count))
+      (give p frame (fn P BcState begin (MtImplies (BdPrefix s R l r base) (P (BiS r)))
+          step (PqStep s len F P) out Prop done (Pi k BiI (-> (P k T N p count Q) (BdStop s len k) out))
+        (loop (PtHold A size P T N p)
+          (fn b Prop init (-> (BiEq size size) (PlUpdates size A A) (P (BiS r) T N p i old) b)
+            (init (BiRefl size) (PtStay size A) (begin T N p i old prefix)))
+          (PtAdvance inj sep s len d atom node N read F T p A size G P
+            (left (BiNat len) (And (BiNat l) (BiNat r)) (BfSmallNat s len l r frame))
+            ok select packed step)
+          out (fn restored (BiEq size used) edits (PlUpdates size A B) final (P last T N p count Q)
+            (done last final stop)))) exit)))))
+
+(def PtCompactRun (-> MsDecode RwMemory RwKey RwFlag RwAddr MsState
+                      ByteStream BiI BiI BiI BdReturn KsTable KsTable MdNames BiI MtLog Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState
+      s ByteStream len BiI l BiI r BiI R BdReturn
+    (PtRun s len l r R d (PtCompact d m key flag word base)
+      (PnArenaCall (PnArena d m key flag word)) base)))
+(thm PtCompactProject
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState
+      s ByteStream len BiI l BiI r BiI R BdReturn first KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (PtCompactRun d m key flag word base s len l r R first T N count Q)
+        (PqRun s len l r R (PwCompact d m key flag word base N) first T N count Q))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState s ByteStream len BiI l BiI r BiI R BdReturn first KsTable T KsTable N MdNames
+      count BiI Q MtLog
+    (PtReplay inj sep s len l r R d (PtCompact d m key flag word base)
+      (PnArenaCall (PnArena d m key flag word)) base first T N count Q
+      (PvCompactRead d m key flag word base N) (PwCompact d m key flag word base N)
+      (PtCompactOk inj sep keys d m key flag word base N)
+      (PwCompactMember d m key flag word base N))))
+(thm PtCompactNonempty
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState U V
+      s ByteStream len BiI l BiI r BiI R BdReturn first KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (RwZero flag)
+        (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+        (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+        (PzIndices key word) (PnReach d base)
+        (PzDictionary key word word PkSmallFixed (PkCodesAt U)) (PvCompactCode key word)
+        (PtCompactRun d m key flag word base s len l r R first T N count Q)
+        (And (MtAt Q BiZ) (And (MtRange Q count) (MtFunctional Q))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState U V s ByteStream len BiI l BiI r BiI R BdReturn first KsTable T KsTable N MdNames
+      count BiI Q MtLog zero (RwZero flag)
+      pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) start (PnReach d base)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt U)) codes (PvCompactCode key word)
+      run (PtCompactRun d m key flag word base s len l r R first T N count Q)
+    (PqNonempty inj sep keys s len l r R (PwCompact d m key flag word base N)
+      (PkSmallLeaf U PdNumber (PzGlobals N (d base))) first T N count Q
+      (PwCompactOk inj sep keys d m key flag word base N U zero pi lam bind app indices start dictionary codes)
+      (PtCompactProject inj sep keys d m key flag word base s len l r R first T N count Q run))))
+(thm PtCompactSound
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState
+        s ByteStream len BiI l BiI r BiI R BdReturn T KsTable N MdNames count BiI Q MtLog
+      (-> (RwZero flag)
+          (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+          (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+          (PzIndices key word) (PnReach d base)
+          (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+          (PvCompactCode key word)
+          (PtCompactRun d m key flag word base s len l r R (MbSmall (KsType h)) T N count Q)
+          (Pi i BiI n MdName role Prop e MsDecode x MsWord a MsWord w MsState t MsState
+            (-> (Q i n role e x a w t)
+              (And (PqPlace s (BiS r) len
+                      (PkSmallLeaf (KsType h) PdNumber (PzGlobals N (d base))) n (e w a))
+                (And (KxJudgment (KsLookup T) (e w x) (e w a)) (MtClaim h (e w x) (e w a)))))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      bound (mem VInfinite (KsType h)) d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState s ByteStream len BiI l BiI r BiI R BdReturn T KsTable N MdNames count BiI Q MtLog
+      zero (RwZero flag) pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) start (PnReach d base)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt (KsType h)))
+      codes (PvCompactCode key word)
+      run (PtCompactRun d m key flag word base s len l r R (MbSmall (KsType h)) T N count Q)
+    (PwCompactSound th inf inj sep keys h rank bound d m key flag word base s len l r R T N count Q
+      zero pi lam bind app indices start dictionary codes
+      (PtCompactProject inj sep keys d m key flag word base s len l r R (MbSmall (KsType h)) T N count Q run))))

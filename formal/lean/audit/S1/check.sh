@@ -8,7 +8,7 @@ usage() {
     cat <<'HELP'
 usage: bash check.sh [--release] [--controls] [--jobs N] [--kamotsu PATH]
                      [--heap-only | --reserve-storage | --task-rights | --drops-only]
---release          Build the Rust observer in release mode
+--release          Optimize the observer
 --controls         Check changed programs and malformed inventories
 --jobs N           Maximum parallel Lean and leanchecker pairs
 --kamotsu PATH     Verify cold native releases and compare locked rebuilds

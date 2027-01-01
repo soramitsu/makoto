@@ -1,0 +1,257 @@
+// Compare tree fitting, root prediction and full postorder prediction.
+mod forest;
+mod root_tests;
+mod train;
+mod readout;
+mod timing;
+
+fn node(nodes: &mut Vec<u64>, i: usize, fields: usize, offset: usize,
+        left: i64, right: i64) uses alloc {
+    for j in 0usize..fields {
+        let key = (i + offset) * (31 + 12*j) + 137*j;
+        let mut value = (key % (55 + 6*j)) as i64 - (27 + 3*j) as i64;
+        if key % 101 == 0 { value = 300; }
+        if key % 101 == 1 { value = -300; }
+        vec_push(&mut nodes, value as% u64);
+    }
+    vec_push(&mut nodes, left as% u64);
+    vec_push(&mut nodes, right as% u64);
+}
+
+// Leaves precede every internal node. Reduce pairs in order so both
+// children always have a smaller index than their parent.
+fn balanced(nodes: &mut Vec<u64>, leaves: usize, fields: usize, offset: usize) uses alloc {
+    assert vec_try_reserve(&mut nodes, (2*leaves-1) * (fields+2));
+    for i in 0usize..leaves { node(&mut nodes, i, fields, offset, -1, -1); }
+    for i in 0usize..(leaves-1) {
+        let left = (2*i) as i64;
+        node(&mut nodes, leaves+i, fields, offset, left, left+1);
+    }
+}
+
+fn zigzag(nodes: &mut Vec<u64>, depth: usize, fields: usize) uses alloc {
+    assert vec_try_reserve(&mut nodes, depth * (fields+2));
+    for i in 0usize..depth {
+        let child = (i as i64) - 1;
+        if i % 2 == 0 { node(&mut nodes, i, fields, 991, child, -1); }
+        else { node(&mut nodes, i, fields, 991, -1, child); }
+    }
+}
+
+// Independent reference. A node contributes its signed reading and both
+// clipped child totals before clipping. The second half of the output
+// row doubles a lone field or compares each field with its neighbor.
+fn reference(nodes: &[u64], fields: usize) -> Vec<u8> uses alloc {
+    let count = nodes.len() / (fields+2);
+    let stride = 2*fields;
+    let mut expected: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut expected, count*stride);
+    for i in 0usize..count {
+        let p = (fields+2)*i;
+        for j in 0usize..fields {
+            let mut sum = nodes[p+j] as% i64;
+            for link in 0usize..2 {
+                let child = nodes[p+fields+link];
+                if child != u64::MAX {
+                    sum += expected[stride*(child as usize)+j] as i64;
+                }
+            }
+            if sum < 0 { sum = 0; }
+            if sum > 255 { sum = 255; }
+            vec_push(&mut expected, sum as u8);
+        }
+        for j in 0usize..fields {
+            let own = expected[i*stride+j];
+            let next = expected[i*stride+(j+1)%fields];
+            let mut value = 0u8;
+            if fields == 1 {
+                if own > 127 { value = 255; } else { value = own + own; }
+            } else if own > next { value = own - next; }
+            vec_push(&mut expected, value);
+        }
+    }
+    expected
+}
+
+fn compare(actual: &[u8], expected: &[u8]) {
+    assert actual.len() == expected.len();
+    for i in 0usize..actual.len() { assert actual[i] == expected[i]; }
+}
+
+fn label(width: usize, outputs: usize) uses io {
+    print_uint(width as u64);
+    print_str(" hidden, ");
+    print_uint(outputs as u64);
+    print_str(" outputs");
+}
+
+// Warm up once, then take nine samples. Validate every fitted network
+// against all 127 training labels after stopping the timer.
+fn fit(nodes: &[u64], fields: usize, width: usize) -> Option<Vec<u64>> uses alloc, time, io {
+    let outputs = 2*fields;
+    let labels = reference(&nodes, fields);
+    let mut times = [0u64;9];
+    for i in 0usize..10 {
+        let start = os_steady_ns();
+        let model = train::fit_multi(&nodes, fields, 2, &labels, outputs, width)?;
+        if i > 0 { timing::record(&mut times, i-1, start); }
+        let actual = forest::predict_flat(&nodes, &model)?;
+        compare(&actual, &labels);
+    }
+    print_str("Fit 127 nodes, ");
+    label(width, outputs);
+    timing::finish(34, 60, times[4]);
+    train::fit_multi(&nodes, fields, 2, &labels, outputs, width)
+}
+
+fn predict(nodes: &[u64], model: &[u64], root: bool) -> Option<Vec<u8>> uses alloc {
+    if root { return forest::predict_root(&nodes, &model); }
+    forest::predict_flat(&nodes, &model)
+}
+
+fn measure(nodes: &[u64], model: &[u64], expected: &[u8], width: usize,
+           outputs: usize, deep: bool, root: bool) -> Option<()> uses alloc, time, io {
+    let mut times = [0u64;9];
+    for i in 0usize..10 {
+        let start = os_steady_ns();
+        let actual = predict(&nodes, &model, root)?;
+        if i > 0 { timing::record(&mut times, i-1, start); }
+        compare(&actual, &expected);
+    }
+    if root { print_str("Predict root, "); } else { print_str("Predict all, "); }
+    if deep { print_str("zigzag depth 262144, "); }
+    else { print_str("balanced 4095 nodes, "); }
+    label(width, outputs);
+    let length = if root { 54usize } else { 53usize };
+    timing::finish(length, 60, times[4]);
+    Some(())
+}
+
+fn study(fields: usize, width: usize) -> Option<()> uses alloc, time, io {
+    let mut training: Vec<u64> = vec_new();
+    balanced(&mut training, 64, fields, 5);
+    let model = fit(&training, fields, width)?;
+    let outputs = 2*fields;
+    for shape in 0usize..2 {
+        let mut nodes: Vec<u64> = vec_new();
+        if shape == 0 { balanced(&mut nodes, 2048, fields, 2027); }
+        else { zigzag(&mut nodes, 262144, fields); }
+        let expected = reference(&nodes, fields);
+        let last = expected.len() - outputs;
+        measure(&nodes, &model, &expected[last..expected.len()], width, outputs, shape == 1, true)?;
+        measure(&nodes, &model, &expected, width, outputs, shape == 1, false)?;
+    }
+    Some(())
+}
+
+fn main() uses alloc, time, io {
+    for fields in 1usize..5 { assert study(fields, fields) == Some(()); }
+    assert study(2, 4) == Some(());
+}
+
+#[test]
+fn balanced_outputs() uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    balanced(&mut nodes, 2, 2, 0);
+    assert nodes.len() == 12 && nodes[0] == 300 && nodes[1] as% i64 == -15;
+    assert nodes[2] == u64::MAX && nodes[3] == u64::MAX && nodes[10] == 0 && nodes[11] == 1;
+    let actual = reference(&nodes, 2);
+    let expected = [255u8,0,255,0, 4,28,0,24, 239,38,201,0];
+    compare(&actual, &expected);
+}
+
+#[test]
+fn clipping_and_doubling() uses alloc {
+    let mut negative: Vec<u64> = vec_new();
+    balanced(&mut negative, 1, 1, 88);
+    assert negative[0] as% i64 == -300;
+    let zero = reference(&negative, 1);
+    assert zero.len() == 2 && zero[0] == 0 && zero[1] == 0;
+    let mut nodes: Vec<u64> = vec_new();
+    balanced(&mut nodes, 2, 1, 0);
+    let actual = reference(&nodes, 1);
+    let expected = [255u8,255, 4,8, 239,255];
+    compare(&actual, &expected);
+}
+
+#[test]
+fn alternating_children() uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    zigzag(&mut nodes, 4, 1);
+    assert nodes.len() == 12 && nodes[1] == u64::MAX && nodes[2] == u64::MAX;
+    assert nodes[4] == u64::MAX && nodes[5] == 0;
+    assert nodes[7] == 1 && nodes[8] == u64::MAX;
+    assert nodes[10] == u64::MAX && nodes[11] == 2;
+}
+
+fn check_root(nodes: &[u64], model: &[u64], expected: &[u8]) -> Option<()> uses alloc {
+    let root = forest::predict_root(&nodes,&model)?;
+    compare(&root,&expected);
+    Some(())
+}
+
+fn root_examples() -> Option<()> uses alloc {
+    let none = u64::MAX;
+    // The last node refers to the first leaf, skipping the second.
+    let tree = [13u64,4,none, 6,12,none, 250,1,0];
+    let labels = [13u8,4,9, 6,12,0, 255,5,250];
+    let net = train::fit_multi(&tree,2,1,&labels,3,2)?;
+    assert forest::grouped(&tree,&net,&labels,3) == Some(true);
+    let all = forest::predict_flat(&tree,&net)?;
+    compare(&all,&labels);
+    check_root(&tree,&net,&labels[6..9])?;
+
+    let nodes = [40u64,20,none,none, 240,220,none,none, 30,5,0,none,
+                 30,5,1,none, 7,18,none,none, 4,1,0,4];
+    let rows = [40u8,20,20,0, 240,220,20,0, 70,25,45,0,
+                255,225,30,0, 7,18,0,11, 51,39,12,0];
+    let held = [243u64,200,none,none, 25,4,none,0, (-20i64) as% u64,40,1,none];
+    let expected = [243u8,200,43,0, 255,204,51,0, 235,244,0,9];
+    for width in 2usize..5 {
+        let model = train::fit_multi(&nodes,2,2,&rows,4,width)?;
+        assert forest::grouped(&nodes,&model,&rows,4) == Some(true);
+        assert forest::grouped(&held,&model,&expected,4) == Some(true);
+        check_root(&nodes,&model,&rows[20..24])?;
+        check_root(&held,&model,&expected[8..12])?;
+    }
+
+    let pairs = [0u8,1,0,1,0,1,0,1,0,1,0,1];
+    let mut invalid = train::fit_multi(&nodes,2,2,&pairs,2,2)?;
+    let cycle = [2u64,1,0,none];
+    assert forest::grouped(&nodes[0..0],&invalid,&pairs[0..0],2) == Some(true);
+    assert forest::grouped(&cycle,&invalid,&pairs,2) == None;
+    assert forest::grouped(&nodes,&invalid[0..143],&pairs,2) == None;
+    assert check_root(&nodes[0..0],&invalid,&pairs) == None;
+    assert check_root(&cycle,&invalid,&pairs) == None;
+    invalid[106] = 252; // A readout weight of -3.
+    assert forest::grouped(&nodes,&invalid,&pairs,2) == None;
+    assert check_root(&nodes,&invalid,&pairs) == None;
+    Some(())
+}
+
+#[test]
+fn last_node_of_a_forest() uses alloc {
+    assert root_examples() == Some(());
+}
+
+fn long_chain() -> Option<()> uses alloc {
+    let none = u64::MAX;
+    let train_rows = [20u64,8,none,none, 2,5,none,none, 4,9,none,1];
+    let labels = [20u8,8,2,5,6,14];
+    let net = train::fit_multi(&train_rows,2,2,&labels,2,4)?;
+    let mut chain: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut chain,4*65536);
+    for i in 0usize..65536 {
+        vec_push(&mut chain,if i == 0 { 180u64 } else { 0 });
+        vec_push(&mut chain,if i == 0 { 43u64 } else { 0 });
+        vec_push(&mut chain,if i == 0 { none } else { (i-1) as u64 });
+        vec_push(&mut chain,none);
+    }
+    let expected = [180u8,43];
+    check_root(&chain,&net,&expected)
+}
+
+#[test]
+fn deep_root_is_iterative() uses alloc {
+    assert long_chain() == Some(());
+}

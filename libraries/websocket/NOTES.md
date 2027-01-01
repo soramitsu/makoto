@@ -6,8 +6,8 @@ tungstenite (client) do it; the frame codec with masking; fragmentation and
 incremental UTF-8 validation; ping/pong; close codes and the closing
 handshake; the connection state machine; size limits on frames and messages.
 Conformance: interop on loopback with what is installed (Node's built-in
-WebSocket client; a Python peer written over raw sockets, since Python has no
-`websockets` module), plus a corpus of malformed frames. Write only inside
+WebSocket client; a hand-written peer over raw sockets), plus a corpus of
+malformed frames. Write only inside
 `libraries/websocket/`. Dependencies from the ready list only: `tokio`,
 `http1`, `sha1`, `base64`, `getrandom`. `libraries/tungstenite` is the pinned
 Iroha catalog library: read it for style, never edit or depend on it. The
@@ -65,21 +65,96 @@ when the contract admits both, and prints a note (AGENTS.md, "Found on
 
 The two notes this package had are fixed (see Status, 11:10).
 
-Conformance drivers in `conformance/run.sh` (all loopback, all passing):
+### Conformance programs
 
-| driver | cases | what it covers |
+From `libraries/`, after `checkout.py` has fetched `sha1`, `base64` and
+`getrandom`, with the Makoto tools in `target/toolchain`:
+
+```
+sh websocket/conformance/run.sh
+```
+
+`BIN` names another tool directory and `NODE` another Node. `SANITIZE=1` adds
+the address and undefined behavior sanitizers. `peer/` is built without the
+library: it has its own framing, SHA-1 and Base64 and uses only `std`. All
+connections are on 127.0.0.1. The script first runs the tests of `peer/` in a
+checked build and prints how many examples the compiler omits.
+
+The script runs `server/` and `client/` in two builds, and each result line
+names the build:
+
+- "plain build": all 1,462 cases and 10 Node scenarios.
+- "contracts checked": every contract is checked while the program runs. The 310
+  cases with a message of more than 4,096 bytes are left out here and run only in the
+  plain build, because the echo of one frame of 65,535 bytes took 102 seconds (4,092
+  bytes: 0.5 seconds). The script prints how many cases it leaves out of each run.
+
+The builds took 9 minutes and the runs 20 minutes on a Mac that was busy with other
+builds.
+
+With `SANITIZE=1` the plain builds also leave out the loop invariants and `proof`
+blocks of the libraries.
+
+`makoto-package` refuses the `[runtime]` table of a manifest.
+`tokio/conformance/build.sh` builds a copy without it, so `workers`,
+`task_stack_kib` and `max_handles` have no effect here. The self-hosted runtime
+uses one thread for each task and allows 127 open handles.
+
+Mode 4, the server over actix_web, is a program of its own. Its part is
+`server/actix.mkt`. The self-hosted compiler refuses it for the reasons at the
+top of the file, so it needs the native kamotsu. `actix.sh` prepares the package in a
+copy of `libraries`:
+
+```
+cp -R . COPY
+sh websocket/conformance/actix.sh COPY
+kamotsu --package COPY/websocket/conformance/server build
+```
+
+`ACTIX=PROGRAM` then adds the runs of mode 4. Without it the script says that
+they did not run.
+
+#### Known failures
+
+On the current sources the server cannot open a TLS connection:
+`TcpStream::tls_server_no_client_auth` of tokio always returns -EINVAL (see its
+NOTES.md). `run.sh` names these runs `KNOWN` and exits 1. Every other failure is new.
+With the Python peers and the native kamotsu the same runs fail.
+
+| run | plain build | contracts checked |
+|--------|-------|-------|
+| `peer SERVER 1 300 0`, `2 100 1`, `3 100 2` and `1 0 3` | all 966 cases pass | the 826 cases that run pass |
+| `peer SERVER 4 100 0` and `1 0 3` over TLS | all 258 cases fail | the 233 cases that run fail |
+| `peer CLIENT 1 200` | all 238 cases pass | the 93 cases that run pass |
+| with `ACTIX`: `peer SERVER 5 100 4` and Node | all 241 cases and 5 scenarios pass (native build) | not run |
+| with `ACTIX`: `peer SERVER 6 100 4` over TLS | all 241 cases fail (native build) | not run |
+| Node, server modes 0 and 1 | all 10 scenarios pass | not run |
+
+A fix of tokio is prepared but not applied. With it all these cases pass.
+
+#### Cases
+
+`peer/` replaces the Python programs `server_peer.py`, `client_peer.py`,
+`wsref.py` and `node_interop.py` of revision 924fb0a69. It has the same case
+names, expected lines and seeds. The case `transport/reset-inside-payload` now
+comes last in each run. `node_client.mjs` stays because Node's own WebSocket
+client is the other implementation in this test.
+
+`peer SERVER 1 300 0` below means seed 1, 300 random cases and server mode 0:
+
+| run | cases | what it covers |
 |--------|-------|----------------|
-| `server_peer.py SERVER 1 300 0` | 453 | Python RFC 6455 client (`wsref.py`, written from the RFC) against the Makoto server: actix-http handshake rules and refusal responses (RFC 6455 key vector `dGhlIHNhbXBsZSBub25jZQ==` -> `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`); echo at every length-form boundary (0, 1, 125, 126, 127, 65535, 65536); fragmentation up to 1 MiB in 16 frames; byte-by-byte TCP delivery; pings, unsolicited pongs, a ping between fragments; close echo; the malformed corpus (RSV1/2/3, opcodes 3–7 and 11–15, unmasked client frame, control frames over 125 bytes, unfinished control frame, 1-byte close, ten disallowed close codes, invalid UTF-8 in a close reason, invalid UTF-8 in text: surrogate, overlong, above U+10FFFF, truncated at FIN, split across fragments, fail-fast in the first fragment; continuation without start, data frame inside a fragmented message, non-minimal 16/64-bit lengths, length MSB set, frame over 65536, message over 1 MiB); the transport ending or failing before a frame is complete (end of stream right after the handshake, after one header byte, inside the extended length, inside the mask; RST inside the payload), each answered by `read_event` with the I/O error and `len` 0; 21 UTF-8 boundary sequences split at every byte; 300 random cases (random messages, fragmentation and TCP chunking; random byte strings as text judged by Python's UTF-8 decoder). Every case also checks the server's own line for that connection, and every `error` or `io` line must report `len 0`. |
-| `server_peer.py SERVER 2 100 1` | 253 | the same with the server echoing in 7-byte fragments (fragment counts checked) |
-| `server_peer.py SERVER 3 100 2` | 255 | strict RFC 6455 handshake (`strict = true`): versions 7 and 8, short and non-16-byte keys, two keys, HTTP/1.0 and `Upgrade: websocketx` refused |
-| `server_peer.py SERVER 1 0 3` | 5 | a read deadline passing inside a length field, a mask, a payload, between fragments in the middle of a character, and inside a second fragment; the server sends `tick` at each deadline and must resume the frame where it stopped (the vault's heartbeat pattern) |
-| the two lines above again with `../target/tls` (`SERVER 4 100 0` and `1 0 3`) | 253 + 5 | everything over TLS (wss): `Io::Tls`, test PKI from `libraries/tokio/conformance/make_certs.sh` in `target/tls` (deleted at the end), Python `ssl` trusting the test CA |
-| `server_peer.py SERVER 5 100 4` and again with `../target/tls` | 241 + 241 | the actix_web front (MODE 4): actix_web (`aw_conn`) reads the request and writes the 101 (with its `date` and `connection: upgrade`); the bytes it holds move to the WebSocket window with `State::take_buffered_into`; the stream becomes `ws_io::Io` with `Upgraded::into_stream` (TCP and, with the PKI, TLS through `aw_conn::open_tls`). Cases: a refused handshake answered with the vault's JSON 400 through actix_web, the 101's fields, six frames sent together with the head echoed in order before a later frame, plus every frame, malformed, transport-end, UTF-8 and random case of mode 0 |
-| `node_interop.py SERVER 0`, `1` and `4` | 5 + 5 + 5 | Node v26.14.0's built-in `WebSocket` (undici) against the Makoto server: text echo (incl. 65535 bytes and astral characters), binary echo, 300 mixed messages, close with a code and a UTF-8 reason, close without status (Node sees 1005), a frame over the limit (Node sees 1009); mode 1 makes Node reassemble 7-byte fragments; mode 4 goes through the actix_web front. Node offers permessage-deflate; the server ignores the offer and Node reports no extensions. |
-| `client_peer.py CLIENT 1 200` | 238 | Python server against the Makoto client: the request exactly as tungstenite 0.26.2 lays it out (request line, then Host with port, Connection, Upgrade, Sec-WebSocket-Version, Sec-WebSocket-Key; the key is base64 of 16 random bytes; all keys distinct); refusals: status 200, HTTP/1.0, wrong or missing accept, missing or wrong Upgrade, missing Connection, `Connection: keep-alive, Upgrade` (tungstenite compares exactly), unrequested extensions or subprotocol; names and values in any case accepted; a frame in the same packet as the 101; every client frame masked with fresh keys; echo up to 1 MiB; pings; the client's own closing handshake (data frames discarded until the peer's close; and with the peer vanishing); malformed server frames (masked server frame, RSV, opcodes, control length, close payloads incl. 1005, UTF-8, continuation, non-minimal length, frame and message limits); the server ending the stream right after the 101 and inside an extended length (`io -61 ... len 0`); 200 random echo cases; every `error` or `io` line must report `len 0` |
+| `peer SERVER 1 300 0` | 453 | an RFC 6455 client written from the RFC against the Makoto server: actix-http handshake rules and refusal responses (RFC 6455 key vector `dGhlIHNhbXBsZSBub25jZQ==` -> `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`); echo at every length-form boundary (0, 1, 125, 126, 127, 65535, 65536); fragmentation up to 1 MiB in 16 frames; byte-by-byte TCP delivery; pings, unsolicited pongs, a ping between fragments; close echo; the malformed corpus (RSV1/2/3, opcodes 3–7 and 11–15, unmasked client frame, control frames over 125 bytes, unfinished control frame, 1-byte close, ten disallowed close codes, invalid UTF-8 in a close reason, invalid UTF-8 in text: surrogate, overlong, above U+10FFFF, truncated at FIN, split across fragments, fail-fast in the first fragment; continuation without start, data frame inside a fragmented message, non-minimal 16/64-bit lengths, length MSB set, frame over 65536, message over 1 MiB); the transport ending or failing before a frame is complete (end of stream right after the handshake, after one header byte, inside the extended length, inside the mask; RST inside the payload), each answered by `read_event` with the I/O error and `len` 0; 21 UTF-8 boundary sequences split at every byte; 300 random cases (random messages, fragmentation and TCP chunking; random byte strings as text judged by `std::utf8`, which gave the same verdicts as Python's decoder). Every case also checks the server's own line for that connection, and every `error` or `io` line must report `len 0`. |
+| `peer SERVER 2 100 1` | 253 | the same with the server echoing in 7-byte fragments (fragment counts checked) |
+| `peer SERVER 3 100 2` | 255 | strict RFC 6455 handshake (`strict = true`): versions 7 and 8, short and non-16-byte keys, two keys, HTTP/1.0 and `Upgrade: websocketx` refused |
+| `peer SERVER 1 0 3` | 5 | a read deadline passing inside a length field, a mask, a payload, between fragments in the middle of a character, and inside a second fragment; the server sends `tick` at each deadline and must resume the frame where it stopped (the vault's heartbeat pattern) |
+| the two kinds of run again over TLS (`SERVER 4 100 0` and `1 0 3`) | 253 + 5 | everything over TLS (wss): `Io::Tls`, test PKI from `libraries/tokio/conformance/make_certs.sh`, the peer trusting the test CA |
+| `peer SERVER 5 100 4` and `6 100 4` over TLS, only with `ACTIX` | 241 + 241 | the actix_web front (MODE 4): actix_web (`aw_conn`) reads the request and writes the 101 (with its `date` and `connection: upgrade`); the bytes it holds move to the WebSocket window with `State::take_buffered_into`; the stream becomes `ws_io::Io` with `Upgraded::into_stream` (TCP and, with the PKI, TLS through `aw_conn::open_tls`). Cases: a refused handshake answered with the vault's JSON 400 through actix_web, the 101's fields, six frames sent together with the head echoed in order before a later frame, plus every frame, malformed, transport-end, UTF-8 and random case of mode 0 |
+| Node, server mode `0`, `1` and, with `ACTIX`, `4` | 5 + 5 + 5 | Node v26.14.0's built-in `WebSocket` (undici) against the Makoto server: text echo (incl. 65535 bytes and astral characters), binary echo, 300 mixed messages, close with a code and a UTF-8 reason, close without status (Node sees 1005), a frame over the limit (Node sees 1009); mode 1 makes Node reassemble 7-byte fragments; mode 4 goes through the actix_web front. Node offers permessage-deflate; the server ignores the offer and Node reports no extensions. |
+| `peer CLIENT 1 200` | 238 | a server written from the RFC against the Makoto client: the request exactly as tungstenite 0.26.2 lays it out (request line, then Host with port, Connection, Upgrade, Sec-WebSocket-Version, Sec-WebSocket-Key; the key is base64 of 16 random bytes; all keys distinct); refusals: status 200, HTTP/1.0, wrong or missing accept, missing or wrong Upgrade, missing Connection, `Connection: keep-alive, Upgrade` (tungstenite compares exactly), unrequested extensions or subprotocol; names and values in any case accepted; a frame in the same packet as the 101; every client frame masked with fresh keys; echo up to 1 MiB; pings; the client's own closing handshake (data frames discarded until the peer's close; and with the peer vanishing); malformed server frames (masked server frame, RSV, opcodes, control length, close payloads incl. 1005, UTF-8, continuation, non-minimal length, frame and message limits); the server ending the stream right after the 101 and inside an extended length (`io -61 ... len 0`); 200 random echo cases; every `error` or `io` line must report `len 0` |
 
-The drivers were checked to fail when they should: a wrong expected accept
-value made 57 of 73 server cases fail; a wrong expected close code failed the
+The Python drivers of revision 924fb0a69 were checked to fail when they
+should: a wrong expected accept value made 57 of 73 server cases fail; a wrong expected close code failed the
 client case.
 
 ## Status
@@ -391,8 +466,8 @@ loop:
 - No run against the Rust crates themselves (no cargo, by rule): the actix
   and tungstenite behaviour is taken from reading their registry sources
   (actix-http 3.18.12, actix-ws 0.4.0, tungstenite 0.26.2) and written into
-  the Python drivers' expectations.
-- The client was run only against the Python peer (Node has no built-in
+  the peer's expectations.
+- The client was run only against the hand-written peer (Node has no built-in
   WebSocket server).
 - The client over TLS (`connect_tls` + `client_handshake`) was not run; the
   server over TLS was. The `Io::Tls` arms are the same code as the TCP arms.

@@ -1,0 +1,196 @@
+// Request and response heads (RFC 9112 sections 2 to 5) with the strict
+// choices listed in NOTES.md.
+use std::byte_writer::Writer;
+use std::byte_writer::integer;
+use std::bytes::equal;
+use grammar::CR;
+use grammar::LF;
+use grammar::SP;
+
+const TOO_LARGE: i64 = -1;
+const LINE_TOO_LONG: i64 = -2;
+const TOO_MANY_FIELDS: i64 = -3;
+pub const BARE_LF: i64 = -4;
+pub const BARE_CR: i64 = -5;
+const CONTROL: i64 = -6;
+const METHOD: i64 = -7;
+const TARGET: i64 = -8;
+const VERSION: i64 = -9;
+const UNSUPPORTED: i64 = -10;
+const FOLD: i64 = -11;
+const FIELD_NAME: i64 = -12;
+const STATUS: i64 = -13;
+
+// The line or section continues past the input.
+const MORE: i64 = -1000;
+
+// The library parses into 512 slots, four for each field.
+const MOST_FIELDS: usize = 128;
+
+/// Spans of a field's name and value.
+#[derive(Copy)]
+pub struct Field {
+    pub name: usize,
+    pub name_end: usize,
+    pub value: usize,
+    pub value_end: usize,
+}
+
+/// `used` is the length of a whole head, 0 for an incomplete one or an error.
+/// `line` holds the spans of the start line and the minor version. For a
+/// response it holds the status, 0, the span of the reason and the version.
+pub struct Head {
+    pub used: i64,
+    pub line: [usize; 5],
+    pub fields: Vec<Field>,
+}
+
+fn refused(code: i64) -> Head uses alloc {
+    let fields: Vec<Field> = vec_new();
+    return Head { used: code, line: [0usize; 5], fields: fields };
+}
+
+/// The index of the CR that ends the line at `start`, MORE or an error.
+fn cut_line(buf: &[u8], start: usize, end: usize, max_line: usize) -> i64 {
+    for i in start..end {
+        let b = buf[i];
+        if b == CR {
+            if i + 1 >= end { return MORE; }
+            return if buf[i + 1] == LF { i as i64 } else { BARE_CR };
+        }
+        if b == LF { return BARE_LF; }
+        if i - start >= max_line { return LINE_TOO_LONG; }
+        if !grammar::content_byte(b) { return CONTROL; }
+    }
+    MORE
+}
+
+/// Add the spans of one field line. Return 0 or an error.
+fn field_line(buf: &[u8], start: usize, end: usize, fields: &mut Vec<Field>) -> i64 uses alloc {
+    if grammar::blank(buf[start]) { return FOLD; }
+    let name_end = grammar::token_end(&buf[0..end], start);
+    if name_end == start || name_end == end || buf[name_end] != 58 { return FIELD_NAME; }
+    let value = grammar::trim(&buf, name_end + 1, end);
+    let room = vec_try_reserve(&mut fields, 1);
+    if !room { return TOO_MANY_FIELDS; }
+    vec_push(&mut fields, Field { name: start, name_end: name_end, value: value.start, value_end: value.end });
+    0
+}
+
+/// The offset after the empty line that ends the fields, MORE or an error.
+fn field_lines(buf: &[u8], from: usize, end: usize, max_line: usize, most: usize, fields: &mut Vec<Field>) -> i64
+    uses alloc
+{
+    let mut at = from;
+    while at <= end
+        decreases end + 1 - at
+    {
+        let cut = cut_line(&buf, at, end, max_line);
+        if cut < 0 { return cut; }
+        let stop = cut as usize;
+        if stop == at { return cut + 2; }
+        if fields.len() >= most { return TOO_MANY_FIELDS; }
+        let error = field_line(&buf, at, stop, &mut fields);
+        if error != 0 { return error; }
+        at = stop + 2;
+    }
+    MORE
+}
+
+/// The minor version of HTTP/1.0 or HTTP/1.1, or an error.
+fn version(token: &[u8]) -> i64 {
+    if token.len() != 8 || !equal(&token[0..5], b"HTTP/") || !grammar::digit(token[5])
+        || token[6] != 46 || !grammar::digit(token[7]) { return VERSION; }
+    if token[5] == 49 && token[7] <= 49 { return (token[7] - 48) as i64; }
+    UNSUPPORTED
+}
+
+/// Fill the method span, the target span and the version from
+/// buf[start..end]. Return 0 or an error.
+fn request_line(buf: &[u8], start: usize, end: usize, line: &mut [usize; 5]) -> i64 {
+    let method = grammar::token_end(&buf[0..end], start);
+    if method == start || method == end || buf[method] != SP { return METHOD; }
+    let target = method + 1;
+    let mut stop = target;
+    while stop < end && grammar::target_byte(buf[stop]) { stop += 1; }
+    if stop == target || stop == end || buf[stop] != SP { return TARGET; }
+    let minor = version(&buf[stop + 1..end]);
+    if minor < 0 { return minor; }
+    line[0] = start;
+    line[1] = method;
+    line[2] = target;
+    line[3] = stop;
+    line[4] = minor as usize;
+    0
+}
+
+/// Fill the status, the reason span and the version. Return 0 or an error.
+fn status_line(buf: &[u8], end: usize, line: &mut [usize; 5]) -> i64 {
+    if end <= 8 || buf[8] != SP { return VERSION; }
+    let minor = version(&buf[0..8]);
+    if minor < 0 { return minor; }
+    if end < 12 { return STATUS; }
+    let mut status: usize = 0;
+    for i in 9usize..12 {
+        if !grammar::digit(buf[i]) { return STATUS; }
+        status = 10 * status + (buf[i] - 48) as usize;
+    }
+    if status < 100 || status > 599 || end == 12 || buf[12] != SP { return STATUS; }
+    line[0] = status;
+    line[2] = 13;
+    line[3] = end;
+    line[4] = minor as usize;
+    0
+}
+
+pub fn parse(buf: &[u8], response: bool, max_head: usize, max_line: usize, max_fields: usize) -> Head
+    uses alloc
+{
+    let end = if buf.len() < max_head { buf.len() } else { max_head };
+    let more = if buf.len() < max_head { 0 } else { TOO_LARGE };
+    let most = if max_fields < MOST_FIELDS { max_fields } else { MOST_FIELDS };
+    let mut at: usize = 0;
+    let mut cut = cut_line(&buf, 0, end, max_line);
+    // A server skips empty lines before a request.
+    while !response && cut == at as i64
+        decreases end + 2 - at
+    {
+        at += 2;
+        cut = cut_line(&buf, at, end, max_line);
+    }
+    if cut == MORE { return refused(more); }
+    if cut < 0 { return refused(cut); }
+    let stop = cut as usize;
+    let mut line = [0usize; 5];
+    let error = if response { status_line(&buf, stop, &mut line) }
+        else { request_line(&buf, at, stop, &mut line) };
+    if error != 0 { return refused(error); }
+    let mut fields: Vec<Field> = vec_new();
+    let used = field_lines(&buf, stop + 2, end, max_line, most, &mut fields);
+    if used == MORE { return refused(more); }
+    if used < 0 { return refused(used); }
+    return Head { used: used, line: line, fields: fields };
+}
+
+pub fn report(out: &mut Writer, head: &Head) uses alloc {
+    integer(&mut out, head.used);
+    if head.used <= 0 { return; }
+    for i in 0usize..5 { text::count(&mut out, head.line[i]); }
+    text::count(&mut out, head.fields.len());
+    for i in 0usize..head.fields.len() {
+        let f = head.fields[i];
+        text::count(&mut out, f.name);
+        text::count(&mut out, f.name_end);
+        text::count(&mut out, f.value);
+        text::count(&mut out, f.value_end);
+    }
+}
+
+/// The first field with the lower-case name, or the number of fields.
+pub fn find(buf: &[u8], head: &Head, name: &[u8], from: usize) -> usize {
+    for i in from..head.fields.len() {
+        let f = head.fields[i];
+        if grammar::same_word(&buf[f.name..f.name_end], &name) { return i; }
+    }
+    head.fields.len()
+}

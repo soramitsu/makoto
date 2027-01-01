@@ -1,0 +1,107 @@
+; The sentinel is not a user term. State exactly how the decoder
+; treats its key and where its three key fields are read.
+(def IaKey (-> RwKey RwAddr ByteStream MsState Prop)
+  (fn key RwKey word RwAddr D ByteStream s MsState
+    (-> (McLive s McZero)
+        (RwEqual (McRow s McZero)
+          (key (word (D BiZ)) (word (D Pk1)) (word (D Pk2)) McZero)))))
+(def IaSentinel (-> MsDecode RwKey MsState Prop)
+  (fn d MsDecode key RwKey s MsState
+    (And (McSame (d s McZero) KTop)
+      (McSame KTop (McView d s (key McZero McZero McZero McZero))))))
+(thm IaDecode
+  (Pi d MsDecode key RwKey word RwAddr D ByteStream s MsState
+    (-> (IaOnly s) (IaKey key word D s) (IaSentinel d key s)
+        (Pi i BiI (-> (BiLt i IaEight) (McWordEq (word (D i)) McZero)))
+        (McDecode d s)))
+  (fn d MsDecode key RwKey word RwAddr D ByteStream s MsState
+      only (IaOnly s) fields (IaKey key word D s) sentinel (IaSentinel d key s)
+      clear (Pi i BiI (-> (BiLt i IaEight) (McWordEq (word (D i)) McZero)))
+    (let nil (key McZero McZero McZero McZero)
+    (let a (word (D BiZ)) (let b (word (D Pk1)) (let c (word (D Pk2))
+    (let Q (fn x MsWord (McSame (d s x) (McView d s (McRow s x))))
+    (let l2 (BiNext Pk3 (BiS Pk6) (BiNext Pk3 Pk6 (BiNext Pk3 Pk5
+               (BiNext Pk3 Pk4 (BiNext Pk3 Pk3 (BiSelf Pk3))))))
+    (let l1 (BlBefore Pk2 IaEight l2)
+    (let l0 (BlBefore Pk1 IaEight l1)
+    (let empty (RwComplete key McZero McZero McZero McZero a b c McZero
+          (clear BiZ l0) (clear Pk1 l1) (clear Pk2 l2) (RwId McZero))
+      (sentinel (McDecode d s)
+        (fn top (McSame (d s McZero) KTop) leaf (McSame KTop (McView d s nil))
+          (pair (McSame (d s McZero) KTop) (Pi x MsWord (-> (McLive s x) (Q x))) top
+            (fn x MsWord live (McLive s x)
+              (let eq (only x live)
+              (let first (McBack McZero x eq (McLive s) live)
+              (let row (RwAcross (McRow s McZero) (key a b c McZero) nil (fields first) empty)
+                (eq Q (RwBack (McRow s McZero) nil row
+                  (fn k McKey (McSame (d s McZero) (McView d s k)))
+                  (leaf (McSame (d s McZero)) top)))))))))))))))))))))
+(def IaGood (-> MsDecode RwMemory MsState Prop)
+  (fn d MsDecode m RwMemory s MsState (And (PnReach d s) (RwLinks m Rw7 s))))
+(thm IaBase
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr s MsState
+      max BiI dc BiI dn BiI D ByteStream
+    (-> (IaDone IaEight max dc dn D) (McWordEq (word BiZ) McZero)
+        (IaLayout word s dn) (IaKey key word D s) (IaSentinel d key s)
+        (IaGood d m s))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr s MsState
+      max BiI dc BiI dn BiI D ByteStream
+      data (IaDone IaEight max dc dn D) zero (McWordEq (word BiZ) McZero)
+      layout (IaLayout word s dn) view (IaKey key word D s) sentinel (IaSentinel d key s)
+    (let size (left (BiEq dn IaEight) (And (HvValid dn dc max) (IaZeros D dn)) data)
+    (let only (IaSingle inj sep word s zero (size (IaLayout word s) layout))
+    (let read (IaDecode d key word D s only view sentinel (IaClear IaEight max dc dn D word data zero))
+      (pair (PnReach d s) (RwLinks m Rw7 s)
+        (fn P McInv first (Pi t MsState (-> (McDecode d t) (IaOnly t) (P t)))
+            next (Pi t MsState u MsState (-> (P t) (McExtend t u) (McDecode d u) (P u)))
+          (first s read only))
+        (RwInitialLinks m Rw7 s only)))))))
+; Record the syntax-changing allocations during primitive loading.
+; Identical states require no step. A change that leaves the live
+; domain unchanged must preserve the keys and valid collision links.
+(def IaLoad (-> MsDecode RwMemory RwKey RwFlag MsState MsState Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag initial MsState out MsState
+    (Pi P McInv
+      (-> (P initial)
+          (Pi s MsState t MsState (-> (P s) (McPrefix s t)
+            (Pi x MsWord (-> (McLive t x) (McLive s x))) (RwLinks m Rw7 t) (McDecode d t) (P t)))
+          (Pi s MsState t MsState addr RwAddr n BiI k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord
+            (-> (P s) (BiNat n) (RwNoWrap addr n) (RwLayout s addr n) (RwLayout t addr (BiS n))
+                (RwView m (RwCompact key) s) (RwView m (RwCompact key) t)
+                (RwMemos m Rw5 Rw6 flag s) (RwMemos m Rw5 Rw6 flag t) (RwPointer s p)
+                (RwWrite m s t (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+                (McOlder s (key k x y McZero)) (McDecode d t) (P t)))
+          (P out)))))
+(thm IaGrow
+  (Pi d MsDecode m RwMemory s MsState t MsState
+    (-> (IaGood d m s) (McExtend s t) (RwLinks m Rw7 t) (McDecode d t) (IaGood d m t)))
+  (fn d MsDecode m RwMemory s MsState t MsState
+      old (IaGood d m s) grow (McExtend s t) links (RwLinks m Rw7 t) read (McDecode d t)
+    (pair (PnReach d t) (RwLinks m Rw7 t)
+      (fn P McInv initial (Pi r MsState (-> (McDecode d r) (IaOnly r) (P r)))
+          next (Pi r MsState u MsState (-> (P r) (McExtend r u) (McDecode d u) (P u)))
+        (next s t (left (PnReach d s) (RwLinks m Rw7 s) old P initial next) grow read))
+      links)))
+(thm IaLoaded
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag initial MsState out MsState
+    (-> (RwZero flag) (IaGood d m initial) (IaLoad d m key flag initial out) (IaGood d m out))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag initial MsState out MsState
+      zero (RwZero flag) start (IaGood d m initial) load (IaLoad d m key flag initial out)
+    (load (IaGood d m) start
+      (fn s MsState t MsState old (IaGood d m s) prefix (McPrefix s t)
+          same (Pi x MsWord (-> (McLive t x) (McLive s x)))
+        (IaGrow d m s t old (McInPlace s t prefix same)))
+      (fn s MsState t MsState addr RwAddr n BiI k MsWord x MsWord y MsWord l MsWord f MsWord p MsWord
+          old (IaGood d m s) nat (BiNat n) safe (RwNoWrap addr n)
+          before (RwLayout s addr n) after (RwLayout t addr (BiS n))
+          pre (RwView m (RwCompact key) s) post (RwView m (RwCompact key) t)
+          mem (RwMemos m Rw5 Rw6 flag s) written (RwMemos m Rw5 Rw6 flag t) ptr (RwPointer s p)
+          write (RwWrite m s t (addr n) (RwSStore k x y McZero l f p McZero McZero McZero))
+          older (McOlder s (key k x y McZero)) read (McDecode d t)
+        (RwNodeNew inj sep m key flag s t addr n k x y l f p McZero McZero McZero
+          nat safe before after pre post mem written zero (right (PnReach d s) (RwLinks m Rw7 s) old)
+          ptr write older (IaGood d m t)
+          (fn fresh (McFresh s t (addr n)) hit (RwHit t (addr n) (key k x y McZero))
+              blank (RwBlank t (addr n)) edit (McEdit s t McNone) links (RwLinks m Rw7 t)
+              new (RwPointer t (addr n))
+            (IaGrow d m s t old (McAllocate s t (addr n) fresh) links read)))))))

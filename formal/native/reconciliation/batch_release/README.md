@@ -14,11 +14,19 @@ command lines must match the trusted recipe and are never executed.
 [The build steps](../release_host.sh) verify the Ofuda with the local tools,
 regenerate the C library and build a fresh release from the locked sources
 with Lean outside the tool path. Makoto compares the lock, every rebuilt
-file including witnesses, the generated C and the C object. The command
-`image relink ARCHIVED REBUILT SELECTORS` checks the two Mach-O layouts,
-section bytes, linked batch and unique direct wrapper call. It records
-both whole-file digests because symbol paths, UUIDs and signatures can
-change. Neither image is run.
+file including witnesses, the generated C and the C object.
+
+The archived caller is a Rust program, and this repository no longer
+starts a Rust compiler. **A fresh build of that caller is therefore not
+checked.** Nothing here shows again that the archived Rust sources and the
+C object link to the archived image. What remains is a check of the archive
+itself. The `image` command requires the recorded digests of the four Rust
+sources, the C source, the C object and the image. `image relink` reads the
+archived image twice and finds the linked batch and its unique direct
+wrapper call. The report lists the source digests and says
+`"caller_rebuilt": false`. The `rustc` and `rebuild` commands of this
+reader, which served the fresh build, now fail with an error. The image is
+never run.
 
 `timing_replay --shortest` uses the same checked trials and transcript as
 the detailed timing reader. It prints each metric as a round-tripping

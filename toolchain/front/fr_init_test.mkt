@@ -1,0 +1,153 @@
+// Moves and initialization, on Core that is built by hand. The rules are
+// those of kotowari/01, 3.1 and 8.3.
+use diag::Span;
+use fr_body::Body;
+use fr_state::Env;
+use fr_state::text;
+use fr_state::ty0;
+
+fn passed(r: Option<bool>) -> bool { match r { Some(ok) => ok, None => false, } }
+fn at(lo: usize) -> Span { diag::span(0, lo, lo + 1) }
+
+// `take(l);` for a function that takes its argument.
+fn take(e: &mut Env, b: &mut Body, l: u64, lo: usize) uses alloc {
+    let value = fr_core::moved(&mut e, l);
+    let arg = fr_core::pick(&mut e, core_ids::ARG_VALUE, value);
+    let args = [arg];
+    let none: Vec<u64> = vec_new();
+    let s = fr_core::call_stmt(&mut e, 1, &args, &none, 0, at(lo));
+    fr_body::emit(&mut b, s);
+}
+fn loop_around(e: &mut Env, b: &mut Body, body: u64, clauses: u64) uses alloc {
+    let nothing: Vec<u64> = vec_new();
+    let empty = fr_state::core_list(&mut e, &nothing);
+    let yes = fr_core::bool_value(&mut e, true);
+    let cond = fr_core::constant(&mut e, yes);
+    let fields = [body, cond, empty, empty, clauses, 0];
+    let x = fr_state::node(&mut e, &fields);
+    let s = fr_core::stmt(&mut e, core_ids::STMTKIND_WHILE, x, at(90));
+    fr_body::emit(&mut b, s);
+}
+fn owner(e: &mut Env, b: &mut Body) -> u64 uses alloc {
+    let ty = ty0(&mut e, core_ids::TY_BIGUINT);
+    let name = text(&mut e, b"a");
+    fr_body::add_param(&mut b, name, ty, core_ids::PARAMMODE_VALUE as usize, at(1))
+}
+fn start(e: &mut Env) -> Body uses alloc {
+    let main = text(&mut e, b"main");
+    let m = fr_state::add_module(&mut e, main);
+    fr_body::body(fr_state::ctx(m, syn_ast::ROLE_IMPL), fr_body::KIND_FN)
+}
+fn finish(e: &mut Env, b: &mut Body, whole: usize) uses alloc {
+    let all = fr_body::close(&mut e, &mut b, whole);
+    let locals = fr_body::local_list(&mut e, &b);
+    fr_init::check(&mut e, locals, b.params, all.block);
+}
+fn is_error(e: &Env, i: usize, code: &[u8], lo: usize) -> bool {
+    diag::has_code(&e.diags, i, &code) && diag::place(&e.diags, i).lo == lo
+}
+
+fn twice_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = start(&mut e);
+    let a = owner(&mut e, &mut b);
+    let whole = fr_body::open(&mut b);
+    take(&mut e, &mut b, a, 10);
+    take(&mut e, &mut b, a, 20);
+    finish(&mut e, &mut b, whole);
+    let mut said: Vec<u8> = vec_new();
+    diag::put_message(&mut said, &e.diags, 0);
+    assert std::byte_index::compare(&said, b"use of `a`, which was moved on some path to here and not assigned again") == 0;
+    Some(diag::count(&e.diags) == 1 && is_error(&e, 0, b"E0650", 20))
+}
+#[test]
+fn a_moved_value_is_gone() uses alloc { assert passed(twice_body()); }
+
+// The second round of the loop finds the value gone. The clause is read
+// before the loop and again after each round.
+fn round_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = start(&mut e);
+    let a = owner(&mut e, &mut b);
+    let ty = ty0(&mut e, core_ids::TY_BOOL);
+    let term = fr_core::term(&mut e, core_ids::SPECKIND_LOCAL, a, ty, at(30));
+    let clause = fr_core::clause(&mut e, core_ids::CLAUSEORIGIN_INLINE, term, at(31));
+    let one = [clause];
+    let clauses = fr_state::core_list(&mut e, &one);
+    let whole = fr_body::open(&mut b);
+    let from = fr_body::open(&mut b);
+    take(&mut e, &mut b, a, 40);
+    let inner = fr_body::close(&mut e, &mut b, from);
+    loop_around(&mut e, &mut b, inner.block, clauses);
+    finish(&mut e, &mut b, whole);
+    Some(diag::count(&e.diags) == 2 && is_error(&e, 0, b"E0657", 31) && is_error(&e, 1, b"E0650", 40))
+}
+#[test]
+fn a_loop_moves_only_once() uses alloc { assert passed(round_body()); }
+
+// A path that moves the value and leaves the loop does not reach the head.
+fn leaving_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = start(&mut e);
+    let a = owner(&mut e, &mut b);
+    let nothing: Vec<u64> = vec_new();
+    let clauses = fr_state::core_list(&mut e, &nothing);
+    let whole = fr_body::open(&mut b);
+    let from = fr_body::open(&mut b);
+    take(&mut e, &mut b, a, 40);
+    let jump = fr_core::single_field(&mut e, 0);
+    let s = fr_core::stmt(&mut e, core_ids::STMTKIND_BREAK, jump, at(41));
+    fr_body::emit(&mut b, s);
+    let inner = fr_body::close(&mut e, &mut b, from);
+    loop_around(&mut e, &mut b, inner.block, clauses);
+    take(&mut e, &mut b, a, 50);
+    finish(&mut e, &mut b, whole);
+    Some(diag::count(&e.diags) == 1 && is_error(&e, 0, b"E0650", 50))
+}
+#[test]
+fn a_break_carries_its_moves_out() uses alloc { assert passed(leaving_body()); }
+
+// Move in the inner loop. A local break reaches the outer head by falling
+// through, and a continue to that head reaches it directly. A break to the
+// outer loop carries the move only to the use after both loops.
+fn nested_jump(kind: u64, depth: u64) -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = start(&mut e);
+    let a = owner(&mut e, &mut b);
+    let nothing: Vec<u64> = vec_new();
+    let clauses = fr_state::core_list(&mut e, &nothing);
+    let whole = fr_body::open(&mut b);
+    let outside = fr_body::open(&mut b);
+    let inside = fr_body::open(&mut b);
+    take(&mut e, &mut b, a, 40);
+    let jump = fr_core::single_field(&mut e, depth);
+    let s = fr_core::stmt(&mut e, kind, jump, at(41));
+    fr_body::emit(&mut b, s);
+    let inner = fr_body::close(&mut e, &mut b, inside);
+    loop_around(&mut e, &mut b, inner.block, clauses);
+    let outer = fr_body::close(&mut e, &mut b, outside);
+    loop_around(&mut e, &mut b, outer.block, clauses);
+    take(&mut e, &mut b, a, 50);
+    finish(&mut e, &mut b, whole);
+    if depth == 2 {
+        // An invalid depth reports even in quiet rounds, twice per loop.
+        if diag::count(&e.diags) != 4 { return Some(false); }
+        let mut i = 0usize;
+        while i < 4 { if !is_error(&e, i, b"E0890", 41) { return Some(false); } i += 1; }
+        return Some(true);
+    }
+    if depth == 1 && kind == core_ids::STMTKIND_BREAK {
+        return Some(diag::count(&e.diags) == 1 && is_error(&e, 0, b"E0650", 50));
+    }
+    Some(diag::count(&e.diags) == 2 && is_error(&e, 0, b"E0650", 40) && is_error(&e, 1, b"E0650", 50))
+}
+#[test]
+fn nested_jumps_preserve_move_paths() uses alloc {
+    assert passed(nested_jump(core_ids::STMTKIND_BREAK, 0));
+    assert passed(nested_jump(core_ids::STMTKIND_BREAK, 1));
+    assert passed(nested_jump(core_ids::STMTKIND_CONTINUE, 1));
+}
+#[test]
+fn invalid_jump_depth_still_reports_in_quiet_rounds() uses alloc {
+    assert passed(nested_jump(core_ids::STMTKIND_CONTINUE, 2));
+}

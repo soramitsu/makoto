@@ -1,0 +1,223 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_decoder::Context;
+
+// Bounded structural proposals for context generation. Every proposal is an ordinary hidden
+// network, so fitting, native emission and prediction can share its parameter representation.
+
+/// Whether a network is valid and its readout gives the hidden state itself.
+pub fn graph_encoder(net: &learn_hidden_graph::MultiNetwork) -> bool
+    ensures result ==> 0 < net.node_weights.len() && net.node_weights.len() <= 4;
+
+example graph_encoder(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+) == false;
+example graph_encoder(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+) != true;
+
+/// Whether a network is valid and its readout gives the hidden state itself.
+pub fn tree_encoder(net: &learn_hidden_fold::MultiNetwork) -> bool
+    ensures result ==> 0 < net.bias.len() && net.bias.len() <= 4;
+
+example tree_encoder(
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+) == false;
+example tree_encoder(
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+) != true;
+
+/// One hidden byte per channel of the clipped pooled state. Nonnegative summands allow nested
+/// clipped sums to be fused, even with repeated edges. The fast path needs no per-vertex
+/// intermediate storage. Assumes a valid network and a graph of its widths.
+pub fn pool(net: &learn_hidden_graph::MultiNetwork, graph: &Graph) -> Result<Context, Failure>
+    uses alloc
+    ensures net.layers.len() != 1 && graph.nodes.len() == 0 && is_ok(result)
+        ==> result == Ok([0, 0, 0, 0]);
+
+example pool(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+) == Ok([0, 0, 0, 0]);
+example pool(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+) != Ok([1, 0, 0, 0]);
+
+/// `pool` for several graphs.
+pub fn pools(net: &learn_hidden_graph::MultiNetwork, graphs: &[Graph]) -> Result<
+    Vec<Context>,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == graphs.len(),
+        Err(_) => true,
+    };
+
+example pools(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+    [],
+) == Ok([]);
+example pools(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+    [],
+) != Ok([[1, 0, 0, 0]]);
+
+/// The state at the root of one tree. `None` when the nodes are not a single postorder tree of
+/// the dimensions of the network. Assumes a valid network.
+pub fn tree_context(net: &learn_hidden_fold::MultiNetwork, nodes: &[Node]) -> Result<
+    Option<Context>,
+    Failure,
+>
+    uses alloc
+    ensures nodes.len() == 0
+        ==> match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example tree_context(
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+    [],
+) == Ok(None);
+example tree_context(
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+    [],
+) != Ok(Some([0, 0, 0, 0]));
+
+/// A checked forest, with the clipped sums of its raw payloads.
+///
+/// Every subtree must end immediately before its parent or next sibling. Checking with a stack
+/// of completed roots detects disconnected input, references across trees and repeated child
+/// links without recursion.
+pub struct Forest {
+    /// The sums of every tree, as long as no network has used them. Absent when a payload is
+    /// negative.
+    pub totals: Option<Vec<Context>>,
+}
+
+/// Check consecutive postorder trees that end at `roots`. `None` when they are malformed, or a
+/// node does not have `fields` payload values between the least `i32` and the greatest `u32` and
+/// `links` child positions.
+pub fn forest(nodes: &[Node], roots: &[usize], fields: usize, links: usize, width: usize) -> Result<
+    Option<Forest>,
+    Failure,
+>
+    uses alloc
+    ensures nodes.len() == 0
+        ==> match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example forest([], [], 1, 1, 1) == Ok(None);
+example forest([], [], 1, 1, 1) != Ok(Some(Forest { totals: None }));
+
+impl Forest {
+    /// The states at the roots, for the nodes and roots that were checked.
+    pub fn contexts(
+        &mut self,
+        net: &learn_hidden_fold::MultiNetwork,
+        nodes: &[Node],
+        roots: &[usize],
+    ) -> Result<Vec<Context>, Failure>
+        uses alloc
+        ensures nodes.len() == 0 && old(self).totals == None
+            ==> match result {
+                Ok(v) => v.len() == 0,
+                Err(_) => true,
+            };
+}
+
+example Forest::contexts(
+    Forest { totals: None } => Forest { totals: None },
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+    [],
+    [],
+) == Ok([]);
+example Forest::contexts(
+    Forest { totals: None } => Forest { totals: None },
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+    [],
+    [],
+) != Ok([[0, 0, 0, 0]]);

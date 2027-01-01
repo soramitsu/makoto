@@ -1,0 +1,95 @@
+// What finished Core calls: the edges of the graphs whose cycles
+// kotowari/01, 5.3 and kotowari/02, 5 restrict. Each function adds numbers to
+// a set, an ascending list without repetitions.
+use fr_core::at;
+use fr_core::content;
+use fr_core::item;
+use fr_core::size;
+use fr_core::variant;
+use fr_state::Env;
+use fr_state::cell;
+
+pub fn include(out: &mut Vec<usize>, value: usize) uses alloc {
+    let mut i = out.len();
+    while i > 0 && out[i - 1] >= value {
+        if out[i - 1] == value { return; }
+        i -= 1;
+    }
+    cell(&mut out, value);
+    let mut j = out.len() - 1;
+    while j > i { out[j] = out[j - 1]; j -= 1; }
+    out[i] = value;
+}
+
+// Every call, spawn and call with a lock in a block, in order: the Core
+// number of the function and the span value.
+pub fn sites(e: &Env, block: u64, out: &mut Vec<u64>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, block) {
+        let s = item(&e, block, i);
+        let kind = at(&e, s, core_ids::STMT_KIND);
+        i += 1;
+        let k = variant(&e, kind);
+        let x = content(&e, kind);
+        let mut callee = 0u64;
+        if k == core_ids::STMTKIND_CALL { callee = content(&e, at(&e, x, core_ids::STMTCALL_CALLEE)) + 1; }
+        if k == core_ids::STMTKIND_SPAWN { callee = at(&e, x, core_ids::STMTSPAWN_CALLEE) + 1; }
+        if k == core_ids::STMTKIND_WITHLOCK { callee = at(&e, x, core_ids::STMTWITHLOCK_CALLEE) + 1; }
+        if callee != 0 {
+            fr_state::word(&mut out, callee - 1);
+            fr_state::word(&mut out, at(&e, s, core_ids::STMT_SPAN));
+        }
+        if k == core_ids::STMTKIND_IF {
+            sites(&e, at(&e, x, core_ids::STMTIF_THEN_BLOCK), &mut out);
+            sites(&e, at(&e, x, core_ids::STMTIF_ELSE_BLOCK), &mut out);
+        }
+        if k == core_ids::STMTKIND_WHILE {
+            sites(&e, at(&e, x, core_ids::STMTWHILE_HEAD), &mut out);
+            sites(&e, at(&e, x, core_ids::STMTWHILE_BODY), &mut out);
+        }
+        if k == core_ids::STMTKIND_SWITCH {
+            let arms = at(&e, x, core_ids::STMTSWITCH_ARMS);
+            let mut j = 0usize;
+            while j < size(&e, arms) { sites(&e, at(&e, item(&e, arms, j), core_ids::SWITCHARM_BODY), &mut out); j += 1; }
+        }
+    }
+}
+// The functions that a block calls in these ways.
+pub fn functions(e: &Env, block: u64, out: &mut Vec<usize>) uses alloc {
+    let mut calls: Vec<u64> = vec_new();
+    sites(&e, block, &mut calls);
+    let mut i = 0usize;
+    while i < calls.len() { include(&mut out, calls[i] as usize); i += 2; }
+}
+
+// The lemmas that ghost steps call.
+pub fn lemmas(e: &Env, steps: u64, out: &mut Vec<usize>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, steps) {
+        let kind = at(&e, item(&e, steps, i), core_ids::GHOSTSTMT_KIND);
+        i += 1;
+        let k = variant(&e, kind);
+        let x = content(&e, kind);
+        if k == core_ids::GHOSTKIND_LEMMACALL { include(&mut out, at(&e, x, core_ids::GHOSTCALL_LEMMA) as usize); }
+        if k == core_ids::GHOSTKIND_ASSERTBY { lemmas(&e, at(&e, x, core_ids::GHOSTBY_STEPS), &mut out); }
+        if k == core_ids::GHOSTKIND_ASSERTFORALL { lemmas(&e, at(&e, x, core_ids::GHOSTFORALL_STEPS), &mut out); }
+        if k == core_ids::GHOSTKIND_IF {
+            lemmas(&e, at(&e, x, core_ids::GHOSTIF_THEN_STEPS), &mut out);
+            lemmas(&e, at(&e, x, core_ids::GHOSTIF_ELSE_STEPS), &mut out);
+        }
+        if k == core_ids::GHOSTKIND_MATCH {
+            let arms = at(&e, x, core_ids::GHOSTMATCH_ARMS);
+            let mut j = 0usize;
+            while j < size(&e, arms) { lemmas(&e, at(&e, item(&e, arms, j), core_ids::GHOSTARM_STEPS), &mut out); j += 1; }
+        }
+    }
+}
+
+// The specification functions that a specification calls.
+pub fn specs(e: &Env, t: u64, out: &mut Vec<usize>) uses alloc {
+    if fr_core::term_kind(&e, t) == core_ids::SPECKIND_CALL { include(&mut out, at(&e, fr_core::term_body(&e, t), core_ids::SPECCALL_0) as usize); }
+    let mut parts: Vec<u64> = vec_new();
+    fr_init::children(&e, t, &mut parts);
+    let mut i = 0usize;
+    while i < parts.len() { specs(&e, parts[i], &mut out); i += 1; }
+}

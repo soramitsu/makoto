@@ -1,0 +1,306 @@
+// Interpret the measured Darwin AArch64 receipt generator. Stdin supplies
+// words and literals as data. The only PC is an index into this fixed image.
+const START: u64 = 0x1000037a0;
+const EXIT: u64 = 0x1000039b4;
+const DATA: u64 = 0x10004a6d0;
+const SP: u64 = 0x100000;
+const OUTPUT: u64 = 0x200000;
+const WORDS: usize = 133;
+const ROWS: usize = 1000000;
+
+#[derive(Copy)]
+struct Cpu {
+    pc: u64,
+    x: [u64;32], // X31 reads as zero, or SP in a base address.
+    q: [u64;64], // Low then high word of each 128-bit register.
+    zero: bool,
+    carry: bool,
+    cursor: u64,
+    written: usize,
+}
+
+fn fail(message: &[u8]) -> bool uses io {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn hex(value: u64, width: usize) uses io {
+    let mut bytes = [0u8;16];
+    let digits = b"0123456789abcdef";
+    for i in 0usize..width {
+        let digit = (value >> ((4*i) as u32)) & 15;
+        bytes[width-i-1] = digits[digit as usize];
+    }
+    eprint_bytes(&bytes[0..width]);
+}
+
+fn signed(value: u64, width: u32) -> u64 {
+    let sign = 1u64 << (width-1);
+    ((value & (2*sign-1)) ^ sign) -% sign
+}
+
+fn rotate(value: u64, shift: u32) -> u64 {
+    if shift == 0 { return value; }
+    (value >> shift) | (value <<% (64-shift))
+}
+
+fn condition(c: &Cpu, code: u64) -> Option<bool> {
+    if code == 0 { return Some(c.zero); }
+    if code == 8 { return Some(c.carry && !c.zero); }
+    if code == 9 { return Some(!c.carry || c.zero); }
+    None
+}
+
+fn get64(bytes: &[u8], pos: usize) -> u64 {
+    let mut word = 0u64;
+    for i in 0usize..8 { word |= (bytes[pos+i] as u64) << ((8*i) as u32); }
+    word
+}
+
+fn put64(bytes: &mut [u8], pos: usize, word: u64) {
+    for i in 0usize..8 { bytes[pos+i] = ((word >> ((8*i) as u32)) & 255) as u8; }
+}
+
+// The stack and literals occupy disjoint ranges even though the backing
+// array stores them consecutively. No load may read an output slot.
+fn location(address: u64, size: u64) -> usize {
+    if address >= DATA && address <= DATA+48-size { return 1048+((address-DATA) as usize); }
+    if address >= SP && address <= SP+1048-size { return (address-SP) as usize; }
+    1096
+}
+
+fn load_q(c: &mut Cpu, memory: &[u8], address: u64, d: usize) -> bool uses io {
+    let pos = location(address,16);
+    if pos == 1096 { return fail(b"load address"); }
+    c.q[2*d] = get64(&memory,pos);
+    c.q[2*d+1] = get64(&memory,pos+8);
+    true
+}
+
+fn write(bytes: &mut [u8], pos: usize, size: usize, lo: u64, hi: u64) {
+    if size == 1 { bytes[pos] = (lo & 255) as u8; return; }
+    put64(&mut bytes,pos,lo);
+    if size == 16 { put64(&mut bytes,pos+8,hi); }
+}
+
+fn store(c: &mut Cpu, memory: &mut [u8], row: &mut [u8], address: u64,
+         size: usize, lo: u64, hi: u64) -> bool uses io {
+    if address >= OUTPUT {
+        // Cover the current record in order, with no gaps or writes into padding.
+        if address != c.cursor + (c.written as u64) { return fail(b"store address"); }
+        if c.written+size > 154 { return fail(b"store padding"); }
+        write(&mut row,c.written,size,lo,hi);
+        c.written += size;
+    } else {
+        if address < SP || address > SP+1048-(size as u64) { return fail(b"store address"); }
+        write(&mut memory,(address-SP) as usize,size,lo,hi);
+    }
+    true
+}
+
+fn store_q(c: &mut Cpu, memory: &mut [u8], row: &mut [u8], address: u64, d: usize) -> bool uses io {
+    let lo = c.q[2*d];
+    let hi = c.q[2*d+1];
+    store(&mut c,&mut memory,&mut row,address,16,lo,hi)
+}
+
+fn step(c: &mut Cpu, memory: &mut [u8], row: &mut [u8], w: u64) -> bool uses io {
+    let pc = c.pc;
+    c.pc += 4;
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    let a = ((w >> 10) & 31) as usize;
+    let shift = ((w >> 10) & 63) as u32;
+    let imm12 = (w >> 10) & 4095;
+    let lhs = c.x[n];
+    let rhs = c.x[m];
+    let base = if n == 31 { SP } else { lhs };
+    let tag = w >> 24;
+    let mut value = 0u64;
+    if (tag == 0x52 || tag == 0x72 || tag == 0xd2 || tag == 0xf2) && (w & 0x00800000) != 0 {
+        let pos = (((w >> 21) & 3)*16) as u32;
+        let narrow = w >> 31 == 0;
+        if narrow && pos >= 32 { return fail(b"move width"); }
+        let keep = if (w & 0x20000000) == 0 { 0u64 } else { c.x[d] };
+        let imm = (w >> 5) & 65535;
+        value = (keep & !(65535u64 << pos)) | (imm << pos);
+        if narrow { value &= 0xffffffff; }
+    } else if (w & 0xffe0ffe0) == 0xaa0003e0 {
+        value = rhs;
+    } else if (w & 0xffc003e0) == 0xb20003e0 {
+        // ORR from XZR with repeated four-bit or two-bit elements.
+        if shift != 57 && shift != 60 { return fail(b"unexpected logical immediate"); }
+        let mask = if shift == 57 { 0x3333333333333333u64 } else { 0x5555555555555555u64 };
+        value = rotate(mask,((w >> 16) & 63) as u32);
+    } else if (w & 0xfff8fc00) == 0x4f00e400 {
+        let byte = (((w >> 16) & 7) << 5) | ((w >> 5) & 31);
+        let lane = byte*0x0101010101010101;
+        c.q[2*d] = lane;
+        c.q[2*d+1] = lane;
+        return true;
+    } else if (w & 0x9f000000) == 0x90000000 {
+        let pages = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
+        value = (pc & !4095u64) +% (signed(pages,21) <<% 12);
+    } else if (w & 0xffc00000) == 0x91000000 {
+        value = base +% imm12;
+    } else if (w & 0xffc00000) == 0xf1000000 {
+        c.carry = base >= imm12;
+        c.zero = base == imm12;
+        value = base -% imm12;
+    } else if (w & 0xffe00000) == 0x8b000000 {
+        value = lhs +% (rhs <<% shift);
+    } else if (w & 0xffe0fc00) == 0xcb000000 {
+        value = lhs -% rhs;
+    } else if (w & 0xffe0fc1f) == 0xeb00001f {
+        c.carry = lhs >= rhs;
+        c.zero = lhs == rhs;
+        return true;
+    } else if (w & 0xffe00000) == 0xca000000 {
+        value = lhs ^ (rhs <<% shift);
+    } else if (w & 0xffe00000) == 0xca400000 {
+        value = lhs ^ (rhs >> shift);
+    } else if (w & 0xffe0fc00) == 0x9b007c00 {
+        value = lhs *% rhs;
+    } else if (w & 0xffe0fc00) == 0x9bc07c00 {
+        value = (((lhs as u128)*(rhs as u128)) >> 64) as u64;
+    } else if (w & 0xffe08000) == 0x9b008000 {
+        value = c.x[a] -% (lhs *% rhs);
+    } else if (w & 0xffe0fc00) == 0x9ac00800 {
+        if rhs != 0 { value = lhs/rhs; }
+    } else if (w & 0xffe00c00) == 0x9a800000 {
+        let take = match condition(&c,(w >> 12) & 15) {
+            Some(ok) => ok, None => { return fail(b"unsupported condition"); },
+        };
+        value = if take { lhs } else { rhs };
+    } else if (w & 0xffc00000) == 0xd3400000 {
+        let r = ((w >> 16) & 63) as u32;
+        if shift == 63 { value = lhs >> r; }
+        else if shift+1 == r { value = lhs <<% (64-r); }
+        else { return fail(b"unsupported bitfield"); }
+    } else if (w & 0xffe00000) == 0x93c00000 && n == m {
+        value = rotate(lhs,shift);
+    } else if (w & 0xffc00000) == 0x3dc00000 {
+        return load_q(&mut c,&memory,base+16*imm12,d);
+    } else if (w & 0xffc00000) == 0xf9000000 {
+        let source = c.x[d];
+        return store(&mut c,&mut memory,&mut row,base+8*imm12,8,source,0);
+    } else if (w & 0xffc00000) == 0xf9400000 || (w & 0xffe0fc00) == 0xf8607800 {
+        let offset = if tag == 0xf9 { imm12 } else { rhs };
+        let pos = location(base+8*offset,8);
+        if pos == 1096 { return fail(b"load address"); }
+        value = get64(&memory,pos);
+    } else if (w & 0xffe00c00) == 0xf8000000 || (w & 0xffe00c00) == 0x38000000
+           || (w & 0xffe00c00) == 0x3c800000 {
+        let addr = base +% signed(w >> 12,9);
+        if tag == 0x3c { return store_q(&mut c,&mut memory,&mut row,addr,d); }
+        let source = c.x[d];
+        let size = if tag == 0x38 { 1usize } else { 8usize };
+        return store(&mut c,&mut memory,&mut row,addr,size,source,0);
+    } else if (w & 0xffc00000) == 0xad000000 || (w & 0xffc00000) == 0xad400000
+           || (w & 0xffc00000) == 0xac800000 {
+        let next_base = base +% (signed(w >> 15,7) <<% 4);
+        let addr = if tag == 0xac { base } else { next_base };
+        if (w & 0x400000) == 0 {
+            if !store_q(&mut c,&mut memory,&mut row,addr,d) { return false; }
+            if !store_q(&mut c,&mut memory,&mut row,addr+16,a) { return false; }
+        } else {
+            if !load_q(&mut c,&memory,addr,d) { return false; }
+            if !load_q(&mut c,&memory,addr+16,a) { return false; }
+        }
+        if tag == 0xac {
+            if n == 31 { return fail(b"stack writeback"); }
+            c.x[n] = next_base;
+        }
+        return true;
+    } else if (w & 0xfc000000) == 0x14000000 {
+        c.pc = pc +% (signed(w,26) <<% 2);
+        return true;
+    } else if (tag == 0x54 && (w & 16) == 0) || tag == 0xb4 {
+        let mut take = c.x[d] == 0;
+        if tag == 0x54 {
+            take = match condition(&c,w & 15) {
+                Some(ok) => ok, None => { return fail(b"unsupported condition"); },
+            };
+        }
+        if take { c.pc = pc +% (signed(w >> 5,19) <<% 2); }
+        return true;
+    } else {
+        eprint_bytes(b"unsupported word ");
+        hex(w,8);
+        eprint_bytes(b" at ");
+        hex(pc,9);
+        eprint_bytes(b"\n");
+        return false;
+    }
+    if d == 31 { return fail(b"destination register"); }
+    c.x[d] = value;
+    true
+}
+
+fn run(code: &[u64], memory: &mut [u8], sample: bool) -> bool uses io {
+    let mut cpu = Cpu { pc: START, x: [0u64;32], q: [0u64;64], zero: false,
+                        carry: false, cursor: OUTPUT, written: 0 };
+    cpu.x[0] = OUTPUT;
+    cpu.x[19] = 0x1122334455667788;
+    let mut visits = [0u64;133];
+    let mut row = [0u8;168];
+    for i in 0usize..ROWS {
+        let fill = ((i & 255) as u8) ^ 0xd3;
+        for k in 0usize..160 { row[k] = fill; }
+        let mut fuel = WORDS;
+        while true {
+            if fuel == 0 { return fail(b"instruction budget"); }
+            fuel -= 1;
+            let pc = cpu.pc;
+            if pc < START || pc >= EXIT || pc%4 != 0 { return fail(b"branch target"); }
+            let index = ((pc-START)/4) as usize;
+            visits[index] += 1;
+            if !step(&mut cpu,&mut memory,&mut row,code[index]) { return false; }
+            // The branch after SUBS x2 ends a row even on the final exit.
+            if pc == 0x100003904 { break; }
+        }
+        if cpu.written != 154 { return fail(b"store coverage"); }
+        if cpu.x[22] != OUTPUT || cpu.x[8] != (ROWS as u64) { return fail(b"generator registers"); }
+        if cpu.x[2] != (ROWS-i-1) as u64 { return fail(b"row counter"); }
+        let expected = if i+1 == ROWS { EXIT } else { 0x100003908u64 };
+        if cpu.pc != expected { return fail(b"branch target"); }
+        cpu.cursor += 160;
+        cpu.written = 0;
+        if cpu.x[10] != cpu.cursor+122 { return fail(b"output cursor"); }
+        put64(&mut row,160,cpu.x[3]);
+        print_bytes(&row);
+        if sample && i == 63 { return true; }
+    }
+    let mut counts = [0u8;1064];
+    for i in 0usize..WORDS { put64(&mut counts,8*i,visits[i]); }
+    print_bytes(&counts);
+    print_bytes(&memory[0..1048]);
+    true
+}
+
+fn main() -> u8 uses env, io {
+    let mut arg = [0u8;8];
+    let n = os_arg(1,&mut arg);
+    let sample = n == 8 && arg == b"--sample";
+    if n != -2 && (!sample || os_arg(2,&mut arg) != -2) {
+        eprint_bytes(b"usage: seed_probe [--sample]\n");
+        return 2;
+    }
+    let mut code = [0u64;133];
+    let mut memory = [0u8;1096];
+    for i in 0usize..1048 { memory[i] = ((i & 255) as u8) *% 13 ^ 0xa5; }
+    for i in 0usize..580 {
+        let byte = match read_byte() {
+            Some(b) => b, None => { eprint_bytes(b"short generator input\n"); return 1; },
+        };
+        if i < 532 { code[i/4] |= (byte as u64) << ((8*(i%4)) as u32); }
+        else { memory[1048+i-532] = byte; }
+    }
+    match read_byte() {
+        Some(_) => { eprint_bytes(b"extra generator input\n"); return 1; },
+        None => {},
+    }
+    if run(&code,&mut memory,sample) { 0u8 } else { 1u8 }
+}

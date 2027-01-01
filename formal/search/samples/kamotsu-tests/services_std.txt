@@ -1,0 +1,92 @@
+r#"use std::uint::U256;
+use std::uint::checked_add;
+use std::uint::from_u128;
+
+fn main() {
+    let one = from_u128(1);
+    let max = U256 { hi: u128::MAX, lo: u128::MAX };
+    let overflow = checked_add(max, one);
+    assert overflow == None;
+    match checked_add(from_u128(u128::MAX), one) {
+        Some(n) => {
+            assert n.hi == 1;
+            assert n.lo == 0;
+        }
+        None => { assert false; }
+    }
+}
+"#
+r#"use std::collections::HashMap;
+
+fn byte(x: u8) -> Result<Vec<u8>, AllocError> uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut v, 1);
+    if !reserved {
+        return Err(AllocError {});
+    }
+    vec_push(&mut v, x);
+    Ok(v)
+}
+
+fn exercise() -> Result<(), AllocError> uses alloc {
+    let mut t: HashMap<String, Vec<u8>> = HashMap::new();
+    let a = t.try_insert(String::try_from("A")?, byte(1)?)?;
+    let e = t.try_insert(String::try_from("E")?, byte(2)?)?;
+    let i = t.try_insert(String::try_from("I")?, byte(3)?)?;
+    assert a == None && e == None && i == None;
+    // Preparing the arguments can fail. Replacing a present key does
+    // not grow the chain, so an error from try_insert itself is a bug.
+    let updated = t.try_insert(String::try_from("E")?, byte(4)?);
+    assert match updated { Ok(Some(v)) => v@ == [2], _ => false };
+    let key = String::try_from("E")?;
+    let copy = t.try_get_clone(&key)?;
+    match copy {
+        Some(bytes) => {
+            let mut owned = bytes;
+            assert owned@ == [4];
+            owned[0] = 5;
+            assert owned@ == [5] && t@.get(b"E") == Some([4]);
+        }
+        None => { assert false; }
+    }
+    let removed = t.remove(&key);
+    assert match removed { Some(v) => v@ == [4], None => false };
+    // A miss has no bytes to copy and must not need an allocation.
+    let miss = t.try_get_clone(&key);
+    assert miss == Ok(None);
+    assert !t@.contains_key(b"E") && t@.dom().len() == 2;
+    assert t@.get(b"A") == Some([1]) && t@.get(b"I") == Some([3]);
+    Ok(())
+}
+
+fn main() -> u8 uses alloc {
+    match exercise() { Ok(_) => 0, Err(_) => 42 }
+}
+"#
+r#""#
+r#""#
+r#""#
+r#""#
+r#"use std::net;
+fn main() uses net {
+    match net::connect(b"127.0.0.1", 1321, 5000) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+"#
+r#"use std::net;
+fn first_byte(s: net::TcpStream) -> Result<u8, i64> uses net {
+    let mut buf: [u8; 1] = [0u8; 1];
+    let received = s.recv(&mut buf, u64::MAX);
+    let status = s.close();
+    let count = received?;
+    if count == 1 && status == 0 { Ok(buf[0]) } else { Err(status) }
+}
+fn main() -> u8 uses net {
+    match net::connect(b"127.0.0.1", PORT, 5000) {
+        Ok(s) => match first_byte(s) { Ok(byte) => byte, Err(e) => 252 },
+        Err(e) => 253,
+    }
+}
+"#

@@ -1,0 +1,65 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use solver_session::Session;
+use solver_session::idle;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+use pcode_effects::Verdict;
+
+/// Where SLEIGH keeps the general and vector registers and the two
+/// scratch vectors TMPQ1 and TMPQ2.
+pub struct Bank { starts: Vec<usize> }
+
+spec fn unmapped() -> Bank { Bank { starts:[] } }
+spec fn unchecked() -> Verdict {
+    Verdict { problem:[], differs:false, counterexample:0, operations:0, paths:0, extracts:0 }
+}
+
+/// Bind the registers from 78 rows of translate: the 76 of
+/// pcode_effects::register, then TMPQ1 and TMPQ2. TMPQ1 must begin with
+/// TMPD1, and the scratch vectors must not meet any register.
+pub fn bank(rows: &[u8]) -> Option<Bank> uses alloc
+    ensures match result { Some(b) => b.starts.len() == 78, None => true, };
+example bank(b"") admits None;
+example bank(b"") forbids Some(unmapped());
+
+/// Whether a row needs an operation that pcode_effects refuses: a
+/// division, an exclusive or, an unsigned order, a sum or maximum of
+/// bytes, or a scratch vector.
+pub fn special(b: &Bank, row: &[u8]) -> Option<bool> uses alloc
+    ensures match result { Some(_) => b.starts.len() == 78, None => true, };
+example special(unmapped(),b"") admits None;
+example special(unmapped(),b"") forbids Some(true);
+
+/// NEON_uaddlv of eight bytes or NEON_umaxv of 8 or 16 bytes.
+pub fn reduction(t: &mut Terms, problem: &mut Vec<u8>, name: &[u8], args: &[usize]) -> Option<usize> uses alloc
+    ensures match result { Some(_) => args.len() == 2, None => true, };
+example reduction(blank() => blank(),[] => [],b"NEON_umaxv",[]) admits None;
+example reduction(blank() => blank(),[] => [],b"NEON_umaxv",[]) forbids Some(0);
+
+/// Compare a word without memory accesses, as pcode_effects::compare
+/// does. division holds the two operands of a udiv, or nothing. Its
+/// quotient is the constant that grouped_effects uses. clear is 0, or the
+/// number of low bits that a write to vector register key - 32 keeps while
+/// it clears the others.
+pub fn compare(s: &mut Session, b: &Bank, row: &[u8], e: &Effect, division: &[usize], key: usize, clear: usize)
+    -> Option<Verdict> uses alloc,io
+    ensures match result { Some(v) => v.problem.len() > 0 || v.operations > 0, None => true, };
+example compare(idle() => idle(),unmapped(),b"",nothing(),[],0,0) admits None;
+example compare(idle() => idle(),unmapped(),b"",nothing(),[],0,0) forbids Some(unchecked());
+
+/// Compare one of the words whose p-code leaves the upper bits of the
+/// destination unchanged. That must be the only difference. The verdict is
+/// that of the comparison with the upper bits cleared.
+pub fn corrected(s: &mut Session, b: &Bank, row: &[u8], e: &Effect, key: usize, clear: usize)
+    -> Option<Verdict> uses alloc,io
+    ensures match result { Some(v) => v.problem.len() > 0 || v.operations > 0, None => true, };
+example corrected(idle() => idle(),unmapped(),b"",nothing(),0,64) admits None;
+example corrected(idle() => idle(),unmapped(),b"",nothing(),0,64) forbids Some(unchecked());
+
+/// The graph of one proposition for symbolic_circuit, with the quotient of
+/// the two operands in division written as bvudiv.
+pub fn graph(t: &mut Terms, root: usize, division: &[usize]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+example graph(blank() => blank(),0,[]) admits None;
+example graph(blank() => blank(),0,[]) forbids Some([]);

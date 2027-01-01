@@ -1,0 +1,334 @@
+use ml_buffer::Buffer;
+use ml_model_choice::{Place, Statistics};
+use ml_model_isotonic::Isotonic;
+use ml_model_local::{LocalKernel, Local, Width};
+use ml_model_penalized::Penalized;
+use ml_model_smooth::Curve;
+use ml_vec::push;
+
+fn put(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    b.uint(f64_to_bits(x));
+}
+
+fn put_count(b: &mut Buffer, name: &[u8], n: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    b.uint(n as u64);
+}
+
+fn put_numbers(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        b.uint(f64_to_bits(v[i]));
+        b.byte(44);
+    }
+}
+
+/// One number of every `every`.
+fn put_some(b: &mut Buffer, name: &[u8], v: &[f64], every: usize)
+    uses alloc
+    requires every > 0
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        if i % every == 0 {
+            b.uint(f64_to_bits(v[i]));
+            b.byte(44);
+        }
+    }
+}
+
+fn put_error(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    match e {
+        Error::Domain => b.text(" domain"),
+        Error::Shape => b.text(" shape"),
+        _ => b.text(" error"),
+    }
+}
+
+fn line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = b;
+    c.byte(10);
+    let t = c.finish()?;
+    print_bytes(&t);
+    Ok(())
+}
+
+fn heading(kind: &[u8], id: usize) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&kind);
+    b.byte(32);
+    b.uint(id as u64);
+    b
+}
+
+pub fn show_data(id: usize, d: &Data) -> Result<(), Error> {
+    let mut b = heading("data", id);
+    put_numbers(&mut b, "xs", &d.xs);
+    put_numbers(&mut b, "ys", &d.ys);
+    put_numbers(&mut b, "ws", &d.ws);
+    line(b)
+}
+
+fn put_choice(b: &mut Buffer, c: Smoothing)
+    uses alloc
+{
+    match c {
+        Smoothing::Penalty(v) => put(&mut b, "by_penalty", v),
+        Smoothing::Freedom(v) => put(&mut b, "by_freedom", v),
+        Smoothing::Generalized => b.text(" by=generalized"),
+        Smoothing::LeaveOneOut => b.text(" by=leave_one_out"),
+        Smoothing::Likelihood => b.text(" by=restricted"),
+    }
+}
+
+fn put_statistics(b: &mut Buffer, s: &Statistics)
+    uses alloc
+{
+    put_count(&mut b, "observations", s.observations);
+    put_count(&mut b, "distinct", s.distinct);
+    put(&mut b, "penalty", s.penalty);
+    put(&mut b, "freedom", s.freedom);
+    put(&mut b, "residual_freedom", s.residual_freedom);
+    put(&mut b, "residual_squares", s.residual_squares);
+    put(&mut b, "roughness", s.roughness);
+    put(&mut b, "variance", s.variance);
+    put(&mut b, "generalized", s.generalized);
+    put(&mut b, "leave_one_out", s.leave_one_out);
+    put(&mut b, "restricted", s.restricted);
+    put_count(&mut b, "trials", s.trials);
+    put_count(&mut b, "edge", if s.edge { 1 } else { 0 });
+}
+
+/// The curve at some places, with the names `at_value` and so on.
+struct Spots {
+    value: Vec<f64>,
+    slope: Vec<f64>,
+    bend: Vec<f64>,
+    error: Vec<f64>,
+    slope_error: Vec<f64>,
+}
+
+fn no_spots() -> Spots {
+    Spots {
+        value: vec_new(),
+        slope: vec_new(),
+        bend: vec_new(),
+        error: vec_new(),
+        slope_error: vec_new(),
+    }
+}
+
+fn add_spot(s: &mut Spots, p: Place) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut s.value, p.value)?;
+    push(&mut s.slope, p.slope)?;
+    push(&mut s.bend, p.bend)?;
+    push(&mut s.error, p.error)?;
+    push(&mut s.slope_error, p.slope_error)?;
+    Ok(())
+}
+
+fn put_spots(b: &mut Buffer, places: &[f64], s: &Spots)
+    uses alloc
+{
+    put_numbers(&mut b, "places", &places);
+    put_numbers(&mut b, "at_value", &s.value);
+    put_numbers(&mut b, "at_slope", &s.slope);
+    put_numbers(&mut b, "at_bend", &s.bend);
+    put_numbers(&mut b, "at_error", &s.error);
+    put_numbers(&mut b, "at_slope_error", &s.slope_error);
+}
+
+fn put_curve(b: &mut Buffer, c: &Curve, places: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    put_statistics(&mut b, &c.statistics);
+    put_numbers(&mut b, "knots", &c.xs);
+    put_numbers(&mut b, "values", &c.values);
+    put_numbers(&mut b, "slopes", &c.slopes);
+    put_numbers(&mut b, "bends", &c.bends);
+    put_numbers(&mut b, "fitted", &c.fitted);
+    put_numbers(&mut b, "residuals", &c.residuals);
+    put_numbers(&mut b, "leverages", &c.leverages);
+    let mut s = no_spots();
+    for i in 0..places.len() {
+        add_spot(&mut s, ml_model_smooth::at(&c, places[i]))?;
+    }
+    put_spots(&mut b, &places, &s);
+    let limits = ml_model_smooth::band(&c, &places, 0.95)?;
+    put(&mut b, "factor", limits.factor);
+    put_numbers(&mut b, "low", &limits.low);
+    put_numbers(&mut b, "high", &limits.high);
+    Ok(())
+}
+
+pub fn show_spline(id: usize, d: &Data, choice: Smoothing, places: &[f64]) -> Result<(), Error> {
+    let mut b = heading("spline", id);
+    put_choice(&mut b, choice);
+    match ml_model_smooth::fit(&d.xs, &d.ys, &d.ws, choice) {
+        Ok(c) => put_curve(&mut b, &c, &places)?,
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+fn put_penalized(b: &mut Buffer, c: &Penalized, places: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    put_statistics(&mut b, &c.statistics);
+    put(&mut b, "range_low", c.low);
+    put(&mut b, "range_high", c.high);
+    put_numbers(&mut b, "coefficients", &c.coefficients);
+    put_numbers(&mut b, "fitted", &c.fitted);
+    put_numbers(&mut b, "residuals", &c.residuals);
+    put_numbers(&mut b, "leverages", &c.leverages);
+    let mut s = no_spots();
+    for i in 0..places.len() {
+        add_spot(&mut s, ml_model_penalized::at(&c, places[i]))?;
+    }
+    put_spots(&mut b, &places, &s);
+    let limits = ml_model_penalized::band(&c, &places, 0.95)?;
+    put(&mut b, "factor", limits.factor);
+    put_numbers(&mut b, "low", &limits.low);
+    put_numbers(&mut b, "high", &limits.high);
+    Ok(())
+}
+
+pub fn show_penalized(
+    id: usize,
+    d: &Data,
+    o: ml_model_penalized::Options,
+    places: &[f64],
+) -> Result<(), Error> {
+    let mut b = heading("penalized", id);
+    put_choice(&mut b, o.choice);
+    put_count(&mut b, "segments", o.segments);
+    put_count(&mut b, "degree", o.degree);
+    put_count(&mut b, "order", o.order);
+    match ml_model_penalized::fit(&d.xs, &d.ys, &d.ws, &o) {
+        Ok(c) => put_penalized(&mut b, &c, &places)?,
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+fn put_local(b: &mut Buffer, c: &Local, places: &[f64], every: usize) -> Result<(), Error>
+    uses alloc
+    requires every > 0
+{
+    let s = c.statistics;
+    put_count(&mut b, "observations", s.observations);
+    put_count(&mut b, "distinct", s.distinct);
+    put(&mut b, "bandwidth", s.bandwidth);
+    put(&mut b, "freedom", s.freedom);
+    put(&mut b, "residual_freedom", s.residual_freedom);
+    put(&mut b, "residual_squares", s.residual_squares);
+    put(&mut b, "variance", s.variance);
+    put(&mut b, "generalized", s.generalized);
+    put(&mut b, "leave_one_out", s.leave_one_out);
+    put_count(&mut b, "lowered", s.lowered);
+    put_count(&mut b, "trials", s.trials);
+    put_count(&mut b, "edge", if s.edge { 1 } else { 0 });
+    put_some(&mut b, "knots", &c.xs, every);
+    put_some(&mut b, "values", &c.values, every);
+    put_some(&mut b, "slopes", &c.slopes, every);
+    put_some(&mut b, "errors", &c.errors, every);
+    put_some(&mut b, "fitted", &c.fitted, every);
+    put_some(&mut b, "residuals", &c.residuals, every);
+    put_some(&mut b, "leverages", &c.leverages, every);
+    let mut t = no_spots();
+    for i in 0..places.len() {
+        add_spot(&mut t, ml_model_local::at(&c, places[i]))?;
+    }
+    put_spots(&mut b, &places, &t);
+    let limits = ml_model_local::band(&c, &places, 0.95)?;
+    put(&mut b, "factor", limits.factor);
+    put_numbers(&mut b, "low", &limits.low);
+    put_numbers(&mut b, "high", &limits.high);
+    Ok(())
+}
+
+pub fn show_local(
+    id: usize,
+    d: &Data,
+    o: ml_model_local::Options,
+    places: &[f64],
+    every: usize,
+) -> Result<(), Error> {
+    let mut b = heading("local", id);
+    match o.width {
+        Width::Fixed(v) => put(&mut b, "by_width", v),
+        Width::Freedom(v) => put(&mut b, "by_freedom", v),
+        Width::Generalized => b.text(" by=generalized"),
+        Width::LeaveOneOut => b.text(" by=leave_one_out"),
+    }
+    put_count(&mut b, "degree", o.degree);
+    let power: usize = match o.kernel {
+        LocalKernel::Epanechnikov => 1,
+        LocalKernel::Biweight => 2,
+    };
+    put_count(&mut b, "power", power);
+    put_count(&mut b, "every", every);
+    match ml_model_local::fit(&d.xs, &d.ys, &d.ws, &o) {
+        Ok(c) => put_local(&mut b, &c, &places, if every > 0 { every } else { 1 })?,
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+fn put_isotonic(b: &mut Buffer, c: &Isotonic)
+    uses alloc
+{
+    put_numbers(&mut b, "knots", &c.xs);
+    put_numbers(&mut b, "values", &c.values);
+    b.text(" blocks#=");
+    for i in 0..c.blocks.len() {
+        b.uint(c.blocks[i] as u64);
+        b.byte(44);
+    }
+    put_numbers(&mut b, "fitted", &c.fitted);
+    put(&mut b, "residual_squares", c.residual_squares);
+}
+
+pub fn show_isotonic(id: usize, d: &Data, direction: Direction) -> Result<(), Error> {
+    let mut b = heading("isotonic", id);
+    let falling: usize = match direction {
+        Direction::Rising => 0,
+        Direction::Falling => 1,
+    };
+    put_count(&mut b, "falling", falling);
+    match ml_model_isotonic::fit(&d.xs, &d.ys, &d.ws, direction) {
+        Ok(c) => put_isotonic(&mut b, &c),
+        Err(e) => put_error(&mut b, e),
+    }
+    line(b)
+}
+
+pub fn show_numbers(kind: &[u8], v: &[f64]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    b.text(&kind);
+    put_numbers(&mut b, "v", &v);
+    line(b)
+}

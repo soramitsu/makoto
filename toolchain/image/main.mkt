@@ -1,0 +1,41 @@
+// Read a Core value and print it again, or its digest. `check` also
+// requires the input to be canonical text with one trailing LF. Compare
+// whole images with byte_index: bytes::equal rechecks its loop invariant
+// over the entire prefix on every step.
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let name = path_argument(2)?;
+    let path = path_argument(3)?;
+    let mut tail = [0u8;1];
+    if os_arg(4,&mut tail) != -2 { return None; }
+    let input = match std::file_snapshot::read(&path,16777216) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let s = image::schema()?;
+    let ty = wire::named(&s,&name)?;
+    let img = image::decode(&s,ty,&input)?;
+    let text = image::encode(&s,ty,&img,img.root)?;
+    if equal(&mode,b"encode") {
+        print_bytes(&text);
+        println();
+        return Some(());
+    }
+    if !equal(&mode,b"check") || input.len() != text.len()+1 || input[text.len()] != 10
+        || std::byte_index::compare(&input[0..text.len()],&text) != 0 { return None; }
+    let digest = image::core_digest(&text)?;
+    print_bytes(b"sha256:");
+    print_bytes(&digest);
+    println();
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"image: refused\n"); assert false; },
+    }
+}

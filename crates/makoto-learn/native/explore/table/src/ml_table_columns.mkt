@@ -1,0 +1,161 @@
+use ml_table::{Values, find, index, sealed};
+use ml_table_rows::{gather, listed};
+
+use ml_vec::{filled, push};
+
+pub fn copy(c: &Column) -> Result<Column, Error> {
+    let rows = ml_vec::identity(c.valid.len())?;
+    gather(&c, &rows)
+}
+
+/// Append copies of the columns at `columns`.
+fn collect(t: &Table, columns: &[usize], out: &mut Vec<Column>) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> out.len() == old(out).len() + columns.len()
+{
+    for i in 0..columns.len()
+        invariant out.len() == old(out).len() + i
+    {
+        let c: usize = columns[i];
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        let d = copy(&t.columns[c])?;
+        push(&mut out, d)?;
+    }
+    Ok(())
+}
+
+pub fn select(t: &Table, columns: &[usize]) -> Result<Table, Error> {
+    let mut out: Vec<Column> = vec_new();
+    collect(&t, &columns, &mut out)?;
+    sealed(Table { rows: t.rows, columns: out })
+}
+
+pub fn indices(t: &Table, names: &[u8]) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    let mut start: usize = 0;
+    for i in 0..names.len()
+        invariant start <= i
+    {
+        if names[i] == 10 {
+            let c = index(&t, &names[start..i])?;
+            push(&mut out, c)?;
+            start = i + 1;
+        }
+    }
+    if start < names.len() {
+        let c = index(&t, &names[start..names.len()])?;
+        push(&mut out, c)?;
+    }
+    let count: usize = out.len();
+    listed(out, count, t.columns.len())
+}
+
+fn holds(v: &[usize], x: usize) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn others(t: &Table, columns: &[usize]) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..t.columns.len() {
+        if !holds(&columns, i) {
+            push(&mut out, i)?;
+        }
+    }
+    let count: usize = out.len();
+    listed(out, count, t.columns.len())
+}
+
+pub fn numbers(c: &Column) -> Result<Vec<f64>, Error> {
+    let nothing: f64 = 0.0 / 0.0;
+    let mut out = filled(c.valid.len(), nothing)?;
+    match c.values {
+        Values::Real(x) => {
+            put_reals(&x, &c.valid, &mut out);
+        }
+        Values::Integer(x) => {
+            put_integers(&x, &c.valid, &mut out);
+        }
+        Values::Boolean(x) => {
+            put_booleans(&x, &c.valid, &mut out);
+        }
+        _ => {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(out)
+}
+
+fn put_reals(x: &[f64], valid: &[bool], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < valid.len() && i < x.len() && valid[i] {
+            out[i] = x[i];
+        }
+    }
+}
+
+fn put_integers(x: &[i64], valid: &[bool], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < valid.len() && i < x.len() && valid[i] {
+            out[i] = x[i] as% f64;
+        }
+    }
+}
+
+fn put_booleans(x: &[bool], valid: &[bool], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < valid.len() && i < x.len() && valid[i] {
+            out[i] = if x[i] { 1.0 } else { 0.0 };
+        }
+    }
+}
+
+pub fn present(c: &Column) -> Result<Vec<f64>, Error> {
+    let all = numbers(&c)?;
+    let mut out: Vec<f64> = vec_new();
+    keep_present(&all, &c.valid, &mut out)?;
+    Ok(out)
+}
+
+fn keep_present(x: &[f64], valid: &[bool], out: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..x.len() {
+        if i < valid.len() && valid[i] {
+            push(&mut out, x[i])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn distinct_names(t: &Table) -> bool {
+    for i in 0..t.columns.len() {
+        match find(&t, &t.columns[i].name) {
+            Some(k) => {
+                if k < i {
+                    return false;
+                }
+            }
+            None => {}
+        }
+    }
+    true
+}

@@ -1,0 +1,465 @@
+// Fit a shared bottom-up transition and one clipped readout per output.
+// Inputs use the flat postorder representation in forest. Labels arrive
+// in row-major order, with one byte per supervised output.
+struct Score {
+    squared: u64,
+    peak: u64,
+}
+
+fn initial(model: &mut [u64], fields: usize, links: usize, width: usize, outputs: usize) {
+    // Rectangular identity on the payload and one identity per child.
+    for i in 0usize..140 { model[i] = 255; }
+    for i in 0usize..width {
+        if i < fields { model[17*i] = 256; }
+        for link in 0usize..links { model[64+16*link+5*i] = 256; }
+    }
+    model[140] = fields as u64;
+    model[141] = links as u64;
+    model[142] = width as u64;
+    model[143] = outputs as u64;
+}
+
+fn finish(model: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,model.len()) { return None; }
+    for i in 0usize..model.len() { vec_push(&mut out,model[i]); }
+    Some(out)
+}
+
+// Fit every column from the same hidden states. A readout breaks its
+// own error ties by weight cost. Transition selection compares total
+// squared error and then worst error, keeping the earlier fit on a tie.
+fn score(states: &[u64], columns: &[u8], choices: &[u64], model: &mut [u64], best: &mut Score) -> bool {
+    let rows = states.len()/4;
+    let width = model[142] as usize;
+    let outputs = model[143] as usize;
+    let mut heads = [255u64;40];
+    let mut squared = 0u64;
+    let mut peak = 0u64;
+    for j in 0usize..outputs {
+        let loss = readout::head(&states,&columns[j*rows..(j+1)*rows],&choices,
+                                 &mut heads[5*j..5*j+5],width,false);
+        squared += loss.squared;
+        if squared > best.squared { return false; }
+        if loss.max > peak { peak = loss.max; }
+    }
+    if squared == best.squared && peak >= best.peak { return false; }
+    best.squared = squared;
+    best.peak = peak;
+    for i in 0usize..(5*outputs) { model[100+i] = heads[i]; }
+    true
+}
+
+// Reuse both buffers across trials. A gate selects rows only after
+// propagation, so an unlabeled subtree can still affect its parent.
+fn evaluate(nodes: &[u64], columns: &[u8], choices: &[u64], emissions: &[usize],
+            model: &mut [u64], best: &mut Score, states: &mut Vec<u64>,
+            selected: &mut Vec<u64>) -> Option<bool> uses alloc {
+    if !forest::states(&nodes,&model,&mut states) { return None; }
+    if emissions.len() == 0 {
+        return Some(score(&states,&columns,&choices,&mut model,&mut best));
+    }
+    for i in 0usize..emissions.len() {
+        for j in 0usize..4 { selected[4*i+j] = states[4*emissions[i]+j]; }
+    }
+    Some(score(&selected,&columns,&choices,&mut model,&mut best))
+}
+
+// Bias moves are relative to the most recently accepted value. Explore
+// negative and then positive displacements, halving the step down to 1.
+fn proposal(value: u64, k: usize, bias: bool) -> u64 {
+    if !bias { return (255+readout::weight(k)) as u64; }
+    let step = 128u64 >> ((k/2) as u32);
+    if k%2 == 0 {
+        if value < step { return 0; }
+        return value-step;
+    }
+    if value+step > 510 { return 510; }
+    value+step
+}
+
+fn train(nodes: &[u64], fields: usize, links: usize, labels: &[u8], outputs: usize,
+         width: usize, emissions: &[usize], gated: bool) -> Option<Vec<u64>> uses alloc {
+    if fields == 0 || fields > 16 || links == 0 || links > 2 || outputs == 0 || outputs > 8
+        || width == 0 || width > 4 || nodes.len() == 0 || nodes.len() > 65536*(fields+links)
+        || !forest::schema(&nodes,fields,links) { return None; }
+    let n = nodes.len()/(fields+links);
+    let rows = if gated { emissions.len() } else { n };
+    if labels.len()%outputs != 0 || labels.len()/outputs != rows { return None; }
+    for i in 0usize..emissions.len() { if emissions[i] >= n { return None; } }
+    let mut model = [255u64;144];
+    initial(&mut model,fields,links,width,outputs);
+    if rows == 0 { return finish(&model); }
+
+    // Transpose the labels once. Each head then reads a contiguous column.
+    let mut columns: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut columns,labels.len()) { return None; }
+    for j in 0usize..outputs {
+        for i in 0usize..rows { vec_push(&mut columns,labels[i*outputs+j]); }
+    }
+    let mut selected: Vec<u64> = vec_new();
+    if emissions.len() > usize::MAX/4 || !vec_try_reserve(&mut selected,4*emissions.len()) { return None; }
+    for i in 0usize..(4*emissions.len()) { vec_push(&mut selected,0u64); }
+    let mut states: Vec<u64> = vec_new();
+    let choices = readout::choices(width);
+    let mut best = Score { squared: u64::MAX, peak: 255 };
+    let first = evaluate(&nodes,&columns,&choices,&emissions,&mut model,&mut best,&mut states,&mut selected)?;
+    if best.squared == 0 { return finish(&model); }
+    if gated {
+        // Consider the payload alone before changing individual weights.
+        for i in 0usize..width {
+            for link in 0usize..links { model[64+16*link+5*i] = 255; }
+        }
+        let keep = evaluate(&nodes,&columns,&choices,&emissions,&mut model,&mut best,&mut states,&mut selected)?;
+        if !keep {
+            for i in 0usize..width {
+                for link in 0usize..links { model[64+16*link+5*i] = 256; }
+            }
+        }
+    }
+
+    // Cap the number of changed coordinates tried on large forests.
+    // Every accepted trial still accounts for every supervised row.
+    let volume = if n > rows { n } else { rows };
+    let mut remaining = 32000000usize/volume/choices.len()/outputs;
+    if remaining < 4 { remaining = 4; }
+    let weights = fields+links*width;
+    for pass in 0usize..2 {
+        let mut improved = false;
+        for i in 0usize..width {
+            // Visit payload weights, each child matrix in link order,
+            // and finally the hidden bias of this destination channel.
+            for j in 0usize..(weights+1) {
+                let mut at = 16*i+j;
+                let mut limit = 5usize;
+                if j == weights {
+                    at = 96+i;
+                    limit = 16;
+                } else if j >= fields {
+                    let link = (j-fields)/width;
+                    at = 64+16*link+4*i+(j-fields)%width;
+                }
+                for k in 0usize..limit {
+                    if best.squared == 0 || remaining == 0 { return finish(&model); }
+                    let prior = model[at];
+                    let value = proposal(prior,k,j == weights);
+                    if prior == value { continue; }
+                    remaining -= 1;
+                    model[at] = value;
+                    let accept = evaluate(&nodes,&columns,&choices,&emissions,&mut model,&mut best,&mut states,&mut selected)?;
+                    if accept { improved = true; }
+                    else { model[at] = prior; }
+                }
+            }
+        }
+        if !improved { break; }
+    }
+    finish(&model)
+}
+
+// One output from a vector of two to four hidden bytes.
+pub fn fit(nodes: &[u64], fields: usize, links: usize, labels: &[u8], width: usize) -> Option<Vec<u64>> uses alloc {
+    if width < 2 { return None; }
+    fit_multi(&nodes,fields,links,&labels,1,width)
+}
+
+pub fn fit_multi(nodes: &[u64], fields: usize, links: usize, labels: &[u8],
+                 outputs: usize, width: usize) -> Option<Vec<u64>> uses alloc {
+    let empty = [0usize;1];
+    train(&nodes,fields,links,&labels,outputs,width,&empty[0..0],false)
+}
+
+// One row of labels per emission. The same node may be selected more
+// than once. No emissions leave the initial model with zero readouts.
+pub fn fit_emissions(nodes: &[u64], fields: usize, links: usize, labels: &[u8], outputs: usize,
+                     width: usize, emissions: &[usize]) -> Option<Vec<u64>> uses alloc {
+    train(&nodes,fields,links,&labels,outputs,width,&emissions,true)
+}
+
+fn flat_matches(nodes: &[u64], model: &[u64], expected: &[u8]) -> Option<bool> uses alloc {
+    let actual = forest::predict_flat(&nodes,&model)?;
+    if actual.len() != expected.len() { return Some(false); }
+    for i in 0usize..expected.len() {
+        if actual[i] != expected[i] { return Some(false); }
+    }
+    Some(true)
+}
+
+fn four_totals() -> Option<()> uses alloc {
+    let none = u64::MAX;
+    let nodes = [10u64,0,0,0,none, 0,0,10,0,none, 10,7,0,0,none,
+                 0,0,10,6,none, 250,1,253,200,2];
+    let labels = [10u8,10,3,4,255];
+    let model = fit(&nodes,4,1,&labels,4)?;
+    assert model[100] == 256 && model[101] == 254 && model[102] == 256
+        && model[103] == 254 && model[104] == 255;
+    assert flat_matches(&nodes,&model,&labels) == Some(true);
+    // Clip the first total to 255 before subtracting the other channels.
+    let held = [50u64,21,9,5,none, 230,0,4,17,0];
+    let expected = [33u8,225];
+    assert flat_matches(&held,&model,&expected) == Some(true);
+    Some(())
+}
+
+#[test]
+fn four_independent_totals_feed_a_signed_readout() uses alloc {
+    assert four_totals() == Some(());
+}
+
+fn chains(scalar_model: &[u64]) -> Option<()> uses alloc {
+    let none = u64::MAX;
+    let nodes = [20u64,8,none,none, 2,5,none,none, 4,9,none,1];
+    let labels = [20u8,8,2,5,6,14];
+    let pair = fit_multi(&nodes,2,2,&labels,2,4)?;
+    let mut chain: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut chain,4*65536) { return None; }
+    for i in 0usize..65536 {
+        vec_push(&mut chain,if i == 0 { 180u64 } else { 0 });
+        vec_push(&mut chain,if i == 0 { 43u64 } else { 0 });
+        vec_push(&mut chain,none);
+        vec_push(&mut chain,if i == 0 { none } else { (i-1) as u64 });
+    }
+    let difference = forest::predict_flat(&chain,&scalar_model)?;
+    assert difference.len() == 65536;
+    for i in 0usize..65536 {
+        assert difference[i] == 137;
+        if i > 0 {
+            chain[4*i+2] = (i-1) as u64;
+            chain[4*i+3] = none;
+        }
+    }
+    let flat = forest::predict_flat(&chain,&pair)?;
+    assert flat.len() == 2*65536;
+    for i in 0usize..65536 { assert flat[2*i] == 180 && flat[2*i+1] == 43; }
+    Some(())
+}
+
+fn cross_child(model: &mut [u64]) uses alloc {
+    let none = u64::MAX;
+    let nodes = [80u64,10,none,none, 0,0,0,none, 0,0,none,0];
+    // Check both fitted matrices, then exchange only the two rows of
+    // the right child. The left child must still preserve each channel.
+    for j in 0usize..2 {
+        let at = 64+16*j;
+        assert model[at] == 256 && model[at+1] == 255
+            && model[at+4] == 255 && model[at+5] == 256;
+    }
+    for j in 0usize..2 {
+        let x = model[80+j];
+        model[80+j] = model[84+j];
+        model[84+j] = x;
+    }
+    let expected = [70u8,70,0];
+    assert flat_matches(&nodes,&model,&expected) == Some(true);
+    // Child matrices have a fixed pitch. A truncated model cannot
+    // supply the last coefficient of the first row.
+    assert flat_matches(&nodes,&model[0..65],&expected) == None;
+}
+
+fn sample() -> [u64;24] {
+    let none = u64::MAX;
+    [40u64,20,none,none, 240,220,none,none, 30,5,0,none,
+     30,5,1,none, 7,18,none,none, 4,1,0,4]
+}
+
+fn signed_outputs() -> Option<()> uses alloc {
+    let nodes = sample();
+    let labels = [20u8,20,45,30,0,12];
+    let rows = [40u8,20,20,0, 240,220,20,0, 70,25,45,0,
+                255,225,30,0, 7,18,0,11, 51,39,12,0];
+    let mut held = [u64::MAX;8];
+    held[0] = 245;
+    held[1] = 201;
+    held[4] = 29;
+    held[5] = 4;
+    held[7] = 0;
+    for width in 2usize..5 {
+        let mut model = fit(&nodes,2,2,&labels,width)?;
+        assert model[100] == 256 && model[101] == 254;
+        assert flat_matches(&nodes,&model,&labels) == Some(true);
+        let unseen = forest::predict_flat(&held,&model)?;
+        assert unseen[0] == 44 && unseen[1] == 50;
+        let shared = fit_multi(&nodes,2,2,&rows,4,width)?;
+        assert flat_matches(&nodes,&shared,&rows) == Some(true);
+        if width == 2 {
+            chains(&model)?;
+            cross_child(&mut model);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn distinct_states_with_equal_outputs() uses alloc {
+    assert signed_outputs() == Some(());
+}
+
+// A constant first label cannot teach the transition. The remaining
+// labels require the second field and both child positions.
+fn eight_outputs() -> Option<()> uses alloc {
+    let mut nodes = [u64::MAX;24];
+    let values = [0u64,7,110,215,12,1];
+    for i in 0usize..6 {
+        nodes[4*i] = 0;
+        nodes[4*i+1] = values[i];
+    }
+    nodes[18] = 1;
+    nodes[19] = 2;
+    nodes[22] = 2;
+    nodes[23] = 3;
+    let labels = [9u8,0,5,0,255,0,42,0, 9,7,12,14,248,2,35,0,
+                  9,110,115,220,145,105,0,0, 9,215,220,255,40,210,0,0,
+                  9,129,134,255,126,124,0,0, 9,255,255,255,0,250,0,0];
+    let model = fit_multi(&nodes,2,2,&labels,8,1)?;
+    assert model[1] == 256 && model[143] == 8;
+    assert forest::grouped(&nodes,&model,&labels,8) == Some(true);
+    let actual = forest::predict_flat(&nodes,&model)?;
+    for i in 0usize..labels.len() { assert actual[i] == labels[i]; }
+    let mut held = [u64::MAX;8];
+    held[0] = 0;
+    held[1] = 32;
+    held[4] = 0;
+    held[5] = 10;
+    held[7] = 0;
+    let unseen = forest::predict_root(&held,&model)?;
+    let expected = [9u8,42,47,84,213,37,0,0];
+    for i in 0usize..8 { assert unseen[i] == expected[i]; }
+    Some(())
+}
+
+#[test]
+fn all_labels_train_the_transition() uses alloc {
+    assert eight_outputs() == Some(());
+}
+
+fn gates() -> Option<()> uses alloc {
+    let mut nodes = [10u64,0,20,0,30,1,40,2];
+    nodes[1] = u64::MAX;
+    let ids = [0usize,1,1,3];
+    let local = [10u8,20,20,40];
+    let direct = fit_emissions(&nodes,1,1,&local,1,1,&ids)?;
+    assert direct[64] == 255;
+    let root = forest::predict_root(&nodes,&direct)?;
+    assert root[0] == 40;
+    // Node two has no label, but its value still reaches the root.
+    let sums = [10u8,30,30,100];
+    let totals = fit_emissions(&nodes,1,1,&sums,1,1,&ids)?;
+    let end = forest::predict_root(&nodes,&totals)?;
+    assert end[0] == 100;
+    let blank = fit_emissions(&nodes,1,1,&sums[0..0],1,1,&ids[0..0])?;
+    assert blank[64] == 256 && blank[100] == 255 && blank[104] == 255;
+    Some(())
+}
+
+#[test]
+fn selected_repeated_and_empty_rows() uses alloc {
+    assert gates() == Some(());
+}
+
+fn scalar(nodes: &[u64], y: &[u8], width: usize) -> Option<()> uses alloc {
+    let model = fit(&nodes,1,1,&y,width)?;
+    Some(())
+}
+
+fn joint(nodes: &[u64], y: &[u8], outputs: usize, width: usize) -> Option<()> uses alloc {
+    let model = fit_multi(&nodes,1,1,&y,outputs,width)?;
+    Some(())
+}
+
+fn bad_emission(nodes: &[u64], y: &[u8]) -> Option<()> uses alloc {
+    let bad = [1usize;1];
+    let model = fit_emissions(&nodes,1,1,&y,1,1,&bad)?;
+    Some(())
+}
+
+#[test]
+fn training_rejections() uses alloc {
+    let mut nodes = [7u64,0];
+    nodes[1] = u64::MAX;
+    let y = [7u8;1];
+    assert scalar(&nodes,&y,0) == None;
+    assert scalar(&nodes,&y,1) == None;
+    assert scalar(&nodes,&y,5) == None;
+    assert scalar(&nodes,&y[0..0],2) == None;
+    assert joint(&nodes,&y,1,0) == None;
+    assert joint(&nodes,&y,0,1) == None;
+    assert joint(&nodes,&y,9,1) == None;
+    assert joint(&nodes,&y,1,5) == None;
+    assert joint(&nodes,&y,2,1) == None;
+    assert joint(&nodes[0..0],&y[0..0],1,1) == None;
+    assert bad_emission(&nodes,&y) == None;
+    nodes[0] = i64::MIN as% u64;
+    assert scalar(&nodes,&y,2) == None;
+    nodes[0] = 7;
+    nodes[1] = 0;
+    assert scalar(&nodes,&y,2) == None;
+    assert joint(&nodes,&y,1,2) == None;
+}
+
+fn fit_pairs(nodes: &[u64], labels: &[u8]) -> Option<()> uses alloc {
+    let model = fit_multi(&nodes,2,2,&labels,2,2)?;
+    Some(())
+}
+
+fn bad_rows() -> Option<()> uses alloc {
+    let nodes = sample();
+    let labels = [0u8,1,0,1,0,1,0,1,0,1,0,1];
+    // Reject a missing row as well as a short final row.
+    for n in 10usize..12 {
+        assert fit_pairs(&nodes,&labels[0..n]) == None;
+    }
+    let mut model = fit_multi(&nodes,2,2,&labels,2,2)?;
+    assert flat_matches(&nodes,&model,&labels) == Some(true);
+    let cycle = [2u64,1,0,u64::MAX];
+    assert flat_matches(&cycle,&model,&labels[0..2]) == None;
+    assert fit_pairs(&cycle,&labels[0..2]) == None;
+    model[109] = 511; // Second bias is +256.
+    assert flat_matches(&nodes,&model,&labels) == None;
+    model[109] = 255;
+    assert !forest::valid(&model[0..109]);
+    model[143] = 0;
+    assert !forest::valid(&model);
+    Some(())
+}
+
+#[test]
+fn malformed_labels_and_readouts_are_rejected() uses alloc {
+    assert bad_rows() == Some(());
+}
+
+// For each leaf, append a parent with that leaf on the left and a
+// distracting nonzero child on the right. Only the left link contributes.
+fn first_child() -> Option<()> uses alloc {
+    let mut nodes = [u64::MAX;24];
+    let labels = [0u8,10,60,200,0,10,60,200];
+    for i in 0usize..4 {
+        nodes[3*i] = labels[i] as u64;
+        nodes[12+3*i] = 0;
+        nodes[13+3*i] = i as u64;
+        nodes[14+3*i] = 1;
+    }
+    let model = fit_multi(&nodes,1,2,&labels,1,1)?;
+    assert model[64] == 256 && model[80] == 255;
+    let actual = forest::predict_flat(&nodes,&model)?;
+    for i in 0usize..labels.len() { assert actual[i] == labels[i]; }
+    Some(())
+}
+
+#[test]
+fn independent_child_weights() uses alloc {
+    assert first_child() == Some(());
+}
+
+#[test]
+fn node_count_limit() uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut nodes,2*65537) && vec_try_reserve(&mut labels,65537);
+    for i in 0usize..65537 {
+        vec_push(&mut nodes,0u64);
+        vec_push(&mut nodes,u64::MAX);
+        vec_push(&mut labels,0u8);
+    }
+    assert joint(&nodes[0..131072],&labels[0..65536],1,1) == Some(());
+    assert joint(&nodes,&labels,1,1) == None;
+}

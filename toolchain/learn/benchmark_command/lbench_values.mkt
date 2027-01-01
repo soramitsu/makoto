@@ -1,0 +1,253 @@
+// C initializers for values of the interpreter. Records keep their field
+// order and only numbers, fixed words and generated names enter the text.
+//
+// Interface
+//   storage()                      nothing written yet
+//   literal(h, p, s, ty, v, out)   append the initializer of one value.
+//                                  False with the reason in s.problem
+//
+// What a value owns or lends becomes a static object in s.globals, named
+// after the number of values before it. The program has at most 1048576
+// values and 384 levels.
+use cert_text::number;
+use cert_text::put;
+use image::Image;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+
+const MOST: usize = 1048576;
+const LEVELS: usize = 384;
+// A level of a value takes at most three calls here.
+const CALLS: usize = 1600;
+const LARGEST_BUFFER: u64 = 65535;
+
+pub struct Storage { pub globals: Vec<u8>, pub cells: usize, pub problem: Vec<u8> }
+
+pub fn storage() -> Storage uses alloc { Storage { globals: vec_new(), cells: 0, problem: vec_new() } }
+
+fn fail(s: &mut Storage, words: &[u8]) -> bool uses alloc { put(&mut s.problem,&words); false }
+
+fn mismatch(p: &Image, s: &mut Storage, ty: u64) -> bool uses alloc {
+    put(&mut s.problem,b"value does not match native benchmark type ");
+    lbench_types::put_debug(&p,ty,&mut s.problem);
+    false
+}
+
+fn put_number(out: &mut Vec<u8>, before: &[u8], n: u64, after: &[u8]) uses alloc {
+    put(&mut out,&before);
+    number(&mut out,n);
+    put(&mut out,&after);
+}
+
+fn limb(h: &Heap, v: V, i: usize) -> u64 {
+    let n = int_heap::len(&h,v.d);
+    if i < n { h.cells[(v.d as usize)+int_heap::HEAD+i] } else { 0 }
+}
+
+// The 128 bits of an integer in two's complement.
+fn put_wide(h: &Heap, v: V, out: &mut Vec<u8>) uses alloc {
+    let mut high = 0u64;
+    let mut low = v.d;
+    let negative = int_heap::is_negative(v);
+    if v.t & 31 == int_heap::BIG {
+        low = limb(&h,v,0);
+        high = limb(&h,v,1);
+        if negative {
+            low = 0-%low;
+            high = if low == 0 { 0-%high } else { !high };
+        }
+    } else if negative { high = 18446744073709551615; }
+    put_number(&mut out,b"(((mk_u128)UINT64_C(",high,b") << 64) | UINT64_C(");
+    put_number(&mut out,b"",low,b"))");
+}
+
+// The limbs of a magnitude that no signed word holds.
+fn put_limbs(h: &Heap, v: V, words: &mut Vec<u8>) -> usize uses alloc {
+    if v.t & 31 == int_heap::BIG {
+        let n = int_heap::len(&h,v.d);
+        for i in 0usize..n { put_number(&mut words,b"UINT64_C(",limb(&h,v,i),b"),"); }
+        return n;
+    }
+    if int_heap::is_negative(v) && v.d == 0 { put(&mut words,b"UINT64_C(0),UINT64_C(1),"); return 2; }
+    put_number(&mut words,b"UINT64_C(",if int_heap::is_negative(v) { 0-%v.d } else { v.d },b"),");
+    1
+}
+
+// Word-sized numbers are stored inline, the smallest one with the name that
+// C gives it. A larger one has immutable limbs and a reference count of
+// zero, so calls can borrow it again and again.
+fn big(h: &Heap, s: &mut Storage, v: V, out: &mut Vec<u8>) -> bool uses alloc {
+    let least = 9223372036854775808u64;
+    let negative = int_heap::is_negative(v);
+    if v.t & 31 == int_heap::INT {
+        if !negative && v.d < least { put_number(&mut out,b"{.small=INT64_C(",v.d,b")}"); return true; }
+        if negative && v.d == least { put(&mut out,b"{.small=INT64_MIN}"); return true; }
+        if negative && v.d > least { put_number(&mut out,b"{.small=INT64_C(-",0-%v.d,b")}"); return true; }
+    }
+    let mut words: Vec<u8> = vec_new();
+    let n = put_limbs(&h,v,&mut words);
+    if n > MOST-s.cells { return fail(&mut s,b"native benchmark fixture exceeds the storage limit"); }
+    s.cells += n;
+    let id = s.cells as u64;
+    put_number(&mut s.globals,b"static const uint64_t learn_big",id,b"_limbs[] = {");
+    put(&mut s.globals,&words);
+    put_number(&mut s.globals,b"};\nstatic struct mk_big_value learn_big",id,b" = {0,");
+    put_number(&mut s.globals,b"",n as u64,b",learn_big");
+    put_number(&mut s.globals,b"",id,b"_limbs};\n");
+    if negative { put(&mut out,b"{.small=-1,.p=&learn_big"); } else { put(&mut out,b"{.small=1,.p=&learn_big"); }
+    put_number(&mut out,b"",id,b"}");
+    true
+}
+
+fn integer(h: &Heap, p: &Image, s: &mut Storage, ty: u64, v: V, out: &mut Vec<u8>) -> bool uses alloc {
+    if !int_heap::is_int(v) { return mismatch(&p,&mut s,ty); }
+    let have = int_heap::int_type(v);
+    if tag(&p,ty) == core_ids::TY_BIGINT || tag(&p,ty) == core_ids::TY_BIGUINT {
+        let signed = tag(&p,ty) == core_ids::TY_BIGINT;
+        if have != (if signed { int_heap::BIGINT } else { int_heap::BIGUINT }) || !signed && int_heap::is_negative(v) { return mismatch(&p,&mut s,ty); }
+        return big(&h,&mut s,v,&mut out);
+    }
+    let k = payload(&p,ty);
+    if have != k { return mismatch(&p,&mut s,ty); }
+    if !int_heap::contains(&h,k,v) {
+        if k == core_ids::INTTY_U128 { return fail(&mut s,b"native benchmark value out of range for u128"); }
+        return mismatch(&p,&mut s,ty);
+    }
+    if core_types::int_wide(k) { put_wide(&h,v,&mut out); return true; }
+    // A signed input is written as the pattern of its bits.
+    let bits = core_types::int_bits(k);
+    let mask = if bits == 64 { 18446744073709551615u64 } else { (1u64 << bits)-1 };
+    put_number(&mut out,b"UINT64_C(",v.d & mask,b")");
+    true
+}
+
+fn size(h: &Heap, v: V) -> usize { if int_heap::is_block(v) && !int_heap::is_int(v) { int_heap::len(&h,v.d) } else { 0 } }
+
+// {a,b}, or {0} without a member.
+fn elements(h: &Heap, p: &Image, s: &mut Storage, elem: u64, v: V, out: &mut Vec<u8>, depth: usize, left: usize) -> bool uses alloc decreases left {
+    let n = size(&h,v);
+    if n == 0 { put(&mut out,b"{0}"); return true; }
+    if left == 0 { return false; }
+    put(&mut out,b"{");
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b","); }
+        if !value(&h,&p,&mut s,elem,int_heap::at(&h,v.d,i),&mut out,depth,left-1) { return false; }
+    }
+    put(&mut out,b"}");
+    true
+}
+
+// An empty buffer still points at a valid object.
+fn buffer(h: &Heap, p: &Image, s: &mut Storage, elem: u64, v: V, owned: bool, out: &mut Vec<u8>, depth: usize, left: usize) -> bool uses alloc decreases left {
+    let id = s.cells as u64;
+    let n = size(&h,v) as u64;
+    let room = if owned { h.cells[(v.d as usize)+int_heap::EXTRA] } else { n };
+    if room < n || room > LARGEST_BUFFER { return fail(&mut s,b"invalid native benchmark buffer capacity"); }
+    if left == 0 { return false; }
+    let mut init: Vec<u8> = vec_new();
+    if !elements(&h,&p,&mut s,elem,v,&mut init,depth,left-1) { return false; }
+    put(&mut s.globals,b"static ");
+    if !lbench_types::carrier(&p,elem,&mut s.globals,&mut s.problem) { return false; }
+    put_number(&mut s.globals,b" learn_buf",id,b"[");
+    put_number(&mut s.globals,b"",if room == 0 { 1u64 } else { room },b"] = ");
+    put(&mut s.globals,&init);
+    put(&mut s.globals,b";\n");
+    put_number(&mut out,b"{learn_buf",id,b",");
+    number(&mut out,n);
+    if owned { put_number(&mut out,b",",room,b""); }
+    put(&mut out,b"}");
+    true
+}
+
+fn boxed(h: &Heap, p: &Image, s: &mut Storage, ty: u64, v: V, out: &mut Vec<u8>, depth: usize, left: usize) -> bool uses alloc decreases left {
+    let id = s.cells as u64;
+    let inner = core_types::ty_child(&p,ty);
+    if left == 0 { return false; }
+    let mut init: Vec<u8> = vec_new();
+    if !value(&h,&p,&mut s,inner,int_heap::at(&h,v.d,0),&mut init,depth,left-1) { return false; }
+    put(&mut s.globals,b"static ");
+    if !lbench_types::carrier(&p,inner,&mut s.globals,&mut s.problem) { return false; }
+    put_number(&mut s.globals,b" learn_box",id,b" = ");
+    put(&mut s.globals,&init);
+    put(&mut s.globals,b";\n");
+    put_number(&mut out,b"&learn_box",id,b"");
+    true
+}
+
+fn record(h: &Heap, p: &Image, s: &mut Storage, id: u64, v: V, out: &mut Vec<u8>, depth: usize, left: usize) -> bool uses alloc decreases left {
+    let fields = int_types::struct_fields(&p,id);
+    let n = len(&p,fields);
+    if n != size(&h,v) { return fail(&mut s,b"wrong native record field count"); }
+    if n == 0 { put(&mut out,b"{0}"); return true; }
+    if left == 0 { return false; }
+    put(&mut out,b"{");
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b","); }
+        if !value(&h,&p,&mut s,int_types::field_type(&p,fields,i),int_heap::at(&h,v.d,i),&mut out,depth,left-1) { return false; }
+    }
+    put(&mut out,b"}");
+    true
+}
+
+fn variant(h: &Heap, p: &Image, s: &mut Storage, id: u64, v: V, out: &mut Vec<u8>, depth: usize, left: usize) -> bool uses alloc decreases left {
+    let which = int_eval::tag_of(&h,v);
+    let n = size(&h,v);
+    if which >= int_types::variant_count(&p,id) as u64 || len(&p,int_types::variant_types(&p,id,which)) != n {
+        return fail(&mut s,b"invalid native benchmark enum variant");
+    }
+    put_number(&mut out,b"{.tag=",which,b"");
+    if left == 0 { return false; }
+    for i in 0usize..n {
+        put_number(&mut out,b",.u.v",which,b".f");
+        put_number(&mut out,b"",i as u64,b"=");
+        if !value(&h,&p,&mut s,item(&p,int_types::variant_types(&p,id,which),i),int_heap::at(&h,v.d,i),&mut out,depth,left-1) { return false; }
+    }
+    put(&mut out,b"}");
+    true
+}
+
+fn value(h: &Heap, p: &Image, s: &mut Storage, ty: u64, v: V, out: &mut Vec<u8>, depth: usize, left: usize) -> bool uses alloc decreases left {
+    s.cells += 1;
+    if s.cells > MOST || depth > LEVELS || left == 0 { return fail(&mut s,b"native benchmark fixture exceeds the storage or nesting limit"); }
+    let next = depth+1;
+    let g = tag(&p,ty);
+    let k = v.t & 31;
+    let inner = core_types::ty_child(&p,ty);
+    if g == core_ids::TY_UNIT && k == int_heap::UNIT { put(&mut out,b"{0}"); return true; }
+    if g == core_ids::TY_BOOL && k == int_heap::BOOL { number(&mut out,v.d); return true; }
+    if g == core_ids::TY_INT || g == core_ids::TY_BIGINT || g == core_ids::TY_BIGUINT { return integer(&h,&p,&mut s,ty,v,&mut out); }
+    if g == core_ids::TY_STRUCT && k == int_heap::STRUCT && v.t >> 32 == payload(&p,ty) { return record(&h,&p,&mut s,payload(&p,ty),v,&mut out,next,left-1); }
+    if g == core_ids::TY_ARRAY && k == int_heap::ARRAY && size(&h,v) as u64 == core_types::ty_ordinal(&p,ty) {
+        if size(&h,v) == 0 { put(&mut out,b"{0}"); return true; }
+        put(&mut out,b"{");
+        if !elements(&h,&p,&mut s,inner,v,&mut out,next,left-1) { return false; }
+        put(&mut out,b"}");
+        return true;
+    }
+    if g == core_ids::TY_OPTION && (k == int_heap::SOME || k == int_heap::NONE) {
+        let direct = tag(&p,inner) == core_ids::TY_BOX;
+        if k == int_heap::NONE { if direct { put(&mut out,b"NULL"); } else { put(&mut out,b"{0}"); } return true; }
+        if !direct { put(&mut out,b"{1,"); }
+        if !value(&h,&p,&mut s,inner,int_heap::at(&h,v.d,0),&mut out,next,left-1) { return false; }
+        if !direct { put(&mut out,b"}"); }
+        return true;
+    }
+    if g == core_ids::TY_BOX && k == int_heap::BOXED { return boxed(&h,&p,&mut s,ty,v,&mut out,next,left-1); }
+    if g == core_ids::TY_SLICE && k == int_heap::ARRAY { return buffer(&h,&p,&mut s,inner,v,false,&mut out,next,left-1); }
+    if g == core_ids::TY_VEC && k == int_heap::VECTOR { return buffer(&h,&p,&mut s,inner,v,true,&mut out,next,left-1); }
+    if g == core_ids::TY_ENUM && (k == int_heap::ENUM || k == int_heap::VARIANT) && v.t >> 32 == payload(&p,ty) {
+        let copied = lbench_types::copyable(&p,ty);
+        let answer = k == int_heap::VARIANT && int_eval::tag_of(&h,v) == 0 && lbench_types::rows(&p,ty) != 0;
+        if copied && (k == int_heap::ENUM || size(&h,v) > 0) || answer { return variant(&h,&p,&mut s,payload(&p,ty),v,&mut out,next,left-1); }
+    }
+    mismatch(&p,&mut s,ty)
+}
+
+// The storage keeps its number of values from one value to the next.
+pub fn literal(h: &Heap, p: &Image, s: &mut Storage, ty: u64, v: V, out: &mut Vec<u8>) -> bool uses alloc {
+    value(&h,&p,&mut s,ty,v,&mut out,0,CALLS)
+}

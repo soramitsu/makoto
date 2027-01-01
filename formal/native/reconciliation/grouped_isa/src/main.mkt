@@ -1,0 +1,626 @@
+// usage: names CODE | questions CODE | edited REQUESTS | graphs REQUESTS
+//   | bits OUTPUTS
+// and under solver_terms/run.sh, with the result in a new file:
+//   effects OUTPUT CODE PLAN ROWS | extracts OUTPUT CODE SHAPES
+//   controls OUTPUT REQUESTS PLAN ROWS
+// CODE is the file of grouped_image.sh: the address and the 422 words of
+// the batch, then the address and the 1,527 words of its scalar fallback.
+// PLAN is that of vector_evidence. ROWS answer the questions in order.
+use grouped_effects::decode;
+use grouped_effects::effects;
+use grouped_effects::entry;
+use grouped_effects::division;
+use grouped_pcode::Bank;
+use grouped_pcode::bank;
+use grouped_pcode::special;
+use grouped_pcode::reduction;
+use grouped_pcode::corrected;
+use pcode_effects::Model;
+use pcode_effects::Verdict;
+use pcode_effects::model;
+use pcode_effects::register;
+use instruction_operands::Instruction;
+use instruction_effects::Effect;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use solver_session::Session;
+use solver_session::session;
+use solver_session::decide;
+use solver_terms::Terms;
+use solver_terms::literal;
+use solver_terms::pair;
+use solver_terms::extract;
+use solver_terms::apply;
+use solver_terms::evaluate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+const PC: usize = 65;
+const WORDS: usize = 1949;
+const BATCH: usize = 422;
+const ROWS: usize = 78;
+
+// Everything that a comparison needs besides the word itself.
+struct Tools { s: Session, m: Model, b: Bank, problem: Vec<u8> }
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn refuse(problem: &mut Vec<u8>, text: &[u8]) -> Option<()> uses alloc {
+    if problem.len() == 0 {
+        let ok = append(&mut problem,&text);
+        if !ok { return None; }
+    }
+    None
+}
+
+fn small(doc: &[u8], at: usize) -> Option<usize> {
+    let n = unsigned(&doc,at)?;
+    if n > 1099511627776 { return None; }
+    Some(n as usize)
+}
+
+// The address and the word at a position in the two bodies.
+fn located(code: &[u8], i: usize) -> Option<[u64;2]> {
+    if code.len() != 7812 || i >= WORDS { return None; }
+    if i < BATCH {
+        let base = load64(&code,0);
+        if base > 1099511627776 || base%4 != 0 { return None; }
+        return Some([base+4*(i as u64),load32(&code,8+4*i) as u64]);
+    }
+    let base = load64(&code,1696);
+    let k = i-BATCH;
+    if base > 1099511627776 || base%4 != 0 { return None; }
+    Some([base+4*(k as u64),load32(&code,1704+4*k) as u64])
+}
+
+fn operands(address: u64, word: u32) -> Option<usize> uses alloc {
+    let ins = decode(address,word)?;
+    Some(ins.count)
+}
+
+fn readable(address: u64, word: u32) -> bool uses alloc {
+    match operands(address,word) { Some(_) => true, None => false, }
+}
+
+fn names(code: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..WORDS {
+        let at = located(&code,i)?;
+        if i > 0 { put(&mut out,b","); }
+        if !readable(at[0],at[1] as% u32) { eprint_bytes(b"incomplete decode\n"); return None; }
+        let ins = decode(at[0],at[1] as% u32)?;
+        put(&mut out,b"[");
+        number(&mut out,at[1]);
+        put(&mut out,b",\"");
+        put(&mut out,&ins.mnemonic);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn header(out: &mut Writer) -> Option<()> uses alloc {
+    for k in 0usize..76 {
+        let name = register(k)?;
+        put(&mut out,b"R ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"R TMPQ1\nR TMPQ2\n");
+    Some(())
+}
+
+fn question(out: &mut Writer, address: u64, word: u64) uses alloc {
+    put(&mut out,b"I ");
+    number(&mut out,address);
+    put(&mut out,b" ");
+    number(&mut out,word);
+    put(&mut out,b"\n");
+}
+
+fn questions(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    header(&mut out)?;
+    for i in 0usize..WORDS {
+        let at = located(&code,i)?;
+        question(&mut out,at[0],at[1]);
+    }
+    finish(out)
+}
+
+// The position, the word and the changed word of an upper bits request.
+fn upper_of(doc: &[u8], at: usize) -> Option<[usize;3]> uses alloc {
+    let row = array_offsets(&doc,at)?;
+    if row.len() == 0 { return None; }
+    let name = string(&doc,row[0])?;
+    if !equal(&name,b"vset") { return Some([usize::MAX,0,0]); }
+    if row.len() != 4 { return None; }
+    let index = small(&doc,row[1])?;
+    let word = small(&doc,row[2])?;
+    let changed = small(&doc,row[3])?;
+    if index >= WORDS || word > 4294967295 || changed > 4294967295 { return None; }
+    Some([index,word,changed])
+}
+
+fn edited(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    header(&mut out)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = upper_of(&doc,rows[i])?;
+        if r[0] < WORDS {
+            let address = 4096+4*(r[0] as u64);
+            question(&mut out,address,r[1] as u64);
+            question(&mut out,address,r[2] as u64);
+        }
+    }
+    finish(out)
+}
+
+fn binary(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out,b"[\"literal\",64,\"");
+    for i in 0u32..64 { if (value >> i) & 1 == 1 { put(&mut out,b"1"); } else { put(&mut out,b"0"); } }
+    put(&mut out,b"\"]");
+}
+
+// A line for each request: the graph of a product or of three quotients.
+fn graphs(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"product") {
+            if row.len() != 3 { return None; }
+            put(&mut out,b"[[");
+            binary(&mut out,unsigned(&doc,row[1])?);
+            put(&mut out,b",");
+            binary(&mut out,unsigned(&doc,row[2])?);
+            put(&mut out,b",[\"bvmul\",64,0,1]],[2]]");
+        } else if equal(&name,b"divide") {
+            put(&mut out,b"[[[\"input\",64],[\"input\",64],[\"bvudiv\",64,0,1],[\"extract\",64,0,63,0],");
+            put(&mut out,b"[\"bvudiv\",64,3,1],[\"bvudiv\",64,1,0]],[2,4,5]]");
+        } else { put(&mut out,b"null"); }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+// The gates of 64 outputs, from the least significant. 1 is true and -1
+// is false in symbolic_circuit.
+fn gates(doc: &[u8], at: usize) -> Option<Vec<i64>> uses alloc {
+    let row = array_offsets(&doc,at)?;
+    if row.len() != 64 { return None; }
+    let mut out: Vec<i64> = vec_new();
+    for i in 0usize..64 {
+        if i >= row.len() { return None; }
+        let value = signed(&doc,row[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,value);
+    }
+    if out.len() != 64 { return None; }
+    Some(out)
+}
+
+// Whether a product is constant and its value, or whether the second and
+// the third quotient have the gates of the first.
+fn bits(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let roots = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if roots.len() == 0 { return None; }
+    let first = gates(&doc,roots[0])?;
+    if first.len() != 64 { return None; }
+    if roots.len() == 1 {
+        let mut known = true;
+        let mut value = 0u64;
+        for i in 0usize..64 {
+            if first[i] != 1 && first[i] != -1 { known = false; }
+            if first[i] == 1 { value = value | (1u64 << (i as u32)); }
+        }
+        truth(&mut out,known);
+        put(&mut out,b",");
+        number(&mut out,value);
+    } else {
+        if roots.len() != 3 { return None; }
+        for k in 1usize..3 {
+            if k >= roots.len() { return None; }
+            let other = gates(&doc,roots[k])?;
+            if other.len() != 64 || first.len() != 64 { return None; }
+            let mut same = true;
+            for i in 0usize..64 { if first[i] != other[i] { same = false; } }
+            if k > 1 { put(&mut out,b","); }
+            truth(&mut out,same);
+        }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn line_end(rows: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < rows.len() decreases rows.len()-end {
+        if rows[end] == 10 { return end; }
+        end = end+1;
+    }
+    usize::MAX
+}
+
+// The start of every line, then the length of the whole text.
+fn lines(rows: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    push(&mut out,0)?;
+    let mut start = 0usize;
+    while start < rows.len() decreases rows.len()-start {
+        let end = line_end(&rows,start);
+        if end < start || end >= rows.len() { return None; }
+        start = end+1;
+        push(&mut out,start)?;
+    }
+    Some(out)
+}
+
+fn line(rows: &[u8], starts: &[usize], k: usize) -> Option<Vec<u8>> uses alloc {
+    if starts.len() < 2 || k > starts.len()-2 { return None; }
+    let from = starts[k];
+    let to = starts[k+1];
+    if from >= to || to > rows.len() { return None; }
+    std::bytes::copy(&rows[from..to-1])
+}
+
+fn prepared(rows: &[u8], starts: &[usize]) -> Option<Tools> uses alloc {
+    if starts.len() <= ROWS { return None; }
+    let first = starts[76];
+    let to = starts[ROWS];
+    if first > rows.len() || to > rows.len() { return None; }
+    let m = model(&rows[0..first])?;
+    let b = bank(&rows[0..to])?;
+    let s = session();
+    let f = Tools { s:s, m:m, b:b, problem:vec_new() };
+    Some(f)
+}
+
+// Compare one word. clear is 0 for a word whose p-code is complete.
+fn judge(f: &mut Tools, row: &[u8], ins: &Instruction, e: &Effect, key: usize, clear: usize) -> Option<Verdict> uses alloc,io {
+    if clear > 0 { return corrected(&mut f.s,&f.b,&row,&e,key,clear); }
+    let mut wide = false;
+    if !equal(&row,b"null") { wide = special(&f.b,&row)?; }
+    if !wide { return pcode_effects::compare(&mut f.s,&f.m,&row,&e); }
+    let operands = division(&mut f.s.terms,&ins)?;
+    grouped_pcode::compare(&mut f.s,&f.b,&row,&e,&operands,0,0)
+}
+
+fn different(problem: &mut Vec<u8>, address: u64) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"different effects at 0x");
+    hexadecimal(&mut out,address,1);
+    let text = finish(out)?;
+    refuse(&mut problem,&text)
+}
+
+// The key and the kept bits of a word whose p-code is known to leave the
+// upper half of its vector register unchanged, or two zeros.
+fn upper(problem: &mut Vec<u8>, plan: &[u8], i: usize, ins: &Instruction) -> Option<[usize;2]> uses alloc {
+    if i >= BATCH { return Some([0,0]); }
+    let name = digits(i as u64)?;
+    let all = field(&plan,0,b"v_set");
+    if all >= plan.len() { return None; }
+    let at = field(&plan,all,&name);
+    if at >= plan.len() { return Some([0,0]); }
+    let r = array_offsets(&plan,at)?;
+    if r.len() != 3 { return None; }
+    let op = string(&plan,r[0])?;
+    let reg = small(&plan,r[1])?;
+    let bits = small(&plan,r[2])?;
+    if !equal(&op,&ins.mnemonic) || reg > 31 || bits == 0 || bits > 127 {
+        let other = refuse(&mut problem,b"unexpected partial write")?;
+        return None;
+    }
+    Some([32+reg,bits])
+}
+
+fn cost(out: &mut Writer, v: &Verdict) uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,v.operations as u64);
+    put(&mut out,b",");
+    number(&mut out,v.paths as u64);
+    put(&mut out,b",");
+    number(&mut out,v.extracts as u64);
+    put(&mut out,b"]");
+}
+
+// The costs of all words in the first line, then the formula of each job.
+fn compared(f: &mut Tools, out: &mut Writer, code: &[u8], plan: &[u8], rows: &[u8], starts: &[usize]) -> Option<()> uses alloc,io {
+    let jobs = array_offsets(&plan,field(&plan,0,b"jobs"))?;
+    let mut formulas = writer();
+    put(&mut out,b"[");
+    let mut next = 0usize;
+    for j in 0usize..jobs.len() {
+        if j >= jobs.len() { return None; }
+        let r = array_offsets(&plan,jobs[j])?;
+        if r.len() != 4 { return None; }
+        let region = string(&plan,r[0])?;
+        let first = small(&plan,r[1])?;
+        let stop = small(&plan,r[2])?;
+        let base = if equal(&region,b"batch") { 0usize } else { BATCH };
+        if first > WORDS || stop > WORDS || base > WORDS { return None; }
+        if base+first != next || first >= stop || base+stop > WORDS { return None; }
+        let mut pending: Vec<usize> = vec_new();
+        let mut quotient: Vec<usize> = vec_new();
+        for i in base+first..base+stop {
+            let at = located(&code,i)?;
+            let ins = decode(at[0],at[1] as% u32)?;
+            let e = effects(&mut f.s.terms,&ins)?;
+            if e.problem.len() > 0 { return refuse(&mut f.problem,&e.problem); }
+            let row = line(&rows,&starts,ROWS+i)?;
+            let clear = upper(&mut f.problem,&plan,i,&ins)?;
+            let v = judge(&mut f,&row,&ins,&e,clear[0],clear[1])?;
+            if v.problem.len() > 0 { return refuse(&mut f.problem,&v.problem); }
+            if v.differs { return different(&mut f.problem,at[0]); }
+            push(&mut pending,v.counterexample)?;
+            // All quotients have one name, so a job has one pair of operands.
+            let operands = division(&mut f.s.terms,&ins)?;
+            if operands.len() == 2 {
+                if quotient.len() == 2 {
+                    if quotient[0] != operands[0] || quotient[1] != operands[1] {
+                        return refuse(&mut f.problem,b"two divisions in one formula");
+                    }
+                } else {
+                    push(&mut quotient,operands[0])?;
+                    push(&mut quotient,operands[1])?;
+                }
+            }
+            if i > 0 { put(&mut out,b","); }
+            cost(&mut out,&v);
+        }
+        let any = apply(&mut f.s.terms,b"or",&pending,0,0)?;
+        let text = grouped_pcode::graph(&mut f.s.terms,any,&quotient)?;
+        put(&mut formulas,&text);
+        next = base+stop;
+    }
+    if next != WORDS { return None; }
+    put(&mut out,b"]\n");
+    let tail = finish(formulas)?;
+    put(&mut out,&tail);
+    Some(())
+}
+
+fn key_of(name: &[u8]) -> Option<usize> uses alloc {
+    for k in 32usize..64 {
+        let known = key_name(k)?;
+        if equal(&known,&name) { return Some(k); }
+    }
+    None
+}
+
+// Compare an EXT word with the byte order that Sail gives.
+fn extracted(s: &mut Session, problem: &mut Vec<u8>, code: &[u8], doc: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let row = array_offsets(&doc,at)?;
+    if row.len() != 2 { return None; }
+    let index = small(&doc,row[0])?;
+    let shape = array_offsets(&doc,row[1])?;
+    if shape.len() != 2 { return None; }
+    let name = string(&doc,shape[0])?;
+    let key = key_of(&name)?;
+    let place = located(&code,index)?;
+    if !readable(place[0],place[1] as% u32) { return refuse(&mut problem,b"incomplete decode"); }
+    let ins = decode(place[0],place[1] as% u32)?;
+    let e = effects(&mut s.terms,&ins)?;
+    if e.problem.len() > 0 { return refuse(&mut problem,&e.problem); }
+    let mut right = e.writes.len() == 0 && e.changes.len() == 2;
+    for i in 0usize..e.changes.len() { if e.changes[i] != PC && e.changes[i] != key { right = false; } }
+    if !right { return refuse(&mut problem,b"unexpected EXT state"); }
+    let lanes = array_offsets(&doc,shape[1])?;
+    let mut whole = usize::MAX;
+    for i in 0usize..lanes.len() {
+        if i >= lanes.len() { return None; }
+        let one = array_offsets(&doc,lanes[i])?;
+        if one.len() != 2 { return None; }
+        let text = string(&doc,one[0])?;
+        let low = small(&doc,one[1])?;
+        if low > 120 || text.len() < 5 { return None; }
+        let from = key_of(&text[4..text.len()])?;
+        let source = entry(&mut s.terms,from)?;
+        let byte = extract(&mut s.terms,low+7,low,source)?;
+        if whole == usize::MAX { whole = byte; } else { whole = pair(&mut s.terms,b"concat",whole,byte)?; }
+    }
+    let value = change(&e,key)?;
+    let other = pair(&mut s.terms,b"distinct",whole,value)?;
+    let claims = [other];
+    let answer = decide(&mut s,&claims,30000)?;
+    if answer != 0 { return refuse(&mut problem,b"wrong EXT byte order"); }
+    Some(())
+}
+
+fn extracts(s: &mut Session, problem: &mut Vec<u8>, out: &mut Writer, code: &[u8], doc: &[u8]) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        extracted(&mut s,&mut problem,&code,&doc,rows[i])?;
+    }
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn truth(out: &mut Writer, value: bool) uses alloc { if value { put(&mut out,b"true"); } else { put(&mut out,b"false"); } }
+
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+// The byte sum of a constant, or why the helper is refused.
+fn reduced(f: &mut Tools, out: &mut Writer, value: u64, stride: u64) -> Option<()> uses alloc,io {
+    let a = literal(&mut f.s.terms,value,64)?;
+    let b = literal(&mut f.s.terms,stride,64)?;
+    let args = [a,b];
+    let mut problem: Vec<u8> = vec_new();
+    let found = reduction(&mut f.s.terms,&mut problem,b"NEON_uaddlv",&args);
+    match found {
+        Some(total) => {
+            let none: Vec<usize> = vec_new();
+            let values: Vec<u128> = vec_new();
+            let sum = evaluate(&mut f.s.terms,total,&none,&values)?;
+            number(&mut out,sum[0]);
+        },
+        None => { if problem.len() == 0 { return None; } quoted(&mut out,&problem); },
+    }
+    Some(())
+}
+
+// Whether the original is incomplete, the number of formulas of the
+// corrected comparison, and whether the changed word is noticed.
+fn cleared(f: &mut Tools, out: &mut Writer, plan: &[u8], r: [usize;3], word: &[u8], changed: &[u8]) -> Option<()> uses alloc,io {
+    if r[0] >= WORDS { return None; }
+    let address = 4096+4*(r[0] as u64);
+    let code = (r[1]%4294967296) as u32;
+    if !readable(address,code) { return refuse(&mut f.problem,b"incomplete decode"); }
+    let ins = decode(address,code)?;
+    let e = effects(&mut f.s.terms,&ins)?;
+    if e.problem.len() > 0 { return refuse(&mut f.problem,&e.problem); }
+    let clear = upper(&mut f.problem,&plan,r[0],&ins)?;
+    if clear[1] == 0 { return None; }
+    let v = judge(&mut f,&word,&ins,&e,0,0)?;
+    if v.problem.len() > 0 { quoted(&mut out,&v.problem); return Some(()); }
+    let w = judge(&mut f,&word,&ins,&e,clear[0],clear[1])?;
+    if w.problem.len() > 0 { quoted(&mut out,&w.problem); return Some(()); }
+    if w.differs { return different(&mut f.problem,e.address); }
+    let mut formulas: Vec<usize> = vec_new();
+    push(&mut formulas,w.counterexample)?;
+    let none: Vec<usize> = vec_new();
+    let x = grouped_pcode::compare(&mut f.s,&f.b,&changed,&e,&none,clear[0],clear[1])?;
+    if x.problem.len() > 0 { quoted(&mut out,&x.problem); return Some(()); }
+    put(&mut out,b"[");
+    truth(&mut out,v.differs);
+    put(&mut out,b",");
+    number(&mut out,formulas.len() as u64);
+    put(&mut out,b",");
+    truth(&mut out,x.differs);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Other tools answer the requests that are null here.
+fn controls(f: &mut Tools, out: &mut Writer, doc: &[u8], plan: &[u8], rows: &[u8], starts: &[usize]) -> Option<()> uses alloc,io {
+    let asked = array_offsets(&doc,0)?;
+    let mut next = ROWS;
+    put(&mut out,b"[");
+    for i in 0usize..asked.len() {
+        if i >= asked.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let row = array_offsets(&doc,asked[i])?;
+        if row.len() == 0 { return None; }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"sum") || equal(&name,b"stride") {
+            if row.len() != 2 { return None; }
+            let value = unsigned(&doc,row[1])?;
+            if equal(&name,b"sum") { reduced(&mut f,&mut out,value,1)?; }
+            else { reduced(&mut f,&mut out,u64::MAX,value)?; }
+        } else if equal(&name,b"vset") {
+            if i >= asked.len() || next > 9223372036854775807 { return None; }
+            let r = upper_of(&doc,asked[i])?;
+            let word = line(&rows,&starts,next)?;
+            let changed = line(&rows,&starts,next+1)?;
+            next = next+2;
+            cleared(&mut f,&mut out,&plan,r,&word,&changed)?;
+        } else { put(&mut out,b"null"); }
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn printed(mode: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if equal(&mode,b"names") { return names(&source); }
+    if equal(&mode,b"questions") { return questions(&source); }
+    let doc = std::json_text::compact(&source)?;
+    if equal(&mode,b"edited") { return edited(&doc); }
+    if equal(&mode,b"graphs") { return graphs(&doc); }
+    if equal(&mode,b"bits") { return bits(&doc); }
+    None
+}
+
+// A refusal is saved as one JSON string.
+fn failure(problem: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if problem.len() == 0 { return None; }
+    let mut text = writer();
+    quoted(&mut text,&problem);
+    put(&mut text,b"\n");
+    finish(text)
+}
+
+fn opened(rows: &[u8]) -> Option<Tools> uses alloc {
+    let starts = lines(&rows)?;
+    prepared(&rows,&starts)
+}
+
+fn asked(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let source = read_argument(3,1048576)?;
+    let mut out = writer();
+    let second = read_argument(4,1048576)?;
+    let doc = std::json_text::compact(&second)?;
+    if equal(&mode,b"extracts") {
+        let mut one = session();
+        let mut problem: Vec<u8> = vec_new();
+        let ended = extracts(&mut one,&mut problem,&mut out,&source,&doc);
+        let done = match ended { Some(_) => true, None => false, };
+        if done { return finish(out); }
+        return failure(&problem);
+    }
+    let rows = read_argument(5,67108864)?;
+    let starts = lines(&rows)?;
+    let mut f = opened(&rows)?;
+    let mut ended: Option<()> = None;
+    if equal(&mode,b"effects") { ended = compared(&mut f,&mut out,&source,&doc,&rows,&starts); }
+    else {
+        let requests = std::json_text::compact(&source)?;
+        ended = controls(&mut f,&mut out,&requests,&doc,&rows,&starts);
+    }
+    let done = match ended { Some(_) => true, None => false, };
+    if done { return finish(out); }
+    failure(&f.problem)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"effects") || equal(&mode,b"extracts") || equal(&mode,b"controls") {
+        let path = path_argument(2)?;
+        let report = asked(&mode)?;
+        return match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, };
+    }
+    let source = read_argument(2,1048576)?;
+    let text = printed(&mode,&source)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

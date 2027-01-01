@@ -1,0 +1,258 @@
+// makoto-fmt: Misogi, the canonical formatter, over the sources of a package
+// or over named files. With --check nothing is written, and a file that is not
+// in canonical form is an error.
+//
+//   makoto-fmt [--check] [--message-format human|json] [--package DIR]
+//   makoto-fmt [--check] [--message-format human|json] FILE ...
+//
+// The messages are those of `kamotsu fmt`. The status is 0, 1 after an error
+// or 2 for a wrong command line. A file is replaced by a rename, so it is
+// never half written.
+use diag::Diagnostics;
+use diag::Sources;
+use std::byte_index::compare;
+use std::file_args::path_argument;
+use syn_codes::put;
+
+const LARGEST: usize = 1073741824;
+
+struct Run { check: bool, json: bool, total: u64, changed: u64, failed: bool }
+
+fn text(bytes: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &bytes);
+    out
+}
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    out
+}
+
+fn show(run: &Run, list: &Diagnostics, files: &Sources) uses alloc, io {
+    for i in 0usize..diag::count(&list) {
+        let mut out: Vec<u8> = vec_new();
+        if run.json {
+            diag::write_json(&mut out, &list, i, &files, b"makoto.kamotsu.message.v0");
+            put(&mut out, b"\n");
+            print_bytes(&out);
+        } else {
+            diag::render(&mut out, &list, i, &files);
+            eprint_bytes(&out);
+        }
+    }
+}
+
+// One line about a finished step.
+fn status(run: &Run, message: &[u8]) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    if !run.json {
+        put(&mut out, b"      Misogi  ");
+        put(&mut out, &message);
+        put(&mut out, b"\n");
+        eprint_bytes(&out);
+        return;
+    }
+    put(&mut out, b"{\"component\":\"Misogi\",\"kind\":\"status\",\"message\":");
+    diag::put_json_string(&mut out, &message);
+    put(&mut out, b",\"schema\":\"makoto.kamotsu.message.v0\"}\n");
+    print_bytes(&out);
+}
+
+// Report one error without a source.
+fn problem(run: &mut Run, code: &[u8], message: &[u8]) uses alloc, io {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list, &code, diag::generated(), &message);
+    let none = diag::sources();
+    show(&run, &list, &none);
+    run.failed = true;
+}
+
+fn store(run: &mut Run, place: &[u8], shown: &[u8], data: &[u8]) uses alloc, env, fs, io {
+    let mut why: Vec<u8> = vec_new();
+    match host::look(&place, false) {
+        Ok(f) => { if f.kind != host::REGULAR { put(&mut why, b"expected a regular output file"); } },
+        Err(code) => {
+            let words = host::message(code);
+            put(&mut why, &words);
+        },
+    }
+    if why.len() == 0 {
+        let code = host::publish(&place, &data);
+        if code < 0 {
+            let words = host::message(code);
+            put(&mut why, &words);
+        }
+    }
+    if why.len() == 0 {
+        let message = joined(b"formatted ", &shown, b"");
+        status(&run, &message);
+        return;
+    }
+    let head = joined(b"cannot write `", &shown, b"`: ");
+    let message = joined(&head, &why, b"");
+    problem(&mut run, b"K0002", &message);
+}
+
+// Format one file. `place` is where to write it and `shown` its name in
+// messages.
+fn one(run: &mut Run, place: &[u8], shown: &[u8], source: &[u8]) uses alloc, env, fs, io {
+    run.total += 1;
+    let mut files = diag::sources();
+    let mut list = diag::diagnostics();
+    if !syn_utf8::check(&mut list, &source, 0) {
+        let readable = syn_utf8::lossy(&source);
+        let _ = diag::add_source(&mut files, &shown, &readable);
+        show(&run, &list, &files);
+        run.failed = true;
+        return;
+    }
+    let mut p = syn_parse::parser();
+    let mut out: Vec<u8> = vec_new();
+    if !syn_format::format(&mut p, &mut out, &source, 0) {
+        let _ = diag::add_source(&mut files, &shown, &source);
+        show(&run, &p.diags, &files);
+        run.failed = true;
+        return;
+    }
+    if compare(&out, &source) == 0 { return; }
+    run.changed += 1;
+    if !run.check { store(&mut run, &place, &shown, &out); return; }
+    let message = joined(b"`", &shown, b"` is not in canonical format (run `kamotsu fmt`)");
+    diag::error(&mut list, b"K0601", diag::span(0, 0, 0), &message);
+    let _ = diag::add_source(&mut files, &shown, &source);
+    show(&run, &list, &files);
+    run.failed = true;
+}
+
+fn package(run: &mut Run, root: &[u8]) -> bool uses alloc, env, fs, io {
+    let mut found = syn_scan::files();
+    let list = syn_scan::scan(&mut found, &root);
+    if diag::error_count(&list) > 0 {
+        let none = diag::sources();
+        show(&run, &list, &none);
+        return false;
+    }
+    for i in 0usize..syn_scan::count(&found) {
+        let shown = syn_scan::path_of(&found, i);
+        let source = syn_scan::text_of(&found, i);
+        let place = joined(&root, b"/", &shown);
+        one(&mut run, &place, &shown, &source);
+    }
+    true
+}
+
+fn named(run: &mut Run, name: &[u8]) uses alloc, env, fs, io {
+    let data = match std::fs::read(&name, LARGEST) {
+        Ok(bytes) => bytes,
+        Err(code) => {
+            let words = host::message(code);
+            let head = joined(b"cannot read `", &name, b"`: ");
+            let message = joined(&head, &words, b"");
+            problem(&mut run, b"K0002", &message);
+            return;
+        },
+    };
+    one(&mut run, &name, &name, &data);
+}
+
+fn put_help(out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"makoto-fmt formats Makoto sources in the canonical style (Misogi)\n\n");
+    put(&mut out, b"usage: makoto-fmt [--check] [--message-format human|json] [--package <dir>]\n");
+    put(&mut out, b"       makoto-fmt [--check] [--message-format human|json] <file> ...\n\n");
+    put(&mut out, b"  --check   write nothing, and fail if a file is not in canonical form\n");
+}
+
+fn usage(message: &[u8]) -> u8 uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"error[K0001]: ");
+    put(&mut out, &message);
+    put(&mut out, b"\n\n");
+    put_help(&mut out);
+    put(&mut out, b"\n");
+    eprint_bytes(&out);
+    2
+}
+
+fn count_text(out: &mut Vec<u8>, value: u64) uses alloc {
+    let mut unit = 1u64;
+    while value / unit > 9 { unit *= 10; }
+    while unit > 0 {
+        let digit = [48u8 + (value / unit % 10) as u8];
+        put(&mut out, &digit);
+        unit /= 10;
+    }
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc, env {
+    let word = match path_argument(i) { Some(w) => w, None => { return text(b""); }, };
+    word
+}
+
+// Whether argument i exists. An empty or oversized one does.
+fn has_argument(i: usize) -> bool uses env {
+    let mut probe = [0u8; 1];
+    os_arg(i, &mut probe) != -2
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut run = Run { check: false, json: false, total: 0, changed: 0, failed: false };
+    // The argument that names the package, if there is one.
+    let mut root_at = 0usize;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut i = 1usize;
+    while has_argument(i) {
+        let word = argument(i);
+        i += 1;
+        if word.len() == 0 { return usage(b"an argument is empty or longer than 4096 bytes"); }
+        if compare(&word, b"--check") == 0 {
+            run.check = true;
+        } else if compare(&word, b"--message-format") == 0 {
+            let form = argument(i);
+            i += 1;
+            if compare(&form, b"json") == 0 { run.json = true; }
+            else if compare(&form, b"human") == 0 { run.json = false; }
+            else { return usage(b"--message-format takes `human` or `json`"); }
+        } else if compare(&word, b"--package") == 0 {
+            if !has_argument(i) { return usage(b"--package takes a directory"); }
+            root_at = i;
+            i += 1;
+        } else if compare(&word, b"--help") == 0 || compare(&word, b"-h") == 0 {
+            let mut help: Vec<u8> = vec_new();
+            put_help(&mut help);
+            print_bytes(&help);
+            return 0;
+        } else if word[0] == 45 {
+            let message = joined(b"unknown option `", &word, b"` for `makoto-fmt`");
+            return usage(&message);
+        } else {
+            let room = vec_try_reserve(&mut names, 1);
+            assert room;
+            vec_push(&mut names, word);
+        }
+    }
+    if names.len() > 0 && root_at > 0 { return usage(b"name files or a package, not both"); }
+    if names.len() > 0 {
+        for k in 0usize..names.len() { named(&mut run, &names[k]); }
+    } else {
+        let mut root: Vec<u8> = vec_new();
+        if root_at > 0 {
+            let given = argument(root_at);
+            put(&mut root, &given);
+        } else {
+            put(&mut root, b".");
+        }
+        let there = package(&mut run, &root);
+        if !there { return 1; }
+    }
+    let mut last: Vec<u8> = vec_new();
+    count_text(&mut last, run.total);
+    if run.check { put(&mut last, b" files checked, "); } else { put(&mut last, b" files, "); }
+    count_text(&mut last, run.changed);
+    if run.check { put(&mut last, b" not in canonical format"); } else { put(&mut last, b" reformatted"); }
+    status(&run, &last);
+    if run.failed { 1 } else { 0 }
+}

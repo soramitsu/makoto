@@ -1,0 +1,77 @@
+use ml_error::Error;
+use ml_select::{Plan, Split, clean};
+
+/// Divisions for rows in the order of time: every test row comes after every training row, as it
+/// will when the model is used. Sort the rows by time first, for example with
+/// `ml_table_order`. Rows with the same time can fall on both sides.
+pub struct Forward {
+    pub rows: usize,
+    /// The number of divisions. The test rows of division `i` come before those of `i + 1`, and the
+    /// last ones end with the last row.
+    pub count: usize,
+    /// The number of test rows of each division.
+    pub test: usize,
+    /// The number of rows left out between the training and the test rows, for an outcome that is
+    /// known only later or that neighbouring rows share.
+    pub gap: usize,
+    /// The most training rows, the last ones before the gap. 0 stands for all.
+    pub window: usize,
+}
+
+/// Every row of `a` lies more than `gap` rows before every row of `b`.
+pub spec fn before(a: Seq<usize>, b: Seq<usize>, gap: int) -> bool {
+    forall |i in 0..a.len()| forall |j in 0..b.len()| a[i] + gap < b[j]
+}
+
+/// A plan with `count` divisions of `test` test rows each. `Error::Domain` when `count` or `test`
+/// is 0, and when the first division would have no training row, which needs
+/// `rows > count * test + gap`.
+pub fn forward(rows: usize, count: usize, test: usize, gap: usize, window: usize) -> Result<
+    Forward,
+    Error,
+>
+    ensures match result {
+        Ok(f) => f.rows == rows && f.count == count && f.test == test,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.gap == gap && f.window == window,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(_) => count * test + gap < rows,
+        Err(_) => true,
+    };
+
+example forward(10, 3, 2, 1, 0) == Ok(Forward { rows: 10, count: 3, test: 2, gap: 1, window: 0 });
+example forward(7, 3, 2, 1, 0) != Ok(Forward { rows: 7, count: 3, test: 2, gap: 1, window: 0 });
+
+/// Division `i` of the plan, with the order of the rows in its contract. The method `split` gives
+/// the same lists.
+pub fn forward_split(f: &Forward, i: usize) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, f.rows as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => before(s.train@, s.test@, f.gap as int),
+        Err(_) => true,
+    };
+
+example forward_split(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }, 0) == Ok(
+    Split { train: [1, 2], test: [4] },
+);
+example forward_split(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }, 0) != Ok(
+    Split { train: [2, 3], test: [4] },
+);
+example Forward::rows(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }) == 6;
+example Forward::rows(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }) != 5;
+example Forward::splits(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }) == 2;
+example Forward::splits(Forward { rows: 0, count: 2, test: 1, gap: 1, window: 2 }) != 2;
+example Forward::split(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }, 0) == Ok(
+    Split { train: [1, 2], test: [4] },
+);
+example Forward::split(Forward { rows: 6, count: 2, test: 1, gap: 1, window: 2 }, 0) != Ok(
+    Split { train: [4], test: [4] },
+);

@@ -1,0 +1,180 @@
+use cmd_entries::{add, add_text};
+use cmd_parameters::{
+    AFTER_FAMILY,
+    BEFORE_FAMILY,
+    BEFORE_ROWS,
+    BEFORE_TRAINING,
+    BEFORE_TRIALS,
+    FIRST,
+    LAST,
+    entries,
+    put_parameters,
+};
+use cmd_value::{put_bool, put_int, put_key, put_list, put_map, put_null, put_text, put_uint};
+
+/// `add` for a value whose only fault can be a refused reservation.
+fn kept(e: &mut Entries, key: &[u8], value: Buffer) -> Result<(), Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(x) => x == Error::Memory,
+    }
+{
+    let done = add(&mut e, &key, value);
+    match done {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn add_bool(e: &mut Entries, key: &[u8], x: bool) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_bool(&mut b, x);
+    kept(&mut e, &key, b)
+}
+
+pub fn add_null(e: &mut Entries, key: &[u8]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_null(&mut b);
+    kept(&mut e, &key, b)
+}
+
+pub fn add_names(e: &mut Entries, key: &[u8], names: &[Vec<u8>]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_list(&mut b, names.len());
+    for i in 0..names.len() {
+        put_text(&mut b, &names[i]);
+    }
+    kept(&mut e, &key, b)
+}
+
+fn put_row(b: &mut Buffer, row: &[i32])
+    uses alloc
+{
+    put_list(&mut b, row.len());
+    for i in 0..row.len() {
+        put_int(&mut b, row[i] as i64);
+    }
+}
+
+fn put_matrix(b: &mut Buffer, rows: &[Vec<i32>])
+    uses alloc
+{
+    put_list(&mut b, rows.len());
+    for i in 0..rows.len() {
+        put_row(&mut b, &rows[i]);
+    }
+}
+
+pub fn add_row(e: &mut Entries, key: &[u8], row: &[i32]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_row(&mut b, &row);
+    kept(&mut e, &key, b)
+}
+
+pub fn add_matrix(e: &mut Entries, key: &[u8], rows: &[Vec<i32>]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_matrix(&mut b, &rows);
+    kept(&mut e, &key, b)
+}
+
+pub fn add_matrices(e: &mut Entries, key: &[u8], all: &[Vec<Vec<i32>>]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_list(&mut b, all.len());
+    for i in 0..all.len() {
+        put_matrix(&mut b, &all[i]);
+    }
+    kept(&mut e, &key, b)
+}
+
+fn put_entry(b: &mut Buffer, key: &[u8], x: i64)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_int(&mut b, x);
+}
+
+pub fn add_layers(e: &mut Entries, layers: &[Layer]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_list(&mut b, layers.len());
+    for i in 0..layers.len() {
+        put_map(&mut b, 3);
+        put_entry(&mut b, "bias", layers[i].bias as i64);
+        put_entry(&mut b, "incoming", layers[i].incoming as i64);
+        put_entry(&mut b, "own", layers[i].own as i64);
+    }
+    kept(&mut e, "layers", b)
+}
+
+pub fn add_vector_layers(e: &mut Entries, layers: &[learn_hidden_graph::Layer]) -> Result<
+    (),
+    Error,
+> {
+    let mut b = Buffer::new();
+    put_list(&mut b, layers.len());
+    for i in 0..layers.len() {
+        put_map(&mut b, 3);
+        put_key(&mut b, "bias");
+        put_row(&mut b, &layers[i].bias);
+        put_key(&mut b, "incoming");
+        put_matrix(&mut b, &layers[i].incoming);
+        put_key(&mut b, "own");
+        put_matrix(&mut b, &layers[i].own);
+    }
+    kept(&mut e, "layers", b)
+}
+
+pub fn add_readout(e: &mut Entries, weights: &[i32], bias: i32) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_entry(&mut b, "bias", bias as i64);
+    put_key(&mut b, "weights");
+    put_row(&mut b, &weights);
+    kept(&mut e, "readout", b)
+}
+
+pub fn add_readouts(e: &mut Entries, weights: &[Vec<i32>], bias: &[i32]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "bias");
+    put_row(&mut b, &bias);
+    put_key(&mut b, "weights");
+    put_matrix(&mut b, &weights);
+    kept(&mut e, "readout", b)
+}
+
+pub fn add_gate(e: &mut Entries, g: Option<Gate>) -> Result<(), Error> {
+    match g {
+        Some(own) => gate(&mut e, own),
+        None => Ok(()),
+    }
+}
+
+fn gate(e: &mut Entries, g: Gate) -> Result<(), Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(x) => x == Error::Memory,
+    }
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_entry(&mut b, "above", g.above as i64);
+    put_entry(&mut b, "below", g.below as i64);
+    put_key(&mut b, "feature");
+    put_uint(&mut b, g.feature as u64);
+    put_entry(&mut b, "threshold", g.threshold);
+    kept(&mut e, "emission", b)?;
+    add_text(&mut e, "output_length", "learned")
+}
+
+pub fn put_numeric(m: &Model, b: &mut Buffer) {
+    put_map(&mut b, entries(&m));
+    put_parameters(&mut b, &m, FIRST);
+    put_parameters(&mut b, &m, BEFORE_FAMILY);
+    put_parameters(&mut b, &m, AFTER_FAMILY);
+    put_parameters(&mut b, &m, BEFORE_ROWS);
+    put_parameters(&mut b, &m, BEFORE_TRAINING);
+    put_parameters(&mut b, &m, BEFORE_TRIALS);
+    put_parameters(&mut b, &m, LAST);
+}

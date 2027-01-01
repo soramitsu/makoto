@@ -1,0 +1,202 @@
+use ml_font_face::Face;
+use ml_geometry::{Point, Rect, compose, level, point, rect, shifted, turn, turned};
+use ml_label::{Anchor, Baseline, plain};
+use ml_paint::{Rgba, Rule, Style, faded, fill, grey, outlined, pen, rgb, stroke};
+use ml_path::Path;
+use ml_random::{Rng, below, seeded};
+use ml_scene::{Image, Pixels};
+use ml_shapes::circle;
+use ml_vec::push;
+
+const SIDE: f64 = 36.0;
+
+pub fn cells(seed: u64, starts: &mut Vec<usize>) -> Result<Scene, Error> {
+    let mut r = seeded(seed);
+    let mut s = Scene::new(480.0, 480.0);
+    if seed % 2 == 0 {
+        s.background(grey(0.8));
+    }
+    let mut disc = Path::new();
+    circle(&mut disc, 0.0, 0.0, 3.0);
+    let k = s.symbol(&disc);
+    let mut frame = Path::new();
+    frame.rect(rect(0.0, 0.0, SIDE, SIDE));
+    for row in 0..12usize {
+        for column in 0..12usize {
+            push(&mut starts, s.count())?;
+            let to = shifted(40.0 * column as% f64 + 2.0, 40.0 * row as% f64 + 2.0);
+            s.begin_clip(to, 1.0, &frame, Rule::NonZero);
+            let ground = below(&mut r, 2);
+            if ground == 0 {
+                let c = tint(&mut r);
+                s.draw(&frame, fill(c));
+            }
+            let more = below(&mut r, 4);
+            for i in 0..more + 1 {
+                item(&mut s, &mut r, k)?;
+            }
+            s.end();
+        }
+    }
+    Ok(s)
+}
+
+/// A random whole number from `a` to `a + n - 1`.
+fn draw(r: &mut Rng, a: f64, n: u64) -> f64 {
+    if n == 0 {
+        return a;
+    }
+    let k = below(&mut r, n);
+    a + k as% f64
+}
+
+fn tint(r: &mut Rng) -> Rgba {
+    let x = draw(&mut r, 0.0, 6);
+    let y = draw(&mut r, 0.0, 6);
+    let z = draw(&mut r, 0.0, 6);
+    rgb(x / 5.0, y / 5.0, z / 5.0)
+}
+
+/// A colour that is opaque in one of two cases.
+fn ink(r: &mut Rng) -> Rgba {
+    let c = tint(&mut r);
+    let solid = below(&mut r, 2);
+    if solid == 0 {
+        return c;
+    }
+    let a = draw(&mut r, 3.0, 6);
+    faded(c, a / 10.0)
+}
+
+fn area(r: &mut Rng) -> Rect {
+    let x = draw(&mut r, -2.0, 26);
+    let y = draw(&mut r, -2.0, 26);
+    let w = draw(&mut r, 6.0, 20);
+    let h = draw(&mut r, 6.0, 20);
+    rect(x, y, x + w, y + h)
+}
+
+fn style(r: &mut Rng) -> Style {
+    let c = ink(&mut r);
+    let kind = below(&mut r, 3);
+    match kind {
+        0 => fill(c),
+        1 => stroke(c, 3.0),
+        _ => {
+            let d = ink(&mut r);
+            outlined(c, pen(d, 4.0))
+        }
+    }
+}
+
+fn shape(s: &mut Scene, r: &mut Rng)
+    uses alloc
+{
+    let mut p = Path::new();
+    let at = area(&mut r);
+    let square = below(&mut r, 2);
+    if square == 0 {
+        p.rect(at);
+    } else {
+        circle(&mut p, at.left + 8.0, at.bottom + 8.0, 7.0);
+    }
+    let how = style(&mut r);
+    s.draw(&p, how);
+}
+
+fn item(s: &mut Scene, r: &mut Rng, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let kind = below(&mut r, 8);
+    match kind {
+        0 => run(&mut s, &mut r, k)?,
+        1 => {
+            let l = plain(Face::HelveticaBold, 14.0, "Tyr", true)?;
+            let at = area(&mut r);
+            let c = ink(&mut r);
+            s.label(&l, point(at.left, at.bottom), Anchor::Left, Baseline::Base, level(), c);
+        }
+        2 => samples(&mut s, &mut r)?,
+        3 => {
+            let a = draw(&mut r, 3.0, 6);
+            let x = draw(&mut r, 0.0, 5);
+            s.begin(shifted(x, 0.0), a / 10.0);
+            shape(&mut s, &mut r);
+            shape(&mut s, &mut r);
+            s.end();
+        }
+        4 => {
+            let mut p = Path::new();
+            let at = area(&mut r);
+            let square = below(&mut r, 2);
+            if square == 0 {
+                p.rect(at);
+            } else {
+                circle(&mut p, 18.0, 18.0, 12.0);
+            }
+            let turns = draw(&mut r, 0.0, 2);
+            let x = draw(&mut r, 0.0, 6);
+            let map = compose(turned(turn(turns * 25.0)), shifted(x, 0.0));
+            s.begin_clip(map, 1.0, &p, Rule::NonZero);
+            shape(&mut s, &mut r);
+            shape(&mut s, &mut r);
+            s.end();
+        }
+        _ => shape(&mut s, &mut r),
+    }
+    Ok(())
+}
+
+/// Marks that may overlap, with sizes and colours of their own or without.
+fn run(s: &mut Scene, r: &mut Rng, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut at: Vec<Point> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    let mut colors: Vec<Rgba> = vec_new();
+    let sized = below(&mut r, 2);
+    let own = below(&mut r, 2);
+    let step = draw(&mut r, 4.0, 9);
+    let y = draw(&mut r, 4.0, 28);
+    for i in 0..4usize {
+        push(&mut at, point(4.0 + step * i as% f64, y))?;
+        if sized == 0 {
+            let size = draw(&mut r, 5.0, 8);
+            push(&mut sizes, size / 10.0)?;
+        }
+        if own == 0 {
+            let c = ink(&mut r);
+            push(&mut colors, c)?;
+        }
+    }
+    let c = ink(&mut r);
+    let d = ink(&mut r);
+    let bare = below(&mut r, 2);
+    let how = if bare == 0 { fill(c) } else { outlined(c, pen(d, 1.5)) };
+    s.varied(k, &at, &sizes, &colors, how);
+    Ok(())
+}
+
+/// Four by four samples, all opaque, opaque or absent, or of any opacity.
+fn samples(s: &mut Scene, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let kind = below(&mut r, 3);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..16usize {
+        for c in 0..3usize {
+            let v = below(&mut r, 6);
+            push(&mut out, (v * 51) as u8)?;
+        }
+        let v = below(&mut r, 6);
+        let a: u8 = match kind {
+            0 => 255,
+            1 => if v < 3 { 0 } else { 255 },
+            _ => (v * 51) as u8,
+        };
+        push(&mut out, a)?;
+    }
+    let place = area(&mut r);
+    s.image(Image { width: 4, height: 4, pixels: Pixels::Rgba, place: place, smooth: false }, &out);
+    Ok(())
+}

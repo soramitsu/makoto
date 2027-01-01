@@ -1,0 +1,121 @@
+// Shared cursor projection of the successful check arm. The small and
+// joint readers use different validation and lookup payloads. Keep the
+// entire intervening path fixed up to the close and restored name count.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+fn locate(s: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn declaration") {
+            if found != 0 { return None; }
+            found = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if found == 0 || depth != 0 { return None; }
+    Some(found)
+}
+fn pick(s: &[u8], p: &mut Scan, first: &[u8], second: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&first) { return Some(true); }
+    if matches(&s,&mut p,&second) { return Some(false); }
+    None
+}
+struct Request { open: bool, close: bool, start: bool, end: bool, mode: bool, depth: bool }
+fn parse(s: &[u8]) -> Option<Request> {
+    let at = locate(&s)?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,") { return None; }
+    let small = pick(&s,&mut p,b"a:&mut Arena)",b"g:&mut Graph,checks:bool)")?;
+    if !matches(&s,&mut p,b"->Option<()> uses alloc{if !accept(&s,&mut p,") { return None; }
+    let open = pick(&s,&mut p,b"40",b"41")?;
+    if !matches(&s,&mut p,b"){return None;}let pos=word(&s,&mut p)?;let sealed=same(&s[pos..p.cursor],b\"thm\");")
+        || !matches(&s,&mut p,b"let check=same(&s[pos..p.cursor],b\"check\");if") { return None; }
+    if !small && !matches(&s,&mut p,b"check!=checks||(") { return None; }
+    if !matches(&s,&mut p,b"!check&&!sealed&&!same(&s[pos..p.cursor],b\"def\")") { return None; }
+    if !small && !matches(&s,&mut p,b")") { return None; }
+    if !matches(&s,&mut p,b"{return None;}let start=word(&s,&mut p)?;let end=p.cursor;p.offset=start;p.limit=end;")
+        || !matches(&s,&mut p,b"if builtin(&s[start..end]){return None;}let id=lookup(&s,&p,&s[") { return None; }
+    let start = pick(&s,&mut p,b"start",b"pos")?;
+    if !matches(&s,&mut p,b"..") { return None; }
+    let end = pick(&s,&mut p,b"end",b"start")?;
+    if !matches(&s,&mut p,b"]);if(id!=p.used)!=check{return None;}let ty=parse(&s,&mut p,&mut") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"a,") { return None; }
+    } else if !matches(&s,&mut p,b"g,") { return None; }
+    let mode = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let depth = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b")?;") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"let tyty=synth(&mut a,ty,0)?;let level=sort_of(&mut a,tyty)?;")
+            || !matches(&s,&mut p,b"if(sealed||check)&&level!=0{return None;}let mut value=0usize;if check{")
+            || !matches(&s,&mut p,b"if p.names[4*id+3]!=1{return None;}value=p.names[4*id+2];")
+            || !matches(&s,&mut p,b"if tag(&a,value)!=SEALED{return None;}}else{let body=parse(&s,&mut p,&mut a,0,0)?;value=body;}") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"let mut value=0usize;if check{let name=p.names[3*id+2];")
+            || !matches(&s,&mut p,b"if graph::decl(&g,graph::name(&g,name).decl).tag!=5{return None;}")
+            || !matches(&s,&mut p,b"let v=node(&mut g,CST,name,0)?;value=v;}else{let v=parse(&s,&mut p,&mut g,0,0)?;value=v;}") { return None; }
+    }
+    if !matches(&s,&mut p,b"if !accept(&s,&mut p,") { return None; }
+    let close = pick(&s,&mut p,b"41",b"40")?;
+    if !matches(&s,&mut p,b")||p.used!=p.globals{return None;}") { return None; }
+    Some(Request { open: open, close: close, start: start, end: end, mode: mode, depth: depth })
+}
+fn emit(r: &Request) uses io {
+    print_str("(def PfOpen BiI ");
+    if r.open { print_str("BlOpen"); } else { print_str("BlClose"); }
+    print_str(")\n(def PfClose BiI ");
+    if r.close { print_str("BlClose"); } else { print_str("BlOpen"); }
+    print_str(")\n(def PfDepth BiI ");
+    if r.depth { print_str("BiZ"); } else { print_str("(BiS BiZ)"); }
+    print_str(")\n(def PfMode BiI ");
+    if r.mode { print_str("BiZ"); } else { print_str("(BiS BiZ)"); }
+    print_str(")\n(def PfStart (-> BiI BiI BiI) (fn pos BiI start BiI ");
+    if r.start { print_str("start"); } else { print_str("pos"); }
+    print_str("))\n(def PfEnd (-> BiI BiI BiI) (fn start BiI end BiI ");
+    if r.end { print_str("end"); } else { print_str("start"); }
+    print_str("))\n(def PfTag MdName BnCheck)\n");
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match parse(&s) {
+        None => { 1 },
+        Some(c) => { emit(&c); 0 },
+    }
+}
+#[test]
+fn operands() {
+    assert locate(b"fn declaration(){} fn declaration(){}") == None;
+    assert locate(b"fn x(){fn declaration(){}}") == None;
+    let mut p = Scan { at: 0 };
+    let s = b"pos..end 40 41 42";
+    assert pick(&s,&mut p,b"start",b"pos") == Some(false);
+    assert matches(&s,&mut p,b"..");
+    assert pick(&s,&mut p,b"end",b"start") == Some(true);
+    assert pick(&s,&mut p,b"40",b"41") == Some(true);
+    assert pick(&s,&mut p,b"40",b"41") == Some(false);
+    assert pick(&s,&mut p,b"40",b"41") == None;
+}

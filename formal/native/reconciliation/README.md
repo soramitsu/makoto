@@ -33,7 +33,7 @@ The section below concerns the earlier collected-first executable.
 
 ## Independent ARM64 qualification
 
-This [replay](qualify_collected.py) checks the retained Darwin chain
+This [replay](qualify_collected.sh) checks the retained Darwin chain
 and the same batch body in the slice links. Lean follows the measured
 closure through its return or entry into Rust's assertion handler.
 The external instruction check follows the calling wrapper, the private
@@ -57,9 +57,9 @@ Set `KAMOTSU` to a compiler built from this checkout. Keep `TOOLS` set
 to the frozen pair used for the archived release. For a standalone check,
 run `sh formal/native/reconciliation/isa_checks/test.sh`. It validates the
 native requests and replays recorded observations without optional tools.
-The live command below exercises the independent Python bindings to
-Capstone, Unicorn, Z3 and SLEIGH. Both use the same
-[Makoto checks](isa_checks/src/main.mkt) for 78 step and circuit
+The [controls](isa_checks/README.md) below ask native readers, the Z3
+command line, the Unicorn library and the SLEIGH engine again. Both use
+the same [Makoto checks](isa_checks/src/main.mkt) for 78 step and circuit
 observations, 38 memory checks, 14 layout and Sail checks, 57 SLEIGH
 observations and 23 counter and report checks. The
 [13 instruction edits](isa_checks/src/steps.mkt) are also used for
@@ -76,8 +76,8 @@ addresses, stack depths, register values and transfer operands.
 It checks the symbolic summaries and rejection transcripts. The primary
 and relocated replays use the same schedule. An independent symbolic
 walk still derives the original entry state at the atomic boundary.
-The live `isa_runtime.py --handler-controls` command runs the edits through
-Capstone and the symbolic memory interpreter. The full qualification
+The [handler command](isa_checks/handler.sh) runs the edits through the
+native decoder and the symbolic memory interpreter. The full qualification
 also checks the digest of the entire generated Lean module.
 
 Run `sh formal/native/reconciliation/image_fields/test.sh` to check
@@ -93,35 +93,46 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0 capstone==5.0.9 unicorn==2.1.4 pypcode==4.1.0
-"$py" -OB "$d/isa_crosscheck.py" --controls all
-"$py" -OB "$d/isa_runtime.py" --handler-controls
+sh formal/native/toolchain.sh --prepare snapshot "$work/driver"
+export MAKOTO_DRIVER="$work/driver"
+site=$("$py" -c 'import os, unicorn; print(os.path.dirname(os.path.dirname(unicorn.__file__)))')
+sh "$d/isa_checks/tools.sh" "$work/tools"
+sh "$d/pcode_effects/engine.sh" "$site/pypcode" "$work/engine"
+sh "$d/isa_checks/controls.sh" steps "$Z3" "$work/tools" "$site/unicorn"
+for suite in safety architecture external relocated; do
+  sh "$d/isa_checks/controls.sh" "$suite" "$Z3" "$work/tools" "$work/engine"
+done
+sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
 commit=329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8
 sail="$work/instrs64.sail"
 curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/instrs64.sail" -o "$sail"
-"$py" -OB "$d/qualify_collected.py" --evidence "$e" \
-  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output "$work/run" --sail "$sail"
+PYTHON="$py" ISA_TOOLS="$work/tools" sh "$d/qualify_collected.sh" --evidence "$e" \
+  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output "$work/run" --z3 "$Z3" \
+  --unicorn-sdk "$site/unicorn" --sail "$sail" --engine "$work/engine"
 ```
 
 `summary.json` identifies the receipt, chain file, batch and four
 comparisons separately. A missing instruction, mismatched identity,
 unexpected mutation result, undecided solver query or failed Lean check
 stops replay. To isolate an instruction or a failed access check, use
-the individual commands below on the primary chain.
+the individual commands below on the primary chain. Set `PATH_CONTROLS`
+to a built [evidence reader](path_controls), which the last three need.
 
 ```sh
 image="$e/niuepay-collected/chain/measure"
-"$py" -OB "$d/isa_crosscheck.py" --image "$image" --mutations
-"$py" -OB "$d/isa_crosscheck_paths.py" --image "$image" --proof "$work/run/isa-paths"
-"$py" -OB "$d/isa_crosscheck.py" --safety --image "$image" --mutations
-"$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
-  --proof "$work/run/arch-proofs"
-"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --mutations --sail "$sail" \
-  --proof "$work/run/counter-proof" --lean-bin "$LEAN_BIN" --output "$work/slide"
+sh "$d/isa_checks/steps.sh" "$Z3" "$work/tools" "$site/unicorn" "$image" --mutations
+sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations >"$work/safety.json"
+sh "$d/isa_checks/layout.sh" "$Z3" "$work/tools" "$image" "$work/safety.json"
+sh "$d/isa_checks/paths.sh" "$Z3" "$work/tools" "$image" "$work/run/isa-paths"
+sh "$d/isa_checks/regions.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+  "$work/run/arch-proofs" --mutations
+sh "$d/isa_checks/relocated.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+  "$work/run/counter-proof" "$work/slide" "$LEAN_BIN" --mutations
 ```
 
 To generate new path certificates separately, pass
-`--cadical "$LEAN_BIN/cadical" --proof "$work/new-paths"` in place of
-the existing proof directory. Replay regenerates every clause set from
+`--cadical "$LEAN_BIN/cadical"` and a new directory in place of the
+existing proof directory. Replay regenerates every clause set from
 the linked instructions before checking its certificate.
 
 ### Relocation and the first shared access
@@ -148,7 +159,7 @@ and enter the 91-word [handler trace](HandlerTrace.lean). This trace
 derives the counter input registers. The [memory theorem](HandlerMemory.lean)
 checks the 608-byte frame, slot initialization, resolver binding site
 and separated address ranges. The [independent trace check](handler_checks/src/main.mkt)
-matches decoded observations and the [symbolic replay](isa_runtime.py)
+matches decoded observations and the [symbolic replay](runtime_analysis/README.md)
 checks the planned transfers across seven blocks, eight loads, 53 stores and 418 initialized
 bytes. The eight relocation modules now produce 33 dependency reports.
 The three failure-site words are already in the closure and the
@@ -180,7 +191,7 @@ outside this result. These checks do not change the S0 release stage.
 
 ### External instruction semantics
 
-With `--sail`, [the architectural comparison](isa_sleigh.py) lifts
+With `--sail`, [the architectural comparison](pcode_effects/README.md) lifts
 1,448 linked words to 9,023 [Ghidra p-code operations](https://ghidra.re/ghidra_docs/languages/html/pcodedescription.html).
 It checks all 1,575 local paths across the instructions. Each word starts
 from arbitrary register values, flags and load results. The comparison
@@ -201,13 +212,13 @@ The audit does not run the Sail interpreter or prove its decoder.
 
 Z3 checks each word. The checker groups up to 32 counterexample formulas
 from the same function with OR, bit-blasts the resulting 47 groups and
-checks a RUP certificate for each. Replaying the last command above
+checks a RUP certificate for each. Running `regions.sh` above again
 regenerates the formulas without CaDiCaL. Passing an unused directory
 and `--cadical "$LEAN_BIN/cadical"` produces new proofs. Omitting
 `--sail` from the combined command skips this extension and the layout
 report. The source receipt and existing Lean theorems remain unchanged.
 
-The [wrapper and handler](isa_runtime.py) account for ten and 91
+The [wrapper and handler](runtime_analysis/README.md) account for ten and 91
 additional words. On success the wrapper restores its stack and returns
 to the saved PC. On assertion failure the interpreter begins with both
 argument pointers and no readable caller stack. It checks the formatting
@@ -245,16 +256,17 @@ and side channels remain outside this result.
   72 lazy bindings. Ad hoc signatures protect integrity
   relative to trusted pins. They do not establish publisher identity.
   All 33 file and literal controls failed at the expected checks.
-* [Independent effects](isa_crosscheck_spec.py). Capstone decodes
-  operands for 281 caller, 77 adapter and 989 batch words. The
-  [step comparison](isa_crosscheck.py) executes 21,552 Unicorn trials
+* [Independent effects](instruction_effects/README.md). A [native
+  decoder](instruction_operands) reads the operands of 281 caller, 77
+  adapter and 989 batch words. The
+  [step comparison](isa_checks/steps.sh) executes 21,552 Unicorn trials
   per image. These finite tests compare registers, vector state,
   flags, PCs and ordered memory events. They cover all 91 conditional
   branches both ways. Thirteen instruction edits produced mismatches.
-  A separate [symbolic comparison](isa_crosscheck_symbolic.py)
+  A separate [symbolic comparison](symbolic_steps/README.md)
   checks 1,242 distinct typed contexts over 2,054 batch word visits,
   including the two flags the batch uses, zero and carry.
-* [Path comparison](isa_crosscheck_paths.py). Execute the decoded
+* [Path comparison](isa_checks/paths.sh). Execute the decoded
   effects directly from entry and the three loop heads. Check the
   256 adjacent comparisons across all 257 kind bytes before abstracting
   the resulting selector count. Check all 60 syntactic paths against
@@ -268,7 +280,7 @@ and side channels remain outside this result.
   and RUP checkers. The selector identities use Z3 separately.
   The replayer reads each bounded regular file once and supplies
   private snapshots to the checker. The report hashes those same bytes.
-* [Memory induction](isa_memory.py). Start with a byte-addressed
+* [Memory induction](access_analysis/README.md). Start with a byte-addressed
   adapter frame and arbitrary lengths. Follow every branch. Prove
   that every incoming loop edge supplies the live registers, saved
   bytes and initialized slots, with strictly advancing bounded cursors
@@ -282,7 +294,7 @@ and side channels remain outside this result.
   The checker treats payload reads and SIMD arithmetic as arbitrary
   for access safety and excludes private address and save-slot values
   from scalar outputs. The separate arithmetic checks establish values.
-* [Caller and adapter](isa_caller.py). Check eleven guard paths for
+* [Caller and adapter](access_analysis/README.md). Check eleven guard paths for
   arbitrary vector lengths. On the million-row layout, derive each
   sliced base, length and pointer from the actual stores. At each call,
   apply the batch frame and publication contract, retaining the exact
@@ -305,7 +317,7 @@ and side channels remain outside this result.
 
 The independent checks rely on the pinned input files, Core projection,
 declared ABI and object layout, valid aligned memory and stable sequential
-execution. Capstone, the two instruction models, Z3, the proof bootstrap
+execution. The decoder, the two instruction models, Z3, the proof bootstrap
 and the checkers remain trusted where used. This is a compositional
 qualification of a specific binary. It leaves a full refinement to an
 complete Arm architectural semantics, arbitrary loader behavior, platform
@@ -510,13 +522,15 @@ checks outside this Lean theorem.
 Use the [residual prerequisites](#run-the-residual-checks) and a fresh
 output directory. The first command runs the call and chain proofs.
 The second adds the measured caller, release replay, locked rebuild,
-both relinks, path certificates and comparison with the residual image.
+both archived images, path certificates and comparison with the residual
+image.
 It rebuilds the call proofs when `--direct` is supplied. The output
 includes dependency reports and explicit assumptions in `linked.json`.
 The original kind-first run checked 65 modules with
-186 reports. The separate measured caller has 22 reports. Both timed
-links reproduced all 16 mapped sections. The rebuilt files have their
-own UUIDs and signatures.
+186 reports. The separate measured caller has 22 reports. When the study
+was published, fresh links of both timed callers reproduced all 16 mapped
+sections, with their own UUIDs and signatures. The command
+[no longer repeats those links](#archived-rust-callers).
 
 ```sh
 e=target/services-02
@@ -540,9 +554,9 @@ To check the earlier witnesses independently against this new image,
 or to regenerate the fast row certificate, run
 
 ```sh
-"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
+bash "$d/batch_paths.sh" --image "$run/chain/measure" --mutations \
   --replay "$machine/residual/lrat"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --leading --mutations \
+bash "$d/batch_paths.sh" --machine "$machine" --leading --mutations \
   --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
 ```
 
@@ -617,8 +631,9 @@ PYTHON="$py" bash "$d/payment_verify.sh" --residual --machine "$machine" \
 ```
 
 The second command verifies the release, rebuilds the locked package,
-regenerates C, relinks both timing executables, checks the measured
-caller, reruns the symbolic machine and verifies the stored evidence.
+regenerates C, rebuilds the C object, checks both archived timing
+executables and the measured caller, reruns the symbolic machine and
+verifies the stored evidence.
 Add `--require-faster` for a nonzero exit on any missed timing block.
 
 To replay only the batch induction or the four selector proofs, use the
@@ -635,9 +650,9 @@ PYTHON="$py" sh "$d/residual_verify.sh" --selector-only --machine "$machine" \
 To regenerate the residual evidence in new directories, run
 
 ```sh
-"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
+bash "$d/batch_paths.sh" --image "$run/chain/measure" --mutations \
   --produce "$work/lrat" --cadical "$LEAN_BIN/cadical"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --residual --mutations \
+bash "$d/batch_paths.sh" --machine "$machine" --residual --mutations \
   --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
 ```
 
@@ -671,16 +686,17 @@ The installed compiler continues to issue unreviewed S0 Core evidence.
 The [combined driver](adaptive_verify.sh) checks two opt-in implementations
 of the same public batch contract. It reads the saved Mach-O files as data.
 Only pass trusted local tools to `--tools` and `--lean-bin`. The full
-command below also compiles the hash-checked drivers using the local Apple
-Clang and Rust toolchains. The benchmark notes give the
+command below also compiles the hash-checked C kernels with the local Apple
+Clang. The benchmark notes give the
 [workloads, timing data and build instructions](../../../crates/makoto-cgen/benchmarks/reconciliation/valid_first.md).
 
 Set `LEAN_BIN` to a trusted Lean 4.30.0 bin directory containing `lean`,
 `leanchecker` and (for production only) `cadical`. The retained Makoto
 tool pair has build fingerprint prefix `6f6c74ec`. Verify the two hashes
 in [study.json](payment_links/study.json) against trusted local copies. The producer
-needs that exact toolchain, Apple Clang 21.0.0 and rustc 1.97.1. Other
-toolchains can change the instructions and invalidate the pins.
+needs that exact toolchain and Apple Clang 21.0.0. The archived callers
+were built with rustc 1.97.1, which nothing here runs. Other toolchains
+can change the instructions and invalidate the pins.
 
 The [release reader](adaptive_release/src/main.mkt) checks the locked
 copy, the source tree, the Ofuda and Core identities, the empty trust
@@ -691,14 +707,17 @@ linked images and the independent CPU and timing observations to the
 [release pins](adaptive_release/pins.json). The [row launcher](adaptive_rows.sh)
 projects each authenticated Core snapshot and requires an exact evidence
 inventory. The [replay launcher](adaptive_replay.sh) reuses the clean
-build and section checks from the baseline. Run
+build and archived image checks from the baseline. Run
 `sh formal/native/reconciliation/adaptive_release/test.sh` to check a
 modeled release, row, path and timing observations, changed inputs and,
 with jq, the Core correspondence.
 
 For the [adaptive controls](adaptive_checks/src/controls.mkt), set
-`KAMOTSU` to a compiler built from this checkout or put it on `PATH`.
-The symbolic CPU and Z3 circuit translator run independently. Makoto
+`KAMOTSU` to a compiler built from this checkout or put it on `PATH`,
+and `MAKOTO_DRIVER` to the [self-hosted driver](../toolchain.sh). The
+[path proof](batch_paths/README.md) runs the Z3 5.5.0 command line,
+named by `Z3` or found on `PATH`. The symbolic CPU and the circuit
+translator run independently. A separate Makoto reader
 checks the resulting observations, all 64 signed gate assignments and 20
 outputs for every pair of four-bit inputs. The [standalone regression](adaptive_checks/test.sh)
 uses recorded Z3 5.5.0 observations plus deliberate changes. Run
@@ -721,7 +740,7 @@ regression replaces the archive after a private snapshot has been made,
 checks rejection of links, a FIFO, a sparse oversized proof and extra
 entries, and exercises both Makoto and streaming C++ RUP replay.
 The same edits run against a regenerated ARM path formula under
-`adaptive_proof.py --mutations`. Only the archive runs below check
+`batch_paths.sh --mutations`. Only the archive runs below check
 the retained ARM paths.
 
 ```sh
@@ -734,7 +753,7 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0
-"$py" -OB "$d/adaptive_circuit.py" --controls
+bash "$d/batch_paths.sh" --circuit-controls
 PYTHON="$py" bash "$d/adaptive_verify.sh" --machine "$machine" --study "$study" \
   --candidate "$candidate" --repeat-archive "$candidate-rebuild" \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --mutations --require-faster \
@@ -753,7 +772,7 @@ a different receipt, instruction body or measured link. New timing
 runs have their own manifests and may require new image identities.
 
 Without `--tools` the reader checks identities but omits source replay
-and relinking. Without `--lean-bin` it omits caller proof replay. The
+and the C object. Without `--lean-bin` it omits caller proof replay. The
 `--delta-archive` option regenerates the independent induction in a
 temporary directory. To keep the Lean sources, logs and objects, run
 `PYTHON="$py" sh "$d/delta_verify.sh" --induction --archive "$e/7f2d9dfc-delta-arm/validation"
@@ -780,17 +799,17 @@ proofs only, use `--replay "$machine/$variant/lrat"`.
 for variant in adaptive valid-first; do
   image="$study/faster-chain/measure"
   if test "$variant" = valid-first; then image="$candidate/first/chain/measure"; fi
-  "$py" -OB "$d/adaptive_proof.py" --image "$image" --produce "$work/$variant" \
+  bash "$d/batch_paths.sh" --image "$image" --produce "$work/$variant" \
     --cadical "$LEAN_BIN/cadical" >"$work/$variant-produced.json"
-  "$py" -OB "$d/adaptive_proof.py" --image "$image" --replay "$work/$variant" \
+  bash "$d/batch_paths.sh" --image "$image" --replay "$work/$variant" \
     >"$work/$variant-replayed.json"
   cmp "$work/$variant-produced.json" "$work/$variant-replayed.json"
 done
 
 # Two more refutations for the actual released Core fast rows.
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --produce "$work/rows" \
+bash "$d/batch_paths.sh" --machine "$machine" --produce "$work/rows" \
   --cadical "$LEAN_BIN/cadical" --mutations >"$work/core-produced.json"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --replay "$work/rows" \
+bash "$d/batch_paths.sh" --machine "$machine" --replay "$work/rows" \
   --mutations >"$work/core-replayed.json"
 cmp "$work/core-produced.json" "$work/core-replayed.json"
 ```
@@ -809,19 +828,20 @@ loops and their establishment of headroom still need separate proofs.
 
 1. The verifier replays every source witness, regenerates Core and C,
    and compares the lock and release files from a clean rebuild. The
-   measured objects, mapped sections, bindings and direct call targets
-   must agree with fresh links. Link metadata such as UUIDs can vary.
+   measured objects must agree with fresh ones. The archived images must
+   have their recorded digests and one direct call to the batch function.
+   They are [not linked again](#archived-rust-callers).
 2. [Caller checks](timed_closure/README.md) bind the 281-word timing closure
    and 77-word adapter to each callee. Lean checks the 16 ranges, calls,
    result tests, assertion destination and frames. Rewriting a canonical
    MOVZ from X to W can preserve its value. The exact image check rejects
    even those 42 edits per closure.
-3. [Symbolic execution](adaptive_cpu.py) tracks stack slots, addresses,
+3. [Symbolic execution](batch_machine/README.md) tracks stack slots, addresses,
    saved registers, comparisons, columns and 96 bytes of totals. It
-   starts at entry or a [loop invariant](adaptive_proof.py). Each path
+   starts at entry or a [loop invariant](batch_machine/src/batch_model.mkt). Each path
    must return with the correct result and preserved state or restore
    that head's live state after advancing the index. The two samples
-   read kind bytes 0 through 256. [Circuit comparison](adaptive_circuit.py)
+   read kind bytes 0 through 256. [Circuit comparison](symbolic_circuit/src/main.mkt)
    unpacks the SIMD lanes and checks the multiset of 256 one-bit
    differences before abstracting their sum as an arbitrary word.
 4. The ordinary solver checks 149 scalar cases. The independent
@@ -899,14 +919,38 @@ bash "$audit/verify.sh" --archive batch-run --tools "$TOOLS" \
 The archive and output directories must be new. For an existing archive,
 only the second command is needed. Check the SHA-256 of `manifest.json`
 against the original run before relying on its provenance. The checker
-never executes the archived benchmark. It invokes local compilers with
-fixed arguments on regenerated C and byte-pinned Rust inputs.
+never executes the archived benchmark. It invokes the local C compiler
+with fixed arguments on regenerated C and reads the byte-pinned Rust
+inputs as data.
 The [release inventory reader](baseline_checks/src/inputs.mkt) checks the
 canonical manifest, driver and tool hashes, the selected benchmark compiler
 flags, and the complete set of addressed witnesses. It checks each witness
 digest even when a run omits proof replay.
 Success produces `batch-check/report.json`, the generated Lean files
 and a per-module log. A failed run may leave intermediate files.
+
+## Archived Rust callers
+
+The programs that measured these releases were written in Rust. Their
+sources and linked images stay in the archives as data. No script in
+this directory starts a Rust compiler. The checks therefore no longer
+show that those sources, together with the archived C object, link to the
+archived image, or that the image was compiled with the clock that its
+manifest names. Only the published reports record that comparison, for the
+runs that made it.
+
+[The build steps](release_host.sh) still check everything else:
+
+- The archive manifest or the benchmark's pins fix the digests of all four
+  Rust sources, the generated C, the C object and the image.
+- The recorded compiler commands must equal the trusted recipe. Only the
+  C command is run. Its object must equal the archived object byte for byte.
+- The archived image is read and never run. It must contain the batch
+  function once, with exactly one direct call from the wrapper.
+
+A new report gives these facts under `image` with `"caller_rebuilt": false`.
+`adaptive_replay.sh relink` and the reader's `rustc` and `rebuild` commands
+fail with an error.
 
 ## What the checks establish
 
@@ -1311,7 +1355,7 @@ object.
 
 On 14 December 2026 Lean 4.30.0 and leanchecker accepted 39 freshly
 built modules. Each proof starts only after both checks have passed for
-every import. The [offline archive reader](room.sh) compares
+every import. The [offline archive reader](room_archive.sh) compares
 the recorded proof inventory, regenerated Lean inputs and dependencies,
 rebuilds, boundary checks, Linux transcripts and paired measurements.
 It requires the retained archive. Use the commands below for a new build.
@@ -1369,7 +1413,7 @@ The fifth release is an opt-in change to the two maintenance paths. The
 [release check](goal_transitions/README.md) regenerates all four source files from
 the frozen original, validates the source and evidence inventories, then
 performs a native replay and locked build with an isolated cache. The
-[comparison](grouped.sh) can also be run offline on the retained
+[comparison](grouped_archive.sh) can also be run offline on the retained
 data. It does not execute any archived code.
 
 ### From Core to the accepted prefix
@@ -1493,6 +1537,10 @@ bash "$audit/room_verify.sh" --adapter --archive "$b" \
 sh "$audit/batch_adapter/test.sh"
 ```
 
+To read the linked batch, its frame, the adapter or the timed closure
+from an image, use [batch_image.sh](batch_image/README.md). It needs no
+Python and accepts readers that are already built.
+
 The grouped driver launches the image reader, LLVM observer and Lean
 tools. Makoto verifies the entry address and image digest, renders the
 guard and call, checks all ten dependency lines in order and rechecks
@@ -1558,7 +1606,7 @@ tree and then check changed projections against that local build.
 ```sh
 audit=formal/native/reconciliation
 v=target/services-02/7f2d9dfc-validation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 PYTHON=python3.12 bash "$audit/count_archive.sh" --archive "$v"
 PYTHON=python3.12 bash "$audit/count_archive.sh" --controls --archive "$v"
 bash "$audit/carry_run.sh" --variant count --archive "$v" --tools "$TOOLS" --output count-replay.json
@@ -1691,8 +1739,8 @@ has 1,796 proved obligations. [Native replay](goal_transitions/README.md) regene
 the prepared package, compares each proposition with count-first by ID,
 checks the release with the matching verifier and rebuilds with a fresh
 cache. All 1,799 locked files and the generated C and object agree.
-The relink has the same 16 sections and batch bytes with a different
-whole-image hash.
+The recorded relink had the same 16 sections and batch bytes with a
+different whole-image hash.
 
 The independent exercise checks a typed model of this particular release.
 [The typed reader](delta_rows/src/typed.mkt) checks the executable shape and types of all
@@ -2226,10 +2274,18 @@ executables or service as a whole.
 ### Independent execution and replay
 
 The [local probe](capture_probe.sh) compiles the exact generated C
-source, checks the object identity and builds a [Rust observer](capture_probe.rs)
-with the pinned toolchain. The [Makoto reference](capture_rows/src/model.mkt)
-supplies the source and compiler identities and independently generates
-the observer's expected stream. Its 576 edge cases include both receipt kinds,
+source, checks the object identity and links the
+[Makoto driver](../../../crates/makoto-cgen/benchmarks/reconciliation/README.md#reproduce-locally).
+The archived report came from a Rust observer that is retired. The
+report still names its digest and toolchain. A fresh run must reproduce
+50,033,644 of the 50,036,761 stream bytes. The rest are three lines on the
+physical layout of Rust receipts and 63 lists of Rust vector capacities.
+The driver parses them and makes no claim about them. A fresh run writes
+a [short record](measured_sources.sh) with the digests of the archived
+report, the driver sources, the kernel object and the stream. The
+[Makoto reference](capture_rows/src/model.mkt) supplies the source and
+compiler identities and independently generates the observer's expected
+stream. Its 576 edge cases include both receipt kinds,
 absent options, all assessment-coordinate mismatch combinations and
 64-bit boundaries. Five pass, and 72, 249 and 250 produce codes 1, 2
 and 3. The probe checks 61 growth checkpoints and all 50 million
@@ -2238,22 +2294,29 @@ class it tests zero-based indices 65,534, 65,535, 65,536 and 999,999.
 The local accepted counts are 65,534, 0, 1 and 16,974. Retrying from
 the refused row accepts zero and leaves the seven totals unchanged.
 
-The separate defect check calls the Rust self-check on payment 0 and
+The separate defect check applies the receipt rules to payment 0 and
 maintenance receipt 48. Each of the 26 edits is tested with all seven
 opening balances nonzero. The outcomes are 7 conservation errors, 9
 maintenance errors and 10 payment errors. A second attempt gives the
 same error and unchanged balances in each case. The account 8 and
 revision 2 controls each accept one otherwise valid payment.
 
-The standalone [fixture](capture_rows/test.sh) uses a current Kamotsu
-and `jq`. It checks the independent 50,036,761-byte stream, its
+The standalone [fixture](capture_rows/test.sh) and
+[measured-code test](measured_code/test.sh) use the self-hosted
+[reader build](receipt_build.sh), a C11 compiler and `jq`. The second
+test also uses `xxd`. Run `sh toolchain/bootstrap.sh --snapshot` from
+the repository root or set `MAKOTO_TOOLS` to an existing build.
+The first fixture checks the independent 50,036,761-byte stream, its
 24,944-byte report and all 33 report mutations. The bounded caller's
 reference reads the eight live columns directly from this model.
 The [projection reader](capture_rows/src/projection.mkt) verifies each
 of 16 batch lengths, all eight capacities per batch, the exact live
-column slices and each payload digest. The [probe reader](capture_rows/src/probe.mkt)
-checks the original five input digests and copies the checked bytes to
-a private build directory. The name in the retained CaptureRetail Lean
+column slices and each payload digest. An [independent packer](capture_rows/pack.mkt)
+constructs the batches from the physical columns. Changing the first
+live kind byte must fail. The [probe reader](capture_rows/src/probe.mkt)
+checks the original five input digests. With `--report` it reads the
+sources in place. With `--output` it copies the checked bytes to a private
+directory and compiles only `kernel.c`. The name in the retained CaptureRetail Lean
 comment refers to the historical observer host.
 The fixture exercises
 the reader with sample image metadata and one targeted word in the
@@ -2263,25 +2326,27 @@ all regenerated sources, five input files and the inherited objects.
 Set `v` to the extracted `7f2d9dfc-delta-capture`. The offline readers
 execute no retained programs. Use a trusted checkout. The fresh proof
 build needs Lean 4.30.0, `leanchecker` and LLVM. The fresh probe needs
-the pinned Apple ARM64 clang and rustc. Use new output paths.
+the pinned Apple ARM64 clang and the self-hosted toolchain. Use new output
+paths.
 
 ```sh
 audit=formal/native/reconciliation
 run="$v/stack/caller/arm/validation/delta-run"
 sh "$audit/capture_rows/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
+sh "$audit/archive_replay/test.sh"
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v" --controls
 bash "$audit/capture_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/capture_probe.sh" --run "$run" --output new-probe.json
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
 bash "$audit/lifetime_controls.sh" --stage capture --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
 ```
 
 The build checks 98 modules with 376 dependency reports. Every one
 of the earlier 239 proof files must match. The final comparison
-checks all 300 proof files and the fresh probe report byte for byte.
+checks all 300 proof files byte for byte and the record of the fresh probe.
 The final test command also runs Lean on [seven changed sources](proof_series/capture.json)
 and checks which proofs fail. Supply only a trusted local rebuild for
 these imports.
@@ -2354,23 +2419,27 @@ effects of the clock or other intervening calls, or timing independence.
 
 Set `v` to the extracted `7f2d9dfc-delta-seeded` directory. Use a trusted
 checkout and new output paths. Offline checks treat the archive as data.
-The fresh build needs Lean 4.30.0, `leanchecker` and LLVM. The interpreter
-uses a local Rust compiler with overflow checks enabled.
+The fresh proof build needs Lean 4.30.0, `leanchecker` and LLVM.
+For the seed, refill and push probes, first run
+`PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot` at the repository
+root. The [build script](receipt_build.sh) uses `target/toolchain` or the
+directory named by `MAKOTO_TOOLS`. It compiles only local Makoto sources
+with the seed and the system C11 compiler. The measured images supply data.
 
 ```sh
 audit=formal/native/reconciliation
 run="$v/capture/stack/caller/arm/validation/delta-run"
 sh "$audit/seed_words/test.sh"
 sh "$audit/measured_code/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v" --controls
 bash "$audit/capture_code.sh" --run "$run" --controls
 bash "$audit/seed_image.sh" --run "$run" --controls
 bash "$audit/seed_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/seed_probe.sh" --run "$run" --output new-seed.json
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
 bash "$audit/lifetime_controls.sh" --stage seed --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
 ```
 
@@ -2382,21 +2451,21 @@ import only the trusted local rebuild. They check that Lean rejects a changed wo
 lost state propagation, acceptance of unchecked constants and an
 incorrect claim that the first absent timestamp is zero.
 
-The standalone [test](seed_words/test.sh) uses a current Kamotsu,
-`jq`, 133 instruction words and six literals. It checks a 64-row sample
-from the pinned local Rust interpreter and regenerates the million-row
-report. It uses one word in the Lean template to test a source edit.
+The standalone [test](seed_words/test.sh) uses the self-hosted tools,
+`jq`, 133 instruction words and six literals. It checks the original
+64-row sample, runs the million-row trace and independently regenerates
+the archived report. It uses one word in the Lean template to test a source edit.
 The archive checks additionally require the measured executable, its
 identity and fixup checks, the full generated source and the inherited
 proof files.
 
-The [interpreter](seed_probe.rs) executes the extracted words in a
+The [interpreter](seed_probe.mkt) executes the extracted words in a
 separate model with synthetic starting bytes. The [Makoto reference](seed_words/src/model.mkt)
 independently computes expected bytes and states using ordinary remainders.
 The [host](seed_probe.sh) checks the measured image digest and extracts
 the [generator and constants](seed_words/spans.json) from its immutable
 text segment using the native image reader. For a fresh
-`--output`, compiles only the local interpreter. Makoto then
+`--output`, the host compiles the pinned interpreter. Makoto then
 checks all 160 million receipt bytes, including six million padding
 bytes, one million post-receipt states, instruction visits and the
 final 1,048 scratch bytes. It also changes 17 instructions or constants
@@ -2406,6 +2475,16 @@ the expected record without running the interpreter. The measured path
 took 60,340,253 modeled instructions and 3,020,062 draws for 800,218
 payments and 199,782 maintenance receipts, including 20,062 waivers.
 Native S0 replay and timing comparisons remain separate.
+
+The archived seed, refill and push reports retain their Rust source hashes.
+Fresh reports name the Makoto interpreter in `interpreter_sha256` and the
+push report also names refill in `generator_interpreter_sha256`. The
+[seed](seed_words/src/audit.mkt) and [refill](refill_words/src/audit.mkt)
+readers pin both complete encodings. They accept identical pinned bytes or
+an archived report followed by its specific Makoto replay. Reversing that
+pair, combining interpreter versions or changing any other byte fails.
+The [standalone tests](receipt_test.sh) compare the full outputs after
+substituting only the source hashes in a private copy of each fixture.
 
 ## Bounded receipt projection
 
@@ -2476,26 +2555,26 @@ for the proof mutation checks.
 audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 run="$v/seeded/capture/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage projection --archive "$v"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
-python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
+bash "$audit/boundary_probe.sh" --run "$run" --output fresh-observed
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
 bash "$audit/lifetime_controls.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v" \
-  --rebuilt fresh-projection --observed fresh-observation.json
+bash "$audit/lifetime_archive.sh" --stage projection --archive "$v" \
+  --rebuilt fresh-projection --observed fresh-observed
 ```
 
 The combined build checks 122 modules and 462 dependency reports.
 The qualification compares all 374 proof files, including 349 from
 the earlier generator. Five proof changes fail at the intended theorem.
-Six altered Rust callers give the predicted wrong answers or read counts.
 The fresh execution compares 50 million column bytes and 262 ledger
-cases, with 229 refusals retried. It checks allocation failure at each
-of eight reservations, a maximum-length caller rejected on its first
-row and the unchanged seven totals on the million-row run. Run the
+cases, with 229 refusals retried. The
+[driver test](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/test.sh)
+also runs six altered callers, which give the predicted wrong answers or
+read counts, and refuses each of the eight reservations. Run the
 [paired benchmark](../../../crates/makoto-cgen/benchmarks/reconciliation/projection.md#reproduction)
 separately for new timings. Native source replay still uses `carry_run.sh --variant delta`
 with the matching trusted tools and the validation directory above.
@@ -2579,8 +2658,8 @@ import or fixup metadata and ten change observation data or inventory.
 Four targeted Lean mutations break the release order, refusal branch,
 full-refusal check and producer sequence.
 
-The separate [instrumented process](boundary_alloc.rs) returns a null
-pointer on a chosen Rust request. Its
+The separate [instrumented process](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/observer.c)
+returns a null pointer on a chosen request of the bounded Makoto caller. An
 [independent calculator](boundary_words/src/allocation.mkt)
 predicts the exact request sizes, alignment, release counts, totals
 and read-ahead. The observer checks pointer identity and order before
@@ -2593,10 +2672,12 @@ do not measure allocator metadata or resident memory.
 ### Reproduction
 
 Set `v` to the extracted `7f2d9dfc-delta-boundary` directory. Use a
-trusted checkout, the pinned Apple ARM64 tools, Lean 4.30.0 with
+trusted checkout, the pinned Apple ARM64 clang, Lean 4.30.0 with
 `leanchecker`, LLVM and fresh output paths. The offline readers
 never run retained binaries. The proof build uses local sources and
-the new relink as data.
+the retained relink as data. The archived executable contains a retired
+Rust caller, so this checkout cannot link that image again. A fresh
+`boundary_probe.sh` run reproduces its observations with the Makoto caller.
 
 ```sh
 audit=formal/native/reconciliation
@@ -2608,21 +2689,20 @@ sh "$audit/boundary_bindings/test.sh"
 sh "$audit/bounded_words/test.sh"
 bash "$audit/boundary_image.sh" --image "$v/observed/project" --run "$base/delta-run"
 bash "$audit/boundary_image.sh" --image "$v/observed/project" --controls
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image "$v/observed/project" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
-The [native source preparer](projection_inputs/README.md) keeps the
-original checked Rust loop separate from the optimized variant. It
-also generates the eight reservation failures. The standalone
+The [source reader](projection_inputs/README.md) keeps the
+original checked loop separate from the optimized variant. The standalone
 `boundary_words/test.sh` reconstructs the 52 requests,
 the output bytes and the complete allocation report using the five
 build identities in the reservation fixture. To run only the fresh
@@ -2728,7 +2808,7 @@ the earlier array model.
 
 ### Independent replay
 
-The [interpreter](refill_probe.rs) executes the extracted instructions
+The [interpreter](refill_probe.mkt) executes the extracted instructions
 twice with different initial scratch bytes. A separate calculation
 using ordinary division predicts the state and each write. The check
 covers the full slot including untouched bytes, write footprint,
@@ -2740,9 +2820,9 @@ produce 800,218 payments and 199,782 maintenance receipts, including
 
 The [Makoto reader](refill_words/src/trace.mkt) checks visit counts,
 balances and scratch patterns in the interpreter's binary trace. It
-uses [ordered SHA-256 ranges](../../../std/sha256_ranges.spec.mkt) to
-hash each column across chunks without copying the column. The
-[archive reader](lifetime_archive.py) passes both earlier observations
+uses [streaming SHA-256](../../../std/sha256.spec.mkt) to hash each
+column across chunks without copying the column. The
+[archive reader](lifetime_archive.sh) passes both earlier observations
 to the [comparison](refill_words/src/audit.mkt). It matches every retail
 chunk and column digest with the compiled observation, and the state
 sequence, decisions and totals with the earlier seeded run. Physical
@@ -2766,7 +2846,7 @@ assessment field and waiver subtraction.
 ### Reproduction
 
 Use a trusted checkout on Apple ARM64. Set `v` to the extracted
-`7f2d9dfc-delta-refill` directory. Use the matching Rust, LLVM and
+`7f2d9dfc-delta-refill` directory. Use the matching Apple Clang, LLVM and
 Python 3.12 tools, Lean 4.30.0 binaries in `LEAN_BIN`, the frozen
 compiler and verifier in `TOOLS`, and fresh output paths. Treat all
 retained code and proof objects as data.
@@ -2774,31 +2854,34 @@ retained code and proof objects as data.
 ```sh
 audit=formal/native/reconciliation
 prior="$v/boundary"
+image="$prior/observed/project"
 base="$prior/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_image.sh" --image fresh-observed/project --controls
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_image.sh" --image "$image" --controls
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-replay.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed --replay fresh-replay.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
-The standalone script uses [extracted words](refill_words/machine.json),
-the pinned interpreter sources, two compressed Rust samples and the
-two recorded reports. It reuses the generator report's logical fields
-to exercise the comparison in isolation. The archive controls use the
-separate seeded and compiled observations and check both replay files.
-For a fresh run the Python adapter compiles the local Rust source and
-checks each interpreter refusal. Makoto reads a snapshot of the full
-452,322,028-byte trace and constructs the 18,235-byte canonical report.
+The [standalone script](refill_words/test.sh) needs the same self-hosted
+tools as the seed test. It uses [extracted words](refill_words/machine.json),
+two compressed historical samples and the two original reports. It checks
+the generator and push interpreters on all five input lengths and checks
+each predicted refusal. Makoto reads a snapshot of the 452,322,028-byte
+trace and constructs the 18,235-byte canonical report. The standalone
+comparison reuses the generator report's logical fields. The archive
+controls use the separate seeded and compiled observations and check both
+replay files. Rebuilding the bounded caller still requires the original
+toolchain.
 
 Nine modules add 35 checked dependency reports. The complete build
 compares 421 proof files, including 393 inherited files, for 137
@@ -2900,8 +2983,8 @@ earlier array calculation.
 
 ### Independent replay of the helper
 
-The [instruction interpreter](push_probe.rs) takes physical receipt
-slots from the [generator interpreter](refill_probe.rs). The
+The [instruction interpreter](push_probe.mkt) takes physical receipt
+slots from the [generator interpreter](refill_probe.mkt). The
 [Makoto reader](refill_words/src/push.mkt) compares state, decisions, totals and live
 column bytes with the earlier run, including the short last chunk.
 The [image checker](push_image.sh) predicts visit counts separately.
@@ -2936,7 +3019,7 @@ require the expected diagnostic at the edited theorem.
 ### Reproducing the bounded store qualification
 
 Use a trusted checkout on Apple ARM64. Set `v` to the extracted
-`7f2d9dfc-delta-push` directory. Use matching Rust, LLVM and Python
+`7f2d9dfc-delta-push` directory. Use matching Apple Clang, LLVM and Python
 3.12 tools, Lean 4.30.0 binaries in `LEAN_BIN`, the frozen compiler
 and verifier in `TOOLS`, and new output paths. Read archived files
 as data and rebuild proof objects locally.
@@ -2944,21 +3027,22 @@ as data and rebuild proof objects locally.
 ```sh
 audit=formal/native/reconciliation
 prior="$v/refill"
+image="$prior/boundary/observed/project"
 base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-generator.json --controls
-bash "$audit/push_image.sh" --image fresh-observed/project --controls
-bash "$audit/push_probe.sh" --image fresh-observed/project \
+bash "$audit/push_image.sh" --image "$image" --controls
+bash "$audit/push_probe.sh" --image "$image" \
   --output fresh-push.json --refill fresh-generator.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -3076,18 +3160,19 @@ stop at transfers to external handlers.
 
 ### Compiled observation
 
-The [ARM64 harness](bridge_probe.rs) uses a private 768-byte caller
-frame and synthetic alternating rows. All 352 calls enter the Rust
-adapter. It rejects 13 invalid ranges or shapes with code 7 before
-calling the kernel. The other 339 calls reach the Makoto object.
+The archived ARM64 harness used a private 768-byte caller
+frame and synthetic alternating rows. All 352 calls entered the measured
+Rust adapter. It rejected 13 invalid ranges or shapes with code 7 before
+calling the kernel. The other 339 calls reached the Makoto object. The
+[driver's observer](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/observer.c)
+repeats the same 352 cases with a 768-byte frame of its own.
 The [case generator](bridge_calls/src/model.mkt) predicts the complete
 input and output streams, including the returned ledger after each
 retry or split.
-The [launcher](bridge_probe.sh) checks all 57 observer words,
-77 adapter words and 354 kernel words before executing a fresh
-build. It resolves each BL before masking
-its displacement for comparisons between links. Text addresses
-may differ between links. The complete column storage is initialized
+The [launcher](bridge_probe.sh) checks the 77 adapter words and
+354 kernel words of the measured executable. It resolves each BL before
+masking its displacement. The report also keeps the digest of the 57
+archived observer words. The complete column storage is initialized
 for observation, including spare capacity. The harness reads the
 caller frame after return and avoids the dead callee frames.
 
@@ -3123,7 +3208,7 @@ The total number of accepted rows counts repeated and split tests.
 
 ### Reproducing the shared-memory qualification
 
-Use a trusted checkout on Apple ARM64, matching Rust, LLVM and
+Use a trusted checkout on Apple ARM64, matching Apple Clang, LLVM and
 Python 3.12, Lean 4.30.0 binaries in `LEAN_BIN` and the frozen
 release tools in `TOOLS`. Set `v` to the extracted
 `7f2d9dfc-delta-bridge` directory. Choose fresh output paths.
@@ -3132,22 +3217,23 @@ Treat the retained programs and proof objects as data.
 ```sh
 audit=formal/native/reconciliation
 prior="$v/push"
+image="$prior/refill/boundary/observed/project"
 base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/bridge_calls/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-generator.json --controls
-bash "$audit/push_probe.sh" --image fresh-observed/project \
+bash "$audit/push_probe.sh" --image "$image" \
   --output fresh-push.json --refill fresh-generator.json --controls
-bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_image.sh" --image "$image" --controls
 bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
@@ -3272,8 +3358,10 @@ words. This check compares all 1,024 traces and the summary and requires
 the expected diagnostics for 48 execution changes. The archive checks
 below also inspect the loader metadata, Lean literals and caller code.
 
-The [Rust observer](lifetime_probe.rs) has a different, 226-word
-destructor because it instruments deallocation. It checks actual
+The archived Rust observer had a different, 226-word
+destructor because it instrumented deallocation. The
+[driver's observer](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/observer.c)
+repeats its requests on the Makoto columns. It checks actual
 pointer identity, byte count, alignment and order for all 256
 masks with empty, full, mixed, cleared and refilled columns. In
 another 16 synthetic batch runs it arms the observer in the last
@@ -3287,11 +3375,13 @@ against the retained digests, with 36,741 event edits and 208 batch
 edits. The standalone `lifetime_events/test.sh` reproduces the exact
 request and response bytes from the original model. It also changes
 one release and updates its transcript digest to exercise the decoder's
-order check. Rebuild and run the Rust observer to check fresh execution.
+order check. Run `lifetime_probe.sh` with `--output` to check fresh
+execution of the Makoto columns. The instructions of the retired Rust
+destructor are checked only in the archived image.
 
 ### Reproducing the destruction checks
 
-Use trusted local audit sources and matching Apple ARM64 Rust,
+Use trusted local audit sources and matching Apple ARM64 Clang,
 LLVM and Python 3.12. Set `v` to the extracted
 `7f2d9dfc-delta-lifetime` directory, `LEAN_BIN` to the Lean 4.30.0
 binary directory and `TOOLS` to the frozen native release tools.
@@ -3302,24 +3392,25 @@ images and proof objects as data. The rebuild runs Lean and
 ```sh
 audit=formal/native/reconciliation
 prior="$v/bridge"
+image="$prior/push/refill/boundary/observed/project"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
+bash "$audit/lifetime_archive.sh" --archive "$v"
 sh "$audit/lifetime_events/test.sh"
 bash "$audit/lifetime_probe.sh" --archive "$v"
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-generator.json --controls
-bash "$audit/push_probe.sh" --image fresh-observed/project \
+bash "$audit/push_probe.sh" --image "$image" \
   --output fresh-push.json --refill fresh-generator.json --controls
-bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_image.sh" --image "$image" --controls
 bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
-bash "$audit/lifetime_image.sh" --image fresh-observed/project --controls
+bash "$audit/lifetime_image.sh" --image "$image" --controls
 bash "$audit/lifetime_probe.sh" --run "$base/delta-run" --output fresh-drops.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/lifetime_archive.py" --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json --drops fresh-drops.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
@@ -3452,8 +3543,8 @@ bash "$audit/reservation_replay.sh" --observed "$obs" --controls \
 bash "$audit/reservation_replay.sh" --observed "$obs" --tests
 ```
 
-Add `--fresh fresh-observed` to the replay command for the
-[relinked comparison](#reproducing-the-destruction-checks). It
+Add `--fresh DIR` to the replay command to compare a second retained
+relink. It
 checks the same instruction ranges in both images and identical
 allocation reports. Image hashes can differ outside those ranges.
 The separate compiled probe uses variable widths. At equal
@@ -3561,8 +3652,8 @@ sources as text and compares their word lists and addresses with the
 seven pinned reservation ranges. It exercises the image and report
 controls. The archive commands additionally check the actual linked
 image, the lifetime proof inventory and the host's rebuild guards.
-Use new output paths. For a fresh relink, replace the `obs` assignment
-below with `obs=fresh-observed`.
+Use new output paths. For a second retained relink, change the `obs`
+assignment below.
 
 ```sh
 audit=formal/native/reconciliation

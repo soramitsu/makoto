@@ -1,0 +1,82 @@
+use ml_error::Error;
+use ml_series_local::Local;
+use ml_series_parted::Parted;
+
+/// Decomposition by local regression, after STL (Cleveland, Cleveland, McRae and Terpenning, 1990).
+///
+/// One pass, beginning with a trend of 0:
+/// 1. The series less the trend is cut into one series for each place of the period. Each is smoothed
+///    as `season` says, at all its places and one more at both ends.
+/// 2. The result goes through moving averages of `period`, `period` and 3 steps and a local fit
+///    `filter`. What comes out is slow and does not belong to the season, so it is subtracted.
+/// 3. The series less the season is smoothed with `trend`, which gives the new trend.
+///
+/// After `inner` passes a robust round gives each value the weight `(1 - (r / (h m))^2)^2`, for its
+/// rest `r`, the median `m` of all absolute rests and `reach` as `h`, or 0 if `r` is beyond `h m`. The
+/// weights count in the fits of the steps 1 and 3 of the next `inner` passes.
+///
+/// Differences from the publication:
+/// - Fits are made at every step. The published program may skip steps and interpolate.
+/// - A gap is allowed. It has no weight, and a fit uses the nearest places that have a value.
+/// - Where all values near a place have the weight 0, the fit there leaves the weights aside.
+/// - Weights are computed as written, without setting those near 0 and 1 to 0 and 1.
+/// - `Season::Fixed` takes weighted means over all periods in the step 1.
+/// - A rest of at most 2^-40 of the largest magnitude in the series, or in its logarithms, counts as
+///   0 in a robust round and gives the weight 1, so that a perfect fit does not weigh by rounding.
+/// - The number of rounds is fixed, and there is no test for convergence.
+
+#[derive(Copy)]
+pub enum Season {
+    /// The same figure in every period.
+    Fixed,
+    /// The figure changes slowly, by lines fitted over this many periods, a number from 3 on. At
+    /// least 7 is advised, since a small one takes noise for season.
+    Span(usize),
+}
+
+#[derive(Copy)]
+pub struct Options {
+    pub season: Season,
+    pub trend: Local,
+    pub filter: Local,
+    /// From 1 on.
+    pub inner: usize,
+    /// The number of robust rounds after the first fit.
+    pub robust: usize,
+    /// How many median absolute rests away a value has no weight any more: 6 in the publication.
+    pub reach: f64,
+    /// Take logarithms first and give the parts as factors.
+    pub product: bool,
+}
+
+/// The choices of the publication: lines for the trend over the smallest odd number of steps from
+/// `1.5 period / (1 - 1.5 / span)` on, where `Fixed` counts as an endless span, lines for the filter
+/// over the smallest odd number from `period` on, and either 2 inner passes without robust rounds or
+/// 1 inner pass with 15 robust rounds.
+pub fn advised(period: usize, season: Season, robust: bool) -> Options;
+
+/// The trend and the season are given at every step, also in gaps, where the rest is a NaN.
+/// One pass takes O(n span) steps for the spans of the trend and of the filter.
+///
+/// `Error::Domain` for a period below 2, fewer than two full periods, a place of the period without
+/// a value, an infinity, a span of 0, a seasonal span below 3, no inner pass, a
+/// `reach` that is not above 0, or with `product` a
+/// value that is not positive.
+pub fn stl(xs: &[f64], period: usize, o: Options) -> Result<Parted, Error>
+    uses alloc;
+
+/// Several seasons at once, such as a day and a week of hourly values. Each period in turn is taken
+/// from the series less all other seasons by `stl` with the advised choices, and this is repeated
+/// `rounds` times, 2 being usual. The trend, the rest and the weights are those of the last period.
+///
+/// List the periods from the shortest to the longest: a season that is a multiple of another one also
+/// contains it, and what both could explain goes to the one that comes first. `Error::Domain` for no
+/// period, for periods that do not increase, for no round, and as for `stl`.
+pub fn several(
+    xs: &[f64],
+    periods: &[usize],
+    season: Season,
+    robust: bool,
+    rounds: usize,
+) -> Result<Parted, Error>
+    uses alloc;

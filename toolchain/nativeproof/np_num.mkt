@@ -1,0 +1,192 @@
+// Checked 128-bit integers. The rules read a numeral of a goal only when it
+// fits i128, and an operation that leaves this range has no result.
+use ob_term::INT;
+use ob_term::NAT;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::name;
+
+pub const MIN: i128 = -170141183460469231731687303715884105728;
+pub const MAX: i128 = 170141183460469231731687303715884105727;
+
+#[derive(Copy)]
+pub struct Num { pub good: bool, pub v: i128 }
+
+pub fn some(v: i128) -> Num { Num { good: true, v: v } }
+pub fn none() -> Num { Num { good: false, v: 0 } }
+
+pub fn add(a: i128, b: i128) -> Num {
+    let r = a +% b;
+    if (a >= 0) == (b >= 0) && (r >= 0) != (a >= 0) { return none(); }
+    some(r)
+}
+pub fn sub(a: i128, b: i128) -> Num {
+    let r = a -% b;
+    if (a >= 0) != (b >= 0) && (r >= 0) != (a >= 0) { return none(); }
+    some(r)
+}
+pub fn magnitude(a: i128) -> u128 { if a < 0 { 0u128 -% (a as% u128) } else { a as% u128 } }
+pub fn signed(negative: bool, m: u128) -> Num {
+    let edge = 170141183460469231731687303715884105728u128;
+    if negative {
+        if m > edge { return none(); }
+        return some((0u128 -% m) as% i128);
+    }
+    if m >= edge { return none(); }
+    some(m as% i128)
+}
+pub fn mul(a: i128, b: i128) -> Num {
+    if a == 0 || b == 0 { return some(0); }
+    let x = magnitude(a);
+    let y = magnitude(b);
+    if x > 340282366920938463463374607431768211455u128/y { return none(); }
+    signed((a < 0) != (b < 0),x*y)
+}
+pub fn neg(a: i128) -> Num { sub(0,a) }
+
+// Euclidean quotient and remainder. The divisor is not zero.
+pub fn div(a: i128, b: i128) -> Num {
+    let x = magnitude(a);
+    let y = magnitude(b);
+    let mut q = x/y;
+    if a < 0 && x % y != 0 { q += 1; }
+    signed((a < 0) != (b < 0),q)
+}
+pub fn rem(a: i128, b: i128) -> i128 {
+    let y = magnitude(b);
+    let r = magnitude(a) % y;
+    if a < 0 && r != 0 { return (y-r) as% i128; }
+    r as% i128
+}
+
+pub fn low(a: i128) -> u64 { a as% u64 }
+pub fn high(a: i128) -> u64 { ((a as% u128) >> 64) as% u64 }
+pub fn join(low: u64, high: u64) -> i128 { (((high as u128) << 64) | (low as u128)) as% i128 }
+
+// The value of a numeral, when it fits.
+pub fn text_value(s: &[u8]) -> Num {
+    let negative = s.len() > 0 && s[0] == 45;
+    let from = if negative { 1usize } else { 0usize };
+    if s.len() == from || s.len()-from > 39 { return none(); }
+    let mut m = 0u128;
+    for i in from..s.len() {
+        if s[i] < 48 || s[i] > 57 { return none(); }
+        let digit = (s[i]-48) as u128;
+        if m > (340282366920938463463374607431768211455u128-digit)/10 { return none(); }
+        m = m*10+digit;
+    }
+    signed(negative,m)
+}
+pub fn value(t: &Terms, a: u64) -> Num {
+    let k = kind(&t,a);
+    if k != INT && k != NAT { return none(); }
+    let id = arg(&t,a,0) as usize;
+    text_value(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]])
+}
+pub fn int_value(t: &Terms, a: u64) -> Num {
+    if kind(&t,a) != INT { return none(); }
+    value(&t,a)
+}
+// Whether `a` is the integer numeral `v`.
+// Whether one numeral is less than another. Numerals of any size are written
+// in their shortest form.
+fn less_text(p: &image::Image, a: u64, b: u64) -> bool {
+    let i = p.starts[a as usize];
+    let j = p.starts[b as usize];
+    let n = p.starts[(a as usize)+1]-i;
+    let m = p.starts[(b as usize)+1]-j;
+    if n == 0 || m == 0 { return false; }
+    let negative = p.bytes[i] == 45;
+    let other = p.bytes[j] == 45;
+    if negative != other { return negative; }
+    if n != m { return (n < m) != negative; }
+    for k in 0usize..n {
+        let x = p.bytes[i+k];
+        let y = p.bytes[j+k];
+        if x != y { return (x < y) != negative; }
+    }
+    false
+}
+pub fn less(t: &Terms, a: u64, b: u64) -> bool { less_text(&t.names,arg(&t,a,0),arg(&t,b,0)) }
+// Whether an integer numeral of any size is below zero.
+pub fn is_negative(t: &Terms, a: u64) -> bool { t.names.bytes[t.names.starts[arg(&t,a,0) as usize] as usize] == 45 }
+pub fn is_int(t: &Terms, a: u64, v: i128) -> bool {
+    let n = int_value(&t,a);
+    n.good && n.v == v
+}
+
+fn digits(v: i128, t: &mut Terms) -> u64 uses alloc {
+    let mut buffer = [48u8;40];
+    let mut at = 40usize;
+    let mut m = magnitude(v);
+    if m == 0 { at = 39; }
+    while m > 0 {
+        at -= 1;
+        buffer[at] = 48 + (m % 10) as u8;
+        m /= 10;
+    }
+    if v < 0 { at -= 1; buffer[at] = 45; }
+    name(&buffer[at..40],&mut t)
+}
+pub fn lit(v: i128, t: &mut Terms) -> u64 uses alloc {
+    let id = digits(v,&mut t);
+    mk1(INT,id,&mut t)
+}
+
+fn nth(i: usize) -> i128 {
+    if i == 0 { return -18446744073709551616; }
+    if i == 1 { return -18446744073709551615; }
+    if i == 2 { return -1; }
+    if i == 3 { return 18446744073709551615; }
+    18446744073709551616
+}
+fn cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    assert !add(MAX,1).good && !add(MIN,-1).good && add(MAX,MIN).v == -1;
+    assert !sub(MIN,1).good && !sub(0,MIN).good && sub(-1,MIN).v == MAX;
+    assert !mul(MIN,-1).good && mul(MIN,1).v == MIN && mul(-3,5).v == -15 && !mul(MAX,2).good;
+    assert mul(9223372036854775808,-18446744073709551616).v == MIN;
+    assert !mul(9223372036854775808,18446744073709551616).good;
+    // The same values as i128::div_euclid and rem_euclid.
+    assert div(-7,3).v == -3 && rem(-7,3) == 2 && div(7,-3).v == -2 && rem(7,-3) == 1;
+    assert div(-7,-3).v == 3 && rem(-7,-3) == 2 && div(-6,3).v == -2 && rem(-6,3) == 0;
+    assert !div(MIN,-1).good && div(MIN,1).v == MIN && rem(MIN,MIN) == 0;
+    assert join(low(-5),high(-5)) == -5 && join(low(MIN),high(MIN)) == MIN;
+    // The two words of a number: their edges, the sign and the carry.
+    let all = 18446744073709551615u64;
+    let edge = 18446744073709551616i128;
+    assert low(MIN) == 0 && high(MIN) == 9223372036854775808 && join(0,9223372036854775808) == MIN;
+    assert low(MAX) == all && high(MAX) == 9223372036854775807 && join(all,9223372036854775807) == MAX;
+    assert low(-1) == all && high(-1) == all && join(all,all) == -1 && join(0,all) == -edge;
+    assert low(edge) == 0 && high(edge) == 1 && join(0,1) == edge && join(all,0) == edge-1;
+    assert add(edge-1,1).v == edge && sub(edge,1).v == edge-1 && add(-edge,1).v == 1-edge && sub(-1,edge-1).v == -edge;
+    assert mul(4294967296,4294967296).v == edge && mul(-4294967296,4294967296).v == -edge;
+    assert !mul(edge-1,edge-1).good && mul(edge-1,9223372036854775807).v == join(9223372036854775809,9223372036854775806);
+    assert div(edge,2).v == 9223372036854775808 && div(MIN,2).v == -85070591730234615865843651857942052864;
+    assert div(MIN,edge).v == -9223372036854775808 && rem(MAX,edge) == edge-1 && rem(-1,edge) == edge-1;
+    assert neg(MAX).v == MIN+1 && !neg(MIN).good && magnitude(MIN) == 170141183460469231731687303715884105728u128;
+    for i in 0usize..5 {
+        // Numerals in rising order.
+        let v = nth(i);
+        for j in 0usize..5 {
+            let x = lit(v,&mut t);
+            let y = lit(nth(j),&mut t);
+            assert less(&t,x,y) == (i < j);
+        }
+    }
+    let a = lit(MIN,&mut t);
+    assert is_int(&t,a,MIN);
+    let b = lit(0,&mut t);
+    assert is_int(&t,b,0) && !is_int(&t,b,1);
+    let zero = ob_term::num(0,&mut t);
+    assert zero == b;
+    assert !text_value(b"170141183460469231731687303715884105728").good;
+    assert text_value(b"-170141183460469231731687303715884105728").v == MIN;
+    assert !text_value(b"-170141183460469231731687303715884105729").good && !text_value(b"-").good;
+    assert !text_value(b"999999999999999999999999999999999999999").good;
+    Some(())
+}
+#[test]
+fn number_test() uses alloc { match cases() { Some(_) => {}, None => { assert false; }, } }

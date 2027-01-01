@@ -1,0 +1,589 @@
+use learn_failure::{hushed, made, put};
+use ml_vec::pop;
+
+pub fn spot(place: usize) -> [i64; 2] {
+    let y: usize = place / 256;
+    [(place % 256) as i64, (y % 65536) as i64]
+}
+
+impl Phase {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Phase::Cover => out.text("cover"),
+            Phase::Split => out.text("split"),
+            Phase::Boundary => out.text("boundary"),
+            Phase::Fit => out.text("fit"),
+        }
+    }
+}
+
+fn power(n: u128, degree: u32) -> u128 {
+    let s: u128 = n *% n;
+    if degree == 2 { s } else if degree == 4 { s *% s } else { s *% s *% s }
+}
+
+/// The greatest score within each tick. With at most 2048 ticks nothing here exceeds 2^66.
+fn levels(bounds: &mut [i64], degree: u32, scale: u128) {
+    let unit: u128 = power(scale, degree);
+    if unit == 0 {
+        return;
+    }
+    for t in 0..bounds.len() {
+        bounds[t] = (power(t as u128, degree) / unit) as% i64;
+    }
+}
+
+/// The number of leading entries of `bounds` below `z`.
+fn tick(bounds: &[i64], z: i64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = bounds.len();
+    while lo < hi
+        invariant hi <= bounds.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if bounds[mid] < z {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The number of offsets from -128 to 128 along both sides.
+const CELLS: usize = 66049;
+
+/// The offset in cell `i * 257 + j` is `[i - 128, j - 128]`.
+fn ticks(bounds: &[i64], degree: u32, out: &mut [usize])
+    requires out.len() == 66049
+{
+    let origin = Axis { center: [128, 128], degree: degree };
+    for i in 0..257usize {
+        for j in 0..257usize {
+            out[i * 257 + j] = tick(&bounds, origin.score([i as i64, j as i64]));
+        }
+    }
+}
+
+/// Count the cells of each tick. The center has tick 0 and stays out, as do cells beyond the
+/// last tick.
+fn tally(ticks: &[usize], counts: &mut [usize]) {
+    for c in 0..ticks.len() {
+        let t: usize = ticks[c];
+        if t > 0 && t < counts.len() {
+            counts[t] = counts[t] +% 1;
+        }
+    }
+}
+
+fn accumulate(counts: &mut [usize]) {
+    let mut total: usize = 0;
+    for t in 0..counts.len() {
+        total = total +% counts[t];
+        counts[t] = total;
+    }
+}
+
+/// `starts[t] = ends[t - 1]`.
+fn shifted(ends: &[usize], starts: &mut [usize])
+    requires ends.len() == starts.len()
+{
+    for t in 0..ends.len() {
+        starts[t] = if t > 0 { ends[t - 1] } else { 0 };
+    }
+}
+
+/// Write each offset to the next free position of its tick.
+fn scatter(ticks: &[usize], starts: &mut [usize], out: &mut [[i16; 2]])
+    requires ticks.len() == 66049
+{
+    for i in 0..257usize {
+        for j in 0..257usize {
+            let t: usize = ticks[i * 257 + j];
+            if t > 0 && t < starts.len() {
+                let at: usize = starts[t];
+                if at < out.len() {
+                    out[at] = [(i as i16) - 128, (j as i16) - 128];
+                    starts[t] = at + 1;
+                }
+            }
+        }
+    }
+}
+
+fn lattice(degree: u32, scale: usize) -> Result<Lattice, Failure>
+    uses alloc
+    requires scale == 4 || scale == 16
+{
+    let size: usize = 128 * scale + 1;
+    let mut bounds = made(size, 0i64)?;
+    levels(&mut bounds, degree, scale as u128);
+    let mut cells = made(CELLS, 0usize)?;
+    ticks(&bounds, degree, &mut cells);
+    let mut ends = made(size, 0usize)?;
+    tally(&cells, &mut ends);
+    accumulate(&mut ends);
+    let mut starts = made(ends.len(), 0usize)?;
+    shifted(&ends, &mut starts);
+    let zero: [i16; 2] = [0, 0];
+    let mut offsets = made(last(&ends), zero)?;
+    scatter(&cells, &mut starts, &mut offsets);
+    Ok(Lattice { degree: degree, bounds: bounds, ends: ends, offsets: offsets })
+}
+
+fn last(v: &[usize]) -> usize {
+    if v.len() == 0 { 0 } else { v[v.len() - 1] }
+}
+
+fn slot(degree: u32) -> usize {
+    if degree == 2 { 0 } else if degree == 4 { 1 } else { 2 }
+}
+
+impl Band {
+    fn holds(&self, z: i64) -> bool {
+        self.lo < z && z <= self.hi
+    }
+
+    /// The class that this band expects at a point, for classes 0 and 1.
+    fn at(&self, p: [i64; 2]) -> usize {
+        if self.holds(self.axis.score(p)) {
+            return self.label;
+        }
+        if self.label == 0 { 1 } else { 0 }
+    }
+}
+
+// Accumulate only the thin band. The exterior contributes a uniform
+// offset when the label on the band is the first observed class.
+fn spread(votes: &mut [i32], center: [i64; 2], offsets: &[[i16; 2]], step: i32)
+    requires votes.len() == 65536
+{
+    for k in 0..offsets.len() {
+        let x: i64 = center[0] +% (offsets[k][0] as i64);
+        let y: i64 = center[1] +% (offsets[k][1] as i64);
+        if x >= 0 && x < 256 && y >= 0 && y < 256 {
+            let place: usize = (x + 256 * y) as usize;
+            votes[place] = votes[place] +% step;
+        }
+    }
+}
+
+/// Add `weight` votes of one band.
+fn cast(votes: &mut [i32], grid: &Lattice, b: Band, weight: i32)
+    requires votes.len() == 65536
+{
+    if b.from <= b.to && b.to <= grid.offsets.len() {
+        let step: i32 = if b.label == 0 { 0i32 -% weight } else { weight };
+        spread(&mut votes, b.axis.center, &grid.offsets[b.from..b.to], step);
+    }
+}
+
+/// The points of one class.
+fn members(points: &[Reading], label: usize, equal: bool) -> Result<Vec<[i64; 2]>, Failure>
+    uses alloc
+{
+    let mut out: Vec<[i64; 2]> = vec_new();
+    for i in 0..points.len() {
+        if (points[i].class == label) == equal {
+            put(&mut out, points[i].at)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The part of the scores that a band must hold, `(low, high]`, and where it may reach.
+#[derive(Copy)]
+struct Reach {
+    low: i64,
+    high: i64,
+    smallest: i64,
+    largest: i64,
+}
+
+/// Widen the occupied interval by the scores of the points after the first. `None` when one
+/// lies out of reach. A new inside score can only enlarge the needed range.
+fn occupied(axis: Axis, inside: &[[i64; 2]], start: Reach) -> Option<Reach> {
+    let mut r = start;
+    for i in 0..inside.len() {
+        if i > 0 {
+            let z: i64 = axis.score(inside[i]);
+            if z <= r.smallest || z > r.largest {
+                return None;
+            }
+            if z -% 1 < r.low {
+                r.low = z -% 1;
+            }
+            if z > r.high {
+                r.high = z;
+            }
+        }
+    }
+    Some(r)
+}
+
+fn touched(b: Band, outside: &[[i64; 2]]) -> bool {
+    for i in 0..outside.len() {
+        if b.holds(b.axis.score(outside[i])) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The band of ticks `t - width..t` around `axis`, when it agrees with the readings.
+fn fitting(
+    grid: &Lattice,
+    axis: Axis,
+    label: usize,
+    t: usize,
+    width: usize,
+    need: Reach,
+    inside: usize,
+    outside: &[[i64; 2]],
+) -> Option<Band> {
+    if width > t || t >= grid.bounds.len() || t >= grid.ends.len() {
+        return None;
+    }
+    let lo: i64 = grid.bounds[t - width];
+    let hi: i64 = grid.bounds[t];
+    if lo > need.low || hi < need.high {
+        return None;
+    }
+    let from: usize = grid.ends[t - width];
+    let to: usize = grid.ends[t];
+    if from > to {
+        return None;
+    }
+    if inside > to - from {
+        return None;
+    }
+    let b = Band { axis: axis, lo: lo, hi: hi, label: label, from: from, to: to };
+    if touched(b, &outside) {
+        return None;
+    }
+    Some(b)
+}
+
+/// Add every band of one center whose tick `k` holds the first inside point. A ring of width
+/// `w` can then end only at the ticks `k..k + w`.
+fn enlist(
+    live: &mut Vec<Band>,
+    votes: &mut [i32],
+    grid: &Lattice,
+    axis: Axis,
+    label: usize,
+    k: usize,
+    scale: usize,
+    inside: &[[i64; 2]],
+    outside: &[[i64; 2]],
+) -> Result<(), Failure>
+    uses alloc
+    requires votes.len() == 65536
+    requires scale == 4 || scale == 16
+{
+    let size: usize = grid.bounds.len();
+    if k == 0 || k >= size || size > 65536 {
+        return Ok(());
+    }
+    let half: usize = scale / 2;
+    let top: usize = if k + half - 1 < size { k + half - 1 } else { size - 1 };
+    let start = Reach {
+        low: grid.bounds[k - 1],
+        high: grid.bounds[k],
+        smallest: grid.bounds[if k > half { k - half } else { 0 }],
+        largest: grid.bounds[top],
+    };
+    let need = match occupied(axis, &inside, start) {
+        Some(r) => r,
+        None => {
+            return Ok(());
+        }
+    };
+    for w in 0..2usize
+        invariant votes.len() == 65536
+    {
+        let width: usize = if w == 0 { scale / 4 } else { half };
+        for more in 0..width
+            invariant votes.len() == 65536
+        {
+            let t: usize = k + more;
+            if t < size {
+                match fitting(&grid, axis, label, t, width, need, inside.len(), &outside) {
+                    Some(b) => {
+                        cast(&mut votes, &grid, b, 1);
+                        put(&mut live, b)?;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add every band of one lattice through the first inside point. Its centers are enumerated by
+/// reflection.
+fn sweep(
+    live: &mut Vec<Band>,
+    votes: &mut [i32],
+    grid: &Lattice,
+    label: usize,
+    scale: usize,
+    inside: &[[i64; 2]],
+    outside: &[[i64; 2]],
+) -> Result<(), Failure>
+    uses alloc
+    requires votes.len() == 65536
+    requires scale == 4 || scale == 16
+{
+    if inside.len() == 0 {
+        return Ok(());
+    }
+    let anchor: [i64; 2] = inside[0];
+    let mut k: usize = 0;
+    for i in 0..grid.offsets.len()
+        invariant votes.len() == 65536
+        invariant k <= grid.ends.len()
+    {
+        // The offsets come in the order of their ticks.
+        while k < grid.ends.len() && past(&grid.ends, k, i)
+            invariant k <= grid.ends.len()
+            decreases grid.ends.len() - k
+        {
+            k = k + 1;
+        }
+        let h: i64 = anchor[0] -% (grid.offsets[i][0] as i64);
+        let v: i64 = anchor[1] -% (grid.offsets[i][1] as i64);
+        if h >= 0 && h < 256 && v >= 0 && v < 256 {
+            let axis = Axis { center: [h, v], degree: grid.degree };
+            enlist(&mut live, &mut votes, &grid, axis, label, k, scale, &inside, &outside)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether tick `k` ends at or before offset `i`.
+fn past(ends: &[usize], k: usize, i: usize) -> bool {
+    k < ends.len() && ends[k] <= i
+}
+
+/// Move the bands that expect `label` at `p` to the front, and take the votes of the others
+/// back. Returns how many stay, and how many of the others have the first class inside.
+fn sift(live: &mut [Band], votes: &mut [i32], grids: &[Lattice], p: [i64; 2], label: usize) -> (
+    usize,
+    i64,
+)
+    requires votes.len() == 65536
+    ensures result.0 <= live.len()
+{
+    let mut kept: usize = 0;
+    let mut gone: i64 = 0;
+    for i in 0..live.len()
+        invariant kept <= i
+        invariant votes.len() == 65536
+    {
+        let b = live[i];
+        if b.at(p) == label {
+            live[kept] = b;
+            kept = kept + 1;
+        } else {
+            let g: usize = slot(b.axis.degree);
+            if g < grids.len() {
+                cast(&mut votes, &grids[g], b, -1);
+            }
+            if b.label == 0 {
+                gone = gone +% 1;
+            }
+        }
+    }
+    (kept, gone)
+}
+
+/// The number of bands on which the first class lies.
+fn inverted(live: &[Band]) -> i64 {
+    let mut n: i64 = 0;
+    for i in 0..live.len() {
+        if live[i].label == 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// How far a score is from an end of a band, on one side of it.
+#[derive(Copy)]
+struct Edge {
+    gap: i64,
+    fresh: bool,
+    place: usize,
+}
+
+/// Whether `a` comes before `b`: the smaller gap, then a place with a reading, then the lower
+/// place.
+fn nearer(a: Edge, b: Edge) -> bool {
+    if a.gap != b.gap {
+        return a.gap < b.gap;
+    }
+    if a.fresh != b.fresh {
+        return b.fresh;
+    }
+    a.place < b.place
+}
+
+/// The place closest to the end `t` of a band, among the scores at most `t` or above it.
+fn edge(axis: Axis, t: i64, above: bool, seen: &[bool]) -> Edge
+    requires seen.len() == 65536
+    ensures result.place < 65536
+{
+    let mut best = Edge { gap: i64::MAX, fresh: !seen[0], place: 0 };
+    for i in 0..65536usize
+        invariant best.place < 65536
+    {
+        let z: i64 = axis.score(spot(i));
+        if (z > t) == above {
+            let d: i64 = z -% t;
+            let own = Edge { gap: if d < 0 { 0i64 -% d } else { d }, fresh: !seen[i], place: i };
+            if nearer(own, best) {
+                best = own;
+            }
+        }
+    }
+    best
+}
+
+fn counted(n: i64) -> usize {
+    if n < 0 { 0 } else { n as usize }
+}
+
+/// The place without a reading where the smaller camp of bands is largest.
+fn balanced(votes: &[i32], seen: &[bool], outside: i64, bands: i64) -> Option<usize>
+    requires votes.len() == 65536 && seen.len() == 65536
+    ensures match result {
+        Some(i) => i < 65536,
+        None => true,
+    }
+{
+    let mut best: i64 = 0;
+    let mut pick: Option<usize> = None;
+    for i in 0..65536usize
+        invariant match pick {
+            Some(k) => k < 65536,
+            None => true,
+        }
+    {
+        let yes: i64 = outside +% (votes[i] as i64);
+        let no: i64 = bands -% yes;
+        let balance: i64 = if yes < no { yes } else { no };
+        if balance > best && !seen[i] {
+            best = balance;
+            pick = Some(i);
+        }
+    }
+    pick
+}
+
+impl Bank {
+    pub fn empty() -> Bank {
+        Bank { live: vec_new(), votes: vec_new(), outside: 0, scale: 0, grids: vec_new() }
+    }
+
+    pub fn new(scale: usize, points: &[Reading]) -> Result<Bank, Failure> {
+        if points.len() == 0 {
+            return Ok(Bank::empty());
+        }
+        let own: usize = if scale == 4 { 4 } else { 16 };
+        match filled(own, &points) {
+            Ok(b) => Ok(b),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+
+    pub fn update(&mut self, place: usize, label: usize) {
+        if self.votes.len() != 65536 {
+            return;
+        }
+        let parted = sift(&mut self.live, &mut self.votes, &self.grids, spot(place), label);
+        let (kept, gone) = parted;
+        self.outside = self.outside -% gone;
+        while self.live.len() > kept
+            invariant self.scale == old(self).scale
+            decreases self.live.len()
+        {
+            pop(&mut self.live);
+        }
+    }
+}
+
+fn query(votes: &[i32], outside: i64, place: usize, kind: Phase) -> Query
+    ensures result.place == place
+{
+    let own: i64 = if place < votes.len() { votes[place] as i64 } else { 0 };
+    Query { place: place, kind: kind, votes: counted(outside +% own) }
+}
+
+pub fn wanted(live: &[Band], votes: &[i32], outside: i64, seen: &[bool]) -> Option<Query> {
+    if live.len() == 0 || votes.len() != 65536 || seen.len() != 65536 {
+        return None;
+    }
+    let bands: i64 = (live.len() as u64) as% i64;
+    match balanced(&votes, &seen, outside, bands) {
+        Some(i) => {
+            return Some(query(&votes, outside, i, Phase::Split));
+        }
+        None => {}
+    }
+    // All remaining templates predict the same grid. Pin the two
+    // inclusive cutoffs and their next attainable scores with real
+    // queries before asking the unrestricted radial models to agree.
+    let b = live[0];
+    for side in 0..4usize {
+        let t: i64 = if side < 2 { b.lo } else { b.hi };
+        let e = edge(b.axis, t, side % 2 == 1, &seen);
+        if e.gap < i64::MAX && !seen[e.place] {
+            return Some(query(&votes, outside, e.place, Phase::Boundary));
+        }
+    }
+    None
+}
+
+fn filled(scale: usize, points: &[Reading]) -> Result<Bank, Failure>
+    uses alloc
+    requires scale == 4 || scale == 16
+{
+    let mut grids: Vec<Lattice> = vec_new();
+    for k in 0..3u32 {
+        put(&mut grids, lattice(2 * k + 2, scale)?)?;
+    }
+    let mut live: Vec<Band> = vec_new();
+    let mut votes = made(65536, 0i32)?;
+    // Use both orientations. A different reading could be the first
+    // exterior point after starting inside a band.
+    gather(&mut live, &mut votes, &grids, 1, scale, &points)?;
+    gather(&mut live, &mut votes, &grids, 0, scale, &points)?;
+    let outside = inverted(&live);
+    Ok(Bank { live: live, votes: votes, outside: outside, scale: scale, grids: grids })
+}
+
+/// Add every band whose inside has the class `label`.
+fn gather(
+    live: &mut Vec<Band>,
+    votes: &mut [i32],
+    grids: &[Lattice],
+    label: usize,
+    scale: usize,
+    points: &[Reading],
+) -> Result<(), Failure>
+    uses alloc
+    requires votes.len() == 65536
+    requires scale == 4 || scale == 16
+{
+    let inside = members(&points, label, true)?;
+    let outside = members(&points, label, false)?;
+    for g in 0..grids.len()
+        invariant votes.len() == 65536
+    {
+        sweep(&mut live, &mut votes, &grids[g], label, scale, &inside, &outside)?;
+    }
+    Ok(())
+}

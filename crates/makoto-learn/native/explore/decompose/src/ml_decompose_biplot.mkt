@@ -1,0 +1,66 @@
+use ml_matrix::copied;
+use ml_matrix_columns::{divide_columns, scale_columns, scale_rows};
+use ml_matrix_parts::take_columns;
+use ml_pow::pow;
+use ml_vec::filled;
+
+pub fn biplot(p: &Pca, first: usize, second: usize, power: f64) -> Result<Biplot, Error> {
+    let count = p.values.len();
+    if first >= count || second >= count || first == second || !(power >= 0.0 && power <= 1.0) {
+        return Err(Error::Domain);
+    }
+    if p.ratios.len() != count {
+        return Err(Error::Shape);
+    }
+    let which = [first, second];
+    let root = f64_sqrt(p.divisor);
+    let rest = 1.0 - power;
+    let factors = [pow(p.values[first] / root, rest), pow(p.values[second] / root, rest)];
+    let mut rows = take_columns(&p.scores, &which)?;
+    divide_columns(&mut rows, &factors)?;
+    let mut variables = take_columns(&p.loadings, &which)?;
+    scale_columns(&mut variables, &factors)?;
+    Ok(
+        Biplot {
+            rows: rows,
+            variables: variables,
+            first: first,
+            second: second,
+            power: power,
+            first_ratio: p.ratios[first],
+            second_ratio: p.ratios[second],
+        },
+    )
+}
+
+/// `out[i] = 1 / sqrt(spread[i])`, and 0 for a spread of 0.
+fn inverse_roots(spread: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..spread.len() {
+        if i < out.len() && spread[i] > 0.0 {
+            out[i] = 1.0 / f64_sqrt(spread[i]);
+        }
+    }
+}
+
+fn over(xs: &[f64], divisor: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..xs.len() {
+        if i < out.len() {
+            out[i] = xs[i] / divisor;
+        }
+    }
+}
+
+pub fn correlations(p: &Pca) -> Result<Matrix, Error> {
+    let mut deviations = filled(p.values.len(), 0.0)?;
+    over(&p.values, f64_sqrt(p.divisor), &mut deviations);
+    let mut inverse = filled(p.spread.len(), 0.0)?;
+    inverse_roots(&p.spread, &mut inverse);
+    let mut r = copied(&p.loadings)?;
+    scale_columns(&mut r, &deviations)?;
+    scale_rows(&mut r, &inverse)?;
+    Ok(r)
+}

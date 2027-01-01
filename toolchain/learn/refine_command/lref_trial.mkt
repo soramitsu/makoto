@@ -1,0 +1,406 @@
+// A package and its changed versions. The graph is read once. A version
+// replaces the body of one function, passes the front end, and is proved and
+// tested like the package itself, without a message to the user.
+//
+// Interface
+//   read(r, root, f, item, target, t, o) -> bool
+//                    the graph of a package of its own without a generator,
+//                    which has both functions. False after the report
+//   opened(r, f, t, carried)     the checked package. It owns the graph
+//   assemble(r, t, carried)      the same for a version, without a message
+//   release(t, p)                until this gives the graph back
+//   original(r, p, i, o, problem) -> Pair      the two functions. Remember
+//                    what every version must keep
+//   same(p, i, o, problem) -> Pair      the same for a version, with `good`
+//                    false if it lost something
+//   source(t, o)     the text of the module
+//   items(o, rules, problem)     the functions in the parsed source
+//   version(t, o, base, text, body)      the original with another body
+//   proved(q, root, t, o, base, text, body, c, early, carried, d, problem)
+//                    a version with its proof, `early` with the tests before
+//                    the comparison. None with the reason, and `broken` if a
+//                    search has to end
+//   admit(r, p, root, tests, carried, g, problem) -> i32
+//                    prove and, if asked, test a package. `g` counts its
+//                    obligations
+//   report(d, p, o, field, proof, g, problem)
+//                    the report of a comparison, or NONE
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use lcmp_claim::Claim;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use src_object::below;
+
+const MOST: usize = 65536;
+const PURE: [u8; 24] = b"makoto.contract-model.v1";
+const BUFFERS: [u8; 22] = b"makoto.vector-model.v1";
+
+pub struct Origin {
+    pub root: Vec<u8>,
+    pub item: Vec<u8>,
+    pub target: Vec<u8>,
+    // The module of both functions of a synthesis, and its file.
+    pub path: Vec<u8>,
+    // The modules of the package.
+    pub modules: List,
+    pub node: usize,
+    // The place of the body that a version replaces.
+    pub lo: usize,
+    pub hi: usize,
+    // What no version may change.
+    pub review: Vec<u8>,
+    pub model: Vec<u8>,
+    pub tree: Vec<u8>
+}
+
+pub fn origin() -> Origin uses alloc {
+    let modules = cert_text::list();
+    Origin { root: vec_new(), item: vec_new(), target: vec_new(), path: vec_new(), modules: modules, node: 0, lo: 0, hi: 0,
+        review: vec_new(), model: vec_new(), tree: vec_new() }
+}
+
+pub fn refuse(r: &mut Reporter, why: &[u8]) -> i32 uses alloc,io { cmd_report::refuse(&mut r,b"K0603",&why); 1 }
+
+fn module_of(name: &[u8]) -> Vec<u8> uses alloc { cert_text::copy(&name[0..std::bytes::find(&name,b"::",0)]) }
+
+pub fn same_module(a: &[u8], b: &[u8]) -> bool uses alloc {
+    let one = module_of(&a);
+    let two = module_of(&b);
+    lref_text::is(&one,&two)
+}
+
+fn has(l: &List, name: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&l) { if cert_text::compare_entry(&l,i,&name) == 0 { return true; } }
+    false
+}
+
+// A library names its modules. The others are private to it.
+fn owned(t: &Loaded, n: usize, out: &mut List) uses alloc {
+    let library = cmd_graph::of_manifest(&t,n,b"library");
+    if library != NONE && cert_value::kind(&t.g.d,library) != cert_value::NULL {
+        let mut m = cert_value::first(&t.g.d,library);
+        while m != NONE {
+            let name = cert_value::text(&t.g.d,m);
+            cert_text::push(&mut out,&name);
+            m = cert_value::next(&t.g.d,m);
+        }
+        return;
+    }
+    let mut p = cert_value::first(&t.g.d,find(&t.g.d,n,b"paths"));
+    while p != NONE {
+        let path = cert_value::text(&t.g.d,p);
+        let name = src_graph::source_module(&path);
+        if name.len() > 0 && !has(&out,&name) { cert_text::push(&mut out,&name); }
+        p = cert_value::next(&t.g.d,p);
+    }
+}
+
+fn generated(t: &Loaded, n: usize) -> bool {
+    let g = cmd_graph::of_manifest(&t,n,b"generator");
+    g != NONE && cert_value::kind(&t.g.d,g) != cert_value::NULL
+}
+
+pub fn read(r: &mut Reporter, root: &[u8], f: &Flags, item: &[u8], target: &[u8], t: &mut Loaded, o: &mut Origin) -> bool uses alloc,env,fs,io,time {
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    cmd_report::diagnostics(&mut r,&list,&files);
+    if !known { return false; }
+    let name = src_graph::root_name(&t.g);
+    o.node = src_graph::node(&t.g,&name);
+    owned(&t,o.node,&mut o.modules);
+    let one = module_of(&item);
+    let two = module_of(&target);
+    if cert_value::size(&t.g.d,t.g.order) != 1 || t.lock != NONE || generated(&t,o.node) || !has(&o.modules,&one) || !has(&o.modules,&two) {
+        let _status = refuse(&mut r,b"comparison needs two functions owned by a standalone package without a generator");
+        return false;
+    }
+    put(&mut o.root,&root);
+    put(&mut o.item,&item);
+    put(&mut o.target,&target);
+    let path = fill(b"src/{}.mkt",&one,b"",b"");
+    put(&mut o.path,&path);
+    true
+}
+
+/// The package of the user, with the status line for it. The review that the
+/// user pins is that of all versions, because none can change it.
+pub fn opened(r: &mut Reporter, f: &Flags, t: &mut Loaded, carried: &Object) -> Option<Package> uses alloc,io {
+    let p = assemble(&mut r,&mut t,&carried)?;
+    if !dr_load::accepted(&mut r,&f,&p) { return None; }
+    Some(p)
+}
+
+pub fn assemble(r: &mut Reporter, t: &mut Loaded, carried: &Object) -> Option<Package> uses alloc,io {
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    dr_load::assembled(&mut r,&mut t,&mut i,&mut tools,&carried)
+}
+
+fn taken(t: &mut Loaded) -> Loaded uses alloc {
+    let own = mem_replace(&mut t,cmd_graph::loaded());
+    own
+}
+
+// `t` is empty while a package owns the graph.
+fn exchange(t: &mut Loaded, u: &mut Loaded) uses alloc { let _was = mem_replace(&mut t,taken(&mut u)); }
+
+pub fn release(t: &mut Loaded, p: &mut Package) uses alloc { exchange(&mut t,&mut p.t); }
+
+// ---- The two functions -------------------------------------------------------
+
+#[derive(Copy)]
+pub struct Pair { pub good: bool, pub first: usize, pub second: usize }
+
+const LOST: Pair = Pair { good: false, first: 0, second: 0 };
+
+fn sealed(p: &Image, f: u64) -> bool {
+    let list = get(&p,f,core_ids::FUNC_ENSURES);
+    for i in 0usize..len(&p,list) {
+        if get(&p,item(&p,list,i),core_ids::CLAUSE_ORIGIN) == core_ids::CLAUSEORIGIN_SPECFILE { return true; }
+    }
+    false
+}
+
+// A function whose results can be learned: it has a public promise.
+fn teacher(p: &Image, name: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let f = leval_pure::function(&p,&name);
+    if f == leval_pure::NOWHERE {
+        let why = fill(b"unknown function `{}`",&name,b"",b"");
+        put(&mut problem,&why);
+        return f;
+    }
+    let at = lbench_types::func(&p,f);
+    if get(&p,at,core_ids::FUNC_PUBLIC) != 0 && leval_pure::measurable(&p,f) && sealed(&p,at) { return f; }
+    let why = fill(b"`{}` must be public, total and pure with a sealed postcondition",&name,b"",b"");
+    put(&mut problem,&why);
+    leval_pure::NOWHERE
+}
+
+// The digest of everything that the function executes, or nothing.
+fn model(p: &Image, f: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let buffers = lbench_types::rows(&p,lbench_types::returned(&p,f)) != 0;
+    if !buffers && !leval_pure::pure(&p,f) { return out; }
+    let mut h = match lcmp_model::heap(&p) { Some(made) => made, None => { return out; }, };
+    let found = if buffers { lcmp_model::closure(&mut h,f,&BUFFERS) } else { lcmp_model::closure(&mut h,f,&PURE) };
+    match found {
+        Some(text) => { let digest = cert_digest::of(b"core",&text); put(&mut out,&digest); },
+        None => {},
+    }
+    out
+}
+
+fn both(p: &Image, o: &Origin, problem: &mut Vec<u8>) -> Pair uses alloc {
+    let a = teacher(&p,&o.item,&mut problem);
+    if a == leval_pure::NOWHERE { return LOST; }
+    let b = teacher(&p,&o.target,&mut problem);
+    if b == leval_pure::NOWHERE { return LOST; }
+    Pair { good: true, first: a, second: b }
+}
+
+pub fn original(p: &Package, i: &Image, o: &mut Origin, problem: &mut Vec<u8>) -> Pair uses alloc {
+    let pair = both(&i,&o,&mut problem);
+    if !pair.good || !lbench_state::matching(&i,pair.first,pair.second,&mut problem) { return LOST; }
+    let digest = model(&i,pair.first);
+    if digest.len() == 0 { put(&mut problem,b"cannot identify teacher"); return LOST; }
+    put(&mut o.model,&digest);
+    let review = rel_review::candidate(&p.k,p.table);
+    put(&mut o.review,&review);
+    let tree = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    put(&mut o.tree,&tree);
+    pair
+}
+
+/// A version may only change a body that no promise and not the original
+/// depends on.
+pub fn same(p: &Package, i: &Image, o: &Origin, problem: &mut Vec<u8>) -> Pair uses alloc {
+    let pair = both(&i,&o,&mut problem);
+    if !pair.good { return LOST; }
+    let review = rel_review::candidate(&p.k,p.table);
+    let digest = model(&i,pair.first);
+    if review.len() > 0 && lref_text::is(&review,&o.review) && lref_text::is(&digest,&o.model) { return pair; }
+    put(&mut problem,b"sealed interface or teacher changed");
+    LOST
+}
+
+// ---- Versions ----------------------------------------------------------------
+
+pub fn source(t: &Loaded, o: &Origin) -> Option<Vec<u8>> uses alloc {
+    let v = lpkg_snapshot::whole(&t.g,o.node);
+    let at = lpkg_snapshot::find(&t.g.files,&v,&o.path)?;
+    let text = lpkg_snapshot::contents(&t.g.files,&v,at);
+    Some(text)
+}
+
+/// The original with another body. It is not `good` after a refusal.
+pub fn version(t: &mut Loaded, o: &Origin, base: &Version, text: &[u8], body: &[u8]) -> Version uses alloc {
+    let mut whole = cert_text::copy(&text[0..o.lo]);
+    put(&mut whole,&body);
+    put(&mut whole,&text[o.hi..text.len()]);
+    let mut c = lpkg_snapshot::changes();
+    lpkg_snapshot::change(&mut c,&o.path,&whole);
+    let mut list = diag::diagnostics();
+    lpkg_snapshot::candidate(&mut t.g.files,&base,&c,&mut list)
+}
+
+/// The two functions in the source. The body of the second one is the place
+/// that a version replaces. The first item, or 0 with the reason.
+pub fn items(o: &mut Origin, rules: &mut lref_rules::Rules, problem: &mut Vec<u8>) -> usize uses alloc {
+    if !rules.good { put(&mut problem,b"cannot parse implementation for synthesis"); return 0; }
+    let mut items = [0usize;2];
+    for k in 0usize..2 {
+        let mut name = cert_text::copy(&o.item);
+        if k == 1 { cert_text::reset(&mut name,&o.target); }
+        let from = std::bytes::find(&name,b"::",0)+2;
+        items[k] = lref_rules::definition(&rules,&name[from..name.len()]);
+        if items[k] != 0 { continue; }
+        let words = fill(b"expected non-generic definition of {}",&name,b"",b"");
+        put(&mut problem,&words);
+        return 0;
+    }
+    lref_rules::start(&mut rules,items[0],items[1]);
+    let block = lref_rules::at(&rules,items[1],syn_ast::FN_BODY);
+    o.lo = lref_rules::lo(&rules,block);
+    o.hi = lref_rules::hi(&rules,block);
+    items[0]
+}
+
+// ---- Proof and tests -----------------------------------------------------------
+
+// `broken` says that a program of the toolchain gave no answer. That is no
+// verdict on a version, and it ends a search.
+pub struct Goals { pub obligations: usize, pub assumptions: usize, pub broken: bool }
+
+pub fn goals() -> Goals { Goals { obligations: 0, assumptions: 0, broken: false } }
+
+fn tested(r: &mut Reporter, s: &Stages, dir: &[u8], g: &mut Goals, problem: &mut Vec<u8>) -> i32 uses alloc,env,fs,io {
+    let core = below(&dir,b"core.json");
+    let sources = below(&dir,b"sources");
+    let reason = below(&dir,b"reason");
+    let mut c = dr_stage::command(&s,b"core-run");
+    host::arg(&mut c,b"test");
+    host::arg(&mut c,&core);
+    host::arg(&mut c,b"--sources");
+    host::arg(&mut c,&sources);
+    host::arg(&mut c,b"--message-format");
+    if r.json { host::arg(&mut c,b"json"); } else { host::arg(&mut c,b"human"); }
+    host::arg(&mut c,b"--reason");
+    host::arg(&mut c,&reason);
+    let mut code = 0i32;
+    if r.quiet {
+        let out = below(&dir,b"tests.out");
+        let err = below(&dir,b"tests.err");
+        code = dr_stage::filed(&mut r,&s,&c,b"core-run",&out,&err);
+    } else { code = dr_stage::pass(&mut r,&s,&c,b"core-run"); }
+    if code == 0 { return 0; }
+    let words = match std::file_snapshot::read(&reason,MOST) { Ok(text) => text, Err(_) => {
+        put(&mut problem,b"the interpreter did not finish");
+        g.broken = true;
+        return code;
+    }, };
+    put(&mut problem,&words);
+    code
+}
+
+fn counted(r: &mut Reporter, dir: &[u8], g: &mut Goals) -> bool uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let goals = dr_prove::read(&mut r,&dir,b"proofs/goals.json",&mut d);
+    if goals == NONE { return false; }
+    g.obligations = cert_value::size(&d,find(&d,goals,b"obligations"));
+    g.assumptions = cert_value::size(&d,find(&d,goals,b"ledger"));
+    true
+}
+
+/// The exit status, after every report. `problem` has the reason that a
+/// search gives for a version.
+pub fn admit(r: &mut Reporter, p: &Package, root: &[u8], tests: bool, carried: &Object, g: &mut Goals, problem: &mut Vec<u8>) -> i32 uses alloc,env,fs,io {
+    let s = dr_stage::stages(&carried);
+    let dir = dr_prove::prepare(&mut r,&p);
+    let mut code = 1i32;
+    if dir.len() > 0 { code = dr_prove::compile(&mut r,&p,&s,&dir,&root); }
+    if code != 0 { put(&mut problem,b"the compiler did not admit the package"); }
+    if code == 0 && !counted(&mut r,&dir,&mut g) { put(&mut problem,b"could not construct comparison proof"); code = 3; }
+    if code == 3 { g.broken = true; }
+    if code == 0 && tests { code = tested(&mut r,&s,&dir,&mut g,&mut problem); }
+    dr_stage::remove(&dir);
+    code
+}
+
+// ---- The report ----------------------------------------------------------------
+
+pub fn put_words(d: &mut Doc, parent: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+pub fn report(d: &mut Doc, p: &Package, o: &Origin, field: &[u8], claimed: usize, g: &Goals, problem: &mut Vec<u8>) -> usize uses alloc {
+    let digest = cert_value::text(&d,find(&d,claimed,b"teacher_digest"));
+    if digest.len() == 0 { put(&mut problem,b"missing teacher model"); return NONE; }
+    let root = cert_value::table(&mut d);
+    let tree = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    let review = rel_review::candidate(&p.k,p.table);
+    put_words(&mut d,root,b"schema",b"makoto.learn.v1");
+    put_words(&mut d,root,b"selection",b"comparison");
+    put_words(&mut d,root,b"item",&o.item);
+    put_words(&mut d,root,b"as",&o.target);
+    put_words(&mut d,root,b"input_sources",&tree);
+    put_words(&mut d,root,b"output_sources",&tree);
+    put_words(&mut d,root,b"review_digest",&review);
+    let model = fill(b"sha256:{}",&digest,b"",b"");
+    put_words(&mut d,root,b"teacher_model",&model);
+    let counts = cert_value::put_table(&mut d,root,b"proof");
+    lbench_json::put_count(&mut d,counts,b"obligations",g.obligations as u64);
+    lbench_json::put_count(&mut d,counts,b"assumptions",g.assumptions as u64);
+    cert_value::set(&mut d,root,&field,claimed);
+    root
+}
+
+// ---- One version ----------------------------------------------------------------
+
+pub struct Proved { pub p: Package, pub i: Image, pub pair: Pair, pub v: Version, pub report: usize, pub assumptions: usize }
+
+fn judged(q: &mut Reporter, root: &[u8], o: &Origin, p: &Package, i: &Image, pair: Pair, c: &Claim, early: bool, carried: &Object, d: &mut Doc, g: &mut Goals, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    if early && admit(&mut q,&p,&root,true,&carried,&mut g,&mut problem) != 0 { return NONE; }
+    let claimed = lcmp_claim::prove(&i,pair.first,pair.second,&c,&mut d,&mut problem);
+    if claimed == NONE { return NONE; }
+    if !early && admit(&mut q,&p,&root,true,&carried,&mut g,&mut problem) != 0 { return NONE; }
+    if early { return report(&mut d,&p,&o,b"refinement",claimed,&g,&mut problem); }
+    report(&mut d,&p,&o,b"equivalence",claimed,&g,&mut problem)
+}
+
+// Everything that a version has to pass, in the order of the messages. The
+// graph is back in `t` after a refusal.
+pub fn proved(q: &mut Reporter, root: &[u8], t: &mut Loaded, o: &Origin, base: &Version, text: &[u8], body: &[u8], c: &Claim, early: bool, carried: &Object, d: &mut Doc, broken: &mut bool, problem: &mut Vec<u8>) -> Option<Proved> uses alloc,env,fs,io,time {
+    let v = version(&mut t,&o,&base,&text,&body);
+    if !v.good { put(&mut problem,b"invalid candidate snapshot"); return None; }
+    lpkg_snapshot::select(&mut t.g,o.node,&v);
+    let mut p = match assemble(&mut q,&mut t,&carried) { Some(made) => made, None => { put(&mut problem,b"candidate did not compile"); return None; }, };
+    let i = match dr_build::image_of(&p.core) { Some(made) => made, None => {
+        put(&mut problem,b"candidate did not compile");
+        release(&mut t,&mut p);
+        return None;
+    }, };
+    let pair = same(&p,&i,&o,&mut problem);
+    let mut g = goals();
+    let mut node = NONE;
+    if pair.good { node = judged(&mut q,&root,&o,&p,&i,pair,&c,early,&carried,&mut d,&mut g,&mut problem); }
+    broken = g.broken;
+    if node == NONE { release(&mut t,&mut p); return None; }
+    let made = Proved { p: p, i: i, pair: pair, v: v, report: node, assumptions: g.assumptions };
+    Some(made)
+}

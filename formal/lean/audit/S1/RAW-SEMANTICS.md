@@ -48,7 +48,7 @@ a particular interpreter execution makes only permitted choices.
 The control machine abstracts resource counts to naturals and treats
 recursive tree-fold descent as a logical call with an explicit
 depth bound. Contract evaluation, exact fold reuse, physical
-writeback, task selection and Rust allocation semantics are outside
+writeback, task selection and allocation semantics are outside
 this control proof.
 
 ## Ownership and holes
@@ -70,17 +70,16 @@ logical layout. The final physical layout refines the final logical
 layout. This permits stale values in dead positions. It does not
 authorize reading them. The proof uses already resolved indices,
 finite requested coordinates and an explicit representation of paths.
-Deriving these conditions from Rust validator acceptance for every
+Deriving these conditions from acceptance by the validator for every
 program remains open.
 
 ## Comparison and reproduction
 
-[The launcher](../../../native/raw_runs/observe.sh) copies the workspace's
-Rust crates into a separate build directory. [Makoto](../../../native/raw_runs/src/sources.mkt)
-inserts read-only control
-observations in `makoto-interp/src/exec.rs`. The [example](raw_observe.rs)
-uses `Interpreter::new` and runs ten validator samples plus a
-nested depth-one break/continue case and an explicit trap. Each
+[The launcher](../../../native/raw_runs/run.sh) builds an [observer](../../../native/raw_runs/observe/runs.mkt)
+from the modules of the [interpreter](../../../../toolchain/interp). It
+follows every statement and loop top of a run and writes the control state
+there. It runs ten validator samples plus a nested depth-one
+break/continue case and an explicit trap. Each
 has four combinations of step and call limits. The [Lean replay](RawVM.lean)
 uses actual dynamic choices for arm and loop decisions, task selection
 and primitive switches. It recomputes the PC, site, task frame,
@@ -97,42 +96,44 @@ visibility across a projected drop. The proof and its four imports
 are rebuilt with Lean and `leanchecker`. The assumption audit covers
 347 theorem declarations in the eight new proof modules.
 
-This packet preserves `exec.rs` from before the struct-field drop repair.
-The report pins its original digest. Build Kamotsu from this checkout.
-By default the launcher extracts the other production inputs from
-`75826d8b` using `git archive`. Pass `--sources ROOT` to use a local
-source tree. The native reader measures the original observer driver
-as inert bytes and checks the actual instrumented Rust source. The
-post-repair run is documented in
-[the aggregate data guide](RAW-DATA.md).
-
-From the repository root, compare the archive with those sources,
-the instrumentation and the decoded measurements. This command runs
-neither Rust nor Lean.
-
-```sh
-sh formal/lean/audit/S1/raw_semantics.sh \
-  --archive target/services-02/qualification-semantics-20261222/core
-```
-
-For a fresh run, place Lean 4.30.0 and `leanchecker` on the path.
-Cargo needs the dependencies for its locked offline build.
+Build Kamotsu and `makoto-seed` from this checkout. `KAMOTSU` names the first,
+`MAKOTO_TOOLS` the directory of the second (`target/toolchain`). A fresh run also needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 work=$(mktemp -d)
-sh formal/lean/audit/S1/raw_semantics.sh \
-  --interpreter target/services-02/qualification-semantics-20261222/core/exec.rs \
-  --work "$work/replay" --jobs 2
+sh formal/lean/audit/S1/raw_semantics.sh --work "$work/core" --jobs 2
+sh formal/lean/audit/S1/raw_semantics.sh --archive "$work/core"
 ```
 
-The new directory contains `exec.rs` for replay with
-[`raw_data.sh`](raw_data.sh). The [event reader](../../../native/raw_runs/src/events.mkt)
+The second command recomputes the report from the observations. It runs
+neither the observer nor Lean. The report has two parts. `report` holds the
+digests of the proof sources, the counts, the measured positions and the Lean
+messages. The [reader](../../../native/raw_runs/src/packets.mkt) accepts only
+
+`f14116ba165dfcec0d80944e2c91c4c5a73a26912dfe3f4fac605c83605565ee`
+
+as its SHA-256 digest. `production` holds the digests of the modules that
+the observer was built from, so an archive is refused when one of them has
+changed. [`raw_data.sh`](raw_data.sh) uses the new directory. The [event reader](../../../native/raw_runs/src/events.mkt)
 regenerates the four runs for each program. The [coverage check](../../../native/raw_runs/src/control.mkt)
 resolves every counted instruction against the function and site in the
 corresponding canonical Core. Exercise the standalone controls with
 `sh formal/native/raw_runs/test.sh`.
 
-This is a control refinement and a finite Rust comparison. General
+The record of 22 December 2026 made the same comparison with the
+interpreter in Rust, from before its struct-field drop repair. Its report
+has the digest `d04ecfbc5c553567e668c7d0972ba74679eb295b812ebab9bc8a955890b36e80`.
+Its sources, including the observer in Rust, are in Git revision `75826d8b`,
+except for `exec.rs`, which is in `8dd6025b`. The counts, the 1,046
+positions and the controls are the same in both records. The Core files
+differ in one field. The program builder in Rust wrote
+`"files":["src/main.mkt"]`, and the programs here name no source file. With
+that list in every Core file, the new observations in the form of the old
+report give exactly the old digest. All transcripts and Lean messages are
+therefore byte for byte the same.
+
+This is a control refinement and a finite comparison with the interpreter. General
 S1 still requires the production checker to establish the needed
 data, safety and termination facts for arbitrary well-typed Core,
 including calls, contracts, effects and task interactions.

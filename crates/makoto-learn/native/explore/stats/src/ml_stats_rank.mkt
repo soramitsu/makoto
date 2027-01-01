@@ -1,0 +1,90 @@
+use ml_real::NAN;
+use ml_stats::present;
+use ml_stats_order::order;
+use ml_vec::filled;
+
+/// The end of the run of values equal to the one at place `from` of the order.
+fn run_end(xs: &[f64], order: &[usize], from: usize) -> usize
+    requires from < order.len()
+    ensures from < result && result <= order.len()
+{
+    let first = order[from];
+    let mut end = from + 1;
+    if first >= xs.len() {
+        return end;
+    }
+    let x = xs[first];
+    while end < order.len() && order[end] < xs.len() && xs[order[end]] == x
+        invariant from < end && end <= order.len()
+        decreases order.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// Give the places `from` to `end` their ranks. `dense` is the number of runs before.
+fn assign(order: &[usize], from: usize, end: usize, dense: usize, ties: Ties, out: &mut [f64])
+    requires from < end && end <= order.len()
+    ensures out.len() == old(out).len()
+{
+    let shared = match ties {
+        Ties::Average => 0.5 * ((from + 1) as% f64 + end as% f64),
+        Ties::Minimum => (from + 1) as% f64,
+        Ties::Maximum => end as% f64,
+        Ties::Dense => (dense +% 1) as% f64,
+        Ties::Ordinal => 0.0,
+    };
+    let apart = match ties {
+        Ties::Ordinal => true,
+        _ => false,
+    };
+    for k in from..end {
+        let i = order[k];
+        if i < out.len() {
+            out[i] = if apart { (k + 1) as% f64 } else { shared };
+        }
+    }
+}
+
+pub fn ranks_from(xs: &[f64], order: &[usize], ties: Ties, out: &mut [f64]) {
+    let mut from: usize = 0;
+    let mut dense: usize = 0;
+    while from < order.len()
+        invariant from <= order.len()
+        decreases order.len() - from
+    {
+        let end = run_end(&xs, &order, from);
+        assign(&order, from, end, dense, ties, &mut out);
+        dense = dense +% 1;
+        from = end;
+    }
+}
+
+pub fn ranks(xs: &[f64], ties: Ties) -> Result<Vec<f64>, Error> {
+    let visit = order(&xs)?;
+    let mut out = filled(xs.len(), 0.0)?;
+    ranks_from(&xs, &visit, ties, &mut out);
+    Ok(out)
+}
+
+/// Put the ranks of the present values, in their order, where `xs` has no NaN.
+fn spread(xs: &[f64], ranks: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let mut k: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] && k < ranks.len() && i < out.len() {
+            out[i] = ranks[k];
+            k = k + 1;
+        }
+    }
+}
+
+pub fn ranks_present(xs: &[f64], ties: Ties) -> Result<PresentValues, Error> {
+    let p = present(&xs)?;
+    let r = ranks(&p.values, ties)?;
+    let mut out = filled(xs.len(), NAN)?;
+    spread(&xs, &r, &mut out);
+    Ok(PresentValues { values: out, used: p.used, missing: p.missing })
+}

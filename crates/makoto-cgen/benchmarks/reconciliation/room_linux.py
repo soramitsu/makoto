@@ -30,6 +30,8 @@ COUNT_BUILDS = {
     "amd64": ("x86_64", "0cfc914c46795a4489877033e140d4cc2d6aafb52f24c9fcd7dba36ec8b23725"),
 }
 RESULTS = "05882a3598018d2e78c01ea5950623efae6a53badf9a41fa2a52ab268e3c0a82"
+# The archived guest program. Each archive keeps its text beside the binaries.
+GUEST = "bdab02ef0652940e53dfe586590b9b1ad0209a36d5c592f061ec8a36106a2596"
 SOURCES = ("kernel.c", "selfcheck.rs", "oracles.rs", "timing.rs")
 
 
@@ -78,7 +80,7 @@ def artifacts(root, name, sources, *, builds=BUILDS):
     hashes = {n: h for h, n in re.findall(r"^([0-9a-f]{64}) (\S+)$", header, re.M)}
     for n, value in sources.items():
         require(hashes[n] == value, f"{target} source differs from the release for {n}")
-    require(hashes["linux.rs"] == digest(linux.HERE / "linux.rs"), "changed guest driver")
+    require(hashes["linux.rs"] == GUEST, "changed guest driver")
     for n in (*SOURCES, "linux.rs", "kernel.o", "check", "control", "initramfs.cpio"):
         require(digest(directory / n) == hashes[n], f"changed {target} input {n}")
 

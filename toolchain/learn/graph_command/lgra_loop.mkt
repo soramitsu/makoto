@@ -1,0 +1,298 @@
+// The loop that writes the rows of a sequence decoder. It feeds its own last
+// row back, or computes a row from the index where that gives the same bytes.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::numbered;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+use lstr_rows::Rows;
+
+const LENGTH: usize = 2;
+const INITIAL: usize = 16;
+const TRANSITION: usize = 128;
+
+pub fn width(model: &[u64]) -> usize { model[0] as usize }
+pub fn channels(model: &[u64]) -> usize { model[1] as usize }
+
+fn bias(model: &[u64], c: usize) -> i64 { lgra_clip::value(model[TRANSITION+14*c+13]) }
+
+/// The rows depend on the position alone, without hidden state or feedback.
+/// The first row must agree with the transition at zero.
+pub fn position_only(model: &[u64]) -> bool {
+    let last = width(&model)+channels(&model);
+    for c in 0usize..channels(&model) {
+        let start = INITIAL+14*c;
+        let next = TRANSITION+14*c;
+        if !lgra_clip::all_zero(&model[start..start+13]) || !lgra_clip::all_zero(&model[next..next+last]) { return false; }
+        if lgra_clip::clamped(lgra_clip::value(model[start+13])) != lgra_clip::clamped(bias(&model,c)) { return false; }
+    }
+    true
+}
+
+// Adding a constant of one sign again and again with saturation is the same
+// as saturating once after adding index times the constant. That does not
+// hold for updates that read another channel, the context or the time.
+fn translation(model: &[u64], c: usize) -> bool {
+    for i in 0usize..width(&model)+channels(&model)+1 {
+        let expect = if i == width(&model)+c { 256u64 } else { 255u64 };
+        if model[TRANSITION+14*c+i] != expect { return false; }
+    }
+    true
+}
+
+fn same_head(model: &[u64], a: usize, b: usize) -> bool {
+    for i in 0usize..14 { if model[a+i] != model[b+i] { return false; } }
+    true
+}
+
+// A sum of exactly two byte inputs. It fits u16 even when the new position
+// is 255, so one saturation is enough.
+fn two_units(words: &[u64]) -> bool {
+    let mut n = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] != 255 && words[i] != 256 { return false; }
+        if words[i] == 256 { n += 1; }
+    }
+    n == 2
+}
+
+fn next_value(code: &mut Vec<u8>, model: &[u64], c: usize, inputs: &List, previous: &[u8], name: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let n = width(&model)+channels(&model)+1;
+    let at = TRANSITION+14*c;
+    let shift = bias(&model,c);
+    let mut e = env();
+    set(&mut e,b"v",&previous);
+    set(&mut e,b"n",&name);
+    if translation(&model,c) && shift == -1 { return text(&e,b"if @v > 0 { @v - 1 } else { 0u8 }"); }
+    if translation(&model,c) && shift == 1 { return text(&e,b"if @v < 255 { @v + 1 } else { 255u8 }"); }
+    if shift != 0 || !two_units(&model[at..at+n]) {
+        return lgra_clip::clipped(&mut code,&name,&model[at..at+n],&inputs,shift,true);
+    }
+    let mut second = false;
+    for i in 0usize..n {
+        if model[at+i] != 256 { continue; }
+        let x = entry(&inputs,i);
+        if second { set(&mut e,b"b",&x); } else { set(&mut e,b"a",&x); }
+        second = true;
+    }
+    line(&mut code,&e,b"let @n = (@a as u16) + (@b as u16);");
+    text(&e,b"if @n > 255 { 255u8 } else { @n as u8 }")
+}
+
+/// Write the next row. Index 1 is the input of the first transition. Every
+/// value of the previous row is read before one is assigned.
+pub fn advance(code: &mut Vec<u8>, p: &[u8], context: &List, model: &[u64], current: &List, stream: bool) uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"k=@pindex;x=@pposition");
+    let last = width(&model)+channels(&model);
+    let mut timed = false;
+    for c in 0usize..channels(&model) { if model[TRANSITION+14*c+last] != 255 { timed = true; } }
+    if timed {
+        if stream { line(&mut code,&e,b"let @x = (@k + 1) as% u8;"); }
+        else { line(&mut code,&e,b"let @x = (@k + 1) as u8;"); }
+    }
+    let mut inputs = lgra_text::part(&context,0,entries(&context));
+    lgra_text::extend(&mut inputs,&current,0,entries(&current));
+    let position = text(&e,b"@x");
+    cert_text::push(&mut inputs,&position);
+    for c in 0usize..channels(&model) {
+        let previous = entry(&current,c);
+        let name = numbered(&e,b"@pstep",c);
+        let value = next_value(&mut code,&model,c,&inputs,&previous,&name);
+        set_number(&mut e,b"c",c);
+        set(&mut e,b"v",&value);
+        line(&mut code,&e,b"let @pnext@c = @v;");
+    }
+    for c in 0usize..entries(&current) {
+        let name = entry(&current,c);
+        set(&mut e,b"v",&name);
+        set_number(&mut e,b"c",c);
+        line(&mut code,&e,b"@v = @pnext@c;");
+    }
+}
+
+fn frame(p: &[u8], rows: Rows) -> Env uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"n=@pcount;o=@pout;k=@pindex");
+    let ty = lstr_rows::ty(rows);
+    set(&mut e,b"t",&ty);
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    let empty = lstr_rows::success(rows,b"vec_new()");
+    set(&mut e,b"e",&empty);
+    let name = text(&e,b"@o");
+    let done = lstr_rows::success(rows,&name);
+    set(&mut e,b"s",&done);
+    e
+}
+
+// A scalar countdown can miss every equality and stay at zero for a suffix of
+// any length. Copy that suffix in checked blocks, not one push for each byte.
+fn countdown(code: &mut Vec<u8>, e: &Env, p: &[u8], rows: Rows, seed: &[u8]) uses alloc {
+    let mut s = env();
+    let n = text(&e,b"@n");
+    let failure = text(&e,b"@f");
+    set(&mut s,b"p",&p);
+    set(&mut s,b"n",&n);
+    set(&mut s,b"f",&failure);
+    set(&mut s,b"v",&seed);
+    define(&mut s,b"o=@pout;k=@pindex");
+    line(&mut code,&s,b"let @pprefix = @v as usize;
+             let mut @k:usize = 0;
+             while @k < @n && @k < @pprefix
+             invariant @k<=@n
+             invariant @n<=capacity(@o)
+             decreases @n-@k {
+                 if @o.len()>=@n {return @f;}
+                 let @pitem = (@pprefix - @k) as u8;
+                 vec_push(&mut @o,@pitem);
+                 @k=@k+1;
+             }
+             let @pblock=[0u8;64];");
+    lgra_stream::blocks(&mut code,&p,rows,64);
+}
+
+fn positional_row(code: &mut Vec<u8>, e: &Env, model: &[u64]) -> List uses alloc {
+    line(&mut code,&e,b"let @pposition=@k as% u8;");
+    let mut inputs = cert_text::list();
+    let position = text(&e,b"@pposition");
+    cert_text::push(&mut inputs,&position);
+    let mut items = cert_text::list();
+    let last = width(&model)+channels(&model);
+    for c in 0usize..channels(&model) {
+        let at = TRANSITION+14*c+last;
+        let name = numbered(&e,b"@pat",c);
+        let value = lgra_clip::clipped(&mut code,&name,&model[at..at+1],&inputs,bias(&model,c),true);
+        cert_text::push(&mut items,&value);
+    }
+    items
+}
+
+// The count minus the index, for a channel that starts at the count and falls
+// by one with each row.
+fn falls_with_count(model: &[u64], c: usize, stream: bool) -> bool {
+    !stream && same_head(&model,INITIAL+14*c,LENGTH) && bias(&model,c) == -1
+}
+
+fn indexed_row(code: &mut Vec<u8>, e: &Env, model: &[u64], initial: &List, stream: bool) -> List uses alloc {
+    let mut moving = false;
+    for c in 0usize..channels(&model) {
+        if !falls_with_count(&model,c,stream) && bias(&model,c) != 0 { moving = true; }
+    }
+    if moving && stream { line(&mut code,&e,b"let @poffset = if @k > 255 {255u8} else {@k as u8};"); }
+    else if moving { line(&mut code,&e,b"let @poffset = @k as u8;"); }
+    let mut items = cert_text::list();
+    for c in 0usize..channels(&model) {
+        if falls_with_count(&model,c,stream) {
+            let left = text(&e,b"((@n - @k) as u8)");
+            cert_text::push(&mut items,&left);
+            continue;
+        }
+        let mut values = lgra_text::part(&initial,c,c+1);
+        let offset = text(&e,b"@poffset");
+        cert_text::push(&mut values,&offset);
+        let name = numbered(&e,b"@pat",c);
+        let weights = [256u64,model[TRANSITION+14*c+13]];
+        let value = lgra_clip::clipped(&mut code,&name,&weights,&values,0,true);
+        cert_text::push(&mut items,&value);
+    }
+    items
+}
+
+fn push_items(code: &mut Vec<u8>, e: &Env, rows: Rows, items: &List, gap: bool) uses alloc {
+    let row = lstr_rows::row(rows,&items);
+    let mut s = env();
+    let name = text(&e,b"@o");
+    set(&mut s,b"o",&name);
+    set(&mut s,b"r",&row);
+    if gap { line(&mut code,&s,b"vec_push(&mut @o, @r);"); } else { line(&mut code,&s,b"vec_push(&mut @o,@r);"); }
+}
+
+/// Write the whole decoder over a context. `count` is the number of rows of a
+/// stream. Without it the length head of the model gives at most 255 rows.
+pub fn emit(code: &mut Vec<u8>, p: &[u8], rows: Rows, context: &List, model: &[u64], count: &[u8], optimize: bool)
+    uses alloc
+{
+    let stream = count.len() > 0;
+    let mut e = frame(&p,rows);
+    if stream { set(&mut e,b"l",&count); }
+    else {
+        let name = text(&e,b"@plength");
+        let length = lgra_clip::head(&mut code,&name,&model,LENGTH,&context);
+        set(&mut e,b"v",&length);
+        define(&mut e,b"l=@v as usize");
+    }
+    line(&mut code,&e,b"let @n = @l;");
+    // An empty sequence needs no reserve and no decoder.
+    if optimize { line(&mut code,&e,b"if @n == 0 {return @e;}"); }
+    line(&mut code,&e,b"let mut @o: @t = vec_new();
+        let @pready = vec_try_reserve(&mut @o, @n);
+        if !@pready { return @f; }");
+    let mut initial = cert_text::list();
+    for c in 0usize..channels(&model) {
+        let name = numbered(&e,b"@pfirst",c);
+        let value = lgra_clip::head(&mut code,&name,&model,INITIAL+14*c,&context);
+        cert_text::push(&mut initial,&value);
+    }
+    if optimize && !stream && lgra_handoff::emit(&mut code,&p,rows,&context,&model,&initial) { return; }
+    if stream && optimize {
+        let other = lgra_stream::period_two(&model);
+        if other.len() > 0 {
+            let mut second = cert_text::list();
+            for c in 0usize..channels(&model) {
+                let name = numbered(&e,b"@pother",c);
+                let value = lgra_clip::head(&mut code,&name,&other,14*c,&context);
+                cert_text::push(&mut second,&value);
+            }
+            lgra_stream::pairs(&mut code,&p,rows,&initial,&second);
+            return;
+        }
+        if !rows.array && rows.width == 1 && translation(&model,0) && bias(&model,0) == -1 {
+            let seed = entry(&initial,0);
+            countdown(&mut code,&e,&p,rows,&seed);
+            return;
+        }
+    }
+    let positional = stream && optimize && position_only(&model);
+    let indexed = optimize && decoder::indexable(&model);
+    let mut current = cert_text::list();
+    for c in 0usize..rows.width {
+        let name = numbered(&e,b"@pcurrent",c);
+        cert_text::push(&mut current,&name);
+        if indexed || positional { continue; }
+        let value = entry(&initial,c);
+        set(&mut e,b"c",&name);
+        set(&mut e,b"v",&value);
+        line(&mut code,&e,b"let mut @c = @v;");
+    }
+    line(&mut code,&e,b"let mut @k: usize = 0;
+        while @k < @n
+        invariant @k <= @n
+        invariant @n <= capacity(@o)
+        decreases @n - @k {
+        if @o.len() >= @n {return @f;}");
+    if positional {
+        let items = positional_row(&mut code,&e,&model);
+        push_items(&mut code,&e,rows,&items,false);
+    } else if indexed {
+        let items = indexed_row(&mut code,&e,&model,&initial,stream);
+        push_items(&mut code,&e,rows,&items,true);
+    } else {
+        push_items(&mut code,&e,rows,&current,true);
+        advance(&mut code,&p,&context,&model,&current,stream);
+    }
+    if stream { define(&mut e,b"b=!= @n"); } else { define(&mut e,b"b=> 255"); }
+    line(&mut code,&e,b"@k = @k + 1; }
+        if @o.len() @b {return @f;}");
+    lgra_text::say(&mut code,&e,b"@s");
+}

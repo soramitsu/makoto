@@ -1,0 +1,111 @@
+use ml_charts_extents::extents;
+use ml_geometry::{Rect, level, point};
+use ml_plot_plan::{Cell, Quad, Role, Written, around, overlap, quad};
+
+/// Rounding, and less than anybody sees.
+const HAIR: f64 = 1e-6;
+
+fn leaves(r: Rect, width: f64, height: f64) -> bool {
+    r.left < 0.0 - HAIR || r.bottom < 0.0 - HAIR || r.right > width + HAIR || r.top > height + HAIR
+}
+
+fn box_of(r: Rect) -> Quad {
+    Quad {
+        corner: point(r.left, r.bottom),
+        width: r.right - r.left,
+        height: r.top - r.bottom,
+        turn: level(),
+    }
+}
+
+/// Texts of `a` over texts of `b`, or over one another if they are the same.
+fn clashes(a: &[Written], b: &[Written], same: bool) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        let q = quad(&a[i].label, a[i].spot);
+        for j in 0..b.len() {
+            if (!same || j < i) && overlap(q, quad(&b[j].label, b[j].spot)) {
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
+fn on_bar(c: &Cell, q: Quad) -> bool {
+    match c.bar {
+        Some(r) => overlap(q, box_of(r)),
+        None => false,
+    }
+}
+
+fn judge(f: &mut Faults, texts: &[Written], cells: &[Cell], width: f64, height: f64) {
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        if leaves(around(q), width, height) {
+            f.beyond = f.beyond +% 1;
+        }
+        let free = match texts[i].role {
+            Role::Key => true,
+            Role::Note => true,
+            _ => false,
+        };
+        for j in 0..cells.len() {
+            if !free && overlap(q, box_of(cells[j].plot)) || on_bar(&cells[j], q) {
+                f.astray = f.astray +% 1;
+            }
+        }
+    }
+}
+
+fn plots(f: &mut Faults, cells: &[Cell], width: f64, height: f64) {
+    for i in 0..cells.len() {
+        if leaves(cells[i].plot, width, height) {
+            f.beyond = f.beyond +% 1;
+        }
+        if on_bar(&cells[i], box_of(cells[i].plot)) {
+            f.stacked = f.stacked +% 1;
+        }
+        for j in 0..cells.len() {
+            if j < i && overlap(box_of(cells[i].plot), box_of(cells[j].plot)) {
+                f.stacked = f.stacked +% 1;
+            }
+            if j < i && on_bar(&cells[j], box_of(cells[i].plot)) {
+                f.stacked = f.stacked +% 1;
+            }
+        }
+    }
+}
+
+pub fn faults(d: &Drawn, width: f64, height: f64) -> Result<Faults, Error> {
+    let mut f = Faults { beyond: 0, clashes: 0, astray: 0, stacked: 0 };
+    f.clashes = clashes(&d.heading, &d.heading, true);
+    judge(&mut f, &d.heading, &d.cells, width, height);
+    plots(&mut f, &d.cells, width, height);
+    for i in 0..d.cells.len() {
+        judge(&mut f, &d.cells[i].texts, &d.cells, width, height);
+        f.clashes = f.clashes +% clashes(&d.cells[i].texts, &d.heading, false);
+        for j in 0..d.cells.len() {
+            if j <= i {
+                f.clashes = f.clashes +% clashes(&d.cells[i].texts, &d.cells[j].texts, i == j);
+            }
+        }
+    }
+    let items = extents(&d.scene)?;
+    f.beyond = f.beyond +% outside(&items, width, height);
+    Ok(f)
+}
+
+fn outside(items: &[Rect], width: f64, height: f64) -> usize {
+    let mut n: usize = 0;
+    for i in 0..items.len() {
+        if leaves(items[i], width, height) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn total(f: Faults) -> usize {
+    f.beyond +% f.clashes +% f.astray +% f.stacked
+}

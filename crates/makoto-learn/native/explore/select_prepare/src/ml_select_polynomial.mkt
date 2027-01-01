@@ -1,0 +1,274 @@
+use ml_matrix::{assemble, is_valid};
+use ml_vec::{filled, product, push, row_fits};
+
+const MOST_TERMS: usize = 65536;
+
+impl Transform for Polynomial {
+    spec fn width(p: Polynomial) -> int {
+        p.terms as int
+    }
+    fn transform(&self, x: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+    {
+        if !is_valid(&x) || x.cols != self.columns {
+            return Err(Error::Shape);
+        }
+        match product(x.rows, self.terms) {
+            None => Err(Error::Limit),
+            Some(size) => {
+                let mut out = filled(size, 0.0)?;
+                multiply_rows(&self, &x, &mut out);
+                Ok(assemble(out, x.rows, self.terms))
+            }
+        }
+    }
+}
+
+/// The products of one row.
+fn multiply_row(p: &Polynomial, x: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if t < p.parent.len() && t < p.last.len() {
+            let before: usize = p.parent[t];
+            let j: usize = p.last[t];
+            if j >= x.len() {
+                out[t] = 1.0;
+            } else {
+                out[t] = if before < t { out[before] * x[j] } else { x[j] };
+            }
+        }
+    }
+}
+
+fn multiply_rows(p: &Polynomial, x: &Matrix, out: &mut [f64])
+    requires ml_matrix::valid(x) && out.len() == x.rows * p.terms
+{
+    let cols: usize = x.cols;
+    let terms: usize = p.terms;
+    let rows: usize = x.rows;
+    for i in 0..rows
+        invariant x.data.len() == rows * cols && out.len() == rows * terms
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+            row_fits(i as int, rows as int, terms as int);
+        }
+        multiply_row(
+            &p,
+            &x.data[i * cols..i * cols + cols],
+            &mut out[i * terms..i * terms + terms],
+        );
+    }
+}
+
+/// The products as they are being listed.
+struct Listing {
+    parent: Vec<usize>,
+    last: Vec<usize>,
+}
+
+fn add_term(l: &mut Listing, parent: usize, last: usize) -> Result<(), Error>
+    uses alloc
+{
+    if l.last.len() >= MOST_TERMS {
+        return Err(Error::Limit);
+    }
+    push(&mut l.parent, parent)?;
+    push(&mut l.last, last)
+}
+
+/// List every product of the next degree: each of the products `from..to`, times a column that is
+/// not before its last factor.
+fn extend(l: &mut Listing, from: usize, to: usize, columns: usize, distinct: bool) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if from > to {
+        return Ok(());
+    }
+    for t in from..to {
+        if t < l.last.len() {
+            let j: usize = l.last[t];
+            let first: usize = if distinct && j < columns { j + 1 } else { j };
+            for k in 0..columns {
+                if k >= first {
+                    add_term(&mut l, t, k)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn listed(columns: usize, which: Terms) -> Result<Listing, Error>
+    uses alloc
+    requires which.degree >= 1
+{
+    let mut l = Listing { parent: vec_new(), last: vec_new() };
+    if which.ones {
+        add_term(&mut l, 0, columns)?;
+    }
+    let mut from: usize = l.last.len();
+    for j in 0..columns {
+        let own: usize = l.last.len();
+        add_term(&mut l, own, j)?;
+    }
+    for d in 1..which.degree {
+        let to: usize = l.last.len();
+        if from >= to {
+            return Ok(l);
+        }
+        extend(&mut l, from, to, columns, which.distinct)?;
+        from = to;
+    }
+    Ok(l)
+}
+
+/// Fill in the exponents: those of the product without its last factor, and that factor.
+fn fill_exponents(l: &Listing, columns: usize, out: &mut [u32])
+    ensures out.len() == old(out).len()
+{
+    let terms: usize = l.last.len();
+    if columns == 0 || out.len() / columns < terms {
+        return;
+    }
+    for t in 0..terms
+        invariant out.len() == old(out).len()
+    {
+        for j in 0..columns
+            invariant out.len() == old(out).len()
+        {
+            let mut e: u32 = 0;
+            if t < l.parent.len() && l.parent[t] < t {
+                e = cell(&out, l.parent[t], columns, j);
+            }
+            if l.last[t] == j {
+                e = e +% 1;
+            }
+            put_cell(&mut out, t, columns, j, e);
+        }
+    }
+}
+
+fn cell(a: &[u32], t: usize, columns: usize, j: usize) -> u32 {
+    match product(t, columns) {
+        None => 0,
+        Some(start) => {
+            if start < a.len() && j < a.len() - start {
+                return a[start + j];
+            }
+            0
+        }
+    }
+}
+
+fn put_cell(a: &mut [u32], t: usize, columns: usize, j: usize, e: u32)
+    ensures a.len() == old(a).len()
+{
+    match product(t, columns) {
+        None => {}
+        Some(start) => {
+            if start < a.len() && j < a.len() - start {
+                a[start + j] = e;
+            }
+        }
+    }
+}
+
+pub fn polynomial(columns: usize, which: Terms) -> Result<Polynomial, Error> {
+    if which.degree == 0 {
+        return Err(Error::Domain);
+    }
+    let l = listed(columns, which)?;
+    let terms: usize = l.last.len();
+    match product(terms, columns) {
+        None => Err(Error::Limit),
+        Some(size) => {
+            let mut exponents = filled(size, 0u32)?;
+            fill_exponents(&l, columns, &mut exponents);
+            Ok(joined(columns, terms, exponents, l))
+        }
+    }
+}
+
+fn joined(columns: usize, terms: usize, exponents: Vec<u32>, l: Listing) -> Polynomial
+    ensures result.columns == columns
+{
+    let mut own = l;
+    let parent = mem_replace(&mut own.parent, vec_new());
+    let last = mem_replace(&mut own.last, vec_new());
+    Polynomial { columns: columns, terms: terms, exponents: exponents, parent: parent, last: last }
+}
+
+fn push_all(out: &mut Vec<u8>, text: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..text.len() {
+        push(&mut out, text[i])?;
+    }
+    Ok(())
+}
+
+/// Write a number in decimal digits.
+fn push_number(out: &mut Vec<u8>, n: u32) -> Result<(), Error>
+    uses alloc
+{
+    let mut power: u32 = 1;
+    for k in 0..9
+        invariant power >= 1
+    {
+        if n / power >= 10 && power <= 100000000 {
+            power = power * 10;
+        }
+    }
+    let mut rest: u32 = n;
+    for k in 0..10
+        invariant power >= 1
+    {
+        push(&mut out, (48 + rest / power % 10) as u8)?;
+        rest = rest % power;
+        if power == 1 {
+            return Ok(());
+        }
+        power = if power >= 10 { power / 10 } else { 1 };
+    }
+    Ok(())
+}
+
+fn named(p: &Polynomial, t: usize, names: &[Vec<u8>]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for j in 0..names.len() {
+        let e: u32 = cell(&p.exponents, t, p.columns, j);
+        if e > 0 {
+            if out.len() > 0 {
+                push(&mut out, 32)?;
+            }
+            push_all(&mut out, &names[j])?;
+            if e > 1 {
+                push(&mut out, 94)?;
+                push_number(&mut out, e)?;
+            }
+        }
+    }
+    if out.len() == 0 {
+        push(&mut out, 49)?;
+    }
+    Ok(out)
+}
+
+pub fn term_name(p: &Polynomial, t: usize, names: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    if names.len() != p.columns {
+        return Err(Error::Shape);
+    }
+    if t >= p.terms {
+        return Err(Error::Domain);
+    }
+    named(&p, t, &names)
+}

@@ -1,0 +1,77 @@
+// Compare the single State row selector with the one it replaced. Each line
+// of standard input holds a table and a key with their declared lengths and
+// the expected JSON request, or a minus sign for a refusal.
+// packages: iroha_data_model iroha
+mod probe;
+mod rows_prior;
+use probe::Calls;
+use std::bytes::equal;
+
+// std::bytes::repeat checks every earlier byte at each step.
+fn marked(size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size);
+    assert room;
+    for i in 0usize..size { vec_push(&mut out, 0xa5); }
+    out
+}
+
+// The whole destination and eight bytes after its capacity: the request and
+// the old bytes, or only old bytes after a refusal.
+fn stored(prior: bool, table: &[u8], tn: usize, key: &[u8], kn: usize, body: &[u8], capacity: usize) -> bool uses alloc {
+    let mut out = marked(capacity + 8);
+    let accept = body.len() > 0 && body.len() <= capacity;
+    let mut found: Option<usize> = None;
+    if prior {
+        found = rows_prior::selection(&table, tn, &key, kn, &mut out[0..capacity]);
+    } else {
+        found = state_rows_query::selection(&table, tn, &key, kn, &mut out[0..capacity]);
+    }
+    let mut from: usize = 0;
+    if accept {
+        if found != Some(body.len()) || !equal(&out[0..body.len()], &body) { return false; }
+        from = body.len();
+    } else if found != None {
+        return false;
+    }
+    for i in from..capacity + 8 { if out[i] != 0xa5 { return false; } }
+    true
+}
+
+fn check(calls: &mut Calls, table: &[u8], tn: usize, key: &[u8], kn: usize, body: &[u8], capacity: usize) uses alloc {
+    let now = stored(false, &table, tn, &key, kn, &body, capacity);
+    let before = stored(true, &table, tn, &key, kn, &body, capacity);
+    probe::record(&mut calls, now && before);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(16777216);
+    let mut accepted = probe::calls();
+    let mut refused = probe::calls();
+    while probe::more(&cases) {
+        let table = probe::octets(&mut cases);
+        let tn = probe::number(&mut cases) as usize;
+        let key = probe::octets(&mut cases);
+        let kn = probe::number(&mut cases) as usize;
+        let body = probe::token(&mut cases);
+        if probe::complete(&cases) {
+            if equal(&body, b"-") {
+                // Refused with an empty destination and with ample room.
+                check(&mut refused, &table, tn, &key, kn, b"", 0);
+                check(&mut refused, &table, tn, &key, kn, b"", 8500);
+            } else if body.len() == 0 {
+                probe::refuse(&mut cases);
+            } else {
+                // Both sides of the exact size, and no room at all.
+                let size = body.len();
+                check(&mut accepted, &table, tn, &key, kn, &body, 0);
+                check(&mut accepted, &table, tn, &key, kn, &body, size - 1);
+                check(&mut accepted, &table, tn, &key, kn, &body, size);
+                check(&mut accepted, &table, tn, &key, kn, &body, size + 7);
+            }
+        }
+    }
+    let a = probe::report(&accepted, b"state_rows_query::selection accepting");
+    let b = probe::report(&refused, b"state_rows_query::selection refusing");
+    probe::status(&cases, a && b)
+}

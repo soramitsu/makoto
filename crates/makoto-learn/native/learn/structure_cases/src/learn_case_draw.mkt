@@ -1,0 +1,259 @@
+use learn_failure::{plain, put};
+use ml_error::Error;
+
+pub fn next(state: &mut u64) -> u64 {
+    state = state *% 6364136223846793005 +% 1442695040888963407;
+    let high: u64 = state >> 33;
+    if high < 2147483648 { high } else { 0 }
+}
+
+pub fn below(state: &mut u64, n: u64) -> u64 {
+    let v = next(&mut state);
+    v % n
+}
+
+pub fn byte(state: &mut u64) -> u64 {
+    let kind = below(&mut state, 4);
+    let value = below(&mut state, 256);
+    match kind {
+        0 => value,
+        1 => value % 12,
+        2 => value % 64,
+        _ => 0,
+    }
+}
+
+fn row(state: &mut u64, n: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..n {
+        let one = byte(&mut state);
+        put(&mut out, one as% u8)?;
+    }
+    Ok(out)
+}
+
+pub fn weights(state: &mut u64, n: usize) -> Result<Vec<i32>, Failure> {
+    let mut out: Vec<i32> = vec_new();
+    for i in 0..n
+        invariant out.len() == i
+    {
+        let w = below(&mut state, 5);
+        put(&mut out, (w as% i32) -% 2)?;
+    }
+    Ok(out)
+}
+
+pub fn matrix(state: &mut u64, rows: usize, columns: usize) -> Result<Vec<Vec<i32>>, Failure> {
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..rows
+        invariant out.len() == i
+    {
+        let one = weights(&mut state, columns)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+pub fn bias(state: &mut u64) -> i32 {
+    let kind = below(&mut state, 3);
+    let value = below(&mut state, 511);
+    match kind {
+        0 => 0,
+        1 => (value % 41) as i32 - 20,
+        _ => value as i32 - 255,
+    }
+}
+
+pub fn biases(state: &mut u64, n: usize) -> Result<Vec<i32>, Failure> {
+    let mut out: Vec<i32> = vec_new();
+    for i in 0..n
+        invariant out.len() == i
+    {
+        let one = bias(&mut state);
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// Break one part of a graph.
+fn spoil(g: &mut Graph, kind: u64) -> Result<(), Failure>
+    uses alloc
+{
+    let n: usize = g.nodes.len();
+    match kind {
+        0 => {
+            g.root = n;
+        }
+        1 => {
+            if g.edges.len() > 0 {
+                g.edges[0] = [n, 0];
+            }
+        }
+        2 => {
+            if g.nodes.len() > 0 {
+                put(&mut g.nodes[0], 0u8)?;
+            }
+        }
+        3 => {
+            put(&mut g.edge_features, vec_new())?;
+        }
+        4 => {
+            if g.edge_features.len() > 0 {
+                put(&mut g.edge_features[0], 1u8)?;
+            }
+        }
+        5 => {
+            put(&mut g.nodes, vec_new())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn table(state: &mut u64, rows: u64, columns: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..rows {
+        let one = row(&mut state, columns)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+pub fn graph(
+    state: &mut u64,
+    most: u64,
+    node_width: usize,
+    edge_width: usize,
+    broken: bool,
+) -> Result<Graph, Failure> {
+    if most == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let last = below(&mut state, most);
+    let n: u64 = if last < 1000000 { last + 1 } else { 1 };
+    let m = below(&mut state, 2 * n + 1);
+    let root = below(&mut state, n);
+    let nodes = table(&mut state, n, node_width)?;
+    let mut edges: Vec<[usize; 2]> = vec_new();
+    for i in 0..m {
+        let u = below(&mut state, n);
+        let v = below(&mut state, n);
+        put(&mut edges, [u as% usize, v as% usize])?;
+    }
+    let bare = below(&mut state, 2);
+    let rows: u64 = if edge_width > 0 || bare == 1 { m } else { 0 };
+    let features = table(&mut state, rows, edge_width)?;
+    let kind = below(&mut state, 24);
+    let mut g = Graph { nodes: nodes, edges: edges, edge_features: features, root: root as% usize };
+    if broken {
+        spoil(&mut g, kind)?;
+    }
+    Ok(g)
+}
+
+fn field(state: &mut u64) -> i64 {
+    let kind = below(&mut state, 5);
+    let drawn = below(&mut state, 300);
+    let value: i64 = drawn as% i64;
+    match kind {
+        0 => value -% 40,
+        1 => value % 16,
+        2 => value % 64,
+        3 => 0,
+        _ => 0i64 -% value % 9,
+    }
+}
+
+/// Node `i` of a tree with `n` nodes that starts at `start`.
+fn node(state: &mut u64, start: usize, i: u64, n: u64, fields: usize, links: usize) -> Result<
+    Node,
+    Failure,
+>
+    uses alloc
+    requires n > 0
+{
+    let mut payload: Vec<i64> = vec_new();
+    for f in 0..fields {
+        let one = field(&mut state);
+        put(&mut payload, one)?;
+    }
+    let mut children: Vec<Option<usize>> = vec_new();
+    for l in 0..links {
+        let kind = below(&mut state, 3);
+        let j = below(&mut state, n);
+        let mut child: Option<usize> = None;
+        if i > 0 {
+            if kind > 0 {
+                child = Some(start +% ((j % i) as% usize));
+            }
+        }
+        put(&mut children, child)?;
+    }
+    Ok(Node { payload: payload, children: children })
+}
+
+/// Break one part of a node in a forest of `total` nodes.
+fn spoil_node(one: &mut Node, total: usize, kind: u64) -> Result<(), Failure>
+    uses alloc
+{
+    match kind {
+        0 => {
+            if one.children.len() > 0 {
+                one.children[0] = Some(total);
+            }
+        }
+        1 => {
+            put(&mut one.payload, 1i64)?;
+        }
+        2 => {
+            if one.payload.len() > 0 {
+                one.payload[0] = 1099511627776;
+            }
+        }
+        3 => {
+            put(&mut one.children, None)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn forest(
+    state: &mut u64,
+    trees: usize,
+    most: u64,
+    fields: usize,
+    links: usize,
+    broken: bool,
+) -> Result<Forest, Failure> {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    if trees == 0 {
+        return Ok(Forest { nodes: nodes, roots: roots });
+    }
+    if most == 0 {
+        return Err(plain(Error::Domain));
+    }
+    for t in 0..trees {
+        let last = below(&mut state, most);
+        let n: u64 = if last < 1000000 { last + 1 } else { 1 };
+        let start: usize = nodes.len();
+        for i in 0..n {
+            let one = node(&mut state, start, i, n, fields, links)?;
+            put(&mut nodes, one)?;
+        }
+        put(&mut roots, nodes.len() -% 1)?;
+    }
+    let kind = below(&mut state, 16);
+    let total: usize = nodes.len();
+    let drawn = below(&mut state, if total == 0 { 1 } else { total as% u64 });
+    let at: usize = drawn as% usize;
+    if broken && at < nodes.len() {
+        spoil_node(&mut nodes[at], total, kind)?;
+    }
+    Ok(Forest { nodes: nodes, roots: roots })
+}

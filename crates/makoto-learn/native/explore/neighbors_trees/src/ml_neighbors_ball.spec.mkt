@@ -1,0 +1,71 @@
+use ml_neighbors_kernel::Measure;
+
+// Balls, the bounds of the ball tree.
+//
+// The numbers of a pair of children are `2 * dims + 2`: the two radii, and then for coordinate
+// `j` the centres of the first and of the second child.
+//
+// Why a ball never hides a neighbour. Let `c` be a centre, `R` the largest computed distance
+// from `c` to a point of the node, `D` the computed distance from the query `q` to `c`, and `x`
+// a point of the node. Exact distances satisfy `d(q, x) >= d(q, c) - d(c, x)`. This is the
+// triangle inequality, which every length of a difference has, and `c` can be any numbers. A
+// computed distance differs from the exact one by at most `(n + 18) u` of itself (see the
+// README), with `u` = 2^-53 and `n` columns. So the computed distance of `x` is at least
+// `D - R - e (D + R)` with `e` a little above `(2 n + 36) u`. The bound here takes away
+// `slack = (8 n + 2048) u` times `D + R` instead, which leaves more than the few roundings of
+// the subtraction itself. Another `slack` of the result covers squaring it into the units of
+// totals. Four of the least positive numbers cover results that are subnormal.
+//
+// The sums of squares have two more borders. One below 2^-900 may have lost digits and one
+// above the largest number is infinite. A radius from a sum below 2^-900 counts as 2^-450, and
+// a query for which the sum to the centre is on the wrong side of either border gets the bound
+// 0, so the node is looked at. A node with an infinite radius gets 0 as well.
+//
+// `Half` is half of a squared Euclidean distance between unit vectors. The balls hold these
+// vectors, so the triangle inequality is that of the Euclidean distance, although cosine and
+// correlation distances do not have one.
+
+/// Write the centre, the mean, and the radius of the rows `ids` of a table into the numbers of
+/// a pair, for the first child if `side` is 0 and for the second if it is 1. An entry of `ids`
+/// that is not a row is left out. `centre` is work space.
+pub fn write_ball(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    side: usize,
+    pair: &mut [f64],
+    centre: &mut [f64],
+)
+    requires rows.len() == count * dims && pair.len() == 2 * dims + 2 && side < 2
+    requires centre.len() == dims
+    ensures pair.len() == old(pair).len()
+    ensures centre.len() == old(centre).len();
+
+/// Put into `keys` the places of the rows `ids` along the line from the row that is farthest
+/// from the centre of child `side` to the row that is farthest from that one. `centre` is work
+/// space.
+pub fn along(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    side: usize,
+    pair: &[f64],
+    centre: &mut [f64],
+    keys: &mut [f64],
+)
+    requires rows.len() == count * dims && pair.len() == 2 * dims + 2 && side < 2
+    requires centre.len() == dims && ids.len() == keys.len()
+    ensures keys.len() == old(keys).len()
+    ensures centre.len() == old(centre).len();
+
+/// Put a number into `low` for each child of a pair: every point of that child has a total of
+/// at least this for the query `q`. `near` gets the totals of the centres, which tell the
+/// nearer child when both bounds are 0.
+pub fn ball_totals(m: Measure, pair: &[f64], q: &[f64], low: &mut [f64], near: &mut [f64])
+    requires pair.len() == 2 * q.len() + 2 && low.len() == 2 && near.len() == 2
+    ensures low.len() == old(low).len()
+    ensures near.len() == old(near).len();

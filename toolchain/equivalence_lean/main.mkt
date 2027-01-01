@@ -1,0 +1,84 @@
+// Write the Lean text that asks whether two functions of a Core program are
+// equal on all inputs.
+//   equivalence-lean text CORE.json MODULE::NAME MODULE::NAME
+//   equivalence-lean history CORE.json MODULE::NAME MODULE::NAME
+//                                   the same for functions that take other
+//                                   steps: with the history of all calls
+//   equivalence-lean plan ..., history-plan ...
+//                                   only the number of steps of the plan and
+//                                   what a report says about it
+//   equivalence-lean semantics, alignment
+//                                   the fixed parts of the texts
+// THE TEXT IS A QUESTION. Nothing is proved before Lean has accepted it.
+// The command fails when there is no text.
+use std::file_args::path_argument;
+use std::bytes::equal;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+
+fn find(p: &Image, name: &[u8]) -> Option<u64> uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let mut own: Vec<u8> = vec_new();
+        core_types::put_name(&p,get(&p,item(&p,fns,i),core_ids::FUNC_NAME),&mut own);
+        if equal(&own,&name) { return Some(i as u64); }
+    }
+    None
+}
+
+fn fixed(mode: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&mode,b"semantics") { el_lean::semantics(&mut out); }
+    if equal(&mode,b"alignment") { el_lean::alignment(&mut out); }
+    out
+}
+
+fn show(m: &el_module::Module, plan: bool) uses io {
+    if !plan { print_bytes(&m.text); return; }
+    print_uint(m.loops as u64);
+    print_bytes(b" ");
+    print_bytes(&m.alignment);
+    println();
+}
+
+// Why there is no text. Rust has words only for REFUSED, and only after the
+// history form: a pair without a plain text goes on to that form.
+enum End { Done, Usage, Input, Name, Plain, Refused }
+
+fn run() -> End uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(m) => m, None => { return End::Usage; }, };
+    let part = fixed(&mode);
+    if part.len() > 0 { print_bytes(&part); return End::Done; }
+    let plan = equal(&mode,b"plan") || equal(&mode,b"history-plan");
+    let traced = equal(&mode,b"history") || equal(&mode,b"history-plan");
+    if !plan && !traced && !equal(&mode,b"text") { return End::Usage; }
+    let path = match path_argument(2) { Some(m) => m, None => { return End::Usage; }, };
+    let a = match path_argument(3) { Some(m) => m, None => { return End::Usage; }, };
+    let b = match path_argument(4) { Some(m) => m, None => { return End::Usage; }, };
+    let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return End::Input; }, };
+    let mut w = match cm_work::open() { Some(open) => open, None => { return End::Input; }, };
+    let program = match wire::named(&w.s,b"Program") { Some(id) => id, None => { return End::Input; }, };
+    let p = match image::decode(&w.s,program,&input) { Some(image) => image, None => { return End::Input; }, };
+    let left = match find(&p,&a) { Some(id) => id, None => { return End::Name; }, };
+    let right = match find(&p,&b) { Some(id) => id, None => { return End::Name; }, };
+    let made = el_module::module(&mut w,&p,left,right,traced);
+    match made {
+        Some(m) => { show(&m,plan); End::Done },
+        None => { if traced { End::Refused } else { End::Plain } },
+    }
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        End::Done => { return; },
+        End::Usage => { eprint_bytes(b"usage: equivalence-lean text|history|plan|history-plan CORE.json LEFT RIGHT, or semantics, or alignment"); },
+        End::Input => { eprint_bytes(b"this is no Core program"); },
+        End::Name => { eprint_bytes(b"the program has no such function"); },
+        End::Plain => { eprint_bytes(b"there is no text without a history"); },
+        End::Refused => { eprint_bytes(&el_module::REFUSED); },
+    }
+    eprint_bytes(b"\n");
+    assert false;
+}

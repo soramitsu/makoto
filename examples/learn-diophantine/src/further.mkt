@@ -1,0 +1,288 @@
+// A second harvest. Match the trial order of --arrivals, replaying
+// only its bounded fourth search on the first expanded graph.
+pub fn harvest(data: &mut [usize], all: &mut Vec<BigInt>, origins: &mut Vec<usize>) uses alloc, io {
+    let mut prior: Vec<BigInt> = vec_new();
+    let mut labels: Vec<usize> = vec_new();
+    arrivals::collect(&mut data,&mut prior,&mut labels);
+    let mut graph: Vec<usize> = vec_new();
+    let mut links = [0usize;3];
+    arrivals::links(&prior,&mut graph,&mut links);
+    let n = prior.len()/2;
+    let mut stats = [0usize;8];
+    print_str("# fourth,source,arrivals_trial,a,b,c,value"); println();
+    for id in 0usize..labels.len() {
+        let i = 2*id;
+        for j in (i+1)..n {
+            if graph[i*n+j] == 0 { continue; }
+            for k in (j+1)..n {
+                if !arrivals::allowed(i,j,k,n,&graph) { continue; }
+                let mut three: Vec<BigInt> = vec_new();
+                arrivals::triple(&prior,i,j,k,&mut three);
+                stats[0] += 1;
+                let mut hits: Vec<BigInt> = vec_new();
+                let cap = powers::triple_limit(&three);
+                powers::bounded(&three,cap,&mut data,&mut hits,&mut stats[1..5]);
+                for h in 0usize..hits.len()/2 {
+                    let x = sixths::get(&hits,h);
+                    if arrivals::same(&prior,x) { continue; }
+                    assert reseed::meets(&three,x);
+                    stats[5] += 1;
+                    print_str("fourth,"); print_uint(labels[id] as u64); print_str(",");
+                    print_uint((stats[0]+1) as u64); print_str(",");
+                    for p in 0usize..3 { sixths::show(sixths::get(&three,p)); print_str(","); }
+                    sixths::show(x); println();
+                    let u = arrivals::unsigned(x);
+                    if arrivals::same(&all,u) { continue; }
+                    arrivals::insert(&mut all,u);
+                    arrivals::insert(&mut all,interpolate::Ratio { n: -u.n, d: u.d });
+                    assert vec_try_reserve(&mut origins,1);
+                    vec_push(&mut origins,labels[id]);
+                }
+            }
+        }
+    }
+    assert stats[0] == 574 && stats[4] == 1056 && stats[5] == 324;
+    assert all.len() == 4*origins.len();
+    for j in 0usize..n { arrivals::insert(&mut all,sixths::get(&prior,j)); }
+    stats[6] = origins.len(); stats[7] = all.len()/2;
+    assert stats[7] == n+2*stats[6];
+    print_str("# second,triples,classes,probes,primitive,hits,outside,new_abs,signed"); println();
+    print_str("second,"); triangles::show(&stats);
+}
+
+// Let F(t) = 1+(s1*t+s2*t²+s3*t³)/D. Interpolate Q(t) at x
+// with its derivative, and at z with either sign of its ordinate.
+// The scaled ordinate x.y equals D*x.d²*Q(x).
+fn contact(three: &[BigInt], x: triangles::Node, z: triangles::Node) -> interpolate::Ratio {
+    let gap = z.n*x.d-x.n*z.d;
+    if gap == 0 || x.y == 0 { return interpolate::Ratio { n: 0, d: 0 }; }
+    let mut d = 1BigInt;
+    let mut s1 = 0BigInt;
+    let mut s2 = 0BigInt;
+    let mut s3 = 0BigInt;
+    for i in 0usize..3 {
+        let q = sixths::get(&three,i);
+        s3 = s3*q.d+s2*q.n;
+        s2 = s2*q.d+s1*q.n;
+        s1 = s1*q.d+d*q.n;
+        d *= q.d;
+    }
+    // Q'(x) = m/e and Q''/2 = u/(D*e*gap²).
+    let e = 2*x.y;
+    let m = s1*x.d*x.d+2*s2*x.n*x.d+3*s3*x.n*x.n;
+    let u = e*(z.y*x.d*x.d-x.y*z.d*z.d)-m*d*gap*x.d*z.d;
+    if u == 0 { return interpolate::Ratio { n: 0, d: 0 }; }
+    // By Vieta the fourth abscissa is 2x-z+C/L²-2Q'(x)/L.
+    let a = d*gap*gap*(s3*e*e*gap*gap-2*m*u);
+    let b = u*u;
+    let h = x.d*z.d;
+    interpolate::reduced(interpolate::Ratio { n: a*h+(2*x.n*z.d-z.n*x.d)*b, d: b*h })
+}
+
+// Copy up to count unseen values of least height. Stable on ties.
+fn extend(values: &mut Vec<BigInt>, candidates: &[BigInt], count: usize) uses alloc {
+    for r in 0usize..count {
+        let mut best = candidates.len();
+        for i in 0usize..candidates.len()/2 {
+            let w = sixths::get(&candidates,i);
+            if arrivals::same(&values,w) { continue; }
+            if best == candidates.len() || triangles::height(w) < triangles::height(sixths::get(&candidates,best)) { best = i; }
+        }
+        if best == candidates.len() { break; }
+        arrivals::insert(&mut values,sixths::get(&candidates,best));
+    }
+}
+
+fn contacts(three: &[BigInt], vals: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    let mut first: Vec<BigInt> = vec_new();
+    extend(&mut first,&vals,3);
+    let mut more: Vec<BigInt> = vec_new();
+    for i in 0usize..first.len()/2 {
+        let x = triangles::node(&three,sixths::get(&first,i));
+        for j in 0usize..(1+first.len()/2) {
+            if j == i+1 { continue; }
+            let r = if j == 0 { interpolate::Ratio { n: 0, d: 1 } } else { sixths::get(&first,j-1) };
+            let mut z = triangles::node(&three,r);
+            for sign in 0usize..2 {
+                if sign == 1 { z.y = -z.y; }
+                stats[0] += 1;
+                let w = contact(&three,x,z);
+                if w.n == 0 || w.d == 0 || arrivals::same(&vals,w) || arrivals::same(&more,w) { continue; }
+                if reseed::meets(&three,w) { arrivals::insert(&mut more,w); }
+            }
+        }
+    }
+    stats[1] += more.len()/2;
+    let before = vals.len()/2;
+    assert before <= 15;
+    extend(&mut vals,&more,15-before);
+    stats[2] += vals.len()/2-before;
+}
+
+fn explore(three: &[BigInt], pool: &[BigInt], cap: usize, source: usize, trial: usize, data: &mut [usize], rng: &mut [u64], bench: &mut [usize], stats: &mut [usize], union: &mut Vec<BigInt>) uses alloc, io {
+    let mut vals: Vec<BigInt> = vec_new();
+    powers::bounded(&three,cap,&mut data,&mut vals,&mut stats[0..4]);
+    for i in 0usize..vals.len()/2 {
+        let x = sixths::get(&vals,i);
+        assert reseed::meets(&three,x);
+        if arrivals::same(&pool,x) { continue; }
+        stats[4] += 1;
+        if source > 0 {
+            print_str("outside,"); print_uint(source as u64); print_str(","); print_uint(trial as u64);
+            print_str(","); sixths::show(x); println();
+        }
+    }
+    reseed::seeds(&three,&pool,&mut vals);
+    stats[5] = vals.len()/2;
+    contacts(&three,&mut vals,&mut stats[6..9]);
+    if vals.len() == 0 { return; }
+    pooled::include(&mut union,&vals);
+    reseed::probe(&three,&vals,&mut rng,&mut bench);
+    let mut live: Vec<BigInt> = vec_new();
+    reseed::recover(&three,&vals,&mut data,&mut live,&mut stats[9..16]);
+    reseed::search(&three,&vals,&live,&three[0..0],source,trial,&mut stats[16..22]);
+}
+
+pub fn run() uses alloc, io {
+    let mut data = [0usize;45100];
+    let mut all: Vec<BigInt> = vec_new();
+    let mut origins: Vec<usize> = vec_new();
+    harvest(&mut data,&mut all,&mut origins);
+    let mut graph: Vec<usize> = vec_new();
+    let mut links = [0usize;3];
+    arrivals::links(&all,&mut graph,&mut links);
+    print_str("# global,pairs,passes,edges"); println();
+    print_str("global,"); triangles::show(&links);
+    let n = all.len()/2;
+    let mut union: Vec<BigInt> = vec_new();
+    pooled::include(&mut union,&all);
+    let mut counts = [0usize;8];
+    let mut total = [0usize;22];
+    let mut bench = [0usize;9];
+    let mut rng = [42u64];
+    print_str("# outside,source,trial,value"); println();
+    print_str("# row,source,trial,a,b,c,cap,classes,probes,primitive,direct,external,base,contacts,valid,added,inputs,expressions,invalid,pairs,passes,kept,distinct,exact_pairs,edges,t20,t21,initial,changed"); println();
+    for id in 0usize..origins.len() {
+        let i = 2*id;
+        for j in (i+1)..n {
+            if graph[i*n+j] == 0 { continue; }
+            for k in (j+1)..n {
+                if !arrivals::allowed(i,j,k,n,&graph) { continue; }
+                let mut three: Vec<BigInt> = vec_new();
+                arrivals::triple(&all,i,j,k,&mut three);
+                counts[0] += 1;
+                if j < 2*origins.len() { counts[1] += 1; }
+                let cap = powers::triple_limit(&three);
+                if cap >= 100000 { counts[2] += 1; }
+                if cap >= 300000 { counts[3] += 1; }
+                if cap >= 1000000 { counts[4] += 1; }
+                if cap >= 3000000 { counts[5] += 1; }
+                if cap >= 10000000 { counts[6] += 1; }
+                let mut pool: Vec<BigInt> = vec_new();
+                for h in 0usize..n {
+                    if graph[i*n+h]+graph[j*n+h]+graph[k*n+h] == 3 { arrivals::insert(&mut pool,sixths::get(&all,h)); }
+                }
+                counts[7] += pool.len()/2;
+                let trial = counts[0]+1;
+                let mut measured = [0usize;22];
+                explore(&three,&pool,cap,origins[id],trial,&mut data,&mut rng,&mut bench,&mut measured,&mut union);
+                print_str("row,"); print_uint(origins[id] as u64); print_str(","); print_uint(trial as u64); print_str(",");
+                for h in 0usize..3 { sixths::show(sixths::get(&three,h)); print_str(","); }
+                print_uint(cap as u64); print_str(","); triangles::show(&measured);
+                for h in 0usize..22 { total[h] += measured[h]; }
+            }
+        }
+    }
+    print_str("# counts,triples,multiple_new,ge100k,ge300k,ge1m,ge3m,ge10m,common"); println();
+    print_str("counts,"); triangles::show(&counts);
+    print_str("totals,,,,,,,"); triangles::show(&total);
+    print_str("# probes,pools,learn,shuffle,height,formula,learn_two,shuffle_two,height_two,formula_two"); println();
+    print_str("probes,"); triangles::show(&bench);
+    pooled::run(&union);
+}
+
+#[test]
+fn shifted_contact_both_signs() uses alloc {
+    let mut three: Vec<BigInt> = vec_new();
+    parabola::put(&mut three,1,1);
+    parabola::put(&mut three,3,1);
+    parabola::put(&mut three,8,1);
+    let x = triangles::node(&three,interpolate::Ratio { n: 120, d: 1 });
+    let mut z = triangles::node(&three,interpolate::Ratio { n: 0, d: 1 });
+    assert x.y == 6479 && z.y == 1;
+    let q = contact(&three,z,x);
+    assert q.n == 777480 && q.d == 8288641;
+    assert contact(&three,x,x).d == 0;
+    let singular = triangles::Node { n: -1, d: 8, y: 0 };
+    assert contact(&three,singular,z).d == 0;
+    let mut values: Vec<BigInt> = vec_new();
+    for sign in 0usize..2 {
+        if sign == 1 { z.y = -z.y; }
+        let w = contact(&three,x,z);
+        assert w.d > 0 && w.n != 120*w.d && reseed::meets(&three,w);
+        assert !reseed::meets(&three,interpolate::Ratio { n: w.n+1, d: w.d });
+        // Solve in monomial coordinates, Q(t) = z.y+(k*t+l*t²)/h.
+        // Independently check Q(w)² = (1+w)(1+3w)(1+8w).
+        let m = 11BigInt*11*19*19*8+11BigInt*11*31*31*3+19BigInt*19*31*31;
+        let b = 2*x.y;
+        let h = b*120*120;
+        let l = 120*m-b*(x.y-z.y);
+        let k = 120*(2*b*(x.y-z.y)-120*m);
+        let v = z.y*h*w.d*w.d+k*w.n*w.d+l*w.n*w.n;
+        assert v*v == h*h*w.d*(w.d+w.n)*(w.d+3*w.n)*(w.d+8*w.n);
+        arrivals::insert(&mut values,w);
+    }
+    assert values.len() == 4;
+}
+
+#[test]
+fn fractional_contact_and_order() uses alloc {
+    let mut three: Vec<BigInt> = vec_new();
+    parabola::put(&mut three,1,1);
+    parabola::put(&mut three,3,1);
+    parabola::put(&mut three,8,1);
+    let x = triangles::node(&three,interpolate::Ratio { n: 120, d: 1 });
+    let mut z = triangles::node(&three,interpolate::Ratio { n: 777480, d: 8288641 });
+    let zero = contact(&three,x,z);
+    assert zero.n == 0 && zero.d == 1 && !reseed::meets(&three,zero);
+    z.y = -z.y;
+    let w = contact(&three,x,z);
+    assert reseed::meets(&three,w);
+    // Multiplying the anchors by -7/2 divides every abscissa by -7/2.
+    let mut scaled: Vec<BigInt> = vec_new();
+    parabola::put(&mut scaled,-7,2);
+    parabola::put(&mut scaled,-21,2);
+    parabola::put(&mut scaled,-28,1);
+    let a = triangles::node(&scaled,interpolate::Ratio { n: -240, d: 7 });
+    let mut b = triangles::node(&scaled,interpolate::Ratio { n: -2*z.n, d: 7*z.d });
+    b.y = -b.y;
+    let r = contact(&scaled,a,b);
+    assert r.d > 0 && reseed::meets(&scaled,r) && 7*w.d*r.n == -2*r.d*w.n;
+    let mut candidates: Vec<BigInt> = vec_new();
+    parabola::put(&mut candidates,5,7);
+    parabola::put(&mut candidates,-5,7);
+    parabola::put(&mut candidates,1,2);
+    let mut vals: Vec<BigInt> = vec_new();
+    extend(&mut vals,&candidates,2);
+    assert vals.len() == 4 && vals[0] == 1 && vals[2] == 5;
+    extend(&mut vals,&candidates,2);
+    assert vals.len() == 6 && vals[4] == -5;
+}
+
+#[test]
+fn further_positive_and_deleted_vertex() uses alloc, io {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(0,&mut row);
+    let mut data = [0usize;45100];
+    let mut bench = [0usize;9];
+    let mut trial = [0usize;22];
+    let mut rng = [42u64];
+    let mut union: Vec<BigInt> = vec_new();
+    explore(&row[0..6],&row[6..14],200,0,0,&mut data,&mut rng,&mut bench,&mut trial,&mut union);
+    assert trial[6] == 18 && trial[7] > 0 && trial[9] == trial[5]+trial[8];
+    assert trial[9] <= 15 && bench[0] == 1;
+    assert trial[18] == 1 && trial[19] == 0 && trial[20] == 1 && trial[21] == 1;
+    let mut stats = [0usize;6];
+    reseed::search(&row[0..6],&row[6..12],&row[6..12],&row[0..0],0,0,&mut stats);
+    assert stats[0] == 3 && stats[1] == 3 && stats[2] == 0 && stats[3] == 0;
+}

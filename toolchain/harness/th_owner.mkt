@@ -1,0 +1,253 @@
+// Linear owners in examples. A case may start with a wrapper of a single
+// field that owns nothing: the example constructs it in its own module, and
+// the harness takes it apart again. A running task, a shared allocation or a
+// handle of the host is never made here.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_types::append;
+use int_heap::Heap;
+use int_heap::V;
+use th_build::Gen;
+use th_build::consume;
+use th_build::fresh;
+use th_build::local;
+use th_build::pair;
+use th_build::refuse;
+use th_value::REFUSE;
+use val_types::is_linear;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_U8;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_VARIANT;
+use core_ids::QNAME_MODULE;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_UNPACK;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPEC_KIND;
+use core_ids::STMTKIND_DROP;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+
+// Whether a struct type is declared linear itself.
+pub fn declared_linear(p: &Image, id: u64) -> bool {
+    let def = core_types::type_def(&p,id);
+    tag(&p,def) == TYPEDEF_STRUCT && get(&p,payload(&p,def),STRUCTDEF_LINEAR) == 1
+}
+
+// Whether a wrapper owns nothing. The POSIX runtime gives handles out from
+// generation one, so the numbers 0 and 1 are none of them. That does not
+// hold for other small numbers.
+fn detached(g: &Gen, p: &Image, h: &Heap, module: u64, id: u64, v: V) -> bool uses alloc {
+    let fields = int_types::struct_fields(&p,id);
+    if len(&p,fields) != 1 || int_heap::len(&h,v.d) != 1 { return false; }
+    let name = get(&p,payload(&p,core_types::type_def(&p,id)),STRUCTDEF_NAME);
+    if get(&p,name,QNAME_MODULE) != module { return false; }
+    let ty = int_types::field_type(&p,fields,0);
+    let x = int_heap::at(&h,v.d,0);
+    let k = tag(&p,ty);
+    if k == TY_OPTION { return x.t & 31 == int_heap::NONE; }
+    if k == TY_INT && int_heap::is_int(x) && int_heap::int_type(x) == payload(&p,ty) {
+        if payload(&p,ty) == INTTY_U8 { return int_heap::is_zero(x); }
+        if payload(&p,ty) == INTTY_I64 { return g.posix && x.t & 31 == int_heap::INT && !int_heap::is_negative(x) && x.d <= 1; }
+        return false;
+    }
+    if k == TY_STRUCT && x.t & 31 == int_heap::STRUCT && x.t >> 32 == payload(&p,ty) {
+        return !is_linear(&p,&g.kinds,ty) && plain(&p,&h,x,true);
+    }
+    false
+}
+
+// Whether a value holds no resource. This walks the value, since its type
+// may be recursive. In a fixture a number that could be a handle counts as
+// one, so that a record inside a wrapper cannot hide it. Elsewhere a shared
+// mutex is allowed, which prints as an opaque cell.
+pub fn plain(p: &Image, h: &Heap, value: V, fixture: bool) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,value.t);
+    append(&mut todo,value.d);
+    while todo.len() > 0 {
+        let top = todo.len()-2;
+        let v = V { t: todo[top], d: todo[top+1] };
+        th_text::shorten(&mut todo,top);
+        let k = v.t & 31;
+        if k == int_heap::MUTEX || k == int_heap::ATOMIC || k == int_heap::TASK { return false; }
+        if int_heap::is_int(v) {
+            if !fixture { continue; }
+            if k == int_heap::BIG || int_heap::int_type(v) == int_heap::BIGINT || int_heap::int_type(v) == int_heap::BIGUINT { return false; }
+            // The payload of -1, the only number below zero that is allowed.
+            if int_heap::is_negative(v) { if v.d != 18446744073709551615 { return false; } }
+            else if v.d >= 16777216 { return false; }
+            continue;
+        }
+        if k == int_heap::SHARED {
+            let inner = int_heap::at(&h,v.d,0);
+            if fixture || inner.t & 31 != int_heap::MUTEX { return false; }
+            continue;
+        }
+        if k == int_heap::STRUCT && declared_linear(&p,v.t >> 32) { return false; }
+        if !int_heap::is_block(v) { continue; }
+        for i in 0usize..int_heap::len(&h,v.d) {
+            let x = int_heap::at(&h,v.d,i);
+            append(&mut todo,x.t);
+            append(&mut todo,x.d);
+        }
+    }
+    true
+}
+
+// Whether the harness can take a value of this type apart after printing it.
+// In a linear sum even a field with an absent owner would need a consumer
+// that recurs, so only variants without linear fields are supported.
+fn supported(g: &Gen, p: &Image, h: &Heap, module: u64, ty: u64, v: V) -> bool uses alloc {
+    if !is_linear(&p,&g.kinds,ty) { return plain(&p,&h,v,false); }
+    let k = tag(&p,ty);
+    let id = payload(&p,ty);
+    if k == TY_STRUCT && v.t & 31 == int_heap::STRUCT && v.t >> 32 == id { return declared_linear(&p,id) && detached(&g,&p,&h,module,id,v); }
+    if k == TY_OPTION { return v.t & 31 == int_heap::NONE; }
+    if k == TY_ENUM && (v.t & 31 == int_heap::ENUM || v.t & 31 == int_heap::VARIANT) && v.t >> 32 == id {
+        let variant = int_eval::tag_of(&h,v);
+        if variant >= int_types::variant_count(&p,id) as u64 { return false; }
+        let row = int_types::variant_types(&p,id,variant);
+        for i in 0usize..len(&p,row) { if is_linear(&p,&g.kinds,item(&p,row,i)) { return false; } }
+        return plain(&p,&h,v,false);
+    }
+    false
+}
+
+// Refuse a case whose result or referents hold a resource. The outputs are
+// those of the interpreter, the result first.
+pub fn check_outputs(g: &mut Gen, p: &Image, h: &Heap, ex: u64) -> Option<()> uses alloc {
+    if g.outputs.len() == 0 { return Some(()); }
+    let f = g.fns[get(&p,ex,EXAMPLE_CALLEE) as usize];
+    let module = get(&p,get(&p,ex,EXAMPLE_NAME),QNAME_MODULE);
+    let first = V { t: g.outputs[0], d: g.outputs[1] };
+    let mut good = supported(&g,&p,&h,module,get(&p,f,FUNC_RET),first);
+    let params = get(&p,f,FUNC_PARAMS);
+    let mut at = 2usize;
+    for i in 0usize..len(&p,params) {
+        let q = item(&p,params,i);
+        if get(&p,q,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let v = V { t: g.outputs[at], d: g.outputs[at+1] };
+        at += 2;
+        let ty = get(&p,item(&p,get(&p,f,FUNC_LOCALS),get(&p,q,PARAM_LOCAL) as usize),LOCALDECL_TY);
+        if v.t != 0 && good { good = supported(&g,&p,&h,module,ty,v); }
+    }
+    if good { return Some(()); }
+    let gone = refuse(&mut g,b"cannot observe a live or nested linear resource in an example");
+    None
+}
+
+// Make an argument. Only the outer value may be a linear wrapper. `source`
+// is the expression of the example, which has to build it by its name.
+pub fn argument(g: &mut Gen, p: &mut Image, h: &mut Heap, out: &mut Vec<u64>, v: V, ty: u64, mode: u64, module: u64, source: u64) -> Option<u64> uses alloc {
+    let mutable = mode == PARAMMODE_REFMUT;
+    if tag(&p,ty) == TY_STRUCT && v.t & 31 == int_heap::STRUCT {
+        let id = payload(&p,ty);
+        if declared_linear(&p,id) {
+            let from = get(&p,source,SPEC_KIND);
+            let named = tag(&p,from) == SPECKIND_STRUCT && get(&p,payload(&p,from),0) == id && len(&p,get(&p,payload(&p,from),1)) == 1;
+            if !g.observed || v.t >> 32 != id || !named || !detached(&g,&p,&h,module,id,v) { return refuse(&mut g,&REFUSE); }
+            let content = int_heap::at(&h,v.d,0);
+            let part = int_types::field_type(&p,int_types::struct_fields(&p,id),0);
+            let l = th_value::value(&mut g,&mut p,&mut h,&mut out,content,part,false,th_value::DEPTH)?;
+            let owner = local(&mut g,&mut p,ty,mutable);
+            let x = consume(&g,&mut p,l);
+            let row = [x];
+            let fields = th_build::list(&mut p,&row);
+            let r = pair(&mut p,fields,id);
+            let rv = pair(&mut p,RVALUE_STRUCT,r);
+            th_build::bind(&g,&mut p,&mut out,owner,rv);
+            return Some(owner);
+        }
+    }
+    // A loan leaves its storage to the harness, which then has to consume
+    // it. A value such as Some(None) moves into the callee.
+    if mode != PARAMMODE_VALUE && is_linear(&p,&g.kinds,ty) && !supported(&g,&p,&h,module,ty,v) { return refuse(&mut g,&REFUSE); }
+    th_value::value(&mut g,&mut p,&mut h,&mut out,v,ty,mutable,th_value::DEPTH)
+}
+
+const UNSUPPORTED: [u8; 41] = b"a linear value needs an explicit consumer";
+
+// Release what the harness still owns after the observations: the result
+// and lent arguments. A wrapper is unpacked and its field consumed. A sum
+// with a linear part may only hold another part, and every linear field is
+// bound before the fault on an unexpected variant, never dropped in silence.
+pub fn finish_owner(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, owner: u64) -> Option<u64> uses alloc {
+    let mut l = owner;
+    while is_linear(&p,&g.kinds,g.types[l as usize]) {
+        let ty = g.types[l as usize];
+        let k = tag(&p,ty);
+        if !g.observed || k != TY_STRUCT && k != TY_OPTION && k != TY_ENUM { return refuse(&mut g,&UNSUPPORTED); }
+        if k != TY_STRUCT {
+            let mut arms: Vec<u64> = vec_new();
+            if k == TY_OPTION {
+                let none: Vec<u64> = vec_new();
+                th_build::arm(&mut p,&mut arms,PATTERN_NONE,0,&none);
+                let one = [payload(&p,ty)];
+                inactive(&mut g,&mut p,&mut arms,1,&one);
+            } else {
+                let id = payload(&p,ty);
+                for i in 0usize..int_types::variant_count(&p,id) {
+                    let row = int_types::variant_types(&p,id,i as u64);
+                    let mut fields: Vec<u64> = vec_new();
+                    for j in 0usize..len(&p,row) { append(&mut fields,item(&p,row,j)); }
+                    inactive(&mut g,&mut p,&mut arms,i as u64,&fields);
+                }
+            }
+            let whole = th_build::moved(&mut p,l);
+            th_build::choose(&g,&mut p,&mut out,whole,&arms);
+            return Some(l);
+        }
+        let id = payload(&p,ty);
+        let fields = int_types::struct_fields(&p,id);
+        if !declared_linear(&p,id) || len(&p,fields) != 1 { return refuse(&mut g,&UNSUPPORTED); }
+        let part = int_types::field_type(&p,fields,0);
+        if is_linear(&p,&g.kinds,part) && tag(&p,part) != TY_OPTION { return refuse(&mut g,&UNSUPPORTED); }
+        let whole = th_build::moved(&mut p,l);
+        let rv = pair(&mut p,RVALUE_UNPACK,whole);
+        l = fresh(&mut g,&mut p,&mut out,part,rv);
+    }
+    if val_types::needs_drop(&p,&g.kinds,g.types[l as usize]) {
+        let whole = th_build::place(&mut p,l);
+        // StmtDrop has the place as its only field.
+        let row = [whole];
+        let s = th_build::node(&mut p,&row);
+        th_build::push(&g,&mut p,&mut out,STMTKIND_DROP,s);
+    }
+    Some(l)
+}
+
+fn inactive(g: &mut Gen, p: &mut Image, arms: &mut Vec<u64>, variant: u64, fields: &[u64]) uses alloc {
+    let mut binds: Vec<u64> = vec_new();
+    let mut body: Vec<u64> = vec_new();
+    for i in 0usize..fields.len() {
+        if !is_linear(&p,&g.kinds,fields[i]) { append(&mut binds,0); continue; }
+        let l = local(&mut g,&mut p,fields[i],false);
+        append(&mut binds,l+1);
+        if body.len() == 0 { th_build::dead_end(&g,&mut p,&mut body); }
+    }
+    if fields.len() == 0 { th_build::arm(&mut p,&mut arms,PATTERN_VARIANT,variant,&body); return; }
+    let all = th_build::list(&mut p,&binds);
+    let shape = pair(&mut p,all,variant);
+    th_build::arm(&mut p,&mut arms,PATTERN_BIND,shape,&body);
+}

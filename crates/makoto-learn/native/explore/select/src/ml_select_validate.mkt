@@ -1,0 +1,186 @@
+use ml_select::nested;
+use ml_select_measure::measure;
+use ml_real::is_finite;
+use ml_select_exact::{quotient, whole};
+use ml_sum::{Pair, accumulate, total, two_sum};
+use ml_vec::{copied, distinct, filled, push, within};
+
+/// `out[k] = x[rows[k]]`.
+fn pick(x: &[f64], rows: &[usize], out: &mut [f64]) {
+    for k in 0..out.len() {
+        if k < rows.len() && rows[k] < x.len() {
+            out[k] = x[rows[k]];
+        }
+    }
+}
+
+/// `out[rows[k]] = x[k]`.
+fn spread_out(x: &[f64], rows: &[usize], out: &mut [f64]) {
+    for k in 0..rows.len() {
+        if k < x.len() && rows[k] < out.len() {
+            out[rows[k]] = x[k];
+        }
+    }
+}
+
+/// The score of one division.
+fn scored<M: Model>(model: &mut M, s: &Split, truth: &[f64], kind: Measure) -> Result<f64, Error>
+    uses alloc
+{
+    model.fit(&s.train)?;
+    let found = model.predict(&s.test)?;
+    let mut wanted = filled(s.test.len(), 0.0)?;
+    pick(&truth, &s.test, &mut wanted);
+    measure(kind, &wanted, &found)
+}
+
+pub fn validate<M: Model, P: Plan>(model: &mut M, plan: &P, truth: &[f64], kind: Measure) -> Result<
+    Validation,
+    Error,
+> {
+    if plan.rows() != truth.len() {
+        return Err(Error::Shape);
+    }
+    let n = plan.splits();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut scores: Vec<f64> = vec_new();
+    for i in 0..n {
+        let s = plan.split(i)?;
+        let x = scored(&mut model, &s, &truth, kind)?;
+        push(&mut scores, x)?;
+    }
+    Ok(summarized(scores))
+}
+
+pub fn held_out<M: Model, P: Plan>(model: &mut M, plan: &P) -> Result<Vec<f64>, Error> {
+    let n = plan.splits();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(plan.rows(), 0.0 / 0.0)?;
+    for i in 0..n {
+        let s = plan.split(i)?;
+        model.fit(&s.train)?;
+        let found = model.predict(&s.test)?;
+        spread_out(&found, &s.test, &mut out);
+    }
+    Ok(out)
+}
+
+fn count_undefined(x: &[f64]) -> usize
+    ensures result <= x.len()
+{
+    let mut n: usize = 0;
+    for i in 0..x.len()
+        invariant n <= i
+    {
+        if x[i] != x[i] {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// The mean of the numbers that are not NaN, of which there are `n`.
+fn mean_present(x: &[f64], n: usize) -> f64 {
+    let mut rough = 0.0;
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..x.len() {
+        if x[i] == x[i] {
+            rough = rough + x[i];
+            accumulate(&mut s, x[i]);
+        }
+    }
+    // The parts of a sum with an infinity are NaN.
+    if is_finite(rough) { quotient(two_sum(s.hi, s.lo), whole(n as u64)) } else { rough }
+}
+
+/// The sum of the squared distances from `mean`, without the NaN.
+fn squares_present(x: &[f64], mean: f64) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..x.len() {
+        if x[i] == x[i] {
+            let d = x[i] - mean;
+            accumulate(&mut s, d * d);
+        }
+    }
+    total(s)
+}
+
+pub fn summarized(scores: Vec<f64>) -> Validation {
+    let undefined = count_undefined(&scores);
+    let n: usize = scores.len() - undefined;
+    let mean = mean_present(&scores, n);
+    let mut spread = 0.0 / 0.0;
+    if n > 1 {
+        spread = f64_sqrt(squares_present(&scores, mean) / ((n - 1) as% f64));
+    }
+    Validation { scores: scores, mean: mean, spread: spread, undefined: undefined }
+}
+
+/// Whether the rows rise and are below `all`, so that none is repeated.
+fn is_rising(rows: &[usize], all: usize) -> bool
+    ensures result ==> within(rows@, all as int)
+    ensures result ==> distinct(rows@)
+{
+    for i in 0..rows.len()
+        invariant forall |k in 0..i| rows[k] < all
+        invariant forall |k in 0..i| forall |j in 0..k| rows[j] < rows[k]
+    {
+        if rows[i] >= all {
+            return false;
+        }
+        if i > 0 && rows[i - 1] >= rows[i] {
+            return false;
+        }
+        proof {
+            one_more(rows@, i as int);
+        }
+    }
+    proof {
+        no_repeats(rows@);
+    }
+    true
+}
+
+impl Plan for Inner {
+    spec fn size(p: Inner) -> int {
+        p.all as int
+    }
+    fn rows(&self) -> usize {
+        self.all
+    }
+    fn splits(&self) -> usize {
+        if self.all == 0 { 0 } else { self.folds.splits() }
+    }
+    fn split(&self, i: usize) -> Result<Split, Error>
+        uses alloc
+    {
+        if self.folds.rows != self.rows.len() || !is_rising(&self.rows, self.all) {
+            return Err(Error::Shape);
+        }
+        inner_split(&self.rows, &self.folds, i, self.all)
+    }
+}
+
+fn inner_split(rows: &[usize], folds: &Folds, i: usize, all: usize) -> Result<Split, Error>
+    uses alloc
+    requires folds.rows == rows.len() && within(rows@, all as int) && distinct(rows@)
+    ensures match result {
+        Ok(s) => clean(s, all as int),
+        Err(_) => true,
+    }
+{
+    let s = folds.split(i)?;
+    nested(&rows, &s, all as int)
+}
+
+pub fn within_training(s: &Split, folds: Folds, all: usize) -> Result<Inner, Error> {
+    if folds.rows != s.train.len() {
+        return Err(Error::Shape);
+    }
+    let rows = copied(&s.train)?;
+    Ok(Inner { rows: rows, folds: folds, all: all })
+}

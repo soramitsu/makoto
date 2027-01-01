@@ -1,0 +1,328 @@
+// The size and the alignment of element types in the production interpreter.
+//   layouts CORE ELEMENTS   ELEMENTS is a JSON array of types of the program,
+//                           the output the array of their [size,alignment]
+//   layouts --table CORE TYPES OTHER   the table of named layouts, see below
+// For any complete T, the size of struct { u8 tag; T value; } less the size
+// of T is the alignment of T under the assumed aggregate ABI. Both sizes are
+// those of an array element, so no private entry of the layout cache is read.
+// Each element has two structs behind the declared types of the program: the
+// wrapper, then one whose only field has the wrapper as its type. All stand
+// in the program before the first size is asked for, and a type must have
+// the same size with a new cache.
+use image::Image;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::file_args::path_argument;
+
+fn text(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    match std::file_snapshot::read(&path, 268435456) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+// The program of canonical Core.
+fn decoded(input: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    let p = image::decode(&s, ty, &input)?;
+    let again = image::encode(&s, ty, &p, p.root)?;
+    if !equal(&again, &input) { return None; }
+    Some(p)
+}
+
+fn admitted(p: &Image) -> bool uses alloc, io {
+    let mut message: Vec<u8> = vec_new();
+    let good = int_admit::admitted(&p, &mut message);
+    if !good { eprint_bytes(&message); }
+    good
+}
+
+fn put(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = append(&mut out, &data);
+    assert done;
+}
+fn digits(out: &mut Vec<u8>, n: u64) uses alloc {
+    let done = append_decimal(&mut out, n);
+    assert done;
+}
+
+fn named(out: &mut Vec<u8>, kind: &[u8], id: usize, span: &[u8]) uses alloc {
+    put(&mut out, b"],\"name\":{\"module\":\"layout_audit\",\"name\":\"");
+    put(&mut out, &kind);
+    digits(&mut out, id as u64);
+    put(&mut out, b"\"},\"span\":");
+    put(&mut out, &span);
+    put(&mut out, b"}}");
+}
+
+// The program with the two structs of every element. `types` is the last
+// member of canonical Core.
+fn extended(core: &[u8], elements: &[u8], first: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    if !ends_with(&core, b"]}") { return None; }
+    let at = find(&core, b"\"span\":", find(&core, b"\"fns\":[", 0));
+    if at >= core.len() { return None; }
+    let span = copy(&core[at + 7..std::json::end(&core, at + 7)])?;
+    let mut out = copy(&core[0..core.len() - 2])?;
+    let mut start = 1usize;
+    for i in 0usize..count {
+        let stop = std::json::end(&elements, start);
+        if stop <= start || stop >= elements.len() { return None; }
+        put(&mut out, b",{\"Struct\":{\"copy\":false,\"fields\":[{\"name\":\"tag\",\"ty\":{\"Int\":\"U8\"}},{\"name\":\"value\",\"ty\":");
+        put(&mut out, &elements[start..stop]);
+        put(&mut out, b"}");
+        named(&mut out, b"Wrap", first + 2 * i, &span);
+        put(&mut out, b",{\"Struct\":{\"copy\":false,\"fields\":[{\"name\":\"wrapped\",\"ty\":{\"Struct\":");
+        digits(&mut out, (first + 2 * i) as u64);
+        put(&mut out, b"}}");
+        named(&mut out, b"Site", first + 2 * i + 1, &span);
+        start = stop + 1;
+    }
+    put(&mut out, b"]}");
+    Some(out)
+}
+
+fn field_of(p: &Image, id: usize, i: usize) -> u64 {
+    int_types::field_type(&p, int_types::struct_fields(&p, id as u64), i)
+}
+
+// The size with the shared cache, which must be that with a new one.
+fn size(p: &Image, shared: &mut int_types::Layouts, ty: u64) -> Option<u64> uses alloc {
+    let mut own = int_types::layouts(&p);
+    let alone = int_builtin::stride(&p, &mut own, ty);
+    let n = int_builtin::stride(&p, &mut shared, ty);
+    if n == 0 || n != alone { return None; }
+    Some(n)
+}
+
+fn observe(p: &Image, first: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut m = int_types::layouts(&p);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"[");
+    for i in 0usize..count {
+        let element = size(&p, &mut m, field_of(&p, first + 2 * i, 1))?;
+        let whole = size(&p, &mut m, field_of(&p, first + 2 * i + 1, 0))?;
+        if whole <= element { return None; }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        digits(&mut out, element);
+        put(&mut out, b",");
+        digits(&mut out, whole - element);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]\n");
+    Some(out)
+}
+
+// ---- The table of named layouts ------------------------------------------------------------------
+//
+// A table has the layout of a struct, an enumeration or a refinement as twice
+// the size plus the alignment, 0 when it is not known yet and 1 when it is
+// too large.
+// LayoutTable.lean describes it. CORE is a linked program, whose named types
+// are asked for in two interleaved orders. TYPES is layout_cases/types.mkt,
+// OTHER the same with an enumeration in the place of its struct Empty.
+
+// The program with a field for every one of its named types.
+fn tabled(path: &[u8], size: &mut usize) -> Option<Image> uses alloc, fs, io {
+    let core = text(&path)?;
+    let p = decoded(&core)?;
+    let defs = image::get(&p, p.root, core_ids::PROGRAM_TYPES);
+    let first = image::len(&p, defs);
+    if first == 0 { return None; }
+    size = first;
+    let mut list: Vec<u8> = vec_new();
+    for i in 0usize..first {
+        let k = image::tag(&p, image::item(&p, defs, i));
+        if i > 0 { put(&mut list, b","); } else { put(&mut list, b"["); }
+        if k == core_ids::TYPEDEF_STRUCT { put(&mut list, b"{\"Struct\":"); }
+        else if k == core_ids::TYPEDEF_ENUM { put(&mut list, b"{\"Enum\":"); }
+        else if k == core_ids::TYPEDEF_REFINE { put(&mut list, b"{\"Refined\":"); }
+        else { return None; }
+        digits(&mut list, i as u64);
+        put(&mut list, b"}");
+    }
+    put(&mut list, b"]");
+    let more = extended(&core, &list, first, first)?;
+    let q = decoded(&more)?;
+    if !admitted(&q) { return None; }
+    Some(q)
+}
+
+fn is_named(p: &Image, i: usize) -> bool {
+    let k = image::tag(&p, core_types::type_def(&p, i as u64));
+    k == core_ids::TYPEDEF_STRUCT || k == core_ids::TYPEDEF_ENUM || k == core_ids::TYPEDEF_REFINE
+}
+
+// Ask for one type with a table that is in use. Its answers and its entries
+// are those of the new tables, and no entry is lost or replaced.
+fn asked(p: &Image, first: usize, m: &mut int_types::Layouts, i: usize, sizes: &[u64], entries: &[u64]) -> bool uses alloc {
+    let mut before: Vec<u64> = vec_new();
+    int_heap::widen(&mut before, m.known.len());
+    for k in 0usize..before.len() { before[k] = m.known[k]; }
+    let n = int_builtin::stride(&p, &mut m, field_of(&p, first + 2 * i, 1));
+    if n != sizes[i] || m.known.len() != before.len() { return false; }
+    if is_named(&p, i) && m.known[i] == 0 { return false; }
+    for k in 0usize..before.len() {
+        if before[k] != 0 && m.known[k] != before[k] { return false; }
+        if m.known[k] != 0 && (k >= entries.len() || m.known[k] != entries[k]) { return false; }
+    }
+    true
+}
+
+fn orders(p: &Image, first: usize) -> bool uses alloc {
+    let n = first;
+    let mut sizes: Vec<u64> = vec_new();
+    let mut entries: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let mut m = int_types::layouts(&p);
+        let size = int_builtin::stride(&p, &mut m, field_of(&p, first + 2 * i, 1));
+        let entry = m.known[i];
+        if is_named(&p, i) != (entry != 0) { return false; }
+        if entry == 1 && size != 0 || entry > 1 && (entry - (entry & (0u64 -% entry))) / 2 != size { return false; }
+        int_heap::widen(&mut sizes, i + 1);
+        int_heap::widen(&mut entries, i + 1);
+        sizes[i] = size;
+        entries[i] = entry;
+    }
+    for reverse in 0usize..2 {
+        let mut m = int_types::layouts(&p);
+        for i in 0usize..n {
+            let j = n - 1 - i;
+            let a = if reverse == 0 { i } else { j };
+            let b = if reverse == 0 { j } else { i };
+            let left = asked(&p, first, &mut m, a, &sizes, &entries);
+            if !left { return false; }
+            let right = asked(&p, first, &mut m, b, &sizes, &entries);
+            if !right { return false; }
+        }
+        for i in 0usize..n { if m.known[i] != entries[i] { return false; } }
+    }
+    true
+}
+
+fn type_named(p: &Image, wanted: &[u8]) -> Option<usize> uses alloc {
+    let defs = image::get(&p, p.root, core_ids::PROGRAM_TYPES);
+    for i in 0usize..image::len(&p, defs) {
+        let mut own: Vec<u8> = vec_new();
+        core_types::put_name(&p, core_types::type_name(&p, i as u64), &mut own);
+        if ends_with(&own, &wanted) { return Some(i); }
+    }
+    None
+}
+
+fn count_known(m: &int_types::Layouts) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..m.known.len() { if m.known[i] != 0 { n += 1; } }
+    n
+}
+
+fn member(p: &Image, name: &[u8]) -> Option<u64> uses alloc {
+    let id = type_named(&p, &name)?;
+    Some(field_of(&p, id, 0))
+}
+
+fn itself(p: &Image, first: usize, name: &[u8]) -> Option<u64> uses alloc {
+    let id = type_named(&p, &name)?;
+    Some(field_of(&p, first + 2 * id, 1))
+}
+
+fn controls(p: &Image, first: usize, other: &Image) -> Option<bool> uses alloc {
+    // An atomic cell has the layout of its payload, which for a refinement is
+    // the entry of the refinement. The changed copy takes the integer type
+    // from the payload without looking at that entry, which is right for the
+    // plain cell only.
+    let count = type_named(&p, b"::Count")?;
+    let plain = member(&p, b"::Plain")?;
+    let cell = member(&p, b"::Cell")?;
+    let mut m = int_types::layouts(&p);
+    let a = int_builtin::stride(&p, &mut m, plain);
+    if a != 4 || count_known(&m) != 0 { return Some(false); }
+    let b = int_builtin::stride(&p, &mut m, cell);
+    if b != 4 || m.known[count] != 12 || count_known(&m) != 1 { return Some(false); }
+    let c = width_alone::stride(&p, &mut m, plain);
+    let d = width_alone::stride(&p, &mut m, cell);
+    if c != 4 || d == 4 { return Some(false); }
+
+    // Neither an array without elements nor the null pointer of an option
+    // looks at the type inside.
+    let zero = member(&p, b"::Zero")?;
+    let maybe = member(&p, b"::Maybe")?;
+    let mut t = int_types::layouts(&p);
+    let e = int_builtin::stride(&p, &mut t, zero);
+    let f = int_builtin::stride(&p, &mut t, maybe);
+    if e != 1 || f != 8 || count_known(&t) != 0 { return Some(false); }
+
+    // A type that is too large keeps that answer, as does one around it. The
+    // other field of the outer struct is computed too.
+    let huge = type_named(&p, b"::Huge")?;
+    let outer = type_named(&p, b"::Outer")?;
+    let empty = type_named(&p, b"::Empty")?;
+    let whole = itself(&p, first, b"::Outer")?;
+    let g = int_builtin::stride(&p, &mut t, whole);
+    if g != 0 || t.known[huge] != 1 || t.known[outer] != 1 || t.known[empty] != 3 || count_known(&t) != 3 { return Some(false); }
+
+    // A table serves one program. With another one it gives a wrong size.
+    let same = type_named(&other, b"::Empty")?;
+    if same != empty { return None; }
+    let tag = itself(&other, first, b"::Empty")?;
+    let stale = int_builtin::stride(&other, &mut t, tag);
+    let mut own = int_types::layouts(&other);
+    let fresh = int_builtin::stride(&other, &mut own, tag);
+    Some(stale == 1 && fresh == 4)
+}
+
+fn table() -> Option<()> uses alloc, env, fs, io {
+    let store = path_argument(2)?;
+    let types = path_argument(3)?;
+    let changed = path_argument(4)?;
+    let mut count = 0usize;
+    let linked = tabled(&store, &mut count)?;
+    let sound = orders(&linked, count);
+    if !sound { eprint_bytes(b"layouts: an answer depends on the order of the requests\n"); return None; }
+    let mut first = 0usize;
+    let t = tabled(&types, &mut first)?;
+    let good = orders(&t, first);
+    if !good { eprint_bytes(b"layouts: an answer about the control types depends on the order\n"); return None; }
+    let mut same = 0usize;
+    let other = tabled(&changed, &mut same)?;
+    if same != first { return None; }
+    let fine = controls(&t, first, &other)?;
+    if !fine { eprint_bytes(b"layouts: a control of the table of named layouts failed\n"); return None; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"Checked the table of named layouts in two interleaved orders on ");
+    digits(&mut out, count as u64);
+    put(&mut out, b" linked and ");
+    digits(&mut out, first as u64);
+    put(&mut out, b" control types, with five controls.\n");
+    print_bytes(&out);
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let path = path_argument(1)?;
+    if equal(&path, b"--table") { return table(); }
+    let list = path_argument(2)?;
+    let core = text(&path)?;
+    let spaced = text(&list)?;
+    let elements = std::json_text::compact(&spaced)?;
+    let count = std::json::count(&elements, 0)?;
+    if count == 0 || elements[0] != 91 { return None; }
+    let p = decoded(&core)?;
+    if !admitted(&p) { return None; }
+    let first = image::len(&p, image::get(&p, p.root, core_ids::PROGRAM_TYPES));
+    let more = extended(&core, &elements, first, count)?;
+    let q = decoded(&more)?;
+    if !admitted(&q) { return None; }
+    let out = observe(&q, first, count)?;
+    print_bytes(&out);
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"layouts: no observation of the element types\n"); 1 },
+    }
+}

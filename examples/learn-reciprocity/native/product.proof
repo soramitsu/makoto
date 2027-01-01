@@ -1,0 +1,280 @@
+; A finite product acting on the series of coefficients at an extra
+; degree shift. EuInner applies the factors with exponents 23j.
+(def EuF (-> CbSeries Nat CbSeries)
+  (fn v CbSeries (rec (fn k Nat CbSeries) v (fn j Nat f CbSeries (EuL (succ j) f)))))
+(def EuDelta (-> Nat CbSeries)
+  (fn n Nat d Nat i Nat (mul (CbMatches d n) (CbMatches 0 i))))
+(def EuStretch (-> CbSeries Nat CbSeries)
+  (fn v CbSeries a Nat d Nat (v (add a (mul 23 d)))))
+(def EuInner (-> CbSeries Nat CbSeries)
+  (fn v CbSeries z Nat a Nat (EuF (EuStretch v a) z 0)))
+
+; Equality here is stronger than signed equality. Each sign component
+; agrees separately, for all extra shifts and all natural sign indices.
+(def EpSame (-> CbSeries CbSeries Prop)
+  (fn f CbSeries g CbSeries (Pi d Nat i Nat (E (f d i) (g d i)))))
+(thm EpMap (Pi k Nat f CbSeries g CbSeries
+    (-> (EpSame f g) (EpSame (EuL k f) (EuL k g))))
+  (fn k Nat f CbSeries g CbSeries h (EpSame f g) d Nat i Nat
+    (let a (add d k)
+    (let j (CbIfZero i 1 0)
+      (plusZip (f d i) (f a j) (g d i) (g a j) (h d i) (h a j))))))
+(thm EpMapF (Pi f CbSeries g CbSeries
+    (-> (EpSame f g) (Pi z Nat (EpSame (EuF f z) (EuF g z)))))
+  (fn f CbSeries g CbSeries h (EpSame f g)
+    (ind (fn z Nat (EpSame (EuF f z) (EuF g z))) h
+      (fn z Nat ih (EpSame (EuF f z) (EuF g z))
+        (EpMap (succ z) (EuF f z) (EuF g z) ih)))))
+
+(def EpBy23 (-> CbSeries Nat CbSeries)
+  (fn v CbSeries
+    (rec (fn k Nat CbSeries) v
+      (fn j Nat f CbSeries (EuL (mul 23 (succ j)) f)))))
+
+; Shifting by d before dilation shifts the original degree by 23*d.
+(thm EpDilation
+  (Pi v CbSeries a Nat z Nat
+    (EpSame (EuF (EuStretch v a) z) (EuStretch (EpBy23 v z) a)))
+  (fn v CbSeries a Nat
+    (let F (EuF (EuStretch v a))
+    (let G (EpBy23 v)
+    (let m (mul 23)
+    (let r (fn d Nat (add a (m d)))
+    (ind (fn z Nat (EpSame (F z) (EuStretch (G z) a)))
+      (fn d Nat i Nat (R (v (r d) i)))
+      (fn z Nat ih (EpSame (F z) (EuStretch (G z) a)) d Nat i Nat
+        (let k (succ z)
+        (let j (CbIfZero i 1 0)
+        (let f (F z)
+        (let g (G z)
+        (let t (add d k)
+        (let u (add (r d) (m k))
+        (let eq
+          (T (r t) (add a (add (m d) (m k))) u
+            (C (add a) (m t) (add (m d) (m k)) (timesAdd 23 d k))
+            (S u (add a (add (m d) (m k))) (plusAssoc a (m d) (m k))))
+          (plusZip (f d i) (f t j) (g (r d) i) (g u j) (ih d i)
+            (T (f t j) (g (r t) j) (g u j) (ih t j)
+              (C (fn l Nat (g l j)) (r t) u eq))))))))))))))))))
+
+(thm EpInner (Pi v CbSeries z Nat (EpSame (EuInner v z) (EpBy23 v z)))
+  (fn v CbSeries z Nat d Nat i Nat (EpDilation v d z 0 i)))
+
+(thm EpDeltaShort (Pi n Nat (EuShort n (EuDelta n)))
+  (fn n Nat d Nat h (Lt n d) i Nat
+    (let m (CbMatches 0 i)
+    (let miss (TrMiss d n (fn e (E d n) (TrNe n d h (S d n e))))
+      (T (EuDelta n d i) (mul 0 m) 0
+        (C (fn x Nat (mul x m)) (CbMatches d n) 0 miss)
+        (timesLeft m))))))
+
+(thm EpDilatedShort (Pi n Nat z Nat (EuShort n (EpBy23 (EuDelta n) z)))
+  (fn n Nat
+    (let g (EpBy23 (EuDelta n))
+    (ind (fn z Nat (EuShort n (g z))) (EpDeltaShort n)
+      (fn z Nat ih (EuShort n (g z)) d Nat h (Lt n d) i Nat
+        (let k (mul 23 (succ z))
+        (let j (CbIfZero i 1 0)
+          (plusZip (g z d i) (g z (add d k) j) 0 0
+            (ih d h i) (ih (add d k) (EuLtAdd n d h k) j)))))))))
+
+(thm EuInnerShort (Pi n Nat (EuShort n (EuInner (EuDelta n) n)))
+  (fn n Nat d Nat h (Lt n d) i Nat
+    (let v (EuDelta n)
+      (T (EuInner v n d i) (EpBy23 v n d i) 0
+        (EpInner v n d i) (EpDilatedShort n n d h i)))))
+
+; Reorder the interlaced factors of CbEtaProduct. The fourth term
+; shifts twice and uses the two degree increments in reverse order.
+(thm EpLL (Pi a Nat b Nat f CbSeries
+    (EpSame (EuL a (EuL b f)) (EuL b (EuL a f))))
+  (fn a Nat b Nat f CbSeries d Nat i Nat
+    (let j (CbIfZero i 1 0)
+    (let k (CbIfZero j 1 0)
+    (let x (f d i)
+    (let y (f (add d b) j)
+    (let z (f (add d a) j)
+    (let u (add (add d a) b)
+    (let v (add (add d b) a)
+      (T (add (add x y) (add z (f u k)))
+         (add (add x z) (add y (f u k)))
+         (add (add x z) (add y (f v k)))
+         (TrInter x y z (f u k))
+         (C (fn t Nat (add (add x z) (add y (f t k)))) u v (plusSwap d a b))))))))))))
+
+(thm EpThrough (Pi a Nat v CbSeries z Nat
+    (EpSame (EuL a (EuF v z)) (EuF (EuL a v) z)))
+  (fn a Nat v CbSeries
+    (let f (EuF v)
+    (let g (EuF (EuL a v))
+    (ind (fn z Nat (EpSame (EuL a (f z)) (g z)))
+      (fn d Nat i Nat (R (EuL a v d i)))
+      (fn z Nat ih (EpSame (EuL a (f z)) (g z)) d Nat i Nat
+        (let k (succ z)
+          (T (EuL a (f k) d i) (EuL k (EuL a (f z)) d i) (g k d i)
+            (EpLL a k (f z) d i)
+            (EpMap k (EuL a (f z)) (g z) ih d i)))))))))
+
+; EpBack v n d selects the unshifted coefficient at n-d, or zero if
+; d > n. This connects the extra-shift series to CbFactor directly.
+(def EpBack (-> CbSeries Nat CbSeries)
+  (fn v CbSeries n Nat d Nat i Nat
+    (CbIfZero (CbSub d n) (v (CbSub n d) i) 0)))
+
+(thm EpSubAdd (Pi x Nat y Nat z Nat
+    (E (CbSub x (add y z)) (CbSub (CbSub x y) z)))
+  (fn x Nat y Nat
+    (ind (fn z Nat (E (CbSub x (add y z)) (CbSub (CbSub x y) z))) (R (CbSub x y))
+      (fn z Nat h (E (CbSub x (add y z)) (CbSub (CbSub x y) z))
+        (C CbPred (CbSub x (add y z)) (CbSub (CbSub x y) z) h)))))
+
+(thm EpSubShift (Pi a Nat b Nat d Nat
+    (E (CbSub (add a d) (add b d)) (CbSub a b)))
+  (fn a Nat b Nat d Nat
+    (let x (add a d)
+      (T (CbSub x (add b d)) (CbSub x (add d b)) (CbSub a b)
+        (C (CbSub x) (add b d) (add d b) (plusComm b d))
+        (T (CbSub x (add d b)) (CbSub (CbSub x d) b) (CbSub a b)
+          (EpSubAdd x d b)
+          (C (fn y Nat (CbSub y b)) (CbSub x d) a (subCancel a d)))))))
+
+(thm EpShiftBack (Pi v CbSeries n Nat d Nat k Nat i Nat
+    (E (EpBack v (add n d) (add d k) i) (EpBack v n k i)))
+  (fn v CbSeries n Nat d Nat k Nat i Nat
+    (let r (add n d)
+    (let x (add k d)
+    (let body (fn a Nat b Nat (CbIfZero a (v b i) 0))
+      (T (EpBack v r (add d k) i) (EpBack v r x i) (EpBack v n k i)
+        (C (fn y Nat (EpBack v r y i)) (add d k) x (plusComm d k))
+        (T (EpBack v r x i) (body (CbSub k n) (CbSub r x)) (EpBack v n k i)
+          (C (fn y Nat (body y (CbSub r x))) (CbSub x r) (CbSub k n) (EpSubShift k n d))
+          (C (body (CbSub k n)) (CbSub r x) (CbSub n k) (EpSubShift n k d)))))))))
+
+(thm EpSubZero (Pi n Nat (E (CbSub 0 n) 0))
+  (ind (fn n Nat (E (CbSub 0 n) 0)) (R 0)
+    (fn n Nat ih (E (CbSub 0 n) 0) (C CbPred (CbSub 0 n) 0 ih))))
+
+(thm EpRoom (Pi v CbSeries n Nat d Nat i Nat
+    (E (EpBack v (add n d) d i) (v n i)))
+  (fn v CbSeries n Nat d Nat i Nat
+    (T (EpBack v (add n d) d i) (EpBack v n 0 i) (v n i)
+      (EpShiftBack v n d 0 i)
+      (C (fn x Nat (CbIfZero x (v n i) 0)) (CbSub 0 n) 0 (EpSubZero n)))))
+
+(thm EpPast (Pi v CbSeries n Nat (EuShort n (EpBack v n)))
+  (fn v CbSeries n Nat d Nat h (Lt n d) i Nat
+    (h (E (EpBack v n d i) 0)
+      (fn k Nat e (E d (succ (add k n)))
+        (let q (add (succ k) n)
+        (let eq (T d (succ (add k n)) q e (S q (succ (add k n)) (plusSucc k n)))
+        (let sub
+          (T (CbSub d n) (CbSub q n) (succ k)
+            (C (fn t Nat (CbSub t n)) d q eq) (subCancel (succ k) n))
+          (C (fn x Nat (CbIfZero x (v (CbSub n d) i) 0)) (CbSub d n) (succ k) sub))))))))
+
+(thm EpCases
+  (Pi n Nat d Nat P Prop
+    (-> (Pi k Nat (-> (E n (add k d)) P)) (-> (Lt n d) P) P))
+  (fn n Nat d Nat P Prop yes (Pi k Nat (-> (E n (add k d)) P)) no (-> (Lt n d) P)
+    (diffCases n d P yes
+      (cases (fn k Nat (-> (E d (add k n)) P))
+        (fn e (E d (add 0 n))
+          (yes 0 (T n (add 0 n) (add 0 d)
+            (S (add 0 n) n (plusLeft n))
+            (T (add 0 n) d (add 0 d)
+              (S d (add 0 n) e) (S (add 0 d) d (plusLeft d))))))
+        (fn k Nat e (E d (add (succ k) n))
+          (no (gap n d k
+            (T d (add (succ k) n) (succ (add k n)) e (plusSucc k n)))))))))
+
+(thm EpFactor
+  (Pi v CbSeries k Nat n Nat
+    (EpSame (EpBack (CbFactor v k) n) (EuL k (EpBack v n))))
+  (fn v CbSeries k Nat n Nat d Nat i Nat
+    (let f (CbFactor v k)
+    (let goal (fn a Nat (E (EpBack f a d i) (EuL k (EpBack v a) d i)))
+    (let j (CbIfZero i 1 0)
+    (let u (add d k)
+    (EpCases n d (goal n)
+      (fn r Nat h (E n (add r d))
+        (let m (add r d)
+          (subst Nat m n goal (S n m h)
+            (T (EpBack f m d i) (f r i) (EuL k (EpBack v m) d i)
+              (EpRoom f r d i)
+              (S (EuL k (EpBack v m) d i) (f r i)
+                (plusZip (EpBack v m d i) (EpBack v m u j)
+                  (v r i) (EpBack v r k j) (EpRoom v r d i) (EpShiftBack v r d k j)))))))
+      (fn h (Lt n d)
+        (T (EpBack f n d i) 0 (EuL k (EpBack v n) d i)
+          (EpPast f n d h i)
+          (S (EuL k (EpBack v n) d i) 0
+            (plusZip (EpBack v n d i) (EpBack v n u j) 0 0
+              (EpPast v n d h i) (EpPast v n u (EuLtAdd n d h k) j))))))))))))
+
+; The empty product has exactly one positive term of degree zero.
+(def EpMask (-> Nat Nat Nat Nat)
+  (fn x Nat y Nat z Nat (CbIfZero x (CbIfZero y z 0) 0)))
+(thm EpMaskMul
+  (Pi y Nat z Nat x Nat (E (EpMask x y z) (mul (EpMask x y 1) z)))
+  (fn y Nat z Nat
+    (let goal (fn x Nat b Nat (E (EpMask x b z) (mul (EpMask x b 1) z)))
+    (cases (fn x Nat (goal x y))
+      (cases (goal 0)
+        (S (mul 1 z) z (oneTimes z))
+        (fn k Nat (S (mul 0 z) 0 (timesLeft z)))
+        y)
+      (fn k Nat (S (mul 0 z) 0 (timesLeft z)))))))
+(thm EpInitial
+  (Pi n Nat (EpSame (EpBack (CbEtaProduct 0) n) (EuDelta n)))
+  (fn n Nat d Nat i Nat
+    (let x (CbSub d n)
+    (let y (CbSub n d)
+    (let z (CbMatches 0 i)
+    (let test (CbIfZero i 1 0)
+      (T (EpMask x y test) (EpMask x y z) (EuDelta n d i)
+        (C (EpMask x y) test z
+          (C (fn a Nat (CbIfZero a test 0)) 0 (CbSub 0 i)
+            (S (CbSub 0 i) 0 (EpSubZero i))))
+        (EpMaskMul y z x))))))))
+
+(thm EpReorder
+  (Pi n Nat z Nat
+    (EpSame (EpBack (CbEtaProduct z) n) (EuF (EpBy23 (EuDelta n) z) z)))
+  (fn n Nat
+    (let f (fn z Nat (EpBack (CbEtaProduct z) n))
+    (let g (EpBy23 (EuDelta n))
+    (let goal (fn z Nat (EpSame (f z) (EuF (g z) z)))
+    (ind goal (EpInitial n)
+      (fn z Nat ih (goal z) d Nat i Nat
+        (let k (succ z)
+        (let t (mul 23 k)
+        (let v (CbEtaProduct z)
+        (let u (CbFactor v k)
+        (let w (EpBack u n)
+        (let m (EuF (g z) z)
+        (let y (EuF (g k) k d i)
+        (let h
+          (fn a Nat j Nat
+            (T (w a j) (EuL k (f z) a j) (EuL k m a j)
+              (EpFactor v k n a j) (EpMap k (f z) m ih a j)))
+          (T (f k d i) (EuL t w d i) y
+            (EpFactor u t n d i)
+            (T (EuL t w d i) (EuL t (EuL k m) d i) y
+              (EpMap t w (EuL k m) h d i)
+              (EpThrough t (g z) k d i))))))))))))))))))
+
+; Set the degree shift to zero and restore the initial q in CbEta.
+(thm EuProduct
+  (Pi n Nat i Nat (E (CbEta (succ n) i) (EuF (EuInner (EuDelta n) n) n 0 i)))
+  (fn n Nat i Nat
+    (let v (EuDelta n)
+    (let a (CbEtaProduct n)
+    (let b (EpBack a n)
+    (let c (EuF (EpBy23 v n) n)
+    (let e (EuF (EuInner v n) n)
+      (T (CbEta (succ n) i) (b 0 i) (e 0 i)
+        (S (b 0 i) (a n i) (EpRoom a n 0 i))
+        (T (b 0 i) (c 0 i) (e 0 i)
+          (EpReorder n n 0 i)
+          (S (e 0 i) (c 0 i)
+            (EpMapF (EuInner v n) (EpBy23 v n) (EpInner v n) n 0 i)))))))))))

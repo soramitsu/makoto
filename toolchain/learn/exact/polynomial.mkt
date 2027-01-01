@@ -1,0 +1,88 @@
+// Compare the polynomial selected by the learner with the independently
+// expected dense coefficient list, starting with the intercept.
+use domain::Axis;
+
+#[derive(Copy)]
+pub struct Fit { pub degree: usize, pub divisor: BigInt }
+
+fn evaluate(row: &[BigInt], terms: &[u64], coeff: &[BigInt], divisor: BigInt) -> BigInt {
+    let mut numerator = coeff[0];
+    for j in 1usize..terms.len() {
+        if coeff[j] != 0 { numerator += coeff[j]*features::value(terms[j],&row); }
+    }
+    if divisor == 1 { return numerator; }
+    quotient::divide(numerator,divisor)
+}
+
+pub fn predict(row: &[BigInt], model: &Fit, coeff: &[BigInt]) -> Option<BigInt> uses alloc {
+    let terms = features::terms(row.len(),model.degree)?;
+    if terms.len() != coeff.len() || model.divisor <= 0 { return None; }
+    Some(evaluate(&row,&terms,&coeff,model.divisor))
+}
+
+// Require exact integer outputs, including after any truncating division.
+pub fn fit(rows: &[BigInt], d: usize, labels: &[BigInt],
+           coeff: &mut Vec<BigInt>) -> Option<Fit> uses alloc {
+    if coeff.len() != 0 { return None; }
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut stored: Vec<models::Term> = vec_new();
+    let mut found: Vec<search::Candidate> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    let config = options::defaults();
+    search::run(&mut nodes,&mut stored,&rows,d,&labels,&config,&mut found,&mut missing)?;
+    if found.len() == 0 { return None; }
+    let winner = found[0];
+    let score = winner.score;
+    let root = winner.root;
+    let leaf = nodes[root];
+    if !leaf.leaf || score.exact != labels.len() { return None; }
+    let degree = models::degree(&nodes,&stored,root);
+    let terms = features::terms(d,degree)?;
+    if !vec_try_reserve(&mut coeff,terms.len()) { return None; }
+    vec_push(&mut coeff,leaf.constant);
+    let mut pos = leaf.start;
+    for k in 1usize..terms.len() {
+        let mut value = 0BigInt;
+        if pos < leaf.end {
+            let term = stored[pos];
+            if term.power == terms[k] { value = term.coefficient; pos += 1; }
+        }
+        vec_push(&mut coeff,value);
+    }
+    assert pos == leaf.end;
+    Some(Fit { degree: degree, divisor: leaf.divisor })
+}
+
+fn clamped() -> Option<()> uses alloc {
+    let range = Axis { lo: 0, hi: 255, lower: true, upper: true };
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let powers: [u64;2] = [0,1];
+    let coeff: [BigInt;2] = [0,1];
+    let root = models::leaf(&mut nodes,&mut terms,&powers,&coeff,1)?;
+    let n = 1BigInt << 300;
+    let rows: [BigInt;3] = [-n,9,n];
+    let labels: [BigInt;3] = [0,12,254];
+    let s = models::score(&nodes,&terms,root,&rows,1,&labels,&range)?;
+    assert s.exact == 1 && s.max_error == 3 && s.total_error == 4;
+    let open = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    let raw = models::score(&nodes,&terms,root,&rows,1,&labels,&open)?;
+    assert raw.exact == 0 && raw.max_error == n && raw.total_error == n*2-251;
+    Some(())
+}
+
+#[test]
+fn scores_count_clamped_predictions() uses alloc {
+    assert clamped() == Some(());
+}
+
+#[test]
+fn losing_a_column_modulo_the_prime_cannot_certify_a_false_fit() uses alloc {
+    let rows: [BigInt;2] = [0,2305843009213693951];
+    let y: [BigInt;2] = [0,1];
+    let mut coeff: Vec<BigInt> = vec_new();
+    match fit(&rows,1,&y,&mut coeff) {
+        Some(_) => { assert false; },
+        None => { assert coeff.len() == 0; },
+    }
+}

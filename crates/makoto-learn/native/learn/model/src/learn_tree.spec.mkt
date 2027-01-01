@@ -1,0 +1,125 @@
+use learn_failure::Failure;
+
+/// One node of a regression tree stored in preorder, a leaf when `right` is zero.
+///
+/// A row whose `feature` is at most `value` goes from a split to the next node, the left child.
+/// Any other row goes `right` nodes further on, to the right child. In a leaf `value` is the
+/// label and `feature` is zero.
+#[derive(Copy)]
+pub struct Node {
+    pub feature: usize,
+    pub value: i64,
+    pub right: usize,
+}
+
+/// An axis-aligned regression tree. The Rust library has a recursive enum with boxed children.
+/// The proof checker does not accept that type, so the nodes are in one vector, a parent before
+/// its left subtree and that before its right subtree. Equal trees have equal vectors.
+pub struct Tree {
+    pub nodes: Vec<Node>,
+}
+
+/// A leaf node with the label `y`, `Tree::Leaf(y)` in Rust.
+pub fn leaf(y: i64) -> Node
+    ensures result.feature == 0 && result.value == y && result.right == 0;
+
+example leaf(3) == Node { feature: 0, value: 3, right: 0 };
+example leaf(3) != Node { feature: 0, value: 4, right: 0 };
+
+impl Tree {
+    /// A tree that predicts `y` for every row.
+    pub fn constant(y: i64) -> Result<Tree, Failure>
+        uses alloc
+        ensures match result {
+            Ok(t) => t.nodes.len() == 1,
+            Err(_) => true,
+        };
+
+    /// A split over copies of two trees, `Tree::Split` in Rust.
+    pub fn split(feature: usize, threshold: i64, left: &Tree, right: &Tree) -> Result<Tree, Failure>
+        uses alloc
+        ensures match result {
+            Ok(t) => t.nodes.len() == 1 + left.nodes.len() + right.nodes.len(),
+            Err(_) => true,
+        };
+
+    /// The label of a row, or `None` when the tree reads a feature that the row lacks or when a
+    /// child lies outside the vector.
+    pub fn predict(&self, x: &[i64]) -> Option<i64>
+        ensures self.nodes.len() == 0 ==> result == None;
+
+    /// The position of a child of the split at `i`, which is after `i`. `None` when there is no
+    /// such node, when it is a leaf, or when the child lies outside the vector.
+    pub fn child(&self, i: usize, left: bool) -> Option<usize>
+        ensures match result {
+            Some(k) => i < k && k < self.nodes.len(),
+            None => true,
+        };
+
+    /// Whether both have the same shape, splits and leaves.
+    pub fn same(&self, other: &Tree) -> bool
+        ensures self.nodes.len() != other.nodes.len() ==> !result;
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Tree, Failure>
+        uses alloc
+        ensures match result {
+            Ok(t) => t.nodes.len() == self.nodes.len(),
+            Err(_) => true,
+        };
+}
+
+example Tree::constant(3) == Ok(Tree { nodes: [Node { feature: 0, value: 3, right: 0 }] });
+example Tree::constant(3) != Ok(Tree { nodes: [] });
+example Tree::split(
+    0,
+    5,
+    Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] },
+    Tree { nodes: [Node { feature: 0, value: 2, right: 0 }] },
+) == Ok(
+    Tree {
+        nodes: [
+            Node { feature: 0, value: 5, right: 2 },
+            Node { feature: 0, value: 1, right: 0 },
+            Node { feature: 0, value: 2, right: 0 },
+        ],
+    },
+);
+example Tree::split(0, 5, Tree { nodes: [] }, Tree { nodes: [] }) != Ok(Tree { nodes: [] });
+example Tree::predict(
+    Tree {
+        nodes: [
+            Node { feature: 0, value: 5, right: 2 },
+            Node { feature: 0, value: 1, right: 0 },
+            Node { feature: 0, value: 2, right: 0 },
+        ],
+    },
+    [6],
+) == Some(2);
+example Tree::predict(Tree { nodes: [] }, [6]) != Some(2);
+example Tree::child(
+    Tree {
+        nodes: [
+            Node { feature: 0, value: 5, right: 2 },
+            Node { feature: 0, value: 1, right: 0 },
+            Node { feature: 0, value: 2, right: 0 },
+        ],
+    },
+    0,
+    false,
+) == Some(2);
+example Tree::child(Tree { nodes: [] }, 0, true) != Some(1);
+example Tree::same(
+    Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] },
+    Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] },
+) == true;
+example Tree::same(
+    Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] },
+    Tree { nodes: [] },
+) != true;
+example Tree::copied(Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] }) == Ok(
+    Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] },
+);
+example Tree::copied(Tree { nodes: [Node { feature: 0, value: 1, right: 0 }] }) != Ok(
+    Tree { nodes: [] },
+);

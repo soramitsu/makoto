@@ -1,0 +1,102 @@
+// Print the performance report of a checked program, for its tests.
+//   dr_speed human|json|both checked|release PACKAGE CORE SOURCES
+//       [GENERATED_C DIGEST WORK [runtime]]
+//   dr_speed read CORE STACK_USAGE OPTIMIZATION_RECORDS
+// CORE is a file with canonical Core, and SOURCES a directory with the files
+// that it names. A library has no generated C. `both` prints the text and the
+// record of one report. `read` prints only what the compiler's own files say. The exit status is 1 after a report of a problem
+// and 2 for a wrong call.
+use src_object::Object;
+use std::file_args::path_argument;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn words(i: usize) -> Vec<u8> uses alloc,env {
+    let word = match path_argument(i) { Some(v) => v, None => { return vec_new(); }, };
+    word
+}
+
+// The entry point of a library is not a file of the package.
+fn source_text(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,1073741824) { Ok(all) => all, Err(_) => { return vec_new(); }, };
+    data
+}
+
+// The sources in the order of their numbers.
+fn sources(core: &[u8], from: &[u8], files: &mut diag::Sources) -> Option<bool> uses alloc,fs {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&core)?;
+    let list = image::get(&p,p.root,core_ids::PROGRAM_FILES);
+    for i in 0usize..image::len(&p,list) {
+        let id = image::item(&p,list,i) as usize;
+        let name = cert_text::copy(&p.bytes[p.starts[id]..p.starts[id+1]]);
+        let path = src_object::below(&from,&name);
+        let data = source_text(&path);
+        let _number = diag::add_source(&mut files,&name,&data);
+    }
+    Some(true)
+}
+
+fn contents(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = path_argument(i)?;
+    match std::file_snapshot::read(&path,1073741824) { Ok(all) => Some(all), Err(_) => None, }
+}
+
+fn read() -> Option<bool> uses alloc,env,fs,io {
+    let core = contents(2)?;
+    let usage = contents(3)?;
+    let records = contents(4)?;
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&core)?;
+    let mut d = cert_value::new();
+    let t = dr_speed::observed(&p,&usage,&records,&mut d);
+    let words = cert_value::canonical(&d,t);
+    print_bytes(&words);
+    print_bytes(b"\n");
+    Some(true)
+}
+
+fn run() -> u8 uses alloc,env,fs,io,time {
+    let form = words(1);
+    if is(&form,b"read") {
+        let done = match read() { Some(_) => true, None => false, };
+        if done { return 0; }
+        return 2;
+    }
+    let mode = words(2);
+    let package = words(3);
+    let file = words(4);
+    let from = words(5);
+    let source = words(6);
+    let digest = words(7);
+    let work = words(8);
+    let last = words(9);
+    let json = is(&form,b"json");
+    let release = is(&mode,b"release");
+    let both = is(&form,b"both");
+    if !json && !both && !is(&form,b"human") || !release && !is(&mode,b"checked") || from.len() == 0 { return 2; }
+    let runtime = is(&last,b"runtime");
+    if (source.len() == 0) != (work.len() == 0) || (last.len() > 0 && !runtime) { return 2; }
+    let core = match std::file_snapshot::read(&file,1073741824) { Ok(all) => all, Err(_) => { return 2; }, };
+    let mut files = diag::sources();
+    let known = match sources(&core,&from,&mut files) { Some(_) => true, None => false, };
+    if !known { return 2; }
+    let carried: Object = src_object::empty();
+    let mut k = rc_kept::kept();
+    if both {
+        let mut made = match dr_speed::describe(&mut k,&carried,&package,&core,&files,release,runtime,&source,&digest,&work) { Some(m) => m, None => { return 1; }, };
+        let people = cmd_report::reporter(false,false);
+        cmd_report::text(&people,&made.words);
+        let programs = cmd_report::reporter(true,false);
+        let t = made.t;
+        cmd_report::record(&programs,b"performance",&mut made.d,t);
+        return 0;
+    }
+    let mut r = cmd_report::reporter(json,false);
+    dr_speed::report(&mut r,&mut k,&carried,&package,&core,&files,release,runtime,&source,&digest,&work);
+    if r.errors > 0 { 1 } else { 0 }
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time { run() }

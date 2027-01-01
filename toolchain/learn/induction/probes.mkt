@@ -1,0 +1,221 @@
+// Whole-record proposals for pairs of equal-width u32 or u64 words.
+// Limits count emitted proposals, including repeats that the query cache
+// will satisfy without a new teacher call.
+use program::Step;
+use queries::Cache;
+
+pub fn mask(w: usize) -> u64 {
+    u64::MAX >> ((64-w) as u32)
+}
+
+// Keep the source word in its original column when testing a relation.
+pub fn send(c: &mut Cache, code: &[Step], source: usize, x: u64, y: u64,
+            k: usize) -> bool uses alloc {
+    if source == 0 { return queries::visit(&mut c,&code,x,y,k); }
+    queries::visit(&mut c,&code,y,x,k)
+}
+
+fn edge(max: u64, index: usize) -> u64 {
+    match index {
+        0 => 0u64,
+        1 => max,
+        2 => 1u64,
+        3 => (max >> 1)+1,
+        4 => max >> 1,
+        5 => max-1,
+        6 => 0x5555555555555555u64 & max,
+        _ => 0xaaaaaaaaaaaaaaaau64 & max,
+    }
+}
+
+fn isolated(max: u64, round: usize) -> u64 {
+    if round < 7 { return edge(max,round+1); }
+    if round < 21 {
+        let counts = [2u64,3,7,8,9,15,16,17,31,32,33,63,64,65];
+        return counts[round-7];
+    }
+    let bit = round-21;
+    (1u64 << ((bit/2) as u32))-((bit%2) as u64)
+}
+
+pub fn boundary(c: &mut Cache, code: &[Step], w: usize, rows: &[u64],
+                limit: usize) uses alloc {
+    if limit == 0 || (w != 32 && w != 64) || rows.len()%2 != 0 || rows.len() > 128 { return; }
+    let max = mask(w);
+    let mut left = limit;
+    for k in 0usize..10 {
+        let x = if k < 8 { edge(max,k) } else { edge(max,k%2) };
+        let y = if k < 8 { x } else { edge(max,1-k%2) };
+        let wrong = queries::visit(&mut c,&code,x,y,0);
+        left -= 1;
+        if left == 0 { return; }
+    }
+    // Interleave single-field extremes, pairs, and observation neighbors
+    // so a short prefix reaches all three families.
+    let singles = 21+2*w;
+    let neighbors = 3*(rows.len()/2);
+    let rounds = if singles > neighbors { singles } else { neighbors };
+    for round in 0usize..rounds {
+        for i in 0usize..2 {
+            if round < singles {
+                let wrong = send(&mut c,&code,i,isolated(max,round),0,0);
+                left -= 1;
+                if left == 0 { return; }
+            }
+            // On the two-field ring the sole opposite pair occurs once.
+            if i == 0 && round < 25 {
+                let x = edge(max,1+round%5);
+                let y = edge(max,1+round/5);
+                let wrong = queries::visit(&mut c,&code,x,y,0);
+                left -= 1;
+                if left == 0 { return; }
+            }
+            if round < neighbors {
+                let base = 2*(round/3);
+                let x = rows[base+i];
+                let other = rows[base+1-i];
+                let value = match round%3 {
+                    1 => (x -% 1) & max,
+                    2 => (x +% 1) & max,
+                    _ => x,
+                };
+                let y = if round%3 == 0 { 0u64 } else { other };
+                let wrong = send(&mut c,&code,i,value,y,0);
+                left -= 1;
+                if left == 0 { return; }
+            }
+        }
+    }
+}
+
+fn direct(x: u64, mode: usize) -> u64 {
+    match mode {
+        0 => x,
+        1 => x -% 1,
+        2 => x +% 1,
+        3 => x ^ u64::MAX,
+        4 => 0u64 -% x,
+        _ => x ^ 1,
+    }
+}
+
+// Copy, perturb, complement, negate and shift each direction in turn.
+// Only shifts carry a nonzero distance for later candidate refinement.
+pub fn related(c: &mut Cache, code: &[Step], w: usize, rows: &[u64],
+               limit: usize) uses alloc {
+    if limit == 0 || (w != 32 && w != 64) || rows.len()%2 != 0 || rows.len() > 128 { return; }
+    let max = mask(w);
+    let count = if rows.len() < 16 { rows.len() } else { 16usize };
+    let mut left = limit;
+    for j in 0usize..count {
+        let x = rows[j];
+        for mode in 0usize..6 {
+            let wrong = send(&mut c,&code,j%2,x,direct(x,mode) & max,0);
+            left -= 1;
+            if left == 0 { return; }
+        }
+        let mut k = 1usize;
+        while k < w {
+            let right = send(&mut c,&code,j%2,x,x >> (k as u32),k);
+            left -= 1;
+            if left == 0 { return; }
+            let y = (x <<% (k as u32)) & max;
+            let shifted = send(&mut c,&code,j%2,x,y,k);
+            left -= 1;
+            if left == 0 { return; }
+            k *= 2;
+        }
+    }
+}
+
+// Floor square root without an overflowing product. Require at least
+// two values per axis and never promise coverage of an incomplete grid.
+fn grid_side(limit: usize) -> usize {
+    if limit < 4 { return 0; }
+    let mut side = 2usize;
+    let mut high = limit;
+    while side < high {
+        let mid = side+(high-side+1)/2;
+        if mid <= limit/mid { side = mid; }
+        else { high = mid-1; }
+    }
+    side
+}
+
+pub fn compact_grid(c: &mut Cache, code: &[Step], limit: usize) -> usize uses alloc {
+    let side = grid_side(limit);
+    for x in 0usize..side {
+        for y in 0usize..side {
+            let wrong = queries::visit(&mut c,&code,x as u64,y as u64,0);
+        }
+    }
+    side
+}
+
+#[test]
+fn extremes_and_isolated_powers_reach_both_widths() {
+    let top = mask(32);
+    assert top == 4294967295 && mask(64) == u64::MAX;
+    assert edge(top,3) == 2147483648 && edge(top,4) == 2147483647;
+    assert edge(top,6) == 0x55555555 && edge(top,7) == 0xaaaaaaaa;
+    assert isolated(top,17) == 33 && isolated(top,20) == 65;
+    assert isolated(top,21) == 1 && isolated(top,22) == 0;
+    assert isolated(top,83) == 2147483648 && isolated(top,84) == 2147483647;
+    assert isolated(u64::MAX,147) == (1u64 << 63);
+    assert isolated(u64::MAX,148) == (u64::MAX >> 1);
+}
+
+#[test]
+fn direct_relations_wrap_before_word_truncation() {
+    assert (direct(0,1) & mask(32)) == mask(32);
+    assert direct(u64::MAX,2) == 0 && direct(u64::MAX,4) == 1;
+    assert direct(u64::MAX,3) == 0 && direct(0,4) == 0;
+    assert direct(30,5) == 31 && direct(31,5) == 30;
+}
+
+#[test]
+fn grid_covers_the_largest_complete_square() {
+    assert grid_side(3) == 0 && grid_side(4) == 2;
+    assert grid_side(99) == 9 && grid_side(100) == 10 && grid_side(101) == 10;
+    assert grid_side(65535) == 255 && grid_side(65536) == 256;
+    assert grid_side(131072) == 362;
+    let side = grid_side(usize::MAX);
+    assert side <= usize::MAX/side && side+1 > usize::MAX/(side+1);
+}
+
+#[test]
+fn repeats_consume_proposals_and_relations_try_both_directions() uses alloc {
+    let teacher = pairs::fixture(0);
+    let zero = [Step { op: program::LITERAL, width: 32, a: 0, b: 0, c: 0 }];
+    let max = mask(32);
+    let rows = [125u64,max];
+    let mut edges = queries::start(teacher,false,14);
+    boundary(&mut edges,&zero,32,&rows,14);
+    // Three of the next four proposals repeat simultaneous extremes.
+    assert queries::size(&edges) == 11;
+    let observed = queries::row(&edges,10);
+    assert observed.x == 125 && observed.y == 0;
+
+    let mut relations = queries::start(teacher,false,26);
+    related(&mut relations,&zero,32,&rows,26);
+    let mut forward = false;
+    let mut reverse = false;
+    for i in 0usize..queries::size(&relations) {
+        let row = queries::row(&relations,i);
+        if row.x == 125 && row.y == 31 { forward = true; }
+        if row.x == max-3 && row.y == max { reverse = true; }
+    }
+    assert forward && reverse && relations.distinct != 0;
+}
+
+#[test]
+fn compact_grid_emits_whole_rows_in_order() uses alloc {
+    let mut c = queries::start(pairs::fixture(16),false,100);
+    let zero = [Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 }];
+    assert compact_grid(&mut c,&zero,3) == 0 && queries::size(&c) == 0;
+    assert compact_grid(&mut c,&zero,101) == 10 && queries::size(&c) == 100;
+    for i in 0usize..100 {
+        let r = queries::row(&c,i);
+        assert r.x == (i/10) as u64 && r.y == (i%10) as u64;
+    }
+}

@@ -19,24 +19,37 @@ lake env bash audit/NativeProof/observer.sh sparse_goal --mutations
 lake env bash audit/NativeProof/observer.sh pruned_receipt
 ```
 
-The full audit shares one build of this package. The affine check uses
-the runner package's Rust tokenizer and verifies the historical SHA-256
-of the entire constructor and reduction loop. A standalone invocation
-builds a temporary copy using `KAMOTSU` or the `kamotsu` on `PATH`. The host
-driver uses Cargo’s locked offline graph, `jq` to locate its libraries, and
-`rustc` to compile the observers against the checked-out production source.
-Generated proofs run through Lean and `leanchecker`. Executable comparisons
-run with `lean --run`.
+The full audit shares one build of this package. A standalone invocation
+builds a temporary copy using `KAMOTSU` or the `kamotsu` on `PATH`. Set
+`OBSERVER_AUDIT` to use a finished one.
+
+The visitors are private functions of
+[`np_lower.mkt`](../../../../../toolchain/nativeproof/np_lower.mkt). The
+script appends the observers in [`production/lower`](../production/lower) to
+copies of that file, one for the original and one for each edit in the JSON
+files here, and links the copies as modules of one program with the
+compiler in `MAKOTO_SEED` (`target/toolchain/makoto-seed` by default). Set
+`LOWER_OBSERVER` to use a finished program for the unchanged lowerer. The
+goal checks run the stored Core of the arithmetic checker, which the
+observer refuses unless it has the audited digest. The scalar dispatch
+check runs the operators over symbols and over numbers and compares both
+with the reviewed forms in `scalar_forms.json`. The affine check compares
+the constructor and the reduction loop with the digests that the runner
+package pins. Generated proofs run through Lean and `leanchecker`. Executable
+comparisons run with `lean --run`.
 
 The input tables contain no observed graphs or verdict matrices. Each
 comparison row holds two integer vectors for all six relations. Each scalar
-row pairs a Rust input with its expected result sort (`none` for refusal)
-and the corresponding Lean expression. The ten compound premise runs use
-the same input list on both sides. The Makoto driver binds every observation
-to its position and checks counts before the host invokes Lean. Changing a
-fixture requires reviewing both input representations.
+row has its expected result sort (`none` for refusal) and the Lean
+expression. The observer reads the same expression and builds the
+production term from it, so both sides have one input. The ten compound
+premise runs use the same input list on both sides. The Makoto driver binds
+every observation to its position and checks counts before the host invokes
+Lean. The visit counter, the operand visits and the methods behind the
+integer model are compared with their reviewed text in `src/main.mkt` and
+`integer_forms.json`. A change of that text needs a review of the model.
 
-The integer corpus pairs 24 Ukehi expressions with typed Lean terms.
+The integer corpus has 24 typed Lean terms.
 The original and seven changed visitors run over exactly the same inputs.
 The original must agree with Lean at every position and each change must
 disagree somewhere. The Boolean and scoped-let checks instead generate
@@ -56,6 +69,9 @@ The prefix check reviews the source of the signed rows and the original
 normalized traversal and reducer hashes before compiling the event probes.
 The direct receipt controls compare the same compiled projection with a
 wrong sentinel sign and reversed columns, then check changed weights in Lean.
+The goal checks add the omitted premises, the signed roots, the columns and
+the visits of a goal to the term arena at the places in `goal_hooks.json`
+and `visit_hook.json`. No term is read from there.
 The scalar check separates symbolic execution on hidden coefficients from
 the concrete observer. It requires four distinct slope combinations for
 every ordered pair of input sorts and each of 15 operators.

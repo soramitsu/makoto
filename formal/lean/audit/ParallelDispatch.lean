@@ -15,7 +15,7 @@ theorem worker_matches {width : Nat} (count chunks chunk : BitVec width) :
 theorem scalar_matches (count : BitVec 64) : Source.scalar count = (0, count) := by
   rfl
 
-/-- The emitted Rust grain is only evaluated for a substantial map. Both its
+/-- The emitted grain is only evaluated for a substantial map. Both its
 divisor and the value passed to the C dispatcher are positive, and the latter
 can be passed to a 64-bit `size_t` without truncation. -/
 theorem emitted_grain_safe {isMap : Bool} {steps grain : Nat}
@@ -25,14 +25,13 @@ theorem emitted_grain_safe {isMap : Bool} {steps grain : Nat}
   split at emitted
   · rename_i map
     split at emitted
-    · rename_i enough
-      have amount := Option.some.inj emitted
-      refine ⟨map, enough, ?_, ?_⟩ <;> rw [← amount]
-      · exact Nat.lt_of_lt_of_le (by decide : 0 < 1024) (Nat.le_max_right ..)
-      · have quotient := Nat.div_le_self 131072 steps
-        have bonus : (if 131072 % steps = 0 then 0 else 1) ≤ 1 := by split <;> omega
-        omega
     · contradiction
+    · rename_i few
+      have enough : 16 ≤ steps := by omega
+      have amount := Option.some.inj emitted
+      have quotient : (131072 + steps - 1) / steps ≤ 131072 :=
+        Nat.div_le_of_le_mul (by omega)
+      refine ⟨map, enough, ?_, ?_⟩ <;> rw [← amount] <;> split <;> omega
   · contradiction
 
 /-- The production selector chooses dispatch precisely above the work threshold

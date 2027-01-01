@@ -1,0 +1,330 @@
+use arena::get;
+use arena::put;
+use arena::global;
+
+// Names and places as C text.
+
+// The place text since `from`, which uses up `number` operands, becomes what
+// the parent of `n` needs. `kind` is PLACE or SPOT for a place, and ATOM or
+// CELL for a whole variable.
+pub fn arrive(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, number: usize, from: usize, kind: usize, of: usize) {
+    let wanted: usize = usage::role(&m, n);
+    let mut owner: usize = 0;
+    if number > 0 { owner = get(&m, hold::record(&m, number - 1), hold::OWNER); }
+    hold::remove(&mut m, number);
+    if wanted == usage::SITE {
+        hold::push(&mut m, from, if kind == hold::SPOT { hold::SPOT } else { hold::PLACE }, of, hold::VALUE);
+        let part1: usize = hold::record(&m, 0);
+        put(&mut m, part1, hold::OWNER, owner);
+        return;
+    }
+    let known: usize = facts::of(&mut m, of, 0, 4096);
+    let owns: bool = tree::has(known, types::OWNS);
+    if wanted == usage::TAKE && owns && !tree::has(known, types::COPY) {
+        hold::push(&mut m, from, hold::PLACE, of, hold::VALUE);
+        hold::seize(&mut m, &mut o, &mut t);
+        return;
+    }
+    let mut form: usize = kind;
+    if kind == hold::PLACE || kind == hold::SPOT { form = hold::PURE; }
+    if wanted == usage::TAKE && owns { form = hold::CELL; }
+    hold::push(&mut m, from, form, of, hold::VALUE);
+    if owner == 0 && !(wanted == usage::TAKE && owns) { return; }
+    hold::flush(&mut m, &mut o, &mut t);
+    if owner == 0 { return; }
+    hold::drop(&mut m, &mut o, owner);
+    hold::release(&mut m, owner);
+}
+
+// Whether a parameter or another name for a place is a pointer in C.
+pub fn pointer(m: &[usize], variable: usize, of: usize) -> bool {
+    let tag: usize = get(&m, of, types::TAG);
+    return local::has(&m, variable, local::SHARED | local::UNIQUE | local::ALIAS) && tag != types::SLICE && tag != types::STR;
+}
+
+fn variable(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) uses alloc {
+    let found: usize = get(&m, n, tree::D);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let indirect: bool = pointer(&m, found, of);
+    let from: usize = hold::mark(&m);
+    if indirect { hold::text(&mut m, &mut t, b"(*v"); } else { hold::text(&mut m, &mut t, b"v"); }
+    let part2: usize = get(&m, found, local::NUMBER);
+    hold::digits(&mut m, &mut t, part2);
+    if indirect { hold::text(&mut m, &mut t, b")"); }
+    let mut kind: usize = hold::ATOM;
+    if local::has(&m, found, local::MUTABLE) { kind = hold::CELL; }
+    if indirect { kind = hold::PLACE; }
+    arrive(&mut m, &mut o, &mut t, n, 0, from, kind, of);
+}
+
+// The value of a constant as text. A loan needs a variable that holds it.
+fn lone(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, from: usize, of: usize) uses alloc {
+    if usage::role(&m, n) != usage::SITE { hold::push(&mut m, from, hold::ATOM, of, hold::VALUE); return; }
+    hold::push(&mut m, from, hold::PURE, of, hold::VALUE);
+    hold::flush(&mut m, &mut o, &mut t);
+}
+
+// A constant of a scalar type is written as its value. Any other is a C
+// constant `KN`, or a function `kN` that computes it.
+fn constant(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) uses alloc {
+    let item: usize = get(&m, n, tree::D);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let from: usize = hold::mark(&m);
+    if fold::scalar(&m, of) {
+        let v: usize = fold::value(&mut m, n);
+        if v == 0 && !arena::failed(&m) { tree::blame(&mut m, faults::CONSTANT, n); }
+        let part2: u128 = fold::magnitude(&m, v);
+        let part3: bool = get(&m, v, fold::NEGATIVE) == 1;
+        let part4: usize = get(&m, of, types::TAG);
+        quote::integer(&mut m, &mut t, part2, part3, part4);
+        lone(&mut m, &mut o, &mut t, n, from, of);
+        return;
+    }
+    let given: usize = tree::second(&m, get(&m, item, names::NODE));
+    if get(&m, of, types::TAG) == types::F64 {
+        let literal: usize = data::plain_float(&m, given);
+        if literal != 0 {
+            let part5: usize = quote::bits(&m, literal);
+            quote::float(&mut m, &mut t, part5);
+        }
+        else { data::call(&mut m, &mut t, item); }
+        lone(&mut m, &mut o, &mut t, n, from, of);
+        return;
+    }
+    if global(&m, arena::CONSTANTS) == 1 {
+        data::call(&mut m, &mut t, item);
+        hold::push(&mut m, from, hold::FRESH, of, hold::VALUE);
+        hold::flush(&mut m, &mut o, &mut t);
+        return;
+    }
+    data::mention(&mut m, &mut t, item);
+    arrive(&mut m, &mut o, &mut t, n, 0, from, hold::ATOM, of);
+}
+
+pub fn name(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let sort: usize = get(&m, n, tree::SORT);
+    let target: usize = get(&m, n, tree::D);
+    if sort == meaning::LOCAL { variable(&mut m, &mut o, &mut t, n); return; }
+    if sort == meaning::CONSTANT { constant(&mut m, &mut o, &mut t, n); return; }
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let tag: usize = get(&m, of, types::TAG);
+    let from: usize = hold::mark(&m);
+    if sort == meaning::SIZE {
+        let size: usize = layout::here(&mut m, target);
+        let part2: u128 = get(&m, size, types::A) as u128;
+        quote::integer(&mut m, &mut t, part2, false, types::USIZE);
+    } else if sort == meaning::LIMIT {
+        let most: u128 = types::limit(tag);
+        let least: u128 = if types::signed(tag) { most +% 1 } else { 0 };
+        quote::integer(&mut m, &mut t, if target == 1 { most } else { least }, target != 1, tag);
+    } else {
+        let part3: usize = layout::position(&m, target);
+        construct::tagged(&mut m, &mut t, of, part3);
+        hold::text(&mut m, &mut t, b"})");
+    }
+    hold::push(&mut m, from, hold::ATOM, of, hold::VALUE);
+}
+
+// The base of a selection has to be a place or a variable.
+fn based(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, back: usize) uses alloc {
+    let kind: usize = get(&m, hold::record(&m, back), hold::KIND);
+    if kind == hold::PURE || kind == hold::CELL || kind == hold::FRESH { hold::flush(&mut m, &mut o, &mut t); }
+}
+
+fn site(kind: usize) -> usize {
+    if kind == hold::SPOT { return hold::SPOT; }
+    return hold::PLACE;
+}
+
+pub fn field(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, position: usize) {
+    based(&mut m, &mut o, &mut t, 0);
+    let base: usize = hold::record(&m, 0);
+    let from: usize = hold::mark(&m);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    hold::copy(&mut m, &mut t, base);
+    hold::text(&mut m, &mut t, b".f");
+    hold::digits(&mut m, &mut t, position);
+    let part2: usize = site(get(&m, base, hold::KIND));
+    arrive(&mut m, &mut o, &mut t, n, 1, from, part2, of);
+}
+
+pub fn payload(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    based(&mut m, &mut o, &mut t, 0);
+    let base: usize = hold::record(&m, 0);
+    let from: usize = hold::mark(&m);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    hold::text(&mut m, &mut t, b"(*");
+    hold::copy(&mut m, &mut t, base);
+    hold::text(&mut m, &mut t, b")");
+    let part2: usize = site(get(&m, base, hold::KIND));
+    arrive(&mut m, &mut o, &mut t, n, 1, from, part2, of);
+}
+
+// The elements of the place in `base` as a slice.
+pub fn view(m: &mut Vec<usize>, t: &mut Vec<u8>, base: usize) {
+    let of: usize = get(&m, base, hold::TYPE);
+    let tag: usize = get(&m, of, types::TAG);
+    if tag == types::VEC {
+        hold::text(&mut m, &mut t, b"r_view(&");
+        hold::copy(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b")");
+        return;
+    }
+    if tag != types::ARRAY { hold::copy(&mut m, &mut t, base); return; }
+    let size: usize = get(&m, get(&m, of, types::B), types::A);
+    hold::text(&mut m, &mut t, b"((m_slice){(void *)&");
+    hold::copy(&mut m, &mut t, base);
+    hold::text(&mut m, &mut t, b", ");
+    hold::digits(&mut m, &mut t, size);
+    hold::text(&mut m, &mut t, b"})");
+}
+
+// Whether the place belongs to an assignment whose right side writes to some
+// place. Storage may move meanwhile, so the place is found again after it.
+pub fn shaken(m: &[usize], n: usize) -> bool {
+    let mut at: usize = n;
+    let mut fuel: usize = 256;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let up: usize = tree::up(&m, at);
+        let kind: usize = tree::kind(&m, up);
+        if tree::first(&m, up) != at { return false; }
+        if kind == tree::ASSIGN { return tree::has(get(&m, tree::next(&m, at), tree::NOTE), 2); }
+        if kind != tree::FIELD && kind != tree::ELEMENT && kind != tree::INDEX && kind != tree::DEREF { return false; }
+        at = up;
+    }
+    return false;
+}
+
+pub fn index(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    if shaken(&m, n) {
+        hold::under(&mut m, &mut o, &mut t, 2);
+        let part1: usize = hold::record(&m, 0);
+        hold::settle(&mut m, &mut o, &mut t, part1);
+    }
+    based(&mut m, &mut o, &mut t, 1);
+    let base: usize = hold::record(&m, 1);
+    let at: usize = hold::record(&m, 0);
+    let from: usize = hold::mark(&m);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let whole: usize = get(&m, base, hold::TYPE);
+    let size: usize = get(&m, get(&m, whole, types::B), types::A);
+    if get(&m, whole, types::TAG) == types::ARRAY && size > 0 {
+        hold::copy(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b".at[x_at(");
+        hold::copy(&mut m, &mut t, at);
+        hold::text(&mut m, &mut t, b", ");
+        hold::digits(&mut m, &mut t, size);
+        hold::text(&mut m, &mut t, b")]");
+    } else if get(&m, whole, types::TAG) == types::ARRAY || get(&m, base, hold::KIND) == hold::SPOT {
+        hold::text(&mut m, &mut t, b"(*(");
+        hold::type_name(&mut m, &mut t, of);
+        hold::text(&mut m, &mut t, b" *)r_at(");
+        view(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b", ");
+        hold::copy(&mut m, &mut t, at);
+        hold::text(&mut m, &mut t, b", sizeof(");
+        hold::type_name(&mut m, &mut t, of);
+        hold::text(&mut m, &mut t, b")))");
+    } else {
+        hold::text(&mut m, &mut t, b"((");
+        hold::type_name(&mut m, &mut t, of);
+        hold::text(&mut m, &mut t, b" *)");
+        hold::copy(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b".data)[x_at(");
+        hold::copy(&mut m, &mut t, at);
+        hold::text(&mut m, &mut t, b", ");
+        hold::copy(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b".len)]");
+    }
+    arrive(&mut m, &mut o, &mut t, n, 2, from, hold::SPOT, of);
+}
+
+pub fn range(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let low: bool = tree::kind(&m, tree::second(&m, n)) != tree::NOTHING;
+    let high: bool = tree::kind(&m, tree::third(&m, n)) != tree::NOTHING;
+    let number: usize = 1 + (if low { 1 } else { 0 }) + (if high { 1 } else { 0 });
+    based(&mut m, &mut o, &mut t, number - 1);
+    let base: usize = hold::record(&m, number - 1);
+    let from: usize = hold::mark(&m);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let part: usize = get(&m, of, types::A);
+    if high { hold::text(&mut m, &mut t, b"r_range("); } else if low { hold::text(&mut m, &mut t, b"x_from("); }
+    view(&mut m, &mut t, base);
+    if number > 1 {
+        hold::text(&mut m, &mut t, b", ");
+        if low {
+            let part2: usize = hold::record(&m, if high { 1 } else { 0 });
+            hold::copy(&mut m, &mut t, part2);
+        }
+        else { hold::text(&mut m, &mut t, b"0"); }
+        if high {
+            hold::text(&mut m, &mut t, b", ");
+            let part3: usize = hold::record(&m, 0);
+            hold::copy(&mut m, &mut t, part3);
+        }
+        hold::text(&mut m, &mut t, b", sizeof(");
+        hold::type_name(&mut m, &mut t, part);
+        hold::text(&mut m, &mut t, b"))");
+    }
+    hold::replace(&mut m, number, from, hold::PURE, of, hold::VIEW);
+}
+
+// The declared type of the parameter that takes the argument `n`.
+pub fn parameter(m: &[usize], n: usize) -> usize {
+    let up: usize = tree::up(&m, n);
+    let made: usize = get(&m, up, tree::INFO);
+    let mut position: usize = layout::position(&m, n);
+    if tree::kind(&m, up) == tree::CALL && position > 0 { position = position - 1; }
+    if get(&m, made, call::SORT) != meaning::FUNCTION { return 0; }
+    return place::nth(&m, get(&m, get(&m, made, call::TARGET), names::PARAMS), position);
+}
+
+// Remember where the place on top of the stack is, for `invoke::apart`. HELD
+// of the argument `n` has the number of the variable.
+fn located(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) uses alloc {
+    hold::under(&mut m, &mut o, &mut t, 1);
+    let place: usize = hold::record(&m, 0);
+    let view: bool = get(&m, place, hold::SHAPE) == hold::VIEW;
+    let made: usize = hold::temporary(&mut m);
+    if view { output::text(&mut o, b"m_slice e"); } else { output::text(&mut o, b"void *e"); }
+    output::number(&mut o, made);
+    if view { output::text(&mut o, b" = "); } else { output::text(&mut o, b" = (void *)&"); }
+    hold::send(&m, &mut o, &t, place);
+    output::text(&mut o, b";\n");
+    put(&mut m, n, tree::HELD, made);
+}
+
+// Lend the place on top of the stack to a parameter of the type `wanted`.
+// `n` is the argument.
+pub fn lend(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, wanted: usize, n: usize) {
+    if tree::has(get(&m, n, tree::NOTE), 4) { based(&mut m, &mut o, &mut t, 0); located(&mut m, &mut o, &mut t, n); }
+    let shape: usize = get(&m, hold::record(&m, 0), hold::SHAPE);
+    let target: usize = types::base_tag(&m, types::first(&m, wanted));
+    if shape != hold::VALUE { return; }
+    based(&mut m, &mut o, &mut t, 0);
+    let base: usize = hold::record(&m, 0);
+    let from: usize = hold::mark(&m);
+    let of: usize = get(&m, base, hold::TYPE);
+    let owner: usize = get(&m, base, hold::OWNER);
+    let kind: usize = if get(&m, base, hold::KIND) == hold::SPOT { hold::PURE } else { hold::ATOM };
+    if target == types::SLICE || target == types::STR {
+        view(&mut m, &mut t, base);
+        hold::replace(&mut m, 1, from, kind, of, hold::VIEW);
+    } else {
+        hold::text(&mut m, &mut t, b"&");
+        hold::copy(&mut m, &mut t, base);
+        hold::replace(&mut m, 1, from, kind, of, hold::POINTER);
+    }
+    let part1: usize = hold::record(&m, 0);
+    put(&mut m, part1, hold::OWNER, owner);
+}

@@ -1,0 +1,152 @@
+// Frozen local synthetic puzzles. No puzzle ID or family reaches solve().
+const MAX: u64 = 1000000000000000000;
+
+fn fresh(k: usize, starts: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [405618197u64,406472863,407741119,408468133,409666017,410394091,
+                 411107473,412301659,413446213,414970241,415549123,416182733];
+    let sizes = [2usize,16,48,4,3,6,23,48,7,12,1,4];
+    let counts = [39usize,52,65,76,91,110,121,128,100,72,86,28];
+    let widths = [11u64,3200,1000000000,29,87,160,524,990000000,101,13,97,20];
+    let mut state = [seeds[k]];
+    for i in 0usize..sizes[k] { starts[i] = history::word(&mut state)%widths[k]+1; }
+    let mut h = [0u64;23];
+    for i in 0usize..23 { h[i] = 20000000+history::word(&mut state)%970000000; }
+    let mut n = 0usize;
+    while n < counts[k] {
+        let w = history::word(&mut state);
+        let v = history::word(&mut state);
+        let q = 10000+w%920000000;
+        let mut x = 5001+w%(MAX-5001);
+        if k == 0 { x = h[n%2]*q+v%5-2; }
+        if k == 1 && n%3 != 0 { x = h[n%4]*q+v%17-8; }
+        if k == 2 { x = h[n%9]*q+v%63-31; }
+        if k == 3 { x = h[n%3]*q+v%133-66; }
+        if k == 4 { x = h[n%6]*q+v%253-126; }
+        if k == 5 { x = h[n%5]*q+v%511-255; }
+        if k == 6 { x = h[n%13]*h[((w >> 25)%13) as usize]+v%63-31; }
+        if k == 7 && n%5 != 0 { x = h[n%8]*q+v%65-32; }
+        if k == 8 && n%4 != 0 { x = h[n%11]*h[((w >> 27)%11) as usize]+v%9-4; }
+        if k == 9 { x = h[n%5]*q+h[6+n%5]; }
+        if k == 11 { x = 1+w%2047; }
+        let mut j = n;
+        while j > 0 && goals[j-1] > x { j -= 1; }
+        if j > 0 && goals[j-1] == x { continue; }
+        let mut p = n;
+        while p > j { goals[p] = goals[p-1]; p -= 1; }
+        goals[j] = x; n += 1;
+    }
+    [sizes[k],n]
+}
+
+fn bound(k: usize, largest: u64) -> u64 {
+    if k%2 == 1 { largest } else { MAX }
+}
+
+pub fn inputs() uses io {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..12 {
+        let n = fresh(k,&mut starts,&mut goals);
+        print_str("example_00");
+        if k < 9 { print_str("0"); }
+        print_uint((k+1) as u64); print_str(",");
+        portfolio::numbers(&starts[0..n[0]]); print_str(",");
+        portfolio::numbers(&goals[0..n[1]]); print_str(",");
+        let limit = bound(k,goals[n[1]-1]);
+        assert replay::valid(&starts[0..n[0]],&goals[0..n[1]],limit);
+        print_uint(limit); print_str(",48\n");
+    }
+}
+
+fn show(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn report() -> Option<()> uses alloc, io, time {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut code = [0u8;16384];
+    print_str("case,scatter,pinned,stream,mix,covered_before,covered_after,pin_probes,scatter_ms,pinned_ms,stream_ms,mix_ms\n");
+    for group in 0usize..2 {
+        let mut totals = [0usize;11];
+        for k in 0usize..12 {
+            let n = if group == 0 { scatter::fresh(k,&mut starts,&mut goals) }
+                    else { fresh(k,&mut starts,&mut goals) };
+            let largest = goals[n[1]-1];
+            let limit = if group == 0 { scatter::bound(k,largest) } else { bound(k,largest) };
+            let mut row = [0usize;11];
+            let mut seen = false;
+            for j in 0usize..4 {
+                let arm = (k+j+group)%4;
+                let begin = os_steady_ms();
+                if arm == 0 {
+                    let a = scatter::solve(&starts[0..n[0]],&goals[0..n[1]],limit,3,&mut code)?;
+                    row[0] = a[0]; row[4] = a[2];
+                } else {
+                    let a = scatter::expanded(&starts[0..n[0]],&goals[0..n[1]],limit,arm,&mut code)?;
+                    if seen && a[2] != row[5] { return None; }
+                    seen = true;
+                    row[arm] = a[0]; row[5] = a[2];
+                    if arm == 3 { row[6] = a[3]; }
+                }
+                let elapsed = os_steady_ms()-begin;
+                if begin < 0 || elapsed < 0 { return None; }
+                row[7+arm] = elapsed as usize;
+                if combinations::round_trip(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..4*row[arm]]) != Some(row[arm]) {
+                    return None;
+                }
+            }
+            if row[6] > 8 || (row[6] == 0 && row[3] != row[2]) { return None; }
+            if group == 0 { print_str("dev_"); } else { print_str("held_"); }
+            print_uint(k as u64); show(&row);
+            for j in 0usize..11 { totals[j] += row[j]; }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses alloc, io, time {
+    match report() { Some(_) => true, None => false }
+}
+
+#[test]
+fn unequal_offsets_and_controls() uses alloc {
+    let start = [1u64,7,11,17];
+    let mut code = [0u8;16384];
+    let mut goals = [0u64;22];
+    let f = 602164811u64;
+    // All corrections are distinct. The old equal-remainder seeds
+    // cannot discover the family. Both signs and exact products occur.
+    let shifts = [8u64,7,13,2,3,0,11,5,9,1,16,10,6,12,15,14,4,20,32,45,80,263];
+    for i in 0usize..22 {
+        let q = 11111111+(1000103*i+i*i*71%10391) as u64;
+        goals[i] = q*f+shifts[i]-8;
+    }
+    let limit = goals[21];
+    let prior = scatter::families(&start,&goals,limit,false);
+    let g = scatter::families(&start,&goals,limit,true);
+    assert prior.n == 0 && g.n == 1 && g.f[0] == f;
+    for arm in 1usize..4 {
+        match scatter::expanded(&start,&goals,limit,arm,&mut code) {
+            None => { assert false; },
+            Some(a) => {
+                assert a[1] == 1 && a[2] == 22;
+                if arm == 1 { assert a[3] == 8; }
+                if arm == 2 { assert a[3] == 0; }
+                if arm == 3 { assert a[3] > 0 && a[3] < 8; }
+                let n = 4*a[0];
+                assert combinations::round_trip(&start,&goals,limit,&code[0..n]) == Some(a[0]);
+                assert replay::score(&start,&goals,limit,&code[0..n-1]) == None;
+                code[n-2] = 48;
+                assert replay::score(&start,&goals,limit,&code[0..n]) == None;
+            }
+        }
+    }
+    assert scatter::expanded(&start,&goals,limit,0,&mut code) == None;
+    assert scatter::expanded(&start,&goals,limit,4,&mut code) == None;
+    assert scatter::expanded(&start,&goals,limit-1,3,&mut code) == None;
+    assert scatter::expanded(&start,&goals,limit,3,&mut code[0..8]) == None;
+}

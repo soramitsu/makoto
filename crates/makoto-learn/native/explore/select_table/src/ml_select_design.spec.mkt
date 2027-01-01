@@ -1,0 +1,119 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, valid};
+use ml_table::{Table, sound};
+use ml_table_dense::Gaps;
+use ml_texts::Texts;
+
+/// From columns of a table to a matrix, for the methods that need numbers.
+///
+/// Columns of numbers and of truth values become one column each. A column of texts or a category
+/// is written with the levels that `encoder` met in the rows it learned from. The learned levels
+/// are applied to other rows and other tables, so that column `j` always means the same.
+
+/// How a category becomes numbers.
+#[derive(Copy)]
+pub enum Coding {
+    /// A column for each level, 1 in the rows that have it and 0 in the others.
+    OneHot,
+    /// The same without a column for the first level, for a linear model with an intercept, in
+    /// which all columns together would repeat the intercept.
+    LessFirst,
+    /// One column with the position of the level, from 0. Use it for levels with an order.
+    Ordinal,
+}
+
+/// What to do with a level that `encoder` did not meet.
+#[derive(Copy)]
+pub enum Unseen {
+    /// Refuse the table with `Error::Domain`.
+    Refuse,
+    /// 0 in every column of `OneHot` and `LessFirst`, where the latter then says the same as for the
+    /// first level, and -1 for `Ordinal`.
+    Other,
+    /// Treat the cell as missing.
+    Missing,
+}
+
+/// What a column of the matrix means.
+#[derive(Copy)]
+pub struct Source {
+    /// The position of the column in the table.
+    pub column: usize,
+    /// The level it stands for, a position in the list of levels of that column. `None` for a
+    /// column of numbers and for `Ordinal`.
+    pub level: Option<usize>,
+}
+
+/// The chosen columns and the levels of the categories among them.
+pub struct Encoder {
+    pub columns: Vec<usize>,
+    /// For each chosen column its levels, or `None` for numbers. The levels are in the order of the
+    /// category, and in byte order for texts.
+    pub levels: Vec<Option<Texts>>,
+    pub coding: Coding,
+    pub unseen: Unseen,
+    /// What each column of the result means.
+    pub sources: Vec<Source>,
+}
+
+/// Learn the levels of the texts and categories among `columns` from some rows of `t`.
+/// `Error::Domain` when a position is no column or no row, for a category without any present
+/// cell in these rows, and for one that has a label twice.
+pub fn encoder(
+    t: &Table,
+    columns: &[usize],
+    rows: &[usize],
+    coding: Coding,
+    unseen: Unseen,
+) -> Result<Encoder, Error>
+    uses alloc;
+
+/// A matrix and where its rows and columns come from.
+pub struct Design {
+    pub x: Matrix,
+    /// The row of the table that each row comes from, in rising order.
+    pub kept: Vec<usize>,
+    /// The number of rows of the table with a missing cell in the chosen columns.
+    pub affected: usize,
+    pub sources: Vec<Source>,
+    /// A name for each column: that of the table column, with `_` and the level behind it when
+    /// the column stands for one, as in `color_red`.
+    pub names: Vec<Vec<u8>>,
+}
+
+/// The matrix is whole, and has a table row for each of its rows.
+pub spec fn whole(d: Design) -> bool {
+    valid(d.x) && d.kept.len() == d.x.rows
+}
+
+impl Encoder {
+    /// The chosen columns of `t` as a table of numbers. `t` needs its columns at the same
+    /// positions as the table the levels were learned from. A missing cell of a category is missing
+    /// in all its columns.
+    pub fn table(&self, t: &Table) -> Result<Table, Error>
+        uses alloc
+        ensures match result {
+            Ok(r) => sound(r),
+            Err(_) => true,
+        };
+
+    /// The chosen columns of `t` as a matrix, by `ml_table_dense::matrix`, with its rules for missing
+    /// cells. `Gaps::Mean` and `Gaps::Median` take their numbers from all rows of `t`. When some
+    /// of these are test rows, use `Gaps::Keep` and learn an `ml_select_impute::filling` from the
+    /// training rows.
+    pub fn apply(&self, t: &Table, gaps: Gaps) -> Result<Design, Error>
+        uses alloc
+        ensures match result {
+            Ok(d) => whole(d),
+            Err(_) => true,
+        };
+}
+
+/// The given columns of a table as a matrix, with the levels of all its rows. Use it to look at data
+/// and for methods without test rows. `Error::Domain` as for `encoder`.
+pub fn design(t: &Table, columns: &[usize], gaps: Gaps, coding: Coding) -> Result<Design, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => whole(d),
+        Err(_) => true,
+    };

@@ -1,0 +1,174 @@
+// Independent checks on a command's message stream and published learn.json.
+// Arguments: CASE EVENTS DEST ITEM TARGET FAMILY INPUTS EXACT OBLIGATIONS.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::size;
+use cert_value::text_is;
+use std::bytes::equal;
+
+fn arg(i: usize) -> Vec<u8> uses alloc,env {
+    let path = match std::file_args::path_argument(i) { Some(s) => s, None => { return vec_new(); }, };
+    path
+}
+
+fn number(i: usize) -> i64 uses alloc,env {
+    let digits = arg(i);
+    match std::decimal::parse_i64(&digits) { Some(n) => n, None => -1, }
+}
+
+fn integer(d: &Doc, row: usize, path: &[u8]) -> i64 {
+    let n = at(&d,row,&path);
+    if n == NONE || kind(&d,n) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,n)
+}
+
+fn flag(d: &Doc, row: usize, path: &[u8], expected: bool) -> bool {
+    let n = at(&d,row,&path);
+    n != NONE && kind(&d,n) == cert_value::BOOL && cert_value::is_true(&d,n) == expected
+}
+
+fn array(d: &Doc, n: usize, len: usize) -> bool {
+    n != NONE && kind(&d,n) == cert_value::ARRAY && size(&d,n) == len
+}
+
+// Exposure's constant meets the empirical budget. The current auto search
+// also ranks the single-leaf error tree, absent from the 48cecfbf run.
+// Trial 3 is still the first admissible tree, now at rank 4.
+fn attempts(d: &Doc, root: usize, name: &[u8], rejected: usize) -> bool {
+    let retry = equal(&name,b"retry");
+    let native = equal(&name,b"channel") || equal(&name,b"provided");
+    let last = if retry { 4usize } else { 0 };
+    let heads = if equal(&name,b"product") { 3usize } else { 1 };
+    let rows = find(&d,root,b"attempts");
+    if rejected != last || integer(&d,root,b"selected_attempt") != last as i64 || !array(&d,rows,last+1) { return false; }
+    if retry && (!text_is(&d,at(&d,root,b"model.trials.0.family"),b"constant")
+        || integer(&d,root,b"model.trials.0.score.max_error") != 2
+        || !text_is(&d,at(&d,root,b"model.trials.15.family"),b"error-tree")
+        || integer(&d,root,b"model.trials.15.rank") != 1
+        || integer(&d,root,b"model.trials.15.score.max_error") != 2
+        || integer(&d,root,b"model.trials.3.rank") != 4
+        || integer(&d,root,b"model.max_error") != 3 || integer(&d,root,b"model.selected_trial") != 3) { return false; }
+    for i in 0usize..last+1 {
+        let row = cert_value::nth(&d,rows,i);
+        let ranks = find(&d,row,b"ranks");
+        if !flag(&d,row,b"accepted",i == last) || !array(&d,ranks,heads) { return false; }
+        for j in 0usize..heads {
+            let rank = cert_value::nth(&d,ranks,j);
+            if kind(&d,rank) != cert_value::INTEGER || cert_value::value(&d,rank) != i as i64 { return false; }
+        }
+        let timing = find(&d,row,b"native");
+        if native {
+            let count = if equal(&name,b"provided") { 10i64 } else { 256 };
+            if integer(&d,timing,b"rows") != count || integer(&d,timing,b"pairs") != 16
+                || !array(&d,find(&d,timing,b"paired_batch_ns"),16) { return false; }
+        } else if timing != NONE { return false; }
+    }
+    let selection = find(&d,root,b"selection");
+    if native { return text_is(&d,selection,b"native"); }
+    text_is(&d,selection,b"static")
+}
+
+fn details(d: &Doc, root: usize, name: &[u8], family: &[u8]) -> bool {
+    let label = at(&d,root,b"generated_target.contract");
+    if equal(&name,b"named") {
+        if !text_is(&d,label,b"bounded-formula") { return false; }
+    } else if equal(&name,b"default") || equal(&name,b"teacher") {
+        if !text_is(&d,label,b"teacher") { return false; }
+    } else if find(&d,root,b"generated_target") != NONE { return false; }
+    let generated = equal(&name,b"default") || equal(&name,b"product");
+    let provided = equal(&name,b"provided");
+    let sampling = at(&d,root,b"validation.sampling");
+    if !flag(&d,root,b"validation.exhaustive",!generated && !provided) { return false; }
+    if generated {
+        if !text_is(&d,sampling,b"generated") { return false; }
+    } else if provided {
+        if !text_is(&d,sampling,b"provided") { return false; }
+    } else if !text_is(&d,sampling,b"exhaustive") { return false; }
+    let opt = find(&d,root,b"optimize");
+    if equal(&name,b"product") {
+        return text_is(&d,opt,b"size") && array(&d,at(&d,root,b"model.outputs"),3);
+    }
+    let divisor = integer(&d,root,b"model.divisor");
+    if equal(&name,b"accuracy") {
+        if !text_is(&d,opt,b"accuracy") || divisor != 257 { return false; }
+    } else if !text_is(&d,opt,b"latency") { return false; }
+    if equal(&name,b"latency") && divisor != 256 { return false; }
+    if equal(&name,b"channel") { return divisor == 300; }
+    if provided { return true; }
+    let selected = integer(&d,root,b"model.selected_trial");
+    let trials = at(&d,root,b"model.trials");
+    if selected < 0 || trials == NONE || kind(&d,trials) != cert_value::ARRAY || selected as usize >= size(&d,trials) { return false; }
+    let trial = cert_value::nth(&d,trials,selected as usize);
+    let trial_family = find(&d,trial,b"family");
+    let chosen = if equal(&family,b"unsigned-scale") { text_is(&d,trial_family,b"scale") }
+        else { text_is(&d,trial_family,&family) };
+    text_is(&d,at(&d,root,b"model.architecture"),b"auto") && chosen
+        && integer(&d,root,b"model.validation_rows") > 0
+        && (!equal(&family,b"relu") || array(&d,at(&d,root,b"model.hidden"),1))
+}
+
+fn report(d: &Doc, root: usize, name: &[u8], rejected: usize) -> bool uses alloc,env {
+    let teacher = arg(4);
+    let target = arg(5);
+    let family = arg(6);
+    let inputs = number(7);
+    let exact = number(8);
+    let goals = number(9);
+    let error = if exact == inputs { 0i64 } else { 1 };
+    inputs > 0 && exact > 0 && goals > 0 && text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        && text_is(&d,find(&d,root,b"item"),&teacher) && text_is(&d,find(&d,root,b"as"),&target)
+        && text_is(&d,at(&d,root,b"model.family"),&family)
+        && integer(&d,root,b"proof.obligations") == goals && integer(&d,root,b"proof.assumptions") == 0
+        && integer(&d,root,b"validation.inputs") == inputs && integer(&d,root,b"validation.exact") == exact
+        && integer(&d,root,b"validation.max_error") == error
+        && attempts(&d,root,&name,rejected) && details(&d,root,&name,&family)
+}
+
+fn check(name: &[u8], lines: &[u8], dest: &[u8]) -> bool uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let mut found = NONE;
+    let mut rejected = 0usize;
+    let mut start = 0usize;
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let msg = cert_json::any(&lines[start..end],&mut d,&mut problem);
+        if msg == NONE || !text_is(&d,find(&d,msg,b"schema"),b"makoto.kamotsu.message.v0") { return false; }
+        let tag = find(&d,msg,b"kind");
+        // A later rank may succeed. The failed proof of an earlier rank
+        // belongs in the attempt list and must not report a command error.
+        if text_is(&d,tag,b"diagnostic") && text_is(&d,find(&d,msg,b"severity"),b"error") {
+            return false;
+        }
+        if text_is(&d,tag,b"learn") {
+            if found != NONE || !text_is(&d,find(&d,msg,b"output"),&dest) { return false; }
+            found = msg;
+        }
+        if text_is(&d,tag,b"status") && text_is(&d,find(&d,msg,b"message"),b"candidate rejected during verification") {
+            rejected += 1;
+        }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    let published = find(&d,found,b"report");
+    if published == NONE || !report(&d,published,&name,rejected) { return false; }
+    let path = cert_text::fill(b"{}/learn.json",&dest,b"",b"");
+    let saved = match std::file_snapshot::read(&path,16777216) { Ok(bytes) => bytes, Err(_) => { return false; }, };
+    let mut data = cert_value::new();
+    let root = cert_json::any(&saved,&mut data,&mut problem);
+    root != NONE && cert_value::same(&d,published,&data,root)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let name = arg(1);
+    let lines = match std::file_args::read_argument(2,16777216) { Some(s) => s, None => { return 2; }, };
+    let dest = arg(3);
+    if check(&name,&lines,&dest) { return 0; }
+    eprint_bytes(b"unexpected command messages or published report for ");
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    1
+}

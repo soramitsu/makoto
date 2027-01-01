@@ -1,0 +1,72 @@
+// Proposals depend on the six vertices and the construction, never on
+// the number of additional edges. Score each retained fraction separately.
+
+fn pair_numerator(a: fraction::Q, b: fraction::Q) -> i128 {
+    a.n*b.n+a.d*b.d
+}
+
+// Compute sqrt(A*B*C) without forming that wide product. Remove common
+// factors in pairs until the three residuals are pairwise coprime. Since
+// the triple has been verified, each residual must itself be a square.
+fn radical(a: i128, b: i128, c: i128) -> i128 {
+    if a == 0 || b == 0 || c == 0 { return 0; }
+    let g = fraction::gcd(a,b);
+    let h = fraction::gcd(b/g,c);
+    let j = fraction::gcd(a/g,c/h);
+    let r = fraction::root(a/g/j);
+    let s = fraction::root(b/g/h);
+    let t = fraction::root(c/h/j);
+    assert r >= 0 && s >= 0 && t >= 0;
+    g*h*j*r*s*t
+}
+
+// Regular fourths a+b+c+2abc ± 2 sqrt((ab+1)(ac+1)(bc+1)).
+pub fn regular(a: fraction::Q, b: fraction::Q, c: fraction::Q, positive: bool) -> fraction::Q {
+    if fraction::height(a)*fraction::height(b) > (1i128 << 121)/fraction::height(c) {
+        return fraction::zero();
+    }
+    let radical_part = 2*radical(pair_numerator(a,b),pair_numerator(b,c),pair_numerator(a,c));
+    let center = a.n*b.d*c.d+a.d*b.n*c.d+a.d*b.d*c.n+2*a.n*b.n*c.n;
+    let n = if positive { center+radical_part } else { center-radical_part };
+    fraction::reduced(n,a.d*b.d*c.d)
+}
+
+// Put u^2 = 1+ax, v^2 = 1+bx and v = 1+(r/s)(u-1).
+// Solving for the second intersection gives x below. The bounds keep
+// both raw products below 2^124, even before reducing the fraction.
+pub fn slope(a: fraction::Q, b: fraction::Q, r: i128, s: i128) -> fraction::Q {
+    assert fraction::abs(r) <= 128 && s > 0 && s <= 128;
+    if fraction::height(a)*fraction::height(b) > (1i128 << 45) { return fraction::zero(); }
+    let u = a.n*b.d;
+    let v = a.d*b.n;
+    let w = v*s*s-u*r*r;
+    fraction::reduced(4*r*s*(s-r)*(u*r-v*s)*a.d*b.d,w*w)
+}
+
+pub fn degree(seed: &[u64], a: fraction::Q) -> usize {
+    assert seed.len() == 12 && a.n != 0 && !fraction::contains(&seed,a);
+    let mut edges = 0usize;
+    for j in 0usize..6 {
+        if fraction::edge(a,fraction::read(&seed,j)) { edges += 1; }
+    }
+    edges
+}
+
+#[test]
+fn positive_and_negative_proposals() {
+    let a = fraction::reduced(1,1);
+    let b = fraction::reduced(3,1);
+    let c = fraction::reduced(8,1);
+    let d = regular(a,b,c,true);
+    assert d.n == 120 && d.d == 1;
+    assert regular(a,b,c,false).n == 0;
+    let x = slope(a,b,2,1);
+    assert x.n == 8 && x.d == 1;
+    assert slope(a,b,1,1).n == 0;
+    for i in 0usize..33 {
+        for j in 1usize..17 {
+            let y = slope(a,b,(i as i128)-16,j as i128);
+            if y.n != 0 { assert fraction::edge(a,y) && fraction::edge(b,y); }
+        }
+    }
+}

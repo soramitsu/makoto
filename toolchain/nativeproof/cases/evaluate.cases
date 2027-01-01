@@ -1,0 +1,341 @@
+; Cases for the evaluation of a goal with the values that its hypotheses fix,
+; moved from the tests in crates/ukehi/src/ground/context.rs whose terms no
+; program gives. cases/lower.cases describes the form.
+== a refused conditional refuses both sides
+(package p)
+--
+var a Bool
+var b Bool
+hyp (! (cif Prop (= a true) True (= b true)))
+claim (! (= a true))
+run encodings
+claims True
+claim (! (= b true))
+run encodings
+claims True
+claim (= a true)
+run encodings
+differs True
+no-hyp
+hyp (cif Prop (= a true) True (= b true))
+claim (= a true)
+run encodings
+differs True
+
+== a conditional that gives its test needs the false default
+--
+var byte Int
+hyp (cif Prop (= byte 7) True False)
+claim (= byte 7)
+run evaluate
+claims True
+no-hyp
+hyp (cif Prop (= byte 7) True True)
+claim (= byte 7)
+run evaluate
+differs True
+
+== a record update keeps the other fields and needs their types
+(package cells)
+(enum main::Mode Empty Full)
+(struct main::Cell copy (mode main::Mode) (bytes (Array u8 2)))
+--
+claim (= (. (upd (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) f_mode (v main Mode Full)) f_mode) (v main Mode Full))
+run compute
+claims True
+claim (= (. (upd (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) f_mode (v main Mode Full)) f_bytes) (list Int 13 21))
+run compute
+claims True
+claim (= (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) (upd (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) f_mode (v main Mode Full)))
+run compute
+claims False
+claim (= (. (upd (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) f_missing 1) f_mode) (v main Mode Empty))
+run compute
+differs True
+claim (= (. (upd (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) f_bytes 1) f_mode) (v main Mode Empty))
+run compute
+differs True
+claim (= (. (upd (rec (T main Cell) f_bytes (list Int 13 21) f_mode (v main Mode Empty)) f_mode (v main Mode Missing)) f_mode) (v main Mode Empty))
+run compute
+differs True
+
+; No program and no translation makes these terms. A natural number of the
+; reference is never negative, and its evaluator takes one below 2^32.
+== a natural number is from 0 to 4294967295
+(package p)
+--
+var byte Int
+hyp (= byte 7)
+claim (= #0 #0)
+run compute
+claims True
+claim (& (= byte 7) (= #0 #0))
+run evaluate
+claims True
+claim (= #4294967295 #4294967295)
+run compute
+claims True
+claim (& (= byte 7) (= #4294967295 #4294967295))
+run evaluate
+claims True
+claim (= #0 #4294967295)
+run compute
+claims False
+claim (= #4294967296 #4294967296)
+run compute
+differs True
+claim (& (= byte 7) (= #4294967296 #4294967296))
+run evaluate
+differs True
+claim (= #-1 #-1)
+run compute
+differs True
+claim (& (= byte 7) (= #-1 #-1))
+run evaluate
+differs True
+claim (= #-1 #0)
+run compute
+differs False
+claim (= (len (List.replicate #-1 7)) -1)
+run compute
+differs True
+claim (= (Makoto.band #0 false 0 0) 0)
+run compute
+claims True
+claim (= (Makoto.band #-1 false 0 0) 0)
+run compute
+differs True
+
+== an arm with a name of the goal selects no later arm
+--
+var o (Option Int)
+var b Int
+hyp (= o (some 5))
+hyp (match o (some !b) True _ (= b 3))
+claim (= b 3)
+run evaluate
+differs True
+again
+run encodings
+differs True
+again
+no-hyp
+hyp (match o (some c) True _ (= b 3))
+claim (= b 3)
+run evaluate
+differs True
+again
+run encodings
+differs True
+again
+no-hyp
+hyp (match o (some c) (= b 3) _ True)
+claim (= b 3)
+run evaluate
+claims True
+again
+run encodings
+claims True
+again
+no-hyp
+
+== long edits have one form and are cut into ordinary lists
+--
+def base (List.replicate #4294967295 7)
+def a (Makoto.Seq.update (Makoto.Seq.update base 4294967294 2) 1 11)
+def again (Makoto.Seq.update (Makoto.Seq.update (Makoto.Seq.update base 1 5) 1 11) 4294967294 2)
+claim (= a again)
+run compute
+claims True
+claim (= a base)
+run compute
+claims False
+claim (= (len a) 4294967295)
+run compute
+claims True
+claim (= (Makoto.Seq.update a -170141183460469231731687303715884105728 8) a)
+run compute
+claims True
+claim (= (get a -170141183460469231731687303715884105728) 0)
+run compute
+claims True
+claim (= (Makoto.Seq.update a -1 8) a)
+run compute
+claims True
+claim (= (get a -1) 0)
+run compute
+claims True
+claim (= (Makoto.Seq.update a 4294967295 8) a)
+run compute
+claims True
+claim (= (get a 4294967295) 0)
+run compute
+claims True
+claim (= (Makoto.Seq.update a 170141183460469231731687303715884105727 8) a)
+run compute
+claims True
+claim (= (get a 170141183460469231731687303715884105727) 0)
+run compute
+claims True
+claim (= (Makoto.Seq.subrange a -3 2) (list Int 7 11))
+run compute
+claims True
+claim (= (Makoto.Seq.subrange a 4294967293 4294967296) (list Int 7 2))
+run compute
+claims True
+claim (= (Makoto.Seq.subrange a 4294967295 2) (list Int))
+run compute
+claims True
+def r (List.replicate #4096 7)
+claim (= (Makoto.Seq.subrange a 2 4098) r)
+run compute
+claims True
+claim (= (Makoto.Seq.subrange a 4294963199 4294967295) (Makoto.Seq.update r 4095 2))
+run compute
+claims True
+claim (= (Makoto.Seq.subrange a 4294963199 4294967295) r)
+run compute
+claims False
+claim (= (Makoto.Seq.update (Makoto.Seq.update a 1 7) 4294967294 7) base)
+run compute
+claims True
+
+== a long list with too many changes is not computed
+--
+def x0 (List.replicate #65535 0)
+def x1 (Makoto.Seq.update x0 0 1)
+def x2 (Makoto.Seq.update x1 1 2)
+def x3 (Makoto.Seq.update x2 2 3)
+def x4 (Makoto.Seq.update x3 3 4)
+def x5 (Makoto.Seq.update x4 4 5)
+def x6 (Makoto.Seq.update x5 5 6)
+def x7 (Makoto.Seq.update x6 6 7)
+def x8 (Makoto.Seq.update x7 7 8)
+def x9 (Makoto.Seq.update x8 8 9)
+def x10 (Makoto.Seq.update x9 9 10)
+def x11 (Makoto.Seq.update x10 10 11)
+def x12 (Makoto.Seq.update x11 11 12)
+def x13 (Makoto.Seq.update x12 12 13)
+def x14 (Makoto.Seq.update x13 13 14)
+def x15 (Makoto.Seq.update x14 14 15)
+def x16 (Makoto.Seq.update x15 15 16)
+def x17 (Makoto.Seq.update x16 16 17)
+def x18 (Makoto.Seq.update x17 17 18)
+def x19 (Makoto.Seq.update x18 18 19)
+def x20 (Makoto.Seq.update x19 19 20)
+def x21 (Makoto.Seq.update x20 20 21)
+def x22 (Makoto.Seq.update x21 21 22)
+def x23 (Makoto.Seq.update x22 22 23)
+def x24 (Makoto.Seq.update x23 23 24)
+def x25 (Makoto.Seq.update x24 24 25)
+def x26 (Makoto.Seq.update x25 25 26)
+def x27 (Makoto.Seq.update x26 26 27)
+def x28 (Makoto.Seq.update x27 27 28)
+def x29 (Makoto.Seq.update x28 28 29)
+def x30 (Makoto.Seq.update x29 29 30)
+def x31 (Makoto.Seq.update x30 30 31)
+def x32 (Makoto.Seq.update x31 31 32)
+def x33 (Makoto.Seq.update x32 32 33)
+def x34 (Makoto.Seq.update x33 33 34)
+def x35 (Makoto.Seq.update x34 34 35)
+def x36 (Makoto.Seq.update x35 35 36)
+def x37 (Makoto.Seq.update x36 36 37)
+def x38 (Makoto.Seq.update x37 37 38)
+def x39 (Makoto.Seq.update x38 38 39)
+def x40 (Makoto.Seq.update x39 39 40)
+def x41 (Makoto.Seq.update x40 40 41)
+def x42 (Makoto.Seq.update x41 41 42)
+def x43 (Makoto.Seq.update x42 42 43)
+def x44 (Makoto.Seq.update x43 43 44)
+def x45 (Makoto.Seq.update x44 44 45)
+def x46 (Makoto.Seq.update x45 45 46)
+def x47 (Makoto.Seq.update x46 46 47)
+def x48 (Makoto.Seq.update x47 47 48)
+def x49 (Makoto.Seq.update x48 48 49)
+def x50 (Makoto.Seq.update x49 49 50)
+def x51 (Makoto.Seq.update x50 50 51)
+def x52 (Makoto.Seq.update x51 51 52)
+def x53 (Makoto.Seq.update x52 52 53)
+def x54 (Makoto.Seq.update x53 53 54)
+def x55 (Makoto.Seq.update x54 54 55)
+def x56 (Makoto.Seq.update x55 55 56)
+def x57 (Makoto.Seq.update x56 56 57)
+def x58 (Makoto.Seq.update x57 57 58)
+def x59 (Makoto.Seq.update x58 58 59)
+def x60 (Makoto.Seq.update x59 59 60)
+def x61 (Makoto.Seq.update x60 60 61)
+def x62 (Makoto.Seq.update x61 61 62)
+def x63 (Makoto.Seq.update x62 62 63)
+def x64 (Makoto.Seq.update x63 63 64)
+claim (= (get x64 63) 64)
+run compute
+claims True
+claim (= (get (Makoto.Seq.update x64 63 9) 63) 9)
+run compute
+claims True
+claim (= (get (Makoto.Seq.update (Makoto.Seq.update x64 20 0) 64 1) 63) 64)
+run compute
+claims True
+claim (= (get (Makoto.Seq.update x64 64 1) 64) 0)
+run compute
+differs True
+differs False
+; One element that is no integer leaves the list alone.
+claim (= (get (Makoto.Seq.update x64 3 true) 63) 64)
+run compute
+differs True
+differs False
+
+== a guard over the elements of a record reads the fill and every change
+(package cells)
+(struct main::Bytes copy (buf (Array u8 65535)))
+--
+var x (T main Bytes)
+hyp (= x (rec (T main Bytes) f_buf (Makoto.Seq.update (List.replicate #65535 0) 65534 255)))
+claim (all i Int (-> (<= 0 i) (-> (< i (len (. x f_buf))) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+claims True
+claim (all i Int (-> (<= 0 i) (-> (< i 65535) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+claims True
+claim (all i Int (-> (<= 0 i) (-> (< i 65534) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+differs True
+differs False
+claim (all i Int (-> (<= 0 i) (-> (< i 65536) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+differs True
+differs False
+no-hyp
+hyp (= x (rec (T main Bytes) f_buf (Makoto.Seq.update (List.replicate #65535 0) 65534 256)))
+claim (all i Int (-> (<= 0 i) (-> (< i (len (. x f_buf))) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+claims False
+claim (all i Int (-> (<= 0 i) (-> (< i 65535) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+claims False
+claim (all i Int (-> (<= 0 i) (-> (< i 65534) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+differs True
+differs False
+claim (all i Int (-> (<= 0 i) (-> (< i 65536) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+differs True
+differs False
+no-hyp
+hyp (= x (rec (T main Bytes) f_buf (Makoto.Seq.update (List.replicate #65535 -1) 65534 3)))
+claim (all i Int (-> (<= 0 i) (-> (< i (len (. x f_buf))) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+claims False
+claim (all i Int (-> (<= 0 i) (-> (< i 65535) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+claims False
+claim (all i Int (-> (<= 0 i) (-> (< i 65534) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+differs True
+differs False
+claim (all i Int (-> (<= 0 i) (-> (< i 65536) (& (<= 0 (get (. x f_buf) i)) (<= (get (. x f_buf) i) 255)))))
+run compute
+differs True
+differs False
+no-hyp

@@ -1,0 +1,810 @@
+// Check the C emission of the repaired Sail compiler. The helpers of the
+// live instruction width are evaluated, and the wrappers use them.
+use files::checked;
+use files::joined;
+use files::plain;
+use files::save;
+use files::save_pretty;
+use model::Index;
+use model::body;
+use model::definitions;
+use model::getter;
+use model::source;
+use names::declared;
+use render::dag;
+use render::intern;
+use scan::digits;
+use scan::halt;
+use scan::piece;
+use scan::squeezed;
+use std::byte_pattern::search;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::sail_syntax::Reader;
+use std::sail_syntax::control;
+use std::sha256::hex;
+use terms::list1;
+use terms::literal;
+use terms::lookup;
+use terms::member;
+use terms::node0;
+use terms::node1;
+use terms::node2;
+use terms::node3;
+use terms::spelling;
+use width::Helper;
+use width::execute;
+use wrappers::Shelf;
+use wrappers::bodies;
+use wrappers::constants;
+use wrappers::field;
+use wrappers::lower_text;
+use wrappers::predicates;
+use wrappers::shelf_text;
+use wrappers::tally;
+use wrappers::text_field;
+use wrappers::wrapper_names;
+use wrappers::wrapper_sources;
+
+fn keep(items: &mut Vec<Vec<u8>>, given: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&given)?;
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,own);
+    Some(())
+}
+
+fn place(shelf: &mut Shelf, name: &[u8], raw: &[u8]) -> Option<()> uses alloc {
+    keep(&mut shelf.names,&name)?;
+    keep(&mut shelf.texts,&raw)
+}
+
+fn empty() -> Shelf uses alloc { Shelf { names: vec_new(), texts: vec_new() } }
+
+fn helper_names() -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    keep(&mut out,b"z__id")?;
+    keep(&mut out,b"zfdiv_int")?;
+    keep(&mut out,b"zThisInstrLength")?;
+    keep(&mut out,b"zNextInstrAddr")?;
+    keep(&mut out,b"zAArch32_ExceptionClass")?;
+    keep(&mut out,b"zAArch64_ExceptionClass")?;
+    Some(out)
+}
+
+fn classified(name: &[u8]) -> bool {
+    equal(&name,b"zAArch32_ExceptionClass") || equal(&name,b"zAArch64_ExceptionClass")
+}
+
+// The single value of a helper, as Python unpacks it.
+fn values(p: &mut Reader, made: &Helper, wanted: usize, why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let id = load(&mut p.terms,&made.values)?;
+    let n = length(&p.terms,id)?;
+    if n == wanted { return Some(id); }
+    let many = std::decimal::digits(wanted as u64)?;
+    if n > wanted {
+        let head = concat(b"too many values to unpack (expected ",&many)?;
+        halt(&mut why,&head,b")")?;
+        return None;
+    }
+    let head = concat(b"not enough values to unpack (expected ",&many)?;
+    let middle = concat(&head,b", got ")?;
+    let actual = std::decimal::digits(n as u64)?;
+    let both = concat(&middle,&actual)?;
+    halt(&mut why,&both,b")")?;
+    None
+}
+
+fn statistics(made: &Helper) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    tally(&mut members,b"instructions",made.rows)?;
+    tally(&mut members,b"visited",made.reached)?;
+    add(&mut members,b"scratch",&made.scratch,false)?;
+    object(&members)
+}
+
+fn helper(shelf: &Shelf, name: &[u8], why: &mut Vec<u8>) -> Option<Helper> uses alloc {
+    let raw = shelf_text(&shelf,&name,&mut why)?;
+    let made = execute(&raw,&name,&mut why);
+    if why.len() == 0 {
+        match made { Some(h) => { return Some(h); }, None => { halt(&mut why,b"width helper storage ",&name)?; }, }
+    }
+    None
+}
+
+// Evaluate all six helpers before their shapes are compared.
+fn helpers(p: &mut Reader, shelf: &Shelf, stats: &mut Vec<u8>, why: &mut Vec<u8>) -> Option<[usize;7]> uses alloc {
+    let h0 = helper(&shelf,b"z__id",&mut why)?;
+    let h1 = helper(&shelf,b"zfdiv_int",&mut why)?;
+    let h2 = helper(&shelf,b"zThisInstrLength",&mut why)?;
+    let h3 = helper(&shelf,b"zNextInstrAddr",&mut why)?;
+    let h4 = helper(&shelf,b"zAArch32_ExceptionClass",&mut why)?;
+    let h5 = helper(&shelf,b"zAArch64_ExceptionClass",&mut why)?;
+    let s0 = statistics(&h0)?;
+    let s1 = statistics(&h1)?;
+    let s2 = statistics(&h2)?;
+    let s3 = statistics(&h3)?;
+    let s4 = statistics(&h4)?;
+    let s5 = statistics(&h5)?;
+    add(&mut stats,b"z__id",&s0,false)?;
+    add(&mut stats,b"zfdiv_int",&s1,false)?;
+    add(&mut stats,b"zThisInstrLength",&s2,false)?;
+    add(&mut stats,b"zNextInstrAddr",&s3,false)?;
+    add(&mut stats,b"zAArch32_ExceptionClass",&s4,false)?;
+    add(&mut stats,b"zAArch64_ExceptionClass",&s5,false)?;
+    let x = node0(&mut p,b"x")?;
+    let identity = list1(&mut p,x)?;
+    let first = load(&mut p.terms,&h0.values)?;
+    if first != identity { halt(&mut why,b"identity helper",b"")?; }
+    let v2 = values(&mut p,&h2,1,&mut why)?;
+    let v1 = values(&mut p,&h1,1,&mut why)?;
+    let v3 = values(&mut p,&h3,2,&mut why)?;
+    let v4 = values(&mut p,&h4,1,&mut why)?;
+    let v5 = values(&mut p,&h5,2,&mut why)?;
+    let measure = get(&p.terms,v2,0)?;
+    let division = get(&p.terms,v1,0)?;
+    let following = get(&p.terms,v3,0)?;
+    let guard = get(&p.terms,v3,1)?;
+    let il32 = get(&p.terms,v4,0)?;
+    let il64 = get(&p.terms,v5,0)?;
+    let legal = get(&p.terms,v5,1)?;
+    let enc = node0(&mut p,b"enc")?;
+    let l0 = literal(&mut p,0)?;
+    let l1 = literal(&mut p,1)?;
+    let l2 = literal(&mut p,2)?;
+    let l8 = literal(&mut p,8)?;
+    let l16 = literal(&mut p,16)?;
+    let l32 = literal(&mut p,32)?;
+    let tag = node2(&mut p,b"eq",enc,l2)?;
+    let selected = node3(&mut p,b"choose",tag,l16,l32)?;
+    if measure != selected { halt(&mut why,b"live width selection",b"")?; }
+    let pc = node0(&mut p,b"pc")?;
+    let width = node0(&mut p,b"width")?;
+    let step = node2(&mut p,b"floor",width,l8)?;
+    let sum = node2(&mut p,b"add64",pc,step)?;
+    let top = node2(&mut p,b"minus",x,l1)?;
+    let high = node1(&mut p,b"machine",top)?;
+    let slice = node3(&mut p,b"slice",sum,high,l0)?;
+    if following != slice { halt(&mut why,b"next PC slice",b"")?; }
+    let valid = node0(&mut p,b"valid")?;
+    let whole = node2(&mut p,b"eq",width,l32)?;
+    let bit = node3(&mut p,b"choose",whole,l1,l0)?;
+    let dynamic = node3(&mut p,b"choose",valid,bit,l1)?;
+    if il32 != dynamic || il64 != dynamic { halt(&mut why,b"dynamic exception length",b"")?; }
+    Some([measure,division,following,guard,il32,il64,legal])
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"width"); }
+    if i == 1 { return copy(b"division"); }
+    if i == 2 { return copy(b"slice"); }
+    if i == 3 { return copy(b"bounds"); }
+    if i == 4 { return copy(b"il32"); }
+    if i == 5 { return copy(b"il64"); }
+    if i == 6 { return copy(b"legal"); }
+    None
+}
+
+fn arithmetic(p: &Reader, ids: &[usize;7]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..7 {
+        let name = label(i)?;
+        let value = encoded(&p.terms,ids[i])?;
+        add(&mut members,&name,&value,false)?;
+    }
+    object(&members)
+}
+
+fn pinned(plan: &[u8], root: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses fs,alloc {
+    let pins = field(&plan,b"sources")?;
+    let pin = text_field(&pins,&name)?;
+    let path = joined(&root,&name)?;
+    checked(&path,&name,&pin,&mut why)
+}
+
+fn same(shelf: &Shelf, name: &[u8], wanted: &[u8], reason: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let raw = shelf_text(&shelf,&name,&mut why)?;
+    let actual = squeezed(&raw)?;
+    if !equal(&actual,&wanted) { halt(&mut why,&reason,b"")?; }
+    Some(())
+}
+
+fn source_helpers(fetch: &[u8], base: &[u8], arith: &[u8], prelude: &[u8], why: &mut Vec<u8>) -> Option<Shelf> uses alloc {
+    let mut out = empty();
+    let next = source(&fetch,b"NextInstrAddr",&mut why)?;
+    place(&mut out,b"NextInstrAddr",&next)?;
+    let measure = source(&fetch,b"ThisInstrLength",&mut why)?;
+    place(&mut out,b"ThisInstrLength",&measure)?;
+    let class32 = source(&base,b"AArch32_ExceptionClass",&mut why)?;
+    place(&mut out,b"AArch32_ExceptionClass",&class32)?;
+    let class64 = source(&base,b"AArch64_ExceptionClass",&mut why)?;
+    place(&mut out,b"AArch64_ExceptionClass",&class64)?;
+    let read = source(&base,b"PC_read",&mut why)?;
+    place(&mut out,b"PC_read",&read)?;
+    let divide = source(&arith,b"fdiv_int",&mut why)?;
+    place(&mut out,b"fdiv_int",&divide)?;
+    same(&out,b"PC_read",b"functionPC_read()={return(_PC)}",b"getter",&mut why)?;
+    same(&out,b"ThisInstrLength",b"functionThisInstrLength()={return(if__ThisInstrEnc==__T16then16else32)}",b"source instruction width",&mut why)?;
+    same(&out,b"NextInstrAddr",b"functionNextInstrAddrN={assert(constraint((0<='N-1&'N-1<64)));return((_PC+DIV(ThisInstrLength(),8))[N-1..0])}",b"source next address",&mut why)?;
+    let overload = b"overload DIV = {ediv_nat, fdiv_int}";
+    if find(&prelude,&overload,0) >= prelude.len() { halt(&mut why,b"signed DIV",b"")?; }
+    same(&out,b"fdiv_int",b"functionfdiv_int(n:int,m:int)->int={ifn<0&m>0then{tdiv_int(n+1,m)-1}elseifn>0&m<0then{tdiv_int(n-1,m)-1}else{tdiv_int(n,m)}}",b"signed DIV",&mut why)?;
+    let short = squeezed(&class32)?;
+    let long = squeezed(&class64)?;
+    let first = b"il:bits(1)=undefined;ifil_is_validthen{il=ifThisInstrLength()==32then0b1else0b0}else{il=0b1};return((ec,il))}";
+    let second = b"il:bits(1)=undefined;ifil_is_validthen{il=ifThisInstrLength()==32then0b1else0b0}else{il=0b1};assert(from_32|il==0b1);return((ec,il))}";
+    if !ends_with(&short,&first) || !ends_with(&long,&second) { halt(&mut why,b"source il suffix",b"")?; }
+    Some(out)
+}
+
+fn emitted_helpers(code: &[u8], ix: &Index, own: &Shelf, why: &mut Vec<u8>) -> Option<Shelf> uses alloc {
+    let equality = b"static bool EQUAL(z__InstrEnc)(enum z__InstrEnc op1, enum z__InstrEnc op2) {\n  return op1 == op2;\n}";
+    if occurrences(&code,&equality) != 1 { halt(&mut why,b"enum equality implementation",b"")?; }
+    let mut out = empty();
+    let names = helper_names()?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let raw = body(&code,&ix,&names[i],&mut why)?;
+        place(&mut out,&names[i],&raw)?;
+    }
+    let fetch = shelf_text(&own,b"__FetchInstr",&mut why)?;
+    if find(&fetch,b"zPC_read(",0) < fetch.len() {
+        let raw = body(&code,&ix,b"zPC_read",&mut why)?;
+        getter(&raw,b"zPC_read",b"z_PC",&mut why)?;
+        place(&mut out,b"zPC_read",&raw)?;
+    }
+    Some(out)
+}
+
+// The operations on scratch integers, as their type and name.
+fn operations(raw: &[u8], op: &[u8]) -> Option<Shelf> uses alloc {
+    let mut out = empty();
+    let mut i = 0usize;
+    while i < raw.len()
+        decreases raw.len()-i
+    {
+        let at = find(&raw,&op,i);
+        if at < i || at >= raw.len() { break; }
+        let mut next = at+1;
+        match operation(&raw,at,&op) {
+            Some(hit) => {
+                if hit[0] <= hit[1] && hit[1] <= raw.len() && hit[2] > at {
+                    let kind = if hit[3] == 0 { copy(b"lbits")? } else { copy(b"sail_int")? };
+                    place(&mut out,&raw[hit[0]..hit[1]],&kind)?;
+                    next = hit[2];
+                }
+            },
+            None => (),
+        }
+        if next <= i { return None; }
+        i = next;
+    }
+    Some(out)
+}
+
+fn operation(raw: &[u8], at: usize, op: &[u8]) -> Option<[usize;4]> {
+    let open = piece(&raw,at,&op)?;
+    let from = piece(&raw,open,b"(")?;
+    let mut kind = 0usize;
+    let mut next = 0usize;
+    match piece(&raw,from,b"lbits)(&") {
+        Some(i) => { next = i; },
+        None => { kind = 1; next = piece(&raw,from,b"sail_int)(&")?; },
+    }
+    let number_at = piece(&raw,next,b"zghz3")?;
+    let end = digits(&raw,number_at)?;
+    let done = piece(&raw,end,b");")?;
+    Some([next,end,done,kind])
+}
+
+fn held(shelf: &Shelf, name: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..shelf.names.len() {
+        if i < shelf.names.len() && equal(&shelf.names[i],&name) && n <= i { n += 1; }
+    }
+    n
+}
+
+fn paired(shelf: &Shelf, name: &[u8], kind: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..shelf.names.len() {
+        if i < shelf.names.len() && i < shelf.texts.len() && equal(&shelf.names[i],&name) && equal(&shelf.texts[i],&kind) && n <= i { n += 1; }
+    }
+    n
+}
+
+fn section(code: &[u8], mark: &[u8], start: usize, why: &mut Vec<u8>) -> Option<[usize;2]> uses alloc {
+    if start > code.len() { return None; }
+    let at = find(&code,&mark,start);
+    if at < start || at >= code.len() { halt(&mut why,b"subsection not found",b"")?; return None; }
+    let stop = find(&code,b"\n}\n",at);
+    if stop < at || stop >= code.len() { halt(&mut why,b"subsection not found",b"")?; return None; }
+    Some([at,stop])
+}
+
+fn cycle(code: &[u8], calls: [usize;2], own: &Shelf, prefix: &[u8], op: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let title = concat(&prefix,&name)?;
+    let head = concat(b"\nvoid ",&title)?;
+    let mark = concat(&head,b"(void)\n{")?;
+    let at = section(&code,&mark,0,&mut why)?;
+    if at[0] > at[1] || at[1] > code.len() || calls[0] > calls[1] || calls[1] > code.len() { return None; }
+    let items = operations(&code[at[0]..at[1]],&op)?;
+    for i in 0usize..own.names.len() {
+        if i >= own.names.len() || i >= own.texts.len() { return None; }
+        if paired(&items,&own.names[i],&own.texts[i]) != 1 { halt(&mut why,b"scratch lifecycle ",&name)?; }
+    }
+    let lead = concat(b"\n  ",&title)?;
+    let call = concat(&lead,b"();")?;
+    if occurrences(&code[calls[0]..calls[1]],&call) != 1 { halt(&mut why,b"lifecycle entry ",&name)?; }
+    Some(())
+}
+
+fn declared_scratch(code: &[u8], assigned: &Shelf, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut found = empty();
+    let mut i = 0usize;
+    while i < code.len()
+        decreases code.len()-i
+    {
+        let at = find(&code,b" zghz3",i);
+        if at < i || at >= code.len() { break; }
+        let mut kind = 0usize;
+        if at >= 9 && piece(&code,at-9,b"\nsail_int") != None { kind = 1; }
+        if at >= 6 && piece(&code,at-6,b"\nlbits") != None { kind = 2; }
+        if kind > 0 && code.len()-at > 6 {
+            match digits(&code,at+6) {
+                Some(end) => {
+                    if end <= code.len() && at+1 <= end && piece(&code,end,b";") != None && held(&assigned,&code[at+1..end]) > 0 {
+                        if held(&found,&code[at+1..end]) > 0 { halt(&mut why,b"repeated declaration ",&code[at+1..end])?; }
+                        let own = if kind == 1 { copy(b"sail_int")? } else { copy(b"lbits")? };
+                        if paired(&assigned,&code[at+1..end],&own) != 1 { halt(&mut why,b"scratch declarations",b"")?; }
+                        place(&mut found,&code[at+1..end],&own)?;
+                    }
+                },
+                None => (),
+            }
+        }
+        i = at+1;
+    }
+    if found.names.len() != assigned.names.len() { halt(&mut why,b"scratch declarations",b"")?; }
+    Some(())
+}
+
+// Bind the owner, storage, startup and teardown of every scratch integer
+// in the bodies that were read.
+fn scratch(code: &[u8], own: &Shelf, more: &Shelf, total: &mut Vec<u8>, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let begin = section(&code,b"\nvoid model_init(void)\n{",0,&mut why)?;
+    let finish_at = section(&code,b"\nvoid model_fini(void)\n{",begin[0],&mut why)?;
+    let mut assigned = empty();
+    let mut members: Vec<u8> = vec_new();
+    let first = own.names.len();
+    if more.names.len() > usize::MAX-first { return None; }
+    for i in 0usize..first+more.names.len() {
+        let mut name: Vec<u8> = vec_new();
+        let mut raw: Vec<u8> = vec_new();
+        if i < own.names.len() && i < own.texts.len() {
+            name = concat(b"z",&own.names[i])?;
+            raw = copy(&own.texts[i])?;
+        } else {
+            if i < first || i-first >= more.names.len() || i-first >= more.texts.len() { return None; }
+            name = copy(&more.names[i-first])?;
+            raw = copy(&more.texts[i-first])?;
+        }
+        let resets = operations(&raw,b"RECREATE")?;
+        if resets.names.len() > 0 {
+            for j in 0usize..resets.names.len() {
+                if j >= resets.names.len() || j >= resets.texts.len() { return None; }
+                if held(&assigned,&resets.names[j]) != 0 || held(&resets,&resets.names[j]) != 1 { halt(&mut why,b"aliased scratch ",&name)?; }
+            }
+            let mut owned: Vec<u8> = vec_new();
+            for j in 0usize..resets.names.len() {
+                if j >= resets.names.len() || j >= resets.texts.len() { return None; }
+                place(&mut assigned,&resets.names[j],&resets.texts[j])?;
+                add(&mut owned,&resets.names[j],&resets.texts[j],true)?;
+            }
+            cycle(&code,begin,&resets,b"startup_",b"CREATE",&name,&mut why)?;
+            cycle(&code,finish_at,&resets,b"finish_",b"KILL",&name,&mut why)?;
+            let doc = object(&owned)?;
+            add(&mut members,&name,&doc,false)?;
+        }
+    }
+    declared_scratch(&code,&assigned,&mut why)?;
+    tally(&mut total,b"scratch_bindings",assigned.names.len())?;
+    object(&members)
+}
+
+fn store(root: &[u8], side: &[u8], name: &[u8], raw: &[u8], slices: &mut Vec<u8>) -> Option<()> uses fs,alloc {
+    let file = concat(&name,b".")?;
+    let full = concat(&file,&side)?;
+    let folder = joined(&root,&side)?;
+    save(&folder,&full,&raw)?;
+    let digest = hex(&raw);
+    add(&mut slices,&name,&digest,true)
+}
+
+fn store_all(root: &[u8], side: &[u8], wrappers_of: &Shelf, more: &Shelf, prefix: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let folder = joined(&root,&side)?;
+    match std::fs::create_dir_new(&folder) { Ok(_) => (), Err(_) => { return None; }, }
+    let mut slices: Vec<u8> = vec_new();
+    for i in 0usize..wrappers_of.names.len() {
+        if i >= wrappers_of.names.len() || i >= wrappers_of.texts.len() { return None; }
+        let name = concat(&prefix,&wrappers_of.names[i])?;
+        store(&root,&side,&name,&wrappers_of.texts[i],&mut slices)?;
+    }
+    for i in 0usize..more.names.len() {
+        if i >= more.names.len() || i >= more.texts.len() { return None; }
+        store(&root,&side,&more.names[i],&more.texts[i],&mut slices)?;
+    }
+    object(&slices)
+}
+
+pub fn extract(plan: &[u8], arm: &[u8], runtime: &[u8], model: &[u8], out: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let step = pinned(&plan,&arm,b"elfmain.sail",&mut why)?;
+    let fetch = pinned(&plan,&arm,b"fetch.sail",&mut why)?;
+    let prelude = pinned(&plan,&arm,b"prelude.sail",&mut why)?;
+    let base = pinned(&plan,&arm,b"v8_base.sail",&mut why)?;
+    let arith = pinned(&plan,&runtime,b"arith.sail",&mut why)?;
+    let sail = wrapper_sources(&step,&fetch,&mut why)?;
+    let source_more = source_helpers(&fetch,&base,&arith,&prelude,&mut why)?;
+    let pin = text_field(&plan,b"model")?;
+    let label = std::path::file_name(&model)?;
+    let code = checked(&model,&label,&pin,&mut why)?;
+    let ix = definitions(&code,&mut why)?;
+    let own = bodies(&code,&ix,&mut why)?;
+    predicates(&code,&ix,&prelude,&mut why)?;
+    constants(&code,&ix,&mut why)?;
+    let more = emitted_helpers(&code,&ix,&own.texts,&mut why)?;
+    let mut p = control(b"",true);
+    let mut stats: Vec<u8> = vec_new();
+    let ids = helpers(&mut p,&more,&mut stats,&mut why)?;
+    let table = arithmetic(&p,&ids)?;
+    let names = wrapper_names()?;
+    let mut first: Vec<u8> = vec_new();
+    let mut second: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let one = shelf_text(&sail,&names[i],&mut why)?;
+        let two = shelf_text(&own.texts,&names[i],&mut why)?;
+        let a = lower_text(&mut p,b"sail",&names[i],&one,&mut why)?;
+        let b = lower_text(&mut p,b"live",&names[i],&two,&mut why)?;
+        let left = encoded(&p.terms,a.root)?;
+        let right = encoded(&p.terms,b.root)?;
+        add(&mut first,&names[i],&left,false)?;
+        add(&mut second,&names[i],&right,false)?;
+        let mut pair: Vec<u8> = vec_new();
+        add(&mut pair,b"sail",&a.record,false)?;
+        add(&mut pair,b"c",&b.record,false)?;
+        let doc = object(&pair)?;
+        add(&mut stats,&names[i],&doc,false)?;
+    }
+    let mut totals: Vec<u8> = vec_new();
+    tally(&mut totals,b"definitions_indexed",ix.starts.len())?;
+    let all = declared()?;
+    tally(&mut totals,b"signatures",all.len())?;
+    tally(&mut totals,b"wrappers",names.len())?;
+    let storage = scratch(&code,&own.texts,&more,&mut totals,&mut why)?;
+    let none = empty();
+    let sources = store_all(&out,b"sail",&sail,&source_more,b"")?;
+    let emitted = store_all(&out,b"c",&own.texts,&more,b"z")?;
+    let mut sides: Vec<u8> = vec_new();
+    add(&mut sides,b"sail",&sources,false)?;
+    add(&mut sides,b"c",&emitted,false)?;
+    let slices = object(&sides)?;
+    let statistics_of = object(&stats)?;
+    let heads = object(&own.heads)?;
+    let mut binding: Vec<u8> = vec_new();
+    add(&mut binding,b"slices",&slices,false)?;
+    add(&mut binding,b"statistics",&statistics_of,false)?;
+    add(&mut binding,b"signatures",&heads,false)?;
+    add(&mut binding,b"scratch",&storage,false)?;
+    add(&mut binding,b"predicates",b"{\"IsSEE\":\"See\",\"IsUNDEFINED\":\"Undefined\",\"IsUNPREDICTABLE\":\"Unpredictable\",\"IsExceptionTaken\":\"ExceptionTaken\"}",false)?;
+    let bindings = object(&binding)?;
+    save_pretty(&out,b"bindings.json",&bindings)?;
+    let mut programs: Vec<u8> = vec_new();
+    let one = object(&first)?;
+    let two = object(&second)?;
+    add(&mut programs,b"sail",&one,false)?;
+    add(&mut programs,b"c",&two,false)?;
+    let trees = object(&programs)?;
+    save_pretty(&out,b"trees.json",&trees)?;
+    save_pretty(&out,b"arithmetic.json",&table)?;
+    save(&work,b"signatures.json",&heads)?;
+    let failing = body(&code,&ix,b"zUnreachable",&mut why)?;
+    save(&work,b"zUnreachable.c",&failing)?;
+    let summary = object(&totals)?;
+    save(&work,b"summary.json",&summary)
+}
+
+// Expressions of the live width as Lean constructors.
+fn scalar(p: &Reader, out: &mut Writer, id: usize, why: &mut Vec<u8>, depth: usize) -> Option<()>
+    uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let head = get(&p.terms,id,0)?;
+    let tag = spelling(&p,head)?;
+    if !member(b"lit x y valid from32 width currentEL targetEL plus minus trunc lt gt lteq eq choose",&tag) {
+        halt(&mut why,b"unexpected expression",b"")?;
+    }
+    let n = length(&p.terms,id)?;
+    if n < 2 { put(&mut out,b"."); put(&mut out,&tag); return Some(()); }
+    put(&mut out,b"(.");
+    put(&mut out,&tag);
+    for i in 1usize..n {
+        put(&mut out,b" ");
+        let child = get(&p.terms,id,i)?;
+        if length(&p.terms,child) == None {
+            let raw = encoded(&p.terms,child)?;
+            put(&mut out,&raw);
+        } else { scalar(&p,&mut out,child,&mut why,depth-1)?; }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn entry(p: &Reader, out: &mut Writer, name: &[u8], id: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    put(&mut out,b"  ");
+    put(&mut out,&name);
+    put(&mut out,b" := ");
+    scalar(&p,&mut out,id,&mut why,256)?;
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn plain_number(p: &Reader, out: &mut Writer, name: &[u8], id: usize) -> Option<()> uses alloc {
+    put(&mut out,b"  ");
+    put(&mut out,&name);
+    put(&mut out,b" := ");
+    let raw = encoded(&p.terms,id)?;
+    put(&mut out,&raw);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn loaded(p: &mut Reader, doc: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let raw = field(&doc,&name)?;
+    load(&mut p.terms,&raw)
+}
+
+fn program(p: &mut Reader, out: &mut Writer, title: &[u8], scope: &[u8], trees: &[u8], changed: &[u8], root: usize, names: &[Vec<u8>]) -> Option<()> uses alloc {
+    let mut d = dag();
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let mut id = root;
+        if changed.len() == 0 || !equal(&changed,&names[i]) { id = loaded(&mut p,&trees,&names[i])?; }
+        let n = intern(&mut p,&mut d,id,65536)?;
+        let room = vec_try_reserve(&mut ids,1);
+        if !room { return None; }
+        vec_push(&mut ids,n);
+    }
+    put(&mut out,b"\nnamespace ");
+    put(&mut out,&scope);
+    put(&mut out,b"\n");
+    let nodes = render::definitions(&mut p,&d,true)?;
+    put(&mut out,&nodes);
+    put(&mut out,b"end ");
+    put(&mut out,&scope);
+    put(&mut out,b"\n\ndef ");
+    put(&mut out,&title);
+    put(&mut out,b" : Program\n");
+    let table = names::procedures()?;
+    for i in 0usize..names.len() {
+        if i >= ids.len() || i >= names.len() { return None; }
+        let own = lookup(&table,&names[i])?;
+        put(&mut out,b"  | .");
+        put(&mut out,&own);
+        put(&mut out,b" => ");
+        put(&mut out,&scope);
+        put(&mut out,b".n");
+        number(&mut out,ids[i] as u64);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn emission_text(p: &mut Reader, table: &[u8], trees: &[u8], classes: &[u8], changed: &[u8], root: usize, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import RuntimeClasses\n\nnamespace NiuePay.TopControl\nset_option autoImplicit false\n\ndef Live.emission : Live.Code where\n");
+    let measure = loaded(&mut p,&table,b"width")?;
+    let test = get(&p.terms,measure,1)?;
+    let right = get(&p.terms,test,2)?;
+    let tag = get(&p.terms,right,1)?;
+    plain_number(&p,&mut out,b"tag",tag)?;
+    let first = get(&p.terms,measure,2)?;
+    let yes = get(&p.terms,first,1)?;
+    plain_number(&p,&mut out,b"yes",yes)?;
+    let second = get(&p.terms,measure,3)?;
+    let no = get(&p.terms,second,1)?;
+    plain_number(&p,&mut out,b"no",no)?;
+    let division = loaded(&mut p,&table,b"division")?;
+    entry(&p,&mut out,b"division",division,&mut why)?;
+    let slice = loaded(&mut p,&table,b"slice")?;
+    let sum = get(&p.terms,slice,1)?;
+    let floor = get(&p.terms,sum,2)?;
+    let last = get(&p.terms,floor,2)?;
+    let divisor = get(&p.terms,last,1)?;
+    plain_number(&p,&mut out,b"nextDivisor",divisor)?;
+    let bounds = loaded(&mut p,&table,b"bounds")?;
+    entry(&p,&mut out,b"bounds",bounds,&mut why)?;
+    let machine = get(&p.terms,slice,2)?;
+    let high = get(&p.terms,machine,1)?;
+    entry(&p,&mut out,b"high",high,&mut why)?;
+    let low = get(&p.terms,slice,3)?;
+    entry(&p,&mut out,b"low",low,&mut why)?;
+    let il32 = loaded(&mut p,&table,b"il32")?;
+    entry(&p,&mut out,b"il32",il32,&mut why)?;
+    let il64 = loaded(&mut p,&table,b"il64")?;
+    entry(&p,&mut out,b"il64",il64,&mut why)?;
+    let legal = loaded(&mut p,&table,b"legal")?;
+    entry(&p,&mut out,b"legal",legal,&mut why)?;
+    put(&mut out,&classes);
+    put(&mut out,b"\n");
+    let names = wrapper_names()?;
+    let sail = field(&trees,b"sail")?;
+    let emitted = field(&trees,b"c")?;
+    program(&mut p,&mut out,b"freshSail",b"SourceVersion",&sail,b"",0,&names)?;
+    program(&mut p,&mut out,b"patched",b"GeneratedVersion",&emitted,&changed,root,&names)?;
+    put(&mut out,b"\nend NiuePay.TopControl\n");
+    finish(out)
+}
+
+fn document(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = joined(&root,&name)?;
+    let raw = plain(&path,1073741824)?;
+    std::json_text::compact(&raw)
+}
+
+pub fn emission(root: &[u8], classes: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let table = document(&root,b"arithmetic.json")?;
+    let trees = document(&root,b"trees.json")?;
+    let mut p = control(b"",true);
+    let made = emission_text(&mut p,&table,&trees,&classes,b"",0,&mut why)?;
+    if made.len() == 0 { return None; }
+    Some(made)
+}
+
+// Fill @1@ and @2@ in the replacement with the captures of the pattern.
+fn filled(template: &[u8], hit: &std::byte_pattern::Hit) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(&template)?;
+    for i in 0usize..hit.captures.len() {
+        if i >= hit.captures.len() || i > 8 { return None; }
+        let digit = std::decimal::digits((i+1) as u64)?;
+        let open = concat(b"@",&digit)?;
+        let mark = concat(&open,b"@")?;
+        let next = std::source_text::replace_all(&out,&mark,&hit.captures[i])?;
+        out = next;
+    }
+    Some(out)
+}
+
+fn edited(raw: &[u8], start: usize, pattern: &[u8], template: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let hit = search(&raw,&pattern,start)?;
+    if hit.start >= hit.end || hit.end > raw.len() { halt(&mut why,b"inactive edit ",&pattern)?; }
+    if hit.start > hit.end || hit.end > raw.len() { return None; }
+    let middle = filled(&template,&hit)?;
+    let head = concat(&raw[0..hit.start],&middle)?;
+    let out = concat(&head,&raw[hit.end..raw.len()])?;
+    if equal(&out,&raw) { halt(&mut why,b"inactive edit ",&pattern)?; }
+    Some(out)
+}
+
+fn stored(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let folder = joined(&root,b"c")?;
+    let file = concat(&name,b".c")?;
+    let path = joined(&folder,&file)?;
+    plain(&path,1073741824)
+}
+
+fn helper_shelf(root: &[u8], changed: &[u8], raw: &[u8]) -> Option<Shelf> uses fs,alloc {
+    let names = helper_names()?;
+    let mut out = empty();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let own = if equal(&names[i],&changed) { copy(&raw)? } else { stored(&root,&names[i])? };
+        place(&mut out,&names[i],&own)?;
+    }
+    Some(out)
+}
+
+// Apply each edit to one body. A reader must refuse it or see different
+// control or data. Two changed programs are kept as false Lean proofs.
+pub fn controls(plan: &[u8], root: &[u8], classes: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let table = document(&root,b"arithmetic.json")?;
+    let trees = document(&root,b"trees.json")?;
+    let emitted = field(&trees,b"c")?;
+    let edits = field(&plan,b"controls")?;
+    let rows = array_offsets(&edits,0)?;
+    let mut p = control(b"",true);
+    let mut members: Vec<u8> = vec_new();
+    let mut kept = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cells = array_offsets(&edits,rows[i])?;
+        if cells.len() != 4 { return None; }
+        let title = string(&edits,cells[0])?;
+        let name = string(&edits,cells[1])?;
+        let pattern = string(&edits,cells[2])?;
+        let template = string(&edits,cells[3])?;
+        let helps = std::bytes::starts_with(&name,b"z");
+        let own = if helps { copy(&name)? } else { concat(b"z",&name)? };
+        let raw = stored(&root,&own)?;
+        let start = if classified(&name) { find(&raw,b"uint64_t zil;",0) } else { 0usize };
+        if start > raw.len() { return None; }
+        let changed = edited(&raw,start,&pattern,&template,&mut why)?;
+        let before = hex(&raw);
+        let after = hex(&changed);
+        let mut record: Vec<u8> = vec_new();
+        add(&mut record,b"symbol",&name,true)?;
+        add(&mut record,b"before",&before,true)?;
+        add(&mut record,b"after",&after,true)?;
+        let mut reason: Vec<u8> = vec_new();
+        let mut same_result = false;
+        let mut root_of = 0usize;
+        let mut division = 0usize;
+        if helps {
+            let shelf = helper_shelf(&root,&name,&changed)?;
+            let mut stats: Vec<u8> = vec_new();
+            let made = helpers(&mut p,&shelf,&mut stats,&mut reason);
+            match made {
+                Some(ids) => {
+                    let actual = arithmetic(&p,&ids)?;
+                    let reference = std::json_order::sorted_ascii(&table)?;
+                    same_result = equal(&actual,&reference);
+                    division = ids[1];
+                },
+                None => { if reason.len() == 0 { return None; } },
+            }
+        } else {
+            let made = lower_text(&mut p,b"live",&name,&changed,&mut reason);
+            match made {
+                Some(read) => {
+                    let reference = loaded(&mut p,&emitted,&name)?;
+                    same_result = read.root == reference;
+                    root_of = read.root;
+                },
+                None => { if reason.len() == 0 { return None; } },
+            }
+        }
+        if reason.len() > 0 { add(&mut record,b"reader_rejection",&reason,true)?; }
+        else {
+            if same_result { halt(&mut why,b"undetected control ",&title)?; }
+            add(&mut record,b"changed_control_or_data",b"true",false)?;
+            if equal(&title,b"division return") {
+                let mut out = writer();
+                put(&mut out,b"import RuntimeWidth\nopen NiuePay.TopControl.Live\ndef quotient : Expr := ");
+                scalar(&p,&mut out,division,&mut why,256)?;
+                put(&mut out,b"\nexample : arithmetic {x := 32, y := 8} quotient = sailDivide 32 8 := by rfl\n");
+                let lean = finish(out)?;
+                save(&work,b"BadDivision.lean",&lean)?;
+                if kept < 2 { kept += 1; }
+            }
+            if equal(&title,b"unmatched fallthrough") {
+                let subset = emission_text(&mut p,&table,&trees,&classes,&name,root_of,&mut why)?;
+                let lean = concat(&subset,b"open NiuePay.TopControl\nexample : patched .instruction = exposed freshSail .instruction := by rfl\n")?;
+                save(&work,b"BadRethrow.lean",&lean)?;
+                if kept < 2 { kept += 1; }
+            }
+        }
+        let doc = object(&record)?;
+        add(&mut members,&title,&doc,false)?;
+    }
+    if kept != 2 { halt(&mut why,b"missing semantic controls",b"")?; }
+    let results = object(&members)?;
+    save(&work,b"controls.json",&results)
+}

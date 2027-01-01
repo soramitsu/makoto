@@ -163,8 +163,10 @@ b=crates/makoto-cgen/benchmarks/reconciliation
 d=formal/native/reconciliation
 e=target/services-02
 work=$(mktemp -d)
-"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/retained"
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/all-four"
+sh formal/native/toolchain.sh --prepare snapshot "$work/driver"
+export MAKOTO_DRIVER="$work/driver"
+PYTHON="$py" sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/retained"
+PYTHON="$py" sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/all-four"
 "$py" -OB "$b/blocked.py" --evidence "$e" --sanitize
 "$py" -OB "$b/blocked.py" --evidence "$e" --emit "$work/kernel.c"
 ```
@@ -175,14 +177,10 @@ binary files as data. The sanitizer command compiles and runs the
 [differential checks](blocked_differential.c) with AddressSanitizer and
 UndefinedBehaviorSanitizer. All 79,832 cases matched.
 
-To generate two fresh studies on the matching Darwin toolchain, choose a
-new directory name. The first two commands report every measured block
-and exit 2 for a missed consistency check. The second command replays the
-new measurements without executing the timed links. The third checks
-the new runs against the original pair of studies.
+To time the grouped kernel again, use the
+[Makoto driver](README.md#reproduce-locally) and a new directory name. Both
+runs measure one build.
 
 ```sh
-"$py" -OB "$b/blocked.py" --evidence "$e" --measure "$work/trial" --repeat
-"$py" -OB "$b/blocked.py" --evidence "$e" --replay "$work/trial" --repeat
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --study "$work/trial" --output "$work/new-comparison"
+sh "$b/driver/study.sh" --references valid-first "$work/kernel.c" "$work/trial"
 ```

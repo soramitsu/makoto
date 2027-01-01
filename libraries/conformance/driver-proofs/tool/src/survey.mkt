@@ -1,0 +1,151 @@
+// The recorded results of all packages in survey.csv. The rows of the drivers
+// must agree with inventory.json, and the others must not have changed.
+use inventory::Expected;
+use inventory::refused;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::csv_record::Record;
+use std::csv_record::record;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+const LIMIT: usize = 16777216;
+const PROGRAMS: usize = 167;
+
+/// The columns, in the order of the constants below
+const HEADER: [u8; 115] = b"package,prior_goals,prior_open,prior_load_error,matched_prior_rows,replayed,open,profile,source_tree,goal_inventory";
+const COLUMNS: usize = 10;
+const PACKAGE: usize = 0;
+const PRIOR_GOALS: usize = 1;
+const PRIOR_OPEN: usize = 2;
+const LOAD_ERROR: usize = 3;
+const MATCHED: usize = 4;
+const REPLAYED: usize = 5;
+const OPEN: usize = 6;
+const PROFILE: usize = 7;
+const TREE: usize = 8;
+const GOALS: usize = 9;
+
+/// survey.csv, whose header must name the columns above
+pub fn read(path: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    let text: Vec<u8> = match std::fs::read(&path, LIMIT) {
+        Ok(v) => v,
+        Err(_) => { refused(b"The survey can't be read."); return None; }
+    };
+    let header = HEADER;
+    if !starts_with(&text, &header) { refused(b"The survey has other columns."); return None; }
+    Some(text)
+}
+
+fn wrong(name: &[u8], why: &[u8]) uses io {
+    eprint_bytes(&name);
+    eprint_bytes(b": ");
+    refused(&why);
+}
+
+// The name of a driver in inventory.json, or nothing for another package
+fn driver_name(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&name, b"libraries/") { return None; }
+    let short = copy(&name[10..name.len()])?;
+    if field(&doc, field(&doc, 0, b"drivers"), &short) >= doc.len() { return None; }
+    Some(short)
+}
+
+// The load error that inventory.json has for a driver, or nothing
+fn load_error(doc: &[u8], driver: usize) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&doc, driver, b"load_error");
+    if pos < doc.len() { return string(&doc, pos); }
+    copy(b"")
+}
+
+fn package_name(r: &Record) -> Option<Vec<u8>> uses alloc {
+    copy(&r.fields[PACKAGE])
+}
+
+fn row(doc: &[u8], r: &Record) -> Option<Expected> uses io, alloc {
+    if r.fields.len() != COLUMNS { refused(b"A survey row is incomplete."); return None; }
+    let name = package_name(&r)?;
+    if !std::path::is_normal_relative(&name) { wrong(&name, b"invalid survey entry"); return None; }
+    let total = parse_u64(&r.fields[REPLAYED])?;
+    let goals = parse_u64(&r.fields[PRIOR_GOALS])?;
+    let open = parse_u64(&r.fields[PRIOR_OPEN])?;
+    if !equal(&r.fields[OPEN], b"0") || total == 0 { wrong(&name, b"incomplete result"); return None; }
+    let short: Vec<u8> = match driver_name(&doc, &name) {
+        Some(v) => v,
+        None => {
+            if !equal(&r.fields[PRIOR_GOALS], &r.fields[REPLAYED]) || !equal(&r.fields[MATCHED], &r.fields[REPLAYED])
+                || !equal(&r.fields[PRIOR_OPEN], b"0") || r.fields[LOAD_ERROR].len() > 0 {
+                wrong(&name, b"unexpected baseline change");
+                return None;
+            }
+            let profile = copy(&r.fields[PROFILE])?;
+            let source_tree = copy(&r.fields[TREE])?;
+            let recorded = copy(&r.fields[GOALS])?;
+            let nothing = copy(b"")?;
+            let expected = Expected {
+                driver: false,
+                total: total,
+                profile: profile,
+                source_tree: source_tree,
+                goals: recorded,
+                dependencies: nothing,
+            };
+            return Some(expected);
+        }
+    };
+    let e = inventory::driver(&doc, &short)?;
+    if e.total != total || !equal(&e.profile, &r.fields[PROFILE]) || !equal(&e.source_tree, &r.fields[TREE])
+        || !equal(&e.goals, &r.fields[GOALS]) {
+        wrong(&name, b"driver drift");
+        return None;
+    }
+    let pos = field(&doc, field(&doc, 0, b"drivers"), &short);
+    let error = load_error(&doc, pos)?;
+    if unsigned(&doc, field(&doc, pos, b"prior_total"))? != goals
+        || unsigned(&doc, field(&doc, pos, b"prior_open"))? != open || !equal(&error, &r.fields[LOAD_ERROR]) {
+        wrong(&name, b"driver baseline drift");
+        return None;
+    }
+    Some(e)
+}
+
+/// Check all rows and print the names if `list` is set.
+pub fn check(doc: &[u8], csv: &[u8], list: bool) -> Option<()> uses io, alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut drivers: usize = 0;
+    let header = record(&csv, 0)?;
+    let mut pos = header.next;
+    while pos < csv.len() {
+        let r = record(&csv, pos)?;
+        let e = row(&doc, &r)?;
+        if e.driver { drivers += 1; }
+        let name = package_name(&r)?;
+        for i in 0usize..names.len() {
+            if equal(&names[i], &name) { wrong(&name, b"invalid survey entry"); return None; }
+        }
+        if list { print_bytes(&name); println(); }
+        let room = vec_try_reserve(&mut names, 1);
+        if !room { return None; }
+        vec_push(&mut names, name);
+        pos = r.next;
+    }
+    let recorded = std::json::count(&doc, field(&doc, 0, b"drivers"))?;
+    if names.len() != PROGRAMS || drivers != recorded { refused(b"Incomplete survey"); return None; }
+    Some(())
+}
+
+/// The recorded result of one package. Use check first.
+pub fn package(doc: &[u8], csv: &[u8], name: &[u8]) -> Option<Expected> uses io, alloc {
+    let header = record(&csv, 0)?;
+    let mut pos = header.next;
+    while pos < csv.len() {
+        let r = record(&csv, pos)?;
+        let found = package_name(&r)?;
+        if equal(&found, &name) { return row(&doc, &r); }
+        pos = r.next;
+    }
+    None
+}

@@ -1,0 +1,199 @@
+// Compare the block readers with the implementations they replaced and with
+// answers computed here from the compact encoding.
+// packages: iroha_data_model norito
+// public: block_header::confidential block_wire::option_matches block_entries::count_digit
+// append: block_entries block_entries_access
+mod probe;
+mod block_prior;
+use probe::Calls;
+use signed_payload::Deployment;
+
+// Compact spelling of n. Seven bits per byte, low bits first.
+fn compact(n: u128, out: &mut [u8; 10]) -> usize {
+    let mut left: u128 = n;
+    let mut size: usize = 0;
+    while left >= 128 && size < 9
+        decreases 9 - size
+    {
+        out[size] = (128 + left % 128) as u8;
+        left = left / 128;
+        size += 1;
+    }
+    out[size] = left as u8;
+    size + 1
+}
+
+struct Spans {
+    valid: Calls,
+    invalid: Calls,
+}
+
+fn count(s: &mut Spans, expected: bool, same: bool) {
+    if expected { probe::record(&mut s.valid, same); } else { probe::record(&mut s.invalid, same); }
+}
+
+fn report(s: &Spans, valid: &[u8], invalid: &[u8]) -> bool uses io {
+    let a = probe::report(&s.valid, &valid);
+    let b = probe::report(&s.invalid, &invalid);
+    a && b
+}
+
+fn spans() -> Spans {
+    Spans { valid: probe::calls(), invalid: probe::calls() }
+}
+
+fn option(s: &mut Spans, prefix: &[u8; 11], length: usize, expected: bool) {
+    let now = block_wire::option_matches(&prefix, length);
+    let before = block_prior::option_matches(&prefix, length);
+    count(&mut s, expected, now == expected && before == expected);
+}
+
+// Every pair of the first two length bytes, at each distinct length around
+// the boundary. The stored prefix holds the tag and up to ten length bytes.
+fn pairs(s: &mut Spans) {
+    let mut code = [0u8; 10];
+    for a in 0usize..256 {
+        for b in 0usize..256 {
+            let mut prefix = [0u8; 11];
+            prefix[0] = 1;
+            prefix[1] = a as u8;
+            prefix[2] = b as u8;
+            let n = if a < 128 { a } else { a % 128 + (b % 128) * 128 };
+            let size = compact(n as u128, &mut code);
+            let good = size + 1 + n;
+            let canonical = code[0] as usize == a && (size == 1 || code[1] as usize == b);
+            for length in 0usize..3 { option(&mut s, &prefix, length, canonical && length == good); }
+            for length in good - 1..good + 2 {
+                if length > 2 { option(&mut s, &prefix, length, canonical && length == good); }
+            }
+        }
+    }
+}
+
+fn tags(s: &mut Spans) {
+    for tag in 0usize..256 {
+        let mut prefix = [0u8; 11];
+        prefix[0] = tag as u8;
+        for length in 0usize..4 {
+            option(&mut s, &prefix, length, (tag == 0 && length == 1) || (tag == 1 && length == 2));
+        }
+    }
+}
+
+fn wide(s: &mut Spans, n: u128) {
+    let most: u128 = 18446744073709551615;
+    let mut code = [0u8; 10];
+    let size = compact(n, &mut code);
+    let mut prefix = [0xfeu8; 11];
+    prefix[0] = 1;
+    for i in 0usize..size { prefix[1 + i] = code[i]; }
+    let good = size as u128 + 1 + n;
+    let lengths = [size as u128, good - 1, good, good + 1, most, good % (most + 1)];
+    for i in 0usize..6 {
+        if lengths[i] <= most { option(&mut s, &prefix, lengths[i] as usize, lengths[i] == good); }
+    }
+}
+
+// Every step to a wider encoding, the largest length in bounds, and overflow
+// of the length word and of the enclosing span.
+fn transitions(s: &mut Spans) {
+    let mut n: u128 = 1;
+    for i in 1usize..10 {
+        n = n * 128;
+        wide(&mut s, n - 1);
+        wide(&mut s, n);
+    }
+    let most: u128 = 18446744073709551615;
+    wide(&mut s, most - 11);
+    wide(&mut s, most - 10);
+    wide(&mut s, most);
+    wide(&mut s, most + 1);
+}
+
+fn digest(s: &mut Spans, wire: &[u8], start: usize, end: usize, expected: bool) {
+    let now = block_header::confidential(&wire, start, end);
+    let before = block_prior::confidential(&wire, start, end);
+    // Ten bytes only hold five absent fields.
+    let mut absent = end >= start && end - start == 10 && end <= wire.len();
+    if absent { for i in 0usize..10 { if wire[start + i] != ((i + 1) % 2) as u8 { absent = false; } } }
+    let short = end >= start && end - start <= 10;
+    count(&mut s, expected, now == expected && before == expected && (!short || absent == expected));
+}
+
+fn append(out: &mut [u8; 160], at: usize, data: &[u8]) -> usize {
+    for i in 0usize..data.len() { out[at + i] = data[i]; }
+    at + data.len()
+}
+
+// Five optional fields: a 32-byte array, three 4-byte words and an array.
+fn digests(s: &mut Spans) {
+    let absent = [1u8, 0, 1, 0, 1, 0, 1, 0, 1, 0];
+    for i in 0usize..10 {
+        for byte in 0usize..256 {
+            let mut wire = [0u8; 12];
+            wire[0] = 0x7e;
+            wire[11] = 0x72;
+            for k in 0usize..10 { wire[1 + k] = absent[k]; }
+            wire[1 + i] = byte as u8;
+            digest(&mut s, &wire, 1, 11, byte as u8 == absent[i]);
+        }
+    }
+    let mut array = [1u8; 67];
+    array[0] = 0x42;
+    array[2] = 0x40;
+    for i in 0usize..32 { array[4 + 2 * i] = 0xff; }
+    let word = [6u8, 1, 4, 0, 0, 0, 0];
+    for mask in 0usize..32 {
+        let mut wire = [0u8; 160];
+        let mut at = append(&mut wire, 0, b"\xff");
+        let mut bits: usize = mask;
+        for i in 0usize..5 {
+            if bits % 2 == 0 { at = append(&mut wire, at, &absent[0..2]); }
+            else if i == 0 || i == 4 { at = append(&mut wire, at, &array); }
+            else { at = append(&mut wire, at, &word); }
+            bits = bits / 2;
+        }
+        let good = at;
+        at = append(&mut wire, at, b"\xff");
+        digest(&mut s, &wire[1..good], 0, good - 1, true);
+        for end in 0usize..at + 2 { digest(&mut s, &wire[0..at], 1, end, end == good); }
+    }
+    digest(&mut s, b"", 0, 0, false);
+    digest(&mut s, &absent, usize::MAX, 10, false);
+    digest(&mut s, &absent, 0, usize::MAX, false);
+}
+
+// The original statement was count |= byte << (8 * index).
+fn counts() -> bool uses io {
+    let mut digits = probe::calls();
+    let mut bytes = probe::calls();
+    let before = [0u64, 1, u64::MAX, 0x123456789abcdef0];
+    for k in 0usize..4 {
+        for index in 0usize..8 {
+            for byte in 0usize..256 {
+                let expected = before[k] | ((byte as u64) <<% ((8 * index) as u32));
+                let found = block_entries::count_digit(before[k], index, byte as u8);
+                probe::record(&mut digits, found == expected);
+                let deployment = Deployment { genesis: false, network: [0u8; 32] };
+                let after = block_entries::count_after(deployment, before[k], index, byte as u8);
+                probe::record(&mut bytes, after == Some(expected));
+            }
+        }
+    }
+    let a = probe::report(&digits, b"block_entries::count_digit");
+    let b = probe::report(&bytes, b"block_entries::consume");
+    a && b
+}
+
+fn main() -> u8 uses io, alloc {
+    let digits = counts();
+    let mut options = spans();
+    pairs(&mut options);
+    tags(&mut options);
+    transitions(&mut options);
+    let mut headers = spans();
+    digests(&mut headers);
+    let a = report(&options, b"block_wire::option_matches accepting", b"block_wire::option_matches refusing");
+    let b = report(&headers, b"block_header::confidential accepting", b"block_header::confidential refusing");
+    if digits && a && b { 0 } else { 1 }
+}

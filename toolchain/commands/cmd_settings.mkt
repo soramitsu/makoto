@@ -1,0 +1,94 @@
+// Host settings from the environment and where each came from. They never
+// enter a plan digest.
+//
+//   jobs(out)                  how many producers run at once
+//   witness_root(out)          the cache for native proof witnesses
+//   lean_root(root, out)       the cache for Lean evidence
+//   witness_bytes(out)         the size limit of that store
+// Each appends the origin of its value to a text for people.
+use cert_text::put;
+
+const LARGEST: u64 = 18446744073709551615;
+
+// An unsigned decimal number with an optional plus sign.
+fn number(s: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    if s.len() > 1 && s[0] == 43 { at = 1; }
+    if at == s.len() { return None; }
+    let mut out = 0u64;
+    while at < s.len() decreases s.len()-at {
+        if !cert_text::is_digit(s[at]) { return None; }
+        let digit = (s[at]-48) as u64;
+        if out > (LARGEST-digit)/10 { return None; }
+        out = out*10+digit;
+        at += 1;
+    }
+    Some(out)
+}
+
+pub fn jobs(origin: &mut Vec<u8>) -> u64 uses alloc,env {
+    let mut words: Vec<u8> = vec_new();
+    let given = host::variable(b"KAMOTSU_JOBS",&mut words);
+    let count = match number(&words) { Some(n) => n, None => 0u64, };
+    if count > 0 { put(&mut origin,b"KAMOTSU_JOBS"); return count; }
+    put(&mut origin,b"default: available parallelism, at most 4");
+    if given { put(&mut origin,b" (KAMOTSU_JOBS is not a positive integer)"); }
+    let cores = host_calls::sys_processors();
+    if cores < 1 { return 1; }
+    if cores > 4 { 4 } else { cores as u64 }
+}
+
+// The variable that both caches share. True when it decided.
+fn shared(out: &mut Vec<u8>, origin: &mut Vec<u8>) -> bool uses alloc,env {
+    let mut words: Vec<u8> = vec_new();
+    let given = host::variable(b"KAMOTSU_EVIDENCE_CACHE",&mut words);
+    if !given || words.len() == 0 { return false; }
+    if std::bytes::equal(&words,b"off") { put(&mut origin,b"KAMOTSU_EVIDENCE_CACHE=off"); return true; }
+    let path = host::slashes(&words);
+    put(&mut out,&path);
+    put(&mut origin,b"KAMOTSU_EVIDENCE_CACHE");
+    true
+}
+
+// An absolute directory from the environment.
+fn directory(name: &[u8], below: &[u8], out: &mut Vec<u8>, origin: &mut Vec<u8>) -> bool uses alloc,env {
+    let mut words: Vec<u8> = vec_new();
+    let given = host::path_variable(&name,&mut words);
+    if !given || !host::is_absolute(&words) { return false; }
+    let path = src_object::below(&words,&below);
+    put(&mut out,&path);
+    put(&mut origin,&name);
+    true
+}
+
+// Nothing in `out` means that no cache is used.
+pub fn witness_root(out: &mut Vec<u8>, origin: &mut Vec<u8>) uses alloc,env {
+    if shared(&mut out,&mut origin) { return; }
+    if directory(b"XDG_CACHE_HOME",b"kamotsu",&mut out,&mut origin) { return; }
+    if directory(b"HOME",b".cache/kamotsu",&mut out,&mut origin) { return; }
+    if host::windows() && directory(b"LOCALAPPDATA",b"kamotsu",&mut out,&mut origin) { return; }
+    put(&mut origin,b"unavailable: no absolute user cache or home directory");
+}
+
+pub fn witness_store(root: &[u8]) -> Vec<u8> uses alloc {
+    if root.len() == 0 { return cert_text::copy(b""); }
+    src_object::below(&root,b"witnesses/v2")
+}
+
+pub fn lean_root(root: &[u8], out: &mut Vec<u8>, origin: &mut Vec<u8>) uses alloc,env {
+    if shared(&mut out,&mut origin) { return; }
+    let path = src_object::below(&root,b"target/kamotsu/evidence");
+    put(&mut out,&path);
+    put(&mut origin,b"default under the package target");
+}
+
+pub fn witness_bytes(origin: &mut Vec<u8>) -> u64 uses alloc,env {
+    let mut words: Vec<u8> = vec_new();
+    let given = host::variable(b"KAMOTSU_WITNESS_CACHE_BYTES",&mut words);
+    match number(&words) {
+        Some(n) => { put(&mut origin,b"KAMOTSU_WITNESS_CACHE_BYTES"); return n; },
+        None => {},
+    }
+    put(&mut origin,b"default");
+    268435456
+}

@@ -1,0 +1,183 @@
+// Private synthetic study. No puzzle files, solver imports or feedback.
+const MAX: u64 = 1000000000000000000;
+
+// SplitMix64, explicitly wrapping the state and the mixer products.
+fn draw(state: &mut [u64]) -> u64 {
+    state[0] = state[0] +% 11400714819323198485;
+    let x = state[0];
+    let y = (x^(x>>30)) *% 13787848793156543929;
+    let z = (y^(y>>27)) *% 10723151780598845931;
+    z^(z>>31)
+}
+
+fn add(xs: &mut [u64], n: usize, x: u64) -> bool {
+    if x == 0 || x > MAX || n >= xs.len() { return false; }
+    let mut pos = n;
+    while pos > 0 && xs[pos-1] > x { pos -= 1; }
+    if pos > 0 && xs[pos-1] == x { return false; }
+    let mut j = n;
+    while j > pos { xs[j] = xs[j-1]; j -= 1; }
+    xs[pos] = x;
+    true
+}
+
+fn valid(bank: &[u64], xs: &[u64], cap: u64) -> bool {
+    if bank.len() == 0 || bank.len() > 48 || xs.len() < 32 ||
+       xs.len() > 120 || cap < 32 || cap > MAX { return false; }
+    for i in 0usize..bank.len() {
+        if bank[i] == 0 || bank[i] > cap { return false; }
+    }
+    for i in 0usize..xs.len() {
+        if xs[i] == 0 || xs[i] > cap || (i > 0 && xs[i-1] >= xs[i]) { return false; }
+    }
+    // One self-division and 31 additions give a base-32 table. The 12
+    // digits of each target use at most 11 further multiply-add pairs.
+    32+22*xs.len() <= 4096
+}
+
+// Four balanced families, each using six reduced rates. Independent
+// roots for each block, with a recurring additive difference except
+// for the geometric chains. All arithmetic stays in unsigned 64 bits.
+fn generate(k: usize, bank: &mut [u64], xs: &mut [u64]) -> Option<[u64;6]> {
+    if k >= 24 { return None; }
+    let idx = (17*k+11)%24;
+    let f = idx/6;
+    let r = idx%6;
+    let tops = [3u64,5,11,17,43,64];
+    let bottoms = [2u64,4,7,5,29,63];
+    let widths = [1usize,4,8,16,32,48];
+    let scales = [100000000000u64,10000000000000,100000000000000,
+        10000000000000000,100000000000000000,MAX];
+    let rates = (r+f)%6;
+    let a = tops[rates];
+    let b = bottoms[rates];
+    let m = 32+8*r;
+    let n = widths[(5*r+2*f)%6];
+    if n > bank.len() || m > xs.len() { return None; }
+    let scale = scales[(r+5*f)%6];
+    let mut seed = [175310511873644179u64+719178794307*(k as u64)];
+    let width = if f == 1 { scale/(4*a*a*a) } else { scale/(4*a) };
+    let d = width/32+draw(&mut seed)%(width/16);
+    for i in 0usize..m/4 {
+        let q = width+draw(&mut seed)%width;
+        let mut block = [q*b,(q+d)*b,q*a,(q+d)*a];
+        if f == 1 {
+            block = [q*b*b*b,q*b*b*a,q*b*a*a,q*a*a*a];
+        } else if f >= 2 {
+            // Disturb one or both images. Opposite signs break the
+            // correspondence but preserve the base-pair difference.
+            let e = 1+draw(&mut seed)%11;
+            if i%2 == 0 {
+                block[3] += e;
+                if f == 3 { block[2] -= e; }
+            } else {
+                block[3] -= e;
+                if f == 3 { block[2] += e; }
+            }
+        }
+        for j in 0usize..4 { if !add(&mut xs,4*i+j,block[j]) { return None; } }
+    }
+    let mut count = 0usize;
+    for j in 0usize..256 {
+        if count == n { break; }
+        if add(&mut bank,count,1+draw(&mut seed)%10007) { count += 1; }
+    }
+    if count != n { return None; }
+    let cap = if (r+f)%2 == 0 { xs[m-1] } else { scale };
+    if !valid(&bank[0..n],&xs[0..m],cap) { return None; }
+    Some([n as u64,m as u64,cap,a,b,b*d])
+}
+fn numbers(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..24 {
+        match generate(k,&mut bank,&mut xs) {
+            None => { return 1; },
+            Some(row) => {
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                numbers(&bank[0..row[0] as usize]); print_str(",");
+                numbers(&xs[0..row[1] as usize]); print_str(",");
+                print_uint(row[2]); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 { let t = x%y; x = y; y = t; }
+    x
+}
+
+#[test]
+fn independent_pair_counts() {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    let mut seen = [0u64;1248];
+    let mut total = 0usize;
+    for k in 0usize..24 {
+        match generate(k,&mut bank,&mut xs) {
+            None => { assert false; },
+            Some(row) => {
+                let f = ((17*k+11)%24)/6;
+                let m = row[1] as usize;
+                let a = row[3];
+                let b = row[4];
+                assert gcd(a,b) == 1 && b >= 2 && a > b && a <= 64;
+                let mut exact = 0usize;
+                let mut near = 0usize;
+                let mut gaps = 0usize;
+                for j in 0usize..m {
+                    assert xs[j] > 4096 && add(&mut seen,total,xs[j]);
+                    total += 1;
+                    for i in 0usize..j {
+                        let g = gcd(xs[i],xs[j]);
+                        if xs[j]/g == a && xs[i]/g == b { exact += 1; }
+                        if f == 3 { assert xs[j]/g > 64; }
+                        if xs[i]%b == 0 {
+                            let want = (xs[i] as u128)/(b as u128)*(a as u128);
+                            let y = xs[j] as u128;
+                            if want != y && want <= y+11 && y <= want+11 { near += 1; }
+                        }
+                        if xs[j]-xs[i] == row[5] { gaps += 1; }
+                    }
+                }
+                let correct = [2usize,3,1,0];
+                let wrong = [0usize,0,1,2];
+                assert exact == correct[f]*(m/4) && near == wrong[f]*(m/4);
+                if f != 1 { assert gaps == m/4; }
+            }
+        }
+    }
+    assert total == seen.len();
+}
+
+#[test]
+fn refusals() {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    assert generate(24,&mut bank,&mut xs) == None;
+    assert generate(2,&mut bank,&mut xs[0..31]) == None;
+    assert generate(5,&mut bank[0..0],&mut xs) == None;
+    assert !add(&mut xs,0,0) && !add(&mut xs,0,MAX+1);
+    assert add(&mut xs,0,3) && !add(&mut xs,1,3);
+    for i in 0usize..32 { xs[i] = (i+1) as u64; }
+    bank[0] = 1;
+    assert valid(&bank[0..1],&xs[0..32],32);
+    assert !valid(&bank[0..1],&xs[0..32],31);
+    xs[1] = xs[0]; assert !valid(&bank[0..1],&xs[0..32],32);
+}

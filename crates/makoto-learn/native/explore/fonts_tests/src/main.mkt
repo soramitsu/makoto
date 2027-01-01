@@ -1,0 +1,531 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_random;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_font_encoding::{Glyph, decode, drawn, glyph, put_win_ansi};
+use ml_font_face::{Face, Family, put_name, styled};
+use ml_font_measure::{Layout, Run, all_placed, layout, measure, placed_at};
+use ml_font_tables::{kern, metrics, width};
+use ml_random::{Rng, below, seeded};
+use ml_vec::extend;
+
+/// Check what can be checked here and, with a directory as argument 1, write the tables that
+/// `verify.py` compares with the metric files.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    fixed_points(&mut r);
+    faces(&mut r);
+    round_trip(&mut r);
+    edges(&mut r)?;
+    match argument(1) {
+        Ok(directory) => {
+            write_tables(&directory)?;
+            write_sequences(&directory)?;
+            write_strings(&mut r, &directory)?;
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// Face `i` of 13 in the order of the declaration.
+fn face_at(i: usize) -> Face {
+    match i {
+        0 => Face::Helvetica,
+        1 => Face::HelveticaBold,
+        2 => Face::HelveticaOblique,
+        3 => Face::HelveticaBoldOblique,
+        4 => Face::TimesRoman,
+        5 => Face::TimesBold,
+        6 => Face::TimesItalic,
+        7 => Face::TimesBoldItalic,
+        8 => Face::Courier,
+        9 => Face::CourierBold,
+        10 => Face::CourierOblique,
+        11 => Face::CourierBoldOblique,
+        _ => Face::Symbol,
+    }
+}
+
+/// Widths that are widely published.
+fn fixed_points(r: &mut Report)
+    uses io
+{
+    r.expect("Helvetica space", width(Face::Helvetica, 32) == 278);
+    r.expect("Helvetica A", width(Face::Helvetica, 65) == 667);
+    r.expect("Helvetica a", width(Face::Helvetica, 97) == 556);
+    r.expect("Times-Roman A", width(Face::TimesRoman, 65) == 722);
+    let mut plain = true;
+    for code in 32..127u8 {
+        if width(Face::Courier, code) != 600 || width(Face::CourierBoldOblique, code) != 600 {
+            plain = false;
+        }
+    }
+    r.expect("Courier is 600", plain);
+    r.expect("no glyph, no width", width(Face::Helvetica, 129) == 0);
+    r.expect("minus from Symbol", glyph(Face::TimesBold, 0x2212) == Glyph::Symbol(45));
+    r.expect("no letter in Symbol", glyph(Face::Symbol, 65) == Glyph::Missing);
+    let q = drawn(Face::Courier, 0x3042);
+    r.expect("a question mark stands in", q.code == 63 && q.missing && q.face == Face::Courier);
+}
+
+/// `styled` reaches the twelve text faces, and all of them draw the same characters.
+fn faces(r: &mut Report)
+    uses io
+{
+    r.expect("upright", styled(Family::Times, false, false) == Face::TimesRoman);
+    r.expect("italic", styled(Family::Helvetica, false, true) == Face::HelveticaOblique);
+    r.expect("both", styled(Family::Courier, true, true) == Face::CourierBoldOblique);
+    let mut same = true;
+    for i in 0..12usize {
+        for c in 0..0x10000u32 {
+            if glyph(face_at(i), c) != glyph(Face::Helvetica, c) {
+                same = false;
+            }
+        }
+    }
+    r.expect("the text faces draw the same characters", same);
+}
+
+/// The UTF-8 encoding of a scalar value in the first bytes of `s`, and its length.
+fn encode(c: u32, s: &mut [u8]) -> usize
+    requires s.len() == 4 && c <= 0x10FFFF
+    ensures s.len() == 4 && 1 <= result && result <= 4
+{
+    if c < 0x80 {
+        s[0] = c as u8;
+        return 1;
+    }
+    if c < 0x800 {
+        s[0] = (0xC0 + c / 64) as u8;
+        s[1] = (0x80 + c % 64) as u8;
+        return 2;
+    }
+    if c < 0x10000 {
+        s[0] = (0xE0 + c / 4096) as u8;
+        s[1] = (0x80 + c / 64 % 64) as u8;
+        s[2] = (0x80 + c % 64) as u8;
+        return 3;
+    }
+    s[0] = (0xF0 + c / 262144) as u8;
+    s[1] = (0x80 + c / 4096 % 64) as u8;
+    s[2] = (0x80 + c / 64 % 64) as u8;
+    s[3] = (0x80 + c % 64) as u8;
+    4
+}
+
+/// Whether the text `s` is one character, `c`.
+fn reads(s: &[u8], c: u32) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    match decode(&s, 0) {
+        Ok(d) => d.scalar == c && d.next == s.len(),
+        Err(_) => false,
+    }
+}
+
+/// Every scalar value decodes to itself, and every surrogate is refused.
+fn round_trip(r: &mut Report)
+    uses io
+{
+    let mut s: [u8; 4] = [0, 0, 0, 0];
+    let mut good = true;
+    for c in 0..0x110000u32 {
+        let n = encode(c, &mut s);
+        let surrogate = 0xD800 <= c && c <= 0xDFFF;
+        if reads(&s[0..n], c) == surrogate {
+            good = false;
+        }
+    }
+    r.expect("every scalar value", good);
+}
+
+/// Whether two extents agree, or both functions report the same error.
+fn agree(face: Face, text: &[u8], kerned: bool) -> bool
+    uses alloc
+{
+    match layout(face, &text, kerned) {
+        Ok(l) => match measure(face, &text, kerned) {
+            Ok(e) => e.advance == l.advance && e.missing == l.missing && covers(&l, text.len()),
+            Err(_) => false,
+        },
+        Err(e) => match measure(face, &text, kerned) {
+            Ok(_) => false,
+            Err(f) => status(e) == status(f),
+        },
+    }
+}
+
+/// Whether the runs follow each other through all codes and all `bytes` of the text, change the
+/// font each time, and add up.
+fn covers(l: &Layout, bytes: usize) -> bool {
+    let mut code: usize = 0;
+    let mut byte: usize = 0;
+    let mut advance: u64 = 0;
+    let mut missing: usize = 0;
+    for i in 0..l.runs.len() {
+        let run = l.runs[i];
+        if run.start != code || run.from != byte {
+            return false;
+        }
+        if i > 0 && l.runs[i - 1].face == run.face {
+            return false;
+        }
+        code = run.end;
+        byte = run.to;
+        advance = advance +% run.advance;
+        missing = missing +% run.missing;
+    }
+    code == l.codes.len() && byte == bytes && advance == l.advance && missing == l.missing
+}
+
+fn is_format(outcome: Result<Layout, Error>, at: usize) -> bool {
+    match outcome {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Format(k) => k == at,
+            _ => false,
+        },
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let empty: [u8; 0] = [];
+    let none = layout(Face::Helvetica, &empty, true)?;
+    r.expect("empty text", none.advance == 0 && none.runs.len() == 0 && none.codes.len() == 0);
+    let bad: [u8; 4] = [65, 66, 0xC3, 65];
+    r.expect("position of bad UTF-8", is_format(layout(Face::Helvetica, &bad, true), 2));
+    r.expect("the same error", agree(Face::Helvetica, &bad, true));
+    let cut: [u8; 3] = [65, 0xE2, 0x88];
+    r.expect("text that ends early", is_format(layout(Face::Symbol, &cut, true), 1));
+    let kerned = measure(Face::Helvetica, "AV", true)?;
+    let plain = measure(Face::Helvetica, "AV", false)?;
+    r.expect("kerning can be left out", kerned.advance == 1264 && plain.advance == 1334);
+    let l = layout(Face::Helvetica, "AV", true)?;
+    r.expect("kerning by glyph", l.kerns.len() == 2 && l.kerns[0] == -70 && l.kerns[1] == 0);
+    Ok(())
+}
+
+/// The bytes `directory/name`.
+fn path(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&name);
+    b.finish()
+}
+
+fn save(directory: &[u8], name: &[u8], b: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let data = b.finish()?;
+    let to = path(&directory, &name)?;
+    write_file(&to, &data)?;
+    Ok(())
+}
+
+/// Widths, kerning pairs, measurements and characters of every face, and the PostScript names.
+fn write_tables(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut widths = Buffer::new();
+    let mut kerns = Buffer::new();
+    let mut heads = Buffer::new();
+    for i in 0..13usize {
+        let face = face_at(i);
+        put_name(&mut widths, face);
+        put_name(&mut kerns, face);
+        put_name(&mut heads, face);
+        for a in 0..256u32 {
+            number(&mut widths, width(face, a as u8) as i64);
+            for b in 0..256u32 {
+                let k = kern(face, a as u8, b as u8);
+                if k != 0 {
+                    number(&mut kerns, a as i64);
+                    number(&mut kerns, b as i64);
+                    number(&mut kerns, k as i64);
+                }
+            }
+        }
+        put_metrics(&mut heads, face);
+        widths.byte(10);
+        kerns.byte(10);
+        heads.byte(10);
+    }
+    save(&directory, "widths.txt", widths)?;
+    save(&directory, "kerns.txt", kerns)?;
+    save(&directory, "metrics.txt", heads)?;
+    let mut points = Buffer::new();
+    for c in 0..0x110000u32 {
+        let text = glyph(Face::Helvetica, c);
+        let symbol = glyph(Face::Symbol, c);
+        if text != Glyph::Missing || symbol != Glyph::Missing {
+            points.uint(c as u64);
+            put_glyph(&mut points, text);
+            put_glyph(&mut points, symbol);
+            points.byte(10);
+        }
+    }
+    save(&directory, "characters.txt", points)?;
+    let mut names = Buffer::new();
+    names.byte(91);
+    put_win_ansi(&mut names, 0, 256);
+    names.byte(93);
+    save(&directory, "encoding.ps", names)
+}
+
+fn number(b: &mut Buffer, n: i64)
+    uses alloc
+{
+    b.byte(32);
+    b.sint(n);
+}
+
+fn put_glyph(b: &mut Buffer, g: Glyph)
+    uses alloc
+{
+    match g {
+        Glyph::Text(code) => {
+            b.text(" text ");
+            b.uint(code as u64);
+        }
+        Glyph::Symbol(code) => {
+            b.text(" symbol ");
+            b.uint(code as u64);
+        }
+        Glyph::Missing => b.text(" none 0"),
+    }
+}
+
+fn put_metrics(b: &mut Buffer, face: Face)
+    uses alloc
+{
+    let m = metrics(face);
+    number(&mut b, m.ascender as i64);
+    number(&mut b, m.descender as i64);
+    number(&mut b, m.cap_height as i64);
+    number(&mut b, m.x_height as i64);
+    number(&mut b, m.left as i64);
+    number(&mut b, m.bottom as i64);
+    number(&mut b, m.right as i64);
+    number(&mut b, m.top as i64);
+    number(&mut b, m.italic_angle as i64);
+    number(&mut b, m.underline_position as i64);
+    number(&mut b, m.underline_thickness as i64);
+    number(&mut b, m.stem_h as i64);
+    number(&mut b, m.stem_v as i64);
+    number(&mut b, if m.fixed_pitch { 1 } else { 0 });
+}
+
+/// Decode every sequence of four bytes from a list that has the first and last byte of each
+/// range of the encoding. A line has the scalar value and the length, or `-`.
+fn write_sequences(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let bytes: [u8; 24] = [
+        0x00,
+        0x41,
+        0x7F,
+        0x80,
+        0x8F,
+        0x90,
+        0x9F,
+        0xA0,
+        0xBF,
+        0xC0,
+        0xC1,
+        0xC2,
+        0xDF,
+        0xE0,
+        0xE1,
+        0xEC,
+        0xED,
+        0xEE,
+        0xEF,
+        0xF0,
+        0xF3,
+        0xF4,
+        0xF5,
+        0xFF,
+    ];
+    let mut out = Buffer::new();
+    let mut s: [u8; 4] = [0, 0, 0, 0];
+    for i in 0..331776usize {
+        s[0] = bytes[i / 13824 % 24];
+        s[1] = bytes[i / 576 % 24];
+        s[2] = bytes[i / 24 % 24];
+        s[3] = bytes[i % 24];
+        match decode(&s, 0) {
+            Ok(d) => {
+                out.uint(d.scalar as u64);
+                number(&mut out, d.next as i64);
+            }
+            Err(_) => out.byte(45),
+        }
+        out.byte(10);
+    }
+    save(&directory, "sequences.txt", out)
+}
+
+/// One line for each text: the face, whether it is kerned, the text in hexadecimal, the
+/// advance, the missing characters, and for each run its face, bytes, advance, codes and
+/// kerning.
+fn put_layout(b: &mut Buffer, r: &mut Report, face: Face, text: &[u8], kerned: bool) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let l = layout(face, &text, kerned)?;
+    r.expect("measure agrees with layout", agree(face, &text, kerned));
+    put_name(&mut b, face);
+    count(&mut b, if kerned { 1 } else { 0 });
+    b.text(" x");
+    put_hex(&mut b, &text);
+    count(&mut b, l.advance);
+    count(&mut b, l.missing as u64);
+    put_runs(&mut b, &l.runs, &l.codes, &l.kerns, text.len());
+    b.byte(10);
+    Ok(())
+}
+
+/// Write each run with its part of the codes. The contract of `layout` meets the
+/// preconditions, so a writer of PDF or EPS can take the same shape.
+fn put_runs(b: &mut Buffer, runs: &[Run], codes: &[u8], kerns: &[i16], bytes: usize)
+    uses alloc
+    requires kerns.len() == codes.len()
+    requires all_placed(runs@, codes.len(), bytes as int)
+{
+    for i in 0..runs.len() {
+        let run = runs[i];
+        b.text(" | ");
+        put_name(&mut b, run.face);
+        count(&mut b, run.from as u64);
+        count(&mut b, run.to as u64);
+        count(&mut b, run.advance);
+        b.text(" x");
+        proof {
+            placed_at(runs@, i as int, codes.len(), bytes as int);
+        }
+        put_hex(&mut b, &codes[run.start..run.end]);
+        put_kerns(&mut b, &kerns[run.start..run.end]);
+    }
+}
+
+fn count(b: &mut Buffer, n: u64)
+    uses alloc
+{
+    b.byte(32);
+    b.uint(n);
+}
+
+fn put_hex(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    for i in 0..s.len() {
+        b.hex(s[i] as u64, 2);
+    }
+}
+
+fn put_kerns(b: &mut Buffer, s: &[i16])
+    uses alloc
+{
+    for i in 0..s.len() {
+        number(&mut b, s[i] as i64);
+    }
+}
+
+/// A label in four faces, with and without kerning.
+fn label(b: &mut Buffer, r: &mut Report, text: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    put_layout(&mut b, &mut r, Face::Helvetica, &text, true)?;
+    put_layout(&mut b, &mut r, Face::Helvetica, &text, false)?;
+    put_layout(&mut b, &mut r, Face::TimesRoman, &text, true)?;
+    put_layout(&mut b, &mut r, Face::TimesBoldItalic, &text, true)?;
+    put_layout(&mut b, &mut r, Face::TimesBoldItalic, &text, false)?;
+    put_layout(&mut b, &mut r, Face::CourierBold, &text, true)
+}
+
+fn write_strings(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut b = Buffer::new();
+    label(&mut b, &mut r, "Temperature (°C)")?;
+    label(&mut b, &mut r, "AVATAR Type LT 11. We, To;")?;
+    label(&mut b, &mut r, "σ ≤ 5.0 µm ± 0.3")?;
+    label(&mut b, &mut r, "−1.5×10³ … ∞")?;
+    label(&mut b, &mut r, "∂u/∂t = α∇²u")?;
+    label(&mut b, &mut r, "naïve café – “quoted”")?;
+    label(&mut b, &mut r, "Ångström, Œuvre, Žižek")?;
+    label(&mut b, &mut r, "€ 100 000")?;
+    label(&mut b, &mut r, "J·s⁻¹ 漢字")?;
+    label(&mut b, &mut r, "(a) \\ (b)")?;
+    save(&directory, "labels.txt", b)?;
+    let mut random = Buffer::new();
+    let mut g = seeded(20261225);
+    for i in 0..600usize {
+        let text = random_text(&mut g)?;
+        let chance = below(&mut g, 4);
+        put_layout(&mut random, &mut r, face_at(i % 13), &text, chance > 0)?;
+    }
+    save(&directory, "random.txt", random)
+}
+
+/// Up to 40 characters, half of them ASCII and the rest from blocks that labels use.
+fn random_text(g: &mut Rng) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut text: Vec<u8> = vec_new();
+    let mut s: [u8; 4] = [0, 0, 0, 0];
+    let n = below(&mut g, 41);
+    for i in 0..n {
+        let kind = below(&mut g, 8);
+        let low: u64 = match kind {
+            0 => 0xA0,
+            1 => 0x391,
+            2 => 0x2010,
+            3 => 0x2190,
+            _ => 32,
+        };
+        let step = below(&mut g, if kind == 3 { 256 } else { 95 });
+        let c: u64 = low +% step;
+        let size = encode((c % 0xD800) as u32, &mut s);
+        extend(&mut text, &s[0..size])?;
+    }
+    Ok(text)
+}

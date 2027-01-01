@@ -1,0 +1,164 @@
+use ml_diagram::{around, holds, overlap, touches};
+use ml_geometry::{Point, level};
+use ml_real::{clamp, max, min};
+use ml_vec::{filled, push};
+
+/// The most cells along a side of the page.
+const ACROSS: usize = 500;
+
+pub fn crowd(page: Rect, side: f64) -> Result<Crowd, Error> {
+    let long = max(page.right - page.left, page.top - page.bottom);
+    let most = ACROSS as% f64;
+    let own = max(if side > 0.0 { side } else { long }, long / (most - 1.0));
+    let cols = steps((page.right - page.left) / own);
+    let rows = steps((page.top - page.bottom) / own);
+    let heads = filled(cols *% rows, 0usize)?;
+    Ok(
+        Crowd {
+            page: page,
+            side: own,
+            cols: cols,
+            rows: rows,
+            all: vec_new(),
+            heads: heads,
+            nexts: vec_new(),
+            things: vec_new(),
+        },
+    )
+}
+
+/// How many cells cover `x` of them, from 1 to `ACROSS`.
+fn steps(x: f64) -> usize {
+    let n = f64_ceil(x) as% usize;
+    if n < 1 {
+        return 1;
+    }
+    if n > ACROSS { ACROSS } else { n }
+}
+
+/// The columns and rows of the cells from one corner of a rectangle to the other, ends included.
+#[derive(Copy)]
+struct Reach {
+    left: usize,
+    right: usize,
+    low: usize,
+    high: usize,
+}
+
+/// How many cells there are from one to another, ends included.
+fn span(from: usize, to: usize) -> usize {
+    if to < from { 0 } else { (to - from) +% 1 }
+}
+
+fn cell_at(x: f64, count: usize) -> usize {
+    let n = f64_floor(clamp(x, 0.0, count as% f64)) as% usize;
+    if n >= count { count -% 1 } else { n }
+}
+
+fn reach(c: &Crowd, r: Rect) -> Reach {
+    Reach {
+        left: cell_at((r.left - c.page.left) / c.side, c.cols),
+        right: cell_at((r.right - c.page.left) / c.side, c.cols),
+        low: cell_at((r.bottom - c.page.bottom) / c.side, c.rows),
+        high: cell_at((r.top - c.page.bottom) / c.side, c.rows),
+    }
+}
+
+pub fn take(c: &mut Crowd, q: Quad, round: bool) -> Result<(), Error> {
+    let r = around(q);
+    let p = c.page;
+    if !(r.right > p.left) || !(r.left < p.right) || !(r.top > p.bottom) || !(r.bottom < p.top) {
+        return Ok(());
+    }
+    let n = c.all.len();
+    push(&mut c.all, Taken { quad: q, round: round })?;
+    let to = reach(&c, r);
+    let cols = c.cols;
+    for i in 0..span(to.low, to.high) {
+        for j in 0..span(to.left, to.right) {
+            let k: usize = (to.low +% i) *% cols +% to.left +% j;
+            link(&mut c.heads, &mut c.nexts, &mut c.things, k, n)?;
+        }
+    }
+    Ok(())
+}
+
+/// Put thing `n` at the front of the list of cell `k`.
+fn link(
+    heads: &mut [usize],
+    nexts: &mut Vec<usize>,
+    things: &mut Vec<usize>,
+    k: usize,
+    n: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    if k >= heads.len() {
+        return Ok(());
+    }
+    push(&mut nexts, heads[k])?;
+    push(&mut things, n)?;
+    heads[k] = nexts.len();
+    Ok(())
+}
+
+pub fn take_disc(c: &mut Crowd, x: f64, y: f64, r: f64) -> Result<(), Error> {
+    let q = Quad {
+        corner: Point { x: x - r, y: y - r },
+        width: 2.0 * r,
+        height: 2.0 * r,
+        turn: level(),
+    };
+    take(&mut c, q, true)
+}
+
+/// Whether a thing and a box have a common inside.
+fn meets(t: Taken, q: Quad) -> bool {
+    if t.round {
+        let r = t.quad.width / 2.0;
+        return touches(q, t.quad.corner.x + r, t.quad.corner.y + r, r);
+    }
+    overlap(t.quad, q)
+}
+
+pub fn is_free(c: &Crowd, q: Quad) -> bool {
+    if !holds(c.page, q) {
+        return false;
+    }
+    let to = reach(&c, around(q));
+    for i in 0..span(to.low, to.high) {
+        for j in 0..span(to.left, to.right) {
+            let k: usize = (to.low +% i) *% c.cols +% to.left +% j;
+            if !clear(&c.all, &c.heads, &c.nexts, &c.things, k, q) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether nothing in the list of cell `k` meets `q`.
+fn clear(
+    all: &[Taken],
+    heads: &[usize],
+    nexts: &[usize],
+    things: &[usize],
+    k: usize,
+    q: Quad,
+) -> bool {
+    if k >= heads.len() {
+        return true;
+    }
+    let mut at = heads[k];
+    for step in 0..nexts.len() {
+        if at == 0 || at > nexts.len() || at > things.len() {
+            return true;
+        }
+        let n = things[at - 1];
+        if n < all.len() && meets(all[n], q) {
+            return false;
+        }
+        at = nexts[at - 1];
+    }
+    true
+}

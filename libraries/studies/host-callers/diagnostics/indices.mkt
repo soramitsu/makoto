@@ -1,0 +1,70 @@
+// Check Argon2id reference indices against indices_cases.mkt, and word
+// access against bytes computed by division.
+// packages: argon2
+// public: argon2id::Settings argon2id::relative_position argon2id::ref_index
+// public: argon2id::write_u32 argon2id::write_word argon2id::word
+// append: argon2id argon2id_access
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
+
+fn access(calls: &mut Calls, n: u64, at: usize) {
+    let mut raw = [0u8; 8];
+    let mut left: u64 = n;
+    for i in 0usize..8 {
+        raw[i] = (left % 256) as u8;
+        left = left / 256;
+    }
+    // Start from the complement so that every written byte must change.
+    let mut short = [0xa5u8; 32];
+    let mut long = [0xa5u8; 32];
+    let mut want_short = [0xa5u8; 32];
+    let mut want_long = [0xa5u8; 32];
+    for i in 0usize..8 {
+        if i < 4 { short[at + i] = 255 - raw[i]; want_short[at + i] = raw[i]; }
+        long[at + i] = 255 - raw[i];
+        want_long[at + i] = raw[i];
+    }
+    argon2id::write_u32(&mut short, at, (n % 4294967296) as u32);
+    probe::record(&mut calls, equal(&short, &want_short));
+    argon2id::write_word(&mut long, at, n);
+    probe::record(&mut calls, equal(&long, &want_long));
+    probe::record(&mut calls, argon2id::word(&want_long, at) == n);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(4194304);
+    let mut ranks = probe::calls();
+    let mut references = probe::calls();
+    while probe::more(&cases) {
+        let first = probe::number(&mut cases) as usize;
+        let second = probe::number(&mut cases);
+        let third = probe::number(&mut cases);
+        if probe::complete(&cases) {
+            let answer = argon2id::relative_position(first, second);
+            probe::record(&mut ranks, answer as u64 == third);
+        } else {
+            let part = probe::number(&mut cases) as usize;
+            let lane = probe::number(&mut cases) as usize;
+            let index = probe::number(&mut cases) as usize;
+            let random = probe::number(&mut cases);
+            let expected = probe::number(&mut cases);
+            if third > 1 { probe::refuse(&mut cases); }
+            if probe::complete(&cases) {
+                let p = argon2id::settings_of(first, second as usize, 2);
+                let answer = argon2id::ref_index(p, third as u32, part, lane, index, random);
+                probe::record(&mut references, answer as u64 == expected);
+            }
+        }
+    }
+    let mut words = probe::calls();
+    let values: [u64; 11] = [
+        0, 1, 255, 256, 65535, 65536, 0x12345678, 0xffffffff, 0x100000000, 0x123456789abcdef0, u64::MAX,
+    ];
+    let offsets: [usize; 5] = [0, 1, 4, 9, 24];
+    for i in 0usize..11 { for j in 0usize..5 { access(&mut words, values[i], offsets[j]); } }
+    let a = probe::report(&ranks, b"argon2id::relative_position");
+    let b = probe::report(&references, b"argon2id::ref_index");
+    let c = probe::report(&words, b"Argon2id word access");
+    probe::status(&cases, a && b && c)
+}

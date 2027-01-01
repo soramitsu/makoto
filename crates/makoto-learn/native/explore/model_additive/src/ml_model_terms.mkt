@@ -1,0 +1,572 @@
+use ml_model_segments::{Active, active, position};
+use ml_model_terms_basis::{Marginal, marginal};
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_vec::{filled, push};
+
+const MOST_LEVELS: usize = 1000;
+const MOST_COEFFICIENTS: usize = 10000;
+
+fn cell(data: &[f64], i: usize) -> f64 {
+    if i < data.len() { data[i] } else { NAN }
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The category in a cell, `NONE` when it is not one of the first `levels`.
+fn category(v: f64, levels: usize) -> usize {
+    if !(v >= 0.0 && v < levels as% f64) {
+        return NONE;
+    }
+    let k = v as% usize;
+    if k as% f64 == v { k } else { NONE }
+}
+
+/// Write one entry and return the next position.
+fn put(at: &mut [usize], values: &mut [f64], k: usize, i: usize, v: f64) -> usize
+    ensures at.len() == old(at).len()
+    ensures values.len() == old(values).len()
+{
+    if k < at.len() && k < values.len() {
+        at[k] = i;
+        values[k] = v;
+    }
+    k +% 1
+}
+
+fn inside(a: Axis, x: f64) -> bool {
+    x >= a.low && x <= a.high
+}
+
+fn pieces(a: Axis, x: f64, degree: usize) -> Active {
+    active(position(x, a.low, a.high, a.segments), a.segments, degree)
+}
+
+pub fn enter_block(
+    l: &Layout,
+    b: Block,
+    data: &[f64],
+    start: usize,
+    at: &mut [usize],
+    values: &mut [f64],
+    k: usize,
+) -> usize {
+    let mut next = k;
+    if b.category != NONE {
+        let c = category(cell(&data, start +% b.category), b.levels);
+        if c == NONE {
+            return NONE;
+        }
+        match b.kind {
+            TermKind::Groups => {
+                next = put(&mut at, &mut values, k, b.raw +% c, 1.0);
+                return next;
+            }
+            _ => {}
+        }
+        if c != b.level {
+            return k;
+        }
+    }
+    let x = cell(&data, start +% b.first.variable);
+    match b.kind {
+        TermKind::Line => {
+            if !is_finite(x) {
+                return NONE;
+            }
+            next = put(&mut at, &mut values, k, b.raw, x - b.centre);
+        }
+        TermKind::Curve => {
+            if !inside(b.first, x) {
+                return NONE;
+            }
+            let p = pieces(b.first, x, l.degree);
+            for r in 0..6usize {
+                if r <= l.degree {
+                    next = put(&mut at, &mut values, next, b.raw +% p.first +% r, p.values[r]);
+                }
+            }
+        }
+        TermKind::Surface => {
+            let y = cell(&data, start +% b.second.variable);
+            if !inside(b.first, x) || !inside(b.second, y) {
+                return NONE;
+            }
+            let p = pieces(b.first, x, l.degree);
+            let q = pieces(b.second, y, l.degree);
+            for r in 0..6usize {
+                if r <= l.degree {
+                    let row = b.raw +% (p.first +% r) *% b.second.count +% q.first;
+                    for s in 0..6usize {
+                        if s <= l.degree {
+                            let v = p.values[r] * q.values[s];
+                            next = put(&mut at, &mut values, next, row +% s, v);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    next
+}
+
+pub fn enter(
+    l: &Layout,
+    data: &[f64],
+    start: usize,
+    at: &mut [usize],
+    values: &mut [f64],
+) -> usize {
+    let mut k = put(&mut at, &mut values, 0, 0, 1.0);
+    for b in 0..l.blocks.len() {
+        let next = enter_block(&l, l.blocks[b], &data, start, &mut at, &mut values, k);
+        if next == NONE {
+            return NONE;
+        }
+        k = next;
+    }
+    k
+}
+
+fn no_axis() -> Axis {
+    Axis { variable: NONE, low: 0.0, high: 0.0, segments: 0, count: 0 }
+}
+
+/// The range of a variable over all rows.
+fn axis(x: &Matrix, variable: usize, segments: usize, degree: usize) -> Result<Axis, Error> {
+    if variable >= x.cols {
+        return Err(Error::Shape);
+    }
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..x.rows {
+        let v = cell(&x.data, i *% x.cols +% variable);
+        if !is_finite(v) {
+            return Err(Error::Domain);
+        }
+        if v < low {
+            low = v;
+        }
+        if v > high {
+            high = v;
+        }
+    }
+    if !(low < high && high - low < INFINITY) {
+        return Err(Error::Domain);
+    }
+    Ok(
+        Axis {
+            variable: variable,
+            low: low,
+            high: high,
+            segments: segments,
+            count: segments +% degree,
+        },
+    )
+}
+
+/// The number of categories of a variable. Each needs a row of positive weight.
+fn levels_of(x: &Matrix, variable: usize, weights: &[f64]) -> Result<usize, Error>
+    uses alloc
+{
+    if variable >= x.cols {
+        return Err(Error::Shape);
+    }
+    let mut seen = filled(MOST_LEVELS, 0.0)?;
+    let mut levels: usize = 0;
+    for i in 0..x.rows {
+        let v = cell(&x.data, i *% x.cols +% variable);
+        let c = category(v, MOST_LEVELS);
+        if c == NONE {
+            return Err(if v >= MOST_LEVELS as% f64 { Error::Limit } else { Error::Domain });
+        }
+        if c >= levels {
+            levels = c +% 1;
+        }
+        let s = cell(&seen, c) + cell(&weights, i);
+        set(&mut seen, c, s);
+    }
+    for c in 0..levels {
+        if !(cell(&seen, c) > 0.0) {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(levels)
+}
+
+/// The weighted mean of a variable.
+fn mean_of(x: &Matrix, variable: usize, weights: &[f64]) -> Result<f64, Error> {
+    if variable >= x.cols {
+        return Err(Error::Shape);
+    }
+    let mut total = 0.0;
+    let mut mean = 0.0;
+    for i in 0..x.rows {
+        let v = cell(&x.data, i *% x.cols +% variable);
+        if !is_finite(v) {
+            return Err(Error::Domain);
+        }
+        let w = cell(&weights, i);
+        if w > 0.0 {
+            total = total + w;
+            mean = mean + w / total * (v - mean);
+        }
+    }
+    Ok(mean)
+}
+
+fn blank(kind: TermKind, part: usize) -> Block {
+    Block {
+        kind: kind,
+        part: part,
+        first: no_axis(),
+        second: no_axis(),
+        pure: false,
+        category: NONE,
+        levels: 0,
+        level: 0,
+        centre: 0.0,
+        raw: 0,
+        size: 1,
+        column: 0,
+        columns: 1,
+        turn: 0,
+        penalty: 0,
+        penalties: 0,
+    }
+}
+
+/// Give a block its place and add it.
+fn add(l: &mut Layout, b: Block, slots: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut c = b;
+    c.raw = l.raws;
+    c.column = l.columns;
+    c.penalty = l.penalties;
+    if c.size > MOST_COEFFICIENTS {
+        return Err(Error::Limit);
+    }
+    push(&mut l.blocks, c)?;
+    l.raws = l.raws +% c.size;
+    l.columns = l.columns +% c.columns;
+    l.penalties = l.penalties +% c.penalties;
+    l.slots = l.slots +% slots;
+    if l.raws > MOST_COEFFICIENTS { Err(Error::Limit) } else { Ok(()) }
+}
+
+fn add_curves(
+    l: &mut Layout,
+    part: usize,
+    x: &Matrix,
+    v: usize,
+    by_variable: usize,
+    weights: &[f64],
+    grid: &Grid,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = blank(TermKind::Curve, part);
+    b.first = axis(&x, v, grid.segments, grid.degree)?;
+    b.size = b.first.count;
+    b.columns = b.size -% 1;
+    b.penalties = 1;
+    let slots = grid.degree +% 1;
+    if by_variable == NONE {
+        return add(&mut l, b, slots);
+    }
+    let levels = levels_of(&x, by_variable, &weights)?;
+    b.category = by_variable;
+    b.levels = levels;
+    for k in 0..levels {
+        b.level = k;
+        add(&mut l, b, slots)?;
+    }
+    Ok(())
+}
+
+fn add_surface(
+    l: &mut Layout,
+    part: usize,
+    x: &Matrix,
+    v: usize,
+    w: usize,
+    pure: bool,
+    grid: &Grid,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = blank(TermKind::Surface, part);
+    b.first = axis(&x, v, grid.sides, grid.degree)?;
+    b.second = axis(&x, w, grid.sides, grid.degree)?;
+    let count = b.first.count;
+    b.pure = pure;
+    b.size = count *% count;
+    b.columns = if pure { (count -% 1) *% (count -% 1) } else { b.size -% 1 };
+    b.penalties = 2;
+    let side = grid.degree +% 1;
+    add(&mut l, b, side *% side)
+}
+
+fn allowed(segments: usize, grid: &Grid) -> bool {
+    segments >= 1 && segments <= 1000 && grid.order < segments +% grid.degree
+}
+
+fn add_part(
+    l: &mut Layout,
+    p: Part,
+    part: usize,
+    x: &Matrix,
+    weights: &[f64],
+    grid: &Grid,
+) -> Result<(), Error>
+    uses alloc
+{
+    match p {
+        Part::Line(v) => {
+            let mut b = blank(TermKind::Line, part);
+            b.first.variable = v;
+            b.centre = mean_of(&x, v, &weights)?;
+            add(&mut l, b, 1)
+        }
+        Part::Groups(v) => {
+            let mut b = blank(TermKind::Groups, part);
+            b.category = v;
+            b.levels = levels_of(&x, v, &weights)?;
+            b.size = b.levels;
+            b.columns = b.levels -% 1;
+            if b.levels < 2 {
+                return Err(Error::Domain);
+            }
+            add(&mut l, b, 1)
+        }
+        Part::Curve(v) => {
+            if !allowed(grid.segments, &grid) {
+                return Err(Error::Domain);
+            }
+            add_curves(&mut l, part, &x, v, NONE, &weights, &grid)
+        }
+        Part::Curves(v, c) => {
+            if !allowed(grid.segments, &grid) {
+                return Err(Error::Domain);
+            }
+            add_curves(&mut l, part, &x, v, c, &weights, &grid)
+        }
+        Part::Surface(v, w) => {
+            if !allowed(grid.sides, &grid) {
+                return Err(Error::Domain);
+            }
+            add_surface(&mut l, part, &x, v, w, false, &grid)
+        }
+        Part::Interaction(v, w) => {
+            if !allowed(grid.sides, &grid) {
+                return Err(Error::Domain);
+            }
+            add_surface(&mut l, part, &x, v, w, true, &grid)
+        }
+    }
+}
+
+/// The weighted means of the factors of all coefficients, over the rows that a block belongs to.
+fn masses(l: &Layout, x: &Matrix, weights: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut mass = filled(l.raws, 0.0)?;
+    let mut at = filled(l.slots, 0usize)?;
+    let mut values = filled(l.slots, 0.0)?;
+    for i in 0..x.rows {
+        let w = cell(&weights, i);
+        if w > 0.0 {
+            let k = enter(&l, &x.data, i *% x.cols, &mut at, &mut values);
+            if k == NONE {
+                return Err(Error::Domain);
+            }
+            for r in 0..k {
+                if r < at.len() {
+                    let j = at[r];
+                    let s = cell(&mass, j) + w * cell(&values, r);
+                    set(&mut mass, j, s);
+                }
+            }
+        }
+    }
+    for b in 0..l.blocks.len() {
+        let t = l.blocks[b];
+        match t.kind {
+            TermKind::Line => set(&mut mass, t.raw, 0.0),
+            _ => {
+                let mut total = 0.0;
+                for r in 0..t.size {
+                    total = total + cell(&mass, t.raw +% r);
+                }
+                for r in 0..t.size {
+                    let v = cell(&mass, t.raw +% r) / total;
+                    set(&mut mass, t.raw +% r, v);
+                }
+            }
+        }
+    }
+    Ok(mass)
+}
+
+/// The table of one block before it is centred: coefficient `r` of column `j`.
+fn turn_at(b: Block, m: &Marginal, r: usize, j: usize) -> f64 {
+    let n = m.count;
+    match b.kind {
+        TermKind::Line => 1.0,
+        TermKind::Groups => if r == j +% 1 { 1.0 } else { 0.0 },
+        TermKind::Curve => cell(&m.table, r *% n +% j +% 1),
+        TermKind::Surface => {
+            if n == 0 {
+                return NAN;
+            }
+            let (p, q) = pair_of(b, n, j);
+            cell(&m.table, (r / n) *% n +% p) * cell(&m.table, (r % n) *% n +% q)
+        }
+    }
+}
+
+/// The columns of the two directions whose product is column `j` of a surface.
+fn pair_of(b: Block, n: usize, j: usize) -> (usize, usize) {
+    if b.pure {
+        let m = n -% 1;
+        if m == 0 { (NONE, NONE) } else { (j / m +% 1, j % m +% 1) }
+    } else {
+        if n == 0 { (NONE, NONE) } else { ((j +% 1) / n, (j +% 1) % n) }
+    }
+}
+
+/// Fill the tables and the weights of the penalties.
+fn turn(l: &mut Layout, mass: &[f64], curve: &Marginal, side: &Marginal) -> Result<(), Error>
+    uses alloc
+{
+    let twice = 2 *% l.columns;
+    l.owners = filled(twice, NONE)?;
+    l.factors = filled(twice, 0.0)?;
+    for k in 0..l.blocks.len() {
+        if k >= l.blocks.len() {
+            break;
+        }
+        let mut b = l.blocks[k];
+        b.turn = l.turns.len();
+        match b.kind {
+            TermKind::Surface => turn_block(&mut l, b, &mass, &side)?,
+            _ => turn_block(&mut l, b, &mass, &curve)?,
+        }
+        if k < l.blocks.len() {
+            l.blocks[k] = b;
+        }
+    }
+    Ok(())
+}
+
+fn turn_block(l: &mut Layout, b: Block, mass: &[f64], m: &Marginal) -> Result<(), Error>
+    uses alloc
+{
+    let begin = l.turns.len();
+    for r in 0..b.size {
+        for j in 0..b.columns {
+            push(&mut l.turns, turn_at(b, &m, r, j))?;
+        }
+    }
+    let line = match b.kind {
+        TermKind::Line => true,
+        _ => false,
+    };
+    for j in 0..b.columns {
+        if !line {
+            centre_column(&mut l.turns, begin, b, &mass, j);
+        }
+        own(&mut l, b, &m, j);
+    }
+    Ok(())
+}
+
+/// Take the mean over the rows away from column `j`.
+fn centre_column(t: &mut [f64], begin: usize, b: Block, mass: &[f64], j: usize)
+    ensures t.len() == old(t).len()
+{
+    let mut mean = 0.0;
+    for r in 0..b.size {
+        mean = mean + cell(&mass, b.raw +% r) * cell(&t, begin +% r *% b.columns +% j);
+    }
+    for r in 0..b.size {
+        let i = begin +% r *% b.columns +% j;
+        let v = cell(&t, i) - mean;
+        set(&mut t, i, v);
+    }
+}
+
+fn own(l: &mut Layout, b: Block, m: &Marginal, j: usize) {
+    let i = 2 *% (b.column +% j);
+    match b.kind {
+        TermKind::Curve => claim(&mut l, i, b.penalty, cell(&m.weights, j +% 1)),
+        TermKind::Surface => {
+            let (p, q) = pair_of(b, m.count, j);
+            claim(&mut l, i, b.penalty, cell(&m.weights, p));
+            claim(&mut l, i +% 1, b.penalty +% 1, cell(&m.weights, q));
+        }
+        _ => {}
+    }
+}
+
+fn claim(l: &mut Layout, i: usize, penalty: usize, factor: f64) {
+    if factor > 0.0 && i < l.owners.len() && i < l.factors.len() {
+        l.owners[i] = penalty;
+        l.factors[i] = factor;
+    }
+}
+
+pub fn lay(parts: &[Part], x: &Matrix, weights: &[f64], grid: &Grid) -> Result<Layout, Error> {
+    if !ml_matrix::is_valid(&x) || weights.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    if grid.degree < 1 || grid.degree > 5 || grid.order < 1 || grid.order > 5 {
+        return Err(Error::Domain);
+    }
+    let mut l = Layout {
+        blocks: vec_new(),
+        degree: grid.degree,
+        order: grid.order,
+        raws: 1,
+        columns: 1,
+        penalties: 0,
+        slots: 1,
+        turns: vec_new(),
+        owners: vec_new(),
+        factors: vec_new(),
+    };
+    let mut curves = false;
+    let mut sides = false;
+    for p in 0..parts.len() {
+        add_part(&mut l, parts[p], p, &x, &weights, &grid)?;
+        match parts[p] {
+            Part::Curve(_) => {
+                curves = true;
+            }
+            Part::Curves(_, _) => {
+                curves = true;
+            }
+            Part::Surface(_, _) => {
+                sides = true;
+            }
+            Part::Interaction(_, _) => {
+                sides = true;
+            }
+            _ => {}
+        }
+    }
+    let mass = masses(&l, &x, &weights)?;
+    // A table that no part uses is made as small as it can be.
+    let least = grid.order +% 1;
+    let curve = marginal(if curves { grid.segments +% grid.degree } else { least }, grid.order)?;
+    let side = marginal(if sides { grid.sides +% grid.degree } else { least }, grid.order)?;
+    turn(&mut l, &mass, &curve, &side)?;
+    Ok(l)
+}

@@ -1,0 +1,135 @@
+use ml_vec::{extend, push};
+
+const OPERATIONS: u8 = 17;
+const NOTE: u8 = 2;
+const FINISH: u8 = 3;
+
+pub fn console() -> Input {
+    Input { live: true, data: vec_new(), at: 0 }
+}
+
+pub fn replay(data: Vec<u8>) -> Input {
+    Input { live: false, data: data, at: 0 }
+}
+
+fn next(from: &mut Input) -> Option<u8>
+    uses io
+{
+    if from.live {
+        return read_byte();
+    }
+    if from.at >= from.data.len() {
+        return None;
+    }
+    let b = from.data[from.at];
+    from.at = from.at + 1;
+    Some(b)
+}
+
+/// Whether a message can have this kind. Nothing answers `note` and `finish`.
+fn known(kind: u8) -> bool
+    ensures result ==> kind != 0
+{
+    if kind < ANSWER {
+        return 1 <= kind && kind <= OPERATIONS;
+    }
+    let request: u8 = kind - ANSWER;
+    1 <= request && request <= OPERATIONS && request != NOTE && request != FINISH
+}
+
+pub fn receive(from: &mut Input) -> Result<Frame, Fault> {
+    let first = next(&mut from);
+    let kind = match first {
+        Some(b) => b,
+        None => {
+            return Err(Fault::Closed);
+        }
+    };
+    if !known(kind) {
+        return Err(Fault::Kind);
+    }
+    let n = length(&mut from)?;
+    if n > MAX_PAYLOAD {
+        return Err(Fault::Length);
+    }
+    let payload = body(&mut from, n)?;
+    Ok(Frame { kind: kind, payload: payload })
+}
+
+fn length(from: &mut Input) -> Result<usize, Fault>
+    uses io
+{
+    let mut n: u32 = 0;
+    for i in 0..4u32 {
+        let next = next(&mut from);
+        match next {
+            Some(b) => {
+                n = n | ((b as u32) <<% (8 * i));
+            }
+            None => {
+                return Err(Fault::Cut);
+            }
+        }
+    }
+    Ok(n as usize)
+}
+
+/// The next `n` bytes, which a line feed has to follow.
+fn body(from: &mut Input, n: usize) -> Result<Vec<u8>, Fault>
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..n {
+        let next = next(&mut from);
+        match next {
+            Some(b) => {
+                let kept = push(&mut out, b);
+                match kept {
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(Fault::Memory);
+                    }
+                }
+            }
+            None => {
+                return Err(Fault::Cut);
+            }
+        }
+    }
+    let last = next(&mut from);
+    match last {
+        Some(b) => if b == 10 { Ok(out) } else { Err(Fault::End) },
+        None => Err(Fault::Cut),
+    }
+}
+
+pub fn send(kind: u8, payload: &[u8]) -> Result<(), Fault> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(Fault::Length);
+    }
+    let mut head: [u8; 5] = [kind; 5];
+    let mut rest: usize = payload.len();
+    for i in 1..5usize {
+        head[i] = (rest % 256) as u8;
+        rest = rest / 256;
+    }
+    // One write for the whole message keeps the number of system calls down.
+    let mut out: Vec<u8> = vec_new();
+    let first = extend(&mut out, &head);
+    let second = extend(&mut out, &payload);
+    match first {
+        Ok(_) => {}
+        Err(_) => {
+            return Err(Fault::Memory);
+        }
+    }
+    match second {
+        Ok(_) => {}
+        Err(_) => {
+            return Err(Fault::Memory);
+        }
+    }
+    print_bytes(&out);
+    println();
+    Ok(())
+}

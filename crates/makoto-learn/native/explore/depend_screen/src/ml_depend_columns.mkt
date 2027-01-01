@@ -1,0 +1,239 @@
+use ml_real::NAN;
+use ml_stats_order::order;
+use ml_vec::{filled, push};
+
+pub fn of_numbers(xs: Vec<f64>) -> Column {
+    Column { numeric: true, numbers: xs, codes: vec_new(), levels: 0 }
+}
+
+pub fn of_codes(codes: Vec<usize>, levels: usize) -> Column {
+    Column { numeric: false, numbers: vec_new(), codes: codes, levels: levels }
+}
+
+pub fn length(c: &Column) -> usize {
+    if c.numeric { c.numbers.len() } else { c.codes.len() }
+}
+
+pub fn bins_for(rows: usize) -> usize {
+    if rows >= 125 {
+        return 5;
+    }
+    if rows >= 80 {
+        return 4;
+    }
+    if rows >= 45 { 3 } else { 1 }
+}
+
+fn put(v: &mut [u32], i: usize, x: u32) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn put_score(v: &mut [f64], i: usize, x: f64) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+fn index(at: &[usize], i: usize) -> usize {
+    if i < at.len() { at[i] } else { 0 }
+}
+
+/// What stands at the chosen rows, and the rows among them that have a number.
+struct Chosen {
+    values: Vec<f64>,
+    rows: Vec<usize>,
+}
+
+fn chosen(xs: &[f64], at: &[usize]) -> Result<Chosen, Error>
+    uses alloc
+{
+    let mut values: Vec<f64> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..at.len() {
+        let x = number(&xs, at[i]);
+        if x == x {
+            push(&mut values, x)?;
+            push(&mut rows, i)?;
+        }
+    }
+    Ok(Chosen { values: values, rows: rows })
+}
+
+/// Give the numbers at the places `from` to `to` of the sorted data their score, bin and place.
+fn put_run(
+    c: &Chosen,
+    sorted: &[usize],
+    from: usize,
+    to: usize,
+    bins: usize,
+    place: u32,
+    r: &mut Ready,
+) {
+    let n = c.values.len();
+    if from > to || n == 0 {
+        return;
+    }
+    // Twice the mean rank of the run is `from + to + 1`, and twice the mean of all is `n + 1`.
+    let score = (from as% f64 + to as% f64) - n as% f64;
+    let bin = (from *% bins / n) as% u32;
+    for k in from..to {
+        let row = index(&c.rows, index(&sorted, k));
+        put_score(&mut r.scores, row, score);
+        put(&mut r.codes, row, bin);
+        put(&mut r.places, row, place);
+    }
+    let size = to - from;
+    r.square = r.square + size as% f64 * (score * score);
+    if size > r.heaviest {
+        r.heaviest = size;
+    }
+}
+
+fn differs(c: &Chosen, sorted: &[usize], k: usize) -> bool {
+    number(&c.values, index(&sorted, k)) != number(&c.values, index(&sorted, k +% 1))
+}
+
+fn of_number(xs: &[f64], at: &[usize], bins: usize) -> Result<Ready, Error>
+    uses alloc
+{
+    let c = chosen(&xs, &at)?;
+    let sorted = order(&c.values)?;
+    let missing = bins as% u32;
+    let mut r = Ready {
+        numeric: true,
+        scores: filled(at.len(), 0.0)?,
+        square: 0.0,
+        codes: filled(at.len(), missing)?,
+        levels: bins,
+        places: filled(at.len(), missing)?,
+        present: c.values.len(),
+        heaviest: 0,
+    };
+    let mut from: usize = 0;
+    let mut place: u32 = 0;
+    for k in 0..sorted.len() {
+        let ends = k + 1 == sorted.len() || differs(&c, &sorted, k);
+        if ends {
+            put_run(&c, &sorted, from, k + 1, bins, place, &mut r);
+            from = k + 1;
+            place = place +% 1;
+        }
+    }
+    Ok(r)
+}
+
+/// The rows of each level.
+fn sizes(codes: &[usize], levels: usize, at: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut n: Vec<usize> = filled(levels, 0usize)?;
+    for i in 0..at.len() {
+        let k = if at[i] < codes.len() { codes[at[i]] } else { levels };
+        if k < n.len() {
+            n[k] = n[k] +% 1;
+        }
+    }
+    Ok(n)
+}
+
+/// How many levels are larger than level `k`, or as large and before it.
+fn standing(n: &[usize], k: usize) -> usize {
+    let mut above: usize = 0;
+    if k >= n.len() {
+        return above;
+    }
+    for j in 0..n.len() {
+        if n[j] > n[k] || n[j] == n[k] && j < k {
+            above = above +% 1;
+        }
+    }
+    above
+}
+
+/// The new number of each level, and how many there are. Small levels share the last one.
+struct Renamed {
+    of: Vec<usize>,
+    count: usize,
+}
+
+fn renamed(n: &[usize], least: usize, most: usize) -> Result<Renamed, Error>
+    uses alloc
+{
+    let mut of: Vec<usize> = vec_new();
+    let mut count: usize = 0;
+    let mut gathered = false;
+    for k in 0..n.len() {
+        // The place among the larger ones is asked for only when there are too many.
+        let far = n.len() > most && standing(&n, k) +% 1 >= most;
+        let small = n[k] < least || far;
+        if n[k] > 0 && small {
+            gathered = true;
+        }
+        push(&mut of, if small { n.len() } else { count })?;
+        count = if small { count } else { count +% 1 };
+    }
+    for k in 0..of.len() {
+        if k < of.len() && of[k] == n.len() {
+            of[k] = count;
+        }
+    }
+    Ok(Renamed { of: of, count: if gathered { count +% 1 } else { count } })
+}
+
+fn of_category(codes: &[usize], levels: usize, at: &[usize], least: usize, most: usize) -> Result<
+    Ready,
+    Error,
+>
+    uses alloc
+{
+    let n = sizes(&codes, levels, &at)?;
+    let names = renamed(&n, least, most)?;
+    let missing = names.count as% u32;
+    let mut own = filled(at.len(), missing)?;
+    let mut places = filled(at.len(), missing)?;
+    let mut present: usize = 0;
+    for i in 0..at.len() {
+        let k = if at[i] < codes.len() { codes[at[i]] } else { levels };
+        if k < names.of.len() {
+            let name = names.of[k] as% u32;
+            put(&mut own, i, name);
+            put(&mut places, i, name);
+            present = present +% 1;
+        }
+    }
+    let mut heaviest: usize = 0;
+    for k in 0..n.len() {
+        if n[k] > heaviest {
+            heaviest = n[k];
+        }
+    }
+    Ok(
+        Ready {
+            numeric: false,
+            scores: filled(at.len(), 0.0)?,
+            square: 0.0,
+            codes: own,
+            levels: names.count,
+            places: places,
+            present: present,
+            heaviest: heaviest,
+        },
+    )
+}
+
+pub fn ready(c: &Column, at: &[usize], bins: usize, least: usize, most: usize) -> Result<
+    Ready,
+    Error,
+> {
+    if c.numeric {
+        of_number(&c.numbers, &at, bins)
+    } else {
+        of_category(&c.codes, c.levels, &at, least, most)
+    }
+}

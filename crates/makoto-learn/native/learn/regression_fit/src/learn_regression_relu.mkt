@@ -1,0 +1,208 @@
+use learn_failure::{hushed, made, put};
+use learn_regression_basis::Fit;
+use learn_regression_knot::knot;
+use learn_regression_weights::readout;
+use learn_sample::Linear;
+
+pub fn relu_path(train: &[Sample], output: Bounds, widths: &[usize]) -> Result<
+    Vec<Width>,
+    Failure,
+> {
+    let done = grown(&train, output, &widths);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn greatest(widths: &[usize]) -> usize {
+    let mut most: usize = 0;
+    for i in 0..widths.len() {
+        if widths[i] > most {
+            most = widths[i];
+        }
+    }
+    most
+}
+
+fn wanted(widths: &[usize], width: usize) -> bool {
+    for i in 0..widths.len() {
+        if widths[i] == width {
+            return true;
+        }
+    }
+    false
+}
+
+/// The values of a unit on all rows.
+fn activations(train: &[Sample], unit: &Linear) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..train.len() {
+        let mut x: i64 = 0;
+        for j in 0..unit.weights.len() {
+            if j < train[i].x.len() {
+                x = x +% unit.weights[j] *% train[i].x[j];
+            }
+        }
+        x = x +% unit.bias;
+        put(&mut out, if x > 0 { x } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn grown(train: &[Sample], output: Bounds, widths: &[usize]) -> Result<Vec<Width>, Failure>
+    uses alloc
+{
+    let mut path: Vec<Width> = vec_new();
+    let mut fit = match Fit::new(&train, output)? {
+        Some(f) => f,
+        None => {
+            return Ok(path);
+        }
+    };
+    let mut hidden: Vec<Linear> = vec_new();
+    let most = greatest(&widths);
+    for step in 0..most {
+        let unit = match best_unit(&fit, &train)? {
+            Some(u) => u,
+            None => {
+                break;
+            }
+        };
+        let data = activations(&train, &unit)?;
+        let slot: usize = fit.dim +% hidden.len();
+        let added = fit.add_column(data, slot)?;
+        if !added {
+            break;
+        }
+        put(&mut hidden, unit)?;
+        if wanted(&widths, step + 1) {
+            match quantize(&fit, &train, output, &hidden)? {
+                Some(m) => {
+                    put(&mut path, Width { width: step + 1, model: m })?;
+                }
+                None => {}
+            }
+        }
+    }
+    // A fit that converges at three units also satisfies a requested
+    // capacity of four, even when three was not itself requested.
+    if hidden.len() > 0 && hidden.len() < most {
+        for i in 0..widths.len() {
+            if widths[i] > hidden.len() {
+                match quantize(&fit, &train, output, &hidden)? {
+                    Some(m) => {
+                        put(&mut path, Width { width: widths[i], model: m })?;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// A direction and what its best unit gains.
+struct Unit {
+    i: usize,
+    j: usize,
+    sign: i64,
+    threshold: i64,
+}
+
+fn best_unit(fit: &Fit, train: &[Sample]) -> Result<Option<Linear>, Failure>
+    uses alloc
+{
+    let loss: f64 = fit.loss();
+    if loss < 1e-10 * (train.len() as% f64) {
+        return Ok(None);
+    }
+    let mut best: Option<Unit> = None;
+    let mut gain: f64 = loss * 1e-12;
+    for i in 0..fit.dim {
+        // The first case is the axis itself. Opposite directions
+        // are redundant because the skip can absorb the difference.
+        for k in 0..1 +% 2 *% (fit.dim - i - 1) {
+            let j: usize = i +% (k + 1) / 2;
+            let sign: i64 = if k == 0 { 0 } else if k % 2 == 1 { -1 } else { 1 };
+            let values = projected(&train, i, sign, j)?;
+            match knot(&fit, &values, gain, false)? {
+                Some(found) => {
+                    best = Some(Unit { i: i, j: j, sign: sign, threshold: found.threshold });
+                    gain = found.gain;
+                    if gain >= loss * (1.0 - 1e-12) {
+                        return linear(best, fit.dim);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    linear(best, fit.dim)
+}
+
+fn linear(unit: Option<Unit>, dim: usize) -> Result<Option<Linear>, Failure>
+    uses alloc
+{
+    match unit {
+        Some(u) => {
+            let mut weights = made(dim, 0i64)?;
+            if u.j < weights.len() {
+                weights[u.j] = u.sign;
+            }
+            if u.i < weights.len() {
+                weights[u.i] = 1;
+            }
+            Ok(Some(Linear { weights: weights, bias: 0i64 -% u.threshold }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// `x[i] + sign * x[j]` of every row.
+fn projected(train: &[Sample], i: usize, sign: i64, j: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for k in 0..train.len() {
+        if i < train[k].x.len() && j < train[k].x.len() {
+            put(&mut out, train[k].x[i] +% sign *% train[k].x[j])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The network with integer weights. `None` without a readout, and when no unit has a weight.
+fn quantize(fit: &Fit, train: &[Sample], output: Bounds, hidden: &[Linear]) -> Result<
+    Option<Model>,
+    Failure,
+>
+    uses alloc
+{
+    let done = match readout(&fit, &train, output, fit.dim +% hidden.len())? {
+        Some(r) => r,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut skip: Vec<i64> = vec_new();
+    let mut units: Vec<(Linear, i64)> = vec_new();
+    for k in 0..done.weights.len() {
+        if k >= done.weights.len() {
+            break;
+        }
+        let w: i64 = done.weights[k];
+        if k < fit.dim {
+            put(&mut skip, w)?;
+        } else if w != 0 && k - fit.dim < hidden.len() {
+            put(&mut units, (hidden[k - fit.dim].copied()?, w))?;
+        }
+    }
+    if units.len() == 0 {
+        return Ok(None);
+    }
+    let linear = Linear { weights: skip, bias: done.bias };
+    Ok(Some(Model::Relu { linear: linear, hidden: units, divisor: done.divisor }))
+}

@@ -1,0 +1,264 @@
+// The analysis of all secret work, what each declassification hides and the
+// depth of the stack.
+use program::Program;
+use report::Report;
+use flow::Flow;
+use text::Part;
+
+/// The declassified results: whether a secret is a valid scalar, and whether
+/// a half of the signature is zero.
+pub const VALID: usize = 1;
+pub const HALF: usize = 2;
+
+/// The bytes that a function outside the object may need.
+const UNKNOWN: usize = 4096;
+/// The bytes that the stack probe needs.
+const PROBE: usize = 16;
+
+fn push(rows: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut rows, 1);
+    assert room;
+    vec_push(&mut rows, value);
+}
+
+/// The functions of the object that the entries are.
+fn roots(p: &Program) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..shape::ENTRIES {
+        let code = program::code(&p, shape::entry(&p, i));
+        if code != listing::NONE { push(&mut out, code); }
+    }
+    return out;
+}
+
+/// Mark the functions with a declassified result.
+fn marks(p: &Program, valid: bool, half: bool) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..listing::functions(&p.list) { push(&mut out, 0); }
+    let a = program::code(&p, program::named(&p, b"p256::secret_valid"));
+    let b = program::code(&p, program::named(&p, b"p256::sig_half_is_zero"));
+    if valid && a != listing::NONE { out[a] = 1; }
+    if half && b != listing::NONE { out[b] = 1; }
+    return out;
+}
+
+pub fn analyze(p: &Program, valid: bool, half: bool) -> Flow uses alloc {
+    let from = roots(&p);
+    let public = marks(&p, valid, half);
+    return flow::run(&p.list, &p.asm, &p.rows, &from, &public);
+}
+
+/// Findings that a declassification hides: function, kind, instruction, and
+/// which declassification suffices alone.
+pub struct Hidden { pub rows: Vec<usize> }
+
+/// Whether an analysis has the finding at `at` of another one.
+fn has(w: &Flow, other: &Flow, at: usize) -> bool {
+    let mut i: usize = 0;
+    while i < w.findings.len()
+        decreases w.findings.len() - i
+    {
+        let same = w.findings[i] == other.findings[at] && w.findings[i + 1] == other.findings[at + 1]
+            && w.findings[i + 2] == other.findings[at + 2];
+        if same { return true; }
+        i += 3;
+    }
+    false
+}
+
+pub fn none() -> Hidden uses alloc {
+    let rows: Vec<usize> = vec_new();
+    return Hidden { rows: rows };
+}
+
+/// Compare the analysis with one without declassifications and with each of
+/// them alone.
+pub fn hidden(p: &Program, w: &Flow) -> Hidden uses alloc {
+    let all = analyze(&p, false, false);
+    let valid = analyze(&p, true, false);
+    let half = analyze(&p, false, true);
+    let mut rows: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    while at < all.findings.len()
+        decreases all.findings.len() - at
+    {
+        let kept = has(&w, &all, at);
+        if !kept {
+            let first = if has(&valid, &all, at) { 0 } else { VALID };
+            let second = if has(&half, &all, at) { 0 } else { HALF };
+            push(&mut rows, all.findings[at]);
+            push(&mut rows, all.findings[at + 1]);
+            push(&mut rows, all.findings[at + 2]);
+            push(&mut rows, first + second);
+        }
+        at += 3;
+    }
+    return Hidden { rows: rows };
+}
+
+fn put_finding(r: &mut Report, p: &Program, kind: usize, i: usize) uses alloc {
+    report::put_kind(&mut r.text, kind);
+    report::put(&mut r, b" ");
+    let insn = listing::insn(&p.list, i);
+    text::put_part(&mut r.text, &p.asm, insn.line);
+}
+
+fn put_hidden(r: &mut Report, p: &Program, kind: usize, i: usize, why: usize) uses alloc {
+    report::put(&mut r, b"      public by ");
+    if why == 0 { report::put(&mut r, b"several declassifications together"); }
+    if why % 2 == VALID { report::put(&mut r, b"p256::secret_valid"); }
+    if why == VALID + HALF { report::put(&mut r, b" or "); }
+    if why >= HALF { report::put(&mut r, b"p256::sig_half_is_zero"); }
+    report::put(&mut r, b": ");
+    put_finding(&mut r, &p, kind, i);
+    report::put(&mut r, b"  (");
+    if why == 0 { report::put(&mut r, b"none suffices alone"); }
+    if why % 2 == VALID { report::put(&mut r, b"the answer 1 <= x < n is the function's public result"); }
+    if why == VALID + HALF { report::put(&mut r, b"; "); }
+    if why >= HALF {
+        report::put(&mut r, b"whether r or s, a half of the published signature, is zero; a zero only fails the signing, which the caller sees");
+    }
+    report::put(&mut r, b")\n");
+}
+
+/// The hidden findings of a function in the order of their addresses.
+fn put_all_hidden(r: &mut Report, p: &Program, h: &Hidden, f: usize) uses alloc {
+    let fun = listing::function(&p.list, f);
+    for i in fun.from..fun.to {
+        let mut at: usize = 0;
+        while at < h.rows.len()
+            decreases h.rows.len() - at
+        {
+            if h.rows[at] == f && h.rows[at + 2] == i { put_hidden(&mut r, &p, h.rows[at + 1], i, h.rows[at + 3]); }
+            at += 4;
+        }
+    }
+}
+
+/// A load or store whose address has an index register.
+fn indexed(p: &Program, insn: &listing::Insn) -> bool {
+    let memory = text::starts(&p.asm, insn.op, b"ld") || text::starts(&p.asm, insn.op, b"st");
+    let at = text::find(&p.asm, insn.ops, b"[");
+    if !memory || at >= insn.ops.to { return false; }
+    let index = listing::operand(&p.asm, text::part(at + 1, text::find(&p.asm, insn.ops, b"]")), 1);
+    text::starts(&p.asm, index, b"x") || text::starts(&p.asm, index, b"w")
+}
+
+fn put_function(r: &mut Report, p: &Program, w: &Flow, f: usize) uses alloc {
+    let fun = listing::function(&p.list, f);
+    let mut branches: u64 = 0;
+    let mut accesses: u64 = 0;
+    for i in fun.from..fun.to {
+        let insn = listing::insn(&p.list, i);
+        let branch = decode::conditional(&p.asm, insn.op);
+        if branch { branches += 1; }
+        let access = indexed(&p, &insn);
+        if access { accesses += 1; }
+    }
+    let mut name: Vec<u8> = vec_new();
+    program::put_symbol(&mut name, &p, fun.name);
+    let short = if text::starts(&p.asm, fun.name, b"_mk_") { fun.name.from + 4 } else { fun.name.from };
+    text::padded(&mut r.text, &p.asm[short..fun.name.to], 8);
+    report::put(&mut r, b" ");
+    text::padded(&mut r.text, &name, 28);
+    report::put(&mut r, b" ");
+    text::aligned(&mut r.text, (fun.to - fun.from) as u64, 4);
+    report::put(&mut r, b" insns, ");
+    text::aligned(&mut r.text, branches, 2);
+    report::put(&mut r, b" conditional branches, ");
+    text::aligned(&mut r.text, accesses, 2);
+    report::put(&mut r, b" register-indexed accesses, frame ");
+    report::put_number(&mut r, w.depth[f] as u64);
+    report::put(&mut r, b"\n");
+}
+
+/// Report each function that the entries reach.
+pub fn functions(r: &mut Report, p: &Program, w: &Flow, h: &Hidden) uses alloc {
+    for k in 0usize..w.reached.len() {
+        let f = w.reached[k];
+        let mut good = true;
+        let mut at: usize = 0;
+        while at < w.findings.len()
+            decreases w.findings.len() - at
+        {
+            if w.findings[at] == f {
+                report::note(&mut r, w.findings[at + 1]);
+                good = false;
+            }
+            at += 3;
+        }
+        if good { report::put(&mut r, b"  ok   "); } else { report::put(&mut r, b"  FAIL "); }
+        put_function(&mut r, &p, &w, f);
+        put_all_hidden(&mut r, &p, &h, f);
+        at = 0;
+        while at < w.findings.len()
+            decreases w.findings.len() - at
+        {
+            if w.findings[at] == f {
+                report::put(&mut r, b"      ");
+                report::put_kind(&mut r.text, w.findings[at + 1]);
+                report::put(&mut r, b": ");
+                let insn = listing::insn(&p.list, w.findings[at + 2]);
+                text::put_part(&mut r.text, &p.asm, insn.line);
+                report::put(&mut r, b"\n");
+            }
+            at += 3;
+        }
+    }
+}
+
+/// The deepest stack below each function, without the function that wipes it.
+/// None when functions call each other in a circle.
+fn depths(p: &Program, w: &Flow) -> Vec<usize> uses alloc {
+    let scrub = program::code(&p, shape::scrub(&p));
+    let mut out: Vec<usize> = vec_new();
+    for f in 0usize..w.depth.len() { push(&mut out, w.depth[f]); }
+    let mut changed = true;
+    let mut rounds: usize = 0;
+    while changed && rounds <= w.depth.len()
+        decreases w.depth.len() + 1 - rounds
+    {
+        changed = false;
+        let mut at: usize = 0;
+        while at < w.calls.len()
+            decreases w.calls.len() - at
+        {
+            let f = w.calls[at];
+            let callee = w.calls[at + 1];
+            let mut below = UNKNOWN;
+            if callee < out.len() { below = out[callee]; }
+            if callee as u64 == decode::PROBE { below = PROBE; }
+            if callee != f && callee != scrub && w.calls[at + 2] + below > out[f] {
+                out[f] = w.calls[at + 2] + below;
+                changed = true;
+            }
+            at += 3;
+        }
+        rounds += 1;
+    }
+    if changed { return vec_new(); }
+    return out;
+}
+
+/// Compare the stack that the work of each entry reaches with what its scrub
+/// overwrites.
+pub fn stack(r: &mut Report, p: &Program, w: &Flow, levels: &[usize], frame: usize) uses alloc {
+    let deep = depths(&p, &w);
+    for i in 0usize..shape::ENTRIES {
+        let code = program::code(&p, shape::entry(&p, i));
+        if code != listing::NONE {
+            let known = levels[i] != shape::NONE && frame != shape::NONE;
+            let cover = if known { (levels[i] + 1) * frame } else { 0 };
+            let reach = if deep.len() > 0 { deep[code] } else { shape::NONE };
+            report::verdict(&mut r, cover >= reach, report::DEPTH);
+            shape::put_entry(&mut r.text, i, 28);
+            report::put(&mut r, b" work reaches ");
+            text::aligned(&mut r.text, reach as u64, 5);
+            report::put(&mut r, b" bytes below the entry; scrub overwrites ");
+            text::aligned(&mut r.text, cover as u64, 5);
+            report::put(&mut r, b" (");
+            shape::put_levels(&mut r, levels[i]);
+            report::put(&mut r, b" levels)\n");
+        }
+    }
+}

@@ -1,0 +1,157 @@
+// Exhaustive classes for small moduli, and replay of lemmas on integers.
+pub const PASS: usize = 0;
+pub const FAIL: usize = 1;
+pub const TOO_WIDE: usize = 2;
+
+const DEPTH: usize = 16;
+const STEPS: usize = 1000;
+
+// Walk the original map from 2^j*m + residue. One odd shortcut step is two
+// original steps. The first value below the start must appear at exactly
+// j+odd original steps and equal 3^odd*m + image.
+pub fn member(l: &descent::Lemma, m: u128) -> usize {
+    if !descent::check(&l) || m < l.start { return FAIL; }
+    let two = descent::power2(l.j);
+    if m > (u128::MAX-l.residue)/two { return TOO_WIDE; }
+    let w = walk::first_descent(two*m+l.residue,STEPS);
+    if w.end == walk::OVERFLOW { return TOO_WIDE; }
+    if w.end != walk::REACHED || w.steps != l.j+l.odd { return FAIL; }
+    if w.value != block::power(l.odd)*m+l.image { return FAIL; }
+    PASS
+}
+
+// The member just below the threshold must not have descended.
+pub fn below_start(l: &descent::Lemma) -> usize {
+    assert l.start > 0;
+    let n = (l.start-1)*descent::power2(l.j)+l.residue;
+    let w = walk::after(n,l.j+l.odd);
+    if w.end == walk::ZERO { return PASS; }
+    if w.end != walk::REACHED { return FAIL; }
+    if w.value >= n { PASS } else { FAIL }
+}
+
+pub fn survivors(k: usize) -> usize {
+    let mut count = 0usize;
+    for r in 0usize..(1usize << (k as u32)) {
+        if descent::find(r as u128,k).state == descent::OPEN { count += 1; }
+    }
+    count
+}
+
+// Count parity words instead of residues. Every word of length k belongs to
+// one residue modulo 2^k, so the survivors are the words with 3^odd > 2^i
+// after every prefix of length i.
+pub fn words(k: usize) -> u64 {
+    let mut ways = [0u64;65];
+    ways[0] = 1;
+    for i in 1usize..(k+1) {
+        let mut a = i+1;
+        while a > 0 {
+            a -= 1;
+            let extra = if a > 0 { ways[a-1] } else { 0u64 };
+            ways[a] = if block::power(a) < descent::power2(i) { 0u64 } else { ways[a]+extra };
+        }
+    }
+    let mut total = 0u64;
+    for a in 0usize..(k+1) { total += ways[a]; }
+    total
+}
+
+fn put(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+pub fn table() uses io {
+    print_str("# classes modulo 2^k: new lemmas with first index k, survivors, parity word count");
+    println();
+    print_str("k,classes,new,survivors,words");
+    println();
+    let mut lemmas = 0usize;
+    let mut thresholds = 0usize;
+    let mut tally = [0usize;3];
+    for k in 1usize..(DEPTH+1) {
+        let mut fresh = 0usize;
+        for r in 0usize..(1usize << (k as u32)) {
+            let l = descent::find(r as u128,k);
+            if l.state != descent::FOUND || l.j != k { continue; }
+            fresh += 1;
+            assert descent::check(&l);
+            if l.start > 0 {
+                thresholds += 1;
+                assert r < 2 && l.start == 1;
+                assert below_start(&l) == PASS;
+            }
+            tally[member(&l,l.start)] += 1;
+            tally[member(&l,l.start+1)] += 1;
+            tally[member(&l,l.start+1000003)] += 1;
+        }
+        lemmas += fresh;
+        let open = survivors(k);
+        assert (open as u64) == words(k);
+        print_uint(k as u64);
+        put(1usize << (k as u32));
+        put(fresh);
+        put(open);
+        print_str(",");
+        print_uint(words(k));
+        println();
+    }
+    print_str("# lemmas,thresholds above zero,replays passed,failed,too wide");
+    println();
+    print_uint(lemmas as u64);
+    put(thresholds);
+    put(tally[PASS]);
+    put(tally[FAIL]);
+    put(tally[TOO_WIDE]);
+    println();
+    assert tally[PASS] == 3*lemmas && tally[FAIL] == 0 && tally[TOO_WIDE] == 0;
+}
+
+#[test]
+fn first_survivor_counts() {
+    // {1}, {3}, {3,7} and {7,11,15}, checked by hand.
+    let expected = [1usize,1,2,3];
+    for k in 1usize..5 { assert survivors(k) == expected[k-1]; }
+    for k in 1usize..13 { assert (survivors(k) as u64) == words(k); }
+}
+
+#[test]
+fn thresholds_are_exact() {
+    let mut count = 0usize;
+    for r in 0usize..1024 {
+        let l = descent::find(r as u128,10);
+        if l.state != descent::FOUND { continue; }
+        assert descent::check(&l);
+        assert member(&l,l.start) == PASS && member(&l,l.start+1) == PASS;
+        if l.start > 0 {
+            assert below_start(&l) == PASS && member(&l,l.start-1) == FAIL;
+        }
+        count += 1;
+    }
+    assert count == 1024-survivors(10);
+}
+
+#[test]
+fn replay_rejects_wrong_lemmas() {
+    let good = descent::find(27,descent::CAP);
+    assert member(&good,0) == PASS && member(&good,1) == PASS;
+    let mut l = good;
+    l.state = descent::OPEN;
+    assert member(&l,0) == FAIL;
+    l = good;
+    l.j = 128;
+    assert member(&l,0) == FAIL;
+    l = good;
+    l.start = 1;
+    assert member(&l,1) == FAIL;
+    l = good;
+    l.image += 1;
+    assert member(&l,0) == FAIL;
+    l = good;
+    l.odd -= 1;
+    assert member(&l,0) == FAIL;
+    l = good;
+    l.residue += 4;
+    assert member(&l,0) == FAIL;
+    // Neither an m beyond u128 nor an overflowing walk counts as a pass.
+    assert member(&good,u128::MAX) == TOO_WIDE;
+    assert member(&good,(u128::MAX-27)/descent::power2(good.j)) == TOO_WIDE;
+}

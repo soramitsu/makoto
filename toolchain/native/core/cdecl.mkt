@@ -1,0 +1,366 @@
+// The declarations of structs, enums and options in C, in the seed's
+// order. Each comes with functions that compare, copy and release values,
+// even if the program does not call them.
+use core::Core;
+use core::NONE;
+use ctext::code;
+use ctext::type_name;
+
+fn numbered(name: usize, ty: usize) uses io {
+    if name == SAME { print_str("same_"); }
+    else if name == STORAGE { print_str("storage_"); }
+    else if name == TAKE { print_str("take_record_"); }
+    else { print_str("m_outcome_"); }
+    print_uint(ty as u64);
+}
+
+const SAME: usize = 1;
+const STORAGE: usize = 2;
+const TAKE: usize = 3;
+const OUTCOME: usize = 4;
+
+fn field(s: &[u8], c: &Core, d: usize, i: usize) uses io {
+    print_str("field_");
+    print_bytes(&s[core::member_name_first(&c, d, i)..core::member_name_limit(&c, d, i)]);
+}
+
+// The start of a function that compares two values.
+fn compares(c: &Core, ty: usize) uses io {
+    print_str("static m_bool ");
+    numbered(SAME, code(&c, ty));
+    print_str("(");
+    type_name(&c, ty);
+    print_str("a,");
+    type_name(&c, ty);
+    print_str("b){return ");
+}
+
+// The option of a struct or enum. It need not be a type of Core.
+fn option(c: &Core, ty: usize) uses io {
+    let outer = 40000000 + code(&c, ty);
+    print_str("typedef struct { m_bool some; ");
+    type_name(&c, ty);
+    print_str("value; } m_record_");
+    print_uint(outer as u64);
+    print_str(" ;\nstatic m_bool ");
+    numbered(SAME, outer);
+    print_str("(m_record_");
+    print_uint(outer as u64);
+    print_str(" a,m_record_");
+    print_uint(outer as u64);
+    print_str(" b){return a.some==b.some && (!a.some || ");
+    numbered(SAME, code(&c, ty));
+    print_str("(a.value,b.value));}\n");
+}
+
+fn outcome(c: &Core, ty: usize) uses io {
+    let key = code(&c, ty);
+    print_str("typedef struct { m_bool some; ");
+    type_name(&c, ty);
+    print_str("value; m_u128 error; } ");
+    numbered(OUTCOME, key);
+    print_str(";\nstatic m_bool same_");
+    print_str("outcome_");
+    print_uint(key as u64);
+    print_str("(");
+    numbered(OUTCOME, key);
+    print_str(" a,");
+    numbered(OUTCOME, key);
+    print_str(" b){return a.some==b.some && (a.some ? ");
+    numbered(SAME, key);
+    print_str("(a.value,b.value) : a.error==b.error);}\n");
+}
+
+// An enum is a number. The low byte holds the variant and the bits above
+// it the payload.
+fn choices(c: &Core, ty: usize) uses io {
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut packed = false;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if core::payload_count(&c, d, i) != 0 { packed = true; }
+        i += 1;
+    }
+    if packed { print_str("typedef m_u128 "); } else { print_str("typedef m_usize "); }
+    type_name(&c, ty);
+    print_str(";\n");
+    compares(&c, ty);
+    print_str("a==b;}\n");
+    option(&c, ty);
+}
+
+// The option of an array in a field. The seed declares it even if nothing
+// uses it.
+fn array_option(c: &Core, ty: usize) uses io {
+    let e = core::element(&c, ty);
+    let size = core::array_length(&c, ty);
+    let mut key: usize = 0;
+    if e == core::USIZE { key = 79934464; }
+    else if e == core::U8 { key = 80000000; }
+    else if e == core::U16 { key = 80065536; }
+    else if e == core::U32 { key = 80131072; }
+    else if e == core::U64 && size > 0 { key = 80196608; }
+    if key == 0 { return; }
+    key += size;
+    print_str("\n#ifndef M_ARRAY_OPT_");
+    print_uint(key as u64);
+    print_str("\n#define M_ARRAY_OPT_");
+    print_uint(key as u64);
+    print_str("\ntypedef struct {m_bool some; ");
+    type_name(&c, e);
+    print_str("data[");
+    ctext::extent(&c, ty);
+    print_str("];} m_record_");
+    print_uint(key as u64);
+    print_str(" ;\nstatic m_bool ");
+    numbered(SAME, key);
+    print_str("(m_record_");
+    print_uint(key as u64);
+    print_str(" a, m_record_");
+    print_uint(key as u64);
+    print_str(" b){ return a.some==b.some && (!a.some || !memcmp(a.data,b.data,");
+    print_uint(size as u64);
+    print_str("*sizeof(*a.data))); }\n#endif\n");
+}
+
+// The comparison of one field.
+fn compared(s: &[u8], c: &Core, d: usize, i: usize) uses io {
+    let ty = core::field_type(&c, d, i);
+    let what = core::shape(&c, ty);
+    print_str(" && ");
+    if what == core::ARRAY {
+        print_str("!memcmp(a.");
+        field(&s, &c, d, i);
+        print_str(",b.");
+        field(&s, &c, d, i);
+        print_str(",sizeof(*a.");
+        field(&s, &c, d, i);
+        print_str(")*");
+        print_uint(core::array_length(&c, ty) as u64);
+        print_str(")");
+        return;
+    }
+    let mut open = false;
+    if what == core::VEC {
+        let e = core::element(&c, ty);
+        if e == core::U8 {
+            print_str("same_bytes((m_parts){view(a.");
+            field(&s, &c, d, i);
+            print_str(")},(m_parts){view(b.");
+            field(&s, &c, d, i);
+            print_str(")})");
+            return;
+        }
+        if !core::composite(e) {
+            print_str("equal(WORDS(a.");
+            field(&s, &c, d, i);
+            print_str("),WORDS(b.");
+            field(&s, &c, d, i);
+            print_str("))");
+            return;
+        }
+        print_str("same_items_");
+        print_uint(code(&c, e) as u64);
+        print_str("(");
+        open = true;
+    } else if what == core::OPTION && !core::composite(core::element(&c, ty)) {
+        print_str("a.");
+        field(&s, &c, d, i);
+        print_str(".some==b.");
+        field(&s, &c, d, i);
+        print_str(".some && (!a.");
+        field(&s, &c, d, i);
+        print_str(".some || a.");
+        field(&s, &c, d, i);
+        print_str(".value==b.");
+        field(&s, &c, d, i);
+        print_str(".value)");
+        return;
+    } else if what != 0 && what != core::ENUM {
+        numbered(SAME, code(&c, ty));
+        print_str("(");
+        open = true;
+    }
+    print_str("a.");
+    field(&s, &c, d, i);
+    if open { print_str(",b."); } else { print_str("==b."); }
+    field(&s, &c, d, i);
+    if open { print_str(")"); }
+}
+
+// The function that releases a struct or copies what it owns, and the one
+// that moves it.
+fn storage(s: &[u8], c: &Core, ty: usize) uses io {
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let key = code(&c, ty);
+    print_str("static void ");
+    numbered(STORAGE, key);
+    print_str("(");
+    type_name(&c, ty);
+    print_str("*p,m_bool capture){\n");
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let part = core::field_type(&c, d, i);
+        let what = core::shape(&c, part);
+        if what == core::VEC {
+            let e = core::element(&c, part);
+            if e == core::U8 { print_str("snapshot_vec(&p->"); }
+            else if !core::composite(e) { print_str("{m_slots *v=&p->"); }
+            else {
+                print_str("storage_items_");
+                print_uint(code(&c, e) as u64);
+                print_str("(&p->");
+            }
+            field(&s, &c, d, i);
+            if e == core::U8 || core::composite(e) { print_str(",capture);\n"); }
+            else {
+                print_str(";if(capture){m_words copy=saved64(WORDS(*v));v->data=(m_u64 *)copy.data;v->cap=v->len;}");
+                print_str("else{free(v->data);*v=(m_slots){0};}}\n");
+            }
+        } else if what == core::STRUCT && !core::def_copy(&c, core::definition(&c, part)) {
+            numbered(STORAGE, code(&c, part));
+            print_str("(&p->");
+            field(&s, &c, d, i);
+            print_str(",capture);\n");
+        }
+        i += 1;
+    }
+    print_str("}\nstatic ");
+    type_name(&c, ty);
+    numbered(TAKE, key);
+    print_str("(");
+    type_name(&c, ty);
+    print_str("*p){");
+    type_name(&c, ty);
+    print_str("value=*p;*p=(");
+    type_name(&c, ty);
+    print_str("){0};return value;}\n");
+}
+
+fn record(s: &[u8], c: &Core, ty: usize) uses io {
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut plain = true;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let part = core::field_type(&c, d, i);
+        if core::shape(&c, part) == core::ARRAY { array_option(&c, part); }
+        if core::composite(part) { plain = false; }
+        i += 1;
+    }
+    print_str("typedef struct {\n");
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        let part = core::field_type(&c, d, i);
+        let fixed = core::shape(&c, part) == core::ARRAY;
+        if fixed { type_name(&c, core::element(&c, part)); } else { type_name(&c, part); }
+        field(&s, &c, d, i);
+        if fixed {
+            print_str("[");
+            ctext::extent(&c, part);
+            print_str("]");
+        }
+        print_str(";\n");
+        i += 1;
+    }
+    print_str("} ");
+    type_name(&c, ty);
+    print_str(";\n");
+    compares(&c, ty);
+    print_str("1");
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        compared(&s, &c, d, i);
+        i += 1;
+    }
+    print_str(";}\n");
+    if !core::def_copy(&c, d) {
+        storage(&s, &c, ty);
+        print_str("OWNED_SERIES(");
+    } else if plain { print_str("INLINE_SERIES("); }
+    else { print_str("RECORD_SERIES("); }
+    type_name(&c, ty);
+    print_str(",");
+    print_uint(code(&c, ty) as u64);
+    print_str(")\n");
+    option(&c, ty);
+    outcome(&c, ty);
+}
+
+// The type with the lowest name at or after the offset from, among the
+// enums or the structs of one level. The result is NONE without one.
+fn following(c: &Core, from: usize, level: usize) -> usize {
+    let mut best = NONE;
+    let count = core::type_count(&c);
+    let mut r: usize = 0;
+    while r < count
+        decreases count - r
+    {
+        let ty = core::COMPOSITE + r;
+        let what = core::shape(&c, ty);
+        let mut fits = what == core::ENUM && level == 0;
+        if what == core::STRUCT && level != 0 { fits = items::levels(&c, ty) == level; }
+        if fits {
+            let name = core::def_name_first(&c, core::definition(&c, ty));
+            if name >= from && (best == NONE || name < core::def_name_first(&c, core::definition(&c, best))) { best = ty; }
+        }
+        r += 1;
+    }
+    return best;
+}
+
+// Write every definition: the enums, then the structs without structs in
+// them, and so on. Each level is in the order of the source.
+pub fn definitions(s: &[u8], c: &Core) uses io {
+    let mut level: usize = 0;
+    while level <= 8
+        decreases 9 - level
+    {
+        let mut ty = following(&c, 0, level);
+        let mut left = core::def_count(&c);
+        while ty != NONE && left > 0
+            decreases left
+        {
+            if level == 0 { choices(&c, ty); } else { record(&s, &c, ty); }
+            let past = core::def_name_first(&c, core::definition(&c, ty)) + 1;
+            ty = following(&c, past, level);
+            left -= 1;
+        }
+        level += 1;
+    }
+}
+
+// Whether a struct holds an array so large that the seed runs the program
+// on a larger stack.
+pub fn wide(c: &Core) -> bool {
+    let count = core::def_count(&c);
+    let mut d: usize = 0;
+    while d < count
+        decreases count - d
+    {
+        let mut i: usize = 0;
+        let mut fields = core::member_count(&c, d);
+        if core::def_kind(&c, d) != core::STRUCT { fields = 0; }
+        while i < fields
+            decreases fields - i
+        {
+            let ty = core::field_type(&c, d, i);
+            if core::shape(&c, ty) == core::ARRAY && core::array_length(&c, ty) >= 16384 { return true; }
+            i += 1;
+        }
+        d += 1;
+    }
+    return false;
+}

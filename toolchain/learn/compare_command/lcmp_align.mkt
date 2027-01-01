@@ -1,0 +1,382 @@
+// A lockstep proof for two closures with the same skeleton.
+//
+// A diagram stands for the exact set of inputs that reach a statement. The
+// arms of a branch run under disjoint guards, and their join keeps only the
+// inputs that have neither returned nor overflowed. Equal skeletons with
+// equal transitions at every marker carry the equality across all other
+// effects, loop back edges and recursive calls, for any number of visits. No
+// example, invariant or reachability takes part.
+use bdd::Bdd;
+use bdd::ZERO;
+use bdd::ONE;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVUNARY_ARG;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::TY_BOOL;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_control::Skeleton;
+use lcmp_control::CODE;
+use lcmp_control::PRIVATE;
+use lcmp_control::REGIONS;
+use lcmp_control::TYPES;
+use lcmp_model::Heap;
+use lcmp_code::kind;
+use lcmp_code::body;
+use lcmp_words::Bank;
+use word::Word;
+
+// Statements of differing regions that one comparison reads.
+const WORK: usize = 4096;
+const FUEL: usize = 512;
+
+#[derive(Copy)]
+pub struct Stats {
+    pub functions: usize,
+    pub regions: usize,
+    pub symbolic: usize,
+    pub nodes: usize,
+    pub bytes: usize,
+    pub guards: usize,
+    pub left_branches: usize,
+    pub right_branches: usize,
+}
+
+fn stats(a: &Skeleton, b: &Skeleton) -> Stats {
+    Stats {
+        functions: a.functions.len(), regions: 0, symbolic: 0, nodes: 0, bytes: a.text.len(), guards: a.guards+b.guards,
+        left_branches: 0, right_branches: 0,
+    }
+}
+
+fn same_text(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+// What a region does. Each local has the inputs on which it was given a
+// value, and its bits are zero elsewhere. The last slot is the result.
+struct Transition { slot: Vec<u64>, set: Vec<usize>, words: Bank, overflow: usize, on: usize }
+
+fn transition(n: usize) -> Transition uses alloc {
+    let slot = lcmp_code::zeros(n+1);
+    let words = lcmp_words::bank();
+    Transition { slot: slot, set: vec_new(), words: words, overflow: ZERO, on: ZERO }
+}
+
+// A local gets one value on each path, and paths are disjoint, so joining
+// never overwrites the value of another path.
+fn join(b: &mut Bdd, t: &mut Transition, at: usize, live: usize, w: &Word) -> bool uses alloc {
+    if t.slot[at] == 0 {
+        let empty = Word { bits: [0usize; 256], width: w.width, signed: w.signed };
+        let id = lcmp_words::store(&mut t.words,&empty);
+        t.slot[at] = (id as u64)+1;
+        core_types::append_index(&mut t.set,ZERO);
+    }
+    let id = (t.slot[at]-1) as usize;
+    let both = match bdd::band(&mut b,t.set[id],live) { Some(v) => v, None => { return false; } };
+    if both != ZERO || lcmp_words::width(&t.words,id) != w.width { return false; }
+    for i in 0usize..w.width {
+        let selected = match bdd::band(&mut b,live,w.bits[i]) { Some(v) => v, None => { return false; } };
+        let bit = match bdd::bor(&mut b,lcmp_words::bit(&t.words,id,i),selected) { Some(v) => v, None => { return false; } };
+        lcmp_words::set_bit(&mut t.words,id,i,bit);
+    }
+    let all = match bdd::bor(&mut b,t.set[id],live) { Some(v) => v, None => { return false; } };
+    t.set[id] = all;
+    true
+}
+
+fn read(b: &mut Bdd, q: &Image, inputs: &[u64], t: &Transition, o: u64, live: usize) -> Option<Word> uses alloc {
+    let k = tag(&q,o);
+    let a = payload(&q,o);
+    if k == OPERAND_CONST { return lcmp_words::constant(&q,a); }
+    if k != OPERAND_COPY || a+1 >= t.slot.len() as u64 { return None; }
+    let id = t.slot[a as usize];
+    if id == 0 {
+        if a >= inputs.len() as u64 { return None; }
+        return lcmp_words::input(&mut b,&q,a,inputs[a as usize]);
+    }
+    // Every input that gets here has to have given it a value.
+    let covered = bdd::band(&mut b,live,t.set[(id-1) as usize])?;
+    if covered != live { return None; }
+    Some(lcmp_words::load(&t.words,(id-1) as usize))
+}
+
+// The operands of a scalar value. The second one is zero without a use.
+fn operands(q: &Image, rv: u64) -> [u64; 2] {
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    let mut out = [0u64; 2];
+    if k == RVALUE_USE { out[0] = a; }
+    else if k == RVALUE_UNARY { out[0] = get(&q,a,RVUNARY_ARG); }
+    else if k == RVALUE_CAST { out[0] = get(&q,a,RVCAST_ARG); }
+    else if k == RVALUE_BINARY { out[0] = get(&q,a,RVBINARY_LHS); out[1] = get(&q,a,RVBINARY_RHS); }
+    out
+}
+
+// An operation with one operand gets that again.
+fn second(b: &mut Bdd, q: &Image, inputs: &[u64], t: &Transition, o: u64, live: usize, x: &Word) -> Option<Word> uses alloc {
+    if o == 0 { return Some(lcmp_words::copy(&x)); }
+    read(&mut b,&q,&inputs,&t,o,live)
+}
+
+// The inputs that leave a block at its end.
+fn run(b: &mut Bdd, q: &Image, inputs: &[u64], t: &mut Transition, code: u64, from: usize, start: usize, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let mut live = start;
+    for i in from..len(&q,code) {
+        if live == ZERO { break; }
+        let s = item(&q,code,i);
+        let k = kind(&q,s);
+        let a = body(&q,s);
+        if k == STMTKIND_LET {
+            let rv = lcmp_code::let_rv(&q,s);
+            let args = operands(&q,rv);
+            if args[0] == 0 { return None; }
+            let x = read(&mut b,&q,&inputs,&t,args[0],live)?;
+            let y = second(&mut b,&q,&inputs,&t,args[1],live,&x)?;
+            let done = lcmp_words::apply(&mut b,&q,rv,&x,&y)?;
+            let stop = bdd::band(&mut b,live,done.fault)?;
+            let overflow = bdd::bor(&mut b,t.overflow,stop)?;
+            t.overflow = overflow;
+            live = bdd::bxor(&mut b,live,stop)?;
+            if live != ZERO { if !join(&mut b,&mut t,lcmp_code::let_dst(&q,s) as usize,live,&done.word) { return None; } }
+        } else if k == STMTKIND_IF {
+            let test = read(&mut b,&q,&inputs,&t,get(&q,a,STMTIF_COND),live)?;
+            if test.width != 1 { return None; }
+            let yes = bdd::band(&mut b,live,test.bits[0])?;
+            let no = bdd::bxor(&mut b,live,yes)?;
+            let first = run(&mut b,&q,&inputs,&mut t,get(&q,a,STMTIF_THEN_BLOCK),0,yes,fuel-1)?;
+            let second = run(&mut b,&q,&inputs,&mut t,get(&q,a,STMTIF_ELSE_BLOCK),0,no,fuel-1)?;
+            live = bdd::bor(&mut b,first,second)?;
+        } else if k == STMTKIND_RETURN {
+            let v = get(&q,a,STMTRETURN_VALUE);
+            if v == 0 { return None; }
+            let value = read(&mut b,&q,&inputs,&t,v-1,live)?;
+            let last = t.slot.len()-1;
+            if !join(&mut b,&mut t,last,live,&value) { return None; }
+            return Some(ZERO);
+        } else { return None; }
+    }
+    Some(live)
+}
+
+fn execute(b: &mut Bdd, q: &Image, inputs: &[u64], locals: usize, region: u64, from: usize) -> Option<Transition> uses alloc {
+    let mut t = transition(locals);
+    let on = run(&mut b,&q,&inputs,&mut t,get(&q,region,CODE),from,ONE,FUEL)?;
+    t.on = on;
+    Some(t)
+}
+
+// Compare what leaves a region: the shared locals, the result and the inputs
+// that overflow or go on.
+fn agree(a: &Transition, b: &Transition, shared: usize) -> bool {
+    if a.overflow != b.overflow || a.on != b.on { return false; }
+    for i in 0usize..shared+1 {
+        let x = if i == shared { a.slot[a.slot.len()-1] } else { a.slot[i] };
+        let y = if i == shared { b.slot[b.slot.len()-1] } else { b.slot[i] };
+        if x == 0 && y == 0 { continue; }
+        if x == 0 || y == 0 { return false; }
+        if a.set[(x-1) as usize] != b.set[(y-1) as usize]
+            || !lcmp_words::same(&a.words,(x-1) as usize,&b.words,(y-1) as usize) { return false; }
+    }
+    true
+}
+
+// Charge the statements of a block. `count` has the work left and the
+// number of branches.
+fn charge(q: &Image, code: u64, count: &mut Vec<u64>, fuel: usize) -> bool decreases fuel {
+    let n = len(&q,code) as u64;
+    if fuel == 0 || count[0] < n { return false; }
+    count[0] -= n;
+    for i in 0usize..n as usize {
+        let s = item(&q,code,i);
+        if kind(&q,s) != STMTKIND_IF { continue; }
+        count[1] += 1;
+        let a = body(&q,s);
+        if !charge(&q,get(&q,a,STMTIF_THEN_BLOCK),&mut count,fuel-1) || !charge(&q,get(&q,a,STMTIF_ELSE_BLOCK),&mut count,fuel-1) { return false; }
+    }
+    true
+}
+
+fn regions_match(h: &Heap, f: u64, g: u64) -> bool {
+    lcmp_model::same_types(&h,get(&h.q,f,TYPES),get(&h.q,g,TYPES)) && len(&h.q,get(&h.q,f,REGIONS)) == len(&h.q,get(&h.q,g,REGIONS))
+}
+
+pub fn control(h: &Heap, a: &Skeleton, c: &Skeleton) -> Option<Stats> uses alloc {
+    if !same_text(&a.text,&c.text) || a.functions.len() != c.functions.len() { return None; }
+    let mut out = stats(&a,&c);
+    let mut b = bdd::new();
+    let mut count = lcmp_code::zeros(2);
+    count[0] = WORK as u64;
+    for i in 0usize..a.functions.len() {
+        let f = a.functions[i];
+        let g = c.functions[i];
+        if !regions_match(&h,f,g) { return None; }
+        let locals = get(&h.q,f,TYPES);
+        let shared = len(&h.q,locals);
+        let first = get(&h.q,f,REGIONS);
+        let second = get(&h.q,g,REGIONS);
+        for r in 0usize..len(&h.q,first) {
+            out.regions += 1;
+            let x = item(&h.q,first,r);
+            let y = item(&h.q,second,r);
+            let xp = get(&h.q,x,PRIVATE);
+            let yp = get(&h.q,y,PRIVATE);
+            let xc = get(&h.q,x,CODE);
+            let yc = get(&h.q,y,CODE);
+            if lcmp_model::same_types(&h,xp,yp) && lcmp_model::same_block(&h,xc,yc) { continue; }
+            out.symbolic += 1;
+            count[1] = 0;
+            if !charge(&h.q,xc,&mut count,FUEL) { return None; }
+            out.left_branches += count[1] as usize;
+            count[1] = 0;
+            if !charge(&h.q,yc,&mut count,FUEL) { return None; }
+            out.right_branches += count[1] as usize;
+            // The results of equal first operations are new equal inputs. A
+            // boolean one stops this, so that a later checked cast can use
+            // the exact range that its guard leaves.
+            let mut inputs = lcmp_code::items(&h.q,locals);
+            let mut from = 0usize;
+            while from < len(&h.q,xc) && from < len(&h.q,yc) {
+                let s = item(&h.q,xc,from);
+                if !lcmp_model::same_statement(&h,s,item(&h.q,yc,from)) || kind(&h.q,s) != STMTKIND_LET { break; }
+                let dst = lcmp_code::let_dst(&h.q,s) as usize;
+                let mut t = 0u64;
+                if dst < shared { t = item(&h.q,locals,dst); } else {
+                    let k = dst-shared;
+                    if k >= len(&h.q,xp) || k >= len(&h.q,yp) { return None; }
+                    t = item(&h.q,xp,k);
+                    if !lcmp_model::same_type(&h,t,item(&h.q,yp,k)) || inputs.len() != dst { break; }
+                }
+                if tag(&h.q,t) == TY_BOOL { break; }
+                if dst == inputs.len() { append(&mut inputs,t); }
+                from += 1;
+            }
+            let u = execute(&mut b,&h.q,&inputs,shared+len(&h.q,xp),x,from)?;
+            let v = execute(&mut b,&h.q,&inputs,shared+len(&h.q,yp),y,from)?;
+            if !agree(&u,&v,shared) { return None; }
+        }
+    }
+    out.nodes = bdd::nodes(&b);
+    Some(out)
+}
+
+// ---- Straight-line regions ----------------------------------------------------------------------
+
+struct Values { slot: Vec<u64>, words: Bank, order: Vec<u64>, overflow: usize }
+
+fn value(b: &mut Bdd, q: &Image, inputs: &[u64], v: &Values, o: u64) -> Option<Word> uses alloc {
+    let k = tag(&q,o);
+    let a = payload(&q,o);
+    if k == OPERAND_CONST { return lcmp_words::constant(&q,a); }
+    if k != OPERAND_COPY { return None; }
+    if a < v.slot.len() as u64 { if v.slot[a as usize] != 0 { return Some(lcmp_words::load(&v.words,(v.slot[a as usize]-1) as usize)); } }
+    if a >= inputs.len() as u64 { return None; }
+    lcmp_words::input(&mut b,&q,a,inputs[a as usize])
+}
+
+fn second_value(b: &mut Bdd, q: &Image, inputs: &[u64], v: &Values, o: u64, x: &Word) -> Option<Word> uses alloc {
+    if o == 0 { return Some(lcmp_words::copy(&x)); }
+    value(&mut b,&q,&inputs,&v,o)
+}
+
+fn evaluate(b: &mut Bdd, q: &Image, inputs: &[u64], region: u64, from: usize) -> Option<Values> uses alloc {
+    let n = len(&q,region);
+    let slot = lcmp_code::zeros(inputs.len()+n+1);
+    let words = lcmp_words::bank();
+    let mut out = Values { slot: slot, words: words, order: vec_new(), overflow: ZERO };
+    for i in from..n {
+        let one = item(&q,region,i);
+        let dst = get(&q,one,0) as usize;
+        let rv = get(&q,one,2);
+        let args = operands(&q,rv);
+        if args[0] == 0 { return None; }
+        let x = value(&mut b,&q,&inputs,&out,args[0])?;
+        let y = second_value(&mut b,&q,&inputs,&out,args[1],&x)?;
+        let done = lcmp_words::apply(&mut b,&q,rv,&x,&y)?;
+        let overflow = bdd::bor(&mut b,out.overflow,done.fault)?;
+        out.overflow = overflow;
+        if dst >= out.slot.len() || out.slot[dst] != 0 { return None; }
+        let id = lcmp_words::store(&mut out.words,&done.word);
+        out.slot[dst] = (id as u64)+1;
+        if dst < inputs.len() { append(&mut out.order,dst as u64); }
+    }
+    Some(out)
+}
+
+fn same_values(a: &Values, b: &Values) -> bool {
+    if a.overflow != b.overflow || a.order.len() != b.order.len() { return false; }
+    for i in 0usize..a.order.len() {
+        let d = a.order[i] as usize;
+        if d as u64 != b.order[i] || !lcmp_words::same(&a.words,(a.slot[d]-1) as usize,&b.words,(b.slot[d]-1) as usize) { return false; }
+    }
+    true
+}
+
+fn same_assignment(h: &Heap, a: u64, b: u64) -> bool {
+    get(&h.q,a,0) == get(&h.q,b,0) && lcmp_model::same_type(&h,get(&h.q,a,1),get(&h.q,b,1))
+        && lcmp_model::same(&h,h.rv,0,get(&h.q,a,2),get(&h.q,b,2),lcmp_model::FUEL)
+}
+
+pub fn straight(h: &Heap, a: &Skeleton, c: &Skeleton) -> Option<Stats> uses alloc {
+    if !same_text(&a.text,&c.text) || a.functions.len() != c.functions.len() { return None; }
+    let mut out = stats(&a,&c);
+    let mut b = bdd::new();
+    let mut left = WORK;
+    for i in 0usize..a.functions.len() {
+        let f = a.functions[i];
+        let g = c.functions[i];
+        if !regions_match(&h,f,g) { return None; }
+        let locals = get(&h.q,f,TYPES);
+        let first = get(&h.q,f,REGIONS);
+        let second = get(&h.q,g,REGIONS);
+        for r in 0usize..len(&h.q,first) {
+            out.regions += 1;
+            let x = item(&h.q,first,r);
+            let y = item(&h.q,second,r);
+            let n = len(&h.q,x);
+            let m = len(&h.q,y);
+            let mut common = 0usize;
+            while common < n && common < m && same_assignment(&h,item(&h.q,x,common),item(&h.q,y,common)) { common += 1; }
+            if common == n && n == m { continue; }
+            out.symbolic += 1;
+            if left < n+m { return None; }
+            left -= n+m;
+            // Equal first assignments fault on both sides or leave the same
+            // values, so their results are new inputs. This keeps unrelated
+            // wide arithmetic out of the diagram.
+            let mut inputs = lcmp_code::items(&h.q,locals);
+            for j in 0usize..common {
+                let one = item(&h.q,x,j);
+                let dst = get(&h.q,one,0) as usize;
+                let t = get(&h.q,one,1);
+                if dst == inputs.len() { append(&mut inputs,t); }
+                else if dst > inputs.len() || !lcmp_model::same_type(&h,inputs[dst],t) { return None; }
+            }
+            let u = evaluate(&mut b,&h.q,&inputs,x,common)?;
+            let v = evaluate(&mut b,&h.q,&inputs,y,common)?;
+            // Bits on inputs that overflow have to agree too. That refuses
+            // more and never accepts a difference.
+            if !same_values(&u,&v) { return None; }
+        }
+    }
+    out.nodes = bdd::nodes(&b);
+    Some(out)
+}

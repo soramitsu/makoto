@@ -1,0 +1,368 @@
+use ml_infer::{Kind, Reference, Effect, Test, blank, options};
+use ml_infer_groups::{About, Grouped, grouped, parts, spreads};
+use ml_infer_pairs::codes_used;
+use ml_infer_spread::{Spread, put_interval};
+use ml_infer_tail::{beta_share, next_to_one, put, put_rest, student};
+use ml_stats_sums::{difference, number};
+use ml_sum::{Pair, total};
+use ml_extended::Tail;
+use ml_erf::normal_tail;
+use ml_extended::{exactly, negated, times, value};
+use ml_noncentral_scale::{middle, node, rule};
+use ml_normal::density;
+use ml_real::NAN;
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+/// Given the control deviate z, each treatment deviate must lie within
+/// radius times q s of shift times z.
+#[derive(Copy)]
+struct Slice {
+    shift: Pair,
+    radius: Pair,
+}
+
+/// The control and treatment counts fix both the correlation and residual scale.
+struct Design {
+    parts: Vec<Slice>,
+    df: f64,
+    width: f64,
+}
+
+#[derive(Copy)]
+struct Tails {
+    lower: Pair,
+    upper: Pair,
+    density: Pair,
+}
+
+fn prepared(control: usize, sizes: &[usize]) -> Result<Design, Error>
+    uses alloc
+{
+    if control == 0 || sizes.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let m = control as% f64;
+    if m > 4294967296.0 || sizes.len() > 128 {
+        return Err(Error::Limit);
+    }
+    let mut n = m;
+    let mut parts: Vec<Slice> = vec_new();
+    for i in 0..sizes.len() {
+        if sizes[i] == 0 {
+            return Err(Error::Domain);
+        }
+        let k = sizes[i] as% f64;
+        n = n + k;
+        if n > 4294967296.0 || n > m * 4096.0 {
+            return Err(Error::Limit);
+        }
+        let ratio = pair_div(exactly(k), exactly(m));
+        let shift = pair_sqrt(ratio);
+        let radius = pair_sqrt(pair_add(exactly(1.0), ratio));
+        ml_vec::push(&mut parts, Slice { shift: shift, radius: radius })?;
+    }
+    let df = n - 1.0 - (sizes.len() as% f64);
+    if !(df >= 1.0) {
+        return Err(Error::Domain);
+    }
+    Ok(Design { parts: parts, df: df, width: f64_sqrt(n / m) })
+}
+
+fn failed() -> Tails {
+    Tails { lower: exactly(NAN), upper: exactly(NAN), density: exactly(NAN) }
+}
+
+fn empty_tails() -> Tails {
+    Tails { lower: exactly(0.0), upper: exactly(0.0), density: exactly(0.0) }
+}
+
+fn combine(x: Tails, y: Tails, w: Pair) -> Tails {
+    Tails {
+        lower: pair_add(x.lower, pair_mul(y.lower, w)),
+        upper: pair_add(x.upper, pair_mul(y.upper, w)),
+        density: pair_add(x.density, pair_mul(y.density, w)),
+    }
+}
+
+/// For short intervals around a, subtracting two nearly equal normal
+/// probabilities loses the small complement needed by ln p. Integrate
+/// the even terms of the density about a. The 2k term is the 2k-th
+/// derivative times b^(2k) / (2k+1)! after division by 2b.
+fn short_interval(a: Pair, b: Pair) -> Pair {
+    let z = a.hi * a.hi;
+    let w = b.hi * b.hi;
+    let second = (z - 1.0) / 6.0;
+    let fourth = (z * (z - 6.0) + 3.0) / 120.0;
+    let sixth = (z * (z * (z - 15.0) + 45.0) - 15.0) / 5040.0;
+    let tweak = w * (second + w * (fourth + w * sixth));
+    times(pair_mul(pair_mul(value(density(a)), b), two_sum(1.0, tweak)), 2.0)
+}
+
+/// Given z, the control deviate, the remaining deviates are independent.
+/// Accumulate the disjoint events of the first missed treatment for the
+/// upper tail. Differentiate the product for the density.
+fn given(parts: &[Slice], w: Pair, z: f64) -> Tails {
+    let mut yes = exactly(1.0);
+    let mut no = exactly(0.0);
+    let mut slope = exactly(0.0);
+    for j in 0..parts.len() {
+        let a = pair_mul(parts[j].shift, exactly(z));
+        let b = pair_mul(parts[j].radius, w);
+        let high = pair_add(a, b);
+        let low = pair_add(a, negated(b));
+        let above = value(normal_tail(high, true));
+        let below = value(normal_tail(low, false));
+        let miss = pair_add(above, below);
+        let mut include = if low.hi > 0.0 {
+            pair_add(value(normal_tail(low, true)), negated(above))
+        } else {
+            pair_add(exactly(1.0), negated(miss))
+        };
+        if (1.0 + a.hi) * b.hi < 1e-3 {
+            include = short_interval(a, b);
+        }
+        if include.hi < 0.0 {
+            include = exactly(0.0);
+        }
+        let delta = pair_mul(parts[j].radius, pair_add(value(density(high)), value(density(low))));
+        slope = pair_add(pair_mul(slope, include), pair_mul(yes, delta));
+        no = pair_add(no, pair_mul(yes, miss));
+        yes = pair_mul(yes, include);
+    }
+    Tails { lower: yes, upper: no, density: slope }
+}
+
+/// Integrate the normal density on a uniform lattice. The joint normal density
+/// along the control direction has precision 1 + sum(n_i / n_control).
+/// Choosing a step on this scale also handles strongly correlated tests.
+fn gaussian(d: &Design, w: Pair, fineness: f64) -> Tails {
+    if w.hi > 40.0 {
+        return Tails { lower: exactly(1.0), upper: exactly(0.0), density: exactly(0.0) };
+    }
+    let h = f64_floor(262144.0 * 0.55 * fineness / d.width) / 262144.0;
+    if !(h > 0.0) {
+        return failed();
+    }
+    let mut out = empty_tails();
+    for i in 0..20000u32 {
+        let z = h * (i as f64);
+        let da = pair_mul(value(density(exactly(z))), exactly(if i == 0 { h } else { 2.0 * h }));
+        if z > 10.0
+            && (da.hi < 1e-24 * out.lower.hi && da.hi < 1e-24 * out.upper.hi || da.hi == 0.0) {
+            return out;
+        }
+        out = combine(out, given(&d.parts, w, z), da);
+    }
+    failed()
+}
+
+/// Trapezoidal integration over the log of the common residual deviation.
+/// Use a second, independent lattice for the conditional normal integral.
+fn tails(d: &Design, q: Pair, fineness: f64) -> Tails {
+    if !(q.hi >= 0.0 && q.hi <= 1e40 && fineness >= 0.5 && fineness <= 1.0 && d.df >= 1.0) {
+        return failed();
+    }
+    let centre = middle(d.df, q.hi, 0.0);
+    let size = d.parts.len() as% f64;
+    let scale = rule(d.df, d.df + size, centre, 0.10 / f64_sqrt(size), fineness);
+    let mut out = empty_tails();
+    for branch in 0..2u32 {
+        let mut ended = false;
+        for i in 0..12000u32 {
+            let at = if branch == 0 { -(i as f64) } else { (i as f64) + 1.0 };
+            let p = node(&scale, at);
+            let mass = value(p.weight);
+            if (branch == 0 || p.s.hi > 1.0)
+                && (mass.hi == 0.0
+                    || mass.hi < 1e-23 * out.lower.hi && mass.hi < 1e-23 * out.upper.hi) {
+                ended = true;
+                break;
+            }
+            if mass.hi > 0.0 {
+                let mut step = gaussian(&d, pair_mul(q, p.s), fineness);
+                step.density = pair_mul(step.density, p.s);
+                out = combine(out, step, mass);
+            }
+        }
+        if !ended {
+            return failed();
+        }
+    }
+    if out.upper.hi < out.lower.hi {
+        out.lower = pair_add(exactly(1.0), negated(out.upper));
+    } else {
+        out.upper = pair_add(exactly(1.0), negated(out.lower));
+    }
+    out
+}
+
+fn critical(d: &Design, level: f64, fineness: f64) -> Result<Pair, Error> {
+    if !(level > 0.0 && level < 1.0) || d.parts.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let tail = 1.0 - level;
+    let initial = ml_student::sf_quantile(0.5 * tail / (d.parts.len() as% f64), d.df);
+    let mut a = 0.0;
+    let mut b = 2.0 * initial;
+    let mut x = initial;
+    for _k in 0..80u32 {
+        let at = tails(&d, exactly(x), fineness);
+        if !(at.density.hi > 0.0) {
+            return Err(Error::Limit);
+        }
+        let delta = if level > 0.5 {
+            pair_add(at.upper, exactly(-tail))
+        } else {
+            pair_add(exactly(level), negated(at.lower))
+        };
+        let step = pair_div(delta, at.density);
+        let next = pair_add(exactly(x), step);
+        if f64_abs(step.hi) < 1e-13 * x {
+            return Ok(next);
+        }
+        if delta.hi > 0.0 {
+            a = x;
+        } else {
+            b = x;
+        }
+        x = if next.hi > a && next.hi < b { next.hi } else { 0.5 * (a + b) };
+    }
+    Err(Error::Limit)
+}
+
+/// Share the design, pooled variance and critical value across comparisons.
+struct Trial {
+    design: Design,
+    variance: Pair,
+    cutoff: Pair,
+    level: f64,
+}
+
+fn evaluated(study: &Trial, g: &Grouped, first: Spread, second: Spread) -> Result<Test, Error> {
+    let a = number(first.size);
+    let b = number(second.size);
+    let share = pair_div(pair_add(a, b), pair_mul(a, b));
+    let squared = pair_mul(study.variance, share);
+    let error = pair_sqrt(squared);
+    let centre = difference(first.mean, second.mean);
+    let magnitude = if centre.hi < 0.0 { negated(centre) } else { centre };
+    let statistic = pair_div(magnitude, error);
+    let mut o = options();
+    o.level = study.level;
+    let mut r = blank(Kind::Dunnett, o);
+    r.reference = Reference::Dunnett;
+    r.df = study.design.df;
+    r.statistic = total(statistic);
+    if magnitude.hi == 0.0 {
+        r.p_value = 1.0;
+        r.ln_p = 0.0;
+    } else if g.groups == 2 {
+        put(&mut r, student(centre, squared, exactly(study.design.df), o.alternative));
+        if next_to_one(&r) {
+            let df = exactly(study.design.df);
+            let rest = beta_share(
+                times(df, 0.5),
+                0.5,
+                pair_mul(df, squared),
+                pair_mul(centre, centre),
+                true,
+            );
+            put_rest(&mut r, rest);
+        }
+    } else {
+        let t = tails(&study.design, statistic, 1.0);
+        if !(t.upper.hi > 0.0 && t.upper.hi <= 1.0 && t.lower.hi >= 0.0) {
+            return Err(Error::Limit);
+        }
+        put(&mut r, Tail { log: exactly(0.0), factor: t.upper });
+        if next_to_one(&r) {
+            put_rest(&mut r, Tail { log: exactly(0.0), factor: t.lower });
+        }
+    }
+    put_interval(&mut r, o, centre, pair_mul(study.cutoff, error), g.exponent);
+    r.effect = total(pair_div(centre, pair_sqrt(study.variance)));
+    r.effect_kind = Effect::CohenD;
+    r.first = first.size;
+    r.second = second.size;
+    r.groups = g.groups;
+    r.missing = g.missing;
+    Ok(r)
+}
+
+fn against(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    control: usize,
+    level: f64,
+    drop_missing: bool,
+) -> Result<Vec<Comparison>, Error>
+    uses alloc
+{
+    if !(level > 0.0 && level < 1.0) || control >= levels {
+        return Err(Error::Domain);
+    }
+    let mut g = grouped(&codes, levels, &ys, drop_missing)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    let p = parts(&s);
+    let k = s.len();
+    if k < 2 || p.used <= k || !(p.within.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let names = codes_used(&codes, levels, &ys)?;
+    let mut base = k;
+    let mut sizes: Vec<usize> = vec_new();
+    for i in 0..s.len() {
+        if i >= s.len() || i >= names.len() {
+            return Err(Error::Domain);
+        }
+        if names[i] == control {
+            base = i;
+        } else {
+            ml_vec::push(&mut sizes, s[i].size)?;
+        }
+    }
+    if base >= s.len() {
+        return Err(Error::Domain);
+    }
+    let d = prepared(s[base].size, &sizes)?;
+    let c = if k == 2 && level >= 0.5 {
+        exactly(ml_student::sf_quantile(0.5 * (1.0 - level), d.df))
+    } else {
+        critical(&d, level, 1.0)?
+    };
+    let v = pair_div(p.within, number(p.used -% k));
+    let study = Trial { design: d, variance: v, cutoff: c, level: level };
+    let mut out: Vec<Comparison> = vec_new();
+    for t in 0..s.len() {
+        if t != base {
+            let i = if t < base { t } else { base };
+            let j = if t < base { base } else { t };
+            if i >= names.len() || i >= s.len() || j >= names.len() || j >= s.len() {
+                return Err(Error::Domain);
+            }
+            let test = evaluated(&study, &g, s[i], s[j])?;
+            ml_vec::push(
+                &mut out,
+                Comparison { one: names[i], other: names[j], test: test, adjusted: test.p_value },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn dunnett(codes: &[usize], levels: usize, ys: &[f64], control: usize, level: f64) -> Result<
+    Vec<Comparison>,
+    Error,
+> {
+    against(&codes, levels, &ys, control, level, false)
+}
+
+pub fn dunnett_present(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    control: usize,
+    level: f64,
+) -> Result<Vec<Comparison>, Error> {
+    against(&codes, levels, &ys, control, level, true)
+}

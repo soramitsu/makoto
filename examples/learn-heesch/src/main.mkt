@@ -1,0 +1,303 @@
+// Look for a hole-free polyhex with seven checked coronas and no tiling.
+// Census every small shape, compare candidate orders on the complete
+// eight-cell pool, then spend a fixed number of probes on nine cells.
+mod real;
+mod point;
+mod history;
+mod pool;
+mod hex;
+mod corona;
+mod torus;
+mod check;
+mod survey;
+mod controls;
+mod rank;
+mod layers;
+mod lattice;
+mod resolve;
+mod trials;
+mod larger;
+mod beyond;
+mod cycle;
+mod marked;
+mod edges;
+mod sift;
+mod wide;
+mod level;
+mod realize;
+mod matching;
+mod plain;
+mod sample;
+mod row;
+mod crossed;
+
+const CENSUS_STEPS: usize = 3000;
+const POOL_STEPS: usize = 500;
+const ORDERS: usize = 32;
+const PROBES: usize = 48;
+const PARENTS: usize = 16;
+
+fn number(x: usize) uses io { print_uint(x as u64); }
+fn comma(x: usize) uses io { print_str(","); print_uint(x as u64); }
+
+fn shape(key: u128, n: usize) uses io {
+    for i in 0usize..n {
+        if i > 0 { print_str(" "); }
+        number(hex::cell(key, i) & 15);
+        print_str(":");
+        number(hex::cell(key, i) >> 4);
+    }
+}
+
+// Classify a complete list. Shapes left without a tiling go to the pool
+// with their checked coronas, whether or not the search was exhausted.
+fn census(list: &[u64], n: usize, steps: usize, keys: &mut Vec<u64>, depth: &mut Vec<usize>)
+        -> usize uses io, alloc {
+    let mut holes = 0usize;
+    let mut tilers = 0usize;
+    let mut refuted = 0usize;
+    let mut survivors = 0usize;
+    let mut exact = [0usize; 8];
+    let mut open = [0usize; 8];
+    for i in 0usize..list.len()/2 {
+        let key = point::get(&list, i);
+        if !hex::hole_free(key, n) { holes += 1; continue; }
+        let v = survey::classify(key, n, steps);
+        if v.kind == survey::TILES { tilers += 1; continue; }
+        if v.kind == survey::EXACT { exact[v.coronas] += 1; } else { open[v.coronas] += 1; }
+        if v.refuted { refuted += 1; }
+        if v.coronas == survey::CAP && !v.refuted { survivors += 1; }
+        assert vec_try_reserve(&mut keys, 2) && vec_try_reserve(&mut depth, 1);
+        vec_push(&mut keys, list[2*i]);
+        vec_push(&mut keys, list[2*i+1]);
+        vec_push(&mut depth, v.coronas);
+    }
+    number(n); comma(list.len()/2); comma(holes); comma(tilers); comma(refuted);
+    for i in 0usize..8 { comma(exact[i]); }
+    for i in 0usize..8 { comma(open[i]); }
+    println();
+    survivors
+}
+
+fn line(sum: usize, early: usize, late: usize) uses io {
+    let tenths = (10*sum + ORDERS/2)/ORDERS;
+    number(tenths/10); print_str("."); number(tenths%10);
+    comma(early); comma(late);
+    println();
+}
+
+// Probes each order needs to reach the best checked depth in the pool.
+fn compare(keys: &[u64], depth: &[usize], n: usize) uses io, alloc {
+    let count = depth.len();
+    let mut flat: Vec<usize> = vec_new();
+    for i in 0usize..count { rank::features(point::get(&keys, i), n, &mut flat); }
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, flat.len()) && vec_try_reserve(&mut costs, count);
+    for i in 0usize..flat.len() { vec_push(&mut rows, flat[i] as u128); }
+    let mut top = 0usize;
+    for i in 0usize..count {
+        vec_push(&mut costs, (survey::CAP - depth[i]) as u128);
+        if depth[i] > top { top = depth[i]; }
+    }
+    let mut ties = 0usize;
+    for i in 0usize..count { if depth[i] == top { ties += 1; } }
+    let goal = (survey::CAP - top) as u128;
+    let mut sums = [0usize; 3];
+    let mut early = [0usize; 3];
+    let mut late = [0usize; 3];
+    let mut rng = [20261231u64];
+    for trial in 0usize..ORDERS {
+        let order = rank::shuffle(count, &mut rng);
+        let compact = rank::sorted(&rows, &order, 1);
+        for policy in 0usize..3 {
+            let probes = if policy == 0 { rank::learn(&rows, &costs, &order, goal, count) }
+                         else if policy == 1 { rank::plain(&costs, &order, goal, count) }
+                         else { rank::plain(&costs, &compact, goal, count) };
+            sums[policy] += probes;
+            if probes <= 16 { early[policy] += 1; }
+            if probes <= 64 { late[policy] += 1; }
+        }
+    }
+    print_str("ranking,cells,"); number(n); print_str(",pool,"); number(count);
+    print_str(",best,"); number(top); print_str(",attained_by,"); number(ties); println();
+    print_str("order,mean_probes,hits_16,hits_64\n");
+    print_str("learn,"); line(sums[0], early[0], late[0]);
+    print_str("random,"); line(sums[1], early[1], late[1]);
+    print_str("compact,"); line(sums[2], early[2], late[2]);
+    // A uniform order without repeats needs (N+1)/(ties+1) on average.
+    print_str("uniform_expectation,"); line(ORDERS*(count+1)/(ties+1), 0, 0);
+}
+
+// Children of the best parents, ranked live. Both orders share the memo, so
+// a shape is classified once. Returns survivors at the seven-corona cap.
+fn live(keys: &[u64], depth: &[usize], n: usize, steps: usize) -> usize uses io, alloc {
+    // Deepest first, then the most compact, then list order.
+    let mut parents: Vec<u64> = vec_new();
+    let mut spread: Vec<usize> = vec_new();
+    for i in 0usize..depth.len() { rank::features(point::get(&keys, i), n-1, &mut spread); }
+    let mut taken: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut taken, depth.len()) && vec_try_reserve(&mut parents, 2*PARENTS);
+    for i in 0usize..depth.len() { vec_push(&mut taken, 0usize); }
+    for k in 0usize..PARENTS {
+        let mut pick = depth.len();
+        for i in 0usize..depth.len() {
+            if taken[i] != 0 { continue; }
+            if pick == depth.len() || depth[i] > depth[pick] || (depth[i] == depth[pick] &&
+               spread[i*rank::WIDTH+1] < spread[pick*rank::WIDTH+1]) { pick = i; }
+        }
+        if pick == depth.len() { break; }
+        taken[pick] = 1;
+        vec_push(&mut parents, keys[2*pick]);
+        vec_push(&mut parents, keys[2*pick+1]);
+    }
+    let all = hex::grow(&parents, n-1);
+    let mut pool_keys: Vec<u64> = vec_new();
+    let mut flat: Vec<usize> = vec_new();
+    let mut memo: Vec<usize> = vec_new();
+    for i in 0usize..all.len()/2 {
+        let key = point::get(&all, i);
+        if !hex::hole_free(key, n) || survey::tiling(key, n, 1, 2) != 0 { continue; }
+        assert vec_try_reserve(&mut pool_keys, 2) && vec_try_reserve(&mut memo, 1);
+        vec_push(&mut pool_keys, all[2*i]);
+        vec_push(&mut pool_keys, all[2*i+1]);
+        vec_push(&mut memo, usize::MAX);
+        rank::features(key, n, &mut flat);
+    }
+    let count = memo.len();
+    let probes = if count < PROBES { count } else { PROBES };
+    if probes == 0 { print_str("live,empty_pool\n"); return 0; }
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, flat.len()) && vec_try_reserve(&mut costs, PROBES);
+    for i in 0usize..flat.len() { vec_push(&mut rows, flat[i] as u128); }
+    let mut state = pool::new(&rows, rank::WIDTH);
+    let mut rng = [9u64];
+    let order = rank::shuffle(count, &mut rng);
+    let mut survivors = 0usize;
+    print_str("live,cells,"); number(n); print_str(",parents,"); number(parents.len()/2);
+    print_str(",pool,"); number(count); print_str(",probes,"); number(probes); println();
+    print_str("order,best,first_at,tilers,exhausted,limited,mean_coronas_x100\n");
+    for policy in 0usize..2 {
+        let mut best = 0usize;
+        let mut high = 0u128;
+        let mut first = 0usize;
+        let mut deepest = 0usize;
+        let mut sum = 0usize;
+        let mut winner = 0u128;
+        let mut kinds = [0usize; 3];
+        for i in 0usize..probes {
+            let mut at = order[i];
+            if policy == 0 {
+                match pool::next(&mut state, &rows, &costs, best, high) {
+                    None => { assert false; },
+                    Some(choice) => { at = choice; }
+                }
+            }
+            let key = point::get(&pool_keys, at);
+            if memo[at] == usize::MAX {
+                let v = survey::classify(key, n, steps);
+                // A tiling is worthless here, so it scores as no corona.
+                memo[at] = 8*v.kind + if v.kind == survey::TILES { 0 } else { v.coronas };
+                if v.kind != survey::TILES && v.coronas == survey::CAP && !v.refuted {
+                    survivors += 1;
+                    print_str("survivor,"); shape(key, n); println();
+                }
+            }
+            let depth_now = memo[at] % 8;
+            kinds[memo[at]/8] += 1;
+            sum += depth_now;
+            if i == 0 || depth_now > deepest { deepest = depth_now; first = i+1; winner = key; }
+            if policy == 0 {
+                let cost = (survey::CAP - depth_now) as u128;
+                vec_push(&mut costs, cost);
+                if cost < costs[best] { best = i; }
+                if cost > high { high = cost; }
+            }
+        }
+        if policy == 0 { print_str("learn"); } else { print_str("random"); }
+        comma(deepest); comma(first);
+        for i in 0usize..3 { comma(kinds[i]); }
+        assert kinds[0]+kinds[1]+kinds[2] == probes;
+        comma(100*sum/probes);
+        println();
+        print_str("shape,"); shape(winner, n); println();
+    }
+    survivors
+}
+
+fn spelled(arg: &[u8], size: i64, text: &[u8]) -> bool {
+    if size != text.len() as i64 { return false; }
+    for i in 0usize..text.len() { if arg[i] != text[i] { return false; } }
+    true
+}
+
+fn main() -> u8 uses io, alloc, env {
+    let mut arg = [0u8;16];
+    let size = os_arg(1,&mut arg);
+    let mut census_steps = CENSUS_STEPS;
+    let mut pool_steps = POOL_STEPS;
+    if spelled(&arg, size, b"--survivors") && os_arg(2,&mut arg) == -2 {
+        return if resolve::report() { 0 } else { 1 };
+    }
+    if spelled(&arg, size, b"--beyond") && os_arg(2,&mut arg) == -2 {
+        beyond::report();
+        return 0;
+    }
+    if spelled(&arg, size, b"--larger") && os_arg(2,&mut arg) == -2 {
+        larger::report();
+        return 0;
+    }
+    if spelled(&arg, size, b"--matched") && os_arg(2,&mut arg) == -2 {
+        matching::report();
+        return 0;
+    }
+    if spelled(&arg, size, b"--matched-more") && os_arg(2,&mut arg) == -2 {
+        matching::more();
+        return 0;
+    }
+    if spelled(&arg, size, b"--plain") && os_arg(2,&mut arg) == -2 {
+        plain::report();
+        return 0;
+    }
+    if spelled(&arg, size, b"--plain-more") && os_arg(2,&mut arg) == -2 {
+        row::report();
+        return 0;
+    }
+    if spelled(&arg, size, b"--sample") && os_arg(2,&mut arg) == -2 {
+        sample::report();
+        return 0;
+    }
+    if size != -2 {
+        if size != 6 || arg[0] != 45 || arg[1] != 45 || arg[2] != 100 || arg[3] != 101 ||
+           arg[4] != 101 || arg[5] != 112 || os_arg(2,&mut arg) != -2 {
+            eprint_bytes(b"usage: heesch [--deep | --survivors | --larger | --beyond | --matched | --matched-more | --plain | --plain-more | --sample]\n");
+            return 2;
+        }
+        census_steps = 4000;
+        pool_steps = 1000;
+    }
+    print_str("cells,free,with_holes,tilers,refuted");
+    for i in 0usize..8 { print_str(",exact_"); number(i); }
+    for i in 0usize..8 { print_str(",at_least_"); number(i); }
+    println();
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, 0u64);
+    vec_push(&mut list, 0u64);
+    let mut survivors = 0usize;
+    for n in 1usize..8 {
+        let mut keys: Vec<u64> = vec_new();
+        let mut depth: Vec<usize> = vec_new();
+        survivors += census(&list, n, census_steps, &mut keys, &mut depth);
+        let next = hex::grow(&list, n);
+        list = next;
+    }
+    let mut keys: Vec<u64> = vec_new();
+    let mut depth: Vec<usize> = vec_new();
+    survivors += census(&list, 8, pool_steps, &mut keys, &mut depth);
+    compare(&keys, &depth, 8);
+    survivors += live(&keys, &depth, 9, pool_steps);
+    print_str("seven_corona_survivors,"); number(survivors); println();
+    0
+}

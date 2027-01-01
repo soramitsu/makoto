@@ -2,8 +2,8 @@
 
 ## Self-hosted dense frame comparisons
 
-Use Python 3, Clang and a [self-hosted seed](../../../selfhost/README.md#start-without-rust).
-These commands use the [pinned packages](../../../selfhost/norito-pinned).
+Use Python 3, Clang and a [self-hosted seed](../../../toolchain/README.md#start-without-rust).
+These commands use the [pinned packages](../../../toolchain/norito-pinned).
 Pass `--seed PATH` for a different compiler.
 
 ```sh
@@ -141,7 +141,7 @@ text, and checks the bytes of every record before timing.
 
 ## Scalar checksum
 
-On arm64 macOS, use a [bootstrapped seed](../../../selfhost/README.md#start-without-rust)
+On arm64 macOS, use a [bootstrapped seed](../../../toolchain/README.md#start-without-rust)
 and the system Clang toolchain. The [driver](strict_scalar.mkt) takes
 alternating samples on one thread, using 64-byte and 4,096-byte buffers.
 

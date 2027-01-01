@@ -1,0 +1,129 @@
+// Build with extrema/build.sh SEED OUT /path/to/ranks.mkt.
+// "r" snapshots the transfer inputs. Use the resulting file for v (all
+// results), c (codes), t (truth), b (both) or 0 (loading only).
+mod real;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod region;
+mod lag;
+mod learned;
+use cohort::Cohort;
+use std::little_endian::append_words64;
+use std::little_endian::load64;
+
+// Kepler, EEG and Parkfield from the published transfer study. The
+// snapshot has one length per row and two 64-bit words per reading.
+const ROWS: usize = 53;
+const READINGS: usize = 663689;
+const VERIFY: u8 = 118;
+const CODES: u8 = 99;
+const TRUTH: u8 = 116;
+const BOTH: u8 = 98;
+
+fn snapshot(root: &[u8]) uses alloc, io, fs {
+    for s in 0usize..3 {
+        let c = cohort::load(&root, s);
+        assert c.count == cohort::expected(s);
+        for r in 0usize..c.count {
+            let lo = c.starts[r];
+            let hi = c.starts[r+1];
+            let mut data: Vec<u8> = vec_new();
+            let size = [(hi-lo) as u64];
+            assert append_words64(&mut data, &size);
+            assert append_words64(&mut data, &c.ranks[lo..hi]);
+            assert append_words64(&mut data, &c.values[lo..hi]);
+            print_bytes(&data);
+        }
+    }
+}
+
+fn restore(data: &[u8]) -> Cohort uses alloc {
+    let mut starts: Vec<usize> = vec_new();
+    let mut ranks: Vec<u64> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let names: Vec<u8> = vec_new();
+    let ends: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut starts, ROWS+1);
+    assert vec_try_reserve(&mut ranks, data.len()/16) && vec_try_reserve(&mut values, data.len()/16);
+    vec_push(&mut starts, 0usize);
+    let mut at = 0usize;
+    for r in 0usize..ROWS {
+        assert data.len() - at >= 8;
+        let len = load64(&data, at) as usize;
+        at += 8;
+        assert len > 512 && len <= (data.len() - at)/16;
+        for i in 0usize..len { vec_push(&mut ranks, load64(&data, at)); at += 8; }
+        for i in 0usize..len { vec_push(&mut values, load64(&data, at)); at += 8; }
+        vec_push(&mut starts, ranks.len());
+    }
+    assert at == data.len();
+    Cohort { count: ROWS, names: names, ends: ends, starts: starts, ranks: ranks, values: values }
+}
+
+fn batch(c: &Cohort, mode: u8) uses alloc, io {
+    let verify = mode == VERIFY;
+    let repeat = if verify { 1usize } else { 4 };
+    let mut sum = 0u64;
+    for pass in 0usize..repeat {
+        for d in 0usize..2 {
+            if verify || mode == CODES || mode == BOTH {
+                let out = learned::codes(&c, d == 0);
+                assert out.len() == c.ranks.len();
+                if verify {
+                    let mut data: Vec<u8> = vec_new();
+                    assert vec_try_reserve(&mut data, out.len());
+                    for i in 0usize..out.len() { vec_push(&mut data, out[i] as u8); }
+                    print_bytes(&data);
+                }
+                for r in 0usize..c.count { sum += out[c.starts[r] + pass]; }
+            }
+            if verify || mode == TRUTH || mode == BOTH {
+                for r in 0usize..c.count {
+                    let t = score::truth(&c, r, d == 0);
+                    assert t.minimum == (d == 0);
+                    if verify {
+                        let mut data: Vec<u8> = vec_new();
+                        let row = [t.best, t.cutoff, t.optimum, t.span];
+                        assert append_words64(&mut data, &row);
+                        print_bytes(&data);
+                    }
+                    sum += t.best + t.cutoff;
+                }
+            }
+        }
+    }
+    print_uint(sum);
+    println();
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut path = [0u8;4096];
+    let mut mode = [0u8;2];
+    let n = os_arg(1, &mut path);
+    if n <= 0 || n > 4096 || os_arg(2, &mut mode) != 1 { return 2; }
+    if mode[0] == 114 { snapshot(&path[0usize..n as usize]); return 0; }
+    if mode[0] != 48 && mode[0] != VERIFY && mode[0] != CODES
+        && mode[0] != TRUTH && mode[0] != BOTH { return 2; }
+    // Read the fixed-size snapshot into one buffer with no incremental growth.
+    let file = os_open(&path, n as usize, 0);
+    if file < 0 { return 1; }
+    let size = 8*ROWS + 16*READINGS;
+    let mut data: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut data, size);
+    for i in 0usize..size { vec_push(&mut data, 0u8); }
+    let mut at = 0usize;
+    while at < size {
+        let count = os_read(file, &mut data, at, size - at);
+        assert count > 0;
+        at += count as usize;
+    }
+    assert os_read(file, &mut path, 0, 1) == 0 && os_close(file) == 0;
+    let c = restore(&data);
+    batch(&c, mode[0]);
+    0
+}

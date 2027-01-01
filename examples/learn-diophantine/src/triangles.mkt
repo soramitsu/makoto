@@ -1,0 +1,542 @@
+pub fn archive(out: &mut Vec<BigInt>) uses alloc {
+    let mut params: Vec<BigInt> = vec_new();
+    secants::parameters(&mut params);
+    for i in 0usize..22 {
+        let p = parabola::Point { x: params[3*i], y: params[3*i+1], w: params[3*i+2] };
+        parabola::core(p,&mut out);
+    }
+    assert out.len() == 220;
+}
+
+pub fn reference(id: usize, puzzle: &mut Vec<BigInt>) uses alloc {
+    let mut raw = [0u64;14];
+    cross::fixture(id,&mut raw);
+    for i in 0usize..7 {
+        let x = fraction::read(&raw,i);
+        parabola::put(&mut puzzle,x.n as BigInt,x.d as BigInt);
+    }
+}
+
+pub fn withhold(puzzle: &[BigInt], omit: usize, four: &mut Vec<BigInt>) uses alloc {
+    for i in 0usize..5 {
+        if i != omit { parabola::put(&mut four,puzzle[2*i],puzzle[2*i+1]); }
+    }
+}
+
+fn hits(values: &[BigInt], puzzle: &[BigInt], omit: usize) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..7 {
+        if i != omit && i < 5 { continue; }
+        if sixths::member(&values,sixths::get(&puzzle,i)) { count += 1; }
+    }
+    count
+}
+
+pub fn show(stats: &[usize]) uses io {
+    for j in 0usize..stats.len() {
+        if j > 0 { print_str(","); }
+        print_uint(stats[j] as u64);
+    }
+    println();
+}
+
+pub fn add(values: &mut Vec<BigInt>, x: interpolate::Ratio) uses alloc {
+    if !sixths::member(&values,x) { parabola::put(&mut values,x.n,x.d); }
+}
+
+pub fn merge(values: &mut Vec<BigInt>, rows: &[BigInt]) uses alloc {
+    for i in 0usize..rows.len()/2 { add(&mut values,sixths::get(&rows,i)); }
+}
+
+fn meets(four: &[BigInt], x: interpolate::Ratio) -> bool {
+    if x.n == 0 || x.d <= 0 || sixths::member(&four,x) { return false; }
+    for i in 0usize..4 {
+        if !sixths::edge(x,sixths::get(&four,i)) { return false; }
+    }
+    true
+}
+
+fn regular(four: &[BigInt], good: &mut Vec<BigInt>) -> usize uses alloc {
+    let mut vals: Vec<BigInt> = vec_new();
+    sixths::propose(&four,4,&mut vals);
+    sixths::propose(&four,3,&mut vals);
+    for j in 0usize..vals.len()/2 {
+        let x = sixths::get(&vals,j);
+        if meets(&four,x) { add(&mut good,x); }
+    }
+    vals.len()/2
+}
+
+pub fn height(x: interpolate::Ratio) -> BigInt {
+    let n = if x.n < 0 { -x.n } else { x.n };
+    if n > x.d { n } else { x.d }
+}
+
+fn augment(four: &[BigInt], values: &mut Vec<BigInt>, data: &mut [usize], stats: &mut [usize]) uses alloc {
+    let mut seed: Vec<BigInt> = vec_new();
+    merge(&mut seed,&four);
+    for j in 0usize..3 {
+        let mut best = values.len();
+        for i in 0usize..values.len()/2 {
+            let x = sixths::get(&values,i);
+            if sixths::member(&seed,x) { continue; }
+            if best == values.len() || height(x) < height(sixths::get(&values,best)) { best = i; }
+        }
+        if best == values.len() { break; }
+        add(&mut seed,sixths::get(&values,best));
+    }
+    if seed.len() > 8 { joins::on_four(&seed,&mut data,&mut values,&mut stats); }
+}
+
+#[derive(Copy)]
+pub struct Poly { pub den: BigInt, pub three: BigInt, pub four: BigInt }
+
+pub fn poly(row: &[BigInt]) -> Poly {
+    let mut e0 = 1BigInt;
+    let mut e1 = 0BigInt;
+    let mut e2 = 0BigInt;
+    let mut e3 = 0BigInt;
+    let mut e4 = 0BigInt;
+    for i in 0usize..row.len()/2 {
+        let x = sixths::get(&row,i);
+        e4 = x.d*e4+x.n*e3;
+        e3 = x.d*e3+x.n*e2;
+        e2 = x.d*e2+x.n*e1;
+        e1 = x.d*e1+x.n*e0;
+        e0 *= x.d;
+    }
+    Poly { den: e0, three: e3, four: e4 }
+}
+
+#[derive(Copy)]
+pub struct Node { pub n: BigInt, pub d: BigInt, pub y: BigInt }
+
+// Scale the ordinate to D*d²*sqrt(F(n/d)), integral for 3 or 4 anchors.
+pub fn node(row: &[BigInt], x: interpolate::Ratio) -> Node {
+    let mut y = 1BigInt;
+    for i in 0usize..row.len()/2 {
+        let q = sixths::get(&row,i);
+        let d = x.d*q.d;
+        let r = interpolate::root(d*(d+x.n*q.n));
+        assert r >= 0;
+        y *= r;
+    }
+    let div = if row.len() == 6 { x.d } else { x.d*x.d };
+    assert y%div == 0;
+    Node { n: x.n, d: x.d, y: y/div }
+}
+
+pub fn load(points: &[BigInt], index: usize, flip: bool) -> Node {
+    let y = points[3*index+2];
+    Node { n: points[3*index], d: points[3*index+1], y: if flip { -y } else { y } }
+}
+
+// Q(t)=(U t² − V t + W)/(D*delta) interpolates three signed
+// ordinates. Vieta on Q²-F gives a fourth root if the degree is four.
+pub fn fourth(f: Poly, x: Node, y: Node, z: Node) -> interpolate::Ratio {
+    let xy = x.n*y.d-y.n*x.d;
+    let xz = x.n*z.d-z.n*x.d;
+    let yz = y.n*z.d-z.n*y.d;
+    let delta = xy*xz*yz;
+    if delta == 0 { return interpolate::Ratio { n: 0, d: 0 }; }
+    let a = x.y*yz;
+    let b = y.y*xz;
+    let c = z.y*xy;
+    let u = a*y.d*z.d-b*x.d*z.d+c*x.d*y.d;
+    let v = a*(y.n*z.d+z.n*y.d)-b*(x.n*z.d+z.n*x.d)+c*(x.n*y.d+y.n*x.d);
+    let lead = u*u-f.den*f.four*delta*delta;
+    if lead == 0 { return interpolate::Ratio { n: 0, d: 0 }; }
+    let sum = 2*u*v+f.den*f.three*delta*delta;
+    let h = x.d*y.d*z.d;
+    let total = x.n*y.d*z.d+x.d*y.n*z.d+x.d*y.d*z.n;
+    let n = sum*h-lead*total;
+    let d = lead*h;
+    if d < 0 { return interpolate::Ratio { n: -n, d: -d }; }
+    interpolate::Ratio { n: n, d: d }
+}
+
+// Freeze the input list for one full round. The four cubic cases also
+// admit the omitted anchor and both regular fourths as starting points.
+fn intersections(four: &[BigInt], values: &mut Vec<BigInt>, masks: &[u64], stats: &mut [usize]) uses alloc {
+    let before = values.len();
+    for omit in 0usize..5 {
+        let mut row: Vec<BigInt> = vec_new();
+        for i in 0usize..4 { if i != omit { add(&mut row,sixths::get(&four,i)); } }
+        let mut inputs: Vec<BigInt> = vec_new();
+        parabola::put(&mut inputs,0,1);
+        merge(&mut inputs,&values[0..before]);
+        if omit < 4 {
+            add(&mut inputs,sixths::get(&four,omit));
+            sixths::propose(&row,3,&mut inputs);
+        }
+        let first = sixths::get(&four,omit%4);
+        let check = fraction::Q { n: first.n as i128, d: first.d as i128 };
+        let f = poly(&row);
+        let m = inputs.len()/2;
+        let mut points: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut points,3*m);
+        for i in 0usize..m {
+            let a = node(&row,sixths::get(&inputs,i));
+            vec_push(&mut points,a.n); vec_push(&mut points,a.d); vec_push(&mut points,a.y);
+        }
+        let offset = if omit == 4 { 3usize } else { 0usize };
+        for i in 0usize..m {
+            let x = load(&points,i,false);
+            for j in (i+1)..m {
+                for k in (j+1)..m {
+                    for sign in 0usize..4 {
+                        let y = load(&points,j,sign&1 != 0);
+                        let z = load(&points,k,sign&2 != 0);
+                        let u = fourth(f,x,y,z);
+                        stats[offset] += 1;
+                        if u.n == 0 || u.d == 0 || sixths::member(&values,u) || sixths::member(&four,u) { continue; }
+                        if !interpolate::edge(u,check,&masks) { continue; }
+                        stats[offset+1] += 1;
+                        let r = interpolate::reduced(u);
+                        if !meets(&four,r) { continue; }
+                        add(&mut values,r); stats[offset+2] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Rank edges after vertex generation. Edge labels are only observed
+// as each policy chooses its own three probes without replacement.
+pub fn benchmark(anchors: &[BigInt], values: &[BigInt], edges: &[usize], rng: &mut [u64], total: &mut [usize]) uses alloc {
+    let n = values.len()/2;
+    let mut order = [0usize;128];
+    let mut size = 0usize;
+    for i in 0usize..n {
+        for j in 0usize..i { order[size] = n*i+j; size += 1; }
+    }
+    if size < 3 { return; }
+    let mut left = size;
+    while left > 1 {
+        let k = (history::word(&mut rng)%(left as u64)) as usize;
+        left -= 1;
+        let v = order[left]; order[left] = order[k]; order[k] = v;
+    }
+    let mut formula: Vec<BigInt> = vec_new();
+    if anchors.len() == 6 {
+        sixths::propose(&anchors,3,&mut formula);
+    } else {
+        let count = regular(&anchors,&mut formula);
+        assert count >= formula.len()/2;
+    }
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut heights: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,6*size) && vec_try_reserve(&mut costs,3);
+    assert vec_try_reserve(&mut heights,size);
+    let mut tags = [0usize;128];
+    for h in 0usize..size {
+        let mut a = sixths::get(&values,order[h]/n);
+        let mut b = sixths::get(&values,order[h]%n);
+        if height(a) > height(b) { let t = a; a = b; b = t; }
+        if sixths::member(&formula,a) { tags[h] += 1; }
+        if sixths::member(&formula,b) { tags[h] += 1; }
+        vec_push(&mut heights,height(a)+height(b));
+        vec_push(&mut rows,fifths::bits(a.n)); vec_push(&mut rows,fifths::bits(a.d));
+        vec_push(&mut rows,fifths::bits(b.n)); vec_push(&mut rows,fifths::bits(b.d));
+        vec_push(&mut rows,if (a.n < 0) == (b.n < 0) { 1u128 } else { 0u128 });
+        vec_push(&mut rows,tags[h] as u128);
+    }
+    let mut learner = pool::new(&rows,6);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut marks = [false;256];
+    let mut scores = [0usize;4];
+    for i in 0usize..3 {
+        match pool::next(&mut learner,&rows,&costs,best,high) {
+            Some(j) => {
+                let hit = edges[order[j]];
+                scores[0] += hit;
+                let loss = (1-hit) as u128;
+                vec_push(&mut costs,loss);
+                if loss > high { high = loss; }
+                if loss < costs[best] { best = i; }
+            }
+            None => { assert false; }
+        }
+        scores[1] += edges[order[i]];
+        for method in 0usize..2 {
+            let mut top = size;
+            let mut level = 0usize;
+            for j in 0usize..size {
+                if marks[128*method+j] { continue; }
+                let tier = method*tags[j];
+                if top == size || tier > level || tier == level && heights[j] < heights[top] {
+                    top = j; level = tier;
+                }
+            }
+            marks[128*method+top] = true;
+            scores[2+method] += edges[order[top]];
+        }
+    }
+    total[0] += 1;
+    for i in 0usize..4 {
+        total[1+i] += scores[i];
+        if scores[i] >= 2 { total[5+i] += 1; }
+    }
+}
+
+fn graph(four: &[BigInt], values: &[BigInt], puzzle: &[BigInt], omit: usize, source: usize, stats: &mut [usize], rng: &mut [u64], bench: &mut [usize]) uses alloc, io {
+    let n = values.len()/2;
+    let mut edges: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut edges,n*n);
+    for i in 0usize..n*n { vec_push(&mut edges,0); }
+    for i in 0usize..n {
+        let x = sixths::get(&values,i);
+        assert !sixths::member(&values[0..2*i],x) && meets(&four,x);
+        for j in 0usize..i {
+            let y = sixths::get(&values,j);
+            stats[0] += 1;
+            if sixths::edge(x,y) {
+                edges[i*n+j] = 1; edges[j*n+i] = 1;
+                stats[1] += 1;
+                let mut five: Vec<BigInt> = vec_new();
+                merge(&mut five,&four); add(&mut five,x);
+                assert sixths::audit(&five,y) == 15;
+            }
+        }
+    }
+    benchmark(&four,&values,&edges,&mut rng,&mut bench);
+    for i in 0usize..n {
+        for j in 0usize..i {
+            for k in 0usize..j {
+                let x = edges[i*n+j];
+                let y = edges[i*n+k];
+                let z = edges[j*n+k];
+                let score = x+y+z+18;
+                stats[2+x+y+z] += 1;
+                if score < 20 { continue; }
+                let mut six: Vec<BigInt> = vec_new();
+                merge(&mut six,&four);
+                let center = if x+y == 2 { i } else if x+z == 2 { j } else { k };
+                add(&mut six,sixths::get(&values,center));
+                let second = if center == i { j } else { i };
+                add(&mut six,sixths::get(&values,second));
+                let last = sixths::get(&values,i+j+k-center-second);
+                assert six.len() == 12 && sixths::audit(&six,last) == score;
+                if !sixths::member(&puzzle,last) || !sixths::member(&puzzle,sixths::get(&six,4)) || !sixths::member(&puzzle,sixths::get(&six,5)) {
+                    stats[6] += 1;
+                }
+                print_str("witness,"); print_uint(source as u64); print_str(","); print_uint((omit+1) as u64); print_str(",");
+                print_uint(score as u64);
+                for h in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,h)); }
+                print_str(","); sixths::show(last);
+                if score == 20 { print_str(",6"); } else { print_str(",0"); }
+                println();
+            }
+        }
+    }
+}
+
+pub fn generate(four: &[BigInt], values: &mut Vec<BigInt>, data: &mut [usize], masks: &[u64], stats: &mut [usize]) uses alloc {
+    let mut formulas: Vec<BigInt> = vec_new();
+    stats[0] = regular(&four,&mut formulas);
+    stats[1] = formulas.len()/2;
+    joins::on_four(&four,&mut data,&mut values,&mut stats[2..5]);
+    merge(&mut values,&formulas);
+    stats[5] = values.len()/2;
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&four,10000000,&mut data,&mut direct,&mut stats[6..10]);
+    merge(&mut values,&direct);
+    stats[10] = values.len()/2;
+    augment(&four,&mut values,&mut data,&mut stats[11..14]);
+    intersections(&four,&mut values,&masks,&mut stats[14..20]);
+    for i in 0usize..values.len()/2 {
+        let x = sixths::get(&values,i);
+        if height(x) <= 10000000 { assert sixths::member(&direct,x); }
+    }
+    stats[20] = values.len()/2;
+}
+
+// Discard one more anchor, retaining it as an ordinary candidate.
+// Expand from the recovered set, with no access to held-out values.
+fn lift(three: &[BigInt], base: &[BigInt], vertices: &mut Vec<BigInt>) uses alloc {
+    merge(&mut vertices,&base);
+    sixths::propose(&three,3,&mut vertices);
+    let end = vertices.len()/2;
+    for j in 0usize..end {
+        let mut row: Vec<BigInt> = vec_new();
+        merge(&mut row,&three);
+        add(&mut row,sixths::get(&vertices,j));
+        sixths::propose(&row,4,&mut vertices);
+    }
+    // Also interpolate through zero and each pair among the four
+    // lowest-height inputs. Freeze this choice before interpolation.
+    let mut chosen: Vec<BigInt> = vec_new();
+    for i in 0usize..4 {
+        let mut best = base.len();
+        for j in 0usize..base.len()/2 {
+            let x = sixths::get(&base,j);
+            if sixths::member(&chosen,x) { continue; }
+            if best == base.len() || height(x) < height(sixths::get(&base,best)) { best = j; }
+        }
+        if best == base.len() { break; }
+        add(&mut chosen,sixths::get(&base,best));
+    }
+    let f = poly(&three);
+    let origin = Node { n: 0, d: 1, y: f.den };
+    for i in 0usize..chosen.len()/2 {
+        let mut y = node(&three,sixths::get(&chosen,i));
+        for j in 0usize..i {
+            let mut z = node(&three,sixths::get(&chosen,j));
+            for sign in 0usize..4 {
+                y.y = -y.y;
+                if sign%2 == 0 { z.y = -z.y; }
+                let value = fourth(f,origin,y,z);
+                if value.n == 0 || value.d == 0 || sixths::member(&three,value) { continue; }
+                add(&mut vertices,value);
+            }
+        }
+    }
+}
+
+fn dropped(four: &[BigInt], values: &[BigInt], puzzle: &[BigInt], omit: usize, source: usize, stats: &mut [usize]) uses alloc, io {
+    for pos in 0usize..4 {
+        let mut three: Vec<BigInt> = vec_new();
+        for j in 0usize..4 {
+            if pos != j { add(&mut three,sixths::get(&four,j)); }
+        }
+        let mut base: Vec<BigInt> = vec_new();
+        add(&mut base,sixths::get(&four,pos));
+        merge(&mut base,&values);
+        let mut verts: Vec<BigInt> = vec_new();
+        lift(&three,&base,&mut verts);
+        let n = verts.len()/2;
+        let mut edges: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut edges,n*n);
+        for j in 0usize..n*n { vec_push(&mut edges,0); }
+        stats[0] += 1; stats[1] += n;
+        for i in 0usize..n {
+            let x = sixths::get(&verts,i);
+            assert x.n != 0 && x.d > 0 && !sixths::member(&three,x) && !sixths::member(&verts[0..2*i],x);
+            for j in 0usize..3 { assert sixths::edge(sixths::get(&three,j),x); }
+            for j in 0usize..i {
+                stats[2] += 1;
+                if sixths::edge(x,sixths::get(&verts,j)) {
+                    edges[i*n+j] = 1; edges[j*n+i] = 1;
+                    stats[3] += 1;
+                }
+            }
+        }
+        for i in 0usize..n {
+            for j in 0usize..i {
+                for k in 0usize..j {
+                    let subtotal = edges[i*n+j]+edges[i*n+k]+edges[j*n+k];
+                    for l in 0usize..k {
+                        let links = subtotal+edges[i*n+l]+edges[j*n+l]+edges[k*n+l];
+                        stats[4+links] += 1;
+                        if links < 5 { continue; }
+                        let indices = [i,j,k,l];
+                        let mut six: Vec<BigInt> = vec_new();
+                        merge(&mut six,&three);
+                        let mut different = false;
+                        let mut tip = 3usize;
+                        for w in 0usize..4 {
+                            let x = sixths::get(&verts,indices[w]);
+                            if !sixths::member(&puzzle,x) { different = true; }
+                            let mut d = 0usize;
+                            for h in 0usize..4 { d += edges[indices[w]*n+indices[h]]; }
+                            if d == 2 { tip = w; }
+                        }
+                        // A result already containing the discarded anchor
+                        // can repeat the preceding four-anchor search.
+                        if !different && links == 5 && hits(&values,&puzzle,omit) == 3 { continue; }
+                        stats[11] += 1;
+                        for w in 0usize..4 {
+                            if w != tip { add(&mut six,sixths::get(&verts,indices[w])); }
+                        }
+                        let last = sixths::get(&verts,indices[tip]);
+                        print_str("lift,"); print_uint(source as u64); print_str(","); print_uint((omit+1) as u64); print_str(",");
+                        if links == 5 { sixths::witness(&six,last,20); }
+                        else {
+                            assert sixths::audit(&six,last) == 21;
+                            print_str("21");
+                            for w in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,w)); }
+                            print_str(","); sixths::show(last); print_str(",0"); println();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run() uses alloc, io {
+    let mut prior: Vec<BigInt> = vec_new();
+    archive(&mut prior);
+    let mut data = [0usize;40960];
+    let masks = interpolate::filters();
+    let mut totals = [0usize;29];
+    let mut lifted = [0usize;12];
+    let mut bench = [0usize;9];
+    let mut rng = [42u64];
+    print_str("# row,id,omitted,regular,regular_hits,products,passes,product_hits,union,classes,probes,primitive,direct,base,joined,passes,extra,cubic,passes,extra,quartic,passes,extra,values,held,pairs,edges,t18,t19,t20,t21,different"); println();
+    for i in 0usize..27 {
+        let mut puzzle: Vec<BigInt> = vec_new();
+        reference(i,&mut puzzle);
+        if secants::contains(&prior,&puzzle[0..10]) { continue; }
+        for k in 0usize..5 {
+            let mut four: Vec<BigInt> = vec_new();
+            withhold(&puzzle,k,&mut four);
+            let mut vals: Vec<BigInt> = vec_new();
+            let mut stats = [0usize;29];
+            generate(&four,&mut vals,&mut data,&masks,&mut stats);
+            stats[21] = hits(&vals,&puzzle,k);
+            graph(&four,&vals,&puzzle,k,i+1,&mut stats[22..29],&mut rng,&mut bench);
+            dropped(&four,&vals,&puzzle,k,i+1,&mut lifted);
+            print_str("row,"); print_uint((i+1) as u64); print_str(","); print_uint((k+1) as u64); print_str(",");
+            show(&stats);
+            for j in 0usize..29 { totals[j] += stats[j]; }
+        }
+    }
+    print_str("totals,,,"); show(&totals);
+    print_str("# dropped,rows,values,pairs,edges,t15,t16,t17,t18,t19,t20,t21,reported"); println();
+    print_str("dropped,"); show(&lifted);
+    print_str("# probes,pools,learn,shuffle,height,formula,learn_two,shuffle_two,height_two,formula_two"); println();
+    print_str("probes,"); show(&bench);
+}
+
+#[test]
+fn fourth_root_and_duplicate_refusal() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 1usize..5 { parabola::put(&mut row,i as BigInt,1); }
+    // Q=0 on three zeros of (1+t)(1+2t)(1+3t)(1+4t).
+    let f = poly(&row);
+    let a = Node { n: -1, d: 1, y: 0 };
+    let b = Node { n: -1, d: 2, y: 0 };
+    let c = Node { n: -1, d: 3, y: 0 };
+    let w = fourth(f,a,b,c);
+    assert w.d > 0 && 4*w.n == -w.d;
+    assert fourth(f,a,a,c).d == 0;
+    // A linear interpolant leaves a cubic, with no residual fourth root.
+    assert fourth(poly(&row[0..6]),a,b,c).d == 0;
+}
+
+#[test]
+fn withheld_three_and_lift() uses alloc, io {
+    let mut puzzle: Vec<BigInt> = vec_new();
+    reference(0,&mut puzzle);
+    let mut four: Vec<BigInt> = vec_new();
+    withhold(&puzzle,0,&mut four);
+    assert four.len() == 8 && hits(&four,&puzzle,0) == 0;
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut data = [0usize;40960];
+    let mut stats = [0usize;29];
+    let masks = interpolate::filters();
+    generate(&four,&mut vals,&mut data,&masks,&mut stats);
+    assert hits(&vals,&puzzle,0) == 3;
+    let x = sixths::get(&puzzle,5);
+    let y = sixths::get(&puzzle,6);
+    assert meets(&four,x) && meets(&four,y) && !sixths::edge(x,y);
+    assert !meets(&four,interpolate::Ratio { n: x.n+1, d: x.d });
+    assert !meets(&four,sixths::get(&four,0));
+    let mut lifted = [0usize;12];
+    dropped(&four,&vals,&puzzle,0,1,&mut lifted);
+    assert lifted[0] == 4 && lifted[9] == 4 && lifted[10] == 0;
+}

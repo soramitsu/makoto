@@ -48,15 +48,12 @@ reject transfer bad
 reject lean bad
 "$bin" lean-printer "$s1/DataGoalVM.lean" "$here/base/printer.in" >base
 "$bin" lean-printer "$s1/DataGoalVM.lean" "$here/host/printer.in" >host
-"$bin" rust-printer "$s1/data_goal.rs" >rust.inc
-cat "$s1/data_goal.rs" "$s1/data_goal.rs" >twice
-reject rust-printer twice
+cat "$s1/DataGoalVM.lean" "$s1/DataGoalVM.lean" >twice
 reject lean-printer twice "$here/host/printer.in"
 sh "$here/services.sh" "$work/services"
 shasum -a 256 -c - <<'DIGESTS'
 f7684007c8a9e192a7d290ba9f18c7b4462ae0a9ddeced80853a354b899d7903  base
 14009b654a0bb022d2cd0e3a0b768603de7c04b1266a21bdcd9b00209d0e73b6  host
-c921290730cc40aa6ff1a9ab1c674f4fab1b936f481dbd2adb1c5cf90eed2d47  rust.inc
 736415938afa6f9b177a567f12d70dbd561fd2cca62584cf8dea7283194357c4  services/files/Kamotsu.toml
 46bcf4f01ad3fe979f3c38ce7d4c8c0687c121f614f94a538675554da9d978cb  services/files/Kotowari.toml
 64677bf704f60faa2b2e24b977433b9dc374b649a1a359459796866f5337eac4  services/files/src/main.mkt

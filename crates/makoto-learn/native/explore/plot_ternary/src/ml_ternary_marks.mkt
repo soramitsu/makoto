@@ -1,0 +1,262 @@
+use ml_error::Error;
+use ml_plot::checked;
+use ml_plot_model::Kind;
+use ml_ternary::{Course, Trace};
+use ml_vec::{copied, push};
+
+fn is_points(t: Trace) -> bool {
+    match t {
+        Trace::Points => true,
+        _ => false,
+    }
+}
+
+fn is_density(t: Trace) -> bool {
+    match t {
+        Trace::Density => true,
+        Trace::Shades => true,
+        _ => false,
+    }
+}
+
+/// The levels from the largest share to the smallest one, each between 0 and 1.
+fn falling(levels: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut last: f64 = 1.0;
+    for i in 0..levels.len() {
+        let mut best: f64 = 0.0;
+        for k in 0..levels.len() {
+            let x = levels[k];
+            if !(x > 0.0 && x < 1.0) {
+                return Err(Error::Domain);
+            }
+            if x > best && x < last {
+                best = x;
+            }
+        }
+        if best == 0.0 {
+            break;
+        }
+        push(&mut out, best)?;
+        last = best;
+    }
+    if out.len() == 0 {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+fn held(trace: Trace, mark: usize, a: &[f64], b: &[f64], c: &[f64]) -> Result<Course, Error>
+    uses alloc
+{
+    Ok(
+        Course {
+            trace: trace,
+            mark: mark,
+            a: copied(&a)?,
+            b: copied(&b)?,
+            c: copied(&c)?,
+            levels: vec_new(),
+            spread: 0.0,
+        },
+    )
+}
+
+impl Ternary {
+    /// Add a mark of a kind to the flat figure, which finds its series, and return its number.
+    fn carrier(&mut self, kind: Kind) -> Option<usize>
+        uses alloc
+    {
+        let n = self.flat.marks.len();
+        let none: [f64; 0] = [];
+        self.flat.scatter(&none, &none);
+        if self.flat.marks.len() <= n {
+            return None;
+        }
+        self.flat.marks[n].kind = kind;
+        Some(n)
+    }
+
+    fn trace(&mut self, trace: Trace, kind: Kind, a: &[f64], b: &[f64], c: &[f64])
+        uses alloc
+    {
+        if a.len() != b.len() || a.len() != c.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let mark = self.carrier(kind);
+        if let Some(n) = mark {
+            let made = held(trace, n, &a, &b, &c);
+            match made {
+                Ok(one) => {
+                    let kept = push(&mut self.courses, one);
+                    if let Err(e) = kept {
+                        self.failed(e);
+                    }
+                }
+                Err(e) => self.failed(e),
+            }
+        }
+    }
+
+    pub fn scatter(&mut self, a: &[f64], b: &[f64], c: &[f64]) {
+        self.trace(Trace::Points, Kind::Scatter, &a, &b, &c);
+    }
+
+    pub fn line(&mut self, a: &[f64], b: &[f64], c: &[f64]) {
+        self.trace(Trace::Line, Kind::Line, &a, &b, &c);
+    }
+
+    pub fn region(&mut self, a: &[f64], b: &[f64], c: &[f64]) {
+        self.trace(Trace::Region, Kind::Polygon, &a, &b, &c);
+    }
+
+    fn levelled(&mut self, before: usize, levels: &[f64])
+        uses alloc
+    {
+        let n = self.courses.len();
+        if n == 0 || n <= before {
+            return;
+        }
+        let good = falling(&levels);
+        match good {
+            Ok(v) => {
+                self.courses[n - 1].levels = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn density(&mut self, a: &[f64], b: &[f64], c: &[f64], levels: &[f64]) {
+        let before = self.courses.len();
+        self.trace(Trace::Density, Kind::Line, &a, &b, &c);
+        self.levelled(before, &levels);
+    }
+
+    pub fn shades(&mut self, a: &[f64], b: &[f64], c: &[f64], levels: &[f64]) {
+        let before = self.courses.len();
+        self.trace(Trace::Shades, Kind::Polygon, &a, &b, &c);
+        self.levelled(before, &levels);
+    }
+
+    pub fn spread(&mut self, share: f64) {
+        let n = self.courses.len();
+        if !(share > 0.0 && share <= 1.0) || n == 0 {
+            self.failed(Error::Domain);
+            return;
+        }
+        if !is_density(self.courses[n - 1].trace) {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.courses[n - 1].spread = share;
+    }
+
+    pub fn note(&mut self, text: &[u8], a: f64, b: f64, c: f64) {
+        let good = checked(&self.flat.theme, &text);
+        match good {
+            Ok(v) => {
+                let before = self.flat.marks.len();
+                let x = [a];
+                let y = [b];
+                let z = [c];
+                self.trace(Trace::Note, Kind::Note, &x, &y, &z);
+                if self.flat.marks.len() > before {
+                    self.flat.marks[before].text = v;
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    /// The mark of the points that were added last, if there are `n` of them.
+    fn points_mark(&mut self, n: usize) -> Option<usize> {
+        let k = self.courses.len();
+        if k == 0 {
+            self.failed(Error::Domain);
+            return None;
+        }
+        let mark = self.courses[k - 1].mark;
+        if !is_points(self.courses[k - 1].trace) {
+            self.failed(Error::Domain);
+            return None;
+        }
+        if self.courses[k - 1].a.len() != n || mark >= self.flat.marks.len() {
+            self.failed(Error::Shape);
+            return None;
+        }
+        Some(mark)
+    }
+
+    pub fn values(&mut self, values: &[f64]) {
+        let mark = self.points_mark(values.len());
+        let copy = copied(&values);
+        if let Some(n) = mark {
+            match copy {
+                Ok(v) => {
+                    if n < self.flat.marks.len() {
+                        self.flat.marks[n].z = v;
+                    }
+                }
+                Err(e) => self.failed(e),
+            }
+        }
+    }
+
+    pub fn sizes(&mut self, sizes: &[f64]) {
+        let mark = self.points_mark(sizes.len());
+        let copy = copied(&sizes);
+        if let Some(n) = mark {
+            match copy {
+                Ok(v) => {
+                    if n < self.flat.marks.len() {
+                        self.flat.marks[n].u = v;
+                    }
+                }
+                Err(e) => self.failed(e),
+            }
+        }
+    }
+
+    pub fn color(&mut self, color: Rgba) {
+        self.flat.color(color);
+    }
+
+    pub fn fade(&mut self, weight: f64) {
+        self.flat.fade(weight);
+    }
+
+    pub fn width(&mut self, points: f64) {
+        self.flat.width(points);
+    }
+
+    pub fn dash(&mut self, pattern: Pattern) {
+        self.flat.dash(pattern);
+    }
+
+    pub fn marker(&mut self, marker: Marker) {
+        self.flat.marker(marker);
+    }
+
+    pub fn size(&mut self, points: f64) {
+        self.flat.size(points);
+    }
+
+    pub fn hollow(&mut self) {
+        self.flat.hollow();
+    }
+
+    pub fn map(&mut self, map: Map) {
+        self.flat.map(map);
+    }
+
+    pub fn map_range(&mut self, low: f64, high: f64) {
+        self.flat.map_range(low, high);
+    }
+
+    pub fn map_reversed(&mut self) {
+        self.flat.map_reversed();
+    }
+}

@@ -1,0 +1,151 @@
+// failure ITEM INPUT_TYPES ROWS ZERO_BASED_INDEX REASON
+// Print only after validating the diagnostic tag and the complete stream.
+mod streams;
+use streams::argument;
+use streams::Row;
+use streams::Types;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+
+fn fault_class(name: &[u8]) -> bool {
+    equal(&name,b"bounds") || equal(&name,b"overflow") || equal(&name,b"div_zero")
+        || equal(&name,b"shift") || equal(&name,b"unreachable") || equal(&name,b"variant")
+}
+
+fn check_class(name: &[u8]) -> bool {
+    equal(&name,b"precondition") || equal(&name,b"postcondition") || equal(&name,b"refinement")
+        || equal(&name,b"invariant_entry") || equal(&name,b"invariant_preserved")
+        || equal(&name,b"assert") || equal(&name,b"lemma") || equal(&name,b"termination")
+        || equal(&name,b"example")
+}
+
+fn check_ordinal(s: &[u8]) -> Option<()> {
+    let n = canonical_u64(&s)?;
+    if n == 0 || n > 4294967295 { return None; }
+    Some(())
+}
+
+// A nested fault can belong to a different function. Keep the emitter's
+// complete item#sSITE.CLASS.ORDINAL, rejecting malformed tags and numbers.
+fn identity(s: &[u8], fault: bool) -> Option<()> {
+    let hash = find(&s,b"#",0);
+    if hash == s.len() || !streams::named(&s[0..hash]) { return None; }
+    let site = hash+1;
+    let first = find(&s,b".",site);
+    if first == s.len() || site == first { return None; }
+    if s[site] == 115 {
+        let n = canonical_u64(&s[site+1..first])?;
+        if n > 4294967295 { return None; }
+    } else if fault || !equal(&s[site..first],b"d") { return None; }
+    let second = find(&s,b".",first+1);
+    if second == s.len() { return None; }
+    if fault {
+        if !equal(&s[second+1..s.len()],b"1") || !fault_class(&s[first+1..second]) { return None; }
+        return Some(());
+    }
+    if !check_class(&s[first+1..second]) { return None; }
+    check_ordinal(&s[second+1..s.len()])
+}
+
+fn reason(tag: &[u8]) -> Option<()> {
+    if starts_with(&tag,b"fault_") { return identity(&tag[6..tag.len()],true); }
+    if starts_with(&tag,b"check_") { return identity(&tag[6..tag.len()],false); }
+    if starts_with(&tag,b"unknown_") { return check_ordinal(&tag[8..tag.len()]); }
+    if equal(&tag,b"precondition") || equal(&tag,b"trap") || equal(&tag,b"check")
+        || equal(&tag,b"steps") || equal(&tag,b"depth") || equal(&tag,b"undecided") { return Some(()); }
+    None
+}
+
+fn select(file: i64, t: &Types, index: usize, failed: &mut Row) -> Option<()> uses fs,alloc {
+    let mut rows = streams::stream(file);
+    let mut other = streams::row();
+    for i in 0usize..65537 {
+        if i == index {
+            if !streams::read_input(&mut rows,&mut failed,&t)? { return None; }
+        } else if !streams::read_input(&mut rows,&mut other,&t)? {
+            if i > index { return Some(()); }
+            return None;
+        }
+    }
+    None
+}
+
+fn display(item: &[u8], t: &Types, failed: &Row, index: &[u8], tag: &[u8]) uses io {
+    if equal(&tag,b"precondition") {
+        eprint_bytes(b"input row ");
+        eprint_bytes(&index);
+        eprint_bytes(b" violates the precondition of ");
+        eprint_bytes(&item);
+    } else if equal(&tag,b"trap") {
+        eprint_bytes(b"evaluate: checked call failed for ");
+        eprint_bytes(&item);
+        eprint_bytes(b" at input row ");
+        eprint_bytes(&index);
+    } else {
+        eprint_bytes(&item);
+        eprint_bytes(b" failed at input [");
+        let mut start = 0usize;
+        for i in 0usize..t.n {
+            if i > 0 { eprint_bytes(b", "); }
+            if t.codes[i] == streams::BOOLEAN {
+                if failed.data[start] == 49 { eprint_bytes(b"true"); }
+                else { eprint_bytes(b"false"); }
+            } else { eprint_bytes(&failed.data[start..failed.ends[i]]); }
+            start = failed.ends[i];
+        }
+        eprint_bytes(b"]: ");
+        if equal(&tag,b"check") {
+            eprint_bytes(b"a runtime check does not hold");
+        } else if equal(&tag,b"undecided") {
+            eprint_bytes(b"cannot decide a runtime check within the specification limits");
+        } else if starts_with(&tag,b"unknown_") {
+            eprint_bytes(b"cannot decide ");
+            eprint_bytes(&item);
+            eprint_bytes(b"#entry.precondition.");
+            eprint_bytes(&tag[8..tag.len()]);
+        } else if starts_with(&tag,b"check_") {
+            eprint_bytes(&tag[6..tag.len()]);
+            eprint_bytes(b" does not hold");
+        } else if starts_with(&tag,b"fault_") {
+            eprint_bytes(b"fault ");
+            eprint_bytes(&tag[6..tag.len()]);
+        } else {
+            if equal(&tag,b"steps") { eprint_bytes(b"resource limit: more than 10000000 execution steps"); }
+            else { eprint_bytes(b"resource limit: call depth above 2000"); }
+            eprint_bytes(b". Restrict the inputs with --bounds or --inputs");
+        }
+    }
+    eprint_bytes(b"\n");
+}
+
+fn run() -> Option<()> uses io,env,fs,alloc {
+    let mut tail = [0u8;1];
+    if os_arg(6,&mut tail) != -2 { return None; }
+    let item = argument(1)?;
+    let names = argument(2)?;
+    let path = argument(3)?;
+    let index = argument(4)?;
+    let tag = argument(5)?;
+    let n = canonical_u64(&index)?;
+    if n >= 65536 || !streams::named(&item) { return None; }
+    reason(&tag)?;
+    let mut t = Types { n:0, codes:[0usize;256] };
+    streams::types(&names,&mut t)?;
+    let mut failed = streams::row();
+    let file = os_open(&path,path.len(),0);
+    if file < 0 { return None; }
+    let chosen = select(file,&t,n as usize,&mut failed);
+    if os_close(file) < 0 { return None; }
+    chosen?;
+    display(&item,&t,&failed,&index,&tag);
+    Some(())
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() {
+        Some(_) => 1,
+        None => { eprint_bytes(b"learn: invalid evaluation failure or input rows\n"); 2 },
+    }
+}

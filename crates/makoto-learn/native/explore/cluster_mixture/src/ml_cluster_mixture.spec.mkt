@@ -1,0 +1,89 @@
+use ml_cluster::Clusters;
+use ml_cluster_normal::{Covariance, Mixture};
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Mixtures of normal distributions, fitted by expectation and maximization (EM).
+///
+/// **Expectation:** the share of component `k` in row `i` is `w[k] N(x[i]; m[k], S[k])` divided by
+/// the sum of this over the components.
+///
+/// **Maximization:** with `N[k]` the sum of the shares of component `k`, the weight is
+/// `N[k] / rows`, the mean is that of the rows with the shares as weights, and the covariance is
+/// that of the rows about the mean with the same weights. The other forms average it: `Tied` over
+/// the components, `Diagonal` leaves out what is not on the diagonal, and `Spherical` averages the
+/// diagonal.
+///
+/// **Regularization:** maximum likelihood is unbounded when a component can settle on rows in a
+/// plane or at one point. `ridge` prevents this. With `v[j]` the variance of column `j` of all rows,
+/// with the divisor `rows`, `ridge * v[j] * rows / count` is added to the diagonal of the scatter
+/// of every component before the division by `N[k]`. For a component of average weight that adds
+/// `ridge * v[j]` to its variances. `Tied` adds `ridge * v[j]` once.
+///
+/// This maximizes `log likelihood - penalty`, the **objective**, where the penalty is that of
+/// `ml_cluster_normal::prepared` with these numbers as `prior`. No step lowers the objective, except
+/// for rounding. The log likelihood itself can fall when a component leaves a narrow place, by
+/// no more than the penalty falls. With the ridge 0 both are the same.
+///
+/// A component whose shares add up to less than 2^-400 has lost its rows. Its weight becomes 0
+/// and it keeps its mean and covariance.
+
+#[derive(Copy)]
+pub struct Plan {
+    /// The number of components.
+    pub count: usize,
+    pub form: Covariance,
+    /// How many times to start anew. The runs draw from the generator in turn.
+    pub runs: usize,
+    /// The most steps in a run.
+    pub steps: usize,
+    /// A run has converged when a step raises the objective by at most this for each row.
+    pub tolerance: f64,
+    pub ridge: f64,
+}
+
+/// 5 runs of at most 500 steps, with the tolerance 1e-6 and the ridge 1e-6.
+pub fn usual(count: usize, form: Covariance) -> Plan;
+
+pub struct Fit {
+    pub mixture: Mixture,
+    /// The rows by their largest shares.
+    pub clusters: Clusters,
+    /// The share of each component in each row, a column for each component.
+    pub shares: Matrix,
+    /// The log likelihood and the objective at the start and after each step. The last ones are
+    /// those of `mixture`.
+    pub log_likelihoods: Vec<f64>,
+    pub objectives: Vec<f64>,
+    pub iterations: usize,
+    /// False when the steps ran out.
+    pub converged: bool,
+    /// The number of free parameters, and the two criteria from it and the log likelihood.
+    pub parameters: usize,
+    pub bic: f64,
+    pub aic: f64,
+    /// The number of the run that this is, from 0, and the objective that every run reached.
+    pub run: usize,
+    pub finals: Vec<f64>,
+}
+
+/// The run with the largest objective, the first one among equal ones.
+///
+/// Each run begins with the clusters of one run of k-means, of at most 300 steps from
+/// `ml_cluster_seeds::seeds` with the usual number of trials, and with every row wholly in its
+/// cluster. Except for `Spherical`, k-means works on columns divided by their standard deviations,
+/// so that units do not matter. Components are numbered as these clusters.
+///
+/// `Error::Domain` for no components or more than there are rows, for no runs, for a tolerance or
+/// a ridge that is negative or NaN, for numbers that are not finite or above 1e150, for a constant
+/// column (`Spherical` only needs one that is not), and when a covariance matrix becomes singular, which
+/// can happen with a ridge below about `max(rows, columns) 2^-52`. A full matrix counts as singular
+/// when, on a diagonal of ones, what is left of a column beside the others is at most that number.
+pub fn fit(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Fit, Error>
+    uses alloc;
+
+/// One run from a given mixture. `plan.count` and `plan.form` must be those of the mixture, and
+/// `plan.runs` is not used.
+pub fn fit_from(points: &Matrix, start: &Mixture, plan: Plan) -> Result<Fit, Error>
+    uses alloc;

@@ -1,0 +1,399 @@
+; The programs of the Rust behavior tests at revision 48cecfbf
+; in the notation of toolchain/validate/val_asm.mkt. check.sh compiles each one
+; in both modes and compares the status and output with the values of those
+; tests. A base's comment names its test. Every span is the dummy span, so a
+; fault prints <generated> where the tests print their fixed span.
+
+; console_bytes_including_limits_nul_and_non_utf8
+base console
+(package cgen_fixture)
+(fn main::main () () (uses Io)
+    (do
+        (call _ print_int (-9223372036854775808i64)) (call _ println ())
+        (call _ print_int (-1i64)) (call _ println ())
+        (call _ print_int (0i64)) (call _ println ())
+        (call _ print_int (9223372036854775807i64)) (call _ println ())
+        (call _ print_uint (0u64)) (call _ println ())
+        (call _ print_uint (1u64)) (call _ println ())
+        (call _ print_uint (18446744073709551615u64)) (call _ println ())
+        (call _ print_bool (false))
+        (call _ print_bool (true))
+        (call _ print_str (""))
+        (call _ print_str ("\x007\"\\%\x0d\xc3\xa9\xff\x009"))
+        (return)))
+(entry main::main)
+end
+
+; console_output_pairs_keep_exact_bytes_and_explicit_flushes
+base console_pairs
+(package cgen_fixture)
+(fn main::main () () (uses Io)
+    (do
+        (call _ print_uint (18446744073709551615u64)) (call _ print_str ("\x00"))
+        (call _ print_uint (18446744073709551615u64)) (call _ print_str ("\xff"))
+        (call _ print_uint (18446744073709551615u64)) (call _ print_str ("\n"))
+        (call _ print_int (-9223372036854775808i64)) (call _ println ())
+        (call _ println ())
+        (call _ print_uint (7u64)) (call _ print_str (".."))
+        (call _ print_bool (false)) (call _ print_str ("\x00\xff"))
+        (call _ print_bool (true)) (call _ println ())
+        (call _ print_str ("a\x00")) (call _ print_str ("\xff"))
+        (call _ print_bool (false)) (call _ print_str ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+        (call _ println ())
+        (return)))
+(entry main::main)
+end
+
+; aggregate_copies_slice_forwarding_and_nested_field_writeback
+base nested_aggregates
+(package cgen_fixture)
+(struct main::Inner copy (bytes (Array u8 2)))
+(struct main::Marker copy)
+(struct main::Outer copy (inner main::Inner) (empty (Array u8 0)) (marker main::Marker))
+(fn main::write_first ((data &mut (Slice u8))) usize (temp t0 usize) (temp t1 bool) (temp t2 usize)
+    (do
+        (let t0 (len data)) (let t1 (== t0 0usize)) (if t1 ((return t0)) ())
+        (check t2 0usize data) (store (data [t2]) 252u8) (return t0)))
+(fn main::forward ((data &mut (Slice u8))) usize (temp t0 usize)
+    (do (call t0 main::write_first ((&mut data))) (return t0)))
+(fn main::main () u8
+    (temp t0 (Array u8 2)) (temp t1 main::Inner) (temp t2 (Array u8 0)) (temp t3 main::Marker)
+    (mut left main::Outer) (temp right main::Outer) (temp t4 bool) (temp t5 usize) (temp t6 bool)
+    (temp t7 usize) (temp t8 bool) (temp t9 bool) (temp t10 bool)
+    (temp a0 usize) (temp a1 u8) (temp a2 bool) (temp b0 usize) (temp b1 u8) (temp b2 bool)
+    (temp c0 usize) (temp c1 u8) (temp c2 bool) (temp d0 usize) (temp d1 u8) (temp d2 bool)
+    (do
+        (let t0 (array 1u8 3u8))
+        (let t1 (struct main::Inner t0))
+        (let t2 (repeat 57u8 0))
+        (let t3 (struct main::Marker))
+        (let left (struct main::Outer t1 t2 t3))
+        (let right left)
+        (let t4 (== left right)) (if t4 () ((unreachable)))
+        (call t5 main::forward ((&mut left .1)))
+        (let t6 (== t5 0usize)) (if t6 () ((unreachable)))
+        (call t7 main::forward ((&mut left .0 .0)))
+        (let t8 (== t7 2usize)) (if t8 () ((unreachable)))
+        (let t9 (!= left right))
+        (let t10 (== t9 true)) (if t10 () ((unreachable)))
+        (check a0 0usize (left .0 .0)) (let a1 (load (left .0 .0 [a0]))) (let a2 (== a1 252u8)) (if a2 () ((unreachable)))
+        (check b0 0usize (right .0 .0)) (let b1 (load (right .0 .0 [b0]))) (let b2 (== b1 1u8)) (if b2 () ((unreachable)))
+        (check c0 1usize (left .0 .0)) (let c1 (load (left .0 .0 [c0]))) (let c2 (== c1 3u8)) (if c2 () ((unreachable)))
+        (check d0 1usize (right .0 .0)) (let d1 (load (right .0 .0 [d0]))) (let d2 (== d1 3u8)) (if d2 () ((unreachable)))
+        (return 255u8)))
+(entry main::main)
+end
+
+; direct_recursion
+base recursion
+(package cgen_fixture)
+(fn main::factorial ((n u8)) u8 (decreases (lift n))
+    (temp t0 bool) (temp t1 u8) (temp t2 u8) (temp t3 u8)
+    (do
+        (let t0 (== n 0u8)) (if t0 ((return 1u8)) ())
+        (let t1 (- n 1u8)) (call t2 main::factorial (t1)) (let t3 (* n t2)) (return t3)))
+(fn main::main () u8 (temp t0 u8) (do (call t0 main::factorial (5u8)) (return t0)))
+(entry main::main)
+end
+
+; loop_heads_and_nested_switch_payloads
+base patterns
+(package cgen_fixture)
+(enum main::Color Blue Red)
+(fn main::main () u8
+    (mut counter u8) (temp t0 bool) (temp t1 u8) (temp t2 ()) (temp t3 ()) (temp t4 bool) (temp t5 bool) (temp t6 bool)
+    (temp red main::Color) (temp one (Option main::Color)) (temp no (Option main::Color)) (temp same (Option main::Color))
+    (temp t7 bool) (temp t8 bool) (temp t9 bool) (var color main::Color)
+    (do
+        (let counter 4u8)
+        (while ((let t0 (> counter 0u8))) t0 () ((lift counter))
+            (let t1 (- counter 1u8)) (store counter t1))
+        (let t2 ()) (let t3 ()) (let t4 (== t2 t3)) (if t4 () ((unreachable)))
+        (let t5 false) (switch t5 (true (unreachable)) (false))
+        (let t6 true) (switch t6 (true) (false (unreachable)))
+        (let red (variant main::Color 1))
+        (let one (some red))
+        (let no none)
+        (let same none)
+        (let t7 (== no same)) (if t7 () ((unreachable)))
+        (let t8 (!= no one)) (let t9 (== t8 true)) (if t9 () ((unreachable)))
+        (switch one
+            ((some color)
+                (switch color
+                    ((v 0) (unreachable))
+                    ((v 1) (switch counter (0 (return 1u8)) (_ (unreachable))))))
+            (none (unreachable)))))
+(entry main::main)
+end
+
+; constant_subscripts_keep_out_of_range_and_empty_array_behavior and
+; checked_fault_ids_order_locations_and_statuses. The index faults before any
+; effect of the value that is stored.
+base bounds_0
+(package cgen_fixture)
+(fn main::main () u8 (uses Io) (mut a (Array u8 0)) (temp t0 usize) (temp t1 u8)
+    (do
+        (call _ print_str ("before"))
+        (let a (repeat 0u8 0))
+        (check t0 18446744073709551615usize a)
+        (call _ print_str ("after"))
+        (store (a [t0]) 7u8)
+        (let t1 (load (a [t0])))
+        (return t1)))
+(entry main::main)
+end
+base bounds_7
+(package cgen_fixture)
+(fn main::main () u8 (uses Io) (mut a (Array u8 7)) (temp t0 usize) (temp t1 u8)
+    (do
+        (call _ print_str ("before"))
+        (let a (repeat 0u8 7))
+        (check t0 18446744073709551615usize a)
+        (call _ print_str ("after"))
+        (store (a [t0]) 7u8)
+        (let t1 (load (a [t0])))
+        (return t1)))
+(entry main::main)
+end
+
+; checked_index_read_as_a_value_keeps_its_binding
+base index_value
+(package cgen_fixture)
+(fn main::main () u8 (uses Io) (mut a (Array u8 7)) (temp t0 usize) (temp t1 u8)
+    (do
+        (call _ print_str ("before"))
+        (let a (repeat 0u8 7))
+        (check t0 1usize a)
+        (call _ print_str ("after"))
+        (store (a [t0]) 7u8)
+        (let t1 (cast% t0 u8))
+        (return t1)))
+(entry main::main)
+end
+base index_value_fault
+(package cgen_fixture)
+(fn main::main () u8 (uses Io) (mut a (Array u8 7)) (temp t0 usize) (temp t1 u8)
+    (do
+        (call _ print_str ("before"))
+        (let a (repeat 0u8 7))
+        (check t0 7usize a)
+        (call _ print_str ("after"))
+        (store (a [t0]) 7u8)
+        (let t1 (cast% t0 u8))
+        (return t1)))
+(entry main::main)
+end
+
+; single_use_scalar_call_results_keep_their_snapshot_and_fault_site
+base call_results
+(package cgen_fixture)
+(fn main::bump ((x &mut u8)) u8 (temp t0 u8) (temp t1 u8)
+    (do (let t0 (load x)) (let t1 (+ t0 1u8)) (store x t1) (return t0)))
+(fn main::main () u8
+    (mut counter u8) (temp first u8) (temp saved u8) (temp twice u8) (temp second u8) (temp extra u8) (temp third u8)
+    (temp t0 bool) (temp last u8) (temp t1 bool) (temp t2 bool)
+    (do
+        (let counter 41u8)
+        (call first main::bump ((&mut counter))) (let saved first)
+        (call twice main::bump ((&mut counter))) (let second twice)
+        (if true ((let extra twice)) ())
+        (call third main::bump ((&mut counter)))
+        (let t0 (== counter 44u8)) (if t0 () ((unreachable)))
+        (let last third)
+        (let t1 (== last 43u8)) (if t1 () ((unreachable)))
+        (let t2 (== second 42u8)) (if t2 () ((unreachable)))
+        (return saved)))
+(entry main::main)
+end
+base call_results_fault
+(package cgen_fixture)
+(fn main::bump ((x &mut u8)) u8 (temp t0 u8) (temp t1 u8)
+    (do (let t0 (load x)) (let t1 (+ t0 1u8)) (store x t1) (return t0)))
+(fn main::main () u8 (mut counter u8) (temp first u8)
+    (do (let counter 255u8) (call first main::bump ((&mut counter))) (return first)))
+(entry main::main)
+end
+
+; masked_and_reduced_subscripts_keep_the_saved_value_and_faults
+base mask_index
+(package cgen_fixture)
+(fn main::main () u8 (temp a (Array u8 2)) (mut i usize) (temp t0 usize) (temp t1 usize) (temp t2 u8)
+    (do
+        (let a (array 19u8 73u8)) (let i 18446744073709551615usize) (let t0 (& i 1usize))
+        (check t1 t0 a) (store i 0usize) (let t2 (load (a [t1]))) (return t2)))
+(entry main::main)
+end
+base rem_index
+(package cgen_fixture)
+(fn main::main () u8 (temp a (Array u8 2)) (mut i usize) (temp t0 usize) (temp t1 usize) (temp t2 u8)
+    (do
+        (let a (array 19u8 73u8)) (let i 18446744073709551615usize) (let t0 (% i 2usize))
+        (check t1 t0 a) (store i 0usize) (let t2 (load (a [t1]))) (return t2)))
+(entry main::main)
+end
+base rem_index_fault
+(package cgen_fixture)
+(fn main::main () u8 (temp a (Array u8 2)) (mut i usize) (temp t0 usize) (temp t1 usize) (temp t2 u8)
+    (do
+        (let a (array 19u8 73u8)) (let i 18446744073709551615usize) (let t0 (% i 0usize))
+        (check t1 t0 a) (store i 0usize) (let t2 (load (a [t1]))) (return t2)))
+(entry main::main)
+end
+
+; checked_literal_subscripts_follow_only_immutable_aliases
+base alias_index
+(package cgen_fixture)
+(fn main::main () u8 (temp a (Array u8 2)) (var i usize) (temp t0 usize) (temp t1 usize) (temp t2 u8)
+    (do (let a (array 19u8 73u8)) (let i 1usize) (let t0 i) (check t1 t0 a) (let t2 (load (a [t1]))) (return t2)))
+(entry main::main)
+end
+base alias_index_mutable
+(package cgen_fixture)
+(fn main::main () u8 (temp a (Array u8 2)) (mut i usize) (temp t0 usize) (temp t1 usize) (temp t2 u8)
+    (do (let a (array 19u8 73u8)) (let i 1usize) (let t0 i) (store i 2usize) (check t1 t0 a) (let t2 (load (a [t1]))) (return t2)))
+(entry main::main)
+end
+base alias_index_fault
+(package cgen_fixture)
+(fn main::main () u8 (temp a (Array u8 2)) (mut i usize) (temp t0 usize) (temp t1 usize) (temp t2 u8)
+    (do (let a (array 19u8 73u8)) (let i 2usize) (let t0 i) (store i 2usize) (check t1 t0 a) (let t2 (load (a [t1]))) (return t2)))
+(entry main::main)
+end
+
+; grouped_local_declarations_preserve_unused_assignments_and_checked_fault_sites
+base grouped_locals
+(package cgen_fixture)
+(fn main::main () u8
+    (temp a0 u8) (temp a1 u8) (temp a2 u8) (temp a3 u8) (temp a4 u8) (temp a5 u8) (temp a6 u8) (temp a7 u8) (temp a8 u8)
+    (temp a9 u8) (temp a10 u8) (temp a11 u8) (temp a12 u8) (temp a13 u8) (temp a14 u8) (temp a15 u8) (temp a16 u8)
+    (temp wide u32) (temp sum u8)
+    (do
+        (let a0 0u8) (let a1 1u8) (let a2 2u8) (let a3 3u8) (let a4 4u8) (let a5 5u8) (let a6 6u8) (let a7 7u8) (let a8 8u8)
+        (let a9 9u8) (let a10 10u8) (let a11 11u8) (let a12 12u8) (let a13 13u8) (let a14 14u8) (let a15 15u8) (let a16 16u8)
+        (let wide 0u32) (let sum (+ 255u8 1u8)) (return 7u8)))
+(entry main::main)
+end
+
+; checked_fault_ids_order_locations_and_statuses
+base fault_add
+(package cgen_fixture)
+(fn main::main () () (temp t0 u8) (do (let t0 (+ 255u8 1u8)) (return)))
+(entry main::main)
+end
+base fault_div
+(package cgen_fixture)
+(fn main::main () () (temp t0 u8) (do (let t0 (/ 1u8 0u8)) (return)))
+(entry main::main)
+end
+base fault_rem
+(package cgen_fixture)
+(fn main::main () () (temp t0 i64) (do (let t0 (% -9223372036854775808i64 -1i64)) (return)))
+(entry main::main)
+end
+base fault_shift
+(package cgen_fixture)
+(fn main::main () () (temp t0 u8) (do (let t0 (<< 255u8 8u32)) (return)))
+(entry main::main)
+end
+base fault_shift_loss
+(package cgen_fixture)
+(fn main::main () () (temp t0 u8) (do (let t0 (<< 255u8 1u32)) (return)))
+(entry main::main)
+end
+base fault_unreachable
+(package cgen_fixture)
+(fn main::main () () (do (unreachable)))
+(entry main::main)
+end
+
+; checked_fault_writer_is_shared_and_emitted_only_when_used
+base no_fault
+(package cgen_fixture)
+(fn main::main () () (do (return)))
+(entry main::main)
+end
+base two_faults
+(package cgen_fixture)
+(fn main::main () () (temp t0 u8) (temp t1 u8) (do (let t0 (/ 1u8 0u8)) (let t1 (+ 255u8 1u8)) (return)))
+(entry main::main)
+end
+
+; non_copy_argument_and_result_reference_writeback
+base move_writeback
+(package cgen_fixture)
+(struct main::Owned (value u8))
+(fn main::replace ((target &mut main::Owned) (next main::Owned)) main::Owned (temp t0 u8) (temp t1 main::Owned)
+    (do (let t0 (load (target .0))) (let t1 (struct main::Owned t0)) (store target (move next)) (return (move t1))))
+(fn main::main () u8 (mut current main::Owned) (temp next main::Owned) (temp previous main::Owned) (temp t0 u8) (temp t1 bool) (temp t2 u8)
+    (do
+        (let current (struct main::Owned 13u8))
+        (let next (struct main::Owned 55u8))
+        (call previous main::replace ((&mut current) (move next)))
+        (let t0 (load (previous .0))) (let t1 (== t0 13u8)) (if t1 () ((unreachable)))
+        (let t2 (load (current .0)))
+        (return t2)))
+(entry main::main)
+end
+
+; empty_slice_has_a_defined_off_domain_access_path. The sentinel has one byte, and
+; a u64 element exposes a wrong pointer cast.
+base empty_slice
+(package cgen_fixture)
+(fn main::write ((data &mut (Slice u64))) u8 (temp t0 usize) (temp t1 u64) (temp t2 u8)
+    (do (check t0 0usize data) (store (data [t0]) 123456u64) (let t1 (load (data [t0]))) (let t2 (cast% t1 u8)) (return t2)))
+(fn main::main () u8 (mut empty (Array u64 0)) (temp t0 u8)
+    (do (let empty (array)) (call t0 main::write ((&mut empty))) (return t0)))
+(entry main::main)
+end
+
+; erased_ghost_parameter_and_shared_refinement_weakening
+base ghost_parameter
+(package cgen_fixture)
+(refine main::Positive u8 (> (lift self) 0))
+(fn main::read ((description ghost int) (number & u8) (addend u8)) u8 (temp t0 u8)
+    (do (let t0 (+ number addend)) (return t0)))
+(fn main::main () u8 (temp positive main::Positive) (temp plain u8) (temp t0 bool) (temp t1 u8)
+    (do
+        (let positive (coerce 37u8))
+        (let plain (coerce positive))
+        (let t0 (== plain 37u8)) (if t0 () ((unreachable)))
+        (call t1 main::read ((& positive) 5u8) 1500000000000000000000000)
+        (return t1)))
+(entry main::main)
+end
+
+; self_assignment_and_self_comparisons_compile_with_warnings_as_errors
+base self_assignment
+(package cgen_fixture)
+(fn main::main () u8 (mut n u8)
+    (temp t0 bool) (temp t1 bool) (temp t2 bool) (temp t3 bool) (temp t4 bool) (temp t5 bool) (temp t6 bool)
+    (do
+        (let n 103u8) (store n n)
+        (let t0 (== n n)) (if t0 () ((unreachable)))
+        (let t1 (< n n)) (let t2 (== t1 false)) (if t2 () ((unreachable)))
+        (let t3 (<= n n)) (let t4 (== t3 true)) (if t4 () ((unreachable)))
+        (let t5 (!= n n)) (let t6 (== t5 false)) (if t6 () ((unreachable)))
+        (return n)))
+(entry main::main)
+end
+
+; return_from_loop_head_exits_function_before_the_test
+base loop_head_return
+(package cgen_fixture)
+(fn main::main () u8 (mut n u8) (temp done bool) (temp more bool)
+    (do
+        (let n 1u8)
+        (while ((let done (== n 0u8)) (let more (not done)) (if done ((return 87u8)) ())) more () ((lift n))
+            (store n 0u8))
+        (return 64u8)))
+(entry main::main)
+end
+
+; one_element_array_faults_before_rhs_console_output
+base bounds_first
+(package cgen_fixture)
+(fn main::main () () (uses Io) (mut a (Array u8 1)) (temp t0 usize)
+    (do
+        (let a (array 0u8)) (check t0 1usize a) (call _ print_bool (true)) (store (a [t0]) 0u8) (return)))
+(entry main::main)
+end

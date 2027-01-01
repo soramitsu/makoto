@@ -1,0 +1,190 @@
+use ml_date_moment::{Moment, clocked};
+use ml_date_scan::Detail;
+use ml_error::Error;
+
+/// Dates and times from texts.
+///
+/// The order of day, month and year is the one thing that a text such as `03/04/2024` does not
+/// tell. It is a parameter here, and `reading` says which orders a text allows. All else is seen
+/// in the text itself:
+///
+/// - year first: `2024-03-31`, `2024/3/31`, `2024.03.31`, `20240331`, `2024-Mar-31`, `24-03-31`,
+///   and of ISO 8601 also the week `2024-W13-7` or `2024W137` and the day of the year `2024-091`.
+///   A year with a sign may have up to ten digits: `-0044-03-15`
+/// - day first: `31.3.2024`, `31/03/24`, `31-03-2024`, `31 March 2024`, `31-Mar-24`, `31Mar2024`
+/// - month first: `3/31/2024`, `3/31/24`, `March 31, 2024`, `Mar 31 2024`
+/// - less than a day, for its first day: `2024-03`, `2024-W13`, `2024-Q1` with the year first, and
+///   `03/2024`, `Mar 2024`, `Q1 2024` in both other orders
+///
+/// The separators `-`, `/` and `.` are read alike, but one date has the same one twice. Months may
+/// be named in English. A day of the week may stand in front, `Sun, 31 Mar 2024`, and has to be
+/// the right one. A year alone is no date, and neither are two digits behind the name of a month.
+///
+/// A time follows a `T`, spaces, or a comma and spaces, in the forms of `ml_date_clock::clock_at`:
+/// `18:30`, `18:30:05.25`, `6:30 PM`, `T1830`, each also with an offset from UTC such as `Z`,
+/// `+02:00` or `-0500`. `24:00` is midnight at the end of the day. A second 60 is refused, since
+/// leap seconds are not counted here. A time may also stand alone.
+
+/// The order in which the parts of a date stand.
+#[derive(Copy)]
+pub enum Order {
+    YearFirst,
+    DayFirst,
+    MonthFirst,
+    /// A time of day alone.
+    ClockOnly,
+}
+
+/// What a text says in each order.
+#[derive(Copy)]
+pub struct Reading {
+    /// Whether the text has the form of a date or time. If not, `next` is the position of the
+    /// first byte that does not fit, or of the part that holds it. After a number with too few or
+    /// too many digits it is the position behind the number.
+    pub found: bool,
+    /// The orders in which there is such a day and time: the sum of `bit` for each.
+    pub orders: u8,
+    /// The number of the day in each order, to be read when `orders` has it.
+    pub year_first: i64,
+    pub day_first: i64,
+    pub month_first: i64,
+    /// How exact the date is.
+    pub detail: Detail,
+    /// Whether the year has two digits.
+    pub short: bool,
+    /// Whether there is a time of day, and the billionths of a second since midnight, to be read
+    /// when `orders` is not 0. 24:00 gives a whole day.
+    pub clock: bool,
+    pub nano: i64,
+    /// How many digits the fraction of a second has.
+    pub digits: usize,
+    /// Whether the time has an offset, and the seconds by which its clock is ahead of UTC.
+    pub zoned: bool,
+    pub offset: i64,
+    pub next: usize,
+}
+
+/// The bit that stands for an order: 1, 2, 4 and 8 in the order of `Order`.
+pub fn bit(o: Order) -> u8
+    ensures result == 1 || result == 2 || result == 4 || result == 8;
+
+example bit(Order::DayFirst) == 2;
+example bit(Order::DayFirst) != 0;
+
+/// The first of the hundred years that two digits stand for unless a caller says otherwise: `69`
+/// is 1969 and `68` is 2068.
+pub const CENTURY: i32 = 1969;
+
+/// Read a whole text, apart from spaces at its ends. `century` is the first of the hundred years
+/// that two digits stand for, from -9999 to 9999.
+pub fn reading(s: &[u8], century: i32) -> Reading
+    ensures s.len() == 0 ==> !result.found
+    ensures result.orders <= 15
+    ensures !result.found ==> result.orders == 0;
+
+example reading([49, 58, 48, 50], 1969) == Reading {
+    found: true,
+    orders: 8,
+    year_first: 0,
+    day_first: 0,
+    month_first: 0,
+    detail: Detail::Nothing,
+    short: false,
+    clock: true,
+    nano: 3720000000000,
+    digits: 0,
+    zoned: false,
+    offset: 0,
+    next: 4,
+};
+example reading([], 1969) != Reading {
+    found: true,
+    orders: 8,
+    year_first: 0,
+    day_first: 0,
+    month_first: 0,
+    detail: Detail::Nothing,
+    short: false,
+    clock: true,
+    nano: 0,
+    digits: 0,
+    zoned: false,
+    offset: 0,
+    next: 0,
+};
+
+/// The moment that a reading gives in an order. A time with an offset is converted to UTC, unless
+/// `local` asks for what the clock showed. A date without a time is its midnight, and a time alone
+/// is on day 0. `None` when the reading does not have the order, or when the day in UTC is beyond
+/// the calendar.
+pub fn moment_in(r: Reading, o: Order, local: bool) -> Option<Moment>
+    ensures match result {
+        Some(m) => clocked(m),
+        None => true,
+    }
+    ensures !r.found ==> result == None;
+
+example moment_in(
+    Reading {
+        found: true,
+        orders: 1,
+        year_first: 7,
+        day_first: 0,
+        month_first: 0,
+        detail: Detail::Day,
+        short: false,
+        clock: true,
+        nano: 5000000000,
+        digits: 0,
+        zoned: true,
+        offset: 6,
+        next: 0,
+    },
+    Order::YearFirst,
+    false,
+) == Some(Moment { day: 6, nano: 86399000000000 });
+example moment_in(
+    Reading {
+        found: false,
+        orders: 1,
+        year_first: 7,
+        day_first: 0,
+        month_first: 0,
+        detail: Detail::Day,
+        short: false,
+        clock: false,
+        nano: 0,
+        digits: 0,
+        zoned: false,
+        offset: 0,
+        next: 0,
+    },
+    Order::YearFirst,
+    false,
+) != Some(Moment { day: 7, nano: 0 });
+
+/// The moment that `s` names in an order, in UTC when it has an offset. `Error::Format` with the
+/// position of the first byte that does not fit, and `Error::Domain` for a text with the form of a
+/// date that names no day of the calendar, or not in this order.
+pub fn parse(s: &[u8], o: Order) -> Result<Moment, Error>
+    ensures match result {
+        Ok(m) => clocked(m),
+        Err(_) => true,
+    }
+    ensures s.len() == 0 ==> is_err(result);
+
+example parse([50, 48, 50, 52, 45, 48, 51, 45, 51, 49], Order::YearFirst) == Ok(
+    Moment { day: 19813, nano: 0 },
+);
+example parse([], Order::YearFirst) != Ok(Moment { day: 0, nano: 0 });
+
+/// `parse` with the year first, for texts by ISO 8601.
+pub fn parse_iso(s: &[u8]) -> Result<Moment, Error>
+    ensures match result {
+        Ok(m) => clocked(m),
+        Err(_) => true,
+    }
+    ensures s.len() == 0 ==> is_err(result);
+
+example parse_iso([50, 48, 50, 52, 45, 48, 51, 45, 51, 49]) == Ok(Moment { day: 19813, nano: 0 });
+example parse_iso([]) != Ok(Moment { day: 0, nano: 0 });

@@ -1,0 +1,296 @@
+use ml_buffer::Buffer;
+use ml_category::{Category, encode};
+use ml_table::{Values, boolean_column, category, fitted, integer_column, sealed, text_column};
+use ml_table_columns::copy;
+use ml_table_rows::copied_mask;
+use ml_texts::{append, none, picked, readable, span};
+use ml_vec::{copied, filled, push};
+
+/// The code of each present cell, and `usize::MAX` for a missing one.
+fn put_present(codes: &[u32], valid: &[bool], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < valid.len() && i < codes.len() && valid[i] {
+            out[i] = codes[i] as usize;
+        }
+    }
+}
+
+/// The texts that the codes stand for, with an empty one for a missing cell.
+fn spelled(k: &Category, valid: &[bool]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t) && t.spans.len() == valid.len(),
+        Err(_) => true,
+    }
+{
+    let mut at = filled(valid.len(), usize::MAX)?;
+    put_present(&k.codes, &valid, &mut at);
+    picked(&k.labels, &at)
+}
+
+pub fn to_text(c: &Column) -> Result<Column, Error> {
+    let d = spelled_out(&c)?;
+    fitted(d, c.valid.len())
+}
+
+fn spelled_out(c: &Column) -> Result<Column, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            let x = spelled(&k, &c.valid)?;
+            let name = copied(&c.name)?;
+            let valid = copied_mask(&c.valid)?;
+            Ok(text_column(name, x, valid))
+        }
+        Values::Text(_) => copy(&c),
+        _ => Err(Error::Domain),
+    }
+}
+
+/// `t` as a category with the name and the mask of `c`.
+fn encoded(c: &Column, t: &Texts) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => proper(d) && d.valid.len() == c.valid.len(),
+        Err(_) => true,
+    }
+{
+    let k = encode(&t, &c.valid)?;
+    let name = copied(&c.name)?;
+    let valid = copied_mask(&c.valid)?;
+    category(name, k, valid)
+}
+
+pub fn to_category(c: &Column) -> Result<Column, Error> {
+    match c.values {
+        Values::Text(x) => encoded(&c, &x),
+        Values::Category(k) => {
+            let x = spelled(&k, &c.valid)?;
+            encoded(&c, &x)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// Append all texts of `from`.
+fn append_all(out: &mut Texts, from: &Texts) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..from.spans.len() {
+        let at = span(&from, i);
+        append(&mut out, &from.bytes[at.start..at.end])?;
+    }
+    Ok(())
+}
+
+/// Number the first `count` codes: `place[codes[i]] = i`. The result is false when two of them
+/// are equal.
+fn put_order(codes: &[u32], count: usize, place: &mut [u32]) -> bool {
+    for i in 0..codes.len() {
+        if i >= count {
+            break;
+        }
+        let c: usize = codes[i] as usize;
+        if c < place.len() {
+            if place[c] != u32::MAX {
+                return false;
+            }
+            place[c] = i as% u32;
+        }
+    }
+    true
+}
+
+/// `out[i] = place[codes[from + i]]`.
+fn put_moved(codes: &[u32], from: usize, place: &[u32], out: &mut [u32]) {
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let j: usize = i +% from;
+        if j < codes.len() {
+            let c: usize = codes[j] as usize;
+            if c < place.len() {
+                out[i] = place[c];
+            }
+        }
+    }
+}
+
+/// For each label of `from` its position in `to`, or `u32::MAX`.
+fn places(from: &Texts, to: &Texts) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    if to.spans.len() >= 4294967295 {
+        return Err(Error::Limit);
+    }
+    // Both lists in one, so that equal texts get equal codes.
+    let mut all = none();
+    append_all(&mut all, &to)?;
+    append_all(&mut all, &from)?;
+    let valid = filled(all.spans.len(), true)?;
+    let k = encode(&all, &valid)?;
+    let mut place = filled(k.labels.spans.len(), u32::MAX)?;
+    let distinct = put_order(&k.codes, to.spans.len(), &mut place);
+    if !distinct {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(from.spans.len(), u32::MAX)?;
+    put_moved(&k.codes, to.spans.len(), &place, &mut out);
+    Ok(out)
+}
+
+/// Replace each present code by its place. The result is false when one has none.
+fn put_ranks(codes: &[u32], valid: &[bool], place: &[u32], out: &mut [u32]) -> bool {
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < codes.len() && i < valid.len() && valid[i] {
+            let c: usize = codes[i] as usize;
+            if c >= place.len() || place[c] == u32::MAX {
+                return false;
+            }
+            out[i] = place[c];
+        }
+    }
+    true
+}
+
+pub fn ordinal(c: &Column, labels: &Texts) -> Result<Column, Error> {
+    let own = to_category(&c)?;
+    let d = reranked(&own, &labels)?;
+    fitted(d, c.valid.len())
+}
+
+fn reranked(c: &Column, labels: &Texts) -> Result<Column, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            let place = places(&k.labels, &labels)?;
+            let mut new = filled(c.valid.len(), 0u32)?;
+            let known = put_ranks(&k.codes, &c.valid, &place, &mut new);
+            if !known {
+                return Err(Error::Domain);
+            }
+            let all = ml_vec::identity(labels.spans.len())?;
+            let list = picked(&labels, &all)?;
+            let name = copied(&c.name)?;
+            let valid = copied_mask(&c.valid)?;
+            category(name, Category { codes: new, labels: list }, valid)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+fn put_codes(codes: &[u32], valid: &[bool], out: &mut [i64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < codes.len() && i < valid.len() && valid[i] {
+            out[i] = codes[i] as i64;
+        }
+    }
+}
+
+pub fn codes(c: &Column) -> Result<Column, Error> {
+    let d = code_numbers(&c)?;
+    fitted(d, c.valid.len())
+}
+
+fn code_numbers(c: &Column) -> Result<Column, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            let mut x = filled(c.valid.len(), 0i64)?;
+            put_codes(&k.codes, &c.valid, &mut x);
+            let name = copied(&c.name)?;
+            let valid = copied_mask(&c.valid)?;
+            Ok(integer_column(name, x, valid))
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+fn put_equal(codes: &[u32], valid: &[bool], code: usize, out: &mut [bool])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = i < valid.len() && valid[i] && i < codes.len() && (codes[i] as usize) == code;
+    }
+}
+
+/// The truth values of `codes[i] == code`.
+fn indicator(c: &Column, k: &Category, code: usize) -> Result<Column, Error>
+    uses alloc
+{
+    let mut x = filled(c.valid.len(), false)?;
+    put_equal(&k.codes, &c.valid, code, &mut x);
+    let at = span(&k.labels, code);
+    let mut b = Buffer::new();
+    b.text(&c.name);
+    b.byte(95);
+    b.text(&k.labels.bytes[at.start..at.end]);
+    let name = b.finish()?;
+    let valid = copied_mask(&c.valid)?;
+    Ok(boolean_column(name, x, valid))
+}
+
+/// Append the indicators of all labels, or of all but the first.
+fn put_indicators(out: &mut Vec<Column>, c: &Column, drop_first: bool) -> Result<(), Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            for code in 0..k.labels.spans.len() {
+                if code > 0 || !drop_first {
+                    let d = indicator(&c, &k, code)?;
+                    push(&mut out, d)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+fn hot(out: &mut Vec<Column>, t: &Table, i: usize, drop_first: bool) -> Result<(), Error>
+    uses alloc
+{
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    for j in 0..t.columns.len() {
+        if j == i {
+            let is_text = match t.columns[j].values {
+                Values::Text(_) => true,
+                _ => false,
+            };
+            if is_text {
+                let k = to_category(&t.columns[j])?;
+                put_indicators(&mut out, &k, drop_first)?;
+            } else {
+                put_indicators(&mut out, &t.columns[j], drop_first)?;
+            }
+        } else {
+            let d = copy(&t.columns[j])?;
+            push(&mut out, d)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn one_hot(t: &Table, i: usize, drop_first: bool) -> Result<Table, Error> {
+    let mut out: Vec<Column> = vec_new();
+    hot(&mut out, &t, i, drop_first)?;
+    sealed(Table { rows: t.rows, columns: out })
+}

@@ -1,0 +1,341 @@
+// Replay the next and triple rows of --frontier. Require the same
+// trial order and validate every rational used in the search.
+pub fn byte() -> usize uses io {
+    match read_byte() { Some(b) => b as usize, None => 256usize }
+}
+
+pub fn expect(s: &[u8]) -> bool uses io {
+    for i in 0usize..s.len() { if byte() != s[i] as usize { return false; } }
+    true
+}
+
+pub fn number(end: usize) -> Option<BigInt> uses io {
+    let mut first = byte();
+    let negative = first == 45;
+    if negative { first = byte(); }
+    if first < 48 || first > 57 { return None; }
+    if first == 48 {
+        if negative || byte() != end { return None; }
+        return Some(0BigInt);
+    }
+    let mut x = (first-48) as BigInt;
+    for i in 0usize..64 {
+        let b = byte();
+        if b == end { return Some(if negative { -x } else { x }); }
+        if b < 48 || b > 57 { return None; }
+        x = 10*x+((b-48) as BigInt);
+    }
+    None
+}
+
+pub fn read(end: usize) -> Option<interpolate::Ratio> uses io {
+    let n = number(47)?;
+    let d = number(end)?;
+    if n == 0 || d <= 0 { return None; }
+    let x = interpolate::Ratio { n: n, d: d };
+    if interpolate::reduced(x).d != d { return None; }
+    Some(x)
+}
+
+fn valid(three: &[BigInt], extra: &[BigInt]) -> bool {
+    if three.len() != 6 { return false; }
+    for i in 0usize..3 {
+        let x = sixths::get(&three,i);
+        for j in 0usize..i {
+            if !sixths::edge(x,sixths::get(&three,j)) { return false; }
+        }
+    }
+    for i in 0usize..extra.len()/2 {
+        let x = sixths::get(&extra,i);
+        if triangles::height(x) > 100000 || !reseed::meets(&three,x) { return false; }
+    }
+    true
+}
+
+pub fn input(pool: &mut Vec<BigInt>, follow: bool, more: bool) -> Option<usize> uses io, alloc {
+    let mut prior: Vec<BigInt> = vec_new();
+    let mut count = 0usize;
+    let first = if follow { 1usize } else { 2usize };
+    let stop = if follow { 1507usize } else { 1526usize };
+    let wanted = if follow { 601usize } else { 401usize };
+    for trial in first..stop {
+        let mut pending: Vec<BigInt> = vec_new();
+        let mut origin = 0BigInt;
+        while true {
+            let start = byte();
+            let item = if follow { start == 98 } else { start == 110 };
+            if item && follow {
+                if !expect(b"eyond,") { return None; }
+            } else if item {
+                if !expect(b"ext,") { return None; }
+            } else if start == 116 && follow {
+                if !expect(b"rial,") { return None; }
+            } else if start == 116 {
+                if !expect(b"riple,") { return None; }
+            } else { return None; }
+            let mut source = 1BigInt;
+            if !follow { source = number(44)?; }
+            let id = number(44)?;
+            if source < 1 || source > 27 || id != trial as BigInt || (origin != 0 && origin != source) { return None; }
+            origin = source;
+            if item {
+                let x = read(10)?;
+                if arrivals::same(&pending,x) { return None; }
+                arrivals::insert(&mut pending,x);
+                count += 1;
+                if count > wanted { return None; }
+                continue;
+            }
+            let mut three: Vec<BigInt> = vec_new();
+            for j in 0usize..3 {
+                let x = read(44)?;
+                arrivals::insert(&mut three,x);
+            }
+            let direct = number(44)?;
+            let common = number(44)?;
+            let size = number(10)?;
+            if direct < (pending.len()/2) as BigInt || direct > size || common < 0 || common > size || size > 15 { return None; }
+            if !valid(&three,&pending) { return None; }
+            pooled::include(&mut prior,&three);
+            pooled::include(&mut pool,&pending);
+            break;
+        }
+    }
+    if count != wanted || (!more && byte() != 256) { return None; }
+    let fresh = pool.len()/2;
+    for i in 0usize..fresh { if arrivals::same(&prior,sixths::get(&pool,i)) { return None; } }
+    pooled::include(&mut pool,&prior);
+    Some(fresh)
+}
+
+fn pick(order: &[usize], score: &[usize], policy: usize, out: &mut [usize]) {
+    let mut used = [false;225];
+    for t in 0usize..3 {
+        let mut best = 225usize;
+        let mut level = 0usize;
+        for i in 0usize..order.len() {
+            let id = order[i];
+            if used[id] { continue; }
+            let key = if policy == 0 { score[id]%2 } else if policy == 1 { score[id]/2 } else { 2*(score[id]%2)+score[id]/2 };
+            if best == 225 || key > level { best = id; level = key; }
+        }
+        assert best != 225;
+        used[best] = true;
+        out[t] = best;
+    }
+}
+
+// Within each regular-five tier use Learn instead of the shared
+// shuffle, with only earlier measurements of that tier available.
+fn guided(vals: &[BigInt], order: &[usize], scores: &[usize], edges: &[usize]) -> usize uses alloc {
+    let n = vals.len()/2;
+    let mut wins = 0usize;
+    let mut left = 3usize;
+    for step in 0usize..2 {
+        let mut ids = [0usize;105];
+        let mut size = 0usize;
+        let mut rows: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut rows,5*order.len());
+        for j in 0usize..order.len() {
+            let id = order[j];
+            if scores[id]/2+step != 1 { continue; }
+            ids[size] = id; size += 1;
+            let mut a = sixths::get(&vals,id/n);
+            let mut b = sixths::get(&vals,id%n);
+            if triangles::height(a) > triangles::height(b) { let t = a; a = b; b = t; }
+            vec_push(&mut rows,fifths::bits(a.n)); vec_push(&mut rows,fifths::bits(a.d));
+            vec_push(&mut rows,fifths::bits(b.n)); vec_push(&mut rows,fifths::bits(b.d));
+            vec_push(&mut rows,if (a.n < 0) == (b.n < 0) { 1u128 } else { 0u128 });
+        }
+        if size == 0 { continue; }
+        let mut learner = pool::new(&rows,5);
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,3);
+        let mut best = 0usize;
+        let mut high = 0u128;
+        for h in 0usize..size {
+            match pool::next(&mut learner,&rows,&costs,best,high) {
+                Some(j) => {
+                    let hit = edges[ids[j]];
+                    wins += hit;
+                    let loss = (1-hit) as u128;
+                    vec_push(&mut costs,loss);
+                    if loss > high { high = loss; }
+                    if loss < costs[best] { best = h; }
+                }
+                None => { assert false; }
+            }
+            left = left-1;
+            if left == 0 { return wins; }
+        }
+    }
+    assert false;
+    0
+}
+
+fn probe(three: &[BigInt], vals: &[BigInt], rng: &mut [u64], bench: &mut [usize], alt: &mut [usize]) uses alloc {
+    let n = vals.len()/2;
+    if n < 3 { return; }
+    let mut order = [0usize;105];
+    let mut scores = [0usize;225];
+    let count = fans::rank(&three,&vals,&rng,&mut order,&mut scores);
+    let mut choices = [0usize;9];
+    for i in 0usize..3 { pick(&order[0..count],&scores,i,&mut choices[3*i..3*i+3]); }
+    let mut edges = [0usize;225];
+    let mut possible = 0usize;
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if sixths::edge(sixths::get(&vals,i),sixths::get(&vals,j)) {
+                edges[i*n+j] = 1;
+                assert scores[i*n+j]%2 == 1;
+                possible += 1;
+            }
+        }
+    }
+    if possible >= 2 { alt[6] += 1; }
+    let learned = guided(&vals,&order[0..count],&scores,&edges);
+    alt[7] += learned;
+    if learned >= 2 { alt[8] += 1; }
+    let before = bench[2];
+    triangles::benchmark(&three,&vals,&edges,&mut rng,&mut bench);
+    assert bench[2] == before+edges[order[0]]+edges[order[1]]+edges[order[2]];
+    for i in 0usize..3 {
+        let wins = edges[choices[3*i]]+edges[choices[3*i+1]]+edges[choices[3*i+2]];
+        alt[i] += wins;
+        if wins >= 2 { alt[3+i] += 1; }
+    }
+}
+
+fn extend(all: &[BigInt], fresh: usize, follow: bool) uses alloc, io {
+    let n = all.len()/2;
+    let mut graph: Vec<usize> = vec_new();
+    let mut links = [0usize;3];
+    arrivals::links(&all,&mut graph,&mut links);
+    print_str("# input,added_magnitudes,signed,pairs,passes,edges"); println();
+    print_str("input,"); print_uint(fresh as u64); print_str(","); print_uint(n as u64); print_str(",");
+    triangles::show(&links);
+    let mut data = [0usize;45100];
+    let mut stats = [0usize;9];
+    let mut bench = [0usize;9];
+    let mut alt = [0usize;9];
+    let mut rng = [42u64];
+    let mut fanscores = [0usize;32];
+    let mut pool: Vec<BigInt> = vec_new();
+    pooled::include(&mut pool,&all);
+    print_str("# beyond,trial,value"); println();
+    print_str("# trial,id,a,b,c,direct,common,inputs"); println();
+    for h in 0usize..fresh {
+        let i = 2*h;
+        for j in (i+1)..n {
+            if graph[i*n+j] == 0 { continue; }
+            for k in (j+1)..n {
+                if !arrivals::allowed(i,j,k,n,&graph) { continue; }
+                let mut three: Vec<BigInt> = vec_new();
+                arrivals::triple(&all,i,j,k,&mut three);
+                stats[0] += 1;
+                if j < 2*fresh { stats[1] += 1; }
+                let mut common: Vec<BigInt> = vec_new();
+                for l in 0usize..n {
+                    if graph[i*n+l]+graph[j*n+l]+graph[k*n+l] == 3 {
+                        arrivals::insert(&mut common,sixths::get(&all,l));
+                    }
+                }
+                stats[2] += common.len()/2;
+                let mut vals: Vec<BigInt> = vec_new();
+                powers::bounded(&three,100000,&mut data,&mut vals,&mut stats[3..7]);
+                let direct = vals.len()/2;
+                for l in 0usize..direct {
+                    let x = sixths::get(&vals,l);
+                    assert reseed::meets(&three,x);
+                    if arrivals::same(&common,x) { continue; }
+                    stats[7] += 1;
+                    print_str("beyond,"); print_uint(stats[0] as u64); print_str(",");
+                    sixths::show(x); println();
+                }
+                reseed::seeds(&three,&common,&mut vals);
+                stats[8] += vals.len()/2;
+                if follow {
+                    fans::probe(&three,&vals,&mut rng,&mut fanscores);
+                } else {
+                    probe(&three,&vals,&mut rng,&mut bench,&mut alt);
+                }
+                pooled::include(&mut pool,&vals);
+                print_str("trial,"); print_uint(stats[0] as u64); print_str(",");
+                for l in 0usize..3 { sixths::show(sixths::get(&three,l)); print_str(","); }
+                print_uint(direct as u64); print_str(","); print_uint((common.len()/2) as u64);
+                print_str(","); print_uint((vals.len()/2) as u64); println();
+            }
+        }
+    }
+    print_str("# trials,triples,multiple_new,common,classes,probes,primitive,direct,outside,inputs"); println();
+    print_str("trials,"); triangles::show(&stats);
+    if follow {
+        fans::finish(&mut pool,&mut data,&fanscores);
+        return;
+    }
+    print_str("# probes,pools,learn,shuffle,height,formula,learn_two,shuffle_two,height_two,formula_two"); println();
+    print_str("probes,"); triangles::show(&bench);
+    print_str("# ranks,square,regular5,both,square_two,regular5_two,both_two,possible_two,guided,guided_two"); println();
+    print_str("ranks,"); triangles::show(&alt);
+    pooled::report(&pool,true);
+}
+
+pub fn run(follow: bool) -> u8 uses io, alloc {
+    let mut pool: Vec<BigInt> = vec_new();
+    match input(&mut pool,follow,false) {
+        Some(fresh) => {
+            let mut all: Vec<BigInt> = vec_new();
+            for i in 0usize..pool.len() { arrivals::insert(&mut all,pooled::value(&pool,i)); }
+            extend(&all,fresh,follow);
+            0
+        }
+        None => {
+            if follow { eprint_bytes(b"invalid cascade rows\n"); }
+            else { eprint_bytes(b"invalid frontier rows\n"); }
+            1
+        }
+    }
+}
+
+#[test]
+fn inputs_and_rank() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    assert valid(&row[0..6],&row[0..0]);
+    assert !valid(&row[0..4],&row[0..0]);
+    assert !valid(&row[0..6],&row[0..2]);
+    let mut bench = [0usize;9];
+    let mut alt = [0usize;9];
+    let mut rng = [42u64];
+    probe(&row[0..6],&row[6..14],&mut rng,&mut bench,&mut alt);
+    assert bench[0] == 1 && alt[6] == 1;
+    assert alt[7] >= 2 && alt[8] == 1;
+    for i in 0usize..3 { assert alt[i] >= 2 && alt[3+i] == 1; }
+    let mut candidates: Vec<BigInt> = vec_new();
+    sixths::propose(&row[0..8],4,&mut candidates);
+    assert candidates.len() > 0;
+    for i in 0usize..candidates.len()/2 {
+        let mut coeff = [0usize;6];
+        coeff[0] = 1;
+        for j in 0usize..5 {
+            let x = if j == 4 { sixths::get(&candidates,i) } else { sixths::get(&row,j) };
+            fans::multiply(&mut coeff,arrivals::small(x.n,251),arrivals::small(x.d,251));
+        }
+        assert fans::test_five(&coeff);
+    }
+}
+
+#[test]
+fn stable_ties() {
+    let ids = [5usize,2,4,1,3,0];
+    let score = [2usize,3,1,1,0,1];
+    let mut out = [0usize;3];
+    pick(&ids,&score,0,&mut out);
+    assert out[0] == 5 && out[1] == 2 && out[2] == 1;
+    pick(&ids,&score,1,&mut out);
+    assert out[0] == 1 && out[1] == 0 && out[2] == 5;
+    pick(&ids,&score,2,&mut out);
+    assert out[0] == 1 && out[1] == 5 && out[2] == 2;
+    let bad = [1usize,0,0,0,0,0];
+    assert !fans::test_five(&bad);
+}

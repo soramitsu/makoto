@@ -1,0 +1,491 @@
+use cases_look::{
+    Look,
+    at,
+    best_of,
+    between,
+    count,
+    delayed,
+    even,
+    faded,
+    halfway,
+    part,
+    play,
+    row,
+    whole,
+    windows,
+};
+use learn_failure::{made, put};
+
+pub fn batches_e_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    a_corner_probe_that_holds_until_progress_resumes_recenters_at_128(&mut r)?;
+    deferred_fits_and_a_delayed_halfway_crossing_change_the_next_batch_only(&mut r)?;
+    a_small_third_gain_then_a_flat_window_can_end_the_wait_early(&mut r)?;
+    accelerating_records_after_a_slow_start_keep_half_the_displacement(&mut r)?;
+    a_strong_second_window_requires_small_gains_and_frequent_late_records(&mut r)?;
+    a_lone_probe_winner_needs_two_record_fits_at_the_quarter_review(&mut r)?;
+    a_productive_joint_step_rechecks_a_setback_after_a_narrow_start(&mut r)?;
+    a_sparse_sweep_can_stall_after_a_weak_joint_fit(&mut r)?;
+    midpoint_probes_use_the_rate_of_records_before_a_delayed_start(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+/// `d` equal axes and then a few that cannot move.
+fn pinned(d: usize, span: u128, rest: usize) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let mut spans = made(d, span)?;
+    for j in 0..rest {
+        put(&mut spans, 0)?;
+    }
+    Ok(spans)
+}
+
+/// The span of most of these tests, or full width for `d == wide`.
+fn width(d: usize, wide: usize) -> u128 {
+    if d == wide { u128::MAX } else { pow2(48) }
+}
+
+/// `w` has the costs of the joint step, call 63, call 64, call 98 and the first probes.
+fn held_corner(r: &mut Report, d: usize, w: &[u128], switch: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The best corner costs 980 and one axis saves 10. Require a strict joint loss, a setback above
+    // the middle, a new record after call 64 and more than four peaks of variation after that.
+    let spans = pinned(d, width(d, 513), 4)?;
+    // Keep the range wide even when the record ties.
+    let p: [u128; 6] = [
+        nth(&w, 4),
+        nth(&w, 0),
+        nth(&w, 1),
+        nth(&w, 2),
+        nth(&w, 3),
+        if nth(&w, 3) == 970 { 110 } else { 0 },
+    ];
+    // One nonzero contrast from call 129 gives steps of equal size.
+    let m = play(
+        &mut r,
+        &spans,
+        145,
+        None,
+        "1=1000 2=1010 3=980 4=970 5-11=a 12-13=b 63=c 64=d 98=e f=1011 129=987 *=986",
+        &p,
+    )?;
+    let center = between(&m, 97, 0)?;
+    let balanced: bool = even(&m, 128, 144, &center, part(m.span, 0.035));
+    let mut good: bool = balanced == switch;
+    if switch {
+        // Only the first probe costs more. All signs therefore descend away from it with norm
+        // sqrt(d / 16).
+        let stride: u128 = whole(m.span * 0.14 / f64_sqrt((d as% f64) / 16.0));
+        for j in 0..d {
+            if j < center.len() {
+                let c: u128 = center[j];
+                let next: u128 = if at(&m, 128, j) < c { c +% stride } else { c -% stride };
+                good = good && at(&m, 144, j) == next;
+            }
+        }
+    }
+    r.expect("a_corner_probe_that_holds_until_progress_resumes_recenters_at_128", good);
+    Ok(())
+}
+
+fn a_corner_probe_that_holds_until_progress_resumes_recenters_at_128(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let a: [u128; 5] = [973, 1002, 970, 960, 981];
+    held_corner(&mut r, 513, &a, true)?;
+    let b: [u128; 5] = [973, 1002, 990, 960, 981];
+    held_corner(&mut r, 544, &b, true)?;
+    // A setback of 11 beats the gain.
+    let c: [u128; 5] = [973, 1002, 990, 956, 991];
+    held_corner(&mut r, 544, &c, false)?;
+    held_corner(&mut r, 512, &b, false)?;
+    let d: [u128; 5] = [970, 1002, 990, 960, 981];
+    held_corner(&mut r, 544, &d, false)?;
+    let e: [u128; 5] = [973, 1000, 990, 958, 981];
+    held_corner(&mut r, 544, &e, false)?;
+    let f: [u128; 5] = [973, 1002, 969, 960, 981];
+    held_corner(&mut r, 544, &f, false)?;
+    let g: [u128; 5] = [973, 1002, 990, 970, 981];
+    held_corner(&mut r, 544, &g, false)?;
+    let h: [u128; 5] = [973, 1002, 990, 962, 981];
+    held_corner(&mut r, 544, &h, false)
+}
+
+/// The costs of `deferred_fits_and_a_delayed_halfway_crossing_change_the_next_batch_only`, with
+/// call `change` at `value`.
+fn deferred_run(r: &mut Report, end: usize, change: u128, value: u128) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let p: [u128; 2] = [change, value];
+    if end == 131 {
+        // Both initial checks deferred. The third fit beats the winner of the second probes but
+        // loses to its own.
+        return play(
+            &mut r,
+            &spans,
+            147,
+            None,
+            "a=b 1=1000 2-13=1001 14=980 65=995 81=990 66=998 97=985 113=988 131=989 *=1001%7",
+            &p,
+        );
+    }
+    if end == 200 {
+        // The first check deferred. A weaker third batch of probes still supplies a record,
+        // confirmed at batch eight.
+        return play(
+            &mut r,
+            &spans,
+            216,
+            None,
+            "a=b 1=1000 2-13=1001 14=980 65=995 81=990 82=997 97=986 98=993 114=976 200=970 *=1001%7",
+            &p,
+        );
+    }
+    // Three losing fits, then two winning ones. The winner of the third probes crosses halfway back
+    // to 960.
+    play(
+        &mut r,
+        &spans,
+        536,
+        None,
+        "a=b 1=1000 2-11=1001 12-13=997 346=960 14-384=980%10 385=990 401=994 402=985 418=988 419=975 435=984 436=974 487=973 503-504=972 520=971 *=1001%7",
+        &p,
+    )
+}
+
+fn next_batch(r: &mut Report, end: usize, change: u128, value: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    let m = deferred_run(&mut r, end, change, value)?;
+    let scale = if end == 520 { 0.04 } else { 0.035 };
+    let calls: usize = if end == 131 { 68 } else { 136 };
+    let center = if end == 131 { between(&m, 130, 13)? } else { row(&m, end -% 1)? };
+    let balanced: bool = even(&m, end, end +% 16, &center, faded(m.span, scale, 4.0, calls, 576));
+    r.expect(
+        "deferred_fits_and_a_delayed_halfway_crossing_change_the_next_batch_only",
+        balanced == (change == 0),
+    );
+    Ok(())
+}
+
+fn deferred_fits_and_a_delayed_halfway_crossing_change_the_next_batch_only(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    next_batch(&mut r, 131, 0, 0)?;
+    next_batch(&mut r, 131, 81, 995)?;
+    next_batch(&mut r, 131, 113, 985)?;
+    next_batch(&mut r, 131, 113, 990)?;
+    next_batch(&mut r, 131, 131, 988)?;
+    next_batch(&mut r, 131, 131, 979)?;
+    next_batch(&mut r, 200, 0, 0)?;
+    next_batch(&mut r, 200, 98, 990)?;
+    next_batch(&mut r, 200, 99, 994)?;
+    next_batch(&mut r, 200, 97, 980)?;
+    next_batch(&mut r, 200, 114, 980)?;
+    next_batch(&mut r, 200, 200, 976)?;
+    next_batch(&mut r, 520, 0, 0)?;
+    next_batch(&mut r, 520, 385, 985)?;
+    next_batch(&mut r, 520, 402, 980)?;
+    next_batch(&mut r, 520, 419, 980)?;
+    next_batch(&mut r, 520, 418, 985)?;
+    next_batch(&mut r, 520, 503, 973)?;
+    next_batch(&mut r, 520, 520, 972)?;
+    next_batch(&mut r, 520, 470, 959)
+}
+
+fn short_wait(r: &mut Report, w: &[u128], switch: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let m = windows(&mut r, &w)?;
+    let center = halfway(&m)?;
+    let balanced: bool = even(&m, 256, 272, &center, part(m.span, 0.04));
+    r.expect(
+        "a_small_third_gain_then_a_flat_window_can_end_the_wait_early",
+        balanced == switch && count(&m) == 272,
+    );
+    Ok(())
+}
+
+fn a_small_third_gain_then_a_flat_window_can_end_the_wait_early(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let a: [u128; 6] = [4, 4, 2, 4, 0, 0];
+    short_wait(&mut r, &a, true)?;
+    let b: [u128; 6] = [3, 4, 2, 4, 0, 0];
+    short_wait(&mut r, &b, false)?;
+    let c: [u128; 6] = [4, 4, 1, 4, 0, 0];
+    short_wait(&mut r, &c, false)?;
+    // Exactly one peak response.
+    let d: [u128; 6] = [4, 4, 2, 5, 0, 0];
+    short_wait(&mut r, &d, false)?;
+    // The fourth window improved.
+    let e: [u128; 6] = [4, 4, 2, 4, 1, 1];
+    short_wait(&mut r, &e, false)
+}
+
+fn accelerating(
+    r: &mut Report,
+    second: u128,
+    fifth: u128,
+    gain: u128,
+    sixth: u128,
+    quarters: usize,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let w: [u128; 10] = [second, 4, 0, 0, 0, 0, fifth, gain, sixth, 9];
+    let m = windows(&mut r, &w)?;
+    let good = delayed(&m, quarters, if quarters == 0 { 0.035 } else { 0.05 })?;
+    r.expect("accelerating_records_after_a_slow_start_keep_half_the_displacement", good);
+    Ok(())
+}
+
+fn accelerating_records_after_a_slow_start_keep_half_the_displacement(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    accelerating(&mut r, 3, 8, 10, 9, 2)?;
+    // Too few records in the fifth window.
+    accelerating(&mut r, 3, 7, 10, 9, 3)?;
+    // The record counts tied.
+    accelerating(&mut r, 3, 8, 10, 8, 3)?;
+    // The gain of the fifth window is below twice the peak.
+    accelerating(&mut r, 3, 8, 9, 9, 0)?;
+    // The second window was already productive.
+    accelerating(&mut r, 4, 8, 10, 9, 0)
+}
+
+fn strong_second(
+    r: &mut Report,
+    second: u128,
+    fourth: u128,
+    fifth: u128,
+    sixth: u128,
+    gain: u128,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let w: [u128; 10] = [4, second, 1, 4, 1, fourth, fifth, 4, sixth, gain];
+    let m = windows(&mut r, &w)?;
+    let good = delayed(&m, if switch { 3 } else { 0 }, if switch { 0.04 } else { 0.035 })?;
+    r.expect("a_strong_second_window_requires_small_gains_and_frequent_late_records", good);
+    Ok(())
+}
+
+fn a_strong_second_window_requires_small_gains_and_frequent_late_records(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    strong_second(&mut r, 21, 5, 4, 4, 5, true)?;
+    // The first gain tied four peak responses.
+    strong_second(&mut r, 20, 5, 4, 4, 5, false)?;
+    // The middle gain tied twice the peak.
+    strong_second(&mut r, 21, 6, 4, 4, 5, false)?;
+    // The recent gain tied twice the peak.
+    strong_second(&mut r, 21, 5, 4, 4, 6, false)?;
+    strong_second(&mut r, 21, 5, 3, 4, 5, false)?;
+    strong_second(&mut r, 21, 5, 4, 3, 5, false)
+}
+
+fn lone_winner(r: &mut Report, change: u128, value: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(577, pow2(48))?;
+    let p: [u128; 2] = [change, value];
+    // The review at 577 axes rounds up to ten complete batches, after call 234.
+    let m = play(
+        &mut r,
+        &spans,
+        250,
+        None,
+        "a=b 1=1000 2-13=1001 14=980 65=970 82=975 217=960 234=950 *=1001%7",
+        &p,
+    )?;
+    let center = row(&m, 233)?;
+    let balanced: bool = even(&m, 234, 250, &center, faded(m.span, 0.04, 4.0, 170, 577));
+    r.expect(
+        "a_lone_probe_winner_needs_two_record_fits_at_the_quarter_review",
+        balanced == (change == 0),
+    );
+    Ok(())
+}
+
+fn a_lone_probe_winner_needs_two_record_fits_at_the_quarter_review(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    lone_winner(&mut r, 0, 0)?;
+    // The first probe tied the prior winner.
+    lone_winner(&mut r, 65, 980)?;
+    // Two of the first probes beat the middle.
+    lone_winner(&mut r, 66, 999)?;
+    // The winner of the second probes tied the first.
+    lone_winner(&mut r, 82, 970)?;
+    // The ninth fit tied a probe.
+    lone_winner(&mut r, 216, 960)?;
+    // The ninth fit tied the previous record.
+    lone_winner(&mut r, 217, 970)?;
+    // The final fit tied the ninth.
+    lone_winner(&mut r, 234, 960)
+}
+
+fn setback_after(
+    r: &mut Report,
+    d: usize,
+    gain: u128,
+    setback: u128,
+    wins: usize,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(d, if d == 384 { u128::MAX } else { pow2(48) })?;
+    let p: [u128; 4] = [
+        1000 -% gain,
+        1000 +% setback,
+        if wins > 0 { 87 } else { 0 },
+        if wins > 1 { 99 } else { 0 },
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        144,
+        None,
+        "1=1000 4-11=1004 13=a 40=988 65=b c=987 d=987 *=1001",
+        &p,
+    )?;
+    let center = row(&m, best_of(&m, 128))?;
+    let balanced: bool = even(&m, 128, 144, &center, part(m.span, 0.035));
+    r.expect("a_productive_joint_step_rechecks_a_setback_after_a_narrow_start", balanced == switch);
+    Ok(())
+}
+
+fn a_productive_joint_step_rechecks_a_setback_after_a_narrow_start(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The first peak of the probes is 4. The first local range is just 13, so only the second
+    // window can reach the required range.
+    setback_after(&mut r, 288, 9, 5, 0, true)?;
+    setback_after(&mut r, 320, 9, 5, 1, true)?;
+    setback_after(&mut r, 384, 9, 5, 1, true)?;
+    setback_after(&mut r, 385, 9, 5, 1, false)?;
+    // The first joint gain tied twice the peak.
+    setback_after(&mut r, 320, 8, 5, 1, false)?;
+    // The setback tied the peak despite a range over four peaks.
+    setback_after(&mut r, 320, 9, 4, 1, false)?;
+    // Two trials beat the prior winner.
+    setback_after(&mut r, 320, 9, 5, 2, false)
+}
+
+fn stall(
+    r: &mut Report,
+    d: usize,
+    fit: u128,
+    setback: u128,
+    low: u128,
+    last: u128,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(d, pow2(48))?;
+    let p: [u128; 4] = [fit, setback, low, last];
+    let m = play(&mut r, &spans, 272, None, "2-11=1010 12=a 80=b 165=c 256=d *=1000", &p)?;
+    let center = halfway(&m)?;
+    let balanced: bool = even(&m, 256, 272, &center, part(m.span, 0.04));
+    r.expect("a_sparse_sweep_can_stall_after_a_weak_joint_fit", balanced == switch);
+    Ok(())
+}
+
+fn a_sparse_sweep_can_stall_after_a_weak_joint_fit(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    stall(&mut r, 544, 995, 1041, 979, 979, true)?;
+    stall(&mut r, 512, 995, 1041, 979, 979, false)?;
+    // The fit gained over half a peak.
+    stall(&mut r, 544, 994, 1041, 979, 979, false)?;
+    // The setback tied four peaks.
+    stall(&mut r, 544, 995, 1040, 979, 979, false)?;
+    // The improvement tied two peaks.
+    stall(&mut r, 544, 995, 1041, 980, 980, false)?;
+    // A record in the last window.
+    stall(&mut r, 544, 995, 1041, 979, 978, false)
+}
+
+fn record_rate(r: &mut Report, w: &[u128], scale: f64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let m = windows(&mut r, &w)?;
+    let mut good = delayed(&m, 0, scale)?;
+    if scale != 0.035 {
+        let center = made(545, pow2(47))?;
+        good = good && even(&m, 384, 400, &center, part(m.span, scale));
+    }
+    r.expect("midpoint_probes_use_the_rate_of_records_before_a_delayed_start", good);
+    Ok(())
+}
+
+fn midpoint_probes_use_the_rate_of_records_before_a_delayed_start(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The two middle windows may gain at most half a peak after a stop, and the last two less than
+    // two peaks.
+    let a: [u128; 10] = [1, 6, 0, 0, 2, 2, 2, 4, 2, 5];
+    record_rate(&mut r, &a, 0.04)?;
+    let b: [u128; 10] = [1, 6, 1, 1, 1, 1, 2, 4, 2, 5];
+    record_rate(&mut r, &b, 0.035)?;
+    let c: [u128; 10] = [1, 6, 0, 0, 2, 3, 2, 4, 2, 5];
+    record_rate(&mut r, &c, 0.035)?;
+    let d: [u128; 10] = [1, 6, 0, 0, 2, 2, 2, 4, 2, 6];
+    record_rate(&mut r, &d, 0.035)?;
+    let e: [u128; 10] = [1, 6, 0, 0, 2, 2, 2, 4, 1, 5];
+    record_rate(&mut r, &e, 0.035)?;
+    let f: [u128; 10] = [4, 11, 4, 11, 4, 11, 4, 11, 4, 11];
+    record_rate(&mut r, &f, 0.05)?;
+    let g: [u128; 10] = [4, 11, 3, 11, 4, 11, 4, 11, 4, 11];
+    record_rate(&mut r, &g, 0.035)
+}
+
+/// Element `i`, or 0.
+fn nth(w: &[u128], i: usize) -> u128 {
+    if i < w.len() { w[i] } else { 0 }
+}

@@ -1,0 +1,311 @@
+// Summarize each retained observation after its probe has recomputed it.
+// The probes compare the measurements. These checks fix the case counts
+// and connect each report to the machine record of its own stage.
+use fields::at;
+use fields::collect;
+use fields::count;
+use fields::expect;
+use fields::flag;
+use fields::get;
+use fields::length;
+use fields::list;
+use fields::size;
+use fields::sum;
+use fields::values;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::omit_fields;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+
+fn child(doc: &[u8], row: usize, name: &[u8]) -> Option<u64> {
+    unsigned(&doc,std::json::field(&doc,row,&name))
+}
+
+// Write a list of integers for comparison with the selected values.
+fn numbers(items: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,items[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn fixed(label: &[u8], n: Option<u64>, wanted: u64) -> Option<()> uses alloc,io {
+    let value = n?;
+    let actual_row = [value];
+    let actual = numbers(&actual_row)?;
+    let expected_row = [wanted];
+    let expected = numbers(&expected_row)?;
+    expect(&label,&actual,&expected)
+}
+
+fn refuse(reason: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn missing(marks: &[bool]) -> bool {
+    for i in 0usize..marks.len() { if !marks[i] { return true; } }
+    false
+}
+
+// Four prefixes stop at each of the three error codes. A retry must
+// accept nothing and return the original code.
+fn refusals(doc: &[u8]) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&doc,at(&doc,b"/refusals"))?;
+    let mut seen = [false;12];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let index = child(&doc,row,b"index")?;
+        let code = child(&doc,row,b"code")?;
+        let place = if index == 65534 { 0usize } else if index == 65535 { 1 }
+                    else if index == 65536 { 2 } else if index == 999999 { 3 } else { 4 };
+        if place > 3 || code < 1 || code > 3 { return refuse(b"wrong refusal case"); }
+        let slot = place*3 + (code as usize) - 1;
+        if slot >= 12 { return None; }
+        if seen[slot] { return refuse(b"wrong refusal case"); }
+        seen[slot] = true;
+        let lo = child(&doc,row,b"lo")?;
+        let accepted = child(&doc,row,b"accepted")?;
+        if accepted > u64::MAX-lo { return None; }
+        let retried = child(&doc,row,b"retry_accepted")?;
+        let again = child(&doc,row,b"retry_code")?;
+        let actual_row = [lo+accepted,retried,again];
+        let actual = numbers(&actual_row)?;
+        let expected_row = [index,0,code];
+        let expected = numbers(&expected_row)?;
+        expect(b"refusal local count and retry",&actual,&expected)?;
+    }
+    if missing(&seen) { return refuse(b"missing refusal case"); }
+    Some(())
+}
+
+fn defects(doc: &[u8]) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&doc,at(&doc,b"/defects/refusals"))?;
+    let mut seen = [false;26];
+    let mut known = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let index = child(&doc,rows[i],b"index")?;
+        let defect = child(&doc,rows[i],b"defect")?;
+        if defect > 12 || index != 0 && index != 48 { known = false; continue; }
+        let slot = (defect as usize) + if index == 48 { 13usize } else { 0usize };
+        if slot < 26 { seen[slot] = true; }
+    }
+    if !known || missing(&seen) { return expect(b"generated defects",b"0",b"1"); }
+    let kept = array_offsets(&doc,at(&doc,b"/defects/noops"))?;
+    let mut valid = [false;2];
+    for i in 0usize..kept.len() {
+        if i >= kept.len() { return None; }
+        let defect = child(&doc,kept[i],b"defect")?;
+        if defect == 9 { valid[0] = true; } else if defect == 10 { valid[1] = true; } else { known = false; }
+    }
+    if !known || kept.len() != 2 || missing(&valid) {
+        return expect(b"unchanged valid payments",b"0",b"1");
+    }
+    Some(())
+}
+
+pub fn capture(doc: &[u8], independent: bool, fresh: bool) -> Option<Vec<u8>> {
+    let capacities = list(&doc,b"/retail/capacities")?;
+    expect(b"final capacity",&capacities,
+        b"[[1048576,1048576,1048576,1048576,1048576,1048576,1048576,1048576]]")?;
+    refusals(&doc)?;
+    defects(&doc)?;
+    let mut out: Vec<u8> = vec_new();
+    collect(&mut out,&doc,b"retail_rows=/retail/rows live_bytes=/retail/bytes retail_totals=/retail/sums")?;
+    collect(&mut out,&doc,b"kernel_object_sha256=/kernel_object_sha256 capacities=/retail/capacities")?;
+    collect(&mut out,&doc,b"additional_receipts=/edges/rows outcomes=/edges/outcomes")?;
+    count(&mut out,b"growth_checks",length(&doc,b"/growth_rows_byte_capacity_word_capacity"))?;
+    count(&mut out,b"defect_refusals",Some(26))?;
+    count(&mut out,b"unchanged_payments",Some(2))?;
+    count(&mut out,b"refusals_and_retries",Some(12))?;
+    flag(&mut out,b"independent",independent)?;
+    flag(&mut out,b"fresh_match",fresh)?;
+    object(&out)
+}
+
+pub fn seed(doc: &[u8], driver: &[u8], earlier: &[u8], independent: bool, fresh: bool) -> Option<Vec<u8>> {
+    let mine = list(&doc,b"/seed /exit /image_sha256 /words")?;
+    let wanted = list(&driver,b"/seed /exit /image_sha256 /words")?;
+    expect(b"measured generator",&mine,&wanted)?;
+    let results = list(&doc,b"/rows /sums")?;
+    let captured = list(&earlier,b"/retail_rows /retail_totals")?;
+    expect(b"capture results",&results,&captured)?;
+    let visits = at(&doc,b"/visits");
+    let rows = get(&doc,b"/rows")?;
+    let payment = get(&doc,b"/decisions/payment")?;
+    let maintenance = get(&doc,b"/decisions/maintenance")?;
+    let waiver = get(&doc,b"/decisions/waiver")?;
+    if rows > 100000000000000000 || waiver > 100000000000000000 { return None; }
+    let steps = size(&doc,visits)?;
+    let executed = sum(&doc,visits)?;
+    let words = get(&driver,b"/words")?;
+    let instructions = get(&doc,b"/instructions")?;
+    let ran_row = [steps,executed];
+    let ran = numbers(&ran_row)?;
+    let known_row = [words,instructions];
+    let known = numbers(&known_row)?;
+    expect(b"generation counts",&ran,&known)?;
+    let actual = list(&doc,b"/visits/90 /visits/87 /visits/37 /visits/97 /visits/118 /visits/117 /draws /remaining /cursor")?;
+    let expected_row = [rows,rows,payment,maintenance,waiver,waiver,3*rows+waiver,0,2097274+160*rows];
+    let expected = numbers(&expected_row)?;
+    expect(b"generation counts",&actual,&expected)?;
+    let kinds_row = [maintenance,payment];
+    let kinds = numbers(&kinds_row)?;
+    let totals = list(&doc,b"/sums/0 /sums/4")?;
+    expect(b"receipt kinds",&kinds,&totals)?;
+    let mut out: Vec<u8> = vec_new();
+    flag(&mut out,b"fresh_match",fresh)?;
+    flag(&mut out,b"independent",independent)?;
+    let kept = omit_fields(&doc,0,b"[\"visits\"]")?;
+    fields::overlay(&kept,&out)
+}
+
+pub fn study(doc: &[u8], source: &[u8], clocks: &[u8], fresh: bool) -> Option<Vec<u8>> {
+    let sums = list(&doc,b"/sums")?;
+    let captured = list(&source,b"/sums")?;
+    expect(b"generator sums",&sums,&captured)?;
+    let seed = list(&source,b"/seed")?;
+    expect(b"workload seed",&seed,b"[81985529216486895]")?;
+    let rows = list(&source,b"/rows")?;
+    expect(b"receipt count",&rows,b"[1000000]")?;
+    let mut out: Vec<u8> = vec_new();
+    collect(&mut out,&doc,b"checks=/checks old_payload_capacity=/old_payload_capacity live_bytes=/live_bytes")?;
+    collect(&mut out,&doc,b"new_payload_capacity=/new_payload_capacity object_sha256=/object_sha256 sums=/sums")?;
+    let cases = at(&doc,b"/checks/outcomes_by_code");
+    count(&mut out,b"cases",sum(&doc,cases))?;
+    let chunks = array_offsets(&doc,at(&doc,b"/chunks"))?;
+    if chunks.len() == 0 { return None; }
+    let last = chunks[chunks.len()-1];
+    let start = unsigned(&doc,std::json::item(&doc,last,0))?;
+    let stop = unsigned(&doc,std::json::item(&doc,last,1))?;
+    if start > stop { return None; }
+    count(&mut out,b"batches",Some(chunks.len() as u64))?;
+    count(&mut out,b"last_batch",Some(stop-start))?;
+    flag(&mut out,b"fresh_match",fresh)?;
+    add(&mut out,b"timings",&clocks,false)?;
+    object(&out)
+}
+
+pub fn listing(tree: &[u8]) -> Option<()> {
+    if tree.len() == 0 { return None; }
+    let names = std::json_members::sorted_keys(&tree)?;
+    expect(b"observation files",&names,b"[\"allocation.json\",\"observation.json\",\"project\"]")
+}
+
+// A row counts when both fields are true in the sense of the report.
+fn nonempty(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    if pos >= doc.len() { return None; }
+    let empty = std::json::is_value(&doc,pos,b"0") || std::json::is_value(&doc,pos,b"false")
+        || std::json::is_value(&doc,pos,b"null") || std::json::is_value(&doc,pos,b"[]")
+        || std::json::is_value(&doc,pos,b"{}") || std::json::is_value(&doc,pos,b"\"\"");
+    Some(!empty)
+}
+
+pub fn allocation(doc: &[u8], tree: &[u8]) -> Option<Vec<u8>> {
+    let cases = array_offsets(&doc,at(&doc,b"/cases"))?;
+    let mut failures = 0u64;
+    let mut released = 0u64;
+    for i in 0usize..cases.len()
+        invariant failures <= i as u64
+    {
+        if i >= cases.len() { return None; }
+        let asked = nonempty(&doc,std::json::field(&doc,cases[i],b"requests"))?;
+        if !asked { continue; }
+        let failed = nonempty(&doc,std::json::field(&doc,cases[i],b"fail_on_request"))?;
+        if !failed { continue; }
+        let n = child(&doc,cases[i],b"released")?;
+        if n > u64::MAX-released { return None; }
+        released += n;
+        failures += 1;
+    }
+    let peak = get(&doc,b"/max_peak_requested_bytes")?;
+    let actual_row = [cases.len() as u64,failures,released,peak];
+    let actual = numbers(&actual_row)?;
+    expect(b"allocation coverage",&actual,b"[52,32,112,3276750]")?;
+    let mut out: Vec<u8> = vec_new();
+    count(&mut out,b"cases",Some(52))?;
+    count(&mut out,b"null_returns",Some(32))?;
+    count(&mut out,b"released_before_error",Some(112))?;
+    count(&mut out,b"max_requested_payload",Some(3276750))?;
+    let observed = string(&tree,std::json::field(&tree,0,b"observation.json"))?;
+    add(&mut out,b"observed_sha256",&observed,true)?;
+    let report = string(&tree,std::json::field(&tree,0,b"allocation.json"))?;
+    add(&mut out,b"allocation_sha256",&report,true)?;
+    object(&out)
+}
+
+pub fn relocations(report: &[u8], machine: &[u8]) -> Option<()> {
+    let rows = member_offsets(&machine,at(&machine,b"/normalized"))?;
+    let table = std::json_object::index(&report,at(&report,b"/instructions"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&machine,rows[i].key)?;
+        let row = std::json_object::get(&table,&name)?;
+        let hash = std::json_value::encoded(&report,std::json::field(&report,row,b"normalized_sha256"))?;
+        let wanted = std::json_value::encoded(&machine,rows[i].value)?;
+        let label = concat(&name,b" relocation")?;
+        expect(&label,&hash,&wanted)?;
+    }
+    Some(())
+}
+
+fn close(report: &[u8], large: &[u8], controls: &[u8], digest: &[u8], fresh: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let kept = omit_fields(&report,0,&large)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"controls",&controls,false)?;
+    flag(&mut out,b"fresh_match",fresh)?;
+    add(&mut out,b"sha256",&digest,true)?;
+    fields::overlay(&kept,&out)
+}
+
+pub fn bridge(report: &[u8], controls: &[u8], digest: &[u8], fresh: bool) -> Option<Vec<u8>> {
+    let edits = list(&controls,b"/single_bit_edits")?;
+    expect(b"bit changes",&edits,b"[{\"adapter\":2464,\"kernel\":11328}]")?;
+    fixed(b"observation changes",length(&controls,b"/changed_fields"),23)?;
+    let outcomes = list(&report,b"/outcomes_by_code")?;
+    expect(b"initial cases",&outcomes,b"[[35,18,9,9,18,45,18,13]]")?;
+    let retries = list(&report,b"/retries/cases /retries/calls /retries/accepted")?;
+    expect(b"refusals",&retries,b"[117,117,0]")?;
+    let splits = list(&report,b"/splits/cases /splits/calls")?;
+    expect(b"successes",&splits,b"[35,70]")?;
+    let calls = list(&report,b"/all_calls")?;
+    expect(b"combined calls",&calls,b"[{\"accepted\":1510479,\"calls\":352,\"cases\":165,\"continuation_edits\":2280,\"outcomes_by_code\":[105,36,18,18,36,90,36,13],\"reserved_bytes\":328115250,\"tail_bytes\":108950}]")?;
+    close(&report,b"[\"cases\"]",&controls,&digest,fresh)
+}
+
+pub fn lifetime(report: &[u8], controls: &[u8], digest: &[u8], fresh: bool) -> Option<Vec<u8>> {
+    if controls.len() == 0 { return None; }
+    fixed(b"changed fields",length(&controls,b"/changed_fields"),14)?;
+    let profiles = values(&report,at(&report,b"/profiles"))?;
+    let rows = array_offsets(&profiles,0)?;
+    let mut masks: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        std::json_array::add_value(&mut masks,&profiles,std::json::field(&profiles,rows[i],b"drops"))?;
+    }
+    let drops = std::json_array::array(&masks)?;
+    expect(b"capacity masks",&drops,b"[256,256,256,256,256]")?;
+    fixed(b"batch cases",length(&report,b"/batches"),16)?;
+    let totals = list(&report,b"/all_drops/drops /all_drops/releases /all_drops/zero_length_releases /all_drops/released_bytes /all_drops/live_bytes /all_drops/rejected_changes")?;
+    expect(b"ownership checks",&totals,b"[1296,5248,2176,16716200,11625850,26245]")?;
+    close(&report,b"[\"batches\"]",&controls,&digest,fresh)
+}

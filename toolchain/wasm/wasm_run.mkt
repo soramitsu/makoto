@@ -1,0 +1,164 @@
+// Run a package generator. It sees the files it was given by name and
+// nothing else, and either writes every declared output or fails.
+// The limits are in wasm_exec, and the messages are those of kamotsu from
+// revision 48cecfbf.
+use wasm_exec::Files;
+use wasm_exec::Machine;
+use wasm_exec::ROW_FILE;
+use wasm_module::NONE;
+use wasm_vec::put_bytes;
+
+pub const MAX_TOOL: usize = 8388608;
+pub const MAX_INPUT: usize = 33554432;
+
+// The text of a stop code of wasm_exec, as wasmi words it where it can
+// happen there.
+pub fn put_stop(out: &mut Vec<u8>, stop: u64, detail: &[u8]) uses alloc {
+    if stop == wasm_exec::READ || stop == wasm_exec::WRITE {
+        if stop == wasm_exec::READ { put_bytes(&mut out,b"undeclared generator read: "); }
+        else { put_bytes(&mut out,b"undeclared generator write: "); }
+        put_quoted(&mut out,&detail);
+        return;
+    }
+    match stop {
+        1 => put_bytes(&mut out,b"wasm `unreachable` instruction executed"),
+        2 => put_bytes(&mut out,b"out of bounds memory access"),
+        3 => put_bytes(&mut out,b"undefined element: out of bounds table access"),
+        4 => put_bytes(&mut out,b"uninitialized element"),
+        5 => put_bytes(&mut out,b"indirect call type mismatch"),
+        6 => put_bytes(&mut out,b"integer divide by zero"),
+        7 => put_bytes(&mut out,b"integer overflow"),
+        8 => put_bytes(&mut out,b"call stack exhausted"),
+        9 => put_bytes(&mut out,b"all fuel consumed by WebAssembly"),
+        10 => put_bytes(&mut out,b"growth operation limited"),
+        11 => put_bytes(&mut out,b"negative generator buffer length"),
+        12 => put_bytes(&mut out,b"generator path must be 1 to 4096 UTF-8 bytes"),
+        13 => put_bytes(&mut out,b"generator buffer is outside its linear memory"),
+        14 => put_bytes(&mut out,b"generator path is not UTF-8"),
+        17 => put_bytes(&mut out,b"generator exceeded its file IO budget"),
+        18 => put_bytes(&mut out,b"generator exceeded its output size limit"),
+        19 => put_bytes(&mut out,b"generator repeats too many instructions that take no fuel"),
+        20 => put_bytes(&mut out,b"generator holds too many values"),
+        21 => put_bytes(&mut out,b"tail call to a host function"),
+        22 => put_bytes(&mut out,b"generator reached code that has no fuel cost"),
+        23 => put_bytes(&mut out,b"more than one table"),
+        24 => put_bytes(&mut out,b"table is larger than 16384 elements"),
+        25 => put_bytes(&mut out,b"memory is larger than 32 MiB"),
+        26 => put_bytes(&mut out,b"element segment is outside its table"),
+        27 => put_bytes(&mut out,b"data segment is outside its memory"),
+        28 => put_bytes(&mut out,b"a start function is not allowed"),
+        _ => put_bytes(&mut out,b"unknown stop"),
+    }
+}
+
+// A name between quotes, with control characters and quotes escaped.
+pub fn put_quoted(out: &mut Vec<u8>, name: &[u8]) uses alloc {
+    wasm_vec::put8(&mut out,34u8);
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if b == 34 || b == 92 { wasm_vec::put8(&mut out,92u8); wasm_vec::put8(&mut out,b); }
+        else if b == 0 { put_bytes(&mut out,b"\\0"); }
+        else if b == 9 { put_bytes(&mut out,b"\\t"); }
+        else if b == 10 { put_bytes(&mut out,b"\\n"); }
+        else if b == 13 { put_bytes(&mut out,b"\\r"); }
+        else if b < 32 || b == 127 {
+            put_bytes(&mut out,b"\\u{");
+            if b >= 16 { wasm_vec::put8(&mut out,48+b/16); }
+            let low = b%16;
+            wasm_vec::put8(&mut out,if low < 10 { 48+low } else { 87+low });
+            put_bytes(&mut out,b"}");
+        }
+        else { wasm_vec::put8(&mut out,b); }
+    }
+    wasm_vec::put8(&mut out,34u8);
+}
+
+fn stopped(before: &[u8], stop: u64, detail: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_bytes(&mut out,&before);
+    put_stop(&mut out,stop,&detail);
+    out
+}
+
+pub fn name(f: &Files, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let a = f.rows[i*ROW_FILE];
+    let b = f.rows[i*ROW_FILE+1];
+    put_bytes(&mut out,&f.names[a..b]);
+    out
+}
+
+pub fn content(f: &Files, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let a = f.rows[i*ROW_FILE+2];
+    let b = f.rows[i*ROW_FILE+3];
+    put_bytes(&mut out,&f.data[a..b]);
+    out
+}
+
+// Run `tool` and add what it wrote to `made`, in the order of `outputs`.
+// Only the names of `outputs` matter. The result is empty, or says why there
+// is no output. The machine is the caller's, so that it can see the fuel.
+pub fn run(tool: &[u8], inputs: &Files, outputs: &Files, x: &mut Machine, made: &mut Files) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if tool.len() > MAX_TOOL {
+        put_bytes(&mut out,b"generator exceeds the Wasm module size limit");
+        return out;
+    }
+    let mut total = 0usize;
+    for i in 0usize..wasm_exec::file_count(&inputs) { total += inputs.rows[i*ROW_FILE+3]-inputs.rows[i*ROW_FILE+2]; }
+    if total > MAX_INPUT {
+        put_bytes(&mut out,b"generator exceeds the input size limit");
+        return out;
+    }
+    let mut m = wasm_module::empty();
+    let mut b = wasm_body::empty();
+    match wasm_load::load(&tool,&mut m,&mut b) {
+        Ok(_) => {},
+        Err(e) => {
+            // An import that no one provides is found when linking.
+            if e.code == wasm_fault::IMPORT { put_bytes(&mut out,b"cannot instantiate generator: "); }
+            else { put_bytes(&mut out,b"invalid generator Wasm: "); }
+            wasm_fault::put(&mut out,e);
+            return out;
+        },
+    }
+    let linked = wasm_exec::instantiate(&tool,&m,&mut x);
+    if linked == wasm_exec::START { return stopped(b"invalid generator entry point: ",linked,b""); }
+    if linked != 0 { return stopped(b"cannot instantiate generator: ",linked,b""); }
+    if wasm_exec::exported(&tool,&m,b"memory",2) == NONE {
+        put_bytes(&mut out,b"generator must export memory");
+        return out;
+    }
+    let f = wasm_exec::exported(&tool,&m,b"generate",0);
+    let mut typed = f != NONE;
+    if typed {
+        let t = m.funcs[f];
+        typed = wasm_module::signature(&m,t,wasm_module::TYPE_PARAM_COUNT) == 0
+            && wasm_module::signature(&m,t,wasm_module::TYPE_RESULT_COUNT) == 0;
+    }
+    if !typed {
+        put_bytes(&mut out,b"generator must export generate() with no result");
+        return out;
+    }
+    let stop = wasm_exec::invoke(&tool,&m,&b,&mut x,&inputs,&outputs,f);
+    if stop != 0 {
+        let mut detail: Vec<u8> = vec_new();
+        put_bytes(&mut detail,&x.detail);
+        return stopped(b"generator stopped: ",stop,&detail);
+    }
+    for i in 0usize..wasm_exec::file_count(&outputs) {
+        if x.outputs[2*i] != NONE { continue; }
+        put_bytes(&mut out,b"generator did not write declared output ");
+        let missing = name(&outputs,i);
+        put_quoted(&mut out,&missing);
+        return out;
+    }
+    for i in 0usize..wasm_exec::file_count(&outputs) {
+        let whole = name(&outputs,i);
+        let start = x.outputs[2*i];
+        let end = x.outputs[2*i+1];
+        wasm_exec::add_file(&mut made,&whole,&x.written[start..end]);
+    }
+    out
+}

@@ -1,0 +1,768 @@
+use cmd_call::{Answers, Ending, answers, fail, inquire, lost, text_at};
+use cmd_cell::{row, rows};
+use cmd_host::{Class, Contents, finish, read, refuse, request, stopped, usage};
+use cmd_integer::{decimal, put_decimal};
+use cmd_kind::{Kind, put_kind, put_value};
+use cmd_fields::{Layout, declared};
+use cmd_options::{qualified, value};
+use cmd_value::{field, put_bool, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_exact_integer::{larger, magnitude};
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::{extend, push};
+
+const OPEN: u8 = 7;
+const DESCRIBE: u8 = 8;
+const PUBLISH: u8 = 17;
+
+/// The largest file of rows.
+const LIMIT: u64 = 16777216;
+/// The most scalars of a function on each side.
+const MOST: usize = 256;
+
+/// The options. A name or a file is the index of its argument, and 0 stands for an absent one,
+/// because an option comes before its value.
+struct Asked {
+    item: usize,
+    learned: usize,
+    model: usize,
+    input: usize,
+    inputs: usize,
+    limit: Option<BigInt>,
+}
+
+fn is(args: &[Vec<u8>], i: usize, s: &[u8]) -> bool {
+    i < args.len() && equal(&args[i], &s)
+}
+
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+/// Take the option at `f`, whose value is at `v`.
+fn option(args: &[Vec<u8>], f: usize, v: usize, a: &mut Asked, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if is(&args, f, "--item") && a.item == 0 {
+        a.item = v;
+        return qualified(&args, v, &mut why);
+    }
+    if is(&args, f, "--as") && a.learned == 0 {
+        a.learned = v;
+        return qualified(&args, v, &mut why);
+    }
+    if is(&args, f, "--model") && a.model == 0 {
+        a.model = v;
+        return true;
+    }
+    let free = a.input == 0 && a.inputs == 0;
+    if is(&args, f, "--input") && free {
+        a.input = v;
+        return true;
+    }
+    if is(&args, f, "--inputs") && free {
+        a.inputs = v;
+        return true;
+    }
+    if is(&args, f, "--max-error") && a.limit == None && v < args.len() {
+        match decimal(&args[v]) {
+            Some(n) => if n >= 0 {
+                a.limit = Some(n);
+                return true;
+            },
+            None => {}
+        }
+        why.text("--max-error takes a nonnegative decimal integer");
+        return false;
+    }
+    why.text("unexpected or repeated evaluation option `");
+    put_argument(&args, f, &mut why);
+    why.byte(96);
+    false
+}
+
+fn parse(args: &[Vec<u8>], why: &mut Buffer) -> Option<Asked>
+    uses alloc
+{
+    let mut a = Asked { item: 0, learned: 0, model: 0, input: 0, inputs: 0, limit: None };
+    let mut chosen = false;
+    let mut i: usize = 0;
+    while i < args.len()
+        decreases args.len() - i
+    {
+        if is(&args, i, "--evaluate") && !chosen {
+            chosen = true;
+            i += 1;
+        } else {
+            if args.len() - i < 2 || !value(&args, i + 1) {
+                why.text("expected a value after `");
+                put_argument(&args, i, &mut why);
+                why.byte(96);
+                return None;
+            }
+            let fine = option(&args, i, i + 1, &mut a, &mut why);
+            if !fine {
+                return None;
+            }
+            i += 2;
+        }
+    }
+    if a.input == 0 && a.inputs == 0 {
+        why.text("--evaluate requires --input JSON_ROW or --inputs FILE");
+        return None;
+    }
+    if a.learned == 0 && (a.model != 0 || a.limit != None) {
+        why.text("--model and --max-error compare with --as MODULE::FN");
+        return None;
+    }
+    if a.item == 0 {
+        why.text("--evaluate requires --item MODULE::FN");
+        return None;
+    }
+    Some(a)
+}
+
+/// The end of the command for a failure of the layout.
+fn stop(f: Failure) -> Result<(), Error>
+    uses io, alloc
+{
+    if f.kind == Error::Memory {
+        return Err(Error::Memory);
+    }
+    if f.text.len() == 0 {
+        let why = lost();
+        return Err(why);
+    }
+    refuse(&f.text)?;
+    finish(Class::Failure)
+}
+
+/// Open one of the two packages.
+fn open(which: &[u8]) -> Result<bool, Error>
+    uses io, alloc
+{
+    let v = inquire(OPEN, "evaluate", "package", &which)?;
+    match stopped(&v) {
+        Some(class) => {
+            finish(class)?;
+            Ok(false)
+        }
+        None => Ok(true),
+    }
+}
+
+/// The layout of one of the two functions.
+fn function(of: &[u8]) -> Result<Option<Layout>, Error>
+    uses io, alloc
+{
+    let v = inquire(DESCRIBE, "evaluate", "of", &of)?;
+    let reason = text_at(&v, "error")?;
+    match reason {
+        Some(s) => {
+            refuse(&s)?;
+            finish(Class::Failure)?;
+            return Ok(None);
+        }
+        None => {}
+    }
+    let at = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            let why = lost();
+            return Err(why);
+        }
+    };
+    let read = declared(&v, at, MOST, MOST);
+    match read {
+        Ok(l) => Ok(Some(l)),
+        Err(f) => {
+            stop(f)?;
+            Ok(None)
+        }
+    }
+}
+
+/// The rows that the options name.
+fn given(args: &[Vec<u8>], a: &Asked, kinds: &[Kind]) -> Result<Option<Vec<Vec<BigInt>>>, Error>
+    uses io, alloc
+{
+    let mut why = Buffer::new();
+    if a.input != 0 && a.input < args.len() {
+        let one = row(&kinds, &args[a.input], &mut why);
+        match one {
+            Some(x) => {
+                let mut all: Vec<Vec<BigInt>> = vec_new();
+                push(&mut all, x)?;
+                return Ok(Some(all));
+            }
+            None => {
+                fail(why)?;
+                return Ok(None);
+            }
+        }
+    }
+    if a.inputs >= args.len() {
+        return Err(Error::Domain);
+    }
+    let file = read(&args[a.inputs], LIMIT)?;
+    let found = match file {
+        Contents::Bytes(s) => rows(&kinds, &s, &mut why),
+        Contents::Failed(e) => {
+            why.text("cannot read --inputs ");
+            why.text(&args[a.inputs]);
+            why.text(": ");
+            why.text(&e);
+            None
+        }
+        Contents::Over => {
+            why.text("--inputs exceeds 16 MiB");
+            None
+        }
+    };
+    match found {
+        Some(all) => Ok(Some(all)),
+        None => {
+            fail(why)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Append a row without brackets.
+fn put_row(kinds: &[Kind], x: &[BigInt], b: &mut Buffer)
+    uses alloc
+{
+    for j in 0..kinds.len() {
+        if j > 0 {
+            b.text(", ");
+        }
+        if j < x.len() {
+            put_value(kinds[j], x[j], &mut b);
+        }
+    }
+}
+
+/// Append a row, with brackets unless it is one scalar.
+fn put_shown(kinds: &[Kind], x: &[BigInt], b: &mut Buffer)
+    uses alloc
+{
+    if kinds.len() != 1 {
+        b.byte(91);
+    }
+    put_row(&kinds, &x, &mut b);
+    if kinds.len() != 1 {
+        b.byte(93);
+    }
+}
+
+fn moved(all: &mut [Vec<BigInt>], i: usize) -> Vec<BigInt> {
+    if i < all.len() {
+        let one = mem_replace(&mut all[i], vec_new());
+        return one;
+    }
+    vec_new()
+}
+
+/// Append why a function has no result for the row `at`.
+fn put_end(name: &[u8], l: &Layout, rows: &[Vec<BigInt>], at: usize, a: &Answers, why: &mut Buffer)
+    uses alloc
+{
+    if a.end == Ending::Failed {
+        why.text(&name);
+        why.text(" failed at input [");
+        if at < rows.len() {
+            put_row(&l.inputs.kinds, &rows[at], &mut why);
+        }
+        why.text("]: ");
+    }
+    why.text(&a.reason);
+}
+
+/// The number of rows before the first one that violates the precondition.
+fn eligible(inside: &[bool]) -> usize {
+    for i in 0..inside.len() {
+        if !inside[i] {
+            return i;
+        }
+    }
+    inside.len()
+}
+
+/// Run one of the two functions on all rows. Its contract holds on each of them, or the command
+/// ends.
+fn run(of: &[u8], name: &[u8], l: &Layout, rows: &[Vec<BigInt>]) -> Result<
+    Option<Vec<Vec<BigInt>>>,
+    Error,
+>
+    uses io, alloc
+{
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for round in 0..rows.len() {
+        let start = out.len();
+        if start >= rows.len() {
+            break;
+        }
+        let found = answers("evaluate", &of, &l.inputs.kinds, &l.outputs.kinds, &rows, start)?;
+        let mut found = found;
+        let mut results = mem_replace(&mut found.rows, vec_new());
+        let mut why = Buffer::new();
+        let fine = eligible(&found.inside);
+        for i in 0..fine {
+            let y = moved(&mut results, i);
+            push(&mut out, y)?;
+        }
+        if fine < found.inside.len() {
+            why.text("input row ");
+            why.uint(out.len() as u64);
+            why.text(" violates the precondition of ");
+            why.text(&name);
+            fail(why)?;
+            return Ok(None);
+        }
+        if found.end != Ending::Done {
+            put_end(&name, &l, &rows, out.len(), &found, &mut why);
+            fail(why)?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Append a finished part to a long text. In the interpreter, a `Buffer` in a record is copied
+/// whenever it is lent, so long texts are not built in one.
+fn join(out: &mut Vec<u8>, part: Buffer) -> Result<(), Error>
+    uses alloc
+{
+    if part.full {
+        return Err(Error::Memory);
+    }
+    extend(&mut out, &part.data)
+}
+
+fn put_kinds(kinds: &[Kind], b: &mut Buffer)
+    uses alloc
+{
+    put_list(&mut b, kinds.len());
+    for j in 0..kinds.len() {
+        let mut name = Buffer::new();
+        put_kind(kinds[j], &mut name);
+        put_text(&mut b, &name.data);
+    }
+}
+
+/// Append a row as a list of truth values and decimal texts.
+fn put_values(kinds: &[Kind], x: &[BigInt], b: &mut Buffer)
+    uses alloc
+{
+    put_list(&mut b, kinds.len());
+    for j in 0..kinds.len() {
+        let n: BigInt = if j < x.len() { x[j] } else { 0 };
+        if kinds[j] == Kind::Bool {
+            put_bool(&mut b, n != 0);
+        } else {
+            put_decimal_text(n, &mut b);
+        }
+    }
+}
+
+fn put_decimal_text(n: BigInt, b: &mut Buffer)
+    uses alloc
+{
+    let mut digits = Buffer::new();
+    put_decimal(n, &mut digits);
+    put_text(&mut b, &digits.data);
+    if digits.full {
+        b.full = true;
+    }
+}
+
+/// Send the result. `extra` is the entry `comparison` or nothing.
+fn publish(l: &Layout, count: usize, extra: Buffer, items: &[u8], text: &[u8]) -> Result<
+    bool,
+    Error,
+>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "evaluate");
+    put_key(&mut b, "report");
+    put_map(&mut b, if extra.data.len() > 0 { 4 } else { 3 });
+    b.text(&extra.data);
+    put_key(&mut b, "input_types");
+    put_kinds(&l.inputs.kinds, &mut b);
+    put_key(&mut b, "output_types");
+    put_kinds(&l.outputs.kinds, &mut b);
+    put_key(&mut b, "rows");
+    put_list(&mut b, count);
+    b.text(&items);
+    put_key(&mut b, "text");
+    put_text(&mut b, &text);
+    if extra.full {
+        return Err(Error::Memory);
+    }
+    let v = request(PUBLISH, b)?;
+    match stopped(&v) {
+        Some(class) => {
+            finish(class)?;
+            Ok(false)
+        }
+        None => Ok(true),
+    }
+}
+
+/// Print the results of one function.
+fn show(
+    name: &[u8],
+    human: bool,
+    l: &Layout,
+    rows: &[Vec<BigInt>],
+    expected: &[Vec<BigInt>],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut text: Vec<u8> = vec_new();
+    let mut items: Vec<u8> = vec_new();
+    let n: usize = if rows.len() < expected.len() { rows.len() } else { expected.len() };
+    for i in 0..n {
+        let mut b = Buffer::new();
+        if human {
+            b.text(&name);
+            b.byte(40);
+            put_row(&l.inputs.kinds, &rows[i], &mut b);
+            b.text(") = ");
+            put_shown(&l.outputs.kinds, &expected[i], &mut b);
+            b.byte(10);
+            join(&mut text, b)?;
+        } else {
+            put_map(&mut b, 2);
+            put_key(&mut b, "input");
+            put_values(&l.inputs.kinds, &rows[i], &mut b);
+            put_key(&mut b, "output");
+            put_values(&l.outputs.kinds, &expected[i], &mut b);
+            join(&mut items, b)?;
+        }
+    }
+    let count: usize = if human { 0 } else { n };
+    let shown = publish(&l, count, Buffer::new(), &items, &text)?;
+    if shown { finish(Class::Success) } else { Ok(()) }
+}
+
+/// The errors over all rows.
+#[derive(Copy)]
+struct Sums {
+    exact: u64,
+    most: BigInt,
+    total: BigInt,
+}
+
+/// The difference of each output.
+fn differences(y: &[BigInt], z: &[BigInt]) -> Result<Vec<BigInt>, Error>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for j in 0..y.len() {
+        if j < z.len() {
+            push(&mut out, z[j] - y[j])?;
+        }
+    }
+    Ok(out)
+}
+
+fn sizes(signed: &[BigInt]) -> Result<Vec<BigInt>, Error>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for j in 0..signed.len() {
+        push(&mut out, magnitude(signed[j]))?;
+    }
+    Ok(out)
+}
+
+/// Append integers as a list of decimal texts.
+fn put_integers(x: &[BigInt], b: &mut Buffer)
+    uses alloc
+{
+    put_list(&mut b, x.len());
+    for j in 0..x.len() {
+        put_decimal_text(x[j], &mut b);
+    }
+}
+
+/// Append the four lines about one row.
+fn put_lines(
+    l: &Layout,
+    x: &[BigInt],
+    y: &[BigInt],
+    z: &[BigInt],
+    signed: &[BigInt],
+    b: &mut Buffer,
+)
+    uses alloc
+{
+    b.text("input ");
+    put_shown(&l.inputs.kinds, &x, &mut b);
+    b.text("\n  original ");
+    put_shown(&l.outputs.kinds, &y, &mut b);
+    b.text("\n  learned  ");
+    put_shown(&l.outputs.kinds, &z, &mut b);
+    b.text("\n  error    ");
+    if signed.len() != 1 {
+        b.byte(91);
+    }
+    for j in 0..signed.len() {
+        if j > 0 {
+            b.text(", ");
+        }
+        put_decimal(signed[j], &mut b);
+    }
+    if signed.len() != 1 {
+        b.byte(93);
+    }
+    b.byte(10);
+}
+
+/// Append the record of one row.
+fn put_item(
+    l: &Layout,
+    x: &[BigInt],
+    y: &[BigInt],
+    z: &[BigInt],
+    signed: &[BigInt],
+    sizes: &[BigInt],
+    exact: bool,
+    b: &mut Buffer,
+)
+    uses alloc
+{
+    put_map(&mut b, 6);
+    put_key(&mut b, "absolute_error");
+    put_integers(&sizes, &mut b);
+    put_key(&mut b, "exact");
+    put_bool(&mut b, exact);
+    put_key(&mut b, "input");
+    put_values(&l.inputs.kinds, &x, &mut b);
+    put_key(&mut b, "learned");
+    put_values(&l.outputs.kinds, &z, &mut b);
+    put_key(&mut b, "original");
+    put_values(&l.outputs.kinds, &y, &mut b);
+    put_key(&mut b, "signed_error");
+    put_integers(&signed, &mut b);
+}
+
+/// Append the entry `comparison`.
+fn put_comparison(count: usize, s: Sums, limit: Option<BigInt>, b: &mut Buffer)
+    uses alloc
+{
+    put_key(&mut b, "comparison");
+    put_map(&mut b, 6);
+    put_key(&mut b, "exact");
+    put_uint(&mut b, s.exact);
+    put_key(&mut b, "inputs");
+    put_uint(&mut b, count as u64);
+    put_key(&mut b, "limit");
+    match limit {
+        Some(n) => put_decimal_text(n, &mut b),
+        None => put_null(&mut b),
+    }
+    put_key(&mut b, "max_error");
+    put_decimal_text(s.most, &mut b);
+    put_key(&mut b, "total_error");
+    put_decimal_text(s.total, &mut b);
+    put_key(&mut b, "within_limit");
+    match limit {
+        Some(n) => put_bool(&mut b, s.most <= n),
+        None => put_null(&mut b),
+    }
+}
+
+/// Compare the results of the two functions and print them.
+fn compare(
+    human: bool,
+    limit: Option<BigInt>,
+    l: &Layout,
+    rows: &[Vec<BigInt>],
+    expected: &[Vec<BigInt>],
+    actual: &[Vec<BigInt>],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut text: Vec<u8> = vec_new();
+    let mut items: Vec<u8> = vec_new();
+    let mut s = Sums { exact: 0, most: 0, total: 0 };
+    let n = rows.len();
+    if expected.len() != n || actual.len() != n {
+        let why = lost();
+        return Err(why);
+    }
+    for i in 0..n
+        invariant expected.len() == n && actual.len() == n && rows.len() == n
+    {
+        let signed = differences(&expected[i], &actual[i])?;
+        let sizes = sizes(&signed)?;
+        let mut exact = true;
+        for j in 0..sizes.len() {
+            exact = exact && sizes[j] == 0;
+            s.most = larger(s.most, sizes[j]);
+            s.total = s.total + sizes[j];
+        }
+        if exact {
+            s.exact = s.exact +% 1;
+        }
+        let mut b = Buffer::new();
+        if human {
+            put_lines(&l, &rows[i], &expected[i], &actual[i], &signed, &mut b);
+            join(&mut text, b)?;
+        } else {
+            put_item(&l, &rows[i], &expected[i], &actual[i], &signed, &sizes, exact, &mut b);
+            join(&mut items, b)?;
+        }
+    }
+    let mut extra = Buffer::new();
+    put_comparison(n, s, limit, &mut extra);
+    if human {
+        let mut b = Buffer::new();
+        b.uint(s.exact);
+        b.text(" of ");
+        b.uint(n as u64);
+        b.text(" inputs exact, maximum error ");
+        put_decimal(s.most, &mut b);
+        b.text(", total error ");
+        put_decimal(s.total, &mut b);
+        b.text(".\n");
+        join(&mut text, b)?;
+    }
+    let shown = publish(&l, if human { 0 } else { n }, extra, &items, &text)?;
+    if !shown {
+        return Ok(());
+    }
+    match limit {
+        Some(most) => if s.most > most {
+            // The host has said so.
+            return finish(Class::Failure);
+        },
+        None => {}
+    }
+    finish(Class::Success)
+}
+
+fn alike(a: &[Kind], b: &[Kind]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for j in 0..a.len() {
+        if a[j] != b[j] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Open the package of the learned function and compare.
+fn against(
+    args: &[Vec<u8>],
+    a: &Asked,
+    human: bool,
+    l: &Layout,
+    rows: &[Vec<BigInt>],
+    expected: &[Vec<BigInt>],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    if a.model != 0 {
+        let fine = open("model")?;
+        if !fine {
+            return Ok(());
+        }
+    }
+    let learned = match function("learned")? {
+        Some(l) => l,
+        None => {
+            return Ok(());
+        }
+    };
+    if a.item >= args.len() || a.learned >= args.len() {
+        return Err(Error::Domain);
+    }
+    let same = alike(&learned.inputs.kinds, &l.inputs.kinds)
+        && alike(&learned.outputs.kinds, &l.outputs.kinds);
+    if !same {
+        let mut why = Buffer::new();
+        why.text(&args[a.item]);
+        why.text(" and ");
+        why.text(&args[a.learned]);
+        why.text(" need matching input and output coordinates");
+        return fail(why);
+    }
+    match run("learned", &args[a.learned], &learned, &rows)? {
+        Some(actual) => compare(human, a.limit, &l, &rows, &expected, &actual),
+        None => Ok(()),
+    }
+}
+
+fn command(args: &[Vec<u8>], human: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut why = Buffer::new();
+    let found = parse(&args, &mut why);
+    let a = match found {
+        Some(a) => a,
+        None => {
+            if why.full {
+                return Err(Error::Memory);
+            }
+            return usage(&why.data);
+        }
+    };
+    let fine = open("this")?;
+    if !fine {
+        return Ok(());
+    }
+    let l = match function("original")? {
+        Some(l) => l,
+        None => {
+            return Ok(());
+        }
+    };
+    let rows = match given(&args, &a, &l.inputs.kinds)? {
+        Some(v) => v,
+        None => {
+            return Ok(());
+        }
+    };
+    if a.item >= args.len() {
+        return Err(Error::Domain);
+    }
+    let expected = match run("original", &args[a.item], &l, &rows)? {
+        Some(v) => v,
+        None => {
+            return Ok(());
+        }
+    };
+    if a.learned == 0 {
+        return show(&args[a.item], human, &l, &rows, &expected);
+    }
+    against(&args, &a, human, &l, &rows, &expected)
+}
+
+pub fn evaluate(args: &[Vec<u8>], human: bool) -> Result<(), Error> {
+    let done = command(&args, human);
+    // Only a refused reservation has its own exit status.
+    let failed: u8 = match done {
+        Ok(_) => 0,
+        Err(e) => if e == Error::Memory { 1 } else { 2 },
+    };
+    if failed == 0 {
+        return Ok(());
+    }
+    if failed == 1 {
+        return Err(Error::Memory);
+    }
+    Err(Error::Io(-5))
+}

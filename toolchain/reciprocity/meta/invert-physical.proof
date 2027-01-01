@@ -1,0 +1,44 @@
+; Physical views give one packed row per live base address.
+; Transfer the equalities of packed rows to the abstract row array.
+(def FvRows (-> RwMemory MsState RwAddr JfAddr BiI RwAddr Prop)
+  (fn m RwMemory S MsState addr RwAddr at JfAddr N BiI F RwAddr
+    (Pi i BiI (-> (BiLt i N) (RwSame (m S (addr i)) (FwPack (FvSlice at F i)))))))
+(thm FvCopy
+  (Pi r RwRow s RwRow a RwRow b RwRow f (-> RwRow RwRow)
+    (-> (RwSame r a) (RwSame s b) (RwSame a (f b)) (RwSame r (f s))))
+  (fn r RwRow s RwRow a RwRow b RwRow f (-> RwRow RwRow)
+      ra (RwSame r a) sb (RwSame s b) eq (RwSame a (f b))
+    (IcReadBack (fn x RwRow (RwSame r (f x))) s b sb
+      (IcReadBack (fn x RwRow (RwSame x (f b))) r a ra eq))))
+(thm FvWrite
+  (-> BiInj BiSep (Pi m RwMemory S MsState U MsState addr RwAddr at JfAddr
+      N BiI n BiI F RwAddr v MsWord G RwAddr
+    (-> (BiNat N) (BiLt n N) (RwLayout S addr N)
+        (FvRows m S addr at N F) (FvRows m U addr at N G)
+        (FvUpdate at N n F v G) (IcWrite m S U (addr n) v))))
+  (fn inj BiInj sep BiSep m RwMemory S MsState U MsState addr RwAddr at JfAddr
+      N BiI n BiI F RwAddr v MsWord G RwAddr size (BiNat N) lt (BiLt n N)
+      layout (RwLayout S addr N) old (FvRows m S addr at N F) new (FvRows m U addr at N G)
+      change (FvUpdate at N n F v G)
+    (let copy (fn i BiI
+          (FvCopy (m U (addr i)) (m S (addr i)) (FwPack (FvSlice at G i)) (FwPack (FvSlice at F i))))
+    (let other (fn j MsWord (Or (McWordEq (addr n) j) (RwSame (m U j) (m S j))))
+    (let nat (fn i BiI small (BiLt i N) (PtNatural inj sep N size i (BlBefore i N small)))
+    (let rest (right (McWordEq (G (at n Pk6)) v) (FvRest at N n F G) change)
+      (pair (RwSame (m U (addr n)) (IcPut (m S (addr n)) v))
+        (Pi j MsWord (-> (McLive S j) (other j)))
+        (copy n (fn r RwRow (IcPut r v)) (new n lt) (old n lt)
+          (FvTarget inj sep at N n F v G lt change))
+        (fn j MsWord live (McLive S j)
+          (mp (McLive S j) (RwBefore addr N j) (layout j) live (other j)
+            (fn i BiI small (BiLt i N) id (McWordEq (addr i) j)
+              (let same (McWordEq (addr n) (addr i))
+              (let keeps (RwSame (m U (addr i)) (m S (addr i)))
+                (id other
+                  (BiCompare inj sep i n (nat i small) (nat n lt) (other (addr i))
+                    (fn eq (BiEq i n)
+                      (inl same keeps (BiSym i n eq (fn k BiI (McWordEq (addr n) (addr k)))
+                        (RwId (addr n)))))
+                    (fn ne (BiNe i n)
+                      (inr same keeps (copy i (fn r RwRow r) (new i small) (old i small)
+                        (FvKeep at N n i F G rest small ne))))))))))))))))))

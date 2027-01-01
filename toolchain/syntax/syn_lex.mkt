@@ -1,0 +1,1045 @@
+// The lexer (kotowari/01-language.md, section 1).
+//
+// `lex` turns a source text into tokens and comments. It never fails. Every
+// lexical error is a diagnostic, and a malformed token becomes an ERROR token
+// so that the parser can go on without a second message. The last token is
+// always EOF, empty at the end of the text.
+//
+// A token takes two cells: kind | radix << 8 | suffix << 16 | text << 32, and
+// lo | hi << 32. The text is an id of the tree's table: the name of a NAME or
+// LABEL (without the quote), the decimal value of a NUMBER, the decoded bytes
+// of a TEXT or BYTES. The spelling is the source under the span.
+//
+// A comment takes two cells: its kind and its packed span. The span of a line
+// comment excludes the line end.
+use diag::Diagnostics;
+use diag::Span;
+use syn_ast::Ast;
+use syn_codes::put;
+use syn_codes::refuse;
+use syn_codes::report;
+use syn_codes::report3;
+
+pub const EOF: usize = 0;
+pub const ERROR: usize = 1;
+pub const NAME: usize = 2;
+pub const NUMBER: usize = 3;
+pub const LABEL: usize = 4;
+pub const TEXT: usize = 5;
+pub const BYTES: usize = 6;
+
+// A reserved word is KEYWORD plus its text id.
+pub const KEYWORD: usize = 8;
+pub const KW_AS: usize = 9;
+pub const KW_ASSERT: usize = 10;
+pub const KW_ASSUME: usize = 11;
+pub const KW_AXIOM: usize = 12;
+pub const KW_BY: usize = 13;
+pub const KW_CONST: usize = 14;
+pub const KW_DECREASES: usize = 15;
+pub const KW_ELSE: usize = 16;
+pub const KW_ENSURES: usize = 17;
+pub const KW_ENUM: usize = 18;
+pub const KW_EXAMPLE: usize = 19;
+pub const KW_EXISTS: usize = 20;
+pub const KW_FALSE: usize = 21;
+pub const KW_FN: usize = 22;
+pub const KW_FORALL: usize = 23;
+pub const KW_GHOST: usize = 24;
+pub const KW_IF: usize = 25;
+pub const KW_IN: usize = 26;
+pub const KW_INVARIANT: usize = 27;
+pub const KW_LEMMA: usize = 28;
+pub const KW_LET: usize = 29;
+pub const KW_MATCH: usize = 30;
+pub const KW_MOD: usize = 31;
+pub const KW_MUT: usize = 32;
+pub const KW_OLD: usize = 33;
+pub const KW_PROOF: usize = 34;
+pub const KW_PUB: usize = 35;
+pub const KW_REQUIRES: usize = 36;
+pub const KW_RESULT: usize = 37;
+pub const KW_RETURN: usize = 38;
+pub const KW_SELF_VALUE: usize = 39;
+pub const KW_SPEC: usize = 40;
+pub const KW_STRUCT: usize = 41;
+pub const KW_TRUE: usize = 42;
+pub const KW_TYPE: usize = 43;
+pub const KW_UNREACHABLE: usize = 44;
+pub const KW_USE: usize = 45;
+pub const KW_USES: usize = 46;
+pub const KW_WHERE: usize = 47;
+pub const KW_WHILE: usize = 48;
+pub const KW_BOOL: usize = 49;
+pub const KW_I8: usize = 50;
+pub const KW_I16: usize = 51;
+pub const KW_I32: usize = 52;
+pub const KW_I64: usize = 53;
+pub const KW_U8: usize = 54;
+pub const KW_U16: usize = 55;
+pub const KW_U32: usize = 56;
+pub const KW_U64: usize = 57;
+pub const KW_USIZE: usize = 58;
+pub const KW_INT: usize = 59;
+pub const KW_NAT: usize = 60;
+pub const KW_OPTION: usize = 61;
+pub const KW_SEQ: usize = 62;
+pub const KW_SOME: usize = 63;
+pub const KW_NONE: usize = 64;
+pub const KW_UNDERSCORE: usize = 65;
+pub const KW_BREAK: usize = 66;
+pub const KW_CONTINUE: usize = 67;
+pub const KW_EXTERN: usize = 68;
+pub const KW_FOR: usize = 69;
+pub const KW_IMPL: usize = 70;
+pub const KW_LOOP: usize = 71;
+pub const KW_PARTIAL: usize = 72;
+pub const KW_TRAIT: usize = 73;
+pub const KW_TRUSTED: usize = 74;
+pub const KW_MOVE: usize = 75;
+pub const KW_SELF_TYPE: usize = 76;
+pub const KW_ISIZE: usize = 77;
+pub const KW_I128: usize = 78;
+pub const KW_U128: usize = 79;
+pub const KW_CHAR: usize = 80;
+pub const KW_STR: usize = 81;
+pub const KW_F32: usize = 82;
+pub const KW_F64: usize = 83;
+
+pub const P_IFF: usize = 96; // <==>
+pub const P_SHL_ASSIGN: usize = 97; // <<=
+pub const P_SHL_WRAP: usize = 98; // <<%
+pub const P_SHL: usize = 99; // <<
+pub const P_LE: usize = 100; // <=
+pub const P_LT: usize = 101; // <
+pub const P_SHR_ASSIGN: usize = 102; // >>=
+pub const P_SHR: usize = 103; // >>
+pub const P_GE: usize = 104; // >=
+pub const P_GT: usize = 105; // >
+pub const P_IMPLIES: usize = 106; // ==>
+pub const P_EQ_EQ: usize = 107; // ==
+pub const P_FAT_ARROW: usize = 108; // =>
+pub const P_EQ: usize = 109; // =
+pub const P_PLUS_WRAP: usize = 110; // +%
+pub const P_PLUS_ASSIGN: usize = 111; // +=
+pub const P_PLUS: usize = 112; // +
+pub const P_MINUS_WRAP: usize = 113; // -%
+pub const P_MINUS_ASSIGN: usize = 114; // -=
+pub const P_ARROW: usize = 115; // ->
+pub const P_MINUS: usize = 116; // -
+pub const P_STAR_WRAP: usize = 117; // *%
+pub const P_STAR_ASSIGN: usize = 118; // *=
+pub const P_STAR: usize = 119; // *
+pub const P_SLASH_ASSIGN: usize = 120; // /=
+pub const P_SLASH: usize = 121; // /
+pub const P_PERCENT_ASSIGN: usize = 122; // %=
+pub const P_PERCENT: usize = 123; // %
+pub const P_AND_AND: usize = 124; // &&
+pub const P_AND_ASSIGN: usize = 125; // &=
+pub const P_AND: usize = 126; // &
+pub const P_OR_OR: usize = 127; // ||
+pub const P_OR_ASSIGN: usize = 128; // |=
+pub const P_OR: usize = 129; // |
+pub const P_CARET_ASSIGN: usize = 130; // ^=
+pub const P_CARET: usize = 131; // ^
+pub const P_NE: usize = 132; // !=
+pub const P_BANG: usize = 133; // !
+pub const P_DOT_DOT_EQ: usize = 134; // ..=
+pub const P_DOT_DOT: usize = 135; // ..
+pub const P_DOT: usize = 136; // .
+pub const P_COLON_COLON: usize = 137; // ::
+pub const P_COLON: usize = 138; // :
+pub const P_COMMA: usize = 139; // ,
+pub const P_SEMI: usize = 140; // ;
+pub const P_LPAREN: usize = 141; // (
+pub const P_RPAREN: usize = 142; // )
+pub const P_LBRACKET: usize = 143; // [
+pub const P_RBRACKET: usize = 144; // ]
+pub const P_LBRACE: usize = 145; // {
+pub const P_RBRACE: usize = 146; // }
+pub const P_HASH: usize = 147; // #
+pub const P_QUESTION: usize = 148; // ?
+pub const P_AT: usize = 149; // @
+pub const P_AS_WRAP: usize = 150; // as%
+
+pub const LINE_COMMENT: usize = 0;
+pub const DOC_COMMENT: usize = 1;
+pub const BLOCK_COMMENT: usize = 2;
+
+// Longest byte string, decoded.
+const MAX_BYTES: usize = 65535;
+
+pub struct Tokens { pub cells: Vec<usize>, pub comments: Vec<usize>, pos: usize, file: usize, quotes: bool }
+
+fn cell(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+pub fn count(t: &Tokens) -> usize {
+    t.cells.len() / 2
+}
+
+pub fn kind(t: &Tokens, i: usize) -> usize {
+    t.cells[2 * i] & 255
+}
+
+pub fn radix(t: &Tokens, i: usize) -> usize {
+    t.cells[2 * i] >> 8 & 255
+}
+
+pub fn suffix(t: &Tokens, i: usize) -> usize {
+    t.cells[2 * i] >> 16 & 255
+}
+
+pub fn text(t: &Tokens, i: usize) -> usize {
+    t.cells[2 * i] >> 32
+}
+
+pub fn lo(t: &Tokens, i: usize) -> usize {
+    t.cells[2 * i + 1] & 4294967295
+}
+
+pub fn hi(t: &Tokens, i: usize) -> usize {
+    t.cells[2 * i + 1] >> 32
+}
+
+pub fn comment_count(t: &Tokens) -> usize {
+    t.comments.len() / 2
+}
+
+pub fn comment_kind(t: &Tokens, i: usize) -> usize {
+    t.comments[2 * i]
+}
+
+pub fn comment_lo(t: &Tokens, i: usize) -> usize {
+    t.comments[2 * i + 1] & 4294967295
+}
+
+pub fn comment_hi(t: &Tokens, i: usize) -> usize {
+    t.comments[2 * i + 1] >> 32
+}
+
+pub fn is_keyword(kind: usize) -> bool {
+    kind > KEYWORD && kind <= KW_F64
+}
+
+// The integer type that a keyword names, or 0.
+pub fn int_type(kind: usize) -> usize {
+    if kind >= KW_I8 && kind <= KW_USIZE { return kind - KW_I8 + syn_ast::I8; }
+    if kind == KW_U128 { return syn_ast::U128; }
+    if kind == KW_I128 { return syn_ast::I128; }
+    0
+}
+
+// The keyword of an integer type of `syn_ast`.
+pub fn int_keyword(t: usize) -> usize {
+    if t <= syn_ast::USIZE { return KW_I8 + t - syn_ast::I8; }
+    if t == syn_ast::U128 { KW_U128 } else { KW_I128 }
+}
+
+// The token of a binary operator of `syn_ast`.
+pub fn operator(op: usize) -> usize {
+    if op == syn_ast::OP_IFF { return P_IFF; }
+    if op == syn_ast::OP_IMPLIES { return P_IMPLIES; }
+    if op == syn_ast::OP_OR { return P_OR_OR; }
+    if op == syn_ast::OP_AND { return P_AND_AND; }
+    if op == syn_ast::OP_EQ { return P_EQ_EQ; }
+    if op == syn_ast::OP_NE { return P_NE; }
+    if op == syn_ast::OP_LT { return P_LT; }
+    if op == syn_ast::OP_LE { return P_LE; }
+    if op == syn_ast::OP_GT { return P_GT; }
+    if op == syn_ast::OP_GE { return P_GE; }
+    if op == syn_ast::OP_BIT_OR { return P_OR; }
+    if op == syn_ast::OP_BIT_XOR { return P_CARET; }
+    if op == syn_ast::OP_BIT_AND { return P_AND; }
+    if op == syn_ast::OP_SHL { return P_SHL; }
+    if op == syn_ast::OP_SHR { return P_SHR; }
+    if op == syn_ast::OP_SHL_WRAP { return P_SHL_WRAP; }
+    if op == syn_ast::OP_ADD { return P_PLUS; }
+    if op == syn_ast::OP_SUB { return P_MINUS; }
+    if op == syn_ast::OP_ADD_WRAP { return P_PLUS_WRAP; }
+    if op == syn_ast::OP_SUB_WRAP { return P_MINUS_WRAP; }
+    if op == syn_ast::OP_MUL { return P_STAR; }
+    if op == syn_ast::OP_DIV { return P_SLASH; }
+    if op == syn_ast::OP_REM { return P_PERCENT; }
+    P_STAR_WRAP
+}
+
+// The token of an assignment with operator `op`, 0 for `=`.
+pub fn assignment(op: usize) -> usize {
+    if op == 0 { return P_EQ; }
+    if op == syn_ast::OP_ADD { return P_PLUS_ASSIGN; }
+    if op == syn_ast::OP_SUB { return P_MINUS_ASSIGN; }
+    if op == syn_ast::OP_MUL { return P_STAR_ASSIGN; }
+    if op == syn_ast::OP_DIV { return P_SLASH_ASSIGN; }
+    if op == syn_ast::OP_REM { return P_PERCENT_ASSIGN; }
+    if op == syn_ast::OP_BIT_AND { return P_AND_ASSIGN; }
+    if op == syn_ast::OP_BIT_OR { return P_OR_ASSIGN; }
+    if op == syn_ast::OP_BIT_XOR { return P_CARET_ASSIGN; }
+    if op == syn_ast::OP_SHL { return P_SHL_ASSIGN; }
+    P_SHR_ASSIGN
+}
+
+// The spelling of a punctuation token.
+pub fn spell(out: &mut Vec<u8>, kind: usize) uses alloc {
+    if kind == P_IFF { put(&mut out, b"<==>"); return; }
+    if kind == P_SHL_ASSIGN { put(&mut out, b"<<="); return; }
+    if kind == P_SHL_WRAP { put(&mut out, b"<<%"); return; }
+    if kind == P_SHL { put(&mut out, b"<<"); return; }
+    if kind == P_LE { put(&mut out, b"<="); return; }
+    if kind == P_LT { put(&mut out, b"<"); return; }
+    if kind == P_SHR_ASSIGN { put(&mut out, b">>="); return; }
+    if kind == P_SHR { put(&mut out, b">>"); return; }
+    if kind == P_GE { put(&mut out, b">="); return; }
+    if kind == P_GT { put(&mut out, b">"); return; }
+    if kind == P_IMPLIES { put(&mut out, b"==>"); return; }
+    if kind == P_EQ_EQ { put(&mut out, b"=="); return; }
+    if kind == P_FAT_ARROW { put(&mut out, b"=>"); return; }
+    if kind == P_EQ { put(&mut out, b"="); return; }
+    if kind == P_PLUS_WRAP { put(&mut out, b"+%"); return; }
+    if kind == P_PLUS_ASSIGN { put(&mut out, b"+="); return; }
+    if kind == P_PLUS { put(&mut out, b"+"); return; }
+    if kind == P_MINUS_WRAP { put(&mut out, b"-%"); return; }
+    if kind == P_MINUS_ASSIGN { put(&mut out, b"-="); return; }
+    if kind == P_ARROW { put(&mut out, b"->"); return; }
+    if kind == P_MINUS { put(&mut out, b"-"); return; }
+    if kind == P_STAR_WRAP { put(&mut out, b"*%"); return; }
+    if kind == P_STAR_ASSIGN { put(&mut out, b"*="); return; }
+    if kind == P_STAR { put(&mut out, b"*"); return; }
+    if kind == P_SLASH_ASSIGN { put(&mut out, b"/="); return; }
+    if kind == P_SLASH { put(&mut out, b"/"); return; }
+    if kind == P_PERCENT_ASSIGN { put(&mut out, b"%="); return; }
+    if kind == P_PERCENT { put(&mut out, b"%"); return; }
+    if kind == P_AND_AND { put(&mut out, b"&&"); return; }
+    if kind == P_AND_ASSIGN { put(&mut out, b"&="); return; }
+    if kind == P_AND { put(&mut out, b"&"); return; }
+    if kind == P_OR_OR { put(&mut out, b"||"); return; }
+    if kind == P_OR_ASSIGN { put(&mut out, b"|="); return; }
+    if kind == P_OR { put(&mut out, b"|"); return; }
+    if kind == P_CARET_ASSIGN { put(&mut out, b"^="); return; }
+    if kind == P_CARET { put(&mut out, b"^"); return; }
+    if kind == P_NE { put(&mut out, b"!="); return; }
+    if kind == P_BANG { put(&mut out, b"!"); return; }
+    if kind == P_DOT_DOT_EQ { put(&mut out, b"..="); return; }
+    if kind == P_DOT_DOT { put(&mut out, b".."); return; }
+    if kind == P_DOT { put(&mut out, b"."); return; }
+    if kind == P_COLON_COLON { put(&mut out, b"::"); return; }
+    if kind == P_COLON { put(&mut out, b":"); return; }
+    if kind == P_COMMA { put(&mut out, b","); return; }
+    if kind == P_SEMI { put(&mut out, b";"); return; }
+    if kind == P_LPAREN { put(&mut out, b"("); return; }
+    if kind == P_RPAREN { put(&mut out, b")"); return; }
+    if kind == P_LBRACKET { put(&mut out, b"["); return; }
+    if kind == P_RBRACKET { put(&mut out, b"]"); return; }
+    if kind == P_LBRACE { put(&mut out, b"{"); return; }
+    if kind == P_RBRACE { put(&mut out, b"}"); return; }
+    if kind == P_HASH { put(&mut out, b"#"); return; }
+    if kind == P_QUESTION { put(&mut out, b"?"); return; }
+    if kind == P_AT { put(&mut out, b"@"); return; }
+    if kind == P_AS_WRAP { put(&mut out, b"as%"); return; }
+}
+
+// The punctuation that starts with these four bytes, or 0. The longest
+// spelling wins. Words handle `as%`.
+fn punctuation(a: u8, b: u8, c: u8, d: u8) -> usize {
+    if a == 60 {
+        if b == 61 && c == 61 && d == 62 { return P_IFF; }
+        if b == 60 && c == 61 { return P_SHL_ASSIGN; }
+        if b == 60 && c == 37 { return P_SHL_WRAP; }
+        if b == 60 { return P_SHL; }
+        if b == 61 { return P_LE; }
+        return P_LT;
+    }
+    if a == 62 {
+        if b == 62 && c == 61 { return P_SHR_ASSIGN; }
+        if b == 62 { return P_SHR; }
+        if b == 61 { return P_GE; }
+        return P_GT;
+    }
+    if a == 61 {
+        if b == 61 && c == 62 { return P_IMPLIES; }
+        if b == 61 { return P_EQ_EQ; }
+        if b == 62 { return P_FAT_ARROW; }
+        return P_EQ;
+    }
+    if a == 43 {
+        if b == 37 { return P_PLUS_WRAP; }
+        if b == 61 { return P_PLUS_ASSIGN; }
+        return P_PLUS;
+    }
+    if a == 45 {
+        if b == 37 { return P_MINUS_WRAP; }
+        if b == 61 { return P_MINUS_ASSIGN; }
+        if b == 62 { return P_ARROW; }
+        return P_MINUS;
+    }
+    if a == 42 {
+        if b == 37 { return P_STAR_WRAP; }
+        if b == 61 { return P_STAR_ASSIGN; }
+        return P_STAR;
+    }
+    if a == 47 {
+        if b == 61 { return P_SLASH_ASSIGN; }
+        return P_SLASH;
+    }
+    if a == 37 {
+        if b == 61 { return P_PERCENT_ASSIGN; }
+        return P_PERCENT;
+    }
+    if a == 38 {
+        if b == 38 { return P_AND_AND; }
+        if b == 61 { return P_AND_ASSIGN; }
+        return P_AND;
+    }
+    if a == 124 {
+        if b == 124 { return P_OR_OR; }
+        if b == 61 { return P_OR_ASSIGN; }
+        return P_OR;
+    }
+    if a == 94 {
+        if b == 61 { return P_CARET_ASSIGN; }
+        return P_CARET;
+    }
+    if a == 33 {
+        if b == 61 { return P_NE; }
+        return P_BANG;
+    }
+    if a == 46 {
+        if b == 46 && c == 61 { return P_DOT_DOT_EQ; }
+        if b == 46 { return P_DOT_DOT; }
+        return P_DOT;
+    }
+    if a == 58 {
+        if b == 58 { return P_COLON_COLON; }
+        return P_COLON;
+    }
+    if a == 44 { return P_COMMA; }
+    if a == 59 { return P_SEMI; }
+    if a == 40 { return P_LPAREN; }
+    if a == 41 { return P_RPAREN; }
+    if a == 91 { return P_LBRACKET; }
+    if a == 93 { return P_RBRACKET; }
+    if a == 123 { return P_LBRACE; }
+    if a == 125 { return P_RBRACE; }
+    if a == 35 { return P_HASH; }
+    if a == 63 { return P_QUESTION; }
+    if a == 64 { return P_AT; }
+    0
+}
+
+fn punctuation_length(kind: usize) -> usize {
+    if kind == P_IFF { return 4; }
+    if kind == P_SHL_ASSIGN || kind == P_SHL_WRAP || kind == P_SHR_ASSIGN || kind == P_IMPLIES || kind == P_DOT_DOT_EQ {
+        return 3;
+    }
+    if kind == P_LT || kind == P_GT || kind == P_EQ || kind == P_PLUS || kind == P_MINUS || kind == P_STAR
+        || kind == P_SLASH || kind == P_PERCENT || kind == P_AND || kind == P_OR || kind == P_CARET
+        || kind == P_BANG || kind == P_DOT || kind == P_COLON || kind >= P_COMMA {
+        return 1;
+    }
+    2
+}
+
+// The byte at i, or 0 past the end. A NUL in the source is reported before
+// any token is read, so the two need no distinction except at the end.
+fn at(src: &[u8], i: usize) -> u8 {
+    if i < src.len() { src[i] } else { 0 }
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_letter(c: u8) -> bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95
+}
+
+fn is_word(c: u8) -> bool {
+    is_letter(c) || is_digit(c)
+}
+
+// The value of a digit in any base up to 16, or 16.
+fn digit(c: u8) -> usize {
+    if is_digit(c) { return c as usize - 48; }
+    if c >= 97 && c <= 102 { return c as usize - 87; }
+    if c >= 65 && c <= 70 { return c as usize - 55; }
+    16
+}
+
+// The length of the scalar that begins with a byte of well-formed text.
+fn scalar_length(c: u8) -> usize {
+    if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+}
+
+pub fn scalar_value(src: &[u8], i: usize) -> usize {
+    let c = src[i] as usize;
+    if c < 128 { return c; }
+    let n = scalar_length(src[i]);
+    let mut value = if n == 2 { c - 192 } else if n == 3 { c - 224 } else { c - 240 };
+    let mut k = 1usize;
+    while k < n {
+        value = value * 64 + (src[i + k] as usize - 128);
+        k += 1;
+    }
+    value
+}
+
+fn place(t: &Tokens, lo: usize, hi: usize) -> Span {
+    diag::span(t.file, lo, hi)
+}
+
+fn push(t: &mut Tokens, head: usize, lo: usize, hi: usize) uses alloc {
+    cell(&mut t.cells, head);
+    cell(&mut t.cells, lo | hi << 32);
+}
+
+// NUL bytes and bare carriage returns are errors wherever they occur, also in
+// comments and strings.
+fn prescan(t: &Tokens, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while i < src.len() {
+        let c = src[i];
+        if c == 0 {
+            report(&mut list, syn_codes::NUL_BYTE, place(&t, i, i + 1), b"NUL byte in source");
+        } else if c == 13 && at(&src, i + 1) != 10 {
+            report(&mut list, syn_codes::BARE_CR, place(&t, i, i + 1), b"carriage return not followed by a line feed");
+        }
+        i += 1;
+    }
+}
+
+fn word_end(src: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < src.len() && is_word(src[i]) { i += 1; }
+    i
+}
+
+fn line_comment(t: &mut Tokens, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let mut end = start;
+    while end < src.len() && src[end] != 10 { end += 1; }
+    let text_end = if src[end - 1] == 13 { end - 1 } else { end };
+    let doc = at(&src, start + 2) == 47;
+    cell(&mut t.comments, if doc { DOC_COMMENT } else { LINE_COMMENT });
+    cell(&mut t.comments, start | text_end << 32);
+    t.pos = end;
+}
+
+fn block_comment(t: &mut Tokens, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < src.len() && depth > 0 {
+        if src[i] == 47 && at(&src, i + 1) == 42 {
+            depth += 1;
+            i += 2;
+        } else if src[i] == 42 && at(&src, i + 1) == 47 {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 {
+        report(&mut list, syn_codes::UNTERMINATED_BLOCK_COMMENT, place(&t, start, start + 2), b"unterminated block comment");
+    }
+    cell(&mut t.comments, BLOCK_COMMENT);
+    cell(&mut t.comments, start | i << 32);
+    t.pos = i;
+}
+
+fn word(t: &mut Tokens, a: &mut Ast, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let end = word_end(&src, start);
+    let id = syn_ast::intern(&mut a, &src[start..end]);
+    if KEYWORD + id == KW_AS && at(&src, end) == 37 {
+        t.pos = end + 1;
+        push(&mut t, P_AS_WRAP, start, end + 1);
+        return;
+    }
+    t.pos = end;
+    if id > 0 && id <= syn_ast::WORDS {
+        push(&mut t, KEYWORD + id, start, end);
+    } else {
+        push(&mut t, NAME | id << 32, start, end);
+    }
+}
+
+// ---- Integers --------------------------------------------------------------
+
+// Whether src[lo..hi] ends with `part`.
+fn ends(src: &[u8], lo: usize, hi: usize, part: &[u8]) -> bool {
+    if hi - lo < part.len() { return false; }
+    let from = hi - part.len();
+    let mut i = 0usize;
+    while i < part.len() {
+        if src[from + i] != part[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Digits of a base that is a power of two, as decimal digits. Limbs hold nine
+// decimal digits, the lowest first.
+fn to_decimal(digits: &[u8], base: usize) -> Vec<u8> uses alloc {
+    let group = if base == 16 { 8usize } else if base == 8 { 10usize } else { 32usize };
+    let mut limbs: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < digits.len() {
+        // Only the first group can be short.
+        let short = (digits.len() - i) % group;
+        let end = if short > 0 { i + short } else { i + group };
+        let mut carry = 0u64;
+        let mut scale = 1u64;
+        while i < end {
+            carry = carry * base as u64 + digit(digits[i]) as u64;
+            scale *= base as u64;
+            i += 1;
+        }
+        let mut k = 0usize;
+        while k < limbs.len() {
+            let value = limbs[k] * scale + carry;
+            limbs[k] = value % 1000000000;
+            carry = value / 1000000000;
+            k += 1;
+        }
+        while carry > 0 {
+            let room = vec_try_reserve(&mut limbs, 1);
+            assert room;
+            vec_push(&mut limbs, carry % 1000000000);
+            carry /= 1000000000;
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut out, 9 * limbs.len() + 1);
+    assert ready;
+    let mut k = limbs.len();
+    while k > 0 {
+        k -= 1;
+        let mut unit = 100000000u64;
+        while unit > 0 {
+            let d = limbs[k] / unit % 10;
+            if d > 0 || out.len() > 0 { vec_push(&mut out, (48 + d) as u8); }
+            unit /= 10;
+        }
+    }
+    if out.len() == 0 { vec_push(&mut out, 48); }
+    out
+}
+
+// The digits without separators and, in base ten, without leading zeros.
+fn clean(src: &[u8], lo: usize, hi: usize, base: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, hi - lo + 1);
+    assert room;
+    let mut i = lo;
+    while i < hi {
+        let c = src[i];
+        if c != 95 && (c != 48 || base != 10 || out.len() > 0) { vec_push(&mut out, c); }
+        i += 1;
+    }
+    if out.len() == 0 { vec_push(&mut out, 48); }
+    out
+}
+
+fn malformed(t: &Tokens, list: &mut Diagnostics, src: &[u8], lo: usize, hi: usize, why: &[u8]) uses alloc {
+    let mut message: Vec<u8> = vec_new();
+    put(&mut message, b"malformed integer literal `");
+    put(&mut message, &src[lo..hi]);
+    put(&mut message, b"`: ");
+    put(&mut message, &why);
+    report(&mut list, syn_codes::MALFORMED_INT, place(&t, lo, hi), &message);
+}
+
+fn bad_digit(t: &Tokens, list: &mut Diagnostics, src: &[u8], lo: usize, hi: usize, i: usize, base: usize) uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    put(&mut why, b"digit `");
+    put(&mut why, &src[i..i + 1]);
+    put(&mut why, b"` is not valid in a ");
+    if base == 2 { put(&mut why, b"binary"); }
+    else if base == 8 { put(&mut why, b"octal"); }
+    else if base == 10 { put(&mut why, b"decimal"); }
+    else { put(&mut why, b"hexadecimal"); }
+    put(&mut why, b" literal");
+    malformed(&t, &mut list, &src, lo, hi, &why);
+}
+
+// One alphanumeric run that starts with a digit. Gives the head of its token,
+// or ERROR after a diagnostic.
+fn integer(t: &Tokens, a: &mut Ast, list: &mut Diagnostics, src: &[u8], lo: usize, hi: usize) -> usize uses alloc {
+    let mark = if src[lo] == 48 { at(&src, lo + 1) } else { 0 };
+    let base = if mark == 120 { 16usize } else if mark == 111 { 8usize } else if mark == 98 { 2usize } else { 10usize };
+    let from = if base == 10 { lo } else { lo + 2 };
+    // An arbitrary-precision suffix goes first: its B is a hexadecimal digit.
+    let mut split = from;
+    let mut kind = 0usize;
+    if ends(&src, from, hi, b"BigInt") {
+        split = hi - 6;
+        kind = syn_ast::BIG_INT;
+    } else if ends(&src, from, hi, b"BigUint") {
+        split = hi - 7;
+        kind = syn_ast::BIG_UINT;
+    } else {
+        while split < hi && (src[split] == 95 || is_digit(src[split]) || base == 16 && digit(src[split]) < 16) {
+            split += 1;
+        }
+    }
+    let mut i = from;
+    while i < split && src[i] == 95 { i += 1; }
+    if i == split {
+        let mut why: Vec<u8> = vec_new();
+        put(&mut why, b"no digit after `");
+        put(&mut why, &src[lo..from]);
+        put(&mut why, b"`");
+        malformed(&t, &mut list, &src, lo, hi, &why);
+        return ERROR;
+    }
+    i = from;
+    while i < split {
+        if src[i] != 95 && digit(src[i]) >= base {
+            bad_digit(&t, &mut list, &src, lo, hi, i, base);
+            return ERROR;
+        }
+        i += 1;
+    }
+    i = from;
+    while i < split {
+        if src[i] == 95 && (i == from || i + 1 == split || src[i - 1] == 95 || src[i + 1] == 95) {
+            malformed(&t, &mut list, &src, lo, hi, b"`_` may only separate two digits");
+            return ERROR;
+        }
+        i += 1;
+    }
+    if kind == 0 && split < hi {
+        let id = syn_ast::intern(&mut a, &src[split..hi]);
+        kind = if id <= syn_ast::WORDS { int_type(KEYWORD + id) } else { 0 };
+        if kind == 0 {
+            if KEYWORD + id == KW_ISIZE {
+                refuse(&mut list, syn_codes::WIDE_INTEGERS, place(&t, lo, hi));
+            } else if KEYWORD + id == KW_F32 || KEYWORD + id == KW_F64 {
+                refuse(&mut list, syn_codes::FLOATING_POINT, place(&t, lo, hi));
+            } else {
+                let mut why: Vec<u8> = vec_new();
+                put(&mut why, b"unknown suffix `");
+                put(&mut why, &src[split..hi]);
+                put(&mut why, b"`");
+                malformed(&t, &mut list, &src, lo, hi, &why);
+            }
+            return ERROR;
+        }
+    }
+    let digits = clean(&src, from, split, base);
+    if base == 10 {
+        let id = syn_ast::intern(&mut a, &digits);
+        return NUMBER | base << 8 | kind << 16 | id << 32;
+    }
+    let value = to_decimal(&digits, base);
+    let id = syn_ast::intern(&mut a, &value);
+    NUMBER | base << 8 | kind << 16 | id << 32
+}
+
+// `1.5` and `1.5e-3`: a decimal run followed by `.` and a digit is a float,
+// except right after a `.`, since `t.0.1` selects twice.
+fn float_end(t: &Tokens, src: &[u8], lo: usize, end: usize) -> usize {
+    let n = count(&t);
+    if n > 0 && kind(&t, n - 1) == P_DOT { return 0; }
+    if at(&src, end) != 46 || !is_digit(at(&src, end + 1)) { return 0; }
+    let mut i = lo;
+    while i < end {
+        if !is_digit(src[i]) && src[i] != 95 { return 0; }
+        i += 1;
+    }
+    let mut last = word_end(&src, end + 1);
+    let sign = at(&src, last);
+    let power = src[last - 1];
+    if (sign == 43 || sign == 45) && (power == 101 || power == 69) && is_digit(at(&src, last + 1)) {
+        last = word_end(&src, last + 1);
+    }
+    last
+}
+
+fn number(t: &mut Tokens, a: &mut Ast, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let end = word_end(&src, start);
+    let float = float_end(&t, &src, start, end);
+    if float > 0 {
+        refuse(&mut list, syn_codes::FLOATING_POINT, place(&t, start, float));
+        t.pos = float;
+        push(&mut t, ERROR, start, float);
+        return;
+    }
+    let head = integer(&t, &mut a, &mut list, &src, start, end);
+    t.pos = end;
+    push(&mut t, head, start, end);
+}
+
+// ---- Strings and quotes ----------------------------------------------------
+
+// The byte of a simple escape, or 256.
+fn escape(c: u8) -> usize {
+    if c == 110 { return 10; }
+    if c == 114 { return 13; }
+    if c == 116 { return 9; }
+    if c == 92 || c == 34 { return c as usize; }
+    if c == 48 { return 0; }
+    256
+}
+
+fn string(t: &mut Tokens, a: &mut Ast, list: &mut Diagnostics, src: &[u8], quote: usize) uses alloc {
+    let start = t.pos;
+    let open = quote + 1;
+    let mut bytes: Vec<u8> = vec_new();
+    let mut bad = 0usize;
+    let mut bad_end = 0usize;
+    let mut i = open;
+    while i < src.len() && src[i] != 34 {
+        if src[i] != 92 {
+            let from = i;
+            while i < src.len() && src[i] != 34 && src[i] != 92 { i += 1; }
+            put(&mut bytes, &src[from..i]);
+        } else {
+            let c = at(&src, i + 1);
+            let simple = if i + 1 < src.len() { escape(c) } else { 256usize };
+            let mut next = i + 2;
+            let mut value = simple;
+            if c == 120 && digit(at(&src, i + 2)) < 16 && digit(at(&src, i + 3)) < 16 {
+                value = digit(src[i + 2]) * 16 + digit(src[i + 3]);
+                next = i + 4;
+            } else if simple == 256 && c != 120 {
+                // The whole character after the backslash belongs to it.
+                next = if i + 1 < src.len() { i + 1 + scalar_length(c) } else { i + 1 };
+            }
+            if value < 256 {
+                let room = vec_try_reserve(&mut bytes, 1);
+                assert room;
+                vec_push(&mut bytes, value as u8);
+            } else if bad == 0 {
+                bad = i;
+                bad_end = next;
+            }
+            i = next;
+        }
+    }
+    if i >= src.len() {
+        report(&mut list, syn_codes::UNTERMINATED_STRING, place(&t, start, open), b"unterminated string literal");
+        t.pos = src.len();
+        push(&mut t, ERROR, start, src.len());
+        return;
+    }
+    let end = i + 1;
+    t.pos = end;
+    if bad > 0 {
+        report(&mut list, syn_codes::MALFORMED_ESCAPE, place(&t, start, open), b"malformed escape in string literal");
+        diag::label(&mut list, place(&t, bad, bad_end), b"expected one of \\n \\r \\t \\\\ \\\" \\0 \\xHH");
+        push(&mut t, ERROR, start, end);
+    } else if quote > start && bytes.len() > MAX_BYTES {
+        report(&mut list, syn_codes::BYTE_STRING_TOO_LONG, place(&t, start, end), b"a byte string may contain at most 65535 decoded bytes");
+        push(&mut t, ERROR, start, end);
+    } else {
+        let id = syn_ast::intern(&mut a, &bytes);
+        let head = if quote > start { BYTES } else { TEXT };
+        push(&mut t, head | id << 32, start, end);
+    }
+}
+
+// `'x'` is a character literal, which is outside the language. `'a` is a
+// label or a lifetime. `classify_quotes` tells them apart.
+fn quote(t: &mut Tokens, a: &mut Ast, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let first = start + 1;
+    let mut end = 0usize;
+    if first < src.len() {
+        let next = first + scalar_length(src[first]);
+        if src[first] == 92 && next < src.len() {
+            end = next + scalar_length(src[next]);
+            if at(&src, end) == 39 { end += 1; }
+        } else if src[first] != 10 && at(&src, next) == 39 {
+            end = next + 1;
+        }
+    }
+    if end > 0 {
+        refuse(&mut list, syn_codes::CHAR_TYPE, place(&t, start, end));
+        t.pos = end;
+        push(&mut t, ERROR, start, end);
+        return;
+    }
+    end = word_end(&src, first);
+    let id = syn_ast::intern(&mut a, &src[first..end]);
+    t.pos = end;
+    t.quotes = true;
+    push(&mut t, LABEL | id << 32, start, end);
+}
+
+// A label stands after `break` or `continue`, or before `:` at the start of a
+// statement: after `{`, `}`, `;` or `]`, or at the start of the text. The
+// parser refuses a definition before anything but a loop (E0234). Everything
+// else is a lifetime.
+fn classify_quotes(t: &mut Tokens, list: &mut Diagnostics) uses alloc {
+    let n = count(&t);
+    let mut i = 0usize;
+    while i < n {
+        if kind(&t, i) == LABEL {
+            let before = if i > 0 { kind(&t, i - 1) } else { P_SEMI };
+            let reference = before == KW_BREAK || before == KW_CONTINUE;
+            let starts = before == P_LBRACE || before == P_RBRACE || before == P_SEMI || before == P_RBRACKET;
+            if !reference && !(starts && kind(&t, i + 1) == P_COLON) {
+                refuse(&mut list, syn_codes::LIFETIMES, place(&t, lo(&t, i), hi(&t, i)));
+                t.cells[2 * i] = ERROR;
+            }
+        }
+        i += 1;
+    }
+}
+
+// ---- Everything else -------------------------------------------------------
+
+// U+ and at least four capital hexadecimal digits.
+fn put_scalar_number(out: &mut Vec<u8>, value: usize) uses alloc {
+    put(&mut out, b"U+");
+    let mut unit = 4096usize;
+    while value / unit > 15 { unit *= 16; }
+    while unit > 0 {
+        let d = value / unit % 16;
+        let room = vec_try_reserve(&mut out, 1);
+        assert room;
+        let shown = if d < 10 { 48 + d } else { 55 + d };
+        vec_push(&mut out, shown as u8);
+        unit /= 16;
+    }
+}
+
+fn non_ascii(t: &mut Tokens, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let value = scalar_value(&src, start);
+    let mut end = start + scalar_length(src[start]);
+    if syn_unicode::alphabetic(value) {
+        let mut more = true;
+        while more && end < src.len() {
+            if src[end] < 128 { more = is_word(src[end]); }
+            else { more = syn_unicode::alphanumeric(scalar_value(&src, end)); }
+            if more { end += scalar_length(src[end]); }
+        }
+        refuse(&mut list, syn_codes::UNICODE_IDENTIFIERS, place(&t, start, end));
+    } else {
+        let mut message: Vec<u8> = vec_new();
+        put(&mut message, b"unexpected character `");
+        put(&mut message, &src[start..end]);
+        put(&mut message, b"` (");
+        put_scalar_number(&mut message, value);
+        put(&mut message, b"); only ASCII space, tab, LF and CRLF are whitespace");
+        report(&mut list, syn_codes::UNEXPECTED_CHAR, place(&t, start, end), &message);
+    }
+    t.pos = end;
+    push(&mut t, ERROR, start, end);
+}
+
+fn punct(t: &mut Tokens, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let start = t.pos;
+    let c = src[start];
+    let found = punctuation(c, at(&src, start + 1), at(&src, start + 2), at(&src, start + 3));
+    if found > 0 {
+        let end = start + punctuation_length(found);
+        t.pos = end;
+        push(&mut t, found, start, end);
+        return;
+    }
+    let mut message: Vec<u8> = vec_new();
+    put(&mut message, b"unexpected character ");
+    if c > 32 && c < 127 {
+        put(&mut message, b"`");
+        put(&mut message, &src[start..start + 1]);
+        put(&mut message, b"`");
+    } else {
+        put_scalar_number(&mut message, c as usize);
+        put(&mut message, b"; only ASCII space, tab, LF and CRLF are whitespace");
+    }
+    report(&mut list, syn_codes::UNEXPECTED_CHAR, place(&t, start, start + 1), &message);
+    t.pos = start + 1;
+    push(&mut t, ERROR, start, start + 1);
+}
+
+fn next(t: &mut Tokens, a: &mut Ast, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    let c = src[t.pos];
+    let d = at(&src, t.pos + 1);
+    if c == 47 && d == 47 { line_comment(&mut t, &src); }
+    else if c == 47 && d == 42 { block_comment(&mut t, &mut list, &src); }
+    else if c == 98 && d == 34 { let q = t.pos + 1; string(&mut t, &mut a, &mut list, &src, q); }
+    else if is_letter(c) { word(&mut t, &mut a, &src); }
+    else if is_digit(c) { number(&mut t, &mut a, &mut list, &src); }
+    else if c == 34 { let q = t.pos; string(&mut t, &mut a, &mut list, &src, q); }
+    else if c == 39 { quote(&mut t, &mut a, &mut list, &src); }
+    else if c >= 128 { non_ascii(&mut t, &mut list, &src); }
+    else { punct(&mut t, &mut list, &src); }
+}
+
+fn run(t: &mut Tokens, a: &mut Ast, list: &mut Diagnostics, src: &[u8]) uses alloc {
+    prescan(&t, &mut list, &src);
+    if at(&src, 0) == 239 && at(&src, 1) == 187 && at(&src, 2) == 191 {
+        report(&mut list, syn_codes::BYTE_ORDER_MARK, place(&t, 0, 3), b"byte-order mark at the start of the file");
+        t.pos = 3;
+    }
+    while t.pos < src.len() {
+        let c = src[t.pos];
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 0 { t.pos += 1; }
+        else { next(&mut t, &mut a, &mut list, &src); }
+    }
+    push(&mut t, EOF, src.len(), src.len());
+    if t.quotes { classify_quotes(&mut t, &mut list); }
+}
+
+// Take the first character off token i. The rest is of kind `rest`.
+pub fn cut(t: &mut Tokens, i: usize, rest: usize) {
+    t.cells[2 * i] = rest;
+    t.cells[2 * i + 1] += 1;
+}
+
+// Put a `>` before every token that `at` names. A token that lost more than
+// one is named as often. The numbers ascend.
+pub fn insert(t: &mut Tokens, at: &[usize]) uses alloc {
+    let old_length = t.cells.len();
+    let mut n = 0usize;
+    while n < at.len() {
+        cell(&mut t.cells, 0);
+        cell(&mut t.cells, 0);
+        n += 1;
+    }
+    let mut from = old_length;
+    let mut to = t.cells.len();
+    while n > 0 {
+        while from > 2 * at[n - 1] {
+            from -= 2;
+            to -= 2;
+            t.cells[to] = t.cells[from];
+            t.cells[to + 1] = t.cells[from + 1];
+        }
+        // The token now at `to` starts where the last piece ended.
+        let start = t.cells[to + 1] & 4294967295;
+        to -= 2;
+        t.cells[to] = P_GT;
+        t.cells[to + 1] = (start - 1) | start << 32;
+        n -= 1;
+    }
+}
+
+pub fn copy(t: &Tokens) -> Tokens uses alloc {
+    let mut cells: Vec<usize> = vec_new();
+    for i in 0usize..t.cells.len() { cell(&mut cells, t.cells[i]); }
+    let mut comments: Vec<usize> = vec_new();
+    for i in 0usize..t.comments.len() { cell(&mut comments, t.comments[i]); }
+    let same = Tokens { cells: cells, comments: comments, pos: t.pos, file: t.file, quotes: t.quotes };
+    same
+}
+
+pub fn tokens() -> Tokens uses alloc {
+    let t = Tokens { cells: vec_new(), comments: vec_new(), pos: 0, file: 0, quotes: false };
+    t
+}
+
+// Lex the whole of a well-formed UTF-8 text. `file` is its id for spans.
+pub fn lex(a: &mut Ast, list: &mut Diagnostics, src: &[u8], file: usize) -> Tokens uses alloc {
+    let mut t = Tokens { cells: vec_new(), comments: vec_new(), pos: 0, file: file, quotes: false };
+    run(&mut t, &mut a, &mut list, &src);
+    t
+}

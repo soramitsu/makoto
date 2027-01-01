@@ -48,17 +48,18 @@ fn value(doc: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc {
     copy(&doc[p..stop])
 }
 
+fn changed_value(doc: &[u8], p: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if replacement.len() != 0 { return replace_value(&doc,p,&replacement); }
+    let n = count(&doc,p)?;
+    if n == 0 { return None; }
+    remove_item(&doc,p,n-1)
+}
+
 fn edit(out: &mut Writer, label: &[u8], doc: &[u8], path: &[u8], replacement: &[u8])
     -> Option<()> uses alloc
 {
     let p = at_path(&doc,0,&path,0)?;
-    let changed = if replacement.len() == 0 {
-        let n = count(&doc,p)?;
-        if n == 0 { return None; }
-        remove_item(&doc,p,n-1)?
-    } else {
-        replace_value(&doc,p,&replacement)?
-    };
+    let changed = changed_value(&doc,p,&replacement)?;
     let expected = if starts_with(&path,b"[\"retail\"") { 2u8 } else { 3u8 };
     if refusal(&changed)? != expected { return None; }
     put(&mut out,b"\"");
@@ -123,7 +124,8 @@ fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
 pub fn validate(raw: &[u8], mutations: bool) -> Option<Vec<u8>> {
     if raw.len() == 0 { return None; }
     let doc = sorted_ascii(&raw)?;
-    match refusal(&doc)? {
+    let reason = refusal(&doc)?;
+    match reason {
         0 => {},
         1 => { eprint_bytes(b"capture probe report schema\n"); return None; },
         2 => { eprint_bytes(b"capture probe retail digests or sums\n"); return None; },

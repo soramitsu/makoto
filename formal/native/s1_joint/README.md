@@ -37,6 +37,15 @@ checking and execution. The public commands are documented with each
 proof, starting with the [counter](../../lean/audit/S1/LOAN-COUNTER.md)
 and its [cold replay](../../lean/audit/S1/LOAN-COLD.md).
 
+With `--harness FILE`, `capture` in [proof.sh](proof.sh) repeats the
+recorded witness traces for `loan_counter_rebase.sh` and
+`loan_lengths.sh`. It accepts only the recorded Rust test program with
+SHA-256 1220c484…, pinned in
+[observations.json](../../lean/audit/S1/nested_loan/observer/observations.json).
+Its source revision is not recorded and it was not found in the repository
+or its target directory. New records use
+[observe.sh](../../../toolchain/nativeproof/observe/observe.sh).
+
 The [recognizer](../../lean/audit/S1/LOAN-RECOGNIZE.md) joins the
 canonical and cold parents only after checking their archived inputs.
 For a [resumed run](../../lean/audit/S1/LOAN-REPLAY.md), the host

@@ -1,0 +1,157 @@
+// The walk follows Core declaration order, not the sort order of JSON
+// object keys. In particular, visit both arms and the loop head first.
+use ids::Graph;
+use ids::comma;
+use values::local;
+use values::place;
+use values::operand;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::only_member;
+use std::json::is_value;
+use std::json_value::array_offsets;
+
+fn call(d: &[u8], v: usize, s: &[usize], g: &mut Graph, out: &mut Writer) -> Option<()> uses alloc {
+    let callee = only_member(&d,field(&d,v,b"callee"))?;
+    if !is_value(&d,callee.key,b"\"Fn\"") { return None; }
+    let ghosts = array_offsets(&d,field(&d,v,b"ghost_args"))?;
+    if ghosts.len() > 0 { g.straight = false; }
+    put(&mut out,b"{\"dst\":");
+    values::maybe(&d,field(&d,v,b"dst"),&s,&mut out)?;
+    put(&mut out,b",\"callee\":{\"Fn\":");
+    ids::link(&d,callee.value,&mut g.functions,&mut out)?;
+    put(&mut out,b"},\"ghost_args\":[],\"args\":[");
+    let args = array_offsets(&d,field(&d,v,b"args"))?;
+    for i in 0usize..args.len() {
+        let a = args[i];
+        let m = only_member(&d,a)?;
+        comma(&mut out,i);
+        put(&mut out,&d[a..m.value]);
+        if is_value(&d,m.key,b"\"Value\"") {
+            operand(&d,m.value,&s,&mut out)?;
+        } else if is_value(&d,m.key,b"\"Shared\"") || is_value(&d,m.key,b"\"Mut\"") {
+            place(&d,m.value,&s,&mut out)?;
+        } else if is_value(&d,m.key,b"\"Const\"") {
+            ids::link(&d,m.value,&mut g.constants,&mut out)?;
+        } else { return None; }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+fn simple(d: &[u8], k: usize, v: usize, s: &[usize], g: &mut Graph, out: &mut Writer)
+    -> Option<()> uses alloc {
+    if is_value(&d,k,b"\"Call\"") { return call(&d,v,&s,&mut g,&mut out); }
+    if is_value(&d,k,b"\"Let\"") {
+        put(&mut out,b"{\"dst\":");
+        local(&d,field(&d,v,b"dst"),&s,&mut out)?;
+        put(&mut out,b",\"rv\":");
+        values::rvalue(&d,field(&d,v,b"rv"),&s,&mut g.types,&mut out)?;
+    } else if is_value(&d,k,b"\"Return\"") {
+        let value = field(&d,v,b"value");
+        put(&mut out,b"{\"value\":");
+        if is_value(&d,value,b"null") { put(&mut out,b"null"); }
+        else { operand(&d,value,&s,&mut out)?; }
+    } else if is_value(&d,k,b"\"Break\"") || is_value(&d,k,b"\"Continue\"") {
+        let depth = ids::index(&d,field(&d,v,b"depth"))?;
+        put(&mut out,b"{\"depth\":");
+        number(&mut out,depth as u64);
+    } else {
+        put(&mut out,b"{\"place\":");
+        place(&d,field(&d,v,b"place"),&s,&mut out)?;
+        if is_value(&d,k,b"\"Assign\"") {
+            put(&mut out,b",\"src\":");
+            operand(&d,field(&d,v,b"src"),&s,&mut out)?;
+        } else if is_value(&d,k,b"\"BoundsCheck\"") {
+            put(&mut out,b",\"dst\":");
+            local(&d,field(&d,v,b"dst"),&s,&mut out)?;
+            put(&mut out,b",\"index\":");
+            operand(&d,field(&d,v,b"index"),&s,&mut out)?;
+        } else if is_value(&d,k,b"\"VariantCheck\"") {
+            let kind = ids::index(&d,field(&d,v,b"variant"))?;
+            put(&mut out,b",\"variant\":");
+            number(&mut out,kind as u64);
+        } else if is_value(&d,k,b"\"RangeCheck\"") {
+            put(&mut out,b",\"lo\":");
+            operand(&d,field(&d,v,b"lo"),&s,&mut out)?;
+            put(&mut out,b",\"hi\":");
+            operand(&d,field(&d,v,b"hi"),&s,&mut out)?;
+            put(&mut out,b",\"lo_dst\":");
+            local(&d,field(&d,v,b"lo_dst"),&s,&mut out)?;
+            put(&mut out,b",\"hi_dst\":");
+            local(&d,field(&d,v,b"hi_dst"),&s,&mut out)?;
+        } else if !is_value(&d,k,b"\"Drop\"") { return None; }
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn block(d: &[u8], p: usize, s: &[usize], g: &mut Graph, out: &mut Writer, fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let body = array_offsets(&d,p)?;
+    put(&mut out,b"[");
+    let mut emitted = 0usize;
+    for i in 0usize..body.len() {
+        let a = field(&d,body[i],b"kind");
+        if field(&d,a,b"Ghost") != d.len() {
+            let _only = only_member(&d,a)?;
+            g.straight = false;
+            continue;
+        }
+        comma(&mut out,emitted);
+        emitted += 1;
+        put(&mut out,b"{\"site\":0,");
+        ids::span(&mut out);
+        put(&mut out,b",\"kind\":");
+        if is_value(&d,a,b"\"Unreachable\"") {
+            put(&mut out,b"\"Unreachable\"}");
+            continue;
+        }
+        let m = only_member(&d,a)?;
+        let k = m.key;
+        let v = m.value;
+        put(&mut out,&d[a..v]);
+        if is_value(&d,k,b"\"If\"") {
+            put(&mut out,b"{\"cond\":");
+            operand(&d,field(&d,v,b"cond"),&s,&mut out)?;
+            put(&mut out,b",\"then_block\":");
+            block(&d,field(&d,v,b"then_block"),&s,&mut g,&mut out,fuel-1)?;
+            put(&mut out,b",\"else_block\":");
+            block(&d,field(&d,v,b"else_block"),&s,&mut g,&mut out,fuel-1)?;
+            put(&mut out,b"}");
+        } else if is_value(&d,k,b"\"While\"") {
+            put(&mut out,b"{\"invariants\":[],\"decreases\":[],\"head\":");
+            block(&d,field(&d,v,b"head"),&s,&mut g,&mut out,fuel-1)?;
+            put(&mut out,b",\"cond\":");
+            operand(&d,field(&d,v,b"cond"),&s,&mut out)?;
+            put(&mut out,b",\"body\":");
+            block(&d,field(&d,v,b"body"),&s,&mut g,&mut out,fuel-1)?;
+            put(&mut out,b"}");
+        } else if is_value(&d,k,b"\"Switch\"") {
+            put(&mut out,b"{\"scrutinee\":");
+            operand(&d,field(&d,v,b"scrutinee"),&s,&mut out)?;
+            put(&mut out,b",\"arms\":[");
+            let arms = array_offsets(&d,field(&d,v,b"arms"))?;
+            for j in 0usize..arms.len() {
+                comma(&mut out,j);
+                put(&mut out,b"{\"pattern\":");
+                values::pattern(&d,field(&d,arms[j],b"pattern"),&s,&mut out)?;
+                put(&mut out,b",\"body\":");
+                block(&d,field(&d,arms[j],b"body"),&s,&mut g,&mut out,fuel-1)?;
+                put(&mut out,b"}");
+            }
+            put(&mut out,b"]}");
+        } else {
+            simple(&d,k,v,&s,&mut g,&mut out)?;
+        }
+        put(&mut out,b"}}");
+    }
+    put(&mut out,b"]");
+    Some(())
+}

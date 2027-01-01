@@ -1,0 +1,75 @@
+/// `t` is `s` with `x` put in at `i`.
+spec fn placed<T>(t: Seq<T>, s: Seq<T>, i: int, x: T) -> bool
+    requires 0 <= i && i <= s.len() && t.len() == s.len() + 1
+{
+    (forall |q in 0..i| t[q] == s[q])
+        && t[i] == x
+        && (forall |q in i + 1..t.len()| t[q] == s[q - 1])
+}
+
+// One element of each range. For elements that are records the checker needs these steps
+// one at a time.
+
+lemma below_place<T>(t: Seq<T>, s: Seq<T>, i: int, x: T, q: int)
+    requires 0 <= i && i <= s.len() && t.len() == s.len() + 1
+    requires placed(t, s, i, x) && 0 <= q && q < i
+    ensures t[q] == s[q]
+{}
+
+lemma above_place<T>(t: Seq<T>, s: Seq<T>, i: int, x: T, q: int)
+    requires 0 <= i && i <= s.len() && t.len() == s.len() + 1
+    requires placed(t, s, i, x) && i < q && q < t.len()
+    ensures t[q] == s[q - 1]
+{}
+
+lemma pushed_at<T>(t: Seq<T>, s: Seq<T>, x: T, q: int)
+    requires t == s.push(x) && 0 <= q && q < s.len()
+    ensures t[q] == s[q]
+{}
+
+lemma neighbours<T: Key>(a: Seq<T>, j: int)
+    requires run(a, 0, a.len()) && 0 <= j && j + 1 < a.len()
+    ensures T::le(a[j], a[j + 1])
+{}
+
+lemma placed_run<T: Key>(t: Seq<T>, s: Seq<T>, i: int, x: T)
+    requires 0 <= i && i <= s.len() && t.len() == s.len() + 1
+    requires placed(t, s, i, x) && run(s, 0, s.len())
+    requires i > 0 ==> T::le(s[i - 1], x)
+    requires i < s.len() ==> T::le(x, s[i])
+    ensures run(t, 0, t.len())
+{
+    assert forall |q in 0..t.len() - 1| T::le(t[q], t[q + 1]) by {
+        if q + 1 < i {
+            neighbours(s, q);
+            below_place(t, s, i, x, q);
+            below_place(t, s, i, x, q + 1);
+        } else if q + 1 == i {
+            below_place(t, s, i, x, q);
+            assert t[q + 1] == x;
+        } else if q == i {
+            assert t[q] == x;
+            above_place(t, s, i, x, q + 1);
+        } else {
+            neighbours(s, q - 1);
+            above_place(t, s, i, x, q);
+            above_place(t, s, i, x, q + 1);
+        }
+    };
+}
+
+/// What `sink` leaves, in terms of the sequence before the push.
+lemma sunk<T>(t: Seq<T>, grown: Seq<T>, s: Seq<T>, i: int, x: T)
+    requires 0 <= i && i <= s.len() && t.len() == s.len() + 1 && grown == s.push(x)
+    requires forall |q in 0..i| t[q] == grown[q]
+    requires t[i] == x
+    requires forall |q in i + 1..t.len()| t[q] == grown[q - 1]
+    ensures placed(t, s, i, x)
+{
+    assert forall |q in 0..i| t[q] == s[q] by {
+        pushed_at(grown, s, x, q);
+    };
+    assert forall |q in i + 1..t.len()| t[q] == s[q - 1] by {
+        pushed_at(grown, s, x, q - 1);
+    };
+}

@@ -1,0 +1,46 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// How much work a compressor does. The output is a valid stream at every level.
+#[derive(Copy)]
+pub enum Level {
+    /// No compression. The data are copied into stored blocks.
+    Stored,
+    /// A short search for matches, for large data.
+    Fast,
+    /// The search depth of zlib at its level 6.
+    Default,
+}
+
+/// Append a raw DEFLATE stream (RFC 1951) of `data` to `out`. A refused allocation sets
+/// `out.full`, like every other append.
+///
+/// The compressor finds matches by hash chains with lazy evaluation in a 32 KiB window. Each
+/// block takes the smallest of three forms: a dynamic Huffman code, the fixed code, or stored
+/// bytes. Data that do not compress therefore grow by at most 6 bytes for each started 16384
+/// bytes.
+pub fn append(out: &mut Buffer, data: &[u8], level: Level)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example append(
+    Buffer { data: [], full: false } => Buffer { data: [3, 0], full: false },
+    [],
+    Level::Default,
+);
+example append(
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+    [],
+    Level::Default,
+) forbids ();
+
+/// The raw DEFLATE stream of `data`.
+pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 1,
+        Err(_) => true,
+    };
+
+example compress([], Level::Default) == Ok([3, 0]);
+example compress([], Level::Default) != Ok([]);

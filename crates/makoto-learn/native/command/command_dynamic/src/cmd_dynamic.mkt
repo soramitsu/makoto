@@ -1,0 +1,505 @@
+use cmd_columns::mark;
+use cmd_encoding::Field;
+use cmd_graphs::{aggregates, graphs, put_aggregates};
+use cmd_items::listed;
+use cmd_numeric::put_prefix;
+use cmd_pool::Mode;
+use cmd_records::{paths, put_paths};
+use cmd_sequences::{put_reductions, reductions, sequences};
+use cmd_type::{after_head, definition, mode, put_contents, says};
+use cmd_value::{after, contents, count, field, tag};
+use learn_failure::{closed, made, plain, put, refuse};
+use learn_sample::Bounds;
+
+/// The most rows.
+const ROWS: u64 = 4096;
+
+/// The type of a scalar that a model can read.
+fn scalar(v: &Value, k: usize) -> Option<Type> {
+    if says(&v, k, "bool") {
+        Some(Type::Bool)
+    } else if says(&v, k, "u8") {
+        Some(Type::U8)
+    } else if says(&v, k, "u16") {
+        Some(Type::U16)
+    } else if says(&v, k, "u32") {
+        Some(Type::U32)
+    } else if says(&v, k, "i8") {
+        Some(Type::I8)
+    } else if says(&v, k, "i16") {
+        Some(Type::I16)
+    } else if says(&v, k, "i32") {
+        Some(Type::I32)
+    } else {
+        None
+    }
+}
+
+/// The node of the type inside a type of this kind, as in `["slice", T]`.
+fn inside(v: &Value, k: usize, kind: &[u8]) -> Option<usize> {
+    let head = after_head(k);
+    if tag(&v, k) == 7 && says(&v, head, &kind) { Some(after(&v, head)) } else { None }
+}
+
+/// The definition of the struct in the box at node `k`.
+fn boxed(v: &Value, types: usize, k: usize) -> Option<usize> {
+    match inside(&v, k, "box") {
+        Some(own) => record(&v, types, own),
+        None => None,
+    }
+}
+
+/// The definition of the struct at node `k`.
+fn record(v: &Value, types: usize, k: usize) -> Option<usize> {
+    match inside(&v, k, "struct") {
+        Some(_) => definition(&v, types, after_head(k)),
+        None => None,
+    }
+}
+
+/// The definition behind the optional box at node `k`.
+fn linked(v: &Value, types: usize, k: usize) -> Option<usize> {
+    match inside(&v, k, "option") {
+        Some(own) => boxed(&v, types, own),
+        None => None,
+    }
+}
+
+/// The fields of the struct defined at node `d`, if one or two of them lead to a further one.
+fn fields(v: &Value, types: usize, d: usize) -> Result<Option<Vec<Field>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Field> = vec_new();
+    let list = match field(&v, d, "fields") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut links: usize = 0;
+    let mut at = after_head(list);
+    for i in 0..count(&v, list) {
+        let label = after_head(at);
+        let kind = after(&v, label);
+        let mut name = Buffer::new();
+        put_contents(&v, label, &mut name);
+        let name = closed(name)?;
+        let link = linked(&v, types, kind) == Some(d);
+        if link {
+            links = links +% 1;
+        }
+        let own = if link { None } else { scalar(&v, kind) };
+        put(&mut out, Field { name: name, kind: own, link: link })?;
+        at = after(&v, at);
+    }
+    Ok(if links == 1 || links == 2 { Some(out) } else { None })
+}
+
+fn single(v: &Value, types: usize, k: usize) -> Result<Option<Form>, Failure>
+    uses alloc
+{
+    let mut kind = Kind::Record;
+    let mut found = record(&v, types, k);
+    if found == None {
+        kind = Kind::Optional;
+        found = linked(&v, types, k);
+    }
+    if found == None {
+        kind = Kind::Boxed;
+        found = boxed(&v, types, k);
+    }
+    match found {
+        Some(d) => {
+            let own = fields(&v, types, d)?;
+            match own {
+                Some(list) => Ok(Some(Form { kind: kind, element: Type::Bool, fields: list })),
+                None => Ok(None),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// The form for a slice of the type at node `k`.
+fn elements(v: &Value, k: usize, kind: Kind) -> Result<Option<Form>, Failure>
+    uses alloc
+{
+    match scalar(&v, k) {
+        Some(t) => Ok(Some(Form { kind: kind, element: t, fields: vec_new() })),
+        None => {
+            let e = refuse(Error::Domain, "elements must be boolean or 8/16/32-bit integers");
+            Err(e)
+        }
+    }
+}
+
+/// The node of the type of the parameter at node `p`.
+fn own_type(v: &Value, p: usize) -> usize {
+    match field(&v, p, "type") {
+        Some(k) => k,
+        None => usize::MAX,
+    }
+}
+
+fn found(v: &Value) -> Result<Option<Form>, Failure>
+    uses alloc
+{
+    let f = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let params = match field(&v, f, "params") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let types = match field(&v, f, "types") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let n = count(&v, params);
+    let first = after_head(params);
+    if n != 1 && n != 4 || !mode(&v, first, "ref") {
+        return Ok(None);
+    }
+    let own = own_type(&v, first);
+    if n == 1 {
+        match inside(&v, own, "slice") {
+            Some(k) => {
+                return elements(&v, k, Kind::Slice);
+            }
+            None => {}
+        }
+        match inside(&v, own, "vec") {
+            Some(k) => {
+                return elements(&v, k, Kind::Vector);
+            }
+            None => {}
+        }
+        return single(&v, types, own);
+    }
+    let nodes = match inside(&v, own, "slice") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut at = after(&v, first);
+    for i in 0..2u32 {
+        let end = match inside(&v, own_type(&v, at), "slice") {
+            Some(k) => k,
+            None => {
+                return Ok(None);
+            }
+        };
+        if !mode(&v, at, "ref") || !says(&v, end, "u32") {
+            return Ok(None);
+        }
+        at = after(&v, at);
+    }
+    if !mode(&v, at, "value") || !says(&v, own_type(&v, at), "u32") {
+        return Ok(None);
+    }
+    elements(&v, nodes, Kind::Graph)
+}
+
+/// The name of the type defined at node `d`, without its module.
+fn bare_name(v: &Value, d: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let k = match field(&v, d, "name") {
+        Some(k) => k,
+        None => {
+            return Ok(out);
+        }
+    };
+    match contents(&v, k) {
+        Some(x) => {
+            if x.start <= x.end && x.end <= v.bytes.len() {
+                for i in x.start..x.end
+                    invariant x.start <= x.end && x.end <= v.bytes.len()
+                {
+                    if v.bytes[i] == 58 {
+                        out = vec_new();
+                    } else {
+                        put(&mut out, v.bytes[i])?;
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+fn direct(v: &Value, steps: bool) -> Result<Option<Tree>, Failure>
+    uses alloc
+{
+    let f = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let params = match field(&v, f, "params") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let types = match field(&v, f, "types") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let n: usize = if steps { 2 } else { 1 };
+    let first = after_head(params);
+    if count(&v, params) != n || !mode(&v, first, "ref") {
+        return Ok(None);
+    }
+    match record(&v, types, own_type(&v, first)) {
+        Some(d) => {
+            let own = fields(&v, types, d)?;
+            match own {
+                Some(list) => {
+                    let name = bare_name(&v, d)?;
+                    let form = Form { kind: Kind::Record, element: Type::Bool, fields: list };
+                    Ok(Some(Tree { form: form, name: name }))
+                }
+                None => Ok(None),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn tree(v: &Value, steps: bool) -> Result<Option<Tree>, Failure> {
+    if v.nodes.len() == 0 {
+        return Ok(None);
+    }
+    direct(&v, steps)
+}
+
+pub fn form(v: &Value) -> Result<Option<Form>, Failure> {
+    if v.nodes.len() == 0 {
+        return Ok(None);
+    }
+    found(&v)
+}
+
+/// Encode the rows of a list.
+fn encoded(form: Form, v: &Value) -> Result<Encoded, Failure>
+    uses alloc
+{
+    match form.kind {
+        Kind::Slice => reductions(&v, form.kind, form.element),
+        Kind::Vector => reductions(&v, form.kind, form.element),
+        Kind::Graph => aggregates(&v, form.element),
+        _ => paths(&v, Some(form)),
+    }
+}
+
+fn loaded(form: Form, from: Source) -> Result<Encoded, Failure>
+    uses alloc
+{
+    let numbers = form.kind == Kind::Slice || form.kind == Kind::Vector || form.kind == Kind::Graph;
+    let mut drawn = false;
+    let mut given = false;
+    let mut text: Vec<u8> = vec_new();
+    match from {
+        Source::Text(s) => {
+            text = s;
+            given = true;
+        }
+        Source::Drawn(n) => if numbers && n <= ROWS {
+            drawn = true;
+            given = true;
+            text = if form.kind == Kind::Graph {
+                graphs(form.element, n)?
+            } else {
+                sequences(form.element, n)?
+            };
+        },
+        Source::Neither => {}
+    }
+    if !given {
+        let e = if numbers {
+            refuse(Error::Domain, "variable inputs require --inputs FILE or --samples N (2..=4096)")
+        } else {
+            refuse(Error::Domain, "recursive records require --inputs FILE")
+        };
+        return Err(e);
+    }
+    let v = listed(&text)?;
+    let mut out = encoded(form, &v)?;
+    if drawn {
+        out.pool.mode = Mode::Generated;
+    }
+    let width = out.features.bounds.len();
+    if out.features.names.len() != width || width == 0 || width > 16 {
+        let e = refuse(Error::Shape, "invalid dynamic feature dimensions");
+        return Err(e);
+    }
+    Ok(out)
+}
+
+pub fn load(form: Option<Form>, from: Source) -> Result<Encoded, Failure> {
+    match form {
+        Some(f) => loaded(f, from),
+        None => Err(Failure { kind: Error::Shape, text: vec_new() }),
+    }
+}
+
+/// Whether exactly two of the sums of a graph have a weight, and the same one.
+fn paired(m: &Model) -> bool {
+    match m {
+        Model::Affine { linear, divisor } => {
+            let mut first: i64 = 0;
+            let mut seen: usize = 0;
+            for i in 0..linear.weights.len() {
+                let w = linear.weights[i];
+                if i >= 3 && w != 0 {
+                    if seen == 0 {
+                        first = w;
+                    } else if w != first {
+                        return false;
+                    }
+                    seen = seen +% 1;
+                }
+            }
+            seen == 2
+        }
+        _ => false,
+    }
+}
+
+/// Whether a model reads nothing of a slice but its ends.
+fn outer(m: &Model, width: usize) -> bool
+    uses alloc
+{
+    let room = made(width, false);
+    match room {
+        Ok(v) => {
+            let mut used = v;
+            mark(&m, &mut used);
+            let n = used.len();
+            for i in 0..n
+                invariant n == used.len()
+            {
+                if used[i] && i != 1 && i != 2 {
+                    return false;
+                }
+            }
+            true
+        }
+        // Without memory the usual code is right as well.
+        Err(_) => false,
+    }
+}
+
+pub fn faster(
+    kind: Kind,
+    count: usize,
+    reducible: bool,
+    m: &Model,
+    unique: bool,
+) -> Option<Faster> {
+    match kind {
+        Kind::Slice => if unique && outer(&m, count) { Some(Faster::Endpoints) } else { None },
+        Kind::Vector => if unique && outer(&m, count) { Some(Faster::Endpoints) } else { None },
+        Kind::Graph => if reducible && paired(&m) { Some(Faster::Reductions) } else { None },
+        _ => if unique { Some(Faster::Fields) } else { None },
+    }
+}
+
+pub fn put_faster(x: Faster, b: &mut Buffer) {
+    match x {
+        Faster::Fields => b.text("direct-fields"),
+        Faster::Endpoints => b.text("endpoints"),
+        Faster::Reductions => b.text("fused-reductions"),
+    }
+}
+
+/// The ranges of the features. With `fused` the first used sum has the range of all of them.
+fn ranges(f: &Features, used: &[bool], fused: bool) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let n = f.bounds.len();
+    let mut total: i64 = 0;
+    for i in 0..n
+        invariant n == f.bounds.len()
+    {
+        if i > 2 && i < used.len() && used[i] {
+            total = total +% f.bounds[i].max;
+        }
+    }
+    let mut out: Vec<Bounds> = vec_new();
+    let mut first = true;
+    for i in 0..n
+        invariant n == f.bounds.len()
+    {
+        let own = f.bounds[i];
+        let shared = fused && i > 2 && i < used.len() && used[i];
+        let most: i64 = if !shared { own.max } else if first { total } else { 0 };
+        if shared {
+            first = false;
+        }
+        put(&mut out, Bounds { min: own.min, max: most })?;
+    }
+    Ok(out)
+}
+
+fn led(
+    own: &Option<Features>,
+    f: &Features,
+    names: &[Vec<u8>],
+    teacher: &[u8],
+    used: &[bool],
+    fast: bool,
+) -> Result<Lead, Failure>
+    uses alloc
+{
+    if names.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut prefix = Buffer::new();
+    put_prefix(&names, &mut prefix);
+    let prefix = closed(prefix)?;
+    let mut code = Buffer::new();
+    let t = f.form.element;
+    let numbers = f.form.kind == Kind::Slice || f.form.kind == Kind::Vector;
+    let graph = f.form.kind == Kind::Graph;
+    let columns = if numbers {
+        put_reductions(t, &names[0], &prefix, &used, &teacher, fast, &mut code)?
+    } else if graph {
+        put_aggregates(t, &names, &prefix, &used, &teacher, fast, &mut code)?
+    } else {
+        put_paths(&own, &names[0], &prefix, &used, &teacher, fast, &mut code)?
+    };
+    let statements = closed(code)?;
+    let inputs = ranges(&f, &used, fast && graph)?;
+    Ok(Lead { statements: statements, columns: columns, inputs: inputs })
+}
+
+pub fn lead(
+    f: &Option<Features>,
+    names: &[Vec<u8>],
+    teacher: &[u8],
+    used: &[bool],
+    fast: bool,
+) -> Result<Lead, Failure> {
+    if used.len() == 0 {
+        return Err(Failure { kind: Error::Shape, text: vec_new() });
+    }
+    match f {
+        Some(own) => led(&f, &own, &names, &teacher, &used, fast),
+        None => Err(Failure { kind: Error::Shape, text: vec_new() }),
+    }
+}

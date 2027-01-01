@@ -9,27 +9,31 @@ The 0.1 exports are unchanged.
 
 ## Reproduce the inventory
 
-Use Python 3.11 or later from the workspace root. The five local repositories
-in [revisions.json](revisions.json) must contain the pinned Git objects.
-The exporter reads those objects and patches fresh copies, leaving any local
-changes in the library checkouts alone.
+The five local repositories in [revisions.json](revisions.json) must contain
+the pinned Git objects. The exporter reads those objects and patches fresh
+copies, leaving any local changes in the library checkouts alone. It needs
+Python 3.11 or later, which `PYTHON` can name. [proofs.sh](../proofs.sh)
+builds the Makoto program that reads the prover's answers, with the
+[self-hosted tools](../../../toolchain/README.md#start-without-rust) in
+`BIN`. From the workspace root, build the package driver once and run
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
-python3 -B libraries/studies/configuration/check.py \
-    --kamotsu target/release/kamotsu --require-complete
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh libraries/studies/proofs.sh target/proofs
+sh libraries/studies/configuration/check.sh prove target/makoto/bin/kamotsu target/proofs
 ```
 
-Add `--export /path/to/new-directory` to keep the sources and
-`coverage.json`. The checker verifies patch and source hashes, hides Lean
-and elan, disables the evidence cache, checks definition admission and
-compares the ordered IDs, classes and goal hashes with the
+Add a new directory as the last argument to keep the sources and
+`coverage.json`. The [checker](check.sh) compares the digest of each exported
+package, hides Lean and elan, disables the evidence cache, checks definition
+admission and compares the ordered IDs, classes and goal hashes with the
 [reference inventory](expected.json). A reopened obligation fails the
-comparison even if more goals now replay overall. To exercise the
-comparison logic, run `python3 -B -m unittest libraries.studies.configuration.test_check`.
+comparison even if more goals now replay overall. `check.sh compare
+target/proofs REPORT` compares an existing coverage report. To exercise the
+comparison logic, run `sh libraries/studies/proofs-test.sh target/proofs`.
 
-Add `--controls` to prove six original items and change one expression
-at a time in a separate temporary copy. The [fourteen controls](controls.py)
+The command then proves six original items and changes one expression
+at a time in a separate temporary copy. The [fourteen controls](controls.tsv)
 require the same ordered list of obligations and the exact expected
 open IDs with diagnostic K0201. A parse error, crash or unrelated proof
 failure cannot satisfy a control. The command also proves the
@@ -44,8 +48,8 @@ to the released Ofuda, verify independently and rebuild from an empty
 target under the lock.
 
 ```sh
-python3 -B scripts/check-services-libraries.py --package toml --sanitize
-python3 -B scripts/check-services-libraries.py --package iroha_config_base --sanitize
+sh scripts/check-services-libraries.sh --package toml --sanitize
+sh scripts/check-services-libraries.sh --package iroha_config_base --sanitize
 ```
 
 Use `--native` for the interpreter and ordinary native run. TOML is pure.
@@ -56,30 +60,73 @@ no specification approval.
 ## Check the interpreter budget
 
 The ordinary test command allows a specification check to return
-`unknown`. The [diagnostic run](diagnostics.rs) checks every test and
+`unknown`. The [diagnostic run](diagnostics.sh) checks every test and
 example with the default limits. It rejects unknown results, failed or
 ill-defined checks and unexplored ghost branches. It also pins the case
 and check counts for each export. This measures the interpreter on the
 current corpus. The proof and release checks above remain separate.
 
-Run with Rust, the locked Cargo dependencies and Python 3.11 or newer.
-Set `PYTHON` when the default `python3` is older.
+The script has the Makoto front end check each exported library and runs
+the resulting Core program in the [Makoto interpreter](../cases.mkt). It
+needs a [bootstrapped toolchain](../../../toolchain/README.md#start-without-rust)
+and Python 3.11 or newer for the export. Set `PYTHON` when the default
+`python3` is older and `BIN` when the toolchain is not in `target/toolchain`.
+`TOOLS` can name a directory that [core.sh](../core.sh) has already filled.
 
 ```sh
 bash libraries/studies/configuration/diagnostics.sh
 ```
 
-## Compare the native reader with Rust
+## Run the tests with contracts checked
 
-With the conformance driver's locked Rust dependencies in the Cargo
-cache, run the [offline comparison](vectors.py) in a disposable export.
+Compiled programs run the same tests and examples with every contract
+checked, 227 for the TOML reader and 248 for the configuration library.
+A third program calls the two functions whose examples pass fixed arrays.
+They need the [self-hosted tools](../host-callers/diagnostics/README.md#comparison-programs)
+and a C11 compiler, but no Rust. A compiled run has no step limit, so the
+interpreter check above still measures the budget.
 
 ```sh
-python3 -B libraries/studies/configuration/vectors.py --kamotsu target/release/kamotsu
+work=$(mktemp -d)
+python3 -B libraries/checkout.py --export-services iroha_config_base "$work/sources"
+for name in toml_examples config_examples config_array_examples
+do
+    sh libraries/studies/host-callers/diagnostics/compare.sh "$name" "$work/sources"
+done
 ```
 
-The 2,016 distinct queries include 1,403 comparisons against the Rust
-parser and 157 checks of the reader's own limits and exclusions. They
+## Compare the native reader with recorded answers
+
+The [comparison](vectors.py) exports the libraries, builds the [record
+program](vectors.mkt) with a [bootstrapped toolchain](../../../toolchain/README.md#start-without-rust)
+and needs no Rust. `BIN` names the toolchain when it is not in
+`target/toolchain`. Use `--sources DIR` for an existing export and
+`--kamotsu FILE` to build with that executable instead.
+
+The [program script](../program.sh) removes the [specification text from
+the code](../erase.awk) first, because the contracts are too slow for the
+longest documents. A native build erases it too. The diagnostic run above
+checks the contracts of this library in its tests and examples.
+
+```sh
+python3 -B libraries/studies/configuration/vectors.py
+```
+
+The original reference was the Rust crate `toml` 1.1.8+spec-1.1.0 with
+`toml_parser` 1.1.7, called through `str::parse::<toml::Table>`. Only Cargo
+can build that program and this repository no longer runs Cargo. The
+[recorded answers](vectors.txt) therefore come from another program,
+`tomllib` in Python 3.15.3. It reads TOML 1.1 and shares no code with the
+reader. Three recorded answers follow the syntax verdicts of the corpus, which
+the crate met, instead of `tomllib`.
+
+* `tomllib` accepts integers of any size. The two integers just beyond the
+  signed 64-bit range are recorded as refused.
+* `tomllib` refuses `a.b.c=3` in `[x]` after `[[x.a]]`. It is recorded as
+  accepted with the value 3.
+
+The 2,016 distinct queries include 1,403 comparisons with the recorded
+answers and 157 checks of the reader's own limits and exclusions. They
 exercise escaped and UTF-8 keys, equivalent spellings, row boundaries,
 duplicate fields, exhausted name storage and 192 inline cases with
 three to 31 key components. The query protocol limits paths to 255
@@ -89,9 +136,19 @@ and checking whether the reader accepts the document.
 The other 456 queries vary the decoded width and component count of
 inline keys independently. Escaped spellings can be longer than the
 decoded UTF-8 path. The Makoto limit is 512 decoded bytes including
-separators. The pinned Rust parser accepts up to 80 components in these
-cases. Both accept 48 and refuse 298. Makoto alone accepts 74 and Rust
-alone accepts 36. The runner checks both expected answers on every case.
+separators. The crate stops at 80 components (`LIMIT` in its
+`src/de/parser/mod.rs`) and `tomllib` has no limit. The runner keeps the
+answers of both references for every case.
+
+| Reference | Both accept | Both refuse | Only Makoto accepts | Only the reference accepts |
+| --- | ---: | ---: | ---: | ---: |
+| Rust `toml` 1.1.8 | 48 | 298 | 74 | 36 |
+| Python 3.15.3 `tomllib` | 122 | 228 | 0 | 106 |
+
+The crate's row was measured when the study still built it. The runner now
+derives it from the limit and requires the same four counts from the
+reader's output. That earlier run also matched the crate on the 1,403
+queries. The crate's output was not kept.
 
 ## What the contracts establish
 

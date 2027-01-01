@@ -1,0 +1,80 @@
+// The paired studies use the same proposal sequence as mixed records.
+// The query cache owns all teacher interaction, including repeated rows.
+use program::Step;
+use queries::Cache;
+use exploration::Stream;
+
+fn visit(c: &mut Cache, code: &[Step], s: &mut Stream) -> bool uses alloc {
+    let mut row = [0u64;2];
+    let status = exploration::next(&mut s,&mut row);
+    if status == bank::FOUND { return false; }
+    assert status == bank::OPEN;
+    let wrong = queries::visit(&mut c,&code,row[0],row[1],s.shift);
+    assert exploration::answer(&mut s,wrong);
+    true
+}
+
+pub fn explore(c: &mut Cache, code: &[Step], w: usize, rows: &[u64],
+               limit: usize) uses alloc {
+    assert (w == 32 || w == 64) && rows.len()%2 == 0 && rows.len() <= 128;
+    let widths = [w,w];
+    let mut s = exploration::start(&widths,&rows,limit);
+    while visit(&mut c,&code,&mut s) {}
+}
+
+#[test]
+fn shift_disagreement_tries_the_inverse_only_when_lossless() uses alloc {
+    let zero = [Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 }];
+    let sources = [u64::MAX,u64::MAX,80u64];
+    let limits = [4usize,100,100];
+    let counts = [2usize,9,17];
+    for j in 0usize..3 {
+        let rows = [sources[j],1u64];
+        let mut c = queries::start(pairs::fixture(16),false,17);
+        explore(&mut c,&zero,64,&rows,limits[j]);
+        assert queries::size(&c) == counts[j] && c.distinct != 0;
+        for i in 0usize..counts[j] {
+            let r = queries::row(&c,i);
+            if i < 9 { assert r.y == r.x >> 3; }
+            else { assert r.x == r.y <<% 3; }
+        }
+    }
+}
+
+#[test]
+fn first_pair_error_releases_the_grid_share_and_fifth_stops() uses alloc {
+    let mut c = queries::start(pairs::fixture(16),false,10);
+    let one = [Step { op: program::LITERAL, width: 64, a: 1, b: 0, c: 0 }];
+    let widths = [64usize;2];
+    let mut s = exploration::diagonals(&widths,1,9);
+    // Against XOR, the second and third proposals agree with one.
+    while visit(&mut c,&one,&mut s) {}
+    assert queries::size(&c) == 7 && c.count == 5 && exploration::remaining(&s) == 3;
+}
+
+#[test]
+fn clean_sweep_reaches_the_last_pair_of_both_families() uses alloc {
+    let mut c = queries::start(pairs::fixture(16),false,46000);
+    let code = [
+        Step { op: program::FIELD, width: 64, a: 0, b: 0, c: 0 },
+        Step { op: program::FIELD, width: 64, a: 1, b: 0, c: 0 },
+        Step { op: program::XOR, width: 64, a: 0, b: 1, c: 0 },
+    ];
+    let widths = [64usize;2];
+    let mut s = exploration::diagonals(&widths,46000,0);
+    for i in 0usize..4225 { assert visit(&mut c,&code,&mut s); }
+    assert c.count == 0;
+    assert queries::size(&c) == 4225;
+    let first = queries::row(&c,1);
+    let second = queries::row(&c,2);
+    let far = queries::row(&c,4224);
+    assert first.x == u64::MAX && first.y == u64::MAX-1;
+    assert second.x == first.y && second.y == first.x;
+    assert far.x == u64::MAX-64 && far.y == far.x;
+    while visit(&mut c,&code,&mut s) {}
+    assert c.count == 0;
+    let count = 65usize*65+189*189;
+    assert queries::size(&c) == count && exploration::remaining(&s) == 46000-count;
+    let origin = queries::row(&c,count-1);
+    assert origin.x == 0 && origin.y == 0;
+}

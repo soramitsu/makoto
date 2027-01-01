@@ -1,0 +1,268 @@
+use ml_font_face::Face;
+use ml_geometry::{Affine, Point, compose, level, point, rect, shifted, turn, turned};
+use ml_label::{Anchor, Baseline, plain};
+use ml_paint::{Rule, faded, fill, grey, hex, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_sample_forms::{paper, star};
+use ml_scene::{Image, Pixels};
+use ml_shapes::circle;
+use ml_vec::push;
+
+pub fn glass(sheet: bool) -> Result<Scene, Error> {
+    let mut s = Scene::new(320.0, 220.0);
+    if sheet {
+        s.background(hex(0xF5F0E6));
+    }
+    let blue = faded(hex(0x0072B2), 0.4);
+    let yellow = hex(0xF0E442);
+    // On the sheet itself, inside an opaque area, and across the edge of one.
+    box_(&mut s, rect(20.0, 150.0, 70.0, 200.0), fill(blue));
+    box_(&mut s, rect(90.0, 150.0, 160.0, 200.0), fill(yellow));
+    box_(&mut s, rect(100.0, 160.0, 150.0, 190.0), fill(blue));
+    box_(&mut s, rect(180.0, 150.0, 230.0, 200.0), fill(yellow));
+    box_(&mut s, rect(205.0, 140.0, 255.0, 190.0), fill(blue));
+    // The inner half of a translucent line lies over the translucent fill.
+    let mut ring = Path::new();
+    circle(&mut ring, 288.0, 175.0, 20.0);
+    let edge = pen(faded(hex(0xD55E00), 0.5), 10.0);
+    s.draw(&ring, outlined(faded(hex(0x0072B2), 0.5), edge));
+    // Over an image.
+    let ramp = gradient(16, 4)?;
+    s.image(
+        Image {
+            width: 16,
+            height: 4,
+            pixels: Pixels::Rgb,
+            place: rect(20.0, 80.0, 100.0, 130.0),
+            smooth: true,
+        },
+        &ramp,
+    );
+    box_(&mut s, rect(40.0, 72.0, 80.0, 138.0), fill(faded(grey(1.0), 0.5)));
+    // Text over an edge.
+    box_(&mut s, rect(140.0, 90.0, 180.0, 125.0), fill(hex(0x56B4E9)));
+    let l = plain(Face::HelveticaBold, 24.0, "glassy", true)?;
+    let ink = faded(grey(0.0), 0.5);
+    s.label(&l, point(115.0, 100.0), Anchor::Left, Baseline::Base, level(), ink);
+    // A line that crosses itself is painted once.
+    let mut bow = Path::new();
+    bow.move_to(235.0, 80.0);
+    bow.line_to(305.0, 125.0);
+    bow.line_to(235.0, 125.0);
+    bow.line_to(305.0, 80.0);
+    s.draw(&bow, stroke(faded(hex(0x009E73), 0.4), 8.0));
+    // Two opaque squares in a translucent group, and in one within another.
+    s.begin(shifted(20.0, 10.0), 0.5);
+    box_(&mut s, rect(0.0, 0.0, 35.0, 35.0), fill(hex(0xCC79A7)));
+    s.begin(shifted(15.0, 15.0), 0.5);
+    box_(&mut s, rect(0.0, 0.0, 35.0, 35.0), fill(hex(0x0072B2)));
+    s.end();
+    s.end();
+    // Overlapping marks, each with a translucent fill and line.
+    let mut disc = Path::new();
+    circle(&mut disc, 0.0, 0.0, 11.0);
+    let k = s.symbol(&disc);
+    let mut at: [Point; 6] = [Point { x: 0.0, y: 0.0 }; 6];
+    for i in 0..6usize {
+        at[i] = point(110.0 + 14.0 * i as% f64, 35.0);
+    }
+    let rim = pen(faded(grey(0.0), 0.5), 3.0);
+    s.marks(k, &at, outlined(faded(hex(0xE69F00), 0.5), rim));
+    // Nearly opaque and nearly invisible.
+    box_(&mut s, rect(215.0, 20.0, 250.0, 50.0), fill(faded(hex(0xD55E00), 0.996)));
+    box_(&mut s, rect(260.0, 20.0, 295.0, 50.0), fill(faded(grey(0.0), 0.02)));
+    Ok(s)
+}
+
+/// Draw a rectangle.
+fn box_(s: &mut Scene, r: Rect, style: Style)
+    uses alloc
+{
+    let mut p = Path::new();
+    p.rect(r);
+    s.draw(&p, style);
+}
+
+/// Samples without two equal neighbours.
+fn gradient(width: u32, height: u32) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for y in 0..height {
+        for x in 0..width {
+            push(&mut out, share(x, width))?;
+            push(&mut out, share(y, height))?;
+            push(&mut out, ((x *% y) % 256) as u8)?;
+        }
+    }
+    Ok(out)
+}
+
+/// `x` of `n` steps as a number from 0 to 255.
+fn share(x: u32, n: u32) -> u8 {
+    if n < 2 {
+        return 0;
+    }
+    ((x *% 255 / (n - 1)) % 256) as u8
+}
+
+pub fn pictures() -> Result<Scene, Error> {
+    let mut s = paper(300.0, 190.0);
+    let photo = gradient(48, 32)?;
+    let mut m = Image {
+        width: 48,
+        height: 32,
+        pixels: Pixels::Rgb,
+        place: rect(10.0, 110.0, 100.0, 170.0),
+        smooth: false,
+    };
+    s.image(m, &photo);
+    m.place = rect(110.0, 110.0, 200.0, 170.0);
+    m.smooth = true;
+    s.image(m, &photo);
+    // Grey samples, in colour as every image is.
+    let mut ramp: Vec<u8> = vec_new();
+    for x in 0..64u32 {
+        for c in 0..3u32 {
+            push(&mut ramp, share(x, 64))?;
+        }
+    }
+    m.width = 64;
+    m.height = 1;
+    m.smooth = false;
+    m.place = rect(210.0, 145.0, 290.0, 170.0);
+    s.image(m, &ramp);
+    m.smooth = true;
+    m.place = rect(210.0, 110.0, 290.0, 135.0);
+    s.image(m, &ramp);
+    for i in 0..6usize {
+        let y = 20.0 + 12.0 * i as% f64;
+        box_(&mut s, rect(10.0, y, 290.0, y + 6.0), fill(grey(0.75)));
+    }
+    // Opacity that falls from the middle, that is 1 everywhere, and that is 0 or 1.
+    for k in 0..3usize {
+        let cells = faint(k)?;
+        let x = 15.0 + 65.0 * k as% f64;
+        s.image(
+            Image {
+                width: 32,
+                height: 32,
+                pixels: Pixels::Rgba,
+                place: rect(x, 22.0, x + 60.0, 82.0),
+                smooth: k == 0,
+            },
+            &cells,
+        );
+    }
+    // One sample, and an image that is turned and blended as a whole.
+    let one: [u8; 4] = [0, 158, 115, 128];
+    s.image(
+        Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba,
+            place: rect(210.0, 60.0, 230.0, 85.0),
+            smooth: false,
+        },
+        &one,
+    );
+    s.begin(compose(turned(turn(30.0)), shifted(245.0, 25.0)), 0.5);
+    m.width = 48;
+    m.height = 32;
+    m.smooth = false;
+    m.place = rect(0.0, 0.0, 45.0, 30.0);
+    s.image(m, &photo);
+    s.end();
+    Ok(s)
+}
+
+/// Orange samples of 32 by 32 with an opacity of kind `k`.
+fn faint(k: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            push(&mut out, 213)?;
+            push(&mut out, 94)?;
+            push(&mut out, (y * 8) as u8)?;
+            let far = (2 * x - 31) * (2 * x - 31) + (2 * y - 31) * (2 * y - 31);
+            let a: u8 = match k {
+                0 => if far < 961 { ((961 - far) * 255 / 961) as u8 } else { 0 },
+                1 => 255,
+                _ => if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 },
+            };
+            push(&mut out, a)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn clips() -> Result<Scene, Error> {
+    let mut s = paper(300.0, 160.0);
+    let mut disc = Path::new();
+    circle(&mut disc, 0.0, 0.0, 60.0);
+    let unit = star();
+    let mut dot = Path::new();
+    circle(&mut dot, 0.0, 0.0, 2.0);
+    let k = s.symbol(&dot);
+    // A star within a turned square within a disc, each cutting what is inside.
+    s.begin_clip(shifted(75.0, 80.0), 1.0, &disc, Rule::NonZero);
+    box_(&mut s, rect(-70.0, -70.0, 70.0, 70.0), fill(hex(0xF0E442)));
+    let mut square = Path::new();
+    square.rect(rect(-45.0, -45.0, 45.0, 45.0));
+    s.begin_clip(turned(turn(30.0)), 1.0, &square, Rule::NonZero);
+    box_(&mut s, rect(-70.0, -70.0, 70.0, 70.0), fill(hex(0x56B4E9)));
+    let large = Affine { a: 2.4, b: 0.0, c: 0.0, d: 2.4, e: 0.0, f: 0.0 };
+    s.begin_clip(large, 1.0, &unit, Rule::EvenOdd);
+    box_(&mut s, rect(-30.0, -30.0, 30.0, 30.0), fill(hex(0xD55E00)));
+    let l = plain(Face::HelveticaBold, 8.0, "clipped clipped", true)?;
+    s.label(&l, point(0.0, 5.0), Anchor::Center, Baseline::Base, level(), grey(1.0));
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..60usize {
+        push(&mut at, point(-29.0 + i as% f64, -12.0 + 0.4 * i as% f64))?;
+    }
+    s.marks(k, &at, fill(grey(0.0)));
+    s.end();
+    s.end();
+    s.end();
+    // Two rectangles that share a corner, an image, and a line cut lengthwise.
+    let mut wide = Path::new();
+    wide.rect(rect(160.0, 60.0, 260.0, 140.0));
+    let mut high = Path::new();
+    high.rect(rect(190.0, 90.0, 290.0, 150.0));
+    s.draw(&wide, stroke(grey(0.7), 0.5));
+    s.draw(&high, stroke(grey(0.7), 0.5));
+    s.begin_clip(shifted(0.0, 0.0), 1.0, &wide, Rule::NonZero);
+    s.begin_clip(shifted(0.0, 0.0), 0.5, &high, Rule::NonZero);
+    let photo = gradient(16, 16)?;
+    s.image(
+        Image {
+            width: 16,
+            height: 16,
+            pixels: Pixels::Rgb,
+            place: rect(150.0, 50.0, 250.0, 150.0),
+            smooth: false,
+        },
+        &photo,
+    );
+    s.end();
+    s.draw(&wide, line(pen(hex(0x0072B2), 8.0)));
+    s.end();
+    // An empty clip hides everything, and so does one without an area.
+    let none = Path::new();
+    s.begin_clip(shifted(0.0, 0.0), 1.0, &none, Rule::NonZero);
+    box_(&mut s, rect(160.0, 10.0, 200.0, 50.0), fill(hex(0xD55E00)));
+    s.end();
+    let mut flat = Path::new();
+    flat.move_to(210.0, 10.0);
+    flat.line_to(250.0, 50.0);
+    s.begin_clip(shifted(0.0, 0.0), 1.0, &flat, Rule::NonZero);
+    box_(&mut s, rect(210.0, 10.0, 250.0, 50.0), fill(hex(0xD55E00)));
+    s.end();
+    let mut mark = Path::new();
+    mark.rect(rect(160.0, 10.0, 200.0, 50.0));
+    mark.rect(rect(210.0, 10.0, 250.0, 50.0));
+    s.draw(&mark, stroke(grey(0.0), 0.5));
+    Ok(s)
+}

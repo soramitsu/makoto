@@ -1,0 +1,98 @@
+use ml_error::Error;
+use ml_font_face::Face;
+use ml_fontfile_subset::Subset;
+use ml_fontfile_used::Used;
+use ml_label_fonts::Loaded;
+use ml_scene::{Loss, Scene};
+
+/// The text of one call of `ml_scene::Device::span`, as a file with embedded fonts shows it.
+#[derive(Copy)]
+pub struct Run {
+    /// 1 + the place of its font in `Cast::fonts`, or 0 for a standard font that the file only
+    /// names.
+    pub font: usize,
+    /// Its glyphs, by their numbers in the subset of the font, are `start..end` of `Cast::glyphs`, and
+    /// the kerning behind each stands in `Cast::kerns`.
+    pub start: usize,
+    pub end: usize,
+    /// Its characters are the bytes `from..to` of `Cast::letters`.
+    pub from: usize,
+    pub to: usize,
+    /// How far to the right of `Span::x` the first glyph begins, in font units.
+    pub shift: f64,
+    /// Whether the subset shows each character of the run with its glyph here when it is asked for
+    /// the character. It does not where the font has no glyph, and where two characters share one.
+    pub known: bool,
+    /// Where `font` is 0: the first character that the font has not which would take the place of
+    /// the standard one. 0 if there is no such font.
+    pub lacks: u32,
+}
+
+/// The text of drawings in the glyphs of loaded fonts. A struct cannot hold a reference, so a writer
+/// cannot look into the fonts while `ml_scene::play` runs. It takes what it needs from here.
+pub struct Cast {
+    /// The numbers of the fonts that the drawings use, in the order of their first use.
+    pub fonts: Vec<u16>,
+    /// The checksum of each, as `FontFile::seal`.
+    seals: Vec<u64>,
+    /// The units per em and the glyphs in use of each.
+    pub units: Vec<u16>,
+    pub used: Vec<Used>,
+    pub glyphs: Vec<u16>,
+    pub kerns: Vec<i16>,
+    /// The characters of all runs in UTF-8.
+    pub letters: Vec<u8>,
+    /// One for each call of `span`, in the order of the calls.
+    pub runs: Vec<Run>,
+}
+
+/// Text that a file shows in a standard font, which it only names. Whoever opens the file needs the
+/// font.
+#[derive(Copy)]
+pub struct Named {
+    /// The item of the scene.
+    pub item: usize,
+    pub face: Face,
+    pub characters: usize,
+    /// The first character that kept a loaded font from taking the place of this one, or 0 where no
+    /// font was to do that.
+    pub lacks: u32,
+}
+
+/// What a file does not show as the scene has it, and the text in it that needs a font of the
+/// viewer.
+pub struct Outcome {
+    pub lost: Vec<Loss>,
+    /// One for each run of text in one font. A file with none contains all its fonts.
+    pub named: Vec<Named>,
+}
+
+/// A file, and how it differs from the scene.
+pub struct Edition {
+    pub bytes: Vec<u8>,
+    pub outcome: Outcome,
+}
+
+/// Text of no drawing yet.
+pub fn empty() -> Cast;
+
+/// Add the text of a scene. A file with several pages calls this once for each.
+///
+/// A run in a standard face that a font replaces keeps the places of its letters: those that the
+/// widths and the kerning of the standard face gave. A glyph of another width stands in the middle
+/// of its place. A run with a character that the font lacks stays in the standard face.
+///
+/// A run in a loaded font keeps its glyphs and its kerning.
+///
+/// Errors are those of `ml_scene::play`, and `Error::Domain` where the scene was laid out with other
+/// fonts.
+pub fn cast(c: &mut Cast, scene: &Scene, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc;
+
+/// The run `k` of all that were added, and one in a standard font beyond them.
+pub fn run_at(c: &Cast, k: usize) -> Run;
+
+/// The subsets, one for each of `Cast::fonts`. Errors are those of `ml_fontfile_subset::subset`, and
+/// `Error::Domain` also means that `fonts` are not the ones that the text was added with.
+pub fn subsets(c: &Cast, fonts: &[Loaded]) -> Result<Vec<Subset>, Error>
+    uses alloc;

@@ -1,0 +1,433 @@
+// The operands of the first argument and the second argument of the return
+// value, each with its own place on each path.
+//
+// Interface
+//   hinge(r, crossed)      the first arm keeps one operand from before the
+//                          match, the second reads the other one around its
+//                          first effect
+//   stride(r, placement)   the same with both choices free
+//   pivot(r, fill)         two reads of one arm stay, those of the other move
+//   offset(r, defer)       the test and the assignment of the first arm between
+//                          its reads
+//
+// In the second arm `before` puts a read ahead of its first statement, and
+// `between` right after it.
+use lref_paths::operand;
+use lref_payload::AFTER;
+use lref_payload::BEFORE;
+use lref_payload::Fields;
+use lref_payload::MATCH;
+use lref_payload::RETURN;
+use lref_payload::capture1;
+use lref_payload::capture2;
+use lref_payload::capture3;
+use lref_rules::AFTER_TEST;
+use lref_rules::IN_BRANCHES;
+use lref_rules::Rules;
+use lref_rules::both;
+use lref_rules::branch;
+use lref_rules::def;
+use lref_rules::finish;
+use lref_rules::finish_with;
+use lref_rules::open;
+use lref_rules::say;
+use lref_rules::slotted;
+use lref_rules::what;
+
+// Four points are those of the first operand in both arms, then of the second.
+
+fn same(a: usize, b: usize) -> [usize; 4] { [a,b,a,b] }
+
+// Two argument fields, the first with two operands.
+fn pair_of(r: &Rules) -> Fields uses alloc {
+    let mut f = lref_payload::fields(&r);
+    f.good = f.count == 2 && what(&r,f.first) == syn_ast::BINARY;
+    f
+}
+
+fn operands(r: &mut Rules, tag: &[u8], node: usize, f: Fields, p: [usize; 4]) uses alloc {
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    capture2(&mut r,&tag,node,lhs,p[0],p[1],rhs,p[2],p[3],b"learn_payload");
+}
+
+fn with_extra(r: &mut Rules, tag: &[u8], f: Fields, p: [usize; 4], a: usize, b: usize) uses alloc {
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    capture3(&mut r,&tag,f.hit,lhs,p[0],p[1],rhs,p[2],p[3],f.second,a,b,b"learn_payload");
+}
+
+fn place(r: &mut Rules, family: &[u8], shared: &[u8], a: &[u8], before: &[u8], between: &[u8], b: &[u8]) uses alloc {
+    if !slotted(&mut r,b"forked",&a,&b,&before,1,&between) { return; }
+    def(&mut r,b"path",&shared);
+    both(&mut r,&family,b"{path}{forked}\n");
+}
+
+fn split(r: &mut Rules, family: &[u8], a: &[u8], before: &[u8], between: &[u8], b: &[u8]) uses alloc {
+    place(&mut r,&family,b"{p_shared}",&a,&before,&between,&b);
+}
+
+fn common(r: &mut Rules) uses alloc {
+    def(&mut r,b"fail",b"{store}{no}");
+    def(&mut r,b"tested",b"let learn_test = {cond};\n");
+}
+
+// ---- Hinge -----------------------------------------------------------------
+
+fn hinge_first(r: &mut Rules, name: &[u8], before: &[u8], after: &[u8], success: &[u8], value: &[u8]) uses alloc {
+    def(&mut r,b"h_before",&before);
+    def(&mut r,b"h_after",&after);
+    def(&mut r,b"h_success",&success);
+    def(&mut r,b"h_value",&value);
+    branch(&mut r,b"h_exit",b"{cond}",b"{h_success}{store}return {h_value};\n",b"{fail}");
+    def(&mut r,&name,b"{read}{h_before}{call}{p_after0}{h_after}{h_exit}");
+}
+
+// A value read before the first effect of the arm, after it, or after the
+// call.
+fn hinge_stage(r: &mut Rules, family: &[u8], value: &[u8], tail: &[u8]) uses alloc {
+    def(&mut r,b"staged",&value);
+    def(&mut r,b"finished",&tail);
+    split(&mut r,&family,b"{left}",b"{pre}{staged}",b"{mid}",b"{read}{call}{finished}");
+    split(&mut r,&family,b"{left}",b"{pre}",b"{mid}{staged}",b"{read}{call}{finished}");
+    split(&mut r,&family,b"{left}",b"{pre}",b"{mid}",b"{read}{call}{staged}{finished}");
+}
+
+fn hinge_crossed(r: &mut Rules, on_hit: bool) uses alloc {
+    split(&mut r,b"cross-field",b"{left}",b"{mid}",b"{pre}",b"{with_field}");
+    split(&mut r,b"cross-field",b"{left}",b"{mid}",b"{pre}",b"{after_test}");
+    // The operation of the first arm on the other side of its assignment.
+    if on_hit { hinge_first(&mut r,b"alternate",b"",b"",b"",b"{p_result0}"); }
+    else { hinge_first(&mut r,b"alternate",b"",b"",b"let learn_arg0 = {c_result0};\n",b"{g_result0}"); }
+    split(&mut r,b"cross-result",b"{alternate}",b"{pre}",b"{mid}",b"{with_field}");
+    split(&mut r,b"cross-result",b"{alternate}",b"{mid}",b"{pre}",b"{with_field}");
+}
+
+fn hinge_independent(r: &mut Rules, f: Fields, p: [usize; 4], on_hit: bool, saved: bool) uses alloc {
+    finish(&mut r,b"tail",AFTER_TEST,b"{cond}",b"return {b_result1};\n",b"{no}");
+    hinge_stage(&mut r,b"fill-field",b"{b_after1}",b"{tail}");
+    if saved {
+        finish(&mut r,b"tail",AFTER_TEST,b"{guard}",b"return {p_result1};\n",b"{no}");
+        hinge_stage(&mut r,b"fill-predicate",b"{snapshot}",b"{tail}");
+    }
+    split(&mut r,b"fill-field",b"{left}",b"{pre}",b"{mid}",b"{after_test}");
+    if saved {
+        finish(&mut r,b"tail",AFTER_TEST,b"{guard}",b"return {b_result1};\n",b"{no}");
+        split(&mut r,b"fill-pair",b"{left}",b"{pre}{snapshot}",b"{mid}{b_after1}",b"{read}{call}{tail}");
+        split(&mut r,b"fill-pair",b"{left}",b"{pre}{b_after1}",b"{mid}{snapshot}",b"{read}{call}{tail}");
+    }
+    // The second path stays. The extra field of the first one moves.
+    if on_hit { capture2(&mut r,b"h_",f.hit,f.first,AFTER,RETURN,f.second,BEFORE,RETURN,b"learn_arg"); }
+    else { with_extra(&mut r,b"h_",f,p,BEFORE,RETURN); }
+    finish(&mut r,b"tail",AFTER_TEST,b"{cond}",b"return {p_result1};\n",b"{no}");
+    hinge_first(&mut r,b"arm",b"{h_before0}",b"",b"{calc}",b"{h_result0}");
+    split(&mut r,b"hit-field",b"{arm}",b"{pre}",b"{mid}",b"{read}{call}{tail}");
+    hinge_first(&mut r,b"arm",b"",b"{h_before0}",b"{calc}",b"{h_result0}");
+    split(&mut r,b"hit-field",b"{arm}",b"{pre}",b"{mid}",b"{read}{call}{tail}");
+    hinge_first(&mut r,b"arm",b"",b"",b"{h_before0}{calc}",b"{h_result0}");
+    split(&mut r,b"hit-field",b"{arm}",b"{pre}",b"{mid}",b"{read}{call}{tail}");
+}
+
+pub fn hinge(r: &mut Rules, crossed: bool) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = pair_of(&r);
+    if !f.good { return; }
+    let saved = lref_payload::snapshot(&mut r);
+    common(&mut r);
+    capture1(&mut r,b"g_",f.hit,f.first,AFTER,RETURN,b"learn_arg");
+    for k in 0usize..4 {
+        let early = 1-k/2;
+        let on_hit = k%2 == 0;
+        // The first arm computes the operation after a hit and before its
+        // assignment, or reads both operands and uses them later.
+        let mut p = same(if on_hit { RETURN } else { AFTER },BEFORE);
+        p[2*early] = MATCH;
+        p[2*early+1] = RETURN;
+        operands(&mut r,b"p_",f.hit,f,p);
+        operands(&mut r,b"c_",f.first,f,p);
+        if on_hit {
+            def(&mut r,b"calc",b"let learn_arg0 = {c_result0};\n");
+            hinge_first(&mut r,b"left",b"",b"",b"{calc}",b"{g_result0}");
+            say(&mut r,b"pre",b"");
+            def(&mut r,b"mid",b"{p_before1}");
+        } else {
+            say(&mut r,b"calc",b"");
+            hinge_first(&mut r,b"left",b"",b"",b"",b"{p_result0}");
+            def(&mut r,b"pre",b"{p_before1}");
+            say(&mut r,b"mid",b"");
+        }
+        with_extra(&mut r,b"b_",f,p,AFTER,AFTER);
+        branch(&mut r,b"ready",b"learn_test",b"return {b_result1};\n",b"{no}");
+        def(&mut r,b"with_field",b"{read}{call}{b_after1}{tested}{store}{ready}");
+        def(&mut r,b"after_test",b"{read}{call}{tested}{b_after1}{store}{ready}");
+        if crossed { hinge_crossed(&mut r,on_hit); } else { hinge_independent(&mut r,f,p,on_hit,saved); }
+    }
+}
+
+// ---- Stride ----------------------------------------------------------------
+
+fn before_write(r: &mut Rules, name: &[u8], value: &[u8], returned: &[u8]) uses alloc {
+    def(&mut r,b"w_value",&value);
+    def(&mut r,b"w_returned",&returned);
+    branch(&mut r,&name,b"{cond}",b"{w_value}{store}return {w_returned};\n",b"{fail}");
+}
+
+// The first operand only in one arm, and then in both.
+fn stride_placement(r: &mut Rules, f: Fields, p: [usize; 4], early: usize) uses alloc {
+    let mut q = p;
+    q[2*early+1] = MATCH;
+    with_extra(&mut r,b"t_",f,q,RETURN,AFTER);
+    branch(&mut r,b"end",b"learn_test",b"return {t_result1};\n",b"{no}");
+    def(&mut r,b"shared_right",b"{read}{call}{b_after1}{tested}{store}{end}");
+    place(&mut r,b"arm-field",b"",b"{p_shared}{left}",b"{p_before1}",b"",b"{right}");
+    split(&mut r,b"shared-field",b"{left}",b"{p_before1}",b"",b"{shared_right}");
+    place(&mut r,b"arm-field",b"",b"{p_shared}{left}",b"",b"{p_before1}",b"{right}");
+    split(&mut r,b"shared-field",b"{left}",b"",b"{p_before1}",b"{shared_right}");
+    branch(&mut r,b"end",b"learn_test",b"return {n_result1};\n",b"{no}");
+    split(&mut r,b"field-result",b"{left}",b"",b"{p_before1}",b"{read}{call}{n_before1}{calc1}{tested}{store}{end}");
+    split(&mut r,b"field-result",b"{left}",b"",b"{p_before1}",b"{read}{call}{n_before1}{tested}{calc1}{store}{end}");
+}
+
+fn stride_separate(r: &mut Rules, on_hit: bool, repeated: bool) uses alloc {
+    if repeated {
+        def(&mut r,b"after",b"{read}{call}{tested}{b_after1}{store}{done}");
+        split(&mut r,b"repeat-operand",b"{left}",b"{p_before1}",b"",b"{right}");
+        split(&mut r,b"repeat-operand",b"{left}",b"",b"{p_before1}",b"{right}");
+        split(&mut r,b"repeat-operand",b"{left}",b"{p_before1}",b"",b"{after}");
+        split(&mut r,b"repeat-operand",b"{left}",b"",b"{p_before1}",b"{after}");
+    }
+    if on_hit { def(&mut r,b"copy",b"{n_before0}"); def(&mut r,b"value",b"{n_result0}"); }
+    else { def(&mut r,b"copy",b"{b_before0}"); def(&mut r,b"value",b"{b_result0}"); }
+    before_write(&mut r,b"end",b"{combine}",b"{value}");
+    split(&mut r,b"both-fields",b"{first}{copy}{end}",b"",b"{p_before1}",b"{right}");
+    before_write(&mut r,b"end",b"{copy}{combine}",b"{value}");
+    split(&mut r,b"both-fields",b"{first}{end}",b"",b"{p_before1}",b"{right}");
+    before_write(&mut r,b"end",b"{b_after1}",b"{b_result1}");
+    split(&mut r,b"fill-success",b"{left}",b"",b"{p_before1}",b"{read}{call}{end}");
+    before_write(&mut r,b"end",b"{calc1}",b"{n_result1}");
+    split(&mut r,b"fill-success",b"{left}",b"",b"{p_before1}",b"{read}{call}{n_before1}{end}");
+    if !r.has_read { return; }
+    split(&mut r,b"fill-scalar",b"{left}",b"{read}",b"{p_before1}",b"{tail}");
+    split(&mut r,b"fill-scalar",b"{left}",b"",b"{p_before1}{read}",b"{tail}");
+}
+
+pub fn stride(r: &mut Rules, placement: bool) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = pair_of(&r);
+    if !f.good { return; }
+    common(&mut r);
+    capture1(&mut r,b"g_",f.hit,f.first,AFTER,AFTER,b"learn_arg");
+    capture2(&mut r,b"n_",f.hit,f.first,AFTER,AFTER,f.second,BEFORE,BEFORE,b"learn_arg");
+    for k in 0usize..8 {
+        let early = 1-k/4;
+        let on_hit = k/2%2 == 0;
+        let local = 1-k%2;
+        if placement && early == local { continue; }
+        let mut p = same(if on_hit { RETURN } else { AFTER },RETURN);
+        p[2*early] = MATCH;
+        p[2*local+1] = BEFORE;
+        operands(&mut r,b"p_",f.hit,f,p);
+        operands(&mut r,b"c_",f.first,f,p);
+        def(&mut r,b"calc1",b"let learn_arg0 = {c_result1};\n");
+        def(&mut r,b"first",b"{read}{call}{p_after0}");
+        if on_hit {
+            def(&mut r,b"combine",b"let learn_arg0 = {c_result0};\n");
+            before_write(&mut r,b"left",b"{combine}",b"{g_result0}");
+        } else {
+            say(&mut r,b"combine",b"");
+            before_write(&mut r,b"left",b"",b"{p_result0}");
+        }
+        def(&mut r,b"left",b"{first}{left}");
+        with_extra(&mut r,b"b_",f,p,BEFORE,AFTER);
+        branch(&mut r,b"done",b"learn_test",b"return {b_result1};\n",b"{no}");
+        def(&mut r,b"tail",b"{call}{b_after1}{tested}{store}{done}");
+        def(&mut r,b"right",b"{read}{tail}");
+        if placement { stride_placement(&mut r,f,p,early); } else { stride_separate(&mut r,on_hit,early == local); }
+    }
+}
+
+// ---- Pivot -----------------------------------------------------------------
+
+fn second_arm(r: &mut Rules, name: &[u8], after: &[u8], value: &[u8]) uses alloc {
+    def(&mut r,b"s_after",&after);
+    def(&mut r,b"s_value",&value);
+    finish(&mut r,b"s_tail",AFTER_TEST,b"{cond}",b"return {s_value};\n",b"{no}");
+    def(&mut r,&name,b"{read}{call}{s_after}{s_tail}");
+}
+
+fn pivot_fill(r: &mut Rules) uses alloc {
+    finish(&mut r,b"tail",AFTER_TEST,b"{cond}",b"return {p_result1};\n",b"{no}");
+    def(&mut r,b"plain",b"{read}{call}{tail}");
+    split(&mut r,b"split-fill",b"{left}",b"{p_before1}",b"{p_after1}",b"{plain}");
+    split(&mut r,b"split-fill",b"{left}",b"{p_after1}",b"{p_before1}",b"{plain}");
+    split(&mut r,b"split-fill",b"{left}",b"{p_before1}{p_after1}",b"",b"{plain}");
+    split(&mut r,b"split-fill",b"{left}",b"{p_after1}{p_before1}",b"",b"{plain}");
+    split(&mut r,b"split-fill",b"{left}",b"",b"{p_before1}{p_after1}",b"{plain}");
+    split(&mut r,b"split-fill",b"{left}",b"",b"{p_after1}{p_before1}",b"{plain}");
+    branch(&mut r,b"done",b"learn_test",b"return {p_result1};\n",b"{no}");
+    def(&mut r,b"late",b"{read}{call}{tested}{p_after1}{store}{done}");
+    def(&mut r,b"early",b"{read}{p_after1}{call}{tail}");
+    split(&mut r,b"fill-order",b"{left}",b"{p_before1}",b"",b"{early}");
+    split(&mut r,b"fill-order",b"{left}",b"{p_before1}",b"",b"{late}");
+    split(&mut r,b"fill-order",b"{left}",b"",b"{p_before1}",b"{early}");
+    split(&mut r,b"fill-order",b"{left}",b"",b"{p_before1}",b"{late}");
+}
+
+fn refill(r: &mut Rules, family: &[u8], shared: &[u8], a: &[u8], before: bool, b: &[u8]) uses alloc {
+    if before { place(&mut r,&family,&shared,&a,b"{p_before1}",b"",&b); }
+    else { place(&mut r,&family,&shared,&a,b"",b"{p_before1}",&b); }
+}
+
+fn pivot_cached(r: &mut Rules, f: Fields, p: [usize; 4], early: usize, second: usize) uses alloc {
+    refill(&mut r,b"refill-field",b"{p_shared}",b"{left}",false,b"{right}");
+    refill(&mut r,b"refill-field",b"{p_shared}",b"{left}",true,b"{right}");
+    if second == AFTER {
+        // A field from before the match needs its own name in the other arm.
+        with_extra(&mut r,b"q_",f,p,MATCH,AFTER);
+        second_arm(&mut r,b"lifted",b"{q_after1}",b"{q_result1}");
+        for k in 0usize..2 {
+            let before = k == 1;
+            refill(&mut r,b"advance-field",b"{p_shared}",b"{read}{call}{p_before0}{p_after0}{end}",before,b"{right}");
+            refill(&mut r,b"advance-field",b"{p_shared}",b"{read}{p_before0}{call}{p_after0}{end}",before,b"{right}");
+            refill(&mut r,b"advance-field",b"{p_shared}",b"{p_before0}{read}{call}{p_after0}{end}",before,b"{right}");
+            refill(&mut r,b"advance-field",b"{q_shared}",b"{read}{call}{p_after0}{end}",before,b"{lifted}");
+        }
+    }
+    // The other operand waits for the return after the assignment, or for a
+    // calculation right before it.
+    let mut q = p;
+    q[2*(1-early)] = RETURN;
+    with_extra(&mut r,b"t_",f,q,BEFORE,second);
+    finish(&mut r,b"tail",IN_BRANCHES,b"{cond}",b"return {t_result0};\n",b"{no}");
+    refill(&mut r,b"return-operand",b"{p_shared}",b"{read}{call}{p_before0}{tail}",false,b"{right}");
+    refill(&mut r,b"return-operand",b"{p_shared}",b"{read}{p_before0}{call}{tail}",false,b"{right}");
+    refill(&mut r,b"return-operand",b"{p_shared}",b"{p_before0}{read}{call}{tail}",false,b"{right}");
+    operands(&mut r,b"c_",f.first,f,q);
+    branch(&mut r,b"tail",b"{cond}",b"let learn_arg0 = {c_result0};\n{store}return {n_result0};\n",b"{store}{no}");
+    refill(&mut r,b"success-operand",b"{p_shared}",b"{read}{call}{n_before0}{tail}",false,b"{right}");
+    refill(&mut r,b"success-operand",b"{p_shared}",b"{read}{n_before0}{call}{tail}",false,b"{right}");
+    refill(&mut r,b"success-operand",b"{p_shared}",b"{n_before0}{read}{call}{tail}",false,b"{right}");
+}
+
+pub fn pivot(r: &mut Rules, fill: bool) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = pair_of(&r);
+    if !f.good { return; }
+    common(&mut r);
+    capture2(&mut r,b"n_",f.hit,f.first,AFTER,AFTER,f.second,BEFORE,BEFORE,b"learn_arg");
+    for k in 0usize..8 {
+        let early = k/4;
+        let local = if k/2%2 == 0 { 1-early } else { early };
+        let second = if k%2 == 0 { AFTER } else { RETURN };
+        if fill && (early == local || second == RETURN) { continue; }
+        let mut p = same(AFTER,RETURN);
+        p[2*early] = MATCH;
+        p[2*local+1] = BEFORE;
+        with_extra(&mut r,b"p_",f,p,BEFORE,second);
+        second_arm(&mut r,b"right",b"{p_after1}",b"{p_result1}");
+        finish(&mut r,b"end",IN_BRANCHES,b"{cond}",b"return {p_result0};\n",b"{no}");
+        def(&mut r,b"left",b"{read}{call}{p_after0}{p_before0}{end}");
+        if fill { pivot_fill(&mut r); } else { pivot_cached(&mut r,f,p,early,second); }
+    }
+}
+
+// ---- Offset ----------------------------------------------------------------
+
+fn schedule(r: &mut Rules, family: &[u8], a: &[u8], b: &[u8]) uses alloc {
+    split(&mut r,&family,&a,b"{p_before1}",b"",&b);
+    split(&mut r,&family,&a,b"",b"{p_before1}",&b);
+}
+
+fn cached(r: &mut Rules, family: &[u8], a: &[u8]) uses alloc { schedule(&mut r,&family,&a,b"{right}"); }
+
+// The input of the test or the new value waits instead of the extra field.
+fn defer(r: &mut Rules, family: &[u8], saved: &[u8], guard: &[u8], commit: &[u8]) uses alloc {
+    def(&mut r,b"kept",&saved);
+    def(&mut r,b"asked",&guard);
+    def(&mut r,b"put",&commit);
+    finish_with(&mut r,b"end",IN_BRANCHES,b"{asked}",b"{put}",b"return {l_result0};\n",b"{no}");
+    cached(&mut r,&family,b"{read}{kept}{call}{p_after0}{end}");
+    cached(&mut r,&family,b"{read}{call}{kept}{p_after0}{end}");
+    cached(&mut r,&family,b"{read}{call}{p_after0}{kept}{end}");
+    branch(&mut r,b"on_hit",b"{asked}",b"{calc}{put}return {g_result0};\n",b"{put}{no}");
+    finish_with(&mut r,b"second",AFTER_TEST,b"{asked}",b"{put}",b"return {l_result1};\n",b"{no}");
+    cached(&mut r,b"defer-hit",b"{read}{kept}{call}{on_hit}");
+    schedule(&mut r,b"defer-fill",b"{left}",b"{read}{kept}{call}{second}");
+    cached(&mut r,b"defer-hit",b"{read}{call}{kept}{on_hit}");
+    schedule(&mut r,b"defer-fill",b"{left}",b"{read}{call}{kept}{second}");
+}
+
+fn tests(r: &mut Rules, order: &[u8]) uses alloc {
+    def(&mut r,b"order",&order);
+    cached(&mut r,b"cached-test",b"{read}{call}{order}{store}{together}");
+    cached(&mut r,b"cached-test",b"{read}{call}{order}{apart}");
+}
+
+fn interleave(r: &mut Rules, computed: bool, saved: bool) uses alloc {
+    branch(&mut r,b"together",b"learn_test",b"{hit}",b"{no}");
+    finish(&mut r,b"apart",IN_BRANCHES,b"learn_test",b"{hit}",b"{no}");
+    tests(&mut r,b"{p_after0}{p_before0}{tested}");
+    tests(&mut r,b"{p_after0}{tested}{p_before0}");
+    tests(&mut r,b"{p_before0}{tested}{p_after0}");
+    tests(&mut r,b"{tested}{p_after0}{p_before0}");
+    if computed {
+        finish_with(&mut r,b"end",IN_BRANCHES,b"{cond}",b"{commit}",b"{hit}",b"{no}");
+        cached(&mut r,b"cached-next",b"{read}{next}{call}{p_after0}{p_before0}{end}");
+        cached(&mut r,b"cached-next",b"{read}{call}{next}{p_after0}{p_before0}{end}");
+        cached(&mut r,b"cached-next",b"{read}{call}{p_after0}{next}{p_before0}{end}");
+        cached(&mut r,b"cached-next",b"{read}{call}{p_after0}{p_before0}{next}{end}");
+        cached(&mut r,b"cached-next",b"{read}{call}{p_after0}{tested}{next}{p_before0}{commit}{together}");
+    }
+    if saved {
+        finish(&mut r,b"end",IN_BRANCHES,b"{guard}",b"{hit}",b"{no}");
+        cached(&mut r,b"cached-input",b"{read}{snapshot}{call}{p_after0}{p_before0}{end}");
+        cached(&mut r,b"cached-input",b"{read}{call}{snapshot}{p_after0}{p_before0}{end}");
+        cached(&mut r,b"cached-input",b"{read}{call}{p_after0}{snapshot}{p_before0}{end}");
+        cached(&mut r,b"cached-input",b"{read}{call}{p_after0}{p_before0}{snapshot}{end}");
+    }
+    branch(&mut r,b"end",b"learn_test",b"{p_before0}{store}{hit}",b"{fail}");
+    cached(&mut r,b"cached-hit",b"{read}{call}{p_after0}{tested}{end}");
+    branch(&mut r,b"end",b"learn_test",b"{p_after0}{store}{hit}",b"{fail}");
+    cached(&mut r,b"cached-hit",b"{read}{call}{p_before0}{tested}{end}");
+    branch(&mut r,b"end",b"learn_test",b"{p_after0}{p_before0}{store}{hit}",b"{fail}");
+    cached(&mut r,b"cached-hit",b"{read}{call}{tested}{end}");
+    // The operation with an operand read after the hit.
+    branch(&mut r,b"end",b"learn_test",b"{calc}{v_before0}{store}return {v_result0};\n",b"{fail}");
+    cached(&mut r,b"cached-hit",b"{read}{call}{tested}{end}");
+    branch(&mut r,b"end",b"learn_test",b"{calc}{store}{v_before0}return {v_result0};\n",b"{fail}");
+    cached(&mut r,b"cached-hit",b"{read}{call}{tested}{end}");
+    def(&mut r,b"reject",b"if !({cond}) {#fail}\n");
+    cached(&mut r,b"cached-miss",b"{read}{call}{p_after0}{p_before0}{reject}{store}{hit}");
+    cached(&mut r,b"cached-miss",b"{read}{call}{p_after0}{reject}{p_before0}{store}{hit}");
+    cached(&mut r,b"cached-miss",b"{read}{call}{reject}{p_after0}{p_before0}{store}{hit}");
+}
+
+pub fn offset(r: &mut Rules, deferred: bool) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = pair_of(&r);
+    if !f.good { return; }
+    let saved = lref_payload::snapshot(&mut r);
+    let computed = lref_shared::computes(&r);
+    if computed { lref_plain::stage(&mut r); }
+    common(&mut r);
+    capture1(&mut r,b"g_",f.hit,f.first,AFTER,RETURN,b"learn_arg");
+    capture2(&mut r,b"v_",f.hit,f.first,AFTER,RETURN,f.second,BEFORE,RETURN,b"learn_arg");
+    for early in 0usize..2 {
+        let mut p = same(AFTER,BEFORE);
+        p[2*early] = MATCH;
+        p[2*early+1] = RETURN;
+        with_extra(&mut r,b"p_",f,p,BEFORE,AFTER);
+        def(&mut r,b"hit",b"return {p_result0};\n");
+        second_arm(&mut r,b"right",b"{p_after1}",b"{p_result1}");
+        operands(&mut r,b"l_",f.hit,f,p);
+        let mut q = p;
+        q[2*(1-early)] = RETURN;
+        operands(&mut r,b"c_",f.first,f,q);
+        def(&mut r,b"calc",b"let learn_arg0 = {c_result0};\n");
+        if !deferred { interleave(&mut r,computed,saved); continue; }
+        finish(&mut r,b"left",IN_BRANCHES,b"{cond}",b"{hit}",b"{no}");
+        def(&mut r,b"left",b"{read}{call}{p_after0}{p_before0}{left}");
+        if saved { defer(&mut r,b"defer-input",b"{snapshot}",b"{guard}",b"{store}"); }
+        if computed { defer(&mut r,b"defer-update",b"{next}",b"{cond}",b"{commit}"); }
+    }
+}

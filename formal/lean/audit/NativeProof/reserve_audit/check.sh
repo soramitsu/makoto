@@ -7,6 +7,7 @@ proof=$(dirname "$here")
 root=$(cd "$proof/../../../.." && pwd -P)
 usage() {
     echo "usage: $0 byte_reserve|wide_reserve|byte_copy --c FILE [--sanitize for wide_reserve]" >&2
+    echo "       $0 layout" >&2
     exit 2
 }
 mode=${1:-}
@@ -36,26 +37,41 @@ if [[ -z ${RESERVE_AUDIT:-} ]]; then
     "${KAMOTSU:-kamotsu}" --package "$work" build >&2
     RESERVE_AUDIT="$work/target/debug/reserve_audit"
 fi
-cgen="$root/crates/makoto-cgen/src"
-interp="$root/crates/makoto-interp/src"
+cgen="$root/toolchain/cgen"
+interp="$root/toolchain/interp"
 intrinsics="$root/std/intrinsics.spec.mkt"
 cd "$work"
 ccflags=(-std=c11 -O2 -Wall -Wextra -Werror)
 case $mode in
     layout)
-        "$RESERVE_AUDIT" layout "$interp/layout.rs" "$cgen/layout.rs" "$root/crates/makoto-core/src/ty.rs"
+        "$RESERVE_AUDIT" layout "$interp/int_builtin.mkt" "$interp/int_types.mkt" "$cgen/cg_layout.mkt" "$cgen/cg_types.mkt"
         exit 0 ;;
     byte_reserve)
-        "$RESERVE_AUDIT" byte_reserve process.c "$cgen/tasks.rs" "$cgen/emit_02.rs" \
-            "$interp/builtins.rs" "$interp/layout.rs" "$interp/exec.rs" "$interp/sched.rs" \
-            "$intrinsics" "$proof/ByteReserve.lean" "$proof/WideReserve.lean" \
-            "$here/growth.c.in" "$here/decision.rs.in"
+        "$RESERVE_AUDIT" byte_reserve process.c "$cgen/fragments.c" "$cgen/cg_call.mkt" \
+            "$interp/int_builtin.mkt" "$interp/int_types.mkt" "$interp/int_state.mkt" "$interp/int_sched.mkt" \
+            "$intrinsics" "$proof/ByteReserve.lean" "$proof/WideReserve.lean" "$here/growth.c.in"
         cc "${ccflags[@]}" growth.c -o growth
-        rustc --edition=2021 -Dwarnings decision.rs -o decision
         ./growth < c.rows > growth.out
-        ./decision < rust.rows > decision.out
+        . "$proof/production/tools.sh"
+        if [[ -z ${RESERVE_OBSERVER:-} ]]; then
+            change() { production_change "$interp/int_builtin.mkt" "$2" "$3" > "changed_$1.mkt"; }
+            change 1 'if want <= capacity {' 'if want < capacity {'
+            change 2 'if want > most {' 'if want >= most {'
+            change 3 'let next = if capacity <= most/2 &&' 'let next = if capacity <= most &&'
+            change 4 'else { RESERVE_LIMIT/bytes };' 'else { RESERVE_LIMIT };'
+            change 5 'capacity*2 > want { capacity*2 }' 'capacity*2 > want { want }'
+            production_observer reserve RESERVE_OBSERVER "changed_1=$work/changed_1" "changed_2=$work/changed_2" \
+                "changed_3=$work/changed_3" "changed_4=$work/changed_4" "changed_5=$work/changed_5"
+        fi
+        production_makotoc
+        production_package "$work/elements" reserve_elements
+        printf '\n[capabilities]\nalloc = true\n' >> elements/Kamotsu.toml
+        cp "$here/elements.mkt" elements/src/main.mkt
+        "$MAKOTOC" emit-core --std "$root/std" elements > elements.core
+        printf %s "$(cat elements.core)" > core.json
+        "$RESERVE_OBSERVER" core.json interp.rows > decision.out
         "$RESERVE_AUDIT" outcomes growth.out decision.out
-        echo "Checked 12739 byte reservation cases against process C and the Rust decision. Rejected 5 changed C helpers. Checked 11869 additional Rust layout cases."
+        echo "Checked 12739 byte reservation cases against process C and the interpreter. Rejected 5 changed C helpers and 5 changed interpreters. Checked 11869 additional interpreter cases at seven element widths."
         exit 0 ;;
     wide_reserve)
         "$RESERVE_AUDIT" wide_reserve process.c
@@ -67,7 +83,8 @@ case $mode in
         prefix="wide check failed at "
         message="Checked 11195 growth decisions and 15 operations with 54 allocation refusals. Detected 6 changed growth and ownership paths." ;;
     byte_copy)
-        "$RESERVE_AUDIT" byte_copy process.c "$cgen/emit_02.rs" "$cgen/drop_glue.rs" "$interp/builtins.rs" "$intrinsics"
+        "$RESERVE_AUDIT" byte_copy process.c "$cgen/cg_call.mkt" "$cgen/cg_own.mkt" "$cgen/cg_expr.mkt" \
+            "$interp/int_builtin.mkt" "$intrinsics"
         ccflags=(-std=c11 -O2)
         : > c.rows
         echo "1054 5814" > expected

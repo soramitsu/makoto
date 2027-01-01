@@ -1,0 +1,260 @@
+mod cells;
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_geometry;
+mod ml_paint;
+mod ml_plot_marks;
+mod ml_plot_model;
+mod ml_plot_scale;
+mod ml_plot_stage;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_scene;
+mod ml_shapes;
+mod ml_svg;
+mod ml_vec;
+mod page;
+
+use cells::{CELLS, cell_mark, node};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::uniform;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_plot_model::{Kind, Mark, mark};
+use ml_plot_scale::Scale;
+use ml_random::{Rng, below, seeded};
+use ml_vec::push;
+use page::{axis, axis_of, draw, stage, tell};
+
+/// How many marks of each sort are drawn.
+const LINES: usize = 400;
+const HEXAGONS: usize = 60;
+const REGIONS: usize = 80;
+
+/// Draw marks with seeded data on a page of 240 by 160 points, whose plot is the rectangle from (20, 20)
+/// to (220, 140), into the folder that argument 1 names. `lines-NNN.svg` is a drawing and `lines.txt`
+/// has the data, a line for each, with numbers as the bits of a binary64 in hexadecimal. `verify.py`
+/// computes from the data what the drawing has to show. In the same way there are `hexagons`, `regions` and `cells`.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all();
+    match done {
+        Ok(n) => r.expect("every mark was written", n == LINES +% HEXAGONS +% REGIONS +% CELLS),
+        Err(e) => {
+            print_str("error ");
+            print_uint(status(e) as u64);
+            println();
+            return status(e);
+        }
+    }
+    r.finish()
+}
+
+fn all() -> Result<usize, Error>
+    uses env, fs, alloc
+{
+    let folder = argument(1)?;
+    let a = lines(&folder)?;
+    let b = hexagons(&folder)?;
+    let c = regions(&folder)?;
+    let d = cells(&folder)?;
+    Ok(a +% b +% c +% d)
+}
+
+fn lines(folder: &[u8]) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let mut said = Buffer::new();
+    let mut g = seeded(77);
+    let mut n: usize = 0;
+    for i in 0..LINES {
+        let m = line_mark(i, &mut g)?;
+        let logarithmic = i / 4 % 3 == 2;
+        let side = below(&mut g, 2);
+        let on = stage(
+            side == 1,
+            axis(Scale::Linear, 0.0, 10.0)?,
+            if logarithmic {
+                axis(Scale::Log, 0.1, 10.0)?
+            } else {
+                axis(Scale::Linear, -2.0, 10.0)?
+            },
+        );
+        tell(&mut said, i, &m, &on);
+        draw(&folder, "lines", i, &m, &on)?;
+        n = n +% 1;
+    }
+    keep(&folder, "lines", said)?;
+    Ok(n)
+}
+
+/// Hexagons side by side with a value each, on axes of all kinds.
+fn hexagons(folder: &[u8]) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let mut said = Buffer::new();
+    let mut g = seeded(78);
+    let mut n: usize = 0;
+    for i in 0..HEXAGONS {
+        let wide = uniform(&mut g);
+        let high = uniform(&mut g);
+        let begin = uniform(&mut g);
+        let side = below(&mut g, 2);
+        let mut m = mark(Kind::Hexagons, 0, 0);
+        let rx = 0.3 + wide;
+        let ry = 0.3 + high;
+        push(&mut m.u, rx)?;
+        push(&mut m.u, ry)?;
+        for row in 0..18usize {
+            for col in 0..12usize {
+                let odd: f64 = if row % 2 == 1 { 1.0 } else { 0.0 };
+                push(&mut m.x, (2.0 * col as% f64 + odd - 3.0 * begin) * rx)?;
+                push(&mut m.y, (1.5 * row as% f64 - 3.0 * begin) * ry)?;
+                let z = m.z.len() as% f64;
+                push(&mut m.z, z)?;
+            }
+        }
+        // A centre without a place, and one far away.
+        push(&mut m.x, 0.0 / 0.0)?;
+        push(&mut m.y, 1.0)?;
+        push(&mut m.z, 1.0)?;
+        push(&mut m.x, 1e200)?;
+        push(&mut m.y, 1.0)?;
+        push(&mut m.z, 1.0)?;
+        let on = stage(side == 1, axis_of(i % 4)?, axis_of(i / 4 % 4)?);
+        tell(&mut said, i, &m, &on);
+        draw(&folder, "hexagons", i, &m, &on)?;
+        n = n +% 1;
+    }
+    keep(&folder, "hexagons", said)?;
+    Ok(n)
+}
+
+/// The regions between levels of whole numbers on a grid, some of which are missing. The first columns
+/// and rows have no place on a logarithmic axis.
+fn regions(folder: &[u8]) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let mut said = Buffer::new();
+    let mut g = seeded(79);
+    let mut n: usize = 0;
+    for i in 0..REGIONS {
+        let mut m = mark(Kind::Regions, 0, 0);
+        m.cols = 9;
+        for k in 0..9usize {
+            let a = uniform(&mut g);
+            let b = uniform(&mut g);
+            push(&mut m.x, node(k, a))?;
+            push(&mut m.y, node(k, b))?;
+        }
+        for k in 0..81usize {
+            let v = below(&mut g, 10);
+            let gone = below(&mut g, 12);
+            let some = if gone == 0 { 0.0 / 0.0 } else { v as% f64 };
+            push(&mut m.z, if gone == 1 { 1.0 / 0.0 } else { some })?;
+        }
+        let side = below(&mut g, 2);
+        for k in 1..5usize {
+            push(&mut m.u, 2.0 * k as% f64 - 0.5)?;
+        }
+        let on = stage(side == 1, axis_of(i % 4)?, axis_of(i / 4 % 4)?);
+        tell(&mut said, i, &m, &on);
+        draw(&folder, "regions", i, &m, &on)?;
+        n = n +% 1;
+    }
+    keep(&folder, "regions", said)?;
+    Ok(n)
+}
+
+/// Bars, cells, spans, errors and boxes.
+fn cells(folder: &[u8]) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let mut said = Buffer::new();
+    let mut g = seeded(80);
+    let mut n: usize = 0;
+    for i in 0..CELLS {
+        let m = cell_mark(i, &mut g)?;
+        let side = below(&mut g, 2);
+        let on = stage(side == 1, axis_of(i % 4)?, axis_of(i / 28 % 4)?);
+        tell(&mut said, i, &m, &on);
+        draw(&folder, "cells", i, &m, &on)?;
+        n = n +% 1;
+    }
+    keep(&folder, "cells", said)?;
+    Ok(n)
+}
+
+/// A line, a line of steps, an area or a band with gaps. Its points are far apart, or so close that
+/// several share the width of the line.
+fn line_mark(i: usize, g: &mut Rng) -> Result<Mark, Error>
+    uses alloc
+{
+    let kind = if i % 4 == 0 {
+        Kind::Line
+    } else if i % 4 == 1 {
+        Kind::Steps
+    } else if i % 4 == 2 {
+        Kind::Area
+    } else {
+        Kind::Band
+    };
+    let mut m = mark(kind, 0, 0);
+    let n = below(&mut g, 40);
+    let gaps = uniform(&mut g);
+    let dense = below(&mut g, 3);
+    let begin = uniform(&mut g);
+    let wide = uniform(&mut g);
+    let missing = 0.8 * gaps;
+    let step = if dense == 0 { 0.004 } else { 0.31 };
+    let mut x = 11.0 * begin - 1.0;
+    m.look.width = Some(0.4 + 2.6 * wide);
+    for k in 0..n {
+        let y = value(&mut g, missing);
+        let u = value(&mut g, 0.1);
+        push(&mut m.x, x)?;
+        push(&mut m.y, y)?;
+        if i % 4 == 3 {
+            let same = below(&mut g, 4);
+            push(&mut m.u, if same == 0 { y } else { u })?;
+        }
+        let far = uniform(&mut g);
+        x += step * (0.5 + far);
+    }
+    Ok(m)
+}
+
+/// A number from -3 to 12, or a missing or infinite one.
+fn value(g: &mut Rng, missing: f64) -> f64 {
+    let p = uniform(&mut g);
+    let q = uniform(&mut g);
+    let y = 15.0 * q - 3.0;
+    if p < 0.8 * missing {
+        return 0.0 / 0.0;
+    }
+    if p < 0.9 * missing {
+        return 1.0 / 0.0;
+    }
+    if p < missing { -1.0 / 0.0 } else { y }
+}
+
+/// Write the data of the marks `name`.
+fn keep(folder: &[u8], name: &[u8], said: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let text = said.finish()?;
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.text(".txt");
+    let path = b.finish()?;
+    write_file(&path, &text)?;
+    Ok(())
+}

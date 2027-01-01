@@ -1,0 +1,355 @@
+use learn_case_draw::{below, bias, forest};
+use learn_case_part::mine;
+use learn_case_show::{failure, number, text, title, wide};
+use learn_config::{Architecture, Config, Objective};
+use learn_emit::emit;
+use learn_failure::put;
+use learn_fold::predict;
+use learn_fold_fit::{Rule, fit};
+use learn_fold_node::Node;
+use learn_model::Model;
+use learn_sample::{Bounds, Linear};
+
+const BYTE: Bounds = Bounds { min: 0, max: 255 };
+const SIGNED: Bounds = Bounds { min: -1000, max: 1000 };
+
+/// An affine model of a node: its payload, the results of its children and which ones it has.
+fn model(state: &mut u64, fields: usize, links: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    let mut weights: Vec<i64> = vec_new();
+    for i in 0..fields {
+        let w = below(&mut state, 5);
+        put(&mut weights, (w as% i64) -% 2)?;
+    }
+    for i in 0..links {
+        let w = below(&mut state, 5);
+        put(&mut weights, (w as% i64) -% 2)?;
+    }
+    for i in 0..links {
+        let w = below(&mut state, 41);
+        put(&mut weights, (w as% i64) -% 20)?;
+    }
+    let b = bias(&mut state);
+    let d = below(&mut state, 3);
+    Ok(
+        Model::Affine {
+            linear: Linear { bias: b as i64, weights: weights },
+            divisor: (d as% i64) +% 1,
+        },
+    )
+}
+
+fn show_results(y: &Option<Vec<i64>>)
+    uses io
+{
+    match y {
+        Some(v) => wide(&v),
+        None => print_str(" none"),
+    }
+}
+
+fn prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 3);
+    let links: usize = l as% usize;
+    let nodes = forest(&mut state, 2, 12, fields, links, true)?;
+    let m = model(&mut state, fields, links)?;
+    if !on {
+        return Ok(());
+    }
+    title("predict", i);
+    let narrow = predict(&nodes.nodes, &m, BYTE)?;
+    show_results(&narrow);
+    let signed = predict(&nodes.nodes, &m, SIGNED)?;
+    show_results(&signed);
+    println();
+    Ok(())
+}
+
+struct Task {
+    nodes: Vec<Node>,
+    labels: Vec<i64>,
+}
+
+fn task(state: &mut u64, trees: usize, most: u64, fields: usize, links: usize) -> Result<
+    Task,
+    Failure,
+>
+    uses alloc
+{
+    let teacher = model(&mut state, fields, links)?;
+    let kind = below(&mut state, 4);
+    let mut drawn = forest(&mut state, trees, most, fields, links, false)?;
+    let none: Vec<Node> = vec_new();
+    let nodes = mem_replace(&mut drawn.nodes, none);
+    let mut labels: Vec<i64> = vec_new();
+    for v in 0..nodes.len() {
+        let y = below(&mut state, 256);
+        put(&mut labels, y as% i64)?;
+    }
+    if kind < 3 {
+        match predict(&nodes, &teacher, BYTE)? {
+            Some(ys) => {
+                labels = ys;
+            }
+            None => {}
+        }
+    }
+    Ok(Task { nodes: nodes, labels: labels })
+}
+
+/// The ranges of the features of a node.
+fn ranges(fields: usize, links: usize) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bounds> = vec_new();
+    for i in 0..fields {
+        put(&mut out, Bounds { min: -300, max: 300 })?;
+    }
+    for i in 0..links {
+        put(&mut out, BYTE)?;
+    }
+    for i in 0..links {
+        put(&mut out, Bounds { min: 0, max: 1 })?;
+    }
+    Ok(out)
+}
+
+/// The names `a`, `b`, ... of `n` features.
+fn names(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        let mut one: Vec<u8> = vec_new();
+        put(&mut one, ((i % 26) as% u8) +% 97)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn show(rules: &[Rule], inputs: &[Bounds]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let features = names(inputs.len())?;
+    for i in 0..rules.len() {
+        print_str(" rule");
+        number(family(rules[i].architecture));
+        number(rules[i].capacity as% i64);
+        match emit(&rules[i].model, &features, &inputs, BYTE, "q")? {
+            Some(e) => {
+                text(&e.statements);
+                text(&e.value);
+            }
+            None => print_str(" none"),
+        }
+        wide(&rules[i].predictions);
+    }
+    Ok(())
+}
+
+fn family(a: Architecture) -> i64 {
+    match a {
+        Architecture::Auto => 0,
+        Architecture::Constant => 1,
+        Architecture::Affine => 2,
+        Architecture::Tree => 3,
+        Architecture::Relu => 4,
+        Architecture::Deep => 5,
+        Architecture::Scale => 6,
+        Architecture::Geometry => 7,
+        Architecture::Conic => 8,
+        Architecture::Radial => 9,
+        Architecture::ErrorTree => 10,
+        Architecture::Boosted => 11,
+    }
+}
+
+fn architecture(k: u64) -> Architecture {
+    match k {
+        0 => Architecture::Auto,
+        1 => Architecture::Constant,
+        2 => Architecture::Affine,
+        3 => Architecture::Tree,
+        4 => Architecture::Relu,
+        5 => Architecture::Deep,
+        6 => Architecture::Scale,
+        7 => Architecture::Geometry,
+        8 => Architecture::Conic,
+        _ => Architecture::Radial,
+    }
+}
+
+fn config(state: &mut u64) -> Config {
+    let a = below(&mut state, 13);
+    let o = below(&mut state, 3);
+    let e = below(&mut state, 3);
+    let w = below(&mut state, 60);
+    Config {
+        architecture: architecture(if a < 10 { a } else { 2 }),
+        objective: match o {
+            0 => Objective::Latency,
+            1 => Objective::Accuracy,
+            _ => Objective::Size,
+        },
+        max_error: if e == 0 { w as% u32 } else { 0 },
+    }
+}
+
+fn fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 2);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 3);
+    let links: usize = l as% usize;
+    let trees = below(&mut state, 5);
+    let mut t = task(&mut state, (trees as% usize) +% 1, 6, fields, links)?;
+    let c = config(&mut state);
+    let mut inputs = ranges(fields, links)?;
+    let kind = below(&mut state, 20);
+    match kind {
+        0 => {
+            put(&mut t.labels, 0i64)?;
+        }
+        1 => {
+            if t.nodes.len() > 0 {
+                put(&mut t.nodes[0].payload, 1i64)?;
+            }
+        }
+        2 => {
+            if t.nodes.len() > 0 {
+                if t.nodes[0].children.len() > 0 {
+                    t.nodes[0].children[0] = Some(0);
+                }
+            }
+        }
+        3 => {
+            put(&mut inputs, BYTE)?;
+        }
+        4 => {
+            if t.labels.len() > 0 {
+                t.labels[0] = 256;
+            }
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fit", i);
+    match fit(&t.nodes, &t.labels, &inputs, BYTE, c) {
+        Ok(rules) => show(&rules, &inputs)?,
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+/// Move the payload into `0..64` and multiply it by `scale`.
+fn small(payload: &mut [i64], scale: i64) {
+    for j in 0..payload.len() {
+        let x: i64 = payload[j] % 64;
+        payload[j] = (if x < 0 { x + 64 } else { x }) *% scale;
+    }
+}
+
+/// The label of a payload: its number divided by `255 + a`, or whether its point is in a disk.
+fn flat_label(payload: &[i64], kind: u64, a: i64, b: i64) -> i64 {
+    if payload.len() == 0 {
+        return 0;
+    }
+    let x: i64 = payload[0];
+    let y: i64 = payload[payload.len() - 1];
+    if kind == 0 {
+        return if a > 0 && a < 1000 { x / (255 + a) } else { 0 };
+    }
+    if x *% x +% y *% y <= b { 200 } else { 10 }
+}
+
+/// Fits that a scale, a conic or a radial function solves. They take one or two features, so the
+/// nodes have no children.
+fn flat(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let kind: u64 = i % 3;
+    let fields: usize = if kind == 0 { 1 } else { 2 };
+    let trees = below(&mut state, 40);
+    let mut drawn = forest(&mut state, (trees as% usize) +% 9, 1, fields, 0, false)?;
+    let a = below(&mut state, 300);
+    let b = below(&mut state, 3000);
+    if !on {
+        return Ok(());
+    }
+    let mut labels: Vec<i64> = vec_new();
+    let mut inputs: Vec<Bounds> = vec_new();
+    for v in 0..drawn.nodes.len() {
+        if v < drawn.nodes.len() {
+            small(&mut drawn.nodes[v].payload, if kind == 0 { 997 } else { 1 });
+            let y = flat_label(&drawn.nodes[v].payload, kind, (a as% i64) +% 1, b as% i64);
+            put(&mut labels, y)?;
+        }
+    }
+    for f in 0..fields {
+        put(&mut inputs, Bounds { min: 0, max: if kind == 0 { 65535 } else { 63 } })?;
+    }
+    let c = Config {
+        architecture: architecture(if kind == 0 { 6 } else if kind == 1 { 8 } else { 9 }),
+        objective: Objective::Accuracy,
+        max_error: 0,
+    };
+    title("flat", i);
+    match fit(&drawn.nodes, &labels, &inputs, BYTE, c) {
+        Ok(rules) => show(&rules, &inputs)?,
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    for i in 0..40u64 {
+        let t = task(&mut state, 60, 16, 2, 2)?;
+        let inputs = ranges(2, 2)?;
+        for k in 0..3u64 {
+            let c = Config {
+                architecture: architecture(k + 2),
+                objective: Objective::Accuracy,
+                max_error: 255,
+            };
+            match fit(&t.nodes, &t.labels, &inputs, BYTE, c) {
+                Ok(rules) => show(&rules, &inputs)?,
+                Err(e) => failure(&e),
+            }
+            println();
+        }
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20260917;
+    for i in 0..600u64 {
+        prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..240u64 {
+        fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..60u64 {
+        flat(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

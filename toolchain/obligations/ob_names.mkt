@@ -1,0 +1,217 @@
+// Spellings of generated names (appendix A1 section 2). Only identifiers
+// reach the output unchanged. Canonical instance names have a closed
+// grammar and are written in hexadecimal.
+use ob_term::push;
+
+fn alpha(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+pub fn is_ident(s: &[u8]) -> bool {
+    if s.len() == 0 || !(alpha(s[0]) || s[0] == 95) { return false; }
+    for i in 0usize..s.len() { if !(alpha(s[i]) || digit(s[i]) || s[i] == 95) { return false; } }
+    true
+}
+
+fn at_text(s: &[u8], at: usize, word: &[u8]) -> bool {
+    if at > s.len() || s.len()-at < word.len() { return false; }
+    for i in 0usize..word.len() { if s[at+i] != word[i] { return false; } }
+    true
+}
+
+fn ends(s: &[u8], word: &[u8]) -> bool { s.len() >= word.len() && at_text(&s,s.len()-word.len(),&word) }
+
+// The first position of `word`, or the length of `s`.
+fn seek(s: &[u8], word: &[u8]) -> usize {
+    for i in 0usize..s.len() { if at_text(&s,i,&word) { return i; } }
+    s.len()
+}
+
+fn closer(c: u8) -> u64 {
+    if c == 60 { return 62; }
+    if c == 123 { return 125; }
+    if c == 40 { return 41; }
+    93
+}
+
+// The canonical names of chapter 3 section 6.1: balanced brackets, and a
+// space only inside ` as `.
+pub fn is_canonical_item(s: &[u8]) -> bool uses alloc {
+    if s.len() == 0 || s[0] == 32 || s[s.len()-1] == 32 { return false; }
+    let mut open: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = s[i];
+        if c == 32 {
+            if !at_text(&s,i,b" as ") { return false; }
+            i += 4;
+            continue;
+        }
+        if c == 60 || c == 123 || c == 40 || c == 91 { push(&mut open,closer(c)); }
+        else if c == 62 || c == 125 || c == 41 || c == 93 {
+            if open.len() == 0 { return false; }
+            let last = open.len()-1;
+            let want = vec_remove(&mut open,last);
+            if want != c as u64 { return false; }
+        }
+        else if !(alpha(c) || digit(c) || c == 95 || c == 44 || c == 59 || c == 58 || c == 35) { return false; }
+        i += 1;
+    }
+    open.len() == 0
+}
+
+fn is_fn_type(s: &[u8]) -> bool {
+    if s.len() != 21 || !at_text(&s,0,b"{fn#") || s[20] != 125 { return false; }
+    for i in 4usize..20 { if !(digit(s[i]) || (s[i] >= 97 && s[i] <= 102)) { return false; } }
+    true
+}
+
+pub fn is_dispatch_name(s: &[u8]) -> bool {
+    ends(&s,b"::call") && is_fn_type(&s[0..s.len()-6])
+}
+
+// A canonical u32.
+fn ordinal(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 10 || (s[0] == 48 && s.len() > 1) { return false; }
+    let mut n = 0u64;
+    for i in 0usize..s.len() {
+        if !digit(s[i]) { return false; }
+        n = n*10 + (s[i]-48) as u64;
+    }
+    n <= 4294967295
+}
+
+// One or more type arguments in canonical spelling. Constant arguments are
+// admitted directly inside the outermost angle brackets.
+fn arguments(s: &[u8], consts: bool) -> bool uses alloc {
+    let mut close: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while true {
+        if consts && close.len() == 1 && close[0] == 62 && i < s.len() && digit(s[i]) {
+            let from = i;
+            while i < s.len() && digit(s[i]) { i += 1; }
+            if !ordinal(&s[from..i]) { return false; }
+        }
+        else if at_text(&s,i,b"()") { i += 2; }
+        else if at_text(&s,i,b"(") { push(&mut close,41); i += 1; continue; }
+        else if at_text(&s,i,b"[") { push(&mut close,93); i += 1; continue; }
+        else {
+            let mut more = true;
+            while more {
+                let from = i;
+                while i < s.len() && (alpha(s[i]) || digit(s[i]) || s[i] == 95) { i += 1; }
+                if !is_ident(&s[from..i]) { return false; }
+                more = at_text(&s,i,b"::");
+                if more { i += 2; }
+            }
+            if at_text(&s,i,b"<") { push(&mut close,62); i += 1; continue; }
+        }
+        let mut next = false;
+        while !next {
+            if close.len() == 0 { return i == s.len(); }
+            let last = close.len()-1;
+            let end = vec_remove(&mut close,last);
+            if end == 93 {
+                if at_text(&s,i,b";") {
+                    let mut stop = i+1;
+                    while stop < s.len() && s[stop] != 93 { stop += 1; }
+                    if stop == s.len() || !ordinal(&s[i+1..stop]) { return false; }
+                    i = stop+1;
+                    continue;
+                }
+            } else if at_text(&s,i,b",") {
+                push(&mut close,end);
+                i += 1;
+                next = true;
+                continue;
+            }
+            if i >= s.len() || s[i] as u64 != end { return false; }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn headed(s: &[u8], consts: bool) -> bool uses alloc {
+    let at = seek(&s,b"<");
+    at < s.len() && is_ident(&s[0..at]) && arguments(&s,consts)
+}
+
+// `origin` is 0 for a source declaration and otherwise a TypeOrigin
+// ordinal plus one. 0 refuses the name, 1 keeps it, 2 encodes it.
+pub fn type_form(s: &[u8], origin: u64) -> u64 uses alloc {
+    if origin == 0 {
+        if at_text(&s,0,b"{fields#") {
+            if ends(&s,b"}") && s.len() > 8 && is_ident(&s[8..s.len()-1]) { return 2; }
+            return 0;
+        }
+        return if is_ident(&s) { 1u64 } else { 0u64 };
+    }
+    let mut ok = false;
+    if origin == 1 { ok = at_text(&s,0,b"(") && !(s.len() == 2 && s[1] == 41) && arguments(&s,false); }
+    else if origin == 2 {
+        // The last `::{closure#` separates the enclosing item.
+        let mut at = s.len();
+        for i in 0usize..s.len() { if at_text(&s,i,b"::{closure#") { at = i; } }
+        ok = at < s.len() && ends(&s,b"}") && at+11 < s.len() && is_canonical_item(&s[0..at]) && ordinal(&s[at+11..s.len()-1]);
+    }
+    else if origin == 3 { ok = is_fn_type(&s); }
+    else { ok = headed(&s,false); }
+    if ok { 2 } else { 0 }
+}
+
+pub fn is_spec_name(s: &[u8]) -> bool uses alloc {
+    if is_ident(&s) { return true; }
+    let member = at_text(&s,0,b"<") && seek(&s,b" as ") < s.len() && seek(&s,b">::") < s.len();
+    let mut ok = member || headed(&s,true);
+    if !ok && ends(&s,b"::view") {
+        let stop = s.len()-6;
+        let cut = seek(&s[0..stop],b"::");
+        if cut < stop && is_ident(&s[0..cut]) {
+            ok = is_ident(&s[cut+2..stop]) || headed(&s[cut+2..stop],false);
+        }
+    }
+    ok && is_canonical_item(&s)
+}
+
+#[test]
+fn names_test() uses alloc {
+    assert is_ident(b"a") && is_ident(b"_x9") && is_ident(b"Hello_World");
+    assert !is_ident(b"") && !is_ident(b"9a") && !is_ident(b"a-b") && !is_ident(b"a b") && !is_ident(b"\xc3\xa9");
+    assert !is_ident(b"@example1") && !is_ident(b"a.b");
+    // Instances of specification functions.
+    assert is_spec_name(b"count<u64>") && is_spec_name(b"count<key::Key>") && is_spec_name(b"count<[u8;2],4>");
+    assert is_spec_name(b"count<Option<key::Key>>") && is_spec_name(b"<u64 as cmp::Ord>::le") && is_spec_name(b"count");
+    assert !is_spec_name(b"count<>") && !is_spec_name(b"count<u64") && !is_spec_name(b"count<u64,,u8>");
+    assert !is_spec_name(b"count<0a>") && !is_spec_name(b"count<01>") && !is_spec_name(b"count<u8>::fake");
+    assert !is_spec_name(b"count<u8>\nend");
+    // Qualified views of nominal types.
+    assert is_spec_name(b"view") && is_spec_name(b"main::S::view") && is_spec_name(b"main::S<u8>::view");
+    assert is_spec_name(b"string::String::view") && is_spec_name(b"collections::HashMap<string::String,Vec<u8>>::view");
+    assert !is_spec_name(b"S::view") && !is_spec_name(b"S<u8>::view") && !is_spec_name(b"::S::view");
+    assert !is_spec_name(b"m::::view") && !is_spec_name(b"m::S::other") && !is_spec_name(b"m::S::view::view");
+    assert !is_spec_name(b"m::S<u8>::other") && !is_spec_name(b"m::S<u8>::view<u8>") && !is_spec_name(b"m::S<>::view");
+    assert !is_spec_name(b"m::S<u8,,u8>::view") && !is_spec_name(b"m::S<17>::view") && !is_spec_name(b"m::S<u8::view");
+    assert !is_spec_name(b"m::T\n::view") && !is_spec_name(b"m::T::view\nend") && !is_spec_name(b"m::S.aux::view");
+    assert !is_spec_name(b"m::(u8,u8)::view") && !is_spec_name(b"m::[u8;2]::view") && !is_spec_name(b"9m::S::view");
+    assert !is_spec_name(b"m::1S::view") && !is_spec_name(b"m::X::Y<u8>::view");
+}
+
+#[test]
+fn synthetic_test() uses alloc {
+    // Instances, tuples, closures and function types are encoded.
+    assert type_form(b"Result<u64,u8>",4) == 2 && type_form(b"Pair<prelude::Result<(),main::Error>,[u8;32]>",4) == 2;
+    assert type_form(b"(u8,u64)",1) == 2 && type_form(b"foo<u8>::{closure#2}",2) == 2;
+    assert type_form(b"{fn#0123456789abcdef}",3) == 2;
+    // None of them is a source declaration.
+    assert type_form(b"Result<u64,u8>",0) == 0 && type_form(b"(u8,u64)",0) == 0;
+    assert type_form(b"foo<u8>::{closure#2}",0) == 0 && type_form(b"{fn#0123456789abcdef}",0) == 0;
+    assert type_form(b"Result_u64_u8",0) == 1 && type_form(b"{fields#Range}",0) == 2;
+    assert type_form(b"{fields#}",0) == 0 && type_form(b"{fields#0}",0) == 0;
+    assert type_form(b"{fields#Range}x",0) == 0 && type_form(b"{fields#R\n}",0) == 0;
+    assert type_form(b"Result<>",4) == 0 && type_form(b"Result<u64,,u8>",4) == 0;
+    assert type_form(b"Result<u8,[u8;01]>",4) == 0 && type_form(b"Result<u8,m:Q>",4) == 0;
+    assert type_form(b"Result<u8,u8>\nend",4) == 0 && type_form(b"Result<u8,u8>",1) == 0;
+    assert type_form(b"(u8,u64]",1) == 0 && type_form(b"foo::{closure#-1}",2) == 0;
+    assert type_form(b"{fn#0123456789ABCDEF}",3) == 0;
+    assert is_dispatch_name(b"{fn#0123456789abcdef}::call") && !is_dispatch_name(b"{fn#0123456789abcdeg}::call");
+}

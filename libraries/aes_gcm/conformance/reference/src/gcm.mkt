@@ -1,0 +1,236 @@
+// AES-256-GCM from FIPS 197 and SP 800-38D, sharing no code with the library.
+// The S-box is computed from the inverse in GF(2^8), and GHASH multiplies one
+// bit at a time. Neither is constant time, so use this for tests only.
+use std::bytes::equal;
+
+const ROUNDS: usize = 14;
+const REDUCTION: u128 = 0xe1000000000000000000000000000000;
+
+pub struct Cipher {
+    sbox: [u8; 256],
+    keys: [u8; 240],
+}
+
+fn twice(a: u8) -> u8 {
+    if a >= 128 { (a +% a) ^ 0x1b } else { a +% a }
+}
+
+fn product(a: u8, b: u8) -> u8 {
+    let mut sum: u8 = 0;
+    let mut term = a;
+    let mut left = b;
+    for i in 0usize..8 {
+        if left % 2 == 1 { sum = sum ^ term; }
+        term = twice(term);
+        left = left / 2;
+    }
+    sum
+}
+
+// The affine map over x^254, which is the inverse of x, or 0 for 0.
+fn substitute(x: u8) -> u8 {
+    let mut inverse: u8 = 1;
+    for i in 0usize..254 { inverse = product(inverse, x); }
+    let mut sum = inverse;
+    let mut turned = inverse;
+    for i in 0usize..4 {
+        turned = (turned +% turned) | (turned >> 7);
+        sum = sum ^ turned;
+    }
+    sum ^ 0x63
+}
+
+pub fn cipher(key: &[u8]) -> Cipher
+    requires key.len() == 32
+{
+    let mut c = Cipher { sbox: [0u8; 256], keys: [0u8; 240] };
+    for i in 0usize..256 { c.sbox[i] = substitute(i as u8); }
+    for i in 0usize..32 { c.keys[i] = key[i]; }
+    let mut constant: u8 = 1;
+    for word in 8usize..60 {
+        let mut t = [0u8; 4];
+        for i in 0usize..4 { t[i] = c.keys[4 * word - 4 + i]; }
+        if word % 8 == 0 {
+            let first = t[0];
+            for i in 0usize..3 { t[i] = c.sbox[t[i + 1] as usize]; }
+            t[3] = c.sbox[first as usize];
+            t[0] = t[0] ^ constant;
+            constant = twice(constant);
+        } else if word % 8 == 4 {
+            for i in 0usize..4 { t[i] = c.sbox[t[i] as usize]; }
+        }
+        for i in 0usize..4 { c.keys[4 * word + i] = c.keys[4 * word - 32 + i] ^ t[i]; }
+    }
+    return c;
+}
+
+pub fn round_key(c: &Cipher, round: usize) -> [u8; 16]
+    requires round <= 14
+{
+    let mut key = [0u8; 16];
+    for i in 0usize..16 { key[i] = c.keys[16 * round + i]; }
+    return key;
+}
+
+/// Encrypt one block. Byte i is in row i % 4 and column i / 4 of the state.
+pub fn encrypt(c: &Cipher, block: &[u8; 16]) -> [u8; 16] {
+    let mut s = [0u8; 16];
+    for i in 0usize..16 { s[i] = block[i] ^ c.keys[i]; }
+    for round in 1usize..ROUNDS + 1 {
+        let mut m = [0u8; 16];
+        for i in 0usize..16 { m[i] = c.sbox[s[4 * ((i / 4 + i % 4) % 4) + i % 4] as usize]; }
+        for i in 0usize..16 {
+            let column = 4 * (i / 4);
+            let next = m[column + (i + 1) % 4];
+            let mixed = twice(m[i]) ^ twice(next) ^ next
+                ^ m[column + (i + 2) % 4] ^ m[column + (i + 3) % 4];
+            s[i] = (if round == ROUNDS { m[i] } else { mixed }) ^ c.keys[16 * round + i];
+        }
+    }
+    return s;
+}
+
+fn load(data: &[u8], at: usize) -> u128 {
+    let mut n: u128 = 0;
+    for i in at..at + 16 { n = (n <<% 8) | (if i < data.len() { data[i] as u128 } else { 0u128 }); }
+    n
+}
+
+fn store(n: u128) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut left = n;
+    let mut i: usize = 16;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        out[i] = (left % 256) as u8;
+        left = left / 256;
+    }
+    return out;
+}
+
+// Multiplication as in SP 800-38D, Algorithm 1. Bit 127 is the first one.
+fn times(x: u128, h: u128) -> u128 {
+    let mut z: u128 = 0;
+    let mut v = h;
+    let mut left = x;
+    for i in 0usize..128 {
+        if left >= 0x80000000000000000000000000000000 { z = z ^ v; }
+        left = left <<% 1;
+        let odd = v % 2 == 1;
+        v = v / 2;
+        if odd { v = v ^ REDUCTION; }
+    }
+    z
+}
+
+// Absorb data padded with zeroes to whole blocks.
+fn absorb(state: u128, h: u128, data: &[u8]) -> u128 {
+    let mut y = state;
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        y = times(y ^ load(&data, at), h);
+        if data.len() - at <= 16 { return y; }
+        at += 16;
+    }
+    y
+}
+
+fn bits(high: usize, low: usize) -> u128 {
+    ((high as u128 * 8) <<% 64) | (low as u128 * 8)
+}
+
+/// GHASH of the padded associated data, the padded ciphertext and lengths.
+pub fn ghash(h: &[u8; 16], aad: &[u8], text: &[u8]) -> [u8; 16] {
+    let key = load(&h, 0);
+    let first = absorb(0, key, &aad);
+    let second = absorb(first, key, &text);
+    store(times(second ^ bits(aad.len(), text.len()), key))
+}
+
+/// The first counter block. A nonce of another length than 12 is hashed.
+pub fn first_counter(h: &[u8; 16], nonce: &[u8]) -> [u8; 16] {
+    let mut j = [0u8; 16];
+    if nonce.len() == 12 {
+        for i in 0usize..12 { j[i] = nonce[i]; }
+        j[15] = 1;
+        return j;
+    }
+    let key = load(&h, 0);
+    let y = absorb(0, key, &nonce);
+    store(times(y ^ bits(0, nonce.len()), key))
+}
+
+/// Add one to the last 32 bits, modulo 2^32.
+pub fn step(counter: &mut [u8; 16]) {
+    let mut i: usize = 16;
+    while i > 12
+        decreases i
+    {
+        i -= 1;
+        counter[i] = counter[i] +% 1;
+        if counter[i] != 0 { return; }
+    }
+}
+
+// Append data xored with the keystream after the first counter block.
+fn stream(c: &Cipher, start: &[u8; 16], data: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut counter = [0u8; 16];
+    for i in 0usize..16 { counter[i] = start[i]; }
+    let mut mask = [0u8; 16];
+    for i in 0usize..data.len() {
+        if i % 16 == 0 {
+            step(&mut counter);
+            mask = encrypt(&c, &counter);
+        }
+        let byte = data[i] ^ mask[i % 16];
+        vec_push(&mut out, byte);
+    }
+}
+
+pub fn tag(c: &Cipher, nonce: &[u8], aad: &[u8], text: &[u8]) -> [u8; 16] {
+    let zero = [0u8; 16];
+    let h = encrypt(&c, &zero);
+    let start = first_counter(&h, &nonce);
+    let mut sum = ghash(&h, &aad, &text);
+    let mask = encrypt(&c, &start);
+    for i in 0usize..16 { sum[i] = sum[i] ^ mask[i]; }
+    return sum;
+}
+
+fn crypt(c: &Cipher, nonce: &[u8], data: &[u8], room: usize) -> Vec<u8> uses alloc {
+    let zero = [0u8; 16];
+    let h = encrypt(&c, &zero);
+    let start = first_counter(&h, &nonce);
+    let mut out: Vec<u8> = vec_new();
+    let fits = vec_try_reserve(&mut out, room);
+    if fits { stream(&c, &start, &data, &mut out); }
+    return out;
+}
+
+/// The ciphertext followed by the tag.
+pub fn seal(key: &[u8], nonce: &[u8], aad: &[u8], text: &[u8]) -> Vec<u8> uses alloc
+    requires key.len() == 32
+    ensures result.len() == text.len() + 16
+{
+    let c = cipher(&key);
+    let mut out = crypt(&c, &nonce, &text, text.len() + 16);
+    let sum = tag(&c, &nonce, &aad, &out);
+    vec_extend_from_slice(&mut out, &sum);
+    return out;
+}
+
+/// The plaintext, or None if the tag differs.
+pub fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> uses alloc
+    requires key.len() == 32 && sealed.len() >= 16
+{
+    let c = cipher(&key);
+    let n = sealed.len() - 16;
+    let sum = tag(&c, &nonce, &aad, &sealed[0..n]);
+    if !equal(&sum, &sealed[n..sealed.len()]) { return None; }
+    let out = crypt(&c, &nonce, &sealed[0..n], n);
+    Some(out)
+}

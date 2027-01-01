@@ -1,0 +1,268 @@
+use ml_buffer::Buffer;
+use ml_fontfile_outline::Form;
+use ml_fontfile_metrics::Metrics;
+use ml_fontfile_write::{Table, assemble, put_i16, put_u16, put_u32};
+use ml_sort::sort;
+use ml_vec::{copied, push};
+
+const TAG_OS2: u32 = 0x4f532f32;
+const TAG_CMAP: u32 = 0x636d6170;
+const TAG_NAME: u32 = 0x6e616d65;
+const TAG_POST: u32 = 0x706f7374;
+
+/// Characters that follow each other, whose glyphs do too.
+#[derive(Copy)]
+struct Run {
+    first: u32,
+    last: u32,
+    glyph: u32,
+}
+
+pub fn whole(s: &Subset, characters: &[u32], glyphs: &[u16]) -> Result<Vec<u8>, Error> {
+    if s.tables.len() == 0 {
+        return Err(Error::Domain);
+    }
+    if characters.len() != glyphs.len() {
+        return Err(Error::Shape);
+    }
+    let m = s.measures;
+    let runs = runs_of(&characters, &glyphs, s.glyphs.len())?;
+    let mut tables: Vec<Table> = vec_new();
+    for i in 0..s.tables.len() {
+        let data = copied(&s.tables[i].data)?;
+        push(&mut tables, Table { tag: s.tables[i].tag, data: data })?;
+    }
+    push(&mut tables, Table { tag: TAG_CMAP, data: character_map(&runs)? })?;
+    push(&mut tables, Table { tag: TAG_OS2, data: windows(&m, &runs)? })?;
+    push(&mut tables, Table { tag: TAG_NAME, data: names(&s.name)? })?;
+    push(&mut tables, Table { tag: TAG_POST, data: printer(&m)? })?;
+    assemble(if s.form == Form::Cff { 0x4f54544f } else { 0x10000 }, &tables)
+}
+
+/// The characters with their glyphs, in order. Those without a glyph below `count` are left out.
+fn runs_of(characters: &[u32], glyphs: &[u16], count: usize) -> Result<Vec<Run>, Error>
+    uses alloc
+{
+    let mut rows: Vec<u64> = vec_new();
+    for i in 0..characters.len() {
+        let c = characters[i];
+        let g: u16 = if i < glyphs.len() { glyphs[i] } else { 0 };
+        if g != 0 && (g as usize) < count && c < 0x110000 && c != 0xffff {
+            push(&mut rows, (c as u64) * 65536 + (g as u64))?;
+        }
+    }
+    sort(&mut rows)?;
+    join(&rows)
+}
+
+fn join(rows: &[u64]) -> Result<Vec<Run>, Error>
+    uses alloc
+{
+    let mut out: Vec<Run> = vec_new();
+    let mut now = Run { first: 0, last: 0, glyph: 0 };
+    let mut begun = false;
+    for i in 0..rows.len() {
+        let c = (rows[i] / 65536) as% u32;
+        let g = (rows[i] % 65536) as u32;
+        let known = begun && c == now.last;
+        let next = begun && c == now.last +% 1 && g == now.glyph +% (c -% now.first);
+        // Both formats of the map keep to one plane.
+        if next && c % 65536 != 0 {
+            now.last = c;
+        } else if !known {
+            if begun {
+                push(&mut out, now)?;
+            }
+            now = Run { first: c, last: c, glyph: g };
+            begun = true;
+        }
+    }
+    if begun {
+        push(&mut out, now)?;
+    }
+    Ok(out)
+}
+
+/// The table `cmap`: format 4 for the first plane, and format 12 for all when there are more.
+fn character_map(runs: &[Run]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut low: usize = 0;
+    for i in 0..runs.len()
+        invariant low <= i
+    {
+        if runs[i].last < 0x10000 {
+            low = low + 1;
+        }
+    }
+    if low > 8000 {
+        return Err(Error::Limit);
+    }
+    let first = segments(&runs, low)?;
+    let more = low < runs.len();
+    let mut b = Buffer::new();
+    put_u16(&mut b, 0);
+    put_u16(&mut b, if more { 2 } else { 1 });
+    put_u16(&mut b, 3);
+    put_u16(&mut b, 1);
+    put_u32(&mut b, if more { 20 } else { 12 });
+    if more {
+        put_u16(&mut b, 3);
+        put_u16(&mut b, 10);
+        put_u32(&mut b, 20 +% (first.len() as% u32));
+    }
+    b.text(&first);
+    if more {
+        put_u16(&mut b, 12);
+        put_u16(&mut b, 0);
+        put_u32(&mut b, 16 +% 12 *% (runs.len() as% u32));
+        put_u32(&mut b, 0);
+        put_u32(&mut b, runs.len() as% u32);
+        for i in 0..runs.len() {
+            put_u32(&mut b, runs[i].first);
+            put_u32(&mut b, runs[i].last);
+            put_u32(&mut b, runs[i].glyph);
+        }
+    }
+    b.finish()
+}
+
+/// The first `low` runs in format 4, with the last segment that the format demands.
+fn segments(runs: &[Run], low: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    requires low <= 8000
+{
+    let n = low + 1;
+    let mut power: usize = 1;
+    let mut exponent: u16 = 0;
+    for i in 0..13usize {
+        if power <= 4096 && power * 2 <= n {
+            power = power * 2;
+            exponent = exponent +% 1;
+        }
+    }
+    let mut b = Buffer::new();
+    put_u16(&mut b, 4);
+    put_u16(&mut b, (16 + 8 * n) as% u16);
+    put_u16(&mut b, 0);
+    put_u16(&mut b, (2 * n) as% u16);
+    put_u16(&mut b, (2 *% power) as% u16);
+    put_u16(&mut b, exponent);
+    put_u16(&mut b, (2 *% n -% 2 *% power) as% u16);
+    for i in 0..low {
+        put_u16(&mut b, if i < runs.len() { runs[i].last as% u16 } else { 0 });
+    }
+    put_u16(&mut b, 0xffff);
+    put_u16(&mut b, 0);
+    for i in 0..low {
+        put_u16(&mut b, if i < runs.len() { runs[i].first as% u16 } else { 0 });
+    }
+    put_u16(&mut b, 0xffff);
+    for i in 0..low {
+        put_u16(&mut b, if i < runs.len() { (runs[i].glyph -% runs[i].first) as% u16 } else { 0 });
+    }
+    put_u16(&mut b, 1);
+    for i in 0..n {
+        put_u16(&mut b, 0);
+    }
+    b.finish()
+}
+
+/// A thousandth of the font size, `n` times.
+fn part(m: &Metrics, n: i64) -> i16 {
+    (n *% (m.units as i64) / 1000) as% i16
+}
+
+/// The table `OS/2`, which browsers demand.
+fn windows(m: &Metrics, runs: &[Run]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_u16(&mut b, 4);
+    put_i16(&mut b, part(&m, 500));
+    put_u16(&mut b, m.weight);
+    put_u16(&mut b, 5);
+    put_u16(&mut b, m.embedding);
+    // Sizes and places of lowered and raised letters and of a line through the text.
+    let usual: [i64; 10] = [650, 600, 0, 75, 650, 600, 0, 350, 50, 300];
+    for i in 0..10usize {
+        put_i16(&mut b, part(&m, usual[i]));
+    }
+    b.repeat(0, 12);
+    // Which scripts there are is a hint for font menus. Basic Latin stands for all.
+    put_u32(&mut b, 1);
+    b.repeat(0, 12);
+    b.text("    ");
+    let mut style: u16 = 0;
+    if m.slanted {
+        style = style | 1;
+    }
+    if m.bold {
+        style = style | 0x20;
+    }
+    put_u16(&mut b, if style == 0 { 0x40 } else { style });
+    let n = runs.len();
+    let first: u32 = if n > 0 { runs[0].first } else { 0 };
+    let last: u32 = if n > 0 { runs[n - 1].last } else { 0 };
+    put_u16(&mut b, if first < 0xffff { first as% u16 } else { 0xffff });
+    put_u16(&mut b, if last < 0xffff { last as% u16 } else { 0xffff });
+    put_i16(&mut b, m.ascent);
+    put_i16(&mut b, m.descent);
+    put_i16(&mut b, m.gap);
+    put_u16(&mut b, if m.line_ascent > 0 { m.line_ascent as% u16 } else { 0 });
+    let below = m.line_descent as i32;
+    put_u16(&mut b, if below < 0 { (0 - below) as% u16 } else { 0 });
+    put_u32(&mut b, 1);
+    put_u32(&mut b, 0);
+    put_i16(&mut b, m.x_height);
+    put_i16(&mut b, m.cap);
+    put_u16(&mut b, 0);
+    put_u16(&mut b, 32);
+    put_u16(&mut b, 1);
+    b.finish()
+}
+
+/// The table `name` with the family, the style, the full name and the name for PostScript.
+fn names(name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let numbers: [u16; 4] = [1, 2, 4, 6];
+    let wide: usize = 2 *% name.len();
+    let mut b = Buffer::new();
+    put_u16(&mut b, 0);
+    put_u16(&mut b, 4);
+    put_u16(&mut b, 54);
+    for i in 0..4usize {
+        put_u16(&mut b, 3);
+        put_u16(&mut b, 1);
+        put_u16(&mut b, 0x409);
+        put_u16(&mut b, numbers[i]);
+        put_u16(&mut b, if i == 1 { 14 } else { wide as% u16 });
+        put_u16(&mut b, if i == 1 { 0 } else { 14 });
+    }
+    put_wide(&mut b, "Regular");
+    put_wide(&mut b, &name);
+    b.finish()
+}
+
+fn put_wide(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    for i in 0..s.len() {
+        put_u16(&mut b, s[i] as u16);
+    }
+}
+
+/// The table `post`, which says how to draw a line under text and gives no names of glyphs.
+fn printer(m: &Metrics) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_u32(&mut b, 0x30000);
+    put_u32(&mut b, m.angle as% u32);
+    put_i16(&mut b, part(&m, -100));
+    put_i16(&mut b, part(&m, 50));
+    put_u32(&mut b, if m.fixed { 1 } else { 0 });
+    b.repeat(0, 16);
+    b.finish()
+}

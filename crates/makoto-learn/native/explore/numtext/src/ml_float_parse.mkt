@@ -1,0 +1,411 @@
+use ml_float_bits::{INFINITY, NAN, SIGN, split, width};
+use ml_float_digits::ten;
+use ml_float_powers::power;
+use ml_text::lower;
+
+/// The digits of a number as far as 64 bits hold them.
+#[derive(Copy)]
+struct Scan {
+    /// The first 19 significant digits, or all when there are fewer.
+    digits: u64,
+    /// The power of ten that scales them.
+    exponent: i64,
+    /// Whether a digit other than zero was left out.
+    more: bool,
+    /// Whether there was neither a point nor an exponent.
+    whole: bool,
+    /// The end of the digits, and of the exponent after them.
+    stop: usize,
+    end: usize,
+}
+
+/// A position, and the value of what was read before it.
+#[derive(Copy)]
+struct Run {
+    value: u64,
+    end: usize,
+}
+
+pub fn parse_float(s: &[u8]) -> Result<u64, Error> {
+    if s.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let p = parse_float_at(&s, 0)?;
+    if p.end < s.len() {
+        return Err(Error::Format(p.end));
+    }
+    Ok(p.bits)
+}
+
+pub fn parse_float_at(s: &[u8], from: usize) -> Result<Parsed, Error> {
+    unsigned_at(&s, after_sign(&s, from), sign_at(&s, from))
+}
+
+/// The sign bit for the byte at `from`.
+fn sign_at(s: &[u8], from: usize) -> u64 {
+    if from < s.len() && s[from] == 45 { SIGN } else { 0 }
+}
+
+/// Read a number without a sign of its own and give it `sign`.
+fn unsigned_at(s: &[u8], from: usize, sign: u64) -> Result<Parsed, Error>
+    requires from <= s.len()
+    ensures match result {
+        Ok(p) => from < p.end && p.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    match scan(&s, from) {
+        Some(n) => {
+            let bits = value(&s, from, n);
+            Ok(Parsed { bits: sign | bits, end: n.end })
+        }
+        None => word_at(&s, from, sign),
+    }
+}
+
+/// Read a word for a value that is not finite.
+fn word_at(s: &[u8], from: usize, sign: u64) -> Result<Parsed, Error>
+    requires from <= s.len()
+    ensures match result {
+        Ok(p) => from < p.end && p.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    if spells(&s, from, "infinity") {
+        return Ok(Parsed { bits: sign | INFINITY, end: from + 8 });
+    }
+    if spells(&s, from, "inf") {
+        return Ok(Parsed { bits: sign | INFINITY, end: from + 3 });
+    }
+    if spells(&s, from, "nan") {
+        return Ok(Parsed { bits: sign | NAN, end: from + 3 });
+    }
+    Err(Error::Format(from))
+}
+
+pub fn parse_token(s: &[u8]) -> Result<Token, Error> {
+    if s.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let start: usize = after_sign(&s, 0);
+    let negative = s[0] == 45;
+    match scan(&s, start) {
+        Some(n) => {
+            if n.end < s.len() {
+                return Err(Error::Format(n.end));
+            }
+            if n.whole && n.exponent == 0 && n.digits <= 0x8000000000000000 {
+                if n.digits <= 0x7fffffffffffffff {
+                    let v: i64 = n.digits as i64;
+                    return Ok(Token::Integer(if negative { -v } else { v }));
+                }
+                if negative {
+                    return Ok(Token::Integer(i64::MIN));
+                }
+            }
+            let bits: u64 = value(&s, start, n) | sign_at(&s, 0);
+            Ok(if n.whole { Token::Large(bits) } else { Token::Float(bits) })
+        }
+        None => {
+            let bits = parse_float(&s)?;
+            Ok(Token::Float(bits))
+        }
+    }
+}
+
+/// The position after an optional sign at `from`.
+fn after_sign(s: &[u8], from: usize) -> usize
+    requires from <= s.len()
+    ensures from <= result && result <= s.len()
+    ensures result <= from + 1
+{
+    if from < s.len() && (s[from] == 45 || s[from] == 43) { from + 1 } else { from }
+}
+
+/// Whether `word`, in lower case, is at `from` in any case.
+fn spells(s: &[u8], from: usize, word: &[u8]) -> bool
+    requires from <= s.len()
+    ensures result ==> from + word.len() <= s.len()
+{
+    if word.len() > s.len() - from {
+        return false;
+    }
+    for i in 0..word.len() {
+        if lower(s[from + i]) != word[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read digits from `from`, starting with the value `v`. The value wraps past 19 digits, and
+/// the caller counts them.
+fn digits(s: &[u8], from: usize, v: u64) -> Run
+    requires from <= s.len()
+    ensures from <= result.end && result.end <= s.len()
+{
+    let mut at: usize = from;
+    let mut n: u64 = v;
+    while at < s.len()
+        invariant from <= at && at <= s.len()
+        decreases s.len() - at
+    {
+        let d: u8 = s[at] -% 48;
+        if d > 9 {
+            break;
+        }
+        n = n *% 10 +% (d as u64);
+        at = at + 1;
+    }
+    Run { value: n, end: at }
+}
+
+/// Read the digits, the point and the exponent of a number at `from`.
+fn scan(s: &[u8], from: usize) -> Option<Scan>
+    requires from <= s.len()
+    ensures match result {
+        Some(n) => from < n.end && n.end <= s.len() && from < n.stop && n.stop <= s.len(),
+        None => true,
+    }
+{
+    let head = digits(&s, from, 0);
+    let mut stop: usize = head.end;
+    let mut n: u64 = head.value;
+    let mut count: usize = head.end - from;
+    let mut exponent: i64 = 0;
+    if head.end < s.len() && s[head.end] == 46 {
+        let tail = digits(&s, head.end + 1, n);
+        let decimals: usize = tail.end - head.end - 1;
+        n = tail.value;
+        stop = tail.end;
+        count = count +% decimals;
+        exponent = 0 -% (decimals as% i64);
+    }
+    if count == 0 || stop <= from {
+        return None;
+    }
+    let mut more = false;
+    if count > 19 {
+        let long = many(&s, from, stop);
+        n = long.digits;
+        exponent = long.exponent;
+        more = long.more;
+    }
+    let power = exponent_at(&s, stop);
+    let all = Scan {
+        digits: n,
+        exponent: exponent +% power.value,
+        more: more,
+        whole: stop == head.end && power.end == stop,
+        stop: stop,
+        end: power.end,
+    };
+    Some(all)
+}
+
+/// The value of an exponent and the position after it.
+#[derive(Copy)]
+struct Shift {
+    value: i64,
+    end: usize,
+}
+
+/// Read an exponent at `from`. Without one the value is 0 and the end is `from`.
+fn exponent_at(s: &[u8], from: usize) -> Shift
+    requires from <= s.len()
+    ensures from <= result.end && result.end <= s.len()
+{
+    if from >= s.len() || (s[from] != 101 && s[from] != 69) {
+        return Shift { value: 0, end: from };
+    }
+    let start: usize = after_sign(&s, from + 1);
+    let mut at: usize = start;
+    let mut n: i64 = 0;
+    while at < s.len()
+        invariant start <= at && at <= s.len()
+        invariant 0 <= n && n < 1000000000000000000
+        decreases s.len() - at
+    {
+        let d: u8 = s[at] -% 48;
+        if d > 9 {
+            break;
+        }
+        // No text has 10^17 digits to make up for an exponent of that size.
+        if n < 100000000000000000 {
+            n = n * 10 + (d as i64);
+        }
+        at = at + 1;
+    }
+    if at == start {
+        return Shift { value: 0, end: from };
+    }
+    Shift { value: if s[start - 1] == 45 { -n } else { n }, end: at }
+}
+
+/// Digits, the power of ten that scales them, and whether nonzero digits were left out.
+#[derive(Copy)]
+struct Short {
+    digits: u64,
+    exponent: i64,
+    more: bool,
+}
+
+/// The first 19 significant digits of `from..stop`, which holds digits and at most one point.
+fn many(s: &[u8], from: usize, stop: usize) -> Short
+    requires from <= stop && stop <= s.len()
+{
+    let mut n: u64 = 0;
+    let mut count: u32 = 0;
+    let mut exponent: i64 = 0;
+    let mut more = false;
+    let mut point = false;
+    for i in from..stop {
+        let d: u8 = s[i] -% 48;
+        if d > 9 {
+            point = true;
+        } else {
+            if count < 19 {
+                n = n *% 10 +% (d as u64);
+                if n > 0 {
+                    count = count +% 1;
+                }
+                if point {
+                    exponent = exponent -% 1;
+                }
+            } else {
+                more = more || d > 0;
+                if !point {
+                    exponent = exponent +% 1;
+                }
+            }
+        }
+    }
+    Short { digits: n, exponent: exponent, more: more }
+}
+
+/// The bits of the number that `n` describes, without its sign.
+fn value(s: &[u8], from: usize, n: Scan) -> u64
+    requires from <= n.stop && n.stop <= s.len()
+{
+    let below = from_decimal(n.digits, n.exponent);
+    if !n.more {
+        return below;
+    }
+    // The value lies between `digits` and `digits + 1`. With 19 digits those differ by less
+    // than the numbers around them, so they round to the same number or to neighbours.
+    let above = from_decimal(n.digits +% 1, n.exponent);
+    if above == below {
+        return below;
+    }
+    closer(&s, from, n.stop, n.exponent, below)
+}
+
+pub fn from_decimal(digits: u64, exponent: i64) -> u64 {
+    if digits == 0 || exponent < -342 {
+        return 0;
+    }
+    if exponent > 308 {
+        return INFINITY;
+    }
+    product(digits, exponent as i32)
+}
+
+/// `n × 10^q` to the nearest number, by the algorithm of Eisel and Lemire. Mushtak and Lemire
+/// proved that 128 bits of the power decide every case with `n` below 2^64
+/// ("Fast number parsing without fallback", 2023).
+fn product(n: u64, q: i32) -> u64
+    requires -342 <= q && q <= 308
+{
+    let size: i64 = width(n) as i64;
+    let shifted: u64 = n <<% (((64 - size) as% u32) & 63);
+    let p = power(q);
+    let first: u128 = (shifted as u128) * (p.high as u128);
+    let mut high: u64 = (first >> 64) as% u64;
+    let mut low: u64 = first as% u64;
+    if high & 0x1ff == 0x1ff {
+        let second: u64 = (((shifted as u128) * (p.low as u128)) >> 64) as% u64;
+        low = low +% second;
+        if low < second {
+            high = high +% 1;
+        }
+    }
+    let upper: u64 = high >> 63;
+    let cut: u32 = if upper == 1 { 10 } else { 9 };
+    // 54 bits: the significand and one more to round with.
+    let mut m: u64 = high >> cut;
+    // The biased exponent. The logarithm of 10 to the base 2 is 217706 / 65536 rounded down.
+    let field: i64 = (((q as i64) * 217706) >> 16) + 1022 + size + (upper as i64);
+    if field <= 0 {
+        if field < -62 {
+            return 0;
+        }
+        m = m >> ((1 - field) as u32);
+        // Carrying into bit 52 gives the least normal number, as it should.
+        return (m +% (m & 1)) >> 1;
+    }
+    if low <= 1 && -4 <= q && q <= 23 && m & 3 == 1 && (m <<% cut) == high {
+        // Exactly halfway, with an even number below.
+        m = m -% 1;
+    }
+    m = (m +% (m & 1)) >> 1;
+    // Bit 52 of `m` adds one to the field, and so does rounding up to 2^53.
+    let bits: u64 = (((field as u64) -% 1) <<% 52) +% m;
+    if bits > INFINITY { INFINITY } else { bits }
+}
+
+/// Choose between `below` and the number after it for the digits of `from..stop`, whose
+/// first 19 have the weight `10^exponent`. The choice compares integers exactly. More than
+/// 767 digits are never needed to tell a number from a halfway point, so digits past the
+/// 800th only count as more than nothing.
+fn closer(s: &[u8], from: usize, stop: usize, exponent: i64, below: u64) -> u64
+    requires from <= stop && stop <= s.len()
+{
+    let mut n: BigUint = 0BigUint;
+    let mut part: u64 = 0;
+    let mut parts: u32 = 0;
+    let mut count: i64 = 0;
+    let mut more = false;
+    for i in from..stop
+        invariant parts <= 18
+    {
+        let d: u8 = s[i] -% 48;
+        if d <= 9 && (count > 0 || d > 0) {
+            if count < 800 {
+                part = part *% 10 +% (d as u64);
+                parts = parts + 1;
+                count = count +% 1;
+                if parts == 19 {
+                    n = n * 10000000000000000000BigUint + (part as BigUint);
+                    part = 0;
+                    parts = 0;
+                }
+            } else {
+                more = more || d > 0;
+            }
+        }
+    }
+    n = n * ten(parts) + (part as BigUint);
+    let scale: i64 = exponent +% 19 -% count;
+    let half = split(below);
+    // Halfway to the next number is (2 m + 1) × 2^(e - 1).
+    let mut middle: BigUint = (half.significand as BigUint) * 2BigUint + 1BigUint;
+    let e: i32 = half.exponent - 1;
+    if scale > 400 || scale < -1200 {
+        // Out of range by the bounds on `exponent` in `from_decimal`.
+        return below;
+    }
+    if scale >= 0 {
+        n = n * ten(scale as u32);
+    } else {
+        middle = middle * ten((-scale) as u32);
+    }
+    if e >= 0 {
+        middle = middle << (e as u32);
+    } else {
+        n = n << ((-e) as u32);
+    }
+    if n > middle || (n == middle && (more || below % 2 == 1)) {
+        return below +% 1;
+    }
+    below
+}

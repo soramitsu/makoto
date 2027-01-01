@@ -1,0 +1,378 @@
+use ml_font_encoding::decode;
+use ml_fontfile_bytes::{i16_at, u16_at, u32_at};
+use ml_fontfile_characters::{choose, find_glyph};
+use ml_fontfile_container::{CMAP, GLYF, GPOS, HMTX, KERN, LOCA, NAME, lies, tables};
+use ml_fontfile_metrics::metrics;
+use ml_fontfile_names::{POSTSCRIPT, name_of};
+use ml_fontfile_pairs::{add_lists, add_positions, kern_of};
+use ml_fontfile_seal::seal;
+use ml_vec::filled;
+
+/// The longest name that PDF and old PostScript interpreters accept.
+const LONGEST: usize = 63;
+
+pub fn fonts(data: &[u8]) -> Result<usize, Error> {
+    ml_fontfile_container::fonts(&data)
+}
+
+pub fn open(data: Vec<u8>, index: usize) -> Result<FontFile, Error> {
+    if data.len() < 12 {
+        return Err(Error::Format(0));
+    }
+    let t = tables(&data, index)?;
+    let read = metrics(&data, &t)?;
+    let map = map_of(&data, t.parts[CMAP])?;
+    places(&data, &t, &read)?;
+    let mut pairs: Vec<Pairs> = vec_new();
+    let kerning = pairs_of(&data, &t, &mut pairs)?;
+    let name = short_name(&data, t.parts[NAME])?;
+    let mark = seal(&data, index);
+    let f = FontFile {
+        data: data,
+        tables: t,
+        units: read.units,
+        glyphs: read.glyphs,
+        advances: read.advances,
+        embedding: read.embedding,
+        long_offsets: read.long_offsets,
+        map: map,
+        pairs: if pairs.len() > 0 { Some(pairs) } else { None },
+        kerning: kerning,
+        name: name,
+        seal: mark,
+    };
+    sealed(f)
+}
+
+/// The font, if its measures are what `open` promises. `metrics` has seen to it. The test is
+/// cheaper than carrying the proof to the end of `open`.
+fn sealed(f: FontFile) -> Result<FontFile, Error>
+    ensures match result {
+        Ok(f) => 16 <= f.units && f.units <= 16384 && 1 <= f.advances && f.advances <= f.glyphs,
+        Err(_) => true,
+    }
+{
+    if f.units < 16 || f.units > 16384 || f.advances < 1 || f.advances > f.glyphs {
+        return Err(Error::Format(0));
+    }
+    Ok(f)
+}
+
+/// Count the position of an error from the beginning of the file and not of the table at `start`.
+fn later(e: Error, start: u32) -> Error {
+    match e {
+        Error::Format(at) => Error::Format((start as usize) +% at),
+        _ => e,
+    }
+}
+
+fn map_of(d: &[u8], p: Part) -> Result<Map, Error> {
+    if !lies(p, d.len()) {
+        return Err(Error::Format(0));
+    }
+    let start = p.at as usize;
+    match choose(&d[start..start + (p.len as usize)]) {
+        Ok(m) => Ok(m),
+        Err(e) => Err(later(e, p.at)),
+    }
+}
+
+/// See that the places of the outlines ascend and lie in `glyf`. Then every glyph has its bytes.
+fn places(d: &[u8], t: &Tables, m: &Metrics) -> Result<(), Error> {
+    let loca = t.parts[LOCA];
+    if loca.len == 0 {
+        return Ok(());
+    }
+    let n = (m.glyphs as usize) + 1;
+    let size: usize = if m.long_offsets { 4 } else { 2 };
+    if (loca.len as usize) < size * n {
+        return Err(Error::Format(loca.at as usize));
+    }
+    let mut last: usize = 0;
+    for i in 0..n {
+        let at: usize = (loca.at as usize) + size * i;
+        let place: usize = if m.long_offsets {
+            u32_at(&d, at) as usize
+        } else {
+            2 * (u16_at(&d, at) as usize)
+        };
+        if place < last || place > (t.parts[GLYF].len as usize) {
+            return Err(Error::Format(at));
+        }
+        last = place;
+    }
+    Ok(())
+}
+
+/// Find the kerning and return the table that has it.
+fn pairs_of(d: &[u8], t: &Tables, out: &mut Vec<Pairs>) -> Result<Part, Error>
+    uses alloc
+{
+    let positions = t.parts[GPOS];
+    if positions.len > 0 && lies(positions, d.len()) {
+        let start = positions.at as usize;
+        let some = add_positions(&d[start..start + (positions.len as usize)], &mut out);
+        match some {
+            Ok(b) => {
+                if b {
+                    return Ok(positions);
+                }
+            }
+            Err(e) => {
+                return Err(later(e, positions.at));
+            }
+        }
+    }
+    let lists = t.parts[KERN];
+    if lists.len > 0 && lies(lists, d.len()) {
+        let start = lists.at as usize;
+        let done = add_lists(&d[start..start + (lists.len as usize)], &mut out);
+        if let Err(e) = done {
+            return Err(later(e, lists.at));
+        }
+    }
+    Ok(lists)
+}
+
+fn short_name(d: &[u8], p: Part) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if !lies(p, d.len()) {
+        return Ok(vec_new());
+    }
+    let start = p.at as usize;
+    name_of(&d[start..start + (p.len as usize)], POSTSCRIPT, LONGEST)
+}
+
+pub fn measures(f: &FontFile) -> Result<Metrics, Error> {
+    let m = measured(&f);
+    if m.units < 16 || m.units > 16384 || m.advances < 1 || m.advances > m.glyphs {
+        return Err(Error::Format(0));
+    }
+    Ok(m)
+}
+
+/// The measures with 0 units for a font that `open` did not make.
+fn measured(f: &FontFile) -> Metrics {
+    match metrics(&f.data, &f.tables) {
+        Ok(read) => {
+            let mut m = read;
+            if f.tables.parts[LOCA].len > 0 {
+                if m.cap == 0 {
+                    m.cap = height(&f, glyph(&f, 72));
+                }
+                if m.x_height == 0 {
+                    m.x_height = height(&f, glyph(&f, 120));
+                }
+            }
+            m
+        }
+        Err(_) => nothing(),
+    }
+}
+
+fn nothing() -> Metrics {
+    Metrics {
+        units: 0,
+        glyphs: 0,
+        advances: 0,
+        ascent: 0,
+        descent: 0,
+        gap: 0,
+        line_ascent: 0,
+        line_descent: 0,
+        line_gap: 0,
+        cap: 0,
+        x_height: 0,
+        angle: 0,
+        left: 0,
+        bottom: 0,
+        right: 0,
+        top: 0,
+        weight: 0,
+        bold: false,
+        slanted: false,
+        fixed: false,
+        embedding: 0,
+        long_offsets: false,
+    }
+}
+
+/// The upper side of the box of a glyph with TrueType outlines.
+fn height(f: &FontFile, g: u16) -> i16 {
+    if g == 0 {
+        return 0;
+    }
+    let loca = f.tables.parts[LOCA].at as usize;
+    let glyf = f.tables.parts[GLYF].at as usize;
+    let i = g as usize;
+    let mut at: usize = 0;
+    let mut end: usize = 0;
+    if f.long_offsets {
+        at = u32_at(&f.data, loca + 4 * i) as usize;
+        end = u32_at(&f.data, loca + 4 * i + 4) as usize;
+    } else {
+        at = 2 * (u16_at(&f.data, loca + 2 * i) as usize);
+        end = 2 * (u16_at(&f.data, loca + 2 * i + 2) as usize);
+    }
+    if end <= at || end - at < 10 {
+        return 0;
+    }
+    i16_at(&f.data, glyf + at + 8)
+}
+
+pub fn glyph(f: &FontFile, c: u32) -> u16 {
+    let g = in_map(&f.data, f.tables.parts[CMAP], &f.map, c);
+    if g < f.glyphs { g } else { 0 }
+}
+
+fn in_map(d: &[u8], p: Part, m: &Map, c: u32) -> u16 {
+    if !lies(p, d.len()) {
+        return 0;
+    }
+    let start = p.at as usize;
+    find_glyph(&d[start..start + (p.len as usize)], &m, c)
+}
+
+pub fn advance(f: &FontFile, g: u16) -> u16 {
+    let n = f.advances;
+    if n == 0 {
+        return 0;
+    }
+    let i: u16 = if g < n { g } else { n - 1 };
+    let width = u16_at(&f.data, (f.tables.parts[HMTX].at as usize) + 4 * (i as usize));
+    // The box for a missing character needs room to be seen.
+    if g == 0 && 5 * (width as u32) < 2 * (f.units as u32) { f.units / 2 } else { width }
+}
+
+pub fn kern(f: &FontFile, left: u16, right: u16) -> i16 {
+    match f.pairs {
+        Some(all) => in_pairs(&f.data, f.kerning, &all, left, right),
+        None => 0,
+    }
+}
+
+fn in_pairs(d: &[u8], p: Part, all: &[Pairs], left: u16, right: u16) -> i16
+    ensures all.len() == 0 ==> result == 0
+{
+    if !lies(p, d.len()) {
+        return 0;
+    }
+    let start = p.at as usize;
+    kern_of(&d[start..start + (p.len as usize)], &all, left, right)
+}
+
+pub fn may_embed(f: &FontFile) -> bool {
+    let e = f.embedding;
+    // The least restrictive permission holds.
+    e == 0 || (e & 0x200 == 0 && (e & 0xE != 2))
+}
+
+pub fn may_subset(f: &FontFile) -> bool {
+    let e = f.embedding;
+    e == 0 || (may_embed(&f) && e & 0x100 == 0)
+}
+
+pub fn layout(f: &FontFile, text: &[u8], kerned: bool) -> Result<Line, Error> {
+    if text.len() > 0xffffffff {
+        return Err(Error::Limit);
+    }
+    let n = count(&text)?;
+    let mut glyphs = match filled(n, 0u16) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let mut kerns = match filled(n, 0i16) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let missing = choose_glyphs(&f, &text, &mut glyphs);
+    let sum = space(&f, &glyphs, kerned, &mut kerns);
+    Ok(Line { glyphs: glyphs, kerns: kerns, advance: sum, missing: missing })
+}
+
+/// The number of characters of a text.
+fn count(text: &[u8]) -> Result<usize, Error>
+    ensures match result {
+        Ok(n) => n <= text.len(),
+        Err(e) => match e {
+            Error::Format(at) => at < text.len(),
+            _ => true,
+        },
+    }
+{
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    while at < text.len()
+        invariant n <= at && at <= text.len()
+        decreases text.len() - at
+    {
+        match decode(&text, at) {
+            Ok(d) => {
+                n = n + 1;
+                at = d.next;
+            }
+            Err(_) => {
+                return Err(Error::Format(at));
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Write the glyph of each character, and return how many the font lacks.
+fn choose_glyphs(f: &FontFile, text: &[u8], glyphs: &mut [u16]) -> usize
+    requires text.len() <= 0xffffffff
+    ensures glyphs.len() == old(glyphs).len()
+    ensures result <= text.len()
+{
+    let mut at: usize = 0;
+    let mut missing: usize = 0;
+    let mut i: usize = 0;
+    while at < text.len() && i < glyphs.len()
+        invariant glyphs.len() == old(glyphs).len()
+        invariant missing <= at && at <= text.len()
+        decreases text.len() - at
+    {
+        match decode(&text, at) {
+            Ok(d) => {
+                let g = glyph(&f, d.scalar);
+                if g == 0 {
+                    missing = missing + 1;
+                }
+                glyphs[i] = g;
+                at = d.next;
+            }
+            // `count` has seen that the text decodes.
+            Err(_) => {
+                return missing;
+            }
+        }
+        i = i + 1;
+    }
+    missing
+}
+
+/// Write the kerning after each glyph, and return the advance of all.
+fn space(f: &FontFile, glyphs: &[u16], kerned: bool, kerns: &mut [i16]) -> i64
+    requires kerns.len() == glyphs.len() && glyphs.len() <= 0xffffffff
+    ensures kerns.len() == old(kerns).len()
+{
+    let mut sum: i64 = 0;
+    for i in 0..glyphs.len()
+        invariant kerns.len() == old(kerns).len()
+        invariant -100000 * i <= sum && sum <= 100000 * i
+    {
+        let mut k: i16 = 0;
+        if kerned && i + 1 < glyphs.len() {
+            k = kern(&f, glyphs[i], glyphs[i + 1]);
+        }
+        kerns[i] = k;
+        sum = sum + (advance(&f, glyphs[i]) as i64) + (k as i64);
+    }
+    sum
+}

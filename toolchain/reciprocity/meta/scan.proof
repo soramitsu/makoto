@@ -1,0 +1,364 @@
+; Small kernel lookup on the active globals. The logical spelling n
+; represents s[start..end] at offsets 4*i and 4*i+1. The returned
+; value and stored theorem bit come from offsets 4*i+2 and 4*i+3 of
+; that same row. Role is a history label, never read by the program.
+; i starts at used and is decremented BEFORE testing the spelling.
+; Only a different spelling permits another step. The empty scan
+; returns used, represented by False, with all fields then irrelevant.
+(def MnEq (-> MdName MdName Prop)
+  (fn n MdName m MdName (Pi P (-> MdName Prop) (-> (P n) (P m)))))
+(type MnSearch (-> MdNames MdName MsWord Prop Prop Prop Prop))
+(def MnEnd (-> MnSearch Prop)
+  (fn R MnSearch (Pi n MdName x MsWord a Prop b Prop (R MdEmpty n x a b False))))
+(def MnHere (-> MnSearch Prop)
+  (fn R MnSearch (Pi N MdNames n MdName x MsWord a Prop
+    (R (MdNew N n x a) n x a (MdWrite a) MdTrue))))
+(def MnNext (-> MnSearch Prop)
+  (fn R MnSearch (Pi N MdNames m MdName y MsWord c Prop n MdName x MsWord a Prop b Prop found Prop
+    (-> (Not (MnEq m n)) (R N n x a b found) (R (MdNew N m y c) n x a b found)))))
+(def MnScan MnSearch
+  (fn N MdNames n MdName x MsWord a Prop b Prop found Prop
+    (Pi R MnSearch (-> (MnEnd R) (MnHere R) (MnNext R) (R N n x a b found)))))
+(def MnResult MnSearch
+  (fn N MdNames n MdName x MsWord a Prop b Prop found Prop
+    (And (-> found (N n x a b)) (-> (Not found) (MdAbsent N n)))))
+(thm MnTopRow
+  (Pi N MdNames n MdName x MsWord a Prop (MdNew N n x a n x a (MdWrite a)))
+  (fn N MdNames n MdName x MsWord a Prop
+    (inr (N n x a (MdWrite a))
+      (Pi P MdNames (-> (P n x a (MdWrite a)) (P n x a (MdWrite a))))
+      (fn P MdNames h (P n x a (MdWrite a)) h))))
+(thm MnKeep
+  (Pi N MdNames m MdName y MsWord c Prop n MdName x MsWord a Prop b Prop
+    (-> (N n x a b) (MdNew N m y c n x a b)))
+  (fn N MdNames m MdName y MsWord c Prop n MdName x MsWord a Prop b Prop
+    (inl (N n x a b) (Pi P MdNames (-> (P m y c (MdWrite c)) (P n x a b))))))
+(thm MnSkipMiss
+  (Pi N MdNames m MdName y MsWord c Prop n MdName
+    (-> (Not (MnEq m n)) (MdAbsent N n) (MdAbsent (MdNew N m y c) n)))
+  (fn N MdNames m MdName y MsWord c Prop n MdName diff (Not (MnEq m n)) none (MdAbsent N n)
+      x MsWord a Prop b Prop row (MdNew N m y c n x a b)
+    (row False (none x a b)
+      (fn e (Pi P MdNames (-> (P m y c (MdWrite c)) (P n x a b)))
+        (diff (e (fn k MdName w MsWord i Prop j Prop (MnEq m k))
+          (fn P (-> MdName Prop) h (P m) h)))))))
+(thm MnLocate
+  (Pi N MdNames n MdName x MsWord a Prop b Prop found Prop
+    (-> (MnScan N n x a b found) (MnResult N n x a b found)))
+  (fn N MdNames n MdName x MsWord a Prop b Prop found Prop run (MnScan N n x a b found)
+    (run MnResult
+      (fn m MdName y MsWord c Prop d Prop
+        (pair (-> False False) (-> (Not False) (MdAbsent MdEmpty m))
+          (fn f False f) (fn k (Not False) w MsWord u Prop v Prop f False f)))
+      (fn S MdNames m MdName y MsWord c Prop
+        (let F (MdNew S m y c)
+          (pair (-> MdTrue (F m y c (MdWrite c))) (-> (Not MdTrue) (MdAbsent F m))
+            (fn ok MdTrue (MnTopRow S m y c))
+            (fn no (Not MdTrue) (no (fn f False f) (MdAbsent F m))))))
+      (fn S MdNames m MdName y MsWord c Prop k MdName z MsWord d Prop e Prop ok Prop
+          diff (Not (MnEq m k)) prior (MnResult S k z d e ok)
+        (let F (MdNew S m y c)
+          (prior (MnResult F k z d e ok)
+            (fn hit (-> ok (S k z d e)) miss (-> (Not ok) (MdAbsent S k))
+              (pair (-> ok (F k z d e)) (-> (Not ok) (MdAbsent F k))
+                (fn yes ok (MnKeep S m y c k z d e (hit yes)))
+                (fn no (Not ok) (MnSkipMiss S m y c k diff (miss no)))))))))))
+(thm MnHit
+  (Pi N MdNames n MdName x MsWord role Prop bit Prop
+    (-> (MnScan N n x role bit MdTrue) (N n x role bit)))
+  (fn N MdNames n MdName x MsWord role Prop bit Prop run (MnScan N n x role bit MdTrue)
+    (left (-> MdTrue (N n x role bit)) (-> (Not MdTrue) (MdAbsent N n))
+      (MnLocate N n x role bit MdTrue run) (fn f False f))))
+(thm MnAbsent
+  (Pi N MdNames n MdName x MsWord role Prop bit Prop
+    (-> (MnScan N n x role bit False) (MdAbsent N n)))
+  (fn N MdNames n MdName x MsWord role Prop bit Prop run (MnScan N n x role bit False)
+    (right (-> False (N n x role bit)) (-> (Not False) (MdAbsent N n))
+      (MnLocate N n x role bit False run) (fn f False f))))
+(thm MnRequest
+  (Pi T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      bit Prop s MsState ty KT
+    (-> (MnScan N n x role bit MdTrue) (MdSelect bit) (MmProp (KsLookup T) d a s w ty)
+        (MdCall (KsLookup T) d x a w t) (MdRequest T N n role d x a w t)))
+  (fn T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      bit Prop s MsState ty KT hit (MnScan N n x role bit MdTrue) flag (MdSelect bit)
+      prop (MmProp (KsLookup T) d a s w ty) call (MdCall (KsLookup T) d x a w t)
+      p Prop k (Pi b Prop u MsState z KT (-> (N n x role b) (MdSelect b)
+        (MmProp (KsLookup T) d a u w z) (MdCall (KsLookup T) d x a w t) p))
+    (k bit s ty (MnHit N n x role bit hit) flag prop call)))
+
+; Completeness on a global prefix uses the duplicate-name guard.
+; An arbitrary local stack may contain shadowed rows and therefore does
+; not satisfy this stronger property.
+(thm MnEndScan (MnEnd MnScan)
+  (fn n MdName x MsWord a Prop b Prop R MnSearch end (MnEnd R) top (MnHere R) next (MnNext R)
+    (end n x a b)))
+(thm MnHereScan (MnHere MnScan)
+  (fn N MdNames n MdName x MsWord a Prop R MnSearch end (MnEnd R) top (MnHere R) next (MnNext R)
+    (top N n x a)))
+(thm MnContinue (MnNext MnScan)
+  (fn N MdNames m MdName y MsWord c Prop n MdName x MsWord a Prop b Prop found Prop
+      diff (Not (MnEq m n)) tail (MnScan N n x a b found)
+      R MnSearch end (MnEnd R) top (MnHere R) next (MnNext R)
+    (next N m y c n x a b found diff (tail R end top next))))
+(def MnAvailable (-> MdNames Prop)
+  (fn N MdNames (Pi n MdName x MsWord a Prop b Prop
+    (-> (N n x a b) (MnScan N n x a b MdTrue)))))
+(def MnMissing (-> MdNames Prop)
+  (fn N MdNames (Pi n MdName x MsWord a Prop b Prop
+    (-> (MdAbsent N n) (MnScan N n x a b False)))))
+(thm MnFresh
+  (Pi N MdNames m MdName n MdName x MsWord a Prop b Prop
+    (-> (MdAbsent N m) (N n x a b) (Not (MnEq m n))))
+  (fn N MdNames m MdName n MdName x MsWord a Prop b Prop absent (MdAbsent N m)
+      row (N n x a b) eq (MnEq m n)
+    (eq (MdAbsent N) absent x a b row)))
+(thm MnPreserve
+  (Pi N MdNames m MdName y MsWord c Prop
+    (-> (MnAvailable N) (MdAbsent N m) (MnAvailable (MdNew N m y c))))
+  (fn N MdNames m MdName y MsWord c Prop earlier (MnAvailable N) absent (MdAbsent N m)
+      n MdName x MsWord a Prop b Prop row (MdNew N m y c n x a b)
+    (let F (MdNew N m y c)
+      (row (MnScan F n x a b MdTrue)
+        (fn old (N n x a b)
+          (MnContinue N m y c n x a b MdTrue (MnFresh N m n x a b absent old) (earlier n x a b old)))
+        (fn eq (Pi P MdNames (-> (P m y c (MdWrite c)) (P n x a b)))
+          (eq (fn k MdName w MsWord i Prop j Prop (MnScan F k w i j MdTrue))
+              (MnHereScan N m y c)))))))
+(thm MnMissingNext
+  (Pi N MdNames m MdName y MsWord c Prop
+    (-> (MnMissing N) (MnMissing (MdNew N m y c))))
+  (fn N MdNames m MdName y MsWord c Prop previous (MnMissing N)
+      n MdName x MsWord a Prop b Prop absent (MdAbsent (MdNew N m y c) n)
+    (MnContinue N m y c n x a b False
+      (fn eq (MnEq m n)
+        (absent y c (MdWrite c)
+          (eq (fn k MdName (MdNew N m y c k y c (MdWrite c))) (MnTopRow N m y c))))
+      (previous n x a b (fn v MsWord i Prop j Prop row (N n v i j)
+        (absent v i j (MnKeep N m y c n v i j row)))))))
+; Equality of the entire row, including history and stored flag. It
+; does not follow merely from identity of the returned term handle.
+(def MnOnly (-> MdNames MdNames)
+  (fn N MdNames n MdName x MsWord a Prop b Prop
+    (Pi y MsWord c Prop d Prop (-> (N n y c d)
+      (Pi P MdNames (-> (P n x a b) (P n y c d)))))))
+(def MnUnique (-> MdNames Prop)
+  (fn N MdNames (Pi n MdName x MsWord a Prop b Prop (-> (N n x a b) (MnOnly N n x a b)))))
+(thm MnUniqueNext
+  (Pi N MdNames m MdName y MsWord c Prop
+    (-> (MnUnique N) (MdAbsent N m) (MnUnique (MdNew N m y c))))
+  (fn N MdNames m MdName y MsWord c Prop prev (MnUnique N) absent (MdAbsent N m)
+      n MdName x MsWord a Prop b Prop row (MdNew N m y c n x a b)
+    (let F (MdNew N m y c)
+      (row (MnOnly F n x a b)
+        (fn old (N n x a b) z MsWord u Prop v Prop other (F n z u v) P MdNames h (P n x a b)
+          (other (P n z u v)
+            (fn prior (N n z u v) (prev n x a b old z u v prior P h))
+            (fn same (Pi R MdNames (-> (R m y c (MdWrite c)) (R n z u v)))
+              (MnFresh N m n x a b absent old
+                (same (fn k MdName w MsWord i Prop j Prop (MnEq m k))
+                  (fn L (-> MdName Prop) r (L m) r)) (P n z u v)))))
+        (fn eq (Pi R MdNames (-> (R m y c (MdWrite c)) (R n x a b)))
+          (eq (MnOnly F)
+            (fn z MsWord u Prop v Prop other (F m z u v) P MdNames h (P m y c (MdWrite c))
+              (other (P m z u v)
+                (fn prior (N m z u v) (absent z u v prior (P m z u v)))
+                (fn same (Pi R MdNames (-> (R m y c (MdWrite c)) (R m z u v))) (same P h))))))))))
+(def MnGood (-> MdNames Prop)
+  (fn N MdNames (And (MnAvailable N) (And (MnMissing N) (MnUnique N)))))
+(thm MnEmpty (MnGood MdEmpty)
+  (pair (MnAvailable MdEmpty) (And (MnMissing MdEmpty) (MnUnique MdEmpty))
+    (fn n MdName x MsWord a Prop b Prop e False (e (MnScan MdEmpty n x a b MdTrue)))
+    (pair (MnMissing MdEmpty) (MnUnique MdEmpty)
+      (fn n MdName x MsWord a Prop b Prop empty (MdAbsent MdEmpty n) (MnEndScan n x a b))
+      (fn n MdName x MsWord a Prop b Prop e False (e (MnOnly MdEmpty n x a b))))))
+(thm MnPush
+  (Pi N MdNames m MdName y MsWord c Prop (-> (MnGood N) (MdAbsent N m) (MnGood (MdNew N m y c))))
+  (fn N MdNames m MdName y MsWord c Prop prior (MnGood N) fresh (MdAbsent N m)
+    (let F (MdNew N m y c)
+      (prior (MnGood F)
+        (fn avail (MnAvailable N) rest (And (MnMissing N) (MnUnique N))
+          (pair (MnAvailable F) (And (MnMissing F) (MnUnique F))
+            (MnPreserve N m y c avail fresh)
+            (rest (And (MnMissing F) (MnUnique F))
+              (fn none (MnMissing N) one (MnUnique N)
+                (pair (MnMissing F) (MnUnique F)
+                  (MnMissingNext N m y c none) (MnUniqueNext N m y c one fresh))))))))))
+
+(thm MnGlobals
+  (Pi base KsTable T KsTable N MdNames (-> (MdPrefix base T N) (MnGood N)))
+  (fn base KsTable T KsTable N MdNames seq (MdPrefix base T N)
+    (seq (fn S KsTable R MdNames (MnGood R)) MnEmpty
+      (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+          prior (MnGood R) absent (MdAbsent R n) body (MdCall (KsLookup S) d x a s t)
+        (MnPush R n x False prior absent))
+      (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+          s MsState w MsState t MsState ty KT prior (MnGood R) absent (MdAbsent R n)
+          prop (MmProp (KsLookup S) d a s w ty) body (MdCall (KsLookup S) d x a w t)
+        (MnPush R n seal MdTrue prior absent)))))
+(thm MnRetrieve
+  (Pi base KsTable T KsTable N MdNames (-> (MdPrefix base T N) (MnAvailable N)))
+  (fn base KsTable T KsTable N MdNames seq (MdPrefix base T N)
+    (left (MnAvailable N) (And (MnMissing N) (MnUnique N)) (MnGlobals base T N seq))))
+(thm MnNoMatch
+  (Pi base KsTable T KsTable N MdNames (-> (MdPrefix base T N) (MnMissing N)))
+  (fn base KsTable T KsTable N MdNames seq (MdPrefix base T N)
+    (left (MnMissing N) (MnUnique N)
+      (right (MnAvailable N) (And (MnMissing N) (MnUnique N)) (MnGlobals base T N seq)))))
+(thm MnDeterministic
+  (Pi base KsTable T KsTable N MdNames n MdName x MsWord a Prop b Prop y MsWord c Prop d Prop
+    (-> (MdPrefix base T N) (MnScan N n x a b MdTrue) (MnScan N n y c d MdTrue)
+        (Pi P MdNames (-> (P n x a b) (P n y c d)))))
+  (fn base KsTable T KsTable N MdNames n MdName x MsWord a Prop b Prop y MsWord c Prop d Prop
+      seq (MdPrefix base T N) first (MnScan N n x a b MdTrue) second (MnScan N n y c d MdTrue)
+    (right (MnMissing N) (MnUnique N)
+      (right (MnAvailable N) (And (MnMissing N) (MnUnique N)) (MnGlobals base T N seq))
+      n x a b (MnHit N n x a b first) y c d (MnHit N n y c d second))))
+; Every insertion now requires an actual unsuccessful scan rather than
+; a universal absence premise. The unused fields of the sentinel are
+; fixed canonically, since lookup never accesses them on a miss.
+(def MnFree (-> MdNames MdName Prop)
+  (fn N MdNames n MdName (MnScan N n McZero False False False)))
+(def MnDefine (-> MdInv Prop)
+  (fn P MdInv (Pi T KsTable N MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (P T N) (MnFree N n) (MdCall (KsLookup T) d x a s t)
+      (P (KsInsert T (d s x) (d s a)) (MdNew N n x False))))))
+(def MnTheorem (-> MdInv Prop)
+  (fn P MdInv (Pi T KsTable N MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+      s MsState w MsState t MsState ty KT
+    (-> (P T N) (MnFree N n) (MmProp (KsLookup T) d a s w ty)
+        (MdCall (KsLookup T) d x a w t)
+        (P (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n seal MdTrue))))))
+(def MnPrefix (-> KsTable MdInv)
+  (fn base KsTable T KsTable N MdNames
+    (Pi P MdInv (-> (P base MdEmpty) (MnDefine P) (MnTheorem P) (P T N)))))
+(thm MnDerive
+  (Pi base KsTable T KsTable N MdNames (-> (MnPrefix base T N) (MdPrefix base T N)))
+  (fn base KsTable T KsTable N MdNames seq (MnPrefix base T N)
+      P MdInv initial (P base MdEmpty) def (MdDefine P) thm (MdTheorem P)
+    (seq P initial
+      (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+          prior (P S R) miss (MnFree R n)
+        (def S R n d x a s t prior (MnAbsent R n McZero False False miss)))
+      (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+          s MsState w MsState t MsState ty KT prior (P S R) miss (MnFree R n)
+        (thm S R n d x a seal s w t ty prior (MnAbsent R n McZero False False miss))))))
+(thm MnComplete
+  (Pi base KsTable T KsTable N MdNames (-> (MdPrefix base T N) (MnPrefix base T N)))
+  (fn base KsTable T KsTable N MdNames seq (MdPrefix base T N)
+      P MdInv initial (P base MdEmpty) def (MnDefine P) thm (MnTheorem P)
+    (let inv (fn S KsTable R MdNames (And (MnMissing R) (P S R)))
+      (right (MnMissing N) (P T N)
+        (seq inv
+          (pair (MnMissing MdEmpty) (P base MdEmpty)
+            (fn m MdName y MsWord c Prop b Prop e (MdAbsent MdEmpty m) (MnEndScan m y c b)) initial)
+          (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+              prior (inv S R) fresh (MdAbsent R n) body (MdCall (KsLookup S) d x a s t)
+            (let U (KsInsert S (d s x) (d s a)) (let F (MdNew R n x False)
+              (prior (inv U F) (fn none (MnMissing R) ok (P S R)
+                (pair (MnMissing F) (P U F) (MnMissingNext R n x False none)
+                  (def S R n d x a s t ok (none n McZero False False fresh) body)))))))
+          (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+              s MsState w MsState t MsState ty KT prior (inv S R) fresh (MdAbsent R n)
+              prop (MmProp (KsLookup S) d a s w ty) body (MdCall (KsLookup S) d x a w t)
+            (let U (KsInsert S (KsLiteral VEmpty) (d w a)) (let F (MdNew R n seal MdTrue)
+              (prior (inv U F) (fn none (MnMissing R) ok (P S R)
+                (pair (MnMissing F) (P U F) (MnMissingNext R n seal MdTrue none)
+                  (thm S R n d x a seal s w t ty ok (none n McZero False False fresh) prop body))))))))))))
+(thm MnAccepted
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+        bit Prop s MsState ty KT
+      (-> (MnPrefix (MbSmall (KsType h)) T N)
+          (MnScan N n x role bit MdTrue) (MdSelect bit) (MmProp (KsLookup T) d a s w ty)
+          (MdCall (KsLookup T) d x a w t)
+          (And role (mem (KDen h (d w x) VEmpty) (KDen h (d w a) VEmpty))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH H (KHierarchy h)
+      large (mem VInfinite (KsType h)) T KsTable N MdNames n MdName role Prop d MsDecode
+      x MsWord a MsWord w MsState t MsState bit Prop s MsState ty KT
+      seq (MnPrefix (MbSmall (KsType h)) T N) scan (MnScan N n x role bit MdTrue) flag (MdSelect bit)
+      prop (MmProp (KsLookup T) d a s w ty) call (MdCall (KsLookup T) d x a w t)
+    (MdAccepted th inf inj sep keys h H large T N n role d x a w t
+      (MnDerive (MbSmall (KsType h)) T N seq)
+      (MnRequest T N n role d x a w t bit s ty scan flag prop call))))
+
+; Provenance is a split of the prefix at a theorem insertion. The
+; history before it is a valid prefix with a negative scan for n.
+; The remaining steps can only be ordinary successful declarations.
+(def MnCut (-> KsTable KsTable MdNames MdName MsWord Prop)
+  (fn base KsTable T KsTable N MdNames n MdName seal MsWord
+    (Pi P MdInv (-> (MnDefine P) (MnTheorem P)
+      (Pi S KsTable R MdNames d MsDecode x MsWord a MsWord s MsState w MsState t MsState ty KT
+        (-> (MnPrefix base S R) (MnFree R n) (MmProp (KsLookup S) d a s w ty)
+            (MdCall (KsLookup S) d x a w t)
+            (P (KsInsert S (KsLiteral VEmpty) (d w a)) (MdNew R n seal MdTrue))))
+      (P T N)))))
+(def MnHistory (-> KsTable MdInv)
+  (fn base KsTable T KsTable N MdNames
+    (And (MnPrefix base T N)
+      (Pi n MdName x MsWord a Prop b Prop (-> (N n x a b) (MdSelect b) (MnCut base T N n x))))))
+(thm MnTrace
+  (Pi base KsTable T KsTable N MdNames (-> (MnPrefix base T N) (MnHistory base T N)))
+  (fn base KsTable T KsTable N MdNames seq (MnPrefix base T N)
+    (let rows (fn S KsTable R MdNames (Pi n MdName x MsWord a Prop b Prop
+                  (-> (R n x a b) (MdSelect b) (MnCut base S R n x))))
+    (seq (MnHistory base)
+      (pair (MnPrefix base base MdEmpty) (rows base MdEmpty)
+        (fn P MdInv z (P base MdEmpty) f (MnDefine P) g (MnTheorem P) z)
+        (fn n MdName x MsWord a Prop b Prop r False (r (-> (MdSelect b) (MnCut base base MdEmpty n x)))))
+      (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+          prior (MnHistory base S R) miss (MnFree R n) call (MdCall (KsLookup S) d x a s t)
+        (let U (KsInsert S (d s x) (d s a)) (let F (MdNew R n x False)
+          (prior (MnHistory base U F) (fn prev (MnPrefix base S R) earlier (rows S R)
+            (pair (MnPrefix base U F) (rows U F)
+              (fn P MdInv z (P base MdEmpty) f (MnDefine P) g (MnTheorem P)
+                (f S R n d x a s t (prev P z f g) miss call))
+              (fn m MdName y MsWord c Prop b Prop row (F m y c b)
+                (row (-> (MdSelect b) (MnCut base U F m y))
+                  (fn old (R m y c b) selected (MdSelect b) P MdInv f (MnDefine P) g (MnTheorem P)
+                    (let resume (f S R n d x a s t)
+                      (let carry (fn h (P S R) (resume h miss call))
+                        (let split (earlier m y c b old selected P f g)
+                          (fn start (Pi B KsTable A MdNames e MsDecode u MsWord v MsWord
+                              l MsState j MsState k MsState ty KT
+                              (-> (MnPrefix base B A) (MnFree A m) (MmProp (KsLookup B) e v l j ty)
+                                (MdCall (KsLookup B) e u v j k)
+                                (P (KsInsert B (KsLiteral VEmpty) (e j v)) (MdNew A m y MdTrue))))
+                            (carry (split start)))))))
+                  (fn eq (Pi H MdNames (-> (H n x False (MdWrite False)) (H m y c b)))
+                    (eq (fn o MdName v MsWord l Prop i Prop (-> (MdSelect i) (MnCut base U F o v)))
+                      (fn bad (MdSelect (MdWrite False)) (MdSource False bad (MnCut base U F n x)))))))))))))
+      (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+          s MsState w MsState t MsState ty KT prior (MnHistory base S R) miss (MnFree R n)
+          prop (MmProp (KsLookup S) d a s w ty) call (MdCall (KsLookup S) d x a w t)
+        (let U (KsInsert S (KsLiteral VEmpty) (d w a)) (let F (MdNew R n seal MdTrue)
+          (prior (MnHistory base U F) (fn prev (MnPrefix base S R) earlier (rows S R)
+            (pair (MnPrefix base U F) (rows U F)
+              (fn P MdInv z (P base MdEmpty) f (MnDefine P) g (MnTheorem P)
+                (g S R n d x a seal s w t ty (prev P z f g) miss prop call))
+              (fn m MdName y MsWord c Prop b Prop row (F m y c b)
+                (row (-> (MdSelect b) (MnCut base U F m y))
+                  (fn old (R m y c b) selected (MdSelect b) P MdInv f (MnDefine P) g (MnTheorem P)
+                      start (Pi B KsTable A MdNames e MsDecode u MsWord v MsWord
+                          l MsState j MsState k MsState z KT
+                          (-> (MnPrefix base B A) (MnFree A m) (MmProp (KsLookup B) e v l j z)
+                            (MdCall (KsLookup B) e u v j k)
+                            (P (KsInsert B (KsLiteral VEmpty) (e j v)) (MdNew A m y MdTrue))))
+                    (g S R n d x a seal s w t ty (earlier m y c b old selected P f g start) miss prop call))
+                  (fn eq (Pi H MdNames (-> (H n seal MdTrue (MdWrite MdTrue)) (H m y c b)))
+                    (eq (fn o MdName v MsWord l Prop i Prop (-> (MdSelect i) (MnCut base U F o v)))
+                      (fn yes (MdSelect (MdWrite MdTrue)) P MdInv f (MnDefine P) g (MnTheorem P)
+                          start (Pi B KsTable A MdNames e MsDecode u MsWord v MsWord
+                              l MsState j MsState k MsState z KT
+                              (-> (MnPrefix base B A) (MnFree A n) (MmProp (KsLookup B) e v l j z)
+                                (MdCall (KsLookup B) e u v j k)
+                                (P (KsInsert B (KsLiteral VEmpty) (e j v)) (MdNew A n seal MdTrue))))
+                        (start S R d x a s w t ty prev miss prop call))))))))))))))))
+(thm MnProvenance
+  (Pi base KsTable T KsTable N MdNames n MdName x MsWord role Prop bit Prop
+    (-> (MnPrefix base T N) (MnScan N n x role bit MdTrue) (MdSelect bit) (MnCut base T N n x)))
+  (fn base KsTable T KsTable N MdNames n MdName x MsWord role Prop bit Prop
+      seq (MnPrefix base T N) scan (MnScan N n x role bit MdTrue) flag (MdSelect bit)
+    (right (MnPrefix base T N)
+      (Pi m MdName y MsWord a Prop b Prop (-> (N m y a b) (MdSelect b) (MnCut base T N m y)))
+      (MnTrace base T N seq) n x role bit (MnHit N n x role bit scan) flag)))

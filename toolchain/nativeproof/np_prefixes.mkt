@@ -1,0 +1,280 @@
+// The list subrange(s, 0, len(s)-1) without the last element of s. The
+// prelude clips a negative end to zero.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::set;
+use np_num::is_int;
+use np_num::lit;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::EQ;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MUL;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+
+const MAX_PREFIXES: usize = 32;
+const MAX_READS: usize = 48;
+const MAX_VISITS: usize = 16384;
+
+struct Prefixes {
+    lists: Table,
+    integers: Table,
+    // From a list to its prefix and back, by identity.
+    prefixes: Table,
+    bases: Table,
+    reads: Table,
+    observed: usize,
+    fresh: Vec<u64>,
+    facts: Vec<u64>,
+    left: usize,
+    // The size of the operands that a rule may still copy.
+    budget: usize,
+    failed: bool,
+}
+
+// The variables of integer lists.
+pub fn integer_lists(g: &Goal, t: &Terms) -> Table uses alloc {
+    let mut out = new_table();
+    for i in 0usize..np_goal::binder_count(&g) {
+        let of = g.binders[np_goal::BIND*i+1];
+        if kind(&t,of) == LIST_C { if kind(&t,arg(&t,of,0)) == INT_C { set(&mut out,g.binders[np_goal::BIND*i],1); } }
+    }
+    out
+}
+
+pub fn root(a: u64, t: &Terms) -> u64 {
+    let mut s = a;
+    while applies(&t,s,3) == F_UPDATE { s = arg(&t,s,1); }
+    s
+}
+
+fn scalar(p: &mut Prefixes, a: u64, t: &Terms) -> bool {
+    if p.budget == 0 { return false; }
+    p.budget -= 1;
+    let k = kind(&t,a);
+    if k == INT { return true; }
+    if k == VAR { return get(&p.integers,arg(&t,a,0)) != 0; }
+    if k == NEG { return scalar(&mut p,arg(&t,a,0),&t); }
+    if k == INFIX {
+        if arg(&t,a,0) > MUL { return false; }
+        let ok = scalar(&mut p,left(&t,a),&t);
+        if !ok { return false; }
+        return scalar(&mut p,right(&t,a),&t);
+    }
+    if applies(&t,a,1) != F_LEN { return false; }
+    let s = arg(&t,a,1);
+    kind(&t,s) == VAR && get(&p.lists,arg(&t,s,0)) != 0
+}
+
+// The prefix of a list term, or zero.
+fn prefix(p: &mut Prefixes, s: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.budget == 0 { return 0; }
+    p.budget -= 1;
+    if kind(&t,s) == VAR {
+        let id = arg(&t,s,0);
+        if get(&p.lists,id) == 0 { return 0; }
+        let known = get(&p.prefixes,id);
+        if known != 0 { return known; }
+        if p.fresh.len() >= MAX_PREFIXES { p.failed = true; return 0; }
+        let b = ob_term::binder(b"prefix",&mut t);
+        let q = var(b,&mut t);
+        push(&mut p.fresh,b);
+        set(&mut p.lists,b,1);
+        set(&mut p.prefixes,id,q);
+        set(&mut p.bases,b,id);
+        let size = seq_len(s,&mut t);
+        let part = seq_len(q,&mut t);
+        let zero = lit(0,&mut t);
+        let unit = lit(1,&mut t);
+        let x = eq(size,zero,&mut t);
+        let y = eq(part,zero,&mut t);
+        let empty = and(x,y,&mut t);
+        let some = lt(zero,size,&mut t);
+        let less = infix(SUB,size,unit,&mut t);
+        let z = eq(part,less,&mut t);
+        let shorter = and(some,z,&mut t);
+        let both = [empty,shorter];
+        let fact = ob_term::disj(&both,&mut t);
+        push(&mut p.facts,fact);
+        return q;
+    }
+    if np_context::integers(s,&t) {
+        let n = count(&t,s);
+        for i in 1usize..n { if !scalar(&mut p,arg(&t,s,i),&t) { return 0; } }
+        let mut xs: Vec<u64> = vec_new();
+        push(&mut xs,arg(&t,s,0));
+        for i in 1usize..n { if i+1 < n { push(&mut xs,arg(&t,s,i)); } }
+        return mk(LIST,&xs,&mut t);
+    }
+    if applies(&t,s,3) != F_UPDATE { return 0; }
+    // An update outside the prefix is the identity there. This includes the
+    // last element and a negative index.
+    let base = arg(&t,s,1);
+    let i = arg(&t,s,2);
+    let v = arg(&t,s,3);
+    if !scalar(&mut p,i,&t) { return 0; }
+    if !scalar(&mut p,v,&t) { return 0; }
+    let q = prefix(&mut p,base,&mut t);
+    if q == 0 { return 0; }
+    np_term::update(q,i,v,&mut t)
+}
+
+// Relate a read of a prefix to the reads of the lists it comes from.
+fn observe(p: &mut Prefixes, s: u64, index: u64, t: &mut Terms) -> bool uses alloc {
+    let r = root(s,&t);
+    if kind(&t,r) != VAR { return true; }
+    let mut q = arg(&t,r,0);
+    p.budget = 32;
+    if get(&p.bases,q) == 0 { return true; }
+    if !scalar(&mut p,index,&t) { return true; }
+    while get(&p.bases,q) != 0 {
+        let base = get(&p.bases,q);
+        let key = pair(q,index);
+        if get(&p.reads,key) != 0 { break; }
+        set(&mut p.reads,key,1);
+        p.observed += 1;
+        if p.observed > MAX_READS { p.failed = true; return false; }
+        let x = var(q,&mut t);
+        let y = var(base,&mut t);
+        let zero = lit(0,&mut t);
+        let size = seq_len(x,&mut t);
+        let low = le(zero,index,&mut t);
+        let high = lt(index,size,&mut t);
+        let inside = and(low,high,&mut t);
+        let cell = seq_get(x,index,&mut t);
+        let other = seq_get(y,index,&mut t);
+        let same = eq(cell,other,&mut t);
+        let fact = ob_term::imp(inside,same,&mut t);
+        push(&mut p.facts,fact);
+        q = base;
+    }
+    true
+}
+
+// An equality of a new prefix with its own update holds exactly when the
+// index is outside or the value is there already.
+fn own_update(p: &mut Prefixes, written: u64, other: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,written,3) != F_UPDATE { return 0; }
+    let q = arg(&t,written,1);
+    let i = arg(&t,written,2);
+    let v = arg(&t,written,3);
+    if kind(&t,q) != VAR { return 0; }
+    if get(&p.bases,arg(&t,q,0)) == 0 { return 0; }
+    p.budget = 32;
+    if !scalar(&mut p,i,&t) { return 0; }
+    p.budget = 32;
+    if !scalar(&mut p,v,&t) { return 0; }
+    if written == other { return ob_term::yes(&mut t); }
+    if q != other { return 0; }
+    if !observe(&mut p,q,i,&mut t) { return 0; }
+    let zero = lit(0,&mut t);
+    let below = lt(i,zero,&mut t);
+    let size = seq_len(q,&mut t);
+    let above = le(size,i,&mut t);
+    let cell = seq_get(q,i,&mut t);
+    let there = eq(cell,v,&mut t);
+    let parts = [below,above,there];
+    ob_term::disj(&parts,&mut t)
+}
+
+fn drops_last(a: u64, t: &Terms) -> bool {
+    if applies(&t,a,3) != F_SUBRANGE { return false; }
+    if !is_int(&t,arg(&t,a,2),0) { return false; }
+    let end = arg(&t,a,3);
+    if !is_op(&t,end,SUB) { return false; }
+    if !is_int(&t,right(&t,end),1) || applies(&t,left(&t,end),1) != F_LEN { return false; }
+    // An update keeps the length.
+    root(arg(&t,a,1),&t) == root(arg(&t,left(&t,end),1),&t)
+}
+
+fn rewrite(p: &mut Prefixes, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if p.left == 0 || depth > 128 { p.failed = true; return 0; }
+    p.left -= 1;
+    let k = kind(&t,a);
+    // Nothing crosses a local binder.
+    if k != APP && k != LIST && k != INFIX && k != NEG && k != NOT && k != BNOT { return a; }
+    let mut xs = operands(&t,a);
+    let from = if k == NEG || k == NOT || k == BNOT { 0usize } else { 1usize };
+    for i in from..xs.len() {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if drops_last(b,&t) {
+        p.budget = 32;
+        let q = prefix(&mut p,xs[1],&mut t);
+        if p.failed { return 0; }
+        return if q != 0 { q } else { b };
+    }
+    if applies(&t,b,2) == F_GET { if !observe(&mut p,xs[1],xs[2],&mut t) { return 0; } }
+    if !is_op(&t,b,EQ) { return b; }
+    let x = own_update(&mut p,xs[1],xs[2],&mut t);
+    if p.failed { return 0; }
+    if x != 0 { return x; }
+    let y = own_update(&mut p,xs[2],xs[1],&mut t);
+    if p.failed { return 0; }
+    if y != 0 { y } else { b }
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: sequence prefixes",&mut t) }
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let lists = integer_lists(&g,&t);
+    let integers = outer_of(&g,&t,INT_C);
+    let a = new_table();
+    let b = new_table();
+    let c = new_table();
+    let mut p = Prefixes { lists: lists, integers: integers, prefixes: a, bases: b, reads: c, observed: 0, fresh: vec_new(), facts: vec_new(), left: MAX_VISITS, budget: 0, failed: false };
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return limit(&mut g,&mut t); }
+        g.hyps[i] = x;
+    }
+    let x = rewrite(&mut p,g.claim,0,&mut t);
+    if x == 0 { return limit(&mut g,&mut t); }
+    g.claim = x;
+    append(&mut g.hyps,&p.facts);
+    let element = ob_term::leaf(INT_C,&mut t);
+    let of = ob_term::mk1(LIST_C,element,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],of,PLAIN); }
+    true
+}

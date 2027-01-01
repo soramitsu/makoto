@@ -2,8 +2,9 @@
 
 Work package X2 (rows 5 and 7 of `kotowari/06-bootstrap.md` §4). Owned paths:
 `examples/divrem/**`, `examples/ledger/**`, `crates/kamotsu/tests/{divrem,ledger}.rs`, this
-file. Tools built into `target/X2` (`RUSTC_WRAPPER= CARGO_TARGET_DIR=target/X2 cargo build
--p kamotsu -p makotoc --offline`, rebuilt once with `sha2` optimised, see F5); every command
+file. Tools built into `target/X2` (at the time a debug build of the Rust packages `kamotsu`
+and `makotoc`, rebuilt once with `sha2` optimised, see F5; now
+`sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`); every command
 below was run from the package directory with `KAMOTSU_JOBS=2` or `1`. Nothing outside the
 owned paths was edited; nothing was committed.
 
@@ -126,10 +127,9 @@ no scripts. Not a defect; worth knowing when writing mutation fixtures for scrip
 locates the kernel re-digests the pinned Lean installation in an unoptimised (debug) build.
 Under this host load that dominated `build --release` and `verify`. Following the lead's tip,
 the tools were rebuilt at 20:21 with
-`RUSTC_WRAPPER= CARGO_TARGET_DIR=target/X2 cargo build -p kamotsu -p makotoc --offline
---config 'profile.dev.package.sha2.opt-level=3'` (no source changed; the build digest, hence
+`--config 'profile.dev.package.sha2.opt-level=3'` (no source changed; the build digest, hence
 the locks, unchanged — confirmed below) and the same `--config` was passed to the later
-`cargo test` runs. With it a locked `divrem` release took 1 min 48 s instead of 18 min and a
+the Rust test runs. With it a locked `divrem` release took 1 min 48 s instead of 18 min and a
 `verify` 33 s instead of 10–14 min.
 
 ## Commands and results
@@ -227,9 +227,10 @@ The test asserts both.
   `kamotsu test` fails with exactly the two contract violations above (no fault); release
   refused (`K0301`) with exactly the four open ids above; no release produced.
 
-Runs (`RUSTC_WRAPPER= CARGO_TARGET_DIR=target/X2 KAMOTSU_JOBS=1 cargo test -p kamotsu --test
-<p> --offline`, plus `--config 'profile.dev.package.sha2.opt-level=3'` for the optimised
-build):
+Runs of the Rust tests `divrem` and `ledger` (`KAMOTSU_JOBS=1`, plus
+`--config 'profile.dev.package.sha2.opt-level=3'` for the optimised build). Now
+`sh toolchain/package-tests/check.sh target/toolchain/makoto-seed example-divrem example-ledger`
+checks the same:
 
 | Run | Build | Evidence cache | Result |
 | --- | --- | --- | --- |

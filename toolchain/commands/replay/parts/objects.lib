@@ -1,0 +1,65 @@
+# Shared by the parts, which read it after ../commands/tests/lib.sh. They write
+# packages, locks, indexes and bundles by hand. check.sh refuses a part that has
+# a function with the name of one in this file or in lib.sh.
+# shellcheck shell=sh
+if [ "${replay:-}" != part ]; then echo "$0: check.sh runs the parts" >&2; exit 2; fi
+R=1111111111111111111111111111111111111111
+S=2222222222222222222222222222222222222222222222222222222222222222
+D=sha256:3333333333333333333333333333333333333333333333333333333333333333
+
+# Record the digest of every file below the paths.
+files() {
+    step=$((step+1))
+    find "$@" -type f | LC_ALL=C sort | while IFS= read -r path; do printf '%s  %s\n' "$(sha < "$path")" "$path"; done > "$log/$step.out"
+    printf 'tree %s %s\n' "$step" "digests of $*" >> "$log/index"
+}
+
+# Run with an argument that the index cannot hold. It shows ? for control and
+# other special characters.
+odd() {
+    run "$@"
+    sed "/^run $step /,\$d" "$log/index" > "$log/new"
+    printf 'run %s %s %s\n' "$step" "$status" "$(printf '%s' "$*" | LC_ALL=C tr -c ' -~' '?')" >> "$log/new"
+    mv "$log/new" "$log/index"
+}
+
+# The digest of the files of a source object.
+sealed() { # DIRECTORY
+    (cd "$1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r path; do
+        mode=100644
+        if [ -x "$path" ]; then mode=100755; fi
+        printf '%s %s\0' "$mode" "$path"
+        bytes "$(sha < "$path")"
+    done) | sha
+}
+
+pin() { printf '\n[packages.%s]\nurl = "https://github.com/o/%s"\nrevision = "%s"\nsha256 = "%s"\n' "$1" "$1" "$R" "$2"; }
+
+# pack EDGES REGISTRY PACKAGE...  A bundle b with the trees t/PACKAGE. The
+# first package is the root.
+pack() {
+    edges=$1
+    registry=$2
+    shift 2
+    rm -rf b
+    mkdir -p b/objects
+    {
+        printf 'format = %s\nroot = "%s"\n' "$(if [ -n "$registry" ]; then echo 2; else echo 1; fi)" "$1"
+        for name in $(printf '%s\n' "$@" | LC_ALL=C sort); do
+            sum=$(sealed "t/$name")
+            if [ ! -d "b/objects/$sum" ]; then cp -Rp "t/$name" "b/objects/$sum"; fi
+            pin "$name" "$sum"
+        done
+        printf '\n%s\n' "$edges"
+        if [ -n "$registry" ]; then printf '\n[registry]\nname = "m"\nindex_digest = "%s"\n%s\n' "$D" "$registry"; fi
+    } > b/Kamotsu.sources.lock
+}
+
+# library NAME MODULE [TEXT]  A tree t/NAME with more lines for its manifest.
+library() {
+    rm -rf "t/$1"
+    mkdir -p "t/$1/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2027"\n[toolchain]\nmakoto = "0.1.0"\n[library]\nmodules = ["%s"]\n%s' \
+        "$1" "$2" "${3:-}" > "t/$1/Kamotsu.toml"
+    printf 'pub fn one() -> u32 {\n    1\n}\n' > "t/$1/src/$2.mkt"
+}

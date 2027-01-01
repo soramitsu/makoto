@@ -4,8 +4,9 @@ The [demo](src/main.mkt) sets `colour` to `red`, replaces it with `green`,
 deletes it and undoes the deletion. From the repository root, run
 
 ```sh
-cargo build --locked --release -p kamotsu
-target/release/kamotsu --package examples/0.2/kvstore run
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+target/makoto/bin/kamotsu --package examples/0.2/kvstore run
 ```
 
 On a successful run the program prints
@@ -24,7 +25,7 @@ undo. It stops with status 1 at the first error or unexpected result.
 To reproduce a failed read just after deletion, run
 
 ```sh
-target/release/kamotsu --package examples/0.2/kvstore run --alloc-fail-at 21
+target/makoto/bin/kamotsu --package examples/0.2/kvstore run --alloc-fail-at 21
 ```
 
 This prints `green` and then `out of memory`. The demo exits with status 1
@@ -68,12 +69,8 @@ should remove the key. If allocating a copy of `red` fails, the store
 must still hold `green` and the next undo must retry the same change.
 
 Checking the colour after one call misses a bug that clears the entire
-stack. The [regression test](../../../crates/kamotsu/tests/services_acceptance.rs)
-introduces that bug separately on the success and error paths. Run it with
-
-```sh
-cargo test --locked -p kamotsu --test services_acceptance kvstore_undo_distinguishes
-```
+stack. The [history check](../../../toolchain/package-tests/service-store-history.sh)
+introduces that bug separately on the success and error paths.
 
 ## Check the failure paths
 
@@ -81,9 +78,9 @@ Run the tests, then repeat them with the first allocation forced to fail.
 The counter starts at one and resets for each test and example.
 
 ```sh
-target/release/kamotsu --package examples/0.2/kvstore test
-target/release/kamotsu --package examples/0.2/kvstore test --alloc-fail-at 1
-cargo test --release --locked -p kamotsu --test services_acceptance -- --ignored --exact kvstore_survives_every_allocation_failure
+target/makoto/bin/kamotsu --package examples/0.2/kvstore test
+target/makoto/bin/kamotsu --package examples/0.2/kvstore test --alloc-fail-at 1
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-store-faults
 ```
 
 In the first run, look for `result differs` under `kvstore::@example12`.
@@ -100,7 +97,7 @@ the status, the exact output and where execution stops at each of its
 release C with a test allocator.
 
 ```sh
-cargo test --locked -p kamotsu --test services_acceptance kvstore_demo_
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-store-demo
 ```
 
 The [release rehearsal](../../../docs/native-proof-tasks.md#lookup-and-undo-in-the-linked-store)

@@ -29,7 +29,7 @@ median paired elapsed time ratio (Makoto/Rust) and Makoto wins out of
 120. A pass requires a ratio below one and more than 60 wins. Each
 pair processes one million synthetic rows. The last two rows carry the
 balances between batches. The other seven start each batch independently.
-All rows use the same [deferred Rust control](delta.rs.in). The adaptive
+All rows use the same deferred Rust control. The adaptive
 algorithm is specific to the Makoto candidate. These are comparisons
 of implementations.
 
@@ -84,7 +84,7 @@ The [archive reader](adaptive_checks.py) checks input and object digests,
 the linked batch and Rust loop, adapter and 16 timing calls, the raw clocks
 and the exact reference totals. The Rust links differ only at eight call
 offsets to the same slice failure routine. All 27 timing blocks must be
-distinct. The [stack reader](../../../../formal/native/reconciliation/arm.py)
+distinct. The [stack reader](../../../../formal/native/reconciliation/timed_closure/README.md)
 pins the complete adaptive routines for the caller's stack requirement.
 The private bounds are 672 and 560 bytes. Changing one bit in each
 instruction rejected 1,083 and 1,001 variants. The stack bounds do not
@@ -96,18 +96,15 @@ Core through C to these two machine-code loops remains open.
 Use a fresh directory for each generated package and check. Set `study`
 to the `niuepay-range-checks` evidence directory, `tools` to the matching
 trusted compiler pair and `work` to an empty directory. The replay reads
-files as data and executes no archived programs. Compiling the selector
-requires the matching Apple ARM64 compilers. The C input must match the
-measured digest.
+files as data and executes no archived programs. The driver's `selector`
+mode compiles the kernel again and checks the same 1,960 batches.
 
 ```sh
 b=crates/makoto-cgen/benchmarks/reconciliation
 python3.12 -OB "$b/adaptive.py" "$study/base" "$work/package"
 python3.12 -OB "$b/run.py" "$work/package" --tools "$tools" \
-  --samples 120 --thread-cpu --archive "$work/primary"
+  --samples 120 --references delta --out "$work/primary"
 python3.12 -OB "$b/adaptive_checks.py" "$study/adaptive-run" --replay "$study"
-python3.12 -OB "$b/adaptive_checks.py" "$study/adaptive-run" --selector "$work/original"
-python3.12 -OB "$b/adaptive_checks.py" "$study/adaptive-run" --selector "$work/guarded" \
-  --guarded-c "$study/faster-slices/kernel.c"
-cargo test --locked --offline -p makoto-cgen --lib emission_tests::window_guards
+sh "$b/driver/study.sh" --boundaries "$study/faster-slices/kernel.c" "$work/guarded"
+sh toolchain/check-tools.sh target/toolchain/makoto-seed cgen
 ```

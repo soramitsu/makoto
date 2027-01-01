@@ -1,0 +1,113 @@
+use ml_linalg::step_end;
+use ml_matrix_cells::strip_fits;
+use ml_pow::hypot;
+
+/// The columns that are turned at a time.
+const WIDTH: usize = 64;
+
+pub fn rotation(f: f64, g: f64) -> Rotation {
+    let r = hypot(f, g);
+    if r == 0.0 {
+        return Rotation { c: 1.0, s: 0.0, r: 0.0 };
+    }
+    Rotation { c: f / r, s: g / r, r: r }
+}
+
+pub fn place(lo: usize, hi: usize, i: usize, forward: bool) -> usize {
+    if forward { lo + i } else { hi - i }
+}
+
+pub fn between(lo: usize, hi: usize, i: usize, forward: bool) -> usize {
+    if forward { lo + i } else { hi - i - 1 }
+}
+
+pub fn record(
+    at: usize,
+    row: usize,
+    c: f64,
+    s: f64,
+    rows: &mut [usize],
+    cosines: &mut [f64],
+    sines: &mut [f64],
+) {
+    if at < rows.len() && at < cosines.len() && at < sines.len() {
+        rows[at] = row;
+        cosines[at] = c;
+        sines[at] = s;
+    }
+}
+
+/// `x = c x + s y` and `y = c y - s x`.
+fn turn(x: &mut [f64], y: &mut [f64], c: f64, s: f64)
+    ensures x.len() == old(x).len()
+    ensures y.len() == old(y).len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for i in 0..n {
+        let a = x[i];
+        let b = y[i];
+        x[i] = c * a + s * b;
+        y[i] = c * b - s * a;
+    }
+}
+
+/// Turn the columns `lo` to `hi` of two rows that follow each other.
+fn turn_pair(z: &mut [f64], m: usize, n: usize, row: usize, lo: usize, hi: usize, c: f64, s: f64)
+    requires z.len() == m * n && row + 1 < m && lo <= hi && hi <= n
+    ensures z.len() == old(z).len()
+{
+    let next = row + 1;
+    proof {
+        strip_fits(row as int, next as int, n as int, lo as int, hi as int);
+        strip_fits(next as int, m as int, n as int, lo as int, hi as int);
+    }
+    turn(&mut z[row * n + lo..row * n + hi], &mut z[next * n + lo..next * n + hi], c, s);
+}
+
+fn turn_strip(
+    z: &mut [f64],
+    m: usize,
+    n: usize,
+    lo: usize,
+    hi: usize,
+    rows: &[usize],
+    cosines: &[f64],
+    sines: &[f64],
+)
+    requires z.len() == m * n && lo <= hi && hi <= n
+    requires rows.len() == cosines.len() && rows.len() == sines.len()
+    ensures z.len() == old(z).len()
+{
+    for k in 0..rows.len() {
+        let row = rows[k];
+        if row < m && m - row > 1 {
+            turn_pair(&mut z, m, n, row, lo, hi, cosines[k], sines[k]);
+        }
+    }
+}
+
+pub fn turn_rows(
+    z: &mut [f64],
+    m: usize,
+    n: usize,
+    rows: &[usize],
+    cosines: &[f64],
+    sines: &[f64],
+    count: usize,
+) {
+    if count > rows.len() || count > cosines.len() || count > sines.len() {
+        return;
+    }
+    let mut lo: usize = 0;
+    while lo < n
+        invariant lo <= n
+        decreases n - lo
+    {
+        let hi = step_end(lo, WIDTH, n);
+        turn_strip(&mut z, m, n, lo, hi, &rows[0..count], &cosines[0..count], &sines[0..count]);
+        lo = hi;
+    }
+}

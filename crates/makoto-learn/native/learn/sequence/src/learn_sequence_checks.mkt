@@ -1,0 +1,126 @@
+use learn_failure::refuse;
+use learn_feature_graph::MAX_CHANNELS;
+use learn_graph_layer::MAX_HOPS;
+use learn_hidden_readout::{MAX_OUTPUTS, MAX_WIDTH};
+use learn_sequence_decoder::MAX_ROWS;
+use learn_sequence_encoder::forest;
+
+fn rows_fit(rows: &[Vec<u8>], channels: usize) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].len() != channels {
+            return false;
+        }
+    }
+    true
+}
+
+fn labels_fit(labels: &[Vec<Vec<u8>>], channels: usize, streaming: bool) -> bool {
+    for i in 0..labels.len() {
+        if !streaming && labels[i].len() > MAX_ROWS {
+            return false;
+        }
+        if !rows_fit(&labels[i], channels) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check_labels(
+    labels: &[Vec<Vec<u8>>],
+    count: usize,
+    width: usize,
+    channels: usize,
+    streaming: bool,
+) -> Result<(), Failure> {
+    let ranges: bool = width > 0 && width <= MAX_WIDTH && channels > 0 && channels <= MAX_OUTPUTS;
+    if ranges && labels.len() == count {
+        if labels_fit(&labels, channels, streaming) {
+            return Ok(());
+        }
+    }
+    if streaming {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected 1..=4 hidden channels and one sequence of rows with 1..=8 bytes per row for each input",
+            ),
+        );
+    }
+    Err(
+        refuse(
+            Error::Domain,
+            "expected 1..=4 hidden channels and one sequence of 0..=255 rows with 1..=8 bytes per row for each input",
+        ),
+    )
+}
+
+fn graphs_fit(graphs: &[Graph], node_width: usize, edge_width: usize) -> bool {
+    let mut total: usize = 0;
+    for i in 0..graphs.len() {
+        if !graphs[i].valid(node_width, edge_width) {
+            return false;
+        }
+        total = total +% graphs[i].nodes.len() +% graphs[i].edges.len();
+    }
+    total <= 262144
+}
+
+pub fn check_graphs(
+    graphs: &[Graph],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+) -> Result<(), Failure> {
+    let widths: bool = node_width > 0 && node_width <= MAX_CHANNELS && edge_width <= MAX_CHANNELS;
+    let counts: bool = graphs.len() > 0 && graphs.len() <= 4096;
+    if widths && counts && max_hops > 0 && max_hops <= MAX_HOPS {
+        if graphs_fit(&graphs, node_width, edge_width) {
+            return Ok(());
+        }
+    }
+    Err(
+        refuse(
+            Error::Domain,
+            "expected 1..=8 hops and 1..=4096 valid graphs with at most 262144 total vertices and edges",
+        ),
+    )
+}
+
+pub fn check_trees(nodes: &[Node], roots: &[usize], width: usize) -> Result<Trees, Failure> {
+    if nodes.len() == 0 {
+        return Err(refuse(Error::Domain, "empty forest"));
+    }
+    let fields: usize = nodes[0].payload.len();
+    let links: usize = nodes[0].children.len();
+    if fields == 0 || fields > 16 || links == 0 || links > 2 || nodes.len() > 65536 {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected a postorder forest with 1..=65536 nodes, 1..=16 payloads, one or two child slots and one root per tree",
+            ),
+        );
+    }
+    let checked = forest(&nodes, &roots, fields, links, width)?;
+    bundled(checked, fields, links)
+}
+
+/// The dimensions with a forest, or the refusal of one that is malformed.
+fn bundled(checked: Option<Forest>, fields: usize, links: usize) -> Result<Trees, Failure>
+    uses alloc
+    requires 0 < links && links <= 2 && 0 < fields && fields <= 16
+    ensures match result {
+        Ok(t) => 0 < t.links && t.links <= 2 && 0 < t.fields && t.fields <= 16,
+        Err(_) => true,
+    }
+{
+    match checked {
+        Some(f) => Ok(Trees { forest: f, fields: fields, links: links }),
+        None => Err(
+            refuse(
+                Error::Domain,
+                "expected consecutive trees with postorder child indices and one root per tree",
+            ),
+        ),
+    }
+}

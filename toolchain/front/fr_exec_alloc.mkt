@@ -1,0 +1,201 @@
+// Whether a function returns Ok whenever every reservation succeeds
+// (`#[err_only_on_alloc_failure]`). A sufficient condition on validated Core:
+// normal returns are followed under the assumption that each reservation of a
+// vector that is reached succeeds, also in the callees. A reservation may also
+// fail at a size limit, before the allocator is called.
+//
+// What is known of each local is one cell. Of an Ok only the outer variant is
+// known, because its payload may be an Err.
+use fr_core::at;
+use fr_core::content;
+use fr_core::item;
+use fr_core::size;
+use fr_core::variant;
+use fr_state::Env;
+use fr_state::tag;
+
+const UNKNOWN: u8 = 0;
+const NO: u8 = 1;
+const YES: u8 = 2;
+const OK: u8 = 3;
+
+// How a block ends.
+const FALLS: usize = 0; // control reaches its end
+const RETURNED: usize = 1; // every path returned Ok
+const UNPROVED: usize = 2;
+
+const BUDGET: usize = 1000000;
+const DEPTH: usize = 64;
+
+// `proved` has one cell for each function: 0 not looked at, 1 no, 2 yes.
+struct State { proved: Vec<u8>, budget: usize }
+
+fn unknown(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    assert ok;
+    let mut i = 0usize;
+    while i < n { vec_push(&mut out, UNKNOWN); i += 1; }
+    out
+}
+fn copy_of(facts: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, &facts);
+    out
+}
+fn put_facts(dst: &mut [u8], src: &[u8]) requires dst.len() == src.len() {
+    let mut i = 0usize;
+    while i < src.len() { dst[i] = src[i]; i += 1; }
+}
+fn meet(dst: &mut [u8], src: &[u8]) requires dst.len() == src.len() {
+    let mut i = 0usize;
+    while i < src.len() { if dst[i] != src[i] { dst[i] = UNKNOWN; } i += 1; }
+}
+
+fn operand(e: &Env, facts: &[u8], o: u64) -> u8 {
+    if variant(&e, o) != core_ids::OPERAND_CONST { return facts[content(&e, o) as usize]; }
+    let v = content(&e, o);
+    if variant(&e, v) != core_ids::CONSTVAL_BOOL { return UNKNOWN; }
+    if content(&e, v) != 0 { YES } else { NO }
+}
+// A Result instance, by its Core definition.
+fn is_result(e: &Env, id: u64) -> bool {
+    let def = item(&e, at(&e, e.img.root, core_ids::PROGRAM_TYPES), id as usize);
+    if variant(&e, def) != core_ids::TYPEDEF_ENUM { return false; }
+    let d = content(&e, def);
+    let names = at(&e, d, core_ids::ENUMDEF_VARIANTS);
+    at(&e, d, core_ids::ENUMDEF_ORIGIN) == core_ids::TYPEORIGIN_INSTANCE + 1 && size(&e, names) == 2
+        && image::is_text(&e.img, item(&e, names, 0), b"Ok") && image::is_text(&e.img, item(&e, names, 1), b"Err")
+}
+
+fn function(e: &Env, s: &mut State, id: u64, depth: usize) -> bool uses alloc {
+    let known = s.proved[id as usize];
+    if known != 0 { return known == 2; }
+    let f = item(&e, at(&e, e.img.root, core_ids::PROGRAM_FNS), id as usize);
+    let body = at(&e, f, core_ids::FUNC_BODY);
+    let ret = at(&e, f, core_ids::FUNC_RET);
+    let n = size(&e, at(&e, f, core_ids::FUNC_LOCALS));
+    if body == 0 || at(&e, f, core_ids::FUNC_PARTIAL) != 0 || tag(&e, ret) != core_ids::TY_ENUM { return false; }
+    if !is_result(&e, fr_state::part(&e, ret)) || n > s.budget { return false; }
+    // A recursive call proves nothing. Summaries hold for all arguments.
+    s.proved[id as usize] = 1;
+    let mut facts = unknown(n);
+    if block(&e, &mut s, body - 1, &mut facts, depth) != RETURNED { return false; }
+    s.proved[id as usize] = 2;
+    true
+}
+
+// Follow a block. When it falls through, `facts` is what holds at its end.
+fn block(e: &Env, s: &mut State, body: u64, facts: &mut [u8], depth: usize) -> usize uses alloc {
+    if depth > DEPTH { return UNPROVED; }
+    // This bounds the walk and the cost of copying and joining the facts.
+    let cost = size(&e, body) + facts.len() + 1;
+    if cost > s.budget { return UNPROVED; }
+    s.budget -= cost;
+    let mut i = 0usize;
+    while i < size(&e, body) {
+        let kind = at(&e, item(&e, body, i), core_ids::STMT_KIND);
+        let r = statement(&e, &mut s, variant(&e, kind), content(&e, kind), &mut facts, depth);
+        if r != FALLS { return r; }
+        i += 1;
+    }
+    FALLS
+}
+fn value(e: &Env, facts: &[u8], rv: u64) -> u8 {
+    let k = variant(&e, rv);
+    let x = content(&e, rv);
+    if k == core_ids::RVALUE_USE { return operand(&e, &facts, x); }
+    if k == core_ids::RVALUE_UNARY && at(&e, x, core_ids::RVUNARY_OP) == core_ids::UNOP_NOT {
+        let given = operand(&e, &facts, at(&e, x, core_ids::RVUNARY_ARG));
+        if given == YES { return NO; }
+        if given == NO { return YES; }
+        return UNKNOWN;
+    }
+    if k == core_ids::RVALUE_VARIANT && at(&e, x, core_ids::RVVARIANT_INDEX) == 0 && is_result(&e, at(&e, x, core_ids::RVVARIANT_TY)) { return OK; }
+    UNKNOWN
+}
+fn statement(e: &Env, s: &mut State, k: u64, x: u64, facts: &mut [u8], depth: usize) -> usize uses alloc {
+    if k == core_ids::STMTKIND_GHOST || k == core_ids::STMTKIND_VARIANTCHECK || k == core_ids::STMTKIND_BOUNDSCHECK || k == core_ids::STMTKIND_RANGECHECK { return FALLS; }
+    if k == core_ids::STMTKIND_LET {
+        let found = value(&e, &facts, at(&e, x, core_ids::STMTLET_RV));
+        facts[at(&e, x, core_ids::STMTLET_DST) as usize] = found;
+        return FALLS;
+    }
+    if k == core_ids::STMTKIND_CALL { call(&e, &mut s, x, &mut facts, depth); return FALLS; }
+    if k == core_ids::STMTKIND_ASSIGN || k == core_ids::STMTKIND_DROP {
+        let target = at(&e, x, if k == core_ids::STMTKIND_DROP { core_ids::STMTDROP_PLACE } else { core_ids::STMTASSIGN_PLACE });
+        facts[fr_core::root(&e, target) as usize] = UNKNOWN;
+        return FALLS;
+    }
+    if k == core_ids::STMTKIND_IF {
+        let cond = operand(&e, &facts, at(&e, x, core_ids::STMTIF_COND));
+        let yes = at(&e, x, core_ids::STMTIF_THEN_BLOCK);
+        let no = at(&e, x, core_ids::STMTIF_ELSE_BLOCK);
+        if cond == YES { return block(&e, &mut s, yes, &mut facts, depth + 1); }
+        if cond == NO { return block(&e, &mut s, no, &mut facts, depth + 1); }
+        let mut left = copy_of(&facts);
+        let one = block(&e, &mut s, yes, &mut left, depth + 1);
+        if one == UNPROVED { return one; }
+        let two = block(&e, &mut s, no, &mut facts, depth + 1);
+        if two == UNPROVED || one == RETURNED { return two; }
+        if two == FALLS { meet(&mut facts, &left); } else { put_facts(&mut facts, &left); }
+        return FALLS;
+    }
+    if k == core_ids::STMTKIND_SWITCH { return switch(&e, &mut s, x, &mut facts, depth); }
+    if k == core_ids::STMTKIND_RETURN {
+        let o = at(&e, x, core_ids::STMTRETURN_VALUE);
+        if o != 0 && operand(&e, &facts, o - 1) == OK { return RETURNED; }
+    }
+    UNPROVED
+}
+fn call(e: &Env, s: &mut State, x: u64, facts: &mut [u8], depth: usize) uses alloc {
+    let args = at(&e, x, core_ids::STMTCALL_ARGS);
+    let mut i = 0usize;
+    while i < size(&e, args) {
+        let a = item(&e, args, i);
+        if variant(&e, a) == core_ids::ARG_MUT { facts[fr_core::root(&e, content(&e, a)) as usize] = UNKNOWN; }
+        i += 1;
+    }
+    let dst = at(&e, x, core_ids::STMTCALL_DST);
+    if dst == 0 { return; }
+    let id = content(&e, at(&e, x, core_ids::STMTCALL_CALLEE));
+    let made = at(&e, item(&e, at(&e, e.img.root, core_ids::PROGRAM_FNS), id as usize), core_ids::FUNC_INTRINSIC);
+    let mut found = UNKNOWN;
+    if made == 0 { if function(&e, &mut s, id, depth + 1) { found = OK; } }
+    else if variant(&e, made - 1) == core_ids::INTRINSIC_HEAP && content(&e, made - 1) == core_ids::HEAPOP_VECTRYRESERVE { found = YES; }
+    facts[(dst - 1) as usize] = found;
+}
+fn switch(e: &Env, s: &mut State, x: u64, facts: &mut [u8], depth: usize) -> usize uses alloc {
+    let known = operand(&e, &facts, at(&e, x, core_ids::STMTSWITCH_SCRUTINEE)) == OK;
+    let arms = at(&e, x, core_ids::STMTSWITCH_ARMS);
+    let start = copy_of(&facts);
+    let mut any = false;
+    let mut i = 0usize;
+    while i < size(&e, arms) {
+        let arm = item(&e, arms, i);
+        let pattern = at(&e, arm, core_ids::SWITCHARM_PATTERN);
+        let k = variant(&e, pattern);
+        let y = content(&e, pattern);
+        i += 1;
+        // An Ok does not take the error exit of `?`.
+        if known && ((k == core_ids::PATTERN_BIND && at(&e, y, core_ids::PATTERNBIND_VARIANT) == 1) || (k == core_ids::PATTERN_VARIANT && y == 1)) { continue; }
+        let mut own = copy_of(&start);
+        if k == core_ids::PATTERN_SOME && y != 0 { own[(y - 1) as usize] = UNKNOWN; }
+        if k == core_ids::PATTERN_BIND {
+            let binds = at(&e, y, core_ids::PATTERNBIND_BINDS);
+            let mut j = 0usize;
+            while j < size(&e, binds) { let l = item(&e, binds, j); if l != 0 { own[(l - 1) as usize] = UNKNOWN; } j += 1; }
+        }
+        let r = block(&e, &mut s, at(&e, arm, core_ids::SWITCHARM_BODY), &mut own, depth + 1);
+        if r == UNPROVED { return r; }
+        if r == RETURNED { continue; }
+        if any { meet(&mut facts, &own); } else { put_facts(&mut facts, &own); any = true; }
+    }
+    if any { FALLS } else { RETURNED }
+}
+
+pub fn always_ok(e: &mut Env, f: u64) -> bool uses alloc {
+    let n = size(&e, at(&e, e.img.root, core_ids::PROGRAM_FNS));
+    let mut s = State { proved: unknown(n), budget: BUDGET };
+    function(&e, &mut s, f, 0)
+}

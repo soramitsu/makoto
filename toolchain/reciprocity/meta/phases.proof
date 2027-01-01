@@ -1,0 +1,457 @@
+; cert=true. The source reader projects the post-declaration guard to
+; MtGate and the final zero tests to MtExit. The two counters below
+; retain theorem positivity and the exact ordinal of the next request.
+; A successful declaration raises the check counter iff it is a query.
+(thm MtEarly
+  (And (Not (MtGate MjLibrary MdTrue)) (Not (MtGate MjProof MdTrue)))
+  (pair (Not (MtGate MjLibrary MdTrue)) (Not (MtGate MjProof MdTrue))
+    (fn g (MtGate MjLibrary MdTrue) (mpr False MdTrue g (fn e False e)))
+    (fn g (MtGate MjProof MdTrue) (mpr False MdTrue g (fn e False e)))))
+(thm MtLate
+  (Not (MtGate MjRequest False))
+  (fn g (MtGate MjRequest False) (mp MdTrue False g (fn e False e))))
+(thm MtNonempty
+  (Pi p Prop q Prop (-> (MtExit p q) (And p q)))
+  (fn p Prop q Prop ok (MtExit p q) ok))
+
+; Keep duplicate requests distinct, even if every field except the
+; ordinal coincides. An entry retains the decoder and its query state.
+(type MtLog (-> BiI MdName Prop MsDecode MsWord MsWord MsState MsState Prop))
+(def MtNil MtLog
+  (fn i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState False))
+(def MtAdd (-> MtLog BiI MdName Prop MsDecode MsWord MsWord MsState MsState MtLog)
+  (fn Q MtLog i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      j BiI m MdName r Prop e MsDecode y MsWord b MsWord v MsState u MsState
+    (Or (Q j m r e y b v u)
+        (Pi R MtLog (-> (R i n role d x a w t) (R j m r e y b v u))))))
+(def MtAt (-> MtLog BiI Prop)
+  (fn Q MtLog i BiI (Pi p Prop (-> (Pi n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (Q i n r d x a w t) p)) p))))
+(def MtRange (-> MtLog BiI Prop)
+  (fn Q MtLog count BiI (Pi i BiI (Iff (MtAt Q i) (BiLt i count)))))
+(def MtAll (-> KsTable MdNames MtLog Prop)
+  (fn T KsTable N MdNames Q MtLog
+    (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      (-> (Q i n role d x a w t) (MdRequest T N n role d x a w t)))))
+(thm MtFirst
+  (-> BiSep (MtRange MtNil BiZ))
+  (fn sep BiSep i BiI
+    (pair (-> (MtAt MtNil i) (BiLt i BiZ)) (-> (BiLt i BiZ) (MtAt MtNil i))
+      (fn row (MtAt MtNil i) (row (BiLt i BiZ)
+        (fn n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState e False
+          (e (BiLt i BiZ)))))
+      (fn lt (BiLt i BiZ)
+        (BiPredStep i BiZ lt (MtAt MtNil i)
+          (fn k BiI le (BiLe i k) eq (BiEq BiZ (BiS k))
+            (sep k (BiSym BiZ (BiS k) eq) (MtAt MtNil i))))))))
+(thm MtSplit
+  (Pi i BiI j BiI (-> (BiLe i j) (Or (BiEq i j) (BiLt i j))))
+  (fn i BiI j BiI le (BiLe i j)
+    (le (fn k BiI (Or (BiEq i k) (BiLt i k))) (inl (BiEq i i) (BiLt i i) (BiRefl i))
+      (fn k BiI prev (Or (BiEq i k) (BiLt i k))
+        (inr (BiEq i (BiS k)) (BiLt i (BiS k))
+          (prev (BiLt i (BiS k))
+            (fn eq (BiEq i k) (eq (fn u BiI (BiLt i (BiS u))) (BiSelf (BiS i))))
+            (fn lt (BiLt i k) (BiNext (BiS i) k lt))))))))
+(thm MtAppend
+  (-> BiInj (Pi Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (MtRange Q i) (MtRange (MtAdd Q i n r d x a w t) (BiS i)))))
+  (fn inj BiInj Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      ok (MtRange Q i) j BiI
+    (let L (MtAdd Q i n r d x a w t) (let Bound (BiLt j (BiS i))
+    (pair (-> (MtAt L j) Bound) (-> Bound (MtAt L j))
+      (fn row (MtAt L j)
+        (row Bound (fn m MdName h Prop e MsDecode y MsWord b MsWord v MsState u MsState
+            entry (L j m h e y b v u)
+          (entry Bound
+            (fn old (Q j m h e y b v u)
+              (BiNext (BiS j) i
+                (mp (MtAt Q j) (BiLt j i) (ok j)
+                  (fn p Prop k (Pi z MdName f Prop g MsDecode c MsWord l MsWord s MsState o MsState
+                    (-> (Q j z f g c l s o) p)) (k m h e y b v u old)))))
+            (fn eq (Pi R MtLog (-> (R i n r d x a w t) (R j m h e y b v u)))
+              (eq (fn k BiI z MdName f Prop g MsDecode c MsWord l MsWord s MsState o MsState
+                  (BiLt k (BiS i))) (BiSelf (BiS i))))))))
+      (fn bound Bound p Prop use (Pi m MdName h Prop e MsDecode y MsWord b MsWord v MsState u MsState
+            (-> (L j m h e y b v u) p))
+        (MtSplit j i (BiDown inj j i bound) p
+          (fn eq (BiEq j i)
+            (use n r d x a w t
+              (inr (Q j n r d x a w t)
+                (Pi R MtLog (-> (R i n r d x a w t) (R j n r d x a w t)))
+                (fn R MtLog (BiSym j i eq (fn k BiI (R k n r d x a w t)))))))
+          (fn lt (BiLt j i)
+            (mpr (MtAt Q j) (BiLt j i) (ok j) lt p
+              (fn m MdName h Prop e MsDecode y MsWord b MsWord v MsState u MsState old (Q j m h e y b v u)
+                (use m h e y b v u
+                  (inl (Q j m h e y b v u)
+                    (Pi R MtLog (-> (R i n r d x a w t) (R j m h e y b v u))) old))))))))))))
+
+; A segment is the least closure of its incoming states under the
+; three successful declaration paths. Every transition is guarded,
+; including a declaration attempted in the goals section. MtStage
+; does not bake in which forms are allowed in which segment.
+(type MtInv (-> KsTable MdNames Prop BiI MtLog Prop))
+(def MtDef (-> MtInv Prop)
+  (fn P MtInv (Pi p Prop i BiI Q MtLog (MnDefine (fn T KsTable N MdNames (P T N p i Q))))))
+(def MtSeal (-> MtInv Prop)
+  (fn P MtInv (Pi T KsTable N MdNames p Prop i BiI Q MtLog n MdName d MsDecode x MsWord a MsWord
+      seal MsWord s MsState w MsState t MsState ty KT
+    (-> (P T N p i Q) (MnFree N n) (MmProp (KsLookup T) d a s w ty)
+        (MdCall (KsLookup T) d x a w t)
+        (P (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n seal MdTrue) MdTrue i Q)))))
+(def MtAsk (-> MtInv Prop)
+  (fn P MtInv (Pi T KsTable N MdNames p Prop i BiI Q MtLog n MdName role Prop d MsDecode x MsWord
+      a MsWord w MsState t MsState bit Prop s MsState ty KT
+    (-> (P T N p i Q) (MnScan N n x role bit MdTrue) (MdSelect bit)
+        (MmProp (KsLookup T) d a s w ty) (MdCall (KsLookup T) d x a w t)
+        (P T N p (BiS i) (MtAdd Q i n role d x a w t))))))
+(def MtImplies (-> MtInv MtInv Prop)
+  (fn A MtInv B MtInv (Pi T KsTable N MdNames p Prop i BiI Q MtLog (-> (A T N p i Q) (B T N p i Q)))))
+(def MtStage (-> MjSlot MtInv MtInv)
+  (fn k MjSlot start MtInv T KsTable N MdNames p Prop i BiI Q MtLog
+    (Pi P MtInv (-> (MtImplies start P) (-> (MtGate k False) (MtDef P))
+       (-> (MtGate k False) (MtSeal P)) (-> (MtGate k MdTrue) (MtAsk P)) (P T N p i Q)))))
+(def MtInitial (-> KsTable MtInv)
+  (fn base KsTable T KsTable N MdNames p Prop i BiI Q MtLog
+    (Pi P MtInv (-> (P base MdEmpty False BiZ MtNil) (P T N p i Q)))))
+(def MtBefore (-> KsTable MtInv)
+  (fn base KsTable T KsTable N MdNames p Prop i BiI Q MtLog
+    (And (MnPrefix base T N) (Pi P (-> BiI MtLog Prop) (-> (P BiZ MtNil) (P i Q))))))
+(def MtReady (-> KsTable MtInv)
+  (fn base KsTable T KsTable N MdNames p Prop i BiI Q MtLog
+    (And (MdPrefix base T N) (And (MtRange Q i) (MtAll T N Q)))))
+(thm MtBegin
+  (Pi base KsTable (MtImplies (MtInitial base) (MtBefore base)))
+  (fn base KsTable T KsTable N MdNames p Prop i BiI Q MtLog init (MtInitial base T N p i Q)
+    (let zero (Pi P (-> BiI MtLog Prop) (-> (P BiZ MtNil) (P BiZ MtNil)))
+      (init (MtBefore base)
+        (pair (MnPrefix base base MdEmpty) zero
+          (fn P MdInv start (P base MdEmpty) def (MnDefine P) seal (MnTheorem P) start)
+          (fn P (-> BiI MtLog Prop) nil (P BiZ MtNil) nil))))))
+(thm MtDefinitions
+  (Pi base KsTable (MtDef (MtBefore base)))
+  (fn base KsTable p Prop i BiI Q MtLog T KsTable N MdNames n MdName d MsDecode
+      x MsWord a MsWord s MsState t MsState prior (MtBefore base T N p i Q)
+      free (MnFree N n) body (MdCall (KsLookup T) d x a s t)
+    (let zero (Pi P (-> BiI MtLog Prop) (-> (P BiZ MtNil) (P i Q)))
+    (let step (MnPrefix base (KsInsert T (d s x) (d s a)) (MdNew N n x False))
+      (pair step zero
+        (fn P MdInv start (P base MdEmpty) def (MnDefine P) seal (MnTheorem P)
+          (def T N n d x a s t (left (MnPrefix base T N) zero prior P start def seal) free body))
+        (right (MnPrefix base T N) zero prior))))))
+(thm MtTheorems
+  (Pi base KsTable (MtSeal (MtBefore base)))
+  (fn base KsTable T KsTable N MdNames p Prop i BiI Q MtLog n MdName d MsDecode
+      x MsWord a MsWord seal MsWord s MsState w MsState t MsState ty KT prior (MtBefore base T N p i Q)
+      free (MnFree N n) prop (MmProp (KsLookup T) d a s w ty) body (MdCall (KsLookup T) d x a w t)
+    (let zero (Pi P (-> BiI MtLog Prop) (-> (P BiZ MtNil) (P i Q)))
+    (let step (MnPrefix base (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n seal MdTrue))
+      (pair step zero
+        (fn P MdInv start (P base MdEmpty) def (MnDefine P) thm (MnTheorem P)
+          (thm T N n d x a seal s w t ty (left (MnPrefix base T N) zero prior P start def thm)
+            free prop body))
+        (right (MnPrefix base T N) zero prior))))))
+(thm MtPrefix
+  (Pi base KsTable k MjSlot A MtInv
+    (-> (Not (MtGate k MdTrue)) (MtImplies A (MtBefore base))
+        (MtImplies (MtStage k A) (MtBefore base))))
+  (fn base KsTable k MjSlot A MtInv exclude (Not (MtGate k MdTrue)) ok (MtImplies A (MtBefore base))
+      T KsTable N MdNames p Prop i BiI Q MtLog step (MtStage k A T N p i Q)
+    (step (MtBefore base) ok
+      (fn gate (MtGate k False) (MtDefinitions base))
+      (fn gate (MtGate k False) (MtTheorems base))
+      (fn gate (MtGate k MdTrue) (exclude gate (MtAsk (MtBefore base)))))))
+(def MtLibrary (-> KsTable MtInv)
+  (fn base KsTable (MtStage MjLibrary (MtInitial base))))
+(def MtEvidence (-> KsTable MtInv)
+  (fn base KsTable (MtStage MjProof (MtLibrary base))))
+(thm MtBoundary
+  (-> BiSep (Pi base KsTable (MtImplies (MtEvidence base) (MtReady base))))
+  (fn sep BiSep base KsTable T KsTable N MdNames p Prop i BiI Q MtLog seq (MtEvidence base T N p i Q)
+    (let first (Not (MtGate MjLibrary MdTrue)) (let second (Not (MtGate MjProof MdTrue))
+    (let start (MtPrefix base MjLibrary (MtInitial base) (left first second MtEarly) (MtBegin base))
+    (let end (MtPrefix base MjProof (MtLibrary base) (right first second MtEarly) start T N p i Q seq)
+      (end (MtReady base T N p i Q)
+        (fn prefix (MnPrefix base T N) zero (Pi P (-> BiI MtLog Prop) (-> (P BiZ MtNil) (P i Q)))
+          (pair (MdPrefix base T N) (And (MtRange Q i) (MtAll T N Q))
+            (MnDerive base T N prefix)
+            (zero (fn j BiI R MtLog (And (MtRange R j) (MtAll T N R)))
+              (pair (MtRange MtNil BiZ) (MtAll T N MtNil) (MtFirst sep)
+                (fn j BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState e False
+                  (e (MdRequest T N n r d x a w t))))))))))))))
+(thm MtAddValid
+  (Pi T KsTable N MdNames Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (MtAll T N Q) (MdRequest T N n r d x a w t) (MtAll T N (MtAdd Q i n r d x a w t))))
+  (fn T KsTable N MdNames Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      ok (MtAll T N Q) req (MdRequest T N n r d x a w t)
+      j BiI m MdName role Prop e MsDecode y MsWord b MsWord v MsState u MsState
+      found (MtAdd Q i n r d x a w t j m role e y b v u)
+    (found (MdRequest T N m role e y b v u) (ok j m role e y b v u)
+      (fn eq (Pi R MtLog (-> (R i n r d x a w t) (R j m role e y b v u)))
+        (eq (fn k BiI (MdRequest T N)) req)))))
+(thm MtQueries
+  (-> BiInj (Pi base KsTable (MtAsk (MtReady base))))
+  (fn inj BiInj base KsTable T KsTable N MdNames p Prop i BiI Q MtLog n MdName r Prop d MsDecode x MsWord
+      a MsWord w MsState t MsState bit Prop s MsState ty KT prior (MtReady base T N p i Q)
+      hit (MnScan N n x r bit MdTrue) flag (MdSelect bit) prop (MmProp (KsLookup T) d a s w ty)
+      call (MdCall (KsLookup T) d x a w t)
+    (let L (MtAdd Q i n r d x a w t) (let G (MtReady base T N p (BiS i) L)
+      (prior G (fn seq (MdPrefix base T N) facts (And (MtRange Q i) (MtAll T N Q))
+        (pair (MdPrefix base T N) (And (MtRange L (BiS i)) (MtAll T N L)) seq
+          (facts (And (MtRange L (BiS i)) (MtAll T N L))
+            (fn range (MtRange Q i) valid (MtAll T N Q)
+              (pair (MtRange L (BiS i)) (MtAll T N L)
+                (MtAppend inj Q i n r d x a w t range)
+                (MtAddValid T N Q i n r d x a w t valid
+                  (MnRequest T N n r d x a w t bit s ty hit flag prop call))))))))))))
+(def MtCert (-> KsTable KsTable MdNames BiI MtLog Prop)
+  (fn base KsTable T KsTable N MdNames count BiI Q MtLog
+    (Pi p Prop (-> (Pi proofs Prop
+      (-> (MtStage MjRequest (MtEvidence base) T N proofs count Q)
+          (MtExit proofs (BiLt BiZ count)) p)) p))))
+(def MtChecked (-> KsTable KsTable MdNames BiI MtLog Prop)
+  (fn base KsTable T KsTable N MdNames count BiI Q MtLog
+    (And (MtAt Q BiZ) (And (MdPrefix base T N) (And (MtRange Q count) (MtAll T N Q))))))
+(thm MtReplay
+  (-> BiInj BiSep (Pi base KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (MtCert base T N count Q) (MtChecked base T N count Q))))
+  (fn inj BiInj sep BiSep base KsTable T KsTable N MdNames count BiI Q MtLog run (MtCert base T N count Q)
+    (let F (MtChecked base T N count Q)
+      (run F (fn proofs Prop stage (MtStage MjRequest (MtEvidence base) T N proofs count Q)
+          finish (MtExit proofs (BiLt BiZ count))
+        (let ready (stage (MtReady base) (MtBoundary sep base)
+            (fn gate (MtGate MjRequest False) (MtLate gate (MtDef (MtReady base))))
+            (fn gate (MtGate MjRequest False) (MtLate gate (MtSeal (MtReady base))))
+            (fn gate (MtGate MjRequest MdTrue) (MtQueries inj base)))
+        (let positive (right proofs (BiLt BiZ count) (MtNonempty proofs (BiLt BiZ count) finish))
+        (let both (right (MdPrefix base T N) (And (MtRange Q count) (MtAll T N Q)) ready)
+          (pair (MtAt Q BiZ) (MtReady base T N proofs count Q)
+            (mpr (MtAt Q BiZ) (BiLt BiZ count) (left (MtRange Q count) (MtAll T N Q) both BiZ) positive)
+            ready)))))))))
+(thm MtLookup
+  (-> BiInj BiSep (Pi base KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (MtCert base T N count Q)
+      (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+        (-> (Q i n role d x a w t)
+          (And (MdPrefix base T N) (MdRequest T N n role d x a w t)))))))
+  (fn inj BiInj sep BiSep base KsTable T KsTable N MdNames count BiI Q MtLog run (MtCert base T N count Q)
+      i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState row (Q i n role d x a w t)
+    (let seq (MdPrefix base T N) (let facts (And (MtRange Q count) (MtAll T N Q))
+    (let info (right (MtAt Q BiZ) (And seq facts) (MtReplay inj sep base T N count Q run))
+      (pair seq (MdRequest T N n role d x a w t)
+        (left seq facts info)
+        (right (MtRange Q count) (MtAll T N Q) (right seq facts info) i n role d x a w t row)))))))
+(thm MtSound
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi T KsTable N MdNames count BiI Q MtLog
+      (-> (MtCert (MbSmall (KsType h)) T N count Q)
+        (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+          (-> (Q i n role d x a w t)
+            (And role (mem (KDen h (d w x) VEmpty) (KDen h (d w a) VEmpty))))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH H (KHierarchy h)
+      bound (mem VInfinite (KsType h)) T KsTable N MdNames count BiI Q MtLog
+      run (MtCert (MbSmall (KsType h)) T N count Q)
+      i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState row (Q i n role d x a w t)
+    (MtLookup inj sep (MbSmall (KsType h)) T N count Q run i n role d x a w t row
+      (And role (mem (KDen h (d w x) VEmpty) (KDen h (d w a) VEmpty)))
+      (MdAccepted th inf inj sep keys h H bound T N n role d x a w t))))
+(thm MtNoFalse
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi T KsTable N MdNames count BiI Q MtLog
+      (-> (MtCert (MbSmall (KsType h)) T N count Q)
+        (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+          (-> (McSame (d w a) KAbsurd) (Not (Q i n role d x a w t)))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH H (KHierarchy h)
+      bound (mem VInfinite (KsType h)) T KsTable N MdNames count BiI Q MtLog
+      run (MtCert (MbSmall (KsType h)) T N count Q)
+      i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      eq (McSame (d w a) KAbsurd) row (Q i n role d x a w t)
+    (MtLookup inj sep (MbSmall (KsType h)) T N count Q run i n role d x a w t row False
+      (fn prior (MdPrefix (MbSmall (KsType h)) T N)
+        (MdNoFalse th inf inj sep keys h H bound T N n role d x a w t prior eq)))))
+
+; An ordinal determines the complete request row by substitution into
+; any predicate on rows. This includes the query states and decoder.
+; Neither a name nor the requested type alone identifies an occurrence.
+(def MtOnly (-> MtLog MtLog)
+  (fn Q MtLog i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (Pi m MdName r Prop e MsDecode y MsWord b MsWord v MsState u MsState
+      (-> (Q i m r e y b v u)
+        (Pi P MtLog (-> (P i n role d x a w t) (P i m r e y b v u)))))))
+(def MtFunctional (-> MtLog Prop)
+  (fn Q MtLog (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (Q i n role d x a w t) (MtOnly Q i n role d x a w t)))))
+(thm MtNilFunctional (MtFunctional MtNil)
+  (fn i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState empty False
+    (empty (MtOnly MtNil i n role d x a w t))))
+(thm MtPresent
+  (Pi Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (Q i n r d x a w t) (MtAt Q i)))
+  (fn Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      row (Q i n r d x a w t) p Prop
+      k (Pi m MdName h Prop e MsDecode y MsWord b MsWord v MsState u MsState
+          (-> (Q i m h e y b v u) p))
+    (k n r d x a w t row)))
+(thm MtUnoccupied
+  (-> BiInj BiSep (Pi Q MtLog i BiI (-> (BiNat i) (MtRange Q i) (Not (MtAt Q i)))))
+  (fn inj BiInj sep BiSep Q MtLog i BiI nat (BiNat i) bound (MtRange Q i) row (MtAt Q i)
+    (BiStrict inj sep i nat (mp (MtAt Q i) (BiLt i i) (bound i) row))))
+(thm MtSingleAppend
+  (Pi Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (MtFunctional Q) (Not (MtAt Q i)) (MtFunctional (MtAdd Q i n r d x a w t))))
+  (fn Q MtLog i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      unique (MtFunctional Q) free (Not (MtAt Q i))
+      j BiI m MdName h Prop e MsDecode y MsWord b MsWord v MsState u MsState
+      entry (MtAdd Q i n r d x a w t j m h e y b v u)
+    (let L (MtAdd Q i n r d x a w t)
+      (entry (MtOnly L j m h e y b v u)
+        (fn old (Q j m h e y b v u)
+            k MdName f Prop g MsDecode z MsWord c MsWord s MsState o MsState
+            other (L j k f g z c s o) P MtLog one (P j m h e y b v u)
+          (other (P j k f g z c s o)
+            (fn prev (Q j k f g z c s o) (unique j m h e y b v u old k f g z c s o prev P one))
+            (fn eq (Pi R MtLog (-> (R i n r d x a w t) (R j k f g z c s o)))
+              (eq (fn l BiI name MdName role Prop read MsDecode term MsWord ty MsWord
+                      before MsState after MsState (Not (MtAt Q l)))
+                free (MtPresent Q j m h e y b v u old) (P j k f g z c s o)))))
+        (fn eq (Pi R MtLog (-> (R i n r d x a w t) (R j m h e y b v u)))
+          (eq (MtOnly L)
+            (fn k MdName f Prop g MsDecode z MsWord c MsWord s MsState o MsState
+                other (L i k f g z c s o) P MtLog one (P i n r d x a w t)
+              (other (P i k f g z c s o)
+                (fn old (Q i k f g z c s o)
+                  (free (MtPresent Q i k f g z c s o old) (P i k f g z c s o)))
+                (fn same (Pi R MtLog (-> (R i n r d x a w t) (R i k f g z c s o)))
+                  (same P one))))))))))
+
+; The ordinal is constructed from zero. This invariant matters since
+; BiI may also contain elements outside the natural number closure.
+(def MtOrdered MtInv
+  (fn T KsTable N MdNames p Prop i BiI Q MtLog
+    (And (BiNat i) (And (MtRange Q i) (MtFunctional Q)))))
+(thm MtOrderStart
+  (-> BiSep (Pi base KsTable (MtImplies (MtInitial base) MtOrdered)))
+  (fn sep BiSep base KsTable T KsTable N MdNames p Prop i BiI Q MtLog
+      start (MtInitial base T N p i Q)
+    (start MtOrdered
+      (pair (BiNat BiZ) (And (MtRange MtNil BiZ) (MtFunctional MtNil))
+        (BiSelf BiZ)
+        (pair (MtRange MtNil BiZ) (MtFunctional MtNil) (MtFirst sep) MtNilFunctional)))))
+(thm MtOrderStep
+  (-> BiInj BiSep (MtAsk MtOrdered))
+  (fn inj BiInj sep BiSep T KsTable N MdNames p Prop i BiI Q MtLog
+      n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      bit Prop s MsState ty KT prior (MtOrdered T N p i Q)
+      hit (MnScan N n x role bit MdTrue) flag (MdSelect bit)
+      prop (MmProp (KsLookup T) d a s w ty) body (MdCall (KsLookup T) d x a w t)
+    (let L (MtAdd Q i n role d x a w t)
+      (prior (MtOrdered T N p (BiS i) L)
+        (fn nat (BiNat i) facts (And (MtRange Q i) (MtFunctional Q))
+          (let F (And (MtRange L (BiS i)) (MtFunctional L))
+            (pair (BiNat (BiS i)) F (BiNext BiZ i nat)
+              (facts F (fn bound (MtRange Q i) one (MtFunctional Q)
+                (pair (MtRange L (BiS i)) (MtFunctional L)
+                  (MtAppend inj Q i n role d x a w t bound)
+                  (MtSingleAppend Q i n role d x a w t one
+                    (MtUnoccupied inj sep Q i nat bound))))))))))))
+; A definition or theorem leaves both the counter and log unchanged.
+; The append argument works independently of which phase allows a query.
+(thm MtOrderStage
+  (-> BiInj BiSep (Pi k MjSlot A MtInv
+    (-> (MtImplies A MtOrdered) (MtImplies (MtStage k A) MtOrdered))))
+  (fn inj BiInj sep BiSep k MjSlot A MtInv before (MtImplies A MtOrdered)
+      T KsTable N MdNames p Prop i BiI Q MtLog stage (MtStage k A T N p i Q)
+    (stage MtOrdered before
+      (fn gate (MtGate k False) q Prop j BiI L MtLog S KsTable R MdNames n MdName
+          d MsDecode x MsWord a MsWord s MsState t MsState prior (MtOrdered S R q j L)
+          free (MnFree R n) body (MdCall (KsLookup S) d x a s t)
+        prior)
+      (fn gate (MtGate k False) S KsTable R MdNames q Prop j BiI L MtLog n MdName
+          d MsDecode x MsWord a MsWord seal MsWord s MsState w MsState t MsState ty KT
+          prior (MtOrdered S R q j L) free (MnFree R n) prop (MmProp (KsLookup S) d a s w ty)
+          body (MdCall (KsLookup S) d x a w t)
+        prior)
+      (fn gate (MtGate k MdTrue) (MtOrderStep inj sep)))))
+(thm MtOrderCert
+  (-> BiInj BiSep (Pi base KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (MtCert base T N count Q)
+        (And (BiNat count) (And (MtRange Q count) (MtFunctional Q))))))
+  (fn inj BiInj sep BiSep base KsTable T KsTable N MdNames count BiI Q MtLog run (MtCert base T N count Q)
+    (let first (MtOrderStage inj sep MjLibrary (MtInitial base) (MtOrderStart sep base))
+    (let second (MtOrderStage inj sep MjProof (MtLibrary base) first)
+    (let last (MtOrderStage inj sep MjRequest (MtEvidence base) second)
+      (run (MtOrdered T N False count Q)
+        (fn proofs Prop stage (MtStage MjRequest (MtEvidence base) T N proofs count Q)
+            exit (MtExit proofs (BiLt BiZ count))
+          (last T N proofs count Q stage))))))))
+(thm MtUnique
+  (-> BiInj BiSep (Pi base KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (MtCert base T N count Q) (MtFunctional Q))))
+  (fn inj BiInj sep BiSep base KsTable T KsTable N MdNames count BiI Q MtLog run (MtCert base T N count Q)
+    (right (MtRange Q count) (MtFunctional Q)
+      (right (BiNat count) (And (MtRange Q count) (MtFunctional Q))
+        (MtOrderCert inj sep base T N count Q run)))))
+
+; Duplicate requests are legal. Given a successful certificate and any
+; one of its rows, replay the same query at the next ordinal. Recover
+; its scan from the declaration prefix, without any extra call premises.
+(thm MtRepeat
+  (-> BiInj BiSep (Pi base KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (MtCert base T N count Q)
+      (Pi i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+        (-> (Q i n r d x a w t)
+          (MtCert base T N (BiS count) (MtAdd Q count n r d x a w t)))))))
+  (fn inj BiInj sep BiSep base KsTable T KsTable N MdNames count BiI Q MtLog run (MtCert base T N count Q)
+      i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState row (Q i n r d x a w t)
+    (let A (MtEvidence base) (let L (MtAdd Q count n r d x a w t)
+    (let G (MtCert base T N (BiS count) L)
+      (MtLookup inj sep base T N count Q run i n r d x a w t row G
+        (fn prefix (MdPrefix base T N) request (MdRequest T N n r d x a w t)
+          (request G
+            (fn bit Prop s MsState ty KT found (N n x r bit) flag (MdSelect bit)
+                prop (MmProp (KsLookup T) d a s w ty) call (MdCall (KsLookup T) d x a w t)
+              (run G
+                (fn proofs Prop stage (MtStage MjRequest A T N proofs count Q)
+                    finish (MtExit proofs (BiLt BiZ count))
+                    p Prop k (Pi q Prop (-> (MtStage MjRequest A T N q (BiS count) L)
+                                         (MtExit q (BiLt BiZ (BiS count))) p))
+                  (k proofs
+                    (fn P MtInv initial (MtImplies A P) define (-> (MtGate MjRequest False) (MtDef P))
+                        seal (-> (MtGate MjRequest False) (MtSeal P))
+                        ask (-> (MtGate MjRequest MdTrue) (MtAsk P))
+                      (ask (pair (-> MdTrue MdTrue) (-> MdTrue MdTrue)
+                             (fn yes MdTrue yes) (fn yes MdTrue yes))
+                        T N proofs count Q n r d x a w t bit s ty
+                        (stage P initial define seal ask)
+                        (MnRetrieve base T N prefix n x r bit found) flag prop call))
+                    (MtNonempty proofs (BiLt BiZ count) finish (MtExit proofs (BiLt BiZ (BiS count)))
+                      (fn good proofs positive (BiLt BiZ count)
+                        (pair proofs (BiLt BiZ (BiS count)) good (BiNext (BiS BiZ) count positive))))))))))))))))
+(thm MtDuplicate
+  (-> BiInj BiSep (Pi base KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (MtCert base T N count Q)
+      (Pi i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+        (-> (Q i n r d x a w t)
+          (let L (MtAdd Q count n r d x a w t)
+            (And (MtCert base T N (BiS count) L)
+              (And (BiNe i count) (And (L i n r d x a w t) (L count n r d x a w t))))))))))
+  (fn inj BiInj sep BiSep base KsTable T KsTable N MdNames count BiI Q MtLog run (MtCert base T N count Q)
+      i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState row (Q i n r d x a w t)
+    (let L (MtAdd Q count n r d x a w t)
+    (let both (And (L i n r d x a w t) (L count n r d x a w t))
+      (pair (MtCert base T N (BiS count) L) (And (BiNe i count) both)
+        (MtRepeat inj sep base T N count Q run i n r d x a w t row)
+        (pair (BiNe i count) both
+          (MtOrderCert inj sep base T N count Q run (BiNe i count)
+            (fn nat (BiNat count) rest (And (MtRange Q count) (MtFunctional Q))
+              (BiDifferent inj sep i count nat
+                (mp (MtAt Q i) (BiLt i count)
+                  (left (MtRange Q count) (MtFunctional Q) rest i)
+                  (MtPresent Q i n r d x a w t row)))))
+          (pair (L i n r d x a w t) (L count n r d x a w t)
+            (inl (Q i n r d x a w t)
+              (Pi P MtLog (-> (P count n r d x a w t) (P i n r d x a w t))) row)
+            (inr (Q count n r d x a w t)
+              (Pi P MtLog (-> (P count n r d x a w t) (P count n r d x a w t)))
+              (fn P MtLog same (P count n r d x a w t) same)))))))))

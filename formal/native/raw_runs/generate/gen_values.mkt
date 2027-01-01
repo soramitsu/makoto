@@ -1,0 +1,141 @@
+// The random numbers of the generators, and the arguments and results of the
+// programs that they write.
+use gen_core::put;
+use int_heap::Heap;
+use int_heap::V;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+
+// ---- Random numbers ----------------------------------------------------------
+
+// The splitmix64 generator. The stream of a seed fixes the programs, so the
+// order of the calls below matters everywhere.
+pub struct Dice { pub state: u64 }
+
+fn wrapping_mul(a: u64, b: u64) -> u64 { ((a as u128)*(b as u128) & 18446744073709551615) as u64 }
+pub fn next(d: &mut Dice) -> u64 {
+    d.state = d.state +% 11400714819323198485;
+    let mut z = d.state;
+    z = wrapping_mul(z ^ (z >> 30),13787848793156543929);
+    z = wrapping_mul(z ^ (z >> 27),10723151780598845931);
+    z ^ (z >> 31)
+}
+pub fn below(d: &mut Dice, n: usize) -> usize { (next(&mut d) % (n as u64)) as usize }
+pub fn chance(d: &mut Dice, percent: u64) -> bool { next(&mut d) % 100 < percent }
+pub fn one_of(d: &mut Dice, xs: &[u64]) -> u64 { let k = below(&mut d,xs.len()); xs[k] }
+
+// ---- Values ------------------------------------------------------------------
+// Arguments are kept as words in front order: a word names a form and is
+// followed by the values inside it.
+
+const IS_BOOL: u64 = 0;
+const IS_BYTE: u64 = 1;
+const IS_SIZE: u64 = 2;
+const IS_NONE: u64 = 3;
+const IS_SOME: u64 = 4;
+const IS_BOX: u64 = 5;
+const IS_ARRAY: u64 = 6;
+const IS_STRUCT: u64 = 7;
+const IS_VARIANT: u64 = 8;
+const IS_VECTOR: u64 = 9;
+
+pub fn truth(r: &mut Vec<u64>, b: bool) uses alloc { put(&mut r,IS_BOOL | (if b { 16u64 } else { 0u64 })); }
+pub fn small(r: &mut Vec<u64>, n: u64) uses alloc { assert n < 256; put(&mut r,IS_BYTE | (n << 4)); }
+pub fn size(r: &mut Vec<u64>, n: u64) uses alloc { put(&mut r,IS_SIZE | (n << 4)); }
+pub fn nothing(r: &mut Vec<u64>) uses alloc { put(&mut r,IS_NONE); }
+pub fn some(r: &mut Vec<u64>) uses alloc { put(&mut r,IS_SOME); }
+pub fn in_box(r: &mut Vec<u64>) uses alloc { put(&mut r,IS_BOX); }
+pub fn array_of(r: &mut Vec<u64>, n: usize) uses alloc { put(&mut r,IS_ARRAY | ((n as u64) << 4)); }
+pub fn struct_of(r: &mut Vec<u64>, id: u64, n: usize) uses alloc { put(&mut r,IS_STRUCT | ((n as u64) << 4) | (id << 32)); }
+pub fn variant_of(r: &mut Vec<u64>, id: u64, k: u64, n: usize) uses alloc { put(&mut r,IS_VARIANT | ((n as u64) << 4) | (k << 16) | (id << 32)); }
+pub fn vector_of(r: &mut Vec<u64>, n: usize, cap: usize) uses alloc { put(&mut r,IS_VECTOR | ((n as u64) << 4) | ((cap as u64) << 32)); }
+// A byte in a box, and the same as an option.
+pub fn held(r: &mut Vec<u64>, n: u64) uses alloc { in_box(&mut r); small(&mut r,n); }
+pub fn some_held(r: &mut Vec<u64>, n: u64) uses alloc { some(&mut r); held(&mut r,n); }
+
+pub fn put_text(out: &mut Vec<u8>, text: &[u8]) uses alloc { core_types::put(&mut out,&text); }
+pub fn put_number(out: &mut Vec<u8>, n: u64) uses alloc { core_types::put_number(n,&mut out); }
+pub fn quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let all = match std::json_string::encode(&text) { Some(all) => all, None => { assert false; return; }, };
+    put_text(&mut out,&all);
+}
+
+// The value at word `at` with at most `fuel` values around another, given to the heap of an execution. `at` moves on.
+pub fn load(h: &mut Heap, words: &[u64], at: &mut usize, fuel: usize) -> V uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let w = words[at];
+    at = at+1;
+    let k = w & 15;
+    if k == IS_BOOL { return int_heap::boolean(w != IS_BOOL); }
+    if k == IS_BYTE { return int_heap::number(INTTY_U8,w >> 4); }
+    if k == IS_SIZE { return int_heap::number(INTTY_USIZE,w >> 4); }
+    if k == IS_NONE { return int_heap::plain(int_heap::NONE); }
+    if k == IS_SOME || k == IS_BOX {
+        let x = load(&mut h,&words,&mut at,fuel-1);
+        return int_heap::wrap_one(&mut h,if k == IS_SOME { int_heap::SOME } else { int_heap::BOXED },x);
+    }
+    let n = ((w >> 4) & 4095) as usize;
+    let id = w >> 32;
+    let tag = (w >> 16) & 65535;
+    if k == IS_VARIANT && n == 0 { return V { t: int_heap::ENUM | (id << 32), d: tag }; }
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n {
+        let x = load(&mut h,&words,&mut at,fuel-1);
+        int_heap::set(&mut h,d,i,x);
+    }
+    if k == IS_ARRAY { return V { t: int_heap::ARRAY, d: d }; }
+    if k == IS_STRUCT { return V { t: int_heap::STRUCT | (id << 32), d: d }; }
+    h.cells[(d as usize)+int_heap::EXTRA] = if k == IS_VARIANT { tag } else { id };
+    if k == IS_VARIANT { return V { t: int_heap::VARIANT | (id << 32), d: d }; }
+    V { t: int_heap::VECTOR, d: d }
+}
+
+// The JSON text of a value. A machine integer has its type's name.
+pub fn show(h: &Heap, v: V, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = int_heap::kind(v);
+    if k == int_heap::UNIT { put_text(&mut out,b"[0]"); return; }
+    if k == int_heap::BOOL { if v.d == 1 { put_text(&mut out,b"[1,true]"); } else { put_text(&mut out,b"[1,false]"); } return; }
+    if k == int_heap::INT {
+        assert !int_heap::is_negative(v);
+        put_text(&mut out,b"[2,\"");
+        put_number(&mut out,v.d);
+        put_text(&mut out,b"\",\"");
+        core_types::put_word(b"U8 U16 U32 U64 Usize",int_heap::int_type(v),&mut out);
+        put_text(&mut out,b"\"]");
+        return;
+    }
+    if k == int_heap::NONE { put_text(&mut out,b"[6]"); return; }
+    if k == int_heap::SOME || k == int_heap::BOXED {
+        if k == int_heap::SOME { put_text(&mut out,b"[7,"); } else { put_text(&mut out,b"[5,"); }
+        show(&h,int_heap::at(&h,v.d,0),&mut out,fuel-1);
+        put_text(&mut out,b"]");
+        return;
+    }
+    if k == int_heap::ENUM || k == int_heap::VARIANT || k == int_heap::STRUCT {
+        if k == int_heap::STRUCT { put_text(&mut out,b"[3,"); } else { put_text(&mut out,b"[8,"); }
+        put_number(&mut out,v.t >> 32);
+        put_text(&mut out,b",");
+        if k == int_heap::ENUM { put_number(&mut out,v.d); put_text(&mut out,b",[]]"); return; }
+        if k == int_heap::VARIANT { put_number(&mut out,h.cells[(v.d as usize)+int_heap::EXTRA]); put_text(&mut out,b","); }
+    } else if k == int_heap::VECTOR {
+        put_text(&mut out,b"[9,");
+        put_number(&mut out,h.cells[(v.d as usize)+int_heap::EXTRA]);
+        put_text(&mut out,b",");
+    } else {
+        // Nothing else is part of these experiments.
+        assert k == int_heap::ARRAY;
+        put_text(&mut out,b"[4,");
+    }
+    put_text(&mut out,b"[");
+    for i in 0usize..int_heap::len(&h,v.d) {
+        if i > 0 { put_text(&mut out,b","); }
+        show(&h,int_heap::at(&h,v.d,i),&mut out,fuel-1);
+    }
+    put_text(&mut out,b"]]");
+}
+pub const NESTED: usize = 64;

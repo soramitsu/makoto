@@ -1,0 +1,40 @@
+; R can contain the logical history and allocation invariant as well
+; as agreement on the live frame. Dead cells need not be identical.
+(type ZyPair (-> RwAddr RwAddr Prop))
+(def ZyCouple (-> (-> BiI Prop) JzAddr JzSize JzSafe JzSafe ZyPair)
+  (fn live (-> BiI Prop) addr JzAddr len JzSize hi JzSafe state JzSafe F RwAddr G RwAddr
+    (And (hi G) (And (state G) (ZuView live (addr G) (len G) F G)))))
+
+(def ZyReads (-> ZyPair JzAddr JzSize Prop)
+  (fn R ZyPair addr JzAddr len JzSize
+    (Pi F RwAddr G RwAddr (-> (R F G)
+      (And (BiEq (len F) (len G))
+           (EzCopy (FbAt (addr F) F) (len F) (FbAt (addr G) G)))))))
+
+; Retain the returned word and budget. A continuation can select the
+; next logical heap only after replaying the call at its own input.
+(def ZyDone (-> ZyPair JzFlow RwAddr BiI RwAddr BiI MsWord Prop)
+  (fn R ZyPair B JzFlow G RwAddr b BiI H RwAddr c BiI w MsWord
+    (Pi P Prop (-> (Pi U RwAddr (-> (R H U) (B G b U c w) P)) P))))
+(def ZyLift (-> ZyPair JzFlow JzFlow)
+  (fn R ZyPair B JzFlow F RwAddr b BiI H RwAddr c BiI w MsWord
+    (Pi G RwAddr (-> (R F G) (ZyDone R B G b H c w)))))
+(def ZySim (-> ZyPair JzFlow JzFlow Prop)
+  (fn R ZyPair A JzFlow B JzFlow
+    (Pi F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (A F b H c w) (ZyLift R B F b H c w)))))
+(def ZyNodes (-> ZyPair KzNode KzNode Prop)
+  (fn R ZyPair A KzNode B KzNode
+    (Pi k MsWord x MsWord y MsWord (ZySim R (A k x y) (B k x y)))))
+
+; Direct returns can transport all three output components together.
+(thm ZyExit
+  (Pi R ZyPair B JzFlow G RwAddr b BiI H RwAddr c BiI w MsWord
+      X RwAddr Y RwAddr j BiI v MsWord
+    (-> (R X Y) (B G b Y j v) (CxExit H c w X j v) (ZyDone R B G b H c w)))
+  (fn R ZyPair B JzFlow G RwAddr b BiI H RwAddr c BiI w MsWord
+      X RwAddr Y RwAddr j BiI v MsWord
+      paired (R X Y) run (B G b Y j v) exit (CxExit H c w X j v)
+    (exit (ZyDone R B G b)
+      (fn P Prop send (Pi U RwAddr (-> (R X U) (B G b U j v) P))
+        (send Y paired run)))))

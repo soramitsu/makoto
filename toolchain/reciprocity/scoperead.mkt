@@ -1,0 +1,214 @@
+// Project the active packed name rows. Check append and overwrite,
+// both lookup slots and the atom return sites. Each failed comparison
+// at a local row increases the distance to an older local by one.
+// The joint reader has no theorem bit. Its role and bit are ghost
+// fields, used only to share the logical name history with the kernel.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::space;
+use prooflex::token;
+
+// Only unambiguous top-level functions in a lexically complete file.
+fn locate(s: &[u8], header: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut found = 0usize;
+    let mut depth = 0usize;
+    while p.at < s.len() {
+        if depth == 0 && matches(&s,&mut p,&header) {
+            if found != 0 { return None; }
+            found = p.at;
+        }
+        let begin = p.at;
+        match token(&s,&mut p) {
+            Some(i) => {
+                if s[i] == 123 { depth += 1; }
+                if s[i] == 125 {
+                    if depth == 0 { return None; }
+                    depth -= 1;
+                }
+            },
+            None => {
+                for j in begin..s.len() { if !space(s[j]) { return None; } }
+            },
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+struct Projection {
+    small: bool, start: bool, end: bool, zero: bool, named: bool, anon: bool
+}
+fn layout(s: &[u8]) -> Option<bool> {
+    let at = locate(&s,b"fn add_name")?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(p:&mut Reader,start:usize,end:usize,t:usize") { return None; }
+    let small = matches(&s,&mut p,b",theorem:bool");
+    if !matches(&s,&mut p,b")->Option<()> uses alloc {if p.used>=200000{return None;}let i=") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"4*p.used;let flag=if theorem{1usize}else{0usize};") { return None; }
+    } else if !matches(&s,&mut p,b"3*p.used;") { return None; }
+    if !matches(&s,&mut p,b"if i==p.names.len(){if !vec_try_reserve(&mut p.names,") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"4") { return None; }
+    } else if !matches(&s,&mut p,b"3") { return None; }
+    if !matches(&s,&mut p,b"){return None;}vec_push(&mut p.names,start);vec_push(&mut p.names,end);vec_push(&mut p.names,t);") { return None; }
+    if small && !matches(&s,&mut p,b"vec_push(&mut p.names,flag);") { return None; }
+    if !matches(&s,&mut p,b"}else{p.names[i]=start;p.names[i+1]=end;p.names[i+2]=t;") { return None; }
+    if small && !matches(&s,&mut p,b"p.names[i+3]=flag;") { return None; }
+    if !matches(&s,&mut p,b"}p.used+=1;Some(())}") { return None; }
+    Some(small)
+}
+fn slot(s: &[u8], p: &mut Scan, small: bool) -> Option<bool> {
+    if small {
+        if !matches(&s,&mut p,b"p.names[4*i") { return None; }
+    } else if !matches(&s,&mut p,b"p.names[3*i") { return None; }
+    let first = !matches(&s,&mut p,b"+1");
+    if !matches(&s,&mut p,b"];") { return None; }
+    Some(first)
+}
+fn lookup(s: &[u8], c: &mut Projection) -> Option<()> {
+    let at = locate(&s,b"fn lookup")?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&Reader,name:&[u8])->usize{let mut i=p.used;while i>0{i-=1;let start=") { return None; }
+    let lo = slot(&s,&mut p,c.small)?;
+    if !matches(&s,&mut p,b"let end=") { return None; }
+    let hi = slot(&s,&mut p,c.small)?;
+    if !matches(&s,&mut p,b"if same(&s[start..end],&name){return i;}}p.used}") { return None; }
+    c.start = lo;
+    c.end = hi;
+    Some(())
+}
+// Erase the earlier builtin branches. Only the fallback beginning at
+// the unique outermost lookup site is represented by these rules.
+fn atom(s: &[u8], c: &mut Projection) -> Option<()> {
+    let at = locate(&s,b"fn atom")?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&Reader,a:&mut") { return None; }
+    if c.small {
+        if !matches(&s,&mut p,b"Arena") { return None; }
+    } else if !matches(&s,&mut p,b"Graph") { return None; }
+    if !matches(&s,&mut p,b",name:&[u8])->Option<usize> uses alloc{") { return None; }
+    let mut depth = 1usize;
+    while depth > 0 {
+        if depth == 1 && matches(&s,&mut p,b"let i=lookup(&s,&p,&name);") { break; }
+        let i = token(&s,&mut p)?;
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 { depth -= 1; }
+    }
+    if depth != 1 || !matches(&s,&mut p,b"if i>=p.used{return None;}if i<p.globals{") { return None; }
+    if c.small {
+        if !matches(&s,&mut p,b"return Some(p.names[4*i+2]);}node(&mut a,BOUND,") { return None; }
+    } else if !matches(&s,&mut p,b"return node(&mut a,CST,p.names[3*i+2],0);}node(&mut a,VAR,") { return None; }
+    c.zero = matches(&s,&mut p,b"p.used-1-i");
+    if !c.zero && !matches(&s,&mut p,b"p.used-i") { return None; }
+    if !matches(&s,&mut p,b",0)}") { return None; }
+    Some(())
+}
+fn restore(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if !matches(&s,&mut p,b"p.used-=") { return None; }
+    if matches(&s,&mut p,b"1;") { return Some(true); }
+    if matches(&s,&mut p,b"0;") { return Some(false); }
+    None
+}
+fn binders(s: &[u8], c: &mut Projection) -> Option<()> {
+    let at = locate(&s,b"fn parse")?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,a:&mut") { return None; }
+    if c.small {
+        if !matches(&s,&mut p,b"Arena") { return None; }
+    } else if !matches(&s,&mut p,b"Graph") { return None; }
+    if !matches(&s,&mut p,b",mode:usize,depth:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"if depth>1024{return None;}skip(&s,&mut p);if p.cursor>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"if mode!=0{let mut start=0usize;let mut end=0usize;if mode==99||mode==98{")
+        || !matches(&s,&mut p,b"let domain=parse(&s,&mut p,&mut a,0,depth+1)?;skip(&s,&mut p);")
+        || !matches(&s,&mut p,b"if mode==98&&p.cursor<s.len()&&s[p.cursor]==41{return Some(domain);}add_name(&mut p,0,0,0") { return None; }
+    if c.small && !matches(&s,&mut p,b",false") { return None; }
+    if !matches(&s,&mut p,b")?;let codomain=parse(&s,&mut p,&mut a,98,depth+1)?;") { return None; }
+    let anon = restore(&s,&mut p)?;
+    if !matches(&s,&mut p,b"return node(&mut a,PI,domain,codomain);}else{let v=word(&s,&mut p)?;start=v;end=p.cursor;")
+        || !matches(&s,&mut p,b"if builtin(&s[start..end]){return None;}}let ty=parse(&s,&mut p,&mut a,0,depth+1)?;")
+        || !matches(&s,&mut p,b"add_name(&mut p,start,end,0") { return None; }
+    if c.small && !matches(&s,&mut p,b",false") { return None; }
+    if !matches(&s,&mut p,b")?;skip(&s,&mut p);let saved=p.cursor;if saved>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"let mut last=mode==LET;if s[saved]==40{last=true;}if !last{let check=word(&s,&mut p)?;")
+        || !matches(&s,&mut p,b"skip(&s,&mut p);last=p.cursor<s.len()&&s[p.cursor]==41;p.cursor=saved;}")
+        || !matches(&s,&mut p,b"let next=if last{0usize}else{mode};let body=parse(&s,&mut p,&mut a,next,depth+1)?;") { return None; }
+    let named = restore(&s,&mut p)?;
+    if !matches(&s,&mut p,b"return node(&mut a,mode,ty,body);}") { return None; }
+    c.named = named;
+    c.anon = anon;
+    Some(())
+}
+fn parse(s: &[u8]) -> Option<Projection> {
+    let small = layout(&s)?;
+    let mut c = Projection { small: small, start: false, end: false, zero: false, named: false, anon: false };
+    lookup(&s,&mut c)?;
+    atom(&s,&mut c)?;
+    binders(&s,&mut c)?;
+    Some(c)
+}
+fn prefix(small: bool) uses io {
+    if small { print_str("PlSmall"); } else { print_str("PlJoint"); }
+}
+fn field(start: bool) uses io {
+    if start { print_str("a "); } else { print_str("b "); }
+}
+fn pop(small: bool, named: bool, one: bool) uses io {
+    print_str("(def "); prefix(small);
+    if named { print_str("Pop"); } else { print_str("ArrowPop"); }
+    print_str(" (-> BiI BiI) (fn u BiI ");
+    if one { print_str("u"); } else { print_str("(BiS u)"); }
+    print_str("))\n");
+}
+fn emit(c: &Projection) uses io {
+    if c.small {
+        print_str("(type PlBound (-> BiI Prop))\n(type PlFound (-> MsWord Prop Prop Prop Prop))\n");
+        print_str("(type PlStack (-> ByteStream BiI BiI PlBound PlFound Prop))\n(type PlCell (-> PlStack PlStack))\n");
+    }
+    print_str("(def "); prefix(c.small);
+    print_str("Test (-> ByteStream BiI BiI ByteStream BiI BiI Prop)\n  (fn s ByteStream a BiI b BiI t ByteStream i BiI j BiI (");
+    if c.small { print_str("BnSmallSame s "); } else { print_str("BnJointSame s "); }
+    field(c.start); field(c.end); print_str("t i j)))\n");
+    print_str("(def "); prefix(c.small);
+    print_str("Global (-> ByteStream BiI BiI MsWord Prop PlCell)\n  (fn s ByteStream a BiI b BiI x MsWord role Prop old PlStack\n");
+    print_str("      t ByteStream i BiI j BiI local PlBound global PlFound\n    (let test (");
+    prefix(c.small); print_str("Test s a b t i j)\n");
+    print_str("      (Or (And test (global x role (MdWrite role) MdTrue)) (And (Not test) (old t i j local global))))))\n");
+    print_str("(def "); prefix(c.small);
+    print_str("Bind (-> ByteStream BiI BiI PlCell)\n  (fn s ByteStream a BiI b BiI old PlStack\n");
+    print_str("      t ByteStream i BiI j BiI local PlBound global PlFound\n    (let test (");
+    prefix(c.small); print_str("Test s a b t i j)\n      (Or (And test (local ");
+    if c.zero { print_str("BiZ"); } else { print_str("(BiS BiZ)"); }
+    print_str("))\n          (And (Not test) (old t i j (fn d BiI (local (BiS d))) global))))))\n");
+    print_str("(def "); prefix(c.small); print_str("Arrow (-> ByteStream PlCell) (fn s ByteStream (");
+    prefix(c.small); print_str("Bind s BiZ BiZ)))\n");
+    pop(c.small,true,c.named);
+    pop(c.small,false,c.anon);
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match parse(&s) {
+        None => { 1 },
+        Some(c) => { emit(&c); 0 },
+    }
+}
+#[test]
+fn packed_slots() {
+    let mut p = Scan { at: 0 };
+    let s = b"p.names[4*i];p.names[4*i+1];p.names[4*i+2];";
+    assert slot(&s,&mut p,true) == Some(true);
+    assert slot(&s,&mut p,true) == Some(false);
+    assert slot(&s,&mut p,true) == None;
+    p.at = 0;
+    assert slot(&s,&mut p,false) == None;
+}

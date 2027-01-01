@@ -1,0 +1,91 @@
+; One numeric loop for both modes. State includes the physical name
+; vector, counters and the current arena. The signature and the snapshot
+; at the start of a segment are ghost fields of the declaration model.
+; A definition or theorem leaves the check counter unchanged. A query
+; increments it. Each rule compares the new value with the saved value.
+(def DdDef (-> RwAddr JwIndex JfAddr ByteStream BiI MsDecode NcReader PaNode Prop BiI NcHere Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode raw NcReader node PaNode
+      mode Prop seg BiI P NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+        v BiI G RwAddr after BiI next BiI used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState t MsState
+      (-> (P u F len size S T p i base)
+          (DgRaw word idx at s z raw (PnArenaCall node) PyDef u v F len size S used w n b c a x U V
+            x False G after next)
+          (PyType (KsLookup T) d a U V) (MdCall (KsLookup T) d x a w t)
+          (DrRoute mode seg i i)
+          (P v G after next t (KsInsert T (d w x) (d w a)) p i base)))))
+(def DdSeal (-> RwAddr JwIndex JfAddr ByteStream BiI MsDecode NcReader PaNode Prop BiI NcHere Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode raw NcReader node PaNode
+      mode Prop seg BiI P NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+        v BiI G RwAddr after BiI next BiI used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState t MsState ty KT id MsWord opaque MsWord out MsState
+      (-> (P u F len size S T p i base)
+          (DgRaw word idx at s z raw (PnArenaCall node) PySeal u v F len size S used w n b c a x U V
+            (PyValue x opaque) MdTrue G after next)
+          (PyProbe (KsLookup T) d a U V (PyZero ty))
+          (MdCall (KsLookup T) d x a w t)
+          (node (BiS Pk11) id a t opaque out) (McFresh t out opaque)
+          (DrRoute mode seg i i)
+          (P v G after next out (KsInsert T (KsLiteral VEmpty) (d w a)) (BiS p) i base)))))
+; The compact reader interprets reuse relative to the arena at the
+; query in plain mode and the segment snapshot in certificate mode.
+(def DdQuery (-> Prop MsState MsState (-> MsState Prop) Prop)
+  (fn mode Prop base MsState S MsState Q (-> MsState Prop)
+    (And (-> mode (Q base)) (-> (Not mode) (Q S)))))
+(def DdAsk (-> RwAddr JwIndex JfAddr ByteStream BiI MsDecode NcReader PaNode Prop BiI NcHere Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode raw NcReader node PaNode
+      mode Prop seg BiI P NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+        v BiI G RwAddr after BiI used BiI t MsState n MdName x MsWord a MsWord w MsState
+      (-> (P u F len size S T p i base)
+          (DdQuery mode base S (fn A MsState
+            (DgQuery word idx at s z d (raw A) (PnArenaCall node) T u F len size S v G after used t n x a w)))
+          (DrRoute mode seg i (BiS i))
+          (P v G after used t T p (BiS i) base)))))
+(def DdAdvance (-> BiI ByteStream BiI BiI NcHere NcHere Prop)
+  (fn n BiI s ByteStream seg BiI z BiI P NcHere R NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState j BiI
+      (-> (P u F len size S T p i base) (DgLoop s z u j) (DrBreak j z)
+          (Not (DrLast seg n))
+          (R (DrResume j) F len size S T p i S)))))
+(def DdFour (-> Prop Prop Prop Prop Prop)
+  (fn a Prop b Prop c Prop d Prop (Pi g Prop (-> (-> a b c d g) g))))
+(def DdBody (-> RwAddr JwIndex JfAddr Prop BiI ByteStream MsDecode NcReader PaNode NcState DdLine)
+  (fn word RwAddr idx JwIndex at JfAddr mode Prop n BiI s ByteStream d MsDecode raw NcReader node PaNode
+      P NcState seg BiI z BiI
+    (let cur (P seg)
+      (DdFour (DdDef word idx at s z d raw node mode seg cur)
+              (DdSeal word idx at s z d raw node mode seg cur)
+              (DdAsk word idx at s z d raw node mode seg cur)
+              (DdAdvance n s seg z cur (P (DrNext seg)))))))
+(def DdDone (-> Prop BiI ByteStream NcState MsState KsTable BiI BiI MsState BiI Prop DdLine)
+  (fn mode Prop n BiI s ByteStream P NcState base MsState T KsTable i BiI
+      used BiI S MsState p BiI g Prop seg BiI z BiI
+    (Pi u BiI F RwAddr len BiI j BiI
+      (-> (P seg u F len used S T p i base) (DgLoop s z u j) (DrBreak j z)
+          (DrLast seg n) (DrExit mode p i) g))))
+(def DdCycle (-> RwAddr JwIndex JfAddr Prop BiI ByteStream BiI BiI BiI MsDecode NcReader PaNode
+                 MsState KsTable MsState KsTable BiI BiI MsState BiI Prop)
+  (fn word RwAddr idx JwIndex at JfAddr mode Prop n BiI s ByteStream x BiI y BiI z BiI
+      d MsDecode raw NcReader node PaNode init MsState first KsTable base MsState T KsTable
+      i BiI used BiI S MsState p BiI
+    (Pi g Prop P NcState
+      (-> (Pi F RwAddr (P DrSegment DrCursor F BiZ DrUsed init first DrProofs DrChecks init))
+          (Pi seg BiI stop BiI (-> (DdRead x y z seg stop)
+            (DdBody word idx at mode n s d raw node P seg stop)))
+          (Pi seg BiI stop BiI (-> (DdRead x y z seg stop)
+            (DdDone mode n s P base T i used S p g seg stop)))
+          g))))
+; Every error return in the recognized body has the same code. Keep
+; the error case unconstrained, even for an input with a good scan.
+(def DdReturn (-> BiI Prop Prop)
+  (fn code BiI success Prop (Or (BiEq DrBad code) (And (BiEq DrOK code) success))))
+(thm DdStatus (And (BiEq DrBad Pk1) (BiEq DrOK BiZ))
+  (pair (BiEq DrBad Pk1) (BiEq DrOK BiZ) (BiRefl Pk1) (BiRefl BiZ)))
+(thm DdSuccess
+  (-> BiSep (Pi success Prop (-> (DdReturn BiZ success) success)))
+  (fn sep BiSep success Prop result (DdReturn BiZ success)
+    (result success (fn bad (BiEq DrBad BiZ) (sep BiZ bad success))
+      (right (BiEq DrOK BiZ) success))))

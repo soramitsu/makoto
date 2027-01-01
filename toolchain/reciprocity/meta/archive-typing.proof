@@ -1,0 +1,420 @@
+; Signature weakening for the declarative calculus. Only the rule
+; for closed constants consults the environment. No semantic model,
+; universe hierarchy or machine invariant enters the argument.
+(thm KtRestrict
+  (Pi D KSig F KSig R KRel E KRel
+    (-> (MmExtends D F) (KRules F R E) (KRules D R E)))
+  (fn D KSig F KSig R KRel E KRel more (MmExtends D F) rules (KRules F R E)
+      z Prop give (-> (KUse D R) (KLookup R) (KShift R) (KAscend R) (KForm R) (KIntro R)
+        (KElim R) (KLocal R) (KConv R E) (KRefl E) (KSym E) (KTrans E) (KLevelEq E)
+        (KCong KPi E) (KCong KLam E) (KApplyCong E) (KBeta R E) (KZeta E)
+        (KEta R E) (KIrrel R E) z)
+    (rules z (fn use (KUse F R)
+      (give (fn x KT a KT old (D x a) (use x a (more x a old))))))))
+(thm KtWeaken
+  (Pi D KSig F KSig (-> (MmExtends D F) (Pi g KG x KT a KT
+    (-> (KxHas D g x a) (KxHas F g x a)))))
+  (fn D KSig F KSig more (MmExtends D F) g KG x KT a KT proof (KxHas D g x a)
+      R KRel E KRel rules (KxRules F R E)
+    (proof R E
+      (fn p Prop give (-> (KRules D R E) (KxSubject R E) (KxFresh R) (KxOpening E)
+            (KxClosing E) (KxSort E) (KxLift E) p)
+        (rules p (fn core (KRules F R E)
+          (give (KtRestrict D F R E more core))))))))
+(def KtRules (-> KSig KRel KRel Prop)
+  (fn D KSig R KRel E KRel (Pi p Prop (-> (-> (KUse D R) (KConv R E) (KLevelEq E) p) p))))
+(thm KtSelect
+  (Pi D KSig R KRel E KRel (-> (KxRules D R E) (KtRules D R E)))
+  (fn D KSig R KRel E KRel rules (KxRules D R E)
+      p Prop give (-> (KUse D R) (KConv R E) (KLevelEq E) p)
+    (rules p (fn core (KRules D R E) move (KxSubject R E) fresh (KxFresh R)
+        open (KxOpening E) close (KxClosing E) sort (KxSort E) lift (KxLift E)
+      (core p (fn use (KUse D R) var (KLookup R) up (KShift R) s (KAscend R)
+          form (KForm R) lam (KIntro R) ap (KElim R) z (KLocal R) conv (KConv R E)
+          refl (KRefl E) sym (KSym E) trans (KTrans E) level (KLevelEq E)
+          pc (KCong KPi E) lc (KCong KLam E) ac (KApplyCong E) beta (KBeta R E)
+          zeta (KZeta E) eta (KEta R E) irr (KIrrel R E)
+        (give use conv level)))))))
+(thm KtConstant
+  (Pi D KSig x KT a KT (-> (D x a) (KxHas D KNil x a)))
+  (fn D KSig x KT a KT row (D x a) R KRel E KRel rules (KxRules D R E)
+    (KtSelect D R E rules (R KNil x a)
+      (fn use (KUse D R) conv (KConv R E) level (KLevelEq E) (use x a row)))))
+
+; Keep track of the actual table which justified each row before
+; publication. Its entries must still be available at the final table.
+(def KtMore (-> KsTable KsTable Prop)
+  (fn T KsTable U KsTable (MmExtends (KsLookup T) (KsLookup U))))
+(thm KtChain
+  (Pi S KsTable T KsTable U KsTable (-> (KtMore S T) (KtMore T U) (KtMore S U)))
+  (fn S KsTable T KsTable U KsTable st (KtMore S T) tu (KtMore T U)
+      x KT a KT old (KsLookup S x a) (tu x a (st x a old))))
+(def KtAt (-> KsTable Prop KT KT Prop)
+  (fn T KsTable flag Prop x KT a KT
+    (And (KxHas (KsLookup T) KNil x a)
+      (-> flag (KxHas (KsLookup T) KNil a (KSort UvZero))))))
+(def KtBefore (-> KsTable KsTable Prop KT KT Prop)
+  (fn base KsTable T KsTable flag Prop x KT a KT
+    (Pi p Prop (-> (Pi S KsTable
+      (-> (MmSequence base S) (KtMore S T) (KtAt S flag x a) p)) p))))
+(thm KtMove
+  (Pi base KsTable T KsTable U KsTable flag Prop x KT a KT
+    (-> (KtMore T U) (KtBefore base T flag x a) (KtBefore base U flag x a)))
+  (fn base KsTable T KsTable U KsTable flag Prop x KT a KT
+      more (KtMore T U) prev (KtBefore base T flag x a)
+      p Prop give (Pi S KsTable (-> (MmSequence base S) (KtMore S U) (KtAt S flag x a) p))
+    (prev p (fn S KsTable earlier (MmSequence base S) st (KtMore S T) typed (KtAt S flag x a)
+      (give S earlier (KtChain S T U st more) typed)))))
+(thm KtFinal
+  (Pi base KsTable T KsTable flag Prop x KT a KT
+    (-> (KtBefore base T flag x a) (KtAt T flag x a)))
+  (fn base KsTable T KsTable flag Prop x KT a KT prev (KtBefore base T flag x a)
+    (prev (KtAt T flag x a)
+      (fn S KsTable earlier (MmSequence base S) more (KtMore S T) typed (KtAt S flag x a)
+        (let D (KsLookup S) (let F (KsLookup T) (let prop (KSort UvZero)
+          (typed (KtAt T flag x a)
+            (fn body (KxHas D KNil x a) seal (-> flag (KxHas D KNil a prop))
+              (pair (KxHas F KNil x a) (-> flag (KxHas F KNil a prop))
+                (KtWeaken D F more KNil x a body)
+                (fn yes flag (KtWeaken D F more KNil a prop (seal yes)))))))))))))
+(thm KtFirst
+  (Pi base KsTable T KsTable U KsTable flag Prop x KT a KT
+    (-> (MmSequence base T) (KtMore T U) (KtAt T flag x a) (KtBefore base U flag x a)))
+  (fn base KsTable T KsTable U KsTable flag Prop x KT a KT
+      prev (MmSequence base T) more (KtMore T U) typed (KtAt T flag x a)
+      p Prop give (Pi S KsTable (-> (MmSequence base S) (KtMore S U) (KtAt S flag x a) p))
+    (give T prev more typed)))
+
+; A seal has two obligations. Its proof has the stated type, and that
+; type inhabits Prop. Infer, head reduction and universe equality are
+; individually necessary for the second conclusion.
+(thm KtSeal
+  (Pi i UvCut D KSig read MsDecode a MsWord s MsState w MsState ty KT
+    (-> (MmSort i D read a s w ty) (UvSame i UvZero)
+        (KxHas D KNil (read w a) (KSort UvZero))))
+  (fn i UvCut D KSig read MsDecode a MsWord s MsState w MsState ty KT
+      sort (MmSort i D read a s w ty) zero (UvSame i UvZero)
+      R KRel E KRel rules (KxRules D R E)
+    (let x (read w a) (let P (R KNil x (KSort UvZero))
+      (MmAtLevel i D read a s w ty sort P
+        (fn infer (MrInf D KNil x ty) reduce (MrReduce D KNil ty (KSort i))
+          (KtSelect D R E rules P (fn use (KUse D R) conv (KConv R E) level (KLevelEq E)
+            (conv KNil x (KSort i) (KSort UvZero)
+              (conv KNil x ty (KSort i)
+                (KxInferred D KNil x ty infer R E rules)
+                (KxReduced D KNil ty (KSort i) reduce R E rules))
+              (level KNil i UvZero zero))))))))))
+(thm KtExecute
+  (Pi T KsTable flag Prop a KT x KT U KsTable
+    (-> (MjExecute T flag a x U) (KtAt T flag x a)))
+  (fn T KsTable flag Prop a KT x KT U KsTable run (MjExecute T flag a x U)
+    (let D (KsLookup T) (let prop (KSort UvZero)
+    (let A (KxHas D KNil x a) (let B (-> flag (KxHas D KNil a prop))
+      (pair A B
+        (KxChecked D KNil x a (MjCall T flag a x U run))
+        (run (fn b KT y KT final KsTable (-> flag (KxHas D KNil b prop)))
+          (fn read MsDecode y MsWord b MsWord w MsState t MsState no (Not flag)
+              checked (MmCheck MsArchive D KNil read y b w t) yes flag
+            (no yes (KxHas D KNil (read w b) prop)))
+          (fn read MsDecode y MsWord b MsWord s MsState w MsState t MsState ty KT i UvCut
+              yes flag sort (MmSort i D read b s w ty) zero (UvSame i UvZero)
+              checked (MmCheck MsArchive D KNil read y b w t) bit flag
+            (KtSeal i D read b s w ty sort zero))))))))))
+(thm KtAdvance
+  (Pi k BiI x KT a KT T KsTable U KsTable
+    (-> (MaAdvance k x a T U) (KtMore T U)))
+  (fn k BiI x KT a KT T KsTable U KsTable update (MaAdvance k x a T U)
+    (update (KtMore T)
+      (fn other (Not (MaPlain k)) fresh (BiNe k MaFive) y KT b KT h (KsLookup T y b) h)
+      (fn ordinary (MaPlain k) (KsPrevious T x a))
+      (fn sealed (BiEq k MaFive) (KsPrevious T (KsLiteral VEmpty) a)))))
+(def KtRow (-> MaTag MaTerms MaTerms KsTable KsTable MaRange)
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable final KsTable i BiI
+    (Pi flag Prop (-> (MaClass flag (tag i)) (KtBefore base final flag (value i) (ty i))))))
+(def KtRows (-> MaTag MaTerms MaTerms KsTable KsTable MaRange)
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable final KsTable
+    (MaAll (KtRow tag value ty base final))))
+(thm KtKeep
+  (Pi tag MaTag value MaTerms ty MaTerms base KsTable T KsTable U KsTable n BiI
+    (-> (KtMore T U) (KtRows tag value ty base T n) (KtRows tag value ty base U n)))
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable T KsTable U KsTable n BiI
+      more (KtMore T U) rows (KtRows tag value ty base T n)
+      i BiI lo (BiLe MaOne i) hi (BiLt i n) flag Prop cls (MaClass flag (tag i))
+    (KtMove base T U flag (value i) (ty i) more (rows i lo hi flag cls))))
+(thm KtLoop
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms base KsTable n BiI final KsTable
+    (-> (MaLoop tag value ty base n final) (KtRows tag value ty base final n))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms base KsTable n BiI final KsTable
+      loop (MaLoop tag value ty base n final)
+    (let pred (fn i BiI T KsTable (And (MmSequence base T) (KtRows tag value ty base T i)))
+      (right (MmSequence base final) (KtRows tag value ty base final n)
+        (loop pred
+          (pair (MmSequence base base) (KtRows tag value ty base base MaOne)
+            (fn P MrPred init (P base) def (MmDef P) seal (MmSealLevel P) init)
+            (MaNone inj sep (KtRow tag value ty base base)))
+          (fn i BiI T KsTable U KsTable prev (pred i T)
+              call (MaCall tag value ty i T) update (MaUpdate tag value ty i T U)
+            (prev (pred (BiS i) U)
+              (fn seq (MmSequence base T) rows (KtRows tag value ty base T i)
+                (let k (tag i) (let x (value i) (let a (ty i)
+                (let more (KtAdvance k x a T U update)
+                  (pair (MmSequence base U) (KtRows tag value ty base U (BiS i))
+                    (fn P MrPred init (P base) def (MmDef P) seal (MmSealLevel P)
+                      (MaStep P def seal k x a T U (seq P init def seal) call update))
+                    (MaMore inj (KtRow tag value ty base U) i
+                      (KtKeep tag value ty base T U i more rows)
+                      (fn flag Prop cls (MaClass flag k)
+                        (KtFirst base T U flag x a seq more
+                          (KtExecute T flag a x U
+                            (MaExecute inj sep flag k x a T U cls call update))))))))))))))))))
+
+; No truth premise on a section flag is needed from outside the
+; checker. The request gate forces the sealed branch. Preserve both
+; the referenced proof and the proposition it actually checked.
+(def KtYes Prop (-> False False))
+(thm KtTrue KtYes (fn f False f))
+(def KtRequest (-> KsTable MjMap KsTable MjQueries)
+  (fn base KsTable globals MjMap T KsTable n MsWord j MsWord a KT
+    (And (KtBefore base T KtYes (globals j) a) (MjProofOf T a))))
+(def KtQuestions (-> KsTable MjMap MjResults)
+  (fn base KsTable globals MjMap T KsTable count Prop Q MjQueries
+    (And (MmSequence base T) (MjAll Q (KtRequest base globals T)))))
+(thm KtPreserve
+  (Pi base KsTable globals MjMap T KsTable U KsTable (-> (KtMore T U)
+    (MjAll (KtRequest base globals T) (KtRequest base globals U))))
+  (fn base KsTable globals MjMap T KsTable U KsTable more (KtMore T U)
+      n MsWord j MsWord a KT prev (KtRequest base globals T n j a)
+    (prev (KtRequest base globals U n j a)
+      (fn before (KtBefore base T KtYes (globals j) a) entry (MjProofOf T a)
+        (pair (KtBefore base U KtYes (globals j) a) (MjProofOf U a)
+          (KtMove base T U KtYes (globals j) a more before)
+          (more (KsLiteral VEmpty) a entry))))))
+(thm KtInsert
+  (Pi base KsTable globals MjMap T KsTable count Prop Q MjQueries name MsWord id MsWord
+      a KT U KsTable after Prop flag Prop
+    (-> (KtQuestions base globals T count Q) flag (MjExecute T flag a (globals id) U)
+        (KtQuestions base globals U after (MjAlso Q name id a))))
+  (fn base KsTable globals MjMap T KsTable count Prop Q MjQueries name MsWord id MsWord
+      a KT U KsTable after Prop flag Prop
+      prior (KtQuestions base globals T count Q) yes flag run (MjExecute T flag a (globals id) U)
+    (let A (KtRequest base globals T) (let B (KtRequest base globals U)
+    (let x (globals id) (let result (KtQuestions base globals U after (MjAlso Q name id a))
+      (prior result (fn seq (MmSequence base T) answers (MjAll Q A)
+        (MjNext base T flag a x U seq run result
+          (fn chain (MmSequence base U) more (KtMore T U) row (-> flag (MjProofOf U a))
+            (let W (KxHas (KsLookup T) KNil x a)
+            (let P (KxHas (KsLookup T) KNil a (KSort UvZero))
+            (let typed (KtExecute T flag a x U run)
+            (let at (pair W (-> KtYes P) (left W (-> flag P) typed)
+                       (fn f KtYes (right W (-> flag P) typed yes)))
+            (let new (pair (KtBefore base U KtYes x a) (MjProofOf U a)
+                  (KtFirst base T U KtYes x a seq more at) (row yes))
+              (pair (MmSequence base U) (MjAll (MjAlso Q name id a) B) chain
+                (fn n MsWord j MsWord b KT query (MjAlso Q name id a n j b)
+                  (query B
+                    (fn m MsWord i MsWord z KT old (Q m i z)
+                      (KtPreserve base globals T U more m i z (answers m i z old)))
+                    new))))))))))))))))))
+(thm KtStep
+  (Pi base KsTable E MjNames globals MjMap
+    (MjGoalStep E globals (KtQuestions base globals)))
+  (fn base KsTable E MjNames globals MjMap
+      T KsTable count Prop Q MjQueries name MsWord id MsWord src Prop tag Prop old KT found Prop
+      d Prop sealed Prop check Prop map MjMap ty MsWord value MsWord U KsTable
+      prior (KtQuestions base globals T count Q) probe (MjProbe E name id src tag old found)
+      gate (MjGate d sealed check (MjMode MjRequest) found tag)
+      cst (McSame (map value) (globals id)) row (MjRecord T (MjSeal sealed check) map ty value U)
+    (let flag (MjSeal sealed check)
+    (let require (left check (And found tag) (MjRequired d sealed check found tag gate))
+    (let yes (left flag (Not (MjRemember check)) (MjNotRegistered sealed check require))
+      (KtInsert base globals T count Q name id (map ty) U (MjCount count check) flag prior yes
+        (cst (fn y KT (MjExecute T flag (map ty) y U))
+          (MjExact T flag map ty value U row))))))))
+(thm KtRequests
+  (Pi base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MjRun base E globals T Q) (MjAll Q (KtRequest base globals T))))
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries run (MjRun base E globals T Q)
+    (let result (MjAll Q (KtRequest base globals T))
+    (run result
+      (fn imported KsTable F MjNames first KsTable a Prop second KsTable b Prop c Prop
+          archive (MmSequence base imported)
+          one (MjSection MjLibrary MjEmpty imported False F first a)
+          two (MjSection MjProof F first a E second b)
+          goals (MjGoals E globals second b T c Q) done (MjFinish c)
+        (let initial (one (MjReady base) (MjInit base imported archive) (MjGrow base MjLibrary MjFirst))
+          (two (MjReady base) initial (MjGrow base MjProof MjSecond) result
+            (fn seq (MmSequence base second) auth (MjAuthentic E) unique (MjUnique E) no (Not b)
+              (right (MmSequence base T) result
+                (goals (KtQuestions base globals)
+                  (pair (MmSequence base second) (MjAll MjNone (KtRequest base globals second))
+                    seq (fn n MsWord j MsWord x KT empty False
+                      (empty (KtRequest base globals second n j x))))
+                  (KtStep base E globals)))))))))))
+
+(def KtAnswer (-> KsTable MjMap KsTable MjQueries)
+  (fn base KsTable globals MjMap T KsTable n MsWord j MsWord a KT
+    (And (KtBefore base T KtYes (globals j) a)
+      (And (KxHas (KsLookup T) KNil (globals j) a)
+        (And (KxHas (KsLookup T) KNil a (KSort UvZero))
+             (KxHas (KsLookup T) KNil (KsLiteral VEmpty) a))))))
+(thm KtJoint
+  (Pi base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MjRun base E globals T Q) (MjAll Q (KtAnswer base globals T))))
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries run (MjRun base E globals T Q)
+      name MsWord id MsWord a KT query (Q name id a)
+    (let D (KsLookup T) (let x (globals id)
+    (let local (KtBefore base T KtYes x a) (let A (KxHas D KNil x a)
+    (let P (KxHas D KNil a (KSort UvZero)) (let Vt (KxHas D KNil (KsLiteral VEmpty) a)
+      (KtRequests base E globals T Q run name id a query (KtAnswer base globals T name id a)
+        (fn before local row (MjProofOf T a)
+          (KtFinal base T KtYes x a before (KtAnswer base globals T name id a)
+            (fn body A prop (-> KtYes P)
+              (pair local (And A (And P Vt)) before
+                (pair A (And P Vt) body
+                  (pair P Vt (prop KtTrue) (KtConstant D (KsLiteral VEmpty) a row))))))))))))))))
+(thm KtEmpty
+  (Pi base KsTable (MmSequence base base))
+  (fn base KsTable P MrPred start (P base) def (MmDef P) seal (MmSealLevel P) start))
+(thm KtSuffix
+  (-> BiInj BiSep (Pi imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MaSuffix imported E globals T Q) (MjAll Q (KtAnswer imported globals T)))))
+  (fn inj BiInj sep BiSep imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      suffix (MaSuffix imported E globals T Q)
+    (KtJoint imported E globals T Q
+      (MaCompose inj sep imported imported E globals T Q (KtEmpty imported) suffix))))
+(thm KtExtends
+  (Pi base KsTable T KsTable (-> (MmSequence base T) (KtMore base T)))
+  (fn base KsTable T KsTable seq (MmSequence base T)
+    (seq (KtMore base)
+      (fn x KT a KT row (KsLookup base x a) row)
+      (fn U KsTable read MsDecode x MsWord a MsWord s MsState t MsState
+          prev (KtMore base U) run (MmRun (KsLookup U) KNil read x a s t)
+        (KtChain base U (KsInsert U (read s x) (read s a)) prev
+          (KsPrevious U (read s x) (read s a))))
+      (fn U KsTable read MsDecode x MsWord a MsWord s MsState w MsState t MsState ty KT i UvCut
+          prev (KtMore base U) sort (MmSort i (KsLookup U) read a s w ty)
+          same (UvSame i UvZero) run (MmRun (KsLookup U) KNil read x a w t)
+        (KtChain base U (KsInsert U (KsLiteral VEmpty) (read w a)) prev
+          (KsPrevious U (KsLiteral VEmpty) (read w a)))))))
+
+; Express the final judgments directly at the supplied graph index.
+; The classification uses graph tags, independently of MaBody/MaSeal.
+(def KtDeclaration (-> MaTag MaTerms MaTerms KsTable KsTable MaRange)
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable T KsTable i BiI
+    (And (KtRow tag value ty base T i)
+      (And (-> (MaPlain (tag i)) (KxHas (KsLookup T) KNil (value i) (ty i)))
+           (-> (BiEq (tag i) MaFive)
+             (And (KxHas (KsLookup T) KNil (value i) (ty i))
+                  (KxHas (KsLookup T) KNil (ty i) (KSort UvZero))))))))
+(thm KtDeclare
+  (Pi tag MaTag value MaTerms ty MaTerms base KsTable T KsTable
+    (Pi i BiI (-> (KtRow tag value ty base T i) (KtDeclaration tag value ty base T i))))
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable T KsTable
+      i BiI row (KtRow tag value ty base T i)
+    (let k (tag i) (let x (value i) (let a (ty i) (let D (KsLookup T)
+    (let A (KxHas D KNil x a) (let P (KxHas D KNil a (KSort UvZero))
+    (let ordinary (MaPlain k) (let sealed (BiEq k MaFive)
+      (pair (KtRow tag value ty base T i)
+          (And (-> ordinary A) (-> sealed (And A P))) row
+        (pair (-> ordinary A) (-> sealed (And A P))
+          (fn plain ordinary
+            (let cls (inr (And False sealed) (And (Not False) ordinary)
+                        (pair (Not False) ordinary KtTrue plain))
+              (left A (-> False P) (KtFinal base T False x a (row False cls)))))
+          (fn five sealed
+            (let cls (inl (And KtYes sealed) (And (Not KtYes) ordinary)
+                        (pair KtYes sealed KtTrue five))
+              (KtFinal base T KtYes x a (row KtYes cls) (And A P)
+                (fn body A prop (-> KtYes P) (pair A P body (prop KtTrue))))))))))))))))))
+
+(thm KtArchive
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms base KsTable n BiI T KsTable
+    (-> (MaLoop tag value ty base n T)
+        (MaAll (KtDeclaration tag value ty base T) n))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms base KsTable n BiI T KsTable
+      loop (MaLoop tag value ty base n T) i BiI lo (BiLe MaOne i) hi (BiLt i n)
+    (KtDeclare tag value ty base T i (KtLoop inj sep tag value ty base n T loop i lo hi))))
+
+; Concatenate the archive and joint phases. Replaying from the end
+; of the archive gives the extension needed for all earlier bodies.
+; Replaying from the original base gives a common prefix provenance
+; for the requested proofs, even across multiple repeated requests.
+(def KtResult (-> MaTag MaTerms MaTerms KsTable BiI MjMap KsTable MjQueries Prop)
+  (fn tag MaTag value MaTerms ty MaTerms base KsTable n BiI
+      globals MjMap T KsTable Q MjQueries
+    (And (MaAll (KtDeclaration tag value ty base T) n)
+         (MjAll Q (KtAnswer base globals T)))))
+(thm KtCompose
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms base KsTable n BiI
+      imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MaLoop tag value ty base n imported) (MaSuffix imported E globals T Q)
+        (KtResult tag value ty base n globals T Q))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms base KsTable n BiI
+      imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      loop (MaLoop tag value ty base n imported) suffix (MaSuffix imported E globals T Q)
+    (let prefix (MaSequence tag value ty base n imported loop)
+    (let full (MaCompose inj sep base imported E globals T Q prefix suffix)
+    (let post (MaCompose inj sep imported imported E globals T Q (KtEmpty imported) suffix)
+    (let more (MjReplay imported E globals T Q post (KtMore imported T)
+        (fn unique (MjUnique E) seq (MmSequence imported T) nonempty (MjNonempty Q)
+            answers (MjAll Q (MjAnswer imported E globals T)) (KtExtends imported T seq)))
+    (let rows (KtKeep tag value ty base imported T n more
+                   (KtLoop inj sep tag value ty base n imported loop))
+      (pair (MaAll (KtDeclaration tag value ty base T) n) (MjAll Q (KtAnswer base globals T))
+        (fn i BiI lo (BiLe MaOne i) hi (BiLt i n)
+          (KtDeclare tag value ty base T i (rows i lo hi)))
+        (KtJoint base E globals T Q full)))))))))
+(thm KtAccepted
+  (-> BiInj BiSep (Pi init Prop boundary Prop zero MaRange nine MaRange ordinary MaRange
+      special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms base KsTable n BiI
+      imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MaAccepted init boundary zero nine ordinary special blocks tag value ty base n imported)
+        (MaSuffix imported E globals T Q) (KtResult tag value ty base n globals T Q))))
+  (fn inj BiInj sep BiSep init Prop boundary Prop zero MaRange nine MaRange ordinary MaRange
+      special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms base KsTable n BiI
+      imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty base n imported)
+      suffix (MaSuffix imported E globals T Q)
+    (let A (MaBlocks (MaBlock zero nine ordinary special) blocks)
+    (let B (MaLoop tag value ty base n imported)
+      (KtCompose inj sep tag value ty base n imported E globals T Q
+        (right A B (right boundary (And A B) (right init (And boundary (And A B)) accepted)))
+        suffix)))))
+(thm KtRequested
+  (-> BiInj BiSep (Pi imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MaSuffix imported E globals T Q)
+      (Pi name MsWord id MsWord a KT (-> (Q name id a)
+        (And (KxHas (KsLookup T) KNil (globals id) a)
+          (And (KxHas (KsLookup T) KNil a (KSort UvZero))
+               (KxHas (KsLookup T) KNil (KsLiteral VEmpty) a))))))))
+  (fn inj BiInj sep BiSep imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      suffix (MaSuffix imported E globals T Q) name MsWord id MsWord a KT query (Q name id a)
+    (let D (KsLookup T) (let x (globals id)
+      (right (KtBefore imported T KtYes x a)
+        (And (KxHas D KNil x a)
+          (And (KxHas D KNil a (KSort UvZero)) (KxHas D KNil (KsLiteral VEmpty) a)))
+        (KtSuffix inj sep imported E globals T Q suffix name id a query))))))
+
+(thm KtBodies
+  (-> BiInj BiSep (Pi tag MaTag value MaTerms ty MaTerms base KsTable n BiI T KsTable
+    (-> (MaLoop tag value ty base n T)
+      (Pi i BiI (-> (BiLe MaOne i) (BiLt i n)
+        (And (-> (Or (MaPlain (tag i)) (BiEq (tag i) MaFive))
+                 (KxHas (KsLookup T) KNil (value i) (ty i)))
+             (-> (BiEq (tag i) MaFive)
+                 (KxHas (KsLookup T) KNil (ty i) (KSort UvZero)))))))))
+  (fn inj BiInj sep BiSep tag MaTag value MaTerms ty MaTerms base KsTable n BiI T KsTable
+      loop (MaLoop tag value ty base n T) i BiI lo (BiLe MaOne i) hi (BiLt i n)
+    (let A (KxHas (KsLookup T) KNil (value i) (ty i))
+    (let P (KxHas (KsLookup T) KNil (ty i) (KSort UvZero))
+    (let ordinary (MaPlain (tag i)) (let sealed (BiEq (tag i) MaFive)
+    (let result (And (-> (Or ordinary sealed) A) (-> sealed P))
+      (KtArchive inj sep tag value ty base n T loop i lo hi result
+        (fn before (KtRow tag value ty base T i)
+            after (And (-> ordinary A) (-> sealed (And A P)))
+          (after result
+            (fn plain (-> ordinary A) proof (-> sealed (And A P))
+              (pair (-> (Or ordinary sealed) A) (-> sealed P)
+                (fn row (Or ordinary sealed)
+                  (row A plain (fn five sealed (left A P (proof five)))))
+                (fn five sealed (right A P (proof five)))))))))))))))

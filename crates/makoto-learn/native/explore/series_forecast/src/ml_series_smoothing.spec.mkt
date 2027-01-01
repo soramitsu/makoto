@@ -1,0 +1,84 @@
+use ml_error::Error;
+
+/// Exponential smoothing: the simple one, that of Holt with a slope, and that of Holt and Winters
+/// with a season.
+///
+/// Before each step there are a level `l`, a slope `b` and one seasonal number `s` for each place of
+/// the period. The forecast is `l + d b + s`, with the damping `d`, and `e` is the value less the
+/// forecast. Then `l` becomes `l + d b + A e`, `b` becomes `d b + A B e`, and the `s` that was used
+/// becomes `s + (1 - A) C e`, for the weights `A` of the level, `B` of the slope and `C` of the
+/// season. These are the recursions of Holt and Winters, written with the error.
+
+#[derive(Copy)]
+pub enum Slope {
+    /// There is no slope, and forecasts keep the last level.
+    Level,
+    Steady,
+    /// Each further step rises by less than the one before, by the factor `damping`.
+    Damped,
+}
+
+/// Which parts there are.
+#[derive(Copy)]
+pub struct Parts {
+    pub slope: Slope,
+    /// The number of steps after which the season repeats, or 0 for none.
+    pub period: usize,
+    /// Take logarithms first, so that slope and season are factors.
+    pub product: bool,
+}
+
+#[derive(Copy)]
+pub struct Weights {
+    /// From 0 for a level that never changes to 1 for one that forgets everything before the last
+    /// value.
+    pub level: f64,
+    pub slope: f64,
+    pub season: f64,
+    /// 1 for `Slope::Steady`.
+    pub damping: f64,
+}
+
+/// A smoothed series. With `product` all numbers but `fitted` are those of the logarithms.
+pub struct Smoothing {
+    pub parts: Parts,
+    pub weights: Weights,
+    /// The level, the slope and the season before the first step. The numbers of the season add up to 0,
+    /// and the first one belongs to the first step.
+    pub first_level: f64,
+    pub first_slope: f64,
+    pub first_season: Vec<f64>,
+    /// The same after the last step. The first number of the season belongs to the next step.
+    pub level: f64,
+    pub slope: f64,
+    pub season: Vec<f64>,
+    /// The forecast of each step from the ones before it, also in gaps.
+    pub fitted: Vec<f64>,
+    /// NaN in gaps.
+    pub errors: Vec<f64>,
+    /// The sum of the squared errors. It is infinite or 0 when it leaves the range of the numbers.
+    pub squares: f64,
+    /// The standard deviation of the errors of one step: the root of `squares` divided by `count` less
+    /// `fitted_numbers`, also where `squares` leaves the range.
+    pub deviation: f64,
+    /// The number of values, and how many numbers were fitted to them.
+    pub count: usize,
+    pub fitted_numbers: usize,
+}
+
+/// Smooth with given weights. The numbers before the first step are those that give the smallest
+/// sum of squared errors, which are the solution of linear equations. One that the values do not
+/// determine is 0. In a gap the forecast stands in for the value.
+///
+/// This takes about `k^2` steps for each value, for `k` numbers before the first step, until these have
+/// faded. `Error::Domain` for weights outside 0 to 1, a period of 1, not more values than fitted
+/// numbers, an infinity, and with `product` a value that is not positive.
+pub fn smooth(xs: &[f64], parts: Parts, weights: Weights) -> Result<Smoothing, Error>
+    uses alloc;
+
+/// Smooth with the weights that give the smallest sum of squared errors, for weights from 0 to 1 and
+/// a damping from 0.8 to 0.98. There is often more than one minimum. The search looks at up to 72
+/// starts, goes down from up to 12 of them by the method of Nelder and Mead, and follows the two
+/// lowest to the end. README.md says how often a grid of weights had a smaller sum.
+pub fn fit_smoothing(xs: &[f64], parts: Parts) -> Result<Smoothing, Error>
+    uses alloc;

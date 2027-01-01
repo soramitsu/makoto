@@ -1,0 +1,44 @@
+; This restricted success relation excludes APP misses. A hit is
+; independent of the tag. LET may allocate before its final store.
+(def JzBranch (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall
+                 MsWord BiI RwAddr MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr k MsWord x MsWord y MsWord
+    (CxIf (McWordEq k (word HxLet)) (JxLet word idx addr len max pick replace rec t depth x y)
+      (CxIf (McWordEq k (word HxApp)) CxNone (HxWrite pick (addr h) (len h) max (idx t) t)))))
+(def JxHead (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall MsWord BiI CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr
+    (let a (idx t)
+    (let ptr (addr h)
+    (let size (len h)
+    (let miss (JzFields ptr size max a (JzBranch word idx addr len max pick replace rec t depth h))
+    (let memo (CxAdd max a HxCheck (fn p BiI (CxGet ptr size p (fn saved MsWord
+          (CxIf (McWordEq saved McZero) miss
+                (CxAdd max a HxHit (fn r BiI (CxGet ptr size r CxSome))))))))
+    (let pay (CxBudget (fn before BiI (CxSub max before HxCharge (fn mid BiI (CxPay mid memo)))))
+      (CxIf (BiLt HxLimit depth) CxNone
+        (CxBudget (fn b BiI (CxIf (BiEq b BiZ) CxNone
+          (CxAdd max a HxLoose (fn c BiI (CxGet ptr size c (fn loose MsWord
+            (CxIf (McWordEq loose McZero) pay CxNone)))))))) h)))))))))
+(def JzStep (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall JzCall)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr b BiI G RwAddr n BiI v MsWord
+    (CxOk (JxHead word idx addr len max pick replace rec t depth) h b (CxExit G n v))))
+(thm JzHeadCode
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr b BiI G RwAddr n BiI v MsWord
+    (-> (JzStep word idx addr len max pick replace rec t depth h b G n v)
+        (CxOk (HmGuard (addr h) (len h) max (idx t) depth
+          (HmMemo (addr h) (len h) max (idx t)
+            (JzFields (addr h) (len h) max (idx t)
+              (fn k MsWord x MsWord y MsWord
+                (CxIf (McWordEq k (word Pk11))
+                  (JxLet word idx addr len max pick replace rec t depth x y)
+                  (CxIf (McWordEq k (word Pk10)) CxNone
+                    (HmWrite pick (addr h) (len h) max (idx t) t)))))))
+          h b (CxExit G n v))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr b BiI G RwAddr n BiI v MsWord
+      run (JzStep word idx addr len max pick replace rec t depth h b G n v)
+    run))

@@ -5,16 +5,37 @@ namespace NativeProof.BranchGoal
 abbrev Holds (ps : List Prop) := ∀ p ∈ ps, p
 
 /-- After the definedness walk, a plain assertion snapshots the state into a
-draft, then appends the claim as a fact for later statements. -/
-def assertion (before : List Prop) (claim : Prop) : Prop :=
-  Holds (if snapshotFirst then before else before ++ [claim]) → claim
+draft, then appends the claim as a fact for later statements. The draft of a
+closed test also takes the reached states of the test as a fact. In every
+other function that list is empty. -/
+def assertion (before states : List Prop) (claim : Prop) : Prop :=
+  Holds (if snapshotFirst then before ++ states else before ++ states ++ [claim]) → claim
 
-theorem after_assert (before : List Prop) (claim : Prop) (entered : Holds before)
-    (checked : assertion before claim) : Holds (before ++ [claim]) := by
+/-- The facts of the statements behind the assertion. -/
+def retained (before states : List Prop) (claim : Prop) : List Prop :=
+  (if dropStates then before else before ++ states) ++ [claim]
+
+/-- The states of a closed test do not outlive their draft. -/
+theorem retained_exactly (before states : List Prop) (claim : Prop) :
+    retained before states claim = before ++ [claim] := by
+  simp [retained, dropStates]
+
+theorem after_assert_in (before states : List Prop) (claim : Prop) (entered : Holds before)
+    (reached : Holds states) (checked : assertion before states claim) :
+    Holds (retained before states claim) := by
+  rw [retained_exactly]
   intro p member
   rcases List.mem_append.mp member with previous | last
   · exact entered p previous
-  · exact List.mem_singleton.mp last ▸ checked (by simpa [snapshotFirst] using entered)
+  · refine List.mem_singleton.mp last ▸ checked ?_
+    simp only [snapshotFirst, ↓reduceIte]
+    intro q known
+    exact (List.mem_append.mp known).elim (entered q) (reached q)
+
+/-- Without states of a closed test the draft needs no further premise. -/
+theorem after_assert (before : List Prop) (claim : Prop) (entered : Holds before)
+    (checked : assertion before [] claim) : Holds (before ++ [claim]) :=
+  retained_exactly before [] claim ▸ after_assert_in before [] claim entered (by simp [Holds]) checked
 
 def test (condition branch : Bool) : Prop :=
   if branch then condition = true else condition = !elseMatchesFalse

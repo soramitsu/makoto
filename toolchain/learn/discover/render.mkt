@@ -1,0 +1,310 @@
+// Expand tables by their most significant pin. Pack only aligned lanes,
+// allowing a single shared Boolean column to guard a whole-word result.
+use graph::Graph;
+use graph::NODE;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::copy;
+use std::bytes::equal;
+
+pub const SOURCE: usize = 262144;
+const WORK: usize = 1048576;
+
+// Expanding a shared graph into source can duplicate subexpressions. Charge
+// every visit and each constructed expression, including failed packed tries.
+struct Work { left: usize, guard: usize }
+
+fn charge(work: &mut Work, size: usize) -> bool {
+    if size > work.left { return false; }
+    work.left -= size;
+    true
+}
+
+fn word(width: usize) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+fn names(wires: &[usize], widths: &[usize], paths: &[usize]) -> bool {
+    for i in 0usize..wires.len() {
+        let id = wires[i];
+        if id < 2 || id >= NODE { continue; }
+        let col = (id-2)/64;
+        if col >= widths.len() || (id-2)%64 >= widths[col] || paths[col+1] == paths[col]
+            || paths[col+1]-paths[col] > SOURCE { return false; }
+    }
+    true
+}
+
+fn valid(g: &Graph, widths: &[usize], code: &[u8], paths: &[usize]) -> bool {
+    if !word(g.roots.len()) || paths.len() != widths.len()+1 || paths[0] != 0
+        || paths[widths.len()] != code.len() || !graph::valid(&g) { return false; }
+    for i in 0usize..widths.len() {
+        if paths[i] > paths[i+1] || (widths[i] != 1 && !word(widths[i])) { return false; }
+    }
+    names(&g.roots,&widths,&paths) && names(&g.pins,&widths,&paths)
+}
+
+fn literal(width: usize, on: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if !on && !append(&mut out,b"0") { return None; }
+    if !append(&mut out,b"u") || !append_decimal(&mut out,width as u64) { return None; }
+    if on && !append(&mut out,b"::MAX") { return None; }
+    Some(out)
+}
+
+fn select(table: &[u8], mask: &[u8], lo: &[u8], hi: &[u8], zero: &[u8], ones: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&lo,&zero) && equal(&hi,&ones) { return copy(&mask); }
+    if equal(&lo,&ones) && equal(&hi,&zero) {
+        if !append(&mut out,b"(!") || !append(&mut out,&mask) || !append(&mut out,b")") { return None; }
+    } else if equal(&zero,b"false") {
+        if !append(&mut out,b"(if ") || !append(&mut out,&mask) || !append(&mut out,b" { ")
+            || !append(&mut out,&hi) || !append(&mut out,b" } else { ")
+            || !append(&mut out,&lo) || !append(&mut out,b" })") { return None; }
+    } else if equal(&lo,&zero) {
+        if !append(&mut out,b"(") || !append(&mut out,&mask) || !append(&mut out,b" & ")
+            || !append(&mut out,&hi) || !append(&mut out,b")") { return None; }
+    } else if equal(&hi,&zero) {
+        if !append(&mut out,b"(") || !append(&mut out,&lo) || !append(&mut out,b" & (!")
+            || !append(&mut out,&mask) || !append(&mut out,b"))") { return None; }
+    } else if equal(&table,b"\x00\x01\x01\x00") {
+        if !append(&mut out,b"(") || !append(&mut out,&lo) || !append(&mut out,b" ^ ")
+            || !append(&mut out,&mask) || !append(&mut out,b")") { return None; }
+    } else if !append(&mut out,b"((") || !append(&mut out,&mask) || !append(&mut out,b" & ")
+        || !append(&mut out,&hi) || !append(&mut out,b") | ((!") || !append(&mut out,&mask)
+        || !append(&mut out,b") & ") || !append(&mut out,&lo) || !append(&mut out,b"))") {
+        return None;
+    }
+    Some(out)
+}
+
+// Pin j indexes bit j of the table address. Removing the top pin halves
+// the table and reuses the same prefix of the rendered pin expressions.
+fn expand(table: &[u8], text: &[u8], ends: &[usize], count: usize,
+          zero: &[u8], ones: &[u8], work: &mut Work) -> Option<Vec<u8>> uses alloc
+    decreases count
+{
+    if count == 0 {
+        if table[0] == 0 { return copy(&zero); }
+        return copy(&ones);
+    }
+    let mid = table.len()/2;
+    let a = ends[count-1];
+    let b = ends[count];
+    if equal(&text[a..b],&ones) {
+        return expand(&table[mid..table.len()],&text,&ends,count-1,&zero,&ones,&mut work);
+    }
+    let lo = expand(&table[0..mid],&text,&ends,count-1,&zero,&ones,&mut work)?;
+    if equal(&text[a..b],&zero) { return Some(lo); }
+    let hi = expand(&table[mid..table.len()],&text,&ends,count-1,&zero,&ones,&mut work)?;
+    if equal(&lo,&hi) { return Some(lo); }
+    let out = select(&table,&text[a..b],&lo,&hi,&zero,&ones)?;
+    if !charge(&mut work,out.len()) { return None; }
+    Some(out)
+}
+
+fn leaves(widths: &[usize], code: &[u8], paths: &[usize], wires: &[usize],
+          zero: &[u8], ones: &[u8], value: bool, work: &mut Work) -> Option<Vec<u8>> uses alloc {
+    let first = wires[0];
+    if first < 2 {
+        for i in 1usize..wires.len() { if wires[i] != first { return None; } }
+        if first == 0 { return copy(&zero); }
+        return copy(&ones);
+    }
+    let col = (first-2)/64;
+    let a = paths[col];
+    let b = paths[col+1];
+    if widths[col] == wires.len() {
+        for i in 0usize..wires.len() {
+            if wires[i] != 2+64*col+i { return None; }
+        }
+        return copy(&code[a..b]);
+    }
+    if wires.len() == 1 {
+        let mut out: Vec<u8> = vec_new();
+        if !append(&mut out,b"((") || !append(&mut out,&code[a..b]) || !append(&mut out,b" & ")
+            || !append_decimal(&mut out,1u64 << (((first-2)%64) as u32))
+            || !append(&mut out,b") != 0)") { return None; }
+        return Some(out);
+    }
+    if widths[col] != 1 || (work.guard != usize::MAX && work.guard != col) { return None; }
+    for i in 1usize..wires.len() { if wires[i] != first { return None; } }
+    work.guard = col;
+    if value { return copy(&ones); }
+    copy(&zero)
+}
+
+// At each level all lanes must use the same table. Descend together
+// through each pin, then use the resulting expressions as table inputs.
+fn lanes(g: &Graph, widths: &[usize], code: &[u8], paths: &[usize], wires: &[usize],
+         zero: &[u8], ones: &[u8], value: bool, depth: usize, work: &mut Work)
+    -> Option<Vec<u8>> uses alloc
+    decreases depth
+{
+    if !charge(&mut work,1) || depth == 0 { return None; }
+    if wires[0] < NODE {
+        let leaf = leaves(&widths,&code,&paths,&wires,&zero,&ones,value,&mut work)?;
+        if !charge(&mut work,leaf.len()) { return None; }
+        return Some(leaf);
+    }
+    let node = wires[0]-NODE;
+    let t = g.maps[node];
+    let count = g.offsets[node+1]-g.offsets[node];
+    for i in 1usize..wires.len() {
+        if wires[i] < NODE || g.maps[wires[i]-NODE] != t { return None; }
+    }
+    let mut inputs = [0usize;64];
+    let mut text: Vec<u8> = vec_new();
+    let mut ends = [0usize;11];
+    for j in 0usize..count {
+        for i in 0usize..wires.len() {
+            inputs[i] = g.pins[g.offsets[wires[i]-NODE]+j];
+        }
+        let part = lanes(&g,&widths,&code,&paths,&inputs[0..wires.len()],&zero,&ones,value,depth-1,&mut work)?;
+        if !append(&mut text,&part) { return None; }
+        ends[j+1] = text.len();
+    }
+    expand(&g.tables[g.starts[t]..g.starts[t+1]],&text,&ends,count,&zero,&ones,&mut work)
+}
+
+fn packed(g: &Graph, widths: &[usize], code: &[u8], paths: &[usize], zero: &[u8],
+          work: &mut Work) -> Option<Vec<u8>> uses alloc {
+    let ones = literal(g.roots.len(),true)?;
+    let yes = lanes(&g,&widths,&code,&paths,&g.roots,&zero,&ones,true,65,&mut work)?;
+    if work.guard != usize::MAX {
+        let col = work.guard;
+        let no = lanes(&g,&widths,&code,&paths,&g.roots,&zero,&ones,false,65,&mut work)?;
+        if !equal(&yes,&no) {
+            let mut out: Vec<u8> = vec_new();
+            if !append(&mut out,b"if ") || !append(&mut out,&code[paths[col]..paths[col+1]])
+                || !append(&mut out,b" { ") || !append(&mut out,&yes)
+                || !append(&mut out,b" } else { ") || !append(&mut out,&no)
+                || !append(&mut out,b" }") { return None; }
+            return Some(out);
+        }
+    }
+    Some(yes)
+}
+
+fn scalar(g: &Graph, widths: &[usize], code: &[u8], paths: &[usize], zero: &[u8],
+          work: &mut Work) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..g.roots.len() {
+        let test = lanes(&g,&widths,&code,&paths,&g.roots[i..i+1],b"false",b"true",false,65,&mut work)?;
+        if equal(&test,b"false") { continue; }
+        if out.len() != 0 && !append(&mut out,b" | ") { return None; }
+        let always = equal(&test,b"true");
+        if !always && (!append(&mut out,b"(if ") || !append(&mut out,&test)
+            || !append(&mut out,b" { ")) { return None; }
+        if !append_decimal(&mut out,1u64 << (i as u32)) || !append(&mut out,b"u")
+            || !append_decimal(&mut out,g.roots.len() as u64) { return None; }
+        if !always && (!append(&mut out,b" } else { ") || !append(&mut out,&zero)
+            || !append(&mut out,b" })")) { return None; }
+        if out.len() > SOURCE { return None; }
+    }
+    if out.len() == 0 { return copy(&zero); }
+    Some(out)
+}
+
+// Each column name occupies code[paths[i]..paths[i+1]]. Unused columns
+// may have empty paths, including unprojected optional payloads.
+pub fn expression(g: &Graph, widths: &[usize], code: &[u8], paths: &[usize])
+    -> Option<Vec<u8>> uses alloc {
+    if !valid(&g,&widths,&code,&paths) { return None; }
+    let mut work = Work { left: WORK, guard: usize::MAX };
+    let zero = literal(g.roots.len(),false)?;
+    let whole = packed(&g,&widths,&code,&paths,&zero,&mut work);
+    match whole {
+        Some(text) => {
+            if text.len() > SOURCE { return None; }
+            return copy(&text);
+        },
+        None => {},
+    }
+    scalar(&g,&widths,&code,&paths,&zero,&mut work)
+}
+
+// A chain can have small final text but consume the entire work budget
+// by expanding the same column name at every level.
+fn chain(n: usize) -> Graph uses alloc {
+    let mut g = graph::empty();
+    if n > 0 {
+        assert vec_try_reserve(&mut g.starts,1) && append(&mut g.tables,b"\x01\x00");
+        vec_push(&mut g.starts,2usize);
+    }
+    assert vec_try_reserve(&mut g.offsets,n) && vec_try_reserve(&mut g.pins,n)
+        && vec_try_reserve(&mut g.maps,n);
+    let mut pin = 2usize+7;
+    for i in 0usize..n {
+        vec_push(&mut g.pins,pin);
+        vec_push(&mut g.offsets,i+1);
+        vec_push(&mut g.maps,0usize);
+        pin = NODE+i;
+    }
+    assert vec_try_reserve(&mut g.roots,8) && vec_try_reserve(&mut g.parents,8);
+    for i in 0usize..8 {
+        vec_push(&mut g.roots,if i == 0 { pin } else { 0usize });
+        vec_push(&mut g.parents,if i == 0 { 1usize } else { 0usize });
+    }
+    g
+}
+
+fn refused(g: &Graph, widths: &[usize], code: &[u8], paths: &[usize]) -> bool uses alloc {
+    let result_code = expression(&g,&widths,&code,&paths);
+    match result_code { Some(_) => false, None => true, }
+}
+
+#[test]
+fn invalid_graph_or_projection_has_no_expression() uses alloc {
+    let mut g = chain(1);
+    let widths = [8usize,1];
+    let paths = [0usize,1,1];
+    let missing = [0usize,0,1];
+    let reversed = [0usize,2,1];
+    let narrow = [1usize,1];
+    let invalid = [8usize,7];
+    assert !refused(&g,&widths,b"v",&paths);
+    assert refused(&g,&widths,b"v",&missing);
+    assert refused(&g,&widths,b"v",&reversed);
+    assert refused(&g,&widths,b"v",&paths[0..2]);
+    assert refused(&g,&widths,b"vv",&paths);
+    assert refused(&g,&narrow,b"v",&paths);
+    assert refused(&g,&invalid,b"v",&paths);
+    g.pins[0] = 2+128;
+    assert refused(&g,&widths,b"v",&paths);
+    g.pins[0] = NODE;
+    assert refused(&g,&widths,b"v",&paths);
+    g.pins[0] = 2;
+    g.maps[0] = 1;
+    assert refused(&g,&widths,b"v",&paths);
+}
+
+fn limits() -> Option<()> uses alloc {
+    let widths = [8usize];
+    let paths = [0usize,1];
+    let ok = chain(64);
+    let deep = chain(65);
+    assert !refused(&ok,&widths,b"x",&paths);
+    assert refused(&deep,&widths,b"x",&paths);
+    let mut name: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut name,SOURCE);
+    for i in 0usize..SOURCE { vec_push(&mut name,120u8); }
+    let big = [0usize,16384];
+    assert refused(&ok,&widths,&name[0..16384],&big);
+    let direct = chain(0);
+    let small = expression(&direct,&widths,b"x",&paths)?;
+    assert equal(&small,b"(if ((x & 128) != 0) { 1u8 } else { 0u8 })");
+    let n = SOURCE-small.len()+1;
+    let exact = [0usize,n];
+    let extra = [0usize,n+1];
+    let text = expression(&direct,&widths,&name[0..n],&exact)?;
+    assert text.len() == SOURCE;
+    assert refused(&direct,&widths,&name[0..n+1],&extra);
+    Some(())
+}
+
+#[test]
+fn separate_depth_intermediate_and_source_budgets() uses alloc {
+    assert limits() == Some(());
+}

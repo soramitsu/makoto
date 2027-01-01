@@ -1,0 +1,139 @@
+mod real;
+mod point;
+mod history;
+mod pool;
+mod circulant;
+mod direct;
+mod flip;
+mod study;
+mod attach;
+mod pairs;
+mod diverse;
+
+// Restricted graph6 reader for n=42. Exactly 861 adjacency bits, then
+// three zero padding bits. Records in this file end with LF.
+fn decode(bytes: &[u8], g: &mut [u64]) -> bool {
+    if bytes.len() != 146 || bytes[0] != 105 || bytes[145] != 10 || g.len() < 42 { return false; }
+    for i in 1usize..145 {
+        if bytes[i] < 63 || bytes[i] > 126 { return false; }
+    }
+    if (bytes[144]-63)%8 != 0 { return false; }
+    for i in 0usize..g.len() { g[i] = 0; }
+    let mut at = 0usize;
+    for j in 1usize..42 {
+        for i in 0usize..j {
+            let v = (bytes[1+at/6]-63) as u64;
+            if v & (1u64 << ((5-at%6) as u32)) != 0 {
+                g[i] = g[i] | (1u64 << (j as u32));
+                g[j] = g[j] | (1u64 << (i as u32));
+            }
+            at += 1;
+        }
+    }
+    at == 861 && direct::valid(42,&g)
+}
+
+fn comma(n: u64) uses io { print_str(","); print_uint(n); }
+
+fn audit(data: &[u8]) -> bool uses io, alloc {
+    if data.len() != 328*146 { return false; }
+    let mut all = diverse::store(42);
+    let mut ends = diverse::store(43);
+    let mut g = [0u64;64];
+    let mut next = [0u64;64];
+    for i in 0usize..328 {
+        if !decode(&data[i*146..i*146+146],&mut g) || direct::total(42,&g) != Some(0u64) { return false; }
+        let p = diverse::keep(&mut all,&g,i);
+        if !p.fresh { return false; }
+    }
+    // Generate the entire one-vertex component of the first file row.
+    let mut part = diverse::store(42);
+    let seed = diverse::keep(&mut part,&all.rows[0..42],0);
+    assert seed.fresh;
+    let mut seen = [false;328];
+    let mut rows = [0usize;328];
+    let mut i = 0usize;
+    while i < part.keys.len() {
+        let v = diverse::keep(&mut all,&part.rows[42*i..42*i+42],i);
+        assert !v.fresh && !seen[v.at];
+        seen[v.at] = true; rows[i] = v.at;
+        diverse::expand(&mut part,i);
+        i += 1;
+    }
+    assert i == 48;
+    let mut foreign = 0usize;
+    let mut novel = 0usize;
+    let mut adj = [0u64;48];
+    print_str("row,reachable_same,other_catalog,unlisted,seen_again,component_neighbors\n");
+    for j in 0usize..48 {
+        let mut out = diverse::store(42);
+        let q = diverse::keep(&mut out,&part.rows[j*42..j*42+42],0);
+        assert q.fresh;
+        diverse::expand_pairs(&mut out,0);
+        let mut cross = 0usize;
+        let mut extra = 0usize;
+        for r in 1usize..out.keys.len() {
+            let slot = diverse::keep(&mut all,&out.rows[r*42..r*42+42],j);
+            if slot.at >= 328 {
+                extra += 1;
+                if slot.fresh {
+                    print_str("# outside catalog from="); print_uint((rows[j]+1) as u64);
+                    for k in 0usize..42 { comma(out.rows[42*r+k]); }
+                    println();
+                }
+            } else if !seen[slot.at] {
+                cross += 1;
+                print_str("# crossing="); print_uint((rows[j]+1) as u64); comma((slot.at+1) as u64); println();
+            } else {
+                for u in 0usize..48 {
+                    if rows[u] == slot.at { adj[j] = adj[j] | (1u64 << (u as u32)); }
+                }
+            }
+        }
+        assert flip::ones(adj[j]) as usize+cross+extra+1 == out.keys.len();
+        print_uint((rows[j]+1) as u64); comma(flip::ones(adj[j])); comma(cross as u64);
+        comma(extra as u64); comma(out.repeats); comma(adj[j]); println();
+        foreign += cross; novel += extra;
+    }
+    assert direct::valid(48,&adj);
+    print_str("# seeds=48 pairs=41328 other="); print_uint(foreign as u64);
+    print_str(" unlisted="); print_uint(novel as u64); println();
+    true
+}
+
+fn load(path: &[u8]) -> Result<bool,i64> uses alloc, fs, io {
+    let data = std::fs::read(&path,47888)?;
+    Ok(audit(&data))
+}
+
+fn main() -> u8 uses io, fs, alloc, env {
+    let mut path = [0u8;4096];
+    let n = os_arg(1,&mut path);
+    let mut rest = [0u8;1];
+    if n > 0 && os_arg(2,&mut rest) == -2 {
+        match load(&path[0..n as usize]) {
+            Ok(data) => { if data { return 0; } },
+            Err(e) => {}
+        }
+    }
+    eprint_bytes(b"expected the 328-record graph6 file or found an unlisted class\n");
+    1
+}
+
+#[test]
+fn format_controls() {
+    let mut record = [63u8;146];
+    record[0] = 105; record[145] = 10;
+    record[1] = 63+32+8; record[144] = 63+8;
+    let mut g = [0u64;64];
+    assert decode(&record,&mut g);
+    assert g[0] == 2 && g[1] == 5 && g[2] == 2 && g[41] == 1u64 << 40;
+    assert !decode(&record[0..145],&mut g);
+    record[144] += 1;
+    assert !decode(&record,&mut g);
+    record[144] -= 1; record[77] = 62;
+    assert !decode(&record,&mut g);
+    record[77] = 63; record[0] = 104;
+    assert !decode(&record,&mut g);
+}
+

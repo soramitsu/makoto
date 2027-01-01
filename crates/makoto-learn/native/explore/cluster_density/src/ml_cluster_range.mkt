@@ -1,0 +1,71 @@
+use ml_neighbors::built;
+use ml_neighbors_search::{Asked, around_all};
+use ml_neighbors_store::{is_stored, table, unpack};
+use ml_neighbors_tree::{is_grown, width_of};
+use ml_vec::{copied, filled, identity};
+
+fn is_built(ix: &Index) -> bool
+    ensures result ==> built(ix)
+{
+    is_stored(&ix.store)
+        && is_grown(&ix.tree)
+        && ix.store.dims <= 0x1fffffffffffffff
+        && (ix.tree.nodes == 0 || ix.tree.width == width_of(ix.tree.round, ix.store.dims))
+}
+
+pub fn placed(ix: &Index) -> Result<Placed, Error> {
+    if !is_built(&ix) {
+        return Err(Error::Shape);
+    }
+    let data = unpack(&ix.store)?;
+    let order = copied(&ix.store.order)?;
+    Ok(Placed { count: ix.store.count, dims: ix.store.dims, data: data, order: order })
+}
+
+/// Copy the part of `from` that begins at `start`.
+fn copy_part(from: &[f64], start: usize, out: &mut [f64]) -> bool
+    ensures out.len() == old(out).len()
+{
+    if start > from.len() || out.len() > from.len() - start {
+        return false;
+    }
+    ml_matrix_cells::copy(&from[start..start + out.len()], &mut out);
+    true
+}
+
+pub fn lists(ix: &Index, p: &Placed, from: usize, count: usize, radius: f64) -> Result<
+    Lists,
+    Error,
+> {
+    if !is_built(&ix) || count == usize::MAX {
+        return Err(Error::Shape);
+    }
+    let mut rows = table(count, ix.store.dims, 0.0)?;
+    let owner = identity(count)?;
+    let good = copy_part(&p.data, from *% p.dims, &mut rows);
+    if !good {
+        return Err(Error::Shape);
+    }
+    find(&ix, Asked { count: count, rows: rows, owner: owner }, radius)
+}
+
+fn find(ix: &Index, a: Asked, radius: f64) -> Result<Lists, Error>
+    uses alloc
+    requires built(ix) && a.count < usize::MAX
+    requires a.rows.len() == a.count * ix.store.dims && a.owner.len() == a.count
+{
+    let mut offsets = filled(a.count + 1, 0usize)?;
+    let mut distances: Vec<f64> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    around_all(&ix.store, &ix.tree, &a, true, radius, &mut offsets, &mut distances, &mut rows)?;
+    Ok(Lists { offsets: offsets, rows: rows, distances: distances })
+}
+
+pub fn next_count(count: usize, found: usize) -> usize {
+    let mean = if count == 0 { found } else { found / count };
+    let next = 0x100000 / (if mean < 0x100000 { mean + 1 } else { 0x100000 });
+    if next < 1 {
+        return 1;
+    }
+    if next > 4096 { 4096 } else { next }
+}

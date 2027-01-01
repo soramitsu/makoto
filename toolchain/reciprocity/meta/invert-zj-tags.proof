@@ -1,0 +1,167 @@
+; The BOUND and LOCAL assignments precede the short-circuit test.
+; A binary row overwrites both temporary values, even if word maps
+; one of the earlier tags to the same handle.
+(def ZjDispatch (-> RwAddr MsWord CxCmd CxCmd CxCmd)
+  (fn word RwAddr k MsWord binary CxCmd leaf CxCmd
+    (CxIf (McWordEq k (word Pk8)) binary
+      (CxIf (McWordEq k (word Pk9)) binary
+        (CxIf (McWordEq k (word Pk10)) binary
+          (CxIf (McWordEq k (word BpLet)) binary leaf))))))
+(def ZjLocal (-> RwAddr MsWord MsWord CxCmd (-> MsWord MsWord CxCmd) MsWord CxCmd)
+  (fn word RwAddr k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd) l MsWord
+    (CxIf (McWordEq k (word Pk3))
+      (ZjDispatch word k binary (cont l x))
+      (ZjDispatch word k binary (cont l McZero)))))
+(def ZjTags (-> RwAddr JwIndex BiI MsWord MsWord CxCmd (-> MsWord MsWord CxCmd) CxCmd)
+  (fn word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+    (let next (ZjLocal word k x binary cont)
+      (CxIf (McWordEq k (word Pk2))
+        (CxAdd max (idx x) Pk1 (fn n BiI (next (word n))))
+        (next McZero)))))
+(def ZjAny (-> RwAddr MsWord Prop)
+  (fn word RwAddr k MsWord
+    (Or (McWordEq k (word Pk8)) (Or (McWordEq k (word Pk9))
+      (Or (McWordEq k (word Pk10)) (McWordEq k (word BpLet)))))))
+
+; The sum must pass both checks with the same remaining capacity.
+(def ZjLoose (-> RwAddr JwIndex BiI MsWord MsWord MsWord Prop)
+  (fn word RwAddr idx JwIndex max BiI k MsWord x MsWord l MsWord
+    (Pi P (-> MsWord Prop)
+      (-> (Pi room BiI n BiI
+            (-> (McWordEq k (word Pk2)) (BiLe Pk1 max) (CxDiff max Pk1 room)
+                (BiLe (idx x) room) (PdPlus (idx x) Pk1 n) (P (word n))))
+          (-> (Not (McWordEq k (word Pk2))) (P McZero)) (P l)))))
+(def ZjFree (-> RwAddr MsWord MsWord MsWord Prop)
+  (fn word RwAddr k MsWord x MsWord f MsWord
+    (Pi P (-> MsWord Prop)
+      (-> (-> (McWordEq k (word Pk3)) (P x))
+          (-> (Not (McWordEq k (word Pk3))) (P McZero)) (P f)))))
+
+(thm ZjChoose
+  (Pi word RwAddr k MsWord binary CxCmd leaf CxCmd H RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZjDispatch word k binary leaf) H b ok)
+        (Pi R Prop (-> (-> (ZjAny word k) (CxOk binary H b ok) R)
+                       (-> (KzLeaf word k) (CxOk leaf H b ok) R) R))))
+  (fn word RwAddr k MsWord binary CxCmd leaf CxCmd H RwAddr b BiI ok CxEnd
+      run (CxOk (ZjDispatch word k binary leaf) H b ok)
+      R Prop yes (-> (ZjAny word k) (CxOk binary H b ok) R)
+      no (-> (KzLeaf word k) (CxOk leaf H b ok) R)
+    (let A (McWordEq k (word Pk8)) (let B (McWordEq k (word Pk9))
+    (let C (McWordEq k (word Pk10)) (let D (McWordEq k (word BpLet))
+    (let last (CxIf D binary leaf) (let app (CxIf C binary last) (let lam (CxIf B binary app)
+    (let rest (inr A (Or B (Or C D)))
+    (let tail (inr B (Or C D))
+      (CxCase A binary lam H b ok run R
+        (fn a A (yes (inl A (Or B (Or C D)) a)))
+        (fn na (Not A) one (CxOk lam H b ok)
+          (CxCase B binary app H b ok one R
+            (fn u B (yes (rest (inl B (Or C D) u))))
+            (fn nb (Not B) two (CxOk app H b ok)
+              (CxCase C binary last H b ok two R
+                (fn c C (yes (rest (tail (inl C D c)))))
+                (fn nc (Not C) three (CxOk last H b ok)
+                  (CxCase D binary leaf H b ok three R
+                    (fn d D (yes (rest (tail (inr C D d)))))
+                    (fn nd (Not D)
+                      (no (pair (Not A) (And (Not B) (And (Not C) (Not D))) na
+                        (pair (Not B) (And (Not C) (Not D)) nb
+                          (pair (Not C) (Not D) nc nd)))))))))))))))))))))))
+
+; Preserve both assignments even on the path that overwrites them.
+(thm ZjPrefix
+  (Pi word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZjTags word idx max k x binary cont) H b ok)
+        (Pi R Prop (-> (Pi l MsWord f MsWord
+          (-> (ZjLoose word idx max k x l) (ZjFree word k x f)
+              (CxOk (ZjDispatch word k binary (cont l f)) H b ok) R)) R))))
+  (fn word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd
+      run (CxOk (ZjTags word idx max k x binary cont) H b ok)
+      R Prop give (Pi l MsWord f MsWord
+        (-> (ZjLoose word idx max k x l) (ZjFree word k x f)
+            (CxOk (ZjDispatch word k binary (cont l f)) H b ok) R))
+    (let A (McWordEq k (word Pk2)) (let B (McWordEq k (word Pk3))
+    (let next (ZjLocal word k x binary cont)
+    (let finish (fn l MsWord loose (ZjLoose word idx max k x l) branch (CxOk (next l) H b ok)
+          (CxCase B (ZjDispatch word k binary (cont l x)) (ZjDispatch word k binary (cont l McZero))
+            H b ok branch R
+            (fn local B (give l x loose
+              (fn P (-> MsWord Prop) set (-> B (P x)) skip (-> (Not B) (P McZero)) (set local))))
+            (fn other (Not B) (give l McZero loose
+              (fn P (-> MsWord Prop) set (-> B (P x)) skip (-> (Not B) (P McZero)) (skip other))))))
+    (let i (idx x)
+    (let bound (fn n BiI (next (word n)))
+    (let sum (CxCalc PdPlus i Pk1 bound)
+    (let check (fn room BiI (CxCheck (BiLe i room) sum))
+    (let sub (CxCalc CxDiff max Pk1 check)
+    (let set (fn P (-> MsWord Prop) (Pi room BiI n BiI
+          (-> A (BiLe Pk1 max) (CxDiff max Pk1 room) (BiLe i room) (PdPlus i Pk1 n) (P (word n)))))
+      (CxCase A (CxAdd max i Pk1 bound) (next McZero) H b ok run R
+        (fn yes A add (CxOk (CxAdd max i Pk1 bound) H b ok)
+          (CxChecked (BiLe Pk1 max) sub H b ok add R
+            (fn fits (BiLe Pk1 max) minus (CxOk sub H b ok)
+              (minus R
+                (fn room BiI diff (CxDiff max Pk1 room) guarded (CxOk (check room) H b ok)
+                  (CxChecked (BiLe i room) sum H b ok guarded R
+                    (fn limit (BiLe i room) plus (CxOk sum H b ok)
+                      (plus R
+                        (fn n BiI fact (PdPlus i Pk1 n)
+                          (finish (word n)
+                            (fn P (-> MsWord Prop) use (set P) skip (-> (Not A) (P McZero))
+                              (use room n yes fits diff limit fact))))))))))))
+        (fn no (Not A)
+          (finish McZero
+            (fn P (-> MsWord Prop) use (set P) skip (-> (Not A) (P McZero))
+              (skip no)))))))))))))))))
+
+(thm ZjRead
+  (Pi word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZjTags word idx max k x binary cont) H b ok)
+        (Pi R Prop
+          (-> (-> (ZjAny word k) (CxOk binary H b ok) R)
+              (Pi l MsWord f MsWord
+                (-> (KzLeaf word k) (ZjLoose word idx max k x l) (ZjFree word k x f)
+                    (CxOk (cont l f) H b ok) R)) R))))
+  (fn word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd
+      run (CxOk (ZjTags word idx max k x binary cont) H b ok)
+      R Prop yes (-> (ZjAny word k) (CxOk binary H b ok) R)
+      no (Pi l MsWord f MsWord
+            (-> (KzLeaf word k) (ZjLoose word idx max k x l) (ZjFree word k x f)
+                (CxOk (cont l f) H b ok) R))
+    (ZjPrefix word idx max k x binary cont H b ok run R
+      (fn l MsWord f MsWord loose (ZjLoose word idx max k x l) free (ZjFree word k x f)
+          pick (CxOk (ZjDispatch word k binary (cont l f)) H b ok)
+        (ZjChoose word k binary (cont l f) H b ok pick R yes
+          (fn leaf (KzLeaf word k) (no l f leaf loose free)))))))
+
+; Reconstruct the checked prefix from its two assignments and the
+; final branch. This direction retains the short-circuit decisions.
+(thm ZjResume
+  (Pi word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd l MsWord f MsWord
+    (-> (ZjLoose word idx max k x l) (ZjFree word k x f)
+        (CxOk (ZjDispatch word k binary (cont l f)) H b ok)
+        (CxOk (ZjTags word idx max k x binary cont) H b ok)))
+  (fn word RwAddr idx JwIndex max BiI k MsWord x MsWord binary CxCmd cont (-> MsWord MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd l MsWord f MsWord
+      loose (ZjLoose word idx max k x l) free (ZjFree word k x f)
+      pick (CxOk (ZjDispatch word k binary (cont l f)) H b ok)
+    (let A (McWordEq k (word Pk2)) (let B (McWordEq k (word Pk3))
+    (let next (ZjLocal word k x binary cont)
+    (let body (fn v MsWord (ZjDispatch word k binary (cont l v)))
+    (let select (free (fn v MsWord (-> (CxOk (body v) H b ok) (CxOk (next l) H b ok)))
+          (CxOkYes B (body x) (body McZero) H b ok)
+          (CxOkNo B (body x) (body McZero) H b ok) pick)
+    (let i (idx x) (let set (fn n BiI (next (word n)))
+    (let add (CxAdd max i Pk1 set)
+      (loose (fn v MsWord (-> (CxOk (next v) H b ok)
+                (CxOk (ZjTags word idx max k x binary cont) H b ok)))
+        (fn room BiI n BiI same A fits (BiLe Pk1 max) diff (CxDiff max Pk1 room)
+            limit (BiLe i room) sum (PdPlus i Pk1 n) run (CxOk (set n) H b ok)
+          (CxOkYes A add (next McZero) H b ok same
+            (CxOkAdd max i Pk1 room n set H b ok fits diff limit sum run)))
+        (CxOkNo A add (next McZero) H b ok)
+        select)))))))))))

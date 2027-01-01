@@ -1,0 +1,92 @@
+use ml_deflate::Level;
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_paint::Rgba;
+use ml_scene::{Drawing, Scene};
+use ml_typeface::{Edition, Outcome};
+
+/// What lies beneath the drawing.
+#[derive(Copy)]
+pub enum Ground {
+    /// The background of the scene, or nothing where it has none.
+    Scene,
+    /// Nothing, also where the scene has a background.
+    Clear,
+    /// This colour. Its opacity is ignored.
+    Paint(Rgba),
+}
+
+#[derive(Copy)]
+pub struct Options {
+    /// Pixels per inch. A scene measures in points, of which 72 are an inch.
+    pub ppi: f64,
+    pub ground: Ground,
+    /// The work spent on the compression of a PNG file.
+    pub level: Level,
+}
+
+/// 150 pixels per inch, the background of the scene, well compressed.
+pub fn options() -> Options;
+
+/// A picture: rows from top to bottom, each from left to right, with four bytes for each pixel: red,
+/// green, blue and opacity. The colours are not multiplied by the opacity.
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub outcome: Outcome,
+}
+
+/// The same with 16 bits for each number.
+pub struct Deep {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u16>,
+    pub outcome: Outcome,
+}
+
+/// The largest number of pixels of a picture.
+pub const MOST: usize = 536870912;
+
+/// The drawing as a picture. The upper left corner of the page is that of the picture, which has as
+/// many whole pixels in both directions as the page touches.
+///
+/// **Every label is missing** and reported as `Lost::Glyph`: a picture needs the outlines of a font. With
+/// `render_in` it has them. `outcome.named` is empty. A scene that was laid out in loaded fonts is refused
+/// with `Error::Domain`, by `render_deep` and `png` too.
+///
+/// * A pixel is covered by the area of a shape inside its square, not by samples. Curves become
+///   straight lines within 1/256 of a pixel.
+/// * Colours are blended in the numbers of sRGB as they are, as PDF viewers do.
+/// * Images are averaged over each pixel, see `ml_raster_picture::draw_image`.
+/// * Working memory is bounded by the picture and not by the scene.
+///
+/// Errors are the fault of the scene, `Error::Shape` for a group without an end, `Error::Domain` for
+/// a resolution that is not a positive number, `Error::Limit` for more than `MOST` pixels, and
+/// `Error::Memory`.
+pub fn render(scene: &Scene, options: &Options) -> Result<Picture, Error>
+    uses alloc;
+
+/// The drawing with text in the fonts that are lent, which `ml_typeface_load::load` reads. Letters are
+/// filled like any other shape, at their exact places and without hints. `ml_raster_type::letters` says
+/// which font draws what. `outcome.named` lists the text that no font has. A scene that was laid out in
+/// loaded fonts needs the same ones in the same order, and `Error::Domain` means one that is missing.
+pub fn render_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Picture, Error>
+    uses alloc;
+
+/// The same with 16 bits for each number. It takes no longer, as all blending has 16 bits.
+pub fn render_deep(scene: &Scene, options: &Options) -> Result<Deep, Error>
+    uses alloc;
+
+pub fn render_deep_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Deep, Error>
+    uses alloc;
+
+/// The drawing as a PNG file with 8 bits, which states the resolution. It has opacity only if
+/// nothing lies beneath the drawing. The title and the description of the scene are in the file, as
+/// `ml_png::append_titled` writes them.
+pub fn png(scene: &Scene, options: &Options) -> Result<Drawing, Error>
+    uses alloc;
+
+/// `png` with text, as in `render_in`.
+pub fn png_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Edition, Error>
+    uses alloc;

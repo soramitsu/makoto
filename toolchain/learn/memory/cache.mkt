@@ -1,0 +1,122 @@
+// The field search counts every intervention. After that search only the
+// zero record carries over. Each new projected point costs one teacher call.
+use model::Model;
+use model::Axis;
+use oracle::Teacher;
+
+pub const QUERIES: usize = 65536;
+pub const OK: usize = 0;
+pub const TEACHER: usize = 1;
+pub const RANGE: usize = 2;
+pub const BUDGET: usize = 3;
+pub const DEPTH: usize = 4;
+
+pub struct Cache {
+    pub status: usize,
+    pub calls: usize,
+    maximum: u64,
+    columns: Vec<usize>,
+    full: Vec<u64>,
+    // Keys and labels in first-visit order, plus a separate hash index.
+    points: Vec<u64>,
+    labels: Vec<u64>,
+    slots: Vec<usize>,
+}
+
+fn hash(point: &[u64]) -> usize {
+    let mut h = 0x9e3779b97f4a7c15u64;
+    for i in 0usize..point.len() {
+        h = (h ^ point[i]) *% 0xbf58476d1ce4e5b9;
+        h ^= h >> 31;
+    }
+    (h ^ (h >> 17)) as usize
+}
+
+fn index(points: &[u64], n: usize, size: usize) -> Vec<usize> uses alloc {
+    let mut slots: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut slots, size);
+    for i in 0usize..size { vec_push(&mut slots, 0usize); }
+    let count = if n == 0 { 1usize } else { points.len()/n };
+    for i in 0usize..count {
+        let mut at = hash(&points[i*n..(i+1)*n]) & (size-1);
+        while slots[at] != 0 { at = (at+1) & (size-1); }
+        slots[at] = i+1;
+    }
+    slots
+}
+
+pub fn begin(axes: &[Axis], fields: usize, output: usize, base: u64, calls: usize) -> Cache uses alloc {
+    let mut columns: Vec<usize> = vec_new();
+    let mut full: Vec<u64> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    let mut points: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut columns, axes.len()) && vec_try_reserve(&mut points, axes.len());
+    assert vec_try_reserve(&mut full, fields) && vec_try_reserve(&mut labels, 1);
+    for i in 0usize..fields { vec_push(&mut full, 0u64); }
+    for i in 0usize..axes.len() {
+        vec_push(&mut columns, axes[i].column);
+        vec_push(&mut points, 0u64);
+    }
+    vec_push(&mut labels, base);
+    let slots = index(&points, columns.len(), 16);
+    let c = Cache { status: OK, calls: calls, maximum: model::limit(output),
+        columns: columns, full: full, points: points, labels: labels, slots: slots };
+    c
+}
+
+fn find(c: &Cache, point: &[u64]) -> usize {
+    let mask = c.slots.len()-1;
+    let mut at = hash(&point) & mask;
+    while c.slots[at] != 0 {
+        let base = (c.slots[at]-1)*point.len();
+        let mut same = true;
+        for j in 0usize..point.len() {
+            if point[j] != c.points[base+j] { same = false; break; }
+        }
+        if same { break; }
+        at = (at+1) & mask;
+    }
+    at
+}
+
+pub fn query(c: &mut Cache, t: &mut Teacher, point: &[u64]) -> Option<u64> uses alloc {
+    if c.status != OK || point.len() != c.columns.len() { return None; }
+    let mut at = find(&c, &point);
+    if c.slots[at] != 0 { return Some(c.labels[c.slots[at]-1]); }
+    let id = c.labels.len();
+    if c.calls >= QUERIES || c.points.len() >= 8388608 {
+        c.status = BUDGET;
+        return None;
+    }
+    if id*2 >= c.slots.len() {
+        let larger = index(&c.points, point.len(), c.slots.len()*2);
+        c.slots = larger;
+        at = find(&c, &point);
+    }
+    if !vec_try_reserve(&mut c.points, point.len()) || !vec_try_reserve(&mut c.labels, 1) {
+        c.status = BUDGET;
+        return None;
+    }
+    for i in 0usize..point.len() { c.full[c.columns[i]] = point[i]; }
+    c.calls += 1;
+    let y = match oracle::query(&mut t, &c.full) {
+        Some(value) => value,
+        None => { c.status = TEACHER; return None; },
+    };
+    if y > c.maximum { c.status = RANGE; return None; }
+    for i in 0usize..point.len() { vec_push(&mut c.points, point[i]); }
+    vec_push(&mut c.labels, y);
+    c.slots[at] = id+1;
+    Some(y)
+}
+
+pub fn agrees(c: &Cache, m: &Model, work: &mut [u64]) -> bool {
+    let n = c.columns.len();
+    for i in 0usize..c.labels.len() {
+        match model::evaluate(&m, &c.points[i*n..(i+1)*n], true, &mut work) {
+            Some(y) => { if y != c.labels[i] { return false; } },
+            None => { return false; },
+        }
+    }
+    true
+}

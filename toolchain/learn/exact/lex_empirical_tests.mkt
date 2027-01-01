@@ -1,0 +1,79 @@
+use std::bytes::equal;
+
+fn fit(e: &leval_table::Examples, family: usize, budget: BigInt) -> Option<lex_observed::Fit> uses alloc {
+    let mut policy = options::defaults();
+    policy.family = family;
+    policy.max_error = budget;
+    let declared: Vec<u64> = vec_new();
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let mut choices: Vec<search::Candidate> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut choices,&mut problem)
+}
+
+fn check(text: &[u8], family: usize, budget: BigInt, expected: &[u8]) -> Option<()> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let table = leval_table::parse(&text,&mut problem);
+    if problem.len() != 0 { return None; }
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() != 0 { return None; }
+    let fitted = fit(&e,family,budget)?;
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    lex_empirical::add(&mut d,root,&e,&fitted)?;
+    let actual = cert_value::canonical(&d,root);
+    assert equal(&actual,&expected);
+    Some(())
+}
+
+#[test]
+fn noncontiguous_rows_match_the_recorded_array_report() uses alloc {
+    // Rows 6 and 8 are held. The recorded digests cover both inputs and
+    // both outputs, with false and true encoded as decimal 0 and 1.
+    let rows = b"{\"input_types\":[\"BigInt\",\"bool\"],\"output_type\":\"i16\",\"examples\":[[[0,false],[0,1]],[[0,true],[1,1]],[[1,false],[3,-1]],[[1,true],[4,-1]],[[2,false],[6,-3]],[[2,true],[7,-3]],[[3,false],[9,-5]],[[3,true],[10,-5]],[[4,false],[12,-7]],[[4,true],[13,-7]]]}";
+    let expected = b"{\"empirical\":{\"counterexamples_added\":0,\"exhaustive\":false,\"holdout\":{\"exact\":2,\"inputs\":2,\"max_error\":\"0\",\"total_error\":\"0\"},\"holdout_digest\":\"sha256:e7925fd1ed08e28595e68473d2ca013066a20724207718c29e1fdc4f0558d770\",\"rounds\":1,\"sampling\":\"examples\",\"training\":{\"exact\":8,\"inputs\":8,\"max_error\":\"0\",\"total_error\":\"0\"},\"training_digest\":\"sha256:d610eb9a1a6e73bb371478f3e0f92260edbcc5c13e5f0d21e1bd3f9f53a7e5c7\"}}";
+    assert check(&rows,options::AFFINE,0,&expected) == Some(());
+}
+
+#[test]
+fn empty_holdout_has_a_null_score_and_the_empty_array_digest() uses alloc {
+    let rows = b"[[0,0],[1,4],[2,9],[3,0]]";
+    let held = cert_digest::of(b"source",b"[]");
+    let train = cert_digest::of(b"source",b"[[\"0\",\"0\"],[\"1\",\"4\"],[\"2\",\"9\"],[\"3\",\"0\"]]");
+    let expected = cert_text::fill(b"{\"empirical\":{\"counterexamples_added\":0,\"exhaustive\":false,\"holdout\":null,\"holdout_digest\":\"{}\",\"rounds\":1,\"sampling\":\"examples\",\"training\":{\"exact\":1,\"inputs\":4,\"max_error\":\"5\",\"total_error\":\"13\"},\"training_digest\":\"{}\"}}",&held,&train,b"");
+    assert check(&rows,options::CONSTANT,5,&expected) == Some(());
+}
+
+#[test]
+fn counterexample_is_hashed_after_the_original_training_rows() uses alloc {
+    // Only row 6 fails the first holdout. Use the measured labels in the
+    // reference bytes, including the ones the fitted model approximates.
+    let rows = b"[[0,[0,0]],[1,[2,2]],[2,[1,2]],[3,[1,1]],[4,[1,1]],[5,[1,1]],[6,[1,4]],[7,[1,1]],[8,[1,2]],[9,[1,1]]]";
+    let held = cert_digest::of(b"source",b"[[\"8\",\"1\",\"2\"]]");
+    let train = cert_digest::of(b"source",b"[[\"0\",\"0\",\"0\"],[\"1\",\"2\",\"2\"],[\"2\",\"1\",\"2\"],[\"3\",\"1\",\"1\"],[\"4\",\"1\",\"1\"],[\"5\",\"1\",\"1\"],[\"7\",\"1\",\"1\"],[\"9\",\"1\",\"1\"],[\"6\",\"1\",\"4\"]]");
+    let expected = cert_text::fill(b"{\"empirical\":{\"counterexamples_added\":1,\"exhaustive\":false,\"holdout\":{\"exact\":1,\"inputs\":1,\"max_error\":\"0\",\"total_error\":\"0\"},\"holdout_digest\":\"{}\",\"rounds\":2,\"sampling\":\"examples\",\"training\":{\"exact\":1,\"inputs\":9,\"max_error\":\"2\",\"total_error\":\"11\"},\"training_digest\":\"{}\"}}",&held,&train,b"");
+    assert check(&rows,options::CONSTANT,2,&expected) == Some(());
+}
+
+fn invalid() -> Option<()> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let table = leval_table::parse(b"[[0,2],[1,2]]",&mut problem);
+    if problem.len() != 0 { return None; }
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() != 0 { return None; }
+    let mut fitted = fit(&e,options::CONSTANT,0)?;
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    fitted.train[1] = 0;
+    assert lex_empirical::add(&mut d,root,&e,&fitted) == None;
+    fitted.train[1] = 2;
+    assert lex_empirical::add(&mut d,root,&e,&fitted) == None;
+    assert cert_value::size(&d,root) == 0;
+    Some(())
+}
+
+#[test]
+fn repeated_or_out_of_range_ids_cannot_publish_a_partial_summary() uses alloc {
+    assert invalid() == Some(());
+}

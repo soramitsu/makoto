@@ -1,0 +1,264 @@
+use learn_failure::{hushed, made, plain, put};
+use learn_model_int::{max, min};
+
+pub fn form(width: usize, i: usize, u: i64, j: usize, v: i64) -> Result<Linear, Failure> {
+    let mut weights = made(width, 0i64)?;
+    if i < weights.len() {
+        weights[i] = u;
+    }
+    if j < weights.len() {
+        weights[j] = v;
+    }
+    Ok(Linear { bias: 0, weights: weights })
+}
+
+/// Append a form to `plain`, and its magnitude to `bent`.
+fn both(
+    plain: &mut Vec<Coordinate>,
+    bent: &mut Vec<Coordinate>,
+    d: usize,
+    i: usize,
+    u: i64,
+    j: usize,
+    v: i64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let first = form(d, i, u, j, v)?;
+    let again = form(d, i, u, j, v)?;
+    let opposite = form(d, i, 0i64 -% u, j, 0i64 -% v)?;
+    put(&mut plain, Coordinate { first: first, second: None })?;
+    put(&mut bent, Coordinate { first: again, second: Some(opposite) })?;
+    Ok(())
+}
+
+/// Sums and differences of all pairs of features with weights `a` and `b`.
+fn pairs(
+    plain: &mut Vec<Coordinate>,
+    bent: &mut Vec<Coordinate>,
+    d: usize,
+    a: i64,
+    b: i64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..d {
+        for j in i + 1..d {
+            both(&mut plain, &mut bent, d, i, a, j, b)?;
+            both(&mut plain, &mut bent, d, i, a, j, 0i64 -% b)?;
+        }
+    }
+    Ok(())
+}
+
+/// The greater of two features, and the greater of their negations.
+fn extremes(bent: &mut Vec<Coordinate>, d: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..d {
+        for j in i + 1..d {
+            for k in 0..2u32 {
+                let sign: i64 = if k == 0 { 1 } else { -1 };
+                let first = form(d, i, sign, i, sign)?;
+                let second = form(d, j, sign, j, sign)?;
+                put(&mut bent, Coordinate { first: first, second: Some(second) })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn directions(d: usize) -> Result<Vec<Coordinate>, Failure> {
+    if d > 16 {
+        return Err(plain(Error::Limit));
+    }
+    let all = assembled(d)?;
+    if all.len() < d {
+        return Err(plain(Error::Shape));
+    }
+    Ok(all)
+}
+
+fn assembled(d: usize) -> Result<Vec<Coordinate>, Failure>
+    uses alloc
+{
+    let mut straight: Vec<Coordinate> = vec_new();
+    let mut bent: Vec<Coordinate> = vec_new();
+    for i in 0..d {
+        both(&mut straight, &mut bent, d, i, 1, i, 1)?;
+    }
+    let limit: i64 = if d <= 4 { 3 } else if d <= 8 { 2 } else { 1 };
+    for degree in 2..2 * limit + 1 {
+        for a in 1..limit + 1 {
+            let b: i64 = degree - a;
+            if b >= 1 && b <= limit && (a != b || a == 1) {
+                pairs(&mut straight, &mut bent, d, a, b)?;
+            }
+        }
+    }
+    extremes(&mut bent, d)?;
+    for i in 0..bent.len() {
+        if i < bent.len() {
+            put(&mut straight, bent[i].copied()?)?;
+        }
+    }
+    Ok(straight)
+}
+
+/// `a / b` rounded toward negative infinity.
+fn floor(a: i64, b: i64) -> i64
+    requires b > 0
+{
+    let q: i64 = a / b;
+    if a % b < 0 { q -% 1 } else { q }
+}
+
+/// The interval of `b` for one `a`. It is empty when the first number exceeds the second.
+fn interval(low: &[[i64; 2]], high: &[[i64; 2]], a: i64) -> (i64, i64) {
+    let mut lower: i64 = -64;
+    let mut upper: i64 = 64;
+    for i in 0..high.len() {
+        for j in 0..low.len() {
+            let dx: i64 = high[i][0] -% low[j][0];
+            let dy: i64 = high[i][1] -% low[j][1];
+            if dy > 0 {
+                lower = max(lower, floor((0i64 -% a) *% dx, dy) +% 1);
+            } else if dy < 0 && dy > i64::MIN {
+                upper = min(upper, floor(a *% dx -% 1, -dy));
+            } else if a *% dx <= 0 {
+                lower = 65;
+            }
+            if lower > upper {
+                return (lower, upper);
+            }
+        }
+    }
+    (lower, upper)
+}
+
+fn primitive(a: i64, b: i64) -> bool {
+    let mut x: i64 = magnitude(a);
+    let mut y: i64 = magnitude(b);
+    while y > 0
+        decreases y
+    {
+        let rest: i64 = remainder(x, y);
+        x = y;
+        y = rest;
+    }
+    x == 1
+}
+
+/// `a % b` for a dividend that is not negative.
+fn remainder(a: i64, b: i64) -> i64
+    requires b > 0
+    ensures 0 <= result && result < b
+{
+    let r: i64 = a % b;
+    if r < 0 || r >= b { 0 } else { r }
+}
+
+fn magnitude(n: i64) -> i64 {
+    if n < 0 { 0i64 -% n } else { n }
+}
+
+pub fn normals(low: &[[i64; 2]], high: &[[i64; 2]]) -> Result<Vec<(i64, i64)>, Failure> {
+    match enumerated(&low, &high) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn enumerated(low: &[[i64; 2]], high: &[[i64; 2]]) -> Result<Vec<(i64, i64)>, Failure>
+    uses alloc
+{
+    let mut found: Vec<(i64, i64)> = vec_new();
+    for a in -64..65i64 {
+        let (lower, upper) = interval(&low, &high, a);
+        for b in -64..65i64 {
+            if lower <= b && b <= upper && primitive(a, b) {
+                put(&mut found, (a, b))?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+impl Separator {
+    pub fn project(&self, x: [i64; 2]) -> i64 {
+        if x[0] == 0 && x[1] == 0 {
+            return 0;
+        }
+        let z: i64 = self.a *% x[0] +% self.b *% x[1];
+        if self.folded { magnitude(z) } else { z }
+    }
+
+    /// The least and greatest value over some points.
+    fn range(&self, points: &[[i64; 2]]) -> (i64, i64) {
+        let mut lo: i64 = i64::MAX;
+        let mut hi: i64 = i64::MIN;
+        for i in 0..points.len() {
+            let z = self.project(points[i]);
+            lo = min(lo, z);
+            hi = max(hi, z);
+        }
+        (lo, hi)
+    }
+
+    pub fn fit(
+        a: i64,
+        b: i64,
+        folded: bool,
+        low: &[[i64; 2]],
+        high: &[[i64; 2]],
+    ) -> Option<Separator> {
+        let empty = Separator { a: a, b: b, folded: folded, first: 0, second: 0 };
+        let (l0, l1) = empty.range(&low);
+        let (h0, h1) = empty.range(&high);
+        if l1 < h0 {
+            return Some(Separator { a: a, b: b, folded: folded, first: l1, second: h0 });
+        }
+        if h1 < l0 {
+            return Some(Separator { a: a, b: b, folded: folded, first: l0, second: h1 });
+        }
+        None
+    }
+}
+
+pub fn separators(low: &[[i64; 2]], high: &[[i64; 2]]) -> Result<Vec<Separator>, Failure> {
+    match fitted(&low, &high) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn fitted(low: &[[i64; 2]], high: &[[i64; 2]]) -> Result<Vec<Separator>, Failure>
+    uses alloc
+{
+    let mut fits: Vec<Separator> = vec_new();
+    let along = normals(&low, &high)?;
+    for i in 0..along.len() {
+        if i < along.len() {
+            keep(&mut fits, Separator::fit(along[i].0, along[i].1, false, &low, &high))?;
+        }
+    }
+    // For |a*x+b*y| the overall sign is immaterial. Search a smaller box
+    // because the two classes need not have linearly separable preimages.
+    for a in 0..17i64 {
+        for b in -16..17i64 {
+            if (a > 0 || b > 0) && primitive(a, b) {
+                keep(&mut fits, Separator::fit(a, b, true, &low, &high))?;
+            }
+        }
+    }
+    Ok(fits)
+}
+
+fn keep(fits: &mut Vec<Separator>, s: Option<Separator>) -> Result<(), Failure>
+    uses alloc
+{
+    match s {
+        Some(v) => put(&mut fits, v),
+        None => Ok(()),
+    }
+}

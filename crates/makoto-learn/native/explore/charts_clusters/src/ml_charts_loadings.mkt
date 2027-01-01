@@ -1,0 +1,306 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on};
+use ml_charts_page::{blank, brief, laid_out, page_width, plain_name, tell_all, title_from};
+use ml_charts_text::{count, counted, decimals};
+use ml_colormap::Map;
+use ml_plot_theme::column;
+use ml_real::is_finite;
+use ml_stats_order::order;
+use ml_vec::push;
+
+pub fn loading_options() -> LoadingOptions {
+    LoadingOptions {
+        theme: column(),
+        most: 60,
+        most_parts: 16,
+        sorted: true,
+        limit: 0.0 / 0.0,
+        places: 2,
+        grow: true,
+        stated: true,
+    }
+}
+
+/// The loading of variable `i` on component `j` of `parts`.
+fn loading(l: &Loadings, i: usize, j: usize) -> f64 {
+    let k: usize = i *% l.parts.len() +% j;
+    if k < l.values.len() { l.values[k] } else { 0.0 / 0.0 }
+}
+
+/// The least of two numbers.
+fn least(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// The size of a loading, with 0 for a missing one.
+fn size(l: &Loadings, i: usize, j: usize) -> f64 {
+    let x = f64_abs(loading(&l, i, j));
+    if is_finite(x) { x } else { 0.0 }
+}
+
+/// The variables with the largest sums of squares over the first `parts` components, in their own order.
+fn largest(l: &Loadings, most: usize, parts: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let n = l.variables.len();
+    let mut sums: Vec<f64> = vec_new();
+    for i in 0..n {
+        let mut sum: f64 = 0.0;
+        for j in 0..parts {
+            sum += size(&l, i, j) * size(&l, i, j);
+        }
+        push(&mut sums, 0.0 - sum)?;
+    }
+    let ranks = order(&sums)?;
+    let mut keep = ml_vec::filled(n, false)?;
+    for r in 0..ranks.len() {
+        if r < most {
+            mark(&mut keep, ranks[r]);
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..keep.len() {
+        if i < keep.len() && keep[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+fn mark(keep: &mut [bool], i: usize) {
+    if i < keep.len() {
+        keep[i] = true;
+    }
+}
+
+/// The component on which a variable has its largest loading, the first one of equals.
+fn home(l: &Loadings, i: usize, parts: usize) -> usize {
+    let mut best: usize = 0;
+    let mut most: f64 = 0.0;
+    for j in 0..parts {
+        if size(&l, i, j) > most {
+            most = size(&l, i, j);
+            best = j;
+        }
+    }
+    best
+}
+
+/// The variables by their components, and from the largest loading down for each component.
+fn arranged(l: &Loadings, rows: &[usize], parts: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..parts {
+        let mut own: Vec<usize> = vec_new();
+        let mut keys: Vec<f64> = vec_new();
+        for r in 0..rows.len() {
+            if home(&l, rows[r], parts) == j {
+                push(&mut own, rows[r])?;
+                push(&mut keys, 0.0 - size(&l, rows[r], j))?;
+            }
+        }
+        let ranks = order(&keys)?;
+        for r in 0..ranks.len() {
+            push(&mut out, number_at(&own, number_at(&ranks, r)))?;
+        }
+    }
+    Ok(out)
+}
+
+fn number_at(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+fn cells_of(l: &Loadings, rows: &[usize], parts: usize, places: usize) -> Result<Cells, Error>
+    uses alloc
+{
+    let mut c = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    for j in 0..parts {
+        if j < l.parts.len() {
+            push(&mut c.cols, brief(&l.parts[j], 26)?)?;
+        }
+    }
+    for r in 0..rows.len() {
+        let i = rows[r];
+        if i < l.variables.len() {
+            push(&mut c.rows, brief(&l.variables[i], 34)?)?;
+        }
+        for j in 0..parts {
+            let x = loading(&l, i, j);
+            let mut b = Buffer::new();
+            if is_finite(x) {
+                decimals(&mut b, x, places);
+            }
+            push(&mut c.values, if is_finite(x) { x } else { 0.0 / 0.0 })?;
+            push(&mut c.texts, b.finish()?)?;
+        }
+    }
+    Ok(c)
+}
+
+/// The place of the largest loading in absolute value.
+#[derive(Copy)]
+struct Peak {
+    variable: usize,
+    part: usize,
+    value: f64,
+}
+
+fn peak(l: &Loadings, rows: &[usize], parts: usize) -> Peak {
+    let mut p = Peak { variable: 0, part: 0, value: 0.0 };
+    for r in 0..rows.len() {
+        for j in 0..parts {
+            if size(&l, rows[r], j) > f64_abs(p.value) {
+                p = Peak { variable: rows[r], part: j, value: loading(&l, rows[r], j) };
+            }
+        }
+    }
+    p
+}
+
+pub fn loadings_on(f: &mut Figure, l: &Loadings, o: LoadingOptions) -> Result<(), Error> {
+    let all = l.variables.len();
+    let every = l.parts.len();
+    if l.values.len() != all *% every {
+        return Err(Error::Shape);
+    }
+    let parts = least(every, o.most_parts);
+    let chosen = largest(&l, o.most, parts)?;
+    if chosen.len() == 0 || parts == 0 {
+        blank(&mut f, "No loadings");
+        return Ok(());
+    }
+    let rows = if o.sorted { arranged(&l, &chosen, parts)? } else { chosen };
+    let c = cells_of(&l, &rows, parts, o.places)?;
+    let p = peak(&l, &rows, parts);
+    let end = if o.limit > 0.0 { o.limit } else { f64_abs(p.value) };
+    let far = if end > 0.0 { end } else { 1.0 };
+    if o.stated && (all > rows.len() || every > parts) {
+        say_left_out(&mut f, rows.len(), all, parts, every);
+    }
+    f.x_label(&l.parts_name);
+    let look = Shading {
+        map: Map::BlueRed,
+        reversed: false,
+        diverging: true,
+        low: 0.0 - far,
+        high: far,
+    };
+    let written = cells_on(&mut f, &c, look, "Loading")?;
+    describe(&mut f, &l, p, rows.len(), parts, o, written);
+    Ok(())
+}
+
+fn say_left_out(f: &mut Figure, rows: usize, all: usize, parts: usize, every: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if all > rows {
+        b.text("The ");
+        count(&mut b, rows);
+        b.text(" largest of ");
+        counted(&mut b, all, "variable");
+    }
+    if every > parts {
+        if all > rows {
+            b.text(", ");
+        } else {
+            b.text("The first ");
+        }
+        count(&mut b, parts);
+        b.text(" of ");
+        counted(&mut b, every, "component");
+    }
+    title_from(&mut f, b);
+}
+
+fn describe(
+    f: &mut Figure,
+    l: &Loadings,
+    p: Peak,
+    rows: usize,
+    parts: usize,
+    o: LoadingOptions,
+    written: bool,
+)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("The loadings of ");
+    counted(&mut b, rows, "variable");
+    if l.variables.len() > rows {
+        b.text(", those with the largest sums of squares of ");
+        count(&mut b, l.variables.len());
+        b.text(",");
+    }
+    b.text(" on ");
+    if l.parts.len() > parts {
+        b.text("the first ");
+        count(&mut b, parts);
+        b.text(" of ");
+    }
+    counted(&mut b, l.parts.len(), "component");
+    b.text(".");
+    if p.variable < l.variables.len() && p.part < l.parts.len() && p.value != 0.0 {
+        b.text(" The largest is ");
+        decimals(&mut b, p.value, o.places);
+        b.text(", of ");
+        plain_name(&mut b, &l.variables[p.variable]);
+        b.text(" on ");
+        plain_name(&mut b, &l.parts_name);
+        b.byte(32);
+        plain_name(&mut b, &l.parts[p.part]);
+        b.text(".");
+    }
+    if o.sorted {
+        b.text(
+            " The variables are in the order of the component on which each has its largest loading in absolute value, and from the largest one down for each component.",
+        );
+    }
+    if !written {
+        b.text(" The loadings are not written since the cells are too small.");
+    }
+    tell_all(&mut f, b);
+}
+
+/// The map on a page of theme `t`, and nothing if the page has no room for the names.
+fn attempt(l: &Loadings, o: LoadingOptions, t: Theme) -> Result<Option<Figure>, Error>
+    uses alloc
+{
+    let mut f = Figure::new(t);
+    let drawn = loadings_on(&mut f, &l, o);
+    match drawn {
+        Ok(_) => {}
+        Err(e) => {
+            return if e == Error::Limit { Ok(None) } else { Err(e) };
+        }
+    }
+    let place = laid_out(&f, 0);
+    match place {
+        Ok(_) => Ok(Some(f)),
+        Err(e) => if e == Error::Limit { Ok(None) } else { Err(e) },
+    }
+}
+
+pub fn loadings(l: &Loadings, o: LoadingOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    let rows = least(l.variables.len(), o.most);
+    let parts = least(l.parts.len(), o.most_parts);
+    if o.grow && rows > 0 && parts > 0 {
+        if parts > 8 {
+            t.width = page_width(&t);
+        }
+        for k in 0..5usize {
+            // A row is 1.7 times as high as the type of its numbers. The names of the components stand below, and long ones
+            // need more than the two lines of the first attempt.
+            t.height = (1.7 * rows as% f64 + 9.0 + 8.0 * k as% f64) * t.small;
+            if let Some(f) = attempt(&l, o, t)? {
+                return Ok(f);
+            }
+        }
+    }
+    let mut f = Figure::new(t);
+    loadings_on(&mut f, &l, o)?;
+    Ok(f)
+}

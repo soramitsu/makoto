@@ -1,0 +1,226 @@
+// Estimate the correlation length again after every refinement stage and
+// adapt the next stride. Compare that with fixed schedules on held-out
+// stars, people and earthquakes. With --train, score the same policies on
+// the training seeds and leave out the external earthquakes.
+// online DATA_DIRECTORY [max|min] [64|256|512] [--train] [--decisions NEW_FILE]
+mod real;
+mod elementary;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod walk;
+mod staged;
+mod fields;
+mod prefix;
+mod ledger;
+mod feedback;
+use cohort::Cohort;
+use fields::Fields;
+use prefix::Memo;
+use feedback::Step;
+use score::Truth;
+use ledger::Log;
+
+// Evaluation seeds start at zero.
+const FIRST_TRAINING_SEED: u64 = 1000;
+
+#[derive(Copy)]
+struct Task { minimum: bool, budget: usize, training: bool }
+
+fn number(log: &mut Log, value: usize) uses alloc {
+    ledger::put(&mut log, b",");
+    ledger::number(&mut log, value);
+}
+
+fn first(t: Task) -> u64 { if t.training { FIRST_TRAINING_SEED } else { 0 } }
+
+// The columns up to the method name.
+fn begin(c: &Cohort, field: usize, external: bool, r: usize, t: Task) uses io {
+    fields::describe(&c, field, external, r);
+    print_str(",-");
+    fields::task(t.minimum, t.budget);
+}
+
+// The number of updates, estimates and changed strides over all seeds, then
+// the mean estimate.
+fn finish(t: Task, updates: usize, estimates: usize, changes: usize, mean: u64) uses alloc, io {
+    score::field(updates as u64, 0);
+    score::field(estimates as u64, 0);
+    score::field(changes as u64, 0);
+    print_str(",");
+    recorded::show(mean);
+    if t.training { score::field(FIRST_TRAINING_SEED, 0); }
+    print_str("\n");
+}
+
+fn control(c: &Cohort, r: usize, truth: Truth, t: Task, eighths: usize, stride: usize) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let budget = t.budget;
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    for seed in 0usize..score::SEEDS {
+        let start = os_steady_ns();
+        staged::probe(t.minimum, &c.ranks[base..end], eighths, stride, first(t) + seed as u64, &mut traces[seed * budget..(seed + 1) * budget]);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+    }
+    score::show(&c, r, truth, budget, &traces);
+    score::field(eighths as u64, 0);
+    print_str("/8-");
+    print_uint(stride as u64);
+    print_str("rows");
+    score::field(score::median(&mut elapsed), 0);
+    finish(t, 0, 0, 0, 0);
+}
+
+fn mode_name(mode: usize) uses io {
+    if mode == feedback::LOCAL { print_str("local"); }
+    else if mode == feedback::COVERAGE { print_str("coverage"); }
+    else { print_str("even"); }
+}
+
+fn note(log: &mut Log, c: &Cohort, field: usize, external: bool, r: usize, t: Task, mode: usize, stride: usize, seed: usize, s: Step) uses alloc {
+    if external { ledger::put(&mut log, b"nz,"); }
+    else if field == fields::STARS { ledger::put(&mut log, b"kepler,"); }
+    else if field == fields::PEOPLE { ledger::put(&mut log, b"eeg,"); }
+    else { ledger::put(&mut log, b"us,"); }
+    ledger::put(&mut log, &c.names[c.ends[r]..fields::label_end(&c, field, r)]);
+    if field != fields::EVENTS { ledger::put(&mut log, b",-"); }
+    if t.minimum { ledger::put(&mut log, b",Min"); } else { ledger::put(&mut log, b",Max"); }
+    number(&mut log, t.budget);
+    if mode == feedback::LOCAL { ledger::put(&mut log, b",local"); } else { ledger::put(&mut log, b",coverage"); }
+    ledger::number(&mut log, stride);
+    number(&mut log, first(t) as usize + seed);
+    number(&mut log, s.calls);
+    number(&mut log, s.current);
+    number(&mut log, s.nominal);
+    number(&mut log, s.next);
+    ledger::put(&mut log, b",");
+    if s.length != 0 { ledger::real(&mut log, s.length); }
+    ledger::put(&mut log, b"\n");
+}
+
+fn adaptive(m: &mut Memo, c: &Cohort, field: usize, external: bool, r: usize, truth: Truth, t: Task, mode: usize, stride: usize, log: &mut Log) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let budget = t.budget;
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    let mut updates = 0usize;
+    let mut estimates = 0usize;
+    let mut changes = 0usize;
+    let mut total = 0u64;
+    let blank = Step { calls: 0, current: 0, nominal: 0, next: 0, length: 0 };
+    for seed in 0usize..score::SEEDS {
+        let mut steps = [blank; 16];
+        let start = os_steady_ns();
+        let count = feedback::search(&mut m, mode, t.minimum, &c.ranks[base..end], &c.values[base..end], stride, first(t) + seed as u64, &mut traces[seed * budget..(seed + 1) * budget], &mut steps);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+        updates += count;
+        for i in 0usize..count {
+            let s = steps[i];
+            if s.next != s.nominal { changes += 1; }
+            if s.length != 0 {
+                estimates += 1;
+                total = real::add(total, s.length);
+            }
+            if log.on { note(&mut log, &c, field, external, r, t, mode, stride, seed, s); }
+        }
+    }
+    score::show(&c, r, truth, budget, &traces);
+    print_str(",2/8-");
+    mode_name(mode);
+    print_uint(stride as u64);
+    score::field(score::median(&mut elapsed), 0);
+    finish(t, updates, estimates, changes, real::div(total, real::f(if estimates > 0 { estimates } else { 1 })));
+}
+
+fn evaluate(m: &mut Memo, c: &Cohort, field: usize, external: bool, t: Task, log: &mut Log) uses alloc, io, time {
+    for r in 0usize..c.count {
+        let truth = score::truth(&c, r, t.minimum);
+        begin(&c, field, external, r, t);
+        print_str("refined");
+        control(&c, r, truth, t, 6, 1);
+        for j in 4usize..12 {
+            let stride = 1usize << (j as u32);
+            begin(&c, field, external, r, t);
+            print_str("fixed");
+            print_uint(stride as u64);
+            control(&c, r, truth, t, 2, stride);
+        }
+        for k in 0usize..2 { for mode in 0usize..3 {
+            let stride = if k == 0 { 256usize } else { 1024 };
+            begin(&c, field, external, r, t);
+            mode_name(mode);
+            print_uint(stride as u64);
+            adaptive(&mut m, &c, field, external, r, truth, t, mode, stride, &mut log);
+        } }
+    }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: online DATA_DIRECTORY [max|min] [64|256|512] [--train] [--decisions NEW_FILE]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut path = [0u8; 4096];
+    let mut target = [0u8; 4096];
+    let mut more = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    if n <= 0 || os_arg(7, &mut more) != -2 { return usage(); }
+    let mut training = false;
+    let mut side = 2usize;
+    let mut only = 3usize;
+    let mut saved = 0usize;
+    let mut i = 2usize;
+    let mut reading = true;
+    while reading {
+        let mut word = [0u8; 16];
+        let k = os_arg(i, &mut word);
+        if k == -2 { reading = false; }
+        else {
+            if k <= 0 { return usage(); }
+            let used = k as usize;
+            if side == 2 && fields::same(&word[0usize..used], b"max") { side = 0; }
+            else if side == 2 && fields::same(&word[0usize..used], b"min") { side = 1; }
+            else if only == 3 && fields::same(&word[0usize..used], b"64") { only = 0; }
+            else if only == 3 && fields::same(&word[0usize..used], b"256") { only = 1; }
+            else if only == 3 && fields::same(&word[0usize..used], b"512") { only = 2; }
+            else if !training && fields::same(&word[0usize..used], b"--train") { training = true; }
+            else if saved == 0 && fields::same(&word[0usize..used], b"--decisions") {
+                i += 1;
+                let size = os_arg(i, &mut target);
+                if size <= 0 { return usage(); }
+                saved = size as usize;
+            }
+            else { return usage(); }
+            i += 1;
+        }
+    }
+    let f = fields::load(&path[0usize..n as usize]);
+    if !f.good { return fields::refuse(); }
+    let mut log = ledger::open(&target[0usize..saved]);
+    if !ledger::ready(&log) { return 1; }
+    fields::credit();
+    fields::header();
+    print_str(",updates,estimates,changes,mean_length");
+    if training { print_str(",first_seed"); }
+    print_str("\n");
+    let mut m = prefix::memo();
+    ledger::put(&mut log, b"cohort,id,station,direction,budget,method,seed,calls,current,nominal,next,length\n");
+    for k in 0usize..2 { for size in 0usize..3 {
+        if (side == 2 || side == k) && (only == 3 || only == size) {
+            let t = Task { minimum: k == 1, budget: fields::budget(size), training: training };
+            evaluate(&mut m, &f.kepler, fields::STARS, false, t, &mut log);
+            evaluate(&mut m, &f.eeg, fields::PEOPLE, false, t, &mut log);
+            evaluate(&mut m, &f.us, fields::EVENTS, false, t, &mut log);
+            if !training { evaluate(&mut m, &f.nz, fields::EVENTS, true, t, &mut log); }
+        }
+    } }
+    if ledger::save(&log) { 0 } else { 1 }
+}

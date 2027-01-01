@@ -1,0 +1,486 @@
+// Interpret the bounded caller's push_row instruction words as data.
+// The stack, caller headers, receipt and backing stores have disjoint
+// synthetic addresses. A growth call stops before its first effect.
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::store32;
+use std::little_endian::store64;
+use std::file_buffer::refill;
+
+const ENTRY: u64 = 0x10000701c;
+const LINK: u64 = 0x100000fa8; // Caller PC plus 188 words.
+const SP: u64 = 0x200000;
+const HEAD: u64 = 0x2000e0; // Caller SP + 224.
+const SLOT: u64 = 0x2001a0; // Caller SP + 416.
+const WIDTH: usize = 65535;
+const N: usize = 143;
+
+fn reject(reason: &[u8]) -> bool uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn stride(c: usize) -> usize {
+    if c == 0 || c == 7 { 1 } else { 8 }
+}
+
+// The model payloads occupy separate slices of one allocation. Header
+// pointers are synthetic and never used as host addresses.
+struct Columns {
+    headers: [u64;24],
+    starts: [usize;8],
+    data: Vec<u8>,
+}
+
+fn buffer(size: usize, fill: u8) -> Option<Vec<u8>> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut bytes,size) { return None; }
+    for i in 0usize..size { vec_push(&mut bytes,fill); }
+    Some(bytes)
+}
+
+fn columns(caps: &[usize], lengths: &[usize], fill: u8) -> Option<Columns> uses alloc {
+    let mut headers = [0u64;24];
+    let mut starts = [0usize;8];
+    let mut size = 0usize;
+    for c in 0usize..8 {
+        if lengths[c] > caps[c] || caps[c] > WIDTH { return None; }
+        headers[c*3] = caps[c] as u64;
+        headers[c*3+1] = 0x120000000 + 0x100100*(c as u64);
+        headers[c*3+2] = lengths[c] as u64;
+        starts[c] = size;
+        size += caps[c]*stride(c);
+    }
+    let data = buffer(size,fill)?;
+    let owner = Columns { headers: headers, starts: starts, data: data };
+    Some(owner)
+}
+
+struct Call {
+    x: [u64;32],
+    sp: u64,
+    saved: [u64;8],
+    occupied: [bool;8],
+    eq: bool,
+    reads: u128,
+    column: usize,
+    pending: bool,
+}
+
+fn load(cpu: &mut Call, owner: &Columns, slot: &[u8], addr: u64, width: usize) -> Option<u64> uses io {
+    if HEAD <= addr && addr < SLOT {
+        if width != 8 || addr%8 != 0 { eprint_bytes(b"header load width\n"); return None; }
+        return Some(owner.headers[((addr-HEAD)/8) as usize]);
+    }
+    if addr < SLOT { eprint_bytes(b"below receipt\n"); return None; }
+    let off = (addr-SLOT) as usize;
+    let size = if off == 0 || off == 120 || off == 121 { 1usize }
+        else if off == 16 { 4 }
+        else if off >= 24 && off <= 112 && off%8 == 0 { 8 }
+        else { eprint_bytes(b"unknown receipt field\n"); return None; };
+    if width != size { eprint_bytes(b"receipt load width\n"); return None; }
+    let bit = 1u128 << (off as u32);
+    if (cpu.reads & bit) != 0 { eprint_bytes(b"repeated receipt read\n"); return None; }
+    cpu.reads |= bit;
+    if size == 1 { return Some(slot[off] as u64); }
+    if size == 4 { return Some(load32(&slot,off) as u64); }
+    Some(load64(&slot,off))
+}
+
+fn store(cpu: &mut Call, owner: &mut Columns, addr: u64, width: usize, value: u64) -> bool uses io {
+    let c = cpu.column;
+    if c >= 8 || cpu.pending { return reject(b"payload order"); }
+    let len = owner.headers[3*c+2];
+    if len >= owner.headers[3*c] { return reject(b"full column"); }
+    if width != stride(c) { return reject(b"payload width"); }
+    let offset = (len as usize)*width;
+    if addr != owner.headers[3*c+1] + (offset as u64) { return reject(b"payload address"); }
+    let at = owner.starts[c]+offset;
+    if width == 1 { owner.data[at] = (value & 255) as u8; }
+    // Limit the mutable slice and the checked store's old-value snapshot
+    // to this one cell, even when the column has 65,535 entries.
+    else if !store64(&mut owner.data[at..at+8],0,value) { return reject(b"payload address"); }
+    cpu.pending = true;
+    true
+}
+
+fn commit(cpu: &mut Call, owner: &mut Columns, addr: u64, value: u64) -> bool uses io {
+    let c = cpu.column;
+    if !cpu.pending || addr != HEAD + 24*(c as u64)+16 { return reject(b"length address"); }
+    if value != owner.headers[3*c+2]+1 { return reject(b"length step"); }
+    owner.headers[3*c+2] = value;
+    cpu.pending = false;
+    cpu.column += 1;
+    true
+}
+
+fn displacement(bits: u32, width: u32) -> i64 {
+    let sign = 1u32 << (width-1);
+    let field = bits & (2*sign-1);
+    ((field ^ sign) as i64) - (sign as i64)
+}
+
+// Pair instructions use a signed, scaled offset. Each saved word has
+// exactly one writer and must be restored before it may be reused.
+fn pair(cpu: &mut Call, w: u32, d: usize, t: usize, base: u64) -> bool uses io {
+    let mode = (w >> 23) & 3;
+    let delta = displacement(w >> 15,7)*8;
+    let next = if delta < 0 { base -% ((-delta) as u64) } else { base +% (delta as u64) };
+    let addr = if mode == 1 { base } else { next };
+    if addr < SP-64 || addr > SP-16 || addr%8 != 0 { return reject(b"save range"); }
+    let first = ((addr-(SP-64))/8) as usize;
+    for j in 0usize..2 {
+        let reg = if j == 0 { d } else { t };
+        if reg == 31 { return reject(b"save register"); }
+        if (w & 0x400000) == 0 {
+            if cpu.occupied[first+j] { return reject(b"overlapping save"); }
+            cpu.occupied[first+j] = true;
+            cpu.saved[first+j] = cpu.x[reg];
+        } else {
+            if !cpu.occupied[first+j] { return reject(b"restore source"); }
+            cpu.occupied[first+j] = false;
+            cpu.x[reg] = cpu.saved[first+j];
+        }
+    }
+    if mode != 2 {
+        if ((w >> 5) & 31) != 31 { return reject(b"frame base"); }
+        cpu.sp = next;
+    }
+    true
+}
+
+// Exit 8 is the successful return. Exits 0..7 identify the column
+// whose growth routine was about to be called. None is a refusal.
+fn execute(code: &[u32], visits: &mut [u64], cpu: &mut Call,
+           owner: &mut Columns, slot: &[u8]) -> Option<usize> uses io {
+    let mut ip = 0i64;
+    for step in 0usize..N {
+        if ip < 0 || ip >= (N as i64) { eprint_bytes(b"escaped pc\n"); return None; }
+        let pc = ip;
+        ip += 1;
+        visits[pc as usize] += 1;
+        let w = code[pc as usize];
+        let op = w >> 24;
+        let d = (w & 31) as usize;
+        let n = ((w >> 5) & 31) as usize;
+        let t = (w >> 10) & 31;
+        let a = cpu.x[n];
+        let b = cpu.x[((w >> 16) & 31) as usize];
+        let src = cpu.x[d];
+        let base = if n == 31 { cpu.sp } else { a };
+        let imm = ((w >> 10) & 4095) as u64;
+        let mut value = 0u64;
+        if (op == 0xa8 || op == 0xa9) && ((w >> 23) & 3) != 0 {
+            if !pair(&mut cpu,w,d,t as usize,base) { return None; }
+            continue;
+        } else if (w & 0xffc00000) == 0x91000000 {
+            value = base +% imm;
+        } else if (w & 0xffe0ffe0) == 0xaa0003e0 {
+            value = b;
+        } else if (op == 0x39 || op == 0xb9 || op == 0xf9) && ((w >> 22) & 3) == 1 {
+            let size = 1u64 << (w >> 30);
+            let y = load(&mut cpu,&owner,&slot,base +% (imm*size),size as usize)?;
+            value = y;
+        } else if (w & 0xffc00000) == 0xf9000000 {
+            if !commit(&mut cpu,&mut owner,base +% (8*imm),src) { return None; }
+            continue;
+        } else if (w & 0xffe0fc00) == 0x38206800 || (w & 0xffe0fc00) == 0xf8207800 {
+            let size = 1u64 << (w >> 30);
+            if !store(&mut cpu,&mut owner,base +% (b *% size),size as usize,src) { return None; }
+            continue;
+        } else if (w & 0xffe0fc1f) == 0xeb00001f {
+            cpu.eq = a == b;
+            continue;
+        } else if (w & 0xffc0001f) == 0x7100001f {
+            cpu.eq = (base & 0xffffffff) == imm;
+            continue;
+        } else if (w & 0x7fe0ec00) == 0x1a800000 {
+            value = if cpu.eq != ((w & 4096) != 0) { a } else { b };
+            if op == 0x1a { value &= 0xffffffff; }
+        } else if (w & 0xffe00000) == 0x52800000 {
+            value = ((w >> 5) & 65535) as u64;
+        } else if (w & 0xffe08000) == 0x2a000000 {
+            value = (a | (b <<% t)) & 0xffffffff;
+        } else if (w & 0xffc0fc00) == 0x32000000 {
+            let rotation = (w >> 16) & 31;
+            value = (a & 0xffffffff) | (1u64 << ((32-rotation)%32));
+        } else if op == 0x54 && (w & 30) == 0 {
+            if cpu.eq != ((w & 1) != 0) { ip = pc + displacement(w >> 5,19); }
+            continue;
+        } else if op == 0x34 || op == 0x35 {
+            if ((src & 0xffffffff) == 0) != (op == 0x35) { ip = pc + displacement(w >> 5,19); }
+            continue;
+        } else if (w >> 26) == 5 {
+            ip = pc + displacement(w,26);
+            continue;
+        } else if (w >> 26) == 37 {
+            let c = cpu.column;
+            if c >= 8 || cpu.pending || cpu.x[0] != HEAD + (c as u64)*24 {
+                eprint_bytes(b"growth argument\n");
+                return None;
+            }
+            let target = (ENTRY as i64) + (pc + displacement(w,26))*4;
+            let required = if stride(c) == 1 { 0x10003a0f4i64 } else { 0x100039d40i64 };
+            if target != required { eprint_bytes(b"growth target\n"); return None; }
+            return Some(c);
+        } else if (w & 0xfffffc1f) == 0xd65f0000 {
+            if a != LINK { eprint_bytes(b"return target\n"); return None; }
+            return Some(8);
+        } else {
+            eprint_bytes(b"unsupported push word\n");
+            return None;
+        }
+        if d == 31 { eprint_bytes(b"destination\n"); return None; }
+        cpu.x[d] = value;
+    }
+    eprint_bytes(b"exhausted fuel\n");
+    None
+}
+
+// Derive the row directly from the record, independently of the register
+// assignments and conditional selects. Even absent fields are read, but
+// account, month and revision are compared only up to the first mismatch.
+fn read_mask(slot: &[u8]) -> u128 {
+    let offsets = [0u32,16,48,56,88,96,104,112,120,121];
+    let mut mask = 0u128;
+    for i in 0usize..offsets.len() { mask |= 1u128 << offsets[i]; }
+    if load32(&slot,16) != 0 {
+        for i in 0usize..3 {
+            let off = 24+8*i;
+            mask |= (1u128 << (off as u32)) | (1u128 << ((off+40) as u32));
+            if load64(&slot,off) != load64(&slot,off+40) { break; }
+        }
+    }
+    mask
+}
+
+fn expected(slot: &[u8]) -> [u64;8] {
+    let mut row = [0u64;8];
+    row[0] = slot[120] as u64;
+    for i in 0usize..4 { row[i+1] = load64(&slot,88+8*i); }
+    row[7] = (slot[121] as u64)+4*(slot[0] as u64);
+    if load32(&slot,16) != 0 {
+        row[5] = load64(&slot,48);
+        row[6] = load64(&slot,56);
+        row[7] += 2;
+        let mut same = true;
+        for i in 24usize..48 {
+            if slot[i] != slot[i+40] { same = false; break; }
+        }
+        if same { row[7] += 8; }
+    }
+    row
+}
+
+fn push(code: &[u32], visits: &mut [u64], owner: &mut Columns,
+        slot: &[u8], state: u64, end: usize) -> bool uses io {
+    let mut x = [0u64;32];
+    for i in 0usize..31 {
+        let shift = i as u32;
+        let rotated = (state <<% shift) | (state >> ((64-shift)%64));
+        x[i] = rotated ^ (0x100000001*(i as u64));
+    }
+    x[0] = HEAD;
+    x[1] = SLOT;
+    x[21] = state;
+    x[24] = SLOT;
+    x[29] = SP+752;
+    x[30] = LINK;
+    let mut headers = owner.headers;
+    let mut cpu = Call { x: x, sp: SP, saved: [0u64;8], occupied: [false;8],
+        eq: (state & 1) != 0, reads: 0, column: 0, pending: false };
+    match execute(&code,&mut visits,&mut cpu,&mut owner,&slot) {
+        None => { return false; },
+        Some(exit) => { if exit != end { return reject(b"wrong exit"); } },
+    }
+    if end == 8 {
+        if cpu.reads != read_mask(&slot) { return reject(b"receipt footprint"); }
+        if cpu.sp != SP { return reject(b"frame restore"); }
+        for i in 0usize..8 { if cpu.occupied[i] { return reject(b"frame restore"); } }
+        for i in 18usize..32 { if cpu.x[i] != x[i] { return reject(b"register restore"); } }
+    }
+    if cpu.column != end || cpu.pending { return reject(b"missing column"); }
+    let values = expected(&slot);
+    for c in 0usize..end {
+        let index = 3*c+2;
+        let at = owner.starts[c] + (headers[index] as usize)*stride(c);
+        let same = if stride(c) == 1 { (owner.data[at] as u64) == (values[c] & 255) }
+                   else { load64(&owner.data,at) == values[c] };
+        if !same {
+            eprint_bytes(b"column ");
+            let digit = [48u8 + (c as u8)];
+            return reject(&digit);
+        }
+        headers[index] += 1;
+    }
+    for i in 0usize..24 {
+        if owner.headers[i] != headers[i] { return reject(b"wrong headers"); }
+    }
+    true
+}
+
+fn report(visits: &[u64]) uses io {
+    let mut bytes = [0u8;1144];
+    for i in 0usize..N { assert store64(&mut bytes,i*8,visits[i]); }
+    print_bytes(&bytes);
+}
+
+fn fixture(path: usize, bits: u8, poison: u8) -> [u8;160] {
+    let mut slot = [0u8;160];
+    for i in 0usize..160 { slot[i] = poison; }
+    slot[0] = bits & 1;
+    slot[120] = (bits >> 1) & 1;
+    slot[121] = (bits >> 2) & 1;
+    let tag = if path == 0 { 0u32 } else { 1u32 };
+    assert store32(&mut slot,16,tag);
+    let values = [0x1234u64,9,17,u64::MAX,42,0x8000000000000000,0x1020304050607080];
+    for i in 0usize..7 { assert store64(&mut slot,64+i*8,values[i]); }
+    if path != 0 {
+        for i in 0usize..24 { slot[24+i] = slot[64+i]; }
+        if path < 4 { slot[23+path*8] ^= 0x80; }
+        assert store64(&mut slot,48,0x8877665544332211);
+        assert store64(&mut slot,56,0x0fedcba987654321);
+    }
+    slot
+}
+
+fn synthetic(code: &[u32]) -> Option<()> uses alloc, io {
+    let mut visits = [0u64;143];
+    let fills = [0u8,0x5a,0xa5,0xff];
+    let lengths = [0usize,1,2,3,4,5,6,7];
+    let caps = [2usize,3,4,5,6,7,8,9];
+    for path in 0usize..5 {
+        for bits in 0usize..8 {
+            for i in 0usize..4 {
+                let slot = fixture(path,bits as u8,fills[i]);
+                let poison = 255u8-fills[i];
+                let mut owner = columns(&caps,&lengths,poison)?;
+                if !push(&code,&mut visits,&mut owner,&slot,load64(&slot,0),8) { return None; }
+            }
+        }
+    }
+    let mut cold = [0u64;143];
+    for path in 0usize..5 {
+        let slot = fixture(path,7,0xe3);
+        for c in 0usize..8 {
+            for i in 0usize..2 {
+                let len = 3*i;
+                let mut limits = [0usize;8];
+                let mut sizes = [0usize;8];
+                for j in 0usize..8 { sizes[j] = len; limits[j] = len+1; }
+                limits[c] = len;
+                let mut owner = columns(&limits,&sizes,0x1c)?;
+                if !push(&code,&mut cold,&mut owner,&slot,load64(&slot,0),c) { return None; }
+            }
+        }
+    }
+    report(&visits);
+    report(&cold);
+    Some(())
+}
+
+// A batch carries the input states, two differently poisoned receipt
+// arrays, then the independently recorded live prefix of each column.
+fn batch(code: &[u32], visits: &mut [u64], owner: &mut Columns,
+         states: &[u8], slots: &[u8]) -> bool uses io {
+    for c in 0usize..8 { owner.headers[3*c+2] = 0; }
+    for i in 0usize..states.len()/8 {
+        let state = load64(&states,8*i);
+        if !push(&code,&mut visits,&mut owner,&slots[160*i..160*i+160],state,8) {
+            return false;
+        }
+    }
+    true
+}
+
+fn exact(handle: i64, bytes: &mut [u8]) -> bool uses fs, io {
+    let n = match refill(handle,&mut bytes,0,0) {
+        Ok(len) => len,
+        Err(_) => { return reject(b"generator trace read failed"); },
+    };
+    if n != bytes.len() { return reject(b"short generator trace"); }
+    true
+}
+
+fn replay(code: &[u32], handle: i64, chunk: &mut [u8], rows: usize) -> Option<()> uses fs, alloc, io {
+    let capacity = if rows < WIDTH { rows } else { WIDTH };
+    let mut caps = [0usize;8];
+    for c in 0usize..8 { caps[c] = capacity; }
+    let empty = [0usize;8];
+    let mut a = columns(&caps,&empty,0xa5)?;
+    let mut b = columns(&caps,&empty,0x5a)?;
+    let mut first = [0u64;143];
+    let mut second = [0u64;143];
+    let mut remaining = rows;
+    while remaining > 0 {
+        let n = if remaining < WIDTH { remaining } else { WIDTH };
+        if !exact(handle,&mut chunk[0..378*n]) { return None; }
+        if !batch(&code,&mut first,&mut a,&chunk[0..8*n],&chunk[8*n..168*n]) { return None; }
+        if !batch(&code,&mut second,&mut b,&chunk[0..8*n],&chunk[168*n..328*n]) { return None; }
+        let mut pos = 328*n;
+        for c in 0usize..8 {
+            let len = n*stride(c);
+            if a.headers[3*c+2] != (n as u64) || b.headers[3*c+2] != (n as u64) {
+                eprint_bytes(b"wrong live lengths\n");
+                return None;
+            }
+            let start = a.starts[c];
+            for i in 0usize..len {
+                if a.data[start+i] != chunk[pos+i] || b.data[b.starts[c]+i] != chunk[pos+i] {
+                    eprint_bytes(b"live column\n");
+                    return None;
+                }
+            }
+            print_bytes(&a.data[start..start+len]);
+            pos += len;
+        }
+        remaining -= n;
+    }
+    // The generator's own 124 counters are separate from the push visits.
+    if !exact(handle,&mut chunk[0..992]) { return None; }
+    for i in 0usize..N {
+        if first[i] != second[i] { eprint_bytes(b"different push visits\n"); return None; }
+    }
+    report(&first);
+    Some(())
+}
+
+fn trace(code: &[u32], handle: i64) -> Option<()> uses io, fs, alloc {
+    let mut chunk = buffer(WIDTH*378,0)?;
+    let sizes = [1000000usize,1,WIDTH-1,WIDTH,WIDTH+1];
+    for i in 0usize..sizes.len() {
+        replay(&code,handle,&mut chunk,sizes[i])?;
+    }
+    if os_read(handle,&mut chunk,0,1) != 0 {
+        eprint_bytes(b"trailing generator bytes or read error\n");
+        return None;
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut bytes = [0u8;572];
+    for i in 0usize..bytes.len() {
+        bytes[i] = match read_byte() {
+            Some(x) => x,
+            None => { eprint_bytes(b"short push input\n"); return 1; },
+        };
+    }
+    if read_byte() != None { eprint_bytes(b"trailing push input\n"); return 1; }
+    let mut code = [0u32;143];
+    for i in 0usize..N { code[i] = load32(&bytes,4*i); }
+    let mut path = [0u8;4096];
+    let n = os_arg(1,&mut path);
+    if n != -2 && (n <= 0 || os_arg(2,&mut bytes) != -2) {
+        eprint_bytes(b"usage: push [TRACE]\n");
+        return 2;
+    }
+    match synthetic(&code) { Some(_) => {}, None => { return 1; }, }
+    if n == -2 { return 0; }
+    let handle = os_open(&path,n as usize,0);
+    if handle < 0 { eprint_bytes(b"cannot open generator trace\n"); return 1; }
+    let replayed = trace(&code,handle);
+    if os_close(handle) != 0 { eprint_bytes(b"cannot close generator trace\n"); return 1; }
+    match replayed { Some(_) => 0, None => 1, }
+}

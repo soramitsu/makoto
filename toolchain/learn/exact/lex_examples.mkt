@@ -1,0 +1,90 @@
+// Contract examples for a fresh typed table. The caller has selected
+// the rows and evaluated the learned outputs in the desired order.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::put;
+use domain::Axis;
+
+fn literal(ty: u64, n: BigInt) -> Option<Vec<u8>> uses alloc {
+    if ty != leval_types::BOOL { return lex_formula::literal(n,b""); }
+    let mut word: Vec<u8> = vec_new();
+    if n == 0 { put(&mut word,b"false"); } else { put(&mut word,b"true"); }
+    Some(word)
+}
+
+// Prefer the first coordinate among equal bit lengths, ignoring signs.
+fn shortest(row: &[BigInt]) -> usize {
+    let mut index = 0usize;
+    let mut bits = domain::bits(row[0]);
+    for i in 1usize..row.len() {
+        if bits == 0 { break; }
+        let n = domain::bits(row[i]);
+        if n < bits { bits = n; index = i; }
+    }
+    index
+}
+
+fn pair(target: &[u8], inputs: &[u64], output: u64, bounds: &Axis,
+        x: &[BigInt], y: &[BigInt], lines: &mut List) -> Option<()> uses alloc {
+    let mut good = copy(b"\nexample ");
+    put(&mut good,&target);
+    put(&mut good,b"(");
+    for j in 0usize..x.len() {
+        if j != 0 { put(&mut good,b", "); }
+        let arg = literal(inputs[j],x[j])?;
+        put(&mut good,&arg);
+    }
+    let mut bad = copy(&good);
+    put(&mut good,b") admits ");
+    put(&mut bad,b") forbids ");
+    if y.len() > 1 { put(&mut good,b"["); put(&mut bad,b"["); }
+    let k = shortest(&y);
+    for j in 0usize..y.len() {
+        if j != 0 { put(&mut good,b", "); put(&mut bad,b", "); }
+        let value = literal(output,y[j])?;
+        put(&mut good,&value);
+        if j == k {
+            let mut other = y[j]+1;
+            if !sampler::contains(&bounds,other) { other -= 2; }
+            let changed = literal(output,other)?;
+            put(&mut bad,&changed);
+        } else {
+            put(&mut bad,&value);
+        }
+    }
+    if y.len() > 1 { put(&mut good,b"]"); put(&mut bad,b"]"); }
+    put(&mut good,b";");
+    put(&mut bad,b";");
+    cert_text::push(&mut lines,&good);
+    cert_text::push(&mut lines,&bad);
+    Some(())
+}
+
+pub fn render(target: &[u8], inputs: &[u64], output: u64, width: usize,
+              xs: &[BigInt], ys: &[BigInt], lines: &mut List) -> Option<()> uses alloc {
+    let d = inputs.len();
+    if cert_text::entries(&lines) != 0 || !lex_request::identifier(&target)
+        || d == 0 || d > 16 || width == 0 || width > 8 || xs.len()%d != 0 { return None; }
+    let count = xs.len()/d;
+    if count == 0 || count > 11 || ys.len() != count*width { return None; }
+    let bounds = lex_observed::axis(output)?;
+    for j in 0usize..d {
+        let axis = lex_observed::axis(inputs[j])?;
+        for i in 0usize..count {
+            if !sampler::contains(&axis,xs[i*d+j]) { return None; }
+        }
+    }
+    for i in 0usize..ys.len() {
+        if !sampler::contains(&bounds,ys[i]) { return None; }
+    }
+    // Publish only complete pairs, including if a wide literal cannot be printed.
+    let mut rendered = cert_text::list();
+    for i in 0usize..count {
+        pair(&target,&inputs,output,&bounds,&xs[i*d..i*d+d],&ys[i*width..i*width+width],&mut rendered)?;
+    }
+    for i in 0usize..cert_text::entries(&rendered) {
+        let line = cert_text::entry(&rendered,i);
+        cert_text::push(&mut lines,&line);
+    }
+    Some(())
+}

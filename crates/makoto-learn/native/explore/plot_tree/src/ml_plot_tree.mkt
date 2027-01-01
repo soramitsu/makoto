@@ -1,0 +1,328 @@
+use ml_real::{is_finite, max, order_key};
+use ml_sort::argsort;
+use ml_sum::two_sum;
+use ml_vec::{copied, filled, push};
+
+impl Tree {
+    pub fn new(name: &[u8]) -> Result<Tree, Error> {
+        let mut t = Tree {
+            parents: vec_new(),
+            names: vec_new(),
+            sizes: vec_new(),
+            values: vec_new(),
+        };
+        append(&mut t, 0, &name, 0.0)?;
+        Ok(t)
+    }
+
+    pub fn add(&mut self, parent: usize, name: &[u8], size: f64) -> Result<usize, Error> {
+        let n = self.parents.len();
+        if parent >= n {
+            return Err(Error::Shape);
+        }
+        append(&mut self, parent, &name, size)?;
+        Ok(n)
+    }
+}
+
+fn append(t: &mut Tree, parent: usize, name: &[u8], size: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut t.parents, parent)?;
+    push(&mut t.names, copied(&name)?)?;
+    push(&mut t.sizes, size)
+}
+
+pub fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+pub fn index(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// Store at a place that may be beyond the end, where nothing happens.
+fn put(xs: &mut [usize], i: usize, x: usize) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn put_number(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+pub fn kids_of(p: &Plan, node: usize) -> Kids {
+    let n = p.kids.len();
+    let first = index(&p.starts, node);
+    let end = index(&p.starts, node +% 1);
+    if first <= end && end <= n {
+        return Kids { first: first, end: end };
+    }
+    Kids { first: 0, end: 0 }
+}
+
+pub fn plan(t: &Tree, sorting: Sorting) -> Result<Plan, Error> {
+    let n = t.parents.len();
+    if n == 0
+        || t.names.len() != n
+        || t.sizes.len() != n
+        || t.values.len() != 0 && t.values.len() != n {
+        return Err(Error::Shape);
+    }
+    if !in_order(&t.parents) {
+        return Err(Error::Shape);
+    }
+    let mut starts = filled(n +% 1, 0usize)?;
+    count_kids(&mut starts, &t.parents);
+    let totals = totals_of(&t.parents, &starts, &t.sizes)?;
+    let mut kids = filled(n -% 1, 0usize)?;
+    match sorting {
+        Sorting::Given => {
+            let order = ml_vec::identity(n)?;
+            deal(&mut kids, &starts, &t.parents, &order)?;
+        }
+        Sorting::Largest => {
+            let order = falling(&totals)?;
+            deal(&mut kids, &starts, &t.parents, &order)?;
+        }
+    }
+    let mut depths = filled(n, 0usize)?;
+    let mut branches = filled(n, 0usize)?;
+    let deepest = descend(&mut depths, &mut branches, &t.parents);
+    Ok(
+        Plan {
+            starts: starts,
+            kids: kids,
+            totals: totals,
+            depths: depths,
+            branches: branches,
+            deepest: deepest,
+        },
+    )
+}
+
+/// Whether every node but the first comes after its parent.
+fn in_order(parents: &[usize]) -> bool {
+    for i in 0..parents.len() {
+        if i > 0 && parents[i] >= i {
+            return false;
+        }
+    }
+    true
+}
+
+/// Turn `starts` into the places where the children of each node begin in a list by parents.
+fn count_kids(starts: &mut [usize], parents: &[usize]) {
+    for i in 0..parents.len() {
+        if i > 0 {
+            let k: usize = parents[i] +% 1;
+            if k < starts.len() {
+                starts[k] = starts[k] +% 1;
+            }
+        }
+    }
+    let mut sum: usize = 0;
+    for i in 0..starts.len() {
+        sum = sum +% starts[i];
+        starts[i] = sum;
+    }
+}
+
+/// The sizes of all nodes as multiples of the largest one of a node without children. The sums are compensated, so each is
+/// right to about a unit in the last place.
+fn totals_of(parents: &[usize], starts: &[usize], sizes: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = parents.len();
+    let mut most: f64 = 0.0;
+    for i in 0..n {
+        if index(&starts, i) == index(&starts, i +% 1) {
+            let x = at(&sizes, i);
+            if !is_finite(x) || x < 0.0 {
+                return Err(Error::Domain);
+            }
+            most = max(most, x);
+        }
+    }
+    if most == 0.0 {
+        return Err(Error::Domain);
+    }
+    let mut high = filled(n, 0.0)?;
+    let mut low = filled(n, 0.0)?;
+    gather(&mut high, &mut low, &parents, &starts, &sizes, most);
+    Ok(high)
+}
+
+fn gather(
+    high: &mut [f64],
+    low: &mut [f64],
+    parents: &[usize],
+    starts: &[usize],
+    sizes: &[f64],
+    most: f64,
+) {
+    let n = parents.len();
+    for back in 0..n {
+        let i = n - 1 - back;
+        let mut x = at(&high, i) + at(&low, i);
+        if index(&starts, i) == index(&starts, i +% 1) {
+            x = at(&sizes, i) / most;
+        }
+        put_number(&mut high, i, x);
+        if i > 0 {
+            let p = parents[i];
+            let s = two_sum(at(&high, p), x);
+            put_number(&mut high, p, s.hi);
+            let more = at(&low, p) + s.lo;
+            put_number(&mut low, p, more);
+        }
+    }
+}
+
+/// The nodes from the largest to the smallest.
+fn falling(totals: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..totals.len() {
+        push(&mut keys, order_key(0.0 - totals[i]))?;
+    }
+    argsort(&keys)
+}
+
+/// Put every node behind the children that its parent has already, in the order of `order`.
+fn deal(kids: &mut [usize], starts: &[usize], parents: &[usize], order: &[usize]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut free = copied(&starts)?;
+    place_kids(&mut kids, &mut free, &parents, &order);
+    Ok(())
+}
+
+fn place_kids(kids: &mut [usize], free: &mut [usize], parents: &[usize], order: &[usize]) {
+    for k in 0..order.len() {
+        let i = order[k];
+        if i > 0 && i < parents.len() {
+            let p = parents[i];
+            let to = index(&free, p);
+            put(&mut kids, to, i);
+            put(&mut free, p, to +% 1);
+        }
+    }
+}
+
+/// Fill in the depths and the branches, and return the greatest depth.
+fn descend(depths: &mut [usize], branches: &mut [usize], parents: &[usize]) -> usize {
+    let mut deepest: usize = 0;
+    let mut count: usize = 0;
+    for i in 0..parents.len() {
+        if i > 0 {
+            let p = parents[i];
+            let d: usize = index(&depths, p) +% 1;
+            put(&mut depths, i, d);
+            if d > deepest {
+                deepest = d;
+            }
+            if p == 0 {
+                put(&mut branches, i, count);
+                count = count +% 1;
+            } else {
+                let own = index(&branches, p);
+                put(&mut branches, i, own);
+            }
+        }
+    }
+    deepest
+}
+
+/// The level of a row in a column, and the number of levels for a missing one.
+fn code_of(c: &Column, row: usize) -> usize {
+    let n = c.levels.len();
+    let k = index(&c.codes, row);
+    if row < c.codes.len() && k < n { k } else { n }
+}
+
+fn column_of(columns: &[Column], j: usize, row: usize) -> usize {
+    if j < columns.len() { code_of(&columns[j], row) } else { 0 }
+}
+
+pub fn tree_of(name: &[u8], columns: &[Column], weights: &[f64]) -> Result<Tree, Error> {
+    let k = columns.len();
+    if k == 0 {
+        return Err(Error::Shape);
+    }
+    let n = columns[0].codes.len();
+    for j in 0..k {
+        if columns[j].codes.len() != n {
+            return Err(Error::Shape);
+        }
+    }
+    if weights.len() != 0 && weights.len() != n {
+        return Err(Error::Shape);
+    }
+    // Rows in the order of their levels, by a stable sort for each column from the last to the first.
+    let mut order = ml_vec::identity(n)?;
+    for back in 0..k {
+        let j = k - 1 - back;
+        order = sorted_by(&order, &columns, j)?;
+    }
+    let mut t = Tree::new(&name)?;
+    // The node of the row before in each column.
+    let mut path = filled(k, 0usize)?;
+    for i in 0..n {
+        let row = index(&order, i);
+        let before = index(&order, i -% 1);
+        let mut same = i > 0;
+        let mut parent: usize = 0;
+        for j in 0..k {
+            let c = column_of(&columns, j, row);
+            same = same && c == column_of(&columns, j, before);
+            if !same {
+                let own = grow(&mut t, parent, &columns[j], c)?;
+                put(&mut path, j, own);
+            }
+            parent = index(&path, j);
+        }
+        let w = if weights.len() == 0 { 1.0 } else { at(&weights, row) };
+        let now = at(&t.sizes, parent);
+        put_number(&mut t.sizes, parent, now + w);
+    }
+    Ok(t)
+}
+
+fn grow(t: &mut Tree, parent: usize, c: &Column, code: usize) -> Result<usize, Error>
+    uses alloc
+{
+    if code < c.levels.len() {
+        return t.add(parent, &c.levels[code], 0.0);
+    }
+    t.add(parent, "missing", 0.0)
+}
+
+fn sorted_by(order: &[usize], columns: &[Column], j: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        push(&mut keys, column_of(&columns, j, order[i]))?;
+    }
+    let rank = argsort(&keys)?;
+    picked(&order, &rank)
+}
+
+/// The entries of `order` at the places `rank`.
+fn picked(order: &[usize], rank: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..rank.len() {
+        push(&mut out, index(&order, rank[i]))?;
+    }
+    Ok(out)
+}

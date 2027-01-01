@@ -1,0 +1,239 @@
+// What the tests of the Linux and macOS recipes share: stand-ins for the
+// files that a toolchain carries, for a provider and for an inventory, below
+// the one directory where placed.sh puts the fixed places of both systems.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::member;
+use src_object::Object;
+
+const RUNTIME: [u8; 105] = b"host_io.c host_net.c rt_sched.c rt_switch_arm64.S rt_switch_x86_64.S host_crypto.c rt_internal.h rt_abi.h";
+pub const ABI: [u8; 87] = b"#include <stdint.h>\nint64_t mk_os_steady_ms(void);\nint64_t mk_os_random(uint8_t *out);\n";
+const PINS: [u8; 123] = b"{\"openssl\":{\"sha256\":\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\",\"url\":\"unused\",\"version\":\"3.5.10\"}}";
+const OPTIONS: [u8; 134] = b"# one option on each line\n* no-shared\narm64-apple-macos darwin64\naarch64-unknown-linux-musl linux-a\nx86_64-unknown-linux-musl linux-x\n";
+
+// Above everything that the copies of placed.sh name.
+pub fn root() -> Vec<u8> uses alloc {
+    let clang = copy(&rc_linux::CLANG);
+    let end = clang.len()-14;
+    copy(&clang[0..end])
+}
+
+pub fn at(name: &[u8]) -> Vec<u8> uses alloc { let own = root(); src_object::below(&own,&name) }
+
+// Remove what an earlier test left.
+pub fn clear() -> bool uses alloc,fs {
+    let own = root();
+    let _gone = host::remove_tree(&own,200);
+    host::create_directories(&own) == 0
+}
+
+// A file below the root takes the place of one that is there.
+pub fn save(name: &[u8], data: &[u8], mode: u32) -> bool uses alloc,fs {
+    let path = at(&name);
+    let directory = rc_base::parent(&path);
+    if host::create_directories(&directory) < 0 { return false; }
+    let _gone = os_unlink(&path,path.len());
+    host::write_mode(&path,&data,mode) >= 0
+}
+
+// Every one of some files with its own name as its text.
+pub fn save_named(names: &[u8]) -> bool uses alloc,fs {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        if !save(&name,&name,0o644) { return false; }
+        i += 1;
+    }
+    i > 0
+}
+
+pub fn gone(name: &[u8]) -> bool uses alloc,fs { let path = at(&name); host::remove_tree(&path,200) == 0 }
+
+pub fn load(name: &[u8]) -> Vec<u8> uses alloc,fs {
+    let path = at(&name);
+    let data = match std::fs::read(&path,16777216) { Ok(all) => all, Err(_) => { return copy(b""); }, };
+    data
+}
+
+pub fn entries(name: &[u8]) -> usize uses alloc,fs {
+    let path = at(&name);
+    let names = match std::directory::names(&path,4096) { Ok(all) => all, Err(_) => { return 0; }, };
+    names.len()
+}
+
+pub fn says(list: &Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc {
+    if diag::count(&list) == 0 || !diag::has_code(&list,0,&code) { return false; }
+    let mut message: Vec<u8> = vec_new();
+    diag::put_message(&mut message,&list,0);
+    is(&message,&words)
+}
+
+// A refusal stops the work, so nothing later adds one of its own.
+pub fn once(list: &Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc { diag::count(&list) == 1 && says(&list,&code,&words) }
+
+// The same with a path in the message.
+pub fn once_about(list: &Diagnostics, code: &[u8], words: &[u8], name: &[u8]) -> bool uses alloc {
+    let path = at(&name);
+    let whole = fill(&words,&path,b"",b"");
+    once(&list,&code,&whole)
+}
+
+pub fn carried_but(missing: &[u8]) -> Object uses alloc {
+    let mut o = src_object::empty();
+    let mut names: Vec<u8> = vec_new();
+    let allocator = rc_units::headers(rc_units::ALLOCATOR,rc_target::LINUX_ARM64);
+    put(&mut names,&allocator);
+    put(&mut names,b" static.c");
+    for k in 0usize..2 {
+        let table = rc_base::either(k == 0,&RUNTIME,&names);
+        let directory = rc_base::either(k == 0,b"runtime",b"mimalloc");
+        let mut i = 0usize;
+        while true {
+            let name = cert_text::word(&table,i);
+            if name.len() == 0 { break; }
+            i += 1;
+            let path = src_object::below(&directory,&name);
+            if is(&path,&missing) { continue; }
+            let text = rc_base::either(is(&name,b"rt_abi.h"),&ABI,&name);
+            src_object::add(&mut o,&path,&text,false);
+        }
+    }
+    if !is(&missing,b"recipe/providers.json") { src_object::add(&mut o,b"recipe/providers.json",&PINS,false); }
+    src_object::add(&mut o,b"recipe/unix-provider-options.txt",&OPTIONS,false);
+    src_object::add(&mut o,b"recipe/macos-provider-imports.txt",b"# two calls\n_qsort\n_time\n",false);
+    src_object::add(&mut o,b"recipe/unix-providers-qualified.txt",b"# none yet\n",false);
+    if !is(&missing,b"recipe/rc_elf.mkt") { src_object::add(&mut o,b"recipe/rc_elf.mkt",b"the inspector",false); }
+    o
+}
+
+pub fn carried() -> Object uses alloc { carried_but(b"") }
+
+// `["a","b"]` from words.
+pub fn array(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(b"[");
+    let mut i = 0usize;
+    while true {
+        let word = cert_text::word(&words,i);
+        if word.len() == 0 { break; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&word);
+        put(&mut out,b"\"");
+        i += 1;
+    }
+    put(&mut out,b"]");
+    out
+}
+
+// The digest of a component of the runtime, from the names of its files.
+// Each file has its name as its text but for the declarations.
+pub fn component(id: &[u8], names: &[u8]) -> Vec<u8> uses alloc {
+    let mut text = fill(b"makoto.runtime-component.v1\n{}\n",&id,b"",b"");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let own = rc_base::either(is(&name,b"rt_abi.h"),&ABI,&name);
+        let made = rc_base::text_digest(&own);
+        let line = fill(b"{} {}\n",&name,&made,b"");
+        put(&mut text,&line);
+        i += 1;
+    }
+    rc_base::text_digest(&text)
+}
+
+pub fn copied(d: &mut Doc, n: usize) -> usize uses alloc {
+    let mut other = cert_value::new();
+    let from = cert_value::graft(&mut other,&d,n);
+    cert_value::graft(&mut d,&other,from)
+}
+
+pub fn drop_member(d: &mut Doc, table: usize, name: &[u8]) uses alloc { let own = find(&d,table,&name); cert_value::remove(&mut d,table,own); }
+
+pub fn set_needs(d: &mut Doc, h: usize, all: u64) uses alloc {
+    let made = cert_value::integer(&mut d,all as i64);
+    cert_value::set(&mut d,h,b"needs",made);
+}
+
+// Say that every unit of a measurement reads one header with these bytes.
+pub fn inventoried(d: &mut Doc, h: usize, target: usize, bytes: &[u8]) uses alloc {
+    let made = rc_base::text_digest(&bytes);
+    let units = rc_units::reachable(rc_host::needs(&d,h),target);
+    for i in 0usize..units.len() {
+        let name = rc_units::name(units[i],target);
+        let table = find(&d,h,b"units");
+        let u = cert_value::put_table(&mut d,table,&name);
+        cert_value::put_table(&mut d,u,b"files");
+        let logical = cert_value::put_table(&mut d,u,b"logical");
+        cert_value::put_text(&mut d,logical,b"stand-in",&made);
+        cert_value::put_table(&mut d,u,b"staged");
+    }
+}
+
+// A measurement of the runtime alone with that inventory.
+pub fn runtime(d: &mut Doc, target: usize, bytes: &[u8]) -> usize uses alloc {
+    let h = rc_host::empty(&mut d);
+    set_needs(&mut d,h,rc_target::RUNTIME);
+    inventoried(&mut d,h,target,&bytes);
+    h
+}
+
+pub fn relock(name: &[u8], target: usize) -> bool uses alloc,fs {
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    let directory = at(&name);
+    let files = rc_provider::files(&mut d,&directory,&mut list);
+    if files == NONE { return false; }
+    let o = carried();
+    let lock = rc_provider::inventory(&d,files,target,&o);
+    let own = fill(b"{}/provider.lock",&name,b"",b"");
+    lock.len() > 0 && save(&own,&lock,0o644)
+}
+
+// A provider directory for a target with a correct lock over stand-in
+// files. These bytes never came from an OpenSSL source.
+pub fn provider(name: &[u8], target: usize, crypto: &[u8]) -> bool uses alloc,fs {
+    for i in 0usize..3 {
+        let own = cert_text::word(b"crypto.h evp.h ssl.h",i);
+        let path = fill(b"{}/include/openssl/{}",&name,&own,b"");
+        if !save(&path,&own,0o644) { return false; }
+    }
+    let first = fill(b"{}/lib/libcrypto.a",&name,b"",b"");
+    let second = fill(b"{}/lib/libssl.a",&name,b"",b"");
+    let lock = fill(b"{}/provider.lock",&name,b"",b"");
+    let bytes = fill(b"!<arch>\n{}",&crypto,b"",b"");
+    save(&first,&bytes,0o644) && save(&second,b"!<arch>\nssl",0o644) && save(&lock,b"",0o644) && relock(&name,target)
+}
+
+// The list that names this provider, as a toolchain would after a review.
+pub fn naming(name: &[u8], target: usize) -> Vec<u8> uses alloc,fs {
+    let own = fill(b"{}/provider.lock",&name,b"",b"");
+    let lock = load(&own);
+    let made = rc_base::text_digest(&lock);
+    let shown = rc_target::name_of(target);
+    fill(b"# a comment\n{} {}\n",&shown,&made,b"")
+}
+
+// The part of a measured provider for these needs, inventoried.
+pub fn provided(d: &mut Doc, name: &[u8], target: usize, qualified: &[u8], needs: u64) -> usize uses alloc,fs {
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    let directory = at(&name);
+    let o = carried();
+    if !rc_provider::measure_at(&mut d,h,&directory,target,&qualified,&o,&mut list) { return NONE; }
+    inventoried(&mut d,h,target,b"headers");
+    rc_host::restricted(&mut d,h,needs,target)
+}
+
+pub fn digest_is(d: &Doc, r: usize, record: &[u8]) -> bool uses alloc {
+    let made = member(&d,r,b"digest");
+    let want = cert_digest::of(b"recipe",&record);
+    is(&made,&want)
+}

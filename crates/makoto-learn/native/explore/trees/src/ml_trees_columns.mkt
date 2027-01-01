@@ -1,0 +1,234 @@
+use ml_matrix::is_valid;
+use ml_matrix_cells::read_column;
+use ml_real::{is_infinite, order_key};
+use ml_sort::argsort;
+use ml_vec::{filled, product, push, row_fits, within};
+
+/// The keys of the values, with one key for the two zeros. False for an infinity.
+fn put_keys(x: &[f64], keys: &mut [i64]) -> bool
+    requires keys.len() == x.len()
+    ensures keys.len() == old(keys).len()
+{
+    let mut good: bool = true;
+    for i in 0..x.len()
+        invariant keys.len() == old(keys).len()
+    {
+        if is_infinite(x[i]) {
+            good = false;
+        }
+        keys[i] = order_key(x[i] + 0.0);
+    }
+    good
+}
+
+/// Write the ranks and rows of one column and append its distinct values.
+fn rank(x: &[f64], at: &[usize], out: &mut [u64], values: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+    requires at.len() == x.len() && out.len() == x.len() && within(at@, x.len())
+    ensures out.len() == old(out).len()
+{
+    let mut next: u64 = 0;
+    let mut last = 0.0;
+    let mut refused: bool = false;
+    for i in 0..at.len()
+        invariant out.len() == old(out).len()
+    {
+        let row = at[i];
+        let v = x[row] + 0.0;
+        let mut k: u64 = MISSING;
+        if v == v {
+            if next == 0 || v != last {
+                let pushed = push(&mut values, v);
+                match pushed {
+                    Ok(_) => {}
+                    Err(_) => {
+                        refused = true;
+                    }
+                }
+                // At most the number of rows, which is below 2^32.
+                next = next +% 1;
+                last = v;
+            }
+            k = next -% 1;
+        }
+        out[i] = (k <<% 32) | (row as u64);
+    }
+    if refused {
+        return Err(Error::Memory);
+    }
+    Ok(())
+}
+
+fn sort_one(x: &[f64], keys: &mut [i64], out: &mut [u64], values: &mut Vec<f64>) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    requires keys.len() == x.len() && out.len() == x.len()
+    ensures keys.len() == old(keys).len()
+    ensures out.len() == old(out).len()
+{
+    let good = put_keys(&x, &mut keys);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let at = argsort(&keys)?;
+    rank(&x, &at, &mut out, &mut values)
+}
+
+/// Sort the columns one by one. `starts[j + 1]` is set after column `j`.
+fn sort_all(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    order: &mut [u64],
+    starts: &mut [usize],
+    values: &mut Vec<f64>,
+) -> Result<(), Error>
+    uses alloc
+    requires data.len() == rows * cols && order.len() == cols * rows && starts.len() == cols + 1
+    ensures order.len() == old(order).len()
+    ensures starts.len() == old(starts).len()
+{
+    let mut x = filled(rows, 0.0)?;
+    let mut keys = filled(rows, 0i64)?;
+    let mut failure: Option<Error> = None;
+    for j in 0..cols
+        invariant x.len() == rows
+        invariant keys.len() == rows
+        invariant order.len() == cols * rows
+        invariant order.len() == old(order).len()
+        invariant starts.len() == cols + 1
+        invariant starts.len() == old(starts).len()
+    {
+        proof {
+            row_fits(j as int, cols as int, rows as int);
+        }
+        read_column(&data, rows, cols, j, &mut x);
+        let done = sort_one(&x, &mut keys, &mut order[j * rows..j * rows + rows], &mut values);
+        match done {
+            Ok(_) => {}
+            Err(e) => {
+                failure = Some(e);
+            }
+        }
+        starts[j + 1] = values.len();
+    }
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Zeros for a table of `rows` rows and `cols` columns.
+fn room(rows: usize, cols: usize) -> Result<Vec<u64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows * cols,
+        Err(_) => true,
+    }
+{
+    let Some(n) = product(rows, cols) else {
+        return Err(Error::Limit);
+    };
+    let v = filled(n, 0u64)?;
+    Ok(v)
+}
+
+fn joined(
+    rows: usize,
+    cols: usize,
+    order: Vec<u64>,
+    starts: Vec<usize>,
+    values: Vec<f64>,
+) -> Columns
+    requires order.len() == cols * rows && starts.len() == cols + 1
+    ensures ordered(result)
+    ensures result.rows == rows && result.cols == cols
+{
+    Columns { rows: rows, cols: cols, order: order, starts: starts, values: values }
+}
+
+pub fn sort_columns(x: &Matrix) -> Result<Columns, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if x.rows >= 0xffffffff || x.cols >= 0xffffffffffffffff {
+        return Err(Error::Limit);
+    }
+    let mut order = room(x.cols, x.rows)?;
+    let mut starts = filled(x.cols + 1, 0usize)?;
+    let mut values: Vec<f64> = vec_new();
+    sort_all(&x.data, x.rows, x.cols, &mut order, &mut starts, &mut values)?;
+    Ok(joined(x.rows, x.cols, order, starts, values))
+}
+
+fn lookup(starts: &[usize], values: &[f64], j: usize, k: u64) -> f64 {
+    if j < starts.len() && k < MISSING {
+        let at = (starts[j] as u128) + (k as u128);
+        if at < values.len() as u128 {
+            return values[at as usize];
+        }
+    }
+    0.0 / 0.0
+}
+
+pub fn value_of(c: &Columns, j: usize, k: u64) -> f64 {
+    lookup(&c.starts, &c.values, j, k)
+}
+
+pub fn positive(units: &[u64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..units.len()
+        invariant n <= i
+    {
+        if units[i] > 0 {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Copy the entries whose row has a positive weight.
+fn keep(from: &[u64], units: &[u64], to: &mut [u64])
+    ensures to.len() == old(to).len()
+{
+    let mut k: usize = 0;
+    for i in 0..from.len()
+        invariant to.len() == old(to).len()
+        invariant k <= i
+    {
+        let row = (from[i] & 0xffffffff) as usize;
+        if row < units.len() && units[row] > 0 && k < to.len() {
+            to[k] = from[i];
+            k = k + 1;
+        }
+    }
+}
+
+fn keep_all(order: &[u64], cols: usize, rows: usize, units: &[u64], out: &mut [u64], kept: usize)
+    requires order.len() == cols * rows && out.len() == cols * kept
+    ensures out.len() == old(out).len()
+{
+    for j in 0..cols
+        invariant out.len() == cols * kept
+        invariant out.len() == old(out).len()
+    {
+        proof {
+            row_fits(j as int, cols as int, rows as int);
+            row_fits(j as int, cols as int, kept as int);
+        }
+        keep(&order[j * rows..j * rows + rows], &units, &mut out[j * kept..j * kept + kept]);
+    }
+}
+
+pub fn select(c: &Columns, units: &[u64], kept: usize) -> Result<Vec<u64>, Error> {
+    let mut out = room(c.cols, kept)?;
+    keep_all(&c.order, c.cols, c.rows, &units, &mut out, kept);
+    Ok(out)
+}
+
+pub fn middle(a: f64, b: f64) -> f64 {
+    let m = a / 2.0 + b / 2.0;
+    if m >= a && m < b { m } else { a }
+}

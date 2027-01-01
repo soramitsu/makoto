@@ -1,0 +1,63 @@
+use ml_cox_stage::Study;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_survival_band::Scale;
+use ml_survival_cox::Cox;
+
+/// Survival curves that a proportional hazards model expects for given predictors.
+///
+/// The cumulative hazard of a row with the predictor of the hazard 1 rises at each event time of
+/// its stratum by the weight of the events over the sum of the weighted hazards at risk (Breslow),
+/// and with Efron's treatment of ties by the sum over the terms of the likelihood. The survival is
+/// `exp(-H)`.
+
+/// The curve of one set of predictors, with a row for each time of an event in the stratum. Between
+/// two it is constant, and before the first the survival is 1.
+pub struct Expected {
+    pub times: Vec<f64>,
+    pub hazard: Vec<f64>,
+    /// The standard error of the hazard. It holds the uncertainty of the coefficients and that of
+    /// the rises, and grows with the distance of the predictors from those of the rows at risk.
+    pub hazard_error: Vec<f64>,
+    pub hazard_low: Vec<f64>,
+    pub hazard_high: Vec<f64>,
+    pub survival: Vec<f64>,
+    /// `S` times the standard error of the hazard.
+    pub error: Vec<f64>,
+    pub low: Vec<f64>,
+    pub high: Vec<f64>,
+    /// The last time at which a row of the stratum was under observation. The curve says nothing
+    /// beyond it.
+    pub until: f64,
+    pub level: f64,
+}
+
+#[derive(Copy)]
+pub struct ExpectedOptions {
+    /// The code of the stratum, 0 when the study has no strata.
+    pub stratum: usize,
+    /// The offset of the predictors.
+    pub offset: f64,
+    /// The level of the intervals, for each time by itself.
+    pub level: f64,
+    /// The scale of the intervals, as for `ml_survival_curve::Curve`.
+    pub scale: Scale,
+}
+
+/// The stratum 0, no offset, the level 0.95 and `LogLog`.
+pub fn expected_options() -> ExpectedOptions;
+
+/// The curve for each row of `xs`, which has a column for each predictor of the design. A
+/// predictor that is not in `f.basis.kept` does not count.
+///
+/// `Error::Shape` when the columns differ or `f` is not a fit of `s`. `Error::Domain` for a fit with
+/// an infinite coefficient, for a level that is not between 0 and 1, for a predictor or an offset
+/// that is not finite, and for a stratum without a row of positive weight.
+pub fn expected(s: &Study, f: &Cox, xs: &Matrix, o: ExpectedOptions) -> Result<Vec<Expected>, Error>
+    uses alloc;
+
+/// The curve for the means of the predictors, `f.centres`. For another row its hazard is
+/// multiplied by `exp` of the number in `f.linear`, when `o.offset` is 0. It is the curve of a row
+/// with mean predictors and not the mean of the curves of the rows.
+pub fn baseline(s: &Study, f: &Cox, o: ExpectedOptions) -> Result<Expected, Error>
+    uses alloc;

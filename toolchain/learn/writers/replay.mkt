@@ -1,0 +1,60 @@
+// Independent of the tree encodings, evaluator and fitting algorithms.
+// Compile these checks in the same module as the generated functions.
+fn key(a: u8, b: u8, k: usize, expected: usize, terminal: bool) {
+    assert count_table(a,b,k) == expected;
+    assert stop_table(a,b,k) == terminal;
+    assert stop_high(a,b,k) == ((k & 256) != 0);
+}
+
+#[test]
+fn repeated_states_and_near_misses() {
+    key(3,9,0,0,true);
+    key(3,8,0,0,false);
+    key(4,1,300,2,true);
+    key(4,1,257,2,false);
+    key(4,7,256,256,true);
+    key(4,7,255,255,false);
+    key(4,7,300,256,false);
+    key(5,7,509,509,false);
+    key(4,2,3,3,false);
+    key(4,1,1,1,false);
+    key(4,1,usize::MAX,2,false);
+    key(3,8,usize::MAX,usize::MAX,false);
+}
+
+#[test]
+fn position_and_polarity() {
+    for i in 0usize..2048 {
+        assert polarity(1,2,3,i) == ((i/128)%2 == 1);
+        assert !polarity(1,2,2,i);
+        assert stop_high(1,2,i) == ((i/256)%2 == 1);
+        let n = if i < 256 { i } else { 256usize };
+        assert count_high(1,2,i) == n;
+    }
+}
+
+#[test]
+fn saturated_steps_and_fixed_guards() {
+    for i in 0usize..256 {
+        let a = i as u8;
+        let b = 255u8-a;
+        assert stop_down(a,b,0) == (a == 3);
+        let down = if i >= 3 { i-3 } else { usize::MAX };
+        assert count_down(a,b,usize::MAX) == down;
+        assert stop_up(a,b,0) == (a == 3 || a >= 7);
+        let mut up = 0usize;
+        if i <= 3 { up = 3-i; }
+        else if i < 7 { up = 7-i; }
+        assert count_up(a,b,1000) == up;
+        let first = if i%7 == 3 { 0usize } else { 701usize };
+        assert count_events(a,b,1024) == first;
+        assert stop_events(a,b,701);
+        assert stop_events(a,b,702) == (i%7 == 3);
+        let at = 263+3*i;
+        assert stop_events(a,0,at);
+        assert stop_events(a,0,at-1) == (i%7 == 3 || at == 702);
+        assert count_threshold(b,a,usize::MAX) == 257+i;
+        assert !stop_threshold(b,a,256+i);
+        assert stop_threshold(b,a,257+i);
+    }
+}

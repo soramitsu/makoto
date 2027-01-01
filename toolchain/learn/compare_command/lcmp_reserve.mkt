@@ -1,0 +1,221 @@
+// Drop reservations of vectors that cannot change what is observed.
+//
+// The strict pass drops only a reservation that must succeed without the
+// allocator. The conditional pass assumes that every reservation of both
+// executions succeeds, so it must never support a claim about failures. A
+// successful reservation keeps the length and the elements, returns true and
+// changes a capacity that no reachable code reads. The obligations of the
+// source already establish the space of each push, and no push goes.
+use core_ids::ARG_MUT;
+use core_ids::ARG_VALUE;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_INT;
+use core_ids::HEAPOP_VECCAPACITY;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTTY_USIZE;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTKIND_CALL;
+use core_ids::TY_BOOL;
+use core_ids::TY_VEC;
+use core_ids::UNOP_NOT;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_model::Heap;
+use lcmp_model::Model;
+use lcmp_code::cell;
+use lcmp_code::kind;
+use lcmp_code::body;
+use lcmp_code::rebuild;
+
+struct Pass { total: Vec<u64>, locals: u64, reserve: Vec<u64>, push: Vec<u64>, removed: usize }
+
+fn operation(q: &Image, f: u64, op: u64) -> u64 {
+    let i = get(&q,f,lcmp_model::INTRINSIC);
+    if i != 0 && tag(&q,i-1) == INTRINSIC_HEAP && payload(&q,i-1) == op { 1 } else { 0 }
+}
+
+fn private(q: &Image, w: &Pass, id: u64) -> bool {
+    tag(&q,item(&q,w.locals,id as usize)) == TY_BOOL && w.total[id as usize] == 2
+}
+
+// The number of statements from a reservation to the end of the test for its
+// failure: an optional binding, a `!` and an `if` without an else block, or
+// zero. Each local has exactly this one writer and reader.
+fn failure(q: &Image, w: &Pass, first: u64, list: u64, from: usize) -> usize {
+    let n = len(&q,list);
+    let mut flag = first;
+    if !private(&q,&w,flag) || from >= n { return 0; }
+    let mut i = 0usize;
+    let mut s = item(&q,list,from);
+    let mut rv = lcmp_code::let_rv(&q,s);
+    if rv != 0 && tag(&q,rv) == RVALUE_USE && tag(&q,payload(&q,rv)) == OPERAND_COPY {
+        let dst = lcmp_code::let_dst(&q,s);
+        if !lcmp_code::copies(&q,payload(&q,rv),flag) || !private(&q,&w,dst) { return 0; }
+        flag = dst;
+        i = 1;
+    }
+    if from+i+1 >= n { return 0; }
+    s = item(&q,list,from+i);
+    rv = lcmp_code::let_rv(&q,s);
+    if rv == 0 || tag(&q,rv) != RVALUE_UNARY { return 0; }
+    let u = payload(&q,rv);
+    let dst = lcmp_code::let_dst(&q,s);
+    if get(&q,u,RVUNARY_OP) != UNOP_NOT || !lcmp_code::copies(&q,get(&q,u,RVUNARY_ARG),flag) || !private(&q,&w,dst) { return 0; }
+    let cond = lcmp_code::guard(&q,item(&q,list,from+i+1));
+    if cond == 0 || !lcmp_code::copies(&q,cond,dst) { return 0; }
+    i+2
+}
+
+// The vector that a call lends as its first argument, plus one. The second
+// argument is a value.
+fn lent(q: &Image, args: u64) -> u64 {
+    if len(&q,args) != 2 || tag(&q,item(&q,args,0)) != ARG_MUT || tag(&q,item(&q,args,1)) != ARG_VALUE { return 0; }
+    lcmp_code::whole(&q,payload(&q,item(&q,args,0)))
+}
+
+fn is_vector(q: &Image, w: &Pass, id: u64) -> bool { tag(&q,item(&q,w.locals,id as usize)) == TY_VEC }
+
+// The constant of type usize in the second argument, plus one.
+fn amount(q: &Image, args: u64) -> u128 {
+    let o = payload(&q,item(&q,args,1));
+    if tag(&q,o) != OPERAND_CONST || tag(&q,payload(&q,o)) != CONSTVAL_INT { return 0; }
+    let n = payload(&q,payload(&q,o));
+    if get(&q,n,CONSTINT_TY) != INTTY_USIZE { return 0; }
+    let id = get(&q,n,CONSTINT_VALUE) as usize;
+    match std::decimal::parse_u64(&q.bytes[q.starts[id]..q.starts[id+1]]) { Some(v) => (v as u128)+1, None => 0u128 }
+}
+
+// The conditional pass has to understand every reservation.
+fn conditional(h: &mut Heap, w: &mut Pass, at: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        i += 1;
+        if kind(&h.q,s) == STMTKIND_CALL {
+            let a = body(&h.q,s);
+            let callee = payload(&h.q,get(&h.q,a,STMTCALL_CALLEE)) as usize;
+            if callee >= w.reserve.len() { return false; }
+            if w.reserve[callee] == 1 {
+                let args = get(&h.q,a,STMTCALL_ARGS);
+                let v = lent(&h.q,args);
+                if v == 0 || !is_vector(&h.q,&w,v-1) { return false; }
+                let o = tag(&h.q,payload(&h.q,item(&h.q,args,1)));
+                let dst = get(&h.q,a,STMTCALL_DST);
+                if (o != OPERAND_CONST && o != OPERAND_COPY) || dst == 0 { return false; }
+                let gone = failure(&h.q,&w,dst-1,list,i);
+                if gone == 0 { return false; }
+                i += gone;
+                w.removed += 1;
+                continue;
+            }
+        } else {
+            let inner = lcmp_code::blocks(&h.q,s);
+            for j in 0usize..inner.len() { if !conditional(&mut h,&mut w,inner[j] as usize,fuel-1) { return false; } }
+        }
+        append(&mut out,s);
+    }
+    out.len() == len(&h.q,list) || rebuild(&mut h,at,&out)
+}
+
+// A successful reservation leaves space for n more elements, and only a push
+// to the same vector takes some of it. Nothing is known across a block, and
+// no growth factor is assumed. Every path that can fail stays.
+fn strict(h: &mut Heap, w: &mut Pass, at: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut out: Vec<u64> = vec_new();
+    // The vector with space plus one, and how much.
+    let mut vector = 0u64;
+    let mut space = 0u128;
+    let mut i = 0usize;
+    while i < len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        i += 1;
+        if kind(&h.q,s) != STMTKIND_CALL {
+            let inner = lcmp_code::blocks(&h.q,s);
+            for j in 0usize..inner.len() { if !strict(&mut h,&mut w,inner[j] as usize,fuel-1) { return false; } }
+            vector = 0;
+            append(&mut out,s);
+            continue;
+        }
+        let a = body(&h.q,s);
+        let callee = payload(&h.q,get(&h.q,a,STMTCALL_CALLEE)) as usize;
+        let args = get(&h.q,a,STMTCALL_ARGS);
+        let dst = get(&h.q,a,STMTCALL_DST);
+        if callee >= w.reserve.len() { return false; }
+        let v = lent(&h.q,args);
+        if dst != 0 && w.reserve[callee] == 1 {
+            let n = if v != 0 { amount(&h.q,args) } else { 0u128 };
+            if n != 0 && is_vector(&h.q,&w,v-1) {
+                let guard = failure(&h.q,&w,dst-1,list,i);
+                if guard != 0 {
+                    let known = if vector == v { space } else { 0u128 };
+                    if n-1 <= known {
+                        i += guard;
+                        w.removed += 1;
+                        continue;
+                    }
+                    // Only the success may reach the next statement.
+                    if lcmp_code::ends_in_return(&h.q,lcmp_code::guarded(&h.q,item(&h.q,list,i+guard-1))) {
+                        vector = v;
+                        space = n-1;
+                        append(&mut out,s);
+                        for j in i..i+guard { append(&mut out,item(&h.q,list,j)); }
+                        i += guard;
+                        continue;
+                    }
+                }
+            }
+            vector = 0;
+        } else if w.push[callee] == 1 {
+            if v != 0 && v == vector && space > 0 { space -= 1; } else { vector = 0; }
+        } else { vector = 0; }
+        append(&mut out,s);
+    }
+    out.len() == len(&h.q,list) || rebuild(&mut h,at,&out)
+}
+
+// The number of dropped reservations.
+pub fn simplify(h: &mut Heap, m: &mut Model, failures: bool) -> Option<usize> uses alloc {
+    let mut reserve: Vec<u64> = vec_new();
+    let mut push: Vec<u64> = vec_new();
+    for i in 0usize..m.fns.len() {
+        if !failures && operation(&h.q,m.fns[i],HEAPOP_VECCAPACITY) == 1 { return None; }
+        append(&mut reserve,operation(&h.q,m.fns[i],HEAPOP_VECTRYRESERVE));
+        append(&mut push,operation(&h.q,m.fns[i],HEAPOP_VECPUSH));
+    }
+    let mut ids = lcmp_model::preserving();
+    let mut w = Pass { total: vec_new(), locals: 0, reserve: reserve, push: push, removed: 0 };
+    for i in 0usize..m.fns.len() {
+        let f = m.fns[i];
+        let total = lcmp_loops::uses_of(&mut h,&mut ids,f)?;
+        lcmp_code::truncate(&mut w.total,0);
+        for j in 0usize..total.len() { append(&mut w.total,total[j]); }
+        w.locals = get(&h.q,f,lcmp_model::LOCALS);
+        let at = cell(f,lcmp_model::BODY);
+        let good = if failures { strict(&mut h,&mut w,at,lcmp_model::FUEL) } else { conditional(&mut h,&mut w,at,lcmp_model::FUEL) };
+        if !good { return None; }
+    }
+    // The first calls can now come in another order.
+    if w.removed > 0 { if !lcmp_model::renumber(&mut h,&mut m) { return None; } }
+    Some(w.removed)
+}

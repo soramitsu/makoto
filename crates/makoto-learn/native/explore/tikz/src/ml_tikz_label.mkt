@@ -1,0 +1,396 @@
+use ml_float_format::coordinate;
+use ml_tikz_fonts::put_macro;
+use ml_tikz_text::put_text;
+
+/// How deep scripts can nest: markup allows 15 groups.
+const DEEP: usize = 17;
+
+/// The scripts that are open around a piece, from the baseline of the label inward.
+struct Nest {
+    size: [f64; 17],
+    rise: [f64; 17],
+    /// Whether the script below will follow the one above, or the other way round.
+    paired: [bool; 17],
+    /// Where the first script of a pair ends, for the second one.
+    far: [f64; 17],
+    top: usize,
+    /// The size of the label.
+    main: f64,
+}
+
+/// Which script a piece begins.
+#[derive(Copy)]
+enum Script {
+    Neither,
+    Above,
+    Below,
+}
+
+/// What the letters of a face look like, beside their size.
+#[derive(Copy)]
+struct Look {
+    bold: bool,
+    slanted: bool,
+    fixed: bool,
+    /// The family of loaded fonts, or 0.
+    family: usize,
+}
+
+pub fn main_size(pieces: &[Piece]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..pieces.len() {
+        if pieces[i].y == 0.0 && pieces[i].size > most {
+            most = pieces[i].size;
+        }
+    }
+    if most > 0.0 {
+        return most;
+    }
+    if pieces.len() == 0 {
+        return 1.0;
+    }
+    // A label of nothing but scripts tells the size around them by their height.
+    let p = pieces[0];
+    let around = if p.y > 0.0 { p.y / 0.36 } else { p.y / -0.18 };
+    if near(p.size, script_size(around, around), around) { around } else { p.size }
+}
+
+pub fn put_label(b: &mut Buffer, pieces: &[Piece], letters: &[u8], shown: f64, raw: bool) -> Told {
+    let main = main_size(&pieces);
+    let mut nest = Nest {
+        size: [main; 17],
+        rise: [0.0; 17],
+        paired: [false; 17],
+        far: [0.0; 17],
+        top: 0,
+        main: main,
+    };
+    let whole = common_look(&pieces);
+    put_look(&mut b, whole);
+    let mut told = Told { missing: 0, pairs: false };
+    let mut end: f64 = 0.0;
+    for i in 0..pieces.len() {
+        let p = pieces[i];
+        let known = level_of(&nest, &p);
+        let mut second = false;
+        let mut script = Script::Neither;
+        let mut free = false;
+        let mut level: usize = 0;
+        match known {
+            Some(k) => {
+                level = k;
+            }
+            None => {
+                let around = parent_of(&nest, &p);
+                match around {
+                    Some(k) => {
+                        level = k;
+                        script = if p.y > nest.rise[k % 17] {
+                            Script::Above
+                        } else {
+                            Script::Below
+                        };
+                        second = nest.top > k && nest.paired[(k +% 1) % 17];
+                    }
+                    None => {
+                        free = true;
+                    }
+                }
+            }
+        }
+        end = close(&mut b, &mut nest, level, second, end);
+        let partner = end;
+        if second {
+            // It begins where the first script began.
+            end = p.x;
+        }
+        if p.x - end > 0.1 * main || end - p.x > 0.1 * main {
+            b.text("\\kern");
+            coordinate(&mut b, f64_to_bits((p.x - end) * shown / main), 4);
+            b.text("pt ");
+        }
+        if script != Script::Neither {
+            let paired = !second && has_partner(&pieces, i, &nest, level);
+            if paired {
+                told.pairs = true;
+            }
+            if !second {
+                put_script(&mut b, script, paired);
+            }
+            enter(&mut nest, &p, paired, if second { partner } else { 0.0 });
+        }
+        if free {
+            b.text("\\raisebox{");
+            coordinate(&mut b, f64_to_bits(p.y * shown / main), 4);
+            b.text("pt}{\\mlz{");
+            coordinate(&mut b, f64_to_bits(p.size * shown / main), 4);
+            b.byte(125);
+        }
+        let missing = put_piece(&mut b, &p, whole, &letters, raw);
+        told.missing = told.missing +% missing;
+        if free {
+            b.byte(125);
+        }
+        if p.x + p.width > end {
+            end = p.x + p.width;
+        }
+    }
+    end = close(&mut b, &mut nest, 0, false, end);
+    told
+}
+
+/// The characters of a piece, in its look where that is not the look of the whole label.
+fn put_piece(b: &mut Buffer, p: &Piece, whole: Look, letters: &[u8], raw: bool) -> usize
+    uses alloc
+{
+    if p.from > p.to || p.to > letters.len() {
+        return 0;
+    }
+    let mut own = look_of(&p);
+    if p.face == Face::Symbol {
+        own = whole;
+    }
+    let mut ends: usize = 0;
+    if own.family != whole.family {
+        b.byte(123);
+        put_macro(&mut b, own.family);
+        b.text("{}");
+        ends = ends +% 1;
+    }
+    if own.bold && !whole.bold {
+        b.text("\\textbf{");
+        ends = ends +% 1;
+    }
+    if own.slanted && !whole.slanted {
+        b.text("\\textit{");
+        ends = ends +% 1;
+    }
+    if own.fixed && !whole.fixed {
+        b.text("\\texttt{");
+        ends = ends +% 1;
+    }
+    let missing = put_text(&mut b, &letters[p.from..p.to], raw, own.family > 0);
+    b.repeat(125, ends % 5);
+    missing
+}
+
+fn put_look(b: &mut Buffer, whole: Look)
+    uses alloc
+{
+    if whole.family > 0 {
+        put_macro(&mut b, whole.family);
+    }
+    if whole.bold {
+        b.text("\\bfseries");
+    }
+    if whole.slanted {
+        b.text("\\itshape");
+    }
+    if whole.fixed {
+        b.text("\\ttfamily");
+    }
+    if whole.bold || whole.slanted || whole.fixed || whole.family > 0 {
+        b.text("{}");
+    }
+}
+
+fn put_script(b: &mut Buffer, script: Script, paired: bool)
+    uses alloc
+{
+    if script == Script::Above {
+        if paired {
+            b.text("\\mlu{");
+        } else {
+            b.text("\\textsuperscript{");
+        }
+    } else {
+        if paired {
+            b.text("\\mld{");
+        } else {
+            b.text("\\textsubscript{");
+        }
+    }
+}
+
+/// End the scripts inside `level`. With `second`, the last one gives way to its partner. What
+/// follows a pair stands behind the longer of the two, so the result is `end` or where a partner
+/// ends.
+fn close(b: &mut Buffer, nest: &mut Nest, level: usize, second: bool, end: f64) -> f64
+    uses alloc
+{
+    let mut last = end;
+    while nest.top > level
+        decreases nest.top
+    {
+        let own = nest.far[nest.top % 17];
+        if own > last {
+            last = own;
+        }
+        nest.top = nest.top - 1;
+        b.byte(125);
+        if second && nest.top == level {
+            b.byte(123);
+        }
+    }
+    last
+}
+
+/// Begin a script with the size and the height of `p`. Its partner before it ends at `far`.
+fn enter(nest: &mut Nest, p: &Piece, paired: bool, far: f64) {
+    if nest.top < DEEP - 1 {
+        nest.top = nest.top + 1;
+    }
+    let k = nest.top % 17;
+    nest.size[k] = p.size;
+    nest.rise[k] = p.y;
+    nest.paired[k] = paired;
+    nest.far[k] = far;
+}
+
+fn near(x: f64, y: f64, size: f64) -> bool {
+    f64_abs(x - y) <= 1e-6 * size
+}
+
+/// The size of a script, as `ml_markup` chooses it.
+fn script_size(around: f64, main: f64) -> f64 {
+    let size = 0.7 * around;
+    if size < 0.5 * main { 0.5 * main } else { size }
+}
+
+/// The innermost open level on which `p` stands.
+fn level_of(nest: &Nest, p: &Piece) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for k in 0..17usize {
+        if k <= nest.top
+            && near(p.size, nest.size[k], nest.main)
+            && near(p.y, nest.rise[k], nest.main) {
+            found = Some(k);
+        }
+    }
+    found
+}
+
+/// Whether `p` is a script of level `k`.
+fn is_script(nest: &Nest, k: usize, p: &Piece) -> bool {
+    let i = k % 17;
+    let size = nest.size[i];
+    let lift = p.y - nest.rise[i];
+    near(p.size, script_size(size, nest.main), nest.main)
+        && (near(lift, 0.36 * size, nest.main) || near(lift, -0.18 * size, nest.main))
+}
+
+/// The innermost open level of which `p` is a script.
+fn parent_of(nest: &Nest, p: &Piece) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for k in 0..17usize {
+        if k <= nest.top && is_script(&nest, k, &p) {
+            found = Some(k);
+        }
+    }
+    found
+}
+
+/// Whether the script that begins with piece `i` on level `k` is followed by the other script of
+/// the same place.
+fn has_partner(pieces: &[Piece], i: usize, nest: &Nest, k: usize) -> bool {
+    if i >= pieces.len() {
+        return false;
+    }
+    let p = pieces[i];
+    let at = k % 17;
+    for j in 0..pieces.len() {
+        if j > i {
+            let q = pieces[j];
+            for m in 0..17usize {
+                if m <= k
+                    && near(q.size, nest.size[m], nest.main)
+                    && near(q.y, nest.rise[m], nest.main) {
+                    return false;
+                }
+            }
+            let other = (q.y > nest.rise[at]) != (p.y > nest.rise[at]);
+            if other && is_script(&nest, k, &q) {
+                return f64_abs(q.x - p.x) <= 0.1 * nest.size[at];
+            }
+        }
+    }
+    false
+}
+
+/// The look that all text pieces share. Symbol has one look and does not count. The family is that
+/// of the first piece, unless a piece has none and so needs the font around the label.
+fn common_look(pieces: &[Piece]) -> Look {
+    let mut all = Look { bold: true, slanted: true, fixed: true, family: 0 };
+    let mut some = false;
+    let mut plain = false;
+    for i in 0..pieces.len() {
+        if pieces[i].face != Face::Symbol {
+            let own = look_of(&pieces[i]);
+            all.bold = all.bold && own.bold;
+            all.slanted = all.slanted && own.slanted;
+            all.fixed = all.fixed && own.fixed;
+            if !some {
+                all.family = own.family;
+            }
+            plain = plain || own.family == 0;
+            some = true;
+        }
+    }
+    if plain {
+        all.family = 0;
+    }
+    if some { all } else { looks(false, false, false) }
+}
+
+fn look_of(p: &Piece) -> Look {
+    let mut own = look(p.face);
+    own.family = p.family;
+    own
+}
+
+fn look(face: Face) -> Look {
+    match face {
+        Face::Helvetica => looks(false, false, false),
+        Face::HelveticaBold => looks(true, false, false),
+        Face::HelveticaOblique => looks(false, true, false),
+        Face::HelveticaBoldOblique => looks(true, true, false),
+        Face::TimesRoman => looks(false, false, false),
+        Face::TimesBold => looks(true, false, false),
+        Face::TimesItalic => looks(false, true, false),
+        Face::TimesBoldItalic => looks(true, true, false),
+        Face::Courier => looks(false, false, true),
+        Face::CourierBold => looks(true, false, true),
+        Face::CourierOblique => looks(false, true, true),
+        Face::CourierBoldOblique => looks(true, true, true),
+        Face::Symbol => looks(false, false, false),
+    }
+}
+
+fn looks(bold: bool, slanted: bool, fixed: bool) -> Look {
+    Look { bold: bold, slanted: slanted, fixed: fixed, family: 0 }
+}
+
+pub fn holds(s: &[u8], part: &[u8]) -> bool {
+    if part.len() == 0 {
+        return true;
+    }
+    if part.len() > s.len() {
+        return false;
+    }
+    for i in 0..s.len() {
+        if s.len() - i >= part.len() {
+            let mut same = true;
+            for j in 0..part.len() {
+                if i +% j < s.len() {
+                    if s[i +% j] != part[j] {
+                        same = false;
+                    }
+                }
+            }
+            if same {
+                return true;
+            }
+        }
+    }
+    false
+}

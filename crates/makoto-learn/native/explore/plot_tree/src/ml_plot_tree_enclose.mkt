@@ -1,0 +1,177 @@
+use ml_pow::hypot;
+use ml_real::{INFINITY, max};
+
+/// Up to three circles that touch the one around them.
+#[derive(Copy)]
+struct Basis {
+    a: Circle,
+    b: Circle,
+    c: Circle,
+    count: usize,
+}
+
+const NONE: Circle = Circle { x: 0.0, y: 0.0, r: 0.0 };
+
+/// Whether `outer` holds `c`, up to a part in 10^9.
+fn holds(outer: Circle, c: Circle) -> bool {
+    hypot(c.x - outer.x, c.y - outer.y) + c.r <= outer.r * (1.0 + 1e-9)
+}
+
+fn holds_all(outer: Circle, b: Basis) -> bool {
+    let first = b.count < 1 || holds(outer, b.a);
+    let second = b.count < 2 || holds(outer, b.b);
+    let third = b.count < 3 || holds(outer, b.c);
+    first && second && third
+}
+
+/// The least circle around two.
+fn around_two(a: Circle, b: Circle) -> Circle {
+    let d = hypot(b.x - a.x, b.y - a.y);
+    if d + b.r <= a.r {
+        return a;
+    }
+    if d + a.r <= b.r {
+        return b;
+    }
+    let r = 0.5 * (d + a.r + b.r);
+    let t = (r - a.r) / d;
+    Circle { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y), r: r }
+}
+
+/// The circle that three circles touch from within, or one of infinite radius if there is none. Its middle has the distance
+/// `r - r_i` from that of each circle. The differences of these equations are linear in the middle and `r`, which leaves
+/// one quadratic equation for `r`.
+fn around_three(a: Circle, b: Circle, c: Circle) -> Circle {
+    let none = Circle { x: a.x, y: a.y, r: INFINITY };
+    // All relative to `a`.
+    let ex = b.x - a.x;
+    let ey = b.y - a.y;
+    let cx = c.x - a.x;
+    let cy = c.y - a.y;
+    let db = b.r - a.r;
+    let dc = c.r - a.r;
+    // With s = r - a.r: 2 ex x + 2 ey y = ex^2 + ey^2 - db^2 + 2 db s, and the same for c.
+    let u = 0.5 * (ex * ex + ey * ey - db * db);
+    let v = 0.5 * (cx * cx + cy * cy - dc * dc);
+    let det = ex * cy - ey * cx;
+    if det == 0.0 {
+        return none;
+    }
+    // x = px + qx s and y = py + qy s.
+    let px = (u * cy - v * ey) / det;
+    let py = (v * ex - u * cx) / det;
+    let qx = (db * cy - dc * ey) / det;
+    let qy = (dc * ex - db * cx) / det;
+    // x^2 + y^2 = s^2.
+    let k = qx * qx + qy * qy - 1.0;
+    let m = px * qx + py * qy;
+    let n = px * px + py * py;
+    let mut s = INFINITY;
+    if f64_abs(k) < 1e-12 {
+        if m != 0.0 {
+            s = least_usable(0.0 - n / (2.0 * m), INFINITY, a, b, c);
+        }
+    } else {
+        let d = m * m - k * n;
+        if d >= 0.0 {
+            let w = f64_sqrt(d);
+            s = least_usable((0.0 - m - w) / k, (0.0 - m + w) / k, a, b, c);
+        }
+    }
+    if s == INFINITY {
+        return none;
+    }
+    Circle { x: a.x + px + qx * s, y: a.y + py + qy * s, r: a.r + s }
+}
+
+/// The smaller one of two solutions that is as large as each circle needs.
+fn least_usable(s: f64, t: f64, a: Circle, b: Circle, c: Circle) -> f64 {
+    let least = max(max(b.r, c.r), a.r) - a.r;
+    let first = s >= least && s < INFINITY;
+    let second = t >= least && t < INFINITY;
+    if first && (!second || s <= t) {
+        return s;
+    }
+    if second { t } else { INFINITY }
+}
+
+fn around_basis(b: Basis) -> Circle {
+    if b.count == 0 {
+        return NONE;
+    }
+    if b.count == 1 {
+        return b.a;
+    }
+    if b.count == 2 {
+        return around_two(b.a, b.b);
+    }
+    around_three(b.a, b.b, b.c)
+}
+
+/// The basis of the least circle around those of `b` and `p`, where `p` is outside that of `b`: the smallest one among the bases of
+/// `p` with none, one or two of the others that holds all of them.
+fn with_one(b: Basis, p: Circle) -> Basis {
+    let mut best = Basis { a: p, b: NONE, c: NONE, count: 1 };
+    let mut least = if holds_all(p, b) { p.r } else { INFINITY };
+    let now = [b.a, b.b, b.c];
+    for i in 0..3usize {
+        if i < b.count {
+            let two = Basis { a: now[i], b: p, c: NONE, count: 2 };
+            let c = around_basis(two);
+            if c.r < least && holds_all(c, b) && holds(c, p) {
+                best = two;
+                least = c.r;
+            }
+        }
+    }
+    for i in 0..3usize {
+        for j in 0..3usize {
+            if i < j && j < b.count {
+                let three = Basis { a: now[i], b: now[j], c: p, count: 3 };
+                let c = around_basis(three);
+                if c.r < least && holds_all(c, b) && holds(c, p) {
+                    best = three;
+                    least = c.r;
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn enclosing(all: &[Circle]) -> Circle {
+    let n = all.len();
+    let mut basis = Basis { a: NONE, b: NONE, c: NONE, count: 0 };
+    let mut now = NONE;
+    // Every new basis has a larger circle, so that the search ends. The count of its steps is limited against
+    // rounding, and the radius is right at the end in any case.
+    let mut i: usize = 0;
+    let mut turns: usize = 0;
+    while i < n && turns < 1000
+        invariant i <= n && turns <= 1000
+        decreases 1000 - turns, n - i
+    {
+        if basis.count > 0 && holds(now, all[i]) {
+            i = i + 1;
+        } else {
+            let next = with_one(basis, all[i]);
+            let c = around_basis(next);
+            if basis.count > 0 && !(c.r > now.r) {
+                i = i + 1;
+            } else {
+                basis = next;
+                now = c;
+                i = 0;
+                turns = turns + 1;
+            }
+        }
+    }
+    let mut far: f64 = 0.0;
+    for k in 0..n {
+        far = max(far, hypot(all[k].x - now.x, all[k].y - now.y) + all[k].r);
+    }
+    if n == 1 {
+        return all[0];
+    }
+    Circle { x: now.x, y: now.y, r: far }
+}

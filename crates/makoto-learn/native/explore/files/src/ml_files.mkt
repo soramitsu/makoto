@@ -1,0 +1,116 @@
+use ml_vec::{copied, extend};
+
+const CHUNK: usize = 65536;
+
+pub fn read_file(path: &[u8]) -> Result<Vec<u8>, Error> {
+    if path.len() == 0 {
+        return Err(Error::Io(-2));
+    }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h < 0 {
+        return Err(Error::Io(h));
+    }
+    let mut out: Vec<u8> = vec_new();
+    let status = drain(h, &mut scratch_bytes(65536), &mut out);
+    let closed = os_close(h);
+    match status {
+        Ok(_) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+/// Append everything that `h` still holds.
+fn drain(h: i64, chunk: &mut [u8], out: &mut Vec<u8>) -> Result<(), Error>
+    uses fs, alloc
+    requires chunk.len() == CHUNK
+{
+    for round in 0..65536usize
+        invariant chunk.len() == CHUNK
+    {
+        let n: i64 = os_read(h, &mut chunk, 0, CHUNK);
+        if n < 0 {
+            return Err(Error::Io(n));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        extend(&mut out, &chunk[0..n as usize])?;
+    }
+    Err(Error::Limit)
+}
+
+pub fn write_file(path: &[u8], data: &[u8]) -> Result<usize, Error> {
+    let mut part = copied(&path)?;
+    extend(&mut part, ".part")?;
+    // A crash can leave the sibling behind. A missing one is not an error.
+    let stale = os_unlink(&part, part.len());
+    let h: i64 = os_open(&part, part.len(), 1);
+    if h < 0 {
+        return Err(Error::Io(h));
+    }
+    let mut status: i64 = write_all(h, &data);
+    if status == 0 {
+        status = os_sync(h);
+    }
+    let closed = os_close(h);
+    if status == 0 {
+        status = closed;
+    }
+    if status < 0 {
+        let cleared = os_unlink(&part, part.len());
+        return Err(Error::Io(status));
+    }
+    let replaced = os_unlink(&path, path.len());
+    let linked = os_link(&part, part.len(), &path, path.len());
+    if linked < 0 {
+        // The old file is gone, so the sibling holds the only copy. Keep it.
+        return Err(Error::Io(linked));
+    }
+    let cleared = os_unlink(&part, part.len());
+    Ok(data.len())
+}
+
+/// Write every byte, over as many calls as the host needs. The result is 0 or an error code.
+fn write_all(h: i64, data: &[u8]) -> i64
+    uses fs
+    ensures result <= 0
+{
+    let mut at: usize = 0;
+    while at < data.len()
+        invariant at <= data.len()
+        decreases data.len() - at
+    {
+        let n: i64 = os_write(h, &data, at, data.len() - at);
+        if n < 0 {
+            return n;
+        }
+        if n == 0 {
+            return -5;
+        }
+        at = at + (n as usize);
+    }
+    0
+}
+
+pub fn argument(i: usize) -> Result<Vec<u8>, Error> {
+    if i >= 4096 {
+        return Err(Error::Io(-2));
+    }
+    let mut out: Vec<u8> = vec_new();
+    let done = argument_into(i, &mut scratch_bytes(4096), &mut out);
+    match done {
+        Ok(_) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+fn argument_into(i: usize, text: &mut [u8], out: &mut Vec<u8>) -> Result<(), Error>
+    uses env, alloc
+    requires text.len() == 4096
+{
+    let n: i64 = os_arg(i, &mut text);
+    if n < 0 {
+        return Err(Error::Io(n));
+    }
+    extend(&mut out, &text[0..n as usize])
+}

@@ -1,0 +1,36 @@
+; A store inside the live range keeps the full view. At the stored
+; position the selector returns the written value. Elsewhere it returns
+; the old view, whose zero padding outside the range is unchanged.
+(thm DzFlat
+  (Pi pick CxMux buf RwAddr out RwAddr len BiI F RwAddr pos BiI v MsWord
+    (-> (CxPick pick) (Pi i BiI (Or (BiEq i pos) (BiNe i pos)))
+        (NwVView buf len F) (BiLt pos len) (McWordEq (out pos) v)
+        (NwVDifferent buf len pos out)
+        (NwVView out len (CxPut pick F pos v))))
+  (fn pick CxMux buf RwAddr out RwAddr len BiI F RwAddr pos BiI v MsWord
+      choose (CxPick pick) split (Pi i BiI (Or (BiEq i pos) (BiNe i pos)))
+      src (NwVView buf len F) hit (BiLt pos len) wrote (McWordEq (out pos) v)
+      old (NwVDifferent buf len pos out) i BiI
+    (let G (CxPut pick F pos v)
+    (let live (fn j BiI (-> (BiLt j len) (McWordEq (G j) (out j))))
+    (let mask (fn j BiI (Or (BiLt j len) (McWordEq (G j) McZero)))
+    (let row (fn j BiI (And (live j) (mask j)))
+      (split i (row i)
+        (fn eq (BiEq i pos)
+          (BiSym i pos eq row
+            (pair (live pos) (mask pos)
+              (fn lt (BiLt pos len)
+                (RwTrans (G pos) v (out pos) (CxReadNow pick F pos v choose)
+                  (McBack (out pos) v wrote)))
+              (inl (BiLt pos len) (McWordEq (G pos) McZero) hit))))
+        (fn ne (BiNe i pos)
+          (let same (CxReadOther pick F pos v i choose ne)
+            (pair (live i) (mask i)
+              (fn lt (BiLt i len)
+                (RwTrans (G i) (F i) (out i) same
+                  (RwTrans (F i) (buf i) (out i) (NwVRead buf len F i src lt) (old i lt ne))))
+              (NwVMask buf len F i src (mask i)
+                (fn lt (BiLt i len) (inl (BiLt i len) (McWordEq (G i) McZero) lt))
+                (fn zero (McWordEq (F i) McZero)
+                  (inr (BiLt i len) (McWordEq (G i) McZero)
+                    (RwTrans (G i) (F i) McZero same zero))))))))))))))

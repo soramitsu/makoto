@@ -2,8 +2,8 @@ import audit.NativeProof.CarrierDefaultSource
 import audit.NativeProof.GroundValues
 import audit.NativeProof.ServiceVector
 
-/-! Defaults of the raw Lean carriers in Ukehi's dependency-ordered type
-declarations. Fields keep declaration order. Names identify the constructor
+/-! Defaults of the raw Lean carriers in the dependency-ordered type
+declarations of the obligation generator. Fields keep declaration order. Names identify the constructor
 and projection positions used by the printer and the datatype table. -/
 namespace NativeProof.CarrierDefaults
 
@@ -47,7 +47,8 @@ def variant (first : Bool) : (vs : List String) → Option (Fin vs.length)
   | _::rest => if first then some ⟨0, Nat.zero_lt_succ _⟩
                else some ⟨rest.length, Nat.lt_succ_self _⟩
 
-/- Interpretation of the instance/term emitted by defs.rs and render.rs. -/
+/- Interpretation of the instance/term emitted by `inhabited` in ob_defs.mkt
+and `default_term` in ob_render.mkt. -/
 mutual
   def literal : (t : Shape) → Option (Value t)
     | .unit => some ()
@@ -95,7 +96,7 @@ theorem instance_term (t : Shape) : instanceTerm t = literal t := by
 @[reducible] def instanceOf (t : Shape) (good : valid t) : Inhabited (Value t) :=
   ⟨(instanceTerm t).get (by rw [instance_term]; exact total t good)⟩
 
-/-- Partial execution of ground.rs's default, including the shared field
+/-- Partial execution of `default_value` in ob_ground.mkt, including the shared field
 budget and depth check. Refinement aliases already erased in the carrier map
 consume no depth or room. Arrays, slices and sequences all have list carrier. -/
 private def checked (depth room : Nat) (k : Nat → Option α) : Option α :=
@@ -111,7 +112,7 @@ mutual
     | .machineInt _,d,r | .bigInt,d,r | .bigUint,d,r | .mathInt,d,r | .mathNat,d,r =>
       checked d r (fun n => some (Source.groundInt,n))
     | .array _ _,d,r | .slice _,d,r | .seq _,d,r => checked d r (fun n => some ([],n))
-    -- ground.rs allocates one record directly with an empty list and a
+    -- `default_value` allocates one record directly with an empty list and a
     -- separate capacity. Neither field recursively consumes the budget.
     | .vector _,d,r => checked d r (fun n => some (⟨[],Source.groundCapacity⟩,n))
     | .option _,d,r => checked d r (fun n => some (none,n))
@@ -175,7 +176,7 @@ theorem vector_default (t : Shape) :
     ground (.vector t) 0 1 = some ((default : Makoto.V2.Vec (Value t)),0) :=
   ⟨rfl,rfl⟩
 
-/-- Witnesses for records.rs's fresh option tag and element under either
+/-- Witnesses for the fresh option tag and element of `parts` in np_records.mkt under either
 constructor, including the fresh element that exists on the absent branch. -/
 theorem option_parts (t : Shape) (good : valid t) (o : Option (Value t)) :
     ∃ (tag : Prop) (payload : Value t), (o = none ↔ ¬tag) ∧

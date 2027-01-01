@@ -1,0 +1,308 @@
+use ml_chi_squared::sf_quantile;
+use ml_depend_near::informational_correlation;
+use ml_log::ln;
+use ml_stats::present_pairs;
+use ml_stats_order::order;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, pop, push};
+use ml_vector::all_finite;
+
+pub fn cells_default() -> Cells {
+    Cells { level: 0.01, least: 8 }
+}
+
+/// The place of each value in the sorted data. Equal values have the same place, the middle one of theirs.
+/// `before[k]` is the number of values at places below `k`.
+struct Places {
+    of: Vec<usize>,
+    before: Vec<usize>,
+}
+
+fn put(v: &mut [usize], i: usize, x: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn put_place(places: &[usize], from: usize, to: usize, p: &mut Places) {
+    if from > to {
+        return;
+    }
+    let middle = from + (to - from) / 2;
+    for k in from..to {
+        if k < places.len() {
+            put(&mut p.of, places[k], middle);
+        }
+        // The values of the run count from the place after the middle on.
+        put(&mut p.before, k +% 1, if k +% 1 > middle { to } else { from });
+    }
+}
+
+fn placed(xs: &[f64]) -> Result<Places, Error>
+    uses alloc
+{
+    let n = xs.len();
+    let places = order(&xs)?;
+    let of: Vec<usize> = filled(n, 0usize)?;
+    let below: Vec<usize> = filled(n +% 1, 0usize)?;
+    let mut p = Places { of: of, before: below };
+    let mut from: usize = 0;
+    for k in 0..places.len()
+        invariant from <= k
+    {
+        let last = k + 1 == places.len();
+        let ends = last || differs(&xs, places[k], places[k + 1]);
+        if ends {
+            put_place(&places, from, k + 1, &mut p);
+            from = k + 1;
+        }
+    }
+    Ok(p)
+}
+
+fn differs(xs: &[f64], i: usize, j: usize) -> bool {
+    i >= xs.len() || j >= xs.len() || xs[i] != xs[j]
+}
+
+fn before(p: &Places, k: usize) -> usize {
+    if k < p.before.len() { p.before[k] } else { 0 }
+}
+
+/// A cell: the places `left` to `right` and `low` to `high`, and the pairs `from` to `to` of the list.
+#[derive(Copy)]
+struct Cell {
+    left: usize,
+    right: usize,
+    low: usize,
+    high: usize,
+    from: usize,
+    to: usize,
+}
+
+fn middle(a: usize, b: usize) -> usize
+    ensures a <= b ==> result >= a && result <= b
+{
+    if a <= b { a + (b - a) / 2 } else { a }
+}
+
+/// The five ends of the four parts of a side.
+fn quarters(a: usize, b: usize) -> [usize; 5] {
+    let m = middle(a, b);
+    [a, middle(a, m), m, middle(m, b), b]
+}
+
+/// Which of the four parts holds the place `k`.
+fn part_of(ends: [usize; 5], k: usize) -> usize
+    ensures result < 4
+{
+    if k < ends[2] {
+        return if k < ends[1] { 0 } else { 1 };
+    }
+    if k < ends[3] { 2 } else { 3 }
+}
+
+/// The numbers of pairs in the 4 by 4 parts of a cell.
+fn tallied(list: &[usize], x: &Places, y: &Places, c: Cell) -> [usize; 16] {
+    let mut t = [0usize; 16];
+    let (u, v) = (quarters(c.left, c.right), quarters(c.low, c.high));
+    if c.from > c.to {
+        return t;
+    }
+    for k in c.from..c.to {
+        if k < list.len() {
+            let i = list[k];
+            if i < x.of.len() && i < y.of.len() {
+                let a = part_of(u, x.of[i]);
+                let b = part_of(v, y.of[i]);
+                t[4 * a + b] = t[4 * a + b] +% 1;
+            }
+        }
+    }
+    t
+}
+
+/// The shares of the values of a side that lie in its four parts.
+fn shares(p: &Places, ends: [usize; 5]) -> [f64; 4] {
+    let mut s = [0.0f64; 4];
+    let all = (before(&p, ends[4]) -% before(&p, ends[0])) as% f64;
+    for k in 0..4usize {
+        s[k] = (before(&p, ends[k + 1]) -% before(&p, ends[k])) as% f64 / all;
+    }
+    s
+}
+
+fn deviation(count: f64, expected: f64) -> f64 {
+    if expected > 0.0 { (count - expected) * (count - expected) / expected } else { 0.0 }
+}
+
+/// The two chi-squared statistics of a cell with `m` pairs.
+#[derive(Copy)]
+struct Uneven {
+    by_two: f64,
+    by_four: f64,
+}
+
+fn uneven(t: [usize; 16], a: [f64; 4], b: [f64; 4], m: f64) -> Uneven {
+    let mut four = 0.0;
+    for i in 0..4usize {
+        for j in 0..4usize {
+            four = four + deviation(t[4 * i + j] as% f64, m * a[i] * b[j]);
+        }
+    }
+    let mut two = 0.0;
+    for i in 0..2usize {
+        for j in 0..2usize {
+            let s = t[8 * i + 2 * j]
+                +% t[8 * i + 2 * j + 1]
+                +% t[8 * i + 2 * j + 4]
+                +% t[8 * i + 2 * j + 5];
+            let e = m * (a[2 * i] + a[2 * i + 1]) * (b[2 * j] + b[2 * j + 1]);
+            two = two + deviation(s as% f64, e);
+        }
+    }
+    Uneven { by_two: two, by_four: four }
+}
+
+/// Put the pairs with a place below `at` before the others. Returns the place in the list where the others begin.
+fn split(list: &mut [usize], from: usize, to: usize, p: &Places, at: usize) -> usize
+    requires from <= to
+    ensures result >= from && result <= to
+    ensures list.len() == old(list).len()
+{
+    let mut end = from;
+    for k in from..to
+        invariant end >= from && end <= k
+        invariant list.len() == old(list).len()
+    {
+        if k < list.len() {
+            let i = list[k];
+            if i < p.of.len() && p.of[i] < at {
+                list[k] = list[end];
+                list[end] = i;
+                end = end + 1;
+            }
+        }
+    }
+    end
+}
+
+/// Put the four parts of a cell on the stack.
+fn divide(list: &mut [usize], x: &Places, y: &Places, c: Cell, stack: &mut Vec<Cell>) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if c.from > c.to {
+        return Err(Error::Shape);
+    }
+    let u = middle(c.left, c.right);
+    let v = middle(c.low, c.high);
+    let half = split(&mut list, c.from, c.to, &x, u);
+    let first = split(&mut list, c.from, half, &y, v);
+    let second = split(&mut list, half, c.to, &y, v);
+    push(
+        &mut stack,
+        Cell { left: c.left, right: u, low: c.low, high: v, from: c.from, to: first },
+    )?;
+    push(&mut stack, Cell { left: c.left, right: u, low: v, high: c.high, from: first, to: half })?;
+    push(
+        &mut stack,
+        Cell { left: u, right: c.right, low: c.low, high: v, from: half, to: second },
+    )?;
+    push(&mut stack, Cell { left: u, right: c.right, low: v, high: c.high, from: second, to: c.to })
+}
+
+/// The part of a whole cell in the estimate.
+fn part(x: &Places, y: &Places, c: Cell, n: f64) -> f64 {
+    let m = (c.to -% c.from) as% f64;
+    let a = (before(&x, c.right) -% before(&x, c.left)) as% f64;
+    let b = (before(&y, c.high) -% before(&y, c.low)) as% f64;
+    if m > 0.0 { m / n * ln(n * m / a / b) } else { 0.0 }
+}
+
+/// The quantiles that the two statistics are compared with.
+#[derive(Copy)]
+struct Bounds {
+    by_two: f64,
+    by_four: f64,
+    least: usize,
+}
+
+fn divides(list: &[usize], x: &Places, y: &Places, c: Cell, b: Bounds) -> bool {
+    let m = c.to -% c.from;
+    if m < b.least || c.right -% c.left < 2 || c.high -% c.low < 2 {
+        return false;
+    }
+    let t = tallied(&list, &x, &y, c);
+    let u = shares(&x, quarters(c.left, c.right));
+    let v = shares(&y, quarters(c.low, c.high));
+    let d = uneven(t, u, v, m as% f64);
+    d.by_two > b.by_two || d.by_four > b.by_four
+}
+
+fn summed(x: &Places, y: &Places, n: usize, b: Bounds) -> Result<f64, Error>
+    uses alloc
+{
+    let mut list: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut list, i)?;
+    }
+    let mut stack: Vec<Cell> = vec_new();
+    push(&mut stack, Cell { left: 0, right: n, low: 0, high: n, from: 0, to: n })?;
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    // The sides of a cell are halved, so there are at most 64 rounds of division, with at most n divided cells in each
+    // that make four cells out of one.
+    for _i in 0..256 *% n +% 8 {
+        let next = pop(&mut stack);
+        match next {
+            Some(c) => {
+                if divides(&list, &x, &y, c, b) {
+                    divide(&mut list, &x, &y, c, &mut stack)?;
+                } else {
+                    accumulate(&mut s, part(&x, &y, c, n as% f64));
+                }
+            }
+            None => {
+                return Ok(total(s));
+            }
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub fn information_cells(xs: &[f64], ys: &[f64], o: Cells) -> Result<Shared, Error> {
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    if n == 0 || !all_finite(&xs) || !all_finite(&ys) || !(o.level > 0.0 && o.level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let x = placed(&xs)?;
+    let y = placed(&ys)?;
+    let b = Bounds {
+        by_two: sf_quantile(o.level, 3.0),
+        by_four: sf_quantile(o.level, 15.0),
+        least: if o.least < 1 { 1 } else { o.least },
+    };
+    let i = summed(&x, &y, n, b)?;
+    Ok(
+        Shared {
+            information: i,
+            correlation: informational_correlation(i),
+            tied: 0,
+            used: n,
+            missing: 0,
+        },
+    )
+}
+
+pub fn information_cells_present(xs: &[f64], ys: &[f64], o: Cells) -> Result<Shared, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut s = information_cells(&p.first, &p.second, o)?;
+    s.missing = p.missing;
+    Ok(s)
+}

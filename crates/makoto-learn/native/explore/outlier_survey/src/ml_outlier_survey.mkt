@@ -1,0 +1,409 @@
+use ml_matrix::column;
+use ml_matrix_parts::{take_columns, take_rows};
+use ml_neighbors::choose;
+use ml_neighbors_metric::Metric;
+use ml_outlier::{Rule, complete_rows};
+use ml_outlier_book::{
+    ALL,
+    Book,
+    State,
+    counted,
+    enter,
+    enter_rows,
+    enter_scaled,
+    excuse,
+    open_book,
+    ordered,
+    refuse,
+};
+use ml_outlier_columns::{
+    central_rows,
+    comparable,
+    independent_columns,
+    usable,
+    with_spread,
+    without_infinities,
+};
+use ml_outlier_deviates::{extreme_deviates_present, usual_most};
+use ml_outlier_distance::mahalanobis;
+use ml_outlier_forest::{isolation, settings_default};
+use ml_outlier_near::{Local, local_outlier_factor};
+use ml_outlier_robust::robust;
+use ml_outlier_search::{search_default, usual_size};
+use ml_outlier_single::{modified_z_present, tukey_present};
+use ml_stats::{extent, present};
+use ml_stats_quantile::Method;
+use ml_vec::push;
+
+pub fn plan_default() -> Plan {
+    Plan {
+        run: [true, true, true, true, true, true, true],
+        modified: Cut::At(3.5),
+        fences: Cut::At(1.5),
+        level: 0.05,
+        distance: Cut::Any(0.05),
+        search: search_default(),
+        neighbours: 20,
+        factor: Cut::At(1.5),
+        near_rows: 100000,
+        forest: settings_default(),
+        isolation: Cut::At(0.6),
+        gaps: 0.2,
+    }
+}
+
+/// Whether the column can be judged at all.
+fn condition(xs: &[f64]) -> Result<State, Error>
+    uses alloc
+{
+    let p = present(&xs)?;
+    if p.used < 3 {
+        return Ok(State::TooFew);
+    }
+    let e = extent(&p.values)?;
+    Ok(if e.low < e.high { State::Ran } else { State::Constant })
+}
+
+fn count_present(xs: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn single_rule(number: usize, most: usize) -> Rule {
+    if number == 0 {
+        return Rule::ModifiedZ;
+    }
+    if number == 1 {
+        return Rule::Tukey(Method::Linear);
+    }
+    Rule::ExtremeDeviates(most)
+}
+
+/// Run rule `number` of the first three on a column.
+fn judge_column(book: &mut Book, number: usize, j: usize, xs: &[f64], plan: &Plan) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let most = usual_most(count_present(&xs));
+    match condition(&xs)? {
+        State::Ran => {}
+        State::Constant => {
+            return excuse(&mut book, number, single_rule(number, most), j, State::Constant);
+        }
+        _ => {
+            return excuse(&mut book, number, single_rule(number, most), j, State::TooFew);
+        }
+    }
+    if number == 0 {
+        let f = modified_z_present(&xs, plan.modified)?;
+        return enter_scaled(&mut book, number, j, &xs, &f);
+    }
+    if number == 1 {
+        let f = tukey_present(&xs, Method::Linear, plan.fences)?;
+        return enter_scaled(&mut book, number, j, &xs, &f);
+    }
+    let d = extreme_deviates_present(&xs, most, plan.level)?;
+    enter(&mut book, number, j, &xs, &d.flagged)
+}
+
+fn judge_columns(book: &mut Book, x: &Matrix, plan: &Plan) -> Result<(), Error>
+    uses alloc
+{
+    for number in 0..3usize {
+        if plan.run[number] {
+            for j in 0..x.cols {
+                let xs = column(&x, j)?;
+                judge_column(&mut book, number, j, &xs, &plan)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The part of the table for the rules on whole rows. `free` and `sturdy` are places in
+/// `columns`.
+struct Part {
+    x: Matrix,
+    columns: Vec<usize>,
+    complete: Vec<usize>,
+    free: Vec<usize>,
+    sturdy: Vec<usize>,
+}
+
+/// `list[picks[i]]`.
+fn follow(list: &[usize], picks: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..picks.len() {
+        if picks[i] < list.len() {
+            push(&mut v, list[picks[i]])?;
+        }
+    }
+    Ok(v)
+}
+
+/// The columns for the robust distance: independent on the central rows, and with a spread. The
+/// columns without a spread are compared first and left out last. A total of a column and of
+/// one that is mostly 0 repeats the first in most rows, and only the second shows it.
+fn sturdy_columns(x: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let wide = with_spread(&x)?;
+    if wide.len() == 0 {
+        return Ok(wide);
+    }
+    let some = take_columns(&x, &wide)?;
+    let rows = central_rows(&some)?;
+    let core = take_rows(&x, &rows)?;
+    // A column can be constant on the central rows.
+    let live = usable(&core, 0.0)?;
+    if live.len() == 0 {
+        return Ok(live);
+    }
+    let table = take_columns(&core, &live)?;
+    let own = independent_columns(&table)?;
+    let places = follow(&live, &own)?;
+    let free = take_columns(&x, &places)?;
+    let kept = with_spread(&free)?;
+    follow(&places, &kept)
+}
+
+fn part_of(x: &Matrix, plan: &Plan) -> Result<Part, Error>
+    uses alloc
+{
+    let first = usable(&x, plan.gaps)?;
+    let narrow = take_columns(&x, &first)?;
+    let complete = complete_rows(&narrow)?;
+    let whole = take_rows(&narrow, &complete)?;
+    // A column can be constant on the complete rows.
+    let second = usable(&whole, plan.gaps)?;
+    let columns = follow(&first, &second)?;
+    let table = take_columns(&whole, &second)?;
+    let mut free: Vec<usize> = vec_new();
+    let mut sturdy: Vec<usize> = vec_new();
+    if table.rows > 1 && table.cols > 0 {
+        free = independent_columns(&table)?;
+        sturdy = sturdy_columns(&table)?;
+    }
+    Ok(Part { x: table, columns: columns, complete: complete, free: free, sturdy: sturdy })
+}
+
+/// Whether the distances can run on `cols` columns.
+fn room(rows: usize, cols: usize) -> State {
+    if rows / 5 < cols || rows < 3 {
+        return State::TooFew;
+    }
+    if cols == 0 { State::Constant } else { State::Ran }
+}
+
+fn runs(s: State) -> bool {
+    match s {
+        State::Ran => true,
+        _ => false,
+    }
+}
+
+fn judge_classical(book: &mut Book, p: &Part, plan: &Plan, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let rule = Rule::Mahalanobis;
+    let s = room(p.x.rows, p.free.len());
+    if !runs(s) {
+        return excuse(&mut book, 3, rule, ALL, s);
+    }
+    let x = take_columns(&p.x, &p.free)?;
+    let d = mahalanobis(&x, plan.distance);
+    match d {
+        Ok(one) => enter_rows(&mut book, 3, &one.flagged, &p.complete, n),
+        Err(e) => refuse(&mut book, 3, rule, e, State::Overflow),
+    }
+}
+
+fn judge_robust(book: &mut Book, p: &Part, plan: &Plan, n: usize, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let rows = p.x.rows;
+    let cols = p.sturdy.len();
+    let h = if plan.search.size == 0 { usual_size(rows, cols) } else { plan.search.size };
+    let rule = Rule::RobustMahalanobis(h);
+    let s = if p.free.len() > 0 && cols == 0 { State::NoScale } else { room(rows, cols) };
+    if !runs(s) {
+        return excuse(&mut book, 4, rule, ALL, s);
+    }
+    let x = take_columns(&p.x, &p.sturdy)?;
+    let d = robust(&x, &plan.search, plan.distance, &mut r);
+    match d {
+        Ok(one) => enter_rows(&mut book, 4, &one.flagged, &p.complete, n),
+        Err(e) => refuse(&mut book, 4, rule, e, State::Flat),
+    }
+}
+
+/// The local outlier factors of the comparable columns.
+fn factors(x: &Matrix, k: usize, plan: &Plan) -> Result<Local, Error>
+    uses alloc
+{
+    let z = comparable(&x)?;
+    let m = Metric::Euclidean;
+    let how = choose(z.rows, z.cols, &m);
+    local_outlier_factor(&z, k, &m, how, plan.factor)
+}
+
+fn judge_near(book: &mut Book, p: &Part, plan: &Plan, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let rows = p.x.rows;
+    let k = if plan.neighbours < rows { plan.neighbours } else { rows -% 1 };
+    let rule = Rule::LocalOutlierFactor(k);
+    if rows < 3 {
+        return excuse(&mut book, 5, rule, ALL, State::TooFew);
+    }
+    if p.x.cols == 0 {
+        return excuse(&mut book, 5, rule, ALL, State::Constant);
+    }
+    if rows > plan.near_rows {
+        return excuse(&mut book, 5, rule, ALL, State::TooMany);
+    }
+    // A value can overflow when its column is divided by the spread, or in a distance.
+    let l = factors(&p.x, k, &plan);
+    match l {
+        Ok(one) => enter_rows(&mut book, 5, &one.flagged, &p.complete, n),
+        Err(e) => refuse(&mut book, 5, rule, e, State::Overflow),
+    }
+}
+
+fn judge_forest(book: &mut Book, p: &Part, plan: &Plan, n: usize, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let rule = Rule::IsolationForest(plan.forest.trees);
+    if p.x.rows < 3 {
+        return excuse(&mut book, 6, rule, ALL, State::TooFew);
+    }
+    if p.x.cols == 0 {
+        return excuse(&mut book, 6, rule, ALL, State::Constant);
+    }
+    let f = isolation(&p.x, &plan.forest, plan.isolation, &mut r);
+    match f {
+        Ok(one) => enter_rows(&mut book, 6, &one, &p.complete, n),
+        Err(e) => refuse(&mut book, 6, rule, e, State::Overflow),
+    }
+}
+
+fn judge_rows(book: &mut Book, p: &Part, plan: &Plan, n: usize, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    if plan.run[3] {
+        judge_classical(&mut book, &p, &plan, n)?;
+    }
+    if plan.run[4] {
+        judge_robust(&mut book, &p, &plan, n, &mut r)?;
+    }
+    if plan.run[5] {
+        judge_near(&mut book, &p, &plan, n)?;
+    }
+    if plan.run[6] {
+        judge_forest(&mut book, &p, &plan, n, &mut r)?;
+    }
+    Ok(())
+}
+
+/// Whether a rule can use the cut. `tests` holds for rules that know a distribution.
+fn allows(cut: Cut, tests: bool) -> bool {
+    match cut {
+        Cut::At(t) => t >= 0.0,
+        Cut::Share(p) => p >= 0.0 && p < 1.0,
+        Cut::Each(p) => tests && p > 0.0 && p < 1.0,
+        Cut::Any(p) => tests && p > 0.0 && p < 1.0,
+    }
+}
+
+fn sound(p: &Plan) -> bool {
+    let cuts = allows(p.modified, true)
+        && allows(p.fences, true)
+        && allows(p.distance, true)
+        && allows(p.factor, false)
+        && allows(p.isolation, false);
+    let numbers = p.level > 0.0 && p.level < 1.0 && p.gaps >= 0.0 && p.gaps <= 1.0;
+    let sizes = p.search.starts > 0
+        && p.search.kept > 0
+        && p.neighbours > 0
+        && p.forest.trees > 0
+        && p.forest.sample > 1;
+    cuts && numbers && sizes
+}
+
+/// The end of the survey, with everything that depends on the marks still to come.
+fn summed(own: Survey, n: usize) -> Result<Survey, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.rows == n && s.counts.len() == n && within(s.order@, n as int),
+        Err(_) => true,
+    }
+{
+    let counts = counted(&own.marks, n)?;
+    match ordered(&counts) {
+        Ok(order) => Ok(complete_survey(own, counts, order, n)),
+        Err(e) => Err(e),
+    }
+}
+
+fn complete_survey(own: Survey, counts: Vec<usize>, order: Vec<usize>, n: usize) -> Survey
+    requires counts.len() == n && within(order@, n as int)
+    ensures result.rows == n && result.counts.len() == n && within(result.order@, n as int)
+{
+    let mut s = own;
+    s.rows = n;
+    s.counts = counts;
+    s.order = order;
+    s
+}
+
+fn collected(x: &Matrix, plan: &Plan, r: &mut Rng) -> Result<Survey, Error>
+    uses alloc
+{
+    if !sound(&plan) {
+        return Err(Error::Domain);
+    }
+    let own = without_infinities(&x)?;
+    let mut book = open_book(x.rows)?;
+    judge_columns(&mut book, &own.x, &plan)?;
+    let mut p = part_of(&own.x, &plan)?;
+    judge_rows(&mut book, &p, &plan, x.rows, &mut r)?;
+    let free = follow(&p.columns, &p.free)?;
+    let sturdy = follow(&p.columns, &p.sturdy)?;
+    let outcomes = mem_replace(&mut book.outcomes, vec_new());
+    let findings = mem_replace(&mut book.findings, vec_new());
+    let filled_marks = mem_replace(&mut book.marks, vec_new());
+    let columns = mem_replace(&mut p.columns, vec_new());
+    let complete = mem_replace(&mut p.complete, vec_new());
+    Ok(
+        Survey {
+            rows: x.rows,
+            outcomes: outcomes,
+            findings: findings,
+            marks: filled_marks,
+            counts: vec_new(),
+            order: vec_new(),
+            infinite: own.infinite,
+            columns: columns,
+            free_columns: free,
+            spread_columns: sturdy,
+            complete: complete,
+        },
+    )
+}
+
+pub fn survey(x: &Matrix, plan: &Plan, r: &mut Rng) -> Result<Survey, Error> {
+    let s = collected(&x, &plan, &mut r);
+    match s {
+        Ok(own) => summed(own, x.rows),
+        Err(e) => Err(e),
+    }
+}

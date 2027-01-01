@@ -1,0 +1,1110 @@
+// The decision whether a version of a package is compatible with an earlier
+// one (kotowari/05-toolchain.md, 2.5). The required goals always come from
+// the two checked packages. A given certificate only has the counterexample
+// and the evidence.
+//
+// Interface
+//   pair(r, a, b, first_words, second_words, carried)
+//                            the two versions after the front end
+//   begin(r, q, problem)
+//                            what the versions fix for every certificate
+//   issue(r, q, open, c)
+//                               search for a certificate
+//   verify(r, q, open, given, why)
+//                            replay one
+//   item(l, i, width)        the text of the declaration of a difference
+//   dropped(q)               remove the files of the comparison
+//
+// The answer is one of
+//   DECIDED     the certificate holds
+//   UNDECIDED   `open` has the reasons
+//   REFUSED     the certificate is wrong, `why` says where
+//   STOPPED     the reason of a failure outside the comparison was reported
+use cert_text::List;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_text::put;
+use cert_text::reset;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_report::Reporter;
+use dr_compat_cert::Certificate;
+use dr_compat_delta::Delta;
+use diag::Sources;
+use dr_compat_facts::Frozen;
+use dr_compat_facts::Side;
+use dr_load::Package;
+use dr_stage::Stages;
+use host::Command;
+use src_object::Object;
+use src_object::below;
+
+pub const DECIDED: usize = 0;
+pub const UNDECIDED: usize = 1;
+pub const REFUSED: usize = 2;
+pub const STOPPED: usize = 3;
+
+pub const STAGE: [u8; 12] = b"compat-stage";
+
+// Why the question is open. A place has the version, 1 for OLD and 2 for NEW
+// or 0 for none, and a span of its sources. `weak` says that only this
+// machine is in the way.
+pub const PLACE: usize = 4;
+pub struct Open { pub items: List, pub rules: List, pub goals: List, pub reasons: List, pub places: Vec<usize>, pub weak: Vec<usize> }
+
+pub fn open() -> Open uses alloc {
+    let a = cert_text::list();
+    let b = cert_text::list();
+    let c = cert_text::list();
+    let d = cert_text::list();
+    let made = Open { items: a, rules: b, goals: c, reasons: d, places: vec_new(), weak: vec_new() };
+    made
+}
+
+pub fn add(o: &mut Open, item: &[u8], rule: &[u8], goal: &[u8], reason: &[u8], weak: bool) uses alloc {
+    push(&mut o.items, &item);
+    push(&mut o.rules, &rule);
+    push(&mut o.goals, &goal);
+    push(&mut o.reasons, &reason);
+    for _i in 0usize..PLACE { cell(&mut o.places, 0); }
+    cell(&mut o.weak, if weak { 1usize } else { 0usize });
+}
+
+// The goals of one phase and the digest of what their evidence is bound to.
+// `wrong` says why there are none.
+struct Goals { d: Doc, root: usize, rows: Vec<usize>, base: Vec<u8>, wrong: Vec<u8> }
+
+fn no_goals() -> Goals uses alloc {
+    let d = cert_value::new();
+    let made = Goals { d: d, root: NONE, rows: vec_new(), base: vec_new(), wrong: vec_new() };
+    made
+}
+
+// The evidence of a phase: for each goal its place in `held` plus one, or 0
+// and the reason.
+const ABSENT: usize = 0;
+const BAD: usize = 1;
+const WEAK: usize = 2;
+struct Rows { held: List, at: Vec<usize>, why: List, kinds: Vec<usize> }
+
+fn rows() -> Rows uses alloc {
+    let a = cert_text::list();
+    let b = cert_text::list();
+    let made = Rows { held: a, at: vec_new(), why: b, kinds: vec_new() };
+    made
+}
+fn found(o: &mut Rows, object: &[u8]) uses alloc {
+    push(&mut o.held, &object);
+    cell(&mut o.at, entries(&o.held));
+    push(&mut o.why, b"");
+    cell(&mut o.kinds, ABSENT);
+}
+fn missing(o: &mut Rows, kind: usize, why: &[u8]) uses alloc {
+    cell(&mut o.at, 0);
+    push(&mut o.why, &why);
+    cell(&mut o.kinds, kind);
+}
+
+pub struct Pair {
+    pub a: Side, pub b: Side, pub delta: Delta, pub baseline: Vec<u8>,
+    profile: Vec<u8>, record: Doc, identity: usize, tool_doc: Doc, tool: usize,
+    s: Stages, dir_a: Vec<u8>, dir_b: Vec<u8>, dir_c: Vec<u8>,
+    earlier: Goals, later: Goals, required: Vec<usize>, runs: usize,
+    // The last answer of the comparison program, for a counterexample.
+    pub seen: Doc, pub seen_at: usize
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+fn text(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { cert_value::text(&d, find(&d, n, &name)) }
+
+// The declaration of a row of differences or requests.
+pub fn item(l: &List, i: usize, width: usize) -> Vec<u8> uses alloc {
+    let owner = entry(&l, i * width);
+    let module = entry(&l, i * width + 1);
+    let name = entry(&l, i * width + 2);
+    if module.len() == 0 { return fill(b"{}/{}", &owner, &name, b""); }
+    if name.len() == 0 { return fill(b"{}/{}", &owner, &module, b""); }
+    fill(b"{}/{}::{}", &owner, &module, &name)
+}
+
+// ---- The programs of the installation ----------------------------------------------
+
+// The errors of a program that printed them as messages: `[CODE] WORDS` and
+// `CODE WORDS`, a line for each.
+struct Said { listed: Vec<u8>, plain: Vec<u8>, codes: List, words: List }
+
+fn heard(path: &[u8]) -> Said uses alloc, env, fs {
+    let a = cert_text::list();
+    let b = cert_text::list();
+    let mut out = Said { listed: vec_new(), plain: vec_new(), codes: a, words: b };
+    let all = match std::file_snapshot::read(&path, 1073741824) { Ok(data) => data, Err(_) => { return out; }, };
+    let mut from = 0usize;
+    for i in 0usize..all.len() {
+        if all[i] != 10 { continue; }
+        let mut d = cert_value::new();
+        let mut problem: Vec<u8> = vec_new();
+        let root = cert_json::read(&all[from..i], &mut d, &mut problem);
+        from = i + 1;
+        if root == NONE || !cert_value::text_is(&d, find(&d, root, b"severity"), b"error") { continue; }
+        let code = text(&d, root, b"code");
+        let words = text(&d, root, b"message");
+        push(&mut out.codes, &code);
+        push(&mut out.words, &words);
+        if out.listed.len() > 0 { put(&mut out.listed, b"\n"); put(&mut out.plain, b"\n"); }
+        let one = fill(b"[{}] {}", &code, &words, b"");
+        let two = fill(b"{} {}", &code, &words, b"");
+        put(&mut out.listed, &one);
+        put(&mut out.plain, &two);
+    }
+    out
+}
+
+fn whole(path: &[u8], out: &mut Vec<u8>) -> bool uses alloc, fs {
+    let bytes = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { return false; }, };
+    put(&mut out, &bytes);
+    true
+}
+
+fn option(c: &mut Command, name: &[u8], value: &[u8]) uses alloc {
+    let mut words = copy(&name);
+    put(&mut words, &value);
+    host::arg(&mut c, &words);
+}
+
+// Run it with its messages in a file. A run that this machine stopped has no
+// answer, so its errors are reported here.
+fn quiet(r: &mut Reporter, s: &Stages, c: &Command, name: &[u8], log: &[u8]) -> i32 uses alloc, env, fs, io {
+    let status = dr_stage::into(&mut r, &s, &c, &name, &log);
+    if status == 0 || status == 1 { return status; }
+    let said = heard(&log);
+    for i in 0usize..entries(&said.codes) {
+        let code = entry(&said.codes, i);
+        let words = entry(&said.words, i);
+        cmd_report::refuse(&mut r, &code, &words);
+    }
+    if entries(&said.codes) == 0 && status != dr_stage::INFRASTRUCTURE {
+        let words = fill(b"{} could not finish the comparison", &name, b"", b"");
+        cmd_report::refuse(&mut r, b"K0101", &words);
+    }
+    dr_stage::INFRASTRUCTURE
+}
+
+fn rules(c: &mut Command, p: &Package) uses alloc { if fr_package::language_02(&p.t.g, p.node) { host::arg(&mut c, b"--rules=2"); } else { host::arg(&mut c, b"--rules=1"); } }
+
+// One run of the proof program on a version. Its answer is the directory
+// dir/name. Neither the store of proofs nor Lean takes part.
+fn proofs(r: &mut Reporter, s: &Stages, p: &Package, dir: &[u8], mode: &[u8], name: &[u8]) -> i32 uses alloc, env, fs, io {
+    let mut c = dr_stage::command(&s, &dr_prove::STAGE);
+    host::arg(&mut c, b"--message-format=json");
+    rules(&mut c, &p);
+    if p.i.closed { host::arg(&mut c, b"--closed-tests"); }
+    let mut origin: Vec<u8> = vec_new();
+    let mut count: Vec<u8> = vec_new();
+    cert_text::number(&mut count, cmd_settings::jobs(&mut origin));
+    option(&mut c, b"--jobs=", &count);
+    option(&mut c, b"--package=", &p.i.root);
+    let sources = below(&dir, b"sources");
+    option(&mut c, b"--root=", &sources);
+    let made = below(&dir, &name);
+    option(&mut c, b"--output=", &made);
+    host::arg(&mut c, &mode);
+    let kernel = dr_stage::part(&s, &dr_prove::KERNEL);
+    let build = below(&dir, b"build");
+    let core = below(&dir, b"core.json");
+    host::arg(&mut c, &kernel);
+    host::arg(&mut c, &build);
+    host::arg(&mut c, &core);
+    let mut log = copy(&made);
+    put(&mut log, b".messages");
+    quiet(&mut r, &s, &c, &dr_prove::STAGE, &log)
+}
+
+// ---- Goals ---------------------------------------------------------------------------
+
+fn listed(r: &mut Reporter, dir: &[u8], name: &[u8], g: &mut Goals) -> bool uses alloc, env, fs, io {
+    let path = below(&name, b"goals.json");
+    g.root = dr_prove::read(&mut r, &dir, &path, &mut g.d);
+    if g.root == NONE { return false; }
+    let all = cert_value::children(&g.d, find(&g.d, g.root, b"obligations"));
+    for i in 0usize..all.len() { cell(&mut g.rows, all[i]); }
+    true
+}
+
+// The goals of a version. Assumptions and definitions without a rule leave
+// nothing to compare, and `problem` is for a program without goals. False
+// after a report.
+fn generated(r: &mut Reporter, s: &Stages, p: &Package, dir: &[u8], g: &mut Goals, problem: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let status = proofs(&mut r, &s, &p, &dir, b"--goals=admitted", b"goals");
+    if status == dr_stage::INFRASTRUCTURE { return false; }
+    if status == 0 { if !listed(&mut r, &dir, b"goals", &mut g) { return false; } }
+    else {
+        let log = below(&dir, b"goals.messages");
+        let said = heard(&log);
+        let native = entries(&said.codes) > 0 && cert_text::compare_entry(&said.codes, 0, b"K0207") == 0;
+        if !native { reset(&mut problem, &said.listed); return true; }
+        // It has goals and an identity all the same.
+        let again = proofs(&mut r, &s, &p, &dir, b"--coverage", b"open");
+        if again != 0 { if again == 1 { cmd_report::refuse(&mut r, b"K0101", b"the proof program left no goals"); } return false; }
+        if !listed(&mut r, &dir, b"open", &mut g) { return false; }
+        reset(&mut g.wrong, &said.plain);
+    }
+    let mut n = first(&g.d, find(&g.d, g.root, b"ledger"));
+    if n != NONE { reset(&mut g.wrong, b""); }
+    while n != NONE {
+        let words = dr_compat_facts::assumption(&g.d, n);
+        if g.wrong.len() > 0 { put(&mut g.wrong, b"\n"); }
+        put(&mut g.wrong, b"K0203 ");
+        put(&mut g.wrong, &words);
+        n = next(&g.d, n);
+    }
+    true
+}
+
+// ---- The pair ------------------------------------------------------------------------
+
+// The spelling and the order are those of the sealed interfaces of OLD.
+fn baseline(a: &Side, base: &[u8]) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let all = cert_value::array(&mut w);
+    cert_value::push_text(&mut w, all, b"makoto.compat-baseline.v1");
+    let own = cert_value::array(&mut w);
+    cert_value::push_text(&mut w, own, &a.id);
+    let root = text(&a.d, a.closure, b"root");
+    cert_value::push_text(&mut w, own, &root);
+    let version = text(&a.d, a.closure, b"version");
+    cert_value::push_text(&mut w, own, &version);
+    let policy = cert_policy::digest(&a.p.k, find(&a.p.k, a.p.table, b"policy"));
+    cert_value::push_text(&mut w, own, &policy);
+    let interfaces = cert_value::graft(&mut w, &a.p.k, find(&a.p.k, a.p.table, b"interfaces"));
+    cert_value::push(&mut w, own, interfaces);
+    cert_value::push_text(&mut w, own, &base);
+    cert_value::push_text(&mut w, own, b"source-substitution/1");
+    cert_value::push(&mut w, all, own);
+    let words = cert_value::canonical(&w, all);
+    cert_digest::of(b"source", &words)
+}
+
+fn based(q: &Pair, g: &Goals) -> Vec<u8> uses alloc { rel_profile::base(&q.record, q.identity, &q.tool_doc, q.tool, &g.d, g.root) }
+
+// None when a version does not pass the front end. The reports about OLD
+// start with `first_words`, and those about NEW with `second_words`.
+pub fn pair(r: &mut Reporter, a: &mut Frozen, b: &mut Frozen, first_words: &[u8], second_words: &[u8], carried: &Object) -> Option<Pair> uses alloc, env, fs, io {
+    reset(&mut r.input, &first_words);
+    let before = match dr_compat_facts::compiled(&mut r, &mut a, &carried) { Some(made) => made, None => { reset(&mut r.input, b""); return None; }, };
+    reset(&mut r.input, &second_words);
+    let after = match dr_compat_facts::compiled(&mut r, &mut b, &carried) { Some(made) => made, None => { reset(&mut r.input, b""); return None; }, };
+    reset(&mut r.input, b"");
+    let s = dr_stage::stages(&carried);
+    let profile = rel_profile::name(&before.p.k, before.p.table, rel_profile::LINEAR, before.p.i.closed);
+    let mut tools = cert_value::new();
+    let tool = dr_tool::identity(&before.p, &carried, &mut tools);
+    let mut record = cert_value::new();
+    let mut unused = diag::diagnostics();
+    let identity = rel_profile::identity(&tools, tool, &profile, &mut record, &mut unused);
+    let delta = dr_compat_delta::compare(&before.p.e, &before.s, &after.p.e, &after.s);
+    let earlier = no_goals();
+    let later = no_goals();
+    let seen = cert_value::new();
+    let q = Pair {
+        a: before, b: after, delta: delta, baseline: vec_new(), profile: profile, record: record, identity: identity,
+        tool_doc: tools, tool: tool, s: s, dir_a: vec_new(), dir_b: vec_new(), dir_c: vec_new(), earlier: earlier, later: later,
+        required: vec_new(), runs: 0, seen: seen, seen_at: NONE
+    };
+    Some(q)
+}
+
+// The goals of OLD and the baseline. With a problem the two versions have no
+// comparison. False after a report.
+pub fn begin(r: &mut Reporter, q: &mut Pair, problem: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let before = text(&q.a.d, q.a.closure, b"root");
+    let after = text(&q.b.d, q.b.closure, b"root");
+    if !is(&before, &after) { reset(&mut problem, b"different package names"); return true; }
+    let early = fr_package::language_02(&q.a.p.t.g, q.a.p.node);
+    let late = fr_package::language_02(&q.b.p.t.g, q.b.p.node);
+    if early != late || q.a.p.i.closed != q.b.p.i.closed {
+        reset(&mut problem, b"comparison across different Ukehi rule versions is not established");
+        return true;
+    }
+    let one = dr_compat_surface::unusable(&q.a.s, b"old");
+    if one.len() > 0 { reset(&mut problem, &one); return true; }
+    let two = dr_compat_surface::unusable(&q.b.s, b"new");
+    if two.len() > 0 { reset(&mut problem, &two); return true; }
+    let three = dr_compat_facts::compare(&mut q.delta, &mut q.a, &mut q.b);
+    if three.len() > 0 { reset(&mut problem, &three); return true; }
+    if q.s.problem.len() > 0 { cmd_report::refuse(&mut r, b"K0101", &q.s.problem); return false; }
+    let dir = dr_prove::prepare(&mut r, &q.a.p);
+    if dir.len() == 0 { return false; }
+    reset(&mut q.dir_a, &dir);
+    let known = generated(&mut r, &q.s, &q.a.p, &q.dir_a, &mut q.earlier, &mut problem);
+    if !known { return false; }
+    if problem.len() > 0 { return true; }
+    let base = based(&q, &q.earlier);
+    reset(&mut q.earlier.base, &base);
+    let own = baseline(&q.a, &base);
+    reset(&mut q.baseline, &own);
+    true
+}
+
+pub fn dropped(q: &Pair) uses alloc, env, fs {
+    if q.dir_a.len() > 0 { dr_stage::remove(&q.dir_a); }
+    if q.dir_b.len() > 0 { dr_stage::remove(&q.dir_b); }
+    if q.dir_c.len() > 0 { dr_stage::remove(&q.dir_c); }
+}
+
+// ---- Evidence ------------------------------------------------------------------------
+
+// The object that a certificate has for a goal of a phase.
+const NO_ROW: usize = 0;
+const NO_OBJECT: usize = 1;
+const GIVEN: usize = 2;
+
+fn supplied(c: &Certificate, phase: &[u8], id: &[u8], object: &mut Vec<u8>) -> usize uses alloc {
+    let all = dr_compat_cert::goals(&c);
+    for i in 0usize..all.len() {
+        if !cert_value::text_is(&c.d, cert_value::nth(&c.d, all[i], dr_compat_cert::ID), &id) { continue; }
+        if !cert_value::text_is(&c.d, cert_value::nth(&c.d, all[i], dr_compat_cert::PHASE), &phase) { continue; }
+        let digest = dr_compat_cert::row(&c, all[i], dr_compat_cert::OBJECT);
+        match cert_evidence::find(&c.objects, &digest) {
+            Some(at) => { let own = cert_evidence::object(&c.objects, at); reset(&mut object, &own); return GIVEN; },
+            None => { return NO_OBJECT; },
+        }
+    }
+    NO_ROW
+}
+
+// Whether the given evidence was written. The rows without any get their
+// reasons already.
+struct Asked { dir: Vec<u8>, kinds: Vec<usize>, count: usize }
+
+fn asked(r: &mut Reporter, dir: &[u8], name: &[u8], phase: &[u8], g: &Goals, c: &Certificate, good: &mut bool) -> Asked uses alloc, env, fs, io {
+    let place = below(&dir, &name);
+    let mut out = Asked { dir: place, kinds: vec_new(), count: 0 };
+    let made = host::create_directories(&out.dir);
+    if made < 0 { good = unwritten(&mut r, &out.dir, made); return out; }
+    let mut lines: Vec<u8> = vec_new();
+    for i in 0usize..g.rows.len() {
+        let id = text(&g.d, g.rows[i], b"id");
+        let mut object: Vec<u8> = vec_new();
+        let k = supplied(&c, &phase, &id, &mut object);
+        cell(&mut out.kinds, k);
+        if k != GIVEN { put(&mut lines, b"-\n"); continue; }
+        put(&mut lines, b"x\n");
+        out.count += 1;
+        let mut file: Vec<u8> = vec_new();
+        cert_text::number(&mut file, i as u64);
+        let path = below(&out.dir, &file);
+        if !dr_stage::keep(&mut r, &path, &object) { good = false; return out; }
+    }
+    let list = below(&out.dir, b"list");
+    good = dr_stage::keep(&mut r, &list, &lines);
+    out
+}
+
+fn unwritten(r: &mut Reporter, path: &[u8], code: i64) -> bool uses alloc, env, io {
+    let why = host::message(code);
+    let words = fill(b"cannot write {}: {}", &path, &why, b"");
+    cmd_report::refuse(&mut r, b"K0002", &words);
+    false
+}
+
+// The words for a goal without evidence that counts.
+fn lacking(o: &mut Rows, kind: usize, phase: &[u8], id: &[u8]) uses alloc {
+    if kind == NO_ROW { let why = fill(b"missing {} row {}", &phase, &id, b""); missing(&mut o, ABSENT, &why); }
+    else { missing(&mut o, BAD, b"missing evidence object"); }
+}
+
+// The evidence of an outcome of a stage below `made`. `profile` starts the
+// message of a search and is empty for a replay.
+fn judged(d: &Doc, n: usize, made: &[u8], profile: &[u8], o: &mut Rows) uses alloc, env, fs {
+    let digest = text(&d, n, b"evidence");
+    if digest.len() > 0 {
+        let axioms = find(&d, n, b"axioms");
+        let free = axioms == NONE || cert_value::size(&d, axioms) == 0;
+        if !free { missing(&mut o, if profile.len() > 0 { ABSENT } else { BAD }, b"proof requires assumptions"); return; }
+        let folder = below(&made, b"evidence");
+        let path = below(&folder, &digest[7..digest.len()]);
+        let object = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { missing(&mut o, WEAK, b"the accepted evidence cannot be read again"); return; }, };
+        found(&mut o, &object);
+        return;
+    }
+    let message = text(&d, n, b"message");
+    if profile.len() > 0 {
+        let why = fill(b"{}: {}", &profile, &message, b"");
+        missing(&mut o, ABSENT, &why);
+        return;
+    }
+    let weak = dr_compat_cert::undecided(&d, n);
+    missing(&mut o, if weak { WEAK } else { BAD }, &message);
+}
+
+fn silent() -> bool uses alloc, env {
+    let mut words: Vec<u8> = vec_new();
+    host::variable(b"KAMOTSU_COMPAT_NO_SEARCH", &mut words) && is(&words, b"1")
+}
+
+fn label(q: &mut Pair, base: &[u8]) -> Vec<u8> uses alloc {
+    q.runs += 1;
+    let mut out = copy(&base);
+    cert_text::number(&mut out, q.runs as u64);
+    out
+}
+
+// The evidence of the goals of one version, from a search or from the given
+// certificate. False after a report.
+fn ordinary(r: &mut Reporter, s: &Stages, p: &Package, dir: &[u8], g: &Goals, profile: &[u8], phase: &[u8], name: &[u8], c: &Certificate, replay: bool, o: &mut Rows) -> bool uses alloc, env, fs, io {
+    let count = g.rows.len();
+    if count == 0 { return true; }
+    if !replay {
+        if silent() { for _i in 0usize..count { missing(&mut o, ABSENT, b"native proof search disabled"); } return true; }
+        return ran(&mut r, &s, &p, &dir, b"--coverage", &name, &profile, count, &mut o);
+    }
+    let mut good = true;
+    let given = fill(b"{}.given", &name, b"", b"");
+    let a = asked(&mut r, &dir, &given, &phase, &g, &c, &mut good);
+    if !good { return false; }
+    let mut all = rows();
+    if a.count > 0 {
+        let mode = fill(b"--replay={}", &a.dir, b"", b"");
+        if !ran(&mut r, &s, &p, &dir, &mode, &name, b"", count, &mut all) { return false; }
+    }
+    for i in 0usize..count {
+        if a.kinds[i] != GIVEN { let id = text(&g.d, g.rows[i], b"id"); lacking(&mut o, a.kinds[i], &phase, &id); continue; }
+        passed(&mut o, &all, i);
+    }
+    true
+}
+
+fn passed(o: &mut Rows, all: &Rows, i: usize) uses alloc {
+    if all.at[i] > 0 { let object = entry(&all.held, all.at[i] - 1); found(&mut o, &object); return; }
+    let why = entry(&all.why, i);
+    missing(&mut o, all.kinds[i], &why);
+}
+
+fn ran(r: &mut Reporter, s: &Stages, p: &Package, dir: &[u8], mode: &[u8], name: &[u8], profile: &[u8], count: usize, o: &mut Rows) -> bool uses alloc, env, fs, io {
+    let status = proofs(&mut r, &s, &p, &dir, &mode, &name);
+    if status == dr_stage::INFRASTRUCTURE { return false; }
+    let made = below(&dir, &name);
+    if status != 0 {
+        // The goals were generated before, so this is no property of them.
+        let mut log = copy(&made);
+        put(&mut log, b".messages");
+        let said = heard(&log);
+        let words = fill(b"the proof program gave no verdict: {}", &said.listed, b"", b"");
+        cmd_report::refuse(&mut r, b"K0101", &words);
+        return false;
+    }
+    let mut d = cert_value::new();
+    let root = dr_prove::read(&mut r, &made, b"outcomes.json", &mut d);
+    if root == NONE { return false; }
+    let all = cert_value::children(&d, root);
+    if all.len() != count { cmd_report::refuse(&mut r, b"K0101", b"the outcomes of the proof program do not fit its goals"); return false; }
+    for i in 0usize..count {
+        if cert_value::kind(&d, all[i]) == cert_value::NULL { missing(&mut o, ABSENT, b""); continue; }
+        judged(&d, all[i], &made, &profile, &mut o);
+    }
+    true
+}
+
+// ---- The comparison program ----------------------------------------------------------
+
+fn lines_of(l: &List, m: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..entries(&l) {
+        let one = entry(&l, i);
+        let two = entry(&m, i);
+        put(&mut out, &one);
+        put(&mut out, b" ");
+        put(&mut out, &two);
+        put(&mut out, b"\n");
+    }
+    out
+}
+
+fn requests(o: &Delta) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let count = entries(&o.requests);
+    for i in 0usize..count {
+        let one = entry(&o.requests, i);
+        put(&mut out, &one);
+        if (i + 1) % dr_compat_delta::REQUEST == 0 { put(&mut out, b"\n"); } else { put(&mut out, b"\t"); }
+    }
+    out
+}
+
+fn is_source(path: &[u8]) -> bool {
+    let n = path.len();
+    n >= 4 && is(&path[n - 4..n], b".mkt")
+}
+
+// The integers of the sources of a version. A minus sign belongs to the
+// number behind it.
+fn numbers_of(src: &Sources, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..diag::source_count(&src) {
+        if !is_source(&src.paths[i]) { continue; }
+        let mut a = syn_ast::ast();
+        let mut unused = diag::diagnostics();
+        let t = syn_lex::lex(&mut a, &mut unused, &src.texts[i], i);
+        let mut minus = false;
+        for k in 0usize..syn_lex::count(&t) {
+            let kind = syn_lex::kind(&t, k);
+            if kind == syn_lex::NUMBER { spelled(&a, syn_lex::text(&t, k), minus, &mut out); }
+            minus = kind == syn_lex::P_MINUS;
+        }
+    }
+}
+
+fn integers(p: &Package, out: &mut Vec<u8>) uses alloc { numbers_of(&p.e.src, &mut out); }
+fn spelled(a: &syn_ast::Ast, at: usize, minus: bool, out: &mut Vec<u8>) uses alloc {
+    let digits = copy(&a.texts[at]);
+    if minus && !is(&digits, b"0") { put(&mut out, b"-"); put(&mut out, &digits); put(&mut out, b"\n"); }
+    put(&mut out, &digits);
+    put(&mut out, b"\n");
+}
+
+// The numbers of the examples of a version in the order of their names.
+fn examples(s: &Side) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..dr_compat_surface::count(&s.s) {
+        if dr_compat_surface::at(&s.s, i, dr_compat_surface::KIND) != dr_compat_surface::EXAMPLE { continue; }
+        cert_text::number(&mut out, dr_compat_surface::at(&s.s, i, dr_compat_surface::CORE));
+        put(&mut out, b"\n");
+    }
+    out
+}
+
+fn kept(r: &mut Reporter, dir: &[u8], name: &[u8], data: &[u8]) -> bool uses alloc, env, fs, io {
+    let path = below(&dir, &name);
+    dr_stage::keep(&mut r, &path, &data)
+}
+
+fn prepared(r: &mut Reporter, q: &mut Pair) -> bool uses alloc, env, fs, io {
+    if q.dir_c.len() > 0 { return true; }
+    let dir = dr_stage::apart(&mut r);
+    if dir.len() == 0 { return false; }
+    reset(&mut q.dir_c, &dir);
+    let a = lines_of(&q.a.modules, &q.a.owners);
+    let b = lines_of(&q.b.modules, &q.b.owners);
+    let c = requests(&q.delta);
+    let mut d: Vec<u8> = vec_new();
+    integers(&q.a.p, &mut d);
+    integers(&q.b.p, &mut d);
+    let e = examples(&q.a);
+    kept(&mut r, &dir, b"old.json", &q.a.p.core) && kept(&mut r, &dir, b"new.json", &q.b.p.core)
+        && kept(&mut r, &dir, b"old.owners", &a) && kept(&mut r, &dir, b"new.owners", &b) && kept(&mut r, &dir, b"requests", &c)
+        && kept(&mut r, &dir, b"integers", &d) && kept(&mut r, &dir, b"examples", &e)
+}
+
+// One run of the comparison. The answer is dir_c/NAME/phase.json.
+fn compared(r: &mut Reporter, q: &Pair, mode: &[u8], name: &[u8], d: &mut Doc) -> usize uses alloc, env, fs, io {
+    let mut c = dr_stage::command(&q.s, &STAGE);
+    host::arg(&mut c, b"--message-format=json");
+    rules(&mut c, &q.a.p);
+    let made = below(&q.dir_c, &name);
+    option(&mut c, b"--output=", &made);
+    if mode.len() > 0 { host::arg(&mut c, &mode); }
+    let kernel = dr_stage::part(&q.s, &dr_prove::KERNEL);
+    let build = below(&q.dir_a, b"build");
+    host::arg(&mut c, &kernel);
+    host::arg(&mut c, &build);
+    host::arg(&mut c, &q.dir_c);
+    let mut log = copy(&made);
+    put(&mut log, b".messages");
+    let status = quiet(&mut r, &q.s, &c, &STAGE, &log);
+    if status == dr_stage::INFRASTRUCTURE { return NONE; }
+    if status != 0 { cmd_report::refuse(&mut r, b"K0101", b"the comparison program left no answer"); return NONE; }
+    dr_prove::read(&mut r, &made, b"phase.json", &mut d)
+}
+
+// Which goals of NEW belong to its interface.
+fn required(r: &mut Reporter, q: &mut Pair) -> bool uses alloc, env, fs, io {
+    if q.required.len() > 0 || q.later.rows.len() == 0 { return true; }
+    let mut c = dr_stage::command(&q.s, &STAGE);
+    host::arg(&mut c, b"--message-format=json");
+    rules(&mut c, &q.b.p);
+    host::arg(&mut c, b"--required");
+    let core = below(&q.dir_b, b"core.json");
+    host::arg(&mut c, &core);
+    let log = below(&q.dir_b, b"required");
+    let status = quiet(&mut r, &q.s, &c, &STAGE, &log);
+    if status == dr_stage::INFRASTRUCTURE { return false; }
+    let mut line: Vec<u8> = vec_new();
+    let read = whole(&log, &mut line);
+    if !read || status != 0 || line.len() != q.later.rows.len() + 1 {
+        cmd_report::refuse(&mut r, b"K0101", b"the comparison program does not know the goals of NEW");
+        return false;
+    }
+    for i in 0usize..q.later.rows.len() { cell(&mut q.required, if line[i] == 49 { 1usize } else { 0usize }); }
+    true
+}
+
+// ---- The certificate -----------------------------------------------------------------
+
+// A new record without evidence. `narrowed` and `break` come later.
+fn draft(q: &Pair, c: &mut Certificate) uses alloc {
+    let t = cert_value::table(&mut c.d);
+    c.record = t;
+    cert_value::put_text(&mut c.d, t, b"schema", &dr_compat_cert::SCHEMA);
+    cert_value::put_text(&mut c.d, t, b"checker", b"kamotsu-r15/1");
+    let from = cert_value::graft(&mut c.d, &q.a.d, q.a.closure);
+    cert_value::member(&mut c.d, t, b"from", from);
+    let to = cert_value::graft(&mut c.d, &q.b.d, q.b.closure);
+    cert_value::member(&mut c.d, t, b"to", to);
+    cert_value::put_text(&mut c.d, t, b"baseline", &q.baseline);
+    let tool = cert_value::graft(&mut c.d, &q.record, q.identity);
+    cert_value::member(&mut c.d, t, b"toolchain", tool);
+    cert_value::put_text(&mut c.d, t, b"verdict", b"compatible");
+    let rows_of = cert_value::put_array(&mut c.d, t, b"added_modules");
+    let more = dr_compat_facts::added(&q.a, &q.b);
+    let mut i = 0usize;
+    while i + 1 < entries(&more) {
+        let one = cert_value::array(&mut c.d);
+        let owner = entry(&more, i);
+        let module = entry(&more, i + 1);
+        cert_value::push_text(&mut c.d, one, &owner);
+        cert_value::push_text(&mut c.d, one, &module);
+        cert_value::push(&mut c.d, rows_of, one);
+        i += 2;
+    }
+    let _narrowed = cert_value::put_array(&mut c.d, t, b"narrowed");
+    let _bases = cert_value::put_table(&mut c.d, t, b"bases");
+    let _goals = cert_value::put_array(&mut c.d, t, b"goals");
+    let none = cert_value::null(&mut c.d);
+    cert_value::member(&mut c.d, t, b"break", none);
+}
+
+fn base_of(w: &mut Certificate, phase: &[u8], base: &[u8]) uses alloc {
+    let bases = find(&w.d, w.record, b"bases");
+    cert_value::put_text(&mut w.d, bases, &phase, &base);
+}
+
+fn append(w: &mut Certificate, phase: &[u8], id: &[u8], goal: &[u8], object: &[u8]) uses alloc {
+    let digest = cert_evidence::insert(&mut w.objects, &object);
+    let one = cert_value::array(&mut w.d);
+    cert_value::push_text(&mut w.d, one, &phase);
+    cert_value::push_text(&mut w.d, one, &id);
+    cert_value::push_text(&mut w.d, one, &goal);
+    cert_value::push_text(&mut w.d, one, &digest);
+    let to = find(&w.d, w.record, b"goals");
+    cert_value::push(&mut w.d, to, one);
+}
+
+// The evidence of the goals of a version, or of the chosen ones when `some`
+// has a flag for each goal. `proved` gets their ids.
+fn append_all(w: &mut Certificate, phase: &[u8], g: &Goals, o: &Rows, some: &[usize], proved: &mut List) uses alloc {
+    for i in 0usize..g.rows.len() {
+        if o.at[i] == 0 || some.len() > 0 && some[i] == 0 { continue; }
+        let id = text(&g.d, g.rows[i], b"id");
+        let goal = text(&g.d, g.rows[i], b"goal");
+        let object = entry(&o.held, o.at[i] - 1);
+        append(&mut w, &phase, &id, &goal, &object);
+        push(&mut proved, &id);
+    }
+}
+
+fn verdict(w: &mut Certificate, d: &Doc, finding: usize) uses alloc {
+    let word = cert_value::string(&mut w.d, b"incompatible");
+    let t = w.record;
+    cert_value::set(&mut w.d, t, b"verdict", word);
+    let own = cert_value::graft(&mut w.d, &d, finding);
+    cert_value::set(&mut w.d, t, b"break", own);
+}
+
+// ---- The decision --------------------------------------------------------------------
+
+fn for_package(q: &Pair, o: &mut Open, new: bool, why: &[u8]) uses alloc {
+    let name = text(&q.a.d, q.a.closure, b"root");
+    let mut words: Vec<u8> = vec_new();
+    if new { put(&mut words, b"NEW under "); } else { put(&mut words, b"OLD under "); }
+    put(&mut words, &q.profile);
+    put(&mut words, b": ");
+    put(&mut words, &why);
+    add(&mut o, &name, b"qualification", b"", &words, false);
+}
+
+fn incomparable(q: &Pair, o: &mut Open, why: &[u8]) uses alloc {
+    let name = text(&q.a.d, q.a.closure, b"root");
+    add(&mut o, &name, b"comparison", b"", &why, false);
+}
+
+// The open goals of a version among those that `some` flags as `wanted`, or
+// among all.
+fn unqualified(q: &Pair, g: &Goals, o: &Rows, phase: &[u8], side: usize, some: &[usize], wanted: usize, out: &mut Open) -> bool uses alloc {
+    let mut good = true;
+    for i in 0usize..g.rows.len() {
+        if o.at[i] > 0 || some.len() > 0 && some[i] != wanted { continue; }
+        good = false;
+        let id = text(&g.d, g.rows[i], b"id");
+        let why = entry(&o.why, i);
+        let mut words = fill(b"{} failed qualification under {}: ", &phase, &q.profile, b"");
+        put(&mut words, &why);
+        add(&mut out, &id[0..cert_names::id_item(&id)], b"qualification", &id, &words, o.kinds[i] == WEAK);
+        let place = find(&g.d, g.rows[i], b"place");
+        if place == NONE || cert_value::kind(&g.d, place) != cert_value::TABLE { continue; }
+        let at = out.places.len() - PLACE;
+        out.places[at] = side;
+        out.places[at + 1] = cert_value::value(&g.d, find(&g.d, place, b"file")) as usize;
+        out.places[at + 2] = cert_value::value(&g.d, find(&g.d, place, b"lo")) as usize;
+        out.places[at + 3] = cert_value::value(&g.d, find(&g.d, place, b"hi")) as usize;
+    }
+    good
+}
+
+fn is_public(s: &Side, module: &[u8], name: &[u8]) -> bool uses alloc {
+    let wanted = fill(b"{}::{}", &module, &name, b"");
+    for i in 0usize..dr_compat_surface::count(&s.s) {
+        let own = dr_compat_surface::full(&s.p.e.img, &s.s, i);
+        if is(&own, &wanted) { return dr_compat_surface::at(&s.s, i, dr_compat_surface::PUBLIC) != 0; }
+    }
+    false
+}
+
+fn structural(q: &Pair, w: &mut Certificate) uses alloc {
+    let all = dr_compat_delta::order(&q.delta.breaks, dr_compat_delta::BREAK);
+    let k = all[0];
+    let width = dr_compat_delta::BREAK;
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let name = item(&q.delta.breaks, k, width);
+    let rule = entry(&q.delta.breaks, k * width + 4);
+    let was = entry(&q.delta.breaks, k * width + 5);
+    let now = entry(&q.delta.breaks, k * width + 6);
+    cert_value::put_text(&mut d, t, b"item", &name);
+    cert_value::put_text(&mut d, t, b"rule", &rule);
+    cert_value::put_text(&mut d, t, b"old", &was);
+    cert_value::put_text(&mut d, t, b"new", &now);
+    verdict(&mut w, &d, t);
+}
+
+// The break that a counterexample shows.
+fn semantic(q: &Pair, w: &mut Certificate, d: &Doc, phase: usize, object: &[u8]) uses alloc {
+    let hit = find(&d, phase, b"refuted");
+    let row = cert_value::nth(&d, find(&d, phase, b"rows"), cert_value::value(&d, find(&d, hit, b"row")) as usize);
+    let request = cert_value::value(&d, find(&d, row, b"request")) as usize;
+    let mut f = cert_value::new();
+    let t = cert_value::table(&mut f);
+    let name = item(&q.delta.requests, request, dr_compat_delta::REQUEST);
+    let rule = text(&d, row, b"rule");
+    let goal = text(&d, row, b"id");
+    cert_value::put_text(&mut f, t, b"item", &name);
+    cert_value::put_text(&mut f, t, b"rule", &rule);
+    cert_value::put_text(&mut f, t, b"goal", &goal);
+    let values = cert_value::graft(&mut f, &d, find(&d, hit, b"bindings"));
+    cert_value::member(&mut f, t, b"bindings", values);
+    verdict(&mut w, &f, t);
+    let base = text(&d, hit, b"base");
+    base_of(&mut w, b"refutation", &base);
+    let id = text(&d, hit, b"id");
+    let closed = text(&d, hit, b"goal");
+    append(&mut w, b"refutation", &id, &closed, &object);
+}
+
+fn evaluate(r: &mut Reporter, q: &mut Pair, given: &Certificate, replay: bool, o: &mut Open, w: &mut Certificate) -> usize uses alloc, env, fs, io {
+    if entries(&q.delta.breaks) > 0 { structural(&q, &mut w); return DECIDED; }
+    if q.earlier.wrong.len() > 0 { for_package(&q, &mut o, false, &q.earlier.wrong); return UNDECIDED; }
+    if q.dir_b.len() == 0 {
+        let dir = dr_prove::prepare(&mut r, &q.b.p);
+        if dir.len() == 0 { return STOPPED; }
+        reset(&mut q.dir_b, &dir);
+        let mut problem: Vec<u8> = vec_new();
+        if !generated(&mut r, &q.s, &q.b.p, &dir, &mut q.later, &mut problem) { return STOPPED; }
+        if problem.len() > 0 { reset(&mut q.later.wrong, &problem); }
+        else { let base = based(&q, &q.later); reset(&mut q.later.base, &base); }
+    }
+    if q.later.wrong.len() > 0 { for_package(&q, &mut o, true, &q.later.wrong); return UNDECIDED; }
+
+    let none: Vec<usize> = vec_new();
+    let first_name = label(&mut q, b"old");
+    let mut before = rows();
+    if !ordinary(&mut r, &q.s, &q.a.p, &q.dir_a, &q.earlier, &q.profile, b"old", &first_name, &given, replay, &mut before) { return STOPPED; }
+    if !unqualified(&q, &q.earlier, &before, b"old", 1, &none, 0, &mut o) { return UNDECIDED; }
+    let mut proved = cert_text::list();
+    append_all(&mut w, b"old", &q.earlier, &before, &none, &mut proved);
+    let mut was = dr_compat_facts::attained();
+    let nothing = cert_text::list();
+    let unfit = dr_compat_facts::qualify(&mut q.a, &q.earlier.d, q.earlier.root, &proved, &nothing, &mut was);
+    if unfit.len() > 0 { for_package(&q, &mut o, false, &unfit); return UNDECIDED; }
+    base_of(&mut w, b"old", &q.earlier.base);
+    base_of(&mut w, b"new", &q.later.base);
+
+    if !required(&mut r, &mut q) { return STOPPED; }
+    let second_name = label(&mut q, b"new");
+    let mut after = rows();
+    if !ordinary(&mut r, &q.s, &q.b.p, &q.dir_b, &q.later, &q.profile, b"new", &second_name, &given, replay, &mut after) { return STOPPED; }
+    if !unqualified(&q, &q.later, &after, b"new", 2, &q.required, 1, &mut o) { return UNDECIDED; }
+    if !prepared(&mut r, &mut q) { return STOPPED; }
+
+    let finding = find(&given.d, given.record, b"break");
+    let red = replay && cert_value::kind(&given.d, finding) != cert_value::NULL;
+    let mut d = cert_value::new();
+    let mut phase = NONE;
+    let mut all = rows();
+    if red { return broken(&mut r, &mut q, &given, finding, &after, &mut o, &mut w); }
+    let third_name = label(&mut q, b"comparison");
+    if replay {
+        // The ids of the goals come from a run without evidence.
+        let mut e = cert_value::new();
+        let plan = compared(&mut r, &q, b"--no-search", &third_name, &mut e);
+        if plan == NONE { return STOPPED; }
+        let words = text(&e, plan, b"problem");
+        if words.len() > 0 { incomparable(&q, &mut o, &words); return UNDECIDED; }
+        let mut g = no_goals();
+        let kept_plan = cert_value::graft(&mut g.d, &e, plan);
+        let nodes = cert_value::children(&g.d, find(&g.d, kept_plan, b"rows"));
+        for i in 0usize..nodes.len() { cell(&mut g.rows, nodes[i]); }
+        let mut good = true;
+        let folder = fill(b"{}.given", &third_name, b"", b"");
+        let a = asked(&mut r, &q.dir_c, &folder, b"comparison", &g, &given, &mut good);
+        if !good { return STOPPED; }
+        let last_name = label(&mut q, b"comparison");
+        let mode = fill(b"--replay={}", &a.dir, b"", b"");
+        phase = compared(&mut r, &q, &mode, &last_name, &mut d);
+        if phase == NONE { return STOPPED; }
+        let made = below(&q.dir_c, &last_name);
+        let outcomes = cert_value::children(&d, find(&d, phase, b"rows"));
+        for i in 0usize..outcomes.len() {
+            if a.kinds[i] != GIVEN { let id = text(&d, outcomes[i], b"id"); lacking(&mut all, a.kinds[i], b"comparison", &id); continue; }
+            judged(&d, find(&d, outcomes[i], b"outcome"), &made, b"", &mut all);
+        }
+    } else {
+        let quietly = silent();
+        if quietly { phase = compared(&mut r, &q, b"--no-search", &third_name, &mut d); } else { phase = compared(&mut r, &q, b"", &third_name, &mut d); }
+        if phase == NONE { return STOPPED; }
+        let words = text(&d, phase, b"problem");
+        if words.len() > 0 { incomparable(&q, &mut o, &words); return UNDECIDED; }
+        let made = below(&q.dir_c, &third_name);
+        let outcomes = cert_value::children(&d, find(&d, phase, b"rows"));
+        for i in 0usize..outcomes.len() {
+            let own = find(&d, outcomes[i], b"outcome");
+            if quietly { missing(&mut all, ABSENT, b"native proof search disabled"); continue; }
+            if cert_value::kind(&d, own) == cert_value::NULL { missing(&mut all, ABSENT, b""); continue; }
+            judged(&d, own, &made, &q.profile, &mut all);
+        }
+    }
+    let answer = settled(&mut q, &d, phase, &all, &after, &was, replay, &third_name, &mut o, &mut w);
+    q.seen_at = cert_value::graft(&mut q.seen, &d, phase);
+    answer
+}
+
+// A red certificate has a proof for one counterexample. Its goal has every
+// condition of that failure, so no other goal has to hold.
+fn broken(r: &mut Reporter, q: &mut Pair, given: &Certificate, finding: usize, after: &Rows, o: &mut Open, w: &mut Certificate) -> usize uses alloc, env, fs, io {
+    let goal = find(&given.d, finding, b"goal");
+    let all = dr_compat_cert::goals(&given);
+    let mut k = 0usize;
+    while k < all.len() && !cert_value::text_is(&given.d, cert_value::nth(&given.d, all[k], dr_compat_cert::PHASE), b"refutation") { k += 1; }
+    let mut sought: Vec<u8> = vec_new();
+    if k < all.len() { let own = dr_compat_cert::row(&given, all[k], dr_compat_cert::ID); reset(&mut sought, &own); }
+    let mut tries = 0usize;
+    while tries < 2 {
+        tries += 1;
+        let mut object: Vec<u8> = vec_new();
+        let _kind = supplied(&given, b"refutation", &sought, &mut object);
+        let name = label(&mut q, b"refutation");
+        let dir = fill(b"{}.given", &name, b"", b"");
+        let place = below(&q.dir_c, &dir);
+        let made = host::create_directories(&place);
+        if made < 0 { let _told = unwritten(&mut r, &place, made); return STOPPED; }
+        let asked_goal = cert_value::text(&given.d, goal);
+        let values = find(&given.d, finding, b"bindings");
+        let mut tuple = copy(b"null");
+        if values != NONE { let words = cert_value::canonical(&given.d, values); reset(&mut tuple, &words); }
+        if !kept(&mut r, &place, b"goal", &asked_goal) || !kept(&mut r, &place, b"bindings", &tuple) || !kept(&mut r, &place, b"evidence", &object) { return STOPPED; }
+        let mode = fill(b"--refute={}", &place, b"", b"");
+        let mut d = cert_value::new();
+        let phase = compared(&mut r, &q, &mode, &name, &mut d);
+        if phase == NONE { return STOPPED; }
+        let words = text(&d, phase, b"problem");
+        if words.len() > 0 {
+            if !cert_value::is_true(&d, find(&d, phase, b"closed")) { incomparable(&q, &mut o, &words); return UNDECIDED; }
+            if asked_goal.len() == 0 { for_package(&q, &mut o, true, b"missing refuted goal"); } else { for_package(&q, &mut o, true, &words); }
+            return UNDECIDED;
+        }
+        let hit = find(&d, phase, b"refuted");
+        let id = text(&d, hit, b"id");
+        if !is(&id, &sought) {
+            let mut unused: Vec<u8> = vec_new();
+            if tries < 2 && supplied(&given, b"refutation", &id, &mut unused) != NO_ROW { reset(&mut sought, &id); continue; }
+        }
+        let mut one = rows();
+        let kind = supplied(&given, b"refutation", &id, &mut object);
+        let answer = below(&q.dir_c, &name);
+        if kind == GIVEN { judged(&d, find(&d, hit, b"outcome"), &answer, b"", &mut one); } else { lacking(&mut one, kind, b"refutation", &id); }
+        if one.at[0] == 0 {
+            let row = cert_value::nth(&d, find(&d, phase, b"rows"), cert_value::value(&d, find(&d, hit, b"row")) as usize);
+            let request = cert_value::value(&d, find(&d, row, b"request")) as usize;
+            let declared = item(&q.delta.requests, request, dr_compat_delta::REQUEST);
+            let why = entry(&one.why, 0);
+            add(&mut o, &declared, b"refutation", &asked_goal, &why, one.kinds[0] == WEAK);
+            return UNDECIDED;
+        }
+        let mut proved = cert_text::list();
+        append_all(&mut w, b"new", &q.later, &after, &q.required, &mut proved);
+        let shown = entry(&one.held, 0);
+        semantic(&q, &mut w, &d, phase, &shown);
+        q.seen_at = cert_value::graft(&mut q.seen, &d, phase);
+        return DECIDED;
+    }
+    STOPPED
+}
+
+fn failed(o: &mut Open, declared: &[u8], rule: &[u8], id: &[u8], all: &Rows, i: usize, searched: bool) uses alloc {
+    let mut why = entry(&all.why, i);
+    if searched { put(&mut why, b". Bounded search found no replayed counterexample."); }
+    add(&mut o, &declared, &rule, &id, &why, all.kinds[i] == WEAK);
+}
+
+// What the goals of the comparison establish.
+fn settled(q: &mut Pair, d: &Doc, phase: usize, all: &Rows, after: &Rows, was: &dr_compat_facts::Attained, replay: bool, name: &[u8], o: &mut Open, w: &mut Certificate) -> usize uses alloc, env, fs {
+    let count = entries(&q.delta.unknown) / dr_compat_delta::UNKNOWN;
+    let order = dr_compat_delta::order(&q.delta.unknown, dr_compat_delta::UNKNOWN);
+    for i in 0usize..count {
+        let k = order[i];
+        let declared = item(&q.delta.unknown, k, dr_compat_delta::UNKNOWN);
+        let rule = entry(&q.delta.unknown, k * dr_compat_delta::UNKNOWN + 4);
+        let why = entry(&q.delta.unknown, k * dr_compat_delta::UNKNOWN + 7);
+        add(&mut o, &declared, &rule, b"", &why, false);
+    }
+    let mut n = first(&d, find(&d, phase, b"unknown"));
+    while n != NONE {
+        let request = cert_value::value(&d, cert_value::nth(&d, n, 0)) as usize;
+        let declared = item(&q.delta.requests, request, dr_compat_delta::REQUEST);
+        let why = cert_value::text(&d, cert_value::nth(&d, n, 1));
+        add(&mut o, &declared, b"comparison", b"", &why, false);
+        n = next(&d, n);
+    }
+    let nodes = cert_value::children(&d, find(&d, phase, b"rows"));
+    let hit = find(&d, phase, b"refuted");
+    let mut hit_row = NONE;
+    if cert_value::kind(&d, hit) == cert_value::TABLE { hit_row = cert_value::value(&d, find(&d, hit, b"row")) as usize; }
+    // The declarations whose two postconditions are not shown to agree.
+    let mut apart = cert_text::list();
+    let mut narrowed = cert_text::list();
+    for i in 0usize..nodes.len() {
+        if all.at[i] > 0 { continue; }
+        let request = cert_value::value(&d, find(&d, nodes[i], b"request")) as usize;
+        let declared = item(&q.delta.requests, request, dr_compat_delta::REQUEST);
+        let rule = text(&d, nodes[i], b"rule");
+        if dr_compat_cert::narrows(&rule) && all.kinds[i] == ABSENT {
+            push(&mut apart, &declared);
+            let module = entry(&q.delta.requests, request * dr_compat_delta::REQUEST + 1);
+            let own = entry(&q.delta.requests, request * dr_compat_delta::REQUEST + 2);
+            if is_public(&q.a, &module, &own) { push(&mut narrowed, &declared); }
+            continue;
+        }
+        if i == hit_row {
+            let folder = below(&q.dir_c, &name);
+            let mut one = rows();
+            judged(&d, find(&d, hit, b"outcome"), &folder, &q.profile, &mut one);
+            if one.at[0] > 0 {
+                let mut proved = cert_text::list();
+                append_all(&mut w, b"new", &q.later, &after, &q.required, &mut proved);
+                let shown = entry(&one.held, 0);
+                semantic(&q, &mut w, &d, phase, &shown);
+                return DECIDED;
+            }
+        }
+        let id = text(&d, nodes[i], b"id");
+        let searched = !replay && cert_value::is_true(&d, find(&d, nodes[i], b"public"));
+        failed(&mut o, &declared, &rule, &id, &all, i, searched);
+    }
+    if entries(&o.items) > 0 { return UNDECIDED; }
+
+    if !unqualified(&q, &q.later, &after, b"new", 2, &q.required, 0, &mut o) { return UNDECIDED; }
+    let every: Vec<usize> = vec_new();
+    let mut proved = cert_text::list();
+    append_all(&mut w, b"new", &q.later, &after, &every, &mut proved);
+    let mut now = dr_compat_facts::attained();
+    let plain = dr_compat_facts::regular(&q.a.p);
+    let unfit = dr_compat_facts::qualify(&mut q.b, &q.later.d, q.later.root, &proved, &plain, &mut now);
+    if unfit.len() > 0 { for_package(&q, &mut o, true, &unfit); return UNDECIDED; }
+    let mut function: Vec<u8> = vec_new();
+    let fewer = dr_compat_facts::counts(&was, &now, &mut function);
+    if fewer.len() > 0 { add(&mut o, &function, b"specification", b"", &fewer, false); return UNDECIDED; }
+    // The two directions and their conditions are one claim. A certificate
+    // has all of its goals, or names the declaration as narrowed.
+    let base = text(&d, phase, b"base");
+    base_of(&mut w, b"comparison", &base);
+    let missing_ones = cert_text::sorted(&apart);
+    for i in 0usize..nodes.len() {
+        if all.at[i] == 0 { continue; }
+        let request = cert_value::value(&d, find(&d, nodes[i], b"request")) as usize;
+        let declared = item(&q.delta.requests, request, dr_compat_delta::REQUEST);
+        let rule = text(&d, nodes[i], b"rule");
+        let optional = dr_compat_cert::narrows(&rule);
+        let lost = match cert_text::locate(&missing_ones, &declared) { Some(_) => true, None => false, };
+        if optional && lost { continue; }
+        let id = text(&d, nodes[i], b"id");
+        let goal = text(&d, nodes[i], b"goal");
+        let object = entry(&all.held, all.at[i] - 1);
+        append(&mut w, b"comparison", &id, &goal, &object);
+    }
+    let sorted = cert_text::sorted(&narrowed);
+    let list = find(&w.d, w.record, b"narrowed");
+    for i in 0usize..entries(&sorted) {
+        let own = entry(&sorted, i);
+        if i > 0 && cert_text::compare_entry(&sorted, i - 1, &own) == 0 { continue; }
+        cert_value::push_text(&mut w.d, list, &own);
+    }
+    DECIDED
+}
+
+pub fn issue(r: &mut Reporter, q: &mut Pair, o: &mut Open, c: &mut Certificate) -> usize uses alloc, env, fs, io {
+    let none = dr_compat_cert::certificate();
+    draft(&q, &mut c);
+    evaluate(&mut r, &mut q, &none, false, &mut o, &mut c)
+}
+
+// Two rows for one goal, which no list of this checker has.
+fn repeated(c: &Certificate) -> Vec<u8> uses alloc {
+    let all = dr_compat_cert::goals(&c);
+    let mut keys = cert_text::list();
+    for i in 0usize..all.len() {
+        let phase = dr_compat_cert::row(&c, all[i], dr_compat_cert::PHASE);
+        let id = dr_compat_cert::row(&c, all[i], dr_compat_cert::ID);
+        let key = fill(b"{} row {}", &phase, &id, b"");
+        push(&mut keys, &key);
+    }
+    let order = cert_text::order(&keys);
+    let mut least = NONE;
+    for i in 1usize..order.len() {
+        let key = entry(&keys, order[i]);
+        if cert_text::compare_entry(&keys, order[i - 1], &key) == 0 && order[i] < least { least = order[i]; }
+    }
+    if least == NONE { return vec_new(); }
+    let words = entry(&keys, least);
+    fill(b"duplicate {}", &words, b"", b"")
+}
+
+pub fn verify(r: &mut Reporter, q: &mut Pair, o: &mut Open, given: &Certificate, why: &mut Vec<u8>) -> usize uses alloc, env, fs, io {
+    let twice = repeated(&given);
+    if twice.len() > 0 { reset(&mut why, &twice); return REFUSED; }
+    let mut w = dr_compat_cert::certificate();
+    draft(&q, &mut w);
+    let answer = evaluate(&mut r, &mut q, &given, true, &mut o, &mut w);
+    if answer == DECIDED {
+        if dr_compat_cert::same(&w, &given) { return DECIDED; }
+        reset(&mut why, b"certificate differs from the regenerated claim, bases, or ordered evidence coverage");
+        return REFUSED;
+    }
+    if answer != UNDECIDED { return answer; }
+    let mut weak = true;
+    for i in 0usize..o.weak.len() { if o.weak[i] == 0 { weak = false; } }
+    if weak { return UNDECIDED; }
+    for i in 0usize..entries(&o.items) {
+        let mut name = entry(&o.goals, i);
+        if name.len() == 0 { let own = entry(&o.items, i); reset(&mut name, &own); }
+        let reason = entry(&o.reasons, i);
+        if i > 0 { put(&mut why, b"\n"); }
+        put(&mut why, &name);
+        put(&mut why, b": ");
+        put(&mut why, &reason);
+    }
+    REFUSED
+}

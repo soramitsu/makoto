@@ -1,0 +1,122 @@
+use ml_erf::normal_tail;
+use ml_extended::{
+    Tail,
+    complement,
+    exactly,
+    half,
+    ln_extended,
+    logarithm,
+    negated,
+    over,
+    rounded,
+    times,
+    whole,
+};
+use ml_ibeta::{
+    beta_density,
+    beta_density_near_zero,
+    beta_quantile,
+    beta_tail,
+    beta_tail_near_zero,
+    share,
+};
+use ml_igamma::shape;
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_add, pair_div, pair_sqrt, two_square, two_sum};
+
+/// Below it the density does not change.
+const NEAR: f64 = 1e-60;
+
+/// Above it `x^2` leaves no trace of the degrees of freedom.
+const FAR: f64 = 1e150;
+
+fn valid(df: f64) -> bool {
+    shape(df) || df == INFINITY
+}
+
+/// `ln(df / x^2)`.
+fn ln_share(x: f64, df: f64) -> Pair {
+    pair_add(ln_extended(exactly(df)), times(ln_extended(exactly(x)), -2.0))
+}
+
+/// The probability above `x >= 0`.
+fn above(x: f64, df: f64) -> Tail {
+    if df == INFINITY {
+        return normal_tail(exactly(x), true);
+    }
+    if x < NEAR {
+        return half(whole(true));
+    }
+    if x > FAR {
+        if x == INFINITY {
+            return whole(false);
+        }
+        return half(beta_tail_near_zero(0.5 * df, 0.5, ln_share(x, df), false));
+    }
+    half(beta_tail(0.5 * df, 0.5, share(exactly(df), two_square(x)), false))
+}
+
+/// The density at `x >= 0`.
+fn density(x: f64, df: f64) -> Tail {
+    if df == INFINITY {
+        return ml_normal::density(exactly(x));
+    }
+    if x > FAR {
+        if x == INFINITY {
+            return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+        }
+        return over(beta_density_near_zero(0.5 * df, 0.5, ln_share(x, df)), x);
+    }
+    let a = if x < NEAR { NEAR } else { x };
+    over(beta_density(0.5 * df, 0.5, share(exactly(df), two_square(a))), a)
+}
+
+pub fn pdf(x: f64, df: f64) -> f64 {
+    if x != x || !valid(df) { NAN } else { rounded(density(f64_abs(x), df)) }
+}
+
+pub fn ln_pdf(x: f64, df: f64) -> f64 {
+    if x != x || !valid(df) { NAN } else { logarithm(density(f64_abs(x), df)) }
+}
+
+pub fn sf(x: f64, df: f64) -> f64 {
+    if x != x || !valid(df) {
+        return NAN;
+    }
+    let t = above(f64_abs(x), df);
+    rounded(if x < 0.0 { complement(t) } else { t })
+}
+
+pub fn cdf(x: f64, df: f64) -> f64 {
+    sf(-x, df)
+}
+
+/// The `x >= 0` with the probability `q` above it, for `q` up to 1/2.
+fn upper(q: f64, df: f64) -> f64 {
+    if df == INFINITY {
+        return ml_normal::sf_quantile(q);
+    }
+    let odds = beta_quantile(0.5 * df, 0.5, exactly(2.0 * q), two_sum(1.0, -2.0 * q), false);
+    if odds.factor.hi == INFINITY {
+        return 0.0;
+    }
+    if odds.factor.hi == 0.0 {
+        return INFINITY;
+    }
+    // The odds are df / x^2.
+    let root = pair_div(pair_sqrt(exactly(df)), pair_sqrt(odds.factor));
+    rounded(Tail { log: times(odds.log, -0.5), factor: root })
+}
+
+pub fn sf_quantile(q: f64, df: f64) -> f64 {
+    if !(valid(df) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    // `1 - q` is exact for `q` above 1/2.
+    if q <= 0.5 { upper(q, df) } else { -upper(1.0 - q, df) }
+}
+
+pub fn quantile(p: f64, df: f64) -> f64 {
+    // Without a negative zero for 1/2.
+    0.0 - sf_quantile(p, df)
+}

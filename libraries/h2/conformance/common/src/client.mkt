@@ -1,0 +1,192 @@
+// The connection engine under test and the server's view of it. Bytes from
+// the engine go through `peer`, and so do the frames that it reads.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::bytes::append;
+use report::Report;
+use headers::Coder;
+use peer::Peer;
+use frames::put_word;
+use lists::built;
+
+/// Room for all that the engine writes at once.
+pub const ROOM: usize = 65535;
+
+pub struct Client {
+    engine: conn::Conn,
+    pub peer: Peer,
+    /// Bytes from the server that the engine has not read.
+    pub input: Vec<u8>,
+    /// What the engine wrote last.
+    pub output: Vec<u8>,
+    /// The kind of the last event.
+    pub last: u8,
+}
+
+/// The answer to a request or a DATA frame.
+#[derive(Copy)]
+pub struct Reply {
+    pub code: u32,
+    pub stream: u32,
+    pub sent: usize,
+}
+
+pub fn client(r: &mut Report, stream_window: u32, window: u32, list_limit: u32) -> Client uses io, alloc {
+    let mut call = writer();
+    put_word(&mut call, stream_window);
+    put_word(&mut call, window);
+    put_word(&mut call, list_limit);
+    let payload = built(&mut call);
+    report::call(&mut r, b"N", &payload);
+    let input: Vec<u8> = vec_new();
+    let output: Vec<u8> = vec_new();
+    let peer = peer::peer();
+    return Client { engine: conn::client(stream_window, window, list_limit), peer: peer, input: input, output: output, last: 0 };
+}
+
+/// Keep and check what the engine wrote.
+fn wrote(c: &mut Client, coder: &Coder, bytes: &[u8]) uses alloc {
+    let mut kept: Vec<u8> = vec_new();
+    let done = append(&mut kept, &bytes);
+    peer::wrote(&mut c.peer, &coder, &kept);
+    let prior = mem_replace(&mut c.output, kept);
+}
+
+/// Write the frames that wait.
+pub fn flush(r: &mut Report, coder: &Coder, c: &mut Client) uses io, alloc {
+    report::call(&mut r, b"W", b"\0\0\xff\xff");
+    let mut out = [0u8; 65535];
+    let size = conn::flush(&mut c.engine, &mut out, 0);
+    if report::damaged(&r) { out[0] = out[0] ^ 1; }
+    wrote(&mut c, &coder, &out[0..size]);
+}
+
+/// Open a stream with `room` for the frames.
+pub fn request(r: &mut Report, coder: &Coder, c: &mut Client, fields: &[u8], end: bool, room: usize) -> Reply uses io, alloc {
+    let mut call = writer();
+    let flag: u8 = if end { 1 } else { 0 };
+    let first = [flag];
+    put(&mut call, &first);
+    put_word(&mut call, room as u32);
+    put(&mut call, &fields);
+    let payload = built(&mut call);
+    report::call(&mut r, b"R", &payload);
+    let mut out = [0u8; 65535];
+    let start = ROOM - room;
+    let sent = conn::request(&mut c.engine, &fields, 0, fields.len(), end, &mut out, start);
+    if report::damaged(&r) { out[start] = out[start] ^ 1; }
+    if sent.code == conn::SENT { peer::expect(&mut c.peer, sent.stream, end, &fields); }
+    wrote(&mut c, &coder, &out[start..start + sent.written]);
+    Reply { code: sent.code, stream: sent.stream, sent: sent.sent }
+}
+
+/// Send one DATA frame from the start of `data`.
+pub fn send(r: &mut Report, coder: &Coder, c: &mut Client, stream: u32, data: &[u8], end: bool, room: usize) -> Reply
+    uses io, alloc
+{
+    // The earlier calls carried at most 60000 bytes. A frame holds fewer.
+    let size = if data.len() > 60000 { 60000 } else { data.len() };
+    let last = end && size == data.len();
+    let mut call = writer();
+    put_word(&mut call, stream);
+    let flag: u8 = if last { 1 } else { 0 };
+    let first = [flag];
+    put(&mut call, &first);
+    put_word(&mut call, room as u32);
+    put(&mut call, &data[0..size]);
+    let payload = built(&mut call);
+    report::call(&mut r, b"A", &payload);
+    let mut out = [0u8; 65535];
+    let start = ROOM - room;
+    let sent = conn::send_data(&mut c.engine, stream, &data, 0, size, last, &mut out, start);
+    if report::damaged(&r) { out[start] = out[start] ^ 1; }
+    wrote(&mut c, &coder, &out[start..start + sent.written]);
+    Reply { code: sent.code, stream: sent.stream, sent: sent.sent }
+}
+
+pub fn reset(r: &mut Report, c: &mut Client, stream: u32, code: u32) -> bool uses io, alloc {
+    let mut call = writer();
+    put_word(&mut call, stream);
+    put_word(&mut call, code);
+    let payload = built(&mut call);
+    report::call(&mut r, b"X", &payload);
+    let done = conn::reset_stream(&mut c.engine, stream, code);
+    done != report::damaged(&r)
+}
+
+pub fn goaway(r: &mut Report, c: &mut Client, code: u32) uses io, alloc {
+    let mut call = writer();
+    put_word(&mut call, code);
+    let payload = built(&mut call);
+    report::call(&mut r, b"G", &payload);
+    conn::goaway(&mut c.engine, code);
+}
+
+pub fn ping(r: &mut Report, c: &mut Client, payload: [u8; 8]) -> bool uses io, alloc {
+    report::call(&mut r, b"P", &payload);
+    let done = conn::ping(&mut c.engine, payload);
+    done != report::damaged(&r)
+}
+
+/// What the stream may send now. Less than any window when the connection is
+/// closed.
+pub fn capacity(c: &Client, stream: u32) -> i64 {
+    let closed = conn::is_closed(&c.engine);
+    if closed { -4294967296 } else { conn::send_capacity(&c.engine, stream) }
+}
+
+/// Give the engine more bytes and step until it needs others. Add the events
+/// to `out`.
+fn feed(r: &mut Report, c: &mut Client, bytes: &[u8], out: &mut Writer) uses io, alloc {
+    report::call(&mut r, b"S", &bytes);
+    let added = append(&mut c.input, &bytes);
+    let mut fields = [0u8; 16384];
+    let mut at: usize = 0;
+    let end = c.input.len();
+    while at < end
+        decreases end - at
+    {
+        let mut e = conn::step(&mut c.engine, &c.input, at, end, &mut fields);
+        if e.consumed == 0 && e.kind == conn::EV_NEED_MORE { break; }
+        if report::damaged(&r) { e.stream = e.stream ^ 1; }
+        c.last = e.kind;
+        if e.kind == events::DATA || e.kind == events::GOAWAY {
+            events::add(&mut out, e.kind, e.stream, e.code, e.end_stream, &c.input[e.start..e.end]);
+        } else if e.kind == events::HEADERS || e.kind == events::TRAILERS {
+            events::add(&mut out, e.kind, e.stream, e.code, e.end_stream, &fields[e.start..e.end]);
+        } else if e.kind != events::FLUSH {
+            events::add(&mut out, e.kind, e.stream, e.code, e.end_stream, b"");
+        }
+        if e.consumed == 0 { break; }
+        peer::served(&mut c.peer, &c.input[at..at + e.consumed]);
+        at += e.consumed;
+        if e.kind == events::CONNECTION_ERROR { break; }
+    }
+    let mut rest: Vec<u8> = vec_new();
+    let kept = append(&mut rest, &c.input[at..end]);
+    let prior = mem_replace(&mut c.input, rest);
+}
+
+/// Give the engine bytes of the server, at most 40000 at a time. Write the
+/// waiting frames when it asks for that, unless `flushing` is off. Return the
+/// events without those requests.
+pub fn step(r: &mut Report, coder: &Coder, c: &mut Client, data: &[u8], flushing: bool) -> Vec<u8> uses io, alloc {
+    let mut out = writer();
+    let mut start: usize = 0;
+    c.last = 0;
+    while start == 0 || start < data.len()
+        decreases data.len() + 1 - start
+    {
+        let end = if data.len() - start > 40000 { start + 40000 } else { data.len() };
+        feed(&mut r, &mut c, &data[start..end], &mut out);
+        while flushing && c.last == events::FLUSH {
+            c.last = 0;
+            flush(&mut r, &coder, &mut c);
+            feed(&mut r, &mut c, b"", &mut out);
+        }
+        if c.last == events::FLUSH || c.last == events::CLOSED || c.last == events::CONNECTION_ERROR { break; }
+        start = if end > start { end } else { end + 1 };
+    }
+    built(&mut out)
+}

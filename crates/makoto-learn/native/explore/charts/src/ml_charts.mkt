@@ -1,0 +1,328 @@
+use ml_buffer::Buffer;
+use ml_charts_columns::{Role, levels_of, number_columns, numbers_of, role_of};
+use ml_charts_correlations::correlation_map;
+use ml_charts_counts::{count_options, counts, period_options, periods};
+use ml_charts_data::{Levels, Numbers};
+use ml_charts_distribution::{distribution, distribution_options};
+use ml_charts_groups::{group_options, grouped};
+use ml_charts_missing::{Holes, missing_map, missing_together};
+use ml_charts_mosaic::{mosaic, mosaic_options};
+use ml_charts_multiples::{MultipleOptions, Parts, Small, multiple_options, multiples};
+use ml_charts_page::{plain_name, tell_all};
+use ml_charts_pairs::{pair_options, pairs, pairs_by};
+use ml_charts_parallel::{parallel, parallel_by};
+use ml_charts_ridges::ridges;
+use ml_charts_scatters::{scatters, scatters_by};
+use ml_charts_text::{LONGEST, RUN, counted, shown};
+use ml_charts_timeline::{timeline, timeline_options};
+use ml_vec::push;
+
+pub fn view_options() -> ViewOptions {
+    ViewOptions { theme: None, stated: true }
+}
+
+fn number_at(t: &Table, i: usize) -> Result<Numbers, Error>
+    uses alloc
+{
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    numbers_of(&t.columns[i])
+}
+
+fn levels_at(t: &Table, i: usize) -> Result<Levels, Error>
+    uses alloc
+{
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    levels_of(&t.columns[i])
+}
+
+fn role_at(t: &Table, i: usize) -> Result<Role, Error> {
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    Ok(role_of(&t.columns[i]))
+}
+
+fn themed(o: ViewOptions, usual: Theme) -> Theme {
+    match o.theme {
+        Some(t) => t,
+        None => usual,
+    }
+}
+
+pub fn overview(t: &Table, column: usize, o: ViewOptions) -> Result<Figure, Error> {
+    match role_at(&t, column)? {
+        Role::Number => {
+            let x = number_at(&t, column)?;
+            let mut own = distribution_options();
+            own.theme = themed(o, own.theme);
+            own.stated = o.stated;
+            distribution(&x, own)
+        }
+        Role::Date => {
+            let x = number_at(&t, column)?;
+            let mut own = period_options();
+            own.theme = themed(o, own.theme);
+            own.stated = o.stated;
+            periods(&x, own)
+        }
+        Role::Category => {
+            let l = levels_at(&t, column)?;
+            let mut own = count_options();
+            own.theme = themed(o, own.theme);
+            own.stated = o.stated;
+            counts(&l, own)
+        }
+    }
+}
+
+fn panels_of(o: ViewOptions) -> MultipleOptions {
+    let mut own = multiple_options();
+    own.theme = themed(o, own.theme);
+    own.stated = o.stated;
+    own
+}
+
+pub fn overview_by(t: &Table, column: usize, among: usize, o: ViewOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let l = levels_at(&t, among)?;
+    let mut p = Parts { numbers: vec_new(), levels: vec_new() };
+    match role_at(&t, column)? {
+        Role::Number => {
+            push(&mut p.numbers, number_at(&t, column)?)?;
+            multiples(&p, &l, Small::Distribution(distribution_options()), panels_of(o))
+        }
+        Role::Date => {
+            push(&mut p.numbers, number_at(&t, column)?)?;
+            multiples(&p, &l, Small::Periods(period_options()), panels_of(o))
+        }
+        Role::Category => {
+            push(&mut p.levels, levels_at(&t, column)?)?;
+            multiples(&p, &l, Small::Counts(count_options()), panels_of(o))
+        }
+    }
+}
+
+/// Which chart shows two columns, and whether they change their places for it.
+#[derive(Copy)]
+enum Match {
+    Cloud,
+    Course(bool),
+    Groups(bool),
+    Shares,
+    Dates(bool),
+}
+
+fn matched(x: Role, y: Role) -> Match {
+    match x {
+        Role::Number => match y {
+            Role::Number => Match::Cloud,
+            Role::Date => Match::Course(true),
+            Role::Category => Match::Groups(true),
+        },
+        Role::Date => match y {
+            Role::Number => Match::Course(false),
+            Role::Date => Match::Cloud,
+            Role::Category => Match::Dates(false),
+        },
+        Role::Category => match y {
+            Role::Number => Match::Groups(false),
+            Role::Date => Match::Dates(true),
+            Role::Category => Match::Shares,
+        },
+    }
+}
+
+pub fn relation(t: &Table, x: usize, y: usize, o: ViewOptions) -> Result<Figure, Error> {
+    match matched(role_at(&t, x)?, role_at(&t, y)?) {
+        Match::Cloud => cloud(&t, x, y, o),
+        Match::Course(turned) => if turned { course(&t, y, x, o) } else { course(&t, x, y, o) },
+        Match::Groups(turned) => if turned { groups(&t, y, x, o) } else { groups(&t, x, y, o) },
+        Match::Shares => {
+            let a = levels_at(&t, x)?;
+            let b = levels_at(&t, y)?;
+            let mut own = mosaic_options();
+            own.theme = themed(o, own.theme);
+            own.stated = o.stated;
+            mosaic(&a, &b, own)
+        }
+        Match::Dates(turned) => {
+            if turned { overview_by(&t, y, x, o) } else { overview_by(&t, x, y, o) }
+        }
+    }
+}
+
+fn cloud(t: &Table, x: usize, y: usize, o: ViewOptions) -> Result<Figure, Error>
+    uses alloc
+{
+    let a = number_at(&t, x)?;
+    let b = number_at(&t, y)?;
+    let mut own = pair_options();
+    own.theme = themed(o, own.theme);
+    own.stated = o.stated;
+    pairs(&a, &b, own)
+}
+
+fn course(t: &Table, when: usize, y: usize, o: ViewOptions) -> Result<Figure, Error>
+    uses alloc
+{
+    let a = number_at(&t, when)?;
+    let b = number_at(&t, y)?;
+    let mut own = timeline_options();
+    own.theme = themed(o, own.theme);
+    own.stated = o.stated;
+    timeline(&a, &b, own)
+}
+
+fn groups(t: &Table, l: usize, y: usize, o: ViewOptions) -> Result<Figure, Error>
+    uses alloc
+{
+    let a = number_at(&t, y)?;
+    let b = levels_at(&t, l)?;
+    let mut own = group_options();
+    own.theme = themed(o, own.theme);
+    own.stated = o.stated;
+    grouped(&a, &b, own)
+}
+
+pub fn relation_by(t: &Table, x: usize, y: usize, among: usize, o: ViewOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let l = levels_at(&t, among)?;
+    let mut p = Parts { numbers: vec_new(), levels: vec_new() };
+    match matched(role_at(&t, x)?, role_at(&t, y)?) {
+        Match::Cloud => {
+            let a = number_at(&t, x)?;
+            let b = number_at(&t, y)?;
+            let mut own = pair_options();
+            own.theme = themed(o, own.theme);
+            own.stated = o.stated;
+            pairs_by(&a, &b, &l, own)
+        }
+        Match::Course(turned) => {
+            push(&mut p.numbers, number_at(&t, if turned { y } else { x })?)?;
+            push(&mut p.numbers, number_at(&t, if turned { x } else { y })?)?;
+            multiples(&p, &l, Small::Course, panels_of(o))
+        }
+        Match::Groups(turned) => {
+            push(&mut p.numbers, number_at(&t, if turned { x } else { y })?)?;
+            push(&mut p.levels, levels_at(&t, if turned { y } else { x })?)?;
+            multiples(&p, &l, Small::Grouped(group_options()), panels_of(o))
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// Say in the description which columns are no numbers and stand in no chart of numbers.
+fn tell_others(f: &mut Figure, t: &Table)
+    uses alloc
+{
+    let mut n: usize = 0;
+    let mut b = Buffer::new();
+    for j in 0..t.columns.len() {
+        let is_number = match role_of(&t.columns[j]) {
+            Role::Number => true,
+            _ => false,
+        };
+        if !is_number {
+            if n > 0 {
+                b.text(", ");
+            }
+            match shown(&t.columns[j].name, LONGEST, RUN) {
+                Ok(name) => plain_name(&mut b, &name),
+                Err(e) => f.failed(e),
+            }
+            n = n +% 1;
+        }
+    }
+    if n > 0 {
+        let mut c = Buffer::new();
+        counted(&mut c, n, "column");
+        c.text(" without numbers left out: ");
+        match b.finish() {
+            Ok(names) => c.text(&names),
+            Err(e) => f.failed(e),
+        }
+        c.text(".");
+        tell_all(&mut f, c);
+    }
+}
+
+pub fn scatter_matrix(t: &Table, o: ScattersOptions) -> Result<Figure, Error> {
+    let xs = number_columns(&t)?;
+    let mut f = scatters(&xs, o)?;
+    tell_others(&mut f, &t);
+    Ok(f)
+}
+
+pub fn scatter_matrix_by(t: &Table, among: usize, o: ScattersOptions) -> Result<Figure, Error> {
+    let xs = number_columns(&t)?;
+    let l = levels_at(&t, among)?;
+    let mut f = scatters_by(&xs, &l, o)?;
+    tell_others(&mut f, &t);
+    Ok(f)
+}
+
+pub fn correlations(t: &Table, o: CorrelationOptions) -> Result<Figure, Error> {
+    let xs = number_columns(&t)?;
+    let mut f = correlation_map(&xs, o)?;
+    tell_others(&mut f, &t);
+    Ok(f)
+}
+
+pub fn parallel_axes(t: &Table, o: ParallelOptions) -> Result<Figure, Error> {
+    let xs = number_columns(&t)?;
+    let mut f = parallel(&xs, o)?;
+    tell_others(&mut f, &t);
+    Ok(f)
+}
+
+pub fn parallel_axes_by(t: &Table, among: usize, o: ParallelOptions) -> Result<Figure, Error> {
+    let xs = number_columns(&t)?;
+    let l = levels_at(&t, among)?;
+    let mut f = parallel_by(&xs, &l, o)?;
+    tell_others(&mut f, &t);
+    Ok(f)
+}
+
+/// The missing cells of all columns, row by row.
+fn holes_of(t: &Table) -> Result<Holes, Error>
+    uses alloc
+{
+    let mut h = Holes { names: vec_new(), rows: t.rows, missing: vec_new() };
+    for j in 0..t.columns.len() {
+        push(&mut h.names, shown(&t.columns[j].name, LONGEST, RUN)?)?;
+    }
+    for i in 0..t.rows {
+        for j in 0..t.columns.len() {
+            let there = i < t.columns[j].valid.len() && t.columns[j].valid[i];
+            push(&mut h.missing, !there)?;
+        }
+    }
+    Ok(h)
+}
+
+pub fn missing_values(t: &Table, o: MissingOptions) -> Result<Figure, Error> {
+    let h = holes_of(&t)?;
+    missing_map(&h, o)
+}
+
+pub fn missing_pairs(t: &Table, o: MissingOptions) -> Result<Figure, Error> {
+    let h = holes_of(&t)?;
+    missing_together(&h, o)
+}
+
+pub fn ridge_lines(t: &Table, column: usize, among: usize, o: RidgeOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let x = number_at(&t, column)?;
+    let l = levels_at(&t, among)?;
+    ridges(&x, &l, o)
+}

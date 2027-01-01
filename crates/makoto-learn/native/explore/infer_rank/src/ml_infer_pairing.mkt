@@ -1,0 +1,124 @@
+use ml_infer::Alternative;
+use ml_real::{INFINITY, from_order_key, order_key};
+
+/// How many numbers there are.
+fn pairings(first: usize, second: usize, p: Pairing) -> u64 {
+    let n = first as% u64;
+    match p {
+        Pairing::Differences => n *% (second as% u64),
+        Pairing::Averages => if n % 2 == 0 { n / 2 *% (n +% 1) } else { (n +% 1) / 2 *% n },
+    }
+}
+
+fn average(x: f64, y: f64) -> f64 {
+    0.5 * x + 0.5 * y
+}
+
+/// How many differences are at most `v`. As `x` grows, fewer `y` are small enough.
+fn differences_up_to(xs: &[f64], ys: &[f64], v: f64) -> u64 {
+    let mut n: u64 = 0;
+    let mut j: usize = 0;
+    for i in 0..xs.len()
+        invariant j <= ys.len()
+    {
+        for _step in j..ys.len()
+            invariant j <= ys.len()
+        {
+            if j >= ys.len() || xs[i] - ys[j] <= v {
+                break;
+            }
+            j = j + 1;
+        }
+        n = n +% ((ys.len() -% j) as% u64);
+    }
+    n
+}
+
+/// How many averages are at most `v`.
+fn averages_up_to(xs: &[f64], v: f64) -> u64 {
+    let mut n: u64 = 0;
+    // The elements before `end` have a small enough average with element `i`.
+    let mut end = xs.len();
+    for i in 0..xs.len()
+        invariant end <= xs.len()
+    {
+        for _step in 0..xs.len()
+            invariant end <= xs.len()
+        {
+            if end == 0 || average(xs[i], xs[end - 1]) <= v {
+                break;
+            }
+            end = end - 1;
+        }
+        if end <= i {
+            break;
+        }
+        n = n +% ((end - i) as% u64);
+    }
+    n
+}
+
+fn up_to(xs: &[f64], ys: &[f64], p: Pairing, v: f64) -> u64 {
+    match p {
+        Pairing::Differences => differences_up_to(&xs, &ys, v),
+        Pairing::Averages => averages_up_to(&xs, v),
+    }
+}
+
+pub fn of_rank(xs: &[f64], ys: &[f64], p: Pairing, k: u64) -> f64 {
+    if xs.len() == 0 {
+        return 0.0;
+    }
+    let least = xs[0];
+    let most = xs[xs.len() - 1];
+    let (low, high) = match p {
+        Pairing::Averages => (least, most),
+        Pairing::Differences => {
+            if ys.len() == 0 {
+                return 0.0;
+            }
+            (least - ys[ys.len() - 1], most - ys[0])
+        }
+    };
+    let mut lo = order_key(low + 0.0);
+    let mut hi = order_key(high + 0.0);
+    for _step in 0..64u32 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% (((hi -% lo) as% u64) / 2) as% i64;
+        if up_to(&xs, &ys, p, from_order_key(mid)) > k {
+            hi = mid;
+        } else {
+            lo = mid +% 1;
+        }
+    }
+    from_order_key(lo) + 0.0
+}
+
+pub fn put_middle(r: &mut Test, xs: &[f64], ys: &[f64], p: Pairing, c: usize, o: Options) {
+    let all = pairings(xs.len(), ys.len(), p);
+    let upper = of_rank(&xs, &ys, p, all / 2);
+    r.estimate = upper;
+    if all % 2 == 0 && all > 0 {
+        r.estimate = average(of_rank(&xs, &ys, p, all / 2 -% 1), upper);
+    }
+    let k = c as% u64;
+    r.low = -INFINITY;
+    r.high = INFINITY;
+    if k == 0 || k > all {
+        return;
+    }
+    match o.alternative {
+        Alternative::Less => {}
+        _ => {
+            r.low = of_rank(&xs, &ys, p, k -% 1);
+        }
+    }
+    match o.alternative {
+        Alternative::Greater => {}
+        _ => {
+            r.high = of_rank(&xs, &ys, p, all -% k);
+        }
+    }
+}

@@ -1,0 +1,616 @@
+use learn_extrema_calibration::hit_probability;
+use learn_extrema_key::{above, as_number, number, oriented, same};
+use learn_extrema_heap::enqueue;
+use learn_extrema_neighbors::{Edge, alone, look, narrow, spent, start_stage};
+use learn_extrema_places::{holds, place};
+use learn_extrema_types::{lost, seed_or, validate_probability};
+use learn_extrema_uniform::{below, draw, rank_budget, reported_confidence, times};
+use learn_failure::{described, made, put, refuse};
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_sort::argsort;
+
+pub fn plan(direction: Direction, budget: usize, goal: Goal) -> Plan {
+    Plan {
+        direction: direction,
+        budget: budget,
+        goal: goal,
+        strategy: Strategy::Uniform,
+        seed: None,
+    }
+}
+
+fn bad(text: &[u8]) -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, &text)
+}
+
+/// The longest uniform prefix that a strategy allows. `None` for an empty one that was asked for.
+fn prefix(strategy: Strategy, cap: usize) -> Option<usize> {
+    match strategy {
+        Strategy::Uniform => Some(cap),
+        Strategy::Refined { uniform_budget } => {
+            if uniform_budget == 0 {
+                return None;
+            }
+            if uniform_budget < cap {
+                return Some(uniform_budget);
+            }
+            Some(cap)
+        }
+        Strategy::Stratified => Some(0),
+        Strategy::Sequential => Some(0),
+    }
+}
+
+/// The parts of a run that its goal decides.
+#[derive(Copy)]
+struct Aim {
+    cap: usize,
+    pilot: usize,
+    stop: StopReason,
+    claim: Claim,
+    threshold: Option<Key>,
+}
+
+/// The aim of a rank target: draw as often as the confidence needs, and claim what the draws give.
+fn ranked(
+    uniform: bool,
+    len: usize,
+    cap: usize,
+    pilot: usize,
+    fraction: f64,
+    confidence: f64,
+) -> Result<Aim, Failure>
+    uses alloc
+{
+    if pilot == 0 {
+        return Err(bad("rank targets require uniform or refined sampling"));
+    }
+    let required = rank_budget(len, fraction, confidence)?;
+    let draws: usize = if required < pilot { required } else { pilot };
+    let whole: usize = if uniform { draws } else { cap };
+    let stop: StopReason = if required == whole && required == draws {
+        StopReason::RankBudget
+    } else {
+        StopReason::BudgetReached
+    };
+    Ok(
+        Aim {
+            cap: whole,
+            pilot: draws,
+            stop: stop,
+            claim: Claim::Sampling {
+                fraction: fraction,
+                confidence: reported_confidence(len, fraction, draws),
+            },
+            threshold: None,
+        },
+    )
+}
+
+fn aim(plan: Plan, len: usize) -> Result<Aim, Failure>
+    uses alloc
+{
+    let cap: usize = if plan.budget < len { plan.budget } else { len };
+    if cap == 0 {
+        return Err(bad("series search needs a nonempty recording and a positive budget"));
+    }
+    let pilot: usize = match prefix(plan.strategy, cap) {
+        Some(n) => n,
+        None => {
+            return Err(bad("empty uniform prefix"));
+        }
+    };
+    let open = Aim {
+        cap: cap,
+        pilot: pilot,
+        stop: StopReason::BudgetReached,
+        claim: Claim::Empirical,
+        threshold: None,
+    };
+    match plan.goal {
+        Goal::Best => Ok(open),
+        Goal::Threshold(t) => match t {
+            None => Err(bad("invalid threshold")),
+            Some(key) => Ok(
+                Aim {
+                    cap: cap,
+                    pilot: pilot,
+                    stop: StopReason::BudgetReached,
+                    claim: Claim::Empirical,
+                    threshold: Some(oriented(plan.direction, key)),
+                },
+            ),
+        },
+        Goal::Rank { fraction, confidence } => {
+            let uniform: bool = plan.strategy == Strategy::Uniform;
+            ranked(uniform, len, cap, pilot, fraction, confidence)
+        }
+    }
+}
+
+pub fn begin(plan: Plan, len: usize) -> Result<Run, Failure> {
+    begin_with(plan, len, None, 1)
+}
+
+pub fn begin_with(plan: Plan, len: usize, limit: Option<Key>, stride: usize) -> Result<
+    Run,
+    Failure,
+> {
+    let a = aim(plan, len)?;
+    let fixed: bool = plan.strategy == Strategy::Sequential;
+    let state: u64 = if fixed { 0 } else { seed_or(plan.seed) };
+    let end: Option<Key> = match limit {
+        Some(key) => Some(oriented(plan.direction, key)),
+        None => None,
+    };
+    Ok(
+        Run {
+            direction: plan.direction,
+            strategy: plan.strategy,
+            len: len,
+            cap: a.cap,
+            pilot: a.pilot,
+            anchors: a.pilot,
+            times: times(len, state),
+            listed: vec_new(),
+            threshold: a.threshold,
+            limit: end,
+            stop: a.stop,
+            claim: a.claim,
+            seed: if fixed { None } else { Some(state) },
+            state: state,
+            refined: a.pilot != 0 && a.pilot < a.cap,
+            stride: stride,
+            neighbors: alone(),
+            best: 0,
+            score: Key { high: 0, low: 0 },
+            calls: 0,
+            current: None,
+            halted: false,
+        },
+    )
+}
+
+fn check_listed(listed: &[usize], len: usize, anchors: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if anchors > listed.len() {
+        return Err(bad("more uniform anchors than listed rows"));
+    }
+    // A repeated row cannot count as a second draw or establish exhaustion.
+    // Check the entire replacement before changing either field of the run.
+    for i in 0..listed.len() {
+        if listed[i] >= len {
+            return Err(bad("listed row outside the recording"));
+        }
+    }
+    let mut seen = learn_extrema_places::nowhere();
+    for i in 0..listed.len() {
+        let prior = place(&mut seen, listed[i], i, len)?;
+        if prior != None {
+            return Err(bad("listed rows must be distinct"));
+        }
+    }
+    Ok(())
+}
+
+pub fn follow(run: &mut Run, listed: Vec<usize>, anchors: usize) -> Result<(), Failure> {
+    // Sampling claims are only valid for genuinely uniform draws.
+    if anchors != run.pilot {
+        match run.claim {
+            Claim::Sampling { fraction, confidence } => {
+                return Err(bad("rank targets require a uniform prefix"));
+            }
+            _ => {}
+        }
+    }
+    if listed.len() != run.pilot || run.calls != 0 || run.current != None {
+        return Err(lost());
+    }
+    check_listed(&listed, run.len, anchors)?;
+    run.listed = listed;
+    run.anchors = anchors;
+    Ok(())
+}
+
+/// The start of a block when `len` rows are divided into `cap` blocks.
+fn edge(len: usize, cap: usize, j: usize) -> usize
+    requires cap > 0
+{
+    ((len as u128) * (j as u128) / (cap as u128)) as% usize
+}
+
+/// A uniform row of block `i`.
+fn stratum(len: usize, cap: usize, i: usize, state: &mut u64) -> Result<usize, Failure> {
+    if cap == 0 || i >= cap {
+        return Err(lost());
+    }
+    let start: usize = edge(len, cap, i);
+    let end: usize = edge(len, cap, i + 1);
+    if end <= start {
+        return Err(lost());
+    }
+    let offset: usize = below(end - start, &mut state);
+    Ok(start + offset)
+}
+
+pub fn local(run: &Run) -> bool {
+    run.refined
+        && run.calls >= run.pilot
+        && run.calls < run.cap
+        && !run.halted
+        && run.current == None
+}
+
+pub fn begin_row(run: &mut Run, row: usize) {
+    if local(&run) && row < run.len && !holds(&run.neighbors.seen, row) {
+        run.current = Some(row);
+    }
+}
+
+/// A row next to an earlier one, at the nominal strides.
+fn adjacent(n: &mut Neighbors, len: usize, remaining: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    for _ in 0..usize::MAX {
+        if n.stride <= 1 && n.pending.len() == 0 {
+            break;
+        }
+        if spent(&n, remaining) {
+            let finer: usize = if n.stride / 4 > 1 { n.stride / 4 } else { 1 };
+            narrow(&mut n, finer, remaining)?;
+        } else {
+            let row = look(&mut n, len)?;
+            if let Some(r) = row {
+                return Ok(r);
+            }
+        }
+    }
+    Err(lost())
+}
+
+/// The row of the prefix at position `i`.
+fn prepared(run: &mut Run, i: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    if i < run.listed.len() {
+        return Ok(run.listed[i]);
+    }
+    let row = draw(&mut run.times)?;
+    match row {
+        Some(r) => Ok(r),
+        None => Err(lost()),
+    }
+}
+
+fn choose(run: &mut Run) -> Result<usize, Failure>
+    uses alloc
+{
+    let i: usize = run.calls;
+    if run.strategy == Strategy::Sequential {
+        return Ok(i);
+    }
+    if run.strategy == Strategy::Stratified {
+        return stratum(run.len, run.cap, i, &mut run.state);
+    }
+    if i < run.pilot {
+        return prepared(&mut run, i);
+    }
+    if i >= run.cap {
+        return Err(lost());
+    }
+    adjacent(&mut run.neighbors, run.len, run.cap - i)
+}
+
+pub fn next(run: &mut Run) -> Result<Option<usize>, Failure> {
+    if let Some(row) = run.current {
+        return Ok(Some(row));
+    }
+    if run.halted || run.calls >= run.cap {
+        return Ok(None);
+    }
+    let row = choose(&mut run)?;
+    run.current = Some(row);
+    Ok(Some(row))
+}
+
+fn invalid(index: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("invalid value at row ");
+    b.uint(index as u64);
+    described(Error::Domain, b)
+}
+
+/// Record a measured row, whose neighbors can be read later.
+fn note(n: &mut Neighbors, row: usize, score: Key) -> Result<(), Failure>
+    uses alloc
+{
+    let before = place(&mut n.seen, row, 0, usize::MAX)?;
+    let order: usize = n.seen.count;
+    enqueue(&mut n.pending, Edge { score: score, order: order, row: row })
+}
+
+/// Keep the best row. The result says whether this one is it.
+fn rate(run: &mut Run, row: usize, score: Key) -> bool {
+    let better: bool = run.calls == 0 || above(score, run.score);
+    if better {
+        run.best = row;
+        run.score = score;
+    }
+    run.calls = run.calls +% 1;
+    better
+}
+
+/// Why the search ends with this score, if it does before its budget.
+fn verdict(run: &Run, score: Key) -> Option<StopReason> {
+    if let Some(l) = run.limit {
+        if same(score, l) {
+            return Some(StopReason::PhysicalLimit);
+        }
+    }
+    if run.calls == run.len {
+        return Some(StopReason::Exhausted);
+    }
+    if let Some(t) = run.threshold {
+        if !above(t, score) {
+            return Some(StopReason::ThresholdReached);
+        }
+    }
+    None
+}
+
+pub fn tell(run: &mut Run, key: Option<Key>) -> Result<bool, Failure> {
+    let row: usize = match run.current {
+        Some(r) => r,
+        None => {
+            return Err(lost());
+        }
+    };
+    let score: Key = match key {
+        Some(k) => oriented(run.direction, k),
+        None => {
+            return Err(invalid(row));
+        }
+    };
+    run.current = None;
+    let better: bool = rate(&mut run, row, score);
+    if let Some(stop) = verdict(&run, score) {
+        run.stop = stop;
+        run.halted = true;
+        return Ok(better);
+    }
+    if run.refined {
+        if run.calls == run.pilot && run.calls <= run.cap {
+            start_stage(&mut run.neighbors, run.stride, run.cap - run.calls);
+        }
+        note(&mut run.neighbors, row, score)?;
+    }
+    Ok(better)
+}
+
+pub fn finish(run: &Run) -> Result<Found, Failure> {
+    if run.calls == 0 {
+        return Err(lost());
+    }
+    let certain: bool = run.stop == StopReason::PhysicalLimit || run.stop == StopReason::Exhausted;
+    let hit: Option<bool> = match run.threshold {
+        Some(t) => Some(!above(t, run.score)),
+        None => None,
+    };
+    let uniform: usize = if run.calls < run.anchors { run.calls } else { run.anchors };
+    let unfinished = uniform < run.anchors;
+    let claim = if certain {
+        Claim::Deterministic { gap: 0 }
+    } else if unfinished {
+        match run.claim {
+            Claim::Sampling { fraction, confidence } => Claim::Sampling {
+                fraction: fraction,
+                confidence: reported_confidence(run.len, fraction, uniform),
+            },
+            _ => run.claim,
+        }
+    } else {
+        run.claim
+    };
+    let reason = if unfinished && run.stop == StopReason::RankBudget {
+        StopReason::BudgetReached
+    } else {
+        run.stop
+    };
+    Ok(
+        Found {
+            index: run.best,
+            key: oriented(run.direction, run.score),
+            calls: run.calls,
+            uniform_calls: uniform,
+            stop: reason,
+            threshold_hit: hit,
+            claim: claim,
+            seed: run.seed,
+        },
+    )
+}
+
+pub fn complete<T: Rows>(run: &mut Run, rows: &mut T) -> Result<Found, Failure> {
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                let key = rows.read(r)?;
+                let better = tell(&mut run, key)?;
+            }
+        }
+    }
+    finish(&run)
+}
+
+pub fn search<T: Rows>(plan: Plan, len: usize, rows: &mut T) -> Result<Found, Failure> {
+    let mut run = begin(plan, len)?;
+    complete(&mut run, &mut rows)
+}
+
+pub fn search_numbers(plan: Plan, values: &[f64]) -> Result<Found, Failure> {
+    let mut run = begin(plan, values.len())?;
+    complete_numbers(&mut run, &values)
+}
+
+pub fn complete_numbers(run: &mut Run, values: &[f64]) -> Result<Found, Failure> {
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                if r >= values.len() {
+                    return Err(lost());
+                }
+                let better = tell(&mut run, number(values[r]))?;
+            }
+        }
+    }
+    finish(&run)
+}
+
+pub fn search_keys(plan: Plan, keys: &[Key]) -> Result<Found, Failure> {
+    let mut run = begin(plan, keys.len())?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                if r >= keys.len() {
+                    return Err(lost());
+                }
+                let better = tell(&mut run, Some(keys[r]))?;
+            }
+        }
+    }
+    finish(&run)
+}
+
+/// The fewest qualifying positions among `n` that suffice. Ties at the selected order statistic
+/// may supply additional hits.
+fn fewest(n: usize, budget: usize, probability: f64) -> usize
+    requires n > 0
+    ensures 1 <= result && result <= n
+{
+    let mut lo: usize = 1;
+    let mut hi: usize = n;
+    while lo < hi
+        invariant 1 <= lo && lo <= hi && hi <= n
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if hit_probability(n, mid, budget) >= probability {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+fn lows(keys: &[Key], out: &mut [u128])
+    requires out.len() == keys.len()
+{
+    for i in 0..keys.len() {
+        out[i] = keys[i].low;
+    }
+}
+
+fn highs(keys: &[Key], order: &[usize], out: &mut [u128]) {
+    for i in 0..order.len() {
+        if i < out.len() && order[i] < keys.len() {
+            out[i] = keys[order[i]].high;
+        }
+    }
+}
+
+/// The position of the key with rank `index` in increasing order.
+fn ranked_key(keys: &[Key], index: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    let mut column = made(keys.len(), 0u128)?;
+    lows(&keys, &mut column);
+    let first = match argsort(&column) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(learn_failure::plain(e));
+        }
+    };
+    highs(&keys, &first, &mut column);
+    let second = match argsort(&column) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(learn_failure::plain(e));
+        }
+    };
+    if index >= second.len() {
+        return Err(lost());
+    }
+    let at: usize = second[index];
+    if at >= first.len() {
+        return Err(lost());
+    }
+    Ok(first[at])
+}
+
+fn cutoff(direction: Direction, n: usize, budget: usize, probability: f64) -> Result<usize, Failure>
+    uses alloc
+{
+    validate_probability(probability)?;
+    if n == 0 || budget == 0 {
+        return Err(bad("threshold fitting needs training values and a positive budget"));
+    }
+    let few: usize = fewest(n, budget, probability);
+    match direction {
+        Direction::Max => Ok(n - few),
+        Direction::Min => Ok(few - 1),
+    }
+}
+
+pub fn fit_threshold(
+    direction: Direction,
+    training: &[Key],
+    budget: usize,
+    probability: f64,
+) -> Result<usize, Failure> {
+    let index = cutoff(direction, training.len(), budget, probability)?;
+    ranked_key(&training, index)
+}
+
+pub fn fit_number(
+    direction: Direction,
+    training: &[f64],
+    budget: usize,
+    probability: f64,
+) -> Result<f64, Failure> {
+    let index = cutoff(direction, training.len(), budget, probability)?;
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0..training.len() {
+        match number(training[i]) {
+            Some(k) => {
+                put(&mut keys, k)?;
+            }
+            None => {
+                return Err(bad("invalid training value"));
+            }
+        }
+    }
+    let at = ranked_key(&keys, index)?;
+    if at >= training.len() {
+        return Err(lost());
+    }
+    Ok(training[at])
+}

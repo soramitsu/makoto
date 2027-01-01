@@ -1,0 +1,304 @@
+; A single query triple indexes the parser witness, the name lookup,
+; the check in a prior table and the judgment in the final table.
+; In particular the code being proved is globals(id), before erasure.
+(def PjrTyped (-> KsTable MjNames MjMap KsTable MjQueries MjQueries)
+  (fn base KsTable E MjNames globals MjMap T KsTable located MjQueries
+      name MsWord id MsWord a KT
+    (And (located name id a)
+      (And (And (MjOrigin E name id) (MjPrior base (globals id) a))
+           (KxJudgment (KsLookup T) (globals id) a)))))
+(def PjrChecked (-> MjNames MjQueries MjQueries Prop)
+  (fn E MjNames Q MjQueries answers MjQueries
+    (And (MjNonempty Q) (And (MjUnique E) (MjAll Q answers)))))
+(thm PjrTyping
+  (-> BiInj BiSep (Pi base KsTable imported KsTable E MjNames globals MjMap
+      T KsTable Q MjQueries located MjQueries
+    (-> (MmSequence base imported) (MaSuffix imported E globals T Q) (MjAll Q located)
+        (PjrChecked E Q (PjrTyped base E globals T located)))))
+  (fn inj BiInj sep BiSep base KsTable imported KsTable E MjNames globals MjMap
+      T KsTable Q MjQueries located MjQueries prefix (MmSequence base imported)
+      suffix (MaSuffix imported E globals T Q) seen (MjAll Q located)
+    (let J (PjrTyped base E globals T located)
+    (let run (MaCompose inj sep base imported E globals T Q prefix suffix)
+      (MjNonvacuous base E globals T Q run (PjrChecked E Q J)
+        (fn unique (MjUnique E) some (MjNonempty Q)
+          (pair (MjNonempty Q) (And (MjUnique E) (MjAll Q J)) some
+            (pair (MjUnique E) (MjAll Q J) unique
+              (fn name MsWord id MsWord a KT q (Q name id a)
+                (let D (KsLookup T) (let x (globals id)
+                (let origin (And (MjOrigin E name id) (MjPrior base x a))
+                (let typed (KxJudgment D x a)
+                (let prop (KxHas D KNil a (KSort UvZero))
+                (let sealed (KxHas D KNil (KsLiteral VEmpty) a)
+                  (KtRequested inj sep imported E globals T Q suffix name id a q (J name id a)
+                    (fn body (KxHas D KNil x a) rest (And prop sealed)
+                      (pair (located name id a) (And origin typed) (seen name id a q)
+                        (pair origin typed (MjProvenance base E globals T Q run name id a q)
+                          (pair prop (KxHas D KNil x a) (left prop sealed rest) body))))))))))))))))))))
+
+; This part is independent of any set-theoretic assumptions.
+(thm PjrSource
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI F PjReader A PaLeaf
+      encode (-> MdName MsWord) base KsTable imported KsTable E MjNames globals MjMap
+      T KsTable Q MjQueries
+    (-> (MmSequence base imported) (PjImplements F A globals)
+        (PjSuffix s len l r F encode imported E globals T Q)
+        (PjrChecked E Q (PjrTyped base E globals T (PjLocated s (BiS r) len A encode))))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI F PjReader A PaLeaf
+      encode (-> MdName MsWord) base KsTable imported KsTable E MjNames globals MjMap
+      T KsTable Q MjQueries prefix (MmSequence base imported) impl (PjImplements F A globals)
+      run (PjSuffix s len l r F encode imported E globals T Q)
+    (let located (PjLocated s (BiS r) len A encode)
+      (PjOrigin inj sep s len l r F A encode imported E globals T Q impl run
+        (PjrChecked E Q (PjrTyped base E globals T located))
+        (PjrTyping inj sep base imported E globals T Q located prefix)))))
+
+(def PjrClaim (-> KH KsTable MjNames MjMap KsTable MjQueries MjQueries)
+  (fn h KH base KsTable E MjNames globals MjMap T KsTable located MjQueries
+      name MsWord id MsWord a KT
+    (And (PjrTyped base E globals T located name id a) (MtClaim h (globals id) a))))
+(def PjrClosed (-> KH KsTable MjNames MjMap KsTable MjQueries MjQueries Prop)
+  (fn h KH base KsTable E MjNames globals MjMap T KsTable Q MjQueries located MjQueries
+    (PjrChecked E Q (PjrClaim h base E globals T located))))
+(thm PjrInterpret
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH base KsTable E MjNames globals MjMap
+      T KsTable Q MjQueries located MjQueries
+    (-> (KHierarchy h) (MrValid h T) (PjrChecked E Q (PjrTyped base E globals T located))
+        (PjrClosed h base E globals T Q located))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH base KsTable E MjNames globals MjMap
+      T KsTable Q MjQueries located MjQueries rank (KHierarchy h) valid (MrValid h T)
+      checked (PjrChecked E Q (PjrTyped base E globals T located))
+    (let J (PjrTyped base E globals T located) (let M (PjrClaim h base E globals T located)
+    (let G (PjrChecked E Q M)
+      (checked G (fn some (MjNonempty Q) rest (And (MjUnique E) (MjAll Q J))
+        (rest G (fn unique (MjUnique E) all (MjAll Q J)
+          (pair (MjNonempty Q) (And (MjUnique E) (MjAll Q M)) some
+            (pair (MjUnique E) (MjAll Q M) unique
+              (fn name MsWord id MsWord a KT q (Q name id a)
+                (let ok (all name id a q) (let x (globals id)
+                (let origin (And (MjOrigin E name id) (MjPrior base x a))
+                (let typed (KxJudgment (KsLookup T) x a)
+                  (pair (J name id a) (MtClaim h x a) ok
+                    (KxInterpret th inj sep keys h T x a rank valid
+                      (right origin typed
+                        (right (located name id a) (And origin typed) ok))))))))))))))))))))
+
+; Replay from the imported table to derive validity at T. Keep the
+; entire prefix from base in PjrTyped so the earlier check is visible.
+(thm PjrResult
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH s ByteStream len BiI l BiI r BiI
+      F PjReader A PaLeaf encode (-> MdName MsWord) base KsTable imported KsTable
+      E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (KHierarchy h) (MaResult h base imported) (PjImplements F A globals)
+        (PjSuffix s len l r F encode imported E globals T Q)
+        (PjrClosed h base E globals T Q (PjLocated s (BiS r) len A encode)))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH s ByteStream len BiI l BiI r BiI
+      F PjReader A PaLeaf encode (-> MdName MsWord) base KsTable imported KsTable
+      E MjNames globals MjMap T KsTable Q MjQueries
+      rank (KHierarchy h) prev (MaResult h base imported) impl (PjImplements F A globals)
+      run (PjSuffix s len l r F encode imported E globals T Q)
+    (let located (PjLocated s (BiS r) len A encode)
+    (let G (PjrClosed h base E globals T Q located)
+    (let proof (And (MrAll h imported) (Pi x KT (Not (MrRun (KsLookup imported) KNil x KAbsurd))))
+      (prev G (fn prefix (MmSequence base imported) rest (And (MrValid h imported) proof)
+        (PjOrigin inj sep s len l r F A encode imported E globals T Q impl run G
+          (fn suffix (MaSuffix imported E globals T Q) seen (MjAll Q located)
+            (let post (MaCompose inj sep imported imported E globals T Q (KtEmpty imported) suffix)
+              (MjReplay imported E globals T Q post G
+                (fn unique (MjUnique E) chain (MmSequence imported T) some (MjNonempty Q)
+                    all (MjAll Q (MjAnswer imported E globals T))
+                  (PjrInterpret th inj sep keys h base E globals T Q located rank
+                    (MmPublish th inj sep keys h rank imported T
+                      (left (MrValid h imported) proof rest) chain)
+                    (PjrTyping inj sep base imported E globals T Q located prefix suffix seen))))))))))))))
+
+(thm PjrJoint
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH s ByteStream len BiI l BiI r BiI F PjReader A PaLeaf encode (-> MdName MsWord)
+        imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h)) (MmSequence (MbJoint (KsType h)) imported)
+          (PjImplements F A globals) (PjSuffix s len l r F encode imported E globals T Q)
+          (PjrClosed h (MbJoint (KsType h)) E globals T Q (PjLocated s (BiS r) len A encode)))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH s ByteStream len BiI l BiI r BiI F PjReader A PaLeaf encode (-> MdName MsWord)
+      imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h)) prefix (MmSequence (MbJoint (KsType h)) imported)
+    (let base (MbJoint (KsType h))
+      (PjrResult th inj sep keys h s len l r F A encode base imported E globals T Q rank
+        (MaFinish th inj sep keys h base imported rank (MbJointValid th inf choice h rank big) prefix)))))
+
+; If the traversal starts with just the joint bootstrap table,
+; the declaration loop itself supplies the entire sequence.
+(thm PjrLoop
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH tag MaTag value MaTerms ty MaTerms n BiI s ByteStream len BiI l BiI r BiI
+        F PjReader A PaLeaf encode (-> MdName MsWord) imported KsTable
+        E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (MaLoop tag value ty (MbJoint (KsType h)) n imported)
+          (PjImplements F A globals) (PjSuffix s len l r F encode imported E globals T Q)
+          (PjrClosed h (MbJoint (KsType h)) E globals T Q (PjLocated s (BiS r) len A encode)))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH tag MaTag value MaTerms ty MaTerms n BiI s ByteStream len BiI l BiI r BiI
+      F PjReader A PaLeaf encode (-> MdName MsWord) imported KsTable
+      E MjNames globals MjMap T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h))
+      loop (MaLoop tag value ty (MbJoint (KsType h)) n imported)
+    (PjrJoint th inf choice inj sep keys h s len l r F A encode imported E globals T Q rank big
+      (MaSequence tag value ty (MbJoint (KsType h)) n imported loop))))
+
+; The full archive starts with MaBase, which can additionally contain
+; primitive and inductive rows. Their obligations must be discharged
+; before using MaSound. Retain the declaration judgments at T as well.
+(thm PjrArchive
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+        ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+        s ByteStream len BiI l BiI r BiI F PjReader A PaLeaf encode (-> MdName MsWord)
+        imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                      (MaBase h prim rows blocks) n imported)
+          (PjImplements F A globals) (PjSuffix s len l r F encode imported E globals T Q)
+          (And (KtResult tag value ty (MaBase h prim rows blocks) n globals T Q)
+               (PjrClosed h (MaBase h prim rows blocks) E globals T Q
+                          (PjLocated s (BiS r) len A encode))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+      s ByteStream len BiI l BiI r BiI F PjReader A PaLeaf encode (-> MdName MsWord)
+      imported KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                           (MaBase h prim rows blocks) n imported)
+      impl (PjImplements F A globals) run (PjSuffix s len l r F encode imported E globals T Q)
+    (let base (MaBase h prim rows blocks) (let located (PjLocated s (BiS r) len A encode)
+    (let suffix (left (MaSuffix imported E globals T Q) (MjAll Q located)
+      (PjOrigin inj sep s len l r F A encode imported E globals T Q impl run))
+      (pair (KtResult tag value ty base n globals T Q) (PjrClosed h base E globals T Q located)
+        (KtAccepted inj sep init boundary zero nine ordinary special blocks tag value ty
+          base n imported E globals T Q accepted suffix)
+        (PjrResult th inj sep keys h s len l r F A encode base imported E globals T Q rank
+          (MaSound th inf choice inj sep keys h prim rows init boundary zero nine ordinary special
+            blocks tag value ty n imported rank big primitive plain extra accepted)
+          impl run)))))))
+
+; Eliminate the final record down to a concrete name slice and parsed
+; type in the request segment. The same type a occurs in both claims.
+(thm PjrReadback
+  (-> BiInj BiSep (Pi h KH s ByteStream low BiI z BiI A PaLeaf encode (-> MdName MsWord)
+      base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (PjrClosed h base E globals T Q (PjLocated s low z A encode))
+      (Pi name MsWord id MsWord a KT (-> (Q name id a)
+        (Pi g Prop (-> (Pi n MdName u BiI b BiI c BiI e BiI v BiI
+          (-> (McWordEq (encode n) name) (Not (PkJointBuiltin n))
+              (BiLe low u) (BiLt u b) (BiLt b c) (BnSlice s b c n) (BiLt c e)
+              (PqParsed s z A c e a) (BlAccept s z e BlClose v) (BiLt e v) (BiLe v z)
+              (MjOrigin E name id) (MjPrior base (globals id) a)
+              (KxJudgment (KsLookup T) (globals id) a) (MtClaim h (globals id) a) g)) g)))))))
+  (fn inj BiInj sep BiSep h KH s ByteStream low BiI z BiI A PaLeaf encode (-> MdName MsWord)
+      base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+      result (PjrClosed h base E globals T Q (PjLocated s low z A encode))
+      name MsWord id MsWord a KT q (Q name id a)
+      g Prop give (Pi n MdName u BiI b BiI c BiI e BiI v BiI
+          (-> (McWordEq (encode n) name) (Not (PkJointBuiltin n))
+              (BiLe low u) (BiLt u b) (BiLt b c) (BnSlice s b c n) (BiLt c e)
+              (PqParsed s z A c e a) (BlAccept s z e BlClose v) (BiLt e v) (BiLe v z)
+              (MjOrigin E name id) (MjPrior base (globals id) a)
+              (KxJudgment (KsLookup T) (globals id) a) (MtClaim h (globals id) a) g))
+    (let L (PjLocated s low z A encode) (let M (PjrClaim h base E globals T L)
+    (let J (PjrTyped base E globals T L) (let x (globals id)
+    (let trace (And (MjOrigin E name id) (MjPrior base x a))
+    (let judgment (KxJudgment (KsLookup T) x a)
+      (result g (fn some (MjNonempty Q) rest (And (MjUnique E) (MjAll Q M))
+        ((right (MjUnique E) (MjAll Q M) rest) name id a q g
+          (fn proof (J name id a) meaning (MtClaim h x a)
+            (proof g (fn place (L name id a) verified (And trace judgment)
+              (place g (fn n MdName eq (McWordEq (encode n) name) free (Not (PkJointBuiltin n))
+                  here (PqPlace s low z A n a)
+                (here g (fn u BiI b BiI c BiI e BiI v BiI
+                    first (BiLe low u) head (PqHeader s z u b c n) ub (BiLt u b) bc (BiLt b c)
+                    ce (BiLt c e) parsed (PqParsed s z A c e a) close (BlAccept s z e BlClose v)
+                    ev (BiLt e v) last (BiLe v z)
+                  (let bounds (And (BiLt b c) (BnSlice s b c n))
+                  (let span (PqName inj sep s z u b c n head)
+                  (let slice (right (BiLt b c) (BnSlice s b c n) (right (BiLt u b) bounds span))
+                    (verified g (fn before trace typed judgment
+                      (before g (fn origin (MjOrigin E name id) prior (MjPrior base x a)
+                        (give n u b c e v eq free first ub bc slice ce parsed close ev last
+                              origin prior typed meaning))))))))))))))))))))))))))
+
+(thm PjrNoFalse
+  (-> VTheory (Pi h KH base KsTable E MjNames globals MjMap T KsTable Q MjQueries located MjQueries
+    (-> (KHierarchy h) (PjrClosed h base E globals T Q located)
+        (Pi name MsWord id MsWord (Not (Q name id KAbsurd))))))
+  (fn th VTheory h KH base KsTable E MjNames globals MjMap T KsTable Q MjQueries located MjQueries
+      rank (KHierarchy h) result (PjrClosed h base E globals T Q located)
+      name MsWord id MsWord q (Q name id KAbsurd)
+    (let M (PjrClaim h base E globals T located) (let x (globals id)
+    (let J (PjrTyped base E globals T located)
+      (result False (fn some (MjNonempty Q) rest (And (MjUnique E) (MjAll Q M))
+        ((right (MjUnique E) (MjAll Q M) rest) name id KAbsurd q False
+          (fn checked (J name id KAbsurd) meaning (MtClaim h x KAbsurd)
+            (let body (KsMember h x KAbsurd) (let erased (KsMember h (KsLiteral VEmpty) KAbsurd)
+              (KAbsurdEmpty th (KDen h) (KStack h) h rank (KBuildModel th h) VEmpty VEmpty
+                (right body erased
+                  (right (KsMember h KAbsurd (KSort UvZero)) (And body erased) meaning)
+                  VEmpty (VRefl VEmpty))))))))))))))
+
+(thm PwArchive
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+        ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+        d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+        sorts RwAddr pool ByteStream ext PaRead paths PkGlobals
+        s ByteStream len BiI l BiI r BiI encode (-> MdName MsWord)
+        imported KsTable E MjNames T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                      (MaBase h prim rows blocks) n imported)
+          (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+          (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+          (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+          (PzDictionary key word sorts PkJointFixed PkSortCodes)
+          (PaLeafOk d ext (PkUnbound paths)) (PvPoolCode key word pool)
+          (PjSuffix s len l r (PwGraph d m key word N sorts pool ext)
+                    encode imported E (PzGlobalMap key word) T Q)
+          (And (KtResult tag value ty (MaBase h prim rows blocks) n (PzGlobalMap key word) T Q)
+               (PjrClosed h (MaBase h prim rows blocks) E (PzGlobalMap key word) T Q
+                 (PjLocated s (BiS r) len
+                   (PkJointLeaf paths PdNumber (PzGlobals N (PzGlobalMap key word))) encode))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+      d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream ext PaRead paths PkGlobals
+      s ByteStream len BiI l BiI r BiI encode (-> MdName MsWord)
+      imported KsTable E MjNames T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                           (MaBase h prim rows blocks) n imported)
+      pi (PnCode key (word MaFour) KPi) lam (PnCode key (word MaFive) KLam)
+      local (PnCode key (word PnLet) KLet) app (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PaLeafOk d ext (PkUnbound paths)) codes (PvPoolCode key word pool)
+    (let globals (PzGlobalMap key word)
+      (PjrArchive th inf choice inj sep keys h prim rows init boundary zero nine ordinary special
+        blocks tag value ty n s len l r (PwGraph d m key word N sorts pool ext)
+        (PkJointLeaf paths PdNumber (PzGlobals N globals)) encode imported E globals T Q
+        rank big primitive plain extra accepted
+        (PwGraphOk inj sep keys d m key word N sorts pool ext paths
+          pi lam local app indices inert dictionary path codes)))))

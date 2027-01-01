@@ -1,10 +1,11 @@
 # Learning from sequences and graphs
 
 This package contains three pairs of public functions. Each `preview` starts
-by calling the teacher. Kamotsu learns an integer implementation from the
-teacher's outputs, checks it against the sealed specification, and writes
-a new package. See the [learning guide](../../docs/learn.md) for limits and
-the selection protocol.
+by calling the teacher. The learner fits an integer implementation to the
+teacher's outputs, checks the result and writes a new package. All three
+can be fitted with the self-hosted tools. You can also
+[inspect sequence and graph features and check the generated loops](../../docs/learn.md#inspect-sequence-and-graph-features-in-makoto)
+independently.
 
 The [order-sensitive fold benchmark](../../docs/learn-ordered-trees.md#sequences)
 uses [temporary teachers](ordered.py) to learn adjacent comparisons and
@@ -24,36 +25,41 @@ specifies the maximum.
 
 ## Fit all three functions
 
-Start in the repository root with [the native tools](../../README.md#build-from-source)
-and Clang installed.
+Start in the repository root with the [self-hosted tools](../../toolchain/README.md)
+and a C11 compiler. For channels, the learner fits 1,024 of the 16,777,216
+inputs and runs the result and the original on all of them.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-k="$CARGO_TARGET_DIR/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
+sh toolchain/learn/general/learn.sh examples/learn-shapes \
+  --item channels::brightest --as channels::preview \
+  --samples 1024 --compare --out "$out/channels"
+cat "$out/channels/src/channels.mkt" "$out/channels/learn.json"
+```
 
-"$k" --package examples/learn-shapes learn \
+Each of the next two fits uses 16 observations. The interpreter replays
+the original arguments against both functions and runs the package tests
+and examples. Static selection uses the cost model. These checks provide
+no native timing or proof of agreement on other inputs.
+
+```sh
+sh toolchain/learn/general/learn.sh "$out/channels" \
   --item samples::energy --as samples::preview --max-error 0 \
   --inputs examples/learn-shapes/sequences.json --architecture affine \
   --out "$out/samples"
 
-"$k" --package "$out/samples" learn \
+sh toolchain/learn/general/learn.sh "$out/samples" \
   --item network::influence --as network::preview --max-error 0 \
   --inputs examples/learn-shapes/graphs.json --architecture affine \
-  --out "$out/network"
+  --out "$out/all"
 
-"$k" --package "$out/network" learn \
-  --item channels::brightest --as channels::preview --max-error 0 \
-  --samples 1024 --architecture auto --selection native --out "$out/all"
-
-"$k" --package "$out/all" test --native
-cat "$out/all/src/channels.mkt" "$out/all/learn.json"
+cat "$out/all/src/network.mkt" "$out/all/learn.json"
 ```
 
 Use `--samples 128` in place of either file to generate variable-size
-training arguments. To search only networks with two to four hidden layers,
-pass `--architecture deep`. The report lists each layer's weights and bias.
+training arguments. To search only networks with two to four hidden layers
+for the channels, pass `--architecture deep`. The report lists each layer's weights and bias.
 Generated inference uses ordinary Makoto arithmetic and branches.
 
 ## Read a graph input
@@ -73,6 +79,9 @@ see [linked histories](../learn-recursive/README.md),
 [binary trees](../learn-tree/README.md) and [recursive folds](../learn-fold/README.md).
 
 ## Check native selection
+
+This separate benchmark needs the legacy tools and Clang. Set `k` to the
+path of an existing native Kamotsu executable.
 
 ```sh
 examples/learn-shapes/benchmark.sh \

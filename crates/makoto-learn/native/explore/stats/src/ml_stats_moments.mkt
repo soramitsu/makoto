@@ -1,0 +1,323 @@
+use ml_real::{is_finite, ldexp, pair_ldexp, power_of_two};
+use ml_stats::{Extent, extent, noted, present};
+use ml_stats_sums::{ZERO, collect, deviation, difference, larger, number, plain, settled, unit};
+use ml_sum::{accumulate, pair_add, pair_div, pair_mul, pair_sqrt, two_product};
+
+/// `p * 2^n` where neither part leaves the normal range, or the value does not matter.
+fn scaled(p: Pair, n: i32) -> Pair {
+    if n == 0 {
+        return p;
+    }
+    Pair { hi: ldexp(p.hi, n), lo: ldexp(p.lo, n) }
+}
+
+fn unit_of(e: Extent) -> i32 {
+    unit(larger(e.low, e.high))
+}
+
+/// The compensated sum of `factor * x` as a pair whose first part is the rounded sum.
+fn sum_scaled(xs: &[f64], factor: f64) -> Pair {
+    let mut s = ZERO;
+    for i in 0..xs.len() {
+        accumulate(&mut s, factor * xs[i]);
+    }
+    settled(s)
+}
+
+pub fn centre(xs: &[f64]) -> Result<Centre, Error> {
+    let e = extent(&xs)?;
+    let k = unit_of(e);
+    let factor = power_of_two(0 -% k);
+    let mut mean = plain(e.low * factor);
+    if e.low < e.high {
+        mean = pair_div(sum_scaled(&xs, factor), number(xs.len()));
+    }
+    Ok(Centre { mean: mean, exponent: k, low: e.low, high: e.high })
+}
+
+/// The sum of the squared deviations.
+fn squares(xs: &[f64], factor: f64, c: Pair) -> Pair {
+    let mut s = ZERO;
+    for i in 0..xs.len() {
+        let d = deviation(factor * xs[i], c);
+        collect(&mut s, pair_mul(d, d));
+    }
+    settled(s)
+}
+
+pub fn no_moments() -> Moments {
+    Moments {
+        used: 0,
+        missing: 0,
+        low: 0.0,
+        high: 0.0,
+        exponent: 0,
+        mean: ZERO,
+        second: ZERO,
+        third: ZERO,
+        fourth: ZERO,
+    }
+}
+
+/// The summary with zeros for the sums.
+fn begun(n: usize, c: Centre) -> Moments {
+    let mut m = no_moments();
+    m.used = n;
+    m.low = c.low;
+    m.high = c.high;
+    m.exponent = c.exponent;
+    m.mean = c.mean;
+    m
+}
+
+/// The summary with the mean and the second sum only.
+fn spread(xs: &[f64]) -> Result<Moments, Error> {
+    let c = centre(&xs)?;
+    let mut m = begun(xs.len(), c);
+    if c.low < c.high {
+        m.second = squares(&xs, power_of_two(0 -% c.exponent), c.mean);
+    }
+    Ok(m)
+}
+
+pub fn moments(xs: &[f64]) -> Result<Moments, Error> {
+    let c = centre(&xs)?;
+    let mut m = begun(xs.len(), c);
+    if c.low == c.high {
+        return Ok(m);
+    }
+    let factor = power_of_two(0 -% c.exponent);
+    let mut second = ZERO;
+    let mut third = ZERO;
+    let mut fourth = ZERO;
+    for i in 0..xs.len() {
+        let d = deviation(factor * xs[i], c.mean);
+        let q = pair_mul(d, d);
+        collect(&mut second, q);
+        collect(&mut third, pair_mul(q, d));
+        collect(&mut fourth, pair_mul(q, q));
+    }
+    m.second = settled(second);
+    m.third = settled(third);
+    m.fourth = settled(fourth);
+    Ok(m)
+}
+
+pub fn moments_present(xs: &[f64]) -> Result<Moments, Error> {
+    let p = present(&xs)?;
+    let mut m = moments(&p.values)?;
+    m.missing = p.missing;
+    Ok(m)
+}
+
+/// The same summary in units of `2^k`.
+fn rescaled(m: Moments, k: i32) -> Moments {
+    if m.exponent == k {
+        return m;
+    }
+    let by_one: i32 = m.exponent -% k;
+    let mut r = m;
+    r.exponent = k;
+    r.mean = scaled(m.mean, by_one);
+    r.second = scaled(m.second, 2 *% by_one);
+    r.third = scaled(m.third, 3 *% by_one);
+    r.fourth = scaled(m.fourth, 4 *% by_one);
+    r
+}
+
+pub fn merged(a: Moments, b: Moments) -> Moments {
+    let missing = a.missing +% b.missing;
+    if a.used == 0 || b.used == 0 {
+        let mut m = if a.used == 0 { b } else { a };
+        m.missing = missing;
+        return m;
+    }
+    let e = Extent {
+        low: if b.low < a.low { b.low } else { a.low },
+        high: if b.high > a.high { b.high } else { a.high },
+    };
+    let k = unit_of(e);
+    let p = rescaled(a, k);
+    let q = rescaled(b, k);
+    let used = a.used +% b.used;
+    let n = number(used);
+    // The shares of the two parts and the difference of their means.
+    let f = pair_div(number(a.used), n);
+    let g = pair_div(number(b.used), n);
+    let d = difference(q.mean, p.mean);
+    let d2 = pair_mul(d, d);
+    let fg = pair_mul(f, g);
+    // n f g, the weight of the difference in the second sum.
+    let w = pair_mul(number(a.used), g);
+    let moved = pair_mul(d2, w);
+    let across = difference(pair_mul(f, q.second), pair_mul(g, p.second));
+    let third = pair_add(
+        pair_mul(pair_mul(moved, d), difference(f, g)),
+        pair_mul(pair_mul(plain(3.0), d), across),
+    );
+    let f2 = pair_mul(f, f);
+    let g2 = pair_mul(g, g);
+    let inner = pair_add(pair_mul(f2, q.second), pair_mul(g2, p.second));
+    let skew = difference(pair_mul(f, q.third), pair_mul(g, p.third));
+    let fourth = pair_add(
+        pair_mul(pair_mul(moved, d2), difference(pair_add(f2, g2), fg)),
+        pair_add(
+            pair_mul(pair_mul(plain(6.0), d2), inner),
+            pair_mul(pair_mul(plain(4.0), d), skew),
+        ),
+    );
+    Moments {
+        used: used,
+        missing: missing,
+        low: e.low,
+        high: e.high,
+        exponent: k,
+        mean: pair_add(p.mean, pair_mul(d, g)),
+        second: pair_add(pair_add(p.second, q.second), moved),
+        third: pair_add(pair_add(p.third, q.third), third),
+        fourth: pair_add(pair_add(p.fourth, q.fourth), fourth),
+    }
+}
+
+pub fn push(m: &mut Moments, x: f64) -> Result<(), Error> {
+    if x != x {
+        m.missing = m.missing +% 1;
+        return Ok(());
+    }
+    if !is_finite(x) {
+        return Err(Error::Domain);
+    }
+    let k = unit(f64_abs(x));
+    let mut one = no_moments();
+    one.used = 1;
+    one.low = x + 0.0;
+    one.high = x + 0.0;
+    one.exponent = k;
+    one.mean = plain(ldexp(x, 0 -% k));
+    m = merged(m, one);
+    Ok(())
+}
+
+pub fn mean_of(m: Moments) -> Result<f64, Error> {
+    if m.used == 0 {
+        return Err(Error::Domain);
+    }
+    Ok(pair_ldexp(m.mean, m.exponent))
+}
+
+/// The variance in units of the square of `2^exponent`.
+fn spread_of(m: Moments, estimate: Estimate) -> Result<Pair, Error> {
+    let divisor: usize = match estimate {
+        Estimate::Sample => m.used -% 1,
+        Estimate::Population => m.used,
+    };
+    if m.used == 0 || divisor == 0 {
+        return Err(Error::Domain);
+    }
+    Ok(pair_div(m.second, number(divisor)))
+}
+
+pub fn variance_of(m: Moments, estimate: Estimate) -> Result<f64, Error> {
+    let v = spread_of(m, estimate)?;
+    Ok(pair_ldexp(v, 2 *% m.exponent))
+}
+
+pub fn standard_deviation_of(m: Moments, estimate: Estimate) -> Result<f64, Error> {
+    let v = spread_of(m, estimate)?;
+    Ok(pair_ldexp(pair_sqrt(v), m.exponent))
+}
+
+pub fn skewness_of(m: Moments, estimate: Estimate) -> Result<f64, Error> {
+    if m.used == 0 || !(m.second.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let n = m.used as% f64;
+    let root = pair_sqrt(pair_div(m.second, plain(n)));
+    let g = pair_div(m.third, pair_mul(m.second, root));
+    match estimate {
+        Estimate::Sample => {
+            if m.used < 3 {
+                return Err(Error::Domain);
+            }
+            let factor = pair_div(pair_sqrt(two_product(n, n - 1.0)), plain(n - 2.0));
+            let r = pair_mul(g, factor);
+            Ok(r.hi + r.lo)
+        }
+        Estimate::Population => Ok(g.hi + g.lo),
+    }
+}
+
+pub fn kurtosis_of(m: Moments, estimate: Estimate) -> Result<f64, Error> {
+    if m.used == 0 || !(m.second.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let n = m.used as% f64;
+    let ratio = pair_mul(plain(n), pair_div(m.fourth, pair_mul(m.second, m.second)));
+    let g = pair_add(ratio, plain(-3.0));
+    match estimate {
+        Estimate::Sample => {
+            if m.used < 4 {
+                return Err(Error::Domain);
+            }
+            let factor = pair_div(plain(n - 1.0), two_product(n - 2.0, n - 3.0));
+            let r = pair_mul(factor, pair_add(pair_mul(plain(n + 1.0), g), plain(6.0)));
+            Ok(r.hi + r.lo)
+        }
+        Estimate::Population => Ok(g.hi + g.lo),
+    }
+}
+
+pub fn mean(xs: &[f64]) -> Result<f64, Error> {
+    let c = centre(&xs)?;
+    Ok(pair_ldexp(c.mean, c.exponent))
+}
+
+pub fn mean_present(xs: &[f64]) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = mean(&p.values)?;
+    Ok(noted(v, &p))
+}
+
+pub fn variance(xs: &[f64], estimate: Estimate) -> Result<f64, Error> {
+    let m = spread(&xs)?;
+    variance_of(m, estimate)
+}
+
+pub fn variance_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = variance(&p.values, estimate)?;
+    Ok(noted(v, &p))
+}
+
+pub fn standard_deviation(xs: &[f64], estimate: Estimate) -> Result<f64, Error> {
+    let m = spread(&xs)?;
+    standard_deviation_of(m, estimate)
+}
+
+pub fn standard_deviation_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = standard_deviation(&p.values, estimate)?;
+    Ok(noted(v, &p))
+}
+
+pub fn skewness(xs: &[f64], estimate: Estimate) -> Result<f64, Error> {
+    let m = moments(&xs)?;
+    skewness_of(m, estimate)
+}
+
+pub fn skewness_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = skewness(&p.values, estimate)?;
+    Ok(noted(v, &p))
+}
+
+pub fn kurtosis(xs: &[f64], estimate: Estimate) -> Result<f64, Error> {
+    let m = moments(&xs)?;
+    kurtosis_of(m, estimate)
+}
+
+pub fn kurtosis_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = kurtosis(&p.values, estimate)?;
+    Ok(noted(v, &p))
+}

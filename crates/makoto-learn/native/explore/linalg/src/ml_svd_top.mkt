@@ -1,0 +1,241 @@
+use ml_arrange::{opposite, raise, settle_columns, table_exponent};
+use ml_draw::fill_normal;
+use ml_linalg::least;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_parts::take_columns;
+use ml_matrix_product::multiply;
+use ml_qr::{factor, thin_q};
+use ml_real::ldexp;
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, norm};
+
+/// The columns that are carried beside those that are wanted.
+const MORE: usize = 10;
+
+/// The state between two steps.
+struct State {
+    /// The product of the matrix with the basis of the subspace.
+    product: Matrix,
+    u: Matrix,
+    values: Vec<f64>,
+    v: Matrix,
+    residual: f64,
+}
+
+/// An orthonormal basis of the columns.
+fn basis(y: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let f = factor(&y)?;
+    thin_q(&f)
+}
+
+/// The norm of row `i` of `y` less `s` times row `i` of `u`.
+fn miss(y: &[f64], u: &[f64], s: f64, work: &mut [f64]) -> f64
+    requires y.len() == u.len() && work.len() == y.len()
+    ensures work.len() == old(work).len()
+{
+    for l in 0..y.len() {
+        work[l] = y[l] - s * u[l];
+    }
+    norm(&work)
+}
+
+fn largest_miss(
+    y: &[f64],
+    u: &[f64],
+    p: usize,
+    m: usize,
+    values: &[f64],
+    count: usize,
+    work: &mut [f64],
+) -> f64
+    requires y.len() == p * m && u.len() == p * m && work.len() == m
+    requires count <= p && count <= values.len()
+{
+    let mut most = 0.0;
+    for i in 0..count {
+        proof {
+            row_fits(i as int, p as int, m as int);
+        }
+        let size = miss(&y[i * m..i * m + m], &u[i * m..i * m + m], values[i], &mut work);
+        if size > most {
+            most = size;
+        }
+    }
+    most
+}
+
+/// The residual of the first `count` triples: `product` is `A V`.
+fn residual_of(product: &Matrix, u: &Matrix, values: &[f64], count: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let y = transposed(&product)?;
+    let t = transposed(&u)?;
+    let mut work = filled(y.cols, 0.0)?;
+    if !is_valid(&y) || !is_valid(&t) || t.rows != y.rows || t.cols != y.cols {
+        return Err(Error::Shape);
+    }
+    if count > y.rows || count > values.len() {
+        return Err(Error::Shape);
+    }
+    let most = largest_miss(&y.data, &t.data, y.rows, y.cols, &values, count, &mut work);
+    Ok(most)
+}
+
+/// One step from the product `A V`. `t` is the transpose of the matrix.
+fn step(a: &Matrix, t: &Matrix, product: &Matrix, count: usize) -> Result<State, Error>
+    uses alloc
+{
+    let q = basis(&product)?;
+    let z = multiply(&t, &q)?;
+    // `A^T Q = V S W^T`, so `Q W` holds the vectors on the left.
+    let s = ml_svd::decompose(&z)?;
+    let u = multiply(&q, &s.v)?;
+    let next = multiply(&a, &s.u)?;
+    let residual = residual_of(&next, &u, &s.values, count)?;
+    let values = ml_vec::copied::<f64>(&s.values)?;
+    let v = copied(&s.u)?;
+    Ok(State { product: next, u: u, values: values, v: v, residual: residual })
+}
+
+fn close(s: &State, tolerance: f64) -> bool {
+    s.values.len() == 0 || s.residual <= tolerance * s.values[0]
+}
+
+/// The first `count` positions.
+fn first(count: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == count,
+        Err(_) => true,
+    }
+{
+    ml_vec::identity(count)
+}
+
+fn head(values: &[f64], count: usize, exponent: i32) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if count > values.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = ml_vec::copied::<f64>(&values[0..count])?;
+    raise(&mut out, exponent);
+    if !all_finite(&out) {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+/// The result with its signs settled and the scale taken out.
+fn finished(s: &State, count: usize, exponent: i32, steps: usize, tolerance: f64) -> Result<
+    Top,
+    Error,
+>
+    uses alloc
+{
+    let which = first(count)?;
+    let mut u = take_columns(&s.u, &which)?;
+    let mut v = take_columns(&s.v, &which)?;
+    settle_columns(&mut v, &mut u)?;
+    let values = head(&s.values, count, exponent)?;
+    if !is_valid(&u) || !is_valid(&v) {
+        return Err(Error::Shape);
+    }
+    let size = if s.values.len() > 0 { s.values[0] } else { 0.0 };
+    Ok(
+        Top {
+            u: u,
+            values: values,
+            v: v,
+            residual: if size > 0.0 { s.residual / size } else { 0.0 },
+            iterations: steps,
+            converged: close(&s, tolerance),
+        },
+    )
+}
+
+/// The iteration on the scaled matrix.
+fn iterate(
+    a: &Matrix,
+    count: usize,
+    tolerance: f64,
+    limit: usize,
+    start: &Matrix,
+    exponent: i32,
+) -> Result<Top, Error>
+    uses alloc
+    requires limit > 0
+{
+    let t = transposed(&a)?;
+    let product = multiply(&a, &start)?;
+    let mut s = step(&a, &t, &product, count)?;
+    let mut steps: usize = 1;
+    while steps < limit && !close(&s, tolerance)
+        invariant steps <= limit
+        decreases limit - steps
+    {
+        let next = step(&a, &t, &s.product, count)?;
+        s = next;
+        steps = steps + 1;
+    }
+    finished(&s, count, exponent, steps, tolerance)
+}
+
+/// The errors that do not depend on the elements.
+fn refused(a: &Matrix, count: usize, tolerance: f64, limit: usize) -> Result<(), Error> {
+    if !is_valid(&a) || count > a.rows || count > a.cols {
+        return Err(Error::Shape);
+    }
+    if !(tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    if limit == 0 {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+/// Scale the matrix, draw the start and iterate.
+fn run(a: &Matrix, count: usize, tolerance: f64, limit: usize, g: &mut Rng) -> Result<Top, Error>
+    uses alloc
+{
+    let exponent = table_exponent(&a.data)?;
+    let mut work = copied(&a)?;
+    raise(&mut work.data, opposite(exponent));
+    let small = least(a.rows, a.cols);
+    let more = if small <= count { 0 } else if small - count < MORE { small - count } else { MORE };
+    let p = if count <= small { count + more } else { small };
+    let mut start = zeros(a.cols, p)?;
+    fill_normal(&mut start.data, &mut g);
+    if limit == 0 {
+        return Err(Error::Limit);
+    }
+    iterate(&work, count, tolerance, limit, &start, exponent)
+}
+
+pub fn decompose(a: &Matrix, count: usize, tolerance: f64, limit: usize, g: &mut Rng) -> Result<
+    Top,
+    Error,
+> {
+    refused(&a, count, tolerance, limit)?;
+    let r = run(&a, count, tolerance, limit, &mut g)?;
+    checked(r, a.rows, a.cols, count)
+}
+
+/// `r`, if it has the shape that was asked for.
+fn checked(r: Top, m: usize, n: usize, count: usize) -> Result<Top, Error>
+    ensures match result {
+        Ok(s) => holds(s, m as int, n as int, count as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&r.u) || r.u.rows != m || r.u.cols != count || r.values.len() != count {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&r.v) || r.v.rows != n || r.v.cols != count {
+        return Err(Error::Shape);
+    }
+    Ok(r)
+}

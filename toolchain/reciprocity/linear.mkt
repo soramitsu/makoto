@@ -1,0 +1,148 @@
+// Signed shifts of generators in a free abelian group. A row represents
+// a universal equation sum_i sign_i (-1)^parity_i t^shift_i atom_i = 0.
+// A proof step takes a linear combination of simultaneous instances.
+use indices::Index;
+
+#[derive(Copy)]
+pub struct Cursor {
+    pub n: usize,
+}
+
+#[derive(Copy)]
+pub struct Term {
+    pub positive: bool,
+    pub tag: u8,
+    pub parity: Index,
+    pub shift: Index,
+    pub x: Index,
+    pub y: Index,
+    pub z: Index,
+}
+
+pub fn identity() -> Term {
+    let zero = indices::constant(0);
+    Term { positive: true, tag: 0, parity: zero, shift: zero,
+        x: indices::variable(0), y: indices::variable(1), z: indices::variable(2) }
+}
+
+// Grammar of indices: sums of products, single decimal digits or variables.
+// No subtraction, parentheses, implicit multiplication or implicit zeros.
+fn poly(s: &[u8], at: &mut Cursor, stop: u8) -> Option<Index> {
+    let mut out = indices::constant(0);
+    let mut part = indices::constant(1);
+    while at.n < s.len() {
+        let c = s[at.n];
+        at.n += 1;
+        let mut factor = indices::constant(0);
+        if c >= 48 && c <= 57 { factor = indices::constant((c-48) as i64); }
+        else if c >= 120 && c <= 122 { factor = indices::variable((c-120) as usize); }
+        else { return None; }
+        part = indices::times(&part, &factor);
+        if at.n >= s.len() { return None; }
+        let op = s[at.n];
+        at.n += 1;
+        if op == 42 { continue; }
+        out = indices::plus(&out, &part);
+        if !indices::nonnegative(&out) { return None; }
+        if op == stop { return Some(out); }
+        if op != 43 { return None; }
+        part = indices::constant(1);
+    }
+    None
+}
+
+pub fn parse(s: &[u8], at: &mut Cursor) -> Option<Term> {
+    if at.n+3 > s.len() { return None; }
+    let c = s[at.n];
+    let tag = s[at.n+1];
+    if (c != 43 && c != 45) || s[at.n+2] != 44 { return None; }
+    at.n += 3;
+    let parity = poly(&s, &mut at, 44)?;
+    let shift = poly(&s, &mut at, 44)?;
+    let x = poly(&s, &mut at, 44)?;
+    let y = poly(&s, &mut at, 44)?;
+    let z = poly(&s, &mut at, 32)?;
+    Some(Term { positive: c == 43, tag: tag, parity: parity, shift: shift, x: x, y: y, z: z })
+}
+
+fn replace(p: &Index, rule: &Term) -> Index {
+    indices::subst(&p, &rule.x, &rule.y, &rule.z)
+}
+
+fn instance(a: &Term, rule: &Term) -> Option<Term> {
+    let mut value = identity();
+    value.tag = a.tag;
+    let sign = replace(&a.parity, &rule);
+    value.parity = indices::plus(&sign, &rule.parity);
+    let shift = replace(&a.shift, &rule);
+    value.shift = indices::plus(&shift, &rule.shift);
+    value.x = replace(&a.x, &rule);
+    value.y = replace(&a.y, &rule);
+    value.z = replace(&a.z, &rule);
+    if !indices::nonnegative(&value.parity) || !indices::nonnegative(&value.shift)
+        || !indices::nonnegative(&value.x) || !indices::nonnegative(&value.y)
+        || !indices::nonnegative(&value.z) { return None; }
+    for i in 0usize..10 { value.parity.c[i] = value.parity.c[i]%2; }
+    value.positive = (a.positive == rule.positive) == (value.parity.c[0] == 0);
+    value.parity.c[0] = 0;
+    Some(value)
+}
+
+// At precision 2*z, a monomial strictly beyond 2*z acts as zero.
+// Only discard when the polynomial difference has a positive constant
+// and all remaining coefficients nonnegative for every x,y,z.
+fn vanishes(a: &Index) -> bool {
+    let cut = Index { c: [1i64,0,0,2,0,0,0,0,0,0] };
+    let excess = indices::sub(&a, &cut);
+    indices::nonnegative(&excess)
+}
+
+pub fn add(row: &[Term], rule: &Term, truncated: bool,
+    residual: &mut [Term], used: &mut Cursor) -> bool {
+    for i in 0usize..row.len() {
+        let a = row[i];
+        let mut entry = identity();
+        match instance(&a, &rule) {
+            Some(term) => { entry = term; },
+            None => { return false; },
+        }
+        if truncated && vanishes(&entry.shift) { continue; }
+        let mut found = false;
+        entry.positive = !entry.positive;
+        for j in 0usize..used.n {
+            if residual[j] == entry {
+                used.n -= 1;
+                residual[j] = residual[used.n];
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if used.n >= residual.len() { return false; }
+            entry.positive = !entry.positive;
+            residual[used.n] = entry;
+            used.n += 1;
+        }
+    }
+    true
+}
+
+#[test]
+fn exact_cut_and_sign() {
+    let z = indices::variable(2);
+    let twice = indices::plus(&z, &z);
+    let one = indices::constant(1);
+    let above = indices::plus(&twice, &one);
+    assert !vanishes(&twice) && vanishes(&above);
+    let mut residual = [identity(); 3];
+    let mut count = Cursor { n: 0 };
+    let mut a = identity();
+    a.parity = z;
+    let mut b = identity();
+    b.parity = indices::plus(&z, &one);
+    let row = [a,b];
+    let rule = identity();
+    assert add(&row, &rule, false, &mut residual, &mut count) && count.n == 0;
+    let mut pos = Cursor { n: 0 };
+    assert parse(b"+V,0,x*x*x,0,0,0 ", &mut pos) == None;
+}

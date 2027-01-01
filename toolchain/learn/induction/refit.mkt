@@ -1,0 +1,204 @@
+// Reopen both columns on the complete transcript. The original training
+// order and the first separating observation determine each next witness.
+use program::Step;
+use queries::Cache;
+use search::Stats;
+
+const TRAINING: usize = 64;
+const BUDGET: usize = 16777216;
+
+fn less(x: &[u64], i: usize, j: usize) -> bool {
+    if x[2*i] != x[2*j] { return x[2*i] < x[2*j]; }
+    x[2*i+1] < x[2*j+1]
+}
+
+fn swap(x: &mut [u64], y: &mut [u64], i: usize, j: usize) {
+    let a = x[2*i];
+    let b = x[2*i+1];
+    let label = y[i];
+    x[2*i] = x[2*j];
+    x[2*i+1] = x[2*j+1];
+    y[i] = y[j];
+    x[2*j] = a;
+    x[2*j+1] = b;
+    y[j] = label;
+}
+
+fn sift(x: &mut [u64], y: &mut [u64], root: usize, end: usize) {
+    let mut i = root;
+    while 2*i+1 < end {
+        let mut j = 2*i+1;
+        if j+1 < end && less(&x,j,j+1) { j += 1; }
+        if !less(&x,i,j) { break; }
+        swap(&mut x,&mut y,i,j);
+        i = j;
+    }
+}
+
+fn sort(x: &mut [u64], y: &mut [u64]) {
+    let mut end = y.len();
+    let mut i = end/2;
+    while i > 0 {
+        i -= 1;
+        sift(&mut x,&mut y,i,end);
+    }
+    while end > 1 {
+        end -= 1;
+        swap(&mut x,&mut y,0,end);
+        sift(&mut x,&mut y,0,end);
+    }
+}
+
+// The cache already contains each pair exactly once. Heap-sort only
+// the additional observations in unsigned lexicographic order, leaving
+// the teacher's request log untouched and labels attached to their keys.
+fn observations(c: &Cache, x: &mut Vec<u64>, y: &mut Vec<u64>) -> bool uses alloc {
+    let n = queries::size(&c);
+    if !vec_try_reserve(&mut x,2*n) || !vec_try_reserve(&mut y,n) { return false; }
+    for i in 0usize..n {
+        let r = queries::row(&c,i);
+        vec_push(&mut x,r.x);
+        vec_push(&mut x,r.y);
+        vec_push(&mut y,r.label);
+    }
+    sort(&mut x[2*TRAINING..2*n],&mut y[TRAINING..n]);
+    true
+}
+
+pub fn fit(c: &Cache, w: usize, table: &[usize], stats: &mut Stats,
+           code: &mut Vec<Step>) -> usize uses alloc {
+    seeded(&c,w,&table,&table[0..0],&mut stats,&mut code)
+}
+
+pub fn seeded(c: &Cache, w: usize, table: &[usize], distances: &[usize],
+              stats: &mut Stats, code: &mut Vec<Step>) -> usize uses alloc {
+    stats.selected = 0;
+    let n = queries::size(&c);
+    if w != queries::width(&c) || n < TRAINING || n > search::MAX_ROWS
+        || !search::valid_distances(&distances,w)
+        || code.len() != 0 || table.len() == 0 || !costs::valid(&table) { return bank::INVALID; }
+    if stats.work >= BUDGET { return bank::WORK; }
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    if !observations(&c,&mut x,&mut y) { return bank::SPACE; }
+    let widths = [w,w];
+    // The scheduler subtracts work already spent on the first model.
+    schedule::seeded(&x,&y,&widths,w,2,BUDGET,&table,&distances,&mut stats,&mut code)
+}
+
+#[test]
+fn training_then_distinct_unsigned_pairs() uses alloc {
+    let mut c = queries::start(pairs::fixture(16),false,70);
+    for i in 0usize..64 { assert queries::get(&mut c,1000-(i as u64),17) == i; }
+    let top = 1u64 << 63;
+    let max = u64::MAX;
+    let extra = [max,1, 1,top, 0,max, 1,1, max,0, 1,0];
+    for i in 0usize..6 {
+        assert queries::get(&mut c,extra[2*i],extra[2*i+1]) == 64+i;
+    }
+    assert queries::get(&mut c,1000,17) == 0 && queries::get(&mut c,1,top) == 65;
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    assert observations(&c,&mut x,&mut y);
+    assert x.len() == 140 && y.len() == 70;
+    for i in 0usize..64 {
+        assert x[2*i] == 1000-(i as u64) && x[2*i+1] == 17;
+        assert y[i] == (x[2*i]^17);
+    }
+    let order = [2usize,5,3,1,4,0];
+    for i in 0usize..6 {
+        let r = queries::row(&c,64+order[i]);
+        assert r.x == extra[2*order[i]] && r.y == extra[2*order[i]+1];
+        assert x[128+2*i] == r.x && x[129+2*i] == r.y && y[64+i] == r.label;
+    }
+}
+
+#[test]
+fn refit_uses_only_the_unspent_work() uses alloc {
+    let mut c = queries::start(pairs::fixture(0),false,65);
+    let mut code: Vec<Step> = vec_new();
+    let table = [1usize;600];
+    let mut s = search::zero();
+    assert fit(&c,32,&table,&mut s,&mut code) == bank::INVALID;
+    for i in 0usize..64 { assert queries::get(&mut c,i as u64,0) == i; }
+    assert queries::get(&mut c,10,1) == 64;
+    assert fit(&c,64,&table,&mut s,&mut code) == bank::INVALID;
+    assert fit(&c,32,&table[0..0],&mut s,&mut code) == bank::INVALID;
+    s.work = BUDGET;
+    s.size_work = 12;
+    s.queries = 1;
+    s.rounds = 4;
+    s.candidates = 29;
+    s.selected = 1;
+    assert fit(&c,32,&table,&mut s,&mut code) == bank::WORK;
+    assert s.selected == 0 && s.work == BUDGET && s.rounds == 4 && s.candidates == 29;
+    // A single unit buys the first field. It agrees with the training
+    // prefix, but misses the added row. The next panel costs two units.
+    s.work = BUDGET-1;
+    assert fit(&c,32,&table,&mut s,&mut code) == bank::WORK;
+    assert code.len() == 0 && s.selected == 0 && s.work == BUDGET && s.queries == 1;
+    assert s.rounds == 6 && s.candidates == 30 && s.size_work == 12;
+}
+
+#[test]
+fn shift_seeds_wait_for_both_pilots_and_keep_discovery_order() uses alloc {
+    // This transcript admits the constant 27. Both pilots have enough
+    // fuel to reach the first extra literal if seeded prematurely.
+    let mut c = queries::start(pairs::fixture(0),false,64);
+    for i in 0usize..64 {
+        let x = 100+(i as u64);
+        assert queries::get(&mut c,x,x^27) == i && queries::row(&c,i).label == 27;
+    }
+    let table = [1usize;600];
+    let mut s = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    let invalid = [0usize,1,32,64,9,9];
+    for i in 0usize..4 {
+        assert seeded(&c,32,&table,&invalid[i..i+1],&mut s,&mut code) == bank::INVALID;
+    }
+    assert seeded(&c,32,&table,&invalid[4..6],&mut s,&mut code) == bank::INVALID;
+    assert s.rounds == 0 && s.work == 0 && code.len() == 0;
+    s.work = BUDGET-64;
+    let distances = [27usize,13];
+    assert seeded(&c,32,&table,&distances,&mut s,&mut code) == bank::FOUND;
+    // Two eight-unit pilots, then two fields, four default literals
+    // and the first observed distance. A sorted list costs one more.
+    assert s.rounds == 3 && s.work == BUDGET-41 && s.size_work == 15 && s.selected == 1;
+    assert code.len() == 1 && code[0].op == program::LITERAL && code[0].a == 27;
+}
+
+#[test]
+fn last_of_131136_rows_reopens_the_second_field() uses alloc {
+    let mut c = queries::start(pairs::fixture(16),false,131136);
+    for i in 0usize..64 { assert queries::get(&mut c,64-(i as u64),0) == i; }
+    // Request the sole counterexample first. It must be last after sorting.
+    assert queries::get(&mut c,u64::MAX,1) == 64;
+    for i in 65usize..131136 {
+        assert queries::get(&mut c,131200-(i as u64),0) == i;
+    }
+    assert queries::remaining(&c) == 0;
+    let table = [1usize;600];
+    let mut code: Vec<Step> = vec_new();
+    let mut s = search::zero();
+    s.work = 175;
+    s.size_work = 21;
+    s.candidates = 32;
+    s.rounds = 5;
+    s.queries = 131072;
+    s.fallbacks = 1;
+    let mut control = s;
+    assert fit(&c,64,&table,&mut s,&mut code) == bank::FOUND;
+    assert s.selected == 2 && s.rounds == 7 && s.queries == 131072 && s.fallbacks == 1;
+    assert !queries::wrong(&code,queries::row(&c,64));
+    assert !queries::wrong(&code,queries::row(&c,131135));
+
+    // Only two witnesses separate these models. Matching every other
+    // observation adds no search work and must not enlarge the bank.
+    let x = [64u64,0,u64::MAX,1];
+    let y = [64u64,u64::MAX-1];
+    let widths = [64usize,64];
+    let mut tiny: Vec<Step> = vec_new();
+    assert schedule::fit(&x,&y,&widths,64,2,BUDGET,&table,&mut control,&mut tiny) == bank::FOUND;
+    assert s.work == control.work && s.size_work == control.size_work;
+    assert s.candidates == control.candidates && s.peak_classes == control.peak_classes;
+}

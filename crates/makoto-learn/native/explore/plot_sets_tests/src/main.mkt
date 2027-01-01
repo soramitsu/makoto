@@ -1,0 +1,421 @@
+// Checks of `ml_plot_sets`. With an argument the program runs its own checks: what is refused and the smallest cases. Without
+// one it answers the requests of `verify.py` with counts, areas and drawings.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_diagram;
+mod ml_diagram_testing;
+mod ml_error;
+mod ml_geometry;
+mod ml_label_fonts;
+mod ml_order_links;
+mod ml_plot_sets;
+mod ml_plot_sets_euler;
+mod ml_plot_sets_look;
+mod ml_plot_sets_upset;
+mod ml_plot_theme;
+mod ml_sets_fit;
+mod ml_sets_lead;
+mod ml_sets_oval;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_diagram_testing::{
+    Request,
+    at_end,
+    count_of,
+    counts_of,
+    fonts_of,
+    number_of,
+    numbers_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_numbers,
+    show_sheet,
+    take_request,
+    text_of,
+    texts_from,
+    theme_of,
+};
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_order_links::{nth, real};
+use ml_plot_sets::{
+    Order,
+    Overlaps,
+    arranged,
+    arranged_sets,
+    common,
+    degree,
+    from_columns,
+    from_lists,
+    from_sizes,
+    has,
+    set_size,
+    whole,
+};
+use ml_plot_sets_euler::euler;
+use ml_plot_sets_look::{SetOptions, set_options};
+use ml_plot_sets_upset::upset;
+use ml_sets_fit::fit;
+use ml_sets_oval::{Oval, crossings, disc, regions};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = own_checks(&mut r);
+    if let Err(_) = done {
+        r.expect("no error stops the checks", false);
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    let mut fonts: Vec<Loaded> = vec_new();
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        if q.which == 9 {
+            // The fonts of all requests from here on.
+            let read = fonts_of(&q);
+            match read {
+                Ok(v) => {
+                    fonts = v;
+                    b.text("fonts:|");
+                }
+                Err(e) => show_error(&mut b, e),
+            }
+        } else {
+            let done = answer(&mut b, &q, &fonts);
+            if let Err(e) = done {
+                show_error(&mut b, e);
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn answer(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    if q.which == 0 {
+        return figure(&mut b, &q, &fonts);
+    }
+    if q.which == 1 {
+        return table(&mut b, &q);
+    }
+    if q.which == 2 {
+        return fitted(&mut b, &q);
+    }
+    if q.which == 3 {
+        return areas(&mut b, &q);
+    }
+    Err(Error::Shape)
+}
+
+fn order_of(k: usize) -> Order {
+    if k == 0 {
+        return Order::Largest;
+    }
+    if k == 1 { Order::Fewest } else { Order::Given }
+}
+
+fn options_in(q: &Request) -> SetOptions {
+    let mut o = set_options();
+    o.theme = theme_of(count_of(&q, 2), number_of(&q, 0), number_of(&q, 1));
+    o.markup = count_of(&q, 3) > 0;
+    o.numbers = count_of(&q, 4) > 0;
+    o.columns = order_of(count_of(&q, 5));
+    o.rows = order_of(count_of(&q, 6));
+    o.nowhere = count_of(&q, 7) > 0;
+    if count_of(&q, 8) > 0 {
+        o.most = count_of(&q, 8);
+    }
+    o
+}
+
+/// The sets of a request, whose names are the texts from the third one on. Way 0 has a list of elements for each set from `counts[1]` on, way 1 the
+/// same for a table with `counts[0][10]` rows and the weights `numbers[1]`, and way 2 the sets of each combination, with the sizes `numbers[1]`.
+fn sets_in(q: &Request, way: usize) -> Result<Overlaps, Error>
+    uses alloc
+{
+    let names = texts_from(&q, 2)?;
+    let numbers = numbers_of(&q, 1)?;
+    let mut lists: Vec<Vec<usize>> = vec_new();
+    for k in 0..q.counts.len() {
+        if k > 0 {
+            push(&mut lists, counts_of(&q, k)?)?;
+        }
+    }
+    if way == 0 {
+        return from_lists(&names, &lists);
+    }
+    if way == 2 {
+        return from_sizes(&names, &lists, &numbers);
+    }
+    let columns = columns_of(&lists, count_of(&q, 10))?;
+    from_columns(&names, &columns, &numbers)
+}
+
+fn columns_of(lists: &[Vec<usize>], rows: usize) -> Result<Vec<Vec<bool>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<bool>> = vec_new();
+    for i in 0..lists.len() {
+        let mut column = filled(rows, false)?;
+        fill_in(&mut column, &lists[i]);
+        push(&mut out, column)?;
+    }
+    Ok(out)
+}
+
+fn fill_in(column: &mut [bool], rows: &[usize]) {
+    for k in 0..rows.len() {
+        let r = rows[k];
+        if r < column.len() {
+            column[r] = true;
+        }
+    }
+}
+
+/// `counts[0]` has the kind, whether files are wanted, the options, and from 9 on the way of the sets.
+fn figure(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    let o = options_in(&q);
+    let all = sets_in(&q, count_of(&q, 9))?;
+    let title = text_of(&q, 0)?;
+    let files = count_of(&q, 1) > 0;
+    if count_of(&q, 0) == 1 {
+        let what = text_of(&q, 1)?;
+        let s = upset(&fonts, &all, &title, &what, &o)?;
+        show_sheet(&mut b, &s, &fonts, files);
+        return Ok(());
+    }
+    let e = euler(&fonts, &all, &title, &o)?;
+    show_sheet(&mut b, &e.sheet, &fonts, files);
+    show_ovals(&mut b, &e.fit.ovals)?;
+    show_numbers(&mut b, "areas", &e.fit.areas);
+    show_numbers(&mut b, "wanted", &e.fit.wanted);
+    let off = [e.fit.error];
+    show_numbers(&mut b, "off", &off);
+    show_counts(&mut b, "row", &e.sets);
+    Ok(())
+}
+
+fn show_ovals(b: &mut Buffer, all: &[Oval]) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..all.len() {
+        push(&mut v, all[i].x)?;
+        push(&mut v, all[i].y)?;
+        push(&mut v, all[i].a)?;
+        push(&mut v, all[i].b)?;
+        push(&mut v, all[i].turn.cos)?;
+        push(&mut v, all[i].turn.sin)?;
+    }
+    show_numbers(&mut b, "ovals", &v);
+    Ok(())
+}
+
+/// Everything that a table of sets says: the sets of the combinations as rows of 0 and 1, sizes, and orders.
+fn table(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let all = sets_in(&q, count_of(&q, 9))?;
+    let n = all.names.len();
+    let mut member: Vec<usize> = vec_new();
+    let mut degrees: Vec<usize> = vec_new();
+    for k in 0..all.sizes.len() {
+        for i in 0..n {
+            push(&mut member, if has(&all, k, i) { 1usize } else { 0usize })?;
+        }
+        push(&mut degrees, degree(&all, k))?;
+    }
+    show_counts(&mut b, "whole", &member);
+    show_counts(&mut b, "depths", &degrees);
+    show_numbers(&mut b, "sizes", &all.sizes);
+    let mut sets: Vec<f64> = vec_new();
+    let mut shared: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut sets, set_size(&all, i))?;
+        for j in 0..n {
+            push(&mut shared, common(&all, i, j))?;
+        }
+    }
+    show_numbers(&mut b, "sets", &sets);
+    show_numbers(&mut b, "common", &shared);
+    let sum = [whole(&all)];
+    show_numbers(&mut b, "sum", &sum);
+    let nowhere = count_of(&q, 7) > 0;
+    let columns = arranged(&all, order_of(count_of(&q, 5)), nowhere)?;
+    show_counts(&mut b, "row", &columns);
+    let rows = arranged_sets(&all, order_of(count_of(&q, 6)))?;
+    show_counts(&mut b, "sorted", &rows);
+    Ok(())
+}
+
+/// The ellipses for the sizes `numbers[0]`.
+fn fitted(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = numbers_of(&q, 0)?;
+    let f = fit(&sizes)?;
+    show_ovals(&mut b, &f.ovals)?;
+    show_numbers(&mut b, "areas", &f.areas);
+    show_numbers(&mut b, "wanted", &f.wanted);
+    let off = [f.error];
+    show_numbers(&mut b, "off", &off);
+    let round = [if f.round { 1usize } else { 0usize }];
+    show_counts(&mut b, "row", &round);
+    Ok(())
+}
+
+/// The regions of ellipses with five numbers each: the middle, the half axes and the turn in degrees.
+fn areas(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let v = numbers_of(&q, 0)?;
+    let mut all: Vec<Oval> = vec_new();
+    for i in 0..v.len() / 5 {
+        push(
+            &mut all,
+            Oval {
+                x: real(&v, 5 *% i),
+                y: real(&v, 5 *% i +% 1),
+                a: real(&v, 5 *% i +% 2),
+                b: real(&v, 5 *% i +% 3),
+                turn: ml_geometry::turn(real(&v, 5 *% i +% 4)),
+            },
+        )?;
+    }
+    let found = regions(&all)?;
+    show_numbers(&mut b, "areas", &found.areas);
+    show_numbers(&mut b, "slopes", &found.slopes);
+    Ok(())
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for _i in 0..2u32 {
+        let mut one: Vec<u8> = vec_new();
+        push(&mut one, 65u8)?;
+        push(&mut names, one)?;
+    }
+    let none: Vec<Vec<usize>> = vec_new();
+    let short = from_lists(&names, &none);
+    r.expect("as many lists as names", is(&short, Error::Shape));
+    let mut lists: Vec<Vec<usize>> = vec_new();
+    let empty: Vec<usize> = vec_new();
+    push(&mut lists, empty)?;
+    let mut two: Vec<usize> = vec_new();
+    push(&mut two, 7usize)?;
+    push(&mut two, 7usize)?;
+    push(&mut lists, two)?;
+    let all = from_lists(&names, &lists)?;
+    r.expect("an element that a list has twice counts once", real(&all.sizes, 0) == 1.0);
+    r.expect("one combination", all.sizes.len() == 1 && has(&all, 0, 1) && !has(&all, 0, 0));
+    let two_sizes = [1.0, 1.0];
+    let one_size = [1.0];
+    let no_size: [f64; 0] = [];
+    let unknown = from_sizes(&names, &lists, &two_sizes);
+    r.expect("an unknown set", is(&unknown, Error::Shape));
+    let longer = from_sizes(&names, &none, &one_size);
+    r.expect("as many sizes as combinations", is(&longer, Error::Shape));
+    let fonts: Vec<Loaded> = vec_new();
+    let o = set_options();
+    let nothing = from_sizes(&names, &none, &no_size)?;
+    let one = euler(&fonts, &nothing, "", &o);
+    let refused = match one {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("no element at all in a diagram of areas", refused);
+    let other = upset(&fonts, &nothing, "", "", &o);
+    let also = match other {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("no element at all in a diagram of bars", also);
+    small(&mut r, &all)?;
+    let three = [1.0, 2.0, 3.0];
+    let bad = unfit(&three) && unfit(&no_size) && unfit(&one_size);
+    r.expect("a number of sizes that no sets have", bad);
+    let mut angles: Vec<f64> = vec_new();
+    let first = disc(0.0, 0.0, 1.0);
+    let near = disc(1.0, 0.0, 1.0);
+    let away = disc(9.0, 0.0, 1.0);
+    crossings(&first, &near, &mut angles)?;
+    r.expect("two circles cross twice", angles.len() == 2);
+    let mut others: Vec<f64> = vec_new();
+    crossings(&first, &away, &mut others)?;
+    r.expect("circles that are apart do not cross", others.len() == 0);
+    Ok(())
+}
+
+fn unfit(sizes: &[f64]) -> bool
+    uses alloc
+{
+    match fit(&sizes) {
+        Ok(_) => false,
+        Err(e) => e == Error::Shape,
+    }
+}
+
+fn is(x: &Result<Overlaps, Error>, want: Error) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+/// A tiny page is drawn or refused for want of room.
+fn small(r: &mut Report, all: &Overlaps) -> Result<(), Error>
+    uses io, alloc
+{
+    let fonts: Vec<Loaded> = vec_new();
+    let mut o = set_options();
+    o.theme.width = 12.0;
+    o.theme.height = 9.0;
+    for kind in 0..2u32 {
+        let error: Option<Error> = if kind == 0 {
+            match euler(&fonts, &all, "", &o) {
+                Ok(_) => None,
+                Err(e) => Some(e),
+            }
+        } else {
+            match upset(&fonts, &all, "", "", &o) {
+                Ok(_) => None,
+                Err(e) => Some(e),
+            }
+        };
+        r.expect("a tiny page is drawn or refused", error == None || error == Some(Error::Limit));
+    }
+    Ok(())
+}

@@ -1,0 +1,836 @@
+mod learn_failure;
+mod learn_induction;
+mod learn_induction_operators;
+mod learn_induction_program;
+mod learn_induction_search;
+mod learn_interventions;
+mod learn_interventions_cases;
+mod learn_interventions_choice;
+mod learn_interventions_index;
+mod learn_interventions_wide;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_set;
+mod ml_text;
+mod ml_vec;
+
+use learn_failure::{Failure, cloned, closed, hushed, join, made, plain, put, silent};
+use learn_induction::learn;
+use learn_induction_operators::{
+    BINARY,
+    Fault,
+    IntTy,
+    TYPES,
+    arith,
+    bitnot,
+    bits,
+    cast,
+    is_shift,
+    least,
+    most,
+};
+use learn_induction_program::{Op, Program, Step};
+use learn_induction_search::solve;
+use learn_interventions::Teacher;
+use learn_interventions_cases::{Asked, Case, Panel, asked, cases, draw, line, mix, names, panel};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_text::equal;
+
+/// Run the ported unit tests. With a directory as argument 1, also run the cases that the Rust
+/// harness recorded, and write the reports that must equal the files in `golden/`.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(f) => {
+            print_str("stopped by an error: ");
+            print_bytes(&f.text);
+            println();
+            status(f.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    units(&mut r)?;
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            let operators = outcomes()?;
+            save(&d, "/operators.txt", &operators)?;
+            let text = load(&d, "/../../cases.txt")?;
+            differential(&d, &text)
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn load(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Failure>
+    uses fs, alloc
+{
+    let mut path = cloned(&directory)?;
+    join(&mut path, &name)?;
+    match read_file(&path) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+fn save(directory: &[u8], name: &[u8], data: &[u8]) -> Result<(), Failure>
+    uses fs, alloc
+{
+    let mut path = cloned(&directory)?;
+    join(&mut path, &name)?;
+    match write_file(&path, &data) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// Learn every recorded case. `results.txt` is compared with the golden file, and `full.txt`
+/// has the whole reports, for a look at a difference.
+fn differential(directory: &[u8], text: &[u8]) -> Result<(), Failure>
+    uses io, fs, alloc
+{
+    let list = cases(&text)?;
+    let mut golden = Buffer::new();
+    let mut full = Buffer::new();
+    each(&list, &mut golden, &mut full)?;
+    let bytes = closed(golden)?;
+    save(&directory, "/results.txt", &bytes)?;
+    let whole = closed(full)?;
+    save(&directory, "/full.txt", &whole)
+}
+
+fn each(list: &[Case], golden: &mut Buffer, full: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..list.len() {
+        one(&list[i], &mut golden, &mut full)?;
+    }
+    Ok(())
+}
+
+fn one(case: &Case, golden: &mut Buffer, full: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut teacher = asked(&case)?;
+    let p = panel(&case)?;
+    let model = learn(&p.rows, &p.widths, &p.labels, case.output, &mut teacher);
+    let mut out = Buffer::new();
+    match model {
+        Ok(m) => describe(&m, &p, &mut out)?,
+        Err(f) => {
+            out.text("error ");
+            out.text(&f.text);
+        }
+    }
+    let text = closed(out)?;
+    line(&mut golden, case.id, &teacher, &text);
+    full.uint(case.id);
+    full.text(" ");
+    full.uint(teacher.calls);
+    full.text(" ");
+    full.uint(teacher.digest);
+    full.text(" ");
+    full.text(&text);
+    full.text("\n");
+    Ok(())
+}
+
+fn number(out: &mut Buffer, x: usize)
+    uses alloc
+{
+    out.text(" ");
+    out.uint(x as u64);
+}
+
+fn describe(m: &Program, p: &Panel, out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    out.text("queries");
+    number(&mut out, m.queries);
+    for i in 0..m.rounds.len() {
+        out.text(" round");
+        number(&mut out, m.rounds[i].witnesses);
+        number(&mut out, m.rounds[i].candidates);
+        number(&mut out, m.rounds[i].classes);
+        number(&mut out, m.rounds[i].instructions);
+    }
+    for i in 0..m.code.len() {
+        step(&m.code[i], &mut out);
+    }
+    predictions(&m, &p.probes, &mut out)?;
+    expression(&m, p.widths.len(), &mut out)?;
+    if m.code.len() > 0 {
+        expression(&m, p.widths.len() / 2, &mut out)?;
+    }
+    long_names(&m, p.widths.len(), &mut out)
+}
+
+/// Names so long that some expressions exceed the source budget.
+fn long_names(m: &Program, n: usize, out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    for j in 0..n {
+        let name = made(30000, 110u8)?;
+        put(&mut fields, name)?;
+    }
+    let text = m.expression(&fields);
+    match text {
+        Ok(s) => {
+            out.text(" long");
+            number(&mut out, s.len());
+        }
+        Err(f) => {
+            out.text(" refused ");
+            out.text(&f.text);
+        }
+    }
+    Ok(())
+}
+
+fn step(s: &Step, out: &mut Buffer)
+    uses alloc
+{
+    out.text(" ");
+    s.op.name(&mut out);
+    match s.op {
+        Op::Field(j) => number(&mut out, j),
+        Op::Literal(x) => {
+            out.text(" ");
+            out.uint(x);
+        }
+        _ => {}
+    }
+    out.text(" u");
+    out.uint(s.width as u64);
+    for i in 0..s.args.len() {
+        number(&mut out, s.args[i]);
+    }
+}
+
+/// The answers on the probes, on a row without fields and on one with every bit set, which
+/// most widths cannot hold.
+fn predictions(m: &Program, probes: &[Vec<u64>], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    out.text(" predict");
+    for i in 0..probes.len() {
+        prediction(&m, &probes[i], &mut out)?;
+    }
+    let none: Vec<u64> = vec_new();
+    prediction(&m, &none, &mut out)?;
+    let n: usize = if probes.len() > 0 { probes[0].len() } else { 1 };
+    let most = made(n, u64::MAX)?;
+    prediction(&m, &most, &mut out)
+}
+
+fn prediction(m: &Program, row: &[u64], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let y = m.predict(&row)?;
+    match y {
+        Some(y) => {
+            out.text(" ");
+            out.uint(y);
+        }
+        None => out.text(" none"),
+    }
+    Ok(())
+}
+
+fn expression(m: &Program, n: usize, out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let fields = names(n)?;
+    let text = m.expression(&fields);
+    match text {
+        Ok(s) => {
+            out.text(" source ");
+            out.text(&s);
+        }
+        Err(f) => {
+            out.text(" refused ");
+            out.text(&f.text);
+        }
+    }
+    Ok(())
+}
+
+// The unit tests of `src/induction/tests.rs`, in their order.
+
+/// The functions that the tests teach.
+#[derive(Copy)]
+enum Rule {
+    Sum,
+    Least,
+    Guarded,
+    Quotient,
+    Second,
+    Top,
+    Halved,
+    First,
+    Constant(u64),
+}
+
+struct Rules {
+    rule: Rule,
+    calls: usize,
+}
+
+fn truth(rule: Rule, r: &[u64]) -> Result<u64, Failure> {
+    if r.len() < needs(rule) {
+        return Err(plain(Error::Shape));
+    }
+    Ok(told(rule, &r))
+}
+
+fn needs(rule: Rule) -> usize {
+    match rule {
+        Rule::Sum => 2,
+        Rule::Least => 3,
+        Rule::Guarded => 4,
+        Rule::Quotient => 2,
+        Rule::Second => 2,
+        Rule::Halved => 1,
+        Rule::First => 1,
+        _ => 0,
+    }
+}
+
+fn cell(r: &[u64], j: usize) -> u64 {
+    if j < r.len() { r[j] } else { 0 }
+}
+
+fn told(rule: Rule, r: &[u64]) -> u64 {
+    match rule {
+        Rule::Sum => (cell(&r, 0) +% cell(&r, 1)) % 256,
+        Rule::Least => { if cell(&r, 1) < cell(&r, 2) { cell(&r, 1) } else { cell(&r, 2) } }
+        Rule::Guarded => { if cell(&r, 2) != 0 { cell(&r, 3) & !cell(&r, 0) } else { cell(&r, 3) } }
+        Rule::Quotient => {
+            let d: u64 = cell(&r, 1);
+            if d == 0 { 0 } else { cell(&r, 0) / d }
+        }
+        Rule::Second => cell(&r, 1),
+        Rule::Top => u64::MAX,
+        Rule::Halved => cell(&r, 0) >> 1,
+        Rule::First => cell(&r, 0),
+        Rule::Constant(x) => x,
+    }
+}
+
+impl Teacher for Rules {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        let y = truth(self.rule, &row);
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Rules::answer(
+    Rules { rule: Rule::Top, calls: 0 } => Rules { rule: Rule::Top, calls: 1 },
+    [1],
+) == Ok(18446744073709551615);
+example Rules::answer(
+    Rules { rule: Rule::Top, calls: 0 } => Rules { rule: Rule::Top, calls: 1 },
+    [1],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Rows of `n` cells from cells that follow one another.
+fn grid(cells: &[u64], n: usize) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Vec<u64>> = vec_new();
+    let mut row: Vec<u64> = vec_new();
+    for i in 0..cells.len() {
+        put(&mut row, cells[i])?;
+        if row.len() == n {
+            let done = mem_replace(&mut row, vec_new());
+            put(&mut all, done)?;
+        }
+    }
+    Ok(all)
+}
+
+fn labels(rows: &[Vec<u64>], rule: Rule) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut all: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        let y = truth(rule, &rows[i])?;
+        put(&mut all, y)?;
+    }
+    Ok(all)
+}
+
+/// Learn a rule, and check the number of questions and the answers on the rows.
+fn fit(r: &mut Report, rows: &[Vec<u64>], types: &[u32], output: u32, rule: Rule) -> Result<
+    Program,
+    Failure,
+>
+    uses io, alloc
+{
+    let given = labels(&rows, rule)?;
+    let mut teacher = Rules { rule: rule, calls: 0 };
+    let p = learn(&rows, &types, &given, output, &mut teacher)?;
+    r.expect("fit: queries counts the calls", p.queries == teacher.calls);
+    let mut same = true;
+    for i in 0..rows.len() {
+        let right = agrees(&p, &rows[i], rule)?;
+        same = same && right;
+    }
+    r.expect("fit: the program gives every label", same);
+    Ok(p)
+}
+
+fn agrees(p: &Program, row: &[u64], rule: Rule) -> Result<bool, Failure>
+    uses alloc
+{
+    let y = p.predict(&row)?;
+    let wanted = truth(rule, &row)?;
+    Ok(y == Some(wanted))
+}
+
+/// Whether the last instruction has this name.
+fn ends(p: &Program, name: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    let n: usize = p.code.len();
+    if n == 0 {
+        return Ok(false);
+    }
+    let mut b = Buffer::new();
+    p.code[n - 1].op.name(&mut b);
+    let text = closed(b)?;
+    Ok(equal(&text, &name))
+}
+
+/// Whether the program gives the rule on every pair of bytes, after the cells in `head`.
+fn everywhere(p: &Program, head: &[u64], rule: Rule) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut same = true;
+    for a in 0..256u64 {
+        for b in 0..256u64 {
+            let mut row = cloned(&head)?;
+            put(&mut row, a)?;
+            put(&mut row, b)?;
+            let right = agrees(&p, &row, rule)?;
+            same = same && right;
+        }
+    }
+    Ok(same)
+}
+
+fn units(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    distinguish_checked_from_wrapping_on_a_later_overflow(&mut r)?;
+    an_order_test_can_control_the_entire_word(&mut r)?;
+    discover_intermediates_and_reuse_the_same_input(&mut r)?;
+    checked_faults_matter_only_in_the_selected_arm(&mut r)?;
+    large_values_and_mixed_widths_retain_their_types(&mut r)?;
+    no_unsupported_or_contradictory_observations(&mut r)?;
+    shift_counts_are_u32_even_for_byte_inputs(&mut r)
+}
+
+fn distinguish_checked_from_wrapping_on_a_later_overflow(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let cells: [u64; 10] = [21, 34, 231, 89, 120, 10, 0, 2, 255, 255];
+    let data = grid(&cells, 2)?;
+    let types: [u32; 2] = [8, 8];
+    let p = fit(&mut r, &data, &types, 8, Rule::Sum)?;
+    r.expect("distinguish_checked: more than one round", p.rounds.len() > 1);
+    let named = ends(&p, "+%")?;
+    r.expect("distinguish_checked: the last instruction is +%", named);
+    let none: [u64; 0] = [];
+    let same = everywhere(&p, &none, Rule::Sum)?;
+    r.expect("distinguish_checked: every pair of bytes", same);
+    Ok(())
+}
+
+fn an_order_test_can_control_the_entire_word(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut cells: Vec<u64> = vec_new();
+    for i in 0..128u64 {
+        put(&mut cells, i)?;
+        put(&mut cells, (i * 37) % 256)?;
+        put(&mut cells, (i * 17 + 2) % 256)?;
+    }
+    let data = grid(&cells, 3)?;
+    let types: [u32; 3] = [8, 8, 8];
+    let p = fit(&mut r, &data, &types, 8, Rule::Least)?;
+    let named = ends(&p, "if")?;
+    r.expect("an_order_test: the last instruction is if", named);
+    let head: [u64; 1] = [17];
+    let same = everywhere(&p, &head, Rule::Least)?;
+    r.expect("an_order_test: every pair of bytes", same);
+    Ok(())
+}
+
+fn discover_intermediates_and_reuse_the_same_input(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 9231;
+    let mut cells: Vec<u64> = vec_new();
+    for i in 0..128u64 {
+        for j in 0..4u64 {
+            let word = draw(&mut state);
+            let x: u64 = word & 0xffffffff;
+            put(&mut cells, if j == 2 { x & 1 } else { x })?;
+        }
+    }
+    let data = grid(&cells, 4)?;
+    let types: [u32; 4] = [32, 32, 1, 32];
+    let p = fit(&mut r, &data, &types, 32, Rule::Guarded)?;
+    let mut merged = false;
+    for i in 0..p.rounds.len() {
+        merged = merged || p.rounds[i].candidates > p.rounds[i].classes;
+    }
+    r.expect("discover_intermediates: some round merges candidates", merged);
+    let mut fields: usize = 0;
+    for i in 0..p.code.len() {
+        match p.code[i].op {
+            Op::Field(_) => {
+                fields = fields +% 1;
+            }
+            _ => {}
+        }
+    }
+    r.expect("discover_intermediates: three field instructions", fields == 3);
+    let named = ends(&p, "if")?;
+    r.expect("discover_intermediates: the last instruction is if", named);
+    let nameless: Vec<Vec<u8>> = vec_new();
+    let text = p.expression(&nameless);
+    let refused = match text {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("discover_intermediates: no expression without names", refused);
+    let mut same = true;
+    for i in 0..512u64 {
+        let mut row: Vec<u64> = vec_new();
+        for j in 0..4u64 {
+            let word = draw(&mut state);
+            let x: u64 = word & 0xffffffff;
+            put(&mut row, if j == 2 { x & 1 } else { x })?;
+        }
+        let right = agrees(&p, &row, Rule::Guarded)?;
+        same = same && right;
+    }
+    r.expect("discover_intermediates: 512 further rows", same);
+    Ok(())
+}
+
+fn checked_faults_matter_only_in_the_selected_arm(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut cells: Vec<u64> = vec_new();
+    for i in 0..128u64 {
+        put(&mut cells, (i * 13 + 1) % 256)?;
+        put(&mut cells, i % 13)?;
+    }
+    let data = grid(&cells, 2)?;
+    let types: [u32; 2] = [8, 8];
+    let p = fit(&mut r, &data, &types, 8, Rule::Quotient)?;
+    let mut same = true;
+    for b in 0..256u64 {
+        let row: [u64; 2] = [255, b];
+        let right = agrees(&p, &row, Rule::Quotient)?;
+        same = same && right;
+    }
+    r.expect("checked_faults: 255 divided by every byte", same);
+    Ok(())
+}
+
+fn large_values_and_mixed_widths_retain_their_types(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let cells: [u64; 8] = [18446744073709551615, 34, 5, 2, 8, 255, 7, 1];
+    let data = grid(&cells, 2)?;
+    let types: [u32; 2] = [64, 8];
+    let p = fit(&mut r, &data, &types, 32, Rule::Second)?;
+    let inside: [u64; 2] = [0, 198];
+    let y = p.predict(&inside)?;
+    r.expect("large_values: a byte is cast to the answer", y == Some(198));
+    let outside: [u64; 2] = [0, 256];
+    let z = p.predict(&outside)?;
+    r.expect("large_values: 256 is no byte", z == None);
+    let c = fit(&mut r, &data, &types, 64, Rule::Top)?;
+    let zeros: [u64; 2] = [0, 0];
+    let top = c.predict(&zeros)?;
+    r.expect("large_values: a constant of 64 bits", top == Some(18446744073709551615));
+    r.expect("large_values: one question for a constant", c.queries == 1);
+    Ok(())
+}
+
+fn refused(rows: &[Vec<u64>], width: u32, given: &[u64], output: u32, rule: Rule) -> bool
+    uses io, alloc
+{
+    let types: [u32; 1] = [width];
+    let mut teacher = Rules { rule: rule, calls: 0 };
+    let p = learn(&rows, &types, &given, output, &mut teacher);
+    match p {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn no_unsupported_or_contradictory_observations(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let cells: [u64; 2] = [5, 5];
+    let data = grid(&cells, 1)?;
+    let unequal: [u64; 2] = [5, 6];
+    let given: [u64; 2] = [5, 5];
+    let a = refused(&data, 8, &unequal, 8, Rule::First);
+    r.expect("no_unsupported: contradictory labels", a);
+    let b = refused(&data, 8, &given, 8, Rule::Constant(256));
+    r.expect("no_unsupported: an answer beyond the result type", b);
+    let c = refused(&data, 1, &given, 8, Rule::Constant(0));
+    r.expect("no_unsupported: a field beyond its width", c);
+    let d = refused(&data, 8, &given, 0, Rule::Constant(0));
+    r.expect("no_unsupported: a result of no width", d);
+    let types: [u32; 1] = [8];
+    let row: [u64; 1] = [7];
+    let answer: [u64; 1] = [9];
+    let mut fuel: usize = 0;
+    let found = solve(&types, 8, &row, &answer, &mut fuel);
+    let budget = match found {
+        Ok(_) => false,
+        Err(f) => contains(&f.text, "budget"),
+    };
+    r.expect("no_unsupported: a search without fuel names its budget", budget);
+    Ok(())
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    for i in 0..text.len() {
+        if part.len() <= text.len() - i && equal(&text[i..i + part.len()], &part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn shift_counts_are_u32_even_for_byte_inputs(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut cells: Vec<u64> = vec_new();
+    for x in 0..256u64 {
+        put(&mut cells, x)?;
+    }
+    let data = grid(&cells, 1)?;
+    let types: [u32; 1] = [8];
+    let p = fit(&mut r, &data, &types, 8, Rule::Halved)?;
+    let named = ends(&p, ">>")?;
+    r.expect("shift_counts: the last instruction is >>", named);
+    let n: usize = p.code.len();
+    let mut width: u32 = 0;
+    if n > 0 && p.code[n - 1].args.len() > 1 && p.code[n - 1].args[1] < n {
+        width = p.code[p.code[n - 1].args[1]].width;
+    }
+    r.expect("shift_counts: the count is a u32", width == 32);
+    Ok(())
+}
+
+/// Run every operator, cast and complement at every type over the operands that the Rust
+/// harness also takes, and count and digest the outcomes. The golden file has the outcomes of
+/// the interpreter's own `arith`, `cast` and `bitnot`.
+fn outcomes() -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out = Buffer::new();
+    let mut state: u64 = 77;
+    for j in 0..9usize {
+        let xs = operands(TYPES[j], &mut state)?;
+        let ys = counts(bits(TYPES[j]))?;
+        for i in 0..20usize {
+            let mut t = none();
+            if is_shift(BINARY[i]) {
+                table(i, TYPES[j], &xs, &ys, &mut t);
+            } else {
+                table(i, TYPES[j], &xs, &xs, &mut t);
+            }
+            out.text("arith");
+            entry(&mut out, i, j, &t);
+        }
+        let mut t = none();
+        complements(TYPES[j], &xs, &mut t);
+        out.text("bitnot");
+        entry(&mut out, 0, j, &t);
+        for i in 0..9usize {
+            let mut checked = none();
+            casts(TYPES[i], false, &xs, &mut checked);
+            out.text("as");
+            entry(&mut out, i, j, &checked);
+            let mut wrapped = none();
+            casts(TYPES[i], true, &xs, &mut wrapped);
+            out.text("as%");
+            entry(&mut out, i, j, &wrapped);
+        }
+    }
+    closed(out)
+}
+
+fn operands(t: IntTy, state: &mut u64) -> Result<Vec<i128>, Failure>
+    uses alloc
+{
+    let mut all: Vec<i128> = vec_new();
+    for k in 0..bits(t) {
+        for near in 0..3i128 {
+            for sign in 0..2u8 {
+                let p: i128 = 1 <<% k;
+                let x: i128 = if sign == 0 { 0 -% p } else { p };
+                keep(&mut all, t, x +% near -% 1)?;
+            }
+        }
+    }
+    let lo: i128 = least(t);
+    let hi: i128 = most(t);
+    keep(&mut all, t, lo)?;
+    keep(&mut all, t, lo +% 1)?;
+    keep(&mut all, t, hi -% 1)?;
+    keep(&mut all, t, hi)?;
+    keep(&mut all, t, hi / 2)?;
+    keep(&mut all, t, hi / 3)?;
+    for k in 0..40u32 {
+        let x = draw(&mut state);
+        let places = draw(&mut state);
+        let y: u64 = x >> ((places % (bits(t) as u64)) as% u32 % 64);
+        match cast(y as i128, t, true) {
+            Ok(v) => keep(&mut all, t, v)?,
+            Err(_) => {}
+        }
+    }
+    Ok(all)
+}
+
+fn keep(all: &mut Vec<i128>, t: IntTy, x: i128) -> Result<(), Failure>
+    uses alloc
+{
+    if x >= least(t) && x <= most(t) {
+        put(&mut all, x)?;
+    }
+    Ok(())
+}
+
+fn counts(width: u32) -> Result<Vec<i128>, Failure>
+    uses alloc
+{
+    let mut all: Vec<i128> = vec_new();
+    for k in 0..width +% 3 {
+        put(&mut all, k as i128)?;
+    }
+    let more: [i128; 7] = [127, 128, 255, 256, 65535, 2147483648, 4294967295];
+    for k in 0..7usize {
+        put(&mut all, more[k])?;
+    }
+    Ok(all)
+}
+
+/// How many outcomes were values, overflows, divisions and shifts, and a digest of all.
+struct Tally {
+    values: u64,
+    overflows: u64,
+    divisions: u64,
+    shifts: u64,
+    digest: u64,
+}
+
+fn none() -> Tally {
+    Tally { values: 0, overflows: 0, divisions: 0, shifts: 0, digest: 0 }
+}
+
+fn note(t: &mut Tally, r: Result<i128, Fault>) {
+    let mut class: u64 = 0;
+    let mut x: i128 = 0;
+    match r {
+        Ok(v) => {
+            x = v;
+            t.values = t.values +% 1;
+        }
+        Err(f) => match f {
+            Fault::Overflow => {
+                class = 1;
+                t.overflows = t.overflows +% 1;
+            }
+            Fault::DivZero => {
+                class = 2;
+                t.divisions = t.divisions +% 1;
+            }
+            Fault::Shift => {
+                class = 3;
+                t.shifts = t.shifts +% 1;
+            }
+        },
+    }
+    t.digest = mix(mix(mix(t.digest, class), x as% u64), (x >> 64) as% u64);
+}
+
+fn table(op: usize, t: IntTy, xs: &[i128], ys: &[i128], tally: &mut Tally)
+    requires op < 20
+{
+    for i in 0..xs.len() {
+        for j in 0..ys.len() {
+            note(&mut tally, arith(BINARY[op], t, xs[i], ys[j]));
+        }
+    }
+}
+
+fn complements(t: IntTy, xs: &[i128], tally: &mut Tally) {
+    for i in 0..xs.len() {
+        note(&mut tally, Ok(bitnot(t, xs[i])));
+    }
+}
+
+/// Cast every operand, and then words outside every machine type.
+fn casts(to: IntTy, wrapping: bool, xs: &[i128], tally: &mut Tally) {
+    for i in 0..xs.len() {
+        note(&mut tally, cast(xs[i], to, wrapping));
+    }
+    for i in 0..xs.len() {
+        note(&mut tally, cast(xs[i] *% 0x10000000100000001 -% 3, to, wrapping));
+    }
+}
+
+fn entry(out: &mut Buffer, i: usize, j: usize, t: &Tally)
+    uses alloc
+{
+    field(&mut out, i as u64);
+    field(&mut out, j as u64);
+    field(&mut out, t.values);
+    field(&mut out, t.overflows);
+    field(&mut out, t.divisions);
+    field(&mut out, t.shifts);
+    // The interpreter has further faults, and none of these operations raises one.
+    field(&mut out, 0);
+    field(&mut out, t.digest);
+    out.text("\n");
+}
+
+fn field(out: &mut Buffer, x: u64)
+    uses alloc
+{
+    out.text(" ");
+    out.uint(x);
+}

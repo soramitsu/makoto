@@ -1,0 +1,168 @@
+; Programs for observe.sh next to the shared samples, in the notation of
+; toolchain/validate/val_asm.mkt.
+
+; partial fn main() { let mut again = true; assert true;
+;     while true { while true { if again { again = false; continue 1; } else { break 1; } } } }
+; Both exits name the outer loop.
+base nest
+(package nest)
+(fn main::main () () partial (mut again bool)
+    (do
+        (assert true)
+        (let again true)
+        (while () true () ()
+            (while () true () ()
+                (if again ((store again false) (continue 1)) ((break 1)))))
+        (return)))
+(entry main::main)
+end
+
+base trap
+(package trap)
+(fn main::main () () (do (unreachable)))
+(entry main::main)
+end
+
+; struct Pair { l: Box<u8>, r: Box<u8> }
+; fn replace(pair: Pair, replacement: Box<u8>, left: bool) -> u8: destroy one
+; field, add the other field to its replacement, and destroy both. The
+; programs differ in the drops only.
+base fields
+(package boxes)
+(struct main::Pair (l (Box u8)) (r (Box u8)))
+(fn main::replace ((pair main::Pair) (replacement (Box u8)) (left bool)) u8 pub
+    (mut p main::Pair) (temp t0 u8) (temp t1 u8) (temp t2 u8)
+    (do
+        (let p (move pair))
+        (if left
+            ((drop (p .0)) (let t0 (load (p .1 *))) (store (p .0) (move replacement))
+             (let t1 (load (p .0 *))) (let t2 (+ t0 t1)) (drop (p .0)) (drop (p .1)))
+            ((drop (p .1)) (let t0 (load (p .0 *))) (store (p .1) (move replacement))
+             (let t1 (load (p .1 *))) (let t2 (+ t0 t1)) (drop (p .1)) (drop (p .0))))
+        (return t2)))
+end
+
+; The whole struct is destroyed at the end.
+base whole
+(package boxes)
+(struct main::Pair (l (Box u8)) (r (Box u8)))
+(fn main::replace ((pair main::Pair) (replacement (Box u8)) (left bool)) u8 pub
+    (mut p main::Pair) (temp t0 u8) (temp t1 u8) (temp t2 u8)
+    (do
+        (let p (move pair))
+        (if left
+            ((drop (p .0)) (let t0 (load (p .1 *))) (store (p .0) (move replacement))
+             (let t1 (load (p .0 *))) (let t2 (+ t0 t1)) (drop p))
+            ((drop (p .1)) (let t0 (load (p .0 *))) (store (p .1) (move replacement))
+             (let t1 (load (p .1 *))) (let t2 (+ t0 t1)) (drop p)))
+        (return t2)))
+end
+
+; The replaced field is never destroyed.
+base overwrite
+(package boxes)
+(struct main::Pair (l (Box u8)) (r (Box u8)))
+(fn main::replace ((pair main::Pair) (replacement (Box u8)) (left bool)) u8 pub
+    (mut p main::Pair) (temp t0 u8) (temp t1 u8) (temp t2 u8)
+    (do
+        (let p (move pair))
+        (if left
+            ((let t0 (load (p .1 *))) (store (p .0) (move replacement))
+             (let t1 (load (p .0 *))) (let t2 (+ t0 t1)) (drop (p .0)) (drop (p .1)))
+            ((let t0 (load (p .0 *))) (store (p .1) (move replacement))
+             (let t1 (load (p .1 *))) (let t2 (+ t0 t1)) (drop (p .1)) (drop (p .0))))
+        (return t2)))
+end
+
+; The destroyed field is read.
+base stale
+(package boxes)
+(struct main::Pair (l (Box u8)) (r (Box u8)))
+(fn main::replace ((pair main::Pair) (replacement (Box u8)) (left bool)) u8 pub
+    (mut p main::Pair) (temp t0 u8) (temp t1 u8) (temp t2 u8)
+    (do
+        (let p (move pair))
+        (if left
+            ((drop (p .0)) (let t0 (load (p .0 *))) (store (p .0) (move replacement))
+             (let t1 (load (p .0 *))) (let t2 (+ t0 t1)) (drop (p .0)) (drop (p .1)))
+            ((drop (p .1)) (let t0 (load (p .1 *))) (store (p .1) (move replacement))
+             (let t1 (load (p .1 *))) (let t2 (+ t0 t1)) (drop (p .1)) (drop (p .0))))
+        (return t2)))
+end
+
+; The other field is not destroyed at the end.
+base missing
+(package boxes)
+(struct main::Pair (l (Box u8)) (r (Box u8)))
+(fn main::replace ((pair main::Pair) (replacement (Box u8)) (left bool)) u8 pub
+    (mut p main::Pair) (temp t0 u8) (temp t1 u8) (temp t2 u8)
+    (do
+        (let p (move pair))
+        (if left
+            ((drop (p .0)) (let t0 (load (p .1 *))) (store (p .0) (move replacement))
+             (let t1 (load (p .0 *))) (let t2 (+ t0 t1)) (drop (p .0)))
+            ((drop (p .1)) (let t0 (load (p .0 *))) (store (p .1) (move replacement))
+             (let t1 (load (p .1 *))) (let t2 (+ t0 t1)) (drop (p .1))))
+        (return t2)))
+end
+
+; The replaced field is destroyed twice.
+base double
+(package boxes)
+(struct main::Pair (l (Box u8)) (r (Box u8)))
+(fn main::replace ((pair main::Pair) (replacement (Box u8)) (left bool)) u8 pub
+    (mut p main::Pair) (temp t0 u8) (temp t1 u8) (temp t2 u8)
+    (do
+        (let p (move pair))
+        (if left
+            ((drop (p .0)) (drop (p .0)) (let t0 (load (p .1 *))) (store (p .0) (move replacement))
+             (let t1 (load (p .0 *))) (let t2 (+ t0 t1)) (drop (p .0)) (drop (p .1)))
+            ((drop (p .1)) (drop (p .1)) (let t0 (load (p .0 *))) (store (p .1) (move replacement))
+             (let t1 (load (p .1 *))) (let t2 (+ t0 t1)) (drop (p .1)) (drop (p .0))))
+        (return t2)))
+end
+
+; partial fn count(data: [u8; 3], index: usize, n: u8) -> u8: add one to an
+; element n times and return it.
+base countdown
+(package array)
+(fn main::count ((data (Array u8 3)) (index usize) (n u8)) u8 pub partial
+    (mut a (Array u8 3)) (mut left u8)
+    (temp t0 bool) (temp t1 usize) (temp t2 u8) (temp t3 u8) (temp t4 u8) (temp t5 usize) (temp t6 u8)
+    (do
+        (let a data)
+        (let left n)
+        (while ((let t0 (> left 0u8))) t0 () ()
+            (check t1 index a)
+            (let t2 (load (a [t1])))
+            (let t3 (+ t2 1u8))
+            (store (a [t1]) t3)
+            (let t4 (- left 1u8))
+            (store left t4)
+            (continue 0))
+        (check t5 index a)
+        (let t6 (load (a [t5])))
+        (return t6)))
+end
+
+; The same with the unchecked index in every place.
+base unproven
+(package array)
+(fn main::count ((data (Array u8 3)) (index usize) (n u8)) u8 pub partial
+    (mut a (Array u8 3)) (mut left u8)
+    (temp t0 bool) (temp t1 usize) (temp t2 u8) (temp t3 u8) (temp t4 u8) (temp t5 usize) (temp t6 u8)
+    (do
+        (let a data)
+        (let left n)
+        (while ((let t0 (> left 0u8))) t0 () ()
+            (check t1 index a)
+            (let t2 (load (a [index])))
+            (let t3 (+ t2 1u8))
+            (store (a [index]) t3)
+            (let t4 (- left 1u8))
+            (store left t4)
+            (continue 0))
+        (check t5 index a)
+        (let t6 (load (a [index])))
+        (return t6)))
+end

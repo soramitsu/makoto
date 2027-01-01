@@ -1,0 +1,362 @@
+// Compare the goals of a host trial with its coverage report, and measure the
+// specification rules of the package. Nothing here is evidence for a release.
+//
+//   inspect CORE GOALS LINKED POLICY [--open-goals] < INVENTORY
+//
+// CORE is the output of `makotoc emit-core`, GOALS the report that
+// core-obligations prints for it with --rules=2, --sources and an empty list
+// of verdicts, LINKED the framed stream of `makoto-package locked` and POLICY
+// the package's Kotowari.toml, or - without one. The inventory has one line
+// for each row of the coverage report: identity, class and goal digest, then
+// `proved` or `open`, between tabs. Its order counts.
+//
+// The first line names the package and counts its goals and public functions.
+// --open-goals adds the item kind and place of every open goal. The other
+// lines are functions that a rule for contracts or examples refuses. Such a
+// function is `missing` its declaration or example, or one of its examples
+// has an `open` goal.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_verdict::Reasons;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use rel_core::Core;
+use std::file_args::path_argument;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn complain(a: &[u8], b: &[u8]) uses io {
+    eprint_bytes(b"inspect: ");
+    eprint_bytes(&a);
+    eprint_bytes(&b);
+    eprint_bytes(b"\n");
+}
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let data = match std::file_snapshot::read(&path, 4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    Some(data)
+}
+
+fn read_input() -> Vec<u8> uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    while true {
+        match read_byte() { Some(b) => { cert_text::byte(&mut out, b); }, None => { break; }, }
+    }
+    out
+}
+
+// Both emit-core and core-obligations print a line feed after the JSON.
+// Accept the raw document or that single terminator. The canonical
+// readers must still see every other byte, including any extra space.
+fn document_end(data: &[u8]) -> usize {
+    if data.len() > 0 && data[data.len() - 1] == 10 { return data.len() - 1; }
+    data.len()
+}
+
+fn decode(text: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    image::decode(&s, ty, &text)
+}
+
+fn line_end(t: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < t.len() && t[i] != 10 { i += 1; }
+    i
+}
+
+fn begins(t: &[u8], at: usize, head: &[u8]) -> bool {
+    if at + head.len() > t.len() { return false; }
+    for i in 0usize..head.len() { if t[at + i] != head[i] { return false; } }
+    true
+}
+
+// ---- Goals ------------------------------------------------------------------
+
+struct Goals { ids: List, places: List, open: Vec<usize>, doc: Doc, table: usize }
+
+fn empty() -> Goals uses alloc {
+    Goals { ids: cert_text::list(), places: cert_text::list(), open: vec_new(), doc: cert_value::new(), table: NONE }
+}
+
+// Read the report and require each inventory line to agree with it.
+fn goals(report: &[u8], inventory: &[u8], g: &mut Goals) -> bool uses alloc, io {
+    let mut r = cert_value::new();
+    let mut problem = cert_json::utf8_problem(&report);
+    if problem.len() > 0 { complain(b"unreadable goal report: ", &problem); return false; }
+    let root = cert_json::read(&report, &mut r, &mut problem);
+    if root == NONE { complain(b"unreadable goal report: ", &problem); return false; }
+    let list = cert_value::find(&r, root, b"obligations");
+    if list == NONE { complain(b"the goal report has no obligations", b""); return false; }
+    g.table = cert_value::table(&mut g.doc);
+    let table = g.table;
+    let rows = cert_value::put_array(&mut g.doc, table, b"obligations");
+    let mut from = 0usize;
+    let mut at = cert_value::first(&r, list);
+    while at != NONE {
+        let own = cert_value::find(&r, at, b"id");
+        let class = cert_value::find(&r, at, b"kind");
+        let digest = cert_value::find(&r, at, b"goal");
+        let place = cert_value::find(&r, at, b"location");
+        if own == NONE || class == NONE || digest == NONE || place == NONE { complain(b"unreadable goal report", b""); return false; }
+        let id = cert_value::text(&r, own);
+        let class_text = cert_value::text(&r, class);
+        let digest_text = cert_value::text(&r, digest);
+        let mut wanted: Vec<u8> = vec_new();
+        cert_text::put(&mut wanted, &id);
+        cert_text::put(&mut wanted, b"\t");
+        cert_text::put(&mut wanted, &class_text);
+        cert_text::put(&mut wanted, b"\t");
+        cert_text::put(&mut wanted, &digest_text);
+        cert_text::put(&mut wanted, b"\t");
+        if from >= inventory.len() { complain(b"short coverage inventory", b""); return false; }
+        let stop = line_end(&inventory, from);
+        let status = from + wanted.len();
+        if !begins(&inventory, from, &wanted) || status > stop { complain(b"the coverage report differs at ", &id); return false; }
+        if is(&inventory[status..stop], b"open") { cert_text::cell(&mut g.open, 1); }
+        else if is(&inventory[status..stop], b"proved") { cert_text::cell(&mut g.open, 0); }
+        else { complain(b"unexpected status for ", &id); return false; }
+        let row = cert_value::table(&mut g.doc);
+        cert_value::put_text(&mut g.doc, row, b"id", &id);
+        cert_value::push(&mut g.doc, rows, row);
+        cert_text::push(&mut g.ids, &id);
+        if cert_value::kind(&r, place) == cert_value::NULL { cert_text::push(&mut g.places, b"generated"); }
+        else {
+            let words = cert_value::text(&r, place);
+            cert_text::push(&mut g.places, &words);
+        }
+        from = stop + 1;
+        at = cert_value::next(&r, at);
+    }
+    if from < inventory.len() { complain(b"extra coverage records", b""); return false; }
+    let sorted = cert_text::sorted(&g.ids);
+    let mut i = 1usize;
+    while i < cert_text::entries(&sorted) {
+        let before = cert_text::entry(&sorted, i - 1);
+        if cert_text::compare_entry(&sorted, i, &before) == 0 { complain(b"repeated goal ", &before); return false; }
+        i += 1;
+    }
+    true
+}
+
+// The identities of the replayed goals, or of all of them, in byte order.
+fn proved(g: &Goals, all: bool) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..g.open.len() {
+        if !all && g.open[i] == 1 { continue; }
+        let id = cert_text::entry(&g.ids, i);
+        cert_text::push(&mut out, &id);
+    }
+    cert_text::sorted(&out)
+}
+
+// ---- Items ------------------------------------------------------------------
+
+fn add_name(p: &Image, name: u64, out: &mut List) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    core_types::put_name(&p, name, &mut text);
+    cert_text::push(&mut out, &text);
+}
+
+struct Kinds { tests: List, functions: List, refinements: List, specs: List, lemmas: List, axioms: List, examples: List }
+
+fn kinds(p: &Image) -> Kinds uses alloc {
+    let mut tests = cert_text::list();
+    let mut functions = cert_text::list();
+    let mut refinements = cert_text::list();
+    let mut specs = cert_text::list();
+    let mut lemmas = cert_text::list();
+    let mut axioms = cert_text::list();
+    let mut examples = cert_text::list();
+    let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p, fns) {
+        let f = item(&p, fns, i);
+        let name = get(&p, f, core_ids::FUNC_NAME);
+        if get(&p, f, core_ids::FUNC_TEST) != 0 { add_name(&p, name, &mut tests); } else { add_name(&p, name, &mut functions); }
+    }
+    let types = get(&p, p.root, core_ids::PROGRAM_TYPES);
+    for i in 0usize..len(&p, types) {
+        let t = item(&p, types, i);
+        if image::tag(&p, t) != core_ids::TYPEDEF_REFINE { continue; }
+        add_name(&p, get(&p, image::payload(&p, t), core_ids::REFINEDEF_NAME), &mut refinements);
+    }
+    let models = get(&p, p.root, core_ids::PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&p, models) { add_name(&p, get(&p, item(&p, models, i), core_ids::SPECFN_NAME), &mut specs); }
+    let facts = get(&p, p.root, core_ids::PROGRAM_LEMMAS);
+    for i in 0usize..len(&p, facts) {
+        let l = item(&p, facts, i);
+        let name = get(&p, l, core_ids::LEMMA_NAME);
+        if get(&p, l, core_ids::LEMMA_BODY) == 0 { add_name(&p, name, &mut axioms); } else { add_name(&p, name, &mut lemmas); }
+    }
+    let shown = get(&p, p.root, core_ids::PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p, shown) { add_name(&p, get(&p, item(&p, shown, i), core_ids::EXAMPLE_NAME), &mut examples); }
+    Kinds { tests: cert_text::sorted(&tests), functions: cert_text::sorted(&functions), refinements: cert_text::sorted(&refinements),
+        specs: cert_text::sorted(&specs), lemmas: cert_text::sorted(&lemmas), axioms: cert_text::sorted(&axioms),
+        examples: cert_text::sorted(&examples) }
+}
+
+fn holds(l: &List, name: &[u8]) -> bool { match cert_text::locate(&l, &name) { Some(_) => true, None => false, } }
+
+fn put_kind(k: &Kinds, name: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if holds(&k.tests, &name) { cert_text::put(&mut out, b"test"); return true; }
+    if holds(&k.functions, &name) { cert_text::put(&mut out, b"function"); return true; }
+    if holds(&k.refinements, &name) { cert_text::put(&mut out, b"refinement"); return true; }
+    if holds(&k.specs, &name) { cert_text::put(&mut out, b"spec"); return true; }
+    if holds(&k.lemmas, &name) { cert_text::put(&mut out, b"lemma"); return true; }
+    if holds(&k.axioms, &name) { cert_text::put(&mut out, b"axiom"); return true; }
+    if holds(&k.examples, &name) { cert_text::put(&mut out, b"example"); return true; }
+    false
+}
+
+fn open_goals(g: &Goals, p: &Image, out: &mut Vec<u8>) -> bool uses alloc, io {
+    let k = kinds(&p);
+    for i in 0usize..g.open.len() {
+        if g.open[i] == 0 { continue; }
+        let id = cert_text::entry(&g.ids, i);
+        cert_text::put(&mut out, b"open goal\t");
+        cert_text::put(&mut out, &id);
+        cert_text::put(&mut out, b"\t");
+        if !put_kind(&k, &id[0..cert_names::id_item(&id)], &mut out) { complain(b"no item for the goal ", &id); return false; }
+        cert_text::put(&mut out, b"\t");
+        let place = cert_text::entry(&g.places, i);
+        cert_text::put(&mut out, &place);
+        cert_text::put(&mut out, b"\n");
+    }
+    true
+}
+
+// ---- Specification rules ----------------------------------------------------
+
+// The functions with a declaration in a specification file, as MODULE::NAME.
+// In a framed stream such a file is the section `#spec MODULE`, and an
+// ordinary function there is a declaration.
+fn declared(linked: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut module: Vec<u8> = vec_new();
+    let mut inside = false;
+    let mut at = 0usize;
+    while at < linked.len() {
+        let end = line_end(&linked, at);
+        if linked[at] == 35 {
+            if begins(&linked, at, b"#spec ") { inside = true; cert_text::reset(&mut module, &linked[at + 6..end]); }
+            else if begins(&linked, at, b"#file ") || begins(&linked, at, b"#proof ") { inside = false; }
+        }
+        let mut from = at;
+        if begins(&linked, from, b"pub ") { from += 4; }
+        if begins(&linked, from, b"partial ") { from += 8; }
+        if inside && from <= end && begins(&linked, from, b"fn ") {
+            from += 3;
+            let mut stop = from;
+            while stop < end && (cert_text::is_letter(linked[stop]) || cert_text::is_digit(linked[stop]) || linked[stop] == 95) { stop += 1; }
+            let mut name = cert_text::copy(&module);
+            cert_text::put(&mut name, b"::");
+            cert_text::put(&mut name, &linked[from..stop]);
+            cert_text::push(&mut out, &name);
+        }
+        at = end + 1;
+    }
+    cert_text::sorted(&out)
+}
+
+fn policy(path: &[u8], d: &mut Doc) -> usize uses alloc, fs, io {
+    if is(&path, b"-") { return cert_policy::defaults(&mut d); }
+    let text = match read_file(&path) { Some(text) => text, None => { complain(b"cannot read ", &path); return NONE; }, };
+    let mut list = diag::diagnostics();
+    let p = cert_policy::read(&text, 0, cert_policy::PACKAGE, true, &mut list, &mut d);
+    if p == NONE { complain(b"the package policy is not accepted: ", &path); }
+    p
+}
+
+fn same_reason(a: &Reasons, i: usize, b: &Reasons, j: usize) -> bool uses alloc {
+    let code = cert_verdict::code(&b, j);
+    let subject = cert_verdict::subject(&b, j);
+    let own = cert_verdict::code(&a, i);
+    let name = cert_verdict::subject(&a, i);
+    is(&own, &code) && is(&name, &subject)
+}
+
+// Print the counts, the open goals and the refused functions.
+fn measure(g: &Goals, p: &Image, text: &[u8], core: &Core, linked: &[u8], policy_path: &[u8], detailed: bool) -> bool uses alloc, fs, io {
+    let mut d = cert_value::new();
+    let rules = policy(&policy_path, &mut d);
+    if rules == NONE { return false; }
+    let mut e = cert_value::new();
+    let examples = rel_assemble::examples(&text, &core, &g.doc, g.table, true, &mut e);
+    // A function that a rule names has to be declared in a specification file.
+    let sealed = declared(&linked);
+    let outside = cert_value::array(&mut d);
+    for i in 0usize..rel_core::functions(&core) {
+        if !rel_core::has(&core, i, rel_core::PUBLIC) || rel_core::has(&core, i, rel_core::TEST) || rel_core::has(&core, i, rel_core::INTRINSIC) { continue; }
+        let name = rel_core::name(&text, &core, i);
+        if !holds(&sealed, &name) { cert_value::push_text(&mut d, outside, &name); }
+    }
+    // Crediting every goal in the first pass tells a missing example from an
+    // unproved one.
+    let every = proved(&g, true);
+    let replayed = proved(&g, false);
+    let mut missing = cert_verdict::reasons();
+    cert_verdict::specification(&d, rules, &d, outside, &e, examples, &every, &d, NONE, &mut missing);
+    let mut found = cert_verdict::reasons();
+    cert_verdict::specification(&d, rules, &d, outside, &e, examples, &replayed, &d, NONE, &mut found);
+
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_text(&p, get(&p, p.root, core_ids::PROGRAM_PACKAGE), &mut out);
+    cert_text::put(&mut out, b"\t");
+    cert_text::number(&mut out, g.open.len() as u64);
+    cert_text::put(&mut out, b" goals\t");
+    cert_text::number(&mut out, cert_value::size(&e, examples) as u64);
+    cert_text::put(&mut out, b" public functions\n");
+    if detailed && !open_goals(&g, &p, &mut out) { return false; }
+    for i in 0usize..cert_verdict::count(&found) {
+        let mut known = false;
+        for j in 0usize..cert_verdict::count(&missing) { if same_reason(&found, i, &missing, j) { known = true; } }
+        let code = cert_verdict::code(&found, i);
+        let subject = cert_verdict::subject(&found, i);
+        cert_text::put(&mut out, &code);
+        if known { cert_text::put(&mut out, b"\tmissing\t"); } else { cert_text::put(&mut out, b"\topen\t"); }
+        cert_text::put(&mut out, &subject);
+        cert_text::put(&mut out, b"\n");
+    }
+    print_bytes(&out);
+    true
+}
+
+fn inspect(text: &[u8], report: &[u8], linked: &[u8], policy_path: &[u8], detailed: bool) -> Option<bool> uses alloc, fs, io {
+    let problem = cert_json::utf8_problem(&text);
+    if problem.len() > 0 { complain(b"unreadable Core program: ", &problem); return Some(false); }
+    let p = decode(&text)?;
+    let mut core = rel_core::empty();
+    if !rel_core::open(&text, &mut core) { return None; }
+    let inventory = read_input();
+    let mut g = empty();
+    if !goals(&report, &inventory, &mut g) { return Some(false); }
+    Some(measure(&g, &p, &text, &core, &linked, &policy_path, detailed))
+}
+
+fn work() -> Option<bool> uses alloc, env, fs, io {
+    let core_path = path_argument(1)?;
+    let report_path = path_argument(2)?;
+    let linked_path = path_argument(3)?;
+    let policy_path = path_argument(4)?;
+    let mut tail = [0u8; 1];
+    let mut detailed = false;
+    if os_arg(5, &mut tail) != -2 {
+        let flag = path_argument(5)?;
+        if !is(&flag, b"--open-goals") || os_arg(6, &mut tail) != -2 { return None; }
+        detailed = true;
+    }
+    let text = read_file(&core_path)?;
+    let report = read_file(&report_path)?;
+    let linked = read_file(&linked_path)?;
+    inspect(&text[0..document_end(&text)], &report[0..document_end(&report)], &linked, &policy_path, detailed)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match work() {
+        Some(good) => { return if good { 0u8 } else { 1u8 }; }
+        None => { complain(b"cannot read these files. usage: inspect CORE GOALS LINKED POLICY [--open-goals] < INVENTORY", b""); return 2; }
+    }
+}

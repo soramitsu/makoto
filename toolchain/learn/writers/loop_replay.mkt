@@ -1,0 +1,149 @@
+// Check the generated functions without importing the fitter, planner,
+// row iterator or rule evaluators. In particular check empty successes
+// separately from failure, which is otherwise also an empty vector.
+fn decreasing(bytes: &[u8], x: usize, size: usize) {
+    assert bytes.len() == size;
+    for k in 0usize..size {
+        let v = if k < x { (x-k) as u8 } else { 0u8 };
+        assert bytes[k] == v;
+    }
+}
+
+#[test]
+fn capped_countdowns() uses alloc {
+    let caps = [0usize,1,2,3,15,16,17,63,64,65,128,255,256,257,1023,1024,1025];
+    for i in 0usize..256 {
+        let x = i as u8;
+        let fixed = default_cap(x);
+        let n = if i < 3 { 4096usize } else { i-3 };
+        decreasing(&fixed,i,n);
+        for j in 0usize..caps.len() {
+            let cap = caps[j];
+            let count = if n < cap { n } else { cap };
+            let eq = to_three(x,cap);
+            decreasing(&eq,i,count);
+            let slow = to_three_slow(x,cap);
+            decreasing(&slow,i,count);
+            let le = below(x,cap);
+            let take = if i < 3 { 0usize } else { count };
+            decreasing(&le,i,take);
+            let hit = first_high(x,cap);
+            let bound = if cap < 256 { cap } else { 256usize };
+            decreasing(&hit,i,bound);
+        }
+    }
+}
+
+fn success(x: u8, limit: usize, expected: usize) -> bool uses alloc {
+    let v: Vec<u8> = match try_probe(x,limit) { Ok(bytes) => bytes, Err(_) => { return false; }, };
+    decreasing(&v,x as usize,expected);
+    true
+}
+
+#[test]
+fn probe_before_reserving() uses alloc {
+    let caps = [0usize,1,255,1023,1024,1025,1026,usize::MAX];
+    for i in 0usize..5 {
+        let end = if i == 0 { 0usize } else { 1022+i };
+        for j in 0usize..caps.len() {
+            let limit = caps[j];
+            let count = if limit < end { limit } else { end };
+            let v = probe(i as u8,limit);
+            decreasing(&v,i,count);
+            assert success(i as u8,limit,count);
+        }
+    }
+}
+
+fn alternating(count: usize) -> bool uses alloc {
+    let v: Vec<u8> = match try_eight(9,count) { Ok(bytes) => bytes, Err(_) => { return false; }, };
+    assert v.len() == count*8;
+    for k in 0usize..count {
+        let byte = if k%2 == 0 { 9u8 } else { 246u8 };
+        for c in 0usize..8 { assert v[8*k+c] == byte; }
+    }
+    true
+}
+
+fn high(x: u8, limit: usize, size: usize) -> bool uses alloc {
+    let v: Vec<u8> = match try_high(x,limit) { Ok(bytes) => bytes, Err(_) => { return false; }, };
+    decreasing(&v,x as usize,size);
+    true
+}
+
+#[test]
+fn single_rows_block_tails_and_size_errors() uses alloc {
+    for i in 0usize..70 { assert alternating(i); }
+    assert !alternating(usize::MAX);
+    assert !alternating((usize::MAX/2)/8+1);
+    let failed = alternate8(9,usize::MAX);
+    assert failed.len() == 0;
+    let missed = to_three(2,usize::MAX);
+    assert missed.len() == 0;
+    assert high(255,0,0) && high(200,usize::MAX,256);
+    let early = terminal(3,usize::MAX);
+    assert early.len() == 0;
+    let later = terminal(4,usize::MAX);
+    assert later.len() == 9;
+    for i in 0usize..9 { assert later[i] == 4; }
+}
+
+#[test]
+fn two_moving_channels_and_wrapped_positions() uses alloc {
+    for i in 0usize..256 {
+        let n = (i+1)/2;
+        let v = cross(i as u8,usize::MAX);
+        assert v.len() == 2*n;
+        for k in 0usize..n {
+            assert v[2*k] == (i-k) as u8 && v[2*k+1] == k as u8;
+        }
+    }
+    let phases = position(0,1025);
+    assert phases.len() == 1025;
+    let direct = translations(255,1025);
+    assert direct.len() == 2050;
+    for i in 0usize..1025 {
+        assert phases[i] == (i%256) as u8;
+        let a = if i < 85 { (255-3*i) as u8 } else { 0u8 };
+        let b = if i < 128 { (2*i) as u8 } else { 255u8 };
+        assert direct[2*i] == a && direct[2*i+1] == b;
+    }
+}
+
+fn stamped_rows(v: &[u8], x: u8, y: u8, predicted: usize, stamped: bool) {
+    assert v.len() == 3*predicted;
+    for k in 0usize..predicted {
+        let a = if k%2 == 0 { x } else { y };
+        let b = if k%2 == 0 { y } else { x };
+        let sum = (b as usize)+k;
+        let clipped = if sum > 255 { 255u8 } else { sum as u8 };
+        let middle = if !stamped && k == 0 { 0u8 } else { clipped };
+        assert v[3*k] == a && v[3*k+1] == middle && v[3*k+2] == b;
+    }
+}
+
+fn checked_handoff(x: u8, y: u8) -> bool uses alloc {
+    let v: Vec<u8> = match try_handoff(x,y) { Ok(bytes) => bytes, Err(_) => { return false; }, };
+    stamped_rows(&v,x,y,x as usize,true);
+    true
+}
+
+#[test]
+fn pairs_odd_tails_and_signed_lengths() uses alloc {
+    let other = [0u8,1,100,254,255];
+    for i in 0usize..256 {
+        for j in 0usize..other.len() {
+            let x = i as u8;
+            let y = other[j];
+            let fast = handoff(x,y);
+            let slow = handoff_slow(x,y);
+            stamped_rows(&fast,x,y,i,true);
+            stamped_rows(&slow,x,y,i,true);
+            assert checked_handoff(x,y);
+            let delta = if 2*i > y as usize { 2*i-(y as usize) } else { 0usize };
+            let n = if delta > 255 { 255usize } else { delta };
+            let generic = recurrent(x,y);
+            stamped_rows(&generic,x,y,n,false);
+        }
+    }
+}

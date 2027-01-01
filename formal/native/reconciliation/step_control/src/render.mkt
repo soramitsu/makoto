@@ -1,0 +1,285 @@
+// Share equal subtrees and write them as Lean definitions.
+use names::procedures;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::sail_syntax::refuse;
+use terms::deny;
+use terms::extended1;
+use terms::list0;
+use terms::literal;
+use terms::lookup;
+use terms::member;
+use terms::node1;
+use terms::node2;
+use terms::node3;
+use terms::spelling;
+use terms::word;
+
+fn tag_of(p: &Reader, id: usize) -> Option<Vec<u8>> uses alloc {
+    let head = get(&p.terms,id,0)?;
+    spelling(&p,head)
+}
+
+pub fn dag() -> Dag { Dag { of: vec_new(), nodes: vec_new() } }
+
+fn found(d: &Dag, id: usize) -> Option<usize> {
+    if id >= d.of.len() || d.of[id] == 0 { return None; }
+    Some(d.of[id]-1)
+}
+
+fn add(d: &mut Dag, id: usize, row: usize) -> Option<usize> uses alloc {
+    let n = d.nodes.len();
+    let room = vec_try_reserve(&mut d.nodes,1);
+    if !room || id == usize::MAX || n == usize::MAX { return None; }
+    vec_push(&mut d.nodes,row);
+    let mut fuel = if id > d.of.len() { id-d.of.len() } else { 0usize };
+    fuel += 1;
+    while d.of.len() <= id && fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let more = vec_try_reserve(&mut d.of,1);
+        if !more { return None; }
+        vec_push(&mut d.of,0);
+    }
+    if id >= d.of.len() { return None; }
+    d.of[id] = n+1;
+    Some(n)
+}
+
+fn children(p: &Reader, id: usize) -> Option<usize> uses alloc {
+    let tag = tag_of(&p,id)?;
+    if member(b"test call",&tag) { return Some(2); }
+    if member(b"reset advance write unmatched discard",&tag) { return Some(1); }
+    Some(0)
+}
+
+// Children come before the node that refers to them.
+pub fn intern(p: &mut Reader, d: &mut Dag, id: usize, depth: usize) -> Option<usize> {
+    if depth == 0 { refuse(&mut p,b"nested tree limit"); return None; }
+    match found(&d,id) { Some(n) => { return Some(n); }, None => (), }
+    let n = length(&p.terms,id)?;
+    let below = children(&p,id)?;
+    if below >= n { return None; }
+    let mut row = id;
+    if below > 0 {
+        row = list0(&mut p)?;
+        for i in 0usize..n-below {
+            let item = get(&p.terms,id,i)?;
+            row = extended1(&mut p,row,item)?;
+        }
+        for i in n-below..n {
+            let child = get(&p.terms,id,i)?;
+            let at = intern(&mut p,&mut d,child,depth-1)?;
+            let k = std::json_pool::integer(&mut p.terms,at as BigInt)?;
+            row = extended1(&mut p,row,k)?;
+        }
+    }
+    add(&mut d,id,row)
+}
+
+fn term(p: &mut Reader, out: &mut Writer, id: usize, depth: usize) -> Option<()>
+    uses alloc decreases depth
+{
+    if depth == 0 { refuse(&mut p,b"nested tree limit"); return None; }
+    let tag = tag_of(&p,id)?;
+    if equal(&tag,b"reg") {
+        let key = get(&p.terms,id,1)?;
+        let name = spelling(&p,key)?;
+        put(&mut out,b"(.reg .");
+        put(&mut out,&name);
+        put(&mut out,b")");
+        return Some(());
+    }
+    let bare = equal(&tag,b"tag") || equal(&tag,b"payload");
+    if !bare { put(&mut out,b"("); }
+    put(&mut out,b".");
+    if !member(b"tag payload lit arg answer slice pipe cat add32 add64 eq lt",&tag) {
+        deny(&mut p,b"unrendered term ",id);
+        return None;
+    }
+    put(&mut out,&tag);
+    if bare { return Some(()); }
+    let n = length(&p.terms,id)?;
+    if n == 1 { put(&mut out,b" "); }
+    if n < 1 { return None; }
+    for i in 1usize..n {
+        put(&mut out,b" ");
+        let child = get(&p.terms,id,i)?;
+        match length(&p.terms,child) {
+            Some(_) => { term(&mut p,&mut out,child,depth-1)?; },
+            None => {
+                let raw = encoded(&p.terms,child)?;
+                put(&mut out,&raw);
+            },
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn edge(p: &Reader, out: &mut Writer, row: usize, i: usize) -> Option<()> uses alloc {
+    let child = get(&p.terms,row,i)?;
+    let raw = encoded(&p.terms,child)?;
+    put(&mut out,b" n");
+    put(&mut out,&raw);
+    Some(())
+}
+
+fn text_at(p: &Reader, row: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let child = get(&p.terms,row,i)?;
+    spelling(&p,child)
+}
+
+fn node(p: &mut Reader, out: &mut Writer, row: usize, live: bool) -> Option<()> uses alloc {
+    let tag = tag_of(&p,row)?;
+    if equal(&tag,b"ret") {
+        put(&mut out,b".ret ");
+        let first = get(&p.terms,row,1)?;
+        term(&mut p,&mut out,first,256)?;
+        put(&mut out,b" ");
+        let second = get(&p.terms,row,2)?;
+        return term(&mut p,&mut out,second,256);
+    }
+    if equal(&tag,b"stop") { put(&mut out,b".stop"); return Some(()); }
+    if equal(&tag,b"raise") { put(&mut out,b".propagate"); return Some(()); }
+    if equal(&tag,b"outside") {
+        let name = text_at(&p,row,1)?;
+        put(&mut out,b".outside .");
+        put(&mut out,&name);
+        return Some(());
+    }
+    if equal(&tag,b"call") {
+        let name = text_at(&p,row,1)?;
+        let table = procedures()?;
+        match lookup(&table,&name) {
+            Some(label) => { put(&mut out,b".call (.inner ."); put(&mut out,&label); put(&mut out,b") ["); },
+            None => { put(&mut out,b".call (.outer \""); put(&mut out,&name); put(&mut out,b"\") ["); },
+        }
+        let args = get(&p.terms,row,2)?;
+        let n = length(&p.terms,args)?;
+        for i in 0usize..n {
+            if i != 0 { put(&mut out,b", "); }
+            let arg = get(&p.terms,args,i)?;
+            term(&mut p,&mut out,arg,256)?;
+        }
+        put(&mut out,b"]");
+        edge(&p,&mut out,row,3)?;
+        return edge(&p,&mut out,row,4);
+    }
+    if equal(&tag,b"test") {
+        put(&mut out,b".test ");
+        let test = get(&p.terms,row,1)?;
+        term(&mut p,&mut out,test,256)?;
+        edge(&p,&mut out,row,2)?;
+        return edge(&p,&mut out,row,3);
+    }
+    if equal(&tag,b"write") {
+        let name = text_at(&p,row,1)?;
+        put(&mut out,b".write .");
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        let value = get(&p.terms,row,2)?;
+        term(&mut p,&mut out,value,256)?;
+        return edge(&p,&mut out,row,3);
+    }
+    if equal(&tag,b"advance") {
+        let how = get(&p.terms,row,1)?;
+        if has_tag(&p.terms,how,b"runtime") {
+            if !live { refuse(&mut p,b"unrendered control"); return None; }
+            let step = get(&p.terms,how,1)?;
+            let raw = encoded(&p.terms,step)?;
+            put(&mut out,b"Live.advance Live.emission ");
+            put(&mut out,&raw);
+        } else if length(&p.terms,how) != None { refuse(&mut p,b"unknown increment"); return None; }
+        else {
+            let raw = encoded(&p.terms,how)?;
+            put(&mut out,b".advance ");
+            put(&mut out,&raw);
+        }
+        return edge(&p,&mut out,row,2);
+    }
+    if !member(b"reset unmatched discard",&tag) { refuse(&mut p,b"unrendered control"); return None; }
+    put(&mut out,b".");
+    put(&mut out,&tag);
+    edge(&p,&mut out,row,1)
+}
+
+pub fn definitions(p: &mut Reader, d: &Dag, live: bool) -> Option<Vec<u8>> {
+    if d.nodes.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..d.nodes.len() {
+        put(&mut out,b"def n");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Tree := ");
+        node(&mut p,&mut out,d.nodes[i],live)?;
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn rendered(p: &mut Reader, d: &Dag, live: bool) -> Option<Vec<u8>> {
+    if d.nodes.len() == 0 { return None; }
+    let mut rows = list0(&mut p)?;
+    for i in 0usize..d.nodes.len() {
+        let mut out = writer();
+        node(&mut p,&mut out,d.nodes[i],live)?;
+        let text = finish(out)?;
+        let id = word(&mut p,&text)?;
+        rows = extended1(&mut p,rows,id)?;
+    }
+    encoded(&p.terms,rows)
+}
+
+pub fn listed(p: &Reader, d: &Dag) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..d.nodes.len() {
+        if i != 0 { put(&mut out,b","); }
+        let raw = encoded(&p.terms,d.nodes[i])?;
+        put(&mut out,&raw);
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() < 2 { return None; }
+    Some(text)
+}
+
+pub fn guarded(p: &mut Reader, id: usize, depth: usize) -> Option<usize> {
+    if depth == 0 { refuse(&mut p,b"nested tree limit"); return None; }
+    let n = match length(&p.terms,id) { Some(k) => k, None => { return Some(id); }, };
+    if n == 0 { return Some(id); }
+    if has_tag(&p.terms,id,b"unmatched") || has_tag(&p.terms,id,b"discard") {
+        let why = word(&mut p,b"pending")?;
+        return node1(&mut p,b"outside",why);
+    }
+    if has_tag(&p.terms,id,b"advance") {
+        let key = word(&mut p,b"enc")?;
+        let enc = node1(&mut p,b"reg",key)?;
+        let two = literal(&mut p,2)?;
+        let test = node2(&mut p,b"eq",enc,two)?;
+        let why = word(&mut p,b"shortPC")?;
+        let outside = node1(&mut p,b"outside",why)?;
+        let inner = get(&p.terms,id,2)?;
+        let rest = guarded(&mut p,inner,depth-1)?;
+        let yes = load(&mut p.terms,b"true")?;
+        let step = node2(&mut p,b"advance",yes,rest)?;
+        return node3(&mut p,b"test",test,outside,step);
+    }
+    let mut out = list0(&mut p)?;
+    for i in 0usize..n {
+        let child = get(&p.terms,id,i)?;
+        let value = guarded(&mut p,child,depth-1)?;
+        out = extended1(&mut p,out,value)?;
+    }
+    Some(out)
+}

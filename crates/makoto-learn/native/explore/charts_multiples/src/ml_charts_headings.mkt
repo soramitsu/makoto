@@ -1,0 +1,122 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{datum_at, name_within, plain_name};
+use ml_charts_text::{count, counted};
+use ml_geometry::Point;
+use ml_real::{clamp, max};
+
+/// A name in bold type. Each word is a group of its own, because the plotting library breaks lines outside groups only.
+fn bold_words(b: &mut Buffer, name: &[u8])
+    uses alloc
+{
+    let mut deep: i64 = 0;
+    // 1 after a backslash, and 2 after a letter of a command, whose space belongs to it.
+    let mut command: u8 = 0;
+    b.text("\\bf{");
+    for i in 0..name.len() {
+        let c = name[i];
+        if c == 123 && command != 1 {
+            deep = deep +% 1;
+        }
+        if c == 125 && command != 1 {
+            deep = deep -% 1;
+        }
+        if c == 32 && deep == 0 && command == 0 {
+            b.text("} \\bf{");
+        } else {
+            b.byte(c);
+        }
+        let letter = c >= 65 && c <= 90 || c >= 97 && c <= 122;
+        command = if command != 0 && letter {
+            2
+        } else {
+            if c == 92 && command != 1 { 1 } else { 0 }
+        };
+    }
+    b.text("}");
+}
+
+pub fn name_panel(f: &mut Figure, whole: &[u8], wide: f64, stated: bool) {
+    let h = f.here;
+    let t = f.theme;
+    let mut b = Buffer::new();
+    // Bold characters are wider by a tenth.
+    let own = name_within(&whole, 0.9 * wide, &t);
+    match own {
+        Ok(name) => bold_words(&mut b, &name),
+        Err(e) => f.failed(e),
+    }
+    if stated && h < f.panels.len() && f.panels[h].title.len() > 0 {
+        b.text(" ");
+        b.text(&f.panels[h].title);
+    }
+    match b.finish() {
+        Ok(text) => f.title(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn heading(f: &mut Figure, among: &Levels, all: usize) {
+    let mut b = Buffer::new();
+    b.text(&among.name);
+    b.text(": \\it{n} = ");
+    count(&mut b, all -% among.missing);
+    if among.missing > 0 {
+        b.text(", ");
+        count(&mut b, among.missing);
+        b.text(" without a level left out");
+    }
+    match b.finish() {
+        Ok(text) => f.heading(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn describe(f: &mut Figure, among: &Levels, all: usize) {
+    let mut b = Buffer::new();
+    b.text("A panel for each level of ");
+    plain_name(&mut b, &among.name);
+    b.text(": ");
+    for k in 0..among.names.len() {
+        if k > 0 {
+            b.text(", ");
+        }
+        plain_name(&mut b, &among.names[k]);
+    }
+    b.text(". ");
+    counted(&mut b, among.missing, "row");
+    b.text(" of ");
+    count(&mut b, all);
+    b.text(" without a level left out. The panels, in this order: ");
+    let own = mem_replace(&mut f.about, vec_new());
+    b.text(&own);
+    match b.finish() {
+        Ok(text) => {
+            f.about = text;
+        }
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn outlined(f: &mut Figure, first: &Figure, places: &[Plot], cols: usize) {
+    for k in 0..places.len() {
+        if cols > 0 && k < first.panels.len() {
+            f.panel(k / cols, k % cols);
+            let p = places[k];
+            let a = datum_at(&p, Point { x: p.area.left, y: p.area.bottom });
+            let b = datum_at(&p, Point { x: p.area.right, y: p.area.top });
+            f.x_range(a.x, b.x);
+            f.y_range(a.y, b.y);
+            f.title(&first.panels[k].title);
+        }
+    }
+}
+
+pub fn title_lines(among: &Levels, wide: f64, size: f64) -> f64 {
+    let mut most: usize = 0;
+    for k in 0..among.names.len() {
+        if among.names[k].len() > most {
+            most = among.names[k].len();
+        }
+    }
+    clamp(f64_ceil((most as% f64 + 12.0) * 0.5 * size / max(wide, 1.0)), 1.0, 4.0)
+}

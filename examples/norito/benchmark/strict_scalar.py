@@ -10,8 +10,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-SELFHOST = ROOT / "selfhost"
-SEED = ROOT / "target/selfhost/makoto-seed"
+TOOLCHAIN = ROOT / "toolchain"
+SEED = ROOT / "target/toolchain/makoto-seed"
 KERNEL = ROOT / "crates/makoto-cgen/src/crc64.c"
 KERNEL_HASH = "68c2b77c848717c1f71fb37342cc2acbddf65f968c5d397b6d5fee413f964ee1"
 FLAGS = ["-std=c11", "-O3", "-fwrapv", "-fno-strict-aliasing", "-fno-builtin",
@@ -132,7 +132,7 @@ def compile_objects(tmp, seed, flags):
 
 def driver_source(tmp, seed, main, modules, directory=HERE):
     source = subprocess.check_output([
-        "sh", SELFHOST / "maintainer/reference-input.sh", directory / main, tmp / "src",
+        "sh", TOOLCHAIN / "maintainer/reference-input.sh", directory / main, tmp / "src",
         "bytes", "decimal", "crc64_xz", "little_endian", "--", "hooks", "timing", *modules,
     ])
     return bind_driver(subprocess.check_output([seed], input=source).decode())

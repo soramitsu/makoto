@@ -1,0 +1,662 @@
+// Lean proofs for the obligations of a package. A stored object saves the
+// making of a proof but never its replay: every result here comes from a
+// fresh replay in the pinned kernel.
+//
+// Interface
+//   library_digest(carried)            the identity of the proof library
+//   key(library, base, id, script)     the name of a stored object
+//   attempt(t, b, jobs, store, again)  one Result for each job, in order
+//   attempt_all(t, b, jobs, store, again, processes)
+//                                      the same in several processes
+//   worker()                           what such a process does. The main
+//                                      function calls it for the argument
+//                                      WORKER.
+//   declaration_at(text, line)         the declaration of a generated line
+//
+// `store` is a directory, or empty for none. `again` replays a new object
+// once more from the bytes that are kept, as every release does.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::put;
+use ln_base::Base;
+use ln_toolchain::Toolchain;
+use src_object::Object;
+use src_object::below;
+use std::byte_index::compare;
+
+pub const ACCEPTED: usize = 0;
+pub const NO_EVIDENCE: usize = 1;
+pub const REJECTED: usize = 2;
+pub const INCONCLUSIVE: usize = 3;
+const REASONS: [u8; 42] = b"accepted no_evidence rejected inconclusive";
+
+pub fn reason(kind: usize) -> Vec<u8> uses alloc { cert_text::word(&REASONS,kind) }
+
+pub const WORKER: [u8; 14] = b"__lean-attempt";
+pub const PORTFOLIO: [u8; 12] = b"ukehi_auto/1";
+const MISSING: [u8; 51] = b"K0402 worker did not supply a verdict for this goal";
+
+// Obligation ids and the normal form of the script for each.
+pub struct Jobs { pub library: Vec<u8>, pub ids: List, pub scripts: List }
+
+// `problems` starts with a code. `notes` are separated by a NUL byte.
+// `cached` is 1 for a proof that came from the store.
+pub struct Results { pub kinds: Vec<usize>, pub cached: Vec<usize>, pub problems: List, pub notes: List, pub axioms: List, pub objects: List }
+
+pub fn results() -> Results uses alloc {
+    Results { kinds: vec_new(), cached: vec_new(), problems: cert_text::list(), notes: cert_text::list(), axioms: cert_text::list(), objects: cert_text::list() }
+}
+
+pub fn count(r: &Results) -> usize { r.kinds.len() }
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+pub fn open(r: &mut Results, kind: usize, problem: &[u8], notes: &[u8]) uses alloc {
+    cert_text::cell(&mut r.kinds,kind);
+    cert_text::cell(&mut r.cached,0);
+    cert_text::push(&mut r.problems,&problem);
+    cert_text::push(&mut r.notes,&notes);
+    cert_text::push(&mut r.axioms,b"");
+    cert_text::push(&mut r.objects,b"");
+}
+
+fn proved(r: &mut Results, cached: usize, axioms: &[u8], object: &[u8]) uses alloc {
+    cert_text::cell(&mut r.kinds,ACCEPTED);
+    cert_text::cell(&mut r.cached,cached);
+    cert_text::push(&mut r.problems,b"");
+    cert_text::push(&mut r.notes,b"");
+    cert_text::push(&mut r.axioms,&axioms);
+    cert_text::push(&mut r.objects,&object);
+}
+
+pub fn unanswered(r: &mut Results) uses alloc { open(&mut r,INCONCLUSIVE,&MISSING,b""); }
+
+const MODULES: [u8; 18] = b"lean/Makoto/Proof/";
+
+// The proof modules that this program carries, in the order of their names.
+pub fn library_digest(carried: &Object) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let all = cert_value::array(&mut d);
+    for i in 0usize..src_object::files(&carried) {
+        let name = src_object::name(&carried,i);
+        if name.len() <= MODULES.len() { continue; }
+        if !is(&name[0..MODULES.len()],&MODULES) { continue; }
+        let text = src_object::contents(&carried,i);
+        let own = cert_digest::of(b"source",&text);
+        let row = cert_value::array(&mut d);
+        cert_value::push_text(&mut d,row,&name[5..name.len()]);
+        cert_value::push_text(&mut d,row,&own);
+        cert_value::push(&mut d,all,row);
+    }
+    let words = cert_value::canonical(&d,all);
+    cert_digest::of(b"proof-library",&words)
+}
+
+// A change to the native code generator leaves a proof term as it is, so
+// the key names only what the search depends on.
+pub fn key(library: &[u8], base: &[u8], id: &[u8], script: &[u8]) -> Vec<u8> uses alloc {
+    let own = cert_digest::of(b"script",&script);
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"proof_library",&library);
+    cert_value::put_text(&mut d,n,b"portfolio",&PORTFOLIO);
+    cert_value::put_text(&mut d,n,b"base",&base);
+    cert_value::put_text(&mut d,n,b"goal",&id);
+    cert_value::put_text(&mut d,n,b"script",&own);
+    let words = cert_value::canonical(&d,n);
+    let whole = cert_digest::of(b"tool",&words);
+    ln_toolchain::digits(&whole)
+}
+
+fn stored(store: &[u8], name: &[u8], object: &mut Vec<u8>) -> bool uses alloc,fs {
+    if store.len() == 0 { return false; }
+    let path = below(&store,&name);
+    let wrong = ln_process::read_regular(&path,ln_evidence::LARGEST,&mut object);
+    wrong.len() == 0
+}
+
+// Only a producer says that there is no proof. A watchdog, a sandbox that
+// is not there or a replay that broke off says nothing about the goal.
+fn unproduced(r: &mut Results, problem: &[u8], notes: &[u8]) uses alloc {
+    if ln_process::has_code(&problem,b"W0005") {
+        let words = ln_process::message(&problem);
+        let told = cert_text::fill(b"K0205 the producer sandbox could not start: {}",&words,b"",b"");
+        open(&mut r,INCONCLUSIVE,&told,b"no proof script was elaborated; run kamotsu from a shell that is not itself sandboxed");
+        return;
+    }
+    let mut kind = INCONCLUSIVE;
+    if ln_process::has_code(&problem,b"W0006") { kind = NO_EVIDENCE; }
+    if ln_process::has_code(&problem,b"W0007") { kind = REJECTED; }
+    open(&mut r,kind,&problem,&notes);
+}
+
+// Move result `i` of a replay behind the others.
+pub fn judged(r: &mut Results, v: &ln_driver::Results, i: usize, cached: usize, object: &[u8]) uses alloc {
+    if i >= ln_driver::count(&v) { unanswered(&mut r); return; }
+    if v.kinds[i] == ln_verdict::ACCEPTED { let axioms = cert_text::entry(&v.axioms,i); proved(&mut r,cached,&axioms,&object); return; }
+    let words = cert_text::entry(&v.problems,i);
+    let mut kind = INCONCLUSIVE;
+    if v.kinds[i] == ln_verdict::REJECTED { kind = REJECTED; }
+    open(&mut r,kind,&words,b"");
+}
+
+pub fn attempt(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bool) -> Results uses alloc,env,fs,time {
+    let all = cert_text::entries(&jobs.ids);
+    // What waits for a replay, with its place among the jobs.
+    let mut ids = cert_text::list();
+    let mut objects = cert_text::list();
+    let mut names = cert_text::list();
+    let mut found: Vec<usize> = vec_new();
+    let mut wanted = cert_text::list();
+    let mut scripts = cert_text::list();
+    for i in 0usize..all {
+        let id = cert_text::entry(&jobs.ids,i);
+        let script = cert_text::entry(&jobs.scripts,i);
+        let name = key(&jobs.library,&b.digest,&id,&script);
+        cert_text::push(&mut names,&name);
+        let mut object: Vec<u8> = vec_new();
+        if stored(&store,&name,&mut object) {
+            cert_text::cell(&mut found,1);
+            cert_text::push(&mut ids,&id);
+            cert_text::push(&mut objects,&object);
+            continue;
+        }
+        cert_text::cell(&mut found,0);
+        cert_text::push(&mut wanted,&id);
+        cert_text::push(&mut scripts,&script);
+    }
+    let known = ln_driver::check_many(&t,&b,&ids,&objects);
+    let made = ln_driver::produce_many(&t,&b,&wanted,&scripts);
+    let fresh = replayed(&t,&b,&wanted,&made,again);
+    let mut out = results();
+    let mut at_known = 0usize;
+    let mut at_new = 0usize;
+    for i in 0usize..all {
+        if found[i] == 1 {
+            let object = cert_text::entry(&objects,at_known);
+            judged(&mut out,&known,at_known,1,&object);
+            at_known += 1;
+            continue;
+        }
+        settle(&mut out,&made,&fresh,at_new,again);
+        at_new += 1;
+        if out.kinds[i] == ACCEPTED && store.len() > 0 {
+            let name = cert_text::entry(&names,i);
+            let object = cert_text::entry(&out.objects,i);
+            keep(&store,&name,&object);
+        }
+    }
+    out
+}
+
+// The new objects from the bytes that are kept, in the order of `made`.
+fn replayed(t: &Toolchain, b: &Base, ids: &List, made: &ln_driver::Results, again: bool) -> ln_driver::Results uses alloc,env,fs,time {
+    let mut chosen = cert_text::list();
+    let mut objects = cert_text::list();
+    if again {
+        for i in 0usize..ln_driver::count(&made) {
+            if made.kinds[i] != ln_verdict::ACCEPTED { continue; }
+            let id = cert_text::entry(&ids,i);
+            let object = cert_text::entry(&made.objects,i);
+            cert_text::push(&mut chosen,&id);
+            cert_text::push(&mut objects,&object);
+        }
+    }
+    ln_driver::check_many(&t,&b,&chosen,&objects)
+}
+
+fn settle(out: &mut Results, made: &ln_driver::Results, fresh: &ln_driver::Results, i: usize, again: bool) uses alloc {
+    if i >= ln_driver::count(&made) { unanswered(&mut out); return; }
+    if made.kinds[i] != ln_verdict::ACCEPTED {
+        let words = cert_text::entry(&made.problems,i);
+        let notes = cert_text::entry(&made.notes,i);
+        unproduced(&mut out,&words,&notes);
+        return;
+    }
+    let object = cert_text::entry(&made.objects,i);
+    if !again { judged(&mut out,&made,i,0,&object); return; }
+    let mut before = 0usize;
+    for k in 0usize..i { if made.kinds[k] == ln_verdict::ACCEPTED { before += 1; } }
+    judged(&mut out,&fresh,before,0,&object);
+}
+
+// The store only saves time, so a failure to write is no problem.
+fn keep(store: &[u8], name: &[u8], object: &[u8]) uses alloc,env,fs {
+    if host::create_directories(&store) < 0 { return; }
+    let path = below(&store,&name);
+    let _kept = host::publish(&path,&object);
+}
+
+// Fields between two processes: eight bytes for the size, then the bytes.
+fn field(out: &mut Vec<u8>, part: &[u8]) uses alloc {
+    let mut size = [0u8;8];
+    let good = std::little_endian::store64(&mut size,0,part.len() as u64);
+    assert good;
+    put(&mut out,&size);
+    put(&mut out,&part);
+}
+
+pub fn count_field(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,n as u64);
+    field(&mut out,&words);
+}
+
+struct Fields { good: bool, at: usize }
+
+fn taken(all: &[u8], f: &mut Fields) -> Vec<u8> uses alloc {
+    if !f.good || all.len()-f.at < 8 { f.good = false; return copy(b""); }
+    let size = std::little_endian::load64(&all,f.at);
+    let from = f.at+8;
+    if size > (all.len()-from) as u64 { f.good = false; return copy(b""); }
+    let end = from+size as usize;
+    f.at = end;
+    copy(&all[from..end])
+}
+
+fn taken_count(all: &[u8], f: &mut Fields) -> usize uses alloc {
+    let words = taken(&all,&mut f);
+    match cert_names::parse_decimal(&words) { Some(n) => { return n as usize; }, None => {}, }
+    f.good = false;
+    0
+}
+
+fn piece(jobs: &Jobs, from: usize, to: usize) -> Jobs uses alloc {
+    let library = copy(&jobs.library);
+    let mut out = Jobs { library: library, ids: cert_text::list(), scripts: cert_text::list() };
+    for i in from..to {
+        let id = cert_text::entry(&jobs.ids,i);
+        let script = cert_text::entry(&jobs.scripts,i);
+        cert_text::push(&mut out.ids,&id);
+        cert_text::push(&mut out.scripts,&script);
+    }
+    out
+}
+
+fn request(b: &Base, jobs: &Jobs, store: &[u8], again: bool, queue: &[u8], width: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    field(&mut out,&b.directory);
+    field(&mut out,&b.manifest);
+    field(&mut out,&jobs.library);
+    field(&mut out,&store);
+    if again { field(&mut out,b"1"); } else { field(&mut out,b"0"); }
+    field(&mut out,&queue);
+    count_field(&mut out,width);
+    count_field(&mut out,cert_text::entries(&jobs.ids));
+    for i in 0usize..cert_text::entries(&jobs.ids) {
+        let id = cert_text::entry(&jobs.ids,i);
+        let script = cert_text::entry(&jobs.scripts,i);
+        field(&mut out,&id);
+        field(&mut out,&script);
+    }
+    out
+}
+
+pub fn answer(out: &mut Vec<u8>, group: usize, r: &Results) uses alloc {
+    count_field(&mut out,group);
+    count_field(&mut out,count(&r));
+    for i in 0usize..count(&r) {
+        let problem = cert_text::entry(&r.problems,i);
+        let notes = cert_text::entry(&r.notes,i);
+        let axioms = cert_text::entry(&r.axioms,i);
+        let object = cert_text::entry(&r.objects,i);
+        count_field(&mut out,r.kinds[i]);
+        count_field(&mut out,r.cached[i]);
+        field(&mut out,&problem);
+        field(&mut out,&notes);
+        field(&mut out,&axioms);
+        field(&mut out,&object);
+    }
+}
+
+// Whoever removes the file of a group works on it.
+fn claimed(queue: &[u8], group: usize) -> bool uses alloc,fs {
+    let mut name: Vec<u8> = vec_new();
+    cert_text::number(&mut name,group as u64);
+    let path = below(&queue,&name);
+    os_unlink(&path,path.len()) == 0
+}
+
+pub fn worker(t: &Toolchain) -> bool uses alloc,env,fs,io,time {
+    let all = ln_measure::input();
+    let mut f = Fields { good: true, at: 0 };
+    let directory = taken(&all,&mut f);
+    let manifest = taken(&all,&mut f);
+    let library = taken(&all,&mut f);
+    let store = taken(&all,&mut f);
+    let word = taken(&all,&mut f);
+    let queue = taken(&all,&mut f);
+    let width = taken_count(&all,&mut f);
+    let total = taken_count(&all,&mut f);
+    let mut jobs = Jobs { library: library, ids: cert_text::list(), scripts: cert_text::list() };
+    for i in 0usize..total {
+        if !f.good { return false; }
+        let id = taken(&all,&mut f);
+        let script = taken(&all,&mut f);
+        cert_text::push(&mut jobs.ids,&id);
+        cert_text::push(&mut jobs.scripts,&script);
+    }
+    if !f.good || f.at != all.len() || width == 0 { return false; }
+    let b = ln_base::handed(&t,&directory,&manifest);
+    if !b.good { return false; }
+    let again = is(&word,b"1");
+    let mut from = 0usize;
+    let mut group = 0usize;
+    while from < total decreases total-from {
+        let to = if total-from < width { total } else { from+width };
+        if claimed(&queue,group) {
+            let own = piece(&jobs,from,to);
+            let r = attempt(&t,&b,&own,&store,again);
+            let mut words: Vec<u8> = vec_new();
+            answer(&mut words,group,&r);
+            print_bytes(&words);
+        }
+        from = to;
+        group += 1;
+    }
+    true
+}
+
+pub fn merge(out: &mut Results, r: &Results, i: usize) uses alloc {
+    if r.kinds[i] == ACCEPTED {
+        let axioms = cert_text::entry(&r.axioms,i);
+        let object = cert_text::entry(&r.objects,i);
+        proved(&mut out,r.cached[i],&axioms,&object);
+        return;
+    }
+    let problem = cert_text::entry(&r.problems,i);
+    let notes = cert_text::entry(&r.notes,i);
+    open(&mut out,r.kinds[i],&problem,&notes);
+}
+
+// Read what one process answered. `places` holds one more than the index of
+// the first result of a group, or 0. An object counts only with its whole
+// group: a process that ended early leaves its goals open.
+fn collect(all: &[u8], done: &mut Results, places: &mut Vec<usize>, sizes: &[usize]) uses alloc {
+    let mut none: Vec<usize> = vec_new();
+    let _whole = collect_with(&all,&mut done,&mut places,&sizes,0,&mut none);
+}
+
+// The same for answers with `extra` numbers for each result behind a group.
+pub fn collect_with(all: &[u8], done: &mut Results, places: &mut Vec<usize>, sizes: &[usize], extra: usize, numbers: &mut Vec<usize>) -> bool uses alloc {
+    let mut f = Fields { good: true, at: 0 };
+    while f.good && f.at < all.len() {
+        let group = taken_count(&all,&mut f);
+        let n = taken_count(&all,&mut f);
+        let mut r = results();
+        for i in 0usize..n {
+            if !f.good { break; }
+            let kind = taken_count(&all,&mut f);
+            let cached = taken_count(&all,&mut f);
+            let problem = taken(&all,&mut f);
+            let notes = taken(&all,&mut f);
+            let axioms = taken(&all,&mut f);
+            let object = taken(&all,&mut f);
+            if kind == ACCEPTED && cached < 2 && problem.len() == 0 && object.len() > 0 { proved(&mut r,cached,&axioms,&object); }
+            else if kind > ACCEPTED && kind <= INCONCLUSIVE { open(&mut r,kind,&problem,&notes); }
+            else { f.good = false; }
+        }
+        if !f.good || group >= sizes.len() { return false; }
+        if n != sizes[group] || places[group] != 0 { return false; }
+        for i in 0usize..n*extra {
+            let number = taken_count(&all,&mut f);
+            if f.good { cert_text::cell(&mut numbers,number); }
+        }
+        if !f.good { return false; }
+        places[group] = count(&done)+1;
+        for i in 0usize..n { merge(&mut done,&r,i); }
+    }
+    f.good
+}
+
+pub fn printed(h: i64) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let mut part = [0u8;32768];
+    let mut n = 1i64;
+    while n > 0 {
+        n = os_read_at(h,&mut part,0,32768,out.len());
+        if n > 0 { put(&mut out,&part[0..n as usize]); }
+    }
+    if n < 0 { return copy(b""); }
+    out
+}
+
+fn feed(words: &[u8]) -> i64 uses fs {
+    let h = os_tempfile();
+    if h <= 0 { return -5; }
+    let mut at = 0usize;
+    while at < words.len() decreases words.len()-at {
+        let n = os_write(h,&words,at,words.len()-at);
+        if n <= 0 { let _shut = os_close(h); return -5; }
+        at += n as usize;
+    }
+    if host_calls::sys_rewind(h) < 0 { let _shut = os_close(h); return -5; }
+    h
+}
+
+fn queued(queue: &[u8], groups: usize) -> bool uses alloc,fs {
+    for g in 0usize..groups {
+        let mut name: Vec<u8> = vec_new();
+        cert_text::number(&mut name,g as u64);
+        let path = below(&queue,&name);
+        if host::write_new(&path,b"",0o600) < 0 { return false; }
+    }
+    true
+}
+
+fn spread(b: &Base, jobs: &Jobs, store: &[u8], again: bool, processes: usize, width: usize, sizes: &[usize], queue: &[u8]) -> Results uses alloc,env,fs,time {
+    let mut done = results();
+    let mut places: Vec<usize> = vec_new();
+    for g in 0usize..sizes.len() { cert_text::cell(&mut places,0); }
+    let words = request(&b,&jobs,&store,again,&queue,width);
+    let mut path = [0u8;4096];
+    let size = host_calls::sys_program(&mut path);
+    // 0 stands for a program or a file that is not there.
+    let mut pids: Vec<usize> = vec_new();
+    let mut outs: Vec<usize> = vec_new();
+    if size > 0 {
+        let mut c = host::command(&path[0..size as usize]);
+        host::inherit(&mut c);
+        host::arg(&mut c,&WORKER);
+        for w in 0usize..processes {
+            let source = feed(&words);
+            let out = os_tempfile();
+            let pid = if source > 0 && out > 0 { host::start(&c,source,out,-1) } else { 0i64 };
+            if source > 0 { let _shut = os_close(source); }
+            cert_text::cell(&mut pids,if pid > 0 { pid as usize } else { 0 });
+            cert_text::cell(&mut outs,if out > 0 { out as usize } else { 0 });
+        }
+    }
+    for w in 0usize..pids.len() {
+        if pids[w] > 0 { let _status = host_calls::sys_wait(pids[w] as i64,host::FOREVER); }
+        if outs[w] == 0 { continue; }
+        let all = printed(outs[w] as i64);
+        let _shut = os_close(outs[w] as i64);
+        collect(&all,&mut done,&mut places,&sizes);
+    }
+    let mut out = results();
+    for g in 0usize..sizes.len() {
+        for i in 0usize..sizes[g] {
+            if places[g] == 0 { unanswered(&mut out); } else { merge(&mut out,&done,places[g]-1+i); }
+        }
+    }
+    out
+}
+
+// How many jobs share one group.
+pub fn width_of(all: usize, processes: usize) -> usize {
+    let p = if processes == 0 { 1 } else { processes };
+    let mut width = all/p;
+    if width*p < all { width += 1; }
+    if width == 0 { return 1; }
+    if width > ln_driver::BATCH { return ln_driver::BATCH; }
+    width
+}
+
+pub fn attempt_all(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bool, processes: usize) -> Results uses alloc,env,fs,time {
+    let all = cert_text::entries(&jobs.ids);
+    let width = width_of(all,processes);
+    let mut sizes: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    while at < all decreases all-at {
+        let to = if all-at < width { all } else { at+width };
+        cert_text::cell(&mut sizes,to-at);
+        at = to;
+    }
+    if processes < 2 || sizes.len() < 2 {
+        let mut out = results();
+        let mut from = 0usize;
+        for g in 0usize..sizes.len() {
+            let own = piece(&jobs,from,from+sizes[g]);
+            let r = attempt(&t,&b,&own,&store,again);
+            for i in 0usize..count(&r) { merge(&mut out,&r,i); }
+            from += sizes[g];
+        }
+        return out;
+    }
+    let parent = ln_process::temporary();
+    let queue = ln_process::scratch(&parent);
+    let mut workers = processes;
+    if workers > sizes.len() { workers = sizes.len(); }
+    if queue.len() == 0 || !queued(&queue,sizes.len()) {
+        ln_process::remove(&queue);
+        let mut out = results();
+        for i in 0usize..all { unanswered(&mut out); }
+        return out;
+    }
+    let out = spread(&b,&jobs,&store,again,workers,width,&sizes,&queue);
+    ln_process::remove(&queue);
+    out
+}
+
+fn head(line: &[u8]) -> usize {
+    if line.len() > 4 && is(&line[0..4],b"def ") { return 4; }
+    if line.len() > 10 && is(&line[0..10],b"structure ") { return 10; }
+    if line.len() > 10 && is(&line[0..10],b"inductive ") { return 10; }
+    0
+}
+
+// The full name of the declaration whose block contains a line, counted
+// from 1, or nothing. Blocks have an empty line between them and start with
+// their command.
+pub fn declaration_at(text: &[u8], line: usize) -> Vec<u8> uses alloc {
+    let goals = cert_text::has(&text,b"\nnamespace MakotoPkg.Goals\n");
+    let mut found: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    let mut left = line;
+    while from < text.len() && left > 0 decreases left {
+        let mut end = from;
+        while end < text.len() && text[end] != 10 decreases text.len()-end { end += 1; }
+        if end == from { cert_text::reset(&mut found,b""); }
+        let start = from+head(&text[from..end]);
+        if start > from {
+            let mut stop = start;
+            while stop < end && text[stop] != 32 && text[stop] != 58 && text[stop] != 40 decreases end-stop { stop += 1; }
+            if stop > start {
+                if goals { cert_text::reset(&mut found,b"MakotoPkg.Goals."); } else { cert_text::reset(&mut found,b"MakotoPkg."); }
+                put(&mut found,&text[start..stop]);
+            }
+        }
+        from = end;
+        if from < text.len() { from += 1; }
+        left -= 1;
+    }
+    // A line past the end of the text has no declaration.
+    if left > 0 { return copy(b""); }
+    found
+}
+
+#[test]
+fn a_stored_object_belongs_to_its_library_base_goal_and_script() uses alloc {
+    let base = cert_digest::of(b"tool",b"first");
+    let other = cert_digest::of(b"tool",b"second");
+    let own = key(&base,&base,b"a",b"omega");
+    let same = key(&base,&base,b"a",b"omega");
+    assert own.len() == 64 && is(&own,&same);
+    let library = key(&other,&base,b"a",b"omega");
+    let place = key(&base,&other,b"a",b"omega");
+    let goal = key(&base,&base,b"b",b"omega");
+    let script = key(&base,&base,b"a",b"grind");
+    assert !is(&own,&library) && !is(&own,&place) && !is(&own,&goal) && !is(&own,&script);
+}
+
+const DEFS: [u8; 304] = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nstructure m_main.T_P where\n  f_x : Int\nderiving DecidableEq\n\ndef m_main.sf_climb (x0_x : Int) : Int :=\n  (0 : Int)\ntermination_by (x0_x + (1 : Int)).toNat\ndecreasing_by makoto_decreasing\n\nend\nend MakotoPkg\n";
+const GOALS: [u8; 121] = b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\ndef G1 : Prop :=\n  True\n\ndef G2 : Prop :=\n  False\n\nend MakotoPkg.Goals\n";
+
+fn at(text: &[u8], line: usize, name: &[u8]) -> bool uses alloc { let found = declaration_at(&text,line); is(&found,&name) }
+
+#[test]
+fn a_line_belongs_to_the_block_that_contains_it() uses alloc {
+    assert at(&DEFS,1,b"") && at(&DEFS,5,b"") && at(&DEFS,6,b"");
+    assert at(&DEFS,7,b"MakotoPkg.m_main.T_P") && at(&DEFS,9,b"MakotoPkg.m_main.T_P");
+    assert at(&DEFS,10,b"");
+    assert at(&DEFS,11,b"MakotoPkg.m_main.sf_climb") && at(&DEFS,14,b"MakotoPkg.m_main.sf_climb");
+    assert at(&DEFS,15,b"") && at(&DEFS,17,b"");
+    assert at(&GOALS,6,b"MakotoPkg.Goals.G1") && at(&GOALS,9,b"MakotoPkg.Goals.G2") && at(&GOALS,11,b"");
+}
+
+fn kind_of(problem: &[u8]) -> usize uses alloc { let mut r = results(); unproduced(&mut r,&problem,b"note"); r.kinds[0] }
+
+#[test]
+fn only_a_producer_can_say_that_there_is_no_proof() uses alloc {
+    assert kind_of(b"W0006 worker stopped") == NO_EVIDENCE;
+    assert kind_of(b"W0007 worker stopped") == REJECTED;
+    assert kind_of(b"W0012 worker stopped") == INCONCLUSIVE;
+    assert kind_of(b"W0009 worker stopped") == INCONCLUSIVE;
+    let mut r = results();
+    unproduced(&mut r,b"W0005 worker stopped",b"");
+    assert r.kinds[0] == INCONCLUSIVE;
+    assert cert_text::compare_entry(&r.problems,0,b"K0205 the producer sandbox could not start: worker stopped") == 0;
+    assert cert_text::compare_entry(&r.notes,0,b"no proof script was elaborated; run kamotsu from a shell that is not itself sandboxed") == 0;
+}
+
+#[test]
+fn a_group_has_no_more_goals_than_one_program_takes() {
+    assert width_of(0,4) == 1 && width_of(57,0) == ln_driver::BATCH && width_of(57,80) == 1;
+    assert width_of(57,4) == 15 && width_of(56,4) == 14 && width_of(4,1) == 4;
+}
+
+#[test]
+fn what_a_process_did_not_answer_stays_open() uses alloc {
+    let mut r = results();
+    proved(&mut r,1,b"propext",b"one");
+    open(&mut r,REJECTED,b"W0007 rejected",b"");
+    let mut all: Vec<u8> = vec_new();
+    answer(&mut all,1,&r);
+    let whole = all.len();
+    // A group with another number of goals, then one that breaks off.
+    answer(&mut all,0,&r);
+    let mut sizes: Vec<usize> = vec_new();
+    cert_text::cell(&mut sizes,3);
+    cert_text::cell(&mut sizes,2);
+    let mut places: Vec<usize> = vec_new();
+    cert_text::cell(&mut places,0);
+    cert_text::cell(&mut places,0);
+    let mut done = results();
+    collect(&all,&mut done,&mut places,&sizes);
+    assert places[0] == 0 && places[1] == 1 && count(&done) == 2;
+    assert done.kinds[0] == ACCEPTED && done.cached[0] == 1 && done.kinds[1] == REJECTED;
+    assert cert_text::compare_entry(&done.objects,0,b"one") == 0 && cert_text::compare_entry(&done.axioms,0,b"propext") == 0;
+    // The first answer for a group stays.
+    collect(&all[0..whole],&mut done,&mut places,&sizes);
+    assert places[1] == 1 && count(&done) == 2;
+    places[1] = 0;
+    collect(&all[0..whole-1],&mut done,&mut places,&sizes);
+    assert places[1] == 0;
+}
+
+// A write that fails changes nothing, also when the store is a file.
+#[test]
+fn a_store_that_is_a_file_stays_as_it_is() uses alloc,env,fs {
+    let parent = host::temporary();
+    let work = match host::work_directory(&parent,b"makoto-lean") { Ok(path) => path, Err(_) => { assert false; return; }, };
+    let store = below(&work,b"cache");
+    keep(&store,b"object",b"candidate");
+    let file = below(&store,b"object");
+    keep(&file,b"object",b"other");
+    let mut found: Vec<u8> = vec_new();
+    assert stored(&store,b"object",&mut found) && is(&found,b"candidate");
+    let names = match std::directory::names(&store,16) { Ok(list) => list, Err(_) => { assert false; return; }, };
+    assert names.len() == 1;
+    assert host::remove_tree(&work,3) == 0;
+}

@@ -1,0 +1,66 @@
+use ml_depend_graph::{Edge, Graph, Limits, graph_of};
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// Graphs for a falling row of penalties.
+
+pub struct Path {
+    /// The penalties, the largest first.
+    pub penalties: Vec<f64>,
+    /// The edges of all graphs, one graph after the other. Those for penalty `k` are `edges[starts[k]]` up to
+    /// `edges[starts[k + 1]]`, and `starts` has one more element than `penalties`.
+    pub edges: Vec<Edge>,
+    pub starts: Vec<usize>,
+    /// `ln det T - tr(S T)` for each graph, which is `2 / n` of the logarithm of the likelihood of
+    /// normal data but for a constant.
+    pub likelihoods: Vec<f64>,
+    /// The largest violation of the conditions over all graphs, and whether every search ended.
+    pub violation: f64,
+    pub converged: bool,
+}
+
+/// `count` penalties in equal ratios from the largest `|s_ij|`, where the graph is empty, down to `least` times that.
+/// `Error::Domain` when `least` is not between 0 and 1 or no two columns are related.
+pub fn penalties(s: &Matrix, count: usize, least: f64) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// The graph for every penalty, each search from the result before it. `Error::Domain` unless the
+/// penalties fall.
+pub fn path(s: &Matrix, penalties: &[f64], o: Limits) -> Result<Path, Error>
+    uses alloc;
+
+/// How to choose a penalty.
+#[derive(Copy)]
+pub enum Choice {
+    /// The extended information criterion of Foygel and Drton (2010):
+    /// `-2 L + e ln n + 4 g e ln p` for a graph with `e` edges, where `L` is the logarithm of the likelihood
+    /// and `g` is this number, from 0 to 1. For 0 it is the criterion of Schwarz (BIC). It is meant
+    /// to find the edges, and a larger `g` lets fewer false ones in.
+    Extended(f64),
+    /// Cross-validation with this number of folds, drawn with this seed: the mean of `tr(S' T) - ln det T` over
+    /// the rows left out, where `S'` is made with the means and deviations of the rows that
+    /// `T` was found from. It is meant to describe new rows best, and lets many false edges in.
+    Folds(usize, u64),
+}
+
+pub struct Chosen {
+    pub graph: Graph,
+    pub path: Path,
+    /// The criterion for each penalty. The least one is chosen, and among equal ones the larger penalty.
+    pub scores: Vec<f64>,
+    pub place: usize,
+    /// The rows that were used and those with a missing value.
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// The graph of the correlations between the columns of `x`, with a penalty chosen among these.
+///
+/// The rows with a missing value are left out. `Error::Domain` for an infinity, for fewer than three rows, for
+/// a constant column, also among the rows of a fold, and for what `path` and `ml_select_folds::k_fold` refuse.
+pub fn chosen(x: &Matrix, penalties: &[f64], how: Choice, o: Limits) -> Result<Chosen, Error>
+    uses alloc;
+
+/// `chosen` with 30 penalties from the largest useful one down to a twentieth of it.
+pub fn graph(x: &Matrix, how: Choice) -> Result<Chosen, Error>
+    uses alloc;

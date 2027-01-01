@@ -1,0 +1,68 @@
+use ml_cox_columns::Columns;
+use ml_cox_layout::Layout;
+use ml_cox_sums::{Table, Ties, Trace, Value};
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_survival_sample::Sample;
+
+/// The data of a model and the tables made from them.
+
+/// Times, predictors and what else a proportional hazards model needs.
+pub struct Study {
+    /// A row for each observation and a column for each predictor. There is no column for a
+    /// constant, because the likelihood does not depend on it.
+    pub design: Matrix,
+    pub sample: Sample,
+    /// A number for each row, equal in a stratum, or empty when there is one stratum. Every
+    /// stratum has its own baseline hazard.
+    pub strata: Vec<usize>,
+    /// Added to the linear predictor of each row, or empty.
+    pub offset: Vec<f64>,
+}
+
+/// One stratum without an offset.
+pub fn study(design: Matrix, sample: Sample) -> Study
+    ensures result.strata.len() == 0 && result.offset.len() == 0;
+
+/// `Error::Shape` when lengths differ, `Error::Domain` for a sample against the rules of
+/// `ml_survival_sample`, for a predictor or an offset that is not finite, and without an event.
+pub fn check_study(s: &Study) -> Result<(), Error>;
+
+/// The design in units in which its columns have a size near 1, and the order of the times.
+pub struct Scaled {
+    /// The design with column `j` times `2^-exponents[j]`, which rounds nothing.
+    pub design: Matrix,
+    pub exponents: Vec<i32>,
+    pub by_time: Vec<usize>,
+}
+
+pub fn scaled(s: &Study) -> Result<Scaled, Error>
+    uses alloc;
+
+/// The rows compared within strata and levels, with the columns that tell them apart.
+pub struct Stage {
+    pub layout: Layout,
+    pub columns: Columns,
+    /// The kept columns, centred in each block. Then the same times `columns.root`.
+    pub table: Table,
+    /// The offset at each place.
+    pub offset: Vec<f64>,
+}
+
+pub fn stage(s: &Study, d: &Scaled, levels: &[usize], ties: Ties, dependence: f64) -> Result<
+    Stage,
+    Error,
+>
+    uses alloc;
+
+/// `x[rows[p]]` for each place `p`, or `missing` when `x` is empty.
+pub fn at_places(x: &[f64], rows: &[usize], missing: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows.len(),
+        Err(_) => true,
+    };
+
+/// The linear predictors at the places for the coefficients `b` of the kept columns, compensated.
+pub fn linear(g: &Stage, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc;

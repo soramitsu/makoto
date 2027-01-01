@@ -1,0 +1,232 @@
+use branches::Schema;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+fn rejected(s: &Schema, raw: &[u8]) -> bool uses alloc {
+    let read = panel::load(&s,&raw);
+    match read { Some(_) => false, None => true, }
+}
+
+fn history(root: usize) -> Schema uses alloc {
+    let mut s = branches::start(root);
+    assert branches::add(&mut s,b"next",branches::LINK);
+    assert branches::add(&mut s,b"sample",branches::I8);
+    assert branches::add(&mut s,b"active",branches::BOOL);
+    s
+}
+
+fn tree() -> Schema uses alloc {
+    let mut s = branches::start(branches::BOXED);
+    assert branches::add(&mut s,b"left",branches::LINK);
+    assert branches::add(&mut s,b"sample",branches::U8);
+    assert branches::add(&mut s,b"right",branches::LINK);
+    s
+}
+
+fn optional() -> Option<()> uses alloc {
+    let s = history(branches::OPTIONAL);
+    let raw = b"[null, {\"next\":null,\"sample\":0,\"active\":false},{\"next\":{\"sample\":7,\"active\":true,\"next\":null},\"sample\":-8,\"ac\\u0074ive\":false}]";
+    let canonical = b"[null,{\"active\":false,\"next\":null,\"sample\":0},{\"active\":false,\"next\":{\"active\":true,\"next\":null,\"sample\":7},\"sample\":-8}]";
+    let expected = std::makoto_digest::v1(b"source",&canonical)?;
+    let t = panel::load(&s,&raw)?;
+    assert equal(&t.input_digest,&expected);
+    assert t.width == 6 && t.routes.len() == 2 && t.routes[0] == 1 && t.routes[1] == 2;
+    let rows = [0i64,0,0,0,0,0, 1,0,0,0,0,0, 1,-8,0,1,7,1];
+    assert t.rows.len() == rows.len();
+    for i in 0usize..rows.len() { assert t.rows[i] as% i64 == rows[i]; }
+    // Raw nodes omit presence bits. The first link of the last sample
+    // points to its own child zero, independent of the previous sample.
+    assert t.ends.len() == 3 && t.ends[0] == 0 && t.ends[1] == 3 && t.ends[2] == 9;
+    let nodes = [0i64,0,-1, 7,1,-1, -8,0,0];
+    assert t.nodes.len() == nodes.len();
+    for i in 0usize..nodes.len() { assert t.nodes[i] as% i64 == nodes[i]; }
+    assert rejected(&s,b"[null,null]");
+    let held = panel::arguments(&s,b"[null]")?;
+    assert held.ends.len() == 1 && held.ends[0] == 0 && held.nodes.len() == 0;
+    Some(())
+}
+
+#[test]
+fn absent_root_and_present_zero_have_distinct_rows() uses alloc {
+    assert optional() == Some(());
+}
+
+fn binary() -> Option<()> uses alloc {
+    let s = tree();
+    let leaf = b"{\"sample\":4,\"left\":null,\"right\":null}";
+    let left = b"{\"sample\":2,\"left\":{\"sample\":4,\"left\":null,\"right\":null},\"right\":null}";
+    let right = b"{\"sample\":7,\"left\":null,\"right\":{\"sample\":4,\"left\":null,\"right\":null}}";
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&leaf);
+    put(&mut out,b",");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    // Input key order and first observation order both differ from the
+    // declaration traversal. The left grandchild still precedes the right.
+    put(&mut out,b",{\"sample\":1,\"right\":");
+    put(&mut out,&leaf);
+    put(&mut out,b",\"left\":");
+    put(&mut out,&left);
+    put(&mut out,b"}]");
+    let raw = finish(out)?;
+    let t = panel::load(&s,&raw)?;
+    assert t.width == 7 && t.routes.len() == 4;
+    let paths = [1u64,2,4,3];
+    for i in 0usize..4 { assert t.routes[i] == paths[i]; }
+    let rows = [4u64,0,0,0,0,0,0, 2,1,4,0,0,0,0, 7,0,0,0,0,1,4, 1,1,2,1,4,1,4];
+    assert t.rows.len() == rows.len();
+    for i in 0usize..rows.len() { assert t.rows[i] == rows[i]; }
+    let nodes = [4u64,u64::MAX,u64::MAX, 2,0,u64::MAX, 4,u64::MAX,u64::MAX, 1,1,2];
+    assert t.ends.len() == 4 && t.ends[2] == 15 && t.ends[3] == 27;
+    for i in 0usize..nodes.len() { assert t.nodes[t.ends[2]+i] == nodes[i]; }
+    Some(())
+}
+
+#[test]
+fn branches_keep_their_positions_and_local_child_indices() uses alloc {
+    assert binary() == Some(());
+}
+
+fn branch(out: &mut Writer, left: bool) uses alloc {
+    for i in 0usize..5 {
+        if left { put(&mut out,b"{\"sample\":0,\"right\":null,\"left\":"); }
+        else { put(&mut out,b"{\"sample\":0,\"left\":null,\"right\":"); }
+    }
+    put(&mut out,b"null}}}}}");
+}
+
+fn union() -> Option<()> uses alloc {
+    let s = tree();
+    for i in 0usize..3 {
+        let mut out = writer();
+        put(&mut out,b"[");
+        branch(&mut out,i != 1);
+        put(&mut out,b",");
+        branch(&mut out,i == 0);
+        put(&mut out,b"]");
+        let raw = finish(out)?;
+        if i == 2 {
+            let mut reason: Vec<u8> = vec_new();
+            let loaded = panel::diagnosed(&s,&raw,&mut reason);
+            match loaded { Some(_) => { return None; }, None => {}, }
+            assert equal(&reason,b"recursive records exceed 16 coordinates across their observed paths");
+            let held = panel::arguments(&s,&raw)?;
+            assert held.ends.len() == 2 && held.ends[0] == 15 && held.ends[1] == 30;
+        } else {
+            let t = panel::load(&s,&raw)?;
+            assert t.routes.len() == 5 && t.width == 9;
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn two_legal_samples_can_exceed_the_shared_path_budget() uses alloc {
+    assert union() == Some(());
+}
+
+fn pair(item: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[{\"next\":null,\"sample\":0,\"active\":false},");
+    put(&mut out,&item);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn bad(s: &Schema, item: &[u8]) -> bool uses alloc {
+    let raw = pair(&item);
+    match raw { Some(doc) => rejected(&s,&doc), None => false, }
+}
+
+fn malformed() -> Option<()> uses alloc {
+    let s = history(branches::DIRECT);
+    assert bad(&s,b"null");
+    assert bad(&s,b"{\"next\":null,\"sample\":128,\"active\":false}");
+    assert bad(&s,b"{\"next\":null,\"sample\":-129,\"active\":false}");
+    assert bad(&s,b"{\"next\":null,\"sample\":-0,\"active\":false}");
+    assert bad(&s,b"{\"next\":null,\"sample\":1.0,\"active\":false}");
+    assert bad(&s,b"{\"next\":null,\"sample\":true,\"active\":false}");
+    assert bad(&s,b"{\"next\":null,\"sample\":5,\"unknown\":false}");
+    assert bad(&s,b"{\"next\":[],\"sample\":5,\"active\":false}");
+    assert bad(&s,b"{\"next\":{},\"sample\":5,\"active\":false}");
+    assert bad(&s,b"{\"next\":null,\"sample\":5,\"active\":4}");
+    assert bad(&s,b"{\"next\":null,\"sample\":5,\"active\":0}");
+    assert bad(&s,b"{\"next\":null,\"sample\":5}");
+    assert bad(&s,b"{\"next\":null,\"sample\":5,\"active\":true,\"extra\":1}");
+    assert bad(&s,b"{\"next\":null,\"sample\":5,\"s\\u0061mple\":7}");
+    assert rejected(&s,b"[{\"next\":null,\"sample\":5,\"active\":true}]");
+    for depth in 5usize..7 {
+        let mut out = writer();
+        for i in 0usize..depth { put(&mut out,b"{\"sample\":-128,\"active\":true,\"next\":"); }
+        put(&mut out,b"null");
+        for i in 0usize..depth { put(&mut out,b"}"); }
+        let object = finish(out)?;
+        let doc = pair(&object)?;
+        if depth == 5 {
+            let t = panel::load(&s,&doc)?;
+            assert t.width == 14 && t.rows[14] as% i64 == -128;
+        } else { assert rejected(&s,&doc); }
+    }
+    Some(())
+}
+
+#[test]
+fn malformed_or_unrepresentable_nodes_are_rejected_before_training() uses alloc {
+    assert malformed() == Some(());
+}
+
+fn shape() -> Option<()> uses alloc {
+    let mut s = branches::start(branches::DIRECT);
+    assert branches::add(&mut s,b"x",branches::LINK);
+    assert rejected(&s,b"[{\"x\":null},{\"x\":null}]");
+    for depth in 17usize..19 {
+        let mut out = writer();
+        put(&mut out,b"[{\"x\":null},");
+        for i in 0usize..depth { put(&mut out,b"{\"x\":"); }
+        put(&mut out,b"null");
+        for i in 0usize..depth { put(&mut out,b"}"); }
+        put(&mut out,b"]");
+        let raw = finish(out)?;
+        if depth == 17 {
+            let t = panel::load(&s,&raw)?;
+            assert t.width == 16 && t.routes.len() == 17 && t.routes[16] == 65536;
+            for i in 0usize..16 { assert t.rows[i] == 0 && t.rows[i+16] == 1; }
+        } else { assert rejected(&s,&raw); }
+    }
+    Some(())
+}
+
+#[test]
+fn link_only_records_count_every_optional_descendant() uses alloc {
+    assert shape() == Some(());
+}
+
+fn batches() -> Option<()> uses alloc {
+    let s = history(branches::OPTIONAL);
+    // The first observation supplies the schema's three coordinates.
+    // Each absent root still occupies a row in both the table and digest.
+    let mut raw: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut raw,20600) { return None; }
+    vec_extend_from_slice(&mut raw,b"[{\"next\":null,\"sample\":1,\"active\":true}");
+    for i in 1usize..4096 { vec_extend_from_slice(&mut raw,b",null"); }
+    vec_push(&mut raw,93);
+    let t = panel::load(&s,&raw)?;
+    assert t.ends.len() == 4096 && t.ends[4095] == 3;
+    assert t.rows.len() == 12288 && t.rows[2] == 1 && t.rows[12287] == 0;
+    let last = raw.len()-1;
+    let close = vec_remove(&mut raw,last);
+    assert close == 93;
+    vec_extend_from_slice(&mut raw,b",null]");
+    assert rejected(&s,&raw);
+    Some(())
+}
+
+#[test]
+fn null_roots_count_toward_the_original_batch_limit() uses alloc {
+    assert batches() == Some(());
+}

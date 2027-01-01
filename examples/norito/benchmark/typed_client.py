@@ -4,10 +4,10 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from strict_scalar import SELFHOST, bind, kernel_body
+from strict_scalar import TOOLCHAIN, bind, kernel_body
 
 HERE = Path(__file__).resolve().parent
-CATALOG = SELFHOST / "norito-pinned"
+CATALOG = TOOLCHAIN / "norito-pinned"
 PINS = {
     "frame.mkt": "6f27af3536607abd8d4e94a00733c84d41563b05515128ec086627554443f87b",
     "payload.mkt": "4571a55c8adae7c20a9d8f1e76736e39afe72a3a3bf21ace2ca66c921ba0f386",
@@ -99,7 +99,7 @@ def generate(tmp, seed, batch, source_check):
         (local / "client.mkt").write_text(body)
         (local / "client.spec.mkt").write_text(spec)
     (local / "main.mkt").write_text(main)
-    framed = subprocess.check_output(["sh", SELFHOST / "input.sh", local, *modules])
+    framed = subprocess.check_output(["sh", TOOLCHAIN / "input.sh", local, *modules])
     if source_check:
         framed += b"\n#spec main\n" + spec.encode()
     program = subprocess.check_output([seed], input=framed).decode()

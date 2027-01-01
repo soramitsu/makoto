@@ -1,0 +1,425 @@
+use ml_charts_text::{RUN, count, shown};
+use ml_font_face::Face;
+use ml_label::Label;
+use ml_markup::markup;
+use ml_plot_plan::Cell;
+use ml_plot_scale::{Scale, place, value};
+use ml_plot_theme::{face, page};
+use ml_real::{max, min};
+use ml_vec::{copied, extend, push};
+
+pub fn tell(f: &mut Figure, text: &[u8]) {
+    let done = appended(&mut f.about, &text);
+    if let Err(e) = done {
+        f.failed(e);
+    }
+}
+
+fn appended(about: &mut Vec<u8>, text: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    if about.len() > 0 && text.len() > 0 {
+        push(&mut about, 32)?;
+    }
+    extend(&mut about, &text)
+}
+
+pub fn tell_all(f: &mut Figure, b: Buffer) {
+    match b.finish() {
+        Ok(text) => tell(&mut f, &text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn title_from(f: &mut Figure, b: Buffer) {
+    match b.finish() {
+        Ok(text) => f.title(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn x_label_from(f: &mut Figure, b: Buffer) {
+    match b.finish() {
+        Ok(text) => f.x_label(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn y_label_from(f: &mut Figure, b: Buffer) {
+    match b.finish() {
+        Ok(text) => f.y_label(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+/// About how long the axis of the present panel is that runs up, or across.
+fn axis_room(f: &Figure, up: bool) -> f64 {
+    let t = f.theme;
+    let mut span: usize = 1;
+    if f.here < f.panels.len() {
+        span = if up { f.panels[f.here].rows } else { f.panels[f.here].cols };
+    }
+    let n = if up { f.rows } else { f.cols };
+    let long = if up { t.height } else { t.width };
+    let part = (long - grid_length(&t, 0, up)) * span as% f64 / max(n as% f64, 1.0);
+    // The axis beside or below takes a part of the panel.
+    part - 4.0 * t.small - 2.0 * t.size
+}
+
+fn named(f: &Figure, name: &[u8], up: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let t = f.theme;
+    name_within(&name, axis_room(&f, up), &t)
+}
+
+pub fn x_named(f: &mut Figure, name: &[u8]) {
+    let own = named(&f, &name, false);
+    match own {
+        Ok(text) => f.x_label(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn y_named(f: &mut Figure, name: &[u8]) {
+    let own = named(&f, &name, true);
+    match own {
+        Ok(text) => f.y_label(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn x_axis(f: &mut Figure, x: &Numbers) {
+    x_named(&mut f, &x.name);
+    if x.dates {
+        f.x_scale(Scale::Date);
+    }
+}
+
+pub fn y_axis(f: &mut Figure, y: &Numbers) {
+    y_named(&mut f, &y.name);
+    if y.dates {
+        f.y_scale(Scale::Date);
+    }
+}
+
+pub fn note_width(t: &Theme, text: &[u8]) -> Result<f64, Error> {
+    let l: Label = markup(face(&t), t.small, &text)?;
+    Ok(l.width)
+}
+
+/// What the plotting library takes for each panel before it knows the axes: the plot, its axis and the space to the
+/// next one.
+fn panel_length(t: &Theme, rows: bool) -> f64 {
+    4.0 * t.small + 2.0 * t.size + if rows { 1.2 * t.size } else { 1.5 * t.size }
+}
+
+/// The margins, and a title and a second line of a name for rows.
+fn around(t: &Theme, rows: bool) -> f64 {
+    2.0 * t.margin + if rows { 3.0 * t.size } else { 0.0 }
+}
+
+pub fn grid_length(t: &Theme, n: usize, rows: bool) -> f64 {
+    around(&t, rows) + n as% f64 * panel_length(&t, rows)
+}
+
+pub fn panels_that_fit(t: &Theme, rows: bool) -> usize {
+    let long = if rows { t.height } else { t.width };
+    let n = f64_floor((long - around(&t, rows)) / panel_length(&t, rows));
+    max(min(n, 1000.0), 1.0) as% usize
+}
+
+pub fn height_for_rows(t: &Theme, n: usize, each: f64) -> f64 {
+    t.small * (9.0 + each * max(n as% f64, 4.0))
+}
+
+pub fn laid_out(f: &Figure, n: usize) -> Result<Plot, Error> {
+    let d = f.drawn()?;
+    plot_of(&d.cells, n)
+}
+
+pub fn all_laid_out(f: &Figure) -> Result<Vec<Plot>, Error> {
+    let d = f.drawn()?;
+    let mut out: Vec<Plot> = vec_new();
+    for i in 0..f.panels.len() {
+        push(&mut out, plot_of(&d.cells, i)?)?;
+    }
+    Ok(out)
+}
+
+/// The place of panel `n`.
+fn plot_of(cells: &[Cell], n: usize) -> Result<Plot, Error> {
+    for i in 0..cells.len() {
+        if cells[i].panel == n {
+            return Ok(
+                Plot {
+                    area: cells[i].plot,
+                    x: cells[i].x.map,
+                    y: cells[i].y.map,
+                    turned: cells[i].x.upright,
+                },
+            );
+        }
+    }
+    Err(Error::Domain)
+}
+
+pub fn point_of(p: &Plot, x: f64, y: f64) -> Point {
+    let a = place(&p.x, x);
+    let b = place(&p.y, y);
+    let r = p.area;
+    let across = if p.turned { b } else { a };
+    let up = if p.turned { a } else { b };
+    Point { x: r.left + across * (r.right - r.left), y: r.bottom + up * (r.top - r.bottom) }
+}
+
+pub fn datum_at(p: &Plot, at: Point) -> Point {
+    let r = p.area;
+    let across = (at.x - r.left) / (r.right - r.left);
+    let up = (at.y - r.bottom) / (r.top - r.bottom);
+    if p.turned {
+        return Point { x: value(&p.x, up), y: value(&p.y, across) };
+    }
+    Point { x: value(&p.x, across), y: value(&p.y, up) }
+}
+
+pub fn write_at(
+    f: &mut Figure,
+    p: &Plot,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    hold: Hold,
+    text: &[u8],
+) {
+    let measured = note_width(&f.theme, &text);
+    let wide = match measured {
+        Ok(w) => w,
+        Err(e) => {
+            f.failed(e);
+            return;
+        }
+    };
+    let part: f64 = match hold {
+        Hold::Left => 0.0,
+        Hold::Middle => 0.5,
+        Hold::Right => 1.0,
+    };
+    let q = point_of(&p, x, y);
+    let u = datum_at(&p, Point { x: q.x + dx - part * wide, y: q.y + dy });
+    f.note(u.x, u.y, &text);
+}
+
+pub fn end_for_texts(heights: &[f64], widths: &[f64], length: f64) -> f64 {
+    let mut end: f64 = 0.0;
+    for i in 0..heights.len() {
+        let wide = if i < widths.len() { widths[i] } else { 0.0 };
+        // At least a third of the axis is left to the bars.
+        let room = max(length - wide, length / 3.0);
+        end = max(end, max(heights[i], heights[i] * (length / room)));
+    }
+    end
+}
+
+pub fn whole_ticks(f: &mut Figure, end: f64, long: f64) {
+    if !(end < 30.0) {
+        return;
+    }
+    let each = 2.2 * f.theme.small;
+    let made = count_ticks(end, true);
+    match made {
+        Ok(all) => {
+            let n = all.len();
+            if n as% f64 * each <= long {
+                f.y_ticks(&all);
+            } else {
+                if n > 1 && 2.0 * each <= long {
+                    let ends = [0.0, all[n - 1]];
+                    f.y_ticks(&ends);
+                }
+            }
+        }
+        Err(e) => f.failed(e),
+    }
+}
+
+pub fn count_ticks(top: f64, whole: bool) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, 0.0)?;
+    if !(top > 0.0) || !(top < 1e300) {
+        return Ok(out);
+    }
+    // The largest step of 1, 2 or 5 times a power of ten with at least three of them.
+    let mut step: f64 = 1.0;
+    for i in 0..310usize {
+        if step * 10.0 <= top {
+            step *= 10.0;
+        }
+        if step > top {
+            step /= 10.0;
+        }
+    }
+    if top / step < 2.0 {
+        step /= 2.0;
+    } else {
+        if top / step >= 6.0 {
+            step *= 2.0;
+        }
+    }
+    if whole {
+        step = max(step, 1.0);
+        step = f64_ceil(step);
+    }
+    for i in 1..7usize {
+        let x = i as% f64 * step;
+        if x <= top * 1.000001 {
+            push(&mut out, x)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn blank(f: &mut Figure, text: &[u8]) {
+    let none: Vec<f64> = vec_new();
+    f.x_ticks(&none);
+    f.y_ticks(&none);
+    f.x_range(0.0, 1.0);
+    f.y_range(0.0, 1.0);
+    let done = laid_out(&f, f.here);
+    match done {
+        Ok(p) => write_at(&mut f, &p, 0.5, 0.5, 0.0, 0.0, Hold::Middle, &text),
+        // The page is too small. A caller can still change that, and otherwise the drawing says so.
+        Err(_) => f.note(0.1, 0.5, &text),
+    }
+}
+
+pub fn say_counts(b: &mut Buffer, used: usize, missing: usize, infinite: usize) {
+    b.text("\\it{n} = ");
+    count(&mut b, used);
+    if missing > 0 {
+        b.text(", ");
+        count(&mut b, missing);
+        b.text(" missing");
+    }
+    if infinite > 0 {
+        b.text(", ");
+        count(&mut b, infinite);
+        b.text(" infinite");
+    }
+}
+
+pub fn sparse(sorted: &[f64], gap: f64) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    let n = sorted.len();
+    let mut last: f64 = 0.0;
+    for i in 0..n {
+        if i == 0 || i + 1 == n || sorted[i] - last >= gap {
+            push(&mut out, sorted[i])?;
+            last = sorted[i];
+        }
+    }
+    Ok(out)
+}
+
+pub fn plain_name(b: &mut Buffer, name: &[u8]) {
+    let done = markup(Face::Helvetica, 8.0, &name);
+    match done {
+        Ok(l) => b.text(&l.text),
+        Err(_) => b.text(&name),
+    }
+}
+
+/// The number of characters in the longest part of a name without a space.
+fn longest_run(name: &[u8]) -> usize {
+    let mut most: usize = 0;
+    let mut own: usize = 0;
+    for i in 0..name.len() {
+        if name[i] == 32 {
+            own = 0;
+        } else {
+            // The bytes after the first one of a character do not count.
+            if name[i] < 128 || name[i] >= 192 {
+                own = own +% 1;
+            }
+            if own > most {
+                most = own;
+            }
+        }
+    }
+    most
+}
+
+pub fn upright_name(name: &[u8], t: &Theme) -> Result<Vec<u8>, Error> {
+    name_within(&name, 0.6 * t.height, &t)
+}
+
+pub fn page_width(t: &Theme) -> f64 {
+    let whole = page();
+    max(t.width, whole.width * max(t.size / whole.size, 1.0))
+}
+
+pub fn name_within(name: &[u8], room: f64, t: &Theme) -> Result<Vec<u8>, Error> {
+    let most = max(min(f64_floor(room / (0.55 * t.size)), 1000.0), 6.0) as% usize;
+    if longest_run(&name) > most {
+        return brief(&name, most);
+    }
+    let mut b = Buffer::new();
+    plain_name(&mut b, &name);
+    if lines_for(&b.data, most) > 3 {
+        // Two neighbouring lines have more than `most` characters together, so three hold half as much again.
+        return brief(&name, most +% most / 2);
+    }
+    copied::<u8>(&name)
+}
+
+/// How many lines of up to `most` characters a text takes that breaks at its spaces.
+fn lines_for(text: &[u8], most: usize) -> usize {
+    let mut lines: usize = 1;
+    let mut line: usize = 0;
+    let mut word: usize = 0;
+    for i in 0..text.len() {
+        if text[i] / 64 != 2 {
+            word = word +% 1;
+            line = line +% 1;
+        }
+        if text[i] == 32 {
+            word = 0;
+        }
+        if line > most && word > 0 {
+            lines = lines +% 1;
+            line = word;
+        }
+    }
+    lines
+}
+
+pub fn brief(name: &[u8], longest: usize) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    plain_name(&mut b, &name);
+    let text = b.finish()?;
+    shown(&text, longest, RUN)
+}
+
+/// The number of characters, each of which begins with a byte that does not continue another one.
+fn characters(text: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..text.len() {
+        if text[i] / 64 != 2 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn row_name(name: &[u8], t: &Theme) -> Result<Vec<u8>, Error> {
+    // A character is about half as wide as the type is high.
+    let fit = 0.4 * t.width / (0.5 * t.small);
+    let room: usize = if fit > 40.0 { 40 } else { if fit > 8.0 { fit as% usize } else { 8 } };
+    let mut b = Buffer::new();
+    plain_name(&mut b, &name);
+    if characters(&b.data) <= room {
+        return ml_vec::copied::<u8>(&name);
+    }
+    brief(&name, room)
+}

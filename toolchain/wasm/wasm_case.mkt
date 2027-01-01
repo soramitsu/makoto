@@ -1,0 +1,244 @@
+// Modules and their outcomes written by hand, for check.sh. A file has
+//   let NAME = TOKENS
+//   case TITLE | OUTCOME | TOKENS [| INPUT_SIZE]
+// where a line that starts with a space goes on with the one before. Tokens
+// stand for bytes:
+//   6a            one byte
+//   "text"        the bytes of the text
+//   %300 %-1 %+1  a number as unsigned or, with a sign, signed LEB128
+//   ( ... )       the bytes inside, after their count
+//   [N ... ]      the bytes inside, N times
+//   NAME{ ... }   what NAME stands for, with the argument in place of @
+// The outcome is `writes TOKENS` or `size N` for the output src/out.mkt, or
+// `fails TEXT` for a part of the message. input.txt holds "copied", or the
+// given number of zeros.
+use wasm_exec::Files;
+use wasm_vec::put;
+use wasm_vec::put8;
+use wasm_vec::put_bytes;
+
+pub struct Names { pool: Vec<u8>, rows: Vec<usize> }
+
+pub fn names() -> Names uses alloc { Names { pool: vec_new(), rows: vec_new() } }
+
+fn is_word(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 95 }
+
+fn digit(b: u8) -> usize {
+    if b >= 48 && b <= 57 { return b as usize-48; }
+    if b >= 97 && b <= 102 { return b as usize-87; }
+    16
+}
+
+// The end of the group that opens at `at`, or 0.
+fn close(s: &[u8], at: usize) -> usize {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for i in at..s.len() {
+        let b = s[i];
+        if b == 34 { quoted = !quoted; }
+        if quoted { continue; }
+        if b == 40 || b == 91 || b == 123 { depth += 1; }
+        if b == 41 || b == 93 || b == 125 {
+            depth -= 1;
+            if depth == 0 { return i; }
+        }
+    }
+    0
+}
+
+fn put_unsigned(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut left = n;
+    for i in 0usize..10 {
+        let low = (left & 127) as u8;
+        left = left >> 7;
+        if left == 0 { put8(&mut out,low); return; }
+        put8(&mut out,low | 128);
+    }
+}
+
+// `n` is in two's complement.
+fn put_signed(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut left = n;
+    for i in 0usize..10 {
+        let low = (left & 127) as u8;
+        left = left >> 7;
+        if n >= 0x8000000000000000 { left = left | 0xfe00000000000000; }
+        if (left == 0 && low < 64) || (left == 0xffffffffffffffff && low >= 64) { put8(&mut out,low); return; }
+        put8(&mut out,low | 128);
+    }
+}
+
+struct Number { value: u64, end: usize }
+
+fn number(s: &[u8], at: usize) -> Number {
+    let mut n = 0u64;
+    for i in at..s.len() {
+        if s[i] < 48 || s[i] > 57 { return Number { value: n, end: i }; }
+        n = n*%10+%(s[i]-48) as u64;
+    }
+    Number { value: n, end: s.len() }
+}
+
+// Append the bytes that the tokens stand for.
+pub fn encode(out: &mut Vec<u8>, s: &[u8], known: &Names, argument: &[u8], depth: usize) -> bool uses alloc decreases depth {
+    if depth == 0 { return false; }
+    let mut at = 0usize;
+    for step in 0usize..s.len() {
+        if at >= s.len() { return true; }
+        let b = s[at];
+        if b == 32 || b == 10 { at += 1; continue; }
+        if b == 64 { put_bytes(&mut out,&argument); at += 1; continue; }
+        if b == 34 {
+            let mut end = 0usize;
+            for i in at+1..s.len() { if s[i] == 34 { end = i; break; } }
+            if end == 0 { return false; }
+            put_bytes(&mut out,&s[at+1..end]);
+            at = end+1;
+            continue;
+        }
+        if b == 37 {
+            if at+1 >= s.len() { return false; }
+            let sign = s[at+1];
+            let from = if sign == 43 || sign == 45 { at+2 } else { at+1 };
+            let n = number(&s,from);
+            if n.end == from { return false; }
+            if sign == 45 { put_signed(&mut out,0-%n.value); }
+            else if sign == 43 { put_signed(&mut out,n.value); }
+            else { put_unsigned(&mut out,n.value); }
+            at = n.end;
+            continue;
+        }
+        if b == 40 || b == 91 {
+            let end = close(&s,at);
+            if end == 0 { return false; }
+            let mut from = at+1;
+            let mut times = 1usize;
+            if b == 91 {
+                let n = number(&s,from);
+                times = n.value as usize;
+                from = n.end;
+            }
+            let mut inside: Vec<u8> = vec_new();
+            if !encode(&mut inside,&s[from..end],&known,&argument,depth-1) { return false; }
+            if b == 40 { put_unsigned(&mut out,inside.len() as u64); }
+            for i in 0usize..times { put_bytes(&mut out,&inside); }
+            at = end+1;
+            continue;
+        }
+        if !is_word(b) { return false; }
+        let mut end = at;
+        for i in at..s.len() { if !is_word(s[i]) { break; } end = i+1; }
+        if end-at == 2 && digit(s[at]) < 16 && digit(s[at+1]) < 16 {
+            put8(&mut out,(digit(s[at])*16+digit(s[at+1])) as u8);
+            at = end;
+            continue;
+        }
+        let row = find(&known,&s[at..end]);
+        if row == wasm_module::NONE { return false; }
+        let mut inside: Vec<u8> = vec_new();
+        if end < s.len() && s[end] == 123 {
+            let last = close(&s,end);
+            if last == 0 { return false; }
+            if !encode(&mut inside,&s[end+1..last],&known,&argument,depth-1) { return false; }
+            end = last+1;
+        }
+        let from = known.rows[row+1];
+        let to = known.rows[row+2];
+        if !encode(&mut out,&known.pool[from..to],&known,&inside,depth-1) { return false; }
+        at = end;
+    }
+    at >= s.len()
+}
+
+fn find(known: &Names, name: &[u8]) -> usize {
+    for i in 0usize..known.rows.len()/3 {
+        let a = known.rows[3*i];
+        let b = known.rows[3*i+1];
+        if b-a == name.len() && std::bytes::equal(&known.pool[a..b],&name) { return 3*i; }
+    }
+    wasm_module::NONE
+}
+
+pub fn define(known: &mut Names, name: &[u8], words: &[u8]) uses alloc {
+    let a = known.pool.len();
+    put_bytes(&mut known.pool,&name);
+    let b = known.pool.len();
+    put_bytes(&mut known.pool,&words);
+    let c = known.pool.len();
+    put(&mut known.rows,a);
+    put(&mut known.rows,b);
+    put(&mut known.rows,c);
+}
+
+// Where the next `|` outside of quotes is, or the end.
+pub fn bar(s: &[u8], from: usize) -> usize {
+    let mut quoted = false;
+    for i in from..s.len() {
+        if s[i] == 34 { quoted = !quoted; }
+        if s[i] == 124 && !quoted { return i; }
+    }
+    s.len()
+}
+
+pub fn trimmed(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut a = 0usize;
+    let mut b = s.len();
+    for i in 0usize..s.len() { if s[i] != 32 { a = i; break; } }
+    for i in 0usize..s.len() { if b > a && s[b-1] == 32 { b -= 1; } else { break; } }
+    let mut out: Vec<u8> = vec_new();
+    put_bytes(&mut out,&s[a..b]);
+    out
+}
+
+fn has(s: &[u8], part: &[u8]) -> bool {
+    if part.len() == 0 || part.len() > s.len() { return false; }
+    for i in 0usize..s.len()-part.len()+1 { if std::bytes::equal(&s[i..i+part.len()],&part) { return true; } }
+    false
+}
+
+fn starts(s: &[u8], part: &[u8]) -> bool { s.len() >= part.len() && std::bytes::equal(&s[0..part.len()],&part) }
+
+// Run one case. The result is empty, or what happened instead.
+pub fn check(known: &Names, outcome: &[u8], words: &[u8], size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut tool: Vec<u8> = vec_new();
+    if !encode(&mut tool,&words,&known,b"",32) { put_bytes(&mut out,b"the module is not written correctly"); return out; }
+    let mut input: Vec<u8> = vec_new();
+    if size == wasm_module::NONE { put_bytes(&mut input,b"copied"); }
+    else { for i in 0usize..size { put8(&mut input,0u8); } }
+    let mut inputs = wasm_exec::no_files();
+    wasm_exec::add_file(&mut inputs,b"input.txt",&input);
+    let mut outputs = wasm_exec::no_files();
+    wasm_exec::add_file(&mut outputs,b"src/out.mkt",b"");
+    let mut made = wasm_exec::no_files();
+    let mut x = wasm_exec::machine(wasm_exec::MAX_FUEL);
+    let problem = wasm_run::run(&tool,&inputs,&outputs,&mut x,&mut made);
+    if starts(&outcome,b"fails ") {
+        if has(&problem,&outcome[6..outcome.len()]) { return out; }
+        if problem.len() == 0 { put_bytes(&mut out,b"it ran"); return out; }
+        return problem;
+    }
+    if problem.len() > 0 { return problem; }
+    let got = wasm_run::content(&made,0);
+    if starts(&outcome,b"size ") {
+        let n = number(&outcome,5);
+        if n.end == outcome.len() && n.value == got.len() as u64 { return out; }
+    } else if starts(&outcome,b"writes") {
+        let mut wanted: Vec<u8> = vec_new();
+        if !encode(&mut wanted,&outcome[6..outcome.len()],&known,b"",32) {
+            put_bytes(&mut out,b"the outcome is not written correctly");
+            return out;
+        }
+        if wanted.len() == got.len() && std::byte_index::compare(&wanted,&got) == 0 { return out; }
+    } else { put_bytes(&mut out,b"unknown outcome"); return out; }
+    put_bytes(&mut out,b"it wrote");
+    for i in 0usize..got.len() {
+        if i == 32 { put_bytes(&mut out,b" ..."); break; }
+        put_bytes(&mut out,b" ");
+        let high = got[i]/16;
+        let low = got[i]%16;
+        put8(&mut out,if high < 10 { 48+high } else { 87+high });
+        put8(&mut out,if low < 10 { 48+low } else { 87+low });
+    }
+    out
+}

@@ -1,0 +1,162 @@
+// A certificate as canonical JSON, without a line feed.
+//
+// A report collects members in any order. `proved` turns it into a
+// certificate, and it is the only function here that writes the word. Only
+// the last lines of `equivalence::prove` and of `refinement::prove` call it,
+// each with a report that exists because every obligation was decided.
+use core_types::append_byte;
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+
+pub struct Report {
+    // Names and values one after another, and four offsets for each member.
+    text: Vec<u8>,
+    marks: Vec<usize>,
+}
+
+const MARKS: usize = 4;
+
+pub fn open() -> Report uses alloc {
+    let text: Vec<u8> = vec_new();
+    let marks: Vec<usize> = vec_new();
+    Report { text: text, marks: marks }
+}
+
+pub fn count(r: &Report) -> usize { r.marks.len()/MARKS }
+
+fn order(r: &Report, i: usize, name: &[u8]) -> i32 {
+    let start = r.marks[MARKS*i];
+    let end = r.marks[MARKS*i+1];
+    std::byte_index::compare(&r.text[start..end],&name)
+}
+
+// The position of a member, or `count` when there is none.
+pub fn position(r: &Report, name: &[u8]) -> usize {
+    for i in 0usize..count(&r) { if order(&r,i,&name) == 0 { return i; } }
+    count(&r)
+}
+
+pub fn has(r: &Report, name: &[u8]) -> bool { position(&r,&name) < count(&r) }
+
+// Set a member to a finished JSON value. The last value counts.
+pub fn member(r: &mut Report, name: &[u8], json: &[u8]) uses alloc {
+    let at = position(&r,&name);
+    let start = r.text.len();
+    put(&mut r.text,&name);
+    let middle = r.text.len();
+    put(&mut r.text,&json);
+    let end = r.text.len();
+    if at == count(&r) {
+        append_index(&mut r.marks,start);
+        append_index(&mut r.marks,middle);
+        append_index(&mut r.marks,middle);
+        append_index(&mut r.marks,end);
+        return;
+    }
+    r.marks[MARKS*at+2] = middle;
+    r.marks[MARKS*at+3] = end;
+}
+
+pub fn number(r: &mut Report, name: &[u8], n: usize) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_number(n as u64,&mut out);
+    member(&mut r,&name,&out);
+}
+
+// Text in quotes. Names of Core and the texts of this package need no
+// escape, but the names in a resource model can. Text that is not UTF-8, or
+// no memory, is a fault of the caller or of the machine: it stops the program,
+// so that no certificate has an empty name.
+pub fn quoted(text: &[u8]) -> Vec<u8> uses alloc {
+    let written = std::json_string::encode(&text);
+    let mut out: Vec<u8> = vec_new();
+    match written { Some(json) => { put(&mut out,&json); }, None => { assert false; }, }
+    out
+}
+
+pub fn string(r: &mut Report, name: &[u8], text: &[u8]) uses alloc {
+    let json = quoted(&text);
+    member(&mut r,&name,&json);
+}
+
+// Copy the value of a member to `out`. Nothing is written when there is none.
+pub fn put_value(r: &Report, name: &[u8], out: &mut Vec<u8>) uses alloc {
+    let at = position(&r,&name);
+    if at == count(&r) { return; }
+    let start = r.marks[MARKS*at+2];
+    let end = r.marks[MARKS*at+3];
+    put(&mut out,&r.text[start..end]);
+}
+
+// Add all members of `more`.
+pub fn extend(r: &mut Report, more: &Report) uses alloc {
+    for i in 0usize..count(&more) {
+        let start = more.marks[MARKS*i];
+        let middle = more.marks[MARKS*i+1];
+        let value = more.marks[MARKS*i+2];
+        let end = more.marks[MARKS*i+3];
+        member(&mut r,&more.text[start..middle],&more.text[value..end]);
+    }
+}
+
+// The object with its members in canonical order. This is a part of a
+// certificate or a policy, and claims nothing.
+pub fn object(r: &Report) -> Vec<u8> uses alloc { write(&r,true) }
+
+// The names of the members alone, as a sorted array.
+pub fn keys(r: &Report) -> Vec<u8> uses alloc { write(&r,false) }
+
+fn write(r: &Report, values: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,if values { 123u8 } else { 91u8 });
+    let mut last = count(&r);
+    for written in 0usize..count(&r) {
+        let next = after(&r,last);
+        if written > 0 { append_byte(&mut out,44); }
+        let start = r.marks[MARKS*next];
+        let middle = r.marks[MARKS*next+1];
+        let name = quoted(&r.text[start..middle]);
+        put(&mut out,&name);
+        if values {
+            let value = r.marks[MARKS*next+2];
+            let end = r.marks[MARKS*next+3];
+            append_byte(&mut out,58);
+            put(&mut out,&r.text[value..end]);
+        }
+        last = next;
+    }
+    append_byte(&mut out,if values { 125u8 } else { 93u8 });
+    out
+}
+
+// The member with the smallest name after that of `last`, or the smallest
+// of all when `last` is `count`. No name is there twice.
+fn after(r: &Report, last: usize) -> usize {
+    let none = count(&r);
+    let mut next = none;
+    for i in 0usize..none {
+        let start = r.marks[MARKS*i];
+        let end = r.marks[MARKS*i+1];
+        let greater = last == none || order(&r,last,&r.text[start..end]) < 0;
+        if greater && (next == none || order(&r,next,&r.text[start..end]) > 0) { next = i; }
+    }
+    next
+}
+
+// The answer of a comparison: a certificate, or the text of a refusal.
+pub struct Answer { pub ok: bool, pub text: Vec<u8> }
+
+pub fn refused(text: &[u8]) -> Answer uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&text);
+    Answer { ok: false, text: out }
+}
+
+pub fn proved(r: &Report) -> Answer uses alloc {
+    let mut full = open();
+    extend(&mut full,&r);
+    string(&mut full,b"status",b"proved");
+    let text = object(&full);
+    Answer { ok: true, text: text }
+}

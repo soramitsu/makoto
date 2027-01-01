@@ -1,0 +1,258 @@
+use learn_failure::{plain, put};
+use learn_minimize_block_number::{magnitude, step_size};
+use learn_minimize_block_table::lowered;
+use ml_real::{max, min};
+use ml_set::insert_at;
+
+/// The best place to look so far, and the gain that it promises.
+#[derive(Copy)]
+struct Offer {
+    gain: f64,
+    at: u128,
+}
+
+fn better(best: Offer, gain: f64, at: u128) -> Offer {
+    if gain > best.gain { Offer { gain: gain, at: at } } else { best }
+}
+
+/// How many knots come before coordinate `at`.
+fn before(k: &[Knot], at: u128) -> usize
+    ensures result <= k.len()
+{
+    for i in 0..k.len() {
+        if k[i].at >= at {
+            return i;
+        }
+    }
+    k.len()
+}
+
+/// The width of the interval that ends at knot `i`.
+fn gap(k: &[Knot], i: usize) -> u128 {
+    if i == 0 || i >= k.len() {
+        return 0;
+    }
+    lowered(k[i].at, k[i - 1].at)
+}
+
+/// The slope of each interval, without its sign.
+fn incline(slopes: &mut [f64], k: &[Knot])
+    ensures slopes.len() == old(slopes).len()
+{
+    if k.len() < 2 {
+        return;
+    }
+    for i in 1..k.len()
+        invariant slopes.len() == old(slopes).len()
+    {
+        if i - 1 < slopes.len() {
+            slopes[i - 1] = f64_abs(k[i].cost - k[i - 1].cost) / magnitude(gap(&k, i));
+        }
+    }
+}
+
+/// The greatest of `floor` and `slopes[from..to]`.
+fn highest(slopes: &[f64], from: usize, to: usize, floor: f64) -> f64 {
+    let mut found = floor;
+    for i in 0..slopes.len() {
+        if from <= i && i < to {
+            found = max(found, slopes[i]);
+        }
+    }
+    found
+}
+
+/// What the rate of descent in an interval depends on.
+#[derive(Copy)]
+struct Rates {
+    /// The number of intervals.
+    last: usize,
+    steepest: f64,
+    widest: u128,
+}
+
+/// The rate for interval `i`, from its own slope and those beside it.
+fn rate(slopes: &[f64], r: Rates, i: usize, width: u128) -> f64 {
+    let from: usize = if i == 0 { 0 } else { i - 1 };
+    let to: usize = if r.last < 2 || i > r.last - 2 { r.last } else { i + 2 };
+    let floor = r.steepest * (magnitude(width) / magnitude(r.widest));
+    let mut found = floor;
+    if from < to && to <= slopes.len() {
+        found = highest(&slopes[from..to], 0, to - from, floor);
+    }
+    found
+}
+
+/// The offer of the interval between the knots `a` and `b`.
+fn meet(best: Offer, a: Knot, b: Knot, width: u128, rate: f64, low: f64) -> Offer {
+    if width < 2 || rate <= 0.0 {
+        return best;
+    }
+    // The two descents meet here, measured from the cheaper end.
+    let step = max(magnitude(width) - f64_abs(a.cost - b.cost) / rate, 0.0) / 2.0;
+    let whole: u128 = step_size(step);
+    let near: u128 = if whole < width - 1 { whole } else { width - 1 };
+    let at: u128 = if near == 0 {
+        a.at +% width / 2
+    } else if a.cost < b.cost {
+        a.at +% near
+    } else {
+        b.at -% near
+    };
+    better(best, step * rate - (min(a.cost, b.cost) - low), at)
+}
+
+/// The best offer of a profile with these knots.
+fn survey(k: &[Knot], limit: u128, slope: f64) -> Offer {
+    let mut best = Offer { gain: 0.0, at: 0 };
+    if k.len() == 0 {
+        return best;
+    }
+    let last: usize = k.len() - 1;
+    let mut slopes = [0.0; 64];
+    incline(&mut slopes, &k);
+    let steepest = highest(&slopes, 0, last, slope);
+    let below: u128 = k[0].at;
+    let above: u128 = lowered(limit, k[last].at);
+    let mut widest: u128 = if below > above { below } else { above };
+    let mut low = 0.0;
+    for i in 0..k.len() {
+        let width: u128 = gap(&k, i);
+        if width > widest {
+            widest = width;
+        }
+        low = min(low, k[i].cost);
+    }
+    let r = Rates { last: last, steepest: steepest, widest: widest };
+    // Look two thirds of the way to an unmeasured end.
+    if below > 0 {
+        let reach = magnitude(below - below / 3);
+        best = better(best, reach * rate(&slopes, r, 0, below) - (k[0].cost - low), below / 3);
+    }
+    if above > 0 {
+        let reach = magnitude(above - above / 3);
+        let side = rate(&slopes, r, if last == 0 { 0 } else { last - 1 }, above);
+        best = better(best, reach * side - (k[last].cost - low), lowered(limit, above / 3));
+    }
+    for i in 1..k.len() {
+        let width: u128 = gap(&k, i);
+        best = meet(best, k[i - 1], k[i], width, rate(&slopes, r, i - 1, width), low);
+    }
+    best
+}
+
+/// The cost at `at` on the straight line between the knots around it.
+fn interpolate(k: &[Knot], at: u128) -> f64 {
+    let i: usize = before(&k, at);
+    if k.len() == 0 {
+        return 0.0;
+    }
+    if i == 0 {
+        return k[0].cost;
+    }
+    if i >= k.len() {
+        return k[k.len() - 1].cost;
+    }
+    let a: Knot = k[i - 1];
+    let b: Knot = k[i];
+    let part = magnitude(lowered(at, a.at)) / magnitude(lowered(b.at, a.at));
+    a.cost + (b.cost - a.cost) * part
+}
+
+fn sink(k: &mut [Knot], base: f64) {
+    for i in 0..k.len() {
+        k[i].cost = k[i].cost - base;
+    }
+}
+
+fn replace(k: &mut [Knot], i: usize, knot: Knot) {
+    if i < k.len() {
+        k[i] = knot;
+    }
+}
+
+/// Every other knot, from the first one on, and the one at `home`.
+fn halved(k: &[Knot], home: u128) -> Result<Vec<Knot>, Failure>
+    uses alloc
+{
+    let mut kept: Vec<Knot> = vec_new();
+    for i in 0..k.len() {
+        if i % 2 == 0 || k[i].at == home {
+            put(&mut kept, k[i])?;
+        }
+    }
+    Ok(kept)
+}
+
+/// The knots of line `line`, and the one at `home`.
+fn on_line(k: &[Knot], line: usize, home: u128) -> Result<Vec<Knot>, Failure>
+    uses alloc
+{
+    let mut kept: Vec<Knot> = vec_new();
+    for i in 0..k.len() {
+        if k[i].line == line || k[i].at == home {
+            put(&mut kept, k[i])?;
+        }
+    }
+    Ok(kept)
+}
+
+/// Whether `knot` lies further from the estimate of older lines than 0.3 of the range of costs.
+fn surprises(k: &[Knot], knot: Knot) -> bool {
+    let mut carried: bool = false;
+    let mut low = 0.0;
+    let mut high = 0.0;
+    for i in 0..k.len() {
+        if k[i].line != knot.line {
+            carried = true;
+        }
+        low = min(low, k[i].cost);
+        high = max(high, k[i].cost);
+    }
+    carried && f64_abs(knot.cost - interpolate(&k, knot.at)) > 0.3 * (high - low)
+}
+
+impl Profile {
+    pub fn plan(&mut self) {
+        let best = survey(&self.knots, self.max, self.slope);
+        self.gain = best.gain;
+        self.next = best.at;
+    }
+
+    pub fn estimate(&self, at: u128) -> f64 {
+        interpolate(&self.knots, at)
+    }
+
+    pub fn insert(&mut self, knot: Knot) -> Result<(), Failure> {
+        if self.knots.len() == LIMIT {
+            // Halve the resolution instead of rescanning an unbounded list.
+            let kept = halved(&self.knots, self.home)?;
+            self.knots = kept;
+        }
+        let i: usize = before(&self.knots, knot.at);
+        if i < self.knots.len() && self.knots[i].at == knot.at {
+            replace(&mut self.knots, i, knot);
+            return Ok(());
+        }
+        let done = insert_at(&mut self.knots, i, knot);
+        match done {
+            Ok(_) => Ok(()),
+            Err(e) => Err(plain(e)),
+        }
+    }
+
+    pub fn rebase(&mut self, at: u128, line: usize) -> Result<(), Failure> {
+        let base = self.estimate(at);
+        sink(&mut self.knots, base);
+        self.home = at;
+        self.insert(Knot { at: at, cost: 0.0, line: line })
+    }
+
+    pub fn learn(&mut self, knot: Knot) -> Result<(), Failure> {
+        if surprises(&self.knots, knot) {
+            let kept = on_line(&self.knots, knot.line, self.home)?;
+            self.knots = kept;
+        }
+        self.insert(knot)
+    }
+}

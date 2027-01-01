@@ -1,0 +1,124 @@
+use cmd_entries::Entries;
+use cmd_form::Words;
+use cmd_guard_emit::Guard;
+use cmd_rows_emit::Rows;
+use learn_failure::Failure;
+use learn_sequence_count::{Length, Source};
+use learn_sequence_decoder::Decoder;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// What ends a sequence.
+pub enum End {
+    /// The first head of the decoder gives the number of rows as a byte.
+    Byte,
+    /// A rule on the size of the input gives it.
+    Count(Length),
+    /// A test does, before each row.
+    Guarded(Guard),
+}
+
+pub struct Readout {
+    pub decoder: Decoder,
+    pub end: End,
+    /// The parameter that bounds the number of rows, or empty.
+    pub limit: Vec<u8>,
+    /// Whether the command asked for a test without a table of states.
+    pub symbolic: bool,
+}
+
+/// Append the rows of a sequence for a context, and return whether there is a sequence. `count` is
+/// an expression for their number when the size of the input gives it, and otherwise empty. The
+/// names of `w` have to include `p`.
+pub fn put_sequence(
+    code: &mut Buffer,
+    r: &Option<Readout>,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    count: &[u8],
+    optimize: bool,
+) -> Result<bool, Failure>
+    uses alloc
+    ensures match r {
+        Some(_) => true,
+        None => match result {
+            Ok(x) => !x,
+            Err(_) => true,
+        },
+    };
+
+example put_sequence(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    None,
+    Words { keys: [], values: [], full: false },
+    Rows { width: 1, array: false, fallible: false },
+    [],
+    "",
+    true,
+) admits Ok(false);
+example put_sequence(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    None,
+    Words { keys: [], values: [], full: false },
+    Rows { width: 1, array: false, fallible: false },
+    [],
+    "",
+    true,
+) forbids Ok(true);
+
+/// The rule on the size of the input that gives the number of rows, if one does.
+pub fn counting(r: &Option<Readout>) -> Option<Length>
+    ensures match r {
+        Some(_) => true,
+        None => match result {
+            Some(_) => false,
+            None => true,
+        },
+    };
+
+example counting(None) == None;
+example counting(None) != Some(Length { source: Source { kind: 4, field: 0 }, scale: 0, bias: 3 });
+
+/// Whether the rows depend on the position alone and a rule gives their number.
+pub fn positions(r: &Option<Readout>) -> bool
+    ensures match r {
+        Some(_) => true,
+        None => !result,
+    };
+
+example positions(None) == false;
+example positions(None) != true;
+
+/// The name of the faster code that this decoder has, or empty.
+pub fn optimization(r: &Option<Readout>) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures match r {
+        Some(_) => true,
+        None => match result {
+            Ok(s) => s.len() == 0,
+            Err(_) => true,
+        },
+    };
+
+example optimization(None) admits Ok([]);
+example optimization(None) forbids Ok([1]);
+
+/// Add the entries of a report about the decoder. `pooling` says how its context was made.
+pub fn describe(r: &Option<Readout>, pooling: &[u8], e: &mut Entries) -> Result<(), Error>
+    uses alloc
+    ensures match r {
+        Some(_) => true,
+        None => is_err(result),
+    };
+
+example describe(
+    None,
+    "sum",
+    Entries { keys: [], values: [] } => Entries { keys: [], values: [] },
+) admits Err(Error::Shape);
+example describe(
+    None,
+    "sum",
+    Entries { keys: [], values: [] } => Entries { keys: [], values: [] },
+) forbids Ok(());

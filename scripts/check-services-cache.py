@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from service_releases import release_files
+from service_releases import private_compiler, release_files
 
 ROOT = Path(__file__).resolve().parents[1]
 EDITS = {
@@ -124,7 +124,7 @@ def measure(tool, source, work, name, jobs=1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     tool_name = "kamotsu.exe" if os.name == "nt" else "kamotsu"
-    parser.add_argument("--tool", type=Path, default=ROOT / "target/release" / tool_name)
+    parser.add_argument("--tool", type=Path, default=ROOT / "target/makoto/bin" / tool_name)
     parser.add_argument("--source", type=Path, default=ROOT / "examples/0.2")
     parser.add_argument("--package", choices=EDITS, help="measure one package (default: all)")
     parser.add_argument("--jobs", type=int, default=1, help="proof workers per check and release (default: 1)")
@@ -133,7 +133,7 @@ def main():
         parser.error("--jobs must be positive")
     with tempfile.TemporaryDirectory(prefix="makoto-reuse-") as tmp:
         work = Path(tmp).resolve()
-        tool = Path(shutil.copy2(args.tool, work))
+        tool = private_compiler(args.tool, work)
         subprocess.run([tool, "--version"], check=True)
         print("Local rehearsals use --unreviewed and establish no reviewer approval.", flush=True)
         for name in ([args.package] if args.package else EDITS):

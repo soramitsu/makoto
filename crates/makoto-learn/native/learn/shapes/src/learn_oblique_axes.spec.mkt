@@ -1,0 +1,121 @@
+use learn_failure::{Failure, silent};
+use learn_model::Coordinate;
+use learn_sample::Linear;
+use ml_error::Error;
+
+// Integer coordinates shared by active cut discovery and source synthesis. Callers of the
+// library need only `learn_oblique` and `learn_oblique_queries`.
+//
+// `search` and `probe` check that every coordinate lies within the least `i32` and the greatest
+// `u32`. A pair of such values with weights at most 64, including its range and differences,
+// fits comfortably in an i64. The operators that wrap are used for that reason, and on checked
+// rows they never do wrap.
+
+/// The seed coordinates for `d` features: single features, their magnitudes, sums and
+/// differences with small weights, magnitudes of those, and maxima and minima of two features.
+/// Prefer simpler coordinates on tied training losses. Use a smaller range of weights in wide
+/// problems to bound the number of columns, independent of row count. More than 16 features are
+/// `Error::Limit`.
+pub fn directions(d: usize) -> Result<Vec<Coordinate>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= d,
+        Err(_) => true,
+    };
+
+example directions(0) == Ok([]);
+example directions(1) != Ok([]);
+
+/// Every primitive direction `(a, b)` within -64..=64 that puts all of `high` strictly above
+/// all of `low`, in ascending order.
+///
+/// For every high/low pair the normal must satisfy `a*dx + b*dy > 0`. Given `a`, intersect the
+/// exact integer intervals for `b`.
+pub fn normals(low: &[[i64; 2]], high: &[[i64; 2]]) -> Result<Vec<(i64, i64)>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example normals([[0, 0]], [[0, 0]]) == Ok([]);
+example normals([[0, 0]], [[0, 0]]) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// A form `a*x + b*y`, or its magnitude when `folded`, that separates two classes. A band can put
+/// the second class on both sides of the first. Keep the order of the two classes, including when
+/// the first response is outside.
+#[derive(Copy)]
+pub struct Separator {
+    pub a: i64,
+    pub b: i64,
+    pub folded: bool,
+    /// Inclusive limits of the empty gap, in order of observation.
+    pub first: i64,
+    pub second: i64,
+}
+
+impl Separator {
+    /// The value of the form at a point.
+    pub fn project(&self, x: [i64; 2]) -> i64
+        ensures x[0] == 0 && x[1] == 0 ==> result == 0;
+
+    /// Measure both classes. `None` when their ranges overlap.
+    pub fn fit(
+        a: i64,
+        b: i64,
+        folded: bool,
+        low: &[[i64; 2]],
+        high: &[[i64; 2]],
+    ) -> Option<Separator>
+        ensures match result {
+            Some(s) => s.a == a && s.b == b,
+            None => true,
+        };
+}
+
+example Separator::project(
+    Separator { a: 2, b: -1, folded: true, first: 0, second: 0 },
+    [1, 5],
+) == 3;
+example Separator::project(
+    Separator { a: 2, b: -1, folded: true, first: 0, second: 0 },
+    [0, 0],
+) != 3;
+example Separator::fit(1, 0, true, [[-4, 0], [4, 0]], [[0, 0], [1, 0]]) == Some(Separator {
+    a: 1,
+    b: 0,
+    folded: true,
+    first: 4,
+    second: 1,
+});
+example Separator::fit(1, 0, true, [[-4, 0], [4, 0]], [[0, 0], [1, 0]]) != Some(Separator {
+    a: 1,
+    b: 1,
+    folded: true,
+    first: 4,
+    second: 1,
+});
+
+/// Every separator of the two classes: the plain ones along `normals`, then folded ones with
+/// weights up to 16.
+pub fn separators(low: &[[i64; 2]], high: &[[i64; 2]]) -> Result<Vec<Separator>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example separators([[0, 0]], [[0, 0]]) == Ok([]);
+example separators([[0, 0]], [[0, 0]]) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The linear form with weight `u` on feature `i` and `v` on feature `j`, of `width` features.
+/// The second term wins when both name one feature. A feature outside the width has no term.
+pub fn form(width: usize, i: usize, u: i64, j: usize, v: i64) -> Result<Linear, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.bias == 0,
+        Err(_) => true,
+    };
+
+example form(2, 0, 3, 1, -1) == Ok(Linear { bias: 0, weights: [3, -1] });
+example form(2, 0, 3, 1, -1) != Ok(Linear { bias: 1, weights: [3, -1] });

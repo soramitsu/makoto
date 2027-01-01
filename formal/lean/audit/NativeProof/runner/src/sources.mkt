@@ -1,83 +1,45 @@
-// Independently reviewed Rust items and checked Lean definitions live outside
-// this driver. Derive the emitted choices and terms from the production text.
+// Compare the choices of the let renderer and the claims of both slice rules
+// with their Lean models. The code around them has reviewed digests.
 use change::replace;
-use rust_source::item;
-use rust_source::matches;
-use rust_source::tokens;
-use rust_source::unique;
+use pinned::choice;
+use pinned::copy;
+use pinned::input;
+use pinned::items;
+use pinned::part;
+use pinned::reviewed;
+use pinned::same;
 use std::bytes::append;
 use std::bytes::equal;
 use std::bytes::find;
-use std::fs::read;
+use std::source_text::unique;
 
-fn input(path: &[u8]) -> Option<Vec<u8>>
-    uses alloc, fs
-{
-    let data = read(&path, 67108864);
-    match data {
-        Ok(v) => Some(v),
-        Err(_) => None,
+// Only the first place counts, and there may be no second one.
+fn place(data: &[u8], text: &[u8]) -> Option<usize> {
+    if !unique(&data, &text) {
+        return None;
     }
+    Some(find(&data, &text, 0))
 }
 
-// Extract both render branches. A control changes one source expression,
-// then feeds it back through the same recognizer as the unchanged input.
-fn choices(src: &[u8], expected: &[u8], edits: &[u8], mutation: usize) -> Option<Vec<u8>>
-    uses alloc
+fn choices(render: &[u8], mutation: usize) -> Option<Vec<u8>>
+    uses alloc, io
 {
-    let span = item(&src, b"SpecKind::Let(b, v, body) => {")?;
-    let mut arm: Vec<u8> = vec_new();
-    if span[0] >= span[1] || span[1] > src.len() {
-        return None;
-    }
-    let copy = append(&mut arm, &src[span[0]..span[1]]);
-    if !copy {
-        return None;
-    }
+    let text = part(&render, b"fn letting(", b"\n// Open quantifier")?;
     let mut out: Vec<u8> = vec_new();
-    let mut a = 0usize;
-    for index in 1usize..5 {
-        let b = find(&edits, b"\t", a);
-        if b <= a || b >= edits.len() {
-            return None;
-        }
-        let c = find(&edits, b"\t", b + 1);
-        if c <= b + 1 || c >= edits.len() {
-            return None;
-        }
-        let d = find(&edits, b"\n", c + 1);
-        if d <= c + 1 || d >= edits.len() {
-            return None;
-        }
-        if index == mutation {
-            let changed = replace(&arm, &edits[a..b], &edits[b + 1..c])?;
-            arm = changed;
-        }
-        let positive = find(&arm, &edits[a..b], 0) < arm.len();
-        let alternate = find(&arm, &edits[b + 1..c], 0) < arm.len();
-        if positive == alternate {
-            return None;
-        }
-        if positive {
-            let one = unique(&arm, &edits[a..b])?;
-        } else {
-            let restored = replace(&arm, &edits[b + 1..c], &edits[a..b])?;
-            arm = restored;
-        }
-        let header = append(&mut out, b"def ");
-        let name = append(&mut out, &edits[c + 1..d]);
-        let colon = append(&mut out, b" : Bool := ");
-        let flag = if positive {
-            append(&mut out, b"true\n")
-        } else {
-            append(&mut out, b"false\n")
-        };
-        if !header || !name || !colon || !flag {
-            return None;
-        }
-        a = d + 1;
-    }
-    if a != edits.len() || !matches(&arm, &expected, b"SpecKind::Let(") {
+    let one = choice(&text, b"    if e.rec {",
+        b"    if !e.rec {", b"keepRecursive", mutation == 1, &mut out)?;
+    let two = choice(&one, b"bind(&mut e,id,var(bv,&mut w.t));\n        let speclet_2 ",
+        b"bind(&mut e,id,value);\n        let speclet_2 ", b"bindFresh", mutation == 2, &mut out)?;
+    let three = choice(&two, b"mk4(LET,bv,c,value,r,",
+        b"mk4(LET,bv,c,r,value,", b"rhsFirst", mutation == 3, &mut out)?;
+    let four = choice(&three, b"bind(&mut e,id,value);\n    let speclet_2_2 ",
+        b"bind(&mut e,id,num(0,&mut w.t));\n    let speclet_2_2 ", b"inlineRhs", mutation == 4, &mut out)?;
+    reviewed(&four,
+        b"b7914a4a54281f331f1cd3e383b3e0a34d222f98e2fed177081e9cbd19b0586d")?;
+    // Both forms are reached from the renderer of a specification.
+    let bound = b"    if k == SPECKIND_BOUND { let t = lookup(&mut w,&e,v,span)?; return Some(stored(&mut w,t,prop)); }\n";
+    let binding = b"    if k == SPECKIND_LET { return letting(&mut w,&mut e,s,prop,fuel-1); }\n";
+    if !unique(&render, &bound) || !unique(&render, &binding) {
         return None;
     }
     Some(out)
@@ -86,24 +48,18 @@ fn choices(src: &[u8], expected: &[u8], edits: &[u8], mutation: usize) -> Option
 fn scope(mutation: usize) -> Option<bool>
     uses fs, alloc, io
 {
-    let terms = input(b"term.rs")?;
-    let src = input(b"render.rs")?;
-    let expected = input(b"renderer.txt")?;
-    let edits = input(b"scoped_render.tsv")?;
+    let render = input(b"ob_render.mkt")?;
     let program = input(b"ScopedRender.lean")?;
-    if !matches(&src, &expected, b"fn bound_var(")
-        || !matches(&src, &expected, b"pub(crate) fn restore(")
-        || !matches(&terms, &expected, b"pub(crate) fn fresh_bid(")
-        || !matches(&terms, &expected, b"pub fn new(spelling:") {
+    if !items(b"scoped_render", 13) {
         return None;
     }
-    let rows = choices(&src, &expected, &edits, mutation)?;
-    let a = unique(&program, b"def keepRecursive :")?;
-    let b = unique(&program, b"-- End of render choices.")?;
-    let c = unique(&program, b"def distinct ")?;
-    let d = unique(&program, b"abbrev Renaming ")?;
-    let e = unique(&program, b"private theorem mapped ")?;
-    let f = unique(&program, b"private def nested ")?;
+    let rows = choices(&render, mutation)?;
+    let a = place(&program, b"def keepRecursive :")?;
+    let b = place(&program, b"-- End of render choices.")?;
+    let c = place(&program, b"def distinct ")?;
+    let d = place(&program, b"abbrev Renaming ")?;
+    let e = place(&program, b"private theorem mapped ")?;
+    let f = place(&program, b"private def nested ")?;
     if a >= b || b >= c || c >= d || d >= e || e >= f || f >= program.len() {
         return None;
     }
@@ -122,164 +78,78 @@ pub fn scoped_render(mutation: usize) -> bool {
     if mutation > 4 {
         return false;
     }
-    let ok = scope(mutation);
-    match ok {
+    match scope(mutation) {
         Some(done) => done,
         None => false,
     }
 }
 
-fn constructors(vector: bool) -> Option<bool>
-    uses fs, alloc
-{
-    let expected = input(b"constructors.txt")?;
-    let front = input(b"linear4.rs")?;
-    let term = input(b"term.rs")?;
-    if !matches(&front, &expected, b"pub(super) fn prepare_vector_slice(")
-        || !matches(&front, &expected, b"pub(super) fn applied<'t>(")
-        || !matches(&term, &expected, b"pub fn le(")
-        || !matches(&term, &expected, b"pub fn lt(")
-        || !matches(&term, &expected, b"pub fn and(")
-        || !matches(&term, &expected, b"pub fn infix(")
-        || !matches(&term, &expected, b"pub fn int(")
-        || !matches(&term, &expected, b"pub fn seq_len(")
-        || !matches(&term, &expected, b"pub fn app1(")
-        || !matches(&term, &expected, b"pub fn app(") {
-        return None;
-    }
-    if vector {
-        return Some(true);
-    }
-    let budget = unique(&front, b"const MAX_VISITS: usize = 1 << 18;")?;
-    let unfold = input(b"unfold.rs")?;
-    let datatype = input(b"datatype.rs")?;
-    if !matches(&front, &expected, b"pub(super) fn prepare_field_slice(")
-        || !matches(&unfold, &expected, b"pub fn datatypes(")
-        || !matches(&datatype, &expected, b"pub fn fields(") {
-        return None;
-    }
-    Some(true)
-}
-
-// Match exactly at the cursor, including the space at each token boundary.
-fn at(s: &[u8], i: usize, needle: &[u8]) -> bool {
-    i <= s.len() && needle.len() <= s.len() - i && equal(&s[i..i + needle.len()], &needle)
-}
-
-fn leaf(s: &[u8], i: usize, vector: bool, out: &mut Vec<u8>) -> Option<usize>
+// The Lean name of an operand of the new claim. The list slice has the list,
+// the low and the high end as arguments 1, 2 and 3. `size` is the length of
+// the list of the vector, or the numeral that a premise gives for a field.
+fn operand(list: &[u8], index: usize, vector: bool, out: &mut Vec<u8>) -> Option<()>
     uses alloc
 {
-    if i >= s.len() {
+    let mut from = 0usize;
+    for i in 0usize..index {
+        let comma = find(&list, b", ", from);
+        if comma >= list.len() {
+            return None;
+        }
+        from = comma + 2;
+    }
+    if from >= list.len() {
         return None;
     }
-    let mut n = 0usize;
-    let mut done = false;
-    if at(&s, i, b"lo . clone ( ) ") {
-        n = b"lo . clone ( ) ".len();
-        done = append(&mut out, b"lo");
-    } else if at(&s, i, b"hi . clone ( ) ") {
-        n = b"hi . clone ( ) ".len();
-        done = append(&mut out, b"hi");
-    } else if at(&s, i, b"int ( 0 ) ") {
-        n = b"int ( 0 ) ".len();
-        done = append(&mut out, b"0");
-    } else if vector && at(&s, i, b"seq_len ( elems . clone ( ) ) ") {
-        n = b"seq_len ( elems . clone ( ) ) ".len();
-        done = append(&mut out, b"len v.elems");
-    } else if !vector && at(&s, i, b"n ") {
-        n = b"n ".len();
-        done = append(&mut out, b"n");
-    }
-    if !done || n > s.len() - i {
+    let next = find(&list, b", ", from);
+    let text = copy(&list, from, next)?;
+    let ok = if equal(&text, b"zero") {
+        append(&mut out, b"0")
+    } else if equal(&text, b"arg(&t,s,2)") {
+        append(&mut out, b"lo")
+    } else if equal(&text, b"arg(&t,s,3)") {
+        append(&mut out, b"hi")
+    } else if equal(&text, b"size") {
+        if vector { append(&mut out, b"len v.elems") } else { append(&mut out, b"n") }
+    } else {
+        false
+    };
+    if !ok {
         return None;
     }
-    Some(i + n)
+    Some(())
 }
 
-// A stack entry is an operator waiting on its left child (1,2,3) or a
-// comparison waiting on its right child (0). Consume all terms, including
-// commas and closing parentheses, before permitting a successful lift.
-fn expression(s: &[u8], vector: bool, out: &mut Vec<u8>) -> bool
+// Translate the template of the claim. A stack entry is an operator that
+// waits for its first operand (1, 2, 3) or a term that waits for its end (0).
+fn expression(s: &[u8], list: &[u8], vector: bool, out: &mut Vec<u8>) -> Option<()>
     uses alloc
 {
     let mut stack: Vec<u8> = vec_new();
-    let mut level = 0usize;
     let mut i = 0usize;
-    let mut subtree = false;
+    let mut whole = false;
     while i < s.len()
         decreases s.len() - i
     {
-        if !subtree {
-            let op = if at(&s, i, b"and ( ") {
-                1u8
-            } else if at(&s, i, b"le ( ") {
-                2u8
-            } else if at(&s, i, b"lt ( ") {
-                3u8
-            } else {
-                0u8
-            };
-            if op == 0 {
-                let next = leaf(&s, i, vector, &mut out);
-                let end = match next {
-                    Some(v) => v,
-                    None => {
-                        return false;
-                    },
-                };
-                if end <= i || end > s.len() {
-                    return false;
-                }
-                i = end;
-                subtree = true;
-            } else {
-                let n = if op == 1 { 6usize } else { 5usize };
-                if n > s.len() - i || level > stack.len() || level == usize::MAX {
-                    return false;
-                }
-                if level == stack.len() {
-                    let room = vec_try_reserve(&mut stack, 1);
-                    if !room {
-                        return false;
-                    }
-                    vec_push(&mut stack, op);
-                } else {
-                    stack[level] = op;
-                }
-                level += 1;
-                let wrote = append(&mut out, b"(");
-                if !wrote {
-                    return false;
-                }
-                i += n;
+        if whole {
+            if stack.len() == 0 {
+                return None;
             }
-        } else {
-            if level == 0 || level > stack.len() {
-                return false;
-            }
-            let op = stack[level - 1];
+            let last = stack.len() - 1;
+            let op = stack[last];
             if op == 0 {
-                let n = if at(&s, i, b", ) ") {
-                    4usize
-                } else if at(&s, i, b") ") {
-                    2usize
-                } else {
-                    return false;
-                };
-                if n > s.len() - i {
-                    return false;
+                if s[i] != 41 {
+                    return None;
                 }
-                i += n;
-                let wrote = append(&mut out, b")");
-                if !wrote {
-                    return false;
+                let gone = vec_remove(&mut stack, last);
+                let closed = append(&mut out, b")");
+                if !closed || gone != 0 {
+                    return None;
                 }
-                level -= 1;
             } else {
-                if s.len() - i < 2 || !at(&s, i, b", ") {
-                    return false;
+                if s[i] != 32 {
+                    return None;
                 }
-                i += 2;
                 let wrote = if op == 1 {
                     append(&mut out, b" \xe2\x88\xa7 ")
                 } else if op == 2 {
@@ -288,33 +158,92 @@ fn expression(s: &[u8], vector: bool, out: &mut Vec<u8>) -> bool
                     append(&mut out, b" < ")
                 };
                 if !wrote {
-                    return false;
+                    return None;
                 }
-                stack[level - 1] = 0;
-                subtree = false;
+                stack[last] = 0;
+                whole = false;
             }
+            i += 1;
+            continue;
         }
+        if s[i] == 36 {
+            if s.len() - i < 2 || s[i + 1] < 48 || s[i + 1] > 51 {
+                return None;
+            }
+            operand(&list, (s[i + 1] - 48) as usize, vector, &mut out)?;
+            i += 2;
+            whole = true;
+            continue;
+        }
+        let space = find(&s, b" ", i);
+        if s[i] != 40 || space >= s.len() {
+            return None;
+        }
+        let word = copy(&s, i + 1, space)?;
+        let op = if equal(&word, b"&") {
+            1u8
+        } else if equal(&word, b"<=") {
+            2u8
+        } else if equal(&word, b"<") {
+            3u8
+        } else {
+            return None;
+        };
+        let room = vec_try_reserve(&mut stack, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut stack, op);
+        let opened = append(&mut out, b"(");
+        if !opened {
+            return None;
+        }
+        i = space + 1;
     }
-    level == 0 && subtree
+    if !whole || stack.len() != 0 {
+        return None;
+    }
+    Some(())
 }
 
-fn lift(src: &[u8], shape: &[u8], vector: bool) -> Option<Vec<u8>>
-    uses alloc
+// The definition of the new claim, from its template and its operands. The
+// rest of the module is the text that was reviewed.
+fn lift(source: &[u8], vector: bool, control: bool) -> Option<Vec<u8>>
+    uses alloc, io
 {
-    let body = tokens(&src)?;
-    let a = unique(&shape, b"CONDITION ")?;
-    if a >= shape.len() || shape.len() - a < 10 {
+    let first = b"    let xs = [";
+    let middle = b"];\n    g.claim = tm(b\"";
+    let last = b"\",&xs,&mut t);\n";
+    let start = place(&source, &first)?;
+    let b = place(&source, &middle)?;
+    if start >= source.len() || first.len() > source.len() - start
+        || b >= source.len() || middle.len() > source.len() - b {
         return None;
     }
-    let b = a + 10;
-    let n = shape.len() - b;
-    if n > body.len() || a >= body.len() - n {
+    let a = start + first.len();
+    let c = b + middle.len();
+    let d = place(&source, &last)?;
+    if a >= b || c >= d {
         return None;
     }
-    let stop = body.len() - n;
-    if !equal(&body[0..a], &shape[0..a])
-        || !equal(&body[stop..body.len()], &shape[b..shape.len()]) {
+    let list = copy(&source, a, b)?;
+    let template = copy(&source, c, d)?;
+    let mut rest = copy(&source, 0, a - 1)?;
+    let one = append(&mut rest, b"OPERANDS");
+    let two = append(&mut rest, &source[b + 1..c]);
+    let three = append(&mut rest, b"CONDITION");
+    let four = append(&mut rest, &source[d..source.len()]);
+    if !one || !two || !three || !four {
         return None;
+    }
+    // A control changes the text on purpose. Only its result counts.
+    let expected = b"2ee84223d7d0d968dc567ef02c316c951fb35c3c0c0bdfd8f59a419b0af1d79d";
+    if control {
+        if !same(&rest, &expected) {
+            return None;
+        }
+    } else {
+        reviewed(&rest, &expected)?;
     }
     let mut out: Vec<u8> = vec_new();
     let header = if vector {
@@ -325,10 +254,7 @@ fn lift(src: &[u8], shape: &[u8], vector: bool) -> Option<Vec<u8>>
     if !header {
         return None;
     }
-    let ok = expression(&body[a..stop], vector, &mut out);
-    if !ok {
-        return None;
-    }
+    expression(&template, &list, vector, &mut out)?;
     let eol = append(&mut out, b"\n");
     if !eol {
         return None;
@@ -336,23 +262,11 @@ fn lift(src: &[u8], shape: &[u8], vector: bool) -> Option<Vec<u8>>
     Some(out)
 }
 
-fn check_slice(
-    src: &[u8],
-    pattern: &[u8],
-    program: &[u8],
-    edits: &[u8],
-    vector: bool,
-    mutations: bool,
-) -> Option<bool>
+fn check_slice(source: &[u8], program: &[u8], edits: &[u8], vector: bool, mutations: bool) -> Option<bool>
     uses alloc, io
 {
-    let shape = tokens(&pattern)?;
-    let stop = find(&src, b"#[cfg(test)]", 0);
-    if stop == 0 || stop > src.len() {
-        return None;
-    }
-    let expected = lift(&src[0..stop], &shape, vector)?;
-    let site = unique(&program, &expected)?;
+    let expected = lift(&source, vector, false)?;
+    let site = place(&program, &expected)?;
     if !mutations {
         return Some(true);
     }
@@ -367,8 +281,8 @@ fn check_slice(
         if b <= a + 1 || b >= edits.len() {
             return None;
         }
-        let changed = replace(&src[0..stop], &edits[i..a], &edits[a + 1..b])?;
-        let actual = lift(&changed, &shape, vector);
+        let changed = replace(&source, &edits[i..a], &edits[a + 1..b])?;
+        let actual = lift(&changed, vector, true);
         match actual {
             Some(value) => {
                 if equal(&value, &expected) {
@@ -394,30 +308,28 @@ fn check_slice(
 fn slice_files(vector: bool, mutations: bool) -> Option<bool>
     uses fs, alloc, io
 {
-    let valid = constructors(vector)?;
-    if !valid {
+    if !items(b"slice", 23) {
         return None;
     }
+    let source = input(b"np_windows.mkt")?;
     if vector {
-        let src = input(b"vector_slice.rs")?;
-        let pattern = input(b"vector_slice.txt")?;
         let program = input(b"VectorSlice.lean")?;
         let edits = input(b"vector_slice.tsv")?;
-        return check_slice(&src, &pattern, &program, &edits, vector, mutations);
+        return check_slice(&source, &program, &edits, vector, mutations);
     }
-    let src = input(b"field_slice.rs")?;
-    let pattern = input(b"field_slice.txt")?;
+    if !items(b"field_slice", 7) {
+        return None;
+    }
     let program = input(b"FieldSlice.lean")?;
     let edits = input(b"field_slice.tsv")?;
-    check_slice(&src, &pattern, &program, &edits, vector, mutations)
+    check_slice(&source, &program, &edits, vector, mutations)
 }
 
 pub fn slice_claim(vector: bool, mutations: usize) -> bool {
     if mutations > 1 {
         return false;
     }
-    let ok = slice_files(vector, mutations == 1);
-    match ok {
+    match slice_files(vector, mutations == 1) {
         Some(value) => value,
         None => false,
     }

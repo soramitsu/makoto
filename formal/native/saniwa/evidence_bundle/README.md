@@ -22,9 +22,12 @@ The [source reader](src/source.mkt) allows removal of one terminal LF
 from Core. It checks the library name and kind, Core identity, proof
 count, assumptions and empty capability lists. Kamotsu then reconstructs
 the source obligations and verifies the frozen certificate and evidence.
-The [Saniwa example](../../../../crates/saniwa/examples/norito_native.rs)
-regenerates each native goal and checks the selected proof objects in both
-modes. The [bundle reader](src/bundle.mkt) binds the accepted bytes to the
+The [launcher](../native_evidence.sh) derives each native goal again, and
+the [Saniwa program](../linked_proofs/main.mkt) replays the selected proof
+objects against them in both modes. [build.sh](../linked_proofs/build.sh)
+compiles it with `makoto-seed` from `target/toolchain`, or from the directory
+in `MAKOTO_TOOLS`, and keeps it below `target/linked-proofs`. The
+[bundle reader](src/bundle.mkt) binds the accepted bytes to the
 image, Core and Ofuda and emits the sorted entry names. Its summary alone
 does not check the Lean proof terms.
 

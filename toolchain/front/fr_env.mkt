@@ -1,0 +1,621 @@
+// The names of a package: every item of every module, imports, and the
+// resolution of paths with visibility and the rule that a spec file refers
+// only to spec files (kotowari/01, 7 and kotowari/02, 10.1).
+//
+// Item tables are filled in the Core order (kotowari/03, 5): modules in their
+// order, then the files of a module as spec, implementation and proof, then
+// the text. A function with a contract declaration has the place of the
+// declaration.
+//
+// `collect` reads the trees. Impl blocks, generic records and trait
+// declarations are resolved after it by fr_sema, which needs types.
+use diag::Span;
+use fr_state::Ctx;
+use fr_state::Env;
+use fr_state::add_fn;
+use fr_state::add_name;
+use fr_state::add_type;
+use fr_state::def;
+use fr_state::enter;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::find;
+use fr_state::h;
+use fr_state::h_span;
+use fr_state::is;
+use fr_state::label;
+use fr_state::module_file;
+use fr_state::name_record;
+use fr_state::say;
+use fr_state::say_def;
+use fr_state::say_module;
+use fr_state::say_text;
+use fr_state::set;
+use fr_state::source;
+use fr_state::text;
+
+// The role of the k-th file of a module in Core order.
+pub fn role_at(k: usize) -> usize {
+    if k == 0 { syn_ast::ROLE_SPEC } else if k == 1 { syn_ast::ROLE_IMPL } else { syn_ast::ROLE_PROOF }
+}
+// The items of a file of a module, or the empty list.
+pub fn items_of(e: &Env, m: usize, role: usize) -> usize {
+    let f = module_file(&e, m, role);
+    if f == 0 || e.files[f - 1] == 0 { return 0; }
+    syn_ast::get(&e.tree, e.files[f - 1], syn_ast::FILE_ITEMS)
+}
+
+// ---- Definitions -----------------------------------------------------------
+
+fn reserved(e: &Env, name: usize, services: bool) -> bool {
+    fr_state::operation(&e, name, services) != 0 || (services && is(&e, name, b"capacity"))
+}
+
+fn define(e: &mut Env, m: usize, ident: usize, d: usize) uses alloc {
+    let name = syn_ast::name(&e.tree, ident);
+    let place = syn_ast::span(&e.tree, ident);
+    if is(&e, name, b"scratch_bytes") {
+        err(&mut e, fr_codes::DUPLICATE_DEFINITION, place, b"the built-in scratch_bytes operation cannot be redefined");
+        return;
+    }
+    let services = fr_state::services(&e, m);
+    if reserved(&e, name, services) {
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        if services { say(&mut e, b"` is the name of a built-in operation and cannot be redefined"); }
+        else { say(&mut e, b"` is the name of a built-in console operation and cannot be redefined"); }
+        fail(&mut e, fr_codes::DUPLICATE_DEFINITION, place);
+        return;
+    }
+    let known = name_record(&e, m, name);
+    if known != 0 {
+        let first = h_span(&e, known, fr_state::NAME_SPAN);
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` is defined twice in module `");
+        say_module(&mut e, m);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::DUPLICATE_DEFINITION, place);
+        label(&mut e, first, b"first defined here");
+        return;
+    }
+    add_name(&mut e, m, name, d, place, false);
+}
+
+// The function that an implementation completes plus one: the contract
+// declaration of the same name that has no body yet.
+fn declared(e: &Env, m: usize, name: usize) -> usize {
+    let r = name_record(&e, m, name);
+    if r == 0 { return 0; }
+    let d = h(&e, r, fr_state::NAME_DEF);
+    if fr_state::def_kind(d) != fr_state::DEF_FN { return 0; }
+    let f = e.fns[fr_state::def_index(d)];
+    if h(&e, f, fr_state::FN_DECL) != 0 && h(&e, f, fr_state::FN_IMPL) == 0 { fr_state::def_index(d) + 1 } else { 0 }
+}
+
+fn collect_fn(e: &mut Env, item: usize, cx: Ctx) uses alloc {
+    let m = cx.module;
+    let ident = syn_ast::get(&e.tree, item, syn_ast::ITEM_NAME);
+    let name = syn_ast::name(&e.tree, ident);
+    let src = source(&mut e, item, cx);
+    if syn_ast::get(&e.tree, item, syn_ast::FN_CONST) != 0 {
+        fr_state::cell(&mut e.const_fns, src);
+        let d = def(fr_state::DEF_CONST_FN, e.const_fns.len() - 1);
+        define(&mut e, m, ident, d);
+        return;
+    }
+    let is_decl = syn_ast::get(&e.tree, item, syn_ast::FN_BODY) == 0;
+    if !is_decl && cx.role == syn_ast::ROLE_IMPL {
+        let known = declared(&e, m, name);
+        if known != 0 {
+            let row = e.fns[known - 1];
+            set(&mut e, row, fr_state::FN_IMPL, src);
+            return;
+        }
+    }
+    let f = if is_decl { add_fn(&mut e, m, name, src, 0) } else { add_fn(&mut e, m, name, 0, src) };
+    define(&mut e, m, ident, def(fr_state::DEF_FN, f));
+}
+
+fn collect_struct(e: &mut Env, item: usize, src: usize, m: usize) uses alloc {
+    let ident = syn_ast::get(&e.tree, item, syn_ast::ITEM_NAME);
+    let name = syn_ast::name(&e.tree, ident);
+    if syn_ast::get(&e.tree, item, syn_ast::STRUCT_PREDICATE) == 0 {
+        let t = add_type(&mut e, src, name, fr_state::FORM_STRUCT, true);
+        define(&mut e, m, ident, def(fr_state::DEF_TYPE, t));
+        return;
+    }
+    // Only the refinement is in the namespace. Its fields are a type whose
+    // name cannot be written and which only a constructor builds.
+    let base = e.core_types.len();
+    let mut hidden: Vec<u8> = vec_new();
+    fr_state::put(&mut hidden, b"{fields#");
+    fr_state::put_text(&mut hidden, &e.tree, name);
+    fr_state::put(&mut hidden, b"}");
+    let fields = text(&mut e, &hidden);
+    let inner = add_type(&mut e, src, fields, fr_state::FORM_STRUCT, true);
+    assert inner + 1 == e.types.len();
+    let t = add_type(&mut e, src, name, fr_state::FORM_INVARIANT, true);
+    let row = e.types[t];
+    set(&mut e, row, fr_state::TYPE_BASE, base);
+    define(&mut e, m, ident, def(fr_state::DEF_TYPE, t));
+}
+
+fn collect_item(e: &mut Env, item: usize, cx: Ctx) uses alloc {
+    let m = cx.module;
+    let k = syn_ast::kind(&e.tree, item);
+    if k == syn_ast::USE_ITEM || k == syn_ast::MOD_ITEM { return; }
+    if k == syn_ast::FN_ITEM { collect_fn(&mut e, item, cx); return; }
+    let plain = k == syn_ast::IMPL_ITEM && syn_ast::get(&e.tree, item, syn_ast::ITEM_GENERICS) == 0;
+    if plain && e.v02 { collect_impl(&mut e, item, cx); return; }
+    if k == syn_ast::IMPL_ITEM || (k == syn_ast::TRAIT_ITEM && !e.v02) {
+        let place = syn_ast::span(&e.tree, item);
+        let code = if k == syn_ast::TRAIT_ITEM { fr_codes::TRAITS } else { fr_codes::METHODS };
+        fr_state::beyond(&mut e, code, place);
+        return;
+    }
+    let src = source(&mut e, item, cx);
+    if k == syn_ast::EXAMPLE_ITEM {
+        let row = fr_state::record(&mut e, fr_state::EX_CELLS);
+        set(&mut e, row, fr_state::EX_SRC, src);
+        // Examples are counted in their module.
+        let before = e.examples.len();
+        let mut number = 1usize;
+        if before > 0 {
+            let last = e.examples[before - 1];
+            if h(&e, h(&e, last, fr_state::EX_SRC), fr_state::SRC_MODULE) == m { number = h(&e, last, fr_state::EX_K) + 1; }
+        }
+        set(&mut e, row, fr_state::EX_K, number);
+        fr_state::cell(&mut e.examples, row);
+        return;
+    }
+    if k == syn_ast::STRUCT_ITEM { collect_struct(&mut e, item, src, m); return; }
+    let ident = syn_ast::get(&e.tree, item, syn_ast::ITEM_NAME);
+    let name = syn_ast::name(&e.tree, ident);
+    let mut d = 0usize;
+    if k == syn_ast::SPEC_FN_ITEM { d = def(fr_state::DEF_SPEC, fr_state::add_spec(&mut e, src, name)); }
+    if k == syn_ast::LEMMA_ITEM || k == syn_ast::AXIOM_ITEM { d = def(fr_state::DEF_LEMMA, fr_state::add_lemma(&mut e, src, name)); }
+    if k == syn_ast::ENUM_ITEM { d = def(fr_state::DEF_TYPE, add_type(&mut e, src, name, fr_state::FORM_ENUM, true)); }
+    if k == syn_ast::TYPE_ITEM {
+        let core = syn_ast::get(&e.tree, item, syn_ast::ALIAS_WHERE) != 0;
+        d = def(fr_state::DEF_TYPE, add_type(&mut e, src, name, fr_state::FORM_ALIAS, core));
+    }
+    if k == syn_ast::CONST_ITEM { d = def(fr_state::DEF_CONST, fr_state::add_const(&mut e, src, name)); }
+    if k == syn_ast::TRAIT_ITEM {
+        let row = fr_state::record(&mut e, fr_state::TRAIT_CELLS);
+        set(&mut e, row, fr_state::TRAIT_SRC, src);
+        fr_state::cell(&mut e.traits, row);
+        d = def(fr_state::DEF_TRAIT, e.traits.len() - 1);
+    }
+    // A new kind of item must be refused, not skipped.
+    if d == 0 {
+        let place = syn_ast::span(&e.tree, item);
+        err(&mut e, fr_codes::INTERNAL, place, b"internal compiler error: an item of an unknown kind");
+        return;
+    }
+    define(&mut e, m, ident, d);
+}
+
+// ---- Impl blocks -----------------------------------------------------------
+
+// The written `Self` type of an impl block. The blocks of the spec file and
+// of the implementation file are paired by it. Every use of a generic record
+// agrees on its one instance, so the arguments do not matter.
+fn put_self(e: &Env, out: &mut Vec<u8>, ty: usize) uses alloc {
+    let k = syn_ast::kind(&e.tree, ty);
+    if k == syn_ast::PATH || k == syn_ast::TY_INSTANCE {
+        let path = if k == syn_ast::PATH { ty } else { syn_ast::get(&e.tree, ty, syn_ast::TY_INSTANCE_PATH) };
+        let prefix = syn_ast::get(&e.tree, path, syn_ast::PATH_PREFIX);
+        if prefix != 0 {
+            fr_state::put_text(&mut out, &e.tree, syn_ast::name(&e.tree, prefix));
+            fr_state::put(&mut out, b"::");
+        }
+        fr_state::put_text(&mut out, &e.tree, syn_ast::name(&e.tree, syn_ast::get(&e.tree, path, syn_ast::PATH_NAME)));
+        return;
+    }
+    // Every other type is refused when the block is resolved. Its key is its
+    // place, so it pairs only with itself, except for a type of one word.
+    if k == syn_ast::TY_BOOL { fr_state::put(&mut out, b"Bool"); return; }
+    if k == syn_ast::TY_UNIT { fr_state::put(&mut out, b"Unit"); return; }
+    if k == syn_ast::TY_MATH_INT { fr_state::put(&mut out, b"MathInt"); return; }
+    if k == syn_ast::TY_NAT { fr_state::put(&mut out, b"Nat"); return; }
+    if k == syn_ast::TY_STR { fr_state::put(&mut out, b"Str"); return; }
+    if k == syn_ast::TY_SELF { fr_state::put(&mut out, b"SelfType"); return; }
+    if k == syn_ast::TY_INT {
+        fr_state::put(&mut out, b"Int(");
+        let names = b"I8   I16  I32  I64  U8   U16  U32  U64  UsizeU128 I128 ";
+        let at = (syn_ast::get(&e.tree, ty, syn_ast::TY_INT_TYPE) - 1) * 5;
+        let mut i = at;
+        while i < at + 5 && names[i] != 32 { fr_state::put(&mut out, &names[i..i + 1]); i += 1; }
+        fr_state::put(&mut out, b")");
+        return;
+    }
+    fr_state::put(&mut out, b"type ");
+    fr_state::put_number(&mut out, ty);
+}
+
+const MAP_INHERENT: usize = 100; // module, key of Self, method -> function
+
+// Each method becomes a function that is not in the namespace: methods are
+// found through their type.
+fn collect_impl(e: &mut Env, block: usize, cx: Ctx) uses alloc {
+    let k = e.impls.len();
+    let row = fr_state::record(&mut e, fr_state::IMPL_CELLS);
+    let src = source(&mut e, block, cx);
+    set(&mut e, row, fr_state::IMPL_SRC, src);
+    fr_state::cell(&mut e.impls, row);
+    let of_trait = syn_ast::get(&e.tree, block, syn_ast::IMPL_TRAIT) != 0;
+    let mut words: Vec<u8> = vec_new();
+    put_self(&e, &mut words, syn_ast::get(&e.tree, block, syn_ast::IMPL_TYPE));
+    let self_key = text(&mut e, &words);
+    let members = syn_ast::get(&e.tree, block, syn_ast::IMPL_ITEMS);
+    let inner = fr_state::with_impl(cx, k + 1);
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, members) {
+        let item = syn_ast::item(&e.tree, members, i);
+        i += 1;
+        if syn_ast::kind(&e.tree, item) != syn_ast::FN_ITEM {
+            // The laws and definitions of a trait are paired when the trait
+            // is resolved, and a view when the type is.
+            if !of_trait { refuse_member(&mut e, item); }
+            continue;
+        }
+        collect_method(&mut e, item, inner, self_key, of_trait);
+    }
+}
+
+fn refuse_member(e: &mut Env, item: usize) uses alloc {
+    let k = syn_ast::kind(&e.tree, item);
+    if k == syn_ast::SPEC_FN_ITEM && syn_ast::named(&e.tree, syn_ast::get(&e.tree, item, syn_ast::ITEM_NAME), b"view") { return; }
+    let place = syn_ast::span(&e.tree, item);
+    say(&mut e, b"not yet supported by this 0.2 front end: `");
+    if k == syn_ast::SPEC_FN_ITEM { say(&mut e, b"spec fn"); }
+    if k == syn_ast::LEMMA_ITEM { say(&mut e, b"lemma"); }
+    if k == syn_ast::AXIOM_ITEM { say(&mut e, b"axiom"); }
+    if k == syn_ast::STRUCT_ITEM { say(&mut e, b"struct"); }
+    if k == syn_ast::ENUM_ITEM { say(&mut e, b"enum"); }
+    if k == syn_ast::TYPE_ITEM { say(&mut e, b"type"); }
+    if k == syn_ast::CONST_ITEM { say(&mut e, b"const"); }
+    if k == syn_ast::EXAMPLE_ITEM { say(&mut e, b"example"); }
+    if k == syn_ast::USE_ITEM { say(&mut e, b"use"); }
+    if k == syn_ast::MOD_ITEM { say(&mut e, b"mod"); }
+    if k == syn_ast::TRAIT_ITEM { say(&mut e, b"trait"); }
+    if k == syn_ast::IMPL_ITEM { say(&mut e, b"impl"); }
+    say(&mut e, b"` items in an inherent `impl` block");
+    fail(&mut e, fr_codes::WRONG_KIND, place);
+}
+
+fn collect_method(e: &mut Env, item: usize, cx: Ctx, self_key: usize, of_trait: bool) uses alloc {
+    let ident = syn_ast::get(&e.tree, item, syn_ast::ITEM_NAME);
+    let name = syn_ast::name(&e.tree, ident);
+    let is_decl = syn_ast::get(&e.tree, item, syn_ast::FN_BODY) == 0;
+    let src = source(&mut e, item, cx);
+    if !of_trait {
+        let known = find(&e, MAP_INHERENT, cx.module, self_key, name);
+        if known != 0 {
+            let row = e.fns[known - 1];
+            let completes = !is_decl && cx.role == syn_ast::ROLE_IMPL && h(&e, row, fr_state::FN_DECL) != 0 && h(&e, row, fr_state::FN_IMPL) == 0;
+            if completes { set(&mut e, row, fr_state::FN_IMPL, src); return; }
+            let first = syn_ast::span(&e.tree, syn_ast::get(&e.tree, fr_state::head_item(&e, known - 1), syn_ast::ITEM_NAME));
+            let place = syn_ast::span(&e.tree, ident);
+            say(&mut e, b"method `");
+            say_text(&mut e, name);
+            say(&mut e, b"` is defined twice for `");
+            say_text(&mut e, self_key);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::DUPLICATE_DEFINITION, place);
+            label(&mut e, first, b"first defined here");
+            return;
+        }
+        let next = e.fns.len();
+        enter(&mut e, MAP_INHERENT, cx.module, self_key, name, next);
+    }
+    let f = if is_decl { add_fn(&mut e, cx.module, name, src, 0) } else { add_fn(&mut e, cx.module, name, 0, src) };
+    let row = e.fns[f];
+    set(&mut e, row, fr_state::FN_BLOCK, cx.imp);
+}
+
+// ---- Collection ------------------------------------------------------------
+
+// Fill the tables from the trees of `e.files`. The modules are in `e.mods`.
+pub fn collect(e: &mut Env) uses alloc {
+    let mut m = 0usize;
+    while m < e.mods.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            let role = role_at(k);
+            let items = items_of(&e, m, role);
+            let mut i = 0usize;
+            while i < syn_ast::len(&e.tree, items) {
+                let item = syn_ast::item(&e.tree, items, i);
+                collect_item(&mut e, item, fr_state::ctx(m, role));
+                i += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    m = 0;
+    while m < e.mods.len() { collect_uses(&mut e, m); m += 1; }
+}
+
+// ---- Imports ---------------------------------------------------------------
+
+const MAP_IMPORTED: usize = 101; // module, name -> span record of an imported module
+const MAP_COMPANION: usize = 102; // module, name, role -> 1
+
+fn collect_uses(e: &mut Env, m: usize) uses alloc {
+    let mut k = 0usize;
+    while k < 3 {
+        let role = role_at(k);
+        let items = items_of(&e, m, role);
+        let mut i = 0usize;
+        while i < syn_ast::len(&e.tree, items) {
+            let item = syn_ast::item(&e.tree, items, i);
+            i += 1;
+            if syn_ast::kind(&e.tree, item) != syn_ast::USE_ITEM { continue; }
+            let names = syn_ast::get(&e.tree, item, syn_ast::USE_NAMES);
+            let group = syn_ast::get(&e.tree, item, syn_ast::USE_GROUP) != 0;
+            let module = syn_ast::get(&e.tree, item, syn_ast::USE_MODULE);
+            let mut j = 0usize;
+            while j < syn_ast::len(&e.tree, names) {
+                let ident = syn_ast::item(&e.tree, names, j);
+                // Each name of a group is a reference of its own. A single
+                // import is known by its whole item.
+                let place = if group { syn_ast::span(&e.tree, ident) } else { syn_ast::span(&e.tree, item) };
+                import(&mut e, fr_state::ctx(m, role), module, ident, place);
+                j += 1;
+            }
+        }
+        k += 1;
+    }
+}
+
+fn std_module(e: &Env, name: usize) -> usize {
+    let m = find(&e, fr_state::MAP_MODULE, name, 0, 0);
+    if m == 0 || h(&e, e.mods[m - 1], fr_state::MOD_STD) == 0 { 0 } else { m }
+}
+// Whether a module of the package called `std` has an item of this name.
+fn std_item(e: &mut Env, name: usize) -> bool uses alloc {
+    let word = text(&mut e, b"std");
+    let m = find(&e, fr_state::MAP_MODULE, word, 0, 0);
+    m != 0 && name_record(&e, m - 1, name) != 0
+}
+fn keep_import(e: &mut Env, m: usize, name: usize, place: Span) uses alloc {
+    let s = fr_state::keep_span(&mut e, place);
+    enter(&mut e, MAP_IMPORTED, m, name, 0, s);
+}
+fn already(e: &mut Env, name: usize, place: Span) uses alloc {
+    say(&mut e, b"`");
+    say_text(&mut e, name);
+    say(&mut e, b"` is already defined or imported");
+    fail(&mut e, fr_codes::DUPLICATE_DEFINITION, place);
+}
+
+// `use std::name;` for a module of the toolchain library.
+fn import_module(e: &mut Env, cx: Ctx, name: usize, own: Span, place: Span) uses alloc {
+    let m = cx.module;
+    let target = std_module(&e, name) - 1;
+    if std_item(&mut e, name) {
+        say(&mut e, b"`std:\x3a");
+        say_text(&mut e, name);
+        say(&mut e, b"` names both an item and a toolchain module");
+        fail(&mut e, fr_codes::AMBIGUOUS_PATH, place);
+        return;
+    }
+    if name_record(&e, m, name) != 0 || find(&e, MAP_COMPANION, m, name, cx.role) != 0 { already(&mut e, name, own); return; }
+    enter(&mut e, MAP_COMPANION, m, name, cx.role, 1);
+    let sealed = cx.role == syn_ast::ROLE_SPEC;
+    if sealed && module_file(&e, target, cx.role) == 0 {
+        say(&mut e, b"`std:\x3a");
+        say_text(&mut e, name);
+        say(&mut e, b"` has no specification file");
+        fail(&mut e, fr_codes::SPEC_FILE_REFERENCE, place);
+        return;
+    }
+    if m == target { return; }
+    keep_import(&mut e, m, name, own);
+    fr_state::depend(&mut e, m, target, place, sealed);
+}
+
+fn import(e: &mut Env, cx: Ctx, module: usize, ident: usize, place: Span) uses alloc {
+    let m = cx.module;
+    let name = syn_ast::name(&e.tree, ident);
+    let own = syn_ast::span(&e.tree, ident);
+    let from = syn_ast::name(&e.tree, module);
+    let from_std = e.v02 && is(&e, from, b"std");
+    // The spawn operation is in the namespace `task` of 0.2 even when the
+    // task library is not linked. A user module must not take its place.
+    if from_std && is(&e, name, b"task") && std_module(&e, name) == 0 {
+        if module_of(&e, name) != 0 || std_item(&mut e, name) {
+            err(&mut e, fr_codes::AMBIGUOUS_PATH, place, b"the built-in task namespace conflicts with a user module or item");
+        } else if name_record(&e, m, name) != 0 || find(&e, MAP_IMPORTED, m, name, 0) != 0 {
+            err(&mut e, fr_codes::DUPLICATE_DEFINITION, place, b"task is already defined or imported");
+        } else {
+            keep_import(&mut e, m, name, own);
+        }
+        return;
+    }
+    if from_std && std_module(&e, name) != 0 { import_module(&mut e, cx, name, own, place); return; }
+    let target = module_of(&e, from);
+    if target == 0 {
+        let at = syn_ast::span(&e.tree, module);
+        say(&mut e, b"`");
+        say_text(&mut e, from);
+        say(&mut e, b"` is not a module of this package");
+        fail(&mut e, fr_codes::BAD_IMPORT, at);
+        return;
+    }
+    let d = own_item(&e, target - 1, name);
+    if d == 0 {
+        say(&mut e, b"module `");
+        say_text(&mut e, from);
+        say(&mut e, b"` has no item `");
+        say_text(&mut e, name);
+        say(&mut e, b"` (there are no re-exports in 0.1)");
+        fail(&mut e, fr_codes::BAD_IMPORT, own);
+        return;
+    }
+    if !check_access(&mut e, cx, d, place) { return; }
+    if fr_state::services(&e, m) && reserved(&e, name, true) {
+        say(&mut e, b"refer to `");
+        say_text(&mut e, from);
+        say(&mut e, b"::");
+        say_text(&mut e, name);
+        say(&mut e, b"` by its qualified name because `");
+        say_text(&mut e, name);
+        say(&mut e, b"` is a built-in operation in 0.2");
+        fail(&mut e, fr_codes::DUPLICATE_DEFINITION, own);
+        return;
+    }
+    let known = name_record(&e, m, name);
+    let imported = find(&e, MAP_IMPORTED, m, name, 0);
+    if known != 0 || imported != 0 {
+        let first = if known != 0 { h_span(&e, known, fr_state::NAME_SPAN) } else { h_span(&e, imported - 1, 0) };
+        say(&mut e, b"`");
+        say_text(&mut e, name);
+        say(&mut e, b"` is imported, but the name is already defined or imported in module `");
+        say_module(&mut e, m);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::DUPLICATE_DEFINITION, own);
+        label(&mut e, first, b"first defined here");
+        return;
+    }
+    add_name(&mut e, m, name, d, own, true);
+}
+
+// ---- Resolution ------------------------------------------------------------
+
+// The module of a name plus one, or 0. `std::m` names a module of the
+// toolchain library in 0.2.
+pub fn module_of(e: &Env, name: usize) -> usize {
+    let bare = std_prefix(&e.tree, name);
+    if bare == 0 { return find(&e, fr_state::MAP_MODULE, name, 0, 0); }
+    if !e.v02 { return 0; }
+    let mut r = fr_state::next(&e, fr_state::MAP_MODULE, 0);
+    while r != 0 {
+        let m = fr_state::value(&e, r);
+        if h(&e, e.mods[m], fr_state::MOD_STD) != 0 && same_suffix(&e.tree, name, bare, fr_state::key(&e, r, 0)) { return m + 1; }
+        r = fr_state::next(&e, fr_state::MAP_MODULE, r);
+    }
+    0
+}
+fn std_prefix(tree: &syn_ast::Ast, name: usize) -> usize { std_suffix(&tree.texts[name]) }
+// 5 when a text begins with `std::`, else 0.
+fn std_suffix(name: &[u8]) -> usize {
+    if name.len() >= 5 && name[0] == 115 && name[1] == 116 && name[2] == 100 && name[3] == 58 && name[4] == 58 { 5 } else { 0 }
+}
+fn same_suffix(tree: &syn_ast::Ast, long: usize, skip: usize, short: usize) -> bool { ends(&tree.texts[long], skip, &tree.texts[short]) }
+fn ends(long: &[u8], skip: usize, short: &[u8]) -> bool {
+    if long.len() != skip + short.len() { return false; }
+    let mut i = 0usize;
+    while i < short.len() {
+        if long[skip + i] != short[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The definition that a module itself makes of a name, not an import, or 0.
+fn own_item(e: &Env, m: usize, name: usize) -> usize {
+    let r = name_record(&e, m, name);
+    if r == 0 || h(&e, r, fr_state::NAME_IMPORTED) != 0 { 0 } else { h(&e, r, fr_state::NAME_DEF) }
+}
+
+// The definition or import that a one-word name denotes in a module, or 0.
+// Reports nothing. A few names of the toolchain library need no import.
+pub fn lookup(e: &Env, m: usize, name: usize) -> usize {
+    let r = name_record(&e, m, name);
+    if r != 0 { return h(&e, r, fr_state::NAME_DEF); }
+    let mut home = 0usize;
+    if is(&e, name, b"Ordering") || is(&e, name, b"Eq") || is(&e, name, b"Ord") || is(&e, name, b"Clone") { home = std_named(&e, b"cmp"); }
+    if is(&e, name, b"String") { home = std_named(&e, b"string"); }
+    if home == 0 { 0 } else { own_item(&e, home - 1, name) }
+}
+fn std_named(e: &Env, name: &[u8]) -> usize {
+    let mut m = 0usize;
+    while m < e.mods.len() {
+        if h(&e, e.mods[m], fr_state::MOD_STD) != 0 && is(&e, fr_state::module_name(&e, m), &name) { return m + 1; }
+        m += 1;
+    }
+    0
+}
+// Whether a module is `std::cmp`, whose traits are in scope everywhere.
+pub fn is_std_cmp(e: &Env, m: usize) -> bool { e.v02 && std_named(&e, b"cmp") == m + 1 }
+
+// Whether a reference from `cx` to a definition is allowed. Records the
+// dependency and the occurrence, or reports why it is not.
+pub fn check_access(e: &mut Env, cx: Ctx, d: usize, place: Span) -> bool uses alloc {
+    let target = fr_state::def_module(&e, d);
+    if target != cx.module && !fr_state::def_public(&e, d) {
+        say(&mut e, b"`");
+        say_def(&mut e, d);
+        say(&mut e, b"` is private to module `");
+        say_module(&mut e, target);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::PRIVATE_ITEM, place);
+        return false;
+    }
+    let sealed = cx.role == syn_ast::ROLE_SPEC;
+    if sealed && !fr_state::spec_defined(&e, d) {
+        say(&mut e, b"a spec file may refer only to items defined in spec files, and `");
+        say_def(&mut e, d);
+        say(&mut e, b"` is not (ch. 02 \xc2\xa710.1)");
+        fail(&mut e, fr_codes::SPEC_FILE_REFERENCE, place);
+        return false;
+    }
+    if target != cx.module { fr_state::depend(&mut e, cx.module, target, place, sealed); }
+    let row = syn_ast::pack(place.lo, place.hi);
+    if find(&e, fr_state::MAP_SEEN, place.file, row, d) == 0 {
+        let c = fr_state::keep_ctx(&mut e, cx);
+        enter(&mut e, fr_state::MAP_SEEN, place.file, row, d, c);
+    }
+    true
+}
+
+// The definition that a path `x` or `m::x` denotes. Reports an error and
+// returns None when there is none or it is not allowed. Variants `E::V` and
+// members `T::x` are resolved by fr_sema.
+pub fn resolve(e: &mut Env, cx: Ctx, path: usize) -> Option<usize> uses alloc {
+    let prefix = syn_ast::get(&e.tree, path, syn_ast::PATH_PREFIX);
+    let ident = syn_ast::get(&e.tree, path, syn_ast::PATH_NAME);
+    if prefix == 0 { let place = syn_ast::span(&e.tree, path); return resolve_word(&mut e, cx, ident, place); }
+    let from = syn_ast::name(&e.tree, prefix);
+    let name = syn_ast::name(&e.tree, ident);
+    let m = module_of(&e, from);
+    if m == 0 {
+        let place = syn_ast::span(&e.tree, prefix);
+        say(&mut e, b"`");
+        say_text(&mut e, from);
+        say(&mut e, b"` is not a module of this package");
+        fail(&mut e, fr_codes::UNKNOWN_NAME, place);
+        return None;
+    }
+    let d = own_item(&e, m - 1, name);
+    if d == 0 {
+        let place = syn_ast::span(&e.tree, ident);
+        say(&mut e, b"module `");
+        say_text(&mut e, from);
+        say(&mut e, b"` has no item `");
+        say_text(&mut e, name);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::UNKNOWN_NAME, place);
+        return None;
+    }
+    let place = syn_ast::span(&e.tree, path);
+    if check_access(&mut e, cx, d, place) { Some(d) } else { None }
+}
+
+// The same for one word, such as the enum of `E::V`.
+pub fn resolve_word(e: &mut Env, cx: Ctx, ident: usize, place: Span) -> Option<usize> uses alloc {
+    let name = syn_ast::name(&e.tree, ident);
+    let d = lookup(&e, cx.module, name);
+    if d == 0 {
+        say(&mut e, b"cannot find `");
+        say_text(&mut e, name);
+        say(&mut e, b"` in this scope");
+        fail(&mut e, fr_codes::UNKNOWN_NAME, place);
+        return None;
+    }
+    if check_access(&mut e, cx, d, place) { Some(d) } else { None }
+}

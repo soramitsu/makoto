@@ -346,13 +346,13 @@ runs against the original reports, including their rounding.
 ./summary/check.sh
 ```
 
-Build the [Makoto solver](../../../../selfhost/learn/minimize.mkt)
-from the repository root with the [self-hosted seed](../../../../selfhost/README.md).
+Build the [Makoto solver](../../../../toolchain/learn/minimize.mkt)
+from the repository root with the [self-hosted seed](../../../../toolchain/README.md).
 
 ```sh
 work=$(mktemp -d)
-sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
-sh selfhost/learn/curves.sh "$work/minimize" > "$work/current.csv"
+sh toolchain/learn/build.sh target/toolchain/makoto-seed "$work/minimize"
+sh toolchain/learn/curves.sh "$work/minimize" > "$work/current.csv"
 cut -d, -f1-12 "$work/current.csv" |
     cmp - <(gzip -dc examples/learn-minimize/scaling/regions/landscapes.csv.gz)
 "$work/minimize" --ranges |
@@ -361,7 +361,7 @@ cut -d, -f1-12 "$work/current.csv" |
 
 From `examples/learn-minimize/scaling`, run
 [`bash regions/reproduce.sh --solver-only`](reproduce.sh) to check both
-policies offline. The [curve launcher](../../../../selfhost/learn/curves.sh)
+policies offline. The [curve launcher](../../../../toolchain/learn/curves.sh)
 assigns consecutive cases to up to eight processes and joins them in order.
 Running `"$work/minimize" --landscapes` directly produces the same CSV
 serially. Timed searches always run serially.

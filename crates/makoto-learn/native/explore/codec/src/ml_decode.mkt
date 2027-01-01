@@ -1,0 +1,118 @@
+/// The bits that index `Code::short`.
+const SHORT: usize = 10;
+
+pub fn blank() -> Code {
+    Code { short: [0; 1024], symbols: [0; 288], ends: [0; 16], offsets: [0; 16] }
+}
+
+pub fn prepare(code: &mut Code, lens: &[u8], strict: bool) -> bool {
+    let mut count: [u32; 16] = [0; 16];
+    for i in 0..lens.len()
+        invariant forall |k in 0..i| lens[k] <= 15
+    {
+        let bits: usize = lens[i] as usize;
+        if bits > 15 {
+            return false;
+        }
+        count[bits] = count[bits] +% 1;
+    }
+    count[0] = 0;
+    if !fills(&count, strict) {
+        return false;
+    }
+    let mut next: [u32; 16] = [0; 16];
+    let mut value: u32 = 0;
+    let mut position: u32 = 0;
+    for bits in 1..16usize {
+        code.offsets[bits] = position -% value;
+        next[bits] = value;
+        value = value +% count[bits];
+        position = position +% count[bits];
+        code.ends[bits] = value <<% (16 - (bits as u32));
+        value = value *% 2;
+    }
+    ml_vec::fill(&mut code.short, 0);
+    for i in 0..lens.len() {
+        let bits: usize = lens[i] as usize;
+        if bits >= 1 && bits <= 15 {
+            let value: u32 = next[bits];
+            next[bits] = value +% 1;
+            let at: usize = (code.offsets[bits] +% value) as usize;
+            if at < 288 {
+                code.symbols[at] = i as u16;
+            }
+            if bits <= SHORT {
+                let entry: u16 = (i as u16) * 16 + (bits as u16);
+                spread(
+                    &mut code.short,
+                    reversed(value) >> (16 - (bits as u32)),
+                    bits as u32,
+                    entry,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// Whether codes with these counts of lengths exist and use every bit pattern. Unless `strict`,
+/// a single code of one bit is accepted too, and so is no code.
+fn fills(count: &[u32], strict: bool) -> bool
+    requires count.len() == 16
+{
+    let mut free: i64 = 1;
+    let mut longest: usize = 0;
+    for bits in 1..16usize
+        invariant 0 <= free && free <= 65536
+    {
+        free = free * 2 - (count[bits] as i64);
+        if free < 0 || free > 65536 {
+            return false;
+        }
+        if count[bits] > 0 {
+            longest = bits;
+        }
+    }
+    free == 0 || (!strict && longest <= 1)
+}
+
+/// Store `entry` for every index whose lowest `bits` bits are `first`.
+fn spread(short: &mut [u16; 1024], first: u32, bits: u32, entry: u16)
+    requires 1 <= bits && bits <= 10
+{
+    let copies: u32 = 1024 >> bits;
+    for k in 0..copies {
+        let at: usize = ((first +% (k <<% bits)) & 1023) as usize;
+        short[at] = entry;
+    }
+}
+
+/// The lowest 16 bits of `x` in the opposite order.
+fn reversed(x: u32) -> u32
+    ensures result < 65536
+{
+    let a: u32 = ((x & 0xaaaa) >> 1) | ((x & 0x5555) <<% 1);
+    let b: u32 = ((a & 0xcccc) >> 2) | ((a & 0x3333) <<% 2);
+    let c: u32 = ((b & 0xf0f0) >> 4) | ((b & 0x0f0f) <<% 4);
+    ((c >> 8) | (c <<% 8)) & 65535
+}
+
+pub fn find(code: &Code, word: u64) -> u32 {
+    let entry: u16 = code.short[(word & 1023) as usize];
+    if entry > 0 {
+        return entry as u32;
+    }
+    // Codes of one length are consecutive, and a longer code is a larger fraction.
+    let x = reversed((word & 65535) as u32);
+    for bits in 11..16usize {
+        if x < code.ends[bits] {
+            let value: u32 = x >> (16 - (bits as u32));
+            let at: usize = (code.offsets[bits] +% value) as usize;
+            if at < 288 {
+                return (code.symbols[at] as u32) * 16 + (bits as u32);
+            }
+            return 0;
+        }
+    }
+    0
+}

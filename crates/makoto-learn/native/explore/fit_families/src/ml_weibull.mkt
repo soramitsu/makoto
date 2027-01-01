@@ -1,0 +1,116 @@
+use ml_extended::{exactly, ln_extended, logarithm, negated, over, rounded, times, whole};
+use ml_family_parts::{
+    arrival,
+    ln_gamma_above,
+    ln_minus_ln,
+    ln_minus_log1p,
+    ln_ratio,
+    power,
+    power_variance,
+    survival,
+};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+
+fn valid(shape: f64, scale: f64) -> bool {
+    ml_igamma::shape(shape) && ml_igamma::shape(scale)
+}
+
+/// The logarithm of `(x / scale)^shape` for finite `x > 0`.
+fn ln_hazard(x: f64, shape: f64, scale: f64) -> Pair {
+    pair_mul(ln_ratio(exactly(x), scale), exactly(shape))
+}
+
+pub fn density(x: f64, shape: f64, scale: f64) -> Tail {
+    if x < 0.0 || x == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    if x == 0.0 {
+        if shape == 1.0 {
+            return over(whole(true), scale);
+        }
+        return Tail {
+            log: exactly(if shape < 1.0 { INFINITY } else { -INFINITY }),
+            factor: exactly(1.0),
+        };
+    }
+    let l = ln_hazard(x, shape, scale);
+    let t = power(l);
+    if t.hi == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    over(Tail { log: pair_add(l, negated(t)), factor: exactly(shape) }, x)
+}
+
+pub fn tail(x: f64, shape: f64, scale: f64, upper: bool) -> Tail {
+    if x <= 0.0 || x == INFINITY {
+        return whole((x <= 0.0) == upper);
+    }
+    let l = ln_hazard(x, shape, scale);
+    let t = power(l);
+    if upper { survival(t) } else { arrival(t, l) }
+}
+
+pub fn pdf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { rounded(density(x, shape, scale)) }
+}
+
+pub fn ln_pdf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { logarithm(density(x, shape, scale)) }
+}
+
+pub fn cdf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { rounded(tail(x, shape, scale, false)) }
+}
+
+pub fn sf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { rounded(tail(x, shape, scale, true)) }
+}
+
+/// The place where `(x / scale)^shape` is `e^l`.
+fn place(l: Pair, shape: f64, scale: f64) -> f64 {
+    rounded(Tail { log: pair_div(l, exactly(shape)), factor: exactly(scale) })
+}
+
+pub fn quantile(p: f64, shape: f64, scale: f64) -> f64 {
+    if !(valid(shape, scale) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    if p == 0.0 || p == 1.0 {
+        return if p == 0.0 { 0.0 } else { INFINITY };
+    }
+    place(ln_minus_log1p(p), shape, scale)
+}
+
+pub fn sf_quantile(q: f64, shape: f64, scale: f64) -> f64 {
+    if !(valid(shape, scale) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 {
+        return if q == 0.0 { INFINITY } else { 0.0 };
+    }
+    place(ln_minus_ln(q), shape, scale)
+}
+
+pub fn mean(shape: f64, scale: f64) -> f64 {
+    if !valid(shape, scale) {
+        return NAN;
+    }
+    rounded(
+        Tail {
+            log: ln_gamma_above(pair_div(exactly(1.0), exactly(shape))),
+            factor: exactly(scale),
+        },
+    )
+}
+
+pub fn variance(shape: f64, scale: f64) -> f64 {
+    if !valid(shape, scale) {
+        return NAN;
+    }
+    // With `h = 1 / shape` the value is `scale t^h` for an exponential number `t`.
+    let h = pair_div(exactly(1.0), exactly(shape));
+    let v = power_variance(h);
+    let l = ln_extended(pair_mul(h, exactly(scale)));
+    rounded(Tail { log: pair_add(v.log, times(l, 2.0)), factor: v.factor })
+}

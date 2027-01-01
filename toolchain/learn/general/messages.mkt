@@ -1,0 +1,110 @@
+// One event on the Kamotsu message stream. The nested report keeps
+// its own schema and describes exactly the checks the learner ran.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::json_string::encode;
+
+fn diagnostic_code(code: &[u8]) -> bool {
+    if equal(&code,b"O0915") { return true; }
+    if code.len() != 5 || code[0] != 75 { return false; }
+    for i in 1usize..5 {
+        if code[i] < 48 || code[i] > 57 { return false; }
+    }
+    true
+}
+
+fn diagnostic(code: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !diagnostic_code(&code) { return None; }
+    let mut n = text.len();
+    if n > 0 && text[n-1] == 10 {
+        n -= 1;
+        if n > 0 && text[n-1] == 13 { n -= 1; }
+    }
+    let message = encode(&text[0..n])?;
+    let mut out = writer();
+    put(&mut out,b"{\"code\":\"");
+    put(&mut out,&code);
+    put(&mut out,b"\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":null,\"message\":");
+    put(&mut out,&message);
+    put(&mut out,b",\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n");
+    finish(out)
+}
+
+fn learned(directory: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if directory.len() == 0 || data.len() < 3 || data[0] != 123 || data[data.len()-1] != 10 { return None; }
+    // Validate the entire compact object before inserting its original
+    // bytes. No second value or embedded record separator is permitted.
+    let n = data.len()-1;
+    let compact = std::json_text::compact(&data)?;
+    if !equal(&compact,&data[0..n]) { return None; }
+    let path = encode(&directory)?;
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":\"learn\",\"output\":");
+    put(&mut out,&path);
+    put(&mut out,b",\"report\":");
+    put(&mut out,&data[0..n]);
+    put(&mut out,b",\"schema\":\"makoto.kamotsu.message.v0\"}\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mode = path_argument(1)?;
+    let value = path_argument(2)?;
+    let path = path_argument(3)?;
+    let mut extra = [0u8;1];
+    if os_arg(4,&mut extra) != -2 { return None; }
+    if !equal(&mode,b"learn") && !equal(&mode,b"error") { return None; }
+    let data = match std::file_snapshot::read(&path,16777216) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    if equal(&mode,b"learn") { return learned(&value,&data); }
+    diagnostic(&value,&data)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(line) => { print_bytes(&line); 0 },
+        None => { eprint_bytes(b"learn: cannot construct a JSON message\n"); 1 },
+    }
+}
+
+#[test]
+fn codes_and_escaped_diagnostics() uses alloc {
+    assert diagnostic_code(b"K0001") && diagnostic_code(b"K0200") && diagnostic_code(b"O0915");
+    assert !diagnostic_code(b"O0916") && !diagnostic_code(b"K000") && !diagnostic_code(b"K00001");
+    assert !diagnostic_code(b"K060\"") && !diagnostic_code(b"k0603");
+    let result_line = diagnostic(b"K0603",b"bad \"key\"\nrow\t2\\3\r\n");
+    match result_line {
+        Some(line) => {
+            assert equal(&line,b"{\"code\":\"K0603\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":null,\"message\":\"bad \\\"key\\\"\\nrow\\t2\\\\3\",\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n");
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn nested_report_keeps_bytes() uses alloc {
+    let result_line = learned(b"dir\t\"\\\xE7\xA7\x8B",b"{\"value\":[true,-3,\"a b\"],\"n\":1e2}\n");
+    match result_line {
+        Some(line) => {
+            assert equal(&line,b"{\"kind\":\"learn\",\"output\":\"dir\\t\\\"\\\\\xE7\xA7\x8B\",\"report\":{\"value\":[true,-3,\"a b\"],\"n\":1e2},\"schema\":\"makoto.kamotsu.message.v0\"}\n");
+        },
+        None => { assert false; },
+    }
+}
+
+fn rejected(data: &[u8]) -> bool uses alloc {
+    let record = learned(b"output",&data);
+    match record { Some(_) => false, None => true, }
+}
+
+#[test]
+fn incomplete_or_multiple_reports() uses alloc {
+    assert rejected(b"") && rejected(b"{}\n{}\n") && rejected(b"{}{}\n");
+    assert rejected(b"{}\n\n") && rejected(b"[]\n") && rejected(b"{\"x\":}\n");
+    assert rejected(b"{\n}\n") && rejected(b"{}") && rejected(b"{\"x\":\"\xff\"}\n");
+}

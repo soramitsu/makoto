@@ -1,0 +1,389 @@
+// One clipped byte output from a row of up to four hidden bytes.
+// Search decisions use the error on the entire training set.
+#[derive(Copy)]
+pub struct Loss {
+    pub squared: u64,
+    pub max: u64,
+    pub cost: u64,
+}
+
+pub fn better(a: Loss, b: Loss) -> bool {
+    if a.squared != b.squared { return a.squared < b.squared; }
+    if a.max != b.max { return a.max < b.max; }
+    a.cost < b.cost
+}
+
+pub fn weight(i: usize) -> i64 {
+    assert i < 5;
+    if i == 0 { return 0; }
+    if i == 1 { return 1; }
+    if i == 2 { return -1; }
+    if i == 3 { return 2; }
+    -2
+}
+
+fn magnitude(n: i64) -> u64 {
+    if n < 0 { return (-n) as u64; }
+    n as u64
+}
+
+// The network stores coefficients shifted by 255. During enumeration,
+// use four nibbles shifted by two and keep the L1 norm above them.
+fn pack(row: &[u64]) -> u64 {
+    let mut key = 0u64;
+    let mut norm = 0u64;
+    for i in 0usize..4 {
+        let w = (row[i] as i64) - 255;
+        norm += magnitude(w);
+        key = key | (((w + 2) as u64) << ((4 * i) as u32));
+    }
+    key | (norm << 16)
+}
+
+fn coefficient(key: u64, i: usize) -> i64 {
+    (((key >> ((4 * i) as u32)) & 15) as i64) - 2
+}
+
+// Enumerate base-five digits with the first channel changing fastest.
+// A stable pass per norm retains the first candidate on a complete tie.
+pub fn choices(width: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if width == 0 || width > 4 { return out; }
+    let mut n = 1usize;
+    for i in 0usize..width { n = n * 5; }
+    assert vec_try_reserve(&mut out, n);
+    let mut keys = [0u64; 625];
+    let mut row = [255u64; 4];
+    for k in 0usize..n {
+        let mut digits = k;
+        for i in 0usize..width {
+            row[i] = (weight(digits % 5) + 255) as u64;
+            digits = digits / 5;
+        }
+        keys[k] = pack(&row);
+    }
+    for norm in 0usize..9 {
+        for k in 0usize..n {
+            if keys[k] >> 16 == norm as u64 { vec_push(&mut out, keys[k]); }
+        }
+    }
+    out
+}
+
+// Keep the fitted head and each of its single-coordinate changes.
+fn neighbors(model: &[u64], width: usize, keys: &mut [u64]) -> usize {
+    let mut row = [255u64; 4];
+    for i in 0usize..width { row[i] = model[i]; }
+    keys[0] = pack(&row);
+    let mut n = 1usize;
+    for i in 0usize..width {
+        let prior = row[i];
+        for j in 0usize..5 {
+            let w = (weight(j) + 255) as u64;
+            if w == prior { continue; }
+            row[i] = w;
+            let key = pack(&row);
+            let mut slot = n;
+            while slot > 0 && (keys[slot - 1] >> 16) > (key >> 16) {
+                keys[slot] = keys[slot - 1];
+                slot -= 1;
+            }
+            keys[slot] = key;
+            n += 1;
+        }
+        row[i] = prior;
+    }
+    n
+}
+
+#[derive(Copy)]
+struct Row {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn dot(row: Row, states: &[u64], i: usize) -> i64 {
+    let p = 4 * i;
+    row.a * (states[p] as i64) + row.b * (states[p + 1] as i64)
+        + row.c * (states[p + 2] as i64) + row.d * (states[p + 3] as i64)
+}
+
+fn clamp(value: i64, low: i64, high: i64) -> i64 {
+    if value < low { return low; }
+    if value > high { return high; }
+    value
+}
+
+// Equal columns contribute only the sum of their weights. Give each
+// group one digit, ignoring zero columns. For m shifted weights in
+// 0..=4 the sum is in 0..=4*m, so different sums never share a slot.
+fn projection_strides(states: &[u64], strides: &mut [usize]) -> bool {
+    let mut slots = 1usize;
+    let rows = states.len()/4;
+    for i in 0usize..4 {
+        if strides[i] != 0 { continue; }
+        let mut first = 0usize;
+        while first < rows && states[4*first+i] == 0 { first += 1; }
+        if first == rows { continue; }
+        strides[i] = slots;
+        let mut size = 1usize;
+        for j in (i+1)..4 {
+            let mut k = 0usize;
+            while k < rows && states[4*k+i] == states[4*k+j] { k += 1; }
+            if k == rows {
+                strides[j] = slots;
+                size += 1;
+            }
+        }
+        slots = slots * (4*size+1);
+    }
+    // Four distinct nonzero columns give 625 slots. Otherwise at
+    // most 9*5*5 suffice. Keep ordinary arithmetic for non-byte inputs.
+    if slots > 225 { return false; }
+    for i in 0usize..states.len() { if states[i] > 255 { return false; } }
+    true
+}
+
+fn redundant(key: u64, strides: &[usize], seen: &mut [u64]) -> bool {
+    let mut slot = 0usize;
+    for i in 0usize..4 {
+        let digit = ((key >> ((4*i) as u32)) & 15) as usize;
+        if digit > 4 { return false; }
+        slot += digit * strides[i];
+    }
+    // The same projection gives the same biases and errors. A custom
+    // list may supply a cheaper representative later. Zero means unseen.
+    let cost = (key >> 16) + 1;
+    if seen[slot] != 0 && seen[slot] <= cost { return true; }
+    seen[slot] = cost;
+    false
+}
+
+fn select(states: &[u64], labels: &[u8], keys: &[u64], model: &mut [u64]) -> Loss {
+    let mut best = Loss { squared: u64::MAX, max: 255, cost: u64::MAX };
+    let mut chosen = 0u64;
+    let mut bias = 0i64;
+    let mut strides = [0usize; 4];
+    let mut seen = [0u64; 225];
+    let mut compact = false;
+    for k in 0usize..keys.len() {
+        let key = keys[k];
+        let norm = key >> 16;
+        if best.squared == 0 && best.cost <= norm { break; }
+        // Let constant and first-coordinate fits finish before scanning
+        // columns. Small lists (including local changes) use direct scoring.
+        if k == 2 && best.squared != 0 && keys.len() > 25 && labels.len() >= 16 {
+            compact = projection_strides(&states, &mut strides);
+            if compact {
+                for j in 0usize..k { redundant(keys[j], &strides, &mut seen); }
+            }
+        }
+        if compact && redundant(key, &strides, &mut seen) { continue; }
+        let row = Row { a: coefficient(key, 0), b: coefficient(key, 1),
+                        c: coefficient(key, 2), d: coefficient(key, 3) };
+
+        // Interior labels pin the bias. At 0 and 255 clipping only
+        // imposes one side of the interval.
+        let mut low = -255i64;
+        let mut high = 255i64;
+        let mut sum = 0i64;
+        let mut count = 0i64;
+        for i in 0usize..labels.len() {
+            let y = labels[i] as i64;
+            let residual = y - dot(row, &states, i);
+            if y > 0 && residual > low { low = residual; }
+            if y < 255 && residual < high { high = residual; }
+            if low > high && best.squared == 0 { break; }
+            if y > 0 && y < 255 {
+                sum += residual;
+                count += 1;
+            }
+        }
+        if low <= high {
+            let value = clamp(0, low, high);
+            let loss = Loss { squared: 0, max: 0, cost: norm + magnitude(value) };
+            if better(loss, best) {
+                best = loss;
+                chosen = key;
+                bias = value;
+            }
+            continue;
+        }
+        if best.squared == 0 { continue; }
+
+        // For an inexact fit try the mean interior residual and then
+        // zero. With no interior labels use the midpoint of the bounds.
+        let mean = if count > 0 { sum / count } else { (low + high) / 2 };
+        let offset = clamp(mean, -255, 255);
+        // Share the dot product across both bias choices. Score the
+        // offset first on ties, just as in the sequential search.
+        let mut loss = Loss { squared: 0, max: 0, cost: norm + magnitude(offset) };
+        let mut zero = Loss { squared: 0, max: 0, cost: norm };
+        for i in 0usize..labels.len() {
+            let raw = dot(row, &states, i);
+            let label = labels[i] as i64;
+            let error = magnitude(clamp(raw + offset, 0, 255) - label);
+            loss.squared += error * error;
+            if error > loss.max { loss.max = error; }
+            if offset != 0 {
+                let other = magnitude(clamp(raw, 0, 255) - label);
+                zero.squared += other * other;
+                if other > zero.max { zero.max = other; }
+            }
+            if loss.squared > best.squared && (offset == 0 || zero.squared > best.squared) { break; }
+        }
+        if better(loss, best) {
+            best = loss;
+            chosen = key;
+            bias = offset;
+        }
+        if offset != 0 && better(zero, best) {
+            best = zero;
+            chosen = key;
+            bias = 0;
+        }
+    }
+    for i in 0usize..4 { model[i] = (coefficient(chosen, i) + 255) as u64; }
+    model[4] = (bias + 255) as u64;
+    best
+}
+
+// The four coefficients and bias occupy five consecutive words.
+pub fn head(states: &[u64], labels: &[u8], choices: &[u64], model: &mut [u64], width: usize, local: bool) -> Loss {
+    assert model.len() == 5;
+    assert width >= 1 && width <= 4 && labels.len() > 0 && states.len() == 4 * labels.len();
+    if local && width > 2 {
+        let mut keys = [0u64; 17];
+        let n = neighbors(&model, width, &mut keys);
+        return select(&states, &labels, &keys[0..n], &mut model);
+    }
+    assert choices.len() > 0;
+    select(&states, &labels, &choices, &mut model)
+}
+
+#[test]
+fn readout_order() uses alloc {
+    let none = choices(0);
+    let wide = choices(5);
+    assert none.len() == 0 && wide.len() == 0;
+    let all = choices(4);
+    assert all.len() == 625 && all[0] == 0x2222;
+    for i in 0usize..4 {
+        assert coefficient(all[1 + 2 * i], i) == 1;
+        assert coefficient(all[2 + 2 * i], i) == -1;
+    }
+    let mut seen = [0u8; 625];
+    for i in 0usize..all.len() {
+        let mut index = 0usize;
+        let mut norm = 0u64;
+        for j in 0usize..4 {
+            let w = coefficient(all[i], j);
+            assert w >= -2 && w <= 2;
+            index = 5 * index + ((w + 2) as usize);
+            norm += magnitude(w);
+        }
+        assert seen[index] == 0 && all[i] >> 16 == norm;
+        assert i == 0 || all[i - 1] >> 16 <= norm;
+        seen[index] = 1;
+    }
+}
+
+#[test]
+fn scoring_ties() uses alloc {
+    let a = Loss { squared: 25, max: 4, cost: 5 };
+    let b = Loss { squared: 25, max: 5, cost: 0 };
+    let c = Loss { squared: 25, max: 4, cost: 6 };
+    assert better(a, b) && better(a, c) && !better(c, a);
+    // Both coordinates predict the label. Prefer the first candidate.
+    let all = choices(2);
+    let mut model = [255u64; 5];
+    let rows: [u64; 8] = [5, 5, 0, 0, 11, 11, 0, 0];
+    let labels: [u8; 2] = [5, 11];
+    let exact = head(&rows, &labels, &all, &mut model, 2, false);
+    assert exact.squared == 0 && exact.cost == 1 && model[0] == 256 && model[1] == 255;
+}
+
+#[test]
+fn equal_columns_preserve_custom_order() {
+    let mut states = [0u64; 128];
+    let mut labels = [0u8; 32];
+    for i in 0usize..32 {
+        states[4*i] = i as u64;
+        states[4*i+1] = i as u64;
+        labels[i] = (i+8) as u8;
+    }
+    labels[31] = 40;
+    // 2*a-b, b and a project identically. The cheaper b must replace
+    // the first choice, then keep its place ahead of the equally cheap a.
+    let mut keys = [0x32214u64; 32];
+    keys[30] = 0x12232;
+    keys[31] = 0x12223;
+    let mut model = [255u64; 5];
+    let loss = head(&states, &labels, &keys, &mut model, 4, false);
+    assert loss.squared == 1 && loss.max == 1 && loss.cost == 9;
+    assert model[0] == 255 && model[1] == 256 && model[4] == 263;
+    // A mismatch confined to the last row must split the two columns.
+    states[124] = 32;
+    let exact = head(&states, &labels, &keys, &mut model, 4, false);
+    assert exact.squared == 0 && exact.cost == 9;
+    assert model[0] == 256 && model[1] == 255 && model[4] == 263;
+}
+
+#[test]
+fn signed_clipped_readout() uses alloc {
+    let all = choices(4);
+    let mut model = [255u64; 5];
+    // Basis rows fix every coefficient. Two more rows clip at opposite ends.
+    let mut states = [0u64; 28];
+    for i in 0usize..4 { states[(i + 1) * 4 + i] = 1; }
+    states[21] = 255;
+    states[26] = 255;
+    let labels: [u8; 7] = [23, 24, 22, 25, 21, 0, 255];
+    let loss = head(&states, &labels, &all, &mut model, 4, false);
+    assert loss.squared == 0 && loss.max == 0 && loss.cost == 29;
+    assert model[0] == 256 && model[1] == 254;
+    assert model[2] == 257 && model[3] == 253 && model[4] == 278;
+}
+
+#[test]
+fn inexact_bias() {
+    let mut model = [255u64; 5];
+    let states: [u64; 8] = [10, 0, 0, 0, 20, 0, 0, 0];
+    let labels: [u8; 2] = [8, 17];
+    let unit = [0x12223u64; 1];
+    let mean = select(&states, &labels, &unit, &mut model);
+    assert mean.squared == 1 && mean.max == 1 && mean.cost == 3 && model[4] == 253;
+    // Zero bias beats the mean residual of the only interior label.
+    let reverse: [u64; 8] = [200, 0, 0, 0, 0, 0, 0, 0];
+    let mixed: [u8; 2] = [0, 1];
+    let zero = select(&reverse, &mixed, &unit, &mut model);
+    assert zero.squared == 40001 && zero.max == 200 && zero.cost == 1 && model[4] == 255;
+    // Opposite endpoints with identical states have no interior labels.
+    let flat = [0u64; 8];
+    let ends: [u8; 2] = [0, 255];
+    let constant = [0x2222u64; 1];
+    let mid = select(&flat, &ends, &constant, &mut model);
+    assert mid.squared == 32513 && mid.max == 128 && mid.cost == 127 && model[4] == 382;
+}
+
+#[test]
+fn local_changes() uses alloc {
+    let all = choices(3);
+    let mut model = [255u64; 5];
+    let mut states = [0u64; 12];
+    states[4] = 8;
+    states[9] = 9;
+    let labels: [u8; 3] = [0, 8, 9];
+    let a = head(&states, &labels, &all, &mut model, 3, true);
+    assert a.squared == 48 && model[0] == 255 && model[1] == 256;
+    let b = head(&states, &labels, &all, &mut model, 3, true);
+    assert b.squared == 0 && b.cost == 2 && better(b, a) && !better(b, b);
+    // Two channels always use the complete search.
+    model[0] = 255;
+    model[1] = 255;
+    let both = choices(2);
+    let c = head(&states, &labels, &both, &mut model, 2, true);
+    assert c.squared == 0 && c.cost == 2;
+}

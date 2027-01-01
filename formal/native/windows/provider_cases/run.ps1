@@ -7,7 +7,7 @@ param(
     [Parameter(ParameterSetName='Windows')]
     [string] $Clang = 'C:/Program Files/LLVM/bin/clang.exe',
     [Parameter(Mandatory, ParameterSetName='Sources')] [switch] $SourceOnly,
-    [string] $Kamotsu = 'target/release/kamotsu.exe',
+    [string] $Kamotsu = 'target/makoto/bin/kamotsu.exe',
     [string] $Archive
 )
 $ErrorActionPreference = 'Stop'

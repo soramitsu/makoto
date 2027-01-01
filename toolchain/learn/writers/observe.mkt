@@ -1,0 +1,55 @@
+// A batch uses one checked Core image and its interpreter. The caller
+// owns the graph arguments on that heap. Only bytes leave a teacher call.
+use image::Image;
+use image::get;
+use int_heap::V;
+use int_state::Exec;
+
+pub fn session(p: &Image) -> Option<Exec> uses alloc {
+    let mut x = int_state::exec(&p);
+    let constants = int_run::check_constants(&mut x,&p);
+    if constants.bad.len() != 0 || constants.undecided.len() != 0 { return None; }
+    Some(x)
+}
+
+// Call on the invocation's current allocation policy. Inspect the
+// returned value and counters before the next reset.
+pub fn run(x: &mut Exec, p: &Image, index: usize, args: &[u64]) -> bool uses alloc, io {
+    if !x.check || x.live || p.root == 0 { return false; }
+    let funcs = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if index >= image::len(&p,funcs) { return false; }
+    let f = image::item(&p,funcs,index);
+    let effects = core_types::effect_set(&p,get(&p,f,core_ids::FUNC_EFFECTS));
+    if effects != 0 && effects != core_types::effect_bit(core_ids::EFFECT_ALLOC) { return false; }
+    int_state::reset(&mut x);
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,index as u64,&args,&args[0..0],&mut message);
+    frame != 0 && int_run::call(&mut x,&p,frame,true) && int_run::passed(&x)
+        && x.unknown == 0 && x.unexplored == 0 && x.dropped == 0 && x.undecided.len() == 0
+        && x.out.len() == 0 && x.err.len() == 0 && x.s.spawned == 0
+}
+
+pub const ALIGNED: u64 = 0;
+pub const LEARNED: u64 = 1;
+pub const SEQUENCE: u64 = 2;
+
+// The graph adapter supplies validated columns as (tag, data) pairs.
+// The first vertex column fixes the number of active rows. A malformed
+// result or an incomplete contract check publishes no labels.
+pub fn graph(x: &mut Exec, p: &Image, index: usize, args: &[u64], rooted: bool,
+             mode: u64, out: &mut Vec<u8>) -> Option<usize> uses alloc, io {
+    if x.alloc_mode != int_state::NEVER_FAILS || args.len() < 2 { return None; }
+    let shape = row_layout::teacher(&p,index,rooted,false)?;
+    if mode > SEQUENCE || (mode != ALIGNED && !shape.owned) { return None; }
+    let first = V { t: args[0], d: args[1] };
+    if int_heap::kind(first) != int_heap::ARRAY { return None; }
+    let n = int_heap::len(&x.h,first.d);
+    if n == 0 || n > 4096 || !run(&mut x,&p,index,&args) { return None; }
+    let answer = x.returned;
+    if shape.owned {
+        let expected = if mode == SEQUENCE { None } else { Some(n) };
+        return row_layout::rows(&shape,&x.h,answer,expected,mode == LEARNED,&mut out);
+    }
+    let vertices = if rooted { None } else { Some(first) };
+    row_layout::fixed(&shape,&x.h,answer,vertices,&mut out)
+}

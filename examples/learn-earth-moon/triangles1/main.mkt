@@ -1,0 +1,183 @@
+fn bit(i:usize)->usize { 1usize << (i as u32) }
+fn size(src:usize)->usize { let mut a=src;
+    let mut n=0usize;
+    while a!=0 { n+=1; a=a&(a-1); }
+    n
+}
+fn add(g:&mut [usize],a:usize,b:usize){
+    g[a]=g[a]|bit(b);
+    g[b]=g[b]|bit(a);
+}
+// In G minus a triangle, I = 0..5 is independent and S = 6..9 covers the edges.
+// The chosen triangle has one row per vertex, a 10-bit mask of contacts.
+fn assign(g:&[usize],i:usize,free:usize,taken:&mut [usize])->bool{
+    if i==10 {return true;}
+    let mut js=free&g[i];
+    while js>0{
+        let j=js^(js&(js-1));
+        if assign(&g,i+1,free^j,&mut taken){taken[i-6]=j;return true;}
+        js=js^j;
+    }
+    false
+}
+
+// Each of six independent vertices anchors a different clique.
+// Send each remaining vertex to an adjacent anchor whose previous
+// additions it also sees. The three final additions form a clique.
+fn place(g:&[usize],i:usize,t:&[usize],occupied:&mut [usize])->bool{
+    if i==10 {
+        for h in 0usize..3 {
+            let mut ok=false;
+            for j in 0usize..6 {
+                if (t[h]&bit(j))!=0 && (t[h]&occupied[j])==occupied[j] {ok=true;break;}
+            }
+            if !ok {return false;}
+        }
+        return true;
+    }
+    for j in 0usize..6 {
+        if (g[i]&bit(j))==0 || (g[i]&occupied[j])!=occupied[j] {continue;}
+        occupied[j]=occupied[j]|bit(i);
+        let success=place(&g,i+1,&t,&mut occupied);
+        if success {return true;}
+        occupied[j]=occupied[j]^bit(i);
+    }
+    false
+}
+
+// Replay the actual six cliques on the ten old vertices, then
+// verify that each new vertex sees every member of some clique.
+fn validate(g:&[usize],t:&[usize],occupied:&[usize])->bool {
+    let mut seen=0usize;
+    let mut hit=0usize;
+    for i in 0usize..6 {
+        let s=occupied[i]|bit(i);
+        if (s&seen)!=0 {return false;}
+        seen=seen|s;
+        for j in 0usize..10 {
+            if (s&bit(j))!=0 && (s&g[j])!=(s^bit(j)) {return false;}
+        }
+        for k in 0usize..3 {if (s&t[k])==s {hit=hit|bit(k);}}
+    }
+    seen==1023 && hit==7
+}
+
+fn check(g:&[usize],m:usize,c:&mut [usize]) uses io {
+    c[0]+=1;
+    let mut fits=[0usize;64];
+    let mut index=1usize;
+    for p in 1usize..64 {
+        if size(p)!=2 {continue;}
+        let mut taken=[0usize;4];
+        if assign(&g,6,63^p,&mut taken){
+            // Verify the matching and both free positions before caching.
+            let mut left=63usize;
+            for k in 0usize..4 {
+                let slot=taken[k];
+                assert size(slot)==1 && (left&slot)!=0 && (g[6+k]&slot)!=0;
+                left=left^slot;
+            }
+            assert left==p;
+            for mask in 1usize..64 {
+                if (p&mask)!=0 {fits[mask]=fits[mask]|index;}
+            }
+        }
+        index=index<<1u32;
+    }
+    let mut masks=[0usize;386];
+    let mut deg=[0usize;386];
+    let mut n=0usize;
+    let mut full=0usize;
+    let mut five=0usize;
+    let mut four=0usize;
+    for i in 0usize..10 {
+        let d=size(g[i]);
+        if d==6 {full=full|bit(i);}
+        if d==5 {five=five|bit(i);}
+        if d==4 {four=four|bit(i);}
+    }
+    for z in 1usize..1024 {
+        if (z&full)!=0 || (z&63)==0 {continue;}
+        let d=size(z);
+        if d>4 || m+11+d<34 {continue;}
+        masks[n]=z;
+        deg[n]=d;
+        n+=1;
+    }
+    for a in 0usize..n {
+        let x=masks[a];
+        for b in a..n {
+            let y=masks[b];
+            if (x&y&five)!=0 || m+7+deg[a]+deg[b]<34 {continue;}
+            let ban=((x|y)&five)|(x&y&four);
+            let good=fits[x&63]&fits[y&63];
+            for h in b..n {
+                let z=masks[h];
+                if (z&ban)!=0 || m+3+deg[a]+deg[b]+deg[h]<34 {continue;}
+                c[1]+=1;
+                if (good&fits[z&63])!=0 {continue;}
+                c[2]+=1;
+                let mut occupied=[0usize;6];
+                let t=[x,y,z];
+                if place(&g,6,&t,&mut occupied) {assert validate(&g,&t,&occupied);continue;}
+                c[3]+=1;
+                if c[3]<=3 {
+                    for i in 0usize..10 {print_uint(g[i] as u64);print_str(" ");}
+                    print_uint(x as u64);print_str(" ");print_uint(y as u64);print_str(" ");print_uint(z as u64);println();
+                }
+            }
+        }
+    }
+}
+fn rows(i:usize,m:usize,low:usize,g:&mut [usize],c:&mut [usize]) uses io{
+    if i==6 {check(&g,m,&mut c);return;}
+    for z in low..16 {
+        if (z&1)!=0 && (z&(g[6]>>6u32))!=0 {continue;}
+        let d=size(z);
+        if m+d+4*(5-i)<19 {continue;}
+        let mut ok=true;
+        for j in 6usize..10 {
+             if (z&bit(j-6))!=0 && size(g[j])>=6 {ok=false;}
+        }
+        if !ok {continue;}
+        for j in 6usize..10 {if (z&bit(j-6))!=0 {add(&mut g,i,j);}}
+        rows(i+1,m+d,z,&mut g,&mut c);
+        for j in 6usize..10 {if (z&bit(j-6))!=0 {g[j]=g[j]^bit(i);}}
+        g[i]=0;
+    }
+}
+fn main()->u8 uses io {
+    for r in 0usize..4 {
+        let mut c=[0usize;4];
+        let mut g=[0usize;10];
+        for i in 0usize..r {add(&mut g,6,7+i);}
+        rows(0,r,0,&mut g,&mut c);
+        print_uint(r as u64);
+        for i in 0usize..4 {print_str(" ");print_uint(c[i] as u64);}
+        println();
+        assert c[3]==0;
+    }
+    0
+}
+
+#[test]
+fn controls(){
+    let mut g=[0usize;10];
+    for j in 0usize..4 {add(&mut g,j,6+j);}
+    let mut taken=[0usize;4];
+    assert assign(&g,6,15,&mut taken);
+    assert !assign(&g,6,23,&mut taken);
+    let mut occupied=[0usize;6];
+    let t=[16usize,16,32];
+    assert place(&g,6,&t,&mut occupied);
+    assert validate(&g,&t,&occupied);
+    let bad=[1usize,16,32];
+    assert !validate(&g,&bad,&occupied);
+    let mut free=[0usize;6];
+    assert !place(&g,6,&bad,&mut free);
+    let joined=[65usize,16,32];
+    assert place(&g,6,&joined,&mut free);
+    assert validate(&g,&joined,&free);
+    free[4]=64;
+    assert !validate(&g,&joined,&free);
+}

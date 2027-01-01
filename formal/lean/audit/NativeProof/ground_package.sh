@@ -15,9 +15,12 @@ esac
 path=$(CDPATH='' cd "$package" && pwd -P)
 . "$(dirname "$0")/probe.sh"
 mkdir "$work/MakotoPkg"
-sh "$here/compile_observer.sh" "$work" "$here/ground_package.rs" observer
+. "$here/production/tools.sh"
+production_makotoc
+production_observer ground GROUND_OBSERVER
+"$MAKOTOC" emit-core --std "$root/std" "$path" > "$work/package.core"
 cd "$work"
-./observer "$path" MakotoPkg/Defs.lean terms
+"$GROUND_OBSERVER" package package.core MakotoPkg/Defs.lean terms
 "$probe" ground "$here/GroundPackage.lean.inc" terms "$here/probes/GroundFooter.lean.in" > Ground.lean
 check_lean Ground
 line=$("$probe" crc-line Ground.lean)

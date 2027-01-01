@@ -1,0 +1,65 @@
+mod real;
+mod poisson;
+
+// Numeric CSV on stdin. The first line gives feature totals, then one
+// line per occurrence. The last LF is required to catch truncated fields.
+fn read(rows: &mut Vec<u64>) -> Option<usize> uses alloc, io {
+    let mut field = [0u8; 128];
+    let mut n = 0usize;
+    let mut width = 0usize;
+    let mut column = 0usize;
+    while true {
+        let c = match read_byte() {
+            Some(b) => b,
+            None => { break; },
+        };
+        if c == 44 || c == 10 {
+            let bits = std::float_parse::parse(&field[0..n])?;
+            if column >= poisson::LIMIT || rows.len() >= 8000000 || !vec_try_reserve(&mut rows, 1) {
+                return None;
+            }
+            vec_push(&mut rows, bits);
+            column += 1;
+            n = 0;
+            if c == 10 {
+                if width == 0 { width = column; }
+                if column != width { return None; }
+                column = 0;
+            }
+        } else {
+            if n == field.len() { return None; }
+            field[n] = c;
+            n += 1;
+        }
+    }
+    if width == 0 || n != 0 || column != 0 { return None; }
+    Some(width)
+}
+
+fn learn() -> Option<()> uses alloc, io {
+    let mut table: Vec<u64> = vec_new();
+    let k = read(&mut table)?;
+    let mut w = [0u64; 64];
+    let passes = poisson::fit(&table[0..k], &table[k..table.len()], 1000, &mut w[0..k])?;
+    if passes == 1000 {
+        eprint_bytes(b"poisson: reached the 1000 pass limit\n");
+        return None;
+    }
+    for j in 0usize..k {
+        let text = std::float_shortest::shortest(w[j])?;
+        if j != 0 { print_str(","); }
+        print_bytes(&text);
+    }
+    print_str("\n");
+    Some(())
+}
+
+fn main() -> u8 uses alloc, io {
+    match learn() {
+        Some(_) => 0,
+        None => {
+            eprint_bytes(b"poisson: no fit. Supply positive exposure totals and nonnegative event rows, one CSV line each\n");
+            1
+        },
+    }
+}

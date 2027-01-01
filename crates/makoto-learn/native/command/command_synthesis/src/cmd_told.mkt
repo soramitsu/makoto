@@ -1,0 +1,68 @@
+use cmd_host::status;
+use ml_buffer::Buffer;
+use ml_float_format::{fixed, python};
+
+fn told(family: &[u8], ratio: Option<u64>, reason: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    match ratio {
+        Some(x) => {
+            let style = python();
+            b.text("Proved ");
+            b.text(&family);
+            b.text(", paired teacher/candidate ratio ");
+            fixed(&mut b, x, 4, &style);
+        }
+        None => {
+            b.text("Rejected ");
+            b.text(&family);
+            b.text(": ");
+            b.text(&reason);
+        }
+    }
+    let line = b.finish()?;
+    status(&line)
+}
+
+pub fn tell(family: &[u8], ratio: Option<u64>, reason: &[u8]) -> Result<(), Error> {
+    let done = told(&family, ratio, &reason);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+pub fn describe(item: &[u8], target: &[u8], path: &[u8], s: &Selected) -> Result<Vec<u8>, Error> {
+    let done = described(&item, &target, &path, &s);
+    match done {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn described(item: &[u8], target: &[u8], path: &[u8], s: &Selected) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&item);
+    b.text(" → ");
+    b.text(&target);
+    b.text(". ");
+    b.text(&s.sentence);
+    b.text("\nSelected attempt ");
+    b.uint(s.attempt as u64);
+    b.text(" (\"");
+    b.text(&s.family);
+    b.text("\") from ");
+    b.uint(s.total as u64);
+    b.text(" proposals on ");
+    b.uint(s.rows);
+    b.text(" rows. Paired ratio ");
+    let style = python();
+    fixed(&mut b, s.speedup, 4, &style);
+    b.text("×.\nChecked package, learn.json and synthesis.json written to ");
+    b.text(&path);
+    b.byte(10);
+    b.finish()
+}

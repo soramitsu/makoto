@@ -159,51 +159,6 @@ impl Shape {
         Self::with_inputs(p, teacher, target, None)
     }
 
-    /// A labeled table declares one scalar parameter per input column. Makoto
-    /// represents a vector result as a fixed array of a single element type.
-    pub(super) fn scalars(
-        inputs: &[Option<IntTy>],
-        outputs: &[Option<IntTy>],
-    ) -> Result<Self, String> {
-        if !(1..=16).contains(&inputs.len()) || !(1..=8).contains(&outputs.len()) {
-            return Err("learning requires 1..=16 inputs and 1..=8 result coordinates".into());
-        }
-        if outputs.iter().any(|&ty| ty != outputs[0]) {
-            return Err("all output columns must have the same type".into());
-        }
-        let channel = inputs == [Some(IntTy::U16)] && outputs == [Some(IntTy::U8)];
-        if inputs
-            .iter()
-            .chain(outputs)
-            .flatten()
-            .any(|ty| ty.bits() > 32)
-        {
-            return Err("expected bool or an 8/16/32-bit integer".into());
-        }
-        let columns = |axes: &[Option<IntTy>]| {
-            let mut bounds = Vec::new();
-            let nodes = axes
-                .iter()
-                .map(|&axis| Node::fit_scalar(&mut bounds, axis))
-                .collect::<Vec<_>>();
-            (nodes, bounds)
-        };
-        let (params, inputs) = columns(inputs);
-        let (mut values, outputs) = columns(outputs);
-        let result = if values.len() == 1 {
-            values.remove(0)
-        } else {
-            Node::Array(values)
-        };
-        Ok(Self {
-            params,
-            result,
-            inputs,
-            outputs,
-            channel,
-        })
-    }
-
     pub(super) fn is_channel(&self) -> bool {
         self.channel
     }
@@ -556,57 +511,6 @@ mod tests {
 
     fn id(p: &Program, name: &str) -> FnId {
         FnId(p.fns.iter().position(|f| f.name.name == name).unwrap() as u32)
-    }
-
-    #[test]
-    fn labeled_arrays_replay_every_typed_observation_without_a_teacher() {
-        use super::super::{numeric::Numeric, Options};
-
-        let shape = Shape::scalars(&[None, Some(IntTy::I8)], &[Some(IntTy::I16); 2]).unwrap();
-        let args = "--examples data.json --as main::predict --architecture tree --max-error 0"
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let fit = Numeric::from_examples(
-            shape,
-            vec![vec![0, -128], vec![1, -1], vec![0, 0], vec![1, 127]],
-            vec![vec![-128, 0], vec![-1, 1], vec![0, 0], vec![127, 1]],
-            &Options::parse(&args).unwrap().task,
-        )
-        .unwrap();
-        let choice = &fit.choices()[0];
-        let (rows, labels) = fit.observations().unwrap();
-        let first = fit.predict(&rows[0], choice).unwrap();
-        assert_eq!(first, labels[0]);
-        let (args, answer) = fit.shape().literals(&rows[0], &first);
-        assert_eq!(args, ["false", "-128i8"]);
-        assert_eq!(answer, "[-128i16, 0i16]");
-        assert_eq!(
-            fit.shape().conditions(&["flag", "x"], &rows[0]),
-            ["!flag", "x == -128"]
-        );
-        assert_eq!(fit.shape().output_paths(), ["result[0]", "result[1]"]);
-
-        let p = program(
-            "
-            fn predict(flag: bool, x: i8) -> [i16; 2] {
-                [x as i16, if flag { 1i16 } else { 0i16 }]
-            }
-            fn drift(flag: bool, x: i8) -> [i16; 2] {
-                [x as i16, if flag && x < 127 { 1i16 } else { 0i16 }]
-            }
-        ",
-        );
-        let report = fit.validate(&p, id(&p, "predict"), choice).unwrap();
-        assert_eq!(report["exact"], 4);
-        assert_eq!(report["sampling"], "examples");
-        assert_eq!(report["exhaustive"], false);
-        assert!(report.get("teacher_steps").is_none());
-        assert!(report["labels_digest"].is_string());
-        assert!(fit
-            .validate(&p, id(&p, "drift"), choice)
-            .unwrap_err()
-            .contains("row 3, output 1"));
     }
 
     #[test]

@@ -1,0 +1,136 @@
+// The equations of recursive functions with their conditions, and every part
+// of a branch that is enough. np_translate has the last step, which uses the
+// focused translation for a part that no rule here decides.
+use np_compute::Rules;
+use np_frame_parts::is_spec;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::no_branches;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_term::F_GET;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::NOT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::push;
+
+pub const REFUSED: u64 = 0;
+pub const DONE: u64 = 1;
+pub const LEFT: u64 = 2;
+
+fn done(ok: bool) -> u64 { if ok { DONE } else { REFUSED } }
+
+fn relational(r: &Rules, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    let mut own = copy_goal(&g);
+    if !np_relational::relational(&r,&mut own,&mut t) { return false; }
+    np_congruence::ordered(&own,&mut t)
+}
+fn ordered(r: &Rules, g: &Goal, t: &mut Terms) -> bool uses alloc { np_congruence::ordered(&g,&mut t) || relational(&r,&g,&mut t) }
+
+fn established(r: &Rules, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    if np_ranges::establish(&g,&t) || np_congruence::establish(&g,&mut t) { return true; }
+    if ordered(&r,&g,&mut t) { return true; }
+    if !is_op(&t,g.claim,EQ) { return false; }
+    if !is_spec(left(&t,g.claim),&t) && !is_spec(right(&t,g.claim),&t) { return false; }
+    let mut outer = copy_goal(&g);
+    if ob_equations::outer_equation(&r.d,&mut outer,&mut t) { if ordered(&r,&outer,&mut t) { return true; } }
+    // One more layer of the definitions, without another use of these rules.
+    let mut next = copy_goal(&g);
+    if !ob_equations::recursive_equations(&r.d,&mut next,&mut t) { return false; }
+    ordered(&r,&next,&mut t)
+}
+
+// The rules that have a result of their own.
+fn special(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if np_stored::symbolic_hit(&r,&g,&mut out,&mut t) { return true; }
+    if np_countdown::matrices(&r.d,&g,&mut out,&mut t) { return true; }
+    if np_refuted::matrices(&r,&g,&mut out,&mut t) { return true; }
+    if np_refuted::contract(&r,&g,&mut out,&mut t) { return true; }
+    np_refuted::construction(&r,&g,&mut out,&mut t)
+}
+
+// Bring the goal to a form with the equations of its recursive calls.
+pub fn start(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if special(&r,&g,&mut out,&mut t) { return DONE; }
+    if !np_context::simplify(&mut g,&mut t) { return done(refuse_with(&mut out,g.why)); }
+    if np_prefix_fold::matrices(&r.d,&g,&mut out,&mut t) { return DONE; }
+    let enough = np_prefix_copy::sufficient(&g,&mut t);
+    if enough != 0 { g.claim = enough; np_prefix_copy::function_ranges(&mut g,&mut t); return LEFT; }
+    let before = g.hyps.len();
+    if !np_open::open_frames(&mut g,&mut t) { return done(refuse_with(&mut out,g.why)); }
+    if np_path::matrices(&r.d,&g,&mut out,&mut t) { return DONE; }
+    if kind(&t,g.claim) == NOT {
+        let p = arg(&t,g.claim,0);
+        if kind(&t,p) == FORALL { push(&mut g.hyps,p); g.claim = leaf(FALSE,&mut t); }
+    }
+    let added = np_instantiate::branch_reads(&mut g,before,&mut t);
+    if added == 0 { return done(refuse_with(&mut out,g.why)); }
+    if added == 2 { if np_congruence::ordered(&g,&mut t) { return done(settled(&mut out)); } }
+    let mut direct = copy_goal(&g);
+    let mut changed = false;
+    if ob_equations::outer_predicate(&r.d,&mut direct,&mut t) {
+        let first = direct.claim;
+        np_prefix_copy::function_ranges(&mut direct,&mut t);
+        changed = direct.claim != first;
+    }
+    if changed { g.claim = direct.claim; }
+    else {
+        if is_spec(g.claim,&t) { let yes = leaf(TRUE,&mut t); let p = g.claim; g.claim = infix(IFF,yes,p,&mut t); }
+        if !ob_equations::recursive_equations(&r.d,&mut g,&mut t) { return done(refuse_with(&mut out,g.why)); }
+    }
+    np_prefix_copy::function_ranges(&mut g,&mut t);
+    LEFT
+}
+
+fn read_index(a: u64, t: &Terms) -> u64 {
+    if applies(&t,a,2) != F_GET { return 0; }
+    if kind(&t,arg(&t,a,2)) == VAR { arg(&t,arg(&t,a,2),0)+1 } else { 0u64 }
+}
+
+// One part of a conjunction. LEFT is for the focused translation.
+pub fn part(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,g.claim) == FORALL {
+        if !np_open::open_frames(&mut g,&mut t) { return done(refuse_with(&mut out,g.why)); }
+        if is_op(&t,g.claim,EQ) {
+            let mut index = read_index(left(&t,g.claim),&t);
+            if index == 0 { index = read_index(right(&t,g.claim),&t); }
+            if index != 0 { if !np_instantiate::point_observation(&mut g,index-1,&mut t) { return done(refuse_with(&mut out,g.why)); } }
+        }
+    }
+    np_stored::on_claim(&mut g,&mut t);
+    if established(&r,&g,&mut t) { return done(settled(&mut out)); }
+    if np_linear_slice::branches(&g,&mut out,&mut t) { DONE } else { LEFT }
+}
+
+// A claim that is no conjunction. LEFT is for the focused translation.
+pub fn single(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    if np_congruence::ordered(&g,&mut t) { return done(settled(&mut out)); }
+    let mut wide = copy_goal(&g);
+    if ob_unfold::unfold(&r.d,&mut wide,&mut t) { if np_congruence::ordered(&wide,&mut t) { return done(settled(&mut out)); } }
+    if g.hyps.len() > 256 { return LEFT; }
+    // The equations keep the conditions of the recursive branch. The classes
+    // of integers are used when congruence needs arithmetic.
+    let mut scalar = copy_goal(&g);
+    if !np_context::simplify(&mut scalar,&mut t) { return LEFT; }
+    if !np_instantiate::bounded_endpoints(&mut scalar,&mut t) { return done(refuse_with(&mut out,scalar.why)); }
+    if np_congruence::ordered(&scalar,&mut t) { return done(settled(&mut out)); }
+    let mut own = no_branches();
+    if !np_arithmetic_classes::matrices(&r.d,&scalar,false,&mut own,&mut t) { return LEFT; }
+    add_branches(&mut out,&own);
+    DONE
+}

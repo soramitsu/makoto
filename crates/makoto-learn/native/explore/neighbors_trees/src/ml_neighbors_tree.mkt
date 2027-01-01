@@ -1,0 +1,126 @@
+use ml_neighbors_store::table;
+use ml_vec::push;
+
+pub fn is_grown(t: &Tree) -> bool {
+    t.from.len() == t.nodes
+        && t.to.len() == t.nodes
+        && t.child.len() == t.nodes
+        && t.bounds.len() as u128 == (t.pairs as u128) * (t.width as u128)
+}
+
+pub fn width_of(round: bool, dims: usize) -> usize {
+    if round { 2 * dims + 2 } else { 4 * dims }
+}
+
+pub fn no_tree() -> Tree {
+    Tree {
+        nodes: 0,
+        from: vec_new(),
+        to: vec_new(),
+        child: vec_new(),
+        pairs: 0,
+        width: 0,
+        bounds: vec_new(),
+        round: false,
+    }
+}
+
+/// The three lists of nodes while they grow.
+struct Nodes {
+    from: Vec<usize>,
+    to: Vec<usize>,
+    child: Vec<usize>,
+}
+
+fn add(t: &mut Nodes, from: usize, to: usize) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut t.from, from)?;
+    push(&mut t.to, to)?;
+    push(&mut t.child, 0usize)
+}
+
+fn store(v: &mut [usize], i: usize, x: usize) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Cut node `i` in the middle if it has more than `leaf` panels.
+fn cut(t: &mut Nodes, i: usize, leaf: usize) -> Result<(), Error>
+    uses alloc
+{
+    if i >= t.from.len() || i >= t.to.len() {
+        return Ok(());
+    }
+    let from = t.from[i];
+    let to = t.to[i];
+    if to <= from || to - from <= leaf || to - from < 2 {
+        return Ok(());
+    }
+    let middle = from + (to - from) / 2 + (to - from) % 2;
+    let first = t.from.len();
+    store(&mut t.child, i, first);
+    add(&mut t, from, middle)?;
+    add(&mut t, middle, to)
+}
+
+/// A tree from its parts.
+fn joined(
+    from: Vec<usize>,
+    to: Vec<usize>,
+    child: Vec<usize>,
+    pairs: usize,
+    width: usize,
+    bounds: Vec<f64>,
+    round: bool,
+) -> Tree
+    requires to.len() == from.len() && child.len() == from.len()
+    requires bounds.len() == pairs * width
+    ensures grown(result)
+    ensures result.width == width && result.round == round
+{
+    Tree {
+        nodes: from.len(),
+        from: from,
+        to: to,
+        child: child,
+        pairs: pairs,
+        width: width,
+        bounds: bounds,
+        round: round,
+    }
+}
+
+fn finish(t: &mut Nodes, width: usize, round: bool) -> Result<Tree, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => grown(r) && r.width == width && r.round == round,
+        Err(_) => true,
+    }
+{
+    let from = mem_replace(&mut t.from, vec_new());
+    let to = mem_replace(&mut t.to, vec_new());
+    let child = mem_replace(&mut t.child, vec_new());
+    let n = from.len();
+    if n == 0 || to.len() != n || child.len() != n {
+        return Err(Error::Limit);
+    }
+    let pairs = (n - 1) / 2;
+    let bounds = table(pairs, width, 0.0)?;
+    Ok(joined(from, to, child, pairs, width, bounds, round))
+}
+
+pub fn shape(panels: usize, leaf: usize, width: usize, round: bool) -> Result<Tree, Error> {
+    if panels > usize::MAX / 4 {
+        return Err(Error::Limit);
+    }
+    let mut t = Nodes { from: vec_new(), to: vec_new(), child: vec_new() };
+    add(&mut t, 0, panels)?;
+    // A tree with `p` panels has fewer than `2 p` nodes. Nodes are cut in the order in which
+    // they were added, so the ones near the root come first.
+    for i in 0..2 * panels {
+        cut(&mut t, i, leaf)?;
+    }
+    finish(&mut t, width, round)
+}

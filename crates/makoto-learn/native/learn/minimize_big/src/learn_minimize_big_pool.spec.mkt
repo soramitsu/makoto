@@ -1,0 +1,163 @@
+use learn_failure::Failure;
+use learn_minimize_big_shared::Stop;
+use learn_minimize_big_types::{IndexObjective, Level, Minimum};
+use ml_error::Error;
+
+// Search a finite list of candidates without replacement.
+
+/// One coordinate's distance divided by `2^scale`.
+#[derive(Copy)]
+pub struct Distance {
+    pub delta: BigInt,
+    pub scale: u64,
+}
+
+/// 1 if `a` is larger than `b`, -1 if it is smaller, and 0 if they are equal, for distances that
+/// are not negative. Compare leading bit positions before aligning significands. Even for a very
+/// wide axis the alignment never allocates more bits than the larger of the two deltas.
+pub fn compare(a: Distance, b: Distance) -> i8
+    ensures -1 <= result && result <= 1;
+
+example compare(Distance { delta: 3, scale: 0 }, Distance { delta: 5, scale: 1 }) == 1;
+example compare(Distance { delta: 3, scale: 0 }, Distance { delta: 5, scale: 1 }) != 2;
+
+/// When to stop choosing. `Candidates::new` leaves every field besides `budget` empty. Rust keeps
+/// the rows here too. A field cannot hold a reference, so they are an argument of `run`.
+pub struct Candidates {
+    /// The number of new measurements. Prior ones are free.
+    pub budget: usize,
+    pub target: Option<BigInt>,
+    /// The output type's true minimum, or `None` for a signed BigInt.
+    pub floor: Option<BigInt>,
+    /// Indices and values from an earlier search of the same rows, in their original order.
+    pub prior: Vec<(usize, BigInt)>,
+    /// Whether the objective has a guide, a cheap approximation by index. It chooses the first
+    /// candidate and every other one after that.
+    pub guide: bool,
+}
+
+/// Search a list without a guide or earlier measurements.
+pub fn minimize_pool<O: IndexObjective>(
+    rows: &[Vec<BigInt>],
+    budget: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    o: &mut O,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+    ensures budget == 0 ==> is_err(result);
+
+// The text is "empty minimization pool".
+example minimize_pool([], 1, None, None, Level { value: 5 } => Level { value: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            109,
+            112,
+            116,
+            121,
+            32,
+            109,
+            105,
+            110,
+            105,
+            109,
+            105,
+            122,
+            97,
+            116,
+            105,
+            111,
+            110,
+            32,
+            112,
+            111,
+            111,
+            108,
+        ],
+    },
+);
+example minimize_pool([], 0, None, None, Level { value: 5 } => Level { value: 5 }) != Ok(
+    Minimum {
+        best: 0,
+        observations: [],
+        stop: Stop::Budget,
+        reused: 0,
+        descent: None,
+        guidance: None,
+    },
+);
+
+impl Candidates {
+    /// A search without a target, a floor, earlier measurements or a guide.
+    pub fn new(budget: usize) -> Candidates
+        ensures result.budget == budget && !result.guide;
+}
+
+/// Search `rows`, the features of each candidate. Equal features may describe distinct underlying
+/// values, so candidates are identified by index throughout. No candidate is measured twice and a
+/// larger budget extends the same sequence of choices. Rust has this as the method
+/// `Candidates::run`. Methods cannot be generic here.
+pub fn run<O: IndexObjective>(s: Candidates, rows: &[Vec<BigInt>], o: &mut O) -> Result<
+    Minimum,
+    Failure,
+>
+    uses io, alloc
+    ensures s.budget == 0 ==> is_err(result);
+
+/// A search without any option, for examples.
+pub spec fn plainly(budget: usize) -> Candidates {
+    Candidates { budget: budget, target: None, floor: None, prior: [], guide: false }
+}
+
+example Candidates::new(3) == plainly(3);
+example Candidates::new(3) != plainly(4);
+example run(
+    Candidates { budget: 3, target: None, floor: None, prior: [], guide: false },
+    [],
+    Level { value: 5 } => Level { value: 5 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            109,
+            112,
+            116,
+            121,
+            32,
+            109,
+            105,
+            110,
+            105,
+            109,
+            105,
+            122,
+            97,
+            116,
+            105,
+            111,
+            110,
+            32,
+            112,
+            111,
+            111,
+            108,
+        ],
+    },
+);
+example run(
+    Candidates { budget: 0, target: None, floor: None, prior: [], guide: false },
+    [],
+    Level { value: 5 } => Level { value: 5 },
+) != Ok(
+    Minimum {
+        best: 0,
+        observations: [],
+        stop: Stop::Budget,
+        reused: 0,
+        descent: None,
+        guidance: None,
+    },
+);

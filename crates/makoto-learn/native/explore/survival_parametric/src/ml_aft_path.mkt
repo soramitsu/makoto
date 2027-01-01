@@ -1,0 +1,555 @@
+use ml_aft_shapes::{Double, Single, above, below, between, density};
+use ml_aft_table::{Known, Observation};
+use ml_cholesky::{factor, solve};
+use ml_log::ln;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_product::{multiply, multiply_transposed, multiply_vector};
+use ml_matrix_triangular::{Triangle, solve_many};
+use ml_model_separation::find;
+use ml_real::NAN;
+use ml_sum::{accumulate, accumulate_product, total};
+use ml_vec::{copied, filled, push, row_fits};
+use ml_vector::{all_finite, dot, largest_abs};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// 2^-50.
+const ROUNDING: f64 = 8.881784197001252e-16;
+
+/// The sums over the observations.
+struct Sums {
+    likelihood: Pair,
+    size: f64,
+    score: Vec<Pair>,
+    /// The triangle on and below the diagonal, row by row.
+    information: Vec<Pair>,
+}
+
+/// `u + row c`.
+fn place(row: &[f64], c: &[f64], u: f64) -> f64 {
+    let mut s = Pair { hi: u, lo: 0.0 };
+    for j in 0..c.len() {
+        if j < row.len() {
+            accumulate_product(&mut s, row[j], c[j]);
+        }
+    }
+    total(s)
+}
+
+fn add_scaled(sums: &mut [Pair], w: f64, x: &[f64])
+    ensures sums.len() == old(sums).len()
+{
+    for j in 0..sums.len() {
+        if j < x.len() {
+            let mut p = sums[j];
+            accumulate_product(&mut p, w, x[j]);
+            sums[j] = p;
+        }
+    }
+}
+
+/// Add `w x x'`.
+fn add_square(sums: &mut [Pair], w: f64, x: &[f64])
+    ensures sums.len() == old(sums).len()
+{
+    let n = sums.len();
+    let mut at: usize = 0;
+    for j in 0..x.len()
+        invariant sums.len() == n
+    {
+        let v = w * x[j];
+        for i in 0..j + 1
+            invariant sums.len() == n
+        {
+            if at < n && i < x.len() {
+                let mut p = sums[at];
+                accumulate_product(&mut p, v, x[i]);
+                sums[at] = p;
+                at = at + 1;
+            }
+        }
+    }
+}
+
+/// Add `w (x e' + e x') + v e e'` for the vector `e` that is 1 in the last place and 0 elsewhere.
+fn add_last(sums: &mut [Pair], w: f64, x: &[f64], v: f64)
+    ensures sums.len() == old(sums).len()
+{
+    let n = sums.len();
+    let k = x.len();
+    if k == 0 || k > n {
+        return;
+    }
+    let from = n - k;
+    for i in 0..k
+        invariant sums.len() == n
+    {
+        let mut p = sums[from + i];
+        accumulate_product(&mut p, w, x[i]);
+        if i + 1 == k {
+            accumulate_product(&mut p, w, x[i]);
+            accumulate(&mut p, v);
+        }
+        sums[from + i] = p;
+    }
+}
+
+fn add_value(s: &mut Sums, w: f64, v: f64) {
+    accumulate_product(&mut s.likelihood, w, v);
+    s.size = s.size + w * (1.0 + f64_abs(v));
+}
+
+/// Add an observation with the row `x`, and `t` in the turned coordinates.
+fn add_single(s: &mut Sums, w: f64, v: Single, x: &[f64], t: &[f64]) {
+    add_value(&mut s, w, v.value);
+    add_scaled(&mut s.score, w * v.slope, &x);
+    add_square(&mut s.information, -w * v.curve, &t);
+}
+
+/// `width` is that of the interval, and `unit` the last element of the root.
+fn add_double(
+    s: &mut Sums,
+    w: f64,
+    v: Double,
+    x: &[f64],
+    t: &[f64],
+    width: f64,
+    unit: f64,
+    scaled: bool,
+) {
+    add_value(&mut s, w, v.value);
+    add_scaled(&mut s.score, w * v.z, &x);
+    add_square(&mut s.information, -w * v.zz, &t);
+    let n = s.score.len();
+    if scaled && n > 0 {
+        let mut p = s.score[n - 1];
+        accumulate_product(&mut p, w * v.h, width);
+        s.score[n - 1] = p;
+        let e = width * unit;
+        add_last(&mut s.information, -w * v.zh * e, &t, -w * v.hh * e * e);
+    }
+}
+
+fn last_of(c: &[f64]) -> f64 {
+    if c.len() > 0 { c[c.len() - 1] } else { 1.0 }
+}
+
+fn add_one(
+    p: &Problem,
+    o: Observation,
+    x: &[f64],
+    t: &[f64],
+    z: f64,
+    a: f64,
+    unit: f64,
+    s: &mut Sums,
+) {
+    match o.known {
+        Known::Exact => add_single(&mut s, o.weight, density(p.life, z), &x, &t),
+        Known::After => add_single(&mut s, o.weight, above(p.life, z), &x, &t),
+        Known::Before => add_single(&mut s, o.weight, below(p.life, z), &x, &t),
+        Known::Between => add_double(
+            &mut s,
+            o.weight,
+            between(p.life, z, a * o.width),
+            &x,
+            &t,
+            o.width,
+            unit,
+            p.scaled,
+        ),
+    }
+}
+
+fn add_all(
+    p: &Problem,
+    table: &[f64],
+    turned: &[f64],
+    m: usize,
+    q: usize,
+    c: &[f64],
+    a: f64,
+    unit: f64,
+    s: &mut Sums,
+)
+    requires table.len() == m * q && turned.len() == m * q
+{
+    for i in 0..p.observations.len() {
+        if i < p.first.len() && p.first[i] < m && p.first[i] < p.offset.len() {
+            let b = p.first[i];
+            proof {
+                row_fits(b as int, m as int, q as int);
+            }
+            let z = place(&table[b * q..b * q + q], &c, p.offset[b]);
+            add_one(
+                &p,
+                p.observations[i],
+                &table[b * q..b * q + q],
+                &turned[b * q..b * q + q],
+                z,
+                a,
+                unit,
+                &mut s,
+            );
+        }
+    }
+}
+
+/// Set the cells `(i, j)` and `(j, i)` of a square table with `k` columns.
+fn put_both(m: &mut [f64], k: usize, i: usize, j: usize, v: f64)
+    requires i < k && j < k && m.len() == k * k
+    ensures m.len() == old(m).len()
+{
+    proof {
+        ml_matrix_cells::cell_fits(j as int, i as int, k as int, k as int);
+        ml_matrix_cells::cell_fits(i as int, j as int, k as int, k as int);
+    }
+    m[j * k + i] = v;
+    m[i * k + j] = v;
+}
+
+fn unpack(x: &[Pair], k: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = zeros(k, k)?;
+    let mut at: usize = 0;
+    for j in 0..k
+        invariant m.data.len() == k * k
+    {
+        for i in 0..j + 1
+            invariant m.data.len() == k * k
+        {
+            if at < x.len() && i < k {
+                put_both(&mut m.data, k, i, j, total(x[at]));
+                at = at + 1;
+            }
+        }
+    }
+    Ok(m)
+}
+
+fn same(x: &[Pair]) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut out: Vec<Pair> = vec_new();
+    for j in 0..x.len() {
+        push(&mut out, x[j])?;
+    }
+    Ok(out)
+}
+
+/// The number of cells on and below the diagonal of a square table.
+fn cells(q: usize) -> usize {
+    (q *% (q +% 1)) / 2
+}
+
+fn add_to_last(x: &mut [Pair], v: f64)
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    if n > 0 {
+        let mut p = x[n - 1];
+        accumulate(&mut p, v);
+        x[n - 1] = p;
+    }
+}
+
+/// The part `w ln a` of the likelihood that the exact times with the sum of weights `w` have.
+fn add_scale(s: &mut Sums, w: f64, a: f64, unit: f64) {
+    add_value(&mut s, w, ln(a));
+    add_to_last(&mut s.score, w / a);
+    let e = unit / a;
+    add_to_last(&mut s.information, w * e * e);
+}
+
+/// The last element of the diagonal.
+fn corner(m: &Matrix) -> f64 {
+    if m.data.len() > 0 { m.data[m.data.len() - 1] } else { 1.0 }
+}
+
+pub fn at(p: &Problem, c: &[f64]) -> Result<Point, Error> {
+    let (m, q) = (p.table.rows, p.table.cols);
+    if !is_valid(&p.table) || !is_valid(&p.turned) || c.len() != q || q >= 0x4000_0000 {
+        return Err(Error::Shape);
+    }
+    if p.turned.rows != m || p.turned.cols != q {
+        return Err(Error::Shape);
+    }
+    let mut s = Sums {
+        likelihood: ZERO,
+        size: 0.0,
+        score: filled(q, ZERO)?,
+        information: filled(cells(q), ZERO)?,
+    };
+    let a = if p.scaled { last_of(&c) } else { 1.0 };
+    let unit = corner(&p.root);
+    let mut good = a > 0.0 || (p.scaled && p.one_sided);
+    if good {
+        add_all(&p, &p.table.data, &p.turned.data, m, q, &c, a, unit, &mut s);
+    }
+    if good && p.scaled && p.exact > 0.0 {
+        add_scale(&mut s, p.exact, a, unit);
+    }
+    let l = total(s.likelihood);
+    good = good && f64_abs(l) <= ml_real::LARGEST;
+    let information = unpack(&s.information, q)?;
+    Ok(
+        Point {
+            c: copied(&c)?,
+            likelihood: if good { l } else { NAN },
+            size: s.size,
+            score: same(&s.score)?,
+            information: information,
+        },
+    )
+}
+
+fn negate(x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = 0.0 - x[i];
+    }
+}
+
+/// The least squares fit of the bounds, with the scale of what is left of them.
+fn begin(p: &Problem) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let k = p.root.rows;
+    let mut t = filled(k, 0.0)?;
+    if p.scaled {
+        // The last column of the root gives what is left of the times, with the norm 1.
+        if k > 0 && t.len() == k {
+            t[k - 1] = f64_sqrt(p.whole);
+        }
+    } else {
+        // Minus the columns times c is what the offset is without the rest.
+        let mut w = copied(&p.offset)?;
+        weigh(&p, &mut w);
+        t = multiply_transposed(&p.turned, &w)?;
+        negate(&mut t);
+    }
+    multiply_vector(&p.root, &t)
+}
+
+fn multiply_at(x: &mut [f64], i: usize, w: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = x[i] * w;
+    }
+}
+
+fn is_double(o: Observation) -> bool {
+    match o.known {
+        Known::Between => true,
+        _ => false,
+    }
+}
+
+/// Multiply the number of each bound by its weight.
+fn weigh(p: &Problem, x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..p.observations.len() {
+        if i < p.first.len() {
+            let o = p.observations[i];
+            multiply_at(&mut x, p.first[i], o.weight);
+            if is_double(o) {
+                multiply_at(&mut x, p.first[i] +% 1, o.weight);
+            }
+        }
+    }
+}
+
+struct Step {
+    d: Vec<f64>,
+    /// The square of its length in standard errors.
+    square: f64,
+}
+
+fn totals(x: &[Pair]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..x.len() {
+        push(&mut out, total(x[j]))?;
+    }
+    Ok(out)
+}
+
+fn newton(p: &Problem, x: &Point) -> Result<Option<Step>, Error>
+    uses alloc
+{
+    let l = match factor(&x.information) {
+        Ok(l) => l,
+        Err(e) => {
+            return if e == Error::Memory { Err(e) } else { Ok(None) };
+        }
+    };
+    let s = totals(&x.score)?;
+    let u = multiply_transposed(&p.root, &s)?;
+    let y = solve(&l, &u)?;
+    let d = multiply_vector(&p.root, &y)?;
+    if y.len() != u.len() || !all_finite(&d) {
+        return Ok(None);
+    }
+    let square = dot(&u, &y);
+    Ok(Some(Step { d: d, square: square }))
+}
+
+fn moved(c: &[f64], t: f64, d: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..c.len() {
+        push(&mut out, if j < d.len() { c[j] + t * d[j] } else { c[j] })?;
+    }
+    Ok(out)
+}
+
+/// Take the step, halved until the likelihood does not fall. Returns the number of halvings, 60
+/// when no part of the step helped.
+fn advance(p: &Problem, x: &mut Path, d: &[f64]) -> Result<usize, Error>
+    uses alloc
+{
+    let least = x.point.likelihood - ROUNDING * x.point.size;
+    let mut t = 1.0;
+    for h in 0..60usize {
+        let c = moved(&x.point.c, t, &d)?;
+        let y = at(&p, &c)?;
+        if y.likelihood >= least {
+            x.point = y;
+            return Ok(h);
+        }
+        t = 0.5 * t;
+    }
+    Ok(60)
+}
+
+fn is_marked(marks: &[bool], i: usize) -> bool {
+    i < marks.len() && marks[i]
+}
+
+/// The observations of which no bound is moved.
+fn unmoved(p: &Problem, still: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut marks = filled(p.table.rows, false)?;
+    for k in 0..still.len() {
+        if still[k] < marks.len() {
+            marks[still[k]] = true;
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..p.observations.len() {
+        if i < p.first.len() && is_marked(&marks, p.first[i]) {
+            if !is_double(p.observations[i]) || is_marked(&marks, p.first[i] +% 1) {
+                push(&mut out, i)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the likelihood rises for ever near the step. Every step is tested: the tail of the normal
+/// distribution is so thin that a place far out in it moves by little.
+fn is_endless(p: &Problem, step: &[f64], moves: &[f64], x: &mut Path) -> Result<bool, Error>
+    uses alloc
+{
+    match find(&p.table, &p.sides, &step, &moves)? {
+        Some(f) => {
+            let mut g = copied(&f.direction)?;
+            let n = g.len();
+            if p.scaled && n > 0 {
+                let far = multiply_vector(&p.table, &g)?;
+                let most = largest_abs(&far);
+                // The last column has at least the spread 1 / unit in it.
+                let part = f64_abs(g[n - 1]) / f64_abs(corner(&p.root));
+                if part > 9.313225746154785e-10 * most {
+                    // Exact times have the part `ln a` of the likelihood, which falls without end as
+                    // the last coordinate goes to 0.
+                    let falls = g[n - 1] < 0.0;
+                    return if falls && p.exact > 0.0 { Ok(false) } else { Err(Error::Domain) };
+                }
+                g[n - 1] = 0.0;
+            }
+            x.direction = g;
+            x.still = unmoved(&p, &f.still)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn plus(a: usize, b: usize) -> usize {
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+/// One iteration. Returns whether the path goes on.
+fn iterate(p: &Problem, tolerance: f64, x: &mut Path) -> Result<bool, Error>
+    uses alloc
+{
+    let step = match newton(&p, &x.point)? {
+        Some(s) => s,
+        None => {
+            return Ok(false);
+        }
+    };
+    let moves = multiply_vector(&p.table, &step.d)?;
+    let endless = is_endless(&p, &step.d, &moves, &mut x)?;
+    if endless {
+        return Ok(false);
+    }
+    let short = step.square <= tolerance * tolerance && largest_abs(&moves) <= 0.015625;
+    let h = advance(&p, &mut x, &step.d)?;
+    x.iterations = plus(x.iterations, 1);
+    if h >= 60 {
+        x.converged = short;
+        return Ok(false);
+    }
+    x.halvings = plus(x.halvings, h);
+    x.converged = short && h == 0;
+    Ok(!x.converged)
+}
+
+pub fn climb(p: &Problem, tolerance: f64, limit: usize) -> Result<Path, Error> {
+    let c = begin(&p)?;
+    let first = at(&p, &c)?;
+    let mut x = Path {
+        point: first,
+        iterations: 0,
+        halvings: 0,
+        converged: false,
+        direction: vec_new(),
+        still: vec_new(),
+    };
+    if p.table.cols == 0 {
+        x.converged = true;
+        return Ok(x);
+    }
+    for _step in 0..limit {
+        let more = iterate(&p, tolerance, &mut x)?;
+        if !more {
+            break;
+        }
+    }
+    if p.scaled && !(last_of(&x.point.c) > 0.0) {
+        return Err(Error::Domain);
+    }
+    Ok(x)
+}
+
+pub fn inverse_root(p: &Problem, x: &Point) -> Result<Matrix, Error> {
+    let k = x.information.rows;
+    match factor(&x.information) {
+        Ok(l) => {
+            let ones = ml_matrix::identity(k)?;
+            let back = Triangle { lower: true, transposed: true, unit: false };
+            let t = solve_many(&l, back, &ones)?;
+            multiply(&p.root, &t)
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { ml_matrix::constant(k, k, NAN) },
+    }
+}

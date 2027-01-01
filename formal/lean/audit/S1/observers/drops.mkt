@@ -1,0 +1,238 @@
+// Compare the validator's treatment of nested owning places with the field
+// model. Bits 0, 1 and 2 of a plan select pair.left, pair.right and tail.
+//   drops
+// One line for each plan goes to standard output: 1,024 owner plans, then 80
+// plans for a linear wrapper. A refusal with codes other than the expected
+// ones ends the program with an error.
+use core_types::put;
+use core_types::put_number;
+
+fn number(n: usize, out: &mut Vec<u8>) uses alloc { put_number(n as u64,&mut out); }
+fn bit(mask: usize, i: usize) -> bool { let one = [1usize, 2usize, 4usize]; mask & one[i] != 0 }
+
+// Whether the validator accepts the program. `codes` gets 1 if E0904 was
+// reported, 2 if E0923 was and 4 for any other code.
+fn verdict(s: &wire::Layout, ty: wire::Type, text: &[u8], codes: &mut u64) -> Option<bool> uses alloc {
+    let mut a = val_asm::parse(&text)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let p = image::decode(&s,ty,&a.out)?;
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PARTIAL);
+    codes = 0;
+    let mut at = 0usize;
+    while at < v.diags.len() {
+        let code = v.diags[at];
+        let mut one = 4u64;
+        if code == 904 { one = 1; }
+        if code == 923 { one = 2; }
+        codes = codes | one;
+        at += 5;
+    }
+    Some(v.diags.len() == 0)
+}
+
+fn place(i: usize, out: &mut Vec<u8>) uses alloc {
+    if i == 0 { put(&mut out,b"(x .0 .0)"); }
+    else if i == 1 { put(&mut out,b"(x .0 .1)"); }
+    else { put(&mut out,b"(x .1)"); }
+}
+fn name(i: usize, out: &mut Vec<u8>) uses alloc {
+    if i == 0 { put(&mut out,b"left"); }
+    else if i == 1 { put(&mut out,b"right"); }
+    else { put(&mut out,b"tail"); }
+}
+fn drops(mask: usize, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..3 {
+        if !bit(mask,i) { continue; }
+        put(&mut out,b"(drop ");
+        place(i,&mut out);
+        put(&mut out,b")");
+    }
+}
+
+// Whether slot i gets a value of its own at the end. Normalisation folds two
+// definite child holes into one parent.
+fn restored(after: usize, i: usize) -> bool { bit(after,i) && !(i < 2 && after & 3 == 3) }
+
+fn owner(refill: bool, yes: usize, no: usize, after: usize) -> Vec<u8> uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    put(&mut t,b"(package drop_matrix)(struct main::Pair (left (Vec u8)) (right (Vec u8)))");
+    put(&mut t,b"(struct main::Outer (pair main::Pair) (tail (Vec u8))");
+    // A projected assignment needs a live root, even when all three owned
+    // leaves have already been dropped.
+    if refill { put(&mut t,b" (tag bool)"); }
+    put(&mut t,b")(fn main::check ((x ");
+    if refill { put(&mut t,b"&mut "); }
+    put(&mut t,b"main::Outer) (split bool)");
+    if refill {
+        if after & 3 == 3 { put(&mut t,b" (pair main::Pair)"); }
+        for i in 0usize..3 {
+            if !restored(after,i) { continue; }
+            put(&mut t,b" (");
+            name(i,&mut t);
+            put(&mut t,b" (Vec u8))");
+        }
+    }
+    put(&mut t,b") () (do (if split (");
+    drops(yes,&mut t);
+    put(&mut t,b") (");
+    drops(no,&mut t);
+    put(&mut t,b"))");
+    if refill {
+        if after & 3 == 3 { put(&mut t,b"(store (x .0) (move pair))"); }
+        for i in 0usize..3 {
+            if !restored(after,i) { continue; }
+            put(&mut t,b"(store ");
+            place(i,&mut t);
+            put(&mut t,b" (move ");
+            name(i,&mut t);
+            put(&mut t,b"))");
+        }
+    } else { drops(after,&mut t); }
+    put(&mut t,b"(return)))");
+    t
+}
+
+fn unexpected(what: &[u8], xs: &[usize], codes: u64) uses alloc,io {
+    let mut t: Vec<u8> = vec_new();
+    put(&mut t,b"drops: unexpected diagnostic for ");
+    put(&mut t,&what);
+    for i in 0usize..xs.len() { put(&mut t,b" "); number(xs[i],&mut t); }
+    put(&mut t,b", codes ");
+    put_number(codes,&mut t);
+    put(&mut t,b"\n");
+    eprint_bytes(&t);
+}
+
+fn owner_rows(s: &wire::Layout, ty: wire::Type) -> Option<()> uses alloc,io {
+    for plan in 0usize..1024 {
+        let refill = plan >= 512;
+        let yes = (plan >> 6) & 7;
+        let no = (plan >> 3) & 7;
+        let after = plan & 7;
+        let text = owner(refill,yes,no,after);
+        let mut codes = 0u64;
+        let accepted = verdict(&s,ty,&text,&mut codes)?;
+        let projected = refill && (yes & 3 == 3 || no & 3 == 3) && (after & 3 == 1 || after & 3 == 2);
+        if !accepted && (codes < 2 || codes > 3 || (codes == 3) != projected) {
+            let xs = [yes, no, after];
+            if refill { unexpected(b"true",&xs,codes); } else { unexpected(b"false",&xs,codes); }
+            return None;
+        }
+        let mut t: Vec<u8> = vec_new();
+        if refill { put(&mut t,b"true "); } else { put(&mut t,b"false "); }
+        number(yes,&mut t);
+        put(&mut t,b" ");
+        number(no,&mut t);
+        put(&mut t,b" ");
+        number(after,&mut t);
+        if accepted { put(&mut t,b" true\n"); } else { put(&mut t,b" false\n"); }
+        print_bytes(&t);
+    }
+    Some(())
+}
+
+fn field(shape: usize, out: &mut Vec<u8>) uses alloc {
+    if shape < 3 { put(&mut out,b"(x .0)"); } else { put(&mut out,b"(x .0 .0)"); }
+}
+fn arm(shape: usize, action: usize, k: usize, out: &mut Vec<u8>) uses alloc {
+    if action == 1 { put(&mut out,b"(drop "); field(shape,&mut out); put(&mut out,b")"); }
+    if action == 2 {
+        put(&mut out,b"(let t");
+        number(k,&mut out);
+        put(&mut out,b" (unpack (move x)))(drop t");
+        number(k,&mut out);
+        put(&mut out,b")");
+    }
+    if action == 3 { put(&mut out,b"(drop x)"); }
+}
+
+// Shapes 0 and 5 consume an owned input. Shapes 1..4 restore a mutable
+// borrow. A sibling tag keeps the enclosing root available.
+fn wrapper(shape: usize, yes: usize, no: usize, last: usize) -> Vec<u8> uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    let forward = shape == 5 && last == 1;
+    put(&mut t,b"(package linear_matrix)(struct main::Ticket linear (bytes (Vec u8))");
+    if shape == 2 { put(&mut t,b" (tag bool)"); }
+    put(&mut t,b")");
+    if shape >= 3 {
+        put(&mut t,b"(struct main::Envelope (ticket main::Ticket)");
+        if shape == 4 { put(&mut t,b" (tag bool)"); }
+        put(&mut t,b")");
+    }
+    put(&mut t,b"(fn main::check ((x ");
+    if shape != 0 && shape != 5 { put(&mut t,b"&mut "); }
+    if shape < 3 { put(&mut t,b"main::Ticket"); } else { put(&mut t,b"main::Envelope"); }
+    put(&mut t,b") (split bool)");
+    let fresh = !forward && last != 0;
+    if fresh {
+        put(&mut t,b" (fresh ");
+        if last == 1 { put(&mut t,b"(Vec u8)"); }
+        else if last == 2 && shape >= 3 { put(&mut t,b"main::Envelope"); }
+        else { put(&mut t,b"main::Ticket"); }
+        put(&mut t,b")");
+    }
+    put(&mut t,b") ");
+    if forward { put(&mut t,b"main::Envelope"); } else { put(&mut t,b"()"); }
+    if yes == 2 { put(&mut t,b" (temp t0 (Vec u8))"); }
+    if no == 2 { put(&mut t,b" (temp t1 (Vec u8))"); }
+    put(&mut t,b" (do (if split (");
+    arm(shape,yes,0,&mut t);
+    put(&mut t,b") (");
+    arm(shape,no,1,&mut t);
+    put(&mut t,b"))");
+    if fresh {
+        put(&mut t,b"(store ");
+        if last == 1 { field(shape,&mut t); }
+        else if last == 2 { put(&mut t,b"x"); }
+        else { put(&mut t,b"(x .0)"); }
+        put(&mut t,b" (move fresh))");
+    }
+    if forward { put(&mut t,b"(return (move x))))"); } else { put(&mut t,b"(return)))"); }
+    t
+}
+
+fn wrapper_rows(s: &wire::Layout, ty: wire::Type, shape: usize, arms: usize, ends: usize) -> Option<()> uses alloc,io {
+    for yes in 0usize..arms { for no in 0usize..arms { for last in 0usize..ends {
+        let text = wrapper(shape,yes,no,last);
+        let mut codes = 0u64;
+        let accepted = verdict(&s,ty,&text,&mut codes)?;
+        let forward = shape == 5 && last == 1;
+        let unavailable = (yes == 1 || no == 1)
+            && ((last == 1 && (shape == 1 || shape >= 3)) || (shape == 3 && last == 3));
+        if !accepted && (codes > 3 || (codes & 1 == 1) != unavailable || (codes & 2 == 2) == forward) {
+            let xs = [shape, yes, no, last];
+            unexpected(b"linear",&xs,codes);
+            return None;
+        }
+        let mut t: Vec<u8> = vec_new();
+        put(&mut t,b"linear ");
+        number(shape,&mut t);
+        put(&mut t,b" ");
+        number(yes,&mut t);
+        put(&mut t,b" ");
+        number(no,&mut t);
+        put(&mut t,b" ");
+        number(last,&mut t);
+        if accepted { put(&mut t,b" true\n"); } else { put(&mut t,b" false\n"); }
+        print_bytes(&t);
+    } } }
+    Some(())
+}
+
+fn observe() -> Option<()> uses alloc,env,io {
+    let mut one = [0u8;1];
+    if os_arg(1,&mut one) != -2 { return None; }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let _a = owner_rows(&s,ty)?;
+    let ends = [1usize, 3usize, 3usize, 4usize, 4usize, 2usize];
+    for shape in 0usize..6 {
+        let arms = if shape == 0 { 4usize } else { 2usize };
+        let _b = wrapper_rows(&s,ty,shape,arms,ends[shape])?;
+    }
+    Some(())
+}
+fn main() -> u8 uses alloc,env,io {
+    match observe() { Some(_) => 0, None => { eprint_bytes(b"drops: wrong arguments, or a plan is not as it has to be\n"); 1 }, }
+}

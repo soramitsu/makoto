@@ -1,0 +1,183 @@
+// Results that own their rows: a vector of bytes or of arrays of one to
+// eight bytes, or such a vector behind an allocation error.
+//
+// Interface
+//   read(p, ty)       the kind of a result type. Width 0 for another type
+//   ty(r)             the type in source text, without the allocation error
+//   failure(r)        what a function returns when it has no memory
+//   success(r, name)  what it returns with the rows in this variable
+//   row(r, items)     one row from the texts of its bytes
+//   append(gate, feature, row, output, failure, prefix, reserved)
+//                     the statements that add the copies of a row. A gate
+//                     has the four words of length/gate. With a number in
+//                     `reserved` the space is there already
+//
+// The texts have the bytes that the size of a trial counts, so they keep
+// their line breaks and spaces until lstr_body puts them in order.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+pub const WIDTH: usize = 8;
+
+#[derive(Copy)]
+pub struct Rows { pub width: usize, pub array: bool, pub fallible: bool }
+
+fn none() -> Rows { Rows { width: 0, array: false, fallible: false } }
+
+fn named(p: &Image, name: u64, module: &[u8], word: &[u8]) -> bool {
+    image::is_text(&p,get(&p,name,core_ids::QNAME_MODULE),&module)
+        && image::is_text(&p,get(&p,name,core_ids::QNAME_NAME),&word)
+}
+
+// The value type of `Result<_, AllocError>`, zero for another enumeration.
+fn allocated(p: &Image, ty: u64) -> u64 {
+    let def = core_types::type_def(&p,payload(&p,ty));
+    if tag(&p,def) != core_ids::TYPEDEF_ENUM { return 0; }
+    let body = payload(&p,def);
+    let variants = get(&p,body,core_ids::ENUMDEF_VARIANTS);
+    if get(&p,body,core_ids::ENUMDEF_ORIGIN) != core_ids::TYPEORIGIN_INSTANCE+1 || len(&p,variants) != 2
+        || !image::is_text(&p,item(&p,variants,0),b"Ok") || !image::is_text(&p,item(&p,variants,1),b"Err")
+        || !image::is_text(&p,get(&p,get(&p,body,core_ids::ENUMDEF_NAME),core_ids::QNAME_MODULE),b"prelude") { return 0; }
+    let values = core_types::payload_list(&p,body,0);
+    let faults = core_types::payload_list(&p,body,1);
+    if values == 0 || faults == 0 || len(&p,values) != 1 || len(&p,faults) != 1 { return 0; }
+    let fault = item(&p,faults,0);
+    if tag(&p,fault) != core_ids::TY_STRUCT { return 0; }
+    let record = core_types::type_def(&p,payload(&p,fault));
+    if tag(&p,record) != core_ids::TYPEDEF_STRUCT { return 0; }
+    let fields = payload(&p,record);
+    if !named(&p,get(&p,fields,core_ids::STRUCTDEF_NAME),b"prelude",b"AllocError")
+        || len(&p,get(&p,fields,core_ids::STRUCTDEF_FIELDS)) != 0 { return 0; }
+    item(&p,values,0)
+}
+
+pub fn read(p: &Image, ty: u64) -> Rows {
+    let mut rows = none();
+    let mut inner = ty;
+    if tag(&p,ty) == core_ids::TY_ENUM {
+        inner = allocated(&p,ty);
+        if inner == 0 { return none(); }
+        rows.fallible = true;
+    }
+    if tag(&p,inner) != core_ids::TY_VEC { return none(); }
+    let row = core_types::ty_child(&p,inner);
+    if core_types::is_int(&p,row,core_ids::INTTY_U8) { rows.width = 1; return rows; }
+    if tag(&p,row) != core_ids::TY_ARRAY || !core_types::is_int(&p,core_types::ty_child(&p,row),core_ids::INTTY_U8) { return none(); }
+    let width = core_types::ty_ordinal(&p,row);
+    if width == 0 || width > WIDTH as u64 { return none(); }
+    rows.width = width as usize;
+    rows.array = true;
+    rows
+}
+
+pub fn ty(r: Rows) -> Vec<u8> uses alloc {
+    if !r.array { return copy(b"Vec<u8>"); }
+    let mut width: Vec<u8> = vec_new();
+    number(&mut width,r.width as u64);
+    fill(b"Vec<[u8; {}]>",&width,b"",b"")
+}
+
+pub fn failure(r: Rows) -> Vec<u8> uses alloc {
+    if r.fallible { return copy(b"Err(AllocError)"); }
+    copy(b"vec_new()")
+}
+
+pub fn success(r: Rows, name: &[u8]) -> Vec<u8> uses alloc {
+    if r.fallible { return fill(b"Ok({})",&name,b"",b""); }
+    copy(&name)
+}
+
+pub fn joined(items: &List, between: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&items) {
+        if i > 0 { put(&mut out,&between); }
+        let one = entry(&items,i);
+        put(&mut out,&one);
+    }
+    out
+}
+
+pub fn row(r: Rows, items: &List) -> Vec<u8> uses alloc {
+    assert cert_text::entries(&items) == r.width;
+    if !r.array { return entry(&items,0); }
+    let all = joined(&items,b", ");
+    fill(b"[{}]",&all,b"",b"")
+}
+
+// Twenty spaces stand before the test of a new reservation.
+fn pushes(count: u64, row: &[u8], output: &[u8], failure: &[u8], prefix: &[u8], reserved: &[u8]) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    for i in 0u64..count {
+        if reserved.len() > 0 {
+            let test = fill(b"if {}.len() >= {} {return {};}\n",&output,&reserved,&failure);
+            put(&mut code,&test);
+        } else {
+            let mut space = fill(b"{}space",&prefix,b"",b"");
+            number(&mut space,i);
+            let more = fill(b"let {} = vec_try_reserve(&mut {},1);\n",&space,&output,b"");
+            let test = fill(b"                    if !{} {return {};}\n",&space,&failure,b"");
+            put(&mut code,&more);
+            put(&mut code,&test);
+        }
+        let one = fill(b"vec_push(&mut {},{});\n",&output,&row,b"");
+        put(&mut code,&one);
+    }
+    code
+}
+
+/// Each reservation stands right before its push. A few copies without a
+/// loop keep the generated helper in the form that both engines run without
+/// using the machine stack.
+pub fn append(gate: &[u64], feature: &[u8], row: &[u8], output: &[u8], failure: &[u8], prefix: &[u8], reserved: &[u8]) -> Vec<u8> uses alloc {
+    assert gate.len() == 4;
+    let below = pushes(gate[2],&row,&output,&failure,&prefix,&reserved);
+    if gate[2] == gate[3] { return below; }
+    let above = pushes(gate[3],&row,&output,&failure,&prefix,&reserved);
+    let mut cut: Vec<u8> = vec_new();
+    cert_text::signed(&mut cut,gate[1] as% i64);
+    if below.len() == 0 { return fill(b"if {} >= {} { {} }",&feature,&cut,&above); }
+    let mut out = fill(b"if {} < {} { {} }",&feature,&cut,&below);
+    if above.len() > 0 {
+        let other = fill(b" else { {} }",&above,b"",b"");
+        put(&mut out,&other);
+    }
+    out
+}
+
+#[test]
+fn a_gate_repeats_a_row_on_one_side() uses alloc {
+    let bytes = Rows { width: 1, array: false, fallible: false };
+    let name = ty(bytes);
+    assert std::bytes::equal(&name,b"Vec<u8>");
+    let pairs = Rows { width: 2, array: true, fallible: true };
+    let mut items = cert_text::list();
+    cert_text::push(&mut items,b"a");
+    cert_text::push(&mut items,b"{}");
+    let one = row(pairs,&items);
+    assert std::bytes::equal(&one,b"[a, {}]");
+    let fails = failure(pairs);
+    let gives = success(pairs,b"x");
+    assert std::bytes::equal(&fails,b"Err(AllocError)") && std::bytes::equal(&gives,b"Ok(x)");
+    let gate = [0u64,0-%3,0,1];
+    let text = append(&gate,b"f",&one,b"out",b"u64::MAX",b"p",b"");
+    assert std::bytes::equal(&text,b"if f >= -3 { let pspace0 = vec_try_reserve(&mut out,1);\n                    if !pspace0 {return u64::MAX;}\nvec_push(&mut out,[a, {}]);\n }");
+    let both = [0u64,7,1,2];
+    let more = append(&both,b"f",b"r",b"o",b"e",b"p",b"9");
+    assert std::bytes::equal(&more,b"if f < 7 { if o.len() >= 9 {return e;}\nvec_push(&mut o,r);\n } else { if o.len() >= 9 {return e;}\nvec_push(&mut o,r);\nif o.len() >= 9 {return e;}\nvec_push(&mut o,r);\n }");
+    let same = [0u64,7,1,1];
+    let once = append(&same,b"f",b"r",b"o",b"e",b"p",b"9");
+    assert std::bytes::equal(&once,b"if o.len() >= 9 {return e;}\nvec_push(&mut o,r);\n");
+    let never = [0u64,7,0,0];
+    let nothing = append(&never,b"f",b"r",b"o",b"e",b"p",b"");
+    assert nothing.len() == 0;
+}

@@ -1,54 +1,104 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
-use std::byte_writer::put_json;
+use std::byte_writer::length;
 use std::byte_writer::finish;
-use std::json_object::index;
 use std::json_object::unique_names;
 use std::json::end;
-use std::json_value::array_offsets;
 use std::json_value::string;
+use std::json_string::decode;
 use std::json_string::encode;
 use std::json_string::encode_ascii;
 use std::json_text::compact;
 
-fn render(out: &mut Writer, d: &[u8], pos: usize, fuel: usize, ascii: bool) -> Option<()>
+fn quoted(text: &[u8], ascii: bool) -> Option<Vec<u8>> uses alloc {
+    if ascii { return encode_ascii(&text); }
+    encode(&text)
+}
+
+// Write the members in document order to a buffer of their own, then
+// copy them in key order. Return the offset after the value, so that a
+// parent need not scan its children again.
+fn render(out: &mut Writer, d: &[u8], pos: usize, fuel: usize, ascii: bool) -> Option<usize>
     uses alloc
     decreases fuel
 {
     if fuel == 0 || pos >= d.len() { return None; }
-    if d[pos] == 123 {
-        let t = index(&d,pos)?;
-        put(&mut out,b"{");
-        for i in 0usize..t.keys.len() {
-            if i >= t.keys.len() { return None; }
-            let a = t.keys[i].start;
-            let b = t.keys[i].end;
-            if a > b || b > t.names.len() { return None; }
-            let key = if ascii { encode_ascii(&t.names[a..b])? } else { encode(&t.names[a..b])? };
-            if i > 0 { put(&mut out,b","); }
-            put(&mut out,&key);
-            put(&mut out,b":");
-            render(&mut out,&d,t.keys[i].value,fuel-1,ascii)?;
-        }
-        put(&mut out,b"}");
-    } else if d[pos] == 91 {
-        let rows = array_offsets(&d,pos)?;
-        put(&mut out,b"[");
-        for i in 0usize..rows.len() {
-            if i >= rows.len() { return None; }
-            if i > 0 { put(&mut out,b","); }
-            render(&mut out,&d,rows[i],fuel-1,ascii)?;
-        }
-        put(&mut out,b"]");
-    } else if d[pos] == 34 {
-        let text = string(&d,pos)?;
-        let encoded = if ascii { encode_ascii(&text)? } else { encode(&text)? };
-        put(&mut out,&encoded);
-    } else {
-        put_json(&mut out,&d,pos)?;
+    let open = d[pos];
+    if open != 91 && open != 123 {
+        let stop = end(&d,pos);
+        if stop <= pos || stop > d.len() { return None; }
+        if open == 34 {
+            let text = decode(&d[pos..stop])?;
+            let encoded = quoted(&text,ascii)?;
+            put(&mut out,&encoded);
+        } else { put(&mut out,&d[pos..stop]); }
+        return Some(stop);
     }
-    Some(())
+    if open == 91 {
+        put(&mut out,b"[");
+        let mut at = pos+1;
+        while at < d.len()
+            decreases d.len()-at
+        {
+            if at == pos+1 && d[at] == 93 { put(&mut out,b"]"); return Some(at+1); }
+            let next = render(&mut out,&d,at,fuel-1,ascii)?;
+            if next <= at || next >= d.len() { return None; }
+            if d[next] == 93 { put(&mut out,b"]"); return Some(next+1); }
+            if d[next] != 44 { return None; }
+            put(&mut out,b",");
+            at = next+1;
+        }
+        return None;
+    }
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    let mut spans: Vec<[usize;2]> = vec_new();
+    let mut members = writer();
+    let mut closed = false;
+    let mut at = pos+1;
+    while at < d.len()
+        decreases d.len()-at
+    {
+        if at == pos+1 && d[at] == 125 { put(&mut out,b"{}"); return Some(at+1); }
+        let colon = end(&d,at);
+        if colon <= at || colon >= d.len() || d[colon] != 58 { return None; }
+        let key = decode(&d[at..colon])?;
+        let token = quoted(&key,ascii)?;
+        let from = names.len();
+        let space = vec_try_reserve(&mut names,key.len());
+        if !space { return None; }
+        vec_extend_from_slice(&mut names,&key);
+        let first = length(&members)?;
+        put(&mut members,&token);
+        put(&mut members,b":");
+        let next = render(&mut members,&d,colon+1,fuel-1,ascii)?;
+        let last = length(&members)?;
+        let ready = vec_try_reserve(&mut keys,1);
+        let room = vec_try_reserve(&mut spans,1);
+        if !ready || !room { return None; }
+        vec_push(&mut keys,Key { start:from,end:names.len(),value:spans.len() });
+        vec_push(&mut spans,[first,last]);
+        if next <= at || next >= d.len() { return None; }
+        at = next+1;
+        if d[next] == 125 { closed = true; break; }
+        if d[next] != 44 { return None; }
+    }
+    if !closed { return None; }
+    let sorted = sort_unique(&names,&mut keys);
+    if !sorted { return None; }
+    let text = finish(members)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || keys[i].value >= spans.len() { return None; }
+        let span = spans[keys[i].value];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        if i == 0 { put(&mut out,b"{"); } else { put(&mut out,b","); }
+        put(&mut out,&text[span[0]..span[1]]);
+    }
+    put(&mut out,b"}");
+    Some(at)
 }
 
 pub fn sorted_ascii(data: &[u8]) -> Option<Vec<u8>> {

@@ -9,7 +9,7 @@ usage() {
 usage: bash nested_loans.sh [--regions | --program] [--release] [--jobs N] [--kamotsu PATH]
 --regions      Audit multi-root array and vector loans
 --program      Include the whole-program bridge
---release      Build the Rust observer in release mode
+--release      Optimize the observer
 --jobs N       Maximum concurrent Lean and leanchecker pairs
 --kamotsu PATH Verify coverage, native releases, locked rebuilds and refusals
 HELP

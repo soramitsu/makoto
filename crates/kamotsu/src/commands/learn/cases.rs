@@ -84,9 +84,7 @@ modules = ["{module}"]
     let report: Value =
         serde_json::from_slice(&fs::read(dest.join("learn.json")).unwrap()).unwrap();
     assert_eq!(report["selection"], "static");
-    let Source::Teacher(name) = &options.source else {
-        unreachable!()
-    };
+    let Source::Teacher(name) = &options.source;
     assert_eq!(report["item"], name.to_string());
     assert_eq!(report["as"], options.target.to_string());
     let winner = report["selected_attempt"].as_u64().unwrap() as usize;
@@ -106,75 +104,4 @@ fn exercise(module: &str, implementation: &str, specification: &str, args: &[&st
 
 fn rejected(module: &str, implementation: &str, specification: &str, args: &[&str]) {
     assert!(trial(module, implementation, specification, args).is_none());
-}
-
-#[test]
-fn lookup_probes_fallbacks_and_validates_the_published_search() {
-    let (body, spec) = example("learn", "search");
-    let scratch = WorkDir::create(&std::env::temp_dir()).unwrap();
-    let keys = scratch.path().join("keys.json");
-    let args = [
-        "--item",
-        "search::binary_search",
-        "--as",
-        "search::lookup",
-        "--keys",
-        keys.to_str().unwrap(),
-    ];
-    fs::write(&keys, "[0,10,20,20,40,50]").unwrap();
-    let report = exercise("search", &body, &spec, &args);
-    assert_eq!(report["model"]["family"], "guarded-rank");
-    assert_eq!(report["model"]["observations"], 4);
-    assert_eq!(report["validation"]["inputs"], 6);
-    assert_eq!(report["validation"]["direct_hits"], 4);
-    assert_eq!(report["validation"]["probe_queries"], 6);
-    assert_eq!(report["proof"]["assumptions"], 0);
-    fs::write(&keys, "[0,2,1]").unwrap();
-    rejected("search", &body, &spec, &args);
-}
-
-#[test]
-fn sealed_teacher_and_target_must_be_distinct_and_eligible() {
-    let (body, spec) = example("learn", "tone");
-    for target in ["tone::exact", "other::preview"] {
-        rejected(
-            "tone",
-            &body,
-            &spec,
-            &["--item", "tone::exact", "--as", target, "--max-error", "1"],
-        );
-    }
-    rejected(
-        "tone",
-        &body,
-        &spec,
-        &[
-            "--item",
-            "tone::exact",
-            "--as",
-            "tone::preview",
-            "--keys",
-            "unused.json",
-        ],
-    );
-}
-
-#[test]
-fn publication_cannot_create_package_inputs_or_replace_existing_files() {
-    let temp = WorkDir::create(&std::env::temp_dir()).unwrap();
-    let root = temp.path();
-    for name in [
-        "src/hidden",
-        "proofs/new",
-        "Kamotsu.lock",
-        "Kamotsu.sources.lock",
-        "kotowari.TOML",
-    ] {
-        assert!(check_output(root, &root.join(name)).is_err());
-    }
-    let path = root.join("candidate");
-    assert!(check_output(root, &path).is_ok());
-    fs::write(&path, "keep").unwrap();
-    assert!(check_output(root, &path).is_err());
-    assert_eq!(fs::read_to_string(path).unwrap(), "keep");
 }

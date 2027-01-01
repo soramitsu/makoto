@@ -1,8 +1,11 @@
-"""Compare the pinned TOML reader with the offline Rust reference on 2,016 queries."""
+"""Compare the pinned TOML reader with recorded answers to 2,016 queries."""
 import argparse
+from collections import Counter
+import hashlib
 import os
 from pathlib import Path
 import runpy
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -11,6 +14,16 @@ if __package__:
     from . import check
 else:
     import check
+
+HERE = Path(__file__).resolve().parent
+# One row for each query from tomllib in Python 3.15.3, which reads TOML 1.1.
+# It is not the reference of the original runs. That was the Rust crate toml
+# 1.1.8+spec-1.1.0 with toml_parser 1.1.7, which only Cargo can build. Three rows
+# follow the corpus instead of tomllib, which accepts the two integers beyond 64
+# bits and refuses the "dotted grandchild under explicit array row". Never take
+# a row from the reader.
+RECORDED = HERE / "vectors.txt"
+RECORDED_SHA256 = "bea8c2e2d563524800da3240f37e935ffdd1ea52bcc0b8e37165270a3d77df4d"
 
 
 def build_cases():
@@ -124,7 +137,19 @@ def deep_cases():
             yield f"x=[{{{full}=1}},{{{full}=2}}]".encode(), b"ok([()()])"
 
 
+# The crate reads at most 80 components of a key (LIMIT in src/de/parser/mod.rs).
+# Its answers to the path boundary queries stay beside the recorded ones.
+CRATE_COMPONENTS = 80
+CRATE_PATHS = {
+    (b"ok([()])", b"ok([()])"): 48,
+    (b"refused", b"refused"): 298,
+    (b"ok([()])", b"refused"): 74,
+    (b"refused", b"ok([()])"): 36,
+}
+
+
 def path_boundaries():
+    """Yield each query with the answers of the reader, of tomllib and of the Rust crate."""
     # Count dots and decoded UTF-8 bytes. Escapes in the source spelling
     # must not consume additional space in the reader's path buffer.
     for depth in (3, 79, 80, 81, 127, 128, 255, 256, 257):
@@ -144,10 +169,11 @@ def path_boundaries():
                                     (f",{stem}{canonical}=2", False),
                                     (f",{stem[:-1]}=2", False)):
                     doc = ("x=[{" + stem + spelling + "=1" + tail + "}]").encode()
-                    # The pinned Rust driver has a different nesting limit.
+                    # tomllib limits neither the width nor the components.
                     native = b"ok([()])" if valid and width <= 512 else b"refused"
-                    rust = b"ok([()])" if valid and depth <= 80 else b"refused"
-                    yield "path boundary", doc, b"x", native, rust
+                    recorded = b"ok([()])" if valid else b"refused"
+                    crate = b"ok([()])" if valid and depth <= CRATE_COMPONENTS else b"refused"
+                    yield "path boundary", doc, b"x", native, recorded, crate
 
 
 def queries(driver):
@@ -161,26 +187,27 @@ def queries(driver):
         yield group, doc, path, outcome, None
     for doc, expected in deep_cases():
         yield "deep inline", doc, b"x", None, expected
-    yield from path_boundaries()
+    for row in path_boundaries():
+        yield row[:5]
 
 
-def compare(driver, rust, native):
+def compare(driver, native):
     vectors = list(queries(driver))
     if len(vectors) != 2016 or len({(d, p) for _, d, p, _, _ in vectors}) != len(vectors):
         raise ValueError("Unexpected TOML corpus size or repeated query")
+    data = RECORDED.read_bytes()
+    if hashlib.sha256(data).hexdigest() != RECORDED_SHA256:
+        raise ValueError("Changed recorded answers")
+    reference = data.splitlines()
     payload = b"".join(struct.pack("<BH", len(p), len(d)) + p + d for _, d, p, _, _ in vectors)
-    def run(binary):
-        return subprocess.run([binary], input=payload, check=True, stdout=subprocess.PIPE).stdout.splitlines()
-
-    reference = run(rust)
-    actual = run(native)
+    actual = subprocess.run([native], input=payload, check=True, stdout=subprocess.PIPE).stdout.splitlines()
     independent = boundaries = 0
     for row, ref, got in zip(vectors, reference, actual, strict=True):
         name, doc, path, override, verdict = row
         if isinstance(verdict, str) and (ref == b"refused") != (verdict == "malformed"):
-            raise AssertionError(f"Rust changed its syntax verdict on {name}")
+            raise AssertionError(f"The recorded answer contradicts the syntax verdict on {name}")
         if isinstance(verdict, bytes) and ref != verdict:
-            raise AssertionError(f"Rust returned {ref!r} for {doc!r}, expected {verdict!r}")
+            raise AssertionError(f"Recorded {ref!r} for {doc!r}, expected {verdict!r}")
         expected = ref if override is None else override
         if name == "path boundary":
             boundaries += 1
@@ -188,29 +215,43 @@ def compare(driver, rust, native):
             independent += 1
         if got != expected:
             raise AssertionError(f"{name}, {path!r} in {doc[:256]!r}, expected {expected!r}, got {got!r}")
+    paths = [got for row, got in zip(vectors, actual) if row[0] == "path boundary"]
+    if Counter(zip(paths, (row[5] for row in path_boundaries()), strict=True)) != CRATE_PATHS:
+        raise AssertionError("Changed differences from the path limits of the Rust crate")
     if (independent, boundaries) != (157, 456):
         raise ValueError("Changed count of reader-specific limits and exclusions")
-    print(f"{len(vectors) - independent - boundaries} Rust comparisons, "
+    print(f"{len(vectors) - independent - boundaries} recorded answers, "
           f"{independent} profile checks and {boundaries} path boundary checks passed.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", required=True, type=Path)
+    parser.add_argument("--kamotsu", type=Path, help="build with this executable instead of the toolchain in BIN")
+    parser.add_argument("--sources", type=Path, help="use this export of iroha_config_base")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="toml-vectors-") as tmp:
         root = Path(tmp)
-        check.export(root / "sources")
-        package = root / "sources/toml/conformance"
+        sources = root / "sources"
+        if args.sources:
+            shutil.copytree(args.sources, sources)
+        else:
+            check.export(sources)
+        package = sources / "toml/conformance"
         driver = runpy.run_path(str(package / "compare.py"))
-        rust = root / "reference"
-        subprocess.run(["cargo", "build", "--quiet", "--locked", "--offline", "--target-dir", rust],
-                       cwd=package, check=True)
-        env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=tmp, ELAN_HOME=str(root / "noelan"),
-                   KAMOTSU_EVIDENCE_CACHE="off", RUST_MIN_STACK="16777216",
-                   KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "5"))
-        subprocess.run([args.kamotsu.resolve(), "build"], cwd=package, env=env, check=True)
-        compare(driver, rust / "debug/toml-reference", package / "target/debug/toml_vectors")
+        native = root / "toml_vectors"
+        if args.kamotsu:
+            env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=tmp, ELAN_HOME=str(root / "noelan"),
+                       KAMOTSU_EVIDENCE_CACHE="off", RUST_MIN_STACK="16777216",
+                       KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "5"))
+            subprocess.run([args.kamotsu.resolve(), "build"], cwd=package, env=env, check=True)
+            native = package / "target/debug/toml_vectors"
+        else:
+            shutil.copy(HERE / "vectors.mkt", package / "src/main.mkt")
+            # Contracts recurse for each byte, and one document has 31,658. diagnostics.sh
+            # checks the contracts of this library.
+            subprocess.run(["sh", HERE.parent / "program.sh", package, native], check=True,
+                           env=dict(os.environ, CONTRACTS="erased"))
+        compare(driver, native)
 
 
 if __name__ == "__main__":

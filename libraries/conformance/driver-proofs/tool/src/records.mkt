@@ -1,0 +1,424 @@
+// The cases for ten drivers: known answers, boundary lengths and cut records.
+// Case N is the file N.in and, if the output is known, N.out. A line on standard
+// output has the number, the exit status and how to run it:
+//   input    N.in is the standard input
+//   output   the same, and the standard output must be N.out
+//   file     the arguments are N.in and a new file, which must become N.out
+//   one      the only argument is N.in
+//   none     no arguments and no input
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::json::field;
+
+const LIMIT: usize = 16777216;
+
+/// The number of the first argument that names a file of known answers.
+const FILES: usize = 4;
+
+/// The number of BLS vectors, one file each
+const VECTORS: usize = 41;
+
+struct Cases {
+    directory: Vec<u8>,
+    count: u64,
+    ok: bool,
+}
+
+fn save(c: &mut Cases, name: &[u8], data: &[u8]) uses fs, alloc {
+    let mut out = writer();
+    put(&mut out, &c.directory);
+    put(&mut out, b"/");
+    number(&mut out, c.count);
+    put(&mut out, &name);
+    let path = take(&mut out);
+    match path {
+        Some(p) => { match std::fs::write_new(&p, &data) { Ok(_) => {} Err(_) => { c.ok = false; } } }
+        None => { c.ok = false; }
+    }
+}
+
+fn case(c: &mut Cases, data: &[u8], status: u8, kind: &[u8]) uses io, fs, alloc {
+    c.count += 1;
+    save(&mut c, b".in", &data);
+    print_uint(c.count);
+    print_str(" ");
+    print_uint(status as u64);
+    print_str(" ");
+    print_bytes(&kind);
+    println();
+}
+
+fn input(c: &mut Cases, data: &[u8], status: u8) uses io, fs, alloc {
+    case(&mut c, &data, status, b"input");
+}
+
+fn output(c: &mut Cases, data: &[u8], status: u8, want: &[u8]) uses io, fs, alloc {
+    case(&mut c, &data, status, b"output");
+    save(&mut c, b".out", &want);
+}
+
+fn file(c: &mut Cases, data: &[u8], status: u8, want: &[u8]) uses io, fs, alloc {
+    case(&mut c, &data, status, b"file");
+    save(&mut c, b".out", &want);
+}
+
+// The bytes in `out`, which starts again. A failed writer fails the cases.
+fn taken(c: &mut Cases, out: &mut Writer) -> Vec<u8> uses alloc {
+    let data: Vec<u8> = match take(&mut out) {
+        Some(v) => v,
+        None => { c.ok = false; return vec_new(); }
+    };
+    return data;
+}
+
+fn zeros(out: &mut Writer, count: usize) uses alloc {
+    let block = [0u8; 1024];
+    for _i in 0usize..count / 1024 { put(&mut out, &block); }
+    put(&mut out, &block[0..count % 1024]);
+}
+
+// The low `width` bytes of n, the lowest first.
+fn little(out: &mut Writer, n: u64, width: usize) uses alloc {
+    let mut rest = n;
+    for _i in 0usize..width {
+        let byte = [(rest % 256) as u8];
+        put(&mut out, &byte);
+        rest = rest / 256;
+    }
+}
+
+// `head`, then `count` zeros, then `tail`
+fn padded(c: &mut Cases, head: &[u8], count: usize, tail: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &head);
+    zeros(&mut out, count);
+    put(&mut out, &tail);
+    let data = taken(&mut c, &mut out);
+    return data;
+}
+
+fn ml_dsa(c: &mut Cases) -> Option<()> uses io, env, fs, alloc {
+    let official = read_argument(FILES, LIMIT)?;
+    if official.len() == 0 { return None; }
+    input(&mut c, &official, 0);
+    input(&mut c, &official[0..official.len() - 1], 2);
+    input(&mut c, b"\x00", 2);
+    input(&mut c, b"\x01", 2);
+    input(&mut c, b"\x02", 2);
+    // A cut record must never pass as an invalid signature.
+    let record: usize = 1 + 1952 + 3309;
+    let empty = padded(&mut c, b"", record + 4, b"");
+    input(&mut c, &empty, 0);
+    let long = padded(&mut c, b"", record, b"\x01\x01");
+    input(&mut c, &long, 2);
+    let cut = padded(&mut c, b"", record, b"\x00\x00\x01\x00");
+    input(&mut c, &cut, 2);
+    let mut out = writer();
+    zeros(&mut out, record);
+    put(&mut out, b"\x00\x00\xff\xff");
+    zeros(&mut out, 65535);
+    let full = taken(&mut c, &mut out);
+    input(&mut c, &full, 0);
+    if full.len() == 0 { return None; }
+    input(&mut c, &full[0..full.len() - 1], 2);
+    zeros(&mut out, record);
+    put(&mut out, b"\x00\x01");
+    zeros(&mut out, 258);
+    let context = taken(&mut c, &mut out);
+    input(&mut c, &context, 0);
+    let valid = padded(&mut c, b"\x01", record - 1 + 4, b"");
+    input(&mut c, &valid, 1);
+    Some(())
+}
+
+// Append the bytes of the string of hexadecimal digits at `pos`.
+fn hexadecimal(out: &mut Writer, json: &[u8], pos: usize) -> Option<()> uses alloc {
+    let text = std::json_value::string(&json, pos)?;
+    let start: usize = if starts_with(&text, b"0x") { 2 } else { 0 };
+    let bytes = std::hex::decode(&text[start..text.len()])?;
+    put(&mut out, &bytes);
+    Some(())
+}
+
+// The compact JSON of a file named by an argument
+fn document(argument: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let text = read_argument(argument, LIMIT)?;
+    std::json_text::compact(&text)
+}
+
+fn ml_kem(c: &mut Cases) -> Option<()> uses io, env, fs, alloc {
+    let json = document(FILES)?;
+    let rows = std::json_value::array_offsets(&json, 0)?;
+    if rows.len() != 12 { return None; }
+    let mut out = writer();
+    let mut ends = [0usize; 12];
+    for i in 0usize..12 {
+        let op = std::json_value::unsigned(&json, field(&json, rows[i], b"op"))?;
+        if op > 255 { return None; }
+        little(&mut out, op, 1);
+        hexadecimal(&mut out, &json, field(&json, rows[i], b"input"))?;
+        hexadecimal(&mut out, &json, field(&json, rows[i], b"expected"))?;
+        ends[i] = std::byte_writer::length(&out)?;
+    }
+    let all = taken(&mut c, &mut out);
+    input(&mut c, &all, 0);
+    // Each record without its last byte
+    let mut start: usize = 0;
+    for i in 0usize..12 {
+        if ends[i] <= start || ends[i] > all.len() { return None; }
+        input(&mut c, &all[start..ends[i] - 1], 1);
+        start = ends[i];
+    }
+    input(&mut c, b"\x01", 1);
+    input(&mut c, b"\x02", 1);
+    input(&mut c, b"\x03", 1);
+    Some(())
+}
+
+// Append the record of one BLS vector and return its verdict.
+fn bls_vector(out: &mut Writer, json: &[u8]) -> Option<bool> uses alloc {
+    let row = field(&json, 0, b"input");
+    if row >= json.len() { return None; }
+    let many = field(&json, row, b"pubkeys");
+    if many < json.len() {
+        let keys = std::json_value::array_offsets(&json, many)?;
+        if keys.len() > 255 { return None; }
+        little(&mut out, keys.len() as u64, 1);
+        for i in 0usize..keys.len() { hexadecimal(&mut out, &json, keys[i])?; }
+    } else {
+        little(&mut out, 1, 1);
+        hexadecimal(&mut out, &json, field(&json, row, b"pubkey"))?;
+    }
+    hexadecimal(&mut out, &json, field(&json, row, b"message"))?;
+    hexadecimal(&mut out, &json, field(&json, row, b"signature"))?;
+    std::json_value::boolean(&json, field(&json, 0, b"output"))
+}
+
+fn blst(c: &mut Cases) -> Option<()> uses io, env, fs, alloc {
+    let mut out = writer();
+    let mut want = writer();
+    let mut accepted: usize = 0;
+    for i in 0usize..VECTORS {
+        let json = document(FILES + i)?;
+        let verdict = bls_vector(&mut out, &json)?;
+        if verdict { accepted += 1; put(&mut want, b"1\n"); } else { put(&mut want, b"0\n"); }
+    }
+    // Both verdicts must occur.
+    if accepted == 0 || accepted == VECTORS { return None; }
+    let records = taken(&mut c, &mut out);
+    let verdicts = taken(&mut c, &mut want);
+    output(&mut c, &records, 0, &verdicts);
+    input(&mut c, b"\x20", 1);
+    let many = padded(&mut c, b"\xff", 47, b"");
+    input(&mut c, &many, 1);
+    let most = padded(&mut c, b"\x1f", 1488 + 128, b"");
+    output(&mut c, &most, 0, b"0\n");
+    let cut = padded(&mut c, b"\x1f", 1488 + 127, b"");
+    input(&mut c, &cut, 1);
+    Some(())
+}
+
+fn blst_groups(c: &mut Cases) uses io, fs, alloc {
+    let most = padded(&mut c, b"\x01\x1f", 1488 + 32 + 96, b"");
+    output(&mut c, &most, 0, b"0\n");
+    input(&mut c, b"\x20", 1);
+    input(&mut c, b"\x01", 2);
+    input(&mut c, b"\x01\x20", 3);
+    input(&mut c, b"\x02\x10\x10", 3);
+    input(&mut c, b"\x01\xff", 3);
+}
+
+fn ivm_abi(c: &mut Cases) uses io, fs, alloc {
+    let mut out = writer();
+    put(&mut out, b"\x05\x00");
+    little(&mut out, 1, 8);
+    little(&mut out, 2, 8);
+    little(&mut out, 3, 8);
+    let start = taken(&mut c, &mut out);
+    let record = padded(&mut c, &start, 1, b"");
+    input(&mut c, &record, 0);
+    for n in 1..record.len() { input(&mut c, &record[0..n], 1); }
+    let changed = padded(&mut c, &start, 0, b"\x01");
+    input(&mut c, &changed, 1);
+    let a = padded(&mut c, b"\x01\x00", 8, b"\x01");
+    input(&mut c, &a, 0);
+    let b = padded(&mut c, b"\x02\x00", 13, b"\x32");
+    input(&mut c, &b, 1);
+    let d = padded(&mut c, b"\x03\x00", 5, b"");
+    input(&mut c, &d, 0);
+    let e = padded(&mut c, b"\x07\x00", 20, b"");
+    input(&mut c, &e, 1);
+    let f = padded(&mut c, b"\x06\x00", 4, b"");
+    input(&mut c, &f, 0);
+}
+
+// RAW and RAW_CODE in ivm_artifact_admission/src/literal_admission.spec.mkt
+const RAW: [u8; 104] = b"49564d00010100000000000000000001bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd84900000000";
+
+fn admission(c: &mut Cases) -> Option<()> uses io, fs, alloc {
+    let digits = RAW;
+    let raw = std::hex::decode(&digits)?;
+    let mut out = writer();
+    put(&mut out, b"\x01\x01");
+    little(&mut out, raw.len() as u64, 4);
+    little(&mut out, 48, 4);
+    put(&mut out, &raw);
+    little(&mut out, 0, 4);
+    little(&mut out, 48, 4);
+    little(&mut out, 48, 4);
+    let start = taken(&mut c, &mut out);
+    let checked = padded(&mut c, &start, 0, b"\x30\x00\x00\x00");
+    let whole = padded(&mut c, &checked, 1, b"");
+    input(&mut c, &whole, 0);
+    let changed = padded(&mut c, &start, 0, b"\x31\x00\x00\x00\x00");
+    input(&mut c, &changed, 1);
+    for n in 0usize..checked.len() + 1 { input(&mut c, &checked[0..n], 2); }
+    let rejected = padded(&mut c, b"\x02\x00", 9, b"");
+    input(&mut c, &rejected, 0);
+    for n in 0usize..rejected.len() { input(&mut c, &rejected[0..n], 2); }
+    input(&mut c, b"\x04", 2);
+    put(&mut out, b"\x02\x00");
+    little(&mut out, 1048626, 4);
+    little(&mut out, 0, 4);
+    let long = taken(&mut c, &mut out);
+    input(&mut c, &long, 2);
+    let cut = padded(&mut c, b"\x01\x00", 23, b"");
+    input(&mut c, &cut, 2);
+    Some(())
+}
+
+// An operation, the key, the nonce, two lengths, the header and the message
+fn frame(c: &mut Cases, op: u8, message: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    little(&mut out, op as u64, 1);
+    put(&mut out, b"QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ");
+    put(&mut out, b"\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07");
+    little(&mut out, 6, 2);
+    little(&mut out, message.len() as u64, 4);
+    put(&mut out, b"header");
+    put(&mut out, &message);
+    let data = taken(&mut c, &mut out);
+    return data;
+}
+
+fn chacha(c: &mut Cases) uses io, fs, alloc {
+    let sealed = b"\xbe\xde\x36\xf9\xde\xfb\x8b\x3a\x12\x38\x08\x02\xe7\xf0\x1d\xcb\x20\x59\x90\x4c\x58\x3b\x95";
+    let forged = b"\xbe\xde\x36\xf9\xde\xfb\x8b\x3a\x12\x38\x08\x02\xe7\xf0\x1d\xcb\x20\x59\x90\x4c\x58\x3b\x94";
+    let plain = frame(&mut c, 0, b"payload");
+    file(&mut c, &plain, 0, &sealed);
+    let opened = frame(&mut c, 3, &sealed);
+    file(&mut c, &opened, 0, b"payload");
+    let bad = frame(&mut c, 3, &forged);
+    file(&mut c, &bad, 3, b"");
+    if plain.len() < 50 { c.ok = false; return; }
+    file(&mut c, &plain[0..plain.len() - 1], 1, b"");
+    let longer = padded(&mut c, &plain, 1, b"");
+    file(&mut c, &longer, 1, b"");
+    file(&mut c, &plain[0..50], 1, b"");
+    // The header and the message are one byte longer than the limit.
+    let header = padded(&mut c, b"", 45, b"\x01\x10\x00\x00\x00\x00");
+    file(&mut c, &header, 1, b"");
+    let message = padded(&mut c, b"", 45, b"\x00\x00\x11\x00\x08\x00");
+    file(&mut c, &message, 1, b"");
+    case(&mut c, &message, 1, b"one");
+    case(&mut c, b"", 1, b"none");
+}
+
+fn sm2(c: &mut Cases) uses io, fs, alloc {
+    let record = padded(&mut c, b"", 40, b"");
+    input(&mut c, &record, 0);
+    for n in 1..record.len() { input(&mut c, &record[0..n], 2); }
+    input(&mut c, b"\x20\x45", 2);
+}
+
+fn kaigi(c: &mut Cases) uses io, fs, alloc {
+    let segments: [u64; 4] = [0, 1, 0x12345678, 0xffffffff];
+    let times: [u64; 2] = [1, 18446744073709551615];
+    for i in 0usize..4 {
+        for j in 0usize..2 {
+            let mut out = writer();
+            put(&mut out, b"\x01");
+            zeros(&mut out, 176);
+            little(&mut out, segments[i], 4);
+            little(&mut out, times[j], 8);
+            little(&mut out, 18446744073709551615, 8);
+            zeros(&mut out, 96);
+            let packet = taken(&mut c, &mut out);
+            // The driver prints three numbers of 32 bytes between zeros.
+            zeros(&mut out, 512);
+            little(&mut out, segments[i], 32);
+            little(&mut out, times[j], 32);
+            little(&mut out, 18446744073709551615, 32);
+            zeros(&mut out, 64);
+            let bytes = taken(&mut c, &mut out);
+            for k in 0usize..bytes.len() {
+                number(&mut out, bytes[k] as u64);
+                put(&mut out, b",");
+            }
+            put(&mut out, b"\n");
+            let want = taken(&mut c, &mut out);
+            output(&mut c, &packet, 0, &want);
+        }
+    }
+    input(&mut c, b"\x02", 2);
+    let cut = padded(&mut c, b"", 292, b"");
+    input(&mut c, &cut, 2);
+    let head = padded(&mut c, b"\x00", 168, b"\xff\xff\xff\xff\xff\xff\xff\xff");
+    let refused = padded(&mut c, &head, 116, b"");
+    output(&mut c, &refused, 0, b"\n");
+}
+
+fn pasta(c: &mut Cases) uses io, fs, alloc {
+    let mut out = writer();
+    for _i in 0usize..32 { put(&mut out, b"0,"); }
+    put(&mut out, b"\n");
+    let zero = taken(&mut c, &mut out);
+    output(&mut c, b"\x00\x0b\x00\x00\x00\x00", 0, &zero);
+    input(&mut c, b"\x00\x0a\x00\x00\x00", 1);
+    input(&mut c, b"\x00\x00\x01\x04\x00\x00", 1);
+    output(&mut c, b"\x01\x0b\x00\x00\x00\x00", 0, &zero);
+    input(&mut c, b"\x01\x0a\x00\x00\x00", 1);
+    input(&mut c, b"\x01\x00\x01\x04\x00\x00", 1);
+}
+
+// True if the arguments name exactly `count` files.
+fn files(count: usize) -> bool uses env {
+    let mut probe = [0u8; 1];
+    os_arg(FILES + count, &mut probe) == -2 && (count == 0 || os_arg(FILES + count - 1, &mut probe) != -2)
+}
+
+fn all(c: &mut Cases, program: &[u8]) -> Option<()> uses io, env, fs, alloc {
+    if equal(&program, b"blst/conformance") {
+        if !files(VECTORS) { return None; }
+        return blst(&mut c);
+    }
+    if starts_with(&program, b"ml_") {
+        if !files(1) { return None; }
+        if equal(&program, b"ml_dsa/conformance") { return ml_dsa(&mut c); }
+        if equal(&program, b"ml_kem/conformance") { return ml_kem(&mut c); }
+    }
+    if !files(0) { return None; }
+    if equal(&program, b"ivm_artifact_admission/conformance") { return admission(&mut c); }
+    if equal(&program, b"blst/conformance/groups") { blst_groups(&mut c); return Some(()); }
+    if equal(&program, b"ivm_abi/conformance") { ivm_abi(&mut c); return Some(()); }
+    if equal(&program, b"chacha20poly1305/conformance") { chacha(&mut c); return Some(()); }
+    if equal(&program, b"sm2/conformance") { sm2(&mut c); return Some(()); }
+    if equal(&program, b"kaigi_zk/conformance") { kaigi(&mut c); return Some(()); }
+    if equal(&program, b"iroha_pasta/conformance/group") { pasta(&mut c); return Some(()); }
+    None
+}
+
+/// Write the cases for `program` into `directory`. None for an unknown program,
+/// malformed known answers or a file that can't be written.
+pub fn write(program: &[u8], directory: &[u8]) -> Option<()> uses io, env, fs, alloc {
+    let path = std::bytes::copy(&directory)?;
+    let mut c = Cases { directory: path, count: 0, ok: true };
+    all(&mut c, &program)?;
+    if c.ok { Some(()) } else { None }
+}

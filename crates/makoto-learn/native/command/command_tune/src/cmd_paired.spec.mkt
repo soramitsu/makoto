@@ -1,0 +1,110 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Selection among proved libraries by their times, shared by the search for a body and by the
+// choice of compiler settings. Lower scores are better.
+
+/// Runs of a library in one stage after the screening.
+pub const CONFIRMATIONS: usize = 9;
+pub const SCREEN_BAND: f64 = 1.02;
+pub const PRIMARY_BAND: f64 = 1.0025;
+pub const TIE_BAND: f64 = 1.005;
+
+/// A library with code of its own. The floats are bits.
+#[derive(Copy)]
+pub struct Candidate {
+    /// The attempt that found it first.
+    pub attempt: usize,
+    /// The number that the host gave it.
+    pub build: u64,
+    /// The time at the last stage.
+    pub score: u64,
+    /// How many times as fast as the first library it was when it was confirmed.
+    pub speedup: u64,
+}
+
+pub struct Choice {
+    pub attempt: usize,
+    /// The `speedup` of that candidate, as bits.
+    pub speedup: u64,
+    /// The candidates that were confirmed and those that were then left, as attempts.
+    pub finalists: Vec<usize>,
+    pub contenders: Vec<usize>,
+}
+
+/// Confirm the best candidates of the screening in alternating order and choose one. With
+/// `tie_rows`, candidates that are still close run again on the rows of `--tie-inputs`, and the
+/// earliest one in the last band wins. With `told` the user reads how many are left.
+pub fn select(pool: &[Candidate], tie_rows: u64, told: bool) -> Result<
+    Result<Choice, Vec<u8>>,
+    Error,
+>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example select([], 0, false) == Err(Error::Domain);
+example select([], 0, false) != Err(Error::Shape);
+
+// The steps of the selection, for a search with a rule of its own.
+
+/// The candidates that are close to the best one of the screening, in their order.
+pub fn finalists(pool: &[Candidate]) -> Result<Vec<Candidate>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    };
+
+example finalists([]) == Ok([]);
+example finalists([]) != Err(Error::Shape);
+
+/// Run every candidate `CONFIRMATIONS` times, each second round backwards. The scores of the
+/// result are times relative to the first library. `tie` takes the rows of `--tie-inputs`.
+pub fn confirm(pool: &[Candidate], tie: bool) -> Result<Result<Vec<Candidate>, Vec<u8>>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example confirm([], false) == Ok(Ok([]));
+example confirm([], false) != Err(Error::Shape);
+
+/// Tell the user how many candidates are confirmed.
+pub fn announce(finalists: usize, pool: usize) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example announce(1, 2) == Ok(());
+example announce(1, 2) != Err(Error::Shape);
+
+/// The rule of the selection, as a value of the report.
+pub fn put_rule(b: &mut Buffer, c: &Choice, tie_rows: u64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_rule(
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+    Choice { attempt: 0, speedup: 0, finalists: [], contenders: [] },
+    0,
+);
+example put_rule(
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+    Choice { attempt: 0, speedup: 0, finalists: [], contenders: [] },
+    0,
+) forbids ();

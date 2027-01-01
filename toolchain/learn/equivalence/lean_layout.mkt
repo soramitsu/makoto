@@ -1,0 +1,525 @@
+// The executable variables at a loop boundary in checked, canonical
+// Core. A local introduced inside a loop can belong to a child loop's
+// state, but never to the parent loop's state.
+use lean_terms::uint;
+use std::json::field;
+use std::json::item;
+use std::json::element;
+use std::json::only_member;
+use std::json::is_value;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+
+pub const RETURN: usize = 0;
+pub const BREAK: usize = 1;
+pub const CONTINUE: usize = 2;
+
+#[derive(Copy)]
+pub struct Jump { pub kind: usize, pub depth: usize }
+pub struct Layout {
+    pub index: usize,
+    pub captures: Vec<usize>,
+    pub carried: Vec<usize>,
+    pub jumps: Vec<Jump>,
+}
+
+pub fn name(jump: Jump) -> Option<Vec<u8>> uses alloc {
+    if jump.kind == RETURN { return std::bytes::copy(b"ret"); }
+    let mut out = writer();
+    if jump.kind == BREAK { put(&mut out,b"br"); }
+    else if jump.kind == CONTINUE { put(&mut out,b"cont"); }
+    else { return None; }
+    number(&mut out,jump.depth as u64);
+    std::byte_writer::finish(out)
+}
+
+// Ordered and unique, with return first, then breaks and continues in
+// ascending order of the remaining number of loops to exit.
+fn jump(jumps: &mut Vec<Jump>, kind: usize, depth: usize) -> Option<()> uses alloc {
+    let n = jumps.len();
+    let mut i = 0usize;
+    while i < n {
+        let prior = jumps[i];
+        if prior.kind == kind && prior.depth == depth { return Some(()); }
+        if prior.kind > kind || (prior.kind == kind && prior.depth > depth) { break; }
+        i += 1;
+    }
+    if !vec_try_reserve(&mut jumps,1) { return None; }
+    let entry = Jump { kind: kind, depth: depth };
+    vec_push(&mut jumps,entry);
+    let mut j = n;
+    while j > i {
+        jumps[j] = jumps[j-1];
+        j -= 1;
+    }
+    jumps[i] = entry;
+    Some(())
+}
+
+// One flag per local. A declaration wins over every occurrence inside
+// this loop. Writes count as references even without an explicit read.
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+const FRESH: u8 = 3;
+
+fn mark(d: &[u8], pos: usize, flags: &mut [u8], mode: u8) -> Option<()> {
+    let i = uint(&d,pos)?;
+    if i >= flags.len() { return None; }
+    if flags[i] < mode { flags[i] = mode; }
+    Some(())
+}
+
+fn destination(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    if is_value(&d,pos,b"null") { return Some(()); }
+    mark(&d,pos,&mut flags,FRESH)
+}
+
+fn operand(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    let op = only_member(&d,pos)?;
+    if is_value(&d,op.key,b"\"Const\"") { return Some(()); }
+    if !is_value(&d,op.key,b"\"Copy\"") && !is_value(&d,op.key,b"\"Move\"") { return None; }
+    mark(&d,op.value,&mut flags,READ)
+}
+
+fn place(d: &[u8], pos: usize, flags: &mut [u8], mode: u8) -> Option<()> {
+    mark(&d,field(&d,pos,b"local"),&mut flags,mode)?;
+    let proj = field(&d,pos,b"proj");
+    let n = std::json::count(&d,proj)?;
+    let mut p = proj+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        let index = field(&d,p,b"Index");
+        let range = field(&d,p,b"Range");
+        if index < d.len() { mark(&d,index,&mut flags,READ)?; }
+        else if range < d.len() {
+            mark(&d,item(&d,range,0),&mut flags,READ)?;
+            mark(&d,item(&d,range,1),&mut flags,READ)?;
+        } else if field(&d,p,b"Field") == d.len() && field(&d,p,b"Variant") == d.len()
+            && !is_value(&d,p,b"\"Deref\"") { return None; }
+        p = entry.next;
+    }
+    Some(())
+}
+
+fn rvalue(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    if is_value(&d,pos,b"\"None\"") { return Some(()); }
+    let op = only_member(&d,pos)?;
+    let k = op.key;
+    let v = op.value;
+    if is_value(&d,k,b"\"Use\"") || is_value(&d,k,b"\"Coerce\"") || is_value(&d,k,b"\"Some\"")
+        || is_value(&d,k,b"\"Unbox\"") || is_value(&d,k,b"\"Unpack\"") {
+        return operand(&d,v,&mut flags);
+    }
+    if is_value(&d,k,b"\"Unary\"") || is_value(&d,k,b"\"Cast\"") {
+        return operand(&d,field(&d,v,b"arg"),&mut flags);
+    }
+    if is_value(&d,k,b"\"Repeat\"") { return operand(&d,field(&d,v,b"elem"),&mut flags); }
+    if is_value(&d,k,b"\"Binary\"") {
+        operand(&d,field(&d,v,b"lhs"),&mut flags)?;
+        return operand(&d,field(&d,v,b"rhs"),&mut flags);
+    }
+    if is_value(&d,k,b"\"Load\"") || is_value(&d,k,b"\"Len\"") || is_value(&d,k,b"\"Tag\"") {
+        return place(&d,v,&mut flags,READ);
+    }
+    let mut fields = v;
+    if is_value(&d,k,b"\"Struct\"") || is_value(&d,k,b"\"Variant\"") {
+        fields = field(&d,v,b"fields");
+        if fields == d.len() && is_value(&d,k,b"\"Variant\"") { return Some(()); }
+    } else if !is_value(&d,k,b"\"Array\"") { return None; }
+    let n = std::json::count(&d,fields)?;
+    let mut p = fields+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        operand(&d,p,&mut flags)?;
+        p = entry.next;
+    }
+    Some(())
+}
+
+// Calls contribute their executable operands and mutable roots. Do
+// not traverse the callee or count its ghost arguments as captures.
+fn call(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    destination(&d,field(&d,pos,b"dst"),&mut flags)?;
+    let args = field(&d,pos,b"args");
+    let n = std::json::count(&d,args)?;
+    let mut p = args+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        let arg = only_member(&d,p)?;
+        if is_value(&d,arg.key,b"\"Value\"") { operand(&d,arg.value,&mut flags)?; }
+        else if is_value(&d,arg.key,b"\"Mut\"") { place(&d,arg.value,&mut flags,WRITE)?; }
+        else if is_value(&d,arg.key,b"\"Shared\"") { place(&d,arg.value,&mut flags,READ)?; }
+        else if !is_value(&d,arg.key,b"\"Const\"") { return None; }
+        p = entry.next;
+    }
+    Some(())
+}
+
+fn pattern(d: &[u8], pos: usize, flags: &mut [u8]) -> Option<()> {
+    let some = field(&d,pos,b"Some");
+    if some < d.len() { return destination(&d,some,&mut flags); }
+    let bind = field(&d,pos,b"Bind");
+    if bind == d.len() { return Some(()); }
+    let names = field(&d,bind,b"binds");
+    let n = std::json::count(&d,names)?;
+    let mut p = names+1;
+    for i in 0usize..n {
+        let entry = element(&d,p)?;
+        destination(&d,p,&mut flags)?;
+        p = entry.next;
+    }
+    Some(())
+}
+
+#[derive(Copy)]
+struct Block { pos: usize, depth: usize }
+
+fn enqueue(todo: &mut Vec<Block>, pos: usize, depth: usize) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut todo,1) { return None; }
+    vec_push(&mut todo,Block { pos: pos, depth: depth });
+    Some(())
+}
+
+fn loop_parts(d: &[u8], pos: usize, depth: usize, todo: &mut Vec<Block>,
+              flags: &mut [u8]) -> Option<()> uses alloc {
+    operand(&d,field(&d,pos,b"cond"),&mut flags)?;
+    enqueue(&mut todo,field(&d,pos,b"head"),depth)?;
+    enqueue(&mut todo,field(&d,pos,b"body"),depth)
+}
+
+fn statement(d: &[u8], pos: usize, depth: usize, todo: &mut Vec<Block>,
+             flags: &mut [u8], jumps: &mut Vec<Jump>) -> Option<()> uses alloc {
+    let kind = field(&d,pos,b"kind");
+    if is_value(&d,kind,b"\"Unreachable\"") { return Some(()); }
+    let node = only_member(&d,kind)?;
+    let k = node.key;
+    let v = node.value;
+    if is_value(&d,k,b"\"Let\"") {
+        mark(&d,field(&d,v,b"dst"),&mut flags,FRESH)?;
+        return rvalue(&d,field(&d,v,b"rv"),&mut flags);
+    }
+    if is_value(&d,k,b"\"BoundsCheck\"") {
+        mark(&d,field(&d,v,b"dst"),&mut flags,FRESH)?;
+        operand(&d,field(&d,v,b"index"),&mut flags)?;
+        return place(&d,field(&d,v,b"place"),&mut flags,READ);
+    }
+    if is_value(&d,k,b"\"Assign\"") {
+        place(&d,field(&d,v,b"place"),&mut flags,WRITE)?;
+        return operand(&d,field(&d,v,b"src"),&mut flags);
+    }
+    if is_value(&d,k,b"\"Call\"") { return call(&d,v,&mut flags); }
+    if is_value(&d,k,b"\"If\"") {
+        operand(&d,field(&d,v,b"cond"),&mut flags)?;
+        enqueue(&mut todo,field(&d,v,b"then_block"),depth)?;
+        return enqueue(&mut todo,field(&d,v,b"else_block"),depth);
+    }
+    if is_value(&d,k,b"\"While\"") { return loop_parts(&d,v,depth+1,&mut todo,&mut flags); }
+    if is_value(&d,k,b"\"Switch\"") {
+        operand(&d,field(&d,v,b"scrutinee"),&mut flags)?;
+        let arms = field(&d,v,b"arms");
+        let n = std::json::count(&d,arms)?;
+        let mut p = arms+1;
+        for i in 0usize..n {
+            let arm = element(&d,p)?;
+            pattern(&d,field(&d,p,b"pattern"),&mut flags)?;
+            enqueue(&mut todo,field(&d,p,b"body"),depth)?;
+            p = arm.next;
+        }
+        return Some(());
+    }
+    if is_value(&d,k,b"\"Return\"") {
+        let value = field(&d,v,b"value");
+        if !is_value(&d,value,b"null") { operand(&d,value,&mut flags)?; }
+        return jump(&mut jumps,RETURN,0);
+    }
+    let leave = is_value(&d,k,b"\"Break\"");
+    if leave || is_value(&d,k,b"\"Continue\"") {
+        let n = uint(&d,field(&d,v,b"depth"))?;
+        if n <= depth { return Some(()); }
+        let exit = if leave { BREAK } else { CONTINUE };
+        return jump(&mut jumps,exit,n-depth);
+    }
+    if is_value(&d,k,b"\"Ghost\"") { return Some(()); }
+    None
+}
+
+// Each return also observes the final value of every mutable parameter.
+fn returned(d: &[u8], f: usize, flags: &mut [u8]) -> Option<()> {
+    let params = field(&d,f,b"params");
+    let n = std::json::count(&d,params)?;
+    let mut p = params+1;
+    for i in 0usize..n {
+        let param = element(&d,p)?;
+        if is_value(&d,field(&d,p,b"mode"),b"\"RefMut\"") {
+            mark(&d,field(&d,p,b"local"),&mut flags,READ)?;
+        }
+        p = param.next;
+    }
+    Some(())
+}
+
+// Both offsets name complete records, a Func and its While statement.
+pub fn read(d: &[u8], f: usize, stmt: usize) -> Option<Layout> uses alloc {
+    let body = field(&d,field(&d,stmt,b"kind"),b"While");
+    if body == d.len() { return None; }
+    let size = std::json::count(&d,field(&d,f,b"locals"))?;
+    let mut flags: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut flags,size) { return None; }
+    for j in 0usize..size { vec_push(&mut flags,0); }
+    let mut todo: Vec<Block> = vec_new();
+    let mut jumps: Vec<Jump> = vec_new();
+    loop_parts(&d,body,0,&mut todo,&mut flags)?;
+    let mut i = 0usize;
+    while i < todo.len() {
+        let block = todo[i];
+        let n = std::json::count(&d,block.pos)?;
+        let mut p = block.pos+1;
+        for j in 0usize..n {
+            let entry = element(&d,p)?;
+            statement(&d,p,block.depth,&mut todo,&mut flags,&mut jumps)?;
+            p = entry.next;
+        }
+        i += 1;
+    }
+    if jumps.len() > 0 && jumps[0].kind == RETURN { returned(&d,f,&mut flags)?; }
+    let mut captures: Vec<usize> = vec_new();
+    let mut carried: Vec<usize> = vec_new();
+    for j in 0usize..size {
+        if flags[j] == READ {
+            if !vec_try_reserve(&mut captures,1) { return None; }
+            vec_push(&mut captures,j);
+        } else if flags[j] == WRITE {
+            if !vec_try_reserve(&mut carried,1) { return None; }
+            vec_push(&mut carried,j);
+        }
+    }
+    Some(Layout { index: 0, captures: captures, carried: carried, jumps: jumps })
+}
+
+// Match the comparison emitter's source limit while building the term.
+// In particular the projections of a large tuple grow quadratically.
+const LIMIT: usize = 2000000;
+
+fn variable(out: &mut Writer, id: usize) uses alloc {
+    put(&mut out,b"v");
+    number(&mut out,id as u64);
+}
+
+pub fn var(id: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    variable(&mut out,id);
+    std::byte_writer::finish(out)
+}
+
+pub fn pack(ids: &[usize], tick: bool) -> Option<Vec<u8>> uses alloc {
+    let n = if tick { ids.len()+1 } else { ids.len() };
+    let mut out = writer();
+    if n != 1 { put(&mut out,b"("); }
+    if tick { put(&mut out,b"tick"); }
+    for i in 0usize..ids.len() {
+        if tick || i > 0 { put(&mut out,b", "); }
+        variable(&mut out,ids[i]);
+        let length = std::byte_writer::length(&out)?;
+        if length > LIMIT { return None; }
+    }
+    if n != 1 { put(&mut out,b")"); }
+    std::byte_writer::finish(out)
+}
+
+fn bindings(out: &mut Writer, ids: &[usize], tick: bool, src: &[u8]) -> Option<()> uses alloc {
+    let start = if tick { 1usize } else { 0usize };
+    let n = ids.len()+start;
+    for i in 0usize..n {
+        let term = lean_terms::projection(&src,i,n)?;
+        put(&mut out,b"let ");
+        if i == 0 && tick { put(&mut out,b"tick"); }
+        else { variable(&mut out,ids[i-start]); }
+        put(&mut out,b" := ");
+        put(&mut out,&term);
+        put(&mut out,b"; ");
+        let length = std::byte_writer::length(&out)?;
+        if length > LIMIT { return None; }
+    }
+    Some(())
+}
+
+pub fn unpack(ids: &[usize], tick: bool, src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    bindings(&mut out,&ids,tick,&src)?;
+    std::byte_writer::finish(out)
+}
+
+// A nonempty clock type precedes the carried variables. Captures use
+// the same product notation without the clock.
+pub fn shape(d: &[u8], locals: usize, ids: &[usize], clock: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let decls = std::json_value::array_offsets(&d,locals)?;
+    let mut parts: Vec<u8> = vec_new();
+    let mut offsets: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut offsets,ids.len()+2) || clock.len() > LIMIT { return None; }
+    vec_push(&mut offsets,0);
+    if clock.len() > 0 {
+        if !std::bytes::append(&mut parts,&clock) { return None; }
+        vec_push(&mut offsets,clock.len());
+    }
+    for j in 0usize..ids.len() {
+        let id = ids[j];
+        if id >= decls.len() { return None; }
+        let text = lean_terms::ty(&d,field(&d,decls[id],b"ty"))?;
+        if text.len() > LIMIT-parts.len() || !std::bytes::append(&mut parts,&text) { return None; }
+        vec_push(&mut offsets,parts.len());
+    }
+    lean_terms::product(&parts,&offsets)
+}
+
+pub fn state(layout: &Layout) -> Option<Vec<u8>> uses alloc {
+    pack(&layout.carried,true)
+}
+
+pub fn bind(layout: &Layout) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    bindings(&mut out,&layout.captures,false,b"c")?;
+    bindings(&mut out,&layout.carried,true,b"s")?;
+    std::byte_writer::finish(out)
+}
+
+pub fn finish(layout: &Layout) -> Option<Vec<u8>> uses alloc {
+    let s = state(&layout)?;
+    let mut out = writer();
+    put(&mut out,b"some (.inr ");
+    if layout.jumps.len() != 0 { put(&mut out,b"(.done "); }
+    put(&mut out,&s);
+    if layout.jumps.len() != 0 { put(&mut out,b")"); }
+    put(&mut out,b")");
+    std::byte_writer::finish(out)
+}
+
+fn products() -> Option<()> uses alloc {
+    let d = b"[{\"ty\":\"Unit\"},{\"ty\":{\"Int\":\"U8\"}},{\"ty\":\"Bool\"}]";
+    let ids = [2usize,1];
+    let none = pack(&ids[0..0],false)?;
+    let single = pack(&ids[0..1],false)?;
+    let clock = pack(&ids[0..0],true)?;
+    let pair = pack(&ids,false)?;
+    let triple = pack(&ids,true)?;
+    assert equal(&none,b"()") && equal(&clock,b"tick") && equal(&single,b"v2");
+    assert equal(&pair,b"(v2, v1)") && equal(&triple,b"(tick, v2, v1)");
+    let unit = shape(&d,0,&ids[0..0],b"")?;
+    let single_ty = shape(&d,0,&ids[0..1],b"")?;
+    let triple_ty = shape(&d,0,&ids,b"Nat")?;
+    assert equal(&unit,b"Unit") && equal(&single_ty,b"Bool");
+    assert equal(&triple_ty,b"(Nat × Bool × BitVec 8)");
+    let bad = [3usize];
+    let missing = shape(&d,0,&bad,b"Nat");
+    match missing { Some(_) => { return None; }, None => {}, }
+    let empty = unpack(&ids[0..0],false,b"args")?;
+    let one = unpack(&ids[0..1],false,b"args")?;
+    let three = unpack(&ids,true,b"s")?;
+    assert empty.len() == 0 && equal(&one,b"let v2 := args; ");
+    assert equal(&three,b"let tick := (s).1; let v2 := (s).2.1; let v1 := (s).2.2; ");
+    let last = var(4294967295)?;
+    assert equal(&last,b"v4294967295");
+    Some(())
+}
+
+#[test]
+fn loop_products_and_bindings_use_the_same_order() uses alloc {
+    assert products() == Some(());
+}
+
+fn nested() -> Option<()> uses alloc {
+    // v4 belongs to the outer body. Only the child carries it. The
+    // return observes v0 even though it is absent from all operands.
+    let mut out = writer();
+    put(&mut out,b"{\"locals\":[{},{},{},{},{},{},{},{}],\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],");
+    put(&mut out,b"\"outer\":{\"kind\":{\"While\":{\"cond\":{\"Copy\":5},\"head\":[{\"kind\":{\"Let\":{\"dst\":5,\"rv\":{\"Use\":{\"Copy\":1}}}}}],\"body\":[");
+    put(&mut out,b"{\"kind\":{\"Let\":{\"dst\":4,\"rv\":{\"Use\":{\"Copy\":2}}}}},");
+    put(&mut out,b"{\"kind\":{\"While\":{\"head\":[],\"cond\":{\"Copy\":1},\"body\":[");
+    put(&mut out,b"{\"kind\":{\"Assign\":{\"place\":{\"local\":4,\"proj\":[]},\"src\":{\"Copy\":2}}}},");
+    put(&mut out,b"{\"kind\":{\"Call\":{\"args\":[{\"Mut\":{\"local\":3,\"proj\":[]}},{\"Shared\":{\"local\":4,\"proj\":[]}},{\"Value\":{\"Copy\":2}}],\"callee\":{\"Fn\":1},\"dst\":6,\"ghost_args\":[{\"kind\":{\"Local\":7}}]}}},");
+    put(&mut out,b"{\"kind\":{\"If\":{\"cond\":{\"Copy\":1},\"then_block\":[{\"kind\":{\"Return\":{\"value\":null}}}],\"else_block\":[{\"kind\":{\"Continue\":{\"depth\":2}}},{\"kind\":{\"Break\":{\"depth\":1}}}]}}},");
+    put(&mut out,b"{\"kind\":{\"Break\":{\"depth\":3}}},{\"kind\":{\"Continue\":{\"depth\":0}}}]}}},");
+    put(&mut out,b"{\"kind\":{\"Break\":{\"depth\":2}}},{\"kind\":{\"Ghost\":{\"Let\":{\"dst\":7}}}},{\"kind\":{\"Continue\":{\"depth\":0}}}]}}}}");
+    let d = std::byte_writer::finish(out)?;
+    let stmt = field(&d,0,b"outer");
+    let body = field(&d,field(&d,field(&d,stmt,b"kind"),b"While"),b"body");
+    let outer = read(&d,0,stmt)?;
+    let inner = read(&d,0,item(&d,body,1))?;
+    assert outer.index == 0 && inner.index == 0;
+    assert outer.captures.len() == 3 && inner.captures.len() == 3;
+    for i in 0usize..3 { assert outer.captures[i] == i && inner.captures[i] == i; }
+    assert outer.carried.len() == 1 && outer.carried[0] == 3;
+    assert inner.carried.len() == 2 && inner.carried[0] == 3 && inner.carried[1] == 4;
+    assert outer.jumps.len() == 3 && inner.jumps.len() == 4;
+    let ret = name(outer.jumps[0])?;
+    let br = name(outer.jumps[1])?;
+    let cont = name(outer.jumps[2])?;
+    assert equal(&ret,b"ret") && equal(&br,b"br2") && equal(&cont,b"cont1");
+    assert inner.jumps[0].kind == RETURN;
+    assert inner.jumps[1].kind == BREAK && inner.jumps[1].depth == 1;
+    assert inner.jumps[2].kind == BREAK && inner.jumps[2].depth == 3;
+    assert inner.jumps[3].kind == CONTINUE && inner.jumps[3].depth == 2;
+    let bindings = bind(&outer)?;
+    let done = finish(&inner)?;
+    assert equal(&bindings,b"let v0 := (c).1; let v1 := (c).2.1; let v2 := (c).2.2; let tick := (s).1; let v3 := (s).2; ");
+    assert equal(&done,b"some (.inr (.done (tick, v3, v4)))");
+    Some(())
+}
+
+#[test]
+fn child_loops_rebase_escaping_jumps_and_keep_their_own_scope() uses alloc {
+    assert nested() == Some(());
+}
+
+fn projected() -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"locals\":[{},{},{},{},{},{},{},{},{},{},{},{},{},{}],\"params\":[{\"local\":13,\"mode\":\"RefMut\"}],\"kind\":{\"While\":{\"head\":[],\"cond\":{\"Const\":{\"Bool\":true}},\"body\":[");
+    put(&mut out,b"{\"kind\":{\"BoundsCheck\":{\"dst\":7,\"index\":{\"Copy\":2},\"place\":{\"local\":1,\"proj\":[]}}}},");
+    put(&mut out,b"{\"kind\":{\"Assign\":{\"place\":{\"local\":4,\"proj\":[{\"Range\":[5,6]},{\"Index\":7}]},\"src\":{\"Copy\":3}}}},");
+    put(&mut out,b"{\"kind\":{\"Switch\":{\"scrutinee\":{\"Copy\":0},\"arms\":[{\"pattern\":{\"Some\":8},\"body\":[{\"kind\":{\"Assign\":{\"place\":{\"local\":8,\"proj\":[]},\"src\":{\"Copy\":3}}}}]},");
+    put(&mut out,b"{\"pattern\":{\"Bind\":{\"variant\":0,\"binds\":[9,null,10]}},\"body\":[{\"kind\":{\"Call\":{\"args\":[{\"Mut\":{\"local\":10,\"proj\":[]}},{\"Value\":{\"Copy\":9}},{\"Const\":99}],\"dst\":null}}}]}]}}},");
+    put(&mut out,b"{\"kind\":{\"Let\":{\"dst\":11,\"rv\":{\"Variant\":{\"ty\":27,\"index\":1,\"fields\":[{\"Move\":12}]}}}}},{\"kind\":\"Unreachable\"}]}}}");
+    let d = std::byte_writer::finish(out)?;
+    let layout = read(&d,0,0)?;
+    let expected = [0usize,1,2,3,5,6,12];
+    assert layout.captures.len() == expected.len();
+    for i in 0usize..expected.len() { assert layout.captures[i] == expected[i]; }
+    assert layout.carried.len() == 1 && layout.carried[0] == 4 && layout.jumps.len() == 0;
+    let done = finish(&layout)?;
+    assert equal(&done,b"some (.inr (tick, v4))");
+    Some(())
+}
+
+#[test]
+fn projections_reference_indices_and_arm_bindings_are_private() uses alloc {
+    assert projected() == Some(());
+}
+
+fn refused(kind: &[u8]) uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"locals\":[{}],\"kind\":{\"While\":{\"head\":[],\"cond\":{\"Copy\":0},\"body\":[{\"kind\":");
+    put(&mut out,&kind);
+    put(&mut out,b"}]}}}");
+    let doc = std::byte_writer::finish(out);
+    match doc {
+        Some(d) => {
+            let layout = read(&d,0,0);
+            match layout { Some(_) => { assert false; }, None => {}, }
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn missing_slots_and_unsupported_statements_refuse_the_layout() uses alloc {
+    refused(b"{\"Let\":{\"dst\":1,\"rv\":\"None\"}}");
+    refused(b"{\"Assign\":{\"place\":{\"local\":0,\"proj\":[{\"Index\":1}]},\"src\":{\"Copy\":0}}}");
+    refused(b"{\"Call\":{\"args\":[{\"Scratch\":0}],\"dst\":null}}");
+    refused(b"{\"Drop\":{\"place\":{\"local\":0,\"proj\":[]}}}");
+    refused(b"{\"VariantCheck\":{\"place\":{\"local\":0,\"proj\":[]},\"variant\":1}}");
+    refused(b"{\"RangeCheck\":{}}");
+    refused(b"{\"Spawn\":{}}");
+    refused(b"{\"WithLock\":{}}");
+}

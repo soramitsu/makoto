@@ -1,0 +1,646 @@
+// Checks of `ml_manifold_tsne`: affinities, the gradient from all pairs and from the tree, and
+// the iteration.
+//
+// With a directory as argument 1 the program runs all checks and writes tables to `tables.txt`
+// there, which `verify.py` computes again. Without an argument it prints the small tables only,
+// which `verify.py` asks of the interpreter. `bench.py` passes `-` and a task.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_manifold;
+mod ml_manifold_affinity;
+mod ml_manifold_judge;
+mod ml_manifold_links;
+mod ml_manifold_quadtree;
+mod ml_manifold_repulsion;
+mod ml_manifold_samples;
+mod ml_manifold_scores;
+mod ml_manifold_shepard;
+mod ml_manifold_text;
+mod ml_manifold_tsne;
+mod ml_manifold_tsne_steps;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_set;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_columns;
+mod ml_stats_means;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_stats_weighted;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_manifold::{Start, random};
+use ml_manifold_affinity::{Bandwidths, dense, sparse, usable_perplexity};
+use ml_manifold_judge::{alike, eighths, furthest};
+use ml_manifold_quadtree::{plant, repulsion};
+use ml_manifold_samples::{clusters, roll};
+use ml_manifold_scores::faithfulness;
+use ml_manifold_text::{counts, floats, same};
+use ml_manifold_tsne::{Method, Slope, Tsne, TsneConfig, slope, tree_slope, tsne, tsne_default};
+use ml_matrix::{Matrix, constant, copied, zeros};
+use ml_matrix_parts::take_rows;
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, permutation, seeded};
+use ml_real::NAN;
+use ml_text::parse_uint;
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(1) {
+        Ok(a) => { if ml_text::equal(&a, "-") { bench() } else { all(&mut r, &a) } }
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { small() } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+/// The small tables, for the interpreter.
+fn small() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    print_str("all checks and tables");
+    println();
+    edges(&mut r)?;
+    refusals(&mut r)?;
+    angles(&mut r)?;
+    clouds(&mut r)?;
+    repeats(&mut r)?;
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    large_tables(&mut b)?;
+    let text = b.finish()?;
+    let mut path = ml_vec::copied(&directory)?;
+    ml_vec::extend(&mut path, "/tables.txt")?;
+    let _n = write_file(&path, &text)?;
+    Ok(())
+}
+
+// Tables
+
+fn write_widths(b: &mut Buffer, w: &Bandwidths)
+    uses alloc
+{
+    floats(&mut b, "betas", &w.betas);
+    floats(&mut b, "perplexities", &w.perplexities);
+    let unmatched = [w.unmatched];
+    counts(&mut b, "unmatched", &unmatched);
+}
+
+/// Affinities between all pairs and among the nearest neighbours. `repeat` gives the first rows
+/// again at the end.
+fn affinity_case(b: &mut Buffer, seed: u64, n: usize, d: usize, asked: f64, repeat: bool) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let first = eighths(n, d, &mut g)?;
+    let x = if repeat { ml_matrix_parts::stack(&first, &first) } else { copied(&first) }?;
+    let plain = Metric::Euclidean;
+    let perplexity = usable_perplexity(asked, x.rows);
+    let shape = [x.rows, d];
+    counts(&mut b, "affinity", &shape);
+    floats(&mut b, "x", &x.data);
+    let both = [asked, perplexity];
+    floats(&mut b, "perplexity", &both);
+    let a = dense(&x, &plain, perplexity)?;
+    write_widths(&mut b, &a.widths);
+    floats(&mut b, "p", &a.p.data);
+    let s = sparse(&x, &plain, perplexity)?;
+    write_widths(&mut b, &s.widths);
+    let k = [s.neighbours];
+    counts(&mut b, "neighbours", &k);
+    counts(&mut b, "offsets", &s.p.offsets);
+    counts(&mut b, "indices", &s.p.indices);
+    floats(&mut b, "weights", &s.p.distances);
+    Ok(())
+}
+
+fn write_slope(b: &mut Buffer, s: &Slope)
+    uses alloc
+{
+    floats(&mut b, "gradient", &s.gradient.data);
+    let whole = [s.divergence, s.z];
+    floats(&mut b, "divergence", &whole);
+}
+
+/// The gradient at random places, and for places in the plane by the tree with four angles.
+fn slope_case(b: &mut Buffer, seed: u64, n: usize, dims: usize, spread: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let x = eighths(n, 3, &mut g)?;
+    let plain = Metric::Euclidean;
+    let a = dense(&x, &plain, usable_perplexity(5.0, n))?;
+    let y = random(n, dims, spread, &mut g)?;
+    let shape = [n, dims];
+    counts(&mut b, "slope", &shape);
+    floats(&mut b, "p", &a.p.data);
+    floats(&mut b, "y", &y.data);
+    let s = slope(&a, &y)?;
+    write_slope(&mut b, &s);
+    if dims == 2 {
+        let q = sparse(&x, &plain, usable_perplexity(5.0, n))?;
+        counts(&mut b, "offsets", &q.p.offsets);
+        counts(&mut b, "indices", &q.p.indices);
+        floats(&mut b, "weights", &q.p.distances);
+        let all = [0.0, 0.25, 0.5, 1.0];
+        floats(&mut b, "angles", &all);
+        for t in 0..4usize {
+            let s = tree_slope(&q, &y, all[t])?;
+            write_slope(&mut b, &s);
+        }
+    }
+    Ok(())
+}
+
+/// The places after some numbers of iterations.
+fn course_case(b: &mut Buffer, seed: u64, n: usize, ends: &[usize], method: Method) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let s = clusters(n, 3, 4, 4.0, &mut g)?;
+    let y = random(n, 2, 1e-4, &mut g)?;
+    let mut c = tsne_default();
+    c.tolerance = 0.0;
+    c.method = method;
+    c.start = Start::Given(copied(&y)?);
+    let shape = [
+        n,
+        4,
+        ends.len(),
+        match method {
+            Method::Exact => 0,
+            _ => 1,
+        },
+    ];
+    counts(&mut b, "course", &shape);
+    floats(&mut b, "x", &s.x.data);
+    floats(&mut b, "y", &y.data);
+    counts(&mut b, "ends", &ends);
+    for t in 0..ends.len() {
+        c.iterations = ends[t];
+        let m = tsne(&s.x, &c, &mut g)?;
+        floats(&mut b, "places", &m.embedding.points.data);
+        floats(&mut b, "objective", &m.embedding.objective);
+        counts(&mut b, "recorded", &m.embedding.recorded);
+    }
+    Ok(())
+}
+
+fn small_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    affinity_case(&mut b, 1, 9, 3, 2.5, false)?;
+    slope_case(&mut b, 2, 8, 2, 1.0)?;
+    let few = [1usize, 3];
+    course_case(&mut b, 3, 9, &few, Method::Exact)?;
+    course_case(&mut b, 4, 12, &few, Method::Tree(0.5))
+}
+
+fn large_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let asked = [1.0, 1.5, 5.0, 12.0, 30.0];
+    for t in 0..10usize {
+        affinity_case(
+            &mut b,
+            100 +% (t as u64),
+            2 +% 6 *% t,
+            1 +% t % 5,
+            asked[t % 5],
+            t % 4 == 3,
+        )?;
+    }
+    let sizes = [0.1, 1.0, 30.0];
+    for t in 0..9usize {
+        slope_case(&mut b, 200 +% (t as u64), 2 +% 9 *% t, 1 +% t % 3, sizes[t / 3 % 3])?;
+    }
+    slope_case(&mut b, 220, 60, 2, 1e-4)?;
+    slope_case(&mut b, 221, 75, 2, 8.0)?;
+    let ends = [1usize, 2, 5, 10, 20, 50, 100, 200, 250, 300, 500, 1000];
+    course_case(&mut b, 300, 45, &ends, Method::Exact)
+}
+
+// Checks
+
+fn failed<T>(outcome: &Result<T, Error>, code: u8) -> bool {
+    match outcome {
+        Ok(_) => false,
+        Err(e) => status(e) == code,
+    }
+}
+
+/// Check that `value` is at most `bound`, and print it when it is not.
+fn at_most(r: &mut Report, name: &[u8], value: f64, bound: f64)
+    uses io
+{
+    if !(value <= bound) {
+        print_str("value in 10^-12:");
+        print_str(" ");
+        print_uint((value * 1000000000000.0) as% u64);
+        println();
+    }
+    r.expect(&name, value <= bound);
+}
+
+fn millionths(v: f64)
+    uses io
+{
+    print_str(" ");
+    print_uint((v * 1000000.0 + 0.5) as% u64);
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(20);
+    let mut c = tsne_default();
+    c.iterations = 300;
+    let none = zeros(0, 3)?;
+    let m = tsne(&none, &c, &mut g)?;
+    r.expect("no rows", m.embedding.points.rows == 0 && m.embedding.points.cols == 2);
+    let one = eighths(1, 3, &mut g)?;
+    let m = tsne(&one, &c, &mut g)?;
+    r.expect("one row", only_zeros(&m.embedding.points.data) && m.divergence == 0.0);
+    for n in 2..6usize {
+        let few = eighths(n, 3, &mut g)?;
+        let m = tsne(&few, &c, &mut g)?;
+        r.expect("few rows", m.embedding.points.rows == n && m.perplexity <= 2.0);
+        c.method = Method::Tree(0.5);
+        let m = tsne(&few, &c, &mut g)?;
+        r.expect("few rows in a tree", m.embedding.points.rows == n && m.neighbours == n - 1);
+        c.method = Method::Exact;
+    }
+    // Equal rows have no perplexity but their number, and stay near each other.
+    let equal = constant(40, 3, 0.5)?;
+    let m = tsne(&equal, &c, &mut g)?;
+    r.expect("equal rows", m.widths.unmatched == 40 && m.embedding.points.rows == 40);
+    c.method = Method::Tree(0.5);
+    let m = tsne(&equal, &c, &mut g)?;
+    r.expect("equal rows in a tree", m.embedding.points.rows == 40);
+    // Repeated rows begin at one place. They repel each other once their affinity is below their
+    // share of the map, and rounding decides the direction, but they stay neighbours.
+    let s = eighths(30, 3, &mut g)?;
+    let twice = ml_matrix_parts::stack(&s, &s)?;
+    c.method = Method::Exact;
+    c.iterations = 1000;
+    let m = tsne(&twice, &c, &mut g)?;
+    let mut twin = filled(60, 0usize)?;
+    name_twins(&mut twin);
+    let share = alike(&m.embedding.points, &twin, 3)?;
+    at_most(&mut r, "repeated rows are neighbours", 1.0 / 3.0 - share, 0.05);
+    Ok(())
+}
+
+fn name_twins(twin: &mut [usize])
+    ensures twin.len() == old(twin).len()
+{
+    for i in 0..twin.len()
+        invariant twin.len() == old(twin).len()
+    {
+        twin[i] = i % 30;
+    }
+}
+
+fn only_zeros(v: &[f64]) -> bool {
+    for i in 0..v.len() {
+        if v[i] != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(21);
+    let x = eighths(9, 3, &mut g)?;
+    let mut bad = copied(&x)?;
+    poke(&mut bad.data, 4, NAN);
+    let c = tsne_default();
+    let outcome = tsne(&bad, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN", refused);
+    let mut c = tsne_default();
+    c.perplexity = 0.5;
+    let outcome = tsne(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a perplexity below 1", refused);
+    let mut c = tsne_default();
+    c.perplexity = NAN;
+    let outcome = tsne(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN as perplexity", refused);
+    let mut c = tsne_default();
+    c.method = Method::Tree(0.5);
+    c.dims = 3;
+    let outcome = tsne(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a tree in three dimensions", refused);
+    let mut c = tsne_default();
+    c.dims = 0;
+    let outcome = tsne(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no axes", refused);
+    // A learning rate far too large drives the places away, which is an error and not a map.
+    let mut c = tsne_default();
+    c.rate = 1e299;
+    let outcome = tsne(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("places that are not finite", refused);
+    Ok(())
+}
+
+fn poke(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// The error of the repulsion by the tree against the angle: the root of its mean square relative
+/// to that of the repulsion, and the relative error of the sum of `q`. Printed in 10^-9 for the
+/// README.
+fn angles(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(22);
+    let s = clusters(1500, 5, 10, 6.0, &mut g)?;
+    let mut c = tsne_default();
+    c.method = Method::Tree(0.5);
+    c.iterations = 400;
+    let m = tsne(&s.x, &c, &mut g)?;
+    let xs = ml_matrix::column(&m.embedding.points, 0)?;
+    let ys = ml_matrix::column(&m.embedding.points, 1)?;
+    let t = plant(&xs, &ys)?;
+    let n = xs.len();
+    let mut ex = filled(n, 0.0)?;
+    let mut ey = filled(n, 0.0)?;
+    let whole = repulsion(&t, 0.0, &mut ex, &mut ey);
+    let size = rough(&ex, &ey);
+    let all = [0.1, 0.2, 0.3, 0.5, 0.8, 1.2];
+    let mut before = 0.0;
+    for a in 0..6usize {
+        let mut fx = filled(n, 0.0)?;
+        let mut fy = filled(n, 0.0)?;
+        let some = repulsion(&t, all[a], &mut fx, &mut fy);
+        take_away(&mut fx, &ex);
+        take_away(&mut fy, &ey);
+        let off = rough(&fx, &fy) / size;
+        let z = f64_abs(some - whole) / whole;
+        print_str("angle");
+        millionths(all[a]);
+        millionths(off * 1000.0);
+        millionths(z * 1000.0);
+        println();
+        r.expect("the error grows with the angle", off >= before && off < 0.2 * all[a]);
+        before = off;
+    }
+    Ok(())
+}
+
+/// The root of the mean square.
+fn rough(x: &[f64], y: &[f64]) -> f64 {
+    f64_sqrt((ml_vector::dot(&x, &x) + ml_vector::dot(&y, &y)) / (x.len() as% f64))
+}
+
+fn take_away(x: &mut [f64], y: &[f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if i < y.len() {
+            x[i] = x[i] - y[i];
+        }
+    }
+}
+
+/// Print a line for the README: trustworthiness, continuity and the share of neighbours kept in
+/// millionths, for 10 neighbours.
+fn judge(name: &[u8], x: &Matrix, m: &Tsne) -> Result<f64, Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    let f = faithfulness(&x, &plain, &m.embedding.points, 10)?;
+    print_str("scores ");
+    print_bytes(&name);
+    millionths(f.trustworthiness);
+    millionths(f.continuity);
+    millionths(f.kept);
+    print_str(" divergence");
+    millionths(m.divergence);
+    print_str(" iterations ");
+    print_uint(m.embedding.iterations as u64);
+    print_str(" change");
+    millionths(m.change);
+    println();
+    Ok(f.trustworthiness)
+}
+
+/// Whether the objective goes down after 300 iterations, but for a thousandth.
+fn falling(recorded: &[usize], objective: &[f64]) -> bool {
+    for t in 0..objective.len() {
+        if t > 0 && t < recorded.len() && recorded[t - 1] >= 300 {
+            if objective[t] > objective[t - 1] * 1.001 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn clouds(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(23);
+    let s = clusters(1000, 5, 10, 6.0, &mut g)?;
+    let mut c = tsne_default();
+    c.method = Method::Exact;
+    let a = tsne(&s.x, &c, &mut g)?;
+    let share = alike(&a.embedding.points, &s.label, 10)?;
+    let t = judge("exact clusters", &s.x, &a)?;
+    r.expect("clusters from all pairs", share > 0.98 && t > 0.85);
+    r.expect("every perplexity matched", a.widths.unmatched == 0);
+    c.method = Method::Tree(0.5);
+    let b = tsne(&s.x, &c, &mut g)?;
+    let share = alike(&b.embedding.points, &s.label, 10)?;
+    let t = judge("tree clusters", &s.x, &b)?;
+    r.expect("clusters from the tree", share > 0.98 && t > 0.85 && b.tree);
+    let close = f64_abs(a.divergence - b.divergence);
+    r.expect("nearly the same divergence", close < 0.1 * a.divergence);
+    c.start = Start::Random;
+    let b = tsne(&s.x, &c, &mut g)?;
+    let share = alike(&b.embedding.points, &s.label, 10)?;
+    let _t = judge("tree clusters from a random start", &s.x, &b)?;
+    r.expect("clusters from a random start", share > 0.98);
+    let s = roll(1000, &mut g)?;
+    let c = tsne_default();
+    let m = tsne(&s.x, &c, &mut g)?;
+    let t = judge("exact roll", &s.x, &m)?;
+    r.expect("the roll", t > 0.98 && !m.tree);
+    // The divergence falls once the exaggeration is over.
+    let falls = falling(&m.embedding.recorded, &m.embedding.objective);
+    r.expect("a falling divergence", falls && m.embedding.objective.len() > 7);
+    Ok(())
+}
+
+/// The same seed gives the same bits. Rows in another order give the same first steps.
+fn repeats(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(24);
+    let s = clusters(300, 3, 6, 5.0, &mut g)?;
+    let mut c = tsne_default();
+    c.iterations = 300;
+    c.start = Start::Random;
+    c.method = Method::Exact;
+    let mut g1 = seeded(25);
+    let mut g2 = seeded(25);
+    let a = tsne(&s.x, &c, &mut g1)?;
+    let b = tsne(&s.x, &c, &mut g2)?;
+    r.expect("all pairs twice", same(&a.embedding.points.data, &b.embedding.points.data));
+    c.method = Method::Tree(0.5);
+    let a = tsne(&s.x, &c, &mut g1)?;
+    let b = tsne(&s.x, &c, &mut g2)?;
+    r.expect("the tree twice", same(&a.embedding.points.data, &b.embedding.points.data));
+    let order = permutation(300, &mut g)?;
+    let u = take_rows(&s.x, &order)?;
+    // The early iterations double any difference, so only the first ones are compared.
+    c.start = Start::Principal;
+    c.iterations = 10;
+    c.method = Method::Exact;
+    let a = tsne(&s.x, &c, &mut g)?;
+    let b = tsne(&u, &c, &mut g)?;
+    let wanted = take_rows(&a.embedding.points, &order)?;
+    let size = ml_vector::largest_abs(&wanted.data);
+    let off = furthest(&wanted.data, &b.embedding.points.data);
+    at_most(&mut r, "rows in another order", off / size, 1e-8);
+    Ok(())
+}
+
+// Timing
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let a = argument(i)?;
+    let n = parse_uint(&a)?;
+    Ok(n as usize)
+}
+
+/// `- WORK ROWS ITERATIONS`: 5 clusters in 10 dimensions, embedded with all pairs for 1 and by
+/// the tree for 2.
+fn bench() -> Result<(), Error>
+    uses io, env, alloc
+{
+    let work = number(2)?;
+    let n = number(3)?;
+    let mut g = seeded(1);
+    let s = clusters(n, 5, 10, 6.0, &mut g)?;
+    let mut c = tsne_default();
+    c.iterations = number(4)?;
+    c.tolerance = 0.0;
+    c.method = if work == 1 { Method::Exact } else { Method::Tree(0.5) };
+    if work == 0 {
+        print_uint(s.x.rows as u64);
+    } else {
+        let m = tsne(&s.x, &c, &mut g)?;
+        print_uint(m.embedding.iterations as u64);
+        millionths(m.divergence);
+    }
+    println();
+    Ok(())
+}

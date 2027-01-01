@@ -1,0 +1,244 @@
+// Free polyhexes in axial coordinates. A shape of n <= 16 cells is one
+// u128: bytes (q | r << 4) in ascending order, both minima zero. The free
+// key is the smallest such value over the twelve lattice symmetries.
+pub const SHIFT: i64 = 64;
+
+pub fn step_q(k: usize) -> i64 {
+    if k == 0 || k == 5 { 1 } else if k == 2 || k == 3 { -1 } else { 0 }
+}
+
+pub fn step_r(k: usize) -> i64 {
+    if k == 1 || k == 2 { 1 } else if k == 4 || k == 5 { -1 } else { 0 }
+}
+
+pub fn cell(key: u128, i: usize) -> usize {
+    ((key >> ((8*i) as u32)) & 255) as usize
+}
+
+pub fn cell_q(key: u128, i: usize) -> i64 { (cell(key, i) & 15) as i64 }
+pub fn cell_r(key: u128, i: usize) -> i64 { (cell(key, i) >> 4) as i64 }
+
+fn turn(q: i64, r: i64, t: usize, second: bool) -> i64 {
+    let a = if t >= 6 { r } else { q };
+    let b = if t >= 6 { q } else { r };
+    let k = t % 6;
+    let x = if k == 0 { a } else if k == 1 { 0-b } else if k == 2 { 0-a-b }
+            else if k == 3 { 0-a } else if k == 4 { b } else { a+b };
+    let y = if k == 0 { b } else if k == 1 { a+b } else if k == 2 { a }
+            else if k == 3 { 0-b } else if k == 4 { 0-a-b } else { 0-a };
+    if second { y } else { x }
+}
+
+// Pack one orientation. Cells may arrive in any order and at any offset.
+pub fn oriented(qs: &[i64], rs: &[i64], n: usize, t: usize) -> u128 {
+    assert n > 0 && n <= 16;
+    let mut low_q = i64::MAX;
+    let mut low_r = i64::MAX;
+    for i in 0usize..n {
+        let q = turn(qs[i], rs[i], t, false);
+        let r = turn(qs[i], rs[i], t, true);
+        if q < low_q { low_q = q; }
+        if r < low_r { low_r = r; }
+    }
+    let mut sorted = [0usize; 16];
+    for i in 0usize..n {
+        let q = (turn(qs[i], rs[i], t, false) - low_q) as usize;
+        let r = (turn(qs[i], rs[i], t, true) - low_r) as usize;
+        assert q < 16 && r < 16;
+        let value = q + 16*r;
+        let mut j = i;
+        while j > 0 && sorted[j-1] > value {
+            sorted[j] = sorted[j-1];
+            j -= 1;
+        }
+        sorted[j] = value;
+    }
+    let mut key = 0u128;
+    for i in 0usize..n { key = key | ((sorted[i] as u128) << ((8*i) as u32)); }
+    key
+}
+
+pub fn free(qs: &[i64], rs: &[i64], n: usize) -> u128 {
+    let mut best = u128::MAX;
+    for t in 0usize..12 {
+        let key = oriented(&qs, &rs, n, t);
+        if key < best { best = key; }
+    }
+    best
+}
+
+pub fn unpack(key: u128, n: usize, qs: &mut [i64], rs: &mut [i64]) {
+    for i in 0usize..n { qs[i] = cell_q(key, i); rs[i] = cell_r(key, i); }
+}
+
+pub fn holds(key: u128, n: usize, q: i64, r: i64) -> bool {
+    for i in 0usize..n {
+        if cell_q(key, i) == q && cell_r(key, i) == r { return true; }
+    }
+    false
+}
+
+// The largest hex distance between two cells, the same in every orientation.
+pub fn reach(key: u128, n: usize) -> usize {
+    let mut most = 0i64;
+    for i in 0usize..n {
+        for j in 0usize..n {
+            let dq = cell_q(key, i) - cell_q(key, j);
+            let dr = cell_r(key, i) - cell_r(key, j);
+            if dq > most { most = dq; }
+            if dr > most { most = dr; }
+            if dq+dr > most { most = dq+dr; }
+        }
+    }
+    most as usize
+}
+
+// Occupied neighbours of a position, and maximal occupied runs around it.
+pub fn around(key: u128, n: usize, q: i64, r: i64, runs: bool) -> usize {
+    let mut count = 0usize;
+    let mut last = holds(key, n, q+step_q(5), r+step_r(5));
+    for k in 0usize..6 {
+        let now = holds(key, n, q+step_q(k), r+step_r(k));
+        if now && (!runs || !last) { count += 1; }
+        last = now;
+    }
+    count
+}
+
+// A connected cell set has Euler characteristic cells - pairs + triples,
+// which is one exactly when it is hole-free.
+pub fn hole_free(key: u128, n: usize) -> bool {
+    let mut pairs = 0i64;
+    let mut triples = 0i64;
+    for i in 0usize..n {
+        let q = cell_q(key, i);
+        let r = cell_r(key, i);
+        for k in 0usize..6 {
+            if holds(key, n, q+step_q(k), r+step_r(k)) {
+                pairs += 1;
+                let m = (k+1) % 6;
+                if holds(key, n, q+step_q(m), r+step_r(m)) { triples += 1; }
+            }
+        }
+    }
+    (n as i64) - pairs/2 + triples/3 == 1
+}
+
+fn slot(key: u128, size: usize) -> usize {
+    let folded = (key as% u64) ^ (((key >> 64) as u64) *% 0x9e3779b97f4a7c15);
+    let mixed = (folded ^ (folded >> 29)) *% 0xbf58476d1ce4e5b9;
+    ((mixed ^ (mixed >> 32)) as usize) & (size-1)
+}
+
+// Lists hold two words per key, as in point.mkt. Returns every free shape
+// of n+1 cells containing a listed shape, once each.
+// Starting from the complete n-cell list gives the complete next list.
+pub fn grow(list: &[u64], n: usize) -> Vec<u64> uses alloc {
+    assert n > 0 && n < 16;
+    let mut size = 64usize;
+    // A small selected parent set can have far more distinct children
+    // per parent than a complete census. There are at most 6*n attempted
+    // extensions per two-word key. Keep the load strictly below half.
+    while size <= 6*n*list.len() { size = 2*size; }
+    let mut slots: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut slots, size);
+    for i in 0usize..size { vec_push(&mut slots, 0usize); }
+    let mut out: Vec<u64> = vec_new();
+    let mut qs = [0i64; 16];
+    let mut rs = [0i64; 16];
+    for s in 0usize..list.len()/2 {
+        let key = point::get(&list, s);
+        for i in 0usize..n {
+            for k in 0usize..6 {
+                unpack(key, n, &mut qs, &mut rs);
+                let q = qs[i] + step_q(k);
+                let r = rs[i] + step_r(k);
+                if holds(key, n, q, r) { continue; }
+                qs[n] = q;
+                rs[n] = r;
+                let next = free(&qs, &rs, n+1);
+                let mut at = slot(next, size);
+                while slots[at] != 0 && point::get(&out, slots[at]-1) != next { at = (at+1) & (size-1); }
+                if slots[at] == 0 {
+                    assert vec_try_reserve(&mut out, 2);
+                    vec_push(&mut out, next as% u64);
+                    vec_push(&mut out, (next >> 64) as u64);
+                    slots[at] = out.len()/2;
+                    assert out.len() <= size;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn free_counts() uses alloc {
+    // Published counts of free polyhexes, holes included, for 2 to 7 cells.
+    let expected = [1usize, 3, 7, 22, 82, 333];
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, 0u64);
+    vec_push(&mut list, 0u64);
+    for n in 1usize..7 {
+        let next = grow(&list, n);
+        assert next.len() == 2*expected[n-1];
+        let mut rings = 0usize;
+        for i in 0usize..next.len()/2 { if !hole_free(point::get(&next, i), n+1) { rings += 1; } }
+        // The six-cell ring is the smallest shape with a hole.
+        assert rings == if n < 5 { 0usize } else if n == 5 { 1 } else { 2 };
+        list = next;
+    }
+}
+
+#[test]
+fn symmetries_share_a_key() {
+    let qs = [0i64, 1, 2, 2, 5];
+    let rs = [0i64, 0, 0, 1, -3];
+    let key = free(&qs, &rs, 5);
+    let mut a = [0i64; 5];
+    let mut b = [0i64; 5];
+    let mut distinct = 0usize;
+    for t in 0usize..12 {
+        for i in 0usize..5 {
+            a[i] = turn(qs[i], rs[i], t, false) + 7;
+            b[i] = turn(qs[i], rs[i], t, true) - 4;
+        }
+        assert free(&a, &b, 5) == key;
+        if oriented(&qs, &rs, 5, t) != oriented(&qs, &rs, 5, 0) { distinct += 1; }
+    }
+    assert distinct == 11;
+    a[0] += 1;
+    assert free(&a, &b, 5) != key;
+}
+
+#[test]
+fn few_parents_many_children() uses alloc {
+    // A bar of eight cells has 20 neighbours in six symmetry classes: one
+    // at the ends and five along the sides.
+    let bar = [0x0706050403020100u64, 0];
+    let bar_children = grow(&bar, 8); assert bar_children.len() == 2*6;
+    // Ten spread-out parents have more children per parent than a complete
+    // list. Each child must still be one of the complete seven-cell shapes.
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, 0u64);
+    vec_push(&mut list, 0u64);
+    for n in 1usize..6 { let next = grow(&list, n); list = next; }
+    let mut some: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut some, 20);
+    for i in 0usize..10 {
+        vec_push(&mut some, list[16*i]);
+        vec_push(&mut some, list[16*i+1]);
+    }
+    let whole = grow(&list, 6);
+    let part = grow(&some, 6);
+    assert part.len() > 2*10*4 && part.len() < whole.len();
+    for i in 0usize..part.len()/2 {
+        let mut hits = 0usize;
+        for j in 0usize..whole.len()/2 {
+            if point::get(&part, i) == point::get(&whole, j) { hits += 1; }
+        }
+        assert hits == 1;
+    }
+}

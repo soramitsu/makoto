@@ -1,0 +1,484 @@
+use ml_exp::exp;
+use ml_geometry::{Turn, swing};
+use ml_order_links::{real, set_real};
+use ml_real::{PI, TAU, clamp, max, min};
+use ml_sets_oval::{flag, Regions, disc, regions};
+use ml_trig::sin_cos;
+use ml_vec::{copied, filled, push};
+
+pub fn fit(sizes: &[f64]) -> Result<Fitted, Error> {
+    let n: usize = if sizes.len() == 2 {
+        1
+    } else {
+        if sizes.len() == 4 { 2 } else { if sizes.len() == 8 { 3 } else { 0 } }
+    };
+    if n == 0 {
+        return Err(Error::Shape);
+    }
+    let wanted = shares(&sizes)?;
+    let mut radii: Vec<f64> = vec_new();
+    for i in 0..n {
+        let s = joint(&wanted, flag(i));
+        if !(s > 0.0) {
+            return Err(Error::Domain);
+        }
+        push(&mut radii, f64_sqrt(s / PI))?;
+    }
+    let first = placed(&wanted, &radii)?;
+    let mut best = judged(first, &wanted)?;
+    if n == 3 && best.error > EXACT {
+        best = better(best, &wanted, true)?;
+        if best.error > EXACT {
+            let ovals = opened(&best.ovals)?;
+            let start = judged(ovals, &wanted)?;
+            best = nearer(best, better(start, &wanted, false)?);
+        }
+        let mut seed: u64 = 20271226;
+        for k in 0..STARTS {
+            if best.error > EXACT {
+                seed = seed *% 6364136223846793005 +% 1442695040888963407;
+                let start = judged(shaken(&radii, seed)?, &wanted)?;
+                best = nearer(best, better(start, &wanted, false)?);
+            }
+        }
+    }
+    best.ovals = upright(&best.ovals)?;
+    if best.error > EXACT {
+        return in_shares(best, &wanted);
+    }
+    Ok(best)
+}
+
+/// The search compares areas with shares of a whole of 1. If it ends with others, the whole has another area, by which all are divided
+/// here, because a reader sees the shares.
+fn in_shares(f: Fitted, wanted: &[f64]) -> Result<Fitted, Error>
+    uses alloc
+{
+    let mut sum: f64 = 0.0;
+    for m in 0..f.areas.len() {
+        sum += f.areas[m];
+    }
+    if !(sum > 0.0) {
+        return Ok(f);
+    }
+    judged(scaled(&f.ovals, 1.0 / f64_sqrt(sum))?, &wanted)
+}
+
+fn scaled(ovals: &[Oval], part: f64) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let mut out: Vec<Oval> = vec_new();
+    for i in 0..ovals.len() {
+        let e = ovals[i];
+        push(
+            &mut out,
+            Oval { x: part * e.x, y: part * e.y, a: part * e.a, b: part * e.b, turn: e.turn },
+        )?;
+    }
+    Ok(out)
+}
+
+/// Sizes as shares of their sum.
+fn shares(sizes: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut most: f64 = 0.0;
+    for m in 0..sizes.len() {
+        if m > 0 {
+            if !ml_real::is_finite(sizes[m]) || sizes[m] < 0.0 {
+                return Err(Error::Domain);
+            }
+            most = max(most, sizes[m]);
+        }
+    }
+    if !(most > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut sum: f64 = 0.0;
+    for m in 0..sizes.len() {
+        if m > 0 {
+            sum += sizes[m] / most;
+        }
+    }
+    let mut out: Vec<f64> = vec_new();
+    for m in 0..sizes.len() {
+        push(&mut out, if m > 0 { sizes[m] / most / sum } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+/// The size of everything that is in all sets of `mask`.
+fn joint(wanted: &[f64], mask: usize) -> f64 {
+    let mut sum: f64 = 0.0;
+    for m in 0..wanted.len() {
+        if m & mask == mask {
+            sum += wanted[m];
+        }
+    }
+    sum
+}
+
+/// Two radii and the distance at which their circles have a common area. If the distance is not unique, it is the least and the greatest one,
+/// and `like` is the one that looks best.
+#[derive(Copy)]
+struct Apart {
+    low: f64,
+    high: f64,
+    like: f64,
+}
+
+fn apart(r: f64, q: f64, common: f64) -> Result<Apart, Error>
+    uses alloc
+{
+    let least = f64_abs(r - q);
+    let smaller = min(r, q);
+    if common <= 0.0 {
+        return Ok(Apart { low: r + q, high: 1e3, like: 1.08 * (r + q) });
+    }
+    if common >= PI * smaller * smaller * (1.0 - 1e-14) {
+        return Ok(Apart { low: 0.0, high: least, like: 0.6 * least });
+    }
+    let mut lo = least;
+    let mut hi = r + q;
+    for step in 0..100u32 {
+        let d = 0.5 * (lo + hi);
+        let pair = [disc(0.0, 0.0, r), disc(d, 0.0, q)];
+        let found = regions(&pair)?;
+        if d <= lo || d >= hi {
+            break;
+        }
+        if real(&found.areas, 3) > common {
+            lo = d;
+        } else {
+            hi = d;
+        }
+    }
+    let d = 0.5 * (lo + hi);
+    Ok(Apart { low: d, high: d, like: d })
+}
+
+/// Circles with the distances that the common areas of pairs ask for, as far as three distances can go together.
+fn placed(wanted: &[f64], radii: &[f64]) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let mut out: Vec<Oval> = vec_new();
+    let r0 = real(&radii, 0);
+    push(&mut out, disc(0.0, 0.0, r0))?;
+    if radii.len() < 2 {
+        return Ok(out);
+    }
+    let r1 = real(&radii, 1);
+    let a = apart(r0, r1, joint(&wanted, 3))?;
+    if radii.len() < 3 {
+        push(&mut out, disc(a.like, 0.0, r1))?;
+        return Ok(out);
+    }
+    let r2 = real(&radii, 2);
+    let b = apart(r0, r2, joint(&wanted, 5))?;
+    let c = apart(r1, r2, joint(&wanted, 6))?;
+    // Distances that are free give way to the others.
+    let d01 = between(a, b.like, c.like);
+    let d02 = between(b, d01, c.like);
+    let d12 = between(c, d01, d02);
+    push(&mut out, disc(d01, 0.0, r1))?;
+    let cos = if d01 > 0.0 && d02 > 0.0 {
+        clamp((d01 * d01 + d02 * d02 - d12 * d12) / (2.0 * d01 * d02), -1.0, 1.0)
+    } else {
+        0.0
+    };
+    push(&mut out, disc(d02 * cos, 0.0 - d02 * f64_sqrt(1.0 - cos * cos), r2))?;
+    Ok(out)
+}
+
+/// The distance of a pair that forms a triangle with two others, as far as the pair is free to.
+fn between(a: Apart, p: f64, q: f64) -> f64 {
+    clamp(clamp(a.like, f64_abs(p - q), p + q), a.low, a.high)
+}
+
+fn judged(ovals: Vec<Oval>, wanted: &[f64]) -> Result<Fitted, Error>
+    uses alloc
+{
+    let mut found = regions(&ovals)?;
+    let areas = mem_replace(&mut found.areas, vec_new());
+    Ok(with_areas(ovals, areas, copied(&wanted)?))
+}
+
+fn with_areas(ovals: Vec<Oval>, areas: Vec<f64>, wanted: Vec<f64>) -> Fitted {
+    let mut error: f64 = 0.0;
+    for m in 0..areas.len() {
+        error = max(error, f64_abs(areas[m] - real(&wanted, m)));
+    }
+    let mut round = true;
+    for i in 0..ovals.len() {
+        round = round && ovals[i].a == ovals[i].b;
+    }
+    Fitted { ovals: ovals, areas: areas, wanted: wanted, error: error, round: round }
+}
+
+fn nearer(a: Fitted, b: Fitted) -> Fitted {
+    if b.error < a.error { b } else { a }
+}
+
+/// Half the sum of the squares of the errors.
+fn cost(f: &Fitted) -> f64 {
+    let mut sum: f64 = 0.0;
+    for m in 0..f.areas.len() {
+        let e = f.areas[m] - real(&f.wanted, m);
+        sum += 0.5 * e * e;
+    }
+    sum
+}
+
+/// Improve an arrangement by the method of Levenberg and Marquardt. There are more unknowns than areas, so each step is the
+/// shortest one that has its effect.
+fn better(start: Fitted, wanted: &[f64], round: bool) -> Result<Fitted, Error>
+    uses alloc
+{
+    let mut now = start;
+    let mut damp: f64 = 1e-3;
+    for step in 0..150u32 {
+        if now.error <= 0.01 * EXACT || damp > 1e8 {
+            break;
+        }
+        let slopes = slopes_of(&now.ovals, round)?;
+        let move_ = step_for(&now, &slopes, damp)?;
+        let next = judged(moved(&now.ovals, &move_)?, &wanted)?;
+        if cost(&next) < cost(&now) {
+            now = next;
+            damp = max(damp * 0.2, 1e-14);
+        } else {
+            damp = damp * 5.0;
+        }
+    }
+    Ok(now)
+}
+
+/// The slopes of all areas, five for each ellipse. For circles both axes change together, by the mean of what they would do alone, and nothing turns.
+fn slopes_of(ovals: &[Oval], round: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut found = regions(&ovals)?;
+    let mut all = mem_replace(&mut found.slopes, vec_new());
+    if round {
+        level_out(&mut all);
+    }
+    Ok(all)
+}
+
+fn level_out(all: &mut [f64]) {
+    for k in 0..all.len() / 5 {
+        let mean = 0.5 * (real(&all, 5 *% k +% 2) + real(&all, 5 *% k +% 3));
+        set_real(&mut all, 5 *% k +% 2, mean);
+        set_real(&mut all, 5 *% k +% 3, mean);
+        set_real(&mut all, 5 *% k +% 4, 0.0);
+    }
+}
+
+/// The step `J' z` with `(J J' + damp I) z = wanted - areas`.
+fn step_for(f: &Fitted, slopes: &[f64], damp: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let rows = f.areas.len();
+    let wide = 5 *% f.ovals.len();
+    let mut a = filled(rows *% rows, 0.0)?;
+    let mut z: Vec<f64> = vec_new();
+    let mut trace: f64 = 0.0;
+    for m in 0..rows {
+        push(&mut z, real(&f.wanted, m) - f.areas[m])?;
+        for q in 0..rows {
+            let mut sum: f64 = 0.0;
+            for k in 0..wide {
+                sum += real(&slopes, m *% wide +% k) * real(&slopes, q *% wide +% k);
+            }
+            set_real(&mut a, m *% rows +% q, sum);
+            if m == q {
+                trace += sum;
+            }
+        }
+    }
+    for m in 0..rows {
+        let own = real(&a, m *% rows +% m) + damp * max(trace, 1e-12);
+        set_real(&mut a, m *% rows +% m, own);
+    }
+    solve(&mut a, &mut z, rows);
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..wide {
+        let mut sum: f64 = 0.0;
+        for m in 0..rows {
+            sum += real(&slopes, m *% wide +% k) * real(&z, m);
+        }
+        push(&mut out, sum)?;
+    }
+    Ok(out)
+}
+
+/// Solve a symmetric positive system in place, by elimination without exchanges.
+fn solve(a: &mut [f64], z: &mut [f64], n: usize) {
+    for p in 0..n {
+        let d = real(&a, p *% n +% p);
+        for i in 0..n {
+            if i > p && d > 0.0 {
+                let f = real(&a, i *% n +% p) / d;
+                for k in 0..n {
+                    if k >= p {
+                        let x = real(&a, i *% n +% k) - f * real(&a, p *% n +% k);
+                        set_real(&mut a, i *% n +% k, x);
+                    }
+                }
+                let y = real(&z, i) - f * real(&z, p);
+                set_real(&mut z, i, y);
+            }
+        }
+    }
+    for back in 0..n {
+        let p = n -% 1 -% back;
+        let mut x = real(&z, p);
+        for k in 0..n {
+            if k > p {
+                x -= real(&a, p *% n +% k) * real(&z, k);
+            }
+        }
+        let d = real(&a, p *% n +% p);
+        set_real(&mut z, p, if d > 0.0 { x / d } else { 0.0 });
+    }
+}
+
+/// The ellipses after a step. No axis changes by more than a third at once, and none gets longer than allowed.
+fn moved(ovals: &[Oval], step: &[f64]) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let mut out: Vec<Oval> = vec_new();
+    for i in 0..ovals.len() {
+        let o = ovals[i];
+        let near = 0.5 * max(o.a, o.b);
+        let mut a = o.a * exp(clamp(real(&step, 5 *% i +% 2), -0.3, 0.3));
+        let mut b = o.b * exp(clamp(real(&step, 5 *% i +% 3), -0.3, 0.3));
+        a = min(a, LONGEST * b);
+        b = min(b, LONGEST * a);
+        let t = sin_cos(clamp(real(&step, 5 *% i +% 4), -0.5, 0.5));
+        let d = swing(Turn { cos: t.cos, sin: t.sin }, o.turn.cos, o.turn.sin);
+        let whole = f64_sqrt(d.x * d.x + d.y * d.y);
+        push(
+            &mut out,
+            Oval {
+                x: o.x + clamp(real(&step, 5 *% i), 0.0 - near, near),
+                y: o.y + clamp(real(&step, 5 *% i +% 1), 0.0 - near, near),
+                a: a,
+                b: b,
+                turn: Turn { cos: d.x / whole, sin: d.y / whole },
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// Circles as ellipses whose first axes point away from the middle of all, a little longer than the second ones: circles alone would never turn.
+fn opened(ovals: &[Oval]) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let n = ovals.len() as% f64;
+    let mut x: f64 = 0.0;
+    let mut y: f64 = 0.0;
+    for i in 0..ovals.len() {
+        x += ovals[i].x / n;
+        y += ovals[i].y / n;
+    }
+    let mut out: Vec<Oval> = vec_new();
+    for i in 0..ovals.len() {
+        let o = ovals[i];
+        let dx = o.x - x;
+        let dy = o.y - y;
+        let d = f64_sqrt(dx * dx + dy * dy);
+        let turn = if d > 0.0 { Turn { cos: dx / d, sin: dy / d } } else { o.turn };
+        push(&mut out, Oval { x: o.x, y: o.y, a: 1.02 * o.a, b: o.b / 1.02, turn: turn })?;
+    }
+    Ok(out)
+}
+
+/// A number from 0 to 1 from the upper bits of a state.
+fn chance(seed: u64, k: usize) -> f64 {
+    let mut x = seed;
+    for i in 0..k +% 1 {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+    }
+    ((x >> 12) as% f64) / 4503599627370496.0
+}
+
+/// Ellipses of the right areas at random places.
+fn shaken(radii: &[f64], seed: u64) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let mut out: Vec<Oval> = vec_new();
+    for i in 0..radii.len() {
+        let k = 4 *% i;
+        let far = 1.2 * radii[i] * f64_sqrt(chance(seed, k));
+        let at = sin_cos(TAU * chance(seed, k +% 1));
+        let long = exp(0.8 * chance(seed, k +% 2));
+        let turn = sin_cos(PI * chance(seed, k +% 3));
+        push(
+            &mut out,
+            Oval {
+                x: far * at.cos,
+                y: far * at.sin,
+                a: radii[i] * long,
+                b: radii[i] / long,
+                turn: Turn { cos: turn.cos, sin: turn.sin },
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// Turn and mirror an arrangement so that the second ellipse is at the right of the first one and the third one below them, with the middle of
+/// all at the origin.
+fn upright(ovals: &[Oval]) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let n = ovals.len() as% f64;
+    let mut x: f64 = 0.0;
+    let mut y: f64 = 0.0;
+    for i in 0..ovals.len() {
+        x += ovals[i].x / n;
+        y += ovals[i].y / n;
+    }
+    let mut turn = Turn { cos: 1.0, sin: 0.0 };
+    if ovals.len() > 1 {
+        let dx = ovals[1].x - ovals[0].x;
+        let dy = ovals[1].y - ovals[0].y;
+        let d = f64_sqrt(dx * dx + dy * dy);
+        if d > 0.0 {
+            turn = Turn { cos: dx / d, sin: 0.0 - dy / d };
+        }
+    }
+    let mut out: Vec<Oval> = vec_new();
+    for i in 0..ovals.len() {
+        let o = ovals[i];
+        let at = swing(turn, o.x - x, o.y - y);
+        let d = swing(turn, o.turn.cos, o.turn.sin);
+        push(
+            &mut out,
+            Oval { x: at.x, y: at.y, a: o.a, b: o.b, turn: Turn { cos: d.x, sin: d.y } },
+        )?;
+    }
+    if ovals.len() < 3 {
+        return Ok(out);
+    }
+    let above = out.len() > 2 && out[2].y > out[0].y;
+    mirror(&mut out, above);
+    Ok(out)
+}
+
+fn mirror(all: &mut [Oval], above: bool) {
+    for i in 0..all.len() {
+        if above {
+            let o = all[i];
+            all[i] = Oval {
+                x: o.x,
+                y: 0.0 - o.y,
+                a: o.a,
+                b: o.b,
+                turn: Turn { cos: o.turn.cos, sin: 0.0 - o.turn.sin },
+            };
+        }
+    }
+}

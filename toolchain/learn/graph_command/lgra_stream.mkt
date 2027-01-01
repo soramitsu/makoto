@@ -1,0 +1,198 @@
+// Row counts as wide as usize, and blocks of periodic rows.
+use cert_text::List;
+use cert_text::entry;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+use lstr_rows::Rows;
+
+fn in_range(weights: &[i64], n: usize) -> bool {
+    let mut lo = weights[n];
+    let mut hi = weights[n];
+    for i in 0usize..n {
+        if weights[i] < 0 { lo += 255*weights[i]; } else { hi += 255*weights[i]; }
+    }
+    lo >= 0 && hi <= 255
+}
+
+// Put the heads of a row into the transition. A head has the weights of the
+// context and then its bias. False if a clip could act on some context.
+fn step(model: &[u64], row: &[i64], out: &mut [i64]) -> bool {
+    let n = model[0] as usize;
+    let channels = model[1] as usize;
+    for c in 0usize..channels {
+        let at = 128+14*c;
+        if model[at+n+channels] != 255 { return false; }
+        for i in 0usize..n { out[5*c+i] = lgra_clip::value(model[at+i]); }
+        out[5*c+n] = lgra_clip::value(model[at+13]);
+        for j in 0usize..channels {
+            let w = lgra_clip::value(model[at+n+j]);
+            for i in 0usize..n+1 { out[5*c+i] = out[5*c+i]+w*row[5*j+i]; }
+        }
+        if !in_range(&out[5*c..5*c+5],n) { return false; }
+    }
+    true
+}
+
+/// The second row of a decoder with period two, as packed heads of fourteen
+/// words, or nothing. The rows are equal for every context only if no clip in
+/// between can act on a context byte.
+pub fn period_two(model: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if model.len() != decoder::WORDS || model[0] > 4 || !decoder::valid(&model,model[0] as usize) { return out; }
+    let n = model[0] as usize;
+    let channels = model[1] as usize;
+    let mut first = [0i64;40];
+    for c in 0usize..channels {
+        for i in 0usize..n { first[5*c+i] = lgra_clip::value(model[16+14*c+i]); }
+        first[5*c+n] = lgra_clip::value(model[29+14*c]);
+        if !in_range(&first[5*c..5*c+5],n) { return out; }
+    }
+    let mut second = [0i64;40];
+    if !step(&model,&first,&mut second) { return out; }
+    let mut third = [0i64;40];
+    if !step(&model,&second,&mut third) { return out; }
+    for i in 0usize..40 { if first[i] != third[i] { return out; } }
+    // A row in range has weights of at most one, so the offset words hold it.
+    let room = vec_try_reserve(&mut out,14*channels);
+    assert room;
+    for c in 0usize..channels {
+        for i in 0usize..14 {
+            let mut x = 0i64;
+            if i < n { x = second[5*c+i]; }
+            if i == 13 { x = second[5*c+n]; }
+            assert x+255 >= 0 && out.len() < 14*channels;
+            vec_push(&mut out,(x+255) as u64);
+        }
+    }
+    out
+}
+
+/// Copy a prepared block. At entry the rows before the index are written and
+/// all rows are reserved. The room is checked before every copy, also before
+/// the last short one.
+pub fn blocks(code: &mut Vec<u8>, p: &[u8], rows: Rows, size: usize) uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"o=@pout;n=@pcount;k=@pindex;t=@ptake");
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    let name = text(&e,b"@o");
+    let done = lstr_rows::success(rows,&name);
+    set(&mut e,b"s",&done);
+    set_number(&mut e,b"z",size);
+    line(&mut code,&e,b"        while @n-@k >= @z
+        invariant @k<=@n
+        invariant @n<=capacity(@o)
+        decreases @n-@k {
+            if @o.len()>@n || @z>@n-@o.len() {return @f;}
+            vec_extend_from_slice(&mut @o,&@pblock[0..@z]);
+            @k=@k+@z;
+        }
+        let @t=@n-@k;
+        if @t>0 {
+            if @t>@z || @o.len()>@n || @t>@n-@o.len() {return @f;}
+            vec_extend_from_slice(&mut @o,&@pblock[0..@t]);
+        }
+        if @o.len()!=@n {return @f;}
+        @s");
+}
+
+/// Two rows in turn, eight pairs in a block. One requested row needs no block.
+pub fn pairs(code: &mut Vec<u8>, p: &[u8], rows: Rows, a: &List, b: &List) uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"o=@pout;n=@pcount;k=@pindex");
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    let name = text(&e,b"@o");
+    let done = lstr_rows::success(rows,&name);
+    set(&mut e,b"s",&done);
+    let first = lstr_rows::row(rows,&a);
+    let second = lstr_rows::row(rows,&b);
+    set(&mut e,b"a",&first);
+    set(&mut e,b"b",&second);
+    let mut turns = cert_text::list();
+    for i in 0usize..8 {
+        cert_text::push(&mut turns,&first);
+        cert_text::push(&mut turns,&second);
+    }
+    let block = lgra_text::joined(&turns,b", ");
+    set(&mut e,b"l",&block);
+    line(&mut code,&e,b"if @n == 1 {
+            if @o.len()>=@n {return @f;}
+            vec_push(&mut @o,@a);
+            if @o.len()!=@n {return @f;}
+            return @s;
+        }
+        let @pblock=[@l];
+        let mut @k:usize=0;
+        ");
+    blocks(&mut code,&p,rows,16);
+}
+
+/// Apply the scale and offset of a count rule [source, scale, bias bits].
+pub fn scaled(code: &mut Vec<u8>, p: &[u8], rows: Rows, rule: &[u64], statistic: &[u8]) -> Vec<u8> uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    let bias = rule[2] as% i64;
+    let magnitude = if bias < 0 { 0u64-%rule[2] } else { rule[2] };
+    set_number(&mut e,b"b",magnitude as usize);
+    if rule[0] == count::CONSTANT { return text(&e,b"@busize"); }
+    set(&mut e,b"x",&statistic);
+    if rule[1] > 1 {
+        set_number(&mut e,b"m",rule[1] as usize);
+        line(&mut code,&e,b"if @x > usize::MAX / @musize {return @f;}
+            let @pscaled = @x * @musize;");
+        define(&mut e,b"x=@pscaled");
+    }
+    if bias > 0 {
+        line(&mut code,&e,b"if @x > usize::MAX - @busize {return @f;}");
+        return text(&e,b"@x + @busize");
+    }
+    if bias < 0 { return text(&e,b"if @x >= @busize { @x - @busize } else {0usize}"); }
+    text(&e,b"@x")
+}
+
+/// The number of rows of a graph. `nodes` are the names of the node columns.
+pub fn graph_count(code: &mut Vec<u8>, p: &[u8], rows: Rows, rule: &[u64], nodes: &List, src: &[u8], steps: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let source = rule[0];
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"s",&src);
+    if source == count::CONSTANT { return scaled(&mut code,&p,rows,&rule,b""); }
+    if source == count::HORIZON { return scaled(&mut code,&p,rows,&rule,&steps); }
+    if source == count::EDGES {
+        let n = text(&e,b"@s.len()");
+        return scaled(&mut code,&p,rows,&rule,&n);
+    }
+    let column = if source == count::NODES { 0usize } else { (source-count::FEATURE) as usize };
+    let name = entry(&nodes,column);
+    set(&mut e,b"x",&name);
+    if source == count::NODES {
+        let n = text(&e,b"@x.len()");
+        return scaled(&mut code,&p,rows,&rule,&n);
+    }
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    define(&mut e,b"n=@punits;j=@pvertex");
+    line(&mut code,&e,b"let mut @n=0usize;
+                let mut @j=0usize;
+                while @j < @x.len()
+                invariant @j <= @x.len()
+                decreases @x.len()-@j {
+                let @punit=@x[@j] as usize;
+                if @punit > usize::MAX - @n {return @f;}
+                @n=@n+@punit;
+                @j=@j+1;
+                }");
+    let n = text(&e,b"@n");
+    scaled(&mut code,&p,rows,&rule,&n)
+}

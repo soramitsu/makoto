@@ -1,0 +1,91 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped, valid};
+use ml_random::Rng;
+use ml_select::Plan;
+use ml_select_measure::Measure;
+use ml_select_validate::Model;
+
+/// Search for the parameters of a model by validation. A point is a row of a matrix, with one
+/// column for each parameter.
+///
+/// The best of many scores is better than the model is, because the luck of that point is part
+/// of it. Do the search on the training rows of an outer division, with `ml_select_validate::Inner`,
+/// and score the model it finds on the test rows, which the search never saw.
+
+/// A model with parameters.
+pub trait Tunable {
+    /// Take the parameters of a point for the next `fit`. It should refuse a point of another
+    /// length than the model has parameters.
+    fn set(&mut self, point: &[f64]) -> Result<(), Error>
+        uses alloc
+        ensures point.len() == 0 ==> is_err(result);
+}
+
+/// The scores of a search.
+pub struct Trials {
+    /// A row for each point and a column for each division.
+    pub scores: Matrix,
+    /// The mean and the spread of each point, as in `ml_select_validate::Validation`.
+    pub mean: Vec<f64>,
+    pub spread: Vec<f64>,
+    /// The number of its scores that are NaN.
+    pub undefined: Vec<usize>,
+    /// The point with the best mean among those without an undefined score, and the first of
+    /// equal ones. `None` when every point has one.
+    pub best: Option<usize>,
+}
+
+/// Validate `model` at every point, by `ml_select_validate::validate`. An error of the model ends
+/// the search. The model is left as it was fitted last: to use the best point, `set` it and `fit`
+/// again. `Error::Domain` when there are no points.
+pub fn search<M: Model + Tunable, P: Plan>(
+    model: &mut M,
+    plan: &P,
+    truth: &[f64],
+    kind: Measure,
+    points: &Matrix,
+) -> Result<Trials, Error>
+    uses alloc;
+
+/// Every combination of the values of the axes, with the last axis changing fastest.
+/// `Error::Limit` for more than 2^20 points.
+pub fn grid(axes: &[Vec<f64>]) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => valid(m),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(m) => m.cols == axes.len(),
+        Err(_) => true,
+    };
+
+/// `count` values from `low` to `high` with equal steps, or with equal ratios when `logarithmic`.
+/// Both ends are exact. `Error::Domain` for fewer than two, for ends that are not finite, and for
+/// equal ratios when an end is not above 0.
+pub fn steps(low: f64, high: f64, count: usize, logarithmic: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == count,
+        Err(_) => true,
+    };
+
+/// Where to draw a parameter from.
+#[derive(Copy)]
+pub struct Range {
+    pub low: f64,
+    pub high: f64,
+    /// Draw the logarithm evenly instead of the parameter, for one whose order of magnitude is
+    /// not known.
+    pub logarithmic: bool,
+}
+
+/// `count` random points, each parameter by itself from its range. `Error::Domain` unless
+/// `low < high`, for ends or a difference that are not finite, and for a logarithmic range that is
+/// not above 0.
+pub fn random_points(ranges: &[Range], count: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, count as int, ranges.len()),
+        Err(_) => true,
+    };

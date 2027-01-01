@@ -1,0 +1,804 @@
+// Core functions built in memory, and programs made of them.
+//
+// A builder keeps every function of one batch: its locals, and its code in
+// an arena of statements. A block is a pair of cells [first, last] in the
+// arena, and each statement names the next one, so that code can be added to
+// any block at any time and blocks can be joined. Code that is not linked to
+// a function stays behind and is not written. Statements get their numbers in
+// program order when a program is made, and a program can take a function
+// with or without its body.
+use image::Image;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SIZE;
+use core_ids::FUNC_SPAN;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::LOCALORIGIN_TEMP;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::OPERAND_MOVE;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PROGRAM_FILES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_PACKAGE;
+use core_ids::PROGRAM_SIZE;
+use core_ids::PROGRAM_TYPES;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::TY_INT;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::choice;
+use gen_types::dummy;
+use gen_types::full_name;
+use gen_types::kind;
+use gen_types::list;
+use gen_types::node;
+use gen_types::pair;
+use gen_types::text;
+use gen_types::type_node;
+
+pub fn put(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+// Shorten a list to at most n words.
+pub fn cut(v: &mut Vec<u64>, n: usize) {
+    let mut k = v.len();
+    while k > n { k -= 1; let gone = vec_remove(&mut v,k); }
+}
+
+// ---- Operands ----------------------------------------------------------------
+// One word: OPERAND_* in the low two bits, then a local, or the type word of a
+// constant in ten bits and its value.
+
+pub fn cp(l: u64) -> u64 { OPERAND_COPY | (l << 2) }
+pub fn mv(l: u64) -> u64 { OPERAND_MOVE | (l << 2) }
+pub fn constant(ty: u64, n: u64) -> u64 { assert ty < 1024 && n < 4503599627370496; OPERAND_CONST | (ty << 2) | (n << 12) }
+pub fn byte(n: u64) -> u64 { assert n < 256; constant(BYTE,n) }
+pub fn num(n: u64) -> u64 { constant(SIZE,n) }
+pub fn flag(b: bool) -> u64 { constant(BOOL,if b { 1u64 } else { 0u64 }) }
+
+// ---- Places ------------------------------------------------------------------
+// A local and its projections. A projection has PROJ_* in the low three bits,
+// then a number of 24 bits and, for a range, a second one.
+
+#[derive(Copy)]
+pub struct Place { pub local: u64, pub n: usize, pub step: [u64; 8] }
+
+pub fn pl(l: u64) -> Place { Place { local: l, n: 0, step: [0u64; 8] } }
+fn further(p: Place, k: u64, a: u64, b: u64) -> Place {
+    let mut q = p;
+    assert q.n < 8 && a < 16777216;
+    q.step[q.n] = k | (a << 3) | (b << 27);
+    q.n += 1;
+    q
+}
+pub fn field(p: Place, k: u64) -> Place { further(p,PROJ_FIELD,k,0) }
+pub fn index(p: Place, l: u64) -> Place { further(p,PROJ_INDEX,l,0) }
+pub fn deref(p: Place) -> Place { further(p,PROJ_DEREF,0,0) }
+pub fn payload(p: Place, k: u64, f: u64) -> Place { field(further(p,PROJ_VARIANT,k,0),f) }
+pub fn range(p: Place, lo: u64, hi: u64) -> Place { further(p,PROJ_RANGE,lo,hi) }
+
+pub fn is_range(step: u64) -> bool { step & 7 == PROJ_RANGE }
+// Whether the last projection is a range.
+pub fn ranged(p: Place) -> bool { p.n > 0 && is_range(p.step[p.n-1]) }
+// Whether one place contains the other, as far as names tell.
+pub fn nested(a: Place, b: Place) -> bool {
+    if a.local != b.local { return false; }
+    let n = if a.n < b.n { a.n } else { b.n };
+    for i in 0usize..n { if a.step[i] != b.step[i] { return false; } }
+    true
+}
+pub fn same_place(a: Place, b: Place) -> bool { a.n == b.n && nested(a,b) }
+
+// ---- Functions ---------------------------------------------------------------
+
+// Words for each function: its name and one more than its number, or 0, the
+// type of its result, whether it may diverge, its locals and parameters, and
+// its body.
+pub const FN: usize = 8;
+pub const FN_NAME: usize = 0;
+pub const FN_NUMBER: usize = 1;
+pub const FN_RET: usize = 2;
+pub const FN_DIVERGES: usize = 3;
+pub const FN_FIRST: usize = 4;
+pub const FN_END: usize = 5;
+pub const FN_PARAMS: usize = 6;
+pub const FN_BODY: usize = 7;
+// Words for each local: its type, name (0 for a temporary), number as above,
+// shadow count or number of the temporary, whether it is mutable, and the mode
+// of a parameter.
+pub const LOC: usize = 6;
+const LOC_TYPE: usize = 0;
+const LOC_NAME: usize = 1;
+const LOC_NUMBER: usize = 2;
+const LOC_SHADOW: usize = 3;
+const LOC_MUTABLE: usize = 4;
+const LOC_MODE: usize = 5;
+
+pub struct Builder {
+    pub code: Vec<u64>,
+    pub fns: Vec<u64>,
+    pub locals: Vec<u64>,
+    // Arguments and arms for the next call or switch, two words each.
+    pub pending: Vec<u64>,
+    // The function that is open.
+    first: usize,
+    temps: u64,
+    params: u64,
+}
+
+pub fn builder() -> Builder uses alloc {
+    let mut b = Builder { code: vec_new(), fns: vec_new(), locals: vec_new(), pending: vec_new(), first: 0, temps: 0, params: 0 };
+    // Cell 0 is no block and no list.
+    put(&mut b.code,0);
+    b
+}
+
+// A name of up to eight letters as one word.
+pub fn letters(name: &[u8]) -> u64 {
+    assert name.len() <= 8;
+    let mut out = 0u64;
+    let mut i = name.len();
+    while i > 0 { i -= 1; out = (out << 8) | (name[i] as u64); }
+    out
+}
+fn spell(name: u64, number: u64, out: &mut Vec<u8>) uses alloc {
+    let mut left = name;
+    while left != 0 {
+        core_types::append_byte(&mut out,(left & 255) as u8);
+        left = left >> 8;
+    }
+    if number > 0 { core_types::put_number(number-1,&mut out); }
+}
+
+// Start a function. Its parameters come first, then its other locals and its
+// code, and then `finish`.
+pub fn start(b: &mut Builder, name: &[u8], number: u64, ret: u64, diverges: bool) uses alloc {
+    let first = b.locals.len();
+    put(&mut b.fns,letters(&name));
+    put(&mut b.fns,number);
+    put(&mut b.fns,ret);
+    put(&mut b.fns,if diverges { 1u64 } else { 0u64 });
+    put(&mut b.fns,first as u64);
+    b.first = first;
+    b.temps = 0;
+    b.params = 0;
+}
+pub fn finish(b: &mut Builder, body: u64) uses alloc {
+    let end = b.locals.len() as u64;
+    put(&mut b.fns,end);
+    let n = b.params;
+    put(&mut b.fns,n);
+    put(&mut b.fns,body);
+}
+pub fn functions(b: &Builder) -> usize { b.fns.len()/FN }
+// How many locals a finished function has.
+pub fn local_count(b: &Builder, f: usize) -> u64 { (b.fns[FN*f+FN_END]-b.fns[FN*f+FN_FIRST])/(LOC as u64) }
+// Forget the functions from `f` on.
+pub fn forget_functions(b: &mut Builder, f: usize) {
+    if FN*f < b.fns.len() {
+        let locals = b.fns[FN*f+FN_FIRST] as usize;
+        cut(&mut b.locals,locals);
+        cut(&mut b.fns,FN*f);
+    }
+}
+
+fn declare(b: &mut Builder, name: u64, number: u64, shadow: u64, ty: u64, mutable: bool, mode: u64) -> u64 uses alloc {
+    let id = ((b.locals.len()-b.first)/LOC) as u64;
+    put(&mut b.locals,ty);
+    put(&mut b.locals,name);
+    put(&mut b.locals,number);
+    put(&mut b.locals,shadow);
+    put(&mut b.locals,if mutable { 1u64 } else { 0u64 });
+    put(&mut b.locals,mode);
+    id
+}
+// How often the open function has used a name before.
+fn shadows(b: &Builder, name: u64, number: u64) -> u64 {
+    let mut n = 0u64;
+    let mut at = b.first;
+    while at < b.locals.len() {
+        if b.locals[at+LOC_NAME] == name && b.locals[at+LOC_NUMBER] == number { n += 1; }
+        at += LOC;
+    }
+    n
+}
+// `number` is one more than the number after the name, or 0 for none.
+pub fn param(b: &mut Builder, name: &[u8], number: u64, ty: u64, mode: u64) -> u64 uses alloc {
+    let w = letters(&name);
+    let n = shadows(&b,w,number);
+    b.params += 1;
+    declare(&mut b,w,number,n,ty,false,mode)
+}
+pub fn local(b: &mut Builder, name: &[u8], number: u64, ty: u64, mutable: bool) -> u64 uses alloc {
+    let w = letters(&name);
+    let n = shadows(&b,w,number);
+    declare(&mut b,w,number,n,ty,mutable,0)
+}
+pub fn temp(b: &mut Builder, ty: u64) -> u64 uses alloc {
+    let n = b.temps;
+    b.temps = n+1;
+    declare(&mut b,0,0,n,ty,false,0)
+}
+
+// ---- Blocks ------------------------------------------------------------------
+
+pub fn block(b: &mut Builder) -> u64 uses alloc {
+    let at = b.code.len() as u64;
+    put(&mut b.code,0);
+    put(&mut b.code,0);
+    at
+}
+fn link(b: &mut Builder, c: u64, first: u64, last: u64) {
+    let at = c as usize;
+    let end = b.code[at+1] as usize;
+    if end == 0 { b.code[at] = first; } else { b.code[end] = first; }
+    b.code[at+1] = last;
+}
+// Move the statements of block d to the end of block c.
+pub fn append(b: &mut Builder, c: u64, d: u64) {
+    let first = b.code[d as usize];
+    let last = b.code[(d as usize)+1];
+    if first != 0 { link(&mut b,c,first,last); }
+    b.code[d as usize] = 0;
+    b.code[(d as usize)+1] = 0;
+}
+// A statement of kind k with up to five words.
+fn statement(b: &mut Builder, c: u64, k: u64, words: &[u64]) uses alloc {
+    let at = b.code.len() as u64;
+    put(&mut b.code,0);
+    put(&mut b.code,k);
+    for i in 0usize..words.len() { put(&mut b.code,words[i]); }
+    link(&mut b,c,at,at);
+}
+fn stored(b: &mut Builder, p: Place) -> u64 uses alloc {
+    let at = b.code.len() as u64;
+    put(&mut b.code,p.local);
+    put(&mut b.code,p.n as u64);
+    for i in 0usize..p.n { put(&mut b.code,p.step[i]); }
+    at
+}
+fn row(b: &mut Builder, xs: &[u64]) -> u64 uses alloc {
+    let at = b.code.len() as u64;
+    put(&mut b.code,xs.len() as u64);
+    for i in 0usize..xs.len() { put(&mut b.code,xs[i]); }
+    at
+}
+
+// ---- Statements --------------------------------------------------------------
+
+fn bound(b: &mut Builder, c: u64, dst: u64, k: u64, x: u64, y: u64, z: u64) uses alloc {
+    let words = [dst,k,x,y,z];
+    statement(&mut b,c,STMTKIND_LET,&words);
+}
+pub fn let_use(b: &mut Builder, c: u64, dst: u64, x: u64) uses alloc { bound(&mut b,c,dst,RVALUE_USE,x,0,0); }
+pub fn let_bin(b: &mut Builder, c: u64, dst: u64, op: u64, x: u64, y: u64) uses alloc { bound(&mut b,c,dst,RVALUE_BINARY,op,x,y); }
+pub fn let_load(b: &mut Builder, c: u64, dst: u64, p: Place) uses alloc { let at = stored(&mut b,p); bound(&mut b,c,dst,RVALUE_LOAD,at,0,0); }
+pub fn let_len(b: &mut Builder, c: u64, dst: u64, p: Place) uses alloc { let at = stored(&mut b,p); bound(&mut b,c,dst,RVALUE_LEN,at,0,0); }
+pub fn let_tag(b: &mut Builder, c: u64, dst: u64, p: Place) uses alloc { let at = stored(&mut b,p); bound(&mut b,c,dst,RVALUE_TAG,at,0,0); }
+pub fn let_none(b: &mut Builder, c: u64, dst: u64) uses alloc { bound(&mut b,c,dst,RVALUE_NONE,0,0,0); }
+pub fn let_some(b: &mut Builder, c: u64, dst: u64, x: u64) uses alloc { bound(&mut b,c,dst,RVALUE_SOME,x,0,0); }
+pub fn let_array(b: &mut Builder, c: u64, dst: u64, xs: &[u64]) uses alloc { let at = row(&mut b,&xs); bound(&mut b,c,dst,RVALUE_ARRAY,at,0,0); }
+pub fn let_struct(b: &mut Builder, c: u64, dst: u64, id: u64, xs: &[u64]) uses alloc { let at = row(&mut b,&xs); bound(&mut b,c,dst,RVALUE_STRUCT,at,id,0); }
+pub fn let_variant(b: &mut Builder, c: u64, dst: u64, id: u64, k: u64, xs: &[u64]) uses alloc { let at = row(&mut b,&xs); bound(&mut b,c,dst,RVALUE_VARIANT,at,id,k); }
+
+pub fn check_index(b: &mut Builder, c: u64, dst: u64, i: u64, p: Place) uses alloc {
+    let at = stored(&mut b,p);
+    let words = [dst,i,at];
+    statement(&mut b,c,STMTKIND_BOUNDSCHECK,&words);
+}
+pub fn check_range(b: &mut Builder, c: u64, p: Place, lo: u64, hi: u64, low: u64, high: u64) uses alloc {
+    let at = stored(&mut b,p);
+    let words = [at,lo,hi,low,high];
+    statement(&mut b,c,STMTKIND_RANGECHECK,&words);
+}
+pub fn check_variant(b: &mut Builder, c: u64, p: Place, k: u64) uses alloc {
+    let at = stored(&mut b,p);
+    let words = [at,k];
+    statement(&mut b,c,STMTKIND_VARIANTCHECK,&words);
+}
+pub fn assign(b: &mut Builder, c: u64, p: Place, x: u64) uses alloc {
+    let at = stored(&mut b,p);
+    let words = [at,x];
+    statement(&mut b,c,STMTKIND_ASSIGN,&words);
+}
+pub fn drop_place(b: &mut Builder, c: u64, p: Place) uses alloc {
+    let at = stored(&mut b,p);
+    let words = [at];
+    statement(&mut b,c,STMTKIND_DROP,&words);
+}
+pub fn give_back(b: &mut Builder, c: u64, x: u64) uses alloc { let words = [x+1]; statement(&mut b,c,STMTKIND_RETURN,&words); }
+pub fn return_unit(b: &mut Builder, c: u64) uses alloc { let words = [0u64]; statement(&mut b,c,STMTKIND_RETURN,&words); }
+pub fn dead_end(b: &mut Builder, c: u64) uses alloc { let words = [0u64]; statement(&mut b,c,STMTKIND_UNREACHABLE,&words); }
+pub fn leave(b: &mut Builder, c: u64, depth: u64) uses alloc { let words = [depth]; statement(&mut b,c,STMTKIND_BREAK,&words); }
+pub fn again(b: &mut Builder, c: u64, depth: u64) uses alloc { let words = [depth]; statement(&mut b,c,STMTKIND_CONTINUE,&words); }
+pub fn branch(b: &mut Builder, c: u64, cond: u64, yes: u64, no: u64) uses alloc {
+    let words = [cond,yes,no];
+    statement(&mut b,c,STMTKIND_IF,&words);
+}
+pub fn repeat(b: &mut Builder, c: u64, head: u64, cond: u64, body: u64) uses alloc {
+    let words = [head,cond,body];
+    statement(&mut b,c,STMTKIND_WHILE,&words);
+}
+
+// The arguments of a call are collected first.
+pub fn value(b: &mut Builder, x: u64) uses alloc { put(&mut b.pending,ARG_VALUE); put(&mut b.pending,x); }
+pub fn give(b: &mut Builder, l: u64) uses alloc { value(&mut b,mv(l)); }
+pub fn same(b: &mut Builder, l: u64) uses alloc { value(&mut b,cp(l)); }
+pub fn look(b: &mut Builder, p: Place) uses alloc { let at = stored(&mut b,p); put(&mut b.pending,ARG_SHARED); put(&mut b.pending,at); }
+pub fn lend(b: &mut Builder, p: Place) uses alloc { let at = stored(&mut b,p); put(&mut b.pending,ARG_MUT); put(&mut b.pending,at); }
+fn collected(b: &mut Builder) -> u64 uses alloc {
+    let at = b.code.len() as u64;
+    let n = b.pending.len();
+    put(&mut b.code,(n/2) as u64);
+    for i in 0usize..n { let x = b.pending[i]; put(&mut b.code,x); }
+    cut(&mut b.pending,0);
+    at
+}
+pub fn drop_pending(b: &mut Builder) { cut(&mut b.pending,0); }
+
+pub const NOWHERE: u64 = 4294967295;
+// Call function `target` of the same group.
+pub fn call(b: &mut Builder, c: u64, dst: u64, target: u64) uses alloc {
+    let args = collected(&mut b);
+    let words = [if dst == NOWHERE { 0u64 } else { dst+1 },target,0u64,0u64,args];
+    statement(&mut b,c,STMTKIND_CALL,&words);
+}
+// Call a heap operation at type `t`.
+pub fn operate(b: &mut Builder, c: u64, dst: u64, op: u64, t: u64) uses alloc {
+    let args = collected(&mut b);
+    let words = [if dst == NOWHERE { 0u64 } else { dst+1 },0u64,op+1,t,args];
+    statement(&mut b,c,STMTKIND_CALL,&words);
+}
+
+// The arms of a switch are collected in the same way.
+fn arm(b: &mut Builder, k: u64, variant: u64, binds: &[u64], body: u64) uses alloc {
+    let at = b.code.len() as u64;
+    put(&mut b.code,k);
+    put(&mut b.code,variant);
+    put(&mut b.code,binds.len() as u64);
+    for i in 0usize..binds.len() { put(&mut b.code,if binds[i] == NOWHERE { 0u64 } else { binds[i]+1 }); }
+    put(&mut b.pending,at);
+    put(&mut b.pending,body);
+}
+pub fn on_none(b: &mut Builder, body: u64) uses alloc { let none = [0u64]; arm(&mut b,PATTERN_NONE,0,&none[0..0],body); }
+pub fn on_any(b: &mut Builder, body: u64) uses alloc { let none = [0u64]; arm(&mut b,PATTERN_WILDCARD,0,&none[0..0],body); }
+pub fn on_variant(b: &mut Builder, k: u64, binds: &[u64], body: u64) uses alloc { arm(&mut b,PATTERN_BIND,k,&binds,body); }
+pub fn switch(b: &mut Builder, c: u64, x: u64) uses alloc {
+    let arms = collected(&mut b);
+    let words = [x,arms];
+    statement(&mut b,c,STMTKIND_SWITCH,&words);
+}
+
+// ---- Programs ----------------------------------------------------------------
+
+// The operations that a program uses, four words each: the operation, its
+// type, the string of its name and its place in the program.
+const USE: usize = 4;
+pub struct Program {
+    pub p: Image,
+    pub types: Vec<u64>,
+    fns: Vec<u64>,
+    used: Vec<u64>,
+    // The number of functions so far with those that `count` announced.
+    known: u64,
+    span: u64,
+    site: u64,
+    base: u64,
+}
+
+pub fn program(package: &[u8]) -> Option<Program> uses alloc {
+    let mut p = image::empty()?;
+    let name = text(&mut p,&package);
+    let file = text(&mut p,b"src/main.mkt");
+    let one = [file];
+    let files = list(&mut p,&one);
+    let span = dummy(&mut p);
+    let mut all = [0u64;9];
+    assert PROGRAM_SIZE == 9;
+    all[PROGRAM_PACKAGE] = name;
+    all[PROGRAM_FILES] = files;
+    let root = node(&mut p,&all);
+    p.root = root;
+    let mut q = Program { p: p, types: vec_new(), fns: vec_new(), used: vec_new(), known: 5, span: span, site: 0, base: 0 };
+    // The five console records come first.
+    for k in 0u64..5 {
+        let op = choice(&mut q.p,k,0);
+        let mut word: Vec<u8> = vec_new();
+        core_types::intrinsic_name(&q.p,op,&mut word);
+        let f = gen_types::record(&mut q.p,op,gen_types::MISSING,&word);
+        put(&mut q.fns,f);
+    }
+    Some(q)
+}
+
+// ---- Which operations a body uses
+
+fn note(q: &mut Program, op: u64, t: u64) uses alloc {
+    let mut at = 0usize;
+    while at < q.used.len() {
+        if q.used[at] == op && q.used[at+1] == t { return; }
+        at += USE;
+    }
+    let word = gen_types::heap_record_name(&mut q.p,op,t);
+    let name = text(&mut q.p,&word);
+    // In the order of the names.
+    at = 0;
+    while at < q.used.len() && image::compare_strings(&q.p,q.used[at+2],name) < 0 { at += USE; }
+    let end = q.used.len();
+    for i in 0usize..USE { put(&mut q.used,0); }
+    let mut k = end;
+    while k > at { k -= 1; q.used[k+USE] = q.used[k]; }
+    q.used[at] = op;
+    q.used[at+1] = t;
+    q.used[at+2] = name;
+}
+fn uses_of(q: &mut Program, b: &Builder, c: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut s = b.code[c as usize] as usize;
+    while s != 0 {
+        let k = b.code[s+1];
+        if k == STMTKIND_CALL && b.code[s+4] != 0 { note(&mut q,b.code[s+4]-1,b.code[s+5]); }
+        if k == STMTKIND_IF { uses_of(&mut q,&b,b.code[s+3],fuel-1); uses_of(&mut q,&b,b.code[s+4],fuel-1); }
+        if k == STMTKIND_WHILE { uses_of(&mut q,&b,b.code[s+2],fuel-1); uses_of(&mut q,&b,b.code[s+4],fuel-1); }
+        if k == STMTKIND_SWITCH {
+            let arms = b.code[s+3] as usize;
+            for i in 0usize..b.code[arms] as usize { uses_of(&mut q,&b,b.code[arms+2+2*i],fuel-1); }
+        }
+        s = b.code[s] as usize;
+    }
+}
+const DEEP: usize = 1000;
+pub const EVERY: usize = 1000000;
+
+// Announce the functions first..end of a builder. With `only` another number
+// than EVERY just that function keeps its body, and the others end with an
+// unreachable statement.
+pub fn announce(q: &mut Program, b: &Builder, first: usize, end: usize, only: usize) uses alloc {
+    for f in first..end {
+        if only == EVERY || only == f { uses_of(&mut q,&b,b.fns[FN*f+FN_BODY],DEEP); }
+    }
+    q.known += (end-first) as u64;
+}
+
+// ---- Writing a function
+
+fn constant_node(q: &mut Program, x: u64) -> u64 uses alloc {
+    let ty = (x >> 2) & 1023;
+    let n = x >> 12;
+    if ty == BOOL { return choice(&mut q.p,CONSTVAL_BOOL,n); }
+    assert kind(ty) == TY_INT;
+    let mut digits: Vec<u8> = vec_new();
+    core_types::put_number(n,&mut digits);
+    let word = text(&mut q.p,&digits);
+    let one = pair(&mut q.p,gen_types::inner(ty),word);
+    choice(&mut q.p,CONSTVAL_INT,one)
+}
+fn operand(q: &mut Program, x: u64) -> u64 uses alloc {
+    let k = x & 3;
+    if k == OPERAND_CONST { let c = constant_node(&mut q,x); return choice(&mut q.p,k,c); }
+    choice(&mut q.p,k,x >> 2)
+}
+fn operands(q: &mut Program, b: &Builder, at: usize) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..b.code[at] as usize { let x = operand(&mut q,b.code[at+1+i]); put(&mut out,x); }
+    list(&mut q.p,&out)
+}
+fn place(q: &mut Program, b: &Builder, address: u64) -> u64 uses alloc {
+    let at = address as usize;
+    let mut steps = [0u64;8];
+    let n = b.code[at+1] as usize;
+    for i in 0usize..n {
+        let step = b.code[at+2+i];
+        let k = step & 7;
+        let a = (step >> 3) & 16777215;
+        if k == PROJ_RANGE { let ends = pair(&mut q.p,a,step >> 27); steps[i] = choice(&mut q.p,k,ends); }
+        else { steps[i] = choice(&mut q.p,k,a); }
+    }
+    let proj = list(&mut q.p,&steps[0..n]);
+    pair(&mut q.p,b.code[at],proj)
+}
+fn rvalue(q: &mut Program, b: &Builder, at: usize) -> u64 uses alloc {
+    let k = b.code[at];
+    let x = b.code[at+1];
+    if k == RVALUE_NONE { return choice(&mut q.p,k,0); }
+    if k == RVALUE_USE || k == RVALUE_SOME { let one = operand(&mut q,x); return choice(&mut q.p,k,one); }
+    if k == RVALUE_LOAD || k == RVALUE_LEN || k == RVALUE_TAG { let one = place(&mut q,&b,x); return choice(&mut q.p,k,one); }
+    if k == RVALUE_BINARY {
+        let l = operand(&mut q,b.code[at+2]);
+        let r = operand(&mut q,b.code[at+3]);
+        let three = [l,x,r];
+        let one = node(&mut q.p,&three);
+        return choice(&mut q.p,k,one);
+    }
+    let xs = operands(&mut q,&b,x as usize);
+    if k == RVALUE_ARRAY { return choice(&mut q.p,k,xs); }
+    if k == RVALUE_STRUCT { let one = pair(&mut q.p,xs,b.code[at+2]); return choice(&mut q.p,k,one); }
+    assert k == RVALUE_VARIANT;
+    let three = [xs,b.code[at+3],b.code[at+2]];
+    let one = node(&mut q.p,&three);
+    choice(&mut q.p,k,one)
+}
+fn callee(q: &Program, b: &Builder, s: usize) -> u64 {
+    if b.code[s+4] == 0 { return q.base+b.code[s+3]; }
+    let mut at = 0usize;
+    while q.used[at] != b.code[s+4]-1 || q.used[at+1] != b.code[s+5] { at += USE; }
+    q.known+(at/USE) as u64
+}
+fn call_node(q: &mut Program, b: &Builder, s: usize) -> u64 uses alloc {
+    let at = b.code[s+6] as usize;
+    let mut args: Vec<u64> = vec_new();
+    for i in 0usize..b.code[at] as usize {
+        let k = b.code[at+1+2*i];
+        let x = b.code[at+2+2*i];
+        let mut one = 0u64;
+        if k == ARG_VALUE { one = operand(&mut q,x); } else { one = place(&mut q,&b,x); }
+        let arg = choice(&mut q.p,k,one);
+        put(&mut args,arg);
+    }
+    let all = list(&mut q.p,&args);
+    let target = callee(&q,&b,s);
+    let f = choice(&mut q.p,core_ids::CALLEE_FN,target);
+    let four = [all,f,b.code[s+2],0u64];
+    node(&mut q.p,&four)
+}
+fn pattern(q: &mut Program, b: &Builder, address: u64) -> u64 uses alloc {
+    let at = address as usize;
+    let k = b.code[at];
+    if k != PATTERN_BIND { return choice(&mut q.p,k,0); }
+    let mut binds: Vec<u64> = vec_new();
+    for i in 0usize..b.code[at+2] as usize { put(&mut binds,b.code[at+3+i]); }
+    let names = list(&mut q.p,&binds);
+    let one = pair(&mut q.p,names,b.code[at+1]);
+    choice(&mut q.p,k,one)
+}
+
+// The words of a statement in the order of the Core schema.
+fn content(q: &mut Program, b: &Builder, s: usize, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    let k = b.code[s+1];
+    let x = b.code[s+2];
+    if k == STMTKIND_UNREACHABLE { return 0; }
+    if k == STMTKIND_CALL { return call_node(&mut q,&b,s); }
+    let mut out = [0u64;6];
+    let mut n = 1usize;
+    if k == STMTKIND_LET { out[0] = x; out[1] = rvalue(&mut q,&b,s+3); n = 2; }
+    else if k == STMTKIND_BOUNDSCHECK { out[0] = x; out[1] = operand(&mut q,b.code[s+3]); out[2] = place(&mut q,&b,b.code[s+4]); n = 3; }
+    else if k == STMTKIND_ASSIGN { out[0] = place(&mut q,&b,x); out[1] = operand(&mut q,b.code[s+3]); n = 2; }
+    else if k == STMTKIND_DROP { out[0] = place(&mut q,&b,x); }
+    else if k == STMTKIND_VARIANTCHECK { out[0] = place(&mut q,&b,x); out[1] = b.code[s+3]; n = 2; }
+    else if k == STMTKIND_RANGECHECK {
+        out[0] = operand(&mut q,b.code[s+4]);
+        out[1] = b.code[s+6];
+        out[2] = operand(&mut q,b.code[s+3]);
+        out[3] = b.code[s+5];
+        out[4] = place(&mut q,&b,x);
+        n = 5;
+    }
+    else if k == STMTKIND_RETURN { if x != 0 { let one = operand(&mut q,x-1); out[0] = one+1; } }
+    else if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE { out[0] = x; }
+    else if k == STMTKIND_IF {
+        out[0] = operand(&mut q,x);
+        out[2] = statements(&mut q,&b,b.code[s+3],fuel-1);
+        out[1] = statements(&mut q,&b,b.code[s+4],fuel-1);
+        n = 3;
+    }
+    else if k == STMTKIND_WHILE {
+        out[1] = operand(&mut q,b.code[s+3]);
+        out[3] = statements(&mut q,&b,x,fuel-1);
+        out[0] = statements(&mut q,&b,b.code[s+4],fuel-1);
+        n = 6;
+    }
+    else {
+        assert k == STMTKIND_SWITCH;
+        let at = b.code[s+3] as usize;
+        let mut arms: Vec<u64> = vec_new();
+        for i in 0usize..b.code[at] as usize {
+            let how = pattern(&mut q,&b,b.code[at+1+2*i]);
+            let body = statements(&mut q,&b,b.code[at+2+2*i],fuel-1);
+            let one = pair(&mut q.p,body,how);
+            put(&mut arms,one);
+        }
+        out[0] = list(&mut q.p,&arms);
+        out[1] = operand(&mut q,x);
+        n = 2;
+    }
+    node(&mut q.p,&out[0..n])
+}
+fn statements(q: &mut Program, b: &Builder, c: u64, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut out: Vec<u64> = vec_new();
+    let mut s = b.code[c as usize] as usize;
+    while s != 0 {
+        let site = q.site;
+        q.site = site+1;
+        let what = content(&mut q,&b,s,fuel-1);
+        let how = choice(&mut q.p,b.code[s+1],what);
+        let three = [how,site,q.span];
+        let one = node(&mut q.p,&three);
+        put(&mut out,one);
+        s = b.code[s] as usize;
+    }
+    list(&mut q.p,&out)
+}
+
+// The name of a function gets the number of its group's first function when
+// `grouped` holds.
+fn function(q: &mut Program, b: &Builder, f: usize, with_body: bool, grouped: bool) uses alloc {
+    let at = FN*f;
+    let mut locals: Vec<u64> = vec_new();
+    let mut params: Vec<u64> = vec_new();
+    let first = b.fns[at+FN_FIRST] as usize;
+    let n = (b.fns[at+FN_END] as usize-first)/LOC;
+    for i in 0usize..n {
+        let l = first+LOC*i;
+        let mut origin = 0u64;
+        if b.locals[l+LOC_NAME] == 0 { origin = choice(&mut q.p,LOCALORIGIN_TEMP,b.locals[l+LOC_SHADOW]); }
+        else {
+            let mut word: Vec<u8> = vec_new();
+            spell(b.locals[l+LOC_NAME],b.locals[l+LOC_NUMBER],&mut word);
+            let name = text(&mut q.p,&word);
+            let named = pair(&mut q.p,name,b.locals[l+LOC_SHADOW]);
+            origin = choice(&mut q.p,LOCALORIGIN_SOURCE,named);
+        }
+        let ty = type_node(&mut q.p,b.locals[l+LOC_TYPE]);
+        let five = [0u64,b.locals[l+LOC_MUTABLE],origin,q.span,ty];
+        let one = node(&mut q.p,&five);
+        put(&mut locals,one);
+        if (i as u64) < b.fns[at+FN_PARAMS] {
+            let bound_by = pair(&mut q.p,i as u64,b.locals[l+LOC_MODE]);
+            put(&mut params,bound_by);
+        }
+    }
+    let mut word: Vec<u8> = vec_new();
+    spell(b.fns[at+FN_NAME],b.fns[at+FN_NUMBER],&mut word);
+    if grouped {
+        core_types::append_byte(&mut word,95);
+        core_types::put_number(q.base,&mut word);
+    }
+    q.site = 0;
+    let mut body = 0u64;
+    if with_body { body = statements(&mut q,&b,b.fns[at+FN_BODY],DEEP); }
+    else {
+        let what = choice(&mut q.p,STMTKIND_UNREACHABLE,0);
+        let three = [what,0u64,q.span];
+        let one = [node(&mut q.p,&three)];
+        body = list(&mut q.p,&one);
+    }
+    let mut out = [0u64;18];
+    assert FUNC_SIZE == 18;
+    out[FUNC_BODY] = body+1;
+    out[FUNC_LOCALS] = list(&mut q.p,&locals);
+    out[FUNC_NAME] = full_name(&mut q.p,b"main",&word);
+    out[FUNC_PARAMS] = list(&mut q.p,&params);
+    out[FUNC_PARTIAL] = b.fns[at+FN_DIVERGES];
+    out[FUNC_PUBLIC] = 1;
+    out[FUNC_RET] = type_node(&mut q.p,b.fns[at+FN_RET]);
+    out[FUNC_SPAN] = q.span;
+    let one = node(&mut q.p,&out);
+    put(&mut q.fns,one);
+}
+
+// Add functions that were announced, all of them before the first one is
+// added. The answer is the place of the first.
+pub fn add(q: &mut Program, b: &Builder, first: usize, end: usize, only: usize, grouped: bool) -> u64 uses alloc {
+    let base = q.fns.len() as u64;
+    q.base = base;
+    for f in first..end { function(&mut q,&b,f,only == EVERY || only == f,grouped); }
+    base
+}
+
+// Add the records of the operations. With `published` they have the clauses
+// of std/intrinsics.spec.mkt.
+pub fn close(q: &mut Program, published: bool) uses alloc {
+    assert q.fns.len() as u64 == q.known;
+    let mut at = 0usize;
+    while at < q.used.len() {
+        let op = choice(&mut q.p,INTRINSIC_HEAP,q.used[at]);
+        let word = gen_types::heap_record_name(&mut q.p,q.used[at],q.used[at+1]);
+        let f = gen_types::record(&mut q.p,op,q.used[at+1],&word);
+        if published { gen_types::publish(&mut q.p,q.used[at],f); }
+        put(&mut q.fns,f);
+        at += USE;
+    }
+    let types = list(&mut q.p,&q.types);
+    let fns = list(&mut q.p,&q.fns);
+    let root = q.p.root;
+    image::set(&mut q.p,root,PROGRAM_TYPES,types);
+    image::set(&mut q.p,root,PROGRAM_FNS,fns);
+}
+
+// ---- Definitions -------------------------------------------------------------
+
+// A struct of module main that owns what its fields own.
+pub fn define_struct(q: &mut Program, name: &[u8], fields: &[u8], types: &[u64]) uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    for i in 0usize..types.len() {
+        let id = text(&mut q.p,&fields[i..i+1]);
+        let ty = type_node(&mut q.p,types[i]);
+        let one = pair(&mut q.p,id,ty);
+        put(&mut all,one);
+    }
+    let list_of = list(&mut q.p,&all);
+    let title = full_name(&mut q.p,b"main",&name);
+    let six = [0u64,list_of,0u64,title,0u64,q.span];
+    let def = node(&mut q.p,&six);
+    let one = choice(&mut q.p,core_ids::TYPEDEF_STRUCT,def);
+    put(&mut q.types,one);
+}
+// An enum of module main. `names` holds its variants with a space after each,
+// `counts` how many of `types` belong to each of them.
+pub fn define_enum(q: &mut Program, name: &[u8], names: &[u8], counts: &[usize], types: &[u64]) uses alloc {
+    let mut words: Vec<u64> = vec_new();
+    let mut payloads: Vec<u64> = vec_new();
+    let mut from = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..counts.len() {
+        let mut end = from;
+        while names[end] != 32 { end += 1; }
+        let id = text(&mut q.p,&names[from..end]);
+        put(&mut words,id);
+        from = end+1;
+        let mut row_of: Vec<u64> = vec_new();
+        for j in at..at+counts[i] { let ty = type_node(&mut q.p,types[j]); put(&mut row_of,ty); }
+        at += counts[i];
+        let one = list(&mut q.p,&row_of);
+        put(&mut payloads,one);
+    }
+    let variants = list(&mut q.p,&words);
+    let rows = list(&mut q.p,&payloads);
+    let title = full_name(&mut q.p,b"main",&name);
+    let five = [title,0u64,if types.len() == 0 { 0u64 } else { rows },q.span,variants];
+    let def = node(&mut q.p,&five);
+    let one = choice(&mut q.p,core_ids::TYPEDEF_ENUM,def);
+    put(&mut q.types,one);
+}

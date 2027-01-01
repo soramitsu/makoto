@@ -1,0 +1,49 @@
+use listing::Listing;
+use rows::Top;
+use rows::Rows;
+use std::byte_pool::empty_pool;
+
+/// Byte ranges to keep, in output order: top-level lines without their
+/// newline, then complete definitions.
+pub struct Cut {
+    pub lines: Vec<[usize;2]>,
+    pub bodies: Vec<[usize;2]>,
+}
+
+/// The kept text, unchanged. An empty line separates the lines from the
+/// definitions and one definition from the next.
+pub fn render(text: &[u8], c: &Cut) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() >= 2, None => true, };
+example render(b"%a = b\ndefine @f() {\n}\n",Cut { lines:[[0,6]], bodies:[[7,23]] }) == None;
+example render(b"xy",Cut { lines:[[0,1]], bodies:[[1,2]] }) admits Some([120,10,10,121]);
+example render(b"xy",Cut { lines:[[0,1]], bodies:[[1,2]] }) forbids Some([120]);
+
+/// The given definitions in the given order with the target lines, the
+/// given rows, and the attribute groups and declarations that they name.
+/// Absent names and rows are left out. A row that occurs twice is refused.
+pub fn listed(text: &[u8], l: &Listing, t: &Top, names: &[Vec<u8>], keys: &[Vec<u8>]) -> Option<Cut>
+    uses alloc,io
+    ensures match result { Some(c) => c.bodies.len() <= names.len(), None => true, };
+example listed(b"",Listing { names:empty_pool(), spans:[] },Top {
+    globals:Rows { keys:empty_pool(), lines:[] }, declared:Rows { keys:empty_pool(), lines:[] },
+    attributes:Rows { keys:empty_pool(), lines:[] }, targets:[] },[],[])
+    admits Some(Cut { lines:[], bodies:[] });
+example listed(b"",Listing { names:empty_pool(), spans:[] },Top {
+    globals:Rows { keys:empty_pool(), lines:[] }, declared:Rows { keys:empty_pool(), lines:[] },
+    attributes:Rows { keys:empty_pool(), lines:[] }, targets:[] },[],[])
+    forbids Some(Cut { lines:[], bodies:[[0,1]] });
+
+/// The marked definitions in file order with every line that they need.
+/// Types stand before globals. Each needed line must occur exactly once.
+pub fn closed(text: &[u8], l: &Listing, t: &Top, wanted: &[bool]) -> Option<Cut>
+    uses alloc,io
+    ensures match result { Some(c) => wanted.len() == l.spans.len() && c.bodies.len() <= wanted.len(), None => true, };
+example closed(b"",Listing { names:empty_pool(), spans:[] },Top {
+    globals:Rows { keys:empty_pool(), lines:[] }, declared:Rows { keys:empty_pool(), lines:[] },
+    attributes:Rows { keys:empty_pool(), lines:[] }, targets:[] },[])
+    admits Some(Cut { lines:[], bodies:[] });
+example closed(b"",Listing { names:empty_pool(), spans:[] },Top {
+    globals:Rows { keys:empty_pool(), lines:[] }, declared:Rows { keys:empty_pool(), lines:[] },
+    attributes:Rows { keys:empty_pool(), lines:[] }, targets:[] },[])
+    forbids Some(Cut { lines:[], bodies:[[0,1]] });

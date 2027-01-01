@@ -1,0 +1,124 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_model_frame::{Frame, framed};
+use ml_model_solve::{Solution, solves};
+
+/// The numbers that describe a least squares fit as a whole.
+///
+/// `n` is the number of observations, `k` the rank, `w` the weights, `e` the residuals,
+/// `RSS = sum w e^2`, and `c` is 1 when the constant is in the span of the design and 0
+/// otherwise. `TSS` is the sum of `w (y - m)^2` with the weighted mean `m` of the response when
+/// `c` is 1, and the sum of `w y^2` when it is 0.
+///
+/// A fit is *perfect* when the residuals are no larger than rounding the data to 53 bits could
+/// make them. The residuals and the residual variance are then 0, and there is nothing to
+/// compare an estimate with: the t and F statistics are NaN, the log-likelihood is infinite,
+/// and AIC and BIC are minus infinity. The same holds when `n = k`, except that the residual
+/// variance and everything computed from it is NaN.
+
+/// What the weights of the observations mean.
+#[derive(Copy)]
+pub enum Weighting {
+    /// An observation of weight `w` has the variance `s^2 / w`. `n` counts the observations
+    /// whose weight is not 0.
+    Precision,
+    /// An observation of weight `w` stands for `w` equal observations. The weights are whole
+    /// numbers, `n` is their sum, and every statistic is that of the data with each row
+    /// written `w` times. The statistics of an observation are those of one of its copies.
+    Frequency,
+}
+
+#[derive(Copy)]
+pub struct Statistics {
+    /// `n`.
+    pub observations: f64,
+    /// `k`, the number of independent columns.
+    pub rank: usize,
+    /// `n - k`.
+    pub residual_df: f64,
+    /// Whether the constant is in the span of the design, so that `c` is 1. It need not be a
+    /// column: the indicators of all categories add up to it.
+    pub centred: bool,
+    /// `RSS`.
+    pub residual_squares: f64,
+    /// `TSS`.
+    pub total_squares: f64,
+    /// `TSS - RSS`, computed from the fitted values.
+    pub explained_squares: f64,
+    /// `s^2 = RSS / (n - k)`. Infinite or 0 when the square of the residuals leaves the range
+    /// of binary64. Nothing else is computed from it.
+    pub variance: f64,
+    /// `s`.
+    pub deviation: f64,
+    /// `R^2 = 1 - RSS / TSS`. NaN when `TSS` is 0.
+    pub r_squared: f64,
+    /// `1 - (RSS / (n - k)) / (TSS / (n - c))`.
+    pub adjusted_r_squared: f64,
+    /// `((TSS - RSS) / (k - c)) / s^2`, the test that all coefficients but the constant are 0.
+    pub f: f64,
+    /// `k - c`, the first number of degrees of freedom of `f`. The second is `residual_df`.
+    pub f_df: f64,
+    /// `-n / 2 (ln(2 pi) + ln(RSS / n) + 1)`, plus half the sum of `ln w` for weights of the
+    /// kind `Precision`: the logarithm of the normal density at the estimates, with the
+    /// variance `RSS / n`. All constants are included.
+    pub log_likelihood: f64,
+    /// `-2 log_likelihood + 2 (k + 1)`. The variance counts as a parameter, as in R.
+    pub aic: f64,
+    /// `-2 log_likelihood + ln(n) (k + 1)`.
+    pub bic: f64,
+    /// Whether the residuals are zero up to the rounding of the data.
+    pub perfect: bool,
+    /// How far the kept columns are from orthogonal: the root mean square over them of
+    /// `|x_j| |g_j|`, where `|x_j|` is the norm of column `j` and `|g_j|` the norm of row `j` of
+    /// the pseudo-inverse. 1 for orthogonal columns. The condition number of the design with
+    /// columns of norm 1 lies between this number and `k` times it. The standard errors have a
+    /// relative error of about `2^-53` times this number.
+    pub condition: f64,
+    /// The least part of a kept column that is independent of the kept columns before it,
+    /// relative to the norm of the column.
+    pub weakest: f64,
+    /// The greatest such part of an aliased column, 0 without one. The choice of columns is
+    /// clear when this is far below `weakest`. It can be larger for a column that is a small
+    /// difference of large ones, see `ml_model_columns`.
+    pub strongest: f64,
+    /// The number of times the equations were solved, the refinement of `ml_model_solve`.
+    pub steps: usize,
+    /// Whether the refinement ended with a correction no larger than rounding.
+    pub settled: bool,
+}
+
+/// What a kind of fit adds to the sums of squares.
+#[derive(Copy)]
+pub struct Account {
+    /// The number of observations as the weighting counts them.
+    pub observations: f64,
+    /// The sum of the logarithms of the weights that enters the likelihood.
+    pub log_weights: f64,
+    /// Whether the design can give a constant.
+    pub centred: bool,
+    /// The number of parameters that the fit uses, the rank for least squares. A penalized fit
+    /// uses the sum of its leverages, and `k` stands for that sum in every formula.
+    pub parameters: f64,
+    /// Whether the fit is penalized. Then `TSS - RSS` is a difference, and there is no F
+    /// statistic.
+    pub penalized: bool,
+}
+
+/// The statistics of a solution.
+pub fn statistics(f: &Frame, s: &Solution, a: Account) -> Result<Statistics, Error>
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    requires solves(s, f.a.rows as int, s.choice.kept.len());
+
+/// Whether the design can give a constant: whether at most the tolerance is left of the square
+/// roots of the weights after their projection on the columns of `q`, relative to their norm. A
+/// tolerance below 2^-40 counts as that.
+pub fn holds_constant(q: &Matrix, roots: &[f64], tolerance: f64) -> Result<bool, Error>
+    uses alloc;
+
+/// The sum of `w[i] (x[i] - m)^2` about the weighted mean `m` of `x`, compensated.
+pub fn spread(x: &[f64], w: &[f64]) -> f64
+    requires x.len() == w.len();
+
+/// The square root of the mean over `j` of `(norms[j] |root_j|)^2`.
+pub fn condition(root: &[f64], k: usize, norms: &[f64]) -> f64
+    requires root.len() == k * k && norms.len() == k;

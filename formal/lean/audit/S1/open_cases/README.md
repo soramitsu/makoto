@@ -65,17 +65,26 @@ S1_OPEN_DRIVER="$exe" sh "$here/check.sh"
 
 For the shared checker repeat the sequence with `here=formal/lean/audit/S1/loan_cases`,
 `exe=$work/target/release/s1_loan_cases` and the final command
-`S1_LOAN_DRIVER="$exe" sh "$here/check.sh" --rust`. Replace the initial
+`S1_LOAN_DRIVER="$exe" sh "$here/check.sh" --live`. Replace the initial
 source copy with `sh "$here/build.sh" "$work" "$KAMOTSU"` so that the
 temporary package also contains the shared Core tree library. Its tested
-build discharged 5,958 obligations. The Rust comparison needs the local Rust
-toolchain and the locked Cargo dependencies available offline.
+build discharged 5,958 obligations. The live comparison builds the observers
+of the production modules with the compiler named by `MAKOTO_SEED`.
 
 The archived reports identify the original scripts by digest. Their
 [historical fields](archive.json) remain unchanged. The release host
 checks the replacement source, templates, plans, build script and
 control fixtures against the driver digest before comparing those
 fields. A change to the replacement closure requires a fresh comparison.
+
+The driver digest covers 17 files, including [loan_counter.sh](../loan_counter.sh)
+with its Makoto [execution observer](../observers/runs.mkt) and
+[host.sh](host.sh), which freezes the self-hosted compiler with its
+helper programs. Only `host.sh` changed since the observer update.
+The `producers` and `prior-controls` outputs for boxes, loans and combined
+matched the previous driver byte for byte. The shared check with `--live` compares
+the three fresh traces and their proof sources against the 24-, 27- and
+29-goal inventories.
 
 For the archived proofs or live compiler checks, use the separate
 pinned tools and packets described in [LoanCounter](../LOAN-COUNTER.md),

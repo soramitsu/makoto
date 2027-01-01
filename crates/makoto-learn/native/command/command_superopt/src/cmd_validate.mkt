@@ -1,0 +1,165 @@
+use cmd_claim::entry;
+use cmd_host::{incomplete, request, stopped};
+use cmd_value::{Value, count, field, float_bits, put_bool, put_key, put_map, put_text, put_uint};
+use ml_buffer::Buffer;
+
+const BENCH: u8 = 15;
+const CLAIM: u8 = 16;
+
+fn put_kind(b: &mut Buffer, kind: &[u8])
+    uses alloc
+{
+    put_key(&mut b, "kind");
+    put_text(&mut b, &kind);
+}
+
+/// The times of the original body with both settings, as the bits of floats.
+#[derive(Copy)]
+struct Times {
+    release: u64,
+    aggressive: u64,
+}
+
+fn times(v: &Value) -> Option<Times> {
+    let list = match field(&v, 0, "teacher_ns") {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    if count(&v, list) != 2 || list >= usize::MAX - 2 {
+        return None;
+    }
+    match float_bits(&v, list + 1) {
+        Some(a) => match float_bits(&v, list + 2) {
+            Some(b) => Some(Times { release: a, aggressive: b }),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pub fn calibrate() -> Result<Option<Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_kind(&mut b, "calibrate");
+    let v = request(BENCH, b)?;
+    let refused = entry(&v, "error")?;
+    match refused {
+        Some(reason) => {
+            return Ok(Some(reason));
+        }
+        None => {}
+    }
+    match times(&v) {
+        Some(t) => {
+            let mut c = Buffer::new();
+            put_map(&mut c, 2);
+            put_kind(&mut c, "profile");
+            put_key(&mut c, "tuned");
+            put_bool(&mut c, f64_from_bits(t.aggressive) < f64_from_bits(t.release));
+            let _ = request(BENCH, c)?;
+            return Ok(None);
+        }
+        None => {}
+    }
+    let why = incomplete();
+    Err(why)
+}
+
+/// The bits of the float that an answer has under `key`.
+fn figure(v: &Value, key: &[u8]) -> Result<Result<u64, Vec<u8>>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let refused = entry(&v, "error")?;
+    match refused {
+        Some(reason) => {
+            return Ok(Err(reason));
+        }
+        None => {}
+    }
+    let bits = match field(&v, 0, &key) {
+        Some(k) => float_bits(&v, k),
+        None => None,
+    };
+    match bits {
+        Some(x) => {
+            return Ok(Ok(x));
+        }
+        None => {}
+    }
+    let why = incomplete();
+    Err(why)
+}
+
+pub fn validate(build: u64) -> Result<Result<Verdict, Vec<u8>>, Error> {
+    let mut wins: usize = 0;
+    for round in 0..RUNS
+        invariant wins <= round
+    {
+        let mut b = Buffer::new();
+        put_map(&mut b, 3);
+        put_key(&mut b, "build");
+        put_uint(&mut b, build);
+        put_kind(&mut b, "validate");
+        put_key(&mut b, "reverse");
+        put_bool(&mut b, round % 2 == 1);
+        let v = request(BENCH, b)?;
+        let ratio = figure(&v, "speedup")?;
+        match ratio {
+            Ok(x) => {
+                if f64_from_bits(x) > 1.0 {
+                    wins += 1;
+                }
+            }
+            Err(reason) => {
+                return Ok(Err(reason));
+            }
+        }
+    }
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "build");
+    put_uint(&mut b, build);
+    put_kind(&mut b, "conclude");
+    let v = request(BENCH, b)?;
+    let ratio = figure(&v, "pooled_speedup")?;
+    match ratio {
+        Ok(x) => Ok(Ok(Verdict { wins: wins, speedup: x })),
+        Err(reason) => Ok(Err(reason)),
+    }
+}
+
+pub fn significant(wins: usize, confidence: u8) -> bool {
+    if confidence == 99 { wins >= 14 } else { wins >= 12 }
+}
+
+pub fn conclude(attempt: usize) -> Result<Final, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "candidate");
+    put_uint(&mut b, attempt as u64);
+    let v = request(CLAIM, b)?;
+    match stopped(&v) {
+        Some(class) => {
+            return Ok(Final::Stopped(class));
+        }
+        None => {}
+    }
+    let sentence = entry(&v, "description")?;
+    match sentence {
+        Some(s) => {
+            return Ok(Final::Proved(s));
+        }
+        None => {}
+    }
+    let why = incomplete();
+    Err(why)
+}

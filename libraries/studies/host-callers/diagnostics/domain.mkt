@@ -1,0 +1,84 @@
+// Exhaust the signed deployment prefix and check truncated batches at
+// extreme counts in the linked client.
+// packages: iroha_data_model norito
+// append: blake2 blake2_access
+// append: signed_payload signed_payload_access
+// append: transfer_input transfer_input_access
+mod probe;
+use probe::Calls;
+use payload::Layout;
+use signed_payload::Deployment;
+
+fn lengths(calls: &mut Calls) {
+    for b in 0u64..256 {
+        let data = [b as u8];
+        let answer = payload::read_length(&data, 0, 1, Layout::Compact);
+        let same = match answer {
+            Some(word) => b < 128 && word.value == b && word.next == 1,
+            None => b >= 128,
+        };
+        probe::record(&mut calls, same);
+    }
+}
+
+fn batches(next: &mut Calls, gas: &mut Calls, data: &[u8]) {
+    let starts: [usize; 3] = [0, 0, usize::MAX];
+    let ends: [usize; 3] = [data.len(), usize::MAX, 0];
+    let counts: [usize; 3] = [0, 1, usize::MAX];
+    for i in 0usize..3 {
+        for j in 0usize..3 {
+            let before = transfer_input::batch_over(counts[j], starts[i], ends[i]);
+            let mut batch = before;
+            let item = asset_amount_isi::next(&data, &mut batch);
+            let refused = match item { Some(_) => false, None => true };
+            probe::record(&mut next, refused && transfer_input::same_batch(&batch, &before));
+            let cost = asset_amount_isi::batch_gas(&data, before);
+            let want: Option<u64> = if counts[j] == 0 { Some(0) } else { None };
+            probe::record(&mut gas, cost == want);
+        }
+    }
+}
+
+// Compare the whole verifier after one byte. Even a rejected byte is hashed
+// once, and a failed verifier stays as it is on a retry.
+fn deployment(start: &mut Calls, push: &mut Calls, genesis: bool, tag: u8) {
+    let mut network = [0u8; 32];
+    network[31] = tag;
+    let first = signed_payload::start(Deployment { genesis: genesis, network: network });
+    probe::record(&mut start, true);
+    for i in 0usize..256 {
+        let b = i as u8;
+        let fits = if genesis { b == 4 } else { b == 37 && tag % 2 == 1 };
+        let accepted = b >= 128 || fits;
+        let mut v = first;
+        let answer = signed_payload::push(&mut v, b);
+        let want = signed_payload::after_first_byte(first, b, accepted);
+        probe::record(&mut push, answer == accepted && signed_payload::same_verifier(&v, &want));
+        if !accepted {
+            let retry = if genesis { 4u8 } else { 37u8 };
+            let again = signed_payload::push(&mut v, retry);
+            probe::record(&mut push, !again && signed_payload::same_verifier(&v, &want));
+        }
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut length = probe::calls();
+    let mut next = probe::calls();
+    let mut gas = probe::calls();
+    let mut start = probe::calls();
+    let mut push = probe::calls();
+    lengths(&mut length);
+    batches(&mut next, &mut gas, b"");
+    batches(&mut next, &mut gas, b"\x01\0");
+    batches(&mut next, &mut gas, b"\xff");
+    deployment(&mut start, &mut push, true, 0);
+    deployment(&mut start, &mut push, false, 2);
+    deployment(&mut start, &mut push, false, 3);
+    let a = probe::report(&next, b"asset_amount_isi::next");
+    let b = probe::report(&gas, b"asset_amount_isi::batch_gas");
+    let c = probe::report(&length, b"payload::read_length");
+    let d = probe::report(&push, b"signed_payload::push");
+    let e = probe::report(&start, b"signed_payload::start");
+    if a && b && c && d && e { 0 } else { 1 }
+}

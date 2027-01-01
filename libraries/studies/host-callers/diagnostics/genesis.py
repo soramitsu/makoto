@@ -4,11 +4,10 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from random import Random
-import subprocess
 import tempfile
 
-from check import compile_driver
-from libraries.studies.qualification import isolated_env, require
+from check import compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
 
 
@@ -34,6 +33,12 @@ ELECTION = {
     "finality_margin_blocks": 1, "evidence_horizon_blocks": 2,
     "activation_lag_blocks": 3, "slashing_delay_blocks": 4,
 }
+
+
+TRANSCRIPT = [
+    "5 tests, 16 examples", "metadata passed 41 cases (10 accepted)",
+    "election_parameters passed 57 cases (6 accepted)", "skip_value passed 145 cases (69 accepted)",
+]
 
 
 def encode(obj):
@@ -160,16 +165,17 @@ def cases():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path, help="complete client or peer export")
-    parser.add_argument("--driver", type=Path, help="use an existing genesis.rs driver")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with genesis.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
     require(name in ("iroha", "iroha_p2p"), "Expected a client or peer export")
     with tempfile.TemporaryDirectory(prefix="makoto-genesis-") as tmp:
         work = Path(tmp).resolve()
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "genesis")
-        subprocess.run([driver, source / name, tree], cwd=work, input=cases(),
-                       env=isolated_env(work), check=True)
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "genesis", source / name, tree)
+        output = run_driver(driver, "genesis", tree, cases(), work)
+        require(output.splitlines() == TRANSCRIPT, f"Unexpected genesis comparison results\n{output}")
+        print(output, end="")
 
 
 if __name__ == "__main__":

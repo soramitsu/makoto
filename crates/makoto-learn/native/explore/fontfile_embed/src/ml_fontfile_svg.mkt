@@ -1,0 +1,75 @@
+use ml_float_format::coordinate;
+use ml_path::Verb;
+
+pub fn put_steps(b: &mut Buffer, p: &Path) {
+    let mut k: usize = 0;
+    for i in 0..p.verbs.len() {
+        let mut n: usize = 1;
+        match p.verbs[i] {
+            Verb::Move => b.byte(77),
+            Verb::Line => b.byte(76),
+            Verb::Curve => {
+                b.byte(67);
+                n = 3;
+            }
+            Verb::Close => {
+                b.byte(90);
+                n = 0;
+            }
+        }
+        for j in 0..n {
+            if k < p.points.len() {
+                if j > 0 {
+                    b.byte(32);
+                }
+                coordinate(&mut b, f64_to_bits(p.points[k].x), 3);
+                b.byte(32);
+                coordinate(&mut b, f64_to_bits(p.points[k].y), 3);
+            }
+            k = k +% 1;
+        }
+    }
+}
+
+pub fn put_shapes(b: &mut Buffer, s: &Subset, prefix: &[u8]) -> Result<(), Error> {
+    for i in 0..s.kept {
+        if i < s.shapes.len() {
+            if s.shapes[i].verbs.len() > 0 {
+                b.text("<path id=\"");
+                b.text(&prefix);
+                b.uint(i as% u64);
+                b.text("\" d=\"");
+                put_steps(&mut b, &s.shapes[i]);
+                b.text("\"/>\n");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn put_line(b: &mut Buffer, s: &Subset, prefix: &[u8], glyphs: &[u16], kerns: &[i16]) -> Result<
+    (),
+    Error,
+> {
+    if glyphs.len() != kerns.len() {
+        return Err(Error::Shape);
+    }
+    let mut x: i64 = 0;
+    for i in 0..glyphs.len() {
+        let k = glyphs[i] as usize;
+        if k >= s.shapes.len() || k >= s.widths.len() {
+            return Err(Error::Domain);
+        }
+        // A reference to a shape without ink would lead nowhere.
+        if s.shapes[k].verbs.len() > 0 {
+            b.text("<use xlink:href=\"#");
+            b.text(&prefix);
+            b.uint(k as u64);
+            b.text("\" x=\"");
+            b.sint(x);
+            b.text("\"/>\n");
+        }
+        x = x +% (s.widths[k] as i64) +% (kerns[i] as i64);
+    }
+    Ok(())
+}

@@ -1,0 +1,346 @@
+// Enumerate simple triangulations by splitting a vertex along two spokes.
+// face[12*i+j] stores the third vertex after the oriented edge i -> j.
+// The value 12 marks a nonedge, including the diagonal of the array.
+fn triangle(face: &mut [u8], a: usize, b: usize, c: usize) {
+    face[12*a+b] = c as u8;
+    face[12*b+c] = a as u8;
+    face[12*c+a] = b as u8;
+}
+
+fn tetrahedron() -> [u8;144] {
+    let mut f = [12u8;144];
+    triangle(&mut f,0,1,2);
+    triangle(&mut f,0,2,3);
+    triangle(&mut f,0,3,1);
+    triangle(&mut f,1,3,2);
+    f
+}
+
+fn split(face: &[u8], v: usize, a: usize, b: usize, n: usize) -> [u8;144] {
+    let mut g = [12u8;144];
+    for i in 0usize..12*n { g[i] = face[i]; }
+    let mut x = a;
+    while x != b {
+        let y = face[12*v+x] as usize;
+        if x != a { g[12*v+x] = 12; g[12*x+v] = 12; }
+        triangle(&mut g,n,x,y);
+        x = y;
+    }
+    triangle(&mut g,v,a,n);
+    triangle(&mut g,v,n,b);
+    g
+}
+
+// Label vertices by discovery order, walking around each vertex from its
+// parent. Use the complete adjacency triangle as key, never a digest.
+fn order(face: &[u8], n: usize, a: usize, b: usize, reverse: bool) -> u128 {
+    let mut label = [12usize;12];
+    let mut queue = [0usize;12];
+    let mut from = [0usize;12];
+    queue[0] = a;
+    from[0] = b;
+    label[a] = 0;
+    let mut tail = 1usize;
+    let mut key = 0u128;
+    for i in 0usize..n {
+        let x = queue[i];
+        let mut y = from[i];
+        while true {
+            if label[y] == 12 {
+                label[y] = tail;
+                queue[tail] = y;
+                from[tail] = x;
+                tail += 1;
+            }
+            if label[y] < i {
+                key = key | (1u128 << ((i*(i-1)/2+label[y]) as u32));
+            }
+            y = if reverse { face[12*y+x] as usize } else { face[12*x+y] as usize };
+            if y == from[i] { break; }
+        }
+    }
+    assert tail == n;
+    key
+}
+
+fn canonical(face: &[u8], n: usize) -> u128 {
+    let mut degree = [0usize;12];
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if face[12*i+j] != 12 { degree[i] += 1; }
+        }
+    }
+    let mut least = 144usize;
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if face[12*i+j] == 12 { continue; }
+            let d = 12*degree[i]+degree[j];
+            if d < least { least = d; }
+        }
+    }
+    let mut best = 1u128 << 100;
+    for i in 0usize..n {
+        if degree[i] != least/12 { continue; }
+        for j in 0usize..n {
+            if face[12*i+j] == 12 || degree[j] != least%12 { continue; }
+            for mode in 0usize..2 {
+                let key = order(&face,n,i,j,mode == 1);
+                if key < best { best = key; }
+            }
+        }
+    }
+    best
+}
+
+fn append(data: &mut Vec<u8>, face: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut data,144);
+    for i in 0usize..144 { vec_push(&mut data,face[i]); }
+}
+
+fn grow(data: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut slots = [0u128;16384];
+    for k in 0usize..data.len()/144 {
+        let p = 144*k;
+        for v in 0usize..n {
+            for a in 0usize..n {
+                if data[p+12*v+a] == 12 { continue; }
+                for b in a+1..n {
+                    if data[p+12*v+b] == 12 { continue; }
+                    let g = split(&data[p..p+144],v,a,b,n);
+                    let key = canonical(&g,n+1);
+                    let mut ix = (key%16381) as usize;
+                    while slots[ix] != 0 && slots[ix] != key { ix = (ix+1)%16384; }
+                    if slots[ix] == key { continue; }
+                    slots[ix] = key;
+                    assert out.len() < 16383*144;
+                    append(&mut out,&g);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn expand(data: &[u8], i: usize, n: usize, report: bool) -> usize uses alloc, io {
+    let next = grow(&data,i);
+    if report {
+        print_uint((i+1) as u64); print_str(",");
+        print_uint((next.len()/144) as u64); println();
+    }
+    if i+1 == n {
+        if n == 12 && report { examine(&next); }
+        return next.len()/144;
+    }
+    expand(&next,i+1,n,report)
+}
+
+fn generate(n: usize, report: bool) -> usize uses alloc, io {
+    let f = tetrahedron();
+    let mut current: Vec<u8> = vec_new();
+    append(&mut current,&f);
+    expand(&current,4,n,report)
+}
+
+fn main() uses io, alloc {
+    let graphs = generate(12,true);
+    assert graphs > 0;
+}
+
+#[test]
+fn small_census() uses alloc, io {
+    let v = generate(8,false);
+    assert v == 14;
+}
+
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn pop(mask: u64) -> usize {
+    let mut m = mask;
+    let mut count = 0usize;
+    while m != 0 { m = m & (m-1); count += 1; }
+    count
+}
+
+fn toggle(graph: &mut [u64], i: usize, j: usize) {
+    graph[i] = graph[i] ^ bit(j);
+    graph[j] = graph[j] ^ bit(i);
+}
+
+// In a triangulated disk every edge at an interior vertex has distinct
+// third vertices on its two faces. Identifying the two copies of a color
+// cannot collapse these neighbors, since no interior vertex uses both.
+fn enough(graph: &[u64]) -> bool {
+    for i in 0usize..10 {
+        if pop(graph[i]) < 3 { return false; }
+        for j in i+1..12 {
+            if (graph[i] & bit(j)) == 0 { continue; }
+            let both = graph[i] & graph[j];
+            if both == 0 || (both & (both-1)) == 0 { return false; }
+        }
+    }
+    true
+}
+
+fn cycles(graph: &mut [u64], original: &[u64], eligible: u64, root: usize, last: usize,
+          first: usize, left: usize, counts: &mut [u64]) {
+    if left == 0 {
+        if last <= first || (graph[last] & bit(root)) == 0 { return; }
+        toggle(&mut graph,last,root);
+        counts[2] += 1;
+        if enough(&graph) {
+            counts[3] += 1;
+            let initial = counts[6];
+            distribute(&graph,&mut counts);
+            if counts[6] > initial {
+                for i in 0usize..12 {
+                    counts[7+i] = 4095 ^ bit(i) ^ original[i];
+                    if i >= 10 { counts[7+i] = counts[7+i] | bit(21-i); }
+                }
+                for i in 0usize..14 { counts[19+i] = counts[33+i]; }
+            }
+        }
+        toggle(&mut graph,last,root);
+        return;
+    }
+    let free = graph[last] & eligible;
+    for j in root+1..10 {
+        if (free & bit(j)) == 0 { continue; }
+        let next = if left == 4 { j } else { first };
+        toggle(&mut graph,j,last);
+        cycles(&mut graph,&original,eligible^bit(j),root,j,next,left-1,&mut counts);
+        toggle(&mut graph,j,last);
+    }
+}
+
+fn choice(face: &[u8], a: usize, b: usize, counts: &mut [u64]) {
+    counts[0] += 1;
+    let mut ids = [0usize;12];
+    ids[10] = a; ids[11] = b;
+    let mut n = 0usize;
+    for i in 0usize..12 {
+        if i != a && i != b { ids[n] = i; n += 1; }
+    }
+    let mut g = [0u64;14];
+    for i in 0usize..10 {
+        for j in i+1..12 {
+            if face[12*ids[i]+ids[j]] == 12 { toggle(&mut g,i,j); }
+        }
+    }
+    if pop(g[10] & g[11]) < 4 { return; }
+    toggle(&mut g,10,11);
+    let mut eligible = 0u64;
+    for i in 0usize..10 {
+        let d = pop(g[i]);
+        if d < 3 { return; }
+        if d >= 5 { eligible = eligible | bit(i); }
+    }
+    if pop(eligible) < 5 { return; }
+    counts[1] += 1;
+    let orig = g;
+    for i in 0usize..6 {
+        if (eligible & bit(i)) != 0 {
+            cycles(&mut g,&orig,eligible^(bit(i)),i,i,0,4,&mut counts);
+        }
+    }
+}
+
+fn examine(data: &[u8]) uses io {
+    let mut counts = [0u64;47];
+    for i in 0usize..data.len()/144 {
+        let p = 144*i;
+        for a in 0usize..12 {
+            for b in a+1..12 {
+                if data[p+12*a+b] == 12 { continue; }
+                choice(&data[p..p+144],a,b,&mut counts);
+            }
+        }
+    }
+    for j in 0usize..counts.len() {
+        print_uint(j as u64); print_str(","); print_uint(counts[j]); println();
+    }
+}
+
+// Necessary for a simple triangulation. The two facial triangles on an
+// edge have distinct third vertices. Deleting a facial triangle keeps the
+// graph connected. Conversely a nonfacial triangle separates the sphere.
+fn connected(graph: &[u64], mask: u64) -> bool {
+    let mut reached = mask ^ (mask & (mask-1));
+    while reached != mask {
+        let before = reached;
+        for i in 0usize..graph.len() {
+            if (reached & bit(i)) != 0 { reached = reached | (graph[i] & mask); }
+        }
+        if before == reached { return false; }
+    }
+    true
+}
+
+fn dense(graph: &[u64]) -> bool {
+    for i in 0usize..graph.len() {
+        if pop(graph[i]) < 3 { return false; }
+        for j in i+1..graph.len() {
+            if (graph[i] & bit(j)) == 0 { continue; }
+            let both = graph[i] & graph[j];
+            if both == 0 || (both & (both-1)) == 0 { return false; }
+        }
+    }
+    true
+}
+
+fn triangles(graph: &[u64]) -> bool {
+    let full = bit(graph.len())-1;
+    for i in 0usize..graph.len() {
+        for j in i+1..graph.len() {
+            if (graph[i] & bit(j)) == 0 { continue; }
+            let both = graph[i] & graph[j];
+            let mut n = 0usize;
+            for k in 0usize..graph.len() {
+                if (both & bit(k)) != 0 && connected(&graph,full^bit(i)^bit(j)^bit(k)) {
+                    n += 1;
+                }
+            }
+            if n != 2 { return false; }
+        }
+    }
+    true
+}
+
+fn distribute(graph: &[u64], counts: &mut [u64]) {
+    let mut from = [0usize;20];
+    let mut to = [0usize;20];
+    let mut n = 0usize;
+    for i in 0usize..10 {
+        for j in 10usize..12 {
+            if (graph[i] & bit(j)) != 0 {
+                from[n] = i;
+                to[n] = j;
+                n += 1;
+            }
+        }
+    }
+    let mut g = [0u64;14];
+    for i in 0usize..12 { g[i] = graph[i]; }
+    // Keep 10--11, add three sides and an exterior diagonal 10--12.
+    toggle(&mut g,11,12);
+    toggle(&mut g,12,13);
+    toggle(&mut g,10,13);
+    toggle(&mut g,10,12);
+    let mut prev = 0u64;
+    for a in 0u64..bit(n) {
+        let changed = a^prev;
+        prev = a;
+        for j in 0usize..n {
+            if (changed & bit(j)) != 0 {
+                toggle(&mut g,from[j],to[j]);
+                toggle(&mut g,from[j],to[j]+2);
+            }
+        }
+        counts[4] += 1;
+        if !dense(&g) { continue; }
+        counts[5] += 1;
+        if !triangles(&g) { continue; }
+        counts[6] += 1;
+        for i in 0usize..14 { counts[33+i] = g[i]; }
+    }
+}

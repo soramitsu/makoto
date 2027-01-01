@@ -1,0 +1,290 @@
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_space_bins::entry;
+use ml_space_cut::cut;
+use ml_space_facet::{Facet, NOBODY, facet_at};
+use ml_space_relation::{Pairs, Relation, pairs, relation};
+use ml_space_tear::{Index, circles, index, tear};
+use ml_vec::{filled, push};
+
+/// The search for an order.
+struct Queue {
+    /// How many facets must still be painted before each one.
+    waits: Vec<usize>,
+    /// 0 for one that waits, 1 for one that has been set aside for its mate, 2 for a painted one.
+    state: Vec<usize>,
+    /// Those that wait for nothing, and those of them that were set aside.
+    ready: Vec<usize>,
+    aside: Vec<usize>,
+    turns: Vec<usize>,
+}
+
+fn count_waits(waits: &mut [usize], before: &[usize]) {
+    for i in 0..before.len() {
+        let k = before[i];
+        if k < waits.len() {
+            waits[k] = waits[k] +% 1;
+        }
+    }
+}
+
+fn set(list: &mut [usize], i: usize, x: usize) {
+    if i < list.len() {
+        list[i] = x;
+    }
+}
+
+/// Paint facet `x` and release those that waited for it.
+fn paint(q: &mut Queue, x: usize, from: &Index, before: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    set(&mut q.state, x, 2);
+    push(&mut q.turns, x)?;
+    let start = entry(&from.starts, x);
+    let end = entry(&from.starts, x +% 1);
+    if start > end {
+        return Ok(());
+    }
+    for i in start..end {
+        let y = entry(&before, entry(&from.places, i));
+        let left: usize = entry(&q.waits, y) -% 1;
+        set(&mut q.waits, y, left);
+        if left == 0 {
+            push(&mut q.ready, y)?;
+        }
+    }
+    Ok(())
+}
+
+/// Paint `x`, and its mate right after it if that waits for nothing. Otherwise set `x` aside, unless `now`.
+fn visit(
+    q: &mut Queue,
+    all: &[Facet],
+    x: usize,
+    now: bool,
+    from: &Index,
+    before: &[usize],
+) -> Result<(), Error>
+    uses alloc
+{
+    if entry(&q.state, x) == 2 {
+        return Ok(());
+    }
+    let m = facet_at(&all, x).mate;
+    let waiting = m < all.len() && entry(&q.state, m) != 2;
+    let free = entry(&q.waits, m) == 0;
+    if waiting && !free && !now {
+        set(&mut q.state, x, 1);
+        return push(&mut q.aside, x);
+    }
+    paint(&mut q, x, &from, &before)?;
+    if waiting && free {
+        paint(&mut q, m, &from, &before)?;
+    }
+    Ok(())
+}
+
+/// Paint all facets that belong to no circle and are not in front of one. The rest is missing in `turns`.
+fn queued(all: &[Facet], p: &Pairs) -> Result<Queue, Error>
+    uses alloc
+{
+    let n = all.len();
+    let from = index(n, &p.behind)?;
+    let mut q = Queue {
+        waits: filled(n, 0usize)?,
+        state: filled(n, 0usize)?,
+        ready: vec_new(),
+        aside: vec_new(),
+        turns: vec_new(),
+    };
+    count_waits(&mut q.waits, &p.before);
+    for i in 0..n {
+        if all[i].count == 0 {
+            set(&mut q.state, i, 2);
+        } else {
+            if entry(&q.waits, i) == 0 {
+                push(&mut q.ready, i)?;
+            }
+        }
+    }
+    let mut at: usize = 0;
+    let mut late: usize = 0;
+    let most: usize = 4 *% n +% 4;
+    for tries in 0..most {
+        if at < q.ready.len() {
+            let x = q.ready[at];
+            at = at +% 1;
+            visit(&mut q, &all, x, false, &from, &p.before)?;
+        } else {
+            if late < q.aside.len() {
+                let x = q.aside[late];
+                late = late +% 1;
+                visit(&mut q, &all, x, true, &from, &p.before)?;
+            }
+        }
+    }
+    Ok(q)
+}
+
+fn count_facets(all: &[Facet]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..all.len() {
+        if all[i].count > 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Whether part `x` crosses one of the parts of a facet, which follow each other in `link` from `first`.
+fn crosses(f: &Facets, link: &[usize], x: usize, first: usize) -> bool {
+    let p = facet_at(&f.all, x);
+    let mut y = first;
+    let mut left = f.all.len();
+    while y < f.all.len() && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let q = facet_at(&f.all, y);
+        if relation(&f.corners, &p, &q) == Relation::Crossed {
+            return true;
+        }
+        y = entry(&link, y);
+    }
+    false
+}
+
+/// Cut the smaller one of each pair that crosses. A cut makes no new crossing, so when each part of one
+/// facet has met each part of the other once, no pair is left.
+fn cut_crossed(f: &mut Facets, p: &Pairs) -> Result<usize, Error>
+    uses alloc
+{
+    let mut cuts: usize = 0;
+    // The part that follows each facet or part, which is a part of the same facet.
+    let mut link = filled(f.all.len(), NOBODY)?;
+    for i in 0..p.small.len() {
+        let blade = entry(&p.large, i);
+        let plane = facet_at(&f.all, blade);
+        let mut x = p.small[i];
+        let mut left: usize = 1000000;
+        while x < f.all.len() && left > 0
+            decreases left
+        {
+            left = left - 1;
+            if crosses(&f, &link, x, blade) {
+                let n = f.all.len();
+                let done = cut(&mut f, x, &plane)?;
+                if done {
+                    cuts = cuts +% 1;
+                }
+                if f.all.len() > n {
+                    let behind = entry(&link, x);
+                    push(&mut link, behind)?;
+                    set(&mut link, x, n);
+                }
+            }
+            x = entry(&link, x);
+        }
+    }
+    Ok(cuts)
+}
+
+/// The pairs that an order leaves wrong.
+fn wrong_pairs(turns: &[usize], p: &Pairs, count: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let mut rank = filled(count, 0usize)?;
+    for i in 0..turns.len() {
+        set(&mut rank, turns[i], i);
+    }
+    let mut n = p.small.len();
+    for i in 0..p.behind.len() {
+        if entry(&rank, p.behind[i]) > entry(&rank, entry(&p.before, i)) {
+            n = n +% 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Append the facets that no order was found for, the farthest first.
+fn append_rest(q: &mut Queue, all: &[Facet]) -> Result<(), Error>
+    uses alloc
+{
+    let mut rest: Vec<usize> = vec_new();
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..all.len() {
+        if entry(&q.state, i) != 2 {
+            push(&mut rest, i)?;
+            push(&mut keys, order_key(all[i].at.z))?;
+        }
+    }
+    let by_depth = argsort(&keys)?;
+    for i in 0..by_depth.len() {
+        push(&mut q.turns, entry(&rest, entry(&by_depth, i)))?;
+    }
+    Ok(())
+}
+
+pub fn ordered(facets: Facets) -> Result<Order, Error> {
+    let mut f = facets;
+    let mut crossings: usize = 0;
+    let mut torn: usize = 0;
+    for round in 0..ROUNDS {
+        let p = pairs(&f)?;
+        let mut cuts: usize = 0;
+        if p.small.len() > 0 {
+            cuts = cut_crossed(&mut f, &p)?;
+            crossings = crossings +% cuts;
+        }
+        if cuts == 0 {
+            let mut q = queued(&f.all, &p)?;
+            if q.turns.len() < count_facets(&f.all) {
+                cuts = cut_circles(&mut f, &p)?;
+                torn = torn +% cuts;
+            }
+            if cuts == 0 || round +% 1 == ROUNDS {
+                append_rest(&mut q, &f.all)?;
+                let turns = mem_replace(&mut q.turns, vec_new());
+                let wrong = wrong_pairs(&turns, &p, f.all.len())?;
+                return Ok(
+                    Order {
+                        facets: f,
+                        turns: turns,
+                        crossings: crossings,
+                        circles: torn,
+                        wrong: wrong,
+                    },
+                );
+            }
+        }
+    }
+    unfinished(f, crossings, torn)
+}
+
+/// The order after the last round, which has cut something.
+fn unfinished(f: Facets, crossings: usize, torn: usize) -> Result<Order, Error>
+    uses alloc
+{
+    let p = pairs(&f)?;
+    let mut q = queued(&f.all, &p)?;
+    append_rest(&mut q, &f.all)?;
+    let turns = mem_replace(&mut q.turns, vec_new());
+    let wrong = wrong_pairs(&turns, &p, f.all.len())?;
+    Ok(Order { facets: f, turns: turns, crossings: crossings, circles: torn, wrong: wrong })
+}
+
+fn cut_circles(f: &mut Facets, p: &Pairs) -> Result<usize, Error>
+    uses alloc
+{
+    let c = circles(f.all.len(), &p.behind, &p.before)?;
+    let mut cuts: usize = 0;
+    for g in 0..c.starts.len() {
+        let from = entry(&c.starts, g);
+        let to = entry(&c.starts, g +% 1);
+        if from < to && to <= c.members.len() {
+            let n = tear(&mut f, &c.members[from..to])?;
+            cuts = cuts +% n;
+        }
+    }
+    Ok(cuts)
+}

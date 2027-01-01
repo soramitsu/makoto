@@ -1,0 +1,414 @@
+// Rewrite a goal with the values and the truths that its premises give.
+// Every rule is an equality or an equivalence under the earlier premises,
+// so a counterexample of the goal is one of the result.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_term::F_DECIDE;
+use np_term::F_ISSOME;
+use np_term::F_SOME;
+use np_term::F_TOBOOL;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::cover;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::ITE;
+use ob_term::LIST;
+use ob_term::MATCH;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk2;
+use ob_term::mk3;
+use ob_term::name;
+use ob_term::not;
+use ob_term::push;
+
+const MAX_DEPTH: usize = 128;
+const MAX_VISITS: usize = 100000;
+const VALUE_SIZE: usize = 96;
+
+// Whether a term has no local scope at its root. The operands of the others
+// are not looked at.
+pub fn plain(k: u64) -> bool {
+    k == NOT || k == BNOT || k == NEG || k == PROJ || k == INFIX || k == UPDATE || k == ITE || k == CITE || k == APP || k == STRUCT || k == LIST
+}
+// The operands of such a term in their order, with the head of a call.
+pub fn children(a: u64, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let k = kind(&t,a);
+    if !plain(k) { return out; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT { push(&mut out,arg(&t,a,slot(k,n,i))); i += 1; }
+    out
+}
+
+// Whether a term of at most `room` nodes has only goal variables other than
+// `without`, and no local scope.
+pub fn closed_outer(a: u64, outer: &Table, without: u64, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR { let id = arg(&t,a,0); return id != without && get(&outer,id) != 0; }
+    if k == MATCH || k == ob_term::LET || k == ob_term::FORALL || k == ob_term::EXISTS || k == ob_term::DITE || k == ob_term::CDITE || k == ob_term::HOLE { return false; }
+    if !plain(k) { return true; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        if !closed_outer(arg(&t,a,slot(k,n,i)),&outer,without,&mut room,&t) { return false; }
+        i += 1;
+    }
+    true
+}
+pub fn is_closed(a: u64, outer: &Table, size: usize, t: &Terms) -> bool {
+    let mut room = size;
+    closed_outer(a,&outer,0,&mut room,&t)
+}
+
+struct Rewrite {
+    outer: Table,
+    // The term of each variable with a value.
+    values: Table,
+    known: usize,
+    yes: Table,
+    no: Table,
+    left: usize,
+    why: u64,
+}
+
+fn stop(p: &mut Rewrite, message: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if p.why == 0 { p.why = name(&message,&mut t); }
+    0
+}
+
+// Bind a goal variable to a term without it. The first value stays.
+fn give(p: &mut Rewrite, id: u64, v: u64, t: &Terms) uses alloc {
+    let mut room = VALUE_SIZE;
+    if get(&p.outer,id) == 0 || !closed_outer(v,&p.outer,id,&mut room,&t) || get(&p.values,id) != 0 { return; }
+    set(&mut p.values,id,v);
+    p.known += 1;
+}
+
+fn learn(p: &mut Rewrite, a: u64, t: &Terms) uses alloc {
+    if is_op(&t,a,AND) { learn(&mut p,left(&t,a),&t); learn(&mut p,right(&t,a),&t); return; }
+    if is_op(&t,a,EQ) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if kind(&t,x) == VAR { give(&mut p,arg(&t,x,0),y,&t); }
+        else if kind(&t,y) == VAR { give(&mut p,arg(&t,y,0),x,&t); }
+    }
+    if !is_closed(a,&p.outer,VALUE_SIZE,&t) { return; }
+    if kind(&t,a) == NOT { set(&mut p.no,arg(&t,a,0),1); } else { set(&mut p.yes,a,1); }
+}
+
+// A local variable has an identity of its own.
+fn local(p: &mut Rewrite, id: u64, t: &mut Terms) -> bool uses alloc {
+    if get(&p.outer,id) == 0 && get(&p.values,id) == 0 { return true; }
+    stop(&mut p,b"colliding local variable in case specialization",&mut t) != 0
+}
+
+// The arm of a match that a known constructor takes, or 0.
+fn arm(p: &Rewrite, s: u64, xs: &[u64], t: &Terms) -> usize {
+    let k = kind(&t,s);
+    let present = applies(&t,s,1) == F_SOME;
+    if k != NONE && k != CTOR && !present { return 0; }
+    let mut i = 1usize;
+    while i < xs.len() {
+        let c = kind(&t,xs[i]);
+        if c == P_WILD || (c == P_NONE && k == NONE) { return i; }
+        if c == P_SOME && present {
+            // The payload must be a small term over the goal variables.
+            if arg(&t,xs[i],0) != 0 && !is_closed(arg(&t,s,1),&p.outer,VALUE_SIZE,&t) { return 0; }
+            return i;
+        }
+        if c == P_CTOR && k == CTOR && arg(&t,xs[i],0) == arg(&t,s,0) && arg(&t,xs[i],1) == arg(&t,s,1) && arg(&t,xs[i],2) == arg(&t,s,2) { return i; }
+        i += 2;
+    }
+    0
+}
+
+fn matched(p: &mut Rewrite, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    let s = rewrite(&mut p,xs[0],depth,&mut t);
+    if s == 0 { return 0; }
+    xs[0] = s;
+    let at = arm(&p,s,&xs,&t);
+    if at != 0 {
+        let id = np_term::pattern_binder(&t,xs[at]);
+        if id != 0 {
+            if !local(&mut p,id,&mut t) { return 0; }
+            set(&mut p.values,id,arg(&t,s,1));
+        }
+        let body = rewrite(&mut p,xs[at+1],depth,&mut t);
+        if id != 0 { set(&mut p.values,id,0); }
+        return body;
+    }
+    let mut i = 1usize;
+    while i < xs.len() {
+        let id = np_term::pattern_binder(&t,xs[i]);
+        if id != 0 { if !local(&mut p,id,&mut t) { return 0; } }
+        let body = rewrite(&mut p,xs[i+1],depth,&mut t);
+        if body == 0 { return 0; }
+        xs[i+1] = body;
+        i += 2;
+    }
+    mk(MATCH,&xs,&mut t)
+}
+
+fn truth(yes: bool, t: &mut Terms) -> u64 uses alloc { leaf(if yes { TRUE } else { FALSE },&mut t) }
+
+fn compared(op: u64, a: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    if x == y { return truth(op == EQ,&mut t); }
+    let k = kind(&t,x);
+    let l = kind(&t,y);
+    if (k == INT && l == INT) || (k == BTRUE && l == BFALSE) || (k == BFALSE && l == BTRUE) { return truth(op == NE,&mut t); }
+    let some_x = applies(&t,x,1) == F_SOME;
+    let some_y = applies(&t,y,1) == F_SOME;
+    if some_x && some_y {
+        let u = arg(&t,x,1);
+        let v = arg(&t,y,1);
+        return infix(op,u,v,&mut t);
+    }
+    if (k == NONE && some_y) || (some_x && l == NONE) { return truth(op == NE,&mut t); }
+    if k == CTOR && l == CTOR && arg(&t,x,0) == arg(&t,y,0) && arg(&t,x,1) == arg(&t,y,1) { return truth(op == NE,&mut t); }
+    let f = applies(&t,x,1);
+    if (f == F_DECIDE || f == F_TOBOOL) && (l == BTRUE || l == BFALSE) {
+        let u = arg(&t,x,1);
+        return if (op == EQ) == (l == BTRUE) { u } else { not(u,&mut t) };
+    }
+    a
+}
+
+fn connected(op: u64, a: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,x);
+    let l = kind(&t,y);
+    if op == AND {
+        if k == FALSE || l == FALSE { return truth(false,&mut t); }
+        if k == TRUE { return y; }
+        return if l == TRUE { x } else { a };
+    }
+    if op == OR {
+        if k == TRUE || l == TRUE { return truth(true,&mut t); }
+        if k == FALSE { return y; }
+        return if l == FALSE { x } else { a };
+    }
+    if op == IMP {
+        if k == FALSE || l == TRUE { return truth(true,&mut t); }
+        if k == TRUE { return y; }
+        if l == FALSE { return not(x,&mut t); }
+        return a;
+    }
+    if k == TRUE { return y; }
+    if l == TRUE { return x; }
+    if k == FALSE { return not(y,&mut t); }
+    if l == FALSE { return not(x,&mut t); }
+    if x == y { return truth(true,&mut t); }
+    a
+}
+
+// One step of simplification at the root of a term.
+fn reduced(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if op == EQ || op == NE { return compared(op,a,x,y,&mut t); }
+        if op == AND || op == OR || op == IMP || op == IFF { return connected(op,a,x,y,&mut t); }
+        return a;
+    }
+    if k == APP {
+        let f = applies(&t,a,1);
+        if f == F_DECIDE { let x = arg(&t,a,1); return call1(b"Makoto.toBool",x,&mut t); }
+        if f != F_ISSOME { return a; }
+        let x = arg(&t,a,1);
+        if kind(&t,x) == NONE { return leaf(BFALSE,&mut t); }
+        if applies(&t,x,1) == F_SOME { return leaf(BTRUE,&mut t); }
+        return a;
+    }
+    if k == ITE || k == CITE {
+        let at = choice(k);
+        let c = arg(&t,a,at);
+        let x = arg(&t,a,at+1);
+        let y = arg(&t,a,at+2);
+        let l = kind(&t,c);
+        if l == TRUE { return x; }
+        if l == FALSE { return y; }
+        if l == NOT { let p = arg(&t,c,0); return mk3(ITE,p,y,x,&mut t); }
+        if is_op(&t,c,NE) {
+            let u = left(&t,c);
+            let v = right(&t,c);
+            let p = infix(EQ,u,v,&mut t);
+            return mk3(ITE,p,y,x,&mut t);
+        }
+        return if x == y { x } else { a };
+    }
+    if k == NOT {
+        let x = arg(&t,a,0);
+        let l = kind(&t,x);
+        if l == NOT { return arg(&t,x,0); }
+        if l == TRUE { return truth(false,&mut t); }
+        if l == FALSE { return truth(true,&mut t); }
+        return a;
+    }
+    if k == PROJ {
+        let s = arg(&t,a,0);
+        let f = arg(&t,a,1);
+        if kind(&t,s) == STRUCT {
+            let mut i = 1usize;
+            while i+1 < count(&t,s) { if arg(&t,s,i) == f { return arg(&t,s,i+1); } i += 2; }
+        } else if kind(&t,s) == UPDATE {
+            if arg(&t,s,1) == f { return arg(&t,s,2); }
+            let base = arg(&t,s,0);
+            return mk2(PROJ,base,f,&mut t);
+        }
+    }
+    a
+}
+
+fn parts(p: &mut Rewrite, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { let v = get(&p.values,arg(&t,a,0)); return if v != 0 { v } else { a }; }
+    if k == MATCH { return matched(&mut p,a,depth,&mut t); }
+    let n = count(&t,a);
+    // The head of a call stays.
+    let mut i = if k == APP { 1usize } else { 0usize };
+    if slot(k,n,i) == NO_SLOT { return a; }
+    let b = np_term::binder_of(&t,a);
+    if b != 0 { if !local(&mut p,b,&mut t) { return 0; } }
+    let mut xs = operands(&t,a);
+    while slot(k,n,i) != NO_SLOT {
+        let at = slot(k,n,i);
+        let x = rewrite(&mut p,xs[at],depth,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn rewrite(p: &mut Rewrite, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > MAX_DEPTH || p.left == 0 { return stop(&mut p,b"native proof limit: case specialization",&mut t); }
+    p.left -= 1;
+    let x = parts(&mut p,a,depth+1,&mut t);
+    if x == 0 { return 0; }
+    if get(&p.yes,x) != 0 { return truth(true,&mut t); }
+    if get(&p.no,x) != 0 { return truth(false,&mut t); }
+    reduced(x,&mut t)
+}
+
+fn new_pass(g: &Goal) -> Rewrite uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let a = new_table();
+    let b = new_table();
+    let c = new_table();
+    let p = Rewrite { outer: outer, values: a, known: 0, yes: b, no: c, left: MAX_VISITS, why: 0 };
+    p
+}
+
+fn stopped(g: &mut Goal, p: &Rewrite) -> bool { if g.why == 0 { g.why = p.why; } false }
+
+// Rewrite with the premises in their order, after the facts in `first`,
+// which become the last premises.
+pub fn simplify(g: &mut Goal, first: &[u64], t: &mut Terms) -> bool uses alloc {
+    if np_goal::repeats_binder(&g) { return fail(&mut g,b"duplicate outer case binder",&mut t); }
+    let mut p = new_pass(&g);
+    for i in 0usize..first.len() { learn(&mut p,first[i],&t); }
+    for i in 0usize..g.hyps.len() {
+        let h = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if h == 0 { return stopped(&mut g,&p); }
+        g.hyps[i] = h;
+        learn(&mut p,h,&t);
+    }
+    let claim = rewrite(&mut p,g.claim,0,&mut t);
+    if claim == 0 { return stopped(&mut g,&p); }
+    g.claim = claim;
+    np_map::append(&mut g.hyps,&first);
+    true
+}
+pub fn tidy(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let none: Vec<u64> = vec_new();
+    simplify(&mut g,&none,&mut t)
+}
+
+fn constructor(a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    k == INT || k == BTRUE || k == BFALSE || k == CTOR || k == NONE || k == STRUCT || applies(&t,a,1) == F_SOME
+}
+
+// Use an equality with a constructor in every premise, also in earlier ones.
+// The equality itself then says less.
+pub fn propagate(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    for round in 0usize..3 {
+        let mut p = new_pass(&g);
+        let mut todo = np_goal::duplicate(&g.hyps);
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if is_op(&t,a,AND) { push(&mut todo,left(&t,a)); push(&mut todo,right(&t,a)); continue; }
+            if !is_op(&t,a,EQ) { continue; }
+            let x = left(&t,a);
+            let y = right(&t,a);
+            if kind(&t,x) == VAR && constructor(y,&t) { give(&mut p,arg(&t,x,0),y,&t); }
+            if kind(&t,y) == VAR && constructor(x,&t) { give(&mut p,arg(&t,y,0),x,&t); }
+        }
+        if p.known == 0 { break; }
+        let claim = rewrite(&mut p,g.claim,0,&mut t);
+        if claim == 0 { return stopped(&mut g,&p); }
+        g.claim = claim;
+        for i in 0usize..g.hyps.len() {
+            let h = rewrite(&mut p,g.hyps[i],0,&mut t);
+            if h == 0 { return stopped(&mut g,&p); }
+            g.hyps[i] = h;
+        }
+        if !tidy(&mut g,&mut t) { return false; }
+    }
+    true
+}
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !tidy(&mut g,&mut t) { return false; }
+    propagate(&mut g,&mut t)
+}

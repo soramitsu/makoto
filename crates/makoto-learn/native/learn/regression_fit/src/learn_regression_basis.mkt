@@ -1,0 +1,167 @@
+use learn_failure::{made, put};
+
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..a.len() {
+        if i < b.len() {
+            sum = sum + a[i] * b[i];
+        }
+    }
+    sum
+}
+
+pub fn center(data: &[i64]) -> Result<Vec<f64>, Failure> {
+    let mut x = made(data.len(), 0.0)?;
+    let mut sum: f64 = -0.0;
+    for i in 0..data.len() {
+        sum = sum + (data[i] as% f64);
+    }
+    let mean: f64 = sum / (data.len() as% f64);
+    shifted(&mut x, &data, mean);
+    Ok(x)
+}
+
+fn shifted(x: &mut [f64], data: &[i64], mean: f64) {
+    for i in 0..x.len() {
+        if i < data.len() {
+            x[i] = (data[i] as% f64) - mean;
+        }
+    }
+}
+
+/// Take `d` times `u` from `x`.
+fn subtract(x: &mut [f64], d: f64, u: &[f64]) {
+    for i in 0..x.len() {
+        if i < u.len() {
+            x[i] = x[i] - d * u[i];
+        }
+    }
+}
+
+fn divide(x: &mut [f64], by_: f64) {
+    for i in 0..x.len() {
+        x[i] = x[i] / by_;
+    }
+}
+
+/// Whether a number lies between the least `i32` and the greatest `u32`.
+fn narrow(n: i64) -> bool {
+    -2147483648 <= n && n <= 4294967295
+}
+
+fn fits(train: &[Sample], output: Bounds) -> bool {
+    if train.len() == 0 || !narrow(output.min) || !narrow(output.max) {
+        return false;
+    }
+    let dim: usize = train[0].x.len();
+    for i in 0..train.len() {
+        if train[i].x.len() != dim || train[i].y < output.min || train[i].y > output.max {
+            return false;
+        }
+        for j in 0..train[i].x.len() {
+            if !narrow(train[i].x[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The values of one feature.
+fn feature(train: &[Sample], axis: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..train.len() {
+        if axis < train[i].x.len() {
+            put(&mut out, train[i].x[axis])?;
+        }
+    }
+    Ok(out)
+}
+
+fn targets(train: &[Sample]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..train.len() {
+        put(&mut out, train[i].y)?;
+    }
+    Ok(out)
+}
+
+/// Solve the triangular system of the `r` of all columns, from the last one to the first.
+fn substitute(out: &mut [f64], basis: &[Column]) {
+    for k in 0..out.len() {
+        let j: usize = out.len() - 1 - k;
+        if j < basis.len() {
+            if j < basis[j].r.len() {
+                let weight: f64 = out[j] / basis[j].r[j];
+                out[j] = weight;
+                eliminate(&mut out, j, weight, &basis[j].r);
+            }
+        }
+    }
+}
+
+/// Take `weight` times `r` from the first `count` numbers.
+fn eliminate(out: &mut [f64], count: usize, weight: f64, r: &[f64]) {
+    for i in 0..count {
+        if i < out.len() && i < r.len() {
+            out[i] = out[i] - weight * r[i];
+        }
+    }
+}
+
+impl Fit {
+    pub fn new(train: &[Sample], output: Bounds) -> Result<Option<Fit>, Failure> {
+        if !fits(&train, output) || train.len() == 0 {
+            return Ok(None);
+        }
+        let dim: usize = train[0].x.len();
+        let y = targets(&train)?;
+        let mut fit = Fit { dim: dim, residual: center(&y)?, basis: vec_new() };
+        for axis in 0..dim {
+            let raw = feature(&train, axis)?;
+            let added = fit.add_column(raw, axis)?;
+        }
+        Ok(Some(fit))
+    }
+
+    pub fn add_column(&mut self, raw: Vec<i64>, slot: usize) -> Result<bool, Failure> {
+        let mut q = center(&raw)?;
+        let scale: f64 = dot(&q, &q);
+        let mut r = made(self.basis.len(), 0.0)?;
+        // Reorthogonalize to keep nearly dependent features stable.
+        for pass in 0..2u32 {
+            for k in 0..self.basis.len() {
+                if k < r.len() && k < self.basis.len() {
+                    let d: f64 = dot(&q, &self.basis[k].q);
+                    r[k] = r[k] + d;
+                    subtract(&mut q, d, &self.basis[k].q);
+                }
+            }
+        }
+        let norm: f64 = f64_sqrt(dot(&q, &q));
+        if norm <= f64_sqrt(scale) * 1e-12 {
+            return Ok(false);
+        }
+        put(&mut r, norm)?;
+        divide(&mut q, norm);
+        let coefficient: f64 = dot(&q, &self.residual);
+        subtract(&mut self.residual, coefficient, &q);
+        let column = Column { slot: slot, raw: raw, q: q, r: r, coefficient: coefficient };
+        put(&mut self.basis, column)?;
+        Ok(true)
+    }
+
+    pub fn solve(&self, projected: Vec<f64>) -> Vec<f64> {
+        let mut out = projected;
+        substitute(&mut out, &self.basis);
+        out
+    }
+
+    pub fn loss(&self) -> f64 {
+        dot(&self.residual, &self.residual)
+    }
+}

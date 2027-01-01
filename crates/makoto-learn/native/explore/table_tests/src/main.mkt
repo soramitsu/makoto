@@ -1,0 +1,417 @@
+// Checks of `ml_table` and `ml_tableio`.
+//
+//     table_tests DIRECTORY           check, and write files that `verify.py` compares
+//     table_tests DIRECTORY serve     read DIRECTORY/requests.bin and write answers.txt
+//     table_tests                     check, and print what small.txt would hold
+//
+// The last form uses no files, so that the interpreter can run it. The first part of this module
+// are small callers, which show what the contracts ask of a caller.
+
+mod ml_buffer;
+mod ml_category;
+mod ml_check;
+mod ml_delimited_read;
+mod ml_delimited_write;
+mod ml_error;
+mod ml_files;
+mod ml_table;
+mod ml_table_aggregate;
+mod ml_table_columns;
+mod ml_table_group;
+mod ml_table_join;
+mod ml_table_summary;
+mod ml_text;
+mod ml_texts;
+mod ml_vec;
+mod operations;
+mod serve;
+mod show;
+
+use ml_buffer::Buffer;
+use ml_category::Category;
+use ml_check::Report;
+use ml_delimited_read::{explain, options, read, read_table, report};
+use ml_delimited_write::{style, write};
+use ml_error::Error;
+use ml_files::{argument, read_file, write_file};
+use ml_table::{
+    Cell,
+    Column,
+    Kind,
+    Table,
+    Values,
+    add,
+    add_booleans,
+    add_integers,
+    add_reals,
+    add_texts,
+    booleans,
+    categories,
+    cell,
+    column_of,
+    empty,
+    find,
+    index,
+    integers,
+    kind,
+    masked,
+    missing,
+    proper,
+    reals,
+    rename,
+    replace,
+    sound,
+    texts,
+    verified,
+};
+use ml_table_aggregate::{Aggregate, Wanted, aggregate};
+use ml_table_columns::indices;
+use ml_table_group::group;
+use ml_table_join::{Join, join};
+use ml_table_summary::{describe, preview};
+use ml_text::equal;
+use ml_texts::{Texts, append, none, readable, span};
+use ml_vec::{filled, push};
+use operations::operations;
+use serve::answers;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    match argument(1) {
+        Ok(directory) => {
+            match argument(2) {
+                Ok(_) => reply(&directory),
+                Err(_) => {
+                    checks(&mut r)?;
+                    samples(&directory)
+                }
+            }
+        }
+        Err(_) => {
+            checks(&mut r)?;
+            let small = operations(7, 2)?;
+            print_bytes(&small);
+            Ok(())
+        }
+    }
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    callers(&mut r)?;
+    constructors(&mut r)?;
+    operations_as_text(&mut r)?;
+    defects(&mut r)
+}
+
+fn joined(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&name);
+    b.finish()
+}
+
+fn put_file(directory: &[u8], name: &[u8], data: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let path = joined(&directory, &name)?;
+    let _n = write_file(&path, &data)?;
+    Ok(())
+}
+
+fn samples(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let small = operations(7, 2)?;
+    put_file(&directory, "small.txt", &small)?;
+    let many = operations(20261225, 300)?;
+    put_file(&directory, "operations.txt", &many)?;
+    let shown = summary()?;
+    put_file(&directory, "summary.txt", &shown)
+}
+
+/// The text forms of a small file with every kind of column.
+fn summary() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("city,postcode,visits,score,open,note\n");
+    b.text("Bonn,00501,12,0.25,true,quiet\n");
+    b.text("K\xc3\xb6ln,10115,7,,false,\"two, with a comma\"\n");
+    b.text("Bonn,02139,,1e-7,true,a note of far more than twenty-four letters\n");
+    b.text("Bonn,94110,-3,2.5,NA,\n");
+    let data = b.finish()?;
+    let t = read_table(&data)?;
+    let mut out = Buffer::new();
+    let first = describe(&t)?;
+    out.text(&first);
+    out.byte(10);
+    let second = preview(&t, 3)?;
+    out.text(&second);
+    out.finish()
+}
+
+fn reply(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let path = joined(&directory, "requests.bin")?;
+    let asked = read_file(&path)?;
+    let out = answers(&asked)?;
+    put_file(&directory, "answers.txt", &out)
+}
+
+// Callers
+
+/// The sum of the present numbers. Both slices have one entry for each row.
+fn sum_present(x: &[f64], valid: &[bool]) -> f64
+    requires x.len() == valid.len()
+{
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        if valid[i] {
+            s += x[i];
+        }
+    }
+    s
+}
+
+/// A caller that lends the cells of a column with its mask.
+fn total(t: &Table, i: usize) -> f64
+    requires sound(t) && i < t.columns.len()
+{
+    proof {
+        column_of(t, i as int);
+    }
+    match t.columns[i].values {
+        Values::Real(x) => sum_present(&x, &t.columns[i].valid),
+        _ => 0.0,
+    }
+}
+
+/// A caller that visits every column.
+fn grand_total(t: &Table) -> f64
+    requires sound(t)
+{
+    let mut s = 0.0;
+    for i in 0..t.columns.len() {
+        s += total(&t, i);
+    }
+    s
+}
+
+/// A caller that indexes a table of its own by the codes of a category.
+fn tally(k: &Category, valid: &[bool], counts: &mut [u64])
+    requires ml_category::consistent(k, valid@) && counts.len() == k.labels.spans.len()
+{
+    for i in 0..valid.len()
+        invariant counts.len() == k.labels.spans.len()
+    {
+        if valid[i] {
+            let c: usize = k.codes[i] as usize;
+            if c < counts.len() {
+                counts[c] = counts[c] +% 1;
+            }
+        }
+    }
+}
+
+/// A caller that keeps a table in a record, where its invariant is not known, and tests it.
+struct Study {
+    table: Table,
+    label: Vec<u8>,
+}
+
+fn studied(s: &Study) -> f64 {
+    if !verified(&s.table) {
+        return 0.0;
+    }
+    grand_total(&s.table)
+}
+
+/// A caller that makes a table and returns it with its invariant.
+fn measured(rows: usize) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    }
+{
+    let mut t = empty();
+    let x = filled(rows, 1.5)?;
+    add_reals(&mut t, "x", x)?;
+    let y = filled(rows, 0.0 / 0.0)?;
+    add_reals(&mut t, "y", y)?;
+    let n = filled(rows, 7i64)?;
+    add_integers(&mut t, "n", n)?;
+    Ok(t)
+}
+
+fn callers(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let t = measured(4)?;
+    r.expect("sum of a table", grand_total(&t) == 6.0);
+    r.expect("rows", t.rows == 4 && t.columns.len() == 3);
+    let s = Study { table: t, label: vec_new() };
+    r.expect("table in a record", studied(&s) == 6.0);
+    Ok(())
+}
+
+// The type
+
+fn words() -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t = none();
+    append(&mut t, "low")?;
+    append(&mut t, "high")?;
+    append(&mut t, "")?;
+    Ok(t)
+}
+
+/// Whether `t` has the text `s` as a file.
+fn reads(t: &Table, s: &[u8]) -> Result<bool, Error>
+    uses alloc
+{
+    let usual = style();
+    let out = write(&t, &usual)?;
+    Ok(equal(&out, &s))
+}
+
+/// The operations that `operations` does not call.
+fn operations_as_text(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = empty();
+    add_texts(&mut t, "word", words()?)?;
+    add_booleans(&mut t, "flag", filled(3, true)?)?;
+    r.expect("texts and truth values", reads(&t, "word,flag\nlow,true\nhigh,true\n\"\",true\n")?);
+    let whole = read_table("id,w\n1,a\n2,b\n3,c\n")?;
+    let real = read_table("id,v\n2.0,x\n1.5,y\n3.0,z\n")?;
+    let id: [usize; 1] = [0];
+    let both = join(&whole, &real, &id, &id, Join::Inner)?;
+    r.expect("integers match real numbers", reads(&both, "id,w,v\n2,b,x\n3,c,z\n")?);
+    let at = indices(&both, "v\nid")?;
+    r.expect("positions of names", at.len() == 2 && at[0] == 2 && at[1] == 0);
+    let none_such = indices(&both, "v\nx");
+    let unknown = match none_such {
+        Err(Error::Domain) => true,
+        _ => false,
+    };
+    r.expect("a list with an unknown name", unknown);
+    let few = read_table("g,x\nb,1\na,2\nb,4\n")?;
+    let g = group(&few, &id)?;
+    let mut w: Vec<Wanted> = vec_new();
+    push(&mut w, Wanted { column: 1, what: Aggregate::Sum, name: vec_new() })?;
+    let sums = aggregate(&few, &g, &w)?;
+    r.expect("statistics without the keys", reads(&sums, "x_sum\n2\n5\n")?);
+    Ok(())
+}
+
+/// The sentence about what is wrong with `data`.
+fn sentence(data: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let o = options();
+    let mut found = report();
+    let t = read(&data, &o, &mut found);
+    let refused = match t {
+        Err(Error::Format(_)) => true,
+        _ => false,
+    };
+    if !refused {
+        return Err(Error::Shape);
+    }
+    let mut b = Buffer::new();
+    explain(&mut b, &found.defect);
+    b.finish()
+}
+
+fn defects(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let short = sentence("a,b\n1,2\n3\n")?;
+    r.expect("a short row", equal(&short, "line 3, byte 8: 1 cell where the file has 2 columns"));
+    let open = sentence("a,b\n1,\"2\n")?;
+    r.expect("an open quote", equal(&open, "line 2, byte 6: a quote is never closed"));
+    let after = sentence("a,b\n\"1\"x,2\n")?;
+    r.expect("text after a quote", equal(&after, "line 2, byte 7: text follows a closing quote"));
+    Ok(())
+}
+
+fn constructors(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = empty();
+    r.expect("empty table", t.rows == 0 && verified(&t));
+    let mut x = filled(3, 1.0)?;
+    ml_vec::fill(&mut x, 2.5);
+    let c = reals("x", x)?;
+    r.expect("no missing", missing(&c) == 0);
+    add(&mut t, c)?;
+    let mut codes = filled(3, 1u32)?;
+    ml_vec::fill(&mut codes, 1);
+    push(&mut codes, 9u32)?;
+    let long = categories("long", codes, words()?)?;
+    r.expect("code without a label is missing", missing(&long) == 1);
+    let refused = add(&mut t, long);
+    let shape = match refused {
+        Err(Error::Shape) => true,
+        _ => false,
+    };
+    r.expect("another length is refused", shape && t.columns.len() == 1);
+    add(&mut t, texts("word", words()?)?)?;
+    add(&mut t, booleans("flag", filled(3, true)?)?)?;
+    let keep: [bool; 3] = [true, false, true];
+    let n = masked(integers("n", filled(3, 5i64)?)?, &keep)?;
+    r.expect("masked", missing(&n) == 1);
+    add(&mut t, n)?;
+    r.expect("verified", verified(&t));
+    rename(&mut t, 0, "first")?;
+    r.expect("renamed", find(&t, "first") == Some(0));
+    let short = replace(&mut t, 0, reals("other", filled(2, 1.0)?)?);
+    let kept = match short {
+        Err(Error::Shape) => find(&t, "first") == Some(0),
+        _ => false,
+    };
+    replace(&mut t, 0, reals("other", filled(3, 1.0)?)?)?;
+    r.expect("replaced", kept && find(&t, "other") == Some(0));
+    r.expect("found", find(&t, "flag") == Some(2) && find(&t, "Flag") == None);
+    let at = index(&t, "none");
+    let unknown = match at {
+        Err(Error::Domain) => true,
+        _ => false,
+    };
+    r.expect("unknown name", unknown);
+    let hidden = match cell(&t, 3, 1) {
+        Cell::Missing => true,
+        _ => false,
+    };
+    let shown = match cell(&t, 3, 2) {
+        Cell::Integer(v) => v == 5,
+        _ => false,
+    };
+    r.expect("cells", hidden && shown);
+    Ok(())
+}

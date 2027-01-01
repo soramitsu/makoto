@@ -1,0 +1,863 @@
+// Run a case file of the proof rules. cases/lower.cases describes the form.
+use np_audited::Kernel;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_helpers::Reply;
+use np_map::pop;
+use np_samples::Samples;
+use np_text::Reader;
+use np_text::bind;
+use np_text::carrier;
+use np_text::define;
+use np_text::new_reader;
+use np_text::term;
+use ob_case::Case;
+use ob_case::Tally;
+use ob_case::after_word;
+use ob_case::assembled;
+use ob_case::begins;
+use ob_case::case_at;
+use ob_case::finish;
+use ob_case::first_case;
+use ob_case::holds;
+use ob_case::line_end;
+use ob_case::next_line;
+use ob_case::number;
+use ob_case::word_stop;
+use ob_case::wrong;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+use std::file_args::path_argument;
+
+struct State {
+    // The goal of the case, and the goal after the rules.
+    first: Goal,
+    g: Goal,
+    scope: Reader,
+    // The last rule refused the goal.
+    refused: bool,
+    // The terms of the last function, and sample values of the variables.
+    found: Vec<u64>,
+    samples: Samples,
+}
+
+// The rest of a line as a term.
+fn read(t: &[u8], at: usize, end: usize, r: &mut Reader, terms: &mut Terms) -> u64 uses alloc {
+    r.at = 0;
+    let a = term(&t[at..end],&mut r,&mut terms);
+    if r.at != end-at { r.failed = true; }
+    a
+}
+
+fn shown(a: u64, t: &Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let s = ob_term::text(a,&t)?;
+    cat(&mut out,&s);
+    Some(())
+}
+fn show(a: u64, t: &Terms, out: &mut Vec<u8>) uses alloc {
+    match shown(a,&t,&mut out) { Some(_) => {}, None => { cat(&mut out,b"(no text)"); }, }
+}
+// The goal with the names of its variables. A term with another variable has
+// no text.
+fn statement(g: &Goal, t: &Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut names: Vec<u64> = vec_new();
+    for i in 0usize..g.binders.len()/np_goal::BIND { push(&mut names,g.binders[np_goal::BIND*i]); push(&mut names,g.binders[np_goal::BIND*i+1]); }
+    let s = ob_term::statement(&names,&g.hyps,g.claim,&t)?;
+    cat(&mut out,&s);
+    Some(())
+}
+fn show_goal(w: &World, g: &Goal, out: &mut Vec<u8>) uses alloc {
+    match statement(&g,&w.t,&mut out) {
+        Some(_) => {},
+        None => {
+            for i in 0usize..g.hyps.len() { show(g.hyps[i],&w.t,&mut out); cat(&mut out,b"\n    "); }
+            cat(&mut out,b"|- ");
+            show(g.claim,&w.t,&mut out);
+        },
+    }
+    if g.why != 0 { let m = name_text(&w,g.why); cat(&mut out,b"\n    refused: "); cat(&mut out,&m); }
+}
+
+const DONE: u64 = 0;
+const REFUSED: u64 = 1;
+const UNKNOWN: u64 = 2;
+fn state(ok: bool) -> u64 { if ok { DONE } else { REFUSED } }
+
+// Apply a rule to the goal.
+fn apply(rule: &[u8], g: &mut Goal, known: &Rules, t: &mut Terms) -> u64 uses alloc {
+    if same(&rule,b"list-claim") { let r = np_context::ground_list_claim(&mut g,&mut t); return state(r); }
+    if same(&rule,b"context") { let r = np_context::simplify(&mut g,&mut t); return state(r); }
+    if same(&rule,b"implications") { np_context::apply_implications(&mut g,&t); return DONE; }
+    if same(&rule,b"closed") { let r = np_closed::simplify(&mut g,&mut t); return state(r); }
+    if same(&rule,b"unfold") { let r = ob_unfold::unfold(&known.d,&mut g,&mut t); return state(r); }
+    if same(&rule,b"open") { let r = np_open::open(&mut g,&mut t); return state(r); }
+    if same(&rule,b"open-frames") { let r = np_open::open_frames(&mut g,&mut t); return state(r); }
+    if same(&rule,b"records") { let r = np_records::normalize(&mut g,&known.d,false,false,&mut t); return state(r); }
+    if same(&rule,b"relational") { let r = np_records::normalize(&mut g,&known.d,true,false,&mut t); return state(r); }
+    if same(&rule,b"options") { let r = np_options::simplify(&mut g,&mut t); return state(r); }
+    if same(&rule,b"instantiate") { let r = np_instantiate::extend(&mut g,&mut t); return state(r); }
+    if same(&rule,b"instances") { let r = np_instances::extend(&mut g,&mut t); return state(r); }
+    if same(&rule,b"division") { let r = np_division::normalize(&mut g,&mut t); return state(r); }
+    if same(&rule,b"sums") { let r = np_sums::normalize(&mut g,&known.d,&mut t); return state(r); }
+    if same(&rule,b"prefixes") { let r = np_prefixes::normalize(&mut g,&mut t); return state(r); }
+    if same(&rule,b"lists") { let r = np_lists::normalize(&mut g,&mut t); return state(r); }
+    if same(&rule,b"reads") { let r = np_reads::normalize(&mut g,false,&mut t); return state(r); }
+    if same(&rule,b"frame-reads") { let r = np_reads::normalize(&mut g,true,&mut t); return state(r); }
+    if same(&rule,b"packed") { let r = np_packed::normalize(&mut g,&mut t); return state(r); }
+    if same(&rule,b"truncation") { let r = np_truncation::normalize(&mut g,&mut t); return state(r); }
+    if same(&rule,b"conditionals") { let r = np_conditionals::normalize(&mut g,&mut t); return state(r); }
+    if same(&rule,b"words") { let r = np_words::normalize(&mut g,&mut t); return state(r); }
+    // These two answer whether they changed the goal. They refuse none.
+    if same(&rule,b"evaluate") { let changed = ob_context::evaluate_context(&known.d,&mut g,&mut t); return DONE; }
+    if same(&rule,b"encodings") { let changed = ob_context::evaluate_encodings(&known.d,&mut g,&mut t); return DONE; }
+    if same(&rule,b"prepare") { let r = np_prepare::prepare(&known.d,&mut g,&mut t); return state(r); }
+    if same(&rule,b"prepare-contiguous") { let r = np_prepare::prepare_as(&known.d,np_prepare::CONTIGUOUS,&mut g,&mut t); return state(r); }
+    // A preparation of makoto-linear/4 by the profile of its evidence.
+    if begins(&rule,0,b"makoto-linear/4-") {
+        let how = np_prepare::preparation(&rule);
+        if how == np_prepare::UNKNOWN { return UNKNOWN; }
+        let r = np_guarded_data::prepare_as(&known,how,&mut g,&mut t);
+        return state(r);
+    }
+    if same(&rule,b"compute") { np_compute::compute(&known,&mut g,&mut t); return DONE; }
+    if same(&rule,b"codec") { let r = np_codec::strengthen(&known.d,&mut g,&mut t); return state(r); }
+    if same(&rule,b"equations") { let r = ob_equations::recursive_equations(&known.d,&mut g,&mut t); return state(r); }
+    if same(&rule,b"radix") { np_radix::project(&known.d,&mut g,&mut t); return DONE; }
+    if same(&rule,b"focus") { let r = np_premises::focus(&mut g,&mut t); return state(r); }
+    UNKNOWN
+}
+fn answer(yes: bool, out: &mut Vec<u8>) uses alloc { if yes { cat(&mut out,b"yes"); } else { cat(&mut out,b"no"); } }
+fn says(want: &[u8], yes: bool) -> bool { if yes { same(&want,b"yes") } else { same(&want,b"no") || same(&want,b"open") } }
+fn same(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && begins(&a,0,&b) }
+
+// Whether a rule settles the goal alone.
+fn settles(rule: &[u8], g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    if same(&rule,b"ranges") { let r = np_ranges::establish(&g,&t); return state(r); }
+    if same(&rule,b"congruence") { let r = np_congruence::establish(&g,&mut t); return state(r); }
+    if same(&rule,b"ordered") { let r = np_congruence::ordered(&g,&mut t); return state(r); }
+    UNKNOWN
+}
+
+fn equal_goals(a: &Goal, b: &Goal) -> bool {
+    if a.claim != b.claim || a.hyps.len() != b.hyps.len() { return false; }
+    for i in 0usize..a.hyps.len() { if a.hyps[i] != b.hyps[i] { return false; } }
+    true
+}
+
+fn count_text(n: u64, out: &mut Vec<u8>) uses alloc { ob_term::cat_number(&mut out,n); }
+
+// A name of a letter and a number for a term.
+fn name_part(letter: &[u8], n: usize, a: u64, s: &mut State, t: &mut Terms) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    cat(&mut text,&letter);
+    ob_term::cat_number(&mut text,n as u64);
+    let id = ob_term::name(&text,&mut t);
+    define(id,a,&mut s.scope);
+}
+// Start from an obligation of the program. Its variables are b0, b1 and so
+// on, its premises h0, h1 and so on, and its claim is c0.
+fn open_goal(w: &mut World, o: &Obligations, k: usize, s: &mut State) uses alloc {
+    let at = ob_items::OB*k;
+    let bs = ob_goals::oldest_first(&w,o.list[at+ob_items::OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[at+ob_items::OB_FACTS]);
+    let claim = o.list[at+ob_items::OB_CLAIM];
+    let mut g = new_goal(claim);
+    for i in 0usize..bs.len() {
+        let c = bs[i] as usize;
+        let id = w.heap[c+1];
+        add_binder(&mut g,id,w.heap[c+2],PLAIN);
+        let v = ob_term::var(id,&mut w.t);
+        name_part(b"b",i,v,&mut s,&mut w.t);
+    }
+    for i in 0usize..hs.len() {
+        let a = w.heap[hs[i] as usize+1];
+        push(&mut g.hyps,a);
+        name_part(b"h",i,a,&mut s,&mut w.t);
+    }
+    name_part(b"c",0,claim,&mut s,&mut w.t);
+    replace_goal(&mut s.first,&g);
+    reset(&mut s);
+}
+
+// Declarations of a case. Answer false for another line.
+fn declare(t: &[u8], at: usize, end: usize, s: &mut State, w: &mut World, o: &Obligations) -> bool uses alloc {
+    let first = after_word(&t,at,end);
+    if begins(&t,at,b"goal ") {
+        let k = ob_case::index_of(&w,&o,&t[first..end]);
+        if k*ob_items::OB >= o.list.len() { s.scope.failed = true; } else { open_goal(&mut w,&o,k,&mut s); }
+        return true;
+    }
+    if begins(&t,at,b"put-hyp ") {
+        // Another term in the place of a premise.
+        let k = number(&t[first..word_stop(&t,first,end)]) as usize;
+        let a = read(&t,after_word(&t,first,end),end,&mut s.scope,&mut w.t);
+        if k < s.first.hyps.len() { s.first.hyps[k] = a; } else { s.scope.failed = true; }
+        reset(&mut s);
+        return true;
+    }
+    if begins(&t,at,b"fill-hyps ") {
+        // The last premise again, until there are so many.
+        let n = number(&t[first..end]) as usize;
+        let have = s.first.hyps.len();
+        if have == 0 || have > n || n > 1000 { s.scope.failed = true; return true; }
+        let a = s.first.hyps[have-1];
+        for i in have..n { push(&mut s.first.hyps,a); }
+        reset(&mut s);
+        return true;
+    }
+    if begins(&t,at,b"swap-hyps ") {
+        let i = number(&t[first..word_stop(&t,first,end)]) as usize;
+        let j = number(&t[after_word(&t,first,end)..end]) as usize;
+        if i < s.first.hyps.len() && j < s.first.hyps.len() {
+            let a = s.first.hyps[i];
+            let b = s.first.hyps[j];
+            s.first.hyps[i] = b;
+            s.first.hyps[j] = a;
+        } else { s.scope.failed = true; }
+        reset(&mut s);
+        return true;
+    }
+    if begins(&t,at,b"put-var ") || begins(&t,at,b"same-var ") {
+        // Another carrier for a variable, or the identity of another variable.
+        let k = number(&t[first..word_stop(&t,first,end)]) as usize;
+        let last = after_word(&t,first,end);
+        let n = np_goal::binder_count(&s.first);
+        if k >= n { s.scope.failed = true; return true; }
+        if begins(&t,at,b"put-var ") {
+            s.scope.at = 0;
+            let c = carrier(&t[last..end],&mut s.scope,&mut w.t);
+            s.first.binders[np_goal::BIND*k+1] = c;
+        } else {
+            let j = number(&t[last..end]) as usize;
+            if j >= n { s.scope.failed = true; return true; }
+            let id = s.first.binders[np_goal::BIND*j];
+            s.first.binders[np_goal::BIND*k] = id;
+        }
+        reset(&mut s);
+        return true;
+    }
+    if begins(&t,at,b"var ") || begins(&t,at,b"witness ") || begins(&t,at,b"free ") {
+        s.scope.at = 0;
+        let id = np_text::new_name(&t[first..end],&mut s.scope,&mut w.t);
+        let c = carrier(&t[first..end],&mut s.scope,&mut w.t);
+        let b = bind(id,&mut s.scope,&mut w.t);
+        if begins(&t,at,b"free ") { return true; }
+        let origin = if begins(&t,at,b"var ") { PLAIN } else { np_goal::WITNESS };
+        add_binder(&mut s.first,b,c,origin);
+        add_binder(&mut s.g,b,c,origin);
+        return true;
+    }
+    if begins(&t,at,b"twice ") {
+        // Declare a variable a second time.
+        let a = read(&t,first,end,&mut s.scope,&mut w.t);
+        if s.scope.failed { return true; }
+        let id = ob_term::arg(&w.t,a,0);
+        let c = np_split::carrier_at(&s.first,np_split::place(&s.first,id));
+        add_binder(&mut s.first,id,c,PLAIN);
+        add_binder(&mut s.g,id,c,PLAIN);
+        return true;
+    }
+    if begins(&t,at,b"given ") {
+        // A name for a variable of the goal as the rules have left it.
+        let id = ob_term::name(&t[first..word_stop(&t,first,end)],&mut w.t);
+        let k = number(&t[after_word(&t,first,end)..end]) as usize;
+        if k >= np_goal::binder_count(&s.g) { s.scope.failed = true; return true; }
+        let v = ob_term::var(s.g.binders[np_goal::BIND*k],&mut w.t);
+        define(id,v,&mut s.scope);
+        return true;
+    }
+    if begins(&t,at,b"def ") {
+        let e = word_stop(&t,first,end);
+        let id = ob_term::name(&t[first..e],&mut w.t);
+        let a = read(&t,after_word(&t,first,end),end,&mut s.scope,&mut w.t);
+        define(id,a,&mut s.scope);
+        return true;
+    }
+    if begins(&t,at,b"hyp ") { let a = read(&t,first,end,&mut s.scope,&mut w.t); push(&mut s.first.hyps,a); push(&mut s.g.hyps,a); return true; }
+    if begins(&t,at,b"no-hyp") { let gone = pop(&mut s.first.hyps); reset(&mut s); return true; }
+    if begins(&t,at,b"claim ") {
+        let a = read(&t,first,end,&mut s.scope,&mut w.t);
+        s.first.claim = a;
+        reset(&mut s);
+        return true;
+    }
+    if begins(&t,at,b"again") { reset(&mut s); return true; }
+    false
+}
+fn reset(s: &mut State) uses alloc { let g = copy_goal(&s.first); np_goal::replace_goal(&mut s.g,&g); s.g.why = 0; s.refused = false; }
+
+// The terms of a line.
+fn terms_of(t: &[u8], from: usize, end: usize, s: &mut State, w: &mut World) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    s.scope.at = 0;
+    while s.scope.at < end-from && !s.scope.failed { let a = term(&t[from..end],&mut s.scope,&mut w.t); push(&mut out,a); }
+    out
+}
+fn show_all(xs: &[u64], w: &World, out: &mut Vec<u8>) uses alloc { for i in 0usize..xs.len() { cat(&mut out,b"\n    "); show(xs[i],&w.t,&mut out); } }
+
+fn truth(found: u64, want: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if found == np_samples::STUCK { cat(&mut out,b"a formula without a value"); return false; }
+    answer(found == np_samples::ALWAYS,&mut out);
+    says(&want,found == np_samples::ALWAYS)
+}
+
+// A part of a step such as by:direct or specialize:0:1, up to the next colon.
+fn part_end(t: &[u8], from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i < end && t[i] != 58 { i += 1; }
+    i
+}
+// The code and the numbers of a step. False for an unknown name.
+fn step(t: &[u8], from: usize, end: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    let a = part_end(&t,from,end);
+    let code = np_cert::step_code(&t[from..a]);
+    if code == np_cert::UNKNOWN { return false; }
+    push(&mut out,code);
+    let first = if a < end { a+1 } else { end };
+    let b = part_end(&t,first,end);
+    if code == np_cert::BY {
+        let rule = np_cert::translation_code(&t[first..b]);
+        if rule == np_cert::UNKNOWN { return false; }
+        push(&mut out,rule);
+    } else if first < b { let v = np_num::text_value(&t[first..b]); push(&mut out,np_num::low(v.v)); }
+    else { push(&mut out,0); }
+    let second = if b < end { b+1 } else { end };
+    if second < end { let v = np_num::text_value(&t[second..end]); push(&mut out,np_num::low(v.v)); } else { push(&mut out,0); }
+    true
+}
+
+// Expectations about single functions, formulas at sample values, and
+// derivations. Answer 0 for a line of another kind, 1 when it holds and 2
+// when not.
+fn check_more(k: &mut Kernel, t: &[u8], at: usize, end: usize, s: &mut State, known: &Rules, w: &mut World, out: &mut Vec<u8>) -> u64 uses alloc,io {
+    let first = after_word(&t,at,end);
+    let mut good = false;
+    if begins(&t,at,b"call ") || begins(&t,at,b"gives ") {
+        // A function with its arguments, and for `gives` its only term.
+        let gives = begins(&t,at,b"gives ");
+        let name = if gives { first } else { after_word(&t,first,end) };
+        let e = word_stop(&t,name,end);
+        let mut xs = terms_of(&t,after_word(&t,name,end),end,&mut s,&mut w);
+        let mut want = 0u64;
+        if gives && xs.len() > 0 { want = pop(&mut xs); }
+        if s.scope.failed { cat(&mut out,b"a term that could not be read"); return 2; }
+        let r = np_helpers::call(&t[name..e],&xs,&mut s.g,&known,&mut w.t);
+        if !r.known { cat(&mut out,b"unknown function"); return 2; }
+        while s.found.len() > 0 { let gone = pop(&mut s.found); }
+        np_map::append(&mut s.found,&r.terms);
+        answer(r.yes,&mut out);
+        show_all(&s.found,&w,&mut out);
+        if gives { good = s.found.len() == 1; if good { good = s.found[0] == want; } }
+        else { good = says(&t[first..word_stop(&t,first,end)],r.yes); }
+    } else if begins(&t,at,b"rows ") {
+        // Whether the rows of a function refute the goal.
+        let name = after_word(&t,first,end);
+        let e = word_stop(&t,name,end);
+        let xs = terms_of(&t,after_word(&t,name,end),end,&mut s,&mut w);
+        if s.scope.failed { cat(&mut out,b"a term that could not be read"); return 2; }
+        let mut b = np_rows::no_branches();
+        let r = np_helpers::rows(&t[name..e],&xs,&s.g,&known,&mut b,&mut w.t);
+        if r == np_helpers::UNKNOWN { cat(&mut out,b"unknown function"); return 2; }
+        let last = word_stop(&t,first,end);
+        if r == np_helpers::NO { cat(&mut out,b"refused"); good = same(&t[first..last],b"refused") || same(&t[first..last],b"open"); }
+        else { good = refuted(&mut k,&b,&t[first..last],&mut out); }
+    } else if begins(&t,at,b"found ") || begins(&t,at,b"finds ") || begins(&t,at,b"misses ") {
+        // All terms of the last function, or whether a term is one of them.
+        let xs = terms_of(&t,first,end,&mut s,&mut w);
+        if s.scope.failed { cat(&mut out,b"a term that could not be read"); return 2; }
+        show_all(&s.found,&w,&mut out);
+        if begins(&t,at,b"found ") {
+            good = xs.len() == s.found.len();
+            for i in 0usize..xs.len() { if good { good = xs[i] == s.found[i]; } }
+        } else {
+            let wanted = begins(&t,at,b"finds ");
+            good = xs.len() > 0;
+            for i in 0usize..xs.len() { if np_map::contains(&s.found,xs[i]) != wanted { good = false; } }
+        }
+    } else if begins(&t,at,b"count ") { let n = s.found.len() as u64; count_text(n,&mut out); good = n == number(&t[first..end]); }
+    else if begins(&t,at,b"samples ") {
+        let mut xs = terms_of(&t,first,end,&mut s,&mut w);
+        if s.scope.failed || xs.len() < 2 { cat(&mut out,b"a term that could not be read"); return 2; }
+        let x = xs[0];
+        if ob_term::kind(&w.t,x) != ob_term::VAR { cat(&mut out,b"no variable"); return 2; }
+        let id = ob_term::arg(&w.t,x,0);
+        good = np_samples::add(&mut s.samples,&known.d.bodies,id,&xs[1..xs.len()],&mut w.t);
+    } else if begins(&t,at,b"valid ") || begins(&t,at,b"false ") {
+        // A formula at all samples: true everywhere, or not.
+        let xs = terms_of(&t,first,end,&mut s,&mut w);
+        if s.scope.failed || xs.len() != 1 { cat(&mut out,b"a term that could not be read"); return 2; }
+        let r = np_samples::check(&mut s.samples,&known.d.bodies,&s.first,xs[0],&mut w.t);
+        good = truth(r,b"yes",&mut out);
+        if begins(&t,at,b"false ") { good = r == np_samples::SOMETIMES; }
+    } else if begins(&t,at,b"all-valid ") {
+        // Every term of the last function at all samples.
+        let mut r = np_samples::ALWAYS;
+        for i in 0usize..s.found.len() {
+            let v = np_samples::check(&mut s.samples,&known.d.bodies,&s.first,s.found[i],&mut w.t);
+            if v != np_samples::ALWAYS && r != np_samples::STUCK { r = v; show(s.found[i],&w.t,&mut out); cat(&mut out,b" "); }
+        }
+        good = truth(r,&t[first..end],&mut out);
+    } else if begins(&t,at,b"suffices ") {
+        // Whether the terms of the last function and the premises imply the
+        // claim at all samples.
+        let mut g = copy_goal(&s.first);
+        np_map::append(&mut g.hyps,&s.found);
+        let a = np_samples::formula(&g,&mut w.t);
+        let r = np_samples::check(&mut s.samples,&known.d.bodies,&s.first,a,&mut w.t);
+        good = truth(r,&t[first..end],&mut out);
+    } else if begins(&t,at,b"same-value ") {
+        // The only term of the last function has the value of another term.
+        let xs = terms_of(&t,first,end,&mut s,&mut w);
+        if s.scope.failed || xs.len() != 1 || s.found.len() != 1 { cat(&mut out,b"no single term"); return 2; }
+        let r = np_samples::same(&mut s.samples,&known.d.bodies,&s.first,s.found[0],xs[0],&mut w.t);
+        show_all(&s.found,&w,&mut out);
+        good = truth(r,b"yes",&mut out);
+    } else if begins(&t,at,b"facts-hold ") {
+        // Whatever a function answers for each term holds at all samples.
+        let e = word_stop(&t,first,end);
+        let xs = terms_of(&t,after_word(&t,first,end),end,&mut s,&mut w);
+        if s.scope.failed { cat(&mut out,b"a term that could not be read"); return 2; }
+        good = true;
+        for i in 0usize..xs.len() {
+            let one = [xs[i]];
+            let r = np_helpers::call(&t[first..e],&one,&mut s.g,&known,&mut w.t);
+            if !r.known { cat(&mut out,b"unknown function"); return 2; }
+            for j in 0usize..r.terms.len() {
+                let v = np_samples::check(&mut s.samples,&known.d.bodies,&s.first,r.terms[j],&mut w.t);
+                if v != np_samples::ALWAYS { good = false; cat(&mut out,b"\n    "); show(xs[i],&w.t,&mut out); cat(&mut out,b" gives "); show(r.terms[j],&w.t,&mut out); }
+            }
+        }
+    } else if begins(&t,at,b"numeral ") {
+        let mut yes = s.found.len() == 1;
+        if yes { yes = ob_term::kind(&w.t,s.found[0]) == ob_term::INT; }
+        answer(yes,&mut out);
+        good = says(&t[first..end],yes);
+    } else if begins(&t,at,b"parts ") {
+        // Whether one of the translations refutes each goal of a composite.
+        let e = word_stop(&t,first,end);
+        let mut parts = ob_induction::new_goals();
+        let mut g = copy_goal(&s.g);
+        let code = np_cert::translation_code(&t[first..e]);
+        if code == np_cert::UNKNOWN { cat(&mut out,b"unknown translation"); return 2; }
+        let mut yes = np_parts::goals(&known,code,&mut g,&mut parts,&mut w.t);
+        if !yes { show_goal(&w,&g,&mut out); }
+        let last = word_stop(&t,after_word(&t,first,end),end);
+        for i in 0usize..parts.starts.len() {
+            let mut found = false;
+            let mut j = after_word(&t,first,end);
+            while !found && word_stop(&t,j,end) < end {
+                let rule = np_cert::translation_code(&t[j..word_stop(&t,j,end)]);
+                if rule == np_cert::UNKNOWN { cat(&mut out,b"unknown translation"); return 2; }
+                let mut p = ob_induction::goal_at(&parts,i);
+                let mut b = np_rows::no_branches();
+                if np_translate::matrices(&known,rule,&mut p,&mut b,&mut w.t) { found = np_try::refute(&mut k,&b) == np_try::FOUND; }
+                j = after_word(&t,j,end);
+            }
+            if !found { yes = false; }
+        }
+        let mut j = first;
+        while word_stop(&t,j,end) < end { j = after_word(&t,j,end); }
+        answer(yes,&mut out);
+        good = says(&t[j..end],yes);
+    } else if begins(&t,at,b"drop ") {
+        // Leave out the first premises.
+        let n = number(&t[first..end]) as usize;
+        let mut rest: Vec<u64> = vec_new();
+        for i in n..s.g.hyps.len() { push(&mut rest,s.g.hyps[i]); }
+        while s.g.hyps.len() > 0 { let gone = pop(&mut s.g.hyps); }
+        np_map::append(&mut s.g.hyps,&rest);
+        good = true;
+    } else if begins(&t,at,b"hyps-valid ") {
+        // Every premise that the rules added at all samples.
+        let mut r = np_samples::ALWAYS;
+        for i in 0usize..s.g.hyps.len() {
+            let h = s.g.hyps[i];
+            if np_map::contains(&s.first.hyps,h) { continue; }
+            let v = np_samples::check(&mut s.samples,&known.d.bodies,&s.first,h,&mut w.t);
+            if v != np_samples::ALWAYS && r != np_samples::STUCK { r = v; show(h,&w.t,&mut out); cat(&mut out,b" "); }
+        }
+        good = truth(r,&t[first..end],&mut out);
+    } else if begins(&t,at,b"sound") || begins(&t,at,b"equivalent") {
+        // The goal after the rules implies the first one at all samples, or
+        // is equivalent to it.
+        let before = np_samples::formula(&s.first,&mut w.t);
+        let after = np_samples::formula(&s.g,&mut w.t);
+        let a = ob_term::infix(if begins(&t,at,b"sound") { ob_term::IMP } else { ob_term::IFF },after,before,&mut w.t);
+        let r = np_samples::check(&mut s.samples,&known.d.bodies,&s.first,a,&mut w.t);
+        good = truth(r,b"yes",&mut out);
+        if !good { cat(&mut out,b"\n    "); show_goal(&w,&s.g,&mut out); }
+    } else if begins(&t,at,b"tree ") {
+        // A derivation in preorder and whether its leaves refute the goal.
+        let mut steps: Vec<u64> = vec_new();
+        let mut i = first;
+        let mut e = word_stop(&t,i,end);
+        while e < end && !same(&t[i..e],b"refused") {
+            if !step(&t,i,e,&mut steps) { cat(&mut out,b"unknown step"); return 2; }
+            i = after_word(&t,i,end);
+            e = word_stop(&t,i,end);
+        }
+        let mut g = copy_goal(&s.g);
+        let mut b = np_rows::no_branches();
+        if np_tree::replay(&known,&mut g,&steps,32,&mut b,&mut w.t) { good = refuted(&mut k,&b,&t[i..end],&mut out); }
+        else {
+            let why = name_text(&w,b.why);
+            cat(&mut out,b"refused ");
+            cat(&mut out,&why);
+            good = same(&t[i..end],b"open") || begins(&t,i,b"refused") && holds(&why,&t[after_word(&t,i,end)..end]);
+        }
+    } else if begins(&t,at,b"take ") {
+        // Go on with one of the goals of a composite translation or a step.
+        let e = word_stop(&t,first,end);
+        let second = after_word(&t,first,end);
+        let index = number(&t[second..word_stop(&t,second,end)]) as usize;
+        let total = number(&t[after_word(&t,second,end)..end]) as usize;
+        let mut parts = ob_induction::new_goals();
+        let mut g = copy_goal(&s.g);
+        let code = np_cert::translation_code(&t[first..e]);
+        let mut made = false;
+        if code != np_cert::UNKNOWN { made = np_parts::goals(&known,code,&mut g,&mut parts,&mut w.t); }
+        else {
+            let mut one: Vec<u64> = vec_new();
+            if !step(&t,first,e,&mut one) { cat(&mut out,b"unknown step"); return 2; }
+            made = np_tree::expand(&known,one[0],one[1],one[2],&mut g,&mut parts,&mut w.t);
+        }
+        if !made { show_goal(&w,&g,&mut out); return 2; }
+        count_text(parts.starts.len() as u64,&mut out);
+        good = parts.starts.len() == total && index < total;
+        if good { let p = ob_induction::goal_at(&parts,index); replace_goal(&mut s.g,&p); }
+    } else { return 0; }
+    if good { 1 } else { 2 }
+}
+
+fn verdict(found: u64, want: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if found == UNKNOWN { cat(&mut out,b"unknown rule"); return false; }
+    answer(found == DONE,&mut out);
+    says(&want,found == DONE)
+}
+
+// Refute the branches that the last steps left.
+fn refuted(k: &mut Kernel, b: &np_rows::Branches, want: &[u8], out: &mut Vec<u8>) -> bool uses alloc,io {
+    let r = np_try::refute(&mut k,&b);
+    // At a limit the search of this program has found no weights either.
+    if r == np_try::LIMIT { cat(&mut out,b"a limit"); return same(&want,b"open"); }
+    answer(r == np_try::FOUND,&mut out);
+    says(&want,r == np_try::FOUND)
+}
+
+// The values of a line, each one word long, up to its last word.
+fn values(t: &[u8], from: usize, end: usize, out: &mut Vec<u64>) -> usize uses alloc {
+    let mut i = from;
+    while after_word(&t,i,end) < end {
+        let v = np_num::text_value(&t[i..word_stop(&t,i,end)]);
+        push(&mut out,np_num::low(v.v));
+        push(&mut out,np_num::high(v.v));
+        i = after_word(&t,i,end);
+    }
+    i
+}
+
+// Whether the values satisfy every row of some branch.
+fn satisfied(b: &np_rows::Branches, xs: &[u64]) -> bool {
+    for i in 0usize..np_rows::branch_count(&b) {
+        let n = b.list[np_rows::BRANCH*i+1] as usize;
+        let columns = b.list[np_rows::BRANCH*i+2] as usize;
+        assert n == 0 || 2*(columns-1) == xs.len();
+        let mut all = true;
+        for r in 0usize..n {
+            let mut v = np_rows::cell(&b,i,r,0);
+            for j in 1usize..columns {
+                // The case must keep every value of a row within 128 bits.
+                let part = np_num::mul(np_rows::cell(&b,i,r,j),np_num::join(xs[2*j-2],xs[2*j-1]));
+                let sum = np_num::add(v,part.v);
+                assert part.good && sum.good;
+                v = sum.v;
+            }
+            if v < 0 { all = false; }
+        }
+        if all { return true; }
+    }
+    false
+}
+
+// `matrix COLUMNS CELL... by WEIGHT... VERDICT`: one contradiction for the
+// arithmetic checker. Without cells there are as many rows as weights.
+fn matrix(k: &mut Kernel, t: &[u8], from: usize, end: usize, out: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut xs: Vec<u64> = vec_new();
+    let mut weights: Vec<u64> = vec_new();
+    let mut b = np_rows::no_branches();
+    let columns = number(&t[from..word_stop(&t,from,end)]) as usize;
+    let mut i = after_word(&t,from,end);
+    while !same(&t[i..word_stop(&t,i,end)],b"by") {
+        let v = np_num::text_value(&t[i..word_stop(&t,i,end)]);
+        if !v.good || i >= end { cat(&mut out,b"a cell that could not be read"); return false; }
+        push(&mut xs,np_num::low(v.v));
+        push(&mut xs,np_num::high(v.v));
+        i = after_word(&t,i,end);
+    }
+    i = after_word(&t,i,end);
+    while after_word(&t,i,end) < end {
+        push(&mut weights,number(&t[i..word_stop(&t,i,end)]));
+        i = after_word(&t,i,end);
+    }
+    let rows = if xs.len() == 0 { weights.len() } else { xs.len()/2/columns };
+    np_rows::open_branch(&mut b,rows,columns);
+    for j in 0usize..xs.len()/2 { np_rows::add_cell(&mut b,np_num::join(xs[2*j],xs[2*j+1])); }
+    let v = np_kernel::check(&mut k,&b,0,&weights);
+    if v == np_audited::ACCEPTED { cat(&mut out,b"accepted"); }
+    else if v == np_audited::REJECTED { cat(&mut out,b"rejected"); }
+    else { cat(&mut out,b"inconclusive"); }
+    same(&out,&t[i..end])
+}
+
+fn check(k: &mut Kernel, t: &[u8], at: usize, end: usize, s: &mut State, known: &Rules, w: &mut World, out: &mut Vec<u8>) -> bool uses alloc,io {
+    let first = after_word(&t,at,end);
+    let more = check_more(&mut k,&t,at,end,&mut s,&known,&mut w,&mut out);
+    if more != 0 { return more == 1; }
+    if begins(&t,at,b"run ") {
+        let mut i = first;
+        while i < end {
+            let e = word_stop(&t,i,end);
+            let r = apply(&t[i..e],&mut s.g,&known,&mut w.t);
+            if r != DONE { s.refused = true; cat(&mut out,&t[i..e]); cat(&mut out,b": "); show_goal(&w,&s.g,&mut out); return false; }
+            i = after_word(&t,i,end);
+        }
+        return true;
+    }
+    if begins(&t,at,b"refused ") {
+        // The last rule refuses the goal with a reason.
+        let e = word_stop(&t,first,end);
+        let r = apply(&t[first..e],&mut s.g,&known,&mut w.t);
+        show_goal(&w,&s.g,&mut out);
+        if r != REFUSED { return false; }
+        let why = name_text(&w,s.g.why);
+        return holds(&why,&t[after_word(&t,first,end)..end]);
+    }
+    if begins(&t,at,b"matrix ") { return matrix(&mut k,&t,first,end,&mut out); }
+    if begins(&t,at,b"settled ") {
+        let e = word_stop(&t,first,end);
+        let r = settles(&t[first..e],&s.g,&mut w.t);
+        return verdict(r,&t[after_word(&t,first,end)..end],&mut out);
+    }
+    if begins(&t,at,b"proves ") {
+        // The arithmetic of the goal has a refutation of every branch.
+        let mut b = np_rows::no_branches();
+        if !np_lower::lower(&s.g,&mut b,&mut w.t) {
+            let why = name_text(&w,b.why);
+            cat(&mut out,&why);
+            return same(&t[first..end],b"refused");
+        }
+        let ok = refuted(&mut k,&b,&t[first..end],&mut out);
+        if !ok { cat(&mut out,b"\n    "); show_goal(&w,&s.g,&mut out); }
+        return ok;
+    }
+    if begins(&t,at,b"cuts ") {
+        // Replay the selection of prefixes and refute what is left.
+        let mut xs: Vec<u64> = vec_new();
+        let want = values(&t,first,end,&mut xs);
+        let mut cuts: Vec<u64> = vec_new();
+        for i in 0usize..xs.len()/2 { push(&mut cuts,xs[2*i]); }
+        let mut b = np_rows::no_branches();
+        if !np_lower::lower_cuts(&s.g,&cuts,&mut b,&mut w.t) {
+            let why = name_text(&w,b.why);
+            cat(&mut out,&why);
+            return same(&t[want..end],b"refused");
+        }
+        return refuted(&mut k,&b,&t[want..end],&mut out);
+    }
+    if begins(&t,at,b"probe ") {
+        // The next split for a search after some selections, from a position.
+        let mut xs: Vec<u64> = vec_new();
+        let want = values(&t,first,end,&mut xs);
+        let n = xs.len()/2;
+        let mut cuts: Vec<u64> = vec_new();
+        for i in 1usize..n { push(&mut cuts,xs[2*i-2]); }
+        let mut b = np_rows::no_branches();
+        let place = np_lower::probe(&s.g,&cuts,xs[2*n-2],&mut b,&mut w.t);
+        count_text(place,&mut out);
+        let one = if place == 0 { 0usize } else { 1 };
+        return place == number(&t[want..end]) && b.why == 0 && np_rows::branch_count(&b) == one;
+    }
+    if begins(&t,at,b"candidates") {
+        // The positions of the variables that a search may split.
+        let found = np_tree::split_candidates(&known,&s.g,&w.t);
+        for i in 0usize..found.len() { if i > 0 { cat(&mut out,b" "); } count_text(found[i],&mut out); }
+        return same(&out,&t[first..end]);
+    }
+    if begins(&t,at,b"model ") {
+        // Whether the values of the columns are a counterexample.
+        let mut xs: Vec<u64> = vec_new();
+        let want = values(&t,first,end,&mut xs);
+        let mut b = np_rows::no_branches();
+        if !np_lower::lower(&s.g,&mut b,&mut w.t) { let why = name_text(&w,b.why); cat(&mut out,&why); return false; }
+        let found = satisfied(&b,&xs);
+        answer(found,&mut out);
+        return says(&t[want..end],found);
+    }
+    if begins(&t,at,b"lowering ") {
+        // The arithmetic refuses the goal with a reason.
+        let mut b = np_rows::no_branches();
+        let ok = np_lower::lower(&s.g,&mut b,&mut w.t);
+        let why = name_text(&w,b.why);
+        cat(&mut out,&why);
+        return !ok && holds(&why,&t[first..end]);
+    }
+    if begins(&t,at,b"drops ") {
+        // The arithmetic leaves a hypothesis out for a reason.
+        let mut b = np_rows::no_branches();
+        let ok = np_lower::lower(&s.g,&mut b,&mut w.t);
+        if !ok { let why = name_text(&w,b.why); cat(&mut out,&why); return false; }
+        let why = name_text(&w,b.note);
+        cat(&mut out,&why);
+        return b.note != 0 && holds(&why,&t[first..end]);
+    }
+    if begins(&t,at,b"by ") {
+        // A translation and whether it leads to a proof.
+        let e = word_stop(&t,first,end);
+        let code = np_cert::translation_code(&t[first..e]);
+        if code == np_cert::UNKNOWN { cat(&mut out,b"unknown translation"); return false; }
+        let mut g = copy_goal(&s.g);
+        let mut b = np_rows::no_branches();
+        let want = after_word(&t,first,end);
+        if !np_translate::matrices(&known,code,&mut g,&mut b,&mut w.t) {
+            let why = name_text(&w,b.why);
+            cat(&mut out,b"refused ");
+            cat(&mut out,&why);
+            return same(&t[want..end],b"open") || begins(&t,want,b"refused") && holds(&why,&t[after_word(&t,want,end)..end]);
+        }
+        return refuted(&mut k,&b,&t[want..end],&mut out);
+    }
+    if begins(&t,at,b"by-after ") {
+        // The same for a later part: the list has the given number of branches
+        // of earlier parts, which must not count against its limits.
+        let before = number(&t[first..word_stop(&t,first,end)]) as usize;
+        let named = after_word(&t,first,end);
+        let code = np_cert::translation_code(&t[named..word_stop(&t,named,end)]);
+        if code == np_cert::UNKNOWN { cat(&mut out,b"unknown translation"); return false; }
+        let mut alone = np_rows::no_branches();
+        let mut one = copy_goal(&s.g);
+        if !np_translate::matrices(&known,code,&mut one,&mut alone,&mut w.t) { cat(&mut out,b"refused as the first part"); return false; }
+        let mut b = np_rows::no_branches();
+        for i in 0usize..before { let done = np_rows::settled(&mut b); }
+        let mut g = copy_goal(&s.g);
+        if !np_translate::matrices(&known,code,&mut g,&mut b,&mut w.t) {
+            let why = name_text(&w,b.why);
+            cat(&mut out,b"refused ");
+            cat(&mut out,&why);
+            return false;
+        }
+        count_text((np_rows::branch_count(&b)-before) as u64,&mut out);
+        cat(&mut out,b" branches, ");
+        if np_rows::branch_count(&b) != before+np_rows::branch_count(&alone) { return false; }
+        return refuted(&mut k,&b,&t[after_word(&t,named,end)..end],&mut out);
+    }
+    let of_rows = begins(&t,at,b"random-rows ");
+    if of_rows || begins(&t,at,b"random-integers ") {
+        // Random goals against an evaluator of their own: a seed, the number of
+        // goals, and a number that each count must exceed.
+        let mut xs: Vec<u64> = vec_new();
+        let mut i = first;
+        while i < end { push(&mut xs,number(&t[i..word_stop(&t,i,end)])); i = after_word(&t,i,end); }
+        if xs.len() < 2 { cat(&mut out,b"no number of goals"); return false; }
+        let mut counts: Vec<u64> = vec_new();
+        let goals = xs[1] as usize;
+        let good = if of_rows { np_random::lifted_rows(&known.d,xs[0],goals,&mut counts,&mut s.g,&mut w.t) }
+            else { np_random::big_integers(&known.d,xs[0],goals,&mut counts,&mut s.g,&mut w.t) };
+        for j in 0usize..counts.len() { count_text(counts[j],&mut out); cat(&mut out,b" "); }
+        if !good { show_goal(&w,&s.g,&mut out); return false; }
+        if xs.len() != counts.len()+2 { return false; }
+        for j in 0usize..counts.len() { if counts[j] <= xs[j+2] { return false; } }
+        return true;
+    }
+    if begins(&t,at,b"branches ") {
+        let mut b = np_rows::no_branches();
+        let ok = np_lower::lower(&s.g,&mut b,&mut w.t);
+        let n = np_rows::branch_count(&b) as u64;
+        count_text(n,&mut out);
+        return ok && n == number(&t[first..end]);
+    }
+    if begins(&t,at,b"hyps ") { let n = s.g.hyps.len() as u64; count_text(n,&mut out); return n == number(&t[first..end]); }
+    if begins(&t,at,b"vars ") { let n = np_goal::binder_count(&s.g) as u64; count_text(n,&mut out); return n == number(&t[first..end]); }
+    if begins(&t,at,b"unchanged") { show_goal(&w,&s.g,&mut out); return equal_goals(&s.g,&s.first); }
+    if begins(&t,at,b"changed") { show_goal(&w,&s.g,&mut out); return !equal_goals(&s.g,&s.first); }
+    let a = read(&t,first,end,&mut s.scope,&mut w.t);
+    if s.scope.failed { cat(&mut out,b"a term that could not be read"); return false; }
+    show_goal(&w,&s.g,&mut out);
+    if begins(&t,at,b"claims ") { return s.g.claim == a; }
+    if begins(&t,at,b"differs ") { return s.g.claim != a; }
+    if begins(&t,at,b"has ") { return np_map::contains(&s.g.hyps,a); }
+    if begins(&t,at,b"lacks ") { return !np_map::contains(&s.g.hyps,a); }
+    cat(&mut out,b"\n  an unknown expectation");
+    false
+}
+
+fn run_case(k: &mut Kernel, t: &[u8], c: &Case, core: &[u8], n: &mut Tally) -> Option<()> uses alloc,io {
+    let mut w = ob_world::load(&core,2)?;
+    let obligations = ob_items::enumerate(&mut w)?;
+    let known = np_compute::rules(&mut w,&obligations)?;
+    let yes = ob_term::yes(&mut w.t);
+    let a = new_goal(yes);
+    let b = new_goal(yes);
+    let r = new_reader();
+    let none = np_samples::no_samples();
+    let mut s = State { first: a, g: b, scope: r, refused: false, found: vec_new(), samples: none };
+    let mut at = c.wants;
+    while at < c.end {
+        let end = line_end(&t,at);
+        if end == at || t[at] == 59 { at = next_line(&t,at); continue; }
+        if declare(&t,at,end,&mut s,&mut w,&obligations) {
+            if s.scope.failed { wrong(&c,&t,at,end,b"a line that could not be read",&mut n); return Some(()); }
+            at = next_line(&t,at);
+            continue;
+        }
+        n.checks += 1;
+        let mut found: Vec<u8> = vec_new();
+        if !check(&mut k,&t,at,end,&mut s,&known,&mut w,&mut found) { wrong(&c,&t,at,end,&found,&mut n); }
+        at = next_line(&t,at);
+    }
+    Some(())
+}
+
+fn one(k: &mut Kernel, t: &[u8], c: &Case, from: usize, to: usize, n: &mut Tally) -> Option<()> uses alloc,io {
+    let core = assembled(&t[from..to])?;
+    run_case(&mut k,&t,&c,&core,&mut n)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let t = ob_case::read_file(&path)?;
+    let audited = path_argument(2)?;
+    let program = ob_case::read_file(&audited)?;
+    let mut k = np_audited::kernel(&program)?;
+    let mut n = Tally { cases: 0, checks: 0, failed: 0 };
+    let mut at = first_case(&t);
+    // The program of a case, or of the last one that had a program.
+    let mut from = 0usize;
+    let mut to = 0usize;
+    while at < t.len() {
+        let c = case_at(&t,at);
+        n.cases += 1;
+        if c.stop > c.program { from = c.program; to = c.stop; }
+        let mut done = false;
+        match one(&mut k,&t,&c,from,to,&mut n) { Some(_) => { done = true; }, None => {}, }
+        if !done { wrong(&c,&t,c.title,line_end(&t,c.title),b"a program that could not be read",&mut n); }
+        at = c.end;
+    }
+    if !finish(&n) { return None; }
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"cases: failed\n"); assert false; },
+    }
+}

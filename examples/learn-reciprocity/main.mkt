@@ -1,0 +1,89 @@
+// Fit on small primes only. The teacher counts roots by direct evaluation
+// and has no access to the fitted rules or series coefficients.
+mod residues;
+mod eta;
+mod teacher;
+
+use teacher::eligible;
+use teacher::roots;
+
+fn describe(quadratic: &residues::Rule, cubic: &eta::Rule) uses io {
+    print_str("Quadratic, modulus ");
+    print_uint(quadratic.modulus as u64);
+    for r in 0usize..quadratic.modulus {
+        match residues::predict(&quadratic, r as u64) {
+            Some(y) => {
+                print_str("  "); print_uint(r as u64);
+                print_str(" -> "); print_uint(y as u64);
+            },
+            None => {},
+        }
+    }
+    print_str("\nCubic, eta pair (");
+    print_uint(cubic.a); print_str(", "); print_uint(cubic.b);
+    print_str("), slope "); print_int(cubic.slope);
+    print_str(", intercept "); print_int(cubic.intercept); println();
+}
+
+fn run() -> Option<()> uses io {
+    let mut primes = [0u64; 168];
+    let mut square = [0u32; 168];
+    let mut cube = [0u32; 168];
+    let mut counts = [0usize; 4];
+    let n = teacher::sample(&mut primes, &mut square, &mut cube);
+    for i in 0usize..n { counts[cube[i] as usize] += 1; }
+    let mut mode = 0usize;
+    for k in 1usize..4 {
+        if counts[k] > counts[mode] { mode = k; }
+    }
+    let quadratic = residues::fit(&primes[0..n], &square[0..n], residues::MAX_PERIOD)?;
+    let periodic = residues::fit(&primes[0..n], &cube[0..n], residues::MAX_PERIOD);
+    let cubic = eta::fit(&primes[0..n], &cube[0..n], 96)?;
+    assert periodic == None;
+    assert eta::fit(&primes[0..n], &square[0..n], 96) == None;
+    print_str("Training primes "); print_uint(n as u64); println();
+    describe(&quadratic, &cubic);
+    print_str("Cubic, no supported period through ");
+    print_uint(residues::MAX_PERIOD as u64); println();
+
+    // Check the prediction APIs, including all training observations.
+    for i in 0usize..n {
+        assert residues::predict(&quadratic, primes[i]) == Some(square[i]);
+        assert eta::predict(&cubic, primes[i]) == Some(cube[i]);
+    }
+    // One inconsistent training answer must invalidate each exact fit.
+    square[n-1] = 2-square[n-1];
+    cube[n-1] = if cube[n-1] == 0 { 1u32 } else { 0u32 };
+    assert residues::fit(&primes[0..n], &square[0..n], residues::MAX_PERIOD) == None;
+    assert eta::fit(&primes[0..n], &cube[0..n], 96) == None;
+    let mut tests = 0usize;
+    let mut base = 0usize;
+    for i in 1000usize..10001 {
+        let p = i as u64;
+        if eligible(p) {
+            let q = residues::predict(&quadratic, p)?;
+            let c = eta::predict(&cubic, p)?;
+            let truth = roots(p, true);
+            assert q == roots(p, false) && c == truth;
+            if truth as usize == mode { base += 1; }
+            tests += 1;
+        }
+    }
+    print_str("Both rules matched all "); print_uint(tests as u64);
+    print_str(" held-out primes\nCubic, constant "); print_uint(mode as u64);
+    print_str(" matched "); print_uint(base as u64); println();
+    Some(())
+}
+
+fn main() uses io {
+    assert run() == Some(());
+}
+
+#[test]
+fn direct_examples() {
+    assert !eligible(2) && !eligible(3) && !eligible(23) && !eligible(49);
+    assert eligible(13) && eligible(59) && eligible(9973);
+    assert roots(5, false) == 0 && roots(11, false) == 2;
+    // These primes agree modulo 23, but their cubic root counts differ.
+    assert roots(13, true) == 0 && roots(59, true) == 3 && roots(7, true) == 1;
+}

@@ -1,0 +1,194 @@
+// Compile the C of each emission mode with its driver and run it.
+use core_types::put;
+use host::Output;
+
+// The generated C and its driver, one after the other for each mode.
+pub struct Sources { pub modes: Vec<Vec<u8>>, pub texts: Vec<Vec<u8>> }
+
+pub fn sources() -> Sources uses alloc { Sources { modes: vec_new(), texts: vec_new() } }
+
+// One compilation, or one run of all calls of a program, for this long. It
+// then counts as a difference.
+const LIMIT_MS: u64 = 3600000;
+const MOST_OUTPUT: usize = 268435456;
+
+// Where `part` next occurs, or the length of the text. The search of the
+// library also checks its loop invariants, which takes too long on a program.
+pub fn find(text: &[u8], part: &[u8], from: usize) -> usize {
+    if part.len() == 0 { return text.len(); }
+    let mut at = from;
+    while at+part.len() <= text.len() {
+        let mut n = 0usize;
+        while n < part.len() && text[at+n] == part[n] { n += 1; }
+        if n == part.len() { return at; }
+        at += 1;
+    }
+    text.len()
+}
+// `text` with `put_in` for every `cut`, and whether there was one.
+pub fn substitute(out: &mut Vec<u8>, text: &[u8], cut: &[u8], put_in: &[u8]) -> bool uses alloc {
+    let mut from = 0usize;
+    let mut found = false;
+    while from < text.len() {
+        let at = find(&text,&cut,from);
+        if cut.len() == 0 || at >= text.len() { break; }
+        put(&mut out,&text[from..at]);
+        put(&mut out,&put_in);
+        from = at+cut.len();
+        found = true;
+    }
+    put(&mut out,&text[from..text.len()]);
+    found
+}
+
+// The end of the first `chars` characters of a text.
+pub fn prefix(text: &[u8], chars: usize) -> usize {
+    let mut seen = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] >= 128 && text[i] < 192 { continue; }
+        if seen == chars { return i; }
+        seen += 1;
+    }
+    text.len()
+}
+
+// The end of the line that starts at `from`.
+pub fn line_end(text: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < text.len() && text[at] != 10 { at += 1; }
+    at
+}
+
+fn told(out: &mut Vec<u8>, status: i64) uses alloc,env {
+    if status == host::RUNNING { put(&mut out,b"time limit"); return; }
+    if status < 0 {
+        let words = host::message(status);
+        put(&mut out,b"cannot run: ");
+        put(&mut out,&words);
+        return;
+    }
+    if status >= 256 { put(&mut out,b"signal "); cg_text::put_num(&mut out,(status-256) as u64); return; }
+    put(&mut out,b"exit status ");
+    cg_text::put_num(&mut out,status as u64);
+}
+
+fn telling(line: &[u8]) -> bool {
+    cg_text::contains(&line,b"error") || cg_text::contains(&line,b"ERROR") || cg_text::contains(&line,b"#0 ")
+        || cg_text::contains(&line,b"#1 ") || cg_text::contains(&line,b"#2 ")
+}
+
+// The first five lines of a report that say what a sanitizer found.
+fn findings(out: &mut Vec<u8>, errors: &[u8]) uses alloc {
+    let mut from = 0usize;
+    let mut kept = 0usize;
+    while from < errors.len() && kept < 5 {
+        let end = line_end(&errors,from);
+        if telling(&errors[from..end]) {
+            if kept > 0 { put(&mut out,b" / "); }
+            put(&mut out,&errors[from..end]);
+            kept += 1;
+        }
+        from = end+1;
+    }
+}
+
+fn save(dir: &[u8], name: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path,&dir);
+    put(&mut path,b"/");
+    put(&mut path,&name);
+    let wrote = host::publish(&path,&text);
+    if wrote < 0 { return None; }
+    Some(path)
+}
+
+pub struct Outputs {
+    // False when the compiler refused the program. `why` then says so.
+    pub good: bool,
+    pub why: Vec<u8>,
+    // What each mode printed. A run that stops early leaves the later modes
+    // without output.
+    pub texts: Vec<Vec<u8>>,
+}
+
+fn build(dir: &[u8], kind: &[u8], s: &Sources, flags: &[u8]) -> Option<Output> uses alloc,env,fs,time {
+    let mut cc = host::command(b"/usr/bin/clang");
+    host::inherit(&mut cc);
+    host::args(&mut cc,b"-std=c11 -fwrapv -fno-strict-aliasing -w -D_FORTIFY_SOURCE=0 -fbracket-depth=4096");
+    host::args(&mut cc,&flags);
+    host::arg(&mut cc,b"-o");
+    let mut program: Vec<u8> = vec_new();
+    put(&mut program,&dir);
+    put(&mut program,b"/");
+    put(&mut program,&kind);
+    host::arg(&mut cc,&program);
+    let mut main: Vec<u8> = vec_new();
+    let mut calls: Vec<u8> = vec_new();
+    put(&mut main,b"#include <stdio.h>\n");
+    let none = [0u64;1];
+    for i in 0usize..s.modes.len() {
+        let mut run: Vec<u8> = vec_new();
+        so_text::fill(&mut run,b"cd_run_%t",&s.modes[i],&none);
+        let mut text: Vec<u8> = vec_new();
+        let found = substitute(&mut text,&s.texts[i],b"CD_RUN",&run);
+        let mut file: Vec<u8> = vec_new();
+        so_text::fill(&mut file,b"%t.c",&s.modes[i],&none);
+        let path = save(&dir,&file,&text)?;
+        host::arg(&mut cc,&path);
+        so_text::fill(&mut main,b"void cd_run_%t(void);\n",&s.modes[i],&none);
+        so_text::fill(&mut calls,b"    puts(\"@@%t\"); cd_run_%t();\n",&s.modes[i],&none);
+    }
+    put(&mut main,b"int main(void) {\n");
+    put(&mut main,&calls);
+    put(&mut main,b"    return 0;\n}\n");
+    let path = save(&dir,b"main.c",&main)?;
+    host::arg(&mut cc,&path);
+    let made = host::run(&cc,b"",LIMIT_MS,MOST_OUTPUT);
+    Some(made)
+}
+
+// Compile all modes into one executable and run it. None when a file cannot
+// be written.
+pub fn compile(dir: &[u8], kind: &[u8], s: &Sources, flags: &[u8]) -> Option<Outputs> uses alloc,env,fs,time {
+    let mut out = Outputs { good: false, why: vec_new(), texts: vec_new() };
+    let made = build(&dir,&kind,&s,&flags)?;
+    if made.status != 0 {
+        put(&mut out.why,b"clang: ");
+        if made.status < 0 || made.err.len() == 0 { told(&mut out.why,made.status); put(&mut out.why,b" "); }
+        put(&mut out.why,&made.err[0..prefix(&made.err,600)]);
+        return Some(out);
+    }
+    let mut program: Vec<u8> = vec_new();
+    put(&mut program,&dir);
+    put(&mut program,b"/");
+    put(&mut program,&kind);
+    let mut c = host::command(&program);
+    host::inherit(&mut c);
+    host::set(&mut c,b"UBSAN_OPTIONS=halt_on_error=1");
+    host::set(&mut c,b"ASAN_OPTIONS=halt_on_error=1:detect_stack_use_after_return=1");
+    let ran = host::run(&c,b"",LIMIT_MS,MOST_OUTPUT);
+    let mut all: Vec<u8> = vec_new();
+    put(&mut all,&ran.out);
+    if ran.status != 0 {
+        put(&mut all,b"\n@stopped ");
+        told(&mut all,ran.status);
+        put(&mut all,b": ");
+        findings(&mut all,&ran.err);
+        put(&mut all,b"\n");
+    }
+    // Each part follows a line with two marks and the name of its mode.
+    let mut at = find(&all,b"@@",0);
+    for i in 0usize..s.modes.len() {
+        let mut part: Vec<u8> = vec_new();
+        if at < all.len() {
+            let next = find(&all,b"@@",at+2);
+            let end = if next < all.len() { next } else { all.len() };
+            let head = line_end(&all[0..end],at);
+            if head < end { put(&mut part,&all[head+1..end]); }
+            at = end;
+        }
+        so_input::keep(&mut out.texts,&part);
+    }
+    out.good = true;
+    Some(out)
+}

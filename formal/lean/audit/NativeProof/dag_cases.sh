@@ -22,7 +22,8 @@ trap 'rm -r "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 source "$here/dag_replay/tools.sh"
 build_dag_tools
-args=(--harness "$harness" --lean-path "$modules" --goal 'balance::lower#d.lemma.1')
+export MAKOTOC
+args=(--harness "$PROOF_OBSERVE" --lean-path "$modules" --goal 'balance::lower#d.lemma.1')
 if [[ -n $runner ]]; then args+=(--runner "$runner"); fi
 audit_case() {
     local name=$1 pkg=$work/$1 fixture=$here/dag_replay/fixture/$1

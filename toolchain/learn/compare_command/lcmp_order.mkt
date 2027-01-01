@@ -1,0 +1,111 @@
+// What a paired execution has to establish besides equality: the policy of a
+// directed comparison and what its returns have shown so far. An equality
+// proof runs with a policy that is off.
+use core_ids::CALLEE_FN;
+use core_ids::FUNC_NAME;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::payload;
+use image::tag;
+
+// What one execution has cost, in the order of the words of `metric_name`.
+pub const STEPS: usize = 0;
+pub const BRANCHES: usize = 1;
+pub const WRITES: usize = 2;
+pub const TIME: usize = 3;
+pub const MEMORY: usize = 4;
+pub const ALLOCATIONS: usize = 5;
+pub const IO: usize = 6;
+pub const COSTS: usize = 7;
+
+// Rows of `calls`: a function and its additional costs.
+pub const CALL: usize = 5;
+// Rows of `relations`: the parameter+1 or 0 for the result, the function and
+// whether it takes the inputs first.
+pub const RELATION: usize = 3;
+
+pub struct Order {
+    pub on: bool,
+    pub strict: bool,
+    pub recover: bool,
+    pub contracts: bool,
+    pub deadline: u64,
+    pub metrics: Vec<u64>,
+    pub relations: Vec<u64>,
+    pub priced: bool,
+    pub base: [u64; 4],
+    pub limited: [bool; 4],
+    pub limits: [u64; 4],
+    pub calls: Vec<u64>,
+    // The state of one proof.
+    pub inputs: Vec<u64>,
+    pub covered: usize,
+    pub improved: usize,
+    pub recovered: usize,
+    pub maximum: [u64; 14],
+    pub violation: Vec<u8>,
+}
+
+pub fn none() -> Order uses alloc {
+    Order {
+        on: false, strict: false, recover: false, contracts: false, deadline: 0, metrics: vec_new(), relations: vec_new(),
+        priced: false, base: [0u64; 4], limited: [false; 4], limits: [0u64; 4], calls: vec_new(),
+        inputs: vec_new(), covered: 0, improved: 0, recovered: 0, maximum: [0u64; 14], violation: vec_new(),
+    }
+}
+
+// Forget what an earlier link has shown.
+pub fn begin(r: &mut Order) uses alloc {
+    lcmp_code::truncate(&mut r.inputs,0);
+    cert_text::reset(&mut r.violation,b"");
+    r.covered = 0;
+    r.improved = 0;
+    r.recovered = 0;
+    r.maximum = [0u64; 14];
+}
+
+fn add(cost: &mut [u64; 14], side: usize, what: &[u64]) -> bool {
+    for i in 0usize..4 {
+        let at = side*COSTS+TIME+i;
+        if what[i] > 18446744073709551615-cost[at] { return false; }
+        cost[at] += what[i];
+    }
+    true
+}
+
+// Charge one executed statement. Without a price for a reached helper or
+// with an overflow there is no answer.
+pub fn charge(r: &mut Order, q: &Image, cost: &mut [u64; 14], side: usize, s: u64) -> bool uses alloc {
+    let k = lcmp_code::kind(&q,s);
+    let at = side*COSTS;
+    if k == STMTKIND_GHOST { return true; }
+    if k == STMTKIND_IF || k == STMTKIND_SWITCH || k == STMTKIND_WHILE { cost[at+BRANCHES] += 1; }
+    if k == STMTKIND_ASSIGN { cost[at+WRITES] += 1; }
+    cost[at+STEPS] += 1;
+    if !r.on || !r.priced { return true; }
+    let mut good = add(&mut cost,side,&r.base);
+    if k == STMTKIND_CALL {
+        let callee = get(&q,lcmp_code::body(&q,s),STMTCALL_CALLEE);
+        if tag(&q,callee) != CALLEE_FN { return false; }
+        let id = payload(&q,callee);
+        let mut found = r.calls.len();
+        for i in 0usize..r.calls.len()/CALL { if r.calls[i*CALL] == id { found = i*CALL; } }
+        if found == r.calls.len() {
+            put(&mut r.violation,b"missing resource costs for ");
+            let f = image::item(&q,get(&q,q.root,core_ids::PROGRAM_FNS),id as usize);
+            core_types::put_name(&q,get(&q,f,FUNC_NAME),&mut r.violation);
+            return false;
+        }
+        if good { good = add(&mut cost,side,&r.calls[found+1..found+CALL]); }
+    }
+    if !good { put(&mut r.violation,b"resource counter overflow"); }
+    good
+}

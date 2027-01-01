@@ -1,0 +1,419 @@
+// Matching in executable code of 0.2 (kotowari/01, 8.4): what is matched, how
+// the arms are chosen between, the tests of a pattern and its bindings. The
+// arms themselves are expressions and belong to fr_exec.
+//
+// A place is matched where it is. Its Copy components are loaded into fresh
+// locals and the others are bound in place (see fr_body, aliases). The value
+// of any other expression is matched in an owned temporary.
+//
+// Payloads are read only below a VariantCheck that the test of the tag
+// dominates, because that is what the verifier can follow.
+use diag::Span;
+use fr_body::Body;
+use fr_core::pick;
+use fr_exec_val::emit_flag;
+use fr_exec_val::emit_if;
+use fr_exec_val::emit_let;
+use fr_exec_val::operand;
+use fr_pat::P_A;
+use fr_pat::P_B;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::h;
+use fr_state::item;
+use fr_state::len;
+use fr_state::part;
+use fr_state::tag;
+use fr_state::word;
+
+// What is matched, after its evaluation.
+#[derive(Copy)]
+pub struct Scrut {
+    pub state: usize, // FAILED or NEVER of fr_exec_val, else PLACE
+    pub place: u64,
+    pub ty: u64,
+    pub checks: u64, // the checks that the place needs, pairs [place, variant]
+    pub writable: bool,
+    pub owned: bool, // a whole owned local, which can be consumed
+    pub temp: bool, // a temporary with the value of an expression
+}
+pub fn no_scrut(state: usize) -> Scrut { Scrut { state: state, place: 0, ty: 0, checks: 0, writable: false, owned: false, temp: false } }
+pub fn in_temp(e: &mut Env, l: u64, ty: u64) -> Scrut uses alloc {
+    let p = fr_core::local(&mut e, l);
+    Scrut { state: fr_exec_val::PLACE, place: p, ty: ty, checks: 0, writable: false, owned: false, temp: true }
+}
+
+// ---- The lowering of the arms ----------------------------------------------
+
+pub const BY_OPERAND: usize = 1; // a Switch on the value, which may bind payloads
+pub const BY_TAG: usize = 2; // a Switch on the variant of a place
+pub const BY_CHAIN: usize = 3; // one test after the other
+
+// Whether a pattern is one constructor and every pattern below it fits.
+fn flat(e: &Env, p: usize) -> bool {
+    let k = fr_pat::kind(&e, p);
+    if k == fr_pat::PT_RANGE || k == fr_pat::PT_OR { return false; }
+    let below = fr_pat::fields(&e, p);
+    let mut i = 0usize;
+    while i < len(&e, below) {
+        if !fr_pat::irrefutable(&e, item(&e, below, i)) { return false; }
+        i += 1;
+    }
+    true
+}
+pub fn binds_all(e: &Env, pats: usize) -> bool {
+    let mut i = 0usize;
+    while i < len(&e, pats) {
+        if fr_pat::kind(&e, item(&e, pats, i)) == fr_pat::PT_BIND { return true; }
+        i += 1;
+    }
+    false
+}
+pub fn choose(e: &mut Env, s: Scrut, pats: usize) -> usize uses alloc {
+    let mut i = 0usize;
+    while i < len(&e, pats) {
+        if !flat(&e, item(&e, pats, i)) { return BY_CHAIN; }
+        i += 1;
+    }
+    let shape = fr_pat::shape(&mut e, s.ty);
+    let k = h(&e, shape, fr_pat::SH_KIND);
+    if k == fr_pat::SHAPE_FIELDS || k == fr_pat::SHAPE_OPAQUE { return BY_CHAIN; }
+    if fr_sema::is_copy(&e, s.ty) { return BY_OPERAND; }
+    if binds_all(&e, pats) { return BY_TAG; }
+    if s.temp { return BY_OPERAND; }
+    i = 0;
+    while s.owned && i < len(&e, pats) {
+        let p = item(&e, pats, i);
+        if moves_payload(&mut e, s.ty, p) { return BY_OPERAND; }
+        i += 1;
+    }
+    BY_TAG
+}
+// Whether a pattern binds a payload that is not Copy, so that it moves it.
+fn moves_payload(e: &mut Env, ty: u64, p: usize) -> bool uses alloc {
+    if fr_pat::kind(&e, p) != fr_pat::PT_VARIANT { return false; }
+    let types = below_types(&mut e, ty, p);
+    let below = fr_pat::fields(&e, p);
+    let mut i = 0usize;
+    while i < len(&e, below) && i < len(&e, types) {
+        if fr_pat::binds(&e, item(&e, below, i)) && !fr_sema::is_copy(&e, item(&e, types, i) as u64) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// The types of the patterns below a PT_VARIANT or PT_FIELDS on type `ty`.
+fn below_types(e: &mut Env, ty: u64, p: usize) -> usize uses alloc {
+    let s = fr_pat::shape(&mut e, ty);
+    let k = fr_pat::kind(&e, p);
+    let all = h(&e, s, fr_pat::SH_TYPES);
+    if k == fr_pat::PT_VARIANT && h(&e, s, fr_pat::SH_KIND) == fr_pat::SHAPE_VARIANTS && h(&e, p, P_A) < len(&e, all) { return item(&e, all, h(&e, p, P_A)); }
+    if k == fr_pat::PT_FIELDS && h(&e, s, fr_pat::SH_KIND) == fr_pat::SHAPE_FIELDS { return item(&e, all, 0); }
+    0
+}
+
+// Put the names of a pattern in scope with their types only.
+pub fn bind_types(e: &mut Env, b: &mut Body, ty: u64, p: usize) uses alloc {
+    if fr_pat::kind(&e, p) == fr_pat::PT_BIND {
+        fr_body::bind_synth(&mut b, syn_ast::name(&e.tree, h(&e, p, P_A)), ty);
+        return;
+    }
+    let types = below_types(&mut e, ty, p);
+    let below = fr_pat::fields(&e, p);
+    let mut i = 0usize;
+    while i < len(&e, below) && i < len(&e, types) {
+        let it = item(&e, types, i) as u64;
+        let it2 = item(&e, below, i);
+        bind_types(&mut e, &mut b, it, it2);
+        i += 1;
+    }
+}
+
+// ---- Bindings --------------------------------------------------------------
+
+fn same_check(e: &Env, a: u64, c: u64) -> bool {
+    fr_core::at(&e, a, core_ids::STMTVARIANTCHECK_VARIANT) == fr_core::at(&e, c, core_ids::STMTVARIANTCHECK_VARIANT)
+        && fr_core::same_place(&e, fr_core::at(&e, a, core_ids::STMTVARIANTCHECK_PLACE), fr_core::at(&e, c, core_ids::STMTVARIANTCHECK_PLACE))
+}
+// Emit the checks that are not in `done` yet.
+fn emit_checks(e: &mut Env, b: &mut Body, checks: u64, done: &mut Vec<u64>, place: Span) uses alloc {
+    let mut i = 0usize;
+    while i < fr_core::size(&e, checks) {
+        let c = fr_core::item(&e, checks, i);
+        let mut known = false;
+        let mut j = 0usize;
+        while j < done.len() { if same_check(&e, done[j], c) { known = true; } j += 1; }
+        if !known { fr_exec_val::emit_check(&mut e, &mut b, c, place); word(&mut done, c); }
+        i += 1;
+    }
+}
+fn with_check(e: &mut Env, checks: u64, p: u64, index: u64) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < fr_core::size(&e, checks) { word(&mut out, fr_core::item(&e, checks, i)); i += 1; }
+    let one = fr_core::pair(&mut e, p, index);
+    word(&mut out, one);
+    fr_state::core_list(&mut e, &out)
+}
+
+// Bind the names of a pattern at a place. Each check goes out once, before
+// the first binding that needs it. Only a whole temporary is moved.
+pub fn bind_in_place(e: &mut Env, b: &mut Body, s: Scrut, p: usize, done: &mut Vec<u64>, place: Span) uses alloc {
+    if !fr_pat::binds(&e, p) { return; }
+    let k = fr_pat::kind(&e, p);
+    if k == fr_pat::PT_BIND {
+        emit_checks(&mut e, &mut b, s.checks, &mut done, place);
+        let ident = h(&e, p, P_A);
+        let called = syn_ast::name(&e.tree, ident);
+        let here = syn_ast::span(&e.tree, ident);
+        let copy = fr_sema::is_copy(&e, s.ty);
+        if !copy && !(s.temp && fr_core::size(&e, fr_core::projections(&e, s.place)) == 0) {
+            let valid = fr_body::log_len(&b) + 1;
+            let a = fr_body::add_alias(&mut b, s.place, s.ty, s.writable, s.checks, valid);
+            fr_body::bind_alias(&mut b, called, a);
+            return;
+        }
+        let l = fr_body::add_local(&mut b, called, s.ty, false, h(&e, p, P_B) != 0, here);
+        let mut rv = 0u64;
+        if copy { rv = fr_exec_val::load(&mut e, s.place); }
+        else { let root = fr_core::root(&e, s.place); let o = fr_core::moved(&mut e, root); rv = fr_exec_val::use_of(&mut e, o); }
+        emit_let(&mut e, &mut b, l, rv, here);
+        fr_body::bind_local(&mut b, called, l);
+        return;
+    }
+    let types = below_types(&mut e, s.ty, p);
+    let below = fr_pat::fields(&e, p);
+    let mut base = s.place;
+    let mut checks = s.checks;
+    if k == fr_pat::PT_VARIANT {
+        let index = h(&e, p, P_A) as u64;
+        checks = with_check(&mut e, s.checks, s.place, index);
+        base = fr_core::payload_of(&mut e, s.place, index);
+    }
+    let mut i = 0usize;
+    while i < len(&e, below) && i < len(&e, types) {
+        let q = fr_core::field(&mut e, base, i as u64);
+        let one = Scrut { state: s.state, place: q, ty: item(&e, types, i) as u64, checks: checks, writable: s.writable, owned: false, temp: s.temp };
+        let it = item(&e, below, i);
+        bind_in_place(&mut e, &mut b, one, it, &mut done, place);
+        i += 1;
+    }
+}
+
+// The pattern of an arm of a Switch on the value, with the locals that it
+// binds. What is left to take apart inside the arm goes to `rest` as triples
+// of a local, its type and a pattern. `whole` is the local that is matched
+// plus one when an arm binds all of it, else 0.
+pub fn operand_pattern(e: &mut Env, b: &mut Body, ty: u64, p: usize, whole: u64, rest: &mut Vec<usize>) -> u64 uses alloc {
+    let k = fr_pat::kind(&e, p);
+    if k == fr_pat::PT_BOOL { let it = h(&e, p, P_A) as u64; return pick(&mut e, core_ids::PATTERN_BOOL, it); }
+    if k == fr_pat::PT_INT { let it = h(&e, p, P_A); let digits = fr_state::string(&mut e, it); return pick(&mut e, core_ids::PATTERN_INT, digits); }
+    if k == fr_pat::PT_BIND && whole != 0 {
+        cell(&mut rest, (whole - 1) as usize);
+        cell(&mut rest, ty as usize);
+        cell(&mut rest, p);
+    }
+    if k != fr_pat::PT_VARIANT { return pick(&mut e, core_ids::PATTERN_WILDCARD, 0); }
+    let bare = fr_sema::strip(&mut e, ty);
+    let index = h(&e, p, P_A) as u64;
+    let below = fr_pat::fields(&e, p);
+    if tag(&e, bare) == core_ids::TY_OPTION {
+        if index == 0 { return pick(&mut e, core_ids::PATTERN_NONE, 0); }
+        let payload = part(&e, bare);
+        let first = if len(&e, below) != 0 { item(&e, below, 0) } else { 0usize };
+        if len(&e, below) != 0 && fr_sema::is_copy(&e, payload) {
+            if fr_pat::kind(&e, first) == fr_pat::PT_WILD { return pick(&mut e, core_ids::PATTERN_SOME, 0); }
+            if fr_pat::kind(&e, first) == fr_pat::PT_BIND { let l = bind_new(&mut e, &mut b, first, payload); return pick(&mut e, core_ids::PATTERN_SOME, l + 1); }
+        }
+    }
+    if tag(&e, bare) == core_ids::TY_ENUM && !fr_sema::has_payloads(&e, part(&e, bare)) { return pick(&mut e, core_ids::PATTERN_VARIANT, index); }
+    let types = below_types(&mut e, ty, p);
+    let mut binds: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < len(&e, below) && i < len(&e, types) {
+        let q = item(&e, below, i);
+        let t = item(&e, types, i) as u64;
+        if fr_pat::kind(&e, q) == fr_pat::PT_BIND { let l = bind_new(&mut e, &mut b, q, t); word(&mut binds, l + 1); }
+        else if fr_pat::binds(&e, q) {
+            let l = fr_body::temp(&mut b, t, diag::generated());
+            cell(&mut rest, l as usize);
+            cell(&mut rest, t as usize);
+            cell(&mut rest, q);
+            word(&mut binds, l + 1);
+        }
+        else { word(&mut binds, 0); }
+        i += 1;
+    }
+    let all = fr_state::core_list(&mut e, &binds);
+    let body = fr_core::pair(&mut e, all, index);
+    pick(&mut e, core_ids::PATTERN_BIND, body)
+}
+// A new local for a PT_BIND.
+pub fn bind_new(e: &mut Env, b: &mut Body, p: usize, ty: u64) -> u64 uses alloc {
+    let ident = h(&e, p, P_A);
+    let called = syn_ast::name(&e.tree, ident);
+    let l = fr_body::add_local(&mut b, called, ty, false, h(&e, p, P_B) != 0, syn_ast::span(&e.tree, ident));
+    fr_body::bind_local(&mut b, called, l);
+    l
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+// The scalar at a place, without its refinements.
+fn load_scalar(e: &mut Env, b: &mut Body, p: u64, ty: u64, place: Span) -> u64 uses alloc {
+    let t = fr_body::temp(&mut b, ty, place);
+    let rv = fr_exec_val::load(&mut e, p);
+    emit_let(&mut e, &mut b, t, rv, place);
+    let o = fr_core::copied(&mut e, t);
+    let v = fr_exec_val::weaken(&mut e, &mut b, operand(o, ty), place);
+    v.x
+}
+pub fn emit_binary(e: &mut Env, b: &mut Body, dst: u64, op: u64, x: u64, y: u64, place: Span) uses alloc {
+    let rv = fr_core::rv_binary(&mut e, op, x, y);
+    emit_let(&mut e, &mut b, dst, rv, place);
+}
+
+// Set the bool `dst` to whether a pattern fits the value at a place. This
+// reads only.
+pub fn test_into(e: &mut Env, b: &mut Body, dst: u64, at: u64, ty: u64, p: usize, place: Span) uses alloc {
+    let k = fr_pat::kind(&e, p);
+    if k == fr_pat::PT_WILD || k == fr_pat::PT_BIND { emit_flag(&mut e, &mut b, dst, true, place); return; }
+    if k == fr_pat::PT_OR { let fields = fr_pat::fields(&e, p); test_any(&mut e, &mut b, dst, at, ty, fields, 0, place); return; }
+    if k == fr_pat::PT_FIELDS {
+        let parts = refutable_parts(&mut e, at, ty, p);
+        test_all(&mut e, &mut b, dst, &parts, 0, place);
+        return;
+    }
+    let truth = fr_exec_val::truth(&mut e);
+    if k == fr_pat::PT_VARIANT {
+        let index = h(&e, p, P_A);
+        let small = fr_exec_val::machine(&mut e, core_ids::INTTY_U32);
+        let t = fr_body::temp(&mut b, small, place);
+        let rv = pick(&mut e, core_ids::RVALUE_TAG, at);
+        emit_let(&mut e, &mut b, t, rv, place);
+        let c = fr_body::temp(&mut b, truth, place);
+        let x = fr_core::copied(&mut e, t);
+        let y = fr_exec_val::number_operand(&mut e, core_ids::INTTY_U32, index);
+        emit_binary(&mut e, &mut b, c, core_ids::BINOP_EQ, x, y, place);
+        let base = fr_core::payload_of(&mut e, at, index as u64);
+        let parts = refutable_parts(&mut e, base, ty, p);
+        let from = fr_body::open(&mut b);
+        if parts.len() == 0 { emit_flag(&mut e, &mut b, dst, true, place); }
+        else {
+            let check = fr_core::pair(&mut e, at, index as u64);
+            fr_exec_val::emit_check(&mut e, &mut b, check, place);
+            test_all(&mut e, &mut b, dst, &parts, 0, place);
+        }
+        let yes = fr_body::close(&mut e, &mut b, from);
+        let no = flag_block(&mut e, &mut b, dst, false, place);
+        let cond = fr_core::copied(&mut e, c);
+        emit_if(&mut e, &mut b, cond, yes.block, no, place);
+        return;
+    }
+    let v = load_scalar(&mut e, &mut b, at, ty, place);
+    if k == fr_pat::PT_BOOL {
+        let it = h(&e, p, P_A) != 0;
+        let y = fr_exec_val::flag_operand(&mut e, it);
+        emit_binary(&mut e, &mut b, dst, core_ids::BINOP_EQ, v, y, place);
+        return;
+    }
+    let bare = fr_sema::strip(&mut e, ty);
+    let it = h(&e, p, P_A);
+    let lo = fr_exec_val::integer_operand(&mut e, bare, it);
+    if k == fr_pat::PT_INT {
+        if lo == 0 { emit_flag(&mut e, &mut b, dst, false, place); } else { emit_binary(&mut e, &mut b, dst, core_ids::BINOP_EQ, v, lo, place); }
+        return;
+    }
+    assert k == fr_pat::PT_RANGE;
+    let it2 = h(&e, p, P_B);
+    let hi = fr_exec_val::integer_operand(&mut e, bare, it2);
+    if lo == 0 || hi == 0 { emit_flag(&mut e, &mut b, dst, false, place); return; }
+    let c = fr_body::temp(&mut b, truth, place);
+    emit_binary(&mut e, &mut b, c, core_ids::BINOP_GE, v, lo, place);
+    let from = fr_body::open(&mut b);
+    emit_binary(&mut e, &mut b, dst, core_ids::BINOP_LE, v, hi, place);
+    let yes = fr_body::close(&mut e, &mut b, from);
+    let no = flag_block(&mut e, &mut b, dst, false, place);
+    let cond = fr_core::copied(&mut e, c);
+    emit_if(&mut e, &mut b, cond, yes.block, no, place);
+}
+// A block that only sets a bool.
+pub fn flag_block(e: &mut Env, b: &mut Body, dst: u64, x: bool, place: Span) -> u64 uses alloc {
+    let from = fr_body::open(&mut b);
+    emit_flag(&mut e, &mut b, dst, x, place);
+    let r = fr_body::close(&mut e, &mut b, from);
+    r.block
+}
+
+// The patterns below `p` that can fail, as triples of a place in `base`, a
+// type and a pattern.
+fn refutable_parts(e: &mut Env, base: u64, ty: u64, p: usize) -> Vec<usize> uses alloc {
+    let types = below_types(&mut e, ty, p);
+    let below = fr_pat::fields(&e, p);
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < len(&e, below) && i < len(&e, types) {
+        let q = item(&e, below, i);
+        if !fr_pat::irrefutable(&e, q) {
+            let at = fr_core::field(&mut e, base, i as u64);
+            cell(&mut out, at as usize);
+            cell(&mut out, item(&e, types, i));
+            cell(&mut out, q);
+        }
+        i += 1;
+    }
+    out
+}
+// `dst` = every part from `first` on fits, up to the first that does not.
+fn test_all(e: &mut Env, b: &mut Body, dst: u64, parts: &[usize], first: usize, place: Span) uses alloc {
+    if first >= parts.len() { emit_flag(&mut e, &mut b, dst, true, place); return; }
+    let at = parts[first] as u64;
+    let ty = parts[first + 1] as u64;
+    let p = parts[first + 2];
+    if first + 3 == parts.len() { test_into(&mut e, &mut b, dst, at, ty, p, place); return; }
+    let truth = fr_exec_val::truth(&mut e);
+    let c = fr_body::temp(&mut b, truth, place);
+    test_into(&mut e, &mut b, c, at, ty, p, place);
+    let from = fr_body::open(&mut b);
+    test_all(&mut e, &mut b, dst, &parts, first + 3, place);
+    let yes = fr_body::close(&mut e, &mut b, from);
+    let no = flag_block(&mut e, &mut b, dst, false, place);
+    let cond = fr_core::copied(&mut e, c);
+    emit_if(&mut e, &mut b, cond, yes.block, no, place);
+}
+// `dst` = an alternative from `first` on fits, up to the first that does.
+fn test_any(e: &mut Env, b: &mut Body, dst: u64, at: u64, ty: u64, all: usize, first: usize, place: Span) uses alloc {
+    if first >= len(&e, all) { emit_flag(&mut e, &mut b, dst, false, place); return; }
+    let p = item(&e, all, first);
+    if first + 1 == len(&e, all) { test_into(&mut e, &mut b, dst, at, ty, p, place); return; }
+    let truth = fr_exec_val::truth(&mut e);
+    let c = fr_body::temp(&mut b, truth, place);
+    test_into(&mut e, &mut b, c, at, ty, p, place);
+    let yes = flag_block(&mut e, &mut b, dst, true, place);
+    let from = fr_body::open(&mut b);
+    test_any(&mut e, &mut b, dst, at, ty, all, first + 1, place);
+    let no = fr_body::close(&mut e, &mut b, from);
+    let cond = fr_core::copied(&mut e, c);
+    emit_if(&mut e, &mut b, cond, yes, no.block, place);
+}
+
+// ---- After a failure -------------------------------------------------------
+
+// Make the names that a source pattern binds fail silently, because its `let`
+// failed.
+pub fn poison(e: &Env, b: &mut Body, p: usize) uses alloc {
+    let k = syn_ast::kind(&e.tree, p);
+    if k == syn_ast::IDENT { fr_body::bind_poisoned(&mut b, syn_ast::name(&e.tree, p)); return; }
+    if k == syn_ast::PAT_BINDING { poison(&e, &mut b, syn_ast::get(&e.tree, p, syn_ast::PAT_BINDING_NAME)); return; }
+    if k == syn_ast::PAT_SOME { poison(&e, &mut b, syn_ast::get(&e.tree, p, syn_ast::PAT_SOME_PAYLOAD)); return; }
+    if k == syn_ast::FIELD_PATTERN {
+        let below = syn_ast::get(&e.tree, p, syn_ast::FIELD_PATTERN_PATTERN);
+        poison(&e, &mut b, if below != 0 { below } else { syn_ast::get(&e.tree, p, syn_ast::FIELD_PATTERN_NAME) });
+        return;
+    }
+    let mut all = 0usize;
+    if k == syn_ast::PAT_TUPLE_STRUCT || k == syn_ast::PAT_STRUCT { all = syn_ast::get(&e.tree, p, syn_ast::PAT_FIELDS); }
+    if k == syn_ast::PAT_TUPLE { all = syn_ast::get(&e.tree, p, syn_ast::PAT_LIST); }
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, all) { poison(&e, &mut b, syn_ast::item(&e.tree, all, i)); i += 1; }
+}

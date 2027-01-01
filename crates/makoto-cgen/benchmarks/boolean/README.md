@@ -18,15 +18,19 @@ proof replay. It builds the resulting C with the same host compiler and
   to exercise the native map kernel and its platform-specific scheduling.
 
 Run from the repository root with Python 3 and a C11 compiler. The first
-argument is a baseline executable. The second is the candidate.
+argument is a baseline executable. The second is the candidate. Set `revision`
+to the commit of the baseline. The recorded measurement compared `ffb144d`,
+whose compiler was written in Rust.
 
 ```sh
 baseline=$(mktemp -d)
-git archive ffb144d | tar -x -C "$baseline"
-(cd "$baseline" && cargo build --release --locked --offline -p makotoc)
-cargo build --release --locked --offline -p makotoc
+git archive "$revision" | tar -x -C "$baseline"
+for tree in "$baseline" "$PWD"; do
+    (cd "$tree" && sh toolchain/bootstrap.sh --snapshot &&
+        sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto)
+done
 python3 crates/makoto-cgen/benchmarks/boolean/run.py \
-    "$baseline/target/release/makotoc" target/release/makotoc \
+    "$baseline/target/makoto/bin/makotoc" target/makoto/bin/makotoc \
     > target/boolean-benchmarks.json
 ```
 

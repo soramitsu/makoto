@@ -22,7 +22,7 @@ at 12,265 positions and tied at the other 4,119.
 
 These problems were the remaining misses from the
 [previous study](../turns/README.md). We used their traces to choose
-the conditions and step sizes below. The [optimizer](../../../../selfhost/learn/later.mkt)
+the conditions and step sizes below. The [optimizer](../../../../toolchain/learn/later.mkt)
 sees the box and observed costs. Only the benchmark uses the instance
 number and the optimum to calculate a hit. A hit closes at least half
 the gap from the initial midpoint to that optimum.
@@ -273,7 +273,7 @@ matched all 122,880 best values, with 70 of 80 fixed hits and
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `turns` and `recall`.

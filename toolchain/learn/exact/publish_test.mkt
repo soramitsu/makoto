@@ -1,0 +1,116 @@
+// Focused driver for the standalone --examples path. The first two
+// arguments are an absolute Makoto Kamotsu executable and the input root.
+use cert_text::put;
+use lex_publish::Published;
+
+fn trial(driver: &[u8], root: &[u8], work: &[u8], request: &lex_request::Request, stale: bool,
+         problem: &mut Vec<u8>) -> Option<Published> uses alloc,env,fs,io,time {
+    let mut files = src_object::empty();
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let mut winners: Vec<search::Candidate> = vec_new();
+    let p = lex_plan::prepare(&root,&request,&mut files,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+    let chosen = lex_gate_test::select(&driver,&work,&files,&p.base,&request.target,&p.proposed,&mut problem)?;
+    let v = lex_plan::revise(&mut files,&p,&chosen,&mut problem)?;
+    assert lpkg_snapshot::place(&v,0) == lpkg_snapshot::place(&p.base,0);
+    assert lpkg_snapshot::place(&v,1) == lpkg_snapshot::place(&p.base,1);
+    assert lpkg_snapshot::place(&v,2) != lpkg_snapshot::place(&p.base,2);
+    let done = lex_gate_test::verify(&driver,&work,&files,&v,&request.target,&chosen,stale,&mut problem)?;
+    lex_publish::finish(&root,&request,&files,&p,&v,&nodes,&terms,&winners,&chosen,
+                        &done.checked,&done.program,&mut problem)
+}
+
+fn exercise(driver: &[u8], root: &[u8], args: &cert_text::List, stale: bool, problem: &mut Vec<u8>)
+        -> Option<Published> uses alloc,env,fs,io,time {
+    let request = lex_request::parse(&args,&mut problem)?;
+    if request.examples.len() == 0 { return None; }
+    let tmp = host::temporary();
+    let work = match host::work_directory(&tmp,b"exact-table-") {
+        Ok(path) => path,
+        Err(code) => { let why = host::message(code); put(&mut problem,&why); return None; },
+    };
+    let answer = trial(&driver,&root,&work,&request,stale,&mut problem);
+    let removed = host::remove_tree(&work,24);
+    assert removed == 0;
+    answer
+}
+
+fn bytes(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,16777216) {
+        Ok(value) => value,
+        Err(code) => { return vec_new(); },
+    };
+    data
+}
+
+// Compare the driver's JSON record to the report found in the output
+// directory and independently check the observations and proof counts.
+fn check(path: &[u8], dest: &[u8], budget: &[u8]) -> u8 uses alloc,fs {
+    let record = bytes(&path);
+    let file = src_object::below(&dest,b"learn.json");
+    let report = bytes(&file);
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&record,&mut d,&mut problem);
+    if root == cert_value::NONE
+        || !cert_value::text_is(&d,cert_value::find(&d,root,b"kind"),b"learn")
+        || !cert_value::text_is(&d,cert_value::find(&d,root,b"schema"),&cmd_report::SCHEMA)
+        || !cert_value::text_is(&d,cert_value::find(&d,root,b"output"),&dest) { return 1; }
+    let info = cert_value::find(&d,root,b"report");
+    if info == cert_value::NONE { return 1; }
+    let saved = lex_report::saved(&d,info);
+    if !std::bytes::equal(&saved,&report) { return 1; }
+    if budget.len() == 0 {
+        if !lex_noise_test::exact_holdout(&report) { return 1; }
+    } else if !lex_noise_test::accepted(&report,&budget) { return 1; }
+    0
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time {
+    let mut arg = [0u8;4096];
+    let n = os_arg(1,&mut arg);
+    if n <= 0 { return 2; }
+    let driver = cert_text::copy(&arg[0..n as usize]);
+    if std::bytes::equal(&driver,b"--noise-data") {
+        let rows = lex_noise_test::rows();
+        print_bytes(&rows);
+        return 0;
+    }
+    let size = os_arg(2,&mut arg);
+    if size <= 0 { return 2; }
+    let root = cert_text::copy(&arg[0..size as usize]);
+    if std::bytes::equal(&driver,b"--check-report") {
+        let count = os_arg(3,&mut arg);
+        if count <= 0 { return 2; }
+        let dest = cert_text::copy(&arg[0..count as usize]);
+        let length = os_arg(4,&mut arg);
+        if length == -2 { return check(&root,&dest,b""); }
+        if length <= 0 { return 2; }
+        return check(&root,&dest,&arg[0..length as usize]);
+    }
+    let mut json = false;
+    let mut stale = false;
+    let mut args = cert_text::list();
+    for i in 3usize..32 {
+        let length = os_arg(i,&mut arg);
+        if length == -2 { break; }
+        if length < 0 || i == 31 { return 2; }
+        let field = cert_text::copy(&arg[0..length as usize]);
+        if i == 3 && std::bytes::equal(&field,b"--test-json") { json = true; }
+        else if i == 3 && std::bytes::equal(&field,b"--test-stale") { stale = true; }
+        else { cert_text::push(&mut args,&field); }
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let mut shown = match exercise(&driver,&root,&args,stale,&mut problem) {
+        Some(text) => text,
+        None => {
+            if problem.len() == 0 { put(&mut problem,b"could not check the learned library"); }
+            eprint_bytes(&problem);
+            eprint_bytes(b"\n");
+            return 1;
+        },
+    };
+    let r = cmd_report::reporter(json,false);
+    lex_publish::show(&r,&mut shown);
+    0
+}

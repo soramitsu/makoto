@@ -1,0 +1,172 @@
+// For positive a <= b with a+b divisible by 24, the expansion of
+// eta(a*z) eta(b*z) starts at the integer exponent (a+b)/24.
+pub const MAX_SUM: u64 = 384;
+pub const MAX_INDEX: u64 = 1000000;
+
+// Euler's pentagonal exponents in increasing order, starting at zero.
+// The two terms for each positive k have the same sign (-1)^k.
+fn exponent(i: u64) -> u64 {
+    if i == 0 { return 0; }
+    let k = (i+1)/2;
+    if i%2 == 1 { return k*(3*k-1)/2; }
+    k*(3*k+1)/2
+}
+
+pub fn coefficient(n: u64, a: u64, b: u64) -> Option<i64> {
+    if n > MAX_INDEX || a == 0 || a > b || b > MAX_SUM
+        || a+b > MAX_SUM || (a+b)%24 != 0 { return None; }
+    let shift = (a+b)/24;
+    if n < shift { return Some(0i64); }
+    let target = n-shift;
+    // Increasing i can only decrease the largest possible j. Neither
+    // index can reach 2000 since exponent(2000) exceeds MAX_INDEX.
+    let mut i = 0u64;
+    let mut j = 0u64;
+    while b*exponent(j+1) <= target { j += 1; }
+    let mut sum = 0i64;
+    while a*exponent(i) <= target {
+        let rest = target-a*exponent(i);
+        while b*exponent(j) > rest { j -= 1; }
+        if b*exponent(j) == rest {
+            if ((i+1)/2+(j+1)/2)%2 == 0 { sum += 1; } else { sum -= 1; }
+        }
+        i += 1;
+    }
+    Some(sum)
+}
+
+#[derive(Copy)]
+pub struct Rule {
+    pub a: u64,
+    pub b: u64,
+    pub slope: i64,
+    pub intercept: i64,
+}
+
+pub fn predict(rule: &Rule, n: u64) -> Option<u32> {
+    let c = coefficient(n, rule.a, rule.b)?;
+    let value = (rule.slope as i128)*(c as i128) + (rule.intercept as i128);
+    if value < 0 || value > 4294967295 { return None; }
+    Some(value as u32)
+}
+
+// The first distinct coefficient determines the slope. Differences of
+// u32 labels fit in i64, and each coefficient has magnitude at most 2000.
+fn candidate(x: &[u64], y: &[u32], a: u64, b: u64) -> Option<Rule> {
+    let first = coefficient(x[0], a, b)?;
+    let base = y[0] as i64;
+    let mut slope = 0i64;
+    for i in 1usize..x.len() {
+        let value = coefficient(x[i], a, b)?;
+        let dx = value-first;
+        let dy = (y[i] as i64) - base;
+        if slope == 0 && dx != 0 {
+            if dy == 0 || dy%dx != 0 { return None; }
+            slope = dy/dx;
+        }
+        if dx*slope != dy { return None; }
+    }
+    if slope == 0 { return None; }
+    Some(Rule { a: a, b: b, slope: slope, intercept: base-slope*first })
+}
+
+// Search all unordered pairs with a+b <= bound. Decline a second
+// exact fit rather than letting the order of enumeration break a tie.
+pub fn fit(x: &[u64], y: &[u32], bound: u64) -> Option<Rule> {
+    if bound < 24 || bound > MAX_SUM || x.len() < 3 || x.len() != y.len() { return None; }
+    for i in 0usize..x.len() {
+        if x[i] > MAX_INDEX || (i > 0 && x[i-1] >= x[i]) { return None; }
+    }
+    let mut found: Option<Rule> = None;
+    let mut sum = 24u64;
+    while sum <= bound {
+        let mut a = 1u64;
+        while a <= sum/2 {
+            let trial = candidate(&x, &y, a, sum-a);
+            if trial != None {
+                if found != None { return None; }
+                found = trial;
+            }
+            a += 1;
+        }
+        sum += 24;
+    }
+    found
+}
+
+// Independent reference: multiply the truncated factors in descending
+// degree order. This does not use the pentagonal expansion.
+fn multiply(series: &mut [i64], step: usize) {
+    let mut degree = step;
+    while degree < series.len() {
+        let mut end = series.len();
+        while end > degree {
+            end -= 1;
+            series[end] -= series[end-degree];
+        }
+        degree += step;
+    }
+}
+
+#[test]
+fn compare_truncated_products() {
+    for level in 1usize..5 {
+        for a in 1usize..12*level+1 {
+            let b = 24*level-a;
+            let mut series = [0i64; 129];
+            series[level] = 1;
+            multiply(&mut series, a);
+            multiply(&mut series, b);
+            for i in 0usize..series.len() {
+                assert coefficient(i as u64, a as u64, b as u64) == Some(series[i]);
+            }
+        }
+    }
+}
+
+#[test]
+fn enforce_domain() {
+    assert coefficient(0, 1, 23) == Some(0i64);
+    assert coefficient(13, 1, 23) == Some(-1i64);
+    assert coefficient(59, 1, 23) == Some(2i64);
+    assert coefficient(MAX_INDEX, 192, 192) != None;
+    assert coefficient(MAX_INDEX+1, 1, 23) == None;
+    assert coefficient(1, 0, 24) == None && coefficient(1, 23, 1) == None;
+    assert coefficient(1, 1, 22) == None && coefficient(1, 24, 384) == None;
+    assert coefficient(1, u64::MAX, u64::MAX) == None;
+}
+
+fn other_rule() -> Option<()> {
+    // 5 - 2*c, where the series starts q^2 - q^4 - q^6 + q^12.
+    let x = [1u64,2,3,4,5,6,7,8,9,10,11,12,13];
+    let mut y = [5u32,3,5,7,5,7,5,5,5,5,5,3,5];
+    assert fit(&x, &y, 47) == None;
+    let rule = fit(&x, &y, 96)?;
+    assert rule.a == 2 && rule.b == 46 && rule.slope == -2 && rule.intercept == 5;
+    assert predict(&rule, 16) == Some(3u32);
+    y[12] = 6;
+    assert fit(&x, &y, 96) == None;
+    Some(())
+}
+
+#[test]
+fn learn_another_pair_and_negative_slope() {
+    assert other_rule() == Some(());
+}
+
+#[test]
+fn reject_ambiguous_and_invalid_fits() {
+    let x = [1u64,2,3];
+    let y = [1u32,0,0];
+    // Both (3,21) and (4,20) start with the observed coefficients.
+    assert candidate(&x, &y, 3, 21) != None && candidate(&x, &y, 4, 20) != None;
+    assert fit(&x, &y, 24) == None;
+    let flat = [1u32,1,1];
+    let repeated = [1u64,2,2];
+    assert fit(&x, &flat, 96) == None;
+    assert fit(&x, &y[0..2], 96) == None && fit(&x[0..2], &y[0..2], 96) == None;
+    assert fit(&repeated, &y, 96) == None;
+    assert fit(&x, &y, MAX_SUM+1) == None;
+    let bad = Rule { a: 1, b: 23, slope: i64::MAX, intercept: i64::MAX };
+    assert predict(&bad, 59) == None;
+}

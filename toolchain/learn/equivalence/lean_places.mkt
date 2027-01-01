@@ -1,0 +1,335 @@
+// Places in checked Copy Core. Decode the path once, retaining the
+// original type at each enum so a write can reconstruct the injection.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::element;
+use lean_terms::uint;
+use lean_terms::definition;
+use lean_terms::PRODUCT_CELLS;
+
+const FIELD: usize = 0;
+const INDEX: usize = 1;
+const SOME: usize = 2;
+const VARIANT: usize = 3;
+
+#[derive(Copy)]
+struct Step { kind: usize, index: usize, len: usize, ty: usize }
+struct Path { local: usize, steps: Vec<Step>, ty: usize }
+
+fn member(d: &[u8], fields: usize, index: usize) -> Option<usize> {
+    let t = field(&d,item(&d,fields,index),b"ty");
+    if t == d.len() { return None; }
+    Some(t)
+}
+
+fn path(d: &[u8], locals: usize, place: usize) -> Option<Path> uses alloc {
+    let local = uint(&d,field(&d,place,b"local"))?;
+    let mut t = member(&d,locals,local)?;
+    let projections = field(&d,place,b"proj");
+    if projections >= d.len() || d[projections] != 91 { return None; }
+    let mut steps: Vec<Step> = vec_new();
+    let mut pos = projections+1;
+    while pos < d.len() && d[pos] != 93 {
+        let part = element(&d,pos)?;
+        let base = lean_terms::base(&d,t)?;
+        if !vec_try_reserve(&mut steps,1) { return None; }
+        let f = field(&d,pos,b"Field");
+        let index = field(&d,pos,b"Index");
+        if f < d.len() {
+            let i = uint(&d,f)?;
+            let id = uint(&d,field(&d,base,b"Struct"))?;
+            let s = definition(&d,id,b"Struct")?;
+            let fields = field(&d,s,b"fields");
+            let n = count(&d,fields)?;
+            let child = member(&d,fields,i)?;
+            vec_push(&mut steps,Step { kind: FIELD, index: i, len: n, ty: t });
+            t = child;
+        } else if index < d.len() {
+            let id = uint(&d,index)?;
+            let array = field(&d,base,b"Array");
+            let n = uint(&d,item(&d,array,1))?;
+            let ty = member(&d,locals,id)?;
+            if n == 0 || !std::json::is_value(&d,field(&d,ty,b"Int"),b"\"Usize\"") { return None; }
+            vec_push(&mut steps,Step { kind: INDEX, index: id, len: n, ty: t });
+            t = item(&d,array,0);
+        } else {
+            // Variant projections always include the payload field.
+            let k = uint(&d,field(&d,pos,b"Variant"))?;
+            let payload = element(&d,part.next)?;
+            let i = uint(&d,field(&d,part.next,b"Field"))?;
+            let inner = field(&d,base,b"Option");
+            if inner < d.len() {
+                if k != 1 || i != 0 { return None; }
+                vec_push(&mut steps,Step { kind: SOME, index: 0, len: 1, ty: t });
+                t = inner;
+            } else {
+                let id = uint(&d,field(&d,base,b"Enum"))?;
+                let e = definition(&d,id,b"Enum")?;
+                let n = count(&d,field(&d,e,b"variants"))?;
+                let fields = item(&d,field(&d,e,b"payloads"),k);
+                let m = count(&d,fields)?;
+                if k >= n || i >= m || !vec_try_reserve(&mut steps,2) { return None; }
+                vec_push(&mut steps,Step { kind: VARIANT, index: k, len: n, ty: t });
+                vec_push(&mut steps,Step { kind: FIELD, index: i, len: m, ty: t });
+                t = item(&d,fields,i);
+            }
+            pos = payload.next;
+            continue;
+        }
+        pos = part.next;
+    }
+    if pos >= d.len() { return None; }
+    Some(Path { local: local, steps: steps, ty: t })
+}
+
+pub fn target(d: &[u8], locals: usize, place: usize) -> Option<usize> uses alloc {
+    let p = path(&d,locals,place)?;
+    Some(p.ty)
+}
+
+pub fn array_len(d: &[u8], locals: usize, place: usize) -> Option<usize> uses alloc {
+    let ty = target(&d,locals,place)?;
+    uint(&d,item(&d,field(&d,ty,b"Array"),1))
+}
+
+fn slot(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out,b"mktSlot");
+    number(&mut out,i as u64);
+}
+
+fn condition(out: &mut Writer, index: usize, i: usize) uses alloc {
+    put(&mut out,b"if v");
+    number(&mut out,index as u64);
+    put(&mut out,b" == (");
+    number(&mut out,i as u64);
+    put(&mut out,b" : BitVec 64) then ");
+}
+
+// A product with one cell has no tuple delimiters. For a field write,
+// discard just that binding. An indexed write tests each cell instead.
+fn slots(out: &mut Writer, step: Step, replacement: &[u8], indexed: bool) uses alloc {
+    if step.len != 1 { put(&mut out,b"("); }
+    for i in 0usize..step.len {
+        if i != 0 { put(&mut out,b", "); }
+        if step.kind == FIELD && i == step.index { put(&mut out,&replacement); }
+        else if indexed {
+            put(&mut out,b"(");
+            condition(&mut out,step.index,i);
+            put(&mut out,b"mktNew else ");
+            slot(&mut out,i);
+            put(&mut out,b")");
+        } else { slot(&mut out,i); }
+    }
+    if step.len != 1 { put(&mut out,b")"); }
+}
+
+// Core's bounds and variant checks dominate each access. The defaults
+// totalize the Lean expression outside that proven domain.
+fn get(step: Step, root: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if step.kind == FIELD { return lean_terms::projection(&root,step.index,step.len); }
+    let mut out = writer();
+    if step.kind == INDEX && step.len > PRODUCT_CELLS {
+        put(&mut out,b"(Vector.getD ");
+        put(&mut out,&root);
+        put(&mut out,b" v");
+        number(&mut out,step.index as u64);
+        put(&mut out,b".toNat default)");
+    } else if step.kind == INDEX {
+        put(&mut out,b"(let ");
+        slots(&mut out,step,b"",false);
+        put(&mut out,b" := ");
+        put(&mut out,&root);
+        put(&mut out,b"; ");
+        for i in 0usize..step.len {
+            condition(&mut out,step.index,i);
+            slot(&mut out,i);
+            put(&mut out,b" else ");
+        }
+        put(&mut out,b"default)");
+    } else if step.kind == SOME {
+        put(&mut out,b"(Option.getD ");
+        put(&mut out,&root);
+        put(&mut out,b" default)");
+    } else if step.len == 1 { return std::bytes::copy(&root); }
+    else {
+        let pattern = lean_terms::variant_pattern(step.index,step.len,b"mktPayload")?;
+        put(&mut out,b"(match ");
+        put(&mut out,&root);
+        put(&mut out,b" with | ");
+        put(&mut out,&pattern);
+        put(&mut out,b" => mktPayload | _ => default)");
+    }
+    finish(out)
+}
+
+fn replace(d: &[u8], step: Step, root: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if step.kind == FIELD {
+        if step.len == 1 { return std::bytes::copy(&value); }
+        put(&mut out,b"(let ");
+        slots(&mut out,step,b"_",false);
+        put(&mut out,b" := ");
+        put(&mut out,&root);
+        put(&mut out,b"; ");
+        slots(&mut out,step,&value,false);
+    } else if step.kind == INDEX && step.len > PRODUCT_CELLS {
+        put(&mut out,b"(Vector.setIfInBounds ");
+        put(&mut out,&root);
+        put(&mut out,b" v");
+        number(&mut out,step.index as u64);
+        put(&mut out,b".toNat ");
+        put(&mut out,&value);
+    } else if step.kind == INDEX {
+        put(&mut out,b"(let mktNew := ");
+        put(&mut out,&value);
+        put(&mut out,b"; let ");
+        slots(&mut out,step,b"",false);
+        put(&mut out,b" := ");
+        put(&mut out,&root);
+        put(&mut out,b"; ");
+        slots(&mut out,step,b"",true);
+    } else if step.kind == SOME {
+        put(&mut out,b"(Option.some ");
+        put(&mut out,&value);
+    } else {
+        let pattern = lean_terms::variant_pattern(step.index,step.len,&value)?;
+        let ty = lean_terms::ty(&d,step.ty)?;
+        put(&mut out,b"(");
+        put(&mut out,&pattern);
+        put(&mut out,b" : ");
+        put(&mut out,&ty);
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn root(local: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"v");
+    number(&mut out,local as u64);
+    finish(out)
+}
+
+fn update(dst: &mut Vec<u8>, src: &[u8]) -> bool uses alloc {
+    let _old: Vec<u8> = mem_replace(&mut dst,vec_new());
+    std::bytes::append(&mut dst,&src)
+}
+
+pub fn load(d: &[u8], locals: usize, place: usize) -> Option<Vec<u8>> uses alloc {
+    let p = path(&d,locals,place)?;
+    let mut value = root(p.local)?;
+    for i in 0usize..p.steps.len() {
+        let child = get(p.steps[i],&value)?;
+        if !update(&mut value,&child) { return None; }
+    }
+    Some(value)
+}
+
+pub fn store(d: &[u8], locals: usize, place: usize, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = path(&d,locals,place)?;
+    // Read each enclosing place once. Rebuild it from the changed
+    // leaf outwards, preserving every sibling of a projected loan.
+    let mut n = p.steps.len();
+    let mut parents: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut parents,n) { return None; }
+    if n > 0 {
+        let first = root(p.local)?;
+        vec_push(&mut parents,first);
+        for i in 0usize..n-1 {
+            let child = get(p.steps[i],&parents[i])?;
+            vec_push(&mut parents,child);
+        }
+    }
+    let mut updated = std::bytes::copy(&value)?;
+    while n > 0 {
+        n -= 1;
+        let next = replace(&d,p.steps[n],&parents[n],&updated)?;
+        if !update(&mut updated,&next) { return None; }
+    }
+    Some(updated)
+}
+
+// Independent Lean text for the same path in each direction.
+fn terms(d: &[u8], i: usize, read: &[u8], write: &[u8]) -> Option<()> uses alloc {
+    let locals = field(&d,0,b"locals");
+    let place = item(&d,field(&d,0,b"places"),i);
+    let a = load(&d,locals,place)?;
+    let b = store(&d,locals,place,b"fresh")?;
+    assert std::bytes::equal(&a,&read);
+    assert std::bytes::equal(&b,&write);
+    Some(())
+}
+
+#[test]
+fn option_writeback_keeps_the_rest_of_a_record() uses alloc {
+    let d = b"{\"locals\":[{\"ty\":{\"Struct\":0}}],\"places\":[{\"local\":0,\"proj\":[]},{\"local\":0,\"proj\":[{\"Field\":1},{\"Variant\":1},{\"Field\":0}]}],\"types\":[{\"Struct\":{\"copy\":true,\"fields\":[{\"ty\":\"Bool\"},{\"ty\":{\"Option\":\"Bool\"}},{\"ty\":\"Bool\"}]}}]}";
+    assert terms(&d,0,b"v0",b"fresh") == Some(());
+    let read = b"(Option.getD (v0).2.1 default)";
+    let write = b"(let (mktSlot0, _, mktSlot2) := v0; (mktSlot0, (Option.some fresh), mktSlot2))";
+    assert terms(&d,1,&read,&write) == Some(());
+}
+
+#[test]
+fn sum_writeback_keeps_the_selected_tag_and_other_fields() uses alloc {
+    let d = b"{\"locals\":[{\"ty\":{\"Enum\":0}},{\"ty\":{\"Enum\":1}}],\"places\":[{\"local\":0,\"proj\":[{\"Variant\":1},{\"Field\":0}]},{\"local\":1,\"proj\":[{\"Variant\":0},{\"Field\":0}]}],\"types\":[{\"Enum\":{\"payloads\":[[],[\"Bool\",\"Bool\"],[]],\"variants\":[\"A\",\"B\",\"C\"]}},{\"Enum\":{\"payloads\":[[\"Bool\"]],\"variants\":[\"D\"]}}]}";
+    let read = b"((match v0 with | (Sum.inr (Sum.inl mktPayload)) => mktPayload | _ => default)).1";
+    let write = b"((Sum.inr (Sum.inl (let (_, mktSlot1) := (match v0 with | (Sum.inr (Sum.inl mktPayload)) => mktPayload | _ => default); (fresh, mktSlot1)))) : (Unit ⊕ (Bool × Bool) ⊕ Unit))";
+    assert terms(&d,0,&read,&write) == Some(());
+    assert terms(&d,1,b"v1",b"(fresh : (Bool))") == Some(());
+}
+
+fn arrays() -> Option<()> uses alloc {
+    let d = b"{\"locals\":[{\"ty\":{\"Int\":\"Usize\"}},{\"ty\":{\"Array\":[\"Bool\",1]}},{\"ty\":{\"Array\":[\"Bool\",16]}},{\"ty\":{\"Array\":[\"Bool\",17]}}],\"places\":[{\"local\":1,\"proj\":[{\"Index\":0}]},{\"local\":2,\"proj\":[{\"Index\":0}]},{\"local\":3,\"proj\":[{\"Index\":0}]},{\"local\":3,\"proj\":[]}]}";
+    let read = b"(let mktSlot0 := v1; if v0 == (0 : BitVec 64) then mktSlot0 else default)";
+    let write = b"(let mktNew := fresh; let mktSlot0 := v1; (if v0 == (0 : BitVec 64) then mktNew else mktSlot0))";
+    terms(&d,0,&read,&write)?;
+    let locals = field(&d,0,b"locals");
+    let places = field(&d,0,b"places");
+    let cell = item(&d,places,1);
+    let a = load(&d,locals,cell)?;
+    let b = store(&d,locals,cell,b"fresh")?;
+    let last = b"if v0 == (15 : BitVec 64) then mktSlot15 else default)";
+    let change = b"(if v0 == (15 : BitVec 64) then mktNew else mktSlot15))";
+    assert std::bytes::find(&a,&last,0) < a.len();
+    assert std::bytes::find(&b,&change,0) < b.len();
+    assert array_len(&d,locals,cell) == None;
+    assert array_len(&d,locals,item(&d,places,3)) == Some(17usize);
+    terms(&d,2,b"(Vector.getD v3 v0.toNat default)",b"(Vector.setIfInBounds v3 v0.toNat fresh)")
+}
+
+#[test]
+fn array_indexing_switches_to_vectors_after_sixteen_cells() uses alloc {
+    assert arrays() == Some(());
+}
+
+#[test]
+fn the_target_preserves_an_unprojected_refinement() uses alloc {
+    let d = b"{\"locals\":[{\"ty\":{\"Refined\":0}},{\"ty\":{\"Int\":\"Usize\"}}],\"places\":[{\"local\":0,\"proj\":[]},{\"local\":0,\"proj\":[{\"Index\":1}]}],\"types\":[{\"Refine\":{\"base\":{\"Array\":[\"Bool\",21]}}}]}";
+    let locals = field(&d,0,b"locals");
+    let root_place = item(&d,field(&d,0,b"places"),0);
+    assert target(&d,locals,root_place) == Some(field(&d,item(&d,locals,0),b"ty"));
+    assert array_len(&d,locals,root_place) == None;
+    assert terms(&d,1,b"(Vector.getD v0 v1.toNat default)",b"(Vector.setIfInBounds v0 v1.toNat fresh)") == Some(());
+}
+
+#[test]
+fn invalid_loans_never_produce_a_partial_term() uses alloc {
+    let d = b"{\"locals\":[{\"ty\":{\"Option\":\"Bool\"}},{\"ty\":{\"Array\":[\"Bool\",0]}},{\"ty\":{\"Int\":\"Usize\"}},{\"ty\":{\"Array\":[\"Bool\",4]}},{\"ty\":{\"Enum\":0}}],\"places\":[{\"local\":5,\"proj\":[]},{\"local\":0,\"proj\":[{\"Field\":0}]},{\"local\":0,\"proj\":[{\"Variant\":1}]},{\"local\":0,\"proj\":[{\"Variant\":0},{\"Field\":0}]},{\"local\":0,\"proj\":[{\"Variant\":1},{\"Field\":1}]},{\"local\":1,\"proj\":[{\"Index\":2}]},{\"local\":3,\"proj\":[{\"Index\":0}]},{\"local\":3,\"proj\":[{\"Index\":9}]},{\"local\":3,\"proj\":[\"Deref\"]},{\"local\":3,\"proj\":[{\"Range\":[2,2]}]},{\"local\":4,\"proj\":[{\"Variant\":0},{\"Field\":0}]}],\"types\":[{\"Enum\":{\"variants\":[\"Empty\"]}}]}";
+    let locals = field(&d,0,b"locals");
+    let places = field(&d,0,b"places");
+    assert count(&d,places) == Some(11usize);
+    for i in 0usize..11 {
+        let place = item(&d,places,i);
+        assert target(&d,locals,place) == None;
+        let read = load(&d,locals,place);
+        match read { Some(_) => { assert false; }, None => {}, }
+        let write = store(&d,locals,place,b"fresh");
+        match write { Some(_) => { assert false; }, None => {}, }
+    }
+}

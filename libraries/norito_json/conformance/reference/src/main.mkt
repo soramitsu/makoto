@@ -1,0 +1,338 @@
+// Texts for the norito_json harness, and what two readings of the Rust say
+// about them. No code is shared with the library.
+//
+//   norito_json_reference records LIMIT   records of the texts of at most LIMIT bytes
+//   norito_json_reference lines LIMIT     the lines the harness must print for them
+//   ... LIMIT PART PARTS                  only the texts whose number leaves PART when divided by PARTS
+//   norito_json_reference floats          the older reading's verdict on each float
+//   norito_json_reference report          compare the harness output for all texts
+mod pool;
+mod corpus;
+mod model;
+mod older;
+
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use pool::Pool;
+use pool::add_byte;
+use corpus::Cases;
+use model::Reading;
+use model::read;
+use model::line;
+use model::ACCEPTED;
+use model::UNREADABLE;
+use model::FAULTS;
+
+const CLASSES: usize = 22;
+// The groups from here on are random.
+const RANDOM: usize = 9;
+
+struct Counts {
+    accepted: usize,
+    groups: [usize; 11],
+    classes: [usize; 22],
+    // The first text of each class.
+    seen: [usize; 22],
+    // Texts with another decision, and texts with only another message.
+    decisions: usize,
+    messages: usize,
+    drift: usize,
+}
+
+// Print one of the names that each end with a tilde.
+fn print_name(list: &[u8], which: usize) uses io {
+    let mut left = which;
+    let mut from: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 126 {
+            if left == 0 {
+                print_bytes(&list[from..i]);
+                return;
+            }
+            left -= 1;
+            from = i + 1;
+        }
+    }
+}
+
+// A count in at least six columns.
+fn print_count(value: usize) uses io {
+    let mut width: usize = 100000;
+    while width > 1 && value < width
+        decreases width
+    {
+        print_str(" ");
+        width = width / 10;
+    }
+    print_uint(value as u64);
+}
+
+fn write_all(z: &Cases, digits: &[u8], limit: usize, part: usize, parts: usize, lines: bool)
+    uses io, alloc
+    requires parts > 0
+{
+    let mut keys = pool::pool();
+    for i in 0usize..z.groups.len() {
+        let from = pool::start(&z.texts, i);
+        let end = z.texts.ends[i];
+        let root = z.texts.tags[i];
+        let size = end - from;
+        let chosen = size <= limit && i % parts == part;
+        if chosen && lines {
+            let reading = read(&z.texts.bytes[from..end], root, 0, &mut keys, &digits);
+            let mut text = line(&reading, &z.texts.bytes[from..end], root);
+            add_byte(&mut text, 10);
+            print_bytes(&text);
+        } else if chosen {
+            let head = [root as u8, (size / 65536) as u8, (size / 256 % 256) as u8, (size % 256) as u8];
+            print_bytes(&head);
+            print_bytes(&z.texts.bytes[from..end]);
+        }
+    }
+}
+
+fn write_floats(z: &Cases, digits: &[u8]) uses io, alloc {
+    let mut keys = pool::pool();
+    for i in 0usize..z.groups.len() {
+        let from = pool::start(&z.texts, i);
+        let end = z.texts.ends[i];
+        let mut floats: Vec<u8> = vec_new();
+        let _ = older::accepts(&z.texts.bytes[from..end], z.texts.tags[i], &mut keys, &digits, &mut floats);
+        print_bytes(&floats);
+    }
+}
+
+fn input() -> Vec<u8> uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut more = true;
+    let mut left: usize = 67108864;
+    while more && left > 0
+        decreases left
+    {
+        match read_byte() {
+            Some(b) => { add_byte(&mut out, b); }
+            None => { more = false; }
+        }
+        left -= 1;
+    }
+    return out;
+}
+
+// The ends of the lines.
+fn line_ends(got: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..got.len() {
+        if got[i] == 10 {
+            let ready = vec_try_reserve(&mut out, 1);
+            assert ready;
+            vec_push(&mut out, i);
+        }
+    }
+    return out;
+}
+
+fn line_start(ends: &[usize], i: usize) -> usize {
+    if i == 0 { 0 } else { ends[i - 1] + 1 }
+}
+
+// The answer of a line, without the message.
+fn same_decision(a: &[u8], b: &[u8]) -> bool {
+    a.len() > 0 && b.len() > 0 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+fn print_difference(i: usize, text: &[u8], got: &[u8], want: &[u8]) uses io {
+    let shown = if text.len() < 80 { text.len() } else { 80 };
+    print_str("  differs in text ");
+    print_uint(i as u64);
+    print_str(": ");
+    print_bytes(&text[0..shown]);
+    print_str("\n    library   ");
+    print_bytes(&got);
+    print_str("\n    reference ");
+    print_bytes(&want);
+    println();
+}
+
+fn compare(c: &mut Counts, z: &Cases, digits: &[u8], got: &[u8], ends: &[usize]) uses io, alloc {
+    let mut keys = pool::pool();
+    for i in 0usize..z.groups.len() {
+        let from = pool::start(&z.texts, i);
+        let end = z.texts.ends[i];
+        let root = z.texts.tags[i];
+        let reading = read(&z.texts.bytes[from..end], root, 0, &mut keys, &digits);
+        let kind = reading.kind;
+        let which = z.groups[i];
+        c.groups[which] += 1;
+        if kind == ACCEPTED { c.accepted += 1; }
+        else {
+            if c.classes[kind] == 0 { c.seen[kind] = i; }
+            c.classes[kind] += 1;
+        }
+        let want = line(&reading, &z.texts.bytes[from..end], root);
+        let first = line_start(&ends, i);
+        let last = ends[i];
+        if !equal(&got[first..last], &want) {
+            if last - first > 2 && same_decision(&got[first..last], &want) { c.messages += 1; } else { c.decisions += 1; }
+            if c.messages + c.decisions <= 20 {
+                print_difference(i, &z.texts.bytes[from..end], &got[first..last], &want);
+            }
+        }
+        let mut floats: Vec<u8> = vec_new();
+        let older = older::accepts(&z.texts.bytes[from..end], root, &mut keys, &digits, &mut floats);
+        if older != (kind == ACCEPTED) { c.drift += 1; }
+    }
+}
+
+fn print_groups(c: &Counts) uses io {
+    let list = b"number~string~utf8~key~container~literal~depth~unexpected~short~mutated~many keys~";
+    print_str("  ");
+    for i in 0usize..11 {
+        if i > 0 { print_str(", "); }
+        print_name(&list, i);
+        print_str(" ");
+        print_uint(c.groups[i] as u64);
+    }
+    println();
+}
+
+// The classes with the most texts first, then in the order they were seen.
+fn print_classes(c: &Counts) uses io, alloc {
+    let names = model::names();
+    let mut printed = [0usize; 22];
+    for i in 0usize..CLASSES {
+        let mut best = CLASSES;
+        for k in 0usize..CLASSES {
+            if printed[k] == 0 && c.classes[k] > 0 {
+                if best == CLASSES { best = k; }
+                else if c.classes[k] > c.classes[best] { best = k; }
+                else if c.classes[k] == c.classes[best] && c.seen[k] < c.seen[best] { best = k; }
+            }
+        }
+        if best < CLASSES {
+            printed[best] = 1;
+            print_str("  ");
+            print_count(c.classes[best]);
+            print_str(" ");
+            print_name(&names, best);
+            println();
+        }
+    }
+}
+
+// Whether each wrong reference differs from the harness on some text.
+fn wrong_references(z: &Cases, digits: &[u8], got: &[u8], ends: &[usize]) -> bool uses io, alloc {
+    let titles = model::faults();
+    let mut keys = pool::pool();
+    let mut all = true;
+    for fault in 1usize..FAULTS + 1 {
+        let mut found: usize = 0;
+        let mut unreadable: usize = 0;
+        for i in 0usize..z.groups.len() {
+            if z.groups[i] < RANDOM {
+                let from = pool::start(&z.texts, i);
+                let end = z.texts.ends[i];
+                let root = z.texts.tags[i];
+                let reading = read(&z.texts.bytes[from..end], root, fault, &mut keys, &digits);
+                if reading.kind == UNREADABLE { unreadable += 1; }
+                else {
+                    let answer = line(&reading, &z.texts.bytes[from..end], root);
+                    let first = line_start(&ends, i);
+                    let last = ends[i];
+                    if !equal(&got[first..last], &answer) { found += 1; }
+                }
+            }
+        }
+        print_str("  ");
+        print_count(found);
+        print_str(" reported  ");
+        print_name(&titles, fault - 1);
+        if unreadable > 0 {
+            print_str(" (");
+            print_uint(unreadable as u64);
+            print_str(" crashed)");
+        }
+        if found == 0 {
+            print_str("   NOT REPORTED");
+            all = false;
+        }
+        println();
+    }
+    all
+}
+
+fn report(z: &Cases, digits: &[u8]) -> bool uses io, alloc {
+    let got = input();
+    let ends = line_ends(&got);
+    let total = z.groups.len();
+    if ends.len() != total || got.len() == 0 || got[got.len() - 1] != 10 {
+        eprint_bytes(b"The harness did not print one line for each text.\n");
+        return false;
+    }
+    let mut c = Counts { accepted: 0, groups: [0usize; 11], classes: [0usize; 22], seen: [0usize; 22], decisions: 0, messages: 0, drift: 0 };
+    compare(&mut c, &z, &digits, &got, &ends);
+    print_str("1 library against reference: ");
+    print_uint(total as u64);
+    print_str(" texts, ");
+    print_uint(c.accepted as u64);
+    print_str(" accepted, ");
+    print_uint(c.decisions as u64);
+    print_str(" different decisions, ");
+    print_uint(c.messages as u64);
+    print_str(" different texts\n");
+    print_groups(&c);
+    print_str("2 reference 8ad73c5c against db4e1e46: ");
+    print_uint(c.drift as u64);
+    print_str(" differences\n");
+    let mut reached: usize = 0;
+    for k in 0usize..CLASSES { if c.classes[k] > 0 { reached += 1; } }
+    print_str("3 error classes reached: ");
+    print_uint(reached as u64);
+    print_str(" of 22\n");
+    print_classes(&c);
+    print_str("4 wrong references: 25, each on the ");
+    print_uint((total - c.groups[9] - c.groups[10]) as u64);
+    print_str(" texts outside the two random groups\n");
+    let reported = wrong_references(&z, &digits, &got, &ends);
+    let passed = c.decisions == 0 && c.messages == 0 && c.drift == 0 && reached == CLASSES && reported;
+    if passed { print_str("ok\n"); } else { print_str("FAILED\n"); }
+    passed
+}
+
+// The value of an argument, or 0.
+fn number(which: usize) -> usize uses env {
+    let mut text = [0u8; 20];
+    let n = os_arg(which, &mut text);
+    if n <= 0 || n > 20 { return 0; }
+    match parse_u64(&text[0..n as usize]) {
+        Some(value) => value as usize,
+        None => 0,
+    }
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let mut word = [0u8; 16];
+    let n = os_arg(1, &mut word);
+    let most = number(2);
+    let part = number(3);
+    let named = number(4);
+    let mut none = [0u8; 1];
+    let parts = if os_arg(3, &mut none) < 0 { 1 } else { named };
+    let size = if n > 0 && n <= 16 { n as usize } else { 0 };
+    let records = equal(&word[0..size], b"records") && most > 0 && part < parts;
+    let lines = equal(&word[0..size], b"lines") && most > 0 && part < parts;
+    let whole = equal(&word[0..size], b"report") && most == 0;
+    let floats = equal(&word[0..size], b"floats") && most == 0;
+    if !records && !lines && !whole && !floats {
+        eprint_bytes(b"usage: norito_json_reference records LIMIT [PART PARTS] | lines LIMIT [PART PARTS] | floats | report\n");
+        return 2;
+    }
+    let digits = corpus::overflow_digits();
+    let z = corpus::cases();
+    if whole {
+        let passed = report(&z, &digits);
+        if passed { return 0; }
+        return 1;
+    }
+    if floats { write_floats(&z, &digits); } else { write_all(&z, &digits, most, part, parts, lines); }
+    0
+}

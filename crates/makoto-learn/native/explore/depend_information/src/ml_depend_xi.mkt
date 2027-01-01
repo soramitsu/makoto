@@ -1,0 +1,332 @@
+use ml_infer::{Alternative, Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_tail::{normal, put};
+use ml_real::{NAN, is_finite};
+use ml_stats::present_pairs;
+use ml_stats_order::{order, sort};
+use ml_sum::{Pair, accumulate, pair_add, pair_div, pair_mul, total};
+use ml_vec::{filled, push};
+use ml_vector::all_finite;
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+fn plain(x: f64) -> Pair {
+    Pair { hi: x, lo: 0.0 }
+}
+
+fn minus(a: Pair, b: Pair) -> Pair {
+    pair_add(a, Pair { hi: -b.hi, lo: -b.lo })
+}
+
+/// The counts that belong to the values of `y`.
+struct Counts {
+    /// How many values are at most `y_i`.
+    ranks: Vec<f64>,
+    /// `sum l_i (n - l_i)`.
+    spread: Pair,
+    tied: usize,
+}
+
+/// Fill the counts for the equal values at the places `from` to `to` of the order.
+fn put_group(places: &[usize], from: usize, to: usize, n: usize, c: &mut Counts)
+    ensures c.ranks.len() == old(c).ranks.len()
+{
+    if from > to {
+        return;
+    }
+    for k in from..to
+        invariant c.ranks.len() == old(c).ranks.len()
+    {
+        if k < places.len() {
+            let i = places[k];
+            if i < c.ranks.len() {
+                c.ranks[i] = to as% f64;
+            }
+        }
+        let above = (n -% from) as% f64;
+        accumulate(&mut c.spread, above * (from as% f64));
+    }
+    if to -% from > 1 {
+        c.tied = c.tied +% (to -% from);
+    }
+}
+
+/// The end of the run of equal values that begins at place `from`.
+fn run(xs: &[f64], places: &[usize], from: usize) -> usize
+    requires from < places.len()
+    ensures result > from && result <= places.len()
+{
+    let mut end = from + 1;
+    for k in from + 1..places.len()
+        invariant end > from && end <= places.len() && end <= k
+    {
+        let (i, j) = (places[from], places[k]);
+        if i < xs.len() && j < xs.len() && end == k && xs[i] == xs[j] {
+            end = k + 1;
+        } else {
+            return end;
+        }
+    }
+    end
+}
+
+fn counted(ys: &[f64]) -> Result<Counts, Error>
+    uses alloc
+{
+    let n = ys.len();
+    let places = order(&ys)?;
+    let mut c = Counts { ranks: filled(n, 0.0)?, spread: ZERO, tied: 0 };
+    let mut from: usize = 0;
+    while from < places.len()
+        invariant from <= places.len()
+        decreases places.len() - from
+    {
+        let to = run(&ys, &places, from);
+        put_group(&places, from, to, n, &mut c);
+        from = to;
+    }
+    Ok(c)
+}
+
+/// The sum of `|a - b|` over the pairs of sorted values.
+fn pairs_within(v: &[f64]) -> Pair {
+    let mut s = ZERO;
+    let last = v.len() as% f64 - 1.0;
+    for i in 0..v.len() {
+        accumulate(&mut s, (2.0 * (i as% f64) - last) * v[i]);
+    }
+    s
+}
+
+/// The sum of `|a - b|` for `a` from one list of sorted values and `b` from another.
+fn pairs_between(a: &[f64], b: &[f64]) -> Pair {
+    // Put the two together and count for each value how many of the other list are below it.
+    let mut s = ZERO;
+    let mut j: usize = 0;
+    let (m, k) = (a.len() as% f64, b.len() as% f64);
+    for i in 0..a.len()
+        invariant j <= b.len()
+    {
+        while j < b.len() && b[j] < a[i]
+            invariant j <= b.len()
+            decreases b.len() - j
+        {
+            // `i` values of the first list are below `b[j]` or equal to it, and `m - i` above.
+            accumulate(&mut s, (2.0 * (i as% f64) - m) * b[j]);
+            j = j + 1;
+        }
+        accumulate(&mut s, (2.0 * (j as% f64) - k) * a[i]);
+    }
+    for t in j..b.len() {
+        accumulate(&mut s, m * b[t]);
+    }
+    s
+}
+
+/// The sums over the groups of equal `x`: the statistic, and what its moments need. `w_ij` is the mean
+/// number of times that pairs `i` and `j` are neighbours, for `i` other than `j`.
+struct Walk {
+    /// `sum |r_(i+1) - r_i|`.
+    steps: Pair,
+    /// `sum w_ij^2`, and `sum_i (sum_j w_ij)^2`.
+    squares: Pair,
+    rows: Pair,
+    tied: usize,
+}
+
+fn group_of(places: &[usize], ranks: &[f64], from: usize, to: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    if from > to {
+        return Ok(out);
+    }
+    for k in from..to {
+        if k < places.len() {
+            let i = places[k];
+            if i < ranks.len() {
+                push(&mut out, ranks[i])?;
+            }
+        }
+    }
+    sort(&mut out);
+    Ok(out)
+}
+
+fn walked(xs: &[f64], ranks: &[f64]) -> Result<Walk, Error>
+    uses alloc
+{
+    let places = order(&xs)?;
+    let mut w = Walk { steps: ZERO, squares: ZERO, rows: ZERO, tied: 0 };
+    let mut before: Vec<f64> = vec_new();
+    let mut from: usize = 0;
+    while from < places.len()
+        invariant from <= places.len()
+        decreases places.len() - from
+    {
+        let to = run(&xs, &places, from);
+        let own = group_of(&places, &ranks, from, to)?;
+        add_group(&mut w, &before, &own, to == places.len());
+        before = own;
+        from = to;
+    }
+    Ok(w)
+}
+
+/// Add the group `own` and the pairs between it and the group before it.
+fn add_group(w: &mut Walk, before: &[f64], own: &[f64], last: bool) {
+    let m = own.len() as% f64;
+    let k = before.len() as% f64;
+    let within = pairs_within(&own);
+    w.steps = pair_add(w.steps, pair_div(pair_mul(plain(2.0), within), plain(m)));
+    accumulate(&mut w.squares, 4.0 * (m - 1.0) / m);
+    if before.len() > 0 {
+        let between = pairs_between(&before, &own);
+        w.steps = pair_add(w.steps, pair_div(between, pair_mul(plain(m), plain(k))));
+        accumulate(&mut w.squares, 2.0 / m / k);
+    }
+    // Twice the mean number of neighbours in the group, and one for each side.
+    let ends = (if before.len() > 0 { 1.0 } else { 0.0 }) + (if last { 0.0 } else { 1.0 });
+    let row = 2.0 * (m - 1.0) + ends;
+    accumulate(&mut w.rows, row * row / m);
+    if own.len() > 1 {
+        w.tied = w.tied +% own.len();
+    }
+}
+
+/// The sums of `d_ij = |r_i - r_j|` over `i` other than `j`: of `d_ij`, of its square, and over `i` of the square of
+/// `sum_j d_ij`.
+struct Distances {
+    all: Pair,
+    squares: Pair,
+    rows: Pair,
+}
+
+fn distances(ranks: &[f64]) -> Result<Distances, Error>
+    uses alloc
+{
+    let mut v = ml_vec::copied(&ranks)?;
+    sort(&mut v);
+    let n = v.len() as% f64;
+    let mut whole = 0.0;
+    let mut square = ZERO;
+    for i in 0..v.len() {
+        whole = whole + v[i];
+        accumulate(&mut square, v[i] * v[i]);
+    }
+    let mut before = 0.0;
+    let mut all = ZERO;
+    let mut rows = ZERO;
+    for i in 0..v.len() {
+        // The values are whole, and so are these sums.
+        let below = (i as% f64) * v[i] - before;
+        let above = (whole - before - v[i]) - (n - 1.0 - (i as% f64)) * v[i];
+        let row = below + above;
+        accumulate(&mut all, row);
+        rows = pair_add(rows, pair_mul(plain(row), plain(row)));
+        before = before + v[i];
+    }
+    let twice = pair_mul(plain(2.0 * n), square);
+    let whole_square = pair_mul(plain(2.0 * whole), plain(whole));
+    Ok(Distances { all: all, squares: minus(twice, whole_square), rows: rows })
+}
+
+/// The variance of `sum_(i < j) w_ij d_p(i)p(j)` over all orders `p`, for at least four pairs. README.md has the
+/// derivation.
+fn variance(w: &Walk, d: &Distances, n: f64) -> f64 {
+    let links = 2.0 * (n - 1.0);
+    let two = pair_mul(plain(2.0), pair_mul(w.squares, d.squares));
+    let three = pair_mul(plain(4.0), pair_mul(minus(w.rows, w.squares), minus(d.rows, d.squares)));
+    let a = pair_add(
+        minus(pair_mul(plain(links), plain(links)), pair_mul(plain(4.0), w.rows)),
+        pair_mul(plain(2.0), w.squares),
+    );
+    let b = pair_add(
+        minus(pair_mul(d.all, d.all), pair_mul(plain(4.0), d.rows)),
+        pair_mul(plain(2.0), d.squares),
+    );
+    let pairs = pair_mul(plain(n), plain(n - 1.0));
+    let triples = pair_mul(pairs, plain(n - 2.0));
+    let fours = pair_mul(triples, plain(n - 3.0));
+    let square = pair_add(
+        pair_add(pair_div(two, pairs), pair_div(three, triples)),
+        pair_div(pair_mul(a, b), fours),
+    );
+    let mean = pair_div(pair_mul(plain(links), d.all), pairs);
+    0.25 * total(minus(square, pair_mul(mean, mean)))
+}
+
+/// Everything about the coefficient, with `deviation` NaN below four pairs.
+fn computed(xs: &[f64], ys: &[f64]) -> Result<Xi, Error>
+    uses alloc
+{
+    let n = xs.len() as% f64;
+    let c = counted(&ys)?;
+    let w = walked(&xs, &c.ranks)?;
+    if !(total(c.spread) > 0.0) {
+        return Err(Error::Domain);
+    }
+    // xi = 1 - factor * steps.
+    let factor = pair_div(plain(n), pair_mul(plain(2.0), c.spread));
+    let d = distances(&c.ranks)?;
+    let mean = pair_div(d.all, plain(n));
+    let v = if xs.len() >= 4 { variance(&w, &d, n) } else { NAN };
+    Ok(
+        Xi {
+            value: total(minus(plain(1.0), pair_mul(factor, w.steps))) + 0.0,
+            mean: total(minus(plain(1.0), pair_mul(factor, mean))) + 0.0,
+            deviation: total(factor) * f64_sqrt(if v < 0.0 { 0.0 } else { v }),
+            used: xs.len(),
+            missing: 0,
+            tied: w.tied,
+            tied_second: c.tied,
+        },
+    )
+}
+
+pub fn xi(xs: &[f64], ys: &[f64]) -> Result<Xi, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    if xs.len() < 2 || !all_finite(&xs) || !all_finite(&ys) {
+        return Err(Error::Domain);
+    }
+    computed(&xs, &ys)
+}
+
+pub fn xi_present(xs: &[f64], ys: &[f64]) -> Result<Xi, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut x = xi(&p.first, &p.second)?;
+    x.missing = p.missing;
+    Ok(x)
+}
+
+fn tested(x: &Xi) -> Result<Test, Error> {
+    if x.used < 4 || !(x.deviation > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut o = options();
+    o.alternative = Alternative::Greater;
+    let mut t = blank(Kind::ChatterjeeXi, o);
+    t.reference = Reference::Normal;
+    t.effect_kind = Effect::ChatterjeeXi;
+    t.effect = x.value;
+    t.estimate = x.value;
+    t.statistic = (x.value - x.mean) / x.deviation + 0.0;
+    t.first = x.used;
+    t.missing = x.missing;
+    t.tied = x.tied;
+    t.caution = if x.used < 20 { Caution::SmallSample } else { Caution::Clear };
+    let tail = normal(plain(t.statistic), Alternative::Greater);
+    put(&mut t, tail);
+    Ok(t)
+}
+
+pub fn xi_test(xs: &[f64], ys: &[f64]) -> Result<Test, Error> {
+    let x = xi(&xs, &ys)?;
+    tested(&x)
+}
+
+pub fn xi_test_present(xs: &[f64], ys: &[f64]) -> Result<Test, Error> {
+    let x = xi_present(&xs, &ys)?;
+    tested(&x)
+}

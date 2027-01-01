@@ -4,7 +4,25 @@ This walkthrough learns an approximation of a `BigInt` function, checks it
 on new inputs and searches for the lowest output. Every number stays an
 exact integer. Work on a copy, starting from the repository root.
 
+## Evaluate the original with the self-hosted tools
+
+After [bootstrapping](../../toolchain/README.md#start-without-rust), run
+these commands from the repository root. The [evaluator](../../toolchain/learn/evaluate/README.md)
+checks the locked library and uses its named constants directly.
+
+```bash
+sh toolchain/learn/general/learn.sh examples/learn-bigint --evaluate \
+    --item cost::calculate --input '["0","0"]'
+sh toolchain/learn/general/learn.sh examples/learn-bigint --evaluate \
+    --item cost::distance --input '"1606938044258990275541962092341162602522202993782792835301393"'
+```
+
+The second call returns zero. These are measurements. The rest of the
+walkthrough uses a separate Kamotsu source build for exact fitting,
+proofs and the package review report.
+
 ```sh
+inspect="$PWD/examples/learn-minimize/inspect.sh"
 work="$(mktemp -d)"
 cp -R examples/learn-bigint "$work/bigcost"
 cd "$work"
@@ -57,7 +75,9 @@ measurements and the digests of both sources.
 ## 3. Learn from example data
 
 If you only have measurements, put them in a file. Quote large integers.
-[`observations.json`](observations.json) holds 24 rows from `cost::loss`.
+[`observations.json`](observations.json) holds 24 rows of
+`FLOOR + 3 * |x - CENTER|`. The library's `cost::loss` instead computes
+`FLOOR + |x + CENTER|`.
 
 ```sh
 kamotsu learn --examples bigcost/observations.json --out from-data
@@ -131,14 +151,14 @@ from recorded data or for several searches with different thresholds. See
 ```sh
 kamotsu --package bigcost learn --item cost::calculate --minimize \
     --probes 8 --save run.json
-kamotsu learn --inspect run.json
+sh "$inspect" run.json
 kamotsu --package bigcost learn --item cost::calculate --minimize \
     --at-most 0 --probes 40 --resume run.json --save run.json
 ```
 
-`--inspect` lists every measured input, its output and the best result. The
-resumed search needs 3 more calls. One of them measures the saved best input
-again to confirm that the file belongs to this function.
+The Makoto inspector lists every measured input, its output and the best
+result. The resumed search needs 3 more calls. One of them measures the
+saved best input again to confirm that the file belongs to this function.
 
 ## Two objectives with a known minimum
 

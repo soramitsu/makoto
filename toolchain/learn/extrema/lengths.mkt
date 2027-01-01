@@ -1,0 +1,135 @@
+// Check the pilot's correlation lengths on simulated signals of known
+// length. Every budget and design sees the same signals.
+// lengths plain|uniform|sparse|paired [4|32|256|1024]
+mod real;
+mod elementary;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod walk;
+mod prefix;
+use prefix::Memo;
+
+const ROWS: usize = 8192;
+const TRIALS: usize = 256;
+const TAU: u64 = 0x401921fb54442d18;
+
+// The simulation has its own stream and never shares the search seeds.
+struct Noise { state: u64 }
+
+fn uniform(n: &mut Noise) -> u64 {
+    n.state = n.state *% 6364136223846793005 +% 1442695040888963407;
+    let middle = real::add(real::f((n.state >> 32) as usize), real::frac(1, 2));
+    real::div(middle, real::f(4294967296))
+}
+
+fn normal(n: &mut Noise) -> u64 {
+    let size = real::sqrt(real::mul(real::neg(real::f(2)), elementary::ln(uniform(&mut n))));
+    real::mul(size, elementary::cos(real::mul(TAU, uniform(&mut n))))
+}
+
+// A stationary first-order autoregression with unit variance. Readings h
+// rows apart have correlation exp(-h / length).
+fn signal(length: usize, seed: u64, out: &mut [u64]) {
+    let mut n = Noise { state: seed };
+    let rho = elementary::exp_neg(real::frac(1, length));
+    let fresh = real::sqrt(real::sub(real::f(1), real::mul(rho, rho)));
+    let mut x = normal(&mut n);
+    for i in 0usize..out.len() {
+        x = real::add(real::mul(rho, x), real::mul(fresh, normal(&mut n)));
+        out[i] = x;
+    }
+}
+
+// The median of the ascending estimates, the mean of the middle two.
+fn middle(sorted: &[u64]) -> u64 {
+    let n = sorted.len();
+    real::div(real::add(sorted[(n - 1) / 2], sorted[n / 2]), real::f(2))
+}
+
+fn compare(m: &mut Memo, design: usize, length: usize) uses alloc, io {
+    let mut row: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut row, ROWS);
+    for i in 0usize..ROWS { vec_push(&mut row, 0u64); }
+    let mut found = [0u64; 768];
+    let mut counts = [0usize; 3];
+    for trial in 0usize..TRIALS {
+        signal(length, trial as u64 + 1, &mut row);
+        for b in 0usize..3 {
+            let pilot = if b == 0 { 16usize } else if b == 1 { 64 } else { 128 };
+            let mut times = [0usize; 128];
+            let mut read = [0u64; 128];
+            let mut x = [0u64; 11];
+            prefix::positions(design, ROWS, trial as u64, &mut times[0usize..pilot]);
+            for i in 0usize..pilot { read[i] = row[times[i]]; }
+            let estimate = prefix::describe(&mut m, design, false, ROWS, &times[0usize..pilot], &read[0usize..pilot], true, &mut x);
+            if estimate != 0 {
+                found[b * TRIALS + counts[b]] = estimate;
+                counts[b] += 1;
+            }
+        }
+    }
+    for b in 0usize..3 {
+        let from = b * TRIALS;
+        let n = counts[b];
+        heap::sort(&mut found[from..from + n]);
+        let mut close = 0usize;
+        for i in 0usize..n {
+            let at = found[from + i];
+            if real::ge(at, real::frac(length, 2)) && real::le(at, real::f(2 * length)) { close += 1; }
+        }
+        print_uint(length as u64);
+        score::field(if b == 0 { 64 } else if b == 1 { 256 } else { 512 }, 0);
+        score::field(if b == 0 { 16 } else if b == 1 { 64 } else { 128 }, 0);
+        score::field(TRIALS as u64, 0);
+        score::field(n as u64, 0);
+        if n > 0 { score::field(recorded::fixed(middle(&found[from..from + n]), 3), 3); } else { print_str(","); }
+        score::field(recorded::fixed(real::frac(100 * close, TRIALS), 2), 2);
+        print_str("\n");
+    }
+}
+
+fn same(word: &[u8], expected: &[u8]) -> bool {
+    if word.len() != expected.len() { return false; }
+    for i in 0usize..word.len() { if word[i] != expected[i] { return false; } }
+    true
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: lengths plain|uniform|sparse|paired [4|32|256|1024]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut word = [0u8; 16];
+    let mut more = [0u8; 16];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut word);
+    let k = os_arg(2, &mut more);
+    if n <= 0 || (k != -2 && k <= 0) || os_arg(3, &mut extra) != -2 { return usage(); }
+    let used = n as usize;
+    let mut design = 9usize;
+    if same(&word[0usize..used], b"plain") { design = prefix::UNIFORM; }
+    else if same(&word[0usize..used], b"uniform") { design = prefix::LAGGED; }
+    else if same(&word[0usize..used], b"sparse") { design = prefix::SPARSE; }
+    else if same(&word[0usize..used], b"paired") { design = prefix::PAIRED; }
+    if design == 9 { return usage(); }
+    let mut only = 0usize;
+    if k > 0 {
+        let size = k as usize;
+        if same(&more[0usize..size], b"4") { only = 4; }
+        else if same(&more[0usize..size], b"32") { only = 32; }
+        else if same(&more[0usize..size], b"256") { only = 256; }
+        else if same(&more[0usize..size], b"1024") { only = 1024; }
+        else { return usage(); }
+    }
+    print_str("true_rows,budget,pilot_reads,trials,estimated,median_rows,within_factor_two_pct\n");
+    let mut m = prefix::memo();
+    let lengths = [4usize, 32, 256, 1024];
+    for i in 0usize..4 { if only == 0 || only == lengths[i] { compare(&mut m, design, lengths[i]); } }
+    0
+}

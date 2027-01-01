@@ -4,7 +4,7 @@ Run `sh formal/native/reconciliation/operand_inventory/test.sh` with a
 matching Kamotsu, `jq` and `shasum`, or supply an existing checker binary
 as its only argument.
 
-The [packet reader](../operand_proofs.py) supplies the inputs for two stages.
+The [packet reader](../operand_proofs.sh) supplies the inputs for two stages.
 For [SME dimensions](../execution-dimensions.md), `:dimension` checks one
 Sail decoder, its typed signature, ordered fields and calls, C control
 operations and parent shape indices. It emits one row only after checking

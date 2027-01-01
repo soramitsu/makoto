@@ -1,0 +1,393 @@
+use learn_minimize_big_int::{abs, round};
+use learn_minimize_big_shared::{many, same};
+use ml_vec::{product, row_fits};
+
+pub fn below(p: &Plane, x: &[BigInt]) -> BigInt {
+    let mut sum: BigInt = p.value;
+    for j in 0..x.len()
+        invariant j == 0 ==> sum == p.value
+    {
+        if j < p.slope.len() && j < p.at.len() {
+            sum = sum + p.slope[j] * (x[j] - p.at[j]);
+        }
+    }
+    sum
+}
+
+/// The sign of the direction from the best corner into the box.
+fn inward(first: &Plane, j: usize) -> BigInt {
+    if j < first.slope.len() && first.slope[j] < 0 { -1 } else { 1 }
+}
+
+fn part(p: &Plane, j: usize) -> BigInt {
+    if j < p.slope.len() { p.slope[j] } else { 0 }
+}
+
+/// Where the first plane is lowest in the box.
+fn corner(first: &Plane, limits: &[Interval], x: &mut [BigInt])
+    requires x.len() == limits.len()
+    ensures x.len() == old(x).len()
+{
+    for j in 0..limits.len()
+        invariant x.len() == limits.len() && x.len() == old(x).len()
+    {
+        x[j] = if inward(&first, j) > 0 { limits[j].lo } else { limits[j].hi };
+    }
+}
+
+/// The row that keeps distance `j` within the width of the box.
+fn side(row: &mut [BigInt], j: usize, width: BigInt)
+    requires row.len() >= 2 && j < row.len()
+    ensures row.len() == old(row).len()
+{
+    row[j] = -1;
+    row[row.len() - 1] = width;
+}
+
+/// The row that keeps the first plane above plane `p`, which is lower by `rest` at the corner.
+fn above(row: &mut [BigInt], costs: &[BigInt], p: &Plane, first: &Plane, rest: BigInt)
+    requires row.len() == costs.len() && row.len() >= 2
+    ensures row.len() == old(row).len()
+{
+    let d: usize = row.len() - 2;
+    for j in 0..d
+        invariant row.len() == old(row).len()
+    {
+        row[j] = costs[j] - part(&p, j) * inward(&first, j);
+    }
+    row[d] = 1;
+    row[d + 1] = rest;
+}
+
+/// The tableau. Columns: `d` distances from the best corner, the slack of the first plane, the
+/// constant. Rows hold basic variables. Entries share a denominator, which starts at one.
+fn fill(
+    planes: &[Plane],
+    limits: &[Interval],
+    x: &[BigInt],
+    costs: &mut [BigInt],
+    a: &mut [BigInt],
+    n: usize,
+    w: usize,
+)
+    requires planes.len() >= 1 && costs.len() == w && a.len() == n * w
+    requires w == limits.len() + 2 && n == limits.len() + planes.len() - 1
+    ensures costs.len() == old(costs).len() && a.len() == old(a).len()
+{
+    let d: usize = limits.len();
+    let base: BigInt = below(&planes[0], &x);
+    for j in 0..d
+        invariant costs.len() == w && costs.len() == old(costs).len()
+    {
+        costs[j] = abs(part(&planes[0], j));
+    }
+    costs[d] = 1;
+    costs[d + 1] = base;
+    for j in 0..d
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        proof {
+            row_fits(j as int, n as int, w as int);
+        }
+        side(&mut a[j * w..j * w + w], j, limits[j].hi - limits[j].lo);
+    }
+    for k in 1..planes.len()
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        let i: usize = d + k - 1;
+        proof {
+            row_fits(i as int, n as int, w as int);
+        }
+        above(
+            &mut a[i * w..i * w + w],
+            &costs,
+            &planes[k],
+            &planes[0],
+            base - below(&planes[k], &x),
+        );
+    }
+}
+
+/// The row of the most violated constraint.
+fn violated(a: &[BigInt], n: usize, w: usize) -> usize
+    requires a.len() == n * w && n >= 1 && w >= 2
+    ensures result < n
+{
+    let mut r: usize = 0;
+    let mut low: BigInt = a[0 * w + (w - 1)];
+    for i in 0..n
+        invariant r < n
+    {
+        let x: BigInt = a[i * w + (w - 1)];
+        if x < low {
+            low = x;
+            r = i;
+        }
+    }
+    r
+}
+
+/// The entering column, which keeps every cost nonnegative.
+fn entering(costs: &[BigInt], row: &[BigInt], free: &[usize]) -> Option<usize>
+    requires costs.len() == row.len() && row.len() == free.len() + 1
+    ensures match result {
+        Some(s) => s < free.len(),
+        None => true,
+    }
+{
+    let mut s: Option<usize> = None;
+    for b in 0..free.len()
+        invariant match s {
+            Some(a) => a < free.len(),
+            None => true,
+        }
+    {
+        if row[b] > 0 {
+            let better: bool = match s {
+                Some(a) => {
+                    let x: BigInt = costs[a] * row[b];
+                    let y: BigInt = costs[b] * row[a];
+                    y < x || (y == x && free[b] < free[a])
+                }
+                None => true,
+            };
+            if better {
+                s = Some(b);
+            }
+        }
+    }
+    s
+}
+
+fn update(row: &mut [BigInt], pivot: &[BigInt], s: usize, den: BigInt)
+    requires row.len() == pivot.len() && s < row.len() && den != 0
+    ensures row.len() == old(row).len()
+{
+    let f: BigInt = row[s];
+    let p: BigInt = pivot[s];
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        if j != s {
+            row[j] = (row[j] * p - f * pivot[j]) / den;
+        }
+    }
+}
+
+fn update_all(
+    a: &mut [BigInt],
+    n: usize,
+    w: usize,
+    r: usize,
+    pivot: &[BigInt],
+    s: usize,
+    den: BigInt,
+)
+    requires a.len() == n * w && pivot.len() == w && s < w && den != 0
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        if i != r {
+            proof {
+                row_fits(i as int, n as int, w as int);
+            }
+            update(&mut a[i * w..i * w + w], &pivot, s, den);
+        }
+    }
+}
+
+/// The row of the constraint that left, solved for the entering variable.
+fn turn(row: &mut [BigInt], pivot: &[BigInt], s: usize, den: BigInt)
+    requires row.len() == pivot.len()
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        row[j] = if j == s { den } else { -pivot[j] };
+    }
+}
+
+fn copy(from: &[BigInt], to: &mut [BigInt])
+    requires from.len() == to.len()
+    ensures to.len() == old(to).len()
+{
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        to[j] = from[j];
+    }
+}
+
+/// Exchange the variable of row `r` with the free one of column `s`, whose entry is positive.
+/// Returns the next denominator.
+fn step(
+    a: &mut [BigInt],
+    n: usize,
+    w: usize,
+    costs: &mut [BigInt],
+    pivot: &mut [BigInt],
+    r: usize,
+    s: usize,
+    den: BigInt,
+) -> BigInt
+    requires a.len() == n * w && costs.len() == w && pivot.len() == w && r < n && s < w
+    requires den != 0
+    ensures a.len() == old(a).len() && costs.len() == old(costs).len()
+    ensures pivot.len() == old(pivot).len()
+{
+    proof {
+        row_fits(r as int, n as int, w as int);
+    }
+    copy(&a[r * w..r * w + w], &mut pivot);
+    update_all(&mut a, n, w, r, &pivot, s, den);
+    update(&mut costs, &pivot, s, den);
+    turn(&mut a[r * w..r * w + w], &pivot, s, den);
+    pivot[s]
+}
+
+fn row_entry(
+    a: &[BigInt],
+    n: usize,
+    w: usize,
+    costs: &[BigInt],
+    free: &[usize],
+    r: usize,
+) -> Option<usize>
+    requires a.len() == n * w && costs.len() == w && w == free.len() + 1 && r < n
+    ensures match result {
+        Some(s) => s < free.len(),
+        None => true,
+    }
+{
+    proof {
+        row_fits(r as int, n as int, w as int);
+    }
+    entering(&costs, &a[r * w..r * w + w], &free)
+}
+
+/// Pivot until no constraint is violated. Returns the last denominator, or nothing.
+fn solve(
+    a: &mut [BigInt],
+    n: usize,
+    w: usize,
+    costs: &mut [BigInt],
+    pivot: &mut [BigInt],
+    basic: &mut [usize],
+    free: &mut [usize],
+) -> Option<BigInt>
+    requires a.len() == n * w && costs.len() == w && pivot.len() == w && basic.len() == n
+    requires w == free.len() + 1 && n >= 1 && w >= 2
+    ensures a.len() == old(a).len() && costs.len() == old(costs).len()
+    ensures basic.len() == old(basic).len()
+{
+    let mut den: BigInt = 1;
+    for _ in 0..64u64
+        invariant a.len() == n * w && costs.len() == w && pivot.len() == w && basic.len() == n
+        invariant w == free.len() + 1
+        invariant a.len() == old(a).len() && costs.len() == old(costs).len()
+        invariant basic.len() == old(basic).len()
+        invariant den != 0
+    {
+        for _ in 0..free.len()
+            invariant a.len() == n * w && costs.len() == w && pivot.len() == w && basic.len() == n
+            invariant w == free.len() + 1
+            invariant a.len() == old(a).len() && costs.len() == old(costs).len()
+            invariant basic.len() == old(basic).len()
+            invariant den != 0
+        {
+            let r: usize = violated(&a, n, w);
+            if a[r * w + (w - 1)] >= 0 {
+                return Some(den);
+            }
+            let s: usize = row_entry(&a, n, w, &costs, &free, r)?;
+            let p: BigInt = step(&mut a, n, w, &mut costs, &mut pivot, r, s, den);
+            if p == 0 {
+                return None;
+            }
+            den = p;
+            let name: usize = basic[r];
+            basic[r] = free[s];
+            free[s] = name;
+        }
+    }
+    None
+}
+
+/// Add the distance of every basic coordinate to the corner.
+fn place(
+    a: &[BigInt],
+    n: usize,
+    w: usize,
+    basic: &[usize],
+    den: BigInt,
+    first: &Plane,
+    x: &mut [BigInt],
+)
+    requires a.len() == n * w && basic.len() == n && w >= 2
+    ensures x.len() == old(x).len()
+{
+    for i in 0..n
+        invariant x.len() == old(x).len()
+    {
+        let j: usize = basic[i];
+        if j < x.len() {
+            x[j] = x[j] + round(a[i * w + (w - 1)], den) * inward(&first, j);
+        }
+    }
+}
+
+fn number(s: &mut [usize], from: usize)
+    requires from + s.len() <= usize::MAX
+    ensures s.len() == old(s).len()
+{
+    for i in 0..s.len()
+        invariant s.len() == old(s).len()
+    {
+        s[i] = from + i;
+    }
+}
+
+pub fn lowest(planes: &[Plane], limits: &[Interval]) -> Result<Option<Lowest>, Halt> {
+    let d: usize = limits.len();
+    if planes.len() == 0 || planes.len() > 0xffffff || d == 0 || d > 0xffffff {
+        return Ok(None);
+    }
+    let w: usize = d + 2;
+    let n: usize = d + planes.len() - 1;
+    let size: usize = match product(n, w) {
+        Some(m) => m,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut x = many(d, 0BigInt)?;
+    let mut costs = many(w, 0BigInt)?;
+    let mut pivot = many(w, 0BigInt)?;
+    let mut a = many(size, 0BigInt)?;
+    // Variables 0..d are distances, d is the slack of the first plane, and one for each side of
+    // the box and each other plane follows.
+    let mut free = many(d + 1, 0usize)?;
+    let mut basic = many(n, 0usize)?;
+    number(&mut free, 0);
+    number(&mut basic, d + 1);
+    corner(&planes[0], &limits, &mut x);
+    fill(&planes, &limits, &x, &mut costs, &mut a, n, w);
+    let done: Option<BigInt> = solve(&mut a, n, w, &mut costs, &mut pivot, &mut basic, &mut free);
+    let den: BigInt = match done {
+        Some(q) => q,
+        None => {
+            return Ok(None);
+        }
+    };
+    place(&a, n, w, &basic, den, &planes[0], &mut x);
+    // The denominator is positive and the bound rounds up.
+    let bound: BigInt = costs[d + 1];
+    if den == 0 {
+        return Ok(None);
+    }
+    let up: BigInt = if bound % den > 0 { bound / den + 1 } else { bound / den };
+    Ok(Some(Lowest { x: x, bound: up }))
+}

@@ -1,0 +1,263 @@
+// Whole-number coordinates made from one or two inputs. A cut compares one
+// coordinate with a threshold, and a tree combines several cuts.
+//
+// A pool is a list of rows. Each row holds one shifted value per input, and
+// `at` is the position of its first value.
+use report::output;
+
+pub const NONE: usize = 18446744073709551615;
+
+// a * x[i] + b * x[j], the size of that sum, or the larger of its terms.
+pub const PLAIN: usize = 0;
+pub const FOLDED: usize = 1;
+pub const LARGER: usize = 2;
+
+#[derive(Copy)]
+pub struct Form { pub kind: usize, pub i: usize, pub a: i64, pub j: usize, pub b: i64 }
+
+pub fn size(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+pub fn value(form: &Form, x: &[u64], at: usize) -> i64 {
+    let u = form.a * output(x[at + form.i]);
+    let v = form.b * output(x[at + form.j]);
+    if form.kind == PLAIN { u + v } else if form.kind == FOLDED { size(u + v) } else if u > v { u } else { v }
+}
+
+fn add(out: &mut Vec<Form>, form: Form) uses alloc {
+    assert vec_try_reserve(&mut out, 1);
+    vec_push(&mut out, form);
+}
+
+// Every simple coordinate. Simpler ones come first, which settles equal
+// training losses. Many inputs get fewer weights, to bound the count.
+pub fn simple(features: usize, out: &mut Vec<Form>) uses alloc {
+    let largest = if features <= 4 { 3usize } else if features <= 8 { 2 } else { 1 };
+    for kind in 0usize..2 {
+        for i in 0usize..features { add(&mut out, Form { kind: kind, i: i, a: 1, j: i, b: 0 }); }
+        for degree in 2usize..2 * largest + 1 {
+            for a in 1usize..largest + 1 {
+                if a < degree && degree - a <= largest && (2 * a != degree || a == 1) {
+                    let u = a as i64;
+                    let v = (degree - a) as i64;
+                    for i in 0usize..features {
+                        for j in i + 1..features {
+                            add(&mut out, Form { kind: kind, i: i, a: u, j: j, b: v });
+                            add(&mut out, Form { kind: kind, i: i, a: u, j: j, b: -v });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..features {
+        for j in i + 1..features {
+            add(&mut out, Form { kind: LARGER, i: i, a: 1, j: j, b: 1 });
+            add(&mut out, Form { kind: LARGER, i: i, a: -1, j: j, b: -1 });
+        }
+    }
+}
+
+fn floor(a: i64, b: i64) -> i64 { if a < 0 { -((b - 1 - a) / b) } else { a / b } }
+
+fn coprime(a: i64, b: i64) -> bool {
+    let mut x = size(a);
+    let mut y = size(b);
+    while y != 0 {
+        let rest = x % y;
+        x = y;
+        y = rest;
+    }
+    x == 1
+}
+
+// The empty gap between two groups of rows along one coordinate. `first`
+// belongs to the low group and `second` to the high one.
+#[derive(Copy)]
+pub struct Gap { pub form: Form, pub first: i64, pub second: i64, pub found: bool }
+
+pub fn between(form: Form, low: &[u64], high: &[u64]) -> Gap {
+    let mut l0 = i64::MAX;
+    let mut l1 = i64::MIN;
+    let mut h0 = i64::MAX;
+    let mut h1 = i64::MIN;
+    for i in 0usize..low.len() / 2 {
+        let z = value(&form, &low, 2 * i);
+        if z < l0 { l0 = z; }
+        if z > l1 { l1 = z; }
+    }
+    for i in 0usize..high.len() / 2 {
+        let z = value(&form, &high, 2 * i);
+        if z < h0 { h0 = z; }
+        if z > h1 { h1 = z; }
+    }
+    if l1 < h0 { return Gap { form: form, first: l1, second: h0, found: true }; }
+    Gap { form: form, first: l0, second: h1, found: h1 < l0 }
+}
+
+fn keep(form: Form, low: &[u64], high: &[u64], out: &mut Vec<Gap>) uses alloc {
+    let gap = between(form, &low, &high);
+    if gap.found {
+        assert vec_try_reserve(&mut out, 1);
+        vec_push(&mut out, gap);
+    }
+}
+
+// Every direction that separates two groups of rows of two inputs with one
+// cut. For a plain direction the second weight lies in one interval for
+// each first weight. Folded ones come from a smaller box, since a line need
+// not separate their groups.
+pub fn separators(low: &[u64], high: &[u64], out: &mut Vec<Gap>) uses alloc {
+    for i in 0usize..129 {
+        let a = (i as i64) - 64;
+        let mut lower = -64i64;
+        let mut upper = 64i64;
+        for j in 0usize..high.len() / 2 {
+            if lower > upper { break; }
+            let x = output(high[2 * j]);
+            let y = output(high[2 * j + 1]);
+            for k in 0usize..low.len() / 2 {
+                let dx = x - output(low[2 * k]);
+                let dy = y - output(low[2 * k + 1]);
+                if dy > 0 {
+                    let least = floor(-a * dx, dy) + 1;
+                    if least > lower { lower = least; }
+                } else if dy < 0 {
+                    let most = floor(a * dx - 1, -dy);
+                    if most < upper { upper = most; }
+                } else if a * dx <= 0 { lower = 65; }
+            }
+        }
+        let mut b = lower;
+        while b <= upper {
+            if coprime(a, b) { keep(Form { kind: PLAIN, i: 0, a: a, j: 1, b: b }, &low, &high, &mut out); }
+            b += 1;
+        }
+    }
+    for i in 0usize..17 {
+        for j in 0usize..33 {
+            let a = i as i64;
+            let b = (j as i64) - 16;
+            if (a > 0 || b > 0) && coprime(a, b) {
+                keep(Form { kind: FOLDED, i: 0, a: a, j: 1, b: b }, &low, &high, &mut out);
+            }
+        }
+    }
+}
+
+// The separator that a fit may use. It prefers a line to a folded line,
+// then small weights.
+pub fn simplest(low: &[u64], high: &[u64]) -> Gap uses alloc {
+    let mut gaps: Vec<Gap> = vec_new();
+    separators(&low, &high, &mut gaps);
+    let none = Form { kind: PLAIN, i: 0, a: 0, j: 1, b: 0 };
+    let mut pick = Gap { form: none, first: 0, second: 0, found: false };
+    let mut best = i64::MAX;
+    for k in 0usize..gaps.len() {
+        let gap = gaps[k];
+        let form = gap.form;
+        // Weights stay within 64, so one number orders the whole key.
+        let mut key = (size(form.a) + size(form.b)) * 65536 + (form.a + 64) * 256 + form.b + 64;
+        if form.kind == FOLDED { key += 16777216; }
+        if key < best { best = key; pick = gap; }
+    }
+    pick
+}
+
+fn table(values: &[i64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, values.len());
+    for i in 0usize..values.len() { vec_push(&mut out, report::encoded(values[i])); }
+    out
+}
+
+// Compare every direction with the definition: it is primitive and puts
+// each high row above each low one.
+#[test]
+fn separators_match_brute_force_on_signed_rows() uses alloc {
+    let low_values = [-9i64, 1, 4, 6, -2, -2];
+    let low = table(&low_values);
+    let high_values = [9i64, -4, 2, -1, 5, 2];
+    let high = table(&high_values);
+    let mut found: Vec<Gap> = vec_new();
+    separators(&low, &high, &mut found);
+    let mut next = 0usize;
+    for i in 0usize..129 {
+        for j in 0usize..129 {
+            let a = (i as i64) - 64;
+            let b = (j as i64) - 64;
+            let mut holds = a != 0 || b != 0;
+            for k in 2usize..65 {
+                let divisor = k as i64;
+                if a % divisor == 0 && b % divisor == 0 { holds = false; }
+            }
+            for p in 0usize..3 {
+                for q in 0usize..3 {
+                    let dx = output(high[2 * p]) - output(low[2 * q]);
+                    let dy = output(high[2 * p + 1]) - output(low[2 * q + 1]);
+                    if a * dx + b * dy <= 0 { holds = false; }
+                }
+            }
+            if holds {
+                let gap = found[next];
+                assert gap.form.kind == PLAIN && gap.form.a == a && gap.form.b == b && gap.first < gap.second;
+                next += 1;
+            }
+        }
+    }
+    assert next > 0;
+    for k in next..found.len() { assert found[k].form.kind == FOLDED; }
+}
+
+#[test]
+fn a_fold_may_hold_either_group_below() uses alloc {
+    let form = Form { kind: FOLDED, i: 0, a: 1, j: 1, b: 0 };
+    let outside_values = [-4i64, 0, 4, 0];
+    let outside = table(&outside_values);
+    let inside_values = [0i64, 0, 1, 0];
+    let inside = table(&inside_values);
+    let gap = between(form, &outside, &inside);
+    assert gap.found && gap.first == 4 && gap.second == 1;
+    let back = between(form, &inside, &outside);
+    assert back.found && back.first == 1 && back.second == 4;
+    let mixed_values = [0i64, 0, 5, 0];
+    let mixed = table(&mixed_values);
+    let overlap = between(form, &mixed, &outside);
+    assert !overlap.found;
+}
+
+#[test]
+fn a_line_is_preferred_to_a_fold_and_then_small_weights() uses alloc {
+    let origin_values = [0i64, 0];
+    let origin = table(&origin_values);
+    // The size of the first input alone would do, with smaller weights.
+    let around_values = [3i64, 0, -3, 1];
+    let around = table(&around_values);
+    let line = simplest(&origin, &around);
+    assert line.found && line.first == 0 && line.second == 1;
+    assert line.form.kind == PLAIN && line.form.a == 1 && line.form.b == 4;
+    let corner_values = [1i64, 1];
+    let corner = table(&corner_values);
+    let tied = simplest(&origin, &corner);
+    assert tied.found && tied.form.kind == PLAIN && tied.form.a == 0 && tied.form.b == 1;
+    let sides_values = [3i64, 0, -3, 0];
+    let sides = table(&sides_values);
+    let fold = simplest(&origin, &sides);
+    assert fold.found && fold.form.kind == FOLDED && fold.form.a == 1 && fold.form.b == 0 && fold.second == 3;
+}
+
+#[test]
+fn simple_coordinates_are_different_and_bounded_in_number() uses alloc {
+    let counts = [2usize, 34, 96, 188, 150, 222, 308, 408, 234, 290, 352, 420, 494, 574, 660, 752];
+    for features in 1usize..17 {
+        let mut all: Vec<Form> = vec_new();
+        simple(features, &mut all);
+        assert all.len() == counts[features - 1];
+        for i in 0usize..all.len() {
+            for j in 0usize..i {
+                let u = all[i];
+                let v = all[j];
+                assert u.kind != v.kind || u.i != v.i || u.j != v.j || u.a != v.a || u.b != v.b;
+            }
+        }
+    }
+}

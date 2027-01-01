@@ -1,0 +1,80 @@
+// The one computation of each distance. Everything else in this package gets its numbers here.
+//
+// Points are stored in panels of eight. The panel of a point holds coordinate `j` of its eight
+// points at `8 * j`, so eight distances are computed together with the processor's vector
+// instructions. Lane `b` of a panel is the point at position `b` in it.
+//
+// A distance comes in two steps. `seek` computes one number for each point of a panel from
+// the magnitudes `|x[j] - q[j]|`, and `settle` turns such a total into the distance:
+//
+//   Root     the sum of the squares        its square root
+//   Half     the sum of the squares        half of it, at most 2
+//   Sum      the sum of the magnitudes     the total
+//   Largest  the largest magnitude         the total
+//   Power    the Minkowski distance        the total
+//
+// The first three sums run over blocks of eight coordinates. A block is added from the left,
+// starting at 0, and the sum of the block is added to the total. The coordinates after the last
+// whole block are added to the total one by one.
+//
+// Order. For every rule but `Power`, the distance is a nondecreasing function of each magnitude
+// *as computed*, not only in real arithmetic: rounded subtraction, multiplication, addition and
+// square root never reverse an order. The search structures depend on this, and `settle` keeps
+// it where it has to scale (see `extreme` in the body).
+
+/// How the coordinates of two points give their distance.
+#[derive(Copy)]
+pub enum Rule {
+    Root,
+    Half,
+    Sum,
+    Largest,
+    Power,
+}
+
+/// A rule with the numbers it needs for points of a fixed number of coordinates.
+#[derive(Copy)]
+pub struct Measure {
+    pub rule: Rule,
+    /// The exponent `p` of `Power`, and 1 / p. Other rules do not read them.
+    pub p: f64,
+    pub inverse: f64,
+    /// `dims^(1/p - 1)`. The sum of the magnitudes times this is at most the distance.
+    pub spread: f64,
+    /// `(dims + 256) 2^-50`, more than eight times the largest relative error of a distance.
+    /// Bounds that are not exact in the sense above are lowered by this part of themselves.
+    pub slack: f64,
+}
+
+pub fn measure(rule: Rule, p: f64, dims: usize) -> Measure;
+
+/// The first of the panels `from` to `to` that has a total of at most `limit` for the query `q`,
+/// or `to` when there is none. `total` receives the totals of the eight points of that panel.
+/// `data` holds `panels` panels of `size` numbers.
+pub fn seek(
+    m: Measure,
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    limit: f64,
+    total: &mut [f64],
+) -> usize
+    requires data.len() == panels * size && size == 8 * q.len()
+    requires from <= to && to <= panels && total.len() == 8
+    ensures from <= result && result <= to
+    ensures total.len() == old(total).len();
+
+/// The distance between `q` and the point in `lane`, whose total is `total`.
+pub fn settle(m: Measure, total: f64, panel: &[f64], lane: usize, q: &[f64]) -> f64
+    requires panel.len() == 8 * q.len() && lane < 8;
+
+/// `x` less the slack of `m`, and less a few units where numbers are subnormal. 0 when `x` is
+/// not finite, because an overflow says little about what it is a bound for.
+pub fn lowered(m: Measure, x: f64) -> f64;
+
+/// A limit on totals for a limit `d` on distances: a point whose total is above `reach(m, d)`
+/// has a distance above `d`. The converse need not hold, so compare the distance as well.
+pub fn reach(m: Measure, d: f64) -> f64;

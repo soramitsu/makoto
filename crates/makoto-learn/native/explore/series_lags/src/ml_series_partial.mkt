@@ -1,0 +1,106 @@
+use ml_real::{NAN, is_finite};
+use ml_stats_autocorrelation::autocorrelation_present;
+use ml_stats_sums::{ZERO, collect, difference, plain, settled};
+use ml_sum::{Pair, pair_div, pair_mul};
+use ml_vec::{filled, push};
+
+fn sound(r: &[f64]) -> bool {
+    if r.len() == 0 || r[0] != 1.0 {
+        return false;
+    }
+    let mut good = true;
+    for i in 0..r.len() {
+        good = good && is_finite(r[i]);
+    }
+    good
+}
+
+fn pair_at(high: &[f64], low: &[f64], j: usize) -> Pair {
+    if j < high.len() && j < low.len() { Pair { hi: high[j], lo: low[j] } } else { ZERO }
+}
+
+/// `r[k]` less what the weights of the first `k - 1` lags explain.
+fn unexplained(r: &[f64], high: &[f64], low: &[f64], k: usize) -> Pair {
+    let mut s = ZERO;
+    if k < r.len() && k > 0 {
+        s = plain(r[k]);
+        for j in 0..k - 1 {
+            let p = pair_mul(pair_at(&high, &low, j), plain(r[k - 1 - j]));
+            collect(&mut s, Pair { hi: -p.hi, lo: -p.lo });
+        }
+    }
+    settled(s)
+}
+
+/// Take a new weight `w` for the lag `k` into account in the `k - 1` earlier ones, two by two from
+/// both ends.
+fn renew(high: &mut [f64], low: &mut [f64], k: usize, w: Pair)
+    ensures high.len() == old(high).len()
+    ensures low.len() == old(low).len()
+{
+    let n = high.len();
+    if k == 0 || k > n || low.len() != n {
+        return;
+    }
+    let last = k - 1;
+    for j in 0..last / 2 + last % 2
+        invariant high.len() == old(high).len()
+        invariant low.len() == old(low).len()
+    {
+        let i = last - 1 - j;
+        let a = Pair { hi: high[j], lo: low[j] };
+        let b = Pair { hi: high[i], lo: low[i] };
+        let c = difference(a, pair_mul(w, b));
+        let d = difference(b, pair_mul(w, a));
+        high[j] = c.hi;
+        low[j] = c.lo;
+        high[i] = d.hi;
+        low[i] = d.lo;
+    }
+    high[last] = w.hi;
+    low[last] = w.lo;
+}
+
+/// Fill `values` and the weights, and return the share of the variance that is left.
+fn recur(r: &[f64], values: &mut [f64], high: &mut [f64], low: &mut [f64]) -> f64
+    ensures values.len() == old(values).len()
+    ensures high.len() == old(high).len()
+{
+    let mut left = plain(1.0);
+    for k in 0..values.len()
+        invariant values.len() == old(values).len()
+        invariant high.len() == old(high).len()
+    {
+        if k == 0 {
+            values[k] = 1.0;
+        } else {
+            if !(left.hi > 0.0) {
+                return NAN;
+            }
+            let w = pair_div(unexplained(&r, &high, &low, k), left);
+            values[k] = w.hi + 0.0;
+            renew(&mut high, &mut low, k, w);
+            left = difference(left, pair_mul(left, pair_mul(w, w)));
+        }
+    }
+    if left.hi > 0.0 { left.hi } else { NAN }
+}
+
+pub fn partial_from(r: &[f64]) -> Result<Partial, Error> {
+    if !sound(&r) {
+        return Err(Error::Domain);
+    }
+    let mut values = filled(r.len(), NAN)?;
+    let mut high = filled(r.len() -% 1, 0.0)?;
+    let mut low = filled(r.len() -% 1, 0.0)?;
+    let left = recur(&r, &mut values, &mut high, &mut low);
+    if left != left {
+        high = filled(r.len() -% 1, NAN)?;
+    }
+    Ok(Partial { values: values, weights: high, left: left })
+}
+
+pub fn partial_autocorrelation(xs: &[f64], lags: usize) -> Result<Partial, Error> {
+    let a = autocorrelation_present(&xs, lags)?;
+    partial_from(&a.values)
+}

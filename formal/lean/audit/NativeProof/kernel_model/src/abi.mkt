@@ -38,7 +38,8 @@ fn modes(k: u8) -> Option<Vec<u8>> uses alloc {
 
 pub fn arguments(d: &[u8], fn_pos: usize) -> Option<Vec<u8>> {
     let name = string(&d,field(&d,field(&d,fn_pos,b"name"),b"name"))?;
-    let args = modes(code(&name)?)?;
+    let k = code(&name)?;
+    let args = modes(k)?;
     if args.len() < 2 { return None; }
     Some(args)
 }
@@ -70,7 +71,9 @@ fn mode(d: &[u8], p: usize, want: u8) -> Option<Vec<u8>> uses alloc {
     None
 }
 
-fn target(d: &[u8], f: usize, i: usize, k: u8, name: Vec<u8>) -> Option<Target> uses alloc {
+pub fn describe(d: &[u8], f: usize) -> Option<Signature> {
+    let name = string(&d,field(&d,field(&d,f,b"name"),b"name"))?;
+    let k = code(&name)?;
     if !is_value(&d,field(&d,f,b"intrinsic"),b"null") || !is_value(&d,field(&d,f,b"effects"),b"[]")
         || !is_value(&d,field(&d,f,b"ret"),b"\"Bool\"") { return None; }
     let args = modes(k)?;
@@ -96,8 +99,13 @@ fn target(d: &[u8], f: usize, i: usize, k: u8, name: Vec<u8>) -> Option<Target> 
     }
     put(&mut locals,b"]");
     put(&mut signature,b"]");
-    Some(Target { name:name, index:i, code:k, slots:slots.len(), locals:finish(locals)?,
-        params:finish(signature)?, expected:expected(k)? })
+    let saved = finish(locals)?;
+    let params_text = finish(signature)?;
+    let want = expected(k)?;
+    let detail = Signature { name:name, slots:slots.len(), locals:saved,
+        params:params_text, expected:want };
+    if detail.name.len() == 0 { return None; }
+    Some(detail)
 }
 
 pub fn targets(d: &[u8], functions: &[usize]) -> Option<Vec<Target>> {
@@ -114,10 +122,12 @@ pub fn targets(d: &[u8], functions: &[usize]) -> Option<Vec<Target>> {
                     for j in 0usize..out.len() {
                         if j >= out.len() || out[j].code == k { return None; }
                     }
-                    let entry = target(&d,f,i,k,name)?;
+                    // Validate before admitting a target. Keep the list scalar and
+                    // regenerate its owned text only while emitting each declaration.
+                    let entry = describe(&d,f)?;
                     let room = vec_try_reserve(&mut out,1);
                     if !room { return None; }
-                    vec_push(&mut out,entry);
+                    vec_push(&mut out,Target { index:i, code:k, slots:entry.slots });
                 },
                 None => {},
             }

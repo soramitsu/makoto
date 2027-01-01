@@ -1,0 +1,144 @@
+// The caller supplies each input in its target mode, including any
+// parentheses, casts and Boolean-to-integer conversions.
+use cert_text::List;
+use models::Node;
+use models::Term;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn magnitude(out: &mut Writer, value: BigInt) -> Option<()> uses alloc {
+    let mut rest = domain::abs(value);
+    if rest <= (u128::MAX as BigInt) {
+        std::byte_writer::number128(&mut out,rest as u128);
+        return Some(());
+    }
+    // Peel off blocks with a single-word divisor. Only the high block
+    // can drop its leading zeroes.
+    let base = 1000000000000000000BigInt;
+    let mut blocks: Vec<u64> = vec_new();
+    while rest >= base
+        decreases rest
+    {
+        if !vec_try_reserve(&mut blocks,1) { return None; }
+        let next = rest/base;
+        vec_push(&mut blocks,(rest-next*base) as u64);
+        rest = next;
+    }
+    std::byte_writer::number(&mut out,rest as u64);
+    for j in 0usize..blocks.len() {
+        let mut part = blocks[blocks.len()-1-j];
+        let mut digits = [0u8;18];
+        for i in 0usize..18 {
+            digits[17-i] = 48+(part%10) as u8;
+            part /= 10;
+        }
+        put(&mut out,&digits);
+    }
+    Some(())
+}
+
+// Print everything up to the factor. An unaccompanied constant needs
+// the suffix to give the expression its type.
+fn coefficient(out: &mut Writer, x: BigInt, first: bool, constant: bool,
+               suffix: &[u8]) -> Option<()> uses alloc {
+    if first {
+        if x < 0 { put(&mut out,b"-"); }
+    } else if x < 0 { put(&mut out,b" - "); }
+    else { put(&mut out,b" + "); }
+    if constant {
+        magnitude(&mut out,x)?;
+        if first { put(&mut out,&suffix); }
+    } else if x != 1 && x != -1 {
+        magnitude(&mut out,x)?;
+        put(&mut out,b" * ");
+    }
+    Some(())
+}
+
+pub fn literal(x: BigInt, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    coefficient(&mut out,x,true,true,&suffix)?;
+    finish(out)
+}
+
+// An empty factor denotes the constant one.
+pub fn sum(coeff: &[BigInt], factors: &List, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if coeff.len() != cert_text::entries(&factors) { return None; }
+    let mut out = writer();
+    let mut first = true;
+    for i in 0usize..coeff.len() {
+        if coeff[i] == 0 { continue; }
+        let factor = cert_text::entry(&factors,i);
+        coefficient(&mut out,coeff[i],first,factor.len() == 0,&suffix)?;
+        put(&mut out,&factor);
+        first = false;
+    }
+    if first { return literal(0,&suffix); }
+    finish(out)
+}
+
+// Stream each product straight into the expression. A power stores
+// sixteen exponents, with the first input in the low nibble.
+fn products(out: &mut Writer, node: &Node, terms: &[Term], inputs: &List) -> Option<()> uses alloc {
+    for i in node.start..node.end {
+        let term = terms[i];
+        if term.power == 0 || term.coefficient == 0 { return None; }
+        coefficient(&mut out,term.coefficient,i == node.start,false,b"")?;
+        let mut power = term.power;
+        let mut first = true;
+        for j in 0usize..16 {
+            if power == 0 { break; }
+            let exponent = (power & 15) as usize;
+            power >>= 4;
+            if exponent == 0 { continue; }
+            if j >= cert_text::entries(&inputs) { return None; }
+            if !node.leaf && (exponent != 1 || power != 0) { return None; }
+            let factor = cert_text::entry(&inputs,j);
+            if factor.len() == 0 { return None; }
+            for k in 0usize..exponent {
+                if !first { put(&mut out,b" * "); }
+                put(&mut out,&factor);
+                first = false;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn numerator(node: &Node, terms: &[Term], inputs: &List, suffix: &[u8])
+        -> Option<Vec<u8>> uses alloc {
+    if !node.leaf || node.start > node.end || node.end > terms.len() { return None; }
+    if node.start == node.end { return literal(node.constant,&suffix); }
+    let mut out = writer();
+    products(&mut out,&node,&terms,&inputs)?;
+    if node.constant != 0 { coefficient(&mut out,node.constant,false,true,&suffix)?; }
+    finish(out)
+}
+
+// A Boolean path selects the upper branch directly. The ordinary
+// strict inequality, including a signed Boolean weight, selects below.
+pub fn condition(node: &Node, terms: &[Term], inputs: &List, bool_paths: &List,
+                 reverse: &mut bool) -> Option<Vec<u8>> uses alloc {
+    reverse = false;
+    if node.leaf || node.start >= node.end || node.end > terms.len() { return None; }
+    let count = cert_text::entries(&bool_paths);
+    if count != 0 && count != cert_text::entries(&inputs) { return None; }
+    if node.end-node.start == 1 && node.limit == 1 && count != 0 {
+        let term = terms[node.start];
+        for i in 0usize..count {
+            if i < 16 && term.coefficient == 1 && term.power == (1u64 << ((4*i) as u32))
+                && cert_text::compare_entry(&bool_paths,i,b"") != 0 {
+                reverse = true;
+                let path = cert_text::entry(&bool_paths,i);
+                return Some(path);
+            }
+        }
+    }
+    let mut out = writer();
+    products(&mut out,&node,&terms,&inputs)?;
+    put(&mut out,b" < ");
+    coefficient(&mut out,node.limit,true,true,b"")?;
+    finish(out)
+}

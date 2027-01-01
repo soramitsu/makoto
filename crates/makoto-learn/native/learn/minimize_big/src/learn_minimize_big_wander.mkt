@@ -1,0 +1,277 @@
+use learn_minimize_big_envelope::Interval;
+use learn_minimize_big_int::{abs, ascending, bits, clamp, shl};
+use learn_minimize_big_joint::BLOCK;
+use learn_minimize_big_knots::Knot;
+use learn_minimize_big_line::Line;
+use learn_minimize_big_path::{Path, axis, limits, place};
+use learn_minimize_big_run::{PATIENCE, consult, input, probe, suggest, value};
+use learn_minimize_big_shared::{add, draw, lost};
+
+/// Leaps that a guide compares for each one it proposes.
+const CHOICES: u32 = 16;
+
+fn signed(up: bool, t: BigInt) -> BigInt {
+    if up { t } else { -t }
+}
+
+/// The bits of the most distant position.
+fn reach_of(k: &[Knot]) -> u64 {
+    let mut most: u64 = 0;
+    for i in 0..k.len() {
+        let b: u64 = bits(k[i].t);
+        if b > most {
+            most = b;
+        }
+    }
+    most
+}
+
+/// The six lowest wells in order, without repetitions of a neighbor.
+fn sorted(wells: &[Knot]) -> Result<Vec<Knot>, Halt>
+    uses alloc
+{
+    let mut keys: Vec<BigInt> = vec_new();
+    for i in 0..wells.len() {
+        add(&mut keys, wells[i].y)?;
+    }
+    let order = ascending(&keys)?;
+    let mut out: Vec<Knot> = vec_new();
+    for i in 0..order.len() {
+        if i < order.len() && order[i] < wells.len() {
+            let w: Knot = wells[order[i]];
+            let n: usize = out.len();
+            if n < 6 && (n == 0 || out[n - 1].t != w.t) {
+                add(&mut out, w)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The bits of the nearest position on one side whose value is not `low`, and 1 without one.
+fn level_width(k: &[Knot], low: BigInt, up: bool) -> u64 {
+    let mut least: Option<u64> = None;
+    for i in 0..k.len() {
+        if k[i].y != low && (k[i].t > 0) == up {
+            let b: u64 = bits(k[i].t);
+            let less: bool = match least {
+                Some(l) => b < l,
+                None => true,
+            };
+            if less {
+                least = Some(b);
+            }
+        }
+    }
+    match least {
+        Some(l) => l,
+        None => 1,
+    }
+}
+
+/// Position number `i` of a list, or 0 outside it.
+fn position(k: &[Knot], i: u64) -> BigInt {
+    let j: usize = i as usize;
+    if j < k.len() { k[j].t } else { 0 }
+}
+
+/// The remainder, or 0 for a zero divisor, which a line with a knot never gives.
+fn rest(a: u64, b: u64) -> u64 {
+    if b == 0 { 0 } else { a % b }
+}
+
+/// A distance between separate wells, or that of an earlier measurement. Separate wells tend to
+/// repeat at similar distances. Otherwise borrow a scale from the measurements that led here.
+fn scale(state: &mut u64, line: &Line) -> BigInt {
+    let n: usize = line.wells.len();
+    let mut paired: bool = false;
+    if n > 1 {
+        let w: u64 = draw(&mut state);
+        paired = w % 2 == 0;
+    }
+    if paired {
+        let a: u64 = draw(&mut state);
+        let b: u64 = draw(&mut state);
+        return position(&line.wells, rest(a, n as u64)) - position(&line.wells, rest(b, n as u64));
+    }
+    let i: u64 = draw(&mut state);
+    position(&line.knots, rest(i, line.knots.len() as u64))
+}
+
+/// A distance to explore from the origin of a line.
+fn leap(state: &mut u64, line: &mut Line, round: usize) -> Result<BigInt, Halt>
+    uses alloc
+{
+    let first: u64 = draw(&mut state);
+    let up: bool = first % 2 == 0;
+    // Every eighth leap doubles the explored distance.
+    let far: u64 = reach_of(&line.knots);
+    if round % 8 == 7 {
+        return Ok(signed(up, shl(1, far +% 1)));
+    }
+    line.wells = sorted(&line.wells)?;
+    let from: BigInt = scale(&mut state, &line);
+    let mut t: BigInt = signed(up, abs(from));
+    let shrink: u64 = draw(&mut state);
+    if shrink % 2 == 0 {
+        let w: u64 = draw(&mut state);
+        t = (t * ((w % 448 + 64) as BigInt)) >> 8;
+    }
+    // Shorter leaps stay on the level that surrounds the origin.
+    let near: u64 = level_width(&line.knots, line.lowest().y, up);
+    if bits(t) +% 4 < near {
+        let w: u64 = draw(&mut state);
+        let room: u64 = far +% 5 -% (if near < far { near } else { far });
+        let base: u64 = if near > 4 { near - 4 } else { 0 };
+        let size: u64 = base +% rest(w, if room < 1 { 1 } else { room });
+        let v: u64 = draw(&mut state);
+        t = signed(up, shl((v % 256 + 256) as BigInt, size) >> 9);
+    }
+    Ok(t)
+}
+
+/// Measure at `t` and descend from there in at most eight steps.
+fn hop<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path, t: BigInt, ranked: bool) -> Result<
+    (),
+    Halt,
+>
+    uses io, alloc
+{
+    let best = value(&r, r.best)?;
+    let x = place(&p.base, &p.dir, t)?;
+    let mut i: usize = 0;
+    if ranked {
+        i = suggest(&mut r, &mut o, x)?;
+    } else {
+        i = probe(&mut r, &mut o, x)?;
+    }
+    let y = value(&r, i)?;
+    p.line.record(t, y)?;
+    let mut knots: Vec<Knot> = vec_new();
+    add(&mut knots, Knot { t: 0, y: y })?;
+    let mut line = Line::new(knots)?;
+    line.toward(best - 1);
+    let base = input(&r, i)?;
+    for k in 0..8u32 {
+        if k == 2 && line.is_flat() {
+            break;
+        }
+        let w = limits(&r, &base, &p.dir)?;
+        let next = line.next(w.lo, w.hi);
+        let u: BigInt = match next {
+            Some(u) => u,
+            None => {
+                break;
+            }
+        };
+        let x = place(&base, &p.dir, u)?;
+        let m = probe(&mut r, &mut o, x)?;
+        let z = value(&r, m)?;
+        p.line.record(t + u, z)?;
+        line.record(u, z)?;
+    }
+    let low: Knot = line.lowest();
+    add(&mut p.line.wells, Knot { t: t + low.t, y: low.y })
+}
+
+/// What a guide makes of several leaps.
+#[derive(Copy)]
+struct Choice {
+    t: BigInt,
+    ranked: bool,
+}
+
+/// Let the guide replace the leap `t` if it predicts an improvement over the best input.
+fn compare<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    p: &mut Path,
+    w: Interval,
+    t: BigInt,
+    round: usize,
+) -> Result<Choice, Halt>
+    uses io, alloc
+{
+    let best = input(&r, r.best)?;
+    let mut low = consult(&mut r, &mut o, &best);
+    let mut pick: Choice = Choice { t: t, ranked: false };
+    let mut other: BigInt = t;
+    for _ in 0..CHOICES {
+        if p.line.at(other) == None {
+            let x = place(&p.base, &p.dir, other)?;
+            let y = consult(&mut r, &mut o, &x);
+            if let Some(v) = y {
+                let lower: bool = match low {
+                    Some(l) => v < l,
+                    None => true,
+                };
+                if lower {
+                    low = y;
+                    pick = Choice { t: other, ranked: true };
+                }
+            }
+        }
+        let next = leap(&mut r.spare, &mut p.line, round)?;
+        other = clamp(next, w.lo, w.hi);
+    }
+    Ok(pick)
+}
+
+/// One round on a line.
+fn roam<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path, round: usize) -> Result<(), Halt>
+    uses io, alloc
+{
+    let w = limits(&r, &p.base, &p.dir)?;
+    let first = leap(&mut r.rng, &mut p.line, round)?;
+    let mut pick: Choice = Choice { t: clamp(first, w.lo, w.hi), ranked: false };
+    // Let a guide replace every other leap if it predicts an improvement.
+    if round % 2 == 1 && r.guide && r.doubt < PATIENCE {
+        pick = compare(&mut r, &mut o, &mut p, w, pick.t, round)?;
+    }
+    if p.line.at(pick.t) != None {
+        return Ok(());
+    }
+    let best: usize = r.best;
+    hop(&mut r, &mut o, &mut p, pick.t, pick.ranked)?;
+    if pick.ranked {
+        r.doubt = if r.best == best { r.doubt +% 1 } else { 0 };
+    }
+    Ok(())
+}
+
+pub fn wander<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    blocks: &mut Vec<Block>,
+    round: usize,
+) -> Result<(), Halt> {
+    let n: usize = r.axes.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let turn: usize = round % n;
+    let j: usize = r.axes[turn];
+    let b: usize = turn / BLOCK;
+    if b >= blocks.len() {
+        return Err(lost());
+    }
+    let stored: Option<Vec<Path>> = mem_replace(&mut blocks[b].lines, None);
+    match stored {
+        Some(paths) => {
+            let mut lines: Vec<Path> = paths;
+            if turn % BLOCK >= lines.len() {
+                return Err(lost());
+            }
+            roam(&mut r, &mut o, &mut lines[turn % BLOCK], round)?;
+            if b >= blocks.len() {
+                return Err(lost());
+            }
+            blocks[b].lines = Some(lines);
+            Ok(())
+        }
+        None => {
+            let mut own = axis(&r, r.best, j)?;
+            roam(&mut r, &mut o, &mut own, round)
+        }
+    }
+}

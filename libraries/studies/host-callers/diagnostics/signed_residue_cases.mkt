@@ -1,0 +1,116 @@
+// Negative little-endian integers for numeric_frame::negative_decimal. Each
+// line holds the offset in the buffer, the scale, the bytes and the verdict:
+// every one-byte and two-byte encoding, then samples at all 64 widths.
+mod reference;
+mod random_bits;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::mt19937::below;
+use std::mt19937::seed;
+
+// The signed value is the unsigned one less 256^n, and 256^n ends in 6.
+fn divisible(data: &[u8]) -> bool {
+    let mut digit: u32 = 0;
+    let mut i: usize = data.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        digit = (digit * 256 + data[i] as u32) % 10;
+    }
+    digit == 6
+}
+
+// A shorter encoding exists when the top byte only extends the sign.
+fn minimal(data: &[u8]) -> bool {
+    let n = data.len();
+    n == 1 || data[n - 1] != 255 || data[n - 2] < 128
+}
+
+// The earlier implementation negated the value into 64 bytes first.
+fn previous(data: &[u8], scale: u64) -> bool {
+    if !minimal(&data) { return false; }
+    if scale == 0 { return true; }
+    let mut magnitude = [0u8; 64];
+    let mut carry: u32 = 1;
+    for i in 0usize..data.len() {
+        let word = (data[i] ^ 255) as u32 + carry;
+        magnitude[i] = (word % 256) as u8;
+        carry = word / 256;
+    }
+    let mut digit: u32 = 0;
+    for i in 0usize..64 { digit = (digit * 256 + magnitude[63 - i] as u32) % 10; }
+    digit != 0
+}
+
+fn line(out: &mut Writer, count: &mut [u64; 1], data: &[u8], scale: u64) -> bool uses io, alloc {
+    let expected = minimal(&data) && (scale == 0 || !divisible(&data));
+    if previous(&data, scale) != expected { return false; }
+    number(&mut out, count[0] % 65);
+    put(&mut out, b" ");
+    number(&mut out, scale);
+    put(&mut out, b" ");
+    hex_bytes(&mut out, &data, false);
+    if expected { put(&mut out, b" 1\n"); } else { put(&mut out, b" 0\n"); }
+    count[0] += 1;
+    reference::flush(&mut out)
+}
+
+fn small(out: &mut Writer, count: &mut [u64; 1]) -> bool uses io, alloc {
+    for low in 128u32..256 {
+        let data = [low as u8];
+        for scale in 0u64..2 { if !line(&mut out, &mut count, &data, scale) { return false; } }
+    }
+    for word in 32768u32..65536 {
+        let data = [(word % 256) as u8, (word / 256) as u8];
+        for scale in 0u64..2 { if !line(&mut out, &mut count, &data, scale) { return false; } }
+    }
+    true
+}
+
+// The values -1, -10, -128 and the two smallest of this width.
+fn edges(out: &mut Writer, count: &mut [u64; 1], width: usize) -> bool uses io, alloc {
+    let first = [255u8, 246, 128, 0, 1];
+    let scales = [0u64, 1, 28];
+    for k in 0usize..5 {
+        let mut data = [255u8; 64];
+        if k >= 3 {
+            data = [0u8; 64];
+            data[width - 1] = 128;
+        }
+        if k < 3 || width > 1 { data[0] = first[k]; } else { data[0] = 125 + k as u8; }
+        for s in 0usize..3 {
+            if !line(&mut out, &mut count, &data[0..width], scales[s]) { return false; }
+        }
+    }
+    true
+}
+
+fn random(out: &mut Writer, count: &mut [u64; 1], state: &mut [u32; 624], cursor: &mut [usize; 1],
+          width: usize) -> bool uses io, alloc {
+    let mut data = [0u8; 64];
+    let drawn = width - 1;
+    random_bits::draw(&mut state, &mut cursor, 8 * drawn, &mut data);
+    data[drawn] = (128 + below(&mut state, &mut cursor, 128)) as u8;
+    let scale = below(&mut state, &mut cursor, 29);
+    line(&mut out, &mut count, &data[0..width], scale as u64)
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut out = writer();
+    let mut count = [0u64; 1];
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 20001214);
+    if !small(&mut out, &mut count) { return 1; }
+    for width in 1usize..65 {
+        if !edges(&mut out, &mut count, width) { return 1; }
+        for i in 0usize..1000 {
+            if !random(&mut out, &mut count, &mut state, &mut cursor, width) { return 1; }
+        }
+    }
+    0
+}

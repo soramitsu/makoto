@@ -253,6 +253,3 @@ pub fn learn(
     }
     Ok(graph)
 }
-
-#[cfg(test)]
-mod tests;

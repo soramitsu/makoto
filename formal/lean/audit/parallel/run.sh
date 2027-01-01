@@ -6,7 +6,7 @@ repo=$(cd "$formal/../.." && pwd -P)
 here=$audit/parallel
 cgen=$repo/crates/makoto-cgen/src
 dispatcher=$cgen/parallel.c
-emitter=$cgen/parallel_loops.rs
+emitter=$repo/toolchain/cgen/cg_plan.mkt
 bench=$repo/examples/norito/benchmark
 
 abort() { echo "$*" >&2; exit 1; }
@@ -34,10 +34,7 @@ prepare() {
 }
 : "${KAMOTSU:=kamotsu}"
 compiler() {
-    if [[ -z $tool ]]; then
-        (cd "$repo" && cargo build --locked --offline -p makotoc --message-format=json) > "$work/cargo.json"
-        tool=$(jq -er 'select(.target.name == "makotoc" and .executable != null) | .executable' "$work/cargo.json")
-    fi
+    if [[ -z $tool ]]; then tool=$(command -v "${MAKOTOC:-makotoc}") || abort 'missing makotoc'; fi
     tool=$(absolute "$tool")
     [[ -x $tool ]] || abort "missing compiler $tool"
 }

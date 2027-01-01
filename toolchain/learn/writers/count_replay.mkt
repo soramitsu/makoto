@@ -1,0 +1,150 @@
+// The expected lengths come from the fixtures, independently of any
+// fitted rule. Only the emitted position wraps at a byte boundary.
+fn positions(bytes: &[u8], n: usize) {
+    assert bytes.len() == n;
+    for i in 0usize..n { assert bytes[i] == (i%256) as u8; }
+}
+
+fn graph_sum(nodes: &[u8], src: &[u32], expected: usize) uses alloc {
+    expect_count(g_sum_count(&nodes,&src), Some(expected));
+    let bytes = g_sum(43,&nodes,&src);
+    positions(&bytes,expected);
+}
+
+#[test]
+fn raw_sums_and_selected_columns() uses alloc {
+    let values = [0u8,7,128,131,255,2,11];
+    let src = [0u32,2];
+    graph_sum(&values[0..1],&src[0..0],0);
+    graph_sum(&values[1..2],&src[0..1],7);
+    graph_sum(&values[2..4],&src[0..0],259);
+    graph_sum(&values[4..7],&src[1..2],268);
+    let large = [255u8;300];
+    graph_sum(&large,&src,76500);
+
+    let a = [20u8,30];
+    let b = [255u8,250];
+    let small = [0u8,2,1];
+    let edges = [0u32];
+    expect_count(g_multi_count(&a,&b,&small[0..2],&edges), Some(0usize));
+    expect_count(g_multi_count(&a,&b,&small[1..3],&edges), Some(2usize));
+    expect_count(g_multi_count(&a,&b,&values[2..4],&edges), Some(770usize));
+    expect_count(g_multi_count(&a,&b[0..1],&a,&edges), None);
+    expect_count(g_multi_count(&a,&b,&small,&edges), None);
+}
+
+#[test]
+fn graph_limits_and_edge_offset() {
+    let vertices = [3u8;4097];
+    let edges = [0u32;4097];
+    let sizes = [0usize,1,2,9,260,4096];
+    let expected = [0usize,0,0,7,258,4094];
+    for i in 0usize..sizes.len() {
+        expect_count(g_edges_count(&vertices[0..1],&edges[0..sizes[i]]), Some(expected[i]));
+    }
+    expect_count(g_nodes_count(&vertices[0..4096],&edges[0..4096]), Some(4096usize));
+    expect_count(g_nodes_count(&vertices[0..0],&edges[0..0]), None);
+    expect_count(g_nodes_count(&vertices,&edges[0..0]), None);
+    expect_count(g_edges_count(&vertices[0..1],&edges), None);
+    expect_count(g_sum_count(&vertices[0..0],&edges[0..1]), None);
+    expect_count(g_sum_count(&vertices,&edges[0..1]), None);
+    expect_count(g_sum_count(&vertices[0..1],&edges), None);
+}
+
+fn step_rows(input: &[u64], steps: Option<usize>) -> Option<usize> uses alloc {
+    let v: Vec<u8> = match p_steps(29,&input,steps) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    positions(&v,v.len());
+    Some(v.len())
+}
+
+#[test]
+fn checked_horizon_distinguishes_empty_success_from_failure() uses alloc {
+    let graph = [1u64,0,0,0,9];
+    let horizons = [0usize,1,2,5,7,260];
+    let lengths = [0usize,0,2,11,17,776];
+    for i in 0usize..horizons.len() {
+        expect_count(p_steps_count(&graph,Some(horizons[i])), Some(lengths[i]));
+        expect_count(step_rows(&graph,Some(horizons[i])), Some(lengths[i]));
+    }
+    expect_count(p_steps_count(&graph,None), None);
+    expect_count(step_rows(&graph,None), None);
+    expect_count(p_plus_count(&graph,None), None);
+    expect_count(p_plus_count(&graph,Some(usize::MAX-1)), Some(usize::MAX));
+    expect_count(p_plus_count(&graph,Some(usize::MAX)), None);
+    // The multiplication must fit before subtracting four. Even a
+    // representable count may be too large for the output allocation.
+    let last = usize::MAX/3;
+    expect_count(p_steps_count(&graph,Some(last)), Some(3*last-4));
+    expect_count(step_rows(&graph,Some(last)), None);
+    expect_count(p_steps_count(&graph,Some(last+1)), None);
+    expect_count(step_rows(&graph,Some(last+1)), None);
+    expect_count(p_steps_count(&graph[0..0],Some(0usize)), None);
+    expect_count(step_rows(&graph[0..4],Some(0usize)), None);
+    let empty = [0u64;4];
+    let missing_edge = [1u64,1,0,0,9];
+    expect_count(p_steps_count(&empty,Some(0usize)), None);
+    expect_count(p_steps_count(&missing_edge,Some(0usize)), None);
+}
+
+fn tree_sum(input: &[u64], expected: usize) uses alloc {
+    expect_count(t_sum_count(&input,None), Some(expected));
+    let bytes = t_sum(17,&input,None);
+    positions(&bytes,expected);
+}
+
+#[test]
+fn signed_tree_payloads_and_count_overflow() uses alloc {
+    let m = u64::MAX;
+    let zero = [0u64,m,m,m];
+    let pair = [4u64,8,m,m, 127,19,0,m];
+    let chain = [2u64,1,m,m, 255,9,m,0, 255,30,1,m];
+    tree_sum(&zero,1);
+    tree_sum(&pair,263);
+    tree_sum(&chain,1025);
+    expect_count(t_nodes_count(&chain,None), Some(3usize));
+    expect_count(t_sum_count(&pair[0..0],None), None);
+    expect_count(t_nodes_count(&pair[0..0],None), None);
+    expect_count(t_sum_count(&pair[0..7],None), None);
+    expect_count(t_nodes_count(&pair[0..7],None), None);
+    let negative = [3u64,0,m,m, m,0,0,m];
+    expect_count(t_sum_count(&negative,None), None);
+    let high = (usize::MAX/2) as u64;
+    let product = [high,0,m,m, 1,0,0,m];
+    let sum = [high,0,m,m, high,0,0,m, 2,0,1,m];
+    expect_count(t_sum_count(&product[0..4],None), Some(usize::MAX));
+    expect_count(t_sum_count(&product,None), None);
+    expect_count(t_sum_count(&sum,None), None);
+}
+
+#[test]
+fn long_postorder_counts_are_independent_of_depth() uses alloc {
+    let depth = 262144usize;
+    let mut input: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut input,4*depth);
+    assert room;
+    for i in 0usize..depth {
+        vec_push(&mut input,1u64);
+        vec_push(&mut input,0u64);
+        vec_push(&mut input,if i == 0 { u64::MAX } else { (i-1) as u64 });
+        vec_push(&mut input,u64::MAX);
+    }
+    expect_count(t_nodes_count(&input,None), Some(depth));
+    tree_sum(&input[0..4*8193],16387);
+    tree_sum(&input,524289);
+}
+
+#[test]
+fn packed_and_column_graphs_agree() uses alloc {
+    let input = [3u64,1,0,0,255,2,11,65538,0];
+    let v = [255u8,2,11];
+    let src = [2u32];
+    let packed = p_sum(255,&input,None);
+    let columns = g_sum(255,&v,&src);
+    positions(&packed,268);
+    positions(&columns,268);
+    let malformed = p_sum(255,&input[0..8],None);
+    assert malformed.len() == 0;
+}

@@ -10,21 +10,18 @@ A path may also designate the entire root. Ranges are terminal in
 
 ## Reproduction on Apple ARM64
 
-Use a frozen checkout, a private Cargo target directory, the locked
-offline Cargo dependencies, Bash, jq and Lean 4.30.0 with `leanchecker`
+Use a frozen checkout, `target/toolchain/makoto-seed` from
+`toolchain/bootstrap.sh`, Bash, jq and Lean 4.30.0 with `leanchecker`
 on the search path. Run from the repository root.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.94.1
-export CARGO_BUILD_JOBS=2
-export CARGO_TARGET_DIR="$(mktemp -d)"
-cargo build --locked --offline --release -p kamotsu -p makotoc
-export PATH="$CARGO_TARGET_DIR/release:$PATH"
+tool=$(mktemp -d)
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$tool"
+export PATH="$tool/bin:$PATH"
 export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
-tool="$CARGO_TARGET_DIR/release/kamotsu"
-shasum -a 256 "$tool"
-bash formal/lean/audit/S1/nested_loans.sh --release --jobs 2 --kamotsu "$tool"
+shasum -a 256 "$tool/bin/kamotsu"
+bash formal/lean/audit/S1/nested_loans.sh --release --jobs 2 --kamotsu "$tool/bin/kamotsu"
 ```
 
 The [Makoto observer](nested_loan/observer/src/main.mkt) reconstructs
@@ -32,7 +29,7 @@ each source and emits the Lean fixtures and claims. The
 [production driver](../../../native/s1_production/src/nested.mkt)
 assembles the modules, selects coverage records and expands the
 [reviewed proof inventory](nested_loan/observer/audit.json). The shell
-adapter builds both tools in temporary directories and runs the Rust
+adapter builds both tools in temporary directories and runs the
 observer, Lean and leanchecker. To reuse a prebuilt observer, set
 `S1_LOAN_OBSERVER` as in the [ranked calls audit](nested_loan/BORROW-CHAIN.md).
 
@@ -140,7 +137,7 @@ Two of its preconditions concern the lengths of nested slices.
 Both source arrays have length six. The original premises set both
 windows to 0..2. Unfolding `Makoto.Seq.len` and `Makoto.V2.list_slice`
 allows Lean to prove strict positivity. The
-[field rule](../../../../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
+[field rule](../../../../toolchain/nativeproof/np_windows.mkt)
 checks the path through the declared record types and finds an
 unconditional length equality on the exact field. The
 [independent audit](../NativeProof/FIELD-SLICES.md) checks the

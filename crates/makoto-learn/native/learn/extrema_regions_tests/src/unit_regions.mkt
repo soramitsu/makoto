@@ -1,0 +1,545 @@
+use learn_extrema::policy;
+use learn_extrema_calibration::Histogram;
+use learn_extrema_combined::CombinedModel;
+use learn_extrema_lag::LagModel;
+use learn_extrema_lines::{listed, same_claim, same_report};
+use learn_extrema_region::{RegionFeature, RegionModel, bin, bins, candidate, times_of};
+use learn_extrema_region_budget::{fit_for_budget, gains};
+use learn_extrema_tape::{Tape, distinct, first, flat, tape, winner};
+use learn_extrema_types::{Claim, Direction, Observation, StopReason, Target, score};
+use learn_failure::{cloned, made, put};
+use ml_real::min;
+use ml_text::equal;
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+impl Reader for Wheel {
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+    {
+        self.sum = self.sum +% time;
+        Ok(if self.spokes == 0 { self.base } else { self.base +% (time % self.spokes) as% u16 })
+    }
+}
+
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Max } else { Direction::Min }
+}
+
+fn certain(c: Claim) -> bool {
+    same_claim(c, Claim::Deterministic { gap: 0 })
+}
+
+fn empirical(c: Claim) -> bool {
+    same_claim(c, Claim::Empirical)
+}
+
+fn item(times: &[usize], i: usize) -> usize {
+    if i < times.len() { times[i] } else { usize::MAX }
+}
+
+/// A row with `extreme` where `t % 16 == 7` and 128 elsewhere.
+fn periodic(len: usize, extreme: u16) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for t in 0..len {
+        put(&mut row, if t % 16 == 7 { extreme } else { 128 })?;
+    }
+    Ok(row)
+}
+
+/// Two rows as training recordings.
+fn pair(a: &[u16], b: &[u16]) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let one = cloned(&a)?;
+    put(&mut rows, one)?;
+    let two = cloned(&b)?;
+    put(&mut rows, two)?;
+    Ok(rows)
+}
+
+/// Two rows from their text.
+fn two(a: &[u8], b: &[u8]) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let one = listed(&a)?;
+    let other = listed(&b)?;
+    pair(&one, &other)
+}
+
+fn single(a: &[u8]) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let one = listed(&a)?;
+    put(&mut rows, one)?;
+    Ok(rows)
+}
+
+/// The row `n` times in a row.
+fn repeated(a: &[u16], n: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for _ in 0..n {
+        for t in 0..a.len() {
+            put(&mut row, a[t])?;
+        }
+    }
+    Ok(row)
+}
+
+fn holds(times: &[usize], t: usize) -> bool {
+    for i in 0..times.len() {
+        if times[i] == t {
+            return true;
+        }
+    }
+    false
+}
+
+/// Count each time of a bin, and check that it belongs there.
+fn cover(r: &mut Report, f: RegionFeature, i: usize, len: usize, seen: &mut [usize])
+    uses io
+{
+    let b = times_of(f, i, len);
+    for j in 0..b.size {
+        let t: usize = b.first +% j *% b.stride;
+        if t < seen.len() && t < len {
+            if bin(f, t, len) != i {
+                r.expect("the bin of a time", false);
+            }
+            seen[t] = seen[t] +% 1;
+        }
+    }
+}
+
+fn all_once(seen: &[usize]) -> bool {
+    for t in 0..seen.len() {
+        if seen[t] != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn bin_ranges_cover_every_time_once_even_in_short_rows(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lens = [1usize, 3, 15, 16, 17, 71, 1001, 1025, 2357];
+    for c in 0..6usize {
+        for k in 0..9usize {
+            let mut seen = made(lens[k], 0usize)?;
+            for i in 0..bins(candidate(c)) {
+                cover(&mut r, candidate(c), i, lens[k], &mut seen);
+            }
+            r.expect("each time once", all_once(&seen));
+        }
+    }
+    Ok(())
+}
+
+fn seventh(f: RegionFeature, d: Direction, len: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for t in 0..len {
+        put(&mut row, if bin(f, t, len) == 7 { score(d, 200) } else { 128 })?;
+    }
+    Ok(row)
+}
+
+fn learns_both_directions_and_transfers_to_an_unseen_length(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for c in 0..4usize {
+        let d = way(c / 2);
+        let f: RegionFeature = if c % 2 == 0 {
+            RegionFeature::Phase(16)
+        } else {
+            RegionFeature::Position(16)
+        };
+        let a = seventh(f, d, 4096)?;
+        let b = seventh(f, d, 8192)?;
+        let rows = pair(&a, &b)?;
+        let model = RegionModel::fit(d, &rows)?;
+        r.expect("a gain above 0.7", model.validation_gain > 0.7);
+        let held = seventh(f, d, 16384)?;
+        let mut t = tape(&held)?;
+        let mut hits: u64 = 0;
+        for seed in 0..256u64 {
+            let report = learn_extrema_region::search(&model, held.len(), 1, Some(seed), &mut t)?;
+            if report.best.count == score(d, 200) {
+                hits = hits +% 1;
+            }
+        }
+        // The signal occupies 1/16 of the row and 1/4 of preferred times.
+        r.expect("more than 40 hits", hits > 40);
+    }
+    Ok(())
+}
+
+/// How many of the times are in a preferred bin.
+fn preferred(model: &RegionModel, times: &[usize], len: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..times.len() {
+        if model.prefers(times[i], len) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The counts `90 + t % 5` of the first times. `usize::MAX` stands for a longer recording.
+fn fifths(len: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for t in 0..(if len < 2000 { len } else { 0 }) {
+        put(&mut row, 90 + (t % 5) as u16)?;
+    }
+    Ok(row)
+}
+
+fn allocated(r: &mut Report, model: &RegionModel, len: usize, cap: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The times come from a tape, and the counts of all of them from the wheel.
+    let mut w = Wheel { base: 90, spokes: 5, sum: 0 };
+    let got = learn_extrema_region::search(&model, len, cap, None, &mut w)?;
+    let mut t = flat(128);
+    let traced = learn_extrema_region::search(&model, len, cap, None, &mut t)?;
+    let calls: usize = if cap < len { cap } else { len };
+    r.expect("the calls", got.calls == calls && t.times.len() == calls);
+    r.expect("distinct times", distinct(&t.times));
+    let mut sum: usize = 0;
+    let mut best = Observation { time: 0, count: 0 };
+    for i in 0..t.times.len() {
+        let time: usize = t.times[i];
+        r.expect("a time of the recording", time < len);
+        sum = sum +% time;
+        let count: u16 = 90 + (time % 5) as u16;
+        if count > best.count {
+            best = Observation { time: time, count: count };
+        }
+    }
+    r.expect("the same times", sum == w.sum);
+    r.expect("the first best", got.best == best);
+    r.expect("no uniform call", got.uniform_calls == 0);
+    r.expect(
+        "the preferred share",
+        preferred(&model, &t.times, len) == model.preferred_calls(len, cap),
+    );
+    r.expect("the claim", if cap >= len { certain(got.claim) } else { empirical(got.claim) });
+    let again = learn_extrema_region::search(&model, len, cap, got.seed, &mut w)?;
+    r.expect("replay", same_report(&got, &again));
+    Ok(())
+}
+
+fn allocation_winner_replay_and_certification(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let a = made(100, 128u16)?;
+    let b = made(120, 128u16)?;
+    let rows = pair(&a, &b)?;
+    let model = RegionModel::fit(Direction::Max, &rows)?;
+    r.expect("no time in an empty recording", !model.prefers(0, 0));
+    let lens = [1usize, 3, 129, 1001, usize::MAX];
+    let caps = [1usize, 8, 73, 1024];
+    for i in 0..5usize {
+        for j in 0..4usize {
+            allocated(&mut r, &model, lens[i], caps[j])?;
+        }
+    }
+    Ok(())
+}
+
+fn refused(r: &mut Report, a: &[u8], b: &[u8]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = two(&a, &b)?;
+    let got = RegionModel::fit(Direction::Min, &rows);
+    r.expect("malformed training", failed(&got));
+    Ok(())
+}
+
+fn malformed_data_and_physical_limits(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let one = single("3")?;
+    let alone = RegionModel::fit(Direction::Min, &one);
+    r.expect("one recording", failed(&alone));
+    refused(&mut r, "", "1")?;
+    refused(&mut r, "257", "1")?;
+    let rows = two("2", "3")?;
+    let model = RegionModel::fit(Direction::Min, &rows)?;
+    let mut unread = flat(1);
+    let empty = learn_extrema_region::search(&model, 0, 3, None, &mut unread);
+    r.expect("an empty recording", failed(&empty));
+    let none = learn_extrema_region::search(&model, 3, 0, None, &mut unread);
+    r.expect("no budget", failed(&none));
+    r.expect("no read", unread.times.len() == 0);
+    let mut high = flat(257);
+    let bad = learn_extrema_region::search(&model, 20, 5, None, &mut high);
+    r.expect("a count above 256", failed(&bad));
+    let mut broken = flat(1);
+    broken.good = 0;
+    let off = learn_extrema_region::search(&model, 20, 5, None, &mut broken);
+    r.expect("the message of the reader", says(&off, "offline"));
+    let mut low = flat(0);
+    let hit = learn_extrema_region::search(&model, 20, 5, None, &mut low)?;
+    r.expect("one call", hit.calls == 1);
+    r.expect("a limit", hit.stop == StopReason::PhysicalLimit);
+    r.expect("a certain optimum", certain(hit.claim));
+    Ok(())
+}
+
+// Budgets.
+
+fn mark(h: &mut Histogram, values: &[usize]) {
+    for i in 0..values.len() {
+        if values[i] < 257 {
+            h[values[i]] = h[values[i]] +% 1;
+        }
+    }
+}
+
+fn larger(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+fn expected_gains_match_exhaustive_draws_with_ties(r: &mut Report)
+    uses io
+{
+    // With two draws, both allocations pick one from each stratum.
+    let left = [0usize, 7, 7];
+    let right = [1usize, 4, 9, 12];
+    let all = [0usize, 7, 7, 1, 4, 9, 12];
+    let mut stratified: usize = 0;
+    let mut uniform: usize = 0;
+    for i in 0..3usize {
+        for j in 0..4usize {
+            stratified = stratified +% larger(left[i], right[j]);
+        }
+    }
+    for i in 0..7usize {
+        for j in 0..7usize {
+            if j < i {
+                uniform = uniform +% larger(all[i], all[j]);
+            }
+        }
+    }
+    let expected: f64 = (stratified as% f64) / 12.0 - (uniform as% f64) / 21.0;
+    let mut a: Histogram = [0usize; 257];
+    let mut b: Histogram = [0usize; 257];
+    mark(&mut a, &left);
+    mark(&mut b, &right);
+    let gain = gains(&a, &b, 2);
+    r.expect("the gain of 3/8", f64_abs(gain[0] - expected) < 1e-12);
+    r.expect("the gain of 1/2", f64_abs(gain[1] - expected) < 1e-12);
+}
+
+fn fixed_coordinate_learns_only_the_requested_partition(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let signal = periodic(1024, 56)?;
+    let rows = pair(&signal, &signal)?;
+    let fixed = RegionModel::fit_feature(Direction::Min, &rows, RegionFeature::Phase(16))?;
+    r.expect("the feature", fixed.feature == RegionFeature::Phase(16));
+    r.expect("the phase", fixed.prefers(7, 512) && fixed.prefers(23, 512));
+    r.expect("half of the calls", fixed.preferred_calls(512, 64) == 32);
+    let none = RegionModel::fit_feature(Direction::Max, &rows, RegionFeature::Phase(0));
+    r.expect("no period", failed(&none));
+    let most = RegionModel::fit_feature(Direction::Max, &rows, RegionFeature::Phase(usize::MAX));
+    r.expect("an unsupported period", failed(&most));
+    Ok(())
+}
+
+/// The chance that no draw of `draws` from `n` times is one of `hits`.
+fn miss(n: usize, hits: usize, draws: usize) -> f64 {
+    let mut p: f64 = 1.0;
+    for i in 0..draws {
+        p = p * ((n -% hits -% i) as% f64 / (n -% i) as% f64);
+    }
+    p
+}
+
+fn gain(n: usize) -> f64 {
+    72.0 * (miss(n, n / 16, 8) - miss(n / 4, n / 16, 4))
+}
+
+fn mask_calls(r: &mut Report, model: &Option<RegionModel>, times: &[usize], len: usize)
+    uses io
+{
+    match model {
+        Some(m) => {
+            r.expect("four preferred calls", preferred(&m, &times, len) == 4);
+        }
+        None => {
+            r.expect("a region", false);
+        }
+    }
+}
+
+fn selects_the_stronger_allocation_and_reports_worst_recording_gain(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // One phase in sixteen carries the entire signal. Four draws from
+    // the preferred quarter beat three. The other stratum has no hits.
+    let worst: f64 = min(gain(1024), gain(2048));
+    for i in 0..2usize {
+        let extreme: u16 = if i == 0 { 200 } else { 56 };
+        let a = periodic(1024, extreme)?;
+        let b = periodic(2048, extreme)?;
+        let rows = pair(&a, &b)?;
+        let plan = fit_for_budget(way(i), &rows, 8)?;
+        r.expect("the worst gain", f64_abs(plan.validation_gain - worst) < 1e-10);
+        let held = periodic(4096, extreme)?;
+        let mut t = tape(&held)?;
+        let report = learn_extrema_region_budget::search(&plan, held.len(), Some(42), &mut t)?;
+        r.expect("eight calls", report.calls == 8 && report.uniform_calls == 0);
+        r.expect("empirical", empirical(report.claim));
+        r.expect("the seed", report.seed == Some(42));
+        mask_calls(&mut r, &plan.model, &t.times, held.len());
+        let again = learn_extrema_region_budget::search(&plan, held.len(), report.seed, &mut t)?;
+        r.expect("replay", same_report(&report, &again));
+    }
+    Ok(())
+}
+
+fn absent(m: &Option<RegionModel>) -> bool {
+    match m {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// The counts 0 to 100.
+fn steps() -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for t in 0..101u16 {
+        put(&mut row, t)?;
+    }
+    Ok(row)
+}
+
+fn a_flat_validation_row_forces_the_same_probes_as_uniform_search(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let signal = periodic(1024, 200)?;
+    let mut rows = pair(&signal, &signal)?;
+    let level = made(1024, 128u16)?;
+    put(&mut rows, level)?;
+    // A flat row cannot improve, even when two other rows agree.
+    let plan = fit_for_budget(Direction::Max, &rows, 8)?;
+    r.expect("no region", absent(&plan.model));
+    r.expect("no gain", plan.validation_gain == 0.0);
+    let mut p = policy(Direction::Max, 8, Target::Best);
+    p.seed = Some(99);
+    let counts = steps()?;
+    let mut expected = tape(&counts)?;
+    let uniform = learn_extrema::search(p, 101, &mut expected)?;
+    let mut actual = tape(&counts)?;
+    let regional = learn_extrema_region_budget::search(&plan, 101, p.seed, &mut actual)?;
+    let calls: usize = expected.times.len();
+    r.expect("the same times", first(&actual.times, &expected.times, calls));
+    r.expect("the same report", same_report(&regional, &uniform));
+    Ok(())
+}
+
+fn shorter_recordings_exhaust_and_full_training_scans_cannot_gain(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let signal = periodic(1024, 56)?;
+    let rows = pair(&signal, &signal)?;
+    let counts = listed("90 91 92 93 94")?;
+    for i in 0..2usize {
+        let budget: usize = if i == 0 { 8 } else { 1024 };
+        let plan = fit_for_budget(Direction::Min, &rows, budget)?;
+        r.expect("a region for eight calls only", absent(&plan.model) == (i == 1));
+        let mut t = tape(&counts)?;
+        let report = learn_extrema_region_budget::search(&plan, 5, Some(11), &mut t)?;
+        r.expect("distinct times", distinct(&t.times) && t.times.len() == 5);
+        r.expect("five calls", report.calls == 5);
+        r.expect("the best", report.best.time == 0);
+        r.expect("exhausted", report.stop == StopReason::Exhausted);
+        r.expect("a certain optimum", certain(report.claim));
+    }
+    Ok(())
+}
+
+fn invalid_training_budgets_and_measurements_are_rejected(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let d = Direction::Max;
+    let good = two("1", "2")?;
+    let zero = fit_for_budget(d, &good, 0);
+    r.expect("no budget", failed(&zero));
+    let one = single("1")?;
+    let alone = fit_for_budget(d, &one, 1);
+    r.expect("one recording", failed(&alone));
+    let gap = two("", "1")?;
+    let empty = fit_for_budget(d, &gap, 1);
+    r.expect("an empty recording", failed(&empty));
+    let high = two("1", "257")?;
+    let above = fit_for_budget(d, &high, 1);
+    r.expect("a count above 256", failed(&above));
+    let signal = periodic(1024, 200)?;
+    let rows = pair(&signal, &signal)?;
+    let plan = fit_for_budget(d, &rows, 8)?;
+    let mut unread = flat(1);
+    let nothing = learn_extrema_region_budget::search(&plan, 0, None, &mut unread);
+    r.expect("nothing to search", failed(&nothing) && unread.times.len() == 0);
+    let mut wrong = flat(257);
+    let bad = learn_extrema_region_budget::search(&plan, 100, None, &mut wrong);
+    r.expect("a wrong measurement", failed(&bad));
+    let mut broken = flat(1);
+    broken.good = 0;
+    let off = learn_extrema_region_budget::search(&plan, 100, None, &mut broken);
+    r.expect("the message of the reader", says(&off, "offline"));
+    Ok(())
+}
+
+pub fn region_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    bin_ranges_cover_every_time_once_even_in_short_rows(&mut r)?;
+    learns_both_directions_and_transfers_to_an_unseen_length(&mut r)?;
+    allocation_winner_replay_and_certification(&mut r)?;
+    malformed_data_and_physical_limits(&mut r)?;
+    expected_gains_match_exhaustive_draws_with_ties(&mut r);
+    fixed_coordinate_learns_only_the_requested_partition(&mut r)?;
+    selects_the_stronger_allocation_and_reports_worst_recording_gain(&mut r)?;
+    a_flat_validation_row_forces_the_same_probes_as_uniform_search(&mut r)?;
+    shorter_recordings_exhaust_and_full_training_scans_cannot_gain(&mut r)?;
+    invalid_training_budgets_and_measurements_are_rejected(&mut r)
+}

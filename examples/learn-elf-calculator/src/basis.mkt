@@ -1,0 +1,391 @@
+// Fixed before solver development. Row numbers are zero based. The first
+// five draw unstructured high values, including a full starting bank.
+// Remaining rows cover clusters, noisy factors, a blend, a product grid
+// and a sum grid. Seeded generating constants are invisible to the solver.
+pub fn fresh(k: usize, starts: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [31217989u64,32581949,33721111,34769389,35112757,
+                 36011971,37767839,38399503,39651031,40125911];
+    let counts = [44usize,55,64,72,80,63,68,60,56,56];
+    let banks = [2usize,6,12,24,48,1,4,7,5,9];
+    let mut rng = [seeds[k]];
+    for i in 0usize..banks[k] {
+        starts[i] = 1+history::word(&mut rng)%(if k == 4 { 500000000000u64 } else { 389u64 });
+    }
+    let mut factors = [0u64;15];
+    for i in 0usize..15 {
+        factors[i] = 400000000+history::word(&mut rng)%590000000;
+    }
+    let width = 900000000000000000u64/(counts[k] as u64);
+    for i in 0usize..counts[k] {
+        let j = i as u64;
+        let t = history::word(&mut rng);
+        let mut x = 99999999999999999+j*width+t%width;
+        if k == 5 { x = (1+j/9)*139888331728712073+(j%9)*2000000001+t%2000000001; }
+        if k == 6 { x = (x/876551207)*876551207+j%8; }
+        if k == 7 && i%3 == 0 { x = (x/319190147)*319190147; }
+        if k == 7 && i%3 == 1 { x = (x/17300627)*17300627+73; }
+        if k == 8 { x = factors[i/8]*factors[7+i%8]; }
+        if k == 9 { x = factors[i/8]*500000837+factors[7+i%8]*499999957; }
+        let mut pos = i;
+        while pos > 0 && goals[pos-1] > x {
+            goals[pos] = goals[pos-1];
+            pos -= 1;
+        }
+        goals[pos] = x;
+    }
+    [banks[k],counts[k]]
+}
+
+pub fn inputs() uses io {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..10 {
+        let n = fresh(k,&mut bank,&mut goals);
+        print_str("example_00");
+        if k < 9 { print_str("0"); }
+        print_uint((k+1) as u64); print_str(",");
+        portfolio::numbers(&bank[0..n[0]]); print_str(",");
+        portfolio::numbers(&goals[0..n[1]]); print_str(",");
+        print_uint(goals[n[1]-1]); print_str(",48\n");
+    }
+}
+
+fn index_of(goals: &[u64], x: u64) -> usize {
+    let mut a = 0usize;
+    let mut b = goals.len();
+    while a < b {
+        let mid = (a+b)/2;
+        if goals[mid] == x { return mid; }
+        if goals[mid] < x { a = mid+1; } else { b = mid; }
+    }
+    goals.len()
+}
+
+pub fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let r = x%y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+// A rectangular family contains a pivot z, two arms a,b, and many
+// corners a+b-z or ab/z. Recover two short lists of operands without
+// knowing either dimension, the original ordering, or the generators.
+// Score distinct corners so permutations of a progression do not count
+// as different targets. The bounded prefix keeps discovery costs small.
+fn rectangle(goals: &[u64], product: bool, terms: &mut [u64]) -> usize {
+    let n = goals.len();
+    let z = goals[0];
+    let mut corner = [0u8;9216];
+    let mut best = 0usize;
+    let mut best_size = 0usize;
+    for i in 1usize..n {
+        let x = goals[i];
+        let g = gcd(x,z);
+        for j in 1usize..i+1 {
+            let y = goals[j];
+            let mut v = x+(y-z);
+            if product {
+                if y%(z/g) != 0 { continue; }
+                let q = y/(z/g);
+                if x/g > goals[n-1]/q { continue; }
+                v = (x/g)*q;
+            }
+            if v > goals[n-1] { continue; }
+            let k = index_of(&goals,v);
+            if k == n { continue; }
+            corner[96*i+j] = k as u8;
+            corner[96*j+i] = k as u8;
+        }
+    }
+    for i in 1usize..n {
+        let mut arm = [0usize;20];
+        let mut count = 1usize;
+        let mut factor = z;
+        for j in 1usize..n {
+            if corner[96*i+j] == 0 { continue; }
+            arm[count] = j;
+            count += 1;
+            if product { factor = gcd(factor,goals[j]); }
+            if count == 20 { break; }
+        }
+        if count < 3 || count > 16 { continue; }
+        let mut proposal = [0u64;20];
+        let mut seen = [false;96];
+        let mut score = 0usize;
+        for a in 0usize..count {
+            let p = arm[a];
+            proposal[a] = if product { goals[p]/factor } else { goals[p] };
+            seen[p] = true;
+        }
+        let mut length = count;
+        if product { proposal[length] = factor; length += 1; }
+        for b in 1usize..n {
+            if product && goals[b]%(z/factor) != 0 { continue; }
+            let mut support = 0usize;
+            for a in 1usize..count {
+                let p = corner[96*b+arm[a]] as usize;
+                if p > 0 && !seen[p] { support += 1; }
+            }
+            if support < 2 { continue; }
+            if length == 20 { break; }
+            proposal[length] = if product { goals[b]/(z/factor) } else { goals[b]-z };
+            length += 1;
+            seen[b] = true;
+            score += support;
+            for a in 1usize..count { seen[corner[96*b+arm[a]] as usize] = true; }
+        }
+        if score <= length+best { continue; }
+        best = score-length;
+        best_size = length;
+        for j in 0usize..length { terms[j] = proposal[j]; }
+    }
+    best_size
+}
+
+pub struct Basis {
+    pub terms: [u64;20],
+    pub n: usize,
+    pub grid: bool,
+}
+
+pub fn discover(goals: &[u64]) -> Basis {
+    let mut found = Basis { terms: [0u64;20], n: 0, grid: true };
+    let length = if goals.len() < 96 { goals.len() } else { 96usize };
+    if length >= 12 {
+        found.n = rectangle(&goals[0..length],true,&mut found.terms);
+        if found.n == 0 { found.n = rectangle(&goals[0..length],false,&mut found.terms); }
+        if found.n != 0 { return found; }
+    }
+    // Remove the hits of each progression before proposing the next.
+    // A small shared correction already appears in the digit table.
+    found.grid = false;
+    let mut rest = [0u64;4144];
+    let mut n = goals.len();
+    for i in 0usize..n { rest[i] = goals[i]; }
+    for k in 0usize..3 {
+        let pair = portfolio::factors(&rest[0..n]);
+        let f = pair[0];
+        if f == 0 { break; }
+        found.terms[2*k] = f;
+        if pair[1] > 8 { found.terms[2*k+1] = pair[1]; }
+        found.n += 2;
+        let mut keep = 0usize;
+        for i in 0usize..n {
+            let r = rest[i]%f;
+            if rest[i] >= f && (r == pair[1] || r <= 8 || f-r <= 8) { continue; }
+            rest[keep] = rest[i];
+            keep += 1;
+        }
+        n = keep;
+    }
+    found
+}
+
+fn candidate(start: &[u64], goals: &[u64], limit: u64, p: usize, hints: &Basis,
+             best: usize, code: &mut [u8]) -> Option<usize> {
+    match chain::recode(&start,&goals,limit,p,&hints.terms[0..hints.n],true,hints.grid,&mut code) {
+        None => Some(4097usize),
+        Some(size) => {
+            let cost = replay::score(&start,&goals,limit,&code[0..size])?;
+            if cost > best+best/8+4 { return Some(cost); }
+            rewrite::bounded(&start,&goals,limit,10000000,&mut code[0..size])
+        }
+    }
+}
+
+pub fn solve(start: &[u64], goals: &[u64], limit: u64, out: &mut [u8])
+        -> Option<usize> uses alloc {
+    if goals.len() < 16 || limit < 4096 {
+        let fallback = search::file(&start,&goals,limit,&mut out)?;
+        return Some(fallback.best);
+    }
+    let prior = search::dictionary(&start,&goals,limit,&mut out)?;
+    if prior.best == prior.lower { return Some(prior.best); }
+    let mut best = rewrite::bounded(&start,&goals,limit,10000000,&mut out[0..4*prior.best])?;
+    let hints = discover(&goals);
+    let mut code = [0u8;16384];
+    for p in 0usize..8 {
+        let cost = candidate(&start,&goals,limit,p,&hints,best,&mut code)?;
+        if cost < best {
+            best = cost;
+            for i in 0usize..4*cost { out[i] = code[i]; }
+        }
+    }
+    Some(best)
+}
+
+// Both arms start with exactly the same verified dictionary program.
+// Include discovery, initial rewrite, and all subsequent candidate work
+// in the clocks. Only finished, replayed programs enter a snapshot.
+pub fn arm(start: &[u64], goals: &[u64], limit: u64, original: &[u8], advanced: bool)
+        -> Option<[usize;6]> uses alloc, time {
+    let mut code = [0u8;16384];
+    let mut out = [0u8;16384];
+    for i in 0usize..original.len() { out[i] = original[i]; }
+    let mut counts = [0usize;6];
+    counts[0] = original.len()/4;
+    counts[2] = original.len()/4;
+    let begin = os_steady_ms();
+    let hints = if advanced { discover(&goals) }
+                else { Basis { terms: [0u64;20], n: 0, grid: false } };
+    let pair = if advanced { [0u64;2] } else { portfolio::factors(&goals) };
+    let ceiling = if advanced { 10000000u64 } else { limit };
+    let mut best = rewrite::bounded(&start,&goals,limit,ceiling,&mut out[0..original.len()])?;
+    for p in 0usize..9 {
+        if p > 0 {
+            let cost = if advanced {
+                candidate(&start,&goals,limit,p-1,&hints,best,&mut code)?
+            } else { portfolio::probe_cost(&start,&goals,limit,p-1,best,&pair,&mut code)? };
+            if cost < best {
+                best = cost;
+                for i in 0usize..4*cost { out[i] = code[i]; }
+            }
+        }
+        let elapsed = os_steady_ms()-begin;
+        if begin < 0 || elapsed < 0 { return None; }
+        if elapsed < 20 { counts[0] = best; counts[1] = p; }
+        if elapsed < 80 { counts[2] = best; counts[3] = p; }
+        counts[4] = elapsed as usize;
+    }
+    if combinations::round_trip(&start,&goals,limit,&out[0..4*best]) != Some(best) { return None; }
+    counts[5] = best;
+    Some(counts)
+}
+
+fn show(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn report() -> Option<()> uses alloc, io, time {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    let mut code = [0u8;16384];
+    print_str("case,dictionary,indexed,basis,probes_each,common_ms,indexed_ms,basis_ms\n");
+    for group in 0usize..2 {
+        let mut totals = [0usize;7];
+        let mut timing = [0usize;30];
+        let repeats = if group == 0 { 1usize } else { 3usize };
+        let cases = if group == 0 { 8usize } else { 10usize };
+        for k in 0usize..cases {
+            let n = if group == 0 { portfolio::fresh(k,&mut bank,&mut goals) }
+                    else { fresh(k,&mut bank,&mut goals) };
+            let limit = goals[n[1]-1];
+            let begin = os_steady_ms();
+            let prior = search::dictionary(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code)?;
+            let end = os_steady_ms();
+            if begin < 0 || end < begin || prior.best == prior.lower { return None; }
+            let mut row = [prior.best,0,0,prior.probes+8,(end-begin) as usize,0,0];
+            for r in 0usize..repeats {
+                for j in 0usize..2 {
+                    let side = (k+j+r)%2;
+                    let a = arm(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..4*prior.best],side == 1)?;
+                    if r == 0 { row[1+side] = a[5]; row[5+side] = a[4]; }
+                    else if row[1+side] != a[5] { return None; }
+                    for h in 0usize..5 { timing[10*r+2*h+side] += a[h]; }
+                }
+            }
+            if group == 0 { print_str("prior_"); } else { print_str("held_"); }
+            print_uint(k as u64); show(&row);
+            for j in 0usize..7 { totals[j] += row[j]; }
+            if group == 1 && k == 4 { print_str("independent"); show(&totals); }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+        if group == 1 {
+            print_str("trial,indexed_20ms,basis_20ms,indexed_count_20ms,basis_count_20ms,indexed_80ms,basis_80ms,indexed_count_80ms,basis_count_80ms,indexed_ms,basis_ms\n");
+            for r in 0usize..repeats {
+                print_uint(r as u64); show(&timing[10*r..10*r+10]);
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses io, alloc, time {
+    match report() { Some(_) => true, None => false }
+}
+
+#[test]
+fn grid_candidates_and_unrelated_targets() uses alloc {
+    let a = [5303u64,7109,13111,15749,21587];
+    let b = [19211u64,19997,20389,20947,21163,21491];
+    let mut goals = [0u64;31];
+    let mut code = [0u8;16384];
+    let start = [3u64,5,23];
+    for k in 0usize..2 {
+        for i in 0usize..30 {
+            let u = a[i/6];
+            let v = b[i%6];
+            goals[i] = if k == 0 { u*v } else { 40000000*u+10009*v };
+        }
+        goals[30] = 999999999999999997;
+        let limit = goals[30];
+        let h = discover(&goals);
+        assert h.grid && h.n >= 10 && h.n <= 11;
+        for p in 0usize..8 {
+            match chain::recode(&start,&goals,limit,p,&h.terms[0..h.n],true,true,&mut code) {
+                None => { assert false; },
+                Some(n) => {
+                    assert n < 800;
+                    assert combinations::round_trip(&start,&goals,limit,&code[0..n]) == Some(n/4);
+                    assert replay::score(&start,&goals,limit,&code[0..n-4]) == None;
+                    code[n-1] = 48;
+                    assert replay::score(&start,&goals,limit,&code[0..n]) == None;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reserved_slots_and_refusals() uses alloc {
+    let start = [3u64];
+    let toy = [1u64,2,5,8];
+    let mut code = [0u8;16384];
+    assert solve(&start,&toy,9,&mut code) == Some(4usize);
+    assert solve(&start,&toy,7,&mut code) == None;
+    let hints = [4097u64;21];
+    assert chain::recode(&start,&toy,4096,0,&hints[0..1],true,true,&mut code) == None;
+    assert chain::recode(&start,&toy,4097,0,&hints,true,true,&mut code) == None;
+    assert chain::recode(&start,&toy,4097,8,&hints[0..1],true,true,&mut code) == None;
+    assert chain::recode(&start,&toy,4097,0,&hints[0..1],true,true,&mut code[0..16]) == None;
+}
+
+#[test]
+fn full_sweep_and_program_mutations() uses alloc {
+    let expected = [487usize,586,674,751,840,453,507,544,160,228];
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    let mut code = [0u8;16384];
+    for k in 0usize..10 {
+        let n = fresh(k,&mut bank,&mut goals);
+        let limit = goals[n[1]-1];
+        let hints = discover(&goals[0..n[1]]);
+        if k < 5 { assert hints.n == 0; }
+        if k >= 8 { assert hints.grid; }
+        for p in 0usize..8 {
+            match chain::recode(&bank[0..n[0]],&goals[0..n[1]],limit,p,
+                                &hints.terms[0..hints.n],true,hints.grid,&mut code) {
+                None => { assert false; },
+                Some(length) => {
+                    assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..length]) == Some(length/4);
+                    code[length-2] = 48;
+                    assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..length]) == None;
+                }
+            }
+        }
+        let length = 4*expected[k];
+        let score = solve(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code);
+        assert score == Some(expected[k]);
+        assert combinations::round_trip(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..length]) == score;
+        assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..length-4]) == None;
+        code[length-4] = 0;
+        assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..length]) == None;
+    }
+}

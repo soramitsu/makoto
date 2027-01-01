@@ -1,0 +1,309 @@
+// The rows are taken in blocks of 64 and the columns of the result in blocks of 128, as in
+// `ml_matrix_product`. For each column of `X` the 64 elements in the block are gathered into
+// one short vector, and the matching rows of the block, times these elements, are added to
+// one row of the result.
+
+use ml_matrix::{is_valid, transposed, zeros};
+use ml_matrix_cells::{read_column, rows_fit, strip_fits};
+use ml_matrix_product::{Strip, add_transposed};
+use ml_sum::{Pair, total, two_product, two_sum};
+
+const BLOCK_ROWS: usize = 64;
+const BLOCK_COLS: usize = 128;
+
+/// The end of the block that starts at `at`.
+fn block_end(at: usize, size: usize, n: usize) -> usize
+    requires at < n && size > 0
+    ensures at < result && result <= n
+    ensures result - at <= size
+{
+    if n - at > size { at + size } else { n }
+}
+
+/// Column `j` of `x`, times the weights if there are any.
+fn gather(x: &[f64], w: &[f64], rows: usize, cols: usize, j: usize, out: &mut [f64])
+    requires x.len() == rows * cols && j < cols && out.len() == rows
+    requires w.len() == 0 || w.len() == rows
+{
+    read_column(&x, rows, cols, j, &mut out);
+    if w.len() == rows {
+        weigh(&w, &mut out);
+    }
+}
+
+/// `x[i] = w[i] * x[i]`.
+fn weigh(w: &[f64], x: &mut [f64])
+    requires w.len() == x.len()
+{
+    let n = x.len();
+    if w.len() != n {
+        return;
+    }
+    for i in 0..n {
+        x[i] = w[i] * x[i];
+    }
+}
+
+/// Add the terms of a block of rows to the columns `lo` to `hi` of the result. With `upper`
+/// only elements on and above the diagonal are computed.
+fn add_block(
+    x: &[f64],
+    x_cols: usize,
+    w: &[f64],
+    y: &[f64],
+    y_cols: usize,
+    rows: usize,
+    lo: usize,
+    hi: usize,
+    upper: bool,
+    out: &mut [f64],
+)
+    requires x.len() == rows * x_cols && y.len() == rows * y_cols && rows <= 64
+    requires w.len() == 0 || w.len() == rows
+    requires lo <= hi && hi <= y_cols && out.len() == x_cols * y_cols
+{
+    let mut column: [f64; 64] = [0.0; 64];
+    for j in 0..x_cols {
+        let from: usize = if upper && j > lo { j } else { lo };
+        if from < hi {
+            proof {
+                strip_fits(j as int, x_cols as int, y_cols as int, from as int, hi as int);
+            }
+            gather(&x, &w, rows, x_cols, j, &mut column[0..rows]);
+            add_transposed(
+                1.0,
+                &y,
+                Strip { cols: y_cols, left: from },
+                &column[0..rows],
+                &mut out[j * y_cols + from..j * y_cols + hi],
+            );
+        }
+    }
+}
+
+/// Add the terms of a block of at most 64 rows.
+fn add_rows(
+    x: &[f64],
+    x_cols: usize,
+    w: &[f64],
+    y: &[f64],
+    y_cols: usize,
+    rows: usize,
+    upper: bool,
+    out: &mut [f64],
+)
+    requires x.len() == rows * x_cols && y.len() == rows * y_cols && rows <= 64
+    requires w.len() == 0 || w.len() == rows
+    requires out.len() == x_cols * y_cols
+{
+    let mut lo: usize = 0;
+    while lo < y_cols
+        invariant lo <= y_cols
+        decreases y_cols - lo
+    {
+        let hi = block_end(lo, BLOCK_COLS, y_cols);
+        add_block(&x, x_cols, &w, &y, y_cols, rows, lo, hi, upper, &mut out);
+        lo = hi;
+    }
+}
+
+/// The unweighted sum over all rows.
+fn add_plain(
+    x: &[f64],
+    x_cols: usize,
+    y: &[f64],
+    y_cols: usize,
+    rows: usize,
+    upper: bool,
+    out: &mut [f64],
+)
+    requires x.len() == rows * x_cols && y.len() == rows * y_cols
+    requires out.len() == x_cols * y_cols
+{
+    let mut top: usize = 0;
+    while top < rows
+        invariant top <= rows
+        decreases rows - top
+    {
+        let end = block_end(top, BLOCK_ROWS, rows);
+        proof {
+            rows_fit(top as int, end as int, rows as int, x_cols as int);
+            rows_fit(top as int, end as int, rows as int, y_cols as int);
+        }
+        add_rows(
+            &x[top * x_cols..end * x_cols],
+            x_cols,
+            &x[0..0],
+            &y[top * y_cols..end * y_cols],
+            y_cols,
+            end - top,
+            upper,
+            &mut out,
+        );
+        top = end;
+    }
+}
+
+/// `ml_vec::fill` also proves what it stores. Nothing here needs that, and the interpreter
+/// would check it again at every step.
+fn clear(x: &mut [f64]) {
+    for i in 0..x.len() {
+        x[i] = 0.0;
+    }
+}
+
+/// Copy the elements above the diagonal of a square table to the places below it.
+fn mirror(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        for j in 0..i {
+            a[i * n + j] = a[j * n + i];
+        }
+    }
+}
+
+pub fn fill_gram(x: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
+    clear(&mut out);
+    add_plain(&x, cols, &x, cols, rows, true, &mut out);
+    mirror(&mut out, cols);
+}
+
+pub fn fill_weighted_gram(x: &[f64], w: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
+    clear(&mut out);
+    let mut top: usize = 0;
+    while top < rows
+        invariant top <= rows
+        decreases rows - top
+    {
+        let end = block_end(top, BLOCK_ROWS, rows);
+        proof {
+            rows_fit(top as int, end as int, rows as int, cols as int);
+        }
+        add_rows(
+            &x[top * cols..end * cols],
+            cols,
+            &w[top..end],
+            &x[top * cols..end * cols],
+            cols,
+            end - top,
+            true,
+            &mut out,
+        );
+        top = end;
+    }
+    mirror(&mut out, cols);
+}
+
+pub fn fill_cross(
+    x: &[f64],
+    x_cols: usize,
+    y: &[f64],
+    y_cols: usize,
+    rows: usize,
+    out: &mut [f64],
+) {
+    clear(&mut out);
+    add_plain(&x, x_cols, &y, y_cols, rows, false, &mut out);
+}
+
+pub fn gram(x: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut g = zeros(x.cols, x.cols)?;
+    fill_gram(&x.data, x.rows, x.cols, &mut g.data);
+    proof {
+        assert shaped(g, x.cols as int, x.cols as int);
+    }
+    Ok(g)
+}
+
+pub fn weighted_gram(x: &Matrix, w: &[f64]) -> Result<Matrix, Error> {
+    if !is_valid(&x) || w.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let mut g = zeros(x.cols, x.cols)?;
+    fill_weighted_gram(&x.data, &w, x.rows, x.cols, &mut g.data);
+    proof {
+        assert shaped(g, x.cols as int, x.cols as int);
+    }
+    Ok(g)
+}
+
+pub fn cross(x: &Matrix, y: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) || !is_valid(&y) || x.rows != y.rows {
+        return Err(Error::Shape);
+    }
+    let mut g = zeros(x.cols, y.cols)?;
+    fill_cross(&x.data, x.cols, &y.data, y.cols, x.rows, &mut g.data);
+    proof {
+        assert shaped(g, x.cols as int, y.cols as int);
+    }
+    Ok(g)
+}
+
+pub fn row_gram(x: &Matrix) -> Result<Matrix, Error> {
+    let t = transposed(&x)?;
+    gram(&t)
+}
+
+/// Add `v * x[j]` to running sums, one for each element. `hi` and `lo` are the parts of an
+/// `ml_sum::Pair`, kept apart so that the loop works on several elements at a time.
+fn accumulate_row(hi: &mut [f64], lo: &mut [f64], v: f64, x: &[f64])
+    requires hi.len() == x.len() && lo.len() == x.len()
+{
+    let n = x.len();
+    if hi.len() != n || lo.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let p = two_product(v, x[j]);
+        let t = two_sum(hi[j], p.hi);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + (t.lo + p.lo);
+    }
+}
+
+/// Add the products of one row with itself, on and above the diagonal.
+fn accumulate_outer(x: &[f64], hi: &mut [f64], lo: &mut [f64])
+    requires hi.len() == x.len() * x.len() && lo.len() == hi.len()
+{
+    let n = x.len();
+    for j in 0..n {
+        proof {
+            strip_fits(j as int, n as int, n as int, j as int, n as int);
+        }
+        let from = j * n + j;
+        let end = j * n + n;
+        accumulate_row(&mut hi[from..end], &mut lo[from..end], x[j], &x[j..n]);
+    }
+}
+
+fn accumulate_gram(x: &[f64], rows: usize, cols: usize, hi: &mut [f64], lo: &mut [f64])
+    requires x.len() == rows * cols && hi.len() == cols * cols && lo.len() == cols * cols
+{
+    for i in 0..rows {
+        proof {
+            strip_fits(i as int, rows as int, cols as int, 0, cols as int);
+        }
+        accumulate_outer(&x[i * cols..i * cols + cols], &mut hi, &mut lo);
+    }
+    for k in 0..hi.len() {
+        hi[k] = total(Pair { hi: hi[k], lo: lo[k] });
+    }
+    mirror(&mut hi, cols);
+}
+
+pub fn accurate_gram(x: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut g = zeros(x.cols, x.cols)?;
+    let mut spare = zeros(x.cols, x.cols)?;
+    accumulate_gram(&x.data, x.rows, x.cols, &mut g.data, &mut spare.data);
+    proof {
+        assert shaped(g, x.cols as int, x.cols as int);
+    }
+    Ok(g)
+}

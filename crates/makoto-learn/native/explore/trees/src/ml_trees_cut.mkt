@@ -1,0 +1,358 @@
+use ml_draw::uniform_between;
+use ml_matrix_cells::strip_fits;
+use ml_random::below;
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_sort::sort_with;
+use ml_trees::LEAF;
+use ml_trees_columns::{MISSING, middle, value_of};
+use ml_trees_tally::scan;
+
+/// The number of entries before the missing values.
+fn known_rows(seg: &[u64]) -> usize
+    ensures result <= seg.len()
+{
+    let mut n = seg.len();
+    while n > 0 && (seg[n - 1] >> 32) == MISSING
+        invariant n <= seg.len()
+        decreases n
+    {
+        n = n - 1;
+    }
+    n
+}
+
+/// Whether the rows have two different values, where a missing value is one of them.
+fn varies(seg: &[u64], known: usize) -> bool
+    requires known <= seg.len()
+    ensures result ==> known >= 1
+{
+    if known == 0 {
+        return false;
+    }
+    known < seg.len() || (seg[0] >> 32) != (seg[known - 1] >> 32)
+}
+
+fn least(a: usize, b: usize) -> usize
+    ensures result <= a
+    ensures result <= b
+{
+    if a < b { a } else { b }
+}
+
+/// Try the cuts `lo` to `hi`, where `lo` is raised and `hi` lowered so that both sides keep
+/// `min_leaf` rows.
+fn try_range(
+    seg: &[u64],
+    t: &mut Tally,
+    cut: &mut Cut,
+    way: Cut,
+    lo: usize,
+    hi: usize,
+    min_leaf: usize,
+)
+    requires way.known <= seg.len()
+{
+    let n = seg.len();
+    let on_left = if way.missing_left { n - way.known } else { 0 };
+    let others = n - on_left;
+    if others < min_leaf || n == 0 {
+        return;
+    }
+    let top = least(least(hi, others - min_leaf), n - 1);
+    let bottom = if min_leaf > on_left && min_leaf - on_left > lo {
+        min_leaf - on_left
+    } else {
+        lo
+    };
+    if bottom > top {
+        return;
+    }
+    let at = scan(&mut t, &seg, way.known, way.missing_left, bottom, top);
+    if at > 0 {
+        cut = Cut {
+            feature: way.feature,
+            at: at,
+            known: way.known,
+            missing_left: way.missing_left,
+            threshold: way.threshold,
+        };
+    }
+}
+
+/// Try every cut of a column.
+fn try_all(seg: &[u64], feature: usize, known: usize, t: &mut Tally, cut: &mut Cut, min_leaf: usize)
+    requires known <= seg.len() && known >= 1
+{
+    let gone = seg.len() - known;
+    let right = Cut { feature: feature, at: 0, known: known, missing_left: false, threshold: NAN };
+    let last = if gone > 0 { known } else { known - 1 };
+    try_range(&seg, &mut t, &mut cut, right, 1, last, min_leaf);
+    if gone > 0 {
+        let left = Cut {
+            feature: feature,
+            at: 0,
+            known: known,
+            missing_left: true,
+            threshold: NAN,
+        };
+        try_range(&seg, &mut t, &mut cut, left, 1, known - 1, min_leaf);
+    }
+}
+
+/// The number of the first `known` rows whose value is at most `limit`.
+fn at_most(seg: &[u64], known: usize, c: &Columns, feature: usize, limit: f64) -> usize
+    requires known <= seg.len()
+    ensures result <= known
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = known;
+    while lo < hi
+        invariant lo <= hi
+        invariant hi <= known
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if value_of(&c, feature, seg[mid] >> 32) <= limit {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// A uniform number from `lo` to `hi`, also when their distance overflows.
+fn between(r: &mut Rng, lo: f64, hi: f64) -> f64 {
+    if is_finite(hi - lo) {
+        return uniform_between(&mut r, lo, hi);
+    }
+    let half = uniform_between(&mut r, lo / 2.0, hi / 2.0);
+    half * 2.0
+}
+
+/// Try one threshold of a column that varies.
+fn try_one(
+    seg: &[u64],
+    feature: usize,
+    known: usize,
+    c: &Columns,
+    t: &mut Tally,
+    cut: &mut Cut,
+    min_leaf: usize,
+    r: &mut Rng,
+)
+    requires known <= seg.len() && known >= 1
+{
+    let mut threshold = INFINITY;
+    let mut at = known;
+    if (seg[0] >> 32) != (seg[known - 1] >> 32) {
+        let lo = value_of(&c, feature, seg[0] >> 32);
+        let hi = value_of(&c, feature, seg[known - 1] >> 32);
+        threshold = between(&mut r, lo, hi);
+        at = at_most(&seg, known, &c, feature, threshold);
+    }
+    let right = Cut {
+        feature: feature,
+        at: 0,
+        known: known,
+        missing_left: false,
+        threshold: threshold,
+    };
+    try_range(&seg, &mut t, &mut cut, right, at, at, min_leaf);
+    if known < seg.len() && at < known {
+        let left = Cut {
+            feature: feature,
+            at: 0,
+            known: known,
+            missing_left: true,
+            threshold: threshold,
+        };
+        try_range(&seg, &mut t, &mut cut, left, at, at, min_leaf);
+    }
+}
+
+pub fn threshold_of(seg: &[u64], c: &Columns, cut: &Cut) -> f64 {
+    if !(cut.threshold != cut.threshold) {
+        return cut.threshold;
+    }
+    if cut.at == 0 || cut.at >= cut.known || cut.known > seg.len() {
+        return INFINITY;
+    }
+    let below = value_of(&c, cut.feature, seg[cut.at - 1] >> 32);
+    let above = value_of(&c, cut.feature, seg[cut.at] >> 32);
+    middle(below, above)
+}
+
+fn exchange(list: &mut [usize], i: usize, j: usize)
+    ensures list.len() == old(list).len()
+{
+    if i < list.len() && j < list.len() {
+        let x = list[i];
+        list[i] = list[j];
+        list[j] = x;
+    }
+}
+
+/// Whether column `j` has two different values in the node.
+fn varies_in(order: &[u64], cols: usize, kept: usize, j: usize, start: usize, end: usize) -> bool
+    requires order.len() == cols * kept && start <= end && end <= kept
+{
+    if j >= cols {
+        return false;
+    }
+    proof {
+        strip_fits(j as int, cols as int, kept as int, start as int, end as int);
+    }
+    varies_at(&order[j * kept + start..j * kept + end])
+}
+
+fn varies_at(seg: &[u64]) -> bool {
+    let known = known_rows(&seg);
+    varies(&seg, known)
+}
+
+/// Draw columns until `chosen` is full or none is left, and return how many were found.
+fn draw(
+    order: &[u64],
+    cols: usize,
+    kept: usize,
+    start: usize,
+    end: usize,
+    list: &mut [usize],
+    chosen: &mut [usize],
+    r: &mut Rng,
+) -> usize
+    requires order.len() == cols * kept && start <= end && end <= kept && list.len() == cols
+    ensures result <= chosen.len()
+    ensures list.len() == old(list).len()
+    ensures chosen.len() == old(chosen).len()
+{
+    let mut found: usize = 0;
+    for i in 0..cols
+        invariant found <= chosen.len()
+        invariant list.len() == cols
+        invariant list.len() == old(list).len()
+        invariant chosen.len() == old(chosen).len()
+    {
+        if found == chosen.len() {
+            break;
+        }
+        let step = below(&mut r, (cols - i) as u64);
+        exchange(&mut list, i, i + (step as usize));
+        let j = list[i];
+        if varies_in(&order, cols, kept, j, start, end) {
+            chosen[found] = j;
+            found = found + 1;
+        }
+    }
+    found
+}
+
+/// Try the splits of one column.
+fn try_column(
+    seg: &[u64],
+    feature: usize,
+    c: &Columns,
+    t: &mut Tally,
+    min_leaf: usize,
+    random_cuts: bool,
+    cut: &mut Cut,
+    r: &mut Rng,
+) {
+    let known = known_rows(&seg);
+    if !varies(&seg, known) {
+        return;
+    }
+    if random_cuts {
+        try_one(&seg, feature, known, &c, &mut t, &mut cut, min_leaf, &mut r);
+    } else {
+        try_all(&seg, feature, known, &mut t, &mut cut, min_leaf);
+    }
+}
+
+/// Try the columns `chosen`, or all of them when `every` holds.
+fn try_columns(
+    order: &[u64],
+    kept: usize,
+    start: usize,
+    end: usize,
+    every: bool,
+    chosen: &[usize],
+    c: &Columns,
+    t: &mut Tally,
+    min_leaf: usize,
+    random_cuts: bool,
+    r: &mut Rng,
+) -> Cut
+    requires order.len() == c.cols * kept && start <= end && end <= kept
+{
+    let mut cut = Cut { feature: LEAF, at: 0, known: 0, missing_left: false, threshold: NAN };
+    let count = if every { c.cols } else { chosen.len() };
+    for i in 0..count {
+        let j = if every || i >= chosen.len() { i } else { chosen[i] };
+        if j < c.cols {
+            proof {
+                strip_fits(j as int, c.cols as int, kept as int, start as int, end as int);
+            }
+            try_column(
+                &order[j * kept + start..j * kept + end],
+                j,
+                &c,
+                &mut t,
+                min_leaf,
+                random_cuts,
+                &mut cut,
+                &mut r,
+            );
+        }
+    }
+    cut
+}
+
+pub fn best_cut(
+    order: &[u64],
+    kept: usize,
+    start: usize,
+    end: usize,
+    c: &Columns,
+    t: &mut Tally,
+    tries: usize,
+    min_leaf: usize,
+    random_cuts: bool,
+    list: &mut [usize],
+    chosen: &mut [usize],
+    rest: &mut [usize],
+    r: &mut Rng,
+) -> Cut {
+    let least = if min_leaf == 0 { 1 } else { min_leaf };
+    if tries >= c.cols {
+        return try_columns(
+            &order,
+            kept,
+            start,
+            end,
+            true,
+            &chosen,
+            &c,
+            &mut t,
+            least,
+            random_cuts,
+            &mut r,
+        );
+    }
+    let found = draw(&order, c.cols, kept, start, end, &mut list, &mut chosen, &mut r);
+    sort_with::<usize>(&mut chosen[0..found], &mut rest[0..found]);
+    try_columns(
+        &order,
+        kept,
+        start,
+        end,
+        false,
+        &chosen[0..found],
+        &c,
+        &mut t,
+        least,
+        random_cuts,
+        &mut r,
+    )
+}

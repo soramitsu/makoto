@@ -360,7 +360,7 @@ issued_projection() {
     local root=$1 owner=$2 observed=$3 out=$4
     local folder=$root/canonical/release
     rotate_prefix "$folder" "$owner" "$observed" "$out"
-    [[ $(joint size "$out/observed" .) == 29 ]]
+    [[ $(joint size "$out/observed" .) == 29 ]] || { echo 'expected 29 observed steps' >&2; exit 1; }
     joint guard "$out/observed" "$(label "$cases/issuance.json" /observed)" >/dev/null
     rotate_files "$folder" "$out" files suffix
     suffix_fragments "$folder" "$out" 29
@@ -371,7 +371,7 @@ issued_projection() {
     project "$out/issued" /0 >"$out/runs"
     project "$out/issued" /1 >"$out/scalar"
     active 29 "$out/observed" >"$out/active"
-    [[ $(joint size "$out/runs" .) == 13 && $(joint size "$out/active" .) == 13 ]]
+    [[ $(joint size "$out/runs" .) == 13 && $(joint size "$out/active" .) == 13 ]] || { echo 'expected 13 runs and 13 active modules' >&2; exit 1; }
     joint suffix LoanRecognizeReleaseRun "$out/runs" >"$out/execution"
     joint suffix LoanRecognizeReleaseProof "$out/active" >"$out/claims"
     extend "$out/basic" "$out/execution" "$out/claims" >"$out/generated"

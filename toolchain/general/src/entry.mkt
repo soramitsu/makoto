@@ -1,0 +1,155 @@
+use arena::get;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+use agree::type_of;
+
+// The function where the program begins, and the values of all constants,
+// also of those that nobody uses.
+
+fn start(m: &mut [usize]) {
+    let home: usize = scanner::word_name(&m, words::MAIN);
+    let item: usize = names::find(&m, home, home);
+    let node: usize = get(&m, item, names::NODE);
+    if item == 0 { arena::fail(&mut m, faults::ENTRY, 0); return; }
+    let contract: usize = get(&m, item, names::CONTRACT);
+    let returned: usize = types::tag(&m, get(&m, item, names::RETURNS));
+    let clauses: usize = tree::part(&m, if contract != 0 { contract } else { node }, tree::CLAUSES);
+    let mut fine: bool = get(&m, item, names::KIND) == tree::FN && (returned == types::UNIT || returned == types::U8);
+    if tree::first(&m, tree::part(&m, node, tree::PARAMS)) != 0 { fine = false; }
+    if tree::first(&m, tree::part(&m, node, tree::GENERICS)) != 0 { fine = false; }
+    if tree::part(&m, clauses, tree::REQUIRES) != 0 { fine = false; }
+    if !fine { blame(&mut m, faults::ENTRY, node); }
+}
+
+// A function marked as a test, on either of its declarations.
+fn tested(m: &mut [usize], item: usize) {
+    let node: usize = get(&m, item, names::NODE);
+    let contract: usize = get(&m, item, names::CONTRACT);
+    let marked: bool = tree::has(get(&m, node, tree::A) | get(&m, contract, tree::A), tree::TESTING);
+    if !marked || get(&m, item, names::KIND) != tree::FN { return; }
+    let clauses: usize = tree::part(&m, if contract != 0 { contract } else { node }, tree::CLAUSES);
+    let mut fine: bool = types::tag(&m, get(&m, item, names::RETURNS)) == types::UNIT;
+    if tree::first(&m, tree::part(&m, node, tree::PARAMS)) != 0 { fine = false; }
+    if tree::first(&m, tree::part(&m, node, tree::GENERICS)) != 0 { fine = false; }
+    if tree::part(&m, clauses, tree::REQUIRES) != 0 { fine = false; }
+    if !fine { blame(&mut m, faults::TESTS, node); }
+}
+
+// Operations on numbers of any size that can fail are not computed here.
+fn risky(m: &[usize], n: usize, tag: usize) -> bool {
+    let kind: usize = tree::kind(&m, n);
+    let operation: usize = get(&m, n, tree::A);
+    if tag != types::BIGINT && tag != types::BIGUINT { return false; }
+    if kind == tree::CAST { return tag == types::BIGUINT; }
+    if kind != tree::BINARY { return false; }
+    return operation == 47 || operation == 37 || (operation == 45 && tag == types::BIGUINT);
+}
+
+// A conversion to f64 is exact up to 2 to the power of 53.
+fn rounded(m: &mut Vec<usize>, n: usize) uses alloc {
+    let given: usize = tree::first(&m, n);
+    let v: usize = fold::value(&mut m, given);
+    if v == 0 { blame(&mut m, faults::CONSTANT, n); return; }
+    if get(&m, n, tree::A) != 1 && fold::magnitude(&m, v) > 9007199254740992 { blame(&mut m, faults::RANGE, n); }
+}
+
+// A value that enters a type with a condition has to satisfy it, and those of
+// the types behind it before.
+fn enters(m: &mut Vec<usize>, n: usize) uses alloc {
+    let wanted: usize = types::resolve(&m, get(&m, n, tree::WANT));
+    let mut depth: usize = 0;
+    let mut t: usize = wanted;
+    while get(&m, t, types::TAG) == types::REFINED && depth < 64
+        decreases 64 - depth
+    {
+        depth = depth + 1;
+        t = types::resolve(&m, get(&m, t, types::B));
+    }
+    while depth > 0 && !arena::failed(&m)
+        decreases depth
+    {
+        depth = depth - 1;
+        let at: usize = types::inward(&m, wanted, depth);
+        let condition: usize = tree::third(&m, get(&m, get(&m, at, types::A), names::NODE));
+        set_global(&mut m, arena::SUBJECT, n);
+        let v: usize = fold::value(&mut m, condition);
+        set_global(&mut m, arena::SUBJECT, 0);
+        if v == 0 { blame(&mut m, faults::CONSTANT, n); }
+        else if get(&m, v, fold::LOW) == 0 { blame(&mut m, faults::REFINEMENT, n); }
+    }
+}
+
+// The operand that decides whether the next one is evaluated has the value
+// that ends the evaluation.
+fn settled(m: &mut Vec<usize>, n: usize, first: usize) -> bool uses alloc {
+    let operation: usize = get(&m, n, tree::A);
+    if tree::kind(&m, n) != tree::BINARY || (operation != scanner::AND_AND && operation != scanner::OR_OR) { return false; }
+    let v: usize = fold::value(&mut m, first);
+    return v != 0 && (get(&m, v, fold::LOW) == 1) == (operation == scanner::OR_OR);
+}
+
+// Whether the value of a part of a constant can be computed, as far as the
+// compiler has to know it.
+fn computed(m: &mut Vec<usize>, n: usize) uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    let t: usize = type_of(&m, n);
+    let tag: usize = types::base_tag(&m, t);
+    let place: bool = kind == tree::FIELD || kind == tree::ELEMENT || kind == tree::INDEX;
+    if kind == tree::MATCH || kind == tree::UNREACHABLE || risky(&m, n, tag) { blame(&mut m, faults::CONSTANT, n); return; }
+    if kind == tree::CAST && tag == types::F64 { rounded(&mut m, n); return; }
+    if kind == tree::FIELD_VALUE || kind == tree::EVALUATE { return; }
+    if fold::scalar(&m, t) {
+        let v: usize = fold::value(&mut m, n);
+        if v == 0 { blame(&mut m, faults::CONSTANT, n); }
+    } else if place {
+        let found: usize = fold::aggregate(&mut m, n);
+        if found == 0 { blame(&mut m, faults::CONSTANT, n); }
+    }
+}
+
+// Check every part of the value of a constant that is evaluated.
+fn visit(m: &mut Vec<usize>, n: usize, fuel: usize) uses alloc decreases fuel {
+    let kind: usize = tree::kind(&m, n);
+    if fuel == 0 || arena::failed(&m) || kind == tree::NOTHING { return; }
+    let mut child: usize = tree::first(&m, n);
+    if kind == tree::IF {
+        let chosen: usize = fold::chosen(&mut m, n);
+        if chosen == 0 { blame(&mut m, faults::CONSTANT, n); }
+        visit(&mut m, child, fuel - 1);
+        visit(&mut m, chosen, fuel - 1);
+        enters(&mut m, n);
+        return;
+    }
+    if kind == tree::CALL || kind == tree::RECORD { child = tree::next(&m, child); }
+    if kind == tree::NAME { child = 0; }
+    let mut left: usize = m.len();
+    while child != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        visit(&mut m, child, fuel - 1);
+        let ended: bool = settled(&mut m, n, child);
+        child = if ended || kind == tree::REPEAT || kind == tree::CAST { 0 } else { tree::next(&m, child) };
+    }
+    computed(&mut m, n);
+    enters(&mut m, n);
+}
+
+pub fn all(m: &mut Vec<usize>) {
+    let core: usize = scanner::word_name(&m, words::CORE);
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut fuel: usize = m.len();
+    start(&mut m);
+    while item != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, item, names::KIND) == tree::CONST && get(&m, item, names::MODULE) != core {
+            let given: usize = tree::second(&m, get(&m, item, names::NODE));
+            visit(&mut m, given, 256);
+        }
+        tested(&mut m, item);
+        item = get(&m, item, names::NEXT);
+    }
+}

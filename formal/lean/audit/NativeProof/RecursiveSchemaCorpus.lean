@@ -144,9 +144,9 @@ theorem bits_admitted : Admitted bitsName (.scalar 1) [1, 2] bitsBody :=
   ⟨by decide, by simp [bitsBody, Scoped, ScopedArgs, Fresh, scopeVars, callT, opT, toTerms, bin, I, X],
     accepted_of (by decide)⟩
 
-/-! One manually specified instance of the guarded unsigned sum of `sum.rs`,
-written from its emitted template (`emitted_body`). The countdown walk admits
-it with the list-length measure for the identities chosen here. `GuardedSums`
+/-! One manually specified instance of the guarded unsigned sum of `is_sum`
+in `ob_schemas.mkt`, written from its emitted template. The countdown walk admits
+it with the list-length measure for the identities chosen here. `is_sum`
 is a separate admission path that checks the Core body, carriers and
 termination component itself. That every body it accepts has this shape,
 invariance of the walk under renaming, and a correspondence with that

@@ -1,0 +1,102 @@
+use ml_float_format::{plain, shortest};
+use ml_html_text::put_quoted;
+
+pub fn json() -> Json {
+    Json { out: Buffer::new(), more: false }
+}
+
+impl Json {
+    /// Begin a value.
+    fn next(&mut self)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len()
+    {
+        if self.more {
+            self.out.byte(44);
+        }
+        self.more = true;
+    }
+
+    pub fn open(&mut self, bracket: u8) {
+        self.next();
+        self.out.byte(bracket);
+        self.more = false;
+    }
+
+    pub fn close(&mut self, bracket: u8) {
+        self.out.byte(bracket);
+        self.more = true;
+    }
+
+    pub fn name(&mut self, name: &[u8]) {
+        self.next();
+        put_quoted(&mut self.out, &name);
+        self.out.byte(58);
+        self.more = false;
+    }
+
+    pub fn number(&mut self, x: f64) {
+        self.next();
+        if x != x {
+            self.out.text("null");
+            return;
+        }
+        if f64_abs(x) > 1.7976931348623157e308 {
+            if x < 0.0 {
+                self.out.byte(45);
+            }
+            self.out.text("1e999");
+            return;
+        }
+        let style = plain();
+        shortest(&mut self.out, f64_to_bits(x), &style);
+    }
+
+    pub fn whole(&mut self, n: usize) {
+        self.next();
+        self.out.uint(n as u64);
+    }
+
+    pub fn truth(&mut self, x: bool) {
+        self.next();
+        if x {
+            self.out.text("true");
+        } else {
+            self.out.text("false");
+        }
+    }
+
+    pub fn text(&mut self, text: &[u8]) {
+        self.next();
+        put_quoted(&mut self.out, &text);
+    }
+
+    pub fn color(&mut self, c: Rgba) {
+        self.next();
+        self.out.text("[\"");
+        put_color(&mut self.out, c);
+        self.out.text("\",");
+        self.more = false;
+        self.number(c.a);
+        self.out.byte(93);
+    }
+}
+
+pub fn put_color(b: &mut Buffer, c: Rgba) {
+    let code = (level(c.r) *% 65536) +% (level(c.g) *% 256) +% level(c.b);
+    b.byte(35);
+    if (code >> 4) & 0x0f0f0f == code & 0x0f0f0f {
+        b.hex(((code >> 8) & 0xf00) | ((code >> 4) & 0xf0) | (code & 0xf), 3);
+    } else {
+        b.hex(code, 6);
+    }
+}
+
+/// A component as a number from 0 to 255.
+fn level(x: f64) -> u64 {
+    let n = x * 255.0 + 0.5;
+    if !(n > 0.0) {
+        return 0;
+    }
+    if n > 255.0 { 255 } else { (n as% u8) as u64 }
+}

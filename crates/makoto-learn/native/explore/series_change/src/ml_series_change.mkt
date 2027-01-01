@@ -1,0 +1,342 @@
+use ml_log::ln;
+use ml_real::{INFINITY, NAN, is_infinite};
+use ml_series_segments::{Costs, cost, costs};
+use ml_stats::Estimate;
+use ml_stats_moments::{mean, standard_deviation};
+use ml_stats_quantile::median_in_place;
+use ml_vec::{filled, push};
+
+pub fn penalty(rule: Rule, shift: Shift, n: usize) -> f64 {
+    let k = match shift {
+        Shift::Both => 3.0,
+        _ => 2.0,
+    };
+    let m = n as% f64;
+    match rule {
+        Rule::Akaike => 2.0 * k,
+        Rule::HannanQuinn => 2.0 * k * ln(ln(m)),
+        Rule::Schwarz => k * ln(m),
+    }
+}
+
+pub fn noise_deviation(xs: &[f64]) -> Result<f64, Error> {
+    let mut out: Vec<f64> = vec_new();
+    let mut before = NAN;
+    for i in 0..xs.len() {
+        let x = xs[i];
+        if is_infinite(x) {
+            return Err(Error::Domain);
+        }
+        // Halves, so that the difference does not overflow.
+        let d = f64_abs(x / 2.0 - before / 2.0);
+        if d == d {
+            push(&mut out, d)?;
+        }
+        before = x;
+    }
+    let m = median_in_place(&mut out)?;
+    Ok(m / 0.9538725524089398 * 2.0)
+}
+
+// The best segmentation
+
+/// Starts of the last segment that may still be the best, and the end from which each is known
+/// not to be.
+struct Open {
+    starts: Vec<usize>,
+    until: Vec<usize>,
+    sums: Vec<f64>,
+    count: usize,
+}
+
+#[derive(Copy)]
+struct Best {
+    from: usize,
+    sum: f64,
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { INFINITY }
+}
+
+/// The best start for a segment that ends before the value `end`, and the sums for all starts.
+fn choose(
+    c: &Costs,
+    best: &[f64],
+    end: usize,
+    starts: &[usize],
+    count: usize,
+    sums: &mut [f64],
+) -> Best
+    ensures sums.len() == old(sums).len()
+{
+    let mut b = Best { from: 0, sum: INFINITY };
+    for i in 0..starts.len()
+        invariant sums.len() == old(sums).len()
+    {
+        if i >= count || i >= sums.len() {
+            break;
+        }
+        let s = at(&best, starts[i]) + cost(&c, starts[i], end);
+        sums[i] = s;
+        if s < b.sum {
+            b = Best { from: starts[i], sum: s };
+        }
+    }
+    b
+}
+
+/// Note which starts are worse than a change at `end`, and drop those noted `least` values ago. The
+/// result is how many are left.
+fn drop_worse(
+    starts: &mut [usize],
+    until: &mut [usize],
+    sums: &[f64],
+    count: usize,
+    limit: f64,
+    end: usize,
+    least: usize,
+) -> usize
+    ensures starts.len() == old(starts).len()
+    ensures until.len() == old(until).len()
+{
+    let mut kept: usize = 0;
+    let n = starts.len();
+    for i in 0..n
+        invariant kept <= i
+        invariant starts.len() == n
+        invariant until.len() == old(until).len()
+    {
+        if i >= count || i >= until.len() || i >= sums.len() {
+            break;
+        }
+        let mut last = until[i];
+        if sums[i] > limit && last > end +% least {
+            last = end +% least;
+        }
+        // The next end is `end + 1`.
+        if last > end +% 1 {
+            starts[kept] = starts[i];
+            if kept < until.len() {
+                until[kept] = last;
+            }
+            kept = kept + 1;
+        }
+    }
+    kept
+}
+
+fn put(xs: &mut [usize], i: usize, x: usize)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn put_number(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// The start of the last segment for each end.
+fn trace(c: &Costs, penalty: f64, least: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let n = c.count;
+    let mut best = filled(n +% 1, INFINITY)?;
+    let mut from: Vec<usize> = filled(n +% 1, 0usize)?;
+    let mut o = Open {
+        starts: filled(n +% 1, 0usize)?,
+        until: filled(n +% 1, 0usize)?,
+        sums: filled(n +% 1, 0.0)?,
+        count: 0,
+    };
+    // The first segment has no penalty.
+    put_number(&mut best, 0, 0.0 - penalty);
+    for k in 0..n {
+        let end = k +% 1;
+        if end < least {
+            continue;
+        }
+        let start = end - least;
+        if at(&best, start) < INFINITY {
+            put(&mut o.starts, o.count, start);
+            put(&mut o.until, o.count, usize::MAX);
+            o.count = o.count +% 1;
+        }
+        let b = choose(&c, &best, end, &o.starts, o.count, &mut o.sums);
+        put_number(&mut best, end, b.sum + penalty);
+        put(&mut from, end, b.from);
+        // A start is worse for all later segments when even without a penalty it is worse than a
+        // change here.
+        let limit = b.sum + penalty + 1e-12 * f64_abs(b.sum);
+        o.count = drop_worse(&mut o.starts, &mut o.until, &o.sums, o.count, limit, end, least);
+    }
+    Ok(from)
+}
+
+/// The starts of all segments but the first, counted without gaps, in falling order.
+fn starts_of(from: &[usize], n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut end = n;
+    for _k in 0..n {
+        if end >= from.len() || from[end] == 0 || from[end] >= end {
+            break;
+        }
+        end = from[end];
+        push(&mut out, end)?;
+    }
+    Ok(out)
+}
+
+/// Whether the value with this number begins a segment.
+fn marks(starts: &[usize], n: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = filled(n, false)?;
+    for i in 0..starts.len() {
+        mark(&mut out, starts[i]);
+    }
+    Ok(out)
+}
+
+fn mark(xs: &mut [bool], i: usize) {
+    if i < xs.len() {
+        xs[i] = true;
+    }
+}
+
+fn segment(start: usize, end: usize, own: &[f64]) -> Result<Segment, Error> {
+    let d = if own.len() > 1 { standard_deviation(&own, Estimate::Sample)? } else { NAN };
+    Ok(Segment { start: start, end: end, count: own.len(), mean: mean(&own)?, deviation: d })
+}
+
+fn describe(xs: &[f64], c: &Costs, starts: &[usize], penalty: f64) -> Result<Segments, Error>
+    uses alloc
+{
+    let begins = marks(&starts, c.count)?;
+    let mut out: Vec<Segment> = vec_new();
+    let mut own: Vec<f64> = vec_new();
+    let mut whole = 0.0;
+    let mut start: usize = 0;
+    let mut first: usize = 0;
+    let mut k: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            if k < begins.len() && begins[k] {
+                push(&mut out, segment(start, i, &own)?)?;
+                whole = whole + cost(&c, first, k);
+                own = vec_new();
+                start = i;
+                first = k;
+            }
+            push(&mut own, xs[i])?;
+            k = k +% 1;
+        }
+    }
+    push(&mut out, segment(start, xs.len(), &own)?)?;
+    whole = whole + cost(&c, first, k);
+    Ok(Segments { segments: out, cost: whole, penalty: penalty })
+}
+
+fn suits(c: &Costs, penalty: f64, least: usize) -> bool {
+    let fewest: usize = match c.shift {
+        Shift::Both => 2,
+        _ => 1,
+    };
+    penalty >= 0.0 && penalty < INFINITY && least >= fewest && least <= c.count
+}
+
+pub fn best_segments(xs: &[f64], shift: Shift, penalty: f64, least: usize) -> Result<
+    Segments,
+    Error,
+> {
+    let c = costs(&xs, shift)?;
+    if !suits(&c, penalty, least) {
+        return Err(Error::Domain);
+    }
+    let from = trace(&c, penalty, least)?;
+    let starts = starts_of(&from, c.count)?;
+    describe(&xs, &c, &starts, penalty)
+}
+
+// One change after another
+
+/// The values from `from` up to `to`, and the split that lowers their cost most.
+#[derive(Copy)]
+struct Stretch {
+    from: usize,
+    to: usize,
+    split: usize,
+    gain: f64,
+}
+
+fn examine(c: &Costs, from: usize, to: usize, least: usize) -> Stretch {
+    let mut s = Stretch { from: from, to: to, split: 0, gain: 0.0 };
+    let whole = cost(&c, from, to);
+    if to < from || to - from < least || to - from - least < least {
+        return s;
+    }
+    for d in 0..to - from {
+        let k = from +% d;
+        if d >= least && to -% k >= least {
+            let gain = whole - (cost(&c, from, k) + cost(&c, k, to));
+            if gain > s.gain {
+                s.gain = gain;
+                s.split = k;
+            }
+        }
+    }
+    s
+}
+
+fn most_gain(xs: &[Stretch]) -> usize {
+    let mut best: usize = 0;
+    let mut gain = 0.0;
+    for i in 0..xs.len() {
+        if xs[i].gain > gain {
+            gain = xs[i].gain;
+            best = i;
+        }
+    }
+    best
+}
+
+fn exchange(xs: &mut [Stretch], i: usize, s: Stretch) {
+    if i < xs.len() {
+        xs[i] = s;
+    }
+}
+
+pub fn split_segments(xs: &[f64], shift: Shift, penalty: f64, least: usize, most: usize) -> Result<
+    Segments,
+    Error,
+> {
+    let c = costs(&xs, shift)?;
+    if !suits(&c, penalty, least) {
+        return Err(Error::Domain);
+    }
+    let mut parts: Vec<Stretch> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    push(&mut parts, examine(&c, 0, c.count, least))?;
+    for _k in 0..c.count {
+        let i = most_gain(&parts);
+        if starts.len() >= most || i >= parts.len() {
+            break;
+        }
+        let s = parts[i];
+        if !(s.gain > penalty) {
+            break;
+        }
+        push(&mut starts, s.split)?;
+        exchange(&mut parts, i, examine(&c, s.from, s.split, least));
+        push(&mut parts, examine(&c, s.split, s.to, least))?;
+    }
+    describe(&xs, &c, &starts, penalty)
+}

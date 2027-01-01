@@ -1,0 +1,1620 @@
+// Facts that the hypotheses of a goal fix.
+//
+// Every positive hypothesis is read again until no value is new. A value
+// can be that of a variable, a field, a length or one cell of a list. A
+// list gets a value only from a known length and all of its cells.
+//
+// The state is a table with an undo list. A probe of one branch marks the
+// state, assumes the branch and goes back, so nothing that it assumed can
+// reach the other branch.
+use np_goal::Goal;
+use np_map::Table;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_SOME;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::conditional;
+use np_term::head;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_copy::applied_body;
+use ob_copy::same_formula;
+use ob_copy::small;
+use ob_ground::Eval;
+use ob_ground::MAX_SIZE;
+use ob_ground::carrier;
+use ob_ground::holds;
+use ob_ground::int_of;
+use ob_ground::is_list;
+use ob_ground::is_number;
+use ob_ground::is_present;
+use ob_ground::is_truth;
+use ob_ground::learned;
+use ob_ground::lookup;
+use ob_ground::new_eval;
+use ob_ground::number;
+use ob_ground::run;
+use ob_ground::term_of;
+use ob_ground::total;
+use ob_ground::truth;
+use ob_interval::Span;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::MUL;
+use ob_term::NAMED_C;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::mk;
+use ob_term::proj;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+const CELL: u64 = 73;
+const SIZE: u64 = 74;
+const LOW: u64 = 75;
+const HIGH: u64 = 76;
+const LISTED: u64 = 77;
+
+const FACTS: u64 = 0;
+const OUTER: u64 = 1;
+const ALIAS: u64 = 2;
+const PAYLOAD: u64 = 3;
+
+struct Known {
+    // Values by a term that stands for the fact: a cell, a length, a bound,
+    // a projection of a variable or a call with an integer result.
+    facts: Table,
+    outer: Table,
+    // A variable with the same value, and the content of an option.
+    alias: Table,
+    payload: Table,
+    undo: Vec<u64>,
+    named: Vec<u64>,
+    options: Vec<u64>,
+    // Pairs of a projection with a list value and its own variable.
+    lists: Vec<u64>,
+    equal: Vec<u64>,
+    universals: Vec<u64>,
+    // The radix of a codec, which no probe changes.
+    codecs: Table,
+    calls: usize,
+    stored: usize,
+    branches: usize,
+    values: usize,
+    unfolds: usize,
+    // With the rules that use admitted declarations.
+    wide: bool,
+    changed: bool,
+    conflict: bool,
+}
+
+struct Mark { undo: usize, named: usize, options: usize, lists: usize, equal: usize, calls: usize, stored: usize, branches: usize, values: usize, unfolds: usize, changed: bool, conflict: bool, env: Vec<u64> }
+
+fn write(m: &mut Known, which: u64, key: u64, v: u64) uses alloc {
+    if which == FACTS { np_map::set(&mut m.facts,key,v); }
+    if which == OUTER { np_map::set(&mut m.outer,key,v); }
+    if which == ALIAS { np_map::set(&mut m.alias,key,v); }
+    if which == PAYLOAD { np_map::set(&mut m.payload,key,v); }
+}
+fn put(m: &mut Known, which: u64, key: u64, v: u64) uses alloc {
+    let mut earlier = np_map::get(&m.facts,key);
+    if which == OUTER { earlier = np_map::get(&m.outer,key); }
+    if which == ALIAS { earlier = np_map::get(&m.alias,key); }
+    if which == PAYLOAD { earlier = np_map::get(&m.payload,key); }
+    push(&mut m.undo,which);
+    push(&mut m.undo,key);
+    push(&mut m.undo,earlier);
+    write(&mut m,which,key,v);
+}
+
+fn mark(m: &Known, e: &Eval) -> Mark uses alloc {
+    let env = np_goal::duplicate(&e.env);
+    let s = Mark {
+        undo: m.undo.len(), named: m.named.len(), options: m.options.len(), lists: m.lists.len(), equal: m.equal.len(), calls: m.calls,
+        stored: m.stored, branches: m.branches, values: m.values, unfolds: m.unfolds, changed: m.changed, conflict: m.conflict, env: env,
+    };
+    s
+}
+fn shorten(v: &mut Vec<u64>, n: usize) { while v.len() > n { let gone = np_map::pop(&mut v); } }
+fn back(m: &mut Known, e: &mut Eval, s: &Mark) uses alloc {
+    while m.undo.len() > s.undo {
+        let earlier = np_map::pop(&mut m.undo);
+        let key = np_map::pop(&mut m.undo);
+        let which = np_map::pop(&mut m.undo);
+        write(&mut m,which,key,earlier);
+    }
+    shorten(&mut m.named,s.named);
+    shorten(&mut m.options,s.options);
+    shorten(&mut m.lists,s.lists);
+    shorten(&mut m.equal,s.equal);
+    m.calls = s.calls;
+    m.stored = s.stored;
+    m.branches = s.branches;
+    m.values = s.values;
+    m.unfolds = s.unfolds;
+    m.changed = s.changed;
+    m.conflict = s.conflict;
+    ob_ground::forget(&mut e,0);
+    np_map::append(&mut e.env,&s.env);
+}
+
+// ---- Small operations -------------------------------------------------------------
+
+fn root(m: &Known, id: u64) -> u64 { let to = np_map::get(&m.alias,id); if to == 0 { id } else { to } }
+fn sort_of(m: &Known, id: u64) -> u64 { np_map::get(&m.outer,id) }
+fn is_kind(c: u64, k: u64, t: &Terms) -> bool { c != 0 && kind(&t,c) == k }
+fn taken(m: &Known, e: &Eval, id: u64) -> bool { lookup(&e,id) != 0 || sort_of(&m,id) != 0 }
+fn drop_value(e: &mut Eval, id: u64) {
+    let mut to = 0usize;
+    let mut i = 0usize;
+    while i < e.env.len() {
+        if e.env[i] != id { e.env[to] = e.env[i]; e.env[to+1] = e.env[i+1]; to += 2; }
+        i += 2;
+    }
+    shorten(&mut e.env,to);
+}
+fn size_key(id: u64, t: &mut Terms) -> u64 uses alloc { mk1(SIZE,id,&mut t) }
+fn cell_key(id: u64, i: i128, t: &mut Terms) -> u64 uses alloc { mk2(CELL,id,i as u64,&mut t) }
+fn length(m: &Known, id: u64, t: &mut Terms) -> u64 uses alloc { let key = size_key(id,&mut t); np_map::get(&m.facts,key) }
+fn cell(m: &Known, id: u64, i: i128, t: &mut Terms) -> u64 uses alloc {
+    if i < 0 || i >= 512 { return 0; }
+    let key = cell_key(id,i,&mut t);
+    np_map::get(&m.facts,key)
+}
+fn differs(v: u64, want: u64) -> bool { v != 0 && v != want }
+fn cell_term(s: u64, i: i128, t: &mut Terms) -> u64 uses alloc { let at = np_num::lit(i,&mut t); seq_get(s,at,&mut t) }
+
+fn is_call(a: u64, t: &Terms) -> bool { kind(&t,a) == APP && kind(&t,arg(&t,a,0)) == SPECFN }
+
+// A projection of a variable with the variable that stands for its class.
+fn projection(m: &Known, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut path: Vec<u64> = vec_new();
+    let mut at = a;
+    while kind(&t,at) == PROJ {
+        push(&mut path,arg(&t,at,1));
+        at = arg(&t,at,0);
+        if path.len() > 16 || (!m.wide && path.len() > 1) { return 0; }
+    }
+    if kind(&t,at) != VAR { return 0; }
+    let root_part = root(&m,arg(&t,at,0));
+    let mut out = var(root_part,&mut t);
+    while path.len() > 0 { out = proj(out,np_map::pop(&mut path),&mut t); }
+    out
+}
+fn owner(path: u64, t: &Terms) -> u64 {
+    let mut at = path;
+    while kind(&t,at) == PROJ { at = arg(&t,at,0); }
+    arg(&t,at,0)
+}
+fn rebase(path: u64, id: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,path) != PROJ { return var(id,&mut t); }
+    let arg_part = arg(&t,path,0);
+    let inner = rebase(arg_part,id,&mut t);
+    let arg_part_2 = arg(&t,path,1);
+    proj(inner,arg_part_2,&mut t)
+}
+fn path_sort(m: &Known, d: &Definitions, path: u64, t: &Terms) -> u64 {
+    if kind(&t,path) != PROJ { return sort_of(&m,arg(&t,path,0)); }
+    let c = path_sort(&m,&d,arg(&t,path,0),&t);
+    if c == 0 { 0 } else { ob_datatypes::field_carrier(&d.bodies.types,c,arg(&t,path,1)) }
+}
+
+struct Range { lo: u64, hi: u64, body: u64 }
+fn bounded_range(id: u64, low: u64, high: u64, body: u64, t: &Terms) -> Range {
+    if !is_op(&t,low,LE) || !is_op(&t,high,LT) || !is_var(&t,right(&t,low),id) || !is_var(&t,left(&t,high),id) { return Range { lo: 0, hi: 0, body: 0 }; }
+    Range { lo: left(&t,low), hi: right(&t,high), body: body }
+}
+// The parts of a universal claim over a range of integers.
+fn range_body(id: u64, p: u64, t: &Terms) -> Range {
+    let none = Range { lo: 0, hi: 0, body: 0 };
+    let k = kind(&t,p);
+    let mut guard = 0u64;
+    let mut rest = 0u64;
+    let at = conditional(k);
+    if is_op(&t,p,IMP) { guard = left(&t,p); rest = right(&t,p); }
+    else if at != NO_SLOT {
+        if (k == CITE || k == CDITE) && kind(&t,arg(&t,p,0)) != PROP_C { return none; }
+        if kind(&t,arg(&t,p,at+2)) != TRUE { return none; }
+        guard = arg(&t,p,at);
+        rest = arg(&t,p,at+1);
+    } else { return none; }
+    if is_op(&t,guard,AND) { return bounded_range(id,left(&t,guard),right(&t,guard),rest,&t); }
+    if is_op(&t,rest,IMP) { return bounded_range(id,guard,left(&t,rest),right(&t,rest),&t); }
+    none
+}
+
+// ---- Values of variables ----------------------------------------------------------
+
+fn assign(m: &mut Known, e: &mut Eval, id: u64, v: u64, t: &mut Terms) uses alloc {
+    if sort_of(&m,id) != carrier(v,&mut t) || total(&mut e,v,&t) > MAX_SIZE { return; }
+    let own = root(&m,id);
+    let earlier = lookup(&e,own);
+    if earlier != 0 { if earlier != v { m.conflict = true; } return; }
+    m.changed = true;
+    learned(&mut e,own,v);
+    for i in 0usize..m.named.len() {
+        let other = m.named[i];
+        if root(&m,other) == own && other != own { drop_value(&mut e,other); learned(&mut e,other,v); }
+    }
+}
+
+// Give a list its value when the length and every cell are known.
+fn assemble(m: &mut Known, e: &mut Eval, id: u64, t: &mut Terms) uses alloc {
+    let n = length(&m,id,&mut t);
+    let c = sort_of(&m,id);
+    if n == 0 || !is_kind(c,LIST_C,&t) || int_of(n,&t) > 512 || lookup(&e,id) != 0 { return; }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,arg(&t,c,0));
+    for i in 0u64..int_of(n,&t) as u64 {
+        let v = cell(&m,id,i as i128,&mut t);
+        if v == 0 || carrier(v,&mut t) != arg(&t,c,0) { return; }
+        push(&mut xs,v);
+    }
+    let list = mk(LIST,&xs,&mut t);
+    assign(&mut m,&mut e,id,list,&mut t);
+}
+
+fn set_field(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, first: u64, t: &mut Terms) uses alloc {
+    let mut path = projection(&m,a,&mut t);
+    if path == 0 || carrier(first,&mut t) != path_sort(&m,&d,path,&t) { return; }
+    let mut v = first;
+    while kind(&t,path) == PROJ {
+        let earlier = np_map::get(&m.facts,path);
+        if earlier != 0 { if earlier != v { m.conflict = true; } }
+        else { put(&mut m,FACTS,path,v); m.stored += 1; m.changed = true; }
+        path = arg(&t,path,0);
+        let c = path_sort(&m,&d,path,&t);
+        let fields = ob_datatypes::record(&d.bodies.types,c);
+        let mut xs: Vec<u64> = vec_new();
+        push(&mut xs,c);
+        let n = ob_datatypes::size(&d.bodies.types,fields);
+        for i in 0usize..n {
+            let label = ob_datatypes::at(&d.bodies.types,fields,2*i);
+            let key = proj(path,label,&mut t);
+            let part = np_map::get(&m.facts,key);
+            if part == 0 { return; }
+            push(&mut xs,label);
+            push(&mut xs,part);
+        }
+        v = mk(STRUCT,&xs,&mut t);
+        if total(&mut e,v,&t) > MAX_SIZE { return; }
+    }
+    let arg_part = arg(&t,path,0);
+    assign(&mut m,&mut e,arg_part,v,&mut t);
+}
+
+// ---- Lists ------------------------------------------------------------------------
+
+// The variable for a field that is a list, or 0.
+fn field_list(m: &mut Known, d: &Definitions, path: u64, t: &mut Terms) -> u64 uses alloc {
+    let key = mk1(LISTED,path,&mut t);
+    let known = np_map::get(&m.facts,key);
+    if known != 0 { return known; }
+    if !m.wide { return 0; }
+    let c = path_sort(&m,&d,path,&t);
+    if !is_kind(c,LIST_C,&t) || m.lists.len()/2 >= 192 { return 0; }
+    let id = binder(b"list_field",&mut t);
+    put(&mut m,OUTER,id,c);
+    put(&mut m,FACTS,key,id);
+    push(&mut m.lists,path);
+    push(&mut m.lists,id);
+    id
+}
+// The same observation on the variable of a projected list, or 0.
+fn projected_observation(m: &mut Known, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let n = count(&t,a);
+    if n < 2 || kind(&t,arg(&t,a,1)) != PROJ { return 0; }
+    if applies(&t,a,1) != F_LEN && applies(&t,a,2) != F_GET && applies(&t,a,3) != F_SUBRANGE { return 0; }
+    let arg_part = arg(&t,a,1);
+    let path = projection(&m,arg_part,&mut t);
+    if path == 0 { return 0; }
+    let id = field_list(&mut m,&d,path,&mut t);
+    if id == 0 { return 0; }
+    let mut xs = operands(&t,a);
+    xs[1] = var(id,&mut t);
+    mk(APP,&xs,&mut t)
+}
+
+// Two list variables of one carrier as an ordered pair of classes.
+fn list_pair(m: &Known, a: u64, b: u64, t: &Terms) -> Pair {
+    let none = Pair { a: 0, b: 0 };
+    if kind(&t,a) != VAR || kind(&t,b) != VAR { return none; }
+    let i = root(&m,arg(&t,a,0));
+    let j = root(&m,arg(&t,b,0));
+    if !is_kind(sort_of(&m,i),LIST_C,&t) || sort_of(&m,i) != sort_of(&m,j) { return none; }
+    if i < j { Pair { a: i, b: j } } else { Pair { a: j, b: i } }
+}
+#[derive(Copy)]
+struct Pair { a: u64, b: u64 }
+fn list_equality(m: &mut Known, a: u64, b: u64, t: &Terms) uses alloc {
+    let p = list_pair(&m,a,b,&t);
+    if p.a == p.b || m.equal.len()/2 >= 256 { return; }
+    let mut i = 0usize;
+    while i < m.equal.len() { if m.equal[i] == p.a && m.equal[i+1] == p.b { return; } i += 2; }
+    push(&mut m.equal,p.a);
+    push(&mut m.equal,p.b);
+    m.changed = true;
+}
+fn same_list(m: &Known, a: u64, b: u64, t: &Terms) -> bool uses alloc {
+    if !m.wide { return false; }
+    let p = list_pair(&m,a,b,&t);
+    if p.a == 0 { return false; }
+    let mut reached: Vec<u64> = vec_new();
+    push(&mut reached,p.a);
+    let mut next = 0usize;
+    while next < reached.len() {
+        let at = reached[next];
+        if at == p.b { return true; }
+        next += 1;
+        let mut i = 0usize;
+        while i < m.equal.len() {
+            let mut other = 0u64;
+            if m.equal[i] == at { other = m.equal[i+1]; }
+            if m.equal[i+1] == at { other = m.equal[i]; }
+            if other != 0 && !np_map::contains(&reached,other) { push(&mut reached,other); }
+            i += 2;
+        }
+    }
+    false
+}
+
+// ---- Reading ----------------------------------------------------------------------
+
+fn clamped(x: i128, lo: i128, hi: i128) -> i128 { ob_ground::clamp(x,lo,hi) }
+
+// The key of a cell of a goal variable, or 0.
+fn slot_of(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,a,2) != F_GET || kind(&t,arg(&t,a,1)) != VAR { return 0; }
+    let id = arg(&t,arg(&t,a,1),0);
+    if sort_of(&m,id) == 0 { return 0; }
+    let arg_part = arg(&t,a,2);
+    let i = read(&mut m,&mut e,&d,arg_part,0,&mut t);
+    if !is_number(i,&t) || int_of(i,&t) < 0 || int_of(i,&t) >= 512 { return 0; }
+    let int_of_part = int_of(i,&t);
+    cell_key(root(&m,id),int_of_part,&mut t)
+}
+
+// The body of a call with every argument that has a small value replaced.
+fn expanded_call(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_call(a,&t) { return 0; }
+    let row = ob_bodies::body(&d.bodies,arg(&t,a,0));
+    if row == 0 || ob_bodies::result_carrier(&d.bodies,row) != c || m.unfolds == 0 { return 0; }
+    m.unfolds -= 1;
+    let mut xs: Vec<u64> = vec_new();
+    for i in 1usize..count(&t,a) {
+        let x = arg(&t,a,i);
+        let mut next = x;
+        if kind(&t,x) != VAR || !is_kind(sort_of(&m,arg(&t,x,0)),LIST_C,&t) {
+            let v = read(&mut m,&mut e,&d,x,0,&mut t);
+            if v != 0 && total(&mut e,v,&t) <= 96 { next = term_of(v,&mut t); }
+        }
+        push(&mut xs,next);
+    }
+    applied_body(&d.bodies,row,&xs,&m.outer,4096,&mut t)
+}
+
+// The bounds of an integer term: its value or the bounds of a cell.
+fn bounds_of(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, v: u64, t: &mut Terms) -> Pair uses alloc {
+    if is_number(v,&t) { return Pair { a: v, b: v }; }
+    let key = slot_of(&mut m,&mut e,&d,a,&mut t);
+    if key == 0 { return Pair { a: 0, b: 0 }; }
+    let lo = mk1(LOW,key,&mut t);
+    let hi = mk1(HIGH,key,&mut t);
+    Pair { a: np_map::get(&m.facts,lo), b: np_map::get(&m.facts,hi) }
+}
+fn below(a: u64, b: u64, strict: bool, t: &Terms) -> bool {
+    if a == 0 || b == 0 { return false; }
+    let x = int_of(a,&t);
+    let y = int_of(b,&t);
+    x < y || (!strict && x == y)
+}
+
+fn read_infix(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let op = arg(&t,a,0);
+    let l = left(&t,a);
+    let r = right(&t,a);
+    if (op == EQ || op == NE) && same_list(&m,l,r,&t) { return truth(op == EQ,&mut t); }
+    let x = read(&mut m,&mut e,&d,l,depth+1,&mut t);
+    if is_truth(x,&t) {
+        if !holds(x,&t) && op == AND { return x; }
+        if (!holds(x,&t) && op == IMP) || (holds(x,&t) && op == OR) { return truth(true,&mut t); }
+    }
+    let y = read(&mut m,&mut e,&d,r,depth+1,&mut t);
+    if x != 0 && y != 0 { return ob_ground::binary(op,x,y,&mut t); }
+    if is_truth(y,&t) && ((op == AND && !holds(y,&t)) || ((op == IMP || op == OR) && holds(y,&t))) { return y; }
+    let p = bounds_of(&mut m,&mut e,&d,l,x,&mut t);
+    if p.a == 0 && p.b == 0 { return 0; }
+    let q = bounds_of(&mut m,&mut e,&d,r,y,&mut t);
+    let mut yes = false;
+    let mut no = false;
+    if op == LE { yes = below(p.b,q.a,false,&t); no = below(q.b,p.a,true,&t); }
+    if op == LT { yes = below(p.b,q.a,true,&t); no = below(q.b,p.a,false,&t); }
+    if op == GT { yes = below(q.b,p.a,true,&t); no = below(p.b,q.a,false,&t); }
+    if op == GE { yes = below(q.b,p.a,false,&t); no = below(p.b,q.a,true,&t); }
+    if yes || no { truth(yes,&mut t) } else { 0 }
+}
+
+fn read_range(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let id = arg(&t,a,0);
+    let all = kind(&t,a) == FORALL;
+    let p = arg(&t,a,2);
+    if kind(&t,arg(&t,a,1)) != INT_C { return 0; }
+    let mut g = range_body(id,p,&t);
+    if !all {
+        if !is_op(&t,p,AND) || !is_op(&t,left(&t,p),AND) { return 0; }
+        g = bounded_range(id,left(&t,left(&t,p)),right(&t,left(&t,p)),right(&t,p),&t);
+    }
+    if g.lo == 0 || taken(&m,&e,id) { return 0; }
+    let l = read(&mut m,&mut e,&d,g.lo,depth+1,&mut t);
+    if !is_number(l,&t) { return 0; }
+    let h = read(&mut m,&mut e,&d,g.hi,depth+1,&mut t);
+    if !is_number(h,&t) { return 0; }
+    let lo = int_of(l,&t);
+    let hi = int_of(h,&t);
+    if hi > lo { let size = np_num::sub(hi,lo); if !size.good || size.v > 256 { return 0; } }
+    let mut complete = true;
+    let mut i = lo;
+    while i < hi {
+        let v = number(i,&mut t);
+        learned(&mut e,id,v);
+        let r = read(&mut m,&mut e,&d,g.body,depth+1,&mut t);
+        drop_value(&mut e,id);
+        if !is_truth(r,&t) { complete = false; }
+        else if holds(r,&t) != all { return truth(!all,&mut t); }
+        i += 1;
+    }
+    if complete { truth(all,&mut t) } else { 0 }
+}
+
+// An observation of an updated list or of a part of a list.
+fn sequence_observation(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let inner = arg(&t,a,1);
+    let size = applies(&t,a,1) == F_LEN;
+    if !size && applies(&t,a,2) != F_GET { return 0; }
+    let f = applies(&t,inner,3);
+    if f != F_SUBRANGE && f != F_UPDATE { return 0; }
+    let s = arg(&t,inner,1);
+    let whole = seq_len(s,&mut t);
+    if f == F_UPDATE {
+        if size { return read(&mut m,&mut e,&d,whole,depth+1,&mut t); }
+        let arg_part = arg(&t,a,2);
+        let j = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+        if !is_number(j,&t) { return 0; }
+        let arg_part_2 = arg(&t,inner,2);
+        let k = read(&mut m,&mut e,&d,arg_part_2,depth+1,&mut t);
+        if !is_number(k,&t) { return 0; }
+        if j == k && int_of(j,&t) >= 0 {
+            let n = read(&mut m,&mut e,&d,whole,depth+1,&mut t);
+            if !is_number(n,&t) { return 0; }
+            if int_of(j,&t) < int_of(n,&t) { let arg_part_3 = arg(&t,inner,3); return read(&mut m,&mut e,&d,arg_part_3,depth+1,&mut t); }
+        }
+        let int_of_part = int_of(j,&t);
+        let other = cell_term(s,int_of_part,&mut t);
+        return read(&mut m,&mut e,&d,other,depth+1,&mut t);
+    }
+    let n = read(&mut m,&mut e,&d,whole,depth+1,&mut t);
+    if !is_number(n,&t) || int_of(n,&t) < 0 { return 0; }
+    let arg_part_4 = arg(&t,inner,2);
+    let from = read(&mut m,&mut e,&d,arg_part_4,depth+1,&mut t);
+    if !is_number(from,&t) { return 0; }
+    let arg_part_5 = arg(&t,inner,3);
+    let to = read(&mut m,&mut e,&d,arg_part_5,depth+1,&mut t);
+    if !is_number(to,&t) { return 0; }
+    let lo = clamped(int_of(from,&t),0,int_of(n,&t));
+    let hi = clamped(int_of(to,&t),lo,int_of(n,&t));
+    if size { return number(hi-lo,&mut t); }
+    let arg_part_6 = arg(&t,a,2);
+    let i = read(&mut m,&mut e,&d,arg_part_6,depth+1,&mut t);
+    if !is_number(i,&t) || int_of(i,&t) < 0 || int_of(i,&t) >= hi-lo { return 0; }
+    let part = lo+int_of(i,&t);
+    let own = cell_term(s,part,&mut t);
+    read(&mut m,&mut e,&d,own,depth+1,&mut t)
+}
+
+// The observations of one variable. SKIP when the term is none of them.
+const SKIP: u64 = 18446744073709551615;
+fn read_variable(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if count(&t,a) < 2 || kind(&t,arg(&t,a,1)) != VAR { return SKIP; }
+    let named = arg(&t,arg(&t,a,1),0);
+    let id = root(&m,named);
+    if applies(&t,a,1) == F_ISSOME && np_map::get(&m.payload,id) != 0 { return ob_ground::flag(true,&mut t); }
+    if applies(&t,a,1) == F_LEN { return length(&m,id,&mut t); }
+    if applies(&t,a,2) == F_GET {
+        let arg_part = arg(&t,a,2);
+        let i = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+        return if is_number(i,&t) { let int_of_part = int_of(i,&t); cell(&m,id,int_of_part,&mut t) } else { 0 };
+    }
+    if applies(&t,a,3) != F_SUBRANGE || !m.wide { return SKIP; }
+    // Cells outside the part need not be known.
+    let c = sort_of(&m,id);
+    let n = length(&m,id,&mut t);
+    if !is_kind(c,LIST_C,&t) || n == 0 { return 0; }
+    let arg_part_2 = arg(&t,a,2);
+    let from = read(&mut m,&mut e,&d,arg_part_2,depth+1,&mut t);
+    if !is_number(from,&t) { return 0; }
+    let lo = clamped(int_of(from,&t),0,int_of(n,&t));
+    let arg_part_3 = arg(&t,a,3);
+    let to = read(&mut m,&mut e,&d,arg_part_3,depth+1,&mut t);
+    if !is_number(to,&t) { return 0; }
+    let hi = clamped(int_of(to,&t),lo,int_of(n,&t));
+    if hi-lo > 512 { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,arg(&t,c,0));
+    let mut i = lo;
+    while i < hi {
+        let v = cell(&m,id,i,&mut t);
+        if v == 0 || carrier(v,&mut t) != arg(&t,c,0) { return 0; }
+        push(&mut xs,v);
+        i += 1;
+    }
+    let out = mk(LIST,&xs,&mut t);
+    ob_ground::bounded(&mut e,out,&t)
+}
+
+fn read_application(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let view = projected_observation(&mut m,&d,a,&mut t);
+    if view != 0 { return read(&mut m,&mut e,&d,view,depth+1,&mut t); }
+    if m.wide && (head(&t,a) == F_LEN || head(&t,a) == F_GET) && count(&t,a) > 1 {
+        let v = sequence_observation(&mut m,&mut e,&d,a,depth,&mut t);
+        if v != 0 { return v; }
+    }
+    let own = read_variable(&mut m,&mut e,&d,a,depth,&mut t);
+    if own != SKIP { return own; }
+    let f = arg(&t,a,0);
+    let mut xs: Vec<u64> = vec_new();
+    for i in 1usize..count(&t,a) {
+        let arg_part = arg(&t,a,i);
+        let v = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+        if v == 0 {
+            // One cell or the length of a list can be enough for the body.
+            if kind(&t,f) != SPECFN { return 0; }
+            let row = ob_bodies::body(&d.bodies,f);
+            if row == 0 { return 0; }
+            let body = expanded_call(&mut m,&mut e,&d,a,ob_bodies::result_carrier(&d.bodies,row),&mut t);
+            return if body == 0 { 0 } else { read(&mut m,&mut e,&d,body,depth+1,&mut t) };
+        }
+        push(&mut xs,v);
+    }
+    if kind(&t,f) == CONST {
+        let v = ob_ground::builtin(&mut e,&d.bodies,f,&xs,&mut t);
+        return ob_ground::bounded(&mut e,v,&t);
+    }
+    if kind(&t,f) != SPECFN { return 0; }
+    for i in 0usize..xs.len() { let closed_part = term_of(xs[i],&mut t); xs[i] = closed_part; }
+    let closed = app(f,&xs,&mut t);
+    ob_ground::run_closed(&mut e,&d.bodies,closed,&mut t)
+}
+
+fn read(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 96 || e.fuel == 0 { return 0; }
+    let k = kind(&t,a);
+    if k == FORALL { for i in 0usize..m.universals.len() { if same_formula(m.universals[i],a,&t) { return truth(true,&mut t); } } }
+    let v = run(&mut e,&d.bodies,a,&mut t);
+    if v != 0 { return v; }
+    if is_call(a,&t) { let known = np_map::get(&m.facts,a); if known != 0 { return known; } }
+    if e.fuel == 0 { return 0; }
+    e.fuel -= 1;
+    if k == APP { return read_application(&mut m,&mut e,&d,a,depth,&mut t); }
+    if k == PROJ { let path = projection(&m,a,&mut t); return if path == 0 { 0 } else { np_map::get(&m.facts,path) }; }
+    if k == INFIX { return read_infix(&mut m,&mut e,&d,a,depth,&mut t); }
+    if k == LET {
+        let id = arg(&t,a,0);
+        if taken(&m,&e,id) { return 0; }
+        let arg_part = arg(&t,a,2);
+        let x = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+        if x == 0 || carrier(x,&mut t) != arg(&t,a,1) { return 0; }
+        learned(&mut e,id,x);
+        let arg_part_2 = arg(&t,a,3);
+        let out = read(&mut m,&mut e,&d,arg_part_2,depth+1,&mut t);
+        drop_value(&mut e,id);
+        return out;
+    }
+    if k == FORALL || k == EXISTS { return read_range(&mut m,&mut e,&d,a,depth,&mut t); }
+    let at = conditional(k);
+    if at != NO_SLOT {
+        let arg_part_3 = arg(&t,a,at);
+        let c = read(&mut m,&mut e,&d,arg_part_3,depth+1,&mut t);
+        if !is_truth(c,&t) { return 0; }
+        let arg_part_4 = arg(&t,a,if holds(c,&t) { at+1 } else { at+2 });
+        return read(&mut m,&mut e,&d,arg_part_4,depth+1,&mut t);
+    }
+    if k == NOT {
+        let arg_part_5 = arg(&t,a,0);
+        let x = read(&mut m,&mut e,&d,arg_part_5,depth+1,&mut t);
+        return if is_truth(x,&t) { let part = !holds(x,&t); truth(part,&mut t) } else { 0 };
+    }
+    0
+}
+
+// ---- Calls with integer results ---------------------------------------------------
+
+fn uses_alias(m: &Known, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { return np_map::get(&m.alias,arg(&t,a,0)) != 0; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT { if uses_alias(&m,arg(&t,a,slot(k,n,i)),&t) { return true; } i += 1; }
+    false
+}
+
+fn image_of(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, room: &mut usize, t: &mut Terms) -> Span uses alloc {
+    let none = Span { good: false, lo: 0, hi: 0 };
+    if room == 0 { return none; }
+    room -= 1;
+    if depth > 72 || e.fuel == 0 { return none; }
+    let mut v = run(&mut e,&d.bodies,a,&mut t);
+    if !is_number(v,&t) && is_call(a,&t) { v = np_map::get(&m.facts,a); }
+    if is_number(v,&t) { return ob_interval::span(int_of(v,&t),int_of(v,&t)); }
+    let key = slot_of(&mut m,&mut e,&d,a,&mut t);
+    if key != 0 {
+        v = np_map::get(&m.facts,key);
+        if is_number(v,&t) { return ob_interval::span(int_of(v,&t),int_of(v,&t)); }
+        let low = mk1(LOW,key,&mut t);
+        let high = mk1(HIGH,key,&mut t);
+        let lo = np_map::get(&m.facts,low);
+        let hi = np_map::get(&m.facts,high);
+        if lo != 0 && hi != 0 { return ob_interval::span(int_of(lo,&t),int_of(hi,&t)); }
+    }
+    let k = kind(&t,a);
+    if k == INFIX {
+        let left_part = left(&t,a);
+        let x = image_of(&mut m,&mut e,&d,left_part,depth+1,&mut room,&mut t);
+        if !x.good { return x; }
+        let right_part = right(&t,a);
+        let y = image_of(&mut m,&mut e,&d,right_part,depth+1,&mut room,&mut t);
+        return ob_interval::arithmetic(arg(&t,a,0),x,y);
+    }
+    let at = choice(k);
+    if at != NO_SLOT {
+        if k == CITE && kind(&t,arg(&t,a,0)) != INT_C { return none; }
+        let arg_part = arg(&t,a,at);
+        let c = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+        if is_truth(c,&t) { let arg_part_2 = arg(&t,a,if holds(c,&t) { at+1 } else { at+2 }); return image_of(&mut m,&mut e,&d,arg_part_2,depth+1,&mut room,&mut t); }
+        let arg_part_3 = arg(&t,a,at+1);
+        let x = image_of(&mut m,&mut e,&d,arg_part_3,depth+1,&mut room,&mut t);
+        if !x.good { return x; }
+        let arg_part_4 = arg(&t,a,at+2);
+        let y = image_of(&mut m,&mut e,&d,arg_part_4,depth+1,&mut room,&mut t);
+        if !y.good { return y; }
+        return ob_interval::span(if x.lo < y.lo { x.lo } else { y.lo },if x.hi > y.hi { x.hi } else { y.hi });
+    }
+    if k != APP { return none; }
+    let c = leaf(INT_C,&mut t);
+    let body = expanded_call(&mut m,&mut e,&d,a,c,&mut t);
+    if body == 0 { return none; }
+    image_of(&mut m,&mut e,&d,body,depth+1,&mut room,&mut t)
+}
+
+fn observe_integer_call(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, v: u64, depth: usize, t: &mut Terms) uses alloc {
+    if !m.wide || m.calls >= 192 { return; }
+    let row = ob_bodies::body(&d.bodies,arg(&t,a,0));
+    if row == 0 || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != INT_C || !small(a,&m.outer,96,&t) || uses_alias(&m,a,&t) { return; }
+    let earlier = np_map::get(&m.facts,a);
+    if earlier != 0 { if earlier != v { m.conflict = true; } return; }
+    if m.branches == 0 {
+        let mut room = 192usize;
+        let s = image_of(&mut m,&mut e,&d,a,depth,&mut room,&mut t);
+        if s.good && (int_of(v,&t) < s.lo || s.hi < int_of(v,&t)) { m.conflict = true; }
+    }
+    put(&mut m,FACTS,a,v);
+    m.calls += 1;
+    m.changed = true;
+}
+
+// ---- A term with a known value ----------------------------------------------------
+
+// total = digit + radix * rest with a digit in [0, radix) determines both.
+fn unroll_sum(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, b: u64, sum: i128, depth: usize, t: &mut Terms) uses alloc {
+    let x = read(&mut m,&mut e,&d,a,0,&mut t);
+    if is_number(x,&t) {
+        let rest = np_num::sub(sum,int_of(x,&t));
+        if rest.good { let v = number(rest.v,&mut t); value_at(&mut m,&mut e,&d,b,v,depth+1,&mut t); }
+        return;
+    }
+    if !is_op(&t,b,MUL) { return; }
+    let first = kind(&t,left(&t,b)) == INT;
+    let factor = if first { left(&t,b) } else { right(&t,b) };
+    let rest = if first { right(&t,b) } else { left(&t,b) };
+    let radix = np_num::int_value(&t,factor);
+    if !radix.good { return; }
+    let key = slot_of(&mut m,&mut e,&d,a,&mut t);
+    if key == 0 { return; }
+    let low = mk1(LOW,key,&mut t);
+    let high = mk1(HIGH,key,&mut t);
+    let lo = np_map::get(&m.facts,low);
+    let hi = np_map::get(&m.facts,high);
+    if lo == 0 || hi == 0 || radix.v <= 0 || int_of(lo,&t) < 0 || int_of(hi,&t) >= radix.v { return; }
+    let digit = number(np_num::rem(sum,radix.v),&mut t);
+    value_at(&mut m,&mut e,&d,a,digit,depth+1,&mut t);
+    let quotient = np_num::div(sum,radix.v);
+    let q = number(quotient.v,&mut t);
+    value_at(&mut m,&mut e,&d,rest,q,depth+1,&mut t);
+}
+
+fn value_of_conditional(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, v: u64, depth: usize, t: &mut Terms) uses alloc {
+    let at = conditional(kind(&t,a));
+    let p = arg(&t,a,at);
+    let c = read(&mut m,&mut e,&d,p,0,&mut t);
+    if is_truth(c,&t) { let arg_part = arg(&t,a,if holds(c,&t) { at+1 } else { at+2 }); value_at(&mut m,&mut e,&d,arg_part,v,depth+1,&mut t); return; }
+    if !m.wide { return; }
+    // A branch with another value is impossible.
+    for side in 1usize..3 {
+        let arg_part_2 = arg(&t,a,at+side);
+        let x = read(&mut m,&mut e,&d,arg_part_2,depth+1,&mut t);
+        if !differs(x,v) { continue; }
+        let other = truth(side == 2,&mut t);
+        value_at(&mut m,&mut e,&d,p,other,depth+1,&mut t);
+        let arg_part_3 = arg(&t,a,at+3-side);
+        value_at(&mut m,&mut e,&d,arg_part_3,v,depth+1,&mut t);
+        return;
+    }
+    if m.values == 0 || !is_number(v,&t) { return; }
+    m.values -= 1;
+    for side in 1usize..3 {
+        let arm = arg(&t,a,at+side);
+        let s = mark(&m,&e);
+        m.branches = 0;
+        m.values = 0;
+        value_at(&mut m,&mut e,&d,arm,v,depth+1,&mut t);
+        let mut impossible = m.conflict;
+        if !impossible {
+            let test = read(&mut m,&mut e,&d,p,depth+1,&mut t);
+            impossible = is_truth(test,&t) && holds(test,&t) != (side == 1);
+        }
+        if !impossible { let x = read(&mut m,&mut e,&d,arm,depth+1,&mut t); impossible = differs(x,v); }
+        back(&mut m,&mut e,&s);
+        if impossible {
+            let other = truth(side == 2,&mut t);
+            value_at(&mut m,&mut e,&d,p,other,depth+1,&mut t);
+            let arg_part_4 = arg(&t,a,at+3-side);
+            value_at(&mut m,&mut e,&d,arg_part_4,v,depth+1,&mut t);
+            return;
+        }
+    }
+}
+
+fn value_of_infix(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, v: u64, depth: usize, t: &mut Terms) uses alloc {
+    let op = arg(&t,a,0);
+    let l = left(&t,a);
+    let r = right(&t,a);
+    if op == SUB && m.wide && is_number(v,&t) {
+        let x = read(&mut m,&mut e,&d,l,0,&mut t);
+        if is_number(x,&t) {
+            let n = np_num::sub(int_of(x,&t),int_of(v,&t));
+            if n.good { let y = number(n.v,&mut t); value_at(&mut m,&mut e,&d,r,y,depth+1,&mut t); }
+            return;
+        }
+        let y = read(&mut m,&mut e,&d,r,0,&mut t);
+        if !is_number(y,&t) { return; }
+        let n = np_num::add(int_of(v,&t),int_of(y,&t));
+        if n.good { let z = number(n.v,&mut t); value_at(&mut m,&mut e,&d,l,z,depth+1,&mut t); }
+        return;
+    }
+    if (op == AND && holds(v,&t)) || (op == OR && kind(&t,v) == FALSE) {
+        value_at(&mut m,&mut e,&d,l,v,depth+1,&mut t);
+        value_at(&mut m,&mut e,&d,r,v,depth+1,&mut t);
+        return;
+    }
+    if op == IMP && m.wide && kind(&t,v) == FALSE {
+        fact(&mut m,&mut e,&d,l,depth+1,&mut t);
+        value_at(&mut m,&mut e,&d,r,v,depth+1,&mut t);
+        return;
+    }
+    if op == ADD && is_number(v,&t) {
+        let sum = int_of(v,&t);
+        unroll_sum(&mut m,&mut e,&d,l,r,sum,depth,&mut t);
+        unroll_sum(&mut m,&mut e,&d,r,l,sum,depth,&mut t);
+        return;
+    }
+    if op == MUL && is_number(v,&t) {
+        for side in 0usize..2 {
+            let x = read(&mut m,&mut e,&d,if side == 0 { l } else { r },0,&mut t);
+            if !is_number(x,&t) || int_of(x,&t) == 0 { continue; }
+            let n = int_of(x,&t);
+            // An exact quotient is the same for every rounding.
+            let q = np_num::div(int_of(v,&t),n);
+            if q.good && np_num::rem(int_of(v,&t),n) == 0 { let y = number(q.v,&mut t); value_at(&mut m,&mut e,&d,if side == 0 { r } else { l },y,depth+1,&mut t); }
+            return;
+        }
+        return;
+    }
+    if op != EQ { return; }
+    for side in 0usize..2 {
+        let x = read(&mut m,&mut e,&d,if side == 0 { l } else { r },0,&mut t);
+        if x == 0 { continue; }
+        let other = if side == 0 { r } else { l };
+        if holds(v,&t) { value_at(&mut m,&mut e,&d,other,x,depth+1,&mut t); return; }
+        if kind(&t,v) != FALSE { return; }
+        let mut y = 0u64;
+        if is_truth(x,&t) { let part = !holds(x,&t); y = truth(part,&mut t); }
+        if ob_ground::is_flag(x,&t) { let kind_part = kind(&t,x) == BFALSE; y = ob_ground::flag(kind_part,&mut t); }
+        if y != 0 { value_at(&mut m,&mut e,&d,other,y,depth+1,&mut t); }
+        return;
+    }
+}
+
+fn set_length(m: &mut Known, e: &mut Eval, id: u64, v: u64, t: &mut Terms) uses alloc {
+    let key = size_key(id,&mut t);
+    let earlier = np_map::get(&m.facts,key);
+    if earlier == 0 { m.changed = true; m.stored += 1; }
+    if differs(earlier,v) { m.conflict = true; }
+    put(&mut m,FACTS,key,v);
+    assemble(&mut m,&mut e,id,&mut t);
+}
+fn set_cell(m: &mut Known, e: &mut Eval, id: u64, i: i128, v: u64, t: &mut Terms) uses alloc {
+    let key = cell_key(id,i,&mut t);
+    if m.wide && is_number(v,&t) {
+        let low = mk1(LOW,key,&mut t);
+        let high = mk1(HIGH,key,&mut t);
+        let lo = np_map::get(&m.facts,low);
+        let hi = np_map::get(&m.facts,high);
+        if below(v,lo,true,&t) || below(hi,v,true,&t) { m.conflict = true; }
+    }
+    let earlier = np_map::get(&m.facts,key);
+    if earlier == 0 { m.changed = true; m.stored += 1; }
+    if differs(earlier,v) { m.conflict = true; }
+    put(&mut m,FACTS,key,v);
+    assemble(&mut m,&mut e,id,&mut t);
+}
+
+fn value_of_application(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, v: u64, depth: usize, t: &mut Terms) uses alloc {
+    if is_call(a,&t) {
+        if is_number(v,&t) { observe_integer_call(&mut m,&mut e,&d,a,v,depth,&mut t); }
+        let c = carrier(v,&mut t);
+        let body = if c == 0 { 0 } else { expanded_call(&mut m,&mut e,&d,a,c,&mut t) };
+        if body != 0 { value_at(&mut m,&mut e,&d,body,v,depth+1,&mut t); }
+        return;
+    }
+    if applies(&t,a,1) == F_DECIDE {
+        if ob_ground::is_flag(v,&t) { let kind_part = kind(&t,v) == BTRUE; let p = truth(kind_part,&mut t); let arg_part = arg(&t,a,1); value_at(&mut m,&mut e,&d,arg_part,p,depth+1,&mut t); }
+        return;
+    }
+    if applies(&t,a,1) == F_SOME {
+        if is_present(v,&t) { let arg_part_2 = arg(&t,a,1); let arg_part_3 = arg(&t,v,1); value_at(&mut m,&mut e,&d,arg_part_2,arg_part_3,0,&mut t); }
+        return;
+    }
+    if count(&t,a) < 2 || kind(&t,arg(&t,a,1)) != VAR { return; }
+    let s = arg(&t,a,1);
+    let id = arg(&t,s,0);
+    let c = sort_of(&m,id);
+    if applies(&t,a,1) == F_ISSOME && ob_ground::is_flag(v,&t) {
+        if kind(&t,v) == BTRUE { if m.wide { let content = some_payload(&mut m,id,&mut t); } return; }
+        if np_map::get(&m.payload,root(&m,id)) != 0 { m.conflict = true; }
+        absent(&mut m,&mut e,id,&mut t);
+        return;
+    }
+    if applies(&t,a,3) == F_SUBRANGE && is_list(v,&t) && m.wide {
+        let n = length(&m,root(&m,id),&mut t);
+        let arg_part_4 = arg(&t,a,2);
+        let from = read(&mut m,&mut e,&d,arg_part_4,depth+1,&mut t);
+        let arg_part_5 = arg(&t,a,3);
+        let to = read(&mut m,&mut e,&d,arg_part_5,depth+1,&mut t);
+        if n == 0 || !is_number(from,&t) || !is_number(to,&t) { return; }
+        let lo = clamped(int_of(from,&t),0,int_of(n,&t));
+        let hi = clamped(int_of(to,&t),lo,int_of(n,&t));
+        if hi-lo != (count(&t,v)-1) as i128 { m.conflict = true; return; }
+        for i in 1usize..count(&t,v) {
+            let own = cell_term(s,lo+((i-1) as i128),&mut t);
+            let arg_part_6 = arg(&t,v,i);
+            value_at(&mut m,&mut e,&d,own,arg_part_6,depth+1,&mut t);
+        }
+        return;
+    }
+    if applies(&t,a,1) == F_LEN && is_number(v,&t) && c != 0 {
+        let most = if m.wide { 67108864i128 } else { 512i128 };
+        if int_of(v,&t) >= 0 && int_of(v,&t) <= most { let root_part = root(&m,id); set_length(&mut m,&mut e,root_part,v,&mut t); }
+        return;
+    }
+    if applies(&t,a,2) == F_GET && c != 0 {
+        let arg_part_7 = arg(&t,a,2);
+        let i = read(&mut m,&mut e,&d,arg_part_7,0,&mut t);
+        if is_number(i,&t) && int_of(i,&t) >= 0 && int_of(i,&t) < 512 { let root_part_2 = root(&m,id); let int_of_part = int_of(i,&t); set_cell(&mut m,&mut e,root_part_2,int_of_part,v,&mut t); }
+    }
+}
+
+fn value_at(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, v: u64, depth: usize, t: &mut Terms) uses alloc {
+    if depth >= 72 || e.fuel == 0 { return; }
+    e.fuel -= 1;
+    let k = kind(&t,a);
+    // A true predicate gives everything that follows from it, also when it
+    // is the opposite of an impossible branch.
+    let connective = k == INFIX && (arg(&t,a,0) == AND || arg(&t,a,0) == OR || arg(&t,a,0) == IMP || arg(&t,a,0) == IFF);
+    if m.wide && holds(v,&t) && (is_call(a,&t) || k == FORALL || connective) { fact(&mut m,&mut e,&d,a,depth+1,&mut t); return; }
+    if m.wide && (k == INT || k == NAT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == NONE) {
+        let x = run(&mut e,&d.bodies,a,&mut t);
+        if differs(x,v) { m.conflict = true; }
+        return;
+    }
+    if k == APP {
+        let view = projected_observation(&mut m,&d,a,&mut t);
+        if view != 0 { value_at(&mut m,&mut e,&d,view,v,depth+1,&mut t); return; }
+        value_of_application(&mut m,&mut e,&d,a,v,depth,&mut t);
+        return;
+    }
+    if conditional(k) != NO_SLOT { value_of_conditional(&mut m,&mut e,&d,a,v,depth,&mut t); return; }
+    if k == INFIX { value_of_infix(&mut m,&mut e,&d,a,v,depth,&mut t); return; }
+    if k == NOT {
+        if is_truth(v,&t) { let part = !holds(v,&t); let other = truth(part,&mut t); let arg_part = arg(&t,a,0); value_at(&mut m,&mut e,&d,arg_part,other,depth+1,&mut t); }
+        return;
+    }
+    if k == VAR { let arg_part_2 = arg(&t,a,0); assign(&mut m,&mut e,arg_part_2,v,&mut t); return; }
+    if k == PROJ { set_field(&mut m,&mut e,&d,a,v,&mut t); return; }
+    if k != STRUCT || kind(&t,v) != STRUCT || arg(&t,a,0) != arg(&t,v,0) { return; }
+    let mut i = 1usize;
+    while i < count(&t,a) {
+        let at = ob_ground::field_slot(v,arg(&t,a,i),&t);
+        if at != 0 { let arg_part_3 = arg(&t,a,i+1); let arg_part_4 = arg(&t,v,at); value_at(&mut m,&mut e,&d,arg_part_3,arg_part_4,0,&mut t); }
+        i += 2;
+    }
+}
+
+// ---- Options ----------------------------------------------------------------------
+
+// The variable for the content of an option that is present, or 0.
+fn some_payload(m: &mut Known, id: u64, t: &mut Terms) -> u64 uses alloc {
+    let own = root(&m,id);
+    let known = np_map::get(&m.payload,own);
+    if known != 0 { return known; }
+    let c = sort_of(&m,own);
+    if !is_kind(c,OPTION_C,&t) { return 0; }
+    let fresh = binder(b"option_value",&mut t);
+    put(&mut m,OUTER,fresh,arg(&t,c,0));
+    put(&mut m,PAYLOAD,own,fresh);
+    push(&mut m.options,own);
+    m.changed = true;
+    fresh
+}
+fn bind_some(m: &mut Known, option: u64, content: u64, t: &Terms) uses alloc {
+    let own = root(&m,option);
+    let v = root(&m,content);
+    let c = sort_of(&m,own);
+    if !is_kind(c,OPTION_C,&t) || sort_of(&m,v) != arg(&t,c,0) || np_map::get(&m.payload,own) != 0 { return; }
+    put(&mut m,PAYLOAD,own,v);
+    push(&mut m.options,own);
+    m.changed = true;
+}
+fn absent(m: &mut Known, e: &mut Eval, id: u64, t: &mut Terms) uses alloc {
+    let c = sort_of(&m,id);
+    if !is_kind(c,OPTION_C,&t) { return; }
+    let arg_part = arg(&t,c,0);
+    let v = mk1(NONE,arg_part,&mut t);
+    assign(&mut m,&mut e,id,v,&mut t);
+}
+fn assemble_options(m: &mut Known, e: &mut Eval, t: &mut Terms) uses alloc {
+    let mut found: Vec<u64> = vec_new();
+    for i in 0usize..m.options.len() {
+        let own = m.options[i];
+        let v = lookup(&e,root(&m,np_map::get(&m.payload,own)));
+        if v == 0 || carrier(v,&mut t) == 0 { continue; }
+        push(&mut found,own);
+        push(&mut found,call1(b"some",v,&mut t));
+    }
+    let mut i = 0usize;
+    while i < found.len() { assign(&mut m,&mut e,found[i],found[i+1],&mut t); i += 2; }
+}
+
+// The arm for a present option, whose binder names the content here only.
+fn payload_fact(m: &mut Known, e: &mut Eval, d: &Definitions, id: u64, body: u64, content: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if id == 0 { fact(&mut m,&mut e,&d,body,depth+1,&mut t); return true; }
+    if taken(&m,&e,id) { return false; }
+    let c = sort_of(&m,content);
+    put(&mut m,OUTER,id,c);
+    put(&mut m,ALIAS,id,content);
+    push(&mut m.named,id);
+    let v = lookup(&e,content);
+    if v != 0 { learned(&mut e,id,v); }
+    fact(&mut m,&mut e,&d,body,depth+1,&mut t);
+    drop_value(&mut e,id);
+    put(&mut m,ALIAS,id,0);
+    put(&mut m,OUTER,id,0);
+    let gone = np_map::pop(&mut m.named);
+    true
+}
+
+// Whether a universal hypothesis about this option refutes its value.
+fn excluded(m: &Known, e: &mut Eval, d: &Definitions, id: u64, t: &mut Terms) -> bool uses alloc {
+    for i in 0usize..m.universals.len() {
+        let u = m.universals[i];
+        let body = arg(&t,u,2);
+        if !is_op(&t,body,IMP) || !is_op(&t,left(&t,body),EQ) { continue; }
+        let l = left(&t,left(&t,body));
+        let r = right(&t,left(&t,body));
+        let near = (kind(&t,l) == VAR && root(&m,arg(&t,l,0)) == root(&m,id)) || (kind(&t,r) == VAR && root(&m,arg(&t,r,0)) == root(&m,id));
+        if !near { continue; }
+        let v = run(&mut e,&d.bodies,u,&mut t);
+        if v != 0 && kind(&t,v) == FALSE { return true; }
+    }
+    false
+}
+
+fn refuted(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    let v = read(&mut m,&mut e,&d,a,depth,&mut t);
+    v != 0 && kind(&t,v) == FALSE
+}
+
+// A match on an option variable. Both arms are tried on their own when the
+// option is not known to be present.
+fn option_contract(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    let s = arg(&t,a,0);
+    if kind(&t,s) != VAR || count(&t,a) != 5 { return false; }
+    let id = arg(&t,s,0);
+    if lookup(&e,id) != 0 { return false; }
+    let first = kind(&t,arg(&t,a,1));
+    let second = kind(&t,arg(&t,a,3));
+    if !(first == P_SOME && second == P_NONE) && !(first == P_NONE && second == P_SOME) { return false; }
+    let at = if first == P_SOME { 1usize } else { 3usize };
+    let local = np_term::pattern_binder(&t,arg(&t,a,at));
+    let body = arg(&t,a,at+1);
+    let missing = arg(&t,a,if at == 1 { 4usize } else { 2usize });
+    if np_map::get(&m.payload,root(&m,id)) == 0 && !refuted(&mut m,&mut e,&d,missing,depth+1,&mut t) {
+        if m.branches == 0 { return false; }
+        m.branches -= 1;
+        let start = mark(&m,&e);
+        m.branches = 0;
+        let content = some_payload(&mut m,id,&mut t);
+        if content == 0 { back(&mut m,&mut e,&start); return false; }
+        // A later part of the arm can fix a field that an earlier one reads.
+        for pass in 0usize..4 {
+            m.changed = false;
+            m.unfolds = 256;
+            let used = payload_fact(&mut m,&mut e,&d,local,body,content,depth,&mut t);
+            assemble_options(&mut m,&mut e,&mut t);
+            if m.conflict || !m.changed || e.fuel == 0 { break; }
+        }
+        let mut impossible = refuted(&mut m,&mut e,&d,a,depth+1,&mut t) || m.conflict;
+        let candidate = lookup(&e,id);
+        if candidate != 0 {
+            if excluded(&m,&mut e,&d,id,&mut t) { impossible = true; }
+            let mut i = start.env.len();
+            let mut earlier = 0u64;
+            while i > 0 && earlier == 0 { i -= 2; if start.env[i] == root(&m,id) { earlier = start.env[i+1]; } }
+            if differs(earlier,candidate) { impossible = true; }
+        }
+        back(&mut m,&mut e,&start);
+        if impossible {
+            absent(&mut m,&mut e,id,&mut t);
+            fact(&mut m,&mut e,&d,missing,depth+1,&mut t);
+            return true;
+        }
+        // The arm for an absent option can fix values of its own.
+        let again = mark(&m,&e);
+        m.branches = 0;
+        absent(&mut m,&mut e,id,&mut t);
+        fact(&mut m,&mut e,&d,missing,depth+1,&mut t);
+        let mut possible = false;
+        if !m.conflict { possible = !refuted(&mut m,&mut e,&d,missing,depth+1,&mut t); }
+        back(&mut m,&mut e,&again);
+        if possible { return false; }
+    }
+    let content = some_payload(&mut m,id,&mut t);
+    if content == 0 { return false; }
+    payload_fact(&mut m,&mut e,&d,local,body,content,depth,&mut t)
+}
+
+// ---- Codecs -----------------------------------------------------------------------
+
+fn radix_of(m: &mut Known, d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let f = arg(&t,a,0);
+    let known = np_map::get(&m.codecs,f);
+    if known != 0 { return known; }
+    let codec = if count(&t,a) == 4 { f } else { ob_footprint::prefix_codec(&d,f,&mut t) };
+    let mut out = SKIP;
+    if codec != 0 { let r = ob_footprint::radix_codec_radix(&d,codec,&mut t); if r.good { out = number(r.v,&mut t); } }
+    np_map::set(&mut m.codecs,f,out);
+    out
+}
+
+// A known value fixes every digit of its encoding.
+fn encoded_digits(m: &mut Known, e: &mut Eval, d: &Definitions, s: u64, at: i128, length_value: u64, value: i128, radix: i128, depth: usize, t: &mut Terms) -> bool uses alloc {
+    let mut v = value;
+    if v < 0 { m.conflict = true; return false; }
+    for j in 0u64..128 {
+        let i = np_num::add(at,j as i128);
+        if !i.good { return false; }
+        if is_number(length_value,&t) && i.v >= int_of(length_value,&t) { m.conflict = true; return false; }
+        let mut byte = v;
+        if v >= radix {
+            let marked = np_num::add(radix,np_num::rem(v,radix));
+            if !marked.good { return false; }
+            byte = marked.v;
+        }
+        let own = cell_term(s,i.v,&mut t);
+        let digit = number(byte,&mut t);
+        value_at(&mut m,&mut e,&d,own,digit,depth+1,&mut t);
+        let x = read(&mut m,&mut e,&d,own,depth+1,&mut t);
+        if differs(x,digit) { m.conflict = true; }
+        if m.conflict || v < radix { return true; }
+        let next = np_num::div(v,radix);
+        v = next.v;
+    }
+    true
+}
+
+fn codec_fact(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    let n = count(&t,a)-1;
+    if !is_call(a,&t) || (n != 3 && n != 5) { return; }
+    let r = radix_of(&mut m,&d,a,&mut t);
+    if r == SKIP { return; }
+    let radix = int_of(r,&t);
+    let s = arg(&t,a,1);
+    let arg_part = arg(&t,a,2);
+    let start = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+    if !is_number(start,&t) { return; }
+    let mut compact = true;
+    if n == 5 {
+        let arg_part_2 = arg(&t,a,4);
+        let mode = read(&mut m,&mut e,&d,arg_part_2,depth+1,&mut t);
+        if !ob_ground::is_flag(mode,&t) { return; }
+        compact = kind(&t,mode) == BTRUE;
+    }
+    let at = int_of(start,&t);
+    if at < 0 { return; }
+    let whole = seq_len(s,&mut t);
+    let size = read(&mut m,&mut e,&d,whole,depth+1,&mut t);
+    if compact {
+        let arg_part_3 = arg(&t,a,n);
+        let v = read(&mut m,&mut e,&d,arg_part_3,depth+1,&mut t);
+        if is_number(v,&t) {
+            let known_value = int_of(v,&t);
+            if !encoded_digits(&mut m,&mut e,&d,s,at,size,known_value,radix,depth,&mut t) { return; }
+        }
+    }
+    let mut value = 0i128;
+    let mut scale = 1i128;
+    for j in 0u64..16 {
+        let i = np_num::add(at,j as i128);
+        if !i.good { return; }
+        if compact && is_number(size,&t) && i.v >= int_of(size,&t) { m.conflict = true; return; }
+        let own = cell_term(s,i.v,&mut t);
+        let x = read(&mut m,&mut e,&d,own,depth+1,&mut t);
+        if !is_number(x,&t) { return; }
+        let byte = int_of(x,&t);
+        // A longer encoding cannot end in a zero digit.
+        if byte < 0 || (compact && (np_num::div(byte,radix).v >= 2 || (j > 0 && byte == 0))) { if compact { m.conflict = true; } return; }
+        let digit = if compact { np_num::rem(byte,radix) } else { byte };
+        let part = np_num::mul(scale,digit);
+        if !part.good { return; }
+        let sum = np_num::add(value,part.v);
+        if !sum.good { return; }
+        value = sum.v;
+        if (compact && byte < radix) || (!compact && j == 7) {
+            let end = np_num::add(i.v,1);
+            if !end.good { return; }
+            // The digits only propose a value. The predicate itself must
+            // hold for it.
+            let mut xs = operands(&t,a);
+            xs[n] = np_num::lit(value,&mut t);
+            if n == 5 { xs[3] = np_num::lit(end.v,&mut t); }
+            let candidate = mk(APP,&xs,&mut t);
+            let ok = read(&mut m,&mut e,&d,candidate,depth+1,&mut t);
+            if !holds(ok,&t) { return; }
+            let v = number(value,&mut t);
+            let arg_part_4 = arg(&t,a,n);
+            value_at(&mut m,&mut e,&d,arg_part_4,v,depth+1,&mut t);
+            if n == 5 { let stop = number(end.v,&mut t); let arg_part_5 = arg(&t,a,3); value_at(&mut m,&mut e,&d,arg_part_5,stop,depth+1,&mut t); }
+            return;
+        }
+        let next = np_num::mul(scale,if compact { radix } else { 256 });
+        if !next.good { return; }
+        scale = next.v;
+    }
+}
+
+// ---- Facts ------------------------------------------------------------------------
+
+// after = update before i x keeps every other cell.
+fn update_fact(m: &mut Known, e: &mut Eval, d: &Definitions, after: u64, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    if kind(&t,after) != VAR || applies(&t,a,3) != F_UPDATE || kind(&t,arg(&t,a,1)) != VAR { return; }
+    let before = arg(&t,a,1);
+    let c = sort_of(&m,arg(&t,after,0));
+    if !is_kind(c,LIST_C,&t) || sort_of(&m,arg(&t,before,0)) != c { return; }
+    let first = seq_len(before,&mut t);
+    let second = seq_len(after,&mut t);
+    let mut n = read(&mut m,&mut e,&d,first,depth+1,&mut t);
+    if n == 0 { n = read(&mut m,&mut e,&d,second,depth+1,&mut t); }
+    if !is_number(n,&t) || int_of(n,&t) < 0 || int_of(n,&t) > 512 { return; }
+    value_at(&mut m,&mut e,&d,first,n,depth+1,&mut t);
+    value_at(&mut m,&mut e,&d,second,n,depth+1,&mut t);
+    let arg_part = arg(&t,a,2);
+    let i = read(&mut m,&mut e,&d,arg_part,depth+1,&mut t);
+    if !is_number(i,&t) { return; }
+    for j in 0u64..int_of(n,&t) as u64 {
+        if e.fuel == 0 || m.conflict { return; }
+        let to = cell_term(after,j as i128,&mut t);
+        let from = if int_of(i,&t) == j as i128 { arg(&t,a,3) } else { cell_term(before,j as i128,&mut t) };
+        let v = read(&mut m,&mut e,&d,from,depth+1,&mut t);
+        if v != 0 {
+            value_at(&mut m,&mut e,&d,to,v,depth+1,&mut t);
+            let x = read(&mut m,&mut e,&d,to,depth+1,&mut t);
+            if differs(x,v) { m.conflict = true; }
+            continue;
+        }
+        let x = read(&mut m,&mut e,&d,to,depth+1,&mut t);
+        if x != 0 { value_at(&mut m,&mut e,&d,from,x,depth+1,&mut t); }
+    }
+}
+
+// Equal records have equal list fields.
+fn transfer_projected_lists(m: &mut Known, e: &mut Eval, d: &Definitions, l: u64, r: u64, depth: usize, t: &mut Terms) uses alloc {
+    if kind(&t,l) != VAR || kind(&t,r) != VAR { return; }
+    let a = root(&m,arg(&t,l,0));
+    let b = root(&m,arg(&t,r,0));
+    if a == b || !is_kind(sort_of(&m,a),NAMED_C,&t) || sort_of(&m,a) != sort_of(&m,b) { return; }
+    let mut paths: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < m.lists.len() {
+        let own = owner(m.lists[i],&t);
+        if own == a || own == b { let p = rebase(m.lists[i],a,&mut t); if !np_map::contains(&paths,p) { push(&mut paths,p); } }
+        i += 2;
+    }
+    for k in 0usize..paths.len() {
+        let x = field_list(&mut m,&d,paths[k],&mut t);
+        let other = rebase(paths[k],b,&mut t);
+        let y = field_list(&mut m,&d,other,&mut t);
+        if x == 0 || y == 0 { continue; }
+        for side in 0usize..2 {
+            let from = if side == 0 { x } else { y };
+            let to = if side == 0 { y } else { x };
+            let whole = lookup(&e,from);
+            if whole != 0 { assign(&mut m,&mut e,to,whole,&mut t); }
+            let target = var(to,&mut t);
+            let n = length(&m,from,&mut t);
+            if n != 0 { let own = seq_len(target,&mut t); value_at(&mut m,&mut e,&d,own,n,depth+1,&mut t); }
+            for j in 0u64..512 {
+                let v = cell(&m,from,j as i128,&mut t);
+                if v != 0 { let own = cell_term(target,j as i128,&mut t); value_at(&mut m,&mut e,&d,own,v,depth+1,&mut t); }
+            }
+        }
+    }
+}
+
+fn equation(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    let l = left(&t,a);
+    let r = right(&t,a);
+    if m.wide {
+        if is_op(&t,a,EQ) { list_equality(&mut m,l,r,&t); }
+        transfer_projected_lists(&mut m,&mut e,&d,l,r,depth,&mut t);
+        for side in 0usize..2 {
+            let subject = if side == 0 { l } else { r };
+            let value = if side == 0 { r } else { l };
+            update_fact(&mut m,&mut e,&d,subject,value,depth,&mut t);
+            if kind(&t,subject) == VAR && applies(&t,value,1) == F_SOME && kind(&t,arg(&t,value,1)) == VAR { bind_some(&mut m,arg(&t,subject,0),arg(&t,arg(&t,value,1),0),&t); }
+        }
+    }
+    // One side can make the other one computable in a later pass.
+    let v = read(&mut m,&mut e,&d,l,0,&mut t);
+    if v != 0 {
+        value_at(&mut m,&mut e,&d,r,v,0,&mut t);
+        let w = read(&mut m,&mut e,&d,r,0,&mut t);
+        if differs(w,v) { m.conflict = true; }
+        return;
+    }
+    let w = read(&mut m,&mut e,&d,r,0,&mut t);
+    if w != 0 { value_at(&mut m,&mut e,&d,l,w,0,&mut t); }
+}
+
+fn comparison(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    if m.wide && refuted(&mut m,&mut e,&d,a,depth+1,&mut t) { m.conflict = true; return; }
+    let op = arg(&t,a,0);
+    let swap = op == GE || op == GT;
+    let l = if swap { right(&t,a) } else { left(&t,a) };
+    let r = if swap { left(&t,a) } else { right(&t,a) };
+    let step = if op == LT || op == GT { 1i128 } else { 0i128 };
+    for side in 0usize..2 {
+        let key = slot_of(&mut m,&mut e,&d,if side == 0 { l } else { r },&mut t);
+        if key == 0 { continue; }
+        let x = read(&mut m,&mut e,&d,if side == 0 { r } else { l },0,&mut t);
+        if !is_number(x,&t) { continue; }
+        let n = if side == 0 { np_num::sub(int_of(x,&t),step) } else { np_num::add(int_of(x,&t),step) };
+        if !n.good { continue; }
+        let own = mk1(if side == 0 { HIGH } else { LOW },key,&mut t);
+        let earlier = np_map::get(&m.facts,own);
+        let next = number(n.v,&mut t);
+        let tighter = earlier == 0 || (side == 0 && below(next,earlier,true,&t)) || (side == 1 && below(earlier,next,true,&t));
+        if tighter { put(&mut m,FACTS,own,next); m.changed = true; }
+    }
+}
+
+fn finite(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    let id = arg(&t,a,0);
+    let g = range_body(id,arg(&t,a,2),&t);
+    if g.lo == 0 || taken(&m,&e,id) || (!is_op(&t,g.body,EQ) && !is_op(&t,g.body,IMP) && !is_op(&t,g.body,AND)) { return; }
+    let l = read(&mut m,&mut e,&d,g.lo,0,&mut t);
+    let h = read(&mut m,&mut e,&d,g.hi,0,&mut t);
+    if !is_number(l,&t) || !is_number(h,&t) { return; }
+    let lo = int_of(l,&t);
+    let hi = int_of(h,&t);
+    if hi <= lo { return; }
+    let size = np_num::sub(hi,lo);
+    if !size.good || size.v > 128 { return; }
+    let mut i = lo;
+    while i < hi && !m.conflict && e.fuel > 0 {
+        let v = number(i,&mut t);
+        learned(&mut e,id,v);
+        fact(&mut m,&mut e,&d,g.body,depth+1,&mut t);
+        drop_value(&mut e,id);
+        i += 1;
+    }
+}
+
+fn matched(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    if m.wide && option_contract(&mut m,&mut e,&d,a,depth,&mut t) { return; }
+    let arg_part = arg(&t,a,0);
+    let v = read(&mut m,&mut e,&d,arg_part,0,&mut t);
+    if v == 0 { return; }
+    let mut i = 1usize;
+    while i < count(&t,a) {
+        let p = arg(&t,a,i);
+        let k = kind(&t,p);
+        let body = arg(&t,a,i+1);
+        let id = np_term::pattern_binder(&t,p);
+        i += 2;
+        if k == P_SOME && is_present(v,&t) && id != 0 {
+            // The arm applies even when its name is in use, so no later arm
+            // can be assumed.
+            if taken(&m,&e,id) { return; }
+            learned(&mut e,id,arg(&t,v,1));
+            fact(&mut m,&mut e,&d,body,depth+1,&mut t);
+            drop_value(&mut e,id);
+            return;
+        }
+        let same = k == P_CTOR && kind(&t,v) == CTOR && arg(&t,p,0) == arg(&t,v,0) && arg(&t,p,1) == arg(&t,v,1) && arg(&t,p,2) == arg(&t,v,2);
+        if k == P_WILD || (k == P_NONE && kind(&t,v) == NONE) || (k == P_SOME && is_present(v,&t)) || same { fact(&mut m,&mut e,&d,body,depth+1,&mut t); return; }
+    }
+}
+
+fn fact(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) uses alloc {
+    if depth > 96 || e.fuel == 0 || m.conflict { return; }
+    let k = kind(&t,a);
+    let n = depth+1;
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let l = left(&t,a);
+        let r = right(&t,a);
+        if op == AND { fact(&mut m,&mut e,&d,l,n,&mut t); fact(&mut m,&mut e,&d,r,n,&mut t); return; }
+        if op == OR {
+            if refuted(&mut m,&mut e,&d,l,0,&mut t) { fact(&mut m,&mut e,&d,r,n,&mut t); }
+            else if refuted(&mut m,&mut e,&d,r,0,&mut t) { fact(&mut m,&mut e,&d,l,n,&mut t); }
+            return;
+        }
+        if op == IMP {
+            // A refused branch of a predicate is written as guard -> False.
+            if m.wide && kind(&t,r) == FALSE { let never = truth(false,&mut t); value_at(&mut m,&mut e,&d,l,never,n,&mut t); return; }
+            let guard = read(&mut m,&mut e,&d,l,0,&mut t);
+            if holds(guard,&t) { fact(&mut m,&mut e,&d,r,n,&mut t); }
+            return;
+        }
+        if op == EQ || op == IFF { equation(&mut m,&mut e,&d,a,depth,&mut t); return; }
+        if op == LE || op == LT || op == GE || op == GT { comparison(&mut m,&mut e,&d,a,depth,&mut t); }
+        return;
+    }
+    if k == LET {
+        let id = arg(&t,a,0);
+        if taken(&m,&e,id) { return; }
+        let arg_part = arg(&t,a,2);
+        let v = read(&mut m,&mut e,&d,arg_part,0,&mut t);
+        if v == 0 || carrier(v,&mut t) != arg(&t,a,1) { return; }
+        learned(&mut e,id,v);
+        let arg_part_2 = arg(&t,a,3);
+        fact(&mut m,&mut e,&d,arg_part_2,n,&mut t);
+        drop_value(&mut e,id);
+        return;
+    }
+    let at = conditional(k);
+    if at != NO_SLOT {
+        if (k == CITE || k == CDITE) && kind(&t,arg(&t,a,0)) != PROP_C { return; }
+        // A branch that is False rules out its side of the test.
+        let p = arg(&t,a,at);
+        if kind(&t,arg(&t,a,at+2)) == FALSE { fact(&mut m,&mut e,&d,p,n,&mut t); let arg_part_3 = arg(&t,a,at+1); fact(&mut m,&mut e,&d,arg_part_3,n,&mut t); return; }
+        if kind(&t,arg(&t,a,at+1)) == FALSE {
+            let never = truth(false,&mut t);
+            value_at(&mut m,&mut e,&d,p,never,n,&mut t);
+            let arg_part_4 = arg(&t,a,at+2);
+            fact(&mut m,&mut e,&d,arg_part_4,n,&mut t);
+            return;
+        }
+        let c = read(&mut m,&mut e,&d,p,0,&mut t);
+        if is_truth(c,&t) { let arg_part_5 = arg(&t,a,if holds(c,&t) { at+1 } else { at+2 }); fact(&mut m,&mut e,&d,arg_part_5,n,&mut t); }
+        return;
+    }
+    if k == MATCH { matched(&mut m,&mut e,&d,a,depth,&mut t); return; }
+    if k == NOT && m.wide {
+        let p = arg(&t,a,0);
+        let v = read(&mut m,&mut e,&d,p,0,&mut t);
+        if holds(v,&t) { m.conflict = true; }
+        let never = truth(false,&mut t);
+        value_at(&mut m,&mut e,&d,p,never,n,&mut t);
+        return;
+    }
+    if k == FALSE && m.wide { m.conflict = true; return; }
+    if k == APP && depth < 72 {
+        if m.wide {
+            let v = run(&mut e,&d.bodies,a,&mut t);
+            if v != 0 && kind(&t,v) == FALSE { m.conflict = true; return; }
+            codec_fact(&mut m,&mut e,&d,a,depth,&mut t);
+        }
+        let c = leaf(PROP_C,&mut t);
+        let body = expanded_call(&mut m,&mut e,&d,a,c,&mut t);
+        if body != 0 { fact(&mut m,&mut e,&d,body,n,&mut t); }
+        return;
+    }
+    if k == FORALL && kind(&t,arg(&t,a,1)) == INT_C { finite(&mut m,&mut e,&d,a,depth,&mut t); }
+}
+
+// ---- Goals ------------------------------------------------------------------------
+
+// Pairs of a variable and the other side of an equation that holds without
+// a condition.
+fn equalities(a: u64, out: &mut Vec<u64>, depth: usize, t: &Terms) uses alloc {
+    if depth >= 96 { return; }
+    if is_op(&t,a,AND) {
+        equalities(left(&t,a),&mut out,depth+1,&t);
+        equalities(right(&t,a),&mut out,depth+1,&t);
+    }
+    if !is_op(&t,a,EQ) { return; }
+    for side in 1usize..3 { if kind(&t,arg(&t,a,side)) == VAR { push(&mut out,arg(&t,arg(&t,a,side),0)); push(&mut out,arg(&t,a,3-side)); } }
+}
+
+// Evaluate a term with the values of the variables that it needs only.
+fn demand(m: &mut Known, e: &mut Eval, d: &Definitions, a: u64, sources: &[u64], active: &mut Vec<u64>, budget: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    while budget > 0 {
+        budget -= 1;
+        let v = run(&mut e,&d.bodies,a,&mut t);
+        if v != 0 { return v; }
+        let id = e.missing;
+        if id == 0 || e.fuel == 0 || active.len() >= 64 || sort_of(&m,id) == 0 || lookup(&e,id) != 0 || np_map::contains(&active,id) { return 0; }
+        push(&mut active,id);
+        let mut i = 0usize;
+        while i < sources.len() && lookup(&e,id) == 0 {
+            if sources[i] == id {
+                let x = demand(&mut m,&mut e,&d,sources[i+1],&sources,&mut active,&mut budget,&mut t);
+                if x != 0 { assign(&mut m,&mut e,id,x,&mut t); }
+            }
+            i += 2;
+        }
+        let gone = np_map::pop(&mut active);
+        if lookup(&e,id) == 0 { return 0; }
+    }
+    0
+}
+
+// Equal variables of one carrier share every observation. The first one in
+// the order of their creation stands for them.
+fn join(m: &mut Known, sources: &[u64], t: &Terms) uses alloc {
+    let mut i = 0usize;
+    while i < sources.len() {
+        let rhs = sources[i+1];
+        let id = sources[i];
+        i += 2;
+        if kind(&t,rhs) != VAR || sort_of(&m,id) == 0 || sort_of(&m,id) != sort_of(&m,arg(&t,rhs,0)) { continue; }
+        let a = root(&m,id);
+        let b = root(&m,arg(&t,rhs,0));
+        if a == b { continue; }
+        let from = if a > b { a } else { b };
+        let to = if a > b { b } else { a };
+        for k in 0usize..m.named.len() { if root(&m,m.named[k]) == from { let other = m.named[k]; put(&mut m,ALIAS,other,to); } }
+        put(&mut m,ALIAS,from,to);
+        push(&mut m.named,from);
+    }
+}
+
+fn collect_universals(m: &mut Known, g: &Goal, t: &Terms) uses alloc {
+    let mut pending = np_goal::duplicate(&g.hyps);
+    while pending.len() > 0 {
+        let a = np_map::pop(&mut pending);
+        if is_op(&t,a,AND) { push(&mut pending,left(&t,a)); push(&mut pending,right(&t,a)); }
+        if kind(&t,a) == FORALL && m.universals.len() < 128 { push(&mut m.universals,a); }
+    }
+}
+
+fn reduce_with(d: &Definitions, g: &mut Goal, wide: bool, t: &mut Terms) -> bool uses alloc {
+    if g.binders.len() == 0 || g.hyps.len() == 0 || g.hyps.len() > 1024 { return false; }
+    let mut m = Known {
+        facts: np_map::new_table(), outer: np_map::new_table(), alias: np_map::new_table(), payload: np_map::new_table(), undo: vec_new(),
+        named: vec_new(), options: vec_new(), lists: vec_new(), equal: vec_new(), universals: vec_new(), codecs: np_map::new_table(),
+        calls: 0, stored: 0, branches: 64, values: 64, unfolds: 192, wide: wide, changed: false, conflict: false,
+    };
+    let mut b = 0usize;
+    while b < g.binders.len() { np_map::set(&mut m.outer,g.binders[b],g.binders[b+1]); b += np_goal::BIND; }
+    collect_universals(&mut m,&g,&t);
+    let mut sources: Vec<u64> = vec_new();
+    for h in 0usize..g.hyps.len() { equalities(g.hyps[h],&mut sources,0,&t); }
+    join(&mut m,&sources,&t);
+    let mut e = new_eval(12000000,1000000);
+    let mut active: Vec<u64> = vec_new();
+    let mut budget = 1024usize;
+    let first = demand(&mut m,&mut e,&d,g.claim,&sources,&mut active,&mut budget,&mut t);
+    if holds(first,&t) { g.claim = first; return true; }
+    e.fuel = 24000000;
+    for pass in 0usize..8 {
+        m.unfolds = 192;
+        m.branches = 64;
+        m.values = 64;
+        m.changed = false;
+        for h in 0usize..g.hyps.len() {
+            // Every hypothesis gets its own allowance. They share the fuel.
+            if wide { m.unfolds = 192; }
+            fact(&mut m,&mut e,&d,g.hyps[h],0,&mut t);
+            if m.conflict { g.claim = truth(true,&mut t); return true; }
+        }
+        if wide { assemble_options(&mut m,&mut e,&mut t); }
+        if m.conflict { g.claim = truth(true,&mut t); return true; }
+        if !m.changed { break; }
+    }
+    if e.env.len() == 0 && (!wide || (m.stored == 0 && m.options.len() == 0)) { return false; }
+    let v = read(&mut m,&mut e,&d,g.claim,0,&mut t);
+    if is_truth(v,&t) { g.claim = v; return true; }
+    if e.fuel > 150000 { e.fuel = 150000; }
+    for h in 0usize..g.hyps.len() { let next = ob_ground::rewrite(&mut e,&d.bodies,g.hyps[h],0,&mut t); g.hyps[h] = next; }
+    let claim = ob_ground::rewrite(&mut e,&d.bodies,g.claim,0,&mut t);
+    g.claim = claim;
+    true
+}
+
+// Compute with the values that the hypotheses fix. A true claim or a
+// contradiction between hypotheses gives the claim True.
+pub fn evaluate_context(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { reduce_with(&d,&mut g,false,&mut t) }
+// The same with the admitted codecs, options and list equations.
+pub fn evaluate_encodings(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { reduce_with(&d,&mut g,true,&mut t) }

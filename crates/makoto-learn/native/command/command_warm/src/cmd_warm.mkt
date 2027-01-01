@@ -1,0 +1,678 @@
+use cmd_threshold::{Threshold, recognize};
+use cmd_tree::tree;
+use cmd_tokens::tokens;
+use cmd_numeric::{Lead, fit};
+use cmd_steps::Body;
+use cmd_shape::{declared, ranges};
+use learn_config::{Architecture, Config};
+use learn_general::Search;
+use cmd_emit::Signature;
+use cmd_integer::decimal;
+use cmd_kind::{Kind, named};
+use cmd_warm_seeds::{Coordinate, Source, seeds};
+use learn_exact_model::Family;
+use learn_failure::{Failure, made, plain, put};
+use ml_text::equal;
+use cmd_end::{End, granted, missing, need, over, simple, text_of};
+use cmd_host::{Class, broken, finish, request, usage};
+use cmd_options::parse;
+use cmd_value::{
+    Value,
+    after,
+    count,
+    put_null,
+    signed,
+    tag,
+    put_key,
+    put_list,
+    put_map,
+    put_text,
+    put_uint,
+    unsigned,
+};
+use ml_buffer::Buffer;
+use ml_random::split_mix;
+use ml_sort::sort;
+use ml_vec::{copied, identity};
+
+const OPEN: u8 = 7;
+const FREEZE: u8 = 9;
+const TRY: u8 = 10;
+const PUBLISH: u8 = 17;
+
+fn text(v: &Value, key: &[u8]) -> Result<Vec<u8>, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, &key)?;
+    text_of(&v, k)
+}
+
+fn number(v: &Value, key: &[u8]) -> Result<u64, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, &key)?;
+    match unsigned(&v, k) {
+        Some(n) => Ok(n),
+        None => {
+            let e = missing();
+            Err(e)
+        }
+    }
+}
+
+fn search(v: &Value) -> Result<Threshold, End>
+    uses io, alloc
+{
+    let source = text(&v, "source")?;
+    let name = text(&v, "teacher")?;
+    let parsed = match tree(&source, false) {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(End::Broken(e));
+        }
+    };
+    let words = match tokens(&source) {
+        Ok(w) => w,
+        Err(e) => {
+            return Err(End::Broken(e));
+        }
+    };
+    let parsed = match parsed {
+        Some(t) => t,
+        None => {
+            let e = missing();
+            return Err(e);
+        }
+    };
+    match recognize(&parsed, &words, &source, &name) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(End::Broken(e)),
+    }
+}
+
+/// Reserve a fifth of the rows, up to 256, using the same partial shuffle
+/// for static selection and native timing. Return them in observation order.
+fn selection(n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    if n < 2 {
+        return Err(Error::Shape);
+    }
+    let fifth = 1 + (n - 1) / 5;
+    let size = if fifth > 256 { 256 } else { fifth };
+    let mut rows = identity(n)?;
+    let mut state: u64 = 43;
+    for i in 0..size
+        invariant rows.len() == n
+    {
+        if i >= n {
+            return Err(Error::Shape);
+        }
+        let bits = split_mix(&mut state);
+        let offset = (bits % ((n - i) as u64)) as usize;
+        if offset >= n - i {
+            return Err(Error::Shape);
+        }
+        let j = i + offset;
+        let held = rows[i];
+        rows[i] = rows[j];
+        rows[j] = held;
+    }
+    if size > rows.len() {
+        return Err(Error::Shape);
+    }
+    let mut kept = copied::<usize>(&rows[0..size])?;
+    sort(&mut kept)?;
+    Ok(kept)
+}
+
+fn send(kind: u8, b: Buffer) -> Result<Value, End>
+    uses io, alloc
+{
+    match request(kind, b) {
+        Ok(v) => granted(v),
+        Err(e) => Err(End::Broken(e)),
+    }
+}
+
+fn fitted<T>(r: Result<T, Failure>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(f) => Err(End::Refused(f)),
+    }
+}
+
+fn strings(v: &Value, root: usize, key: &[u8]) -> Result<Vec<Vec<u8>>, End>
+    uses io, alloc
+{
+    let list = need(&v, root, &key)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = list +% 1;
+    for i in 0..count(&v, list) {
+        let part = text_of(&v, at)?;
+        let kept = put(&mut out, part);
+        fitted(kept)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+fn scalar(v: &Value, at: usize) -> Result<BigInt, End>
+    uses io, alloc
+{
+    let digits = text_of(&v, at)?;
+    match decimal(&digits) {
+        Some(x) => Ok(x),
+        None => {
+            let e = missing();
+            Err(e)
+        }
+    }
+}
+
+fn coordinate(t: &[u8]) -> Result<Coordinate, End>
+    uses io, alloc
+{
+    if equal(&t, "U256") {
+        return Ok(Coordinate { kind: Kind::BigUint, pair: true });
+    }
+    match named(&t) {
+        Some(k) => Ok(Coordinate { kind: k, pair: false }),
+        None => {
+            let e = missing();
+            Err(e)
+        }
+    }
+}
+
+fn wide_source(v: &Value, root: usize) -> Result<Source, End>
+    uses io, alloc
+{
+    let types = strings(&v, root, "inputs")?;
+    let mut inputs: Vec<Coordinate> = vec_new();
+    for i in 0..types.len() {
+        if i >= types.len() {
+            let e = missing();
+            return Err(e);
+        }
+        let t = coordinate(&types[i])?;
+        let kept = put(&mut inputs, t);
+        fitted(kept)?;
+    }
+    let k = need(&v, root, "output")?;
+    let spelling = text_of(&v, k)?;
+    let output = coordinate(&spelling)?;
+    let names = strings(&v, root, "names")?;
+    let taken = strings(&v, root, "taken")?;
+    let k = need(&v, root, "parameters")?;
+    let parameters = text_of(&v, k)?;
+    let k = need(&v, root, "returned")?;
+    let returned = text_of(&v, k)?;
+    let helper = text(&v, "predictor")?;
+    let k = need(&v, root, "modern")?;
+    let modern = tag(&v, k) == 2;
+    let signature = Signature { parameters: parameters, returned: returned, names: names };
+    Ok(
+        Source {
+            inputs: inputs,
+            output: output,
+            signature: signature,
+            taken: taken,
+            helper: helper,
+            modern: modern,
+        },
+    )
+}
+
+fn row(v: &Value, k: usize) -> Result<Vec<BigInt>, End>
+    uses io, alloc
+{
+    let mut xs: Vec<BigInt> = vec_new();
+    let mut at = k +% 1;
+    for i in 0..count(&v, k) {
+        let x = scalar(&v, at)?;
+        let kept = put(&mut xs, x);
+        fitted(kept)?;
+        at = after(&v, at);
+    }
+    Ok(xs)
+}
+
+fn append_row(v: &Value, k: usize, out: &mut Vec<i64>) -> Result<(), End>
+    uses io, alloc
+{
+    let mut at = k +% 1;
+    for i in 0..count(&v, k) {
+        let x = match signed(&v, at) {
+            Some(n) => n,
+            None => {
+                let e = missing();
+                return Err(e);
+            }
+        };
+        let kept = put(&mut out, x);
+        fitted(kept)?;
+        at = after(&v, at);
+    }
+    Ok(())
+}
+
+#[derive(Copy)]
+struct Rank {
+    architecture: Architecture,
+    total: u64,
+    largest: u64,
+}
+
+fn precedes(a: Rank, b: Rank) -> bool {
+    if a.total != b.total { a.total < b.total } else { a.largest < b.largest }
+}
+
+fn used(order: &[usize], k: usize) -> bool {
+    for i in 0..order.len() {
+        if order[i] == k {
+            return true;
+        }
+    }
+    false
+}
+
+/// Try the lowest-error fit first. Next try the first ranked fit of each
+/// architecture, then all remaining fits in stable error order.
+fn order(search: &Search, ranks: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut scores: Vec<Rank> = vec_new();
+    for i in 0..search.ranked.len() {
+        let j = search.ranked[i].trial;
+        if j >= search.trials.len() {
+            return Err(plain(Error::Shape));
+        }
+        let score = match search.trials[j].score {
+            Some(x) => x,
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        };
+        let row = Rank {
+            architecture: search.trials[j].architecture,
+            total: score.total_error,
+            largest: score.max_error,
+        };
+        put(&mut scores, row)?;
+    }
+    if scores.len() == 0 || ranks > scores.len() || ranks == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut best: usize = 0;
+    for i in 0..scores.len()
+        invariant best < scores.len()
+    {
+        if precedes(scores[i], scores[best]) {
+            best = i;
+        }
+    }
+    let mut ordered: Vec<usize> = vec_new();
+    put(&mut ordered, best)?;
+    for i in 0..scores.len() {
+        if ordered.len() >= ranks {
+            break;
+        }
+        let mut first = true;
+        for j in 0..i {
+            if j >= scores.len() || i >= scores.len() {
+                return Err(plain(Error::Shape));
+            }
+            if scores[j].architecture == scores[i].architecture {
+                first = false;
+                break;
+            }
+        }
+        if first && i != best {
+            put(&mut ordered, i)?;
+        }
+    }
+    for i in 0..ranks {
+        if ordered.len() >= ranks {
+            break;
+        }
+        let mut next = scores.len();
+        for j in 0..scores.len() {
+            if !used(&ordered, j) {
+                if next >= scores.len() || precedes(scores[j], scores[next]) {
+                    next = j;
+                }
+            }
+        }
+        if next >= scores.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut ordered, next)?;
+    }
+    Ok(ordered)
+}
+
+fn small_helpers(v: &Value, held: &[usize], ranks: usize, config: Config, b: &mut Buffer) -> Result<
+    (),
+    End,
+>
+    uses io, alloc
+{
+    let found = declared(&v);
+    let shape = fitted(found)?;
+    let xs = need(&v, 0, "rows")?;
+    let ys = need(&v, 0, "labels")?;
+    let mut rows: Vec<i64> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    let mut next: usize = 0;
+    let mut x = xs +% 1;
+    let mut y = ys +% 1;
+    for i in 0..count(&v, xs) {
+        if next < held.len() && held[next] == i {
+            next += 1;
+        } else {
+            append_row(&v, x, &mut rows)?;
+            append_row(&v, y, &mut labels)?;
+        }
+        x = after(&v, x);
+        y = after(&v, y);
+    }
+    let given = ranges(&shape.inputs);
+    let inputs = fitted(given)?;
+    let returned = ranges(&shape.outputs);
+    let outputs = fitted(returned)?;
+    let trained = fit(&rows, &labels, &inputs, &outputs, config, false);
+    let searches = fitted(trained)?;
+    if searches.len() != 1 {
+        let e = missing();
+        return Err(e);
+    }
+    let sorted = order(&searches[0], ranks);
+    let ordered = fitted(sorted)?;
+    put_list(&mut b, ordered.len());
+    for i in 0..ordered.len() {
+        if i >= ordered.len() {
+            let e = missing();
+            return Err(e);
+        }
+        let one = made::<usize>(1, ordered[i]);
+        let choice = fitted(one)?;
+        let lead: Option<Lead> = None;
+        // The host checks the formatted block. A numeric source may still
+        // include its temporary function signature until this step.
+        let written = cmd_steps::body(&shape, &searches, &choice, &lead);
+        match written {
+            Ok(Body::Text(code)) => {
+                put_text(&mut b, &code);
+            }
+            Ok(Body::Bad(f)) => {
+                if f.kind == Error::Memory {
+                    return Err(End::Broken(Error::Memory));
+                }
+                put_null(&mut b);
+            }
+            Err(e) => {
+                return Err(End::Broken(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Learn from the complement of the selection set. The host receives only
+/// the helpers whose ranks can be reached before the trial limit.
+fn helpers(v: &Value, held: &[usize], ranks: usize, config: Config, b: &mut Buffer) -> Result<
+    (),
+    End,
+>
+    uses io, alloc
+{
+    let root = need(&v, 0, "wide")?;
+    if tag(&v, root) == 0 {
+        return small_helpers(&v, &held, ranks, config, &mut b);
+    }
+    let s = wide_source(&v, root)?;
+    let k = need(&v, root, "architecture")?;
+    let arch = text_of(&v, k)?;
+    let family = if equal(&arch, "affine") {
+        Family::Affine
+    } else if equal(&arch, "constant") {
+        Family::Constant
+    } else {
+        Family::Auto
+    };
+    let k = need(&v, root, "limit")?;
+    let limit = if tag(&v, k) == 0 {
+        None
+    } else {
+        let n = scalar(&v, k)?;
+        Some(n)
+    };
+    let xs = need(&v, root, "rows")?;
+    let ys = need(&v, root, "labels")?;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    let mut next: usize = 0;
+    let mut x = xs +% 1;
+    let mut y = ys +% 1;
+    for i in 0..count(&v, xs) {
+        if next < held.len() && held[next] == i {
+            next += 1;
+        } else {
+            let r = row(&v, x)?;
+            let label = scalar(&v, y)?;
+            let kept = put(&mut rows, r);
+            fitted(kept)?;
+            let kept = put(&mut labels, label);
+            fitted(kept)?;
+        }
+        x = after(&v, x);
+        y = after(&v, y);
+    }
+    let trained = seeds(
+        &s.inputs,
+        s.output,
+        &s.signature,
+        &s.taken,
+        &s.helper,
+        s.modern,
+        &rows,
+        &labels,
+        family,
+        limit,
+    );
+    let found = fitted(trained)?;
+    if ranks > found.ranks.len() {
+        let e = missing();
+        return Err(e);
+    }
+    put_list(&mut b, ranks);
+    for i in 0..ranks {
+        if i >= found.ranks.len() {
+            let e = missing();
+            return Err(e);
+        }
+        let index = found.ranks[i];
+        if index >= found.fitted.len() {
+            let e = missing();
+            return Err(e);
+        }
+        put_text(&mut b, &found.fitted[index].body);
+    }
+    Ok(())
+}
+
+fn confirm(v: &Value, target: &[u8], n: usize, ranks: usize, config: Config) -> Result<(), End>
+    uses io, alloc
+{
+    let rows = match selection(n) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(End::Broken(e));
+        }
+    };
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "warm");
+    put_key(&mut b, "rows");
+    put_list(&mut b, rows.len());
+    for i in 0..rows.len() {
+        put_uint(&mut b, rows[i] as u64);
+    }
+    put_key(&mut b, "seeds");
+    helpers(&v, &rows, ranks, config, &mut b)?;
+    put_key(&mut b, "target");
+    put_text(&mut b, &target);
+    let answer = send(FREEZE, b)?;
+    Ok(())
+}
+
+fn call(s: &Threshold, predictor: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    b.text(&predictor);
+    b.text("(");
+    b.text(&s.arguments);
+    b.text(")");
+}
+
+/// Try direct, bounded, guarded and cold-first in order. When there are
+/// no bounds to project onto, the second proposal would duplicate the first.
+fn body(s: &Threshold, predictor: &[u8], strategy: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&s.before);
+    if strategy == 3 {
+        b.text(&s.initial);
+        b.text(&s.declaration);
+        b.text("\n    if !(");
+        b.text(&s.guard);
+        b.text(") { return ");
+        b.text(&s.candidate);
+        b.text("; }\n    ");
+        b.text(&s.candidate);
+        b.text(" = ");
+        call(&s, &predictor, &mut b);
+        b.text(";");
+        b.text(&s.projection);
+    } else {
+        call(&s, &predictor, &mut b);
+        b.text(&s.declaration);
+        if strategy != 0 {
+            b.text(&s.projection);
+        }
+        if strategy == 2 {
+            b.text("\n    if ");
+            b.text(&s.guard);
+            b.text(" { ");
+            b.text(&s.candidate);
+            b.text(" = ");
+            b.text(&s.initial);
+            b.text("; }");
+        }
+    }
+    b.text(&s.rest);
+    b.finish()
+}
+
+fn trial(s: &Threshold, predictor: &[u8], strategy: usize, index: usize) -> Result<Value, End>
+    uses io, alloc
+{
+    let code = match body(&s, &predictor, strategy) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(End::Broken(e));
+        }
+    };
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_key(&mut b, "body");
+    put_text(&mut b, &code);
+    put_key(&mut b, "index");
+    put_uint(&mut b, index as u64);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "warm");
+    put_key(&mut b, "strategy");
+    if strategy == 0 {
+        put_text(&mut b, "direct");
+    } else if strategy == 1 {
+        put_text(&mut b, "bounded");
+    } else if strategy == 2 {
+        put_text(&mut b, "guarded");
+    } else {
+        put_text(&mut b, "cold-first");
+    }
+    send(TRY, b)
+}
+
+fn choose(config: Config) -> Result<(), End>
+    uses io, alloc
+{
+    let start = simple(OPEN, "warm")?;
+    let v = granted(start)?;
+    let s = search(&v)?;
+    let count = number(&v, "observations")?;
+    let ranks = number(&v, "ranks")?;
+    let predictor = text(&v, "predictor")?;
+    confirm(&v, &s.target, count as usize, ranks as usize, config)?;
+    let width: usize = if s.projection.len() == 0 { 3 } else { 4 };
+    // Scores are the ordered bits of nonnegative costs. Keep the first
+    // candidate on ties. Zero as a winner means that none improved.
+    let mut best: u64 = u64::MAX;
+    let mut winner: usize = 0;
+    for i in 0..16usize {
+        if (i / width) as u64 >= ranks {
+            break;
+        }
+        let slot = i % width;
+        let strategy = if width == 3 && slot > 0 { slot + 1 } else { slot };
+        let score = trial(&s, &predictor, strategy, i)?;
+        let time = number(&score, "cost")?;
+        let baseline = number(&score, "baseline")?;
+        if time < baseline && time < best {
+            winner = i + 1;
+            best = time;
+        }
+    }
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "warm");
+    put_key(&mut b, "winner");
+    put_uint(&mut b, winner as u64);
+    let answer = send(PUBLISH, b)?;
+    Ok(())
+}
+
+pub fn warm(args: &[Vec<u8>]) -> Result<(), Error> {
+    let mut why = Buffer::new();
+    let options = parse(&args, &mut why);
+    let config = match options {
+        None => {
+            if why.full {
+                return Err(Error::Memory);
+            }
+            return usage(&why.data);
+        }
+        Some(o) => {
+            if !o.warm {
+                return finish(Class::Unported);
+            }
+            let architecture = match o.architecture {
+                Some(a) => a,
+                None => Architecture::Auto,
+            };
+            Config { architecture: architecture, max_error: o.max_error, objective: o.objective }
+        }
+    };
+    let done = match choose(config) {
+        Ok(_) => finish(Class::Success),
+        Err(e) => over(e),
+    };
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}

@@ -13,7 +13,7 @@ source_log=''
 cached=''
 policy=''
 reviews=''
-compiler=${KAMOTSU:-$root/target/release/kamotsu}
+compiler=${KAMOTSU:-kamotsu}
 package=$root/libraries/norito
 args=()
 while (( $# )); do
@@ -66,7 +66,7 @@ else
     if [[ -d $owner ]]; then owner=$owner/release.json; fi
     cp "$owner" "$work/owner"
     leaf=$("$checks" archive "$work/owner")
-    [[ $leaf != . ]]
+    [[ $leaf != . ]] || { echo 'the owner names no archive' >&2; exit 1; }
     archive=$(dirname "$owner")/$leaf
 fi
 stage=$(mktemp -d "$out/proofs-XXXXXXXX")
@@ -142,7 +142,7 @@ cmp "$work/linked" "$work/after"
 if [[ -n $owner ]]; then cmp "$owner" "$work/owner"; fi
 "$checks" complete "$stage" >"$stage/frame-contracts.json"
 jq -aeS --arg leaf "${stage##*/}" '.proof_directory=$leaf' "$stage/frame-contracts.json" >"$work/report"
-[[ ! -d $out/frame-contracts.json ]]
+[[ ! -d $out/frame-contracts.json ]] || { echo "$out/frame-contracts.json is a directory" >&2; exit 1; }
 mv "$work/report" "$out/frame-contracts.json"
 stage=''
 jq -r '"Checked \(.entries|length) signed public frame results, both public writer outcomes and both private frame writers against the reproduced native code."' "$out/frame-contracts.json"

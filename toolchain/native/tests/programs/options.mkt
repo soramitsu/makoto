@@ -1,0 +1,129 @@
+// Options of structs that own nothing but are not Copy, with arrays,
+// options and structs inside, and functions with clauses that take
+// structs and scalars by reference.
+struct Bytes { c: [u8; 3], n: u16 }
+struct Inner { a: u8, b: u64 }
+struct Outer { i: Inner, t: bool }
+struct Maybe { o: Option<u8>, k: u32 }
+struct Mixed { b: [u64; 4], v: Vec<u8>, z: i64 }
+
+fn bytes(k: u8) -> Option<Bytes> uses alloc {
+    if k == 0 { return None; }
+    return Some(Bytes { c: [k, k +% 1, k +% 2], n: 700 });
+}
+
+fn outer(k: u8) -> Option<Outer> uses alloc {
+    if k > 9 { return None; }
+    return Some(Outer { i: Inner { a: k, b: 1234567890123 }, t: k > 4 });
+}
+
+fn maybe(k: u8) -> Option<Maybe> uses alloc {
+    if k == 5 { return None; }
+    if k < 5 { return Some(Maybe { o: None, k: 9 }); }
+    return Some(Maybe { o: Some(k), k: 77 });
+}
+
+fn mixed(k: u8) -> Option<Mixed> uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut v, 3) { return None; }
+    vec_push(&mut v, k);
+    if k == 2 { return None; }
+    return Some(Mixed { b: [1, 2, 3, k as u64], v: v, z: -3 });
+}
+
+fn first(k: u8) -> u64 uses alloc {
+    let o = bytes(k);
+    match o {
+        Some(b) => { return b.c[2] as u64 + b.n as u64; }
+        None => { return 1; }
+    }
+}
+
+fn second(k: u8) -> u64 uses alloc {
+    let o = outer(k);
+    let mut sum: u64 = 3;
+    match o {
+        Some(b) => { if b.t { sum += b.i.b; } else { sum += b.i.a as u64; } }
+        None => { sum = 0; }
+    }
+    return sum;
+}
+
+fn third(k: u8) -> u64 uses alloc {
+    let o = maybe(k);
+    match o {
+        Some(b) => {
+            match b.o {
+                Some(x) => { return x as u64 + b.k as u64; }
+                None => { return b.k as u64; }
+            }
+        }
+        None => { }
+    }
+    return 1000;
+}
+
+fn pass(k: u8) -> Option<Bytes> uses alloc {
+    let a = bytes(k)?;
+    let d = bytes(a.c[1]);
+    if k > 7 { return d; }
+    return Some(a);
+}
+
+fn loops(k: u8) -> u64 uses alloc {
+    let mut sum: u64 = 0;
+    for i in 0..4 {
+        let o = mixed(k +% i as u8);
+        if i == 3 { break; }
+        match o {
+            Some(m) => { sum += m.b[3] * 10 + m.v[0] as u64 + m.v.len() as u64; }
+            None => { sum += 5; }
+        }
+    }
+    return sum;
+}
+
+fn read(p: &Bytes, k: u64) -> u8
+requires k < 90
+ensures result == p.c[0]
+ensures k != 60 {
+    return p.c[0];
+}
+
+fn change(p: &mut Outer, q: &mut u32, k: u64)
+ensures k != 61
+decreases k {
+    p.i.a = p.i.a +% 1;
+    q += 3;
+}
+
+fn length(p: &Mixed, k: &mut u64) -> usize
+ensures result == p.v.len()
+{
+    return p.v.len();
+}
+
+fn main() -> u8 uses io, alloc {
+    for i in 0..12 {
+        let k = i as u8;
+        print_uint(first(k)); print_str(" ");
+        print_uint(second(k)); print_str(" ");
+        print_uint(third(k)); print_str(" ");
+        print_uint(loops(k)); print_str(" ");
+        let o = pass(k);
+        match o {
+            Some(b) => { print_uint(read(&b, k as u64) as u64); }
+            None => { print_str("none"); }
+        }
+        println();
+    }
+    let mut p = Outer { i: Inner { a: 255, b: 2 }, t: false };
+    let mut q: u32 = 5;
+    change(&mut p, &mut q, 60);
+    print_uint(p.i.a as u64 + q as u64);
+    let m = Mixed { b: [0; 4], v: vec_new(), z: 1 };
+    let mut k: u64 = 7;
+    print_uint(length(&m, &mut k) as u64);
+    println();
+    return 4;
+}

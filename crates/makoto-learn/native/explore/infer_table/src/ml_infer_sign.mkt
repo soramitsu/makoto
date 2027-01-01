@@ -1,0 +1,84 @@
+use ml_infer::{Kind, check_options};
+use ml_infer_binomial::binomial;
+use ml_stats::{extent, present, present_pairs};
+use ml_sum::two_sum;
+
+/// How many values lie above, below and at the null value.
+struct Signs {
+    above: usize,
+    below: usize,
+    zeros: usize,
+}
+
+fn count(s: &mut Signs, d: f64) {
+    if d > 0.0 {
+        s.above = s.above +% 1;
+    } else {
+        if d < 0.0 {
+            s.below = s.below +% 1;
+        } else {
+            s.zeros = s.zeros +% 1;
+        }
+    }
+}
+
+/// A number with the sign of `x - y - c`.
+fn sign_of(x: f64, y: f64, c: f64) -> f64 {
+    if c == 0.0 {
+        return if x > y { 1.0 } else { if x < y { -1.0 } else { 0.0 } };
+    }
+    // Halves of large numbers are exact, and their differences do not overflow.
+    let large = f64_abs(x) > 1e300 || f64_abs(y) > 1e300 || f64_abs(c) > 1e300;
+    let h = if large { 0.5 } else { 1.0 };
+    let d = two_sum(h * x, -(h * y));
+    let e = two_sum(d.hi, -(h * c));
+    // `e.lo` is not 0 only when `e.hi` is large beside `d.lo`.
+    two_sum(e.hi, d.lo).hi
+}
+
+fn judged(s: &Signs, o: Options) -> Result<Test, Error> {
+    let mut r = binomial(s.above, s.above +% s.below, 0.5, o)?;
+    r.kind = Kind::Sign;
+    r.zeros = s.zeros;
+    Ok(r)
+}
+
+pub fn sign(xs: &[f64], o: Options) -> Result<Test, Error> {
+    check_options(o)?;
+    extent(&xs)?;
+    let mut s = Signs { above: 0, below: 0, zeros: 0 };
+    for i in 0..xs.len() {
+        count(&mut s, sign_of(xs[i], o.null, 0.0));
+    }
+    judged(&s, o)
+}
+
+pub fn sign_present(xs: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut r = sign(&p.values, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+pub fn sign_pairs(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    check_options(o)?;
+    extent(&xs)?;
+    extent(&ys)?;
+    let mut s = Signs { above: 0, below: 0, zeros: 0 };
+    for i in 0..xs.len() {
+        if i < ys.len() {
+            count(&mut s, sign_of(xs[i], ys[i], o.null));
+        }
+    }
+    judged(&s, o)
+}
+
+pub fn sign_pairs_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = sign_pairs(&p.first, &p.second, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}

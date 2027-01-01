@@ -1,0 +1,538 @@
+// Two saved reads together: which of them lives across the match, and when
+// each arm reads the other.
+//
+// Interface
+//   paired(r)            an early operand on the first path with a separate
+//                        read on the second
+//   whole(r)             one complete argument kept across the match
+//   bridge(r)            the second operand while the first is saved
+//   splice(r, boundary)  a read before the match with another one at the start
+//                        of the second arm. The second pass also moves the
+//                        assignment and the exits before the match
+use lref_paths::operand;
+use lref_paths::resolved;
+use lref_payload::AFTER;
+use lref_payload::BEFORE;
+use lref_payload::MATCH;
+use lref_payload::RETURN;
+use lref_payload::capture1;
+use lref_payload::capture2;
+use lref_rules::AFTER_TEST;
+use lref_rules::BEFORE_TEST;
+use lref_rules::IN_BRANCHES;
+use lref_rules::Rules;
+use lref_rules::add;
+use lref_rules::arms;
+use lref_rules::at;
+use lref_rules::both;
+use lref_rules::branch;
+use lref_rules::def;
+use lref_rules::empty;
+use lref_rules::exit;
+use lref_rules::finish;
+use lref_rules::fork;
+use lref_rules::lines;
+use lref_rules::open;
+use lref_rules::say;
+use lref_rules::sites;
+use lref_rules::slotted;
+use lref_rules::statement;
+use lref_rules::what;
+
+/// Whether the assignment computes a local value and a plain number, so that
+/// the sum can move without a read. The local is not the result of the call.
+pub fn local_step(r: &Rules) -> bool uses alloc {
+    if at(&r,r.write,syn_ast::ASSIGN_OP) != 0 { return false; }
+    let value = at(&r,r.write,syn_ast::ASSIGN_VALUE);
+    if what(&r,value) != syn_ast::BINARY { return false; }
+    let left = at(&r,value,syn_ast::BINARY_LEFT);
+    if what(&r,left) != syn_ast::PATH || what(&r,at(&r,value,syn_ast::BINARY_RIGHT)) != syn_ast::INT { return false; }
+    let output = lref_text::get(&r.w,b"name");
+    !syn_ast::named(&r.parser.tree,at(&r,left,syn_ast::PATH_NAME),&output)
+}
+
+// ---- Paired ----------------------------------------------------------------
+
+fn paired_split(r: &mut Rules, family: &[u8], second: &[u8]) uses alloc {
+    fork(&mut r,b"forked",b"{first}",&second);
+    both(&mut r,&family,b"{l_shared}{forked}\n");
+}
+
+// Only the second path reaches the rest. It gives the input of the call or
+// its result to the outer block.
+fn paired_yields(r: &mut Rules) uses alloc {
+    for k in 0usize..2 {
+        if k == 0 { def(&mut r,b"outside",b"{l_shared}"); say(&mut r,b"inside",b""); }
+        else { say(&mut r,b"outside",b""); def(&mut r,b"inside",b"{l_shared}"); }
+        arms(&mut r,b"forked",b"{first}",b"",b"{inside}",b"",false);
+        both(&mut r,b"yield-input",b"{outside}let {binding} = {forked};\n{pre}{second_end}");
+        arms(&mut r,b"forked",b"{call}{first_end}",b"{expr}",b"{inside}",b"",false);
+        both(&mut r,b"yield-produced",b"{outside}{read}let {name} = {forked};\n{r_after1}{second_end}");
+        if !r.has_read { continue; }
+        arms(&mut r,b"forked",b"{first}",b"{read}{expr}",b"{inside}",b"",false);
+        both(&mut r,b"yield-produced",b"{outside}let {name} = {forked};\n{read}{r_after1}{second_end}");
+    }
+}
+
+fn paired_side(r: &mut Rules, hit: usize, early: usize, late: usize) uses alloc {
+    capture1(&mut r,b"l_",hit,early,MATCH,RETURN,b"learn_payload");
+    capture1(&mut r,b"r_",hit,late,RETURN,AFTER,b"learn_late");
+    finish(&mut r,b"first_end",IN_BRANCHES,b"{cond}",b"return {l_result0};\n",b"{no}");
+    def(&mut r,b"first",b"{read}{call}{first_end}");
+    def(&mut r,b"hit",b"return {r_result1};\n");
+    finish(&mut r,b"second_end",AFTER_TEST,b"{cond}",b"{hit}",b"{no}");
+    for position in 0usize..2 {
+        if slotted(&mut r,b"forked",b"{first}",b"{read}{call}{second_end}",b"",position,b"{r_after1}") {
+            both(&mut r,b"arm-operand",b"{l_shared}{forked}\n");
+        }
+    }
+    paired_split(&mut r,b"arm-operand",b"{r_after1}{read}{call}{second_end}");
+    paired_split(&mut r,b"arm-operand",b"{read}{r_after1}{call}{second_end}");
+    if local_step(&r) {
+        lref_plain::stage(&mut r);
+        lref_rules::finish_with(&mut r,b"end",AFTER_TEST,b"{cond}",b"{commit}",b"{hit}",b"{no}");
+        paired_split(&mut r,b"operand-step",b"{read}{next}{call}{r_after1}{end}");
+        paired_split(&mut r,b"operand-step",b"{read}{call}{next}{r_after1}{end}");
+        paired_split(&mut r,b"operand-step",b"{read}{call}{r_after1}{next}{end}");
+    }
+    def(&mut r,b"pre",b"{read}{call}{r_after1}");
+    finish(&mut r,b"end",IN_BRANCHES,b"{cond}",b"{hit}",b"{no}");
+    paired_split(&mut r,b"operand-write",b"{pre}{end}");
+    finish(&mut r,b"end",BEFORE_TEST,b"{cond}",b"{hit}",b"{no}");
+    paired_split(&mut r,b"operand-write",b"{pre}{end}");
+    def(&mut r,b"bound",b"{pre}let learn_test = {cond};\n{store}");
+    branch(&mut r,b"end",b"!learn_test",b"{no}",b"{hit}");
+    paired_split(&mut r,b"operand-exit",b"{bound}{end}");
+    paired_split(&mut r,b"operand-exit",b"{bound}if !learn_test {#no}\n{hit}");
+    paired_split(&mut r,b"operand-exit",b"{bound}if learn_test {#hit}\n{no}");
+    paired_yields(&mut r);
+}
+
+fn paired_first(r: &mut Rules, family: &[u8], shared: &[u8], first: &[u8]) uses alloc {
+    fork(&mut r,b"forked",&first,b"{last}");
+    def(&mut r,b"path",&shared);
+    both(&mut r,&family,b"{path}{forked}\n");
+}
+
+// The second path stays as it is.
+fn paired_other(r: &mut Rules, hit: usize, same: usize, other: usize) uses alloc {
+    capture1(&mut r,b"",hit,same,AFTER,AFTER,b"learn_payload");
+    finish(&mut r,b"last",AFTER_TEST,b"{cond}",b"return {result1};\n",b"{no}");
+    def(&mut r,b"last",b"{read}{call}{after1}{last}");
+    for k in 0usize..2 {
+        if k == 1 { capture1(&mut r,b"",hit,other,MATCH,RETURN,b"learn_payload"); }
+        def(&mut r,b"hit",b"return {result0};\n");
+        finish(&mut r,b"end",AFTER_TEST,b"{cond}",b"{hit}",b"{no}");
+        paired_first(&mut r,b"first-commit",b"{shared}",b"{read}{call}{after0}{end}");
+        finish(&mut r,b"end",BEFORE_TEST,b"{cond}",b"{hit}",b"{no}");
+        paired_first(&mut r,b"first-commit",b"{shared}",b"{read}{call}{after0}{end}");
+        if !r.has_read { continue; }
+        // Only the read of the first arm moves up. The second one must see
+        // what its own arm has changed.
+        finish(&mut r,b"end",IN_BRANCHES,b"{cond}",b"{hit}",b"{no}");
+        paired_first(&mut r,b"first-read",b"{read}{shared}",b"{call}{after0}{end}");
+        if !empty(&r,b"shared") { paired_first(&mut r,b"first-read",b"{shared}{read}",b"{call}{after0}{end}"); }
+    }
+    for k in 0usize..2 {
+        capture1(&mut r,b"",hit,if k == 0 { same } else { other },AFTER,RETURN,b"learn_payload");
+        def(&mut r,b"hit",b"return {result0};\n");
+        branch(&mut r,b"late",b"learn_test",b"{hit}",b"{no}");
+        paired_first(&mut r,b"late-first",b"",b"{read}{call}let learn_test = {cond};\n{after0}{store}{late}");
+        paired_first(&mut r,b"late-first",b"",b"{read}{call}let learn_test = {cond};\n{store}{after0}{late}");
+        branch(&mut r,b"late",b"{cond}",b"{after0}{store}{hit}",b"{store}{no}");
+        paired_first(&mut r,b"late-first",b"",b"{read}{call}{late}");
+    }
+}
+
+// The points of one operand and then of the other.
+const PAIRED_POINTS: [u8; 24] = [0,3,2,2, 0,3,1,2, 0,2,3,2, 1,3,3,2, 2,3,3,2, 2,2,3,2];
+
+// Two operands with four points from a table, in both assignments.
+fn cross_points(r: &mut Rules, hit: usize, lhs: usize, rhs: usize, row: [usize; 4], swapped: bool) uses alloc {
+    if swapped { capture2(&mut r,b"",hit,lhs,row[2],row[3],rhs,row[0],row[1],b"learn_payload"); }
+    else { capture2(&mut r,b"",hit,lhs,row[0],row[1],rhs,row[2],row[3],b"learn_payload"); }
+}
+
+fn points_of(table: &[u8], i: usize) -> [usize; 4] {
+    [table[4*i] as usize,table[4*i+1] as usize,table[4*i+2] as usize,table[4*i+3] as usize]
+}
+
+pub fn paired(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count == 0 || what(&r,f.first) != syn_ast::BINARY { return; }
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    paired_side(&mut r,f.hit,lhs,rhs);
+    paired_side(&mut r,f.hit,rhs,lhs);
+    for i in 0usize..6 {
+        let row = points_of(&PAIRED_POINTS,i);
+        for k in 0usize..2 {
+            cross_points(&mut r,f.hit,lhs,rhs,row,k == 1);
+            resolved(&mut r);
+            fork(&mut r,b"forked",b"{arm0}",b"{arm1}");
+            both(&mut r,b"paired-reads",b"{shared}{forked}\n");
+        }
+    }
+    paired_other(&mut r,f.hit,lhs,rhs);
+    paired_other(&mut r,f.hit,rhs,lhs);
+}
+
+// ---- Whole -----------------------------------------------------------------
+
+// The end of arm i with or without a copy of the argument of the test.
+fn suffix(r: &mut Rules, name: &[u8], i: usize, order: usize, saved: bool) uses alloc {
+    r.w.at = i;
+    if saved {
+        finish(&mut r,b"tail",order,b"{guard}",b"return {result@};\n",b"{no}");
+        def(&mut r,&name,b"{read}{before@}{snapshot}{call}{after@}{tail}");
+    } else {
+        finish(&mut r,b"tail",order,b"{cond}",b"return {result@};\n",b"{no}");
+        def(&mut r,&name,b"{read}{before@}{call}{after@}{tail}");
+    }
+}
+
+fn peel(r: &mut Rules, a: &[u8], b: &[u8]) uses alloc {
+    fork(&mut r,b"forked",&a,b"");
+    def(&mut r,b"tail",&b);
+    add(&mut r,b"whole-peel",b"{head}{shared}let {binding} = {forked};\n{tail}");
+    fork(&mut r,b"forked",b"",&b);
+    def(&mut r,b"tail",&a);
+    add(&mut r,b"whole-peel",b"{head}{shared}let {binding} = {forked};\n{tail}");
+}
+
+fn whole_points(r: &mut Rules) uses alloc {
+    suffix(&mut r,b"first_path",0,BEFORE_TEST,true);
+    suffix(&mut r,b"other",1,BEFORE_TEST,true);
+    suffix(&mut r,b"bound",1,AFTER_TEST,true);
+    suffix(&mut r,b"borrowed",1,BEFORE_TEST,false);
+    suffix(&mut r,b"deferred",0,IN_BRANCHES,true);
+    peel(&mut r,b"{first_path}",b"{other}");
+    peel(&mut r,b"{first_path}",b"{bound}");
+    peel(&mut r,b"{first_path}",b"{borrowed}");
+    peel(&mut r,b"{deferred}",b"{other}");
+    // The result of the call leaves the match instead of its input. A read of
+    // the second arm would not exist after it, so it moves to the return.
+    finish(&mut r,b"local",BEFORE_TEST,b"{guard}",b"return {result0};\n",b"{no}");
+    fork(&mut r,b"forked",b"{before0}{snapshot}{call}{after0}{local}",b"{expr}");
+    for k in 0usize..2 {
+        finish(&mut r,b"end",if k == 0 { BEFORE_TEST } else { AFTER_TEST },b"{guard}",b"{before1}return {result1};\n",b"{no}");
+        add(&mut r,b"whole-yield",b"{head}{shared}{read}let {name} = {forked};\n{snapshot}{after1}{end}");
+    }
+}
+
+fn whole_joins(r: &mut Rules) uses alloc {
+    for k in 0usize..4 {
+        if k == 0 { def(&mut r,b"start",b"{selected}{read}{snapshot}{call}"); }
+        else if k == 1 { def(&mut r,b"start",b"{selected}{read}{call}{snapshot}"); }
+        else if k == 2 { def(&mut r,b"start",b"{read}{snapshot}let {name} = {join};\n"); }
+        else { def(&mut r,b"start",b"{read}let {name} = {join};\n{snapshot}"); }
+        for position in 0usize..4 {
+            sites(&mut r,4,position,b"{after0}");
+            branch(&mut r,b"end",b"learn_test",b"{site3}return {result0};\n",b"{no}");
+            add(&mut r,b"whole-join",b"{head}{shared}{start}{site0}let learn_test = {guard};\n{site1}{store}{site2}{end}");
+        }
+    }
+}
+
+// The first arm returns on its own. The other one falls through.
+fn whole_local(r: &mut Rules) uses alloc {
+    for k in 0usize..2 {
+        r.w.at = k;
+        def(&mut r,b"other",b"{cold@}");
+        arms(&mut r,b"forked",b"{hot}",b"",b"{shared}",b"",false);
+        both(&mut r,b"whole-local",b"let {binding} = {forked};\n{other}");
+        fork(&mut r,b"forked",b"{hot}",b"");
+        add(&mut r,b"whole-local",b"{prior}{shared}{stop}let {binding} = {forked};\n{other}");
+        // The exit before every effect of the arms, with the saved value, the
+        // copy or both on either side of it.
+        arms(&mut r,b"forked",b"{hot}",b"",b"{stop}{shared}",b"{stop}",false);
+        add(&mut r,b"whole-gate",b"{prior}let {binding} = {forked};\n{other}");
+        arms(&mut r,b"forked",b"{hot}",b"",b"{shared}{stop}",b"{stop}",false);
+        add(&mut r,b"whole-gate",b"{prior}let {binding} = {forked};\n{other}");
+        arms(&mut r,b"forked",b"{preloaded}",b"",b"{snapshot}{stop}{shared}",b"{stop}",false);
+        add(&mut r,b"whole-gate",b"{prior}let {binding} = {forked};\n{other}");
+        arms(&mut r,b"forked",b"{preloaded}",b"",b"{shared}{snapshot}{stop}",b"{stop}",false);
+        add(&mut r,b"whole-gate",b"{prior}let {binding} = {forked};\n{other}");
+        arms(&mut r,b"forked",b"{hot}",b"{other}",b"{stop}{shared}",b"{stop}",false);
+        add(&mut r,b"whole-fork",b"{prior}{forked}\n");
+    }
+}
+
+const WHOLE_POINTS: [u8; 18] = [0,3, 0,1, 0,2, 1,3, 3,1, 2,3, 3,2, 1,2, 2,1];
+
+pub fn whole(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) || !lref_payload::snapshot(&mut r) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count < 2 { return; }
+    for i in 0usize..9 {
+        capture2(&mut r,b"",f.hit,f.first,MATCH,MATCH,f.second,WHOLE_POINTS[2*i] as usize,WHOLE_POINTS[2*i+1] as usize,b"learn_payload");
+        whole_points(&mut r);
+    }
+    capture2(&mut r,b"",f.hit,f.first,MATCH,MATCH,f.second,AFTER,AFTER,b"learn_payload");
+    whole_joins(&mut r);
+    if r.gate == 0 || !lref_rules::is_plain(&r,lref_paths::scrutinee(&r)) { return; }
+    lref_rules::text(&mut r,b"value",f.hit);
+    finish(&mut r,b"cold0",AFTER_TEST,b"{cond}",b"return {value};\n",b"{no}");
+    def(&mut r,b"cold0",b"{read}{call}{cold0}");
+    finish(&mut r,b"cold1",BEFORE_TEST,b"{guard}",b"return {value};\n",b"{no}");
+    def(&mut r,b"cold1",b"{read}{call}{snapshot}{cold1}");
+    for k in 0usize..2 {
+        capture2(&mut r,b"",f.hit,f.first,MATCH,RETURN,f.second,if k == 0 { MATCH } else { RETURN },RETURN,b"learn_payload");
+        def(&mut r,b"hit",b"return {result0};\n");
+        for i in 0usize..3 {
+            if i == 0 { finish(&mut r,b"end",BEFORE_TEST,b"{guard}",b"{hit}",b"{no}"); }
+            else if i == 1 { def(&mut r,b"end",b"{store}if !({guard}) {#no}\n{hit}"); }
+            else {
+                branch(&mut r,b"end",b"!learn_test",b"{no}",b"{hit}");
+                def(&mut r,b"end",b"let learn_test = {guard};\n{store}{end}");
+            }
+            def(&mut r,b"hot",b"{read}{snapshot}{call}{end}");
+            def(&mut r,b"preloaded",b"{read}{call}{end}");
+            whole_local(&mut r);
+        }
+    }
+}
+
+// ---- Bridge ----------------------------------------------------------------
+
+fn bridge_split(r: &mut Rules, family: &[u8], shared: &[u8], a: &[u8], b: &[u8]) uses alloc {
+    fork(&mut r,b"forked",&a,&b);
+    def(&mut r,b"path",&shared);
+    both(&mut r,&family,b"{path}{forked}\n");
+}
+
+// The early operand is read again by the return of the second path, also
+// after a hit.
+fn bridge_plan(r: &mut Rules, tag: &[u8], hit: usize, lhs: usize, rhs: usize, early: usize, first: usize) uses alloc {
+    if early == 0 { capture2(&mut r,&tag,hit,lhs,MATCH,RETURN,rhs,first,AFTER,b"learn_payload"); }
+    else { capture2(&mut r,&tag,hit,lhs,first,AFTER,rhs,MATCH,RETURN,b"learn_payload"); }
+}
+
+fn bridge_reads(r: &mut Rules) uses alloc {
+    if r.has_read {
+        bridge_split(&mut r,b"pair-counter",b"{read}{p_shared}",b"{call}{p_after0}{done}",b"{second}");
+        bridge_split(&mut r,b"pair-counter",b"{p_shared}{read}",b"{call}{p_after0}{done}",b"{second}");
+    }
+    // On both sides of the first effect of the arm and of the read between.
+    for position in 0usize..2 {
+        if slotted(&mut r,b"forked",b"{first}",b"{read}{call}{end}",b"",position,b"{p_after1}") {
+            both(&mut r,b"pair-fill",b"{p_shared}{forked}\n");
+        }
+    }
+    bridge_split(&mut r,b"pair-fill",b"{p_shared}",b"{first}",b"{p_after1}{read}{call}{end}");
+    bridge_split(&mut r,b"pair-fill",b"{p_shared}",b"{first}",b"{read}{p_after1}{call}{end}");
+    // The late read of the first arm waits for the test, the assignment or
+    // the successful exit.
+    branch(&mut r,b"after",b"learn_test",b"{p_yes}",b"{no}");
+    for k in 0usize..2 {
+        if k == 0 { def(&mut r,b"steps",b"{p_after0}{store}"); } else { def(&mut r,b"steps",b"{store}{p_after0}"); }
+        bridge_split(&mut r,b"pair-test",b"{p_shared}",b"{read}{call}let learn_test = {cond};\n{steps}{after}",b"{second}");
+        branch(&mut r,b"local",b"{cond}",b"{steps}{p_yes}",b"{store}{no}");
+        bridge_split(&mut r,b"pair-hit",b"{p_shared}",b"{read}{call}{local}",b"{second}");
+    }
+    def(&mut r,b"success",b"{store}{p_yes}");
+    def(&mut r,b"failure",b"{store}{no}");
+    branch(&mut r,b"tail",b"!({cond})",b"{failure}",b"{success}");
+    bridge_split(&mut r,b"pair-exit",b"{p_shared}",b"{read}{call}{p_after0}{tail}",b"{second}");
+    bridge_split(&mut r,b"pair-exit",b"{p_shared}",b"{read}{call}{p_after0}if {cond} {#success}\n{failure}",b"{second}");
+    bridge_split(&mut r,b"pair-exit",b"{p_shared}",b"{read}{call}{p_after0}if !({cond}) {#failure}\n{success}",b"{second}");
+    finish(&mut r,b"tail",AFTER_TEST,b"{cond}",b"{p_yes}",b"{no}");
+    bridge_split(&mut r,b"pair-exit",b"{p_shared}",b"{read}{call}{p_after0}{tail}",b"{second}");
+    // And the late read of the second arm, with the first one as it was.
+    for position in 0usize..3 {
+        sites(&mut r,3,position,b"{p_after1}");
+        branch(&mut r,b"tail",b"learn_test",b"{site2}{p_hit}",b"{no}");
+        bridge_split(&mut r,b"pair-late",b"{p_shared}",b"{first}",
+            b"{read}{call}let learn_test = {cond};\n{site0}{store}{site1}{tail}");
+    }
+}
+
+fn bridge_yields(r: &mut Rules, reverse: bool) uses alloc {
+    if reverse {
+        arms(&mut r,b"forked",b"{first}",b"{second}",b"",b"",true);
+        both(&mut r,b"pair-reverse",b"{p_shared}{forked}\n");
+    }
+    for k in 0usize..2 {
+        if k == 0 {
+            finish(&mut r,b"tail",IN_BRANCHES,b"{cond}",b"return {p_result0};\n",b"{no}");
+            def(&mut r,b"tail",b"{p_after0}{tail}");
+        } else {
+            finish(&mut r,b"tail",IN_BRANCHES,b"{cond}",b"return {q_result0};\n",b"{no}");
+            def(&mut r,b"tail",b"{q_after0}{tail}");
+        }
+        arms(&mut r,b"forked",b"",b"{second}",b"",b"",reverse);
+        both(&mut r,b"first-input",b"{p_shared}let {binding} = {forked};\n{read}{call}{tail}");
+        arms(&mut r,b"forked",b"{expr}",b"{second}",b"",b"",reverse);
+        both(&mut r,b"first-produced",b"{p_shared}{read}let {name} = {forked};\n{tail}");
+    }
+}
+
+// The first arm of the table, the second, and whether the second arm is also
+// tried with its read after the call.
+const BRIDGE_POINTS: [u8; 28] = [0,2,2,3, 0,0,2,2, 0,0,2,3, 0,3,1,2, 2,3,3,2, 1,3,3,2, 3,3,2,2];
+
+pub fn bridge(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count == 0 || what(&r,f.first) != syn_ast::BINARY { return; }
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    let reversible = !lref_rules::catches_all(&r);
+    for k in 0usize..2 {
+        let early = 1-k;
+        bridge_plan(&mut r,b"p_",f.hit,lhs,rhs,early,AFTER);
+        bridge_plan(&mut r,b"q_",f.hit,lhs,rhs,early,RETURN);
+        def(&mut r,b"p_yes",b"return {p_result0};\n");
+        def(&mut r,b"p_hit",b"return {p_result1};\n");
+        finish(&mut r,b"done",IN_BRANCHES,b"{cond}",b"{p_yes}",b"{no}");
+        finish(&mut r,b"end",AFTER_TEST,b"{cond}",b"{p_hit}",b"{no}");
+        def(&mut r,b"first",b"{read}{call}{p_after0}{done}");
+        def(&mut r,b"second",b"{read}{call}{p_after1}{end}");
+        bridge_reads(&mut r);
+        bridge_yields(&mut r,false);
+        if reversible { bridge_yields(&mut r,true); }
+    }
+    for i in 0usize..7 {
+        let row = points_of(&BRIDGE_POINTS,i);
+        for k in 0usize..2 {
+            cross_points(&mut r,f.hit,lhs,rhs,row,k == 1);
+            finish(&mut r,b"tail",IN_BRANCHES,b"{cond}",b"return {result0};\n",b"{no}");
+            def(&mut r,b"first",b"{read}{before0}{call}{after0}{tail}");
+            finish(&mut r,b"end",AFTER_TEST,b"{cond}",b"return {result1};\n",b"{no}");
+            if i < 3 {
+                fork(&mut r,b"forked",b"{first}",b"{read}{call}{after1}{end}");
+                both(&mut r,b"shared-pair",b"{shared}{forked}\n");
+            }
+            if empty(&r,b"after1") { continue; }
+            if slotted(&mut r,b"forked",b"{first}",b"{read}{call}{end}",b"",0,b"{after1}") {
+                both(&mut r,b"fill-cross",b"{shared}{forked}\n");
+            }
+        }
+    }
+}
+
+// ---- Splice ----------------------------------------------------------------
+
+/// Whether the second arm is a block with statements, so that a read can go
+/// before or after its first effect.
+pub fn second_works(r: &Rules) -> bool {
+    let arm = lref_rules::nth(&r,at(&r,r.matching,syn_ast::MATCH_ARMS),1);
+    let body = at(&r,arm,syn_ast::ARM_BODY);
+    what(&r,body) == syn_ast::BLOCK && lref_rules::length(&r,at(&r,body,syn_ast::BLOCK_STATEMENTS)) > 0
+}
+
+fn splice_at(r: &mut Rules, family: &[u8], a: &[u8], b: &[u8], read: &[u8], position: usize) uses alloc {
+    if slotted(&mut r,b"forked",&a,&b,b"",position,&read) { both(&mut r,&family,b"{p_shared}{forked}\n"); }
+}
+
+// The saved operand below both exits, and between them.
+fn splice_guards(r: &mut Rules) uses alloc {
+    if r.base < 2 { return; }
+    let outer = exit(&r,statement(&r,r.base-2));
+    let inner = exit(&r,statement(&r,r.base-1));
+    if outer == 0 || inner == 0 { return; }
+    if !slotted(&mut r,b"forked",b"{first}",b"{second}",b"",0,b"{f_before1}") { return; }
+    let n = r.base;
+    lines(&mut r,b"front",0,n-2);
+    lines(&mut r,b"middle",0,n-1);
+    lines(&mut r,b"inner",n-1,n);
+    lref_rules::inverted(&mut r,b"tree",outer,b"{inner}{p_shared}{forked}\n");
+    add(&mut r,b"fill-guard",b"{front}{tree}");
+    lref_rules::inverted(&mut r,b"tree",inner,b"{p_shared}{forked}\n");
+    lref_rules::inverted(&mut r,b"tree",outer,b"{tree}");
+    add(&mut r,b"fill-guard",b"{front}{tree}");
+    add(&mut r,b"fill-guard",b"{middle}{p_shared}{inner}{forked}\n");
+    lref_rules::inverted(&mut r,b"tree",inner,b"{forked}");
+    add(&mut r,b"fill-guard",b"{middle}{p_shared}{tree}");
+}
+
+fn splice_boundary(r: &mut Rules) uses alloc {
+    splice_guards(&mut r);
+    finish(&mut r,b"tail",IN_BRANCHES,b"{cond}",b"{hit2}",b"{no}");
+    splice_at(&mut r,b"fill-commit",b"{first}",b"{read}{call}{tail}",b"{f_before1}",0);
+    finish(&mut r,b"tail",BEFORE_TEST,b"{cond}",b"{hit2}",b"{no}");
+    splice_at(&mut r,b"fill-commit",b"{first}",b"{read}{call}{tail}",b"{f_before1}",0);
+    def(&mut r,b"tail",b"{read}{call}let learn_test = {cond};\n{store}");
+    splice_at(&mut r,b"fill-commit",b"{first}",b"{tail}if !learn_test {#no}\n{hit2}",b"{f_before1}",0);
+    splice_at(&mut r,b"fill-commit",b"{first}",b"{tail}if learn_test {#hit2}\n{no}",b"{f_before1}",0);
+}
+
+fn splice_first(r: &mut Rules, start: &[u8]) uses alloc {
+    splice_at(&mut r,b"first-result",&start,b"{second}",b"{f_before1}",0);
+}
+
+fn splice_local(r: &mut Rules, saved: bool) uses alloc {
+    if slotted(&mut r,b"forked",b"",b"{second}",b"",0,b"{f_before1}") {
+        both(&mut r,b"fill-input",b"{p_shared}let {binding} = {forked};\n{first}");
+    }
+    if slotted(&mut r,b"forked",b"{expr}",b"{second}",b"",0,b"{f_before1}") {
+        both(&mut r,b"fill-produced",b"{p_shared}{read}let {name} = {forked};\n{p_after0}{done}");
+    }
+    if r.has_read {
+        for position in 0usize..2 { splice_at(&mut r,b"fill-read",b"{first}",b"{call}{end}",b"{read}{f_before1}",position); }
+        for position in 0usize..2 { splice_at(&mut r,b"fill-read",b"{first}",b"{call}{end}",b"{f_before1}{read}",position); }
+    }
+    // Only total operations on fields are computed early.
+    def(&mut r,b"calc",b"let learn_arg0 = {c_result0};\n");
+    def(&mut r,b"pre",b"{read}{call}{p_after0}");
+    splice_first(&mut r,b"{pre}{calc}{ready}");
+    branch(&mut r,b"local",b"{cond}",b"{calc}{store}{ret}",b"{store}{no}");
+    splice_first(&mut r,b"{pre}{local}");
+    branch(&mut r,b"local",b"{cond}",b"{store}{calc}{ret}",b"{store}{no}");
+    splice_first(&mut r,b"{pre}{local}");
+    if empty(&r,b"p_after0") { splice_first(&mut r,b"{read}{calc}{call}{ready}"); }
+    splice_at(&mut r,b"fill-result",b"{first}",b"{combine}{read}{call}{bound}",b"{f_before1}",0);
+    splice_at(&mut r,b"fill-result",b"{first}",b"{read}{call}{combine}{bound}",b"{f_before1}",0);
+    branch(&mut r,b"local",b"learn_test",b"{ret}",b"{no}");
+    splice_at(&mut r,b"fill-result",b"{first}",b"{read}{call}let learn_test = {cond};\n{combine}{store}{local}",b"{f_before1}",0);
+    if saved {
+        finish(&mut r,b"tail",IN_BRANCHES,b"{guard}",b"{p_yes}",b"{no}");
+        splice_at(&mut r,b"first-predicate",b"{read}{snapshot}{call}{p_after0}{tail}",b"{second}",b"{f_before1}",0);
+        splice_at(&mut r,b"first-predicate",b"{pre}{snapshot}{tail}",b"{second}",b"{f_before1}",0);
+    }
+    def(&mut r,b"success",b"{store}{p_yes}");
+    def(&mut r,b"failure",b"{store}{no}");
+    splice_at(&mut r,b"fill-exit",b"{pre}if {cond} {#success}\n{failure}",b"{second}",b"{f_before1}",0);
+    splice_at(&mut r,b"fill-exit",b"{pre}if !({cond}) {#failure}\n{success}",b"{second}",b"{f_before1}",0);
+    finish(&mut r,b"tail",AFTER_TEST,b"{cond}",b"{p_yes}",b"{no}");
+    splice_at(&mut r,b"fill-exit",b"{pre}{tail}",b"{second}",b"{f_before1}",0);
+}
+
+pub fn splice(r: &mut Rules, boundary: bool) uses alloc {
+    if !open(&mut r,true) || !second_works(&r) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count == 0 || what(&r,f.first) != syn_ast::BINARY { return; }
+    let saved = lref_payload::snapshot(&mut r);
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    capture1(&mut r,b"g_",f.hit,f.first,AFTER,AFTER,b"learn_arg");
+    def(&mut r,b"ret",b"return {g_result0};\n");
+    finish(&mut r,b"ready",IN_BRANCHES,b"{cond}",b"{ret}",b"{no}");
+    finish(&mut r,b"bound",AFTER_TEST,b"{cond}",b"{ret}",b"{no}");
+    for side in 0usize..2 {
+        let late = if side == 0 { rhs } else { lhs };
+        capture1(&mut r,b"f_",f.hit,late,RETURN,BEFORE,b"learn_local");
+        def(&mut r,b"hit2",b"return {f_result1};\n");
+        finish(&mut r,b"end",AFTER_TEST,b"{cond}",b"{hit2}",b"{no}");
+        def(&mut r,b"second",b"{read}{call}{end}");
+        capture1(&mut r,b"e_",f.first,late,RETURN,BEFORE,b"learn_local");
+        def(&mut r,b"combine",b"let learn_arg0 = {e_result1};\n");
+        for k in 0usize..2 {
+            let point = if k == 0 { AFTER } else { RETURN };
+            // In the order of the text, also when the second operand is the
+            // early one.
+            if side == 0 {
+                capture2(&mut r,b"p_",f.hit,lhs,MATCH,RETURN,rhs,point,RETURN,b"learn_payload");
+                capture2(&mut r,b"c_",f.first,lhs,MATCH,RETURN,rhs,point,RETURN,b"learn_payload");
+            } else {
+                capture2(&mut r,b"p_",f.hit,lhs,point,RETURN,rhs,MATCH,RETURN,b"learn_payload");
+                capture2(&mut r,b"c_",f.first,lhs,point,RETURN,rhs,MATCH,RETURN,b"learn_payload");
+            }
+            def(&mut r,b"p_yes",b"return {p_result0};\n");
+            finish(&mut r,b"done",IN_BRANCHES,b"{cond}",b"{p_yes}",b"{no}");
+            def(&mut r,b"first",b"{read}{call}{p_after0}{done}");
+            if boundary { splice_boundary(&mut r); } else { splice_local(&mut r,saved); }
+        }
+    }
+}

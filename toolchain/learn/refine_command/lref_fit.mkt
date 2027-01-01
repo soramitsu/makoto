@@ -1,0 +1,469 @@
+// A body that follows from the observed rows alone. It reads the signature
+// and the values, never the statements of the original. Rows that agree are
+// only a reason to propose a body: the proof for every input comes later.
+//
+// Interface
+//   propose(h, p, f, names, cases, body) -> bool
+//               the body of function f, which changes an argument, with the
+//               parameter names of its source. `cases` are the rows of
+//               lbench_state with the results of the original
+//   columns, column, expression
+//               the parts, for the tests
+//
+// Every scalar place of an argument is a column. A value is kept as its two's
+// complement in the bits of its type, so equal values have equal words and
+// the arithmetic wraps like that of the program. The places are few: more
+// than MOST of them end the proposal.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::number;
+use cert_text::put;
+use core_types::int_bits;
+use core_types::int_signed;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use lbench_cases::Cases;
+
+const MOST: usize = 16;
+const LEVELS: usize = 34;
+// The type of a Boolean column. An integer has its ordinal in core_ids.
+const BOOLEAN: u64 = 16;
+// More splits on one path than this are no body worth a proof.
+const DEPTH: usize = 3;
+
+pub struct Columns {
+    rows: usize,
+    paths: List,
+    types: Vec<u64>,
+    // 1 for a place that the function may change.
+    changes: Vec<usize>,
+    // One word for each row of each column.
+    before: Vec<u64>,
+    after: Vec<u64>
+}
+
+pub fn columns(rows: usize) -> Columns uses alloc {
+    let paths = cert_text::list();
+    Columns { rows: rows, paths: paths, types: vec_new(), changes: vec_new(), before: vec_new(), after: vec_new() }
+}
+
+pub fn count(c: &Columns) -> usize { c.types.len() }
+
+fn word(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+/// `after` is empty for a place that is only read.
+pub fn column(c: &mut Columns, path: &[u8], ty: u64, before: &[u64], after: &[u64]) uses alloc {
+    cert_text::push(&mut c.paths,&path);
+    word(&mut c.types,ty);
+    cell(&mut c.changes,if after.len() > 0 { 1usize } else { 0usize });
+    for i in 0usize..c.rows {
+        word(&mut c.before,before[i]);
+        word(&mut c.after,if after.len() > 0 { after[i] } else { 0u64 });
+    }
+}
+
+fn mask(ty: u64) -> u64 {
+    if ty == BOOLEAN { return 1; }
+    u64::MAX >> (64-int_bits(ty))
+}
+
+// The kind of a scalar type that a column can have, or none.
+fn kind_of(p: &Image, ty: u64) -> Option<u64> {
+    let k = tag(&p,ty);
+    if k == core_ids::TY_BOOL { return Some(BOOLEAN); }
+    if k == core_ids::TY_INT && !core_types::int_wide(payload(&p,ty)) { return Some(payload(&p,ty)); }
+    None
+}
+
+// The words of the values of one place, a value in two cells of `values`.
+fn scalars(values: &[u64], kind: u64, out: &mut Vec<u64>) -> bool uses alloc {
+    for i in 0usize..values.len()/2 {
+        let v = V { t: values[2*i], d: values[2*i+1] };
+        if kind == BOOLEAN {
+            if int_heap::kind(v) != int_heap::BOOL { return false; }
+        } else if int_heap::kind(v) != int_heap::INT || int_heap::int_type(v) != kind { return false; }
+        word(&mut out,v.d & mask(kind));
+    }
+    true
+}
+
+// Part i of every value, or false when one of them has no parts.
+fn parts(h: &Heap, values: &[u64], i: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    for k in 0usize..values.len()/2 {
+        let v = V { t: values[2*k], d: values[2*k+1] };
+        let form = int_heap::kind(v);
+        if form != int_heap::STRUCT && form != int_heap::ARRAY || i >= int_heap::len(&h,v.d) { return false; }
+        let one = int_heap::at(&h,v.d,i);
+        word(&mut out,one.t);
+        word(&mut out,one.d);
+    }
+    true
+}
+
+// The scalar places below `path` in the order of the declarations. A place of
+// another type ends the proposal, even if no row changes it.
+fn walk(h: &Heap, p: &Image, ty: u64, path: &[u8], before: &[u64], after: &[u64], c: &mut Columns, left: usize) -> bool uses alloc decreases left {
+    if count(&c) >= MOST || left == 0 { return false; }
+    match kind_of(&p,ty) {
+        Some(kind) => {
+            let mut a: Vec<u64> = vec_new();
+            let mut b: Vec<u64> = vec_new();
+            if !scalars(&before,kind,&mut a) || !scalars(&after,kind,&mut b) { return false; }
+            column(&mut c,&path,kind,&a,&b);
+            return true;
+        },
+        None => {},
+    }
+    let fixed = tag(&p,ty) == core_ids::TY_ARRAY;
+    if !fixed && tag(&p,ty) != core_ids::TY_STRUCT { return false; }
+    let mut list = 0u64;
+    let mut n = 0usize;
+    if fixed { n = core_types::ty_ordinal(&p,ty) as usize; }
+    else {
+        let def = core_types::type_def(&p,payload(&p,ty));
+        if tag(&p,def) != core_ids::TYPEDEF_STRUCT { return false; }
+        let record = payload(&p,def);
+        if get(&p,record,core_ids::STRUCTDEF_COPY) == 0 || get(&p,record,core_ids::STRUCTDEF_ORIGIN) != 0 { return false; }
+        list = get(&p,record,core_ids::STRUCTDEF_FIELDS);
+        n = len(&p,list);
+    }
+    if n == 0 { return false; }
+    for i in 0usize..n {
+        let mut inner = 0u64;
+        let mut own = cert_text::copy(&path);
+        if fixed {
+            inner = core_types::ty_child(&p,ty);
+            byte(&mut own,91);
+            number(&mut own,i as u64);
+            byte(&mut own,93);
+        } else {
+            let field = item(&p,list,i);
+            inner = get(&p,field,core_ids::FIELDDEF_TY);
+            byte(&mut own,46);
+            core_types::put_text(&p,get(&p,field,core_ids::FIELDDEF_NAME),&mut own);
+        }
+        let mut a: Vec<u64> = vec_new();
+        let mut b: Vec<u64> = vec_new();
+        if !parts(&h,&before,i,&mut a) || !parts(&h,&after,i,&mut b) { return false; }
+        if !walk(&h,&p,inner,&own,&a,&b,&mut c,left-1) { return false; }
+    }
+    true
+}
+
+// ---- Expressions ------------------------------------------------------------
+
+// A value as the source writes it, without its type.
+fn put_value(out: &mut Vec<u8>, ty: u64, bits: u64) uses alloc {
+    if ty == BOOLEAN {
+        if bits == 0 { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+        return;
+    }
+    let high = 1u64 << (int_bits(ty)-1);
+    if int_signed(ty) && bits & high != 0 {
+        byte(&mut out,45);
+        number(&mut out,(0u64 -% bits) & mask(ty));
+        return;
+    }
+    number(&mut out,bits);
+}
+
+fn put_literal(out: &mut Vec<u8>, ty: u64, bits: u64) uses alloc {
+    put_value(&mut out,ty,bits);
+    if ty != BOOLEAN { core_types::int_name(ty,&mut out); }
+}
+
+fn put_path(out: &mut Vec<u8>, c: &Columns, i: usize) uses alloc {
+    let path = cert_text::entry(&c.paths,i);
+    put(&mut out,&path);
+}
+
+const XOR: usize = 0;
+const PLUS: usize = 1;
+const MINUS: usize = 2;
+const OPERATORS: [u8; 7] = b"^ +% -%";
+
+fn combined(op: usize, a: u64, b: u64, ty: u64) -> u64 {
+    if op == XOR { return a ^ b; }
+    (if op == PLUS { a +% b } else { a -% b }) & mask(ty)
+}
+
+// Whether `a op k` gives y on every row.
+fn shifted(c: &Columns, a: usize, op: usize, k: u64, y: &[u64], ty: u64) -> bool {
+    for i in 0usize..c.rows {
+        if combined(op,c.before[a*c.rows+i],k,ty) != y[i] { return false; }
+    }
+    true
+}
+
+fn joined(c: &Columns, a: usize, op: usize, b: usize, y: &[u64], ty: u64) -> bool {
+    for i in 0usize..c.rows {
+        if combined(op,c.before[a*c.rows+i],c.before[b*c.rows+i],ty) != y[i] { return false; }
+    }
+    true
+}
+
+fn put_offset(out: &mut Vec<u8>, c: &Columns, i: usize, op: usize, k: u64, ty: u64) uses alloc {
+    put_path(&mut out,&c,i);
+    byte(&mut out,32);
+    let sign = cert_text::word(&OPERATORS,op);
+    put(&mut out,&sign);
+    put(&mut out,b" (");
+    put_literal(&mut out,ty,k);
+    byte(&mut out,41);
+}
+
+// A small tree of tests as nested conditions.
+fn put_tree(out: &mut Vec<u8>, c: &Columns, inputs: &[usize], f: &forest::Forest, node: usize, left: usize) -> bool uses alloc decreases left {
+    if node == 0 { put(&mut out,b"false"); return true; }
+    if node == 1 { put(&mut out,b"true"); return true; }
+    if left == 0 { return false; }
+    let guard = inputs[f.tests[node]/64];
+    let low = f.low[node];
+    let high = f.high[node];
+    if low == 0 && high == 1 { put_path(&mut out,&c,guard); return true; }
+    if low == 1 && high == 0 { byte(&mut out,33); put_path(&mut out,&c,guard); return true; }
+    put(&mut out,b"if ");
+    put_path(&mut out,&c,guard);
+    put(&mut out,b" { ");
+    if !put_tree(&mut out,&c,&inputs,&f,high,left-1) { return false; }
+    put(&mut out,b" } else { ");
+    if !put_tree(&mut out,&c,&inputs,&f,low,left-1) { return false; }
+    put(&mut out,b" }");
+    true
+}
+
+fn boolean(c: &Columns, inputs: &[usize], y: &[u64], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut widths: Vec<usize> = vec_new();
+    let mut rows: Vec<u64> = vec_new();
+    for i in 0usize..inputs.len() { cell(&mut widths,1); }
+    for row in 0usize..c.rows {
+        for i in 0usize..inputs.len() { word(&mut rows,c.before[inputs[i]*c.rows+row]); }
+    }
+    let mut f = forest::empty();
+    if forest::fit(&rows,&widths,&y,1,&mut f) != 0 { return false; }
+    put_tree(&mut out,&c,&inputs,&f,f.roots[0],DEPTH)
+}
+
+/// The first expression over the old values that has the value y on every
+/// row, or false. It has at most one operation, or DEPTH tests.
+pub fn expression(c: &Columns, ty: u64, y: &[u64], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut inputs: Vec<usize> = vec_new();
+    for i in 0usize..count(&c) { if c.types[i] == ty { cell(&mut inputs,i); } }
+    for i in 0usize..inputs.len() {
+        if shifted(&c,inputs[i],XOR,0,&y,ty) { put_path(&mut out,&c,inputs[i]); return true; }
+    }
+    let mut constant = true;
+    for i in 0usize..c.rows { if y[i] != y[0] { constant = false; } }
+    if constant { put_literal(&mut out,ty,y[0]); return true; }
+    if ty == BOOLEAN { return boolean(&c,&inputs,&y,&mut out); }
+    for i in 0usize..inputs.len() {
+        let first = c.before[inputs[i]*c.rows];
+        let delta = combined(MINUS,y[0],first,ty);
+        if shifted(&c,inputs[i],PLUS,delta,&y,ty) { put_offset(&mut out,&c,inputs[i],PLUS,delta,ty); return true; }
+        let flips = y[0] ^ first;
+        if shifted(&c,inputs[i],XOR,flips,&y,ty) { put_offset(&mut out,&c,inputs[i],XOR,flips,ty); return true; }
+    }
+    for i in 0usize..inputs.len() {
+        for j in 0usize..inputs.len() {
+            for op in 0usize..3 {
+                if !joined(&c,inputs[i],op,inputs[j],&y,ty) { continue; }
+                put_path(&mut out,&c,inputs[i]);
+                byte(&mut out,32);
+                let sign = cert_text::word(&OPERATORS,op);
+                put(&mut out,&sign);
+                byte(&mut out,32);
+                put_path(&mut out,&c,inputs[j]);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ---- The body ---------------------------------------------------------------
+
+// A new name that starts like no parameter.
+fn prefix_of(names: &List) -> Vec<u8> uses alloc {
+    let mut prefix = cert_text::copy(b"next");
+    let mut used = true;
+    while used {
+        used = false;
+        for i in 0usize..cert_text::entries(&names) {
+            let name = cert_text::entry(&names,i);
+            if std::bytes::starts_with(&name,&prefix) { used = true; }
+        }
+        if used { byte(&mut prefix,95); }
+    }
+    prefix
+}
+
+// The cells of argument i in every row.
+fn argument(list: &[u64], arity: usize, i: usize, rows: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for row in 0usize..rows {
+        let at = 2*(row*arity+i);
+        word(&mut out,list[at]);
+        word(&mut out,list[at+1]);
+    }
+    out
+}
+
+fn bind(body: &mut Vec<u8>, name: &[u8], value: &[u8]) uses alloc {
+    let line = cert_text::fill(b"    let {} = {};\n",&name,&value,b"");
+    put(&mut body,&line);
+}
+
+// Whether each row has the final value of parameter i. It is missing for a
+// parameter that the function cannot change.
+fn known(after: &[u64], arity: usize, i: usize, rows: usize) -> bool {
+    if after.len() != 2*rows*arity { return false; }
+    let none = int_state::NOTHING;
+    for row in 0usize..rows {
+        let at = 2*(row*arity+i);
+        if after[at] == none.t { return false; }
+    }
+    true
+}
+
+/// Every new value is computed before the first place is written, so two
+/// arguments can exchange their values.
+pub fn propose(h: &Heap, p: &Image, f: usize, names: &List, cases: &Cases, body: &mut Vec<u8>) -> bool uses alloc {
+    let rows = lbench_cases::count(&cases);
+    let n = lbench_types::arity(&p,f);
+    if rows == 0 || cert_text::entries(&names) != n || !lbench_types::mutable(&p,f) { return false; }
+    let ret = lbench_types::returned(&p,f);
+    let form = tag(&p,ret);
+    if form != core_ids::TY_UNIT && form != core_ids::TY_BOOL && form != core_ids::TY_INT { return false; }
+    let mut c = columns(rows);
+    for i in 0usize..n {
+        let mode = lbench_types::mode(&p,f,i);
+        if mode == core_ids::PARAMMODE_GHOST { return false; }
+        let before = argument(&cases.args,n,i,rows);
+        let mut after: Vec<u64> = vec_new();
+        if mode == core_ids::PARAMMODE_REFMUT {
+            if !known(&cases.teacher_after,n,i,rows) { return false; }
+            let last = argument(&cases.teacher_after,n,i,rows);
+            for row in 0usize..last.len() { word(&mut after,last[row]); }
+        }
+        let name = cert_text::entry(&names,i);
+        if !walk(&h,&p,lbench_types::parameter(&p,f,i),&name,&before,&after,&mut c,LEVELS) { return false; }
+    }
+    let prefix = prefix_of(&names);
+    let mut out = cert_text::copy(b"{\n");
+    let mut writes: Vec<u8> = vec_new();
+    for i in 0usize..count(&c) {
+        if c.changes[i] == 0 { continue; }
+        let mut y: Vec<u64> = vec_new();
+        let mut same = true;
+        for row in 0usize..rows {
+            let new = c.after[i*rows+row];
+            if new != c.before[i*rows+row] { same = false; }
+            word(&mut y,new);
+        }
+        if same { continue; }
+        let mut value: Vec<u8> = vec_new();
+        if !expression(&c,c.types[i],&y,&mut value) { return false; }
+        let mut name = cert_text::copy(&prefix);
+        number(&mut name,i as u64);
+        bind(&mut out,&name,&value);
+        let path = cert_text::entry(&c.paths,i);
+        let line = cert_text::fill(b"    {} = {};\n",&path,&name,b"");
+        put(&mut writes,&line);
+    }
+    if form != core_ids::TY_UNIT {
+        let kind = match kind_of(&p,ret) { Some(k) => k, None => { return false; }, };
+        let mut y: Vec<u64> = vec_new();
+        if !scalars(&cases.teacher,kind,&mut y) { return false; }
+        let mut value: Vec<u8> = vec_new();
+        if !expression(&c,kind,&y,&mut value) { return false; }
+        let mut name = cert_text::copy(&prefix);
+        put(&mut name,b"_answer");
+        bind(&mut out,&name,&value);
+        let line = cert_text::fill(b"    {}\n",&name,b"",b"");
+        put(&mut writes,&line);
+    }
+    put(&mut out,&writes);
+    byte(&mut out,125);
+    put(&mut body,&out);
+    true
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+#[test]
+fn different_values_for_one_input_have_no_expression() uses alloc {
+    let mut c = columns(2);
+    let five = [5u64;2];
+    let none: [u64; 0] = [];
+    column(&mut c,b"n",core_ids::INTTY_U64,&five,&none);
+    let mut y = [6u64;2];
+    y[1] = 7;
+    let mut out: Vec<u8> = vec_new();
+    assert !expression(&c,core_ids::INTTY_U64,&y,&mut out);
+}
+
+fn found(a: &[u64], b: &[u64], ty: u64, y: &[u64], text: &[u8]) -> bool uses alloc {
+    let mut c = columns(a.len());
+    let none: [u64; 0] = [];
+    column(&mut c,b"a.x",ty,&a,&none);
+    column(&mut c,b"b",ty,&b,&none);
+    let mut out: Vec<u8> = vec_new();
+    let good = expression(&c,ty,&y,&mut out);
+    if text.len() == 0 { return !good; }
+    good && lref_text::is(&out,&text)
+}
+
+// Two rows of three arguments. The last argument cannot change, so it has no
+// final value, and then the second one of the first row loses its own.
+#[test]
+fn a_missing_final_value_is_noticed() uses alloc {
+    let none = int_state::NOTHING;
+    let mut after: Vec<u64> = vec_new();
+    for row in 0u64..2 {
+        for i in 0u64..3 {
+            let mut t = 7u64;
+            if i == 2 { t = none.t; }
+            word(&mut after,t);
+            word(&mut after,row+i);
+        }
+    }
+    assert known(&after,3,0,2);
+    assert known(&after,3,1,2);
+    assert !known(&after,3,2,2);
+    assert !known(&after,3,0,1);
+    after[2] = none.t;
+    assert known(&after,3,0,2);
+    assert !known(&after,3,1,2);
+}
+
+#[test]
+fn an_expression_has_the_form_of_the_source() uses alloc {
+    let a: [u64; 4] = [0,57,8,3];
+    let b: [u64; 4] = [255,2,1,12];
+    let next: [u64; 4] = [0,3,2,13];
+    let same: [u64; 4] = [200,200,200,200];
+    let sums: [u64; 4] = [255,59,9,15];
+    assert found(&a,&b,core_ids::INTTY_U8,&b,b"b");
+    assert found(&a,&b,core_ids::INTTY_U8,&next,b"b +% (1u8)");
+    assert found(&a,&b,core_ids::INTTY_U8,&same,b"200u8");
+    assert found(&a,&b,core_ids::INTTY_I8,&same,b"-56i8");
+    // 57 xor 2 is 59 too, but 3 xor 12 is 15 and 8 xor 1 is 9.
+    assert found(&a,&b,core_ids::INTTY_U8,&sums,b"a.x ^ b");
+    let bits: [u64; 4] = [0,0,1,1];
+    let others: [u64; 4] = [0,1,0,1];
+    let opposite: [u64; 4] = [1,0,1,0];
+    let either: [u64; 4] = [0,1,1,1];
+    assert found(&bits,&others,BOOLEAN,&opposite,b"!b");
+    assert found(&bits,&others,BOOLEAN,&either,b"if a.x { true } else { b }");
+}

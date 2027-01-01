@@ -1,0 +1,311 @@
+// Images made by hand, and every way in which one field spoils them.
+use rc_elf::AARCH64;
+use rc_elf::X86_64;
+use rc_base::is;
+
+const ABI: [u8; 87] = b"#include <stdint.h>\nint64_t mk_os_steady_ms(void);\nint64_t mk_os_random(uint8_t *out);\n";
+
+fn blank(size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..size { cert_text::byte(&mut out,0); }
+    out
+}
+
+fn set(image: &mut [u8], at: usize, value: u64, size: usize) {
+    let mut left = value;
+    for i in 0usize..size { image[at+i] = (left & 255) as u8; left = left >> 8; }
+}
+
+fn write(image: &mut [u8], at: usize, words: &[u8]) {
+    for i in 0usize..words.len() { image[at+i] = words[i]; }
+}
+
+pub fn image(machine: usize) -> Vec<u8> uses alloc {
+    let mut b = blank(512);
+    write(&mut b,0,b"\x7fELF\x02\x01\x01");
+    set(&mut b,16,2,2);
+    set(&mut b,18,machine as u64,2);
+    set(&mut b,20,1,4);
+    set(&mut b,24,0x20100,8);
+    set(&mut b,32,64,8);
+    set(&mut b,52,64,2);
+    set(&mut b,54,56,2);
+    set(&mut b,56,2,2);
+    set(&mut b,64,1,4);
+    set(&mut b,68,5,4);
+    set(&mut b,80,0x20000,8);
+    set(&mut b,96,512,8);
+    set(&mut b,104,512,8);
+    set(&mut b,112,65536,8);
+    set(&mut b,120,0x6474e551,4);
+    set(&mut b,124,6,4);
+    b
+}
+
+fn good(b: &[u8], machine: usize) -> bool uses alloc { let words = rc_elf::program(&b,machine); words.len() == 0 }
+
+fn says(b: &[u8], machine: usize, expected: &[u8]) -> bool uses alloc { let words = rc_elf::program(&b,machine); is(&words,&expected) }
+
+
+#[test]
+fn a_static_layout_and_its_machine_are_checked() uses alloc {
+    let places = [5usize,16,32,54,57,70,68,96,105,112,124];
+    let values = [2u64,3,128,48,255,255,7,1,1,3,7];
+    for m in 0usize..2 {
+        let machine = if m == 0 { AARCH64 } else { X86_64 };
+        let whole = image(machine);
+        assert good(&whole,machine);
+        for end in 0usize..whole.len() { assert !good(&whole[0..end],machine); }
+        for k in 0usize..11 {
+            let mut b = image(machine);
+            set(&mut b,places[k],values[k],1);
+            assert !good(&b,machine);
+        }
+    }
+    let arm = image(AARCH64);
+    assert !good(&arm,X86_64);
+    let mut b = image(AARCH64);
+    set(&mut b,24,1,1);
+    assert says(&b,AARCH64,b"unaligned AArch64 entry point");
+}
+
+#[test]
+fn dynamic_linking_is_refused() uses alloc {
+    let kinds = [3u64,2,0xf00d];
+    for k in 0usize..3 {
+        let mut b = image(X86_64);
+        set(&mut b,56,3,2);
+        set(&mut b,176,kinds[k],4);
+        assert !good(&b,X86_64);
+    }
+    let sections = [6u64,11];
+    for k in 0usize..2 {
+        let mut b = image(AARCH64);
+        set(&mut b,40,384,8);
+        set(&mut b,58,64,2);
+        set(&mut b,60,2,2);
+        set(&mut b,452,sections[k],4);
+        assert says(&b,AARCH64,b"release ELF contains a dynamic section or dynamic symbols");
+    }
+}
+
+#[test]
+fn a_writable_segment_shares_no_page_with_code() uses alloc {
+    let mut b = image(AARCH64);
+    set(&mut b,56,3,2);
+    set(&mut b,176,1,4);
+    set(&mut b,180,6,4);
+    set(&mut b,184,512,8);
+    set(&mut b,192,0x30200,8);
+    set(&mut b,216,64,8);
+    set(&mut b,224,65536,8);
+    assert good(&b,AARCH64);
+    // The bytes are disjoint, but Linux maps whole pages.
+    set(&mut b,192,0x20200,8);
+    assert says(&b,AARCH64,b"invalid or overlapping ELF load segment");
+}
+
+#[test]
+fn the_first_instruction_and_one_stack_are_needed() uses alloc {
+    let mut b = image(AARCH64);
+    // Three of the four bytes of the first instruction are in the file.
+    set(&mut b,96,0x103,8);
+    assert says(&b,AARCH64,b"ELF needs a file-backed entry point and a non-executable stack");
+    set(&mut b,18,X86_64 as u64,2);
+    assert good(&b,X86_64);
+    set(&mut b,56,3,2);
+    set(&mut b,176,4,4);
+    assert good(&b,X86_64);
+    set(&mut b,176,0x6474e551,4);
+    set(&mut b,180,6,4);
+    assert says(&b,X86_64,b"invalid or executable ELF stack");
+    set(&mut b,120,0,4);
+    set(&mut b,176,0,4);
+    assert says(&b,X86_64,b"ELF needs a file-backed entry point and a non-executable stack");
+}
+
+// The address and offset agree here, so only the alignment is wrong.
+#[test]
+fn a_segment_has_whole_pages() uses alloc {
+    let sizes = [65536u64,4096,2048,0x30000,0];
+    for k in 0usize..5 {
+        for m in 0usize..2 {
+            let machine = if m == 0 { AARCH64 } else { X86_64 };
+            let mut b = image(machine);
+            set(&mut b,24,0x30100,8);
+            set(&mut b,80,0x30000,8);
+            set(&mut b,112,sizes[k],8);
+            if k == 0 || (k == 1 && machine == X86_64) { assert good(&b,machine); }
+            else { assert says(&b,machine,b"invalid or overlapping ELF load segment"); }
+        }
+    }
+}
+
+#[test]
+fn a_segment_ends_inside_the_address_space() uses alloc {
+    let mut b = image(X86_64);
+    set(&mut b,24,0xffffffffffff0100,8);
+    set(&mut b,80,0xffffffffffff0000,8);
+    set(&mut b,104,0xffff,8);
+    assert good(&b,X86_64);
+    set(&mut b,104,0x10000,8);
+    assert says(&b,X86_64,b"ELF load address overflow");
+}
+
+#[test]
+fn a_section_table_is_bounded() uses alloc {
+    let mut b = image(AARCH64);
+    set(&mut b,40,384,8);
+    set(&mut b,58,64,2);
+    set(&mut b,60,2,2);
+    set(&mut b,452,1,4);
+    assert good(&b,AARCH64);
+    set(&mut b,62,2,2);
+    assert says(&b,AARCH64,b"invalid ELF section header table");
+    set(&mut b,62,0,2);
+    set(&mut b,40,385,8);
+    assert says(&b,AARCH64,b"ELF header table exceeds file bounds");
+}
+
+pub fn unit(machine: usize) -> Vec<u8> uses alloc {
+    let mut b = blank(512);
+    write(&mut b,0,b"\x7fELF\x02\x01\x01");
+    set(&mut b,16,1,2);
+    set(&mut b,18,machine as u64,2);
+    set(&mut b,40,64,8);
+    set(&mut b,58,64,2);
+    set(&mut b,60,3,2);
+    set(&mut b,132,2,4);
+    set(&mut b,152,256,8);
+    set(&mut b,160,48,8);
+    set(&mut b,168,2,4);
+    set(&mut b,184,24,8);
+    set(&mut b,196,3,4);
+    set(&mut b,216,304,8);
+    set(&mut b,224,32,8);
+    set(&mut b,280,1,4);
+    set(&mut b,284,16,1);
+    write(&mut b,305,b"memcpy");
+    b
+}
+
+fn imports(b: &[u8], machine: usize, runtime: bool) -> bool uses alloc {
+    if runtime { let words = rc_elf::object(&b,machine,&ABI); return words.len() == 0; }
+    let words = rc_elf::object(&b,machine,b"");
+    words.len() == 0
+}
+
+#[test]
+fn only_declared_runtime_functions_extend_the_imports() uses alloc {
+    let names = b"mk_os_steady_ms mk_os_random mk_os_random_extra mk_ getpid mi_malloc";
+    for m in 0usize..2 {
+        let machine = if m == 0 { X86_64 } else { AARCH64 };
+        for k in 0usize..6 {
+            let name = cert_text::word(&names,k);
+            let mut b = unit(machine);
+            for i in 305usize..336 { b[i] = 0; }
+            write(&mut b,305,&name);
+            assert !imports(&b,machine,false);
+            assert imports(&b,machine,true) == (k < 2);
+        }
+    }
+}
+
+// Another library's function stays outside even if the header declares it.
+#[test]
+fn a_declared_function_needs_the_prefix_of_the_runtime() uses alloc {
+    let mut b = unit(X86_64);
+    write(&mut b,305,b"getpid");
+    let words = rc_elf::object(&b,X86_64,b"int64_t getpid(void);\nint64_t mk_os_steady_ms(void);\n");
+    assert is(&words,b"generated Linux object references an unsupported external symbol");
+    for i in 305usize..336 { b[i] = 0; }
+    write(&mut b,305,b"mk_os_steady_ms");
+    let none = rc_elf::object(&b,X86_64,b"int64_t getpid(void);\nint64_t mk_os_steady_ms(void);\n");
+    assert none.len() == 0;
+}
+
+#[test]
+fn imports_are_read_before_a_static_link() uses alloc {
+    let mut b = unit(X86_64);
+    assert imports(&b,X86_64,false);
+    write(&mut b,305,b"getpid\x00");
+    assert !imports(&b,X86_64,false);
+    write(&mut b,305,b"__cpu_model\x00");
+    assert imports(&b,X86_64,false);
+    set(&mut b,18,AARCH64 as u64,2);
+    assert !imports(&b,AARCH64,false);
+}
+
+#[test]
+fn symbols_need_one_table_and_bounded_names() uses alloc {
+    let places = [132usize,196,184,168,216,160,256,280];
+    let values = [1u64,2,16,3,512,47,1,33];
+    let words = b"missing ELF symbol table\nunexpected ELF symbol table\nunexpected ELF symbol table\nmissing ELF symbol string table\nELF section exceeds file bounds\nmalformed ELF symbol table\nmalformed ELF symbol table\ninvalid ELF symbol name offset\n";
+    for k in 0usize..8 {
+        let mut b = unit(AARCH64);
+        set(&mut b,places[k],values[k],4);
+        let expected = cert_text::line(&words,k);
+        let found = rc_elf::object(&b,AARCH64,b"");
+        assert is(&found,&expected);
+    }
+    let mut b = unit(AARCH64);
+    for i in 305usize..336 { b[i] = 97; }
+    let found = rc_elf::object(&b,AARCH64,b"");
+    assert is(&found,b"unterminated ELF symbol name");
+}
+
+// The header, its table, the symbols and their names all end before byte
+// 336, so every shorter file lacks a part that is read.
+#[test]
+fn a_shortened_object_is_refused() uses alloc {
+    for m in 0usize..2 {
+        let machine = if m == 0 { X86_64 } else { AARCH64 };
+        let whole = unit(machine);
+        for end in 0usize..336 {
+            let found = rc_elf::object(&whole[0..end],machine,b"");
+            if end < 64 { assert is(&found,b"truncated ELF object"); }
+            else if end < 256 { assert is(&found,b"ELF header table exceeds file bounds"); }
+            else { assert is(&found,b"ELF section exceeds file bounds"); }
+        }
+        let found = rc_elf::object(&whole[0..336],machine,b"");
+        assert found.len() == 0;
+    }
+}
+
+// The names are inside the file, and only the symbols pass its end.
+#[test]
+fn symbols_outside_the_file_are_refused() uses alloc {
+    let places = [152usize,160,152];
+    let values = [488u64,264,0xffffffffffffffff];
+    for k in 0usize..3 {
+        let mut b = unit(AARCH64);
+        set(&mut b,places[k],values[k],8);
+        let found = rc_elf::object(&b,AARCH64,b"");
+        assert is(&found,b"ELF section exceeds file bounds");
+    }
+}
+
+// The names are in a section of the table, and in one that has names.
+#[test]
+fn symbol_names_are_in_a_string_table() uses alloc {
+    let places = [60usize,168,168];
+    let values = [2u64,1,0];
+    for k in 0usize..3 {
+        let mut b = unit(X86_64);
+        set(&mut b,places[k],values[k],2);
+        let found = rc_elf::object(&b,X86_64,b"");
+        assert is(&found,b"missing ELF symbol string table");
+    }
+}
+
+#[test]
+fn a_defined_symbol_is_no_import() uses alloc {
+    let mut b = unit(X86_64);
+    write(&mut b,305,b"getpid\x00");
+    set(&mut b,286,0xfff1,2);
+    set(&mut b,288,7,8);
+    assert imports(&b,X86_64,false);
+    set(&mut b,286,0,2);
+    let found = rc_elf::object(&b,X86_64,b"");
+    assert is(&found,b"generated Linux object references an unsupported external symbol");
+}

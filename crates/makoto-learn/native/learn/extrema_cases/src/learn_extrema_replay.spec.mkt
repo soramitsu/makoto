@@ -1,0 +1,84 @@
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+
+// Answer the recorded cases of a test package.
+//
+// A test program takes a directory as argument 1, which `run_tests.py` puts at
+// `target/test-output` of its package. It answers the cases in `cases/NAME` of the package and
+// writes the answers to `NAME` there for `verify.py`. A file as argument 2 takes the place of the
+// recorded cases, and then no unit test runs.
+
+/// Compute the outputs of one case and append them to `out`, each with a space before it. The
+/// result is false for a name that is not known.
+pub trait Answers {
+    fn answer(&mut self, line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+        uses io, alloc
+        ensures line.len() == 0
+            ==> match result {
+                Ok(known) => !known,
+                Err(_) => true,
+            };
+}
+
+/// Whether the program has no argument `i`. The unit tests run without argument 2.
+pub fn without(i: usize) -> bool
+    uses env, alloc
+    ensures i >= 4096 ==> result;
+
+example without(4096) == true;
+example without(4096) != false;
+
+/// A program that knows no case, for examples.
+#[derive(Copy)]
+pub struct NoCases {
+    pub asked: u64,
+}
+
+example NoCases::answer(
+    NoCases { asked: 0 } => NoCases { asked: 0 },
+    "",
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+) == Ok(false);
+example NoCases::answer(
+    NoCases { asked: 0 } => NoCases { asked: 0 },
+    "",
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+) != Ok(true);
+
+/// Answer the cases of the file `name`, which begins with `/`. Without arguments, do nothing.
+pub fn replay<T: Answers>(r: &mut Report, name: &[u8], answers: &mut T) -> Result<(), Failure>
+    uses io, env, fs, alloc
+    ensures name.len() == 0 ==> is_err(result);
+
+example replay(
+    Report { checks: 0, failed: false } => Report { checks: 0, failed: false },
+    "",
+    NoCases { asked: 0 } => NoCases { asked: 0 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [110, 111, 32, 102, 105, 108, 101, 32, 110, 97, 109, 101],
+    },
+);
+example replay(
+    Report { checks: 0, failed: false } => Report { checks: 0, failed: false },
+    "",
+    NoCases { asked: 0 } => NoCases { asked: 0 },
+) != Ok(());
+
+/// Report how the tests ended and return the exit status of the program.
+pub fn conclude(r: &mut Report, done: &Result<(), Failure>) -> u8
+    uses io
+    ensures r.failed == (old(r).failed || is_err(done))
+    ensures result == (if r.failed { 1u8 } else { 0u8 });
+
+example conclude(
+    Report { checks: 3, failed: true } => Report { checks: 3, failed: true },
+    Ok(()),
+) == 1;
+example conclude(
+    Report { checks: 3, failed: true } => Report { checks: 3, failed: true },
+    Ok(()),
+) != 0;

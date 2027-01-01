@@ -1,0 +1,614 @@
+; The Rust tests of the validator at revision ffcb95ce7.
+
+; ---- Ownership of types ----------------------------------------------------
+
+; Shared payloads are expanded once and without recursive calls.
+base payloads
+(package payloads)
+(enum m::E0 (Left u8) (Right u8))
+end
+case long payload chains
+from payloads
+gen 8191 (enum m::E{j} (Left (Enum #{i})) (Right (Enum #{i})))
+(struct m::Value copy (field (Enum #8191)))
+expect partial ok
+kinds 8191 +copy -drop -linear -handle
+
+base ownership
+(package ownership)
+(enum m::Plain A B)
+(enum m::Bad (Case m::Plain (Refined #0)))
+(enum m::Cycle (Again (Enum #2)) (End (Task u8)))
+(enum m::PlainCycle (Again (Enum #3)) (End u8))
+end
+case ownership distinguishes cycles, sharing and wrong tags
+from ownership
+kinds 1 -copy
+kinds 3 -copy -linear
+kinds 2 -copy +drop +linear +handle
+
+case by-value cycles report only their members, in declaration order
+(package cycles)
+(struct main::Prefix (next (Struct #3)))
+(struct main::A (next (Struct #3)))
+(struct main::SelfLoop (next (Struct #2)))
+(struct main::B (next (Struct #1)))
+(struct main::Boxed (next (Box (Struct #4))))
+count partial 3
+nth partial 0 E0901 struct main::A contains itself by value
+nth partial 1 E0901 struct main::SelfLoop contains itself by value
+nth partial 2 E0901 struct main::B contains itself by value
+
+case refinement cycles also report each chain leading to them
+(package chains)
+(refine main::Prefix (Refined #3) true)
+(refine main::A (Refined #3) true)
+(refine main::SelfLoop (Refined #2) true)
+(refine main::B (Refined #1) true)
+(refine main::Tail (Refined #0) true)
+(refine main::Valid u8 true)
+count partial 5
+nth partial 0 E0901 refinement main::Prefix is cyclic$
+nth partial 1 E0901 refinement main::A is cyclic$
+nth partial 2 E0901 refinement main::SelfLoop is cyclic$
+nth partial 3 E0901 refinement main::B is cyclic$
+nth partial 4 E0901 refinement main::Tail is cyclic$
+
+case long forward refinement chains
+(package chain)
+gen 8191 (refine main::T{i} (Refined #{j}) true)
+(refine main::T8191 u8 true)
+expect partial ok
+
+; ---- Specification dependencies --------------------------------------------
+
+base call_argument
+(package calls)
+(refine main::R u8 true)
+(spec main::positive ((n main::R)) bool (is true))
+end
+case a refinement its predicate does not use
+from call_argument
+expect partial ok
+case a refinement in its own call argument
+from call_argument
+- (refine main::R u8 true)
++ (refine main::R u8 (main::positive (coerce main::R self)))
+expect partial E0910 cyclic specification dependency
+
+base decreasing_call
+(package calls)
+(refine main::R u8 (main::down (lift self)))
+(spec main::down ((n int)) bool rec (decreases n)
+    (is (ite (<= n 0) true (main::down (- n 1)))))
+end
+case a decreasing call
+from decreasing_call
+expect partial ok
+; The typed guard applies the predicate of R, though the binder is unused.
+case a hidden self call
+from decreasing_call
+- rec (decreases n)
++ rec (requires (forall ((v$0 main::R)) true)) (decreases n)
+expect partial E0910 cyclic specification dependency
+
+case an indirect cycle through a coercion
+(package calls)
+(refine main::R u8 (main::positive self))
+(spec main::positive ((n u8)) bool (is (main::test n)))
+(spec main::test ((x u8)) bool (is (where (unused$0 main::R) (coerce main::R x) true)))
+expect partial E0910 spec function call cycle
+
+; ---- Ghost statements ------------------------------------------------------
+
+base ghost_match
+(package ghost_match)
+(fn main::choose ((input (Option u8))) () (ghost chosen u8)
+    (do
+        (cases input
+            ((some (payload$0 u8)) (set chosen payload$0))
+            (none (set chosen 0u8)))
+        (assert (<= (lift chosen) 255))
+        (return)))
+end
+case a ghost match initialises on every arm
+from ghost_match
+expect partial ok
+case a ghost match with an arm that does not initialise
+from ghost_match
+- (set chosen 0u8)
++ (assume true)
+expect partial E0904 local is not definitely initialized here
+case a payload binder of the wrong type
+from ghost_match
+- payload$0 u8
++ payload$0 bool
+- (set chosen payload$0)
++ (set chosen 0u8)
+expect partial E0908 payload binder `payload` has type `bool`, the payload is `u8`
+case a payload binder outside its arm
+from ghost_match
+- (<= (lift chosen) 255)
++ (== payload$0 0u8)
+expect partial E0903 bound variable $0 is not in scope
+
+base lemma_steps
+(package lemma_steps)
+(lemma main::identity ((value int)) (ensures (== value value)) (proof))
+(lemma main::proof () (ghost within int)
+    (proof
+        (assert-forall ((i$0 0 3)) true (== i$0 i$0)
+            (when true
+                ((assert-by true
+                    (set within 17)
+                    (use-lemma main::identity within)))
+                ((assume true))))
+        (assert (== 1 1))))
+end
+case nested lemma steps
+from lemma_steps
+expect partial ok
+case a lemma step out of order
+from lemma_steps
+- (assume true)
++ (@ 2 (assume true))
+expect partial E0912 statement 5 in pre-order has site s2
+case a proof local outside its step
+from lemma_steps
+- (assert (== 1 1))
++ (assert (== within 17))
+expect partial E0904 local is not definitely initialized here
+case a lemma call without its argument
+from lemma_steps
+- main::identity within
++ main::identity
+expect partial E0903 lemma main::identity takes 1 arguments, given 0
+
+base ghost_loan
+(package ghost_loan)
+(fn main::check ((buffer &mut (Slice u8)) (fact ghost bool)) () (do (return)))
+(fn main::ask ((buffer &mut (Slice u8))) ()
+    (do
+        (call _ main::check ((&mut buffer)) (forall ((i$0 0 (len (view (old buffer))))) (<= 0 i$0)))
+        (return)))
+end
+case a ghost argument that reads the old value of a mutable loan
+from ghost_loan
+expect partial ok
+case a ghost argument that reads a mutable loan inside a range
+from ghost_loan
+- (old buffer)
++ buffer
+expect partial E0905 is lent `&mut` or moved and also occurs elsewhere in the same argument list
+
+; ---- Scratch workspaces ----------------------------------------------------
+
+base workspace
+(package scratch)
+(fn main::scratch_user ((workspace &mut (Slice u8))) i64 (do (return 0i64)))
+(fn @builtin::os_wipe ((arg0 &mut (Slice u8))) i64 pub (uses Io) (op Host Wipe))
+(fn main::scratch_owner ((buffer &mut (Slice u8))) () (uses Io) (temp t0 i64) (temp t1 i64)
+    (do
+        (call t0 main::scratch_user ((scratch {SIZE})))
+        (call t1 @builtin::os_wipe ((&mut buffer)))
+        (return)))
+end
+case a byte workspace of {SIZE}
+from workspace
+each SIZE 1 67108864
+expect partial ok
+case a byte workspace of the impossible size {SIZE}
+from workspace
+each SIZE 0 67108865
+expect partial E0900 invalid call-scoped byte workspace
+case a byte workspace for an intrinsic
+from workspace
+each SIZE 67108864
+- (call t1 @builtin::os_wipe ((&mut buffer)))
++ (call t1 @builtin::os_wipe ((scratch 64)))
+expect partial E0900 scratch workspaces require an ordinary function
+case a byte workspace for a slice of u16
+from workspace
+each SIZE 67108864
+- workspace &mut (Slice u8)
++ workspace &mut (Slice u16)
+expect partial E0900 invalid call-scoped byte workspace
+case a byte workspace without its effect
+from workspace
+each SIZE 67108864
+- () (uses Io) (temp t0 i64)
++ () (temp t0 i64)
+expect partial E0909 scratch_bytes requires the io effect
+
+; A program without a profile tag that uses only 0.1 forms keeps the 0.1
+; charge. A 0.2 form anywhere rules that out.
+base scratch_charge
+(package scratch)
+(fn main::use_bytes ((buf &mut (Slice u8))) () (do (return)))
+(fn main::other () () (do (return)))
+(fn main::main () () (uses Io) (do (call _ main::use_bytes ((scratch 1))) (return)))
+(entry main::main)
+end
+case the 0.1 charge of a workspace
+from scratch_charge
+expect full ok
+expect profile ok
+expect effects E0909 scratch_bytes requires the alloc effect
+case a partial function elsewhere
+from scratch_charge
+- (fn main::other () ()
++ (fn main::other () () partial
+expect partial E0909 scratch_bytes requires the alloc effect
+case the 0.2 charge of a workspace
+from scratch_charge
+- (fn main::main () () (uses Io)
++ (fn main::main () () (uses Alloc)
+expect full ok
+expect effects ok
+expect profile E0928
+
+base lock_capture
+(package scratch)
+(fn main::under_lock ((content &mut u8) (buf &mut (Slice u8))) () (do (return)))
+(fn main::work ((cell & (Mutex u8)) (buf &mut (Slice u8))) () (uses Alloc Thread)
+    (do (lock _ cell main::under_lock (&mut buf)) (return)))
+end
+case a captured buffer under a lock
+from lock_capture
+expect partial ok
+case a workspace captured under a lock
+from lock_capture
+- (&mut buf)
++ (scratch 8)
+expect partial E0900 scratch workspaces require an ordinary function
+
+; ---- Constructors ----------------------------------------------------------
+
+base constructors
+(package aggregates)
+(struct main::Header copy (flag bool) (byte u8))
+(enum main::Kind Request Response)
+(fn main::construct () ()
+    (temp t0 main::Header) (temp t1 (Array u8 2)) (temp t2 (Array u8 2))
+    (temp t3 (Option u8)) (temp t4 (Option u8)) (temp t5 main::Kind)
+    (do
+        (let t0 (struct main::Header true 7u8))
+        (let t1 (array 7u8 7u8))
+        (let t2 (repeat 7u8 2))
+        (let t3 (some 7u8))
+        (let t4 none)
+        (let t5 (variant main::Kind 1))
+        (return)))
+end
+case aggregate constructors
+from constructors
+expect partial ok
+case a struct with a field missing
+from constructors
+- main::Header true 7u8
++ main::Header true
+expect partial E0902 has 2 fields, given 1
+case a struct with a field of the wrong type
+from constructors
+- main::Header true 7u8
++ main::Header 7u8 7u8
+expect partial E0902 field `flag` has type `u8`, expected `bool`
+case a short array
+from constructors
+- (array 7u8 7u8)
++ (array 7u8)
+expect partial E0902 array of the wrong length
+case an array with an element of the wrong type
+from constructors
+- (array 7u8 7u8)
++ (array 7u8 false)
+expect partial E0902 element has type `bool`, expected `u8`
+case a long repeat
+from constructors
+- (repeat 7u8 2)
++ (repeat 7u8 3)
+expect partial E0902 repeat of the wrong length
+case a payload of the wrong type
+from constructors
+- (some 7u8)
++ (some false)
+expect partial E0902 payload has type `bool`, expected `u8`
+case None for an enum
+from constructors
+- (variant main::Kind 1)
++ none
+expect partial E0902 `None` into a non-Option destination
+case a variant out of range
+from constructors
+- (variant main::Kind 1)
++ (variant main::Kind 2)
+expect partial E0902 has no variant 2
+case a variant of a struct
+from constructors
+- (variant main::Kind 1)
++ (variant main::Header 0)
+expect partial E0902 is not an enum
+
+; ---- Switches --------------------------------------------------------------
+
+base switches
+(package switches)
+(enum main::Light Red Green)
+(fn main::choose ((x {T})) () (do (switch x {ARMS})))
+end
+case a switch over every variant
+from switches
+with T main::Light
+with ARMS ((v 0) (return)) ((v 1) (return))
+expect partial ok
+case a switch with a default
+from switches
+with T u8
+with ARMS (255 (return)) (_ (return))
+expect partial ok
+case a switch without arms
+from switches
+with T u8
+with ARMS 
+expect partial E0908 no arms
+case a pattern that is not canonical
+from switches
+with T u8
+with ARMS (01 (return)) (_ (return))
+expect partial E0908 not a canonical decimal
+case the pattern {N} for u8
+from switches
+each N -1 256
+with T u8
+with ARMS ({N} (return)) (_ (return))
+expect partial E0908 outside
+case a boolean pattern for u8
+from switches
+with T u8
+with ARMS (true (return)) (_ (return))
+expect partial E0908 does not fit
+case a pattern for a variant out of range
+from switches
+with T main::Light
+with ARMS ((v 2) (return)) (_ (return))
+expect partial E0908 no variant
+case a switch that misses a variant
+from switches
+with T main::Light
+with ARMS ((v 0) (return))
+expect partial E0908 not exhaustive
+case a repeated pattern
+from switches
+with T bool
+with ARMS (true (return)) (true (return)) (_ (return))
+expect partial E0908 repeats
+case a pattern after a wildcard
+from switches
+with T bool
+with ARMS (_ (return)) (true (return))
+expect partial E0908 follows a wildcard
+case a wildcard after every value
+from switches
+with T bool
+with ARMS (false (return)) (true (return)) (_ (return))
+expect partial E0908 wildcard arm is unreachable
+
+; ---- Type tables -----------------------------------------------------------
+
+base schema
+(package schema)
+(enum main::Flag Off On)
+(struct main::Pair copy (flag main::Flag) (n u8))
+(struct main::Holder (pair main::Pair))
+end
+case types that no function mentions
+from schema
+expect partial ok
+case structs that contain each other
+from schema
+- (flag main::Flag)
++ (flag main::Holder)
+expect partial E0901 contains itself by value
+case a repeated field
+from schema
+- (n u8)
++ (flag u8)
+expect partial E0901 duplicate field
+case an enum without variants
+from schema
+- (enum main::Flag Off On)
++ (enum main::Flag)
+expect partial E0901 no variants
+case a repeated variant
+from schema
+- (enum main::Flag Off On)
++ (enum main::Flag On On)
+expect partial E0901 duplicate variant
+
+; ---- Recursion -------------------------------------------------------------
+
+base induction
+(package induction)
+(spec main::count ((n int)) int pub rec
+    (requires (>= n 0)) (decreases n)
+    (is (ite (== n 0) 0 (+ 1 (main::count (- n 1))))))
+(lemma main::identity ((n int)) pub
+    (requires (>= n 0))
+    (ensures (== (main::count n) n))
+    (decreases n)
+    (proof (when (> n 0) ((use-lemma main::identity (- n 1))) ())))
+end
+case recursive specifications and lemmas
+from induction
+expect partial ok
+; A self call is valid in the body, but not in an argument, a precondition or
+; a measure, even below another expression.
+case a self call in the argument of a self call
+from induction
+- (ite (== n 0) 0 (+ 1 (main::count (- n 1))))
++ (main::count (+ 1 (main::count 0)))
+expect partial E0910 arguments of another self-call
+case a self call in a precondition
+from induction
+- (requires (>= n 0)) (decreases n)
++ (requires (== (main::count 0) 0)) (decreases n)
+expect partial E0910 requires clause calls
+case a self call in a measure
+from induction
+- (requires (>= n 0)) (decreases n)
++ (requires (>= n 0)) (decreases (+ 1 (main::count 0)))
+expect partial E0910 measure calls
+case a recursive specification that is not marked
+from induction
+- int pub rec
++ int pub
+expect partial E0910 `recursive` is false
+case an inductive lemma without a measure
+from induction
+-     (decreases n)
++     ; no measure
+expect partial E0910 exactly when the lemma calls itself
+case a measure on a lemma that does not call itself
+from induction
+- (when (> n 0) ((use-lemma main::identity (- n 1))) ())
+expect partial E0910 exactly when the lemma calls itself
+
+; ---- Constants -------------------------------------------------------------
+
+base digits
+(package digits)
+(refine main::Digit u8 (<= (lift self) 9))
+(const main::DIGITS (Array main::Digit 2) (array main::Digit (coerce main::Digit 1u8) (coerce main::Digit 1u8)))
+end
+case a refined array constant
+from digits
+expect partial ok
+; Even equivalent, well-typed expressions are not canonical constant values.
+case a constant that repeats
+from digits
+- (array main::Digit (coerce main::Digit 1u8) (coerce main::Digit 1u8))
++ (repeat (coerce main::Digit 1u8) 2)
+expect partial E0919 never `Repeat`
+case a constant with a conditional leaf
+from digits
+- (coerce main::Digit 1u8))
++ (coerce main::Digit (ite true 1u8 0u8)))
+expect partial E0919 Coerce
+case a constant of a cyclic refinement
+from digits
+- (refine main::Digit u8
++ (refine main::Digit main::Digit
+expect partial E0901 is cyclic
+
+; ---- Examples --------------------------------------------------------------
+
+case the examples of transfer
+from transfer
+expect full ok
+case an example of another name
+from transfer
+< @example1
+> @example2
+expect partial E0915 must be named
+case an example of no function
+from transfer
+< "callee":5,"name":{"module":"main","name":"@example1"}
+> "callee":4294967295,"name":{"module":"main","name":"@example1"}
+expect partial E0900 does not exist
+case an example of an intrinsic
+from transfer
+< "callee":5,"name":{"module":"main","name":"@example1"}
+> "callee":0,"name":{"module":"main","name":"@example1"}
+expect partial E0915 example of an intrinsic
+case an example without arguments
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ () ==
+expect partial E0915 example gives 0
+case an example with an argument of the wrong type
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ ((true => 70u64) (5u64 => 35u64) 30u64) ==
+expect partial E0915 argument 0 has type
+case an example without the outcome of a loan
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ (100u64 (5u64 => 35u64) 30u64) ==
+expect partial E0915 needs `before => after`
+case an example with a loan outcome of the wrong type
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ ((100u64 => true) (5u64 => 35u64) 30u64) ==
+expect partial E0915 outcome of argument 0 has type
+case an example with an outcome for a value
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==
++ ((100u64 => 70u64) (5u64 => 35u64) (30u64 => 30u64)) ==
+expect partial E0915 cannot have an outcome
+case an example without an outcome
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) == true)
++ ((100u64 => 70u64) (5u64 => 35u64) 30u64) ==)
+expect partial E0915 needs an outcome
+case an example with an outcome of the wrong type
+from transfer
+- ((100u64 => 70u64) (5u64 => 35u64) 30u64) == true)
++ ((100u64 => 70u64) (5u64 => 35u64) 30u64) == 0)
+expect partial E0903 example outcome
+
+; ---- Metadata of functions -------------------------------------------------
+
+case a recursive function
+from factorial
+expect full ok
+case a recursive function that is always inlined
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 inline
+expect partial E0910 recursive function cannot use
+case a recursive function without a measure
+from factorial
+- (decreases (lift n))
+expect partial E0910 must be present exactly
+; Clearing registers is allowed on a recursive function, never with inlining.
+case a recursive function that clears registers
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 clear
+expect full ok
+case clearing registers and inlining
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 clear inline
+expect partial E0910 excludes #[inline(always)]
+case a test with a parameter
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 test
+expect partial E0900 takes no parameters
+case a function without a body
+from recursive_shell
+expect partial E0900 has no body
+case a function with an empty body
+from recursive_shell
+- (decreases (lift n)))
++ (decreases (lift n)) (do))
+expect partial E0907 completes without
+case a repeated effect
+from factorial
+- (fn main::fact ((n u64)) u64
++ (fn main::fact ((n u64)) u64 (uses Io Io)
+expect partial E0909 without duplicates
+case a parameter that is another local
+from factorial
+< {"local":0,"mode":"Value"}],"public":false
+> {"local":1,"mode":"Value"}],"public":false
+expect partial E0917 parameters must be locals
+base recursive_shell
+(package factorial)
+(fn main::fact ((n u64)) u64
+    (requires (<= (lift n) 20))
+    (ensures (>= (lift result) 1))
+    (temp t0 bool) (temp t1 u64) (temp t2 u64) (var r u64) (temp t3 u64)
+    (decreases (lift n)))
+end

@@ -1,0 +1,99 @@
+use core_value::Model;
+use core_value::Value;
+use core_value::blank_model;
+use core_value::no_value;
+use core_value::no_word;
+use core_layout::Program;
+use core_state::State;
+use core_state::empty_state;
+use core_arm::Constants;
+use word_terms::Word;
+
+/// A certified callee: its linked address, Core number and name.
+pub struct Entry {
+    pub address: u64,
+    pub id: usize,
+    pub name: Vec<u8>,
+}
+
+/// What the image binds. guards lists the cells that hold the address of
+/// the system's stack canary. cache is the formatter's helper with the
+/// two literal caches. codec also accepts the SIMD spills of the package
+/// fixtures and evaluates prefixed spans of known length.
+pub struct Linkage {
+    pub entries: Vec<Entry>,
+    pub guards: Vec<u64>,
+    pub system: bool,
+    pub codec: bool,
+    pub cached: bool,
+    pub cache: u64,
+}
+
+/// Calls made so far. fault tells why an input is malformed, which ends
+/// the run instead of closing one path.
+pub struct Closed {
+    pub used: Vec<bool>,
+    pub invocations: u64,
+    canonical: Vec<Word>,
+    pub fault: Vec<u8>,
+}
+
+pub spec fn no_closed() -> Closed { Closed { used:[],invocations:0,canonical:[],fault:[] } }
+pub spec fn no_linkage() -> Linkage {
+    Linkage { entries:[],guards:[],system:false,codec:false,cached:false,cache:0 }
+}
+
+pub fn closed(l: &Linkage) -> Option<Closed> uses alloc
+    ensures match result { Some(c) => c.used.len() == l.entries.len() && c.invocations == 0, None => true, };
+example closed(no_linkage()) admits Some(no_closed());
+example closed(no_linkage()) forbids Some(Closed { used:[],invocations:1,canonical:[],fault:[] });
+
+/// The entry at this address. The last of several aliases hides the others.
+pub fn entry_at(l: &Linkage, address: u64) -> Option<usize>
+    ensures match result { Some(i) => i < l.entries.len(), None => true, };
+example entry_at(no_linkage(),0) admits None;
+example entry_at(no_linkage(),0) forbids Some(0);
+
+/// Whether this entry has the name and no later one has its address.
+pub fn named_entry(l: &Linkage, i: usize, name: &[u8]) -> bool
+    ensures result ==> i < l.entries.len();
+example named_entry(no_linkage(),0,b"") admits false;
+example named_entry(no_linkage(),0,b"") forbids true;
+
+/// The first address that belongs to this name, with aliases resolved as above.
+pub fn entry_named(l: &Linkage, name: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i < l.entries.len(), None => true, };
+example entry_named(no_linkage(),b"") admits None;
+example entry_named(no_linkage(),b"") forbids Some(0);
+
+/// Execute a canary load, a constant load or a SIMD spill of a closed
+/// fixture. Some(false) leaves the instruction to the common machine.
+pub fn step(m: &mut Model, s: &mut State, c: &mut Closed, l: &Linkage, k: &Constants, w: u32) -> Option<bool> uses alloc
+    ensures match result { Some(done) => done ==> (old(s).flow.framed || l.codec), None => true, };
+example step(blank_model() => blank_model(),empty_state() => empty_state(),no_closed() => no_closed(),no_linkage(),
+             Constants { address:0,bytes:[] },0) admits Some(false);
+example step(blank_model() => blank_model(),empty_state() => empty_state(),no_closed() => no_closed(),no_linkage(),
+             Constants { address:0,bytes:[] },0) forbids Some(true);
+
+/// Replace a linked call by an arbitrary result of its certified callee.
+/// The returned condition states that the machine lends disjoint private
+/// objects, passes valid arguments and meets the callee's precondition.
+pub fn invoke(m: &mut Model, s: &mut State, c: &mut Closed, l: &Linkage, p: &Program, k: &Constants, to: u64)
+    -> Option<Word> uses alloc
+    ensures match result { Some(g) => g.width == 0 && old(s).flow.framed && l.entries.len() > 0, None => true, };
+example invoke(blank_model() => blank_model(),empty_state() => empty_state(),no_closed() => no_closed(),no_linkage(),
+               Program { doc:[],fns:[],types:[] },Constants { address:0,bytes:[] },0) admits None;
+example invoke(blank_model() => blank_model(),empty_state() => empty_state(),no_closed() => no_closed(),no_linkage(),
+               Program { doc:[],fns:[],types:[] },Constants { address:0,bytes:[] },0) forbids Some(no_word());
+
+/// The private offset that a register or a loaded value points to.
+pub fn private(v: Value) -> Option<i64>
+    ensures match result { Some(_) => v.tag == 10, None => true, };
+example private(no_value()) admits None;
+example private(no_value()) forbids Some(0);
+
+/// Record why the input is malformed, unless a refusal explains it.
+pub fn fail(m: &Model, c: &mut Closed, text: &[u8]) uses alloc
+    ensures c.invocations == old(c).invocations;
+example fail(blank_model(),no_closed() => no_closed(),b"");
+example fail(blank_model(),no_closed() => Closed { used:[],invocations:1,canonical:[],fault:[] },b"") forbids ();

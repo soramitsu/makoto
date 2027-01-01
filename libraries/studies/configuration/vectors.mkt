@@ -1,0 +1,176 @@
+// The program conformance/src/main.mkt of the TOML library. vectors.py builds it
+// against the exported reader. Only the order of the two clauses of emit_value
+// differs, because the self-hosted compiler loses `uses io` after `decreases`.
+
+// Each query exercises all four typed readers, including the readers that must
+// return None for this value. A table or negative integer has no typed output.
+fn emit_value(data: &[u8], span: payload::Span, depth: usize)
+    uses io
+    decreases depth
+{
+    print_str("(");
+    let mut buffer = [0u8; 256];
+    let decoded = toml_reader::string(&data, span, &mut buffer);
+    match decoded {
+        Some(length) => {
+            print_str("s");
+            let mut i: usize = 0;
+            while i < length && i < buffer.len()
+                decreases buffer.len() - i
+            {
+                print_uint(buffer[i] as u64);
+                print_str(",");
+                i += 1;
+            }
+        },
+        None => {}
+    }
+    match toml_reader::uint(&data, span) {
+        Some(value) => { print_str("u"); print_uint(value); },
+        None => {}
+    }
+    match toml_reader::boolean(&data, span) {
+        Some(value) => { if value { print_str("b1"); } else { print_str("b0"); } },
+        None => {}
+    }
+    match toml_reader::array(&data, span) {
+        Some(initial) => {
+            print_str("[");
+            let mut items = initial;
+            let mut remaining = data.len() + 1;
+            let mut ended = false;
+            while remaining > 0 && !ended
+                decreases remaining
+            {
+                let next = toml_reader::element(&data, &mut items);
+                match next {
+                    Some(child) => {
+                        if depth == 0 {
+                            print_str("depth-exceeded");
+                            return;
+                        }
+                        emit_value(&data, child, depth - 1);
+                    },
+                    None => { ended = true; }
+                }
+                remaining -= 1;
+            }
+            if !items.ok { print_str("invalid-items"); }
+            print_str("]");
+        },
+        None => {}
+    }
+    print_str(")");
+}
+
+fn matches(path: &[u8], length: usize, query: &[u8], width: usize) -> bool {
+    if length != width || length > path.len() || width > query.len() { return false; }
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        if path[i] != query[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Discard partial events from documents whose error appears after the queried
+// value. The Rust document parser exposes a value only after the whole parse.
+fn report(data: &[u8], used: usize, path: &[u8], width: usize)
+    requires used <= 65535
+    uses io
+{
+    let mut doc = toml_reader::cursor(0, used);
+    let mut starts = [0usize; 32];
+    let mut ends = [0usize; 32];
+    let mut rows = [false; 32];
+    let mut count: usize = 0;
+    let mut remaining = used + 1;
+    let mut ended = false;
+    while remaining > 0 && !ended
+        invariant count <= starts.len()
+        decreases remaining
+    {
+        let next = toml_reader::next(&data, &mut doc);
+        match next {
+            Some(field) => {
+                if field.kind == 0 && matches(&field.path, field.length, &path, width) {
+                    if count == starts.len() { print_str("query-buffer-full"); println(); return; }
+                    starts[count] = field.value.start;
+                    ends[count] = field.value.end;
+                    rows[count] = field.array_table;
+                    count += 1;
+                }
+            },
+            None => { ended = true; }
+        }
+        remaining -= 1;
+    }
+    if !doc.ok || !ended {
+        print_str("refused");
+        println();
+        return;
+    }
+    print_str("ok");
+    let mut i: usize = 0;
+    while i < count && i < starts.len()
+        decreases starts.len() - i
+    {
+        if rows[i] { print_str("r"); }
+        emit_value(&data, payload::Span { start: starts[i], end: ends[i] }, 8);
+        i += 1;
+    }
+    println();
+}
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() { return false; }
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => { target[i] = value; },
+            None => { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut remaining: usize = 10000;
+    while remaining > 0
+        decreases remaining
+    {
+        let width = match read_byte() {
+            Some(value) => value as usize,
+            None => { return 0; }
+        };
+        let mut length = [0u8; 2];
+        let header_ok = read_into(&mut length, 2);
+        if !header_ok { return 1; }
+        let used = (length[0] as usize) + (length[1] as usize) * 256;
+        let mut path = [0u8; 255];
+        let path_ok = read_into(&mut path, width);
+        if !path_ok { return 1; }
+        if used <= 1024 {
+            let mut data = [0u8; 1024];
+            let data_ok = read_into(&mut data, used);
+            if !data_ok { return 1; }
+            report(&data, used, &path, width);
+        } else {
+            let mut data = [0u8; 65535];
+            let data_ok = read_into(&mut data, used);
+            if !data_ok { return 1; }
+            report(&data, used, &path, width);
+        }
+        remaining -= 1;
+    }
+    1
+}

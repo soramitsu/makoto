@@ -1,0 +1,1714 @@
+mod learn_exact;
+mod learn_exact_algebra;
+mod learn_exact_center;
+mod learn_exact_compact;
+mod learn_exact_directions;
+mod learn_exact_grid;
+mod learn_exact_integer;
+mod learn_exact_minimax;
+mod learn_exact_model;
+mod learn_exact_order;
+mod learn_exact_pieces;
+mod learn_exact_planes;
+mod learn_exact_refine;
+mod learn_exact_sample;
+mod learn_exact_segments;
+mod learn_exact_tree;
+mod learn_failure;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_random;
+mod ml_sort;
+mod ml_text;
+mod ml_vec;
+
+use learn_exact::search;
+use learn_exact_grid::flat;
+use learn_exact_integer::{Positive, Ratio, bits, ceil, larger, magnitude, simplest};
+use learn_exact_model::{Candidate, Config, Family, Formula, Model, Range, Score, dot, score};
+use learn_exact_order::sorted;
+use learn_exact_refine::{Refinement, Teacher, refine};
+use learn_exact_sample::{Axis, Sampler, stencil};
+use learn_failure::{Failure, cloned, closed, hushed, join, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_random::split_mix;
+use ml_text::equal;
+
+/// Run the ported tests. With a directory as argument 1, also write `cases.txt` there, which
+/// must equal the lines that the Rust crate gives for the same cases.
+///
+/// With argument 2, do only what the file with that name asks for. It holds three numbers of
+/// two bytes: the first case, the number of cases, and the number of rows of the workload whose
+/// time is compared, or 0 for none.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e.kind) as u64);
+            print_str(" ");
+            print_bytes(&e.text);
+            println();
+            status(e.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    if let Ok(path) = argument(2) {
+        return asked(&path);
+    }
+    affine_coefficients(&mut r)?;
+    perturbation(&mut r)?;
+    polynomials(&mut r)?;
+    quotients(&mut r)?;
+    corners(&mut r)?;
+    oblique(&mut r)?;
+    bisection(&mut r)?;
+    minimax_level(&mut r)?;
+    noise(&mut r)?;
+    curves(&mut r)?;
+    clamped(&mut r)?;
+    tables(&mut r)?;
+    rationals(&mut r)?;
+    malformed(&mut r)?;
+    samples(&mut r)?;
+    write_cases(0, 400)
+}
+
+/// The cases and the workload that a file names.
+fn asked(path: &[u8]) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    let read = read_file(&path);
+    match read {
+        Ok(s) => {
+            workload(place(&s, 4))?;
+            write_cases(place(&s, 0), place(&s, 2))
+        }
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// `search` on the pieces of `|x - c| + |y + c|` near 2^150.
+fn workload(count: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    if count == 0 {
+        return Ok(());
+    }
+    let c: BigInt = 1BigInt << 150;
+    let axes = open(2)?;
+    let anchors: [BigInt; 2] = [c, -c];
+    let mut sampler = Sampler::new(&axes, &anchors, 200, 5)?;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for step in 0..count {
+        if (rows.len() as u64) >= count {
+            break;
+        }
+        let row = sampler.row()?;
+        let all = stencil(&axes, &row)?;
+        extend(&mut rows, &all)?;
+    }
+    let labels = taught(&rows, Law::Diamond(c))?;
+    let exact = config(0);
+    let found = search(&rows, &labels, &exact)?;
+    let mut b = Buffer::new();
+    b.text("rows ");
+    b.uint(rows.len() as u64);
+    b.text(" out");
+    let h = digest(&found.candidates);
+    hex(&mut b, h);
+    b.byte(10);
+    let text = closed(b)?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn digest(all: &[Candidate]) -> u64 {
+    let mut h = Digest::new();
+    for i in 0..all.len() {
+        h.candidate(&all[i]);
+    }
+    h.state
+}
+
+/// The number in two bytes, the low one first.
+fn place(s: &[u8], at: usize) -> u64 {
+    if at < s.len() && s.len() - at >= 2 { (s[at] as u64) + (s[at + 1] as u64) * 256 } else { 0 }
+}
+
+/// Write some cases to the directory of argument 1, if there is one.
+fn write_cases(first: u64, count: u64) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    match argument(1) {
+        Ok(directory) => {
+            let mut b = Buffer::new();
+            for k in 0..count {
+                report(&mut b, first +% k)?;
+            }
+            let text = closed(b)?;
+            let mut path = cloned(&directory)?;
+            join(&mut path, "/cases.txt")?;
+            match write_file(&path, &text) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(plain(e)),
+            }
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+// The cases. `differential/src/main.rs` has the same functions in Rust.
+
+/// A word modulo `n`, and 0 for `n == 0`.
+fn below(state: &mut u64, n: u64) -> u64
+    ensures n >= 1 ==> result < n
+    ensures result <= n
+{
+    let word = split_mix(&mut state);
+    if n == 0 { 0 } else { word % n }
+}
+
+/// A number of up to `most` bits with either sign.
+fn number(state: &mut u64, most: u64) -> BigInt {
+    let length = below(&mut state, most +% 1);
+    let mut n: BigInt = 0;
+    for i in 0..length / 64 + (if length % 64 == 0 { 0u64 } else { 1u64 }) {
+        let word = split_mix(&mut state);
+        n = (n << 64) + (word as BigInt);
+    }
+    if length <= 65536 {
+        n = n & ((1BigInt << (length as u32)) - 1);
+    }
+    let sign = below(&mut state, 2);
+    if sign == 0 { n } else { -n }
+}
+
+/// A teacher with four constants.
+#[derive(Copy)]
+struct Rule {
+    kind: u64,
+    a: BigInt,
+    b: BigInt,
+    c: BigInt,
+    m: BigInt,
+}
+
+fn smaller(a: BigInt, b: BigInt) -> BigInt {
+    if a < b { a } else { b }
+}
+
+fn divided(n: BigInt, m: BigInt) -> BigInt {
+    if m == 0 { 0 } else { n / m }
+}
+
+fn answered(r: &Rule, x: &[BigInt]) -> BigInt {
+    let mut first: BigInt = 0;
+    let mut last: BigInt = 0;
+    if x.len() > 0 {
+        first = x[0];
+        last = x[x.len() - 1];
+    }
+    match r.kind {
+        0 => r.c,
+        1 => r.a * first + r.b * last + r.c,
+        2 => divided(r.a * first + r.b * last + r.c, r.m),
+        3 => magnitude(r.a * first - r.b) + r.c,
+        4 => larger(first, last + r.b),
+        5 => first * first * r.a + last * r.b + r.c,
+        6 => if first < r.b { first * 2 } else { first * 2 + r.c },
+        7 => r.a * first + r.c + first % 5,
+        8 => (first * 7919 + last * 104729) % 1009,
+        9 => first * first * first - r.a * first + r.c,
+        10 => if last == 0 { r.a * first } else { r.b * first + r.c },
+        11 => magnitude(first - r.b) + magnitude(last + r.b),
+        12 => larger(smaller(first, magnitude(r.b)), -magnitude(r.b)),
+        _ => divided(first, r.m) * r.a,
+    }
+}
+
+struct Case {
+    axes: Vec<Axis>,
+    rows: Vec<Vec<BigInt>>,
+    labels: Vec<BigInt>,
+    config: Config,
+    rule: Rule,
+    bits: u64,
+    seed: u64,
+}
+
+fn axis(state: &mut u64, most: u64) -> Axis {
+    let kind = below(&mut state, 6);
+    let low = number(&mut state, most);
+    let width = number(&mut state, most);
+    let high: BigInt = low + magnitude(width);
+    let mut a = Axis { min: None, max: None };
+    if kind == 0 || kind == 1 {
+        a.min = Some(low);
+    }
+    if kind == 1 || kind == 2 {
+        a.max = Some(high);
+    }
+    a
+}
+
+fn drawn_rule(state: &mut u64, most: u64) -> Rule {
+    let kind = below(&mut state, 14);
+    let a = number(&mut state, most);
+    let b = number(&mut state, most);
+    let c = number(&mut state, most);
+    let m = number(&mut state, most / 2);
+    Rule { kind: kind, a: a, b: b, c: c, m: magnitude(m) + 1 }
+}
+
+/// Move the rows to the end of `to`, up to `count` rows in all.
+fn append(to: &mut Vec<Vec<BigInt>>, from: &[Vec<BigInt>], count: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..from.len() {
+        if to.len() < count {
+            let row = cloned(&from[i])?;
+            put(&mut to, row)?;
+        }
+    }
+    Ok(())
+}
+
+fn drawn_axes(state: &mut u64, most: u64, arity: usize, rule: &Rule) -> Result<Vec<Axis>, Failure>
+    uses alloc
+{
+    let mut axes: Vec<Axis> = vec_new();
+    for j in 0..arity {
+        let mut a = axis(&mut state, most);
+        if rule.kind == 10 && j +% 1 == arity {
+            a = Axis { min: Some(0), max: Some(1) };
+        }
+        put(&mut axes, a)?;
+    }
+    Ok(axes)
+}
+
+fn drawn_rows(state: &mut u64, most: u64, axes: &[Axis], rule: &Rule) -> Result<
+    Vec<Vec<BigInt>>,
+    Failure,
+>
+    uses alloc
+{
+    let limit: u64 = if most > 1000 { 9 } else { 72 };
+    let drawn = below(&mut state, limit);
+    let count: usize = (drawn as usize) + 1;
+    let used = below(&mut state, 3);
+    let mut anchors: Vec<BigInt> = vec_new();
+    if used > 0 {
+        put(&mut anchors, rule.b)?;
+    }
+    if used > 1 {
+        put(&mut anchors, rule.m)?;
+    }
+    let seed = split_mix(&mut state);
+    let mut sampler = Sampler::new(&axes, &anchors, most, seed)?;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    let corners = below(&mut state, 2);
+    if corners == 0 {
+        let all = sampler.corners()?;
+        append(&mut rows, &all, count)?;
+    }
+    let near = below(&mut state, 3);
+    for step in 0..count {
+        if rows.len() >= count {
+            break;
+        }
+        let row = sampler.row()?;
+        if near == 0 {
+            let all = stencil(&axes, &row)?;
+            append(&mut rows, &all, count)?;
+        } else {
+            put(&mut rows, row)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn labeled(rule: &Rule, rows: &[Vec<BigInt>]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut labels: Vec<BigInt> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut labels, answered(&rule, &rows[i]))?;
+    }
+    Ok(labels)
+}
+
+fn drawn_config(state: &mut u64, most: u64, labels: &[BigInt]) -> Config {
+    let mut error: BigInt = 0;
+    let kind = below(&mut state, 8);
+    if kind == 4 || kind == 5 {
+        let e = below(&mut state, 10);
+        error = e as BigInt;
+    }
+    if kind == 6 {
+        let e = number(&mut state, most);
+        error = magnitude(e);
+    }
+    if kind == 7 {
+        let e = below(&mut state, 3);
+        error = (e as BigInt) - 1;
+    }
+    let f = below(&mut state, 12);
+    let family = match f {
+        1 => Family::Constant,
+        2 => Family::Affine,
+        3 => Family::Polynomial,
+        4 => Family::Piecewise,
+        5 => Family::Table,
+        _ => Family::Auto,
+    };
+    let accurate = below(&mut state, 4);
+    let ends = below(&mut state, 8);
+    let mut range = Range { min: None, max: None };
+    if ends == 0 && labels.len() > 0 {
+        let mut low: BigInt = labels[0];
+        let mut high: BigInt = labels[0];
+        for i in 0..labels.len() {
+            low = smaller(low, labels[i]);
+            high = larger(high, labels[i]);
+        }
+        range = Range { min: Some(low), max: Some(high) };
+    }
+    if ends == 1 {
+        range = Range { min: Some(0), max: None };
+    }
+    Config { max_error: error, family: family, accurate: accurate == 0, range: range }
+}
+
+/// Rows without their values.
+fn emptied(count: usize) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..count {
+        put(&mut rows, vec_new())?;
+    }
+    Ok(rows)
+}
+
+fn case(id: u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut state: u64 = id;
+    let lengths: [u64; 8] = [4, 12, 40, 70, 140, 300, 900, 4096];
+    let arities: [usize; 8] = [1, 1, 1, 2, 2, 2, 3, 4];
+    let i = below(&mut state, 8);
+    let most: u64 = if i < 8 { lengths[i as usize] } else { 4 };
+    let j = below(&mut state, 8);
+    let arity: usize = if j < 8 { arities[j as usize] } else { 1 };
+    let rule = drawn_rule(&mut state, most);
+    let axes = drawn_axes(&mut state, most, arity, &rule)?;
+    let mut rows = drawn_rows(&mut state, most, &axes, &rule)?;
+    let mut labels = labeled(&rule, &rows)?;
+    let config = drawn_config(&mut state, most, &labels);
+    let fault = below(&mut state, 60);
+    if fault == 0 && rows.len() > 0 {
+        let mut row = cloned(&rows[0])?;
+        put(&mut row, 1)?;
+        rows[0] = row;
+    }
+    if fault == 1 {
+        let last = ml_vec::pop(&mut labels);
+    }
+    if fault == 2 {
+        rows = vec_new();
+        labels = vec_new();
+    }
+    if fault == 3 {
+        rows = emptied(rows.len())?;
+    }
+    let seed = split_mix(&mut state);
+    Ok(
+        Case {
+            axes: axes,
+            rows: rows,
+            labels: labels,
+            config: config,
+            rule: rule,
+            bits: most,
+            seed: seed,
+        },
+    )
+}
+
+// Digests
+
+/// A hash of numbers of any size.
+#[derive(Copy)]
+struct Digest {
+    state: u64,
+}
+
+impl Digest {
+    fn new() -> Digest {
+        Digest { state: 0xcbf29ce484222325 }
+    }
+
+    fn word(&mut self, w: u64) {
+        let h: u64 = (self.state ^ w) *% 0x9e3779b97f4a7c15;
+        self.state = h ^ (h >> 32);
+    }
+
+    /// Sign, length and two remainders.
+    fn number(&mut self, n: BigInt) {
+        let size = magnitude(n);
+        self.word(if n < 0 { 1 } else { 0 });
+        self.word(bits(n));
+        self.word((size % 18446744073709551616) as u64);
+        self.word((size % 2305843009213693951) as u64);
+    }
+
+    fn numbers(&mut self, all: &[BigInt]) {
+        self.word(all.len() as u64);
+        for i in 0..all.len() {
+            self.number(all[i]);
+        }
+    }
+
+    fn rows(&mut self, all: &[Vec<BigInt>]) {
+        self.word(all.len() as u64);
+        for i in 0..all.len() {
+            self.numbers(&all[i]);
+        }
+    }
+
+    fn end(&mut self, n: Option<BigInt>) {
+        match n {
+            Some(n) => {
+                self.word(1);
+                self.number(n);
+            }
+            None => {
+                self.word(0);
+            }
+        }
+    }
+
+    fn formula(&mut self, f: &Formula) {
+        self.word(f.terms.len() as u64);
+        for i in 0..f.terms.len() {
+            for j in 0..f.terms[i].0.len() {
+                self.word(f.terms[i].0[j] as u64);
+            }
+            self.number(f.terms[i].1);
+        }
+        self.number(f.constant);
+        self.number(f.divisor);
+        self.word(f.degree() as u64);
+        self.word(f.size());
+    }
+
+    /// Each branch first, then the part below it and the part above it. The next leaf is
+    /// number `leaf`, and the next one after the part is the result.
+    fn part(&mut self, m: &Model, at: usize, fuel: usize)
+        decreases fuel
+    {
+        if fuel == 0 {
+            return;
+        }
+        if at < m.branches.len() {
+            self.word(2);
+            self.numbers(&m.branches[at].cut.weights);
+            self.number(m.branches[at].cut.limit);
+            self.number(m.branches[at].cut.gap.0);
+            self.number(m.branches[at].cut.gap.1);
+            self.part(&m, m.branches[at].below, fuel - 1);
+            self.part(&m, m.branches[at].above, fuel - 1);
+            return;
+        }
+        let i: usize = at - m.branches.len();
+        if i < m.leaves.len() {
+            self.word(1);
+            self.formula(&m.leaves[i]);
+        }
+    }
+
+    fn model(&mut self, m: &Model) {
+        self.part(&m, 0, 64);
+    }
+
+    fn score(&mut self, s: &Score) {
+        self.word(s.exact as u64);
+        self.number(s.max_error);
+        self.number(s.total_error);
+    }
+
+    fn candidate(&mut self, c: &Candidate) {
+        self.word(rank(c.family));
+        self.model(&c.model);
+        self.score(&c.score);
+        self.word(c.size);
+    }
+}
+
+fn rank(f: Family) -> u64 {
+    match f {
+        Family::Auto => 0,
+        Family::Constant => 1,
+        Family::Affine => 2,
+        Family::Polynomial => 3,
+        Family::Piecewise => 4,
+        Family::Table => 5,
+    }
+}
+
+// Reports
+
+fn hex(b: &mut Buffer, n: u64)
+    uses alloc
+{
+    b.byte(32);
+    for i in 0..16u32 {
+        let digit: u8 = ((n >> (60 - 4 * i)) % 16) as u8;
+        b.byte(if digit < 10 { 48 + digit } else { 87 + digit });
+    }
+}
+
+/// A number in full when it is short, and its length otherwise.
+fn short(b: &mut Buffer, n: BigInt)
+    uses alloc
+{
+    if n < 0 {
+        b.byte(45);
+    }
+    if bits(n) <= 100 {
+        b.wide((magnitude(n) % 340282366920938463463374607431768211456) as u128);
+    } else {
+        b.byte(35);
+        b.uint(bits(n));
+    }
+}
+
+/// A teacher that has no answer for some inputs and may fail at call number `stop`.
+struct Moody {
+    rule: Rule,
+    holes: bool,
+    stop: u64,
+    calls: u64,
+}
+
+impl Moody {
+    fn reply(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+        uses alloc
+    {
+        self.calls = self.calls +% 1;
+        if self.calls == self.stop {
+            return Err(refuse(Error::Domain, "the teacher stopped"));
+        }
+        if self.holes && x.len() > 0 && x[0] % 11 == 3 {
+            return Ok(None);
+        }
+        Ok(Some(answered(&self.rule, &x)))
+    }
+}
+
+impl Teacher for Moody {
+    fn answer(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+        uses io, alloc
+    {
+        let y = self.reply(&x);
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Moody::answer(
+    Moody {
+        rule: Rule { kind: 0, a: 0, b: 0, c: 5, m: 1 },
+        holes: false,
+        stop: 9,
+        calls: 0,
+    } => Moody { rule: Rule { kind: 0, a: 0, b: 0, c: 5, m: 1 }, holes: false, stop: 9, calls: 1 },
+    [1],
+) == Ok(Some(5));
+example Moody::answer(
+    Moody {
+        rule: Rule { kind: 0, a: 0, b: 0, c: 5, m: 1 },
+        holes: false,
+        stop: 9,
+        calls: 0,
+    } => Moody { rule: Rule { kind: 0, a: 0, b: 0, c: 5, m: 1 }, holes: false, stop: 9, calls: 1 },
+    [1],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Queries near the cuts.
+fn refined(b: &mut Buffer, c: &Case, m: &Model) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = c.seed ^ 1;
+    let budgets: [usize; 4] = [0, 3, 40, 700];
+    let i = below(&mut state, 4);
+    let budget: usize = if i < 4 { budgets[i as usize] } else { 0 };
+    let holes = below(&mut state, 3);
+    let stops = below(&mut state, 6);
+    let mut stop: u64 = 0;
+    if stops == 0 {
+        stop = below(&mut state, 20);
+    }
+    let mut teacher = Moody { rule: c.rule, holes: holes == 0, stop: stop, calls: 0 };
+    let found = refine(
+        &m,
+        &c.rows,
+        &c.config.range,
+        magnitude(c.config.max_error),
+        budget,
+        &mut teacher,
+    );
+    b.text("  ");
+    match found {
+        Ok(r) => {
+            let mut h = Digest::new();
+            h.rows(&r.rows);
+            h.numbers(&r.labels);
+            b.text("queries ");
+            b.uint(r.queries as u64);
+            b.text(" of ");
+            b.uint(budget as u64);
+            b.text(" rows ");
+            b.uint(r.rows.len() as u64);
+            b.text(" exhausted ");
+            b.uint(if r.exhausted { 1 } else { 0 });
+            hex(&mut b, h.state);
+        }
+        Err(e) => {
+            b.text("refused ");
+            b.text(&e.text);
+        }
+    }
+    b.byte(10);
+    Ok(())
+}
+
+/// Predictions, statistics and paths of a model on new inputs.
+fn applied(c: &Case, m: &Model) -> Result<u64, Failure>
+    uses alloc
+{
+    let mut h = Digest::new();
+    let none: Vec<BigInt> = vec_new();
+    let mut sampler = Sampler::new(&c.axes, &none, c.bits, c.seed)?;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for k in 0..4 {
+        let row = sampler.row()?;
+        put(&mut rows, row)?;
+    }
+    let labels = labeled(&c.rule, &rows)?;
+    for k in 0..rows.len() {
+        h.number(m.predict(&rows[k]));
+        if let Some(i) = m.leaf(&rows[k]) {
+            h.number(m.leaves[i].numerator(&rows[k]));
+        }
+        if m.branches.len() > 0 {
+            h.number(m.branches[0].cut.value(&rows[k]));
+            h.word(if m.branches[0].cut.below(&rows[k]) { 1 } else { 0 });
+        }
+    }
+    h.word(m.leaves.len() as u64);
+    let s = score(&m, &c.config.range, &rows, &labels);
+    h.score(&s);
+    Ok(h.state)
+}
+
+fn observed(c: &Case) -> u64 {
+    let mut h = Digest::new();
+    for i in 0..c.axes.len() {
+        h.end(c.axes[i].min);
+        h.end(c.axes[i].max);
+        h.end(Axis::len(&c.axes[i]));
+        h.word(if c.axes[i].is_empty() { 1 } else { 0 });
+        h.word(if c.axes[i].contains(c.rule.b) { 1 } else { 0 });
+    }
+    h.rows(&c.rows);
+    h.numbers(&c.labels);
+    h.number(c.config.max_error);
+    h.end(c.config.range.min);
+    h.end(c.config.range.max);
+    h.state
+}
+
+fn titled(b: &mut Buffer, id: u64, c: &Case) -> Result<(), Failure>
+    uses alloc
+{
+    b.uint(id);
+    b.text(" rule ");
+    b.uint(c.rule.kind);
+    b.text(" bits ");
+    b.uint(c.bits);
+    b.text(" arity ");
+    b.uint(c.axes.len() as u64);
+    b.text(" rows ");
+    b.uint(c.rows.len() as u64);
+    b.byte(32);
+    let name = c.config.family.name()?;
+    b.text(&name);
+    if c.config.accurate {
+        b.text(" accurate");
+    }
+    b.text(" within ");
+    short(&mut b, c.config.max_error);
+    b.text(" in");
+    hex(&mut b, observed(&c));
+    Ok(())
+}
+
+fn preferred(b: &mut Buffer, c: &Case, best: &Candidate) -> Result<(), Failure>
+    uses alloc
+{
+    b.text("  ");
+    let name = best.family.name()?;
+    b.text(&name);
+    b.text(" leaves ");
+    b.uint(best.model.leaves.len() as u64);
+    b.text(" size ");
+    b.uint(best.size);
+    b.text(" exact ");
+    b.uint(best.score.exact as u64);
+    b.text(" error ");
+    short(&mut b, best.score.max_error);
+    b.text(" new");
+    let h = applied(&c, &best.model)?;
+    hex(&mut b, h);
+    b.byte(10);
+    Ok(())
+}
+
+/// The first candidate with a branch, or the number of candidates.
+fn first_split(all: &[Candidate]) -> usize {
+    for i in 0..all.len() {
+        if all[i].model.branches.len() > 0 {
+            return i;
+        }
+    }
+    all.len()
+}
+
+fn report(b: &mut Buffer, id: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let c = case(id)?;
+    titled(&mut b, id, &c)?;
+    let outcome = search(&c.rows, &c.labels, &c.config);
+    match outcome {
+        Ok(found) => {
+            let mut h = Digest::new();
+            for i in 0..found.candidates.len() {
+                h.candidate(&found.candidates[i]);
+            }
+            for i in 0..found.unexplained.len() {
+                h.word(found.unexplained[i] as u64);
+            }
+            b.text(" found ");
+            b.uint(found.candidates.len() as u64);
+            b.text(" open ");
+            b.uint(found.unexplained.len() as u64);
+            b.text(" out");
+            hex(&mut b, h.state);
+            b.byte(10);
+            if found.candidates.len() > 0 {
+                preferred(&mut b, &c, &found.candidates[0])?;
+            }
+            let i = first_split(&found.candidates);
+            if i < found.candidates.len() {
+                refined(&mut b, &c, &found.candidates[i].model)?;
+            }
+        }
+        Err(e) => {
+            if e.kind == Error::Memory {
+                return Err(e);
+            }
+            b.text(" refused ");
+            b.text(&e.text);
+            b.byte(10);
+        }
+    }
+    Ok(())
+}
+
+// The unit tests of the Rust crate, in its order
+
+fn power_of_two(e: u32) -> BigInt {
+    1BigInt << e
+}
+
+fn near(e: u32, offset: BigInt) -> BigInt {
+    power_of_two(e) + offset
+}
+
+/// The teachers of the unit tests. `x` and `y` are the first two inputs.
+#[derive(Copy)]
+enum Law {
+    /// The value for every input.
+    Always(BigInt),
+    /// `a x + b`
+    Line(BigInt, BigInt),
+    /// `(x - k)^2 + 5`
+    Square(BigInt),
+    /// `k x y - 3 y + k`
+    Cross(BigInt),
+    /// `x^6 - 4 x^3 + 1`
+    Sextic,
+    /// `x (x + 1) / 2 + k`
+    Triangle(BigInt),
+    /// `x / 3`
+    Third,
+    /// `(5 x - y) / k`
+    Shift(BigInt),
+    /// `|x - k| + d`
+    Corner(BigInt, BigInt),
+    /// `|3 x - 7 y + 5|`
+    Oblique,
+    /// The larger of `x` and `y`.
+    Larger,
+    /// `|x - k| + |y + k|`
+    Diamond(BigInt),
+    /// `2 x`, and `d` more from `c` on.
+    Jump(BigInt, BigInt),
+    /// `(x - k)^4`
+    Bowl(BigInt),
+}
+
+fn law(l: Law, input: &[BigInt]) -> BigInt {
+    let x: BigInt = if input.len() > 0 { input[0] } else { 0 };
+    let y: BigInt = if input.len() > 1 { input[1] } else { 0 };
+    match l {
+        Law::Always(c) => c,
+        Law::Line(a, b) => a * x + b,
+        Law::Square(k) => (x - k) * (x - k) + 5,
+        Law::Cross(k) => k * x * y - y * 3 + k,
+        Law::Sextic => x * x * x * (x * x * x) - x * x * x * 4 + 1,
+        Law::Triangle(k) => x * (x + 1) / 2 + k,
+        Law::Third => x / 3,
+        Law::Shift(k) => divided(x * 5 - y, k),
+        Law::Corner(k, d) => magnitude(x - k) + d,
+        Law::Oblique => magnitude(x * 3 - y * 7 + 5),
+        Law::Larger => larger(x, y),
+        Law::Diamond(k) => magnitude(x - k) + magnitude(y + k),
+        Law::Jump(c, d) => if x < c { x * 2 } else { x * 2 + d },
+        Law::Bowl(k) => (x - k) * (x - k) * ((x - k) * (x - k)),
+    }
+}
+
+/// A teacher that counts its calls.
+struct Lawful {
+    law: Law,
+    calls: usize,
+}
+
+impl Lawful {
+    fn reply(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure> {
+        self.calls = self.calls +% 1;
+        Ok(Some(law(self.law, &x)))
+    }
+}
+
+impl Teacher for Lawful {
+    fn answer(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+        uses io, alloc
+    {
+        let y = self.reply(&x);
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Lawful::answer(
+    Lawful { law: Law::Third, calls: 0 } => Lawful { law: Law::Third, calls: 1 },
+    [6],
+) == Ok(Some(2));
+example Lawful::answer(
+    Lawful { law: Law::Third, calls: 0 } => Lawful { law: Law::Third, calls: 1 },
+    [6],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+fn open(arity: usize) -> Result<Vec<Axis>, Failure>
+    uses alloc
+{
+    let mut axes: Vec<Axis> = vec_new();
+    for j in 0..arity {
+        put(&mut axes, Axis { min: None, max: None })?;
+    }
+    Ok(axes)
+}
+
+fn config(max_error: BigInt) -> Config {
+    Config {
+        max_error: max_error,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    }
+}
+
+fn same_row(a: &[BigInt], b: &[BigInt]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append a copy of `row` unless an equal one is there.
+fn include(rows: &mut Vec<Vec<BigInt>>, row: &[BigInt]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        if same_row(&rows[i], &row) {
+            return Ok(());
+        }
+    }
+    let new = cloned(&row)?;
+    put(&mut rows, new)
+}
+
+/// The rows in lexicographic order, which is the order of a `BTreeSet` of them.
+fn settled(rows: &[Vec<BigInt>], arity: usize) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut order, i)?;
+    }
+    for k in 0..arity {
+        let j: usize = arity - 1 - k;
+        let mut keys: Vec<BigInt> = vec_new();
+        for i in 0..rows.len() {
+            if j < rows[i].len() {
+                put(&mut keys, rows[i][j])?;
+            }
+        }
+        order = sorted(&order, &keys)?;
+    }
+    taken(&rows, &order)
+}
+
+fn taken(rows: &[Vec<BigInt>], order: &[usize]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..order.len() {
+        if order[i] < rows.len() {
+            let row = cloned(&rows[order[i]])?;
+            put(&mut out, row)?;
+        }
+    }
+    Ok(out)
+}
+
+/// `include` for every new row.
+fn include_all(rows: &mut Vec<Vec<BigInt>>, new: &[Vec<BigInt>]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..new.len() {
+        include(&mut rows, &new[i])?;
+    }
+    Ok(())
+}
+
+/// `n` different rows, the corners first.
+fn draw(axes: &[Axis], most: u64, seed: u64, n: usize) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let mut sampler = Sampler::new(&axes, &none, most, seed)?;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    let corners = sampler.corners()?;
+    include_all(&mut rows, &corners)?;
+    for step in 0..100000 {
+        if rows.len() >= n {
+            break;
+        }
+        let row = sampler.row()?;
+        include(&mut rows, &row)?;
+    }
+    settled(&rows, axes.len())
+}
+
+/// `n` or more different rows with their neighbors.
+fn draw_near(axes: &[Axis], anchors: &[BigInt], n: usize) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut sampler = Sampler::new(&axes, &anchors, 200, 5)?;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for step in 0..100000 {
+        if rows.len() >= n {
+            break;
+        }
+        let row = sampler.row()?;
+        let all = stencil(&axes, &row)?;
+        include_all(&mut rows, &all)?;
+    }
+    settled(&rows, axes.len())
+}
+
+fn taught(rows: &[Vec<BigInt>], l: Law) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut labels: Vec<BigInt> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut labels, law(l, &rows[i]))?;
+    }
+    Ok(labels)
+}
+
+/// The preferred candidate for given labels.
+fn first(rows: &[Vec<BigInt>], labels: &[BigInt], c: Config) -> Result<Candidate, Failure>
+    uses alloc
+{
+    let found = search(&rows, &labels, &c)?;
+    if found.candidates.len() == 0 {
+        return Err(refuse(Error::Domain, "a test found no model"));
+    }
+    let model = found.candidates[0].model.copied()?;
+    Ok(
+        Candidate {
+            family: found.candidates[0].family,
+            model: model,
+            score: found.candidates[0].score,
+            size: found.candidates[0].size,
+        },
+    )
+}
+
+fn best(rows: &[Vec<BigInt>], l: Law, c: Config) -> Result<Candidate, Failure>
+    uses alloc
+{
+    let labels = taught(&rows, l)?;
+    first(&rows, &labels, c)
+}
+
+/// Fit on one stream and compare on another, one value at a time.
+fn learns(r: &mut Report, name: &[u8], arity: usize, most: u64, family: Family, l: Law) -> Result<
+    Model,
+    Failure,
+>
+    uses io, alloc
+{
+    let axes = open(arity)?;
+    let rows = draw(&axes, most, 1, 160)?;
+    let mut winner = best(&rows, l, config(0))?;
+    let mut good: bool = winner.score.max_error == 0 && winner.family == family;
+    let fresh = draw(&axes, most, 2, 200)?;
+    good = good && fresh.len() == 200;
+    for i in 0..fresh.len() {
+        good = good && winner.model.predict(&fresh[i]) == law(l, &fresh[i]);
+    }
+    r.expect(&name, good);
+    let empty = Model { branches: vec_new(), leaves: vec_new() };
+    let m = mem_replace(&mut winner.model, empty);
+    Ok(m)
+}
+
+/// Whether a model is one formula `(c x + constant) / divisor`.
+fn is_line(m: &Model, c: BigInt, constant: BigInt, divisor: BigInt) -> bool {
+    if m.branches.len() != 0 || m.leaves.len() != 1 {
+        return false;
+    }
+    if m.leaves[0].terms.len() != 1 || m.leaves[0].terms[0].0.len() != 1 {
+        return false;
+    }
+    m.leaves[0].terms[0].0[0] == 1
+        && m.leaves[0].terms[0].1 == c
+        && m.leaves[0].constant == constant
+        && m.leaves[0].divisor == divisor
+}
+
+fn affine_coefficients(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lengths: [u32; 6] = [128, 256, 512, 1024, 4096, 16384];
+    let signs: [(BigInt, BigInt); 4] = [(1, 1), (-1, 1), (1, -1), (-1, -1)];
+    for i in 0..6usize {
+        for j in 0..4usize {
+            let a: BigInt = near(lengths[i], 17) * signs[j].0;
+            let b: BigInt = near(lengths[i] + 3, -3) * signs[j].1;
+            let m = learns(&mut r, "affine", 1, 256, Family::Affine, Law::Line(a, b))?;
+            r.expect("affine coefficients are exact at every magnitude", is_line(&m, a, b, 1));
+        }
+    }
+    Ok(())
+}
+
+fn perturbation(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // These teachers agree in the leading 4000 bits of every answer.
+    let huge = power_of_two(4096);
+    let a = learns(&mut r, "constant", 1, 64, Family::Constant, Law::Always(huge - 1))?;
+    let b = learns(&mut r, "constant", 1, 64, Family::Constant, Law::Always(huge))?;
+    let c = learns(&mut r, "constant", 1, 64, Family::Constant, Law::Always(huge + 1))?;
+    r.expect("a float sized perturbation changes the model", !a.same(&b) && !b.same(&c));
+    Ok(())
+}
+
+fn polynomials(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let c = near(200, 9);
+    let m = learns(&mut r, "square", 1, 512, Family::Polynomial, Law::Square(c))?;
+    let mut good: bool = false;
+    if m.leaves.len() > 0 && m.leaves[0].terms.len() > 0 && m.leaves[0].terms[0].0.len() == 1 {
+        good = m.leaves[0].terms[0].0[0] == 1 && m.leaves[0].terms[0].1 == c * -2;
+    }
+    r.expect("polynomials include large centers", good);
+    let m = learns(&mut r, "cross term", 2, 300, Family::Polynomial, Law::Cross(near(900, 1)))?;
+    r.expect("polynomials include cross terms", m.leaves.len() > 0 && m.leaves[0].degree() == 2);
+    let m = learns(&mut r, "sextic", 1, 300, Family::Polynomial, Law::Sextic)?;
+    Ok(())
+}
+
+fn quotients(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The numerator is always even, so the division is exact.
+    let l = Law::Triangle(power_of_two(700));
+    let m = learns(&mut r, "triangle", 1, 400, Family::Polynomial, l)?;
+    r.expect("half integers keep an exact divisor", divisor(&m) == 2);
+    let m = learns(&mut r, "third", 1, 600, Family::Affine, Law::Third)?;
+    r.expect("quotients keep an exact divisor", is_line(&m, 1, 0, 3));
+    let d = power_of_two(300);
+    let m = learns(&mut r, "shift", 2, 900, Family::Affine, Law::Shift(d))?;
+    r.expect("long quotients keep an exact divisor", divisor(&m) == d);
+    Ok(())
+}
+
+fn divisor(m: &Model) -> BigInt {
+    if m.leaves.len() > 0 { m.leaves[0].divisor } else { 0 }
+}
+
+/// Weights and limit of the root of a model with one input.
+fn root(m: &Model) -> (BigInt, BigInt) {
+    if m.branches.len() > 0 && m.branches[0].cut.weights.len() == 1 {
+        return (m.branches[0].cut.weights[0], m.branches[0].cut.limit);
+    }
+    (0, 0)
+}
+
+fn corners(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lengths: [u32; 3] = [128, 512, 4096];
+    for i in 0..3usize {
+        let c = near(lengths[i], 12345);
+        let l = Law::Corner(c, near(lengths[i] / 2, -1));
+        // Ten bits of margin put observations on both sides of the corner.
+        let axes = open(1)?;
+        let rows = draw(&axes, (lengths[i] as u64) + 10, 3, 200)?;
+        let winner = best(&rows, l, config(0))?;
+        let (weight, limit) = root(&winner.model);
+        let mut good: bool = winner.family == Family::Piecewise && weight == 1;
+        good = good && (limit == c || limit == c + 1);
+        let offsets: [BigInt; 7] = [-3, -2, -1, 0, 1, 2, 3];
+        for k in 0..7usize {
+            let x: [BigInt; 1] = [c + offsets[k]];
+            good = good && winner.model.predict(&x) == law(l, &x);
+        }
+        r.expect("continuous pieces meet exactly without nearby observations", good);
+    }
+    Ok(())
+}
+
+fn oblique(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let c = power_of_two(150);
+    let laws: [Law; 3] = [Law::Oblique, Law::Larger, Law::Diamond(c)];
+    let axes = open(2)?;
+    let anchors: [BigInt; 2] = [c, -c];
+    let rows = draw_near(&axes, &anchors, 300)?;
+    for i in 0..3usize {
+        let winner = best(&rows, laws[i], config(0))?;
+        let mut good: bool = winner.score.max_error == 0;
+        let mut fresh = Sampler::new(&axes, &anchors, 200, 6)?;
+        for k in 0..300 {
+            let x = fresh.row()?;
+            good = good && winner.model.predict(&x) == law(laws[i], &x);
+        }
+        r.expect("oblique and crossing boundaries are found in two dimensions", good);
+    }
+    Ok(())
+}
+
+/// Append copies of the new rows.
+fn extend(rows: &mut Vec<Vec<BigInt>>, new: &[Vec<BigInt>]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..new.len() {
+        let row = cloned(&new[i])?;
+        put(&mut rows, row)?;
+    }
+    Ok(())
+}
+
+fn bisection(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let c = near(500, 98765);
+    let l = Law::Jump(c, power_of_two(80));
+    let axes = open(1)?;
+    let mut rows = draw(&axes, 520, 1, 120)?;
+    let mut y = taught(&rows, l)?;
+    let start = first(&rows, &y, config(0))?;
+    r.expect("a jump is separated", start.score.max_error == 0);
+    let range = Range { min: None, max: None };
+    let mut few = Lawful { law: l, calls: 0 };
+    let short = refine(&start.model, &rows, &range, 0, 10, &mut few)?;
+    let mut teacher = Lawful { law: l, calls: 0 };
+    let more = refine(&start.model, &rows, &range, 0, 2000, &mut teacher)?;
+    r.expect("every query is counted", teacher.calls == more.queries);
+    r.expect("a gap of 2^500 takes about 500 queries", more.queries < 530 && !more.exhausted);
+    let answers = taught(&more.rows, l)?;
+    r.expect("the new labels are the answers of the teacher", same_row(&answers, &more.labels));
+    extend(&mut rows, &more.rows)?;
+    join(&mut y, &more.labels)?;
+    let last = first(&rows, &y, config(0))?;
+    let mut found: bool = false;
+    if last.model.branches.len() > 0 {
+        found = last.model.branches[0].cut.limit == c
+            && last.model.branches[0].cut.gap.0 == c - 1
+            && last.model.branches[0].cut.gap.1 == c;
+    }
+    r.expect("bisection finds a jump that no formula predicts", found);
+    r.expect("a short budget is exhausted", short.exhausted && short.queries == 10);
+    Ok(())
+}
+
+/// The value of a test's own generator, which is not SplitMix64.
+fn word(state: &mut u64) -> BigInt {
+    state = state *% 6364136223846793005 +% 1442695040888963407;
+    (state >> 33) as BigInt
+}
+
+/// Nine points with different first coordinates, in the order of these.
+fn points(state: &mut u64) -> Result<Vec<(BigInt, BigInt)>, Failure>
+    uses alloc
+{
+    let mut slots: [Option<BigInt>; 50] = [None; 50];
+    let mut count: usize = 0;
+    for step in 0..100000 {
+        if count >= 9 {
+            break;
+        }
+        let x = word(&mut state);
+        let y = word(&mut state);
+        let slot: BigInt = x % 50;
+        if 0 <= slot && slot < 50 {
+            let at: usize = slot as usize;
+            if slots[at] == None {
+                count = count +% 1;
+            }
+            slots[at] = Some(y % 100 - 50);
+        }
+    }
+    let mut out: Vec<(BigInt, BigInt)> = vec_new();
+    for i in 0..50usize {
+        if let Some(y) = slots[i] {
+            put(&mut out, ((i as BigInt) - 25, y))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The largest vertical distance from a point to a chord between two others, halved, as a
+/// fraction. The points are in the order of their first coordinates, which differ.
+fn worst_chord(p: &[(BigInt, BigInt)]) -> (BigInt, BigInt) {
+    let mut n: BigInt = 0;
+    let mut d: BigInt = 1;
+    for i in 0..p.len() {
+        for j in i + 1..p.len() {
+            for k in j + 1..p.len() {
+                let wide: BigInt = p[k].0 - p[i].0;
+                let up: BigInt = wide * (p[j].1 - p[i].1) - (p[k].1 - p[i].1) * (p[j].0 - p[i].0);
+                if magnitude(up) * d > n * (wide * 2) {
+                    n = magnitude(up);
+                    d = wide * 2;
+                }
+            }
+        }
+    }
+    (n, d)
+}
+
+/// The rows `[1, x]`.
+fn features(p: &[(BigInt, BigInt)]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..p.len() {
+        let row: [BigInt; 2] = [1, p[i].0];
+        let copy = cloned(&row)?;
+        put(&mut rows, copy)?;
+    }
+    Ok(rows)
+}
+
+fn heights(p: &[(BigInt, BigInt)]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut y: Vec<BigInt> = vec_new();
+    for i in 0..p.len() {
+        put(&mut y, p[i].1)?;
+    }
+    Ok(y)
+}
+
+fn minimax_level(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    let mut good: bool = true;
+    for round in 0..60 {
+        let p = points(&mut state)?;
+        let rows = features(&p)?;
+        let y = heights(&p)?;
+        let g = flat(&rows, 2)?;
+        if y.len() != g.rows || p.len() != 9 {
+            return Err(plain(Error::Shape));
+        }
+        let start: [usize; 2] = [0, 1];
+        let found = learn_exact_minimax::fit(&g, &y, &start)?;
+        match found {
+            None => {
+                good = false;
+            }
+            Some(f) => {
+                let (n, d) = worst_chord(&p);
+                good = good && f.level * d == n * f.divisor;
+                for i in 0..rows.len() {
+                    if i < y.len() {
+                        let left: BigInt = y[i] * f.divisor - dot(&f.coefficients, &rows[i]);
+                        good = good && magnitude(left) <= f.level;
+                    }
+                }
+            }
+        }
+    }
+    r.expect("the minimax level matches exhaustive search", good);
+    Ok(())
+}
+
+fn noise(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let slope = near(400, 3);
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    // Alternating noise of size 7 on an exact line. No line does better.
+    for i in 0..60u64 {
+        let x: [BigInt; 1] = [power_of_two(100) + ((i * i) as BigInt)];
+        let row = cloned(&x)?;
+        put(&mut rows, row)?;
+        put(&mut y, slope * x[0] + (if i % 2 == 0 { 7BigInt } else { -7BigInt }))?;
+    }
+    let mut c = config(7);
+    c.family = Family::Affine;
+    let winner = first(&rows, &y, c)?;
+    let mut good: bool = winner.score.max_error == 7 && winner.model.leaves.len() == 1;
+    if winner.model.leaves.len() > 0 {
+        good = good
+            && winner.model.leaves[0].terms.len() == 1
+            && dot_of(&winner.model.leaves[0]) == slope;
+    }
+    r.expect("noise leaves the smallest reachable error", good);
+    c.max_error = 5;
+    let winner = first(&rows, &y, c)?;
+    let e: BigInt = winner.score.max_error;
+    r.expect("an unreachable budget gives the nearest error", e >= 7 && e <= 8);
+    // A generous budget pays for shorter coefficients.
+    let l = Law::Line(power_of_two(300) + 1, power_of_two(600) + 1);
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..40u64 {
+        let x: [BigInt; 1] = [(i * 1000) as BigInt];
+        let row = cloned(&x)?;
+        put(&mut rows, row)?;
+    }
+    let tight = best(&rows, l, config(0))?;
+    let loose = best(&rows, l, config(power_of_two(20)))?;
+    r.expect(
+        "a budget gives short constants",
+        loose.score.max_error <= power_of_two(20) && loose.size < tight.size,
+    );
+    let mut accurate = config(power_of_two(20));
+    accurate.accurate = true;
+    let winner = best(&rows, l, accurate)?;
+    r.expect("accuracy ignores the budget", winner.score.max_error == 0);
+    Ok(())
+}
+
+/// The first coefficient of a formula whose first term is `x`.
+fn dot_of(f: &Formula) -> BigInt {
+    if f.terms.len() > 0 && f.terms[0].0.len() == 1 && f.terms[0].0[0] == 1 {
+        return f.terms[0].1;
+    }
+    0
+}
+
+fn curves(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..200u64 {
+        let x: [BigInt; 1] = [power_of_two(200) + (i as BigInt)];
+        let row = cloned(&x)?;
+        put(&mut rows, row)?;
+    }
+    let mut c = config(200000);
+    c.family = Family::Piecewise;
+    let winner = best(&rows, Law::Bowl(power_of_two(200) + 100), c)?;
+    r.expect(
+        "smooth curves use pieces within a budget",
+        winner.score.max_error <= 200000 && winner.model.leaves.len() < 20,
+    );
+    Ok(())
+}
+
+fn clamped(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut powers: Vec<u8> = vec_new();
+    put(&mut powers, 1)?;
+    let mut terms: Vec<(Vec<u8>, BigInt)> = vec_new();
+    put(&mut terms, (powers, 1))?;
+    let m = Model::whole(Formula { terms: terms, constant: 0, divisor: 1 })?;
+    let values: [BigInt; 3] = [-power_of_two(300), 9, power_of_two(300)];
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..3usize {
+        let x: [BigInt; 1] = [values[i]];
+        let row = cloned(&x)?;
+        put(&mut rows, row)?;
+    }
+    let range = Range { min: Some(0), max: Some(255) };
+    let labels: [BigInt; 3] = [0, 12, 254];
+    let s = score(&m, &range, &rows, &labels);
+    r.expect(
+        "scores count clamped predictions",
+        s.exact == 1 && s.max_error == 3 && s.total_error == 4,
+    );
+    Ok(())
+}
+
+fn tables(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    for i in 0..20u32 {
+        let x: [BigInt; 2] = [power_of_two(10 * i), (i % 3) as BigInt];
+        let row = cloned(&x)?;
+        put(&mut rows, row)?;
+        put(&mut y, (i * i * 7919 % 101) as BigInt)?;
+    }
+    let mut c = config(0);
+    let auto = search(&rows, &y, &c)?;
+    let mut good: bool = auto.candidates.len() > 0;
+    for i in 0..auto.candidates.len() {
+        good = good && auto.candidates[i].family != Family::Table;
+        good = good && auto.candidates[i].score.max_error > 0;
+    }
+    r.expect("a table is never automatic", good);
+    c.family = Family::Table;
+    let table = first(&rows, &y, c)?;
+    r.expect("a table reproduces unrelated rows", table.score.exact == 20);
+    Ok(())
+}
+
+/// The smallest denominator of a fraction from `a / d` to `(a + w) / d`, by trying all.
+fn scanned(a: BigInt, w: BigInt, d: BigInt) -> BigInt
+    requires d >= 1
+{
+    let mut q: BigInt = 1;
+    while q < d
+        decreases d - q
+    {
+        let least: BigInt = ceil(a * q, positive_or_one(d));
+        if least * d <= (a + w) * q {
+            return q;
+        }
+        q = q + 1;
+    }
+    d
+}
+
+fn positive_or_one(d: BigInt) -> Positive {
+    if d >= 1 { d } else { 1 }
+}
+
+fn rationals(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut good: bool = true;
+    for i in 1..30u64 {
+        let d = positive_or_one(i as BigInt);
+        for j in 0..80u64 {
+            let a: BigInt = (j as BigInt) - 40;
+            for w in 0..6u64 {
+                let b: BigInt = a + (w as BigInt);
+                let f = simplest(Ratio { n: a, d: d }, Ratio { n: b, d: d })?;
+                good = good && f.d == scanned(a, w as BigInt, d);
+                good = good && f.n * d >= a * f.d && f.n * d <= b * f.d;
+            }
+        }
+    }
+    r.expect("the simplest rationals match a scan of denominators", good);
+    Ok(())
+}
+
+fn refuses(rows: &[Vec<BigInt>], labels: &[BigInt], c: Config, text: &[u8]) -> bool
+    uses alloc
+{
+    let outcome = search(&rows, &labels, &c);
+    match outcome {
+        Ok(_) => false,
+        Err(e) => equal(&e.text, &text),
+    }
+}
+
+fn malformed(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let c = config(0);
+    let ones: [BigInt; 1] = [1];
+    let sixes: [BigInt; 1] = [6];
+    let pair: [BigInt; 2] = [1, 2];
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    r.expect(
+        "no rows are refused",
+        refuses(
+            &rows,
+            &ones[0..0],
+            c,
+            "exact fitting needs one label for each of at least one row",
+        ),
+    );
+    put(&mut rows, vec_new())?;
+    r.expect(
+        "rows without inputs are refused",
+        refuses(&rows, &ones, c, "exact fitting needs the same 1..=16 inputs in every row"),
+    );
+    let mut good: Vec<Vec<BigInt>> = vec_new();
+    let one = cloned(&ones)?;
+    put(&mut good, one)?;
+    r.expect(
+        "a missing label is refused",
+        refuses(
+            &good,
+            &ones[0..0],
+            c,
+            "exact fitting needs one label for each of at least one row",
+        ),
+    );
+    r.expect(
+        "a negative budget is refused",
+        refuses(&good, &ones, config(-1), "the error budget must be nonnegative"),
+    );
+    let mut narrow = config(0);
+    narrow.range.max = Some(5);
+    r.expect(
+        "a label outside the result type is refused",
+        refuses(&good, &sixes, narrow, "a label is outside the result type"),
+    );
+    let two = cloned(&pair)?;
+    put(&mut good, two)?;
+    r.expect(
+        "rows of different lengths are refused",
+        refuses(&good, &pair, c, "exact fitting needs the same 1..=16 inputs in every row"),
+    );
+    let mut table = config(0);
+    table.family = Family::Table;
+    let mut twice: Vec<Vec<BigInt>> = vec_new();
+    let mut many: Vec<Vec<BigInt>> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    for i in 0..65u64 {
+        let x: [BigInt; 1] = [i as BigInt];
+        let row = cloned(&x)?;
+        put(&mut many, row)?;
+        put(&mut y, i as BigInt)?;
+        if i < 2 {
+            let row = cloned(&ones)?;
+            put(&mut twice, row)?;
+        }
+    }
+    r.expect(
+        "equal rows with different labels are no table",
+        refuses(&twice, &pair, table, "a table model needs distinct inputs"),
+    );
+    r.expect(
+        "a long table is refused",
+        refuses(&many, &y, table, "a table model takes at most 64 rows"),
+    );
+    Ok(())
+}
+
+fn samples(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let axes: [Axis; 3] = [
+        Axis { min: Some(0), max: None },
+        Axis { min: Some(-3), max: Some(4) },
+        Axis { min: None, max: Some(-power_of_two(300)) },
+    ];
+    let rows = draw(&axes, 700, 9, 400)?;
+    let again = draw(&axes, 700, 9, 400)?;
+    let mut good: bool = rows.len() == 400 && again.len() == 400;
+    let mut inside: bool = true;
+    let mut long: u64 = 0;
+    let mut small: u64 = 0;
+    for i in 0..rows.len() {
+        good = good && i < again.len() && same_row(&rows[i], &again[i]);
+        inside = inside && rows[i].len() == 3;
+        for j in 0..3usize {
+            inside = inside && j < rows[i].len() && axes[j].contains(rows[i][j]);
+        }
+        if rows[i].len() > 0 && bits(rows[i][0]) > 512 {
+            long = long +% 1;
+        }
+        if rows[i].len() > 0 && bits(rows[i][0]) < 8 {
+            small = small +% 1;
+        }
+    }
+    r.expect("samples repeat for one seed", good);
+    r.expect("samples respect open and closed ends", inside);
+    r.expect("samples have every length", long > 0 && small > 20);
+    r.expect(
+        "axes know their lengths",
+        Axis::len(&axes[1]) == Some(8) && Axis::len(&axes[0]) == None,
+    );
+    let empty: [Axis; 1] = [Axis { min: Some(1), max: Some(0) }];
+    let anchors: Vec<BigInt> = vec_new();
+    let mut none = Sampler::new(&empty, &anchors, 8, 1)?;
+    let row = none.row();
+    r.expect("an axis without values has no samples", is_failed(&row));
+    Ok(())
+}
+
+fn is_failed(row: &Result<Vec<BigInt>, Failure>) -> bool {
+    match row {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}

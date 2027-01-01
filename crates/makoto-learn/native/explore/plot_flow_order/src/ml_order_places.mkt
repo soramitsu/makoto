@@ -1,0 +1,78 @@
+use ml_order_links::real;
+use ml_real::{max, min};
+use ml_vec::push;
+
+/// Things that stand together: their mean, their weight and how many they are.
+#[derive(Copy)]
+struct Block {
+    mean: f64,
+    weight: f64,
+    count: usize,
+}
+
+const NONE: Block = Block { mean: 0.0, weight: 0.0, count: 0 };
+
+fn block(all: &[Block], i: usize) -> Block {
+    if i < all.len() { all[i] } else { NONE }
+}
+
+fn put(all: &mut [Block], i: usize, b: Block) {
+    if i < all.len() {
+        all[i] = b;
+    }
+}
+
+pub fn settled(wanted: &[f64], weights: &[f64], gaps: &[f64], low: f64, high: f64) -> Result<
+    Vec<f64>,
+    Error,
+> {
+    let n = wanted.len();
+    // Without the gaps before each thing the places only have to rise.
+    let mut before: Vec<f64> = vec_new();
+    let mut sum: f64 = 0.0;
+    for i in 0..n {
+        if i > 0 {
+            sum += real(&gaps, i - 1);
+        }
+        push(&mut before, sum)?;
+    }
+    let mut blocks: Vec<Block> = vec_new();
+    let mut used: usize = 0;
+    for i in 0..n {
+        let w = if i < weights.len() { weights[i] } else { 1.0 };
+        let mut b = Block { mean: wanted[i] - real(&before, i), weight: w, count: 1 };
+        for step in 0..n {
+            if used == 0 {
+                break;
+            }
+            let a = block(&blocks, used -% 1);
+            if a.mean < b.mean {
+                break;
+            }
+            let all = a.weight + b.weight;
+            b = Block {
+                mean: a.mean + b.weight / all * (b.mean - a.mean),
+                weight: all,
+                count: a.count +% b.count,
+            };
+            used = used -% 1;
+        }
+        if used < blocks.len() {
+            put(&mut blocks, used, b);
+        } else {
+            push(&mut blocks, b)?;
+        }
+        used = used +% 1;
+    }
+    let last = max(high - sum, low);
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..used {
+        let b = block(&blocks, k);
+        let x = max(min(b.mean, last), low);
+        for j in 0..b.count {
+            let i = out.len();
+            push(&mut out, x + real(&before, i))?;
+        }
+    }
+    Ok(out)
+}

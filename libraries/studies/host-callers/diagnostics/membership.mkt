@@ -1,0 +1,73 @@
+// Check bounded membership in the authenticated account prefix.
+// packages: iroha_data_model
+// public: certified_outputs::selected
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::take;
+
+// Look at whole keys only, from the first slot.
+fn expected(keys: &[u8], accounts: usize, key: &[u8]) -> bool {
+    if accounts > 128 || accounts > keys.len() / 32 { return false; }
+    let mut found = false;
+    for slot in 0usize..accounts {
+        if equal(&keys[32 * slot..32 * slot + 32], &key) { found = true; }
+    }
+    found
+}
+
+fn check(calls: &mut Calls, keys: &[u8], accounts: usize, key: [u8; 32]) {
+    let answer = certified_outputs::selected(&keys, accounts, key);
+    let want = expected(&keys, accounts, &key);
+    probe::record(&mut calls, answer == want);
+}
+
+fn join(out: &mut Writer, first: &[u8], times: usize, last: &[u8]) -> Vec<u8> uses alloc {
+    for i in 0usize..times { put(&mut out, &first); }
+    put(&mut out, &last);
+    let done = take(&mut out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut calls = probe::calls();
+    let mut out = writer();
+    let mut key = [0u8; 32];
+    for i in 0usize..32 { key[i] = ((i * 7 + 11) % 256) as u8; }
+    check(&mut calls, b"", 0, key);
+    check(&mut calls, b"", usize::MAX, key);
+    check(&mut calls, &key, 1, key);
+    let repeated = join(&mut out, &key, 129, b"");
+    if repeated.len() != 4128 { return 1; }
+    check(&mut calls, &repeated, 128, key);
+    check(&mut calls, &repeated, 129, key);
+    check(&mut calls, &repeated[0..4095], 128, key);
+    // Require the full scan, then put the only matching key in the last slot.
+    let mut other = key;
+    other[31] = other[31] ^ 1;
+    let missing = join(&mut out, &other, 128, b"");
+    let full = join(&mut out, &other, 127, &key);
+    if missing.len() != 4096 || full.len() != 4096 { return 1; }
+    check(&mut calls, &missing, 128, key);
+    check(&mut calls, &full, 127, key);
+    check(&mut calls, &full, 128, key);
+    for n in 0usize..32 {
+        let mut changed = key;
+        changed[n] = changed[n] ^ 1;
+        check(&mut calls, &changed, 1, key);
+        let keys = join(&mut out, &changed, 2, &key);
+        if keys.len() != 96 { return 1; }
+        check(&mut calls, &keys, 2, key);
+        check(&mut calls, &keys, 3, key);
+        check(&mut calls, &keys[0..95], 3, key);
+        check(&mut calls, &keys[1..96], 2, key);
+    }
+    if probe::report(&calls, b"certified_outputs::selected") { 0 } else { 1 }
+}

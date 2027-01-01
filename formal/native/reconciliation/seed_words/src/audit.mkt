@@ -20,12 +20,28 @@ use std::json_text::indented;
 use std::json_value::string;
 use std::json_value::unsigned;
 
+// These pins cover every byte of the archived and self-hosted reports.
+// Their only differences are the interpreter source digests. No field
+// is removed or rewritten when checking a supplied report.
+fn generation(raw: &[u8]) -> u8 {
+    let sum = hex(&raw);
+    if equal(&sum,b"b1e54b103c75bb0666c46e4262fe2397e8f8a2ee7f00493ffa60c7635eeda022") { return 1; }
+    if equal(&sum,b"2f698306b4f0670162179be867c4a7628f21af696e5e8df8fd49ec6ff9a44323") { return 2; }
+    0
+}
+
+pub fn reproduces(prior: &[u8], replayed: &[u8]) -> bool {
+    if prior.len() != 2835 || replayed.len() != prior.len() { return false; }
+    let first = generation(&prior);
+    if first == 0 { return false; }
+    if equal(&prior,&replayed) { return true; }
+    first == 1 && generation(&replayed) == 2
+}
 
 fn pinned(doc: &[u8]) -> Option<bool> uses alloc {
     let text = indented(&doc,2)?;
     let raw = concat(&text,b"\n")?;
-    let sum = hex(&raw);
-    Some(equal(&sum,b"b1e54b103c75bb0666c46e4262fe2397e8f8a2ee7f00493ffa60c7635eeda022"))
+    Some(generation(&raw) != 0)
 }
 
 fn increment(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
@@ -74,7 +90,8 @@ fn rejected(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
         let m = member(&doc,pos)?;
         let key = string(&doc,m.key)?;
         let candidate = altered(&doc,&key,m.value)?;
-        if pinned(&candidate)? { return None; }
+        let accepted = pinned(&candidate)?;
+        if accepted { return None; }
         if i > 0 { put(&mut out,b","); }
         put_json(&mut out,&doc,m.key)?;
         pos = m.next;
@@ -86,7 +103,8 @@ fn rejected(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
 pub fn validate(data: &[u8], controls: bool) -> Option<Vec<u8>> {
     if data.len() == 0 { return None; }
     let doc = sorted_ascii(&data)?;
-    if !pinned(&doc)? {
+    let accepted = pinned(&doc)?;
+    if !accepted {
         eprint_bytes(b"changed generator report\n");
         return None;
     }

@@ -1,0 +1,87 @@
+use learn_extrema_types::score;
+use learn_failure::{cloned, hushed, put, refuse};
+
+fn answer(t: &mut Tape, time: usize) -> Result<u16, Failure>
+    uses alloc
+{
+    put(&mut t.times, time)?;
+    if t.times.len() > t.good {
+        return match t.fault {
+            Some(c) => Ok(c),
+            None => Err(refuse(Error::Domain, "offline")),
+        };
+    }
+    Ok(if time < t.row.len() { t.row[time] } else { t.rest })
+}
+
+impl Reader for Tape {
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+    {
+        let got = answer(&mut self, time);
+        match got {
+            Ok(c) => Ok(c),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+pub fn tape(row: &[u16]) -> Result<Tape, Failure> {
+    let copy = cloned(&row)?;
+    Ok(Tape { row: copy, rest: 0, times: vec_new(), good: usize::MAX, fault: None })
+}
+
+pub fn flat(count: u16) -> Tape {
+    Tape { row: vec_new(), rest: count, times: vec_new(), good: usize::MAX, fault: None }
+}
+
+fn known(times: &[usize], n: usize) -> bool {
+    if n < times.len() {
+        for i in 0..n {
+            if times[i] == times[n] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn distinct(times: &[usize]) -> bool {
+    for n in 0..times.len() {
+        if known(&times, n) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn first(a: &[usize], b: &[usize], n: usize) -> bool {
+    if a.len() != n || n > b.len() {
+        return false;
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn winner(direction: Direction, row: &[u16], times: &[usize]) -> Observation {
+    if times.len() == 0 {
+        return Observation { time: usize::MAX, count: 0 };
+    }
+    let mut best = Observation { time: usize::MAX, count: 0 };
+    let mut top: u16 = 0;
+    for i in 0..times.len() {
+        if times[i] < row.len() {
+            let c: u16 = row[times[i]];
+            let s: u16 = if c <= 256 { score(direction, c) } else { 0 };
+            if best.time == usize::MAX || s > top {
+                best = Observation { time: times[i], count: c };
+                top = s;
+            }
+        }
+    }
+    best
+}

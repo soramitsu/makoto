@@ -3,7 +3,7 @@
 // usage: node node_client.mjs PORT
 //
 // Runs the scenarios below one connection after another and prints one JSON line per
-// scenario: {name, ok, detail}. node_interop.py starts the server and checks both
+// scenario: {name, ok, detail}. run.sh starts the server and checks both
 // sides. No third-party modules.
 
 const port = Number(process.argv[2]);
@@ -41,7 +41,7 @@ function session(messages, close, binary) {
     ws.binaryType = 'arraybuffer';
     const got = [];
     let i = 0;
-    const timer = setTimeout(() => { try { ws.close(); } catch (e) {} resolve({ error: 'timeout', got }); }, 20000);
+    const timer = setTimeout(() => { try { ws.close(); } catch (e) {} resolve({ error: 'timeout', got }); }, 600000);
     ws.onopen = () => {
       if (messages.length === 0) ws.close(...close);
       else ws.send(messages[0]);

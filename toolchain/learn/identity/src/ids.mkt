@@ -1,0 +1,83 @@
+// Number declarations at the first executable reference. Repeated calls
+// and recursive edges reuse their slot, without visiting a body twice.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::is_value;
+
+pub struct Table {
+    pub offsets: Vec<usize>,
+    pub used: usize,
+    pub order: Vec<usize>,
+    index: Vec<usize>,
+}
+
+pub struct Graph {
+    pub functions: Table,
+    pub types: Table,
+    pub constants: Table,
+    pub straight: bool,
+}
+
+pub fn table(d: &[u8], p: usize) -> Option<Table> uses alloc {
+    let offsets = std::json_value::array_offsets(&d,p)?;
+    let mut index: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut index,offsets.len()) { return None; }
+    for i in 0usize..offsets.len() { vec_push(&mut index,usize::MAX); }
+    let t = Table { offsets: offsets, index: index, used: 0, order: vec_new() };
+    Some(t)
+}
+
+// Reuse the document offsets when reviewing several independent roots.
+pub fn reset(t: &mut Table) uses alloc {
+    for i in 0usize..t.index.len() { t.index[i] = usize::MAX; }
+    t.used = 0;
+}
+
+pub fn intern(t: &mut Table, id: usize) -> Option<usize> uses alloc {
+    if id >= t.index.len() { return None; }
+    if t.index[id] == usize::MAX {
+        t.index[id] = t.used;
+        if t.used == t.order.len() {
+            if !vec_try_reserve(&mut t.order,1) { return None; }
+            vec_push(&mut t.order,t.offsets[id]);
+        } else { t.order[t.used] = t.offsets[id]; }
+        t.used += 1;
+    }
+    Some(t.index[id])
+}
+
+pub fn index(d: &[u8], p: usize) -> Option<usize> {
+    let n = std::json_value::unsigned(&d,p)?;
+    if n > 4294967295 { return None; }
+    Some(n as usize)
+}
+
+pub fn link(d: &[u8], p: usize, t: &mut Table, out: &mut Writer) -> Option<()> uses alloc {
+    let prior = index(&d,p)?;
+    let new_id = intern(&mut t,prior)?;
+    number(&mut out,new_id as u64);
+    Some(())
+}
+
+pub fn optional_bool(d: &[u8], p: usize) -> Option<bool> {
+    if p == d.len() { return Some(false); }
+    std::json_value::boolean(&d,p)
+}
+
+pub fn comma(out: &mut Writer, n: usize) uses alloc {
+    if n > 0 { put(&mut out,b","); }
+}
+
+pub fn word(d: &[u8], p: usize) -> bool {
+    is_value(&d,p,b"\"U8\"") || is_value(&d,p,b"\"U16\"") || is_value(&d,p,b"\"U32\"")
+        || is_value(&d,p,b"\"U64\"") || is_value(&d,p,b"\"U128\"") || is_value(&d,p,b"\"Usize\"")
+        || is_value(&d,p,b"\"I8\"") || is_value(&d,p,b"\"I16\"") || is_value(&d,p,b"\"I32\"")
+        || is_value(&d,p,b"\"I64\"") || is_value(&d,p,b"\"I128\"")
+}
+
+// Keep the statement and literal span fields in the schema, but erase
+// all source coordinates. The dummy file ID is u32::MAX in Core.
+pub fn span(out: &mut Writer) uses alloc {
+    put(&mut out,b"\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}");
+}

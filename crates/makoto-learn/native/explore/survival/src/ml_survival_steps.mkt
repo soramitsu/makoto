@@ -1,0 +1,165 @@
+use ml_real::{LARGEST, is_finite};
+use ml_stats_order::order;
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::pair_add;
+use ml_survival_sample::{check, entry, weight};
+use ml_vec::{filled, push};
+
+/// The rows among `places` with a positive weight, in the same order.
+fn weighty(s: &Sample, places: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..places.len() {
+        if weight(&s, places[k]) > 0.0 {
+            push(&mut out, places[k])?;
+        }
+    }
+    Ok(out)
+}
+
+fn time(s: &Sample, i: usize) -> f64 {
+    if i < s.times.len() { s.times[i] } else { 0.0 }
+}
+
+fn is_seen(s: &Sample, i: usize) -> bool {
+    if i < s.seen.len() { s.seen[i] } else { false }
+}
+
+/// Divide the rows where the time changes.
+fn divided(s: &Sample, rows: &[usize]) -> Result<Vec<Step>, Error>
+    uses alloc
+{
+    let mut out: Vec<Step> = vec_new();
+    let mut first: usize = 0;
+    for k in 0..rows.len()
+        invariant first <= k
+    {
+        let t = time(&s, rows[k]);
+        if k + 1 == rows.len() || time(&s, rows[k + 1]) != t {
+            let step = Step {
+                time: t,
+                risk: ZERO,
+                events: ZERO,
+                cut: ZERO,
+                staying: ZERO,
+                first: first,
+                end: k + 1,
+            };
+            push(&mut out, step)?;
+            first = k + 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The weights that end at one step, and how many of them are cut off.
+#[derive(Copy)]
+struct Ending {
+    events: Pair,
+    cut: Pair,
+    stayed: usize,
+}
+
+fn ending(s: &Sample, rows: &[usize]) -> Ending {
+    let mut e = Ending { events: ZERO, cut: ZERO, stayed: 0 };
+    for k in 0..rows.len() {
+        let w = plain(weight(&s, rows[k]));
+        if is_seen(&s, rows[k]) {
+            e.events = pair_add(e.events, w);
+        } else {
+            e.cut = pair_add(e.cut, w);
+            e.stayed = e.stayed +% 1;
+        }
+    }
+    e
+}
+
+/// Those who have not entered, seen from the end.
+#[derive(Copy)]
+struct Absent {
+    left: usize,
+    weight: Pair,
+}
+
+/// Add the rows that enter at `t` or later.
+fn absent(s: &Sample, arrivals: &[usize], a: Absent, t: f64) -> Absent {
+    let mut r = a;
+    for _k in 0..arrivals.len() {
+        if r.left == 0 || r.left > arrivals.len() {
+            break;
+        }
+        let i = arrivals[r.left - 1];
+        if !(entry(&s, i) >= t) {
+            break;
+        }
+        r.weight = pair_add(r.weight, plain(weight(&s, i)));
+        r.left = r.left - 1;
+    }
+    r
+}
+
+fn ending_of(s: &Sample, rows: &[usize], x: Step) -> Ending {
+    if x.first <= x.end && x.end <= rows.len() {
+        return ending(&s, &rows[x.first..x.end]);
+    }
+    Ending { events: ZERO, cut: ZERO, stayed: 0 }
+}
+
+/// Fill the sums from the last step to the first.
+fn fill(s: &Sample, rows: &[usize], arrivals: &[usize], steps: &mut [Step])
+    ensures steps.len() == old(steps).len()
+{
+    let n = steps.len();
+    // All that end after the step, and how many.
+    let mut later = ZERO;
+    let mut people: usize = 0;
+    let mut gone = Absent { left: arrivals.len(), weight: ZERO };
+    for k in 0..n {
+        let i = n - 1 - k;
+        let mut x = steps[i];
+        let e = ending_of(&s, &rows, x);
+        gone = absent(&s, &arrivals, gone, x.time);
+        let stay = pair_add(later, e.cut);
+        let count = people +% e.stayed;
+        let all = pair_add(stay, e.events);
+        x.events = e.events;
+        x.cut = e.cut;
+        // Those who have not entered are among the people counted.
+        let outside = arrivals.len() -% gone.left;
+        x.staying = if count == outside { ZERO } else { difference(stay, gone.weight) };
+        x.risk = if count == outside { e.events } else { difference(all, gone.weight) };
+        steps[i] = x;
+        later = all;
+        people = people +% (x.end -% x.first);
+    }
+}
+
+/// The entries as finite numbers, which can be sorted.
+fn entries(s: &Sample, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        let e = entry(&s, i);
+        out[i] = if is_finite(e) { e } else { -LARGEST };
+    }
+}
+
+fn arriving(s: &Sample) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut e = filled(s.entries.len(), 0.0)?;
+    entries(&s, &mut e);
+    let places = order(&e)?;
+    weighty(&s, &places)
+}
+
+pub fn steps(s: &Sample) -> Result<Steps, Error> {
+    check(&s)?;
+    let places = order(&s.times)?;
+    let rows = weighty(&s, &places)?;
+    let arrivals = arriving(&s)?;
+    let mut out = divided(&s, &rows)?;
+    fill(&s, &rows, &arrivals, &mut out);
+    Ok(Steps { steps: out, rows: rows, arrivals: arrivals })
+}

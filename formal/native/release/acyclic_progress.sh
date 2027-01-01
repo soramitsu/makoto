@@ -77,7 +77,7 @@ if [[ $mode != writers ]]; then
         claims=${MAKOTO_SLOT_CLAIMS:-$(literal_build release/slot_claims)}
         "$ranks" --plan "$work" >"$work/plan"
         # The independent Core interpreter only supplies path terms.
-        "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-scalars progress \
+        MAKOTO_IMAGE_READER=$reader sh "$native/core_observe.sh" scalars progress \
             "$work/image" "$work/core" "$work/plan" "$work"
         mv "$work/$(jq -er '.[0][1]' "$work/plan")" "$work/trace"
         "$ranks" --trace "$work" >"$work/prefix-trace"

@@ -1,0 +1,120 @@
+use ml_error::Error;
+use ml_stats::{Present, PresentValues};
+
+/// Quantiles by the nine definitions of Hyndman and Fan, "Sample Quantiles in Statistical
+/// Packages", The American Statistician 50 (1996).
+///
+/// Let `x_1 <= .. <= x_n` be the sorted data, `x_0 = x_1` and `x_(n+1) = x_n`. Every definition
+/// has a position `h`. With `j` for its whole part and `g = h - j` the quantile is
+/// `(1 - w) x_j + w x_(j+1)`. The first three definitions choose `w` from `g`, and the others use
+/// `w = g`.
+///
+/// A probability is seldom the exact decimal that somebody wrote, and `10 * 0.1` in exact
+/// arithmetic is just above 1. The first three definitions, which jump at whole numbers, take
+/// `h` as whole when it is within `2^-50 n p` of a whole number. The others are continuous and
+/// use the exact value of the binary64 number `p`.
+///
+/// The interpolation is computed with twice the precision and rounded once.
+///
+/// Three forms serve three needs. `quantile(xs, ..)` copies the data. `quantile_in_place`
+/// reorders the caller's numbers and allocates nothing, or for several quantiles only the list
+/// of their ranks. `quantile_of_sorted` reads two elements of sorted data. Each uses selection,
+/// not a sort. An unsuitable `p` (outside 0 to 1, or a NaN) is `Error::Domain`.
+#[derive(Copy)]
+pub enum Method {
+    /// Type 1, `h = n p`: `w = 0` if `g = 0`, and else 1. The inverse of the empirical
+    /// distribution function.
+    Inverse,
+    /// Type 2, `h = n p`: `w = 1/2` if `g = 0`, and else 1. Averages at the jumps.
+    Averaged,
+    /// Type 3, `h = n p - 1/2`: `w = 0` if `g = 0` and `j` is even, and else 1. The nearest
+    /// observation.
+    Nearest,
+    /// Type 4, `h = n p`. Interpolates the empirical distribution function.
+    Interpolated,
+    /// Type 5, `h = n p + 1/2`, by Hazen.
+    Hazen,
+    /// Type 6, `h = (n + 1) p`, by Weibull and Gumbel.
+    Weibull,
+    /// Type 7, `h = (n - 1) p + 1`, the default in S, R and numpy.
+    Linear,
+    /// Type 8, `h = (n + 1/3) p + 1/3`. About median-unbiased for every distribution, and the
+    /// one that Hyndman and Fan recommend.
+    MedianUnbiased,
+    /// Type 9, `h = (n + 1/4) p + 3/8`. About unbiased for the normal distribution.
+    NormalUnbiased,
+}
+
+/// The definition with a number from 1 to 9.
+pub fn method_number(number: usize) -> Option<Method>
+    ensures match result {
+        Some(_) => 1 <= number && number <= 9,
+        None => number == 0 || number > 9,
+    };
+
+example method_number(7) == Some(Method::Linear);
+example method_number(10) != Some(Method::Linear);
+
+pub fn quantile(xs: &[f64], p: f64, method: Method) -> Result<f64, Error>
+    uses alloc;
+
+pub fn quantile_present(xs: &[f64], p: f64, method: Method) -> Result<Present, Error>
+    uses alloc;
+
+/// The quantile of finite data that may be put in another order. A few passes and no
+/// allocation.
+pub fn quantile_in_place(xs: &mut [f64], p: f64, method: Method) -> Result<f64, Error>
+    ensures xs.len() == old(xs).len();
+
+/// The quantile of data in increasing order. That they are is not checked.
+pub fn quantile_of_sorted(xs: &[f64], p: f64, method: Method) -> Result<f64, Error>;
+
+/// One quantile for each element of `ps`, which may come in any order.
+pub fn quantiles(xs: &[f64], ps: &[f64], method: Method) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == ps.len(),
+        Err(_) => true,
+    };
+
+pub fn quantiles_present(xs: &[f64], ps: &[f64], method: Method) -> Result<PresentValues, Error>
+    uses alloc;
+
+pub fn quantiles_in_place(xs: &mut [f64], ps: &[f64], method: Method) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures xs.len() == old(xs).len()
+    ensures match result {
+        Ok(v) => v.len() == ps.len(),
+        Err(_) => true,
+    };
+
+pub fn quantiles_of_sorted(xs: &[f64], ps: &[f64], method: Method) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == ps.len(),
+        Err(_) => true,
+    };
+
+/// The middle value, or the mean of the two middle values, rounded once.
+pub fn median(xs: &[f64]) -> Result<f64, Error>
+    uses alloc;
+
+pub fn median_present(xs: &[f64]) -> Result<Present, Error>
+    uses alloc;
+
+pub fn median_in_place(xs: &mut [f64]) -> Result<f64, Error>
+    ensures xs.len() == old(xs).len();
+
+/// The quantile for 3/4 less the quantile for 1/4, by one definition. The exact difference is
+/// rounded once, so this can differ in the last bits from the difference of two results.
+pub fn interquartile_range(xs: &[f64], method: Method) -> Result<f64, Error>
+    uses alloc;
+
+pub fn interquartile_range_present(xs: &[f64], method: Method) -> Result<Present, Error>
+    uses alloc;
+
+/// `n p` as a whole number, rounded down, where a product within `2^-50 n p` of a whole number
+/// counts as that number. The number of values that a proportion `p` of them means. At most `n`
+/// for `p` up to 1.
+pub fn portion(n: usize, p: f64) -> usize
+    ensures result <= n;

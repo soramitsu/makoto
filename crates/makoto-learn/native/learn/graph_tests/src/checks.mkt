@@ -1,0 +1,578 @@
+use learn_case_text::bytes;
+use learn_failure::{cloned, made, put};
+use learn_graph::{Graph, Network};
+use learn_graph_fit::fit;
+use learn_graph_layer::{Layer, MAX_HOPS};
+use learn_graph_seeds::seeds;
+use learn_graph_walk::Neighborhood;
+use learn_sample::{Bounds, Linear};
+
+const BYTE: Bounds = Bounds { min: 0, max: 255 };
+const PASS: Layer = Layer { own: 0, incoming: 1, bias: 0 };
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    distant_inputs_with_no_early_signal_are_learned_at_the_first_possible_hop(&mut r)?;
+    cycles_self_loops_and_parallel_edges_use_the_previous_state(&mut r)?;
+    a_signed_readout_uses_the_input_and_both_hidden_states(&mut r)?;
+    malformed_graphs_and_readouts_fail_without_panicking(&mut r)?;
+    learns_hidden_weights_and_refines_a_threshold_between_grid_points(&mut r)?;
+    projected_neighborhood_matches_full_scatter_at_every_prefix(&mut r)?;
+    deeper_propagation_seeds_have_linear_size_and_preserve_early_paths(&mut r)?;
+    documentation_example(&mut r)
+}
+
+fn with_nodes(nodes: &[u8], edges: &[[usize; 2]], root: usize) -> Result<Graph, Failure>
+    uses alloc
+{
+    let values = cloned(&nodes)?;
+    let mut links: Vec<[usize; 2]> = vec_new();
+    for i in 0..edges.len() {
+        put(&mut links, edges[i])?;
+    }
+    Ok(Graph { nodes: values, edges: links, root: root })
+}
+
+/// A graph whose vertices have the values of a text.
+fn graph(nodes: &[u8], edges: &[[usize; 2]], root: usize) -> Result<Graph, Failure>
+    uses alloc
+{
+    let rows = bytes(&nodes)?;
+    if rows.len() > 0 {
+        return with_nodes(&rows[0], &edges, root);
+    }
+    let none: Vec<u8> = vec_new();
+    with_nodes(&none, &edges, root)
+}
+
+fn last_state(layers: &[Layer]) -> Result<Network, Failure>
+    uses alloc
+{
+    let mut weights: Vec<i64> = vec_new();
+    let mut steps: Vec<Layer> = vec_new();
+    for i in 0..layers.len() {
+        put(&mut weights, 0i64)?;
+        put(&mut steps, layers[i])?;
+    }
+    put(&mut weights, 1i64)?;
+    Ok(Network { layers: steps, readout: Linear { bias: 0, weights: weights }, divisor: 1 })
+}
+
+fn passes(depth: usize) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    made(depth, PASS)
+}
+
+fn gives(net: &Network, g: &Graph, output: Bounds, y: i64) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g, output)? {
+        Some(v) => Ok(v == y),
+        None => Ok(false),
+    }
+}
+
+fn refuses(net: &Network, g: &Graph) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g, BYTE)? {
+        Some(_) => Ok(false),
+        None => Ok(true),
+    }
+}
+
+/// `n` edges from vertex 0 to itself.
+fn loops(n: usize) -> Result<Vec<[usize; 2]>, Failure>
+    uses alloc
+{
+    let mut out: Vec<[usize; 2]> = vec_new();
+    for i in 0..n {
+        put(&mut out, [0, 0])?;
+    }
+    Ok(out)
+}
+
+/// Edges from each vertex `1..=n` to the one before it.
+fn backwards(n: usize) -> Result<Vec<[usize; 2]>, Failure>
+    uses alloc
+{
+    let mut out: Vec<[usize; 2]> = vec_new();
+    for i in 0..n {
+        put(&mut out, [i +% 1, i])?;
+    }
+    Ok(out)
+}
+
+fn distant(r: &mut Report, distance: usize, edges: &[[usize; 2]]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let values: [i64; 5] = [0, 13, 51, 143, 255];
+    let mut graphs: Vec<Graph> = vec_new();
+    for i in 0..5usize {
+        let mut nodes = made(MAX_HOPS + 1, 0u8)?;
+        if distance < nodes.len() {
+            nodes[distance] = values[i] as% u8;
+        }
+        put(&mut graphs, with_nodes(&nodes, &edges, 0)?)?;
+    }
+    let models = fit(&graphs, &values, BYTE, MAX_HOPS)?;
+    r.expect("one depth", models.len() == 1);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    let v1 = passes(distance)?;
+    let wanted = last_state(&v1)?;
+    r.expect("the first possible hop", models[0].same(&wanted));
+    // Unseen nonzero nodes on each side of the chosen hop.
+    let unseen: [u8; 9] = [42, 17, 24, 33, 50, 11, 9, 2, 13];
+    let y: i64 = if distance < 9 { unseen[distance] as i64 } else { -1 };
+    let new = with_nodes(&unseen, &edges, 0)?;
+    r.expect("an unseen line", gives(&models[0], &new, BYTE, y)?);
+    Ok(())
+}
+
+fn distant_inputs_with_no_early_signal_are_learned_at_the_first_possible_hop(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Earlier hops cannot distinguish these rows even with learned biases.
+    let edges = backwards(MAX_HOPS)?;
+    for distance in 1..MAX_HOPS + 1 {
+        distant(&mut r, distance, &edges)?;
+    }
+    Ok(())
+}
+
+fn cycles_self_loops_and_parallel_edges_use_the_previous_state(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let first: [[usize; 2]; 5] = [[0, 1], [0, 1], [1, 1], [1, 2], [2, 0]];
+    let g = graph("2 3 5", &first, 0)?;
+    // States advance to [5,7,3], [3,17,7] and [7,23,17].
+    let second: [[usize; 2]; 5] = [[0, 1], [2, 0], [2, 2], [1, 2], [1, 2]];
+    let swapped = graph("5 2 3", &second, 1)?;
+    let wanted: [i64; 3] = [5, 3, 7];
+    for hops in 0..3usize {
+        let v1 = passes(hops + 1)?;
+        let model = last_state(&v1)?;
+        r.expect("a cycle", gives(&model, &g, BYTE, wanted[hops])?);
+        r.expect("a renamed cycle", gives(&model, &swapped, BYTE, wanted[hops])?);
+    }
+    let v2 = loops(4096)?;
+    let full = graph("255", &v2, 0)?;
+    let up: [Layer; 1] = [Layer { own: 2, incoming: 2, bias: 255 }];
+    let v3 = last_state(&up)?;
+    r.expect("a large sum", gives(&v3, &full, BYTE, 255)?);
+    let down: [Layer; 1] = [Layer { own: 2, incoming: -2, bias: 255 }];
+    let v4 = last_state(&down)?;
+    r.expect("a large negative sum", gives(&v4, &full, BYTE, 0)?);
+    Ok(())
+}
+
+fn a_signed_readout_uses_the_input_and_both_hidden_states(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let edges: [[usize; 2]; 2] = [[1, 0], [2, 1]];
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for x in 0..16u8 {
+        let a: i64 = x as i64;
+        let b: i64 = a *% a;
+        let c: i64 = (255 / (x + 1)) as i64;
+        let nodes: [u8; 3] = [x, b as% u8, c as% u8];
+        put(&mut graphs, with_nodes(&nodes, &edges, 0)?)?;
+        put(&mut labels, 4 +% 2 *% a -% b +% 3 *% c)?;
+    }
+    let bounds = Bounds { min: -32768, max: 32767 };
+    let models = fit(&graphs, &labels, bounds, 2)?;
+    r.expect("a depth for the signed readout", models.len() > 0);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    let two = passes(2)?;
+    let weights: [i64; 3] = [2, -1, 3];
+    let wanted = Network {
+        layers: two,
+        readout: Linear { bias: 4, weights: cloned(&weights)? },
+        divisor: 1,
+    };
+    let last: usize = models.len() - 1;
+    r.expect("the signed readout", models[last].same(&wanted));
+    let new = graph("10 202 3", &edges, 0)?;
+    r.expect("an unseen graph", gives(&wanted, &new, bounds, -169)?);
+    let row: [i64; 3] = [10, 202, 3];
+    let mut alone = false;
+    match wanted.readout_model()? {
+        Some(m) => {
+            match m.predict(&row, bounds)? {
+                Some(y) => {
+                    alone = y == -169;
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    r.expect("the readout alone", alone);
+    Ok(())
+}
+
+/// Whether the fit of one graph is refused.
+fn unfit(g: Graph, labels: &[i64], depth: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, g)?;
+    match fit(&graphs, &labels, BYTE, depth) {
+        Ok(_) => Ok(false),
+        Err(_) => Ok(true),
+    }
+}
+
+fn bad_graph(r: &mut Report, g: Graph) -> Result<(), Failure>
+    uses io, alloc
+{
+    let one: [Layer; 1] = [PASS];
+    let v1 = last_state(&one)?;
+    r.expect("a malformed graph", refuses(&v1, &g)?);
+    let zero: [i64; 1] = [0];
+    r.expect("a fit of a malformed graph", unfit(g, &zero, 2)?);
+    Ok(())
+}
+
+fn bad_layer(r: &mut Report, g: &Graph, l: Layer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let one: [Layer; 1] = [l];
+    let v1 = last_state(&one)?;
+    r.expect("a malformed layer", refuses(&v1, &g)?);
+    Ok(())
+}
+
+fn malformed_graphs_and_readouts_fail_without_panicking(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<[usize; 2]> = vec_new();
+    let out: [[usize; 2]; 1] = [[0, 1]];
+    let into: [[usize; 2]; 1] = [[1, 0]];
+    let v1 = made(0, 0u8)?;
+    bad_graph(&mut r, with_nodes(&v1, &none, 0)?)?;
+    bad_graph(&mut r, graph("1", &none, 1)?)?;
+    bad_graph(&mut r, graph("1", &out, 0)?)?;
+    bad_graph(&mut r, graph("1", &into, 0)?)?;
+    let v2 = made(4097, 0u8)?;
+    bad_graph(&mut r, with_nodes(&v2, &none, 0)?)?;
+    let v3 = loops(4097)?;
+    bad_graph(&mut r, graph("2", &v3, 0)?)?;
+    let no_labels: Vec<i64> = vec_new();
+    let large: [i64; 1] = [256];
+    let zero: [i64; 1] = [0];
+    r.expect("no labels", unfit(graph("8", &none, 0)?, &no_labels, 1)?);
+    r.expect("a label out of its range", unfit(graph("8", &none, 0)?, &large, 2)?);
+    r.expect("no hops", unfit(graph("8", &none, 0)?, &zero, 0)?);
+    r.expect("nine hops", unfit(graph("8", &none, 0)?, &zero, MAX_HOPS + 1)?);
+    let g = graph("8", &none, 0)?;
+    let v4 = passes(0)?;
+    let v5 = last_state(&v4)?;
+    r.expect("no layers", refuses(&v5, &g)?);
+    let v6 = passes(MAX_HOPS + 1)?;
+    let v7 = last_state(&v6)?;
+    r.expect("nine layers", refuses(&v7, &g)?);
+    bad_layer(&mut r, &g, Layer { own: 0, incoming: -2147483648, bias: 0 })?;
+    bad_layer(&mut r, &g, Layer { own: 3, incoming: 1, bias: 0 })?;
+    bad_layer(&mut r, &g, Layer { own: 0, incoming: 1, bias: 256 })?;
+    let v8 = passes(1)?;
+    let mut model = last_state(&v8)?;
+    model.divisor = 0;
+    r.expect("a divisor of zero", refuses(&model, &g)?);
+    model.divisor = 1;
+    model.readout = Linear { bias: 0, weights: made(1, 1i64)? };
+    r.expect("a short readout", refuses(&model, &g)?);
+    let heavy: [i64; 2] = [9223372036854775807, 1];
+    model.readout = Linear { bias: 0, weights: cloned(&heavy)? };
+    r.expect("a readout that overflows", refuses(&model, &g)?);
+    Ok(())
+}
+
+/// The next number of a xorshift generator, below `n`.
+fn draw(seed: &mut u64, n: usize) -> usize {
+    seed = seed ^ (seed <<% 13);
+    seed = seed ^ (seed >> 7);
+    seed = seed ^ (seed <<% 17);
+    let v: usize = seed as% usize;
+    if n == 0 { 0 } else { v % n }
+}
+
+fn random(seed: &mut u64) -> Result<Graph, Failure>
+    uses alloc
+{
+    let more = draw(&mut seed, 7);
+    let n: usize = 3 +% more;
+    let mut nodes: Vec<u8> = vec_new();
+    for i in 0..n {
+        let x = draw(&mut seed, 192);
+        put(&mut nodes, x as% u8)?;
+    }
+    let extra = draw(&mut seed, n);
+    let mut edges: Vec<[usize; 2]> = vec_new();
+    for i in 0..n +% extra {
+        let from = draw(&mut seed, n);
+        let to = draw(&mut seed, n);
+        put(&mut edges, [from, to])?;
+    }
+    let root = draw(&mut seed, n);
+    Ok(Graph { nodes: nodes, edges: edges, root: root })
+}
+
+/// What vertex `i` receives in one round, less 37 and with its own value.
+fn message(g: &Graph, i: usize) -> i64 {
+    let mut sum: i64 = -37;
+    if i < g.nodes.len() {
+        sum = g.nodes[i] as i64 -% 37;
+    }
+    for k in 0..g.edges.len() {
+        let j: usize = g.edges[k][0];
+        if g.edges[k][1] == i && j < g.nodes.len() {
+            sum = sum +% g.nodes[j] as i64;
+        }
+    }
+    sum
+}
+
+// An independent nested scan. A neighbor sends only its excess over
+// 37, after adding its own incoming messages to its initial reading.
+fn teacher(g: &Graph) -> i64 {
+    let mut score: i64 = 0;
+    for k in 0..g.edges.len() {
+        if g.edges[k][1] == g.root {
+            let m = message(&g, g.edges[k][0]);
+            score = score +% if m > 0 { m } else { 0 };
+        }
+    }
+    if score < 255 { score } else { 255 }
+}
+
+fn learns_hidden_weights_and_refines_a_threshold_between_grid_points(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut seed: u64 = 17;
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..96u32 {
+        let g = random(&mut seed)?;
+        put(&mut labels, teacher(&g))?;
+        put(&mut graphs, g)?;
+    }
+    let models = fit(&graphs, &labels, BYTE, 3)?;
+    r.expect("a depth for the threshold", models.len() > 0);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    let layers: [Layer; 2] = [Layer { own: 1, incoming: 1, bias: -37 }, PASS];
+    let wanted = last_state(&layers)?;
+    let last: usize = models.len() - 1;
+    r.expect("the threshold", models[last].same(&wanted));
+    let mut exact = true;
+    for i in 0..32u32 {
+        let g = random(&mut seed)?;
+        exact = exact && gives(&wanted, &g, BYTE, teacher(&g))?;
+    }
+    r.expect("unseen graphs of the threshold", exact);
+    Ok(())
+}
+
+/// The states of all vertices after some layers, computed edge by edge, and the state of the root
+/// at every prefix in `roots`.
+fn scatter(g: &Graph, layers: &[Layer], roots: &mut Vec<i64>) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut state = cloned(&g.nodes)?;
+    put(&mut roots, value(&state, g.root))?;
+    for k in 0..layers.len() {
+        let mut sums = made(state.len(), 0i64)?;
+        for e in 0..g.edges.len() {
+            let to: usize = g.edges[e][1];
+            if to < sums.len() {
+                sums[to] = sums[to] +% value(&state, g.edges[e][0]);
+            }
+        }
+        for v in 0..sums.len() {
+            if v < state.len() && v < sums.len() {
+                let y: i64 = layers[k].own as i64 *% (state[v] as i64)
+                    +% layers[k].incoming as i64 *% sums[v]
+                    +% layers[k].bias as i64;
+                state[v] = if y < 0 { 0 } else if y > 255 { 255 } else { y as% u8 };
+            }
+        }
+        put(&mut roots, value(&state, g.root))?;
+    }
+    Ok(state)
+}
+
+fn value(state: &[u8], i: usize) -> i64 {
+    if i < state.len() { state[i] as i64 } else { 0 }
+}
+
+fn prefix(r: &mut Report, g: &Graph, near: &Neighborhood, layers: &[Layer]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state = made(4096, 0u8)?;
+    let mut next = made(4096, 0u8)?;
+    let walk = near.evaluate(&layers, &mut state, &mut next)?;
+    let mut roots: Vec<i64> = vec_new();
+    let full = scatter(&g, &layers, &mut roots)?;
+    r.expect("the root at every prefix", same_wide(&walk.roots, &roots));
+    let root = value(&full, g.root);
+    r.expect("the last state of the root", walk.own as i64 == root);
+    r.expect("the messages to the root", walk.incoming as i64 == root +% 2 *% value(&full, 1));
+    Ok(())
+}
+
+fn same_wide(a: &[i64], b: &[i64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn projected_neighborhood_matches_full_scatter_at_every_prefix(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The parallel edges, triangle and self-loop make the same vertex
+    // reachable at several depths. The final two vertices are irrelevant.
+    let mut edges = backwards(10)?;
+    let more: [[usize; 2]; 6] = [[0, 0], [1, 0], [1, 3], [11, 12], [12, 12], [0, 11]];
+    for i in 0..6usize {
+        put(&mut edges, more[i])?;
+    }
+    let g = graph("4 18 1 7 41 21 5 233 11 42 90 211 255", &edges, 0)?;
+    let layers: [Layer; 8] = [
+        Layer { own: 1, incoming: 1, bias: -7 },
+        Layer { own: -1, incoming: 2, bias: 37 },
+        PASS,
+        Layer { own: 2, incoming: -1, bias: 18 },
+        PASS,
+        PASS,
+        PASS,
+        PASS,
+    ];
+    for limit in 1..9usize {
+        let near = Neighborhood::new(&g, limit)?;
+        r.expect("the vertices in reach", near.initial.len() == limit + 2);
+        for count in 0..limit + 1 {
+            let mut some: Vec<Layer> = vec_new();
+            for k in 0..count {
+                if k < 8 {
+                    put(&mut some, layers[k])?;
+                }
+            }
+            prefix(&mut r, &g, &near, &some)?;
+        }
+    }
+    Ok(())
+}
+
+fn same_path(a: &[Layer], b: &[Layer]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if a[i].own != b[i].own || a[i].incoming != b[i].incoming || a[i].bias != b[i].bias {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn contains(paths: &[Vec<Layer>], wanted: &[Layer]) -> bool {
+    for i in 0..paths.len() {
+        if same_path(&paths[i], &wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+fn deeper_propagation_seeds_have_linear_size_and_preserve_early_paths(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let none: Vec<Vec<Layer>> = vec_new();
+    for depth in 1..9usize {
+        let paths = seeds(&none, depth)?;
+        let mut lengths = true;
+        for i in 0..paths.len() {
+            lengths = lengths && paths[i].len() == depth - 1;
+        }
+        r.expect("the length of the seeds", lengths);
+        let v1 = passes(depth - 1)?;
+        r.expect("a path that only passes values on", contains(&paths, &v1));
+        if depth > 4 {
+            r.expect("few seeds", paths.len() <= 2 * depth);
+        } else {
+            let masks: [usize; 5] = [0, 1, 2, 4, 8];
+            for mask in 0..masks[depth] {
+                let mut wanted: Vec<Layer> = vec_new();
+                let mut rest: usize = mask;
+                for i in 0..depth - 1 {
+                    put(&mut wanted, Layer { own: (rest % 2) as% i32, incoming: 1, bias: 0 })?;
+                    rest = rest / 2;
+                }
+                r.expect("an early path", contains(&paths, &wanted));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Three vertices in a line. The root is the last one.
+fn chain(x: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let nodes: [u8; 3] = [x, 0, 0];
+    let edges: [[usize; 2]; 2] = [[0, 1], [1, 2]];
+    with_nodes(&nodes, &edges, 2)
+}
+
+fn documentation_example(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, chain(0)?)?;
+    put(&mut graphs, chain(36)?)?;
+    put(&mut graphs, chain(255)?)?;
+    let labels: [i64; 3] = [0, 36, 255];
+    let models = fit(&graphs, &labels, BYTE, 4)?;
+    r.expect("the example of the documentation has a model", models.len() > 0);
+    if models.len() > 0 {
+        let last: usize = models.len() - 1;
+        r.expect("two layers in the example of the documentation", models[last].layers.len() == 2);
+        let unseen = chain(78)?;
+        r.expect("the example of the documentation", gives(&models[last], &unseen, BYTE, 78)?);
+    }
+    Ok(())
+}

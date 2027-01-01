@@ -1,0 +1,570 @@
+use learn_failure::{join, made, put};
+use learn_interventions::limit;
+use learn_interventions_choice::{choice, uniform};
+use learn_interventions_index::Index;
+use learn_interventions_wide::plus;
+use learn_memory_model::seek;
+use ml_set::Slot;
+use ml_vec::{pop, product};
+
+/// The most output bits to compute while a packing is checked.
+const WORK: usize = 33554432;
+/// The longest expression.
+const SOURCE: usize = 262144;
+
+/// A repeated operation on one bit of the output and the same bit of every input.
+struct Candidate {
+    output: u32,
+    /// Whether axis `i` is a `bool`, which has the same value at every bit.
+    guards: Vec<bool>,
+    /// The axis of each address pin. Least significant address pin first, Boolean guards last.
+    pins: Vec<usize>,
+    answers: Vec<bool>,
+}
+
+/// What is left of the budget. A computation that would exceed it is refused.
+struct Budget {
+    left: usize,
+}
+
+impl Budget {
+    fn take(&mut self, n: usize) -> bool {
+        if n > self.left {
+            return false;
+        }
+        self.left = self.left - n;
+        true
+    }
+}
+
+/// The candidate's answer at a point.
+fn value(c: &Candidate, point: &[u64], budget: &mut Budget) -> Option<u64> {
+    let paid = budget.take((c.pins.len() +% 1) *% (c.output as usize));
+    if !paid {
+        return None;
+    }
+    let mut y: u64 = 0;
+    for bit in 0..c.output {
+        if bit < 64 && lane(&c.pins, &c.guards, &c.answers, &point, bit) {
+            y = y | (1 <<% bit);
+        }
+    }
+    Some(y)
+}
+
+fn lane(pins: &[usize], guards: &[bool], answers: &[bool], point: &[u64], bit: u32) -> bool
+    requires bit < 64
+{
+    let mut address: usize = 0;
+    for j in 0..pins.len() {
+        let i: usize = pins[j];
+        if j < 64 && i < guards.len() && i < point.len() {
+            let set: bool = if guards[i] { point[i] & 1 == 1 } else { (point[i] >> bit) & 1 == 1 };
+            if set {
+                address = address | (1 <<% (j as u32));
+            }
+        }
+    }
+    address < answers.len() && answers[address]
+}
+
+/// Boxes that are still to be checked. Box `k` has the block `index[k]`, the answer `base[k]` at
+/// its lowest corner, and `2 n` words of `boxes`: that corner, then the free low bits of each
+/// axis. Every interval has size mask + 1 and an aligned origin.
+struct Todo {
+    index: Vec<usize>,
+    base: Vec<i128>,
+    boxes: Vec<u64>,
+}
+
+impl Todo {
+    fn add(&mut self, index: usize, base: i128, origin: &[u64], masks: &[u64]) -> Result<
+        (),
+        Failure,
+    >
+        uses alloc
+    {
+        put(&mut self.index, index)?;
+        put(&mut self.base, base)?;
+        join(&mut self.boxes, &origin)?;
+        join(&mut self.boxes, &masks)
+    }
+
+    /// Take the last box. Its numbers go to `origin` and `masks`.
+    fn take(&mut self, origin: &mut [u64], masks: &mut [u64]) -> Option<Region> {
+        let index = pop(&mut self.index);
+        let base = pop(&mut self.base);
+        reload(&mut self.boxes, &mut masks);
+        reload(&mut self.boxes, &mut origin);
+        Some(Region { index: index?, base: base? })
+    }
+}
+
+#[derive(Copy)]
+struct Region {
+    index: usize,
+    base: i128,
+}
+
+/// Move the last words of `boxes` to `out`.
+fn reload(boxes: &mut Vec<u64>, out: &mut [u64]) {
+    let n: usize = out.len();
+    for k in 0..n
+        invariant out.len() == n
+    {
+        let x = pop(&mut boxes);
+        match x {
+            Some(x) => {
+                out[n - 1 - k] = x;
+            }
+            None => {}
+        }
+    }
+}
+
+/// Whether the candidate equals the memory everywhere. `todo` has the box of the whole domain.
+fn certify(
+    c: &Candidate,
+    blocks: &[Block],
+    n: usize,
+    todo: &mut Todo,
+    budget: &mut Budget,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut seen = Index::new();
+    let mut origin = made(n, 0u64)?;
+    let mut masks = made(n, 0u64)?;
+    // Every box takes a part of the budget.
+    for tries in 0..=WORK {
+        if todo.index.len() == 0 {
+            return Ok(true);
+        }
+        let r = todo.take(&mut origin, &mut masks);
+        match r {
+            Some(r) => {
+                let good = region(
+                    &c,
+                    &blocks,
+                    r,
+                    &mut origin,
+                    &mut masks,
+                    &mut seen,
+                    &mut todo,
+                    &mut budget,
+                )?;
+                if !good {
+                    return Ok(false);
+                }
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Check one box, or replace it by its halves.
+fn region(
+    c: &Candidate,
+    blocks: &[Block],
+    r: Region,
+    origin: &mut [u64],
+    masks: &mut [u64],
+    seen: &mut Index,
+    todo: &mut Todo,
+    budget: &mut Budget,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let first = value(&c, &origin, &mut budget);
+    let start: u64 = match first {
+        Some(y) => y,
+        None => {
+            return Ok(false);
+        }
+    };
+    if start as i128 != r.base {
+        return Ok(false);
+    }
+    let mut key: Vec<u64> = vec_new();
+    put(&mut key, r.index as u64)?;
+    join(&mut key, &masks)?;
+    let changed = changes(&c, &origin, &masks, start, &mut key, &mut budget)?;
+    let constant: bool = match changed {
+        Some(x) => !x,
+        None => {
+            return Ok(false);
+        }
+    };
+    let slot = seen.insert(&key)?;
+    match slot {
+        Slot::Found(_) => {
+            return Ok(true);
+        }
+        Slot::Added(_) => {}
+    }
+    if r.index >= blocks.len() {
+        return Ok(false);
+    }
+    match blocks[r.index] {
+        Block::Flat => Ok(constant),
+        Block::Table(data) => tabled(&c, r.base, &origin, &masks, &data, &mut budget),
+        Block::Split { axis, cut, low, high, delta } => {
+            if low >= r.index || high >= r.index {
+                return Ok(false);
+            }
+            halve(r.base, axis, cut, low, high, delta, &mut origin, &mut masks, &mut todo)
+        }
+    }
+}
+
+/// Each candidate output lane depends only on that lane and broadcast guards. On an aligned
+/// box, every reachable assignment for that lane occurs at a corner. Record the rises and falls
+/// separately so carries cannot disguise different signed changes. Equal signatures and shapes
+/// imply identical relative functions even if the same block appears at different absolute
+/// origins.
+///
+/// The result says whether the answer changes at a corner. `None` is a spent budget.
+fn changes(
+    c: &Candidate,
+    origin: &[u64],
+    masks: &[u64],
+    start: u64,
+    key: &mut Vec<u64>,
+    budget: &mut Budget,
+) -> Result<Option<bool>, Failure>
+    uses alloc
+{
+    let mut point = made(origin.len(), 0u64)?;
+    let mut changed = false;
+    for corner in 0..c.answers.len() {
+        turn(&mut point, &origin, &masks, corner);
+        let y = value(&c, &point, &mut budget);
+        match y {
+            Some(y) => {
+                put(&mut key, y & !start)?;
+                put(&mut key, start & !y)?;
+                changed = changed || y != start;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(changed))
+}
+
+/// The corner of a box whose high axes are the bits of `corner`.
+fn turn(point: &mut [u64], origin: &[u64], masks: &[u64], corner: usize) {
+    for i in 0..point.len() {
+        if i < origin.len() && i < masks.len() && i < 64 {
+            let high: bool = (corner >> (i as u32)) & 1 == 1;
+            point[i] = origin[i] | (if high { masks[i] } else { 0 });
+        }
+    }
+}
+
+/// Compare every entry of a table.
+fn tabled(
+    c: &Candidate,
+    base: i128,
+    origin: &[u64],
+    masks: &[u64],
+    data: &[i128],
+    budget: &mut Budget,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    if points(&masks) != Some(data.len()) {
+        return Ok(false);
+    }
+    let mut point = made(origin.len(), 0u64)?;
+    for k in 0..data.len() {
+        spread(&mut point, &origin, &masks, k);
+        let y = value(&c, &point, &mut budget);
+        let wanted = plus(base, data[k]);
+        match y {
+            Some(y) => {
+                if wanted != Some(y as i128) {
+                    return Ok(false);
+                }
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The number of points in a box.
+fn points(masks: &[u64]) -> Option<usize> {
+    let mut n: usize = 1;
+    for i in 0..masks.len() {
+        if masks[i] == u64::MAX {
+            return None;
+        }
+        n = product(n, (masks[i] + 1) as usize)?;
+    }
+    Some(n)
+}
+
+/// Point `k` of a box, last axis varying fastest.
+fn spread(point: &mut [u64], origin: &[u64], masks: &[u64], k: usize) {
+    let mut rest: u64 = k as u64;
+    let n: usize = point.len();
+    for step in 0..n
+        invariant point.len() == n
+    {
+        let i: usize = n - 1 - step;
+        if i < origin.len() && i < masks.len() && masks[i] < u64::MAX {
+            let len: u64 = masks[i] + 1;
+            point[i] = origin[i] | (rest % len);
+            rest = rest / len;
+        }
+    }
+}
+
+/// Add the halves of a box, the lower one last, so that it is checked first.
+fn halve(
+    base: i128,
+    axis: usize,
+    cut: u64,
+    low: usize,
+    high: usize,
+    delta: i128,
+    origin: &mut [u64],
+    masks: &mut [u64],
+    todo: &mut Todo,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    if axis >= masks.len() || axis >= origin.len() {
+        return Ok(false);
+    }
+    let mask: u64 = masks[axis];
+    if mask == 0 || cut != mask / 2 + 1 {
+        return Ok(false);
+    }
+    masks[axis] = cut - 1;
+    let upper: i128 = match plus(base, delta) {
+        Some(x) => x,
+        None => {
+            return Ok(false);
+        }
+    };
+    let corner: u64 = origin[axis];
+    origin[axis] = corner | cut;
+    todo.add(high, upper, &origin, &masks)?;
+    origin[axis] = corner;
+    todo.add(low, base, &origin, &masks)?;
+    Ok(true)
+}
+
+/// Shannon expansion of the certified table. Taking guards first permits ordinary conditionals
+/// outside the word expressions.
+fn render(
+    axes: &[Axis],
+    output: u32,
+    names: &[Vec<u8>],
+    pins: &[usize],
+    ys: &[bool],
+    budget: &mut Budget,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    decreases pins.len()
+{
+    let n: usize = pins.len();
+    if n == 0 {
+        let word = uniform(ys.len() > 0 && ys[0], output)?;
+        return Ok(Some(word));
+    }
+    let i: usize = pins[n - 1];
+    if i >= axes.len() || axes[i].column >= names.len() {
+        return Ok(None);
+    }
+    let half: usize = ys.len() / 2;
+    let no = render(&axes, output, &names, &pins[0..n - 1], &ys[0..half], &mut budget)?;
+    let Some(no) = no else {
+        return Ok(None);
+    };
+    let yes = render(&axes, output, &names, &pins[0..n - 1], &ys[half..ys.len()], &mut budget)?;
+    let Some(yes) = yes else {
+        return Ok(None);
+    };
+    let x: usize = axes[i].column;
+    let text = choice(&names[x], &no, &yes, axes[i].width == 1, output)?;
+    let paid = budget.take(text.len());
+    if !paid {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+/// Whether the widths allow a repeated operation: every axis is a `bool` or as wide as the
+/// answer.
+fn repeated(axes: &[Axis], output: u32) -> bool {
+    if output != 8 && output != 16 && output != 32 && output != 64 {
+        return false;
+    }
+    for i in 0..axes.len() {
+        if axes[i].width != 1 && axes[i].width != output {
+            return false;
+        }
+    }
+    true
+}
+
+/// The words first and then the guards, each in the order of the axes.
+fn ordered(axes: &[Axis]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut pins: Vec<usize> = vec_new();
+    for side in 0..2u8 {
+        for i in 0..axes.len() {
+            if (axes[i].width == 1) == (side == 1) {
+                put(&mut pins, i)?;
+            }
+        }
+    }
+    Ok(pins)
+}
+
+fn full(axes: &[Axis]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut masks: Vec<u64> = vec_new();
+    for i in 0..axes.len() {
+        put(&mut masks, limit(axes[i].width))?;
+    }
+    Ok(masks)
+}
+
+/// The answer of each corner of the domain, or `None` when one is not a constant word.
+fn corners(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    pins: &[usize],
+    masks: &[u64],
+) -> Result<Option<Vec<bool>>, Failure>
+    uses alloc
+{
+    let mut answers: Vec<bool> = vec_new();
+    let mut point = made(masks.len(), 0u64)?;
+    let count: usize = 1 <<% ((masks.len() % 64) as u32);
+    for address in 0..count {
+        corner(&mut point, &pins, &masks, address);
+        let y = seek(&axes, output, &blocks, root, base, &point)?;
+        if y != Some(0) && y != Some(limit(output)) {
+            return Ok(None);
+        }
+        put(&mut answers, y != Some(0))?;
+    }
+    Ok(Some(answers))
+}
+
+/// The corner whose high pins are the bits of `address`.
+fn corner(point: &mut [u64], pins: &[usize], masks: &[u64], address: usize) {
+    for j in 0..pins.len() {
+        if j < 64 && pins[j] < masks.len() {
+            let high: bool = (address >> (j as u32)) & 1 == 1;
+            assign(&mut point, pins[j], if high { masks[pins[j]] } else { 0 });
+        }
+    }
+}
+
+fn assign(point: &mut [u64], i: usize, x: u64) {
+    if i < point.len() {
+        point[i] = x;
+    }
+}
+
+/// The number of address pins as a power of two, and the budget that is left after computing
+/// the answer of every address.
+fn start(n: usize, output: u32) -> Option<usize> {
+    // More axes than this exceed the budget.
+    if n >= 26 {
+        return None;
+    }
+    let count: usize = 1 <<% (n as u32);
+    let cost = product(count, (n + 1) *% (output as usize))?;
+    if cost > WORK {
+        return None;
+    }
+    Some(WORK - cost)
+}
+
+pub fn packed(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    names: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, Failure> {
+    if output < 8 || !repeated(&axes, output) {
+        return Ok(None);
+    }
+    lowered(&axes, output, &blocks, root, base, &names)
+}
+
+fn lowered(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    names: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+{
+    let n: usize = axes.len();
+    let Some(left) = start(n, output) else {
+        return Ok(None);
+    };
+    let mut budget = Budget { left: left };
+    let pins = ordered(&axes)?;
+    let masks = full(&axes)?;
+    let whole = corners(&axes, output, &blocks, root, base, &pins, &masks)?;
+    let answers: Vec<bool> = match whole {
+        Some(v) => v,
+        None => {
+            return Ok(None);
+        }
+    };
+    let c = Candidate { output: output, guards: guarded(&axes)?, pins: pins, answers: answers };
+    let origin = made(n, 0u64)?;
+    let mut todo = Todo { index: vec_new(), base: vec_new(), boxes: vec_new() };
+    todo.add(root, base, &origin, &masks)?;
+    let good = certify(&c, &blocks, n, &mut todo, &mut budget)?;
+    if !good {
+        return Ok(None);
+    }
+    let text = render(&axes, output, &names, &c.pins, &c.answers, &mut budget)?;
+    if long(&text) {
+        return Ok(None);
+    }
+    Ok(text)
+}
+
+fn guarded(axes: &[Axis]) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut guards: Vec<bool> = vec_new();
+    for i in 0..axes.len() {
+        put(&mut guards, axes[i].width == 1)?;
+    }
+    Ok(guards)
+}
+
+fn long(text: &Option<Vec<u8>>) -> bool {
+    match text {
+        Some(s) => s.len() > SOURCE,
+        None => false,
+    }
+}

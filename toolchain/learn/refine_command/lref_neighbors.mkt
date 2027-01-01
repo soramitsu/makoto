@@ -1,0 +1,510 @@
+// Small rearrangements of one body: the neighbours of a program in the search
+// with a budget. Nothing here looks at a function that the body calls. A
+// rearrangement can change the arguments of a call or the result, so only the
+// comparison on all inputs admits one.
+//
+// Interface
+//   canonical(body)            the text by which two bodies are the same: the
+//                              formatted one, or the body itself when it does
+//                              not parse
+//   neighbors(body, limit, families, bodies)
+//                              append at most `limit` formatted bodies with
+//                              the names of their rules. They differ from the
+//                              body and from each other
+use cert_text::List;
+use cert_text::cell;
+use cert_text::put;
+use cert_text::byte;
+use syn_ast::get;
+use syn_ast::kind;
+use syn_parse::Parser;
+
+const HEADER: [u8; 15] = b"fn candidate() ";
+const MAX_BYTES: usize = 65536;
+const DEPTH: usize = 16;
+
+// The rules that change the end of one block.
+const DEFER: usize = 0;
+const ADVANCE: usize = 1;
+const SINK: usize = 2;
+const INVERT: usize = 3;
+const RULE_NAMES: [u8; 55] = b"defer-test advance-test sink-store invert-terminal-test";
+
+const CELLS: usize = 4;
+const NONE: usize = 18446744073709551615;
+
+struct Near {
+    source: Vec<u8>,
+    parser: Parser,
+    limit: usize,
+    count: usize,
+    seen: List,
+    // The changes: four cells for the rule, the first and last byte that it
+    // replaces, and its text.
+    edits: Vec<usize>,
+    texts: List
+}
+
+fn formatted(source: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = syn_parse::parser();
+    syn_format::format(&mut p,&mut out,&source,0)
+}
+
+fn wrap(body: &[u8]) -> Vec<u8> uses alloc {
+    let mut text = cert_text::copy(&HEADER);
+    put(&mut text,&body);
+    text
+}
+
+pub fn canonical(body: &[u8]) -> Vec<u8> uses alloc {
+    let source = wrap(&body);
+    let mut out: Vec<u8> = vec_new();
+    if formatted(&source,&mut out) { return out; }
+    cert_text::copy(&body)
+}
+
+fn at(s: &Near, n: usize, field: usize) -> usize { get(&s.parser.tree,n,field) }
+
+fn what(s: &Near, n: usize) -> usize { kind(&s.parser.tree,n) }
+
+fn length(s: &Near, list: usize) -> usize { syn_ast::len(&s.parser.tree,list) }
+
+fn nth(s: &Near, list: usize, i: usize) -> usize { syn_ast::item(&s.parser.tree,list,i) }
+
+fn lo(s: &Near, n: usize) -> usize { syn_ast::lo(&s.parser.tree,n) }
+
+fn hi(s: &Near, n: usize) -> usize { syn_ast::hi(&s.parser.tree,n) }
+
+fn code(s: &Near, out: &mut Vec<u8>, n: usize) uses alloc { put(&mut out,&s.source[lo(&s,n)..hi(&s,n)]); }
+
+fn same(s: &Near, a: usize, b: usize) -> bool {
+    lref_text::is(&s.source[lo(&s,a)..hi(&s,a)],&s.source[lo(&s,b)..hi(&s,b)])
+}
+
+// ---- Candidates ------------------------------------------------------------
+
+fn change(s: &mut Near, rule: usize, start: usize, end: usize, text: &[u8]) -> usize uses alloc {
+    let id = s.edits.len()/CELLS;
+    cell(&mut s.edits,rule);
+    cell(&mut s.edits,start);
+    cell(&mut s.edits,end);
+    let place = cert_text::entries(&s.texts);
+    cell(&mut s.edits,place);
+    cert_text::push(&mut s.texts,&text);
+    id
+}
+
+fn apply(s: &Near, out: &mut Vec<u8>, id: usize, done: usize) -> usize uses alloc {
+    let text = cert_text::entry(&s.texts,s.edits[id*CELLS+3]);
+    put(&mut out,&s.source[done..s.edits[id*CELLS+1]]);
+    put(&mut out,&text);
+    s.edits[id*CELLS+2]
+}
+
+fn is_new(s: &Near, text: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&s.seen) {
+        if cert_text::compare_entry(&s.seen,i,&text) == 0 { return false; }
+    }
+    true
+}
+
+// One or two changes in the order of the text. The formatter works on the
+// whole function, so that a statement that moved to another depth is indented
+// for it and equal bodies have equal texts.
+fn emit(s: &mut Near, families: &mut List, bodies: &mut List, family: &[u8], first: usize, second: usize, pair: bool) uses alloc {
+    if s.count >= s.limit { return; }
+    let mut text: Vec<u8> = vec_new();
+    let mut done = apply(&s,&mut text,first,0);
+    if pair { done = apply(&s,&mut text,second,done); }
+    put(&mut text,&s.source[done..s.source.len()]);
+    let mut out: Vec<u8> = vec_new();
+    if !formatted(&text,&mut out) { return; }
+    let mut start = 0usize;
+    while start < out.len() && out[start] != 123 { start = start+1; }
+    if start == out.len() { return; }
+    let end = lref_text::trim_end(&out);
+    if end-start > MAX_BYTES || !is_new(&s,&out) { return; }
+    cert_text::push(&mut s.seen,&out);
+    cert_text::push(&mut families,&family);
+    cert_text::push(&mut bodies,&out[start..end]);
+    s.count = s.count+1;
+}
+
+fn emit_rule(s: &mut Near, families: &mut List, bodies: &mut List, id: usize) uses alloc {
+    let family = cert_text::word(&RULE_NAMES,s.edits[id*CELLS]);
+    emit(&mut s,&mut families,&mut bodies,&family,id,id,false);
+}
+
+// ---- The end of a block ----------------------------------------------------
+
+fn is_let(s: &Near, n: usize) -> bool { what(&s,n) == syn_ast::LET }
+
+fn is_assign(s: &Near, n: usize) -> bool { what(&s,n) == syn_ast::ASSIGN }
+
+fn plain_let(s: &Near, n: usize) -> bool {
+    is_let(&s,n) && at(&s,n,syn_ast::LET_MUT) == 0 && at(&s,n,syn_ast::LET_TYPE) == 0
+}
+
+// The if of a statement, or 0.
+fn if_of(s: &Near, stmt: usize) -> usize {
+    if what(&s,stmt) != syn_ast::EXPR_STATEMENT { return 0; }
+    let n = at(&s,stmt,syn_ast::EXPR_STATEMENT_EXPR);
+    if what(&s,n) == syn_ast::IF { n } else { 0 }
+}
+
+struct End { branch: usize, miss: usize, before: usize, end: usize }
+
+fn no_end() -> End { End { branch: 0, miss: 0, before: 0, end: 0 } }
+
+// The last test of a block and the return for the case that it fails, which
+// follows the test or is the only statement of its else.
+fn end_of(s: &Near, block: usize) -> End {
+    let stmts = at(&s,block,syn_ast::BLOCK_STATEMENTS);
+    let tail = at(&s,block,syn_ast::BLOCK_TAIL);
+    let n = length(&s,stmts);
+    let mut e = no_end();
+    if tail == 0 && n >= 2 && what(&s,nth(&s,stmts,n-1)) == syn_ast::RETURN {
+        let branch = if_of(&s,nth(&s,stmts,n-2));
+        if branch == 0 || at(&s,branch,syn_ast::IF_ELSE) != 0 { return no_end(); }
+        e.branch = branch;
+        e.miss = nth(&s,stmts,n-1);
+        e.before = n-2;
+        e.end = hi(&s,e.miss);
+        return e;
+    }
+    if tail != 0 {
+        if what(&s,tail) != syn_ast::IF { return no_end(); }
+        e.branch = tail;
+        e.before = n;
+        e.end = hi(&s,tail);
+    } else {
+        if n == 0 { return no_end(); }
+        e.branch = if_of(&s,nth(&s,stmts,n-1));
+        if e.branch == 0 { return no_end(); }
+        e.before = n-1;
+        e.end = hi(&s,nth(&s,stmts,n-1));
+    }
+    let other = at(&s,e.branch,syn_ast::IF_ELSE);
+    if other == 0 || what(&s,other) != syn_ast::BLOCK { return no_end(); }
+    let inside = at(&s,other,syn_ast::BLOCK_STATEMENTS);
+    if at(&s,other,syn_ast::BLOCK_TAIL) != 0 || length(&s,inside) != 1 { return no_end(); }
+    e.miss = nth(&s,inside,0);
+    if what(&s,e.miss) != syn_ast::RETURN { return no_end(); }
+    e
+}
+
+// A name for the test that the block does not contain, or nothing.
+fn fresh(s: &Near, block: usize) -> Vec<u8> uses alloc {
+    let text = cert_text::copy(&s.source[lo(&s,block)..hi(&s,block)]);
+    if !cert_text::has(&text,b"learn_test") { return cert_text::copy(b"learn_test"); }
+    if !cert_text::has(&text,b"learn_condition") { return cert_text::copy(b"learn_condition"); }
+    vec_new()
+}
+
+// The rules for the end of a block: a test after the assignment moves before
+// it or back, the assignment moves to both exits, the exits trade places. A
+// test that moves behind the assignment can see the new value.
+fn exits(s: &mut Near, block: usize) -> Vec<usize> uses alloc {
+    let mut found: Vec<usize> = vec_new();
+    let e = end_of(&s,block);
+    if e.branch == 0 || at(&s,e.branch,syn_ast::IF_PATTERN) != 0 { return found; }
+    let hit = at(&s,e.branch,syn_ast::IF_THEN);
+    let inside = at(&s,hit,syn_ast::BLOCK_STATEMENTS);
+    let count = length(&s,inside);
+    if at(&s,hit,syn_ast::BLOCK_TAIL) != 0 || count == 0 { return found; }
+    if what(&s,nth(&s,inside,count-1)) != syn_ast::RETURN { return found; }
+    let stmts = at(&s,block,syn_ast::BLOCK_STATEMENTS);
+    let mut w = lref_text::words();
+    let yes = cert_text::copy(&s.source[lo(&s,hit)..hi(&s,hit)]);
+    lref_text::set(&mut w,b"yes",&yes);
+    lref_text::set(&mut w,b"inside",&yes[1..yes.len()-1]);
+    let mut no: Vec<u8> = vec_new();
+    code(&s,&mut no,e.miss);
+    lref_text::set(&mut w,b"no",&no);
+    let mut guard: Vec<u8> = vec_new();
+    code(&s,&mut guard,at(&s,e.branch,syn_ast::IF_COND));
+    lref_text::set(&mut w,b"guard",&guard);
+    lref_text::set(&mut w,b"test",&guard);
+    if e.before > 0 && is_assign(&s,nth(&s,stmts,e.before-1)) {
+        let write = nth(&s,stmts,e.before-1);
+        let mut store: Vec<u8> = vec_new();
+        code(&s,&mut store,write);
+        lref_text::set(&mut w,b"store",&store);
+        let mut start = lo(&s,write);
+        if e.before > 1 {
+            let last = nth(&s,stmts,e.before-2);
+            if plain_let(&s,last) && syn_ast::named(&s.parser.tree,at(&s,last,syn_ast::LET_NAME),&guard) {
+                start = lo(&s,last);
+                let mut test: Vec<u8> = vec_new();
+                code(&s,&mut test,at(&s,last,syn_ast::LET_VALUE));
+                lref_text::set(&mut w,b"test",&test);
+                let text = lref_text::fill(&w,b"{store}\nif {test} {yes}\n{no}");
+                let id = change(&mut s,DEFER,start,e.end,&text);
+                cell(&mut found,id);
+            }
+        }
+        if start == lo(&s,write) {
+            let name = fresh(&s,block);
+            if name.len() > 0 {
+                lref_text::set(&mut w,b"name",&name);
+                let text = lref_text::fill(&w,b"let {name} = {guard};\n{store}\nif {name} {yes}\n{no}");
+                let id = change(&mut s,ADVANCE,start,e.end,&text);
+                cell(&mut found,id);
+            }
+        }
+        let text = lref_text::fill(&w,b"if {test} {{\n{store}\n{inside}\n}}\n{store}\n{no}");
+        let id = change(&mut s,SINK,start,e.end,&text);
+        cell(&mut found,id);
+    }
+    let text = lref_text::fill(&w,b"if !({guard}) {{\n{no}\n}}\n{inside}");
+    let from = lo(&s,e.branch);
+    let id = change(&mut s,INVERT,from,e.end,&text);
+    cell(&mut found,id);
+    found
+}
+
+// ---- A match with two arms -------------------------------------------------
+
+struct Common { left: usize, right: usize }
+
+// The statement of each arm that starts the longest common end of both. It is
+// the last of the walk where both bind the same name, and may differ in its
+// value.
+fn shared_end(s: &Near, left: usize, right: usize) -> Common {
+    let xs = at(&s,left,syn_ast::BLOCK_STATEMENTS);
+    let ys = at(&s,right,syn_ast::BLOCK_STATEMENTS);
+    let n = length(&s,xs);
+    let m = length(&s,ys);
+    let mut r = Common { left: 0, right: 0 };
+    let mut k = 1usize;
+    while k <= n && k <= m {
+        let a = nth(&s,xs,n-k);
+        let b = nth(&s,ys,m-k);
+        if plain_let(&s,a) && plain_let(&s,b) && same(&s,at(&s,a,syn_ast::LET_NAME),at(&s,b,syn_ast::LET_NAME)) {
+            r.left = a;
+            r.right = b;
+        }
+        if !same(&s,a,b) { return r; }
+        k = k+1;
+    }
+    r
+}
+
+// The common end after the match, which then only yields what differs. What
+// comes before it stays in the scope of the pattern of its arm.
+fn join(s: &mut Near, families: &mut List, bodies: &mut List, m: usize, span: usize, left: usize, right: usize) uses alloc {
+    let x = at(&s,left,syn_ast::BLOCK_TAIL);
+    let y = at(&s,right,syn_ast::BLOCK_TAIL);
+    if (x == 0) != (y == 0) || (x != 0 && !same(&s,x,y)) { return; }
+    let found = shared_end(&s,left,right);
+    if found.left == 0 { return; }
+    let suffix = cert_text::copy(&s.source[hi(&s,found.left)..hi(&s,left)-1]);
+    if lref_text::blank(&suffix) { return; }
+    let mut text = cert_text::copy(b"let ");
+    code(&s,&mut text,at(&s,found.left,syn_ast::LET_NAME));
+    put(&mut text,b" = match ");
+    code(&s,&mut text,at(&s,m,syn_ast::MATCH_VALUE));
+    put(&mut text,b" {\n");
+    let arms = at(&s,m,syn_ast::MATCH_ARMS);
+    for i in 0usize..2 {
+        let block = if i == 0 { left } else { right };
+        let last = if i == 0 { found.left } else { found.right };
+        code(&s,&mut text,at(&s,nth(&s,arms,i),syn_ast::ARM_PATTERN));
+        put(&mut text,b" => ");
+        put(&mut text,&s.source[lo(&s,block)..lo(&s,last)]);
+        code(&s,&mut text,at(&s,last,syn_ast::LET_VALUE));
+        put(&mut text,b"\n},\n");
+    }
+    put(&mut text,b"};\n");
+    put(&mut text,&suffix);
+    let from = lo(&s,span);
+    let to = hi(&s,span);
+    let id = change(&mut s,INVERT,from,to,&text);
+    emit(&mut s,&mut families,&mut bodies,b"join-common-exit",id,id,false);
+}
+
+fn rule_of(s: &Near, id: usize) -> usize { s.edits[id*CELLS] }
+
+// The first change with this rule, or NONE.
+fn with_rule(s: &Near, ids: &[usize], rule: usize) -> usize {
+    for i in 0usize..ids.len() {
+        if rule_of(&s,ids[i]) == rule { return ids[i]; }
+    }
+    NONE
+}
+
+// Changes of one arm or of both. Two changes at once get past a pair where
+// each alone is slower. First the test moves in one arm so that both arms
+// have the same order. Not every pair is tried.
+fn both_arms(s: &mut Near, families: &mut List, bodies: &mut List, left: usize, right: usize) uses alloc {
+    let first = exits(&mut s,left);
+    let second = exits(&mut s,right);
+    for i in 0usize..2 {
+        let rule = if i == 0 { ADVANCE } else { DEFER };
+        let mut id = with_rule(&s,&first,rule);
+        if id == NONE { id = with_rule(&s,&second,rule); }
+        if id != NONE { emit_rule(&mut s,&mut families,&mut bodies,id); }
+    }
+    for i in 0usize..first.len() {
+        let other = with_rule(&s,&second,rule_of(&s,first[i]));
+        if other != NONE { emit(&mut s,&mut families,&mut bodies,b"schedule-both-arms",first[i],other,true); }
+    }
+    for i in 0usize..first.len() { emit_rule(&mut s,&mut families,&mut bodies,first[i]); }
+    for i in 0usize..second.len() { emit_rule(&mut s,&mut families,&mut bodies,second[i]); }
+    for i in 0usize..first.len() {
+        if i == 2 { break; }
+        for k in 0usize..second.len() {
+            if k == 2 { break; }
+            if rule_of(&s,first[i]) == rule_of(&s,second[k]) { continue; }
+            emit(&mut s,&mut families,&mut bodies,b"schedule-mixed-arms",first[i],second[k],true);
+        }
+    }
+}
+
+// ---- The walk --------------------------------------------------------------
+
+// `span` is the whole statement when nothing follows the expression, or 0.
+fn control(s: &mut Near, families: &mut List, bodies: &mut List, n: usize, span: usize, depth: usize) uses alloc {
+    if what(&s,n) == syn_ast::BLOCK { visit(&mut s,&mut families,&mut bodies,n,depth+1); return; }
+    if what(&s,n) == syn_ast::IF {
+        let hit = at(&s,n,syn_ast::IF_THEN);
+        visit(&mut s,&mut families,&mut bodies,hit,depth+1);
+        let other = at(&s,n,syn_ast::IF_ELSE);
+        if other != 0 && what(&s,other) == syn_ast::BLOCK { visit(&mut s,&mut families,&mut bodies,other,depth+1); }
+        return;
+    }
+    if what(&s,n) != syn_ast::MATCH { return; }
+    let arms = at(&s,n,syn_ast::MATCH_ARMS);
+    if length(&s,arms) == 2 {
+        let left = at(&s,nth(&s,arms,0),syn_ast::ARM_BODY);
+        let right = at(&s,nth(&s,arms,1),syn_ast::ARM_BODY);
+        if what(&s,left) == syn_ast::BLOCK && what(&s,right) == syn_ast::BLOCK {
+            if span != 0 { join(&mut s,&mut families,&mut bodies,n,span,left,right); }
+            both_arms(&mut s,&mut families,&mut bodies,left,right);
+        }
+    }
+    for i in 0usize..length(&s,arms) {
+        let body = at(&s,nth(&s,arms,i),syn_ast::ARM_BODY);
+        if what(&s,body) == syn_ast::BLOCK { visit(&mut s,&mut families,&mut bodies,body,depth+1); }
+    }
+}
+
+// Whether two neighbours may trade places: bindings and assignments, but not
+// two assignments.
+fn may_swap(s: &Near, a: usize, b: usize) -> bool {
+    (is_let(&s,a) && (is_let(&s,b) || is_assign(&s,b))) || (is_assign(&s,a) && is_let(&s,b))
+}
+
+// From the exits back to the entry.
+fn visit(s: &mut Near, families: &mut List, bodies: &mut List, block: usize, depth: usize) uses alloc {
+    if depth > DEPTH || s.count >= s.limit { return; }
+    let stmts = at(&s,block,syn_ast::BLOCK_STATEMENTS);
+    let tail = at(&s,block,syn_ast::BLOCK_TAIL);
+    let n = length(&s,stmts);
+    if tail != 0 { control(&mut s,&mut families,&mut bodies,tail,tail,depth); }
+    for k in 0usize..n {
+        if s.count >= s.limit { return; }
+        let stmt = nth(&s,stmts,n-1-k);
+        if what(&s,stmt) != syn_ast::EXPR_STATEMENT { continue; }
+        let inner = at(&s,stmt,syn_ast::EXPR_STATEMENT_EXPR);
+        let span = if tail == 0 && k == 0 { stmt } else { 0 };
+        control(&mut s,&mut families,&mut bodies,inner,span,depth);
+    }
+    let found = exits(&mut s,block);
+    for i in 0usize..found.len() { emit_rule(&mut s,&mut families,&mut bodies,found[i]); }
+    for k in 1usize..n {
+        if s.count >= s.limit { return; }
+        let a = nth(&s,stmts,n-1-k);
+        let b = nth(&s,stmts,n-k);
+        if !may_swap(&s,a,b) { continue; }
+        let mut text: Vec<u8> = vec_new();
+        code(&s,&mut text,b);
+        byte(&mut text,10);
+        code(&s,&mut text,a);
+        let from = lo(&s,a);
+        let to = hi(&s,b);
+        let id = change(&mut s,INVERT,from,to,&text);
+        emit(&mut s,&mut families,&mut bodies,b"swap-adjacent",id,id,false);
+    }
+}
+
+pub fn neighbors(body: &[u8], limit: usize, families: &mut List, bodies: &mut List) uses alloc {
+    if limit == 0 || body.len() > MAX_BYTES { return; }
+    let source = wrap(&body);
+    let mut original: Vec<u8> = vec_new();
+    if !formatted(&source,&mut original) { return; }
+    let mut p = syn_parse::parser();
+    let file = syn_parse::parse(&mut p,&source,0,syn_ast::ROLE_IMPL);
+    if diag::error_count(&p.diags) > 0 { return; }
+    let items = get(&p.tree,file,syn_ast::FILE_ITEMS);
+    if syn_ast::len(&p.tree,items) != 1 { return; }
+    let item = syn_ast::item(&p.tree,items,0);
+    if kind(&p.tree,item) != syn_ast::FN_ITEM { return; }
+    let root = get(&p.tree,item,syn_ast::FN_BODY);
+    if root == 0 { return; }
+    let mut seen = cert_text::list();
+    cert_text::push(&mut seen,&original);
+    let texts = cert_text::list();
+    let mut s = Near { source: source, parser: p, limit: limit, count: 0, seen: seen, edits: vec_new(), texts: texts };
+    visit(&mut s,&mut families,&mut bodies,root,0);
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+// Two arms that repeat the same exit. The join has to keep what comes before.
+const TWO_ARMS: [u8; 223] = b"{ match s.key { Some(x) => { let v = x; let ok = test(v, s.limit); s.n = 2; if ok { return v; } return 0; }, None => { s.key = Some(1u8); let v = 1u8; let ok = test(v, s.limit); s.n = 2; if ok { return v; } return 0; }, } }";
+
+fn times(text: &[u8], part: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        if text.len()-i >= part.len() && std::bytes::equal(&text[i..i+part.len()],&part) { n += 1; }
+    }
+    n
+}
+
+fn none_of(body: &[u8], limit: usize) -> bool uses alloc {
+    let mut families = cert_text::list();
+    let mut bodies = cert_text::list();
+    neighbors(&body,limit,&mut families,&mut bodies);
+    cert_text::entries(&families) == 0 && cert_text::entries(&bodies) == 0
+}
+
+#[test]
+fn a_join_keeps_the_start_of_each_arm_and_one_exit() uses alloc {
+    let mut families = cert_text::list();
+    let mut bodies = cert_text::list();
+    neighbors(&TWO_ARMS,32,&mut families,&mut bodies);
+    let n = cert_text::entries(&bodies);
+    assert n > 2 && cert_text::entries(&families) == n;
+    assert cert_text::compare_entry(&families,0,b"join-common-exit") == 0;
+    let first = cert_text::entry(&bodies,0);
+    assert times(&first,b"let v = match s.key") == 1;
+    assert times(&first,b"test(") == 1;
+    assert times(&first,b"s.key =") == 1;
+    let mut mixed = false;
+    let mut both = false;
+    for i in 0usize..n {
+        if cert_text::compare_entry(&families,i,b"schedule-mixed-arms") == 0 { mixed = true; }
+        if cert_text::compare_entry(&families,i,b"schedule-both-arms") == 0 { both = true; }
+        let text = cert_text::entry(&bodies,i);
+        for k in 0usize..i { assert cert_text::compare_entry(&bodies,k,&text) != 0; }
+    }
+    assert mixed && both;
+    let mut few = cert_text::list();
+    let mut texts = cert_text::list();
+    neighbors(&TWO_ARMS,2,&mut few,&mut texts);
+    assert cert_text::entries(&texts) == 2;
+    for i in 0usize..2 {
+        let name = cert_text::entry(&few,i);
+        let text = cert_text::entry(&texts,i);
+        assert cert_text::compare_entry(&families,i,&name) == 0;
+        assert cert_text::compare_entry(&bodies,i,&text) == 0;
+    }
+}
+
+#[test]
+fn no_limit_and_no_single_body_have_no_neighbors() uses alloc {
+    assert none_of(&TWO_ARMS,0);
+    assert none_of(b"{ let x = ; }",8);
+    assert none_of(b"{} fn extra() {}",8);
+}

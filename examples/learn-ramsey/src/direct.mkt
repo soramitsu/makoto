@@ -1,0 +1,168 @@
+// Independent reference. It sees only an adjacency matrix and visits every
+// 5-subset. It shares no code with the subset transform or the edge search.
+pub struct Tally {
+    pub visited: u64,
+    pub cliques: u64,
+    pub independent: u64,
+}
+
+pub fn valid(n: usize, adj: &[u64]) -> bool {
+    if n == 0 || n > 63 || adj.len() < n { return false; }
+    for i in 0usize..n {
+        if adj[i] >> (n as u32) != 0 || (adj[i] >> (i as u32)) & 1 != 0 { return false; }
+        for j in 0usize..n {
+            if (adj[i] >> (j as u32)) & 1 != (adj[j] >> (i as u32)) & 1 { return false; }
+        }
+    }
+    true
+}
+
+pub fn count(n: usize, adj: &[u64]) -> Option<Tally> {
+    if !valid(n,&adj) { return None; }
+    let mut t = Tally { visited: 0, cliques: 0, independent: 0 };
+    for a in 0usize..n {
+        for b in (a+1)..n {
+            let e2 = (adj[a] >> (b as u32)) & 1;
+            for c in (b+1)..n {
+                let e3 = e2+((adj[a] >> (c as u32)) & 1)+((adj[b] >> (c as u32)) & 1);
+                for d in (c+1)..n {
+                    let e4 = e3+((adj[a] >> (d as u32)) & 1)+((adj[b] >> (d as u32)) & 1)
+                           +((adj[c] >> (d as u32)) & 1);
+                    for e in (d+1)..n {
+                        let edges = e4+((adj[a] >> (e as u32)) & 1)+((adj[b] >> (e as u32)) & 1)
+                                  +((adj[c] >> (e as u32)) & 1)+((adj[d] >> (e as u32)) & 1);
+                        t.visited += 1;
+                        if edges == 10 { t.cliques += 1; }
+                        if edges == 0 { t.independent += 1; }
+                    }
+                }
+            }
+        }
+    }
+    Some(t)
+}
+
+pub fn choose5(n: usize) -> u64 {
+    if n < 5 { return 0; }
+    let m = n as u64;
+    m*(m-1)*(m-2)*(m-3)*(m-4)/120
+}
+
+// Both colours together. Refuse malformed input and incomplete visits.
+pub fn total(n: usize, adj: &[u64]) -> Option<u64> {
+    match count(n,&adj) {
+        Some(t) => {
+            assert t.visited == choose5(n);
+            Some(t.cliques+t.independent)
+        }
+        None => None,
+    }
+}
+
+pub fn from_mask(n: usize, mask: u64, adj: &mut [u64]) {
+    for i in 0usize..adj.len() { adj[i] = 0; }
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if i == j { continue; }
+            let gap = if i > j { i-j } else { j-i };
+            let turn = if gap < n-gap { gap } else { n-gap };
+            if (mask >> ((turn-1) as u32)) & 1 != 0 { adj[i] = adj[i] | (1u64 << (j as u32)); }
+        }
+    }
+}
+
+// Delete one vertex and close the gap in the numbering.
+pub fn without(n: usize, adj: &[u64], gone: usize, out: &mut [u64]) {
+    assert gone < n && out.len() >= n;
+    for i in 0usize..out.len() { out[i] = 0; }
+    for i in 0usize..n {
+        if i == gone { continue; }
+        let row = if i > gone { i-1 } else { i };
+        for j in 0usize..n {
+            if j == gone || (adj[i] >> (j as u32)) & 1 == 0 { continue; }
+            let col = if j > gone { j-1 } else { j };
+            out[row] = out[row] | (1u64 << (col as u32));
+        }
+    }
+}
+
+// Quadratic residues modulo a prime congruent to 1 modulo 4.
+pub fn paley(p: usize, adj: &mut [u64]) {
+    for i in 0usize..adj.len() { adj[i] = 0; }
+    for i in 0usize..p {
+        for x in 1usize..p {
+            let j = (i+x*x)%p;
+            adj[i] = adj[i] | (1u64 << (j as u32));
+        }
+    }
+}
+
+#[test]
+fn paley_37_and_planted_sets() {
+    let mut adj = [0u64;64];
+    paley(37,&mut adj);
+    assert total(37,&adj) == Some(0u64);
+    let mut planted = [0u64;64];
+    for i in 0usize..37 { planted[i] = adj[i]; }
+    for i in 0usize..5 {
+        for j in 0usize..5 {
+            if i != j { planted[3*i] = planted[3*i] | (1u64 << ((3*j) as u32)); }
+        }
+    }
+    match count(37,&planted) {
+        Some(t) => { assert t.cliques > 0 && t.independent == 0 && t.visited == 435897; }
+        None => { assert false; }
+    }
+    for i in 0usize..5 {
+        for j in 0usize..5 {
+            if i != j { planted[3*i] = planted[3*i] & (u64::MAX^(1u64 << ((3*j) as u32))); }
+        }
+    }
+    match count(37,&planted) {
+        Some(t) => { assert t.cliques == 0 && t.independent > 0; }
+        None => { assert false; }
+    }
+}
+
+#[test]
+fn complete_empty_and_malformed() {
+    let mut adj = [0u64;64];
+    match count(12,&adj) {
+        Some(t) => { assert t.visited == 792 && t.cliques == 0 && t.independent == 792; }
+        None => { assert false; }
+    }
+    for i in 0usize..12 { adj[i] = 4095u64^(1u64 << (i as u32)); }
+    match count(12,&adj) {
+        Some(t) => { assert t.cliques == 792 && t.independent == 0; }
+        None => { assert false; }
+    }
+    assert choose5(43) == 962598 && choose5(4) == 0;
+    assert total(12,&adj[0..11]) == None && total(0,&adj) == None && total(64,&adj) == None;
+    adj[3] = adj[3]^2;
+    assert total(12,&adj) == None;
+    adj[3] = adj[3]^10;
+    assert total(12,&adj) == None;
+    adj[3] = adj[3]^8;
+    adj[4] = adj[4] | 4096;
+    assert total(12,&adj) == None;
+}
+
+#[test]
+fn deleting_vertices() {
+    let mut adj = [0u64;64];
+    let mut less = [0u64;64];
+    for i in 0usize..11 { adj[i] = 2047u64^(1u64 << (i as u32)); }
+    // Every 5-set through the deleted vertex disappears.
+    without(11,&adj,4,&mut less);
+    for i in 0usize..10 { assert less[i] == 1023u64^(1u64 << (i as u32)); }
+    assert less[10] == 0 && total(10,&less) == Some(252u64);
+    // Paley 37 plus a twin of vertex 0 fails until the twin is removed.
+    paley(37,&mut adj);
+    adj[37] = adj[0] | 1;
+    for i in 0usize..37 { if (adj[37] >> (i as u32)) & 1 != 0 { adj[i] = adj[i] | (1u64 << 37); } }
+    match total(38,&adj) { Some(x) => { assert x > 0; } None => { assert false; } }
+    without(38,&adj,37,&mut less);
+    assert total(37,&less) == Some(0u64);
+    without(38,&adj,0,&mut less);
+    assert total(37,&less) == Some(0u64);
+}

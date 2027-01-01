@@ -38,9 +38,11 @@ compile() {
     sh "$release/guard_observer/compile.sh" "$out/$1.lean" "$out" "$search"
 }
 observe() {
-    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-frame "$1" "$work/image" "$work/artifact" "$2"
+    sh "$native/core_observe.sh" frame "$1" "$work/image" "$work/artifact" "$2"
 }
 project=${MAKOTO_TERM_PROJECTION:-$(literal_build release/term_projection)}
+MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(literal_build core_observer)}
+export MAKOTO_CORE_OBSERVER
 primitive_modules() {
     "$checker" primitives "$work/artifact" >"$work/selected"
     observe primitive "$work/selected" >"$work/traces"
@@ -176,7 +178,7 @@ prove_writers() {
         jq -ce --rawfile audit "$audit" '.+{$audit}' "$work/trace" >"$work/request"
         "$project" refusal "$work/request" >"$work/packet"
         module=$(jq -er '.[0]' "$work/packet")
-        [[ $module =~ ^(Seal|Copy)WriterRefusal$ ]]
+        [[ $module =~ ^(Seal|Copy)WriterRefusal$ ]] || return 1
         jq -ejr '.[1]' "$work/packet" >"$out/$entry/$module.lean"
         search=$out/$entry:$search
         sat "$out/$entry" "$module"
@@ -234,7 +236,7 @@ prove_word() {
     cmp "$writers/header-writer.json" "$work/writer" >&2
     cmp "$work/definitions" "$header/MakotoPkg/Defs.lean" >&2
     for name in image artifact core ofuda definitions source-replay.jsonl; do cmp "$inputs/$name" "$work/$name" >&2; done
-    [[ ! -d $out/frame-word.json ]]
+    [[ ! -d $out/frame-word.json ]] || return 1
     mv "$work/report" "$out/frame-word.json"
 }
 if [[ $mode = all ]]; then

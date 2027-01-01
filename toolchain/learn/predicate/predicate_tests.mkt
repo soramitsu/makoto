@@ -1,0 +1,546 @@
+// Public fit and prediction checks independent of the timing harness.
+// Each standalone sample contains the row, position byte and stop bit.
+// Run the public evaluator as well as split's independent tree replay.
+#[test]
+fn direct_decisions() uses alloc {
+    let xor = [0u8,0,0,0, 0,1,0,1, 1,0,0,1, 1,1,0,0];
+    let mut rule: Vec<u64> = vec_new();
+    assert split::fit(&xor,0,2,&mut rule) == Some(true);
+    for i in 0usize..4 {
+        let stop = xor[4*i] != xor[4*i+1];
+        assert decision::evaluate(&rule,&xor[4*i..4*i+2],&xor[0..0],0) == Some(stop);
+    }
+
+    let mut inputs = [0u8;40];
+    for truth in 0usize..256 {
+        for i in 0usize..8 {
+            for b in 0usize..3 { inputs[5*i+b] = ((i >> (b as u32)) & 1) as u8; }
+            inputs[5*i+4] = ((truth >> (i as u32)) & 1) as u8;
+        }
+        let mut tree: Vec<u64> = vec_new();
+        assert split::fit(&inputs,0,3,&mut tree) == Some(true);
+        for i in 0usize..8 {
+            let answer = decision::evaluate(&tree,&inputs[5*i..5*i+3],&inputs[0..0],0);
+            assert answer == Some(inputs[5*i+4] == 1);
+        }
+    }
+}
+
+#[test]
+fn row_parity_and_wrapped_position() uses alloc {
+    let mut data = [0u8;1536];
+    for i in 0usize..256 {
+        data[3*i] = i as u8;
+        let mut parity = 0usize;
+        for j in 0usize..8 { parity = parity ^ ((i >> (j as u32)) & 1); }
+        data[3*i+2] = parity as u8;
+    }
+    let mut tree: Vec<u64> = vec_new();
+    assert split::fit(&data[0..768],0,1,&mut tree) == Some(true);
+    for i in 0usize..256 {
+        let answer = decision::evaluate(&tree,&data[3*i..3*i+1],&data[0..0],0);
+        assert answer == Some(data[3*i+2] == 1);
+    }
+    for i in 0usize..512 {
+        data[3*i] = 0;
+        data[3*i+1] = (i%256) as u8;
+        data[3*i+2] = if i%256 == 17 { 1u8 } else { 0u8 };
+    }
+    let mut phase: Vec<u64> = vec_new();
+    assert split::fit(&data,0,1,&mut phase) == Some(true);
+    for i in 0usize..512 {
+        assert decision::evaluate(&phase,&data[0..1],&data[0..0],i) == Some(i%256 == 17);
+    }
+    let bad_bit = [4u64,12,8,2, 1,0,0,0, 0,0,0,0];
+    assert decision::evaluate(&bad_bit,&data[0..1],&data[0..0],0) == None;
+}
+
+fn size(graphs: &[u64], labels: &[u8], lengths: &[usize], limits: &[usize]) -> Option<usize> uses alloc {
+    let model = predicate::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&limits)?;
+    Some(model.len())
+}
+
+fn censored() -> Option<()> uses alloc {
+    let graphs = [1u64,1,0,0,7,0,0, 1,1,0,0,7,0,0];
+    let labels = [7u8;1];
+    let lengths = [0usize,1];
+    let observed = [1usize,2];
+    let mixed = [0usize,2];
+    let zero = [0usize;2];
+    // Both censored, both natural but contradictory, or just the second
+    // natural. A zero limit supplies no decision for the starting row.
+    assert size(&graphs,&labels,&lengths,&lengths) == Some(0usize);
+    assert size(&graphs,&labels,&lengths,&observed) == Some(0usize);
+    let learned = size(&graphs,&labels,&lengths,&mixed)?;
+    assert learned > 0;
+    assert size(&graphs,&labels,&lengths,&zero) == None;
+    assert size(&graphs,&labels,&lengths,&mixed[0..1]) == None;
+    let model = predicate::fit_graph(&graphs,&labels[0..0],&zero,1,0,1,1,1,&lengths)?;
+    let end = 1+sequence::GRAPH+decoder::WORDS;
+    assert model.len() == end+4 && model[end] == 1;
+    let unseen = [1u64,1,0,0,64,0,0];
+    let bytes = predicate::predict(&unseen,&model,Some(usize::MAX),true,0)?;
+    assert bytes.len() == 0;
+    Some(())
+}
+
+#[test]
+fn caps_do_not_invent_stops() uses alloc { assert censored() == Some(()); }
+
+fn malformed(input: &[u64], target: &[u8], limits: &[usize]) -> Option<usize> uses alloc {
+    let mut rejected: Vec<u8> = vec_new();
+    let v = predicate::fit_graph_until(&input,&target,&limits[0..0],1,0,1,1,1,&limits,1,&mut rejected)?;
+    Some(v.len())
+}
+
+fn callback() -> Option<()> uses alloc {
+    let input = [1u64,1,0,0,7,0,0];
+    let target = [7u8;257];
+    let lengths = [257usize;1];
+    let limits = [300usize;1];
+    let mut answers: Vec<u8> = vec_new();
+    let model = predicate::fit_graph_until(&input,&target,&lengths,1,0,1,1,1,&limits,1,&mut answers)?;
+    assert model.len() > 0 && answers.len() == 257;
+    let bytes = predicate::predict_until(&input,&model,None,1)?;
+    assert bytes.len() == 257;
+    for i in 0usize..257 { assert bytes[i] == 7 && answers[i] == bytes[i]; }
+    let prefix = predicate::predict_until(&input,&model,Some(2usize),1)?;
+    assert prefix.len() == 2;
+    let mut rejected: Vec<u8> = vec_new();
+    // A bad input shape is different from a callback refusing a trial.
+    assert malformed(&input,&target[0..1],&limits) == None;
+    let no_match = predicate::fit_graph_until(&input,&target,&lengths,1,0,1,1,1,&limits,99,&mut rejected)?;
+    assert no_match.len() == 0 && rejected.len() == 0;
+    // A one-row sequence needs both continue and stop. A refusal and
+    // either constant decision fail even with the correct predicted row.
+    let graph = [1u64,1,0,0,2,0,0];
+    let label = [2u8];
+    let one = [1usize];
+    let ids = [99usize,5,6];
+    let mut calls = [0u64;1];
+    for i in 0usize..ids.len() {
+        let m = predicate::fit_graph_observed(&graph,&label,&one,1,0,1,1,1,&one[0..0],ids[i],
+                                               &mut rejected,&mut calls)?;
+        assert calls[0] > 0 && m.len() == 0 && rejected.len() == 0;
+    }
+    Some(())
+}
+
+#[test]
+fn callback_replay_crosses_a_position_wrap() uses alloc { assert callback() == Some(()); }
+
+fn replay_mixed_limits() -> Option<()> uses alloc {
+    let inputs = [1u64,1,0,0,0,0,0, 1,1,0,0,7,0,0, 1,1,0,0,12,0,0];
+    let lengths = [0usize,257,3];
+    let limits = [1usize,300,3];
+    let mut labels = [7u8;260];
+    for i in 257usize..260 { labels[i] = 12; }
+    let mut answers: Vec<u8> = vec_new();
+    let mut trace = [0u64;1311];
+    let model = predicate::fit_graph_observed(&inputs,&labels,&lengths,1,0,1,1,1,&limits,4,
+                                              &mut answers,&mut trace)?;
+    assert trace[0] == 1+258+3;
+    for i in 0usize..262 {
+        let at = 1+5*i;
+        let mut start = 0usize;
+        let mut x = 0u64;
+        if i >= 259 { start = 259; x = 12; }
+        else if i > 0 { start = 1; x = 7; }
+        assert trace[at] == (i-start) as u64;
+        assert trace[at+1] == 1 && trace[at+2] == 1;
+        assert trace[at+3] == x && trace[at+4] == x;
+    }
+    assert answers.len() == labels.len();
+    for i in 0usize..labels.len() { assert answers[i] == labels[i]; }
+
+    // Use the caller's rule on the three training graphs and a new
+    // context. The capped graph must never expose its fourth row.
+    let mut graph = [1u64,1,0,0,0,0,0];
+    let values = [0u64,7,12,3];
+    let mut calls = 0usize;
+    let mut row = [0u8;1];
+    for k in 0usize..4 {
+        graph[4] = values[k];
+        let mut cap: Option<usize> = None;
+        if k < 3 { cap = Some(limits[k]); }
+        let mut reader = predicate::open_until(&graph,&model,cap)?;
+        let mut n = 0usize;
+        while true {
+            let j = match predicate::candidate(&mut reader,&mut row) {
+                Some(i) => i, None => { break; },
+            };
+            assert reader.width == 1 && reader.ctx[0] == values[k] as u8;
+            assert j == n && row[0] == reader.ctx[0];
+            calls += 1;
+            let keep = predicate::decide(&mut reader,row[0] == 0 || j == 257)?;
+            if keep { n += 1; }
+        }
+        if k < 3 { assert n == lengths[k]; } else { assert n == 257; }
+        if k == 2 { assert calls == 1+258+3; }
+    }
+    assert calls == 1+258+3+258;
+    Some(())
+}
+
+#[test]
+fn caller_stops_an_unseen_graph_at_257() uses alloc { assert replay_mixed_limits() == Some(()); }
+
+fn empty_fit(inputs: &[u64], roots: &[usize], caps: &[usize], trace: &mut [u64]) -> Option<usize> uses alloc {
+    let zero = [0usize;3];
+    let labels = [0u8;1];
+    let mut empty: Vec<u8> = vec_new();
+    let model = predicate::fit_tree_observed(&inputs,2,2,&roots,&labels[0..0],&zero,2,2,&caps,99,
+                                             &mut empty,&mut trace)?;
+    assert empty.len() == 0 && model.len() > 0;
+    Some(model.len())
+}
+
+fn callback_forest() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let inputs = [3u64,6,m,m, 7,4,m,m, 20,1,m,m];
+    let roots = [0usize,1,2];
+    let limits = [0usize,2,4];
+    let labels = [7u8,4,6,5,20,1,19,2,18,3,17,4];
+    let mut answers: Vec<u8> = vec_new();
+    let mut trace = [0u64;31];
+    let model = predicate::fit_tree_observed(&inputs,2,2,&roots,&labels,&limits,2,2,&limits,6,
+                                             &mut answers,&mut trace)?;
+    assert model.len() > 0 && answers.len() == labels.len();
+    for i in 0usize..labels.len() { assert answers[i] == labels[i]; }
+    let positions = [0u64,1,0,1,2,3];
+    assert trace[0] == 6;
+    for i in 0usize..6 {
+        let at = 1+5*i;
+        let x = if i < 2 { 7u64 } else { 20u64 };
+        let y = if i < 2 { 4u64 } else { 1u64 };
+        let j = positions[i];
+        assert trace[at] == j && trace[at+1] == 2 && trace[at+2] == 2;
+        assert trace[at+3] == x-j+256*(y+j) && trace[at+4] == x+256*y;
+    }
+    // Zero budgets never reach the supplied callback, even one that
+    // would refuse every row. No natural ending is required here.
+    let zero = [0usize;3];
+    let skipped = empty_fit(&inputs,&roots,&zero,&mut trace)?;
+    assert skipped > 0 && trace[0] == 0;
+    assert empty_fit(&inputs,&roots,&zero[0..1],&mut trace) == None && trace[0] == 0;
+    Some(())
+}
+
+#[test]
+fn callbacks_accept_fully_censored_forests() uses alloc { assert callback_forest() == Some(()); }
+
+fn tree_model() -> Option<Vec<u64>> uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;26];
+    let mut lengths = [0usize;26];
+    let mut limits = [0usize;26];
+    let n = observations::training(observations::THRESHOLDS,&mut inputs,&mut labels,
+                                   &mut roots,&mut lengths,&mut limits);
+    assert n == 26;
+    predicate::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits)
+}
+
+fn prediction_size(leaf: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let bytes = predicate::predict(&leaf,&model,Some(0usize),true,0)?;
+    Some(bytes.len())
+}
+
+fn callback_width(input: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let reader = predicate::open_until(&input,&model,Some(0usize))?;
+    Some(reader.width)
+}
+
+fn row_count(input: &[u64], model: &[u64], cap: usize) -> Option<usize> uses alloc {
+    let table = predicate::predict_rows(&input,&model,Some(cap))?;
+    Some(table.len())
+}
+
+fn transfer(row: &[u8], i: usize) -> bool {
+    row.len() == 2 && row[0] == (13-i) as u8 && row[1] == (1+i) as u8
+}
+
+fn lazy_branch(branch: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let end = trials::boundary(&model,4)?;
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;89];
+    let mut row = [0u8;2];
+    let width = predicate::open(&branch,&model,None,&mut ctx,&mut state)?;
+    assert width == 2 && ctx[0] == 13 && ctx[1] == 1;
+    assert !decision::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row[0..1]);
+    for i in 0usize..3 {
+        assert decision::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+        assert transfer(&row,i);
+    }
+    assert decision::remaining(&state) == sequence::DEFAULT_LIMIT-3;
+    let tail = decision::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+    assert tail.len() == 10;
+    for i in 0usize..5 { assert transfer(&tail[2*i..2*i+2],3+i); }
+    assert decision::remaining(&state) == 0;
+    assert !decision::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    let empty = decision::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+    assert empty.len() == 0;
+
+    assert predicate::open(&branch,&model,Some(1usize),&mut ctx,&mut state) == Some(width);
+    assert decision::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    assert transfer(&row,0) && decision::remaining(&state) == 0;
+    assert predicate::open(&branch,&model,None,&mut ctx,&mut state) == Some(width);
+    assert predicate::open(&branch[4..8],&model,Some(0usize),&mut ctx,&mut state) == None;
+    assert decision::remaining(&state) == 0;
+    assert !decision::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    Some(())
+}
+
+fn callback_branch(branch: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let mut row = [0u8;2];
+    let mut reader = predicate::open_until(&branch,&model,Some(1024usize))?;
+    assert reader.width == 2 && reader.channels == 2;
+    assert predicate::decide(&mut reader,false) == None;
+    assert predicate::candidate(&mut reader,&mut row[0..1]) == None;
+    let mut emitted = 0usize;
+    for i in 0usize..5 {
+        assert predicate::candidate(&mut reader,&mut row) == Some(i);
+        assert predicate::candidate(&mut reader,&mut row) == None;
+        assert reader.ctx[0] == 13 && reader.ctx[1] == 1 && transfer(&row,i);
+        let accept = predicate::decide(&mut reader,i == 4)?;
+        if accept { emitted += 1; }
+    }
+    assert emitted == 4 && predicate::candidate(&mut reader,&mut row) == None;
+    assert predicate::decide(&mut reader,false) == None;
+    // Override the learned ending at eight. Even after saturation, every
+    // candidate must reach the caller with its full position.
+    let mut long = predicate::open_until(&branch,&model,Some(usize::MAX))?;
+    let mut saturated = 0usize;
+    for i in 0usize..1026 {
+        let index = predicate::candidate(&mut long,&mut row)?;
+        assert index == i;
+        if row[0] == 0 && row[1] == 255 { saturated += 1; }
+        let stop = index > 1024 && saturated == 1026-254;
+        assert predicate::decide(&mut long,stop) == Some(i < 1025);
+    }
+    assert predicate::candidate(&mut long,&mut row) == None;
+    for cap in 0usize..3 {
+        let mut short = predicate::open_until(&branch,&model,Some(cap))?;
+        for i in 0usize..cap {
+            assert predicate::candidate(&mut short,&mut row) == Some(i);
+            assert predicate::decide(&mut short,false) == Some(true);
+        }
+        assert predicate::candidate(&mut short,&mut row) == None;
+    }
+    Some(())
+}
+
+fn forest_size(nodes: &[u64], roots: &[usize], model: &[u64], limits: &[usize]) -> Option<usize> uses alloc {
+    let mut offsets = [0usize;4];
+    let bytes = predicate::predict_forest(&nodes,&roots,&model,&limits,&mut offsets)?;
+    Some(bytes.len())
+}
+
+fn check_forest() -> Option<()> uses alloc {
+    let mut model = tree_model()?;
+    let m = u64::MAX;
+    let nodes = [7u64,0,m,m, 6,1,0,m, 2,7,m,m, 11,6,m,m];
+    let roots = [1usize,2,3];
+    let limits = [1usize,12,6];
+    let mut offsets = [0usize;4];
+    let bytes = predicate::predict_forest(&nodes,&roots,&model,&limits,&mut offsets)?;
+    let expected = [13u8,1,11,6,10,7,9,8];
+    assert offsets[0] == 0 && offsets[1] == 2 && offsets[2] == 2 && offsets[3] == 8;
+    for i in 0usize..8 { assert bytes[i] == expected[i]; }
+    // The first root totals [13,1]. Stop before the second byte reaches
+    // nine, or earlier if the caller limits the number of rows.
+    let full = predicate::predict_rows(&nodes[0..8],&model,None)?;
+    let prefix = predicate::predict_rows(&nodes[0..8],&model,Some(3usize))?;
+    assert full.len() == 8 && prefix.len() == 3;
+    for i in 0usize..8 { assert transfer(&full[i],i); }
+    for i in 0usize..3 { assert transfer(&prefix[i],i); }
+    assert row_count(&nodes[8..12],&model,12) == Some(0usize);
+    let broken = [0usize,1,3];
+    assert forest_size(&nodes,&broken,&model,&limits) == None;
+    assert forest_size(&nodes,&roots,&model,&limits[0..2]) == None;
+    // A right child of [10,0] contributes to the parent [3,1].
+    // One row of the caller's budget must preserve both channels.
+    let branch = [10u64,0,m,m, 3,1,m,0];
+    lazy_branch(&branch,&model)?;
+    callback_branch(&branch,&model)?;
+    let limited = predicate::predict(&branch,&model,Some(1usize),true,0)?;
+    assert limited.len() == 2 && limited[0] == 13 && limited[1] == 1;
+    let natural = predicate::predict(&branch,&model,None,true,0)?;
+    assert natural.len() == 16;
+    for i in 0usize..8 { assert transfer(&natural[2*i..2*i+2],i); }
+    // With no budget, malformed input must still fail validation.
+    assert prediction_size(&branch[0..0],&model) == None;
+    assert prediction_size(&branch[4..8],&model) == None;
+    assert callback_width(&branch[4..8],&model) == None;
+    let leaf = [6u64,9,m,m];
+    assert prediction_size(&leaf,&model) == Some(0usize);
+    assert callback_width(&leaf,&model) == Some(2usize);
+    assert row_count(&leaf,&model,0) == Some(0usize);
+    let start = 1+sequence::TREE+decoder::WORDS;
+    // The branch skipped by this input must still be checked.
+    let mut state = [0u64;89];
+    let mut ctx = [0u8;4];
+    assert predicate::open(&branch,&model,None,&mut ctx,&mut state) == Some(2usize);
+    model[start+9] = 5;
+    assert prediction_size(&leaf,&model) == None;
+    assert row_count(&leaf,&model,0) == None;
+    assert callback_width(&leaf,&model) == None;
+    assert predicate::open(&leaf,&model,Some(0usize),&mut ctx,&mut state) == None;
+    assert decision::remaining(&state) == 0;
+    model[0] = u64::MAX;
+    assert prediction_size(&leaf,&model) == None;
+    assert prediction_size(&leaf,&model[0..0]) == None;
+    Some(())
+}
+
+#[test]
+fn malformed_trees_and_empty_outputs() uses alloc { assert check_forest() == Some(()); }
+
+fn all_pairs() -> Option<()> uses alloc {
+    let model = tree_model()?;
+    let end = trials::boundary(&model,4)?;
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;89];
+    let m = u64::MAX;
+    let mut leaf = [0u64,0,m,m];
+    let mut emitted = 0usize;
+    for a in 0usize..256 {
+        leaf[0] = a as u64;
+        for b in 0usize..256 {
+            leaf[1] = b as u64;
+            let flat = predicate::predict(&leaf,&model,None,true,0)?;
+            let individual = predicate::predict(&leaf,&model,None,false,flat.len())?;
+            let width = predicate::open(&leaf,&model,None,&mut ctx,&mut state)?;
+            let lazy = decision::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+            assert lazy.len() == flat.len();
+            let mut i = 0usize;
+            while a > 2+i && b+i < 9 {
+                assert flat[2*i] == (a-i) as u8 && flat[2*i+1] == (b+i) as u8;
+                assert flat[2*i] == individual[2*i] && flat[2*i+1] == individual[2*i+1];
+                assert flat[2*i] == lazy[2*i] && flat[2*i+1] == lazy[2*i+1];
+                i += 1;
+            }
+            assert flat.len() == 2*i && individual.len() == 2*i;
+            emitted += i;
+        }
+    }
+    // Row k (starting at one) exists for 254-k choices of a and
+    // 10-k choices of b. Summing over k = 1..9 gives 11,265 rows.
+    assert emitted == 11265;
+    Some(())
+}
+
+#[test]
+fn tree_disjunction_for_every_byte_pair() uses alloc { assert all_pairs() == Some(()); }
+
+fn unlimited(graph: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let bytes = predicate::predict(&graph,&model,Some(usize::MAX),true,0)?;
+    Some(bytes.len())
+}
+
+fn single(row: &[u8], value: u8) -> bool {
+    row.len() == 1 && row[0] == value
+}
+
+fn lazy_bytes(graph: &[u64], model: &[u64], cap: usize) -> Option<Vec<u8>> uses alloc {
+    let end = trials::boundary(&model,4)?;
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;89];
+    let width = predicate::open(&graph,&model,Some(cap),&mut ctx,&mut state)?;
+    decision::rest(&mut state,&ctx[0..width],&model[end..model.len()])
+}
+
+// The decoder first reaches zero at 255. The next position with low
+// byte 254 is 510. A shortcut based only on the row would stop too soon.
+fn last_phase(graph: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let tree = [3u64,0,16,4, 3,12,270,3, 1,0,0,0, 0,0,0,0, 0,0,0,0];
+    let changed = predicate::replace(&model,&tree)?;
+    let caps = [254usize,255,256,509,510,511,usize::MAX];
+    for k in 0usize..caps.len() {
+        let cap = caps[k];
+        let flat = predicate::predict(&graph,&changed,Some(cap),true,0)?;
+        let lazy = lazy_bytes(&graph,&changed,cap)?;
+        let n = if cap < 510 { cap } else { 510usize };
+        assert flat.len() == n && lazy.len() == n;
+        for j in 0usize..n {
+            let expected = if j < 255 { (255-j) as u8 } else { 0u8 };
+            assert flat[j] == expected && lazy[j] == expected;
+        }
+    }
+    Some(())
+}
+
+fn graph_callback(model: &[u64]) -> Option<()> uses alloc {
+    let g = [1u64,1,0,0,7,0,0];
+    let limits = [0usize,2,sequence::DEFAULT_LIMIT];
+    let mut row = [0u8;1];
+    for k in 0usize..limits.len() {
+        let mut reader = predicate::open_until(&g,&model,Some(limits[k]))?;
+        let mut calls = 0usize;
+        let mut accepted = 0usize;
+        while true {
+            let i = match predicate::candidate(&mut reader,&mut row) {
+                Some(index) => index, None => { break; },
+            };
+            assert i == calls && reader.width == 1 && reader.ctx[0] == 7;
+            let expected = if i < 7 { (7-i) as u8 } else { 0u8 };
+            assert row[0] == expected;
+            calls += 1;
+            let keep = predicate::decide(&mut reader,i == 300)?;
+            if keep { accepted += 1; }
+        }
+        if k == 2 { assert accepted == 300 && calls == 301; }
+        else { assert accepted == limits[k] && calls == accepted; }
+    }
+    Some(())
+}
+
+fn graph_inputs() -> Option<()> uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;19];
+    let mut lengths = [0usize;19];
+    let mut limits = [0usize;19];
+    let n = observations::training(observations::EQUALITY,&mut inputs,&mut labels,
+                                   &mut roots,&mut lengths,&mut limits);
+    assert n == 19;
+    let model = predicate::fit_graph(&inputs,&labels,&lengths,1,0,1,1,1,&limits)?;
+    graph_callback(&model)?;
+    let caps = [0usize,1,8,257];
+    let mut graph = [1u64,1,0,0,0,0,0];
+    for x in 0usize..256 {
+        graph[4] = x as u64;
+        for k in 0usize..4 {
+            let flat = predicate::predict(&graph,&model,Some(caps[k]),true,0)?;
+            let steps = predicate::predict(&graph,&model,Some(caps[k]),false,0)?;
+            let lazy = lazy_bytes(&graph,&model,caps[k])?;
+            assert lazy.len() == flat.len();
+            let mut next = x;
+            let mut j = 0usize;
+            while j < caps[k] && next != 3 && next != 7 {
+                assert flat[j] == next as u8 && steps[j] == next as u8 && lazy[j] == next as u8;
+                j += 1;
+                if next > 0 { next -= 1; }
+            }
+            assert flat.len() == j && steps.len() == j;
+        }
+    }
+    assert unlimited(&graph,&model) == Some(248usize);
+    last_phase(&graph,&model)?;
+    graph[4] = 2;
+    assert unlimited(&graph,&model) == None;
+    assert row_count(&graph,&model,usize::MAX) == None;
+    let capped = predicate::predict(&graph,&model,None,true,0)?;
+    assert capped.len() == 4096;
+    // The context includes both occurrences of the loop.
+    let doubled = [1u64,2,0,0,5,0,0,0,0];
+    let out = predicate::predict(&doubled,&model,None,true,0)?;
+    assert out.len() == 3 && out[0] == 10 && out[1] == 9 && out[2] == 8;
+    let table = predicate::predict_rows(&doubled,&model,None)?;
+    assert table.len() == 3;
+    assert single(&table[0],10) && single(&table[1],9) && single(&table[2],8);
+    Some(())
+}
+
+#[test]
+fn equality_stops_for_all_graph_bytes_and_budgets() uses alloc { assert graph_inputs() == Some(()); }

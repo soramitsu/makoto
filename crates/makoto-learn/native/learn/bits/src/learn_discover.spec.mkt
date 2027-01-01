@@ -1,0 +1,194 @@
+use learn_bit_tree::Bit;
+use learn_failure::Failure;
+use ml_error::Error;
+use ml_sort::run;
+
+// Construct an acyclic network from observations without trying model families. A local
+// function is a complete table of measured answers. A hidden wire exists when two distinct
+// response patterns suffice to describe a subset of its pins. All result positions share one
+// pool of tables and nodes.
+
+#[derive(Copy)]
+pub enum Wire {
+    Input(Bit),
+    Value(bool),
+    Node(usize),
+}
+
+pub struct Node {
+    pub table: usize,
+    pub pins: Vec<Wire>,
+}
+
+/// Table address bit i is the value on pin i. Nodes are topologically ordered. The first output
+/// wire carries the least significant bit.
+pub struct Graph {
+    pub tables: Vec<Vec<bool>>,
+    pub nodes: Vec<Node>,
+    pub outputs: Vec<Wire>,
+    /// The number of input bits that `learn` found for each output, before it shared wires.
+    pub parent_counts: Vec<usize>,
+}
+
+impl Graph {
+    /// A graph without outputs.
+    pub fn new() -> Graph
+        ensures result.outputs.len() == 0 && result.nodes.len() == 0;
+
+    /// The input bits that outputs and nodes read, in order and once each.
+    pub fn active(&self) -> Result<Vec<Bit>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => run(v@, 0, v.len()),
+            Err(_) => true,
+        };
+
+    /// The number of nodes on the longest path. A node that reads a later one is an
+    /// `Error::Shape` without a message, and `learn` makes none.
+    pub fn depth(&self) -> Result<usize, Failure>
+        uses alloc
+        ensures self.nodes.len() == 0
+            ==> match result {
+                Ok(n) => n == 0,
+                Err(_) => true,
+            };
+
+    /// The number whose bit `i` is on output wire `i`. `None` when `row` lacks a column that
+    /// the graph reads, when there are more than 64 outputs, or when a node reads a later one or
+    /// an address outside its table. The error is a refused reservation.
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure>
+        uses alloc
+        ensures self.outputs.len() == 0 && self.nodes.len() == 0
+            ==> match result {
+                Ok(y) => y == Some(0u64),
+                Err(_) => true,
+            };
+
+    /// Whether two graphs are the same, node by node.
+    pub fn same(&self, other: &Graph) -> bool
+        ensures self.nodes.len() != other.nodes.len() ==> !result;
+
+    /// A copy.
+    pub fn copied(&self) -> Result<Graph, Failure>
+        uses alloc
+        ensures match result {
+            Ok(g) => g.nodes.len() == self.nodes.len() && g.tables.len() == self.tables.len(),
+            Err(_) => true,
+        };
+}
+
+example Graph::new() == Graph { tables: [], nodes: [], outputs: [], parent_counts: [] };
+example Graph::new() != Graph {
+    tables: [],
+    nodes: [Node { table: 0, pins: [] }],
+    outputs: [],
+    parent_counts: [],
+};
+example Graph::active(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }) == Ok([]);
+example Graph::active(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }) != Ok(
+    [Bit { column: 1, bit: 0 }, Bit { column: 0, bit: 0 }],
+);
+example Graph::depth(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }) == Ok(0);
+example Graph::depth(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }) != Ok(1);
+example Graph::predict(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }, [1]) == Ok(
+    Some(0),
+);
+example Graph::predict(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }, [1]) != Ok(
+    None,
+);
+example Graph::same(
+    Graph { tables: [], nodes: [], outputs: [], parent_counts: [] },
+    Graph { tables: [], nodes: [], outputs: [], parent_counts: [] },
+) == true;
+example Graph::same(
+    Graph { tables: [], nodes: [], outputs: [], parent_counts: [] },
+    Graph { tables: [], nodes: [Node { table: 0, pins: [] }], outputs: [], parent_counts: [] },
+) != true;
+example Graph::copied(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }) == Ok(
+    Graph { tables: [], nodes: [], outputs: [], parent_counts: [] },
+);
+example Graph::copied(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] }) != Ok(
+    Graph { tables: [[true]], nodes: [], outputs: [], parent_counts: [] },
+);
+
+/// Discover the wires and local functions of one multi-output graph. No teacher, field names,
+/// candidate operations or template library enter.
+///
+/// The observations are those of `learn_bit_tree::fit`. An output bit may depend on at most ten
+/// input bits, and the rows must cover all their assignments. The result predicts every row
+/// correctly, which `learn` checks before it returns.
+pub fn learn(rows: &[Vec<u64>], widths: &[u32], labels: &[u64], output_width: u32) -> Result<
+    Graph,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(g) => g.outputs.len() == output_width && g.parent_counts.len() == output_width,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(_) => rows.len() >= 1 && labels.len() == rows.len() && widths.len() >= 1,
+        Err(_) => true,
+    };
+
+example learn([], [1], [], 1) == Err(
+    Failure {
+        kind: Error::Shape,
+        text: [
+            98,
+            105,
+            116,
+            32,
+            116,
+            114,
+            101,
+            101,
+            115,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            114,
+            111,
+            119,
+            115,
+            32,
+            97,
+            110,
+            100,
+            32,
+            119,
+            105,
+            100,
+            116,
+            104,
+            115,
+            32,
+            105,
+            110,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            52,
+        ],
+    },
+);
+example learn([], [], [], 1) != Ok(Graph { tables: [], nodes: [], outputs: [], parent_counts: [] });

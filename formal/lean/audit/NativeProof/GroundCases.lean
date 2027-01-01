@@ -1,4 +1,4 @@
--- Printed from source terms and the actual successful Ukehi results.
+-- Printed from source terms and the results of the bounded evaluator.
 import audit.NativeProof.GroundValues
 
 namespace NativeProof.GroundCases

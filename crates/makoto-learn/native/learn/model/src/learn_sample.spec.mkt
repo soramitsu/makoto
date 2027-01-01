@@ -1,0 +1,108 @@
+use learn_failure::Failure;
+
+/// An inclusive range of integers. `min > max` is the empty range.
+#[derive(Copy)]
+pub struct Bounds {
+    pub min: i64,
+    pub max: i64,
+}
+
+impl Bounds {
+    /// Whether `value` lies in the range.
+    pub fn contains(&self, value: i64) -> bool
+        ensures result == (self.min <= value && value <= self.max);
+
+    /// Whether the range is nonempty and its ends lie between the least `i32` and the
+    /// greatest `u32`. Searches accept only such ranges.
+    pub fn supported(&self) -> bool
+        ensures result
+            == (self.min <= self.max && self.min >= i32::MIN as int && self.max <= u32::MAX as int);
+}
+
+example Bounds::contains(Bounds { min: 0, max: 9 }, 9) == true;
+example Bounds::contains(Bounds { min: 0, max: 9 }, 10) != true;
+example Bounds::supported(Bounds { min: 0, max: 9 }) == true;
+example Bounds::supported(Bounds { min: 9, max: 0 }) != true;
+
+/// One observation: the integer features of an input and the label measured for it.
+pub struct Sample {
+    pub x: Vec<i64>,
+    pub y: i64,
+}
+
+/// `bias + sum weights[i] * row[i]`.
+pub struct Linear {
+    pub bias: i64,
+    pub weights: Vec<i64>,
+}
+
+impl Linear {
+    /// The value on `row`, or `None` when the row has another length or when a product or a
+    /// partial sum does not fit. The sum starts at the bias and goes in index order.
+    pub fn value(&self, row: &[i64]) -> Option<i64>
+        ensures row.len() != self.weights.len() ==> result == None
+        ensures row.len() == 0 && self.weights.len() == 0 ==> result == Some(self.bias);
+
+    /// Whether both have the same bias and weights.
+    pub fn same(&self, other: &Linear) -> bool
+        ensures result == (self.bias == other.bias && self.weights@ == other.weights@);
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Linear, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.bias == self.bias && v.weights.len() == self.weights.len(),
+            Err(_) => true,
+        };
+}
+
+example Linear::value(Linear { bias: 1, weights: [2, -3] }, [10, 4]) == Some(9);
+example Linear::value(Linear { bias: 1, weights: [2, -3] }, [10]) != Some(21);
+example Linear::same(Linear { bias: 1, weights: [2] }, Linear { bias: 1, weights: [2] }) == true;
+example Linear::same(Linear { bias: 1, weights: [2] }, Linear { bias: 1, weights: [3] }) != true;
+example Linear::copied(Linear { bias: 1, weights: [2] }) == Ok(Linear { bias: 1, weights: [2] });
+example Linear::copied(Linear { bias: 1, weights: [2] }) != Ok(Linear { bias: 1, weights: [] });
+
+/// Whether two slices hold the same integers.
+pub fn equal(a: &[i64], b: &[i64]) -> bool
+    ensures result == (a@ == b@);
+
+example equal([1, 2], [1, 2]) == true;
+example equal([1, 2], [1, 3]) != true;
+
+/// The features of all rows in one table, one row of `cols` cells after another. A row of
+/// another length is `Error::Shape`.
+pub fn table(rows: &[Sample], cols: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows.len() * cols,
+        Err(_) => true,
+    };
+
+example table([Sample { x: [1, 2], y: 7 }, Sample { x: [3, 4], y: 8 }], 2) == Ok([1, 2, 3, 4]);
+example table([Sample { x: [1, 2], y: 7 }, Sample { x: [3, 4], y: 8 }], 2) != Ok([1, 2]);
+
+/// The labels of all rows.
+pub fn labels(rows: &[Sample]) -> Result<Vec<i64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows.len(),
+        Err(_) => true,
+    };
+
+example labels([Sample { x: [1, 2], y: 7 }, Sample { x: [3, 4], y: 8 }]) == Ok([7, 8]);
+example labels([Sample { x: [1, 2], y: 7 }, Sample { x: [3, 4], y: 8 }]) != Ok([7]);
+
+/// Copies of the rows at the given positions, in their order. A position outside `rows` is
+/// `Error::Shape`.
+pub fn chosen(rows: &[Sample], order: &[usize]) -> Result<Vec<Sample>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == order.len(),
+        Err(_) => true,
+    };
+
+example chosen([Sample { x: [1], y: 7 }, Sample { x: [3], y: 8 }], [1]) == Ok(
+    [Sample { x: [3], y: 8 }],
+);
+example chosen([Sample { x: [1], y: 7 }, Sample { x: [3], y: 8 }], [1]) != Ok([]);

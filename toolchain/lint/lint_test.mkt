@@ -1,0 +1,59 @@
+// What a case of the reference cannot show: clauses without a place in a file
+// and identities that point nowhere. The programs are written by hand.
+use core_types::put;
+
+fn program(examples: &[u8], clauses: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{\"consts\":[],\"entry\":null,\"examples\":[");
+    put(&mut out,&examples);
+    put(&mut out,b"],\"files\":[\"src/main.mkt\"],\"fns\":[],\"lemmas\":[{\"body\":null,\"decreases\":[],\"ensures\":[],\"locals\":[],\"name\":{\"module\":\"main\",\"name\":\"l\"},\"params\":[],\"public\":false,\"requires\":[");
+    put(&mut out,&clauses);
+    put(&mut out,b"],\"span\":{\"file\":0,\"hi\":9,\"lo\":4}}],\"package\":\"t\",\"spec_fns\":[],\"types\":[]}");
+    out
+}
+
+fn findings(text: &[u8], list: &mut diag::Diagnostics) -> Option<()> uses alloc {
+    let schema = image::schema()?;
+    let core = image::decode(&schema,wire::root(&schema),&text)?;
+    let mut files = diag::sources();
+    let main = diag::add_source(&mut files,b"src/main.mkt",b"axiom l()\n");
+    lint::lint(&core,&files,true,&mut list);
+    Some(())
+}
+
+fn found(examples: &[u8], clauses: &[u8]) -> diag::Diagnostics uses alloc {
+    let mut list = diag::diagnostics();
+    let text = program(&examples,&clauses);
+    match findings(&text,&mut list) { Some(_) => {}, None => { assert false; }, }
+    list
+}
+
+#[test]
+fn a_clause_without_a_place_is_reported_at_its_item() uses alloc {
+    let list = found(b"",b"{\"origin\":\"Inline\",\"prop\":{\"kind\":{\"Bool\":false},\"span\":{\"file\":0,\"hi\":3,\"lo\":2},\"ty\":\"Bool\"},\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}}");
+    // The first finding is the keyword.
+    assert diag::count(&list) == 2;
+    let contradiction = diag::has_code(&list,1,b"H0001");
+    assert contradiction;
+    let at = diag::place(&list,1);
+    assert at.file == 0 && at.lo == 4 && at.hi == 9;
+}
+
+#[test]
+fn an_example_of_no_function_is_ignored() uses alloc {
+    let list = found(b"{\"args\":[],\"callee\":7,\"name\":{\"module\":\"main\",\"name\":\"e\"},\"outcome\":null,\"positive\":true,\"span\":{\"file\":0,\"hi\":1,\"lo\":0}}",b"");
+    assert diag::count(&list) == 1;
+    let keyword = diag::has_code(&list,0,b"H0003");
+    assert keyword;
+}
+
+#[test]
+fn findings_are_added_to_a_list_in_use() uses alloc {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,b"E0001",diag::span(0,8,9),b"earlier");
+    let text = program(b"",b"");
+    match findings(&text,&mut list) { Some(_) => {}, None => { assert false; }, }
+    assert diag::count(&list) == 2 && diag::error_count(&list) == 1;
+    let kept = diag::has_code(&list,0,b"E0001");
+    assert kept;
+}

@@ -1,0 +1,311 @@
+// Proposal order fixes ties. Keep the same paths for the direct
+// requests and both automatic reports. Only eligibility changes.
+pub const AFFINE: usize = 0;
+pub const TREE: usize = 1;
+pub const BOUNDED: usize = 2;
+pub const RELU: usize = 3;
+pub const DEEP: usize = 4;
+pub const BOOSTED: usize = 5;
+pub const PREVIOUS: usize = 6;
+pub const AUTO: usize = 7;
+pub const CONSTANT: usize = 8;
+pub const COUNT: usize = 22;
+
+pub fn family(id: usize) -> usize {
+    if id == 0 { return CONSTANT; }
+    if id == 1 { return AFFINE; }
+    if id < 8 { return TREE; }
+    if id < 12 { return RELU; }
+    if id < 15 { return DEEP; }
+    if id == 15 { return BOUNDED; }
+    BOOSTED
+}
+
+pub struct Fits {
+    offset: u8,
+    constant: u8,
+    nets: [u64;544],
+    trees: [u64;14315],
+    sums: [u64;1404],
+}
+
+pub fn empty() -> Fits {
+    Fits { offset: 0, constant: 0, nets: [0u64;544], trees: [0u64;14315], sums: [0u64;1404] }
+}
+
+// Greedy splits are invariant under translating labels by 128. For
+// each child this adds an integral linear term to its fixed-point
+// energy. Summed over both children that term is independent of the cut.
+// The same translation preserves interval feasibility and midpoints.
+fn fit(x: &[u8], y: &[u8], offset: u8, budget: usize, models: &mut Fits) -> bool uses alloc {
+    if !nodes::valid(&x,&y,6) || budget > 255 || (offset != 0 && offset != 128) { return false; }
+    let mut low = y[0];
+    let mut high = y[0];
+    for i in 1usize..y.len() {
+        if y[i] < low { low = y[i]; }
+        if y[i] > high { high = y[i]; }
+    }
+    models.offset = offset;
+    models.constant = low+(high-low)/2;
+    if !network::search(&x,&y,6,offset,&mut models.nets) { return false; }
+    let depths = [1usize,2,3,4,6,8];
+    for i in 0usize..6 {
+        let at = nodes::WORDS*i;
+        if !greedy::fit(&x,&y,6,depths[i],&mut models.trees[at..at+nodes::WORDS]) { return false; }
+    }
+    // A failed bounded search is an absent proposal. Its first word is zero.
+    let at = nodes::WORDS*6;
+    let found = bounded::fit(&x,&y,6,budget,&mut models.trees[at..at+nodes::WORDS]);
+    assert found == (models.trees[at] != 0);
+    for i in 0usize..2 {
+        let start = 3*ensemble::MODEL*i;
+        if !ensemble::path(&x,&y,6,offset,i+1,&mut models.sums[start..start+3*ensemble::MODEL]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn tree_at(id: usize) -> usize {
+    if id == 15 { return 6*nodes::WORDS; }
+    (id-2)*nodes::WORDS
+}
+
+fn net_slot(id: usize) -> usize {
+    if id == 1 { 0 } else { id-7 }
+}
+
+fn sum_at(id: usize) -> usize { (id-16)*ensemble::MODEL }
+
+fn present(m: &Fits, id: usize) -> bool {
+    let kind = family(id);
+    if kind == BOUNDED { return m.trees[tree_at(id)] != 0; }
+    if kind == RELU || kind == DEEP || kind == AFFINE {
+        return m.nets[network::MODEL*net_slot(id)+2] != 0;
+    }
+    true
+}
+
+fn predict(m: &Fits, id: usize, row: &[u8]) -> u8 {
+    let kind = family(id);
+    if kind == CONSTANT { return m.constant; }
+    if kind == TREE || kind == BOUNDED {
+        let at = tree_at(id);
+        return nodes::predict(&m.trees[at..at+nodes::WORDS],&row);
+    }
+    if kind == BOOSTED {
+        let at = sum_at(id);
+        let value = ensemble::predict(&m.sums[at..at+ensemble::MODEL],&row)+(m.offset as i64);
+        if value <= 0 { return 0; }
+        if value >= 255 { return 255; }
+        return value as u8;
+    }
+    let at = network::MODEL*net_slot(id);
+    network::output(&m.nets[at..at+network::MODEL],&row,m.offset)
+}
+
+#[derive(Copy)]
+pub struct Score {
+    pub exact: u64,
+    pub peak: u64,
+    pub total: u64,
+}
+
+fn zero() -> Score { Score { exact: 0, peak: 0, total: 0 } }
+
+pub fn score(m: &Fits, id: usize, x: &[u8], y: &[u8]) -> Score {
+    let mut s = zero();
+    for i in 0usize..y.len() {
+        let v = predict(&m,id,&x[6*i..6*i+6]);
+        let diff = if v > y[i] { v-y[i] } else { y[i]-v };
+        if diff == 0 { s.exact += 1; }
+        if diff as u64 > s.peak { s.peak = diff as u64; }
+        s.total += diff as u64;
+    }
+    s
+}
+
+#[derive(Copy)]
+pub struct Trial {
+    pub bytes: u64,
+    pub latency: u64,
+    pub trees: u64,
+    pub depth: u64,
+    pub validation: u64,
+    pub train: Score,
+    pub duplicate: bool,
+}
+
+pub fn absent() -> Trial {
+    Trial { bytes: 0, latency: 0, trees: 0, depth: 0, validation: u64::MAX, train: zero(), duplicate: false }
+}
+
+fn measure(m: &Fits, id: usize, trial: &mut Trial) -> Option<u64> {
+    let kind = family(id);
+    if kind == CONSTANT {
+        let value = (m.constant as i64)-(m.offset as i64);
+        return Some((cost::literal(value) as u64) << 32);
+    }
+    if kind == TREE || kind == BOUNDED {
+        let at = tree_at(id);
+        trial.trees = 1;
+        trial.depth = nodes::depth(&m.trees[at..at+nodes::WORDS]) as u64;
+        return Some(size::single(&m.trees[at..at+nodes::WORDS],m.offset));
+    }
+    if kind == BOOSTED {
+        let at = sum_at(id);
+        trial.trees = m.sums[at+1];
+        trial.depth = size::depth(&m.sums[at..at+ensemble::MODEL]) as u64;
+        return size::boosted(&m.sums[at..at+ensemble::MODEL],m.offset);
+    }
+    // The declared inputs are bytes. Emission checks extend beyond
+    // the values 0..3 that happened to occur on this grid.
+    let at = network::MODEL*net_slot(id);
+    let end = at+20+6*(m.nets[at] as usize);
+    cost::metrics(&m.nets[at+1..at+20],&m.nets[at+20..end],6,255,kind == DEEP,m.offset)
+}
+
+fn equal(data: &[u64], a: usize, b: usize, n: usize) -> bool {
+    for i in 0usize..n { if data[a+i] != data[b+i] { return false; } }
+    true
+}
+
+fn duplicate(m: &Fits, id: usize) -> bool {
+    let kind = family(id);
+    if kind == RELU { return network::duplicate(&m.nets,net_slot(id),6); }
+    if kind == BOOSTED {
+        for earlier in 16usize..id {
+            if equal(&m.sums,sum_at(earlier),sum_at(id),ensemble::MODEL) { return true; }
+        }
+    }
+    if kind == TREE || kind == BOUNDED {
+        let at = tree_at(id);
+        let n = 1+4*(m.trees[at] as usize);
+        for earlier in 2usize..8 {
+            if earlier == id { break; }
+            if equal(&m.trees,tree_at(earlier),at,n) { return true; }
+        }
+    }
+    false
+}
+
+// Validation comes from the initial fit. Enforce the budget on every
+// supplied row after refitting. No held-out labels are available here.
+pub fn compare(x: &[u8], y: &[u8], offset: u8, budget: usize,
+               models: &mut Fits, trials: &mut [Trial]) -> bool uses alloc {
+    if !nodes::valid(&x,&y,6) || trials.len() != COUNT { return false; }
+    let mut inputs = [0u8;24576];
+    let mut labels = [0u8;4096];
+    let n = partition::shuffle(&x,&y,6,&mut inputs,&mut labels);
+    let mut before = empty();
+    if !fit(&inputs[0..6*n],&labels[0..n],offset,budget,&mut before)
+        || !fit(&inputs[0..x.len()],&labels[0..y.len()],offset,budget,&mut models) { return false; }
+    for id in 0usize..COUNT {
+        trials[id] = absent();
+        if !present(&models,id) { continue; }
+        let mut trial = absent();
+        let metrics = match measure(&models,id,&mut trial) {
+            None => { continue; },
+            Some(v) => v,
+        };
+        trial.train = score(&models,id,&x,&y);
+        if trial.train.peak > budget as u64 { continue; }
+        trial.bytes = metrics >> 32;
+        trial.latency = metrics & 0xffffffff;
+        trial.duplicate = duplicate(&models,id);
+        if n < y.len() && present(&before,id) {
+            let held = score(&before,id,&inputs[6*n..x.len()],&labels[n..y.len()]);
+            trial.validation = held.total;
+        }
+        trials[id] = trial;
+    }
+    true
+}
+
+fn better(a: Trial, b: Trial) -> bool {
+    if a.bytes != b.bytes { return a.bytes < b.bytes; }
+    if a.validation != b.validation { return a.validation < b.validation; }
+    if a.train.peak != b.train.peak { return a.train.peak < b.train.peak; }
+    if a.train.total != b.train.total { return a.train.total < b.train.total; }
+    a.latency < b.latency
+}
+
+pub fn winner(trials: &[Trial], request: usize) -> usize {
+    assert trials.len() == COUNT && request <= AUTO;
+    let mut choice = COUNT;
+    for id in 0usize..COUNT {
+        let t = trials[id];
+        if t.bytes == 0 { continue; }
+        let kind = family(id);
+        if request == BOUNDED {
+            // A bounded tree on its own has no earlier greedy duplicate.
+            if kind != BOUNDED { continue; }
+        } else {
+            if t.duplicate { continue; }
+            if request == AUTO || request == PREVIOUS {
+                if kind == BOOSTED && (request == PREVIOUS || t.trees < 2) { continue; }
+            } else if kind != request && !(request == TREE && kind == BOUNDED) { continue; }
+        }
+        if choice == COUNT || better(t,trials[choice]) { choice = id; }
+    }
+    choice
+}
+
+#[test]
+fn validation_ties_and_direct_requests() {
+    let mut rows = [absent();22];
+    assert winner(&rows,AUTO) == COUNT;
+    let mut a = absent();
+    a.bytes = 75;
+    a.validation = 4;
+    a.latency = 3;
+    rows[2] = a;
+    rows[3] = a;
+    assert winner(&rows,TREE) == 2;
+    a.validation = 0;
+    a.latency = 8;
+    rows[3] = a;
+    assert winner(&rows,TREE) == 3;
+    a.duplicate = true;
+    rows[3] = a;
+    rows[15] = a;
+    assert winner(&rows,TREE) == 2;
+    assert winner(&rows,BOUNDED) == 15;
+    a.duplicate = false;
+    a.bytes = 42;
+    a.trees = 1;
+    rows[16] = a;
+    assert winner(&rows,BOOSTED) == 16 && winner(&rows,AUTO) == 2;
+    a.trees = 2;
+    rows[17] = a;
+    assert winner(&rows,PREVIOUS) == 2 && winner(&rows,AUTO) == 17;
+    a.bytes = 43;
+    a.latency = 1;
+    rows[18] = a;
+    assert winner(&rows,AUTO) == 17;
+    a.bytes = 42;
+    a.train.total = 1;
+    rows[18] = a;
+    assert winner(&rows,AUTO) == 17;
+    a.train.total = 0;
+    rows[18] = a;
+    assert winner(&rows,AUTO) == 18;
+}
+
+#[test]
+fn malformed_inputs_and_constant_baseline() uses alloc {
+    let x = [0u8;24];
+    let y = [126u8;4];
+    let mut models = empty();
+    let mut rows = [absent();22];
+    assert !compare(&x[0..23],&y,128,0,&mut models,&mut rows);
+    assert !compare(&x,&y,1,0,&mut models,&mut rows);
+    assert !compare(&x,&y,128,256,&mut models,&mut rows);
+    assert !compare(&x,&y,128,0,&mut models,&mut rows[0..21]);
+    assert compare(&x,&y,128,0,&mut models,&mut rows);
+    assert winner(&rows,AUTO) == 0 && rows[0].bytes == 5 && rows[0].train.exact == 4;
+    assert rows[0].validation == 0 && rows[15].duplicate;
+    assert winner(&rows,BOUNDED) == 15 && winner(&rows,TREE) == 2;
+    assert winner(&rows,BOOSTED) == 16 && rows[16].trees == 0;
+    assert winner(&rows,RELU) == COUNT && winner(&rows,DEEP) == COUNT;
+}

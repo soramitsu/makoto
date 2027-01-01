@@ -1,0 +1,85 @@
+use learn_failure::Failure;
+use learn_sequence_condition::{Condition, UNUSED, ZERO};
+use learn_sequence_guard::Moment;
+use learn_sequence_program::Function;
+use learn_sequence_rows::{NONE, Row};
+use learn_sequence_rule::Operand;
+
+// Rules that distinct terminal states support. Parameters come from complete observations. Then
+// the rule is checked on every observation, including continuations of trajectories truncated by
+// their caller.
+
+/// The order of the moments by position, row and context, or by context, row and position.
+pub fn arranged(moments: &[Moment], by_position: bool) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == moments.len(),
+        Err(_) => true,
+    };
+
+example arranged(
+    [
+        Moment { row: NONE, context: [0, 0, 0, 0], index: 5, stop: true },
+        Moment { row: NONE, context: [0, 0, 0, 1], index: 3, stop: true },
+    ],
+    true,
+) == Ok([1, 0]);
+example arranged(
+    [
+        Moment { row: NONE, context: [0, 0, 0, 0], index: 5, stop: true },
+        Moment { row: NONE, context: [0, 0, 0, 1], index: 3, stop: true },
+    ],
+    false,
+) != Ok([]);
+
+/// The affine deadline through terminal states, by exact integer elimination. Dependent bytes get
+/// the coefficient 0. `None` without an integer solution whose coefficients are bytes, without at
+/// least two more distinct states than coefficients, and when a product leaves 128 bits.
+pub fn solved(stops: &[Moment], width: usize, channels: usize) -> Option<Condition>
+    ensures stops.len() < 3 ==> result == None;
+
+example solved(
+    [
+        Moment { row: NONE, context: [1, 0, 0, 0], index: 7, stop: true },
+        Moment { row: NONE, context: [2, 0, 0, 0], index: 9, stop: true },
+        Moment { row: NONE, context: [4, 0, 0, 0], index: 13, stop: true },
+    ],
+    1,
+    0,
+) == Some(Condition {
+    kind: 2,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    offset: 5,
+});
+example solved([], 1, 0) != Some(Condition {
+    kind: 2,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    offset: 5,
+});
+
+/// A deadline, or the remainder of a byte with or without a deadline, that explains every moment.
+/// `None` with fewer than three distinct terminal states.
+pub fn explained(moments: &[Moment], width: usize, channels: usize) -> Result<
+    Option<Function>,
+    Failure,
+>
+    uses alloc
+    ensures moments.len() < 3
+        ==> match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example explained([], 1, 1) == Ok(None);
+example explained([], 1, 1) != Ok(Some(Function { steps: [], keys: [] }));

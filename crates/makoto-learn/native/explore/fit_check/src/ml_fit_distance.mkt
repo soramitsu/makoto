@@ -1,0 +1,62 @@
+use ml_fit_family::is_count;
+use ml_fit_law::{cdf, sf};
+use ml_log::ln;
+use ml_real::{NAN, max};
+use ml_stats_order::sorted;
+use ml_sum::{Pair, accumulate_product, total};
+
+/// The distances for a continuous distribution at sorted numbers.
+fn continuous(family: Family, p: [f64; 3], s: &[f64]) -> Distances {
+    let n = s.len();
+    let c = n as% f64;
+    let mut far = 0.0;
+    let mut squares = Pair { hi: 1.0 / (12.0 * c), lo: 0.0 };
+    let mut logs = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..n {
+        if i < s.len() {
+            let below = i as% f64;
+            let f = cdf(family, p, s[i]);
+            far = max(far, max((below + 1.0) / c - f, f - below / c));
+            let d = f - (2.0 * below + 1.0) / (2.0 * c);
+            accumulate_product(&mut squares, d, d);
+            // Every number has a term with `F` and, counted from the other end, one with `1 - F`.
+            accumulate_product(&mut logs, 2.0 * below + 1.0, ln(f));
+            let above = 2.0 * (c - below) - 1.0;
+            accumulate_product(&mut logs, above, ln(sf(family, p, s[i])));
+        }
+    }
+    Distances { kolmogorov: far, cramer: total(squares), anderson: -c - total(logs) / c }
+}
+
+/// The largest difference for counts, which can only lie at a count or just below one.
+fn stepped(family: Family, p: [f64; 3], s: &[f64]) -> Distances {
+    let n = s.len();
+    let c = n as% f64;
+    let mut far = 0.0;
+    for i in 0..n {
+        if i < s.len() {
+            let share = i as% f64 / c;
+            if i == 0 || s[i] != s[i - 1] {
+                // Between the count before and this one the sample has no jump.
+                far = max(far, f64_abs(share - cdf(family, p, s[i] - 1.0)));
+            }
+            if i +% 1 >= s.len() || !next_is(&s, i, s[i]) {
+                far = max(far, f64_abs((i as% f64 + 1.0) / c - cdf(family, p, s[i])));
+            }
+        }
+    }
+    Distances { kolmogorov: far, cramer: NAN, anderson: NAN }
+}
+
+fn next_is(s: &[f64], i: usize, x: f64) -> bool {
+    let j = i +% 1;
+    j < s.len() && s[j] == x
+}
+
+pub fn distances(family: Family, p: [f64; 3], xs: &[f64]) -> Result<Distances, Error> {
+    if xs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let s = sorted(&xs)?;
+    Ok(if is_count(family) { stepped(family, p, &s) } else { continuous(family, p, &s) })
+}

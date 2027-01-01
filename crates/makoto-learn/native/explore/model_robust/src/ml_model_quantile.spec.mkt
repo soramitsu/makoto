@@ -1,0 +1,88 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Linear quantile regression (Koenker and Bassett): for each probability `tau` the
+/// coefficients `b` with the least `sum rho(y_i - x_i b)`, where `rho(r) = tau r` for `r >= 0`
+/// and `(tau - 1) r` below. For `tau` 1/2 this is the least sum of absolute residuals.
+///
+/// The minimum is found exactly, up to the rounding of the coefficients, by the exchange method
+/// of `ml_model_exchange`. The result is a vertex: the fit passes through as many observations
+/// as there are independent columns. For some data several coefficients share the least value,
+/// and the result is one vertex of theirs.
+///
+/// A probability such as 0.1 is not a binary number, and `10 * 0.1` observations are one only
+/// for the decimal number. So a slope of the sum within 2^-40 of 0 counts as 0, and the result is
+/// a minimum for the decimal number.
+///
+/// The observations are visited in every exchange, and the number of exchanges grows with their
+/// number, so the method suits up to some ten thousand observations.
+///
+/// There are no standard errors. Those in use rest on an estimate of the density of the errors
+/// or on resampling, and neither is part of this module.
+
+#[derive(Copy)]
+pub struct Options {
+    /// As in `ml_model_linear`.
+    pub tolerance: Option<f64>,
+    /// The most exchanges for one probability.
+    pub limit: usize,
+}
+
+/// The usual tolerance and at most 100,000 exchanges.
+pub fn defaults() -> Options;
+
+pub struct Quantiles {
+    pub probabilities: Vec<f64>,
+    /// The coefficients, a row for each probability and a column for each column of the design,
+    /// NaN for an aliased one.
+    pub coefficients: Matrix,
+    /// The least sum for each probability.
+    pub objectives: Vec<f64>,
+    /// True when no other coefficients have the least sum. False when others have it, and
+    /// sometimes also when the fit passes through more observations than it needs.
+    pub unique: Vec<bool>,
+    /// Whether the least sum was reached. False only when the limit came first.
+    pub converged: Vec<bool>,
+    /// The number of exchanges.
+    pub iterations: Vec<usize>,
+    /// The positions of the observations that determine each fit, one after the other: as many
+    /// for each probability as there are kept columns.
+    pub through: Vec<usize>,
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    pub aliases: Matrix,
+}
+
+/// The parts of `f` belong to `m` probabilities and `p` columns.
+pub spec fn fitted_for(f: Quantiles, m: int, p: int) -> bool {
+    shaped(f.coefficients, m, p)
+        && f.probabilities.len() == m
+        && f.objectives.len() == m
+        && f.unique.len() == m
+        && f.converged.len() == m
+        && f.iterations.len() == m
+}
+
+/// Fit for each of the probabilities, in their order. Each search starts at the result of the
+/// one before, so neighbors should follow each other.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN, without
+/// observations, and for a probability that is not between 0 and 1. Also when the rows are too close
+/// to a space of fewer dimensions than there are kept columns, as `ml_model_start` says. That
+/// happens for some designs whose columns depend on each other within about 1e-12, although least
+/// squares still tells these columns apart.
+pub fn fit(x: &Matrix, y: &[f64], probabilities: &[f64], options: &Options) -> Result<
+    Quantiles,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => fitted_for(f, probabilities.len(), x.cols as int),
+        Err(_) => true,
+    };
+
+/// The fitted quantiles for the rows of `x`, with a column for each probability. NaN for a row
+/// in which an aliased column differs from its combination of the kept columns. The fits for
+/// two probabilities can cross, most of all away from the data.
+pub fn predict(f: &Quantiles, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

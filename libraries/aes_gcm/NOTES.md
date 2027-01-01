@@ -15,25 +15,33 @@ cache `XDG_CACHE_HOME=libraries/aes_gcm/target/xdg-cache`):
 * `test --native`: 89 agree with the interpreter, 0 disagree (before: 70; the 19 new
   ones are subtle's 12 examples and 2 tests, zeroize's 3 examples and the 2 new
   `open_into` examples).
-* Conformance (full run, below): 1553 records, 13 OpenSSL cases and 6 multi-megabyte
-  records, 0 mismatches.
-* Machine code (`conformance/check_wipes.py`) and dead-stack scan
-  (`conformance/stack_scan.py`): see "Secret wiping".
+* Conformance (below): 1,553 records, 13 OpenSSL cases and 6 records of 8 to 16 KiB,
+  0 mismatches in both builds. The 6 multi-megabyte records also matched with the
+  frozen Rust compiler, but have not been run with the self-hosted one.
+* Machine code and dead stack: see "Secret wiping".
 
-### Commands to re-run (from `libraries/aes_gcm`)
+### Commands to re-run (from the repository root)
 
+The scripts need the [self-hosted tools](../../toolchain/README.md) and a C11
+compiler. `LIBS` is a directory with the pinned `aes`, `ctr`, `ghash`, `polyval`,
+`subtle` and `zeroize`. Without it the scripts look in `libraries/`.
+
+```sh
+sh libraries/aes_gcm/conformance/compare.sh "$LIBS"    # answers, OpenSSL, examples
+sh libraries/aes_gcm/conformance/wipes.sh "$LIBS"      # machine code and dead stack
+sh libraries/aes_gcm/bench/cpu.sh PROGRAM 1 5          # PROGRAM is the compiled bench
 ```
-export K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu XDG_CACHE_HOME=$PWD/target/xdg-cache
+
+`BIN` names the directory of the Makoto tools and `SANITIZE=1` adds
+AddressSanitizer and UndefinedBehaviorSanitizer to `compare.sh`. The source proofs
+quoted above were made with the frozen Rust compiler `K`:
+
+```sh
 $K --package . check                                            # 1159 obligations
 $K --package . test --native                                    # 89 agree, 0 disagree
-/opt/homebrew/bin/python3.12 -B conformance/compare.py --kamotsu $K   # 4 lines, 0 mismatches
-/opt/homebrew/bin/python3.12 -B conformance/check_wipes.py      # exit 0; per-function zero stores "ok"
-/opt/homebrew/bin/python3.12 -B conformance/stack_scan.py       # needs check_wipes.py's target/asm first
-$K --package bench build && /opt/homebrew/bin/python3.12 -B bench/cpu.py --reps 7
 ```
 
-`check` takes about a minute of CPU with a warm cache; the conformance run, which
-builds the driver and runs a pure-Python reference over 4 MiB, a few minutes.
+`check` takes about a minute of CPU with a warm cache.
 
 **Production blocker: throughput.** About 14.5 to 15 MiB/s of CPU per core on the
 M1 Ultra (checked build, 2026-12-19; 12.6 MiB/s in the 2026-12-18 measurement),
@@ -195,47 +203,47 @@ Measured with throwaway probe packages under `target/` (removed afterwards):
 
 ### Evidence that the wipes survive optimisation
 
-1. Emitted C (`makotoc emit-c --release bench`, frozen makotoc): `zeroize::bytes`
-   calls `static int64_t mk_os_wipe(volatile uint8_t *data, uint64_t len)`, a byte
-   loop through a volatile pointer; `wipe16` calls it with length 16; the wipe calls
-   sit where the table above says (`check_wipes.py` prints them: "C seal_core: wipe16
-   on v11 after tag_into; v16 after tag_into", "C open_core: wipe16 on v12 after
-   tag_into; v17 after tag_matches", one in `apply_keystream`, two in `tag_into`).
-2. Machine code (`python3.12 -B conformance/check_wipes.py`, exit 0 on 2026-12-19):
-   the functions are made noinline and compiled with the makoto-cgen release flags
-   (recipe.rs: `-std=c11 -O3 -fwrapv -fno-strict-aliasing -fno-builtin
-   -fno-stack-protector -fno-stack-check -D_FORTIFY_SOURCE=0 -g0`), system clang,
-   arm64-apple-macos14.0 and x86_64-apple-macos14.0. Single-byte zero stores
-   (`strb`/`sturb wzr`, `movb $0`): apply_keystream 16, tag_into 32, seal_core 32,
-   open_core 32 on both targets, each run on the stack slot whose address is passed
-   to the AES/tag calls (for example arm64 seal_core wipes x29-128..-113, the
-   buffer passed to `encrypt_block` and `tag_into` as H, and x29-160..-145, the tag
-   buffer). On x86_64 clang split `digest` in `tag_into` into 16 separate one-byte
-   slots; the 16 zero stores go to those same slots in the same order. Without
-   noinline (the ordinary build), 113 zero byte stores remain on each target (the 7
-   wipes, 112, plus one unrelated), and in the inlined open path the order is: wipe
-   H, compare, wipe the expected tag, then the one verdict branch.
-3. Dead-stack scan (`python3.12 -B conformance/stack_scan.py`, 2026-12-19): a C
-   harness calls `seal_into`/`open_into` once, returns, and searches the 64 KiB of
-   dead stack below the caller's frame for every intermediate, computed with
-   reference.py. Release C before the change, after it, and the checked C after it:
+[wipes.sh](conformance/wipes.sh) builds [bench](bench) with the self-hosted
+compiler and checks the C it emits. It needs clang on macOS and uses the flags of a
+release build (`-O3 -fwrapv -fno-strict-aliasing -fno-builtin -fno-stack-protector
+-fno-stack-check`).
 
-   | Left in dead stack | before | after (release) | after (checked) |
-   | --- | --- | --- | --- |
-   | key and round keys 2..14 (the schedule) | 3–4 copies | 2 copies | 2 copies (+1 of round key 14) |
-   | H | 3 copies | absent | absent |
-   | E_K(J0) mask | seal, failed open | absent | absent |
-   | keystream block | authentic open | absent | absent |
-   | GHASH output S | seal, failed open | absent | absent |
-   | expected tag on a failed open | present | absent | absent |
-   | polyval key words (GHASH state) | seal, failed open | seal, failed open | seal, failed open |
-   | two 8-byte pieces of reversed H | yes | yes | yes |
-   | plaintext after a failed open | absent | absent | absent |
+1. Emitted C: the script lists each `wipe16` call with its buffer and the call
+   before it, and compares all 7 with the table above.
+2. Machine code, for arm64 and x86_64: the four functions are kept out of line and
+   compiled twice, with the wipe calls and without. The difference in single-byte
+   zero stores must be 16 per wipe: `apply_keystream` 16, `tag_into` 32,
+   `seal_core` 32, `open_core` 32. In the unmodified C, where the compiler inlines
+   freely, it must be at least 112. All six numbers were exact on 2027-01-01.
+3. Dead stack: a C harness calls `seal_into` or `open_into` once, returns, and
+   searches the 64 KiB below the caller's frame for every intermediate, computed
+   with the [reference](conformance/reference). The script fails if H, reversed H,
+   the first keystream block, the expected tag of a refused open or its plaintext is
+   there. It lists the other secrets.
 
-   Matching the schedule directly in `seal_core`/`open_core` instead of through a
-   wrapper struct with an invariant (the first version) cut the checked build from
-   4 schedule copies to 2. This is evidence about one compiler and flag set; reading
-   dead stack is outside C's semantics, and registers are not examined.
+Both checks must refuse a copy of the program without the wipes. Reading dead stack
+is outside C's semantics and registers are not examined, so this is evidence about
+one compiler and flag set.
+
+| Left in dead stack | self-hosted C, 2027-01-01 | frozen Rust compiler's C, 2026-12-19 |
+| --- | --- | --- |
+| key (round keys 0 and 1) | absent | 2 copies |
+| round keys 2 to 14 | 1 copy | 2 copies |
+| H, reversed H | absent | absent whole, two 8-byte pieces of reversed H seen |
+| `polyval` key words | absent | after a seal and a refused open |
+| tag mask E_K(J0) | after a seal | absent |
+| last keystream block | absent (after an open on 2026-12-31) | absent |
+| GHASH output S | after a seal | absent |
+| first keystream block, expected tag and plaintext of a refused open | absent | absent |
+
+The mask and the last keystream block are the last block that `aes` encrypted in
+each call. They remain in a frame of `aes` or `ghash`, after `aes_gcm` wiped its own
+copy, so this library can't remove them. The pieces of 8 bytes were not looked for in
+the self-hosted C.
+
+Matching the schedule directly in `seal_core`/`open_core` instead of through a
+wrapper struct with an invariant (the first version) cut the checked build of the
+Rust compiler from 4 schedule copies to 2.
 
 ### Rust comparison (Cargo.toml and Cargo.lock of the services, 2026-12-19)
 
@@ -259,19 +267,6 @@ unchanged: wipe the decoded key and every plaintext copy it holds, as it does. T
 public signatures did not change, so the vault needs no edit; its E4 text can be
 updated by its lane.
 
-### Files of this change
-
-`src/aes_gcm.mkt` (restructured; `wipe16`, `tag_matches`, `pre_counter`,
-`apply_keystream`, `tag_into`, `seal_core`, `open_core`), `src/aes_gcm.spec.mkt`
-(doc comments, two `open_into` examples), `Kamotsu.toml` (`subtle`, `zeroize`),
-`bench/src/main.mkt` (mode byte), `bench/cpu.py`, `conformance/check_wipes.py`,
-`conformance/stack_scan.py`. Kept on purpose under `target/`:
-`target/asm/before/bench_release.c` (release C of the library before the change,
-which `stack_scan.py` compares with) and `bench/target/before/aes_gcm_bench` (the
-pre-change bench binary); `target/logs/` holds the logs of the runs quoted here. The
-checked-build C for the scan is made with `$M emit-c bench > target/asm/checked/bench_checked.c`
-(`M=…/head-d5d61bd/makotoc`), then `stack_scan.py target/asm/checked/bench_checked.c`.
-
 ## Tag comparison
 
 `open_core` compares through `tag_matches`, which is `subtle::reveal(
@@ -281,9 +276,15 @@ its contract states the exact result. `tag_matches` has no postcondition on purp
 exporting `equal_range`'s conditional result into `open_into` left its postconditions
 open (K0207, "unsupported conditional expression").
 
-Machine code (`check_wipes.py`): `tag_matches` out of line has 0 conditional
-branches on both targets. `subtle::equal_range` out of line has 10 (arm64) / 9
-(x86_64), all on `count`, the starts, the lengths and the loop counters (range
+Machine code: [wipes.sh](conformance/wipes.sh) lists the conditional branches of
+`tag_matches` and `subtle::equal_range` out of line, for reading. In the self-hosted
+compiler's C, `tag_matches` has 2, both on the range of the stored tag. The loop of
+`equal_range` also evaluates its invariant, a model of the accumulated difference,
+and branches if the two differ. That check reads the tag bytes, and its running time
+was not examined. The statements about constant time below therefore hold for code
+without run-time contract checks, which the self-hosted compiler can't produce yet.
+In the C of the frozen Rust compiler `tag_matches` had none and
+`equal_range` 10 (arm64) / 9 (x86_64), all on `count`, the starts, the lengths and the loop counters (range
 checks, `count == 0`, the 8- and 64-byte vector thresholds, loop ends); the OR of the
 differences only feeds `tst` + `cset eq` (arm64) / `sete` (x86_64). Inlined into the
 open path with constant length 16, clang compares all 16 bytes at once (arm64
@@ -320,46 +321,58 @@ digits into a 10-byte buffer and pushes the subslice `d[10 - count..10]`. The
 checker does not relate that subslice's view to `digits10(n)@.subrange(...)`, nor a
 local array literal to the spec function `digits10`. The postcondition stayed open
 in every formulation tried, so it was removed. Instead, examples check the bytes
-with known answers from `conformance/envelope.py`: chunks 2, 10 and 4294967295 for
+with known answers from the [reference](conformance/reference/src/envelope.mkt): chunks 2, 10 and 4294967295 for
 `seal_record_chunk`, plus `open_record_chunk` on chunk 2. These cover one, two and
 ten digits.
 
 ## Conformance
 
-`python3.12 -B conformance/compare.py --kamotsu $K` (add `--quick` to skip the
-multi-megabyte part):
+[compare.sh](conformance/compare.sh) compares the library with a
+[reference](conformance/reference) written in Makoto from FIPS 197 and SP 800-38D
+(S-box computed from the GF(2^8) inverse, bit-serial GHASH, any nonce length). It
+shares no code with the library.
 
-1. `conformance/reference.py`, a pure-standard-library AES-GCM (S-box derived from
-   the GF(2^8) inverse, bit-serial GHASH, general IV lengths), reproduces the typed
-   McGrew-Viega AES-256 test cases 13 to 18 (`conformance/vectors.py`) for both
-   seal and open, and returns `None` on a tampered tag.
-2. The native Makoto driver (`conformance/src/main.mkt`) matches it on 1,553 records:
+1. The reference reproduces the typed McGrew-Viega AES-256 test cases 13 to 18 for
+   both seal and open.
+2. The [driver](conformance/src/main.mkt) matches it on 1,553 records, built with
+   and without the companion contracts:
    * every plaintext length 0..300 with random keys, nonces and AAD (0..300 bytes);
    * open of each result, a random single-bit flip, a changed nonce and a truncated AAD;
    * cases 13 to 18 and their negatives, and keys of 0, 16, 31 and 33 bytes;
    * nonces of 0, 8, 11, 13 and 16 bytes, and sealed inputs of 0 to 15 bytes.
    Of these, 610 succeed, 32 are length refusals and 911 are authentication
    refusals.
-3. OpenSSL 4.1.1 agrees on 13 cases: the AES-256-CTR keystream from inc32(J0)
-   (`openssl enc -aes-256-ctr`), and GMAC tags with an empty plaintext
-   (`openssl mac -cipher AES-256-GCM GMAC`).
-4. Multi-megabyte (without `--quick`): seal, open and tampered open of
-   3 MiB + 7 bytes and 1 MiB inputs, compared with reference.py and OpenSSL CTR.
-   All 6 records match.
+3. [cases/openssl.gz](conformance/cases/openssl.gz) holds the answers of the OpenSSL
+   4.1.1 command line for 15 inputs: the AES-256-CTR ciphertext from inc32(J0)
+   (`openssl enc -aes-256-ctr`), its SHA-256 for texts of 3 MiB + 7 bytes and 1 MiB,
+   and GMAC tags for empty texts (`openssl mac -cipher AES-256-GCM GMAC`). The
+   reference gives the same rows, and the driver matches the reference on the 13
+   short inputs.
+4. Seal, open and tampered open of 16,391 and 8,192 bytes match the reference. The
+   ordinary build without the sanitizers also matches it on 256 KiB + 7 bytes and 64 KiB.
 
-Output of the full run on 2026-12-18, and identical again on 2026-12-19 after the
-wiping change (`target/logs/conformance-final.log`):
+**No longer covered: multi-megabyte records.** The Python script of revision `924fb0a69`
+ran the library itself on six of them: seal, open and tampered open of 3 MiB + 7 bytes
+and of 1 MiB, where the block counter passes 2^16. This script does not. The self-hosted
+compiler checks the quantified loop invariants of `apply_keystream` at run time in both
+builds, which takes time quadratic in the length: 55 s of CPU to seal 256 KiB + 7 bytes, so
+about 15 minutes for 1 MiB. The counter gets to 2^14 here. For the large records the script
+only checks that the reference gives the archived answers of OpenSSL.
+`reference records large` and `reference answers large` write the input and output for the
+driver, for a compiler that can leave these checks out. The driver built by the frozen
+native `kamotsu` matched all six on 2027-01-01.
 
-```
-reference.py reproduces McGrew-Viega AES-256 cases 13-18 (seal and open).
-native Makoto matched reference.py on 1553 records (ok 610, length refusals 32, authentication refusals 911).
-OpenSSL 4.1.1 agreed on 13 CTR keystreams and GMAC tags.
-native Makoto matched reference.py and OpenSSL CTR on 6 multi-megabyte records (3 MiB + 7 and 1 MiB: seal, open, tampered open).
-```
+The digests in the script are those of the Python reference that this one replaced
+(`reference.py` and `compare.py` in this directory at revision `924fb0a69`, seed
+20261218, Python 3.12). The OpenSSL rows were recorded with `compare.py`'s
+`openssl_ctr` and `openssl_gmac`.
 
-The Rust tests are ported as known answers and negatives. `conformance/envelope.py`
-states the formats again, independently and in Python, and the examples in
-`envelope.spec.mkt` are known answers from it:
+The Rust tests are ported as known answers and negatives. The module
+[envelope](conformance/reference/src/envelope.mkt) states the formats again,
+independently, and writes the five seal examples of `envelope.spec.mkt`. The script
+compares the text and runs the linked tests and examples in a test build. The
+compiler omits six of the 85 examples there, two each of `chunk_nonce`, `block_at`
+and `mul_x`, which compare a whole array. The five seal examples run:
 
 * `seal_record`, `open_record` (wrong key length, short input);
 * `seal_record_chunk` (chunks 2, 10 and 2^32 - 1) and `open_record_chunk`
@@ -377,12 +390,17 @@ The Rust test themes map as follows:
 
 ## Performance
 
-2026-12-19, before and after the wiping change, CPU time per 64 KiB chunk
-(`bench/cpu.py`: checked native build of `bench/`, 64-byte AAD, 8 chunks per
+[cpu.sh](bench/cpu.sh) times seal and open apart. With the self-hosted compiler
+(2026-12-31, `-O3`, 1 chunk per run, 3 repetitions, load average 270) the medians were
+3.39 s of CPU per 64 KiB for `seal_into` and 3.36 s for `open_into`. Most of that is the
+run-time check of the quantified loop invariants, which grows with the square of the
+chunk size, so these numbers say nothing about the cipher itself.
+
+With the frozen Rust compiler on 2026-12-19, before and after the wiping change, CPU
+time per 64 KiB chunk was as follows (native build of `bench/`, 64-byte AAD, 8 chunks per
 process, 7 repetitions, per-mode child user+system CPU from `wait4`, start-up
-subtracted; the bench now takes a mode byte, so seal and open are timed apart). The
-pre-change binary is kept at `bench/target/before/aes_gcm_bench`, and the two were
-run alternately in the same minutes:
+subtracted; seal and open timed apart). The two binaries were run alternately in the
+same minutes:
 
 | Run (load average) | seal before | seal after | open before | open after |
 | --- | ---: | ---: | ---: | ---: |

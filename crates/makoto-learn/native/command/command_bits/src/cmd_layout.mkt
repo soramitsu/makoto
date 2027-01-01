@@ -1,0 +1,423 @@
+use cmd_type::{after_head, definition, holds, malformed, need, put_contents, put_unknown, says};
+use cmd_value::{after, count, field, tag, unsigned};
+use learn_failure::{closed, described, plain, put, refuse};
+use learn_interventions::limit;
+use ml_buffer::Buffer;
+use ml_random::split_mix;
+
+/// The most columns.
+const COLUMNS: usize = 131072;
+/// One more than the levels of types inside each other, of which 33 are allowed.
+const FUEL: usize = 34;
+
+/// What the names of the columns are for.
+#[derive(Copy)]
+enum Style {
+    Nothing,
+    Report,
+    Source,
+}
+
+/// The columns found so far. `names` stays empty for `Style::Nothing`.
+struct Walk {
+    widths: Vec<u32>,
+    ends: Vec<usize>,
+    names: Vec<Vec<u8>>,
+}
+
+fn unsupported(v: &Value, types: usize, k: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("unsupported wide record input type ");
+    put_unknown(&v, types, k, FUEL, &mut b);
+    described(Error::Domain, b)
+}
+
+/// The bits of an unsigned number or of a `bool`, and 0 for any other type.
+fn bits(v: &Value, k: usize) -> u32 {
+    if says(&v, k, "bool") {
+        1
+    } else if says(&v, k, "u8") {
+        8
+    } else if says(&v, k, "u16") {
+        16
+    } else if says(&v, k, "u32") {
+        32
+    } else if says(&v, k, "u64") || says(&v, k, "usize") {
+        64
+    } else {
+        0
+    }
+}
+
+fn add(out: &mut Walk, width: u32) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut out.widths, width)?;
+    put(&mut out.ends, 0)
+}
+
+/// Add the name of a scalar.
+fn scalar(v: &Value, k: usize, path: &[u8], style: Style, out: &mut Walk) -> Result<(), Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match style {
+        Style::Nothing => {
+            return Ok(());
+        }
+        Style::Report => b.text(&path),
+        Style::Source => if says(&v, k, "usize") {
+            b.byte(40);
+            b.text(&path);
+            b.text(" as u64)");
+        } else {
+            b.text(&path);
+        },
+    }
+    let name = closed(b)?;
+    put(&mut out.names, name)
+}
+
+/// The fields of the struct defined at node `d`, or `None` when it cannot be learned from.
+fn fields(v: &Value, d: usize) -> Option<usize> {
+    let declared = match field(&v, d, "origin") {
+        Some(k) => says(&v, k, "declared"),
+        None => false,
+    };
+    if !declared || !holds(&v, d, "copy", true) || !holds(&v, d, "linear", false) {
+        return None;
+    }
+    match field(&v, d, "fields") {
+        Some(k) => if count(&v, k) > 0 { Some(k) } else { None },
+        None => None,
+    }
+}
+
+/// `path` with an index, or nothing when no names are wanted.
+fn element(path: &[u8], i: u64, style: Style) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if style != Style::Nothing {
+        b.text(&path);
+        b.byte(91);
+        b.uint(i);
+        b.byte(93);
+    }
+    closed(b)
+}
+
+/// `path` with the name of a field.
+fn member(v: &Value, path: &[u8], label: usize, style: Style) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if style != Style::Nothing {
+        b.text(&path);
+        b.byte(46);
+        put_contents(&v, label, &mut b);
+    }
+    closed(b)
+}
+
+/// Start an option whose first column is `at`. The result is the path of its value.
+fn opened(path: &[u8], at: usize, style: Style, out: &mut Walk) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut tagged = Buffer::new();
+    let mut inner = Buffer::new();
+    match style {
+        Style::Nothing => {
+            return Ok(vec_new());
+        }
+        Style::Report => {
+            tagged.text(&path);
+            tagged.text(".present");
+            inner.text(&path);
+            inner.text(".value");
+        }
+        Style::Source => {
+            tagged.text("(match ");
+            tagged.text(&path);
+            tagged.text(" { Some(_) => true, None => false })");
+            inner.text("learnPayload");
+            inner.uint(at as u64);
+        }
+    }
+    let name = closed(tagged)?;
+    put(&mut out.names, name)?;
+    closed(inner)
+}
+
+/// Make each expression from column `from` on zero for an option without a value. A payload is
+/// never read there.
+fn guarded(path: &[u8], local: &[u8], from: usize, out: &mut Walk) -> Result<(), Failure>
+    uses alloc
+{
+    let n = out.names.len();
+    for i in 0..n {
+        if i < from {
+            continue;
+        }
+        if i >= out.names.len() {
+            return Err(plain(Error::Shape));
+        }
+        let mut b = Buffer::new();
+        b.text("(match ");
+        b.text(&path);
+        b.text(" { Some(");
+        b.text(&local);
+        b.text(") => ");
+        b.text(&out.names[i]);
+        b.text(", None => ");
+        let width: u32 = if i < out.widths.len() { out.widths[i] } else { 1 };
+        if width == 1 {
+            b.text("false");
+        } else {
+            b.text("0u");
+            b.uint(width as u64);
+        }
+        b.text(" })");
+        let name = closed(b)?;
+        out.names[i] = name;
+    }
+    Ok(())
+}
+
+/// Add the columns of the type at node `k`.
+fn walk(
+    v: &Value,
+    types: usize,
+    k: usize,
+    path: &[u8],
+    style: Style,
+    fuel: usize,
+    out: &mut Walk,
+) -> Result<(), Failure>
+    uses alloc
+    decreases fuel
+{
+    let at = out.widths.len();
+    if at >= COLUMNS || fuel <= 1 {
+        let e = refuse(
+            Error::Limit,
+            "wide record learning supports 131072 scalar columns and 32 levels of nesting",
+        );
+        return Err(e);
+    }
+    if tag(&v, k) != 7 {
+        let width = bits(&v, k);
+        if width == 0 {
+            let e = unsupported(&v, types, k);
+            return Err(e);
+        }
+        add(&mut out, width)?;
+        return scalar(&v, k, &path, style, &mut out);
+    }
+    let kind = after_head(k);
+    let inner = after(&v, kind);
+    if says(&v, kind, "array") {
+        let n: u64 = match unsigned(&v, after(&v, inner)) {
+            Some(n) => n,
+            None => 0,
+        };
+        if n > 0 {
+            for i in 0..n {
+                let own = element(&path, i, style)?;
+                walk(&v, types, inner, &own, style, fuel - 1, &mut out)?;
+            }
+            return Ok(());
+        }
+    }
+    if says(&v, kind, "struct") {
+        let list = match definition(&v, types, kind) {
+            Some(d) => fields(&v, d),
+            None => None,
+        };
+        let list: usize = match list {
+            Some(x) => x,
+            None => {
+                let e = refuse(
+                    Error::Domain,
+                    "wide record learning needs nonempty named Copy records",
+                );
+                return Err(e);
+            }
+        };
+        let mut entry = after_head(list);
+        for i in 0..count(&v, list) {
+            let label = after_head(entry);
+            let own = member(&v, &path, label, style)?;
+            walk(&v, types, after(&v, label), &own, style, fuel - 1, &mut out)?;
+            entry = after(&v, entry);
+        }
+        return Ok(());
+    }
+    if says(&v, kind, "option") {
+        add(&mut out, 1)?;
+        let own = opened(&path, at, style, &mut out)?;
+        walk(&v, types, inner, &own, style, fuel - 1, &mut out)?;
+        if at < out.ends.len() {
+            out.ends[at] = out.widths.len();
+        }
+        if style == Style::Source {
+            return guarded(&path, &own, at + 1, &mut out);
+        }
+        return Ok(());
+    }
+    let e = unsupported(&v, types, k);
+    Err(e)
+}
+
+/// The columns of all parameters.
+fn parameters(v: &Value, style: Style) -> Result<Walk, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result)
+{
+    let f = need(&v, 0, "function")?;
+    let params = need(&v, f, "params")?;
+    let types = need(&v, f, "types")?;
+    let mut out = Walk { widths: vec_new(), ends: vec_new(), names: vec_new() };
+    let mut at = after_head(params);
+    for i in 0..count(&v, params) {
+        let label = need(&v, at, "name")?;
+        let mut name = Buffer::new();
+        put_contents(&v, label, &mut name);
+        let name = closed(name)?;
+        let kind = need(&v, at, "type")?;
+        walk(&v, types, kind, &name, style, FUEL, &mut out)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+pub fn layout(v: &Value) -> Result<Layout, Failure> {
+    let f = need(&v, 0, "function")?;
+    let answer = need(&v, f, "result")?;
+    let width = bits(&v, answer);
+    if width < 8 || says(&v, answer, "usize") {
+        let e = refuse(
+            Error::Domain,
+            "wide record learning needs a u8, u16, u32 or u64 return value",
+        );
+        return Err(e);
+    }
+    let mut w = parameters(&v, Style::Nothing)?;
+    let widths = mem_replace(&mut w.widths, vec_new());
+    let ends = mem_replace(&mut w.ends, vec_new());
+    if widths.len() != ends.len() {
+        let e = malformed();
+        return Err(e);
+    }
+    Ok(Layout { widths: widths, ends: ends, answer: width })
+}
+
+pub fn names(v: &Value, emitted: bool) -> Result<Vec<Vec<u8>>, Failure> {
+    let style = if emitted { Style::Source } else { Style::Report };
+    let made = parameters(&v, style);
+    match made {
+        Ok(w) => {
+            let mut w = w;
+            let names = mem_replace(&mut w.names, vec_new());
+            return Ok(names);
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
+}
+
+/// Number `choice` below 8 of the values at the boundaries of a width.
+fn extreme(choice: u64, width: u32) -> u64 {
+    if width == 0 || width > 64 {
+        return 0;
+    }
+    let most = limit(width);
+    let high = 1u64 <<% (width - 1);
+    let alternating = 6148914691236517205 & most;
+    if choice == 0 {
+        0
+    } else if choice == 1 {
+        1
+    } else if choice == 2 {
+        high -% 1
+    } else if choice == 3 {
+        high
+    } else if choice == 4 {
+        most -% 1
+    } else if choice == 5 {
+        most
+    } else if choice == 6 {
+        alternating
+    } else {
+        most ^ alternating
+    }
+}
+
+fn clear(row: &mut [u64], k: usize)
+    requires k < row.len()
+    ensures row.len() == old(row).len()
+{
+    row[k] = 0;
+}
+
+/// Make the columns of every absent value zero.
+fn padded(l: &Layout, row: &mut Vec<u64>)
+    ensures row.len() == old(row).len()
+{
+    for i in 0..l.ends.len()
+        invariant row.len() == old(row).len()
+    {
+        let end = l.ends[i];
+        if i < end && i < row.len() && row[i] == 0 {
+            for k in i..end
+                invariant row.len() == old(row).len()
+            {
+                if k < row.len() {
+                    clear(&mut row, k);
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(l: &Layout, state: &mut u64, boundary: bool) -> Result<Vec<u64>, Failure> {
+    let mut row: Vec<u64> = vec_new();
+    for i in 0..l.widths.len()
+        invariant row.len() == i
+    {
+        let word = split_mix(&mut state);
+        let width = l.widths[i];
+        let x: u64 = if boundary && width != 1 {
+            extreme(word & 7, width)
+        } else {
+            word & limit(width)
+        };
+        put(&mut row, x)?;
+    }
+    padded(&l, &mut row);
+    Ok(row)
+}
+
+pub fn put_row(l: &Layout, row: &[u64], out: &mut Vec<u8>) -> Result<(), Failure> {
+    let mut i: usize = 0;
+    while i < l.widths.len()
+        invariant out.len() >= old(out).len()
+        decreases l.widths.len() - i
+    {
+        let x: u64 = if i < row.len() { row[i] } else { 0 };
+        let width = l.widths[i];
+        let mut left = x;
+        for part in 0..(if width == 1 { 1 } else { width / 8 })
+            invariant out.len() >= old(out).len()
+        {
+            put(&mut out, (left & 255) as u8)?;
+            left = left >> 8;
+        }
+        let end: usize = if i < l.ends.len() { l.ends[i] } else { 0 };
+        i = if x == 0 && end > i { end } else { i + 1 };
+    }
+    Ok(())
+}

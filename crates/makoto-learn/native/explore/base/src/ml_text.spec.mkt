@@ -1,0 +1,121 @@
+use ml_error::Error;
+
+/// The bytes `start..end` of some text.
+#[derive(Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `x` is a range of a text of `n` bytes.
+pub spec fn fits(x: Span, n: int) -> bool {
+    x.start <= x.end && x.end <= n
+}
+
+/// Every span of `s` is a range of a text of `n` bytes.
+pub spec fn inside(s: Seq<Span>, n: int) -> bool {
+    forall |i in 0..s.len()| fits(s[i], n)
+}
+
+/// Whether `b` is an ASCII digit.
+pub fn is_digit(b: u8) -> bool
+    ensures result == (48 <= b && b <= 57);
+
+example is_digit(48) == true;
+example is_digit(65) != true;
+
+/// Whether `b` is an ASCII letter.
+pub fn is_letter(b: u8) -> bool
+    ensures result == ((65 <= b && b <= 90) || (97 <= b && b <= 122));
+
+example is_letter(65) == true;
+example is_letter(48) != true;
+
+/// Whether `b` is a space, tab, line feed, vertical tab, form feed or carriage return.
+pub fn is_space(b: u8) -> bool
+    ensures result == (b == 32 || (9 <= b && b <= 13));
+
+example is_space(32) == true;
+example is_space(65) != true;
+
+/// `b` in lower case when it is an ASCII capital, and `b` otherwise.
+pub fn lower(b: u8) -> u8
+    ensures result as int == (if 65 <= b && b <= 90 { b + 32 } else { b as int });
+
+example lower(65) == 97;
+example lower(65) != 65;
+
+/// Whether two texts hold the same bytes.
+pub fn equal(a: &[u8], b: &[u8]) -> bool
+    ensures result == (a@ == b@);
+
+example equal([65, 66], [65, 66]) == true;
+example equal([65, 66], [65, 67]) != true;
+
+/// Whether `a` comes strictly before `b` in byte order. A proper prefix comes first.
+pub fn before(a: &[u8], b: &[u8]) -> bool
+    ensures a@ == b@ ==> !result
+    ensures a.len() == 0 && b.len() > 0 ==> result;
+
+example before([], [65]) == true;
+example before([65], [65]) != true;
+
+/// The first position at or after `from` that holds `b`, or `s.len()`.
+pub fn find(s: &[u8], b: u8, from: usize) -> usize
+    requires from <= s.len()
+    ensures from <= result && result <= s.len()
+    ensures result < s.len() ==> s[result] == b
+    ensures forall |i in from..result| s[i] != b;
+
+example find([65, 44, 66], 44, 0) == 1;
+example find([65, 44, 66], 44, 0) != 3;
+
+/// The part of `at` without leading and trailing space.
+pub fn trim(s: &[u8], at: Span) -> Span
+    requires at.start <= at.end && at.end <= s.len()
+    ensures at.start <= result.start && result.start <= result.end && result.end <= at.end;
+
+example trim([32, 65, 32], Span { start: 0, end: 3 }) == Span { start: 1, end: 2 };
+example trim([32, 65, 32], Span { start: 0, end: 3 }) != Span { start: 1, end: 4 };
+
+/// The fields between occurrences of `delimiter`. There is always at least one, and
+/// adjacent delimiters give an empty field.
+pub fn split(s: &[u8], delimiter: u8) -> Result<Vec<Span>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 1 && inside(v@, s.len()),
+        Err(_) => true,
+    };
+
+example split([65, 44, 66], 44) == Ok([Span { start: 0, end: 1 }, Span { start: 2, end: 3 }]);
+example split([65, 44, 66], 44) != Ok([]);
+
+/// The value of the first `n` digits of `s`.
+pub spec fn decimal(s: Seq<u8>, n: int) -> int
+    requires 0 <= n && n <= s.len()
+    decreases n
+{
+    if n <= 0 { 0 } else { decimal(s, n - 1) * 10 + (s[n - 1] - 48) }
+}
+
+/// The value of a nonempty text of decimal digits. `Error::Format` holds the position of the
+/// first other byte. A value above `u64::MAX` is `Error::Limit`.
+pub fn parse_uint(s: &[u8]) -> Result<u64, Error>
+    ensures match result {
+        Ok(n) => s.len() > 0 && n == decimal(s@, s.len()),
+        Err(_) => true,
+    };
+
+example parse_uint([52, 50]) == Ok(42);
+example parse_uint([52, 50]) != Ok(24);
+
+/// The value of decimal digits with an optional leading `+` or `-`. Errors are those of
+/// `parse_uint`. Every `i64` is accepted.
+pub fn parse_sint(s: &[u8]) -> Result<i64, Error>
+    ensures match result {
+        Ok(n) => s.len() > 0 && (s[0] == 45 ==> n <= 0),
+        Err(_) => true,
+    };
+
+example parse_sint([45, 55]) == Ok(-7);
+example parse_sint([45, 55]) != Ok(7);

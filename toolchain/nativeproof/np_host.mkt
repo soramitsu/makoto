@@ -1,0 +1,154 @@
+// Equal results of a host function for equal arguments. The premises have to
+// give both calls. The new claim has every condition of both calls, so no
+// property comes from the name of a call, and a failed call gives nothing.
+use np_goal::fail;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::set;
+use np_num::is_int;
+use np_prep::MAX_FACTS;
+use np_prep::Prep;
+use np_prep::calls;
+use np_prep::closed;
+use np_prep::conjuncts;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::APP;
+use ob_term::EQ;
+use ob_term::IMP;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::push;
+use ob_term::seq_len;
+
+// The functions of the prelude for each profile, with their exact arities.
+fn admits(a: u64, crypto: bool, t: &Terms) -> bool {
+    if !crypto { return calls(&t,a,b"Makoto.V2.Host.os_x25519_public",1) || calls(&t,a,b"Makoto.V2.Env.lookup",2); }
+    calls(&t,a,b"Makoto.V2.Host.os_x25519_shared",2) || calls(&t,a,b"Makoto.V2.Host.os_mlkem768_public",1) || calls(&t,a,b"Makoto.V2.Host.os_mlkem768_decap",2)
+        || calls(&t,a,b"Makoto.V2.Host.os_chacha_seal",6) || calls(&t,a,b"Makoto.V2.Host.os_chacha_open",6)
+        || calls(&t,a,b"Makoto.V2.Host.os_argon2id",6) || calls(&t,a,b"Makoto.V2.Host.os_bls_sign",5)
+}
+
+// Variables that premises without a condition make equal. Each variable has
+// the label of its class.
+struct Aliases { labels: Table, ids: Vec<u64> }
+fn label(s: &Aliases, id: u64) -> u64 { let x = get(&s.labels,id); if x == 0 { id } else { x } }
+fn join(s: &mut Aliases, a: u64, b: u64) uses alloc {
+    let x = label(&s,a);
+    let y = label(&s,b);
+    if x == y { return; }
+    for i in 0usize..s.ids.len() { if get(&s.labels,s.ids[i]) == y { set(&mut s.labels,s.ids[i],x); } }
+    set(&mut s.labels,y,x);
+    push(&mut s.ids,y);
+}
+fn same(s: &Aliases, a: u64, b: u64, t: &Terms) -> bool {
+    if a == b { return true; }
+    if kind(&t,a) != VAR || kind(&t,b) != VAR { return false; }
+    label(&s,arg(&t,a,0)) == label(&s,arg(&t,b,0))
+}
+
+// An equation of the premises: the result, the call and the condition or 0.
+const FACT: usize = 3;
+// The calls that a variable can hold the result of. The conditions of call i
+// end at ends[i].
+struct Seen { calls: Vec<u64>, guards: Vec<u64>, ends: Vec<u64> }
+
+fn add(s: &mut Seen, call: u64, guard: u64) -> bool uses alloc {
+    if s.calls.len() >= MAX_FACTS { return false; }
+    if guard != 0 { push(&mut s.guards,guard); }
+    push(&mut s.calls,call);
+    push(&mut s.ends,s.guards.len() as u64);
+    true
+}
+
+// A whole buffer has the written cells only when the write covers it. This is
+// a new condition of the claim, since equal starts say nothing about the rest.
+fn observations(facts: &[u64], s: &Aliases, target: u64, crypto: bool, out: &mut Seen, t: &mut Terms) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < facts.len() {
+        let result_name = facts[i];
+        let call = facts[i+1];
+        let guard = facts[i+2];
+        i += FACT;
+        if !admits(call,crypto,&t) { continue; }
+        if same(&s,target,result_name,&t) { if !add(&mut out,call,guard) { return false; } }
+        if calls(&t,call,b"Makoto.V2.Env.lookup",2) { continue; }
+        let mut j = 0usize;
+        while j < facts.len() {
+            let list = facts[j];
+            let write = facts[j+1];
+            let under = facts[j+2];
+            j += FACT;
+            if !calls(&t,write,b"Makoto.V2.list_splice",4) { continue; }
+            if !same(&s,target,list,&t) || !same(&s,arg(&t,write,4),result_name,&t) || !is_int(&t,arg(&t,write,2),0) { continue; }
+            if out.calls.len() >= MAX_FACTS { return false; }
+            let prior = arg(&t,write,1);
+            let end = arg(&t,write,3);
+            let size = seq_len(prior,&mut t);
+            push(&mut out.guards,eq(end,size,&mut t));
+            if under != 0 { push(&mut out.guards,under); }
+            if !add(&mut out,call,guard) { return false; }
+        }
+    }
+    true
+}
+
+fn agree(s: &Aliases, a: u64, b: u64, t: &Terms) -> bool {
+    if arg(&t,a,0) != arg(&t,b,0) || count(&t,a) != count(&t,b) { return false; }
+    for i in 1usize..count(&t,a) { if !same(&s,arg(&t,a,i),arg(&t,b,i),&t) { return false; } }
+    true
+}
+
+pub fn prepare(p: &mut Prep, crypto: bool, t: &mut Terms) -> bool uses alloc {
+    let goal = p.g.claim;
+    let mut ok = is_op(&t,goal,EQ);
+    if ok { ok = kind(&t,left(&t,goal)) == VAR && kind(&t,right(&t,goal)) == VAR && left(&t,goal) != right(&t,goal); }
+    if ok {
+        let c = get(&p.vars,arg(&t,left(&t,goal),0));
+        ok = c != 0 && c == get(&p.vars,arg(&t,right(&t,goal),0));
+    }
+    if !ok { return refused(&mut p,&mut t); }
+    let premises = conjuncts(&p,&t);
+    if premises.len() > 4*MAX_FACTS { return false; }
+    let mut s = Aliases { labels: np_map::new_table(), ids: vec_new() };
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..premises.len() {
+        let h = premises[i];
+        let guard = if is_op(&t,h,IMP) { left(&t,h) } else { 0u64 };
+        let body = if guard != 0 { right(&t,h) } else { h };
+        if !is_op(&t,body,EQ) || !closed(&p,h,&t) { continue; }
+        let a = left(&t,body);
+        let b = right(&t,body);
+        if kind(&t,a) != VAR { continue; }
+        if guard == 0 && kind(&t,b) == VAR { if get(&p.vars,arg(&t,a,0)) == get(&p.vars,arg(&t,b,0)) { join(&mut s,arg(&t,a,0),arg(&t,b,0)); } }
+        if kind(&t,b) == APP { push(&mut facts,a); push(&mut facts,b); push(&mut facts,guard); }
+    }
+    let mut x = Seen { calls: vec_new(), guards: vec_new(), ends: vec_new() };
+    let part1 = left(&t,goal); if !observations(&facts,&s,part1,crypto,&mut x,&mut t) { return false; }
+    let mut y = Seen { calls: vec_new(), guards: vec_new(), ends: vec_new() };
+    let part2 = right(&t,goal); if !observations(&facts,&s,part2,crypto,&mut y,&mut t) { return false; }
+    let mut from = 0usize;
+    for i in 0usize..x.calls.len() {
+        let mut other = 0usize;
+        for j in 0usize..y.calls.len() {
+            if agree(&s,x.calls[i],y.calls[j],&t) {
+                let mut guards: Vec<u64> = vec_new();
+                append(&mut guards,&x.guards[from..x.ends[i] as usize]);
+                append(&mut guards,&y.guards[other..y.ends[j] as usize]);
+                p.g.claim = ob_term::conj_keep(&guards,&mut t);
+                p.changed = true;
+                return true;
+            }
+            other = y.ends[j] as usize;
+        }
+        from = x.ends[i] as usize;
+    }
+    refused(&mut p,&mut t)
+}
+fn refused(p: &mut Prep, t: &mut Terms) -> bool uses alloc { fail(&mut p.g,b"no established deterministic host equality",&mut t) }

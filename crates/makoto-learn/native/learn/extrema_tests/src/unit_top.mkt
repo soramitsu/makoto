@@ -1,0 +1,812 @@
+use learn_extrema::{calibrated, policy, search, search_refined};
+use learn_extrema_calibration::{Histogram, calibrate, histogram, histogram_of};
+use learn_extrema_types::{Claim, Direction, Observation, Policy, StopReason, Target, score};
+use learn_extrema_uniform::rank_budget;
+use learn_extrema_lines::{listed, same_claim, same_report};
+use learn_failure::{cloned, made};
+use ml_real::powi;
+use ml_text::equal;
+use learn_extrema_tape::{Tape, distinct, first, flat, tape, winner};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+/// The outcome of a search with the times that it read.
+struct Ran {
+    report: learn_extrema_types::Report,
+    times: Vec<usize>,
+}
+
+/// Search a row, and check what holds for every report.
+fn run(r: &mut Report, p: Policy, uniform: usize, row: &[u16]) -> Result<Ran, Failure>
+    uses io, alloc
+{
+    let mut t = tape(&row)?;
+    let report = if uniform == 0 {
+        search(p, row.len(), &mut t)?
+    } else {
+        search_refined(p, row.len(), uniform, &mut t)?
+    };
+    let times = cloned(&t.times)?;
+    r.expect("calls are reads", report.calls == times.len() && report.calls <= p.budget);
+    r.expect("distinct reads", distinct(&times));
+    r.expect("the first best", report.best == winner(p.direction, &row, &times));
+    Ok(Ran { report: report, times: times })
+}
+
+fn with(p: Policy, budget: usize, target: Target, seed: Option<u64>) -> Policy {
+    Policy { direction: p.direction, budget: budget, target: target, seed: seed }
+}
+
+/// Whether a claim certifies the optimum.
+fn certain(c: Claim) -> bool {
+    same_claim(c, Claim::Deterministic { gap: 0 })
+}
+
+fn empirical(c: Claim) -> bool {
+    same_claim(c, Claim::Empirical)
+}
+
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Min } else { Direction::Max }
+}
+
+fn uncapped(r: &mut Report, direction: Direction, row: &[u16], seed: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let plan = with(policy(direction, 1, Target::Best), usize::MAX, Target::Best, Some(seed));
+    let full = run(&mut r, plan, 0, &row)?;
+    r.expect("the whole row", full.report.calls == row.len());
+    r.expect("exhausted", full.report.stop == StopReason::Exhausted);
+    r.expect("a certain optimum", certain(full.report.claim));
+    for cap in 1..(if row.len() > 1 { row.len() } else { 1 }) {
+        let part = run(&mut r, with(plan, cap, Target::Best, Some(seed)), 0, &row)?;
+        r.expect("the same order", first(&part.times, &full.times, cap));
+        r.expect("the budget", part.report.stop == StopReason::BudgetReached);
+        r.expect("uniform calls", part.report.uniform_calls == cap);
+        r.expect("no threshold", part.report.threshold_hit == None);
+        r.expect("empirical", empirical(part.report.claim));
+    }
+    Ok(())
+}
+
+fn best_is_the_first_measured_extremum_at_every_cap(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for d in 0..2usize {
+        for s in 0..4usize {
+            let seed: u64 = [0u64, 1, 293, 0xffffffffffffffff][s];
+            let row_1 = listed("128")?;
+            uncapped(&mut r, way(d), &row_1, seed)?;
+            let row_2 = made(9, 5u16)?;
+            uncapped(&mut r, way(d), &row_2, seed)?;
+            let row_3 = listed("170 128 128 128 128 128 85")?;
+            uncapped(&mut r, way(d), &row_3, seed)?;
+            let row_4 = listed("90 90 90 129 150 150 150 120 150 150 90 90")?;
+            uncapped(&mut r, way(d), &row_4, seed)?;
+        }
+    }
+    Ok(())
+}
+
+fn set(row: &mut [u16], at: usize, count: u16) {
+    if at < row.len() {
+        row[at] = count;
+    }
+}
+
+fn item(times: &[usize], i: usize) -> usize {
+    if i < times.len() { times[i] } else { usize::MAX }
+}
+
+fn replayed(r: &mut Report, direction: Direction) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut p = policy(direction, 8, Target::Best);
+    let mut row = [128u16; 9];
+    let start = run(&mut r, p, 0, &row)?;
+    p.seed = start.report.seed;
+    r.expect("a seed", p.seed != None);
+    let again = run(&mut r, p, 0, &row)?;
+    r.expect("the same report", same_report(&again.report, &start.report));
+    r.expect("the same times", first(&again.times, &start.times, start.times.len()));
+
+    let threshold: u16 = if direction == Direction::Max { 150 } else { 106 };
+    set(&mut row, item(&start.times, 2), threshold);
+    set(&mut row, item(&start.times, 3), score(direction, 256));
+    p.target = Target::Threshold(threshold);
+    let hit = run(&mut r, p, 0, &row)?;
+    r.expect("stops at the hit", first(&hit.times, &start.times, 3));
+    r.expect("a hit", hit.report.threshold_hit == Some(true));
+    r.expect("the threshold", hit.report.stop == StopReason::ThresholdReached);
+    r.expect("only empirical", empirical(hit.report.claim));
+    let miss = run(&mut r, with(p, 2, p.target, p.seed), 0, &row)?;
+    r.expect("a miss", miss.report.threshold_hit == Some(false));
+    r.expect("out of budget", miss.report.stop == StopReason::BudgetReached);
+    let limit = run(&mut r, with(p, 8, Target::Best, p.seed), 0, &row)?;
+    r.expect("four calls", limit.report.calls == 4);
+    r.expect("the limit", limit.report.stop == StopReason::PhysicalLimit);
+    r.expect("certain at the limit", certain(limit.report.claim));
+    Ok(())
+}
+
+fn a_fresh_search_can_be_replayed_and_stops_on_the_first_inclusive_hit(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    replayed(&mut r, Direction::Max)?;
+    replayed(&mut r, Direction::Min)
+}
+
+fn certified(r: &mut Report, row: &[u16], hit: bool, stop: StopReason) -> Result<(), Failure>
+    uses io, alloc
+{
+    let got = run(&mut r, policy(Direction::Max, 8, Target::Threshold(150)), 0, &row)?;
+    r.expect("threshold status", got.report.threshold_hit == Some(hit));
+    r.expect("the stronger reason", got.report.stop == stop);
+    r.expect("certified", certain(got.report.claim));
+    Ok(())
+}
+
+fn reports_threshold_status_even_when_the_optimum_is_certified(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row_5 = listed("256 256")?;
+    certified(&mut r, &row_5, true, StopReason::PhysicalLimit)?;
+    let row_6 = listed("100")?;
+    certified(&mut r, &row_6, false, StopReason::Exhausted)?;
+    let row_7 = listed("150")?;
+    certified(&mut r, &row_7, true, StopReason::Exhausted)
+}
+
+fn budget_is(r: &mut Report, len: usize, fraction: f64, confidence: f64, n: usize)
+    uses io, alloc
+{
+    let got = rank_budget(len, fraction, confidence);
+    r.expect(
+        "rank budget",
+        match got {
+            Ok(b) => b == n,
+            Err(_) => false,
+        },
+    );
+}
+
+fn sampled(r: &mut Report, plan: Policy, cap: usize, row: &[u16]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let got = run(&mut r, with(plan, cap, plan.target, plan.seed), 0, &row)?;
+    let calls: usize = got.report.calls;
+    r.expect("planned draws", got.report.uniform_calls == (if cap < 299 { cap } else { 299 }));
+    match got.report.claim {
+        Claim::Sampling { fraction, confidence } => {
+            let exact: f64 = 1.0 - powi(0.99, if calls < 400 { calls as i32 } else { 400 });
+            r.expect("the fraction", fraction == 0.01);
+            r.expect("the confidence", confidence - exact < 1e-14 && exact - confidence < 1e-14);
+            r.expect("enough only with all draws", (confidence >= 0.95) == (cap >= 299));
+        }
+        _ => {
+            r.expect("a sampling claim", false);
+        }
+    }
+    let stop: StopReason = if cap < 299 {
+        StopReason::BudgetReached
+    } else {
+        StopReason::RankBudget
+    };
+    r.expect("why it stopped", got.report.stop == stop);
+    Ok(())
+}
+
+fn rank_budget_is_conservative_and_respects_short_rows_and_caps(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    budget_is(&mut r, 1000000, 0.01, 0.95, 299);
+    budget_is(&mut r, 1000000, 0.001, 0.95, 2995);
+    budget_is(&mut r, 1000000, 0.01, 1.0 - 0.05 / 3.0, 408);
+    // The exact four-draw threshold for a fraction of 7/32 is 1 - (25/32)^4.
+    let threshold = 0.6274709701538086;
+    budget_is(&mut r, 1000000, 0.21875, ml_real::next_down(threshold), 4);
+    budget_is(&mut r, 1000000, 0.21875, threshold, 4);
+    budget_is(&mut r, 1000000, 0.21875, ml_real::next_up(threshold), 5);
+    budget_is(&mut r, 1000, f64_from_bits(3), f64_from_bits(36), 12);
+    budget_is(&mut r, 1000, f64_from_bits(5), f64_from_bits(20), 4);
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3fb7ffffffffffff),
+        f64_from_bits(0x3fd05d8000000000),
+        4,
+    );
+    // A one-bit change in the logarithm can move the draw count by one.
+    let small = f64_from_bits(0x3cb0000000000000);
+    let goal = f64_from_bits(0x3fd1eb851eb851ec);
+    budget_is(&mut r, 4503599627370496, small, goal, 1479450793604955);
+    budget_is(&mut r, 1479450793604954, small, goal, 1479450793604954);
+    let below = f64_from_bits(0x3cdfffffffffffff);
+    let high = f64_from_bits(0x3fea000000000001);
+    budget_is(&mut r, 4503599627370496, below, high, 942364955307547);
+    // The rounded ratio is 3, but the attained confidence falls one
+    // representable step below the request after the final addition.
+    let p = f64_from_bits(0x3cbffffffffffff7);
+    let c = f64_from_bits(0x3cd7fffffffffff7);
+    budget_is(&mut r, 10, p, c, 4);
+    budget_is(&mut r, 10, p, ml_real::next_down(c), 3);
+    budget_is(&mut r, 3, p, c, 3);
+    // The logarithm ratio rounds to an integer. Test the attained
+    // probability on the following comparison, including the cap.
+    budget_is(&mut r, 4, f64_from_bits(0x3f8446f86562d9fa), f64_from_bits(0x3f9e1d9dc352e878), 4);
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f50624dd2f1a9fb),
+        f64_from_bits(0x3f9d48b27caeaa12),
+        30,
+    );
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f50624dd2f1a9fc),
+        f64_from_bits(0x3f7883bf919fc5fd),
+        7,
+    );
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f8cac083126e978),
+        f64_from_bits(0x3f9c78a6dacabc51),
+        3,
+    );
+    // The rounded estimate reaches the requested confidence exactly.
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f577e506453aaaf),
+        f64_from_bits(0x3f9b8a92a3e172bd),
+        19,
+    );
+    budget_is(&mut r, 5, f64_from_bits(0x3f7eb1d42062f9ba), f64_from_bits(0x3f9e59f103a31d47), 4);
+    let unit = f64_from_bits(4318952042648305664);
+    let single = learn_extrema_uniform::reported_confidence(usize::MAX, unit, 8);
+    r.expect(
+        "a single qualifying position has an exact chance",
+        single == f64_from_bits(4332462841530417152),
+    );
+    let edge = f64_from_bits(4593831927769816989);
+    let actual = learn_extrema_uniform::reported_confidence(1152921504606846983, edge, 6);
+    r.expect(
+        "a rounded estimate cannot exceed the chance on this recording",
+        actual == f64_from_bits(4603261807607593606),
+    );
+    let prefix = learn_extrema_uniform::reported_confidence(100, 0.25, 1);
+    r.expect("one completed draw retains the requested fraction", prefix == 0.25);
+    let none = learn_extrema_uniform::reported_confidence(100, 0.25, 0);
+    r.expect("no draws give no rank guarantee", none == 0.0);
+    // At this length six draws fall short by about 6.59e-17.
+    let long = 1152921504606846983usize;
+    let part_long = f64_from_bits(0x3fb49a98f100b052);
+    let goal_long = f64_from_bits(0x3fd950cb8567c952);
+    budget_is(&mut r, long, part_long, goal_long, 7);
+    budget_is(&mut r, 6, part_long, goal_long, 6);
+    budget_is(&mut r, long, 0.5, 0.75, 2);
+    // The exact rational threshold and the rounded host estimate
+    // can disagree. Retain the reference draw in this case.
+    let exact = f64_from_bits(0x3fbe4dbade41ff00);
+    budget_is(&mut r, 1000000, 0.015625, exact, 9);
+    budget_is(&mut r, 1000000, ml_real::next_down(0.015625), exact, 9);
+    // Each direction of a rounding difference at a whole draw.
+    let low = f64_from_bits(0x3f826e978d4fdf3c);
+    let hit = f64_from_bits(0x3fa6a105dcf544a2);
+    budget_is(&mut r, 1000000, low, hit, 5);
+    budget_is(&mut r, 1000000, low, ml_real::next_up(hit), 6);
+    let high = f64_from_bits(0x3f847ae147ae147a);
+    let miss = f64_from_bits(0x3fbf5ac840aabe75);
+    budget_is(&mut r, 1000000, high, miss, 14);
+    budget_is(&mut r, 1000000, high, ml_real::next_down(miss), 13);
+    budget_is(&mut r, 13, high, miss, 13);
+    // A finite recording supports the rounded logarithm quotient.
+    let part = f64_from_bits(0x3f826e978d4fdf3a);
+    let level = f64_from_bits(0x3fd3043e6591b3e2);
+    budget_is(&mut r, 1000000, part, level, 39);
+    budget_is(&mut r, 38, part, level, 38);
+    budget_is(&mut r, 1000000, part, ml_real::next_up(level), 40);
+    // The geometric miss probability falls below the limit by 53,
+    // 65 and 122 whole units of 2^-64, respectively.
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f747ae147ae147c),
+        f64_from_bits(0x3fc5ab02747ab521),
+        37,
+    );
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f789374bc6a7efb),
+        f64_from_bits(0x3fc524b37172b378),
+        30,
+    );
+    budget_is(
+        &mut r,
+        1000000,
+        f64_from_bits(0x3f916872b020c49b),
+        f64_from_bits(0x3fd35a10483665ea),
+        21,
+    );
+    // The exact geometric threshold requires more than 38 draws. Rounding
+    // both logarithms to nearest gives an integral ratio of 38 here.
+    let fraction = f64_from_bits(0x3f978d4fdf3b6459);
+    let requested = f64_from_bits(0x3fe2c85db9fef511);
+    budget_is(&mut r, 1000000, fraction, requested, 39);
+    budget_is(&mut r, 38, fraction, requested, 38);
+    budget_is(&mut r, 1000000, fraction, ml_real::next_down(requested), 38);
+    let tiny = 5.551115123125783e-17;
+    budget_is(&mut r, 1000, tiny, ml_real::next_down(2.0 * tiny), 2);
+    budget_is(&mut r, 1000, tiny, 2.0 * tiny, 3);
+    budget_is(&mut r, 2, tiny, 2.0 * tiny, 2);
+    budget_is(&mut r, 1000, tiny, tiny, 1);
+    // Requests on opposite sides of the rounded reference transition.
+    let before = f64_from_bits(0x3c96a09e667f3bbc);
+    let after = ml_real::next_up(before);
+    budget_is(&mut r, 1000, before, before * 2.0, 2);
+    budget_is(&mut r, 1000, after, after * 2.0, 3);
+    budget_is(&mut r, 2, after, after * 2.0, 2);
+    budget_is(&mut r, 1000, after, ml_real::next_down(after * 2.0), 2);
+    budget_is(&mut r, 17, 0.01, 0.95, 17);
+    budget_is(&mut r, 17, 1.0, 1.0, 1);
+    budget_is(&mut r, 17, 0.01, 1.0, 17);
+    budget_is(&mut r, 17, 2.2250738585072014e-308, 0.9, 17);
+    for d in 0..2usize {
+        let target = Target::Rank { fraction: 0.01, confidence: 0.95 };
+        let plan = policy(way(d), 1024, target);
+        let row = made(4096, 128u16)?;
+        sampled(&mut r, plan, 64, &row)?;
+        sampled(&mut r, plan, 299, &row)?;
+        sampled(&mut r, plan, 1024, &row)?;
+        let row_8 = made(20, 128u16)?;
+        let short = run(&mut r, plan, 0, &row_8)?;
+        r.expect("a short row", certain(short.report.claim));
+        let extreme = made(512, score(way(d), 256))?;
+        let limit = run(&mut r, plan, 0, &extreme)?;
+        r.expect("one call", limit.report.calls == 1);
+        r.expect("at the limit", limit.report.stop == StopReason::PhysicalLimit);
+        r.expect("which is certain", certain(limit.report.claim));
+    }
+    Ok(())
+}
+
+fn a_single_draw_preserves_the_requested_rank_probability(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let target = Target::Rank { fraction: 0.25, confidence: 0.25 };
+    let row_9 = made(100, 128u16)?;
+    let got = run(&mut r, policy(Direction::Max, 10, target), 0, &row_9)?;
+    r.expect("one draw", got.report.calls == 1);
+    r.expect("is enough", got.report.stop == StopReason::RankBudget);
+    r.expect(
+        "with this claim",
+        same_claim(got.report.claim, Claim::Sampling { fraction: 0.25, confidence: 0.25 }),
+    );
+    budget_is(&mut r, 100, 0.25, f64_from_bits(f64_to_bits(0.25) +% 1), 2);
+    Ok(())
+}
+
+fn high_rank_confidence_does_not_round_to_certainty(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let target = Target::Rank { fraction: 0.5, confidence: 1.0 };
+    let row = made(1000, 128u16)?;
+    let got = run(&mut r, policy(Direction::Max, 100, target), 0, &row)?;
+    r.expect("the budget ends it", got.report.stop == StopReason::BudgetReached);
+    r.expect(
+        "below certainty",
+        match got.report.claim {
+            Claim::Sampling { fraction, confidence } => confidence < 1.0,
+            _ => false,
+        },
+    );
+    Ok(())
+}
+
+fn sparse_sampling_never_allocates_from_length_or_cap(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut p = policy(Direction::Max, usize::MAX, Target::Threshold(150));
+    p.seed = Some(0);
+    let mut t = flat(149);
+    t.good = 1023;
+    t.fault = Some(150);
+    let got = search(p, usize::MAX, &mut t)?;
+    r.expect("1024 calls", got.calls == 1024 && got.best.count == 150);
+    r.expect("distinct times", distinct(&t.times));
+    let mut inside: bool = true;
+    for i in 0..t.times.len() {
+        inside = inside && t.times[i] < usize::MAX;
+    }
+    r.expect("within the recording", inside);
+    Ok(())
+}
+
+fn calibration_is_portable_and_a_miss_on_a_new_row_is_possible(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    for d in 0..2usize {
+        let direction = way(d);
+        let mut bins: Histogram = [0usize; 257];
+        bins[125] = 5;
+        let all_bins = [bins];
+        let rule = calibrate(direction, &all_bins, 2, 0.95)?;
+        let p = calibrated(&rule);
+        r.expect("its direction and budget", p.direction == direction && p.budget == 2);
+        r.expect(
+            "its threshold",
+            p.seed == None
+                && match p.target {
+                    Target::Threshold(t) => t == 125,
+                    _ => false,
+                },
+        );
+        let row_11 = made(8, 125u16)?;
+        let hit = run(&mut r, p, 0, &row_11)?;
+        r.expect("a hit at once", hit.report.calls == 1);
+        let low = made(8, score(direction, 10))?;
+        let miss = run(&mut r, p, 0, &low)?;
+        r.expect("two calls", miss.report.calls == 2);
+        r.expect("without a hit", miss.report.threshold_hit == Some(false));
+        r.expect("and no claim", empirical(miss.report.claim));
+    }
+    Ok(())
+}
+
+fn bounded_search_has_no_uniform_probes(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for d in 0..2usize {
+        let p = policy(way(d), 20, Target::Bounded { max_change: 1, gap: 1 });
+        let row_12 = listed("122 123 124 125 126 127 128")?;
+        let got = run(&mut r, p, 0, &row_12)?;
+        r.expect("no uniform call", got.report.uniform_calls == 0);
+        r.expect("no seed", got.report.seed == None);
+        r.expect("a certified gap", got.report.stop == StopReason::GapCertified);
+        r.expect(
+            "of at most one",
+            certain(got.report.claim)
+                || same_claim(got.report.claim, Claim::Deterministic { gap: 1 }),
+        );
+    }
+    Ok(())
+}
+
+/// A search that must fail before it reads.
+fn invalid(r: &mut Report, len: usize, cap: usize, target: Target)
+    uses io, alloc
+{
+    let mut t = flat(128);
+    let got = search(policy(Direction::Max, cap, target), len, &mut t);
+    r.expect("refused before a read", failed(&got) && t.times.len() == 0);
+}
+
+fn aborted(r: &mut Report, target: Target)
+    uses io, alloc
+{
+    let p = policy(Direction::Min, 10, target);
+    let mut t = flat(257);
+    let got = search(p, 10, &mut t);
+    r.expect("one invalid count", failed(&got) && t.times.len() == 1);
+    let mut broken = flat(0);
+    broken.good = 0;
+    let lost = search(p, 10, &mut broken);
+    r.expect("the reader's message", says(&lost, "offline"));
+}
+
+fn invalid_inputs_fail_before_reading_and_read_failures_abort(r: &mut Report)
+    uses io, alloc
+{
+    invalid(&mut r, 0, 1, Target::Best);
+    invalid(&mut r, 1, 0, Target::Best);
+    invalid(&mut r, 1, 1, Target::Threshold(257));
+    invalid(&mut r, 1, 1, Target::Bounded { max_change: 257, gap: 0 });
+    invalid(&mut r, 1, 1, Target::Bounded { max_change: 0, gap: 257 });
+    let none = rank_budget(0, 1.0, 1.0);
+    r.expect("no rows, no budget", failed(&none));
+    for i in 0..5usize {
+        let bad: f64 = [0.0, -1.0, 1.01, 0.0 / 0.0, 1.0 / 0.0][i];
+        invalid(&mut r, 10, 10, Target::Rank { fraction: bad, confidence: 0.9 });
+        invalid(&mut r, 10, 10, Target::Rank { fraction: 0.1, confidence: bad });
+    }
+    aborted(&mut r, Target::Best);
+    aborted(&mut r, Target::Bounded { max_change: 1, gap: 0 });
+}
+
+fn in_order(times: &[usize], n: usize) -> bool {
+    if times.len() != n {
+        return false;
+    }
+    for i in 0..n {
+        if times[i] != i {
+            return false;
+        }
+    }
+    true
+}
+
+fn histogram_reads_in_order_and_rejects_invalid_recordings(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let row_13 = listed("256 0 128 256")?;
+    let mut t = tape(&row_13)?;
+    let bins = histogram(4, &mut t)?;
+    r.expect("in order", in_order(&t.times, 4));
+    let mut sum: usize = 0;
+    for i in 0..257usize {
+        sum = sum +% bins[i];
+    }
+    r.expect("four readings", sum == 4 && bins[0] == 1 && bins[128] == 1 && bins[256] == 2);
+    let mut unread = flat(1);
+    let empty = histogram(0, &mut unread);
+    r.expect("an empty recording", failed(&empty) && unread.times.len() == 0);
+    let mut high = flat(257);
+    let refused = histogram(1, &mut high);
+    r.expect("an invalid count", failed(&refused));
+    let mut broken = flat(1);
+    broken.good = 0;
+    let lost = histogram(2, &mut broken);
+    r.expect("a failed read", says(&lost, "offline"));
+    Ok(())
+}
+
+// The file `refinement_tests.rs`.
+
+/// The unread neighbor of the best measured times that a refinement must read next.
+fn expected(direction: Direction, row: &[u16], seen: &[usize]) -> usize {
+    let mut best: usize = usize::MAX;
+    let mut top: u16 = 0;
+    for i in 0..seen.len() {
+        let t: usize = seen[i];
+        if t < row.len() && row[t] <= 256 {
+            let s: u16 = score(direction, row[t]);
+            if best == usize::MAX || s > top {
+                let near = open(&seen, t, row.len());
+                if near != usize::MAX {
+                    best = near;
+                    top = s;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn held(seen: &[usize], t: usize) -> bool {
+    for i in 0..seen.len() {
+        if seen[i] == t {
+            return true;
+        }
+    }
+    false
+}
+
+fn open(seen: &[usize], t: usize, len: usize) -> usize {
+    if t > 0 && !held(&seen, t - 1) {
+        return t - 1;
+    }
+    if t < len && 1 < len - t && !held(&seen, t + 1) {
+        return t + 1;
+    }
+    usize::MAX
+}
+
+fn follows(r: &mut Report, p: Policy, uniform: usize, row: &[u16]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let baseline = run(&mut r, p, 0, &row)?;
+    let whole = run(&mut r, p, uniform, &row)?;
+    let n: usize = whole.times.len();
+    if n != row.len() || uniform > n || baseline.times.len() != n {
+        r.expect("every row is read", false);
+        return Ok(());
+    }
+    r.expect("the prefix", first(&whole.times[0..uniform], &baseline.times, uniform));
+    r.expect("its length", whole.report.uniform_calls == uniform);
+    r.expect("exhausted", whole.report.stop == StopReason::Exhausted);
+    r.expect("the same claim", same_claim(whole.report.claim, baseline.report.claim));
+    for i in uniform..n {
+        r.expect(
+            "the best open edge",
+            expected(p.direction, &row, &whole.times[0..i]) == whole.times[i],
+        );
+    }
+    for budget in 1..(if n > 1 { n } else { 1 }) {
+        let part = run(&mut r, with(p, budget, Target::Best, p.seed), uniform, &row)?;
+        r.expect("a prefix of the reads", first(&part.times, &whole.times, budget));
+        r.expect(
+            "uniform calls of a capped run",
+            part.report.uniform_calls == (if budget < uniform { budget } else { uniform }),
+        );
+        r.expect("capped", part.report.stop == StopReason::BudgetReached);
+        r.expect("without a claim", empirical(part.report.claim));
+    }
+    Ok(())
+}
+
+fn same_seed_preserves_the_uniform_prefix_then_follows_the_best_open_edge(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row = [100u16, 101, 103, 100, 99, 99, 103, 100, 103];
+    for d in 0..2usize {
+        for s in 0..3usize {
+            let mut p = policy(way(d), usize::MAX, Target::Best);
+            p.seed = Some([0u64, 11, 0xffffffffffffffff][s]);
+            for uniform in 1..10usize {
+                follows(&mut r, p, uniform, &row)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn only_uniform_calls_contribute_to_rank_confidence(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let row = made(1000, 128u16)?;
+    let target = Target::Rank { fraction: 0.01, confidence: 0.95 };
+    let mut p = policy(Direction::Max, 400, target);
+    for i in 0..3usize {
+        let uniform: usize = [10usize, 299, 400][i];
+        let got = run(&mut r, p, uniform, &row)?;
+        p.seed = got.report.seed;
+        let again = run(&mut r, p, uniform, &row)?;
+        r.expect("a replay", same_report(&again.report, &got.report));
+        r.expect("of the same reads", first(&again.times, &got.times, got.times.len()));
+        let baseline = run(&mut r, with(p, uniform, target, p.seed), 0, &row)?;
+        let n: usize = got.report.uniform_calls;
+        r.expect(
+            "the same prefix",
+            n <= got.times.len() && first(&baseline.times, &got.times[0..n], n),
+        );
+        r.expect("the same confidence", same_claim(got.report.claim, baseline.report.claim));
+        r.expect("the same best", got.report.best == baseline.report.best);
+        r.expect("the whole budget", got.report.calls == 400);
+        r.expect("the planned draws", n == (if uniform < 299 { uniform } else { 299 }));
+        r.expect("no rank stop", got.report.stop == StopReason::BudgetReached);
+    }
+    Ok(())
+}
+
+fn phases(r: &mut Report, direction: Direction) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut p = policy(direction, 10, Target::Threshold(score(direction, 150)));
+    p.seed = Some(22);
+    let mut row = [128u16; 20];
+    let miss = run(&mut r, p, 4, &row)?;
+    r.expect("a miss", miss.report.threshold_hit == Some(false));
+    for k in 0..8usize {
+        let i: usize = [0usize, 0, 3, 3, 4, 4, 9, 9][k];
+        let limit: bool = k % 2 == 1;
+        let at: usize = item(&miss.times, i);
+        set(&mut row, at, score(direction, if limit { 256 } else { 150 }));
+        let hit = run(&mut r, p, 4, &row)?;
+        r.expect("up to the hit", first(&hit.times, &miss.times, i + 1));
+        r.expect("uniform part", hit.report.uniform_calls == (if i < 4 { i + 1 } else { 4 }));
+        let stop: StopReason = if limit {
+            StopReason::PhysicalLimit
+        } else {
+            StopReason::ThresholdReached
+        };
+        r.expect("the reason", hit.report.stop == stop);
+        r.expect("the status", hit.report.threshold_hit == Some(true));
+        r.expect("certain only at the limit", !limit || certain(hit.report.claim));
+        set(&mut row, at, 128);
+    }
+    Ok(())
+}
+
+fn inclusive_threshold_and_physical_limit_apply_during_both_phases(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    phases(&mut r, Direction::Max)?;
+    phases(&mut r, Direction::Min)
+}
+
+fn unrefined(r: &mut Report, uniform: usize, target: Target)
+    uses io, alloc
+{
+    let mut t = flat(128);
+    let got = search_refined(policy(Direction::Min, 10, target), 10, uniform, &mut t);
+    r.expect("an invalid refinement", failed(&got) && t.times.len() == 0);
+}
+
+/// Whether a text holds `257`.
+fn names_257(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if s.len() - i >= 3 && s[i] == 50 && s[i + 1] == 53 && s[i + 2] == 55 {
+            return true;
+        }
+    }
+    false
+}
+
+fn late(r: &mut Report, fault: Option<u16>)
+    uses io, alloc
+{
+    let mut t = flat(120);
+    t.good = 4;
+    t.fault = fault;
+    let p = policy(Direction::Min, usize::MAX, Target::Best);
+    let got = search_refined(p, usize::MAX, 2, &mut t);
+    r.expect("five calls", t.times.len() == 5);
+    let named: bool = match got {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, "offline") || names_257(&f.text),
+    };
+    r.expect("the late error", named);
+}
+
+fn invalid_refinement_and_late_read_errors_abort_without_extra_calls(r: &mut Report)
+    uses io, alloc
+{
+    unrefined(&mut r, 0, Target::Best);
+    unrefined(&mut r, 1, Target::Bounded { max_change: 1, gap: 0 });
+    unrefined(&mut r, 1, Target::Threshold(257));
+    late(&mut r, Some(257));
+    late(&mut r, None);
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    best_is_the_first_measured_extremum_at_every_cap(&mut r)?;
+    a_fresh_search_can_be_replayed_and_stops_on_the_first_inclusive_hit(&mut r)?;
+    reports_threshold_status_even_when_the_optimum_is_certified(&mut r)?;
+    rank_budget_is_conservative_and_respects_short_rows_and_caps(&mut r)?;
+    a_single_draw_preserves_the_requested_rank_probability(&mut r)?;
+    high_rank_confidence_does_not_round_to_certainty(&mut r)?;
+    sparse_sampling_never_allocates_from_length_or_cap(&mut r)?;
+    calibration_is_portable_and_a_miss_on_a_new_row_is_possible(&mut r)?;
+    bounded_search_has_no_uniform_probes(&mut r)?;
+    invalid_inputs_fail_before_reading_and_read_failures_abort(&mut r);
+    histogram_reads_in_order_and_rejects_invalid_recordings(&mut r)?;
+    same_seed_preserves_the_uniform_prefix_then_follows_the_best_open_edge(&mut r)?;
+    only_uniform_calls_contribute_to_rank_confidence(&mut r)?;
+    inclusive_threshold_and_physical_limit_apply_during_both_phases(&mut r)?;
+    invalid_refinement_and_late_read_errors_abort_without_extra_calls(&mut r);
+    Ok(())
+}
+
+pub fn top_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        all(&mut r)?;
+    }
+    Ok(run)
+}

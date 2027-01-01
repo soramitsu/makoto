@@ -1,0 +1,119 @@
+/// The byte at `i`, or 0.
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+fn follows(b: u8) -> bool {
+    b & 0xc0 == 0x80
+}
+
+/// The width of a character that starts with `b`, whose second byte is `c`, or 0. The second byte
+/// tells longer forms, surrogates and numbers beyond U+10FFFF.
+fn led(b: u8, c: u8) -> usize
+    ensures result <= 4
+{
+    if !follows(c) || b < 0xc2 || b > 0xf4 {
+        return 0;
+    }
+    if b < 0xe0 {
+        return 2;
+    }
+    if b < 0xf0 {
+        return if b == 0xe0 && c < 0xa0 || b == 0xed && c >= 0xa0 { 0 } else { 3 };
+    }
+    if b == 0xf0 && c < 0x90 || b == 0xf4 && c >= 0x90 { 0 } else { 4 }
+}
+
+pub fn width(s: &[u8], i: usize) -> usize {
+    if i >= s.len() {
+        return 0;
+    }
+    if s[i] < 128 {
+        return 1;
+    }
+    let left: usize = s.len() - i;
+    if left < 2 {
+        return 0;
+    }
+    let n: usize = led(s[i], s[i + 1]);
+    if n > left {
+        return 0;
+    }
+    if n >= 3 && !follows(s[i + 2]) {
+        return 0;
+    }
+    if n >= 4 && !follows(s[i + 3]) { 0 } else { n }
+}
+
+pub fn first_invalid(s: &[u8], from: usize) -> usize {
+    let mut i: usize = from;
+    while i < s.len()
+        invariant from <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] < 128 {
+            i = i + 1;
+        } else {
+            let n: usize = width(&s, i);
+            if n == 0 {
+                return i;
+            }
+            i = i + n;
+        }
+    }
+    s.len()
+}
+
+pub fn scalar(s: &[u8], i: usize) -> u32 {
+    let n: usize = width(&s, i);
+    let a: u32 = at(&s, i) as u32;
+    let b: u32 = (at(&s, i +% 1) & 63) as u32;
+    let c: u32 = (at(&s, i +% 2) & 63) as u32;
+    let d: u32 = (at(&s, i +% 3) & 63) as u32;
+    if n == 0 {
+        return 0xfffd;
+    }
+    if n == 1 {
+        return a;
+    }
+    if n == 2 {
+        return (a & 31) *% 64 +% b;
+    }
+    if n == 3 {
+        return (a & 15) *% 4096 +% b *% 64 +% c;
+    }
+    (a & 7) *% 262144 +% b *% 4096 +% c *% 64 +% d
+}
+
+/// A byte that follows, with six bits of `c`.
+fn tail(c: u32) -> u8 {
+    (128 | (c & 63)) as% u8
+}
+
+pub fn put(b: &mut Buffer, c: u32) {
+    if c < 128 {
+        b.byte(c as u8);
+    } else if c < 2048 {
+        b.byte((0xc0 | (c >> 6)) as% u8);
+        b.byte(tail(c));
+    } else if c >= 0xd800 && c < 0xe000 || c > 0x10ffff {
+        put_wide(&mut b, 0xfffd);
+    } else if c < 65536 {
+        put_wide(&mut b, c);
+    } else {
+        b.byte((0xf0 | (c >> 18)) as% u8);
+        b.byte(tail(c >> 12));
+        b.byte(tail(c >> 6));
+        b.byte(tail(c));
+    }
+}
+
+/// Append a character of three bytes.
+fn put_wide(b: &mut Buffer, c: u32)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.byte((0xe0 | (c >> 12)) as% u8);
+    b.byte(tail(c >> 6));
+    b.byte(tail(c));
+}

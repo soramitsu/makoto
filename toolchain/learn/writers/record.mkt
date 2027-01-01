@@ -1,0 +1,198 @@
+// Compact learn.json rule objects. Keys follow the sorted order of
+// Kamotsu's JSON maps, including "no" before "test" before "yes".
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn boolean(out: &mut Vec<u8>, value: bool) -> bool uses alloc {
+    if value { return append(&mut out,b"true"); }
+    append(&mut out,b"false")
+}
+
+fn feature(out: &mut Vec<u8>, code: u64) -> bool uses alloc {
+    if code == 12 { return append(&mut out,b"{\"index\":\"low-byte\"}"); }
+    if code == 13 { return append(&mut out,b"null"); }
+    let mut value = code;
+    if code < 8 {
+        if !append(&mut out,b"{\"channel\":") { return false; }
+    } else if code < 12 {
+        if !append(&mut out,b"{\"context\":") { return false; }
+        value -= 8;
+    } else {
+        if code < 16 || !append(&mut out,b"{\"constant\":") { return false; }
+        value -= 16;
+    }
+    append_decimal(&mut out,value) && append(&mut out,b"}")
+}
+
+fn packed(out: &mut Vec<u8>, word: u64, size: usize) -> bool uses alloc {
+    if !append(&mut out,b"[") { return false; }
+    for i in 0usize..size {
+        if i != 0 && !append(&mut out,b",") { return false; }
+        if !append_decimal(&mut out,ordering::byte(word,i)) { return false; }
+    }
+    append(&mut out,b"]")
+}
+
+fn condition(out: &mut Vec<u8>, test: &[u64], width: usize, channels: usize) -> bool uses alloc {
+    let kind = test[0];
+    let a = test[1];
+    let b = test[2];
+    if kind == 2 || kind == 3 {
+        if !append(&mut out,b"{\"left\":") || !feature(&mut out,a) { return false; }
+        if kind == 2 {
+            if !append(&mut out,b",\"op\":\"<=\"") { return false; }
+        } else if !append(&mut out,b",\"op\":\"==\"") { return false; }
+        return append(&mut out,b",\"right\":") && feature(&mut out,b) && append(&mut out,b"}");
+    }
+    if kind == 4 {
+        return append(&mut out,b"{\"bit\":") && append_decimal(&mut out,b)
+            && append(&mut out,b",\"left\":") && feature(&mut out,a)
+            && append(&mut out,b",\"op\":\"bit\"}");
+    }
+    if kind == 5 {
+        return append(&mut out,b"{\"feature\":") && feature(&mut out,a)
+            && append(&mut out,b",\"modulus\":") && append_decimal(&mut out,b)
+            && append(&mut out,b",\"op\":\"modulo\",\"remainder\":")
+            && append_decimal(&mut out,test[4]) && append(&mut out,b"}");
+    }
+    if kind == 6 {
+        return append(&mut out,b"{\"context\":") && packed(&mut out,test[4],width)
+            && append(&mut out,b",\"offset\":") && append_decimal(&mut out,a)
+            && append(&mut out,b",\"op\":\"deadline\",\"row\":")
+            && packed(&mut out,b,channels) && append(&mut out,b"}");
+    }
+    if kind == 7 {
+        return append(&mut out,b"{\"base\":") && feature(&mut out,a)
+            && append(&mut out,b",\"offset\":") && append_decimal(&mut out,b)
+            && append(&mut out,b",\"op\":\">=\"}");
+    }
+    if kind == 8 {
+        return append(&mut out,b"{\"index\":") && append_decimal(&mut out,a)
+            && append(&mut out,b",\"op\":\"at\"}");
+    }
+    kind == 9 && append(&mut out,b"{\"bit\":") && append_decimal(&mut out,a)
+        && append(&mut out,b",\"op\":\"index-bit\"}")
+}
+
+// The validators check every branch and bound the depth. Each no child
+// has an absolute node index, so the writer can visit it first.
+fn node(out: &mut Vec<u8>, tree: &[u64], width: usize, channels: usize,
+        stride: usize, at: usize, depth: usize) -> bool uses alloc
+    decreases depth
+{
+    if tree[at] <= 1 { return boolean(&mut out,tree[at] == 1); }
+    if depth == 0 { return false; }
+    let no = stride*(tree[at+3] as usize);
+    append(&mut out,b"{\"no\":")
+        && node(&mut out,&tree,width,channels,stride,no,depth-1)
+        && append(&mut out,b",\"test\":")
+        && condition(&mut out,&tree[at..at+stride],width,channels)
+        && append(&mut out,b",\"yes\":")
+        && node(&mut out,&tree,width,channels,stride,at+stride,depth-1)
+        && append(&mut out,b"}")
+}
+
+// A table can have a million entries. Write each key directly from the
+// validated position, packed row and packed context in the given order.
+fn table(out: &mut Vec<u8>, tree: &[u64], width: usize, channels: usize) -> bool uses alloc {
+    if !append(&mut out,b"{\"default\":false,\"stops\":[") { return false; }
+    for i in 1usize..(tree.len()/3) {
+        if i != 1 && !append(&mut out,b",") { return false; }
+        if !append(&mut out,b"{\"context\":") || !packed(&mut out,tree[3*i+2],width)
+            || !append(&mut out,b",\"index\":") || !append_decimal(&mut out,tree[3*i])
+            || !append(&mut out,b",\"row\":") || !packed(&mut out,tree[3*i+1],channels)
+            || !append(&mut out,b"}") { return false; }
+    }
+    append(&mut out,b"]}")
+}
+
+// Full-position rules optionally report whether the result is symbolic.
+// An explicit steps argument replaces the default generation budget.
+pub fn rule(tree: &[u64], width: usize, channels: usize, full: bool, steps: bool,
+            symbolic: bool) -> Option<Vec<u8>> uses alloc {
+    if full {
+        if !program::valid(&tree,width,channels) { return None; }
+    } else if symbolic || !decision::valid(&tree,width,channels) { return None; }
+
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"{\"before_emit\":true") { return None; }
+    if full && !append(&mut out,b",\"index\":\"usize\"") { return None; }
+    if !append(&mut out,b",\"limit\":") { return None; }
+    if steps {
+        if !append(&mut out,b"\"steps\"") { return None; }
+    } else if !append_decimal(&mut out,sequence::DEFAULT_LIMIT as u64) { return None; }
+    if symbolic && (!append(&mut out,b",\"symbolic\":")
+        || !boolean(&mut out,program::is_symbolic(&tree))) { return None; }
+    if !append(&mut out,b",\"tree\":") { return None; }
+    if tree[0] == 10 {
+        if !table(&mut out,&tree,width,channels) { return None; }
+    } else {
+        let stride = if full { 5usize } else { 4usize };
+        let depth = if full { program::MAX_DEPTH } else { decision::MAX_DEPTH };
+        if !node(&mut out,&tree,width,channels,stride,0,depth) { return None; }
+    }
+    if !append(&mut out,b"}") { return None; }
+    Some(out)
+}
+
+fn check(tree: &[u64], width: usize, channels: usize, full: bool, steps: bool,
+         symbolic: bool, expected: &[u8]) uses alloc {
+    let actual = rule(&tree,width,channels,full,steps,symbolic);
+    match actual {
+        Some(bytes) => { assert std::bytes::equal(&bytes,&expected); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn predicate_record_preserves_polarity() uses alloc {
+    let branch = [4u64,12,7,4, 3,8,1,3, 0,0,0,0, 1,0,0,0, 0,0,0,0];
+    check(&branch,1,2,false,false,false,
+          b"{\"before_emit\":true,\"limit\":4096,\"tree\":{\"no\":false,\"test\":{\"bit\":7,\"left\":{\"index\":\"low-byte\"},\"op\":\"bit\"},\"yes\":{\"no\":true,\"test\":{\"left\":{\"context\":0},\"op\":\"==\",\"right\":{\"channel\":1}},\"yes\":false}}}");
+    let bound = [2u64,271,0,2, 1,0,0,0, 0,0,0,0];
+    check(&bound,0,1,false,true,false,
+          b"{\"before_emit\":true,\"limit\":\"steps\",\"tree\":{\"no\":false,\"test\":{\"left\":{\"constant\":255},\"op\":\"<=\",\"right\":{\"channel\":0}},\"yes\":true}}");
+    check(&bound[4..8],0,1,false,false,false,b"{\"before_emit\":true,\"limit\":4096,\"tree\":true}");
+}
+
+#[test]
+fn full_positions_and_packed_weights() uses alloc {
+    let nested = [5u64,8,11,2,5, 1,0,0,0,0,
+                  6,65539,0x1129000000000000,4,0xfb00000000000000, 1,0,0,0,0, 0,0,0,0,0];
+    check(&nested,1,2,true,true,true,
+          b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":\"steps\",\"symbolic\":true,\"tree\":{\"no\":{\"no\":false,\"test\":{\"context\":[251],\"offset\":65539,\"op\":\"deadline\",\"row\":[17,41]},\"yes\":true},\"test\":{\"feature\":{\"context\":0},\"modulus\":11,\"op\":\"modulo\",\"remainder\":5},\"yes\":true}}");
+    let mixed = [7u64,13,257,2,0, 0,0,0,0,0, 7,0,300,4,0, 1,0,0,0,0, 0,0,0,0,0];
+    check(&mixed,0,1,true,false,false,
+          b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":4096,\"tree\":{\"no\":{\"no\":false,\"test\":{\"base\":{\"channel\":0},\"offset\":300,\"op\":\">=\"},\"yes\":true},\"test\":{\"base\":null,\"offset\":257,\"op\":\">=\"},\"yes\":false}}");
+    let high = [9u64,8,0,2,0, 1,0,0,0,0, 8,65537,0,4,0, 1,0,0,0,0, 0,0,0,0,0];
+    check(&high,0,1,true,false,false,
+          b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":4096,\"tree\":{\"no\":{\"no\":false,\"test\":{\"index\":65537,\"op\":\"at\"},\"yes\":true},\"test\":{\"bit\":8,\"op\":\"index-bit\"},\"yes\":true}}");
+}
+
+#[test]
+fn exact_table_keeps_positions_and_last_bytes() uses alloc {
+    let keys = [10u64,2,1, 1,0x0001000000000000,2u64 << 56, 257,0xff00000000000000,0];
+    check(&keys,1,2,true,false,true,
+          b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":4096,\"symbolic\":false,\"tree\":{\"default\":false,\"stops\":[{\"context\":[2],\"index\":1,\"row\":[0,1]},{\"context\":[0],\"index\":257,\"row\":[255,0]}]}}");
+    check(&keys[0..3],1,2,true,true,false,
+          b"{\"before_emit\":true,\"index\":\"usize\",\"limit\":\"steps\",\"tree\":{\"default\":false,\"stops\":[]}}");
+}
+
+fn refused(tree: &[u64], full: bool, symbolic: bool) -> bool uses alloc {
+    let actual = rule(&tree,1,1,full,false,symbolic);
+    match actual {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[test]
+fn reject_invalid_record_even_in_unreached_branches() uses alloc {
+    let bad = [4u64,12,0,2, 1,0,0,0, 2,9,0,4, 1,0,0,0, 0,0,0,0];
+    assert refused(&bad,false,false) && refused(&bad[4..8],false,true);
+    assert refused(&bad[0..0],false,false) && refused(&bad[0..0],true,false);
+    let overflow = [7u64,0,usize::MAX as u64,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    assert refused(&overflow,true,true);
+    let keys = [10u64,1,1, 257,0,0, 1,0,0];
+    assert refused(&keys,true,false) && refused(&keys[0..8],true,true);
+}

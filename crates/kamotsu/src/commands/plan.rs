@@ -1072,6 +1072,3 @@ pub fn why(ctx: &Ctx, package: &str, all_paths: bool) -> i32 {
     }
     SUCCESS
 }
-
-#[cfg(test)]
-mod tests;

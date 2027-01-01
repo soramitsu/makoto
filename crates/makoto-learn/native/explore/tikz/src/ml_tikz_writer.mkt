@@ -1,0 +1,888 @@
+use ml_bounds::{common, grown};
+use ml_error::Error;
+use ml_float_format::coordinate;
+use ml_geometry::{apply, compose, inverse, level, unmoved};
+use ml_label::{Anchor, Glyph, Span};
+use ml_paint::{Rgba, Rule, Style};
+use ml_scene::{Device, Group, Image, Lost, Page, Pixels, paint_mark};
+use ml_buffer::Buffer;
+use ml_tikz_canvas::{decimals, mark_words, mode_of, steps_of, words_of};
+use ml_tikz_fonts::cut_of;
+use ml_tikz_image::{eps, png};
+use ml_tikz_label::{holds, main_size, put_label};
+use ml_tikz_place::{
+    has_area,
+    Frame,
+    REACH,
+    font_size,
+    frame_of,
+    magnification,
+    margin_of,
+    meets,
+    reach_of,
+    stretch,
+    within,
+};
+use ml_vec::{extend, pop, push};
+
+/// PostScript points in an inch, and TeX's.
+const BIG: f64 = 72.0;
+const TEX: f64 = 72.27;
+
+/// Marks below this size are not drawn.
+const LEAST: f64 = 1e-6;
+
+pub fn blank(choice: &Choice, name: Vec<u8>, rooms: Vec<f64>, shelf: Shelf) -> Writer {
+    let sheet = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+    let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+    Writer {
+        canvas: Canvas::new(choice.places, choice.batches, choice.postscript),
+        pictures: vec_new(),
+        lost: vec_new(),
+        named: vec_new(),
+        far: false,
+        strange: false,
+        used: vec_new(),
+        title: vec_new(),
+        about: vec_new(),
+        choice: choice,
+        name: name,
+        rooms: rooms,
+        labels: 0,
+        map: unmoved(),
+        window: sheet,
+        outer: vec_new(),
+        hidden: 0,
+        shapes: vec_new(),
+        defined: vec_new(),
+        item: 0,
+        text: Text {
+            at: Point { x: 0.0, y: 0.0 },
+            anchor: Anchor::Left,
+            turn: level(),
+            color: black,
+            width: 0.0,
+            spans: 0,
+            missing: 0,
+        },
+        pieces: vec_new(),
+        letters: vec_new(),
+        shelf: shelf,
+    }
+}
+
+impl Writer {
+    fn lose(&mut self, item: usize, what: Lost)
+        uses alloc
+    {
+        // An item has at most one loss of each kind.
+        let n = self.lost.len();
+        if n > 0 {
+            let last = self.lost[n - 1];
+            if last.item == item && last.what == what {
+                return;
+            }
+        }
+        let done = push(&mut self.lost, Loss { item: item, what: what });
+        self.canvas.check(done);
+    }
+
+    /// Draw a path of the present coordinates, mapped by `map`. Its line is `thin` times as wide
+    /// as the style says.
+    fn shape(&mut self, style: &Style, verbs: &[Verb], points: &[Point], map: Affine, thin: f64)
+        uses alloc
+    {
+        let mut spread: f64 = 0.0;
+        let mut width: f64 = 0.0;
+        if let Some(t) = style.stroke {
+            let mut line = t;
+            line.width = t.width * thin;
+            width = line.width;
+            spread = margin_of(&line, &map);
+        }
+        let r = reach_of(&map, &points);
+        let ink = grown(r, spread);
+        if !meets(&ink, &self.window) {
+            return;
+        }
+        let words = words_of(&points) +% 80;
+        self.canvas.style_alphas(&style);
+        self.canvas.need(words);
+        let frame = frame_of(&map, &points, width);
+        let outside = self.crosses(&ink);
+        let before = self.canvas.now;
+        let scoped = outside || !frame.plain;
+        if scoped {
+            self.canvas.enter();
+        }
+        if outside {
+            self.canvas.clip_page();
+        }
+        if !frame.plain {
+            self.canvas.matrix(&frame.outer);
+        }
+        let mode = mode_of(&style);
+        let digits = decimals(self.canvas.places, magnification(&frame.outer));
+        if let Some(f) = style.fill {
+            self.canvas.area(f.color);
+            self.canvas.rule(f.rule);
+        }
+        if let Some(t) = style.stroke {
+            self.canvas.line(t.color);
+            self.canvas.pen(&t, thin * frame.scale, digits);
+        }
+        self.canvas.paint(&verbs, &points, frame.inner, digits, mode);
+        if scoped {
+            self.canvas.leave(before);
+        }
+    }
+
+    /// Whether ink leaves the page and no clip keeps it there.
+    fn crosses(&self, ink: &Rect) -> bool {
+        if within(&ink, &self.canvas.page) {
+            return false;
+        }
+        !inside(&self.window, &self.canvas.page)
+    }
+
+    /// The number of a definition of a symbol. A new one is written where there is none.
+    fn define(&mut self, symbol: usize, mode: u8, rule: Rule) -> usize
+        uses alloc
+    {
+        let m = self.map;
+        let odd: u8 = if rule == Rule::EvenOdd { 4 } else { 0 };
+        let kind = mode | odd;
+        for i in 0..self.defined.len() {
+            let d = self.defined[i];
+            if d.symbol == symbol
+                && d.mode == kind
+                && d.a == m.a
+                && d.b == m.b
+                && d.c == m.c
+                && d.d == m.d {
+                return i;
+            }
+        }
+        let n = self.defined.len();
+        let made = Defined { symbol: symbol, mode: kind, a: m.a, b: m.b, c: m.c, d: m.d };
+        let done = push(&mut self.defined, made);
+        self.canvas.check(done);
+        self.canvas.parts.marks = true;
+        let around = Affine { a: m.a, b: m.b, c: m.c, d: m.d, e: 0.0, f: 0.0 };
+        let shape = self.copy_shape(symbol);
+        self.canvas.turn_line(1);
+        self.canvas.out.text("\\mlS{");
+        self.canvas.out.uint(n as u64);
+        self.canvas.out.text("}{");
+        if odd != 0 {
+            self.canvas.out.text("\\pgfseteorule ");
+        } else if self.canvas.now.even_odd {
+            self.canvas.out.text("\\pgfsetnonzerorule ");
+        }
+        // A mark may be many times as large as its symbol.
+        let digits = self.canvas.places +% 2;
+        self.canvas.paint(&shape.verbs, &shape.points, around, digits, mode);
+        self.canvas.out.byte(125);
+        self.canvas.turn_line(1);
+        n
+    }
+
+    fn copy_shape(&mut self, symbol: usize) -> Shape
+        uses alloc
+    {
+        if symbol < self.shapes.len() {
+            let copy = shape_of(&self.shapes[symbol].verbs, &self.shapes[symbol].points);
+            match copy {
+                Ok(s) => {
+                    return s;
+                }
+                Err(_) => self.canvas.fail(),
+            }
+        }
+        Shape { verbs: vec_new(), points: vec_new() }
+    }
+
+    /// Draw the shape at a point of the page. Its size multiplies the line too, which it must not.
+    fn mark(&mut self, style: &Style, at: Point, size: f64, words: u64)
+        uses alloc
+    {
+        let digits = self.canvas.places;
+        let mut width: f64 = 0.0;
+        if let Some(f) = style.fill {
+            self.canvas.area(f.color);
+        }
+        if let Some(t) = style.stroke {
+            let scale = magnification(&self.map);
+            self.canvas.line(t.color);
+            self.canvas.pen(&t, scale, digits);
+            width = t.width * scale / size;
+        }
+        let list = [at.x, at.y, size, width];
+        if size == 1.0 {
+            self.canvas.out.text("\\mlM");
+            self.canvas.numbers(&list[0..2], digits);
+        } else {
+            if width > 0.0 {
+                self.canvas.out.text("\\mlW");
+            } else {
+                self.canvas.out.text("\\mlN");
+            }
+            self.canvas.number(at.x, digits);
+            self.canvas.out.byte(32);
+            self.canvas.number(at.y, digits);
+            self.canvas.out.byte(32);
+            let rest: usize = if width > 0.0 { 4 } else { 3 };
+            self.canvas.numbers(&list[2..rest], 6);
+        }
+        self.canvas.count(words);
+        self.canvas.turn_line(70);
+    }
+
+    /// Clip to a path of the present coordinates.
+    fn clip(&mut self, verbs: &[Verb], points: &[Point], rule: Rule)
+        uses alloc
+    {
+        let frame = frame_of(&self.map, &points, 0.0);
+        self.canvas.rule(rule);
+        if !frame.plain {
+            self.canvas.matrix(&frame.outer);
+        }
+        let digits = decimals(self.canvas.places, magnification(&frame.outer));
+        self.canvas.steps(&verbs, &points, frame.inner, digits);
+        self.canvas.out.text("\\mlk ");
+        if !frame.plain {
+            if let Some(back) = inverse(frame.outer) {
+                self.canvas.matrix(&back);
+            }
+        }
+        self.canvas.turn_line(1);
+        self.canvas.count(20);
+    }
+
+    /// The number of the next image.
+    fn image_count(&self) -> usize {
+        let n = self.pictures.len();
+        if self.choice.postscript { n / 2 +% 1 } else { n +% 1 }
+    }
+
+    /// Put the label that has been read in place. It may become `room` times as wide.
+    fn label(&mut self, room: f64)
+        uses alloc
+    {
+        let t = self.text;
+        let m = self.map;
+        let along = Point {
+            x: m.a * t.turn.cos + m.c * t.turn.sin,
+            y: m.b * t.turn.cos + m.d * t.turn.sin,
+        };
+        let up = Point {
+            x: m.c * t.turn.cos - m.a * t.turn.sin,
+            y: m.d * t.turn.cos - m.b * t.turn.sin,
+        };
+        let at = apply(m, t.at);
+        let main = main_size(&self.pieces);
+        let shift: f64 = match t.anchor {
+            Anchor::Left => 0.0,
+            Anchor::Center => -0.5 * t.width,
+            Anchor::Right => -t.width,
+        };
+        let from = Point { x: at.x + shift * along.x, y: at.y + shift * along.y };
+        let ink = label_box(from, along, up, t.width, main);
+        if !meets(&ink, &self.window) {
+            return;
+        }
+        // The size on the page, and the size at which LaTeX sets the label.
+        let zoom = f64_sqrt(f64_abs(along.x * up.y - along.y * up.x));
+        let mut shown = font_size(main * zoom);
+        let mut scale = main / shown * TEX / BIG;
+        let mut most = t.width * room * shown / main;
+        if self.choice.document_sizes {
+            shown = class_size(main * zoom);
+            let ratio = main * zoom / shown;
+            let kept: f64 = if ratio > 1.25 || ratio < 0.8 { ratio } else { 1.0 };
+            scale = kept / zoom;
+            most = t.width * room / scale * TEX / BIG;
+        }
+        let matrix = [along.x * scale, along.y * scale, up.x * scale, up.y * scale, at.x, at.y];
+        for i in 0..6usize {
+            if !(f64_abs(matrix[i]) < REACH) {
+                self.far = true;
+                return;
+            }
+        }
+        self.canvas.end_batch();
+        let faint = steps_of(t.color.a);
+        let line = self.canvas.now.line_alpha;
+        self.canvas.alphas(faint, line);
+        self.canvas.ink(t.color);
+        let before = self.canvas.now;
+        let scoped = self.crosses(&ink);
+        if scoped {
+            self.canvas.enter();
+            self.canvas.clip_page();
+        }
+        self.canvas.turn_line(1);
+        match t.anchor {
+            Anchor::Left => self.canvas.out.text("\\mlt0 "),
+            Anchor::Center => self.canvas.out.text("\\mlt-.5 "),
+            Anchor::Right => self.canvas.out.text("\\mlt-1 "),
+        }
+        for i in 0..4usize {
+            self.canvas.number(matrix[i], 6);
+            self.canvas.out.byte(32);
+        }
+        let places = self.canvas.places;
+        for i in 4..6usize {
+            self.canvas.number(matrix[i], places);
+            self.canvas.out.byte(32);
+        }
+        if !self.choice.fit || !(most < REACH) {
+            most = REACH;
+        }
+        self.canvas.number(if most < 0.01 { 0.01 } else { most }, 3);
+        self.canvas.out.text(";{");
+        self.label_text(shown);
+        self.canvas.out.byte(125);
+        self.canvas.turn_line(1);
+        if scoped {
+            self.canvas.leave(before);
+        }
+    }
+
+    /// The size and the text of the label.
+    fn label_text(&mut self, shown: f64)
+        uses alloc
+    {
+        let start = self.canvas.out.data.len();
+        if self.choice.document_sizes {
+            put_class(&mut self.canvas.out, shown);
+        } else {
+            self.canvas.out.text("\\mlz{");
+            self.canvas.number(shown, 2);
+            self.canvas.out.byte(125);
+        }
+        let pieces = mem_replace(&mut self.pieces, vec_new());
+        let letters = mem_replace(&mut self.letters, vec_new());
+        let told = put_label(&mut self.canvas.out, &pieces, &letters, shown, self.choice.raw);
+        if told.missing > 0 {
+            let item = self.item;
+            self.lose(item, Lost::Glyph);
+        }
+        self.canvas.parts.pairs = self.canvas.parts.pairs || told.pairs;
+        let end = self.canvas.out.data.len();
+        if start <= end && !self.canvas.parts.letters {
+            self.canvas.parts.letters = holds(&self.canvas.out.data[start..end], "\\mlx{");
+        }
+        if start <= end && !self.canvas.parts.signs {
+            self.canvas.parts.signs = holds(&self.canvas.out.data[start..end], "\\mla{");
+        }
+        if start <= end && !self.canvas.parts.own {
+            self.canvas.parts.own = holds(&self.canvas.out.data[start..end], "\\mlv{");
+        }
+        for i in 0..pieces.len() {
+            self.use_family(pieces[i].family);
+            self.name_text(&pieces[i], &letters);
+        }
+        self.canvas.count(400 +% (letters.len() as u64) *% 12);
+    }
+
+    fn name_text(&mut self, p: &Piece, letters: &[u8])
+        uses alloc
+    {
+        let mut count: usize = 0;
+        for i in 0..letters.len() {
+            // All bytes of UTF-8 but the first one of a character begin with the bits 10.
+            if i >= p.from && i < p.to && letters[i] & 192 != 128 {
+                count = count +% 1;
+            }
+        }
+        let n = Named { item: self.item, face: p.stands, characters: count, lacks: 0 };
+        let done = push(&mut self.named, n);
+        self.canvas.check(done);
+    }
+
+    fn use_family(&mut self, family: usize)
+        uses alloc
+    {
+        if self.used.len() < family {
+            for i in self.used.len()..family {
+                let done = push(&mut self.used, false);
+                self.canvas.check(done);
+            }
+        }
+        if family > 0 && family <= self.used.len() {
+            self.used[family - 1] = true;
+        }
+    }
+
+    /// Whether the marks of a run can share a definition: their line is as wide in every direction
+    /// and has no dashes that would have to shrink with a size.
+    fn is_shared(&self, style: &Style, sized: bool) -> bool {
+        let Some(t) = style.stroke else {
+            return true;
+        };
+        let even = stretch(&self.map);
+        match even {
+            Some(_) => !(sized && t.dash.count > 0),
+            None => false,
+        }
+    }
+
+    /// The file that `\mlp` reads, without its ending.
+    fn picture_name(&self, n: usize) -> Buffer
+        uses alloc
+    {
+        let mut b = Buffer::new();
+        b.text(&self.name);
+        b.byte(45);
+        b.uint(n as u64);
+        b
+    }
+
+    fn save(&mut self, name: &[u8], ending: &[u8], bytes: Vec<u8>)
+        uses alloc
+    {
+        let mut b = Buffer::new();
+        b.text(&name);
+        b.text(&ending);
+        match b.finish() {
+            Ok(whole) => {
+                let done = push(&mut self.pictures, Picture { name: whole, bytes: bytes });
+                self.canvas.check(done);
+            }
+            Err(_) => self.canvas.fail(),
+        }
+    }
+
+    /// Make the files of an image.
+    fn encode(&mut self, item: usize, image: &Image, samples: &[u8], name: &[u8])
+        uses alloc
+    {
+        match png(&image, &samples, self.choice.level) {
+            Ok(bytes) => self.save(&name, ".png", bytes),
+            // The scene has checked the size, so memory is what is left to fail.
+            Err(_) => self.canvas.fail(),
+        }
+        if self.choice.postscript {
+            match eps(&image, &samples, self.choice.level) {
+                Ok(d) => {
+                    let mut file = d;
+                    for i in 0..file.lost.len() {
+                        self.lose(item, file.lost[i].what);
+                    }
+                    let bytes = mem_replace(&mut file.bytes, vec_new());
+                    self.save(&name, ".eps", bytes);
+                }
+                Err(_) => self.canvas.fail(),
+            }
+        }
+    }
+}
+
+/// A side of an image as LaTeX includes it. The matrix of the image does the rest.
+fn side_of(x: f64) -> f64 {
+    if x > 10000.0 { 10000.0 } else if x < 1.0 { 1.0 } else { x }
+}
+
+/// Around a label that begins at `from`.
+fn label_box(from: Point, along: Point, up: Point, width: f64, size: f64) -> Rect {
+    let map = Affine { a: along.x, b: along.y, c: up.x, d: up.y, e: from.x, f: from.y };
+    let ends = [
+        Point { x: 0.0, y: -0.25 * size },
+        Point { x: width, y: -0.25 * size },
+        Point { x: width, y: 0.8 * size },
+        Point { x: 0.0, y: 0.8 * size },
+    ];
+    reach_of(&map, &ends)
+}
+
+/// The size of the document whose usual measure is nearest to `size`.
+fn class_size(size: f64) -> f64 {
+    let made: [f64; 10] = [5.0, 7.0, 8.0, 9.0, 10.0, 12.0, 14.4, 17.28, 20.74, 24.88];
+    let mut best: f64 = 5.0;
+    for i in 0..10usize {
+        let x = made[i];
+        // The middle of two sizes, in proportion.
+        if x > best && size * size >= x * best {
+            best = x;
+        }
+    }
+    best
+}
+
+/// The command for a size that `class_size` gives.
+fn put_class(b: &mut Buffer, size: f64)
+    uses alloc
+{
+    if size < 6.0 {
+        b.text("\\tiny{}");
+    } else if size < 7.5 {
+        b.text("\\scriptsize{}");
+    } else if size < 8.5 {
+        b.text("\\footnotesize{}");
+    } else if size < 9.5 {
+        b.text("\\small{}");
+    } else if size < 11.0 {
+        b.text("\\normalsize{}");
+    } else {
+        put_large(&mut b, size);
+    }
+}
+
+fn put_large(b: &mut Buffer, size: f64)
+    uses alloc
+{
+    if size < 13.0 {
+        b.text("\\large{}");
+    } else if size < 16.0 {
+        b.text("\\Large{}");
+    } else if size < 19.0 {
+        b.text("\\LARGE{}");
+    } else if size < 22.0 {
+        b.text("\\huge{}");
+    } else {
+        b.text("\\Huge{}");
+    }
+}
+
+/// Whether a rectangle lies in another by more than rounding.
+fn inside(a: &Rect, b: &Rect) -> bool {
+    a.left > b.left && a.right < b.right && a.bottom > b.bottom && a.top < b.top
+}
+
+fn is_faint(colors: &[Rgba]) -> bool {
+    for i in 0..colors.len() {
+        if steps_of(colors[i].a) < 10000 {
+            return true;
+        }
+    }
+    false
+}
+
+fn shape_of(verbs: &[Verb], points: &[Point]) -> Result<Shape, Error>
+    uses alloc
+{
+    let mut v: Vec<Verb> = vec_new();
+    let mut p: Vec<Point> = vec_new();
+    extend::<Verb>(&mut v, &verbs)?;
+    extend::<Point>(&mut p, &points)?;
+    Ok(Shape { verbs: v, points: p })
+}
+
+impl Device for Writer {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        self.canvas.page = Rect { left: 0.0, bottom: 0.0, right: page.width, top: page.height };
+        self.window = self.canvas.page;
+        let named = extend(&mut self.title, &title);
+        self.canvas.check(named);
+        let told = extend(&mut self.about, &about);
+        self.canvas.check(told);
+        if let Some(c) = page.background {
+            self.canvas.area(c);
+            self.canvas.out.text("\\mlr0 0 ");
+            let far = [page.width, page.height];
+            self.canvas.numbers(&far, 5);
+            self.canvas.out.text("\\mlf ");
+            self.canvas.turn_line(1);
+        }
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let shape = shape_of(&verbs, &points);
+        match shape {
+            Ok(s) => {
+                let done = push(&mut self.shapes, s);
+                self.canvas.check(done);
+            }
+            Err(_) => self.canvas.fail(),
+        }
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        let map = self.map;
+        self.shape(&style, &verbs, &points, map, 1.0);
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if self.hidden > 0 || symbol >= self.shapes.len() {
+            return;
+        }
+        let shape = self.copy_shape(symbol);
+        if shape.points.len() == 0 {
+            return;
+        }
+        let shared = self.is_shared(&style, sizes.len() > 0);
+        let fading = is_faint(&colors);
+        let mut spread: f64 = 0.0;
+        if let Some(t) = style.stroke {
+            spread = margin_of(&t, &self.map);
+        }
+        let mut rule = Rule::NonZero;
+        if let Some(f) = style.fill {
+            rule = f.rule;
+        }
+        let mut current: usize = 0;
+        let mut mode: u8 = 9;
+        let words = mark_words(&shape.points);
+        for i in 0..at.len() {
+            let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+            let mut own = style;
+            if i < colors.len() {
+                own = paint_mark(&style, colors[i]);
+            }
+            let place = Affine { a: size, b: 0.0, c: 0.0, d: size, e: at[i].x, f: at[i].y };
+            let map = compose(place, self.map);
+            let r = reach_of(&map, &shape.points);
+            let ink = grown(r, spread);
+            let near = size < 100.0 && f64_abs(map.e) < REACH && f64_abs(map.f) < REACH;
+            if size < LEAST || !meets(&ink, &self.window) {
+                // Nothing is left of a shape of size 0, or it lies outside.
+            } else if !shared || !near || self.crosses(&ink) {
+                self.shape(&own, &shape.verbs, &shape.points, map, 1.0 / size);
+            } else {
+                let next = mode_of(&own);
+                if next != mode {
+                    mode = next;
+                    self.canvas.end_batch();
+                    current = self.define(symbol, mode, rule);
+                }
+                self.canvas.style_alphas(&own);
+                if !fading {
+                    self.canvas.need(words);
+                }
+                self.canvas.name_shape(current);
+                self.mark(&own, Point { x: map.e, y: map.f }, size, words);
+            }
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        let r = image.place;
+        let m = self.map;
+        let corner = apply(m, Point { x: r.left, y: r.bottom });
+        let x = r.right - r.left;
+        let y = r.top - r.bottom;
+        let ends = [
+            Point { x: r.left, y: r.bottom },
+            Point { x: r.right, y: r.bottom },
+            Point { x: r.right, y: r.top },
+            Point { x: r.left, y: r.top },
+        ];
+        let area = reach_of(&m, &ends);
+        if !meets(&area, &self.window) || !(x > 0.0) || !(y > 0.0) {
+            return;
+        }
+        // The standard asks viewers to show samples as they are, and lets them smooth or not
+        // where the file wishes it.
+        if image.smooth {
+            self.lose(item, Lost::Smoothing);
+        }
+        if image.pixels == Pixels::Rgba {
+            self.canvas.parts.faint = true;
+        }
+        self.canvas.end_batch();
+        self.canvas.parts.images = true;
+        let n = self.image_count();
+        let name = self.picture_name(n);
+        self.encode(item, &image, &samples, &name.data);
+        self.canvas.alphas(10000, 10000);
+        let before = self.canvas.now;
+        let scoped = self.crosses(&area);
+        if scoped {
+            self.canvas.enter();
+            self.canvas.clip_page();
+        }
+        // The image is included at the size that it has on the page, and turned or slanted from
+        // there.
+        let width = side_of(f64_sqrt(m.a * m.a + m.b * m.b) * x);
+        let height = side_of(f64_sqrt(m.c * m.c + m.d * m.d) * y);
+        self.canvas.out.text("\\mlp");
+        let along = [m.a * x / width, m.b * x / width, m.c * y / height, m.d * y / height];
+        for i in 0..4usize {
+            self.canvas.number(along[i], 7);
+            self.canvas.out.byte(32);
+        }
+        let list = [corner.x, corner.y];
+        let places = self.canvas.places;
+        self.canvas.numbers(&list, places);
+        self.canvas.out.byte(123);
+        if image.smooth {
+            self.canvas.out.text("interpolate=true,");
+        }
+        self.canvas.out.text("width=");
+        self.canvas.number(width, 5);
+        self.canvas.out.text("bp,height=");
+        self.canvas.number(height, 5);
+        self.canvas.out.text("bp}{");
+        self.canvas.out.text(&name.data);
+        self.canvas.out.byte(125);
+        self.canvas.turn_line(1);
+        self.canvas.count(200);
+        if scoped {
+            self.canvas.leave(before);
+        }
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.text = text;
+        self.pieces = vec_new();
+        self.letters = vec_new();
+        self.item = item;
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let Some(cut) = cut_of(&self.shelf, span.font) else {
+            self.strange = true;
+            return;
+        };
+        if self.hidden > 0 {
+            return;
+        }
+        let from = self.letters.len();
+        let grown = extend(&mut self.letters, &letters);
+        self.canvas.check(grown);
+        let p = Piece {
+            face: cut.face,
+            stands: cut.stands,
+            family: cut.family,
+            size: span.size,
+            x: span.x,
+            y: span.y,
+            width: span.width,
+            from: from,
+            to: self.letters.len(),
+        };
+        let done = push(&mut self.pieces, p);
+        self.canvas.check(done);
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        let k = self.labels;
+        self.labels = k +% 1;
+        if self.hidden > 0 || self.pieces.len() == 0 {
+            return;
+        }
+        let room: f64 = if k < self.rooms.len() { self.rooms[k] } else { 1.0 };
+        self.label(room);
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            self.hidden = self.hidden +% 1;
+            return;
+        }
+        let map = compose(group.transform, self.map);
+        let mut window = self.window;
+        let mut shown = steps_of(group.opacity) > 0;
+        match inverse(map) {
+            Some(_) => {}
+            None => {
+                shown = false;
+            }
+        }
+        if let Some(_) = group.clip {
+            let r = reach_of(&map, &points);
+            if !has_area(&points) {
+                shown = false;
+            }
+            match common(r, self.window) {
+                Some(w) => {
+                    window = w;
+                }
+                None => {
+                    shown = false;
+                }
+            }
+        }
+        if !shown {
+            self.hidden = 1;
+            return;
+        }
+        self.canvas.end_batch();
+        let faint = steps_of(group.opacity) < 10000;
+        self.canvas.turn_line(1);
+        self.canvas.enter();
+        let kept = Outside {
+            now: self.canvas.now,
+            map: self.map,
+            window: self.window,
+            faint: faint,
+        };
+        let done = push(&mut self.outer, kept);
+        self.canvas.check(done);
+        self.map = map;
+        self.window = window;
+        if let Some(rule) = group.clip {
+            self.clip(&verbs, &points, rule);
+        }
+        if faint {
+            self.canvas.alphas(steps_of(group.opacity), 10000);
+            self.canvas.out.text("\\pgftransparencygroup");
+            self.canvas.turn_line(1);
+            // Inside, paint is opaque again until it is set.
+            self.canvas.now.area_alpha = 10000;
+            self.canvas.now.line_alpha = 10000;
+            self.canvas.count(100);
+        }
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        if self.hidden > 0 {
+            self.hidden = self.hidden - 1;
+            return;
+        }
+        self.canvas.end_batch();
+        let last = pop(&mut self.outer);
+        if let Some(o) = last {
+            self.canvas.turn_line(1);
+            if o.faint {
+                self.canvas.out.text("\\endpgftransparencygroup ");
+            }
+            self.map = o.map;
+            self.window = o.window;
+            self.canvas.leave(o.now);
+            self.canvas.turn_line(1);
+        }
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {
+        self.canvas.end_batch();
+        self.canvas.turn_line(1);
+    }
+}

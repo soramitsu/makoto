@@ -1,0 +1,205 @@
+// The low-frequency colors are numbered from 0. A row contains the
+// colors available at that vertex. A matching creates two doubletons.
+const CAPACITY_BOUND: bool = true;
+
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn size(x: u64) -> usize {
+    let mut y = x;
+    let mut n = 0usize;
+    while y > 0 { y = y & (y-1); n += 1; }
+    n
+}
+
+fn supports(rows: &[u64], colors: u64, a: u64, b: u64) -> usize {
+    let mut count = 0usize;
+    let mut x = colors;
+    let mut y = colors;
+    for i in 0usize..10 {
+        if (a & bit(i)) != 0 { x = x & rows[i]; }
+        else if (b & bit(i)) != 0 { y = y & rows[i]; }
+        else if (rows[i] & colors) != 0 { count += 1; }
+    }
+    if a != 0 && x != 0 { count += 1; }
+    if b != 0 && y != 0 { count += 1; }
+    count
+}
+
+fn good(rows: &[u64], n: usize, a: u64, b: u64) -> bool {
+    if (a & b) != 0 { return false; }
+    for c in 1u64..bit(n) {
+        if supports(&rows,c,a,b) < size(c) { return false; }
+    }
+    true
+}
+
+// Each vertex in this auxiliary graph is one of 45 possible nonedges.
+// Keep only later vertices that make no good matching with edge e.
+fn search(later: &[u64], rows: &[u64], n: usize,
+          next: u64, chosen: u64, degree: &mut [usize],
+          floor: usize, stats: &mut [usize]) -> bool {
+    stats[0] += 1;
+    let t = size(chosen);
+    if t >= floor {
+        let mut cost = 0usize;
+        for i in 0usize..10 {
+            let misses = n-size(rows[i]);
+            cost += if degree[i] > misses+1 { degree[i]-1 } else { misses };
+        }
+        if cost <= t+6 {
+            let mut covered = false;
+            for i in 0usize..45 {
+                if (chosen & later[45+i]) == 0 { covered = true; break; }
+            }
+            if !covered { stats[1] = chosen as usize; return true; }
+        }
+    }
+    if t >= 16 || t+size(next) < floor { return false; }
+    // For n >= 2, floor is the rare-color cost minus six. Excess
+    // degree raises this lower bound, and a permanent degree gap
+    // lowers the upper bound. See TEN.md for both inequalities.
+    if CAPACITY_BOUND && t+1 < floor && n >= 2 {
+        let mut capacity = 0usize;
+        let mut gap = 0usize;
+        let mut extra = 0usize;
+        for i in 0usize..10 {
+            let potential = degree[i]+size(next & later[90+i]);
+            capacity += if potential > 4 { 4usize } else { potential };
+            let required = n+1-size(rows[i]);
+            if potential < required { gap += required-potential; }
+            if degree[i] > required { extra += degree[i]-required; }
+        }
+        if floor+gap+extra > 16 || 2*(floor+extra) > capacity { return false; }
+    }
+    let mut index = 0usize;
+    for i in 0usize..10 {
+        for j in 0usize..i {
+            let e = index;
+            index += 1;
+            if (next & bit(e)) == 0 || degree[i] == 4 || degree[j] == 4 { continue; }
+            degree[i] += 1;
+            degree[j] += 1;
+            let found = search(&later,&rows,n,next & later[e],chosen | bit(e),&mut degree,floor,&mut stats);
+            degree[i] -= 1;
+            degree[j] -= 1;
+            if found { return true; }
+        }
+    }
+    false
+}
+
+fn inspect(rows: &[u64], n: usize, stats: &mut [usize]) uses io {
+    let mut cost = 0usize;
+    for i in 0usize..n {
+        let count = supports(&rows,bit(i),0,0);
+        if count < 2 || count > 4 { return; }
+        cost += 10-count;
+    }
+    if cost > 22 { return; }
+    for c in 1u64..bit(n) {
+        if supports(&rows,c,0,0) <= size(c) { return; }
+    }
+    stats[2] += 1;
+    let mut edges = [0u64;45];
+    let mut index = 0usize;
+    for i in 0usize..10 {
+        for j in 0usize..i {
+            edges[index] = bit(i) | bit(j);
+            index += 1;
+        }
+    }
+    // Three tables. Incompatible later edges, edges avoiding a given
+    // two-vertex cover, and edges touching a given vertex.
+    let mut later = [0u64;100];
+    for i in 0usize..45 {
+        for v in 0usize..10 {
+            if (edges[i] & bit(v)) != 0 { later[90+v] = later[90+v] | bit(i); }
+        }
+        for j in 0usize..45 {
+            if (edges[i] & edges[j]) == 0 { later[45+i] = later[45+i] | bit(j); }
+            if i < j && !good(&rows,n,edges[i],edges[j]) { later[i] = later[i] | bit(j); }
+        }
+    }
+    let mut degree = [0usize;10];
+    let floor = if cost > 9 { cost-6 } else { 3usize };
+    if search(&later,&rows,n,bit(45)-1,0,&mut degree,floor,&mut stats) {
+        stats[3] += 1;
+        if stats[3] <= 5 {
+            for i in 0usize..10 { print_uint(rows[i]); }
+            print_str(" "); print_uint(stats[1] as u64); println();
+        }
+    }
+}
+
+fn visit(n: usize, i: usize, first: u64, rows: &mut [u64], stats: &mut [usize]) uses io {
+    if i == 10 { inspect(&rows,n,&mut stats); return; }
+    let mut v = first;
+    while v < bit(n) {
+        rows[i] = v;
+        visit(n,i+1,v,&mut rows,&mut stats);
+        v += 1;
+    }
+}
+
+fn main() uses io {
+    print_str("rare_colors,patterns,nodes,unresolved_patterns\n");
+    let expected = [1usize,3,31,835];
+    for n in 0usize..4 {
+        let mut stats = [0usize;4];
+        let mut rows = [0u64;10];
+        visit(n,0,0,&mut rows,&mut stats);
+        print_uint(n as u64); print_str(","); print_uint(stats[2] as u64);
+        print_str(","); print_uint(stats[0] as u64);
+        print_str(","); print_uint(stats[3] as u64); println();
+        assert stats[2] == expected[n] && stats[3] == 0;
+    }
+}
+
+#[test]
+fn paired_support() {
+    let rows = [1u64,2,1,2,0,0,0,0,0,0];
+    assert supports(&rows,3,0,0) == 4;
+    assert supports(&rows,3,3,12) == 0;
+    assert !good(&rows,2,3,12);
+    assert !good(&rows,2,5,6);
+    assert good(&rows,2,5,10);
+    assert good(&rows,2,3,48);
+}
+
+#[test]
+fn joint_deficiency() {
+    let rows = [1u64,0,2,0,3,0,0,0,0,0];
+    assert supports(&rows,1,3,12) == 1;
+    assert supports(&rows,2,3,12) == 1;
+    assert !good(&rows,2,3,12);
+    assert good(&rows,2,3,96);
+}
+
+#[test]
+fn obstruction_control() {
+    // Pretend every disjoint matching fails. Three disjoint edges
+    // must survive the cover check. Three edges of a star must fail.
+    let mut later = [0u64;100];
+    let mut edges = [0u64;45];
+    let mut index = 0usize;
+    for i in 0usize..10 {
+        for j in 0usize..i {
+            edges[index] = bit(i) | bit(j);
+            index += 1;
+        }
+    }
+    for e in 0usize..45 {
+        for f in 0usize..45 {
+            if e < f { later[e] = later[e] | bit(f); }
+            if (edges[e] & edges[f]) == 0 { later[45+e] = later[45+e] | bit(f); }
+        }
+    }
+    let mut stats = [0usize;4];
+    let mut degree = [0usize;10];
+    let rows = [0u64;10];
+    let matching = bit(0) | bit(5) | bit(14);
+    let star = bit(0) | bit(1) | bit(3);
+    assert search(&later,&rows,0,matching,0,&mut degree,3,&mut stats);
+    assert stats[1] == (matching as usize);
+    assert !search(&later,&rows,0,star,0,&mut degree,3,&mut stats);
+}

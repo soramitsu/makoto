@@ -96,6 +96,11 @@ match. The harness exports one trace per receipt through
 is fixed to an earlier profile string. The audit uses the release profile
 and each actual witness profile and preparation flag.
 
+Both pinned executables are the recorded Rust programs, and the script
+refuses others. A record of a new release uses the
+[Makoto proof observer](../../../../../toolchain/nativeproof/observe/observe.sh)
+and needs its own plan with new pins.
+
 ## Evidence and theorems
 
 The immutable signed rows and multipliers agree across the six releases.

@@ -1,0 +1,132 @@
+; Compare the current bound against the left child field. The greater
+; branch repeats the checked addition and read before using that value.
+(def ZjMax (-> PdUnary BiI BiI JwIndex BiI BiI MsWord (-> MsWord CxCmd) CxCmd)
+  (fn D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord cont (-> MsWord CxCmd)
+    (ZgGet D len max i off (fn x MsWord
+      (CxIf (BiLt (idx r) (idx x)) (ZgGet D len max i off cont) (cont r))))))
+
+; Retain all arithmetic guards and the read bound. A continuation
+; can use this same checked address for the second operation.
+(thm ZjFieldRead
+  (Pi D PdUnary len BiI max BiI i BiI off BiI cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZgGet D len max i off cont) H b ok)
+        (Pi R Prop (-> (Pi j BiI
+          (-> (HzRoom max len i off j) (PdPlus i off j) (CxOk (cont (H (D j))) H b ok) R)) R))))
+  (fn D PdUnary len BiI max BiI i BiI off BiI cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      run (CxOk (ZgGet D len max i off cont) H b ok)
+      R Prop give (Pi j BiI
+        (-> (HzRoom max len i off j) (PdPlus i off j) (CxOk (cont (H (D j))) H b ok) R))
+    (let get (fn j BiI (CxGet D len j cont))
+    (let sum (CxCalc PdPlus i off get)
+    (let check (fn n BiI (CxCheck (BiLe i n) sum))
+    (let sub (CxCalc CxDiff max off check)
+      (CxChecked (BiLe off max) sub H b ok run R
+        (fn fits (BiLe off max) minus (CxOk sub H b ok)
+          (minus R (fn n BiI diff (CxDiff max off n) tested (CxOk (check n) H b ok)
+            (CxChecked (BiLe i n) sum H b ok tested R
+              (fn room (BiLe i n) plus (CxOk sum H b ok)
+                (plus R (fn j BiI add (PdPlus i off j) read (CxOk (get j) H b ok)
+                  (CxRead D len j cont H b ok read R
+                    (fn live (BiLt j len) next (CxOk (cont (H (D j))) H b ok)
+                      (let facts (fn P Prop
+                            (Pi k BiI (-> (BiLe off max) (CxDiff max off k)
+                                         (BiLe i k) (PdPlus i off j) P)))
+                        (give j
+                          (pair (BiLt j len) (Pi P Prop (-> (facts P) P)) live
+                            (fn P Prop use (facts P) (use n fits diff room add)))
+                          add next))))))))))))))))))
+
+; The first read gives the comparison operand. On the greater
+; branch, uniqueness of the sum identifies the reloaded operand.
+(def ZjPick (-> JwIndex MsWord MsWord (-> MsWord CxCmd) RwAddr BiI CxEnd Prop)
+  (fn idx JwIndex r MsWord x MsWord cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+    (let test (BiLt (idx r) (idx x))
+      (Or (And test (CxOk (cont x) H b ok))
+          (And (Not test) (CxOk (cont r) H b ok))))))
+(thm ZjMaxCase
+  (-> BiInj BiSep
+    (Pi D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord cont (-> MsWord CxCmd)
+        H RwAddr b BiI ok CxEnd
+      (-> (CxOk (ZjMax D len max idx i off r cont) H b ok)
+          (Pi R Prop (-> (Pi j BiI
+            (-> (HzRoom max len i off j) (PdPlus i off j) (ZjPick idx r (H (D j)) cont H b ok) R)) R)))))
+  (fn inj BiInj sep BiSep D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord
+      cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      run (CxOk (ZjMax D len max idx i off r cont) H b ok)
+      R Prop give (Pi j BiI
+        (-> (HzRoom max len i off j) (PdPlus i off j) (ZjPick idx r (H (D j)) cont H b ok) R))
+    (let again (ZgGet D len max i off cont)
+    (let compare (fn v MsWord (CxIf (BiLt (idx r) (idx v)) again (cont r)))
+      (ZjFieldRead D len max i off compare H b ok run R
+        (fn j BiI room (HzRoom max len i off j) sum (PdPlus i off j)
+            branch (CxOk (compare (H (D j))) H b ok)
+          (let x (H (D j)) (let test (BiLt (idx r) (idx x))
+          (let yes (And test (CxOk (cont x) H b ok))
+          (let no (And (Not test) (CxOk (cont r) H b ok))
+            (give j room sum
+              (CxCase test again (cont r) H b ok branch (Or yes no)
+                (fn gt test reload (CxOk again H b ok)
+                  (inl yes no (pair test (CxOk (cont x) H b ok) gt
+                    (ZgOffset inj sep D len max i off j sum cont H b ok (FbAt D H)
+                      (fn k BiI live (BiLt k len) (RwId (H (D k)))) reload))))
+                (fn le (Not test) next (CxOk (cont r) H b ok)
+                  (inr yes no (pair (Not test) (CxOk (cont r) H b ok) le next)))))))))))))))
+
+; A checked offset suffices for both reads. No numeric or order
+; assumptions are needed when the comparison decision is supplied.
+(thm ZjMaxRun
+  (Pi D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord cont (-> MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd j BiI
+    (-> (HzRoom max len i off j) (ZjPick idx r (H (D j)) cont H b ok)
+        (CxOk (ZjMax D len max idx i off r cont) H b ok)))
+  (fn D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord cont (-> MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd j BiI
+      room (HzRoom max len i off j) cases (ZjPick idx r (H (D j)) cont H b ok)
+    (let x (H (D j)) (let test (BiLt (idx r) (idx x))
+    (let again (ZgGet D len max i off cont)
+    (let compare (fn v MsWord (CxIf (BiLt (idx r) (idx v)) again (cont r)))
+    (let result (CxOk (compare x) H b ok)
+      (ZiField D len max i off j compare H b ok room
+        (cases result
+          (fn yes (And test (CxOk (cont x) H b ok))
+            (yes result (fn gt test next (CxOk (cont x) H b ok)
+              (CxOkYes test again (cont r) H b ok gt
+                (ZiField D len max i off j cont H b ok room next)))))
+          (fn no (And (Not test) (CxOk (cont r) H b ok))
+            (no result (CxOkNo test again (cont r) H b ok))))))))))))
+
+; The false branch gives a weak bound by totality on the two
+; numerals. No assumption on an out-of-bounds field is required.
+(thm ZjMaxRead
+  (-> BiInj BiSep
+    (Pi D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord cont (-> MsWord CxCmd)
+        H RwAddr b BiI ok CxEnd
+      (-> (BiNat (idx r)) (Pi j BiI (-> (HzRoom max len i off j) (BiNat (idx (H (D j))))))
+          (CxOk (ZjMax D len max idx i off r cont) H b ok)
+          (Pi R Prop (-> (Pi j BiI v MsWord
+            (-> (HzRoom max len i off j) (PdPlus i off j)
+                (BiLe (idx r) (idx v)) (BiLe (idx (H (D j))) (idx v))
+                (Or (McWordEq v r) (McWordEq v (H (D j))))
+                (CxOk (cont v) H b ok) R)) R)))))
+  (fn inj BiInj sep BiSep D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord
+      cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      nr (BiNat (idx r)) nx (Pi j BiI (-> (HzRoom max len i off j) (BiNat (idx (H (D j))))))
+      run (CxOk (ZjMax D len max idx i off r cont) H b ok)
+      R Prop give (Pi j BiI v MsWord
+        (-> (HzRoom max len i off j) (PdPlus i off j)
+            (BiLe (idx r) (idx v)) (BiLe (idx (H (D j))) (idx v))
+            (Or (McWordEq v r) (McWordEq v (H (D j))))
+            (CxOk (cont v) H b ok) R))
+    (ZjMaxCase inj sep D len max idx i off r cont H b ok run R
+      (fn j BiI room (HzRoom max len i off j) sum (PdPlus i off j)
+          cases (ZjPick idx r (H (D j)) cont H b ok)
+        (let x (H (D j)) (let test (BiLt (idx r) (idx x))
+          (cases R
+            (fn yes (And test (CxOk (cont x) H b ok))
+              (yes R (fn gt test next (CxOk (cont x) H b ok)
+                (give j x room sum (BbWeak (idx r) (idx x) gt) (BiSelf (idx x))
+                  (inr (McWordEq x r) (McWordEq x x) (RwId x)) next))))
+            (fn no (And (Not test) (CxOk (cont r) H b ok))
+              (no R (fn le (Not test) next (CxOk (cont r) H b ok)
+                (give j r room sum (BiSelf (idx r)) (HaWithin (idx r) (idx x) nr (nx j room) le)
+                  (inl (McWordEq r r) (McWordEq r x) (RwId r)) next)))))))))))

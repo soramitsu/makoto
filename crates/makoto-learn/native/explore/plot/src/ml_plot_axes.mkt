@@ -1,0 +1,386 @@
+use ml_buffer::Buffer;
+use ml_float_format::{plain, shortest};
+use ml_geometry::{Point, quarter, turn};
+use ml_label::{Anchor, Baseline, Label, font_for};
+use ml_markup::signed;
+use ml_paint::{Cap, line, pen, stroke};
+use ml_path::Path;
+use ml_plot::Panel;
+use ml_plot_calendar::dates_in;
+use ml_plot_names::named_in;
+use ml_plot_plan::{Role, Spot, duplicate, straight_spot, thick, write};
+use ml_plot_reach::{Setting, setting};
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::{bent, mapping, place, straight};
+use ml_plot_steps::Held;
+use ml_plot_theme::{Frame, face, tint};
+use ml_plot_ticker::ticks_in;
+use ml_plot_ticks::{Ticks, apart, fall, mark, unmarked};
+use ml_real::max;
+
+pub fn near(t: &Theme) -> f64 {
+    0.3 * t.small
+}
+
+pub fn apart_from_name(t: &Theme) -> f64 {
+    0.4 * t.size
+}
+
+fn ruler(t: &Theme, scale: Scale, length: f64, across: bool) -> Ruler {
+    Ruler {
+        scale: scale,
+        length: length,
+        across: across,
+        face: face(&t),
+        size: t.small,
+        gap: if across { 0.9 * t.small } else { 0.5 * t.small },
+        pitch: spacious(length, if across { 4.5 * t.small } else { 3.6 * t.small }),
+    }
+}
+
+/// The distance between ticks. A long axis has them further apart than a short one.
+fn spacious(length: f64, pitch: f64) -> f64 {
+    let n = length / pitch;
+    if n > 5.0 { length / f64_sqrt(5.0 * n) } else { pitch }
+}
+
+pub fn side(
+    f: &Figure,
+    panel: usize,
+    y: bool,
+    need: &Need,
+    length: f64,
+    fixed: Option<Range>,
+) -> Result<Side, Error> {
+    let none: Vec<Loaded> = vec_new();
+    side_in(&none, &f, panel, y, &need, length, fixed)
+}
+
+pub fn side_in(
+    fonts: &[Loaded],
+    f: &Figure,
+    panel: usize,
+    y: bool,
+    need: &Need,
+    length: f64,
+    fixed: Option<Range>,
+) -> Result<Side, Error> {
+    let s = setting(&f, panel, y);
+    let turned = is_turned(&f.panels, panel);
+    let upright = y != turned;
+    let boxed = match f.theme.frame {
+        Frame::Open => false,
+        Frame::Box => true,
+    };
+    let tight = if y { need.y_tight } else { need.x_tight };
+    let other = if y { need.x_tight } else { need.y_tight };
+    // The axis touches data that reach it on purpose.
+    let gap = if other || boxed { 0.0 } else { f.theme.offset };
+    let r = ruler(&f.theme, s.scale, length, !upright);
+    let mut held = if y { need.y_held } else { need.x_held };
+    let mut range = if y { need.y } else { need.x };
+    if let Some(e) = fixed {
+        range = e;
+        held = Held { low: true, high: true };
+    } else {
+        let room = if tight {
+            0.0
+        } else {
+            need.pad + 0.5 - if boxed { -3.0 } else { f.theme.offset }
+        };
+        range = padded(range, s.scale, held, room, length);
+    }
+    let mut marks = unmarked(range);
+    if s.chosen {
+        marks = chosen(&fonts, &f, s.chief, y, range, &r)?;
+    } else {
+        if s.named {
+            marks = categories(&fonts, &f, s.chief, y, range, &r)?;
+        } else {
+            marks = ticks_in(&fonts, range, held, &r)?;
+        }
+    }
+    // Categories on an upright axis read from the top.
+    let down = turned && !y && (s.named || need.lanes > 0);
+    let back = s.reversed != down;
+    let e = marks.range;
+    let map = if back { mapping(s.scale, e.high, e.low) } else { mapping(s.scale, e.low, e.high) };
+    match map {
+        Some(m) => Ok(Side { ticks: marks, map: m, upright: upright, named: s.named, gap: gap }),
+        None => Err(Error::Domain),
+    }
+}
+
+fn is_turned(panels: &[Panel], i: usize) -> bool {
+    if i < panels.len() { panels[i].turned } else { false }
+}
+
+/// The range with `room` points more at each end that is not held.
+fn padded(range: Range, scale: Scale, held: Held, room: f64, length: f64) -> Range {
+    let mut out = range;
+    if !(room > 0.0) || !(length > 4.0 * room) {
+        return out;
+    }
+    let a = bent(scale, range.low);
+    let b = bent(scale, range.high);
+    let d = (b - a) * (room / (length - 2.0 * room));
+    let low = straight(scale, a - d);
+    let high = straight(scale, b + d);
+    if !held.low && f64_abs(low) < 1e300 {
+        out.low = low;
+    }
+    if !held.high && f64_abs(high) < 1e300 {
+        out.high = high;
+    }
+    out
+}
+
+fn categories(
+    fonts: &[Loaded],
+    f: &Figure,
+    panel: usize,
+    y: bool,
+    range: Range,
+    r: &Ruler,
+) -> Result<Ticks, Error>
+    uses alloc
+{
+    if panel >= f.panels.len() {
+        return Err(Error::Shape);
+    }
+    let most = max(0.3 * f.theme.width, 8.0 * f.theme.small);
+    if y {
+        return named_in(&fonts, &f.panels[panel].y.names, range, most, &r);
+    }
+    named_in(&fonts, &f.panels[panel].x.names, range, most, &r)
+}
+
+fn chosen(fonts: &[Loaded], f: &Figure, panel: usize, y: bool, range: Range, r: &Ruler) -> Result<
+    Ticks,
+    Error,
+>
+    uses alloc
+{
+    if panel >= f.panels.len() {
+        return Err(Error::Shape);
+    }
+    if y {
+        return at_values(&fonts, &f.panels[panel].y.ticks, range, &r);
+    }
+    at_values(&fonts, &f.panels[panel].x.ticks, range, &r)
+}
+
+/// Ticks at given values, each with its shortest decimal.
+fn at_values(fonts: &[Loaded], values: &[f64], range: Range, r: &Ruler) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut t = unmarked(range);
+    let style = plain();
+    let font = font_for(&fonts, r.face);
+    for i in 0..values.len() {
+        let x = values[i];
+        if x >= range.low && x <= range.high {
+            let mut b = Buffer::new();
+            shortest(&mut b, f64_to_bits(x), &style);
+            let mut c = Buffer::new();
+            signed(&mut c, &b.data);
+            let text = c.finish()?;
+            mark(&mut t, x, ml_label::plain_in(&fonts, font, r.size, &text, false)?)?;
+        }
+    }
+    Ok(t)
+}
+
+pub fn value_side(t: &Theme, range: Range, scale: Scale, levels: &[f64], length: f64) -> Result<
+    Side,
+    Error,
+> {
+    let none: Vec<Loaded> = vec_new();
+    value_side_in(&none, &t, range, scale, &levels, length)
+}
+
+pub fn value_side_in(
+    fonts: &[Loaded],
+    t: &Theme,
+    range: Range,
+    scale: Scale,
+    levels: &[f64],
+    length: f64,
+) -> Result<Side, Error> {
+    let r = ruler(&t, scale, length, false);
+    let held = Held { low: true, high: true };
+    let mut marks = at_values(&fonts, &levels, range, &r)?;
+    if marks.ticks.len() < 2 || !apart(&marks, &r) {
+        marks = ticks_in(&fonts, range, held, &r)?;
+    }
+    match mapping(scale, range.low, range.high) {
+        Some(m) => Ok(Side { ticks: marks, map: m, upright: true, named: false, gap: 0.0 }),
+        None => Err(Error::Domain),
+    }
+}
+
+/// The place of a value along an axis on the page.
+fn along(a: &Side, plot: Rect, x: f64) -> f64 {
+    let t = place(&a.map, x);
+    if a.upright {
+        return plot.bottom + t * (plot.top - plot.bottom);
+    }
+    plot.left + t * (plot.right - plot.left)
+}
+
+pub fn write_ticks(texts: &mut Vec<Written>, t: &Theme, a: &Side, plot: Rect, bar: bool) -> Result<
+    (),
+    Error,
+> {
+    let long = if a.named { 0.0 } else { t.tick };
+    let far = a.gap + long + near(&t);
+    let mut rise: f64 = 0.0;
+    for i in 0..a.ticks.labels.len() {
+        rise = max(rise, a.ticks.labels[i].ascent);
+    }
+    for i in 0..a.ticks.ticks.len() {
+        let k = a.ticks.ticks[i];
+        let at = along(&a, plot, k.value);
+        for j in 0..k.lines {
+            let n: usize = k.first +% j;
+            if n < a.ticks.labels.len() {
+                let label = duplicate(&a.ticks.labels[n])?;
+                let mut down = fall(&a.ticks.labels, k.first, j, t.small);
+                let last = fall(&a.ticks.labels, k.first, k.lines -% 1, t.small);
+                if bar {
+                    let spot = straight_spot(
+                        plot.right + far,
+                        at + last / 2.0 - down,
+                        Anchor::Left,
+                        Baseline::Middle,
+                    );
+                    write(&mut texts, Role::Bar, label, spot)?;
+                } else {
+                    if a.upright {
+                        let spot = straight_spot(
+                            plot.left - far,
+                            at + last / 2.0 - down,
+                            Anchor::Right,
+                            Baseline::Middle,
+                        );
+                        write(&mut texts, Role::Beside, label, spot)?;
+                    } else {
+                        if a.ticks.degrees == 0.0 {
+                            // The lines of neighbours stand at one height.
+                            down = common_fall(&a.ticks, j, t.small);
+                        }
+                        let spot = below(
+                            &t,
+                            a.ticks.degrees,
+                            at,
+                            plot.bottom - far,
+                            rise,
+                            down,
+                            last,
+                        );
+                        write(&mut texts, Role::Below, label, spot)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The spot of a line of a label under an axis: `down` below the first line, of `last` in all.
+fn below(t: &Theme, degrees: f64, x: f64, y: f64, rise: f64, down: f64, last: f64) -> Spot {
+    if degrees == 0.0 {
+        return straight_spot(x, y - rise - down, Anchor::Center, Baseline::Base);
+    }
+    let d = if degrees == 90.0 { quarter(1) } else { turn(degrees) };
+    // Turned labels end at the tick, and their lines stand to both sides of it. The upper corner of one with
+    // raised letters would reach into the plot.
+    let off = last / 2.0 - down;
+    let high = max((rise - 0.36 * t.small) * d.cos - 0.8 * near(&t), 0.0);
+    Spot {
+        at: Point { x: x - off * d.sin, y: y - high + off * d.cos - 0.5 * f64_abs(last) * d.cos },
+        anchor: Anchor::Right,
+        baseline: Baseline::Middle,
+        turn: d,
+    }
+}
+
+/// The greatest `fall` of line `j` among all labels.
+fn common_fall(ticks: &Ticks, j: usize, size: f64) -> f64 {
+    let mut down: f64 = 0.0;
+    for i in 0..ticks.ticks.len() {
+        if j < ticks.ticks[i].lines {
+            down = max(down, fall(&ticks.labels, ticks.ticks[i].first, j, size));
+        }
+    }
+    down
+}
+
+pub fn draw_side(s: &mut Scene, t: &Theme, a: &Side, plot: Rect, bar: bool) {
+    let mut path = Path::new();
+    if bar {
+        path.rect(plot);
+    } else {
+        if a.upright {
+            path.move_to(plot.left - a.gap, plot.bottom);
+            path.line_to(plot.left - a.gap, plot.top);
+        } else {
+            path.move_to(plot.left, plot.bottom - a.gap);
+            path.line_to(plot.right, plot.bottom - a.gap);
+        }
+    }
+    if !a.named {
+        let log = match a.map.scale {
+            Scale::Log => true,
+            Scale::SymLog(_) => true,
+            _ => false,
+        };
+        for i in 0..a.ticks.ticks.len() {
+            tick(&mut path, &a, plot, bar, along(&a, plot, a.ticks.ticks[i].value), t.tick);
+        }
+        if log || t.minor {
+            for i in 0..a.ticks.minor.len() {
+                tick(&mut path, &a, plot, bar, along(&a, plot, a.ticks.minor[i]), 0.6 * t.tick);
+            }
+        }
+    }
+    let mut p = pen(t.ink, t.axis);
+    // Square ends close the corner where an axis and its last tick meet.
+    p.cap = Cap::Square;
+    s.draw(&path, line(p));
+}
+
+fn tick(path: &mut Path, a: &Side, plot: Rect, bar: bool, at: f64, long: f64)
+    uses alloc
+{
+    if bar {
+        path.move_to(plot.right, at);
+        path.line_to(plot.right + long, at);
+        return;
+    }
+    if a.upright {
+        path.move_to(plot.left - a.gap, at);
+        path.line_to(plot.left - a.gap - long, at);
+    } else {
+        path.move_to(at, plot.bottom - a.gap);
+        path.line_to(at, plot.bottom - a.gap - long);
+    }
+}
+
+pub fn draw_grid(s: &mut Scene, t: &Theme, a: &Side, plot: Rect) {
+    if a.named {
+        return;
+    }
+    let mut path = Path::new();
+    for i in 0..a.ticks.ticks.len() {
+        let at = along(&a, plot, a.ticks.ticks[i].value);
+        if a.upright {
+            path.move_to(plot.left, at);
+            path.line_to(plot.right, at);
+        } else {
+            path.move_to(at, plot.bottom);
+            path.line_to(at, plot.top);
+        }
+    }
+    s.draw(&path, stroke(tint(&t, t.quiet, 0.35), 0.8 * t.axis));
+}

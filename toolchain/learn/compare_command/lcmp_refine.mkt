@@ -1,0 +1,684 @@
+// A directed comparison: the new version is at least as good as the original
+// under a stated policy.
+//
+// The policy is an object with the members of a recorded request: mode,
+// predicates, metrics, deadline, states, via, laws, deadline_policy,
+// resources and use_contracts. A claim holds relative to its predicates and
+// prices. State that no predicate names is compared exactly. The caller has
+// checked the program and its obligations.
+use bdd::ONE;
+use cert_value::Doc;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::TY_BOOL;
+use core_types::append;
+use core_types::append_index;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use lcmp_model::Heap;
+use lcmp_order::Order;
+use lcmp_order::RELATION;
+use lcmp_sym::Cx;
+
+const NOWHERE: usize = 18446744073709551615;
+
+fn function(q: &Image, id: usize) -> u64 { item(&q,get(&q,q.root,PROGRAM_FNS),id) }
+fn params(q: &Image, id: usize) -> u64 { get(&q,function(&q,id),FUNC_PARAMS) }
+
+fn param_type(q: &Image, id: usize, i: usize) -> u64 {
+    let f = function(&q,id);
+    let local = get(&q,item(&q,get(&q,f,FUNC_PARAMS),i),PARAM_LOCAL);
+    get(&q,item(&q,get(&q,f,FUNC_LOCALS),local as usize),LOCALDECL_TY)
+}
+
+fn name(q: &Image, id: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_name(&q,get(&q,function(&q,id),FUNC_NAME),&mut out);
+    out
+}
+
+// ---- The policy ---------------------------------------------------------------------------------
+
+struct Plan {
+    order: Order,
+    mode: Vec<u8>,
+    chain: Vec<usize>,          // original, every step between, candidate
+    predicates: Vec<usize>,
+    states: Vec<usize>,         // parameter and predicate
+    laws: usize,
+}
+
+fn count_of(d: &Doc, n: usize) -> u64 uses alloc {
+    let v = match lmin_json::unsigned(&d,n) { Some(x) => x, None => 0u64 };
+    v
+}
+
+fn has(d: &Doc, n: usize) -> bool { n != cert_value::NONE && cert_value::kind(&d,n) != cert_value::NULL }
+
+fn resolve(q: &Image, words: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let id = leval_pure::function(&q,&words);
+    if id != NOWHERE { return id; }
+    put(&mut problem,b"unknown refinement function `");
+    put(&mut problem,&words);
+    put(&mut problem,b"`");
+    NOWHERE
+}
+
+fn one_of(d: &Doc, n: usize, words: &[u8]) -> usize uses alloc {
+    if n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::STRING { return NOWHERE; }
+    let text = cert_value::text(&d,n);
+    match cert_text::word_index(&words,&text) { Some(i) => i, None => NOWHERE }
+}
+
+fn metric(d: &Doc, n: usize) -> usize uses alloc { one_of(&d,n,b"steps branches writes nanoseconds memory_bytes allocations io_bytes") }
+
+fn counted(d: &Doc, n: usize) -> bool uses alloc { n != cert_value::NONE && lmin_json::unsigned(&d,n) != None }
+
+fn four_counts(d: &Doc, n: usize, open: bool) -> bool uses alloc {
+    for i in 0usize..4 {
+        let name = cert_text::word(b"nanoseconds memory_bytes allocations io_bytes",i);
+        let one = cert_value::find(&d,n,&name);
+        if !counted(&d,one) && (!open || has(&d,one)) { return false; }
+    }
+    true
+}
+
+// The options and the record were checked before. A request from anywhere
+// else must not get a proof for a word or a number that is skipped here.
+fn known(d: &Doc, request: usize) -> bool uses alloc {
+    let mode = one_of(&d,cert_value::find(&d,request,b"mode"),b"behavioral strict cost timed pareto");
+    let all = cert_value::children(&d,cert_value::find(&d,request,b"metrics"));
+    for i in 0usize..all.len() { if metric(&d,all[i]) == NOWHERE { return false; } }
+    let deadline = cert_value::find(&d,request,b"deadline");
+    if mode == NOWHERE || mode == 2 && all.len() != 1 || has(&d,deadline) && !counted(&d,deadline) || mode == 3 && !has(&d,deadline) { return false; }
+    let policy = cert_value::find(&d,request,b"deadline_policy");
+    if has(&d,policy) && one_of(&d,policy,b"meet improve") == NOWHERE { return false; }
+    let laws = cert_value::find(&d,request,b"laws");
+    if has(&d,laws) { let words = lcmp_laws::words(); if one_of(&d,laws,&words) == NOWHERE { return false; } }
+    let model = cert_value::find(&d,request,b"resources");
+    if !has(&d,model) { return true; }
+    let calls = cert_value::children(&d,cert_value::find(&d,model,b"calls"));
+    for i in 0usize..calls.len() { if !four_counts(&d,calls[i],false) { return false; } }
+    four_counts(&d,cert_value::find(&d,model,b"statement"),false) && four_counts(&d,cert_value::find(&d,model,b"limits"),true)
+}
+
+fn repeated(list: &[usize], step: usize) -> bool {
+    for i in 0usize..list.len()/step { for j in 0usize..i { if list[i*step] == list[j*step] { return true; } } }
+    false
+}
+
+fn repeated_metric(list: &[u64]) -> bool {
+    for i in 0usize..list.len() { for j in 0usize..i { if list[i] == list[j] { return true; } } }
+    false
+}
+
+fn plan(q: &Image, original: usize, candidate: usize, d: &Doc, request: usize, problem: &mut Vec<u8>) -> Plan uses alloc {
+    let order = lcmp_order::none();
+    let mode = cert_value::text(&d,cert_value::find(&d,request,b"mode"));
+    let mut p = Plan { order: order, mode: mode, chain: vec_new(), predicates: vec_new(), states: vec_new(), laws: 0 };
+    p.order.on = true;
+    p.order.contracts = cert_value::is_true(&d,cert_value::find(&d,request,b"use_contracts"));
+    let all = cert_value::children(&d,cert_value::find(&d,request,b"predicates"));
+    for i in 0usize..all.len() {
+        let words = cert_value::text(&d,all[i]);
+        let id = resolve(&q,&words,&mut problem);
+        if id == NOWHERE { return p; }
+        append_index(&mut p.predicates,id);
+    }
+    let pairs = cert_value::children(&d,cert_value::find(&d,request,b"states"));
+    for i in 0usize..pairs.len() {
+        let words = cert_value::text(&d,cert_value::nth(&d,pairs[i],1));
+        let id = resolve(&q,&words,&mut problem);
+        if id == NOWHERE { return p; }
+        let at = count_of(&d,cert_value::nth(&d,pairs[i],0));
+        append_index(&mut p.states,at as usize);
+        append_index(&mut p.states,id);
+    }
+    append_index(&mut p.chain,original);
+    let steps = cert_value::children(&d,cert_value::find(&d,request,b"via"));
+    for i in 0usize..steps.len() {
+        let words = cert_value::text(&d,steps[i]);
+        let id = resolve(&q,&words,&mut problem);
+        if id == NOWHERE { return p; }
+        append_index(&mut p.chain,id);
+    }
+    append_index(&mut p.chain,candidate);
+    let metrics = cert_value::children(&d,cert_value::find(&d,request,b"metrics"));
+    for i in 0usize..metrics.len() { let m = metric(&d,metrics[i]); append(&mut p.order.metrics,m as u64); }
+    let deadline = cert_value::find(&d,request,b"deadline");
+    if has(&d,deadline) { p.order.deadline = count_of(&d,deadline); }
+    let policy = cert_value::find(&d,request,b"deadline_policy");
+    p.order.recover = has(&d,policy) && cert_value::text_is(&d,policy,b"improve");
+    let laws = cert_value::find(&d,request,b"laws");
+    if has(&d,laws) {
+        let words = lcmp_laws::words();
+        let chosen = cert_value::text(&d,laws);
+        p.laws = match cert_text::word_index(&words,&chosen) { Some(i) => i, None => 0 };
+    }
+    p
+}
+
+// A signature that nobody can satisfy, a repeated objective or a missing
+// limit. An empty text is a policy that can be proved.
+fn shape(d: &Doc, request: usize, p: &Plan) -> Vec<u8> uses alloc {
+    let strict = std::bytes::equal(&p.mode,b"strict");
+    let behavioral = std::bytes::equal(&p.mode,b"behavioral");
+    if (strict || behavioral) && p.predicates.len() == 0 && p.states.len() == 0 { return cert_text::copy(b"a state comparison needs a mutable predicate"); }
+    if std::bytes::equal(&p.mode,b"pareto") && p.predicates.len()+p.order.metrics.len()+p.states.len()/2 < 2 {
+        return cert_text::copy(b"Pareto refinement needs at least two distinct objectives");
+    }
+    if p.order.deadline == 0 && (p.order.recover || has(&d,cert_value::find(&d,request,b"deadline"))) { return cert_text::copy(b"the deadline must be positive"); }
+    if repeated(&p.predicates,1) || repeated_metric(&p.order.metrics) || repeated(&p.states,2) { return cert_text::copy(b"duplicate refinement objective"); }
+    vec_new()
+}
+
+fn four(d: &Doc, n: usize) -> [u64; 4] uses alloc {
+    let mut out = [0u64; 4];
+    out[0] = count_of(&d,cert_value::find(&d,n,b"nanoseconds"));
+    out[1] = count_of(&d,cert_value::find(&d,n,b"memory_bytes"));
+    out[2] = count_of(&d,cert_value::find(&d,n,b"allocations"));
+    out[3] = count_of(&d,cert_value::find(&d,n,b"io_bytes"));
+    out
+}
+
+fn blank(text: &[u8]) -> bool uses alloc {
+    let mut at = 0usize;
+    while at < text.len() {
+        if !cert_text::is_space(cert_text::scalar(&text,at)) { return false; }
+        at += cert_text::scalar_size(&text,at);
+    }
+    true
+}
+
+// The prices of a target. The names of functions that the program does not
+// have cost nothing, since no call reaches them.
+fn prices(q: &Image, d: &Doc, request: usize, r: &mut Order) -> Vec<u8> uses alloc {
+    let mut priced = false;
+    for i in 0usize..r.metrics.len() { if r.metrics[i] >= lcmp_order::TIME as u64 { priced = true; } }
+    let model = cert_value::find(&d,request,b"resources");
+    if !has(&d,model) {
+        if priced { return cert_text::copy(b"resource metrics require a target resource model"); }
+        return vec_new();
+    }
+    r.priced = true;
+    r.base = four(&d,cert_value::find(&d,model,b"statement"));
+    let limits = cert_value::find(&d,model,b"limits");
+    r.limits = four(&d,limits);
+    r.limited = [
+        has(&d,cert_value::find(&d,limits,b"nanoseconds")), has(&d,cert_value::find(&d,limits,b"memory_bytes")),
+        has(&d,cert_value::find(&d,limits,b"allocations")), has(&d,cert_value::find(&d,limits,b"io_bytes")),
+    ];
+    let target = cert_value::text(&d,cert_value::find(&d,model,b"target"));
+    let some = r.limited[0] || r.limited[1] || r.limited[2] || r.limited[3];
+    if blank(&target) || r.base[0] == 0 || (!priced && !some) {
+        return cert_text::copy(b"resource model needs a target, positive statement time and a resource metric or limit");
+    }
+    let calls = cert_value::children(&d,cert_value::find(&d,model,b"calls"));
+    for i in 0usize..calls.len() {
+        let words = cert_value::key(&d,calls[i]);
+        let id = leval_pure::function(&q,&words);
+        if id == NOWHERE { continue; }
+        let cost = four(&d,calls[i]);
+        append(&mut r.calls,id as u64);
+        for j in 0usize..4 { append(&mut r.calls,cost[j]); }
+    }
+    vec_new()
+}
+
+// ---- What a predicate may be --------------------------------------------------------------------
+
+// Everything that a pure function reaches, marked in `marks`.
+fn reached(q: &Image, root: usize, marks: &mut Vec<u64>) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let mut seen = lcmp_code::zeros(len(&q,get(&q,q.root,PROGRAM_FNS)));
+    append(&mut todo,root as u64);
+    seen[root] = 1;
+    let mut at = 0usize;
+    while at < todo.len() {
+        let id = todo[at] as usize;
+        at += 1;
+        marks[id] = 1;
+        let body = get(&q,function(&q,id),core_ids::FUNC_BODY);
+        if body == 0 { continue; }
+        let mut all: Vec<u64> = vec_new();
+        core_types::statements(&q,body-1,&mut all);
+        for i in 0usize..all.len() {
+            if lcmp_code::kind(&q,all[i]) != core_ids::STMTKIND_CALL { continue; }
+            let callee = get(&q,lcmp_code::body(&q,all[i]),core_ids::STMTCALL_CALLEE);
+            if tag(&q,callee) != core_ids::CALLEE_FN { continue; }
+            let to = image::payload(&q,callee);
+            if seen[to as usize] == 0 { seen[to as usize] = 1; append(&mut todo,to); }
+        }
+    }
+}
+
+// Add the relation `id` for values of type `ty`. `what` is 0 for the result
+// and i+1 for the final value of parameter i.
+fn relation(h: &Heap, original: usize, id: usize, ty: u64, what: u64, opaque: &[u64], r: &mut Order) -> Vec<u8> uses alloc {
+    let f = function(&h.q,id);
+    let list = params(&h.q,id);
+    let shared = len(&h.q,params(&h.q,original));
+    let n = len(&h.q,list);
+    let with = n == shared+2;
+    let mut good = (with || n == 2) && tag(&h.q,get(&h.q,f,FUNC_RET)) == TY_BOOL && len(&h.q,get(&h.q,f,FUNC_REQUIRES)) == 0;
+    if good {
+        for i in 0usize..n {
+            let mode = get(&h.q,item(&h.q,list,i),PARAM_MODE);
+            let expected = if with && i < shared { param_type(&h.q,original,i) } else { ty };
+            if (mode != PARAMMODE_VALUE && mode != PARAMMODE_REF) || !lcmp_model::same_type(&h,param_type(&h.q,id,i),expected) { good = false; }
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    if !good {
+        let words = name(&h.q,id);
+        put(&mut out,&words);
+        put(&mut out,b" must accept read-only (original, candidate) results, optionally preceded by the shared inputs, and return bool without preconditions");
+        return out;
+    }
+    if !leval_pure::pure(&h.q,id) { return cert_text::copy(b"refinement predicates must be pure and total"); }
+    let mut own = lcmp_code::zeros(opaque.len());
+    reached(&h.q,id,&mut own);
+    for i in 0usize..own.len() {
+        if own[i] == 1 && opaque[i] == 1 { return cert_text::copy(b"a predicate cannot call the compared entries or their opaque dependencies"); }
+    }
+    append(&mut r.relations,what);
+    append(&mut r.relations,id as u64);
+    append(&mut r.relations,if with { 1u64 } else { 0u64 });
+    out
+}
+
+// The compared entries, checked in the order of the chain.
+fn entries(h: &Heap, p: &Plan, opaque: &mut Vec<u64>) -> Vec<u8> uses alloc {
+    for i in 0usize..p.chain.len() {
+        for j in 0usize..i { if p.chain[i] == p.chain[j] { return cert_text::copy(b"refinement needs distinct entries"); } }
+        let reason = lcmp_prove::signature(&h,p.chain[0],p.chain[i]);
+        if reason.len() > 0 { return reason; }
+        if !leval_pure::pure(&h.q,p.chain[i]) { return cert_text::copy(b"refinement requires pure, total entry closures"); }
+        reached(&h.q,p.chain[i],&mut opaque);
+    }
+    vec_new()
+}
+
+fn relations(h: &Heap, original: usize, p: &mut Plan, opaque: &[u64]) -> Vec<u8> uses alloc {
+    // The states are checked first, the result has the first rows.
+    let mut late = lcmp_order::none();
+    for i in 0usize..p.states.len()/2 {
+        let at = p.states[2*i];
+        let there = at < len(&h.q,params(&h.q,original));
+        let mut out = cert_text::copy(b"parameter ");
+        cert_text::number(&mut out,at as u64);
+        put(&mut out,b" is not mutable");
+        if !there { return out; }
+        if get(&h.q,item(&h.q,params(&h.q,original),at),PARAM_MODE) != PARAMMODE_REFMUT { return out; }
+        let reason = relation(&h,original,p.states[2*i+1],param_type(&h.q,original,at),at as u64+1,&opaque,&mut late);
+        if reason.len() > 0 { return reason; }
+    }
+    for i in 0usize..p.predicates.len() {
+        let reason = relation(&h,original,p.predicates[i],get(&h.q,function(&h.q,original),FUNC_RET),0,&opaque,&mut p.order);
+        if reason.len() > 0 { return reason; }
+    }
+    for i in 0usize..late.relations.len() { append(&mut p.order.relations,late.relations[i]); }
+    vec_new()
+}
+
+// ---- One link -----------------------------------------------------------------------------------
+
+fn witness(c: &Cx, q: &Image, r: &Order, bits: &[usize], d: &mut Doc) -> usize uses alloc {
+    let node = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,node,b"encoding",b"core-input-bits-v1");
+    let text = lcmp_witness::values(&c,&q,&r.inputs,&bits);
+    let mut problem: Vec<u8> = vec_new();
+    let mut inputs = cert_value::NONE;
+    if text.len() > 0 { inputs = cert_json::read(&text,&mut d,&mut problem); }
+    if inputs == cert_value::NONE { inputs = cert_value::null(&mut d); }
+    cert_value::set(&mut d,node,b"inputs",inputs);
+    let set = cert_value::put_array(&mut d,node,b"set_bits");
+    for i in 0usize..bits.len()/2 {
+        let pair = cert_value::array(&mut d);
+        for j in 0usize..2 {
+            let one = cert_value::integer(&mut d,bits[2*i+j] as i64);
+            cert_value::push(&mut d,pair,one);
+        }
+        cert_value::push(&mut d,set,pair);
+    }
+    node
+}
+
+// An input that is better whatever the helpers answer. One such link is
+// enough for a chain, so a missing one is no failure here.
+fn better(c: &mut Cx, q: &Image, r: &Order, guard: usize, key: &[u8], d: &mut Doc, node: usize) -> Option<bool> uses alloc {
+    let n = c.coordinates;
+    let bits = bdd::entry_witness(&mut c.b,guard,n)?;
+    let one = witness(&c,&q,&r,&bits,&mut d);
+    cert_value::set(&mut d,node,&key,one);
+    Some(true)
+}
+
+fn maximum(r: &Order, side: usize, key: &[u8], d: &mut Doc, node: usize) uses alloc {
+    let all = cert_value::put_table(&mut d,node,&key);
+    let at = side*lcmp_order::COSTS;
+    lbench_json::put_count(&mut d,all,b"steps",r.maximum[at+lcmp_order::STEPS]);
+    lbench_json::put_count(&mut d,all,b"writes",r.maximum[at+lcmp_order::WRITES]);
+    lbench_json::put_count(&mut d,all,b"branches",r.maximum[at+lcmp_order::BRANCHES]);
+    if !r.priced { return; }
+    lbench_json::put_count(&mut d,all,b"nanoseconds",r.maximum[at+lcmp_order::TIME]);
+    lbench_json::put_count(&mut d,all,b"memory_bytes",r.maximum[at+lcmp_order::MEMORY]);
+    lbench_json::put_count(&mut d,all,b"allocations",r.maximum[at+lcmp_order::ALLOCATIONS]);
+    lbench_json::put_count(&mut d,all,b"io_bytes",r.maximum[at+lcmp_order::IO]);
+}
+
+fn contracts(q: &Image, c: &Cx, d: &mut Doc, node: usize) -> Option<bool> uses alloc {
+    let all = cert_value::put_table(&mut d,node,b"contract_digests");
+    for i in 0usize..c.contracts.len() {
+        let hex = lcmp_digest::interface(&q,c.contracts[i])?;
+        let key = name(&q,c.contracts[i] as usize);
+        cert_value::put_text(&mut d,all,&key,&hex);
+    }
+    Some(true)
+}
+
+fn unproved(q: &Image, a: usize, b: usize, r: &Order, problem: &mut Vec<u8>) uses alloc {
+    let from = name(&q,a);
+    let to = name(&q,b);
+    put(&mut problem,b"refinement unproved (");
+    put(&mut problem,&from);
+    put(&mut problem,b" \xe2\x86\x92 ");
+    put(&mut problem,&to);
+    put(&mut problem,b"): ");
+    if r.violation.len() > 0 { put(&mut problem,&r.violation); return; }
+    put(&mut problem,b"unsupported execution or the proof budget was exhausted");
+}
+
+fn link(h: &Heap, a: usize, b: usize, r: &mut Order, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut c = lcmp_sym::context();
+    lcmp_order::begin(&mut r);
+    if !lcmp_symbolic::run(&mut c,&h,a,b,lcmp_symbolic::EVERYTHING,b"",&mut r) { unproved(&h.q,a,b,&r,&mut problem); return cert_value::NONE; }
+    if r.covered != ONE { put(&mut problem,b"refinement unproved: incomplete return coverage"); return cert_value::NONE; }
+    let node = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,node,b"input_coordinates",c.coordinates as i64);
+    lcmp_prove::names(&h.q,&c.helpers,&mut d,node,b"opaque_helpers");
+    cert_value::put_integer(&mut d,node,b"matched_calls",c.calls as i64);
+    cert_value::put_integer(&mut d,node,b"return_paths",c.paths as i64);
+    if r.contracts {
+        let done = match contracts(&h.q,&c,&mut d,node) { Some(yes) => yes, None => false };
+        if !done { unproved(&h.q,a,b,&r,&mut problem); return cert_value::NONE; }
+    }
+    lcmp_prove::looped(&c,&mut d,node);
+    if r.strict { let shown = better(&mut c,&h.q,&r,r.improved,b"strict_witness",&mut d,node); }
+    if r.recover { let shown = better(&mut c,&h.q,&r,r.recovered,b"deadline_witness",&mut d,node); }
+    if r.metrics.len() > 0 || r.deadline > 0 || r.priced {
+        if r.priced { cert_value::put_text(&mut d,node,b"cost_model",b"conditional-target-costs-v1"); }
+        else { cert_value::put_text(&mut d,node,b"cost_model",b"core-entry-statements-v1"); }
+        if c.loops == 0 {
+            maximum(&r,0,b"teacher_maximum",&mut d,node);
+            maximum(&r,1,b"candidate_maximum",&mut d,node);
+        }
+    }
+    cert_value::put_integer(&mut d,node,b"decision_nodes",bdd::nodes(&c.b) as i64);
+    let from = name(&h.q,a);
+    let to = name(&h.q,b);
+    cert_value::put_text(&mut d,node,b"from",&from);
+    cert_value::put_text(&mut d,node,b"to",&to);
+    node
+}
+
+// ---- The report ---------------------------------------------------------------------------------
+
+fn scope(p: &Plan) -> Vec<u8> uses alloc {
+    let plain = p.predicates.len() == 0;
+    if std::bytes::equal(&p.mode,b"behavioral") {
+        if plain { return cert_text::copy(b"equal results on every input"); }
+        return cert_text::copy(b"the specified outcome relation on every input");
+    }
+    if std::bytes::equal(&p.mode,b"strict") {
+        if plain { return cert_text::copy(b"equal results with a strict state improvement on at least one input"); }
+        return cert_text::copy(b"the specified relation on every input and a strict improvement on at least one input");
+    }
+    if std::bytes::equal(&p.mode,b"cost") { return cert_text::copy(b"equal results with no increase in the selected cost on any input"); }
+    if std::bytes::equal(&p.mode,b"timed") { return cert_text::copy(b"candidate completion within the Core step deadline and the required outcome relation on every input"); }
+    cert_text::copy(b"no regression on any objective and a strict improvement on at least one input")
+}
+
+// The digest of the executable closure of a function.
+fn model(h: &mut Heap, id: usize) -> Option<Vec<u8>> uses alloc { lcmp_digest::contract(&mut h,id) }
+
+fn member(d: &mut Doc, node: usize, key: &[u8], request: usize) uses alloc {
+    let from = cert_value::find(&d,request,&key);
+    let twin = lbench_json::copy(&mut d,from);
+    cert_value::set(&mut d,node,&key,twin);
+}
+
+fn defaulted(d: &mut Doc, node: usize, key: &[u8], request: usize, word: &[u8]) uses alloc {
+    if has(&d,cert_value::find(&d,request,&key)) { member(&mut d,node,&key,request); return; }
+    cert_value::put_text(&mut d,node,&key,&word);
+}
+
+fn named(h: &mut Heap, d: &mut Doc, list: usize, id: usize, key: &[u8]) -> Option<usize> uses alloc {
+    let words = name(&h.q,id);
+    let hex = model(&mut h,id)?;
+    let row = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,row,&key,&words);
+    cert_value::put_text(&mut d,row,b"digest",&hex);
+    cert_value::push(&mut d,list,row);
+    Some(row)
+}
+
+fn push_model(h: &mut Heap, d: &mut Doc, list: usize, id: usize) -> Option<bool> uses alloc {
+    let hex = model(&mut h,id)?;
+    cert_value::push_text(&mut d,list,&hex);
+    Some(true)
+}
+
+// Everything that a consumer has to trust, apart from the candidate's body.
+fn policy(h: &mut Heap, p: &Plan, request: usize, laws: usize, d: &mut Doc) -> Option<usize> uses alloc {
+    let node = cert_value::table(&mut d);
+    let n = p.chain.len();
+    let mut method = cert_text::copy(b"core-");
+    put(&mut method,&p.mode);
+    put(&mut method,b"-refinement-v2");
+    let original = name(&h.q,p.chain[0]);
+    let candidate = name(&h.q,p.chain[n-1]);
+    let hex = model(&mut h,p.chain[0])?;
+    cert_value::put_text(&mut d,node,b"method",&method);
+    cert_value::put_text(&mut d,node,b"original",&original);
+    cert_value::put_text(&mut d,node,b"original_digest",&hex);
+    cert_value::put_text(&mut d,node,b"candidate",&candidate);
+    let via = cert_value::put_array(&mut d,node,b"via");
+    for i in 1usize..n-1 { let row = named(&mut h,&mut d,via,p.chain[i],b"entry")?; }
+    let names = cert_value::put_array(&mut d,node,b"predicates");
+    for i in 0usize..p.predicates.len() {
+        let words = name(&h.q,p.predicates[i]);
+        cert_value::push_text(&mut d,names,&words);
+    }
+    let digests = cert_value::put_array(&mut d,node,b"predicate_digests");
+    for i in 0usize..p.predicates.len() { let done = push_model(&mut h,&mut d,digests,p.predicates[i])?; }
+    let states = cert_value::put_array(&mut d,node,b"state_predicates");
+    for i in 0usize..p.states.len()/2 {
+        let row = named(&mut h,&mut d,states,p.states[2*i+1],b"predicate")?;
+        cert_value::put_integer(&mut d,row,b"parameter",p.states[2*i] as i64);
+    }
+    member(&mut d,node,b"metrics",request);
+    member(&mut d,node,b"deadline",request);
+    defaulted(&mut d,node,b"deadline_policy",request,b"meet");
+    member(&mut d,node,b"resources",request);
+    cert_value::put_flag(&mut d,node,b"use_contracts",p.order.contracts);
+    let words = lcmp_laws::words();
+    let law = cert_text::word(&words,laws);
+    cert_value::put_text(&mut d,node,b"laws",&law);
+    Some(node)
+}
+
+// The interfaces that any link has used.
+fn merged(d: &mut Doc, edges: &[usize]) -> usize uses alloc {
+    let all = cert_value::table(&mut d);
+    for i in 0usize..edges.len() {
+        let from = cert_value::find(&d,edges[i],b"contract_digests");
+        if from == cert_value::NONE { continue; }
+        let rows = cert_value::children(&d,from);
+        for j in 0usize..rows.len() {
+            let key = cert_value::key(&d,rows[j]);
+            let hex = cert_value::text(&d,rows[j]);
+            let one = cert_value::string(&mut d,&hex);
+            cert_value::set(&mut d,all,&key,one);
+        }
+    }
+    all
+}
+
+// The first number that canonical JSON cannot have.
+fn unwritable(d: &Doc, n: usize, fuel: usize) -> usize uses alloc decreases fuel {
+    if fuel == 0 { return n; }
+    if cert_value::kind(&d,n) == cert_value::FLOAT { return n; }
+    let all = cert_value::members(&d,n);
+    for i in 0usize..all.len() {
+        let bad = unwritable(&d,all[i],fuel-1);
+        if bad != cert_value::NONE { return bad; }
+    }
+    cert_value::NONE
+}
+
+fn first_with(d: &Doc, edges: &[usize], key: &[u8]) -> usize {
+    for i in 0usize..edges.len() { let n = cert_value::find(&d,edges[i],&key); if n != cert_value::NONE { return n; } }
+    cert_value::NONE
+}
+
+fn needed(p: &Plan, d: &Doc, edges: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    let strict = p.order.strict && first_with(&d,&edges,b"strict_witness") == cert_value::NONE;
+    let late = p.order.recover && first_with(&d,&edges,b"deadline_witness") == cert_value::NONE;
+    if !strict && !late { return true; }
+    if strict { put(&mut problem,b"strict_witness"); } else { put(&mut problem,b"deadline_witness"); }
+    put(&mut problem,b" unproved: no input was certified to improve independently of opaque replies");
+    false
+}
+
+fn composed(d: &mut Doc, edges: &[usize]) -> usize uses alloc {
+    if edges.len() == 1 { return edges[0]; }
+    let node = cert_value::table(&mut d);
+    let strict = first_with(&d,&edges,b"strict_witness");
+    if strict != cert_value::NONE { let one = lbench_json::copy(&mut d,strict); cert_value::set(&mut d,node,b"strict_witness",one); }
+    let late = first_with(&d,&edges,b"deadline_witness");
+    if late != cert_value::NONE { let one = lbench_json::copy(&mut d,late); cert_value::set(&mut d,node,b"deadline_witness",one); }
+    let list = cert_value::put_array(&mut d,node,b"composition");
+    for i in 0usize..edges.len() { cert_value::push(&mut d,list,edges[i]); }
+    node
+}
+
+// Copy all members of one object into another.
+fn extend(d: &mut Doc, node: usize, from: usize) uses alloc {
+    let rows = cert_value::children(&d,from);
+    for i in 0usize..rows.len() {
+        let key = cert_value::key(&d,rows[i]);
+        let one = lbench_json::copy(&mut d,rows[i]);
+        cert_value::set(&mut d,node,&key,one);
+    }
+}
+
+fn refused(problem: &mut Vec<u8>, reason: &[u8]) -> usize uses alloc { put(&mut problem,&reason); cert_value::NONE }
+
+// The proof for `candidate` in place of `original`, or NONE with the reason.
+// `request` is a node of `d`. `pin` is the digest of a policy that was
+// reviewed elsewhere, in lower case, or empty.
+pub fn prove(h: &mut Heap, original: usize, candidate: usize, request: usize, pin: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    if !known(&d,request) { return refused(&mut problem,b"invalid refinement policy"); }
+    let mut p = plan(&h.q,original,candidate,&d,request,&mut problem);
+    if problem.len() > 0 { return cert_value::NONE; }
+    p.order.strict = std::bytes::equal(&p.mode,b"strict") || std::bytes::equal(&p.mode,b"pareto");
+    let mut opaque = lcmp_code::zeros(len(&h.q,get(&h.q,h.q.root,PROGRAM_FNS)));
+    let unfit = entries(&h,&p,&mut opaque);
+    if unfit.len() > 0 { return refused(&mut problem,&unfit); }
+    let wrong = shape(&d,request,&p);
+    if wrong.len() > 0 { return refused(&mut problem,&wrong); }
+    let unpriced = prices(&h.q,&d,request,&mut p.order);
+    if unpriced.len() > 0 { return refused(&mut problem,&unpriced); }
+    let unrelated = relations(&h,original,&mut p,&opaque);
+    if unrelated.len() > 0 { return refused(&mut problem,&unrelated); }
+    let related = p.predicates.len()+p.states.len() > 0;
+    // A chain is only as good as the transitivity of its relations.
+    let laws = if p.laws == lcmp_laws::NONE && p.chain.len() > 2 && related { lcmp_laws::PREORDER } else { p.laws };
+    if laws != lcmp_laws::NONE && !related { return refused(&mut problem,b"order laws require a predicate"); }
+    let evidence = lcmp_laws::check(&h.q,&p.order,original,laws,&mut d,&mut problem);
+    if evidence == cert_value::NONE { return evidence; }
+    let rules = match policy(&mut h,&p,request,laws,&mut d) { Some(n) => n, None => { return refused(&mut problem,b"missing rooted Core model"); } };
+    let mut edges: Vec<usize> = vec_new();
+    for i in 1usize..p.chain.len() {
+        let edge = link(&h,p.chain[i-1],p.chain[i],&mut p.order,&mut d,&mut problem);
+        if edge == cert_value::NONE { return edge; }
+        append_index(&mut edges,edge);
+    }
+    if !needed(&p,&d,&edges,&mut problem) { return cert_value::NONE; }
+    let used = merged(&mut d,&edges);
+    cert_value::set(&mut d,rules,b"contract_digests",used);
+    let big = unwritable(&d,rules,64);
+    if big != cert_value::NONE {
+        let digits = cert_value::text(&d,big);
+        let words = cert_text::fill(b"number `{}` is not a signed 64-bit integer; canonical JSON has no floats",&digits,b"",b"");
+        return refused(&mut problem,&words);
+    }
+    let text = cert_value::canonical(&d,rules);
+    let digest = cert_digest::of(b"core",&text);
+    if pin.len() > 0 && !std::bytes::equal(&pin,&digest[7..digest.len()]) { return refused(&mut problem,b"refinement policy digest differs from the trusted policy"); }
+    let node = composed(&mut d,&edges);
+    extend(&mut d,node,rules);
+    cert_value::put_text(&mut d,node,b"policy_digest",&digest[7..digest.len()]);
+    cert_value::set(&mut d,node,b"law_evidence",evidence);
+    cert_value::put_text(&mut d,node,b"status",b"proved");
+    cert_value::put_text(&mut d,node,b"domain",b"all");
+    cert_value::put_text(&mut d,node,b"mode",&p.mode);
+    let mut words = scope(&p);
+    if p.states.len() == 0 { put(&mut words,b", preserving all mutable post-states"); }
+    else { put(&mut words,b", checking the specified mutable predicates and preserving every other mutable post-state"); }
+    cert_value::put_text(&mut d,node,b"scope",&words);
+    let lent = cert_value::put_array(&mut d,node,b"mutable_parameters");
+    let list = params(&h.q,original);
+    for i in 0usize..len(&h.q,list) {
+        if get(&h.q,item(&h.q,list,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let one = cert_value::integer(&mut d,i as i64);
+        cert_value::push(&mut d,lent,one);
+    }
+    if p.predicates.len() == 0 { cert_value::put_text(&mut d,node,b"result_comparison",b"equal"); }
+    else { cert_value::put_text(&mut d,node,b"result_comparison",b"predicates"); }
+    node
+}
+
+#[test]
+fn a_request_with_an_unknown_word_or_number_is_not_proved() uses alloc {
+    let zero = cert_text::copy(b"{\"allocations\":0,\"io_bytes\":0,\"memory_bytes\":0,\"nanoseconds\":1}");
+    let good = known_text(b"{\"mode\":\"cost\",\"metrics\":[\"steps\"],\"deadline\":null,\"laws\":null}")
+        && known_text(b"{\"mode\":\"timed\",\"metrics\":[],\"deadline\":18446744073709551615,\"deadline_policy\":\"improve\"}")
+        && known_text(b"{\"mode\":\"strict\",\"metrics\":[],\"laws\":\"total-order\"}") && priced(&zero,b"{\"allocations\":null,\"nanoseconds\":4}");
+    assert good;
+    let words = known_text(b"{\"metrics\":[]}") || known_text(b"{\"mode\":\"unknown\",\"metrics\":[]}") || known_text(b"{\"mode\":\"cost\",\"metrics\":[\"unsupported\"]}")
+        || known_text(b"{\"mode\":\"cost\",\"metrics\":[]}") || known_text(b"{\"mode\":\"cost\",\"metrics\":[\"steps\",\"writes\"]}")
+        || known_text(b"{\"mode\":\"strict\",\"metrics\":[],\"laws\":\"order\"}");
+    let numbers = known_text(b"{\"mode\":\"timed\",\"metrics\":[]}") || known_text(b"{\"mode\":\"timed\",\"metrics\":[],\"deadline\":\"5\"}")
+        || known_text(b"{\"mode\":\"timed\",\"metrics\":[],\"deadline\":-5}") || known_text(b"{\"mode\":\"timed\",\"metrics\":[],\"deadline\":5,\"deadline_policy\":\"absolute\"}");
+    let prices = priced(b"{\"allocations\":0,\"io_bytes\":0,\"memory_bytes\":0}",b"{}") || priced(b"{\"allocations\":0,\"io_bytes\":0,\"memory_bytes\":0,\"nanoseconds\":-1}",b"{}")
+        || priced(&zero,b"{\"io_bytes\":\"none\"}");
+    assert !words && !numbers && !prices;
+}
+
+fn known_text(text: &[u8]) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let n = cert_json::any(&text,&mut d,&mut why);
+    n != cert_value::NONE && known(&d,n)
+}
+
+fn priced(call: &[u8], limits: &[u8]) -> bool uses alloc {
+    let text = cert_text::fill(b"{\"mode\":\"cost\",\"metrics\":[\"steps\"],\"resources\":{\"target\":\"x\",\"statement\":{\"allocations\":0,\"io_bytes\":0,\"memory_bytes\":0,\"nanoseconds\":1},\"calls\":{\"m::f\":{}},\"limits\":{}}}",&call,&limits,b"");
+    known_text(&text)
+}

@@ -1,0 +1,177 @@
+// Binary64. The type has a C type of its own, so a mixed operand is an error
+// in C as well. Each operation reads its operands, computes in double and
+// stores the result. The one NaN is stored for every NaN. No operation is
+// contracted or keeps extra precision, and none needs the C mathematics
+// library. Names and meanings come from the f64 work on the bootstrap
+// compiler (`float_runtime` in its `emit.mkt`).
+
+pub fn text(out: &mut Vec<u8>) {
+    host(&mut out);
+    arithmetic(&mut out);
+    rounding(&mut out);
+    root(&mut out);
+    from_integers(&mut out);
+    to_integers(&mut out);
+}
+
+// GCC does not know the pragma. It contracts only in its GNU modes.
+fn host(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#include <float.h>
+#if !defined(FLT_EVAL_METHOD) || FLT_EVAL_METHOD != 0 || FLT_RADIX != 2 || DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024 || DBL_MIN_EXP != -1021
+#error f64 needs IEEE 754 binary64 without extra precision
+#endif
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
+#error f64 needs strict IEEE 754 arithmetic
+#endif
+#if defined(__clang__) || !defined(__GNUC__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__FP_FAST_FMA) && !defined(__STRICT_ANSI__)
+#error f64 needs -std=c11 with this compiler
+#endif
+#define M_F64_NAN UINT64_C(0x7ff8000000000000)
+#define M_F64_SIGN UINT64_C(0x8000000000000000)
+#define M_F64_ONE UINT64_C(0x3ff0000000000000)
+#define M_F64_BIT UINT64_C(0x0010000000000000)
+typedef struct { m_u64 bits; } m_f64;
+");
+}
+
+fn arithmetic(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN double m_f64_load(m_f64 a) { double x; memcpy(&x, &a.bits, sizeof x); return x; }
+M_FN m_f64 m_f64_store(double x) {
+    m_f64 r = {M_F64_NAN};
+    if (x == x) memcpy(&r.bits, &x, sizeof x);
+    return r;
+}
+M_FN m_f64 m_f64_add(m_f64 a, m_f64 b) { return m_f64_store(m_f64_load(a) + m_f64_load(b)); }
+M_FN m_f64 m_f64_sub(m_f64 a, m_f64 b) { return m_f64_store(m_f64_load(a) - m_f64_load(b)); }
+M_FN m_f64 m_f64_mul(m_f64 a, m_f64 b) { return m_f64_store(m_f64_load(a) * m_f64_load(b)); }
+M_FN m_f64 m_f64_quot(m_f64 a, m_f64 b) { return m_f64_store(m_f64_load(a) / m_f64_load(b)); }
+M_FN m_f64 m_f64_neg(m_f64 a) { if (a.bits != M_F64_NAN) a.bits ^= M_F64_SIGN; return a; }
+M_FN m_f64 m_f64_abs(m_f64 a) { a.bits &= ~M_F64_SIGN; return a; }
+M_FN m_f64 m_f64_from_bits(m_u64 n) {
+    m_f64 r = {n};
+    if ((n & ~M_F64_SIGN) > UINT64_C(0x7ff0000000000000)) r.bits = M_F64_NAN;
+    return r;
+}
+M_FN m_bool m_f64_eq(m_f64 a, m_f64 b) { return m_f64_load(a) == m_f64_load(b); }
+M_FN m_bool m_f64_lt(m_f64 a, m_f64 b) { return m_f64_load(a) < m_f64_load(b); }
+M_FN m_bool m_f64_le(m_f64 a, m_f64 b) { return m_f64_load(a) <= m_f64_load(b); }
+");
+}
+
+// An integral value of magnitude 2^52 or more, an infinity and the NaN are
+// their own results. Away is the direction whose sign moves from zero.
+fn rounding(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_f64 m_f64_integral(m_f64 a, m_bool down, m_bool up) {
+    m_u64 sign = a.bits & M_F64_SIGN, size = a.bits ^ sign, part;
+    m_bool away = sign ? down : up;
+    if (size >= UINT64_C(0x4330000000000000) || size == 0) return a;
+    if (size < M_F64_ONE) { a.bits = away ? sign | M_F64_ONE : sign; return a; }
+    part = (M_F64_BIT - 1) >> (size / M_F64_BIT - 1023);
+    if ((a.bits & part) == 0) return a;
+    if (away) a.bits += part;
+    a.bits &= ~part;
+    return a;
+}
+M_FN m_f64 m_f64_floor(m_f64 a) { return m_f64_integral(a, 1, 0); }
+M_FN m_f64 m_f64_ceil(m_f64 a) { return m_f64_integral(a, 0, 1); }
+M_FN m_f64 m_f64_trunc(m_f64 a) { return m_f64_integral(a, 0, 0); }
+");
+}
+
+// The square root instruction of the two common processors is correctly
+// rounded. Elsewhere take the integer root of the scaled significand. It
+// has one bit more than the result, and an exact tie cannot occur.
+fn root(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#if !defined(MAKOTO_PLAIN_ROOT) && defined(__GNUC__) && defined(__aarch64__)
+M_FN double m_f64_root(double x) { __asm__(\"fsqrt %d0, %d1\" : \"=w\"(x) : \"w\"(x)); return x; }
+#elif !defined(MAKOTO_PLAIN_ROOT) && defined(__GNUC__) && defined(__x86_64__)
+M_FN double m_f64_root(double x) { __asm__(\"sqrtsd %1, %0\" : \"=x\"(x) : \"x\"(x)); return x; }
+#else
+M_FN double m_f64_root(double x) {
+    m_u64 n, m;
+    int power;
+    m_u128 rest, bit = (m_u128)1 << 106, root = 0;
+    memcpy(&n, &x, sizeof n);
+    power = (int)(n / M_F64_BIT);
+    m = n % M_F64_BIT;
+    if (power != 0) m += M_F64_BIT;
+    else for (power = 1; m < M_F64_BIT; m *= 2) --power;
+    power += 1023;
+    if (power % 2 != 0) m *= 2;
+    for (rest = (m_u128)m << 54; bit != 0; bit >>= 2) {
+        if (rest >= root + bit) {
+            rest -= root + bit;
+            root = (root >> 1) + bit;
+        } else root >>= 1;
+    }
+    m = (m_u64)(root >> 1) + (m_u64)(root & 1);
+    n = ((m_u64)(power / 2) - 1) * M_F64_BIT + m;
+    memcpy(&x, &n, sizeof x);
+    return x;
+}
+#endif
+M_FN m_f64 m_f64_sqrt(m_f64 a) {
+    double x = m_f64_load(a);
+    if (x == 0 || a.bits == M_F64_NAN || a.bits == UINT64_C(0x7ff0000000000000)) return a;
+    if (x < 0) { a.bits = M_F64_NAN; return a; }
+    return m_f64_store(m_f64_root(x));
+}
+");
+}
+
+// C converts to the nearest double, ties to even. Every integer up to 2^53 has
+// a double of its own.
+fn from_integers(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_f64 m_f64_near_i128(m_i128 n) { return m_f64_store((double)n); }
+M_FN m_f64 m_f64_near_u128(m_u128 n) { return m_f64_store((double)n); }
+M_FN m_f64 m_f64_exact_i128(m_i128 n) {
+    r_check(n >= -((m_i128)1 << 53) && n <= (m_i128)1 << 53);
+    return m_f64_near_i128(n);
+}
+M_FN m_f64 m_f64_exact_u128(m_u128 n) {
+    r_check(n <= (m_u128)1 << 53);
+    return m_f64_near_u128(n);
+}
+");
+}
+
+// Truncate toward zero, then take the nearest value of the target. The bound
+// as a double is the bound itself or one above it, so a smaller value
+// converts without overflow. The NaN gives zero.
+fn to_integers(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_u64 m_f64_unsigned(m_f64 a, m_u64 hi) {
+    double x = m_f64_load(a);
+    if (!(x > 0)) return 0;
+    if (x >= (double)hi) return hi;
+    return (m_u64)x;
+}
+M_FN m_i64 m_f64_signed(m_f64 a, m_i64 lo, m_i64 hi) {
+    double x = m_f64_load(a);
+    if (x != x) return 0;
+    if (x <= (double)lo) return lo;
+    if (x >= (double)hi) return hi;
+    return (m_i64)x;
+}
+M_FN m_u128 m_f64_u128(m_f64 a) {
+    double x = m_f64_load(a);
+    if (!(x > 0)) return 0;
+    if (x >= (double)M_U128_MAX) return M_U128_MAX;
+    return (m_u128)x;
+}
+M_FN m_i128 m_f64_i128(m_f64 a) {
+    double x = m_f64_load(a);
+    if (x != x) return 0;
+    if (x <= (double)M_I128_MIN) return M_I128_MIN;
+    if (x >= (double)M_I128_MAX) return M_I128_MAX;
+    return (m_i128)x;
+}
+");
+}

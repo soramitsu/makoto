@@ -24,7 +24,7 @@ commands:
   generate [--check | --inputs-digest]
                                      reproduce declared sources, check them, or print the input pin
   learn --examples FILE [--as MODULE::FN] [--max-error N] [--out NEW-DIR]
-        [--architecture auto|constant|affine|tree|error-tree|boosted|relu|deep|scale|geometry|conic|radial]
+        [--architecture auto|constant|affine|tree|error-tree|boosted|relu|deep|scale]
         [--optimize latency|accuracy|size] [--selection static]
                                      fit labeled JSON rows [[x,y], ...] or [[[x0,x1],y], ...]
                                      defaults to model::predict and zero error on supplied rows
@@ -77,10 +77,10 @@ commands:
   learn --item MODULE::FN [--as MODULE::FN] --learn-memory --samples N --max-error 0 [--out NEW-DIR]
                                      learn a memory model from whole values and teacher queries
   learn --item MODULE::FN [--as MODULE::FN] (--max-error N | --keys FILE)
-        [--architecture auto|constant|affine|tree|error-tree|boosted|relu|deep|scale|geometry|conic|radial|bit-tree|gnn|fold] [--hops 1..8]
+        [--architecture auto|constant|affine|tree|error-tree|boosted|relu|deep|scale|bit-tree|gnn|fold] [--hops 1..8]
         [--hidden-width auto|1..4] [--output-length learned|sequence|stream|stop|predicate|function|generalize] [--stop-predicate MODULE::FN]
         [--prove-equivalent DOMAIN.json|all|all-success]
-        [--samples N | --inputs FILE] [--probes N] [--probe-prior clipped | --probe-prior subunit [--probe-shift X,Y]]
+        [--samples N | --inputs FILE] [--probes N]
         [--optimize latency|accuracy|size] [--selection native|static] [--out NEW-DIR] [--expect-review DIGEST]
                                      create MODULE::FN_learned by default, or use --as to
                                      name a new function or replace a declared body in the copy
@@ -870,9 +870,6 @@ fn real_main(args: Vec<String>) -> i32 {
         other => usage(&format!("unknown command `{other}`")),
     }
 }
-
-#[cfg(test)]
-mod cli_tests;
 
 #[cfg(test)]
 #[path = "../tests/common/cli_unit.rs"]

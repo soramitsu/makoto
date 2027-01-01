@@ -1,0 +1,251 @@
+use arena::get;
+use arena::put;
+use arena::take;
+
+// Paths from a variable to a part of its value. A path is a list of steps,
+// the one next to the variable first. A name that a pattern bound in place is
+// replaced by the path of the place that it stands for.
+
+pub const SORT: usize = 0;
+pub const WHAT: usize = 1;
+pub const NEXT: usize = 2;
+const STEP_SIZE: usize = 3;
+
+// A field or the position in a tuple, a variant, an element of an array or a
+// slice, an element of a vector, the payload of a box, and a range. WHAT is
+// one for a range of a vector.
+pub const FIELD: usize = 1;
+pub const VARIANT: usize = 2;
+pub const INDEX: usize = 3;
+pub const ELEMENT: usize = 4;
+pub const PAYLOAD: usize = 5;
+pub const RANGE: usize = 6;
+
+fn step(m: &mut Vec<usize>, sort: usize, what: usize, next: usize) -> usize uses alloc {
+    let made: usize = take(&mut m, STEP_SIZE);
+    put(&mut m, made, SORT, sort);
+    put(&mut m, made, WHAT, what);
+    put(&mut m, made, NEXT, next);
+    return made;
+}
+
+// The step of one selection in front of the steps behind it.
+fn selected(m: &mut Vec<usize>, n: usize, kind: usize, path: usize) -> usize uses alloc {
+    let info: usize = get(&m, n, tree::INFO);
+    let inner: usize = types::base_tag(&m, agree::type_of(&m, tree::first(&m, n)));
+    let vector: bool = inner == types::VEC;
+    if kind == tree::FIELD { return step(&mut m, FIELD, info, path); }
+    if kind == tree::ELEMENT { return step(&mut m, FIELD, info, path); }
+    if kind == tree::DEREF { return step(&mut m, PAYLOAD, 0, path); }
+    if kind == tree::SLICE { return step(&mut m, RANGE, if vector { 1 } else { 0 }, path); }
+    return step(&mut m, if vector { ELEMENT } else { INDEX }, 0, path);
+}
+
+// The steps from the value of a whole pattern to the part that `p` binds.
+fn matched(m: &mut Vec<usize>, p: usize, behind: usize) -> usize uses alloc {
+    let mut at: usize = p;
+    let mut path: usize = behind;
+    let mut fuel: usize = 4096;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let up: usize = tree::up(&m, at);
+        let kind: usize = tree::kind(&m, up);
+        if kind == tree::FIELD_PATTERN {
+            let member: usize = get(&m, up, tree::INFO);
+            path = step(&mut m, FIELD, member, path);
+        } else if kind == tree::VARIANT_PATTERN {
+            if tree::kind(&m, at) != tree::FIELD_PATTERN {
+                let position: usize = layout::position(&m, at);
+                path = step(&mut m, FIELD, position, path);
+            }
+            let variant: usize = get(&m, up, tree::NOTE);
+            if get(&m, up, tree::SORT) == meaning::VARIANT { path = step(&mut m, VARIANT, variant, path); }
+        } else if kind == tree::TUPLE_PATTERN {
+            let position: usize = layout::position(&m, at);
+            path = step(&mut m, FIELD, position, path);
+        } else if kind == tree::FOR {
+            return step(&mut m, INDEX, 0, path);
+        } else if kind != tree::EITHER { return path; }
+        at = up;
+    }
+    return path;
+}
+
+// The variable that a place expression names first.
+pub fn named(m: &[usize], place: usize) -> usize { return place::root(&m, place); }
+
+// The variable whose storage the place belongs to.
+pub fn root(m: &[usize], place: usize) -> usize {
+    let mut variable: usize = named(&m, place);
+    let mut fuel: usize = 4096;
+    while local::has(&m, variable, local::ALIAS) && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        variable = named(&m, get(&m, variable, local::SOURCE));
+    }
+    return variable;
+}
+
+// Whether a place that begins with `variable` is reached through `name`.
+pub fn through(m: &[usize], variable: usize, name: usize) -> bool {
+    let mut at: usize = variable;
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if at == name { return true; }
+        if !local::has(&m, at, local::ALIAS) { return false; }
+        at = named(&m, get(&m, at, local::SOURCE));
+    }
+    return false;
+}
+
+fn behind(m: &mut Vec<usize>, place: usize, rest: usize, fuel: usize) -> usize uses alloc decreases fuel {
+    let mut at: usize = place;
+    let mut path: usize = rest;
+    let mut left: usize = 256;
+    if fuel == 0 { return path; }
+    while tree::kind(&m, at) != tree::NAME && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let kind: usize = tree::kind(&m, at);
+        if at == 0 || (kind != tree::FIELD && kind != tree::ELEMENT && kind != tree::INDEX && kind != tree::SLICE && kind != tree::DEREF) { return path; }
+        path = selected(&mut m, at, kind, path);
+        at = tree::first(&m, at);
+    }
+    let variable: usize = get(&m, at, tree::D);
+    if !local::has(&m, variable, local::ALIAS) { return path; }
+    let binding: usize = get(&m, variable, local::NODE);
+    path = matched(&mut m, binding, path);
+    let source: usize = get(&m, variable, local::SOURCE);
+    let whole: usize = behind(&mut m, source, path, fuel - 1);
+    return whole;
+}
+
+pub fn of(m: &mut Vec<usize>, place: usize) -> usize {
+    let path: usize = behind(&mut m, place, 0, 256);
+    return path;
+}
+
+// The path of a name that stands for a part of a place.
+pub fn alias(m: &mut Vec<usize>, variable: usize) -> usize {
+    let binding: usize = get(&m, variable, local::NODE);
+    let source: usize = get(&m, variable, local::SOURCE);
+    let inner: usize = matched(&mut m, binding, 0);
+    let path: usize = behind(&mut m, source, inner, 256);
+    return path;
+}
+
+fn positioned(sort: usize) -> bool { return sort == INDEX || sort == ELEMENT || sort == RANGE; }
+
+// How two paths from one variable meet. APART: they cannot overlap. OVER: one
+// contains the other, or they are equal. MAYBE: that holds if the positions
+// in them agree.
+pub const APART: usize = 0;
+pub const OVER: usize = 1;
+pub const MAYBE: usize = 2;
+
+pub fn meet(m: &[usize], a: usize, b: usize) -> usize {
+    let mut x: usize = a;
+    let mut y: usize = b;
+    let mut answer: usize = OVER;
+    let mut fuel: usize = 4096;
+    while x != 0 && y != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let sort: usize = get(&m, x, SORT);
+        let other: usize = get(&m, y, SORT);
+        if positioned(sort) && positioned(other) { answer = MAYBE; }
+        else if sort != other || get(&m, x, WHAT) != get(&m, y, WHAT) { return APART; }
+        x = get(&m, x, NEXT);
+        y = get(&m, y, NEXT);
+    }
+    return answer;
+}
+
+// The steps of `b` that remain behind the end of `a`, when `a` may contain
+// `b`, or zero.
+pub fn remains(m: &[usize], a: usize, b: usize) -> usize {
+    let mut x: usize = a;
+    let mut y: usize = b;
+    let mut fuel: usize = 4096;
+    if meet(&m, a, b) == APART { return 0; }
+    while x != 0 && y != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        x = get(&m, x, NEXT);
+        y = get(&m, y, NEXT);
+    }
+    return y;
+}
+
+// Whether a path leaves the storage of the value where it begins. A range at
+// its end is allowed when `spared` is set.
+pub fn leaves(m: &[usize], path: usize, spared: bool) -> bool {
+    let mut at: usize = path;
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let sort: usize = get(&m, at, SORT);
+        let next: usize = get(&m, at, NEXT);
+        if sort == ELEMENT || sort == PAYLOAD { return true; }
+        if sort == RANGE && !(spared && next == 0 && get(&m, at, WHAT) == 0) { return true; }
+        at = next;
+    }
+    return false;
+}
+
+// Whether a write to the place `a` may take away the storage of the place
+// `b`, because a vector, a box or a variant stands between them.
+pub fn loosens(m: &[usize], a: usize, b: usize) -> bool {
+    let mut at: usize = remains(&m, a, b);
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let sort: usize = get(&m, at, SORT);
+        if sort == ELEMENT || sort == PAYLOAD || sort == VARIANT { return true; }
+        at = get(&m, at, NEXT);
+    }
+    return false;
+}
+
+pub fn length(m: &[usize], path: usize) -> usize {
+    let mut at: usize = path;
+    let mut count: usize = 0;
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        invariant count + fuel <= 4096
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        count = count + 1;
+        at = get(&m, at, NEXT);
+    }
+    return count;
+}
+
+// Whether a path ends with a range.
+pub fn ranged(m: &[usize], path: usize) -> bool {
+    let mut at: usize = path;
+    let mut sort: usize = 0;
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        sort = get(&m, at, SORT);
+        at = get(&m, at, NEXT);
+    }
+    return sort == RANGE;
+}

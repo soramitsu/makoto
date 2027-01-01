@@ -1,0 +1,80 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Metric scaling: points in a few dimensions whose distances `d_ij` are close to given ones,
+/// `D_ij`, by the method SMACOF of de Leeuw.
+///
+/// The raw stress is the sum over the pairs of `w_ij (D_ij - d_ij)^2`, with weights that are 1
+/// unless given. Classical scaling, in `ml_decompose_scaling`, has a closed form but fits
+/// products and not distances. This is a search, whose end depends on the start.
+///
+/// The method replaces the points `X` by the points `T` where a parabola above the stress that
+/// touches it at `X` is lowest. Three of four iterations go twice as far, to `2 T - X`, where the
+/// parabola is as high as at `X`. That halves the number of iterations of a slow search. Going to
+/// `T` in between stops points that would jump back and forth around it. Every iteration then
+/// gives the points their best common scale. None of this can raise the stress, except by
+/// rounding. An iteration that raises it is dropped and ends the search.
+///
+/// Distances are in condensed form, as in `ml_decompose_scaling`.
+
+#[derive(Copy)]
+pub enum Start {
+    /// Classical scaling. Axes that it does not have start as small normal numbers.
+    Classical,
+    /// Normal numbers.
+    Random,
+}
+
+#[derive(Copy)]
+pub struct Config {
+    /// The number of dimensions, at least 1.
+    pub axes: usize,
+    pub start: Start,
+    /// The number of starts. Those after the first are random, and the best end counts.
+    pub starts: usize,
+    /// The search has converged when the norm of `T - X` is at most this part of that of `X`.
+    /// The points can still be further than this from the end of a slow search.
+    pub tolerance: f64,
+    /// The most iterations for each start.
+    pub limit: usize,
+}
+
+/// The start `Classical` alone, the tolerance 1e-7 and at most 3000 iterations.
+pub fn defaults(axes: usize) -> Config;
+
+pub struct Scaling {
+    /// A row for each point. The mean is 0, the axes are the principal components of the points,
+    /// the longest first, and the leading coordinate of each is positive, by the rule of
+    /// `ml_decompose`.
+    pub points: Matrix,
+    /// The raw stress of the best start, and that after each iteration.
+    pub stress: Vec<f64>,
+    /// The largest rise from one element to the next, or 0. If there is one, it is at the last
+    /// element, and the result is that of the element before.
+    pub rise: f64,
+    /// The raw stress at the end over the sum of `w_ij D_ij^2`, from 0 to 1.
+    pub normalized: f64,
+    /// Kruskal's stress-1: the root of the raw stress over the sum of `w_ij d_ij^2`.
+    pub stress_one: f64,
+    /// `normalized` at the end of every start.
+    pub finals: Vec<f64>,
+    pub iterations: usize,
+    /// False when the search from the best start stopped at `limit` or before a rise, still above
+    /// `tolerance`, or an eigenvalue decomposition behind it did not converge.
+    pub converged: bool,
+    /// The norm of `T - X` over that of `X` at the end, as for `tolerance`.
+    pub slope: f64,
+}
+
+/// Fit `n` points. `weights` is empty, or has a number for each distance that is not negative.
+/// A pair of weight 0 does not count, but the start `Classical` uses its distance all the same.
+///
+/// `Error::Shape` for a wrong number of distances or weights. `Error::Domain` for a negative
+/// number, an infinity or a NaN, for no points or axes, when all weighted distances are 0, and
+/// when the pairs with a weight do not join all points. `Error::Limit` for no starts.
+pub fn fit(distances: &[f64], weights: &[f64], n: usize, config: &Config, g: &mut Rng) -> Result<
+    Scaling,
+    Error,
+>
+    uses alloc;

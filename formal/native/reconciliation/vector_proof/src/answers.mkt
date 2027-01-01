@@ -1,0 +1,86 @@
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+
+// 1 sat, 2 unsat, 3 unknown. Zero is any other line.
+fn verdict(text: &[u8]) -> u8 {
+    if equal(&text,b"sat") { 1 } else if equal(&text,b"unsat") { 2 }
+    else if equal(&text,b"unknown") || equal(&text,b"timeout") { 3 } else { 0 }
+}
+
+struct Reply { trivial: bool, verdict: u8, next: usize }
+
+// Read the simplified claim and the verdict that follows it. The claim
+// can take any number of lines.
+fn reply(output: &[u8], start: usize) -> Option<Reply> uses alloc {
+    let mut p = start;
+    let mut first = true;
+    let mut trivial = false;
+    for _round in 0usize..output.len() {
+        let at = line(&output,p)?;
+        let text = copy(&output[at.start..at.end])?;
+        let v = verdict(&text);
+        if v != 0 { return Some(Reply { trivial: trivial, verdict: v, next: at.next }); }
+        if starts_with(&text,b"(error") || equal(&text,b"end") { return None; }
+        if first && equal(&text,b"true") { trivial = true; }
+        first = false;
+        p = at.next;
+    }
+    None
+}
+
+fn wording(label: &[u8], verdict: u8, style: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(&label)?;
+    let first = if style == 0 { append(&mut out,b": counterexample check ") }
+        else if style == 1 { append(&mut out,b" (") } else { append(&mut out,b" failed (") };
+    let second = if verdict == 1 { append(&mut out,b"sat") } else { append(&mut out,b"unknown") };
+    let third = if style == 0 { true } else { append(&mut out,b")") };
+    if first && second && third { Some(out) } else { None }
+}
+
+fn judge(kind: u8, label: &[u8], r: &Reply, style: u8, blind: bool) -> Option<Vec<u8>> uses alloc {
+    let verdict = if blind { 3u8 } else { r.verdict };
+    let none: Vec<u8> = vec_new();
+    if kind == 45 || kind == 61 {
+        if r.trivial || verdict == 2 { return Some(none); }
+        if kind == 61 { return copy(&label); }
+        return wording(&label,verdict,style);
+    }
+    if verdict == 1 { return Some(none); }
+    if kind == 43 && verdict == 3 { return copy(b"undecided path feasibility"); }
+    copy(&label)
+}
+
+pub fn settle(notes: &[u8], output: &[u8], at: &mut usize, style: u8, blind: bool) -> Option<Outcome> {
+    let mut out = Outcome { reason: vec_new(), solved: 0, holds: vec_new() };
+    let mut p = at;
+    let mut n = 0usize;
+    if p >= output.len() { return None; }
+    for _round in 0usize..notes.len() {
+        if n >= notes.len() { break; }
+        let m = line(&notes,n)?;
+        if m.start >= m.end { return None; }
+        let kind = notes[m.start];
+        let r = reply(&output,p)?;
+        p = r.next;
+        if kind == 63 {
+            let room = vec_try_reserve(&mut out.holds,1);
+            if !room { return None; }
+            vec_push(&mut out.holds,if r.trivial || r.verdict == 2 { 1 } else { 0 });
+        } else {
+            if kind == 45 && !r.trivial {
+                if out.solved >= 1000000 { return None; }
+                out.solved += 1;
+            }
+            if out.reason.len() == 0 { out.reason = judge(kind,&notes[m.start+1..m.end],&r,style,blind)?; }
+        }
+        n = m.next;
+    }
+    if n < notes.len() { return None; }
+    let last = line(&output,p)?;
+    if !equal(&output[last.start..last.end],b"end") { return None; }
+    at = last.next;
+    Some(out)
+}

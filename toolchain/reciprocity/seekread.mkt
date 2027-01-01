@@ -1,0 +1,218 @@
+// Project lookup as a decreasing loop on the actual packed row number.
+// Preserve the initial length separately from the loop counter. Also
+// project atom payloads and check's reads after parsing the request.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+struct Sites { lookup: usize, atom: usize, declaration: usize }
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut sites = Sites { lookup: 0, atom: 0, declaration: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn lookup") {
+            if sites.lookup != 0 { return None; }
+            sites.lookup = p.at;
+        } else if depth == 0 && matches(&s,&mut p,b"fn atom") {
+            if sites.atom != 0 { return None; }
+            sites.atom = p.at;
+        } else if depth == 0 && matches(&s,&mut p,b"fn declaration") {
+            if sites.declaration != 0 { return None; }
+            sites.declaration = p.at;
+        }
+        let i = token(&s,&mut p)?;
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 {
+            if depth == 0 { return None; }
+            depth -= 1;
+        }
+    }
+    if depth != 0 || sites.lookup == 0 || sites.atom == 0 || sites.declaration == 0 { return None; }
+    Some(sites)
+}
+struct Reads {
+    small: bool, lo: usize, hi: usize, hit_index: bool, miss_used: bool,
+    global: usize, predecessor: bool, value: usize, flag: usize, one: bool
+}
+fn slot(s: &[u8], p: &mut Scan, small: bool, id: bool) -> Option<usize> {
+    if small {
+        if !matches(&s,&mut p,b"p.names[4*") { return None; }
+    } else if !matches(&s,&mut p,b"p.names[3*") { return None; }
+    if id {
+        if !matches(&s,&mut p,b"id") { return None; }
+    } else if !matches(&s,&mut p,b"i") { return None; }
+    if matches(&s,&mut p,b"]") { return Some(0); }
+    if matches(&s,&mut p,b"+1]") { return Some(1); }
+    if matches(&s,&mut p,b"+2]") { return Some(2); }
+    if small && matches(&s,&mut p,b"+3]") { return Some(3); }
+    None
+}
+fn lookup(s: &[u8], at: usize, r: &mut Reads) -> Option<()> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&Reader,name:&[u8])->usize{let mut i=p.used;")
+        || !matches(&s,&mut p,b"while i>0{i-=1;let start=") { return None; }
+    r.lo = slot(&s,&mut p,r.small,false)?;
+    if !matches(&s,&mut p,b";let end=") { return None; }
+    r.hi = slot(&s,&mut p,r.small,false)?;
+    if !matches(&s,&mut p,b";if same(&s[start..end],&name){return") { return None; }
+    r.hit_index = matches(&s,&mut p,b"i");
+    if !r.hit_index && !matches(&s,&mut p,b"p.used") { return None; }
+    if !matches(&s,&mut p,b";}}") { return None; }
+    r.miss_used = matches(&s,&mut p,b"p.used");
+    if !r.miss_used && !matches(&s,&mut p,b"i") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    Some(())
+}
+// atomread handles earlier builtin and decimal branches. Require
+// the whole suffix from the outer lookup site through return.
+fn atom(s: &[u8], at: usize, r: &mut Reads) -> Option<()> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&Reader,a:&mut") { return None; }
+    r.small = matches(&s,&mut p,b"Arena");
+    if !r.small && !matches(&s,&mut p,b"Graph") { return None; }
+    if !matches(&s,&mut p,b",name:&[u8])->Option<usize> uses alloc{") { return None; }
+    let mut depth = 1usize;
+    while depth > 0 {
+        if depth == 1 && matches(&s,&mut p,b"let i=lookup(&s,&p,&name);") { break; }
+        let i = token(&s,&mut p)?;
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 { depth -= 1; }
+    }
+    if depth != 1 || !matches(&s,&mut p,b"if i>=p.used{return None;}if i<p.globals{return") { return None; }
+    if r.small {
+        if !matches(&s,&mut p,b"Some(") { return None; }
+    } else if !matches(&s,&mut p,b"node(&mut a,CST,") { return None; }
+    r.global = slot(&s,&mut p,r.small,false)?;
+    if r.small {
+        if !matches(&s,&mut p,b");}node(&mut a,BOUND,") { return None; }
+    } else if !matches(&s,&mut p,b",0);}node(&mut a,VAR,") { return None; }
+    r.predecessor = matches(&s,&mut p,b"p.used-1-i");
+    if !r.predecessor && !matches(&s,&mut p,b"p.used-i") { return None; }
+    if !matches(&s,&mut p,b",0)}") { return None; }
+    Some(())
+}
+fn declaration(s: &[u8], at: usize, r: &mut Reads) -> Option<()> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,") { return None; }
+    if r.small {
+        if !matches(&s,&mut p,b"a:&mut Arena") { return None; }
+    } else if !matches(&s,&mut p,b"g:&mut Graph,checks:bool") { return None; }
+    if !matches(&s,&mut p,b")->Option<()> uses alloc{if !accept(&s,&mut p,40){return None;}let pos=word(&s,&mut p)?;")
+        || !matches(&s,&mut p,b"let sealed=same(&s[pos..p.cursor],b\"thm\");let check=same(&s[pos..p.cursor],b\"check\");") { return None; }
+    if r.small {
+        if !matches(&s,&mut p,b"if !check&&!sealed&&!same(&s[pos..p.cursor],b\"def\"){return None;}") { return None; }
+    } else if !matches(&s,&mut p,b"if check!=checks||(!check&&!sealed&&!same(&s[pos..p.cursor],b\"def\")){return None;}") { return None; }
+    if !matches(&s,&mut p,b"let start=word(&s,&mut p)?;let end=p.cursor;p.offset=start;p.limit=end;")
+        || !matches(&s,&mut p,b"if builtin(&s[start..end]){return None;}let id=lookup(&s,&p,&s[start..end]);")
+        || !matches(&s,&mut p,b"if(id!=p.used)!=check{return None;}let ty=parse(&s,&mut p,&mut") { return None; }
+    if r.small {
+        if !matches(&s,&mut p,b"a,0,0)?;let tyty=synth(&mut a,ty,0)?;let level=sort_of(&mut a,tyty)?;")
+            || !matches(&s,&mut p,b"if(sealed||check)&&level!=0{return None;}let mut value=0usize;if check{if") { return None; }
+        r.flag = slot(&s,&mut p,true,true)?;
+        r.one = matches(&s,&mut p,b"!=1");
+        if !r.one && !matches(&s,&mut p,b"!=0") { return None; }
+        if !matches(&s,&mut p,b"{return None;}value=") { return None; }
+        r.value = slot(&s,&mut p,true,true)?;
+        if !matches(&s,&mut p,b";if tag(&a,value)!=SEALED{return None;}}else{") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"g,0,0)?;let mut value=0usize;if check{let name=") { return None; }
+        r.value = slot(&s,&mut p,false,true)?;
+        if !matches(&s,&mut p,b";if graph::decl(&g,graph::name(&g,name).decl).tag!=5{return None;}")
+            || !matches(&s,&mut p,b"let v=node(&mut g,CST,name,0)?;value=v;}else{") { return None; }
+    }
+    Some(())
+}
+fn parse(s: &[u8]) -> Option<Reads> {
+    let sites = locate(&s)?;
+    let mut r = Reads { small: false, lo: 0, hi: 0, hit_index: false, miss_used: false,
+        global: 0, predecessor: false, value: 0, flag: 0, one: false };
+    atom(&s,sites.atom,&mut r)?;
+    lookup(&s,sites.lookup,&mut r)?;
+    declaration(&s,sites.declaration,&mut r)?;
+    Some(r)
+}
+fn column(i: usize) uses io {
+    if i == 0 { print_str("BiZ"); }
+    else if i == 1 { print_str("MaOne"); }
+    else if i == 2 { print_str("Pk2"); }
+    else { print_str("MaThree"); }
+}
+fn begin(small: bool) uses io {
+    if small { print_str("(def NsSmall"); } else { print_str("(def NsJoint"); }
+}
+// R n x represents returning x when the remaining prefix has length n.
+// Only the decrementing branch reads the vector, at the predecessor.
+fn emit(r: &Reads) uses io {
+    begin(r.small);
+    print_str("Find (-> JwIndex JfAddr RwAddr ByteStream ByteStream BiI BiI BiI BiI Prop)\n");
+    print_str("  (fn idx JwIndex at JfAddr F RwAddr s ByteStream t ByteStream i BiI j BiI used BiI id BiI\n");
+    print_str("    (let test (fn n BiI (");
+    if r.small { print_str("BnSmallSame"); } else { print_str("BnJointSame"); }
+    print_str(" s (idx (F (at n "); column(r.lo);
+    print_str("))) (idx (F (at n "); column(r.hi);
+    print_str("))) t i j))\n      (Pi R (-> BiI BiI Prop)\n        (-> (R BiZ ");
+    if r.miss_used { print_str("used"); } else { print_str("BiZ"); }
+    print_str(")\n            (Pi n BiI (-> (test n) (R (BiS n) ");
+    if r.hit_index { print_str("n"); } else { print_str("used"); }
+    print_str(")))\n            (Pi n BiI x BiI (-> (Not (test n)) (R n x) (R (BiS n) x)))\n            (R used id))))))\n");
+    begin(r.small);
+    print_str("Global (-> JfAddr RwAddr BiI BiI BiI MsWord Prop)\n");
+    print_str("  (fn at JfAddr F RwAddr used BiI globals BiI id BiI value MsWord\n");
+    print_str("    (And (BiLt id used) (And (BiLt id globals) (McWordEq value (F (at id ");
+    column(r.global); print_str(")))))))\n");
+    begin(r.small);
+    print_str("Local (-> BiI BiI BiI BiI Prop)\n  (fn used BiI globals BiI id BiI distance BiI\n");
+    print_str("    (And (BiLt id used) (And (Not (BiLt id globals))\n");
+    if r.predecessor {
+        print_str("      (Pi p Prop (-> (Pi k BiI (-> (BiEq used (BiS k)) (PdPlus id distance k) p)) p))");
+    } else { print_str("      (PdPlus id distance used)"); }
+    print_str("))))\n");
+    begin(r.small);
+    if r.small {
+        print_str("Check (-> JwIndex JfAddr RwAddr BiI MsWord Prop)\n  (fn idx JwIndex at JfAddr F RwAddr id BiI value MsWord\n");
+        print_str("    (And (BiEq (idx (F (at id "); column(r.flag); print_str("))) ");
+        if r.one { print_str("MaOne"); } else { print_str("BiZ"); }
+        print_str(")\n         (McWordEq value (F (at id "); column(r.value); print_str("))))))\n");
+    } else {
+        print_str("Check (-> JfAddr RwAddr BiI MsWord Prop)\n  (fn at JfAddr F RwAddr id BiI value MsWord\n");
+        print_str("    (McWordEq value (F (at id "); column(r.value); print_str(")))))\n");
+    }
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match parse(&s) {
+        None => { 1 },
+        Some(r) => { emit(&r); 0 },
+    }
+}
+#[test]
+fn sites_are_unique() {
+    assert locate(b"fn lookup(){}fn atom(){}fn declaration(){}// text") != None;
+    assert locate(b"fn lookup(){}fn atom(){}fn declaration(){}fn atom(){}") == None;
+    assert locate(b"fn atom(){fn lookup(){}}fn declaration(){}") == None;
+    assert locate(b"fn lookup(){}fn atom(){}fn declaration(){}/*") == None;
+}
+#[test]
+fn packed_columns() {
+    let mut p = Scan { at: 0 };
+    let s = b"p.names[3*i+2]p.names[4*id+3]p.names[3*id+3]";
+    assert slot(&s,&mut p,false,false) == Some(2);
+    assert slot(&s,&mut p,true,true) == Some(3);
+    assert slot(&s,&mut p,false,true) == None;
+    p.at = 0;
+    assert slot(&s,&mut p,true,false) == None;
+}

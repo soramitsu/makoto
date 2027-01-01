@@ -1,0 +1,230 @@
+use learn_failure::{plain, put};
+use ml_error::Error;
+
+pub fn positive(n: BigInt) -> Result<Positive, Failure> {
+    if n < 1 {
+        return Err(plain(Error::Domain));
+    }
+    Ok(n)
+}
+
+pub fn magnitude(n: BigInt) -> BigInt {
+    if n < 0 { -n } else { n }
+}
+
+pub fn larger(a: BigInt, b: BigInt) -> BigInt {
+    if a < b { b } else { a }
+}
+
+/// Shift out as many bits as a repeatedly doubled count allows, until a word is left. Each round
+/// removes at least half of the bits up to 2^31 of them, so 4096 rounds are out of reach.
+pub fn bits(n: BigInt) -> u64 {
+    let mut m: BigInt = magnitude(n);
+    let mut total: u64 = 0;
+    if m == 0 {
+        return 0;
+    }
+    for round in 0..4096u32 {
+        if m <= 18446744073709551615 {
+            break;
+        }
+        let k = shift(m);
+        m = m >> k;
+        total = total +% (k as u64);
+    }
+    if m < 0 || m > 18446744073709551615 {
+        return u64::MAX;
+    }
+    let low: u64 = width(m as u64);
+    if low > u64::MAX - total {
+        return u64::MAX;
+    }
+    if total == 0 && low == 0 {
+        return 1;
+    }
+    total + low
+}
+
+/// The largest power of two from 64 to 2^30 that shifts `m >= 2^64` to a nonzero value.
+fn shift(m: BigInt) -> u32 {
+    let mut k: u32 = 64;
+    for round in 0..24u32
+        invariant k <= 0x40000000
+    {
+        if k >= 0x40000000 {
+            break;
+        }
+        let twice: u32 = k *% 2;
+        if twice > 0x40000000 || (m >> twice) == 0 {
+            break;
+        }
+        k = twice;
+    }
+    k
+}
+
+/// The number of bits of a word.
+fn width(n: u64) -> u64 {
+    let mut rest: u64 = n;
+    let mut count: u64 = 0;
+    let steps: [u32; 6] = [32, 16, 8, 4, 2, 1];
+    for i in 0..6usize {
+        let k: u32 = steps[i];
+        if k < 64 && (rest >> k) != 0 {
+            rest = rest >> k;
+            count = count +% (k as u64);
+        }
+    }
+    count +% rest
+}
+
+pub fn raised(x: BigInt, exponent: u8) -> BigInt {
+    let mut product: BigInt = 1;
+    let mut square: BigInt = x;
+    let mut left: u8 = exponent;
+    while left > 0
+        invariant exponent == 0 ==> product == 1 && left == 0
+        decreases left
+    {
+        if left % 2 == 1 {
+            product = product * square;
+        }
+        left = left / 2;
+        if left > 0 {
+            square = square * square;
+        }
+    }
+    product
+}
+
+pub fn gcd(a: BigInt, b: BigInt) -> BigInt {
+    let mut u: BigInt = magnitude(a);
+    let mut v: BigInt = magnitude(b);
+    while v != 0
+        invariant u >= 0 && v >= 0
+        invariant a != 0 || b != 0 ==> u >= 1 || v >= 1
+        decreases v
+    {
+        let r: BigInt = u % v;
+        u = v;
+        v = r;
+    }
+    u
+}
+
+pub fn lcm(a: Positive, b: Positive) -> Result<Positive, Failure> {
+    let g = positive(gcd(a, b))?;
+    let q: BigInt = a / g;
+    let m = positive(q * b)?;
+    proof {
+        multiple(q as int, b as int);
+    }
+    Ok(m)
+}
+
+pub fn floor(n: BigInt, d: Positive) -> BigInt {
+    let q: BigInt = n / d;
+    let r: BigInt = n % d;
+    proof {
+        assert n == q * d + r;
+        assert r < d;
+        assert r > -d;
+    }
+    if r < 0 {
+        let below: BigInt = q - 1;
+        proof {
+            one_less(q as int, below as int, d as int);
+            assert below * d <= n;
+            assert n < below * d + d;
+            quotient(n as int, d as int, below as int);
+        }
+        return below;
+    }
+    proof {
+        quotient(n as int, d as int, q as int);
+    }
+    q
+}
+
+pub fn ceil(n: BigInt, d: Positive) -> BigInt {
+    -floor(-n, d)
+}
+
+pub fn nearest(n: BigInt, d: Positive) -> BigInt {
+    floor(n * 2 + d, d * 2)
+}
+
+pub fn simplest(lo: Ratio, hi: Ratio) -> Result<Ratio, Failure> {
+    if lo.n <= 0 && hi.n >= 0 {
+        return Ok(Ratio { n: 0, d: 1 });
+    }
+    if hi.n < 0 {
+        let mirrored = common(Ratio { n: -hi.n, d: hi.d }, Ratio { n: -lo.n, d: lo.d })?;
+        return Ok(Ratio { n: -mirrored.n, d: mirrored.d });
+    }
+    common(lo, hi)
+}
+
+/// The part of `n / d` below the integer `floor(n, d)`, times `d`.
+fn part(n: BigInt, d: Positive) -> BigInt
+    ensures 0 <= result && result < d
+{
+    let r: BigInt = n % d;
+    if r < 0 { r + d } else { r }
+}
+
+/// `simplest` between two positive bounds. The continued fraction digits common to both bounds
+/// are collected iteratively, because a long coefficient can have thousands of them.
+fn common(lo: Ratio, hi: Ratio) -> Result<Ratio, Failure>
+    uses alloc
+{
+    let mut digits: Vec<BigInt> = vec_new();
+    let mut an: BigInt = lo.n;
+    let mut ad: BigInt = lo.d;
+    let mut bn: BigInt = hi.n;
+    let mut bd: BigInt = hi.d;
+    let mut open: bool = true;
+    while open
+        invariant ad >= 1 && bd >= 1
+        decreases if open { ad + bd } else { 0 }
+    {
+        let whole = floor(an, ad);
+        let rest = part(an, ad);
+        if rest == 0 {
+            put(&mut digits, whole)?;
+            open = false;
+        } else if whole < floor(bn, bd) {
+            put(&mut digits, whole + 1)?;
+            open = false;
+        } else {
+            // Reciprocals exchange the lower and upper ends. The upper bound is at least the
+            // lower one, so it has the same whole part and a fraction of its own.
+            let other = part(bn, bd);
+            if other == 0 {
+                return Err(plain(Error::Domain));
+            }
+            put(&mut digits, whole)?;
+            let top: BigInt = ad;
+            an = bd;
+            ad = other;
+            bn = top;
+            bd = rest;
+        }
+    }
+    folded(&digits)
+}
+
+/// The value of a continued fraction.
+fn folded(digits: &[BigInt]) -> Result<Ratio, Failure> {
+    if digits.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut n: BigInt = digits[digits.len() - 1];
+    let mut d: BigInt = 1;
+    for k in 1..digits.len() {
+        let next: BigInt = digits[digits.len() - 1 - k] * n + d;
+        d = n;
+        n = next;
+    }
+    Ok(Ratio { n: n, d: positive(d)? })
+}

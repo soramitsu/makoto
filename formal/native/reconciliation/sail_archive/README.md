@@ -7,7 +7,7 @@ observer](../regenerated-sail.md).
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/sail_archive/test.sh"
 sh "$d/regenerated_archive.sh" --packet "$packet"
 PYTHON="$py" sh "$d/regenerated_archive.sh" --packet "$packet" \

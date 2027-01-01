@@ -1,0 +1,240 @@
+use ml_matrix::is_valid;
+use ml_real::{frexp, ldexp};
+use ml_vec::filled;
+use ml_vector::{all_finite, largest_abs};
+
+pub fn is_shaped(m: &Matrix, rows: usize, cols: usize) -> bool {
+    m.rows == rows && m.cols == cols && is_valid(&m)
+}
+
+pub fn near_exponent(x: f64) -> i32 {
+    let e = frexp(x).exponent;
+    if e > 1000 {
+        return 1000;
+    }
+    if e < -1000 {
+        return -1000;
+    }
+    e
+}
+
+pub fn shift(x: &mut [f64], e: i32) {
+    if e == 0 {
+        return;
+    }
+    for i in 0..x.len() {
+        x[i] = ldexp(x[i], e);
+    }
+}
+
+pub fn multiply_each(x: &mut [f64], factors: &[f64]) {
+    let n = x.len();
+    if factors.len() != n {
+        return;
+    }
+    for i in 0..n {
+        x[i] = x[i] * factors[i];
+    }
+}
+
+/// The number of positive weights, or `None` when one is negative.
+fn count_positive(w: &[f64]) -> Option<usize>
+    ensures match result {
+        Some(n) => n <= w.len(),
+        None => true,
+    }
+{
+    let mut n: usize = 0;
+    let mut fine = true;
+    for i in 0..w.len()
+        invariant n <= i
+    {
+        if w[i] > 0.0 {
+            n = n + 1;
+        }
+        if w[i] < 0.0 {
+            fine = false;
+        }
+    }
+    if fine { Some(n) } else { None }
+}
+
+/// Write the positions of the positive weights and the weights themselves.
+fn list_positive(w: &[f64], rows: &mut [usize], kept: &mut [f64])
+    requires rows.len() == kept.len()
+{
+    let mut n: usize = 0;
+    for i in 0..w.len() {
+        if w[i] > 0.0 && n < rows.len() {
+            rows[n] = i;
+            kept[n] = w[i];
+            n = n + 1;
+        }
+    }
+}
+
+/// `out[i] = y[rows[i]]`.
+fn pick(y: &[f64], rows: &[usize], out: &mut [f64])
+    requires out.len() == rows.len()
+{
+    for i in 0..rows.len() {
+        let at = rows[i];
+        if at < y.len() {
+            out[i] = y[at];
+        }
+    }
+}
+
+fn root_each(x: &mut [f64]) {
+    for i in 0..x.len() {
+        x[i] = f64_sqrt(x[i]);
+    }
+}
+
+fn exponents_of(norms: &[f64], out: &mut [i32])
+    requires out.len() == norms.len()
+{
+    for j in 0..norms.len() {
+        out[j] = near_exponent(norms[j]);
+    }
+}
+
+/// `out[j] = 2^-e[j]`.
+fn inverse_powers(e: &[i32], out: &mut [f64])
+    requires out.len() == e.len()
+{
+    for j in 0..e.len() {
+        let k = e[j];
+        out[j] = if k > -1024 && k < 1024 { ml_real::power_of_two(-k) } else { 1.0 };
+    }
+}
+
+/// The exponents of the columns of `a` after its rows are multiplied by `roots`.
+fn weighted_exponents(a: &Matrix, roots: &[f64]) -> Result<Vec<i32>, Error>
+    uses alloc
+    ensures match result {
+        Ok(e) => e.len() == a.cols,
+        Err(_) => true,
+    }
+{
+    let mut w = ml_matrix::copied(&a)?;
+    ml_matrix_columns::scale_rows(&mut w, &roots)?;
+    let norms = ml_matrix_columns::column_norms(&w)?;
+    let mut e = filled(norms.len(), 0i32)?;
+    exponents_of(&norms, &mut e);
+    counted(e, a.cols)
+}
+
+/// `e` when it has `n` elements.
+fn counted(e: Vec<i32>, n: usize) -> Result<Vec<i32>, Error>
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    if e.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(e)
+}
+
+/// `f` when its parts fit together for `m` observations and `p` columns. The functions here
+/// end with this test because it proves in one step what would otherwise follow from the
+/// contracts of everything they called.
+fn sealed(f: Frame, m: usize, p: usize) -> Result<Frame, Error>
+    ensures match result {
+        Ok(g) => framed(g, m as int, p as int) && g.a.rows == m,
+        Err(_) => true,
+    }
+{
+    if !is_framed(&f) || f.a.rows != m || f.a.cols != p {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+pub fn is_framed(f: &Frame) -> bool {
+    let m = f.a.rows;
+    if !is_valid(&f.a) || f.b.len() != m || f.weights.len() != m {
+        return false;
+    }
+    f.roots.len() == m && f.rows.len() == m && f.exponents.len() == f.a.cols
+}
+
+/// The frame of the observations `rows` with the weights `w`.
+fn framed_rows(x: &Matrix, y: &[f64], rows: Vec<usize>, w: Vec<f64>) -> Result<Frame, Error>
+    uses alloc
+    requires rows.len() == w.len()
+    ensures match result {
+        Ok(f) => framed(f, f.a.rows as int, x.cols as int),
+        Err(_) => true,
+    }
+{
+    let m = rows.len();
+    let whole = gathered(&x, &y, rows, w)?;
+    sealed(whole, m, x.cols)
+}
+
+/// The frame of the rows `rows` before its lengths are tested.
+fn gathered(x: &Matrix, y: &[f64], rows: Vec<usize>, w: Vec<f64>) -> Result<Frame, Error>
+    uses alloc
+{
+    let m = rows.len();
+    let mut a = ml_matrix_parts::take_rows(&x, &rows)?;
+    let mut b = filled(m, 0.0)?;
+    pick(&y, &rows, &mut b);
+    let response = near_exponent(largest_abs(&b));
+    shift(&mut b, -response);
+    let mut weights = w;
+    let weight = near_exponent(largest_abs(&weights)) / 2;
+    shift(&mut weights, -(2 * weight));
+    let mut roots = ml_vec::copied(&weights)?;
+    root_each(&mut roots);
+    let exponents = weighted_exponents(&a, &roots)?;
+    let mut scales = filled(exponents.len(), 1.0)?;
+    inverse_powers(&exponents, &mut scales);
+    ml_matrix_columns::scale_columns(&mut a, &scales)?;
+    Ok(
+        Frame {
+            a: a,
+            b: b,
+            weights: weights,
+            roots: roots,
+            rows: rows,
+            exponents: exponents,
+            response_exponent: response,
+            weight_exponent: weight,
+        },
+    )
+}
+
+pub fn frame(x: &Matrix, y: &[f64], weights: &[f64]) -> Result<Frame, Error> {
+    let n = x.rows;
+    if !is_valid(&x) || y.len() != n || (weights.len() != n && weights.len() != 0) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&x.data) || !all_finite(&y) || !all_finite(&weights) {
+        return Err(Error::Domain);
+    }
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    if weights.len() == 0 {
+        let rows = ml_vec::identity(n)?;
+        let ones = filled(n, 1.0)?;
+        return framed_rows(&x, &y, rows, ones);
+    }
+    let count = match count_positive(&weights) {
+        Some(c) => c,
+        None => {
+            return Err(Error::Domain);
+        }
+    };
+    if count == 0 {
+        return Err(Error::Domain);
+    }
+    let mut rows = filled(count, 0usize)?;
+    let mut kept = filled(count, 0.0)?;
+    list_positive(&weights, &mut rows, &mut kept);
+    framed_rows(&x, &y, rows, kept)
+}

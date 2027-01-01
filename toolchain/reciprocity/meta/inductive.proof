@@ -1,0 +1,511 @@
+; An indexed, strictly positive family. Labels carry the constructor tag
+; and its data. ISlots a is the domain of recursive calls (possibly
+; empty or infinite). IAccept checks the index and any additional
+; constraints on the fields. IReturn selects the index of each child.
+; None of these parameters takes the family being defined as input.
+(const ILabels V)
+(const ISlots (-> V V))
+(const IAccept (-> V V V Prop))
+(const IReturn (-> V V V V))
+(type IFn (-> V V))
+(type IRel (-> V V Prop))
+(def ICode (-> V IFn V) (fn a V f IFn (VLam (ISlots a) f)))
+(def IAdmit (-> V V IFn Prop)
+  (fn i V a V f IFn (And (mem a ILabels) (IAccept i a (ICode a f)))))
+(def IIndex (-> V IFn V V)
+  (fn a V f IFn p V (IReturn a (ICode a f) p)))
+
+; A tree is the set of all finite paths ending at a label. A terminal
+; (empty,a) cannot be a step ({p},suffix), even if p is the empty set.
+(def ITip (-> V V) (VPair VEmpty))
+(def IPrefix (-> V V V) (fn p V (VPair (VOne p))))
+(def IChildren (-> V IFn V)
+  (fn a V f IFn (VUnion (VImage (ISlots a) (fn p V (VImage (f p) (IPrefix p)))))))
+(def INode (-> V IFn V)
+  (fn a V f IFn (VUnion (VTwo (VOne (ITip a)) (IChildren a f)))))
+(def IView (-> V IFn V Prop)
+  (fn a V f IFn w V (Pi q Prop (-> (-> (VEq w (ITip a)) q)
+    (Pi p V v V (-> (mem p (ISlots a)) (mem v (f p)) (VEq w (IPrefix p v)) q)) q))))
+(thm ITipIn (-> VTheory (Pi a V f IFn (mem (ITip a) (INode a f))))
+  (fn t VTheory a V f IFn
+    (VUnionIn t (VTwo (VOne (ITip a)) (IChildren a f)) (VOne (ITip a)) (ITip a)
+      (VTwoL t (VOne (ITip a)) (IChildren a f)) (VOneIn t (ITip a)))))
+(thm IEdgeIn (-> VTheory (Pi a V f IFn p V v V
+    (-> (mem p (ISlots a)) (mem v (f p)) (mem (IPrefix p v) (INode a f)))))
+  (fn t VTheory a V f IFn p V v V hp (mem p (ISlots a)) hv (mem v (f p))
+    (let G (fn x V (VImage (f x) (IPrefix x)))
+      (VUnionIn t (VTwo (VOne (ITip a)) (IChildren a f)) (IChildren a f) (IPrefix p v)
+        (VTwoR t (VOne (ITip a)) (IChildren a f))
+        (VUnionIn t (VImage (ISlots a) G) (G p) (IPrefix p v)
+          (VImageIn t (ISlots a) G p hp) (VImageIn t (f p) (IPrefix p) v hv))))))
+(thm INodeOut (-> VTheory (Pi a V f IFn w V (-> (mem w (INode a f)) (IView a f w))))
+  (fn t VTheory a V f IFn w V hw (mem w (INode a f))
+      q Prop tip (-> (VEq w (ITip a)) q)
+      edge (Pi p V v V (-> (mem p (ISlots a)) (mem v (f p)) (VEq w (IPrefix p v)) q))
+    (let G (fn p V (VImage (f p) (IPrefix p)))
+    (let C (IChildren a f)
+      (VUnionOut t (VTwo (VOne (ITip a)) C) w hw q
+        (fn s V hs (mem s (VTwo (VOne (ITip a)) C)) h (mem w s)
+          (VTwoCases t (VOne (ITip a)) C s hs q
+            (fn e (VEq s (VOne (ITip a))) (tip (VOneOut t (ITip a) w (e (mem w) h))))
+            (fn e (VEq s C)
+              (VUnionOut t (VImage (ISlots a) G) w (e (mem w) h) q
+                (fn r V hr (mem r (VImage (ISlots a) G)) k (mem w r)
+                  (VImageOut t (ISlots a) G r hr q
+                    (fn p V hp (mem p (ISlots a)) d (VEq r (G p))
+                      (VImageOut t (f p) (IPrefix p) w (d (mem w) k) q
+                        (fn v V hv (mem v (f p)) (edge p v hp hv)))))))))))))))
+(thm INoConfusion
+  (-> VTheory (Pi a V p V v V (Not (VEq (ITip a) (IPrefix p v)))))
+  (fn t VTheory a V p V v V e (VEq (ITip a) (IPrefix p v))
+    (VVoid t p (VSym VEmpty (VOne p) (VPairFirst t VEmpty a (VOne p) v e)
+      (mem p) (VOneIn t p)))))
+(thm IRootEq (-> VTheory (Pi a V f IFn b V g IFn
+    (-> (VEq (INode a f) (INode b g)) (VEq a b))))
+  (fn t VTheory a V f IFn b V g IFn e (VEq (INode a f) (INode b g))
+    (INodeOut t b g (ITip a) (e (mem (ITip a)) (ITipIn t a f)) (VEq a b)
+      (VPairLast t VEmpty a VEmpty b)
+      (fn p V v V hp (mem p (ISlots b)) hv (mem v (g p)) d (VEq (ITip a) (IPrefix p v))
+        (INoConfusion t a p v d (VEq a b))))))
+(thm IRecover
+  (-> VTheory (Pi a V f IFn p V v V
+    (-> (mem (IPrefix p v) (INode a f)) (mem v (f p)))))
+  (fn t VTheory a V f IFn p V v V h (mem (IPrefix p v) (INode a f))
+    (INodeOut t a f (IPrefix p v) h (mem v (f p))
+      (fn e (VEq (IPrefix p v) (ITip a))
+        (INoConfusion t a p v (VSym (IPrefix p v) (ITip a) e) (mem v (f p))))
+      (fn q V w V hq (mem q (ISlots a)) hw (mem w (f q)) d (VEq (IPrefix p v) (IPrefix q w))
+        (let e (VPairFirst t (VOne p) v (VOne q) w d)
+        (let eq (VOneOut t q p (e (mem p) (VOneIn t p)))
+          (VSym p q eq (fn x V (mem v (f x)))
+            (VMove w v (f q) (VSym v w (VPairLast t (VOne p) v (VOne q) w d)) hw))))))))
+(thm IBranchEq (-> VTheory (Pi a V f IFn g IFn
+    (-> (VEq (INode a f) (INode a g)) (VAgree (ISlots a) f g))))
+  (fn t VTheory a V f IFn g IFn e (VEq (INode a f) (INode a g)) p V hp (mem p (ISlots a))
+    (VExt t (f p) (g p)
+      (fn v V hv (mem v (f p))
+        (IRecover t a g p v (e (mem (IPrefix p v)) (IEdgeIn t a f p v hp hv))))
+      (fn v V hv (mem v (g p))
+        (IRecover t a f p v (VSym (INode a f) (INode a g) e
+          (mem (IPrefix p v)) (IEdgeIn t a g p v hp hv)))))))
+(thm ICodeEq (-> VTheory (Pi a V f IFn g IFn
+    (-> (VEq (INode a f) (INode a g)) (VEq (ICode a f) (ICode a g)))))
+  (fn t VTheory a V f IFn g IFn e (VEq (INode a f) (INode a g))
+    (VLamCong t (ISlots a) (ISlots a) f g (VRefl (ISlots a)) (IBranchEq t a f g e))))
+(thm INodeIncl (-> VTheory (Pi a V f IFn g IFn
+    (-> (VAgree (ISlots a) f g) (VIncl (INode a f) (INode a g)))))
+  (fn t VTheory a V f IFn g IFn h (VAgree (ISlots a) f g) w V hw (mem w (INode a f))
+    (INodeOut t a f w hw (mem w (INode a g))
+      (fn e (VEq w (ITip a))
+        (VMove (ITip a) w (INode a g) (VSym w (ITip a) e) (ITipIn t a g)))
+      (fn p V v V hp (mem p (ISlots a)) hv (mem v (f p)) e (VEq w (IPrefix p v))
+        (VMove (IPrefix p v) w (INode a g) (VSym w (IPrefix p v) e)
+          (IEdgeIn t a g p v hp (h p hp (mem v) hv)))))))
+(thm INodeCong (-> VTheory (Pi a V f IFn g IFn
+    (-> (VAgree (ISlots a) f g) (VEq (INode a f) (INode a g)))))
+  (fn t VTheory a V f IFn g IFn h (VAgree (ISlots a) f g)
+    (VExt t (INode a f) (INode a g) (INodeIncl t a f g h)
+      (INodeIncl t a g f (fn p V hp (mem p (ISlots a)) (VSym (f p) (g p) (h p hp)))))))
+
+; Only this premise mentions the recursive predicate. It is covariant.
+; For generated types the same formulation handles a sum of index
+; spaces for a mutually recursive block.
+(def IBranches (-> IRel V IFn Prop)
+  (fn X IRel a V f IFn (Pi p V (-> (mem p (ISlots a)) (X (IIndex a f p) (f p))))))
+(def ILayer (-> IRel IRel)
+  (fn X IRel i V z V (Pi q Prop (-> (Pi a V f IFn
+    (-> (IAdmit i a f) (IBranches X a f) (VEq z (INode a f)) q)) q))))
+(def ILe (-> IRel IRel Prop)
+  (fn X IRel Y IRel (Pi i V z V (-> (X i z) (Y i z)))))
+(def IClosed (-> IRel Prop)
+  (fn X IRel (Pi i V a V f IFn
+    (-> (IAdmit i a f) (IBranches X a f) (X i (INode a f))))))
+(def ILeast IRel
+  (fn i V z V (Pi X IRel (-> (IClosed X) (X i z)))))
+(thm IBranchesMono (Pi X IRel Y IRel (-> (ILe X Y)
+    (Pi a V f IFn (-> (IBranches X a f) (IBranches Y a f)))))
+  (fn X IRel Y IRel incl (ILe X Y) a V f IFn b (IBranches X a f)
+      p V hp (mem p (ISlots a))
+    (incl (IIndex a f p) (f p) (b p hp))))
+(thm IMonotone (Pi X IRel Y IRel (-> (ILe X Y) (ILe (ILayer X) (ILayer Y))))
+  (fn X IRel Y IRel incl (ILe X Y) i V z V l (ILayer X i z)
+      q Prop k (Pi a V f IFn (-> (IAdmit i a f) (IBranches Y a f) (VEq z (INode a f)) q))
+    (l q (fn a V f IFn ha (IAdmit i a f) b (IBranches X a f)
+      (k a f ha (IBranchesMono X Y incl a f b))))))
+(thm ILeastClosed (IClosed ILeast)
+  (fn i V a V f IFn ha (IAdmit i a f) b (IBranches ILeast a f) X IRel k (IClosed X)
+    (k i a f ha (fn p V hp (mem p (ISlots a)) (b p hp X k)))))
+(thm ILeastIn (ILe (ILayer ILeast) ILeast)
+  (fn i V z V h (ILayer ILeast i z)
+    (h (ILeast i z)
+      (fn a V f IFn ha (IAdmit i a f) b (IBranches ILeast a f) e (VEq z (INode a f))
+        (VSym z (INode a f) e (ILeast i) (ILeastClosed i a f ha b))))))
+(thm ILeastOut (ILe ILeast (ILayer ILeast))
+  (fn i V z V h (ILeast i z)
+    (h (ILayer ILeast)
+      (fn j V a V f IFn ha (IAdmit j a f) b (IBranches (ILayer ILeast) a f)
+          q Prop k (Pi c V g IFn (-> (IAdmit j c g) (IBranches ILeast c g) (VEq (INode a f) (INode c g)) q))
+        (k a f ha (IBranchesMono (ILayer ILeast) ILeast ILeastIn a f b) (VRefl (INode a f)))))))
+(def IIndStep (-> IRel Prop)
+  (fn P IRel (Pi i V a V f IFn (-> (IAdmit i a f) (IBranches ILeast a f)
+    (IBranches P a f) (P i (INode a f))))))
+(thm IInduction (Pi P IRel (-> (IIndStep P) (ILe ILeast P)))
+  (fn P IRel k (IIndStep P) i V z V h (ILeast i z)
+    (let X (fn j V v V (And (ILeast j v) (P j v)))
+      (right (ILeast i z) (P i z)
+        (h X
+          (fn j V a V f IFn ha (IAdmit j a f) b (IBranches X a f)
+            (let origins (IBranchesMono X ILeast
+              (fn r V w V (left (ILeast r w) (P r w))) a f b)
+              (pair (ILeast j (INode a f)) (P j (INode a f))
+                (ILeastClosed j a f ha origins)
+                (k j a f ha origins (IBranchesMono X P
+                  (fn r V w V (right (ILeast r w) (P r w))) a f b))))))))))
+
+; A universe-small bound for every path. Stage 0 contains all terminals.
+; Stage n+1 consists of prefixes applied to stage n. Infinite branching
+; poses no finiteness requirement on a tree's height.
+(def IPositions V (VUnion (VImage ILabels ISlots)))
+(def ITags V (VImage IPositions VOne))
+(def IEnds V (VImage ILabels ITip))
+(def IExtend (-> V V) (fn S V (VLam ITags (fn p V S))))
+(def ISmall (-> V Prop)
+  (fn U V (Pi q Prop (-> (-> (VUniverse U) (mem VNat U) (mem ILabels U)
+    (VOver ILabels ISlots U) q) q))))
+(thm IPositionsSmall (Pi U V (-> (ISmall U) (mem IPositions U)))
+  (fn U V sm (ISmall U)
+    (sm (mem IPositions U)
+      (fn u (VUniverse U) n (mem VNat U) l (mem ILabels U) b (VOver ILabels ISlots U)
+        (VUU U u (VImage ILabels ISlots) (VUI U u ILabels ISlots l b))))))
+(thm ITagsSmall (Pi U V (-> (ISmall U) (mem ITags U)))
+  (fn U V sm (ISmall U)
+    (sm (mem ITags U)
+      (fn u (VUniverse U) n (mem VNat U) l (mem ILabels U) b (VOver ILabels ISlots U)
+        (let h (IPositionsSmall U sm)
+          (VUI U u IPositions VOne h
+            (fn p V hp (mem p IPositions)
+              (let m (VUT U u IPositions h p hp) (VU2 U u p p m m)))))))))
+(thm IEndsSmall (Pi U V (-> (ISmall U) (mem IEnds U)))
+  (fn U V sm (ISmall U)
+    (sm (mem IEnds U)
+      (fn u (VUniverse U) n (mem VNat U) l (mem ILabels U) b (VOver ILabels ISlots U)
+        (VUI U u ILabels ITip l
+          (fn a V ha (mem a ILabels) (VUPair U u VEmpty a (VUE U u) (VUT U u ILabels l a ha))))))))
+(thm IExtendSmall (Pi U V (-> (ISmall U) (Pi S V (-> (mem S U) (mem (IExtend S) U)))))
+  (fn U V sm (ISmall U) S V h (mem S U)
+    (sm (mem (IExtend S) U)
+      (fn u (VUniverse U) n (mem VNat U) l (mem ILabels U) b (VOver ILabels ISlots U)
+        (VULam U ITags (fn p V S) u (ITagsSmall U sm) (fn p V hp (mem p ITags) h))))))
+(thm ITagIn (-> VTheory (Pi a V p V
+    (-> (mem a ILabels) (mem p (ISlots a)) (mem (VOne p) ITags))))
+  (fn t VTheory a V p V ha (mem a ILabels) hp (mem p (ISlots a))
+    (VImageIn t IPositions VOne p
+      (VUnionIn t (VImage ILabels ISlots) (ISlots a) p (VImageIn t ILabels ISlots a ha) hp))))
+; Use VNRec with a constant motive valued at U. The singleton of U
+; serves as codomain, so we require neither U in U nor an upper bound
+; on a tower of universes.
+(def IMotive (-> V V) (fn U V (VLam VNat (fn n V U))))
+(def IAdvance (-> V V)
+  (fn U V (VFn2 VNat (fn i V U) (fn i V S V (IExtend S)))))
+(def IStage (-> V V V)
+  (fn U V (VApp (VApply3 (VNRec (VOne U)) (IMotive U) IEnds (IAdvance U)))))
+(def IPaths (-> V V) (fn U V (VUnion (VImage VNat (IStage U)))))
+(thm IMotiveType (-> VTheory (Pi U V (mem (IMotive U) (VArr VNat (VOne U)))))
+  (fn t VTheory U V
+    (VIntro t VNat (fn n V (VOne U)) (fn n V U) (fn n V hn (mem n VNat) (VOneIn t U)))))
+(thm IMotiveEq (-> VTheory (Pi U V n V (-> (mem n VNat) (VEq (VApp (IMotive U) n) U))))
+  (fn t VTheory U V (VBeta t VNat (fn n V U))))
+(thm IStartType
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (mem IEnds (VApp (IMotive U) VEmpty)))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U)
+    (VSym (VApp (IMotive U) VEmpty) U (IMotiveEq t U VEmpty (VNBase t inf))
+      (mem IEnds) (IEndsSmall U sm))))
+(thm IAdvanceType
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (mem (IAdvance U) (VNStep (IMotive U))))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U)
+    (let P (IMotive U)
+      (VCast (VProd VNat (fn i V (VArr U U))) (VNStep P) (IAdvance U)
+        (VProdCong t VNat VNat (fn i V (VArr U U))
+          (fn i V (VArr (VApp P i) (VApp P (VApp VSucc i)))) (VRefl VNat)
+          (fn i V hi (mem i VNat)
+            (VProdCong t U (VApp P i) (fn S V U) (fn S V (VApp P (VApp VSucc i)))
+              (VSym (VApp P i) U (IMotiveEq t U i hi))
+              (fn S V hs (mem S U) (VSym (VApp P (VApp VSucc i)) U
+                (IMotiveEq t U (VApp VSucc i)
+                  (VElim t VNat (fn n V VNat) VSucc i (VNSuccType t inf) hi)))))))
+        (VIntro2 t VNat (fn i V U) (fn i V S V U) (fn i V S V (IExtend S))
+          (fn i V S V hi (mem i VNat) (IExtendSmall U sm S)))))))
+(thm IStageSmall
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (VOver VNat (IStage U) U))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U) n V hn (mem n VNat)
+    (let P (IMotive U)
+    (let f (VApply3 (VNRec (VOne U)) P IEnds (IAdvance U))
+      (IMotiveEq t U n hn (mem (IStage U n))
+        (VElim t VNat (VApp P) f n
+          (VElim t (VNStep P) (fn s V (VProd VNat (VApp P)))
+            (VApply2 (VNRec (VOne U)) P IEnds) (IAdvance U)
+            (VElim2 t (VArr VNat (VOne U)) VNBaseTy (fn Q V z V (VNCases Q))
+              (VNRec (VOne U)) P IEnds (VNRecType t inf (VOne U))
+              (IMotiveType t U) (IStartType t inf U sm))
+            (IAdvanceType t inf U sm)) hn))))))
+(thm IStageZero
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (VEq (IStage U VEmpty) IEnds))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U)
+    (VNRecZero t inf (VOne U) (IMotive U) IEnds (IAdvance U)
+      (IMotiveType t U) (IStartType t inf U sm) (IAdvanceType t inf U sm))))
+(thm IStageNext
+  (-> VTheory VInfinity (Pi U V n V
+    (-> (ISmall U) (mem n VNat) (VEq (IStage U (VNext n)) (IExtend (IStage U n))))))
+  (fn t VTheory inf VInfinity U V n V sm (ISmall U) hn (mem n VNat)
+    (VTrans (IStage U (VNext n)) (VApply2 (IAdvance U) n (IStage U n)) (IExtend (IStage U n))
+      (VNRecNext t inf (VOne U) (IMotive U) IEnds (IAdvance U) n
+        (IMotiveType t U) (IStartType t inf U sm) (IAdvanceType t inf U sm) hn)
+      (VBeta2 t VNat (fn i V U) (fn i V S V (IExtend S)) n (IStage U n)
+        hn (IStageSmall t inf U sm n hn)))))
+(thm IPathsSmall
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (mem (IPaths U) U))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U)
+    (sm (mem (IPaths U) U)
+      (fn u (VUniverse U) n (mem VNat U) l (mem ILabels U) b (VOver ILabels ISlots U)
+        (VUU U u (VImage VNat (IStage U))
+          (VUI U u VNat (IStage U) n (IStageSmall t inf U sm)))))))
+(thm IPathIn
+  (-> VTheory (Pi U V n V w V (-> (mem n VNat) (mem w (IStage U n)) (mem w (IPaths U)))))
+  (fn t VTheory U V n V w V hn (mem n VNat)
+    (VUnionIn t (VImage VNat (IStage U)) (IStage U n) w
+      (VImageIn t VNat (IStage U) n hn))))
+(thm IPathTip
+  (-> VTheory VInfinity (Pi U V a V (-> (ISmall U) (mem a ILabels) (mem (ITip a) (IPaths U)))))
+  (fn t VTheory inf VInfinity U V a V sm (ISmall U) ha (mem a ILabels)
+    (IPathIn t U VEmpty (ITip a) (VNBase t inf)
+      (VSym (IStage U VEmpty) IEnds (IStageZero t inf U sm)
+        (mem (ITip a)) (VImageIn t ILabels ITip a ha)))))
+(thm IPathPrefix
+  (-> VTheory VInfinity (Pi U V a V p V v V (-> (ISmall U) (mem a ILabels)
+    (mem p (ISlots a)) (mem v (IPaths U)) (mem (IPrefix p v) (IPaths U)))))
+  (fn t VTheory inf VInfinity U V a V p V v V sm (ISmall U) ha (mem a ILabels)
+      hp (mem p (ISlots a)) hv (mem v (IPaths U))
+    (let goal (mem (IPrefix p v) (IPaths U))
+      (VUnionOut t (VImage VNat (IStage U)) v hv goal
+        (fn S V hs (mem S (VImage VNat (IStage U))) h (mem v S)
+          (VImageOut t VNat (IStage U) S hs goal
+            (fn n V hn (mem n VNat) e (VEq S (IStage U n))
+              (IPathIn t U (VNext n) (IPrefix p v) (VNNext t inf n hn)
+                (VSym (IStage U (VNext n)) (IExtend (IStage U n)) (IStageNext t inf U n sm hn)
+                  (mem (IPrefix p v))
+                  (VLamIn t ITags (fn x V (IStage U n)) (VOne p) v
+                    (ITagIn t a p ha hp) (e (mem v) h)))))))))))
+(def IThin (-> V IRel) (fn U V i V z V (VIncl z (IPaths U))))
+(thm IThinClosed (-> VTheory VInfinity (Pi U V (-> (ISmall U) (IClosed (IThin U)))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U) i V a V f IFn
+      ha (IAdmit i a f) b (IBranches (IThin U) a f) w V hw (mem w (INode a f))
+    (let l (left (mem a ILabels) (IAccept i a (ICode a f)) ha)
+      (INodeOut t a f w hw (mem w (IPaths U))
+        (fn e (VEq w (ITip a))
+          (VMove (ITip a) w (IPaths U) (VSym w (ITip a) e) (IPathTip t inf U a sm l)))
+        (fn p V v V hp (mem p (ISlots a)) hv (mem v (f p)) e (VEq w (IPrefix p v))
+          (VMove (IPrefix p v) w (IPaths U) (VSym w (IPrefix p v) e)
+            (IPathPrefix t inf U a p v sm l hp (b p hp v hv))))))))
+(def IFamily (-> V V V) (fn U V i V (VSep (VPower (IPaths U)) (ILeast i))))
+(thm IFamilyType
+  (-> VTheory VInfinity (Pi U V i V (-> (ISmall U) (mem (IFamily U i) U))))
+  (fn t VTheory inf VInfinity U V i V sm (ISmall U)
+    (sm (mem (IFamily U i) U)
+      (fn u (VUniverse U) n (mem VNat U) l (mem ILabels U) b (VOver ILabels ISlots U)
+        (VUSep t U u (VPower (IPaths U)) (ILeast i) (VUP U u (IPaths U) (IPathsSmall t inf U sm)))))))
+(def IMem (-> V IRel) (fn U V i V x V (mem x (IFamily U i))))
+(thm IFamilyIn
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (ILe ILeast (IMem U)))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U) i V z V h (ILeast i z)
+    (VSepIn t (VPower (IPaths U)) (ILeast i) z
+      (VPowerIn t (IPaths U) z (h (IThin U) (IThinClosed t inf U sm))) h)))
+(thm IFamilyOut (-> VTheory (Pi U V (ILe (IMem U) ILeast)))
+  (fn t VTheory U V i V z V (VSepOut t (VPower (IPaths U)) (ILeast i) z)))
+(thm IConstructor
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (IClosed (IMem U)))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U) i V a V f IFn
+      ha (IAdmit i a f) b (IBranches (IMem U) a f)
+    (IFamilyIn t inf U sm i (INode a f)
+      (ILeastClosed i a f ha (IBranchesMono (IMem U) ILeast (IFamilyOut t U) a f b)))))
+(thm IInvert
+  (-> VTheory VInfinity (Pi U V (-> (ISmall U) (ILe (IMem U) (ILayer (IMem U))))))
+  (fn t VTheory inf VInfinity U V sm (ISmall U) i V z V h (IMem U i z)
+    (IMonotone ILeast (IMem U) (IFamilyIn t inf U sm) i z (ILeastOut i z (IFamilyOut t U i z h)))))
+
+; A method takes the index, the node label, the trace of recursive
+; fields and the trace of their recursive results. Keeping the two
+; traces distinct is essential for dependent elimination.
+(type IMethod (-> V V V V V))
+(type IGraph (-> V V V Prop))
+(def ICall (-> IMethod V V IFn IFn V)
+  (fn m IMethod i V a V f IFn g IFn (m i a (ICode a f) (ICode a g))))
+(def IAnswers (-> IGraph V IFn IFn Prop)
+  (fn R IGraph a V f IFn g IFn
+    (Pi p V (-> (mem p (ISlots a)) (R (IIndex a f p) (f p) (g p))))))
+(def IRule (-> IMethod IGraph Prop)
+  (fn m IMethod R IGraph (Pi i V a V f IFn g IFn
+    (-> (IAdmit i a f) (IAnswers R a f g)
+      (R i (INode a f) (ICall m i a f g))))))
+(def IRun (-> IMethod IGraph)
+  (fn m IMethod i V z V y V (Pi R IGraph (-> (IRule m R) (R i z y)))))
+(thm IRunStep (Pi m IMethod (IRule m (IRun m)))
+  (fn m IMethod i V a V f IFn g IFn ha (IAdmit i a f) h (IAnswers (IRun m) a f g)
+      R IGraph step (IRule m R)
+    (step i a f g ha (fn p V hp (mem p (ISlots a)) (h p hp R step)))))
+(def ILast (-> IMethod IGraph)
+  (fn m IMethod i V z V y V (Pi q Prop (-> (Pi a V f IFn g IFn
+    (-> (IAnswers (IRun m) a f g) (VEq z (INode a f)) (VEq y (ICall m i a f g)) q)) q))))
+(thm IRunOut
+  (Pi m IMethod i V z V y V (-> (IRun m i z y) (ILast m i z y)))
+  (fn m IMethod i V z V y V h (IRun m i z y)
+    (let X (fn j V x V v V (And (IRun m j x v) (ILast m j x v)))
+      (right (IRun m i z y) (ILast m i z y)
+        (h X (fn j V a V f IFn g IFn d (IAdmit j a f) b (IAnswers X a f g)
+          (let r (fn p V hp (mem p (ISlots a))
+            (left (IRun m (IIndex a f p) (f p) (g p))
+                  (ILast m (IIndex a f p) (f p) (g p)) (b p hp)))
+          (let w (INode a f)
+          (let v (ICall m j a f g)
+            (pair (IRun m j w v) (ILast m j w v) (IRunStep m j a f g d r)
+              (fn q Prop k (Pi c V u IFn s IFn
+                (-> (IAnswers (IRun m) c u s) (VEq w (INode c u)) (VEq v (ICall m j c u s)) q))
+                (k a f g r (VRefl w) (VRefl v)))))))))))))
+(def IUnique (-> IMethod IGraph)
+  (fn m IMethod i V z V y V (Pi v V (-> (IRun m i z v) (VEq y v)))))
+; At a common label, equal tree codes give equal recursive arguments
+; at every position. Transfer the second derivation to the first
+; branch index and value before invoking uniqueness.
+(thm IAnswerEq
+  (-> VTheory (Pi m IMethod a V f IFn g IFn u IFn v IFn
+    (-> (IAnswers (IUnique m) a f g) (IAnswers (IRun m) a u v)
+        (VEq (INode a f) (INode a u)) (VAgree (ISlots a) g v))))
+  (fn t VTheory m IMethod a V f IFn g IFn u IFn v IFn
+      h (IAnswers (IUnique m) a f g) k (IAnswers (IRun m) a u v) e (VEq (INode a f) (INode a u))
+      p V hp (mem p (ISlots a))
+    (h p hp (v p)
+      (VSym (ICode a f) (ICode a u) (ICodeEq t a f u e)
+        (fn w V (IRun m (IReturn a w p) (f p) (v p)))
+        (VSym (f p) (u p) (IBranchEq t a f u e p hp)
+          (fn x V (IRun m (IIndex a u p) x (v p))) (k p hp))))))
+(thm ICallSame
+  (-> VTheory (Pi m IMethod i V a V f IFn g IFn u IFn v IFn
+    (-> (IAnswers (IUnique m) a f g) (IAnswers (IRun m) a u v)
+        (VEq (INode a f) (INode a u)) (VEq (ICall m i a f g) (ICall m i a u v)))))
+  (fn t VTheory m IMethod i V a V f IFn g IFn u IFn v IFn
+      h (IAnswers (IUnique m) a f g) k (IAnswers (IRun m) a u v) e (VEq (INode a f) (INode a u))
+    (ICodeEq t a f u e (fn c V (VEq (ICall m i a f g) (m i a c (ICode a v))))
+      (VCong (m i a (ICode a f)) (ICode a g) (ICode a v)
+        (VLamCong t (ISlots a) (ISlots a) g v (VRefl (ISlots a))
+          (IAnswerEq t m a f g u v h k e))))))
+(thm ICallSameNode
+  (-> VTheory (Pi m IMethod i V a V f IFn g IFn b V u IFn v IFn
+    (-> (IAnswers (IUnique m) a f g) (IAnswers (IRun m) b u v)
+        (VEq (INode a f) (INode b u)) (VEq (ICall m i a f g) (ICall m i b u v)))))
+  (fn t VTheory m IMethod i V a V f IFn g IFn b V u IFn v IFn
+      h (IAnswers (IUnique m) a f g) k (IAnswers (IRun m) b u v) e (VEq (INode a f) (INode b u))
+    (IRootEq t a f b u e
+      (fn c V (-> (IAnswers (IRun m) c u v) (VEq (INode a f) (INode c u))
+        (VEq (ICall m i a f g) (ICall m i c u v))))
+      (ICallSame t m i a f g u v h) k e)))
+(thm IRunUnique
+  (-> VTheory (Pi m IMethod i V z V y V v V (-> (IRun m i z y) (IRun m i z v) (VEq y v))))
+  (fn t VTheory m IMethod i V z V y V v V h (IRun m i z y)
+    (h (IUnique m)
+      (fn j V a V f IFn g IFn ha (IAdmit j a f) ih (IAnswers (IUnique m) a f g)
+          x V k (IRun m j (INode a f) x)
+        (IRunOut m j (INode a f) x k (VEq (ICall m j a f g) x)
+          (fn b V u IFn w IFn hw (IAnswers (IRun m) b u w)
+              e (VEq (INode a f) (INode b u)) d (VEq x (ICall m j b u w))
+            (VTrans (ICall m j a f g) (ICall m j b u w) x
+              (ICallSameNode t m j a f g b u w ih hw e)
+              (VSym x (ICall m j b u w) d))))) v)))
+
+; Typed methods are the minor premises. P i z is the type of the
+; result at index i and major z. In particular a recursive hypothesis
+; for a function-valued field is a whole dependent section.
+(type IMot (-> V V V))
+(def IResult (-> IMot IGraph) (fn P IMot i V z V y V (mem y (P i z))))
+(def IMethodType (-> V IMot IMethod Prop)
+  (fn U V P IMot m IMethod (Pi i V a V f IFn g IFn
+    (-> (IAdmit i a f) (IBranches (IMem U) a f) (IAnswers (IResult P) a f g)
+      (mem (ICall m i a f g) (P i (INode a f)))))))
+(def IExtract (-> IMot IMethod V V V)
+  (fn P IMot m IMethod i V z V (VUnion (VSep (P i z) (IRun m i z)))))
+(def IHalts (-> IMot IMethod IRel)
+  (fn P IMot m IMethod i V z V
+    (And (mem (IExtract P m i z) (P i z)) (IRun m i z (IExtract P m i z)))))
+(thm ISelect
+  (-> VTheory (Pi P IMot m IMethod i V z V y V
+    (-> (mem y (P i z)) (IRun m i z y) (IHalts P m i z))))
+  (fn t VTheory P IMot m IMethod i V z V y V hy (mem y (P i z)) r (IRun m i z y)
+    (let e (VSelect t (P i z) y (IRun m i z) hy r
+      (fn v V k (IRun m i z v) (IRunUnique t m i z v y k r)))
+      (VSym (IExtract P m i z) y e
+        (fn v V (And (mem v (P i z)) (IRun m i z v)))
+        (pair (mem y (P i z)) (IRun m i z y) hy r)))))
+(thm ITotal
+  (-> VTheory VInfinity (Pi U V P IMot m IMethod
+    (-> (ISmall U) (IMethodType U P m) (ILe ILeast (IHalts P m)))))
+  (fn t VTheory inf VInfinity U V P IMot m IMethod sm (ISmall U) k (IMethodType U P m)
+    (IInduction (IHalts P m)
+      (fn i V a V f IFn ha (IAdmit i a f) b (IBranches ILeast a f) ih (IBranches (IHalts P m) a f)
+        (let idx (IIndex a f)
+        (let g (fn p V (IExtract P m (idx p) (f p)))
+          (ISelect t P m i (INode a f) (ICall m i a f g)
+            (k i a f g ha (IBranchesMono ILeast (IMem U) (IFamilyIn t inf U sm) a f b)
+              (fn p V hp (mem p (ISlots a))
+                (left (mem (g p) (P (idx p) (f p))) (IRun m (idx p) (f p) (g p)) (ih p hp))))
+            (IRunStep m i a f g ha
+              (fn p V hp (mem p (ISlots a))
+                (right (mem (g p) (P (idx p) (f p))) (IRun m (idx p) (f p) (g p)) (ih p hp)))))))))))
+(def IRec (-> V IMot IMethod V V)
+  (fn U V P IMot m IMethod i V (VLam (IFamily U i) (IExtract P m i))))
+(thm IRecType
+  (-> VTheory VInfinity (Pi U V P IMot m IMethod
+    (-> (ISmall U) (IMethodType U P m)
+      (Pi i V (mem (IRec U P m i) (VProd (IFamily U i) (P i)))))))
+  (fn t VTheory inf VInfinity U V P IMot m IMethod sm (ISmall U) k (IMethodType U P m) i V
+    (VIntro t (IFamily U i) (P i) (IExtract P m i)
+      (fn z V hz (IMem U i z)
+        (left (mem (IExtract P m i z) (P i z)) (IRun m i z (IExtract P m i z))
+          (ITotal t inf U P m sm k i z (IFamilyOut t U i z hz)))))))
+(thm IRecRun
+  (-> VTheory VInfinity (Pi U V P IMot m IMethod
+    (-> (ISmall U) (IMethodType U P m)
+      (Pi i V z V (-> (IMem U i z) (IRun m i z (VApp (IRec U P m i) z)))))))
+  (fn t VTheory inf VInfinity U V P IMot m IMethod sm (ISmall U) k (IMethodType U P m)
+      i V z V h (IMem U i z)
+    (VSym (VApp (IRec U P m i) z) (IExtract P m i z) (VBeta t (IFamily U i) (IExtract P m i) z h)
+      (IRun m i z)
+      (right (mem (IExtract P m i z) (P i z)) (IRun m i z (IExtract P m i z))
+        (ITotal t inf U P m sm k i z (IFamilyOut t U i z h))))))
+(def ICalls (-> V IMot IMethod V IFn IFn)
+  (fn U V P IMot m IMethod a V f IFn p V
+    (VApp (IRec U P m (IIndex a f p)) (f p))))
+(thm IRecIota
+  (-> VTheory VInfinity (Pi U V P IMot m IMethod
+    (-> (ISmall U) (IMethodType U P m)
+      (Pi i V a V f IFn (-> (IAdmit i a f) (IBranches (IMem U) a f)
+        (VEq (VApp (IRec U P m i) (INode a f))
+          (ICall m i a f (ICalls U P m a f))))))))
+  (fn t VTheory inf VInfinity U V P IMot m IMethod sm (ISmall U) k (IMethodType U P m)
+      i V a V f IFn ha (IAdmit i a f) b (IBranches (IMem U) a f)
+    (IRunUnique t m i (INode a f) (VApp (IRec U P m i) (INode a f))
+      (ICall m i a f (ICalls U P m a f))
+      (IRecRun t inf U P m sm k i (INode a f) (IConstructor t inf U sm i a f ha b))
+      (IRunStep m i a f (ICalls U P m a f) ha
+        (fn p V hp (mem p (ISlots a))
+          (IRecRun t inf U P m sm k (IIndex a f p) (f p) (b p hp)))))))
+(thm ICallsType
+  (-> VTheory VInfinity (Pi U V P IMot m IMethod
+    (-> (ISmall U) (IMethodType U P m)
+      (Pi a V f IFn (-> (IBranches (IMem U) a f)
+        (mem (ICode a (ICalls U P m a f))
+          (VProd (ISlots a) (fn p V (P (IIndex a f p) (f p))))))))))
+  (fn t VTheory inf VInfinity U V P IMot m IMethod sm (ISmall U) k (IMethodType U P m)
+      a V f IFn b (IBranches (IMem U) a f)
+    (VIntro t (ISlots a) (fn p V (P (IIndex a f p) (f p))) (ICalls U P m a f)
+      (fn p V hp (mem p (ISlots a))
+        (let j (IIndex a f p)
+          (VElim t (IFamily U j) (P j) (IRec U P m j) (f p)
+            (IRecType t inf U P m sm k j) (b p hp)))))))

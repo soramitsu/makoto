@@ -1,0 +1,136 @@
+// The C of a checked test suite: a table of outside inputs and an entry that
+// runs one selected harness. A fresh process per case resets the cursors of
+// the tables. Releases and normal runs use the real host.
+use image::Image;
+use image::get;
+use cg_unit::Unit;
+use cg_unit::text;
+use cg_unit::line;
+use cg_unit::begin_text;
+use cg_unit::end;
+use cg_text::put;
+use cg_text::put_num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::num;
+use int_world::World;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::HOSTOP_ARG;
+use core_ids::HOSTOP_ENVGET;
+use core_ids::HOSTOP_RANDOM;
+use core_ids::HOSTOP_SLEEP;
+use core_ids::HOSTOP_SLEEPUNTIL;
+use core_ids::HOSTOP_STEADYMS;
+use core_ids::HOSTOP_STEADYNS;
+use core_ids::HOSTOP_UNIXMS;
+use core_ids::HOSTOP_UNIXSECONDS;
+use core_ids::TY_UNIT;
+
+// The host operations that a world answers.
+pub fn supplied(op: u64) -> bool {
+    op == HOSTOP_ARG || op == HOSTOP_ENVGET || op == HOSTOP_STEADYMS || op == HOSTOP_STEADYNS || op == HOSTOP_UNIXMS
+        || op == HOSTOP_UNIXSECONDS || op == HOSTOP_RANDOM || op == HOSTOP_SLEEP || op == HOSTOP_SLEEPUNTIL
+}
+
+// A test takes nothing, gives nothing and has no precondition.
+pub fn check(p: &Image, u: &mut Unit) -> bool uses alloc {
+    for i in 0usize..u.cases.len() {
+        let id = u.cases[i];
+        let mut good = (id as usize) < cg_core::fn_count(&p);
+        if good {
+            let f = cg_core::func(&p,id);
+            let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+            good = cg_core::param_count(&p,f) == 0 && get(&p,f,FUNC_REQUIRES) == 0 && cg_core::intrinsic(&p,f) == 0
+                && cg_types::is(&u.ty,ret,TY_UNIT);
+        }
+        if !good { cg_unit::bad(&mut u,b"expected nonempty list of parameterless unit test harnesses"); return false; }
+    }
+    true
+}
+
+// Strings never enter the C text. Byte arrays keep embedded zeros, and the
+// last entry makes an empty table valid C11.
+fn bytes(data: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..data.len() { put_num(&mut out,data[i] as u64); put(&mut out,b","); }
+    put(&mut out,b"0}");
+}
+
+fn entry(w: &World, from: u64, to: u64, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"{(const uint8_t[])");
+    bytes(&w.bytes[(from as usize)..(to as usize)],&mut out);
+    put(&mut out,b",");
+    put_num(&mut out,to-from);
+    put(&mut out,b"},\n");
+}
+
+fn readings(name: &[u8], data: &[u64], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"static const int64_t mk_world_");
+    put(&mut out,&name);
+    put(&mut out,b"[] = {\n");
+    for i in 0usize..data.len() {
+        put(&mut out,b"INT64_C(");
+        put_num(&mut out,data[i]);
+        put(&mut out,b"),\n");
+    }
+    put(&mut out,b"0};\n");
+}
+
+pub fn tables(w: &World, platform: u64, out: &mut Vec<u8>) uses alloc {
+    readings(b"steady",&w.steady,&mut out);
+    readings(b"unix",&w.unix,&mut out);
+    put(&mut out,b"static const uint8_t mk_world_random[] = ");
+    bytes(&w.random,&mut out);
+    put(&mut out,b";\ntypedef struct { const uint8_t *ptr; uint64_t len; } mk_world_bytes;\n");
+    put(&mut out,b"static const mk_world_bytes mk_world_args[] = {\n");
+    for i in 0usize..int_world::arguments(&w) { entry(&w,w.args[2*i],w.args[2*i+1],&mut out); }
+    put(&mut out,b"{NULL,0}};\nstatic const mk_world_bytes mk_world_env[] = {\n");
+    for i in 0usize..int_world::variables(&w) {
+        entry(&w,w.env[3*i],w.env[3*i+1],&mut out);
+        entry(&w,w.env[3*i+1],w.env[3*i+2],&mut out);
+    }
+    put(&mut out,b"{NULL,0}};\n");
+    // The Windows runtime maps host errors to Linux errno values.
+    if platform == cg_unit::MACOS {
+        put(&mut out,b"static const int64_t mk_world_enobufs = 55;\nstatic const int64_t mk_world_etimedout = 60;\n");
+    } else {
+        put(&mut out,b"static const int64_t mk_world_enobufs = 105;\nstatic const int64_t mk_world_etimedout = 110;\n");
+    }
+    cg_files::add(&mut out,b"test_world.c");
+}
+
+// The checked runtime has a fixed import inventory, so the harness parses
+// its index itself and rejects a malformed or overflowing one.
+pub fn selection(u: &mut Unit) uses alloc {
+    text(&mut u,b"if (argc != 2 || !argv[1][0]) return 2;");
+    text(&mut u,b"size_t selected = 0;");
+    begin_text(&mut u,b"for (const char *p = argv[1]; *p; ++p)");
+    text(&mut u,b"if (*p < '0' || *p > '9') return 2;");
+    text(&mut u,b"size_t digit = (size_t)(*p - '0');");
+    text(&mut u,b"if (selected > (SIZE_MAX - digit) / 10) return 2;");
+    text(&mut u,b"selected = selected * 10 + digit;");
+    end(&mut u);
+}
+
+// One arm for each harness. Under the host runtime an arm ends the switch,
+// and otherwise the process.
+pub fn arms(u: &mut Unit, hosted: bool) uses alloc {
+    if hosted { begin_text(&mut u,b"switch (mk_selected_case)"); } else { begin_text(&mut u,b"switch (selected)"); }
+    for i in 0usize..u.cases.len() {
+        let n = num(&mut u.t,i as u64);
+        let id = num(&mut u.t,u.cases[i]);
+        let s = if hosted { f2(&mut u.t,b"case #: (void)mk_fn#(); break;",n,id) } else { f2(&mut u.t,b"case #: (void)mk_fn#(); return 0;",n,id) };
+        line(&mut u,s);
+    }
+    if hosted { text(&mut u,b"default: break;"); } else { text(&mut u,b"default: return 2;"); }
+    end(&mut u);
+}
+
+// The end of the selection under the host runtime.
+pub fn selected(u: &mut Unit) uses alloc {
+    let n = num(&mut u.t,u.cases.len() as u64);
+    let s = f1(&mut u.t,b"if (selected >= #) return 2;",n);
+    line(&mut u,s);
+    text(&mut u,b"mk_selected_case = selected;");
+}

@@ -53,13 +53,16 @@ if [[ $mode == --archive ]]; then
                 crates/makoto-core/src crates/makoto-interp/src crates/kamotsu/src/native_proof/kernel.rs \
                 formal/lean/audit/NativeProof formal/lean/audit/S1/{frame_replay,loan_machine,corevc_mixed}.py \
                 formal/lean/audit/S1/nested_loan/borrow_cert_replay.py | tar -xf - -C "$sources"
-            refusals=25 ;;
-        current) refusals=31 ;;
+            refusals=25
+            modules=43 ;;
+        current)
+            refusals=80
+            modules=46 ;;
         *) fail "unexpected source revision" ;;
     esac
     "$FRAME_REPLAY" "$kind" "$sources" "$archive/logs" > "$stage/report.json"
     cmp "$stage/report.json" "$archive/report.json"
-    echo "Matched five source checks, 43 Lean modules, $refusals extraction refusals and five failed proofs."
+    echo "Matched five source checks, $modules Lean modules, $refusals extraction refusals and five failed proofs."
     echo "Verified the $kind archive without rerunning Rust or Lean."
     exit 0
 fi
@@ -76,14 +79,12 @@ mkdir -p "$logs" "$build_dir/audit/NativeProof" "$stage/proof"
 cmp "$stage/inputs" "$stage/snapshot"
 "$FRAME_REPLAY" plan "$tree" > "$stage/plan"
 
-# Use each checked reader for every invocation, including mutations.
-for name in arithmetic frames rvalues refinement; do
-    variable=RUNTIME_$(echo "$name" | tr '[:lower:]' '[:upper:]')
-    if [[ -z ${!variable:-} ]]; then
-        build "runtime_$name" "$folder"
-        export "$variable=$stage/runtime_$name/target/debug/runtime_$name"
-    fi
-done
+# Use one checked reader for every invocation, including mutations.
+if [[ -z ${HOST_CALL:-} ]]; then
+    build host_call "$folder"
+    HOST_CALL=$stage/host_call/target/debug/host_call
+fi
+export HOST_CALL
 export LEAN_NUM_THREADS=1
 export LEAN_PATH=$build_dir
 for name in arithmetic frames rvalues entry refinement; do
@@ -126,7 +127,10 @@ while read -r rank module; do
 done < "$stage/plan"
 finish_level
 "$FRAME_REPLAY" proof "$tree" "$stage/proof" > "$logs/proof.json"
-bash "$folder/runtime_refinement.sh" --mutations > "$logs/mutations.txt" 2>&1 ||
+{
+    bash "$folder/host_call/test.sh" --list &&
+        bash "$folder/runtime_refinement.sh" --mutations
+} > "$logs/mutations.txt" 2>&1 ||
     { cat "$logs/mutations.txt" >&2; exit 1; }
 "$FRAME_REPLAY" inputs "$root" > "$stage/after"
 cmp "$stage/inputs" "$stage/after"
@@ -136,4 +140,4 @@ cmp "$stage/inputs" "$stage/snapshot"
 "$FRAME_REPLAY" digest "$work/report.json"
 kind=$("$FRAME_REPLAY" identify "$work/report.json" "$pin") || fail "changed frame audit report"
 [[ $kind == current ]] || fail "wrong frame proof revision"
-echo "Matched five source checks, 43 Lean modules, 31 extraction refusals and five failed proofs."
+echo "Matched five source checks, 46 Lean modules, 80 extraction refusals and five failed proofs."

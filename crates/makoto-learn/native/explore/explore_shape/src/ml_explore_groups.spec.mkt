@@ -1,0 +1,91 @@
+use ml_cluster_gap::Gap;
+use ml_cluster_hopkins::Hopkins;
+use ml_decompose::Pca;
+use ml_decompose_rules::Parallel;
+use ml_error::Error;
+use ml_explore_dip::Dip;
+use ml_matrix::Matrix;
+
+/// What rows of numbers have in common: the principal components of the columns, each divided by its
+/// standard deviation, and groups of rows.
+///
+/// Three checks ask whether there are groups at all: the dip test of the first components, the statistic of
+/// Hopkins, and the gap statistic. The dip test alone decides, because only its rate of false alarms is a
+/// given number for every distribution with one peak. The other two compare the rows with uniform ones.
+/// Hopkins therefore answers to any middle that is denser than the edges, and so to normal numbers too.
+
+pub struct Components {
+    pub pca: Pca,
+    /// The variances that tables of independent normal numbers would have, and how many components
+    /// from the first on are above their 95% quantile.
+    pub noise: Parallel,
+}
+
+/// `Error::Domain` for fewer than two rows, or a table without variation.
+pub fn components(x: &Matrix, seed: u64) -> Result<Components, Error>
+    uses alloc;
+
+/// Groups by k-means of the scaled columns.
+pub struct Groups {
+    /// The mean silhouette for 2, 3 and more groups. NaN where there is none.
+    pub silhouettes: Vec<f64>,
+    /// The number of groups with the largest, the first of equal ones.
+    pub count: usize,
+    /// The rows that the groups were made from. The others belong to the nearest centre.
+    pub drawn: Vec<usize>,
+    /// The group of each row. The largest group is 0, and equal ones are in the order of their centres.
+    pub labels: Vec<usize>,
+    pub sizes: Vec<usize>,
+    /// For each group a row with the median of each column, in its own units.
+    pub medians: Matrix,
+    /// The share of the variance of each column that lies between the groups.
+    pub between: Vec<f64>,
+}
+
+pub struct Clumps {
+    /// The dips of the first components, at most three, and their probabilities for uniform numbers.
+    pub dips: Vec<Dip>,
+    pub chances: Vec<f64>,
+    /// The least of these times their number, at most 1: the probability that any of them is so small.
+    pub chance: f64,
+    /// The statistic of Hopkins for a tenth of the rows, at most 100.
+    pub hopkins: Option<Hopkins>,
+    /// The gap statistic for up to `most` groups of `gap_rows` rows, or nothing when it is not defined.
+    pub gaps: Vec<Gap>,
+    /// The groups if the probability is at most 0.05, and nothing otherwise.
+    pub groups: Vec<Groups>,
+}
+
+/// How the groups are looked for.
+#[derive(Copy)]
+pub struct Search {
+    /// The most groups, and the most rows that they are made from.
+    pub most: usize,
+    pub rows: usize,
+    /// The most rows, the reference sets and the runs of k-means for the gap statistic.
+    pub gap_rows: usize,
+    pub gap_sets: usize,
+    pub gap_runs: usize,
+    /// The samples of uniform numbers for a probability.
+    pub samples: usize,
+    pub level: f64,
+}
+
+/// Up to 8 groups from 1,000 rows, the gap statistic from 500 rows with 20 sets and 3 runs, 1999 samples and the level 0.05.
+pub fn search() -> Search;
+
+/// Which of the three checks speak for groups: the dip test, Hopkins with a probability of at most `level`,
+/// and a gap statistic with more than one group.
+#[derive(Copy)]
+pub struct Voices {
+    pub dip: bool,
+    pub hopkins: bool,
+    pub gap: bool,
+}
+
+pub fn voices(c: &Clumps, level: f64) -> Voices;
+
+/// Whether the rows of `x` have groups, and which. The scores for the dips have rounding undone
+/// (`ml_explore_cloud::shaken`).
+pub fn clumps(x: &Matrix, o: Search, seed: u64) -> Result<Clumps, Error>
+    uses alloc;

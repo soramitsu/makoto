@@ -23,6 +23,10 @@ source=${MAKOTO_PAIR_SOURCES:-$(build pair_sources)}
 writer=${MAKOTO_WRITE_SOURCES:-$(build write_sources)}
 entry=${MAKOTO_ENTRY_SOURCES:-$(build entry_sources)}
 cases=${MAKOTO_PE_CASES:-$(build pe_cases)}
+# The command host below runs these same executables.
+export MAKOTO_REFINEMENT="$bin" MAKOTO_PAIR_CHECKS="$pair"
+export MAKOTO_PE_READER="${MAKOTO_PE_READER:-$(build pe_reader)}"
+export MAKOTO_BUILD_IDENTITY="${MAKOTO_BUILD_IDENTITY:-$(build build_identity)}"
 cd "$tmp"
 refuse() {
     rc=0
@@ -106,28 +110,53 @@ done
 for flags in '' '--run-id 123' '--unsigned --attempt 2'; do
     rc=0
     # shellcheck disable=SC2086
-    "${PYTHON:-python3}" -B "$win/refine.py" aarch64 --kamotsu compiler --inputs missing \
+    sh "$win/refine.sh" aarch64 --kamotsu compiler --inputs missing \
         --output results $flags >partial 2>error || rc=$?
     test "$rc" = 2
     grep -Fq -- '--run-id, --attempt and --commit' error
 done
-cat >runner <<'EOF'
+# Core comes from the compiler, which refuses a package without its proofs.
+cat >exporter <<'EOF'
 #!/bin/sh
 set -eu
 test "$#" = 2
+test "$1" = emit-core
+test "$PATH" = ''
+test "$KAMOTSU_EVIDENCE_CACHE" = off
+test "${2##*/}" != "${unproved:-}" || { echo 'unproved package' >&2; exit 6; }
+echo "${2##*/}"
+EOF
+cat >runner <<'EOF'
+#!/bin/sh
+set -eu
+test "$#" = 3
 test "$1" = --suite
 test "$2" = "$expected"
 test "$PATH" = ''
 test "$KAMOTSU_EVIDENCE_CACHE" = off
+for name in transfer search divrem mask codec fill ledger octet workspace pair; do
+    read -r line <"$3/$name.json"
+    test "$line" = "$name"
+done
 echo 'wrong unread suffix' >&2
 exit 7
 EOF
-chmod +x runner
+chmod +x exporter runner
 expected=$(pwd -P)/report
 export expected
-refuse "${PYTHON:-python3}" -B "$win/refine.py" pair-sweep x86_64 image --report report --core-runner runner
+sweep() {
+    refuse sh "$win/refine.sh" pair-sweep x86_64 image --report report --core-runner runner "$@"
+}
+sweep --makotoc ./exporter
 grep -Fxq 'wrong unread suffix' error
 grep -Fq 'exit status 7' error
+export unproved=ledger
+sweep --makotoc ./exporter
+grep -Fxq 'unproved package' error
+grep -Fq 'exit status 6' error
+sweep --makotoc ./missing
+grep -Fq 'missing ./missing, see --makotoc' error
+unset unproved
 
 jq -n --rawfile prelude prelude '{task:"coverage",prelude:$prelude,controls:{
   pair:"pair_normal",pair_first_read:"pair_first_read_fatal",pair_second_read:"pair_second_read_fatal",

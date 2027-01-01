@@ -1,34 +1,11 @@
-"""ctypes utilities for the separate probes, boosted, tree-budget and ordered studies."""
+"""ctypes utilities for the separate boosted, tree-budget and ordered studies."""
 
 import ctypes as c
-from pathlib import Path
 from random import Random
 from statistics import median
-import subprocess
-import sys
 from time import perf_counter_ns
 
-HERE = Path(__file__).resolve().parent
-FUNCTIONS = [("exposure", "band", 0), ("contrast", "distance", 0),
-             ("meter", "score", 0), ("calibration", "corrected", 1)]
-U8, U16 = c.c_uint8, c.c_uint16
-
-
-def compile_library(makotoc, package):
-    source = subprocess.check_output([makotoc, "emit-c", "--library", "--release", package])
-    darwin = sys.platform == "darwin"
-    lib = package.parent / ("photometry.dylib" if darwin else "photometry.so")
-    subprocess.run(
-        ["clang", "-std=c11", "-O3", "-fPIC", "-dynamiclib" if darwin else "-shared",
-         "-x", "c", "-", "-o", lib],
-        input=source + b"\n" + (HERE / "bench.c").read_bytes(), check=True,
-    )
-    return c.CDLL(str(lib))
-
-
-def calibrated(x):
-    offset = [10, 11, 10, 9, 9, 10, 11, 10]
-    return 2 * x + offset[x // 32]
+U8 = c.c_uint8
 
 
 def timed(title, count, functions, inputs, expected, trials):

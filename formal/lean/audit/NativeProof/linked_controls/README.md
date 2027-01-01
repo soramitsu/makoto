@@ -21,7 +21,7 @@ sharing a digest with another ID and overlapping selections.
 
 The full driver also compares storage and cleanup traces, runs the C
 harness and submits the checked source and observation modules to Lean
-and leanchecker. `--release` builds optimized Rust observers.
+and leanchecker. `--release` has no effect.
 `--sanitize` selects ASan and UBSan for the C checks. Only a completed
 `--lean` run can export the history. The independent
 [direct C check](../direct_controls/README.md) rebuilds the source

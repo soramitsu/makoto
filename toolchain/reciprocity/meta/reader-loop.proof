@@ -1,0 +1,94 @@
+; Application parsing starts with a head and succeeds only after at
+; least one argument. Every recursive call passes on the full vector,
+; its length and the active count, even when a binder has just popped.
+(type NeLoop (-> BiI BiI MsWord RwAddr BiI BiI MsState BiI MsWord RwAddr BiI BiI MsState Prop))
+(def NeEnd (-> ByteStream BiI NeLoop Prop)
+  (fn s ByteStream z BiI P NeLoop
+    (Pi n BiI k BiI h MsWord F RwAddr len BiI u BiI S MsState j BiI
+      (-> (BlAccept s z k BlClose j) (BiNe n BiZ) (P n k h F len u S j h F len u S)))))
+(def NeLoopStep (-> ByteStream BiI PaNode NeTree BiI NeLoop Prop)
+  (fn s ByteStream z BiI node PaNode R NeTree d BiI P NeLoop
+    (Pi n BiI k BiI h MsWord F RwAddr len BiI u BiI S MsState a BiI b BiI x MsWord
+        H RwAddr mid BiI v BiI T MsState y MsWord U MsState j BiI f MsWord
+        G RwAddr after BiI w BiI V MsState
+      (-> (BlReject s z k BlClose a) (BiLt n BpCap)
+          (R (PtChild d) BiZ a b F len u S x H mid v T)
+          (PrApplyNode node PaApp h x T y U)
+          (P (BiS n) b y H mid v U j f G after w V)
+          (P n k h F len u S j f G after w V)))))
+(def NeArgs (-> ByteStream BiI PaNode NeTree BiI NeLoop)
+  (fn s ByteStream z BiI node PaNode R NeTree d BiI
+      n BiI k BiI h MsWord F RwAddr len BiI u BiI S MsState
+      j BiI f MsWord G RwAddr after BiI w BiI V MsState
+    (Pi P NeLoop (-> (NeEnd s z P) (NeLoopStep s z node R d P)
+        (P n k h F len u S j f G after w V)))))
+(def NeApply (-> ByteStream BiI PaNode NeTree Prop)
+  (fn s ByteStream z BiI node PaNode R NeTree
+    (Pi d BiI i BiI k BiI f BiI l BiI a BiI b BiI j BiI
+        F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+        y MsWord G RwAddr after BiI w BiI U MsState
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen f) (BlSkip s z f l) (BiLt l z)
+          (PsHead s z PkKey l a) (R (PtChild d) BiZ a b F len u S x H mid v T)
+          (NeArgs s z node R d BiZ b x H mid v T j y G after w U)
+          (R d BiZ i j F len u S y G after w U)))))
+
+; The induction predicate reconstructs the table consumed by PtArgs.
+; The output table of each argument becomes the input to the rest.
+(def NeSpine (-> ByteStream BiI PaNode PtTree BiI BiI BiI MsWord BiI MsState
+        BiI MsWord BiI MsState NeFact)
+  (fn s ByteStream z BiI node PaNode R PtTree d BiI n BiI k BiI h MsWord u BiI S MsState
+      j BiI f MsWord w BiI V MsState A PlTable C PlTable
+    (PtArgs s z node R d n k h A u S j f C w V)))
+(def NeCarry (-> NvPut NpAdd NrTest ByteStream BiI BiI PaNode PtTree BiI NeLoop)
+  (fn op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree d BiI
+      n BiI k BiI h MsWord F RwAddr len BiI u BiI S MsState
+      j BiI f MsWord G RwAddr after BiI w BiI V MsState
+    (NePass op put test s g F len u G after w (NeSpine s z node R d n k h u S j f w V))))
+
+(thm NeDone
+  (Pi op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree d BiI
+    (NeEnd s z (NeCarry op put test s g z node R d)))
+  (fn op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree d BiI
+      n BiI k BiI h MsWord F RwAddr len BiI u BiI S MsState j BiI
+      close (BlAccept s z k BlClose j) nonzero (BiNe n BiZ)
+    (NeStay op put test s g F len u (NeSpine s z node R d n k h u S j h u S)
+      (fn A PlTable P PtLoop end (PtEnd s z P) step (PtLoopStep s z node R d P)
+        (end n k h A u S j close nonzero)))))
+(thm NeArgument
+  (Pi op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree d BiI
+    (NeLoopStep s z node (NeLift op put test s g R) d (NeCarry op put test s g z node R d)))
+  (fn op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree d BiI
+      n BiI k BiI h MsWord F RwAddr len BiI u BiI S MsState a BiI b BiI x MsWord
+      H RwAddr mid BiI v BiI T MsState y MsWord U MsState j BiI f MsWord
+      G RwAddr after BiI w BiI V MsState
+      miss (BlReject s z k BlClose a) cap (BiLt n BpCap)
+      arg (NeLift op put test s g R (PtChild d) BiZ a b F len u S x H mid v T)
+      apply (PrApplyNode node PaApp h x T y U)
+      rest (NeCarry op put test s g z node R d (BiS n) b y H mid v U j f G after w V)
+    (let Q (NeSpine s z node R d)
+      (NeChain op put test s g F len u H mid v G after w
+        (NeResult R (PtChild d) BiZ a b u S x v T)
+        (Q (BiS n) b y v U j f w V) (Q n k h u S j f w V) arg rest
+        (fn A PlTable B PlTable C PlTable got (R (PtChild d) BiZ a b A u S x B v T)
+            tail (Q (BiS n) b y v U j f w V B C)
+            P PtLoop end (PtEnd s z P) step (PtLoopStep s z node R d P)
+          (step n k h A u S a b x B v T y U j f C w V miss cap got apply (tail P end step)))))))
+(thm NeApplication
+  (Pi op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree
+    (-> (PtApply s z node R) (NeApply s z node (NeLift op put test s g R))))
+  (fn op NvPut put NpAdd test NrTest s ByteStream g BiI z BiI node PaNode R PtTree
+      rule (PtApply s z node R)
+      d BiI i BiI k BiI f BiI l BiI a BiI b BiI j BiI
+      F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+      y MsWord G RwAddr after BiI w BiI U MsState
+      entry (PsEntry s z d i k) open (BlAccept s z k BlOpen f) skip (BlSkip s z f l)
+      lt (BiLt l z) head (PsHead s z PkKey l a)
+      term (NeLift op put test s g R (PtChild d) BiZ a b F len u S x H mid v T)
+      args (NeArgs s z node (NeLift op put test s g R) d BiZ b x H mid v T j y G after w U)
+    (NeChain op put test s g F len u H mid v G after w
+      (NeResult R (PtChild d) BiZ a b u S x v T)
+      (NeSpine s z node R d BiZ b x v T j y w U) (NeResult R d BiZ i j u S y w U) term
+      (args (NeCarry op put test s g z node R d)
+        (NeDone op put test s g z node R d) (NeArgument op put test s g z node R d))
+      (fn A PlTable B PlTable C PlTable
+        (rule d i k f l a b j A u S x B v T y C w U entry open skip lt head)))))

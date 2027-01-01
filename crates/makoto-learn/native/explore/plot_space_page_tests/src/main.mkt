@@ -1,0 +1,379 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_geometry;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_markup;
+mod ml_paint;
+mod ml_path;
+mod ml_plot;
+mod ml_plot_add;
+mod ml_plot_look;
+mod ml_plot_plan;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_scene;
+mod ml_shapes;
+mod ml_space_look;
+mod ml_space_seat;
+mod ml_space_text;
+mod ml_svg;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, uniform_between};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_geometry::{Point, Turn, point, turn};
+use ml_label::Label;
+use ml_markup::markup;
+use ml_paint::{fill, hex};
+use ml_path::Path;
+use ml_plot::Figure;
+use ml_plot_plan::{Role, Written, quad};
+use ml_plot_theme::{Theme, column, face};
+use ml_random::{Rng, seeded};
+use ml_space_look::{colours, draw_dots};
+use ml_label_fonts::Loaded;
+use ml_space_seat::{furnish, page_area, seated, started};
+use ml_space_text::{centred, readable, support, unit_of, write_beyond, write_past};
+use ml_vec::push;
+
+/// Place labels, and write what `verify.py` compares into the folder that argument 1 names. Without a folder, print
+/// a few small results, for the comparison of the interpreter with native code.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let folder = argument(1);
+    let done = match folder {
+        Ok(f) => all(&f),
+        Err(_) => few(),
+    };
+    if let Err(e) = done {
+        print_str("error ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    let l = readable(unit_of(-3.0, 4.0));
+    r.expect("a line to the upper left is read downward", l.cos == 0.6 && l.sin == -0.8);
+    let u = readable(unit_of(0.0, -2.0));
+    r.expect("an upright line is read upward", u.cos == 0.0 && u.sin == 1.0);
+    let z = unit_of(0.0, 0.0);
+    r.expect("no direction has length 0", z.x == 0.0 && z.y == 0.0);
+    r.finish()
+}
+
+fn bits(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+fn write_quad(b: &mut Buffer, w: &Written)
+    uses alloc
+{
+    let q = quad(&w.label, w.spot);
+    bits(&mut b, q.corner.x);
+    bits(&mut b, q.corner.y);
+    bits(&mut b, q.width);
+    bits(&mut b, q.height);
+    bits(&mut b, q.turn.cos);
+    bits(&mut b, q.turn.sin);
+}
+
+/// A label with one of six texts in a random size.
+fn label(r: &mut Rng) -> Result<Label, Error>
+    uses alloc
+{
+    let size = uniform_between(&mut r, 5.0, 12.0);
+    let t = column();
+    let f = face(&t);
+    let n = uniform_between(&mut r, 0.0, 6.0);
+    if n < 1.0 {
+        return markup(f, size, "7");
+    }
+    if n < 2.0 {
+        return markup(f, size, "-0.0025");
+    }
+    if n < 3.0 {
+        return markup(f, size, "x^2 / y_{max}");
+    }
+    if n < 4.0 {
+        return markup(f, size, "A long name (km)");
+    }
+    if n < 5.0 { markup(f, size, "10^{-4}") } else { markup(f, size, "Angle") }
+}
+
+fn direction(r: &mut Rng) -> Turn {
+    let degrees = uniform_between(&mut r, -180.0, 180.0);
+    turn(degrees)
+}
+
+/// `single AT DIRECTION SUPPORT ASCENT DESCENT WIDTH QUAD`: one label about a point, and how far it reaches.
+fn singles(b: &mut Buffer, n: usize, seed: u64, wide: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    for i in 0..n {
+        let l = label(&mut r)?;
+        let x = uniform_between(&mut r, 0.0, wide);
+        let y = uniform_between(&mut r, 0.0, wide);
+        let own = direction(&mut r);
+        let toward = direction(&mut r);
+        let spot = centred(&l, point(x, y), own);
+        let far = support(quad(&l, spot), point(toward.cos, toward.sin));
+        b.text("single ");
+        bits(&mut b, x);
+        bits(&mut b, y);
+        bits(&mut b, toward.cos);
+        bits(&mut b, toward.sin);
+        bits(&mut b, far);
+        bits(&mut b, l.ascent);
+        bits(&mut b, l.descent);
+        bits(&mut b, l.width);
+        let own_text = Written { role: Role::Note, label: l, spot: spot };
+        write_quad(&mut b, &own_text);
+        b.byte(10);
+    }
+    Ok(())
+}
+
+/// Labels beside each other. `beyond FROM N GAP D DONE QUAD` for one that may be left out, with its place if it was, and
+/// `past FROM N FAR D QUAD` for one that moves away.
+fn crowd(b: &mut Buffer, seed: u64, n: usize, wide: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let mut texts: Vec<Written> = vec_new();
+    b.text("crowd\n");
+    for i in 0..n {
+        let l = label(&mut r)?;
+        let x = uniform_between(&mut r, 0.0, wide);
+        let y = uniform_between(&mut r, 0.0, wide);
+        let from = point(x, y);
+        let toward = direction(&mut r);
+        let out = point(toward.cos, toward.sin);
+        let gap = uniform_between(&mut r, 0.0, 6.0);
+        let d = uniform_between(&mut r, 0.0, 3.0);
+        let stays = chance(&mut r, 0.6);
+        if stays {
+            b.text("beyond ");
+        } else {
+            b.text("past ");
+        }
+        bits(&mut b, x);
+        bits(&mut b, y);
+        bits(&mut b, out.x);
+        bits(&mut b, out.y);
+        bits(&mut b, gap);
+        bits(&mut b, d);
+        if stays {
+            let done = write_beyond(&mut texts, Role::Note, &l, from, out, gap, d)?;
+            b.uint(if done { 1 } else { 0 });
+            b.byte(32);
+            bits(&mut b, l.width);
+            bits(&mut b, l.ascent + l.descent);
+        } else {
+            let own = direction(&mut r);
+            bits(&mut b, own.cos);
+            bits(&mut b, own.sin);
+            write_past(&mut texts, Role::Note, l, from, out, own, gap, d)?;
+        }
+        let last = texts.len();
+        if last > 0 {
+            write_quad(&mut b, &texts[last - 1]);
+        }
+        b.byte(10);
+    }
+    Ok(())
+}
+
+fn sized(width: f64, height: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = height;
+    t
+}
+
+/// The title, the colour bar and the legend around a filled ellipse, whose place depends on `n`: `seat WIDTH HEIGHT ROOM ELLIPSE
+/// DONE`, and one line for each text.
+fn seat(b: &mut Buffer, folder: Option<Vec<u8>>, n: usize, width: f64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let height = 0.75 * width;
+    let mut f = Figure::new(sized(width, height));
+    let x = [1.0, 2.0, 3.0];
+    if n % 2 == 1 {
+        f.title("A title that may need two lines in a narrow figure");
+    }
+    let series = n / 2 % 3;
+    for i in 0..series {
+        if i == 0 {
+            f.series("First series");
+        } else {
+            f.series("Second");
+        }
+        f.scatter(&x, &x);
+    }
+    if n / 6 % 2 == 1 {
+        f.series("");
+        f.scatter(&x, &x);
+        f.values(&x);
+        f.bar_label("Values (km)");
+    }
+    let v = colours(&f);
+    let mut s = started(&f);
+    let before = s.count();
+    let corner = n / 12 % 2 == 0;
+    let none: Vec<Loaded> = vec_new();
+    let mut p = seated(&none, &f, page_area(&f.theme), v.range, v.mark, corner)?;
+    let half = point((p.room.right - p.room.left) / 2.0, (p.room.top - p.room.bottom) / 2.0);
+    let mut path = Path::new();
+    let share = if n / 24 % 2 == 0 { 0.8 } else { 1.0 };
+    ml_shapes::ellipse(
+        &mut path,
+        p.room.left + half.x,
+        p.room.bottom + half.y,
+        share * half.x,
+        share * half.y,
+    );
+    s.draw(&path, fill(hex(0xCCCCCC)));
+    let done = furnish(&none, &mut s, &f, &mut p, before)?;
+    b.text("seat ");
+    b.uint(n as u64);
+    b.byte(32);
+    b.uint(if done { 1 } else { 0 });
+    b.byte(32);
+    bits(&mut b, width);
+    bits(&mut b, height);
+    bits(&mut b, p.room.left);
+    bits(&mut b, p.room.bottom);
+    bits(&mut b, p.room.right);
+    bits(&mut b, p.room.top);
+    bits(&mut b, share);
+    b.byte(10);
+    for i in 0..p.cell.texts.len() {
+        b.text("text ");
+        write_quad(&mut b, &p.cell.texts[i]);
+        b.byte(10);
+    }
+    if let Some(name) = folder {
+        let o = ml_svg::options();
+        let d = ml_svg::write(&s, &o)?;
+        let mut at = Buffer::new();
+        at.text(&name);
+        at.text("/seat");
+        at.uint(n as u64);
+        at.text(".svg");
+        let to = at.finish()?;
+        write_file(&to, &d.bytes)?;
+    }
+    Ok(())
+}
+
+/// Marks at points, some of which are missing: a file, and `dots N LEFT_OUT` with a line for each point.
+fn dots(b: &mut Buffer, folder: &[u8], n: usize, wide: f64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut r = seeded(100 +% n as u64);
+    let mut f = Figure::new(sized(wide, wide));
+    let mut at: Vec<Point> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    let mut values: Vec<f64> = vec_new();
+    for i in 0..60u32 {
+        let lost = chance(&mut r, 0.1);
+        let x = uniform_between(&mut r, 0.0, wide);
+        let y = uniform_between(&mut r, 0.0, wide);
+        push(&mut at, point(if lost { 0.0 / 0.0 } else { x }, y))?;
+        let size = uniform_between(&mut r, -1.0, 9.0);
+        push(&mut sizes, size)?;
+        let none = chance(&mut r, 0.1);
+        let v = uniform_between(&mut r, 0.0, 1.0);
+        push(&mut values, if none { 0.0 / 0.0 } else { v })?;
+    }
+    let same = sizes.len() == at.len() && values.len() == at.len();
+    let zero = ml_vec::filled(at.len(), 1.0)?;
+    f.scatter(&zero, &zero);
+    if n % 2 == 1 && same {
+        f.sizes(&sizes);
+    }
+    if n / 2 % 2 == 1 && same {
+        f.values(&values);
+    }
+    if n / 4 % 2 == 1 {
+        f.hollow();
+    }
+    let v = colours(&f);
+    let mut s = started(&f);
+    let left = draw_dots(&mut s, &f, 0, &at, v.range)?;
+    b.text("dots ");
+    b.uint(n as u64);
+    b.byte(32);
+    b.uint(left as u64);
+    b.byte(10);
+    for i in 0..at.len() {
+        b.text("dot ");
+        bits(&mut b, at[i].x);
+        bits(&mut b, at[i].y);
+        if i < sizes.len() && i < values.len() {
+            bits(&mut b, sizes[i]);
+            bits(&mut b, values[i]);
+        }
+        b.byte(10);
+    }
+    let o = ml_svg::options();
+    let d = ml_svg::write(&s, &o)?;
+    let mut path = Buffer::new();
+    path.text(&folder);
+    path.text("/dots");
+    path.uint(n as u64);
+    path.text(".svg");
+    let to = path.finish()?;
+    write_file(&to, &d.bytes)?;
+    Ok(())
+}
+
+fn all(folder: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    singles(&mut b, 2000, 1, 200.0)?;
+    for i in 0..200usize {
+        crowd(&mut b, 1000 + i as u64, 20, 150.0)?;
+    }
+    for i in 0..48usize {
+        let name = ml_vec::copied(&folder)?;
+        seat(&mut b, Some(name), i, 252.0)?;
+        let again = ml_vec::copied(&folder)?;
+        seat(&mut b, Some(again), 48 + i, 180.0)?;
+    }
+    for i in 0..8usize {
+        dots(&mut b, &folder, i, 200.0)?;
+    }
+    let mut at = Buffer::new();
+    at.text(&folder);
+    at.text("/places.txt");
+    let to = at.finish()?;
+    let text = b.finish()?;
+    write_file(&to, &text)?;
+    Ok(())
+}
+
+fn few() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    singles(&mut b, 5, 9, 200.0)?;
+    crowd(&mut b, 10, 10, 60.0)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

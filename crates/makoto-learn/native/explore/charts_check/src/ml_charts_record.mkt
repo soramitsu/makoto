@@ -1,0 +1,328 @@
+use ml_charts_extents::extents;
+use ml_charts_rules::{Faults, faults, total};
+use ml_files::write_file;
+use ml_geometry::Rect;
+use ml_plot::Axis;
+use ml_plot_model::{Kind, Mark};
+use ml_plot_plan::{Role, Written, quad};
+use ml_scene::Loss;
+
+fn number(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.hex(f64_to_bits(x), 16);
+}
+
+fn whole(b: &mut Buffer, n: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.byte(32);
+    b.uint(n as u64);
+}
+
+fn sides(b: &mut Buffer, r: Rect)
+    uses alloc
+{
+    number(&mut b, r.left);
+    number(&mut b, r.bottom);
+    number(&mut b, r.right);
+    number(&mut b, r.top);
+    b.byte(10);
+}
+
+fn role_code(r: Role) -> usize {
+    match r {
+        Role::Below => 0,
+        Role::Beside => 1,
+        Role::Bar => 2,
+        Role::NameBelow => 3,
+        Role::NameBeside => 4,
+        Role::NameBar => 5,
+        Role::Power => 6,
+        Role::Title => 7,
+        Role::Letter => 8,
+        Role::Heading => 9,
+        Role::Key => 10,
+        Role::Note => 11,
+    }
+}
+
+fn texts_of(b: &mut Buffer, cell: usize, texts: &[Written])
+    uses alloc
+{
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        b.text("text");
+        whole(&mut b, cell);
+        whole(&mut b, role_code(texts[i].role));
+        number(&mut b, q.corner.x);
+        number(&mut b, q.corner.y);
+        number(&mut b, q.width);
+        number(&mut b, q.height);
+        number(&mut b, q.turn.cos);
+        number(&mut b, q.turn.sin);
+        b.byte(32);
+        hex_of(&mut b, &texts[i].label.text);
+        b.byte(10);
+    }
+}
+
+/// Append bytes in hexadecimal, and `-` for none.
+fn hex_of(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    if s.len() == 0 {
+        b.byte(45);
+    }
+    for i in 0..s.len() {
+        b.hex(s[i] as u64, 2);
+    }
+}
+
+pub fn record_layout(b: &mut Buffer, d: &Drawn, n: usize, f: &Figure) -> Result<(), Error> {
+    b.text("figure");
+    whole(&mut b, n);
+    number(&mut b, f.theme.width);
+    number(&mut b, f.theme.height);
+    b.byte(10);
+    texts_of(&mut b, 9999, &d.heading);
+    for i in 0..d.cells.len() {
+        texts_of(&mut b, i, &d.cells[i].texts);
+        b.text("plot");
+        whole(&mut b, i);
+        sides(&mut b, d.cells[i].plot);
+        if let Some(r) = d.cells[i].bar {
+            b.text("bar");
+            whole(&mut b, i);
+            sides(&mut b, r);
+        }
+        if let Some(r) = d.cells[i].key {
+            b.text("key");
+            whole(&mut b, i);
+            sides(&mut b, r);
+        }
+    }
+    let items = extents(&d.scene)?;
+    for i in 0..items.len() {
+        b.text("item");
+        whole(&mut b, i);
+        sides(&mut b, items[i]);
+    }
+    Ok(())
+}
+
+fn kind_name(b: &mut Buffer, k: Kind)
+    uses alloc
+{
+    match k {
+        Kind::Line => b.text("line"),
+        Kind::Steps => b.text("steps"),
+        Kind::Scatter => b.text("scatter"),
+        Kind::Stems => b.text("stems"),
+        Kind::Area => b.text("area"),
+        Kind::Band => b.text("band"),
+        Kind::Errors => b.text("errors"),
+        Kind::ErrorsAcross => b.text("across"),
+        Kind::Bars => b.text("bars"),
+        Kind::Histogram => b.text("histogram"),
+        Kind::Boxes => b.text("boxes"),
+        Kind::Violin => b.text("violin"),
+        Kind::Strip => b.text("strip"),
+        Kind::Swarm => b.text("swarm"),
+        Kind::Rug => b.text("rug"),
+        Kind::Segments => b.text("segments"),
+        Kind::Polygon => b.text("polygon"),
+        Kind::Heat => b.text("heat"),
+        Kind::Hexagons => b.text("hexagons"),
+        Kind::Level => b.text("level"),
+        Kind::Upright => b.text("upright"),
+        Kind::Slope => b.text("slope"),
+        Kind::LevelSpan => b.text("levelspan"),
+        Kind::UprightSpan => b.text("uprightspan"),
+        Kind::Note => b.text("note"),
+        _ => b.text("other"),
+    }
+}
+
+fn column(b: &mut Buffer, name: u8, xs: &[f64])
+    uses alloc
+{
+    if xs.len() > 0 {
+        b.byte(name);
+        for i in 0..xs.len() {
+            number(&mut b, xs[i]);
+        }
+        b.byte(10);
+    }
+}
+
+fn mark_data(b: &mut Buffer, m: &Mark, names: usize)
+    uses alloc
+{
+    b.text("mark ");
+    kind_name(&mut b, m.kind);
+    whole(&mut b, m.panel);
+    whole(&mut b, if m.series < names { m.series } else { 9999 });
+    number(&mut b, m.at);
+    b.byte(32);
+    hex_of(&mut b, &m.text);
+    b.byte(10);
+    column(&mut b, 120, &m.x);
+    column(&mut b, 121, &m.y);
+    column(&mut b, 117, &m.u);
+    column(&mut b, 118, &m.v);
+    column(&mut b, 122, &m.z);
+}
+
+fn named(b: &mut Buffer, panel: usize, what: &[u8], text: &[u8])
+    uses alloc
+{
+    if text.len() > 0 {
+        b.text(&what);
+        whole(&mut b, panel);
+        b.byte(32);
+        hex_of(&mut b, &text);
+        b.byte(10);
+    }
+}
+
+fn axis_data(b: &mut Buffer, panel: usize, a: &Axis, y: bool)
+    uses alloc
+{
+    if y {
+        named(&mut b, panel, "ylabel", &a.label);
+    } else {
+        named(&mut b, panel, "xlabel", &a.label);
+    }
+    for i in 0..a.names.len() {
+        if y {
+            named(&mut b, panel, "yname", &a.names[i]);
+        } else {
+            named(&mut b, panel, "xname", &a.names[i]);
+        }
+    }
+}
+
+pub fn record_data(b: &mut Buffer, f: &Figure, n: usize) {
+    b.text("figure");
+    whole(&mut b, n);
+    b.byte(10);
+    named(&mut b, 9999, "about", &f.about);
+    named(&mut b, 9999, "heading", &f.heading);
+    for i in 0..f.series.len() {
+        named(&mut b, i, "series", &f.series[i].name);
+    }
+    for i in 0..f.panels.len() {
+        named(&mut b, i, "title", &f.panels[i].title);
+        axis_data(&mut b, i, &f.panels[i].x, false);
+        axis_data(&mut b, i, &f.panels[i].y, true);
+    }
+    for i in 0..f.marks.len() {
+        mark_data(&mut b, &f.marks[i], f.series.len());
+    }
+}
+
+pub fn record_numbers(b: &mut Buffer, name: &[u8], xs: &[f64]) {
+    b.text("input ");
+    b.text(&name);
+    for i in 0..xs.len() {
+        number(&mut b, xs[i]);
+    }
+    b.byte(10);
+}
+
+pub fn record_codes(b: &mut Buffer, name: &[u8], xs: &[usize]) {
+    b.text("codes ");
+    b.text(&name);
+    let start = b.data.len();
+    for i in 0..xs.len()
+        invariant b.data.len() >= start
+    {
+        whole(&mut b, xs[i]);
+    }
+    b.byte(10);
+}
+
+fn path_of(folder: &[u8], n: usize, end: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.padded(n as u64, 2);
+    b.text(&end);
+    b.finish()
+}
+
+fn losses(n: usize, svg: &[Loss], pdf: &[Loss], eps: &[Loss])
+    uses io
+{
+    if svg.len() +% pdf.len() +% eps.len() > 0 {
+        print_str("figure ");
+        print_uint(n as u64);
+        print_str(" loses items in SVG, PDF, EPS: ");
+        print_uint(svg.len() as u64);
+        print_str(", ");
+        print_uint(pdf.len() as u64);
+        print_str(", ");
+        print_uint(eps.len() as u64);
+        println();
+    }
+}
+
+fn say_faults(n: usize, f: Faults)
+    uses io
+{
+    if total(f) > 0 {
+        print_str("figure ");
+        print_uint(n as u64);
+        print_str(" beyond the page, texts on texts, texts on plots, plots on plots: ");
+        print_uint(f.beyond as u64);
+        print_str(", ");
+        print_uint(f.clashes as u64);
+        print_str(", ");
+        print_uint(f.astray as u64);
+        print_str(", ");
+        print_uint(f.stacked as u64);
+        println();
+    }
+}
+
+pub fn save_figure(
+    folder: &[u8],
+    n: usize,
+    f: &Figure,
+    layout: &mut Buffer,
+    data: &mut Buffer,
+) -> Result<usize, Error> {
+    let d = f.drawn()?;
+    record_layout(&mut layout, &d, n, &f)?;
+    record_data(&mut data, &f, n);
+    let vector = ml_svg::options();
+    let a = ml_svg::write(&d.scene, &vector)?;
+    let name = path_of(&folder, n, ".svg")?;
+    write_file(&name, &a.bytes)?;
+    let print = ml_pdf::options();
+    let p = ml_pdf::write(&d.scene, &print)?;
+    let other = path_of(&folder, n, ".pdf")?;
+    write_file(&other, &p.bytes)?;
+    let plain = ml_eps::options();
+    let c = ml_eps::write(&d.scene, &plain)?;
+    let third = path_of(&folder, n, ".eps")?;
+    write_file(&third, &c.bytes)?;
+    losses(n, &a.lost, &p.lost, &c.lost);
+    let bad = faults(&d, f.theme.width, f.theme.height)?;
+    say_faults(n, bad);
+    Ok(total(bad))
+}
+
+pub fn save_text(folder: &[u8], name: &[u8], text: &[u8]) -> Result<usize, Error> {
+    let mut p = Buffer::new();
+    p.text(&folder);
+    p.byte(47);
+    p.text(&name);
+    let path = p.finish()?;
+    write_file(&path, &text)
+}

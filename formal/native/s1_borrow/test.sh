@@ -40,7 +40,7 @@ cat events events >duplicated
 reject release duplicated
 printf '%s' '{"errors":[["K0402","changed proof"]],"goal":"obligation"}' >expected
 echo '{"kind":"diagnostic","severity":"error","code":"K0402","message":"changed proof"}' >events
-[[ $("$bin" diagnostics expected events) == obligation ]]
+[[ $("$bin" diagnostics expected events) == obligation ]] || exit 1
 sed 's/K0402/K9999/' events >wrong
 reject diagnostics expected wrong
 echo '{"kind":"verify","outcome":"accepted"}' >>events
@@ -71,7 +71,7 @@ jq -ncS '[range(6) | {base:"b",rows:[range(16) | {cert:{weights:[[1]]},
     calls:[{weights:[1]}],matrices:[[[1]]],data:"00",goal:{hyps:[1]}}]}]' |
     tr -d '\n' >cases
 "$bin" common job cases >hyps
-[[ $(cat hyps) == '[1]' ]]
+[[ $(cat hyps) == '[1]' ]] || exit 1
 "$bin" generate job cases >tags
 jq -e 'length==6 and .[5][0]==5 and (.[5][1]|length)==16' tags >/dev/null
 jq -e '.group==3 and (.rows|length)==16' job/3.runs >/dev/null
@@ -105,7 +105,7 @@ reject groups job stages
 
 "$bin" vm "$model/observations.json" >vm-entries
 "$bin" labels "$model/observations.json" >vm-labels
-[[ $(wc -l <vm-labels) == 6 ]]
+[[ $(wc -l <vm-labels) -eq 6 ]] || exit 1
 cut -d' ' -f2 vm-entries >actual
 cmp vm-labels actual
 jq 'del(.ofuda[0])' "$model/observations.json" >short
@@ -156,10 +156,10 @@ jq -cnSj '[range(3) as $i |
 printf '{"version":1}' >sample-job/expected-kernel
 cp flat sample-job/observed
 "$bin" samples sample-job sample "$model/observations.json" Flat >selectors
-[[ $(cat selectors) == '[["g","bounds"],["g","direct"],["g","direct"]]' ]]
-[[ $(cat sample-job/calls) == 3 && -e sample-job/0.packet && ! -e sample-job/1.packet ]]
-[[ $(cat sample-job/1.matrix) == '{"rows":[[2,-3]],"weights":[1]}' ]]
-[[ $(cat sample-job/2.expected) == '{"row":2}' ]]
+[[ $(cat selectors) == '[["g","bounds"],["g","direct"],["g","direct"]]' ]] || exit 1
+[[ $(cat sample-job/calls) == 3 && -e sample-job/0.packet && ! -e sample-job/1.packet ]] || exit 1
+[[ $(cat sample-job/1.matrix) == '{"rows":[[2,-3]],"weights":[1]}' ]] || exit 1
+[[ $(cat sample-job/2.expected) == '{"row":2}' ]] || exit 1
 for change in '.[0].kernel.version=2' '.[0].digest="wrong"' '.[1].dags[0].branches=[]' \
     '.[1].weights=[[2]]' '.[2].goal.binders[0][0]="y"' '.[2].calls=[]' 'del(.[2])'; do
     dst=$(mktemp -d "$tmp/trial.XXXXXXXX")
@@ -171,6 +171,6 @@ audit=$s1/loan_lengths.sh
 bash "$audit" --help >/dev/null
 for option in --summaries --export-sources=src --compiler=missing; do
     if bash "$audit" --bundle . --artifacts . --forward --report out "$option" >/dev/null 2>&1; then exit 1; fi
-    [[ ! -e out && ! -e src ]]
+    [[ ! -e out && ! -e src ]] || exit 1
 done
 echo 'Checked nested-loan events, gzip, shared reductions, proof inventories, report files and refusals.'

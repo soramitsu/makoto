@@ -1,0 +1,140 @@
+// Select qualified names from one validated Core image. Keep graph
+// numbering local to each requested root, including shared subgraphs.
+use std::byte_index::Key;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::json::field;
+use std::json_value::string;
+
+fn component(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() { if name[i] <= 32 || name[i] == 127 { return false; } }
+    true
+}
+
+fn names(d: &[u8], fns: &[usize], text: &mut Vec<u8>) -> Option<Vec<Key>> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    if !vec_try_reserve(&mut keys,fns.len()) { return None; }
+    for i in 0usize..fns.len() {
+        let id = field(&d,fns[i],b"name");
+        let owner = string(&d,field(&d,id,b"module"))?;
+        let name = string(&d,field(&d,id,b"name"))?;
+        if !component(&owner) || !component(&name) { return None; }
+        let start = text.len();
+        if !append(&mut text,&owner) || !append(&mut text,b"::") || !append(&mut text,&name) { return None; }
+        let key = Key { start: start, end: text.len(), value: i };
+        vec_push(&mut keys,key);
+    }
+    if !std::byte_index::sort_unique(&text,&mut keys) { return None; }
+    Some(keys)
+}
+
+// Resolve both names in this image. Function ordinals can change when the
+// package is compiled again, so the only value carried forward is the pin.
+pub fn pair(d: &[u8], g: &mut ids::Graph, teacher: &[u8], target: &[u8], expected: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let keys = names(&d,&g.functions.offsets,&mut text)?;
+    let left = std::byte_index::lookup(&text,&keys,&teacher)?;
+    let right = std::byte_index::lookup(&text,&keys,&target)?;
+    if left == right { return None; }
+    let target_offset = g.functions.offsets[right];
+    let a = field(&d,g.functions.offsets[left],b"name");
+    let b = field(&d,target_offset,b"name");
+    let owner = string(&d,field(&d,a,b"module"))?;
+    let other = string(&d,field(&d,b,b"module"))?;
+    if !std::bytes::equal(&owner,&other) { return None; }
+
+    let original = graph::model(&d,left,false,&mut g)?;
+    // The encounter table contains document offsets. Inspect the live
+    // prefix before projecting the target resets it. This also catches a
+    // call hidden behind another function or a never-taken branch.
+    for i in 0usize..g.functions.used {
+        if g.functions.order[i] == target_offset { return None; }
+    }
+    let hash = graph::digest(&original)?;
+    let pin = std::bytes::concat(b"sha256:",&hash)?;
+    if expected.len() > 0 && !std::bytes::equal(&pin,&expected) { return None; }
+    // Both roots must have a pure executable closure even on the first pass.
+    let candidate = graph::model(&d,right,false,&mut g)?;
+    if expected.len() == 0 { return std::bytes::concat(&pin,b"\n"); }
+    let current = graph::digest(&candidate)?;
+    let mut out = writer();
+    put(&mut out,b"\"teacher_model\":\"");
+    put(&mut out,&pin);
+    put(&mut out,b"\",\"candidate_model\":\"sha256:");
+    put(&mut out,&current);
+    put(&mut out,b"\"");
+    finish(out)
+}
+
+// As in the inspector, ignore names absent from this package, accept
+// CRLF, and report each match once in sorted order.
+fn select(text: &[u8], keys: &[Key]) -> Option<Vec<u8>> uses alloc, io {
+    let mut selected: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut selected,keys.len()) { return None; }
+    for i in 0usize..keys.len() { vec_push(&mut selected,0u8); }
+    let mut line = [0u8;4096];
+    let mut n = 0usize;
+    while true {
+        let mut end = false;
+        match read_byte() {
+            None => { end = true; },
+            Some(c) => {
+                if c != 10 {
+                    if n == line.len() { return None; }
+                    line[n] = c;
+                    n += 1;
+                    continue;
+                }
+            },
+        }
+        if n > 0 && line[n-1] == 13 { n -= 1; }
+        if !std::utf8::valid(&line[0..n]) { return None; }
+        match std::byte_index::lookup(&text,&keys,&line[0..n]) {
+            Some(i) => { selected[i] = 1; },
+            None => {},
+        }
+        if end { break; }
+        n = 0;
+    }
+    Some(selected)
+}
+
+fn save(dir: &[u8], hash: &[u8], model: &[u8]) -> Option<()> uses alloc,fs {
+    let file = std::bytes::concat(&hash,b".json")?;
+    let path = match std::path::join(&dir,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&model) {
+        Ok(_) => { return Some(()); },
+        Err(e) => { if e != -17 { return None; } },
+    }
+    // Identical definitions may occur under several names. Reuse a
+    // matching graph and never truncate an existing review artifact.
+    let prior = match std::file_snapshot::read(&path,model.len()) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    if std::byte_index::compare(&prior,&model) != 0 { return None; }
+    Some(())
+}
+
+pub fn review(d: &[u8], g: &mut ids::Graph, dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut text: Vec<u8> = vec_new();
+    let keys = names(&d,&g.functions.offsets,&mut text)?;
+    let selected = select(&text,&keys)?;
+    let mut out = writer();
+    for i in 0usize..keys.len() {
+        let id = keys[i].value;
+        if selected[id] == 0 { continue; }
+        let bytes = graph::model(&d,id,false,&mut g)?;
+        let hash = graph::digest(&bytes)?;
+        if dir.len() > 0 { save(&dir,&hash,&bytes)?; }
+        put(&mut out,&text[keys[i].start..keys[i].end]);
+        put(&mut out,b"\tsha256:");
+        put(&mut out,&hash);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}

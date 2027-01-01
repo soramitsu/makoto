@@ -1,0 +1,184 @@
+// U = 0,1,2. R = 3,...,8. Enumerate all labeled R and sort only the
+// three U neighborhoods by bit mask. Edges of R have indices 0,...,14.
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+fn pop(x: u64) -> usize {
+    let mut n = 0usize;
+    let mut t = x;
+    while t > 0 { t = t & (t-1); n += 1; }
+    n
+}
+fn edge(g: &mut [u64], i: usize, j: usize) {
+    g[i] = g[i]|bit(j); g[j] = g[j]|bit(i);
+}
+fn decode(mask: u64) -> [u64;9] {
+    let mut g = [0u64;9];
+    let mut k = 0usize;
+    for i in 3usize..9 {
+        for j in i+1..9 {
+            if (mask & bit(k)) != 0 { edge(&mut g,i,j); }
+            k += 1;
+        }
+    }
+    g
+}
+fn independent(g: &[u64], mask: u64) -> bool {
+    for i in 0usize..9 {
+        if (mask & bit(i)) != 0 && (mask & g[i]) != 0 { return false; }
+    }
+    true
+}
+fn triangle_free(g: &[u64]) -> bool {
+    for i in 0usize..9 { if !independent(&g,g[i]) { return false; } }
+    true
+}
+fn critical(g: &[u64], keep: u64) -> bool {
+    if keep == 0 { return true; }
+    for i in 0usize..9 {
+        if (keep & bit(i)) == 0 { continue; }
+        for j in i+1..9 {
+            if (g[i] & keep & bit(j)) != 0 &&
+               critical(&g,keep^bit(i)^bit(j)) { return true; }
+        }
+        return false;
+    }
+    false
+}
+fn factor(g: &[u64]) -> bool {
+    for i in 0usize..9 { if !critical(&g,511^bit(i)) { return false; } }
+    true
+}
+// Match one edge of the four-set and seek a perfect matching after
+// removing that edge's endpoints and one exposed vertex of U.
+fn good(g: &[u64], t: u64) -> bool {
+    for i in 3usize..9 {
+        if (t & bit(i)) == 0 { continue; }
+        for j in i+1..9 {
+            if (g[i] & t & bit(j)) == 0 { continue; }
+            for x in 0usize..3 {
+                if critical(&g,511^bit(x)^bit(i)^bit(j)) { return true; }
+            }
+        }
+    }
+    false
+}
+// Independent reference. Extend two cross edges to a matching by
+// splitting the four remaining R vertices into two disjoint pairs.
+fn direct(g: &[u64], t: u64) -> bool {
+    for a in 0usize..3 {
+        for b in a+1..3 {
+            for i in 3usize..9 {
+                if (g[a] & bit(i)) == 0 { continue; }
+                for j in 3usize..9 {
+                    if j == i || (g[b] & bit(j)) == 0 { continue; }
+                    let rest = 504^bit(i)^bit(j);
+                    for c in 3usize..9 {
+                        if (rest & t & bit(c)) == 0 { continue; }
+                        for d in c+1..9 {
+                            if (rest & t & g[c] & bit(d)) == 0 { continue; }
+                            if !independent(&g,rest^bit(c)^bit(d)) { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+fn combine(g: &[u64], a: u64, b: u64, c: u64) -> [u64;9] {
+    let mut h = [0u64;9];
+    for i in 3usize..9 { h[i] = g[i]; }
+    let n = [a,b,c];
+    for i in 0usize..3 {
+        for j in 3usize..9 { if (n[i] & bit(j)) != 0 { edge(&mut h,i,j); } }
+    }
+    h
+}
+fn witness(g: &[u64], t: u64) uses io {
+    print_str(" T="); print_uint(t); print_str(" rows=");
+    for i in 0usize..9 { print_uint(g[i]); print_str(" "); }
+    println();
+}
+fn main() -> u8 uses io {
+    let mut totals = [0u64;10];
+    let mut by_size = [0u64;10];
+    let mut edge_tests = 0u64;
+    for mask in 0u64..32768 {
+        let g = decode(mask);
+        if !triangle_free(&g) { continue; }
+        totals[0] += 1;
+        let mut n = 0usize;
+        let mut choices = [0u64;64];
+        let mut ok = true;
+        for r in 1u64..64 {
+            let subset = r << 3;
+            if !independent(&g,subset) { continue; }
+            if pop(r) >= 4 { ok = false; break; }
+            if pop(r) >= 2 { choices[n] = subset; n += 1; }
+        }
+        if !ok { continue; }
+        totals[1] += 1;
+        let e = pop(mask);
+        if e < 7 { continue; }
+        totals[2] += 1;
+        for i in 0usize..n {
+            for j in i..n {
+                for k in j..n {
+                    if e+pop(choices[i])+pop(choices[j])+pop(choices[k]) != 16 { continue; }
+                    let h = combine(&g,choices[i],choices[j],choices[k]);
+                    assert triangle_free(&h) && independent(&h,7);
+                    let mult = if i == k { 1u64 } else if i == j || j == k { 3u64 } else { 6u64 };
+                    totals[3] += 1;
+                    totals[4] += mult;
+                    if !factor(&h) { continue; }
+                    by_size[e] += 1;
+                    totals[5] += 1;
+                    totals[6] += mult;
+                    if by_size[e] == 1 { print_str("example"); witness(&h,0); }
+                    for r in 0u64..64 {
+                        if pop(r) == 2 && !independent(&h,r << 3) {
+                            assert good(&h,r << 3) && direct(&h,r << 3);
+                            edge_tests += 1;
+                        }
+                        if pop(r) != 4 { continue; }
+                        let t = r << 3;
+                        assert !independent(&h,t);
+                        totals[7] += 1;
+                        let yes = good(&h,t);
+                        assert yes == direct(&h,t);
+                        if !yes {
+                            totals[8] += 1; totals[9] += mult;
+                            if totals[8] <= 4 { print_str("counterexample"); witness(&h,t); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    print_str("tri_free,alpha,edge_bound,triples,labeled,critical,labeled_critical,tests,bad,labeled_bad\n");
+    for i in 0usize..10 { if i > 0 { print_str(","); } print_uint(totals[i]); }
+    println();
+    print_str("critical at 7,8,9 R edges ");
+    for i in 7usize..10 { print_uint(by_size[i]); print_str(" "); }
+    println();
+    print_str("individual R edges passing both checks "); print_uint(edge_tests); println();
+    0
+}
+#[test]
+fn controls() {
+    let mut g = [0u64;9];
+    for i in 0usize..9 { edge(&mut g,i,(i+1)%9); }
+    assert triangle_free(&g) && factor(&g);
+    assert !good(&g,bit(3)|bit(5)|bit(7)) && !direct(&g,bit(3)|bit(5)|bit(7));
+    assert good(&g,bit(3)|bit(4)|bit(5)|bit(6)) && direct(&g,bit(3)|bit(4)|bit(5)|bit(6));
+    g[0] = 0; g[1] = g[1]^1; g[8] = g[8]^1;
+    assert !factor(&g);
+    edge(&mut g,1,3);
+    assert !triangle_free(&g);
+    // A nonempty edge by itself need not extend on an unconstrained graph.
+    let mut h = [0u64;9];
+    edge(&mut h,4,5);
+    assert !good(&h,bit(4)|bit(5)) && !direct(&h,bit(4)|bit(5));
+    let sample = [56u64,288,448,449,449,195,60,60,30];
+    assert factor(&sample) && triangle_free(&sample) && independent(&sample,7);
+    assert good(&sample,bit(3)|bit(6)) && direct(&sample,bit(3)|bit(6));
+}

@@ -1,0 +1,351 @@
+use ml_diagram::{Role, has_room, inside, level_spot};
+use ml_diagram_ink::{Shades, shade, shades, tinted};
+use ml_diagram_key::{color_bar, note};
+use ml_diagram_text::{Type, small_type, trimmed};
+use ml_geometry::{Rect, quarter};
+use ml_graph::graph;
+use ml_graph_order::arranged;
+use ml_label::{Anchor, Baseline};
+use ml_order_links::{nth, real, set};
+use ml_paint::{fill, stroke};
+use ml_path::Path;
+use ml_plot_network::checked;
+use ml_real::{max, min};
+use ml_sort::argsort;
+use ml_vec::{copied, filled, identity, push};
+
+/// The cells with a link: `row * n + column`, sorted, and the number that gives each its colour.
+struct Cells {
+    keys: Vec<usize>,
+    numbers: Vec<f64>,
+}
+
+/// Cells of the same number together, and their sums, or their tones.
+fn cells_of(w: &Network, places: &[usize], directed: bool) -> Result<Cells, Error>
+    uses alloc
+{
+    let n = w.names.len();
+    let toned = w.tones.len() > 0;
+    let mut keys: Vec<usize> = vec_new();
+    let mut numbers: Vec<f64> = vec_new();
+    for k in 0..w.from.len() {
+        let a = nth(&places, w.from[k]);
+        let b = nth(&places, nth(&w.to, k));
+        let x = if toned {
+            real(&w.tones, k)
+        } else {
+            if w.weights.len() > 0 { real(&w.weights, k) } else { 1.0 }
+        };
+        if toned || x > 0.0 {
+            push(&mut keys, a *% n +% b)?;
+            push(&mut numbers, x)?;
+            if !directed && a != b {
+                push(&mut keys, b *% n +% a)?;
+                push(&mut numbers, x)?;
+            }
+        }
+    }
+    let order = argsort(&keys)?;
+    let mut out = Cells { keys: vec_new(), numbers: vec_new() };
+    let mut sum: f64 = 0.0;
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        let own = nth(&keys, i);
+        // The last tone counts if there are several.
+        sum = if toned { real(&numbers, i) } else { sum + real(&numbers, i) };
+        if k + 1 == order.len() || nth(&keys, nth(&order, k +% 1)) != own {
+            push(&mut out.keys, own)?;
+            push(&mut out.numbers, sum)?;
+            sum = 0.0;
+        }
+    }
+    Ok(out)
+}
+
+fn order_of(w: &Network, rows: Rows) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let n = w.names.len();
+    match rows {
+        Rows::Given => identity(n),
+        Rows::Near => near_order(&w),
+        Rows::Grouped => {
+            let first = near_order(&w)?;
+            let mut keys: Vec<usize> = vec_new();
+            for k in 0..first.len() {
+                push(&mut keys, nth(&w.groups, nth(&first, k)))?;
+            }
+            let second = argsort(&keys)?;
+            let mut out: Vec<usize> = vec_new();
+            for k in 0..second.len() {
+                push(&mut out, nth(&first, nth(&second, k)))?;
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn near_order(w: &Network) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let g = graph(w.names.len(), &w.from, &w.to, &w.weights)?;
+    arranged(&g, 20)
+}
+
+fn is_grouped(rows: Rows) -> bool {
+    match rows {
+        Rows::Grouped => true,
+        _ => false,
+    }
+}
+
+/// The largest type in which names fit rows of the height `side`, or 0 if it would be smaller than the least one.
+fn type_for(ty: Type, side: f64, least: f64) -> f64 {
+    let size = min(ty.size, side / 1.12);
+    if size >= least * ty.size { size } else { 0.0 }
+}
+
+pub fn matrix(
+    fonts: &[Loaded],
+    w: &Network,
+    rows: Rows,
+    title: &[u8],
+    o: &NetworkOptions,
+) -> Result<Matrix, Error> {
+    checked(&w)?;
+    let n = w.names.len();
+    if n == 0 || n > 0xffff {
+        return Err(if n == 0 { Error::Domain } else { Error::Limit });
+    }
+    let order = order_of(&w, rows)?;
+    let mut places = filled(n, 0usize)?;
+    for k in 0..order.len() {
+        set(&mut places, nth(&order, k), k);
+    }
+    let t = o.theme;
+    let c = cells_of(&w, &places, o.directed)?;
+    let colors = shades_of(&w, &c, &o)?;
+    let mut s = Sheet::new(&t);
+    let mut area = ml_diagram_key::title(&mut s, &fonts, inside(&t), &title)?;
+    area = note(&mut s, &fonts, area, &w.note)?;
+    if c.keys.len() > 0 && !is_plain(&w, &c) {
+        area = if w.tones.len() > 0 {
+            color_bar(&mut s, &fonts, area, &colors, &w.tone_name)?
+        } else {
+            color_bar(&mut s, &fonts, area, &colors, &w.value_name)?
+        };
+    }
+    let ty = small_type(&fonts, &t, o.markup);
+    let count = n as% f64;
+    // The names take as much room at the left as above.
+    let most = 0.3 * min(area.right - area.left, area.top - area.bottom);
+    let mut names = 0.0;
+    for i in 0..n {
+        if i < w.names.len() && w.names[i].len() > 0 {
+            names = max(names, trimmed(&fonts, ty, &w.names[i], most)?.label.width + 0.4 * ty.size);
+        }
+    }
+    let full = min(area.right - area.left, area.top - area.bottom);
+    let size = type_for(ty, (full - names) / count, o.least);
+    if size == 0.0 {
+        names = 0.0;
+    }
+    let side = (full - names) / count;
+    if !has_room(area) || !(side > 0.0) {
+        return Err(Error::Limit);
+    }
+    let left = 0.5 * (area.left + area.right) - 0.5 * full + names;
+    let top = area.top - names;
+    let grid = Grid { left: left, top: top, side: side };
+    paint_cells(&mut s, &c, &colors, n, grid, &o)?;
+    paint_frame(&mut s, &w, &order, grid, is_grouped(rows), &o)?;
+    let own = Type { font: ty.font, size: size, markup: ty.markup };
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        if i < w.names.len() && w.names[i].len() > 0 {
+            if size > 0.0 {
+                let l = trimmed(&fonts, own, &w.names[i], names - 0.4 * ty.size)?;
+                if l.cut {
+                    push(&mut s.cut, i)?;
+                }
+                if size < ty.size {
+                    push(&mut s.reduced, i)?;
+                }
+                let at = (k as% f64 + 0.5) * side;
+                let spot = level_spot(
+                    left - 0.3 * ty.size,
+                    top - at,
+                    Anchor::Right,
+                    Baseline::Middle,
+                );
+                s.write(Role::Name, i, &l.label, spot, t.ink)?;
+                let mut up = level_spot(
+                    left + at,
+                    top + 0.3 * ty.size,
+                    Anchor::Left,
+                    Baseline::Middle,
+                );
+                up.turn = quarter(1);
+                s.write(Role::Name, i, &l.label, up, t.ink)?;
+            } else {
+                push(&mut s.unnamed, i)?;
+            }
+        }
+    }
+    s.sound()?;
+    Ok(Matrix { sheet: s, order: order })
+}
+
+/// Whether a cell only says that there is a link: without weights and tones, and with no more than one link in any cell.
+fn is_plain(w: &Network, c: &Cells) -> bool {
+    if w.tones.len() > 0 || w.weights.len() > 0 {
+        return false;
+    }
+    for k in 0..c.numbers.len() {
+        if c.numbers[k] != 1.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn shades_of(w: &Network, c: &Cells, o: &NetworkOptions) -> Result<Shades, Error>
+    uses alloc
+{
+    if w.tones.len() > 0 {
+        let mut all = copied(&c.numbers)?;
+        if o.span > 0.0 {
+            push(&mut all, o.span)?;
+        }
+        let mut s = shades(&o.theme, o.tone_map, &all, 0.0, false)?;
+        if o.span > 0.0 {
+            s.low = 0.0 - o.span;
+            s.high = o.span;
+        }
+        return Ok(s);
+    }
+    let mut all = copied(&c.numbers)?;
+    push(&mut all, 0.0)?;
+    shades(&o.theme, o.map, &all, ml_real::NAN, true)
+}
+
+#[derive(Copy)]
+struct Grid {
+    left: f64,
+    top: f64,
+    side: f64,
+}
+
+/// Paint the cells, those of the same of 64 colours as one path. Neighbours in a row that have the same colour are one rectangle.
+fn paint_cells(
+    s: &mut Sheet,
+    c: &Cells,
+    colors: &Shades,
+    n: usize,
+    g: Grid,
+    o: &NetworkOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    if n == 0 {
+        return Ok(());
+    }
+    let mut slots: Vec<usize> = vec_new();
+    let wide = colors.high - colors.low;
+    for k in 0..c.keys.len() {
+        let x = (real(&c.numbers, k) - colors.low) / wide;
+        push(
+            &mut slots,
+            if x == x { ml_real::clamp(f64_floor(64.0 * x), 0.0, 63.0) as% usize } else { 64 },
+        )?;
+    }
+    let order = argsort(&slots)?;
+    let mut path = Path::new();
+    // The present run of cells: its first one and its length.
+    let mut first: usize = 0;
+    let mut long: usize = 0;
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        let key = nth(&c.keys, i);
+        let slot = nth(&slots, i);
+        if long == 0 {
+            first = key;
+        }
+        long = long +% 1;
+        let next = nth(&order, k +% 1);
+        let ends = k + 1 == order.len() || nth(&slots, next) != slot;
+        if ends || nth(&c.keys, next) != key +% 1 || (key +% 1) % n == 0 {
+            let row = (first / n) as% f64;
+            let col = (first % n) as% f64;
+            path.rect(
+                Rect {
+                    left: g.left + col * g.side,
+                    bottom: g.top - (row + 1.0) * g.side,
+                    right: g.left + (col + long as% f64) * g.side,
+                    top: g.top - row * g.side,
+                },
+            );
+            long = 0;
+        }
+        if ends {
+            let x = if slot < 64 {
+                colors.low + (slot as% f64 + 0.5) / 64.0 * wide
+            } else {
+                ml_real::NAN
+            };
+            s.scene.draw(&path, fill(shade(&colors, x)));
+            path = Path::new();
+        }
+    }
+    Ok(())
+}
+
+/// Lines around the table and between groups, and the diagonal.
+fn paint_frame(
+    s: &mut Sheet,
+    w: &Network,
+    order: &[usize],
+    g: Grid,
+    grouped: bool,
+    o: &NetworkOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = o.theme;
+    let n = order.len();
+    let mut own = filled(n, false)?;
+    for k in 0..w.from.len() {
+        if w.from[k] == nth(&w.to, k) && w.from[k] < own.len() {
+            own[w.from[k]] = true;
+        }
+    }
+    let mut grey = Path::new();
+    let mut lines = Path::new();
+    let end = n as% f64 * g.side;
+    for k in 0..n {
+        let i = order[k];
+        let at = k as% f64 * g.side;
+        if i < own.len() && !own[i] {
+            grey.rect(
+                Rect {
+                    left: g.left + at,
+                    bottom: g.top - at - g.side,
+                    right: g.left + at + g.side,
+                    top: g.top - at,
+                },
+            );
+        }
+        if grouped && k > 0 && nth(&w.groups, i) != nth(&w.groups, nth(&order, k -% 1)) {
+            lines.move_to(g.left, g.top - at);
+            lines.line_to(g.left + end, g.top - at);
+            lines.move_to(g.left + at, g.top);
+            lines.line_to(g.left + at, g.top - end);
+        }
+    }
+    s.scene.draw(&grey, fill(tinted(&t, t.ink, 0.12)));
+    s.scene.draw(&lines, stroke(t.ink, 0.6 * t.axis));
+    let mut frame = Path::new();
+    frame.rect(Rect { left: g.left, bottom: g.top - end, right: g.left + end, top: g.top });
+    s.scene.draw(&frame, stroke(t.ink, t.axis));
+    Ok(())
+}

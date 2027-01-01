@@ -1,0 +1,421 @@
+// Dependency cycles between functions, lemmas, specification functions and
+// refinement predicates (ch. 03 section 3, code E0910). Self-recursion of
+// one item is legal where it has a measure; every longer cycle is not.
+use core_types::append;
+use core_types::append_byte;
+use core_types::append_index;
+use core_types::payload_list;
+use core_types::put;
+use core_types::site_nodes;
+use core_types::spec_binders;
+use core_types::spec_nodes;
+use core_types::statements;
+use core_types::ty_child;
+use core_types::type_count;
+use core_types::type_def;
+use core_types::type_name;
+use val_diag::Check;
+use val_diag::close;
+use val_diag::err;
+use val_diag::insert;
+use val_diag::open;
+use val_diag::reset;
+use val_diag::say;
+use val_types::Graph;
+use val_types::end_node;
+use val_types::new_graph;
+use val_types::refine_def;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::BINDER_TY;
+use core_ids::CLAUSE_PROP;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_NAME;
+use core_ids::GHOSTCALL_LEMMA;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_NAME;
+use core_ids::LOCALDECL_TY;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_NAME;
+use core_ids::REFINEDEF_PRED;
+use core_ids::REFINEDEF_SPAN;
+use core_ids::SPECCALL_0;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMT_KIND;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MUTEX;
+use core_ids::TY_REFINED;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+
+const FUNCTION: usize = 0;
+const PROOF: usize = 1;
+const SPEC_FN: usize = 2;
+const PREDICATE: usize = 3;
+
+fn count_of(p: &Image, kind: usize) -> usize {
+    let field = if kind == FUNCTION { PROGRAM_FNS } else if kind == PROOF { PROGRAM_LEMMAS } else if kind == SPEC_FN { PROGRAM_SPEC_FNS } else { PROGRAM_TYPES };
+    len(&p,get(&p,p.root,field))
+}
+
+fn name_of(p: &Image, kind: usize, i: usize) -> u64 {
+    if kind == FUNCTION { return get(&p,item(&p,get(&p,p.root,PROGRAM_FNS),i),FUNC_NAME); }
+    if kind == PROOF { return get(&p,item(&p,get(&p,p.root,PROGRAM_LEMMAS),i),LEMMA_NAME); }
+    if kind == SPEC_FN { return get(&p,item(&p,get(&p,p.root,PROGRAM_SPEC_FNS),i),SPECFN_NAME); }
+    type_name(&p,i as u64)
+}
+
+fn edge(g: &mut Graph, to: u64) uses alloc { append_index(&mut g.edges,to as usize); }
+
+// The graph with every edge turned round, without edges to missing nodes.
+// Edges of the result are in increasing order and occur once.
+fn turned(g: &Graph) -> Graph uses alloc {
+    let n = g.starts.len()-1;
+    let mut heads: Vec<usize> = vec_new();
+    let mut nexts: Vec<usize> = vec_new();
+    let mut from: Vec<usize> = vec_new();
+    for i in 0usize..n { append_index(&mut heads,0usize); }
+    append_index(&mut nexts,0usize);
+    append_index(&mut from,0usize);
+    // Chains hold the sources of each target, the largest first.
+    for i in 0usize..n {
+        for k in g.starts[i]..g.starts[i+1] {
+            let to = g.edges[k];
+            if to >= n || (heads[to] != 0 && from[heads[to]] == i) { continue; }
+            let at = nexts.len();
+            append_index(&mut nexts,heads[to]);
+            append_index(&mut from,i);
+            heads[to] = at;
+        }
+    }
+    let mut out = new_graph();
+    for i in 0usize..n {
+        let start = out.edges.len();
+        let mut at = heads[i];
+        while at != 0 { append_index(&mut out.edges,from[at]); at = nexts[at]; }
+        let mut lo = start;
+        let mut hi = out.edges.len();
+        while lo+1 < hi {
+            hi -= 1;
+            let swap = out.edges[lo];
+            out.edges[lo] = out.edges[hi];
+            out.edges[hi] = swap;
+            lo += 1;
+        }
+        end_node(&mut out);
+    }
+    out
+}
+
+fn sorted(g: &Graph) -> Graph uses alloc {
+    let half = turned(&g);
+    turned(&half)
+}
+
+fn self_edge(g: &Graph, i: usize) -> bool {
+    for k in g.starts[i]..g.starts[i+1] { if g.edges[k] == i { return true; } }
+    false
+}
+
+// Report every cycle that a depth-first search closes and that has at
+// least two members. Successors are taken from the largest down.
+fn cycles(p: &Image, v: &mut Check, kind: usize, g: &Graph) uses alloc {
+    let n = g.starts.len()-1;
+    // 0 not visited, 1 on the path, 2 done.
+    let mut color: Vec<u8> = vec_new();
+    let mut nodes: Vec<usize> = vec_new();
+    let mut lefts: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        append_byte(&mut color,0u8);
+        append_index(&mut nodes,0usize);
+        append_index(&mut lefts,0usize);
+    }
+    for root in 0usize..n {
+        if color[root] != 0 { continue; }
+        let mut depth = 1usize;
+        nodes[0] = root;
+        lefts[0] = g.starts[root+1];
+        color[root] = 1;
+        while depth > 0 {
+            let node = nodes[depth-1];
+            if lefts[depth-1] == g.starts[node] {
+                color[node] = 2;
+                depth -= 1;
+                continue;
+            }
+            lefts[depth-1] -= 1;
+            let next = g.edges[lefts[depth-1]];
+            if next == node || color[next] == 2 { continue; }
+            if color[next] == 0 {
+                color[next] = 1;
+                nodes[depth] = next;
+                lefts[depth] = g.starts[next+1];
+                depth += 1;
+                continue;
+            }
+            open(&mut v,910,0);
+            put_kind(kind,&mut v.text);
+            say(&p,&mut v,b" call cycle through more than one item: ",0,0,0);
+            let mut from = 0usize;
+            while nodes[from] != next { from += 1; }
+            for i in from..depth { say(&p,&mut v,b"%q -> ",name_of(&p,kind,nodes[i]),0,0); }
+            say(&p,&mut v,b"%q",name_of(&p,kind,next),0,0);
+            close(&mut v);
+        }
+    }
+}
+
+fn put_kind(kind: usize, out: &mut Vec<u8>) uses alloc {
+    if kind == FUNCTION { put(&mut out,b"function"); }
+    if kind == PROOF { put(&mut out,b"lemma"); }
+    if kind == SPEC_FN { put(&mut out,b"spec function"); }
+    if kind == PREDICATE { put(&mut out,b"refinement predicate"); }
+}
+
+// ---- What a specification function needs -----------------------------------
+
+// The definitions that a type names. Handles carry no logical value.
+fn named_types(p: &Image, ty: u64, out: &mut Vec<usize>) uses alloc {
+    // The value types of the maps around `at`.
+    let mut todo: Vec<u64> = vec_new();
+    let mut at = ty;
+    while at != 0 {
+        let k = tag(&p,at);
+        if k == TY_MATHMAP {
+            append(&mut todo,get(&p,payload(&p,at),MAPTY_1));
+            at = get(&p,payload(&p,at),MAPTY_0);
+            continue;
+        }
+        if k >= TY_STRUCT && k <= TY_REFINED { append_index(&mut out,payload(&p,at) as usize); at = 0; }
+        else if k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK { at = 0; }
+        else { at = ty_child(&p,at); }
+        let n = todo.len();
+        if at == 0 && n > 0 { at = vec_remove(&mut todo,n-1); }
+    }
+}
+
+// The types and calls of an expression, intermediate types and binders
+// included. `skip` is one more than a function whose calls do not count.
+fn needs(p: &Image, e: u64, skip: u64, types: &mut Vec<usize>, calls: &mut Vec<usize>) uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,e,&mut nodes);
+    for i in 0usize..nodes.len() {
+        let kind = get(&p,nodes[i],SPEC_KIND);
+        named_types(&p,get(&p,nodes[i],SPEC_TY),&mut types);
+        if tag(&p,kind) == SPECKIND_CALL {
+            let f = get(&p,payload(&p,kind),SPECCALL_0);
+            if f+1 != skip { append_index(&mut calls,f as usize); }
+        }
+        let k = tag(&p,kind);
+        if k != SPECKIND_LET && k != SPECKIND_FORALL && k != SPECKIND_EXISTS && k != SPECKIND_MATCH { continue; }
+        let mut binders: Vec<u64> = vec_new();
+        spec_binders(&p,nodes[i],&mut binders);
+        for j in 0usize..binders.len() { named_types(&p,get(&p,binders[j],BINDER_TY),&mut types); }
+    }
+}
+
+// The types each definition mentions, and the calls in its predicate.
+struct Definitions { types: Graph, calls: Graph }
+
+fn definitions(p: &Image) -> Definitions uses alloc {
+    let mut types = new_graph();
+    let mut calls = new_graph();
+    for i in 0usize..type_count(&p) {
+        let def = type_def(&p,i as u64);
+        let d = payload(&p,def);
+        if tag(&p,def) == TYPEDEF_REFINE {
+            named_types(&p,get(&p,d,REFINEDEF_BASE),&mut types.edges);
+            needs(&p,get(&p,d,REFINEDEF_PRED),0,&mut types.edges,&mut calls.edges);
+        } else if tag(&p,def) == TYPEDEF_STRUCT {
+            let fields = get(&p,d,STRUCTDEF_FIELDS);
+            for j in 0usize..len(&p,fields) { named_types(&p,get(&p,item(&p,fields,j),FIELDDEF_TY),&mut types.edges); }
+        } else {
+            for r in 0usize..len(&p,get(&p,d,ENUMDEF_VARIANTS)) {
+                let fields = payload_list(&p,d,r as u64);
+                for j in 0usize..len(&p,fields) { named_types(&p,item(&p,fields,j),&mut types.edges); }
+            }
+        }
+        end_node(&mut types);
+        end_node(&mut calls);
+    }
+    Definitions { types: types, calls: calls }
+}
+
+// The specification functions each one requires: through its signature,
+// contract, measure, body and the predicates of every type involved. Only
+// syntactic self calls in a recursive body have a decrease obligation, so
+// a self edge in this graph is always an invalid cycle.
+pub fn spec_dependencies(p: &Image, v: &mut Check) -> Graph uses alloc {
+    let defs = definitions(&p);
+    let n = type_count(&p);
+    let mut g = new_graph();
+    let fns = get(&p,p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        let mut types: Vec<usize> = vec_new();
+        let params = get(&p,f,SPECFN_PARAMS);
+        let locals = get(&p,f,SPECFN_LOCALS);
+        for j in 0usize..len(&p,params) {
+            let l = item(&p,params,j);
+            if l < len(&p,locals) as u64 { named_types(&p,get(&p,item(&p,locals,l as usize),LOCALDECL_TY),&mut types); }
+        }
+        named_types(&p,get(&p,f,SPECFN_RET),&mut types);
+        let pres = get(&p,f,SPECFN_REQUIRES);
+        let measure = get(&p,f,SPECFN_DECREASES);
+        for j in 0usize..len(&p,pres) { needs(&p,get(&p,item(&p,pres,j),CLAUSE_PROP),0,&mut types,&mut g.edges); }
+        for j in 0usize..len(&p,measure) { needs(&p,item(&p,measure,j),0,&mut types,&mut g.edges); }
+        let skip = if get(&p,f,SPECFN_RECURSIVE) == 1 && measure != 0 { i as u64+1 } else { 0 };
+        needs(&p,get(&p,f,SPECFN_BODY),skip,&mut types,&mut g.edges);
+        // Work through the named types once each.
+        reset(&mut v.once);
+        let mut at = 0usize;
+        while at < types.len() {
+            let t = types[at];
+            at += 1;
+            if t >= n || !insert(&mut v.once,t as u64) { continue; }
+            for k in defs.calls.starts[t]..defs.calls.starts[t+1] { append_index(&mut g.edges,defs.calls.edges[k]); }
+            for k in defs.types.starts[t]..defs.types.starts[t+1] { append_index(&mut types,defs.types.edges[k]); }
+        }
+        end_node(&mut g);
+    }
+    sorted(&g)
+}
+
+// ---- Predicates that coercions re-enter ------------------------------------
+
+// The next refinement of a chain of aliases, or zero.
+fn weaker_name(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != TY_REFINED { return 0; }
+    let def = refine_def(&p,payload(&p,ty));
+    if def == 0 { 0 } else { get(&p,def,REFINEDEF_BASE) }
+}
+
+fn in_chain(p: &Image, ty: u64, id: u64) -> bool {
+    let mut at = ty;
+    let mut left = type_count(&p)+1;
+    while at != 0 && left > 0 {
+        left -= 1;
+        if tag(&p,at) == TY_REFINED && payload(&p,at) == id && refine_def(&p,id) != 0 { return true; }
+        at = weaker_name(&p,at);
+    }
+    false
+}
+
+// The predicates that each refinement checks directly. A coercion checks
+// the named refinements that its operand lacks, also inside constructors
+// and binder ranges. Reading an already refined field checks nothing.
+pub fn predicate_dependencies(p: &Image) -> Graph uses alloc {
+    let mut g = new_graph();
+    for i in 0usize..type_count(&p) {
+        let def = refine_def(&p,i as u64);
+        if def != 0 {
+            let mut nodes: Vec<u64> = vec_new();
+            spec_nodes(&p,get(&p,def,REFINEDEF_PRED),&mut nodes);
+            for j in 0usize..nodes.len() {
+                let kind = get(&p,nodes[j],SPEC_KIND);
+                if tag(&p,kind) != SPECKIND_COERCE { continue; }
+                let source = get(&p,payload(&p,kind),SPEC_TY);
+                let mut at = get(&p,nodes[j],SPEC_TY);
+                let mut left = type_count(&p)+1;
+                while at != 0 && left > 0 {
+                    left -= 1;
+                    if tag(&p,at) == TY_REFINED && refine_def(&p,payload(&p,at)) != 0 && !in_chain(&p,source,payload(&p,at)) { edge(&mut g,payload(&p,at)); }
+                    at = weaker_name(&p,at);
+                }
+            }
+        }
+        end_node(&mut g);
+    }
+    sorted(&g)
+}
+
+pub fn call_graphs(p: &Image, v: &mut Check) uses alloc {
+    let mut calls = new_graph();
+    for i in 0usize..count_of(&p,FUNCTION) {
+        let body = get(&p,item(&p,get(&p,p.root,PROGRAM_FNS),i),FUNC_BODY);
+        if body != 0 {
+            let mut all: Vec<u64> = vec_new();
+            statements(&p,body-1,&mut all);
+            for j in 0usize..all.len() {
+                let kind = get(&p,all[j],STMT_KIND);
+                let k = tag(&p,kind);
+                let d = payload(&p,kind);
+                if k == STMTKIND_CALL { edge(&mut calls,payload(&p,get(&p,d,STMTCALL_CALLEE))); }
+                if k == STMTKIND_SPAWN { edge(&mut calls,get(&p,d,STMTSPAWN_CALLEE)); }
+                if k == STMTKIND_WITHLOCK { edge(&mut calls,get(&p,d,STMTWITHLOCK_CALLEE)); }
+            }
+        }
+        end_node(&mut calls);
+    }
+    let fns = sorted(&calls);
+    cycles(&p,&mut v,FUNCTION,&fns);
+    let mut uses_of = new_graph();
+    for i in 0usize..count_of(&p,PROOF) {
+        let body = get(&p,item(&p,get(&p,p.root,PROGRAM_LEMMAS),i),LEMMA_BODY);
+        if body != 0 {
+            let mut all: Vec<u64> = vec_new();
+            site_nodes(&p,body-1,true,&mut all);
+            for j in 0usize..all.len() {
+                let kind = get(&p,all[j],GHOSTSTMT_KIND);
+                if tag(&p,kind) == GHOSTKIND_LEMMACALL { edge(&mut uses_of,get(&p,payload(&p,kind),GHOSTCALL_LEMMA)); }
+            }
+        }
+        end_node(&mut uses_of);
+    }
+    let proofs = sorted(&uses_of);
+    cycles(&p,&mut v,PROOF,&proofs);
+    let specs = spec_dependencies(&p,&mut v);
+    for i in 0usize..count_of(&p,SPEC_FN) {
+        if !self_edge(&specs,i) { continue; }
+        let f = item(&p,get(&p,p.root,PROGRAM_SPEC_FNS),i);
+        err(&p,&mut v,910,get(&p,f,SPECFN_SPAN),b"%q: cyclic specification dependency outside direct body recursion",get(&p,f,SPECFN_NAME),0,0);
+    }
+    cycles(&p,&mut v,SPEC_FN,&specs);
+    let predicates = predicate_dependencies(&p);
+    for i in 0usize..count_of(&p,PREDICATE) {
+        if !self_edge(&predicates,i) { continue; }
+        let r = refine_def(&p,i as u64);
+        err(&p,&mut v,910,get(&p,r,REFINEDEF_SPAN),b"%q: a coercion re-enters its own refinement predicate",get(&p,r,REFINEDEF_NAME),0,0);
+    }
+    cycles(&p,&mut v,PREDICATE,&predicates);
+}

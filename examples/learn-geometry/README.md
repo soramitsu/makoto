@@ -1,63 +1,68 @@
 # Learn a decision boundary from byte pairs
 
 Each module has a checked `classify` function and a `preview` with the same
-contract. Before training, `preview` calls `classify`. The generated package
-replaces that call with integer arithmetic and branches learned from queries.
-No runtime learner or table of labels is required.
+[contract](src/band.spec.mkt). At first `preview` calls `classify`. The
+learner asks `classify` about a few chosen pairs and replaces that call with
+integer arithmetic and branches. The new package needs no learner or table
+of labels when it runs.
 
-## Generate and check a function
+The learner is written in Makoto. It needs the
+[self-hosted tools](../../toolchain/README.md) and a C11 compiler.
 
-Run from the Makoto repository root with a fresh output directory.
+## Try it
+
+Run from the Makoto repository root.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --release --locked -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+sh toolchain/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-"$tools/kamotsu" --package examples/learn-geometry learn \
-  --item band::classify --as band::preview --architecture geometry \
-  --probes 19 --max-error 0 --selection static --out "$out/band"
+sh toolchain/learn/geometry/learn.sh examples/learn-geometry \
+  --item band::classify --as band::preview --probes 19 --out "$out/band"
 cat "$out/band/src/band.mkt" "$out/band/learn.json"
-"$tools/kamotsu" --package "$out/band" test --native
 ```
 
-For `band` the sampler starts without the 5 to 3 ratio in its initial
-directions. It uses the observed classes to find other plausible directions
-and queries points where they predict different results. The resulting
-function computes the absolute difference by taking the larger of two
-signed readings.
+Set `MAKOTO_TOOLS` to use tools from another directory.
 
-```rust
+The learner's own list of directions lacks the 5 to 3 ratio in
+[`band`](src/band.mkt). It works out which other directions fit the labels
+seen so far and asks about pairs on which they disagree.
+
+```makoto
 pub fn preview(a: u8, b: u8) -> u8 {
-    let learn0p0a = (a as i64) * (5i64) + (b as i64) * (-3i64);
-    let learn0p0b = (b as i64) * (3i64) + (a as i64) * (-5i64);
-    let learn0p0 = if learn0p0a >= learn0p0b { learn0p0a } else { learn0p0b };
-    (if learn0p0 <= 70i64 { 0i64 } else { 1i64 }) as u8
+    let vx0 = a as i64;
+    let vx1 = b as i64;
+    let vp0a = vx0 * 5i64 - vx1 * 3i64;
+    let vp0 = if vp0a < 0i64 { -vp0a } else { vp0a };
+    if vp0 <= 70i64 {
+        return 0;
+    }
+    1
 }
 ```
 
-Inspect `model.coordinates` and `model.tree` for the two coefficient vectors
-and threshold. `validation.probes.indices` lists measured rows in order.
-In the default byte pool row `i` is `(i % 256, i / 256)` with integer division.
+In the report `model.coordinates` holds the weights. The value of a
+coordinate is the larger of its `first` and `second` sums, which for `band`
+is an absolute difference. `model.tree` holds the threshold and the outputs.
+`probes.indices` lists the queries in order. Row `i` is the pair
+`(i % 256, i / 256)` with integer division.
+
+`check` reports the run over all 65,536 pairs. This covers the complete
+contract, but it is a run and not a proof certificate. The new package is
+an ordinary one, so any verifier that accepts its source can still prove it.
 
 ## Check all five functions
 
-The [script](benchmark.sh) needs jq and Clang on macOS or Linux.
-It starts each fit from the original package, checks proof replay and
-compiles both functions. It compares their outputs against a separate
-Makoto formula over every byte pair. It also checks that a two-probe fit
-of the diagonal fails without publishing a package.
+The [script](benchmark.sh) learns each function in a fresh copy. It then
+compares both versions with separate formulas over every byte pair. A
+two-probe fit of the diagonal must break its contract and leave no package
+behind.
 
 ```sh
-examples/learn-geometry/benchmark.sh --kamotsu "$tools/kamotsu" \
-  --makotoc "$tools/makotoc" --report "$out/checks.json"
-examples/learn-geometry/benchmark.sh --kamotsu "$tools/kamotsu" \
-  --makotoc "$tools/makotoc" --probes 19 --report "$out/checks19.json"
-cargo run --release --locked -p makoto-learn --example projected -- --prefixes
-cargo run --release --locked -p makoto-learn --example projected
+sh examples/learn-geometry/benchmark.sh --report "$out/checks.json"
+sh examples/learn-geometry/benchmark.sh --probes 19 --report "$out/checks19.json"
 ```
 
-| Module | Returns one when | Probes at cap 24 | Probes at cap 19 | Correct native outputs at either cap |
+| Module | Returns one when | Probes at cap 24 | Probes at cap 19 | Correct outputs at either cap |
 | --- | --- | ---: | ---: | ---: |
 | `diagonal` | `a + b > 237` | 24 | 19 | 65,536/65,536 |
 | `stripe` | `abs(a - b) > 39` | 21 | 19 | 65,536/65,536 |
@@ -70,11 +75,20 @@ examples. It is specific to these functions and this pool order. The first
 exact fit can be temporary. For `tilt`, the fit at 11 queries was exact,
 the next three each missed 128 inputs and the fit at 15 was exact again.
 
-The last command compares the original sampler and tree, the original
-sampler with the new fitter and the full geometry method. It scores the
-first ranked candidate before any proof retries. On a 32 × 32 grid the new
-method learned all 62 diagonal cuts with 13 probes and all 31 symmetric
-difference bands with 12. At 16 probes it missed all 15 circular boundaries.
-An isolated exception can escape every query. The contracts and exhaustive
-checks do separate work beyond the fitting budget. For costs and limits see
-[the learning guide](../../docs/learn.md#learn-coordinates-for-generated-code).
+A [study program](../../toolchain/learn/geometry/study.mkt) compares the
+original sampler and tree, the original sampler with the new fitter and
+the full geometry method.
+
+```sh
+study="$out/study"
+sh toolchain/learn/geometry/build.sh target/toolchain/makoto-seed "$study" study
+"$study" > "$out/families.csv"
+"$study" --prefixes > "$out/prefixes.csv"
+```
+
+On a 32 × 32 grid the full method learned all 62 diagonal cuts with 13
+probes and all 31 symmetric difference bands with 12. At 16 probes it missed
+all 15 circular boundaries. An isolated exception can escape every query.
+The complete checks cost additional work beyond the training labels. See
+[the learning guide](../../docs/learn.md#learn-coordinates-for-generated-code)
+for the supported functions and their limits.

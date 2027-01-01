@@ -1,0 +1,753 @@
+// The build history of a root: what its builds attempted and the inputs of
+// the last success of each kind. History only explains. It never supplies
+// an input to the compiler, the proof checker or a release.
+//
+// The file is target/kamotsu/build-history-v1.json:
+//   baselines  {build?, release?}: {inputs {files, values}, store,
+//              available, plan?}
+//   latest     null or the last attempt
+// Its directory is opened once, below the root and without following a
+// link, for the lock, the previous history and the new one.
+//
+// Interface
+//   approved_plan(root, digest, d)   the plan of a recorded success
+//   read(root, d, problem)           the history, NONE when there is none
+//   why(r, root, step)               `kamotsu why --rebuild STEP`
+//   start, enter, input, plan, search, goal, finish   what one build did
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_report::Reporter;
+use rc_base::is;
+use rc_base::member;
+
+pub const FILE: [u8; 21] = b"build-history-v1.json";
+const LOCK: [u8; 18] = b"build-history.lock";
+const LARGEST: usize = 1073741824;
+// The steps in the order of an ordinary build.
+const STEPS: [u8; 47] = b"check goals search replay native policy publish";
+const CHECK: usize = 0;
+const SEARCH: usize = 2;
+const REPLAY: usize = 3;
+const NATIVE: usize = 4;
+const COUNTS: [u8; 58] = b"searches replays hits misses rejected disabled unavailable";
+
+// Open target/kamotsu. A query never creates it.
+pub fn folder(root: &[u8], create: bool) -> i64 uses fs {
+    let mut dir = host_calls::sys_folder(-1,&root,false);
+    let mut i = 0usize;
+    while i < 2 && dir >= 0 decreases 2-i {
+        let next = if i == 0 { host_calls::sys_folder(dir,b"target",create) } else { host_calls::sys_folder(dir,b"kamotsu",create) };
+        let _shut = os_close(dir);
+        dir = next;
+        i += 1;
+    }
+    dir
+}
+
+fn is_kind(d: &Doc, n: usize, kind: usize) -> bool { n != NONE && cert_value::kind(&d,n) == kind }
+
+fn is_null(d: &Doc, n: usize) -> bool { n == NONE || cert_value::kind(&d,n) == cert_value::NULL }
+
+fn is_digest(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_kind(&d,n,cert_value::STRING) { return false; }
+    let words = cert_value::text(&d,n);
+    cert_digest::is_digest(&words)
+}
+
+fn step_of(d: &Doc, n: usize) -> usize uses alloc {
+    if !is_kind(&d,n,cert_value::STRING) { return NONE; }
+    let name = cert_value::text(&d,n);
+    match cert_text::word_index(&STEPS,&name) { Some(i) => i, None => NONE, }
+}
+
+fn step_name(i: usize) -> Vec<u8> uses alloc { cert_text::word(&STEPS,i) }
+
+fn is_mode(d: &Doc, n: usize) -> bool { cert_value::text_is(&d,n,b"build") || cert_value::text_is(&d,n,b"release") }
+
+// Every member of a table is a digest.
+fn all_digests(d: &Doc, table: usize) -> bool uses alloc {
+    if !is_kind(&d,table,cert_value::TABLE) { return false; }
+    let mut c = first(&d,table);
+    while c != NONE { if !is_digest(&d,c) { return false; } c = next(&d,c); }
+    true
+}
+
+fn all_texts(d: &Doc, list: usize) -> bool {
+    if !is_kind(&d,list,cert_value::ARRAY) { return false; }
+    let mut c = first(&d,list);
+    while c != NONE { if cert_value::kind(&d,c) != cert_value::STRING { return false; } c = next(&d,c); }
+    true
+}
+
+fn valid_baseline(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_kind(&d,n,cert_value::TABLE) { return false; }
+    let inputs = find(&d,n,b"inputs");
+    if !is_kind(&d,inputs,cert_value::TABLE) { return false; }
+    let files = find(&d,inputs,b"files");
+    if !is_null(&d,files) && !all_digests(&d,files) { return false; }
+    let values = find(&d,inputs,b"values");
+    if !is_kind(&d,values,cert_value::TABLE) { return false; }
+    let mut c = first(&d,values);
+    while c != NONE {
+        if !is_kind(&d,c,cert_value::ARRAY) || cert_value::size(&d,c) != 2 || step_of(&d,first(&d,c)) == NONE { return false; }
+        let made = cert_value::last(&d,c);
+        if !is_null(&d,made) && !is_digest(&d,made) { return false; }
+        c = next(&d,c);
+    }
+    let store = find(&d,n,b"store");
+    (is_null(&d,store) || cert_value::kind(&d,store) == cert_value::STRING) && all_digests(&d,find(&d,n,b"available"))
+}
+
+fn valid_change(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_kind(&d,n,cert_value::TABLE) || !is_kind(&d,find(&d,n,b"input"),cert_value::STRING) { return false; }
+    for i in 0usize..2 {
+        let name = cert_text::word(b"old new",i);
+        let made = find(&d,n,&name);
+        if !is_null(&d,made) && !is_digest(&d,made) { return false; }
+    }
+    step_of(&d,find(&d,n,b"first_affected_step")) != NONE
+}
+
+fn valid_attempt(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_kind(&d,n,cert_value::TABLE) || !is_kind(&d,find(&d,n,b"root"),cert_value::STRING) || !is_mode(&d,find(&d,n,b"mode")) { return false; }
+    if !is_kind(&d,find(&d,n,b"exit_code"),cert_value::INTEGER) { return false; }
+    let plan = find(&d,n,b"plan");
+    if !is_null(&d,plan) && !is_digest(&d,plan) { return false; }
+    let replaced = find(&d,n,b"replaced");
+    if replaced != NONE && !all_texts(&d,replaced) { return false; }
+    let steps = find(&d,n,b"steps");
+    if !all_texts(&d,steps) { return false; }
+    let mut s = first(&d,steps);
+    while s != NONE { if step_of(&d,s) == NONE { return false; } s = next(&d,s); }
+    if !is_kind(&d,find(&d,n,b"compared"),cert_value::BOOL) || !is_kind(&d,find(&d,n,b"lean_attempted"),cert_value::BOOL) { return false; }
+    let changes = find(&d,n,b"changes");
+    if !is_kind(&d,changes,cert_value::ARRAY) { return false; }
+    let mut c = first(&d,changes);
+    while c != NONE { if !valid_change(&d,c) { return false; } c = next(&d,c); }
+    let done = find(&d,n,b"work");
+    if is_null(&d,done) { return true; }
+    if cert_value::kind(&d,done) != cert_value::TABLE || !all_texts(&d,find(&d,done,b"evicted")) { return false; }
+    for i in 0usize..7 {
+        let name = cert_text::word(&COUNTS,i);
+        let number = find(&d,done,&name);
+        if !is_kind(&d,number,cert_value::INTEGER) || cert_value::value(&d,number) < 0 { return false; }
+    }
+    true
+}
+
+// A file with any other fields starts a new history at the next build.
+fn valid(d: &Doc, h: usize) -> bool uses alloc {
+    if !is_kind(&d,h,cert_value::TABLE) { return false; }
+    let baselines = find(&d,h,b"baselines");
+    if !is_kind(&d,baselines,cert_value::TABLE) { return false; }
+    let mut c = first(&d,baselines);
+    while c != NONE {
+        if !cert_value::key_is(&d,c,b"build") && !cert_value::key_is(&d,c,b"release") { return false; }
+        if !valid_baseline(&d,c) { return false; }
+        c = next(&d,c);
+    }
+    let latest = find(&d,h,b"latest");
+    is_null(&d,latest) || valid_attempt(&d,latest)
+}
+
+// The history in an open directory. `problem` holds what is wrong with a
+// file that is not one. Other failures are in the second word of `state`,
+// whose first is 1 for a malformed file.
+pub fn read_from(dir: i64, d: &mut Doc, problem: &mut Vec<u8>, state: &mut [i64]) -> usize uses alloc,env,fs {
+    let bytes = match host::read_in(dir,&FILE,LARGEST) {
+        Ok(data) => data,
+        Err(code) => {
+            state[1] = code;
+            // The host call refuses anything else with EINVAL.
+            if code == -22 { put(&mut problem,b"expected a regular file"); }
+            else if code != -2 { let words = host::message(code); put(&mut problem,&words); }
+            return NONE;
+        },
+    };
+    let mut wrong: Vec<u8> = vec_new();
+    let made = cert_json::parse(&bytes,&mut d,&mut wrong);
+    if made == NONE || wrong.len() > 0 {
+        state[0] = 1;
+        let skip = if std::bytes::starts_with(&wrong,b"invalid JSON: ") { 14usize } else { 0usize };
+        put(&mut problem,&wrong[skip..wrong.len()]);
+        return NONE;
+    }
+    if !valid(&d,made) { state[0] = 1; put(&mut problem,b"the file does not have the fields of a build history"); return NONE; }
+    made
+}
+
+pub fn read(root: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let dir = folder(&root,false);
+    if dir < 0 {
+        if dir != -2 { let words = host::message(dir); put(&mut problem,&words); }
+        return NONE;
+    }
+    let mut state = [0i64;2];
+    let made = read_from(dir,&mut d,&mut problem,&mut state);
+    let _shut = os_close(dir);
+    made
+}
+
+// The plan of a recorded success whose approval digest this is, copied to
+// `d`. NONE without one.
+pub fn approved_plan(root: &[u8], expected: &[u8], d: &mut Doc) -> usize uses alloc,env,fs {
+    let mut h = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let made = read(&root,&mut h,&mut problem);
+    if made == NONE { return NONE; }
+    for i in 0usize..2 {
+        let name = cert_text::word(b"build release",i);
+        let baseline = find(&h,find(&h,made,b"baselines"),&name);
+        if baseline == NONE || cert_value::kind(&h,baseline) != cert_value::TABLE { continue; }
+        let plan = find(&h,baseline,b"plan");
+        let mut why: Vec<u8> = vec_new();
+        if plan == NONE || cert_value::kind(&h,plan) != cert_value::TABLE || !cmd_record::valid(&h,plan,&mut why) { continue; }
+        let digest = cmd_record::approval_digest(&h,plan);
+        if rc_base::is(&digest,&expected) { return cert_value::graft(&mut d,&h,plan); }
+    }
+    NONE
+}
+
+// What one build or release did. `t` is a table of `d`:
+//   root, mode, plan?, record?, replaced, steps, files?, values, lean, work?,
+//   store?, observed {id: {key, missing, available}}
+pub struct Execution { pub d: Doc, pub t: usize }
+
+pub fn start(root: &[u8], release: bool) -> Execution uses alloc {
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let mut from = root.len();
+    while from > 0 && root[from-1] != 47 decreases from { from -= 1; }
+    let name = cert_text::lossy(&root[from..root.len()]);
+    let mode = rc_base::either(release,b"release",b"build");
+    cert_value::put_text(&mut d,t,b"root",&name);
+    cert_value::put_text(&mut d,t,b"mode",&mode);
+    let steps = cert_value::put_array(&mut d,t,b"steps");
+    cert_value::push_text(&mut d,steps,b"check");
+    let _replaced = cert_value::put_array(&mut d,t,b"replaced");
+    let _values = cert_value::put_table(&mut d,t,b"values");
+    let _observed = cert_value::put_table(&mut d,t,b"observed");
+    cert_value::put_flag(&mut d,t,b"lean",false);
+    Execution { d: d, t: t }
+}
+
+pub fn enter(e: &mut Execution, step: &[u8]) uses alloc {
+    let steps = find(&e.d,e.t,b"steps");
+    let at = cert_value::last(&e.d,steps);
+    if at != NONE && cert_value::text_is(&e.d,at,&step) { return; }
+    cert_value::push_text(&mut e.d,steps,&step);
+}
+
+// An attempt that the plan gate refused ran no step.
+pub fn stopped(e: &mut Execution) uses alloc { let none = cert_value::array(&mut e.d); cert_value::set(&mut e.d,e.t,b"steps",none); }
+
+// An input that this attempt used and the first step it affects. An empty
+// digest means the input is absent.
+pub fn input(e: &mut Execution, name: &[u8], step: &[u8], digest: &[u8]) uses alloc {
+    let row = cert_value::array(&mut e.d);
+    cert_value::push_text(&mut e.d,row,&step);
+    if digest.len() > 0 { cert_value::push_text(&mut e.d,row,&digest); } else { let none = cert_value::null(&mut e.d); cert_value::push(&mut e.d,row,none); }
+    let values = find(&e.d,e.t,b"values");
+    cert_value::set(&mut e.d,values,&name,row);
+}
+
+// Every file of the graph by its path from the root package. A dependency's
+// files are below dependencies/NAME.
+fn snapshot(i: &cmd_inputs::Inputs, d: &mut Doc, files: usize) uses alloc {
+    let mut p = first(&i.d,i.packages);
+    while p != NONE {
+        let name = member(&i.d,p,b"name");
+        let mut dir: Vec<u8> = vec_new();
+        if !is(&name,&i.root) { put(&mut dir,b"dependencies/"); put(&mut dir,&name); }
+        let all = cert_value::last_members(&i.d,find(&i.d,p,b"files"));
+        for k in 0usize..all.len() {
+            let path = cert_value::key(&i.d,all[k]);
+            let digest = cert_value::text(&i.d,all[k]);
+            let mut full = cert_text::copy(&dir);
+            if full.len() > 0 { put(&mut full,b"/"); }
+            put(&mut full,&path);
+            cert_value::put_text(&mut d,files,&full,&digest);
+        }
+        p = next(&i.d,p);
+    }
+    if i.lock.len() > 0 { cert_value::put_text(&mut d,files,&src_lock::FILE,&i.lock); }
+}
+
+// Keep the inputs of the graph that the compiler is about to read, even when
+// the plan gate or the front end then refuses it.
+pub fn observe(e: &mut Execution, i: &cmd_inputs::Inputs, record: &Doc, r: usize, asked: usize, locked: bool, replaced: &cert_text::List) uses alloc {
+    let root = cert_value::string(&mut e.d,&i.root);
+    cert_value::set(&mut e.d,e.t,b"root",root);
+    let names = cert_value::array(&mut e.d);
+    for k in 0usize..cert_text::entries(&replaced) { let words = cert_text::entry(&replaced,k); cert_value::push_text(&mut e.d,names,&words); }
+    cert_value::set(&mut e.d,e.t,b"replaced",names);
+    let made = cmd_record::plan_digest(&record,r);
+    let plan = cert_value::string(&mut e.d,&made);
+    cert_value::set(&mut e.d,e.t,b"plan",plan);
+    keep(&mut e,&record,r);
+    let files = cert_value::table(&mut e.d);
+    snapshot(&i,&mut e.d,files);
+    cert_value::set(&mut e.d,e.t,b"files",files);
+    input(&mut e,b"Makoto toolchain",b"check",&i.toolchain);
+    let mut wanted = i.profile;
+    if asked != cmd_inputs::ANY { wanted = asked; }
+    // One name for every native profile, because the history file is shared
+    // with other versions. The manifest tells them apart.
+    let profile = rc_base::either(wanted == cmd_inputs::LEAN,b"saniwa/0.1",b"makoto-linear/3");
+    let named = cert_digest::of(b"tool",&profile);
+    input(&mut e,b"proof profile",b"goals",&named);
+    // An unlocked build writes the lock, which must not make the next one
+    // look changed.
+    let mode = rc_base::either(locked,b"\x01",b"\0");
+    let flag = cert_digest::of(b"source",&mode);
+    input(&mut e,b"locked mode",b"goals",&flag);
+    if locked { input(&mut e,b"Kamotsu.lock",b"goals",&i.proofs); }
+}
+
+// The plan that a success of this attempt stores.
+pub fn keep(e: &mut Execution, record: &Doc, r: usize) uses alloc { let copy = cert_value::graft(&mut e.d,&record,r); cert_value::set(&mut e.d,e.t,b"record",copy); }
+
+// A plan that names an input which cannot be measured here is not stored.
+pub fn forget(e: &mut Execution) uses alloc { let none = cert_value::null(&mut e.d); cert_value::set(&mut e.d,e.t,b"record",none); }
+
+pub fn lean(e: &mut Execution) uses alloc { let on = cert_value::boolean(&mut e.d,true); cert_value::set(&mut e.d,e.t,b"lean",on); }
+
+fn work(e: &mut Execution) -> usize uses alloc {
+    let there = find(&e.d,e.t,b"work");
+    if there != NONE { return there; }
+    let made = cert_value::put_table(&mut e.d,e.t,b"work");
+    for i in 0usize..7 { let name = cert_text::word(&COUNTS,i); cert_value::put_integer(&mut e.d,made,&name,0); }
+    made
+}
+
+fn count(e: &mut Execution, table: usize, name: &[u8], more: usize) uses alloc {
+    let sum = cert_value::value(&e.d,find(&e.d,table,&name))+more as i64;
+    let made = cert_value::integer(&mut e.d,sum);
+    cert_value::set(&mut e.d,table,&name,made);
+}
+
+// A run of the native producer, with the witness store that it used.
+pub fn search(e: &mut Execution, store: &[u8]) uses alloc {
+    let _made = work(&mut e);
+    if store.len() > 0 { let path = cert_value::string(&mut e.d,&store); cert_value::set(&mut e.d,e.t,b"store",path); }
+    else { let none = cert_value::null(&mut e.d); cert_value::set(&mut e.d,e.t,b"store",none); }
+}
+
+// One goal of that run. `found` is hits, misses, rejected, disabled or
+// unavailable: what the store had for it.
+pub fn goal(e: &mut Execution, id: &[u8], key: &[u8], found: &[u8], stored: bool, searched: bool, replays: usize) uses alloc {
+    let table = work(&mut e);
+    if searched { count(&mut e,table,b"searches",1); }
+    count(&mut e,table,b"replays",replays);
+    count(&mut e,table,&found,1);
+    let row = cert_value::table(&mut e.d);
+    cert_value::put_text(&mut e.d,row,b"key",&key);
+    cert_value::put_flag(&mut e.d,row,b"missing",is(&found,b"misses"));
+    cert_value::put_flag(&mut e.d,row,b"available",stored || is(&found,b"hits"));
+    let observed = find(&e.d,e.t,b"observed");
+    cert_value::set(&mut e.d,observed,&id,row);
+}
+
+// Add a changed input under a key that sorts by step and then by name.
+fn change(out: &mut Doc, set: usize, name: &[u8], prior: &[u8], new: &[u8], step: usize) uses alloc {
+    let mut sorted: Vec<u8> = vec_new();
+    cert_text::byte(&mut sorted,(48+step) as u8);
+    put(&mut sorted,&name);
+    let row = cert_value::table(&mut out);
+    cert_value::put_text(&mut out,row,b"input",&name);
+    put_optional(&mut out,row,b"old",&prior);
+    put_optional(&mut out,row,b"new",&new);
+    let first_step = step_name(step);
+    cert_value::put_text(&mut out,row,b"first_affected_step",&first_step);
+    // A file never has the name of another kind of input at the same step.
+    if find(&out,set,&sorted) == NONE { cert_value::member(&mut out,set,&sorted,row); }
+}
+
+fn put_optional(d: &mut Doc, table: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,table,&name,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,table,&name,none);
+}
+
+fn file_step(name: &[u8]) -> usize { if rc_base::starts(&name,b"proofs/") || cert_text::has(&name,b"/proofs/") { SEARCH } else { CHECK } }
+
+fn text_of(d: &Doc, n: usize) -> Vec<u8> uses alloc { if is_null(&d,n) { return cert_text::copy(b""); } cert_value::text(&d,n) }
+
+// The inputs that differ from a baseline, in the order of their steps and
+// then of their names, added to a list.
+fn changes(e: &Execution, h: &Doc, baseline: usize, out: &mut Doc, list: usize) uses alloc {
+    let set = cert_value::table(&mut out);
+    let earlier = find(&h,baseline,b"inputs");
+    let before = find(&h,earlier,b"files");
+    let after = find(&e.d,e.t,b"files");
+    // Without both complete snapshots, a missing file could be one that the
+    // attempt did not reach.
+    if !is_null(&h,before) && !is_null(&e.d,after) {
+        let left = cert_value::members(&h,before);
+        let right = cert_value::members(&e.d,after);
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < left.len() || j < right.len() {
+            let mut order = 0i32;
+            if i == left.len() { order = 1; }
+            else if j == right.len() { order = -1; }
+            else { order = cert_value::compare_keys(&h,left[i],&e.d,right[j]); }
+            if order < 0 {
+                let name = cert_value::key(&h,left[i]);
+                let prior = cert_value::text(&h,left[i]);
+                change(&mut out,set,&name,&prior,b"",file_step(&name));
+                i += 1;
+            } else if order > 0 {
+                let name = cert_value::key(&e.d,right[j]);
+                let new = cert_value::text(&e.d,right[j]);
+                change(&mut out,set,&name,b"",&new,file_step(&name));
+                j += 1;
+            } else {
+                if cert_value::compare_text(&h,left[i],&e.d,right[j]) != 0 {
+                    let name = cert_value::key(&h,left[i]);
+                    let prior = cert_value::text(&h,left[i]);
+                    let new = cert_value::text(&e.d,right[j]);
+                    change(&mut out,set,&name,&prior,&new,file_step(&name));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    // Only the inputs that this attempt saw. A package that did not parse
+    // never chose a linker.
+    let mut c = first(&e.d,find(&e.d,e.t,b"values"));
+    while c != NONE {
+        let name = cert_value::key(&e.d,c);
+        let new = text_of(&e.d,cert_value::last(&e.d,c));
+        let row = find(&h,find(&h,earlier,b"values"),&name);
+        let mut prior: Vec<u8> = vec_new();
+        if row != NONE { let words = text_of(&h,cert_value::last(&h,row)); put(&mut prior,&words); }
+        if !is(&prior,&new) { change(&mut out,set,&name,&prior,&new,step_of(&e.d,first(&e.d,c))); }
+        c = next(&e.d,c);
+    }
+    let all = cert_value::members(&out,set);
+    for i in 0usize..all.len() { let copy = duplicate(&mut out,all[i]); cert_value::push(&mut out,list,copy); }
+}
+
+// A change without the key that sorted it.
+fn duplicate(d: &mut Doc, n: usize) -> usize uses alloc {
+    let row = cert_value::table(&mut d);
+    for i in 0usize..4 {
+        let name = cert_text::word(b"input old new first_affected_step",i);
+        let words = text_of(&d,find(&d,n,&name));
+        put_optional(&mut d,row,&name,&words);
+    }
+    row
+}
+
+// The new history after this attempt, from the previous one.
+fn next_history(e: &Execution, h: &Doc, prior: usize, code: i32, out: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut out);
+    let baselines = cert_value::put_table(&mut out,made,b"baselines");
+    let mode = member(&e.d,e.t,b"mode");
+    let mut baseline = NONE;
+    if prior != NONE {
+        for i in 0usize..2 {
+            let name = cert_text::word(b"build release",i);
+            let one = find(&h,find(&h,prior,b"baselines"),&name);
+            if one == NONE { continue; }
+            if is(&name,&mode) { baseline = one; }
+            let copy = cert_value::graft(&mut out,&h,one);
+            cert_value::member(&mut out,baselines,&name,copy);
+        }
+    }
+    let row = cert_value::put_table(&mut out,made,b"latest");
+    let root = member(&e.d,e.t,b"root");
+    cert_value::put_text(&mut out,row,b"root",&root);
+    cert_value::put_text(&mut out,row,b"mode",&mode);
+    cert_value::put_integer(&mut out,row,b"exit_code",code as i64);
+    let plan = text_of(&e.d,find(&e.d,e.t,b"plan"));
+    put_optional(&mut out,row,b"plan",&plan);
+    let replaced = find(&e.d,e.t,b"replaced");
+    let swapped = cert_value::size(&e.d,replaced) > 0;
+    if swapped { let copy = cert_value::graft(&mut out,&e.d,replaced); cert_value::member(&mut out,row,b"replaced",copy); }
+    let steps = cert_value::graft(&mut out,&e.d,find(&e.d,e.t,b"steps"));
+    cert_value::member(&mut out,row,b"steps",steps);
+    cert_value::put_flag(&mut out,row,b"compared",baseline != NONE);
+    let list = cert_value::put_array(&mut out,row,b"changes");
+    if baseline != NONE { changes(&e,&h,baseline,&mut out,list); }
+    cert_value::put_flag(&mut out,row,b"lean_attempted",cert_value::is_true(&e.d,find(&e.d,e.t,b"lean")));
+    let store = text_of(&e.d,find(&e.d,e.t,b"store"));
+    let observed = find(&e.d,e.t,b"observed");
+    let done = find(&e.d,e.t,b"work");
+    if done == NONE { put_optional(&mut out,row,b"work",b""); }
+    else {
+        let copy = cert_value::graft(&mut out,&e.d,done);
+        cert_value::member(&mut out,row,b"work",copy);
+        let evicted = cert_value::put_array(&mut out,copy,b"evicted");
+        let mut same = false;
+        if baseline != NONE && store.len() > 0 { let earlier = text_of(&h,find(&h,baseline,b"store")); same = is(&earlier,&store); }
+        if same {
+            let all = cert_value::members(&e.d,observed);
+            for i in 0usize..all.len() {
+                let id = cert_value::key(&e.d,all[i]);
+                let key = member(&e.d,all[i],b"key");
+                let known = find(&h,find(&h,baseline,b"available"),&id);
+                if cert_value::is_true(&e.d,find(&e.d,all[i],b"missing")) && known != NONE && cert_value::text_is(&h,known,&key) { cert_value::push_text(&mut out,evicted,&id); }
+            }
+        }
+    }
+    // An attempt with replacements used sources that no lock or manifest
+    // selects. The next ordinary build still compares with the last
+    // ordinary success.
+    if code != 0 || swapped { return made; }
+    let own = cert_value::table(&mut out);
+    let inputs = cert_value::put_table(&mut out,own,b"inputs");
+    let files = find(&e.d,e.t,b"files");
+    if is_null(&e.d,files) { put_optional(&mut out,inputs,b"files",b""); }
+    else { let copy = cert_value::graft(&mut out,&e.d,files); cert_value::member(&mut out,inputs,b"files",copy); }
+    let values = cert_value::graft(&mut out,&e.d,find(&e.d,e.t,b"values"));
+    cert_value::member(&mut out,inputs,b"values",values);
+    put_optional(&mut out,own,b"store",&store);
+    let available = cert_value::put_table(&mut out,own,b"available");
+    let mut o = first(&e.d,observed);
+    while o != NONE {
+        if cert_value::is_true(&e.d,find(&e.d,o,b"available")) {
+            let id = cert_value::key(&e.d,o);
+            let key = member(&e.d,o,b"key");
+            cert_value::put_text(&mut out,available,&id,&key);
+        }
+        o = next(&e.d,o);
+    }
+    let record = find(&e.d,e.t,b"record");
+    if !is_null(&e.d,record) { let copy = cert_value::graft(&mut out,&e.d,record); cert_value::member(&mut out,own,b"plan",copy); }
+    cert_value::set(&mut out,baselines,&mode,own);
+    made
+}
+
+// Compare with the baseline and publish the new history. The lock of the
+// root covers only this, not the build. False with the reason.
+fn persist(r: &mut Reporter, e: &Execution, root: &[u8], code: i32, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let dir = folder(&root,true);
+    if dir < 0 { let words = host::message(dir); put(&mut problem,&words); return false; }
+    let lock = host_calls::sys_open_in(dir,&LOCK,2,438);
+    if lock < 0 {
+        let words = host::message(lock);
+        put(&mut problem,&words);
+        let _shut = os_close(dir);
+        return false;
+    }
+    let mut h = cert_value::new();
+    let mut fault: Vec<u8> = vec_new();
+    let mut state = [0i64;2];
+    let prior = read_from(dir,&mut h,&mut fault,&mut state);
+    let mut rc = 0i64;
+    if state[0] == 1 {
+        let words = fill(b"starting a new build history because {}/target/kamotsu/{} is unreadable: {}",&root,&FILE,&fault);
+        cmd_report::warn(&mut r,b"K0002",&words);
+    } else if prior == NONE && state[1] != -2 { rc = state[1]; }
+    if rc == 0 {
+        let mut out = cert_value::new();
+        let made = next_history(&e,&h,prior,code,&mut out);
+        let bytes = cert_value::canonical(&out,made);
+        rc = host::publish_in(dir,&FILE,&bytes);
+    }
+    let _free = os_close(lock);
+    let _shut = os_close(dir);
+    if rc >= 0 { return true; }
+    let words = host::message(rc);
+    put(&mut problem,&words);
+    false
+}
+
+// Record the attempt. A history that cannot be written is a warning.
+pub fn finish(r: &mut Reporter, e: &Execution, root: &[u8], code: i32) uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    let mut stored = false;
+    let is_folder = match host::look(&root,true) { Ok(f) => f.kind == host::DIRECTORY, Err(_) => false, };
+    if is_folder {
+        stored = persist(&mut r,&e,&root,code,&mut problem);
+        if !stored { let words = fill(b"could not record build history: {}",&problem,b"",b""); cmd_report::warn(&mut r,b"K0002",&words); }
+    }
+    if !r.json { return; }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let name = member(&e.d,e.t,b"root");
+    let mode = member(&e.d,e.t,b"mode");
+    let plan = text_of(&e.d,find(&e.d,e.t,b"plan"));
+    cert_value::put_text(&mut d,t,b"root",&name);
+    cert_value::put_text(&mut d,t,b"operation",&mode);
+    put_optional(&mut d,t,b"plan_digest",&plan);
+    cert_value::put_integer(&mut d,t,b"exit_code",code as i64);
+    cert_value::put_flag(&mut d,t,b"recorded",stored);
+    let copy = cert_value::graft(&mut d,&e.d,find(&e.d,e.t,b"replaced"));
+    cert_value::member(&mut d,t,b"replaced",copy);
+    cmd_report::record(&r,b"build-history",&mut d,t);
+}
+
+// `kamotsu why --rebuild STEP`
+
+fn reached(d: &Doc, a: usize, step: usize) -> usize uses alloc {
+    let mut i = 0usize;
+    let mut s = first(&d,find(&d,a,b"steps"));
+    while s != NONE { if step_of(&d,s) == step { return i; } i += 1; s = next(&d,s); }
+    NONE
+}
+
+fn tally(d: &Doc, a: usize, name: &[u8]) -> i64 {
+    let table = find(&d,a,b"work");
+    if is_null(&d,table) { return 0; }
+    cert_value::value(&d,find(&d,table,&name))
+}
+
+fn status_of(d: &Doc, a: usize, step: usize) -> Vec<u8> uses alloc {
+    if reached(&d,a,step) == NONE { return cert_text::copy(b"not-run"); }
+    if step == SEARCH || step == REPLAY {
+        // The counts of the native producer do not cover what Lean did.
+        if cert_value::is_true(&d,find(&d,a,b"lean_attempted")) { return cert_text::copy(b"attempted"); }
+        let name = rc_base::either(step == SEARCH,b"searches",b"replays");
+        if !is_null(&d,find(&d,a,b"work")) && tally(&d,a,&name) == 0 { return cert_text::copy(b"skipped"); }
+    }
+    let failed = cert_value::value(&d,find(&d,a,b"exit_code")) != 0;
+    if failed && step_of(&d,cert_value::last(&d,find(&d,a,b"steps"))) == step { return cert_text::copy(b"failed"); }
+    cert_text::copy(b"completed")
+}
+
+fn reason(out: &mut Doc, list: usize, words: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc { let line = fill(&words,&a,&b,&c); cert_value::push_text(&mut out,list,&line); }
+
+fn shown_count(n: i64) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); cert_text::signed(&mut out,n); out }
+
+fn reasons(d: &Doc, a: usize, step: usize, changed: bool, out: &mut Doc, list: usize) uses alloc {
+    let mode = member(&d,a,b"mode");
+    if reached(&d,a,step) == NONE { reason(&mut out,list,b"The recorded {} did not reach this step.",&mode,b"",b""); return; }
+    let replaced = find(&d,a,b"replaced");
+    if replaced != NONE && cert_value::size(&d,replaced) > 0 {
+        let names = cmd_inputs::joined(&d,replaced,b", ");
+        reason(&mut out,list,b"This {} used local replacements ({}). Replaced attempts are compared with the last ordinary success but never become a baseline.",&mode,&names,b"");
+    }
+    if !cert_value::is_true(&d,find(&d,a,b"compared")) { reason(&mut out,list,b"This root has no earlier successful {} to compare.",&mode,b"",b""); }
+    else if is_null(&d,find(&d,a,b"plan")) { reason(&mut out,list,b"Package discovery stopped before it produced a complete input snapshot.",b"",b"",b""); }
+    else if !changed { reason(&mut out,list,b"The observed inputs for this step match the previous successful build of this kind.",b"",b"",b""); }
+    if step == SEARCH || step == REPLAY {
+        if cert_value::is_true(&d,find(&d,a,b"lean_attempted")) { reason(&mut out,list,b"The Lean producer was invoked. Per-witness counts cover the native checker.",b"",b"",b""); }
+        let table = find(&d,a,b"work");
+        if !is_null(&d,table) {
+            let searches = shown_count(tally(&d,a,b"searches"));
+            let replays = shown_count(tally(&d,a,b"replays"));
+            let hits = shown_count(tally(&d,a,b"hits"));
+            reason(&mut out,list,b"Native proof work ran {} searches and {} witness replays. Cache lookups supplied {} accepted witnesses.",&searches,&replays,&hits);
+            let lost = cert_value::size(&d,find(&d,table,b"evicted"));
+            if lost > 0 { let count_text = shown_count(lost as i64); reason(&mut out,list,b"The cache was missing {} previously available witnesses for the same keys (evicted).",&count_text,b"",b""); }
+            let rejected = tally(&d,a,b"rejected");
+            if rejected > 0 { let count_text = shown_count(rejected); reason(&mut out,list,b"{} cached witness candidates were rejected before reuse.",&count_text,b"",b""); }
+            let disabled = tally(&d,a,b"disabled");
+            let unavailable = tally(&d,a,b"unavailable");
+            if disabled > 0 || unavailable > 0 {
+                let off = shown_count(disabled);
+                let gone = shown_count(unavailable);
+                reason(&mut out,list,b"Cache lookups were disabled for {} obligations and unavailable for {}.",&off,&gone,b"");
+            }
+        }
+    }
+    if step == REPLAY { reason(&mut out,list,b"Proof admission requires replay of each witness, including a cache hit.",b"",b"",b""); }
+    if step == NATIVE && is(&mode,b"release") { reason(&mut out,list,b"Every release reproduces the artifact and compares the bytes.",b"",b"",b""); }
+}
+
+// The changes that the selected step can depend on. Source policy comes
+// before native code in a build and after it in a release, so the order is
+// the recorded one.
+fn relevant(d: &Doc, a: usize, step: usize, out: &mut Doc, list: usize) uses alloc {
+    let limit = reached(&d,a,step);
+    let mut c = first(&d,find(&d,a,b"changes"));
+    while c != NONE {
+        let own = step_of(&d,find(&d,c,b"first_affected_step"));
+        let mut counts = own <= step;
+        if limit != NONE { let at = reached(&d,a,own); counts = at != NONE && at <= limit; }
+        if counts { let copy = cert_value::graft(&mut out,&d,c); cert_value::push(&mut out,list,copy); }
+        c = next(&d,c);
+    }
+}
+
+fn show(r: &Reporter, d: &Doc, a: usize, step: usize, out: &Doc, t: usize) uses alloc,io {
+    let root = member(&d,a,b"root");
+    let mode = member(&d,a,b"mode");
+    let name = step_name(step);
+    let status = member(&out,t,b"step_status");
+    let code = shown_count(cert_value::value(&d,find(&d,a,b"exit_code")));
+    let mut head = fill(b"{} {} \xc2\xb7 {}",&root,&mode,&name);
+    let tail = fill(b" \xc2\xb7 {} (build exit {})\n",&status,&code,b"");
+    put(&mut head,&tail);
+    cmd_report::text(&r,&head);
+    let mut c = first(&out,find(&out,t,b"changes"));
+    while c != NONE {
+        let input_name = member(&out,c,b"input");
+        let mut prior = text_of(&out,find(&out,c,b"old"));
+        let mut new = text_of(&out,find(&out,c,b"new"));
+        if prior.len() == 0 { put(&mut prior,b"absent"); }
+        if new.len() == 0 { put(&mut new,b"absent"); }
+        let step_words = member(&out,c,b"first_affected_step");
+        let line = fill(b"  {}  {} \xe2\x86\x92 {}",&input_name,&prior,&new);
+        cmd_report::text(&r,&line);
+        let end = fill(b"  (first affects {})\n",&step_words,b"",b"");
+        cmd_report::text(&r,&end);
+        c = next(&out,c);
+    }
+    let mut w = first(&out,find(&out,t,b"reasons"));
+    while w != NONE { let words = cert_value::text(&out,w); let line = fill(b"  {}\n",&words,b"",b""); cmd_report::text(&r,&line); w = next(&out,w); }
+}
+
+// Explain the step of the last attempt from what was recorded.
+pub fn why(r: &mut Reporter, root: &[u8], name: &[u8]) -> i32 uses alloc,env,fs,io {
+    let step = match cert_text::word_index(&STEPS,&name) { Some(i) => i, None => NONE, };
+    if step == NONE {
+        let words = fill(b"unknown rebuild step `{}`. Choose check, goals, search, replay, native, policy or publish",&name,b"",b"");
+        cmd_report::refuse(&mut r,b"K0001",&words);
+        return 2;
+    }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let h = read(&root,&mut d,&mut problem);
+    if problem.len() > 0 {
+        let words = fill(b"cannot read build history {}/target/kamotsu/{}: {}",&root,&FILE,&problem);
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return 1;
+    }
+    let mut a = NONE;
+    if h != NONE { a = find(&d,h,b"latest"); }
+    if is_null(&d,a) {
+        let words = fill(b"no build history for {}; run `kamotsu build` for this root first",&root,b"",b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return 1;
+    }
+    let mut out = cert_value::new();
+    let t = cert_value::table(&mut out);
+    for i in 0usize..6 {
+        let to = cert_text::word(b"root operation exit_code plan_digest has_baseline lean_attempted",i);
+        let from = cert_text::word(b"root mode exit_code plan compared lean_attempted",i);
+        let part = find(&d,a,&from);
+        if part == NONE { put_optional(&mut out,t,&to,b""); continue; }
+        let copy = cert_value::graft(&mut out,&d,part);
+        cert_value::member(&mut out,t,&to,copy);
+    }
+    let status = status_of(&d,a,step);
+    cert_value::put_text(&mut out,t,b"step",&name);
+    cert_value::put_text(&mut out,t,b"step_status",&status);
+    let replaced = find(&d,a,b"replaced");
+    if replaced == NONE { let _none = cert_value::put_array(&mut out,t,b"replaced"); }
+    else { let copy = cert_value::graft(&mut out,&d,replaced); cert_value::member(&mut out,t,b"replaced",copy); }
+    let list = cert_value::put_array(&mut out,t,b"changes");
+    relevant(&d,a,step,&mut out,list);
+    let lead = first(&out,list);
+    let mut first_step: Vec<u8> = vec_new();
+    if lead != NONE { let words = member(&out,lead,b"first_affected_step"); put(&mut first_step,&words); }
+    put_optional(&mut out,t,b"first_affected_step",&first_step);
+    cert_value::put_flag(&mut out,t,b"required_replay",step == REPLAY && reached(&d,a,step) != NONE && tally(&d,a,b"replays") > 0);
+    let work_done = find(&d,a,b"work");
+    if is_null(&d,work_done) { put_optional(&mut out,t,b"native_proof_work",b""); }
+    else { let copy = cert_value::graft(&mut out,&d,work_done); cert_value::member(&mut out,t,b"native_proof_work",copy); }
+    let given = cert_value::put_array(&mut out,t,b"reasons");
+    reasons(&d,a,step,lead != NONE,&mut out,given);
+    if r.json { cmd_report::record(&r,b"rebuild",&mut out,t); } else { show(&r,&d,a,step,&out,t); }
+    0
+}

@@ -1,0 +1,138 @@
+use ml_normal::sf_quantile;
+use ml_real::{INFINITY, NAN, is_finite, is_nan};
+use ml_stats_sums::{ZERO, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_product, two_sum};
+use ml_survival_curve::is_lined;
+
+/// 2^-50.
+const NEAR: f64 = 8.881784197001252e-16;
+
+/// The first place at which `ys` is at most `y`. A NaN never is.
+fn first_below(ys: &[f64], y: f64) -> usize {
+    for k in 0..ys.len() {
+        if ys[k] <= y {
+            return k;
+        }
+    }
+    ys.len()
+}
+
+fn at(xs: &[f64], k: usize) -> f64 {
+    if k < xs.len() { xs[k] } else { INFINITY }
+}
+
+/// The next time after place `k` with an event, infinite when there is none.
+fn next_event(times: &[f64], events: &[f64], k: usize) -> f64 {
+    for i in 0..times.len() {
+        if i > k && i < events.len() && events[i] > 0.0 {
+            return times[i];
+        }
+    }
+    INFINITY
+}
+
+/// The middle of two times. Their sum could overflow.
+fn middle(a: f64, b: f64) -> f64 {
+    0.5 * a + 0.5 * b
+}
+
+pub fn quantile(c: &Curve, share: f64) -> Result<Quantile, Error> {
+    if !(share > 0.0 && share < 1.0) {
+        return Err(Error::Domain);
+    }
+    if !is_lined(&c) {
+        return Err(Error::Shape);
+    }
+    let y = 1.0 - share;
+    let k = first_below(&c.survival, y + NEAR);
+    let mut estimate = at(&c.times, k);
+    if k < c.survival.len() && c.survival[k] >= y - NEAR {
+        let next = next_event(&c.times, &c.events, k);
+        if next < INFINITY {
+            estimate = middle(estimate, next);
+        }
+    }
+    // Where the survival is 0 the curve has no interval, but its lower end cannot be higher.
+    let gone = first_below(&c.survival, 0.0);
+    let lower = first_below(&c.low, y);
+    let low = at(&c.times, if gone < lower { gone } else { lower });
+    let high = at(&c.times, first_below(&c.high, y));
+    Ok(Quantile { share: share, estimate: estimate, low: low, high: high, level: c.level })
+}
+
+pub fn median(c: &Curve) -> Result<Quantile, Error> {
+    quantile(&c, 0.5)
+}
+
+pub fn last_time(c: &Curve) -> f64 {
+    let n = c.times.len();
+    if n == 0 { NAN } else { c.times[n - 1] }
+}
+
+/// `b - a` exactly.
+fn width(a: f64, b: f64) -> Pair {
+    two_sum(b, -a)
+}
+
+#[derive(Copy)]
+struct Area {
+    area: Pair,
+    variance: Pair,
+}
+
+/// `d / (n (n - d))` for the events `d` among `n` at risk, after which the survival is `s` and was
+/// `before`. When few stay, `n - d` has lost its digits, and `n s / before` has them.
+fn part_of(d: f64, n: f64, s: f64, before: f64) -> Pair {
+    let rest = width(d, n);
+    let stay = if rest.hi >= 0.5 * n { rest } else { pair_div(two_product(n, s), plain(before)) };
+    pair_div(pair_div(plain(d), plain(n)), stay)
+}
+
+/// The area up to the horizon and the variance, from the horizon backward.
+fn area(times: &[f64], s: &[f64], events: &[f64], risk: &[f64], horizon: f64) -> Area {
+    let mut a = ZERO;
+    let mut v = ZERO;
+    let mut next = horizon;
+    let n = times.len();
+    for i in 0..n {
+        let k = n - 1 - i;
+        if k < s.len() && k < events.len() && k < risk.len() && times[k] < horizon {
+            a = pair_add(a, pair_mul(width(times[k], next), plain(s[k])));
+            next = times[k];
+            if events[k] > 0.0 && s[k] > 0.0 {
+                let before = if k == 0 { 1.0 } else { s[k - 1] };
+                let share = part_of(events[k], risk[k], s[k], before);
+                v = pair_add(v, pair_mul(pair_mul(a, a), share));
+            }
+        }
+    }
+    Area { area: pair_add(a, plain(next)), variance: v }
+}
+
+pub fn restricted_mean(c: &Curve, horizon: f64) -> Result<Mean, Error> {
+    if !is_lined(&c) {
+        return Err(Error::Shape);
+    }
+    let n = c.times.len();
+    if !(horizon > 0.0 && is_finite(horizon)) || n == 0 {
+        return Err(Error::Domain);
+    }
+    if horizon > c.times[n - 1] && c.survival[n - 1] > 0.0 {
+        return Err(Error::Domain);
+    }
+    let a = area(&c.times, &c.survival, &c.events, &c.at_risk, horizon);
+    let root = pair_sqrt(a.variance);
+    let error = if c.robust { NAN } else { root.hi + root.lo };
+    let estimate = a.area.hi + a.area.lo;
+    let half = sf_quantile(0.5 * (1.0 - c.level)) * error;
+    Ok(
+        Mean {
+            horizon: horizon,
+            estimate: estimate,
+            error: error,
+            low: estimate - half,
+            high: estimate + half,
+            level: c.level,
+        },
+    )
+}

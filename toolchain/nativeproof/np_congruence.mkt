@@ -1,0 +1,376 @@
+// Whether the premises and the negation of a claim can hold together.
+// Equality is a congruence for every constructor without a binder.
+use np_classes::Arena;
+use np_classes::Classes;
+use np_classes::NO;
+use np_classes::NO_NODE;
+use np_classes::ONE;
+use np_classes::YES;
+use np_classes::ZERO;
+use np_classes::assign;
+use np_classes::kid;
+use np_classes::kid_count;
+use np_classes::merge;
+use np_classes::node_count;
+use np_classes::parse;
+use np_classes::root;
+use np_classes::truth;
+use np_goal::Goal;
+use np_order::OrderWork;
+use np_term::F_DECIDE;
+use np_term::F_TOBOOL;
+use np_term::constant;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UPDATE;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+
+const ORDERED: usize = 6000000;
+const WORK: usize = 250000;
+
+// The states of a propagation.
+pub const IMPOSSIBLE: u64 = 0;
+pub const OPEN: u64 = 1;
+pub const LIMIT: u64 = 2;
+
+pub struct Pass {
+    pub work: usize,
+    // A proposition to split on, or NO_NODE.
+    pub split: usize,
+    // The constant and the constructor of each class, plus one for the
+    // latter. A constant is the address of its term.
+    constants: Vec<u64>,
+    shapes: Vec<u64>,
+    // The classes of the subterms of all nodes, and an open hash table from
+    // a head with its classes to the last node of that form plus one.
+    reps: Vec<u64>,
+    buckets: Vec<u64>,
+}
+
+fn rigid(k: u64) -> bool { k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == UNIT || k == INT || k == NAT || k == NONE || k == CTOR }
+
+fn fill(v: &mut Vec<u64>, n: usize) uses alloc {
+    let have = v.len();
+    for i in 0usize..have { v[i] = 0; }
+    for i in have..n { push(&mut v,0); }
+}
+
+// The complete truth table of an operator, in every direction. Answer false
+// if no row agrees with the known values.
+fn gate(c: &mut Classes, r: usize, x: usize, y: usize, op: u64) -> bool {
+    let ids = [x,y,r];
+    let mut known = [0usize;3];
+    for i in 0usize..3 { known[i] = truth(&mut c,ids[i]); }
+    // Bit 0 stands for a row with the value false and bit 1 for true.
+    let mut seen = [0u64;3];
+    for row in 0u64..4 {
+        let a = row >= 2;
+        let b = row % 2 == 1;
+        let mut v = a == b;
+        if op == AND { v = a && b; } else if op == OR { v = a || b; } else if op == IMP { v = !a || b; }
+        let agrees = (known[0] == NO_NODE || (known[0] == YES) == a) && (known[1] == NO_NODE || (known[1] == YES) == b) && (known[2] == NO_NODE || (known[2] == YES) == v);
+        if !agrees { continue; }
+        seen[0] = seen[0] | (if a { 2u64 } else { 1u64 });
+        seen[1] = seen[1] | (if b { 2u64 } else { 1u64 });
+        seen[2] = seen[2] | (if v { 2u64 } else { 1u64 });
+    }
+    if seen[0] == 0 { return false; }
+    for i in 0usize..3 { if seen[i] != 3 { assign(&mut c,ids[i],seen[i] == 2); } }
+    true
+}
+
+fn symmetric(op: u64) -> bool { op == EQ || op == NE || op == IFF || op == ADD || op == MUL || op == AND || op == OR }
+
+// The last node with the head and the classes of node `i`, or NO_NODE. Node
+// `i` takes its place.
+fn canonical(a: &Arena, p: &mut Pass, i: usize) -> usize {
+    let from = a.starts[i] as usize;
+    let end = a.starts[i+1] as usize;
+    let mut h = a.shapes[i] *% 11400714819323198485;
+    for j in from..end { h = (h ^ (h >> 31) ^ p.reps[j]) *% 14029467366897019727; }
+    let size = p.buckets.len();
+    let mut at = ((h >> 20) % (size as u64)) as usize;
+    while p.buckets[at] != 0 {
+        let other = (p.buckets[at]-1) as usize;
+        if a.shapes[other] == a.shapes[i] && kid_count(&a,other) == end-from {
+            let start = a.starts[other] as usize;
+            let mut same = true;
+            for j in 0usize..end-from { if p.reps[start+j] != p.reps[from+j] { same = false; } }
+            if same { p.buckets[at] = (i as u64)+1; return other; }
+        }
+        at = if at+1 == size { 0usize } else { at+1 };
+    }
+    p.buckets[at] = (i as u64)+1;
+    NO_NODE
+}
+
+// Join nodes with equal heads and arguments. Answer false if one class has
+// two constants.
+fn congruences(a: &Arena, c: &mut Classes, p: &mut Pass, t: &Terms) -> bool uses alloc {
+    let n = node_count(&a);
+    fill(&mut p.constants,n);
+    fill(&mut p.shapes,n);
+    fill(&mut p.buckets,2*n+1);
+    for i in 0usize..n {
+        let r = root(&mut c,i);
+        let h = a.heads[i];
+        if h == np_classes::ATOM {
+            let x = a.data[i];
+            if !rigid(kind(&t,x)) { continue; }
+            if p.constants[r] != 0 && p.constants[r] != x { return false; }
+            p.constants[r] = x;
+            continue;
+        }
+        let from = a.starts[i] as usize;
+        for j in from..(a.starts[i+1] as usize) { let q = root(&mut c,a.kids[j] as usize); p.reps[j] = q as u64; }
+        if h == INFIX && symmetric(a.data[i]) && p.reps[from] > p.reps[from+1] {
+            let q = p.reps[from];
+            p.reps[from] = p.reps[from+1];
+            p.reps[from+1] = q;
+        }
+        let other = canonical(&a,&mut p,i);
+        if other != NO_NODE { merge(&mut c,i,other); }
+        if h == STRUCT || h == LIST || h == UPDATE { p.shapes[r] = (i as u64)+1; }
+    }
+    true
+}
+
+fn opposite(c: &mut Classes, x: usize, y: usize) {
+    if x == YES { assign(&mut c,y,false); }
+    else if x == NO { assign(&mut c,y,true); }
+    else if x == ONE { merge(&mut c,y,ZERO); }
+    else if x == ZERO { merge(&mut c,y,ONE); }
+}
+
+fn equality(a: &Arena, c: &mut Classes, p: &Pass, i: usize) {
+    let positive = a.data[i] == EQ;
+    let x = root(&mut c,kid(&a,i,0));
+    let y = root(&mut c,kid(&a,i,1));
+    let state = truth(&mut c,i);
+    if state != NO_NODE && (state == YES) == positive { merge(&mut c,x,y); }
+    if x == y { assign(&mut c,i,positive); }
+    let u = p.constants[x];
+    let v = p.constants[y];
+    if u != 0 && v != 0 { assign(&mut c,i,(u == v) == positive); }
+    let after = truth(&mut c,i);
+    if after != NO_NODE && (after == YES) != positive { opposite(&mut c,x,y); opposite(&mut c,y,x); }
+}
+
+fn comparison(a: &Arena, c: &mut Classes, p: &Pass, i: usize, t: &Terms) {
+    let op = a.data[i];
+    let x = root(&mut c,kid(&a,i,0));
+    let y = root(&mut c,kid(&a,i,1));
+    if x == y { assign(&mut c,i,op == LE || op == GE); }
+    let u = p.constants[x];
+    let v = p.constants[y];
+    if u == 0 || v == 0 { return; }
+    if kind(&t,u) != INT || kind(&t,v) != INT { return; }
+    let less = np_num::less(&t,u,v);
+    let mut holds = less;
+    if op == LE { holds = less || u == v; }
+    else if op == GE { holds = !less; }
+    else if op == GT { holds = !less && u != v; }
+    assign(&mut c,i,holds);
+}
+
+fn conditional(a: &Arena, c: &mut Classes, p: &mut Pass, i: usize) {
+    let test = truth(&mut c,kid(&a,i,0));
+    if test != NO_NODE { merge(&mut c,i,kid(&a,i,if test == YES { 1usize } else { 2usize })); return; }
+    let x = root(&mut c,kid(&a,i,1));
+    let y = root(&mut c,kid(&a,i,2));
+    if x == y { merge(&mut c,i,kid(&a,i,1)); }
+    else if truth(&mut c,i) != NO_NODE { p.split = kid(&a,i,0); }
+}
+
+fn projection(a: &Arena, c: &mut Classes, p: &Pass, i: usize, t: &Terms) {
+    let s = p.shapes[root(&mut c,kid(&a,i,0))] as usize;
+    if s == 0 { return; }
+    let whole = s-1;
+    if a.heads[whole] == UPDATE { if a.data[whole] == a.data[i] { merge(&mut c,i,kid(&a,whole,1)); } }
+    if a.heads[whole] != STRUCT { return; }
+    for j in 0usize..kid_count(&a,whole) {
+        if arg(&t,a.data[whole],2*j+1) == a.data[i] { merge(&mut c,i,kid(&a,whole,j)); return; }
+    }
+}
+
+// What the value of a node says about the values of its subterms and back.
+fn consequences(a: &Arena, c: &mut Classes, p: &mut Pass, i: usize, t: &Terms) -> bool {
+    let h = a.heads[i];
+    let r = root(&mut c,i);
+    if h == INFIX {
+        let op = a.data[i];
+        if op == EQ || op == NE { equality(&a,&mut c,&p,i); return true; }
+        if op >= LT && op <= GE { comparison(&a,&mut c,&p,i,&t); return true; }
+        if op < AND { return true; }
+        let x = kid(&a,i,0);
+        let y = kid(&a,i,1);
+        if !gate(&mut c,i,x,y,op) { return false; }
+        if truth(&mut c,i) != NO_NODE && truth(&mut c,x) == NO_NODE && truth(&mut c,y) == NO_NODE { p.split = x; }
+        return true;
+    }
+    if h == NOT {
+        let x = kid(&a,i,0);
+        let v = truth(&mut c,x);
+        if v != NO_NODE { assign(&mut c,i,v == NO); }
+        let w = truth(&mut c,i);
+        if w != NO_NODE { assign(&mut c,x,w == NO); }
+    }
+    else if h == BNOT {
+        let x = kid(&a,i,0);
+        let u = root(&mut c,i);
+        if u == ONE { merge(&mut c,x,ZERO); } else if u == ZERO { merge(&mut c,x,ONE); }
+        let v = root(&mut c,x);
+        if v == ONE { merge(&mut c,i,ZERO); } else if v == ZERO { merge(&mut c,i,ONE); }
+    }
+    else if h == ITE { conditional(&a,&mut c,&mut p,i); }
+    else if h == PROJ { projection(&a,&mut c,&p,i,&t); }
+    else if h == APP && kid_count(&a,i) == 2 {
+        let f = kid(&a,i,0);
+        if a.heads[f] != np_classes::ATOM { return true; }
+        let name = constant(&t,a.data[f]);
+        if name != F_DECIDE && name != F_TOBOOL { return true; }
+        let x = kid(&a,i,1);
+        let v = truth(&mut c,x);
+        if v != NO_NODE { merge(&mut c,i,if v == YES { ONE } else { ZERO }); }
+        if r == ONE { assign(&mut c,x,true); } else if r == ZERO { assign(&mut c,x,false); }
+    }
+    true
+}
+
+// Every consequence of the known values. An open state may name a
+// proposition to split on.
+pub fn propagate(a: &Arena, c: &mut Classes, p: &mut Pass, order: &mut OrderWork, t: &Terms) -> u64 uses alloc {
+    let n = node_count(&a);
+    if p.work < n { return LIMIT; }
+    while p.work >= n {
+        p.work -= n;
+        p.split = NO_NODE;
+        c.changed = false;
+        if !congruences(&a,&mut c,&mut p,&t) { return IMPOSSIBLE; }
+        // The maps of the pass need the classes that it started with.
+        if c.changed { continue; }
+        for i in 0usize..n { if !consequences(&a,&mut c,&mut p,i,&t) { return IMPOSSIBLE; } }
+        if !c.changed && order.left > 0 { if !np_order::propagate(&a,&mut c,&mut order,&t) { return IMPOSSIBLE; } }
+        if !c.changed { return OPEN; }
+    }
+    LIMIT
+}
+
+fn refutes(a: &Arena, before: &Classes, depth: usize, p: &mut Pass, order: &mut OrderWork, t: &Terms) -> bool uses alloc {
+    let mut c = np_classes::copy_classes(&before);
+    let state = propagate(&a,&mut c,&mut p,&mut order,&t);
+    if state == IMPOSSIBLE { return true; }
+    if state == LIMIT || p.split == NO_NODE || depth >= 8 { return false; }
+    let split = p.split;
+    let mut first = np_classes::copy_classes(&c);
+    assign(&mut first,split,true);
+    if !refutes(&a,&first,depth+1,&mut p,&mut order,&t) { return false; }
+    assign(&mut c,split,false);
+    refutes(&a,&c,depth+1,&mut p,&mut order,&t)
+}
+
+// Room for the passes over an arena.
+pub fn new_pass(a: &Arena, work: usize) -> Pass uses alloc {
+    let mut p = Pass { work: work, split: NO_NODE, constants: vec_new(), shapes: vec_new(), reps: vec_new(), buckets: vec_new() };
+    fill(&mut p.reps,a.kids.len());
+    p
+}
+
+// The values of a counterexample: every premise holds and the claim does
+// not. Answer false if the goal is too large.
+pub fn counterexample(g: &Goal, a: &mut Arena, c: &mut Classes, t: &mut Terms) -> bool uses alloc {
+    let claim = parse(&mut a,g.claim,0,&mut t);
+    if claim == NO_NODE { return false; }
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let id = parse(&mut a,g.hyps[i],0,&mut t);
+        if id == NO_NODE { return false; }
+        push(&mut facts,id as u64);
+    }
+    for i in c.parent.len()..node_count(&a) { push(&mut c.parent,i as u64); }
+    assign(&mut c,claim,false);
+    for i in 0usize..facts.len() { assign(&mut c,facts[i] as usize,true); }
+    true
+}
+
+fn check(g: &Goal, order_work: usize, t: &mut Terms) -> bool uses alloc {
+    let mut a = np_classes::new_arena(&mut t);
+    let mut c = np_classes::new_classes(0);
+    if !counterexample(&g,&mut a,&mut c,&mut t) { return false; }
+    let mut p = new_pass(&a,WORK);
+    let mut order = OrderWork { left: order_work };
+    refutes(&a,&c,0,&mut p,&mut order,&t)
+}
+
+// Whether the premises entail the claim by congruence, and with `ordered`
+// also by the order of the integers.
+pub fn establish(g: &Goal, t: &mut Terms) -> bool uses alloc { check(&g,0,&mut t) }
+pub fn ordered(g: &Goal, t: &mut Terms) -> bool uses alloc { check(&g,ORDERED,&mut t) }
+
+// The two sums are equal, and so are the calls that differ only in them. The
+// differences and a call with one argument more are not. The first pass finds
+// the equalities and the second finds nothing, unless its work is used up.
+fn signature_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let first = ob_term::binder(b"x",&mut t);
+    let second = ob_term::binder(b"y",&mut t);
+    let x = ob_term::var(first,&mut t);
+    let y = ob_term::var(second,&mut t);
+    let sum = ob_term::infix(ADD,x,y,&mut t);
+    let turned = ob_term::infix(ADD,y,x,&mut t);
+    let short = [sum];
+    let other = [turned];
+    let long = [turned,y];
+    let terms = [sum,turned,ob_term::infix(ob_term::SUB,x,y,&mut t),ob_term::infix(ob_term::SUB,y,x,&mut t),
+        ob_term::app(x,&short,&mut t),ob_term::app(x,&other,&mut t),ob_term::app(x,&long,&mut t)];
+    let mut a = np_classes::new_arena(&mut t);
+    let mut at = [0usize; 7];
+    for i in 0usize..7 { at[i] = parse(&mut a,terms[i],0,&mut t); assert at[i] != NO_NODE; }
+    let n = node_count(&a);
+    let mut c = np_classes::new_classes(n);
+    let mut p = new_pass(&a,2*n-1);
+    let mut order = OrderWork { left: 0 };
+    assert propagate(&a,&mut c,&mut p,&mut order,&t) == LIMIT;
+    assert p.work == n-1;
+    p.work += 1;
+    assert propagate(&a,&mut c,&mut p,&mut order,&t) == OPEN;
+    assert p.work == 0 && p.split == NO_NODE;
+    assert root(&mut c,at[0]) == root(&mut c,at[1]);
+    assert root(&mut c,at[2]) != root(&mut c,at[3]);
+    assert root(&mut c,at[4]) == root(&mut c,at[5]);
+    assert root(&mut c,at[4]) != root(&mut c,at[6]);
+    Some(())
+}
+#[test]
+fn signature_test() uses alloc { match signature_cases() { Some(_) => {}, None => { assert false; }, } }

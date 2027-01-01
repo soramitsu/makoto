@@ -1,0 +1,83 @@
+// Fit only even inputs and time predictions on odd ones. Both studies
+// use the same calibration, allocation and alternating prediction order.
+mod data;
+mod network;
+mod forest;
+mod encoder;
+mod heads;
+mod decoder;
+mod fit;
+mod sequence;
+mod report;
+mod timing;
+mod count;
+mod rows;
+mod emissions;
+mod terminal;
+mod guard;
+mod split;
+mod program;
+mod deadline;
+mod expressions;
+mod ordering;
+mod rules;
+mod trials;
+mod full;
+mod function;
+mod workloads;
+mod holdouts;
+mod bench;
+mod function_tests;
+mod trajectory_tests;
+
+// Add a counter without changing the first channel or its learned guard.
+// Each transition head stores context, previous channels, then position.
+// Unused slots store zero, encoded as 255.
+fn counter(model: &mut [u64]) {
+    let start = 1+sequence::GRAPH;
+    assert model[0] == sequence::GRAPH as u64 && model[start] == 1 && model[start+1] == 1;
+    model[start+1] = 2;
+    let first = start+128;
+    model[first+3] = model[first+2];
+    model[first+2] = 255;
+    let second = first+14;
+    model[second+2] = 256;
+    model[second+13] = 256;
+    assert decoder::valid_readouts(&model[start..start+decoder::WORDS],1);
+}
+
+fn graphs(json: bool) -> Option<()> uses alloc, time, io {
+    let mut model = bench::learn(holdouts::GRAPH,json)?;
+    let x = [255u8,13,1,129,253];
+    let limits = [usize::MAX,3,512,65537,usize::MAX];
+    for i in 0usize..x.len() {
+        bench::measure(holdouts::GRAPH,&model,1,x[i],0,limits[i],json)?;
+    }
+    counter(&mut model);
+    holdouts::verify(holdouts::MIXED,&model)?;
+    bench::measure(holdouts::MIXED,&model,1,253,0,usize::MAX,json)
+}
+
+fn trees(json: bool) -> Option<()> uses alloc, time, io {
+    let model = bench::learn(holdouts::TREE,json)?;
+    let depths = [1usize,1,1,4096,262144];
+    let x = [1u8,129,255,3,247];
+    let y = [1u8,33,255,255,5];
+    for i in 0usize..x.len() {
+        bench::measure(holdouts::TREE,&model,depths[i],x[i],y[i],usize::MAX,json)?;
+    }
+    Some(())
+}
+
+fn programs(json: bool) -> Option<()> uses alloc, time, io {
+    let period = bench::learn(holdouts::PERIOD,json)?;
+    let affine = bench::learn(holdouts::AFFINE,json)?;
+    Some(())
+}
+
+fn main() uses alloc, time, io, env {
+    let json = report::json_lines();
+    assert graphs(json) == Some(());
+    assert trees(json) == Some(());
+    assert programs(json) == Some(());
+}

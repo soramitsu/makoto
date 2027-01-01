@@ -1,0 +1,707 @@
+use learn_case_text::{bytes, forest, graph};
+use learn_failure::{cloned, made, put};
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_hidden_graph::{Layer, MultiNetwork, Scope};
+use learn_length::{GraphModel, TreeModel};
+use learn_length_candidates::candidates;
+use learn_length_fit::{fit_graph, fit_tree};
+use learn_length_gate::Gate;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    graph_filter_keeps_messages_from_silent_senders(&mut r)?;
+    graph_expansion_repeats_multichannel_rows_in_vertex_order(&mut r)?;
+    gated_graph_supports_edge_features_and_unobserved_intermediate_nodes(&mut r)?;
+    a_tree_parent_still_sees_omitted_children(&mut r)?;
+    tree_expansion_uses_a_signed_gate_and_preserves_the_payload(&mut r)?;
+    all_empty_observations_learn_zero_copies_at_declared_width(&mut r)?;
+    bad_shapes_and_impossible_lengths_fail_closed(&mut r)?;
+    split_intersection_matches_brute_force_with_ties(&mut r)?;
+    optimized_projection_agrees_with_dense_propagation(&mut r)?;
+    silent_graph_still_checks_shape_edges_and_coefficients(&mut r)?;
+    documentation_example(&mut r)
+}
+
+fn pair(x: u8, y: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, made(1, x)?)?;
+    put(&mut nodes, made(1, y)?)?;
+    let mut links: Vec<[usize; 2]> = vec_new();
+    put(&mut links, [0, 1])?;
+    Ok(Graph { nodes: nodes, edges: links, edge_features: vec_new(), root: 0 })
+}
+
+/// Label rows of several inputs. A `|` stands between the rows of two inputs.
+fn label_rows(text: &[u8]) -> Result<Vec<Vec<Vec<u8>>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<Vec<u8>>> = vec_new();
+    let mut one: Vec<u8> = vec_new();
+    for i in 0..text.len() {
+        if text[i] == 124 {
+            let rows = bytes(&one)?;
+            put(&mut out, rows)?;
+            one = vec_new();
+        } else {
+            put(&mut one, text[i])?;
+        }
+    }
+    let rows = bytes(&one)?;
+    put(&mut out, rows)?;
+    Ok(out)
+}
+
+fn same_gate(a: Gate, feature: usize, threshold: i64, below: u8, above: u8) -> bool {
+    a.feature == feature && a.threshold == threshold && a.below == below && a.above == above
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn same_rows(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if !same_bytes(&a[i], &b[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the rows of a prediction are `wanted`, and also in the flat form.
+fn graph_gives(m: &GraphModel, g: &Graph, wanted: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    let ys = bytes(&wanted)?;
+    let rows = match m.predict(&g)? {
+        Some(got) => same_rows(&got, &ys),
+        None => false,
+    };
+    let flat = joined(&ys)?;
+    match m.predict_flat(&g)? {
+        Some(got) => Ok(rows && same_bytes(&got, &flat)),
+        None => Ok(false),
+    }
+}
+
+fn joined(rows: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..rows.len() {
+        for j in 0..rows[i].len() {
+            put(&mut out, rows[i][j])?;
+        }
+    }
+    Ok(out)
+}
+
+fn graph_refuses(m: &GraphModel, g: &Graph) -> Result<bool, Failure>
+    uses alloc
+{
+    match m.predict(&g)? {
+        Some(_) => Ok(false),
+        None => Ok(true),
+    }
+}
+
+fn tree_gives(m: &TreeModel, nodes: &[Node], wanted: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    let ys = bytes(&wanted)?;
+    let rows = match m.predict(&nodes)? {
+        Some(got) => same_rows(&got, &ys),
+        None => false,
+    };
+    let flat = joined(&ys)?;
+    match m.predict_flat(&nodes)? {
+        Some(got) => Ok(rows && same_bytes(&got, &flat)),
+        None => Ok(false),
+    }
+}
+
+fn tree_refuses(m: &TreeModel, nodes: &[Node]) -> Result<bool, Failure>
+    uses alloc
+{
+    match m.predict(&nodes)? {
+        Some(_) => Ok(false),
+        None => Ok(true),
+    }
+}
+
+fn filtered(r: &mut Report, m: &GraphModel) -> Result<(), Failure>
+    uses io, alloc
+{
+    r.expect("a filter at five", same_gate(m.gate, 0, 5, 0, 1));
+    let v1 = pair(4, 9)?;
+    r.expect("a silent sender", graph_gives(&m, &v1, "4")?);
+    let v2 = pair(0, 4)?;
+    r.expect("no output", graph_gives(&m, &v2, "")?);
+    let mut big = pair(210, 42)?;
+    put(&mut big.edges, [0, 1])?;
+    r.expect("two edges", graph_gives(&m, &big, "0; 255")?);
+    Ok(())
+}
+
+fn graph_filter_keeps_messages_from_silent_senders(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, pair(1, 4)?)?;
+    put(&mut graphs, pair(3, 5)?)?;
+    put(&mut graphs, pair(8, 6)?)?;
+    put(&mut graphs, pair(6, 3)?)?;
+    let labels = label_rows("| 3 | 0; 8 | 0")?;
+    for width in 1..5usize {
+        let models = fit_graph(&graphs, &labels, 1, 0, 2, width, 1)?;
+        r.expect("a graph filter", models.len() > 0);
+        if models.len() > 0 {
+            filtered(&mut r, &models[0])?;
+        }
+    }
+    Ok(())
+}
+
+/// Two vertices `[a, 1]` and `[b, 2]` without edges.
+fn flagged(a: u8, b: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let first: [u8; 2] = [a, 1];
+    let second: [u8; 2] = [b, 2];
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, cloned(&first)?)?;
+    put(&mut nodes, cloned(&second)?)?;
+    Ok(Graph { nodes: nodes, edges: vec_new(), edge_features: vec_new(), root: 0 })
+}
+
+fn graph_expansion_repeats_multichannel_rows_in_vertex_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, flagged(1, 2)?)?;
+    put(&mut graphs, flagged(4, 5)?)?;
+    put(&mut graphs, flagged(7, 8)?)?;
+    put(&mut graphs, flagged(8, 2)?)?;
+    let labels = label_rows(
+        "1 1; 2 2 | 4 1; 5 2; 5 2; 5 2 | 7 1; 7 1; 7 1; 8 2; 8 2; 8 2 | 8 1; 8 1; 8 1; 2 2",
+    )?;
+    let models = fit_graph(&graphs, &labels, 2, 0, 1, 2, 2)?;
+    r.expect("a graph expansion", models.len() > 0);
+    if models.len() > 0 {
+        r.expect("three copies from five on", same_gate(models[0].gate, 0, 5, 1, 3));
+        let unseen = flagged(33, 4)?;
+        r.expect("repeated rows", graph_gives(&models[0], &unseen, "33 1; 33 1; 33 1; 4 2")?);
+    }
+    Ok(())
+}
+
+fn line(a: u8, b: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut g = graph("0 0; 0 0; 0 0", "0 1; 1 2", "2; 1", 0)?;
+    if g.nodes.len() == 3 {
+        let first: [u8; 2] = [a, 0];
+        let last: [u8; 2] = [0, b];
+        g.nodes[0] = cloned(&first)?;
+        g.nodes[2] = cloned(&last)?;
+    }
+    Ok(g)
+}
+
+fn gated_graph_supports_edge_features_and_unobserved_intermediate_nodes(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, line(30, 4)?)?;
+    put(&mut graphs, line(0, 5)?)?;
+    put(&mut graphs, line(10, 5)?)?;
+    put(&mut graphs, line(20, 5)?)?;
+    put(&mut graphs, line(80, 5)?)?;
+    let labels = label_rows("| 3 | 13 | 23 | 83")?;
+    let models = fit_graph(&graphs, &labels, 2, 1, 2, 1, 1)?;
+    r.expect("a gated line", models.len() > 0);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    last_of_line(&mut r, &models[models.len() - 1])
+}
+
+fn last_of_line(r: &mut Report, m: &GraphModel) -> Result<(), Failure>
+    uses io, alloc
+{
+    r.expect("a gate on the second feature", m.gate.feature == 1);
+    r.expect("two rounds of a gated line", m.network.layers.len() == 2);
+    let v1 = line(19, 6)?;
+    r.expect("an unseen line", graph_gives(&m, &v1, "22")?);
+    Ok(())
+}
+
+fn places(text: &[u8]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let rows = bytes(&text)?;
+    if rows.len() > 0 {
+        return indices(&rows[0]);
+    }
+    Ok(vec_new())
+}
+
+fn indices(row: &[u8]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..row.len() {
+        put(&mut out, row[i] as usize)?;
+    }
+    Ok(out)
+}
+
+fn a_tree_parent_still_sees_omitted_children(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let nodes = forest("4 - -; 5 - -; 3 - -; 7 2 -; 10 - -; 6 - 4", 1)?;
+    let labels = label_rows("| 5 | 10 | 10; 16")?;
+    let roots = places("0 1 3 5")?;
+    let unseen = forest("4 - -; 9 - -; 245 0 1", 1)?;
+    let small = forest("4 - -", 1)?;
+    for width in 1..5usize {
+        let model = fit_tree(&nodes, &roots, &labels, width, 1)?;
+        r.expect("a tree filter at five", same_gate(model.gate, 0, 5, 0, 1));
+        r.expect("an omitted child", tree_gives(&model, &unseen, "9; 255")?);
+        r.expect("an omitted tree", tree_gives(&model, &small, "")?);
+    }
+    Ok(())
+}
+
+fn tree_expansion_uses_a_signed_gate_and_preserves_the_payload(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let nodes = forest("1 -3 -; 10 -2 -; 8 -4 -; 6 -1 2; 3 -3 -; 17 -4 4", 2)?;
+    let labels = label_rows("1; 1; 1; 1 | | 8; 8; 8; 8 | 3; 3; 3; 3; 17; 17; 17; 17")?;
+    let v1 = places("0 1 3 5")?;
+    let model = fit_tree(&nodes, &v1, &labels, 1, 1)?;
+    r.expect("four copies below a signed value", same_gate(model.gate, 1, -2, 4, 0));
+    let unseen = forest("200 -4 -; 19 -6 0; 1 0 1", 2)?;
+    r.expect(
+        "repeated payloads",
+        tree_gives(&model, &unseen, "200; 200; 200; 200; 19; 19; 19; 19")?,
+    );
+    Ok(())
+}
+
+/// One node whose payload is the greatest integer.
+fn greatest() -> Result<Vec<Node>, Failure>
+    uses alloc
+{
+    let mut nodes = forest("0 - -", 1)?;
+    if nodes.len() > 0 {
+        nodes[0].payload = made(1, 9223372036854775807i64)?;
+    }
+    Ok(nodes)
+}
+
+fn silent_graph_model(r: &mut Report, m: &GraphModel) -> Result<(), Failure>
+    uses io, alloc
+{
+    r.expect("no copies", m.gate.below == 0 && m.gate.above == 0);
+    r.expect("eight silent outputs", m.network.readout.len() == 8);
+    let g = pair(3, 255)?;
+    r.expect("a silent graph", graph_gives(&m, &g, "")?);
+    let mut gate = m.gate;
+    gate.feature = 1;
+    let moved = GraphModel { gate: gate, network: m.network.copied()? };
+    r.expect("a gate on a missing feature", graph_refuses(&moved, &g)?);
+    Ok(())
+}
+
+fn all_empty_observations_learn_zero_copies_at_declared_width(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, pair(1, 2)?)?;
+    let none = label_rows("")?;
+    let models = fit_graph(&graphs, &none, 1, 0, 1, 1, 8)?;
+    r.expect("a silent graph model", models.len() > 0);
+    if models.len() > 0 {
+        silent_graph_model(&mut r, &models[0])?;
+    }
+    let nodes = forest("17 - -", 1)?;
+    let v1 = places("0")?;
+    let mut tree = fit_tree(&nodes, &v1, &none, 1, 8)?;
+    r.expect("eight silent outputs of a tree", tree.network.output_bias.len() == 8);
+    r.expect("a silent tree", tree_gives(&tree, &nodes, "")?);
+    let v2 = forest("17 0 -", 1)?;
+    r.expect("a silent cycle", tree_refuses(&tree, &v2)?);
+    let v3 = greatest()?;
+    r.expect("a silent large payload", tree_refuses(&tree, &v3)?);
+    tree.gate.below = 5;
+    r.expect("five copies", tree_refuses(&tree, &nodes)?);
+    Ok(())
+}
+
+fn unfit_graph(labels: &[u8], hops: usize, width: usize, channels: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, pair(2, 2)?)?;
+    let rows = label_rows(&labels)?;
+    match fit_graph(&graphs, &rows, 1, 0, hops, width, channels) {
+        Ok(_) => Ok(false),
+        Err(_) => Ok(true),
+    }
+}
+
+fn unfit_tree(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+) -> bool
+    uses alloc
+{
+    match fit_tree(&nodes, &roots, &labels, width, channels) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether empty labels at these roots are refused.
+fn unfit_roots(nodes: &[Node], roots: &[usize]) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..roots.len() {
+        put(&mut labels, vec_new())?;
+    }
+    Ok(unfit_tree(&nodes, &roots, &labels, 1, 1))
+}
+
+fn bad_shapes_and_impossible_lengths_fail_closed(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    r.expect("one row for two equal vertices", unfit_graph("2", 1, 1, 1)?);
+    r.expect("nine rows for two vertices", unfit_graph("2; 2; 2; 2; 2; 2; 2; 2; 2", 1, 1, 1)?);
+    r.expect("rows of another width", unfit_graph("2; 2", 1, 1, 2)?);
+    let mut graphs: Vec<Graph> = vec_new();
+    let none: Vec<Vec<Vec<u8>>> = vec_new();
+    match fit_graph(&graphs, &none, 1, 0, 1, 1, 1) {
+        Ok(_) => r.expect("no graphs", false),
+        Err(_) => r.expect("no graphs", true),
+    }
+    put(&mut graphs, pair(2, 2)?)?;
+    match fit_graph(&graphs, &none, 1, 0, 1, 1, 1) {
+        Ok(_) => r.expect("no labels", false),
+        Err(_) => r.expect("no labels", true),
+    }
+    r.expect("no channels", unfit_graph("", 1, 1, 0)?);
+    r.expect("nine channels", unfit_graph("", 1, 1, 9)?);
+    r.expect("no hidden bytes", unfit_graph("", 1, 0, 1)?);
+    r.expect("no hops", unfit_graph("", 0, 1, 1)?);
+    let nodes = forest("0 - -; 0 0 -", 1)?;
+    let last = places("1")?;
+    let first = places("0")?;
+    let v1 = label_rows("1")?;
+    r.expect("one row for two equal nodes", unfit_tree(&nodes, &last, &v1, 1, 1));
+    let nine = label_rows("1; 1; 1; 1; 1; 1; 1; 1; 1")?;
+    r.expect("nine rows for two nodes", unfit_tree(&nodes, &last, &nine, 1, 1));
+    let v3 = label_rows("1; 1")?;
+    r.expect("tree rows of another width", unfit_tree(&nodes, &last, &v3, 1, 2));
+    let v4 = places("")?;
+    r.expect("no roots", unfit_roots(&nodes, &v4)?);
+    r.expect("a root before the last node", unfit_roots(&nodes, &first)?);
+    let v5 = places("0 1")?;
+    r.expect("a link out of its tree", unfit_roots(&nodes, &v5)?);
+    let v6 = places("1 1")?;
+    r.expect("a root twice", unfit_roots(&nodes, &v6)?);
+    let v7 = places("1 0")?;
+    r.expect("roots out of order", unfit_roots(&nodes, &v7)?);
+    let far: [usize; 2] = [18446744073709551615, 1];
+    r.expect("a root past the end", unfit_roots(&nodes, &far)?);
+    let empty = label_rows("")?;
+    r.expect("no hidden bytes for a tree", unfit_tree(&nodes, &last, &empty, 0, 1));
+    let v8 = greatest()?;
+    r.expect("a large payload", unfit_tree(&v8, &first, &empty, 1, 1));
+    let v9 = forest("1 1 -", 1)?;
+    r.expect("a forward link", unfit_tree(&v9, &first, &empty, 1, 1));
+    Ok(())
+}
+
+/// Whether a gate gives `y0` rows for the values 3, -1, 3 and `y1` rows for 0, -1, 1.
+fn valid(gate: Gate, y0: usize, y1: usize) -> bool {
+    let a = gate.count(3) +% gate.count(-1) +% gate.count(3);
+    let b = gate.count(0) +% gate.count(-1) +% gate.count(1);
+    a == y0 && b == y1
+}
+
+fn some_gate(y0: usize, y1: usize) -> bool {
+    for threshold in 0..6i64 {
+        for below in 0..5u8 {
+            for above in 0..5u8 {
+                let gate = Gate {
+                    feature: 0,
+                    threshold: threshold - 1,
+                    below: below,
+                    above: above,
+                };
+                if valid(gate, y0, y1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Check every gate on short labelled sequences against a brute-force
+// enumeration of every distinct threshold and both repetition counts.
+fn split_intersection_matches_brute_force_with_ties(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let counts: [usize; 2] = [3, 3];
+    let table: [i64; 6] = [3, -1, 3, 0, -1, 1];
+    for y0 in 0..13usize {
+        for y1 in 0..13usize {
+            let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+            put(&mut labels, zeros(y0)?)?;
+            put(&mut labels, zeros(y1)?)?;
+            let expected = some_gate(y0, y1);
+            match candidates(&counts, &labels, 1, 1, &table) {
+                Ok(gates) => {
+                    r.expect("a gate exists", expected);
+                    let mut good = true;
+                    for i in 0..gates.len() {
+                        good = good && valid(gates[i], y0, y1);
+                    }
+                    r.expect("every gate fits both lengths", good);
+                }
+                Err(_) => r.expect("no gate exists", !expected),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `n` rows with one zero.
+fn zeros(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        put(&mut out, made(1, 0u8)?)?;
+    }
+    Ok(out)
+}
+
+/// An identity with `n` rows and `m` columns.
+fn eye(n: usize, m: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..n {
+        let mut one: Vec<i32> = vec_new();
+        for j in 0..m {
+            put(&mut one, if i == j { 1 } else { 0 })?;
+        }
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn zero_rows(n: usize, m: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..n {
+        put(&mut out, made(m, 0i32)?)?;
+    }
+    Ok(out)
+}
+
+/// Rows 0, 0, 1, 2, 2 and 3 of the prediction for all vertices.
+fn dense(m: &GraphModel, g: &Graph) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    match m.network.predict(&g, Scope::Nodes)? {
+        Some(all) => {
+            for i in 0..all.len() {
+                for copy in 0..2 - i % 2 {
+                    if i < all.len() {
+                        put(&mut out, cloned(&all[i])?)?;
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+fn agrees(m: &GraphModel, g: &Graph) -> Result<bool, Failure>
+    uses alloc
+{
+    let wanted = dense(&m, &g)?;
+    match m.predict(&g)? {
+        Some(got) => Ok(got.len() == 6 && same_rows(&got, &wanted)),
+        None => Ok(false),
+    }
+}
+
+/// Change one coefficient, which makes the direct sum wrong.
+fn change(net: &mut MultiNetwork, kind: u32) {
+    if net.layers.len() == 0 {
+        return;
+    }
+    match kind {
+        0 => set(&mut net.layers[0].own, 1),
+        1 => {
+            if net.layers[0].bias.len() > 0 {
+                net.layers[0].bias[0] = 7;
+            }
+        }
+        2 => set(&mut net.layers[0].incoming, 0),
+        3 => set(&mut net.node_weights, 2),
+        _ => set(&mut net.edge_weights, -1),
+    }
+}
+
+/// Set the first entry of a matrix.
+fn set(m: &mut [Vec<i32>], value: i32) {
+    if m.len() > 0 {
+        if m[0].len() > 0 {
+            m[0][0] = value;
+        }
+    }
+}
+
+fn projection(r: &mut Report, width: usize, fields: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut g = graph("", "0 0; 0 1; 0 1; 2 1; 2 2", "9; 9; 9; 9; 9", 0)?;
+    let levels: [u8; 4] = [153, 3, 91, 4];
+    for i in 0..4usize {
+        put(&mut g.nodes, made(fields, levels[i])?)?;
+    }
+    let mut layers: Vec<Layer> = vec_new();
+    put(
+        &mut layers,
+        Layer {
+            own: zero_rows(width, width)?,
+            incoming: eye(width, width)?,
+            bias: made(width, 0i32)?,
+        },
+    )?;
+    let mut model = GraphModel {
+        gate: Gate { feature: 0, threshold: 5, below: 1, above: 2 },
+        network: MultiNetwork {
+            node_weights: eye(width, fields)?,
+            edge_weights: zero_rows(width, 1)?,
+            layers: layers,
+            readout: eye(width, width)?,
+            bias: made(width, 0i32)?,
+        },
+    };
+    r.expect("a direct sum", agrees(&model, &g)?);
+    // Extra channels in a rectangular readout must remain zero.
+    model.network.readout = eye(8, width)?;
+    model.network.bias = made(8, 0i32)?;
+    r.expect("extra channels", agrees(&model, &g)?);
+    model.network.readout = eye(1, width)?;
+    model.network.bias = made(1, -5i32)?;
+    r.expect("a negative output bias", agrees(&model, &g)?);
+    // A single changed coefficient invalidates the direct sum.
+    for kind in 0..5u32 {
+        let mut other = GraphModel { gate: model.gate, network: model.network.copied()? };
+        change(&mut other.network, kind);
+        r.expect("one changed coefficient", agrees(&other, &g)?);
+    }
+    Ok(())
+}
+
+fn optimized_projection_agrees_with_dense_propagation(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for width in 1..5usize {
+        projection(&mut r, width, 1)?;
+        projection(&mut r, width, 3)?;
+        projection(&mut r, width, 6)?;
+    }
+    Ok(())
+}
+
+fn silent_checks(r: &mut Report, m: &GraphModel) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut short = pair(1, 2)?;
+    if short.nodes.len() > 0 {
+        short.nodes[0] = vec_new();
+    }
+    r.expect("a vertex without features", graph_refuses(&m, &short)?);
+    let mut far = pair(1, 2)?;
+    put(&mut far.edges, [2, 0])?;
+    r.expect("an edge from a missing vertex", graph_refuses(&m, &far)?);
+    let mut other = GraphModel { gate: m.gate, network: m.network.copied()? };
+    set(&mut other.network.readout, 3);
+    let v1 = pair(1, 2)?;
+    r.expect("a large readout weight", graph_refuses(&other, &v1)?);
+    Ok(())
+}
+
+fn silent_graph_still_checks_shape_edges_and_coefficients(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, pair(1, 2)?)?;
+    let v1 = label_rows("")?;
+    let models = fit_graph(&graphs, &v1, 1, 0, 1, 1, 1)?;
+    r.expect("a silent model", models.len() > 0);
+    if models.len() > 0 {
+        silent_checks(&mut r, &models[0])?;
+    }
+    Ok(())
+}
+
+fn documentation_example(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, pair(1, 4)?)?;
+    put(&mut graphs, pair(3, 5)?)?;
+    put(&mut graphs, pair(8, 6)?)?;
+    let labels = label_rows("| 3 | 0; 8")?;
+    let nets = fit_graph(&graphs, &labels, 1, 0, 1, 1, 1)?;
+    r.expect("the example of the documentation has a model", nets.len() > 0);
+    if nets.len() > 0 {
+        r.expect("the gate of the example of the documentation", nets[0].gate.threshold == 5);
+        let unseen = pair(2, 12)?;
+        r.expect("the example of the documentation", graph_gives(&nets[0], &unseen, "2")?);
+    }
+    Ok(())
+}

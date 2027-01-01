@@ -1,0 +1,80 @@
+use ml_cluster::Clusters;
+use ml_cluster_expect::Ready;
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// Mixtures of normal distributions as models: what they are, the density that they give to rows,
+/// and the share of each component in a row.
+
+/// The form of the covariance matrices.
+#[derive(Copy)]
+pub enum Covariance {
+    /// Each component has its own matrix.
+    Full,
+    /// All components have the same matrix.
+    Tied,
+    /// Each component has its own variance for each column, and columns are not correlated.
+    Diagonal,
+    /// Each component has one variance for all columns.
+    Spherical,
+}
+
+pub struct Mixture {
+    pub form: Covariance,
+    /// The weights of the components. They add up to 1.
+    pub weights: Vec<f64>,
+    /// The means, a row for each component.
+    pub means: Matrix,
+    /// `Full`: a table of `cols * cols` numbers for each component, one after the other.
+    /// `Tied`: one such table. `Diagonal`: `cols` variances for each component.
+    /// `Spherical`: one variance for each component.
+    pub covariances: Vec<f64>,
+}
+
+/// The number of free parameters of `count` components in `cols` columns: `count * cols` for the
+/// means, `count - 1` for the weights, and for the covariances `count * cols (cols + 1) / 2` when
+/// they are full, `cols (cols + 1) / 2` tied, `count * cols` diagonal and `count` spherical.
+/// `usize::MAX` when that does not fit.
+pub fn parameters(form: Covariance, count: usize, cols: usize) -> usize
+    ensures result + 1 >= count;
+
+example parameters(Covariance::Full, 3, 2) == 17;
+example parameters(Covariance::Full, 3, 2) != 0;
+
+/// A mixture that is ready to give densities, and its penalty for the numbers `prior`, one for each
+/// column: half the sum over the covariance matrices `S` and over the columns `j` of
+/// `prior[j] (S^-1)[j][j]`.
+pub struct Prepared {
+    pub ready: Ready,
+    pub penalty: f64,
+}
+
+/// `Error::Domain` when a covariance matrix is not positive definite to working precision, and
+/// `Error::Shape` when the lengths do not agree.
+pub fn prepared(m: &Mixture, prior: &[f64]) -> Result<Prepared, Error>
+    uses alloc;
+
+/// What a mixture says about rows.
+pub struct Shares {
+    /// The share of each component in each row (its responsibility, the probability that the row
+    /// comes from it), a column for each component. A row adds up to 1 except for rounding.
+    pub shares: Matrix,
+    /// The logarithm of the density at each row, and their sum.
+    pub logs: Vec<f64>,
+    pub log_likelihood: f64,
+}
+
+/// `Error::Domain` when the density of a row is 0 even as a logarithm, as for infinite numbers.
+pub fn shares(m: &Mixture, points: &Matrix) -> Result<Shares, Error>
+    uses alloc;
+
+/// The component with the largest share in each row, the lowest number among equal shares. A
+/// component can have no rows. There is no noise.
+pub fn assigned(shares: &Matrix) -> Result<Clusters, Error>
+    uses alloc;
+
+/// The Bayesian information criterion `parameters * ln(rows) - 2 * log_likelihood`. Lower is better.
+pub fn bic(log_likelihood: f64, parameters: usize, rows: usize) -> f64;
+
+/// Akaike's information criterion `2 * parameters - 2 * log_likelihood`. Lower is better.
+pub fn aic(log_likelihood: f64, parameters: usize) -> f64;

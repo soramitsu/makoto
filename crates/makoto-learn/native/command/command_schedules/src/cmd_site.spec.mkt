@@ -1,0 +1,305 @@
+use cmd_draft::Draft;
+use cmd_rule::Reads;
+use cmd_tree::Tree;
+use ml_error::Error;
+use ml_text::Span;
+
+// The place in an entry that most rules rewrite: a match that binds the input of a call, the call,
+// an assignment, and a last test that returns early. Everything about it is a text of the draft,
+// so the rules need neither the tree nor the source. The text 0 is empty.
+
+/// One statement before the match. `leaves` says whether it is an exit.
+#[derive(Copy)]
+pub struct Stop {
+    pub leaves: bool,
+    pub lines: usize,
+    pub condition: usize,
+    pub block: usize,
+}
+
+/// One arm of the match.
+#[derive(Copy)]
+pub struct Arm {
+    pub pattern: usize,
+    pub whole: usize,
+    /// Whether the arm is a block, its number of statements, and their lines: all of them, the
+    /// first one and the others.
+    pub block: bool,
+    pub count: usize,
+    pub lines: usize,
+    pub first: usize,
+    pub others: usize,
+    pub value: usize,
+}
+
+/// An argument of the returned value that only reads fields, as places in that value.
+#[derive(Copy)]
+pub struct Field {
+    pub at: Span,
+    pub binary: bool,
+    pub left: Span,
+    pub right: Span,
+}
+
+/// The last assignment. `next` binds its value, and `commit` assigns it.
+#[derive(Copy)]
+pub struct Step {
+    /// A plain assignment, not one like `+=`.
+    pub plain: bool,
+    pub constant: bool,
+    pub binary: bool,
+    /// The value is an operation on a variable and an integer.
+    pub local: bool,
+    pub next: usize,
+    pub commit: usize,
+}
+
+#[derive(Copy)]
+pub struct Site {
+    /// The statements before the call, the call, the assignment and the test.
+    pub before: usize,
+    pub call: usize,
+    pub store: usize,
+    pub test: usize,
+    pub condition: usize,
+    /// The statements after a true test, and the return of the last value.
+    pub yes: usize,
+    pub no: usize,
+    /// The last value, and whether it is a name.
+    pub miss: usize,
+    pub plain_miss: bool,
+    /// The variable that the call binds, and the call alone.
+    pub name: usize,
+    pub produced: usize,
+    pub step: Step,
+    /// Copy the field that the test borrows, and the test that uses the copy.
+    pub copies: bool,
+    pub copy: usize,
+    pub guard: usize,
+    /// The value that a true test returns, when it does nothing else, and the arguments of it that
+    /// only read fields.
+    pub returns: bool,
+    pub hit: usize,
+    pub fields: [Field; 2],
+    pub count: usize,
+    /// Whether a match with two arms binds the input. The rest needs it.
+    pub joined: bool,
+    pub selected: usize,
+    pub key: usize,
+    pub input: usize,
+    pub arms: [Arm; 2],
+    /// A read between the match and the call.
+    pub read: usize,
+    /// No arm takes whatever the other one leaves, so their order is free.
+    pub reversible: bool,
+    /// The input is a place, or a field of any value.
+    pub place: bool,
+    pub field: bool,
+    /// The statements before the match: their number, their lines, the lines without the last one
+    /// and without the last two, and the first eight.
+    pub depth: usize,
+    pub head: usize,
+    pub prior: usize,
+    pub earlier: usize,
+    pub last: Stop,
+    pub outer: Stop,
+    /// There are one to eight of them, and each one is an exit.
+    pub exits: bool,
+    pub stops: [Stop; 8],
+}
+
+/// Find the site in the block `entry` of the source.
+pub fn site(d: &mut Draft, t: &Tree, source: &[u8], entry: usize) -> Result<Option<Site>, Error>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example site(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    Tree { bytes: [], nodes: [] },
+    "a",
+    0,
+) == Ok(None);
+example site(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    Tree { bytes: [], nodes: [] },
+    "a",
+    0,
+) != Ok(None);
+
+/// Lines to put in front of the statement `at` of one arm.
+#[derive(Copy)]
+pub struct Slot {
+    pub arm: usize,
+    pub at: usize,
+    pub text: usize,
+}
+
+/// The texts for the two arms.
+#[derive(Copy)]
+pub struct Pair {
+    pub first: usize,
+    pub second: usize,
+}
+
+/// What follows in each arm. An arm without it keeps its value.
+#[derive(Copy)]
+pub struct Ends {
+    pub first: Option<usize>,
+    pub second: Option<usize>,
+}
+
+/// Rewrite the match so that each arm starts with its header and ends with what follows. There is
+/// no result when an arm has no statement at the slot.
+pub fn scheduled(
+    d: &mut Draft,
+    site: Option<Site>,
+    ends: Ends,
+    reverse: bool,
+    headers: Pair,
+    slot: Option<Slot>,
+) -> Option<usize>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example scheduled(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    Ends { first: None, second: None },
+    false,
+    Pair { first: 0, second: 0 },
+    None,
+) == None;
+example scheduled(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    Ends { first: None, second: None },
+    false,
+    Pair { first: 0, second: 0 },
+    None,
+) != None;
+
+/// Propose the lines before the match with the text `code`. When the last of them is an exit, also
+/// propose the code inside that exit turned around, as a proposal of the family `nested`.
+pub fn emit(d: &mut Draft, site: Option<Site>, family: &[u8], nested: &[u8], code: usize)
+    uses alloc
+    ensures site == None ==> d.bodies.len() == old(d).bodies.len();
+
+example emit(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    "a",
+    "a",
+    0,
+);
+example emit(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    "a",
+    "a",
+    0,
+) forbids ();
+
+/// The exit `stop` turned around: `rest` runs when its condition does not hold.
+pub fn inverted(d: &mut Draft, stop: Stop, rest: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example inverted(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    Stop { leaves: true, lines: 0, condition: 0, block: 0 },
+    0,
+) == 0;
+example inverted(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    Stop { leaves: true, lines: 0, condition: 0, block: 0 },
+    0,
+) != 0;
+
+/// The statement `i` as a match for `scheduled`, when it binds the value of one with two arms. The
+/// result has no other part of a site.
+pub fn choice(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> Result<Option<Site>, Error>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example choice(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    Tree { bytes: [], nodes: [] },
+    "a",
+    0,
+) == Ok(None);
+example choice(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    Tree { bytes: [], nodes: [] },
+    "a",
+    0,
+) != Ok(None);

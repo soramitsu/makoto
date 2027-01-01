@@ -1,0 +1,1264 @@
+// Calls: program functions, console output, host operations and the heap,
+// task and lock intrinsics.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_suite::supplied;
+use cg_unit::Unit;
+use cg_unit::bad;
+use cg_unit::unsupported;
+use cg_unit::push;
+use cg_unit::line;
+use cg_unit::text;
+use cg_unit::begin;
+use cg_unit::begin_text;
+use cg_unit::end;
+use cg_expr::operand_text;
+use cg_expr::text_of;
+use cg_expr::place;
+use cg_expr::slice_parts;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::named;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::f6;
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SCRATCH;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTDEF_VALUE;
+use core_ids::CONSTVAL_BYTES;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_RET;
+use core_ids::HEAPOP_BOXTRYNEW;
+use core_ids::HEAPOP_ENVLOOKUP;
+use core_ids::HEAPOP_MEMREPLACE;
+use core_ids::HEAPOP_MEMSWAP;
+use core_ids::HEAPOP_SHAREDCLONE;
+use core_ids::HEAPOP_SHAREDTRYNEW;
+use core_ids::HEAPOP_SLICESWAP;
+use core_ids::HEAPOP_VECCAPACITY;
+use core_ids::HEAPOP_VECENVCOPY;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECINSERT;
+use core_ids::HEAPOP_VECNEW;
+use core_ids::HEAPOP_VECPOP;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECREMOVE;
+use core_ids::HEAPOP_VECREVERSE;
+use core_ids::HEAPOP_VECSWAPREMOVE;
+use core_ids::HEAPOP_VECTRUNCATE;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::HOSTOP_ARG;
+use core_ids::HOSTOP_ENVGET;
+use core_ids::INTRINSIC_EPRINTBYTES;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_PRINTBIGINT;
+use core_ids::INTRINSIC_PRINTBIGUINT;
+use core_ids::INTRINSIC_PRINTBOOL;
+use core_ids::INTRINSIC_PRINTBYTES;
+use core_ids::INTRINSIC_PRINTINT;
+use core_ids::INTRINSIC_PRINTLN;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::INTRINSIC_PRINTUINT;
+use core_ids::INTRINSIC_READBYTE;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::INTTY_U8;
+use core_ids::OPERAND_MOVE;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_REPEAT;
+use core_ids::SPECKIND_SEQLIT;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECREPEAT_0;
+use core_ids::SPECREPEAT_1;
+use core_ids::SPECSTRUCT_1;
+use core_ids::SPECVARIANT_1;
+use core_ids::SPECVARIANT_2;
+use core_ids::SPEC_KIND;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTSPAWN_DST;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMTWITHLOCK_DST;
+use core_ids::STMTWITHLOCK_MUTEX;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::SYNCOP_ATOMICCOMPAREEXCHANGE;
+use core_ids::SYNCOP_ATOMICFETCHADDWRAP;
+use core_ids::SYNCOP_ATOMICINTOINNER;
+use core_ids::SYNCOP_ATOMICLOAD;
+use core_ids::SYNCOP_ATOMICNEW;
+use core_ids::SYNCOP_ATOMICSTORE;
+use core_ids::SYNCOP_ATOMICSWAP;
+use core_ids::SYNCOP_MUTEXINTOINNER;
+use core_ids::SYNCOP_MUTEXNEW;
+use core_ids::SYNCOP_RUNTIMEWORKERS;
+use core_ids::SYNCOP_TASKCANCEL;
+use core_ids::SYNCOP_TASKCURRENT;
+use core_ids::SYNCOP_TASKDETACH;
+use core_ids::SYNCOP_TASKID;
+use core_ids::SYNCOP_TASKJOIN;
+use core_ids::SYNCOP_TASKPARK;
+use core_ids::SYNCOP_TASKUNPARK;
+use core_ids::SYNCOP_TASKYIELD;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_VEC;
+
+const MAX_SCRATCH: u64 = 67108864;
+
+fn join(u: &mut Unit, list: u64, more: u64) -> u64 uses alloc {
+    if list == 0 { more } else { f2(&mut u.t,b"#, #",list,more) }
+}
+
+fn sized(u: &mut Unit, n: u64) -> u64 uses alloc {
+    let digits = num(&mut u.t,n);
+    f1(&mut u.t,b"UINT64_C(#)",digits)
+}
+
+// ---- Constant loans --------------------------------------------------------
+
+fn const_def(p: &Image, n: u64) -> u64 { item(&p,get(&p,p.root,PROGRAM_CONSTS),n as usize) }
+
+fn copy_range(out: &mut Vec<u8>, from: usize, to: usize) uses alloc {
+    let ok = vec_try_reserve(&mut out,to-from+2);
+    assert ok;
+    vec_push(&mut out,44);
+    vec_push(&mut out,32);
+    for i in from..to { let c = out[i]; vec_push(&mut out,c); }
+}
+
+fn put(out: &mut Vec<u8>, data: &[u8]) uses alloc { cg_text::put(&mut out,&data); }
+
+fn put_limit(u: &mut Unit, ty: u64, top: bool, out: &mut Vec<u8>) uses alloc {
+    let word = if top { cg_types::max(ty) } else {
+        let low = 0u128 -% cg_types::min_magnitude(ty);
+        if cg_types::bits(ty) == 128 { low } else { low & ((1u128 << (cg_types::bits(ty) as u32))-1) }
+    };
+    let c = cg_int::constant(&mut u.t,ty,word);
+    cg_text::puts(&mut out,&u.t,c);
+}
+
+// Append the C initializer of a constant value.
+fn constant(p: &Image, u: &mut Unit, value: u64, ty: u64, out: &mut Vec<u8>, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { bad(&mut u,b"constant nesting too deep"); return None; }
+    let term = get(&p,value,SPEC_KIND);
+    let k = tag(&p,term);
+    let shape = cg_types::base(&mut u.ty,&p,ty);
+    let sk = cg_types::kind(&u.ty,shape);
+    let inner = cg_types::inner(&u.ty,shape);
+    if k == SPECKIND_COERCE || k == SPECKIND_LIFT { return constant(&p,&mut u,payload(&p,term),ty,&mut out,fuel-1); }
+    if k == SPECKIND_UNIT { put(&mut out,b"{0}"); return Some(()); }
+    if k == SPECKIND_BOOL && sk == TY_BOOL { cg_text::put_num(&mut out,payload(&p,term)); return Some(()); }
+    if k == SPECKIND_INT && sk == TY_INT {
+        match cg_int::literal(&mut u.t,&p,inner,payload(&p,term)) {
+            Some(c) => { cg_text::puts(&mut out,&u.t,c); return Some(()); },
+            None => {},
+        }
+        bad(&mut u,b"invalid integer constant");
+        return None;
+    }
+    if k == SPECKIND_INT && (sk == TY_BIGINT || sk == TY_BIGUINT) {
+        let c = cg_big::initializer(&p,&mut u,payload(&p,term))?;
+        cg_text::puts(&mut out,&u.t,c);
+        return Some(());
+    }
+    if (k == SPECKIND_INTMIN || k == SPECKIND_INTMAX) && sk == TY_INT {
+        put_limit(&mut u,payload(&p,term),k == SPECKIND_INTMAX,&mut out);
+        return Some(());
+    }
+    if k == SPECKIND_VARIANT && sk == TY_ENUM {
+        let v = payload(&p,term);
+        let index = get(&p,v,SPECVARIANT_1);
+        let list = get(&p,v,SPECVARIANT_2);
+        put(&mut out,b"{ .tag = UINT32_C(");
+        cg_text::put_num(&mut out,index);
+        if len(&p,list) == 0 { put(&mut out,b") }"); return Some(()); }
+        put(&mut out,b"), .u = { .v");
+        cg_text::put_num(&mut out,index);
+        put(&mut out,b" = { ");
+        let fields = cg_types::payload_list(&p,inner,index);
+        for i in 0usize..len(&p,list) {
+            if i != 0 { put(&mut out,b", "); }
+            if i == len(&p,fields) { bad(&mut u,b"unknown payload field"); return None; }
+            let field = cg_types::at(&mut u.ty,&p,item(&p,fields,i));
+            constant(&p,&mut u,item(&p,list,i),field,&mut out,fuel-1)?;
+        }
+        put(&mut out,b" } } }");
+        return Some(());
+    }
+    if k == SPECKIND_STRUCT && sk == TY_STRUCT {
+        let list = get(&p,payload(&p,term),SPECSTRUCT_1);
+        let fields = get(&p,cg_types::def(&p,inner),STRUCTDEF_FIELDS);
+        if len(&p,list) == 0 { put(&mut out,b"{0}"); return Some(()); }
+        put(&mut out,b"{ ");
+        for i in 0usize..len(&p,list) {
+            if i != 0 { put(&mut out,b", "); }
+            if i == len(&p,fields) { bad(&mut u,b"unknown field"); return None; }
+            let field = cg_types::at(&mut u.ty,&p,get(&p,item(&p,fields,i),FIELDDEF_TY));
+            constant(&p,&mut u,item(&p,list,i),field,&mut out,fuel-1)?;
+        }
+        put(&mut out,b" }");
+        return Some(());
+    }
+    if (k == SPECKIND_ARRAY || k == SPECKIND_SEQLIT) && sk == TY_ARRAY {
+        let list = payload(&p,term);
+        if len(&p,list) as u64 != cg_types::count(&u.ty,shape) { bad(&mut u,b"constant array length differs from its type"); return None; }
+        if len(&p,list) == 0 { put(&mut out,b"{0}"); return Some(()); }
+        put(&mut out,b"{ .data = { ");
+        for i in 0usize..len(&p,list) {
+            if i != 0 { put(&mut out,b", "); }
+            constant(&p,&mut u,item(&p,list,i),inner,&mut out,fuel-1)?;
+        }
+        put(&mut out,b" } }");
+        return Some(());
+    }
+    if k == SPECKIND_REPEAT && sk == TY_ARRAY {
+        let n = cg_types::count(&u.ty,shape);
+        if get(&p,payload(&p,term),SPECREPEAT_1) != n { bad(&mut u,b"constant array length differs from its type"); return None; }
+        if n == 0 { put(&mut out,b"{0}"); return Some(()); }
+        put(&mut out,b"{ .data = { ");
+        let from = out.len();
+        constant(&p,&mut u,get(&p,payload(&p,term),SPECREPEAT_0),inner,&mut out,fuel-1)?;
+        let to = out.len();
+        // A short repeat can stand for a large text. Reserve it once.
+        let size = to-from+2;
+        let more = (n-1) as usize;
+        let mut fits = more == 0 || size <= 4611686018427387904/more;
+        if fits { fits = vec_try_reserve(&mut out,size*more+4); }
+        if !fits { unsupported(&mut u,b"constant initializer too large for C emission"); return None; }
+        for i in 1u64..n { copy_range(&mut out,from,to); }
+        put(&mut out,b" } }");
+        return Some(());
+    }
+    if k == SPECKIND_SOME && sk == TY_OPTION {
+        let niche = cg_layout::niche(&p,&mut u,shape);
+        if !niche {
+            put(&mut out,b"{ .tag = 1, .value = ");
+            constant(&p,&mut u,payload(&p,term),inner,&mut out,fuel-1)?;
+            put(&mut out,b" }");
+            return Some(());
+        }
+    }
+    if k == SPECKIND_NONE && sk == TY_OPTION { put(&mut out,b"{0}"); return Some(()); }
+    unsupported(&mut u,b"this constant value in read-only data");
+    None
+}
+
+// Store package constant n once in read-only data. Returns its type.
+fn register(p: &Image, u: &mut Unit, n: u64, as_slice: bool) -> Option<u64> uses alloc {
+    if n as usize >= len(&p,get(&p,p.root,PROGRAM_CONSTS)) { bad(&mut u,b"unknown package constant"); return None; }
+    let def = const_def(&p,n);
+    let ty = cg_types::at(&mut u.ty,&p,get(&p,def,CONSTDEF_TY));
+    let shape = cg_types::base(&mut u.ty,&p,ty);
+    // An empty slice loan uses a zero-length descriptor without an object.
+    if as_slice && cg_types::is(&u.ty,shape,TY_ARRAY) && cg_types::count(&u.ty,shape) == 0 { return Some(ty); }
+    if cg_unit::has(&u.extra.consts,n) { return Some(ty); }
+    let c = cg_layout::name(&p,&mut u,ty)?;
+    let digits = num(&mut u.t,n);
+    let head = f2(&mut u.t,b"static const # mk_const# = ",c,digits);
+    let mut out: Vec<u8> = vec_new();
+    cg_text::puts(&mut out,&u.t,head);
+    constant(&p,&mut u,get(&p,def,CONSTDEF_VALUE),ty,&mut out,256)?;
+    put(&mut out,b";\n");
+    let all = lit(&mut u.t,&out);
+    // Keep the rows sorted by constant number.
+    push(&mut u.extra.consts,n);
+    push(&mut u.extra.const_text,all);
+    let mut i = u.extra.consts.len()-1;
+    while i > 0 && u.extra.consts[i-1] > n {
+        u.extra.consts[i] = u.extra.consts[i-1];
+        u.extra.const_text[i] = u.extra.const_text[i-1];
+        i -= 1;
+    }
+    u.extra.consts[i] = n;
+    u.extra.const_text[i] = all;
+    Some(ty)
+}
+
+struct Bytes { data: u64, len: u64 }
+
+// The pointer and length of an array constant that an intrinsic reads.
+fn constant_parts(p: &Image, u: &mut Unit, n: u64, host: bool) -> Option<Bytes> uses alloc {
+    let ty = register(&p,&mut u,n,true)?;
+    let shape = cg_types::base(&mut u.ty,&p,ty);
+    if !cg_types::is(&u.ty,shape,TY_ARRAY) {
+        if host { bad(&mut u,b"a host operation borrows a byte-array constant"); }
+        else { bad(&mut u,b"a slice loan of a constant that is not an array"); }
+        return None;
+    }
+    let size = cg_types::count(&u.ty,shape);
+    let count = sized(&mut u,size);
+    if size != 0 { let table = named(&mut u.t,b"mk_const",n); return Some(Bytes { data: f1(&mut u.t,b"#.data",table), len: count }); }
+    if host { return Some(Bytes { data: lit(&mut u.t,b"(const uint8_t *)0"), len: count }); }
+    let inside = cg_types::inner(&u.ty,shape);
+    let c = cg_layout::name(&p,&mut u,inside)?;
+    Some(Bytes { data: f1(&mut u.t,b"&(#){0}",c), len: count })
+}
+
+fn array_loan(p: &Image, u: &mut Unit, descriptor: u64, data: u64, n: u64) -> u64 uses alloc {
+    let count = sized(&mut u,n);
+    f3(&mut u.t,b"&(#){ .data = #, .len = # }",descriptor,data,count)
+}
+
+fn constant_loan(p: &Image, u: &mut Unit, n: u64, formal: u64) -> Option<u64> uses alloc {
+    let fs = cg_types::base(&mut u.ty,&p,formal);
+    let as_slice = cg_types::is(&u.ty,fs,TY_SLICE);
+    let ty = register(&p,&mut u,n,as_slice)?;
+    let c = cg_layout::name(&p,&mut u,ty)?;
+    let shape = cg_types::base(&mut u.ty,&p,ty);
+    let digits = num(&mut u.t,n);
+    if cg_types::is(&u.ty,shape,TY_ARRAY) && as_slice {
+        let d = cg_layout::name(&p,&mut u,fs)?;
+        let inside = cg_types::inner(&u.ty,shape);
+        let element = cg_layout::name(&p,&mut u,inside)?;
+        let size = cg_types::count(&u.ty,shape);
+        let data = if size == 0 { f1(&mut u.t,b"&(#){0}",element) } else { f2(&mut u.t,b"(# *)mk_const#.data",element,digits) };
+        return Some(array_loan(&p,&mut u,d,data,size));
+    }
+    // Internal signatures have no const. Core forbids writes through a
+    // shared loan, so the object is only read.
+    Some(f2(&mut u.t,b"(# *)&mk_const#",c,digits))
+}
+
+// The value of a call argument at a formal of this type.
+fn loan_02(p: &Image, u: &mut Unit, arg: u64, formal: u64) -> Option<u64> uses alloc {
+    let k = tag(&p,arg);
+    if k == ARG_CONST { return constant_loan(&p,&mut u,payload(&p,arg),formal); }
+    if k == ARG_VALUE { return operand_text(&p,&mut u,payload(&p,arg)); }
+    if k == ARG_SCRATCH { bad(&mut u,b"scratch workspace in a 0.2 loan position"); return None; }
+    let v = place(&p,&mut u,payload(&p,arg))?;
+    let shape = cg_types::base(&mut u.ty,&p,v.ty);
+    let fs = cg_types::base(&mut u.ty,&p,formal);
+    if cg_types::is(&u.ty,fs,TY_SLICE) && cg_types::is(&u.ty,shape,TY_ARRAY) {
+        let d = cg_layout::name(&p,&mut u,fs)?;
+        let n = cg_types::count(&u.ty,shape);
+        let data = if n == 0 {
+            let inside = cg_types::inner(&u.ty,shape);
+            let c = cg_layout::name(&p,&mut u,inside)?;
+            f1(&mut u.t,b"&(#){0}",c)
+        } else { f1(&mut u.t,b"#.data",v.text) };
+        return Some(array_loan(&p,&mut u,d,data,n));
+    }
+    // A vector lent at a slice formal lends its elements.
+    if cg_types::is(&u.ty,fs,TY_SLICE) && cg_types::is(&u.ty,shape,TY_VEC) {
+        let d = cg_layout::name(&p,&mut u,fs)?;
+        let inside = cg_types::inner(&u.ty,shape);
+        let c = cg_layout::name(&p,&mut u,inside)?;
+        let data = cg_expr::vector_data(&mut u,c,v.text);
+        return Some(f3(&mut u.t,b"&(#){ .data = #, .len = (#).len }",d,data,v.text));
+    }
+    Some(f1(&mut u.t,b"&(#)",v.text))
+}
+
+// ---- Console ---------------------------------------------------------------
+
+pub fn write_decimal(p: &Image, u: &mut Unit, o: u64, signed: bool, suffix: Option<u8>) -> Option<()> uses alloc {
+    let v = operand_text(&p,&mut u,o)?;
+    let args = if signed {
+        let negative = f1(&mut u.t,b"mk_i_negative(#, 64, 1)",v);
+        f3(&mut u.t,b"mk_i_magnitude(#, 64, #), #",v,negative,negative)
+    } else { f1(&mut u.t,b"#, 0",v) };
+    let s = match suffix {
+        Some(c) => {
+            u.decimal_byte = true;
+            let n = num(&mut u.t,c as u64);
+            f2(&mut u.t,b"mk_decimal_byte(#, #);",args,n)
+        },
+        None => { u.decimal_plain = true; f1(&mut u.t,b"mk_decimal(#);",args) },
+    };
+    line(&mut u,s);
+    Some(())
+}
+
+pub fn write_bool(p: &Image, u: &mut Unit, o: u64, suffix: &[u8]) -> Option<()> uses alloc {
+    let v = operand_text(&p,&mut u,o)?;
+    let mut yes: Vec<u8> = vec_new();
+    let mut no: Vec<u8> = vec_new();
+    put(&mut yes,b"true");
+    put(&mut yes,&suffix);
+    put(&mut no,b"false");
+    put(&mut no,&suffix);
+    let a = cg_expr::c_bytes(&mut u.t,&yes);
+    let b = cg_expr::c_bytes(&mut u.t,&no);
+    let m = num(&mut u.t,yes.len() as u64);
+    let n = num(&mut u.t,no.len() as u64);
+    let s = f6(&mut u.t,b"(void)fwrite((#) ? # : #, 1, (#) ? # : #, stdout);",v,a,b,v,m,n);
+    line(&mut u,s);
+    Some(())
+}
+
+pub fn write_bytes(u: &mut Unit, data: &[u8]) uses alloc {
+    let c = cg_expr::c_bytes(&mut u.t,&data);
+    let n = num(&mut u.t,data.len() as u64);
+    let s = f2(&mut u.t,b"(void)fwrite(#, 1, #, stdout);",c,n);
+    line(&mut u,s);
+}
+
+// Append the bytes of a byte-literal argument.
+pub fn literal_bytes(p: &Image, arg: u64, out: &mut Vec<u8>) -> bool uses alloc {
+    if tag(&p,arg) != ARG_VALUE || !cg_core::is_const(&p,payload(&p,arg)) { return false; }
+    let c = payload(&p,payload(&p,arg));
+    if tag(&p,c) != CONSTVAL_BYTES { return false; }
+    let list = payload(&p,c);
+    let ok = vec_try_reserve(&mut out,len(&p,list));
+    assert ok;
+    for i in 0usize..len(&p,list) { vec_push(&mut out,item(&p,list,i) as u8); }
+    true
+}
+
+fn console(p: &Image, u: &mut Unit, op: u64, args: u64) -> Option<()> uses alloc {
+    let n = len(&p,args);
+    if op == INTRINSIC_PRINTLN && n == 0 {
+        text(&mut u,b"(void)fwrite(\"\\012\", 1, 1, stdout); (void)fflush(stdout);");
+        return Some(());
+    }
+    if n == 1 && tag(&p,item(&p,args,0)) == ARG_VALUE {
+        let arg = item(&p,args,0);
+        if op == INTRINSIC_PRINTSTR {
+            let mut data: Vec<u8> = vec_new();
+            let known = literal_bytes(&p,arg,&mut data);
+            if known { write_bytes(&mut u,&data); return Some(()); }
+        }
+        if op == INTRINSIC_PRINTINT || op == INTRINSIC_PRINTUINT {
+            return write_decimal(&p,&mut u,payload(&p,arg),op == INTRINSIC_PRINTINT,None);
+        }
+        if op == INTRINSIC_PRINTBOOL { return write_bool(&p,&mut u,payload(&p,arg),b""); }
+    }
+    bad(&mut u,b"invalid console intrinsic arguments");
+    None
+}
+
+// ---- Host operations -------------------------------------------------------
+
+fn host(p: &Image, u: &mut Unit, op: u64, target: u64, args: u64) -> Option<()> uses alloc {
+    let mut kinds: Vec<u8> = vec_new();
+    core_types::host_params(op,&mut kinds);
+    let arity = if kinds.len() == 1 && kinds[0] == 45 { 0 } else { kinds.len() };
+    if len(&p,args) != arity { bad(&mut u,b"host call arity mismatch"); return None; }
+    let mut list = 0u64;
+    for i in 0usize..arity {
+        let arg = item(&p,args,i);
+        let k = tag(&p,arg);
+        if k == ARG_SCRATCH { bad(&mut u,b"scratch workspace passed to a host intrinsic"); return None; }
+        if k == ARG_CONST {
+            if !u.profile_02 { unsupported(&mut u,b"constant loans"); return None; }
+            let c = constant_parts(&p,&mut u,payload(&p,arg),true)?;
+            list = join(&mut u,list,c.data);
+            list = join(&mut u,list,c.len);
+        } else if k == ARG_VALUE {
+            let v = operand_text(&p,&mut u,payload(&p,arg))?;
+            // Handles are signed in the runtime interface.
+            let word = if kinds[i] == 72 { f1(&mut u.t,b"mk_i_signed(#, 64)",v) } else { v };
+            list = join(&mut u,list,word);
+        } else if u.profile_02 {
+            let parts = slice_parts(&p,&mut u,payload(&p,arg))?;
+            list = join(&mut u,list,parts.data);
+            list = join(&mut u,list,parts.len);
+        } else {
+            let v = place(&p,&mut u,payload(&p,arg))?;
+            let n = cg_types::count(&u.ty,v.ty);
+            if cg_types::is(&u.ty,v.ty,TY_ARRAY) {
+                let data = if n == 0 { lit(&mut u.t,b"(uint8_t *)0") } else { f1(&mut u.t,b"(#).data",v.text) };
+                let size = sized(&mut u,n);
+                list = join(&mut u,list,data);
+                list = join(&mut u,list,size);
+            } else if cg_types::is(&u.ty,v.ty,TY_SLICE) {
+                let both = f2(&mut u.t,b"(#).data, (#).len",v.text,v.text);
+                list = join(&mut u,list,both);
+            } else { bad(&mut u,b"expected bytes in a native host call"); return None; }
+        }
+    }
+    let mut word: Vec<u8> = vec_new();
+    core_types::host_name(op,&mut word);
+    let name = lit(&mut u.t,&word);
+    let left = if target != 0 { f1(&mut u.t,b"# = (uint64_t)",target) } else { lit(&mut u.t,b"(void)") };
+    let test = if op == HOSTOP_ARG || op == HOSTOP_ENVGET { u.test_process } else { u.test_world && supplied(op) };
+    let s = if test { f3(&mut u.t,b"#mk_test_#(#);",left,name,list) } else { f3(&mut u.t,b"#mk_#(#);",left,name,list) };
+    line(&mut u,s);
+    Some(())
+}
+
+// The declaration of a host operation with the types of rt_abi.h.
+pub fn host_declaration(op: u64, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"extern int64_t mk_");
+    core_types::host_name(op,&mut out);
+    put(&mut out,b"(");
+    let mut kinds: Vec<u8> = vec_new();
+    core_types::host_params(op,&mut kinds);
+    for i in 0usize..kinds.len() {
+        let c = kinds[i];
+        if c == 45 { break; }
+        if i != 0 { put(&mut out,b", "); }
+        if c == 89 { put(&mut out,b"uint8_t"); }
+        else if c == 80 { put(&mut out,b"uint16_t"); }
+        else if c == 68 { put(&mut out,b"uint32_t"); }
+        else if c == 72 { put(&mut out,b"int64_t"); }
+        else if c == 82 { put(&mut out,b"const uint8_t *, uint64_t"); }
+        else if c == 77 { put(&mut out,b"uint8_t *, uint64_t"); }
+        else { assert c == 87 || c == 81; put(&mut out,b"uint64_t"); }
+    }
+    put(&mut out,b");\n");
+}
+
+// ---- Heap, task and lock operations ----------------------------------------
+
+// Where an intrinsic result goes. A managed result replaces the value of
+// its slot, which the result expression can still read.
+struct Goal { target: u64, name: u64, release: u64 }
+
+fn assign(u: &mut Unit, g: &Goal, value: u64) uses alloc {
+    let s = if g.name != 0 {
+        if g.target != 0 { f4(&mut u.t,b"{ # fresh = #; # # = fresh; }",g.name,value,g.release,g.target) }
+        else { f3(&mut u.t,b"{ # fresh = #; # }",g.name,value,g.release) }
+    } else { if g.target != 0 { f2(&mut u.t,b"# = #;",g.target,value) } else { f1(&mut u.t,b"(void)(#);",value) } };
+    line(&mut u,s);
+}
+fn assign_text(u: &mut Unit, g: &Goal, value: &[u8]) uses alloc {
+    let s = lit(&mut u.t,&value);
+    assign(&mut u,&g,s);
+}
+
+fn formal(p: &Image, u: &mut Unit, f: u64, k: usize) -> Option<u64> uses alloc {
+    if k >= cg_core::param_count(&p,f) { bad(&mut u,b"intrinsic record without its parameters"); return None; }
+    Some(cg_types::local(&mut u.ty,&p,f,cg_core::param_local(&p,f,k)))
+}
+
+fn element(p: &Image, u: &mut Unit, ty: u64) -> Option<u64> uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,ty);
+    let k = cg_types::kind(&u.ty,b);
+    if k == TY_SLICE || (k >= TY_BOX && k <= TY_TASK) { return Some(cg_types::inner(&u.ty,b)); }
+    bad(&mut u,b"intrinsic record parameter of an unexpected type");
+    None
+}
+
+fn value_arg(p: &Image, u: &mut Unit, args: u64, i: usize) -> Option<u64> uses alloc {
+    let arg = item(&p,args,i);
+    if tag(&p,arg) != ARG_VALUE { bad(&mut u,b"expected a value argument"); return None; }
+    operand_text(&p,&mut u,payload(&p,arg))
+}
+// An argument that the intrinsic stores.
+fn stored_arg(p: &Image, u: &mut Unit, args: u64, i: usize) -> Option<u64> uses alloc {
+    let arg = item(&p,args,i);
+    if tag(&p,arg) == ARG_VALUE { cg_expr::own(&p,&mut u,payload(&p,arg))?; }
+    value_arg(&p,&mut u,args,i)
+}
+fn loan_arg(p: &Image, u: &mut Unit, args: u64, i: usize) -> Option<cg_expr::Value> uses alloc {
+    let arg = item(&p,args,i);
+    if !cg_core::is_loan(&p,arg) { bad(&mut u,b"expected a loan argument"); return None; }
+    place(&p,&mut u,payload(&p,arg))
+}
+fn loan_text(p: &Image, u: &mut Unit, args: u64, i: usize) -> Option<u64> uses alloc {
+    let v = loan_arg(&p,&mut u,args,i)?;
+    Some(v.text)
+}
+
+// Stop the program when an intrinsic's contract does not hold.
+fn guard(u: &mut Unit, violated: u64) uses alloc {
+    u.extra.fault = true;
+    let s = f1(&mut u.t,b"if (#) mk_intrinsic_fault();",violated);
+    line(&mut u,s);
+}
+
+pub fn some(p: &Image, u: &mut Unit, ty: u64, value: u64) -> Option<u64> uses alloc {
+    let niche = cg_layout::niche(&p,&mut u,ty);
+    if niche { return Some(value); }
+    let c = cg_layout::name(&p,&mut u,ty)?;
+    Some(f2(&mut u.t,b"(#){ .tag = 1, .value = # }",c,value))
+}
+pub fn none(p: &Image, u: &mut Unit, ty: u64) -> Option<u64> uses alloc {
+    let c = cg_layout::name(&p,&mut u,ty)?;
+    Some(f1(&mut u.t,b"(#){0}",c))
+}
+
+fn one(u: &mut Unit, form: &[u8], a: u64) uses alloc { let s = f1(&mut u.t,&form,a); line(&mut u,s); }
+fn two(u: &mut Unit, form: &[u8], a: u64, b: u64) uses alloc { let s = f2(&mut u.t,&form,a,b); line(&mut u,s); }
+fn three(u: &mut Unit, form: &[u8], a: u64, b: u64, c: u64) uses alloc { let s = f3(&mut u.t,&form,a,b,c); line(&mut u,s); }
+
+fn vector_op(p: &Image, u: &mut Unit, op: u64, f: u64, args: u64, g: &Goal) -> Option<()> uses alloc {
+    let vector = formal(&p,&mut u,f,0)?;
+    if op == HEAPOP_VECPUSH {
+        let v = loan_text(&p,&mut u,args,0)?;
+        begin_text(&mut u,b"");
+        let full = f2(&mut u.t,b"(#).len >= (#).cap",v,v);
+        guard(&mut u,full);
+        let x = stored_arg(&p,&mut u,args,1)?;
+        three(&mut u,b"(#).ptr[(#).len] = #;",v,v,x);
+        one(&mut u,b"(#).len += 1;",v);
+        end(&mut u);
+        return Some(());
+    }
+    if op == HEAPOP_VECPOP {
+        let v = loan_text(&p,&mut u,args,0)?;
+        let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+        let last = f2(&mut u.t,b"(#).ptr[(#).len]",v,v);
+        let full = some(&p,&mut u,ret,last)?;
+        let empty = none(&p,&mut u,ret)?;
+        let test = f1(&mut u.t,b"if ((#).len)",v);
+        begin(&mut u,test);
+        one(&mut u,b"(#).len -= 1;",v);
+        assign(&mut u,&g,full);
+        end(&mut u);
+        begin_text(&mut u,b"else");
+        assign(&mut u,&g,empty);
+        end(&mut u);
+        return Some(());
+    }
+    let t = element(&p,&mut u,vector)?;
+    if op == HEAPOP_VECTRUNCATE {
+        let v = loan_text(&p,&mut u,args,0)?;
+        let n = value_arg(&p,&mut u,args,1)?;
+        let last = f2(&mut u.t,b"(#).ptr[(#).len]",v,v);
+        let release = cg_own::release(&p,&mut u,t,last)?;
+        if release == 0 { let s = f4(&mut u.t,b"if (# < (#).len) (#).len = #;",n,v,v,n); line(&mut u,s); return Some(()); }
+        let test = f2(&mut u.t,b"while ((#).len > #)",v,n);
+        begin(&mut u,test);
+        one(&mut u,b"(#).len -= 1;",v);
+        line(&mut u,release);
+        end(&mut u);
+        return Some(());
+    }
+    let c = cg_layout::name(&p,&mut u,t)?;
+    let v = loan_text(&p,&mut u,args,0)?;
+    if op == HEAPOP_VECTRYRESERVE {
+        let n = value_arg(&p,&mut u,args,1)?;
+        u.extra.grow = true;
+        begin_text(&mut u,b"");
+        text(&mut u,b"uint8_t ok;");
+        let head = f4(&mut u.t,b"(#).ptr = mk_vec_grow((#).ptr, (#).len, &(#).cap, ",v,v,v,v);
+        let s = f4(&mut u.t,b"##, sizeof(#), _Alignof(#), &ok);",head,n,c,c);
+        line(&mut u,s);
+        assign_text(&mut u,&g,b"ok");
+        end(&mut u);
+        return Some(());
+    }
+    if op == HEAPOP_VECINSERT {
+        let i = value_arg(&p,&mut u,args,1)?;
+        begin_text(&mut u,b"");
+        one(&mut u,b"uint64_t at = #;",i);
+        let full = f3(&mut u.t,b"at > (#).len || (#).len >= (#).cap",v,v,v);
+        guard(&mut u,full);
+        let x = stored_arg(&p,&mut u,args,2)?;
+        let s = f4(&mut u.t,b"memmove(&(#).ptr[at + 1], &(#).ptr[at], (size_t)((#).len - at) * sizeof(#));",v,v,v,c);
+        line(&mut u,s);
+        two(&mut u,b"(#).ptr[at] = #;",v,x);
+        one(&mut u,b"(#).len += 1;",v);
+        end(&mut u);
+        return Some(());
+    }
+    if op == HEAPOP_VECREMOVE || op == HEAPOP_VECSWAPREMOVE {
+        let i = value_arg(&p,&mut u,args,1)?;
+        begin_text(&mut u,b"");
+        one(&mut u,b"uint64_t at = #;",i);
+        let outside = f1(&mut u.t,b"at >= (#).len",v);
+        guard(&mut u,outside);
+        two(&mut u,b"# removed = (#).ptr[at];",c,v);
+        if op == HEAPOP_VECREMOVE {
+            let s = f4(&mut u.t,b"memmove(&(#).ptr[at], &(#).ptr[at + 1], (size_t)((#).len - at - 1) * sizeof(#));",v,v,v,c);
+            line(&mut u,s);
+        } else { three(&mut u,b"(#).ptr[at] = (#).ptr[(#).len - 1];",v,v,v); }
+        one(&mut u,b"(#).len -= 1;",v);
+        assign_text(&mut u,&g,b"removed");
+        end(&mut u);
+        return Some(());
+    }
+    assert op == HEAPOP_VECEXTENDFROMSLICE;
+    // The source is a shared loan of a place or of a package constant.
+    let arg = item(&p,args,1);
+    let mut data = 0u64;
+    let mut size = 0u64;
+    if tag(&p,arg) == ARG_SHARED {
+        let parts = slice_parts(&p,&mut u,payload(&p,arg))?;
+        data = parts.data;
+        size = parts.len;
+    } else if tag(&p,arg) == ARG_CONST {
+        let parts = constant_parts(&p,&mut u,payload(&p,arg),false)?;
+        data = parts.data;
+        size = parts.len;
+    } else { bad(&mut u,b"vec_extend_from_slice takes a shared slice"); return None; }
+    begin_text(&mut u,b"");
+    one(&mut u,b"uint64_t count = #;",size);
+    let room = f2(&mut u.t,b"count > (#).cap - (#).len",v,v);
+    guard(&mut u,room);
+    let s = f4(&mut u.t,b"if (count) memcpy(&(#).ptr[(#).len], #, (size_t)count * sizeof(#));",v,v,data,c);
+    line(&mut u,s);
+    let last = f2(&mut u.t,b"(#).ptr[(#).len + i]",v,v);
+    let keep = cg_own::keep(&p,&mut u,t,last)?;
+    if keep != 0 { one(&mut u,b"for (uint64_t i = 0; i < count; ++i) #",keep); }
+    one(&mut u,b"(#).len += count;",v);
+    end(&mut u);
+    Some(())
+}
+
+fn heap(p: &Image, u: &mut Unit, op: u64, f: u64, args: u64, g: &Goal) -> Option<()> uses alloc {
+    u.extra.heap = true;
+    let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+    if op == HEAPOP_VECENVCOPY {
+        let v = loan_text(&p,&mut u,args,0)?;
+        let s = if u.test_process { f3(&mut u.t,b"mk_test_vec_env_copy((#).ptr, (#).cap, &(#).len)",v,v,v) }
+            else { f3(&mut u.t,b"mk_vec_env_copy((#).ptr, (#).cap, &(#).len)",v,v,v) };
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    if op == HEAPOP_ENVLOOKUP {
+        let mut list = 0u64;
+        for i in 0usize..len(&p,args) {
+            let arg = item(&p,args,i);
+            if cg_core::is_loan(&p,arg) {
+                let parts = slice_parts(&p,&mut u,payload(&p,arg))?;
+                list = join(&mut u,list,parts.data);
+                list = join(&mut u,list,parts.len);
+            } else if tag(&p,arg) == ARG_CONST {
+                let parts = constant_parts(&p,&mut u,payload(&p,arg),true)?;
+                list = join(&mut u,list,parts.data);
+                list = join(&mut u,list,parts.len);
+            } else { bad(&mut u,b"env_lookup expects three byte loans"); return None; }
+        }
+        let s = f1(&mut u.t,b"mk_env_lookup(#)",list);
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    if op == HEAPOP_VECNEW {
+        let s = none(&p,&mut u,ret)?;
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    if op == HEAPOP_VECREVERSE || op == HEAPOP_SLICESWAP {
+        let arg = item(&p,args,0);
+        if tag(&p,arg) != ARG_MUT { bad(&mut u,b"expected an exclusive slice loan"); return None; }
+        let parts = slice_parts(&p,&mut u,payload(&p,arg))?;
+        let c = cg_layout::name(&p,&mut u,parts.ty)?;
+        begin_text(&mut u,b"");
+        two(&mut u,b"# *items = #;",c,parts.data);
+        one(&mut u,b"uint64_t count = #;",parts.len);
+        if op == HEAPOP_VECREVERSE {
+            begin_text(&mut u,b"for (uint64_t i = 0; i < count / 2; ++i)");
+            one(&mut u,b"# held = items[i];",c);
+            text(&mut u,b"items[i] = items[count - 1 - i];");
+            text(&mut u,b"items[count - 1 - i] = held;");
+            end(&mut u);
+        } else {
+            let i = value_arg(&p,&mut u,args,1)?;
+            let j = value_arg(&p,&mut u,args,2)?;
+            two(&mut u,b"uint64_t i = #, j = #;",i,j);
+            let outside = lit(&mut u.t,b"i >= count || j >= count");
+            guard(&mut u,outside);
+            one(&mut u,b"# held = items[i];",c);
+            text(&mut u,b"items[i] = items[j];");
+            text(&mut u,b"items[j] = held;");
+        }
+        end(&mut u);
+        return Some(());
+    }
+    if op == HEAPOP_VECCAPACITY {
+        let v = loan_text(&p,&mut u,args,0)?;
+        let s = f1(&mut u.t,b"(#).cap",v);
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    if op == HEAPOP_BOXTRYNEW || op == HEAPOP_SHAREDTRYNEW {
+        let shared = op == HEAPOP_SHAREDTRYNEW;
+        let t = formal(&p,&mut u,f,0)?;
+        let c = cg_layout::name(&p,&mut u,t)?;
+        let x = value_arg(&p,&mut u,args,0)?;
+        let storage = if shared { f1(&mut u.t,b"mk_rc_#",c) } else { c };
+        begin_text(&mut u,b"");
+        three(&mut u,b"# *cell = mk_heap_alloc(sizeof(#), _Alignof(#));",storage,storage,storage);
+        begin_text(&mut u,b"if (cell)");
+        if shared { text(&mut u,b"MK_ATOMIC_STORE(&cell->rc, 1);"); }
+        stored_arg(&p,&mut u,args,0)?;
+        if shared { one(&mut u,b"cell->value = #;",x); } else { one(&mut u,b"*cell = #;",x); }
+        end(&mut u);
+        // The argument was moved in. Without storage it is released here,
+        // except a managed one, which its own slot still owns.
+        let is_managed = cg_own::managed(&p,&mut u.ty,t);
+        if !is_managed {
+            let release = cg_own::release(&p,&mut u,t,x)?;
+            if release != 0 && tag(&p,payload(&p,item(&p,args,0))) == OPERAND_MOVE { one(&mut u,b"else #",release); }
+        }
+        let cell = lit(&mut u.t,b"cell");
+        let full = some(&p,&mut u,ret,cell)?;
+        let empty = none(&p,&mut u,ret)?;
+        let s = f2(&mut u.t,b"cell ? # : #",full,empty);
+        assign(&mut u,&g,s);
+        end(&mut u);
+        return Some(());
+    }
+    if op == HEAPOP_SHAREDCLONE {
+        let v = loan_text(&p,&mut u,args,0)?;
+        one(&mut u,b"(void)MK_ATOMIC_FETCH_ADD(&(#)->rc, 1);",v);
+        assign(&mut u,&g,v);
+        return Some(());
+    }
+    if op == HEAPOP_MEMREPLACE {
+        let v = loan_arg(&p,&mut u,args,0)?;
+        let c = cg_layout::name(&p,&mut u,v.ty)?;
+        begin_text(&mut u,b"");
+        two(&mut u,b"# previous = #;",c,v.text);
+        let x = stored_arg(&p,&mut u,args,1)?;
+        two(&mut u,b"# = #;",v.text,x);
+        assign_text(&mut u,&g,b"previous");
+        end(&mut u);
+        return Some(());
+    }
+    if op == HEAPOP_MEMSWAP {
+        let v = loan_arg(&p,&mut u,args,0)?;
+        let w = loan_text(&p,&mut u,args,1)?;
+        let c = cg_layout::name(&p,&mut u,v.ty)?;
+        begin_text(&mut u,b"");
+        two(&mut u,b"# held = #;",c,v.text);
+        two(&mut u,b"# = #;",v.text,w);
+        one(&mut u,b"# = held;",w);
+        end(&mut u);
+        return Some(());
+    }
+    vector_op(&p,&mut u,op,f,args,&g)
+}
+
+fn sync(p: &Image, u: &mut Unit, op: u64, f: u64, args: u64, g: &Goal) -> Option<()> uses alloc {
+    if op != SYNCOP_MUTEXNEW && op != SYNCOP_MUTEXINTOINNER { u.extra.tasks = true; }
+    let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+    if op == SYNCOP_TASKYIELD { text(&mut u,b"mk_rt_yield();"); return Some(()); }
+    if op == SYNCOP_TASKCURRENT { assign_text(&mut u,&g,b"mk_rt_current()"); return Some(()); }
+    if op == SYNCOP_RUNTIMEWORKERS { assign_text(&mut u,&g,b"mk_rt_workers()"); return Some(()); }
+    if op == SYNCOP_TASKCANCEL || op == SYNCOP_TASKID || op == SYNCOP_ATOMICLOAD {
+        let v = loan_text(&p,&mut u,args,0)?;
+        if op == SYNCOP_TASKCANCEL { one(&mut u,b"mk_rt_cancel(#);",v); return Some(()); }
+        let s = if op == SYNCOP_TASKID { f1(&mut u.t,b"mk_rt_task_id(#)",v) } else { f1(&mut u.t,b"MK_ATOMIC_LOAD(&(#).value)",v) };
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    if op == SYNCOP_ATOMICSTORE || op == SYNCOP_ATOMICSWAP || op == SYNCOP_ATOMICFETCHADDWRAP {
+        let v = loan_text(&p,&mut u,args,0)?;
+        let x = value_arg(&p,&mut u,args,1)?;
+        if op == SYNCOP_ATOMICSTORE { two(&mut u,b"MK_ATOMIC_STORE(&(#).value, #);",v,x); return Some(()); }
+        let s = if op == SYNCOP_ATOMICSWAP { f2(&mut u.t,b"MK_ATOMIC_SWAP(&(#).value, #)",v,x) }
+            else { f2(&mut u.t,b"MK_ATOMIC_FETCH_ADD(&(#).value, #)",v,x) };
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    if op == SYNCOP_ATOMICCOMPAREEXCHANGE {
+        let v = loan_arg(&p,&mut u,args,0)?;
+        let t = element(&p,&mut u,v.ty)?;
+        let c = cg_layout::name(&p,&mut u,t)?;
+        let expected = value_arg(&p,&mut u,args,1)?;
+        let next = value_arg(&p,&mut u,args,2)?;
+        begin_text(&mut u,b"");
+        // The exchange writes the previous value to `expected` when it fails.
+        two(&mut u,b"# expected = #;",c,expected);
+        two(&mut u,b"(void)MK_ATOMIC_CAS(&(#).value, &expected, #);",v.text,next);
+        assign_text(&mut u,&g,b"expected");
+        end(&mut u);
+        return Some(());
+    }
+    if op == SYNCOP_MUTEXNEW {
+        let c = cg_layout::name(&p,&mut u,ret)?;
+        let x = stored_arg(&p,&mut u,args,0)?;
+        let s = f2(&mut u.t,b"(#){ .lock = {0}, .value = # }",c,x);
+        assign(&mut u,&g,s);
+        return Some(());
+    }
+    let x = value_arg(&p,&mut u,args,0)?;
+    if op == SYNCOP_TASKJOIN {
+        let c = cg_layout::name(&p,&mut u,ret)?;
+        begin_text(&mut u,b"");
+        one(&mut u,b"# joined;",c);
+        one(&mut u,b"mk_rt_join(#, &joined);",x);
+        assign_text(&mut u,&g,b"joined");
+        end(&mut u);
+    } else if op == SYNCOP_TASKDETACH {
+        let handle = formal(&p,&mut u,f,0)?;
+        let t = element(&p,&mut u,handle)?;
+        let adapter = cg_own::adapter(&p,&mut u,t)?;
+        if !cg_text::is(&u.t,adapter,b"0") { u.extra.heap = true; }
+        two(&mut u,b"mk_rt_detach(#, #);",x,adapter);
+    } else if op == SYNCOP_TASKPARK {
+        let s = if u.test_world { f1(&mut u.t,b"(uint64_t)mk_test_rt_park(#)",x) } else { f1(&mut u.t,b"(uint64_t)mk_rt_park(#)",x) };
+        assign(&mut u,&g,s);
+    } else if op == SYNCOP_TASKUNPARK { one(&mut u,b"mk_rt_unpark(#);",x); }
+    else if op == SYNCOP_MUTEXINTOINNER {
+        let s = f1(&mut u.t,b"(#).value",x);
+        assign(&mut u,&g,s);
+    } else if op == SYNCOP_ATOMICINTOINNER {
+        let s = f1(&mut u.t,b"MK_ATOMIC_LOAD(&(#).value)",x);
+        assign(&mut u,&g,s);
+    } else {
+        assert op == SYNCOP_ATOMICNEW;
+        if g.target == 0 { bad(&mut u,b"atomic_new without a destination"); return None; }
+        two(&mut u,b"MK_ATOMIC_STORE(&(#).value, #);",g.target,x);
+    }
+    Some(())
+}
+
+fn intrinsic_02(p: &Image, u: &mut Unit, v: u64, f: u64, target: u64, args: u64) -> Option<()> uses alloc {
+    let k = tag(&p,v);
+    let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+    let mut g = Goal { target: target, name: 0, release: 0 };
+    let is_managed = cg_own::managed(&p,&mut u.ty,ret);
+    if is_managed {
+        let place = if target != 0 { target } else { lit(&mut u.t,b"fresh") };
+        g.release = cg_own::release(&p,&mut u,ret,place)?;
+        g.name = cg_layout::name(&p,&mut u,ret)?;
+    }
+    if len(&p,args) != cg_core::param_count(&p,f) { bad(&mut u,b"intrinsic call arity mismatch"); return None; }
+    if k == INTRINSIC_PRINTBIGINT || k == INTRINSIC_PRINTBIGUINT {
+        if len(&p,args) != 1 || tag(&p,item(&p,args,0)) != ARG_VALUE { bad(&mut u,b"expected a big integer argument"); return None; }
+        let n = operand_text(&p,&mut u,payload(&p,item(&p,args,0)))?;
+        one(&mut u,b"mk_big_print(stdout, #);",n);
+        return Some(());
+    }
+    if k == INTRINSIC_PRINTBYTES || k == INTRINSIC_EPRINTBYTES {
+        let mut data = 0u64;
+        let mut size = 0u64;
+        let arg = item(&p,args,0);
+        if tag(&p,arg) == ARG_SHARED {
+            let parts = slice_parts(&p,&mut u,payload(&p,arg))?;
+            data = parts.data;
+            size = parts.len;
+        } else if tag(&p,arg) == ARG_CONST {
+            let parts = constant_parts(&p,&mut u,payload(&p,arg),true)?;
+            data = parts.data;
+            size = parts.len;
+        } else { bad(&mut u,b"print_bytes takes one shared loan"); return None; }
+        let stream = cg_text::either(&mut u.t,k == INTRINSIC_PRINTBYTES,b"stdout",b"stderr");
+        let s = f4(&mut u.t,b"if (#) (void)fwrite(#, 1, (size_t)#, #);",size,data,size,stream);
+        line(&mut u,s);
+        return Some(());
+    }
+    if k == INTRINSIC_HEAP { return heap(&p,&mut u,payload(&p,v),f,args,&g); }
+    assert k == INTRINSIC_SYNC;
+    sync(&p,&mut u,payload(&p,v),f,args,&g)
+}
+
+// ---- Program functions -----------------------------------------------------
+
+// The C arguments of a call of `f`, after the first `skip` parameters. A
+// scratch workspace is allocated before the call and listed for its release.
+fn actuals(p: &Image, u: &mut Unit, f: u64, args: u64, skip: usize, scratch: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let mut list = 0u64;
+    for i in 0usize..len(&p,args) {
+        let arg = item(&p,args,i);
+        let k = tag(&p,arg);
+        let slot = cg_core::param_local(&p,f,cg_core::real_param(&p,f,i+skip));
+        let ty = cg_types::local(&mut u.ty,&p,f,slot);
+        let mut actual = 0u64;
+        if k == ARG_VALUE { actual = operand_text(&p,&mut u,payload(&p,arg))?; }
+        else if k == ARG_SCRATCH {
+            let n = payload(&p,arg);
+            if n == 0 || n > MAX_SCRATCH || !cg_types::is_slice_of(&u.ty,ty,INTTY_U8) {
+                bad(&mut u,b"invalid call-scoped host workspace");
+                return None;
+            }
+            let c = cg_layout::name(&p,&mut u,ty)?;
+            let index = num(&mut u.t,i as u64);
+            let size = sized(&mut u,n);
+            two(&mut u,b"uint8_t *scratch# = calloc(#, 1);",index,size);
+            one(&mut u,b"if (!scratch#) { fputs(\"scratch_bytes allocation failed\\012\", stderr); exit(EXIT_FAILURE); }",index);
+            push(&mut scratch,index);
+            actual = f3(&mut u.t,b"&(#){ .data = scratch#, .len = # }",c,index,size);
+        } else if u.profile_02 { actual = loan_02(&p,&mut u,arg,ty)?; }
+        else if k == ARG_CONST { unsupported(&mut u,b"constant loans"); return None; }
+        else {
+            let v = place(&p,&mut u,payload(&p,arg))?;
+            if cg_types::is(&u.ty,v.ty,TY_ARRAY) && cg_types::is(&u.ty,ty,TY_SLICE) {
+                let c = cg_layout::name(&p,&mut u,ty)?;
+                let n = cg_types::count(&u.ty,v.ty);
+                // Give an empty slice a live, aligned object of element type,
+                // also for a release call that violates its bounds proof.
+                let data = if n == 0 {
+                    let inside = cg_types::inner(&u.ty,v.ty);
+                    let e = cg_layout::name(&p,&mut u,inside)?;
+                    f1(&mut u.t,b"&(#){0}",e)
+                } else { f1(&mut u.t,b"#.data",v.text) };
+                actual = array_loan(&p,&mut u,c,data,n);
+            } else { actual = f1(&mut u.t,b"&(#)",v.text); }
+        }
+        list = join(&mut u,list,actual);
+    }
+    Some(if list == 0 { lit(&mut u.t,b"") } else { list })
+}
+
+fn input_byte(p: &Image, u: &mut Unit, f: u64, target: u64) -> Option<()> uses alloc {
+    begin_text(&mut u,b"");
+    if u.standalone {
+        u.owned_stdin = true;
+        text(&mut u,b"int byte = MK_STDIN_BYTE();");
+    } else { text(&mut u,b"int byte = fgetc(stdin);"); }
+    text(&mut u,b"if (byte == EOF && ferror(stdin)) { fputs(\"read_byte: stdin read failed\\012\", stderr); exit(EXIT_FAILURE); }");
+    if target != 0 {
+        let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+        let c = cg_layout::name(&p,&mut u,ret)?;
+        two(&mut u,b"# = (#){ .tag = byte != EOF, .value = byte == EOF ? 0 : (uint8_t)byte };",target,c);
+    }
+    end(&mut u);
+    Some(())
+}
+
+// A call. `dst` is the destination slot plus one, or 0.
+// Append the memos that a call hands on. False when it hands on none.
+fn forwarded(u: &mut Unit, row: usize, list: &mut u64) -> bool uses alloc {
+    if row == 0 { return false; }
+    let from = cg_memo::forward_start(&u.reuse,row);
+    let count = cg_memo::forward_count(&u.reuse,row);
+    let mut any = false;
+    for i in from..from+count { if u.reuse.forward[i] != 0 { any = true; } }
+    if !any { return false; }
+    for i in from..from+count {
+        let k = u.reuse.forward[i];
+        let memo = if k != 0 { named(&mut u.t,b"cache",k-1) } else { lit(&mut u.t,b"&(mk_predicate_cache){0}") };
+        list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
+    }
+    true
+}
+
+pub fn call(p: &Image, u: &mut Unit, dst: u64, id: u64, args: u64, site: u64) -> Option<()> uses alloc {
+    if id as usize >= cg_core::fn_count(&p) { bad(&mut u,b"unknown callee"); return None; }
+    let f = cg_core::func(&p,id);
+    let mut target_id = dst;
+    if dst != 0 && u.cur.targets[(dst-1) as usize] != 0 { target_id = u.cur.targets[(dst-1) as usize]; }
+    let op = cg_core::intrinsic(&p,f);
+    if op != 0 {
+        let k = tag(&p,op-1);
+        // The target is resolved after the arguments. It cannot fail or add
+        // a layout, so the order does not show.
+        let target = if target_id == 0 { 0 } else { text_of(&p,&mut u,target_id-1)? };
+        if k == INTRINSIC_READBYTE { return input_byte(&p,&mut u,f,target); }
+        if k == INTRINSIC_HOST { return host(&p,&mut u,payload(&p,op-1),target,args); }
+        if cg_profile::intrinsic_02(&p,op-1) { return intrinsic_02(&p,&mut u,op-1,f,target,args); }
+        return console(&p,&mut u,k,args);
+    }
+    if cg_core::real_params(&p,f) != len(&p,args) { bad(&mut u,b"call arity mismatch"); return None; }
+    if u.cur.fold && target_id != 0 && id == u.cur.index {
+        let ty = cg_types::local(&mut u.ty,&p,f,0);
+        let record = loan_02(&p,&mut u,item(&p,args,0),ty)?;
+        let fuel = operand_text(&p,&mut u,payload(&p,item(&p,args,1)))?;
+        let target = text_of(&p,&mut u,target_id-1)?;
+        cg_fold::suspend(&mut u,site,record,fuel,target);
+        return Some(());
+    }
+    let mut lent = false;
+    for i in 0usize..len(&p,args) { if tag(&p,item(&p,args,i)) == ARG_SCRATCH { lent = true; } }
+    if lent { begin_text(&mut u,b""); }
+    let mut scratch: Vec<u64> = vec_new();
+    let mut list = actuals(&p,&mut u,f,args,0,&mut scratch)?;
+    let row = cg_memo::call(&u.reuse,u.cur.index,site);
+    let memo = if row == 0 { 0 } else { cg_memo::cached(&u.reuse,row) };
+    let shared = forwarded(&mut u,row,&mut list);
+    let n = num(&mut u.t,id);
+    let projected = cg_memo::is_direct(&u.hints,u.cur.index,site);
+    let passed = cg_route::Route { kind: u.cur.pass, dst: u.cur.pass_dst, src: u.cur.pass_src };
+    if passed.kind != cg_route::NONE {
+        cg_route::request(&mut u,id,&passed);
+        let state = cg_text::either(&mut u.t,u.cur.pass_own,b"&pair",b"pending");
+        list = join(&mut u,list,state);
+    }
+    let routed = if passed.kind == cg_route::NONE { 0 } else { cg_route::name(&mut u,id,&passed) };
+    u.cur.pass = cg_route::NONE;
+    let value = if routed != 0 { f2(&mut u.t,b"#(#)",routed,list) }
+        else { if projected { f2(&mut u.t,b"mk_project_fn#(#)",n,list) }
+        else { if shared { f2(&mut u.t,b"mk_reuse_fn#(#)",n,list) } else { f2(&mut u.t,b"mk_fn#(#)",n,list) } } };
+    let target = if target_id == 0 { 0 } else { text_of(&p,&mut u,target_id-1)? };
+    if memo != 0 {
+        let i = num(&mut u.t,memo-1);
+        let head = f1(&mut u.t,b"if (!cache#->ready)",i);
+        begin(&mut u,head);
+        let set = f2(&mut u.t,b"cache#->value = #;",i,value);
+        line(&mut u,set);
+        let ready = f1(&mut u.t,b"cache#->ready = 1;",i);
+        line(&mut u,ready);
+        end(&mut u);
+        if target != 0 { let read = f2(&mut u.t,b"# = cache#->value;",target,i); line(&mut u,read); }
+    } else {
+        let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+        cg_expr::deliver(&p,&mut u,target,ret,value)?;
+    }
+    if lent {
+        for i in 0usize..scratch.len() { one(&mut u,b"free(scratch#);",scratch[i]); }
+        end(&mut u);
+    }
+    Some(())
+}
+
+// ---- Tasks and locks -------------------------------------------------------
+
+// The function that a task runs: it takes the arguments out of the block,
+// which the task owns, and stores the result for the join.
+fn thunk(p: &Image, u: &mut Unit, id: u64, f: u64, members: u64, ret: u64) -> Option<()> uses alloc {
+    if cg_unit::has(&u.extra.thunks,id) { return Some(()); }
+    let n = num(&mut u.t,id);
+    let count = cg_core::param_count(&p,f);
+    let mut out = lit(&mut u.t,b"");
+    let mut list = lit(&mut u.t,b"");
+    if count != 0 { out = f2(&mut u.t,b"typedef struct { # } mk_task#;\n",members,n); }
+    out = f2(&mut u.t,b"#static void mk_task_entry#(void *block, void *ret) {\n",out,n);
+    if count == 0 { out = f1(&mut u.t,b"#    (void)block;\n",out); }
+    else {
+        out = f3(&mut u.t,b"#    mk_task# args = *(mk_task# *)block;\n",out,n,n);
+        out = f3(&mut u.t,b"#    mk_heap_free(block, sizeof(mk_task#), _Alignof(mk_task#));\n",out,n,n);
+    }
+    for i in 0usize..count {
+        let a = named(&mut u.t,b"args.a",i as u64);
+        list = if i == 0 { a } else { f2(&mut u.t,b"#, #",list,a) };
+    }
+    out = f4(&mut u.t,b"#    # result = mk_fn#(#);\n",out,ret,n,list);
+    for i in 0usize..count {
+        // The callee borrowed the block's copies.
+        let ty = cg_types::local(&mut u.ty,&p,f,cg_core::param_local(&p,f,i));
+        let is_managed = cg_own::managed(&p,&mut u.ty,ty);
+        if is_managed {
+            let a = named(&mut u.t,b"args.a",i as u64);
+            let release = cg_own::release(&p,&mut u,ty,a)?;
+            if release != 0 { out = f2(&mut u.t,b"#    #\n",out,release); }
+        }
+    }
+    out = f1(&mut u.t,b"#    memcpy(ret, &result, sizeof result);\n}\n",out);
+    push(&mut u.extra.thunks,id);
+    push(&mut u.extra.thunk_text,out);
+    let mut i = u.extra.thunks.len()-1;
+    while i > 0 && u.extra.thunks[i-1] > id {
+        u.extra.thunks[i] = u.extra.thunks[i-1];
+        u.extra.thunk_text[i] = u.extra.thunk_text[i-1];
+        i -= 1;
+    }
+    u.extra.thunks[i] = id;
+    u.extra.thunk_text[i] = out;
+    Some(())
+}
+
+pub fn spawn(p: &Image, u: &mut Unit, r: u64) -> Option<()> uses alloc {
+    let id = get(&p,r,STMTSPAWN_CALLEE);
+    let args = get(&p,r,STMTSPAWN_ARGS);
+    let count = len(&p,args);
+    if id as usize >= cg_core::fn_count(&p) { bad(&mut u,b"unknown spawn callee"); return None; }
+    let f = cg_core::func(&p,id);
+    let mut fits = cg_core::intrinsic(&p,f) == 0 && cg_core::param_count(&p,f) == count;
+    for i in 0usize..cg_core::param_count(&p,f) { if cg_core::param_mode(&p,f,i) != PARAMMODE_VALUE { fits = false; } }
+    if !fits { bad(&mut u,b"a spawned function takes exactly its value arguments"); return None; }
+    u.extra.heap = true;
+    u.extra.tasks = true;
+    let answer = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+    let ret = cg_layout::name(&p,&mut u,answer)?;
+    let n = num(&mut u.t,id);
+    let mut members = 0u64;
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let ty = cg_types::local(&mut u.ty,&p,f,cg_core::param_local(&p,f,i));
+        let c = cg_layout::name(&p,&mut u,ty)?;
+        let digits = num(&mut u.t,i as u64);
+        let member = f2(&mut u.t,b"# a#;",c,digits);
+        members = if i == 0 { member } else { f2(&mut u.t,b"# #",members,member) };
+        push(&mut types,ty);
+    }
+    thunk(&p,&mut u,id,f,members,ret)?;
+    let mut values: Vec<u64> = vec_new();
+    for i in 0usize..count { let v = operand_text(&p,&mut u,item(&p,args,i))?; push(&mut values,v); }
+    let target = cg_expr::slot(&p,&mut u,get(&p,r,STMTSPAWN_DST))?;
+    begin_text(&mut u,b"");
+    text(&mut u,b"uint64_t task = 0;");
+    if count == 0 { two(&mut u,b"task = mk_rt_spawn(mk_task_entry#, 0, sizeof(#));",n,ret); }
+    else {
+        three(&mut u,b"mk_task# *block = mk_heap_alloc(sizeof(mk_task#), _Alignof(mk_task#));",n,n,n);
+        begin_text(&mut u,b"if (block)");
+        for i in 0usize..count {
+            cg_expr::own(&p,&mut u,item(&p,args,i))?;
+            let digits = num(&mut u.t,i as u64);
+            two(&mut u,b"block->a# = #;",digits,values[i]);
+        }
+        two(&mut u,b"task = mk_rt_spawn(mk_task_entry#, block, sizeof(#));",n,ret);
+        // On failure the caller still owns the block and the arguments in it.
+        begin_text(&mut u,b"if (!task)");
+        for i in 0usize..count {
+            let a = named(&mut u.t,b"block->a",i as u64);
+            let release = cg_own::release(&p,&mut u,types[i],a)?;
+            if release != 0 { line(&mut u,release); }
+        }
+        two(&mut u,b"mk_heap_free(block, sizeof(mk_task#), _Alignof(mk_task#));",n,n);
+        end(&mut u);
+        end(&mut u);
+        let mut releases: Vec<u64> = vec_new();
+        for i in 0usize..count {
+            let is_managed = cg_own::managed(&p,&mut u.ty,types[i]);
+            if tag(&p,item(&p,args,i)) == OPERAND_MOVE && !is_managed {
+                let release = cg_own::release(&p,&mut u,types[i],values[i])?;
+                if release != 0 { push(&mut releases,release); }
+            }
+        }
+        if releases.len() != 0 {
+            begin_text(&mut u,b"else");
+            for i in 0usize..releases.len() { line(&mut u,releases[i]); }
+            end(&mut u);
+        }
+    }
+    let task = lit(&mut u.t,b"task");
+    let full = some(&p,&mut u,target.ty,task)?;
+    let empty = none(&p,&mut u,target.ty)?;
+    three(&mut u,b"# = task ? # : #;",target.text,full,empty);
+    end(&mut u);
+    Some(())
+}
+
+pub fn locked(p: &Image, u: &mut Unit, r: u64) -> Option<()> uses alloc {
+    let id = get(&p,r,STMTWITHLOCK_CALLEE);
+    let args = get(&p,r,STMTWITHLOCK_ARGS);
+    if id as usize >= cg_core::fn_count(&p) { bad(&mut u,b"unknown lock callee"); return None; }
+    let f = cg_core::func(&p,id);
+    if cg_core::intrinsic(&p,f) != 0 || cg_core::real_params(&p,f) != len(&p,args)+1
+        || cg_core::param_mode(&p,f,cg_core::real_param(&p,f,0)) != PARAMMODE_REFMUT {
+        bad(&mut u,b"a lock callee takes the content exclusively, then its arguments");
+        return None;
+    }
+    let cell = place(&p,&mut u,get(&p,r,STMTWITHLOCK_MUTEX))?;
+    let shape = cg_types::base(&mut u.ty,&p,cell.ty);
+    if !cg_types::is(&u.ty,shape,TY_MUTEX) { bad(&mut u,b"WithLock on a place that is not a Mutex"); return None; }
+    u.extra.tasks = true;
+    u.extra.locks = true;
+    let mut list = f1(&mut u.t,b"&(#).value",cell.text);
+    for i in 0usize..len(&p,args) {
+        let slot = cg_core::param_local(&p,f,cg_core::real_param(&p,f,i+1));
+        let ty = cg_types::local(&mut u.ty,&p,f,slot);
+        let a = loan_02(&p,&mut u,item(&p,args,i),ty)?;
+        list = join(&mut u,list,a);
+    }
+    let n = num(&mut u.t,id);
+    let value = f2(&mut u.t,b"mk_fn#(#)",n,list);
+    // A lock body never blocks, so the task that locks also unlocks.
+    one(&mut u,b"mk_rt_lock(&(#).lock);",cell.text);
+    let dst = get(&p,r,STMTWITHLOCK_DST);
+    let target = if dst == 0 { 0 } else { text_of(&p,&mut u,dst-1)? };
+    let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
+    cg_expr::deliver(&p,&mut u,target,ret,value)?;
+    one(&mut u,b"mk_rt_unlock(&(#).lock);",cell.text);
+    Some(())
+}

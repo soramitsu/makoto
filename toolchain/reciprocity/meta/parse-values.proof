@@ -1,0 +1,269 @@
+; A call takes its input and output cursors, the arena at entry, a
+; returned word and the arena at exit. Its recursive children are
+; sequenced by those arena states. The projected name scope is passed
+; unchanged to siblings and pushed only in a body.
+(type PrTree (-> BiI PaCtx BiI BiI BiI MsState MsWord MsState Prop))
+(type PrSpine (-> BiI BiI MsWord MsState BiI MsWord MsState Prop))
+(def PrEnd (-> ByteStream BiI PrSpine Prop)
+  (fn s ByteStream z BiI P PrSpine (Pi n BiI k BiI x MsWord S MsState j BiI
+    (-> (BlAccept s z k BlClose j) (BiNe n BiZ) (P n k x S j x S)))))
+(def PrNext (-> ByteStream BiI PaNode PrTree BiI PaCtx PrSpine Prop)
+  (fn s ByteStream z BiI node PaNode R PrTree d BiI L PaCtx P PrSpine
+    (Pi n BiI k BiI h MsWord S MsState u BiI v BiI a MsWord T MsState b MsWord U MsState
+        j BiI y MsWord V MsState
+      (-> (BlReject s z k BlClose u) (BiLt n BpCap) (R (BiS d) L BiZ u v S a T)
+          (PrApplyNode node PaApp h a T b U) (P (BiS n) v b U j y V) (P n k h S j y V)))))
+(def PrArgs (-> ByteStream BiI PaNode PrTree BiI PaCtx PrSpine)
+  (fn s ByteStream z BiI node PaNode R PrTree d BiI L PaCtx n BiI k BiI h MsWord S MsState
+      j BiI y MsWord V MsState
+    (Pi P PrSpine (-> (PrEnd s z P) (PrNext s z node R d L P) (P n k h S j y V)))))
+(def PrAtom (-> ByteStream BiI PaRead PrTree Prop)
+  (fn s ByteStream z BiI read PaRead R PrTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI a BiI j BiI n MdName S MsState x MsWord T MsState
+      (-> (PsEntry s z d i k) (BlReject s z k BlOpen u) (BlWord s z u a j)
+        (BnSlice s a j n) (read L n S x T) (R d L BiZ i j S x T)))))
+(def PrKey (-> ByteStream BiI PsKeywords PrTree Prop)
+  (fn s ByteStream z BiI K PsKeywords R PrTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI
+        S MsState x MsWord T MsState
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v)
+        (BiLt v z) (BiNe (s v) BlOpen) (BlWord s z v a b) (BnSlice s a b n) (K n tag)
+        (R (BiS d) L tag b w S x T) (BlAccept s z w BlClose j) (R d L BiZ i j S x T)))))
+(def PrApply (-> ByteStream BiI PsKeywords PaNode PrTree Prop)
+  (fn s ByteStream z BiI K PsKeywords node PaNode R PrTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI
+        S MsState x MsWord T MsState y MsWord U MsState
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v) (BiLt v z)
+        (PsHead s z K v f) (R (BiS d) L BiZ f w S x T) (PrArgs s z node R d L BiZ w x T j y U)
+        (R d L BiZ i j S y U)))))
+(def PrFinal (-> ByteStream BiI PrTree Prop)
+  (fn s ByteStream z BiI R PrTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI j BiI S MsState x MsWord T MsState
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u S x T)
+        (BlSkip s z u j) (BpHit s z j BlClose) (R d L BpTail i j S x T)))))
+(def PrMore (-> ByteStream BiI PaNode PrTree Prop)
+  (fn s ByteStream z BiI node PaNode R PrTree
+    (Pi d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI
+        S MsState x MsWord T MsState y MsWord U MsState h MsWord V MsState
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u S x T) (BlSkip s z u v)
+        (PsContinue s z m v) (R (BiS d) (PaPush L BnNil) BpTail v j T y U)
+        (PrArrowNode node m x y U h V) (R d L m i j S h V)))))
+(def PrNamed (-> ByteStream BiI PaNode PrTree Prop)
+  (fn s ByteStream z BiI node PaNode R PrTree
+    (Pi d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+        S MsState x MsWord T MsState y MsWord U MsState h MsWord V MsState
+      (-> (PsEntry s z d i k) (BpBind m) (BlWord s z k a b) (BnSlice s a b n)
+        (R (BiS d) L BiZ b u S x T) (BlSkip s z u v) (BiLt v z) (BpNext s z m v next)
+        (R (BiS d) (PaPush L n) next v j T y U) (PrNamedNode node m x y U h V)
+        (R d L m i j S h V)))))
+(def PrRules (-> ByteStream BiI PsKeywords PaRead PaNode PrTree Prop)
+  (fn s ByteStream z BiI K PsKeywords read PaRead node PaNode R PrTree
+    (Pi p Prop (-> (-> (PrAtom s z read R) (PrKey s z K R) (PrApply s z K node R)
+      (PrFinal s z R) (PrMore s z node R) (PrNamed s z node R) p) p))))
+(def PrCall (-> ByteStream BiI PsKeywords PaRead PaNode PrTree)
+  (fn s ByteStream z BiI K PsKeywords read PaRead node PaNode
+      d BiI L PaCtx m BiI i BiI j BiI S MsState x MsWord T MsState
+    (Pi R PrTree (-> (PrRules s z K read node R) (R d L m i j S x T)))))
+(def PrOK (-> MsDecode PsTree PrTree)
+  (fn D MsDecode P PsTree d BiI L PaCtx m BiI i BiI j BiI S MsState x MsWord T MsState
+    (PaDone D S x T (P d L m i j))))
+(thm PrPi (PaKind BpPi KPi)
+  (fn P (-> BiI PaCtor Prop) pi (P BpPi KPi) lam (P BpLam KLam) local (P BpLet KLet) app (P PaApp KApp) pi))
+(thm PrApp (PaKind PaApp KApp)
+  (fn P (-> BiI PaCtor Prop) pi (P BpPi KPi) lam (P BpLam KLam) local (P BpLet KLet) app (P PaApp KApp) app))
+(thm PrBinder
+  (Pi m BiI (-> (BpBind m) (Pi p Prop (-> (Pi F PaCtor (-> (PaKind m F) p)) p))))
+  (fn m BiI tag (BpBind m) p Prop give (Pi F PaCtor (-> (PaKind m F) p))
+    (tag p (fn eq (BiEq m BpPi)
+        (give KPi (BiSym m BpPi eq (fn k BiI (PaKind k KPi)) PrPi)))
+      (fn rest (Or (BiEq m BpLam) (BiEq m BpLet))
+        (rest p
+          (fn eq (BiEq m BpLam)
+            (give KLam (BiSym m BpLam eq (fn k BiI (PaKind k KLam))
+              (fn P (-> BiI PaCtor Prop) pi (P BpPi KPi) lam (P BpLam KLam)
+                  local (P BpLet KLet) app (P PaApp KApp) lam))))
+          (fn eq (BiEq m BpLet)
+            (give KLet (BiSym m BpLet eq (fn k BiI (PaKind k KLet))
+              (fn P (-> BiI PaCtor Prop) pi (P BpPi KPi) lam (P BpLam KLam)
+                  local (P BpLet KLet) app (P PaApp KApp) local)))))))))
+(thm PrId (Pi x KT (McSame x x)) (fn x KT P MfResult yes (P x) yes))
+(thm PrHold
+  (Pi D MsDecode S MsState h MsWord (-> (McLive S h) (PaDone D S h S (McSame (D S h)))))
+  (fn D MsDecode S MsState h MsWord live (McLive S h)
+    (pair (PaExt D S S) (And (McLive S h) (McSame (D S h) (D S h))) (PaSelf D S)
+      (pair (McLive S h) (McSame (D S h) (D S h)) live (PrId (D S h))))))
+(thm PrCons
+  (Pi s ByteStream z BiI P PsTree d BiI L PaCtx n BiI k BiI h KT u BiI v BiI a KT j BiI y KT
+    (-> (BlReject s z k BlClose u) (BiLt n BpCap) (P (BiS d) L BiZ u v a)
+      (PsArgs s z P d L (BiS n) v (KApp h a) j y) (PsArgs s z P d L n k h j y)))
+  (fn s ByteStream z BiI P PsTree d BiI L PaCtx n BiI k BiI h KT u BiI v BiI a KT j BiI y KT
+      miss (BlReject s z k BlClose u) cap (BiLt n BpCap) arg (P (BiS d) L BiZ u v a)
+      tail (PsArgs s z P d L (BiS n) v (KApp h a) j y)
+      R PsSpine end (Pi c BiI i BiI f KT e BiI
+        (-> (BlAccept s z i BlClose e) (BiNe c BiZ) (R c i f e f)))
+      step (Pi c BiI i BiI f KT b BiI w BiI x KT e BiI t KT
+        (-> (BlReject s z i BlClose b) (BiLt c BpCap) (P (BiS d) L BiZ b w x)
+          (R (BiS c) w (KApp f x) e t) (R c i f e t)))
+    (step n k h u v a j y miss cap arg (tail R end step))))
+
+; Induction on the entire application loop. At every intermediate
+; cursor the accumulator decodes to the application of the previous
+; accumulator to the newly parsed argument, in that order.
+(def PrCarry (-> ByteStream BiI MsDecode PsTree BiI PaCtx PrSpine)
+  (fn s ByteStream z BiI D MsDecode P PsTree d BiI L PaCtx
+      n BiI k BiI h MsWord S MsState j BiI y MsWord V MsState
+    (-> (McLive S h) (PaDone D S y V (PsArgs s z P d L n k (D S h) j)))))
+(thm PrStop
+  (Pi s ByteStream z BiI D MsDecode P PsTree d BiI L PaCtx
+    (PrEnd s z (PrCarry s z D P d L)))
+  (fn s ByteStream z BiI D MsDecode P PsTree d BiI L PaCtx
+      n BiI k BiI h MsWord S MsState j BiI close (BlAccept s z k BlClose j)
+      nonempty (BiNe n BiZ) live (McLive S h)
+    (let f (D S h) (let Q (PsArgs s z P d L n k f j)
+      (pair (PaExt D S S) (And (McLive S h) (Q f)) (PaSelf D S)
+        (pair (McLive S h) (Q f) live
+          (fn R PsSpine end (Pi c BiI i BiI x KT e BiI
+              (-> (BlAccept s z i BlClose e) (BiNe c BiZ) (R c i x e x)))
+              step (Pi c BiI i BiI x KT b BiI w BiI a KT e BiI t KT
+                (-> (BlReject s z i BlClose b) (BiLt c BpCap) (P (BiS d) L BiZ b w a)
+                  (R (BiS c) w (KApp x a) e t) (R c i x e t)))
+            (end n k f j close nonempty))))))))
+(thm PrStep
+  (Pi s ByteStream z BiI D MsDecode node PaNode P PsTree d BiI L PaCtx
+    (-> (PaNodeOk D node) (PrNext s z node (PrOK D P) d L (PrCarry s z D P d L))))
+  (fn s ByteStream z BiI D MsDecode node PaNode P PsTree d BiI L PaCtx ok (PaNodeOk D node)
+      n BiI k BiI h MsWord S MsState u BiI v BiI a MsWord T MsState b MsWord U MsState
+      j BiI y MsWord V MsState miss (BlReject s z k BlClose u) cap (BiLt n BpCap)
+      arg (PrOK D P (BiS d) L BiZ u v S a T) applied (PrApplyNode node PaApp h a T b U)
+      tail (PrCarry s z D P d L (BiS n) v b U j y V) live (McLive S h)
+    (let H (D S h) (let before (PsArgs s z P d L n k H j)
+    (let after (fn x KT (PsArgs s z P d L (BiS n) v x j))
+    (let Q (fn x KT (Pi r KT (-> (after x r) (before r))))
+      (PaThen D S b U y V Q before
+        (PaBinary D node PaApp KApp S h S a T b U (McSame H) (P (BiS d) L BiZ u v) Q
+          ok PrApp (PrHold D S h live) arg applied
+          (fn x KT w KT eq (McSame H x) syntax (P (BiS d) L BiZ u v w)
+            (eq (fn f KT (Q (KApp f w)))
+              (fn r KT (PrCons s z P d L n k H u v w j r miss cap syntax)))))
+        (fn valid (McLive U b) extend (Q (D U b))
+          (PaMap D U y V (after (D U b)) before (tail valid) extend)))))))))
+
+(thm PrApps
+  (Pi s ByteStream z BiI K PsKeywords D MsDecode node PaNode P PsTree
+    (-> (PaNodeOk D node) (PsApply s z K P) (PrApply s z K node (PrOK D P))))
+  (fn s ByteStream z BiI K PsKeywords D MsDecode node PaNode P PsTree
+      ok (PaNodeOk D node) rule (PsApply s z K P)
+      d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI
+      S MsState x MsWord T MsState y MsWord U MsState
+      entry (PsEntry s z d i k) open (BlAccept s z k BlOpen u) skip (BlSkip s z u v) more (BiLt v z)
+      start (PsHead s z K v f) head (PrOK D P (BiS d) L BiZ f w S x T)
+      args (PrArgs s z node (PrOK D P) d L BiZ w x T j y U)
+    (let H (P (BiS d) L BiZ f w) (let G (P d L BiZ i j)
+      (PaThen D S x T y U H G head
+        (fn live (McLive T x) parsed (H (D T x))
+          (PaMap D T y U (PsArgs s z P d L BiZ w (D T x) j) G
+            (args (PrCarry s z D P d L)
+              (PrStop s z D P d L) (PrStep s z D node P d L ok) live)
+            (fn r KT (rule d L i k u v f w j (D T x) r entry open skip more start parsed)))))))))
+(thm PrArrows
+  (Pi s ByteStream z BiI D MsDecode node PaNode P PsTree
+    (-> (PaNodeOk D node) (PsMore s z P) (PrMore s z node (PrOK D P))))
+  (fn s ByteStream z BiI D MsDecode node PaNode P PsTree
+      ok (PaNodeOk D node) rule (PsMore s z P)
+      d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI
+      S MsState x MsWord T MsState y MsWord U MsState h MsWord V MsState
+      entry (PsEntry s z d i k) domain (PrOK D P (BiS d) L BiZ k u S x T) skip (BlSkip s z u v)
+      branch (PsContinue s z m v) body (PrOK D P (BiS d) (PaPush L BnNil) BpTail v j T y U)
+      made (PrArrowNode node m x y U h V)
+    (let A (P (BiS d) L BiZ k u) (let B (P (BiS d) (PaPush L BnNil) BpTail v j)
+      (PaBinary D node BpPi KPi S x T y U h V A B (P d L m i j) ok PrPi domain body made
+        (fn a KT b KT first (A a) second (B b)
+          (rule d L m i k u v j a b entry first skip branch second)))))))
+(thm PrNames
+  (Pi s ByteStream z BiI D MsDecode node PaNode P PsTree
+    (-> (PaNodeOk D node) (PsNamed s z P) (PrNamed s z node (PrOK D P))))
+  (fn s ByteStream z BiI D MsDecode node PaNode P PsTree
+      ok (PaNodeOk D node) rule (PsNamed s z P)
+      d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+      S MsState x MsWord T MsState y MsWord U MsState h MsWord V MsState
+      entry (PsEntry s z d i k) bind (BpBind m) word (BlWord s z k a b) slice (BnSlice s a b n)
+      domain (PrOK D P (BiS d) L BiZ b u S x T) skip (BlSkip s z u v)
+      inRange (BiLt v z) mode (BpNext s z m v next)
+      body (PrOK D P (BiS d) (PaPush L n) next v j T y U) made (PrNamedNode node m x y U h V)
+    (let A (P (BiS d) L BiZ b u) (let B (P (BiS d) (PaPush L n) next v j)
+      (PrBinder m bind (PrOK D P d L m i j S h V)
+        (fn F PaCtor tag (PaKind m F)
+          (PaBinary D node m F S x T y U h V A B (P d L m i j) ok tag domain body made
+            (fn l KT r KT first (A l) second (B r)
+              (rule d L m i k a b n u v next j F l r entry bind word slice
+                first skip inRange mode second tag)))))))))
+
+(thm PrInterpret
+  (Pi s ByteStream z BiI K PsKeywords D MsDecode node PaNode read PaRead A PaLeaf P PsTree
+    (-> (PaNodeOk D node) (PaLeafOk D read A) (PsRules s z K A P)
+        (PrRules s z K read node (PrOK D P))))
+  (fn s ByteStream z BiI K PsKeywords D MsDecode node PaNode read PaRead A PaLeaf P PsTree
+      ok (PaNodeOk D node) leaves (PaLeafOk D read A) rules (PsRules s z K A P)
+    (let R (PrOK D P)
+      (rules (PrRules s z K read node R)
+        (fn atom (PsAtom s z A P) key (PsKey s z K P) app (PsApply s z K P)
+            final (PsFinal s z P) more (PsMore s z P) named (PsNamed s z P)
+            g Prop give (-> (PrAtom s z read R) (PrKey s z K R) (PrApply s z K node R)
+              (PrFinal s z R) (PrMore s z node R) (PrNamed s z node R) g)
+          (give
+            (fn d BiI L PaCtx i BiI k BiI u BiI a BiI j BiI n MdName S MsState x MsWord T MsState
+                entry (PsEntry s z d i k) miss (BlReject s z k BlOpen u) word (BlWord s z u a j)
+                slice (BnSlice s a j n) call (read L n S x T)
+              (PaMap D S x T (A L n) (P d L BiZ i j) (leaves L n S x T call)
+                (fn t KT (atom d L i k u a j n t entry miss word slice))))
+            (fn d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI
+                S MsState x MsWord T MsState entry (PsEntry s z d i k) start (BlAccept s z k BlOpen u)
+                skip (BlSkip s z u v) inside (BiLt v z) peek (BiNe (s v) BlOpen)
+                word (BlWord s z v a b) slice (BnSlice s a b n) found (K n tag)
+                call (R (BiS d) L tag b w S x T) end (BlAccept s z w BlClose j)
+              (PaMap D S x T (P (BiS d) L tag b w) (P d L BiZ i j) call
+                (fn t KT sub (P (BiS d) L tag b w t)
+                  (key d L i k u v a b n tag w j t entry start skip inside peek word slice found sub end))))
+            (PrApps s z K D node P ok app)
+            (fn d BiI L PaCtx i BiI k BiI u BiI j BiI S MsState x MsWord T MsState
+                entry (PsEntry s z d i k) call (R (BiS d) L BiZ k u S x T)
+                skip (BlSkip s z u j) close (BpHit s z j BlClose)
+              (PaMap D S x T (P (BiS d) L BiZ k u) (P d L BpTail i j) call
+                (fn t KT sub (P (BiS d) L BiZ k u t)
+                  (final d L i k u j t entry sub skip close))))
+            (PrArrows s z D node P ok more)
+            (PrNames s z D node P ok named)))))))
+(thm PrSyntax
+  (Pi s ByteStream z BiI K PsKeywords D MsDecode node PaNode read PaRead A PaLeaf
+    (-> (PaNodeOk D node) (PaLeafOk D read A)
+      (Pi d BiI L PaCtx m BiI i BiI j BiI S MsState x MsWord T MsState
+        (-> (PrCall s z K read node d L m i j S x T) (PsSyntax s z K A d L m i j (D T x))))))
+  (fn s ByteStream z BiI K PsKeywords D MsDecode node PaNode read PaRead A PaLeaf
+      ok (PaNodeOk D node) leaves (PaLeafOk D read A)
+      d BiI L PaCtx m BiI i BiI j BiI S MsState x MsWord T MsState
+      run (PrCall s z K read node d L m i j S x T) P PsTree rules (PsRules s z K A P)
+    (let H (P d L m i j (D T x))
+      (right (McLive T x) H (right (PaExt D S T) (And (McLive T x) H)
+        (run (PrOK D P) (PrInterpret s z K D node read A P ok leaves rules)))))))
+(thm PrResult
+  (Pi s ByteStream z BiI K PsKeywords D MsDecode node PaNode read PaRead A PaLeaf
+    (-> (PsTags K) (PaNodeOk D node) (PaLeafOk D read A)
+      (Pi d BiI L PaCtx m BiI i BiI j BiI S MsState x MsWord T MsState
+        (-> (PrCall s z K read node d L m i j S x T)
+          (PaDone D S x T (PsSyntax s z K A d L m i j))))))
+  (fn s ByteStream z BiI K PsKeywords D MsDecode node PaNode read PaRead A PaLeaf
+      tags (PsTags K) ok (PaNodeOk D node) leaves (PaLeafOk D read A)
+      d BiI L PaCtx m BiI i BiI j BiI S MsState x MsWord T MsState
+      run (PrCall s z K read node d L m i j S x T)
+    (let R (fn depth BiI mode BiI from BiI to BiI MdTrue)
+    (let rules (PsCursorRules s z K A R tags
+      (fn depth BiI mode BiI from BiI k BiI to BiI cap (BiLe depth BpCap)
+          skip (BlSkip s z from k) inside (BiLt k z)
+          branch (BpBranch s z (R (BiS depth)) mode k to) e False e))
+    (let G (PsSyntax s z K A d L m i j)
+      (run (PrOK D (PsErase R)) (PrInterpret s z K D node read A (PsErase R) ok leaves rules)
+        (PaDone D S x T G)
+        (fn ext (PaExt D S T) out (And (McLive T x) MdTrue)
+          (pair (PaExt D S T) (And (McLive T x) (G (D T x))) ext
+            (pair (McLive T x) (G (D T x)) (left (McLive T x) MdTrue out)
+              (PrSyntax s z K D node read A ok leaves d L m i j S x T run))))))))))

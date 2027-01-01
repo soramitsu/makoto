@@ -1,0 +1,528 @@
+; Only names from words of the first two sections need an injective
+; encoding. The source of each installed name is recovered below.
+(def JaZone (-> BiI BiI BiI Prop)
+  (fn l BiI r BiI z BiI (Or (BiEq z l) (BiEq z r))))
+(def JaSource (-> ByteStream BiI BiI MdName Prop)
+  (fn s ByteStream l BiI r BiI n MdName
+    (Pi p Prop (-> (Pi z BiI k BiI b BiI c BiI
+      (-> (JaZone l r z) (BlWord s z k b c) (BnSlice s b c n) p)) p))))
+(def JaCode (-> ByteStream BiI BiI AjEncode Prop)
+  (fn s ByteStream l BiI r BiI encode AjEncode
+    (Pi m MdName n MdName (-> (JaSource s l r m) (JaSource s l r n)
+      (McWordEq (encode m) (encode n)) (MnEq m n)))))
+(def JaOrigins (-> ByteStream BiI BiI MdNames Prop)
+  (fn s ByteStream l BiI r BiI N MdNames
+    (Pi n MdName x MsWord a Prop b Prop (-> (N n x a b) (JaSource s l r n)))))
+(thm JaNames
+  (Pi s ByteStream l BiI r BiI N MdNames encode AjEncode
+    (-> (JaCode s l r encode) (JaOrigins s l r N) (JpCode N encode)))
+  (fn s ByteStream l BiI r BiI N MdNames encode AjEncode
+      code (JaCode s l r encode) orig (JaOrigins s l r N)
+      n MdName y MsWord c Prop d Prop next (N n y c d)
+      m MdName x MsWord a Prop b Prop prev (N m x a b)
+    (code m n (orig m x a b prev) (orig n y c d next))))
+(thm JaExtend
+  (Pi s ByteStream l BiI r BiI N MdNames n MdName id MsWord role Prop
+    (-> (JaOrigins s l r N) (JaSource s l r n) (JaOrigins s l r (MdNew N n id role))))
+  (fn s ByteStream l BiI r BiI N MdNames n MdName id MsWord role Prop
+      orig (JaOrigins s l r N) source (JaSource s l r n)
+      m MdName x MsWord a Prop b Prop added (MdNew N n id role m x a b)
+    (added (JaSource s l r m) (orig m x a b)
+      (fn same (Pi P MdNames (-> (P n id role (MdWrite role)) (P m x a b)))
+        (same (fn name MdName y MsWord c Prop d Prop (JaSource s l r name)) source)))))
+(thm JaWord
+  (Pi s ByteStream l BiI r BiI z BiI atom PtRead graph PaNode u BiI v BiI
+      A PlTable size BiI S MsState C PlTable used BiI W MsState b BiI c BiI n MdName role Prop
+      a MsWord x MsWord
+    (-> (JaZone l r z) (JpRaw s z atom graph u v A size S C used W b c n role a x)
+        (JaSource s l r n)))
+  (fn s ByteStream l BiI r BiI z BiI atom PtRead graph PaNode u BiI v BiI
+      A PlTable size BiI S MsState C PlTable used BiI W MsState b BiI c BiI n MdName role Prop
+      a MsWord x MsWord zone (JaZone l r z) raw (JpRaw s z atom graph u v A size S C used W b c n role a x)
+      p Prop give (Pi lim BiI k BiI lo BiI hi BiI
+        (-> (JaZone l r lim) (BlWord s lim k lo hi) (BnSlice s lo hi n) p))
+    (raw p (fn i BiI j BiI h BiI k BiI V PlStack e BiI f BiI
+        skip (BlSkip s z u i) more (BiNe i z) start (BlAccept s z i JyOpen j)
+        tag (BlWord s z j h k) verb (JpVerb s h k role)
+        word (BlWord s z k b c) slice (BnSlice s (JyDeclareLo b c) (JyDeclareHi b c) n)
+        user (Not (PkJointBuiltin n)) rows (PlRows A size V)
+        fresh (PlGlobal V s (JyLookupLo b c) (JyLookupHi b c) McZero False False False)
+        terms (JpPair s z atom graph c e f A size S a C used W x)
+        end (BlAccept s z f JyClose v)
+      (give z k b c zone word slice)))))
+
+; The inner while loop has one physical state. The command tag must
+; agree with the flag passed by append. JpRaw and PqReadHeader include
+; the pre-command skip and nonterminal test. Only a request increments
+; the counter. No histories, logs or declaration sections are inputs.
+(def JaDecl (-> ByteStream BiI MjSlot RwAddr BiI MsDecode MsState PtRead PaNode JaState Prop)
+  (fn s ByteStream z BiI k MjSlot word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode R JaState
+    (Pi u BiI v BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+        L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem E JwMem
+      (-> (R u A n D r C size S cnt) (Iff False (JaMode k))
+          (JpRaw s z atom graph u v C size S L used W b c name role a x)
+          (JgWrite word cap A n D r B E (MjSeal role False) a x)
+          (JgPayload d W Y a x)
+          (R v B (BiS n) E (BiS r)
+            (JpInstall L used s b c x (JwId word n r) role) (JyNext used) W cnt)))))
+(def JaAsk (-> ByteStream BiI MjSlot JwIndex RwAddr BiI MsDecode MsState PtRead PaNode JaState Prop)
+  (fn s ByteStream z BiI k MjSlot idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode R JaState
+    (Pi u BiI h BiI b BiI c BiI e BiI v BiI name MdName cnt BiI
+        A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+        V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+        x MsWord W MsState B JwMem E JwMem
+      (-> (R u A n D r C size S cnt) (Iff MdTrue (JaMode k))
+          (PqReadHeader s z u h b c name) (Not (PkJointBuiltin name))
+          (PlRows C size V) (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+          (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+          (BiLt (idx id) n) (BiEq (JgTags idx A D id) MaFive)
+          (PzCst graph id U x W) (BlAccept s z e PfClose v)
+          (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x) (JgPayload d W Y a x)
+          (R v B (BiS n) E (BiS r) L used W (BiS cnt))))))
+(def JaEach (-> ByteStream JwIndex RwAddr BiI MsDecode MsState PtRead PaNode JaBody)
+  (fn s ByteStream idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode k MjSlot z BiI done JaState
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState start BiI
+    (Pi R JaState
+      (-> (R low I i K j P used0 S0 start)
+          (JaDecl s z k word cap d Y atom graph R)
+          (JaAsk s z k idx word cap d Y atom graph R)
+          (Pi g Prop (-> (Pi last BiI F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI end BiI
+            (-> (R last F nf G rf X sizef Z checks) (BlSkip s z last end) (JaBreak end z)
+                (done (JaAdvance end) F nf G rf X sizef Z checks) g)) g))))))
+
+; The cursor fixed by the break test is the point advanced even after
+; the request segment. The last advance is subsequently unobserved.
+(thm JaBoundary
+  (Pi s ByteStream z BiI last BiI end BiI P (-> BiI Prop)
+    (-> (BlSkip s z last end) (JaBreak end z) (P (JaAdvance end))
+        (And (BdStop s z last) (P (BiS z)))))
+  (fn s ByteStream z BiI last BiI end BiI P (-> BiI Prop)
+      skip (BlSkip s z last end) same (JaBreak end z) next (P (JaAdvance end))
+    (pair (BdStop s z last) (P (BiS z))
+      (same (BlSkip s z last) skip)
+      (same (fn w BiI (P (BiS w))) next))))
+
+; Prefix invariants reconstruct the ghost components solely from the
+; sequence of physical updates. Positivity is needed only at the exit.
+(def JaDp (-> ByteStream BiI AjEncode RwAddr BiI MsDecode MsState PtRead PaNode
+    BiI JwMem BiI JwMem BiI PlTable BiI MsState MdNames MjNames Prop GdState)
+  (fn s ByteStream z BiI encode AjEncode word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState N0 MdNames E0 MjNames count0 Prop
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState N MdNames H MjNames count Prop
+    (Pi R GdState (-> (R low I i K j P used0 S0 N0 E0 count0)
+      (GdStep s z encode word cap d Y atom graph R) (R u A n D r C size S N H count)))))
+(def JaDi (-> ByteStream BiI BiI BiI AjEncode RwAddr BiI MsDecode MsState PtRead PaNode
+    BiI JwMem BiI JwMem BiI PlTable BiI MsState MdNames MjNames Prop JaState)
+  (fn s ByteStream l BiI rightStop BiI z BiI encode AjEncode word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState N0 MdNames E0 MjNames count0 Prop
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+    (Pi p Prop (-> (Pi N MdNames H MjNames count Prop
+      (-> (JaDp s z encode word cap d Y atom graph low I i K j P used0 S0 N0 E0 count0 u A n D r C size S N H count)
+          (JaOrigins s l rightStop N) (-> (BiNe cnt BiZ) count) p)) p))))
+(def JaQp (-> ByteStream BiI AjEncode JwIndex RwAddr BiI MsDecode MsState PtRead PaNode
+    BiI JwMem BiI JwMem BiI PlTable BiI MsState Prop GqState)
+  (fn s ByteStream z BiI encode AjEncode idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState count0 Prop
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState count Prop Q MjQueries
+    (Pi R GqState (-> (R low I i K j P used0 S0 count0 MjNone)
+      (GqStep s z encode idx word cap d Y atom graph R) (R u A n D r C size S count Q)))))
+(def JaQi (-> ByteStream BiI AjEncode JwIndex RwAddr BiI MsDecode MsState PtRead PaNode
+    BiI JwMem BiI JwMem BiI PlTable BiI MsState Prop JaState)
+  (fn s ByteStream z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState count0 Prop
+      u BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+    (Pi p Prop (-> (Pi count Prop Q MjQueries
+      (-> (JaQp s z encode idx word cap d Y atom graph low I i K j P used0 S0 count0 u A n D r C size S count Q)
+          (-> (BiNe cnt BiZ) count) p)) p))))
+(thm JaDeclStep
+  (Pi s ByteStream l BiI rightStop BiI z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState N0 MdNames E0 MjNames count0 Prop
+    (-> (JaZone l rightStop z)
+        (JaDecl s z k word cap d Y atom graph (JaDi s l rightStop z encode word cap d Y atom graph low I i K j P used0 S0 N0 E0 count0))))
+  (fn s ByteStream l BiI rightStop BiI z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState N0 MdNames E0 MjNames count0 Prop zone (JaZone l rightStop z)
+    (let pref (JaDp s z encode word cap d Y atom graph low I i K j P used0 S0 N0 E0 count0)
+    (let inv (JaDi s l rightStop z encode word cap d Y atom graph low I i K j P used0 S0 N0 E0 count0)
+    (fn u BiI v BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+        L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem E JwMem
+        prior (inv u A n D r C size S cnt) gate (Iff False (JaMode k))
+        raw (JpRaw s z atom graph u v C size S L used W b c name role a x)
+        write (JgWrite word cap A n D r B E (MjSeal role False) a x)
+        payload (JgPayload d W Y a x)
+        p Prop give (Pi N MdNames H MjNames count Prop
+          (-> (pref v B (BiS n) E (BiS r)
+            (JpInstall L used s b c x (JwId word n r) role) (JyNext used) W N H count)
+              (JaOrigins s l rightStop N) (-> (BiNe cnt BiZ) count) p))
+      (prior p (fn N MdNames H MjNames count Prop
+          prev (pref u A n D r C size S N H count)
+          orig (JaOrigins s l rightStop N) pos (-> (BiNe cnt BiZ) count)
+        (let id (JwId word n r)
+          (give (MdNew N name id role) (MjPush H (encode name) id role (MjSeal role False) (d W a))
+              (MjCount count False)
+            (fn R GdState init (R low I i K j P used0 S0 N0 E0 count0)
+                step (GdStep s z encode word cap d Y atom graph R)
+              (step u v A n D r C size S N H count L used W b c name role a x B E
+                (prev R init step) raw write payload))
+            (JaExtend s l rightStop N name id role orig
+              (JaWord s l rightStop z atom graph u v C size S L used W b c name role a x zone raw))
+            (fn nz (BiNe cnt BiZ) (inl count False (pos nz))))))))))))
+(thm JaAskStep
+  (Pi s ByteStream z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState count0 Prop
+    (JaAsk s z k idx word cap d Y atom graph (JaQi s z encode idx word cap d Y atom graph low I i K j P used0 S0 count0)))
+  (fn s ByteStream z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState count0 Prop
+    (let pref (JaQp s z encode idx word cap d Y atom graph low I i K j P used0 S0 count0)
+    (let inv (JaQi s z encode idx word cap d Y atom graph low I i K j P used0 S0 count0)
+    (fn u BiI h BiI b BiI c BiI e BiI v BiI name MdName cnt BiI
+        A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+        V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+        x MsWord W MsState B JwMem E JwMem
+        prior (inv u A n D r C size S cnt) gate (Iff MdTrue (JaMode k))
+        tag (PqReadHeader s z u h b c name) user (Not (PkJointBuiltin name))
+        rows (PlRows C size V) lookup (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+        parse (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+        live (BiLt (idx id) n) thm (BiEq (JgTags idx A D id) MaFive)
+        cst (PzCst graph id U x W) close (BlAccept s z e PfClose v)
+        write (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x) payload (JgPayload d W Y a x)
+        p Prop give (Pi count Prop Q MjQueries
+          (-> (pref v B (BiS n) E (BiS r) L used W count Q) (-> (BiNe (BiS cnt) BiZ) count) p))
+      (prior p (fn count Prop Q MjQueries prev (pref u A n D r C size S count Q)
+          pos (-> (BiNe cnt BiZ) count)
+        (give (MjCount count MdTrue) (MjAlso Q (encode name) id (d W a))
+          (fn R GqState init (R low I i K j P used0 S0 count0 MjNone)
+              step (GqStep s z encode idx word cap d Y atom graph R)
+            (step u h b c e v name count Q A n D r C size S V id src bit a L used U x W B E
+              (prev R init step) tag user rows lookup parse live thm cst close write payload))
+          (fn nz (BiNe (BiS cnt) BiZ) (inr count MdTrue (fn f False f)))))))))))
+
+; The flag supplied at the call eliminates the wrong command kind.
+(thm JaNoAsk
+  (Pi s ByteStream z BiI idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode k MjSlot R JaState
+    (-> (Not (JaMode k)) (JaAsk s z k idx word cap d Y atom graph R)))
+  (fn s ByteStream z BiI idx JwIndex word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode k MjSlot R JaState early (Not (JaMode k))
+      u BiI h BiI b BiI c BiI e BiI v BiI name MdName cnt BiI
+        A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+        V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+        x MsWord W MsState B JwMem E JwMem
+      prior (R u A n D r C size S cnt) gate (Iff MdTrue (JaMode k))
+    (early (mp MdTrue (JaMode k) gate (fn f False f))
+      (-> (PqReadHeader s z u h b c name) (Not (PkJointBuiltin name))
+          (PlRows C size V) (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+          (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+          (BiLt (idx id) n) (BiEq (JgTags idx A D id) MaFive)
+          (PzCst graph id U x W) (BlAccept s z e PfClose v)
+          (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x) (JgPayload d W Y a x)
+          (R v B (BiS n) E (BiS r) L used W (BiS cnt))))))
+(thm JaNoDecl
+  (Pi s ByteStream z BiI word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode
+      k MjSlot R JaState
+    (-> (JaMode k) (JaDecl s z k word cap d Y atom graph R)))
+  (fn s ByteStream z BiI word RwAddr cap BiI d MsDecode Y MsState atom PtRead graph PaNode
+      k MjSlot R JaState late (JaMode k)
+      u BiI v BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState cnt BiI
+        L PlTable used BiI W MsState b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem E JwMem
+      prior (R u A n D r C size S cnt) gate (Iff False (JaMode k))
+    (mpr False (JaMode k) gate late
+      (-> (JpRaw s z atom graph u v C size S L used W b c name role a x)
+          (JgWrite word cap A n D r B E (MjSeal role False) a x)
+          (JgPayload d W Y a x)
+          (R v B (BiS n) E (BiS r)
+            (JpInstall L used s b c x (JwId word n r) role) (JyNext used) W cnt)))))
+(thm JaDeriveD
+  (Pi s ByteStream l BiI rightStop BiI z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState start BiI N0 MdNames E0 MjNames count0 Prop done JaState
+    (-> (JaZone l rightStop z) (Not (JaMode k)) (JaOrigins s l rightStop N0)
+        (-> (BiNe start BiZ) count0)
+        (JaEach s idx word cap d Y atom graph k z done low I i K j P used0 S0 start)
+        (Pi p Prop (-> (Pi F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI
+          N MdNames H MjNames count Prop
+        (-> (GdLoop s low z encode idx word cap d Y atom graph
+              I i K j P used0 S0 N0 E0 count0 F nf G rf X sizef Z N H count)
+            (JaOrigins s l rightStop N) (-> (BiNe checks BiZ) count)
+            (done (BiS z) F nf G rf X sizef Z checks) p)) p))))
+  (fn s ByteStream l BiI rightStop BiI z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState start BiI N0 MdNames E0 MjNames count0 Prop done JaState
+      zone (JaZone l rightStop z) early (Not (JaMode k)) initial (JaOrigins s l rightStop N0)
+      positive (-> (BiNe start BiZ) count0)
+      run (JaEach s idx word cap d Y atom graph k z done low I i K j P used0 S0 start)
+      p Prop yield (Pi F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI
+          N MdNames H MjNames count Prop
+        (-> (GdLoop s low z encode idx word cap d Y atom graph
+              I i K j P used0 S0 N0 E0 count0 F nf G rf X sizef Z N H count)
+            (JaOrigins s l rightStop N) (-> (BiNe checks BiZ) count)
+            (done (BiS z) F nf G rf X sizef Z checks) p))
+    (let inv (JaDi s l rightStop z encode word cap d Y atom graph low I i K j P used0 S0 N0 E0 count0)
+    (let pref (JaDp s z encode word cap d Y atom graph low I i K j P used0 S0 N0 E0 count0)
+      (run inv
+        (fn g Prop give (Pi N MdNames H MjNames count Prop
+            (-> (pref low I i K j P used0 S0 N H count) (JaOrigins s l rightStop N) (-> (BiNe start BiZ) count) g))
+          (give N0 E0 count0
+            (fn R GdState here (R low I i K j P used0 S0 N0 E0 count0) step (GdStep s z encode word cap d Y atom graph R) here)
+            initial positive))
+        (JaDeclStep s l rightStop z k encode idx word cap d Y atom graph
+          low I i K j P used0 S0 N0 E0 count0 zone)
+        (JaNoAsk s z idx word cap d Y atom graph k inv early)
+        p (fn last BiI F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI end BiI
+            reached (inv last F nf G rf X sizef Z checks)
+            skip (BlSkip s z last end) test (JaBreak end z) next (done (JaAdvance end) F nf G rf X sizef Z checks)
+          (JaBoundary s z last end (fn cursor BiI (done cursor F nf G rf X sizef Z checks)) skip test next
+            p (fn stop (BdStop s z last) cont (done (BiS z) F nf G rf X sizef Z checks)
+              (reached p (fn N MdNames H MjNames count Prop
+                  history (pref last F nf G rf X sizef Z N H count)
+                  orig (JaOrigins s l rightStop N) pos (-> (BiNe checks BiZ) count)
+                (yield F nf G rf X sizef Z checks N H count
+                  (fn R GdState init (R low I i K j P used0 S0 N0 E0 count0)
+                      step (GdStep s z encode word cap d Y atom graph R)
+                      g Prop give (Pi h BiI (-> (R h F nf G rf X sizef Z N H count) (BdStop s z h) g))
+                    (give last (history R init step) stop))
+                  orig pos cont)))))))))))
+(thm JaDeriveQ
+  (Pi s ByteStream z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState start BiI count0 Prop done JaState
+    (-> (JaMode k)
+        (-> (BiNe start BiZ) count0)
+        (JaEach s idx word cap d Y atom graph k z done low I i K j P used0 S0 start)
+        (Pi p Prop (-> (Pi F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI
+          count Prop Q MjQueries
+        (-> (GqLoop s low z encode idx word cap d Y atom graph
+              I i K j P used0 S0 count0 F nf G rf X sizef Z count Q)
+            (-> (BiNe checks BiZ) count)
+            (done (BiS z) F nf G rf X sizef Z checks) p)) p))))
+  (fn s ByteStream z BiI k MjSlot encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode
+      low BiI I JwMem i BiI K JwMem j BiI P PlTable used0 BiI S0 MsState start BiI count0 Prop done JaState
+      late (JaMode k)
+      positive (-> (BiNe start BiZ) count0)
+      run (JaEach s idx word cap d Y atom graph k z done low I i K j P used0 S0 start)
+      p Prop yield (Pi F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI
+          count Prop Q MjQueries
+        (-> (GqLoop s low z encode idx word cap d Y atom graph
+              I i K j P used0 S0 count0 F nf G rf X sizef Z count Q)
+            (-> (BiNe checks BiZ) count)
+            (done (BiS z) F nf G rf X sizef Z checks) p))
+    (let inv (JaQi s z encode idx word cap d Y atom graph low I i K j P used0 S0 count0)
+    (let pref (JaQp s z encode idx word cap d Y atom graph low I i K j P used0 S0 count0)
+      (run inv
+        (fn g Prop give (Pi count Prop Q MjQueries
+            (-> (pref low I i K j P used0 S0 count Q) (-> (BiNe start BiZ) count) g))
+          (give count0 MjNone
+            (fn R GqState here (R low I i K j P used0 S0 count0 MjNone) step (GqStep s z encode idx word cap d Y atom graph R) here)
+            positive))
+        (JaNoDecl s z word cap d Y atom graph k inv late)
+        (JaAskStep s z k encode idx word cap d Y atom graph low I i K j P used0 S0 count0)
+        p (fn last BiI F JwMem nf BiI G JwMem rf BiI X PlTable sizef BiI Z MsState checks BiI end BiI
+            reached (inv last F nf G rf X sizef Z checks)
+            skip (BlSkip s z last end) test (JaBreak end z) next (done (JaAdvance end) F nf G rf X sizef Z checks)
+          (JaBoundary s z last end (fn cursor BiI (done cursor F nf G rf X sizef Z checks)) skip test next
+            p (fn stop (BdStop s z last) cont (done (BiS z) F nf G rf X sizef Z checks)
+              (reached p (fn count Prop Q MjQueries
+                  history (pref last F nf G rf X sizef Z count Q)
+                  pos (-> (BiNe checks BiZ) count)
+                (yield F nf G rf X sizef Z checks count Q
+                  (fn R GqState init (R low I i K j P used0 S0 count0 MjNone)
+                      step (GqStep s z encode idx word cap d Y atom graph R)
+                      g Prop give (Pi h BiI (-> (R h F nf G rf X sizef Z count Q) (BdStop s z h) g))
+                    (give last (history R init step) stop))
+                  pos cont)))))))))))
+
+; The return value is the physical check count. The final test and
+; the exact final graph and arena are the only exit observations.
+(type JaEnd (-> JwMem BiI JwMem BiI MsState Prop))
+(def JaPost (-> JwMem BiI JwMem BiI MsState JaState)
+  (fn F JwMem n BiI G JwMem t BiI Y MsState
+      last BiI B JwMem m BiI D JwMem j BiI X PlTable size BiI W MsState checks BiI
+    (And (JaExit checks) (Pi R JaEnd (-> (R B m D j W) (R F n G t Y))))))
+(def JaRun (-> ByteStream BiI BiI BiI JwIndex RwAddr BiI MsDecode MsState PtRead PaNode
+      JwMem BiI JwMem BiI JwMem BiI JwMem BiI Prop)
+  (fn s ByteStream len BiI l BiI r BiI idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      F JwMem n BiI G JwMem t BiI
+    (Pi g Prop (-> (Pi C PlTable S MsState (-> (BfJoint s len l r)
+      (JaFor l r len (JaEach s idx word cap d Y atom graph) (JaPost F n G t Y)
+        JaCursor I i K j C JaUsed S JaChecks) g)) g))))
+(thm JaInit
+  (Pi P (-> BiI BiI BiI BiI Prop)
+    (-> (P BiZ BiZ BiZ BiZ) (P JaCursor JaUsed JaGlobals JaChecks)))
+  (fn P (-> BiI BiI BiI BiI Prop) h (P BiZ BiZ BiZ BiZ) h))
+(thm JaProject
+  (Pi s ByteStream len BiI l BiI r BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      F JwMem n BiI G JwMem t BiI
+    (-> (JaCode s l r encode)
+        (JaRun s len l r idx word cap d Y atom graph I i K j F n G t)
+        (Pi p Prop (-> (Pi N MdNames E MjNames Q MjQueries
+          (-> (JpCode N encode)
+              (GsRun s len l r encode idx word cap d Y atom graph I i K j F n G t N E Q) p)) p))))
+  (fn s ByteStream len BiI l BiI r BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      F JwMem n BiI G JwMem t BiI
+      code (JaCode s l r encode)
+      run (JaRun s len l r idx word cap d Y atom graph I i K j F n G t)
+      p Prop yield (Pi N MdNames E MjNames Q MjQueries
+          (-> (JpCode N encode)
+              (GsRun s len l r encode idx word cap d Y atom graph I i K j F n G t N E Q) p))
+    (let body (JaEach s idx word cap d Y atom graph)
+    (let finish (JaPost F n G t Y)
+    (let requests (body MjRequest len finish)
+    (let proof (body MjProof r requests)
+      (run p (fn C PlTable S MsState frame (BfJoint s len l r)
+          parts (JaFor l r len body finish JaCursor I i K j C JaUsed S JaChecks)
+        (JaDeriveD s l r l MjLibrary encode idx word cap d Y atom graph
+            BiZ I i K j C BiZ S BiZ MdEmpty MjEmpty False proof
+            (inl (BiEq l l) (BiEq l r) (BiRefl l)) MjFirst
+            (fn name MdName handle MsWord kind Prop bit Prop empty (MdEmpty name handle kind bit)
+              (empty (JaSource s l r name)))
+            (fn nz (BiNe BiZ BiZ) (nz (BiRefl BiZ))) parts
+          p (fn A JwMem ia BiI D JwMem ja BiI H PlTable size BiI U MsState ca BiI
+              M MdNames L MjNames a Prop
+              lib (GdLoop s BiZ l encode idx word cap d Y atom graph
+                I i K j C BiZ S MdEmpty MjEmpty False A ia D ja H size U M L a)
+              orig (JaOrigins s l r M) pa (-> (BiNe ca BiZ) a)
+              rest (proof (BiS l) A ia D ja H size U ca)
+            (JaDeriveD s l r r MjProof encode idx word cap d Y atom graph
+                (BiS l) A ia D ja H size U ca M L a requests
+                (inr (BiEq r l) (BiEq r r) (BiRefl r)) MjSecond orig pa rest
+              p (fn B JwMem ib BiI O JwMem jb BiI Z PlTable k BiI W MsState cb BiI
+                  N MdNames E MjNames b Prop
+                  second (GdLoop s (BiS l) r encode idx word cap d Y atom graph
+                A ia D ja H size U M L a B ib O jb Z k W N E b)
+                  all (JaOrigins s l r N) pb (-> (BiNe cb BiZ) b)
+                  ask (requests (BiS r) B ib O jb Z k W cb)
+                (JaDeriveQ s len MjRequest encode idx word cap d Y atom graph
+                    (BiS r) B ib O jb Z k W cb b finish MjThird pb ask
+                  p (fn F0 JwMem n0 BiI G0 JwMem t0 BiI X PlTable used BiI Y0 MsState cc BiI
+                      c Prop Q MjQueries
+                      queries (GqLoop s (BiS r) len encode idx word cap d Y atom graph
+                B ib O jb Z k W b F0 n0 G0 t0 X used Y0 c Q)
+                      pc (-> (BiNe cc BiZ) c)
+                      ok (finish (BiS len) F0 n0 G0 t0 X used Y0 cc)
+                    (ok p (fn nz (JaExit cc)
+                        same (Pi R JaEnd (-> (R F0 n0 G0 t0 Y0) (R F n G t Y)))
+                      (yield N E Q (JaNames s l r N encode code all)
+                        (fn g Prop give (Pi A1 JwMem ia1 BiI D1 JwMem ja1 BiI B1 JwMem ib1 BiI O1 JwMem jb1 BiI
+                            C1 PlTable S1 MsState H1 PlTable size1 BiI U1 MsState M1 MdNames L1 MjNames a1 Prop
+                            Z1 PlTable k1 BiI W1 MsState b1 Prop X1 PlTable used1 BiI c1 Prop
+                          (-> (BfJoint s len l r)
+                              (GdLoop s BiZ l encode idx word cap d Y atom graph
+                                I i K j C1 BiZ S1 MdEmpty MjEmpty False A1 ia1 D1 ja1 H1 size1 U1 M1 L1 a1)
+                              (GdLoop s (BiS l) r encode idx word cap d Y atom graph
+                                A1 ia1 D1 ja1 H1 size1 U1 M1 L1 a1 B1 ib1 O1 jb1 Z1 k1 W1 N E b1)
+                              (GqLoop s (BiS r) len encode idx word cap d Y atom graph
+                                B1 ib1 O1 jb1 Z1 k1 W1 b1 F n G t X1 used1 Y c1 Q)
+                              (MjFinish c1) g))
+                          (give A ia D ja B ib O jb C S H size U M L a Z k W b X used c
+                            frame lib second
+                            (same (fn newF JwMem newN BiI newG JwMem newT BiI newY MsState
+                              (GqLoop s (BiS r) len encode idx word cap d Y atom graph
+                                B ib O jb Z k W b newF newN newG newT X used newY c Q)) queries)
+                            (pc nz))))))))))))))))))))
+
+; A single modeled append and a single archive walk recover the name
+; histories, query log and judgments together. The source-word encoding,
+; graph and parser primitives still have the explicit hypotheses below.
+(thm JaSound
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI d MsDecode m RwMemory key RwKey word RwAddr
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+      s ByteStream len BiI l BiI r BiI encode AjEncode idx JwIndex cap BiI Y MsState
+      I JwMem i BiI K JwMem j BiI F JwMem n BiI G JwMem t BiI T KsTable
+      (-> (KHierarchy h)
+          (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (PnCode key (word MaFour) KPi)
+          (PnCode key (word MaFive) KLam)
+          (PnCode key (word PnLet) KLet)
+          (PnCode key (word PnApp) KApp)
+          (PzIndices key word)
+          (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+          (PzDictionary key word sorts PkJointFixed PkSortCodes)
+          (PeLayout key word)
+          (PvPoolCode key word pool)
+          (JaCode s l r encode)
+          (JwCeiling cap)
+          (JwFinite word idx)
+          (McDecode d Y)
+          (JgLayout word idx I i j)
+          (JaRun s len l r idx word cap d Y
+            (PtGraph d m key word sorts pool table arity levels) (PnGraph d m key word)
+            I i K j F n G t)
+          (MaAccepted init boundary zero nine ordinary special blocks
+            (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) (MaBase h prim rows blocks) t T)
+          (Pi p Prop (-> (Pi N MdNames E MjNames Q MjQueries
+            (-> (GsRun s len l r encode idx word cap d Y
+                  (PtGraph d m key word sorts pool table arity levels) (PnGraph d m key word)
+                  I i K j F n G t N E Q)
+                (And (MaResult h (MaBase h prim rows blocks) T)
+                  (And (KtResult (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)
+                         (MaBase h prim rows blocks) t (PzGlobalMap key word) T Q)
+                       (PjrClosed h (MaBase h prim rows blocks) E (PzGlobalMap key word) T Q
+                         (PjLocated s (BiS r) len
+                           (PeGrammar key word N sorts table arity levels) encode))))
+                p)) p)))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI d MsDecode m RwMemory key RwKey word RwAddr
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+      s ByteStream len BiI l BiI r BiI encode AjEncode idx JwIndex cap BiI Y MsState
+      I JwMem i BiI K JwMem j BiI F JwMem n BiI G JwMem t BiI T KsTable
+      rank (KHierarchy h)
+      big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      pi (PnCode key (word MaFour) KPi)
+      lam (PnCode key (word MaFive) KLam)
+      local (PnCode key (word PnLet) KLet)
+      app (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word)
+      inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PeLayout key word)
+      codes (PvPoolCode key word pool)
+      strings (JaCode s l r encode)
+      exact (JwCeiling cap)
+      finite (JwFinite word idx)
+      dec (McDecode d Y)
+      layout (JgLayout word idx I i j)
+      run (JaRun s len l r idx word cap d Y
+            (PtGraph d m key word sorts pool table arity levels) (PnGraph d m key word)
+            I i K j F n G t)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks
+            (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G) (MaBase h prim rows blocks) t T)
+      p Prop yield (Pi N MdNames E MjNames Q MjQueries
+            (-> (GsRun s len l r encode idx word cap d Y
+                  (PtGraph d m key word sorts pool table arity levels) (PnGraph d m key word)
+                  I i K j F n G t N E Q)
+                (And (MaResult h (MaBase h prim rows blocks) T)
+                  (And (KtResult (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)
+                         (MaBase h prim rows blocks) t (PzGlobalMap key word) T Q)
+                       (PjrClosed h (MaBase h prim rows blocks) E (PzGlobalMap key word) T Q
+                         (PjLocated s (BiS r) len
+                           (PeGrammar key word N sorts table arity levels) encode))))
+                p))
+    (let atom (PtGraph d m key word sorts pool table arity levels)
+    (let graph (PnGraph d m key word)
+      (JaProject s len l r encode idx word cap d Y atom graph I i K j F n G t strings run
+        p (fn N MdNames E MjNames Q MjQueries code (JpCode N encode)
+            sections (GsRun s len l r encode idx word cap d Y atom graph I i K j F n G t N E Q)
+          (yield N E Q sections
+            (GsSound th inf choice inj sep keys h prim rows init boundary zero nine ordinary special blocks
+              d m key word N sorts pool table arity levels s len l r encode idx cap Y
+              I i K j F n G t E T Q rank big primitive plain extra pi lam local app
+              indices inert dictionary path codes code exact finite dec layout sections accepted))))))))

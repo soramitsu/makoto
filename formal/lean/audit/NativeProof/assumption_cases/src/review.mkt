@@ -63,7 +63,7 @@ fn located(data: &[u8], pos: usize) -> Option<[u64;2]> {
 
 fn open_goal(sample: &Case, data: &[u8], codes: &[u8]) -> Option<()> uses alloc {
     let target = site(&sample.source,b"    assert x == 2;")?;
-    let expected = code(&codes,b"OPEN_OBLIGATION")?;
+    let expected = code(&codes,b"kamotsu",b"OPEN_OBLIGATION")?;
     let rows = array_offsets(&data,0)?;
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
@@ -136,11 +136,9 @@ fn reject(sample: &Case, data: &[u8], expected: &[u8], ledger_code: &[u8]) -> Op
     Some(summary)
 }
 
-fn before_ledger(sample: &Case, data: &[u8], crates: &[u8], ledger_code: &[u8]) -> Option<()> uses alloc,fs,io {
+fn before_ledger(sample: &Case, data: &[u8], codes: &[u8], ledger_code: &[u8]) -> Option<()> uses alloc,fs,io {
     if !equal(&sample.owner,b"makoto-front") && !equal(&sample.owner,b"makoto-syntax") { return None; }
-    let path = render_one(b"@0@/src/codes.rs",&sample.owner)?;
-    let declarations = read_file(&crates,&path)?;
-    let expected = code(&declarations,&sample.code)?;
+    let expected = code(&codes,&sample.owner,&sample.code)?;
     let seen = reject(&sample,&data,&expected,&ledger_code)?;
     if equal(&sample.action,b"profile") { return Some(()); }
     if equal(&sample.action,b"regression") {
@@ -163,12 +161,11 @@ fn before_ledger(sample: &Case, data: &[u8], crates: &[u8], ledger_code: &[u8]) 
     Some(())
 }
 
-pub fn verify(sample: &Case, crates: &[u8], folder: &[u8]) -> Option<()> {
+pub fn verify(sample: &Case, codes: &[u8], folder: &[u8]) -> Option<()> {
     if folder.len() == 0 { return None; }
-    let codes = read_file(&crates,b"kamotsu/src/codes.rs")?;
-    let ledger_code = code(&codes,b"LEDGER_ENTRY")?;
+    let ledger_code = code(&codes,b"kamotsu",b"LEDGER_ENTRY")?;
     let check = transcript(&folder,b"check.log")?;
-    if sample.owner.len() > 0 { return before_ledger(&sample,&check,&crates,&ledger_code); }
+    if sample.owner.len() > 0 { return before_ledger(&sample,&check,&codes,&ledger_code); }
     if equal(&sample.action,b"ordinary") { return Some(()); }
     let audit = transcript(&folder,b"audit.log")?;
     let entries = audited(&audit,&ledger_code)?;
@@ -194,7 +191,7 @@ pub fn verify(sample: &Case, crates: &[u8], folder: &[u8]) -> Option<()> {
     let n = sites(&sample.source,&entries)?;
     if n == 0 { return None; }
     matches(&check,&entries,&ledger_code)?;
-    let refused = code(&codes,b"COMPILATION_REFUSED")?;
+    let refused = code(&codes,b"kamotsu",b"COMPILATION_REFUSED")?;
     required(&check,&refused)?;
     if equal(&sample.action,b"positions") {
         print_bytes(&sample.label);
@@ -205,7 +202,7 @@ pub fn verify(sample: &Case, crates: &[u8], folder: &[u8]) -> Option<()> {
     }
     let build = transcript(&folder,b"build.log")?;
     matches(&build,&entries,&ledger_code)?;
-    let blocked = code(&codes,b"RELEASE_LEDGER")?;
+    let blocked = code(&codes,b"kamotsu",b"RELEASE_LEDGER")?;
     required(&build,&blocked)?;
     if equal(&sample.action,b"all") {
         if n != 26 { return None; }

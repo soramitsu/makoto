@@ -1,0 +1,129 @@
+--- a/compiler.mkt
++++ b/compiler.mkt
+@@ -95,4 +95,5 @@
+ use symbols::same_module;
+ use symbols::find_fn;
++use symbols::function_bucket;
+ use expr::lemma_local;
+ use scan::fixed_count;
+@@ -3888,4 +3889,45 @@
+         p = next(&s, p);
+         if p <= prior { return start; }
++    }
++    // Keep the sorted offsets, all record pairs, the footer and one
++    // possible legacy flag. Only spend spare words on function lookup.
++    let n = dst[0] as usize;
++    if n > 1 && n <= start && used + 2 * n <= 16382 {
++        let mut i = used;
++        while i > start
++            decreases i
++        {
++            i -= 1;
++            let row = dst[i];
++            dst[i + 2 * n] = row;
++        }
++        // n bucket heads followed by n links. Slot zero of the links
++        // tags this layout. All words are outside the source range.
++        i = 0;
++        while i < n
++            decreases n - i
++        {
++            dst[start + i] = 50000000 + n as u64;
++            dst[start + n + i] = 50000000;
++            i += 1;
++        }
++        // Prepending in reverse preserves declaration order, including
++        // the first external candidate and later import tie breakers.
++        i = n;
++        while i > 1
++            decreases i
++        {
++            i -= 1;
++            let item = dst[i] as usize;
++            if item < s.len() && s[item] != 35 {
++                let head = start + function_bucket(&s, item, n);
++                let previous = dst[head];
++                dst[start + n + i] = previous;
++                dst[head] = 50000000 + i as u64;
++            }
++        }
++        used += 2 * n;
++        dst[used] = 40000000 + (start + 2 * n) as u64;
++        return used + 1;
+     }
+     dst[used] = 40000000 + start as u64;
+--- a/symbols.mkt
++++ b/symbols.mkt
+@@ -2603,10 +2603,21 @@
+ }
+
++// The optional index immediately precedes the type pairs. Each half
++// has one word per implementation slot, including the header.
++fn function_index(catalog: &[u64], types: usize) -> usize {
++    if types == 0 || types > catalog.len() || catalog[0] > 16384 { return 0; }
++    let n = catalog[0] as usize;
++    if n <= 1 || types < 3 * n || catalog[types - n] != 50000000 { return 0; }
++    return types - 2 * n;
++}
++
+ // The catalog begins with increasing offsets of named functions and
+-// module markers. The remaining pairs are type metadata. Locate the
++// module markers. Skip the optional index and type metadata. Locate the
+ // first offset at or after the token, then walk back to its own marker.
+ // A marker itself still belongs to the preceding section.
+ pub fn indexed_section(catalog: &[u64], s: &[u8], name: usize, root: usize) -> usize {
+     let mut high = type_index(&catalog);
++    let heads = function_index(&catalog, high);
++    if heads != 0 { high = heads; }
+     if high == 0 { high = catalog.len(); }
+     if high <= 1 || high > 16384 || high > catalog.len() { return root; }
+@@ -2786,4 +2797,20 @@
+     }
+     return path < s.len() && same_token(&s, path, section(&catalog, &s, candidate));
++}
++
++// Equal tokens must reach the same chain. Only same_token below can
++// establish a match. Bound the accumulator even for long identifiers.
++pub fn function_bucket(s: &[u8], name: usize, count: usize) -> usize {
++    if count == 0 { return 0; }
++    let stop = lex::end(&s, name);
++    let mut i = name;
++    let mut h: usize = 0;
++    while i < stop && i < s.len()
++        decreases stop - i
++    {
++        h = (h * 131 + s[i] as usize) % 16777213;
++        i += 1;
++    }
++    return h % count;
+ }
+
+@@ -2798,4 +2825,10 @@
+     if catalog.len() > 0 {
+         let mut i: usize = 1;
++        let heads = function_index(&catalog, type_index(&catalog));
++        let n = catalog[0] as usize;
++        if heads != 0 {
++            let bucket = function_bucket(&s, member, n);
++            i = (catalog[heads + bucket] - 50000000) as usize;
++        }
+         while i < catalog.len() && (i as u64) < catalog[0]
+             invariant found <= s.len()
+@@ -2811,5 +2844,6 @@
+                 }
+             }
+-            i = i + 1;
++            if heads == 0 { i += 1; }
++            else { i = (catalog[heads + n + i] - 50000000) as usize; }
+         }
+         return found;
+--- a/symbols.spec.mkt
++++ b/symbols.spec.mkt
+@@ -435,4 +435,7 @@
+ example same_module([], [], 0, 0) forbids true;
+
++pub fn function_bucket(s: &[u8], name: usize, count: usize) -> usize
++    ensures count == 0 || result < count;
++
+ pub fn find_fn(catalog: &[u64], s: &[u8], name: usize) -> usize
+     ensures result <= s.len();

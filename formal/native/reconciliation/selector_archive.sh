@@ -78,7 +78,7 @@ prepare_study() {
 witness_name() {
     local LC_ALL=C
     set -- "$current/${receipt%.ofuda}.evidence/"*
-    [[ -f $1 && ${1##*/} =~ ^[0-9a-f]{64}$ ]]
+    [[ -f $1 && ${1##*/} =~ ^[0-9a-f]{64}$ ]] || { echo 'expected one witness named by its digest' >&2; exit 1; }
     witness=${1#"$current/"}
 }
 
@@ -113,7 +113,7 @@ rehashed_controls() {
             reject "$label" "$reason" benchmark mixes "$root" "--$flag" --check-inputs
             if [[ $flag == room && $part == selfcheck.rs ]]; then
                 reject 'original Rust reference' 'different Rust reference' \
-                    benchmark mixes "$root" --room --headroom --reference
+                    benchmark mixes "$root" --room --headroom --check-inputs
             fi
         fi
         restore "$root" "$part"

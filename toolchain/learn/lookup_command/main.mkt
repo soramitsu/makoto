@@ -1,0 +1,123 @@
+// Learn a guarded lookup for a package that is already checked.
+//   lookup SOURCE CORE TEACHER TARGET KEYS          compare the functions of
+//                                                   the package and report
+//   lookup SOURCE CORE TEACHER TARGET KEYS SOURCE2  write the source with the
+//                                                   learned body
+//   lookup SOURCE CORE TEACHER TARGET KEYS --rows   the rows of a native
+//                                                   measurement: the key and
+//                                                   the index of each function
+// SOURCE is the module with both functions and CORE the canonical Core of
+// the package. The report has the model, the validation and the lines of the
+// command. A refusal has the status 1.
+use cert_text::put;
+use llook_fit::Fit;
+use std::byte_index::compare;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n <= 0 { return vec_new(); }
+    cert_text::copy(&words[0..n as usize])
+}
+
+fn read(path: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let data = match std::fs::read(&path,67108864) {
+        Ok(text) => text,
+        Err(_code) => {
+            let words = cert_text::fill(b"cannot read {}",&path,b"",b"");
+            put(&mut problem,&words);
+            return vec_new();
+        },
+    };
+    data
+}
+
+fn program(core: &[u8]) -> Option<image::Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let end = if core.len() > 0 && core[core.len()-1] == 10 { core.len()-1 } else { core.len() };
+    image::decode(&s,ty,&core[0..end])
+}
+
+fn report(f: &Fit, c: &llook_fit::Comparison, teacher: &[u8], target: &[u8]) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let model = llook_fit::model(&mut d,&f);
+    let validation = llook_fit::validation(&mut d,&f,&c);
+    let mut out = cert_value::canonical(&d,model);
+    put(&mut out,b"\n");
+    let words = cert_value::canonical(&d,validation);
+    put(&mut out,&words);
+    put(&mut out,b"\n");
+    llook_fit::put_name(&mut out,&teacher,&target,&f);
+    llook_fit::put_summary(&mut out,&f,&c);
+    out
+}
+
+fn put_index(out: &mut Vec<u8>, x: &int_state::Exec, v: int_heap::V) uses alloc {
+    if int_heap::kind(v) != int_heap::SOME { put(&mut out,b" none"); return; }
+    let k = int_heap::at(&x.h,v.d,0);
+    put(&mut out,b" ");
+    cert_text::number(&mut out,k.d);
+}
+
+fn rows(p: &image::Image, f: &Fit, a: usize, b: usize, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,io {
+    let mut x = int_state::exec(&p);
+    let mut c = lbench_cases::cases(2,false);
+    if !llook_probe::cases(&mut x,&p,&f,a,b,&mut c,&mut problem) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..lbench_cases::count(&c) {
+        let query = lbench_cases::value(&c.args,2*i+1);
+        cert_text::number(&mut out,query.d);
+        put_index(&mut out,&x,lbench_cases::value(&c.teacher,i));
+        put_index(&mut out,&x,lbench_cases::value(&c.candidate,i));
+        put(&mut out,b"\n");
+    }
+    Some(out)
+}
+
+fn learn(problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let path = argument(1);
+    let source = read(&path,&mut problem);
+    let core_path = argument(2);
+    let core = read(&core_path,&mut problem);
+    let teacher = argument(3);
+    let target = argument(4);
+    let none = cert_text::list();
+    let mut o = lpkg_options::parse(&none);
+    let keys = argument(5);
+    cert_text::reset(&mut o.keys,&keys);
+    if problem.len() > 0 { return None; }
+    let p = match program(&core) { Some(there) => there, None => { put(&mut problem,b"cannot decode the Core"); return None; }, };
+    let a = leval_pure::function(&p,&teacher);
+    let b = leval_pure::function(&p,&target);
+    if a == leval_pure::NOWHERE || b == leval_pure::NOWHERE { put(&mut problem,b"unknown function"); return None; }
+    let cut = std::bytes::find(&target,b"::",0);
+    let place = lpkg_body::find(&source,&target[0..cut],&target[cut+2..target.len()]);
+    if place.problem.len() > 0 { put(&mut problem,&place.problem); return None; }
+    let f = llook_fit::train(&p,a,b,&o,&place.parameters,&mut problem)?;
+    let written = argument(6);
+    if compare(&written,b"--rows") == 0 {
+        let out = rows(&p,&f,a,b,&mut problem)?;
+        return Some(out);
+    }
+    if written.len() > 0 {
+        let body = llook_fit::body(&f);
+        let text = lpkg_body::replace(&source,&place,&body,b"");
+        if host::write_new(&written,&text,0o644) < 0 { put(&mut problem,b"cannot write the source"); return None; }
+        let nothing: Vec<u8> = vec_new();
+        return Some(nothing);
+    }
+    let c = llook_probe::compare(&p,&f,a,b,&mut problem)?;
+    let out = report(&f,&c,&teacher,&target);
+    Some(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    let out = match learn(&mut problem) {
+        Some(text) => text,
+        None => { eprint_bytes(&problem); eprint_bytes(b"\n"); return 1; },
+    };
+    print_bytes(&out);
+    0
+}

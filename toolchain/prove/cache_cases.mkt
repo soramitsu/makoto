@@ -1,0 +1,182 @@
+// The witness store for prove/check.sh, which runs several of these at once.
+//   witness-cache produce STORE KEY FILE   read the witness, or store FILE
+//   witness-cache hold STORE KEY MARKER    keep the lock while MARKER exists
+//   witness-cache trim STORE BYTES
+//   witness-cache due STORE SECONDS
+use cert_text::put;
+use std::byte_index::compare;
+
+const KEY: [u8; 64] = b"0505050505050505050505050505050505050505050505050505050505050505";
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n <= 0 { return cert_text::copy(b""); }
+    cert_text::copy(&words[0..n as usize])
+}
+
+fn number(i: usize) -> u64 uses alloc,env {
+    let words = argument(i);
+    match cert_names::parse_decimal(&words) { Some(n) => n as u64, None => 0, }
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn say(words: &[u8]) uses io { print_bytes(&words); println(); }
+
+fn store(s: &pv_cache::Slot, file: &[u8]) uses alloc,fs,io {
+    let bytes = match std::fs::read(&file,2097152) { Ok(all) => all, Err(_) => { say(b"open"); return; }, };
+    let kept = pv_cache::publish(&s,&bytes);
+    if kept { say(b"stored"); } else { say(b"not stored"); }
+}
+
+fn produce(store: &[u8], key: &[u8], file: &[u8]) uses alloc,fs,io {
+    let s = pv_cache::acquire(&store,&key);
+    if s.held < 0 { say(b"no lock"); return; }
+    let mut data: Vec<u8> = vec_new();
+    let found = pv_cache::read(&s,&mut data);
+    let words = pv_cache::status(found);
+    say(&words);
+    if found == pv_cache::HIT { say(&data); }
+    if found == pv_cache::REJECTED { let _gone = pv_cache::discard(&s); }
+    if found != pv_cache::HIT {
+        store(&s,&file);
+    }
+    pv_cache::release(&s);
+}
+
+fn hold(store: &[u8], key: &[u8], marker: &[u8]) uses alloc,fs,io,time {
+    let s = pv_cache::acquire(&store,&key);
+    if s.held < 0 { say(b"no lock"); return; }
+    let h = host_calls::sys_create(&marker,0o600);
+    if h >= 0 { let _shut = os_close(h); }
+    while host::present(&marker) { let _slept = os_sleep_ms(10); }
+    pv_cache::release(&s);
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let command = argument(1);
+    let store = argument(2);
+    let key = argument(3);
+    let file = argument(4);
+    if is(&command,b"produce") { produce(&store,&key,&file); return; }
+    if is(&command,b"hold") { hold(&store,&key,&file); return; }
+    if is(&command,b"trim") { pv_cache::trim(&store,number(3)); return; }
+    if is(&command,b"due") { if pv_cache::trim_due(&store,number(3)) { say(b"due"); } else { say(b"early"); } return; }
+    say(b"usage: witness-cache produce|hold|trim|due STORE ...");
+}
+
+fn folder(name: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let parent = host::temporary();
+    let made = match host::work_directory(&parent,&name) { Ok(path) => path, Err(_) => { return cert_text::copy(b""); }, };
+    let root = match host::canonical(&made) { Ok(path) => path, Err(_) => { return cert_text::copy(b""); }, };
+    root
+}
+
+fn holds(path: &[u8], expected: &[u8]) -> bool uses alloc,fs {
+    let bytes = match std::fs::read(&path,4096) { Ok(all) => all, Err(_) => { return false; }, };
+    is(&bytes,&expected)
+}
+
+// What the lock covers follows the open directory, not its name.
+#[test]
+fn a_replaced_directory_receives_nothing() uses alloc,env,fs {
+    let store = folder(b"makoto-witness");
+    assert store.len() > 0;
+    let s = pv_cache::acquire(&store,&KEY);
+    assert s.held >= 0;
+    assert pv_cache::publish(&s,b"first");
+    let moved = src_object::below(&store,b"moved");
+    assert host_calls::sys_rename(&s.path,&moved,true) == 0;
+    assert host_calls::sys_mkdir(&s.path,0o700) == 0;
+    let other = src_object::below(&s.path,b"evidence");
+    let pending = src_object::below(&s.path,b".staging");
+    assert host::write_new(&other,b"other",0o600) == 0;
+    assert host::write_new(&pending,b"pending",0o600) == 0;
+    let mut data: Vec<u8> = vec_new();
+    assert pv_cache::read(&s,&mut data) == pv_cache::HIT;
+    assert is(&data,b"first");
+    assert pv_cache::publish(&s,b"second");
+    let evidence = src_object::below(&moved,b"evidence");
+    assert holds(&evidence,b"second");
+    let mode = match host::look(&evidence,false) { Ok(f) => f.mode, Err(_) => 0o777, };
+    // On Windows the directory decides who reads the file.
+    assert host::windows() || mode & 0o077 == 0;
+    assert pv_cache::discard(&s);
+    assert !host::present(&evidence);
+    pv_cache::release(&s);
+    assert holds(&other,b"other");
+    assert holds(&pending,b"pending");
+    assert host::remove_tree(&store,8) == 0;
+}
+
+#[test]
+fn large_and_linked_witnesses_are_refused() uses alloc,env,fs {
+    let store = folder(b"makoto-witness");
+    let s = pv_cache::acquire(&store,&KEY);
+    assert s.held >= 0;
+    let evidence = src_object::below(&s.path,b"evidence");
+    let mut large: Vec<u8> = vec_new();
+    let piece = [7u8;4096];
+    for _i in 0usize..256 { cert_text::put(&mut large,&piece); }
+    let mut data: Vec<u8> = vec_new();
+    assert pv_cache::publish(&s,&large);
+    assert pv_cache::read(&s,&mut data) == pv_cache::HIT;
+    assert data.len() == pv_cache::LARGEST;
+    cert_text::byte(&mut large,7);
+    assert pv_cache::publish(&s,&large);
+    let mut more: Vec<u8> = vec_new();
+    assert pv_cache::read(&s,&mut more) == pv_cache::REJECTED;
+    assert pv_cache::discard(&s);
+    assert pv_cache::read(&s,&mut more) == pv_cache::MISS;
+    // Windows makes no links.
+    if !host::windows() {
+        assert host_calls::sys_symlink(b"elsewhere",&evidence) == 0;
+        assert pv_cache::read(&s,&mut more) == pv_cache::REJECTED;
+        assert more.len() == 0;
+        assert pv_cache::discard(&s);
+    }
+    pv_cache::release(&s);
+    // A key without a witness leaves no directory.
+    assert !host::present(&s.path);
+    assert host::remove_tree(&store,8) == 0;
+}
+
+#[test]
+fn a_pass_does_not_repeat_soon() uses alloc,env,fs,time {
+    let store = folder(b"makoto-witness");
+    let now = os_unix_seconds() as u64;
+    assert pv_cache::trim_due(&store,now);
+    assert !pv_cache::trim_due(&store,now+1800);
+    assert pv_cache::trim_due(&store,now+7200);
+    // A clock that was set back does not switch trimming off.
+    assert pv_cache::trim_due(&store,now-3600);
+    assert host::remove_tree(&store,8) == 0;
+}
+
+// Another handle of this program counts as another user of the lock.
+#[test]
+fn trimming_skips_what_is_in_use() uses alloc,env,fs {
+    let store = folder(b"makoto-witness");
+    let held = pv_cache::acquire(&store,&KEY);
+    assert pv_cache::publish(&held,b"candidate");
+    let other = pv_cache::acquire(&store,b"0606060606060606060606060606060606060606060606060606060606060606");
+    assert pv_cache::publish(&other,b"other");
+    pv_cache::release(&other);
+    assert host::present(&other.path);
+    pv_cache::trim(&store,14);
+    assert host::present(&other.path);
+    pv_cache::trim(&store,0);
+    assert !host::present(&other.path);
+    let mut data: Vec<u8> = vec_new();
+    assert pv_cache::read(&held,&mut data) == pv_cache::HIT;
+    pv_cache::release(&held);
+    let busy = host_calls::sys_lock(&store,false);
+    assert busy >= 0;
+    pv_cache::trim(&store,0);
+    assert host::present(&held.path);
+    let _shut = os_close(busy);
+    pv_cache::trim(&store,0);
+    assert !host::present(&held.path);
+    assert host::remove_tree(&store,8) == 0;
+}

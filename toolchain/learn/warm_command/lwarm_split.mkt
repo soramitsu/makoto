@@ -1,0 +1,52 @@
+// The observations that choose between the predictors of a warm start.
+//
+// Sampling gives sorted rows, and probes can begin with all extreme cases.
+// So the rows are shuffled before a fifth of them is set aside. The same rows
+// give the step counts and the inputs of the paired timing.
+//
+// Interface
+//   selection(count) -> Vec<usize>      the rows that select, in ascending
+//                                       order. Empty for fewer than two rows
+//   fitting(count, selection)           the other rows, in ascending order
+pub const TOO_FEW: [u8; 53] = b"--warm-start needs at least two distinct observations";
+
+const MOST: usize = 256;
+
+fn splitmix(state: &mut u64) -> u64 {
+    state = state +% 0x9e3779b97f4a7c15;
+    let mut z = state;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+pub fn selection(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if count < 2 { return out; }
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0usize..count { cert_text::cell(&mut rows,i); }
+    let fifth = (count-1)/5+1;
+    let n = if fifth > MOST { MOST } else { fifth };
+    let mut chosen: Vec<u8> = vec_new();
+    for i in 0usize..count { cert_text::byte(&mut chosen,0); }
+    let mut state = 43u64;
+    for i in 0usize..n {
+        let word = splitmix(&mut state);
+        let j = i+(word%((count-i) as u64)) as usize;
+        let one = rows[j];
+        rows[j] = rows[i];
+        rows[i] = one;
+        chosen[one] = 1;
+    }
+    for i in 0usize..count { if chosen[i] == 1 { cert_text::cell(&mut out,i); } }
+    out
+}
+
+pub fn fitting(count: usize, selection: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut k = 0usize;
+    for i in 0usize..count {
+        if k < selection.len() && selection[k] == i { k += 1; } else { cert_text::cell(&mut out,i); }
+    }
+    out
+}

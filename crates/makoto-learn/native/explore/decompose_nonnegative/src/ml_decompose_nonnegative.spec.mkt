@@ -1,0 +1,84 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Non-negative factors: `X` is close to `S L^T`, where no element of the scores `S` or the
+/// loadings `L` is negative. Each row of the data is a sum of parts, and none is taken away.
+///
+/// The loss is the sum of the squares of `X - S L^T`. An iteration takes the elements of `S` in
+/// turn, and then those of `L`, and gives each the value of least loss with all others as they
+/// are, or 0 when that is negative (hierarchical alternating least squares, by Cichocki). So no
+/// step can raise the loss, except by rounding. The iteration computes the loss anew each time
+/// from the differences and stops before a rise.
+///
+/// The loss can have many local minima, so the end depends on the start. The components of a fit
+/// belong together: a fit with fewer components is not a part of one with more. They are in
+/// falling order of the norm of their scores.
+
+#[derive(Copy)]
+pub enum Start {
+    /// The positive or the negative parts of the singular vectors, whichever are larger
+    /// (Boutsidis and Gallopoulos). Components beyond the rank start as constants.
+    Singular,
+    /// Magnitudes of normal numbers.
+    Random,
+}
+
+#[derive(Copy)]
+pub struct Config {
+    /// The number of components, at least 1.
+    pub components: usize,
+    pub start: Start,
+    /// The iteration ends when the loss falls by at most this part of the sum of the squares of
+    /// the data. It falls slowly near its end, so the factors are less exact than this.
+    pub tolerance: f64,
+    /// The most iterations.
+    pub limit: usize,
+}
+
+/// The start `Singular`, the tolerance 1e-10 and at most 2000 iterations.
+pub fn defaults(components: usize) -> Config;
+
+pub struct Nonnegative {
+    /// A row for each row of the data and a column for each component.
+    pub scores: Matrix,
+    /// A row for each column of the data. Every column has the norm 1, or is 0 for a component
+    /// that is not used.
+    pub loadings: Matrix,
+    /// The norms of the columns of the scores, the largest first.
+    pub sizes: Vec<f64>,
+    /// The loss of the start, and that after each iteration. It does not rise, except by
+    /// rounding in the last element, and then the result is that of the element before.
+    pub loss: Vec<f64>,
+    /// The largest rise from one element to the next, or 0.
+    pub rise: f64,
+    /// The norm of `X - S L^T` over that of `X`.
+    pub error: f64,
+    /// How far the result is from a point where no small change lowers the loss. The columns of
+    /// `S` and `L` are scaled to equal norms for this. With `R` for the derivative of half the
+    /// loss by an element, it is the largest `|R|` for an element above 0 and `-R` for one that
+    /// is 0. This is divided by the largest number of the data and the square root of their norm.
+    pub slope: f64,
+    pub iterations: usize,
+    /// False when the iteration stopped at `limit`, or that for the singular values of the start
+    /// at its own limit.
+    pub converged: bool,
+}
+
+/// Fit the factors. `g` is used by the start `Random` only.
+///
+/// `Error::Domain` for a negative number, an infinity or a NaN, for data without a positive
+/// number, and for no components.
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Nonnegative, Error>
+    uses alloc;
+
+pub struct Projection {
+    pub scores: Matrix,
+    /// The rows whose iteration stopped at its limit of 10000 passes.
+    pub failed: usize,
+}
+
+/// The non-negative scores of new rows with the least squared distance to `x`, for the loadings
+/// `l`. A row is done when a pass changes no score by more than 1e-13 of the largest.
+pub fn transform(loadings: &Matrix, x: &Matrix) -> Result<Projection, Error>
+    uses alloc;

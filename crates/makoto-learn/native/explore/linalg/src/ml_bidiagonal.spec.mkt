@@ -1,0 +1,77 @@
+use ml_error::Error;
+use ml_tridiagonal::Progress;
+
+/// Upper bidiagonal matrices: the reduction to one, and its singular values. `ml_svd` is made of
+/// these functions.
+
+/// Reduce the `n` by `n` table `a` to `B = Q^T A P` with the diagonal `d` and the elements `e`
+/// above it, `n - 1` of them.
+///
+/// Step `j` reflects column `j` from the diagonal down with `ml_reflect::reflection`, which
+/// gives `u` and `s`, and then row `j` after the diagonal, which gives `v` and `t`:
+///
+/// 1. `x = u^T A` for the columns after `j`, in index order, and `a[j][l] = a[j][l] - s x[l]`.
+/// 2. `v` and `t` reflect these elements of row `j`.
+/// 3. Every row `i` below becomes `a[i][l] + (-s u[i]) x[l]`, and with its product `y` with `v`, a
+///    sum in the lanes of `ml_vector`, then `a[i][l] + (-t y) v[l]`.
+///
+/// The vectors `u` are left below the diagonal of `a` with the factors `lefts`, for
+/// `ml_unfold::turned`. The vectors `v` are written into the columns of the `n` by `n` table
+/// `other` with the factors `rights`, for `ml_unfold::turned_below`.
+pub fn reduce(
+    a: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    lefts: &mut [f64],
+    rights: &mut [f64],
+    other: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires a.len() == n * n && d.len() == n && e.len() + 1 == n && other.len() == n * n
+    requires lefts.len() == n && rights.len() + 1 == n
+    ensures a.len() == old(a).len()
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+    ensures lefts.len() == old(lefts).len()
+    ensures rights.len() == old(rights).len()
+    ensures other.len() == old(other).len();
+
+/// Turn the bidiagonal matrix with the diagonal `d` and the elements `e` above it into a diagonal
+/// one by the method of Demmel and Kahan. The singular values are left in `d`, in no particular
+/// order, and none is negative. Small ones keep their relative accuracy: they are those of a
+/// matrix whose elements differ from `d` and `e` by small relative amounts.
+///
+/// `low` is the least of the numbers `m_0 = |d[0]|` and
+/// `m_i = |d[i]| m_{i-1} / (m_{i-1} + |e[i-1]|)`, divided by the square root of `n`. It is about
+/// the least singular value. An element of `e` counts as zero when its magnitude is at most
+/// `2^-49 low` plus the least normal number. The first run of elements that do not count as zero
+/// is worked on from its larger end to its smaller one, by `|d|`, the first for equal ones. The
+/// ends are compared again when the run changes. Seen from the larger end:
+///
+/// 1. The last `e` counts as zero when it is at most `2^-49` times the last `d`, and any `e[i]`
+///    when it is at most `2^-49 m_i`, where the `m_i` begin at the larger end.
+/// 2. Otherwise there is a sweep. Its shift is zero when `100 n` times the least `m_i` is at most
+///    the largest element of the run. Otherwise it is the smaller singular value of the last 2
+///    by 2 block, or zero if its square is below `2^-53` times that of the first `d`.
+///
+/// The iteration stops when `32 n` steps did not finish it, where a step is a sweep, a value
+/// that is finished, or an element that is set to zero. `sweeps` counts the sweeps.
+///
+/// The rotations are applied to the rows of `u`, which has `u_cols` columns, and of `v`, which
+/// has `v_cols`: with `Q^T` and `P^T` in them at the start, row `i` of each is the singular
+/// vector for `d[i]` at the end. For the values alone pass tables without columns. They are the
+/// same to the bit.
+pub fn diagonalize(
+    d: &mut [f64],
+    e: &mut [f64],
+    u: &mut [f64],
+    u_cols: usize,
+    v: &mut [f64],
+    v_cols: usize,
+) -> Result<Progress, Error>
+    uses alloc
+    requires e.len() + 1 == d.len() && u.len() == d.len() * u_cols && v.len() == d.len() * v_cols
+    ensures d.len() == old(d).len()
+    ensures u.len() == old(u).len()
+    ensures v.len() == old(v).len();

@@ -1,0 +1,286 @@
+use ml_date::{FIRST_DAY, LAST_DAY, date_of, floored, month_number, month_start};
+use ml_date_moment::{count, moment};
+use ml_vec::{filled, push};
+
+pub fn step(count: i64, every: Every) -> Step {
+    Step { count: count, every: every, shift: 0 }
+}
+
+fn usable(s: Step) -> bool
+    ensures result ==> 1 <= s.count && s.count <= 1000000000
+    ensures result ==> -10000000000 <= s.shift && s.shift <= 10000000000
+{
+    s.count >= 1 && s.count <= 1000000000 && s.shift >= -10000000000 && s.shift <= 10000000000
+}
+
+/// What the length of a step is counted in: seconds, days or months.
+#[derive(Copy)]
+enum Base {
+    Seconds,
+    Days,
+    Months,
+}
+
+/// The length of a step in its base, and where period 0 begins.
+#[derive(Copy)]
+struct Ruler {
+    base: Base,
+    length: i64,
+    start: i64,
+}
+
+fn ruler(s: Step) -> Ruler
+    requires 1 <= s.count && s.count <= 1000000000
+    requires -10000000000 <= s.shift && s.shift <= 10000000000
+    ensures 1 <= result.length && result.length <= 3600000000000
+    ensures -10000000003 <= result.start && result.start <= 10000000000
+{
+    let n: i64 = s.count;
+    let at: i64 = s.shift;
+    match s.every {
+        Every::Second => Ruler { base: Base::Seconds, length: n, start: at },
+        Every::Minute => Ruler { base: Base::Seconds, length: 60 * n, start: at },
+        Every::Hour => Ruler { base: Base::Seconds, length: 3600 * n, start: at },
+        Every::Day => Ruler { base: Base::Days, length: n, start: at },
+        // Day -3 is a Monday.
+        Every::Week => Ruler { base: Base::Days, length: 7 * n, start: at - 3 },
+        Every::Month => Ruler { base: Base::Months, length: n, start: at },
+        Every::Quarter => Ruler { base: Base::Months, length: 3 * n, start: at },
+        Every::Year => Ruler { base: Base::Months, length: 12 * n, start: at },
+    }
+}
+
+/// Whether a moment lies in the range of days and has a time of day.
+fn sound(m: Moment) -> bool
+    ensures result ==> clocked(m)
+    ensures result ==> -784353015833 <= m.day && m.day <= 784351576776
+{
+    m.nano >= 0 && m.nano < 86400000000000 && m.day >= FIRST_DAY && m.day <= LAST_DAY
+}
+
+pub fn period(m: Moment, s: Step) -> Result<i64, Error> {
+    if !usable(s) || !sound(m) {
+        return Err(Error::Domain);
+    }
+    let r = ruler(s);
+    held(m, r)
+}
+
+/// `period` for a step that was tested.
+fn held(m: Moment, r: Ruler) -> Result<i64, Error>
+    requires 1 <= r.length && -10000000003 <= r.start && r.start <= 10000000000
+    requires clocked(m) && -784353015833 <= m.day && m.day <= 784351576776
+{
+    match r.base {
+        Base::Seconds => {
+            let seconds: i64 = m.day * 86400 + m.nano / 1000000000;
+            Ok(floored(seconds - r.start, r.length))
+        }
+        Base::Days => Ok(floored(m.day - r.start, r.length)),
+        Base::Months => {
+            let d = date_of(m.day)?;
+            Ok(floored(month_number(d) - r.start, r.length))
+        }
+    }
+}
+
+/// `n * length + start`, kept to what an `i64` holds.
+fn beginning(n: i64, r: Ruler) -> i64
+    requires -10000000003 <= r.start && r.start <= 10000000000
+{
+    let at: i128 = n as i128 * r.length as i128 + r.start as i128;
+    if at < -1000000000000000000 {
+        return -1000000000000000000;
+    }
+    if at > 1000000000000000000 { 1000000000000000000 } else { at as i64 }
+}
+
+pub fn begins(n: i64, s: Step) -> Result<Moment, Error> {
+    if !usable(s) {
+        return Err(Error::Domain);
+    }
+    let r = ruler(s);
+    begun(n, r)
+}
+
+/// `begins` for a step that was tested.
+fn begun(n: i64, r: Ruler) -> Result<Moment, Error>
+    requires -10000000003 <= r.start && r.start <= 10000000000
+    ensures match result {
+        Ok(m) => clocked(m),
+        Err(_) => true,
+    }
+{
+    let at: i64 = beginning(n, r);
+    let m = match r.base {
+        Base::Seconds => moment(at, Unit::Second),
+        Base::Days => Moment { day: at, nano: 0 },
+        Base::Months => {
+            match month_start(at) {
+                Ok(day) => Moment { day: day, nano: 0 },
+                Err(_) => Moment { day: 0, nano: -1 },
+            }
+        }
+    };
+    reached(m)
+}
+
+/// `m` itself when it is a moment in the range of days.
+fn reached(m: Moment) -> Result<Moment, Error>
+    ensures match result {
+        Ok(n) => clocked(n),
+        Err(_) => true,
+    }
+{
+    if !sound(m) {
+        return Err(Error::Domain);
+    }
+    Ok(m)
+}
+
+pub fn rounded(m: Moment, s: Step, toward: Toward) -> Result<Moment, Error> {
+    let n = period(m, s)?;
+    let low = begins(n, s)?;
+    if low.day == m.day && low.nano == m.nano {
+        return begins(n, s);
+    }
+    let up = match toward {
+        Toward::Down => false,
+        Toward::Up => true,
+        Toward::Near => {
+            let high = begins(n +% 1, s)?;
+            nearer(low, m, high)
+        }
+    };
+    begins(if up { n +% 1 } else { n }, s)
+}
+
+/// The billionths of a second between two moments.
+fn far(a: Moment, b: Moment) -> i128 {
+    (b.day as i128 - a.day as i128) * 86400000000000 + (b.nano as i128 - a.nano as i128)
+}
+
+/// Whether `m` is not farther from `high` than from `low`.
+fn nearer(low: Moment, m: Moment, high: Moment) -> bool {
+    far(m, high) <= far(low, m)
+}
+
+pub fn edges(low: i64, high: i64, u: Unit, s: Step, most: usize) -> Result<Vec<i64>, Error> {
+    if high < low {
+        return Err(Error::Domain);
+    }
+    let first = period(moment(low, u), s)?;
+    let last = period(moment(high, u), s)?;
+    let n: i64 = last -% first;
+    if n < 0 || n as u64 >= most as u64 || n >= 1000000000000 {
+        return Err(Error::Limit);
+    }
+    let out = begin_all(first, n as usize, u, s)?;
+    if out.len() < 2 {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+/// The beginnings of the periods `first` to `first + n + 1`.
+fn begin_all(first: i64, n: usize, u: Unit, s: Step) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..n +% 2 {
+        let m = begins(first +% i as% i64, s)?;
+        match count(m, u) {
+            Some(c) => {
+                push(&mut out, c)?;
+            }
+            None => {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn periods(counts: &[i64], valid: &[bool], u: Unit, s: Step) -> Result<Vec<i64>, Error> {
+    if counts.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(counts.len(), 0i64)?;
+    let good = number_all(&counts, &valid, u, s, &mut out);
+    if !good {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+/// Fill `out` with the numbers of the periods. False when one has none.
+fn number_all(counts: &[i64], valid: &[bool], u: Unit, s: Step, out: &mut [i64]) -> bool
+    requires counts.len() == valid.len() && out.len() == counts.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..counts.len()
+        invariant out.len() == old(out).len()
+    {
+        if valid[i] {
+            match period(moment(counts[i], u), s) {
+                Ok(n) => {
+                    out[i] = n;
+                }
+                Err(_) => {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn rounded_all(counts: &[i64], valid: &[bool], u: Unit, s: Step, toward: Toward) -> Result<
+    Vec<i64>,
+    Error,
+> {
+    if counts.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(counts.len(), 0i64)?;
+    let good = round_all(&counts, &valid, u, s, toward, &mut out);
+    if !good {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+fn round_all(
+    counts: &[i64],
+    valid: &[bool],
+    u: Unit,
+    s: Step,
+    toward: Toward,
+    out: &mut [i64],
+) -> bool
+    requires counts.len() == valid.len() && out.len() == counts.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..counts.len()
+        invariant out.len() == old(out).len()
+    {
+        if valid[i] {
+            match round_count(counts[i], u, s, toward) {
+                Some(n) => {
+                    out[i] = n;
+                }
+                None => {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn round_count(n: i64, u: Unit, s: Step, toward: Toward) -> Option<i64> {
+    match rounded(moment(n, u), s, toward) {
+        Ok(m) => count(m, u),
+        Err(_) => None,
+    }
+}

@@ -1,0 +1,380 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on, squared};
+use ml_charts_effects::{EffectOptions, Effects, coefficients, effect_options};
+use ml_charts_page::{blank, brief, tell_all, title_from};
+use ml_charts_text::{count, counted, decimals, number};
+use ml_colormap::Map;
+use ml_depend_chart_parts::{longest_part, pair_name};
+use ml_depend_graph::{Edge, edges};
+use ml_depend_partials::{Relation, Source, relations, test_at};
+use ml_infer_adjust::Adjustment;
+use ml_matrix::{Matrix, is_valid};
+use ml_real::NAN;
+use ml_vec::{copied, filled, push};
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+// ---- Maps ----
+
+/// The lower triangle without the diagonal, of the first `k` columns. NaN is an empty cell.
+fn triangle(values: &[f64], cols: usize, names: &[Vec<u8>], k: usize) -> Result<Cells, Error>
+    uses alloc
+{
+    let mut out = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    for i in 0..names.len() {
+        if i < k {
+            let name = brief(&names[i], 26)?;
+            if i > 0 {
+                let own = copied(&name)?;
+                push(&mut out.rows, own)?;
+            }
+            if k - i > 1 {
+                push(&mut out.cols, name)?;
+            }
+        }
+    }
+    for i in 0..k {
+        if i > 0 {
+            for j in 0..k {
+                if k - j > 1 {
+                    let x = if j < i { value_at(&values, i *% cols +% j) } else { NAN };
+                    push(&mut out.values, x)?;
+                    let mut b = Buffer::new();
+                    if x == x {
+                        decimals(&mut b, x, 2);
+                    }
+                    push(&mut out.texts, b.finish()?)?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn look() -> Shading {
+    Shading { map: Map::BlueRed, reversed: false, diverging: true, low: -1.0, high: 1.0 }
+}
+
+/// What a figure says above the plot and in its description.
+struct Words {
+    title: Vec<u8>,
+    about: Vec<u8>,
+}
+
+fn words(title: Buffer, about: Buffer) -> Result<Words, Error>
+    uses alloc
+{
+    let first = title.finish()?;
+    let second = about.finish()?;
+    Ok(Words { title: first, about: second })
+}
+
+fn put_words(f: &mut Figure, w: &Words, stated: bool)
+    uses alloc
+{
+    if stated {
+        let mut b = Buffer::new();
+        b.text(&w.title);
+        title_from(&mut f, b);
+    }
+    let mut c = Buffer::new();
+    c.text(&w.about);
+    tell_all(&mut f, c);
+}
+
+/// The map on a page whose height makes the cells squares.
+fn map_of(c: &Cells, k: usize, w: &Words, o: DependOptions) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut f = Figure::new(o.theme);
+    put_words(&mut f, &w, o.stated);
+    if k < 2 {
+        blank(&mut f, "Fewer than two columns");
+        return Ok(f);
+    }
+    let first = cells_on(&mut f, &c, look(), "Partial correlation")?;
+    if !o.grow {
+        return Ok(f);
+    }
+    // The names take another room once the type or the height has changed.
+    for _round in 0..3usize {
+        let changed = squared(&mut f, k - 1, k - 1)?;
+        if !changed {
+            return Ok(f);
+        }
+        let t = f.theme;
+        f = Figure::new(t);
+        put_words(&mut f, &w, o.stated);
+        let again = cells_on(&mut f, &c, look(), "Partial correlation")?;
+    }
+    Ok(f)
+}
+
+fn first_of(b: &mut Buffer, k: usize, all: usize)
+    uses alloc
+{
+    if k < all {
+        b.text(", the first ");
+        count(&mut b, k);
+        b.text(" of ");
+        counted(&mut b, all, "column");
+    }
+}
+
+/// The rows, and the weight of a shrunk estimate.
+fn say_basis(b: &mut Buffer, p: &Partials)
+    uses alloc
+{
+    b.text("\\it{n} = ");
+    count(&mut b, p.used);
+    match p.source {
+        Source::Shrunk => {
+            b.text(", shrunk by ");
+            decimals(&mut b, p.shrinkage, 2);
+        }
+        _ => {}
+    }
+}
+
+fn tell_basis(b: &mut Buffer, p: &Partials)
+    uses alloc
+{
+    b.text(" From ");
+    counted(&mut b, p.used, "row");
+    if p.missing > 0 {
+        b.text(", without ");
+        count(&mut b, p.missing);
+        b.text(" with missing values");
+    }
+    b.text(".");
+    match p.source {
+        Source::Shrunk => b.text(
+            " The correlations were drawn toward 0 first, because the rows do not determine an inverse. There are no intervals and no probabilities.",
+        ),
+        _ => {}
+    }
+}
+
+fn square(m: &Matrix, names: &[Vec<u8>]) -> bool {
+    is_valid(&m) && m.rows == m.cols && names.len() == m.cols
+}
+
+pub fn partial_map(p: &Partials, names: &[Vec<u8>], o: DependOptions) -> Result<Figure, Error> {
+    if !square(&p.values, &names) {
+        return Err(Error::Shape);
+    }
+    let all = p.values.cols;
+    let k = if all < o.columns { all } else { o.columns };
+    let c = triangle(&p.values.data, all, &names, k)?;
+    let mut title = Buffer::new();
+    say_basis(&mut title, &p);
+    first_of(&mut title, k, all);
+    let mut about = Buffer::new();
+    about.text(
+        "The partial correlation of each pair of columns with all other columns held fixed.",
+    );
+    tell_basis(&mut about, &p);
+    let w = words(title, about)?;
+    map_of(&c, k, &w, o)
+}
+
+/// The partial correlations of a graph, and NaN for a pair without an edge.
+fn filled_in(e: &[Edge], n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(n *% n, NAN)?;
+    for k in 0..e.len() {
+        let own = e[k];
+        let at = own.second *% n +% own.first;
+        if at < v.len() {
+            v[at] = own.coefficient;
+        }
+    }
+    Ok(v)
+}
+
+fn say_graph(b: &mut Buffer, g: &Graph, edges: usize)
+    uses alloc
+{
+    let n = g.precision.cols;
+    counted(&mut b, edges, "edge");
+    b.text(" among ");
+    counted(&mut b, n *% (n -% 1) / 2, "pair");
+    b.text(", penalty ");
+    number(&mut b, g.penalty, 2);
+}
+
+fn tell_graph(b: &mut Buffer, g: &Graph)
+    uses alloc
+{
+    b.text(
+        " The precision matrix has the largest penalized likelihood. A pair without an edge is independent when all other columns are given, if the data are normal. The penalty draws the coefficients toward 0.",
+    );
+    if !g.converged {
+        b.text(" The search did not reach its tolerance.");
+    }
+}
+
+pub fn graph_map(g: &Graph, names: &[Vec<u8>], o: DependOptions) -> Result<Figure, Error> {
+    if !square(&g.precision, &names) {
+        return Err(Error::Shape);
+    }
+    let all = g.precision.cols;
+    let k = if all < o.columns { all } else { o.columns };
+    let e = edges(&g)?;
+    let v = filled_in(&e, all)?;
+    let c = triangle(&v, all, &names, k)?;
+    let mut title = Buffer::new();
+    say_graph(&mut title, &g, e.len());
+    first_of(&mut title, k, all);
+    let mut about = Buffer::new();
+    about.text(
+        "The edges of a sparse graph of the columns. Pairs without an edge have empty cells.",
+    );
+    tell_graph(&mut about, &g);
+    let w = words(title, about)?;
+    map_of(&c, k, &w, o)
+}
+
+// ---- Lists ----
+
+fn no_effects() -> Effects
+    uses alloc
+{
+    Effects { names: vec_new(), values: vec_new(), low: vec_new(), high: vec_new() }
+}
+
+fn settings(o: DependOptions) -> EffectOptions {
+    let mut e = effect_options();
+    e.theme = o.theme;
+    e.most = o.pairs;
+    e.grow = o.grow;
+    e.stated = false;
+    e
+}
+
+fn strongest(b: &mut Buffer, shown: usize, all: usize, noun: &[u8])
+    uses alloc
+{
+    if shown < all {
+        b.text(", the ");
+        count(&mut b, shown);
+        b.text(" strongest of ");
+        counted(&mut b, all, &noun);
+    }
+}
+
+/// `Partial correlation (95% interval)`.
+fn axis_name(level: f64, intervals: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Partial correlation");
+    if intervals {
+        b.text(" (");
+        number(&mut b, 100.0 * level, 6);
+        b.text("% interval)");
+    }
+    b.finish()
+}
+
+fn is_shrunk(p: &Partials) -> bool {
+    match p.source {
+        Source::Shrunk => true,
+        _ => false,
+    }
+}
+
+fn add_relation(
+    e: &mut Effects,
+    p: &Partials,
+    r: Relation,
+    names: &[Vec<u8>],
+    longest: usize,
+    level: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut o = ml_infer::options();
+    o.level = level;
+    let (mut low, mut high) = (NAN, NAN);
+    if let Ok(t) = test_at(&p, r.first, r.second, o) {
+        low = t.low;
+        high = t.high;
+    }
+    push(&mut e.names, pair_name(&names, r.first, r.second, longest)?)?;
+    push(&mut e.values, r.coefficient)?;
+    push(&mut e.low, low)?;
+    push(&mut e.high, high)
+}
+
+pub fn partial_list(p: &Partials, names: &[Vec<u8>], o: DependOptions) -> Result<Figure, Error> {
+    if !square(&p.values, &names) {
+        return Err(Error::Shape);
+    }
+    let r = relations(&p, Adjustment::Holm)?;
+    let mut e = no_effects();
+    for k in 0..r.len() {
+        if k < o.pairs && k < r.len() {
+            add_relation(&mut e, &p, r[k], &names, longest_part(&o.theme), o.level)?;
+        }
+    }
+    let shown = e.names.len();
+    let what = axis_name(o.level, !is_shrunk(&p) && p.used > p.values.cols +% 1)?;
+    let mut f = coefficients(&e, &what, settings(o))?;
+    let mut title = Buffer::new();
+    say_basis(&mut title, &p);
+    strongest(&mut title, shown, r.len(), "pair");
+    let mut about = Buffer::new();
+    about.text(
+        "The partial correlations of the pairs of columns, each with all other columns held fixed.",
+    );
+    tell_basis(&mut about, &p);
+    let w = words(title, about)?;
+    put_words(&mut f, &w, o.stated);
+    Ok(f)
+}
+
+/// The places of the edges by falling magnitude.
+fn by_magnitude(e: &[Edge]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<f64> = vec_new();
+    for k in 0..e.len() {
+        push(&mut keys, -f64_abs(e[k].coefficient))?;
+    }
+    ml_stats_order::order(&keys)
+}
+
+pub fn graph_list(g: &Graph, names: &[Vec<u8>], o: DependOptions) -> Result<Figure, Error> {
+    if !square(&g.precision, &names) {
+        return Err(Error::Shape);
+    }
+    let all = edges(&g)?;
+    let places = by_magnitude(&all)?;
+    let mut e = no_effects();
+    let longest = longest_part(&o.theme);
+    for k in 0..places.len() {
+        let at = if k < places.len() { places[k] } else { all.len() };
+        if k < o.pairs && at < all.len() {
+            let own = all[at];
+            push(&mut e.names, pair_name(&names, own.first, own.second, longest)?)?;
+            push(&mut e.values, own.coefficient)?;
+            push(&mut e.low, NAN)?;
+            push(&mut e.high, NAN)?;
+        }
+    }
+    let what = axis_name(o.level, false)?;
+    let mut f = coefficients(&e, &what, settings(o))?;
+    let mut title = Buffer::new();
+    say_graph(&mut title, &g, all.len());
+    strongest(&mut title, e.names.len(), all.len(), "edge");
+    let mut about = Buffer::new();
+    about.text("The edges of a sparse graph of the columns.");
+    tell_graph(&mut about, &g);
+    let w = words(title, about)?;
+    put_words(&mut f, &w, o.stated);
+    Ok(f)
+}

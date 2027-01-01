@@ -250,7 +250,7 @@ counterexamples.
 Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
 [decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
 
-Use Bash from a restored checkout, Python 3.12, Lean 4.30.0, and the
+Use Bash from a restored checkout, Lean 4.30.0, and the
 matching Apple ARM64 Clang and LP64 GMP for the native runs. Set `base`
 to the directory holding the four extracted parent folders as shown
 in the packet README. Set `leanbin` to the directory containing `lean`
@@ -269,12 +269,9 @@ common=(--packet "$packet" --arm "$arm" --root "$prior")
 check_inner() {
   local name="$1"
   shift
-  local runner=("$d/inner_$name.py")
-  case "$name" in
-    replies) runner=("$d/operand_proofs.py" --run-availability) ;;
-    join|plain|guarded|builtin|expand|masks|requests|observe|primitive|system|effects|enable|paths|lengths|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
-  esac
-  python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
+  local stage="$name"
+  [ "$name" != replies ] || stage=availability
+  sh "$d/operand_proofs.sh" "--run-$stage" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }
 for family in lengths returns; do
   check_inner "$family" "${common[@]}" --operands "$operands"
@@ -293,7 +290,7 @@ check_inner replies "${early[@]}" --guarded "$work/guarded" --builtin "$work/bui
 check_inner primitive "${early[@]}" --guarded "$work/guarded" --builtin "$work/builtin" --replies "$work/replies"
 check_inner expand "${early[@]}" --requests "$work/requests" --guarded "$work/guarded"
 check_inner masks "${early[@]}" --requests "$work/requests"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")
@@ -302,16 +299,16 @@ check_inner effects "${common[@]}" --operands "$operands" "${native[@]}"
 check_inner enable "${common[@]}" --operands "$operands" "${native[@]}" --effects "$work/effects"
 check_inner chain --join "$work/join" --effects "$work/effects" --paths "$work/paths" --returns "$work/returns"
 check_inner selected --packet "$packet" --chain "$work/chain" --observe "$work/observe" --enable "$work/enable"
-python3.12 -OBS "$d/operand_proofs.py" --run-realized --out "$work/realized" --lean-bin "$leanbin" \
+sh "$d/operand_proofs.sh" --run-realized --out "$work/realized" --lean-bin "$leanbin" \
   --system "$work/system" --masks "$work/masks" --expand "$work/expand" --chain "$work/chain"
 check_inner invocation --operands "$operands" --realized "$work/realized" --primitive "$work/primitive" \
   --join "$work/join" --replies "$work/replies"
-python3.12 -OBS "$d/operand_proofs.py" --run-completion --out "$work/completion" --lean-bin "$leanbin" \
+sh "$d/operand_proofs.sh" --run-completion --out "$work/completion" --lean-bin "$leanbin" \
   --invocation "$work/invocation" --returns "$work/returns" --join "$work/join"
 ```
 
 For a [matching local checkout](packets/README.md) use
-`semantics_packet.py --stage inner` as described in
+`semantics_packet.sh --stage inner` as described in
 [the task list](../../../docs/native-proof-tasks.md). The reader
 compares the regenerated proof sources, inputs and recorded results
 without invoking Lean or executing archived binaries. Each fresh

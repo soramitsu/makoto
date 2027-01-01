@@ -1,0 +1,70 @@
+use ml_stats::present;
+use ml_stats_order::sorted;
+use ml_vec::push;
+
+pub fn ecdf(xs: &[f64]) -> Result<Steps, Error> {
+    let v = sorted(&xs)?;
+    let n = v.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut s = Steps {
+        values: vec_new(),
+        counts: vec_new(),
+        heights: vec_new(),
+        used: n,
+        missing: 0,
+    };
+    climb(&v, &mut s)?;
+    Ok(s)
+}
+
+/// Add a step at the last of every run of equal values.
+fn climb(v: &[f64], s: &mut Steps) -> Result<(), Error>
+    uses alloc
+{
+    let n = v.len();
+    for i in 0..n {
+        if i + 1 == n || v[i + 1] != v[i] {
+            push(&mut s.values, v[i])?;
+            push(&mut s.counts, i + 1)?;
+            push(&mut s.heights, (i + 1) as% f64 / (n as% f64))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn ecdf_present(xs: &[f64]) -> Result<Steps, Error> {
+    let p = present(&xs)?;
+    let mut s = ecdf(&p.values)?;
+    s.missing = p.missing;
+    Ok(s)
+}
+
+/// How many of the increasing numbers `v` are at most `x`.
+fn at_most(v: &[f64], x: f64) -> usize
+    ensures result <= v.len()
+{
+    let mut lo: usize = 0;
+    let mut hi = v.len();
+    while lo < hi
+        invariant lo <= hi && hi <= v.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid] <= x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn height_at(s: &Steps, x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    let k = at_most(&s.values, x);
+    if k > 0 && k - 1 < s.heights.len() { s.heights[k - 1] } else { 0.0 }
+}

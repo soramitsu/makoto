@@ -1,0 +1,57 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// Markup as HTML and as plain text.
+
+/// Append text in markup as text of a web page. Bold, italic, raised and lowered parts keep their
+/// look, and characters that the fonts of the PDF file lack stay as they are. This reads the part
+/// of `ml_markup` that reports use: groups, `\bf{}`, `\it{}`, scripts, `\times`, and characters after
+/// a backslash. Anything else is a mistake, which `mistake` finds, and sets `full`, so that the page
+/// is not finished.
+pub fn styled(b: &mut Buffer, text: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example styled(Buffer { data: [], full: false } => Buffer { data: [97], full: false }, "a");
+example styled(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    "a",
+) forbids ();
+
+/// The position of the first thing that `styled` does not read. The end of the text stands for a brace
+/// that is not closed.
+pub fn mistake(text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures text.len() == 0 ==> result == None;
+
+example mistake("a_b^{2} \\_c") == None;
+example mistake("a}b") == Some(1);
+example mistake("a{b") == Some(3);
+example mistake([]) != Some(0);
+
+/// Append plain text with the signs of HTML escaped. Control characters become spaces and bytes
+/// that are not UTF-8 become U+FFFD.
+pub fn plainly(b: &mut Buffer, text: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example plainly(
+    Buffer { data: [], full: false } => Buffer { data: [97, 38, 108, 116, 59], full: false },
+    "a<",
+);
+example plainly(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    "a",
+) forbids ();
+
+/// The same markup as plain text in UTF-8, with a `^` before a raised part and a `_` before a lowered
+/// one. `Error::Format` with the position of a mistake.
+pub fn plain_of(text: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => text.len() == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example plain_of([]) == Ok([]);
+example plain_of([]) != Ok([65]);

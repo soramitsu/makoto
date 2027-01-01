@@ -1,0 +1,282 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_float_format;
+mod ml_font_face;
+mod ml_html_asked;
+mod ml_html_axes;
+mod ml_html_data;
+mod ml_html_json;
+mod ml_label;
+mod ml_markup;
+mod ml_plot;
+mod ml_plot_gallery;
+mod ml_plot_html;
+mod ml_plot_html_save;
+mod ml_plot_ruler;
+mod ml_plot_scale;
+mod ml_plot_steps;
+mod ml_plot_theme;
+mod ml_plot_ticker;
+mod ml_plot_ticks;
+mod ml_pow;
+mod ml_random;
+mod ml_svg;
+mod ml_vec;
+mod pages;
+mod ticktrials;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_html_data::Rows;
+use ml_plot::Figure;
+use ml_plot_gallery::{COUNT, figure};
+use ml_plot_html::{Page, fragment, options};
+use ml_plot_html_save::{html, save};
+use ml_plot_scale::Scale;
+use ml_plot_theme::column;
+use pages::{cloud, gallery, hostile, linked, scales};
+use ticktrials::{axes, numbers};
+
+/// Write the pages and the trials into the folder that argument 1 names. Argument 2 is a word that chooses
+/// one of them. Without a folder, print the small cases, which the interpreter can run as well.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            // Only a missing argument means the small cases.
+            return if e == Error::Io(-2) { without_a_folder() } else { stop(e) };
+        }
+    };
+    let mut word: [u8; 16] = [0; 16];
+    let chosen = os_arg(2, &mut word);
+    let mut r = Report::new();
+    let all = chosen <= 0;
+    let first = word[0];
+    if all || first == 103 {
+        let page = gallery();
+        publish(&mut r, &folder, "/gallery.html", page);
+    }
+    if all || first == 108 {
+        let page = linked();
+        publish(&mut r, &folder, "/linked.html", page);
+    }
+    if all || first == 104 {
+        let page = hostile();
+        publish(&mut r, &folder, "/hostile.html", page);
+    }
+    if all || first == 115 {
+        let page = scales();
+        publish(&mut r, &folder, "/scales.html", page);
+    }
+    if all || first == 116 {
+        let some = axes(30000, 1, 620.0);
+        keep(&mut r, &folder, "/axes.json", some);
+        let texts = numbers(20000, 2, 30.0);
+        keep(&mut r, &folder, "/numbers.json", texts);
+    }
+    if all || first == 99 {
+        for i in 3..7u32 {
+            crowd(&mut r, &folder, i);
+        }
+    }
+    if all || first == 105 {
+        for i in 0..COUNT {
+            still(&mut r, &folder, i);
+        }
+    }
+    if all || first == 120 {
+        let some = small();
+        keep(&mut r, &folder, "/small.txt", some);
+    }
+    r.finish()
+}
+
+/// Print the small cases.
+fn without_a_folder() -> u8
+    uses io, alloc
+{
+    let some = small();
+    match some {
+        Ok(v) => {
+            print_bytes(&v);
+            0
+        }
+        Err(e) => stop(e),
+    }
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}
+
+fn joined(folder: &[u8], name: &[u8]) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.text(&name);
+    b
+}
+
+fn saved(r: &mut Report, done: Result<usize, Error>)
+    uses io
+{
+    match done {
+        Ok(n) => r.expect("a file is written", n > 0),
+        Err(e) => {
+            stop(e);
+            r.expect("a file is written", false);
+        }
+    }
+}
+
+/// Write what a function made, or count its error.
+fn keep(r: &mut Report, folder: &[u8], name: &[u8], made: Result<Vec<u8>, Error>)
+    uses io, fs, alloc
+{
+    match made {
+        Ok(v) => {
+            let path = joined(&folder, &name);
+            let done = write_file(&path.data, &v);
+            saved(&mut r, done);
+        }
+        Err(e) => {
+            print_bytes(&name);
+            print_str(": ");
+            stop(e);
+            r.expect("a page is made", false);
+        }
+    }
+}
+
+fn publish(r: &mut Report, folder: &[u8], name: &[u8], made: Result<Page, Error>)
+    uses io, fs, alloc
+{
+    match made {
+        Ok(p) => {
+            let path = joined(&folder, &name);
+            let done = save(p, &path.data);
+            saved(&mut r, done);
+        }
+        Err(e) => {
+            stop(e);
+            r.expect("a page is begun", false);
+        }
+    }
+}
+
+/// Write a page with ten to the power `power` points.
+fn crowd(r: &mut Report, folder: &[u8], power: u32)
+    uses io, fs, alloc
+{
+    let mut n: usize = 1;
+    for i in 0..power {
+        n = n *% 10;
+    }
+    let made = cloud(n);
+    let mut name = Buffer::new();
+    name.text("/crowd-");
+    name.uint(power as u64);
+    name.text(".html");
+    match made {
+        Ok(f) => {
+            let path = joined(&folder, &name.data);
+            let done = html(&f, &path.data);
+            saved(&mut r, done);
+        }
+        Err(e) => {
+            stop(e);
+            r.expect("a figure is made", false);
+        }
+    }
+}
+
+/// Some axes, some numbers and the markup of a small figure.
+fn small() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let some = axes(24, 5, 200.0)?;
+    let texts = numbers(20, 6, 30.0)?;
+    let mut f = Figure::new(column());
+    f.describe("Small <figure>", "Three points & a line.");
+    let x = [1.0, 2.0, 4.0];
+    let y = [0.5, 8.0, 20.0];
+    f.series("a < b");
+    f.scatter(&x, &y);
+    f.series("fit");
+    f.line(&x, &y);
+    f.y_scale(Scale::Log);
+    f.x_label("x");
+    let o = options();
+    let none: Vec<Rows> = vec_new();
+    let markup = fragment(&f, &none, 1, &o)?;
+    let mut b = Buffer::new();
+    b.text(&some);
+    b.text("\n");
+    b.text(&texts);
+    b.text("\n");
+    b.text(&markup);
+    b.finish()
+}
+
+/// The number of a figure of the gallery in its fragment.
+fn number(i: usize) -> u32 {
+    let n: u32 = i as% u32;
+    n +% 1
+}
+
+/// A figure of the gallery as a fragment without images, however many points it has.
+fn part(i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let f = figure(i)?;
+    let mut o = options();
+    o.most = 1000000000;
+    let none: Vec<Rows> = vec_new();
+    fragment(&f, &none, number(i), &o)
+}
+
+fn drawing(i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let f = figure(i)?;
+    let scene = f.scene()?;
+    let mut o = ml_svg::options();
+    o.declaration = false;
+    o.series = number(i);
+    let mut out = ml_svg::write(&scene, &o)?;
+    let bytes = mem_replace(&mut out.bytes, vec_new());
+    Ok(bytes)
+}
+
+/// Write a figure of the gallery as the library does without a page, and as a fragment.
+fn still(r: &mut Report, folder: &[u8], i: usize)
+    uses io, fs, alloc
+{
+    let mut name = Buffer::new();
+    name.text("/still-");
+    name.uint(i as u64);
+    name.text(".svg");
+    let made = drawing(i);
+    keep(&mut r, &folder, &name.data, made);
+    let mut other = Buffer::new();
+    other.text("/part-");
+    other.uint(i as u64);
+    other.text(".html");
+    let marked = part(i);
+    keep(&mut r, &folder, &other.data, marked);
+}

@@ -1,6 +1,6 @@
 // The retained archive projection is rebuilt from the observations. The
 // caller independently checks the packed interpreter inputs and compares
-// any supplied fresh replay with the original bytes.
+// any supplied fresh replay against the two pinned report identities.
 use std::json::field;
 use std::json::count;
 use std::json_value::unsigned;
@@ -59,6 +59,19 @@ fn push_fields(fields:&mut Vec<u8>, doc:&[u8], prior:&[u8], paths:&[u8]) -> Opti
     visits(&doc,0,&paths)
 }
 
+fn collect(fields:&mut Vec<u8>, doc:&[u8], prior:&[u8], other:&[u8], pushing:bool)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    if pushing {
+        push_fields(&mut fields,&doc,&prior,&other)?;
+        return audit::validate(&doc,true,true);
+    }
+    add_value(&mut fields,b"draws",&doc,field(&doc,0,b"draws"))?;
+    add_value(&mut fields,b"final_state",&doc,field(&doc,0,b"final_state"))?;
+    add_value(&mut fields,b"decisions",&doc,field(&doc,0,b"decisions"))?;
+    audit::compare(&doc,&prior,&other,false)
+}
+
 pub fn project(report:&[u8], prior:&[u8], comparison_data:&[u8], pushing:bool, fresh:bool)
     -> Option<Vec<u8>>
 {
@@ -69,15 +82,7 @@ pub fn project(report:&[u8], prior:&[u8], comparison_data:&[u8], pushing:bool, f
     if !equal(&canonical,&report) { return None; }
     let mut fields: Vec<u8> = vec_new();
     let other = std::json_text::compact(&comparison_data)?;
-    let labels = if pushing {
-        push_fields(&mut fields,&doc,&prior,&other)?;
-        audit::validate(&doc,true,true)?
-    } else {
-        add_value(&mut fields,b"draws",&doc,field(&doc,0,b"draws"))?;
-        add_value(&mut fields,b"final_state",&doc,field(&doc,0,b"final_state"))?;
-        add_value(&mut fields,b"decisions",&doc,field(&doc,0,b"decisions"))?;
-        audit::compare(&doc,&prior,&other,false)?
-    };
+    let labels = collect(&mut fields,&doc,&prior,&other,pushing)?;
     let n = if pushing { 22usize } else { 18usize };
     if count(&labels,0)? != n { return None; }
     add(&mut fields,b"changed_fields",&labels,false)?;

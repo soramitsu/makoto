@@ -53,7 +53,7 @@ and set the stopping threshold.
 
 ## What changed on the other five
 
-The [search rules](../../../../selfhost/learn/early.mkt)
+The [search rules](../../../../toolchain/learn/early.mkt)
 use observations already in the log. Each switch keeps the batch
 count for step decay. No extra objective calls are needed to decide.
 
@@ -291,7 +291,7 @@ gzip -dc ridge6/paths.csv.gz | cmp - "$work/paths.csv"
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `bend8` and `ridge6`.

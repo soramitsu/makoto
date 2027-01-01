@@ -1,0 +1,46 @@
+use cmd_host::{entry, request};
+use cmd_value::{field, put_bool, put_bytes, put_key, put_map, put_uint, unsigned};
+use ml_buffer::Buffer;
+
+const DESCRIBE: u8 = 8;
+const RUN: u8 = 12;
+
+pub fn surveyed() -> Result<Value, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "network");
+    put_bool(&mut b, true);
+    request(DESCRIBE, b)
+}
+
+pub fn stopper(channels: u64) -> Result<Stop, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "stop");
+    put_uint(&mut b, channels);
+    let v = request(DESCRIBE, b)?;
+    match field(&v, 0, "width") {
+        Some(k) => match unsigned(&v, k) {
+            Some(n) => {
+                return Ok(Stop::Width(n));
+            }
+            None => {}
+        },
+        None => {}
+    }
+    let reason = entry(&v, "error")?;
+    Ok(Stop::Refused(reason))
+}
+
+pub fn stops(count: u64, rows: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "count");
+    put_uint(&mut b, count);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &rows);
+    put_key(&mut b, "stop");
+    put_bool(&mut b, true);
+    let v = request(RUN, b)?;
+    entry(&v, "rows")
+}

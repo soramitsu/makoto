@@ -1,0 +1,62 @@
+use ml_error::Error;
+use ml_neighbors_kernel::Measure;
+
+// Prepared points in panels of eight (see `ml_neighbors_kernel`), in an order that a search
+// structure chooses. The last panel is filled up with infinite coordinates, and with
+// `usize::MAX` in place of a row.
+pub struct Store {
+    pub measure: Measure,
+    /// The number of points and of coordinates.
+    pub count: usize,
+    pub dims: usize,
+    /// The number of panels, `count / 8` rounded up, and of elements in one, `8 * dims`.
+    pub panels: usize,
+    pub size: usize,
+    pub data: Vec<f64>,
+    /// The row of the point in lane `b` of panel `k` is `order[8 * k + b]`.
+    pub order: Vec<usize>,
+}
+
+/// The lengths agree. This is what a search needs to stay inside the vectors.
+pub spec fn stored(s: Store) -> bool {
+    s.size == 8 * s.dims && s.data.len() == s.panels * s.size && s.order.len() == 8 * s.panels
+}
+
+/// Whether the lengths agree, for a store that arrives without a proof of it.
+pub fn is_stored(s: &Store) -> bool
+    ensures result == stored(s);
+
+/// Store the rows `order[0]`, `order[1]`, .. of a table of `count` rows, or its rows as they
+/// stand when `order` is empty. `Error::Shape` when `order` has another length than 0 and
+/// `count`, or an entry that is not a row.
+pub fn pack(rows: &[f64], count: usize, dims: usize, order: &[usize], m: Measure) -> Result<
+    Store,
+    Error,
+>
+    uses alloc
+    requires rows.len() == count * dims
+    ensures match result {
+        Ok(s) => stored(s),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.count == count && s.dims == dims,
+        Err(_) => true,
+    };
+
+/// The stored points as a table, one row for each position. Position `k` holds row `order[k]`.
+pub fn unpack(s: &Store) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires stored(s)
+    ensures match result {
+        Ok(v) => v.len() == s.count * s.dims,
+        Err(_) => true,
+    };
+
+/// `rows * cols` copies of `x`. `Error::Limit` when that number does not fit.
+pub fn table(rows: usize, cols: usize, x: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows * cols,
+        Err(_) => true,
+    };

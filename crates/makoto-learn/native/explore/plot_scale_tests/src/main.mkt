@@ -1,0 +1,556 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_font_face;
+mod ml_label;
+mod ml_markup;
+mod ml_plot_calendar;
+mod ml_plot_date;
+mod ml_plot_names;
+mod ml_plot_numbers;
+mod ml_plot_ruler;
+mod ml_plot_scale;
+mod ml_plot_steps;
+mod ml_plot_ticker;
+mod ml_plot_ticks;
+mod ml_random;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_font_face::Face;
+use ml_label::Label;
+use ml_markup::markup;
+use ml_plot_date::{day_of, month_start, number_of, weekday};
+use ml_plot_names::{broken, named};
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::{Range, Scale, mapping, nothing, place, spanned, usable, value};
+use ml_plot_steps::{Held, spaced};
+use ml_plot_ticker::ticks;
+use ml_plot_ticks::Ticks;
+use ml_random::{Rng, below, next, seeded};
+use ml_vec::{copied, push};
+
+/// Write what the package computes for seeded inputs, with the inputs, into the directory that
+/// argument 1 names. `verify.py` computes the same again. Numbers are the bits of a binary64 in
+/// hexadecimal.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    if let Err(e) = done {
+        print_str("stopped by an error, status ");
+        print_uint(status(e) as u64);
+        println();
+        r.expect("no error", false);
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let folder = argument(1)?;
+    let a = steps()?;
+    save(&folder, "steps.txt", &a)?;
+    let b = scales()?;
+    save(&folder, "scales.txt", &b)?;
+    let c = days()?;
+    save(&folder, "days.txt", &c)?;
+    let d = axes(6000)?;
+    save(&folder, "axes.txt", &d)?;
+    let e = categories()?;
+    save(&folder, "names.txt", &e)?;
+    ranges(&mut r);
+    short_axes(&mut r)?;
+    sparse_names(&mut r)?;
+    breaks(&mut r)
+}
+
+/// An axis of `length` points for type of 7 points.
+fn ruler_of(scale: Scale, length: f64) -> Ruler {
+    Ruler {
+        scale: scale,
+        length: length,
+        across: true,
+        face: Face::Helvetica,
+        size: 7.0,
+        gap: 6.3,
+        pitch: 42.0,
+    }
+}
+
+/// Whether an axis from `low` to `high` has just these labelled ticks.
+fn marks(low: f64, high: f64, all: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let held = Held { low: true, high: true };
+    let ruler = ruler_of(Scale::Log, 212.0);
+    let t = ticks(Range { low: low, high: high }, held, &ruler)?;
+    let mut same = t.ticks.len() == all.len();
+    for i in 0..all.len() {
+        if i < t.ticks.len() && t.ticks[i].value != all[i] {
+            same = false;
+        }
+    }
+    Ok(same)
+}
+
+/// Check that a logarithmic axis of one to two decades is marked over its whole length, also when a single power of ten lies on it.
+fn short_axes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let one = [0.05, 0.1, 0.2, 0.5];
+    r.expect("one power of ten in more than a decade", marks(0.032, 0.65, &one)?);
+    let from_two = [2.0, 5.0, 10.0, 20.0, 50.0];
+    r.expect("one power of ten in nearly two decades", marks(1.5, 90.0, &from_two)?);
+    let two = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0];
+    r.expect("control: two powers of ten", marks(0.4, 30.0, &two)?);
+    let less = [1.0, 1.5, 2.0, 2.5, 3.0];
+    r.expect("control: equal steps for less than a decade", marks(1.0, 3.0, &less)?);
+    Ok(())
+}
+
+/// Check that names stay upright where only every sixth place has one, and that they turn where all have one.
+fn sparse_names(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut few: Vec<Vec<u8>> = vec_new();
+    let mut spaced: Vec<Vec<u8>> = vec_new();
+    let mut every: Vec<Vec<u8>> = vec_new();
+    for i in 0..24usize {
+        let mut b = Buffer::new();
+        b.uint(i as u64 +% 101);
+        let name = b.finish()?;
+        if i % 6 == 0 {
+            put(&mut few, &name)?;
+            put(&mut spaced, &name)?;
+        } else {
+            put(&mut few, "")?;
+            put(&mut spaced, " ")?;
+        }
+        push(&mut every, name)?;
+    }
+    let range = Range { low: -0.5, high: 23.5 };
+    let ruler = ruler_of(Scale::Category, 212.0);
+    let a = named(&few, range, 80.0, &ruler)?;
+    r.expect("a name at every sixth place stands level", a.degrees == 0.0 && a.ticks.len() == 24);
+    let c = named(&spaced, range, 80.0, &ruler)?;
+    r.expect("also where the others are spaces", c.degrees == 0.0 && c.ticks.len() == 24);
+    let b = named(&every, range, 80.0, &ruler)?;
+    r.expect("control: names at all places turn", b.degrees > 0.0);
+    Ok(())
+}
+
+/// Lines end at spaces that show, and neither within braces nor after the name of a command.
+fn breaks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let face = Face::Helvetica;
+    let lines = broken("(\\mu mol L^-1) in \\it{E. coli} cells", face, 8.0, 1.0, 9)?;
+    r.expect("a line ends at each space that shows", lines.len() == 5);
+    let first = markup(face, 8.0, "(\\mu mol")?;
+    r.expect("the space after a command ends no line", same_width(&lines, &first));
+    let stated = broken("Adults \\it{n} = 29 of 64", face, 8.0, 1.0, 9)?;
+    r.expect("an equation stays in one line", stated.len() == 4);
+    Ok(())
+}
+
+fn same_width(lines: &[Label], first: &Label) -> bool {
+    if lines.len() == 0 {
+        return false;
+    }
+    lines[0].width == first.width
+}
+
+fn save(folder: &[u8], name: &[u8], text: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    let path = b.finish()?;
+    write_file(&path, &text)?;
+    Ok(())
+}
+
+fn number(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+/// A draw between 0 and 1.
+fn unit(g: &mut Rng) -> f64 {
+    let n = next(&mut g);
+    (n >> 11) as% f64 / 9007199254740992.0
+}
+
+/// `10^e` for an integer `e`.
+fn ten(e: i64) -> f64 {
+    ml_plot_numbers::decimal(1, e as% i32)
+}
+
+/// Two ends of one of eight kinds: ordinary, tiny, huge, far from zero, close together, on round
+/// numbers, negative and reversed.
+fn ends(g: &mut Rng, kind: u64) -> Range {
+    let a = unit(&mut g);
+    let b = unit(&mut g);
+    let far = below(&mut g, 280);
+    let near = below(&mut g, 9);
+    match kind {
+        0 => Range { low: 100.0 * (a - 0.5), high: 100.0 * (a - 0.5) + 200.0 * b + 0.001 },
+        1 => Range {
+            low: (a - 0.5) * ten(0 -% far as% i64),
+            high: (a + b) * ten(0 -% far as% i64),
+        },
+        2 => Range { low: (a - 0.5) * ten(far as% i64), high: (a + b) * ten(far as% i64) },
+        3 => Range { low: 1e6 * (1.0 + a), high: 1e6 * (1.0 + a) + 10.0 * b + 0.01 },
+        4 => Range { low: 1.0 + a, high: (1.0 + a) * (1.0 + (b + 0.1) * ten(0 -% near as% i64)) },
+        5 => {
+            let n = below(&mut g, 40);
+            let m = below(&mut g, 200);
+            let low = (n as% f64 - 20.0) * 5.0;
+            Range { low: low, high: low + m as% f64 + 1.0 }
+        }
+        6 => Range { low: -1000.0 * a - 1000.0 * b - 0.1, high: -1000.0 * a },
+        _ => Range { low: 50.0 * a + 1.0 + 80.0 * b, high: 50.0 * a },
+    }
+}
+
+fn steps() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(2010);
+    for i in 0..8000u64 {
+        let e = ends(&mut g, i % 8);
+        let n = below(&mut g, 12);
+        let hold = below(&mut g, 6);
+        let half = below(&mut g, 2);
+        let target = 2.0 + n as% f64 + 0.5 * half as% f64;
+        let held = Held { low: hold == 0 || hold == 2, high: hold == 1 || hold == 2 };
+        let s = spaced(e, target, held);
+        number(&mut b, e.low);
+        number(&mut b, e.high);
+        number(&mut b, target);
+        b.uint(if held.low { 1 } else { 0 });
+        b.byte(32);
+        b.uint(if held.high { 1 } else { 0 });
+        b.byte(32);
+        b.sint(s.first);
+        b.byte(32);
+        b.sint(s.step);
+        b.byte(32);
+        b.sint(s.exponent as i64);
+        b.byte(32);
+        b.uint(s.count as u64);
+        b.byte(32);
+        number(&mut b, s.score);
+        b.byte(10);
+    }
+    b.finish()
+}
+
+fn scale_of(kind: u64, c: f64) -> Scale {
+    match kind {
+        0 => Scale::Linear,
+        1 => Scale::Log,
+        2 => Scale::SymLog(c),
+        3 => Scale::Sqrt,
+        4 => Scale::Date,
+        _ => Scale::Category,
+    }
+}
+
+/// Places of values and values of places, for every scale.
+fn scales() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(7);
+    for i in 0..4000u64 {
+        let kind: u64 = i % 4;
+        let few = below(&mut g, 7);
+        let c = ten(few as% i64 -% 3);
+        let scale = scale_of(kind, c);
+        let mut e = ends(&mut g, i / 4 % 8);
+        if kind == 1 {
+            let wide = below(&mut g, 40);
+            let u = unit(&mut g);
+            e = Range {
+                low: f64_abs(e.low) + 1e-250,
+                high: (f64_abs(e.low) + 1e-250) * (1.01 + u) * ten(wide as% i64),
+            };
+        }
+        let made = mapping(scale, e.low, e.high);
+        if let Some(m) = made {
+            b.uint(kind);
+            b.byte(32);
+            number(&mut b, c);
+            number(&mut b, e.low);
+            number(&mut b, e.high);
+            number(&mut b, place(&m, e.low));
+            number(&mut b, place(&m, e.high));
+            number(&mut b, value(&m, 0.0));
+            number(&mut b, value(&m, 1.0));
+            // Increasing places, their values and the places of those.
+            for k in 0..9i64 {
+                let u = unit(&mut g);
+                let t = (k as% f64 + u) / 9.0;
+                let x = value(&m, t);
+                number(&mut b, t);
+                number(&mut b, x);
+                number(&mut b, place(&m, x));
+            }
+            b.byte(10);
+        }
+    }
+    b.finish()
+}
+
+fn days() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(1582);
+    // Every day of four centuries and more, and seeded ones over all years that python knows.
+    for i in 0..260000u64 {
+        let far = below(&mut g, 3652059);
+        let n: i64 = if i < 180000 { i as% i64 -% 90000 } else { far as% i64 -% 719162 };
+        let d = day_of(n);
+        b.sint(n);
+        b.byte(32);
+        b.sint(d.year);
+        b.byte(32);
+        b.sint(d.month);
+        b.byte(32);
+        b.sint(d.day);
+        b.byte(32);
+        b.sint(weekday(n));
+        b.byte(32);
+        b.sint(number_of(d.year, d.month, d.day));
+        b.byte(32);
+        b.sint(month_start(d.year, d.month +% 13));
+        b.byte(10);
+    }
+    b.finish()
+}
+
+/// Write a label with `^` before raised parts.
+fn spelled(b: &mut Buffer, l: &Label)
+    uses alloc
+{
+    let mut raised = false;
+    for i in 0..l.spans.len() {
+        let s = l.spans[i];
+        if s.y > 0.0 && !raised {
+            b.byte(94);
+        }
+        raised = s.y > 0.0;
+        if s.from <= s.to && s.to <= l.text.len() {
+            b.text(&l.text[s.from..s.to]);
+        }
+    }
+}
+
+/// Write a marking: the ends, the power, the turn, the small ticks and the labelled ones.
+fn shown(b: &mut Buffer, t: &Ticks)
+    uses alloc
+{
+    number(&mut b, t.range.low);
+    number(&mut b, t.range.high);
+    b.sint(t.power as i64);
+    b.byte(32);
+    number(&mut b, t.degrees);
+    b.uint(t.minor.len() as u64);
+    b.byte(32);
+    for i in 0..t.minor.len() {
+        number(&mut b, t.minor[i]);
+    }
+    for i in 0..t.ticks.len() {
+        let k = t.ticks[i];
+        b.byte(9);
+        number(&mut b, k.value);
+        for j in 0..k.lines {
+            let at: usize = k.first +% j;
+            if at < t.labels.len() {
+                b.byte(124);
+                number(&mut b, t.labels[at].width);
+                spelled(&mut b, &t.labels[at]);
+            }
+        }
+    }
+    b.byte(10);
+}
+
+/// The markings of seeded axes of every scale, in the lengths and sizes of type that the themes
+/// give, with ranges that grow.
+fn axes(n: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(35);
+    for i in 0..n {
+        let kind: u64 = i % 5;
+        let few = below(&mut g, 7);
+        let c = ten(few as% i64 -% 3);
+        let scale = scale_of(kind, c);
+        let long = unit(&mut g);
+        let size: f64 = if i % 3 == 0 { 7.0 } else { if i % 3 == 1 { 6.0 } else { 16.0 } };
+        let across = i / 5 % 2 == 0;
+        let ruler = Ruler {
+            scale: scale,
+            length: size * (3.0 + 70.0 * long * long),
+            across: across,
+            face: if i % 7 < 4 { Face::Helvetica } else { Face::TimesRoman },
+            size: size,
+            gap: if across { 0.9 * size } else { 0.5 * size },
+            pitch: if across { 6.0 * size } else { 3.6 * size },
+        };
+        let hold = below(&mut g, 4);
+        let held = Held { low: hold == 0 || hold == 2, high: hold == 1 || hold == 2 };
+        let mut e = ends(&mut g, i / 5 % 7);
+        let grown = unit(&mut g);
+        if kind == 1 {
+            let wide = below(&mut g, 30);
+            e = Range {
+                low: f64_abs(e.low) + 1e-200,
+                high: (f64_abs(e.low) + 1e-200) * (1.01 + grown) * ten(wide as% i64),
+            };
+        }
+        if kind == 4 {
+            // From minutes to millennia.
+            let most = below(&mut g, 90);
+            let u = unit(&mut g);
+            let wide = 0.0001 * (1.0 + grown) * ten(most as% i64 / 9);
+            e = Range { low: 40000.0 * (u - 0.5), high: 40000.0 * (u - 0.5) + wide };
+        }
+        // Each axis three times, with a wider range each time.
+        for step in 0..3i64 {
+            let more = (e.high - e.low) * step as% f64 * grown;
+            let range = usable(Range { low: e.low, high: e.high + more }, scale);
+            let t = ticks(range, held, &ruler)?;
+            b.uint(kind);
+            b.byte(32);
+            number(&mut b, c);
+            b.uint(if across { 1 } else { 0 });
+            b.byte(32);
+            number(&mut b, ruler.length);
+            number(&mut b, ruler.gap);
+            number(&mut b, ruler.pitch);
+            number(&mut b, size);
+            b.uint(if held.low { 1 } else { 0 });
+            b.byte(32);
+            b.uint(if held.high { 1 } else { 0 });
+            b.byte(32);
+            number(&mut b, range.low);
+            number(&mut b, range.high);
+            shown(&mut b, &t);
+        }
+    }
+    b.finish()
+}
+
+fn put(names: &mut Vec<Vec<u8>>, name: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let v = copied(&name)?;
+    push(&mut names, v)
+}
+
+/// Names on axes of falling length.
+fn categories() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    put(&mut names, "Control")?;
+    put(&mut names, "Low dose")?;
+    put(&mut names, "High dose")?;
+    put(&mut names, "Dose with \\it{ad libitum} food")?;
+    put(&mut names, "10^-3 mol L^-1")?;
+    put(&mut names, "Antidisestablishmentarianism")?;
+    let mut b = Buffer::new();
+    listed(&mut b, &names)?;
+    // Without the long word, names in several lines have room.
+    let last = names.len();
+    if last > 0 {
+        let long = vec_remove(&mut names, last - 1);
+    }
+    listed(&mut b, &names)?;
+    b.finish()
+}
+
+fn listed(b: &mut Buffer, names: &[Vec<u8>]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..60u64 {
+        for side in 0..2u64 {
+            let ruler = Ruler {
+                scale: Scale::Category,
+                length: 500.0 * 0.92 * ten(0) / (1.0 + 0.2 * i as% f64),
+                across: side == 0,
+                face: Face::Helvetica,
+                size: 7.0,
+                gap: 4.0,
+                pitch: 40.0,
+            };
+            let range = Range { low: -0.5, high: names.len() as% f64 - 0.5 };
+            let t = named(&names, range, 80.0, &ruler)?;
+            b.uint(side);
+            b.byte(32);
+            number(&mut b, ruler.length);
+            number(&mut b, ruler.gap);
+            number(&mut b, ruler.size);
+            shown(&mut b, &t);
+        }
+    }
+    Ok(())
+}
+
+/// The ranges of data without a usable spread.
+fn ranges(r: &mut Report)
+    uses io
+{
+    let none = usable(nothing(), Scale::Linear);
+    r.expect("no data", none.low == 0.0 && none.high == 1.0);
+    let log = usable(nothing(), Scale::Log);
+    r.expect("no data on a logarithmic axis", log.low == 1.0 && log.high == 10.0);
+    let values: [f64; 6] = [0.0 / 0.0, 3.0, 1.0 / 0.0, -2.0, -1.0 / 0.0, 0.0];
+    let some = spanned(nothing(), Scale::Linear, &values);
+    r.expect("missing and infinite values", some.low == -2.0 && some.high == 3.0);
+    let positive = spanned(nothing(), Scale::Log, &values);
+    r.expect("only positive values", positive.low == 3.0 && positive.high == 3.0);
+    let one = usable(positive, Scale::Linear);
+    r.expect("equal data", one.low < 3.0 && one.high > 3.0);
+    let zero = usable(Range { low: 0.0, high: 0.0 }, Scale::Linear);
+    r.expect("zeros", zero.low == -1.0 && zero.high == 1.0);
+    let same = mapping(Scale::Linear, 2.0, 2.0);
+    let zeros = mapping(Scale::Log, 0.0, 2.0);
+    let wrong = mapping(Scale::SymLog(0.0), 0.0, 2.0);
+    let far = mapping(Scale::Linear, -1.7e308, 1.7e308);
+    if let Some(_) = same {
+        r.expect("equal ends", false);
+    }
+    if let Some(_) = zeros {
+        r.expect("zero on a logarithmic axis", false);
+    }
+    if let Some(_) = wrong {
+        r.expect("a symmetric scale without a number", false);
+    }
+    if let Some(m) = far {
+        let middle = place(&m, 0.0);
+        r.expect(
+            "the widest axis",
+            place(&m, -1.7e308) == 0.0 && place(&m, 1.7e308) == 1.0 && middle == 0.5,
+        );
+    } else {
+        r.expect("the widest axis", false);
+    }
+}

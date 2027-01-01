@@ -1,0 +1,457 @@
+use learn_failure::{cloned, made, plain, put};
+use learn_minimize_big_shared::{SEED, word};
+use learn_minimize_block::Blocks;
+use learn_minimize_block_model::{Observation, Point, Surrogate, record};
+use learn_minimize_block_number::{delta, magnitude, shifted};
+use learn_minimize_block_order::shuffle;
+use learn_minimize_block_projection::{Projection, scales_at};
+use learn_minimize_block_visited::{Visited, key, step_key};
+use ml_error::Error;
+use ml_real::round;
+
+const WORD: u128 = 0x10000000000000000;
+const HALF_WORD: u128 = 0x8000000000000000;
+
+/// `n as f64` of Rust.
+fn wide(n: u128) -> f64 {
+    n as% f64
+}
+
+fn one_word_conversions(r: &mut Report)
+    uses io
+{
+    let amounts = [
+        0u128,
+        0x20000000000001,
+        WORD - 2048,
+        WORD - 1,
+        WORD,
+        WORD + 1,
+        WORD + 4096,
+        u128::MAX,
+    ];
+    let high: u128 = u128::MAX;
+    for i in 0..8usize {
+        let amount: u128 = amounts[i];
+        let less: u128 = high - amount;
+        r.expect("a difference rounds once", delta(high, less) == wide(amount));
+        r.expect("a negative difference rounds once", delta(less, high) == -wide(amount));
+        let step = wide(amount);
+        let rounded: u128 = round(step) as% u128;
+        r.expect("a step from the bottom", shifted(0, high, step) == rounded);
+        r.expect("a step from the top", shifted(high, high, -step) == high - rounded);
+    }
+}
+
+/// A box of `d` equal axes after 64 measurements at distinct points. The fourth cost is 101, the
+/// last one `last` and all others 100. The points of the Rust tests come from a search, but the
+/// tests use only the midpoint and the corners.
+fn measured(d: usize, max: u128) -> Result<Surrogate, Failure>
+    uses alloc
+{
+    let mut spans = made(d, max)?;
+    let mut model: Surrogate = Surrogate::new(spans);
+    for i in 0..64usize {
+        let v: u128 = if i == 0 { max / 2 + max % 2 } else if i == 1 { 0 } else { max };
+        let x = made(d, v)?;
+        let cost: u128 = if i == 3 { 101 } else if i == 63 { 110 } else { 100 };
+        let row = Observation { input: x, value: cost, index: None };
+        record(&mut model.observations, &mut model.costs, row, cost)?;
+    }
+    Ok(model)
+}
+
+fn is_low(row: usize, column: usize) -> bool {
+    let mut odd: bool = false;
+    let mut rest: usize = (2 *% row +% 1) & column;
+    for _bit in 0..16u32 {
+        if rest % 2 == 1 {
+            odd = !odd;
+        }
+        rest = rest / 2;
+    }
+    odd
+}
+
+fn planned(model: &Surrogate, d: usize) -> Result<Projection, Failure>
+    uses alloc
+{
+    let found = Projection::consider(&model, d, true)?;
+    match found {
+        Some(p) => Ok(p),
+        None => Err(plain(Error::Domain)),
+    }
+}
+
+/// Take a whole batch and compare each probe with its columns: `low` or `high` everywhere.
+fn whole_batch(
+    r: &mut Report,
+    fit: &mut Projection,
+    model: &Surrogate,
+    axes: &[usize],
+    rng: &mut u64,
+    seen: &Visited,
+    low: u128,
+    high: u128,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for row in 0..16usize {
+        let proposed = fit.next(&model, 0, &axes, &mut rng, &seen)?;
+        match proposed {
+            None => {
+                r.expect("a batch has 16 probes", false);
+            }
+            Some(p) => {
+                let mut same: bool = p.input.len() == axes.len();
+                for j in 0..p.input.len() {
+                    if j < fit.columns.len() {
+                        let v: u128 = if is_low(row, fit.columns[j] as usize) { low } else { high };
+                        if p.input[j] != v {
+                            same = false;
+                        }
+                    }
+                }
+                r.expect("a probe has the endpoints of its columns", same);
+                r.expect("the key of a probe is the key of its input", p.key == key(&p.input));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backward(d: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut axes: Vec<usize> = vec_new();
+    for j in 0..d {
+        put(&mut axes, d - 1 - j)?;
+    }
+    Ok(axes)
+}
+
+fn cached_columns(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Three coordinates after the last full group of the original.
+    let d: usize = 323;
+    let axes = backward(d)?;
+    let model = measured(d, 1000)?;
+    let seen = Visited::new(64)?;
+    let end: usize = 16384;
+    let offsets = [0usize, end - d, end - d + 1, end];
+    for k in 0..4usize {
+        let mut rng: u64 = SEED;
+        for _draw in 0..offsets[k] {
+            let _w: u128 = word(&mut rng);
+        }
+        let mut direct: u64 = rng;
+        let mut columns = made(d, 0u8)?;
+        for i in 0..axes.len() {
+            let w: u128 = word(&mut direct);
+            let j: usize = axes[i];
+            if j < columns.len() {
+                columns[j] = (2 + w % 30) as u8;
+            }
+        }
+        let mut fit = planned(&model, d)?;
+        whole_batch(&mut r, &mut fit, &model, &axes, &mut rng, &seen, 465, 535)?;
+        let mut same: bool = fit.columns.len() == columns.len();
+        for j in 0..columns.len() {
+            if j < fit.columns.len() && fit.columns[j] != columns[j] {
+                same = false;
+            }
+        }
+        r.expect("the columns are the direct draws", same);
+        r.expect("the stream is where direct draws leave it", rng == direct);
+    }
+    Ok(())
+}
+
+fn first_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let sizes = [
+        8usize,
+        323,
+        324,
+        323,
+        329,
+        335,
+        341,
+        323,
+        347,
+        353,
+        329,
+        8,
+        359,
+        365,
+        371,
+        377,
+        383,
+        389,
+        395,
+        323,
+        1024,
+        1025,
+        2048,
+        2049,
+        1025,
+        1024,
+    ];
+    for k in 0..26usize {
+        let n: usize = sizes[k];
+        for case in 0..5u32 {
+            let fixed: usize = if case == 3 { 1 } else { 0 };
+            let mut axes: Vec<usize> = vec_new();
+            for i in 0..n {
+                put(&mut axes, i +% fixed)?;
+            }
+            let mut expected = cloned(&axes)?;
+            let mut rng: u64 = SEED;
+            if case == 4 {
+                let _w: u128 = word(&mut rng);
+            }
+            let mut direct: u64 = rng;
+            let mut deferred_rng: u64 = rng;
+            swap_directly(&mut expected, &mut direct);
+            let made_up = Blocks::new(&mut axes, n, false);
+            if let Some(b) = made_up {
+                let mut blocks: Blocks = b;
+                blocks.begin(0, 3, &mut rng, n +% fixed)?;
+                r.expect("the first order is that of direct draws", equal(&blocks.axes, &expected));
+                r.expect("the stream goes on from there", rng == direct);
+            }
+            if fixed == 0 {
+                // A uniform box can defer loading the identity even if a duplicate corner
+                // advanced the stream before the first block.
+                let mut empty: Vec<usize> = vec_new();
+                let later = Blocks::new(&mut empty, n, true);
+                if let Some(b) = later {
+                    let mut blocks: Blocks = b;
+                    blocks.begin(0, 3, &mut deferred_rng, n)?;
+                    r.expect("a deferred list has the same order", equal(&blocks.axes, &expected));
+                    r.expect("a deferred list leaves the same stream", deferred_rng == direct);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The shuffle, written out once more.
+fn swap_directly(axes: &mut [usize], rng: &mut u64) {
+    let n: usize = axes.len();
+    if n == 0 {
+        return;
+    }
+    for step in 1..n
+        invariant axes.len() == n
+    {
+        let i: usize = n - step;
+        let w: u128 = word(&mut rng);
+        let k: usize = (w % ((i as u128) + 1)) as% usize;
+        if k < axes.len() {
+            let held: usize = axes[i];
+            axes[i] = axes[k];
+            axes[k] = held;
+        }
+    }
+}
+
+fn equal(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn signed_masks(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let d: usize = 323;
+    let axes = backward(d)?;
+    let packed: u128 = 0xffffffffffff;
+    let limits = [packed, packed + 1, WORD - 1];
+    for k in 0..3usize {
+        let max: u128 = limits[k];
+        let model = measured(d, max)?;
+        let mut fit = planned(&model, d)?;
+        // Force clipping at the upper endpoint so its top bit matters even when the span just
+        // exceeds the packed range.
+        fit.measured = Some(2);
+        let seen = Visited::new(64)?;
+        let mut rng: u64 = SEED;
+        let step: u128 = round(wide(max) * 0.035) as% u128;
+        whole_batch(&mut r, &mut fit, &model, &axes, &mut rng, &seen, max -% step, max)?;
+    }
+    Ok(())
+}
+
+fn short_steps(r: &mut Report)
+    uses io
+{
+    let limits = [
+        0u128,
+        1,
+        0x20000000000001,
+        HALF_WORD - 1,
+        HALF_WORD,
+        HALF_WORD + 1,
+        WORD - 1,
+        WORD,
+        u128::MAX,
+    ];
+    let amounts = [
+        0.49,
+        0.5,
+        1.5,
+        9223372036854774784.0,
+        9223372036854775808.0,
+        18446744073709551616.0,
+    ];
+    for a in 0..9usize {
+        for b in 0..9usize {
+            let max: u128 = limits[a];
+            let x: u128 = limits[b];
+            if x <= max {
+                let d = wide(max - x);
+                r.expect("a difference", delta(max, x) == d);
+                r.expect("the opposite difference", delta(x, max) == -d);
+                for k in 0..6usize {
+                    let rounded: u128 = round(amounts[k]) as% u128;
+                    let up: u128 = if max - x < rounded { max } else { x +% rounded };
+                    let down: u128 = if x < rounded { 0 } else { x - rounded };
+                    r.expect("a step up stops at the span", shifted(x, max, amounts[k]) == up);
+                    r.expect("a step down stops at 0", shifted(x, max, -amounts[k]) == down);
+                }
+            }
+        }
+    }
+}
+
+fn weighted_keys(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let max: u128 = 0xffffffffffff;
+    // At this span, twice the initial step times d^2 fits through d = 967. The smaller step in
+    // batch two fits at both dimensions.
+    for d in 967..969usize {
+        let mut axes: Vec<usize> = vec_new();
+        for j in 0..d {
+            put(&mut axes, j)?;
+        }
+        let model = measured(d, max)?;
+        let mut fit = planned(&model, d)?;
+        let seen = Visited::new(64)?;
+        let mut rng: u64 = SEED;
+        for batch in 0..2usize {
+            fit.batch = batch;
+            fit.rows = 0;
+            let radius = scales_at(fit.directions, batch, d).radius;
+            let step: u128 = round(wide(max) * radius) as% u128;
+            let mid: u128 = max / 2 + 1;
+            whole_batch(
+                &mut r,
+                &mut fit,
+                &model,
+                &axes,
+                &mut rng,
+                &seen,
+                mid -% step,
+                mid +% step,
+            )?;
+            r.expect("the endpoints share a word", fit.packed == (d == 967 || batch == 1));
+        }
+    }
+    Ok(())
+}
+
+fn conversions(r: &mut Report)
+    uses io
+{
+    let limits = [
+        0u128,
+        0x20000000000000,
+        HALF_WORD,
+        WORD,
+        0x80000000000000000000000000000000,
+        u128::MAX,
+    ];
+    let steps = [0u128, 1, 3, 1023, 1024, 1025];
+    for a in 0..6usize {
+        for b in 0..6usize {
+            let n: u128 = limits[a];
+            let d: u128 = steps[b];
+            let less: u128 = if n < d { 0 } else { n - d };
+            let more: u128 = if u128::MAX - n < d { u128::MAX } else { n + d };
+            r.expect("a conversion below a limit", magnitude(less) == wide(less));
+            r.expect("a conversion above a limit", magnitude(more) == wide(more));
+        }
+    }
+}
+
+fn grouped_keys(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let bound: u128 = 0xffffffffffff;
+    let sizes = [15usize, 16, 17, 1025, 2047, 2048, 2049];
+    for k in 0..7usize {
+        let d: usize = sizes[k];
+        let limits = [bound, bound + 1, u128::MAX];
+        for m in 0..3usize {
+            let max: u128 = limits[m];
+            let mut x = made(d, max)?;
+            r.expect("the key at the upper corner", step_key(&x, Some(max)) == key(&x));
+            for j in 0..d
+                invariant x.len() == d
+            {
+                x[j] = x[j] -% (j as u128) *% (j as u128);
+            }
+            r.expect("the key of distinct coordinates", step_key(&x, Some(max)) == key(&x));
+        }
+        let mut x = made(d, bound)?;
+        if x.len() > 0 {
+            let last: usize = x.len() - 1;
+            x[last] = u128::MAX;
+        }
+        r.expect("the key without a bound", step_key(&x, None) == key(&x));
+    }
+    Ok(())
+}
+
+pub fn unit(r: &mut Report, i: usize) -> Result<bool, Failure> {
+    if i >= UNITS {
+        return Ok(false);
+    }
+    if i == 0 {
+        one_word_conversions(&mut r);
+    }
+    if i == 1 {
+        cached_columns(&mut r)?;
+    }
+    if i == 2 {
+        first_order(&mut r)?;
+    }
+    if i == 3 {
+        signed_masks(&mut r)?;
+    }
+    if i == 4 {
+        short_steps(&mut r);
+    }
+    if i == 5 {
+        weighted_keys(&mut r)?;
+    }
+    if i == 6 {
+        conversions(&mut r);
+    }
+    if i == 7 {
+        grouped_keys(&mut r)?;
+    }
+    Ok(true)
+}

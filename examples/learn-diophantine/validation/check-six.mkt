@@ -1,0 +1,132 @@
+// Reader, root arithmetic and controls from ../pair-check/main.mkt.
+// Read "+," followed by six reduced rationals per line. Require all
+// fifteen products plus one to be squares and output their integer roots.
+fn byte() -> usize uses io {
+    match read_byte() { Some(b) => b as usize, None => 256usize }
+}
+
+fn number(end: usize, limit: usize) -> Option<BigInt> uses io {
+    let mut first = byte();
+    let neg = first == 45;
+    if neg { first = byte(); }
+    if first < 48 || first > 57 { return None; }
+    if first == 48 {
+        if neg || byte() != end { return None; }
+        return Some(0BigInt);
+    }
+    let mut x = (first-48) as BigInt;
+    let mut n = 1usize;
+    while n <= limit {
+        let b = byte();
+        if b == end { return Some(if neg { -x } else { x }); }
+        if b < 48 || b > 57 { return None; }
+        x = 10*x + ((b-48) as BigInt);
+        n += 1;
+    }
+    None
+}
+
+fn put(value: BigInt) uses io {
+    let mut x = value;
+    if x < 0 { print_str("-"); x = -x; }
+    let mut digits = [0u8;1050];
+    let mut n = 0usize;
+    while x > 0 {
+        digits[n] = (x%10) as u8;
+        x = x/10;
+        n += 1;
+    }
+    if n == 0 { print_str("0"); }
+    while n > 0 { n = n-1; print_uint(digits[n] as u64); }
+}
+
+fn reduced(n: BigInt, d: BigInt) -> bool {
+    if d <= 0 || n == 0 { return false; }
+    let mut a = if n < 0 { -n } else { n };
+    let mut b = d;
+    while b > 0 { let r = a%b; a = b; b = r; }
+    a == 1
+}
+
+// Append a bit to the root at each base-four digit. If the old root
+// is r, going from 2r to 2r+1 costs another 4r+1 in the radicand.
+fn floor_root(x: BigInt) -> BigInt {
+    if x < 0 { return -1; }
+    let mut shift = 0u32;
+    while (x >> shift) != 0 { shift += 2; }
+    let mut root = 0BigInt;
+    let mut rest = 0BigInt;
+    while shift > 0 {
+        shift = shift-2;
+        rest = 4*rest + ((x >> shift)%4);
+        let price = 4*root+1;
+        root *= 2;
+        if rest >= price { rest = rest-price; root += 1; }
+    }
+    root
+}
+
+fn check(x: BigInt, r: BigInt) -> Option<bool> {
+    if x < 0 { if r == -1 { return Some(false); } return None; }
+    if r < 0 || r*r > x || (r+1)*(r+1) <= x { return None; }
+    Some(r*r == x)
+}
+
+// Require successful exit and a final count. A valid prefix may have
+// already been written if a later pair or row fails.
+fn replay() -> Option<usize> uses io,alloc {
+    let mut count=0usize;
+    while true {
+        let b=byte();
+        if b==256 {break;}
+        if b!=43 || byte()!=44 {return None;}
+        let mut row:Vec<BigInt> = vec_new();
+        if !vec_try_reserve(&mut row,12) {return None;}
+        for i in 0usize..6 {
+            let n=number(47,512)?;
+            let end=if i==5 {10usize} else {44usize};
+            let d=number(end,512)?;
+            if !reduced(n,d) {return None;}
+            for j in 0usize..i {
+                if n*row[2*j+1]==d*row[2*j] {return None;}
+                let a=n*row[2*j];
+                let den=d*row[2*j+1];
+                let x=a*den+den*den;
+                let r=floor_root(x);
+                if check(x,r)!=Some(true) {return None;}
+                if i!=1 || j!=0 {print_str(",");}
+                put(r);
+            }
+            vec_push(&mut row,n); vec_push(&mut row,d);
+        }
+        println();
+        count+=1;
+    }
+    if count==0 {return None;}
+    Some(count)
+}
+fn main()->u8 uses io,alloc {
+    match replay() {
+        None=>{eprint_bytes(b"invalid six\n");1}
+        Some(c)=>{print_str("sixes=");print_uint(c as u64);println();0}
+    }
+}
+#[test]
+fn controls() {
+    assert reduced(-7,2) && !reduced(-14,4) && !reduced(0,1);
+    assert !reduced(1,0) && !reduced(1,-2);
+    assert check(-1,-1) == Some(false);
+    assert check(0,0) == Some(true);
+    assert check(9,2) == None && check(9,4) == None;
+    assert check(-1,0) == None && check(4,-1) == None;
+    for i in 1usize..129 {
+        let k = i as BigInt;
+        assert floor_root(k*k) == k;
+        assert floor_root(k*k-1) == k-1;
+        assert floor_root(k*k+1) == k;
+    }
+    let a = (1BigInt << 525u32)+3721;
+    assert floor_root(a*a-1) == a-1;
+    assert check(a*a,a) == Some(true);
+    assert check(a*a+1,a) == Some(false);
+}

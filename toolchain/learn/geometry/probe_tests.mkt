@@ -1,0 +1,237 @@
+// Exercise the default sampler through its public request/answer protocol.
+use forms::NONE;
+use std::binary64::from_u64;
+use std::binary64::add;
+use std::binary64::sub;
+use std::binary64::mul;
+use std::binary64::div;
+
+// An independent reference for a monotone step on all 256 bytes. Scan the
+// measured indices for each bracket from scratch. Only the interval crossing
+// the step can contribute variance. All scores are nonnegative binary64.
+fn request(x: &[u64], asked: &[usize], cut: usize) -> Option<usize> {
+    if asked.len() == 0 { return Some(0); }
+    if asked.len() == 1 { return Some(255); }
+    let coverage = div(from_u64(1), from_u64(200))?;
+    let mut next = NONE;
+    let mut best = 0u64;
+    for row in 1usize..255 {
+        let mut left = 0usize;
+        let mut right = 255usize;
+        for i in 2usize..asked.len() {
+            let k = asked[i];
+            if k <= row && left < k { left = k; }
+            if k >= row && right > k { right = k; }
+        }
+        if left == row { continue; }
+        let a = sub(x[row], x[left])?;
+        let b = sub(x[right], x[row])?;
+        let nearest = if a < b { a } else { b };
+        let distance = mul(nearest, nearest)?;
+        let mut score = distance;
+        if (asked.len()+1) % 8 != 0 {
+            let mut variance = 0u64;
+            if left < cut && right >= cut {
+                let width = sub(x[right], x[left])?;
+                let p = div(a, width)?;
+                let square = mul(p, p)?;
+                let value = sub(p, square)?;
+                variance = value;
+            }
+            let bonus = mul(coverage, distance)?;
+            let total = add(variance, bonus)?;
+            score = total;
+        }
+        if next == NONE || score > best { next = row; best = score; }
+    }
+    Some(next)
+}
+
+fn step_path(cut: usize, order: &mut [usize]) -> Option<()> {
+    let mut x = [0u64; 256];
+    for i in 0usize..256 {
+        let q = div(from_u64(i as u64), from_u64(255))?;
+        x[i] = q;
+    }
+    for i in 0usize..order.len() {
+        let next = request(&x, &order[0..i], cut)?;
+        order[i] = next;
+    }
+    Some(())
+}
+
+fn run_cut(cut: usize, spike: usize, expected: &[usize]) -> Option<()> uses alloc {
+    let mut x = [0u64; 256];
+    for i in 0usize..256 { x[i] = views::ordered(i as i64); }
+    let mut s = views::start(&x, 1, expected.len())?;
+    for slot in 0usize..expected.len() {
+        let row = s.next;
+        assert row == expected[slot] && s.order.len() == slot;
+        let answer = if row >= cut || row == spike { 1u64 } else { 0u64 };
+        views::tell(&mut s, answer);
+        assert s.order[slot] == row && s.outputs[slot] == answer;
+    }
+    assert s.next == NONE && s.order.len() == expected.len();
+    Some(())
+}
+
+#[test]
+fn step_teachers_only_reveal_the_requested_prefix() uses alloc {
+    let mut left = [0usize; 16];
+    let mut right = [0usize; 16];
+    assert step_path(60, &mut left) == Some(());
+    assert step_path(200, &mut right) == Some(());
+    for i in 0usize..3 { assert left[i] == right[i]; }
+    assert left[3] < left[2] && right[3] > right[2];
+    assert run_cut(60, NONE, &left) == Some(());
+    assert run_cut(200, NONE, &right) == Some(());
+    assert run_cut(60, NONE, &left[0..7]) == Some(());
+    assert run_cut(60, NONE, &left) == Some(());
+
+    let mut constant = [0usize; 16];
+    assert step_path(256, &mut constant) == Some(());
+    let mut visited = [false; 256];
+    for i in 0usize..constant.len() { visited[constant[i]] = true; }
+    let mut spike = 0usize;
+    while visited[spike] { spike += 1; }
+    assert run_cut(256, NONE, &constant) == Some(());
+    assert run_cut(256, spike, &constant) == Some(());
+}
+
+// Include one constant feature and one constant output. Only the second
+// axis carries information about the changing output.
+fn grid() -> Option<()> uses alloc {
+    let mut x = [0u64; 768];
+    for i in 0usize..256 {
+        x[3*i] = (i/16) as u64;
+        x[3*i+1] = (i%16) as u64;
+        x[3*i+2] = 3;
+    }
+    let mut s = views::start(&x, 3, 32)?;
+    let mut visited = [false; 256];
+    for i in 0usize..32 {
+        let row = s.next;
+        assert row < 256 && !visited[row];
+        visited[row] = true;
+        let y = [views::ordered(-7), views::ordered((row%16) as i64)];
+        assert views::observe(&mut s, row, &y);
+        assert s.order[i] == row && s.outputs[2*i] == y[0] && s.outputs[2*i+1] == y[1];
+    }
+    assert s.next == NONE && views::count(&s) == 4;
+    let kinds = [views::NEAREST, views::DIRECTION, 0usize, 1];
+    let mut sum = 0u64;
+    for i in 0usize..4 {
+        assert views::kind(&s, i) == kinds[i];
+        let total = add(sum, views::weight(&s, i))?;
+        sum = total;
+    }
+    assert real::lt(views::weight(&s, 2), views::weight(&s, 3));
+    let tolerance = div(from_u64(1), from_u64(1000000000000))?;
+    let delta = sub(sum, from_u64(1))?;
+    assert real::abs(delta) < tolerance;
+    Some(())
+}
+
+fn signed_projection() -> Option<()> uses alloc {
+    let x = [0u64,0, 0,1, 1,0, 1,1];
+    let mut s = views::start(&x, 2, 4)?;
+    for slot in 0usize..4 {
+        let at = s.next*2;
+        views::tell(&mut s, views::ordered((x[at] as i64) - (x[at+1] as i64)));
+    }
+    // Scaling x-y to [0,1] gives covariance sums +1/2 and -1/2.
+    assert views::kind(&s, 1) == views::DIRECTION;
+    let half = div(from_u64(1), from_u64(2))?;
+    assert views::coefficient(&s, 0) == half;
+    assert views::coefficient(&s, 1) == real::neg(half);
+    Some(())
+}
+
+fn duplicates() -> Option<()> uses alloc {
+    let x = [3u64; 16];
+    let mut s = views::start(&x, 2, 8)?;
+    for i in 0usize..8 {
+        assert s.next == i;
+        views::tell(&mut s, i as u64);
+        assert s.order[i] == i && s.outputs[i] == i as u64;
+    }
+    assert s.next == NONE && views::count(&s) == 1;
+    assert views::kind(&s, 0) == views::NEAREST && views::weight(&s, 0) == from_u64(1);
+    Some(())
+}
+
+#[test]
+fn every_output_shares_the_grid_measurements() uses alloc {
+    assert grid() == Some(());
+}
+
+#[test]
+fn an_oblique_direction_keeps_its_sign() uses alloc {
+    assert signed_projection() == Some(());
+}
+
+#[test]
+fn coincident_rows_are_distinct_requests() uses alloc {
+    assert duplicates() == Some(());
+}
+
+// Replay a short fallible teacher. A width of NONE means the teacher
+// stopped without providing a label. Keep the calls apart from the
+// sampler's accepted rows so an extra request or partial answer is visible.
+fn measure(s: &mut views::State, widths: &[usize], failure: &[u8],
+           calls: &mut Vec<usize>) -> Option<Vec<u8>> uses alloc {
+    while s.next != NONE {
+        let row = s.next;
+        let width = widths[calls.len()];
+        assert vec_try_reserve(&mut calls, 1);
+        vec_push(&mut calls, row);
+        if width == NONE { return std::bytes::copy(&failure); }
+        let y = [row as u64, 0u64];
+        if !views::observe(&mut s, row, &y[0..width]) {
+            let mut error = std::bytes::copy(b"expected consistent 1..=8 outputs at pool row ")?;
+            assert std::bytes::append_decimal(&mut error, row as u64);
+            return Some(error);
+        }
+    }
+    let empty: Vec<u8> = vec_new();
+    Some(empty)
+}
+
+fn interrupted() -> Option<()> uses alloc {
+    let x = [views::ordered(-1), views::ordered(0), views::ordered(1)];
+    for slot in 0usize..3 {
+        let mut s = views::start(&x, 1, 3)?;
+        let mut widths = [1usize; 3];
+        widths[slot] = NONE;
+        let mut calls: Vec<usize> = vec_new();
+        let error = measure(&mut s, &widths, b"stop", &mut calls)?;
+        assert std::bytes::equal(&error, b"stop");
+        assert calls.len() == slot+1 && s.next == calls[slot];
+        assert s.order.len() == slot && s.outputs.len() == slot;
+        for i in 0usize..slot {
+            assert s.order[i] == calls[i] && s.outputs[i] == calls[i] as u64;
+        }
+        // A new sampler given the measured prefix requests exactly the
+        // failed row. No substitute label has entered the acquisition.
+        let resumed = views::resume(&x, 1, 3, &s.order, &s.outputs);
+        assert resumed.next == s.next;
+    }
+    let mut changed = views::start(&x, 1, 3)?;
+    let mut calls: Vec<usize> = vec_new();
+    let replies = [1usize,2,1];
+    let error = measure(&mut changed, &replies, b"stop", &mut calls)?;
+    assert std::bytes::equal(&error, b"expected consistent 1..=8 outputs at pool row 2");
+    assert calls.len() == 2 && calls[0] == 0 && calls[1] == 2;
+    assert changed.order.len() == 1 && changed.outputs.len() == 1 && changed.next == 2;
+    let mut retry: Vec<usize> = vec_new();
+    let valid = [1usize, 1];
+    let done = measure(&mut changed, &valid, b"stop", &mut retry)?;
+    assert done.len() == 0 && retry.len() == 2 && retry[0] == 2 && retry[1] == 1;
+    assert changed.next == NONE && changed.order.len() == 3 && changed.outputs.len() == 3;
+    Some(())
+}
+
+#[test]
+fn stop_before_a_failed_or_inconsistent_measurement() uses alloc {
+    assert interrupted() == Some(());
+}

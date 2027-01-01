@@ -1,0 +1,475 @@
+use ml_aft_path::{Path, climb, inverse_root};
+use ml_aft_table::{Kept, Known, Problem, choose, problem, same};
+use ml_matrix::{is_valid, zeros};
+use ml_real::NAN;
+use ml_vec::{copied, filled, push};
+
+fn plus(a: usize, b: usize) -> usize {
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+/// `out[at[i]] = x[i]`.
+fn spread(x: &[f64], at: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..at.len() {
+        if i < x.len() && at[i] < out.len() {
+            out[at[i]] = x[i];
+        }
+    }
+}
+
+fn extended(m: &Matrix, row: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let one = ml_matrix::from_vec(copied(&row)?, 1, m.cols)?;
+    ml_matrix_parts::stack(&m, &one)
+}
+
+fn picked(o: &[Observation], still: &[usize]) -> Result<Vec<Observation>, Error>
+    uses alloc
+{
+    let mut out: Vec<Observation> = vec_new();
+    for k in 0..still.len() {
+        if still[k] < o.len() {
+            push(&mut out, o[still[k]])?;
+        }
+    }
+    Ok(out)
+}
+
+/// What the rounds have found.
+struct Progress {
+    left: Vec<Observation>,
+    directions: Matrix,
+    iterations: usize,
+    halvings: usize,
+}
+
+/// The estimates of the last round.
+struct Last {
+    b: Vec<f64>,
+    scale: f64,
+    /// The rows for the coefficients and then for the logarithm of the scale.
+    root: Matrix,
+    likelihood: f64,
+    converged: bool,
+}
+
+/// Rows of the root in the coordinates `(c, a)` turned into those of `b = c / a` and `ln(1 / a)`.
+fn turn(g: &[f64], q: usize, c: &[f64], a: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if q == 0 {
+        return;
+    }
+    let k = q - 1;
+    let from = k *% q;
+    for j in 0..q
+        invariant out.len() == old(out).len()
+    {
+        for i in 0..q
+            invariant out.len() == old(out).len()
+        {
+            let cell = j *% q +% i;
+            let base = from +% i;
+            if cell < out.len() && cell < g.len() && base < g.len() {
+                let last = g[base] / a;
+                out[cell] = if j < k && j < c.len() {
+                    (g[cell] - c[j] * last) / a
+                } else {
+                    0.0 - last
+                };
+            }
+        }
+    }
+}
+
+fn last_of(p: &Problem, x: &Path) -> Result<Last, Error>
+    uses alloc
+{
+    let g = inverse_root(&p, &x.point)?;
+    let q = x.point.c.len();
+    if !p.scaled {
+        let line = zeros(1, q)?;
+        return Ok(
+            Last {
+                b: copied(&x.point.c)?,
+                scale: 1.0,
+                root: ml_matrix_parts::stack(&g, &line)?,
+                likelihood: x.point.likelihood,
+                converged: x.converged,
+            },
+        );
+    }
+    let a = if q > 0 { x.point.c[q - 1] } else { NAN };
+    let mut out = zeros(q, q)?;
+    turn(&g.data, q, &x.point.c, a, &mut out.data);
+    let mut b: Vec<f64> = vec_new();
+    for j in 0..q {
+        if j + 1 < q {
+            push(&mut b, x.point.c[j] / a)?;
+        }
+    }
+    Ok(
+        Last {
+            b: b,
+            scale: 1.0 / a,
+            root: out,
+            likelihood: x.point.likelihood,
+            converged: x.converged,
+        },
+    )
+}
+
+fn nothing_left() -> Result<Last, Error>
+    uses alloc
+{
+    Ok(Last { b: vec_new(), scale: NAN, root: zeros(1, 1)?, likelihood: 0.0, converged: true })
+}
+
+/// A square matrix with the same product with its transpose as the first `k` rows of `r`.
+fn square_root(r: &Matrix, k: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    if k == 0 {
+        return zeros(0, 0);
+    }
+    let part = ml_matrix_parts::block(&r, 0, 0, k, r.cols)?;
+    if !ml_vector::all_finite(&part.data) {
+        return ml_matrix::constant(k, k, NAN);
+    }
+    let t = ml_matrix::transposed(&part)?;
+    let f = ml_qr::factor(&t)?;
+    let up = ml_qr::upper(&f)?;
+    ml_matrix::transposed(&up)
+}
+
+fn finished(whole: &Kept, own: &Kept, x: &Last, g: &Progress) -> Result<Summit, Error>
+    uses alloc
+{
+    let k = x.b.len();
+    Ok(
+        Summit {
+            limit: Limit {
+                whole_kept: copied(&whole.kept)?,
+                whole_aliased: copied(&whole.aliased)?,
+                whole_aliases: ml_matrix::copied(&whole.aliases)?,
+                kept: copied(&own.kept)?,
+                aliased: copied(&own.aliased)?,
+                aliases: ml_matrix::copied(&own.aliases)?,
+                b: copied(&x.b)?,
+                root: square_root(&x.root, k)?,
+                u: vec_new(),
+                leverage: vec_new(),
+                directions: ml_matrix::copied(&g.directions)?,
+                deviance: -2.0 * x.likelihood,
+                iterations: g.iterations,
+                halvings: g.halvings,
+                converged: x.converged,
+                centred: false,
+                remaining: g.left.len(),
+            },
+            scale: x.scale,
+            root: ml_matrix::copied(&x.root)?,
+        },
+    )
+}
+
+/// A single coefficient may already shift every one-sided observation
+/// strictly towards probability one. In that case the limiting likelihood
+/// is attained at every fixed positive scale, even if a step moving the
+/// scale as well would also improve it.
+fn towards_all(design: &Matrix, o: &[Observation], j: usize) -> f64 {
+    let mut sign = 0.0;
+    for i in 0..o.len() {
+        let x = match ml_matrix::get(&design, o[i].row, j) {
+            Some(v) => v,
+            None => {
+                return 0.0;
+            }
+        };
+        let move_by = match o[i].known {
+            Known::After => x,
+            Known::Before => 0.0 - x,
+            _ => 0.0,
+        };
+        if !(move_by > 0.0 || move_by < 0.0) || sign * move_by < 0.0 {
+            return 0.0;
+        }
+        sign = if move_by > 0.0 { 1.0 } else { -1.0 };
+    }
+    sign
+}
+
+/// With a bias column, any predictor whose two groups have disjoint
+/// ranges strictly separates before and after observations. Find a cut
+/// between the groups, then verify both margins in the units used by place.
+fn constant(design: &Matrix, o: &[Observation], k: usize) -> f64 {
+    let mut value = 0.0;
+    for i in 0..o.len() {
+        let x = match ml_matrix::get(&design, o[i].row, k) {
+            Some(v) => v,
+            None => {
+                return 0.0;
+            }
+        };
+        if i > 0 && x != value {
+            return 0.0;
+        }
+        value = x;
+    }
+    value
+}
+
+fn split_at(design: &Matrix, o: &[Observation], j: usize, bias: f64, sign: f64) -> Option<f64> {
+    let mut lo = 0.0;
+    let mut hi = 0.0;
+    let mut after = false;
+    let mut before = false;
+    for i in 0..o.len() {
+        let x = match ml_matrix::get(&design, o[i].row, j) {
+            Some(v) => v * sign,
+            None => {
+                return None;
+            }
+        };
+        match o[i].known {
+            Known::After => {
+                if !after || x < hi {
+                    hi = x;
+                }
+                after = true;
+            }
+            Known::Before => {
+                if !before || x > lo {
+                    lo = x;
+                }
+                before = true;
+            }
+            _ => {
+                return None;
+            }
+        }
+    }
+    if !after || !before || lo >= hi {
+        return None;
+    }
+    let a = -0.5 * (lo + hi) / bias;
+    let cut = 0.0 - a * bias;
+    let eps = 9.313225746154785e-10;
+    if cut - lo > eps * (f64_abs(cut) + f64_abs(lo))
+        && hi - cut > eps * (f64_abs(cut) + f64_abs(hi)) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn split_direction(design: &Matrix, o: &[Observation], kept: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    for i in 0..o.len() {
+        match o[i].known {
+            Known::After => {}
+            Known::Before => {}
+            _ => {
+                return Ok(vec_new());
+            }
+        }
+    }
+    for a in 0..kept.len() {
+        let k = kept[a];
+        let bias = constant(&design, &o, k);
+        if bias != 0.0 {
+            for b in 0..kept.len() {
+                let j = kept[b];
+                for q in 0..2u32 {
+                    let sign = if q == 0 { 1.0 } else { -1.0 };
+                    match split_at(&design, &o, j, bias, sign) {
+                        Some(w) => {
+                            let mut d = filled(design.cols, 0.0)?;
+                            if k < d.len() && j < d.len() && k != j {
+                                d[k] = w;
+                                d[j] = sign;
+                                return Ok(d);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            break;
+        }
+    }
+    Ok(vec_new())
+}
+
+/// A scale step can increase all the probabilities even when the coefficients
+/// alone can do so at every fixed positive scale. Look for a strict direction
+/// before rejecting the scale. Each update adds a signed, normalized row.
+/// Only a complete pass without an update certifies a direction. Stop without
+/// drawing a conclusion if the search is exhausted.
+fn strict_direction(design: &Matrix, o: &[Observation], kept: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut d = filled(design.cols, 0.0)?;
+    // Use the same relative margin as ml_model_basis::place.
+    let gap = 9.313225746154785e-10;
+    for _round in 0..256u32 {
+        let mut changed = false;
+        for i in 0..o.len() {
+            let sign = match o[i].known {
+                Known::After => 1.0,
+                Known::Before => -1.0,
+                _ => {
+                    return Ok(vec_new());
+                }
+            };
+            let mut dot = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+            let mut size = 0.0;
+            let mut norm = 0.0;
+            for a in 0..kept.len() {
+                let j = kept[a];
+                if j >= d.len() {
+                    return Err(Error::Shape);
+                }
+                let x = match ml_matrix::get(&design, o[i].row, j) {
+                    Some(z) => z,
+                    None => {
+                        return Err(Error::Shape);
+                    }
+                };
+                if f64_abs(x) > norm {
+                    norm = f64_abs(x);
+                }
+                ml_sum::accumulate_product(&mut dot, x, d[j]);
+                size = size + f64_abs(x * d[j]);
+            }
+            if !(norm > 0.0 && ml_real::is_finite(norm)) {
+                return Ok(vec_new());
+            }
+            if !(sign * ml_sum::total(dot) > gap * size) {
+                changed = true;
+                for a in 0..kept.len() {
+                    let j = kept[a];
+                    if j >= d.len() {
+                        return Err(Error::Shape);
+                    }
+                    let x = match ml_matrix::get(&design, o[i].row, j) {
+                        Some(z) => z,
+                        None => {
+                            return Err(Error::Shape);
+                        }
+                    };
+                    d[j] = d[j] + sign * (x / norm);
+                }
+            }
+        }
+        if !changed {
+            return Ok(d);
+        }
+    }
+    Ok(vec_new())
+}
+
+fn complete(whole: &Kept, g: &Progress, p: usize) -> Result<Summit, Error>
+    uses alloc
+{
+    let none = Kept { kept: vec_new(), aliased: ml_vec::identity(p)?, aliases: zeros(p, 0)? };
+    let x = nothing_left()?;
+    finished(&whole, &none, &x, &g)
+}
+
+/// Both the scale column and a step in it can be rejected before a
+/// coefficient direction has been examined. A strict direction is enough
+/// to establish complete separation in either case.
+fn scale_refusal(
+    design: &Matrix,
+    whole: &Kept,
+    own: &Kept,
+    g: &mut Progress,
+    error: Error,
+) -> Result<Summit, Error>
+    uses alloc
+{
+    if error == Error::Domain {
+        let d = strict_direction(&design, &g.left, &own.kept)?;
+        if d.len() > 0 {
+            let m = extended(&g.directions, &d)?;
+            g.directions = m;
+            g.left = vec_new();
+            return complete(&whole, &g, design.cols);
+        }
+    }
+    Err(error)
+}
+
+pub fn maximize(design: &Matrix, o: &[Observation], s: Search) -> Result<Summit, Error> {
+    if !is_valid(&design) {
+        return Err(Error::Shape);
+    }
+    let p = design.cols;
+    let whole = choose(&design, &o, s.dependence)?;
+    let mut g = Progress { left: same(&o)?, directions: zeros(0, p)?, iterations: 0, halvings: 0 };
+    for i in 0..whole.kept.len() {
+        if i >= whole.kept.len() {
+            return Err(Error::Shape);
+        }
+        let j = whole.kept[i];
+        let sign = towards_all(&design, &o, j);
+        if j < p && sign != 0.0 {
+            let mut direction = filled(p, 0.0)?;
+            if j < direction.len() {
+                direction[j] = sign;
+            }
+            let m = extended(&g.directions, &direction)?;
+            g.directions = m;
+            g.left = vec_new();
+            break;
+        }
+    }
+    if g.left.len() > 0 {
+        let d = split_direction(&design, &o, &whole.kept)?;
+        if d.len() > 0 {
+            let m = extended(&g.directions, &d)?;
+            g.directions = m;
+            g.left = vec_new();
+        }
+    }
+    // Each direction takes at least one from the rank of what is left.
+    for _round in 0..p +% 1 {
+        let own = choose(&design, &g.left, s.dependence)?;
+        if g.left.len() == 0 {
+            return complete(&whole, &g, p);
+        }
+        let t = match problem(s.life, &design, &own.kept, &g.left, s.dependence) {
+            Ok(v) => v,
+            Err(e) => {
+                return scale_refusal(&design, &whole, &own, &mut g, e);
+            }
+        };
+        let x = match climb(&t, s.tolerance, s.limit) {
+            Ok(v) => v,
+            Err(e) => {
+                return scale_refusal(&design, &whole, &own, &mut g, e);
+            }
+        };
+        g.iterations = plus(g.iterations, x.iterations);
+        g.halvings = plus(g.halvings, x.halvings);
+        if x.direction.len() == 0 {
+            let last = last_of(&t, &x)?;
+            return finished(&whole, &own, &last, &g);
+        }
+        let mut d = filled(p, 0.0)?;
+        spread(&x.direction, &own.kept, &mut d);
+        let wider = extended(&g.directions, &d)?;
+        g.directions = wider;
+        let left = picked(&g.left, &x.still)?;
+        if left.len() >= g.left.len() {
+            return Err(Error::Shape);
+        }
+        g.left = left;
+    }
+    Err(Error::Shape)
+}

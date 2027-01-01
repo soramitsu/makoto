@@ -1,0 +1,746 @@
+// The definitions of a program: one Lean declaration for each struct, enum
+// and spec function, in an order in which every reference is backward.
+use core_ids::BINDER_TY;
+use core_ids::CLAUSE_PROP;
+use core_ids::ENUMDEF_SPAN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::LOCALDECL_TY;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_PRED;
+use core_ids::SPECCALL_0;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_SPAN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_ENUM;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MUTEX;
+use core_ids::TY_REFINED;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_linked::Linked;
+use ob_render::FUEL;
+use ob_render::Links;
+use ob_render::WF;
+use ob_render::carrier_of;
+use ob_render::child_wf;
+use ob_render::default_term;
+use ob_render::expand;
+use ob_render::expanded;
+use ob_render::has_payloads;
+use ob_render::is_link;
+use ob_render::links_of;
+use ob_render::new_env;
+use ob_render::payload_types;
+use ob_render::spec_fn_term;
+use ob_render::wf;
+use ob_spec::components;
+use ob_spec::definition;
+use ob_term::DEPTH;
+use ob_term::Printer;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::close;
+use ob_term::conj;
+use ob_term::copy;
+use ob_term::open_put;
+use ob_term::printed;
+use ob_term::printer;
+use ob_term::push;
+use ob_term::put;
+use ob_term::put_atomic;
+use ob_term::put_carrier;
+use ob_term::put_term;
+use ob_term::type_arg;
+use ob_term::var;
+use ob_world::Pair;
+use ob_world::World;
+use ob_world::enum_def;
+use ob_world::fail;
+use ob_world::field_name;
+use ob_world::name_text;
+use ob_world::numbered_binder;
+use ob_world::refine_def;
+use ob_world::shape;
+use ob_world::spec_fn;
+use ob_world::struct_def;
+use ob_world::type_names;
+use ob_world::variant_name;
+
+// Print one term. A name without a binder is an internal error.
+fn finish(w: &mut World, p: &Printer, span: u64) -> Option<Vec<u8>> uses alloc {
+    if !printed(&p) {
+        fail(&mut w,b"U0005",span,b"a generated term could not be printed");
+        return None;
+    }
+    let out = copy(&p.out);
+    Some(out)
+}
+
+fn put_id(p: &mut Printer, w: &World, id: u64) uses alloc {
+    let text = name_text(&w,id);
+    put(&mut p,&text);
+}
+fn put_n(p: &mut Printer, n: u64) uses alloc { cat_number(&mut p.out,n); }
+
+// Dependencies are rows of indices: row i is flat[starts[i]..starts[i + 1]].
+pub struct Rows { pub starts: Vec<usize>, pub flat: Vec<u64> }
+
+pub fn new_rows() -> Rows uses alloc {
+    let mut starts: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut starts,1);
+    assert ok;
+    vec_push(&mut starts,0usize);
+    let mut r = Rows { starts: starts, flat: vec_new() };
+    r
+}
+pub fn close_row(r: &mut Rows) uses alloc {
+    let end = r.flat.len();
+    let ok = vec_try_reserve(&mut r.starts,1);
+    assert ok;
+    vec_push(&mut r.starts,end);
+}
+pub fn row_has(r: &Rows, i: usize, x: u64) -> bool {
+    for k in r.starts[i]..r.starts[i+1] { if r.flat[k] == x { return true; } }
+    false
+}
+fn add_open(r: &mut Rows, x: u64) uses alloc {
+    let start = r.starts[r.starts.len()-1];
+    for k in start..r.flat.len() { if r.flat[k] == x { return; } }
+    push(&mut r.flat,x);
+}
+
+fn type_deps(w: &mut World, ty: u64, out: &mut Rows, span: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let k = tag(&w.p,ty);
+    let v = payload(&w.p,ty);
+    if k == TY_STRUCT || k == TY_ENUM { add_open(&mut out,v); return Some(()); }
+    if k == TY_REFINED {
+        let r = refine_def(&mut w,v,span)?;
+        let inner = get(&w.p,r,REFINEDEF_BASE);
+        return type_deps(&mut w,inner,&mut out,span,fuel-1);
+    }
+    if k == TY_MATHMAP {
+        let kt = get(&w.p,v,MAPTY_0);
+        let vt = get(&w.p,v,MAPTY_1);
+        type_deps(&mut w,kt,&mut out,span,fuel-1)?;
+        return type_deps(&mut w,vt,&mut out,span,fuel-1);
+    }
+    if k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK { return Some(()); }
+    let inner = core_types::ty_child(&w.p,ty);
+    if inner == 0 { return Some(()); }
+    type_deps(&mut w,inner,&mut out,span,fuel-1)
+}
+
+// The smallest index whose dependencies are all placed comes next.
+pub fn ready_order(w: &mut World, rows: &Rows, what: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let n = rows.starts.len()-1;
+    let mut order: Vec<u64> = vec_new();
+    let mut placed: Vec<bool> = vec_new();
+    let mut pending: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut placed,n) && vec_try_reserve(&mut pending,n);
+    assert ok;
+    // The users of index d are users[from[d]..from[d + 1]], in ascending order.
+    let mut from: Vec<usize> = vec_new();
+    let mut users: Vec<usize> = vec_new();
+    let more = vec_try_reserve(&mut from,n+2) && vec_try_reserve(&mut users,rows.flat.len());
+    assert more;
+    for i in 0usize..n { vec_push(&mut placed,false); vec_push(&mut pending,0usize); }
+    for i in 0usize..n+2 { vec_push(&mut from,0usize); }
+    for i in 0usize..n {
+        for k in rows.starts[i]..rows.starts[i+1] {
+            let d = rows.flat[k];
+            if d == i as u64 { continue; }
+            if d >= n as u64 {
+                let mut m: Vec<u8> = vec_new();
+                cat(&mut m,b"the ");
+                cat(&mut m,&what);
+                cat(&mut m,b" reference a missing declaration");
+                fail(&mut w,b"U0004",0,&m);
+                return None;
+            }
+            from[(d as usize)+2] += 1;
+            pending[i] += 1;
+        }
+    }
+    for d in 2usize..n+2 { from[d] += from[d-1]; }
+    for i in 0usize..from[n+1] { vec_push(&mut users,0usize); }
+    for i in 0usize..n {
+        for k in rows.starts[i]..rows.starts[i+1] {
+            let d = rows.flat[k] as usize;
+            if d == i { continue; }
+            users[from[d+1]] = i;
+            from[d+1] += 1;
+        }
+    }
+    // Every index below `low` is placed or waits for a larger one.
+    let mut low = 0usize;
+    while order.len() < n {
+        while low < n && (placed[low] || pending[low] > 0) { low += 1; }
+        if low == n {
+            let mut m: Vec<u8> = vec_new();
+            cat(&mut m,b"the ");
+            cat(&mut m,&what);
+            cat(&mut m,b" have no dependency-ready order (a cycle)");
+            fail(&mut w,b"U0004",0,&m);
+            return None;
+        }
+        let i = low;
+        placed[i] = true;
+        push(&mut order,i as u64);
+        for k in from[i]..from[i+1] {
+            let u = users[k];
+            pending[u] -= 1;
+            if pending[u] == 0 && u < low { low = u; }
+        }
+    }
+    Some(order)
+}
+
+// Dependencies of spec functions, through types and predicates as well.
+struct Reach { seen: Vec<bool>, pending: Vec<u64> }
+
+// The parts of a map are visited from left to right. A dependency that is
+// left out would put a definition before the ones that it needs, so nothing
+// bounds the nesting.
+fn reach_type(p: &Image, r: &mut Reach, ty: u64) uses alloc {
+    let mut open: Vec<u64> = vec_new();
+    let mut waiting = 0usize;
+    let mut at = ty;
+    while at != 0 {
+        let k = tag(&p,at);
+        let v = payload(&p,at);
+        let mut next = 0u64;
+        if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED {
+            if v < r.seen.len() as u64 && !r.seen[v as usize] {
+                r.seen[v as usize] = true;
+                push(&mut r.pending,v);
+            }
+        } else if k == TY_MATHMAP {
+            let second = get(&p,v,MAPTY_1);
+            if waiting == open.len() { push(&mut open,second); } else { open[waiting] = second; }
+            waiting += 1;
+            next = get(&p,v,MAPTY_0);
+        } else if k != TY_MUTEX && k != TY_ATOMIC && k != TY_TASK { next = core_types::ty_child(&p,at); }
+        if next == 0 && waiting > 0 { waiting -= 1; next = open[waiting]; }
+        at = next;
+    }
+}
+
+// `own` is the function whose direct calls are recursion, plus one.
+fn reach_expression(p: &Image, r: &mut Reach, e: u64, own: u64, out: &mut Rows) uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    core_types::spec_nodes(&p,e,&mut nodes);
+    let mut binders: Vec<u64> = vec_new();
+    core_types::spec_binders(&p,e,&mut binders);
+    for i in 0usize..nodes.len() {
+        reach_type(&p,&mut r,get(&p,nodes[i],SPEC_TY));
+        let node = get(&p,nodes[i],SPEC_KIND);
+        if tag(&p,node) == SPECKIND_CALL {
+            let f = get(&p,payload(&p,node),SPECCALL_0);
+            if f+1 != own { add_open(&mut out,f); }
+        }
+    }
+    for i in 0usize..binders.len() { reach_type(&p,&mut r,get(&p,binders[i],BINDER_TY)); }
+}
+
+pub fn spec_rows(w: &World) -> Rows uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    let types = core_types::type_count(&w.p);
+    let mut out = new_rows();
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let mut r = Reach { seen: vec_new(), pending: vec_new() };
+        let ok = vec_try_reserve(&mut r.seen,types);
+        assert ok;
+        for k in 0usize..types { vec_push(&mut r.seen,false); }
+        let params = get(&w.p,f,SPECFN_PARAMS);
+        let locals = get(&w.p,f,SPECFN_LOCALS);
+        for k in 0usize..len(&w.p,params) {
+            let d = item(&w.p,params,k);
+            if d < len(&w.p,locals) as u64 { reach_type(&w.p,&mut r,get(&w.p,item(&w.p,locals,d as usize),LOCALDECL_TY)); }
+        }
+        reach_type(&w.p,&mut r,get(&w.p,f,SPECFN_RET));
+        let needs = get(&w.p,f,SPECFN_REQUIRES);
+        for k in 0usize..len(&w.p,needs) { reach_expression(&w.p,&mut r,get(&w.p,item(&w.p,needs,k),CLAUSE_PROP),0,&mut out); }
+        let steps = get(&w.p,f,SPECFN_DECREASES);
+        for k in 0usize..len(&w.p,steps) { reach_expression(&w.p,&mut r,item(&w.p,steps,k),0,&mut out); }
+        let mut own = 0u64;
+        if get(&w.p,f,SPECFN_RECURSIVE) == 1 && len(&w.p,steps) > 0 { own = (i as u64)+1; }
+        reach_expression(&w.p,&mut r,get(&w.p,f,SPECFN_BODY),own,&mut out);
+        while r.pending.len() > 0 {
+            let last = r.pending.len()-1;
+            let id = vec_remove(&mut r.pending,last);
+            let def = core_types::type_def(&w.p,id);
+            let body = payload(&w.p,def);
+            if tag(&w.p,def) == TYPEDEF_REFINE {
+                reach_type(&w.p,&mut r,get(&w.p,body,REFINEDEF_BASE));
+                reach_expression(&w.p,&mut r,get(&w.p,body,REFINEDEF_PRED),0,&mut out);
+            } else if tag(&w.p,def) == TYPEDEF_STRUCT {
+                let fields = get(&w.p,body,STRUCTDEF_FIELDS);
+                for k in 0usize..len(&w.p,fields) { reach_type(&w.p,&mut r,get(&w.p,item(&w.p,fields,k),FIELDDEF_TY)); }
+            } else {
+                for v in 0usize..len(&w.p,get(&w.p,body,ENUMDEF_VARIANTS)) {
+                    let parts = core_types::payload_list(&w.p,body,v as u64);
+                    for k in 0usize..len(&w.p,parts) { reach_type(&w.p,&mut r,item(&w.p,parts,k)); }
+                }
+            }
+        }
+        close_row(&mut out);
+    }
+    out
+}
+
+pub fn spec_order(w: &mut World) -> Option<Vec<u64>> uses alloc {
+    let rows = spec_rows(&w);
+    let n = rows.starts.len()-1;
+    for i in 0usize..n {
+        let mut bad = row_has(&rows,i,i as u64);
+        for k in rows.starts[i]..rows.starts[i+1] { if rows.flat[k] >= n as u64 { bad = true; } }
+        if bad {
+            let f = item(&w.p,get(&w.p,w.p.root,PROGRAM_SPEC_FNS),i);
+            let mut m: Vec<u8> = vec_new();
+            cat(&mut m,b"invalid spec function dependency of `");
+            core_types::put_name(&w.p,get(&w.p,f,SPECFN_NAME),&mut m);
+            cat(&mut m,b"`: a cycle or missing declaration");
+            let span = get(&w.p,f,SPECFN_SPAN);
+            fail(&mut w,b"U0004",span,&m);
+            return None;
+        }
+    }
+    let out = ready_order(&mut w,&rows,b"spec functions")?;
+    Some(out)
+}
+
+// `<prefix>MakotoPkg.m_<module>.T_<name>` is a common beginning.
+fn put_full(p: &mut Printer, w: &World, names: Pair) uses alloc {
+    put(&mut p,b"MakotoPkg.m_");
+    put_id(&mut p,&w,names.a);
+    put(&mut p,b".T_");
+    put_id(&mut p,&w,names.b);
+}
+fn put_short(p: &mut Printer, w: &World, names: Pair, word: &[u8]) uses alloc {
+    put(&mut p,b"m_");
+    put_id(&mut p,&w,names.a);
+    put(&mut p,&word);
+    put_id(&mut p,&w,names.b);
+}
+
+fn put_default(w: &mut World, pr: &mut Printer, ty: u64, span: u64) -> Option<()> uses alloc {
+    let d = default_term(&mut w,ty,span,FUEL)?;
+    put_term(&mut pr,d,&w.t,DEPTH);
+    Some(())
+}
+
+fn inhabited(w: &mut World, pr: &mut Printer, kind: u64, id: u64, names: Pair, span: u64) -> Option<()> uses alloc {
+    put(&mut pr,b"instance : Inhabited ");
+    put_full(&mut pr,&w,names);
+    put(&mut pr,b" :=\n  \xe2\x9f\xa8");
+    let ty = core_types::ty_one(&mut w.p,kind,id);
+    put_default(&mut w,&mut pr,ty,span)?;
+    put(&mut pr,b"\xe2\x9f\xa9\n");
+    Some(())
+}
+
+fn struct_block(w: &mut World, id: u64, linked: bool) -> Option<Vec<u8>> uses alloc {
+    let s = struct_def(&mut w,id,0)?;
+    let span = get(&w.p,s,STRUCTDEF_SPAN);
+    let names = type_names(&mut w,id,span)?;
+    let fields = get(&w.p,s,STRUCTDEF_FIELDS);
+    let mut pr = printer();
+    put(&mut pr,b"structure ");
+    put_short(&mut pr,&w,names,b".T_");
+    put(&mut pr,b" where\n");
+    for i in 0usize..len(&w.p,fields) {
+        let label = field_name(&mut w,id,i,span)?;
+        put(&mut pr,b"  ");
+        put_id(&mut pr,&w,label);
+        put(&mut pr,b" : ");
+        let ft = get(&w.p,item(&w.p,fields,i),FIELDDEF_TY);
+        let c = carrier_of(&mut w,ft,span)?;
+        put_carrier(&mut pr,&w.t,c,DEPTH);
+        put(&mut pr,b"\n");
+    }
+    if linked {
+        put(&mut pr,b"instance : DecidableEq ");
+        put_full(&mut pr,&w,names);
+        put(&mut pr,b" := Classical.typeDecidableEq _\n");
+    } else { put(&mut pr,b"deriving DecidableEq\n"); }
+    inhabited(&mut w,&mut pr,TY_STRUCT,id,names,span)?;
+    let out = finish(&mut w,&pr,span)?;
+    Some(out)
+}
+
+fn put_pattern(pr: &mut Printer, w: &World, variant: u64, size: usize, keep: usize) uses alloc {
+    put(&mut pr,b"  | .v_");
+    put_id(&mut pr,&w,variant);
+    for i in 0usize..size {
+        if i == keep { put(&mut pr,b" p"); put_n(&mut pr,i as u64); }
+        else { put(&mut pr,b" _"); }
+    }
+    put(&mut pr,b" => ");
+}
+
+fn enum_block(w: &mut World, id: u64) -> Option<Vec<u8>> uses alloc {
+    let e = enum_def(&mut w,id,0)?;
+    let span = get(&w.p,e,ENUMDEF_SPAN);
+    let names = type_names(&mut w,id,span)?;
+    let total = len(&w.p,get(&w.p,e,ENUMDEF_VARIANTS));
+    let mut variants: Vec<u64> = vec_new();
+    for k in 0usize..total {
+        let v = variant_name(&mut w,id,k as u64,span)?;
+        push(&mut variants,v);
+    }
+    if total == 0 { shape(&mut w,span,b"an enum without variants"); return None; }
+    let mut pr = printer();
+    put(&mut pr,b"inductive ");
+    put_short(&mut pr,&w,names,b".T_");
+    let loaded = has_payloads(&mut w,id,span)?;
+    if !loaded {
+        put(&mut pr,b" where\n ");
+        for k in 0usize..total { put(&mut pr,b" | v_"); put_id(&mut pr,&w,variants[k]); }
+        put(&mut pr,b"\nderiving DecidableEq\ninstance : Inhabited ");
+        put_full(&mut pr,&w,names);
+        put(&mut pr,b" := \xe2\x9f\xa8");
+        put_full(&mut pr,&w,names);
+        put(&mut pr,b".v_");
+        put_id(&mut pr,&w,variants[0]);
+        put(&mut pr,b"\xe2\x9f\xa9\n");
+        let out = finish(&mut w,&pr,span)?;
+        return Some(out);
+    }
+    put(&mut pr,b" where\n");
+    for k in 0usize..total {
+        put(&mut pr,b"  | v_");
+        put_id(&mut pr,&w,variants[k]);
+        let types = payload_types(&mut w,id,k as u64,span)?;
+        for i in 0usize..len(&w.p,types) {
+            put(&mut pr,b" (p");
+            put_n(&mut pr,i as u64);
+            put(&mut pr,b" : ");
+            let ft = item(&w.p,types,i);
+            let c = carrier_of(&mut w,ft,span)?;
+            put_carrier(&mut pr,&w.t,c,DEPTH);
+            put(&mut pr,b")");
+        }
+        put(&mut pr,b"\n");
+    }
+    put(&mut pr,b"deriving DecidableEq\n");
+    inhabited(&mut w,&mut pr,TY_ENUM,id,names,span)?;
+    put(&mut pr,b"def ");
+    put_short(&mut pr,&w,names,b".tag_");
+    put(&mut pr,b" : ");
+    put_full(&mut pr,&w,names);
+    put(&mut pr,b" \xe2\x86\x92 Int\n");
+    for k in 0usize..total {
+        let types = payload_types(&mut w,id,k as u64,span)?;
+        let size = len(&w.p,types);
+        put_pattern(&mut pr,&w,variants[k],size,size);
+        put(&mut pr,b"(");
+        put_n(&mut pr,k as u64);
+        put(&mut pr,b" : Int)\n");
+    }
+    for k in 0usize..total {
+        let types = payload_types(&mut w,id,k as u64,span)?;
+        let size = len(&w.p,types);
+        for i in 0usize..size {
+            put(&mut pr,b"def ");
+            put_short(&mut pr,&w,names,b".field_");
+            put(&mut pr,b"_");
+            put_n(&mut pr,k as u64);
+            put(&mut pr,b"_");
+            put_n(&mut pr,i as u64);
+            put(&mut pr,b" : ");
+            put_full(&mut pr,&w,names);
+            put(&mut pr,b" \xe2\x86\x92 ");
+            let ft = item(&w.p,types,i);
+            let c = carrier_of(&mut w,ft,span)?;
+            put_carrier(&mut pr,&w.t,c,DEPTH);
+            put(&mut pr,b"\n");
+            put_pattern(&mut pr,&w,variants[k],size,i);
+            put(&mut pr,b"p");
+            put_n(&mut pr,i as u64);
+            put(&mut pr,b"\n");
+            if total > 1 {
+                put(&mut pr,b"  | _ => ");
+                put_default(&mut w,&mut pr,ft,span)?;
+                put(&mut pr,b"\n");
+            }
+        }
+    }
+    let out = finish(&mut w,&pr,span)?;
+    Some(out)
+}
+
+// The structural predicate of a recursive record.
+fn link_block(w: &mut World, id: u64, l: Links) -> Option<Vec<u8>> uses alloc {
+    let s = struct_def(&mut w,id,0)?;
+    let span = get(&w.p,s,STRUCTDEF_SPAN);
+    let names = type_names(&mut w,id,span)?;
+    let fields = get(&w.p,s,STRUCTDEF_FIELDS);
+    expand(&mut w,WF,id,span)?;
+    let mut pr = printer();
+    put(&mut pr,b"def ");
+    put_short(&mut pr,&w,names,b".wf_");
+    put(&mut pr,b" (x : ");
+    put_full(&mut pr,&w,names);
+    put(&mut pr,b") : Prop :=\n  match x with\n");
+    let cases = if l.count == 1 { 2usize } else { 4usize };
+    for present in 0usize..cases {
+        let mut parts: Vec<u64> = vec_new();
+        let mut opened = 0usize;
+        put(&mut pr,b"  | \xe2\x9f\xa8");
+        for i in 0usize..len(&w.p,fields) {
+            if i > 0 { put(&mut pr,b", "); }
+            if is_link(l,i) {
+                let first = l.first == i as u64;
+                let chosen = if first { present%2 == 1 } else { present >= 2 };
+                if !chosen { put(&mut pr,b"none"); continue; }
+                let mut child = 0u64;
+                if first { child = binder(b"child",&mut w.t); } else { child = binder(b"child2",&mut w.t); }
+                put(&mut pr,b"some ");
+                open_put(&mut pr,child,&w.t);
+                opened += 1;
+                let x = var(child,&mut w.t);
+                let part = child_wf(&mut w,l,x,span,FUEL)?;
+                push(&mut parts,part);
+                continue;
+            }
+            let value = numbered_binder(&mut w,b"_a",i as u64);
+            open_put(&mut pr,value,&w.t);
+            opened += 1;
+            let x = var(value,&mut w.t);
+            let ft = get(&w.p,item(&w.p,fields,i),FIELDDEF_TY);
+            let part = wf(&mut w,ft,x,0,span,FUEL)?;
+            push(&mut parts,part);
+        }
+        put(&mut pr,b"\xe2\x9f\xa9 => ");
+        let all = conj(&parts,&mut w.t);
+        put_term(&mut pr,all,&w.t,DEPTH);
+        put(&mut pr,b"\n");
+        for i in 0usize..opened { close(&mut pr); }
+    }
+    expanded(&mut w);
+    put(&mut pr,b"termination_by structural x\n");
+    let out = finish(&mut w,&pr,span)?;
+    Some(out)
+}
+
+fn linked_body(w: &mut World, pr: &mut Printer, l: &Linked, body: u64, history: u64, span: u64) -> Option<()> uses alloc {
+    let c = arg(&w.t,body,0);
+    let g = arg(&w.t,body,1);
+    let step = arg(&w.t,body,3);
+    let local = arg(&w.t,step,0);
+    let m = arg(&w.t,step,3);
+    let b = arg(&w.t,arg(&w.t,m,3),0)-1;
+    put(&mut pr,b"@dite ");
+    let ty = type_arg(c,&mut w.t);
+    put_atomic(&mut pr,ty,&w.t,DEPTH);
+    put(&mut pr,b" ");
+    put_atomic(&mut pr,arg(&w.t,body,2),&w.t,DEPTH);
+    put(&mut pr,b" (Classical.propDecidable _) (fun ");
+    let guard_at = pr.out.len();
+    open_put(&mut pr,g,&w.t);
+    let guard = copy(&pr.out[guard_at..pr.out.len()]);
+    put(&mut pr,b" => let ");
+    open_put(&mut pr,local,&w.t);
+    put(&mut pr,b" : ");
+    put_carrier(&mut pr,&w.t,arg(&w.t,step,1),DEPTH);
+    put(&mut pr,b" := ");
+    put_term(&mut pr,arg(&w.t,step,2),&w.t,DEPTH);
+    put(&mut pr,b"; match hbranch : ");
+    put_atomic(&mut pr,arg(&w.t,m,0),&w.t,DEPTH);
+    put(&mut pr,b" with | none => ");
+    put_atomic(&mut pr,arg(&w.t,m,2),&w.t,DEPTH);
+    put(&mut pr,b" | some ");
+    let node_at = pr.out.len();
+    open_put(&mut pr,b,&w.t);
+    let node = copy(&pr.out[node_at..pr.out.len()]);
+    put(&mut pr,b" => ");
+    put_atomic(&mut pr,arg(&w.t,m,4),&w.t,DEPTH);
+    close(&mut pr);
+    close(&mut pr);
+    put(&mut pr,b") (fun ");
+    put(&mut pr,&guard);
+    put(&mut pr,b" => ");
+    put_term(&mut pr,arg(&w.t,body,4),&w.t,DEPTH);
+    put(&mut pr,b")");
+    close(&mut pr);
+    put(&mut pr,b"\ntermination_by ");
+    put_term(&mut pr,l.component,&w.t,DEPTH);
+    put(&mut pr,b"\ndecreasing_by\n  refine Makoto.Termination.embedLast ?_\n  have node := ");
+    put(&mut pr,&guard);
+    if l.second { put(&mut pr,b".2"); }
+    put(&mut pr,b" ");
+    put(&mut pr,&node);
+    put(&mut pr,b" hbranch\n  have inv := node.2\n  have bound : 0 \xe2\x89\xa4 ");
+    put(&mut pr,&node);
+    put(&mut pr,b".");
+    put_id(&mut pr,&w,l.depth);
+    put(&mut pr,b" := node");
+    put(&mut pr,&l.bound);
+    put(&mut pr,b"\n  have root : ");
+    let h = var(history,&mut w.t);
+    put_term(&mut pr,h,&w.t,DEPTH);
+    put(&mut pr,b" = some ");
+    put(&mut pr,&node);
+    put(&mut pr,b" := hbranch\n  rw [root]\n  unfold ");
+    put_term(&mut pr,l.measure,&w.t,DEPTH);
+    put(&mut pr,b"\n  cases link : ");
+    put(&mut pr,&node);
+    put(&mut pr,b".");
+    put_id(&mut pr,&w,l.tail);
+    put(&mut pr,b" <;> simp [link] at inv \xe2\x8a\xa2 <;> omega\n");
+    Some(())
+}
+
+pub fn spec_fn_block(w: &mut World, id: u64) -> Option<Vec<u8>> uses alloc {
+    let f = spec_fn(&mut w,id,0)?;
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let head = spec_fn_term(&mut w,id,span)?;
+    let mut env = new_env();
+    let mut params: Vec<u64> = vec_new();
+    let d = definition(&mut w,f,&mut env,&mut params)?;
+    let mut pr = printer();
+    put(&mut pr,b"def ");
+    let full = ob_term::text(head,&w.t)?;
+    // The declaration is inside the namespace MakotoPkg.
+    put(&mut pr,&full[10..full.len()]);
+    let mut i = 0usize;
+    while i+2 < params.len() {
+        put(&mut pr,b" (");
+        open_put(&mut pr,params[i],&w.t);
+        put(&mut pr,b" : ");
+        put_carrier(&mut pr,&w.t,params[i+1],DEPTH);
+        put(&mut pr,b")");
+        i += 3;
+    }
+    put(&mut pr,b" : ");
+    put_carrier(&mut pr,&w.t,d.a,DEPTH);
+    put(&mut pr,b" :=\n  ");
+    if get(&w.p,f,SPECFN_RECURSIVE) == 0 {
+        put_term(&mut pr,d.b,&w.t,DEPTH);
+        put(&mut pr,b"\n");
+        let out = finish(&mut w,&pr,span)?;
+        return Some(out);
+    }
+    let steps = components(&mut w,f,&mut env)?;
+    let l = ob_linked::recognize(&mut w,id,&params,d,&steps)?;
+    if l.found {
+        linked_body(&mut w,&mut pr,&l,d.b,params[3],span)?;
+        let out = finish(&mut w,&pr,span)?;
+        return Some(out);
+    }
+    put_term(&mut pr,d.b,&w.t,DEPTH);
+    put(&mut pr,b"\ntermination_by ");
+    if steps.len() > 1 { put(&mut pr,b"("); }
+    for k in 0usize..steps.len() {
+        if k > 0 { put(&mut pr,b", "); }
+        put_term(&mut pr,steps[k],&w.t,DEPTH);
+    }
+    if steps.len() > 1 { put(&mut pr,b")"); }
+    put(&mut pr,b"\ndecreasing_by makoto_decreasing\n");
+    let out = finish(&mut w,&pr,span)?;
+    Some(out)
+}
+
+fn add_block(out: &mut Vec<u8>, block: &[u8]) uses alloc {
+    cat(&mut out,b"\n");
+    cat(&mut out,&block);
+}
+
+// The text of Defs.lean.
+pub fn defs_text(w: &mut World) -> Option<Vec<u8>> uses alloc {
+    let total = core_types::type_count(&w.p);
+    let mut rows = new_rows();
+    for i in 0usize..total {
+        let def = core_types::type_def(&w.p,i as u64);
+        let body = payload(&w.p,def);
+        if tag(&w.p,def) == TYPEDEF_STRUCT {
+            let span = get(&w.p,body,STRUCTDEF_SPAN);
+            let fields = get(&w.p,body,STRUCTDEF_FIELDS);
+            for k in 0usize..len(&w.p,fields) {
+                let ft = get(&w.p,item(&w.p,fields,k),FIELDDEF_TY);
+                type_deps(&mut w,ft,&mut rows,span,FUEL)?;
+            }
+        }
+        if tag(&w.p,def) == TYPEDEF_ENUM {
+            let span = get(&w.p,body,ENUMDEF_SPAN);
+            for v in 0usize..len(&w.p,get(&w.p,body,ENUMDEF_VARIANTS)) {
+                let types = core_types::payload_list(&w.p,body,v as u64);
+                for k in 0usize..len(&w.p,types) {
+                    let ft = item(&w.p,types,k);
+                    type_deps(&mut w,ft,&mut rows,span,FUEL)?;
+                }
+            }
+        }
+        close_row(&mut rows);
+    }
+    let order = ready_order(&mut w,&rows,b"struct and enum types")?;
+    let mut out: Vec<u8> = vec_new();
+    let mut links: Vec<u8> = vec_new();
+    cat(&mut out,b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n");
+    for k in 0usize..order.len() {
+        let id = order[k];
+        let def = core_types::type_def(&w.p,id);
+        let body = payload(&w.p,def);
+        let own = row_has(&rows,id as usize,id);
+        if tag(&w.p,def) == TYPEDEF_STRUCT {
+            let l = links_of(&mut w,id)?;
+            if l.count == 0 && own {
+                let span = get(&w.p,body,STRUCTDEF_SPAN);
+                shape(&mut w,span,b"a recursive type without an Option<Box<Self>> field");
+                return None;
+            }
+            let block = struct_block(&mut w,id,l.count > 0)?;
+            add_block(&mut out,&block);
+            if l.count > 0 {
+                let helper = link_block(&mut w,id,l)?;
+                add_block(&mut links,&helper);
+            }
+        }
+        if tag(&w.p,def) == TYPEDEF_ENUM {
+            if own {
+                let span = get(&w.p,body,ENUMDEF_SPAN);
+                shape(&mut w,span,b"a recursive type through an enum");
+                return None;
+            }
+            let block = enum_block(&mut w,id)?;
+            add_block(&mut out,&block);
+        }
+    }
+    cat(&mut out,&links);
+    let specs = spec_order(&mut w)?;
+    for k in 0usize..specs.len() {
+        let block = spec_fn_block(&mut w,specs[k])?;
+        add_block(&mut out,&block);
+    }
+    cat(&mut out,b"\nend\nend MakotoPkg\n");
+    Some(out)
+}

@@ -1,0 +1,383 @@
+// Expand a graph of formulas into the branches of its models.
+//
+// All references point backward, so the formulas form a graph without
+// cycles. Every assignment is a requirement on the current case. When a
+// value becomes known, its gate and the parents of the gate are revisited in
+// either direction. At a fixed point the two signs of the first input of an
+// open gate divide the remaining models.
+use np_map::Table;
+use np_map::get;
+use np_map::pop;
+use np_map::set;
+use np_num::high;
+use np_num::join;
+use np_num::low;
+use np_num::neg;
+use np_prefix::Differences;
+use np_rows::Branches;
+use np_rows::add_cell;
+use np_rows::open_branch;
+use np_rows::refuse;
+use ob_term::Terms;
+use ob_term::push;
+
+// Three words per formula: the kind and two operands. The operand of a
+// constant is its truth value and that of an inequality is its row.
+pub const FORMULA: usize = 3;
+pub const CONSTANT: u64 = 0;
+pub const INEQUALITY: u64 = 1;
+pub const NEGATION: u64 = 2;
+pub const CONJUNCTION: u64 = 3;
+pub const DISJUNCTION: u64 = 4;
+pub const EQUIVALENCE: u64 = 5;
+
+pub const MAX_BRANCHES: usize = 128;
+const MAX_ROWS: usize = 128;
+const MAX_STEPS: usize = 65536;
+const PREFIX_WORK: usize = 262144;
+
+pub struct Formulas {
+    pub list: Vec<u64>,
+    // The rows of `width` coefficients, two words each. Row k starts at
+    // 2 * width * k.
+    pub cells: Vec<u64>,
+    pub width: usize,
+}
+pub fn coefficient(f: &Formulas, row: usize, column: usize) -> i128 {
+    let at = 2*(row*f.width+column);
+    join(f.cells[at],f.cells[at+1])
+}
+
+// Selected split positions at which a prefix is emitted. With `from` above 0
+// the expansion ends at the first other split from there on whose case has at
+// least three rows, and leaves its position in `found` and the rows of the
+// case as the last branch. The checker always has 0 there.
+pub struct Cuts { pub at: Vec<u64>, pub used: usize, pub from: u64, pub found: u64 }
+const PROBE_ROWS: usize = 3;
+
+const UNKNOWN: u64 = 2;
+const NOWHERE: u64 = 18446744073709551615;
+
+// The values in `tight` are the tightest constants seen for a signed linear
+// form: a presence word and two words of the constant.
+const TIGHT: usize = 3;
+struct Case {
+    changed: Vec<u64>,
+    known: Vec<u64>,
+    splits: Vec<u64>,
+    first: usize,
+    rows: Vec<u64>,
+    tight: Vec<u64>,
+}
+
+fn assign(c: &mut Case, id: u64, value: u64) -> bool uses alloc {
+    let k = c.known[id as usize];
+    if k != UNKNOWN { return k == value; }
+    c.known[id as usize] = value;
+    push(&mut c.changed,id);
+    true
+}
+
+fn propagate(c: &mut Case, id: u64, f: &Formulas) -> bool uses alloc {
+    let at = FORMULA*(id as usize);
+    let k = f.list[at];
+    if k <= INEQUALITY { return true; }
+    let known = c.known[id as usize];
+    let a = f.list[at+1];
+    let x = c.known[a as usize];
+    if k == NEGATION {
+        if known != UNKNOWN { return assign(&mut c,a,1-known); }
+        if x != UNKNOWN { return assign(&mut c,id,1-x); }
+        return true;
+    }
+    let b = f.list[at+2];
+    let y = c.known[b as usize];
+    if k == EQUIVALENCE {
+        if x != UNKNOWN && y != UNKNOWN { return assign(&mut c,id,if x == y { 1u64 } else { 0u64 }); }
+        if known == UNKNOWN { return true; }
+        if x != UNKNOWN { return assign(&mut c,b,if known == x { 1u64 } else { 0u64 }); }
+        if y != UNKNOWN { return assign(&mut c,a,if known == y { 1u64 } else { 0u64 }); }
+        push(&mut c.splits,id);
+        return true;
+    }
+    // False determines a conjunction and true determines a disjunction.
+    let decisive = if k == DISJUNCTION { 1u64 } else { 0u64 };
+    if x == decisive || y == decisive { return assign(&mut c,id,decisive); }
+    if x != UNKNOWN && y != UNKNOWN { return assign(&mut c,id,1-decisive); }
+    if known == UNKNOWN { return true; }
+    if known != decisive { return assign(&mut c,a,known) && assign(&mut c,b,known); }
+    if x != UNKNOWN { return assign(&mut c,b,known); }
+    if y != UNKNOWN { return assign(&mut c,a,known); }
+    push(&mut c.splits,id);
+    true
+}
+
+fn save(c: &Case, stack: &mut Vec<u64>) uses alloc {
+    np_map::append(&mut stack,&c.known);
+    np_map::append(&mut stack,&c.tight);
+    for i in c.first..c.splits.len() { push(&mut stack,c.splits[i]); }
+    np_map::append(&mut stack,&c.rows);
+    np_map::append(&mut stack,&c.changed);
+    push(&mut stack,(c.splits.len()-c.first) as u64);
+    push(&mut stack,c.rows.len() as u64);
+    push(&mut stack,c.changed.len() as u64);
+}
+
+fn slice(stack: &[u64], from: usize, size: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    np_map::append(&mut out,&stack[from..from+size]);
+    out
+}
+
+fn restore(c: &mut Case, stack: &mut Vec<u64>) uses alloc {
+    let changed = pop(&mut stack) as usize;
+    let rows = pop(&mut stack) as usize;
+    let splits = pop(&mut stack) as usize;
+    let mut at = stack.len()-changed;
+    let v = slice(&stack,at,changed);
+    c.changed = v;
+    at -= rows;
+    let w = slice(&stack,at,rows);
+    c.rows = w;
+    at -= splits;
+    let waiting = slice(&stack,at,splits);
+    c.splits = waiting;
+    c.first = 0;
+    let tight = c.tight.len();
+    at -= tight;
+    let y = slice(&stack,at,tight);
+    c.tight = y;
+    let known = c.known.len();
+    at -= known;
+    let z = slice(&stack,at,known);
+    c.known = z;
+    while stack.len() > at { let gone = pop(&mut stack); }
+}
+
+// Give v and -v a shared number and opposite signs. The constant is not part
+// of the direction, so bounds on one linear form can be compared. The answer
+// holds twice the number, plus one when the first coefficient is positive.
+fn row_hash(f: &Formulas, row: usize, flip: bool) -> u64 {
+    let mut h = 1469598103934665603u64;
+    for i in 1usize..f.width {
+        let mut c = coefficient(&f,row,i);
+        if flip { c = 0 -% c; }
+        h = ((h ^ low(c)) *% 1099511628211) ^ (high(c) & 65535);
+        h = h ^ (h >> 31);
+    }
+    h
+}
+fn same_direction(f: &Formulas, a: usize, flip_a: bool, b: usize, flip_b: bool) -> bool {
+    for i in 1usize..f.width {
+        let mut x = coefficient(&f,a,i);
+        let mut y = coefficient(&f,b,i);
+        if flip_a { x = 0 -% x; }
+        if flip_b { y = 0 -% y; }
+        if x != y { return false; }
+    }
+    true
+}
+
+struct Directions { of: Vec<u64>, count: usize }
+
+fn directions(f: &Formulas) -> Directions uses alloc {
+    let n = f.list.len()/FORMULA;
+    let mut out = Directions { of: vec_new(), count: 0 };
+    // One row and its orientation stand for each number.
+    let mut rows: Vec<u64> = vec_new();
+    let mut flips: Vec<u64> = vec_new();
+    // The newest number with a hash, and the previous one for each number.
+    let mut heads = np_map::new_table();
+    let mut next: Vec<u64> = vec_new();
+    for id in 0usize..n {
+        if f.list[FORMULA*id] != INEQUALITY { push(&mut out.of,NOWHERE); continue; }
+        let row = f.list[FORMULA*id+1] as usize;
+        let mut sign = 0u64;
+        let mut minimum = false;
+        for i in 1usize..f.width {
+            let c = coefficient(&f,row,i);
+            // The opposite of this coefficient does not exist.
+            if c == np_num::MIN { minimum = true; }
+            if sign == 0 && c != 0 { sign = if c > 0 { 1u64 } else { 2u64 }; }
+        }
+        if minimum || sign == 0 { push(&mut out.of,NOWHERE); continue; }
+        let flip = sign == 2;
+        let h = row_hash(&f,row,flip) | 1;
+        let mut at = get(&heads,h);
+        while at != 0 && !same_direction(&f,row,flip,rows[(at-1) as usize] as usize,flips[(at-1) as usize] == 1) { at = next[(at-1) as usize]; }
+        if at == 0 {
+            push(&mut rows,row as u64);
+            push(&mut flips,if flip { 1u64 } else { 0u64 });
+            push(&mut next,get(&heads,h));
+            at = rows.len() as u64;
+            set(&mut heads,h,at);
+        }
+        push(&mut out.of,2*(at-1)+(if flip { 0u64 } else { 1u64 }));
+    }
+    out.count = rows.len();
+    out
+}
+
+// Write the rows of a case. The opposite of r >= 0 is -1 - r >= 0 for
+// integers. The constant -1 - c always fits.
+fn emit(c: &Case, f: &Formulas, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    open_branch(&mut out,c.rows.len()/2,f.width);
+    for r in 0usize..c.rows.len()/2 {
+        let at = FORMULA*(c.rows[2*r] as usize);
+        if f.list[at] != INEQUALITY { return refuse(&mut out,b"invalid operand or carrier in the native integer proof fragment",&mut t); }
+        let row = f.list[at+1] as usize;
+        for i in 0usize..f.width {
+            let v = coefficient(&f,row,i);
+            if c.rows[2*r+1] == 1 { add_cell(&mut out,v); continue; }
+            if i == 0 { add_cell(&mut out,-1 -% v); continue; }
+            let n = neg(v);
+            if !n.good { return refuse(&mut out,b"integer coefficient outside the native proof range",&mut t); }
+            add_cell(&mut out,n.v);
+        }
+    }
+    true
+}
+
+fn exhausted(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"native proof limit: formula expansion work",&mut t) }
+
+// What the propagation of a case found.
+const DEAD: u64 = 0;
+const FIXED: u64 = 1;
+const PREFIX: u64 = 2;
+const REFUSED: u64 = 3;
+
+struct Search { parents: Vec<u64>, starts: Vec<u64>, steps: usize, work: usize, split: u64 }
+
+fn settle(c: &mut Case, f: &Formulas, d: &Directions, s: &mut Search, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    while c.changed.len() > 0 {
+        let id = pop(&mut c.changed);
+        let at = FORMULA*(id as usize);
+        if f.list[at] == INEQUALITY {
+            let positive = c.known[id as usize];
+            if c.rows.len()/2 >= MAX_ROWS {
+                refuse(&mut out,b"native proof limit: inequalities per branch",&mut t);
+                return REFUSED;
+            }
+            push(&mut c.rows,id);
+            push(&mut c.rows,positive);
+            let direction = d.of[id as usize];
+            if direction != NOWHERE {
+                let own = coefficient(&f,f.list[at+1] as usize,0);
+                let v = if positive == 1 { own } else { -1 -% own };
+                let forward = direction % 2;
+                let sign = if positive == forward { 1u64 } else { 0u64 };
+                let base = direction-forward;
+                // Test v + opposite < 0 without overflow. The remaining
+                // conjuncts are dropped, which only weakens the case.
+                let o = TIGHT*((base+1-sign) as usize);
+                if c.tight[o] == 1 && v <= -1 -% join(c.tight[o+1],c.tight[o+2]) { return PREFIX; }
+                let q = TIGHT*((base+sign) as usize);
+                if c.tight[q] == 0 || v < join(c.tight[q+1],c.tight[q+2]) {
+                    c.tight[q] = 1;
+                    c.tight[q+1] = low(v);
+                    c.tight[q+2] = high(v);
+                }
+            }
+        }
+        let from = s.starts[id as usize] as usize;
+        let to = s.starts[(id as usize)+1] as usize;
+        for i in from..to+1 {
+            let gate = if i == from { id } else { s.parents[i-1] };
+            s.steps += 1;
+            if s.steps > MAX_STEPS { exhausted(&mut out,&mut t); return REFUSED; }
+            if !propagate(&mut c,gate,&f) { return DEAD; }
+        }
+    }
+    FIXED
+}
+
+fn parents(f: &Formulas, s: &mut Search) uses alloc {
+    let n = f.list.len()/FORMULA;
+    let mut size: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut size,0); }
+    for id in 0usize..n {
+        let k = f.list[FORMULA*id];
+        if k < NEGATION { continue; }
+        let a = f.list[FORMULA*id+1];
+        size[a as usize] += 1;
+        if k > NEGATION && f.list[FORMULA*id+2] != a { size[f.list[FORMULA*id+2] as usize] += 1; }
+    }
+    let mut total = 0u64;
+    for i in 0usize..n { push(&mut s.starts,total); total += size[i]; size[i] = s.starts[i]; }
+    push(&mut s.starts,total);
+    for i in 0u64..total { push(&mut s.parents,0); }
+    for id in 0usize..n {
+        let k = f.list[FORMULA*id];
+        if k < NEGATION { continue; }
+        let a = f.list[FORMULA*id+1];
+        s.parents[size[a as usize] as usize] = id as u64;
+        size[a as usize] += 1;
+        let b = f.list[FORMULA*id+2];
+        if k > NEGATION && b != a { s.parents[size[b as usize] as usize] = id as u64; size[b as usize] += 1; }
+    }
+}
+
+// `pending` holds a formula and a required value for each requirement. A
+// contradiction without rows leaves no branch.
+pub fn expand(f: &Formulas, pending: &[u64], cuts: &mut Cuts, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let n = f.list.len()/FORMULA;
+    let d = directions(&f);
+    let mut edges = np_prefix::no_differences();
+    for id in 0usize..n {
+        if f.list[FORMULA*id] != INEQUALITY { np_prefix::no_edge(&mut edges); continue; }
+        np_prefix::add_row(&mut edges,&f.cells,2*f.width*(f.list[FORMULA*id+1] as usize),f.width);
+    }
+    let mut s = Search { parents: vec_new(), starts: vec_new(), steps: 0, work: PREFIX_WORK, split: 0 };
+    parents(&f,&mut s);
+    let mut c = Case { changed: vec_new(), known: vec_new(), splits: vec_new(), first: 0, rows: vec_new(), tight: vec_new() };
+    for i in 0usize..n { push(&mut c.known,UNKNOWN); }
+    for i in 0usize..2*TIGHT*d.count { push(&mut c.tight,0); }
+    for id in 0usize..n { if f.list[FORMULA*id] == CONSTANT { let ok = assign(&mut c,id as u64,f.list[FORMULA*id+1]); } }
+    for i in 0usize..pending.len()/2 { if !assign(&mut c,pending[2*i],pending[2*i+1]) { return true; } }
+    // Components of one derivation add their branches to the same list.
+    let before = np_rows::branch_count(&out);
+    let mut stack: Vec<u64> = vec_new();
+    save(&c,&mut stack);
+    let mut cases = 1usize;
+    while cases > 0 {
+        restore(&mut c,&mut stack);
+        cases -= 1;
+        let mut state = settle(&mut c,&f,&d,&mut s,&mut out,&mut t);
+        // Split only a gate that still requires a choice.
+        while state == FIXED && c.first < c.splits.len() {
+            let gate = c.splits[c.first] as usize;
+            c.first += 1;
+            let k = f.list[FORMULA*gate];
+            let a = f.list[FORMULA*gate+1];
+            let b = f.list[FORMULA*gate+2];
+            if c.known[a as usize] != UNKNOWN || c.known[b as usize] != UNKNOWN { continue; }
+            s.split += 1;
+            if cuts.used < cuts.at.len() && cuts.at[cuts.used] == s.split {
+                cuts.used += 1;
+                state = PREFIX;
+                continue;
+            }
+            if cuts.from > 0 && s.split >= cuts.from && c.rows.len()/2 >= PROBE_ROWS {
+                cuts.found = s.split;
+                return emit(&c,&f,&mut out,&mut t);
+            }
+            let probe = np_prefix::conflicts(&edges,&c.rows,s.work);
+            s.work = probe.budget;
+            if probe.found { state = PREFIX; continue; }
+            if cases >= MAX_BRANCHES { return exhausted(&mut out,&mut t); }
+            let first = if k == CONJUNCTION { 0u64 } else { 1u64 };
+            // The other case waits with the opposite value.
+            c.known[a as usize] = 1-first;
+            push(&mut c.changed,a);
+            save(&c,&mut stack);
+            cases += 1;
+            c.known[a as usize] = first;
+            state = settle(&mut c,&f,&d,&mut s,&mut out,&mut t);
+        }
+        if state == REFUSED { return false; }
+        if state == DEAD { continue; }
+        if np_rows::branch_count(&out)-before >= MAX_BRANCHES { return refuse(&mut out,b"native proof limit: number of branches",&mut t); }
+        if !emit(&c,&f,&mut out,&mut t) { return false; }
+    }
+    true
+}

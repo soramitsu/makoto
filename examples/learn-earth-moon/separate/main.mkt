@@ -1,0 +1,350 @@
+// See SEPARATE.md. Positions 0..2, 3..4 and 5..7 belong to F, xy and H.
+fn bit(x: usize) -> u64 {
+    1u64 << (x as u32)
+}
+
+fn together(a: u64, b: u64) -> bool {
+    if a == 511 || b == 511 { return true; }
+    let missing = 511u64 ^ (a & b);
+    (missing & (missing-1)) == 0
+}
+
+// A heavy class must merge f and x. Try enlarging it by an H corner.
+fn possible(row: &[usize], p: &[u64], f: usize, x: usize, flex: bool) -> bool {
+    let w = p[f] | p[x];
+    let y = 7-x;
+    let top = if flex { 7usize } else { 8usize };
+    for h in 5usize..top {
+        if row[f]+row[x]+row[h] < 8 { continue; }
+        let c = w | p[h];
+        if c == 511 { return true; }
+        for a in 0usize..3 {
+            if a == f { continue; }
+            for l in 5usize..8 {
+                if l == h { continue; }
+                if together(c,p[a] | p[l]) || (l < top && together(c,p[y] | p[l])) { return true; }
+                if flex && l < 7 && together(c,p[y] | p[a] | p[l]) { return true; }
+            }
+        }
+    }
+    false
+}
+
+fn failed(row: &[usize], p: &[u64]) -> bool {
+    let mut flex = false;
+    for f in 0usize..3 {
+        for x in 3usize..5 {
+            if !possible(&row,&p,f,x,false) { return false; }
+            if !flex && possible(&row,&p,f,x,true) { flex = true; }
+        }
+    }
+    flex || identified(&row,&p,3) || identified(&row,&p,4)
+}
+
+// Position 7 could be the endpoint q. In each forced merger with the
+// opposite endpoint, only the class of q may use position 7.
+fn identified(row: &[usize], p: &[u64], q: usize) -> bool {
+    let x = 7-q;
+    for f in 0usize..3 {
+        let mut ok = false;
+        for h in 5usize..7 {
+            if row[f]+row[x]+row[h] < 8 { continue; }
+            let m = p[f] | p[x] | p[h];
+            if together(m,p[q] | p[7]) { ok = true; }
+            for j in 0usize..3 {
+                if j != f && together(m,p[j] | p[11-h]) { ok = true; }
+            }
+        }
+        if !ok { return false; }
+    }
+    true
+}
+
+// A load of r uses r consecutive colors and advances r-1 steps.
+fn form(row: &[usize], c: &[usize], p: &mut [u64]) {
+    let mut at = 0usize;
+    let mut b = 0usize;
+    for l in 0usize..3 {
+        let end = if l == 0 { 3usize } else { if l == 1 { 5usize } else { 8usize } };
+        let mut n = 0usize;
+        for i in b..end { n += row[i]-1; }
+        let mut z = 0usize;
+        for i in b..end {
+            let mut m = 0u64;
+            for j in 0usize..row[i] { m = m | bit(c[at+(z+j)%n]); }
+            z += row[i]-1;
+            p[i] = m;
+        }
+        at += n;
+        b = end;
+    }
+}
+
+// Try one representative per partition into up to nine colors. Different
+// colorings may witness the two terminal omissions.
+fn solve(row: &[usize], n: usize, m: usize, t: usize, c: &mut [usize], at: usize, used: usize, seen: &mut [usize]) -> bool {
+    if at == t {
+        let mut p = [0u64;8];
+        form(&row,&c,&mut p);
+        let f = p[0] | p[1] | p[2];
+        let e = p[3] | p[4];
+        let h = p[5] | p[6] | p[7];
+        if (seen[0] == 1 || (f | h) == 511) && (seen[1] == 1 || (e | h) == 511) { return false; }
+        if !failed(&row,&p) { return false; }
+        if (f | h) != 511 { seen[0] = 1; }
+        if (e | h) != 511 { seen[1] = 1; }
+        return seen[0] == 1 && seen[1] == 1;
+    }
+    let start = if at < n { 0usize } else { if at < m { n } else { m } };
+    let end = if at < n { n } else { if at < m { m } else { t } };
+    let cap = if used < 9 { used+1 } else { 9usize };
+    for i in 0usize..cap {
+        if at > start && (i == c[at-1] || (at+1 == end && i == c[start])) { continue; }
+        c[at] = i;
+        if solve(&row,n,m,t,&mut c,at+1,if i == used { used+1 } else { used },&mut seen) { return true; }
+    }
+    false
+}
+
+fn check(row: &[usize], i: usize, j: usize, k: usize) -> bool {
+    let mut seen = [0usize;2];
+    let mut c = [0usize;13];
+    solve(&row,3+i,6+i+j,9+i+j+k,&mut c,0,0,&mut seen)
+}
+
+fn triples(d: usize, a: usize, b: usize) -> bool {
+    a >= 1 && b >= a && a+b+b <= 6+d && a+b >= 3
+}
+
+fn heavy(row: &[usize], f: usize, x: usize) -> bool {
+    let w = row[f]+row[x];
+    if w+row[7] >= 9 { return true; }
+    let other = if f == 2 { row[1] } else { row[2] };
+    let y = 7-x;
+    if w+row[7] == 8 && (other+row[6] >= 8 || row[y]+row[6] >= 8) { return true; }
+    false
+}
+
+fn valid(row: &[usize]) -> bool {
+    for f in 0usize..3 {
+        for x in 3usize..5 {
+            if !heavy(&row,f,x) { return false; }
+        }
+    }
+    row[2]+row[4]+row[6] >= 8
+}
+
+fn visit(i: usize, j: usize, k: usize, row: &[usize], totals: &mut [usize]) uses io {
+    totals[0] += 1;
+    let independent = reference(&row,i,j,k);
+    if !valid(&row) {
+        assert !independent;
+        return;
+    }
+    totals[1] += 1;
+    let ok = check(&row,i,j,k);
+    assert ok == independent;
+    if !ok { return; }
+    totals[2] += 1;
+    print_uint(i as u64); print_uint(j as u64); print_uint(k as u64);
+    for c in 0usize..8 {
+        if c == 0 || c == 3 || c == 5 { print_str(" "); }
+        print_uint(row[c] as u64);
+    }
+    println();
+}
+
+fn enumerate(i: usize, j: usize, k: usize, totals: &mut [usize]) uses io {
+    for a in 1usize..4 {
+        for b in a..5 {
+            if !triples(i,a,b) { continue; }
+            for x in 2usize..(5+j)/2+1 {
+                for d in 1usize..4 {
+                    for e in d..5 {
+                        if !triples(k,d,e) { continue; }
+                        let row = [a,b,6+i-a-b,x,5+j-x,d,e,6+k-d-e];
+                        visit(i,j,k,&row,&mut totals);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> u8 uses io {
+    let mut totals = [0usize;3];
+    print_str("# ijk F xy H"); println();
+    for i in 0usize..5 {
+        for j in 0usize..5-i {
+            for k in 0usize..5-i-j { enumerate(i,j,k,&mut totals); }
+        }
+    }
+    print_str("# profiles load_filter both_color_tests"); println();
+    assert totals[0] == 489 && totals[1] == 60 && totals[2] == 7;
+    for i in 0usize..3 {
+        if i > 0 { print_str(" "); }
+        print_uint(totals[i] as u64);
+    }
+    println();
+    0
+}
+
+// Reference calculation with disjoint subsets of the eight positions.
+// Each pair is tagged with the augmentations in which it is allowed.
+fn single(s: u64) -> bool {
+    s == 0 || (s & (s-1)) == 0
+}
+
+fn allowed(s: u64) -> bool {
+    single(s & 7) && single(s & 24) && single(s & 224)
+}
+
+fn load_of(row: &[usize], s: u64) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..8 {
+        if (s & bit(i)) != 0 { n += row[i]; }
+    }
+    n
+}
+
+fn scenarios(w: u64, d: u64) -> u64 {
+    let mut bits = 0u64;
+    if (w & 128) == 0 && ((d & 24) == 0 || (d & 128) == 0) { bits = 64; }
+    if (d & 7) != 0 && (d & 24) != 0 { return bits; }
+    for f in 0usize..3 {
+        if (w & bit(f)) == 0 { continue; }
+        for x in 3usize..5 {
+            if (w & bit(x)) == 0 { continue; }
+            bits = bits | bit(2*f+x-3);
+            // If the opposite endpoint is the last corner of H, the
+            // partner must contain both positions or neither.
+            if (w & 128) == 0 && (((d & 128) == 0) == ((d & bit(7-x)) == 0)) {
+                bits = bits | bit(7+3*(x-3)+f);
+            }
+        }
+    }
+    bits
+}
+
+fn sufficient(bits: u64) -> bool {
+    (bits & 63) == 63 && ((bits & 64) != 0 || (bits & 896) == 896 || (bits & 7168) == 7168)
+}
+
+fn options(row: &[usize], pairs: &mut [u64]) -> usize {
+    let mut n = 0usize;
+    let mut mix = 0u64;
+    for w in 1u64..256 {
+        if !allowed(w) || (w & 7) == 0 || (w & 24) == 0 || load_of(&row,w) < 8 { continue; }
+        for d in 0u64..256 {
+            if !allowed(d) || (w & d) != 0 { continue; }
+            if d == 0 {
+                if load_of(&row,w) < 9 { continue; }
+            } else {
+                if load_of(&row,d) < 8 { continue; }
+            }
+            let bits = scenarios(w,d);
+            if bits == 0 { continue; }
+            pairs[n] = w | (d << 8) | (bits << 16);
+            mix = mix | bits;
+            n += 1;
+        }
+    }
+    if sufficient(mix) { n } else { 0usize }
+}
+
+// Transpose the incidence relation. For each of nine colors, which
+// positions on A see it? Walk backwards, starting at the last corner.
+fn consult(row: &[usize], c: &[usize], ends: &[usize], pairs: &[u64]) -> u64 {
+    let mut contacts = [0u64;9];
+    let bounds = [0usize,3,5,8];
+    for g in 0usize..3 {
+        let begin = if g == 0 { 0usize } else { ends[g-1] };
+        let mut v = begin;
+        let mut p = bounds[g+1];
+        while p > bounds[g] {
+            p -= 1;
+            for t in 0usize..row[p] {
+                if t > 0 {
+                    if v == begin { v = ends[g]; }
+                    v -= 1;
+                }
+                let a = c[v];
+                contacts[a] = contacts[a] | bit(p);
+            }
+        }
+        assert v == begin;
+    }
+    let mut omit = 0u64;
+    for a in 0usize..9 {
+        if (contacts[a] & 231) == 0 { omit = omit | 1; }
+        if (contacts[a] & 248) == 0 { omit = omit | 2; }
+    }
+    if omit == 0 { return 0; }
+    let mut seen = 0u64;
+    for r in 0usize..pairs.len() {
+        let w = pairs[r] & 255;
+        let d = (pairs[r] >> 8) & 255;
+        let mut missing = 0usize;
+        let mut absent = 0usize;
+        let mut common = 0usize;
+        for a in 0usize..9 {
+            let first = (contacts[a] & w) == 0;
+            let second = (contacts[a] & d) == 0;
+            if first { missing += 1; }
+            if second { absent += 1; }
+            if !first && !second { common += 1; }
+        }
+        if missing == 0 || absent == 0 || common >= 8 {
+            seen = seen | (pairs[r] >> 16);
+        }
+    }
+    if sufficient(seen) { omit } else { 0u64 }
+}
+
+// Start with the last walk and try new colors first.
+fn backward(row: &[usize], c: &mut [usize], ends: &[usize], pairs: &[u64], n: usize, used: usize, got: u64) -> u64 {
+    if n+used < 8 { return got; }
+    if n == 0 { return got | consult(&row,&c,&ends,&pairs); }
+    let g = if n <= ends[0] { 0usize } else { if n <= ends[1] { 1usize } else { 2usize } };
+    let begin = if g == 0 { 0usize } else { ends[g-1] };
+    let mut color = if used == 9 { 9usize } else { used+1 };
+    let mut found = got;
+    while color > 0 {
+        color -= 1;
+        if n < ends[g] && c[n] == color { continue; }
+        if n == begin+1 && c[ends[g]-1] == color { continue; }
+        c[n-1] = color;
+        let count = if color == used { used+1 } else { used };
+        found = backward(&row,&mut c,&ends,&pairs,n-1,count,found);
+        if found == 3 { break; }
+    }
+    found
+}
+
+fn reference(row: &[usize], i: usize, j: usize, k: usize) -> bool {
+    let mut pairs = [0u64;648];
+    let count = options(&row,&mut pairs);
+    if count == 0 { return false; }
+    let mut c = [0usize;13];
+    let ends = [3usize+i,6+i+j,9+i+j+k];
+    backward(&row,&mut c,&ends,&pairs[0..count],ends[2],0,0) == 3
+}
+
+#[test]
+fn controls() {
+    assert together(511,0) && together(255,255);
+    assert !together(255,510) && !together(127,127);
+    assert sufficient(127) && sufficient(63 | 896) && sufficient(63 | 7168);
+    assert !sufficient(63) && !sufficient(126);
+    let survive = [1usize,2,3,2,3,1,3,6];
+    let fail = [2usize,2,2,2,3,1,3,6];
+    assert valid(&survive) && valid(&fail);
+    assert check(&survive,0,0,4) && reference(&survive,0,0,4);
+    assert !check(&fail,0,0,4) && !reference(&fail,0,0,4);
+    let colors = [0usize,1,2,3,4,5,6,7,8,0,1,2,3];
+    let mut masks = [0u64;8];
+    form(&survive,&colors,&mut masks);
+    assert masks[0] == 1 && masks[1] == 3 && masks[2] == 7;
+    assert masks[3] == 24 && masks[4] == 56;
+    assert masks[5] == 64 && masks[6] == 448 && masks[7] == 335;
+}

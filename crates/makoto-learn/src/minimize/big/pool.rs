@@ -52,24 +52,6 @@ pub struct Candidates<'a> {
 
 pub type IndexGuide<'a> = Box<dyn FnMut(usize) -> Option<BigInt> + 'a>;
 
-/// Search a list without a guide or earlier measurements.
-pub fn minimize_pool(
-    rows: &[Vec<BigInt>],
-    budget: usize,
-    target: Option<&BigInt>,
-    floor: Option<&BigInt>,
-    measure: impl FnMut(usize) -> Result<BigInt, String>,
-) -> Result<Minimum, String> {
-    let search = Candidates {
-        rows,
-        budget,
-        target,
-        floor,
-        ..Candidates::default()
-    };
-    search.run(measure)
-}
-
 impl Candidates<'_> {
     /// No candidate is measured twice and a larger budget extends the same
     /// sequence of choices.

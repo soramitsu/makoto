@@ -1,0 +1,207 @@
+// One teacher and one interpreter for all rounds of exact learning.
+// Reuse the admitted image passed to start for every label. Both a
+// returned row and a rejected input are observations of this teacher.
+use cert_text::put;
+use image::Image;
+use image::get;
+use int_state::Exec;
+use leval_cells::Cells;
+use std::byte_pool::Pool;
+
+#[derive(Copy)]
+pub struct Usage { pub calls: usize, pub steps: u64, pub skipped: usize }
+
+pub struct Oracle {
+    pub f: leval_execute::Function,
+    pub name: Vec<u8>,
+    pub usage: Usage,
+    // Dense observation number of the most recent label or skip.
+    pub last: usize,
+    state: Exec,
+    known: Pool,
+    // First result coordinate, or usize::MAX for a failed precondition.
+    offsets: Vec<usize>,
+    answers: Cells,
+}
+
+// A wide warm start has up to 16 parameters, each represented by one
+// or two words. Its single result can span two words as well.
+pub fn start_wide(p: &Image, name: &[u8], problem: &mut Vec<u8>) -> Option<Oracle> uses alloc {
+    start(&p,&name,32,2,&mut problem)
+}
+
+// The limits count scalar coordinates after arrays and records unfold.
+pub fn start(p: &Image, name: &[u8], inputs: usize, outputs: usize, problem: &mut Vec<u8>)
+        -> Option<Oracle> uses alloc {
+    if problem.len() != 0 || !int_admit::admitted(&p,&mut problem) { return None; }
+    let id = leval_pure::function(&p,&name);
+    if id == leval_pure::NOWHERE {
+        let text = cert_text::fill(b"unknown function `{}`",&name,b"",b"");
+        put(&mut problem,&text);
+        return None;
+    }
+    if !leval_pure::measurable(&p,id) {
+        let text = cert_text::fill(b"`{}` must be total and pure",&name,b"",b"");
+        put(&mut problem,&text);
+        return None;
+    }
+    let usage = Usage { calls: 0, steps: 0, skipped: 0 };
+    let target = cert_text::copy(&name);
+    let mut o = Oracle { f: leval_execute::function(), name: target, usage: usage,
+                         last: usize::MAX, state: int_state::exec(&p), known: std::byte_pool::pool(),
+                         offsets: vec_new(), answers: leval_cells::cells() };
+    o.f.id = id;
+    if !leval_layout::inputs(&p,id,inputs,&mut o.f.inputs,&mut problem)
+        || !leval_layout::output(&p,id,outputs,&mut o.f.outputs,&mut problem) { return None; }
+    let func = image::item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    // A teacher without preconditions is observed without contract checks.
+    o.state.check = image::len(&p,get(&p,func,core_ids::FUNC_REQUIRES)) != 0;
+    Some(o)
+}
+
+// Decimal digits are also the argument format of the interpreter bridge.
+// Separators distinguish rows such as [1, 23] and [12, 3].
+fn encode(types: &[u64], x: &[BigInt]) -> Option<Vec<u8>> uses alloc {
+    if x.len() != types.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..types.len() {
+        let digits = lex_formula::literal(x[i],b"")?;
+        if !leval_types::contains(types[i],&digits) { return None; }
+        put(&mut out,&digits);
+        cert_text::byte(&mut out,32);
+    }
+    Some(out)
+}
+
+// Stable, dense observation numbers in order of first encounter.
+pub fn key(o: &Oracle, x: &[BigInt]) -> Option<usize> uses alloc {
+    let words = encode(&o.f.inputs,&x)?;
+    std::byte_pool::locate(&o.known,&words)
+}
+
+// The interpreter records the function's own Core name at entry. A
+// precondition on a nested call must not exclude the teacher's input.
+fn entry(records: &[u64], name: u64) -> usize {
+    let mut i = 0usize;
+    while i < records.len() {
+        if records[i+int_state::R_PLACE] == int_state::AT_ENTRY && records[i+int_state::R_ITEM] == name {
+            return i;
+        }
+        i += int_state::RECORD;
+    }
+    records.len()
+}
+
+fn reason(s: &Exec, p: &Image, name: u64, why: &mut Vec<u8>) uses alloc {
+    let i = entry(&s.undecided,name);
+    if i < s.undecided.len() {
+        put(&mut why,b"cannot decide ");
+        int_run::put_check(&p,&s.undecided[i..i+int_state::RECORD],&mut why);
+    } else if s.violations.len() > 0 {
+        int_run::put_check(&p,&s.violations[0..int_state::RECORD],&mut why);
+        put(&mut why,b" does not hold");
+    } else if !int_run::contracts_ok(&s) || s.conformance.len() != 0 {
+        put(&mut why,b"a runtime check does not hold");
+    } else if s.stop == int_state::FAULTED {
+        put(&mut why,b"fault ");
+        int_run::put_fault(&s,&p,&mut why);
+    } else if s.stop == int_state::INCONCLUSIVE {
+        put(&mut why,&s.stop_text);
+    } else if s.stop != int_state::RUNNING {
+        int_run::put_limit(&s,&mut why);
+        put(&mut why,b". Restrict the inputs with --bounds or --inputs");
+    }
+}
+
+fn run(s: &mut Exec, p: &Image, fid: usize, row: &Cells, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut s);
+    let mut args: Vec<u64> = vec_new();
+    leval_layout::arguments(&mut s.h,&p,fid,&row,0,&mut args);
+    let ghosts: [u64;0] = [];
+    let frame = int_run::prepare(&mut s,&p,fid as u64,&args,&ghosts,&mut problem);
+    for k in 0usize..args.len()/2 {
+        int_heap::release(&mut s.h,int_heap::V { t: args[2*k], d: args[2*k+1] });
+    }
+    if frame == 0 { return false; }
+    let _returned = int_run::call(&mut s,&p,frame,true);
+    if s.stop != int_state::INTERNAL && s.stop != int_state::IO { return true; }
+    if s.stop == int_state::INTERNAL { put(&mut problem,b"internal interpreter error: "); }
+    else { put(&mut problem,b"console I/O: "); }
+    put(&mut problem,&s.stop_text);
+    false
+}
+
+fn flatten(s: &mut Exec, p: &Image, ty: u64, answers: &mut Cells) -> bool uses alloc {
+    let v = s.returned;
+    leval_layout::flatten(&mut s.h,&p,v,ty,&mut answers)
+}
+
+fn observe(o: &mut Oracle, p: &Image, words: &[u8], problem: &mut Vec<u8>) -> Option<usize> uses alloc,io {
+    let mut row = leval_cells::cells();
+    let mut start = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] == 32 { leval_cells::push(&mut row,&words[start..i]); start = i+1; }
+    }
+    if !run(&mut o.state,&p,o.f.id,&row,&mut problem) { return None; }
+    o.usage.calls += 1;
+    o.usage.steps += o.state.steps;
+    let func = image::item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),o.f.id);
+    let name = get(&p,func,core_ids::FUNC_NAME);
+    if entry(&o.state.violations,name) < o.state.violations.len() {
+        o.usage.skipped += 1;
+        return Some(usize::MAX);
+    }
+    let mut why: Vec<u8> = vec_new();
+    reason(&o.state,&p,name,&mut why);
+    if why.len() == 0 && o.state.stop == int_state::RUNNING {
+        let offset = leval_cells::count(&o.answers);
+        let ty = leval_layout::result_type(&p,o.f.id);
+        if flatten(&mut o.state,&p,ty,&mut o.answers)
+            && leval_cells::count(&o.answers)-offset == o.f.outputs.len() { return Some(offset); }
+        put(&mut why,b"interpreter result does not match its declared type");
+    }
+    put(&mut problem,&o.name);
+    put(&mut problem,b" failed at input ");
+    leval_execute::put_row(&row,&o.f.inputs,0,&mut problem);
+    put(&mut problem,b": ");
+    put(&mut problem,&why);
+    None
+}
+
+// Append one flattened result on Some(true). Some(false) skips an input
+// outside the teacher's precondition. On a failure, leave labels alone.
+pub fn label(o: &mut Oracle, p: &Image, x: &[BigInt], labels: &mut Vec<BigInt>,
+             problem: &mut Vec<u8>) -> Option<bool> uses alloc,io {
+    o.last = usize::MAX;
+    if problem.len() != 0 { return None; }
+    let words = match encode(&o.f.inputs,&x) {
+        Some(bytes) => bytes,
+        None => { put(&mut problem,b"input row does not match the teacher's parameter types"); return None; },
+    };
+    let id = match std::byte_pool::locate(&o.known,&words) {
+        Some(known) => known,
+        None => {
+            let at = observe(&mut o,&p,&words,&mut problem)?;
+            let next = o.offsets.len();
+            if std::byte_pool::intern(&mut o.known,&words) != Some(next) {
+                put(&mut problem,b"cannot store the teacher's observation");
+                return None;
+            }
+            cert_text::cell(&mut o.offsets,at);
+            next
+        },
+    };
+    let offset = o.offsets[id];
+    if offset == usize::MAX { o.last = id; return Some(false); }
+    if !vec_try_reserve(&mut labels,o.f.outputs.len()) {
+        put(&mut problem,b"cannot store the teacher's result");
+        return None;
+    }
+    for i in offset..offset+o.f.outputs.len() {
+        let a = leval_cells::start(&o.answers,i);
+        let b = leval_cells::end(&o.answers,i);
+        vec_push(&mut labels,leval_types::big(&o.answers.text[a..b]));
+    }
+    o.last = id;
+    Some(true)
+}

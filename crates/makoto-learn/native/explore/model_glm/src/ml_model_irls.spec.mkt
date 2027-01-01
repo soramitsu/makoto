@@ -1,0 +1,63 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_model_family::{Family, Link};
+
+/// Maximum likelihood for one design by Fisher scoring, that is iterated weighted least
+/// squares.
+///
+/// Each iteration solves the weighted least squares problem of the working residuals by a QR
+/// factorization, which gives a step of the coefficients. A step that raises the deviance, or
+/// leads to means that the family cannot have, is halved up to 40 times. The length of a step
+/// is measured in standard errors: `sqrt(d^T (X^T W X) d)` over the square root of the
+/// dispersion, which bounds the change of each coefficient over its standard error.
+
+/// The observations and the model. All vectors have an element for each row of the design.
+pub struct Problem {
+    pub a: Matrix,
+    pub y: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub offset: Vec<f64>,
+    pub family: Family,
+    pub link: Link,
+}
+
+/// The parts of `p` belong together.
+pub spec fn posed(p: Problem) -> bool {
+    shaped(p.a, p.a.rows as int, p.a.cols as int)
+        && p.y.len() == p.a.rows
+        && p.weights.len() == p.a.rows
+        && p.offset.len() == p.a.rows
+}
+
+pub fn is_posed(p: &Problem) -> bool
+    ensures result == posed(p);
+
+pub struct Path {
+    /// The coefficients.
+    pub b: Vec<f64>,
+    /// The linear predictors, the offset included.
+    pub u: Vec<f64>,
+    pub deviance: f64,
+    pub iterations: usize,
+    /// How often a step was halved.
+    pub halvings: usize,
+    /// Whether the last step was no longer than the tolerance and moved no linear predictor by
+    /// more than 1/64 of its size plus 1/64.
+    pub converged: bool,
+    /// Whether the data were found separated. Then the path ended there.
+    pub separated: bool,
+    /// The direction and the rows that it does not move, both empty unless `separated`.
+    pub direction: Vec<f64>,
+    pub still: Vec<usize>,
+}
+
+/// Follow the path for at most `limit` iterations. The columns of the design must be
+/// independent. `Error::Domain` when no coefficients were found for which every mean is one
+/// that the family can have.
+pub fn follow(p: &Problem, tolerance: f64, limit: usize) -> Result<Path, Error>
+    uses alloc;
+
+/// The square roots of the working weights at the linear predictors `u`.
+pub fn working_roots(p: &Problem, u: &[f64], out: &mut [f64])
+    requires posed(p) && u.len() == p.y.len() && out.len() == p.y.len()
+    ensures out.len() == old(out).len();

@@ -1,0 +1,83 @@
+use ml_error::Error;
+use ml_infer::Test;
+
+/// Cycles in a series, found one after another.
+
+/// What a peak of the periodogram is compared with, and so what both of its probabilities assume.
+#[derive(Copy)]
+pub enum Noise {
+    /// Without the cycle the values are independent and normal, so that the spectrum is flat
+    /// everywhere. The most prominent peak is the highest one. `p_searched` is that of Fisher's exact
+    /// test, `fisher_p`, and `p_named` is `(1 - g)^(m - 1)` for the share `g` of the `m` powers.
+    White,
+    /// Without the cycle the spectrum is flat over this many frequencies on each side of the peak,
+    /// and need not be flat elsewhere. Each power is compared with the mean of these neighbours, and
+    /// the most prominent peak has the largest ratio. `p_named` is that of `local_p`, and
+    /// `p_searched` allows for all frequencies by `any_of`, as if their tests were independent. At
+    /// the ends the neighbours are fewer on one side and more on the other. Where the spectrum
+    /// is steep, both probabilities are too small.
+    Local(usize),
+}
+
+/// `amplitude cos(2 pi (frequency j - phase))` at the step `j`.
+#[derive(Copy)]
+pub struct Cycle {
+    /// In cycles per step.
+    pub frequency: f64,
+    /// `1 / frequency`, in steps.
+    pub period: f64,
+    pub amplitude: f64,
+    /// From 0 to 1. The first crest is `phase * period` steps after the beginning.
+    pub phase: f64,
+    /// `amplitude^2 / 2` as a share of the variance of the series.
+    pub share: f64,
+    /// How probable so prominent a peak is at this one frequency in noise alone. It holds only for a
+    /// frequency that was named before looking at the series, and never for a peak that was
+    /// chosen because it stands out.
+    pub p_named: f64,
+    /// How probable so prominent a peak is at any of the frequencies looked at. This one belongs to a
+    /// peak that was searched for, as `cycles` does, and it is compared with `level`.
+    pub p_searched: f64,
+}
+
+pub struct Cycles {
+    pub found: Vec<Cycle>,
+    /// The `p_searched` of the most prominent peak in what is left. NaN when nothing is left to test.
+    pub next_searched: f64,
+    /// The mean and what is left of the series after all cycles.
+    pub mean: f64,
+    pub rest: Vec<f64>,
+}
+
+/// Fisher's test of the highest peak of the periodogram, in the record that all tests of this library
+/// share: the first round of `cycles` with `Noise::White`. The hypothesis is that the values are
+/// independent and normal.
+///
+/// `statistic` is the share of the highest power in the sum of all `m` powers at the frequencies
+/// `k / n` strictly between 0 and 1/2, so `m` is `(n - 1) / 2` rounded down, and `p_value` is
+/// `fisher_p(statistic, m)`. `estimate` is the frequency `k / n` of the peak, without an interval. The
+/// effect is the share of the wave with this frequency in the variance of the series. For an odd `n`
+/// it is the statistic, and for an even one it can be less, because the frequency 1/2 has a part of the
+/// variance too. `first` is `n`. Errors as for `cycles`.
+///
+/// There is no such form for `Noise::Local`: no reference distribution gives its `p_searched` from
+/// its ratio, and `p_named` is not true of a peak that was searched for.
+pub fn fisher_test(xs: &[f64]) -> Result<Test, Error>
+    uses alloc;
+
+/// Up to `most` cycles whose `p_searched` is at most `level`. The probabilities of a second and later
+/// cycle take the ones before it as given.
+///
+/// Each round takes the periodogram of what is left, without a taper, at the frequencies `k / n`
+/// strictly between 0 and 1/2, and tests its most prominent peak. If that is significant, the
+/// frequency is moved by up to 0.75 / n to where a cosine and a sine with a constant leave the
+/// smallest sum of squares. Then all cycles found so far are fitted again in turn, twice, each to
+/// what the others leave. A cycle that is not a sine wave, such as a sawtooth, also appears at 2, 3
+/// and more times its frequency.
+///
+/// This takes O(n log n) steps for a round and O(n) for each of the 80 trials of a frequency for
+/// each cycle. `Error::Domain` for a gap, an infinity, fewer than 8 values, a constant series, a
+/// `level` outside 0 to 1, or `Local` with fewer than 4 frequencies on each side or more than a
+/// quarter of all.
+pub fn cycles(xs: &[f64], noise: Noise, level: f64, most: usize) -> Result<Cycles, Error>
+    uses alloc;

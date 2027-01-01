@@ -1,0 +1,83 @@
+
+; Forget the contents and retain the length and active count of
+; the name vector. Unlike a complete parse, a prefix of this history
+; may end inside a binder. Every pop leaves the length unchanged.
+(type NyState (-> BiI BiI Prop))
+(def NyGrow (-> JfAddr BiI NyState Prop)
+  (fn at JfAddr w BiI R NyState
+    (Pi len BiI n BiI after BiI next BiI
+      (-> (R len n) (BiEq next (BiS n)) (NyChange (at n BiZ) len w after) (R after next)))))
+(def NyShrink (-> NyState Prop)
+  (fn R NyState
+    (Pi len BiI n BiI m BiI (-> (R len n) (PtDrop (fn i BiI i) n m) (R len m)))))
+(def NyHistory (-> JfAddr BiI NyState)
+  (fn at JfAddr w BiI len BiI n BiI
+    (Pi R NyState (-> (R BiZ BiZ) (NyGrow at w R) (NyShrink R) (R len n)))))
+(def NyActive (-> JfAddr NyState)
+  (fn at JfAddr len BiI n BiI (And (BiNat n) (NyHolds at len n))))
+(thm NyCountDown
+  (-> BiInj BiSep (Pi at JfAddr (NyShrink (NyActive at))))
+  (fn inj BiInj sep BiSep at JfAddr len BiI n BiI m BiI prev (NyActive at len n)
+      pop (PtDrop (fn i BiI i) n m)
+    (prev (NyActive at len m) (fn nn (BiNat n) old (NyHolds at len n)
+      (pair (BiNat m) (NyHolds at len m)
+        (pop (BiNat m) (fn k BiI kw (BiEq (BiS k) n) km (BiEq k m)
+          (km BiNat (NsPred inj sep k (BiSym (BiS k) n kw BiNat nn)))))
+        (NyPop at len n m old pop))))))
+
+
+(thm NyCapacity
+  (-> BiInj BiSep (Pi at JfAddr w BiI len BiI n BiI
+    (-> (JfStride at w) (NyHistory at w len n)
+      (And (BiNat n) (Pi i BiI j BiI (-> (BiLt i n) (BiLt j w) (BiLt (at i j) len)))))))
+  (fn inj BiInj sep BiSep at JfAddr w BiI len BiI n BiI stride (JfStride at w)
+      history (NyHistory at w len n)
+    (let P (NyActive at)
+    (let inv (history P
+      (pair (BiNat BiZ) (NyHolds at BiZ BiZ) (BiSelf BiZ) (NyInit at w stride))
+      (fn size BiI k BiI after BiI next BiI prev (P size k)
+          inc (BiEq next (BiS k)) change (NyChange (at k BiZ) size w after)
+        (prev (P after next) (fn nk (BiNat k) holds (NyHolds at size k)
+          (pair (BiNat next) (NyHolds at after next)
+            (BiSym next (BiS k) inc BiNat (PdNextNat k nk))
+            (left (NyHolds at after next) (NyReads at w after next)
+              (right (BiLe size after) (NySafe at w after next)
+                (NyStep at w size k after next stride holds inc change)))))))
+      (NyCountDown inj sep at))
+      (inv (And (BiNat n) (NyReads at w len n)) (fn nn (BiNat n) active (NyHolds at len n)
+        (pair (BiNat n) (NyReads at w len n) nn (NyRead at w len n stride active))))))))
+
+
+(thm NySmallBounds
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr len BiI n BiI F RwAddr
+      s ByteStream t ByteStream i BiI j BiI id BiI
+    (-> (JfStride at MaFour) (NyHistory at MaFour len n)
+        (NsSmallFind idx at F s t i j n id) (BiNe id n)
+        (Pi col BiI (-> (BiLt col MaFour) (BiLt (at id col) len))))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr len BiI n BiI F RwAddr
+      s ByteStream t ByteStream i BiI j BiI id BiI stride (JfStride at MaFour)
+      history (NyHistory at MaFour len n) run (NsSmallFind idx at F s t i j n id)
+      ne (BiNe id n) col BiI field (BiLt col MaFour)
+    (NyCapacity inj sep at MaFour len n stride history (BiLt (at id col) len)
+      (fn nn (BiNat n) safe (NyReads at MaFour len n)
+        (safe id col (NsInside (NrMatch PlSmallTest idx at F s t i j) n id
+          (NsSmallResult inj sep idx at F s t i j n id nn run) ne) field)))))
+
+
+(thm NyJointBounds
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr len BiI n BiI F RwAddr
+      s ByteStream t ByteStream i BiI j BiI id BiI
+    (-> (JfStride at MaThree) (NyHistory at MaThree len n)
+        (NsJointFind idx at F s t i j n id) (BiNe id n)
+        (Pi col BiI (-> (BiLt col MaThree) (BiLt (at id col) len))))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr len BiI n BiI F RwAddr
+      s ByteStream t ByteStream i BiI j BiI id BiI stride (JfStride at MaThree)
+      history (NyHistory at MaThree len n) run (NsJointFind idx at F s t i j n id)
+      ne (BiNe id n) col BiI field (BiLt col MaThree)
+    (NyCapacity inj sep at MaThree len n stride history (BiLt (at id col) len)
+      (fn nn (BiNat n) safe (NyReads at MaThree len n)
+        (safe id col (NsInside (NrMatch PlJointTest idx at F s t i j) n id
+          (NsJointResult inj sep idx at F s t i j n id nn run) ne) field)))))
+
+
+

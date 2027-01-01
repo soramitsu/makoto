@@ -1,0 +1,134 @@
+use ml_error::Error;
+use ml_raster_cell::{Event, Piece, Work};
+
+/// A rectangle in pixels, counted from the upper left corner of the picture, rightward and
+/// downward. Nothing outside it is drawn, and pixels on its sides are covered in part.
+#[derive(Copy)]
+pub struct Window {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+/// Whole pixels of the picture: the first column and row, and how many there are.
+#[derive(Copy)]
+pub struct Block {
+    pub col: usize,
+    pub row: usize,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+/// Pixels `from..to` of a row, counted from the first column of the block, that are covered
+/// equally.
+#[derive(Copy)]
+pub struct Stretch {
+    pub from: usize,
+    pub to: usize,
+    pub cover: f64,
+}
+
+/// What `edge` does.
+#[derive(Copy)]
+enum Mode {
+    /// Keep the pieces.
+    Keep,
+    /// Count them for each row.
+    Count,
+    /// Note where they cross the lines of one row, in the columns from `first`.
+    Tally(usize),
+}
+
+/// The most pieces that are kept at a time. A path with more is drawn in several passes, and a
+/// row with more is measured along lines.
+pub const MOST: usize = 524288;
+
+/// Turns edges into the coverage of pixels, row by row.
+///
+/// The winding number at a point is the sum of the edges to its left: 1 for an edge that runs
+/// downward and -1 for one upward. `edge` cuts an edge at the sides of pixels, and `sweep`
+/// goes through the pieces of a row from left to right.
+///
+/// The room it takes depends on the size of the block and on `MOST`, and not on the paths.
+pub struct Band {
+    block: Block,
+    /// The window, and its upper and lower side before it was limited to some rows.
+    window: Window,
+    top: f64,
+    bottom: f64,
+    mode: Mode,
+    /// The pieces of all rows, and for each row 1 + the place of its last one.
+    pieces: Vec<Piece>,
+    used: usize,
+    rows: Vec<u32>,
+    /// The rows that have pieces are among `low..high`.
+    low: usize,
+    high: usize,
+    /// More than `MOST` pieces came.
+    over: bool,
+    counts: Vec<u32>,
+    /// The same for the columns of one row, and a bit for each column with pieces.
+    cols: Vec<u32>,
+    words: Vec<u64>,
+    /// The winding number to the left of the present pixel.
+    base: i32,
+    events: Vec<Event>,
+    known: usize,
+    cell: Vec<Piece>,
+    work: Work,
+    tally: Vec<i32>,
+    lines: Vec<i32>,
+    /// The result of `sweep` is the first `many` of these.
+    pub stretches: Vec<Stretch>,
+    pub many: usize,
+    /// An allocation was refused.
+    pub full: bool,
+}
+
+/// A band for blocks up to `cols` by `rows`.
+pub fn band(cols: usize, rows: usize) -> Result<Band, Error>
+    uses alloc;
+
+impl Band {
+    /// Begin a path whose coverage is wanted in `block`, within `window`. A block larger than
+    /// the band was made for is cut.
+    pub fn aim(&mut self, block: Block, window: Window);
+
+    /// The rows and columns in which edges have an effect. Edges above, below and to the right
+    /// can be left out.
+    pub fn view(&self) -> Window;
+
+    /// Add an edge. The edges of a path must form closed lines. Coordinates are finite.
+    pub fn edge(&mut self, x0: f64, y0: f64, x1: f64, y1: f64)
+        uses alloc;
+
+    /// Whether more edges came than can be kept.
+    pub fn is_over(&self) -> bool;
+
+    /// The rows with pieces, from the first to behind the last.
+    pub fn first(&self) -> usize;
+    pub fn last(&self) -> usize;
+
+    /// Work out the coverage of row `row` of the block and leave it in `stretches`.
+    pub fn sweep(&mut self, odd: bool, row: usize)
+        uses alloc;
+
+    /// Forget all pieces and count those to come.
+    pub fn count(&mut self);
+
+    /// After counting: forget the pieces and take in those of the rows from `row` to the result, as
+    /// many as can be kept. The result is `row` when that row alone has too many.
+    pub fn take(&mut self, row: usize) -> usize;
+
+    /// Forget the pieces and tally those of row `row` in at most `WIDE` columns from `col`.
+    pub fn tally(&mut self, row: usize, col: usize)
+        uses alloc;
+
+    /// The coverage in the columns that were tallied, added to `stretches`.
+    pub fn settled(&mut self, odd: bool, col: usize)
+        uses alloc;
+}
+
+/// Columns that are tallied at a time.
+pub const WIDE: usize = 1024;

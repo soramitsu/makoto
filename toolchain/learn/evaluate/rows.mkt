@@ -1,0 +1,268 @@
+// rows single|batch 'u8 bool i128 ...' < input.json
+// rows batch 'u8 bool i128 ...' INPUT_FILE
+// Preserve the exact integers. Print the normalized rows only after the
+// entire document passes, in the same order that the caller supplied.
+use std::byte_index::Key;
+use std::bytes::equal;
+use std::json::element;
+use std::decimal::digits;
+
+const MAX_BYTES: usize = 16777216;
+const MAX_ROWS: usize = 65536;
+const MAX_DIGITS: usize = 65536;
+
+#[derive(Copy)]
+struct Column {
+    start: usize,
+    end: usize,
+    signed: bool,
+    // A width of one denotes bool. Zero denotes an unbounded integer.
+    bits: usize,
+}
+
+fn width(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"bool") { return Some(1); }
+    if equal(&name,b"BigInt") || equal(&name,b"BigUint") { return Some(0); }
+    if equal(&name,b"usize") { return Some(64); }
+    if name.len() < 2 || (name[0] != 105 && name[0] != 117) { return None; }
+    let n = std::decimal::canonical_u64(&name[1..name.len()])?;
+    if n == 8 || n == 16 || n == 32 || n == 64 || n == 128 { return Some(n as usize); }
+    None
+}
+
+fn columns(names: &[u8]) -> Option<Vec<Column>> uses alloc {
+    let mut out: Vec<Column> = vec_new();
+    let mut first = 0usize;
+    for i in 0usize..names.len()+1 {
+        if i < names.len() && names[i] != 32 { continue; }
+        if first == i || out.len() == 256 || !vec_try_reserve(&mut out,1) { return None; }
+        let bits = width(&names[first..i])?;
+        let signed = names[first] == 105 || equal(&names[first..i],b"BigInt");
+        vec_push(&mut out,Column { start: first, end: i, signed: signed, bits: bits });
+        first = i+1;
+    }
+    Some(out)
+}
+
+fn fits(c: Column, value: &[u8]) -> bool {
+    if c.bits == 0 { return c.signed || value[0] != 45; }
+    if c.signed {
+        let n = match std::decimal::parse_i128(&value) { Some(x) => x, None => { return false; }, };
+        if c.bits == 128 { return true; }
+        let limit = 1i128 << ((c.bits-1) as u32);
+        return -limit <= n && n < limit;
+    }
+    let n = match std::decimal::parse_u128(&value) { Some(x) => x, None => { return false; }, };
+    c.bits == 128 || n < (1u128 << (c.bits as u32))
+}
+
+// The JSON scanner already checked syntax. Only these escapes can
+// contribute to an exact decimal. Decode them directly into the row so
+// even a 65,536-digit quoted integer needs a single forward pass.
+fn escaped(s: &[u8]) -> Option<u8> {
+    if s.len() != 6 || s[1] != 117 || s[2] != 48 || s[3] != 48 { return None; }
+    if s[4] == 51 && 48 <= s[5] && s[5] <= 57 { return Some(s[5]); }
+    if s[4] == 50 {
+        if s[5] == 66 || s[5] == 98 { return Some(43); }
+        if s[5] == 68 || s[5] == 100 { return Some(45); }
+    }
+    None
+}
+
+const INVALID: usize = 1;
+const LONG: usize = 2;
+const BOOLEAN: usize = 3;
+const RANGE: usize = 4;
+
+fn cell(s: &[u8], c: Column, out: &mut Vec<u8>) -> usize uses alloc {
+    if equal(&s,b"true") || equal(&s,b"false") {
+        if c.bits != 1 { return BOOLEAN; }
+        let flag = if s[0] == 116 { 49u8 } else { 48u8 };
+        vec_push(&mut out,flag);
+        return 0;
+    }
+    let start = out.len();
+    let quoted = s[0] == 34;
+    let mut pos = if quoted { 1usize } else { 0usize };
+    let end = s.len()-pos;
+    let mut negative = false;
+    let mut count = 0usize;
+    let mut digit = false;
+    while pos < end {
+        if count == MAX_DIGITS { return LONG; }
+        let mut b = s[pos];
+        if quoted && b == 92 {
+            if end-pos < 6 { return INVALID; }
+            b = match escaped(&s[pos..pos+6]) { Some(x) => x, None => { return INVALID; }, };
+            pos += 6;
+        } else { pos += 1; }
+        count += 1;
+        if count == 1 && (b == 43 || b == 45) { negative = b == 45; continue; }
+        if b < 48 || b > 57 { return INVALID; }
+        digit = true;
+        if out.len() == start {
+            if b == 48 { continue; }
+            if negative { vec_push(&mut out,45); }
+        }
+        vec_push(&mut out,b);
+    }
+    if !digit { return INVALID; }
+    if out.len() == start { vec_push(&mut out,48); }
+    if !fits(c,&out[start..out.len()]) { return RANGE; }
+    0
+}
+
+fn show(n: usize) uses io,alloc {
+    let text = match digits(n as u64) { Some(s) => s, None => { return; }, };
+    eprint_bytes(&text);
+}
+
+fn prefix(batch: bool, i: usize) uses io,alloc {
+    if batch { eprint_bytes(b"input row "); show(i); eprint_bytes(b": "); }
+    else { eprint_bytes(b"--input: "); }
+}
+
+fn row(s: &[u8], names: &[u8], types: &[Column], batch: bool, i: usize, out: &mut Vec<u8>) -> bool uses io,alloc {
+    let array = s[0] == 91;
+    let mut n = 1usize;
+    if array { n = match std::json::count(&s,0) { Some(x) => x, None => 0, }; }
+    if n != types.len() {
+        prefix(batch,i);
+        eprint_bytes(b"expected "); show(types.len()); eprint_bytes(b" input coordinates, got "); show(n);
+        eprint_bytes(b"\n");
+        return false;
+    }
+    let mut pos = 1usize;
+    for j in 0usize..n {
+        let mut a = 0usize;
+        let mut b = s.len();
+        if array {
+            let part = match element(&s,pos) { Some(x) => x, None => { return false; }, };
+            a = part.start;
+            b = part.limit;
+            pos = part.next;
+        }
+        let c = types[j];
+        let code = cell(&s[a..b],c,&mut out);
+        if code != 0 {
+            prefix(batch,i);
+            if code == LONG { eprint_bytes(b"an integer has more than 65536 digits\n"); }
+            else if code == INVALID {
+                if s[a] == 45 || (48 <= s[a] && s[a] <= 57) {
+                    if b-a <= 40 { eprint_bytes(&s[a..b]); }
+                    else { eprint_bytes(&s[a..a+40]); eprint_bytes(b"..."); }
+                    eprint_bytes(b" is not an exact integer. Write all of its digits, in a string if a tool rounds large numbers\n");
+                } else { eprint_bytes(b"expected an integer, a decimal string or a boolean\n"); }
+            }
+            else {
+                eprint_bytes(b"coordinate "); show(j+1);
+                if code == RANGE { eprint_bytes(b" is outside the range of "); }
+                else { eprint_bytes(b" needs "); }
+                eprint_bytes(&names[c.start..c.end]);
+                eprint_bytes(b"\n");
+            }
+            return false;
+        }
+        let separator = if j+1 == n { 10u8 } else { 32u8 };
+        vec_push(&mut out,separator);
+    }
+    true
+}
+
+// Sort just the byte ranges, retaining each row's index. If several
+// groups repeat, report the first duplicate in the original row order.
+fn distinct(data: &[u8], keys: &mut [Key]) -> bool uses io,alloc {
+    if !std::byte_index::sort(&data,&mut keys) { eprint_bytes(b"cannot sort inputs\n"); return false; }
+    let mut first = MAX_ROWS;
+    let mut second = MAX_ROWS;
+    let mut low = MAX_ROWS;
+    for i in 0usize..keys.len() {
+        let index = keys[i].value;
+        if i == 0 || !equal(&data[keys[i-1].start..keys[i-1].end],&data[keys[i].start..keys[i].end]) {
+            low = index;
+            continue;
+        }
+        let mut high = index;
+        if index < low { high = low; low = index; }
+        if high < second { first = low; second = high; }
+    }
+    if second == MAX_ROWS { return true; }
+    eprint_bytes(b"duplicate --inputs rows "); show(first); eprint_bytes(b" and "); show(second); eprint_bytes(b"\n");
+    false
+}
+
+fn parse(doc: &[u8], names: &[u8], types: &[Column], batch: bool) -> bool uses io,alloc {
+    let mut out: Vec<u8> = vec_new();
+    // Separated decimal digits are no longer than the JSON spelling,
+    // except for the final LF of a scalar.
+    if !vec_try_reserve(&mut out,doc.len()+1) { eprint_bytes(b"cannot allocate rows\n"); return false; }
+    if batch {
+        if doc[0] != 91 { eprint_bytes(b"--inputs: expected an array of rows\n"); return false; }
+        let mut keys: Vec<Key> = vec_new();
+        let mut p = 1usize;
+        while p < doc.len()-1 {
+            if keys.len() >= MAX_ROWS { eprint_bytes(b"--inputs needs 1..=65536 rows\n"); return false; }
+            let part = match element(&doc,p) { Some(x) => x, None => { return false; }, };
+            let start = out.len();
+            let i = keys.len();
+            if !row(&doc[part.start..part.limit],&names,&types,true,i,&mut out) { return false; }
+            if !vec_try_reserve(&mut keys,1) { eprint_bytes(b"cannot allocate row index\n"); return false; }
+            vec_push(&mut keys,Key { start: start, end: out.len(), value: i });
+            p = part.next;
+        }
+        if keys.len() == 0 { eprint_bytes(b"--inputs needs 1..=65536 rows\n"); return false; }
+        if !distinct(&out,&mut keys) { return false; }
+    } else if !row(&doc,&names,&types,false,0,&mut out) { return false; }
+    print_bytes(&out);
+    true
+}
+
+fn read_input(length: i64, path: &[u8], batch: bool) -> Option<Vec<u8>> uses io,fs,alloc {
+    if length != -2 {
+        if !batch || length <= 0 || length > path.len() as i64 {
+            eprint_bytes(b"usage: rows batch TYPES FILE\n"); return None;
+        }
+        let loaded = match std::file_snapshot::read(&path[0..length as usize],MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(_) => { eprint_bytes(b"cannot read a stable --inputs file of at most 16 MiB\n"); return None; },
+        };
+        return Some(loaded);
+    }
+    let mut data: Vec<u8> = vec_new();
+    while true {
+        let c = match read_byte() { Some(x) => x, None => { break; }, };
+        if data.len() == MAX_BYTES { eprint_bytes(b"input exceeds 16 MiB\n"); return None; }
+        if !vec_try_reserve(&mut data,1) { eprint_bytes(b"cannot allocate input\n"); return None; }
+        vec_push(&mut data,c);
+    }
+    Some(data)
+}
+
+fn main() -> u8 uses env,io,alloc,fs {
+    let mut mode = [0u8;6];
+    let mut names = [0u8;2048];
+    let mut extra = [0u8;1];
+    let mut path = [0u8;4096];
+    let a = os_arg(1,&mut mode);
+    let b = os_arg(2,&mut names);
+    let length = os_arg(3,&mut path);
+    if a <= 0 || b <= 0 || a > mode.len() as i64 || b > names.len() as i64 || os_arg(4,&mut extra) != -2 {
+        eprint_bytes(b"usage: rows single TYPES or rows batch TYPES [FILE]\n"); return 1;
+    }
+    let batch = equal(&mode[0..a as usize],b"batch");
+    if !batch && !equal(&mode[0..a as usize],b"single") { eprint_bytes(b"expected single or batch\n"); return 1; }
+    let types = match columns(&names[0..b as usize]) {
+        Some(xs) => xs,
+        None => { eprint_bytes(b"expected 1..=256 bool or integer input types\n"); return 1; },
+    };
+    let data = match read_input(length,&path,batch) { Some(bytes) => bytes, None => { return 1; }, };
+    let doc = match std::json_text::compact(&data) {
+        Some(d) => d,
+        None => {
+            if batch { eprint_bytes(b"invalid --inputs JSON\n"); }
+            else { eprint_bytes(b"invalid --input JSON\n"); }
+            return 1;
+        },
+    };
+    if parse(&doc,&names,&types,batch) { 0 } else { 1 }
+}

@@ -115,20 +115,20 @@ tables and compares the validator with a model of ownership at joins.
 
 ## Reproduce
 
-Use the pinned Rust and Lean versions from the repository, Bash, jq and
+Use the pinned Lean version from the repository, a C11 compiler, Bash, jq and
 the native Linux release tools from the `s1-proofs` job. Run from the
-repository root in a frozen source tree with its own Cargo target directory.
+repository root in a frozen source tree.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
-cargo fetch --locked
-cargo build --release --locked --offline -p kamotsu
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/lean/tests/check_tokens.sh
-bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/release/kamotsu
+bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/makoto/bin/kamotsu
 ```
 
-`--release` selects the Rust build for the observer. Without `--kamotsu`,
+`--release` selects the optimized C build of the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
 native releases. Without `--controls`, it observes the 141 original programs
 and skips their source mutations.
@@ -147,21 +147,26 @@ and their 145 source edits across 19 array, branch and loop families.
 Each [fixture](inputs/fixtures) specifies the program parameters, expected
 Core identity, obligation count, changed rows and concrete counterexamples.
 An edit replaces fields of the original parameters. Makoto renders both the
-source and the expected Lean shape before the Rust observer runs. The
+source and the expected Lean shape before the observer runs. The
 [case planner](case_plan/src/main.mkt) reads this same batch and expands
 the ordered module and theorem names, including a separate counterexample
 for each open goal in a multi-goal edit. The 19 families account for
 3,095 baseline obligations and 4,875 obligations in the changed programs.
 
 Run `formal/lean/audit/S1/inventory.sh --controls` for the independent
-constructor audit. The [reviewed lists](inventory/rules) bind each Rust
-enum and Lean constructor family to its source file. The 24 controls
-include operator expansion, renamed constructors, mismatched host and heap
-operations and the six excluded arbitrary-precision constructors. The
-[host audit](inventory/hosts/src/main.mkt) checks 52 Rust records against
+constructor audit. The [reviewed lists](inventory/rules) bind each choice of
+the [Core schema](../../../../toolchain/core/execution.mkt) and each Lean
+constructor family to its source file. For the choices that language 0.1
+had too, the shorter list may only leave names out. `SpecKind` is the one
+choice whose order in the schema differs from the reviewed list, so its
+names are compared without their order. The 24 controls
+include an added choice, a repeated operator number, renamed constructors,
+mismatched host and heap operations and the six excluded arbitrary-precision
+constructors. The [host audit](inventory/hosts/src/main.mkt) checks the 52
+records that the [production observer](observers/production.mkt) prints against
 51 standard declarations and the built-in wipe rule. It generates
 `HostTable.lean` from the contract clauses and `HostObserved.lean` from
-the Rust signatures. The Windows audit reads the same status and write
+the recorded signatures. The Windows audit reads the same status and write
 bounds with `--shapes`. A new host operation requires review of both
 the inventory and the Lean model.
 
@@ -171,7 +176,7 @@ batch above. It generates the signed programs and their models from the
 same decimal bounds, checks source edit sites and binds concrete samples
 to observed goals. [Lean templates](render/templates) supply the proof
 scripts. The [production driver](../../../native/s1_production/README.md)
-checks Rust observations, projects the ordered goals and checks releases.
+checks the observations, projects the ordered goals and checks releases.
 With controls on or off,
 the 77 files including two support modules matched the original generators
 byte for byte. Run `formal/lean/audit/S1/render/test.sh` to check the ten
@@ -183,9 +188,9 @@ six missing-contract diagnostics to name their expected first callers.
 The [matrix checks](render/matrix/src/main.mkt) compare binder names,
 carriers and changed digest positions in the original observer order.
 They also produce all 729 call sources and compare 1,104 drop decisions
-with the Rust validator. Run `formal/lean/audit/S1/render/matrix/test.sh`
+with the production validator. Run `formal/lean/audit/S1/render/matrix/test.sh`
 to exercise the call matrix and changed-row tests. Pass a compiled
-[drop observer](drop_matrix.rs) as its sole argument to compare the full
+[drop observer](observers/drops.mkt) as its sole argument to compare the full
 validator output and check missing, reordered and altered rows.
 
 The [decoder controls](inputs/controls/src/main.mkt) apply 50 independent
@@ -269,17 +274,17 @@ their results separately.
   proves that the guarded write and result facts characterize the permitted
   replies. The caller owes no host precondition. The adapter supplies the
   H4 argument tuple. The [host table check](inventory/hosts/src/main.mkt) compares all 52
-  Rust signatures, return types and effects with the 51 standard declarations
+  recorded signatures, return types and effects with the 51 standard declarations
   and the built-in wipe rule. Lean compares the extracted status and window
   shapes to its table for every record. Stat calls may return fresh data
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
-  The controls change 13 declarations and seven Rust records individually.
+  The controls change 13 declarations and seven observed records individually.
   Four changed shapes still parse, and Lean checks that they disagree with
   the model. [HostBuffers](HostBuffers.lean) proves the corresponding
   integer sequence facts in both directions. The [Windows gate audit](real_goals.md#the-two-gate-bounds)
   applies the random-byte case to a loop and checks two released statements.
   The [host signature and dispatch audit](real_goals.md#windows-host-call-sites)
-  checks all 52 host signatures against Rust and visits the 57 call sites
+  checks all 52 host signatures against the compiler and visits the 57 call sites
   in the five Windows rules v2 programs. The same archive command checks
   [typed host calls](real_goals.md#host-calls-on-typed-stores), buffer
   updates and immediate reuse after success or error. The
@@ -335,7 +340,7 @@ With the prerequisites above, select the heap proof and its controls alone.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --release --jobs 3 --heap-only \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 [HeapRecords](HeapRecords.lean) constructs the generic Core declarations
@@ -387,7 +392,7 @@ one with `U0007` and name its actual caller.
 The proof takes element formation, layouts, ownership and the Copy
 bound for extension from the checked program. The wrapper argument
 adapter covers direct root arguments and simple returns. General
-argument evaluation, projected loans, the Rust symbolic executor,
+argument evaluation, projected loans, the symbolic executor,
 destructors, allocator internals and the generated C implementation
 remain outside this correspondence.
 
@@ -398,7 +403,7 @@ the same toolchain and observer prerequisites as for the direct calls.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [Makoto planner](render/src/reserve.mkt) combines the heap proof
@@ -458,12 +463,12 @@ initialization of spare elements, alignment, enforcement of permissions
 by raw pointers, destructor behavior, concurrent accesses and the C
 implementation of allocation, copy and free open.
 The zeroed-tail argument applies to the process helper
-in [tasks.rs](../../../../crates/makoto-cgen/src/tasks.rs). The library
+`mk_heap_realloc` in [the C text](../../../../toolchain/cgen/cg_files.mkt). The library
 and scheduler have distinct reallocation paths.
 
 ### Checked addition and scheduled execution
 
-[production.rs](production.rs) observes the checked program, its canonical
+The [observer](observers/production.mkt) prints the checked program, its canonical
 bytes, and every raw obligation and emitted statement. Binder occurrences
 are indexed by position. [Production](Production.lean) recovers the two
 operand slots and bound and checks the whole declaration and statement
@@ -775,7 +780,7 @@ and instruction sequence and reads the literal arguments, stores and
 contract values. [ProjectionGoals](ProjectionGoals.lean) constructs the
 ordered conditions. [ProjectionTerms](ProjectionTerms.lean) interprets
 the typed expressions and [ProjectionPrint](ProjectionPrint.lean) checks
-the binder scopes and printed statements. The [observer](production.rs)
+the binder scopes and printed statements. The [observer](observers/production.mkt)
 exports the raw terms before proof search. The [comparison](render/fixtures/Projection.json)
 also checks the definitions, statement digests and changed rows.
 
@@ -846,17 +851,17 @@ Run the focused proof and validator comparison from the repository root.
 The Makoto matrix checker uses `KAMOTSU` or the `kamotsu` on PATH.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
+export LEAN_NUM_THREADS=2
 bash formal/lean/audit/S1/check.sh --release --drops-only
-cargo test --locked --offline -p makoto-validate
+sh toolchain/validate/check.sh target/toolchain/makoto-seed
 ```
 
-The [validator](../../../../crates/makoto-validate/src/validate.rs)
+The [validator](../../../../toolchain/validate/val_flow.mkt)
 records a hole when a field is dropped. A hole on either incoming path
 blocks an overlapping read or drop. Replacing an owner requires a hole
 on every incoming path. If every child might have been dropped but some
 child can still be live, the parent might still owe a destructor.
-The [regressions](../../../../crates/makoto-validate/src/validate/profile_02.rs)
+The [regressions](../../../../toolchain/validate/cases/profile_02.txt)
 exercise early returns, nested conditionals, a loop break, and two
 branches that release opposite fields before releasing the tail.
 
@@ -895,7 +900,7 @@ contents of the three byte vectors, it also proves that the sibling
 of the released field remains readable after the tail is released.
 Dropping this last vector clears the root.
 
-The [probe](drop_matrix.rs) enumerates eight drop sets in each arm
+The [probe](observers/drops.mkt) enumerates eight drop sets in each arm
 and eight continuations in each of two modes. One mode drops the
 remaining vectors and returns. The other replaces the missing owners
 of a mutable reference before return. All 1,024 verdicts agree with
@@ -920,7 +925,7 @@ tracked place. The linear probe treats unpacking followed by dropping
 the payload as one transfer. It counts replacement payloads as incoming
 owners. It does not track where their storage was allocated. The
 proof does not derive the layout, frame alignment, or the analysis
-of arbitrary Core programs from the Rust implementation. The observer
+of arbitrary Core programs from the compiler. The observer
 checks a finite family of hand-built Core tables. It generates no
 source release or new Ukehi obligations.
 
@@ -1469,16 +1474,15 @@ an operator, move an operand or read a future result.
 [Division controls](SignedTreeDivisionControls.lean) cover all four sign
 combinations, the two domain faults and the resulting array contents.
 
-The [native interval rule](../../../../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+The [native interval rule](../../../../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-signed-ranges/1`. It bounds quotients using the
 four corners of operand intervals when the divisor interval excludes
 zero. It bounds remainders using the dividend's sign and magnitude
 and the largest divisor magnitude. Verification rejected four rehashed
 edits apiece to Quotient's `s15.overflow.1` and NegativeDivisor's
 `s16.overflow.1`. The edits selected the frame or plain profile,
-removed the prepared flag or zeroed the weights. The Rust interval
-derivation remains trusted. For a focused replay run
-`cargo test --release --locked --offline -p kamotsu --lib signed_ranges_for_truncating_division`.
+removed the prepared flag or zeroed the weights. The interval
+derivation remains trusted.
 The SignedTree proof fixes one helper site, three distinct arrays and
 one moved box. Branches between arithmetic steps remain open.
 
@@ -1556,9 +1560,8 @@ The [two fixtures](inputs/fixtures/FrameLoop.json) cover 66 obligations. Left wa
 byte before the first write. Right watches the exclusive end of the
 second write. The full audit with `--controls` above also checks two
 overlaps, a tighter exit threshold and five malformed Core variants.
-Each source edit reopens exactly one row. For a focused native check,
-run `cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_preserve_explicit_loop_frames`.
-The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+Each source edit reopens exactly one row.
+The [native matcher](../../../../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-frame-reads/1` to relate the joined read to the
 incoming cut read. Verification refused four rehashed changes to
 `main::fill#s1.invariant_preserved.2` using the branch profile, the
@@ -1606,12 +1609,11 @@ invariant pairs, the inner reset and the moving index.
 [MultiFrameControls](MultiFrameControls.lean) checks five executions,
 six offset choices and six combinations of entry and cut limits.
 
-The [native matcher](../../../../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+The [native matcher](../../../../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-offset-frames/1` for the two inner preservation
 rows in each program. It bounds each splice relative to the watched
-base using premises active on that path. Rust matching and interval
-inference remain trusted. For a focused replay run
-`cargo test --release --locked --offline -p kamotsu --lib joined_slice_reads_across_two_changing_counters`.
+base using premises active on that path. The matching and the interval
+inference remain trusted.
 For both programs the verifier rejected four rehashed edits to
 `main::fill#s6.invariant_preserved.2` selecting the earlier frame profile,
 selecting the plain profile, removing the prepared flag or zeroing the weights.
@@ -1687,7 +1689,7 @@ These eight prove `Guarded` and refute both `Safe` and `Apart`. Fourteen
 edits reopen fifteen rows. Overlap uses a reply permitted by the helper
 contract. BothBad copies an actual byte that changes the guard outcome.
 [BlendReadProof](BlendReadProof.lean) proves the semantic steps of the
-native branch read rule. Matching these steps to Rust terms remains
+native branch read rule. Matching these steps to the compiler's terms remains
 trusted. The [execution examples](BlendRunExamples.lean)
 also check changed bytes after grants, declined allocations and faults
 at each of the five arithmetic sites.
@@ -1809,7 +1811,7 @@ and omits its false default on the wire. The private procedure proofs
 exclude that attribute. Register clearing needs a machine-code proof.
 Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an interpretation
-of the remaining decoded programs and contracts, a proof relating the Rust
+of the remaining decoded programs and contracts, a proof relating the compiler's
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
@@ -1830,6 +1832,6 @@ Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
-of the Rust implementation.
-The Rust observer and release identity checks remain outside Lean. A change
+of the compiler.
+The observer and release identity checks remain outside Lean. A change
 in that boundary must be reflected in the [task list](../../../../docs/native-proof-tasks.md).

@@ -1,0 +1,165 @@
+// S2-22, stored Core only. Source lowering is checked independently.
+mod wire;
+mod declarations;
+mod execution;
+mod specs;
+mod program;
+mod effects;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn digest(data: &[u8]) -> Option<[u8;64]> uses alloc {
+    let mut hash = std::sha256::stream();
+    let zero = [0u8];
+    if !std::sha256::update(&mut hash,b"makoto.core.v1")
+        || !std::sha256::update(&mut hash,&zero)
+        || !std::sha256::update(&mut hash,&data) { return None; }
+    std::sha256::finalize(&hash)
+}
+
+fn schema(extended: bool) -> Option<wire::Layout> uses alloc {
+    let mut s = wire::schema();
+    declarations::define(&mut s,extended);
+    specs::define(&mut s,extended);
+    execution::define(&mut s,extended);
+    wire::link(&s)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let added = equal(&mode,b"added-02");
+    let check = equal(&mode,b"check") || equal(&mode,b"check-02");
+    let extended = added || equal(&mode,b"encode-02") || equal(&mode,b"check-02");
+    if !check && !extended && !equal(&mode,b"encode") { return None; }
+    let arg = if extended { 3usize } else { 2usize };
+    let path = path_argument(arg)?;
+    let mut tail = [0u8;1];
+    if os_arg(arg+1,&mut tail) != -2 { return None; }
+    let input = match std::file_snapshot::read(&path,16777216) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let layout = schema(extended)?;
+    let mut root = wire::root(&layout);
+    if extended {
+        let name = path_argument(2)?;
+        let ty = wire::named(&layout,&name)?;
+        root = ty;
+    }
+    let p = program::decode(&layout,root,&input)?;
+    let bytes = program::canonical(&layout,root,&p)?;
+    if extended {
+        let again = program::decode(&layout,root,&bytes)?;
+        if !program::same(&p,&again) { return None; }
+        let encoded = program::canonical(&layout,root,&again)?;
+        if std::byte_index::compare(&encoded,&bytes) != 0 { return None; }
+    }
+    if added {
+        let name = path_argument(2)?;
+        let yes = program::added(&layout,&name,&p)?;
+        if yes { print_bytes(b"true"); } else { print_bytes(b"false"); }
+    } else if check {
+        // emit-core adds one LF outside the hashed document.
+        let n = input.len();
+        if n == 0 || input[n-1] != 10 { return None; }
+        let stored = digest(&input[0..n-1])?;
+        let rebuilt = digest(&bytes)?;
+        if std::byte_index::compare(&bytes,&input[0..n-1]) != 0 || !equal(&stored,&rebuilt) { return None; }
+        print_bytes(b"sha256:");
+        print_bytes(&rebuilt);
+    } else {
+        print_bytes(&bytes);
+    }
+    println();
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid Core command, unsupported value or noncanonical input\n"); 1 },
+    }
+}
+
+// Exercise the typed operations independently of the JSON controls.
+fn check_effects(s: &wire::Layout) -> Option<()> uses alloc {
+    let expected = b"io alloc fs net time rand env thread ";
+    let mut start = 0usize;
+    let mut k = 0usize;
+    for i in 0usize..expected.len() {
+        if expected[i] == 32 {
+            let name = effects::name(&s,k)?;
+            assert equal(&name,&expected[start..i]);
+            assert effects::from_name(&s,&name) == Some(k);
+            start = i+1;
+            k += 1;
+        }
+    }
+    assert k == 8 && effects::from_name(&s,b"ffi") == None;
+    let order = [7usize,0,3,0];
+    assert !effects::canonical(&order);
+    let unique = effects::normalize(&order)?;
+    assert unique.len() == 3 && unique[0] == 0 && unique[1] == 3 && unique[2] == 7;
+    assert effects::canonical(&unique);
+    let time = [4usize];
+    let combined = effects::union(&time,&unique)?;
+    assert combined.len() == 4 && combined[0] == 0 && combined[1] == 3;
+    assert combined[2] == 4 && combined[3] == 7;
+    let net = [3usize];
+    let fs = [2usize];
+    assert effects::subset(&net,&unique) && !effects::subset(&fs,&unique);
+    Some(())
+}
+
+fn check_variants(s: &wire::Layout) -> Option<()> uses alloc {
+    let ty = wire::named(&s,b"EnumDef")?;
+    let unit = program::decode(&s,ty,b"{\"name\":{\"module\":\"m\",\"name\":\"E\"},\"variants\":[\"A\",\"B\"],\"span\":{\"file\":0,\"lo\":1,\"hi\":2}}")?;
+    assert program::has_payloads(&s,&unit) == Some(false);
+    let empty = program::payload(&s,&unit,1)?;
+    assert equal(&empty,b"[]");
+    let data = program::decode(&s,ty,b"{\"name\":{\"module\":\"m\",\"name\":\"E\"},\"variants\":[\"A\",\"B\"],\"payloads\":[[],[{\"Int\":\"U8\"},\"Bool\"]],\"span\":{\"file\":0,\"lo\":1,\"hi\":2}}")?;
+    assert program::has_payloads(&s,&data) == Some(true);
+    let fields = program::payload(&s,&data,1)?;
+    assert equal(&fields,b"[{\"Int\":\"U8\"},\"Bool\"]");
+    let absent = program::payload(&s,&data,2)?;
+    assert equal(&absent,b"[]");
+    Some(())
+}
+
+fn check_constants(s: &wire::Layout) -> Option<()> uses alloc {
+    let ty = wire::named(&s,b"ConstVal")?;
+    let wide = program::decode(&s,ty,b"{\"Int\":{\"ty\":\"U128\",\"value\":\"340282366920938463463374607431768211455\"}}")?;
+    assert program::as_signed(&s,&wide) == None;
+    let biggest = program::as_integer(&s,&wide)?;
+    let kinds = wire::named(&s,b"IntTy")?;
+    assert wire::tag(&s,kinds,biggest.ty,b"U128") && !biggest.negative && biggest.magnitude == u128::MAX;
+    let constructed = program::integer(&s,biggest)?;
+    assert program::same(&wide,&constructed);
+    let signed = program::decode(&s,ty,b"{\"Int\":{\"ty\":\"I128\",\"value\":\"-5\"}}")?;
+    let small = program::as_integer(&s,&signed)?;
+    assert wire::tag(&s,kinds,small.ty,b"I128") && small.negative && small.magnitude == 5;
+    assert program::as_signed(&s,&signed) == Some(-5i128);
+    let minimum = program::signed(&s,small.ty,i128::MIN)?;
+    assert program::as_signed(&s,&minimum) == Some(i128::MIN);
+    let flag = program::decode(&s,ty,b"{\"Bool\":true}")?;
+    match program::as_integer(&s,&flag) { None => {}, Some(_) => { return None; }, }
+    let byte = program::decode(&s,ty,b"{\"Int\":{\"ty\":\"U8\",\"value\":\"255\"}}")?;
+    let n = program::as_integer(&s,&byte)?;
+    let a = program::integer(&s,n)?;
+    let b = program::signed(&s,n.ty,255)?;
+    assert program::same(&byte,&a) && program::same(&a,&b);
+    match program::signed(&s,n.ty,256) { None => {}, Some(_) => { return None; }, }
+    Some(())
+}
+
+fn operations() -> Option<()> uses alloc {
+    let s = schema(true)?;
+    check_effects(&s)?;
+    check_variants(&s)?;
+    check_constants(&s)
+}
+
+#[test]
+fn services_profile_operations() uses alloc {
+    match operations() { Some(_) => {}, None => { assert false; }, }
+}

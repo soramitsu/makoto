@@ -1,6 +1,6 @@
 //! Compact symbolic fits followed by exact, full-state fallback.
 use super::{
-    predicate, Context, Decision, Feature, Function, Key, Test, MAX_DECISIONS, MAX_DEPTH,
+    predicate, Context, Decision, Feature, Function, Key, Test, MAX_DEPTH,
     MAX_NODES, MAX_OUTPUTS, MAX_WIDTH,
 };
 use crate::sequence::stop::train::Classifier;
@@ -71,32 +71,6 @@ impl<const SYMBOLIC: bool> Classifier for Learner<SYMBOLIC> {
         }
         Some(Function::Table(keys))
     }
-}
-
-pub(super) fn fit<const SYMBOLIC: bool>(data: &[Decision<'_>]) -> Result<Function, String> {
-    let first = data.first().ok_or("expected a decision")?;
-    let (w, c) = (first.context.len(), first.row.len());
-    if w > MAX_WIDTH || !(1..=MAX_OUTPUTS).contains(&c) || data.len() > MAX_DECISIONS {
-        return Err("invalid decision dimensions or sample count".into());
-    }
-    let mut learner = Learner::<SYMBOLIC>::new(w, c);
-    for d in data {
-        if d.row.len() != c || d.context.len() != w {
-            return Err("inconsistent decision dimensions".into());
-        }
-        let mut x = [0; MAX_WIDTH];
-        x[..w].copy_from_slice(d.context);
-        learner
-            .observe(d.row, &x, d.index, d.stop, &mut ())
-            .ok_or("invalid decision")?;
-    }
-    learner.select(c).ok_or_else(|| {
-        if SYMBOLIC {
-            "conflicting decisions or no symbolic stop rule found within the search budget".into()
-        } else {
-            "conflicting decisions at the same state and position".into()
-        }
-    })
 }
 
 fn canonical(p: Function) -> Function {

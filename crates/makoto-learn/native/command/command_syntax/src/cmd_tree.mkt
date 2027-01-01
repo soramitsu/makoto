@@ -1,0 +1,145 @@
+use cmd_host::{entry, request};
+use cmd_value::{field, put_key, put_map, put_text};
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::push;
+
+const SYNTAX: u8 = 13;
+/// The bytes of a node before its word.
+const HEAD: usize = 17;
+
+/// The number in the four bytes from `at` on, or 0 when they are not there.
+fn word(s: &[u8], at: usize) -> usize {
+    if at >= s.len() || s.len() - at < 4 {
+        return 0;
+    }
+    (s[at] as usize)
+        | (s[at + 1] as usize) << 8
+        | (s[at + 2] as usize) << 16
+        | (s[at + 3] as usize) << 24
+}
+
+pub fn decode(bytes: Vec<u8>) -> Result<Option<Tree>, Error> {
+    if bytes.len() == 0 {
+        return Ok(None);
+    }
+    let mut nodes: Vec<Node> = vec_new();
+    let mut from: usize = 0;
+    while from < bytes.len()
+        invariant from <= bytes.len()
+        decreases bytes.len() - from
+    {
+        if bytes.len() - from < HEAD {
+            return Ok(None);
+        }
+        let start = from + HEAD;
+        let long = word(&bytes, from + 13);
+        if long > bytes.len() - start {
+            return Ok(None);
+        }
+        let node = Node {
+            at: Span { start: word(&bytes, from), end: word(&bytes, from + 4) },
+            after: word(&bytes, from + 8),
+            list: bytes[from + 12] == 1,
+            word: Span { start: start, end: start + long },
+        };
+        push(&mut nodes, node)?;
+        from = start + long;
+    }
+    Ok(Some(Tree { bytes: bytes, nodes: nodes }))
+}
+
+pub fn tree(source: &[u8], specification: bool) -> Result<Option<Tree>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "role");
+    if specification {
+        put_text(&mut b, "spec");
+    } else {
+        put_text(&mut b, "impl");
+    }
+    put_key(&mut b, "tree");
+    put_text(&mut b, &source);
+    let v = request(SYNTAX, b)?;
+    if field(&v, 0, "invalid") != None {
+        return Ok(None);
+    }
+    let bytes = entry(&v, "nodes")?;
+    let made = decode(bytes);
+    match made {
+        Ok(t) => Ok(t),
+        // Only a refused reservation ends the decoder without a result.
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn is(t: &Tree, i: usize, s: &[u8]) -> bool {
+    if i >= t.nodes.len() {
+        return false;
+    }
+    let x = t.nodes[i].word;
+    if x.start > x.end || x.end > t.bytes.len() {
+        return false;
+    }
+    equal(&t.bytes[x.start..x.end], &s)
+}
+
+pub fn is_list(t: &Tree, i: usize) -> bool {
+    i < t.nodes.len() && t.nodes[i].list
+}
+
+pub fn place(t: &Tree, i: usize) -> Span {
+    if i < t.nodes.len() { t.nodes[i].at } else { Span { start: 0, end: 0 } }
+}
+
+pub fn stop(t: &Tree, i: usize) -> usize {
+    let n: usize = t.nodes.len();
+    if i >= n || t.nodes[i].after > n { n } else { t.nodes[i].after }
+}
+
+pub fn next(t: &Tree, i: usize) -> usize {
+    if i < t.nodes.len() && t.nodes[i].after > i { t.nodes[i].after } else { i + 1 }
+}
+
+pub fn part(t: &Tree, i: usize, s: &[u8]) -> Option<usize> {
+    let end = stop(&t, i);
+    if i >= end {
+        return None;
+    }
+    let mut k = i + 1;
+    while k < end
+        invariant i < k && end <= t.nodes.len()
+        decreases end - k
+    {
+        if is(&t, k, &s) {
+            return Some(k);
+        }
+        k = next(&t, k);
+    }
+    None
+}
+
+pub fn item(t: &Tree, kind: &[u8], name: &[u8]) -> Option<usize> {
+    let end = stop(&t, 0);
+    if end < 2 {
+        return None;
+    }
+    let mut k: usize = 1;
+    while k < end
+        invariant k > 0 && end <= t.nodes.len()
+        decreases end - k
+    {
+        if is(&t, k, "item") {
+            match part(&t, k, &kind) {
+                Some(f) => if f < usize::MAX
+                    && is(&t, f + 1, &name)
+                    && part(&t, f, "generics") == None {
+                    return Some(f);
+                },
+                None => {}
+            }
+        }
+        k = next(&t, k);
+    }
+    None
+}

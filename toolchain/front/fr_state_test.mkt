@@ -1,0 +1,201 @@
+// The shared state: tables, types, errors, probes and abandoned attempts.
+use fr_state::Env;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::say;
+use fr_state::say_ty;
+use fr_state::set;
+use fr_state::text;
+use fr_state::ty0;
+use fr_state::ty1;
+
+fn passed(r: Option<bool>) -> bool { match r { Some(ok) => ok, None => false, } }
+
+fn said(e: &Env, i: usize, words: &[u8]) -> bool uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    diag::put_message(&mut t, &e.diags, i);
+    if t.len() != words.len() { return false; }
+    let mut k = 0usize;
+    while k < t.len() {
+        if t[k] != words[k] { return false; }
+        k += 1;
+    }
+    true
+}
+
+fn at(lo: usize) -> diag::Span { diag::span(0, lo, lo + 1) }
+
+fn types_are_shared_and_named_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let main = text(&mut e, b"main");
+    let m = fr_state::add_module(&mut e, main);
+    let name = text(&mut e, b"Pair");
+    let item = syn_ast::node6(&mut e.tree, syn_ast::STRUCT_ITEM, at(0), 0, 0, 0, 0, 0, 0);
+    syn_ast::field(&mut e.tree, 0);
+    syn_ast::field(&mut e.tree, 0);
+    let src = fr_state::source(&mut e, item, fr_state::ctx(m, syn_ast::ROLE_IMPL));
+    let pair = fr_state::add_type(&mut e, src, name, fr_state::FORM_STRUCT, true);
+    assert pair == 0;
+    let byte = ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    let again = ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    assert byte == again;
+    let four = fr_state::ty_array(&mut e, byte, 4);
+    let five = fr_state::ty_array(&mut e, byte, 5);
+    assert four != five;
+    let nominal = ty1(&mut e, core_ids::TY_STRUCT, 0);
+    let elements = [four as usize, nominal as usize];
+    let types = fr_state::list(&mut e, &elements);
+    let tuple = fr_state::tuple_ty(&mut e, types);
+    let failure = fr_state::alloc_error_ty(&mut e);
+    let done = fr_state::result_ty(&mut e, tuple, failure);
+    let maybe = ty1(&mut e, core_ids::TY_OPTION, done);
+    say_ty(&mut e, maybe);
+    fail(&mut e, fr_codes::TYPE_MISMATCH, at(3));
+    assert said(&e, 0, b"Option<Result<([u8; 4], Pair), AllocError>>");
+    // Types without a source item follow the source types by first use.
+    assert fr_state::part(&e, tuple) == 1 && fr_state::part(&e, failure) == 2 && fr_state::part(&e, done) == 3;
+    let same = fr_state::list(&mut e, &elements);
+    let repeated = fr_state::tuple_ty(&mut e, same);
+    assert repeated == tuple;
+    // A type that another module built is found again.
+    let inner = core_types::ty_int(&mut e.img, core_ids::INTTY_U8);
+    let outside = core_types::ty_array(&mut e.img, inner, 4);
+    assert outside != four;
+    let shared = fr_state::share(&mut e, outside);
+    assert shared == four;
+    let bool_ty = ty0(&mut e, core_ids::TY_BOOL);
+    let map = fr_state::ty_map(&mut e, bool_ty, maybe);
+    let words = fr_state::ty_map(&mut e, bool_ty, maybe);
+    assert map == words && fr_state::part2(&e, map) == maybe;
+    Some(true)
+}
+
+#[test]
+fn types_are_shared_and_named() uses alloc { assert passed(types_are_shared_and_named_body()); }
+
+fn a_probe_reports_and_remembers_nothing_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let entry = fr_state::record(&mut e, 1);
+    e.quiet += 1;
+    err(&mut e, fr_codes::UNKNOWN_NAME, at(0), b"lost");
+    fr_state::label(&mut e, at(1), b"lost too");
+    set(&mut e, entry, 0, fr_state::BUSY);
+    fr_state::settle(&mut e, entry, 0, false);
+    e.quiet -= 1;
+    assert diag::count(&e.diags) == 0 && h(&e, entry, 0) == fr_state::TODO;
+    say(&mut e, b"kept");
+    fail(&mut e, fr_codes::UNKNOWN_NAME, at(0));
+    fr_state::settle(&mut e, entry, 0, false);
+    assert said(&e, 0, b"kept") && diag::has_code(&e.diags, 0, b"E0330") && h(&e, entry, 0) == fr_state::FAILED;
+    Some(true)
+}
+
+#[test]
+fn a_probe_reports_and_remembers_nothing() uses alloc { assert passed(a_probe_reports_and_remembers_nothing_body()); }
+
+// One rule fails for good, one is repeated and one needs a predicate.
+fn rule(e: &mut Env, first: usize, second: usize, ready: bool) -> Option<usize> uses alloc {
+    if h(&e, first, 0) == fr_state::TODO {
+        err(&mut e, fr_codes::TYPE_CYCLE, at(1), b"remembered");
+        fr_state::settle(&mut e, first, 0, false);
+    }
+    err(&mut e, fr_codes::BAD_REFINEMENT, at(2), b"repeated");
+    set(&mut e, second, 0, fr_state::BUSY);
+    if !ready { fr_state::want(&mut e, 6); }
+    err(&mut e, fr_codes::BAD_REFINEMENT, at(3), b"after");
+    fr_state::settle(&mut e, second, 0, ready);
+    if ready { Some(1) } else { None }
+}
+
+fn an_abandoned_attempt_reports_each_error_once_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let first = fr_state::record(&mut e, 1);
+    let second = fr_state::record(&mut e, 1);
+    let mut ready = false;
+    let mut rounds = 0usize;
+    while rounds < 5 {
+        rounds += 1;
+        let from = fr_state::attempt(&e);
+        let r = rule(&mut e, first, second, ready);
+        let t = fr_state::wanted(&mut e);
+        if t == 0 { match r { Some(v) => { assert v == 1; }, None => { assert false; }, } break; }
+        // While the predicate is lowered, the rule that needs it is busy.
+        assert t == 7 && h(&e, second, 0) == fr_state::BUSY;
+        ready = true;
+        fr_state::again(&mut e, from);
+        assert h(&e, second, 0) == fr_state::TODO;
+    }
+    assert rounds == 2 && h(&e, first, 0) == fr_state::FAILED && h(&e, second, 0) == fr_state::DONE;
+    assert diag::count(&e.diags) == 3;
+    assert said(&e, 0, b"remembered") && said(&e, 1, b"repeated") && said(&e, 2, b"after");
+    Some(true)
+}
+
+#[test]
+fn an_abandoned_attempt_reports_each_error_once() uses alloc { assert passed(an_abandoned_attempt_reports_each_error_once_body()); }
+
+fn intrinsic_ids_do_not_meet_function_ids_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let m = fr_state::add_module(&mut e, 0);
+    let f = fr_state::add_fn(&mut e, m, 0, 0, 0);
+    let op = fr_state::intrinsic(core_ids::INTRINSIC_HEAP, core_ids::HEAPOP_VECPUSH);
+    let byte = ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    let one = [byte as usize];
+    let args = fr_state::list(&mut e, &one);
+    let a = fr_state::intrinsic_id(&mut e, op, args, at(0));
+    let b = fr_state::intrinsic_id(&mut e, op, 0, at(1));
+    assert fr_state::fn_id(f) == 5 && a == 6 && b == 7;
+    e.generic = true;
+    let c = fr_state::intrinsic_id(&mut e, op, args, at(2));
+    assert c == 4294967295;
+    Some(true)
+}
+
+#[test]
+fn intrinsic_ids_do_not_meet_function_ids() uses alloc { assert passed(intrinsic_ids_do_not_meet_function_ids_body()); }
+
+fn maps_keep_their_order_and_lists_their_kind_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut i = 0usize;
+    while i < 3000 {
+        fr_state::enter(&mut e, fr_state::MAP_EDGE, i, i * 7, 0, i);
+        fr_state::enter(&mut e, fr_state::MAP_VIEW, i, 0, 0, 1);
+        i += 1;
+    }
+    let mut r = fr_state::next(&e, fr_state::MAP_EDGE, 0);
+    i = 0;
+    while r != 0 {
+        assert fr_state::key(&e, r, 0) == i && fr_state::key(&e, r, 1) == i * 7 && fr_state::value(&e, r) == i;
+        assert fr_state::find(&e, fr_state::MAP_EDGE, i, i * 7, 0) == i + 1;
+        r = fr_state::next(&e, fr_state::MAP_EDGE, r);
+        i += 1;
+    }
+    assert i == 3000 && fr_state::find(&e, fr_state::MAP_EDGE, 1, 1, 0) == 0;
+    let mut l = 0usize;
+    l = fr_state::insert(&mut e, l, 5);
+    l = fr_state::insert(&mut e, l, 2);
+    l = fr_state::insert(&mut e, l, 9);
+    l = fr_state::insert(&mut e, l, 5);
+    assert fr_state::len(&e, l) == 3 && fr_state::item(&e, l, 0) == 2 && fr_state::item(&e, l, 2) == 9;
+    let n = fr_state::number(&mut e, 120);
+    assert fr_state::is(&e, n, b"120");
+    Some(true)
+}
+
+#[test]
+fn maps_keep_their_order_and_lists_their_kind() uses alloc { assert passed(maps_keep_their_order_and_lists_their_kind_body()); }
+
+fn excluded_features_have_their_message_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    fr_state::beyond(&mut e, fr_codes::TUPLES, at(0));
+    fr_state::beyond(&mut e, fr_codes::EFFECT, at(0));
+    fr_state::beyond(&mut e, fr_codes::NON_LOOP_LABELS, at(0));
+    assert said(&e, 0, b"not supported in 0.1: tuples") && diag::has_code(&e.diags, 0, b"E0201");
+    assert said(&e, 1, b"not supported in 0.1: effects other than `io`");
+    assert said(&e, 2, b"not supported in 0.2: labels in a non-loop position");
+    Some(true)
+}
+
+#[test]
+fn excluded_features_have_their_message() uses alloc { assert passed(excluded_features_have_their_message_body()); }

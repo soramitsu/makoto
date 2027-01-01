@@ -1,0 +1,211 @@
+use ml_real::INFINITY;
+use ml_vec::{filled, product, row_fits};
+
+pub fn is_stored(s: &Store) -> bool {
+    s.size as u128 == 8 * (s.dims as u128)
+        && s.data.len() as u128 == (s.panels as u128) * (s.size as u128)
+        && s.order.len() as u128 == 8 * (s.panels as u128)
+}
+
+pub fn table(rows: usize, cols: usize, x: f64) -> Result<Vec<f64>, Error> {
+    let Some(n) = product(rows, cols) else {
+        return Err(Error::Limit);
+    };
+    let v = filled(n, x)?;
+    Ok(v)
+}
+
+/// Write one point into a lane of its panel.
+fn put(panel: &mut [f64], lane: usize, row: &[f64])
+    requires panel.len() == 8 * row.len() && lane < 8
+    ensures panel.len() == old(panel).len()
+{
+    for j in 0..row.len()
+        invariant panel.len() == old(panel).len()
+    {
+        panel[8 * j + lane] = row[j];
+    }
+}
+
+/// Fill one panel with the rows that `order` names. An entry that is not a row leaves its lane
+/// as it is.
+fn put_eight(panel: &mut [f64], order: &[usize], rows: &[f64], count: usize, dims: usize)
+    requires panel.len() == 8 * dims && order.len() == 8 && rows.len() == count * dims
+    ensures panel.len() == old(panel).len()
+{
+    for b in 0..8usize
+        invariant panel.len() == 8 * dims
+        invariant panel.len() == old(panel).len()
+    {
+        let i = order[b];
+        if i < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+            }
+            put(&mut panel, b, &rows[i * dims..i * dims + dims]);
+        }
+    }
+}
+
+fn put_all(
+    data: &mut [f64],
+    panels: usize,
+    size: usize,
+    order: &[usize],
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+)
+    requires data.len() == panels * size && size == 8 * dims
+    requires order.len() == 8 * panels && rows.len() == count * dims
+    ensures data.len() == old(data).len()
+{
+    for k in 0..panels
+        invariant data.len() == panels * size
+        invariant data.len() == old(data).len()
+    {
+        proof {
+            row_fits(k as int, panels as int, size as int);
+        }
+        put_eight(
+            &mut data[k * size..k * size + size],
+            &order[8 * k..8 * k + 8],
+            &rows,
+            count,
+            dims,
+        );
+    }
+}
+
+/// Copy `from`, or 0, 1, .. when it is empty, to the front of `to`.
+fn put_order(to: &mut [usize], from: &[usize], count: usize) -> bool
+    requires count <= to.len() && (from.len() == 0 || from.len() == count)
+    ensures to.len() == old(to).len()
+{
+    let mut good: bool = true;
+    for k in 0..count
+        invariant to.len() == old(to).len()
+    {
+        let i = if k < from.len() { from[k] } else { k };
+        if i >= count {
+            good = false;
+        }
+        to[k] = i;
+    }
+    good
+}
+
+/// The data of `panels` panels with the rows that `order` names.
+fn panelled(
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    order: &[usize],
+    panels: usize,
+    size: usize,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires rows.len() == count * dims && order.len() == 8 * panels && size == 8 * dims
+    ensures match result {
+        Ok(v) => v.len() == panels * size,
+        Err(_) => true,
+    }
+{
+    let mut data = table(panels, size, INFINITY)?;
+    put_all(&mut data, panels, size, &order, &rows, count, dims);
+    Ok(data)
+}
+
+/// The rows of the lanes: those of `order`, or 0, 1, .. when it is empty.
+fn lanes(order: &[usize], count: usize, panels: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires panels <= 0x1fffffffffffffff && count <= 8 * panels
+    ensures match result {
+        Ok(v) => v.len() == 8 * panels,
+        Err(_) => true,
+    }
+{
+    if order.len() != 0 && order.len() != count {
+        return Err(Error::Shape);
+    }
+    let mut own = filled(8 * panels, usize::MAX)?;
+    let good = put_order(&mut own, &order, count);
+    if !good {
+        return Err(Error::Shape);
+    }
+    Ok(own)
+}
+
+pub fn pack(rows: &[f64], count: usize, dims: usize, order: &[usize], m: Measure) -> Result<
+    Store,
+    Error,
+> {
+    let panels: usize = if count % 8 == 0 { count / 8 } else { count / 8 + 1 };
+    if dims > usize::MAX / 8 || panels > usize::MAX / 8 {
+        return Err(Error::Limit);
+    }
+    let size = 8 * dims;
+    let own = lanes(&order, count, panels)?;
+    let data = panelled(&rows, count, dims, &own, panels, size)?;
+    Ok(joined(m, count, dims, panels, size, data, own))
+}
+
+fn joined(
+    m: Measure,
+    count: usize,
+    dims: usize,
+    panels: usize,
+    size: usize,
+    data: Vec<f64>,
+    order: Vec<usize>,
+) -> Store
+    requires size == 8 * dims && data.len() == panels * size && order.len() == 8 * panels
+    ensures stored(result)
+    ensures result.count == count && result.dims == dims
+{
+    Store {
+        measure: m,
+        count: count,
+        dims: dims,
+        panels: panels,
+        size: size,
+        data: data,
+        order: order,
+    }
+}
+
+fn read(panel: &[f64], lane: usize, row: &mut [f64])
+    requires panel.len() == 8 * row.len() && lane < 8
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        row[j] = panel[8 * j + lane];
+    }
+}
+
+fn read_all(data: &[f64], panels: usize, size: usize, rows: &mut [f64], count: usize, dims: usize)
+    requires data.len() == panels * size && size == 8 * dims && rows.len() == count * dims
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..count
+        invariant rows.len() == count * dims
+        invariant rows.len() == old(rows).len()
+    {
+        let k = i / 8;
+        if k < panels {
+            proof {
+                row_fits(k as int, panels as int, size as int);
+                row_fits(i as int, count as int, dims as int);
+            }
+            read(&data[k * size..k * size + size], i % 8, &mut rows[i * dims..i * dims + dims]);
+        }
+    }
+}
+
+pub fn unpack(s: &Store) -> Result<Vec<f64>, Error> {
+    let mut rows = table(s.count, s.dims, 0.0)?;
+    read_all(&s.data, s.panels, s.size, &mut rows, s.count, s.dims);
+    Ok(rows)
+}

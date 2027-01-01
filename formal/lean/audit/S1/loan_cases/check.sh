@@ -5,8 +5,9 @@ set -eu
 export LC_ALL=C
 case $# in
     0) live=no;;
-    1) [ "$1" = --rust ] || exit 2; live=yes;;
-    *) echo 'Usage: sh loan_cases/check.sh [--rust]' >&2;exit 2;;
+    # --rust is the name of this option from before the port.
+    1) case $1 in --live|--rust) live=yes;; *) exit 2;; esac;;
+    *) echo 'Usage: sh loan_cases/check.sh [--live]' >&2;exit 2;;
 esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -494,23 +495,13 @@ printf x >> dispatch/combined/core.json
 reject census_record local rows changed controls
 echo 'Matched 11 census packages and 121 evidence files. Rejected changed files and controls.'
 
-# Rebuild the independent Rust harnesses on request. Select only library
-# artifacts from this one Cargo build in a disposable target directory.
+# On request build the observers of the production modules and observe the
+# three programs again.
 if [ "$live" = yes ]; then
     root=$(CDPATH='' cd "$here/../../../../.." && pwd)
-    (cd "$root" && CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --offline --jobs 2 \
-        --target-dir "$tmp/cargo" --message-format=json -p makoto-front -p makoto-interp \
-        -p ukehi -p makoto-validate) > cargo.jsonl
-    for tool in production loan_counter; do
-        set -- rustc --edition=2021 -L "dependency=$tmp/cargo/debug/deps" "$here/../$tool.rs" -o "$tmp/$tool"
-        for name in makoto_core makoto_front makoto_validate makoto_interp serde_json ukehi; do
-            file=$(jq -ser --arg name "$name" '
-                [.[] | select(.reason=="compiler-artifact" and .target.name==$name)
-                 | .filenames[] | select(endswith(".rlib"))] | last // error("missing " + $name)
-            ' cargo.jsonl)
-            set -- "$@" --extern "$name=$file"
-        done
-        "$@"
+    compiler=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
+    for tool in production runs; do
+        sh "$here/../observers/build.sh" "$compiler" "$tmp/$tool" "$tool"
     done
     for pair in LoanCounter:counter LoanNested:nested LoanCanonical:canonical; do
         name=${pair%:*}
@@ -519,7 +510,7 @@ if [ "$live" = yes ]; then
         cp "$here/../$name.mkt" "$name/main.mkt"
         : > "$name/main.spec.mkt"
         ./production "$name" "$name" --aggregate
-        ./loan_counter "$name/core.json" > observed
+        ./runs counter "$name/core.json" > observed
         cmp observed "$kind.rust"
         "$exe" compare observed "$kind.rows" > stats
     done
@@ -546,5 +537,5 @@ if [ "$live" = yes ]; then
     matches real 3713e8e86d4162bc11d454b5a9ddce7e95319e85d65d46d55209ee8062a16912
     "$exe" published29 LoanCanonical/inventory.json "$here/Published.lean.in" > real
     matches real 7720da8ca0f1dec7b8c3113838d032595de9c6f2a8e0b963d5d2f02ec5e81325
-    echo 'Matched three fresh Rust traces and proof sources for the 24-, 27- and 29-goal inventories.'
+    echo 'Matched three fresh traces and proof sources for the 24-, 27- and 29-goal inventories.'
 fi

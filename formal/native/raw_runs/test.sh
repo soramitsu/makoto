@@ -1,11 +1,13 @@
 #!/bin/sh
-# This fixture needs neither a Rust toolchain nor historical source trees.
+# test.sh [READER] [--archive CORE DATA [FULL [STATIC [GOALS]]]]
+# Small inputs and their refusals. With archives of the raw records also check
+# those, and refuse edited copies.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$#" -gt 0 ] && [ "$1" != --archive ] && [ "$1" != --snapshot ]; then
+if [ "$#" -gt 0 ] && [ "$1" != --archive ]; then
     case $1 in /*) bin=$1;; *) bin=$PWD/$1;; esac
     shift
 else
@@ -26,7 +28,6 @@ printf '%s' '{"a":"雪","z":340282366920938463463374607431768211455}' >"$tmp/exp
 "$bin" "$tmp/doc" canonical | cmp - "$tmp/expected"
 printf '%s' '{"a":2,"\u0061":1}' >"$tmp/duplicate"
 reject "$tmp/duplicate" canonical
-reject "$tmp/doc" instrument
 reject "$tmp/doc" canonical extra
 # Four ordered runs of 12 programs. The first position chooses a
 # branch, the second stops before an action completes.
@@ -50,7 +51,7 @@ for edit in '1d' '2d' '4d' '1s/7/x/' '2s/P/A/' '3s/V/Q/' '4s/A/V/' \
     sed "$edit" "$tmp/events" >"$tmp/bad"
     reject "$tmp/bad" traces a
 done
-echo 'Matched three four-run traces. Refused 12 event edits, an absent case, duplicate keys, missing anchors and an extra argument.'
+echo 'Matched three four-run traces. Refused 12 event edits, an absent case, duplicate keys and an extra argument.'
 # A tiny arithmetic trace exercises signed right shift separately from
 # division, checks the fault site, and includes an invalid integer type.
 printf '%s' '{"fns":[{"body":[{"site":3}],"name":{"name":"shr"}}]}' >"$tmp/word"
@@ -77,7 +78,8 @@ printf 'DataFullArith.lean:3:2: error: bad proof\n' >"$tmp/log"
 printf 'DataFullArith.lean:4:2: error: bad proof\n' >>"$tmp/log"
 reject "$tmp/in" theorem "$here/full.controls.json" ShiftBound "$tmp/log"
 reject "$tmp/in" lean-edit "$here/full.controls.json" ShiftBound
-reject "$tmp/in" rust-edit "$here/full.controls.json" ShiftBound
+reject "$tmp/in" lean-edit "$here/full.controls.json" NoSuchChange
+reject "$tmp/in" theorem "$here/full.controls.json" NoSuchChange
 echo 'Checked scalar arithmetic, source locations and interpreter comparisons.'
 # Skip a builtin, count a projection in both verdicts and check that
 # the observation names the executable body. Core is canonical.
@@ -155,21 +157,24 @@ grep -qF 'Comparison rejected OtherDepth: case_pair.accepted group 1 row 3:' "$t
 reject "$tmp/log" call-record OtherDepth other
 printf 'uncaught exception: case_pair.accepted unrelated failure\n' >"$tmp/bad"
 reject "$tmp/bad" call-record OtherDepth pair
+# A folder without the generators, the plans or a report.
+reject "$tmp/calls" call-production
+reject "$tmp/calls" call-inputs "$tmp/calls" values
+for op in finish-calls archive-calls; do reject "$tmp/calls" "$op" "$tmp/calls" "$tmp/calls" values; done
 echo 'Checked group order, duties, sidecar bytes and targeted validator and VM failures.'
-if [ "$#" = 2 ] && [ "$1" = --snapshot ]; then
-    export S1_RAW_RUNS="$bin"
-    sh "$here/../../lean/audit/S1/data_full.sh" --snapshot --archive "$2"
-    exit 0
-fi
 [ "$#" -gt 0 ] || exit 0
-[ "$#" = 3 ] && [ "$1" = --archive ] || exit 1
+[ "$#" -ge 3 ] && [ "$#" -le 6 ] && [ "$1" = --archive ] || exit 1
 export S1_RAW_RUNS="$bin"
-s1=$here/../../lean/audit/S1
-sh "$s1/raw_semantics.sh" --archive "$2"
-sh "$s1/raw_data.sh" --archive "$3" --parent "$2"
-mkdir "$tmp/core" "$tmp/data"
-cp -R "$2/observed" "$tmp/core/"
-cp -R "$3/previous" "$3/actual" "$tmp/data/"
+root=$here/../../..
+core=$2 data=$3 full=${4:-} static=${5:-} goals=${6:-}
+sh "$here/run.sh" control --archive "$core"
+sh "$here/run.sh" data --archive "$data" --parent "$core"
+if [ -n "$full" ]; then sh "$here/run.sh" full --archive "$full"; fi
+if [ -n "$static" ]; then sh "$here/run.sh" static --archive "$static"; fi
+if [ -n "$goals" ]; then sh "$here/run.sh" goals --archive "$goals"; fi
+mkdir "$tmp/core" "$tmp/data" "$tmp/edited"
+cp -R "$core/observed" "$tmp/core/"
+cp -R "$data/previous" "$data/actual" "$tmp/data/"
 "$bin" "$tmp/core/observed" control >"$tmp/before"
 "$bin" "$tmp/data" data >"$tmp/results"
 printf '\n' >>"$tmp/core/observed/trap.runs"
@@ -177,3 +182,45 @@ reject "$tmp/core/observed" control
 cp "$tmp/data/actual/fields.runs" "$tmp/data/previous/"
 reject "$tmp/data" data
 echo 'Refused a changed control transcript and a lost ownership diagnostic.'
+# A record with one other result, with a changed file and with other modules.
+cp -R "$core/observed" "$tmp/edited/"
+for edit in 's/"positions": 1046/"positions": 1047/' 's/Audited 347/Audited 346/' 's/16 refused edits/15 refused edits/' \
+            's/"toolchain\/interp\/int_exec.mkt": "[0-9a-f]/"toolchain\/interp\/int_exec.mkt": "x/'; do
+    sed "$edit" "$core/report.json" >"$tmp/edited/report.json"
+    if cmp -s "$core/report.json" "$tmp/edited/report.json"; then echo "Nothing to edit: $edit" >&2; exit 1; fi
+    reject "$tmp/edited" archive-control "$root" "$here"
+done
+cp "$core/report.json" "$tmp/edited/"
+"$bin" "$tmp/edited" archive-control "$root" "$here" >/dev/null
+cp "$tmp/edited/observed/nest.runs" "$tmp/edited/observed/trap.runs"
+reject "$tmp/edited" archive-control "$root" "$here"
+echo 'Refused four edited reports and an exchanged run.'
+# A copy of a larger record with one other result, one other module, one
+# changed observation and one missing observation.
+altered_copies() {
+    kind=$1 archive=$2 result=$3 module=$4 observation=$5
+    shift 5
+    copy=$tmp/$kind-copy
+    mkdir "$copy"
+    for part do cp -R "$archive/$part" "$copy/"; done
+    cp "$archive/report.json" "$copy/"
+    "$bin" "$copy" "archive-$kind" "$root" "$here" >/dev/null
+    for edit in "$result" "s|\"$module\": \"[0-9a-f]|\"$module\": \"x|"; do
+        sed "$edit" "$archive/report.json" >"$copy/report.json"
+        if cmp -s "$archive/report.json" "$copy/report.json"; then echo "Nothing to edit: $edit" >&2; exit 1; fi
+        reject "$copy" "archive-$kind" "$root" "$here"
+    done
+    cp "$archive/report.json" "$copy/"
+    sed '1,2s/1/2/' "$archive/$observation" >"$copy/$observation"
+    if cmp -s "$archive/$observation" "$copy/$observation"; then echo "Nothing to edit in $observation" >&2; exit 1; fi
+    reject "$copy" "archive-$kind" "$root" "$here"
+    rm "$copy/$observation"
+    reject "$copy" "archive-$kind" "$root" "$here"
+    echo "Refused two edited reports, a changed and a missing observation of the $kind record."
+}
+[ -z "$full" ] || altered_copies full "$full" 's/Matched 37756/Matched 37757/' toolchain/interp/int_exec.mkt \
+    actual/enum_look.runs actual changed
+[ -z "$static" ] || altered_copies static "$static" 's/Audited 1286/Audited 1287/' toolchain/validate/val_flow.mkt \
+    generated/case_join_agree.accepted.seen earlier generated changed
+[ -z "$goals" ] || altered_copies goals "$goals" 's/"obligations": 28491/"obligations": 28490/' toolchain/obligations/ob_wd.mkt \
+    generated/case_000.goals generated changed

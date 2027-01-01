@@ -1,0 +1,180 @@
+use ml_cluster_means::fit_usual;
+use ml_matrix::{is_valid, zeros};
+use ml_neighbors::{Links, build, choose, link, nearest_own};
+use ml_neighbors_graph::{Join, graph, symmetric};
+use ml_neighbors_metric::Metric;
+use ml_neighbors_pairs::{pairwise, square};
+use ml_vec::{copied, filled};
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { usize::MAX }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn gaussian(points: &Matrix, width: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    if !(width > 0.0) {
+        return Err(Error::Domain);
+    }
+    let metric = Metric::Euclidean;
+    let condensed = pairwise(&points, &metric)?;
+    let mut w = square(&condensed, points.rows)?;
+    for i in 0..w.rows {
+        for j in 0..w.cols {
+            let x = number(&w.data, i *% w.cols +% j) / width;
+            let a = if i == j { 0.0 } else { ml_exp::exp(-0.5 * (x * x)) };
+            put(&mut w.data, i *% w.cols +% j, a);
+        }
+    }
+    Ok(w)
+}
+
+fn write_ones(g: &Links, w: &mut Matrix) {
+    for i in 0..w.rows {
+        let from = get(&g.offsets, i);
+        let to = get(&g.offsets, i +% 1);
+        for t in from..(if to < from { from } else { to }) {
+            put(&mut w.data, i *% w.cols +% get(&g.indices, t), 1.0);
+        }
+    }
+}
+
+fn neighbors(points: &Matrix, k: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    if k == 0 || k >= points.rows {
+        return Err(Error::Domain);
+    }
+    let metric = Metric::Euclidean;
+    let ix = build(&points, &metric, choose(points.rows, points.cols, &metric))?;
+    let near = nearest_own(&ix, k, false)?;
+    let one_way = graph(&near, points.rows)?;
+    let both = symmetric(&one_way, Join::Union)?;
+    let mut w = zeros(points.rows, points.rows)?;
+    write_ones(&both, &mut w);
+    Ok(w)
+}
+
+pub fn affinities(points: &Matrix, a: Affinity) -> Result<Matrix, Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    match a {
+        Affinity::Gaussian(width) => gaussian(&points, width),
+        Affinity::Neighbors(k) => neighbors(&points, k),
+    }
+}
+
+/// Affinity `(i, j)`, from the triangle below the diagonal.
+fn affinity(w: &Matrix, i: usize, j: usize) -> f64 {
+    if i > j {
+        number(&w.data, i *% w.cols +% j)
+    } else if i < j {
+        number(&w.data, j *% w.cols +% i)
+    } else {
+        0.0
+    }
+}
+
+/// `D^-1/2`, with 0 for a row without affinities.
+fn scales(w: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut terms = filled(w.rows, 0.0)?;
+    let mut d = filled(w.rows, 0.0)?;
+    for i in 0..w.rows {
+        for j in 0..w.rows {
+            let x = affinity(&w, i, j);
+            if !(x >= 0.0) || !ml_real::is_finite(x) {
+                return Err(Error::Domain);
+            }
+            put(&mut terms, j, x);
+        }
+        let sum = ml_sum::sum(&terms);
+        put(&mut d, i, if sum > 0.0 { 1.0 / f64_sqrt(sum) } else { 0.0 });
+    }
+    Ok(d)
+}
+
+/// `D^-1/2 W D^-1/2`.
+fn normalized(w: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let d = scales(&w)?;
+    let mut m = zeros(w.rows, w.rows)?;
+    for i in 0..w.rows {
+        for j in 0..w.rows {
+            let x = number(&d, i) * affinity(&w, i, j) * number(&d, j);
+            put(&mut m.data, i *% w.rows +% j, x);
+        }
+    }
+    Ok(m)
+}
+
+/// Divide each row by its length.
+fn shorten_rows(m: &mut Matrix) {
+    let cols = m.cols;
+    for i in 0..m.rows {
+        let mut s: f64 = 0.0;
+        for j in 0..cols {
+            let x = number(&m.data, i *% cols +% j);
+            s = s + x * x;
+        }
+        let length = f64_sqrt(s);
+        for j in 0..cols {
+            let x = number(&m.data, i *% cols +% j);
+            put(&mut m.data, i *% cols +% j, if length > 0.0 { x / length } else { 0.0 });
+        }
+    }
+}
+
+pub fn spectral_from(w: &Matrix, count: usize, r: &mut Rng) -> Result<Spectral, Error> {
+    if !is_valid(&w) || w.rows != w.cols {
+        return Err(Error::Shape);
+    }
+    if count == 0 || count > w.rows {
+        return Err(Error::Domain);
+    }
+    let m = normalized(&w)?;
+    let e = ml_eigen::decompose(&m)?;
+    if !e.converged {
+        return Err(Error::Domain);
+    }
+    let mut eigenvalues = copied(&e.values)?;
+    for t in 0..eigenvalues.len() {
+        let x = number(&e.values, t);
+        put(&mut eigenvalues, t, 1.0 - x);
+    }
+    let first = ml_vec::identity(count)?;
+    let mut embedding = ml_matrix_parts::take_columns(&e.vectors, &first)?;
+    shorten_rows(&mut embedding);
+    let k = fit_usual(&embedding, count, &mut r)?;
+    let labels = copied(&k.clusters.labels)?;
+    Ok(
+        Spectral {
+            clusters: Clusters { labels: labels, count: count },
+            eigenvalues: eigenvalues,
+            embedding: embedding,
+            inertia: k.inertia,
+        },
+    )
+}
+
+pub fn spectral(points: &Matrix, a: Affinity, count: usize, r: &mut Rng) -> Result<
+    Spectral,
+    Error,
+> {
+    let w = affinities(&points, a)?;
+    let s = spectral_from(&w, count, &mut r)?;
+    Ok(s)
+}

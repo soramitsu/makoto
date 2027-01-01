@@ -1,0 +1,379 @@
+use ml_matrix::{column, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_parts::take_rows;
+use ml_real::NAN;
+use ml_stats::extent;
+use ml_stats_kendall::{dense_ranks, kendall_of_ranks};
+use ml_stats_order::order;
+use ml_stats_pearson::{covariance_present, pearson_present};
+use ml_stats_pairwise::rank_correlations;
+use ml_stats_products::{Element, by_products, put_twice};
+use ml_vec::{filled, push, row_fits};
+
+/// The columns as dense ranks and the orders that sort them, one column after the other.
+struct Ranked {
+    ranks: Vec<u32>,
+    orders: Vec<usize>,
+}
+
+fn rank_columns(m: &Matrix) -> Result<Ranked, Error>
+    uses alloc
+{
+    let mut all = Ranked { ranks: vec_new(), orders: vec_new() };
+    for j in 0..m.cols {
+        let v = column(&m, j)?;
+        let r = dense_ranks(&v)?;
+        let o = order(&v)?;
+        ml_vec::extend(&mut all.ranks, &r)?;
+        ml_vec::extend(&mut all.orders, &o)?;
+    }
+    Ok(all)
+}
+
+/// Tau-b for all pairs of columns of `n` ranks each.
+fn fill_kendall(
+    ranks: &[u32],
+    orders: &[usize],
+    cols: usize,
+    n: usize,
+    work: &mut [u32],
+    spare: &mut [u32],
+    out: &mut [f64],
+)
+    requires ranks.len() == cols * n && orders.len() == cols * n && out.len() == cols * cols
+    ensures out.len() == old(out).len()
+{
+    for j in 0..cols {
+        for k in 0..j + 1 {
+            proof {
+                row_fits(j as int, cols as int, n as int);
+                row_fits(k as int, cols as int, n as int);
+            }
+            let t = kendall_of_ranks(
+                &orders[k * n..k * n + n],
+                &ranks[k * n..k * n + n],
+                &ranks[j * n..j * n + n],
+                &mut work,
+                &mut spare,
+            );
+            put_twice(&mut out, cols, j, k, t.tau);
+        }
+    }
+}
+
+fn by_ranks(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.cols as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    let n = m.rows;
+    let mut out = zeros(m.cols, m.cols)?;
+    let mut work = filled(n, 0u32)?;
+    let mut spare = filled(n, 0u32)?;
+    let all = rank_columns(&m)?;
+    kendall_table(&all.ranks, &all.orders, m.cols, n, &mut work, &mut spare, &mut out.data);
+    proof {
+        assert shaped(out, m.cols as int, m.cols as int);
+    }
+    Ok(out)
+}
+
+/// `fill_kendall` where the sizes are not known to fit.
+fn kendall_table(
+    ranks: &[u32],
+    orders: &[usize],
+    cols: usize,
+    n: usize,
+    work: &mut [u32],
+    spare: &mut [u32],
+    out: &mut [f64],
+)
+    requires out.len() == cols * cols
+    ensures out.len() == old(out).len()
+{
+    match ml_vec::product(cols, n) {
+        Some(size) => {
+            if ranks.len() == size && orders.len() == size {
+                fill_kendall(&ranks, &orders, cols, n, &mut work, &mut spare, &mut out);
+            }
+        }
+        None => {}
+    }
+}
+
+/// `n * n` copies of `x`.
+fn square(n: usize, x: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    match ml_vec::product(n, n) {
+        Some(size) => filled(size, x),
+        None => Err(Error::Limit),
+    }
+}
+
+/// The matrix for finite data.
+fn whole(m: &Matrix, what: Element) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.cols as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    if m.rows == 0 {
+        return ml_matrix::constant(m.cols, m.cols, NAN);
+    }
+    match what {
+        Element::Coefficient(measure) => match measure {
+            Measure::Pearson => by_products(&m, false, what),
+            Measure::Spearman => by_products(&m, true, what),
+            Measure::Kendall => by_ranks(&m),
+        },
+        Element::Covariance(_) => by_products(&m, false, what),
+    }
+}
+
+fn complete(m: &Matrix, what: Element) -> Result<Correlations, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c.values, m.cols as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if m.data.len() > 0 {
+        extent(&m.data)?;
+    }
+    let counts = square(m.cols, m.rows)?;
+    let values = whole(&m, what)?;
+    Ok(Correlations { values: values, counts: counts, used: m.rows, missing: 0 })
+}
+
+/// Whether a value is missing. `Error::Domain` for an infinity.
+fn has_gap(xs: &[f64]) -> Result<bool, Error> {
+    let mut gap = false;
+    let mut infinite = false;
+    for i in 0..xs.len() {
+        // The difference is NaN for an infinity and for a NaN.
+        if xs[i] - xs[i] != 0.0 {
+            if xs[i] == xs[i] {
+                infinite = true;
+            } else {
+                gap = true;
+            }
+        }
+    }
+    if infinite {
+        return Err(Error::Domain);
+    }
+    Ok(gap)
+}
+
+fn row_complete(a: &[f64], rows: usize, cols: usize, i: usize) -> bool
+    requires a.len() == rows * cols && i < rows
+{
+    for j in 0..cols {
+        let x = a[i * cols + j];
+        if x != x {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows without a missing value.
+fn complete_rows(m: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    for i in 0..m.rows {
+        if row_complete(&m.data, m.rows, m.cols, i) {
+            push(&mut rows, i)?;
+        }
+    }
+    Ok(rows)
+}
+
+/// An element and the number of observations behind it.
+#[derive(Copy)]
+struct Counted {
+    value: f64,
+    used: usize,
+}
+
+/// Pearson's coefficient or the covariance of two columns.
+fn for_pair(a: &[f64], b: &[f64], what: Element) -> Result<Counted, Error>
+    uses alloc
+{
+    let r = match what {
+        Element::Coefficient(_) => pearson_present(&a, &b),
+        Element::Covariance(estimate) => covariance_present(&a, &b, estimate),
+    };
+    match r {
+        Ok(p) => Ok(Counted { value: p.value, used: p.used }),
+        Err(e) => match e {
+            Error::Domain => Ok(Counted { value: NAN, used: together(&a, &b) }),
+            _ => Err(e),
+        },
+    }
+}
+
+/// How many observations have both values.
+fn together(a: &[f64], b: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        if i < b.len() && a[i] == a[i] && b[i] == b[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn put_both(v: &mut [f64], counts: &mut [usize], n: usize, j: usize, k: usize, c: Counted)
+    requires v.len() == n * n && j < n && k < n
+    ensures v.len() == old(v).len()
+    ensures counts.len() == old(counts).len()
+{
+    proof {
+        cell_fits(k as int, j as int, n as int, n as int);
+        cell_fits(j as int, k as int, n as int, n as int);
+    }
+    put_twice(&mut v, n, j, k, c.value);
+    if counts.len() == v.len() {
+        counts[j * n + k] = c.used;
+        counts[k * n + j] = c.used;
+    }
+}
+
+/// Every pair of columns by itself.
+fn pair_by_pair(m: &Matrix, what: Element) -> Result<Correlations, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c.values, m.cols as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    let n = m.cols;
+    let full = complete_rows(&m)?;
+    let used = full.len();
+    let mut counts = square(n, 0)?;
+    let mut values = zeros(n, n)?;
+    fill_all(&m, what, &mut values.data, &mut counts)?;
+    proof {
+        assert shaped(values, m.cols as int, m.cols as int);
+    }
+    Ok(Correlations { values: values, counts: counts, used: used, missing: m.rows -% used })
+}
+
+fn fill_all(m: &Matrix, what: Element, v: &mut [f64], counts: &mut [usize]) -> Result<(), Error>
+    uses alloc
+    requires v.len() == m.cols * m.cols
+    ensures v.len() == old(v).len()
+    ensures counts.len() == old(counts).len()
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    match what {
+        Element::Coefficient(measure) => match measure {
+            Measure::Pearson => fill_pairs(&m, what, &mut v, &mut counts),
+            Measure::Spearman => rank_correlations(&m, false, &mut v, &mut counts),
+            Measure::Kendall => rank_correlations(&m, true, &mut v, &mut counts),
+        },
+        Element::Covariance(_) => fill_pairs(&m, what, &mut v, &mut counts),
+    }
+}
+
+fn fill_pairs(m: &Matrix, what: Element, v: &mut [f64], counts: &mut [usize]) -> Result<(), Error>
+    uses alloc
+    requires v.len() == m.cols * m.cols
+    ensures v.len() == old(v).len()
+    ensures counts.len() == old(counts).len()
+{
+    let n = m.cols;
+    for j in 0..n
+        invariant v.len() == n * n
+        invariant counts.len() == old(counts).len()
+    {
+        let a = column(&m, j)?;
+        for k in 0..j + 1
+            invariant v.len() == n * n
+            invariant counts.len() == old(counts).len()
+        {
+            let b = column(&m, k)?;
+            let c = for_pair(&b, &a, what)?;
+            put_both(&mut v, &mut counts, n, j, k, c);
+        }
+    }
+    Ok(())
+}
+
+fn with_gaps(m: &Matrix, what: Element, deletion: Deletion) -> Result<Correlations, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c.values, m.cols as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    let gap = has_gap(&m.data)?;
+    if !gap {
+        return complete(&m, what);
+    }
+    match deletion {
+        Deletion::Listwise => listwise(&m, what),
+        Deletion::Pairwise => pair_by_pair(&m, what),
+    }
+}
+
+/// The matrix for the rows that are left after `missing` others.
+fn selected(rest: &Matrix, what: Element, missing: usize) -> Result<Correlations, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c.values, rest.cols as int, rest.cols as int),
+        Err(_) => true,
+    }
+{
+    let mut c = complete(&rest, what)?;
+    c.missing = missing;
+    Ok(c)
+}
+
+fn listwise(m: &Matrix, what: Element) -> Result<Correlations, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c.values, m.cols as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    let rows = complete_rows(&m)?;
+    let rest = take_rows(&m, &rows)?;
+    selected(&rest, what, m.rows -% rows.len())
+}
+
+pub fn correlations(m: &Matrix, measure: Measure) -> Result<Correlations, Error> {
+    complete(&m, Element::Coefficient(measure))
+}
+
+pub fn correlations_present(m: &Matrix, measure: Measure, deletion: Deletion) -> Result<
+    Correlations,
+    Error,
+> {
+    with_gaps(&m, Element::Coefficient(measure), deletion)
+}
+
+pub fn covariances(m: &Matrix, estimate: Estimate) -> Result<Correlations, Error> {
+    complete(&m, Element::Covariance(estimate))
+}
+
+pub fn covariances_present(m: &Matrix, estimate: Estimate, deletion: Deletion) -> Result<
+    Correlations,
+    Error,
+> {
+    with_gaps(&m, Element::Covariance(estimate), deletion)
+}

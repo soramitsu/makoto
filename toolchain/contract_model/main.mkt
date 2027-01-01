@@ -1,0 +1,372 @@
+// Print the executable closure model of functions of a Core program.
+//   contract-model MODE CORE.json MODULE::NAME ...
+//   contract, vector                the canonical bytes, one line each
+//   digest, vector-digest           sha256: and the digest of kind core
+//   shared-digest, shared-vector-digest
+//                                   the same after all equal types of the
+//                                   program were made one shared cell
+//   all                             both digests of every function of the
+//                                   program with its name, without NAMEs
+//   compare                         NAME NAME: every model of both, whether
+//                                   they agree, and the counts that Rust's
+//                                   equivalence reports print
+// A function without a model gives "refused: REASON".
+use std::file_args::path_argument;
+use std::bytes::equal;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use cm_work::Work;
+
+fn find(p: &Image, name: &[u8]) -> Option<u64> uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let own = get(&p,item(&p,fns,i),core_ids::FUNC_NAME);
+        let module = get(&p,own,core_ids::QNAME_MODULE) as usize;
+        let last = get(&p,own,core_ids::QNAME_NAME) as usize;
+        let a = p.starts[module+1]-p.starts[module];
+        let b = p.starts[last+1]-p.starts[last];
+        if name.len() == a+2+b && image::is_text(&p,module as u64,&name[0..a]) && equal(&name[a..a+2],b"::")
+            && image::is_text(&p,last as u64,&name[a+2..name.len()]) { return Some(i as u64); }
+    }
+    None
+}
+
+// Give every type of a local, a result and a field with the same text the
+// same cells.
+fn unify(w: &Work, p: &mut Image, seen: &mut Vec<u64>, at: u64, field: usize) -> Option<()> uses alloc {
+    let ty = get(&p,at,field);
+    let text = image::encode(&w.s,w.ty,&p,ty)?;
+    let known = image::intern(&mut p,&text)?;
+    let id = known as usize;
+    while seen.len() <= id decreases id-seen.len() {
+        let ready = vec_try_reserve(&mut seen,1);
+        if !ready { return None; }
+        vec_push(&mut seen,0u64);
+    }
+    if seen[id] == 0 { seen[id] = ty+1; }
+    image::set(&mut p,at,field,seen[id]-1);
+    Some(())
+}
+
+fn share(w: &Work, p: &mut Image) -> Option<()> uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        let locals = get(&p,f,core_ids::FUNC_LOCALS);
+        for j in 0usize..len(&p,locals) {
+            let decl = item(&p,locals,j);
+            unify(&w,&mut p,&mut seen,decl,core_ids::LOCALDECL_TY)?;
+        }
+        unify(&w,&mut p,&mut seen,f,core_ids::FUNC_RET)?;
+    }
+    let types = get(&p,p.root,core_ids::PROGRAM_TYPES);
+    for i in 0usize..len(&p,types) {
+        let def = item(&p,types,i);
+        if image::tag(&p,def) != core_ids::TYPEDEF_STRUCT { continue; }
+        let fields = get(&p,image::payload(&p,def),core_ids::STRUCTDEF_FIELDS);
+        for j in 0usize..len(&p,fields) {
+            let field = item(&p,fields,j);
+            unify(&w,&mut p,&mut seen,field,core_ids::FIELDDEF_TY)?;
+        }
+    }
+    Some(())
+}
+
+fn build(w: &mut Work, p: &Image, vector: bool, root: u64) -> Option<Vec<u8>> uses alloc {
+    if vector {
+        let bytes = cm_model::vector(&mut w,&p,root)?;
+        return Some(bytes);
+    }
+    let bytes = cm_model::contract(&mut w,&p,root)?;
+    Some(bytes)
+}
+
+fn show(p: &Image, id: u64) uses io {
+    let at = id as usize;
+    print_bytes(&p.bytes[p.starts[at]..p.starts[at+1]]);
+}
+
+fn print(bytes: &[u8], digest: bool) -> Option<()> uses alloc,io {
+    if !digest { print_bytes(&bytes); return Some(()); }
+    let sum = image::core_digest(&bytes)?;
+    print_bytes(b"sha256:");
+    print_bytes(&sum);
+    Some(())
+}
+
+fn answer(w: &mut Work, p: &Image, vector: bool, root: u64, digest: bool) -> Option<()> uses alloc,io {
+    let made = build(&mut w,&p,vector,root);
+    match made {
+        Some(bytes) => { print(&bytes,digest)?; },
+        None => {
+            let text = cm_work::reason(w.refusal);
+            print_bytes(b"refused: ");
+            print_bytes(&text);
+        },
+    }
+    Some(())
+}
+
+fn every(p: &Image) -> Option<()> uses alloc,io {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let own = get(&p,item(&p,fns,i),core_ids::FUNC_NAME);
+        show(&p,get(&p,own,core_ids::QNAME_MODULE));
+        print_bytes(b"::");
+        show(&p,get(&p,own,core_ids::QNAME_NAME));
+        let mut w = cm_work::open()?;
+        print_bytes(b"\t");
+        answer(&mut w,&p,false,i as u64,true)?;
+        print_bytes(b"\t");
+        answer(&mut w,&p,true,i as u64,true)?;
+        println();
+    }
+    Some(())
+}
+
+fn count(label: &[u8], n: u64) uses io {
+    print_bytes(&label);
+    print_uint(n);
+}
+
+fn refusal(w: &Work) uses alloc,io {
+    let text = cm_work::reason(w.refusal);
+    print_bytes(b"refused: ");
+    print_bytes(&text);
+    println();
+}
+
+// The number of regions and of regions that are not the same. Without the
+// same locals and the same number of regions there is no comparison.
+fn regions(w: &Work, a: &[u64], b: &[u64], control: bool) -> Option<[u64; 2]> uses alloc {
+    if a.len() != b.len() { return None; }
+    let mut all = 0u64;
+    let mut different = 0u64;
+    for i in 0usize..a.len() {
+        if !cm_same::type_lists(&w,get(&w.q,a[i],cm_work::LOCALS),get(&w.q,b[i],cm_work::LOCALS)) { return None; }
+        let left = get(&w.q,a[i],cm_work::REGIONS);
+        let right = get(&w.q,b[i],cm_work::REGIONS);
+        if len(&w.q,left) != len(&w.q,right) { return None; }
+        for j in 0usize..len(&w.q,left) {
+            let x = item(&w.q,left,j);
+            let y = item(&w.q,right,j);
+            let mut same = true;
+            if control {
+                same = cm_same::type_lists(&w,get(&w.q,x,cm_work::PRIVATE),get(&w.q,y,cm_work::PRIVATE))
+                    && cm_same::blocks(&w,get(&w.q,x,cm_work::CODE),get(&w.q,y,cm_work::CODE));
+            } else {
+                same = len(&w.q,x) == len(&w.q,y);
+                if same { for k in 0usize..len(&w.q,x) { if !cm_same::steps(&w,item(&w.q,x,k),item(&w.q,y,k)) { same = false; } } }
+            }
+            all += 1;
+            if !same { different += 1; }
+        }
+    }
+    let out = [all,different];
+    Some(out)
+}
+
+fn aligned(w: &Work, a: &[u8], b: &[u8], left: &[u64], right: &[u64], control: bool) uses alloc,io {
+    if !equal(&a,&b) { print_bytes(b"different skeletons"); return; }
+    match regions(&w,&left,&right,control) {
+        Some(n) => {
+            count(b"functions ",left.len() as u64);
+            count(b" regions ",n[0]);
+            count(b" symbolic ",n[1]);
+            count(b" bytes ",a.len() as u64);
+        },
+        None => { print_bytes(b"different regions"); },
+    }
+}
+
+fn state(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
+    let x = cm_state::model(&mut w,&p,a)?;
+    let y = cm_state::model(&mut w,&p,b)?;
+    if !equal(&x.bytes,&y.bytes) { print_bytes(b"different"); return Some(()); }
+    count(b"functions ",x.functions);
+    count(b" bytes ",x.bytes.len() as u64);
+    count(b" inverted ",x.inverted_guards);
+    count(b" ",y.inverted_guards);
+    Some(())
+}
+
+fn scalar(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
+    let x = cm_scalar::model(&mut w,&p,a)?;
+    let y = cm_scalar::model(&mut w,&p,b)?;
+    aligned(&w,&x.skeleton,&y.skeleton,&x.functions,&y.functions,false);
+    Some(())
+}
+
+fn control(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
+    let x = cm_control::model(&mut w,&p,a)?;
+    let y = cm_control::model(&mut w,&p,b)?;
+    aligned(&w,&x.skeleton,&y.skeleton,&x.functions,&y.functions,true);
+    count(b" guards ",x.return_guards+y.return_guards);
+    Some(())
+}
+
+fn sums(m: &cm_loops::Loops, peels: bool) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..m.rewrites.len() {
+        let one = m.rewrites[i];
+        n += if peels { one.peels } else { one.unrolls };
+    }
+    n
+}
+
+fn row(cells: &[u64]) uses io {
+    print_bytes(b"[");
+    for i in 0usize..cells.len() {
+        if i > 0 { print_bytes(b","); }
+        print_uint(cells[i]);
+    }
+    print_bytes(b"]");
+}
+
+fn loop_sites(m: &cm_loops::Loops) uses io {
+    print_bytes(b"[");
+    for i in 0usize..m.rewrites.len() {
+        if i > 0 { print_bytes(b","); }
+        let r = m.rewrites[i];
+        let cells = [r.function,r.loop_index,r.unrolls,r.peels,r.head_statements,r.body_statements];
+        row(&cells);
+    }
+    print_bytes(b"]");
+}
+
+fn loops(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
+    let x = cm_loops::model(&mut w,&p,a)?;
+    let y = cm_loops::model(&mut w,&p,b)?;
+    aligned(&w,&x.control.skeleton,&y.control.skeleton,&x.control.functions,&y.control.functions,true);
+    count(b" guards ",x.control.return_guards+y.control.return_guards);
+    count(b" loops ",x.loop_count);
+    count(b"/",y.loop_count);
+    let unrolls = [sums(&x,false),sums(&y,false)];
+    let peels = [sums(&x,true),sums(&y,true)];
+    count(b" unrolls ",unrolls[0]);
+    count(b"/",unrolls[1]);
+    count(b" peels ",peels[0]);
+    count(b"/",peels[1]);
+    print_bytes(b" sites [");
+    loop_sites(&x);
+    print_bytes(b",");
+    loop_sites(&y);
+    print_bytes(b"]");
+    Some(())
+}
+
+fn fusion_sites(m: &cm_fusion::Fusion) uses io {
+    print_bytes(b"[");
+    for i in 0usize..m.rewrites.len() {
+        if i > 0 { print_bytes(b","); }
+        let r = m.rewrites[i];
+        let cells = [r.function,r.first_loop,r.depth,r.levels,r.loops,r.accumulators,r.dependencies,r.bounds_checks,r.array_limit];
+        row(&cells);
+    }
+    print_bytes(b"]");
+}
+
+// `way` is 0 for loops alone, 1 without the reservations that cannot fail
+// and 2 without any reservation.
+fn fused(w: &mut Work, p: &Image, root: u64, way: u64) -> Option<cm_fusion::Fusion> uses alloc {
+    if way == 1 { return cm_fusion::with_failures(&mut w,&p,root); }
+    cm_fusion::model(&mut w,&p,root,way == 2)
+}
+
+fn fusion(w: &mut Work, p: &Image, a: u64, b: u64, way: u64) -> Option<()> uses alloc,io {
+    let x = fused(&mut w,&p,a,way)?;
+    let y = fused(&mut w,&p,b,way)?;
+    aligned(&w,&x.control.skeleton,&y.control.skeleton,&x.control.functions,&y.control.functions,true);
+    count(b" guards ",x.control.return_guards+y.control.return_guards);
+    count(b" reservations ",x.reservations);
+    count(b"/",y.reservations);
+    print_bytes(b" sites [");
+    fusion_sites(&x);
+    print_bytes(b",");
+    fusion_sites(&y);
+    print_bytes(b"]");
+    Some(())
+}
+
+fn compare(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<()> uses alloc,io {
+    print_bytes(b"state ");
+    let state_done = state(&mut w,&p,a,b);
+    match state_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"scalar ");
+    let scalar_done = scalar(&mut w,&p,a,b);
+    match scalar_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"control ");
+    let control_done = control(&mut w,&p,a,b);
+    match control_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"loop ");
+    let loops_done = loops(&mut w,&p,a,b);
+    match loops_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"fusion ");
+    let fusion_done = fusion(&mut w,&p,a,b,0);
+    match fusion_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"failures ");
+    let failures_done = fusion(&mut w,&p,a,b,1);
+    match failures_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    print_bytes(b"successful ");
+    let successful_done = fusion(&mut w,&p,a,b,2);
+    match successful_done { Some(_) => { println(); }, None => { refusal(&w); }, }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let path = path_argument(2)?;
+    let input = match std::file_snapshot::read(&path,268435456) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let mut w = cm_work::open()?;
+    let program = wire::named(&w.s,b"Program")?;
+    let mut p = image::decode(&w.s,program,&input)?;
+    if equal(&mode,b"all") { return every(&p); }
+    if equal(&mode,b"compare") {
+        let first = path_argument(3)?;
+        let second = path_argument(4)?;
+        let a = find(&p,&first)?;
+        let b = find(&p,&second)?;
+        return compare(&mut w,&p,a,b);
+    }
+    let shared = equal(&mode,b"shared-digest") || equal(&mode,b"shared-vector-digest");
+    if shared { share(&w,&mut p)?; }
+    let digest = shared || equal(&mode,b"digest") || equal(&mode,b"vector-digest");
+    let vector = equal(&mode,b"vector") || equal(&mode,b"vector-digest") || equal(&mode,b"shared-vector-digest");
+    if !digest && !vector && !equal(&mode,b"contract") { return None; }
+    let mut cells: Vec<u64> = vec_new();
+    let first = vec_try_reserve(&mut cells,p.cells.len());
+    if !first { return None; }
+    vec_extend_from_slice(&mut cells,&p.cells);
+    let mut text: Vec<u8> = vec_new();
+    let second = vec_try_reserve(&mut text,p.bytes.len());
+    if !second { return None; }
+    vec_extend_from_slice(&mut text,&p.bytes);
+    let mut n = 3u32;
+    let mut tail = [0u8;1];
+    let mut more = os_arg(3,&mut tail);
+    while more != -2 decreases 4294967295-n {
+        let name = path_argument(n as usize)?;
+        n += 1;
+        let root = find(&p,&name)?;
+        answer(&mut w,&p,vector,root,digest)?;
+        println();
+        more = os_arg(n as usize,&mut tail);
+    }
+    // The models left the program as it was.
+    if cells.len() != p.cells.len() || !equal(&text,&p.bytes) { return None; }
+    for i in 0usize..cells.len() { if cells[i] != p.cells[i] { return None; } }
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"contract-model: refused\n"); assert false; },
+    }
+}

@@ -11,7 +11,7 @@ trap 'exit 1' HUP INT TERM
 case $# in
     0)
         bin=$tmp/review_policy
-        sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
             "$here" "$bin" >&2 ;;
     1) case $1 in /*) bin=$1 ;; *) bin=$PWD/$1 ;; esac ;;
     *) echo 'usage: test.sh [CHECKER]' >&2; exit 2 ;;
@@ -47,7 +47,7 @@ printf '\r\n' >>records/policies/echo.toml
 reject delegation scope records
 printf '{"x":1,"x":2}' >records/provider-signatures.json
 reject scope records
-jq -sc 'map(.reviewer)' "$fixture/signatures.json" "$fixture/provider-signatures.json" >blocked
+jq -sc . "$fixture/signatures.json" "$fixture/provider-signatures.json" >blocked
 printf '%s' '{"package":"echo"}' >subject
 printf '%s ' '{"package":"echo"}' >other
 pin=$({ printf 'makoto.review.v1\000'; cat subject; } | shasum -a 256 | cut -d' ' -f1)
@@ -87,12 +87,27 @@ reject operator bad blocked
 cat valid valid >bad
 reject operator bad blocked
 for i in 0 1; do
-    key=$(jq -r ".[$i]" blocked)
+    key=$(jq -r ".[$i].reviewer" blocked)
     policy 1 "$a" "$key" >ci
     "$bin" fixture ci >trusted
     reject operator ci blocked
     grep -Fq 'fixture' error
+    # An ordinary reader keeps only the last of two equal names, which
+    # would hide the excluded key.
+    sed "s/\"reviewer\":\"$key\"/&,\"reviewer\":\"$b\"/" blocked >repeated
+    jq -c . repeated >hidden
+    jq -e --argjson i "$i" --arg b "$b" '.[$i].reviewer==$b' hidden >/dev/null
+    "$bin" operator ci hidden >trusted
+    reject operator ci repeated
+    if grep -Fq 'fixture' error; then exit 1; fi
 done
+for edit in 'map(.reviewer)' '.[:1]' '.+[.[0]]' 'del(.[0].reviewer)' '.[1].reviewer|=ascii_upcase' '{}'; do
+    jq -c "$edit" blocked >bad
+    reject operator valid bad
+done
+sed 's/"approvals":{/&"mask":{},/' blocked >bad
+if cmp -s blocked bad; then exit 1; fi
+reject operator valid bad
 "$bin" fixture "$fixture/policies/gate.toml" >trusted
 reject operator "$fixture/policies/gate.toml" blocked
 

@@ -16,6 +16,21 @@ jq -e 'length==6' runs >/dev/null
 jq '.responses["octet:empty:"][0]+=1' proposed >bad
 refuse "$cases" bad
 
+# Exercise an empty file, a single leaf and an odd split. Changes on
+# either side of the split and at the last byte must all be visible.
+: >empty
+printf '0123456789abcdef' >leaf
+printf '0123456789abcdef0123456789abcdef!' >whole
+for file in empty leaf whole; do
+    test "$("$bin" source "$file" "$file")" = ok
+done
+refuse "$bin" source leaf whole
+for offset in 0 15 16 32; do
+    cp whole edited
+    printf 'X' | dd of=edited bs=1 seek="$offset" conv=notrunc 2>/dev/null
+    refuse "$bin" source whole edited
+done
+
 jq '[range(10)|"producer"]' cases.json >builds
 printf synthetic >expected-image
 jq -cj '.[0][3]' io-cases >expected-run

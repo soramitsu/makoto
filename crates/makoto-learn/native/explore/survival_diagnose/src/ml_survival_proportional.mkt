@@ -1,0 +1,513 @@
+use ml_cholesky::factor;
+use ml_cox_layout::{Layout, Moment};
+use ml_cox_path::unpacked;
+use ml_cox_stage::Stage;
+use ml_cox_sums::{Value, no_trace, sweep};
+use ml_extended::{exactly, negated, times, ln_extended};
+use ml_infer::{Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_log::ln;
+use ml_matrix::{Matrix, is_valid};
+use ml_matrix_product::{multiply_transposed, multiply_vector};
+use ml_matrix_triangular::Triangle;
+use ml_real::{NAN, power_of_two};
+use ml_stats_order::order;
+use ml_sum::{Pair, accumulate, accumulate_product, total, pair_add, pair_mul, pair_div};
+use ml_survival_cox::{Resumed, resume};
+use ml_survival_curve::{curve, curve_options};
+use ml_vec::{filled, push};
+use ml_vector::{all_finite, dot};
+
+fn times_of(moments: &[Moment]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for e in 0..moments.len() {
+        push(&mut out, moments[e].time)?;
+    }
+    Ok(out)
+}
+
+/// The place of each time among the distinct ones, from 1 on.
+fn places_of(times: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let by_time = order(&times)?;
+    let mut out = filled(times.len(), 0.0)?;
+    let mut place = 0.0;
+    let mut last = NAN;
+    for k in 0..by_time.len() {
+        let e = by_time[k];
+        if e < times.len() && e < out.len() {
+            if times[e] != last {
+                place = place + 1.0;
+                last = times[e];
+            }
+            out[e] = place;
+        }
+    }
+    Ok(out)
+}
+
+/// 1 less the survival just before each time.
+fn fallen(s: &Study, times: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let c = curve(&s.sample, curve_options())?;
+    let by_time = order(&times)?;
+    let mut out = filled(times.len(), 0.0)?;
+    let mut at: usize = 0;
+    let mut survival = 1.0;
+    for k in 0..by_time.len() {
+        let e = by_time[k];
+        if e < times.len() && e < out.len() {
+            while at < c.times.len() && c.times[at] < times[e]
+                decreases c.times.len() - at
+            {
+                if at < c.survival.len() {
+                    survival = c.survival[at];
+                }
+                at = at + 1;
+            }
+            out[e] = 1.0 - survival;
+        }
+    }
+    Ok(out)
+}
+
+/// Subtract the mean over the events, where each counts with its weight.
+fn centre(l: &Layout, weights: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let mut sum = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    for e in 0..l.moments.len() {
+        let m = l.moments[e];
+        for p in m.first..(if m.seen < m.first { m.first } else { m.seen }) {
+            if p < weights.len() && e < out.len() {
+                accumulate(&mut all, weights[p]);
+                accumulate_product(&mut sum, weights[p], out[e]);
+            }
+        }
+    }
+    let mean = total(sum) / total(all);
+    for e in 0..out.len() {
+        out[e] = out[e] - mean;
+    }
+}
+
+fn values(s: &Study, g: &Stage, clock: Clock) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let times = times_of(&g.layout.moments)?;
+    let mut out = match clock {
+        Clock::Time => ml_vec::copied(&times)?,
+        Clock::Log => logarithms(&times)?,
+        Clock::Rank => places_of(&times)?,
+        Clock::Curve => fallen(&s, &times)?,
+    };
+    if !all_finite(&out) {
+        return Err(Error::Domain);
+    }
+    centre(&g.layout, &g.table.weights, &mut out);
+    Ok(out)
+}
+
+fn logarithms(times: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for e in 0..times.len() {
+        push(&mut out, ln(times[e]))?;
+    }
+    Ok(out)
+}
+
+pub fn clock_values(s: &Study, f: &Cox, clock: Clock) -> Result<Vec<f64>, Error> {
+    let r = resume(&s, &f)?;
+    let mut out = values(&s, &r.stage, clock)?;
+    let e = size_of(&out);
+    let more = centred(&s, &r.stage, clock, e)?;
+    for i in 0..out.len() {
+        if i < more.len() && i < out.len() {
+            let y = ml_real::ldexp(total(more[i]), e);
+            if ml_real::is_finite(y) {
+                out[i] = y;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The largest magnitude of the clock as a power of 2, by which it is divided, so that the parts of
+/// the information have the same size.
+fn size_of(clock: &[f64]) -> i32 {
+    let most = ml_vector::largest_abs(&clock);
+    if most > 0.0 { ml_model_frame::near_exponent(most) } else { 0 }
+}
+
+fn divided(clock: &[f64], e: i32) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..clock.len() {
+        push(&mut out, ml_real::ldexp(clock[i], 0i32 -% e))?;
+    }
+    Ok(out)
+}
+
+fn subtract(x: &mut [f64], y: &[f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        if i < y.len() {
+            x[i] = x[i] - y[i];
+        }
+    }
+}
+
+/// The information about the slopes that is left when the coefficients are estimated too,
+/// `I2 - I1 I0^-1 I1`, in the coordinates of the information.
+fn left_over(v: &Value, k: usize, cells: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let whole = unpacked(&v, 0, k)?;
+    let first = unpacked(&v, cells, k)?;
+    let second = unpacked(&v, cells *% 2, k)?;
+    let l = factor(&whole)?;
+    let forward = Triangle { lower: true, transposed: false, unit: false };
+    let half = ml_matrix_triangular::solve_many(&l, forward, &first)?;
+    let taken = ml_matrix_gram::gram(&half)?;
+    let mut out = second;
+    if out.data.len() != taken.data.len() {
+        return Err(Error::Shape);
+    }
+    subtract(&mut out.data, &taken.data);
+    Ok(out)
+}
+
+fn test_of(x: f64, df: usize, observations: usize) -> Result<Test, Error> {
+    if !(x >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut t = blank(Kind::ProportionalHazards, options());
+    t.reference = Reference::ChiSquared;
+    t.statistic = x;
+    t.df = df as% f64;
+    t.first = observations;
+    put(&mut t, chi_squared(exactly(x), df as% f64));
+    Ok(t)
+}
+
+fn unit(k: usize, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(k, 0.0)?;
+    if j < out.len() {
+        out[j] = 1.0;
+    }
+    Ok(out)
+}
+
+/// `c' M c` for `c = G^-1 e_j`, the element `(j, j)` of `M` in the columns themselves.
+fn variance_of(m: &Matrix, root: &Matrix, j: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let e = unit(root.rows, j)?;
+    let up = Triangle { lower: false, transposed: false, unit: false };
+    let c = ml_matrix_triangular::solve(&root, up, &e)?;
+    let y = multiply_vector(&m, &c)?;
+    Ok(if y.len() == c.len() { dot(&c, &y) } else { NAN })
+}
+
+fn slope_scores(v: &Value, k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..k {
+        let at = k +% j;
+        push(&mut out, if at < v.score.len() { total(v.score[at]) } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+/// What is left of the information of a slope counts as nothing below this share of it.
+const LEAST: f64 = 1.0e-10;
+
+fn number(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+fn put_number(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The open place with the greatest number on the diagonal, or `open.len()`.
+fn greatest(a: &[f64], open: &[bool]) -> usize {
+    let k = open.len();
+    let mut best = k;
+    let mut most = 0.0;
+    for j in 0..k {
+        let v = number(&a, j *% k +% j);
+        if open[j] && v > most {
+            most = v;
+            best = j;
+        }
+    }
+    best
+}
+
+/// Take the part along `j` out of the other open rows of `a` and out of `z`.
+fn take_out(a: &mut [f64], z: &mut [f64], open: &[bool], j: usize, pivot: f64) {
+    let k = open.len();
+    for i in 0..k {
+        if open[i] && i != j {
+            let f = number(&a, i *% k +% j) / pivot;
+            for l in 0..k {
+                if open[l] && l != j {
+                    let v = number(&a, i *% k +% l) - f * number(&a, j *% k +% l);
+                    put_number(&mut a, i *% k +% l, v);
+                }
+            }
+            let v = number(&z, i) - f * number(&z, j);
+            put_number(&mut z, i, v);
+        }
+    }
+}
+
+/// `z' a^-1 z` with the greatest pivot first, so that rounding does not grow from one to the next. Nothing
+/// when a pivot is at most `LEAST`. The diagonal of `a` is a share of 1.
+fn eliminated(a: &mut [f64], z: &mut [f64], open: &mut [bool]) -> Option<f64> {
+    let mut value = 0.0;
+    for _step in 0..open.len() {
+        let j = greatest(&a, &open);
+        let pivot = number(&a, j *% open.len() +% j);
+        if j >= open.len() || !(pivot > LEAST) {
+            return None;
+        }
+        let own = number(&z, j);
+        value = value + own * own / pivot;
+        take_out(&mut a, &mut z, &open, j, pivot);
+        if j < open.len() {
+            open[j] = false;
+        }
+    }
+    Some(value)
+}
+
+/// `u' m^-1 u` with the slopes in units of what the information of each was before the coefficients
+/// took their part, `second`.
+fn all_slopes(m: &Matrix, second: &Matrix, u: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let k = u.len();
+    let mut units: Vec<f64> = vec_new();
+    for i in 0..k {
+        let v = number(&second.data, i *% k +% i);
+        if !(v > 0.0) {
+            return Err(Error::Domain);
+        }
+        push(&mut units, 1.0 / f64_sqrt(v))?;
+    }
+    let mut a: Vec<f64> = vec_new();
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..k {
+        push(&mut z, number(&u, i) * number(&units, i))?;
+        for j in 0..k {
+            push(&mut a, number(&m.data, i *% k +% j) * number(&units, i) * number(&units, j))?;
+        }
+    }
+    let mut open = filled(k, true)?;
+    let value = eliminated(&mut a, &mut z, &mut open);
+    match value {
+        Some(x) => Ok(x),
+        None => Err(Error::Domain),
+    }
+}
+
+fn add_each(
+    r: &Resumed,
+    f: &Cox,
+    m: &Matrix,
+    second: &Matrix,
+    u: &[f64],
+    e: i32,
+    out: &mut Proportional,
+) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..u.len() {
+        let left = variance_of(&m, &r.stage.columns.root, j)?;
+        let whole = variance_of(&second, &r.stage.columns.root, j)?;
+        let tells = left > LEAST * whole;
+        let x = if tells { u[j] * u[j] / left } else { 0.0 };
+        let mut t = test_of(x, 1, f.statistics.observations)?;
+        if !tells {
+            t.statistic = NAN;
+            t.p_value = NAN;
+            t.ln_p = NAN;
+        }
+        push(&mut out.each, t)?;
+        let own = if j < r.stage.columns.kept.len() { r.stage.columns.kept[j] } else { 0 };
+        let unit = if own < r.exponents.len() { r.exponents[own] } else { 0 };
+        let slope = if tells { u[j] / left } else { NAN };
+        push(&mut out.slopes, ml_real::ldexp(ml_real::ldexp(slope, 0i32 -% unit), 0i32 -% e))?;
+    }
+    Ok(())
+}
+
+/// The pooled event probability just before each event. Keep both
+/// components of each Kaplan-Meier product through centring. A single
+/// rounding before centring can materially change a small contrast.
+fn pooled(s: &Study, times: &[f64]) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let c = ml_survival_steps::steps(&s.sample)?;
+    let by_time = order(&times)?;
+    let mut out = filled(times.len(), exactly(0.0))?;
+    let mut at: usize = 0;
+    let mut survival = exactly(1.0);
+    for k in 0..by_time.len() {
+        let e = by_time[k];
+        if e < times.len() && e < out.len() {
+            while at < c.steps.len() && c.steps[at].time < times[e]
+                decreases c.steps.len() - at
+            {
+                let x = c.steps[at];
+                if x.events.hi > 0.0 {
+                    survival = if x.staying.hi > 0.0 {
+                        pair_mul(survival, pair_div(x.staying, x.risk))
+                    } else {
+                        exactly(0.0)
+                    };
+                }
+                at = at + 1;
+            }
+            out[e] = pair_add(exactly(1.0), negated(survival));
+        }
+    }
+    Ok(out)
+}
+
+fn centred(s: &Study, g: &Stage, clock: Clock, e: i32) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let ts = times_of(&g.layout.moments)?;
+    let cv: Vec<Pair> = match clock {
+        Clock::Curve => pooled(&s, &ts)?,
+        _ => vec_new(),
+    };
+    let raw = match clock {
+        Clock::Time => ml_vec::copied(&ts)?,
+        Clock::Log => ml_vec::copied(&ts)?,
+        Clock::Rank => places_of(&ts)?,
+        Clock::Curve => vec_new(),
+    };
+    let mut a: Vec<Pair> = vec_new();
+    let mut all = exactly(0.0);
+    let mut amount = exactly(0.0);
+    let scale = power_of_two(0i32 -% e);
+    for i in 0..g.layout.moments.len() {
+        if i >= g.layout.moments.len() {
+            return Err(Error::Shape);
+        }
+        let m = g.layout.moments[i];
+        let y = exactly(number(&raw, i));
+        let v = times(
+            match clock {
+                Clock::Log => ln_extended(y),
+                Clock::Curve => { if i < cv.len() { cv[i] } else { exactly(0.0) } },
+                _ => y,
+            },
+            scale,
+        );
+        push(&mut a, v)?;
+        if m.first <= m.seen && m.seen <= g.table.weights.len() {
+            for p in m.first..m.seen {
+                accumulate(&mut all, g.table.weights[p]);
+                amount = pair_add(amount, pair_mul(v, exactly(g.table.weights[p])));
+            }
+        }
+    }
+    let mean = negated(pair_div(amount, all));
+    for i in 0..a.len() {
+        if i < a.len() {
+            a[i] = pair_add(a[i], mean);
+        }
+    }
+    Ok(a)
+}
+
+/// The original rank decisions still determine whether the test exists.
+/// Recompute only the announced slopes and statistics.
+fn improve(s: &Study, f: &Cox, r: &Resumed, clock: Clock, e: i32, out: &mut Proportional) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let g = centred(&s, &r.stage, clock, e)?;
+    let data = match ml_cox_precision::timed(&s, &f, &r, &g)? {
+        Some(a) => a,
+        None => {
+            return Ok(());
+        }
+    };
+    if !ml_real::is_finite(data.together.hi) {
+        return Ok(());
+    }
+    let n = f.statistics.observations;
+    out.together = test_of(total(data.together), data.slopes.len(), n)?;
+    for i in 0..data.slopes.len() {
+        if i < out.slopes.len()
+            && i < out.each.len()
+            && i < data.each.len()
+            && !ml_real::is_nan(out.slopes[i]) {
+            if i >= data.slopes.len() {
+                return Err(Error::Shape);
+            }
+            let x = total(data.each[i]);
+            if ml_real::is_finite(x) {
+                out.slopes[i] = ml_real::ldexp(total(data.slopes[i]), 0i32 -% e);
+                out.each[i] = test_of(x, 1, n)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn proportional(s: &Study, f: &Cox, clock: Clock) -> Result<Proportional, Error> {
+    let r = resume(&s, &f)?;
+    let k = r.stage.table.k;
+    if k == 0 || f.basis.directions.rows > 0 {
+        return Err(Error::Domain);
+    }
+    let g = values(&s, &r.stage, clock)?;
+    let e = size_of(&g);
+    let c = divided(&g, e)?;
+    let mut trace = no_trace();
+    let v = sweep(&r.stage.table, &r.stage.layout, &r.linear, &c, &mut trace)?;
+    let cells = v.information.len() / 3;
+    let m = left_over(&v, k, cells)?;
+    let second = unpacked(&v, cells *% 2, k)?;
+    let u = slope_scores(&v, k)?;
+    let turned = multiply_transposed(&r.stage.columns.root, &u)?;
+    if turned.len() != k {
+        return Err(Error::Shape);
+    }
+    let x = all_slopes(&m, &second, &turned)?;
+    let whole = test_of(x, k, f.statistics.observations)?;
+    let mut out = Proportional {
+        columns: ml_vec::copied(&f.basis.kept)?,
+        each: vec_new(),
+        slopes: vec_new(),
+        together: whole,
+    };
+    add_each(&r, &f, &m, &second, &u, e, &mut out)?;
+    improve(&s, &f, &r, clock, e, &mut out)?;
+    Ok(out)
+}

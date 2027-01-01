@@ -1,0 +1,141 @@
+// The form of a case file, which cases.mkt and steps.mkt read. See
+// toolchain/obligations/cases/rules2.cases.
+use std::bytes::equal;
+use ob_items::OB;
+use ob_items::OB_ID;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_world::World;
+use ob_world::name_text;
+
+pub struct Tally { pub cases: u64, pub checks: u64, pub failed: u64 }
+
+// One case: the program text and its expectations, between offsets.
+#[derive(Copy)]
+pub struct Case { pub title: usize, pub program: usize, pub stop: usize, pub wants: usize, pub end: usize }
+
+pub fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,4194304) {
+        Ok(found) => found,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+pub fn line_end(t: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < t.len() && t[i] != 10 { i += 1; }
+    i
+}
+pub fn next_line(t: &[u8], from: usize) -> usize {
+    let e = line_end(&t,from);
+    if e < t.len() { e+1 } else { e }
+}
+pub fn begins(t: &[u8], at: usize, word: &[u8]) -> bool {
+    if at+word.len() > t.len() { return false; }
+    for i in 0usize..word.len() { if t[at+i] != word[i] { return false; } }
+    true
+}
+pub fn find_from(t: &[u8], word: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i+word.len() <= t.len() { if begins(&t,i,&word) { return i; } i += 1; }
+    t.len()+1
+}
+pub fn holds(t: &[u8], word: &[u8]) -> bool { find_from(&t,&word,0) <= t.len() }
+
+// The case that starts at a title line.
+pub fn case_at(t: &[u8], at: usize) -> Case {
+    let program = next_line(&t,at);
+    let mut stop = program;
+    while stop < t.len() && !(begins(&t,stop,b"--") && line_end(&t,stop) == stop+2) { stop = next_line(&t,stop); }
+    let wants = next_line(&t,stop);
+    let mut end = wants;
+    while end < t.len() && !begins(&t,end,b"== ") { end = next_line(&t,end); }
+    Case { title: at, program: program, stop: stop, wants: wants, end: end }
+}
+
+// The word that starts at `at` ends at the next space or line end.
+pub fn word_stop(t: &[u8], at: usize, end: usize) -> usize {
+    let mut i = at;
+    while i < end && t[i] != 32 { i += 1; }
+    i
+}
+pub fn after_word(t: &[u8], at: usize, end: usize) -> usize { let e = word_stop(&t,at,end); if e < end { e+1 } else { end } }
+
+pub fn number(t: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..t.len() { if t[i] >= 48 && t[i] <= 57 { n = n*10+((t[i]-48) as u64); } }
+    n
+}
+
+// `\n` in an expectation is a new line.
+pub fn unescaped(t: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < t.len() {
+        if begins(&t,i,b"\\n") { cat(&mut out,b"\n"); i += 2; }
+        else { cat(&mut out,&t[i..i+1]); i += 1; }
+    }
+    out
+}
+
+pub fn wrong(c: &Case, t: &[u8], from: usize, to: usize, more: &[u8], n: &mut Tally) uses alloc,io {
+    n.failed += 1;
+    let mut m: Vec<u8> = vec_new();
+    cat(&mut m,b"case ");
+    cat(&mut m,&t[c.title+3..line_end(&t,c.title)]);
+    cat(&mut m,b"\n  expected ");
+    cat(&mut m,&t[from..to]);
+    cat(&mut m,b"\n  found ");
+    cat(&mut m,&more);
+    cat(&mut m,b"\n");
+    print_bytes(&m);
+}
+
+pub fn index_of(w: &World, o: &Obligations, id: &[u8]) -> usize uses alloc {
+    let count = o.list.len()/OB;
+    for k in 0usize..count {
+        let text = name_text(&w,o.list[OB*k+OB_ID]);
+        if equal(&text,&id) { return k; }
+    }
+    count
+}
+
+pub fn all_ids(w: &World, o: &Obligations) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for k in 0usize..o.list.len()/OB {
+        if k > 0 { cat(&mut out,b" "); }
+        let text = name_text(&w,o.list[OB*k+OB_ID]);
+        cat(&mut out,&text);
+    }
+    out
+}
+
+pub fn assembled(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut a = val_asm::parse(&text)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&a.out);
+    Some(out)
+}
+
+// The start of the first case.
+pub fn first_case(t: &[u8]) -> usize {
+    let mut at = 0usize;
+    while at < t.len() && !begins(&t,at,b"== ") { at = next_line(&t,at); }
+    at
+}
+
+// Print the counts. False when a check failed or there was no case.
+pub fn finish(n: &Tally) -> bool uses alloc,io {
+    let mut m: Vec<u8> = vec_new();
+    cat_number(&mut m,n.cases);
+    cat(&mut m,b" cases, ");
+    cat_number(&mut m,n.checks);
+    cat(&mut m,b" expectations, ");
+    cat_number(&mut m,n.failed);
+    cat(&mut m,b" failed\n");
+    print_bytes(&m);
+    n.failed == 0 && n.cases > 0
+}

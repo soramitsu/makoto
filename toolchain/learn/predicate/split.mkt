@@ -1,0 +1,426 @@
+// Each input row holds the emitted bytes, context, position byte and
+// a binary stop label. Use raw column indices during the search and
+// convert them to the public feature codes only when writing a branch.
+const LIMIT: usize = 1048576;
+const DEPTH: usize = 12;
+const NODES: usize = 511;
+
+struct Split {
+    all: usize,
+    stops: usize,
+    bits_only: bool,
+    gain: u128,
+    balance: u128,
+    kind: u64,
+    lhs: u64,
+    rhs: u64,
+}
+
+// Gini gain is proportional to delta squared divided by the product
+// of branch sizes. Up to 2^20 decisions keep the cross products within
+// u128. Equal gains favor a balanced split, then the first candidate.
+// Allow zero gain so that e.g. XOR can start with either input bit.
+fn consider(s: &mut Split, kind: u64, lhs: u64, rhs: u64, count: usize, stops: usize) {
+    if count == 0 || count == s.all { return; }
+    let mut gain = 0u128;
+    if !s.bits_only {
+        let a = s.all * stops;
+        let b = count * s.stops;
+        let delta = if a > b { a-b } else { b-a };
+        gain = (delta as u128) * (delta as u128);
+    }
+    let balance = (count as u128) * ((s.all-count) as u128);
+    let left = gain * s.balance;
+    let right = s.gain * balance;
+    if left > right || (left == right && balance > s.balance) {
+        s.gain = gain;
+        s.balance = balance;
+        s.kind = kind;
+        s.lhs = lhs;
+        s.rhs = rhs;
+    }
+}
+
+// The fallback ranks bits by balance alone. Count the set bits in one
+// pass instead of building and sweeping a byte histogram at each node.
+// Once the halves differ by at most one, later tests can only tie.
+fn balanced(data: &[u8], ids: &[usize], label: usize, s: &mut Split) {
+    for j in 0usize..label {
+        let mut set = [0usize;8];
+        for i in 0usize..ids.len() {
+            let x = data[ids[i]+j] as usize;
+            for k in 0usize..8 { set[k] += (x >> (k as u32)) & 1; }
+        }
+        for k in 0usize..8 {
+            consider(&mut s,4,j as u64,k as u64,set[k],0);
+            if set[k] == ids.len()/2 || ids.len()-set[k] == ids.len()/2 { return; }
+        }
+    }
+}
+
+fn column(data: &[u8], ids: &[usize], label: usize, j: usize, s: &mut Split) {
+    let mut counts = [0usize;256];
+    let mut stops = [0usize;256];
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        let v = data[at+j] as usize;
+        counts[v] += 1;
+        stops[v] += data[at+label] as usize;
+    }
+    if counts[data[ids[0]+j] as usize] == ids.len() { return; }
+    let mut set = [0usize;8];
+    let mut positive = [0usize;8];
+    let mut n = 0usize;
+    let mut yes = 0usize;
+    let feature = j as u64;
+    for v in 0usize..256 {
+        if counts[v] == 0 { continue; }
+        n += counts[v];
+        yes += stops[v];
+        let constant = 16 + (v as u64);
+        // Orient the comparison toward the higher stop rate.
+        // Reverse thresholds start immediately after v, including
+        // unobserved values before the next occupied bucket.
+        if v < 255 {
+            if yes*s.all >= n*s.stops {
+                consider(&mut s,2,feature,constant,n,yes);
+            } else {
+                consider(&mut s,2,constant+1,feature,n,yes);
+            }
+        }
+        consider(&mut s,3,feature,constant,counts[v],stops[v]);
+        for k in 0usize..8 {
+            if (v & (1usize << (k as u32))) != 0 {
+                set[k] += counts[v];
+                positive[k] += stops[v];
+            }
+        }
+    }
+    for k in 0usize..8 { consider(&mut s,4,feature,k as u64,set[k],positive[k]); }
+}
+
+// Count equality and <= directly. The reverse relation contains the
+// complement of <= plus all equal observations.
+fn pair(data: &[u8], ids: &[usize], label: usize, i: usize, j: usize, s: &mut Split) {
+    let mut equal = 0usize;
+    let mut equal_stops = 0usize;
+    let mut le = 0usize;
+    let mut le_stops = 0usize;
+    for k in 0usize..ids.len() {
+        let at = ids[k];
+        let a = data[at+i];
+        let b = data[at+j];
+        if a <= b {
+            let stop = data[at+label] as usize;
+            le += 1;
+            le_stops += stop;
+            if a == b {
+                equal += 1;
+                equal_stops += stop;
+            }
+        }
+    }
+    let ge = s.all-le+equal;
+    let ge_stops = s.stops-le_stops+equal_stops;
+    consider(&mut s,3,i as u64,j as u64,equal,equal_stops);
+    consider(&mut s,2,i as u64,j as u64,le,le_stops);
+    consider(&mut s,2,j as u64,i as u64,ge,ge_stops);
+}
+
+fn code(operand: u64, width: usize, channels: usize) -> u64 {
+    if operand >= 16 || operand < channels as u64 { return operand; }
+    if operand == (channels+width) as u64 { return 12; }
+    8 + operand - (channels as u64)
+}
+
+fn value(data: &[u8], at: usize, operand: u64) -> u8 {
+    if operand >= 16 { return (operand-16) as u8; }
+    data[at + (operand as usize)]
+}
+
+fn matches(data: &[u8], at: usize, s: &Split) -> bool {
+    let a = value(&data,at,s.lhs);
+    if s.kind == 4 { return ((a as u64) & (1u64 << (s.rhs as u32))) != 0; }
+    let b = value(&data,at,s.rhs);
+    if s.kind == 2 { return a <= b; }
+    a == b
+}
+
+// Visit the yes child immediately. Each pending no child records the
+// parent's fourth word, its sample range and its depth. A failed pass
+// leaves only temporary words, never a partially accepted tree.
+fn build(data: &[u8], ids: &mut [usize], width: usize, channels: usize,
+         bits_only: bool, words: &mut [u64]) -> usize {
+    let label = channels+width+1;
+    let mut pending = [0usize;48];
+    let mut top = 0usize;
+    let mut start = 0usize;
+    let mut end = ids.len();
+    let mut depth = 0usize;
+    let mut nodes = 0usize;
+    while nodes < NODES {
+        let at = nodes*4;
+        nodes += 1;
+        let mut positives = 0usize;
+        for i in start..end { positives += data[ids[i]+label] as usize; }
+        if positives == 0 || positives == end-start {
+            words[at] = if positives == 0 { 0u64 } else { 1u64 };
+            for j in 1usize..4 { words[at+j] = 0; }
+            if top == 0 { return nodes; }
+            top -= 4;
+            words[pending[top]] = nodes as u64;
+            start = pending[top+1];
+            end = pending[top+2];
+            depth = pending[top+3];
+            continue;
+        }
+        if depth == DEPTH { return 0; }
+        let mut s = Split { all: end-start, stops: positives, bits_only: bits_only,
+                            gain: 0, balance: 0, kind: 0, lhs: 0, rhs: 0 };
+        if bits_only {
+            balanced(&data,&ids[start..end],label,&mut s);
+        } else {
+            for j in 0usize..label { column(&data,&ids[start..end],label,j,&mut s); }
+            for i in 0usize..(label-1) {
+                for j in (i+1)..label { pair(&data,&ids[start..end],label,i,j,&mut s); }
+            }
+        }
+        if s.kind == 0 { return 0; }
+        words[at] = s.kind;
+        words[at+1] = code(s.lhs,width,channels);
+        words[at+2] = if s.kind == 4 { s.rhs } else { code(s.rhs,width,channels) };
+        let mut mid = start;
+        for i in start..end {
+            let id = ids[i];
+            if matches(&data,id,&s) {
+                ids[i] = ids[mid];
+                ids[mid] = id;
+                mid += 1;
+            }
+        }
+        assert mid > start && mid < end;
+        depth += 1;
+        pending[top] = at+3;
+        pending[top+1] = mid;
+        pending[top+2] = end;
+        pending[top+3] = depth;
+        top += 4;
+        end = mid;
+    }
+    0
+}
+
+// A rejected search returns Some(false). Invalid records or allocation
+// failure return None. The caller supplies an empty destination.
+pub fn fit(data: &[u8], width: usize, channels: usize, tree: &mut Vec<u64>) -> Option<bool> uses alloc {
+    if width > 4 || channels == 0 || channels > 8 || tree.len() != 0 { return None; }
+    let stride = width+channels+2;
+    let n = data.len()/stride;
+    if n == 0 || n > LIMIT || data.len()%stride != 0 { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ids,n) { return None; }
+    for i in 0usize..n {
+        let at = i*stride;
+        if data[at+stride-1] > 1 { return None; }
+        vec_push(&mut ids,at);
+    }
+    let mut words = [0u64;2044];
+    let mut nodes = build(&data,&mut ids[0..n],width,channels,false,&mut words);
+    if nodes == 0 {
+        // Gini can isolate rare values until a budget expires. A balanced
+        // bit tree fits any consistent table over eight varying bits.
+        nodes = build(&data,&mut ids[0..n],width,channels,true,&mut words);
+    }
+    if nodes == 0 { return Some(false); }
+    if !vec_try_reserve(&mut tree,4*nodes) { return None; }
+    for i in 0usize..(4*nodes) { vec_push(&mut tree,words[i]); }
+    Some(true)
+}
+
+// Replay the serialized tree independently of the partition routine.
+fn read(row: &[u8], channels: usize, feature: u64) -> u8 {
+    if feature >= 16 { return (feature-16) as u8; }
+    if feature == 12 { return row[row.len()-2]; }
+    if feature >= 8 { return row[channels+(feature as usize)-8]; }
+    row[feature as usize]
+}
+
+fn replay(tree: &[u64], row: &[u8], channels: usize) -> bool {
+    let mut at = 0usize;
+    for depth in 0usize..13 {
+        let kind = tree[at];
+        if kind <= 1 { return kind == 1; }
+        let a = read(&row,channels,tree[at+1]);
+        let b = tree[at+2];
+        let mut yes = false;
+        if kind == 4 {
+            assert b < 8;
+            yes = ((a as u64) & (1u64 << (b as u32))) != 0;
+        } else {
+            let rhs = read(&row,channels,b);
+            if kind == 2 { yes = a <= rhs; }
+            else { assert kind == 3; yes = a == rhs; }
+        }
+        if yes { at += 4; }
+        else {
+            let target = 4*(tree[at+3] as usize);
+            assert target > at+4 && target < tree.len();
+            at = target;
+        }
+    }
+    assert false;
+    false
+}
+
+#[test]
+fn every_three_input_truth_table_is_order_independent() uses alloc {
+    let mut data = [0u8;40];
+    let mut reversed = [0u8;40];
+    for truth in 0usize..256 {
+        for i in 0usize..8 {
+            data[5*i] = (i%2) as u8;
+            data[5*i+1] = ((i/2)%2) as u8;
+            data[5*i+2] = (i/4) as u8;
+            data[5*i+4] = ((truth >> (i as u32)) & 1) as u8;
+            for j in 0usize..5 { reversed[5*(7-i)+j] = data[5*i+j]; }
+        }
+        let mut tree: Vec<u64> = vec_new();
+        let mut other: Vec<u64> = vec_new();
+        assert fit(&data,0,3,&mut tree) == Some(true);
+        assert fit(&reversed,0,3,&mut other) == Some(true);
+        assert tree.len() == other.len();
+        for j in 0usize..tree.len() { assert tree[j] == other[j]; }
+        for i in 0usize..8 {
+            assert replay(&tree,&data[5*i..5*i+5],3) == (data[5*i+4] == 1);
+        }
+    }
+}
+
+#[test]
+fn exact_gain_and_balance_ties() {
+    // These cross-products exceed 64 bits. The perfectly separating
+    // candidate must win even at the maximum sample count.
+    let mut s = Split { all: LIMIT, stops: LIMIT/2, bits_only: false,
+                        gain: 0, balance: 0, kind: 0, lhs: 0, rhs: 0 };
+    consider(&mut s,2,0,16,LIMIT/4,LIMIT/8);
+    consider(&mut s,2,1,16,LIMIT/2,LIMIT/4);
+    consider(&mut s,3,1,16,LIMIT/2,LIMIT/4);
+    assert s.kind == 2 && s.lhs == 1 && s.gain == 0;
+    consider(&mut s,2,2,16,LIMIT/2,LIMIT/2-1);
+    consider(&mut s,2,3,16,LIMIT/2,LIMIT/2);
+    consider(&mut s,2,4,16,LIMIT/2,1);
+    assert s.lhs == 3 && s.gain == (1u128 << 76) && s.balance == (1u128 << 38);
+}
+
+#[test]
+fn threshold_orientation_and_pair_order() uses alloc {
+    // All values in the unobserved gap above two also satisfy 3 <= x.
+    let gap = [2u8,0,0, 9,0,1];
+    let mut tree: Vec<u64> = vec_new();
+    assert fit(&gap,0,1,&mut tree) == Some(true);
+    let expected = [2u64,19,0,2, 1,0,0,0, 0,0,0,0];
+    assert tree.len() == expected.len();
+    for i in 0usize..tree.len() { assert tree[i] == expected[i]; }
+    let mut rows = [0u8;1024];
+    for op in 0usize..3 {
+        for i in 0usize..256 {
+            let x = (i/16) as u8;
+            let y = (i%16) as u8;
+            rows[4*i] = x;
+            rows[4*i+1] = y;
+            let stop = (op == 0 && x == y) || (op == 1 && x <= y) || (op == 2 && y <= x);
+            rows[4*i+3] = if stop { 1u8 } else { 0u8 };
+        }
+        let mut pair_tree: Vec<u64> = vec_new();
+        assert fit(&rows,1,1,&mut pair_tree) == Some(true);
+        assert pair_tree.len() == 12 && pair_tree[4] == 1 && pair_tree[8] == 0;
+        if op == 0 { assert pair_tree[0] == 3; }
+        else { assert pair_tree[0] == 2; }
+        if op == 2 { assert pair_tree[1] == 8 && pair_tree[2] == 0; }
+        else { assert pair_tree[1] == 0 && pair_tree[2] == 8; }
+    }
+}
+
+#[test]
+fn position_bits_wrapping_and_conflicts() uses alloc {
+    let mut data = [0u8;1536];
+    for i in 0usize..512 {
+        data[3*i+1] = (i%256) as u8;
+        data[3*i+2] = ((i/32)%2) as u8;
+    }
+    let mut mask: Vec<u64> = vec_new();
+    assert fit(&data,0,1,&mut mask) == Some(true);
+    assert mask.len() == 12 && mask[0] == 4 && mask[1] == 12 && mask[2] == 5;
+    for i in 0usize..512 { data[3*i+2] = if i%256 == 17 { 1u8 } else { 0u8 }; }
+    let mut eq: Vec<u64> = vec_new();
+    assert fit(&data,0,1,&mut eq) == Some(true);
+    assert eq.len() == 12 && eq[0] == 3 && eq[1] == 12 && eq[2] == 33;
+    data[3*273+2] = 0;
+    let mut bad: Vec<u64> = vec_new();
+    assert fit(&data,0,1,&mut bad) == Some(false) && bad.len() == 0;
+}
+
+#[test]
+fn parity_uses_balanced_bit_fallback() uses alloc {
+    let mut data = [0u8;768];
+    let mut ids = [0usize;256];
+    for i in 0usize..256 {
+        ids[i] = 3*i;
+        data[3*i+1] = i as u8;
+        let mut ones = 0usize;
+        for b in 0usize..8 { ones += (i >> (b as u32)) & 1; }
+        data[3*i+2] = (ones%2) as u8;
+    }
+    let mut words = [0u64;2044];
+    assert build(&data,&mut ids,0,1,false,&mut words) == 0;
+    let mut tree: Vec<u64> = vec_new();
+    assert fit(&data,0,1,&mut tree) == Some(true);
+    assert tree.len() == 4*NODES;
+    assert tree[0] == 4 && tree[1] == 12 && tree[2] == 0 && tree[3] == 256;
+    for i in 0usize..256 {
+        assert replay(&tree,&data[3*i..3*i+3],1) == (data[3*i+2] == 1);
+    }
+}
+
+#[test]
+fn depth_and_node_limits_never_accept_mixed_leaves() uses alloc {
+    // Each column has a distinct range, so pair tests cannot shorten
+    // this chain. Each test can eliminate just one exceptional record.
+    let mut rows = [0u8;196];
+    for i in 0usize..14 {
+        for j in 0usize..13 {
+            let mut v = 4*j;
+            if i == j+1 { v += 1; }
+            rows[14*i+j] = v as u8;
+        }
+    }
+    rows[13] = 1;
+    let mut deep: Vec<u64> = vec_new();
+    assert fit(&rows[0..182],4,8,&mut deep) == Some(true) && deep.len() == 4*25;
+    let mut over: Vec<u64> = vec_new();
+    assert fit(&rows,4,8,&mut over) == Some(false) && over.len() == 0;
+    // Nine independent bits of parity require more than 511 nodes.
+    let mut wide = [0u8;5120];
+    for i in 0usize..512 {
+        let mut ones = 0usize;
+        for j in 0usize..9 {
+            let bit = (i >> (j as u32)) & 1;
+            wide[10*i+j] = (4*j+bit) as u8;
+            ones += bit;
+        }
+        wide[10*i+9] = (ones%2) as u8;
+    }
+    assert fit(&wide,0,8,&mut over) == Some(false) && over.len() == 0;
+}
+
+#[test]
+fn malformed_decisions() uses alloc {
+    let row = [1u8,1,2];
+    let mut tree: Vec<u64> = vec_new();
+    assert fit(&row[0..0],0,1,&mut tree) == None;
+    assert fit(&row,0,0,&mut tree) == None;
+    assert fit(&row,5,1,&mut tree) == None;
+    assert fit(&row,0,9,&mut tree) == None;
+    assert fit(&row[0..2],0,1,&mut tree) == None;
+    assert fit(&row,0,1,&mut tree) == None && tree.len() == 0;
+}

@@ -1,0 +1,123 @@
+use ml_buffer::Buffer;
+use ml_date_moment::{Moment, clocked};
+use ml_error::Error;
+
+/// Adding months and years to a day, and lengths of time by the calendar.
+
+/// What becomes of a day that the month arrived at does not have, as in 31 January and a month.
+#[derive(Copy)]
+pub enum MonthEnd {
+    /// The last day of that month: 28 or 29 February. This is the usual rule.
+    Last,
+    /// As many days into the next month: 2 or 3 March.
+    Spill,
+    /// `Error::Domain`.
+    Refuse,
+}
+
+/// The day `months` months after `day`, or before it when `months` is negative: the same day of
+/// the month there, and by `rule` where that month is too short. `Error::Domain` for a day beyond
+/// `ml_date::FIRST_DAY` and `LAST_DAY`, given or arrived at.
+///
+/// Under `Last` a month after a month can differ from two months after: 31 January, 29 February,
+/// 29 March. To step through a series, add `k` months to its first day.
+pub fn add_months(day: i64, months: i64, rule: MonthEnd) -> Result<i64, Error>
+    ensures match result {
+        Ok(_) => -784353015833 <= day && day <= 784351576776,
+        Err(_) => true,
+    };
+
+example add_months(30, 1, MonthEnd::Last) == Ok(58);
+example add_months(784351576777, 1, MonthEnd::Last) != Ok(784351576807);
+
+/// The day `years` years after `day`: `add_months` of twelve times as many months. Only 29
+/// February can meet a month that is too short.
+pub fn add_years(day: i64, years: i64, rule: MonthEnd) -> Result<i64, Error>
+    ensures match result {
+        Ok(_) => -784353015833 <= day && day <= 784351576776,
+        Err(_) => true,
+    };
+
+example add_years(0, 1, MonthEnd::Last) == Ok(365);
+example add_years(784351576777, 1, MonthEnd::Last) != Ok(784351577142);
+
+/// The time between two days as whole months and the days after them. Both are negative or 0 when
+/// the second day is the earlier one.
+#[derive(Copy)]
+pub struct Apart {
+    pub months: i64,
+    pub days: i64,
+}
+
+/// The months and days from one day to another. `months` is the largest number for which
+/// `add_months(from, months, MonthEnd::Last)` is not after `to`, and `days` counts on from there.
+/// For a `to` before `from` it is the same from the other end, with minus signs. The completed
+/// years, as of an age, are `months / 12`. `Error::Domain` beyond the range of days.
+pub fn apart(from: i64, to: i64) -> Result<Apart, Error>
+    ensures match result {
+        Ok(_) => -784353015833 <= from && from <= 784351576776,
+        Err(_) => true,
+    };
+
+example apart(0, 59) == Ok(Apart { months: 2, days: 0 });
+example apart(784351576777, 784351576777) != Ok(Apart { months: 0, days: 0 });
+
+/// A length of time by the calendar. The three parts do not convert into each other: a month has
+/// 28 to 31 days. They can have different signs. `nanos` is in billionths of a second and may be
+/// more than a day.
+#[derive(Copy)]
+pub struct Duration {
+    pub months: i64,
+    pub days: i64,
+    pub nanos: i64,
+}
+
+/// The moment a duration after `m`. The months are added first, by `rule`, then the days, and last
+/// the time.
+pub fn add(m: Moment, d: Duration, rule: MonthEnd) -> Result<Moment, Error>
+    ensures match result {
+        Ok(n) => clocked(n),
+        Err(_) => true,
+    }
+    ensures !clocked(m) ==> is_err(result);
+
+example add(
+    Moment { day: 0, nano: 0 },
+    Duration { months: 1, days: 1, nanos: 7 },
+    MonthEnd::Last,
+) == Ok(Moment { day: 32, nano: 7 });
+example add(
+    Moment { day: 0, nano: -7 },
+    Duration { months: 0, days: 0, nanos: 7 },
+    MonthEnd::Last,
+) != Ok(Moment { day: 0, nano: 0 });
+
+/// Read a duration as ISO 8601 writes it: `P1Y2M10DT2H30M5.25S`, `P2W`, `PT36H`. There is at least
+/// one number, each number is followed by its letter, the letters are in this order, and weeks may
+/// stand beside the others. Only seconds may have a fraction, of up to nine digits, after a point
+/// or a comma. A `-` or `+` in front holds for all parts. Years count as 12 months and weeks as 7
+/// days.
+///
+/// `Error::Format` with the position of the first byte that does not fit, and `Error::Limit` when
+/// a part does not fit an `i64`. A text with both faults gets the error of the first.
+pub fn parse_duration(s: &[u8]) -> Result<Duration, Error>
+    ensures s.len() < 3 ==> is_err(result);
+
+example parse_duration([80, 49, 87]) == Ok(Duration { months: 0, days: 7, nanos: 0 });
+example parse_duration([80, 84]) != Ok(Duration { months: 0, days: 0, nanos: 0 });
+
+/// Append a duration as `parse_duration` reads it, with the fewest parts: `P14M3DT1H`, and `PT0S`
+/// for none. The time stays apart from the days, as in `PT36H`. `Error::Domain`, with nothing
+/// written, for parts of different signs, which the notation does not have.
+pub fn write_duration(b: &mut Buffer, d: Duration) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example write_duration(
+    Buffer { data: [], full: false } => Buffer { data: [80, 49, 77], full: false },
+    Duration { months: 1, days: 0, nanos: 0 },
+) == Ok(());
+example write_duration(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Duration { months: 1, days: 0, nanos: 0 },
+) != Ok(());

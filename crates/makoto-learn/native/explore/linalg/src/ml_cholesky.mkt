@@ -1,0 +1,340 @@
+use ml_condition::{System, reciprocal};
+use ml_linalg::{clear_above, divide, least, step_end};
+use ml_matrix::{copied, diagonal_of, identity, is_valid};
+use ml_matrix_cells::{cell_fits, copy, read_diagonal, rows_fit, strip_fits};
+use ml_matrix_gram::gram;
+use ml_matrix_product::{Strip, add_product, whole};
+use ml_matrix_triangular::Triangle;
+use ml_vec::{filled, product, row_fits};
+use ml_vector::{add_scaled, all_finite, scale};
+
+/// The columns that are eliminated together. The number does not change the result.
+const BLOCK: usize = 64;
+
+/// Subtract the products with row `l` from the rows below it.
+fn eliminate(u: &mut [f64], nb: usize, h: usize, l: usize)
+    requires u.len() == nb * nb && l < h && h <= nb
+{
+    for i in l + 1..h {
+        proof {
+            row_fits(l as int, i as int, nb as int);
+            row_fits(i as int, nb as int, nb as int);
+        }
+        let from = l * nb;
+        let at = i * nb;
+        let c = u[from + i];
+        add_scaled(-c, &u[from + i..from + h], &mut u[at + i..at + h]);
+    }
+}
+
+/// Factor the leading `h` by `h` part of `u`, which holds the transposed lower triangle, in
+/// place. False when a pivot is not above its limit.
+fn factor_corner(u: &mut [f64], nb: usize, h: usize, limits: &[f64]) -> bool
+    requires u.len() == nb * nb && h <= nb && limits.len() == h
+{
+    for l in 0..h {
+        proof {
+            row_fits(l as int, nb as int, nb as int);
+        }
+        let at = l * nb;
+        let d = u[at + l];
+        if !(d > limits[l]) || d - d != 0.0 {
+            return false;
+        }
+        let r = f64_sqrt(d);
+        u[at + l] = r;
+        divide(&mut u[at + l + 1..at + h], r);
+        eliminate(&mut u, nb, h, l);
+    }
+    true
+}
+
+/// Copy the lower triangle of the block at `(top, top)` into `u`, transposed.
+fn lift(a: &[f64], n: usize, top: usize, u: &mut [f64], nb: usize, h: usize)
+    requires a.len() == n * n && u.len() == nb * nb && h <= nb && top + h <= n
+{
+    for i in 0..h {
+        for j in 0..i + 1 {
+            proof {
+                cell_fits(top + i, top + j, n as int, n as int);
+                cell_fits(j as int, i as int, nb as int, nb as int);
+            }
+            u[j * nb + i] = a[(top + i) * n + (top + j)];
+        }
+    }
+}
+
+/// The reverse of `lift`.
+fn lower_back(a: &mut [f64], n: usize, top: usize, u: &[f64], nb: usize, h: usize)
+    requires a.len() == n * n && u.len() == nb * nb && h <= nb && top + h <= n
+{
+    for i in 0..h {
+        for j in 0..i + 1 {
+            proof {
+                cell_fits(top + i, top + j, n as int, n as int);
+                cell_fits(j as int, i as int, nb as int, nb as int);
+            }
+            a[(top + i) * n + (top + j)] = u[j * nb + i];
+        }
+    }
+}
+
+/// Solve `x U = x` for one row, where `u` holds the upper triangle `U`.
+fn solve_row(u: &[f64], nb: usize, x: &mut [f64])
+    requires u.len() == nb * nb && x.len() <= nb
+{
+    let h = x.len();
+    for l in 0..h {
+        proof {
+            row_fits(l as int, nb as int, nb as int);
+        }
+        let at = l * nb;
+        let v = x[l] / u[at + l];
+        x[l] = v;
+        add_scaled(-v, &u[at + l + 1..at + h], &mut x[l + 1..h]);
+    }
+}
+
+/// Write `x` down column `i` of the `nb` by `n` table `turned`.
+fn turn(turned: &mut [f64], nb: usize, n: usize, i: usize, x: &[f64])
+    requires turned.len() == nb * n && x.len() <= nb && i < n
+{
+    for l in 0..x.len() {
+        proof {
+            cell_fits(l as int, i as int, nb as int, n as int);
+        }
+        turned[l * n + i] = x[l];
+    }
+}
+
+/// Rows `end` to `n` of the factor in the columns `top` to `end`, with a copy of them by rows
+/// in `rows` and a transposed copy in `turned`.
+fn solve_below(
+    a: &mut [f64],
+    n: usize,
+    top: usize,
+    end: usize,
+    u: &[f64],
+    nb: usize,
+    rows: &mut [f64],
+    turned: &mut [f64],
+)
+    requires a.len() == n * n && u.len() == nb * nb
+    requires top <= end && end <= n && end - top <= nb
+    requires rows.len() == n * nb && turned.len() == nb * n
+{
+    let h = end - top;
+    for i in end..n {
+        proof {
+            strip_fits(i as int, n as int, n as int, top as int, end as int);
+            strip_fits(i as int, n as int, nb as int, 0, h as int);
+        }
+        solve_row(&u, nb, &mut a[i * n + top..i * n + end]);
+        copy(&a[i * n + top..i * n + end], &mut rows[i * nb..i * nb + h]);
+        turn(&mut turned, nb, n, i, &a[i * n + top..i * n + end]);
+    }
+}
+
+/// Subtract the products of the new columns from what is left of the triangle, a band of rows
+/// at a time.
+fn update_rest(
+    a: &mut [f64],
+    n: usize,
+    end: usize,
+    h: usize,
+    nb: usize,
+    rows: &[f64],
+    turned: &[f64],
+)
+    requires a.len() == n * n && end <= n && h <= nb && nb > 0
+    requires rows.len() == n * nb && turned.len() == nb * n
+{
+    let mut from = end;
+    while from < n
+        invariant end <= from && from <= n
+        decreases n - from
+    {
+        let to = step_end(from, BLOCK, n);
+        update_band(&mut a, n, end, h, nb, &rows, &turned, from, to);
+        from = to;
+    }
+}
+
+/// Rows `from` to `to` of `update_rest`.
+fn update_band(
+    a: &mut [f64],
+    n: usize,
+    end: usize,
+    h: usize,
+    nb: usize,
+    rows: &[f64],
+    turned: &[f64],
+    from: usize,
+    to: usize,
+)
+    requires a.len() == n * n && h <= nb && end <= from && from <= to && to <= n
+    requires rows.len() == n * nb && turned.len() == nb * n
+{
+    proof {
+        rows_fit(from as int, to as int, n as int, n as int);
+        rows_fit(from as int, to as int, n as int, nb as int);
+        rows_fit(0, h as int, nb as int, n as int);
+    }
+    let part = Strip { cols: n, left: end };
+    add_product(
+        -1.0,
+        &rows[from * nb..to * nb],
+        whole(nb),
+        &turned[0..h * n],
+        part,
+        &mut a[from * n..to * n],
+        part,
+        to - from,
+        h,
+        to - end,
+    );
+}
+
+/// The columns `top` to `end` of the factor. False when a pivot is too small.
+fn step(
+    a: &mut [f64],
+    n: usize,
+    top: usize,
+    end: usize,
+    limits: &[f64],
+    nb: usize,
+    u: &mut [f64],
+    rows: &mut [f64],
+    turned: &mut [f64],
+) -> bool
+    requires a.len() == n * n && limits.len() == n && u.len() == nb * nb
+    requires top < end && end <= n && end - top <= nb
+    requires rows.len() == n * nb && turned.len() == nb * n
+{
+    let h = end - top;
+    lift(&a, n, top, &mut u, nb, h);
+    let fine = factor_corner(&mut u, nb, h, &limits[top..end]);
+    if !fine {
+        return false;
+    }
+    lower_back(&mut a, n, top, &u, nb, h);
+    solve_below(&mut a, n, top, end, &u, nb, &mut rows, &mut turned);
+    update_rest(&mut a, n, end, h, nb, &rows, &turned);
+    true
+}
+
+/// Factor the lower triangle of `a` in place, `nb` columns at a time.
+fn reduce(
+    a: &mut [f64],
+    n: usize,
+    limits: &[f64],
+    nb: usize,
+    u: &mut [f64],
+    rows: &mut [f64],
+    turned: &mut [f64],
+) -> bool
+    requires a.len() == n * n && limits.len() == n && nb > 0 && u.len() == nb * nb
+    requires rows.len() == n * nb && turned.len() == nb * n
+{
+    let mut top: usize = 0;
+    while top < n
+        invariant top <= n
+        decreases n - top
+    {
+        let end = step_end(top, nb, n);
+        let fine = step(&mut a, n, top, end, &limits, nb, &mut u, &mut rows, &mut turned);
+        if !fine {
+            return false;
+        }
+        top = end;
+    }
+    clear_above(&mut a, n);
+    true
+}
+
+/// The working storage and the loop over it.
+fn reduced(a: &mut [f64], n: usize, limits: &[f64]) -> Result<bool, Error>
+    uses alloc
+    requires a.len() == n * n && limits.len() == n
+{
+    if n == 0 {
+        return Ok(true);
+    }
+    let nb = least(n, BLOCK);
+    match product(n, nb) {
+        Some(size) => {
+            let mut u = filled(nb * nb, 0.0)?;
+            let mut rows = filled(size, 0.0)?;
+            let mut turned = filled(size, 0.0)?;
+            let fine = reduce(&mut a, n, &limits, nb, &mut u, &mut rows, &mut turned);
+            Ok(fine)
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn factor(a: &Matrix) -> Result<Matrix, Error> {
+    let n = a.rows;
+    if !is_valid(&a) || a.cols != n {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a.data) {
+        return Err(Error::Domain);
+    }
+    let mut l = copied(&a)?;
+    let mut limits = filled(n, 0.0)?;
+    read_diagonal(&a.data, n, n, &mut limits);
+    scale(n as% f64 * 2.220446049250313e-16, &mut limits);
+    let fine = reduced(&mut l.data, n, &limits)?;
+    if !fine {
+        return Err(Error::Domain);
+    }
+    proof {
+        assert shaped(l, a.rows as int, a.rows as int);
+    }
+    Ok(l)
+}
+
+const FORWARD: Triangle = Triangle { lower: true, transposed: false, unit: false };
+const BACKWARD: Triangle = Triangle { lower: true, transposed: true, unit: false };
+
+pub fn solve(l: &Matrix, b: &[f64]) -> Result<Vec<f64>, Error> {
+    let y = ml_matrix_triangular::solve(&l, FORWARD, &b)?;
+    ml_matrix_triangular::solve(&l, BACKWARD, &y)
+}
+
+pub fn solve_many(l: &Matrix, b: &Matrix) -> Result<Matrix, Error> {
+    let y = ml_matrix_triangular::solve_many(&l, FORWARD, &b)?;
+    ml_matrix_triangular::solve_many(&l, BACKWARD, &y)
+}
+
+pub fn inverse(l: &Matrix) -> Result<Matrix, Error> {
+    let one = identity(l.rows)?;
+    let x = ml_matrix_triangular::solve_many(&l, FORWARD, &one)?;
+    gram(&x)
+}
+
+pub fn log_determinant(l: &Matrix) -> Result<f64, Error> {
+    if !is_valid(&l) || l.rows != l.cols {
+        return Err(Error::Shape);
+    }
+    let mut d = diagonal_of(&l)?;
+    logarithms(&mut d);
+    Ok(2.0 * ml_sum::sum(&d))
+}
+
+fn logarithms(d: &mut [f64]) {
+    for i in 0..d.len() {
+        d[i] = ml_log::ln(d[i]);
+    }
+}
+
+pub fn reciprocal_condition(a: &Matrix, l: &Matrix) -> Result<f64, Error> {
+    let n = a.rows;
+    if !is_valid(&a) || a.cols != n || !is_valid(&l) || l.rows != n || l.cols != n {
+        return Err(Error::Shape);
+    }
+    let size = ml_matrix_columns::norm_one(&a)?;
+    let order = ml_vec::identity(n)?;
+    reciprocal(&l.data, n, System::Cholesky, &order, size)
+}

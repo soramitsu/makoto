@@ -1,0 +1,263 @@
+use ml_cluster::renumbered;
+use ml_cluster_range::{Placed, lists, placed};
+use ml_neighbors::nearest_own;
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+/// A row that can be reached.
+#[derive(Copy)]
+struct Seed {
+    reach: f64,
+    row: usize,
+}
+
+fn sooner(a: Seed, b: Seed) -> bool {
+    a.reach < b.reach || (a.reach == b.reach && a.row < b.row)
+}
+
+/// Move the last seed of the heap up to its place. No seed comes before the one above it.
+fn rise(heap: &mut [Seed]) {
+    let mut at = heap.len();
+    if at == 0 {
+        return;
+    }
+    at = at - 1;
+    for _s in 0..64u32
+        invariant heap.len() == old(heap).len()
+        invariant at < heap.len()
+    {
+        if at == 0 {
+            break;
+        }
+        let up = (at - 1) / 2;
+        if !sooner(heap[at], heap[up]) {
+            break;
+        }
+        let x = heap[up];
+        heap[up] = heap[at];
+        heap[at] = x;
+        at = up;
+    }
+}
+
+/// Move the first of `n` seeds down to its place.
+fn sink(heap: &mut [Seed], n: usize)
+    requires n <= heap.len()
+    ensures heap.len() == old(heap).len()
+{
+    let mut at: usize = 0;
+    for _s in 0..64u32
+        invariant heap.len() == old(heap).len()
+    {
+        if at >= n / 2 {
+            break;
+        }
+        let left = 2 * at + 1;
+        let mut next = left;
+        if left + 1 < n && sooner(heap[left + 1], heap[left]) {
+            next = left + 1;
+        }
+        if !sooner(heap[next], heap[at]) {
+            break;
+        }
+        let x = heap[next];
+        heap[next] = heap[at];
+        heap[at] = x;
+        at = next;
+    }
+}
+
+/// Take the first seed out.
+fn take_first(heap: &mut Vec<Seed>) -> Option<Seed> {
+    let n = heap.len();
+    if n == 0 {
+        return None;
+    }
+    let first = heap[0];
+    heap[0] = heap[n - 1];
+    let _last = ml_vec::pop(&mut heap);
+    let left = heap.len();
+    sink(&mut heap, left);
+    Some(first)
+}
+
+/// The walk so far. A row can be in the heap more than once. The first time it is taken counts.
+struct Walk {
+    visited: Vec<bool>,
+    heap: Vec<Seed>,
+    found: Optics,
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { INFINITY }
+}
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { usize::MAX }
+}
+
+fn is_left(w: &Walk, row: usize) -> bool {
+    row < w.visited.len() && !w.visited[row]
+}
+
+/// Offer row `row` the way from `from`.
+fn offer(w: &mut Walk, row: usize, from: usize, reach: f64) -> Result<(), Error>
+    uses alloc
+{
+    if !is_left(&w, row) || row >= w.found.reachability.len() || row >= w.found.from.len() {
+        return Ok(());
+    }
+    if !(reach < w.found.reachability[row]) {
+        return Ok(());
+    }
+    w.found.reachability[row] = reach;
+    w.found.from[row] = from;
+    push(&mut w.heap, Seed { reach: reach, row: row })?;
+    rise(&mut w.heap);
+    Ok(())
+}
+
+/// Visit `row`, which is stored at `place`, and offer the ways from it.
+fn visit(ix: &Index, p: &Placed, w: &mut Walk, row: usize, place: usize) -> Result<(), Error>
+    uses alloc
+{
+    if row < w.visited.len() {
+        w.visited[row] = true;
+    }
+    push(&mut w.found.order, row)?;
+    let own = number(&w.found.core_distances, row);
+    if own == INFINITY {
+        return Ok(());
+    }
+    let l = lists(&ix, &p, place, 1, w.found.radius)?;
+    for t in 0..l.rows.len() {
+        let d = number(&l.distances, t);
+        offer(&mut w, get(&l.rows, t), row, if d > own { d } else { own })?;
+    }
+    Ok(())
+}
+
+/// The next row that is left: the first seed, or the lowest row from `low` on.
+fn next_row(w: &mut Walk, low: usize) -> usize {
+    for _s in 0..w.heap.len() {
+        let taken = take_first(&mut w.heap);
+        match taken {
+            Some(s) => {
+                if is_left(&w, s.row) {
+                    return s.row;
+                }
+            }
+            None => {}
+        }
+    }
+    low
+}
+
+/// Write the last of the `least` distances of each row where it is at most `radius`.
+fn keep_last(distances: &[f64], least: usize, radius: f64, core: &mut [f64])
+    ensures core.len() == old(core).len()
+{
+    for i in 0..core.len()
+        invariant core.len() == old(core).len()
+    {
+        let d = number(&distances, i *% least +% (least -% 1));
+        if d <= radius {
+            core[i] = d;
+        }
+    }
+}
+
+/// The core distances, and infinity for those above `radius`.
+fn core_distances(ix: &Index, rows: usize, radius: f64, least: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut core = filled(rows, INFINITY)?;
+    if least > rows {
+        return Ok(core);
+    }
+    let r = nearest_own(&ix, least, true)?;
+    keep_last(&r.distances, least, radius, &mut core);
+    Ok(core)
+}
+
+/// `places[order[k]] = k`.
+fn places_of(order: &[usize], places: &mut [usize]) {
+    for k in 0..order.len()
+        invariant places.len() == old(places).len()
+    {
+        if order[k] < places.len() {
+            places[order[k]] = k;
+        }
+    }
+}
+
+pub fn optics(ix: &Index, radius: f64, least: usize) -> Result<Optics, Error> {
+    if least == 0 || !(radius >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let p = placed(&ix)?;
+    let rows = p.count;
+    let core = core_distances(&ix, rows, radius, least)?;
+    let mut places = filled(rows, 0usize)?;
+    places_of(&p.order, &mut places);
+    let visited = filled(rows, false)?;
+    let reachability = filled(rows, INFINITY)?;
+    let from = filled(rows, usize::MAX)?;
+    let mut w = Walk {
+        visited: visited,
+        heap: vec_new(),
+        found: Optics {
+            order: vec_new(),
+            reachability: reachability,
+            core_distances: core,
+            from: from,
+            radius: radius,
+        },
+    };
+    let mut low: usize = 0;
+    for _s in 0..rows {
+        for _t in low..(if low < rows { rows } else { low }) {
+            if is_left(&w, low) {
+                break;
+            }
+            low = low +% 1;
+        }
+        let row = next_row(&mut w, low);
+        visit(&ix, &p, &mut w, row, get(&places, row))?;
+    }
+    let found = mem_replace(&mut w.found, no_walk());
+    Ok(found)
+}
+
+fn no_walk() -> Optics {
+    Optics {
+        order: vec_new(),
+        reachability: vec_new(),
+        core_distances: vec_new(),
+        from: vec_new(),
+        radius: 0.0,
+    }
+}
+
+pub fn at_radius(o: &Optics, radius: f64) -> Result<Clusters, Error> {
+    if !(radius >= 0.0) || radius > o.radius {
+        return Err(Error::Domain);
+    }
+    let rows = o.order.len();
+    if o.reachability.len() != rows || o.core_distances.len() != rows {
+        return Err(Error::Shape);
+    }
+    let mut names = filled(rows, rows)?;
+    let mut name = rows;
+    for k in 0..rows {
+        let i = get(&o.order, k);
+        if number(&o.reachability, i) > radius {
+            // The clusters are named by their first rows until they are renumbered.
+            name = if number(&o.core_distances, i) <= radius { i } else { rows };
+        }
+        if i < names.len() {
+            names[i] = name;
+        }
+    }
+    renumbered(&names, rows)
+}

@@ -583,32 +583,3 @@ impl<'a> Emitter<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sums_keep_signs_and_type_lone_literals() {
-        let t = |c: i32, f: &str| (BigInt::from(c), f.to_owned());
-        assert_eq!(sum(&[t(3, "x"), t(-5, "")], "BigInt"), "3 * x - 5");
-        assert_eq!(sum(&[t(-1, "x"), t(1, "y"), t(0, "z")], ""), "-x + y");
-        assert_eq!(sum(&[t(-7, "")], "BigInt"), "-7BigInt");
-        assert_eq!(sum(&[], "BigUint"), "0BigUint");
-    }
-
-    #[test]
-    fn declarations_keep_their_own_clauses_and_examples() {
-        let name = QName::new("m", "f");
-        let d = Declared::read(
-            "pub fn f(x: BigInt) -> BigInt requires x > 0 ensures result == 2 * x ensures x < result;\nexample f(1) admits 2;\nexample g(1) admits 3;",
-            "",
-            &name,
-        )
-        .unwrap();
-        assert_eq!(d.requires, ["x > 0"]);
-        assert_eq!(d.ensures, ["result == 2 * x", "x < result"]);
-        assert_eq!(d.examples, ["(1) admits 2;"]);
-        assert!(Declared::read("pub fn g(x: BigInt) -> BigInt;", "", &name).is_err());
-    }
-}

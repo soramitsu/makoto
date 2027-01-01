@@ -1,0 +1,169 @@
+// The inventories of an installation and the frozen verifier programs, in
+// directories of their own. lean/check.sh measures the pinned Lean.
+use cert_text::copy;
+use src_object::below;
+use std::byte_index::compare;
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn place() -> Vec<u8> uses alloc,env,fs { let parent = ln_process::temporary(); ln_process::scratch(&parent) }
+
+// Replace the file at `name` below `root`, with its directories.
+fn write(root: &[u8], name: &[u8], data: &[u8]) uses alloc,fs {
+    let path = below(&root,&name);
+    let folder = rc_base::parent(&path);
+    assert host::create_directories(&folder) >= 0;
+    let _gone = os_unlink(&path,path.len());
+    assert host::write_mode(&path,&data,0o644) >= 0;
+}
+
+fn link(root: &[u8], target: &[u8], name: &[u8]) uses alloc,fs {
+    let path = below(&root,&name);
+    let _gone = os_unlink(&path,path.len());
+    assert host_calls::sys_symlink(&target,&path) == 0;
+}
+
+fn holds(path: &[u8], data: &[u8]) -> bool uses alloc,env,fs {
+    let mut now: Vec<u8> = vec_new();
+    let problem = ln_process::read_regular(&path,1048576,&mut now);
+    problem.len() == 0 && is(&now,&data)
+}
+
+fn installed(root: &[u8]) -> Vec<u8> uses alloc,env,fs,time {
+    let whole = match host::canonical(&root) { Ok(p) => p, Err(_) => { return copy(b"none"); }, };
+    let mut problem: Vec<u8> = vec_new();
+    let digest = ln_toolchain::installation(&whole,&mut problem);
+    if problem.len() > 0 { return problem; }
+    digest
+}
+
+fn tree(root: &[u8]) -> Vec<u8> uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let digest = ln_toolchain::tree(&root,&mut problem);
+    if problem.len() > 0 { return problem; }
+    digest
+}
+
+fn distribution(root: &[u8]) uses alloc,fs {
+    write(&root,b"bin/lean",b"program");
+    write(&root,b"include/lean.h",b"header");
+    write(&root,b"share/notice",b"notice");
+    write(&root,b"lib/lean/module.olean",b"module");
+}
+
+#[test]
+fn an_installation_is_named_by_paths_and_bytes() uses alloc,env,fs,time {
+    let root = place();
+    let a = below(&root,b"one");
+    let b = below(&root,b"two");
+    distribution(&a);
+    distribution(&b);
+    let original = installed(&a);
+    assert original.len() == 71;
+    let same = installed(&b);
+    assert is(&same,&original);
+    // Only the four directories count.
+    write(&b,b"unrelated",b"ignored");
+    let more = installed(&b);
+    assert is(&more,&original);
+    write(&b,b"lib/lean/module.olean",b"edited");
+    let edited = installed(&b);
+    assert edited.len() == 71 && !is(&edited,&original);
+    write(&b,b"lib/lean/module.olean",b"module");
+    let module = below(&b,b"lib/lean/module.olean");
+    let other = below(&b,b"lib/lean/other.olean");
+    assert host_calls::sys_rename(&module,&other,true) == 0;
+    let renamed = installed(&b);
+    assert renamed.len() == 71 && !is(&renamed,&original);
+    let left = below(&a,b"lib");
+    let right = below(&b,b"lib");
+    let x = tree(&left);
+    let y = tree(&right);
+    assert x.len() == 71 && y.len() == 71 && !is(&x,&y);
+    ln_process::remove(&root);
+}
+
+#[test]
+fn only_links_to_files_inside_are_followed_and_keep_their_names() uses alloc,env,fs,time {
+    let root = place();
+    let library = below(&root,b"library");
+    write(&library,b"module",b"module");
+    write(&library,b"alias",b"module");
+    let original = tree(&library);
+    assert original.len() == 71;
+    link(&library,b"module",b"alias");
+    let linked = tree(&library);
+    assert is(&linked,&original);
+    write(&root,b"outside",b"module");
+    let outside = below(&root,b"outside");
+    link(&library,&outside,b"alias");
+    let out = tree(&library);
+    assert is(&out,b"W0011 unexpected toolchain entry");
+    link(&library,&library,b"alias");
+    let folder = tree(&library);
+    assert is(&folder,b"W0011 unexpected toolchain entry");
+    ln_process::remove(&root);
+}
+
+// The path of the frozen program, or its problem.
+fn frozen(build: &[u8], name: &[u8], digest: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let mut list = diag::diagnostics();
+    let mut path: Vec<u8> = vec_new();
+    let own = ln_toolchain::freeze(&build,&name,&mut path,&mut list);
+    cert_text::reset(&mut digest,&own);
+    if diag::count(&list) == 0 { return path; }
+    let mut problem: Vec<u8> = vec_new();
+    diag::put_code(&mut problem,&list,0);
+    problem
+}
+
+#[test]
+fn a_linked_program_never_changes_the_one_in_use() uses alloc,env,fs {
+    let root = place();
+    let mut digest: Vec<u8> = vec_new();
+    write(&root,b"build/bin/replay",b"first");
+    let first = frozen(&root,b"replay",&mut digest);
+    let own = cert_digest::of(b"tool",b"first");
+    assert is(&digest,&own);
+    let again = frozen(&root,b"replay",&mut digest);
+    assert is(&again,&first);
+    write(&root,b"build/bin/replay",b"second");
+    let second = frozen(&root,b"replay",&mut digest);
+    assert second.len() > 5 && !is(&second,&first);
+    assert holds(&first,b"first");
+    assert holds(&second,b"second");
+    // A changed copy is refused and stays as it is.
+    let folder = rc_base::parent(&second);
+    write(&folder,b"replay",b"foreign");
+    let foreign = frozen(&root,b"replay",&mut digest);
+    assert is(&foreign,b"W0011");
+    assert holds(&second,b"foreign");
+    ln_process::remove(&root);
+}
+
+#[test]
+fn a_frozen_program_is_a_regular_file_with_every_byte() uses alloc,env,fs {
+    let root = place();
+    let mut digest: Vec<u8> = vec_new();
+    let mut bytes: Vec<u8> = vec_new();
+    for _i in 0usize..262161 { cert_text::byte(&mut bytes,42); }
+    write(&root,b"build/bin/worker",&bytes);
+    let kept = frozen(&root,b"worker",&mut digest);
+    let again = frozen(&root,b"worker",&mut digest);
+    assert is(&kept,&again);
+    bytes[262160] = 43;
+    let folder = rc_base::parent(&kept);
+    write(&folder,b"worker",&bytes);
+    let changed = frozen(&root,b"worker",&mut digest);
+    assert is(&changed,b"W0011");
+    assert holds(&kept,&bytes);
+    let source = below(&root,b"build/bin/worker");
+    link(&folder,&source,b"worker");
+    let linked = frozen(&root,b"worker",&mut digest);
+    assert is(&linked,b"W0011");
+    let programs = below(&root,b"build/bin");
+    link(&programs,&source,b"alias");
+    let alias = frozen(&root,b"alias",&mut digest);
+    assert is(&alias,b"W0009");
+    ln_process::remove(&root);
+}

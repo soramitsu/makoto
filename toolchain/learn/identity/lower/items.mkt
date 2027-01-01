@@ -1,0 +1,148 @@
+// Resolve declarations only in the selected module and its companion.
+// The input is the same flat stream passed to the checked compiler.
+use lex::at;
+use lex::next;
+
+#[derive(Copy)]
+pub struct Scope { pub file: usize, pub end: usize, pub companion: usize, pub last: usize }
+
+fn boundary(s: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < s.len() {
+        if at(&s,p,b"#") && !at(&s,next(&s,p),b"[") { break; }
+        p = next(&s,p);
+    }
+    p
+}
+
+pub fn scope(s: &[u8], name: &[u8]) -> Option<Scope> {
+    let n = s.len();
+    let mut scope_info = Scope { file: n, end: n, companion: n, last: n };
+    let mut p = boundary(&s,lex::skip(&s,0));
+    while p < n {
+        let tag = next(&s,p);
+        let owner = next(&s,tag);
+        let start = next(&s,owner);
+        let limit = boundary(&s,start);
+        if at(&s,owner,&name) {
+            if at(&s,tag,b"file") {
+                if scope_info.file != n || start >= limit { return None; }
+                scope_info.file = start;
+                scope_info.end = limit;
+            } else if at(&s,tag,b"spec") {
+                if scope_info.companion != n || start >= limit { return None; }
+                scope_info.companion = start;
+                scope_info.last = limit;
+            }
+        }
+        p = limit;
+    }
+    if scope_info.file == n { return None; }
+    Some(scope_info)
+}
+
+#[derive(Copy)]
+struct Declaration { id: usize, public: bool }
+
+// A missing declaration is distinct from a duplicate or an ineligible
+// one. In particular a test or partial body cannot stand in for a reader.
+fn lookup(s: &[u8], from: usize, limit: usize, name: &[u8], record: bool) -> Option<Declaration> {
+    let mut p = from;
+    let mut previous = s.len();
+    let mut found = Declaration { id: s.len(), public: false };
+    let mut excluded = false;
+    let mut attr = s.len();
+    while p < limit {
+        if at(&s,p,b"#") {
+            if attr != s.len() { excluded = true; }
+            attr = p;
+        }
+        if at(&s,p,b"partial") || at(&s,p,b"spec") { excluded = true; }
+        let structure = at(&s,p,b"struct");
+        if structure || at(&s,p,b"fn") {
+            let id = next(&s,p);
+            if record == structure && at(&s,id,&name) {
+                if found.id != s.len() || excluded { return None; }
+                if record {
+                    if !at(&s,next(&s,next(&s,attr)),b"derive")
+                        || symbols::record_name(&s,attr) != id { return None; }
+                } else if attr < s.len() && !lex::contract_attribute(&s,attr) { return None; }
+                found.id = id;
+                found.public = at(&s,previous,b"pub");
+            }
+            attr = s.len();
+            excluded = false;
+        }
+        if at(&s,p,b";") || at(&s,p,b"{") { attr = s.len(); excluded = false; }
+        if tokens::opener(&s,p) {
+            p = tokens::closing(&s,p);
+            if p >= limit { return None; }
+        }
+        previous = p;
+        p = next(&s,p);
+    }
+    Some(found)
+}
+
+pub fn record(s: &[u8], m: &Scope, ann: usize) -> Option<usize> {
+    if !lex::ident(&s,ann) { return None; }
+    let end = lex::end(&s,ann);
+    let a = lookup(&s,m.file,m.end,&s[ann..end],true)?;
+    let b = lookup(&s,m.companion,m.last,&s[ann..end],true)?;
+    if (a.id < s.len()) == (b.id < s.len()) { return None; }
+    let id = if a.id < s.len() { a.id } else { b.id };
+    if symbols::type_code(&s,ann) != id+100 { return None; }
+    Some(id)
+}
+
+#[derive(Copy)]
+pub struct Reader {
+    pub id: usize, pub arg: usize, pub ann: usize, pub borrow: bool,
+    pub output: usize, pub open: usize, pub close: usize,
+}
+
+fn signature(s: &[u8], id: usize, end: usize, companion: bool) -> Option<Reader> {
+    let left = next(&s,id);
+    let arg = next(&s,left);
+    let colon = next(&s,arg);
+    let first = next(&s,colon);
+    let borrow = at(&s,first,b"&");
+    let ann = if borrow { next(&s,first) } else { first };
+    let mut right = next(&s,ann);
+    if at(&s,right,b",") { right = next(&s,right); }
+    let arrow = next(&s,right);
+    let output = next(&s,arrow);
+    if !at(&s,left,b"(") || !lex::ident(&s,arg) || !at(&s,colon,b":")
+        || !lex::ident(&s,ann) || !at(&s,right,b")") || !at(&s,arrow,b"->")
+        || output >= end { return None; }
+    let open = next(&s,output);
+    let mut close = open;
+    if companion {
+        if !at(&s,open,b"ensures") && !at(&s,open,b";") { return None; }
+        while close < end && !at(&s,close,b";") {
+            if at(&s,close,b"requires") || at(&s,close,b"uses") || at(&s,close,b"fn") { return None; }
+            if tokens::opener(&s,close) { close = tokens::closing(&s,close); }
+            close = next(&s,close);
+        }
+    } else {
+        if !at(&s,open,b"{") { return None; }
+        close = tokens::closing(&s,open);
+    }
+    if close >= end { return None; }
+    Some(Reader { id: id, arg: arg, ann: ann, borrow: borrow,
+                  output: output, open: open, close: close })
+}
+
+pub fn reader(s: &[u8], m: &Scope, name: &[u8]) -> Option<Reader> {
+    let body = lookup(&s,m.file,m.end,&name,false)?;
+    if body.id >= m.end { return None; }
+    let f = signature(&s,body.id,m.end,false)?;
+    let decl = lookup(&s,m.companion,m.last,&name,false)?;
+    if decl.id < m.last {
+        let g = signature(&s,decl.id,m.last,true)?;
+        if body.public != decl.public || !lex::same_token(&s,f.arg,g.arg)
+            || f.borrow != g.borrow || !lex::same_token(&s,f.ann,g.ann)
+            || !lex::same_token(&s,f.output,g.output) { return None; }
+    }
+    Some(f)
+}

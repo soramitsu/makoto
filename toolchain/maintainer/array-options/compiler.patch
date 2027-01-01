@@ -1,0 +1,41 @@
+--- a/compiler.mkt
++++ b/compiler.mkt
+@@ -2517,2 +2517,12 @@
+     return 0;
++}
++
++// The five unsigned array Option bands encode the payload length in
++// their low offset. Empty payloads have a one-element C placeholder.
++// Other Option layouts, including BigInt array data, are unchanged.
++fn inline_option_width(kind: usize) -> u64 {
++    if kind < 79934464 || kind > 80262143 { return 0; }
++    let width = ((kind - 79934464) % 65536) as u64;
++    if width == 0 { return 1; }
++    return width;
+ }
+@@ -2530,3 +2540,3 @@
+         let kind: usize = type_code_in(&catalog, &s, ann);
+-        if layout_child(kind) != 0 { return true; }
++        if layout_child(kind) != 0 || inline_option_width(kind) != 0 { return true; }
+         p = after_type_in(&catalog, &s, ann);
+@@ -2586,3 +2596,4 @@
+             } else {
+-                let size: u64 = array_len_in(&catalog, &s, ann) + 1;
++                let width = inline_option_width(ty);
++                let size = if width == 0 { array_len_in(&catalog, &s, ann) + 1 } else { width + 1 };
+                 if size > slots { return 0; }
+@@ -2608,2 +2619,3 @@
+         let kind: usize = layout_child(ty);
++        if inline_option_width(ty) != 0 { return expanded_depth(&catalog, &s, name); }
+         if kind >= 100 && kind <= 16777316 {
+@@ -2739,2 +2751,6 @@
+     if element != 0 { emit_type(element); }
++    else if inline_option_width(ty) != 0 {
++        if owned_record_in(&catalog, &s, code) { return false; }
++        emit_type(ty);
++    }
+     else if choice_item(ty, true) != 0 {
+@@ -2812,2 +2828,3 @@
+         if !emit_record_field(&catalog, &s, code, ty, element) { return false; }
++        if inline_option_width(ty) >= 16384 { wide[0] = 1; }
+         print_str("field_");

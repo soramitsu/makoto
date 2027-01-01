@@ -1,0 +1,64 @@
+// Read a labeled table and show its types and digests, or why it is refused.
+//   table FILE
+// The last line is the digest that `kamotsu learn` reports for the numbers:
+// a list with the inputs and the outputs of each row as strings.
+use cert_text::put;
+use leval_cells::Cells;
+
+fn put_names(out: &mut Vec<u8>, ty: u64, count: usize) uses alloc {
+    let name = leval_types::name(ty);
+    for i in 0usize..count { put(&mut out,b" "); put(&mut out,&name); }
+}
+
+fn put_row(out: &mut Vec<u8>, c: &Cells, start: usize, count: usize) uses alloc {
+    for i in start..start+count {
+        put(&mut out,b"\"");
+        put(&mut out,&c.text[leval_cells::start(&c,i)..leval_cells::end(&c,i)]);
+        put(&mut out,b"\",");
+    }
+}
+
+fn show(t: &leval_table::Table, e: &leval_table::Examples) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"types:");
+    for j in 0usize..e.width { put_names(&mut out,e.inputs[j],1); }
+    put(&mut out,b" ->");
+    put_names(&mut out,e.output,e.outputs);
+    put(&mut out,b"\nfile: ");
+    put(&mut out,&t.digest);
+    let mut list = cert_text::copy(b"[");
+    for i in 0usize..e.count {
+        if i > 0 { put(&mut list,b","); }
+        put(&mut list,b"[");
+        put_row(&mut list,&e.rows,i*e.width,e.width);
+        put_row(&mut list,&e.labels,i*e.outputs,e.outputs);
+        // The comma after the last number becomes the end of the row.
+        let last = list.len()-1;
+        list[last] = 93;
+    }
+    put(&mut list,b"]");
+    let digest = cert_digest::of(b"source",&list);
+    put(&mut out,b"\nrows: ");
+    put(&mut out,&digest);
+    put(&mut out,b"\n");
+    out
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut path = [0u8;4096];
+    let n = os_arg(1,&mut path);
+    if n <= 0 { eprint_bytes(b"usage: table FILE\n"); return 2; }
+    let mut problem: Vec<u8> = vec_new();
+    let t = leval_table::read(&path[0..n as usize],&mut problem);
+    if problem.len() == 0 {
+        let e = leval_table::decode(&t,&mut problem);
+        if problem.len() == 0 {
+            let out = show(&t,&e);
+            print_bytes(&out);
+            return 0;
+        }
+    }
+    print_bytes(b"says: ");
+    print_bytes(&problem);
+    print_bytes(b"\n");
+    1
+}

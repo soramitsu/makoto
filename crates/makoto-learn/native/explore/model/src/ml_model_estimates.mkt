@@ -1,0 +1,332 @@
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_model_row::scatter;
+use ml_model_statistics::{condition, spread};
+use ml_real::{NAN, ldexp};
+use ml_sum::{Pair, accumulate, sum_squares, total};
+use ml_vec::{filled, row_fits};
+use ml_vector::{dot, norm};
+
+/// 2^-52.
+const ROUNDING: f64 = 2.220446049250313e-16;
+
+/// Exponents of the frame, bounded so that sums of a few of them fit.
+fn bounded(e: i32) -> i32
+    ensures -2000 <= result && result <= 2000
+{
+    if e > 2000 {
+        return 2000;
+    }
+    if e < -2000 {
+        return -2000;
+    }
+    e
+}
+
+fn exponent_at(exponents: &[i32], j: usize) -> i32
+    ensures -2000 <= result && result <= 2000
+{
+    if j < exponents.len() { bounded(exponents[j]) } else { 0 }
+}
+
+/// The estimate, its standard error and their ratio for every kept column, in the units of the
+/// caller. `s` is the residual standard deviation in the units of the frame.
+fn estimates(
+    z: &[f64],
+    root: &[f64],
+    kept: &[usize],
+    exponents: &[i32],
+    e: i32,
+    s: f64,
+    coefficients: &mut [f64],
+    errors: &mut [f64],
+    t: &mut [f64],
+)
+    requires z.len() == kept.len() && root.len() == kept.len() * kept.len()
+    requires errors.len() == coefficients.len() && t.len() == coefficients.len()
+    requires -2000 <= e && e <= 2000
+    ensures coefficients.len() == old(coefficients).len()
+    ensures errors.len() == old(errors).len()
+    ensures t.len() == old(t).len()
+{
+    let k = kept.len();
+    for l in 0..k {
+        let j = kept[l];
+        proof {
+            row_fits(l as int, k as int, k as int);
+        }
+        let error = s * norm(&root[l * k..l * k + k]);
+        let up = e - exponent_at(&exponents, j);
+        if j < coefficients.len() {
+            coefficients[j] = ldexp(z[l], up);
+            errors[j] = ldexp(error, up);
+            t[j] = if s > 0.0 { z[l] / error } else { NAN };
+        }
+    }
+}
+
+/// The variance inflation of every kept column.
+fn inflate(
+    a: &[f64],
+    m: usize,
+    p: usize,
+    w: &[f64],
+    kept: &[usize],
+    root: &[f64],
+    norms: &[f64],
+    centred: bool,
+    tolerance: f64,
+    column: &mut [f64],
+    out: &mut [f64],
+)
+    requires a.len() == m * p && w.len() == m && column.len() == m && out.len() == p
+    requires root.len() == kept.len() * kept.len() && norms.len() == kept.len()
+    ensures out.len() == old(out).len()
+{
+    let k = kept.len();
+    for l in 0..k {
+        let j = kept[l];
+        if j < p {
+            proof {
+                row_fits(l as int, k as int, k as int);
+            }
+            let g = dot(&root[l * k..l * k + k], &root[l * k..l * k + k]);
+            let size = norms[l] * norms[l];
+            read_column(&a, m, p, j, &mut column);
+            let own = if centred { spread(&column, &w) } else { size };
+            out[j] = if own > tolerance * tolerance * size { own * g } else { NAN };
+        }
+    }
+}
+
+/// The two tables in the units of the caller: `root` in place, and `covariance` times `4^e`.
+fn rescale(
+    root: &mut [f64],
+    covariance: &mut [f64],
+    kept: &[usize],
+    exponents: &[i32],
+    e: i32,
+    g: i32,
+    variance: f64,
+)
+    requires root.len() == kept.len() * kept.len() && covariance.len() == root.len()
+    requires -2000 <= e && e <= 2000 && -2000 <= g && g <= 2000
+    ensures root.len() == old(root).len()
+    ensures covariance.len() == old(covariance).len()
+{
+    let k = kept.len();
+    for i in 0..k {
+        let p = exponent_at(&exponents, kept[i]);
+        for j in 0..k {
+            let q = exponent_at(&exponents, kept[j]);
+            proof {
+                cell_fits(i as int, j as int, k as int, k as int);
+            }
+            root[i * k + j] = ldexp(root[i * k + j], -(p + g));
+            covariance[i * k + j] = ldexp(variance * covariance[i * k + j], 2 * e - p - q);
+        }
+    }
+}
+
+/// The factors of the aliased columns in the units of the caller.
+fn rescale_aliases(t: &mut [f64], aliased: &[usize], kept: &[usize], exponents: &[i32])
+    requires t.len() == aliased.len() * kept.len()
+    ensures t.len() == old(t).len()
+{
+    let k = kept.len();
+    for i in 0..aliased.len() {
+        let p = exponent_at(&exponents, aliased[i]);
+        for l in 0..k {
+            let q = exponent_at(&exponents, kept[l]);
+            proof {
+                cell_fits(i as int, l as int, aliased.len() as int, k as int);
+            }
+            t[i * k + l] = ldexp(t[i * k + l], p - q);
+        }
+    }
+}
+
+/// The sum of the squares of the products of row `i` of `q` with the other rows.
+fn overlap(q: &[f64], m: usize, k: usize, i: usize) -> f64
+    requires q.len() == m * k && i < m
+{
+    let mut s = 0.0;
+    proof {
+        row_fits(i as int, m as int, k as int);
+    }
+    for l in 0..m {
+        proof {
+            row_fits(l as int, m as int, k as int);
+        }
+        if l != i {
+            let v = dot(&q[l * k..l * k + k], &q[i * k..i * k + k]);
+            s = s + v * v;
+        }
+    }
+    s
+}
+
+/// The leverages and their distances from 1.
+///
+/// For the row `q_i` of a projection `h - h^2` is the sum of the squares of `q_i q_l^T` over the
+/// other rows. For a leverage near 1 this gives the distance without a cancellation. The sum of
+/// the leverages is `k`, so at most `2 k` rows need it.
+fn levers(q: &[f64], k: usize, projects: bool, least: f64, leverage: &mut [f64], margin: &mut [f64])
+    requires q.len() == leverage.len() * k && margin.len() == leverage.len()
+    ensures leverage.len() == old(leverage).len()
+    ensures margin.len() == old(margin).len()
+{
+    let m = leverage.len();
+    for i in 0..m
+        invariant leverage.len() == m && margin.len() == m
+    {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        let h = dot(&q[i * k..i * k + k], &q[i * k..i * k + k]);
+        let mut rest = 1.0 - h;
+        if projects && h > 0.5 {
+            rest = overlap(&q, m, k, i) / h;
+        }
+        let full = rest <= least;
+        leverage[i] = if full { 1.0 } else { h };
+        margin[i] = if full { 0.0 } else { rest };
+    }
+}
+
+/// The residuals in the units of the caller. That of a leverage of 1 is 0 when it is no more
+/// than the rounding of the terms that cancel in it.
+fn unweigh(r: &mut [f64], f: &Frame, z: &[f64], a: &[f64], k: usize, margin: &[f64], e: i32)
+    requires f.roots.len() == r.len() && margin.len() == r.len() && -2000 <= e && e <= 2000
+    requires a.len() == r.len() * k && z.len() == k && f.b.len() == r.len()
+    ensures r.len() == old(r).len()
+{
+    let m = r.len();
+    for i in 0..m
+        invariant r.len() == m
+    {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        let own = r[i] / f.roots[i];
+        let size = f64_abs(f.b[i]) + magnitude(&a[i * k..i * k + k], &z);
+        let nothing = !(margin[i] > 0.0) && f64_abs(own) <= 4.0 * ROUNDING * size;
+        r[i] = if nothing { 0.0 } else { ldexp(own, e) };
+    }
+}
+
+fn magnitude(row: &[f64], z: &[f64]) -> f64
+    requires row.len() == z.len()
+{
+    let mut s = 0.0;
+    for j in 0..z.len() {
+        s = s + f64_abs(row[j] * z[j]);
+    }
+    s
+}
+
+/// Divide the leverages by the weights, which gives those of one copy.
+fn per_copy(leverage: &mut [f64], margin: &mut [f64], w: &[f64])
+    requires leverage.len() == w.len() && margin.len() == w.len()
+    ensures leverage.len() == old(leverage).len()
+    ensures margin.len() == old(margin).len()
+{
+    for i in 0..w.len()
+        invariant leverage.len() == w.len() && margin.len() == w.len()
+    {
+        if w[i] > 1.0 {
+            leverage[i] = leverage[i] / w[i];
+            margin[i] = 1.0 - leverage[i];
+        }
+    }
+}
+
+pub fn log_sum(w: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..w.len() {
+        if w[i] > 0.0 {
+            accumulate(&mut s, ml_log::ln(w[i]));
+        }
+    }
+    total(s)
+}
+
+pub fn estimated(f: &Frame, r: &Solution, s: f64, centred: bool, tolerance: f64) -> Result<
+    Estimated,
+    Error,
+> {
+    let (m, p) = (f.a.rows, f.a.cols);
+    let mut coefficients = filled(p, NAN)?;
+    let mut errors = filled(p, NAN)?;
+    let mut t = filled(p, NAN)?;
+    let mut inflation = filled(p, NAN)?;
+    let mut column = filled(m, 0.0)?;
+    let e = bounded(f.response_exponent);
+    estimates(
+        &r.z,
+        &r.root.data,
+        &r.choice.kept,
+        &f.exponents,
+        e,
+        s,
+        &mut coefficients,
+        &mut errors,
+        &mut t,
+    );
+    inflate(
+        &f.a.data,
+        m,
+        p,
+        &f.weights,
+        &r.choice.kept,
+        &r.root.data,
+        &r.norms,
+        centred,
+        tolerance,
+        &mut column,
+        &mut inflation,
+    );
+    Ok(Estimated { coefficients: coefficients, errors: errors, t: t, inflation: inflation })
+}
+
+pub fn observed(f: &Frame, s: &Solution, n: usize, copies: bool, projects: bool) -> Result<
+    Observed,
+    Error,
+> {
+    let (m, k) = (f.a.rows, s.choice.kept.len());
+    let mut h = filled(m, 0.0)?;
+    let mut rest = filled(m, 0.0)?;
+    let unsure = ROUNDING * (k as% f64 + 8.0) * condition(&s.root.data, k, &s.norms);
+    levers(&s.q.data, k, projects, unsure * unsure, &mut h, &mut rest);
+    let mut r = ml_vec::copied(&s.residuals)?;
+    let a = ml_matrix_parts::take_columns(&f.a, &s.choice.kept)?;
+    if !ml_model_frame::is_framed(&f) || r.len() != m || s.z.len() != k {
+        return Err(Error::Shape);
+    }
+    unweigh(&mut r, &f, &s.z, &a.data, k, &rest, bounded(f.response_exponent));
+    if copies {
+        let mut w = ml_vec::copied(&f.weights)?;
+        ml_model_frame::shift(&mut w, 2 * bounded(f.weight_exponent));
+        per_copy(&mut h, &mut rest, &w);
+    }
+    let mut residuals = filled(n, 0.0)?;
+    let mut leverage = filled(n, 0.0)?;
+    let mut margin = filled(n, 1.0)?;
+    scatter(&r, &f.rows, &mut residuals);
+    scatter(&h, &f.rows, &mut leverage);
+    scatter(&rest, &f.rows, &mut margin);
+    Ok(Observed { residuals: residuals, leverage: leverage, margin: margin })
+}
+
+pub fn deviation(r: &[f64], df: f64) -> f64 {
+    if df > 0.0 { f64_sqrt(sum_squares(&r) / df) } else { NAN }
+}
+
+pub fn tables(f: &Frame, r: &Solution, s: f64) -> Result<Tables, Error> {
+    let mut root = ml_matrix::copied(&r.root)?;
+    let mut covariance = ml_matrix_gram::row_gram(&r.root)?;
+    let mut aliases = ml_matrix::copied(&r.aliases)?;
+    let (e, g) = (bounded(f.response_exponent), bounded(f.weight_exponent));
+    rescale(&mut root.data, &mut covariance.data, &r.choice.kept, &f.exponents, e, g, s * s);
+    rescale_aliases(&mut aliases.data, &r.choice.aliased, &r.choice.kept, &f.exponents);
+    Ok(Tables { root: root, covariance: covariance, aliases: aliases })
+}

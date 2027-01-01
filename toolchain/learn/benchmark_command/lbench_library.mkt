@@ -1,0 +1,67 @@
+// The C text of a checked program as a library, as toolchain/cgen writes it.
+//
+// Interface
+//   exports(p, s, names)            what the generator needs to know: the
+//                                   named modules, whose public functions the
+//                                   library has, and the known library code.
+//                                   Without a name nothing is exported, and
+//                                   every function keeps the name mk_fnN
+//   emit(p, e, out, problem)        the library
+//   header(p, e, out, problem)      its public header
+//
+// These call the code generator on the program in memory, so the measured
+// text is made from the program that was checked.
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+
+pub struct Exports { pub modules: Vec<u64>, pub known: Vec<u64> }
+
+pub fn exports(p: &mut Image, s: &wire::Layout, names: &List) -> Exports uses alloc {
+    let known = cg_known::recognize(&mut p,&s);
+    let mut chosen: Vec<u64> = vec_new();
+    for i in 0usize..cert_text::entries(&names) {
+        let name = cert_text::entry(&names,i);
+        let id = image::intern(&mut p,&name);
+        match id { Some(n) => { cg_unit::push(&mut chosen,n); }, None => {}, }
+    }
+    Exports { modules: chosen, known: known }
+}
+
+fn refuse(u: &cg_unit::Unit, problem: &mut Vec<u8>) uses alloc {
+    put(&mut problem,b"error[C0");
+    cert_text::number(&mut problem,u.code_number);
+    put(&mut problem,b"]: ");
+    cg_text::puts(&mut problem,&u.t,u.message);
+    put(&mut problem,b"\n");
+}
+
+// Whether the interface mentions big integers, or None if it has no C form.
+fn interface(p: &Image, e: &Exports, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> Option<bool> uses alloc {
+    // The interface has its own type table.
+    let mut u = cg_unit::unit(&p,false,true);
+    let big = cg_abi::header(&p,&mut u,&e.modules,&mut out);
+    if big == None { refuse(&u,&mut problem); }
+    big
+}
+
+pub fn header(p: &Image, e: &Exports, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let big = interface(&p,&e,&mut out,&mut problem);
+    big != None
+}
+
+pub fn emit(p: &Image, e: &Exports, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut large = false;
+    if e.modules.len() > 0 {
+        let mut unused: Vec<u8> = vec_new();
+        let big = interface(&p,&e,&mut unused,&mut problem);
+        if big == None { return false; }
+        large = big == Some(true);
+    }
+    let mut u = cg_unit::unit(&p,true,true);
+    u.tune = cg_unit::PORTABLE;
+    for i in 0usize..e.known.len() { cg_unit::push(&mut u.known,e.known[i]); }
+    if cg_program::library(&p,&mut u,&e.modules,large,&mut out) { return true; }
+    refuse(&u,&mut problem);
+    false
+}

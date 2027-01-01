@@ -1,0 +1,91 @@
+; The bucket calculation does not update the heap or consume fuel.
+; Keep the observation fixed while replacing its continuation.
+(def ZgMap (-> RwAddr BiI CxEnd CxCmd CxCmd Prop)
+  (fn h RwAddr b BiI ok CxEnd old CxCmd new CxCmd
+    (-> (CxOk old h b ok) (CxOk new h b ok))))
+(thm ZgCheck
+  (Pi h RwAddr b BiI ok CxEnd test Prop old CxCmd new CxCmd
+    (-> (ZgMap h b ok old new)
+        (ZgMap h b ok (CxCheck test old) (CxCheck test new))))
+  (fn h RwAddr b BiI ok CxEnd test Prop old CxCmd new CxCmd
+      change (ZgMap h b ok old new) run (CxOk (CxCheck test old) h b ok)
+    (CxChecked test old h b ok run (CxOk (CxCheck test new) h b ok)
+      (fn pass test body (CxOk old h b ok)
+        (CxOkYes test new CxTrap h b ok pass (change body))))))
+(thm ZgBind
+  (Pi h RwAddr b BiI ok CxEnd op CxArith x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+    (-> (Pi z BiI (ZgMap h b ok (from z) (to z)))
+        (ZgMap h b ok (CxCalc op x y from) (CxCalc op x y to))))
+  (fn h RwAddr b BiI ok CxEnd op CxArith x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+      change (Pi z BiI (ZgMap h b ok (from z) (to z)))
+      run (CxOk (CxCalc op x y from) h b ok)
+    (run (CxOk (CxCalc op x y to) h b ok)
+      (fn z BiI fact (op x y z) next (CxOk (from z) h b ok)
+        (CxOkCalc op x y z to h b ok fact (change z next))))))
+
+; Both the division guard of multiplication and the difference
+; guard of addition check x against the same intermediate bound.
+(thm ZgBound
+  (Pi h RwAddr b BiI ok CxEnd op CxArith max BiI x BiI y BiI old CxCmd new CxCmd
+    (-> (ZgMap h b ok old new)
+        (ZgMap h b ok
+          (CxCalc op max y (fn r BiI (CxCheck (BiLe x r) old)))
+          (CxCalc op max y (fn r BiI (CxCheck (BiLe x r) new))))))
+  (fn h RwAddr b BiI ok CxEnd op CxArith max BiI x BiI y BiI old CxCmd new CxCmd
+      change (ZgMap h b ok old new)
+    (ZgBind h b ok op max y
+      (fn r BiI (CxCheck (BiLe x r) old))
+      (fn r BiI (CxCheck (BiLe x r) new))
+      (fn r BiI (ZgCheck h b ok (BiLe x r) old new change)))))
+(thm ZgTimes
+  (Pi h RwAddr b BiI ok CxEnd max BiI x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+    (-> (Pi z BiI (ZgMap h b ok (from z) (to z)))
+        (ZgMap h b ok (ZcTimes max x y from) (ZcTimes max x y to))))
+  (fn h RwAddr b BiI ok CxEnd max BiI x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+      change (Pi z BiI (ZgMap h b ok (from z) (to z)))
+    (let mul (fn k (-> BiI CxCmd) (CxCalc ZcMul x y k))
+    (let div (fn k (-> BiI CxCmd)
+          (CxCalc ZcDiv max y (fn q BiI (CxCheck (BiLe x q) (mul k)))))
+    (let test (fn k (-> BiI CxCmd) (CxIf (BiEq y BiZ) (mul k) (div k)))
+    (let product (ZgBind h b ok ZcMul x y from to change)
+      (ZgCheck h b ok (BiLe y max) (test from) (test to)
+        (fn run (CxOk (test from) h b ok)
+          (CxCase (BiEq y BiZ) (mul from) (div from) h b ok run (CxOk (test to) h b ok)
+            (fn zero (BiEq y BiZ) direct (CxOk (mul from) h b ok)
+              (CxOkYes (BiEq y BiZ) (mul to) (div to) h b ok zero (product direct)))
+            (fn nz (BiNe y BiZ) checked (CxOk (div from) h b ok)
+              (CxOkNo (BiEq y BiZ) (mul to) (div to) h b ok nz
+                (ZgBound h b ok ZcDiv max x y (mul from) (mul to) product checked))))))))))))
+(thm ZgRem
+  (Pi h RwAddr b BiI ok CxEnd max BiI x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+    (-> (Pi z BiI (ZgMap h b ok (from z) (to z)))
+        (ZgMap h b ok (ZcRem max x y from) (ZcRem max x y to))))
+  (fn h RwAddr b BiI ok CxEnd max BiI x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+      change (Pi z BiI (ZgMap h b ok (from z) (to z)))
+    (let calc (fn k (-> BiI CxCmd) (CxCalc ZcMod x y k))
+    (let bound (fn k (-> BiI CxCmd) (CxCheck (BiLe y max) (calc k)))
+    (let test (fn k (-> BiI CxCmd) (CxCheck (BiNe y BiZ) (bound k)))
+      (ZgCheck h b ok (BiLe x max) (test from) (test to)
+        (ZgCheck h b ok (BiNe y BiZ) (bound from) (bound to)
+          (ZgCheck h b ok (BiLe y max) (calc from) (calc to)
+            (ZgBind h b ok ZcMod x y from to change)))))))))
+(thm ZgAdd
+  (Pi h RwAddr b BiI ok CxEnd max BiI x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+    (-> (Pi z BiI (ZgMap h b ok (from z) (to z)))
+        (ZgMap h b ok (CxAdd max x y from) (CxAdd max x y to))))
+  (fn h RwAddr b BiI ok CxEnd max BiI x BiI y BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+      change (Pi z BiI (ZgMap h b ok (from z) (to z)))
+    (let calc (fn k (-> BiI CxCmd) (CxCalc PdPlus x y k))
+    (let test (fn k (-> BiI CxCmd)
+          (CxCalc CxDiff max y (fn r BiI (CxCheck (BiLe x r) (calc k)))))
+      (ZgCheck h b ok (BiLe y max) (test from) (test to)
+        (ZgBound h b ok CxDiff max x y (calc from) (calc to)
+          (ZgBind h b ok PdPlus x y from to change)))))))

@@ -99,7 +99,7 @@ replay_plan() {
                 "$renderer" --plan "$fixture/$family.json" > "$work/$family.rows"
             done ;;
         worker)
-            generate worker "$directory" "$release" 1 "$verify" "$root"
+            generate worker "$directory" "$release" 1 "$verify"
             cp "$directory/worker.json" "$work/" ;;
         reserve)
             "$driver" reserve-plan "$replay" "$fixture/Modules.json" "$fixture/Reservation.json" > "$work/reserve"
@@ -112,12 +112,12 @@ replay_all() {
     local name
     replay_corpus
     if (( controls )); then
-        generate loans "$directory" "$release" 1 "$verify" "$root"
+        generate loans "$directory" "$release" 1 "$verify"
         replay LoanMatrix
-        generate drops "$directory" "$release" 1 "$verify" "$root"
+        generate drops "$directory" "$release" 1 "$verify"
         replay DropMatrix
     fi
-    generate all "$directory" "$release" "$controls" "$verify" "$root"
+    generate all "$directory" "$release" "$controls" "$verify"
     for name in HostTable HostObserved HeapCalls Observed ScalarObserved FlowObserved Accumulator; do replay "$name"; done
     replay_group "$work/generated" "$jobs"
     if (( controls )); then replay FlowControls; fi
@@ -134,10 +134,10 @@ replay_scope() {
     prepare_modules
     case "$scope" in
         drops)
-            generate drops "$directory" "$release" 0 0 "$root"
+            generate drops "$directory" "$release" 0 0
             replay DropMatrix ;;
         heap|reserve)
-            generate heap "$directory" "$release" 1 "$verify" "$root"
+            generate heap "$directory" "$release" 1 "$verify"
             if [[ $scope == reserve ]]; then
                 "$renderer" --reserve-site "$directory/HeapCalls.lean" "$s1/ReserveSite.lean.inc" > "$work/extended"
                 mv "$work/extended" "$directory/HeapCalls.lean"

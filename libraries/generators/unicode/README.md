@@ -18,12 +18,12 @@ done
 ```
 
 Run these commands from the repository root with the
-[self-hosted tools](../../../selfhost/README.md#start-without-rust) and a
+[self-hosted tools](../../../toolchain/README.md#start-without-rust) and a
 writable scratch directory in `WORK`.
 
 ```sh
 src=libraries/generators/unicode
-target/selfhost/makoto-package build "$src" > "$WORK/unicode.c"
+target/toolchain/makoto-package build "$src" > "$WORK/unicode.c"
 cc -std=c11 -O1 "$WORK/unicode.c" -o "$WORK/unicode"
 sh "$src/test.sh" "$WORK/unicode" libraries/serde_urlencoded "$UCD"
 "$WORK/unicode" "$UCD/UnicodeData.txt" "$UCD/DerivedCoreProperties.txt" \

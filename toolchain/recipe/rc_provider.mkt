@@ -1,0 +1,302 @@
+// The static OpenSSL of macOS and Linux: an OpenSSL prefix with a lock.
+//
+// provider.lock names the target, the pinned source, the configure options
+// and every file. It is made again from this toolchain's own pins and the
+// directory, and must be the same. Anyone can write a correct lock over any
+// archive, so that says nothing about where the archive came from.
+//
+// A release may link only a provider that unix-providers-qualified.txt names
+// by the digest of its lock. That list is a record of builds from the pinned
+// source, and is true as far as whoever made it is.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use rc_base::member;
+use diag::Diagnostics;
+use rc_base::BUILD;
+use rc_base::IO;
+use rc_base::fail;
+use rc_base::is;
+use src_object::Object;
+
+pub const ONLY_RUNTIME: [u8; 87] = b"the services release requires exactly the embedded runtime, without installed libraries";
+const VARIABLE: [u8; 18] = b"MAKOTO_UNIX_CRYPTO";
+
+// What extends a recipe.
+pub const REFUSED: usize = 0;
+pub const EMBEDDED: usize = 1;
+pub const PROVIDED: usize = 2;
+
+// Append the lines of a carried list without its comments, each with `mark`
+// after it. With a target only that target's lines, without their first word.
+fn lines(out: &mut Vec<u8>, text: &[u8], target: &[u8], mark: u8) uses alloc {
+    let mut at = 0usize;
+    while at < text.len() decreases text.len()-at {
+        let mut end = at;
+        while end < text.len() && text[end] != 10 decreases text.len()-end { end += 1; }
+        let line = rc_base::trimmed(&text[at..end]);
+        at = end+1;
+        if line.len() == 0 || line[0] == 35 { continue; }
+        let mut from = 0usize;
+        if target.len() > 0 {
+            while from < line.len() && line[from] != 32 decreases line.len()-from { from += 1; }
+            if from == line.len() || !(is(&line[0..from],b"*") || is(&line[0..from],&target)) { continue; }
+            from += 1;
+        }
+        put(&mut out,&line[from..line.len()]);
+        byte(&mut out,mark);
+    }
+}
+
+// The libSystem calls of the provider, separated by spaces.
+pub fn imports(carried: &Object) -> Vec<u8> uses alloc {
+    let text = rc_archive::file(&carried,b"recipe/macos-provider-imports.txt");
+    let mut out: Vec<u8> = vec_new();
+    lines(&mut out,&text,b"",32);
+    if out.len() == 0 { return out; }
+    cert_text::copy(&out[0..out.len()-1])
+}
+
+// The text of a lock for a target and some files, or nothing.
+pub fn inventory(d: &Doc, files: usize, target: usize, carried: &Object) -> Vec<u8> uses alloc {
+    let pins = rc_archive::file(&carried,b"recipe/providers.json");
+    let mut p = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&pins,&mut p,&mut problem);
+    if root == NONE { return cert_text::copy(b""); }
+    let pin = find(&p,root,b"openssl");
+    let version = member(&p,pin,b"version");
+    let hash = member(&p,pin,b"sha256");
+    let mut o = cert_value::new();
+    let r = cert_value::table(&mut o);
+    let name = rc_target::name_of(target);
+    cert_value::put_text(&mut o,r,b"schema",b"makoto.unix-provider.v1");
+    cert_value::put_text(&mut o,r,b"target",&name);
+    let sources = cert_value::put_table(&mut o,r,b"sources");
+    let openssl = cert_value::put_table(&mut o,sources,b"openssl");
+    cert_value::put_text(&mut o,openssl,b"version",&version);
+    cert_value::put_text(&mut o,openssl,b"sha256",&hash);
+    let options = cert_value::put_array(&mut o,r,b"options");
+    let text = rc_archive::file(&carried,b"recipe/unix-provider-options.txt");
+    let mut own: Vec<u8> = vec_new();
+    lines(&mut own,&text,&name,10);
+    let mut i = 0usize;
+    while true {
+        let option = cert_text::line(&own,i);
+        if option.len() == 0 { break; }
+        cert_value::push_text(&mut o,options,&option);
+        i += 1;
+    }
+    let rows = cert_value::graft(&mut o,&d,files);
+    cert_value::member(&mut o,r,b"files",rows);
+    cert_value::canonical(&o,r)
+}
+
+fn about(words: &[u8], root: &[u8], path: &[u8], code: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let text = fill(&words,&root,&path,b"");
+    fail(&mut list,&code,&text)
+}
+
+fn unreadable(root: &[u8], path: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let text = fill(b"cannot read {} of the static OpenSSL provider in {}",&path,&root,b"");
+    fail(&mut list,&IO,&text)
+}
+
+fn outside(root: &[u8], path: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    about(b"the static OpenSSL provider in {} holds {}, which is not one of its files",&root,&path,&BUILD,&mut list)
+}
+
+// The entries of root/directory by path, each with whether it is a
+// directory. A link or a special file is not part of a provider.
+fn entries(d: &mut Doc, table: usize, root: &[u8], directory: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let whole = src_object::below(&root,&directory);
+    let names = match std::directory::names(&whole,1048576) { Ok(all) => all, Err(_) => { return unreadable(&root,&directory,&mut list); }, };
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        let path = src_object::below(&directory,&names[i]);
+        i += 1;
+        let full = src_object::below(&root,&path);
+        let kind = match host::look(&full,false) { Ok(f) => f.kind, Err(_) => { return unreadable(&root,&path,&mut list); }, };
+        if kind != host::DIRECTORY && kind != host::REGULAR { return outside(&root,&path,&mut list); }
+        cert_value::put_flag(&mut d,table,&path,kind == host::DIRECTORY);
+    }
+    true
+}
+
+// Require exactly these entries. A directory's path ends in a slash.
+fn holds(root: &[u8], directory: &[u8], expected: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let mut d = cert_value::new();
+    let table = cert_value::table(&mut d);
+    if !entries(&mut d,table,&root,&directory,&mut list) { return false; }
+    let found = cert_value::members(&d,table);
+    for i in 0usize..found.len() {
+        let path = cert_value::key(&d,found[i]);
+        let mut shown = cert_text::copy(&path);
+        if cert_value::is_true(&d,found[i]) { put(&mut shown,b"/"); }
+        let known = match cert_text::word_index(&expected,&shown) { Some(_) => true, None => false, };
+        if !known { return outside(&root,&path,&mut list); }
+    }
+    let mut i = 0usize;
+    while true {
+        let word = cert_text::word(&expected,i);
+        if word.len() == 0 { break; }
+        let size = if word[word.len()-1] == 47 { word.len()-1 } else { word.len() };
+        if find(&d,table,&word[0..size]) == NONE { return about(b"the static OpenSSL provider in {} lacks {}",&root,&word[0..size],&BUILD,&mut list); }
+        i += 1;
+    }
+    true
+}
+
+fn is_header(name: &[u8]) -> bool {
+    if name.len() < 3 || name[0] == 46 || !rc_base::ends(&name,b".h") { return false; }
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if !cert_text::is_letter(b) && !cert_text::is_digit(b) && b != 95 && b != 46 && b != 45 { return false; }
+    }
+    true
+}
+
+// Every file of the provider but its lock, by path, with its digest. NONE
+// after a refusal.
+pub fn files(d: &mut Doc, root: &[u8], list: &mut Diagnostics) -> usize uses alloc,fs {
+    if !holds(&root,b".",b"./include/ ./lib/ ./provider.lock",&mut list) { return NONE; }
+    if !holds(&root,b"include",b"include/openssl/",&mut list) { return NONE; }
+    if !holds(&root,b"lib",b"lib/libcrypto.a lib/libssl.a",&mut list) { return NONE; }
+    let out = cert_value::table(&mut d);
+    let mut e = cert_value::new();
+    let table = cert_value::table(&mut e);
+    if !entries(&mut e,table,&root,b"include/openssl",&mut list) { return NONE; }
+    let found = cert_value::members(&e,table);
+    for i in 0usize..found.len() {
+        let path = cert_value::key(&e,found[i]);
+        if cert_value::is_true(&e,found[i]) || !is_header(&path[16..path.len()]) { outside(&root,&path,&mut list); return NONE; }
+        let full = src_object::below(&root,&path);
+        let made = rc_base::tool_digest(&full);
+        if made.len() == 0 { unreadable(&root,&path,&mut list); return NONE; }
+        cert_value::put_text(&mut d,out,&path,&made);
+    }
+    for i in 0usize..2 {
+        let path = cert_text::word(b"lib/libcrypto.a lib/libssl.a",i);
+        let full = src_object::below(&root,&path);
+        let bytes = match std::fs::read(&full,2147483648) { Ok(data) => data, Err(_) => { unreadable(&root,&path,&mut list); return NONE; }, };
+        if !rc_base::starts(&bytes,b"!<arch>\n") {
+            let text = fill(b"{} of the static OpenSSL provider in {} is not a static archive",&path,&root,b"");
+            fail(&mut list,&BUILD,&text);
+            return NONE;
+        }
+        let made = rc_base::text_digest(&bytes);
+        cert_value::put_text(&mut d,out,&path,&made);
+    }
+    for i in 0usize..2 {
+        let path = cert_text::word(b"include/openssl/evp.h include/openssl/ssl.h",i);
+        if find(&d,out,&path) == NONE { about(b"the static OpenSSL provider in {} lacks {}",&root,&path,&BUILD,&mut list); return NONE; }
+    }
+    out
+}
+
+fn supports(target: usize) -> bool { target == rc_target::MACOS_ARM64 || rc_target::is_linux(target) }
+
+fn absent(target: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    if supports(target) { let known = rc_target::name_of(target); put(&mut name,&known); } else { put(&mut name,b"this host"); }
+    let text = fill(b"TLS and cryptography need a static OpenSSL here: set {} to the absolute path of a provider provisioned for {}",&VARIABLE,&name,b"");
+    fail(&mut list,&rc_base::NO_RUNTIME,&text)
+}
+
+// Measure a provider directory for a target into the measurement `h`.
+// `qualified` is the list of providers that releases may link.
+pub fn measure_at(d: &mut Doc, h: usize, root: &[u8], target: usize, qualified: &[u8], carried: &Object, list: &mut Diagnostics) -> bool uses alloc,fs {
+    let all = files(&mut d,&root,&mut list);
+    if all == NONE { return false; }
+    let path = src_object::below(&root,b"provider.lock");
+    let presented = match std::fs::read(&path,67108864) { Ok(data) => data, Err(_) => { return unreadable(&root,b"provider.lock",&mut list); }, };
+    let expected = inventory(&d,all,target,&carried);
+    let name = rc_target::name_of(target);
+    if expected.len() == 0 { return fail(&mut list,&rc_base::ENV,b"invalid record of the static OpenSSL provider"); }
+    if !is(&presented,&expected) {
+        for other in 0usize..3 {
+            if other == target { continue; }
+            let theirs = inventory(&d,all,other,&carried);
+            if is(&presented,&theirs) {
+                let named = rc_target::name_of(other);
+                let text = fill(b"the static OpenSSL provider in {} is for {}, not for {}",&root,&named,&name);
+                return fail(&mut list,&rc_base::NO_RUNTIME,&text);
+            }
+        }
+        let text = fill(b"provider.lock in {} differs from the target, the pinned OpenSSL source, the configure options or the files beside it",&root,b"",b"");
+        return fail(&mut list,&BUILD,&text);
+    }
+    let lock = rc_base::text_digest(&presented);
+    let mut known: Vec<u8> = vec_new();
+    lines(&mut known,&qualified,b"",10);
+    let wanted = fill(b"{} {}\n",&name,&lock,b"");
+    let first = rc_base::starts(&known,&wanted);
+    let later = fill(b"\n{}",&wanted,b"",b"");
+    let l = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,l,b"location",&root);
+    let headers = cert_value::put_table(&mut d,l,b"files");
+    let archives = cert_value::put_table(&mut d,l,b"archives");
+    let rows = cert_value::members(&d,all);
+    for i in 0usize..rows.len() {
+        let own = cert_value::key(&d,rows[i]);
+        let made = cert_value::text(&d,rows[i]);
+        cert_value::put_text(&mut d,if rc_base::starts(&own,b"lib/") { archives } else { headers },&own,&made);
+    }
+    let made = rc_host::headers_digest(&d,headers);
+    cert_value::put_text(&mut d,l,b"headers",&made);
+    let libraries = find(&d,h,b"libraries");
+    cert_value::member(&mut d,libraries,b"openssl",l);
+    let p = cert_value::put_table(&mut d,h,b"provider");
+    cert_value::put_text(&mut d,p,b"target",&name);
+    cert_value::put_text(&mut d,p,b"lock",&lock);
+    cert_value::put_flag(&mut d,p,b"qualified",first || cert_text::has(&known,&later));
+    let supplied = rc_host::needs(&d,h) | rc_target::RUNTIME | rc_target::TLS | rc_target::CRYPTO;
+    let node = cert_value::integer(&mut d,supplied as i64);
+    cert_value::set(&mut d,h,b"needs",node);
+    true
+}
+
+// Measure the provider that the environment names, for this host. It is
+// never found by search and never joins an installed library.
+pub fn measure(d: &mut Doc, h: usize, carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env,fs {
+    let libraries = find(&d,h,b"libraries");
+    if cert_value::size(&d,libraries) > 0 { return fail(&mut list,&BUILD,b"the static OpenSSL provider cannot extend a measurement that holds another library"); }
+    let target = rc_target::native();
+    let mut named: Vec<u8> = vec_new();
+    let given = host::variable(&VARIABLE,&mut named);
+    if !given || named.len() == 0 || named[0] != 47 || !supports(target) { return absent(target,&mut list); }
+    let root = match host::canonical(&named) { Ok(path) => path, Err(_) => { return absent(target,&mut list); }, };
+    let qualified = rc_archive::file(&carried,b"recipe/unix-providers-qualified.txt");
+    measure_at(&mut d,h,&root,target,&qualified,&carried,&mut list)
+}
+
+// What extends the recipe of a target for a measurement: only the embedded
+// runtime, or the measured provider. Everything else is refused with
+// `refusal`. A release links a provider only when it is qualified.
+pub fn admitted(d: &Doc, h: usize, target: usize, release: bool, refusal: &[u8], list: &mut Diagnostics) -> usize uses alloc {
+    let all = rc_host::needs(&d,h);
+    let provider = find(&d,h,b"provider");
+    let libraries = find(&d,h,b"libraries");
+    if provider == NONE {
+        if all == rc_target::RUNTIME && cert_value::size(&d,libraries) == 0 { return EMBEDDED; }
+        fail(&mut list,&BUILD,&refusal);
+        return REFUSED;
+    }
+    let name = rc_target::name_of(target);
+    let l = find(&d,libraries,b"openssl");
+    if cert_value::size(&d,libraries) != 1 || l == NONE || !cert_value::text_is(&d,find(&d,provider,b"target"),&name) || !rc_host::within_provider(all) {
+        fail(&mut list,&BUILD,&refusal);
+        return REFUSED;
+    }
+    if release && !cert_value::is_true(&d,find(&d,provider,b"qualified")) {
+        let location = member(&d,l,b"location");
+        let lock = member(&d,provider,b"lock");
+        let text = fill(b"the static OpenSSL provider in {} is not one this compiler names for releases (lock {}); its lock binds its bytes and does not show that they were built from the pinned source",&location,&lock,b"");
+        fail(&mut list,&BUILD,&text);
+        return REFUSED;
+    }
+    PROVIDED
+}

@@ -1,0 +1,469 @@
+use learn_exact_integer::Positive;
+use learn_failure::Failure;
+
+/// Exponents of each input. The constant term is kept separately.
+pub type Monomial = Vec<u8>;
+
+/// `(sum of coefficient * monomial + constant) / divisor`, truncated toward zero.
+pub struct Formula {
+    /// Distinct nonconstant monomials with nonzero coefficients.
+    pub terms: Vec<(Monomial, BigInt)>,
+    pub constant: BigInt,
+    /// Always positive.
+    pub divisor: Positive,
+}
+
+/// Rows with `weights . x < limit` take the first branch.
+pub struct Cut {
+    pub weights: Vec<BigInt>,
+    pub limit: BigInt,
+    /// Largest observed value below the cut and smallest one above. Any limit in `(low, high]`
+    /// separates the observations equally well.
+    pub gap: (BigInt, BigInt),
+}
+
+/// A cut and where its two sides lead, in the numbering that `Model` describes.
+pub struct Branch {
+    pub cut: Cut,
+    pub below: usize,
+    pub above: usize,
+}
+
+/// A binary tree with a cut at each branch and a formula at each leaf. The checker does not take
+/// recursive enums, so the tree is two vectors. Number `k` is `branches[k]` when that exists and
+/// `leaves[k - branches.len()]` otherwise, and the root is number 0. A tree that is one leaf has
+/// no branches.
+///
+/// `whole`, `split` and every function of this package put a branch first, then the branches
+/// below its cut, then those above it, and the leaves from left to right. Equal trees are then
+/// equal vectors. A side must lead to a greater number than its branch has, so every walk ends.
+pub struct Model {
+    pub branches: Vec<Branch>,
+    pub leaves: Vec<Formula>,
+}
+
+/// The values a result type can hold. Predictions are clamped to it. A missing end is open.
+#[derive(Copy)]
+pub struct Range {
+    pub min: Option<BigInt>,
+    pub max: Option<BigInt>,
+}
+
+#[derive(Copy)]
+pub enum Family {
+    Auto,
+    Constant,
+    Affine,
+    Polynomial,
+    Piecewise,
+    /// One constant per observed cell. This memorizes the table.
+    Table,
+}
+
+#[derive(Copy)]
+pub struct Config {
+    /// Largest permitted absolute error on each observation.
+    pub max_error: BigInt,
+    pub family: Family,
+    /// Prefer the lowest error to the smallest model within the budget.
+    pub accurate: bool,
+    pub range: Range,
+}
+
+#[derive(Copy)]
+pub struct Score {
+    pub exact: usize,
+    pub max_error: BigInt,
+    pub total_error: BigInt,
+}
+
+pub struct Candidate {
+    pub family: Family,
+    pub model: Model,
+    pub score: Score,
+    /// Bits in the constants plus a fixed charge for each operation.
+    pub size: u64,
+}
+
+pub struct Search {
+    /// Preferred first. Models outside the error budget come last, in increasing order of error,
+    /// so that a caller can report the best one.
+    pub candidates: Vec<Candidate>,
+    /// Observations no discovered piece explains. Labels near these inputs are the most useful
+    /// addition to the training set.
+    pub unexplained: Vec<usize>,
+}
+
+pub const MAX_INPUTS: usize = 16;
+pub const MAX_LEAVES: usize = 32;
+pub const MAX_TABLE: usize = 64;
+
+impl Family {
+    /// The name that the command line uses.
+    pub fn name(self) -> Result<Vec<u8>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.len() >= 4,
+            Err(_) => true,
+        };
+}
+
+example Family::name(Family::Auto) == Ok([97, 117, 116, 111]);
+example Family::name(Family::Table) == Ok([116, 97, 98, 108, 101]);
+example Family::name(Family::Table) != Ok([97]);
+
+/// `a . b`. A longer operand's further entries are ignored.
+pub fn dot(a: &[BigInt], b: &[BigInt]) -> BigInt
+    ensures a.len() == 0 ==> result == 0;
+
+example dot([2, 0, -1], [10, 20, 30]) == -10;
+example dot([], [10]) == 0;
+example dot([], [10]) != 1;
+
+/// The value of a monomial at `x`.
+pub fn power(exponents: &[u8], x: &[BigInt]) -> BigInt
+    ensures exponents.len() == 0 ==> result == 1;
+
+example power([2, 0, 1], [3, 7, -2]) == -18;
+example power([], [3]) == 1;
+example power([], [3]) != 0;
+
+/// The bits of `n` and one for its sign, which is the price of a constant.
+pub fn cost(n: BigInt) -> u64
+    ensures result >= 1
+    ensures n == 0 ==> result == 1;
+
+example cost(-8) == 5;
+example cost(0) == 1;
+example cost(0) != 0;
+
+impl Formula {
+    /// The formula with no terms.
+    pub fn constant(value: BigInt) -> Formula
+        ensures result.terms.len() == 0
+        ensures result.constant == value
+        ensures result.divisor == 1;
+
+    /// The exact dividend before rounding.
+    pub fn numerator(&self, x: &[BigInt]) -> BigInt
+        ensures self.terms.len() == 0 ==> result == self.constant;
+
+    pub fn predict(&self, x: &[BigInt]) -> BigInt
+        ensures self.terms.len() == 0 && self.divisor == 1 ==> result == self.constant;
+
+    /// The largest total degree of a term, and 0 without terms.
+    pub fn degree(&self) -> u32
+        ensures self.terms.len() == 0 ==> result == 0;
+
+    /// Bits in the constants plus a fixed charge for each operation.
+    pub fn size(&self) -> u64
+        ensures result >= 1;
+
+    /// Whether both have the same terms in the same order, constant and divisor.
+    pub fn same(&self, other: &Formula) -> bool
+        ensures result ==> self.constant == other.constant && self.divisor == other.divisor
+        ensures result ==> self.terms.len() == other.terms.len();
+
+    pub fn copied(&self) -> Result<Formula, Failure>
+        uses alloc
+        ensures match result {
+            Ok(f) => f.constant == self.constant && f.divisor == self.divisor,
+            Err(_) => true,
+        };
+}
+
+example Formula::constant(7) == Formula { terms: [], constant: 7, divisor: 1 };
+example Formula::constant(7) != Formula { terms: [], constant: 8, divisor: 1 };
+example Formula::numerator(
+    Formula { terms: [([1], 3), ([2], 1)], constant: -1, divisor: 2 },
+    [5],
+) == 39;
+example Formula::numerator(Formula { terms: [], constant: 4, divisor: 1 }, [5]) != 5;
+example Formula::predict(Formula { terms: [([1], 1)], constant: 0, divisor: 3 }, [-8]) == -2;
+example Formula::predict(Formula { terms: [], constant: 4, divisor: 1 }, [5]) != 5;
+example Formula::degree(
+    Formula { terms: [([1, 1], 3), ([1, 0], 1)], constant: 0, divisor: 1 },
+) == 2;
+example Formula::degree(Formula { terms: [], constant: 4, divisor: 1 }) != 1;
+example Formula::size(Formula { terms: [([2], -8)], constant: 1, divisor: 3 }) == 42;
+example Formula::size(Formula { terms: [], constant: 4, divisor: 1 }) != 0;
+example Formula::same(
+    Formula { terms: [([1], 3)], constant: 4, divisor: 1 },
+    Formula { terms: [([1], 3)], constant: 4, divisor: 1 },
+) == true;
+example Formula::same(
+    Formula { terms: [([1], 3)], constant: 4, divisor: 1 },
+    Formula { terms: [([1], 2)], constant: 4, divisor: 1 },
+) == false;
+example Formula::same(
+    Formula { terms: [], constant: 4, divisor: 1 },
+    Formula { terms: [], constant: 5, divisor: 1 },
+) != true;
+example Formula::copied(Formula { terms: [([1], 3)], constant: 4, divisor: 1 }) == Ok(
+    Formula { terms: [([1], 3)], constant: 4, divisor: 1 },
+);
+example Formula::copied(Formula { terms: [], constant: 4, divisor: 1 }) != Ok(
+    Formula { terms: [], constant: 5, divisor: 1 },
+);
+
+impl Cut {
+    pub fn value(&self, x: &[BigInt]) -> BigInt
+        ensures self.weights.len() == 0 ==> result == 0;
+
+    /// Whether `x` takes the first branch.
+    pub fn below(&self, x: &[BigInt]) -> bool
+        ensures self.weights.len() == 0 ==> result == (0 < self.limit);
+}
+
+example Cut::value(Cut { weights: [1, -2], limit: 3, gap: (2, 3) }, [10, 4]) == 2;
+example Cut::value(Cut { weights: [], limit: 3, gap: (2, 3) }, [10, 4]) != 2;
+example Cut::below(Cut { weights: [1, -2], limit: 3, gap: (2, 3) }, [10, 4]) == true;
+example Cut::below(Cut { weights: [], limit: 0, gap: (2, 3) }, [10, 4]) != true;
+
+impl Model {
+    /// One formula for every input. The Rust crate writes `Model::Leaf(f)`.
+    pub fn whole(f: Formula) -> Result<Model, Failure>
+        uses alloc
+        ensures match result {
+            Ok(m) => m.branches.len() == 0 && m.leaves.len() == 1,
+            Err(_) => true,
+        };
+
+    /// Two models on the two sides of a cut. The Rust crate writes `Model::Split { .. }`.
+    pub fn split(cut: Cut, below: Model, above: Model) -> Result<Model, Failure>
+        uses alloc
+        ensures match result {
+            Ok(m) => m.branches.len() >= 1,
+            Err(_) => true,
+        };
+
+    /// The position in `leaves` of the leaf that `x` reaches. `None` means that a side leads
+    /// back or past the last leaf, which no tree from this package does.
+    pub fn leaf(&self, x: &[BigInt]) -> Option<usize>
+        ensures match result {
+            Some(i) => i < self.leaves.len(),
+            None => true,
+        };
+
+    /// The prediction of the leaf that `x` reaches, and 0 where `leaf` finds none.
+    pub fn predict(&self, x: &[BigInt]) -> BigInt
+        ensures self.leaves.len() == 0 ==> result == 0;
+
+    /// The sizes of the formulas and a charge for each cut.
+    pub fn size(&self) -> u64
+        ensures self.leaves.len() > 0 ==> result >= 1;
+
+    /// Whether both are the same tree with the same cuts and formulas.
+    pub fn same(&self, other: &Model) -> bool
+        ensures result ==> self.branches.len() == other.branches.len()
+        ensures result ==> self.leaves.len() == other.leaves.len();
+
+    pub fn copied(&self) -> Result<Model, Failure>
+        uses alloc
+        ensures match result {
+            Ok(m) => m.branches.len() == self.branches.len(),
+            Err(_) => true,
+        }
+        ensures match result {
+            Ok(m) => m.leaves.len() == self.leaves.len(),
+            Err(_) => true,
+        };
+}
+
+example Model::whole(Formula { terms: [], constant: 4, divisor: 1 }) == Ok(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 4, divisor: 1 }] },
+);
+example Model::whole(Formula { terms: [], constant: 4, divisor: 1 }) != Ok(
+    Model { branches: [], leaves: [] },
+);
+example Model::split(
+    Cut { weights: [1], limit: 0, gap: (-1, 0) },
+    Model { branches: [], leaves: [Formula { terms: [], constant: 4, divisor: 1 }] },
+    Model { branches: [], leaves: [Formula { terms: [], constant: 5, divisor: 1 }] },
+) == Ok(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+);
+example Model::split(
+    Cut { weights: [1], limit: 0, gap: (-1, 0) },
+    Model { branches: [], leaves: [] },
+    Model { branches: [], leaves: [] },
+) != Ok(Model { branches: [], leaves: [] });
+example Model::leaf(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+    [0],
+) == Some(1);
+example Model::leaf(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+    [-1],
+) == Some(0);
+example Model::leaf(Model { branches: [], leaves: [] }, [0]) != Some(0);
+example Model::predict(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+    [-1],
+) == 4;
+example Model::predict(Model { branches: [], leaves: [] }, [0]) != 1;
+example Model::size(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+) == 35;
+example Model::size(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 4, divisor: 1 }] },
+) != 0;
+example Model::same(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+) == true;
+example Model::same(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 4, divisor: 1 }] },
+    Model { branches: [], leaves: [Formula { terms: [], constant: 5, divisor: 1 }] },
+) == false;
+example Model::same(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 4, divisor: 1 }] },
+    Model { branches: [], leaves: [] },
+) != true;
+example Model::copied(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+) == Ok(
+    Model {
+        branches: [
+            Branch { cut: Cut { weights: [1], limit: 0, gap: (-1, 0) }, below: 1, above: 2 },
+        ],
+        leaves: [
+            Formula { terms: [], constant: 4, divisor: 1 },
+            Formula { terms: [], constant: 5, divisor: 1 },
+        ],
+    },
+);
+example Model::copied(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 4, divisor: 1 }] },
+) != Ok(Model { branches: [], leaves: [] });
+
+/// `n` lies between the ends that exist.
+pub spec fn holds(r: Range, n: int) -> bool {
+    (match r.min {
+        Some(lo) => lo <= n,
+        None => true,
+    })
+        && (match r.max {
+            Some(hi) => n <= hi,
+            None => true,
+        })
+}
+
+impl Range {
+    /// The range without ends.
+    pub fn open() -> Range
+        ensures result.min == None && result.max == None;
+
+    /// `n` moved to the nearer end when it lies outside.
+    pub fn clamp(&self, n: BigInt) -> BigInt
+        ensures holds(self, n as int) ==> result == n
+        ensures match self.max {
+            Some(hi) => result <= hi,
+            None => true,
+        };
+
+    pub fn contains(&self, n: BigInt) -> bool
+        ensures result == holds(self, n as int);
+}
+
+example Range::open() == Range { min: None, max: None };
+example Range::open() != Range { min: Some(0), max: None };
+example Range::clamp(Range { min: Some(0), max: Some(255) }, -7) == 0;
+example Range::clamp(Range { min: Some(0), max: Some(255) }, 300) == 255;
+example Range::clamp(Range { min: Some(0), max: None }, 300) != 255;
+example Range::contains(Range { min: Some(0), max: Some(255) }, 255) == true;
+example Range::contains(Range { min: Some(0), max: Some(255) }, 256) != true;
+
+/// Exact error statistics of a model after clamping. Rows and labels are paired in order, and
+/// what one list has beyond the other is ignored.
+pub fn score(model: &Model, range: &Range, rows: &[Vec<BigInt>], labels: &[BigInt]) -> Score
+    ensures result.exact <= rows.len()
+    ensures 0 <= result.max_error && result.max_error <= result.total_error;
+
+example score(
+    Model { branches: [], leaves: [Formula { terms: [([1], 1)], constant: 0, divisor: 1 }] },
+    Range { min: Some(0), max: Some(255) },
+    [[-1000], [9], [1000]],
+    [0, 12, 254],
+) == Score { exact: 1, max_error: 3, total_error: 4 };
+example score(
+    Model { branches: [], leaves: [] },
+    Range { min: None, max: None },
+    [[1]],
+    [2],
+) != Score { exact: 0, max_error: 3, total_error: 2 };
+
+/// All nonconstant monomials of `arity` inputs up to a total degree, lowest degree first.
+pub fn monomials(arity: usize, degree: u8) -> Result<Vec<Monomial>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => arity == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example monomials(2, 2) == Ok([[1, 0], [0, 1], [2, 0], [1, 1], [0, 2]]);
+example monomials(0, 2) != Ok([[1, 0]]);

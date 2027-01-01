@@ -1,0 +1,547 @@
+use ml_log::ln;
+use ml_matrix::{assemble, transposed, zeros};
+use ml_model_additive_rank::stand_out;
+use ml_model_additive_rows::{Which, deviance_at, gather, information, linear_of};
+use ml_model_additive_sums::{dot_part, inward, inward_vector, outward_vector};
+use ml_model_family::{Family, Link, allows, first_mean, predictor, suits};
+use ml_model_terms::NONE;
+use ml_real::{INFINITY, NAN};
+use ml_vec::{copied, fill, filled};
+
+pub fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { NAN }
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn table(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match ml_vec::product(rows, cols) {
+        Some(n) => filled(n, 0.0),
+        None => Err(Error::Limit),
+    }
+}
+
+fn is_plain(family: Family, link: Link) -> bool {
+    match family {
+        Family::Gaussian => link == Link::Identity,
+        _ => false,
+    }
+}
+
+/// The penalties of column `j` times their weights, infinite when one of them is.
+fn ridge_of(l: &Layout, j: usize, penalties: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for k in 0..2usize {
+        let i = 2 *% j +% k;
+        if i < l.owners.len() && i < l.factors.len() {
+            if l.owners[i] != NONE {
+                s = s + cell(&penalties, l.owners[i]) * l.factors[i];
+            }
+        }
+    }
+    s
+}
+
+/// Whether a column has no penalty.
+fn is_free(l: &Layout, j: usize) -> bool {
+    let i = 2 *% j;
+    i +% 1 < l.owners.len() && i < l.owners.len() && l.owners[i] == NONE && l.owners[i +% 1] == NONE
+}
+
+fn weighted_total(xs: &[f64], ws: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..ws.len() {
+        if ws[i] > 0.0 {
+            s = s + ws[i] * cell(&xs, i);
+        }
+    }
+    s
+}
+
+fn is_sound(r: &Response, n: usize) -> bool {
+    if r.y.len() != n || r.weights.len() != n || r.offset.len() != n || !suits(r.family, r.link) {
+        return false;
+    }
+    for i in 0..n {
+        let w = cell(&r.weights, i);
+        if !(w >= 0.0 && w < INFINITY) || !ml_real::is_finite(cell(&r.offset, i)) {
+            return false;
+        }
+        if w > 0.0 && !allows(r.family, cell(&r.y, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn begin(layout: Layout, response: Response, x: &Matrix, known: bool) -> Result<Model, Error> {
+    let n = x.rows;
+    if !is_sound(&response, n) {
+        return Err(Error::Domain);
+    }
+    let p = layout.columns;
+    let mut used: usize = 0;
+    for i in 0..n {
+        if cell(&response.weights, i) > 0.0 {
+            used = used +% 1;
+        }
+    }
+    if used == 0 {
+        return Err(Error::Domain);
+    }
+    let mut free: usize = 0;
+    for j in 0..p {
+        if is_free(&layout, j) {
+            free = free +% 1;
+        }
+    }
+    let plain = is_plain(response.family, response.link);
+    let gram = table(p, p)?;
+    let inverse = table(p, p)?;
+    let score = filled(p, 0.0)?;
+    let ridge = filled(p, 0.0)?;
+    let g = filled(p, 0.0)?;
+    let linear = copied(&response.offset)?;
+    let mut m = Model {
+        layout: layout,
+        response: response,
+        used: used,
+        known: known,
+        plain: plain,
+        free: free,
+        g: g,
+        ridge: ridge,
+        gram: gram,
+        score: score,
+        inverse: inverse,
+        log_determinant: 0.0,
+        deviance: INFINITY,
+        penalty: 0.0,
+        linear: linear,
+        base: 0.0,
+        total: 0.0,
+        solutions: 0,
+        converged: true,
+        found: true,
+        limit: 200,
+        tolerance: 1e-10,
+    };
+    start(&mut m, &x)?;
+    Ok(m)
+}
+
+/// Set the constant so that the mean of the response is met, and sum over the rows there.
+fn start(m: &mut Model, x: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let mut total = 0.0;
+    for i in 0..m.response.weights.len() {
+        total = total + cell(&m.response.weights, i);
+    }
+    let mean = weighted_total(&m.response.y, &m.response.weights) / total;
+    let away = weighted_total(&m.response.offset, &m.response.weights) / total;
+    let u = if m.plain {
+        mean
+    } else {
+        predictor(m.response.link, first_mean(m.response.family, mean, total))
+    };
+    m.base = u - away;
+    let base = m.base;
+    set(&mut m.g, 0, base);
+    for i in 0..m.linear.len() {
+        let v = cell(&m.response.offset, i) + base;
+        set(&mut m.linear, i, v);
+    }
+    m.deviance = deviance_at(&m.response, &m.linear);
+    m.total = m.deviance;
+    if !(m.deviance < INFINITY) {
+        return Err(Error::Domain);
+    }
+    sums(&mut m, &x, Which::Expected)
+}
+
+/// The sums over the rows at the linear predictors of the model.
+fn sums(m: &mut Model, x: &Matrix, which: Which) -> Result<(), Error>
+    uses alloc
+{
+    let q = m.layout.raws;
+    let n = m.linear.len();
+    let mut ws = filled(n, 0.0)?;
+    let mut scores = filled(n, 0.0)?;
+    information(&m.response, &m.linear, which, &mut ws, &mut scores);
+    let mut raw = table(q, q)?;
+    let mut work = table(q, m.layout.columns)?;
+    let mut vector = filled(q, 0.0)?;
+    gather(&m.layout, &x, &ws, &scores, &mut raw, &mut vector)?;
+    inward(&m.layout, &raw, &mut work, &mut m.gram);
+    inward_vector(&m.layout, &vector, &mut m.score);
+    Ok(())
+}
+
+pub fn invert(gram: &[f64], ridge: &[f64], inverse: &mut [f64]) -> Result<Option<f64>, Error> {
+    let p = ridge.len();
+    let mut h = zeros(p, p)?;
+    if h.data.len() != gram.len() || inverse.len() != gram.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..p {
+        for j in 0..p {
+            let k = i *% p +% j;
+            let out = !(ridge[i] < INFINITY) || !(ridge[j] < INFINITY);
+            let v = if out {
+                if i == j { 1.0 } else { 0.0 }
+            } else {
+                cell(&gram, k) + if i == j { ridge[i] } else { 0.0 }
+            };
+            set(&mut h.data, k, v);
+        }
+    }
+    let l = match ml_cholesky::factor(&h) {
+        Ok(l) => l,
+        Err(e) => {
+            return match e {
+                Error::Domain => Ok(None),
+                _ => Err(e),
+            };
+        }
+    };
+    let v = ml_cholesky::inverse(&l)?;
+    let logs = ml_cholesky::log_determinant(&l)?;
+    for i in 0..p {
+        for j in 0..p {
+            let k = i *% p +% j;
+            let out = !(ridge[i] < INFINITY) || !(ridge[j] < INFINITY);
+            set(&mut inverse, k, if out { 0.0 } else { cell(&v.data, k) });
+        }
+    }
+    Ok(Some(logs))
+}
+
+fn total(x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        s = s + x[i];
+    }
+    s
+}
+
+pub fn null_deviance(m: &Model) -> Result<f64, Error> {
+    let mut best = m.deviance;
+    if m.plain {
+        return Ok(best);
+    }
+    let n = m.linear.len();
+    let mut u = copied(&m.linear)?;
+    let mut v = filled(n, 0.0)?;
+    let mut ws = filled(n, 0.0)?;
+    let mut scores = filled(n, 0.0)?;
+    for _step in 0..100usize {
+        information(&m.response, &u, Which::Expected, &mut ws, &mut scores);
+        let a = total(&ws);
+        let mut t = total(&scores) / a;
+        let mut moved = false;
+        for _half in 0..50usize {
+            for i in 0..n {
+                set(&mut v, i, cell(&u, i) + t);
+            }
+            let d = deviance_at(&m.response, &v);
+            if d <= best {
+                best = d;
+                moved = true;
+                break;
+            }
+            t = 0.5 * t;
+        }
+        // The deviance is flat at its minimum, so this error does not show in it.
+        if !moved || f64_abs(t) * f64_sqrt(a) <= 1e-10 {
+            break;
+        }
+        for i in 0..n {
+            set(&mut u, i, cell(&v, i));
+        }
+    }
+    Ok(best)
+}
+
+pub fn is_resolved(m: &Model) -> Result<bool, Error> {
+    let p = m.ridge.len();
+    let mut h = zeros(p, p)?;
+    for i in 0..p {
+        for j in 0..p {
+            let out = !(cell(&m.ridge, i) < INFINITY) || !(cell(&m.ridge, j) < INFINITY);
+            let own = if i == j { if out { 1.0 } else { cell(&m.ridge, i) } } else { 0.0 };
+            let k = i *% p +% j;
+            let v = if out { own } else { cell(&m.gram, k) + own };
+            set(&mut h.data, k, v);
+        }
+    }
+    match ml_cholesky::factor(&h) {
+        Ok(l) => {
+            let r = transposed(&l)?;
+            stand_out(&r, m.used +% p)
+        }
+        Err(e) => match e {
+            Error::Domain => Ok(false),
+            _ => Err(e),
+        },
+    }
+}
+
+pub fn image(a: &[f64], v: &[f64], out: &mut [f64]) {
+    let p = v.len();
+    for i in 0..out.len() {
+        out[i] = dot_part(&a, i *% p, &v, 0, p);
+    }
+}
+
+/// `sum s_j g_j^2` over the columns in use.
+fn penalty_of(ridge: &[f64], g: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for j in 0..ridge.len() {
+        if ridge[j] < INFINITY {
+            let v = cell(&g, j);
+            s = s + ridge[j] * v * v;
+        }
+    }
+    s
+}
+
+/// `r = r - gram d - ridge d`, for the columns in use, and 0 for the others.
+fn remain(gram: &[f64], ridge: &[f64], d: &[f64], r: &mut [f64])
+    ensures r.len() == old(r).len()
+{
+    let p = ridge.len();
+    for j in 0..r.len() {
+        let s = cell(&ridge, j);
+        r[j] = if s < INFINITY {
+            r[j] - dot_part(&gram, j *% p, &d, 0, d.len()) - s * cell(&d, j)
+        } else {
+            0.0
+        };
+    }
+}
+
+/// The normal family: one linear system, solved twice so that its rounding is taken out.
+fn solve_plain(m: &mut Model) -> Result<bool, Error>
+    uses alloc
+{
+    let p = m.g.len();
+    let logs = invert(&m.gram, &m.ridge, &mut m.inverse)?;
+    match logs {
+        Some(v) => {
+            m.log_determinant = v;
+        }
+        None => {
+            return Ok(false);
+        }
+    }
+    m.solutions = m.solutions +% 1;
+    let mut d = filled(p, 0.0)?;
+    let mut step = filled(p, 0.0)?;
+    for _pass in 0..2usize {
+        let mut r = copied(&m.score)?;
+        remain(&m.gram, &m.ridge, &d, &mut r);
+        image(&m.inverse, &r, &mut step);
+        for j in 0..p {
+            let v = cell(&d, j) + cell(&step, j);
+            set(&mut d, j, v);
+        }
+    }
+    m.penalty = penalty_of(&m.ridge, &d);
+    // The sum of the squares at `d`, whose error is of the second order in that of `d`.
+    let mut squares = m.total - 2.0 * dot_part(&m.score, 0, &d, 0, p);
+    image(&m.gram, &d, &mut step);
+    squares = squares + dot_part(&step, 0, &d, 0, p);
+    m.deviance = if squares > 0.0 { squares } else { 0.0 };
+    let base = m.base + cell(&d, 0);
+    set(&mut d, 0, base);
+    m.g = d;
+    Ok(true)
+}
+
+/// The linear predictors at the numbers `g`.
+fn place(m: &mut Model, x: &Matrix, g: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let mut c = filled(m.layout.raws, 0.0)?;
+    outward_vector(&m.layout, &g, &mut c);
+    let _outside = linear_of(&m.layout, &x, &c, &mut m.linear)?;
+    for i in 0..m.linear.len() {
+        let v = cell(&m.linear, i) + cell(&m.response.offset, i);
+        set(&mut m.linear, i, v);
+    }
+    Ok(())
+}
+
+/// The dispersion that a sum of the deviance and the penalty stands for.
+fn dispersion(m: &Model) -> f64 {
+    if m.known || m.used <= m.free {
+        1.0
+    } else {
+        (m.deviance + m.penalty) / ((m.used - m.free) as% f64)
+    }
+}
+
+/// Fisher scoring from the numbers that the model has.
+fn iterate(m: &mut Model, x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let p = m.g.len();
+    for j in 0..p {
+        if !(cell(&m.ridge, j) < INFINITY) {
+            set(&mut m.g, j, 0.0);
+        }
+    }
+    let first = copied(&m.g)?;
+    place(&mut m, &x, &first)?;
+    m.deviance = deviance_at(&m.response, &m.linear);
+    if !(m.deviance < INFINITY) {
+        // The columns that were left out have moved a mean out of its range.
+        fill(&mut m.g, 0.0);
+        let base = m.base;
+        set(&mut m.g, 0, base);
+        let again = copied(&m.g)?;
+        place(&mut m, &x, &again)?;
+        m.deviance = deviance_at(&m.response, &m.linear);
+    }
+    m.penalty = penalty_of(&m.ridge, &m.g);
+    m.converged = false;
+    let mut step = filled(p, 0.0)?;
+    // For a noncanonical link Fisher scoring need only converge linearly.
+    // Require two consecutive small steps before using its final coefficients.
+    let usual = ml_model_curvature::is_usual(m.response.family, m.response.link);
+    let mut previous_small = false;
+    for _k in 0..m.limit {
+        sums(&mut m, &x, Which::Expected)?;
+        let logs = invert(&m.gram, &m.ridge, &mut m.inverse)?;
+        match logs {
+            Some(v) => {
+                m.log_determinant = v;
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+        m.solutions = m.solutions +% 1;
+        if m.converged {
+            return Ok(true);
+        }
+        let mut r = copied(&m.score)?;
+        for j in 0..p {
+            let s = cell(&m.ridge, j);
+            let v = if s < INFINITY { cell(&r, j) - s * cell(&m.g, j) } else { 0.0 };
+            set(&mut r, j, v);
+        }
+        image(&m.inverse, &r, &mut step);
+        let length = dot_part(&step, 0, &r, 0, p) / dispersion(&m);
+        // The sums are formed once more after the last step, so that they belong to the result.
+        let small = length <= m.tolerance * m.tolerance;
+        m.converged = small && (usual || previous_small);
+        previous_small = small;
+        let moved = walk(&mut m, &x, &step)?;
+        if !moved {
+            m.converged = length <= 1e-12;
+            return Ok(m.converged);
+        }
+    }
+    Ok(false)
+}
+
+/// Take a step, or the largest half, quarter, .. of it that does not raise the sum of the deviance
+/// and the penalty. False when none was found, and then nothing has changed.
+fn walk(m: &mut Model, x: &Matrix, step: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let old_g = copied(&m.g)?;
+    let before = m.deviance + m.penalty;
+    let mut t = 1.0;
+    for _half in 0..40usize {
+        let mut g = copied(&old_g)?;
+        for j in 0..g.len() {
+            let v = cell(&g, j) + t * cell(&step, j);
+            set(&mut g, j, v);
+        }
+        place(&mut m, &x, &g)?;
+        let d = deviance_at(&m.response, &m.linear);
+        let e = penalty_of(&m.ridge, &g);
+        if d + e <= before + 1e-13 * f64_abs(before) + 1e-300 {
+            m.g = g;
+            m.deviance = d;
+            m.penalty = e;
+            return Ok(true);
+        }
+        t = 0.5 * t;
+    }
+    place(&mut m, &x, &old_g)?;
+    Ok(false)
+}
+
+/// The score at the fit.
+fn score_of(m: &Model) -> f64 {
+    let mut logs = 0.0;
+    for j in 0..m.ridge.len() {
+        let s = m.ridge[j];
+        if s < INFINITY && !is_free(&m.layout, j) {
+            logs = logs + ln(s);
+        }
+    }
+    let v = m.deviance + m.penalty;
+    let fit = if m.known || m.used <= m.free { v } else { ((m.used - m.free) as% f64) * ln(v) };
+    fit + m.log_determinant - logs
+}
+
+pub fn assess(m: &mut Model, x: &Matrix, penalties: &[f64]) -> Result<f64, Error> {
+    for j in 0..m.ridge.len() {
+        let s = ridge_of(&m.layout, j, &penalties);
+        set(&mut m.ridge, j, s);
+    }
+    let found = if m.plain { solve_plain(&mut m)? } else { iterate(&mut m, &x)? };
+    m.found = found;
+    if !found {
+        return Ok(INFINITY);
+    }
+    let s = score_of(&m);
+    Ok(if s == s { s } else { INFINITY })
+}
+
+pub fn refine(m: &mut Model, x: &Matrix) -> Result<(), Error> {
+    let p = m.g.len();
+    let n = m.linear.len();
+    let mut step = filled(p, 0.0)?;
+    let mut none: Vec<f64> = vec_new();
+    for _pass in 0..2usize {
+        let g = copied(&m.g)?;
+        place(&mut m, &x, &g)?;
+        let mut ws = filled(n, 0.0)?;
+        let mut scores = filled(n, 0.0)?;
+        information(&m.response, &m.linear, Which::Expected, &mut ws, &mut scores);
+        fill(&mut ws, 0.0);
+        let mut raw = filled(m.layout.raws, 0.0)?;
+        gather(&m.layout, &x, &ws, &scores, &mut none, &mut raw)?;
+        let mut r = filled(p, 0.0)?;
+        inward_vector(&m.layout, &raw, &mut r);
+        for j in 0..p {
+            let s = cell(&m.ridge, j);
+            let v = if s < INFINITY { cell(&r, j) - s * cell(&g, j) } else { 0.0 };
+            set(&mut r, j, v);
+        }
+        image(&m.inverse, &r, &mut step);
+        for j in 0..p {
+            let v = cell(&m.g, j) + cell(&step, j);
+            set(&mut m.g, j, v);
+        }
+    }
+    let g = copied(&m.g)?;
+    place(&mut m, &x, &g)?;
+    m.deviance = deviance_at(&m.response, &m.linear);
+    m.penalty = penalty_of(&m.ridge, &m.g);
+    Ok(())
+}

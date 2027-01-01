@@ -1,0 +1,310 @@
+; Structural meaning of a qualified name. Each path component is
+; nonempty and matched against a string child of its actual parent.
+; Offsets are local to the word handed to external, starting at '@'.
+(def PeChar (-> BiI Prop)
+  (fn b BiI (And (BiNe b (BiS Pk45)) (BiNe b (BiS Pk57)))))
+(def PeText (-> ByteStream BiI BiI Prop)
+  (fn s ByteStream i BiI j BiI
+    (Pi k BiI (-> (BiLe i k) (BiLt k j) (PeChar (s k))))))
+(def PeScan (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI
+    (Pi R (-> BiI Prop) (-> (R i)
+      (Pi k BiI (-> (R k) (BiLt k z) (BiNe (s k) PxDot) (BiNe (s k) PxColon)
+                    (R (BiS k)))) (R j)))))
+(def PeSpan (-> ByteStream BiI BiI Prop)
+  (fn s ByteStream i BiI j BiI
+    (Pi p Prop (-> (Pi name MdName (-> (BnSlice s i j name) (PeText s i j) p)) p))))
+(thm PeRead
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BiNat i) (PeScan s z i j) (PeSpan s i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI nat (BiNat i) scan (PeScan s z i j)
+    (scan (PeSpan s i)
+      (fn p Prop give (Pi name MdName (-> (BnSlice s i i name) (PeText s i i) p))
+        (give BnNil (BnStart s i)
+          (fn k BiI le (BiLe i k) lt (BiLt k i)
+            (BiStrict inj sep i nat (BiEarlier i k i le lt) (PeChar (s k))))))
+      (fn k BiI before (PeSpan s i k) bound (BiLt k z) dot (BiNe (s k) PxDot)
+          colon (BiNe (s k) PxColon) p Prop give (Pi name MdName
+            (-> (BnSlice s i (BiS k) name) (PeText s i (BiS k)) p))
+        (before p (fn n MdName slice (BnSlice s i k n) text (PeText s i k)
+          (give (BnPut n (s k)) (BnPush s i k n slice)
+            (fn a BiI le (BiLe i a) lt (BiLt a (BiS k))
+              (MtSplit a k (BiDown inj a k lt) (PeChar (s a))
+                (fn eq (BiEq a k)
+                  (BiSym a k eq (fn x BiI (PeChar (s x)))
+                    (pair (BiNe (s k) (BiS Pk45)) (BiNe (s k) (BiS Pk57)) dot colon)))
+                (text a le))))))))))
+
+; The executable walks forward. The independent relation below
+; lists a nonempty sequence of exact name components, separated by dots.
+(type PeNodes (-> BiI MsWord BiI MsWord Prop))
+(def PeWalk (-> PhTable ByteStream BiI PeNodes)
+  (fn table PhTable s ByteStream z BiI i BiI parent MsWord at BiI id MsWord
+    (Pi R PeNodes
+      (-> (Pi a BiI b BiI p MsWord v MsWord
+            (-> (PeScan s z a b) (PhLookup table p s a b v)
+                (Or (BiEq b z) (And (BiLt b z) (BiEq (s b) PxColon))) (R a p b v)))
+          (Pi a BiI b BiI p MsWord v MsWord c BiI w MsWord
+            (-> (PeScan s z a b) (PhLookup table p s a b v) (BiLt b z) (BiEq (s b) PxDot)
+                (R (BiS b) v c w) (R a p c w)))
+          (R i parent at id)))))
+(def PeEnd (-> ByteStream BiI BiI Prop)
+  (fn s ByteStream z BiI at BiI
+    (Or (BiEq at z) (And (BiLt at z) (BiEq (s at) (BiS Pk57))))))
+(def PeStep (-> PhTable ByteStream BiI MsWord BiI MsWord Prop)
+  (fn table PhTable s ByteStream a BiI p MsWord b BiI v MsWord
+    (Pi g Prop (-> (Pi n MdName
+      (-> (BiLt a b) (BnSlice s a b n) (PeText s a b) (PhPart table p n v) g)) g))))
+(def PePath (-> PhTable ByteStream PeNodes)
+  (fn table PhTable s ByteStream i BiI parent MsWord at BiI id MsWord
+    (Pi R PeNodes
+      (-> (Pi a BiI p MsWord b BiI v MsWord (-> (PeStep table s a p b v) (R a p b v)))
+          (Pi a BiI p MsWord b BiI v MsWord c BiI w MsWord
+            (-> (PeStep table s a p b v) (BiEq (s b) (BiS Pk45))
+                (R (BiS b) v c w) (R a p c w)))
+          (R i parent at id)))))
+(thm PeFind
+  (-> BiInj BiSep (Pi table PhTable s ByteStream z BiI a BiI p MsWord b BiI v MsWord
+    (-> (BiNat a) (PeScan s z a b) (PhLookup table p s a b v) (PeStep table s a p b v))))
+  (fn inj BiInj sep BiSep table PhTable s ByteStream z BiI a BiI p MsWord b BiI v MsWord
+      nat (BiNat a) scan (PeScan s z a b) hit (PhLookup table p s a b v)
+      g Prop give (Pi n MdName (-> (BiLt a b) (BnSlice s a b n) (PeText s a b) (PhPart table p n v) g))
+    (PeRead inj sep s z a b nat scan g (fn n MdName slice (BnSlice s a b n) text (PeText s a b)
+      (PhSound inj sep table p s a b n v nat slice hit g
+        (fn lt (BiLt a b) found (PhPart table p n v) (give n lt slice text found)))))))
+(thm PeLonger
+  (Pi table PhTable s ByteStream a BiI p MsWord b BiI v MsWord
+    (-> (PeStep table s a p b v) (BiLt a b)))
+  (fn table PhTable s ByteStream a BiI p MsWord b BiI v MsWord step (PeStep table s a p b v)
+    (step (BiLt a b) (fn n MdName lt (BiLt a b) slice (BnSlice s a b n)
+      text (PeText s a b) found (PhPart table p n v) lt))))
+(def PeResult (-> PhTable ByteStream BiI PeNodes)
+  (fn table PhTable s ByteStream z BiI i BiI parent MsWord at BiI id MsWord
+    (-> (BiNat i) (And (BiLt i at) (And (PePath table s i parent at id) (PeEnd s z at))))))
+(thm PeWalkSound
+  (-> BiInj BiSep (Pi table PhTable s ByteStream z BiI i BiI parent MsWord at BiI id MsWord
+    (-> (PeWalk table s z i parent at id) (PeResult table s z i parent at id))))
+  (fn inj BiInj sep BiSep table PhTable s ByteStream z BiI i BiI parent MsWord at BiI id MsWord
+      walk (PeWalk table s z i parent at id)
+    (let path (PePath table s) (let stop (PeEnd s z) (let part (PeStep table s)
+    (let cons (fn R PeNodes (Pi a BiI p MsWord b BiI v MsWord c BiI w MsWord
+      (-> (part a p b v) (BiEq (s b) (BiS Pk45)) (R (BiS b) v c w) (R a p c w))))
+    (let one (fn R PeNodes (Pi a BiI p MsWord b BiI v MsWord (-> (part a p b v) (R a p b v))))
+      (walk (PeResult table s z)
+        (fn a BiI b BiI p MsWord v MsWord scan (PeScan s z a b) hit (PhLookup table p s a b v)
+            end (PeEnd s z b) nat (BiNat a)
+          (let found (PeFind inj sep table s z a p b v nat scan hit)
+            (pair (BiLt a b) (And (path a p b v) (stop b))
+              (PeLonger table s a p b v found)
+              (pair (path a p b v) (stop b)
+                (fn R PeNodes last (one R) more (cons R) (last a p b v found)) end))))
+        (fn a BiI b BiI p MsWord v MsWord c BiI w MsWord scan (PeScan s z a b)
+            hit (PhLookup table p s a b v) bound (BiLt b z) dot (BiEq (s b) (BiS Pk45))
+            ih (PeResult table s z (BiS b) v c w) nat (BiNat a)
+          (let found (PeFind inj sep table s z a p b v nat scan hit)
+          (let ab (PeLonger table s a p b v found)
+          (let next (BiNext BiZ b (BiTrans BiZ a b nat (BbWeak a b ab)))
+          (let tail (And (path (BiS b) v c w) (stop c))
+          (let G (And (BiLt a c) (And (path a p c w) (stop c)))
+            (ih next G (fn bc (BiLt (BiS b) c) rest tail
+              (pair (BiLt a c) (And (path a p c w) (stop c))
+                (BiTrans (BiS a) b c ab (BbWeak b c (BbWeak (BiS b) c bc)))
+                (pair (path a p c w) (stop c)
+                  (fn R PeNodes last (one R) more (cons R)
+                    (more a p b v c w found dot
+                      (left (path (BiS b) v c w) (stop c) rest R last more)))
+                  (right (path (BiS b) v c w) (stop c) rest)))))))))))))))))))
+
+; A graph reference is a four-field leaf. The last two words
+; address the level vector and specify its exact length.
+(def PeKey (-> RwKey RwAddr MsWord BiI BiI McKey)
+  (fn key RwKey word RwAddr id MsWord first BiI count BiI
+    (key (word Pk3) id (word first) (word count))))
+(def PeEmit (-> MsDecode RwMemory RwKey RwAddr MsWord BiI BiI MsState MsWord MsState Prop)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr id MsWord first BiI count BiI
+      s MsState z MsWord t MsState
+    (Pi P PnOut (-> (Pi addr RwAddr n BiI u MsState
+      (-> (PnReach d s) (McLive s McZero)
+          (BiNat n) (RwNoWrap addr n) (RwLayout s addr n) (RwLayout u addr (BiS n))
+          (RwView m (RwArchive key) s) (RwView m (RwArchive key) u)
+          (RwWrite m s u (addr n) (PxCst (word Pk3) id (word first) (word count))) (McDecode d u)
+          (P (addr n) u))) (P z t)))))
+(thm PeFields
+  (Pi k MsWord id MsWord first MsWord count MsWord f RwSlot
+    (McWordEq (PxCst k id first count f)
+      (f k id first count McZero McZero McZero McZero McZero McZero McZero)))
+  (fn k MsWord id MsWord first MsWord count MsWord f RwSlot
+    (RwId (f k id first count McZero McZero McZero McZero McZero McZero McZero))))
+(thm PeAllocate
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr id MsWord first BiI count BiI
+      s MsState z MsWord t MsState
+    (-> (PzInert (PeKey key word id first count))
+        (PeEmit d m key word id first count s z t)
+        (PaDone d s z t (PzExact (PeKey key word id first count))))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr id MsWord first BiI count BiI
+      s MsState z MsWord t MsState inert (PzInert (PeKey key word id first count))
+      run (PeEmit d m key word id first count s z t)
+    (let term (PeKey key word id first count) (let row (PxCst (word Pk3) id (word first) (word count))
+    (let result (fn a MsWord u MsState (PaDone d s a u (PzExact term)))
+      (run result
+        (fn addr RwAddr n BiI u MsState reach (PnReach d s) reserved (McLive s McZero)
+            size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+            end (RwLayout u addr (BiS n)) pre (RwView m (RwArchive key) s)
+            post (RwView m (RwArchive key) u)
+            write (RwWrite m s u (addr n) row) read (McDecode d u)
+          (let a (addr n)
+          (let grow (RwLength inj sep s u addr n size safe start end)
+          (let fresh (RwNew m (RwArchive key) s u a row grow pre post write
+                         (PzOld term s inert reserved))
+            (grow (result a u)
+              (fn keep (Pi j MsWord (-> (McLive s j) (McLive u j))) unused (Not (McLive s a))
+                  live (McLive u a) range (Pi j MsWord (-> (McLive u j) (Or (McLive s j) (McWordEq a j))))
+                (PzReturn d s a u term reach
+                  (McOld s u (McAllocate s u a fresh)) read
+                  (pair (McLive u a) (RwEqual (McRow u a) term) live
+                    (RwKeyStore m (RwArchive key) u a row post live
+                      (RwWritten m s u a row write))) inert)))))))))))))
+
+; The parent reached by the path must name a declaration. The arity
+; is read from that declaration and compared with this vector's length.
+(type PeCounts (-> MsWord BiI Prop))
+(def PeGuard (-> PhTable PeCounts MsWord BiI Prop)
+  (fn table PhTable arity PeCounts id MsWord count BiI
+    (Pi p Prop (-> (Pi old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream n BiI
+      (-> (table id old start size decl num link pool) (PxDecl decl)
+          (arity decl n) (PxCount n count) p)) p))))
+(def PeDeclared (-> PhTable PeCounts MsWord BiI Prop)
+  (fn table PhTable arity PeCounts id MsWord count BiI
+    (Pi p Prop (-> (Pi old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+      (-> (table id old start size decl num link pool) (Not (McWordEq decl McZero))
+          (arity decl count) p)) p))))
+(thm PeArity
+  (Pi table PhTable arity PeCounts id MsWord count BiI
+    (-> (PeGuard table arity id count) (PeDeclared table arity id count)))
+  (fn table PhTable arity PeCounts id MsWord count BiI run (PeGuard table arity id count)
+      p Prop give (Pi old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+        (-> (table id old start size decl num link pool) (Not (McWordEq decl McZero))
+            (arity decl count) p))
+    (run p (fn old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream n BiI
+        row (table id old start size decl num link pool) live (Not (McWordEq decl McZero))
+        read (arity decl n) same (BiEq n count)
+      (give old start size decl num link pool row live (same (arity decl) read))))))
+
+; The byte range here is the word passed to external. Splitting and
+; graph lookup use the same stream, with byte zero at the initial '@'.
+(def PeReadback (-> PhTable PeCounts RwAddr RwAddr RwKey RwAddr PkGlobals)
+  (fn table PhTable arity PeCounts sorts RwAddr levels RwAddr key RwKey word RwAddr
+      n MdName x KT
+    (Pi p Prop (-> (Pi s ByteStream z BiI at BiI id MsWord first BiI count BiI
+      (-> (BnSlice s BiZ z n) (BiEq (s BiZ) Pk64)
+          (PePath table s (BiS BiZ) McZero at id) (BiLt (BiS BiZ) at) (PeEnd s z at)
+          (PeDeclared table arity id count)
+          (BiNat first) (PuArgs s at z sorts levels first count)
+          (McSame x (PzBuild (PeKey key word id first count))) p)) p))))
+(def PeExternal (-> MsDecode RwMemory RwKey RwAddr PhTable PeCounts RwAddr RwAddr PaRead)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr table PhTable arity PeCounts sorts RwAddr levels RwAddr
+      L PaCtx n MdName u MsState a MsWord v MsState
+    (Pi p Prop (-> (Pi s ByteStream z BiI at BiI id MsWord first BiI count BiI
+      (-> (BnSlice s BiZ z n) (BiEq (s BiZ) Pk64)
+          (PeWalk table s z PxOffset PxRoot at id)
+          (BiNat first) (PuLoop s at z sorts levels first count)
+          (PeGuard table arity id count)
+          (PeEmit d m key word id first count u a v) p)) p))))
+(def PeLayout (-> RwKey RwAddr Prop)
+  (fn key RwKey word RwAddr (Pi id MsWord first BiI count BiI
+    (PzInert (PeKey key word id first count)))))
+(thm PeOk
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey word RwAddr
+      table PhTable arity PeCounts sorts RwAddr levels RwAddr
+    (-> (PeLayout key word)
+      (PaLeafOk d (PeExternal d m key word table arity sorts levels)
+        (PkUnbound (PeReadback table arity sorts levels key word))))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey word RwAddr
+      table PhTable arity PeCounts sorts RwAddr levels RwAddr layout (PeLayout key word)
+      L PaCtx n MdName u MsState a MsWord v MsState
+      run (PeExternal d m key word table arity sorts levels L n u a v)
+    (let A (PeReadback table arity sorts levels key word n)
+    (let G (PaDone d u a v A)
+      (run G (fn s ByteStream z BiI at BiI id MsWord first BiI count BiI
+          slice (BnSlice s BiZ z n) prefix (BiEq (s BiZ) Pk64)
+          walk (PeWalk table s z (BiS BiZ) McZero at id)
+          start (BiNat first) loop (PuLoop s at z sorts levels first count)
+          guard (PeGuard table arity id count) emit (PeEmit d m key word id first count u a v)
+        (let path (PePath table s (BiS BiZ) McZero at id) (let stop (PeEnd s z at)
+        (let one (BiNext BiZ BiZ (BiSelf BiZ)) (let k (PeKey key word id first count)
+          (PeWalkSound inj sep table s z (BiS BiZ) McZero at id walk one G
+            (fn lt (BiLt (BiS BiZ) at) both (And path stop)
+              (let end (right path stop both)
+              (let nat (BiTrans BiZ (BiS BiZ) at one (BbWeak (BiS BiZ) at lt))
+              (let args (PuSound inj sep s at z sorts levels first count nat start end loop)
+                (PaMap d u a v (PzExact k) A
+                  (PeAllocate inj sep d m key word id first count u a v (layout id first count) emit)
+                  (fn x KT match (PzExact k x) g Prop
+                      give (Pi text ByteStream limit BiI i BiI keyId MsWord offset BiI len BiI
+                        (-> (BnSlice text BiZ limit n) (BiEq (text BiZ) Pk64)
+                            (PePath table text (BiS BiZ) McZero i keyId) (BiLt (BiS BiZ) i)
+                            (PeEnd text limit i) (PeDeclared table arity keyId len)
+                            (BiNat offset) (PuArgs text i limit sorts levels offset len)
+                            (McSame x (PzBuild (PeKey key word keyId offset len))) g))
+                    (give s z at id first count slice prefix (left path stop both) lt end
+                      (PeArity table arity id count guard) start args match))))))))))))))))))
+
+; Specialize the archive theorem, with external syntax, numeric pool
+; references, bound variables and fixed atoms sharing one graph reader.
+(def PeReader (-> MsDecode RwMemory RwKey RwAddr MdNames RwAddr ByteStream PhTable PeCounts RwAddr PjReader)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream
+      table PhTable arity PeCounts levels RwAddr
+    (PwGraph d m key word N sorts pool (PeExternal d m key word table arity sorts levels))))
+(def PeGrammar (-> RwKey RwAddr MdNames RwAddr PhTable PeCounts RwAddr PaLeaf)
+  (fn key RwKey word RwAddr N MdNames sorts RwAddr table PhTable arity PeCounts levels RwAddr
+    (PkJointLeaf (PeReadback table arity sorts levels key word)
+                 PdNumber (PzGlobals N (PzGlobalMap key word)))))
+(thm PeArchive
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+        ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+        d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+        sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+        s ByteStream len BiI l BiI r BiI encode (-> MdName MsWord)
+        imported KsTable E MjNames T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                      (MaBase h prim rows blocks) n imported)
+          (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+          (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+          (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+          (PzDictionary key word sorts PkJointFixed PkSortCodes)
+          (PeLayout key word) (PvPoolCode key word pool)
+          (PjSuffix s len l r (PeReader d m key word N sorts pool table arity levels)
+                    encode imported E (PzGlobalMap key word) T Q)
+          (And (KtResult tag value ty (MaBase h prim rows blocks) n (PzGlobalMap key word) T Q)
+               (PjrClosed h (MaBase h prim rows blocks) E (PzGlobalMap key word) T Q
+                 (PjLocated s (BiS r) len
+                   (PeGrammar key word N sorts table arity levels) encode))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+      d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+      s ByteStream len BiI l BiI r BiI encode (-> MdName MsWord)
+      imported KsTable E MjNames T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                           (MaBase h prim rows blocks) n imported)
+      pi (PnCode key (word MaFour) KPi) lam (PnCode key (word MaFive) KLam)
+      local (PnCode key (word PnLet) KLet) app (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PeLayout key word) codes (PvPoolCode key word pool)
+    (PwArchive th inf choice inj sep keys h prim rows init boundary zero nine ordinary special
+      blocks tag value ty n d m key word N sorts pool
+      (PeExternal d m key word table arity sorts levels)
+      (PeReadback table arity sorts levels key word) s len l r encode imported E T Q
+      rank big primitive plain extra accepted pi lam local app indices inert dictionary
+      (PeOk inj sep d m key word table arity sorts levels path) codes)))

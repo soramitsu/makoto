@@ -1,0 +1,852 @@
+// Search for graphs without forbidden 5-sets from colourings that repeat
+// along the vertex numbers. Moving both ends of an edge up by p keeps its
+// colour while the edge stays inside the graph. No vertex wraps around, so
+// this keeps what is left of any larger rotation after deleting vertices.
+// The published graphs are used only to name results after the search.
+
+// The class of edge uv, u < v. With mirror 1 the map v -> n-1-v joins
+// classes too.
+fn class(n: usize, p: usize, mirror: usize, u: usize, v: usize) -> usize {
+    let one = 64*(u%p)+v-u/p*p;
+    if mirror == 0 { return one; }
+    let x = n-1-v;
+    let two = 64*(x%p)+n-1-u-x/p*p;
+    if one < two { one } else { two }
+}
+
+// Edge classes, and the edge classes used by each class of 5-sets.
+// ids[start[j]..start[j+1]] are the distinct ones in 5-set class j, which
+// has weight[j] members. users[first[i]..first[i+1]] lists the 5-set
+// classes that use edge class i.
+pub struct Frame {
+    n: usize, pub edges: usize, pub sets: usize, owner: Vec<usize>, ids: Vec<usize>, start: Vec<usize>,
+    weight: Vec<usize>, users: Vec<usize>, first: Vec<usize>
+}
+
+// The distinct edge classes used by one 5-set.
+fn enter(own: &[usize], a: usize, b: usize, c: usize, d: usize, e: usize, ids: &mut Vec<usize>) uses alloc {
+    let ten = [own[64*a+b],own[64*a+c],own[64*a+d],own[64*a+e],own[64*b+c],
+               own[64*b+d],own[64*b+e],own[64*c+d],own[64*c+e],own[64*d+e]];
+    for i in 0usize..10 {
+        let mut again = false;
+        for j in 0usize..i { if ten[j] == ten[i] { again = true; } }
+        if !again { vec_push(&mut ids,ten[i]-1); }
+    }
+}
+
+
+fn copy(x: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out,x.len());
+    for i in 0usize..x.len() { vec_push(&mut out,x[i]); }
+    out
+}
+
+// The members of a 5-set class are the shifts of its first set. Reversing
+// a set gives the same edge classes if p is 1 or mirror is 1, so one entry
+// then stands for both. The weights must account for every 5-set.
+pub fn frame(n: usize, p: usize, mirror: usize) -> Frame uses alloc {
+    assert p > 0 && p <= n && n <= 63 && mirror < 2;
+    let mut own = [0usize;4096];
+    let mut name = [0usize;4096];
+    let mut m = 0usize;
+    for u in 0usize..n {
+        for v in (u+1)..n {
+            let c = class(n,p,mirror,u,v);
+            if name[c] == 0 { m += 1; name[c] = m; }
+            own[64*u+v] = name[c];
+            own[64*v+u] = name[c];
+        }
+    }
+    assert m <= 1024;
+    let mut ids: Vec<usize> = vec_new();
+    let mut start: Vec<usize> = vec_new();
+    let mut weight: Vec<usize> = vec_new();
+    let room = (direct::choose5(n)-direct::choose5(n-p)) as usize;
+    assert vec_try_reserve(&mut ids,10*room) && vec_try_reserve(&mut start,room+1) && vec_try_reserve(&mut weight,room);
+    vec_push(&mut start,0usize);
+    let mut whole = 0u64;
+    for a in 0usize..p {
+        for b in (a+1)..n {
+            for c in (b+1)..n {
+                for d in (c+1)..n {
+                    for e in (d+1)..n {
+                        let x = n-1-e;
+                        let mut members = x/p+1;
+                        if p == 1 || mirror == 1 {
+                            let top = n-1-x/p*p;
+                            let mask = (1u64 << (a as u32)) | (1u64 << (b as u32)) | (1u64 << (c as u32)) | (1u64 << (d as u32)) | (1u64 << (e as u32));
+                            let back = (1u64 << ((top-a) as u32)) | (1u64 << ((top-b) as u32)) | (1u64 << ((top-c) as u32)) | (1u64 << ((top-d) as u32)) | (1u64 << ((top-e) as u32));
+                            if back < mask { continue; }
+                            if back != mask { members = 2*members; }
+                        }
+                        enter(&own,a,b,c,d,e,&mut ids);
+                        vec_push(&mut start,ids.len());
+                        vec_push(&mut weight,members);
+                        whole += members as u64;
+                    }
+                }
+            }
+        }
+    }
+    assert whole == direct::choose5(n);
+    let mut uses_of = [0usize;1024];
+    let mut fill = [0usize;1024];
+    let mut users: Vec<usize> = vec_new();
+    let mut first: Vec<usize> = vec_new();
+    for i in 0usize..ids.len() { uses_of[ids[i]] += 1; }
+    assert vec_try_reserve(&mut first,m+1) && vec_try_reserve(&mut users,ids.len());
+    vec_push(&mut first,0usize);
+    for i in 0usize..m {
+        let next = first[i]+uses_of[i];
+        fill[i] = first[i];
+        vec_push(&mut first,next);
+    }
+    for i in 0usize..ids.len() { vec_push(&mut users,0usize); }
+    for j in 0usize..weight.len() {
+        for q in start[j]..start[j+1] {
+            users[fill[ids[q]]] = j;
+            fill[ids[q]] += 1;
+        }
+    }
+    let sets = weight.len();
+    let owner = copy(&own);
+    Frame { n: n, edges: m, sets: sets, owner: owner, ids: ids, start: start, weight: weight, users: users, first: first }
+}
+
+// Add sign times the part that 5-set class j has in every gain. gain[i] is
+// the change in the count if edge class i is recoloured. r of the edge
+// classes in j are red.
+fn share(f: &Frame, colours: &[u64], gain: &mut [i64], j: usize, r: usize, sign: i64) {
+    let a = f.start[j];
+    let z = f.start[j+1]-a;
+    if r > 1 && r+1 < z { return; }
+    let w = sign*(f.weight[j] as i64);
+    for p in a..a+z {
+        let i = f.ids[p];
+        if colours[i] == 1 {
+            if r == 1 { gain[i] += w; }
+            if r == z { gain[i] -= w; }
+        } else {
+            if r+1 == z { gain[i] += w; }
+            if r == 0 { gain[i] -= w; }
+        }
+    }
+}
+
+// Count every 5-set class once. Return the number of forbidden 5-sets.
+fn begin(f: &Frame, here: &[u64], red: &mut Vec<u8>, gain: &mut [i64]) -> i64 uses alloc {
+    let mut now = 0i64;
+    assert vec_try_reserve(&mut red,f.sets);
+    for i in 0usize..gain.len() { gain[i] = 0; }
+    for j in 0usize..f.sets {
+        let mut r = 0usize;
+        for p in f.start[j]..f.start[j+1] { r += here[f.ids[p]] as usize; }
+        vec_push(&mut red,r as u8);
+        if r == 0 || r == f.start[j+1]-f.start[j] { now += f.weight[j] as i64; }
+        share(&f,&here,&mut gain,j,r,1);
+    }
+    now
+}
+
+fn switch(f: &Frame, here: &mut [u64], red: &mut [u8], gain: &mut [i64], at: usize) {
+    let was = here[at];
+    for q in f.first[at]..f.first[at+1] {
+        let j = f.users[q];
+        let r = red[j] as usize;
+        let next = if was == 1 { r-1 } else { r+1 };
+        here[at] = was;
+        share(&f,&here,&mut gain,j,r,-1);
+        here[at] = 1-was;
+        share(&f,&here,&mut gain,j,next,1);
+        red[j] = next as u8;
+    }
+    here[at] = 1-was;
+}
+
+// Tabu search on whole edge classes. colours leaves as the best found.
+pub fn settle(f: &Frame, colours: &mut [u64], steps: usize, rng: &mut [u64]) -> u64 uses alloc {
+    let m = f.edges;
+    let mut gain = [0i64;1024];
+    let mut held = [0usize;1024];
+    let mut here = [0u64;1024];
+    let mut red: Vec<u8> = vec_new();
+    for i in 0usize..m { here[i] = colours[i]; }
+    let mut now = begin(&f,&here,&mut red,&mut gain);
+    let mut best = now;
+    let short = if m < 48 { 2+m/8 } else { 8usize };
+    let extra = if m < 48 { 2+m/4 } else { 16usize };
+    for step in 1usize..(steps+1) {
+        if best == 0 { break; }
+        let mut chosen = false;
+        let mut top = 0i64;
+        let mut ties = 0u64;
+        let mut at = 0usize;
+        for i in 0usize..m {
+            let d = gain[i];
+            if chosen && d > top { continue; }
+            if held[i] >= step && now+d >= best { continue; }
+            if !chosen || d < top { chosen = true; top = d; ties = 0; }
+            ties += 1;
+            if history::word(&mut rng)%ties == 0 { at = i; }
+        }
+        if !chosen { continue; }
+        switch(&f,&mut here,&mut red,&mut gain,at);
+        now += top;
+        assert now >= 0;
+        held[at] = step+short+((history::word(&mut rng)%(extra as u64)) as usize);
+        if now < best {
+            best = now;
+            for i in 0usize..m { colours[i] = here[i]; }
+        }
+    }
+    best as u64
+}
+
+pub fn draw(f: &Frame, colours: &[u64], adj: &mut [u64]) {
+    for i in 0usize..adj.len() { adj[i] = 0; }
+    for u in 0usize..f.n {
+        for v in 0usize..f.n {
+            if u != v && colours[f.owner[64*u+v]-1] == 1 { adj[u] = adj[u] | (1u64 << (v as u32)); }
+        }
+    }
+}
+
+// Edges of one colour inside a vertex set.
+fn within(rows: &[u64], base: usize, inside: u64) -> u64 {
+    let mut sum = 0u64;
+    let mut left = inside;
+    while left != 0 {
+        let bit = attach::low(left);
+        left = left^bit;
+        sum += flip::ones(left & rows[base+flip::ones(bit-1) as usize]);
+    }
+    sum
+}
+
+fn note(near: &mut [i64], base: usize, a: usize, b: usize, sign: i64) {
+    if a < b { near[64*(base+a)+b] += sign; } else { near[64*(base+b)+a] += sign; }
+}
+
+// near[64*(base+u)+v] for u < v is the number of 5-sets through uv whose
+// other nine edges have the colour of base. Edge xy gains that colour if
+// sign is 1 and loses it if sign is -1. Update every other edge.
+fn adjust(rows: &[u64], base: usize, near: &mut [i64], x: usize, y: usize, sign: i64) {
+    let both = rows[base+x] & rows[base+y];
+    let mut p = both;
+    while p != 0 {
+        let bit = attach::low(p);
+        p = p^bit;
+        let a = flip::ones(bit-1) as usize;
+        let mine = both & rows[base+a];
+        let mut q = p;
+        while q != 0 {
+            let other = attach::low(q);
+            q = q^other;
+            let b = flip::ones(other-1) as usize;
+            near[64*(base+a)+b] += sign*(flip::ones(mine & rows[base+b]) as i64);
+        }
+    }
+    let ends = (1u64 << (x as u32)) | (1u64 << (y as u32));
+    p = (rows[base+x] | rows[base+y]) & (u64::MAX^ends);
+    while p != 0 {
+        let bit = attach::low(p);
+        p = p^bit;
+        let a = flip::ones(bit-1) as usize;
+        let sum = sign*(within(&rows,base,both & rows[base+a]) as i64);
+        if sum == 0 { continue; }
+        if rows[base+y] & bit != 0 { note(&mut near,base,x,a,sum); }
+        if rows[base+x] & bit != 0 { note(&mut near,base,y,a,sum); }
+    }
+}
+
+fn recolour(rows: &mut [u64], near: &mut [i64], u: usize, v: usize) {
+    let red = (rows[u] >> (v as u32)) & 1 != 0;
+    let from = if red { 0usize } else { 64usize };
+    adjust(&rows,from,&mut near,u,v,-1);
+    flip::flip(&mut rows,u,v);
+    adjust(&rows,64-from,&mut near,u,v,1);
+}
+
+fn prepare(n: usize, adj: &[u64], rows: &mut [u64], near: &mut [i64]) {
+    flip::load(n,&adj,&mut rows);
+    for u in 0usize..n {
+        for v in (u+1)..n {
+            near[64*u+v] = flip::triangles(&rows,0,rows[u] & rows[v]) as i64;
+            near[4096+64*u+v] = flip::triangles(&rows,64,rows[64+u] & rows[64+v]) as i64;
+        }
+    }
+}
+
+fn change(rows: &[u64], near: &[i64], u: usize, v: usize) -> i64 {
+    let at = 64*u+v;
+    if (rows[u] >> (v as u32)) & 1 != 0 { near[4096+at]-near[at] } else { near[at]-near[4096+at] }
+}
+
+// The search of flip::tabu with stored counts. It takes the same steps.
+pub fn tabu(n: usize, adj: &mut [u64], count: u64, steps: usize, rng: &mut [u64]) -> u64 {
+    let mut rows = [0u64;128];
+    let mut near = [0i64;8192];
+    let mut held = [0usize;4096];
+    prepare(n,&adj,&mut rows,&mut near);
+    let mut now = count as i64;
+    let mut best = now;
+    for step in 1usize..(steps+1) {
+        if best == 0 { break; }
+        let mut chosen = false;
+        let mut top = 0i64;
+        let mut ties = 0u64;
+        let mut a = 0usize;
+        let mut b = 0usize;
+        for u in 0usize..n {
+            for v in (u+1)..n {
+                let d = change(&rows,&near,u,v);
+                if chosen && d > top { continue; }
+                if held[64*u+v] >= step && now+d >= best { continue; }
+                if !chosen || d < top { chosen = true; top = d; ties = 0; }
+                ties += 1;
+                if history::word(&mut rng)%ties == 0 { a = u; b = v; }
+            }
+        }
+        if !chosen { continue; }
+        recolour(&mut rows,&mut near,a,b);
+        now += top;
+        assert now >= 0;
+        held[64*a+b] = step+8+((history::word(&mut rng)%16) as usize);
+        if now < best {
+            best = now;
+            for i in 0usize..n { adj[i] = rows[i]; }
+        }
+    }
+    best as u64
+}
+
+
+fn comma(x: u64) uses io { print_str(","); print_uint(x); }
+
+const INNER: usize = 300;
+const OUTER: usize = 1500;
+
+// Runs from random colourings, repeating with shift p or, if p is zero,
+// without any symmetry. The step counts are the same. Keep one graph of
+// each class in s and its claimed count in level. arm recounts the end.
+fn starts(n: usize, p: usize, mirror: usize, runs: usize, seed: u64, s: &mut diverse::Store, level: &mut Vec<u64>) -> usize uses alloc {
+    let mut adj = [0u64;64];
+    let f = frame(n,if p == 0 { 1usize } else { p },mirror);
+    for r in 0usize..runs {
+        let mut rng = [seed+(r as u64)];
+        let mut least = 0u64;
+        if p == 0 {
+            diverse::random(n,&mut rng,&mut adj);
+            let first = circulant::known(direct::total(n,&adj));
+            least = tabu(n,&mut adj,first,INNER,&mut rng);
+        } else {
+            let mut colours = [0u64;1024];
+            for i in 0usize..f.edges { colours[i] = history::word(&mut rng) >> 63; }
+            least = settle(&f,&mut colours,INNER,&mut rng);
+            draw(&f,&colours,&mut adj);
+        }
+        let q = diverse::keep(&mut s,&adj,r);
+        if !q.fresh { continue; }
+        assert vec_try_reserve(&mut level,1);
+        vec_push(&mut level,least);
+    }
+    if p == 0 { n*(n-1)/2 } else { f.edges }
+}
+
+// Release every start without the symmetry. Graphs on 42 vertices with
+// count 0 and graphs on 43 vertices with count at most 2 go to ends.
+fn arm(n: usize, p: usize, mirror: usize, runs: usize, seed: u64, ends: &mut diverse::Store, times: &mut Vec<u64>, counts: &mut Vec<u64>) uses io, alloc {
+    let goal = if n == 42 { 0u64 } else { 2u64 };
+    let mut s = diverse::store(n);
+    let mut level: Vec<u64> = vec_new();
+    let edges = starts(n,p,mirror,runs,seed,&mut s,&mut level);
+    let mut least = u64::MAX;
+    let mut low = u64::MAX;
+    let mut sum = 0u64;
+    let mut tally = [0u64;6];
+    let mut group = [0u64;3];
+    let mut adj = [0u64;64];
+    for i in 0usize..level.len() {
+        for j in 0usize..64 { adj[j] = 0; }
+        for j in 0usize..n { adj[j] = s.rows[n*i+j]; }
+        let mut rng = [seed+50000+(i as u64)];
+        let last = tabu(n,&mut adj,level[i],OUTER,&mut rng);
+        assert direct::total(n,&adj) == Some(last);
+        if level[i] < least { least = level[i]; }
+        if last < low { low = last; }
+        sum += last;
+        let at = if last < 3 { last as usize } else if last < 10 { 3usize } else if last < 50 { 4usize } else { 5usize };
+        tally[at] += 1;
+        if last > goal { continue; }
+        let q = diverse::keep(&mut ends,&adj,100*p+mirror);
+        if q.fresh {
+            assert vec_try_reserve(&mut times,1) && vec_try_reserve(&mut counts,1);
+            vec_push(&mut times,0u64);
+            vec_push(&mut counts,last);
+        }
+        times[q.at] += 1;
+        if n > 42 { continue; }
+        let key = ends.keys[q.at];
+        if known::listed(key) { group[0] += 1; } else if other(key) < 48 { group[1] += 1; } else { group[2] += 1; }
+    }
+    print_uint(n as u64); comma(p as u64); comma(mirror as u64); comma(edges as u64); comma(runs as u64);
+    comma(level.len() as u64); comma(least); comma(low); comma(sum);
+    for i in 0usize..6 { comma(tally[i]); }
+    for i in 0usize..3 { if n == 42 { comma(group[i]); } else { print_str(","); } }
+    println();
+}
+
+// Keys of the 48 published graphs outside the 280 of known.mkt, component 1
+// of catalog/result.txt. They name results and never guide a search.
+fn key_of(i: usize) -> u64 {
+    let keys = [
+        2216816022711644662u64,
+        7225153419648616841,
+        11455762227372947374,
+        377315337141829553,
+        2186635879159574344,
+        36516315295816372,
+        3434740091122369239,
+        8272034516342195420,
+        10598580419875087080,
+        4814764865885265739,
+        3858154537240940665,
+        543101313274771234,
+        9199649377310701746,
+        6232096283013897406,
+        2355514712829551246,
+        6436880549820760412,
+        1751870875581356416,
+        4913671955900864238,
+        1554124108757527944,
+        4300246505761245745,
+        1848320114592492846,
+        1962472046988314740,
+        11724058133163760170,
+        5542387100589597022,
+        3507227919061435738,
+        448258677715056288,
+        15144664456350241584,
+        9956518283142697785,
+        14722829359806749932,
+        7318299143370390018,
+        8788598006502296553,
+        3612935432663188024,
+        5225363044586784394,
+        2363595709065060850,
+        2454283834276426310,
+        530582286355602930,
+        3105684006764563710,
+        8142125113372695764,
+        7132416019728811172,
+        3795336182365287892,
+        4251051180001255905,
+        2801819975137356108,
+        5040177178787272018,
+        10261271367421057692,
+        4322207621983434074,
+        6634544380219168540,
+        4654713677304967936,
+        4081105164828404492
+    ];
+    keys[i]
+}
+
+// The position of a key among them, or 48.
+pub fn other(key: u64) -> usize {
+    for i in 0usize..48 { if key_of(i) == key { return i; } }
+    48
+}
+
+// Follow single-vertex replacement from one graph until no new graph
+// appears or more than most are known.
+fn closure(n: usize, adj: &[u64], most: usize) -> diverse::Store uses alloc {
+    let mut s = diverse::store(n);
+    let q = diverse::keep(&mut s,&adj,0);
+    let mut i = q.at;
+    while i < s.keys.len() && s.keys.len() <= most {
+        diverse::expand(&mut s,i);
+        i += 1;
+    }
+    s
+}
+
+// Whether the keys in s are those of the 48 graphs, each of them once.
+fn matches(s: &diverse::Store) -> bool {
+    let mut seen = [false;49];
+    for i in 0usize..s.keys.len() {
+        let at = other(s.keys[i]);
+        if seen[at] { return false; }
+        seen[at] = true;
+    }
+    s.keys.len() == 48 && !seen[48]
+}
+
+// A graph on 43 vertices with fewer than two forbidden 5-sets. Count it by
+// direct enumeration and by listing the sets, and show its rows.
+fn witness(adj: &[u64], claimed: u64) uses io, alloc {
+    let sets = diverse::forbidden(43,&adj);
+    assert claimed < 2 && direct::total(43,&adj) == Some(claimed) && sets.len() as u64 == claimed;
+    print_str("# WITNESS vertices=43 forbidden="); print_uint(claimed);
+    diverse::show(43,&adj);
+}
+
+// Solve the one-vertex extension of a graph outside both groups exactly.
+fn extend(adj: &[u64], key: u64) uses io, alloc {
+    let mut next = [0u64;64];
+    assert direct::total(42,&adj) == Some(0u64);
+    let t = attach::solve(42,&adj);
+    let e = diverse::extensions(42,&adj);
+    let counts = attach::reference(42,&adj);
+    assert t.zero == e.zero && t.one == e.one && t.zero == counts[0] && t.one == counts[1];
+    print_str("# NEW vertices=42 key="); print_uint(key);
+    print_str(" add_zero="); print_uint(t.zero);
+    print_str(" add_one="); print_uint(t.one);
+    print_str(" add_two="); print_uint(e.two.len() as u64);
+    diverse::show(42,&adj);
+    if t.zero+t.one == 0 { return; }
+    diverse::grow(42,&adj,t.best,&mut next);
+    witness(&next,if t.zero > 0 { 0u64 } else { 1u64 });
+}
+
+// Compare every graph on 42 vertices exactly with the 280. Complete the
+// others by single-vertex replacement.
+fn compare(ends: &diverse::Store, times: &[u64]) uses io, alloc {
+    let mut base = fresh::collection();
+    let mut rest = diverse::store(42);
+    let mut adj = [0u64;64];
+    let mut inside = 0u64;
+    print_str("graph,first_shift,first_mirror,times,key,group"); println();
+    for i in 0usize..ends.keys.len() {
+        for j in 0usize..42 { adj[j] = ends.rows[42*i+j]; }
+        assert direct::total(42,&adj) == Some(0u64);
+        let q = diverse::keep(&mut base,&adj,0);
+        print_uint(i as u64); comma((ends.from[i]/100) as u64); comma((ends.from[i]%100) as u64);
+        comma(times[i]); comma(ends.keys[i]); print_str(",");
+        if !q.fresh {
+            assert q.at < 280 && known::listed(ends.keys[i]);
+            inside += 1;
+            print_str("280"); println();
+            continue;
+        }
+        let z = diverse::keep(&mut rest,&adj,i);
+        assert z.fresh;
+        if other(ends.keys[i]) < 48 { print_str("key of the 48"); } else { print_str("outside both"); }
+        println();
+    }
+    let mut done = [false;1024];
+    let mut parts = 0u64;
+    let mut named = 0u64;
+    let mut unknown = 0u64;
+    assert rest.keys.len() <= 1024;
+    for i in 0usize..rest.keys.len() {
+        if done[i] { continue; }
+        for j in 0usize..42 { adj[j] = rest.rows[42*i+j]; }
+        let mut s = closure(42,&adj,400);
+        let size = s.keys.len();
+        let good = matches(&s);
+        let mut members = 0u64;
+        for k in i..rest.keys.len() {
+            if done[k] { continue; }
+            let q = diverse::keep(&mut s,&rest.rows[42*k..42*k+42],0);
+            if q.at < size { done[k] = true; members += 1; }
+        }
+        parts += 1;
+        print_str("# component="); print_uint(parts);
+        print_str(" found_by_search="); print_uint(members);
+        print_str(" after_single_replacement="); print_uint(size as u64);
+        print_str(" equals_the_48_keys="); print_uint(if good { 1u64 } else { 0u64 }); println();
+        if good {
+            named += members;
+            print_str("# first of them");
+            diverse::show(42,&adj);
+            continue;
+        }
+        unknown += members;
+        for k in 0usize..size {
+            for j in 0usize..42 { adj[j] = s.rows[42*k+j]; }
+            extend(&adj,s.keys[k]);
+        }
+    }
+    print_str("# good_42="); print_uint(ends.keys.len() as u64);
+    print_str(" of_280="); print_uint(inside);
+    print_str(" of_48="); print_uint(named);
+    print_str(" outside="); print_uint(unknown); println();
+}
+
+// Name the graphs on 43 vertices with at most two forbidden 5-sets. The
+// second known one is the first with edge 7-30 recoloured.
+fn compare_43(ends: &diverse::Store, times: &[u64], counts: &[u64]) uses io, alloc {
+    let mut base = diverse::store(43);
+    let mut adj = [0u64;64];
+    pairs::recorded(&mut adj);
+    let one = diverse::keep(&mut base,&adj,0);
+    adj[7] = adj[7]^(1u64 << 30);
+    adj[30] = adj[30]^(1u64 << 7);
+    let two = diverse::keep(&mut base,&adj,0);
+    assert one.at == 0 && two.at == 1;
+    let mut fresh_ones = 0u64;
+    let mut low = 0u64;
+    print_str("graph_43,first_shift,first_mirror,times,key,forbidden,known_as"); println();
+    for i in 0usize..ends.keys.len() {
+        for j in 0usize..43 { adj[j] = ends.rows[43*i+j]; }
+        assert direct::total(43,&adj) == Some(counts[i]);
+        let q = diverse::keep(&mut base,&adj,0);
+        print_uint(i as u64); comma((ends.from[i]/100) as u64); comma((ends.from[i]%100) as u64);
+        comma(times[i]); comma(ends.keys[i]); comma(counts[i]); print_str(",");
+        if !q.fresh && q.at < 2 { print_uint((q.at+1) as u64); println(); continue; }
+        print_str("none"); println();
+        fresh_ones += 1;
+        if counts[i] < 2 { low += 1; witness(&adj,counts[i]); }
+        else { print_str("# NEW vertices=43 forbidden=2"); diverse::show(43,&adj); }
+    }
+    print_str("# at_most_two_43="); print_uint(ends.keys.len() as u64);
+    print_str(" new="); print_uint(fresh_ones);
+    print_str(" below_two="); print_uint(low); println();
+}
+
+// Settings were chosen on seeds below 100000 and, in one trial, on seeds
+// 1+1000003*r. Run 4 of arm 0, run 7 of arm 1 and run 13 of arm 3 repeat a
+// start of that trial. All other starts are new.
+pub fn run() uses io, alloc {
+    // order, shift, mirror, runs
+    let arms = [42usize,1,0,1500, 42,2,1,300, 42,2,0,100, 42,3,1,100, 42,0,0,2000, 43,1,0,500, 43,0,0,500];
+    let mut good = diverse::store(42);
+    let mut good_times: Vec<u64> = vec_new();
+    let mut good_counts: Vec<u64> = vec_new();
+    let mut near = diverse::store(43);
+    let mut near_times: Vec<u64> = vec_new();
+    let mut near_counts: Vec<u64> = vec_new();
+    print_str("order,shift,mirror,edge_classes,runs,starts,least_start,least_end,sum_end,");
+    print_str("end_0,end_1,end_2,end_3_9,end_10_49,end_50_up,key_of_280,key_of_48,other_key"); println();
+    for c in 0usize..7 {
+        let n = arms[4*c];
+        let seed = 1000000*((c+1) as u64);
+        if n == 42 { arm(n,arms[4*c+1],arms[4*c+2],arms[4*c+3],seed,&mut good,&mut good_times,&mut good_counts); }
+        else { arm(n,arms[4*c+1],arms[4*c+2],arms[4*c+3],seed,&mut near,&mut near_times,&mut near_counts); }
+    }
+    compare(&good,&good_times);
+    compare_43(&near,&near_times,&near_counts);
+}
+
+// Edge classes against the definition. Join edges that differ by one shift
+// or by the reversal until nothing changes, without the formula in class.
+#[test]
+fn classes_match_repeated_shifts() uses alloc {
+    let shapes = [9usize,1,0, 9,1,1, 10,2,0, 10,2,1, 11,3,1, 12,4,0, 13,5,1, 8,8,0];
+    for c in 0usize..8 {
+        let n = shapes[3*c];
+        let p = shapes[3*c+1];
+        let mirror = shapes[3*c+2];
+        let f = frame(n,p,mirror);
+        let mut label = [0usize;4096];
+        for u in 0usize..n { for v in (u+1)..n { label[64*u+v] = 64*u+v; } }
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for u in 0usize..n {
+                for v in (u+1)..n {
+                    for which in 0usize..2 {
+                        if which == 0 && v+p >= n || which == 1 && mirror == 0 { continue; }
+                        let at = if which == 0 { 64*(u+p)+v+p } else { 64*(n-1-v)+n-1-u };
+                        let low = if label[at] < label[64*u+v] { label[at] } else { label[64*u+v] };
+                        if label[at] != low || label[64*u+v] != low { moved = true; }
+                        label[at] = low;
+                        label[64*u+v] = low;
+                    }
+                }
+            }
+        }
+        let mut distinct = 0usize;
+        for x in 0usize..4096 {
+            if x/64 >= x%64 || x%64 >= n { continue; }
+            if label[x] == x { distinct += 1; }
+            for y in 0usize..x {
+                if y/64 >= y%64 || y%64 >= n { continue; }
+                assert (label[x] == label[y]) == (f.owner[x] == f.owner[y]);
+            }
+            assert f.owner[x] == f.owner[64*(x%64)+x/64] && f.owner[x] > 0;
+        }
+        assert distinct == f.edges;
+    }
+}
+
+// Every stored change must equal a direct recount, before and after moves.
+#[test]
+fn class_gains_match_direct_recounts() uses alloc {
+    let shapes = [14usize,1,0, 14,2,1, 13,2,0, 13,3,1, 12,5,0, 10,10,0, 11,4,1];
+    let mut rng = [21u64];
+    for c in 0usize..7 {
+        let n = shapes[3*c];
+        let f = frame(n,shapes[3*c+1],shapes[3*c+2]);
+        let mut here = [0u64;1024];
+        let mut gain = [0i64;1024];
+        let mut adj = [0u64;64];
+        let mut red: Vec<u8> = vec_new();
+        for i in 0usize..f.edges { here[i] = history::word(&mut rng) >> 63; }
+        if c == 3 { for i in 0usize..f.edges { here[i] = 1; } }
+        let mut now = begin(&f,&here,&mut red,&mut gain);
+        for step in 0usize..6 {
+            draw(&f,&here,&mut adj);
+            assert direct::total(n,&adj) == Some(now as u64);
+            for i in 0usize..f.edges {
+                here[i] = 1-here[i];
+                draw(&f,&here,&mut adj);
+                here[i] = 1-here[i];
+                let changed = circulant::known(direct::total(n,&adj)) as i64;
+                assert changed == now+gain[i];
+            }
+            let at = (history::word(&mut rng)%(f.edges as u64)) as usize;
+            now += gain[at];
+            switch(&f,&mut here,&mut red,&mut gain,at);
+        }
+    }
+}
+
+#[test]
+fn a_repeating_search_keeps_the_shift() uses alloc {
+    let f = frame(30,3,1);
+    let mut rng = [5u64];
+    let mut here = [0u64;1024];
+    let mut adj = [0u64;64];
+    for i in 0usize..f.edges { here[i] = history::word(&mut rng) >> 63; }
+    draw(&f,&here,&mut adj);
+    let first = circulant::known(direct::total(30,&adj));
+    let same = settle(&f,&mut here,0,&mut rng);
+    assert same == first;
+    let best = settle(&f,&mut here,60,&mut rng);
+    draw(&f,&here,&mut adj);
+    assert best < first && direct::total(30,&adj) == Some(best);
+    for u in 0usize..30 {
+        for v in 0usize..30 {
+            let bit = (adj[u] >> (v as u32)) & 1;
+            assert bit == (adj[29-u] >> ((29-v) as u32)) & 1;
+            if u < 27 && v < 27 { assert bit == (adj[u+3] >> ((v+3) as u32)) & 1; }
+        }
+    }
+}
+
+// The stored counts after many changes equal those of a fresh start.
+#[test]
+fn stored_counts_stay_exact() {
+    let mut rng = [31u64];
+    let mut adj = [0u64;64];
+    for r in 0usize..3 {
+        let n = 12+13*r;
+        diverse::random(n,&mut rng,&mut adj);
+        if r == 0 { for i in 0usize..n { adj[i] = 0; } }
+        let mut rows = [0u64;128];
+        let mut near = [0i64;8192];
+        prepare(n,&adj,&mut rows,&mut near);
+        for i in 0usize..60 {
+            let u = (history::word(&mut rng)%(n as u64)) as usize;
+            let v = (history::word(&mut rng)%(n as u64)) as usize;
+            if u >= v { continue; }
+            assert change(&rows,&near,u,v) == flip::delta(&rows,u,v);
+            recolour(&mut rows,&mut near,u,v);
+        }
+        let mut again = [0i64;8192];
+        let mut whole = [0u64;128];
+        prepare(n,&rows[0..64],&mut whole,&mut again);
+        for i in 0usize..128 { assert rows[i] == whole[i]; }
+        for i in 0usize..8192 { assert near[i] == again[i]; }
+    }
+}
+
+#[test]
+fn the_fast_search_repeats_the_plain_one() {
+    for r in 0u64..3 {
+        let mut rng = [r+50];
+        let mut a = [0u64;64];
+        let mut b = [0u64;64];
+        diverse::random(30,&mut rng,&mut a);
+        for i in 0usize..64 { b[i] = a[i]; }
+        let first = circulant::known(direct::total(30,&a));
+        let mut left = [r];
+        let mut right = [r];
+        let x = tabu(30,&mut a,first,60,&mut left);
+        let y = flip::tabu(30,&mut b,first,60,&mut right);
+        assert x == y && x < first && left[0] == right[0];
+        for i in 0usize..30 { assert a[i] == b[i]; }
+        assert direct::total(30,&a) == Some(x);
+    }
+}
+
+// The group is recognised only from all 48 keys, each once.
+#[test]
+fn the_key_group_must_be_complete() uses alloc {
+    let mut s = diverse::store(42);
+    assert !matches(&s) && other(0) == 48 && other(1484230359217121359) == 48;
+    let mut at = 0usize;
+    while at < 48 {
+        let key = key_of(47-at);
+        assert other(key) == 47-at && !known::listed(key) && !matches(&s);
+        assert vec_try_reserve(&mut s.keys,1);
+        vec_push(&mut s.keys,key);
+        at += 1;
+    }
+    assert matches(&s);
+    s.keys[7] = s.keys[8];
+    assert !matches(&s);
+    s.keys[7] = 5;
+    assert !matches(&s);
+    s.keys[7] = key_of(40);
+    assert matches(&s);
+    assert vec_try_reserve(&mut s.keys,1);
+    vec_push(&mut s.keys,1484230359217121359u64);
+    assert !matches(&s);
+}
+
+// A closure on a small order contains every single replacement of each of
+// its graphs, and a bound stops it early.
+#[test]
+fn a_closure_is_closed() uses alloc {
+    let mut adj = [0u64;64];
+    let mut less = [0u64;64];
+    let mut next = [0u64;64];
+    direct::from_mask(6,1,&mut adj);
+    let mut s = closure(6,&adj,5000);
+    let size = s.keys.len();
+    let part = closure(6,&adj,3);
+    assert size > 20 && part.keys.len() > 3 && part.keys.len() < size;
+    for i in 0usize..size {
+        for w in 0usize..6 {
+            for j in 0usize..64 { adj[j] = 0; }
+            for j in 0usize..6 { adj[j] = s.rows[6*i+j]; }
+            direct::without(6,&adj,w,&mut less);
+            for mask in 0u64..32 {
+                diverse::grow(5,&less,mask,&mut next);
+                if direct::total(6,&next) != Some(0u64) { continue; }
+                let q = diverse::keep(&mut s,&next,0);
+                assert !q.fresh;
+            }
+        }
+    }
+}
+
+// Positive control for the whole search. A few fixed seeds must reach a
+// published graph without being given one. Runs without symmetry do not.
+#[test]
+fn repeating_starts_reach_a_known_graph() uses alloc {
+    let mut adj = [0u64;64];
+    for p in 0usize..2 {
+        let mut s = diverse::store(42);
+        let mut level: Vec<u64> = vec_new();
+        let edges = starts(42,p,0,6,2000,&mut s,&mut level);
+        assert edges == if p == 1 { 41usize } else { 861usize };
+        let mut hits = 0usize;
+        for i in 0usize..level.len() {
+            for j in 0usize..42 { adj[j] = s.rows[42*i+j]; }
+            assert direct::total(42,&adj) == Some(level[i]);
+            let mut rng = [i as u64];
+            let last = tabu(42,&mut adj,level[i],300,&mut rng);
+            assert direct::total(42,&adj) == Some(last);
+            if last > 0 { continue; }
+            let key = diverse::key(42,&adj);
+            assert known::listed(key) || other(key) < 48;
+            hits += 1;
+        }
+        assert (hits > 0) == (p == 1);
+    }
+}

@@ -1,0 +1,511 @@
+// Start some searches at positions in a cycle that held extreme readings in
+// earlier recordings with the same time origin. Codes come from packed.
+const PERIOD: usize = 1024;
+const KEEP: usize = 8;
+const PARTS: usize = 16;
+const MOST: usize = 32;
+const PERIODS: [usize; 6] = [1024, 128, 256, 512, 2048, 4096];
+const COUNTS: [usize; 4] = [8, 4, 16, 32];
+const SIGN: u64 = 0x8000000000000000;
+
+// Part of the pilot, in sixteenths, starts at the preferred positions of a
+// cycle. A period of zero keeps the whole pilot uniform. Weights sum to one.
+pub struct Phases { pub period: usize, pub share: usize, pub score: u64, pub preferred: Vec<usize>, pub weights: Vec<u64> }
+
+pub fn none() -> Phases uses alloc {
+    let preferred: Vec<usize> = vec_new();
+    let weights: Vec<u64> = vec_new();
+    Phases { period: 0, share: 0, score: 0, preferred: preferred, weights: weights }
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+// Uniform draws at the start of a pilot.
+pub fn prefix(p: &Phases, pilot: usize) -> usize {
+    if p.period == 0 { pilot } else { pilot - pilot * p.share / PARTS }
+}
+
+// How many times of a recording fall on a phase.
+fn visits(len: usize, period: usize, phase: usize) -> usize {
+    if phase >= len { 0 } else { (len - phase + period - 1) / period }
+}
+
+// List the positions with the highest scores in order, earlier ones first
+// among equals. Return how many scores are positive.
+fn rank(scores: &[u64], out: &mut [usize]) -> usize {
+    let mut found = 0usize;
+    for i in 0usize..scores.len() {
+        let s = scores[i];
+        if s > 0 && s < SIGN {
+            let mut at = if found < out.len() { found } else { out.len() };
+            while at > 0 && scores[out[at - 1]] < s {
+                if at < out.len() { out[at] = out[at - 1]; }
+                at -= 1;
+            }
+            if at < out.len() { out[at] = i; }
+            found += 1;
+        }
+    }
+    found
+}
+
+fn choose(period: usize, order: &[usize], share: usize, score: u64) -> Phases uses alloc {
+    let mut preferred = blank(order.len());
+    for i in 0usize..order.len() {
+        let mut at = i;
+        while at > 0 && preferred[at - 1] > order[i] {
+            preferred[at] = preferred[at - 1];
+            at -= 1;
+        }
+        preferred[at] = order[i];
+    }
+    let weights = zeros(order.len());
+    Phases { period: period, share: share, score: score, preferred: preferred, weights: weights }
+}
+
+// A reading is extreme if its first eight bits match the requested end.
+fn extreme(code: u64) -> bool { code >= 128 }
+
+// Half of the pilot at the eight phases of 1,024 with the most extreme
+// readings beyond their share of the time.
+pub fn fixed(codes: &[u64], starts: &[usize], rows: &[usize]) -> Phases uses alloc {
+    let mut scores = zeros(PERIOD);
+    for r in 0usize..rows.len() {
+        let base = starts[rows[r]];
+        let len = starts[rows[r] + 1] - base;
+        let mut hits = blank(PERIOD);
+        let mut total = 0usize;
+        for t in 0usize..len {
+            if extreme(codes[base + t]) {
+                hits[t % PERIOD] += 1;
+                total += 1;
+            }
+        }
+        if total == 0 || total == len { return none(); }
+        for i in 0usize..PERIOD {
+            let excess = real::sub(real::frac(hits[i], total), real::frac(visits(len, PERIOD, i), len));
+            scores[i] = real::add(scores[i], excess);
+        }
+    }
+    let mut order = [0usize; 8];
+    if rank(&scores, &mut order) < KEEP { return none(); }
+    choose(PERIOD, &order, PARTS / 2, 0)
+}
+
+// The distance to the requested end as a share of the whole scale.
+pub fn distance(minimum: bool, data: &[u8], at: usize) -> u64 {
+    let mut low = 0u64;
+    let scale = real::f(256);
+    for i in 0usize..packed::WIDTH {
+        let byte = data[(at + 1) * packed::WIDTH - 1 - i];
+        let gap = if minimum { byte } else { 255 - byte };
+        low = real::div(real::add(real::f(gap as usize), low), scale);
+    }
+    low
+}
+
+// Extreme readings of the listed recordings. Those of entry r cover
+// ends[r]..ends[r+1].
+struct Tail { times: Vec<usize>, gaps: Vec<u64>, ends: Vec<usize> }
+
+// Each counts once, and up to once more near the end of the scale.
+fn worth(gap: u64, budget: usize) -> u64 {
+    real::add(real::f(1), elementary::exp_neg(real::mul(real::f(budget), gap)))
+}
+
+fn exposure(len: usize, period: usize, phase: usize) -> u64 { real::frac(visits(len, period, phase), len) }
+
+// Learn the period, the number of positions and the share from complete
+// recordings. Positions learned without a recording must hold a larger
+// weighted share of its extreme readings than uniform draws would. Changing
+// the usual period or count costs one standard error.
+pub fn learn(minimum: bool, data: &[u8], codes: &[u64], starts: &[usize], rows: &[usize], budget: usize) -> Phases uses alloc {
+    let count = rows.len();
+    let mut times: Vec<usize> = vec_new();
+    let mut gaps: Vec<u64> = vec_new();
+    let mut ends = blank(count + 1);
+    for r in 0usize..count {
+        let base = starts[rows[r]];
+        let len = starts[rows[r] + 1] - base;
+        for t in 0usize..len {
+            if extreme(codes[base + t]) {
+                assert vec_try_reserve(&mut times, 1) && vec_try_reserve(&mut gaps, 1);
+                vec_push(&mut times, t);
+                vec_push(&mut gaps, distance(minimum, &data, base + t));
+            }
+        }
+        ends[r + 1] = times.len();
+        let hits = ends[r + 1] - ends[r];
+        if hits == 0 || hits == len { return none(); }
+    }
+    let tail = Tail { times: times, gaps: gaps, ends: ends };
+    let mut best = 0usize;
+    let mut share = 0usize;
+    let mut most = 0u64;
+    let mut picked = [0usize; 32];
+    let mut kept = 0usize;
+    let mut reference = 0u64;
+    let slack = real::frac(1, 1000000000000);
+    for p in 0usize..6 {
+        let period = PERIODS[p];
+        let mut profiles = zeros(count * period);
+        let mut pooled = zeros(period);
+        for r in 0usize..count {
+            let len = starts[rows[r] + 1] - starts[rows[r]];
+            let hits = tail.ends[r + 1] - tail.ends[r];
+            let mut bins = blank(period);
+            for h in tail.ends[r]..tail.ends[r + 1] {
+                let slot = tail.times[h] % period;
+                bins[slot] += 1;
+            }
+            for i in 0usize..period {
+                let excess = real::sub(real::frac(bins[i], hits), exposure(len, period, i));
+                profiles[r * period + i] = excess;
+                pooled[i] = real::add(pooled[i], excess);
+            }
+        }
+        let mut order = [0usize; 32];
+        let positive = rank(&pooled, &mut order);
+        let mut valid = [0usize; 4];
+        let mut lifts = [0u64; 4];
+        let mut spreads = [0u64; 4];
+        for held in 0usize..count {
+            let len = starts[rows[held] + 1] - starts[rows[held]];
+            let mut others = zeros(period);
+            for r in 0usize..count { if r != held {
+                for i in 0usize..period { others[i] = real::add(others[i], profiles[r * period + i]); }
+            } }
+            let mut chosen = [0usize; 32];
+            let available = rank(&others, &mut chosen);
+            let mut mass = zeros(period);
+            let mut sum = 0u64;
+            let mut squares = 0u64;
+            for h in tail.ends[held]..tail.ends[held + 1] {
+                let w = worth(tail.gaps[h], budget);
+                let slot = tail.times[h] % period;
+                mass[slot] = real::add(mass[slot], w);
+                sum = real::add(sum, w);
+                squares = real::add(squares, real::mul(w, w));
+            }
+            for k in 0usize..4 {
+                if COUNTS[k] <= available {
+                    let mut part = 0u64;
+                    let mut captured = 0u64;
+                    for i in 0usize..COUNTS[k] {
+                        part = real::add(part, exposure(len, period, chosen[i]));
+                        captured = real::add(captured, mass[chosen[i]]);
+                    }
+                    if part != 0 && part != real::f(1) {
+                        let lift = real::sub(real::div(captured, real::mul(sum, part)), real::f(1));
+                        let odds = real::div(real::sub(real::f(1), part), part);
+                        let spread = real::div(real::mul(odds, squares), real::mul(sum, sum));
+                        lifts[k] = real::add(lifts[k], lift);
+                        spreads[k] = real::add(spreads[k], spread);
+                        valid[k] += 1;
+                    }
+                }
+            }
+        }
+        for k in 0usize..4 {
+            if valid[k] == count && COUNTS[k] <= positive {
+                let error = real::div(real::sqrt(spreads[k]), real::f(count));
+                let mut cost = 0u64;
+                if p == 0 && k == 0 { reference = error; }
+                else { cost = real::sqrt(real::add(real::mul(error, error), real::mul(reference, reference))); }
+                let lift = real::sub(real::div(lifts[k], real::f(count)), cost);
+                for s in 1usize..15 {
+                    // Noisy estimates pull the share toward half.
+                    let part = real::frac(s, PARTS);
+                    let away = real::sub(part, real::frac(1, 2));
+                    let pull = real::mul(real::mul(real::f(2), error), real::mul(away, away));
+                    let score = real::sub(real::mul(part, lift), pull);
+                    if real::gt(score, real::add(most, slack)) {
+                        most = score;
+                        best = period;
+                        share = s;
+                        kept = COUNTS[k];
+                        for i in 0usize..kept { picked[i] = order[i]; }
+                    }
+                }
+            }
+        }
+    }
+    if best == 0 { return none(); }
+    let mut out = choose(best, &picked[0usize..kept], share, most);
+    weigh(&mut out, &tail, &codes, &starts, &rows, budget);
+    out
+}
+
+// Favor positions whose readings match eleven bits of the requested end in
+// every recording. Their excess is scaled by its noise, less two standard
+// deviations across recordings.
+fn weigh(p: &mut Phases, tail: &Tail, codes: &[u64], starts: &[usize], rows: &[usize], budget: usize) uses alloc {
+    let count = rows.len();
+    let kept = p.preferred.len();
+    let mut profiles = zeros(count * kept);
+    let mut supported = true;
+    for r in 0usize..count {
+        let base = starts[rows[r]];
+        let len = starts[rows[r] + 1] - base;
+        let mut mass = zeros(p.period);
+        let mut total = 0u64;
+        let mut squares = 0u64;
+        let mut events = 0usize;
+        for h in tail.ends[r]..tail.ends[r + 1] {
+            let t = tail.times[h];
+            if codes[base + t] >= 176 {
+                let w = worth(tail.gaps[h], budget);
+                let slot = t % p.period;
+                mass[slot] = real::add(mass[slot], w);
+                total = real::add(total, w);
+                squares = real::add(squares, real::mul(w, w));
+                events += 1;
+            }
+        }
+        if events == 0 { supported = false; }
+        else {
+            for i in 0usize..kept {
+                let phase = p.preferred[i];
+                let part = exposure(len, p.period, phase);
+                let scale = real::max(real::sqrt(real::mul(squares, part)), real::div(total, real::f(events)));
+                profiles[r * kept + i] = real::div(real::sub(mass[phase], real::mul(total, part)), scale);
+            }
+        }
+    }
+    let four = real::f(4);
+    let mut scores = zeros(kept);
+    let mut top = 0u64;
+    for i in 0usize..kept {
+        if supported {
+            let mut sum = 0u64;
+            for r in 0usize..count { sum = real::add(sum, profiles[r * kept + i]); }
+            let mean = real::div(sum, real::f(count));
+            let mut spread = 0u64;
+            for r in 0usize..count {
+                let away = real::sub(profiles[r * kept + i], mean);
+                spread = real::add(spread, real::mul(away, away));
+            }
+            let deviation = real::sqrt(real::div(spread, real::f(count)));
+            let score = real::sub(mean, real::mul(real::f(2), deviation));
+            scores[i] = real::max(real::neg(four), real::min(four, score));
+        }
+        top = if i == 0 { scores[i] } else { real::max(top, scores[i]) };
+    }
+    let mut sum = 0u64;
+    for i in 0usize..kept {
+        let w = elementary::exp_neg(real::sub(top, scores[i]));
+        p.weights[i] = w;
+        sum = real::add(sum, w);
+    }
+    for i in 0usize..kept { p.weights[i] = real::div(p.weights[i], sum); }
+}
+
+fn step(state: u64) -> u64 { state +% 0x9e3779b97f4a7c15 }
+
+// Put distinct unread times in trace[from..to]. They fall on the preferred
+// phases until those run out, then anywhere. If asked, a phase is drawn in
+// proportion to its weight times the number of its times that remain.
+pub fn fill(p: &Phases, weighted: bool, len: usize, seed: u64, trace: &mut [usize], from: usize, to: usize) uses alloc {
+    if from == to { return; }
+    let kept = p.preferred.len();
+    let mut uneven = false;
+    for i in 1usize..kept { if p.weights[i] != p.weights[0] { uneven = true; } }
+    let mut seen = draws::table(to);
+    for i in 0usize..from {
+        let slot = draws::locate(&seen, trace[i]);
+        seen[slot] = trace[i] + 1;
+    }
+    let mut state = step(seed);
+    let mut made = from;
+    if weighted && uneven {
+        let mut child = draws::mix(state);
+        // Each phase has its own order. No more than `to` draws are needed.
+        let mut lists = blank(kept * to);
+        let mut left = [0usize; 32];
+        let mut used = [0usize; 32];
+        let mut pool = [0usize; 32];
+        let mut pools = 0usize;
+        for i in 0usize..kept {
+            let n = visits(len, p.period, p.preferred[i]);
+            if n > 0 {
+                child = step(child);
+                let most = if n < to { n } else { to };
+                let mut order = draws::new(n, most, draws::mix(child));
+                for j in 0usize..most { lists[i * to + j] = draws::next(&mut order); }
+                left[pools] = n;
+                pool[pools] = i;
+                pools += 1;
+            }
+        }
+        child = step(child);
+        state = draws::mix(child);
+        child = step(child);
+        let mut selector = draws::mix(child);
+        while made < to && pools > 0 {
+            let mut total = 0u64;
+            for i in 0usize..pools { total = real::add(total, real::mul(p.weights[pool[i]], real::f(left[i]))); }
+            selector = step(selector);
+            let word = draws::mix(selector) >> 11;
+            let mut target = real::mul(real::frac(word as usize, 9007199254740992), total);
+            let mut i = 0usize;
+            let mut looking = true;
+            while looking && i + 1 < pools {
+                target = real::sub(target, real::mul(p.weights[pool[i]], real::f(left[i])));
+                if target > SIGN { looking = false; } else { i += 1; }
+            }
+            let phase = pool[i];
+            let time = p.preferred[phase] + lists[phase * to + used[i]] * p.period;
+            used[i] += 1;
+            left[i] -= 1;
+            if left[i] == 0 {
+                pools -= 1;
+                pool[i] = pool[pools];
+                left[i] = left[pools];
+                used[i] = used[pools];
+            }
+            made += take(&mut seen, &mut trace, made, time);
+        }
+    } else {
+        let mut size = len / p.period * kept;
+        for i in 0usize..kept { if p.preferred[i] < len % p.period { size += 1; } }
+        let most = if size < to { size } else { to };
+        let mut order = draws::new(size, most, draws::mix(state));
+        let mut drawn = 0usize;
+        while made < to && drawn < most {
+            let r = draws::next(&mut order);
+            drawn += 1;
+            made += take(&mut seen, &mut trace, made, r / kept * p.period + p.preferred[r % kept]);
+        }
+        state = draws::mix(step(state));
+    }
+    if made < to {
+        let mut order = draws::new(len, to, state);
+        while made < to {
+            let time = draws::next(&mut order);
+            made += take(&mut seen, &mut trace, made, time);
+        }
+    }
+}
+
+fn take(seen: &mut [usize], trace: &mut [usize], made: usize, time: usize) -> usize {
+    let slot = draws::locate(&seen, time);
+    if seen[slot] != 0 { return 0; }
+    seen[slot] = time + 1;
+    trace[made] = time;
+    1
+}
+
+const PEAKS: [usize; 8] = [9, 17, 21, 37, 511, 512, 700, 1023];
+
+fn peak(phase: usize) -> bool {
+    for i in 0usize..8 { if PEAKS[i] == phase { return true; } }
+    false
+}
+
+#[test]
+fn eight_supported_phases_are_needed() uses alloc {
+    let starts = [0usize, 1024];
+    let rows = [0usize];
+    let mut codes = zeros(1024);
+    for i in 0usize..1024 { codes[i] = 127; }
+    for i in 0usize..8 {
+        let before = fixed(&codes, &starts, &rows);
+        assert before.period == 0 && prefix(&before, 9) == 9;
+        codes[PEAKS[i]] = 128;
+    }
+    let p = fixed(&codes, &starts, &rows);
+    assert p.period == 1024 && prefix(&p, 9) == 5;
+    for i in 0usize..8 { assert p.preferred[i] == PEAKS[i]; }
+    // The last, partial cycle holds only the first two peaks. After those
+    // ten times the pilot falls back to the whole recording.
+    let mut trace = blank(1042);
+    fill(&p, false, 1042, 42, &mut trace, 0, 1042);
+    let mut late = 0usize;
+    for i in 0usize..1042 {
+        assert (i < 10) == peak(trace[i] % 1024);
+        if i < 10 && trace[i] >= 1024 { late += 1; }
+    }
+    assert late == 2;
+}
+
+#[test]
+fn ranks_are_stable_and_skip_the_rest() {
+    let one = real::f(1);
+    let two = real::f(2);
+    let scores = [one, 0, two, real::neg(two), one, SIGN, two];
+    let mut all = [9usize; 5];
+    assert rank(&scores, &mut all) == 4;
+    assert all[0] == 2 && all[1] == 6 && all[2] == 0 && all[3] == 4 && all[4] == 9;
+    let mut few = [9usize; 3];
+    assert rank(&scores, &mut few) == 4 && few[0] == 2 && few[1] == 6 && few[2] == 0;
+}
+
+#[test]
+fn weights_count_the_times_that_remain() uses alloc {
+    let order = [5usize, 1];
+    let mut p = choose(7, &order, 8, real::f(1));
+    p.weights[0] = real::frac(3, 4);
+    p.weights[1] = real::frac(1, 4);
+    let mut first = 0usize;
+    for seed in 0u64..2048 {
+        let mut trace = blank(9);
+        fill(&p, true, 9, seed, &mut trace, 0, 9);
+        if trace[0] != 5 { first += 1; }
+        // Times 1, 5 and 8 come before the rest of the recording.
+        let mut seen = 0usize;
+        for i in 0usize..9 {
+            let bit = 1usize << (trace[i] as u32);
+            assert seen & bit == 0 && (i > 2 || trace[i] % 7 == 1 || trace[i] == 5);
+            seen += bit;
+        }
+    }
+    // Phase 1 occurs twice, so it starts 6/7 of the searches.
+    assert first > 2048 * 6 / 7 - 82 && first < 2048 * 6 / 7 + 82;
+}
+
+#[test]
+fn emptied_phases_leave_the_others_in_place() uses alloc {
+    // Three phases with 10, 10 and 9 times. The first runs out early.
+    let order = [0usize, 2, 6];
+    let mut p = choose(7, &order, 8, real::f(1));
+    p.weights[0] = real::frac(8, 10);
+    p.weights[1] = real::frac(1, 10);
+    p.weights[2] = real::frac(1, 10);
+    for seed in 0u64..64 {
+        let mut trace = blank(66);
+        fill(&p, true, 66, seed, &mut trace, 0, 66);
+        for i in 0usize..66 {
+            let phase = trace[i] % 7;
+            assert (i < 29) == (phase == 0 || phase == 2 || phase == 6);
+            for j in 0usize..i { assert trace[i] != trace[j]; }
+        }
+    }
+}
+
+#[test]
+fn starts_have_a_fixed_order() uses alloc {
+    // Both orders come from a separate program that shuffles whole lists.
+    let order = [5usize, 1];
+    let mut p = choose(7, &order, 8, real::f(1));
+    p.weights[0] = real::frac(3, 4);
+    p.weights[1] = real::frac(1, 4);
+    let equal = [1usize, 8, 12, 15, 5, 13, 7, 11, 14, 2, 0, 3, 16, 6, 9, 4, 10];
+    let weighted = [8usize, 12, 15, 1, 5, 14, 7, 6, 4, 3, 11, 0, 10, 13, 2, 16, 9];
+    let mut a = blank(17);
+    let mut b = blank(17);
+    fill(&p, false, 17, 3, &mut a, 0, 17);
+    fill(&p, true, 17, 3, &mut b, 0, 17);
+    for i in 0usize..17 { assert a[i] == equal[i] && b[i] == weighted[i]; }
+}

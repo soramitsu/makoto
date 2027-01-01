@@ -1,0 +1,256 @@
+use ml_matrix_cells::{rows_fit, strip_fits};
+use ml_matrix::{is_valid, zeros};
+use ml_vec::filled;
+use ml_vector::{add_scaled, dot};
+
+pub fn whole(cols: usize) -> Strip {
+    Strip { cols: cols, left: 0 }
+}
+
+pub fn apply(a: &[f64], at: Strip, x: &[f64], y: &mut [f64]) {
+    let rows = y.len();
+    let cols = at.cols;
+    let lo = at.left;
+    let hi = lo + x.len();
+    for i in 0..rows {
+        proof {
+            strip_fits(i as int, rows as int, cols as int, lo as int, hi as int);
+        }
+        y[i] = dot(&a[i * cols + lo..i * cols + hi], &x);
+    }
+}
+
+/// `y = y + c0 b0 + c1 b1 + c2 b2 + c3 b3`, added from the left.
+fn add_four(
+    y: &mut [f64],
+    c0: f64,
+    b0: &[f64],
+    c1: f64,
+    b1: &[f64],
+    c2: f64,
+    b2: &[f64],
+    c3: f64,
+    b3: &[f64],
+)
+    requires b0.len() == y.len() && b1.len() == y.len()
+    requires b2.len() == y.len() && b3.len() == y.len()
+{
+    let n = y.len();
+    if b0.len() != n || b1.len() != n || b2.len() != n || b3.len() != n {
+        return;
+    }
+    for j in 0..n {
+        y[j] = y[j] + c0 * b0[j] + c1 * b1[j] + c2 * b2[j] + c3 * b3[j];
+    }
+}
+
+/// Lend four rows of a table of four rows.
+fn add_four_rows(alpha: f64, a: &[f64], cols: usize, lo: usize, hi: usize, x: &[f64], y: &mut [f64])
+    requires a.len() == 4 * cols && lo <= hi && hi <= cols
+    requires x.len() == 4 && y.len() == hi - lo
+{
+    add_four(
+        &mut y,
+        alpha * x[0],
+        &a[lo..hi],
+        alpha * x[1],
+        &a[cols + lo..cols + hi],
+        alpha * x[2],
+        &a[2 * cols + lo..2 * cols + hi],
+        alpha * x[3],
+        &a[3 * cols + lo..3 * cols + hi],
+    );
+}
+
+pub fn add_transposed(alpha: f64, a: &[f64], at: Strip, x: &[f64], y: &mut [f64]) {
+    let rows = x.len();
+    let cols = at.cols;
+    let lo = at.left;
+    let hi = lo + y.len();
+    let steps = rows / 4;
+    for k in 0..steps {
+        let i = 4 * k;
+        proof {
+            rows_fit(i as int, i + 4, rows as int, cols as int);
+        }
+        add_four_rows(alpha, &a[i * cols..(i + 4) * cols], cols, lo, hi, &x[i..i + 4], &mut y);
+    }
+    for i in 4 * steps..rows {
+        proof {
+            strip_fits(i as int, rows as int, cols as int, lo as int, hi as int);
+        }
+        add_scaled(alpha * x[i], &a[i * cols + lo..i * cols + hi], &mut y);
+    }
+}
+
+pub fn add_outer(alpha: f64, x: &[f64], y: &[f64], a: &mut [f64], at: Strip) {
+    let rows = x.len();
+    let cols = at.cols;
+    let lo = at.left;
+    let hi = lo + y.len();
+    for i in 0..rows {
+        proof {
+            strip_fits(i as int, rows as int, cols as int, lo as int, hi as int);
+        }
+        add_scaled(alpha * x[i], &y, &mut a[i * cols + lo..i * cols + hi]);
+    }
+}
+
+/// The block of `B` that is multiplied at a time has this many rows and columns, 64 KiB. The
+/// block stays in the first cache, beside a row of `A` and one of `C`, while every row of `A`
+/// passes over it. Fewer and longer rows are as fast for a square product but pass over `C`
+/// more often, which took half as long again for a product with 100,000 rows.
+const BLOCK_ROWS: usize = 64;
+const BLOCK_COLS: usize = 128;
+
+/// The end of the block that starts at `at`.
+fn block_end(at: usize, size: usize, n: usize) -> usize
+    requires at < n && size > 0
+    ensures at < result && result <= n
+    ensures result - at <= size
+{
+    if n - at > size { at + size } else { n }
+}
+
+/// Columns `j0` to `j1` of the product, from the rows `l0` to `l1` of `B`, which are `b`.
+fn add_block(
+    alpha: f64,
+    a: &[f64],
+    at_a: Strip,
+    l0: usize,
+    l1: usize,
+    b: &[f64],
+    at_b: Strip,
+    c: &mut [f64],
+    at_c: Strip,
+    n: usize,
+    j0: usize,
+    j1: usize,
+)
+    requires a.len() == n * at_a.cols && l0 <= l1 && at_a.left + l1 <= at_a.cols
+    requires b.len() == (l1 - l0) * at_b.cols && j0 <= j1 && at_b.left + j1 <= at_b.cols
+    requires c.len() == n * at_c.cols && at_c.left + j1 <= at_c.cols
+{
+    let part = Strip { cols: at_b.cols, left: at_b.left + j0 };
+    let a_cols = at_a.cols;
+    let a_lo = at_a.left + l0;
+    let a_hi = at_a.left + l1;
+    let c_cols = at_c.cols;
+    let c_lo = at_c.left + j0;
+    let c_hi = at_c.left + j1;
+    for i in 0..n {
+        proof {
+            strip_fits(i as int, n as int, a_cols as int, a_lo as int, a_hi as int);
+            strip_fits(i as int, n as int, c_cols as int, c_lo as int, c_hi as int);
+        }
+        add_transposed(
+            alpha,
+            &b,
+            part,
+            &a[i * a_cols + a_lo..i * a_cols + a_hi],
+            &mut c[i * c_cols + c_lo..i * c_cols + c_hi],
+        );
+    }
+}
+
+/// The part of the product that comes from the rows `l0` to `l1` of `B`, which are `b`.
+fn add_slab(
+    alpha: f64,
+    a: &[f64],
+    at_a: Strip,
+    l0: usize,
+    l1: usize,
+    b: &[f64],
+    at_b: Strip,
+    c: &mut [f64],
+    at_c: Strip,
+    n: usize,
+    p: usize,
+)
+    requires a.len() == n * at_a.cols && l0 <= l1 && at_a.left + l1 <= at_a.cols
+    requires b.len() == (l1 - l0) * at_b.cols && at_b.left + p <= at_b.cols
+    requires c.len() == n * at_c.cols && at_c.left + p <= at_c.cols
+{
+    let mut j0: usize = 0;
+    while j0 < p
+        invariant j0 <= p
+        decreases p - j0
+    {
+        let j1 = block_end(j0, BLOCK_COLS, p);
+        add_block(alpha, &a, at_a, l0, l1, &b, at_b, &mut c, at_c, n, j0, j1);
+        j0 = j1;
+    }
+}
+
+pub fn add_product(
+    alpha: f64,
+    a: &[f64],
+    at_a: Strip,
+    b: &[f64],
+    at_b: Strip,
+    c: &mut [f64],
+    at_c: Strip,
+    n: usize,
+    k: usize,
+    p: usize,
+) {
+    let cols = at_b.cols;
+    let mut l0: usize = 0;
+    while l0 < k
+        invariant l0 <= k
+        decreases k - l0
+    {
+        let l1 = block_end(l0, BLOCK_ROWS, k);
+        proof {
+            rows_fit(l0 as int, l1 as int, k as int, cols as int);
+        }
+        add_slab(alpha, &a, at_a, l0, l1, &b[l0 * cols..l1 * cols], at_b, &mut c, at_c, n, p);
+        l0 = l1;
+    }
+}
+
+/// The product of an `n` by `k` and a `k` by `p` table.
+fn product_of(a: &[f64], b: &[f64], n: usize, k: usize, p: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires a.len() == n * k && b.len() == k * p
+    ensures match result {
+        Ok(c) => shaped(c, n as int, p as int),
+        Err(_) => true,
+    }
+{
+    let mut c = zeros(n, p)?;
+    fill_product(&a, &b, &mut c, n, k, p);
+    Ok(c)
+}
+
+fn fill_product(a: &[f64], b: &[f64], c: &mut Matrix, n: usize, k: usize, p: usize)
+    requires shaped(c, n as int, p as int) && a.len() == n * k && b.len() == k * p
+    ensures shaped(c, n as int, p as int)
+{
+    add_product(1.0, &a, whole(k), &b, whole(p), &mut c.data, whole(p), n, k, p);
+}
+
+pub fn multiply(a: &Matrix, b: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&a) || !is_valid(&b) || a.cols != b.rows {
+        return Err(Error::Shape);
+    }
+    product_of(&a.data, &b.data, a.rows, a.cols, b.cols)
+}
+
+pub fn multiply_vector(a: &Matrix, x: &[f64]) -> Result<Vec<f64>, Error> {
+    if !is_valid(&a) || a.cols != x.len() {
+        return Err(Error::Shape);
+    }
+    let mut y = filled(a.rows, 0.0)?;
+    apply(&a.data, whole(a.cols), &x, &mut y);
+    Ok(y)
+}
+
+pub fn multiply_transposed(a: &Matrix, x: &[f64]) -> Result<Vec<f64>, Error> {
+    if !is_valid(&a) || a.rows != x.len() {
+        return Err(Error::Shape);
+    }
+    let mut y = filled(a.cols, 0.0)?;
+    add_transposed(1.0, &a.data, whole(a.cols), &x, &mut y);
+    Ok(y)
+}

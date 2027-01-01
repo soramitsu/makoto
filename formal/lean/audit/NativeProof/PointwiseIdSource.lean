@@ -1,4 +1,4 @@
--- Generated from pointwise.rs by pointwise_ids.py.
+-- Generated from value and premise in np_pointwise.mkt and from mk in ob_term.mkt.
 namespace NativeProof.PointwiseIdSource
 def freshAtEnd : Bool := true
 def binaryOrder : Bool := true

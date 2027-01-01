@@ -1,0 +1,81 @@
+use ml_cluster::Clusters;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Clusters around means (k-means).
+///
+/// `fit` starts from the rows that k-means++ draws and repeats Lloyd's step until no label
+/// changes. `ml_cluster_seeds` states the draws and `ml_cluster_lloyd` the step with all its
+/// rules for ties and for clusters that lose their rows. The accelerated step computes fewer
+/// distances and gives the same labels and the same bits of every centre after every step.
+///
+/// A cluster has the number of its centre, and centres are numbered in the order in which they
+/// were drawn. There is no noise. Draws go by row number, so another order of the rows gives
+/// another start and possibly other clusters.
+///
+/// The numbers must be finite and at most 1e150 in size, so that no square overflows. The square
+/// of a difference below 1e-154 loses digits or becomes 0, so scale data that small.
+
+/// How to run `fit`.
+#[derive(Copy)]
+pub struct Plan {
+    /// The number of clusters.
+    pub count: usize,
+    /// How many times to start anew. The runs draw from the generator in turn.
+    pub runs: usize,
+    /// The most steps in a run.
+    pub steps: usize,
+    /// How many rows are drawn for each further centre (see `ml_cluster_seeds::seeds`).
+    pub trials: usize,
+    /// Whether to keep bounds. The result is the same, except for `evaluations`.
+    pub accelerated: bool,
+}
+
+/// A clustering and its centres.
+pub struct Means {
+    pub clusters: Clusters,
+    /// The mean of each cluster, a row for each. A cluster without rows keeps its last centre.
+    /// This happens only when the rows have fewer different places than there are clusters.
+    pub centres: Matrix,
+    pub sizes: Vec<usize>,
+    /// The sum of the squared distances of the rows to the centres of their clusters.
+    pub inertia: f64,
+    /// The number of steps, the last of which changed nothing when `converged` is true.
+    /// Otherwise the steps ran out, and rows can be nearer to another centre than to their own.
+    pub iterations: usize,
+    pub converged: bool,
+    /// How many squared distances the steps computed.
+    pub evaluations: u64,
+    /// The number of the run that this is, from 0, and the inertia that every run reached.
+    pub run: usize,
+    pub inertias: Vec<f64>,
+}
+
+/// The run with the least inertia, the first one among equal ones.
+///
+/// `Error::Domain` for no clusters or more than there are rows, for no runs, no steps or no
+/// trials, and for numbers that are not finite or too large.
+pub fn fit(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Means, Error>
+    uses alloc;
+
+/// `fit` with bounds for `count` clusters, 10 runs of at most 300 steps, and the usual number of
+/// trials for each centre.
+pub fn fit_usual(points: &Matrix, count: usize, r: &mut Rng) -> Result<Means, Error>
+    uses alloc;
+
+/// One run from given centres.
+pub fn fit_from(points: &Matrix, centres: &Matrix, steps: usize, accelerated: bool) -> Result<
+    Means,
+    Error,
+>
+    uses alloc;
+
+/// The number of the nearest centre to each row, the lowest one among equally near ones. For the
+/// rows and centres of a converged fit these are its labels.
+pub fn predict(centres: &Matrix, points: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == points.rows,
+        Err(_) => true,
+    };

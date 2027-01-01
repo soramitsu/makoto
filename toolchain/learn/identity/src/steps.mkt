@@ -1,0 +1,274 @@
+// Count a successful invocation of an already checked, pure function.
+// The caller must exclude ghost statements, arguments and locals before
+// erasing them. The interpreter still visits erased statements. No
+// contract evaluation, fitting calls or example runs are charged here.
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+
+const STEPS: u64 = 10000000;
+const DEPTH: usize = 2000;
+
+#[derive(Copy)]
+struct Signature { start: usize, end: usize, params: usize, ret: usize, body: usize }
+
+#[derive(Copy)]
+struct Slot { ty: usize, shared: bool }
+
+struct Tables {
+    functions: Vec<Signature>,
+    locals: Vec<Slot>,
+    records: Vec<usize>,
+}
+
+fn object(d: &[u8], at: usize, fields: usize) -> bool {
+    at < d.len() && d[at] == 123 && std::json::count(&d,at) == Some(fields)
+}
+
+fn index(d: &[u8], at: usize, length: usize) -> Option<usize> {
+    let n = unsigned(&d,at)?;
+    if n >= length as u64 { return None; }
+    Some(n as usize)
+}
+
+// This subset admits scalar words and finite aggregates. A borrowed
+// record can provide a Copy field even when the record is not Copy.
+// Even an unobserved optional payload still has a declared type.
+fn typed(d: &[u8], at: usize, n: usize) -> bool {
+    let mut p = at;
+    while p < d.len() {
+        if is_value(&d,p,b"\"Bool\"") { return true; }
+        if !object(&d,p,1) { return false; }
+        let word = field(&d,p,b"Int");
+        if word < d.len() { return ids::word(&d,word); }
+        let record = field(&d,p,b"Struct");
+        if record < d.len() { return index(&d,record,n) != None; }
+        let array = field(&d,p,b"Array");
+        if array < d.len() {
+            if std::json::count(&d,array) != Some(2usize) { return false; }
+            let size = unsigned(&d,std::json::item(&d,array,1));
+            match size {
+                Some(v) => { if v == 0 || v > 65535 { return false; } },
+                None => { return false; },
+            }
+            p = std::json::item(&d,array,0);
+        } else {
+            p = field(&d,p,b"Option");
+        }
+    }
+    false
+}
+
+fn tables(d: &[u8]) -> Option<Tables> uses alloc {
+    if !object(&d,0,4) || !is_value(&d,field(&d,0,b"format"),b"\"makoto.contract-model.v1\"")
+        || !is_value(&d,field(&d,0,b"consts"),b"[]") { return None; }
+    let records = array_offsets(&d,field(&d,0,b"types"))?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let n = records.len();
+    for i in 0usize..n {
+        let r = field(&d,records[i],b"Struct");
+        if !object(&d,records[i],1) || !object(&d,r,3)
+            || std::json_value::boolean(&d,field(&d,r,b"copy")) == None
+            || !is_value(&d,field(&d,r,b"linear"),b"false") { return None; }
+        let fields = array_offsets(&d,field(&d,r,b"fields"))?;
+        for j in 0usize..fields.len() {
+            let name = field(&d,fields[j],b"name");
+            if !object(&d,fields[j],2) || name >= d.len() || d[name] != 34
+                || !typed(&d,field(&d,fields[j],b"ty"),n) { return None; }
+        }
+    }
+    let mut functions: Vec<Signature> = vec_new();
+    let mut locals: Vec<Slot> = vec_new();
+    if fns.len() == 0 || !vec_try_reserve(&mut functions,fns.len()) { return None; }
+    for i in 0usize..fns.len() {
+        let f = fns[i];
+        let ret = field(&d,f,b"ret");
+        if !object(&d,f,4) || !typed(&d,ret,n) { return None; }
+        let params = array_offsets(&d,field(&d,f,b"params"))?;
+        let types = array_offsets(&d,field(&d,f,b"locals"))?;
+        if params.len() > types.len() || !vec_try_reserve(&mut locals,types.len()) { return None; }
+        let start = locals.len();
+        for j in 0usize..types.len() {
+            if !typed(&d,types[j],n) { return None; }
+            let mut shared = false;
+            if j < params.len() {
+                let mode = field(&d,params[j],b"mode");
+                if !object(&d,params[j],2) || unsigned(&d,field(&d,params[j],b"local")) != Some(j as u64) { return None; }
+                shared = is_value(&d,mode,b"\"Ref\"");
+                if !shared && !is_value(&d,mode,b"\"Value\"") { return None; }
+            }
+            let id = field(&d,types[j],b"Struct");
+            if !shared && id < d.len() {
+                let k = index(&d,id,n)?;
+                let def = field(&d,records[k],b"Struct");
+                if !is_value(&d,field(&d,def,b"copy"),b"true") { return None; }
+            }
+            vec_push(&mut locals,Slot { ty: types[j], shared: shared });
+        }
+        let sig = Signature { start: start, end: locals.len(), params: params.len(),
+                              ret: ret, body: field(&d,f,b"body") };
+        vec_push(&mut functions,sig);
+    }
+    Some(Tables { functions: functions, locals: locals, records: records })
+}
+
+fn place(d: &[u8], p: usize, t: &Tables, s: Signature, ready: &[u8]) -> Option<usize> uses alloc {
+    if !object(&d,p,2) { return None; }
+    let l = index(&d,field(&d,p,b"local"),ready.len())?;
+    if ready[l] == 0 { return None; }
+    let mut ty = t.locals[s.start+l].ty;
+    let path = array_offsets(&d,field(&d,p,b"proj"))?;
+    for i in 0usize..path.len() {
+        if !object(&d,path[i],1) { return None; }
+        let r = index(&d,field(&d,ty,b"Struct"),t.records.len())?;
+        let layout = field(&d,t.records[r],b"Struct");
+        let fields = field(&d,layout,b"fields");
+        let j = index(&d,field(&d,path[i],b"Field"),d.len())?;
+        ty = field(&d,std::json::item(&d,fields,j),b"ty");
+        if ty == d.len() { return None; }
+    }
+    Some(ty)
+}
+
+fn operand(d: &[u8], op: usize, t: &Tables, s: Signature, ready: &[u8]) -> Option<usize> {
+    if !object(&d,op,1) { return None; }
+    let l = index(&d,field(&d,op,b"Copy"),ready.len())?;
+    if ready[l] == 0 { return None; }
+    Some(t.locals[s.start+l].ty)
+}
+
+fn call(d: &[u8], p: usize, t: &Tables, s: Signature, ready: &[u8]) -> Option<usize> uses alloc {
+    let callee = field(&d,p,b"callee");
+    if !object(&d,p,4) || !object(&d,callee,1)
+        || !is_value(&d,field(&d,p,b"ghost_args"),b"[]") { return None; }
+    let id = index(&d,field(&d,callee,b"Fn"),t.functions.len())?;
+    let target = t.functions[id];
+    let args = array_offsets(&d,field(&d,p,b"args"))?;
+    if args.len() != target.params { return None; }
+    for i in 0usize..args.len() {
+        if !object(&d,args[i],1) { return None; }
+        let param = t.locals[target.start+i];
+        let actual = if param.shared {
+            place(&d,field(&d,args[i],b"Shared"),&t,s,&ready)?
+        } else {
+            operand(&d,field(&d,args[i],b"Value"),&t,s,&ready)?
+        };
+        if !same(&d,actual,param.ty) { return None; }
+    }
+    Some(id)
+}
+
+fn load(d: &[u8], p: usize, t: &Tables, s: Signature, ready: &[u8]) -> Option<usize> uses alloc {
+    let rv = field(&d,p,b"rv");
+    if !object(&d,p,2) || !object(&d,rv,1) { return None; }
+    let at = field(&d,rv,b"Load");
+    if at < d.len() { return place(&d,at,&t,s,&ready); }
+    operand(&d,field(&d,rv,b"Use"),&t,s,&ready)
+}
+
+// Validate the supported instructions in each body once. Every call
+// site contributes a separate edge, even when its callee is shared.
+fn body(d: &[u8], t: &Tables, s: Signature, edges: &mut Vec<usize>) -> Option<u64> uses alloc {
+    let stmts = array_offsets(&d,s.body)?;
+    let mut ready: Vec<u8> = vec_new();
+    if stmts.len() == 0 || !vec_try_reserve(&mut ready,s.end-s.start) { return None; }
+    for i in 0usize..s.end-s.start {
+        let state = if i < s.params { 1u8 } else { 0u8 };
+        vec_push(&mut ready,state);
+    }
+    for i in 0usize..stmts.len() {
+        let at = stmts[i];
+        let k = field(&d,at,b"kind");
+        if !object(&d,at,3) || !object(&d,k,1)
+            || !is_value(&d,field(&d,at,b"site"),b"0")
+            || !is_value(&d,field(&d,at,b"span"),b"{\"file\":4294967295,\"hi\":0,\"lo\":0}") { return None; }
+        if i+1 == stmts.len() {
+            let ret = field(&d,k,b"Return");
+            if !object(&d,ret,1) { return None; }
+            let ty = operand(&d,field(&d,ret,b"value"),&t,s,&ready)?;
+            if !same(&d,ty,s.ret) { return None; }
+        } else {
+            let mut p = field(&d,k,b"Let");
+            let mut ty = d.len();
+            if p < d.len() {
+                ty = load(&d,p,&t,s,&ready)?;
+            } else {
+                p = field(&d,k,b"Call");
+                let child = call(&d,p,&t,s,&ready)?;
+                if !vec_try_reserve(&mut edges,1) { return None; }
+                vec_push(&mut edges,child);
+                ty = t.functions[child].ret;
+            }
+            let dst = index(&d,field(&d,p,b"dst"),ready.len())?;
+            if ready[dst] != 0 || !same(&d,ty,t.locals[s.start+dst].ty) { return None; }
+            ready[dst] = 1;
+        }
+    }
+    Some(stmts.len() as u64)
+}
+
+#[derive(Copy)]
+struct Work { first: usize, end: usize, own: u64, incoming: usize, calls: u64, depth: usize }
+
+// The interpreter charges one tick per reached statement. A forward
+// traversal over the acyclic graph computes invocation counts without
+// expanding repeated calls or recursing on the host stack.
+fn total(plan: &mut [Work], edges: &[usize]) -> Option<u64> uses alloc {
+    let mut queue: Vec<usize> = vec_new();
+    if plan.len() == 0 || plan[0].incoming != 0 || !vec_try_reserve(&mut queue,plan.len()) { return None; }
+    vec_push(&mut queue,0usize);
+    let mut root = plan[0];
+    root.calls = 1;
+    root.depth = 1;
+    plan[0] = root;
+    let mut sum = 0u64;
+    for i in 0usize..plan.len() {
+        // No next function means a recursive edge or an unreachable body.
+        if i == queue.len() { return None; }
+        let w = plan[queue[i]];
+        if w.calls == 0 || w.own > (STEPS-sum)/w.calls { return None; }
+        sum += w.own*w.calls;
+        for j in w.first..w.end {
+            let target = edges[j];
+            if w.depth >= DEPTH || w.calls > STEPS-plan[target].calls { return None; }
+            let mut child = plan[target];
+            child.calls += w.calls;
+            if child.depth <= w.depth { child.depth = w.depth+1; }
+            child.incoming -= 1;
+            plan[target] = child;
+            if child.incoming == 0 { vec_push(&mut queue,target); }
+        }
+    }
+    Some(sum)
+}
+
+pub fn count(doc: &[u8]) -> Option<u64> uses alloc {
+    let normalized = std::json_order::sorted_utf8(&doc)?;
+    if normalized.len() != doc.len() { return None; }
+    for i in 0usize..doc.len() { if doc[i] != normalized[i] { return None; } }
+    let t = tables(&doc)?;
+    let mut edges: Vec<usize> = vec_new();
+    let mut plan: Vec<Work> = vec_new();
+    if !vec_try_reserve(&mut plan,t.functions.len()) { return None; }
+    // Canonical IDs follow discovery order, which need not be topological.
+    let mut seen = 1usize;
+    for i in 0usize..t.functions.len() {
+        if i >= seen { return None; }
+        let first = edges.len();
+        let own = body(&doc,&t,t.functions[i],&mut edges)?;
+        for j in first..edges.len() {
+            if edges[j] > seen { return None; }
+            if edges[j] == seen { seen += 1; }
+        }
+        let w = Work { first: first, end: edges.len(), own: own, incoming: 0, calls: 0, depth: 0 };
+        vec_push(&mut plan,w);
+    }
+    for j in 0usize..edges.len() {
+        let mut w = plan[edges[j]];
+        w.incoming += 1;
+        plan[edges[j]] = w;
+    }
+    total(&mut plan,&edges)
+}

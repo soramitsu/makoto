@@ -1,0 +1,86 @@
+use ml_buffer::Buffer;
+
+/// The bytes that give delimited text its structure.
+#[derive(Copy)]
+pub struct Dialect {
+    /// The byte between two cells of a row.
+    pub delimiter: u8,
+    /// The byte around a cell that may hold anything, normally 34, or 0 for none.
+    pub quote: u8,
+    /// Whether spaces after a delimiter are skipped, as in `a, "b, c"`.
+    pub skip_spaces: bool,
+}
+
+/// What stands behind a cell.
+#[derive(Copy)]
+pub enum Stop {
+    Delimiter,
+    Line,
+    End,
+    /// The quote at `next` is never closed.
+    Open,
+    /// The byte at `next` follows a closing quote and belongs to no cell.
+    Trailing,
+}
+
+/// One cell of delimited text. Its contents are the bytes `start..end`, without the quotes
+/// around them. `next` is where the next cell starts.
+#[derive(Copy)]
+pub struct Field {
+    pub start: usize,
+    pub end: usize,
+    pub next: usize,
+    pub quoted: bool,
+    /// Whether the contents hold doubled quotes, each of which stands for one.
+    pub doubled: bool,
+    pub stop: Stop,
+}
+
+/// Read the cell that starts at `at`, by the rules of RFC 4180 and these additions. A line ends
+/// at `\r\n`, `\n` or a lone `\r`. A quote inside a cell that does not start with one is an
+/// ordinary byte.
+pub fn field(s: &[u8], at: usize, d: &Dialect) -> Field
+    requires at <= s.len()
+    ensures at <= result.start && result.start <= result.end
+    ensures result.end <= s.len() && result.next <= s.len()
+    ensures result.start <= result.next || result.stop == Stop::Open;
+
+example field([97, 44, 98], 0, Dialect { delimiter: 44, quote: 34, skip_spaces: false }) == Field {
+    start: 0,
+    end: 1,
+    next: 2,
+    quoted: false,
+    doubled: false,
+    stop: Stop::Delimiter,
+};
+example field([97, 44, 98], 0, Dialect { delimiter: 44, quote: 34, skip_spaces: false }) != Field {
+    start: 1,
+    end: 0,
+    next: 2,
+    quoted: false,
+    doubled: false,
+    stop: Stop::Delimiter,
+};
+
+/// Append the cell `start..end` to `out` with each doubled quote written once.
+pub fn unquoted(out: &mut Buffer, s: &[u8], quote: u8)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example unquoted(
+    Buffer { data: [], full: false } => Buffer { data: [34], full: false },
+    [34, 34],
+    34,
+);
+example unquoted(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [34, 34],
+    34,
+) forbids ();
+
+/// Whether `s` is well-formed UTF-8.
+pub fn utf8(s: &[u8]) -> bool
+    ensures s.len() == 0 ==> result;
+
+example utf8([195, 169]) == true;
+example utf8([]) != false;

@@ -1,0 +1,414 @@
+// Find definitions in the Sail sources and in the generated C, and check
+// the small helpers that the wrapper grammar takes for granted.
+use graph::agrees;
+use graph::heading;
+use names::signature;
+use scan::blank;
+use scan::digits;
+use scan::halt;
+use scan::letters;
+use scan::lines_equal;
+use scan::piece;
+use scan::squeezed;
+use scan::worded;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::json_pool::size;
+use std::sail_syntax::block;
+use std::sail_syntax::complete;
+use std::sail_syntax::control;
+use std::sail_syntax::flatten;
+use terms::index;
+use terms::node1;
+use terms::node2;
+use terms::spelling;
+use terms::word;
+
+pub fn source(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let head = concat(b"function ",&name)?;
+    let mut found = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        match piece(&text,i,&head) {
+            Some(end) => {
+                if end == text.len() || !worded(text[end]) {
+                    if found == 0 { start = i; }
+                    found = if found == 0 { 1 } else { 2 };
+                }
+            },
+            None => (),
+        }
+        let line = find(&text,b"\n",i);
+        if line < i || line >= text.len() { break; }
+        i = line+1;
+    }
+    if found != 1 { halt(&mut why,b"expected one definition ",&name)?; }
+    let stop = find(&text,b"\n}",start);
+    if stop < start || stop >= text.len() || text.len()-stop < 2 { halt(&mut why,b"substring not found",b"")?; }
+    if stop < start || stop > text.len() || text.len()-stop < 2 { return None; }
+    copy(&text[start..stop+2])
+}
+
+// The name of a column-zero definition whose words, parentheses and
+// opening brace have the layout of generated C.
+fn named(text: &[u8], start: usize, end: usize) -> Option<[usize;2]> {
+    let mut i = start;
+    let mut count = 0usize;
+    let mut storage = false;
+    let mut tag = false;
+    while i < end && end <= text.len() && count < 4
+        decreases 4-count
+    {
+        let j = letters(&text,i)?;
+        if j >= end { return None; }
+        if text[j] == 40 {
+            if count == 0 || text[i] != 122 || j-i < 2 { return None; }
+            if count == 2 && !storage && !tag { return None; }
+            if count == 3 && !(storage && tag) { return None; }
+            return Some([i,j]);
+        }
+        if text[j] != 32 { return None; }
+        if count == 0 {
+            storage = equal(&text[i..j],b"static");
+            tag = equal(&text[i..j],b"enum") || equal(&text[i..j],b"struct");
+        } else if count == 1 {
+            let second = equal(&text[i..j],b"enum") || equal(&text[i..j],b"struct");
+            if storage { tag = second; }
+        } else { return None; }
+        count += 1;
+        i = j+1;
+    }
+    None
+}
+
+// Where the body starts, if this line is a definition header.
+fn opened(text: &[u8], from: usize, end: usize) -> Option<usize> {
+    if end >= text.len() || from >= end { return None; }
+    let mut limit = 0usize;
+    let mut next = 0usize;
+    if text[end-1] == 41 {
+        next = piece(&text,end,b"\n{\n")?;
+        limit = end-1;
+    } else {
+        if end < 3 { return None; }
+        piece(&text,end-3,b") {\n")?;
+        next = end+1;
+        limit = end-3;
+    }
+    if limit <= from || limit > text.len() { return None; }
+    for i in from+1..limit {
+        if i < text.len() && text[i] == 59 { return None; }
+    }
+    Some(next)
+}
+
+pub fn definitions(text: &[u8], why: &mut Vec<u8>) -> Option<Index> {
+    let mut out = Index { names: pool(), starts: vec_new(), stops: vec_new() };
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let end = find(&text,b"\n",i);
+        if end < i || end >= text.len() { break; }
+        let mut next = end+1;
+        match named(&text,i,end) {
+            Some(at) => {
+                match opened(&text,at[1],end) {
+                    Some(body) => {
+                        if at[0] > at[1] || at[1] > text.len() || body <= end { return None; }
+                        let known = std::byte_pool::size(&out.names);
+                        let id = intern(&mut out.names,&text[at[0]..at[1]])?;
+                        if id != known || i < last { halt(&mut why,b"ambiguous definition ",&text[at[0]..at[1]])?; }
+                        let stop = find(&text,b"\n}\n",body-1);
+                        if stop < i || stop >= text.len() { halt(&mut why,b"subsection not found",b"")?; }
+                        if stop < i || stop >= text.len() { return None; }
+                        last = stop+2;
+                        let room = vec_try_reserve(&mut out.starts,1);
+                        if !room { return None; }
+                        vec_push(&mut out.starts,i);
+                        let more = vec_try_reserve(&mut out.stops,1);
+                        if !more { return None; }
+                        vec_push(&mut out.stops,last);
+                        next = body;
+                    },
+                    None => (),
+                }
+            },
+            None => (),
+        }
+        if next <= i { return None; }
+        i = next;
+    }
+    if out.starts.len() != out.stops.len() { return None; }
+    Some(out)
+}
+
+pub fn span(ix: &Index, name: &[u8]) -> Option<[usize;2]> {
+    let i = locate(&ix.names,&name)?;
+    if i >= ix.starts.len() || i >= ix.stops.len() || ix.starts[i] > ix.stops[i] { return None; }
+    Some([ix.starts[i],ix.stops[i]])
+}
+
+pub fn body(text: &[u8], ix: &Index, name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let found = span(&ix,&name);
+    match found {
+        Some(at) => {
+            if at[0] > at[1] || at[1] > text.len() { return None; }
+            copy(&text[at[0]..at[1]])
+        },
+        None => { halt(&mut why,b"missing definition ",&name)?; None },
+    }
+}
+
+pub fn declaration(text: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let end = find(&text,b"\n",0);
+    if end > text.len() { return None; }
+    let head = copy(&text[0..end])?;
+    let wanted = signature(&name)?;
+    let own = concat(b"z",&name)?;
+    let mut p = control(&head,true);
+    let made = heading(&mut p);
+    let mut good = false;
+    match made {
+        Some(h) => { good = agrees(&h,&wanted) && equal(&h.name,&own) && complete(&p); },
+        None => {
+            let own_reason = copy(&p.error)?;
+            if own_reason.len() > 0 { halt(&mut why,&own_reason,b"")?; }
+        },
+    }
+    if !good { halt(&mut why,b"C signature ",&name)?; }
+    if head.len() > text.len() { return None; }
+    Some(head)
+}
+
+fn part_text(p: &Reader, id: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let child = get(&p.terms,id,i)?;
+    spelling(&p,child)
+}
+
+fn variable(p: &mut Reader, name: &[u8]) -> Option<usize> uses alloc {
+    let id = word(&mut p,&name)?;
+    node1(&mut p,b"var",id)
+}
+
+fn slot(env: &[[usize;2]], key: usize) -> Option<usize>
+    ensures match result { Some(i) => i < env.len(), None => true, }
+{
+    for i in 0usize..env.len() { if env[i][0] == key { return Some(i); } }
+    None
+}
+
+fn bind(env: &mut Vec<[usize;2]>, key: usize, value: usize) -> Option<()> uses alloc {
+    match slot(&env,key) {
+        Some(i) => { env[i] = [key,value]; return Some(()); },
+        None => (),
+    }
+    let room = vec_try_reserve(&mut env,1);
+    if !room { return None; }
+    vec_push(&mut env,[key,value]);
+    Some(())
+}
+
+const FALSE: usize = 0;
+const TRUE: usize = 1;
+const EMPTY: usize = 2;
+
+// Follow the jumps of a predicate for one result of its tag test.
+fn outcome(p: &mut Reader, code: usize, name: &[u8], tag: &[u8], matched: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let kind = variable(&mut p,b"zex.kind")?;
+    let label = concat(b"Kind_zError_",&tag)?;
+    let constant = variable(&mut p,&label)?;
+    let expected = node2(&mut p,b"!=",kind,constant)?;
+    let yes = variable(&mut p,b"true")?;
+    let no = variable(&mut p,b"false")?;
+    let n = length(&p.terms,code)?;
+    let mut env: Vec<[usize;2]> = vec_new();
+    let mut i = 0usize;
+    while i < n
+        decreases n-i
+    {
+        let op = get(&p.terms,code,i)?;
+        let mut next = i+1;
+        if has_tag(&p.terms,op,b"test") {
+            if get(&p.terms,op,1) != Some(expected) { halt(&mut why,b"wrong discriminator ",&name)?; }
+            if matched { let to = get(&p.terms,op,2)?; next = index(&p,to)?; }
+        } else if has_tag(&p.terms,op,b"jump") {
+            let to = get(&p.terms,op,1)?;
+            next = index(&p,to)?;
+            if next <= i { halt(&mut why,b"back edge",b"")?; }
+        } else if has_tag(&p.terms,op,b"declare") {
+            let ty = part_text(&p,op,2)?;
+            if !equal(&ty,b"bool") { halt(&mut why,b"predicate temporary",b"")?; }
+            let key = get(&p.terms,op,1)?;
+            bind(&mut env,key,EMPTY)?;
+        } else if has_tag(&p.terms,op,b"assign") {
+            let key = get(&p.terms,op,1)?;
+            let value = get(&p.terms,op,2)?;
+            if slot(&env,key) == None || (value != yes && value != no) { halt(&mut why,b"predicate assignment",b"")?; }
+            bind(&mut env,key,if value == yes { TRUE } else { FALSE })?;
+        } else if has_tag(&p.terms,op,b"return") {
+            let value = get(&p.terms,op,1)?;
+            let mut good = false;
+            if has_tag(&p.terms,value,b"var") {
+                let key = get(&p.terms,value,1)?;
+                match slot(&env,key) { Some(j) => { good = env[j][1] == (if matched { TRUE } else { FALSE }); }, None => (), }
+            }
+            if !good { halt(&mut why,b"wrong predicate outcome",b"")?; }
+            return Some(());
+        } else { halt(&mut why,b"unsupported predicate statement",b"")?; }
+        if next <= i { return None; }
+        i = next;
+    }
+    halt(&mut why,b"predicate fell through",b"")
+}
+
+pub fn exception_test(name: &[u8], tag: &[u8], prelude: &[u8], generated: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let head = concat(b"function ",&name)?;
+    let middle = concat(&head,b" ex = match ex { Error_")?;
+    let tagged = concat(&middle,&tag)?;
+    let line = if equal(&name,b"IsSEE") { concat(&tagged,b"(_) => true, _ => false }")? }
+        else { concat(&tagged,b"() => true, _ => false }")? };
+    if prelude.len() == 0 || lines_equal(&prelude,&line) != 1 { halt(&mut why,b"exception predicate ",&name)?; }
+    let mut p = control(&generated,true);
+    let made = heading(&mut p);
+    let mut good = false;
+    match made {
+        Some(h) => {
+            let own = concat(b"z",&name)?;
+            if equal(&h.name,&own) && h.kinds.len() == 2 && h.names.len() == 1 {
+                good = equal(&h.kinds[0],b"bool") && equal(&h.kinds[1],b"struct zexception") && equal(&h.names[0],b"zex");
+            }
+        },
+        None => (),
+    }
+    if p.error.len() != 0 { halt(&mut why,&p.error,b"")?; }
+    if !good { halt(&mut why,b"predicate ABI",b"")?; }
+    let code = rows(&mut p,&mut why)?;
+    if !complete(&p) { halt(&mut why,b"predicate tail",b"")?; }
+    outcome(&mut p,code,&name,&tag,true,&mut why)?;
+    outcome(&mut p,code,&name,&tag,false,&mut why)
+}
+
+pub fn rows(p: &mut Reader, why: &mut Vec<u8>) -> Option<usize> {
+    let made = block(&mut p);
+    let mut code: Option<usize> = None;
+    match made { Some(id) => { code = flatten(&mut p,id); }, None => (), }
+    if code == None { halt(&mut why,&p.error,b"")?; }
+    let id = code?;
+    if id >= size(&p.terms) { return None; }
+    Some(id)
+}
+
+pub fn getter(text: &[u8], name: &[u8], register: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let mut p = control(&text,true);
+    let made = heading(&mut p);
+    let mut good = false;
+    match made {
+        Some(h) => {
+            good = equal(&h.name,&name) && h.kinds.len() == 2 && equal(&h.kinds[0],b"uint64_t") && equal(&h.kinds[1],b"unit");
+        },
+        None => (),
+    }
+    if p.error.len() != 0 { halt(&mut why,&p.error,b"")?; }
+    if !good || text.len() == 0 { halt(&mut why,b"getter ABI",b"")?; }
+    let code = rows(&mut p,&mut why)?;
+    if !complete(&p) { halt(&mut why,b"getter tail",b"")?; }
+    let own = word(&mut p,&register)?;
+    let mut env: Vec<[usize;2]> = vec_new();
+    bind(&mut env,own,TRUE)?;
+    let n = length(&p.terms,code)?;
+    let mut i = 0usize;
+    while i < n
+        decreases n-i
+    {
+        let op = get(&p.terms,code,i)?;
+        let mut next = i+1;
+        if has_tag(&p.terms,op,b"jump") {
+            let to = get(&p.terms,op,1)?;
+            next = index(&p,to)?;
+            if next <= i || next >= n { halt(&mut why,b"getter jump",b"")?; }
+        } else if has_tag(&p.terms,op,b"declare") {
+            let key = get(&p.terms,op,1)?;
+            let ty = part_text(&p,op,2)?;
+            if slot(&env,key) != None || !equal(&ty,b"uint64_t") { halt(&mut why,b"getter declaration",b"")?; }
+            bind(&mut env,key,FALSE)?;
+        } else if has_tag(&p.terms,op,b"assign") {
+            let key = get(&p.terms,op,1)?;
+            let value = get(&p.terms,op,2)?;
+            if slot(&env,key) == None || key == own || !ready(&p,&env,value) { halt(&mut why,b"getter operand",b"")?; }
+            bind(&mut env,key,TRUE)?;
+        } else {
+            let mut done = false;
+            if has_tag(&p.terms,op,b"return") {
+                let value = get(&p.terms,op,1)?;
+                done = ready(&p,&env,value);
+            }
+            if !done { halt(&mut why,b"getter result",b"")?; }
+            return Some(());
+        }
+        if next <= i { return None; }
+        i = next;
+    }
+    halt(&mut why,b"getter fallthrough",b"")
+}
+
+fn ready(p: &Reader, env: &[[usize;2]], value: usize) -> bool uses alloc {
+    if !has_tag(&p.terms,value,b"var") { return false; }
+    match get(&p.terms,value,1) {
+        Some(key) => { match slot(&env,key) { Some(i) => env[i][1] == TRUE, None => false, } },
+        None => false,
+    }
+}
+
+// (zcbz1) = z__A64; end_function_2: ; return \1;
+fn cleared(text: &[u8], at: usize) -> Option<usize> {
+    let start = piece(&text,at,b"zcbz")?;
+    let end = digits(&text,start)?;
+    let set = piece(&text,end,b" = z__A64;")?;
+    let first = blank(&text,set)?;
+    let label = piece(&text,first,b"end_function_")?;
+    let count = digits(&text,label)?;
+    let colon = piece(&text,count,b": ;")?;
+    let second = blank(&text,colon)?;
+    let give = piece(&text,second,b"return ")?;
+    if at > end || end > text.len() { return None; }
+    let same = piece(&text,give,&text[at..end])?;
+    piece(&text,same,b";")
+}
+
+pub fn undefined_encoding(text: &[u8]) -> bool {
+    for i in 0usize..text.len() {
+        if text[i] == 122 && (i == 0 || !worded(text[i-1])) && cleared(&text,i) != None { return true; }
+    }
+    false
+}
+
+pub fn enumerations(text: &[u8], complete_kinds: bool) -> bool {
+    let encodings = find(&text,b"enum z__InstrEnc { z__A64, z__A32, z__T16, z__T32 };",0) < text.len();
+    if text.len() == 0 { return false; }
+    let first = b"enum zBranchType { zBranchType_DIRCALL, zBranchType_INDCALL, zBranchType_ERET, zBranchType_DBGEXIT, zBranchType_RET, zBranchType_DIR, ";
+    let at = find(&text,&first,0);
+    if !encodings || at >= text.len() { return false; }
+    if !complete_kinds { return true; }
+    let rest = b"zBranchType_INDIR, zBranchType_EXCEPTION, zBranchType_TMFAIL, zBranchType_RESET, zBranchType_UNKNOWN };";
+    match piece(&text,at,&first) { Some(next) => piece(&text,next,&rest) != None, None => false, }
+}
+
+pub fn spelled(text: &[u8], name: &[u8], wanted: &[u8], reason: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    let own = source(&text,&name,&mut why)?;
+    let actual = squeezed(&own)?;
+    if text.len() == 0 || !equal(&actual,&wanted) { halt(&mut why,&reason,b"")?; }
+    Some(())
+}

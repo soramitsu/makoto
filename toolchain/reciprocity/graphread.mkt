@@ -1,0 +1,190 @@
+// Reflect the tag and two term fields assigned in graph::define.
+// Require matching 25-word declaration and 6-word name write/read
+// layouts. The vector operations, address arithmetic and successful
+// allocation are call boundaries of this interpretation.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+fn locate(s: &[u8], name: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],&name) {
+                if found != 0 { return None; }
+                found = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+
+struct Program { sealed: usize, plain: usize, ty: bool, body: bool }
+fn tag(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"3usize") { return Some(3usize); }
+    if matches(&s,&mut p,b"4usize") { return Some(4usize); }
+    if matches(&s,&mut p,b"5usize") { return Some(5usize); }
+    None
+}
+fn operand(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"ty") { return Some(true); }
+    if matches(&s,&mut p,b"body") { return Some(false); }
+    None
+}
+fn load(s: &[u8]) -> Option<Program> {
+    let mut p = Scan { at: 0 };
+    p.at = locate(&s,b"names")?;
+    if !matches(&s,&mut p,b"(g: &Graph) -> usize { g.names.len()/6 }") { return None; }
+    p.at = locate(&s,b"decls")?;
+    if !matches(&s,&mut p,b"(g: &Graph) -> usize { g.decls.len()/25 }") { return None; }
+    p.at = locate(&s,b"name")?;
+    if !matches(&s,&mut p,b"(g: &Graph, id: usize) -> Name {") { return None; }
+    if !matches(&s,&mut p,b"let i = id*6;") { return None; }
+    if !matches(&s,&mut p,b"Name { parent: g.names[i], start: g.names[i+1], len: g.names[i+2],") { return None; }
+    if !matches(&s,&mut p,b"decl: g.names[i+3], num: g.names[i+4] == 1, link: g.names[i+5] }") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = locate(&s,b"push_name")?;
+    if !matches(&s,&mut p,b"(g: &mut Graph, n: &Name) -> Option<()> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"if !vec_try_reserve(&mut g.names,6) { return None; }") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.names,n.parent);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.names,n.start);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.names,n.len);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.names,n.decl);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.names,if n.num { 1usize } else { 0usize });") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.names,n.link);") { return None; }
+    if !matches(&s,&mut p,b"Some(())") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = locate(&s,b"blank")?;
+    if !matches(&s,&mut p,b"(tag: usize, group: usize) -> Decl {") { return None; }
+    if !matches(&s,&mut p,b"Decl { tag: tag, name: 0, first: 0, count: 0, ty: 0, value: 0, group: group,") { return None; }
+    if !matches(&s,&mut p,b"nparams: 0, nindices: 0, nfields: 0, nmotives: 0, nminors: 0, nested: 0,") { return None; }
+    if !matches(&s,&mut p,b"order: 0, parent: 0, all: 0, nall: 0, ctors: 0, nctors: 0, rules: 0,") { return None; }
+    if !matches(&s,&mut p,b"nrules: 0, recursive: false, reflexive: false, k: false, quot: 0 }") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = locate(&s,b"push_decl")?;
+    if !matches(&s,&mut p,b"(g: &mut Graph, d: &Decl) -> Option<()> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"if decls(&g) >= 2000001 || !vec_try_reserve(&mut g.decls,25) { return None; }") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.tag);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.name);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.first);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.count);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.ty);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.value);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.group);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nparams);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nindices);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nfields);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nmotives);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nminors);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nested);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.order);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.parent);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.all);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nall);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.ctors);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nctors);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.rules);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.nrules);") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,if d.recursive { 1usize } else { 0usize });") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,if d.reflexive { 1usize } else { 0usize });") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,if d.k { 1usize } else { 0usize });") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.decls,d.quot);") { return None; }
+    if !matches(&s,&mut p,b"Some(())") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = locate(&s,b"decl")?;
+    if !matches(&s,&mut p,b"(g: &Graph, id: usize) -> Decl {") { return None; }
+    if !matches(&s,&mut p,b"let i = id*25;") { return None; }
+    if !matches(&s,&mut p,b"Decl { tag: g.decls[i], name: g.decls[i+1], first: g.decls[i+2], count: g.decls[i+3],") { return None; }
+    if !matches(&s,&mut p,b"ty: g.decls[i+4], value: g.decls[i+5], group: g.decls[i+6], nparams: g.decls[i+7],") { return None; }
+    if !matches(&s,&mut p,b"nindices: g.decls[i+8], nfields: g.decls[i+9], nmotives: g.decls[i+10],") { return None; }
+    if !matches(&s,&mut p,b"nminors: g.decls[i+11], nested: g.decls[i+12], order: g.decls[i+13],") { return None; }
+    if !matches(&s,&mut p,b"parent: g.decls[i+14], all: g.decls[i+15], nall: g.decls[i+16],") { return None; }
+    if !matches(&s,&mut p,b"ctors: g.decls[i+17], nctors: g.decls[i+18], rules: g.decls[i+19],") { return None; }
+    if !matches(&s,&mut p,b"nrules: g.decls[i+20], recursive: g.decls[i+21] == 1, reflexive: g.decls[i+22] == 1,") { return None; }
+    if !matches(&s,&mut p,b"k: g.decls[i+23] == 1, quot: g.decls[i+24] }") { return None; }
+    if !matches(&s,&mut p,b"}") { return None; }
+    p.at = locate(&s,b"define")?;
+    if !matches(&s,&mut p,b"(g: &mut Graph, s: &[u8], ty: usize, body: usize, sealed: bool) -> Option<usize> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"let id = names(&g);") { return None; }
+    if !matches(&s,&mut p,b"let start = g.bytes.len();") { return None; }
+    if !matches(&s,&mut p,b"if id > 2000000 || ty >= terms(&g) || body >= terms(&g)") { return None; }
+    if !matches(&s,&mut p,b"|| !vec_try_reserve(&mut g.bytes,s.len()+1) { return None; }") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut g.bytes,36u8);") { return None; }
+    if !matches(&s,&mut p,b"for i in 0usize..s.len() { vec_push(&mut g.bytes,s[i]); }") { return None; }
+    if !matches(&s,&mut p,b"let label = Name { parent: 0, start: start, len: s.len()+1, decl: decls(&g), num: false, link: 0 };") { return None; }
+    if !matches(&s,&mut p,b"push_name(&mut g,&label)?;") { return None; }
+    if !matches(&s,&mut p,b"let mut d=blank(if sealed {") { return None; }
+    let sealed = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"} else {") { return None; }
+    let plain = tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"},0); d.name=id; d.ty=") { return None; }
+    let ty = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b"; d.value=") { return None; }
+    let body = operand(&s,&mut p)?;
+    if !matches(&s,&mut p,b"; push_decl(&mut g,&d)?; Some(id) }") { return None; }
+    Some(Program { sealed: sealed, plain: plain, ty: ty, body: body })
+}
+
+fn row(k: usize, p: &Program) uses io {
+    print_str("(observe ");
+    for i in 0usize..k { print_str("(BiS "); }
+    print_str("BiZ");
+    for i in 0usize..k { print_str(")"); }
+    if p.ty { print_str(" ty"); } else { print_str(" body"); }
+    if p.body { print_str(" ty"); } else { print_str(" body"); }
+    print_str(")");
+}
+fn emit(p: &Program) uses io {
+    print_str("(def MaDefine (-> Prop MsWord MsWord (-> BiI MsWord MsWord Prop) Prop)\n");
+    print_str("  (fn flag Prop ty MsWord body MsWord observe (-> BiI MsWord MsWord Prop)\n");
+    print_str("    (Or (And flag ");
+    row(p.sealed,&p);
+    print_str(")\n        (And (Not flag) ");
+    row(p.plain,&p);
+    print_str("))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match load(&s) {
+        Some(p) => { emit(&p); 0 },
+        None => { 1 },
+    }
+}
+
+#[test]
+fn reject_duplicates_and_missing_fields() {
+    assert locate(b"fn define(){} fn define(){}",b"define") == None;
+    assert locate(b"fn outer(){fn define(){}}",b"define") == None;
+    let mut p = Scan { at: 0 };
+    let s = b"5usize 3usize ty body label";
+    assert tag(&s,&mut p) == Some(5usize);
+    assert tag(&s,&mut p) == Some(3usize);
+    assert operand(&s,&mut p) == Some(true);
+    assert operand(&s,&mut p) == Some(false);
+    assert operand(&s,&mut p) == None;
+}

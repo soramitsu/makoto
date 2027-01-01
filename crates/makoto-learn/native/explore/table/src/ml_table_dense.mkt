@@ -1,0 +1,165 @@
+use ml_table::reals;
+use ml_table_columns::{numbers, present};
+use ml_table_numbers::{mean, quantile, sort_numbers};
+use ml_table_rows::{complete, positions};
+use ml_vec::{filled, product};
+
+/// The number that `gaps` puts in the place of the missing cells of `c`, NaN when it leaves
+/// them.
+fn stand_in(c: &Column, gaps: Gaps) -> Result<f64, Error>
+    uses alloc
+{
+    match gaps {
+        Gaps::Mean => {
+            let x = present(&c)?;
+            if x.len() == 0 {
+                return Err(Error::Domain);
+            }
+            Ok(mean(&x))
+        }
+        Gaps::Median => {
+            let mut x = present(&c)?;
+            if x.len() == 0 {
+                return Err(Error::Domain);
+            }
+            sort_numbers(&mut x)?;
+            Ok(quantile(&x, 0.5))
+        }
+        Gaps::Fixed(v) => Ok(v),
+        _ => Ok(0.0 / 0.0),
+    }
+}
+
+/// The numbers of `c`, with `gaps` applied where a cell is missing.
+fn closed(c: &Column, gaps: Gaps) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == c.valid.len(),
+        Err(_) => true,
+    }
+{
+    let mut x = numbers(&c)?;
+    if ml_table::missing(&c) == 0 {
+        return Ok(x);
+    }
+    let refused = match gaps {
+        Gaps::Refuse => true,
+        _ => false,
+    };
+    if refused {
+        return Err(Error::Domain);
+    }
+    let v = stand_in(&c, gaps)?;
+    put_missing(&c.valid, v, &mut x);
+    Ok(x)
+}
+
+/// Put `v` where a cell is missing.
+fn put_missing(valid: &[bool], v: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < valid.len() && !valid[i] {
+            out[i] = v;
+        }
+    }
+}
+
+pub fn imputed(c: &Column, gaps: Gaps) -> Result<Column, Error> {
+    let x = closed(&c, gaps)?;
+    reals(&c.name, x)
+}
+
+/// Put the entries of `x` at `rows` into every `step`-th place of `out`, from `at` on.
+fn scatter(x: &[f64], rows: &[usize], out: &mut [f64], at: usize, step: usize)
+    ensures out.len() == old(out).len()
+{
+    let mut to: usize = at;
+    for i in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        let r: usize = rows[i];
+        if to < out.len() && r < x.len() {
+            out[to] = x[r];
+        }
+        to = to +% step;
+    }
+}
+
+/// The number of false entries.
+fn gaps_in(all: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..all.len() {
+        if !all[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn holds_dense(d: &Dense) -> bool
+    ensures result ==> dense(d)
+{
+    if d.kept.len() != d.rows {
+        return false;
+    }
+    match product(d.rows, d.cols) {
+        None => false,
+        Some(n) => d.data.len() == n,
+    }
+}
+
+pub fn matrix(t: &Table, columns: &[usize], gaps: Gaps) -> Result<Dense, Error> {
+    let d = laid_out(&t, &columns, gaps)?;
+    if d.cols != columns.len() || !holds_dense(&d) {
+        return Err(Error::Shape);
+    }
+    Ok(d)
+}
+
+fn laid_out(t: &Table, columns: &[usize], gaps: Gaps) -> Result<Dense, Error>
+    uses alloc
+{
+    let whole = complete(&t, &columns)?;
+    let affected: usize = gaps_in(&whole);
+    let drops = match gaps {
+        Gaps::Drop => true,
+        _ => false,
+    };
+    let kept = if drops { positions(&whole)? } else { ml_vec::identity(t.rows)? };
+    let rows: usize = kept.len();
+    let cols: usize = columns.len();
+    match product(rows, cols) {
+        None => Err(Error::Limit),
+        Some(size) => {
+            let mut data = filled(size, 0.0)?;
+            fill_columns(&t, &columns, gaps, &kept, &mut data)?;
+            Ok(Dense { rows: rows, cols: cols, data: data, kept: kept, affected: affected })
+        }
+    }
+}
+
+fn fill_columns(
+    t: &Table,
+    columns: &[usize],
+    gaps: Gaps,
+    rows: &[usize],
+    out: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    for i in 0..columns.len()
+        invariant out.len() == old(out).len()
+    {
+        let c: usize = columns[i];
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        let x = closed(&t.columns[c], gaps)?;
+        scatter(&x, &rows, &mut out, i, columns.len());
+    }
+    Ok(())
+}

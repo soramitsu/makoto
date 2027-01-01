@@ -1,0 +1,83 @@
+use ml_deflate::Level;
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_scene::{Drawing, Scene};
+use ml_typeface::Edition;
+
+/// The version of PostScript that a file may ask for.
+#[derive(Copy)]
+pub enum Language {
+    /// LanguageLevel 2, of 1991. Images are packed by run length.
+    Two,
+    /// LanguageLevel 3, of 1997, where the drawing has an image. Images are then compressed
+    /// like those of a PNG file. A drawing without an image needs only LanguageLevel 2 and
+    /// says so.
+    Three,
+}
+
+#[derive(Copy)]
+pub struct Options {
+    /// Decimals of a coordinate, in points. A group that magnifies its content gets more, so
+    /// that this precision holds on the page. More than 9 count as 9.
+    pub places: usize,
+    pub language: Language,
+    /// Whether the bounding box is that of what is drawn, and not the page. The background then
+    /// fills the bounding box only. A box around text allows for the tallest letters of its
+    /// font.
+    pub crop: bool,
+    /// The work spent on compressing images for `Language::Three`.
+    pub level: Level,
+}
+
+/// Three decimals, `Language::Two`, the whole page.
+pub fn options() -> Options
+    ensures result.places == 3 && result.language == Language::Two && !result.crop;
+
+example options() == Options {
+    places: 3,
+    language: Language::Two,
+    crop: false,
+    level: Level::Default,
+};
+example options() != Options {
+    places: 3,
+    language: Language::Three,
+    crop: false,
+    level: Level::Default,
+};
+
+/// The drawing as an Encapsulated PostScript file of version 3.0, in ASCII, with no line of more
+/// than 255 characters.
+///
+/// Text stays text in the standard fonts, which the file names and does not contain. `write_in`
+/// embeds fonts.
+///
+/// PostScript has no opacity. A translucent item is drawn opaque in the colour that it has over
+/// what lies beneath. That is exact where one known colour lies beneath all of it: the
+/// background of the page, or a rectangle painted in one colour. Any other translucent item is
+/// drawn in the colour that it has over the rectangle or the background beneath, hides what is
+/// between, and is reported as `Lost::Opacity`. Without a background the paper counts as white,
+/// which is a guess and reported. The README has the exact rule.
+///
+/// `Lost::Smoothing` reports each image that is to be smoothed, which PostScript leaves to the
+/// interpreter, and `Lost::Glyph` each label with characters that no standard font has.
+///
+/// Errors are the fault of the scene, `Error::Shape` for a group without an end, and
+/// `Error::Memory`, and `Error::Domain` for text in a loaded font, which needs `write_in`. The same
+/// scene and options give the same bytes.
+pub fn write(scene: &Scene, options: &Options) -> Result<Drawing, Error>
+    uses alloc;
+
+/// `write` with embedded fonts. Where the drawing names a standard font that one of `fonts` takes the
+/// place of, the file contains the glyphs that the drawing needs of that font, as a Type 1 font.
+/// The letters stay in their places, and programs that make PDF files keep the characters.
+///
+/// `Edition::outcome` lists each run of text in a font that the file only names: one that no font
+/// replaces, such as Symbol, or one with a character that the font lacks. A file with none of these
+/// needs no font of the printer.
+///
+/// Besides the errors of `write`, `Error::Domain` means a font whose maker forbids this, or that the
+/// text was laid out with other fonts, and
+/// `Error::Format` one with a malformed glyph. The value is the position in the file of the font.
+pub fn write_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Edition, Error>
+    uses alloc;

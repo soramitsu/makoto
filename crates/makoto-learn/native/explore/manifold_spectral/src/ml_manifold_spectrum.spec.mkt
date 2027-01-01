@@ -1,0 +1,81 @@
+use ml_error::Error;
+use ml_manifold::Embedding;
+use ml_manifold_graph::{Broken, Reach};
+use ml_manifold_links::Parts;
+use ml_neighbors::Links;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+use ml_random::Rng;
+
+/// Spectral embedding (Belkin and Niyogi, 2003): the coordinates are the smoothest functions on
+/// the graph of neighbours, those that change least along its edges.
+///
+/// 1. `ml_manifold_graph::joined` joins neighbours.
+/// 2. An edge of length `d` between `i` and `j` gets a weight by `Weight`.
+/// 3. The axes are the first eigenvectors of the normalized Laplacian after the constant one, by
+///    `ml_manifold_laplacian::harmonics` with the tolerance 1e-10, at most 400 products in a
+///    pass, and further passes. Coordinate `a` of point `i` is `f_i` for vector `a`.
+///
+/// The coordinates have the weighted mean 0 and the weighted mean square 1, with the sum of the
+/// weights at a point as its weight. The axes are in rising order of the eigenvalues with the
+/// largest component positive. Axes with equal eigenvalues, as on a circle, can be turned
+/// against each other, and the start of the iteration decides how.
+
+/// The weight, or affinity, of an edge.
+#[derive(Copy)]
+pub enum Weight {
+    /// 1 for every edge.
+    One,
+    /// `exp(-(d / s)^2 / 2)` for the given `s > 0`.
+    Heat(f64),
+    /// `exp(-d^2 / (s_i s_j))`, where `s_i` is the mean length of the edges at `i`. The scale then
+    /// follows the density of the points (after Zelnik-Manor and Perona, 2004). 1 when `d` is 0.
+    Local,
+}
+
+pub struct SpectralConfig {
+    /// The number of axes, 2 by default.
+    pub dims: usize,
+    /// `Nearest(10)` by default.
+    pub reach: Reach,
+    /// Euclidean by default.
+    pub metric: Metric,
+    /// `One` by default.
+    pub weight: Weight,
+    /// `Refuse` by default.
+    pub broken: Broken,
+}
+
+pub struct Spectral {
+    /// Without an objective. `iterations` counts the products of the eigenvalue problem, and
+    /// `converged` says that the graph was connected, or `Largest` was asked for, and that the
+    /// eigenvalues were found to the tolerance.
+    pub embedding: Embedding,
+    /// The row of the data that each embedded point is.
+    pub rows: Vec<usize>,
+    /// The parts of the graph on all rows.
+    pub parts: Parts,
+    /// The eigenvalues of the axes, from 0 to 2. A value close to 0 stands for a graph that
+    /// nearly falls apart. When there are not more points than axes, the last columns are 0 and
+    /// have no value here.
+    pub values: Vec<f64>,
+    /// The largest norm of `L u - value u` over the unit eigenvectors.
+    pub residual: f64,
+}
+
+pub fn spectral_default() -> SpectralConfig;
+
+/// The weights of the edges of a symmetric graph, in place of their lengths. `Error::Domain` for a
+/// scale that is not positive, and when a weight is so small that it is 0.
+pub fn weighted(g: &Links, how: Weight) -> Result<Links, Error>
+    uses alloc;
+
+/// Embed the rows of `x`. The errors are those of `joined` and `weighted`, and `Error::Domain`
+/// when `dims` is 0.
+pub fn spectral(x: &Matrix, c: &SpectralConfig, r: &mut Rng) -> Result<Spectral, Error>
+    uses alloc;
+
+/// Write the vectors of length `n`, one after the other in `v`, into the columns of a table with
+/// `dims` columns. Missing columns are 0.
+pub fn as_columns(v: &[f64], n: usize, dims: usize) -> Result<Matrix, Error>
+    uses alloc;

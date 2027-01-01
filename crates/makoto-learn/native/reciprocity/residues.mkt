@@ -1,0 +1,74 @@
+// Fit the smallest modulus with a consistent answer and at least three
+// distinct observations per occupied class. Missing classes stay unknown.
+pub const MAX_PERIOD: usize = 256;
+
+#[derive(Copy)]
+pub struct Rule {
+    pub modulus: usize,
+    seen: [bool; MAX_PERIOD],
+    value: [u32; MAX_PERIOD],
+}
+
+fn candidate(x: &[u64], y: &[u32], m: usize) -> Option<Rule> {
+    let mut count = [0usize; MAX_PERIOD];
+    let mut rule = Rule { modulus: m, seen: [false; MAX_PERIOD], value: [0; MAX_PERIOD] };
+    for i in 0usize..x.len() {
+        let r = (x[i] % (m as u64)) as usize;
+        if rule.seen[r] && rule.value[r] != y[i] { return None; }
+        count[r] += 1;
+        rule.seen[r] = true;
+        rule.value[r] = y[i];
+    }
+    for r in 0usize..m {
+        if rule.seen[r] && count[r] < 3 { return None; }
+    }
+    Some(rule)
+}
+
+pub fn fit(x: &[u64], y: &[u32], bound: usize) -> Option<Rule> {
+    if x.len() < 3 || x.len() != y.len() || bound == 0 || bound > MAX_PERIOD { return None; }
+    for i in 1usize..x.len() {
+        if x[i-1] >= x[i] { return None; }
+    }
+    for m in 1usize..bound+1 {
+        let found = candidate(&x, &y, m);
+        if found != None { return found; }
+    }
+    None
+}
+
+pub fn predict(rule: &Rule, x: u64) -> Option<u32> {
+    if rule.modulus == 0 || rule.modulus > MAX_PERIOD { return None; }
+    let r = (x % (rule.modulus as u64)) as usize;
+    if !rule.seen[r] { return None; }
+    Some(rule.value[r])
+}
+
+fn check_modulus() -> Option<()> {
+    let x = [1u64,3,5,7,9,11];
+    let y = [0u32,9,0,9,0,9];
+    assert fit(&x, &y, 3) == None;
+    let rule = fit(&x, &y, MAX_PERIOD)?;
+    assert rule.modulus == 4;
+    assert predict(&rule, 13) == Some(0u32);
+    assert predict(&rule, u64::MAX) == Some(9u32);
+    assert predict(&rule, 14) == None;
+    Some(())
+}
+
+#[test]
+fn least_supported_modulus() {
+    assert check_modulus() == Some(());
+}
+
+#[test]
+fn require_distinct_support() {
+    let x = [1u64,2,3,4,5,6];
+    let y = [1u32,0,1,0,1,0];
+    let duplicate = [1u64,2,3,4,5,5];
+    assert fit(&duplicate, &y, 6) == None;
+    assert fit(&x[0..5], &y[0..5], 6) == None;
+    assert fit(&x, &y[0..5], 6) == None;
+    assert fit(&x, &y, 0) == None;
+    assert fit(&x, &y, MAX_PERIOD+1) == None;
+}

@@ -1,0 +1,177 @@
+// Alternate the fast and dense evaluations within each pair. Labels,
+// fixtures, byte comparisons and report formatting stay outside timing.
+mod data;
+mod network;
+mod forest;
+mod encoder;
+mod enc_tests;
+mod heads;
+mod decoder;
+mod count;
+mod rows;
+mod emissions;
+mod fit;
+mod sequence;
+mod guard;
+mod terminal;
+mod training_tests;
+mod handoff;
+mod dense;
+mod fixtures;
+mod timing;
+mod report;
+
+fn train(kind: usize, inputs: &[u64], roots: &[usize],
+         labels: &[u8], lengths: &[usize]) -> Option<Vec<u64>> uses alloc {
+    if kind == 2 { return sequence::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2); }
+    let channels = if kind == 1 { 3usize } else { 1usize };
+    sequence::fit_graph(&inputs,&labels,&lengths,1,kind,1,1,channels)
+}
+
+fn elapsed(start: i64) -> u64 uses time {
+    let end = os_steady_ns();
+    assert start >= 0 && end >= start;
+    (end-start) as u64
+}
+
+fn fit_batch(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+             lengths: &[usize], n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let model = train(kind,&inputs,&roots,&labels,&lengths)?;
+        if model.len() == 0 { return None; }
+    }
+    Some(elapsed(start))
+}
+
+fn same(a: &[u8], b: &[u8]) {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { assert a[i] == b[i]; }
+}
+
+fn verify(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+          lengths: &[usize], model: &[u64]) -> Option<()> uses alloc {
+    if kind == 2 {
+        let mut offsets = [0usize;17];
+        let out = sequence::predict_forest(&inputs,&roots,&model,&mut offsets)?;
+        same(&out,&labels);
+        for i in 0usize..16 { assert offsets[i+1]-offsets[i] == lengths[i]*2; }
+    } else {
+        let mut at = 0usize;
+        let mut pos = 0usize;
+        let channels = if kind == 1 { 3usize } else { 1usize };
+        for i in 0usize..16 {
+            let end = at+data::length(&inputs,at);
+            let out = sequence::predict(&inputs[at..end],&model)?;
+            let next = pos+lengths[i]*channels;
+            same(&out,&labels[pos..next]);
+            at = end;
+            pos = next;
+        }
+        assert pos == labels.len() && at == inputs.len();
+    }
+    Some(())
+}
+
+fn learn(kind: usize, json: bool) -> Option<Vec<u64>> uses alloc, time, io {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;16];
+    let mut lengths = [0usize;16];
+    for i in 0usize..16 {
+        lengths[i] = fixtures::append(kind,1+i/4,i%4,i/4,&mut inputs,&mut labels);
+        if kind == 2 { roots[i] = inputs.len()/4-1; }
+    }
+    let model = train(kind,&inputs,&roots,&labels,&lengths)?;
+    if model.len() == 0 { return None; }
+    let mut n = 1usize;
+    while n < 65536 {
+        let time_ns = fit_batch(kind,&inputs,&roots,&labels,&lengths,n)?;
+        if time_ns >= 2000000 { break; }
+        n *= 2;
+    }
+    let mut times = [0u64;16];
+    for i in 0usize..16 {
+        times[i] = fit_batch(kind,&inputs,&roots,&labels,&lengths,n)?;
+    }
+    let again = train(kind,&inputs,&roots,&labels,&lengths)?;
+    assert again.len() == model.len();
+    for i in 0usize..model.len() { assert again[i] == model[i]; }
+    verify(kind,&inputs,&roots,&labels,&lengths,&model)?;
+    report::training(kind,n,&times,json);
+    Some(model)
+}
+
+fn check(input: &[u64], model: &[u64], expected: &[u8]) -> Option<()> uses alloc {
+    let reference = dense::predict(&input,&model)?;
+    let fast = sequence::predict(&input,&model)?;
+    same(&reference,&expected);
+    same(&fast,&expected);
+    Some(())
+}
+
+fn batch(input: &[u64], model: &[u64], fast: bool, calls: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..calls {
+        if fast {
+            let out = sequence::predict(&input,&model)?;
+        } else {
+            let out = dense::predict(&input,&model)?;
+        }
+    }
+    Some(elapsed(start))
+}
+
+fn calibrate(input: &[u64], model: &[u64], fast: bool) -> Option<usize> uses alloc, time {
+    let mut n = 1usize;
+    while n < 65536 {
+        let time_ns = batch(&input,&model,fast,n)?;
+        if time_ns >= 2000000 { break; }
+        n *= 2;
+    }
+    Some(n)
+}
+
+fn compare(kind: usize, model: &[u64], size: usize, x: usize, json: bool)
+           -> Option<()> uses alloc, time, io {
+    let mut input: Vec<u64> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    let y = if kind == 1 && x == 0 { 0usize } else { 3usize };
+    fixtures::append(kind,size,x,y,&mut input,&mut expected);
+    check(&input,&model,&expected)?;
+    let fast_count = calibrate(&input,&model,true)?;
+    let ref_count = calibrate(&input,&model,false)?;
+    let n = if fast_count < 8*ref_count { fast_count } else { 8*ref_count };
+    let mut reference = [0u64;16];
+    let mut fast = [0u64;16];
+    for i in 0usize..16 {
+        if i%2 == 0 {
+            reference[i] = batch(&input,&model,false,n)?;
+            fast[i] = batch(&input,&model,true,n)?;
+        } else {
+            fast[i] = batch(&input,&model,true,n)?;
+            reference[i] = batch(&input,&model,false,n)?;
+        }
+    }
+    check(&input,&model,&expected)?;
+    report::prediction(kind,size,expected.len(),n,&reference,&fast,json);
+    Some(())
+}
+
+fn study(kind: usize, json: bool) -> Option<()> uses alloc, time, io {
+    let model = learn(kind,json)?;
+    let sizes = [1usize,1,8,4096,262144];
+    let values = [0usize,255,7,1,1];
+    let count = if kind == 2 { 5usize } else { 4usize };
+    for i in 0usize..count { compare(kind,&model,sizes[i],values[i],json)?; }
+    Some(())
+}
+
+fn main() uses alloc, time, io, env {
+    if report::has_flag(b"--stack-check") {
+        assert training_tests::grouped_trees() == Some(());
+        return;
+    }
+    let json = report::json_lines();
+    for kind in 0usize..3 { assert study(kind,json) == Some(()); }
+}

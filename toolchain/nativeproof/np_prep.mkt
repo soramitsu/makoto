@@ -1,0 +1,137 @@
+// The state of the preparations of makoto-linear/4: the goal, its variables,
+// and the limits for new variables, facts and visits. A new variable stands
+// for one value in each counterexample, and a new fact follows from the
+// premises, so a proof of the prepared goal proves the original one.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::named;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CONST;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::push;
+use ob_term::var;
+
+pub const MAX_FRESH: usize = 48;
+pub const MAX_FACTS: usize = 96;
+pub const MAX_VISITS: usize = 262144;
+
+pub struct Prep {
+    pub g: Goal,
+    // The carrier of each goal variable.
+    pub vars: Table,
+    pub fresh: usize,
+    pub facts: usize,
+    pub visits: usize,
+    pub changed: bool,
+    // What the current pass has named, in the order of the new variables.
+    pub names: Vec<u64>,
+    // Integer variables equal to another one, with the bounds of the first.
+    pub same: Table,
+    pub low: Table,
+    pub high: Table,
+    // The variable for 2^120, or 0.
+    pub unit: u64,
+    // The facts and the split lists of the contiguous preparation.
+    pub given: Vec<u64>,
+    pub splits: Vec<u64>,
+}
+
+pub fn new_prep(g: &Goal) -> Prep uses alloc {
+    let own = copy_goal(&g);
+    let vars = np_goal::carriers(&own);
+    let p = Prep { g: own, vars: vars, fresh: 0, facts: 0, visits: MAX_VISITS, changed: false, names: vec_new(), same: new_table(), low: new_table(), high: new_table(), unit: 0, given: vec_new(), splits: vec_new() };
+    p
+}
+
+// A new goal variable, or 0 at the limit.
+pub fn fresh(p: &mut Prep, spelling: &[u8], carrier: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.fresh >= MAX_FRESH { return 0; }
+    p.fresh += 1;
+    let b = ob_term::binder(&spelling,&mut t);
+    set(&mut p.vars,b,carrier);
+    add_binder(&mut p.g,b,carrier,PLAIN);
+    p.changed = true;
+    var(b,&mut t)
+}
+pub fn fact(p: &mut Prep, a: u64) -> bool uses alloc {
+    if p.facts >= MAX_FACTS { return false; }
+    p.facts += 1;
+    push(&mut p.g.hyps,a);
+    p.changed = true;
+    true
+}
+
+pub fn closed(p: &Prep, a: u64, t: &Terms) -> bool { np_goal::covered(&p.vars,a,&t) }
+
+// The name of the constant that a call applies, or NONE.
+pub const NO_NAME: u64 = 18446744073709551615;
+pub fn called(t: &Terms, a: u64) -> u64 {
+    if kind(&t,a) != APP { return NO_NAME; }
+    let f = arg(&t,a,0);
+    if kind(&t,f) == CONST { arg(&t,f,0) } else { NO_NAME }
+}
+pub fn calls(t: &Terms, a: u64, text: &[u8], n: usize) -> bool {
+    let id = called(&t,a);
+    if id == NO_NAME || count(&t,a) != n+1 { return false; }
+    named(&t,id,&text)
+}
+
+// The carrier of a list that the list helpers build from goal variables,
+// or 0.
+pub fn list_carrier(p: &Prep, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == VAR {
+        let c = get(&p.vars,arg(&t,a,0));
+        if c == 0 { return 0; }
+        return if kind(&t,c) == LIST_C { c } else { 0 };
+    }
+    if k == LIST { let own = arg(&t,a,0); return mk1(LIST_C,own,&mut t); }
+    let id = called(&t,a);
+    if id == NO_NAME || count(&t,a) < 2 { return 0; }
+    if named(&t,id,b"Makoto.Seq.update") || named(&t,id,b"Makoto.Seq.push") || named(&t,id,b"Makoto.Seq.concat") || named(&t,id,b"Makoto.Seq.subrange")
+        || named(&t,id,b"Makoto.V2.list_set") || named(&t,id,b"Makoto.V2.list_slice") || named(&t,id,b"Makoto.V2.list_splice") {
+        let first = arg(&t,a,1);
+        return list_carrier(&p,first,&mut t);
+    }
+    0
+}
+
+// The parts of the premises that hold without a condition.
+pub fn conjuncts(p: &Prep, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    for i in 0usize..p.g.hyps.len() {
+        push(&mut todo,p.g.hyps[i]);
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if is_op(&t,a,AND) { push(&mut todo,right(&t,a)); push(&mut todo,left(&t,a)); } else { push(&mut out,a); }
+        }
+    }
+    out
+}
+
+pub fn is_integer(p: &Prep, a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != VAR { return false; }
+    let c = get(&p.vars,arg(&t,a,0));
+    c != 0 && kind(&t,c) == INT_C
+}

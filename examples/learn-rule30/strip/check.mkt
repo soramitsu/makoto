@@ -1,0 +1,226 @@
+// Independent proof reader. Nearest neighbor in the most significant bit.
+// Parallel truth table. Neighborhoods 001, 010, 011 and 100 map to one.
+fn tick(s: usize, center: usize, outside: usize, size: usize) -> usize {
+    let mask = size-1;
+    let left = (s >> 1) | (center*(size/2));
+    let right = ((s << 1) & mask) | outside;
+    let x = mask ^ left;
+    let y = mask ^ s;
+    let z = mask ^ right;
+    (x & y & right) | (x & s & z) | (x & s & right) | (left & y & z)
+}
+
+fn byte() -> usize uses io {
+    match read_byte() { Some(b) => b as usize, None => 256usize }
+}
+
+fn read(end: usize) -> Option<usize> uses io {
+    let mut b = byte();
+    if b == 48 {
+        if byte() != end { return None; }
+        return Some(0usize);
+    }
+    if b < 49 || b > 57 { return None; }
+    let mut n = 0usize;
+    for k in 0usize..14 {
+        n = 10*n+(b-48);
+        b = byte();
+        if b == end { return Some(n); }
+        if b < 48 || b > 57 { return None; }
+    }
+    None
+}
+
+struct Trace {
+    words: Vec<usize>, stops: Vec<usize>, marked: Vec<usize>, temp: Vec<usize>
+}
+
+fn verify_edge(t: &mut Trace, id: usize, bit: usize, dest: usize) -> bool uses alloc {
+    let size = t.marked.len();
+    let mut n = 0usize;
+    let start = t.stops[id];
+    let end = t.stops[id+1];
+    for i in start..end {
+        let s = t.words[i];
+        if s/(size/2) != bit { continue; }
+        for x in 0usize..2 {
+            let a = tick(s,0,x,size);
+            for y in 0usize..2 {
+                let b = tick(a,1,y,size);
+                if t.marked[b] == 0 {
+                    t.temp[n] = b;
+                    t.marked[b] = 1;
+                    n += 1;
+                }
+            }
+        }
+    }
+    if (n == 0) != (dest == 0) || dest >= t.stops.len() { return false; }
+    if dest+1 == t.stops.len() {
+        if t.words.len()+n > 1600000000 || !vec_try_reserve(&mut t.words,n) { return false; }
+        for i in 0usize..n { vec_push(&mut t.words,t.temp[i]); }
+        let total = t.words.len();
+        vec_push(&mut t.stops,total);
+    } else {
+        let begin = t.stops[dest];
+        if t.stops[dest+1] != begin+n { return false; }
+        for j in 0usize..n { if t.marked[t.words[begin+j]] == 0 { return false; } }
+    }
+    for j in 0usize..n { t.marked[t.temp[j]] = 0; }
+    true
+}
+
+// Enumerate paths in small enough languages. Reconstruct 128 cells
+// left of a prescribed 129-bit center. Time 128 has center zero.
+fn measure(q: u128, stats: &mut [usize]) {
+    let mut c = 0u128;
+    for i in 0u32..64 { c = c | (2u128 << (2*i)); }
+    let mut r = q;
+    let mut last = 0usize;
+    let mut count = 0usize;
+    let mut initial = 0u128;
+    for j in 0usize..128 {
+        let l = (c >> 1) ^ (c | r);
+        if l%2 != 0 {
+            last = j+1;
+            count += 1;
+            initial = initial | (1u128 << (j as u32));
+        }
+        r = c;
+        c = l;
+    }
+    // Independent check by descending time. Try each left bit in
+    // the truth table to recover successive rows from the center.
+    let mut next = [0usize;129];
+    for n in 1usize..129 {
+        let t = 128-n;
+        let mut right = ((q >> (t as u32)) & 1) as usize;
+        let mut center = t%2;
+        for j in 0usize..n {
+            let offset = (2*center+right) as u32;
+            let zero = ((30usize >> offset)&1) == next[j];
+            let one = ((30usize >> (4+offset))&1) == next[j];
+            assert zero != one;
+            next[j] = center;
+            right = center;
+            center = if one { 1usize } else { 0usize };
+        }
+        next[n] = center;
+    }
+    for j in 0usize..128 { assert next[j+1] == ((initial >> (j as u32))&1) as usize; }
+    stats[0] += 1;
+    if last < stats[1] { stats[1] = last; stats[2] = 0; }
+    if last == stats[1] { stats[2] += 1; }
+    if count < stats[3] { stats[3] = count; stats[4] = 0; }
+    if count == stats[3] { stats[4] += 1; }
+}
+
+fn paths(edges: &[usize], state: usize, used: u32, q: u128, stats: &mut [usize]) {
+    if state == 0 { return; }
+    if used == 64 { measure(q,&mut stats); return; }
+    paths(&edges,edges[2*state],used+1,q,&mut stats);
+    paths(&edges,edges[2*state+1],used+1,q | (1u128 << (2*used)),&mut stats);
+}
+
+fn counts(edges: &[usize], n: usize) uses io,alloc {
+    let mut a: Vec<u128> = vec_new();
+    let mut b: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut a,n) && vec_try_reserve(&mut b,n);
+    for i in 0usize..n {
+        vec_push(&mut a,if i == 0 { 0u128 } else { 1u128 });
+        vec_push(&mut b,0u128);
+    }
+    for length in 1usize..65 {
+        for i in 1usize..n { b[i] = a[edges[2*i]]+a[edges[2*i+1]]; }
+        for i in 1usize..n { a[i] = b[i]; }
+        if length%16 == 0 {
+            assert a[1] < (1u128 << 64);
+            print_str("length="); print_uint(length as u64);
+            print_str(" words="); print_uint(a[1] as u64); println();
+        }
+    }
+    if a[1] <= 300000 {
+        let mut stats = [0usize,129,0,129,0];
+        paths(&edges,1,0,0,&mut stats);
+        assert stats[0] as u128 == a[1];
+        print_str("radius="); print_uint(stats[1] as u64); print_str(" attaining="); print_uint(stats[2] as u64);
+        print_str(" ones="); print_uint(stats[3] as u64); print_str(" attaining="); print_uint(stats[4] as u64); println();
+    }
+}
+
+fn check() -> Option<()> uses io,alloc {
+    let w = read(44)?;
+    let n = read(44)?;
+    let p = read(44)?;
+    let base = read(10)?;
+    if w < 3 || w > 26 || n < 2 || n > 200000 || p < 1000 || p > 2000 || base < 1 { return None; }
+    let mut edges: Vec<usize> = vec_new();
+    let mut weights: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut edges,2*n) && vec_try_reserve(&mut weights,n);
+    for i in 0usize..n {
+        let id = read(44)?;
+        let a = read(44)?;
+        let b = read(44)?;
+        let value = read(10)?;
+        if id != i || a >= n || b >= n { return None; }
+        if (i == 0 && (value != 0 || a != 0 || b != 0)) || (i != 0 && value < base) { return None; }
+        vec_push(&mut edges,a);
+        vec_push(&mut edges,b);
+        vec_push(&mut weights,value);
+    }
+    if byte() != 256 { return None; }
+    for i in 1usize..n {
+        let next = weights[edges[2*i]]+weights[edges[2*i+1]];
+        if (next as u128)*1000 > (weights[i] as u128)*(p as u128) { return None; }
+    }
+    let size = 1usize << (w as u32);
+    let mut t = Trace { words:vec_new(), stops:vec_new(), marked:vec_new(), temp:vec_new() };
+    assert vec_try_reserve(&mut t.words,size) && vec_try_reserve(&mut t.stops,n+1);
+    assert vec_try_reserve(&mut t.marked,size) && vec_try_reserve(&mut t.temp,size);
+    vec_push(&mut t.stops,0usize);
+    vec_push(&mut t.stops,0usize);
+    vec_push(&mut t.stops,size);
+    for j in 0usize..size {
+        vec_push(&mut t.words,size-1-j);
+        vec_push(&mut t.marked,0usize);
+        vec_push(&mut t.temp,0usize);
+    }
+    for i in 1usize..n {
+        if i+1 >= t.stops.len() { return None; }
+        for bit in 0usize..2 {
+            if !verify_edge(&mut t,i,bit,edges[2*i+bit]) { return None; }
+        }
+    }
+    print_str("width="); print_uint(w as u64);
+    print_str(" states="); print_uint(n as u64);
+    print_str(" memberships="); print_uint(t.words.len() as u64); println();
+    print_str("factor="); print_uint(weights[1] as u64); print_str("/"); print_uint(base as u64);
+    print_str(" rate="); print_uint(p as u64); print_str("/1000"); println();
+    counts(&edges,n);
+    Some(())
+}
+
+fn main() -> u8 uses io,alloc {
+    match check() {
+        Some(_) => 0u8,
+        None => { eprint_bytes(b"invalid strip certificate\n"); 1u8 }
+    }
+}
+
+#[test]
+fn truth() {
+    for s in 0usize..8 {
+        assert (tick(s,0,0,8)/2)%2 == ((30usize >> (s as u32)) & 1);
+        assert (tick(s,0,0,8) ^ tick(s,1,0,8)) == 4;
+        assert (tick(s,0,0,8) ^ tick(s,0,1,8)) == (if s%2 == 0 { 1usize } else { 0usize });
+    }
+}
+
+#[test]
+fn reverse_controls() {
+    let mut stats = [0usize,129,0,129,0];
+    measure(0,&mut stats);
+    measure(1,&mut stats);
+    measure(1u128 << 126,&mut stats);
+    assert stats[0] == 3 && stats[1] <= 128 && stats[3] <= 128;
+}

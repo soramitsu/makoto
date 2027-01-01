@@ -1,0 +1,173 @@
+// A reader of the subject alternative names in a certificate, with the
+// refusals that tls_names documents, and two edits of a certificate.
+use names::matches;
+use names::valid_dns_id;
+
+pub const NAME_OK: i64 = 0;
+pub const E_NO_SAN: i64 = -1;
+pub const E_NAME_MISMATCH: i64 = -2;
+pub const E_CERT_MALFORMED: i64 = -3;
+pub const E_SAN_DUPLICATE: i64 = -4;
+pub const E_BAD_REFERENCE: i64 = -5;
+
+/// One DER element. `end` is zero when it is malformed.
+struct Element {
+    tag: u8,
+    start: usize,
+    end: usize,
+}
+
+/// The element at `at`, with a definite length below 65,536 in its shortest
+/// form that ends by `end`.
+fn element(d: &[u8], at: usize, end: usize) -> Element {
+    let bad = Element { tag: 0, start: 0, end: 0 };
+    if at >= end || end - at < 2 || d[at] % 32 == 31 { return bad; }
+    let first = d[at + 1] as usize;
+    let mut start = at + 2;
+    let mut n = first;
+    if first == 129 {
+        if end - start < 1 || d[start] < 128 { return bad; }
+        n = d[start] as usize;
+        start += 1;
+    } else if first == 130 {
+        if end - start < 2 || d[start] == 0 { return bad; }
+        n = (d[start] as usize) * 256 + (d[start + 1] as usize);
+        start += 2;
+    } else if first >= 128 {
+        return bad;
+    }
+    if n > end - start { return bad; }
+    return Element { tag: d[at], start: start, end: start + n };
+}
+
+/// The verdict on a whole certificate for a reference name. With `first`
+/// the search stops at the first matching name, as rustls-webpki does.
+pub fn verdict(der: &[u8], reference: &[u8], first: bool) -> i64 {
+    if !valid_dns_id(&reference, false) { return E_BAD_REFERENCE; }
+    let outer = element(&der, 0, der.len());
+    if outer.tag != 48 || outer.end != der.len() { return E_CERT_MALFORMED; }
+    let signed = element(&der, outer.start, outer.end);
+    if signed.tag != 48 || signed.end == 0 { return E_CERT_MALFORMED; }
+    let mut found = false;
+    let mut from = 0usize;
+    let mut to = 0usize;
+    let mut at = signed.start;
+    while at < signed.end {
+        let e = element(&der, at, signed.end);
+        if e.end == 0 { return E_CERT_MALFORMED; }
+        if e.tag == 163 {
+            if found { return E_CERT_MALFORMED; }
+            found = true;
+            from = e.start;
+            to = e.end;
+        }
+        at = e.end;
+    }
+    if !found { return E_NO_SAN; }
+    let list = element(&der, from, to);
+    if list.tag != 48 || list.end != to { return E_CERT_MALFORMED; }
+    found = false;
+    at = list.start;
+    while at < list.end {
+        let e = element(&der, at, list.end);
+        if e.tag != 48 || e.end == 0 { return E_CERT_MALFORMED; }
+        at = e.end;
+        let id = element(&der, e.start, e.end);
+        if id.tag != 6 || id.end == 0 { return E_CERT_MALFORMED; }
+        let named = id.end - id.start == 3
+            && der[id.start] == 85 && der[id.start + 1] == 29 && der[id.start + 2] == 17;
+        if named {
+            let mut value = element(&der, id.end, e.end);
+            if value.end == 0 { return E_CERT_MALFORMED; }
+            if value.tag == 1 { value = element(&der, value.end, e.end); }
+            if value.tag != 4 || value.end != e.end { return E_CERT_MALFORMED; }
+            if found { return E_SAN_DUPLICATE; }
+            found = true;
+            from = value.start;
+            to = value.end;
+        }
+    }
+    if !found { return E_NO_SAN; }
+    let general = element(&der, from, to);
+    if general.tag != 48 || general.end != to { return E_CERT_MALFORMED; }
+    let mut matched = false;
+    at = general.start;
+    while at < general.end {
+        let e = element(&der, at, general.end);
+        if e.end == 0 { return E_CERT_MALFORMED; }
+        if e.tag == 130 && !matched {
+            matched = matches(&der[e.start..e.end], &reference);
+            if matched && first { return NAME_OK; }
+        }
+        at = e.end;
+    }
+    if matched { NAME_OK } else { E_NAME_MISMATCH }
+}
+
+/// Unlike std::bytes::append this has no contract, so that a build does not copy
+/// the whole buffer for every call.
+pub fn append(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out, data.len());
+    assert room;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+/// One DER element with a content below 65,536 bytes.
+pub fn wrap(tag: u8, body: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = body.len();
+    if n < 128 {
+        let head = [tag, n as u8];
+        append(&mut out, &head);
+    } else if n < 256 {
+        let head = [tag, 129, n as u8];
+        append(&mut out, &head);
+    } else {
+        let head = [tag, 130, (n / 256) as u8, (n % 256) as u8];
+        append(&mut out, &head);
+    }
+    append(&mut out, &body);
+    return out;
+}
+
+/// The certificate with a second subjectAltName extension, DNS:abcd, and all
+/// enclosing lengths adjusted.
+pub fn duplicate_san(der: &[u8]) -> Vec<u8> uses alloc {
+    let outer = element(&der, 0, der.len());
+    let signed = element(&der, outer.start, outer.end);
+    let mut at = signed.start;
+    let mut e = element(&der, at, signed.end);
+    while e.tag != 163 {
+        assert e.end > 0;
+        at = e.end;
+        e = element(&der, at, signed.end);
+    }
+    let list = element(&der, e.start, e.end);
+    let mut extensions: Vec<u8> = vec_new();
+    append(&mut extensions, &der[list.start..list.end]);
+    append(&mut extensions, b"\x30\x0f\x06\x03\x55\x1d\x11\x04\x08\x30\x06\x82\x04abcd");
+    let sequence = wrap(48, &extensions);
+    let tagged = wrap(163, &sequence);
+    let mut body: Vec<u8> = vec_new();
+    append(&mut body, &der[signed.start..at]);
+    append(&mut body, &tagged);
+    append(&mut body, &der[e.end..signed.end]);
+    let mut whole = wrap(48, &body);
+    append(&mut whole, &der[signed.end..outer.end]);
+    let out = wrap(48, &whole);
+    return out;
+}
+
+/// The certificate with the length of its only DNS:abcd entry raised by one.
+/// Every enclosing length stays right, so the entry runs past the list.
+pub fn overstate_abcd(der: &[u8]) -> Vec<u8> uses alloc {
+    let entry = b"\x82\x04abcd";
+    let at = std::bytes::find(&der, &entry, 0);
+    assert at < der.len();
+    let again = std::bytes::find(&der, &entry, at + 1);
+    assert again == der.len();
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &der);
+    out[at + 1] = 5;
+    return out;
+}

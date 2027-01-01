@@ -1,0 +1,380 @@
+// The assumption ledger: axioms, `assume` steps, and which of them each
+// function and lemma reaches through its calls.
+use core_ids::CLAUSE_PROP;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTASSUME_PROP;
+use core_ids::GHOSTBY_STEPS;
+use core_ids::GHOSTCALL_LEMMA;
+use core_ids::GHOSTFORALL_STEPS;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::GHOSTSTMT_SITE;
+use core_ids::GHOSTSTMT_SPAN;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LEMMA_SPAN;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::STMT_SPAN;
+use core_ids::SWITCHARM_BODY;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::name;
+use ob_term::push;
+use ob_world::World;
+
+pub const LEDGER: usize = 4;
+pub const LEDGER_AXIOM: u64 = 0;
+pub const LEDGER_ASSUME: u64 = 1;
+
+pub struct Ledger {
+    // Kind, identity, span and statement of each entry.
+    pub entries: Vec<u64>,
+    // For function i the set of entries at row i, and for lemma j at row
+    // (number of functions) + j. A set is `width` cells of flags.
+    pub sets: Vec<u64>,
+    pub width: usize,
+    // Direct callees of each row, ascending, between starts.
+    calls: Vec<u64>,
+    starts: Vec<usize>,
+    done: Vec<u64>,
+}
+
+// A walk over the statements and proof steps of one item: the ghost steps
+// as site, span and node, and the called functions. The lists that are open
+// are kept as list, next position and kind, the innermost last. Nothing
+// bounds the nesting, because a step that the walk leaves out would be an
+// assumption that no report shows.
+struct Walk { steps: Vec<u64>, callees: Vec<u64>, open: Vec<u64>, depth: usize }
+
+const OPEN: usize = 3;
+const BLOCK: u64 = 0;
+const STEPS: u64 = 1;
+
+fn enter(out: &mut Walk, list: u64, kind: u64) uses alloc {
+    let at = OPEN*out.depth;
+    if at == out.open.len() { for i in 0usize..OPEN { push(&mut out.open,0); } }
+    out.open[at] = list;
+    out.open[at+1] = 0;
+    out.open[at+2] = kind;
+    out.depth += 1;
+}
+
+// The lists of a node are entered in reverse, so that the first of them is
+// walked first.
+fn walk_step(p: &Image, node: u64, site: u64, span: u64, out: &mut Walk) uses alloc {
+    push(&mut out.steps,site);
+    push(&mut out.steps,span);
+    push(&mut out.steps,node);
+    let k = tag(&p,node);
+    let v = payload(&p,node);
+    if k == GHOSTKIND_ASSERTBY { enter(&mut out,get(&p,v,GHOSTBY_STEPS),STEPS); }
+    if k == GHOSTKIND_ASSERTFORALL { enter(&mut out,get(&p,v,GHOSTFORALL_STEPS),STEPS); }
+    if k == GHOSTKIND_IF {
+        enter(&mut out,get(&p,v,GHOSTIF_ELSE_STEPS),STEPS);
+        enter(&mut out,get(&p,v,GHOSTIF_THEN_STEPS),STEPS);
+    }
+    if k == GHOSTKIND_MATCH {
+        let arms = get(&p,v,GHOSTMATCH_ARMS);
+        let mut i = len(&p,arms);
+        while i > 0 { i -= 1; enter(&mut out,get(&p,item(&p,arms,i),GHOSTARM_STEPS),STEPS); }
+    }
+}
+fn walk_statement(p: &Image, s: u64, out: &mut Walk) uses alloc {
+    let node = get(&p,s,STMT_KIND);
+    let k = tag(&p,node);
+    let v = payload(&p,node);
+    if k == STMTKIND_CALL { push(&mut out.callees,payload(&p,get(&p,v,STMTCALL_CALLEE))); }
+    if k == STMTKIND_IF {
+        enter(&mut out,get(&p,v,STMTIF_ELSE_BLOCK),BLOCK);
+        enter(&mut out,get(&p,v,STMTIF_THEN_BLOCK),BLOCK);
+    }
+    if k == STMTKIND_SWITCH {
+        let arms = get(&p,v,STMTSWITCH_ARMS);
+        let mut j = len(&p,arms);
+        while j > 0 { j -= 1; enter(&mut out,get(&p,item(&p,arms,j),SWITCHARM_BODY),BLOCK); }
+    }
+    if k == STMTKIND_WHILE {
+        enter(&mut out,get(&p,v,STMTWHILE_BODY),BLOCK);
+        enter(&mut out,get(&p,v,STMTWHILE_HEAD),BLOCK);
+    }
+    if k == STMTKIND_GHOST { walk_step(&p,v,get(&p,s,STMT_SITE),get(&p,s,STMT_SPAN),&mut out); }
+}
+fn walk(p: &Image, list: u64, kind: u64, out: &mut Walk) uses alloc {
+    enter(&mut out,list,kind);
+    while out.depth > 0 {
+        let top = OPEN*(out.depth-1);
+        let own = out.open[top];
+        let at = out.open[top+1] as usize;
+        if at == len(&p,own) { out.depth -= 1; continue; }
+        out.open[top+1] = (at as u64)+1;
+        let x = item(&p,own,at);
+        if out.open[top+2] == BLOCK { walk_statement(&p,x,&mut out); continue; }
+        walk_step(&p,get(&p,x,GHOSTSTMT_KIND),get(&p,x,GHOSTSTMT_SITE),get(&p,x,GHOSTSTMT_SPAN),&mut out);
+    }
+}
+
+fn add_entry(l: &mut Ledger, kind: u64, id: u64, span: u64, text: u64) uses alloc {
+    push(&mut l.entries,kind);
+    push(&mut l.entries,id);
+    push(&mut l.entries,span);
+    push(&mut l.entries,text);
+}
+
+fn joined_clauses(p: &Image, locals: u64, list: u64, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..len(&p,list) {
+        if i > 0 { cat(&mut out,b"; "); }
+        val_print::put_spec(&p,locals,get(&p,item(&p,list,i),CLAUSE_PROP),&mut out);
+    }
+}
+
+// Add a member to an ascending list without duplicates.
+fn add_member(list: &mut Vec<u64>, x: u64) uses alloc {
+    for i in 0usize..list.len() { if list[i] == x { return; } }
+    push(&mut list,x);
+    let mut i = list.len()-1;
+    while i > 0 && list[i-1] > x { list[i] = list[i-1]; i -= 1; }
+    list[i] = x;
+}
+
+// The entries and calls of one row. `direct` collects row and identity.
+fn scan(w: &mut World, l: &mut Ledger, row: u64, named: u64, locals: u64, body: u64, steps: u64, direct: &mut Vec<u64>, calls: &mut Vec<u64>) uses alloc {
+    let mut found = Walk { steps: vec_new(), callees: vec_new(), open: vec_new(), depth: 0 };
+    if body != 0 { walk(&w.p,body-1,BLOCK,&mut found); }
+    if steps != 0 { walk(&w.p,steps-1,STEPS,&mut found); }
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let lemmas = get(&w.p,w.p.root,PROGRAM_LEMMAS);
+    let mut called: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < found.steps.len() {
+        let node = found.steps[i+2];
+        let v = payload(&w.p,node);
+        if tag(&w.p,node) == GHOSTKIND_ASSUME {
+            let mut text: Vec<u8> = vec_new();
+            core_types::put_name(&w.p,named,&mut text);
+            cat(&mut text,b"#s");
+            cat_number(&mut text,found.steps[i]);
+            let id = name(&text,&mut w.t);
+            let mut shown: Vec<u8> = vec_new();
+            val_print::put_spec(&w.p,locals,get(&w.p,v,GHOSTASSUME_PROP),&mut shown);
+            let statement_name = name(&shown,&mut w.t);
+            add_entry(&mut l,LEDGER_ASSUME,id,found.steps[i+1],statement_name);
+            push(&mut direct,row);
+            push(&mut direct,id);
+        }
+        if tag(&w.p,node) == GHOSTKIND_LEMMACALL {
+            let k = get(&w.p,v,GHOSTCALL_LEMMA);
+            if k < len(&w.p,lemmas) as u64 {
+                let target = item(&w.p,lemmas,k as usize);
+                if get(&w.p,target,LEMMA_BODY) == 0 {
+                    let mut text: Vec<u8> = vec_new();
+                    core_types::put_name(&w.p,get(&w.p,target,LEMMA_NAME),&mut text);
+                    push(&mut direct,row);
+                    push(&mut direct,name(&text,&mut w.t));
+                } else {
+                    let member = (len(&w.p,fns) as u64)+k;
+                    add_member(&mut called,member);
+                }
+            }
+        }
+        i += 3;
+    }
+    for j in 0usize..found.callees.len() {
+        let k = found.callees[j];
+        if k >= len(&w.p,fns) as u64 { continue; }
+        if get(&w.p,item(&w.p,fns,k as usize),FUNC_INTRINSIC) != 0 { continue; }
+        add_member(&mut called,k);
+    }
+    for j in 0usize..called.len() { if called[j] != row { push(&mut calls,called[j]); } }
+}
+
+// Complete the set of a row and of every row that it reaches. A chain of
+// calls can be as long as the program, so the rows on the way are kept in a
+// list, each with the position of its next call and its own collection. No
+// limit may stop this: a set that is cut hides an assumption.
+fn close(l: &mut Ledger, first: usize) uses alloc {
+    let w = l.width;
+    let mut rows: Vec<u64> = vec_new();
+    let mut next: Vec<u64> = vec_new();
+    let mut acc: Vec<u64> = vec_new();
+    let mut depth = 0usize;
+    let mut row = first;
+    let mut fresh = true;
+    while fresh || depth > 0 {
+        if fresh {
+            // 1 while the row is on the way, 2 when its set is final. The set of
+            // a row on the way still holds the direct entries only, so a caller
+            // in a cycle takes those.
+            l.done[row] = 1;
+            if depth == rows.len() {
+                push(&mut rows,0);
+                push(&mut next,0);
+                for k in 0usize..w { push(&mut acc,0); }
+            }
+            rows[depth] = row as u64;
+            next[depth] = l.starts[row] as u64;
+            for k in 0usize..w { acc[depth*w+k] = l.sets[row*w+k]; }
+            depth += 1;
+            fresh = false;
+        }
+        let top = depth-1;
+        row = rows[top] as usize;
+        let at = next[top] as usize;
+        if at == l.starts[row+1] {
+            for k in 0usize..w { l.sets[row*w+k] = acc[top*w+k]; }
+            l.done[row] = 2;
+            depth = top;
+            continue;
+        }
+        let callee = l.calls[at] as usize;
+        if l.done[callee] == 0 { row = callee; fresh = true; continue; }
+        for k in 0usize..w { if l.sets[callee*w+k] != 0 { acc[top*w+k] = 1; } }
+        next[top] = (at as u64)+1;
+    }
+}
+
+// Every set, from the direct entries of each row.
+fn close_all(l: &mut Ledger) uses alloc {
+    let n = l.starts.len()-1;
+    for row in 0usize..n { push(&mut l.done,0); }
+    for row in 0usize..n { if l.done[row] == 0 { close(&mut l,row); } }
+}
+
+pub fn ledger(w: &mut World) -> Ledger uses alloc {
+    let mut l = Ledger { entries: vec_new(), sets: vec_new(), width: 0, calls: vec_new(), starts: vec_new(), done: vec_new() };
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let lemmas = get(&w.p,w.p.root,PROGRAM_LEMMAS);
+    let nf = len(&w.p,fns);
+    let nl = len(&w.p,lemmas);
+    let mut direct: Vec<u64> = vec_new();
+    let mut lemma_calls: Vec<u64> = vec_new();
+    let mut fn_calls: Vec<u64> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let ready = vec_try_reserve(&mut ends,nl);
+    assert ready;
+    for i in 0usize..nl {
+        let d = item(&w.p,lemmas,i);
+        let named = get(&w.p,d,LEMMA_NAME);
+        let locals = get(&w.p,d,LEMMA_LOCALS);
+        let body = get(&w.p,d,LEMMA_BODY);
+        if body == 0 {
+            let mut id_text: Vec<u8> = vec_new();
+            core_types::put_name(&w.p,named,&mut id_text);
+            let id = name(&id_text,&mut w.t);
+            let mut text: Vec<u8> = vec_new();
+            cat(&mut text,b"axiom ");
+            cat(&mut text,&id_text);
+            cat(&mut text,b": requires [");
+            joined_clauses(&w.p,locals,get(&w.p,d,LEMMA_REQUIRES),&mut text);
+            cat(&mut text,b"] ensures [");
+            joined_clauses(&w.p,locals,get(&w.p,d,LEMMA_ENSURES),&mut text);
+            cat(&mut text,b"]");
+            let shown = name(&text,&mut w.t);
+            let at = get(&w.p,d,LEMMA_SPAN);
+            add_entry(&mut l,LEDGER_AXIOM,id,at,shown);
+        }
+        scan(&mut w,&mut l,(nf+i) as u64,named,locals,0,body,&mut direct,&mut lemma_calls);
+        vec_push(&mut ends,lemma_calls.len());
+    }
+    // Rows of functions come first.
+    let room = vec_try_reserve(&mut l.starts,nf+nl+1);
+    assert room;
+    vec_push(&mut l.starts,0usize);
+    for i in 0usize..nf {
+        let d = item(&w.p,fns,i);
+        if get(&w.p,d,FUNC_INTRINSIC) == 0 {
+            let named = get(&w.p,d,FUNC_NAME);
+            let locals = get(&w.p,d,FUNC_LOCALS);
+            let body = get(&w.p,d,FUNC_BODY);
+            scan(&mut w,&mut l,i as u64,named,locals,body,0,&mut direct,&mut fn_calls);
+        }
+        let part = fn_calls.len();
+        vec_push(&mut l.starts,part);
+    }
+    let shift = fn_calls.len();
+    for i in 0usize..shift { push(&mut l.calls,fn_calls[i]); }
+    for i in 0usize..lemma_calls.len() { push(&mut l.calls,lemma_calls[i]); }
+    for i in 0usize..nl { vec_push(&mut l.starts,ends[i]+shift); }
+    l.width = l.entries.len()/LEDGER;
+    if l.width == 0 { return l; }
+    for i in 0usize..(nf+nl)*l.width { push(&mut l.sets,0); }
+    let mut i = 0usize;
+    while i < direct.len() {
+        // A repeated identity counts as its last entry.
+        let mut found = l.width;
+        for k in 0usize..l.width { if l.entries[LEDGER*k+1] == direct[i+1] { found = k; } }
+        if found < l.width { let at = (direct[i] as usize)*l.width+found; l.sets[at] = 1; }
+        i += 2;
+    }
+    close_all(&mut l);
+    l
+}
+
+#[test]
+fn a_dependency_passes_any_number_of_calls() uses alloc {
+    let mut l = Ledger { entries: vec_new(), sets: vec_new(), width: 4, calls: vec_new(), starts: vec_new(), done: vec_new() };
+    // Rows 0 to 9999 are a chain with an entry at its end. The row 10000 calls
+    // two rows that call 10003. The rows 10004 to 10006 are a cycle, and the
+    // last one of them also calls 10003.
+    let more = [10001u64,10002,0, 10003,0,0, 10003,0,0, 0,0,0, 10005,0,0, 10006,0,0, 10003,10004,0];
+    let room = vec_try_reserve(&mut l.starts,10008);
+    assert room;
+    vec_push(&mut l.starts,0usize);
+    for i in 0u64..10000 {
+        if i < 9999 { push(&mut l.calls,i+1); }
+        let end = l.calls.len();
+        vec_push(&mut l.starts,end);
+    }
+    for i in 0usize..7 {
+        for j in 0usize..3 { if more[3*i+j] != 0 { push(&mut l.calls,more[3*i+j]); } }
+        let end = l.calls.len();
+        vec_push(&mut l.starts,end);
+    }
+    for i in 0usize..40028 { push(&mut l.sets,0); }
+    l.sets[4*9999] = 1;
+    l.sets[4*10003+1] = 1;
+    l.sets[4*10005+2] = 1;
+    l.sets[4*10004+3] = 1;
+    close_all(&mut l);
+    let mut short = 0usize;
+    for i in 0usize..10000 { if l.sets[4*i] != 1 || l.sets[4*i+1] != 0 { short += 1; } }
+    assert short == 0;
+    // Columns 0 to 3 of the rows 10000 to 10006. The rows of the cycle that
+    // meet its first row again take the direct entry of that one.
+    let want = [0u64,1,0,0, 0,1,0,0, 0,1,0,0, 0,1,0,0, 0,1,1,1, 0,1,1,1, 0,1,0,1];
+    for i in 0usize..28 { assert l.sets[40000+i] == want[i]; }
+}

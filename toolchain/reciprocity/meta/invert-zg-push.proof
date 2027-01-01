@@ -1,0 +1,83 @@
+; The exact branch a successful insert must supply to ZcSearch.
+(def ZgAddCase (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView BiI PdUnary CxMux MsWord MsWord MsWord BiI
+                   RwAddr BiI CxEnd Prop Prop)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      h RwAddr b BiI ok CxEnd R Prop
+    (Pi n BiI M RwAddr l MsWord f MsWord
+      (let z (FvAddr word at n) (let U (view (CxPut pick M (ptr q) z))
+        (-> (EzInsert raw key flag word idx at n (view h) U (ErStore k x y l f (h (ptr q))))
+            (ZcSame L (FbAt ptr h) (FbAt ptr M))
+            (CxOk (ZcWrite ptr pick L q z) M b ok) R))))))
+
+; A successful block has one destination array and one post-write
+; heap. Allocation, metadata and the two layout witnesses remain
+; explicit. Both generated bounds checks precede publication.
+(def ZgPush (-> DzRaw RwKey RwFlag RwAddr JfAddr CxView BiI PdUnary CxMux
+                MsWord MsWord MsWord BiI BiI RwAddr BiI MsWord CxCmd)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI H RwAddr actual BiI link MsWord
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (let end (at (BiS n) BiZ) (let z (FvAddr word at n)
+      (Pi R Prop (-> (Pi A PdUnary M RwAddr l MsWord f MsWord
+        (let G (FbAt A M) (let U (view (CxPut pick M (ptr q) z))
+          (-> (EzBlock H (at n BiZ) (ErStore k x y l f link) G actual)
+              (DzRange raw key flag word at (BiS n) G U)
+              (Pi i BiI (-> (BiLe BiZ i) (BiLt i end)
+                (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (A i))))))
+              (ZgWrites A BiZ end pick h M)
+              (CxCheck (BiLt q L) (ZcWrite ptr pick L q z) M b ok no trap) R))))
+          (-> (no h b) R) (-> trap R) R))))))
+
+; Re-read the original head, then derive the insert and preserved buckets.
+(thm ZgPushed
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI data PdUnary cap BiI limit BiI H RwAddr actual BiI h RwAddr b BiI ok CxEnd
+    (let S (view h) (let F (FbAt data h) (let a (at n BiZ) (let end (at (BiS n) BiZ)
+    (let push (ZgPush raw key flag word at view L ptr pick k x y q n H actual)
+      (-> (CxPick pick)
+          (JfStride at IaEight)
+          (BiNat n)
+          (DzRange raw key flag word at n F S)
+          (JwRange word idx end)
+          (HvValid a cap limit)
+          (Pi Q IlReady (-> (Q H actual) (EzReserve F a end cap limit Q)))
+          (CxOk (CxGet ptr L q push) h b ok)
+          (Pi R Prop (-> (ZgAddCase raw key flag word idx at view L ptr pick k x y q h b ok R) R)))))))))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      n BiI data PdUnary cap BiI limit BiI H RwAddr actual BiI h RwAddr b BiI ok CxEnd
+    (let S (view h) (let F (FbAt data h) (let a (at n BiZ) (let end (at (BiS n) BiZ)
+    (let push (ZgPush raw key flag word at view L ptr pick k x y q n H actual)
+    (fn mux (CxPick pick)
+        stride (JfStride at IaEight)
+        count (BiNat n)
+        pre (DzRange raw key flag word at n F S)
+        range (JwRange word idx end)
+        valid (HvValid a cap limit)
+        keep (Pi Q IlReady (-> (Q H actual) (EzReserve F a end cap limit Q)))
+        run (CxOk (CxGet ptr L q push) h b ok)
+      (fn R Prop add (ZgAddCase raw key flag word idx at view L ptr pick k x y q h b ok R)
+      (let p (h (ptr q)) (let z (FvAddr word at n) (let write (ZcWrite ptr pick L q z)
+        (right (BiLt q L) (CxOk (push p) h b ok) (CxRead ptr L q push h b ok run) R
+          (fn A PdUnary M RwAddr l MsWord f MsWord
+          (let G (FbAt A M) (let U (view (CxPut pick M (ptr q) z))
+          (let r (ErStore k x y l f p)
+          (fn block (EzBlock H a r G actual)
+              post (DzRange raw key flag word at (BiS n) G U)
+              apart (Pi i BiI (-> (BiLe BiZ i) (BiLt i end)
+                (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (A i))))))
+              writes (ZgWrites A BiZ end pick h M)
+              publish (CxOk (CxCheck (BiLt q L) write) M b ok)
+            (add n M l f
+              (ZgInsert raw key flag word idx at n S U r F cap limit G actual
+                stride count range valid pre post
+                (keep (fn B RwAddr size BiI (And (BiEq size actual) (EzBlock B a r G size)))
+                  (pair (BiEq actual actual) (EzBlock H a r G actual) (BiRefl actual) block)))
+              (ZgUnchanged L ptr pick h M mux
+                (ZgOutside L ptr pick h M A BiZ end apart writes))
+              (right (BiLt q L) (CxOk write M b ok)
+                (CxChecked (BiLt q L) write M b ok publish))))))))
+          (fn failed False (failed R)) (fn trap False (trap R)))))))))))))))

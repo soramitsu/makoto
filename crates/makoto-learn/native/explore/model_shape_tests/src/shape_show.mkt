@@ -1,0 +1,132 @@
+use ml_buffer::Buffer;
+use ml_model_shape::{Options, at, band, fit};
+use ml_vec::push;
+
+pub fn shape_of(kind: usize) -> CurveShape {
+    match kind {
+        0 => CurveShape::Rising,
+        1 => CurveShape::Falling,
+        2 => CurveShape::Convex,
+        3 => CurveShape::Concave,
+        4 => CurveShape::RisingConvex,
+        5 => CurveShape::RisingConcave,
+        6 => CurveShape::FallingConvex,
+        _ => CurveShape::FallingConcave,
+    }
+}
+
+fn put(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    b.uint(f64_to_bits(x));
+}
+
+fn put_count(b: &mut Buffer, name: &[u8], n: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    b.uint(n as u64);
+}
+
+fn put_numbers(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        b.uint(f64_to_bits(v[i]));
+        b.byte(44);
+    }
+}
+
+fn line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = b;
+    c.byte(10);
+    let t = c.finish()?;
+    print_bytes(&t);
+    Ok(())
+}
+
+pub fn show_numbers(name: &[u8], v: &[f64]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    b.text(&name);
+    put_numbers(&mut b, "v", &v);
+    line(b)
+}
+
+pub fn show_data(id: usize, xs: &[f64], ys: &[f64], ws: &[f64]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    b.text("data ");
+    b.uint(id as u64);
+    put_numbers(&mut b, "xs", &xs);
+    put_numbers(&mut b, "ys", &ys);
+    put_numbers(&mut b, "ws", &ws);
+    line(b)
+}
+
+pub fn show_shape(
+    id: usize,
+    xs: &[f64],
+    ys: &[f64],
+    ws: &[f64],
+    kind: usize,
+    degree: usize,
+    choice: Smoothing,
+    draws: usize,
+) -> Result<(), Error> {
+    let o = Options { segments: 6, degree: degree, order: 2, choice: choice };
+    let c = fit(&xs, &ys, &ws, shape_of(kind), &o)?;
+    let mut b = Buffer::new();
+    b.text("shape ");
+    b.uint(id as u64);
+    put_count(&mut b, "kind", kind);
+    put_count(&mut b, "segments", o.segments);
+    put_count(&mut b, "degree", o.degree);
+    put_count(&mut b, "order", o.order);
+    put(&mut b, "penalty", c.plain.statistics.penalty);
+    put(&mut b, "variance", c.plain.statistics.variance);
+    put_numbers(&mut b, "plain", &c.plain.coefficients);
+    put_numbers(&mut b, "coefficients", &c.coefficients);
+    b.text(" held#=");
+    for i in 0..c.held.len() {
+        b.uint(if c.held[i] { 1u64 } else { 0u64 });
+        b.byte(44);
+    }
+    put_numbers(&mut b, "multipliers", &c.multipliers);
+    put_numbers(&mut b, "fitted", &c.fitted);
+    put_numbers(&mut b, "residuals", &c.residuals);
+    put(&mut b, "freedom", c.freedom);
+    put(&mut b, "residual_squares", c.residual_squares);
+    put(&mut b, "distance", c.distance);
+    let mut places: Vec<f64> = vec_new();
+    let mut values: Vec<f64> = vec_new();
+    let mut slopes: Vec<f64> = vec_new();
+    let mut bends: Vec<f64> = vec_new();
+    for i in 0..9usize {
+        let u = 0.125 * (i as% f64);
+        let x = c.plain.low + u * (c.plain.high - c.plain.low);
+        let p = at(&c, x);
+        push(&mut places, x)?;
+        push(&mut values, p.value)?;
+        push(&mut slopes, p.slope)?;
+        push(&mut bends, p.bend)?;
+    }
+    put_numbers(&mut b, "places", &places);
+    put_numbers(&mut b, "values", &values);
+    put_numbers(&mut b, "slopes", &slopes);
+    put_numbers(&mut b, "bends", &bends);
+    if draws > 0 {
+        let l = band(&c, &places, 0.9, draws, 5)?;
+        put_numbers(&mut b, "low", &l.low);
+        put_numbers(&mut b, "high", &l.high);
+    }
+    line(b)
+}

@@ -1,0 +1,169 @@
+// Train a deliberately biased ranking from two size-ordered programs.
+// Derive the labels independently of the teacher used for interventions.
+use program::Step;
+use search::Stats;
+
+fn answer(task: usize, x: u64, y: u64) -> u64 {
+    if task == 23 { return (x*y)%256; }
+    if task == 26 { return x ^ y; }
+    assert task == 21;
+    (x+y)%256
+}
+
+fn fit(task: usize, budget: usize, table: &[usize], stats: &mut Stats,
+       code: &mut Vec<Step>) -> usize uses alloc {
+    let rows = [23u64,35, 23,89, 120,10, 0,2, 29,30];
+    let widths = [8usize,8];
+    let mut labels = [0u64;5];
+    for i in 0usize..5 { labels[i] = answer(task,rows[2*i],rows[2*i+1]); }
+    let mode = if table.len() == 0 { 0usize } else { 1usize };
+    let mut trace: Vec<u64> = vec_new();
+    let status = interventions::learn(task,&rows,&labels,&widths,8,mode,budget,
+                                      &table,&mut stats,&mut trace,&mut code);
+    assert stats.work <= budget && stats.queries == 4 && trace.len() == 8;
+    // The product discovers y first. The other teachers request (23,0)
+    // three times. Even an exhausted retry must have exactly this trace.
+    let product = [0u64,0, 23,0, 0,35, 23,35];
+    let usual = [0u64,0, 23,0, 23,0, 23,0];
+    for i in 0usize..8 {
+        let expected = if task == 23 { product[i] } else { usual[i] };
+        assert trace[i] == expected;
+    }
+    if status == bank::FOUND {
+        for i in 0usize..4 {
+            let expected = answer(task,trace[2*i],trace[2*i+1]);
+            assert program::predict(&code,&trace[2*i..2*i+2]) == expected as u128;
+        }
+        for i in 0usize..5 {
+            assert program::predict(&code,&rows[2*i..2*i+2]) == labels[i] as u128;
+        }
+    }
+    status
+}
+
+#[test]
+fn a_biased_ranking_retries_in_size_order_without_querying_again() uses alloc {
+    let mut counts = [0usize;600];
+    let mut table = [0usize;600];
+    let mut product: Vec<Step> = vec_new();
+    let mut xor: Vec<Step> = vec_new();
+    let mut training = search::zero();
+    assert fit(23,16777216,&table[0..0],&mut training,&mut product) == bank::FOUND;
+    assert fit(26,16777216,&table[0..0],&mut training,&mut xor) == bank::FOUND;
+    for i in 0usize..7 {
+        assert costs::record(&product,&mut counts);
+        assert costs::record(&xor,&mut counts);
+    }
+    assert costs::finish(&counts,&mut table);
+
+    let mut size = search::zero();
+    let mut baseline: Vec<Step> = vec_new();
+    assert fit(21,16777216,&table[0..0],&mut size,&mut baseline) == bank::FOUND;
+    assert size.selected == 1 && size.rounds == 1 && size.size_work == size.work;
+    let mut stats = search::zero();
+    let mut retry: Vec<Step> = vec_new();
+    assert fit(21,4*size.work,&table,&mut stats,&mut retry) == bank::FOUND;
+    assert stats.selected == 1 && stats.fallbacks == 1;
+    assert stats.rounds == size.rounds+1 && stats.candidates > size.candidates;
+    assert stats.work > 3*size.work && stats.size_work == size.work;
+    assert patches::same(&baseline,&retry) == Some(true);
+    assert retry.len() == baseline.len();
+    for i in 0usize..retry.len() {
+        let a = retry[i];
+        let b = baseline[i];
+        assert a.op == b.op && a.width == b.width;
+        assert a.a == b.a && a.b == b.b && a.c == b.c;
+    }
+
+    // Six units in the learned order and the two reserved for size order.
+    let mut short = search::zero();
+    let mut failed: Vec<Step> = vec_new();
+    assert fit(21,8,&table,&mut short,&mut failed) == bank::WORK;
+    assert short.work == 8 && short.size_work == 2;
+    assert short.fallbacks == 1 && short.rounds == 2;
+    assert short.selected == 0 && failed.len() == 0;
+}
+
+// Rebuild each witness panel from the first mismatch. Count a single
+// search at a time so the scheduler's aggregate counters are checked
+// against the sum and maximum of the individual rounds.
+fn recount(x: &[u64], y: &[u64], table: &[usize], total: &Stats) uses alloc {
+    let widths = [8usize,8];
+    let mut ids = [0usize;330];
+    let mut candidates = 0usize;
+    let mut peak = 0usize;
+    let mut work = 0usize;
+    for k in 0usize..y.len() {
+        let mut single = search::zero();
+        let mut code: Vec<Step> = vec_new();
+        assert search::solve(&x,&y,&widths,8,&ids[0..k+1],&table,false,16777216,
+                             &mut single,&mut code) == bank::FOUND;
+        assert single.rounds == 1;
+        candidates += single.candidates;
+        work += single.work;
+        if single.peak_classes > peak { peak = single.peak_classes; }
+        let mut failure = y.len();
+        for i in 0usize..y.len() {
+            if program::predict(&code,&x[2*i..2*i+2]) != y[i] as u128 { failure = i; break; }
+        }
+        if failure == y.len() {
+            assert total.rounds == k+1 && total.candidates == candidates;
+            assert total.peak_classes == peak && total.work == work;
+            return;
+        }
+        assert k+1 < y.len();
+        ids[k+1] = failure;
+    }
+    assert false;
+}
+
+fn divide(x: u64, y: u64) -> u64 { if y == 0 { 0u64 } else { x/y } }
+
+#[test]
+fn learned_order_preserves_lazy_division_and_counts_every_candidate() uses alloc {
+    let widths = [8usize,8];
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    let mut x = [0u64;660];
+    let mut y = [0u64;330];
+    for i in 0usize..128 {
+        x[2*i] = ((i*13+1)%256) as u64;
+        x[2*i+1] = (i%13) as u64;
+        y[i] = divide(x[2*i],x[2*i+1]);
+    }
+    let mut trace: Vec<u64> = vec_new();
+    let mut stats = search::zero();
+    let mut code: Vec<Step> = vec_new();
+    let mut n = 128usize;
+    while true {
+        let status = interventions::resume_ranked(&x[0..256],&y[0..128],&widths,8,1,16777216,
+                         &table,&y[128..n],&mut trace,&mut stats,&mut code);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && trace.len() == 2*(n-127) && n < y.len();
+        x[2*n] = trace[trace.len()-2];
+        x[2*n+1] = trace[trace.len()-1];
+        y[n] = divide(x[2*n],x[2*n+1]);
+        n += 1;
+    }
+    assert stats.queries == n-128 && stats.fallbacks == 0 && stats.selected == 2;
+    recount(&x[0..2*n],&y[0..n],&table,&stats);
+    let mut row = [0u64;2];
+    for a in 0usize..256 {
+        row[0] = a as u64;
+        for b in 0usize..256 {
+            row[1] = b as u64;
+            assert program::predict(&code,&row) == divide(row[0],row[1]) as u128;
+        }
+    }
+    let budgets = [0usize,16777217];
+    for i in 0usize..2 {
+        let mut prior = stats;
+        let mut requests: Vec<u64> = vec_new();
+        let mut failed: Vec<Step> = vec_new();
+        assert interventions::resume_ranked(&x[0..256],&y[0..128],&widths,8,1,budgets[i],
+                       &table,&y[0..0],&mut requests,&mut prior,&mut failed) == bank::INVALID;
+        assert requests.len() == 0 && failed.len() == 0;
+        assert prior.work == 0 && prior.queries == 0 && prior.selected == 0 && prior.size_work == 0;
+        assert prior.rounds == 0 && prior.candidates == 0 && prior.peak_classes == 0 && prior.fallbacks == 0;
+    }
+}

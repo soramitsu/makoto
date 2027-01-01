@@ -1,0 +1,84 @@
+
+; F is a mathematical total view of a finite buffer, with zero as
+; padding. A runtime read is required only for an index below len.
+; Padding never requires a load from unallocated storage.
+(def NwVView (-> RwAddr BiI RwAddr Prop)
+  (fn buf RwAddr len BiI F RwAddr
+    (Pi i BiI (And (-> (BiLt i len) (McWordEq (F i) (buf i)))
+                   (Or (BiLt i len) (McWordEq (F i) McZero))))))
+(def NwVDifferent (-> RwAddr BiI BiI RwAddr Prop)
+  (fn buf RwAddr len BiI pos BiI out RwAddr
+    (Pi i BiI (-> (BiLt i len) (BiNe i pos) (McWordEq (buf i) (out i))))))
+(def NwVWrite (-> RwAddr BiI BiI MsWord RwAddr BiI Prop)
+  (fn F RwAddr len BiI pos BiI x MsWord G RwAddr after BiI
+    (Pi p Prop (-> (Pi buf RwAddr out RwAddr
+      (-> (NwVView buf len F) (NwVView out after G)
+          (McWordEq (out pos) x) (NwVDifferent buf len pos out) p)) p))))
+(thm NwVRead
+  (Pi buf RwAddr len BiI F RwAddr i BiI
+    (-> (NwVView buf len F) (BiLt i len) (McWordEq (F i) (buf i))))
+  (fn buf RwAddr len BiI F RwAddr i BiI view (NwVView buf len F)
+    (left (-> (BiLt i len) (McWordEq (F i) (buf i)))
+          (Or (BiLt i len) (McWordEq (F i) McZero)) (view i))))
+(thm NwVMask
+  (Pi buf RwAddr len BiI F RwAddr i BiI
+    (-> (NwVView buf len F) (Or (BiLt i len) (McWordEq (F i) McZero))))
+  (fn buf RwAddr len BiI F RwAddr i BiI view (NwVView buf len F)
+    (right (-> (BiLt i len) (McWordEq (F i) (buf i)))
+           (Or (BiLt i len) (McWordEq (F i) McZero)) (view i))))
+(thm NwVUpdate
+  (Pi F RwAddr len BiI pos BiI x MsWord G RwAddr after BiI
+    (-> (NwVWrite F len pos x G after)
+        (BiLe len after) (BiLt pos after)
+        (Pi i BiI (-> (BiNe i pos) (BiLt i after) (BiLt i len)))
+        (JfPush F pos x G)))
+  (fn F RwAddr len BiI pos BiI x MsWord G RwAddr after BiI
+      run (NwVWrite F len pos x G after) grows (BiLe len after) hit (BiLt pos after)
+      before (Pi i BiI (-> (BiNe i pos) (BiLt i after) (BiLt i len)))
+    (run (JfPush F pos x G)
+      (fn buf RwAddr out RwAddr src (NwVView buf len F) dst (NwVView out after G)
+          wrote (McWordEq (out pos) x) old (NwVDifferent buf len pos out)
+        (pair (McWordEq (G pos) x) (Pi i BiI (-> (BiNe i pos) (McWordEq (F i) (G i))))
+          (RwTrans (G pos) (out pos) x (NwVRead out after G pos dst hit) wrote)
+          (fn i BiI ne (BiNe i pos)
+            (let eq (McWordEq (F i) (G i))
+            (let live (fn lt (BiLt i len)
+              (RwTrans (F i) (buf i) (G i) (NwVRead buf len F i src lt)
+                (RwTrans (buf i) (out i) (G i) (old i lt ne)
+                  (McBack (G i) (out i) (NwVRead out after G i dst (BiTrans (BiS i) len after lt grows))))))
+              (NwVMask buf len F i src eq live
+                (fn zero (McWordEq (F i) McZero)
+                  (NwVMask out after G i dst eq
+                    (fn lt (BiLt i after) (live (before i ne lt)))
+                    (fn none (McWordEq (G i) McZero)
+                      (RwTrans (F i) McZero (G i) zero (McBack (G i) McZero none))))))))))))))
+
+
+(thm NwVPush
+  (-> BiInj (Pi F RwAddr len BiI x MsWord G RwAddr
+    (-> (NwVWrite F len len x G (BiS len)) (JfPush F len x G))))
+  (fn inj BiInj F RwAddr len BiI x MsWord G RwAddr push (NwVWrite F len len x G (BiS len))
+    (NwVUpdate F len len x G (BiS len) push (BiNext len len (BiSelf len)) (BiSelf (BiS len))
+      (fn i BiI ne (BiNe i len) lt (BiLt i (BiS len))
+        (RwSplit i len (BiDown inj i len lt) (BiLt i len)
+          (fn eq (BiEq i len) (ne eq (BiLt i len))) (fn prev (BiLt i len) prev))))))
+(thm NwVAssign
+  (Pi F RwAddr len BiI pos BiI x MsWord G RwAddr
+    (-> (BiLt pos len) (NwVWrite F len pos x G len) (JfPush F pos x G)))
+  (fn F RwAddr len BiI pos BiI x MsWord G RwAddr
+      hit (BiLt pos len) store (NwVWrite F len pos x G len)
+    (NwVUpdate F len pos x G len store (BiSelf len) hit
+      (fn i BiI ne (BiNe i pos) lt (BiLt i len) lt))))
+; Reservation may replace the backing buffer. Only earlier live
+; elements have to survive. Thus the old view remains a view.
+(thm NwVReserve
+  (Pi buf RwAddr len BiI F RwAddr moved RwAddr
+    (-> (NwVView buf len F) (Pi i BiI (-> (BiLt i len) (McWordEq (buf i) (moved i))))
+        (NwVView moved len F)))
+  (fn buf RwAddr len BiI F RwAddr moved RwAddr
+      src (NwVView buf len F) copied (Pi i BiI (-> (BiLt i len) (McWordEq (buf i) (moved i)))) i BiI
+    (pair (-> (BiLt i len) (McWordEq (F i) (moved i))) (Or (BiLt i len) (McWordEq (F i) McZero))
+      (fn lt (BiLt i len)
+        (RwTrans (F i) (buf i) (moved i) (NwVRead buf len F i src lt) (copied i lt)))
+      (NwVMask buf len F i src))))
+

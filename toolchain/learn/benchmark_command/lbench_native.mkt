@@ -1,0 +1,145 @@
+// Clang and the programs that it makes, in a private directory.
+//
+// Interface
+//   supported()               whether this system can measure at all
+//   arch(), os()              the names of this machine in a report
+//   directory(problem)        a new directory for one build, or empty
+//   discard(path)             remove it
+//   store(work, name, data, problem)      write one of its files
+//   run(work, c, what, problem)           what a program printed, or None
+//                             with the reason when it failed
+//   clang(work, flags, words, problem)    compile there
+//   flags(extra), run_source(text, extra, problem)
+//                             build and run one self-contained program
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use host::Command;
+
+const LARGEST_OUTPUT: usize = 1073741824;
+const FLAGS: [u8; 61] = b"-std=c11 -D_POSIX_C_SOURCE=200809L -O3 -fno-caret-diagnostics";
+
+pub fn supported() -> bool uses env {
+    let t = rc_target::native();
+    t == rc_target::MACOS_ARM64 || rc_target::is_linux(t)
+}
+
+pub fn arch() -> Vec<u8> uses alloc,env {
+    let t = rc_target::native();
+    if t == rc_target::LINUX_X86_64 || t == rc_target::WINDOWS_X86_64 { return cert_text::copy(b"x86_64"); }
+    cert_text::copy(b"aarch64")
+}
+
+pub fn os() -> Vec<u8> uses alloc,env {
+    if rc_target::is_linux(rc_target::native()) { return cert_text::copy(b"linux"); }
+    cert_text::copy(b"macos")
+}
+
+fn unstaged(code: i64, problem: &mut Vec<u8>) uses alloc,env {
+    let words = lmin_json::problem_of(code);
+    put(&mut problem,b"cannot stage native benchmark: ");
+    put(&mut problem,&words);
+}
+
+pub fn directory(problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let parent = host::temporary();
+    let path = match host::work_directory(&parent,b"run-") { Ok(made) => made, Err(e) => { unstaged(e,&mut problem); return vec_new(); }, };
+    path
+}
+
+pub fn discard(path: &[u8]) uses alloc,fs { if path.len() > 0 { let _r = host::remove_tree(&path,8); } }
+
+pub fn file(work: &[u8], name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}/{}",&work,&name,b"") }
+
+pub fn store(work: &[u8], name: &[u8], data: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let path = file(&work,&name);
+    // One caller after another has the same name.
+    let _gone = os_unlink(&path,path.len());
+    let rc = host::write_mode(&path,&data,0o644);
+    if rc == 0 { return true; }
+    let words = lmin_json::problem_of(rc);
+    put(&mut problem,&words);
+    false
+}
+
+// `exit status: 1` or `signal: 9 (SIGKILL)`.
+fn put_status(out: &mut Vec<u8>, status: i64) uses alloc {
+    if status < 256 { put(&mut out,b"exit status: "); cert_text::signed(&mut out,status); return; }
+    put(&mut out,b"signal: ");
+    cert_text::signed(&mut out,status-256);
+    let name = cert_text::word(b"- SIGHUP SIGINT SIGQUIT SIGILL SIGTRAP SIGABRT - SIGFPE SIGKILL - SIGSEGV - SIGPIPE SIGALRM SIGTERM",(status-256) as usize);
+    if name.len() > 1 { let words = fill(b" ({})",&name,b"",b""); put(&mut out,&words); }
+}
+
+fn trimmed(text: &[u8]) -> Vec<u8> uses alloc {
+    let out = match std::unicode::trim(&text) { Some(words) => words, None => { return vec_new(); }, };
+    out
+}
+
+pub fn run(work: &[u8], c: &mut Command, what: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    host::inherit(&mut c);
+    host::directory(&mut c,&work);
+    let mut done = host::run(&c,b"",host::FOREVER,LARGEST_OUTPUT);
+    if done.status < 0 {
+        let words = lmin_json::problem_of(done.status);
+        let text = fill(b"cannot run {}: {}",&what,&words,b"");
+        put(&mut problem,&text);
+        return None;
+    }
+    if done.status == 0 {
+        let printed = mem_replace(&mut done.out,vec_new());
+        return Some(printed);
+    }
+    let shown = cert_text::lossy(&done.err);
+    let mut status: Vec<u8> = vec_new();
+    put_status(&mut status,done.status);
+    let words = trimmed(&shown);
+    let text = fill(b"{} failed ({}): {}",&what,&status,&words);
+    put(&mut problem,&text);
+    None
+}
+
+fn add(c: &mut Command, words: &List) uses alloc {
+    for i in 0usize..cert_text::entries(&words) {
+        let one = cert_text::entry(&words,i);
+        host::arg(&mut c,&one);
+    }
+}
+
+// The words after the flags are separated by spaces.
+pub fn clang(work: &[u8], flags: &List, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut c = host::command(b"clang");
+    add(&mut c,&flags);
+    host::args(&mut c,&words);
+    let printed = match run(&work,&mut c,b"clang",&mut problem) { Some(text) => text, None => { return false; }, };
+    true
+}
+
+pub fn flags(extra: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..4 { let one = cert_text::word(&FLAGS,i); cert_text::push(&mut out,&one); }
+    for i in 0usize..cert_text::entries(&extra) { let one = cert_text::entry(&extra,i); cert_text::push(&mut out,&one); }
+    out
+}
+
+fn build_and_run(work: &[u8], text: &[u8], extra: &List, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    let mut why: Vec<u8> = vec_new();
+    if !store(&work,b"bench.c",&text,&mut why) {
+        put(&mut problem,b"cannot write native benchmark: ");
+        put(&mut problem,&why);
+        return None;
+    }
+    let list = flags(&extra);
+    if !clang(&work,&list,b"bench.c -o bench",&mut problem) { return None; }
+    let program = file(&work,b"bench");
+    let mut c = host::command(&program);
+    run(&work,&mut c,b"native benchmark",&mut problem)
+}
+
+pub fn run_source(text: &[u8], extra: &List, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    let work = directory(&mut problem);
+    if work.len() == 0 { return None; }
+    let printed = build_and_run(&work,&text,&extra,&mut problem);
+    discard(&work);
+    printed
+}

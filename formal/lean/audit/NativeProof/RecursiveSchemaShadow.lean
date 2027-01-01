@@ -1,14 +1,14 @@
 import audit.NativeProof.RecursiveSchemaCorpus
 import audit.NativeProof.RecursiveSchemaCheck
 
-/-! The walk identifies a variable by its binder identity. Without the binder
-check of `binder-scope.patch` it does not test that a quantifier, witness or
+/-! The walk identifies a variable by its binder identity. Without a check of
+scopes it does not test that a quantifier, witness or
 pattern binder differs from the enclosing binders. These terms reuse an
 identity along one scope chain. The walk accepts them, the `Scoped` hypothesis
 of the declaration theorem excludes them, and the first one has more than one
 interpretation under the concrete model. The binder check rejects both, so
-`accepts` holds for them exactly when the pinned Rust text lacks it
-(`binderScope = false`). Validated Core and Ukehi's fresh identity allocation
+`accepts` holds for them exactly when the source text lacks it
+(`binderScope = false`). Validated Core and the fresh identities of `binder`
 did not produce such terms in the inspected construction; that is a reading of
 the source, not a theorem. -/
 namespace NativeProof.RecursiveSchemas

@@ -1,0 +1,92 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// A sparse inverse of a covariance matrix: the graphical lasso.
+///
+/// For a covariance `S` and a penalty `l` this is the positive definite matrix `T` with the largest
+/// `ln det T - tr(S T) - l sum |t_ij|`, where the sum is over the elements beside the diagonal. For normal
+/// data `t_ij = 0` says that columns `i` and `j` are independent when all others are given, so the elements
+/// that are not 0 are the edges of a graph. There is exactly one such matrix for `l > 0` and
+/// a diagonal of `S` above 0, also when `S` is singular.
+///
+/// It is the solution exactly when `W = T^-1` satisfies, for every `i` and every `j` other than `i`,
+///
+/// - `w_ii = s_ii`,
+/// - `w_ij = s_ij + l sign(t_ij)` where `t_ij` is not 0,
+/// - `|w_ij - s_ij| <= l` where it is.
+///
+/// `violation` is the largest failure of these equations for the matrices that are returned, with a new
+/// inverse of `precision`, and not the last step of the search.
+///
+/// The search is that of Friedman, Hastie and Tibshirani (2008): `W` starts as `S` with the elements beside the
+/// diagonal moved toward 0, and one column after the other gets its best values, which is a lasso problem
+/// (`ml_model_descent`) for the coefficients `b` with `w_j = W b` and `T_j = -b t_jj`. `ln det W` rises with every column. The columns
+/// are first divided into groups with no `|s_ij| > l` between them. The elements of `T` between the groups are
+/// 0 (Witten, Friedman and Simon 2011), and each group is solved alone.
+
+#[derive(Copy)]
+pub struct Limits {
+    /// The largest violation that ends the search, in units of `sqrt(s_ii s_jj)`.
+    pub tolerance: f64,
+    /// The largest number of passes over the columns of a group.
+    pub passes: usize,
+}
+
+/// `1e-9` and 500.
+pub fn limits_default() -> Limits;
+
+pub struct Graph {
+    /// `T`. It is symmetric to the bit, and the elements for pairs without an edge are 0.
+    pub precision: Matrix,
+    /// The inverse of `precision`.
+    pub covariance: Matrix,
+    pub penalty: f64,
+    /// `ln det T` and `tr(S T)`.
+    pub log_determinant: f64,
+    pub trace: f64,
+    pub edges: usize,
+    /// The groups of columns that were solved alone, and the largest number of passes for one of them.
+    pub groups: usize,
+    pub passes: usize,
+    pub violation: f64,
+    pub converged: bool,
+    /// The last `W` of the search, from which `continued` starts.
+    pub last: Matrix,
+}
+
+pub spec fn graph_of(g: Graph, n: int) -> bool {
+    shaped(g.precision, n, n) && shaped(g.covariance, n, n) && shaped(g.last, n, n)
+}
+
+/// The graph for one penalty. `s` is symmetric, and the elements on and below the diagonal are read.
+///
+/// Correlations are the usual input, so that one penalty suits all columns. `Error::Domain` for a NaN or an
+/// infinity, for a number on the diagonal that is not above 0, for a penalty that is not above 0 or not finite,
+/// and when the search leaves the positive definite matrices, which a matrix `s` that is not semidefinite can cause.
+pub fn sparse_inverse(s: &Matrix, penalty: f64, o: Limits) -> Result<Graph, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => graph_of(g, s.rows as int),
+        Err(_) => true,
+    };
+
+/// The same from the result for another penalty and the same `s`, which takes fewer passes when the two are
+/// close. `W` starts as `S + (l' / l) (W - S)`, which satisfies the third condition for the new penalty.
+pub fn continued(s: &Matrix, penalty: f64, from: &Graph, o: Limits) -> Result<Graph, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => graph_of(g, s.rows as int),
+        Err(_) => true,
+    };
+
+/// One edge, `first < second`, with the partial correlation `-t_ij / sqrt(t_ii t_jj)`.
+#[derive(Copy)]
+pub struct Edge {
+    pub first: usize,
+    pub second: usize,
+    pub coefficient: f64,
+}
+
+/// The edges in the order of their first and second column.
+pub fn edges(g: &Graph) -> Result<Vec<Edge>, Error>
+    uses alloc;

@@ -1,0 +1,266 @@
+use ml_plot_date::{day_of, month_start, number_of};
+use ml_text::is_digit;
+use ml_texts::span;
+
+/// Seconds of a day.
+const DAY: i64 = 86400;
+
+/// A number of at most `most` digits that begins at `i`, and where it ends. The end is `i` when
+/// there is none or when it has more digits.
+#[derive(Copy)]
+struct Part {
+    value: i64,
+    end: usize,
+}
+
+fn part(s: &[u8], i: usize, most: usize) -> Part
+    ensures 0 <= result.value && result.value <= 9999
+    ensures result.end <= s.len() || result.end == i
+{
+    let none = Part { value: 0, end: i };
+    let mut v: i64 = 0;
+    let mut k = i;
+    while k < s.len() && is_digit(s[k])
+        invariant 0 <= v && v <= 9999
+        invariant k <= s.len() || k == i
+        decreases s.len() - k
+    {
+        v = v * 10 + (s[k] - 48) as i64;
+        k = k + 1;
+        if v > 9999 || k -% i > most {
+            return none;
+        }
+    }
+    Part { value: v, end: k }
+}
+
+/// The byte at `i`, or 0 behind the end.
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+/// The three parts of a date, the sign between them, and where it ends, which is 0 without one.
+#[derive(Copy)]
+struct Parts {
+    a: i64,
+    b: i64,
+    c: i64,
+    sign: u8,
+    end: usize,
+}
+
+fn parts(s: &[u8], order: Order) -> Parts
+    ensures 0 <= result.a && result.a <= 9999
+    ensures 0 <= result.b && result.b <= 9999
+    ensures 0 <= result.c && result.c <= 9999
+{
+    let none = Parts { a: 0, b: 0, c: 0, sign: 0, end: 0 };
+    let first = order == Order::Year;
+    let a = part(&s, 0, 4);
+    let sign = at(&s, a.end);
+    if a.end == 0 || first && a.end != 4 || !first && a.end > 2 {
+        return none;
+    }
+    if sign != 45 && sign != 46 && sign != 47 {
+        return none;
+    }
+    let from = a.end +% 1;
+    let b = part(&s, from, 2);
+    if b.end == from || at(&s, b.end) != sign {
+        return none;
+    }
+    let last = b.end +% 1;
+    let c = part(&s, last, 4);
+    let digits = c.end -% last;
+    if digits == 0 || digits > 4 || first && digits > 2 || !first && digits != 4 {
+        return none;
+    }
+    Parts { a: a.value, b: b.value, c: c.value, sign: sign, end: c.end }
+}
+
+pub fn time_of(s: &[u8], order: Order) -> Option<i64> {
+    let p = parts(&s, order);
+    if p.end == 0 {
+        return None;
+    }
+    let mut year = p.a;
+    let mut month = p.b;
+    let mut day = p.c;
+    if order != Order::Year {
+        year = p.c;
+        month = p.b;
+        day = p.a;
+    }
+    if order == Order::Month {
+        month = p.a;
+        day = p.b;
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return None;
+    }
+    let n = number_of(year, month, day);
+    if day > 28 && n >= month_start(year, month + 1) {
+        return None;
+    }
+    if p.end >= s.len() {
+        return Some(n * DAY);
+    }
+    match clock(&s, p.end) {
+        Some(t) => Some(n * DAY + t),
+        None => None,
+    }
+}
+
+/// The seconds that a time of the day states which begins with its `T` or space at `i` and goes to
+/// the end of the text.
+fn clock(s: &[u8], i: usize) -> Option<i64>
+    ensures match result {
+        Some(t) => -1000000 <= t && t <= 1000000,
+        None => true,
+    }
+{
+    let sign = at(&s, i);
+    if sign != 84 && sign != 32 {
+        return None;
+    }
+    let from = i +% 1;
+    let h = part(&s, from, 2);
+    if h.end == from || h.value > 24 || at(&s, h.end) != 58 {
+        return None;
+    }
+    let next = h.end +% 1;
+    let m = part(&s, next, 2);
+    if m.end == next || m.value > 59 {
+        return None;
+    }
+    let mut seconds: i64 = 0;
+    let mut end = m.end;
+    if at(&s, end) == 58 {
+        let last = end +% 1;
+        let c = part(&s, last, 2);
+        if c.end == last || c.value > 60 {
+            return None;
+        }
+        seconds = c.value;
+        end = fraction(&s, c.end);
+    }
+    match zone(&s, end) {
+        Some(away) => Some(moment(h.value, m.value, seconds) - away),
+        None => None,
+    }
+}
+
+/// The seconds of a time of the day, whose parts are at most 9999.
+fn moment(h: i64, m: i64, s: i64) -> i64
+    ensures 0 <= result && result <= 900000
+{
+    if h < 0 || h > 100 || m < 0 || m > 100 || s < 0 || s > 100 {
+        return 0;
+    }
+    h * 3600 + m * 60 + s
+}
+
+/// Where a point with digits behind it ends.
+fn fraction(s: &[u8], i: usize) -> usize {
+    if at(&s, i) != 46 {
+        return i;
+    }
+    let mut k = i +% 1;
+    while k < s.len() && is_digit(s[k])
+        decreases s.len() - k
+    {
+        k = k + 1;
+    }
+    k
+}
+
+/// The difference from universal time in seconds that stands from `i` to the end. Nothing there and
+/// a `Z` are 0.
+fn zone(s: &[u8], i: usize) -> Option<i64>
+    ensures match result {
+        Some(t) => -100000 <= t && t <= 100000,
+        None => true,
+    }
+{
+    if i >= s.len() {
+        return Some(0);
+    }
+    let sign = s[i];
+    if sign == 90 && i + 1 == s.len() {
+        return Some(0);
+    }
+    if sign != 43 && sign != 45 {
+        return None;
+    }
+    let from = i +% 1;
+    let h = part(&s, from, 2);
+    if h.end != from +% 2 || h.value > 15 {
+        return None;
+    }
+    let next = if at(&s, h.end) == 58 { h.end +% 1 } else { h.end };
+    let m = part(&s, next, 2);
+    if m.value > 59 || m.end < s.len() {
+        return None;
+    }
+    let away = moment(h.value, m.value, 0);
+    if away > 100000 {
+        return None;
+    }
+    if sign == 43 { Some(away) } else { Some(0 - away) }
+}
+
+/// Whether every text that is there states a time in the given order, and there is one.
+fn all(t: &Texts, valid: &[bool], order: Order) -> bool
+    ensures valid.len() == 0 ==> !result
+{
+    if valid.len() == 0 {
+        return false;
+    }
+    let mut some = false;
+    for i in 0..valid.len() {
+        if valid[i] {
+            if !stated(&t, i, order) {
+                return false;
+            }
+            some = true;
+        }
+    }
+    some
+}
+
+fn stated(t: &Texts, i: usize, order: Order) -> bool {
+    let x = span(&t, i);
+    if x.start <= x.end && x.end <= t.bytes.len() {
+        return match time_of(&t.bytes[x.start..x.end], order) {
+            Some(_) => true,
+            None => false,
+        };
+    }
+    false
+}
+
+/// The sign after the first number of the first text that is there.
+fn first_sign(t: &Texts, valid: &[bool]) -> u8 {
+    for i in 0..valid.len() {
+        if valid[i] {
+            let x = span(&t, i);
+            if x.start <= x.end && x.end <= t.bytes.len() {
+                return parts(&t.bytes[x.start..x.end], Order::Day).sign;
+            }
+            return 0;
+        }
+    }
+    0
+}
+
+pub fn order_of(t: &Texts, valid: &[bool]) -> Option<Order> {
+    if all(&t, &valid, Order::Year) {
+        return Some(Order::Year);
+    }
+    let day = all(&t, &valid, Order::Day);
+    let month = all(&t, &valid, Order::Month);
+    if month && (!day || first_sign(&t, &valid) == 47) {
+        return Some(Order::Month);
+    }
+    if day { Some(Order::Day) } else { None }
+}

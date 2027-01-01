@@ -1,0 +1,262 @@
+// Edition 22, synthetic refine.csv only. Concatenate the LF-terminated
+// probe and row records from finish, once, two, draw, predict, orbit,
+// orbit-two in that order. Program replay is a separate check.
+#[derive(Copy)]
+struct Row {
+    raw: [usize;8], mid: [usize;8], done: [usize;8],
+    calls: usize, order: usize, channels: usize, links: usize, cost: usize,
+}
+
+fn blank() -> Row {
+    Row { raw: [0usize;8], mid: [0usize;8], done: [0usize;8],
+        calls: 0, order: 0, channels: 0, links: 0, cost: 0 }
+}
+
+fn line(data: &[u8], start: usize, tag: &[u8], fields: &mut [usize]) -> Option<usize> {
+    let mut i = start;
+    for j in 0usize..tag.len() {
+        if i >= data.len() || data[i] != tag[j] { return None; }
+        i += 1;
+    }
+    for j in 0usize..fields.len() {
+        let at = i;
+        let mut v = 0usize;
+        while i < data.len() && data[i] >= 48 && data[i] <= 57 {
+            if i-at == 8 || (i > at && data[at] == 48) { return None; }
+            v = v*10+(data[i]-48) as usize;
+            i += 1;
+        }
+        let end = if j+1 == fields.len() { 10u8 } else { 44u8 };
+        if at == i || i == data.len() || data[i] != end { return None; }
+        fields[j] = v;
+        i += 1;
+    }
+    Some(i)
+}
+
+// The last two families are Scatter controls. All eight probes succeeded
+// on each eligible row in the frozen run, so 4097 would be a regression.
+fn read_row(data: &[u8], start: usize, id: usize, r: &mut Row) -> Option<usize> {
+    let key = (19*(id-1)+17)%48;
+    let sizes = [40usize,56,76,84,100,116];
+    let n = sizes[key%6];
+    let mut p = start;
+    let mut fields = [0usize;6];
+    if key < 36 {
+        for k in 0usize..8 {
+            p = line(&data,p,b"probe,",&mut fields[0..5])?;
+            if fields[0] != id || fields[1] != k+1 { return None; }
+            r.raw[k] = fields[2]; r.mid[k] = fields[3]; r.done[k] = fields[4];
+            if r.raw[k] > 4096 || r.mid[k] > r.raw[k] ||
+               (r.done[k] != 4098 && r.done[k] > r.mid[k]) { return None; }
+        }
+    }
+    p = line(&data,p,b"row,",&mut fields)?;
+    if fields[0] != id || fields[5] > 4096 || fields[5] == 0 { return None; }
+    r.calls = fields[1]; r.order = fields[2]; r.channels = fields[3];
+    r.links = fields[4]; r.cost = fields[5];
+    if key >= 36 {
+        if r.calls != 0 || r.order != 0 || r.channels != 0 || r.links != 0 { return None; }
+    } else if r.channels == 0 || r.channels > 4 || r.links >= n || r.links*6 < n { return None; }
+    Some(p)
+}
+
+// One SplitMix64 word from 42 + example ID, then skip the first pick.
+fn draw(id: usize, first: usize) -> usize {
+    let x = 11400714819323198527u64+(id as u64);
+    let a = (x^(x>>30)) *% 13787848793156543929;
+    let b = (a^(a>>27)) *% 10723151780598845931;
+    let k = ((b^(b>>31))%7) as usize;
+    if k < first { k } else { k+1 }
+}
+
+fn shortest(r: &Row, excluded: usize) -> usize {
+    let mut k = 8usize;
+    for j in 0usize..8 {
+        if j != excluded && (k == 8 || r.mid[j] < r.mid[k]) { k = j; }
+    }
+    k
+}
+
+fn observe(r: &Row, i: usize, span: &mut [usize]) {
+    let mut gain = r.mid[i]-r.done[i];
+    if gain > 6 { gain = 6; }
+    if gain < span[0] { span[0] = gain; }
+    if gain > span[1] { span[1] = gain; }
+}
+
+// Predict omits two feature counts from its log. Check a necessary
+// condition for the second pick, without using any unqueried savings.
+// Give that pick the largest observed capped gain and all rivals the
+// smallest. Ties prefer shorter bounded length, then earlier index.
+fn possible(r: &Row, first: usize, second: usize, span: &[usize]) -> bool {
+    let best = if r.mid[second] < span[1] { 0usize } else { r.mid[second]-span[1] };
+    for j in 0usize..8 {
+        if j == first || j == second { continue; }
+        let rank = if r.mid[j] < span[0] { 0usize } else { r.mid[j]-span[0] };
+        if rank < best || (rank == best && (r.mid[j] < r.mid[second] ||
+            (r.mid[j] == r.mid[second] && j < second))) { return false; }
+    }
+    true
+}
+
+fn selection(r: &Row, arm: usize, id: usize, span: &mut [usize]) -> bool {
+    if r.channels == 0 { return true; }
+    let all = arm == 0 || arm == 5;
+    let first = shortest(&r,8);
+    let mut second = 8usize;
+    if all {
+        if r.calls != 8 || r.order != 12345678 { return false; }
+    } else if arm == 1 {
+        if r.calls != 1 || r.order != first+1 { return false; }
+    } else {
+        if r.calls != 2 || r.order/10 != first+1 || r.order%10 == 0 { return false; }
+        second = r.order%10-1;
+        if second == first || second >= 8 { return false; }
+        if arm == 3 && second != draw(id,first) { return false; }
+        if (arm == 2 || arm == 6) && second != shortest(&r,first) { return false; }
+    }
+    let mut best = 4097usize;
+    for j in 0usize..8 {
+        if (r.done[j] != 4098) != (all || j == first || j == second) { return false; }
+        if r.done[j] < best { best = r.done[j]; }
+    }
+    if arm == 4 {
+        observe(&r,first,&mut span);
+        if !possible(&r,first,second,&span) { return false; }
+        observe(&r,second,&mut span);
+    }
+    best == r.cost
+}
+
+fn matches(r: &Row, full: &Row) -> bool {
+    if r.links != full.links || r.channels != full.channels { return false; }
+    if r.channels == 0 { return r.cost == full.cost; }
+    for j in 0usize..8 {
+        if r.raw[j] != full.raw[j] || r.mid[j] != full.mid[j] ||
+           (r.done[j] != 4098 && r.done[j] != full.done[j]) { return false; }
+    }
+    true
+}
+
+fn verify(data: &[u8], costs: &mut [usize], totals: &mut [usize], calls: &mut [usize])
+        -> Option<usize> {
+    // Independent edition 21 replay totals for the seven frozen program CSVs.
+    let replay = [16249usize,16292,16277,16280,16277,15540,15546];
+    let mut full = [blank();48];
+    let mut choices = [0usize;48];
+    let mut changed = 0usize;
+    let mut span = [7usize,0];
+    let mut p = 0usize;
+    for arm in 0usize..7 {
+        let mut sum = 0usize;
+        let mut count = 0usize;
+        for i in 0usize..48 {
+            let mut r = blank();
+            p = read_row(&data,p,i+1,&mut r)?;
+            if !selection(&r,arm,i+1,&mut span) { return None; }
+            let reference = full[i];
+            if arm != 0 && (arm != 5 || r.channels == 0) && !matches(&r,&reference) {
+                return None;
+            }
+            if arm == 0 || arm == 5 { full[i] = r; }
+            if arm == 2 { choices[i] = r.order; }
+            if arm == 4 && r.order != choices[i] { changed += 1; }
+            costs[48*arm+i] = r.cost;
+            sum += r.cost;
+            count += r.calls;
+        }
+        if sum != replay[arm] { return None; }
+        totals[arm] = sum;
+        calls[arm] = count;
+    }
+    if p != data.len() { return None; }
+    Some(changed)
+}
+
+fn name(k: usize) uses io {
+    if k == 0 { print_str("Finish"); }
+    if k == 1 { print_str("Once"); }
+    if k == 2 { print_str("Two"); }
+    if k == 3 { print_str("Draw"); }
+    if k == 4 { print_str("Predict"); }
+    if k == 5 { print_str("Orbit"); }
+    if k == 6 { print_str("Orbit-Two"); }
+}
+
+fn number(x: usize) uses io { print_str(","); print_uint(x as u64); }
+
+fn report(data: &[u8]) -> Option<()> uses io {
+    let mut totals = [0usize;7];
+    let mut calls = [0usize;7];
+    let mut costs = [0usize;336];
+    let changed = verify(&data,&mut costs,&mut totals,&mut calls)?;
+    print_str("arm,instructions,forest_polishes\n");
+    for k in 0usize..7 {
+        name(k); number(totals[k]); number(calls[k]); println();
+    }
+    print_str("arm,reference,wins,ties,losses\n");
+    let left = [4usize,5,2,3,4,4,6,6];
+    let right = [2usize,0,1,2,3,0,2,5];
+    for k in 0usize..left.len() {
+        let mut wins = 0usize;
+        let mut ties = 0usize;
+        for j in 0usize..48 {
+            let a = costs[48*left[k]+j];
+            let b = costs[48*right[k]+j];
+            if a < b { wins += 1; }
+            if a == b { ties += 1; }
+        }
+        name(left[k]); print_str(","); name(right[k]);
+        number(wins); number(ties); number(48-wins-ties); println();
+    }
+    print_str("Predict vs Two changed picks="); print_uint(changed as u64);
+    print_str(" (second pick feasibility only)\n");
+    Some(())
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut buf: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut buf,65536) { return 1; }
+    for i in 0usize..65536 {
+        match read_byte() {
+            Some(c) => { vec_push(&mut buf,c); },
+            None => {
+                match report(&buf) {
+                    Some(_) => { return 0; },
+                    None => {}
+                }
+                break;
+            }
+        }
+    }
+    eprint_bytes(b"Invalid or incomplete refine trace\n");
+    1
+}
+
+#[test]
+fn records_and_controls() {
+    let control = b"row,2,0,0,0,0,395\n";
+    let mut r = blank();
+    assert read_row(&control,0,2,&mut r) == Some(control.len());
+    assert read_row(&control,0,1,&mut r) == None;
+    assert read_row(&control[0..control.len()-1],0,2,&mut r) == None;
+    assert read_row(b"row,2,0,0,0,1,395\n",0,2,&mut r) == None;
+    assert read_row(b"row,02,0,0,0,0,395\n",0,2,&mut r) == None;
+    assert read_row(b"row,2,0,0,0,0,999999999\n",0,2,&mut r) == None;
+    let data = b"probe,1,1,400,397,4098\nprobe,1,2,433,433,4098\nprobe,1,3,399,398,4098\nprobe,1,4,396,396,4098\nprobe,1,5,395,391,389\nprobe,1,6,407,402,4098\nprobe,1,7,403,403,4098\nprobe,1,8,392,390,389\nrow,1,2,85,3,87,389\n";
+    assert read_row(&data,0,1,&mut r) == Some(data.len());
+    let mut span = [7usize,0];
+    assert selection(&r,2,1,&mut span) && selection(&r,4,1,&mut span);
+    assert !selection(&r,3,1,&mut span) && draw(1,7) == 1;
+    let mut full = r;
+    full.calls = 8; full.order = 12345678; full.done = [397usize,426,398,389,389,402,399,389];
+    assert selection(&full,0,1,&mut span) && matches(&r,&full);
+    r.order = 58; assert !selection(&r,2,1,&mut span);
+    r.order = 85; r.mid[0] -= 1; assert !matches(&r,&full);
+    r.mid[0] += 1; r.done[0] = 397; assert !selection(&r,2,1,&mut span);
+    r.done[0] = 4098; r.cost += 1; assert !selection(&r,2,1,&mut span);
+    r.cost -= 1; r.done[4] -= 1; assert !matches(&r,&full);
+    r.order = 82; r.done[4] = 4098; r.done[1] = 426;
+    assert selection(&r,3,1,&mut span) && !selection(&r,4,1,&mut span);
+}

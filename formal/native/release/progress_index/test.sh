@@ -187,6 +187,7 @@ EOF
 #!/bin/sh
 set -eu
 printf '%s\n' "${0##*/}" >>"$TEST_PROGRESS/executed"
+if [ "${0##*/}" = composition.sh ]; then test "$1" = --closed; fi
 if [ "${STOP_JOB:-}" = "${0##*/}" ]; then exit 1; fi
 if [ "${0##*/}" = array_read_progress.sh ]; then
     for path in "$@"; do
@@ -199,15 +200,21 @@ printf '{}\n'
 EOF
     chmod +x reader worker
     jq -r '.parallel[],.serial[] | .[2]' plan | sort -u >tools
-    while read -r tool; do ln -s ../worker "driver/$tool.sh"; done <tools
-    ln -s ../worker sha_wrappers/check.sh
+    while read -r tool; do
+        case "$tool" in
+            closed_calls) ln -s ../worker driver/composition.sh ;;
+            sha_tests) ln -s ../worker sha_wrappers/check.sh ;;
+            *) ln -s ../worker "driver/$tool.sh" ;;
+        esac
+    done <tools
     export MAKOTO_IMAGE_READER="$PWD/reader" MAKOTO_PROGRESS_INDEX="$check" PYTHON="$PWD/worker"
     bash driver/library_progress.sh image demo-core 'release outputs' >/dev/null
     test "$(wc -l <executed)" -eq 51
+    test "$(grep -Fcx composition.sh executed)" -eq 1
     target=$(jq -er '.proof_directory' 'release outputs/progress.json')
     cmp 'release outputs/progress.json' "release outputs/$target/progress.json"
     jq -e '.core_entries_with_full_progress==5 and .return_addresses.entries==6' 'release outputs/progress.json' >/dev/null
-    for fail in fields.sh return_sites.sh; do
+    for fail in fields.sh composition.sh return_sites.sh; do
         if STOP_JOB=$fail bash driver/library_progress.sh image demo-core failed >/dev/null 2>&1; then exit 1; fi
         test -z "$(ls -A failed)"
     done

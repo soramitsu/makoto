@@ -1,0 +1,497 @@
+; Machine instance of the arena induction. Q, the fourth judgement,
+; is never an entry in either cache. Project the simultaneous rules
+; existentially for the invariant. Opening an entry then works for every
+; individual Q, including recursive calls to the reflected check programs.
+(def MmBasis (-> KSig MxBasis)
+  (fn D KSig I KRel W KRel C KRel
+    (Pi p Prop (-> (Pi Q KRel (-> (MrRules D I W C Q) p)) p))))
+(thm MmWitness
+  (Pi D KSig I KRel W KRel C KRel Q KRel (-> (MrRules D I W C Q) (MmBasis D I W C)))
+  (fn D KSig I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q) p Prop
+      k (Pi R KRel (-> (MrRules D I W C R) p))
+    (k Q rules)))
+(def MmOpen (-> KSig KG MsDecode MsState McRel)
+  (fn D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (Pi I KRel W KRel C KRel Q KRel (-> (MrRules D I W C Q)
+      (McAll s (McEval g read s I W C)) (McEval g read s I W C k x y)))))
+(thm MmProject
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (MmOpen D g read s k x y) (MxOpen (MmBasis D) g read s k x y)))
+  (fn D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      body (MmOpen D g read s k x y) I KRel W KRel C KRel exists (MmBasis D I W C)
+      hits (McAll s (McEval g read s I W C))
+    (exists (McEval g read s I W C k x y)
+      (fn Q KRel rules (MrRules D I W C Q) (body I W C Q rules hits)))))
+(def MmReach (-> KSig KG MsDecode McInv)
+  (fn D KSig (MxReach (MmBasis D))))
+(def MmStep (-> KSig KG MsDecode MsAct)
+  (fn D KSig (MxStep (MmBasis D))))
+(def MmPath (-> KSig KG MsDecode MsAct)
+  (fn D KSig (MxPath (MmBasis D))))
+(thm MmStore
+  (Pi D KSig g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+    (-> (McDecode read t) (McEdit s t (McOne k x y))
+      (McLive s x) (McLive s y) (MmOpen D g read s k x y) (MmStep D g read s t)))
+  (fn D KSig g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+      dec (McDecode read t) edit (McEdit s t (McOne k x y)) l (McLive s x) r (McLive s y)
+      body (MmOpen D g read s k x y)
+    (MxStore (MmBasis D) g read s t k x y dec edit l r (MmProject D g read s k x y body))))
+(thm MmEliminate
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (MmReach D g read s) (MxOpen (MmBasis D) g read s k x y)
+      (Pi I KRel W KRel C KRel Q KRel
+        (-> (MrRules D I W C Q) (McEval g read s I W C k x y)))))
+  (fn D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      start (MmReach D g read s) body (MxOpen (MmBasis D) g read s k x y)
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+    (MxEliminate (MmBasis D) g read s k x y start body I W C (MmWitness D I W C Q rules))))
+(thm MmHit
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (MmReach D g read s) (McHit s k x y)
+      (Pi I KRel W KRel C KRel Q KRel
+        (-> (MrRules D I W C Q) (McEval g read s I W C k x y)))))
+  (fn D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      start (MmReach D g read s) hit (McHit s k x y)
+    (MmEliminate D g read s k x y start (MxUse (MmBasis D) g read s k x y hit))))
+(thm MmTypeHit
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (MmReach D g read s) (McPointer McTypeAt s x y) (MrInf D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord start (MmReach D g read s)
+      ptr (McPointer McTypeAt s x y)
+    (MmHit D g read s McI x y start (McTypeLookup s x y ptr))))
+(thm MmHeadHit
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (MmReach D g read s) (McPointer McHeadAt s x y) (MrReduce D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord start (MmReach D g read s)
+      ptr (McPointer McHeadAt s x y)
+    (MmHit D g read s McW x y start (McHeadLookup s x y ptr))))
+(thm MmCompareHit
+  (Pi D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord
+    (-> (MmReach D g read s) (McMatch s j x y) (McWon (McStateOf s j))
+        (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord start (MmReach D g read s)
+      key (McMatch s j x y) ok (McWon (McStateOf s j))
+    (MmHit D g read s McC x y start (McCompareLookup s j x y key ok))))
+
+; The two result pointers have the same lifetime requirement. A returned
+; address can be fresh. The input and expected type must predate the call.
+(def MmInfer (-> KSig KG MsDecode MsInfer) (fn D KSig (MxInfer (MmBasis D))))
+(def MmCompare (-> KSig KG MsDecode MsEqual) (fn D KSig (MxCompare (MmBasis D))))
+(def MmHead (-> KSig KG MsDecode MsInfer)
+  (fn D KSig g KG read MsDecode x MsWord s MsState y MsWord t MsState (Pi p Prop
+    (-> (-> (McLive s x) (MmPath D g read s t) (McLive t y)
+            (MxOpen (MmBasis D) g read t McW x y) p) p))))
+(thm MmUnchanged
+  (Pi D KSig g KG read MsDecode s MsState t MsState
+    (-> (MmReach D g read s) (MmPath D g read s t)
+        (Pi x MsWord (-> (McLive s x) (MsUnchanged read x s t)))))
+  (fn D KSig (MxUnchanged (MmBasis D))))
+(thm MmAfter
+  (Pi D KSig g KG read MsDecode s MsState t MsState
+    (-> (MmReach D g read s) (MmPath D g read s t) (MmReach D g read t)))
+  (fn D KSig (MxReachAfter (MmBasis D))))
+(thm MmInferred
+  (Pi D KSig g KG read MsDecode s MsState t MsState x MsWord y MsWord
+    (-> (MmReach D g read s) (MmInfer D g read x s y t) (MrInf D g (read s x) (read t y))))
+  (fn D KSig g KG read MsDecode s MsState t MsState x MsWord y MsWord
+      start (MmReach D g read s) run (MmInfer D g read x s y t)
+    (run (MrInf D g (read s x) (read t y))
+      (fn l (McLive s x) path (MmPath D g read s t) r (McLive t y)
+          body (MxOpen (MmBasis D) g read t McI x y)
+        (MmUnchanged D g read s t start path x l (fn u KT (MrInf D g u (read t y)))
+          (MmEliminate D g read t McI x y (MmAfter D g read s t start path) body))))))
+(thm MmReduced
+  (Pi D KSig g KG read MsDecode s MsState t MsState x MsWord y MsWord
+    (-> (MmReach D g read s) (MmHead D g read x s y t) (MrReduce D g (read s x) (read t y))))
+  (fn D KSig g KG read MsDecode s MsState t MsState x MsWord y MsWord
+      start (MmReach D g read s) run (MmHead D g read x s y t)
+    (run (MrReduce D g (read s x) (read t y))
+      (fn l (McLive s x) path (MmPath D g read s t) r (McLive t y)
+          body (MxOpen (MmBasis D) g read t McW x y)
+        (MmUnchanged D g read s t start path x l (fn u KT (MrReduce D g u (read t y)))
+          (MmEliminate D g read t McW x y (MmAfter D g read s t start path) body))))))
+(thm MmCompared
+  (Pi D KSig g KG read MsDecode s MsState t MsState x MsWord y MsWord b Prop
+    (-> (MmCompare D g read x y s b t) b (MrCompare D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState t MsState x MsWord y MsWord b Prop
+      run (MmCompare D g read x y s b t) yes b
+    (run (MrCompare D g (read s x) (read s y))
+      (fn start (MmReach D g read s) l (McLive s x) r (McLive s y) path (MmPath D g read s t)
+          body (-> b (MxOpen (MmBasis D) g read t McC x y))
+        (let move (MmUnchanged D g read s t start path)
+          (move y r (MrCompare D g (read s x))
+            (move x l (fn u KT (MrCompare D g u (read t y)))
+              (MmEliminate D g read t McC x y (MmAfter D g read s t start path) (body yes)))))))))
+(thm MmTrace
+  (Pi D KSig g KG read MsDecode s MsState x MsWord a MsWord I KRel W KRel C KRel Q KRel
+    (-> (MrRules D I W C Q) (MmReach D g read s) (McLive s a)
+        (MrTrace I C g read (MmInfer D g read) (MmCompare D g read) x a s)))
+  (fn D KSig g KG read MsDecode s MsState x MsWord a MsWord I KRel W KRel C KRel Q KRel
+      rules (MrRules D I W C Q) start (MmReach D g read s) expected (McLive s a)
+    (pair
+      (Pi v MsWord u MsState (-> (MmInfer D g read x s v u)
+        (And (I g (read s x) (read u v)) (MsUnchanged read a s u))))
+      (Pi y MsWord z MsWord u MsState b Prop t MsState
+        (-> (MmCompare D g read y z u b t) b (C g (read u y) (read u z))))
+      (fn v MsWord u MsState call (MmInfer D g read x s v u)
+        (pair (I g (read s x) (read u v)) (MsUnchanged read a s u)
+          (MmInferred D g read s u x v start call I W C Q rules)
+          (call (MsUnchanged read a s u)
+            (fn l (McLive s x) path (MmPath D g read s u) r (McLive u v)
+                body (MxOpen (MmBasis D) g read u McI x v)
+              (MmUnchanged D g read s u start path a expected)))))
+      (fn y MsWord z MsWord u MsState b Prop t MsState call (MmCompare D g read y z u b t) yes b
+        (MmCompared D g read u t y z b call yes I W C Q rules)))))
+
+(def MmCheck (-> MsProgram KSig KG MsDecode MsWord MsWord MsAct)
+  (fn program MsProgram D KSig (MxRun program (MmBasis D))))
+(def MmRun (-> KSig KG MsDecode MsWord MsWord MsAct)
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (Or (MmCheck MsSmall D g read x a s t) (MmCheck MsArchive D g read x a s t))))
+(thm MmGuard
+  (Pi program MsProgram D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      I KRel W KRel C KRel Q KRel
+    (-> (MrRules D I W C Q) (MrGuard program I C Q)
+        (MmCheck program D g read x a s t) (Q g (read s x) (read s a))))
+  (fn program MsProgram D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q) guard (MrGuard program I C Q)
+      checked (MmCheck program D g read x a s t)
+    (checked (Q g (read s x) (read s a))
+      (fn start (MmReach D g read s) live (McLive s a)
+          run (program (MmInfer D g read) (MmCompare D g read) x a s t)
+        (guard g read (MmInfer D g read) (MmCompare D g read) x a s t
+          (MmTrace D g read s x a I W C Q rules start live) run)))))
+(thm MmAccept
+  (Pi D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (MmRun D g read x a s t) (MrRun D g (read s x) (read s a))))
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      run (MmRun D g read x a s t) I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+    (let P (Q g (read s x) (read s a))
+      (rules P
+        (fn core (MeRules D I W C) small (MrGuard MsSmall I C Q) archive (MrGuard MsArchive I C Q)
+            app (MrApp MfSmallApp I W C) app2 (MrApp MfArchiveApp I W Q)
+            z (MrLet I) local (MrLocal I Q) binders (MlBinders I W) weak (MwSortHead W) opened (MrOpened W)
+          (run P
+            (MmGuard MsSmall D g read x a s t I W C Q rules small)
+            (MmGuard MsArchive D g read x a s t I W C Q rules archive)))))))
+; The small kernel may keep old rows across declarations. Extending the
+; signature makes more constants available and loses no earlier use of
+; a constant. Show that both completed entries and reachability survive.
+(def MmExtends (-> KSig KSig Prop)
+  (fn D KSig F KSig (Pi x KT a KT (-> (D x a) (F x a)))))
+(thm MmCoreRestrict
+  (Pi D KSig F KSig I KRel W KRel C KRel
+    (-> (MmExtends D F) (MeRules F I W C) (MeRules D I W C)))
+  (fn D KSig F KSig I KRel W KRel C KRel more (MmExtends D F) rules (MeRules F I W C)
+      p Prop k (-> (KUse D I) (KLookup I) (KShift I) (KAscend I) (MePi I W) (MeLam I W)
+        (MeApp I W C) (KLocal I) (KRefl W) (MeBeta I W) (MeLet W) (MeNeutral W)
+        (KRefl C) (KSym C) (KLevelEq C) (KCong KPi C) (KCong KLam C) (KApplyCong C)
+        (MeThroughHead W C) (MeProofs I W C) (MeEta I W C) p)
+    (rules p (fn use (KUse F I)
+      (k (fn x KT a KT old (D x a) (use x a (more x a old))))))))
+(thm MmRestrict
+  (Pi D KSig F KSig I KRel W KRel C KRel Q KRel
+    (-> (MmExtends D F) (MrRules F I W C Q) (MrRules D I W C Q)))
+  (fn D KSig F KSig I KRel W KRel C KRel Q KRel more (MmExtends D F) rules (MrRules F I W C Q)
+      p Prop k (-> (MeRules D I W C) (MrGuard MsSmall I C Q) (MrGuard MsArchive I C Q)
+        (MrApp MfSmallApp I W C) (MrApp MfArchiveApp I W Q) (MrLet I) (MrLocal I Q) (MlBinders I W)
+        (MwSortHead W) (MrOpened W) p)
+    (rules p (fn core (MeRules F I W C) (k (MmCoreRestrict D F I W C more core))))))
+(thm MmWiden
+  (Pi D KSig F KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (MmExtends D F) (MxComplete (MmBasis D) g read s k x y)
+        (MxComplete (MmBasis F) g read s k x y)))
+  (fn D KSig F KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      more (MmExtends D F) entry (MxComplete (MmBasis D) g read s k x y)
+    (entry (MxComplete (MmBasis F) g read s k x y)
+      (fn live (And (McLive s x) (McLive s y)) body (MxOpen (MmBasis D) g read s k x y)
+        (pair (And (McLive s x) (McLive s y)) (MxOpen (MmBasis F) g read s k x y)
+          live (MmProject F g read s k x y
+            (fn I KRel W KRel C KRel Q KRel rules (MrRules F I W C Q)
+              (body I W C (MmWitness D I W C Q (MmRestrict D F I W C Q more rules))))))))))
+
+(thm MmIncludeWrites
+  (Pi s MsState t MsState A McRel B McRel
+    (-> (Pi k McTag x MsWord y MsWord (-> (A k x y) (B k x y))) (McWrites s t A) (McWrites s t B)))
+  (fn s MsState t MsState A McRel B McRel more (Pi k McTag x MsWord y MsWord (-> (A k x y) (B k x y)))
+      old (McWrites s t A) p Prop finish
+      (-> (Pi x MsWord y MsWord (-> (McPointer McTypeAt t x y)
+                (Or (McPointer McTypeAt s x y) (B McI x y))))
+          (Pi x MsWord y MsWord (-> (McPointer McHeadAt t x y)
+                (Or (McPointer McHeadAt s x y) (B McW x y))))
+          (Pi j MsWord x MsWord y MsWord (-> (McMatch t j x y) (McWon (McStateOf t j))
+                (Or (And (McMatch s j x y) (McWon (McStateOf s j))) (B McC x y)))) p)
+    (let lift (fn k McTag x MsWord y MsWord z Prop h (Or z (A k x y))
+      (h (Or z (B k x y)) (inl z (B k x y))
+        (fn r (A k x y) (inr z (B k x y) (more k x y r)))))
+      (old p (fn i (Pi x MsWord y MsWord (-> (McPointer McTypeAt t x y)
+                  (Or (McPointer McTypeAt s x y) (A McI x y))))
+          w (Pi x MsWord y MsWord (-> (McPointer McHeadAt t x y)
+                  (Or (McPointer McHeadAt s x y) (A McW x y))))
+          c (Pi j MsWord x MsWord y MsWord (-> (McMatch t j x y) (McWon (McStateOf t j))
+                  (Or (And (McMatch s j x y) (McWon (McStateOf s j))) (A McC x y))))
+        (finish (fn x MsWord y MsWord ptr (McPointer McTypeAt t x y)
+                 (lift McI x y (McPointer McTypeAt s x y) (i x y ptr)))
+                (fn x MsWord y MsWord ptr (McPointer McHeadAt t x y)
+                 (lift McW x y (McPointer McHeadAt s x y) (w x y ptr)))
+                (fn j MsWord x MsWord y MsWord key (McMatch t j x y) yes (McWon (McStateOf t j))
+                 (lift McC x y (And (McMatch s j x y) (McWon (McStateOf s j))) (c j x y key yes)))))))))
+(thm MmStepExtends
+  (Pi D KSig F KSig g KG read MsDecode s MsState t MsState
+    (-> (MmExtends D F) (MmStep D g read s t) (MmStep F g read s t)))
+  (fn D KSig F KSig g KG read MsDecode s MsState t MsState
+      more (MmExtends D F) step (MmStep D g read s t)
+      p Prop k (-> (McExtend s t) (McDecode read t) (McWrites s t (MxComplete (MmBasis F) g read s)) p)
+    (step p (fn grow (McExtend s t) decode (McDecode read t) delta (McWrites s t (MxComplete (MmBasis D) g read s))
+      (k grow decode
+        (MmIncludeWrites s t (MxComplete (MmBasis D) g read s) (MxComplete (MmBasis F) g read s)
+          (fn tag McTag x MsWord y MsWord (MmWiden D F g read s tag x y more)) delta))))))
+(thm MmCarry
+  (Pi D KSig F KSig g KG read MsDecode s MsState
+    (-> (MmExtends D F) (MmReach D g read s) (MmReach F g read s)))
+  (fn D KSig F KSig g KG read MsDecode s MsState more (MmExtends D F) start (MmReach D g read s)
+      P McInv base (Pi r MsState (-> (McInit read r) (P r))) next (MxInductive (MmBasis F) g read P)
+    (start P base (fn u MsState v MsState prev (P u) step (MmStep D g read u v)
+      (next u v prev (MmStepExtends D F g read u v more step))))))
+(thm MmReuse
+  (Pi T KsTable x KT a KT g KG read MsDecode s MsState
+    (-> (MmReach (KsLookup T) g read s) (MmReach (KsLookup (KsInsert T x a)) g read s)))
+  (fn T KsTable x KT a KT g KG read MsDecode s MsState
+    (MmCarry (KsLookup T) (KsLookup (KsInsert T x a)) g read s (KsPrevious T x a))))
+
+; The statement is synthesized at s, its type reduced at u, and the body
+; parsed or instantiated after the sort test at v. The extra path v..w
+; matters because check sees the original expected handle in state w.
+(def MmSort (-> UvCut KSig MsDecode MsWord MsState MsState KT Prop)
+  (fn i UvCut D KSig read MsDecode a MsWord s MsState w MsState ty KT
+    (Pi p Prop (-> (Pi b MsWord z MsWord u MsState v MsState
+      (-> (MmReach D KNil read s) (MmInfer D KNil read a s b u) (MmHead D KNil read b u z v)
+          (McSame (read v z) (KSort i)) (MmPath D KNil read v w)
+          (McSame (read u b) ty) p)) p))))
+(thm MmAdvance
+  (Pi D KSig g KG read MsDecode s MsState t MsState x MsWord
+    (-> (MmReach D g read s) (MmPath D g read s t) (McLive s x)
+        (McSame (read s x) (read t x))))
+  (fn D KSig g KG read MsDecode s MsState t MsState x MsWord start (MmReach D g read s)
+      path (MmPath D g read s t) live (McLive s x)
+    (McReverse (read t x) (read s x) (MmUnchanged D g read s t start path x live))))
+(thm MmAtLevel
+  (Pi i UvCut D KSig read MsDecode a MsWord s MsState w MsState ty KT
+    (-> (MmSort i D read a s w ty)
+        (And (MrInf D KNil (read w a) ty) (MrReduce D KNil ty (KSort i)))))
+  (fn i UvCut D KSig read MsDecode a MsWord s MsState w MsState ty KT sort (MmSort i D read a s w ty)
+    (let A (MrInf D KNil (read w a) ty) (let B (MrReduce D KNil ty (KSort i))
+      (sort (And A B)
+        (fn b MsWord z MsWord u MsState v MsState start (MmReach D KNil read s)
+            infer (MmInfer D KNil read a s b u) head (MmHead D KNil read b u z v)
+            denotes (McSame (read v z) (KSort i)) parsed (MmPath D KNil read v w)
+            link (McSame (read u b) ty)
+          (infer (And A B)
+            (fn la (McLive s a) su (MmPath D KNil read s u) lb (McLive u b)
+                ibody (MxOpen (MmBasis D) KNil read u McI a b)
+              (head (And A B)
+                (fn l (McLive u b) uv (MmPath D KNil read u v) lz (McLive v z)
+                    wbody (MxOpen (MmBasis D) KNil read v McW b z)
+                  (let path (fn P McInv h (P s) next (MxInductive (MmBasis D) KNil read P)
+                     (parsed P (uv P (su P h next) next) next))
+                    (pair A B
+                      (MmAdvance D KNil read s w a start path la (fn t KT (MrInf D KNil t ty))
+                        (link (MrInf D KNil (read s a)) (MmInferred D KNil read s u a b start infer)))
+                      (link (fn t KT (MrReduce D KNil t (KSort i)))
+                        (denotes (MrReduce D KNil (read u b))
+                          (MmReduced D KNil read u v b z (MmAfter D KNil read s u start su) head)))))))))))))))
+(def MmProp (-> KSig MsDecode MsWord MsState MsState KT Prop) (MmSort UvZero))
+(thm MmStatement
+  (Pi D KSig read MsDecode a MsWord s MsState w MsState ty KT
+    (-> (MmProp D read a s w ty)
+        (And (MrInf D KNil (read w a) ty) (MrReduce D KNil ty (KSort UvZero)))))
+  (MmAtLevel UvZero))
+(def MmDef (-> MrPred Prop)
+  (fn P MrPred (Pi T KsTable read MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (P T) (MmRun (KsLookup T) KNil read x a s t)
+        (P (KsInsert T (read s x) (read s a)))))))
+(def MmSeal (-> MrPred Prop)
+  (fn P MrPred (Pi T KsTable read MsDecode x MsWord a MsWord s MsState w MsState t MsState ty KT
+    (-> (P T) (MmProp (KsLookup T) read a s w ty) (MmRun (KsLookup T) KNil read x a w t)
+        (P (KsInsert T (KsLiteral VEmpty) (read w a)))))))
+(def MmReplay (-> KsTable MrPred)
+  (fn base KsTable T KsTable (Pi P MrPred (-> (P base) (MmDef P) (MmSeal P) (P T)))))
+(thm MmTables
+  (Pi base KsTable T KsTable (-> (MmReplay base T) (MrReach base T)))
+  (fn base KsTable T KsTable seq (MmReplay base T)
+      P MrPred initial (P base) def (MrDef P) seal (MrSeal P)
+    (seq P initial
+      (fn t KsTable read MsDecode x MsWord a MsWord s MsState u MsState prefix (P t)
+          run (MmRun (KsLookup t) KNil read x a s u)
+        (def t (read s x) (read s a) prefix (MmAccept (KsLookup t) KNil read x a s u run)))
+      (fn t KsTable read MsDecode x MsWord a MsWord s MsState w MsState u MsState ty KT prefix (P t)
+          sort (MmProp (KsLookup t) read a s w ty) run (MmRun (KsLookup t) KNil read x a w u)
+        (MmStatement (KsLookup t) read a s w ty sort (P (KsInsert t (KsLiteral VEmpty) (read w a)))
+          (fn infer (MrInf (KsLookup t) KNil (read w a) ty) head (MrReduce (KsLookup t) KNil ty (KSort UvZero))
+            (seal t (read w x) (read w a) ty prefix infer head
+              (MmAccept (KsLookup t) KNil read x a w u run))))))))
+
+; Archive level equality is extensional. A successful sort comparison
+; with zero need not turn the returned syntax into the literal zero
+; cut. Use the hierarchy's extensionality at the semantic step only.
+(def MmSealLevel (-> MrPred Prop)
+  (fn P MrPred (Pi T KsTable read MsDecode x MsWord a MsWord s MsState w MsState t MsState ty KT i UvCut
+    (-> (P T) (MmSort i (KsLookup T) read a s w ty) (UvSame i UvZero)
+        (MmRun (KsLookup T) KNil read x a w t)
+        (P (KsInsert T (KsLiteral VEmpty) (read w a)))))))
+(def MmSequence (-> KsTable MrPred)
+  (fn base KsTable T KsTable (Pi P MrPred (-> (P base) (MmDef P) (MmSealLevel P) (P T)))))
+(thm MmInclude
+  (Pi base KsTable T KsTable (-> (MmReplay base T) (MmSequence base T)))
+  (fn base KsTable T KsTable seq (MmReplay base T)
+      P MrPred init (P base) def (MmDef P) seal (MmSealLevel P)
+    (seq P init def
+      (fn t KsTable read MsDecode x MsWord a MsWord s MsState w MsState u MsState ty KT prefix (P t)
+          sort (MmProp (KsLookup t) read a s w ty) run (MmRun (KsLookup t) KNil read x a w u)
+        (seal t read x a s w u ty UvZero prefix sort
+          (UvBoth UvZero UvZero (UvId UvZero) (UvId UvZero)) run)))))
+(thm MmZero
+  (Pi h KH (-> (KHierarchy h) (Pi i UvCut (-> (UvSame i UvZero)
+      (MrE h KNil (KSort i) (KSort UvZero))))))
+  (fn h KH rank (KHierarchy h) i UvCut same (UvSame i UvZero) r V fit (KStack h KNil r)
+    (rank (VEq (h i) (h UvZero))
+      (fn zero (KHZero h) next (KHNext h) ext (KHExt h) small (KHSmall h) large (KHLarge h)
+        (ext i UvZero same)))))
+(thm MmPublish
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h)
+    (Pi base KsTable T KsTable (-> (MrValid h base) (MmSequence base T) (MrValid h T))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      base KsTable T KsTable start (MrValid h base) seq (MmSequence base T)
+    (let I (MrT h) (let E (MrE h) (let R (KsMember h)
+    (let inv (fn prev KsTable ok (MrValid h prev)
+        (MrInvariant th inj sep keys h (KsLookup prev) rank (KsConstants h prev ok)))
+    (let conv (KSoundConv (KDen h) (KStack h) KNil)
+      (seq (MrValid h) start
+        (fn t KsTable read MsDecode x MsWord a MsWord s MsState u MsState ok (MrValid h t)
+            run (MmRun (KsLookup t) KNil read x a s u)
+          (pair (t R) (R (read s x) (read s a)) ok
+            (MmAccept (KsLookup t) KNil read x a s u run I E E I (inv t ok))))
+        (fn t KsTable read MsDecode x MsWord a MsWord s MsState w MsState u MsState ty KT i UvCut
+            ok (MrValid h t) sort (MmSort i (KsLookup t) read a s w ty) same (UvSame i UvZero)
+            run (MmRun (KsLookup t) KNil read x a w u)
+          (let rules (inv t ok)
+            (pair (t R) (R (KsLiteral VEmpty) (read w a)) ok
+              (KsSealed th h rank (read w x) (read w a)
+                (MmAccept (KsLookup t) KNil read x a w u run I E E I rules)
+                (MmAtLevel i (KsLookup t) read a s w ty sort (R (read w a) (KSort UvZero))
+                  (fn infer (MrInf (KsLookup t) KNil (read w a) ty)
+                      head (MrReduce (KsLookup t) KNil ty (KSort i))
+                    (conv (read w a) (KSort i) (KSort UvZero)
+                      (conv (read w a) ty (KSort i) (infer I E E I rules) (head I E E I rules))
+                      (MmZero h rank i same))))))))))))))))
+(thm MmReplayRules
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH T KsTable
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (MmSequence (KsStart (KsType h)) T)
+        (MrAt h T))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH T KsTable rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      seq (MmSequence (KsStart (KsType h)) T)
+    (MrInvariant th inj sep keys h (KsLookup T) rank
+      (KsConstants h T (MmPublish th inj sep keys h rank (KsStart (KsType h)) T
+        (KsBase th inf choice h rank bound) seq)))))
+(thm MmSound
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH T KsTable
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (MmSequence (KsStart (KsType h)) T)
+      (Pi g KG read MsDecode x MsWord a MsWord s MsState t MsState
+        (-> (MmRun (KsLookup T) g read x a s t)
+            (MrT h g (read s x) (read s a)))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH T KsTable rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      seq (MmSequence (KsStart (KsType h)) T)
+      g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      checked (MmRun (KsLookup T) g read x a s t)
+    (MmAccept (KsLookup T) g read x a s t checked (MrT h) (MrE h) (MrE h) (MrT h)
+      (MmReplayRules th inf choice inj sep keys h T rank bound seq))))
+(thm MmNoFalse
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH T KsTable
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (MmSequence (KsStart (KsType h)) T)
+      (Pi read MsDecode x MsWord a MsWord s MsState t MsState
+        (-> (McSame (read s a) KAbsurd) (Not (MmRun (KsLookup T) KNil read x a s t)))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH T KsTable rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      seq (MmSequence (KsStart (KsType h)) T)
+      read MsDecode x MsWord a MsWord s MsState t MsState never (McSame (read s a) KAbsurd)
+      checked (MmRun (KsLookup T) KNil read x a s t)
+    (KAbsurdEmpty th (KDen h) (KStack h) h rank (KBuildModel th h) VEmpty (KDen h (read s x) VEmpty)
+      (never (MrT h KNil (read s x))
+        (MmSound th inf choice inj sep keys h T rank bound seq KNil read x a s t checked)
+        VEmpty (VRefl VEmpty)))))
+
+; The final state of a successful check is itself reachable. This
+; permits another check in the same generation, including after a
+; transparent or sealed declaration has been published.
+(thm MmReturn
+  (Pi D KSig g KG read MsDecode u MsState t MsState
+    (-> (MmReach D g read u) (Pi y MsWord z MsWord
+      (-> (MsTest (MmCompare D g read y z) (fn b Prop (MsIf b MsReturn MsFail)) u t)
+          (MmReach D g read t)))))
+  (fn D KSig g KG read MsDecode u MsState t MsState start (MmReach D g read u) y MsWord z MsWord
+      run (MsTest (MmCompare D g read y z) (fn b Prop (MsIf b MsReturn MsFail)) u t)
+    (let P (MmReach D g read)
+      (run (P t) (fn b Prop v MsState cmp (MmCompare D g read y z u b v)
+          test (MsIf b MsReturn MsFail v t)
+        (test (P t)
+          (fn ok (And b (MsReturn v t))
+            (right b (MsReturn v t) ok P
+              (cmp (P v) (fn old (P u) l (McLive u y) r (McLive u z) path (MmPath D g read u v)
+                  body (-> b (MxOpen (MmBasis D) g read v McC y z))
+                (MmAfter D g read u v start path)))))
+          (fn no (And (Not b) False) (right (Not b) False no (P t)))))))))
+(thm MmReturned
+  (Pi D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (MmRun D g read x a s t) (MmReach D g read t)))
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState result (MmRun D g read x a s t)
+    (let P (MmReach D g read) (let i (MmInfer D g read) (let c (MmCompare D g read)
+    (let next (fn start (P s) y MsWord u MsState call (i x s y u)
+      (MmReturn D g read u t
+        (call (P u) (fn l (McLive s x) path (MmPath D g read s u) r (McLive u y)
+            body (MxOpen (MmBasis D) g read u McI x y)
+          (MmAfter D g read s u start path)))))
+      (result (P t)
+        (fn check (MmCheck MsSmall D g read x a s t)
+          (check (P t) (fn old (P s) live (McLive s a) run (MsSmall i c x a s t)
+            (run (P t) (fn y MsWord u MsState call (i x s y u) (next old y u call a y))))))
+        (fn check (MmCheck MsArchive D g read x a s t)
+          (check (P t) (fn old (P s) live (McLive s a) run (MsArchive i c x a s t)
+            (run (P t) (fn y MsWord u MsState call (i x s y u) (next old y u call y a)))))))))))))
+; Reusing a cache in a larger signature grants no permission to publish
+; any particular value. MmPublish proves validity using the checked body.
+(thm MmPublishState
+  (Pi T KsTable g KG read MsDecode x MsWord a MsWord s MsState t MsState value KT
+    (-> (MmRun (KsLookup T) g read x a s t)
+        (MmReach (KsLookup (KsInsert T value (read s a))) g read t)))
+  (fn T KsTable g KG read MsDecode x MsWord a MsWord s MsState t MsState value KT
+      checked (MmRun (KsLookup T) g read x a s t)
+    (MmReuse T value (read s a) g read t (MmReturned (KsLookup T) g read x a s t checked))))
+
+; Both equality entry points can immediately succeed on the same
+; address, including before any comparison cell has been allocated.
+(thm MmSameAddress
+  (Pi D KSig g KG read MsDecode s MsState x MsWord
+    (-> (MmReach D g read s) (McLive s x) (MmCompare D g read x x s (-> False False) s)))
+  (fn D KSig g KG read MsDecode s MsState x MsWord start (MmReach D g read s) live (McLive s x)
+      p Prop finish (-> (MmReach D g read s) (McLive s x) (McLive s x) (MmPath D g read s s)
+        (-> (-> False False) (MxOpen (MmBasis D) g read s McC x x)) p)
+    (finish start live live (fn P McInv h (P s) next (MxInductive (MmBasis D) g read P) h)
+      (fn yes (-> False False)
+        (MmProject D g read s McC x x
+          (fn I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q) hits (McAll s (McEval g read s I W C))
+            (let target (C g (read s x) (read s x))
+              (rules target
+                (fn core (MeRules D I W C) small (MrGuard MsSmall I C Q)
+                    archive (MrGuard MsArchive I C Q) app (MrApp MfSmallApp I W C)
+                    app2 (MrApp MfArchiveApp I W Q) z (MrLet I) local (MrLocal I Q) binders (MlBinders I W)
+                    weak (MwSortHead W) opened (MrOpened W)
+                  (core target
+                    (fn use (KUse D I) var (KLookup I) up (KShift I) sort (KAscend I)
+                        pi (MePi I W) lam (MeLam I W) apply (MeApp I W C) letop (KLocal I)
+                        atom (KRefl W) beta (MeBeta I W) open (MeLet W) neutral (MeNeutral W)
+                        refl (KRefl C) sym (KSym C) level (KLevelEq C) prod (KCong KPi C)
+                        fnc (KCong KLam C) congr (KApplyCong C) head (MeThroughHead W C)
+                        irrelevance (MeProofs I W C) eta (MeEta I W C)
+                      (refl g (read s x)))))))))))))

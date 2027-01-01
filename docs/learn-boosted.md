@@ -13,7 +13,7 @@ kept the ReLU. The specialized families remain useful.
 
 ## Held-out combinations
 
-The [Rust benchmark](../crates/makoto-learn/examples/boosted.rs) enumerates
+The [Makoto study](../toolchain/learn/boosted/study.mkt) enumerates
 the 4,096 readings of six sensors with values 0 through 3. A sensor is
 high if it reads at least 2. For each held-out task it trains on the
 2,048 readings with an even number of high sensors. The other half
@@ -26,6 +26,14 @@ The benchmark also requests affine, tree, error-tree, ReLU, deep and
 boosted models individually. Every number below comes from integer
 predictions after refitting. The sample limit applies to observations.
 The unseen rows never participate in fitting, selection or refitting.
+
+The [search](../toolchain/learn/boosted/trials.mkt) fits each family once
+on the shuffled training prefix and again on all supplied readings. It
+reserves the last fifth of the permutation for validation before refitting.
+The [ensemble](../toolchain/learn/boosted/ensemble.mkt) saves independent
+snapshots at two, four and eight stages for both depth limits. The direct
+request can return a single tree. Automatic selection considers an
+ensemble only when at least two trees survive quantization.
 
 | Task | Allowed error | Previous exact | Boosted exact | Worst error before → after | Total error before → after |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -74,8 +82,11 @@ The benchmark snapshot predates a reporting-only change to the separate
 wide-record path. These workloads all use the ordinary numeric path.
 
 The table compares `--architecture auto --optimize size` across builds.
-The size is the formatted function body, including braces. The Rust
-benchmark uses shorter standardized expressions for ranking.
+The size is the formatted function body, including braces. The standalone
+study ranks by the bytes of the standardized statements and expression.
+For the full count these total 2,020 bytes for the single tree and 243
+for the six stumps. The standalone study measures neither proofs nor
+execution time.
 
 | Workload | Winner before → after | Body bytes | Proof obligations | Optimized batch speedup | Inlining and vectorization off |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -120,17 +131,24 @@ ReLU won. This is why the ensemble competes with the other fitters.
 
 ## Reproduce
 
-The Rust benchmark needs no previous executable. For the CLI comparison,
-set `before` to a saved pre-boosting Kamotsu executable. Build the current
-tools in a separate directory. Keep the binaries and source trees fixed
-for both runs.
+Run the standalone study from the repository root with a
+[bootstrapped seed](../toolchain/README.md#start-without-rust).
+The [check](../toolchain/learn/boosted/check.sh) runs an
+[independent fit](../toolchain/learn/boosted/reference.mkt) on small grids
+and compares all 80 CSV rows with the [regression report](../toolchain/learn/boosted/expected.csv).
+Set `SANITIZE=1` for address and undefined behavior checks.
 
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example boosted
+sh toolchain/learn/boosted/check.sh target/toolchain/makoto-seed
+```
+
+For the separate historical CLI comparison, set `before` to the saved
+pre-boosting Kamotsu executable and `tools` to the directory containing
+the matching post-boosting Kamotsu and Makotoc executables. Keep both
+builds and their source trees fixed.
+
+```sh
 work=$(mktemp -d)
-cargo build --release --locked --offline --target-dir "$work/target" \
-    -p kamotsu -p makotoc
-tools="$work/target/release"
 python3 -B examples/learn-general/boosted.py --baseline "$before" \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$work/native.json"
 python3 -B examples/learn-general/boosted.py --baseline "$before" \

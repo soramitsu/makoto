@@ -1,0 +1,547 @@
+use learn_failure::{made, plain, put, refuse};
+use learn_hidden_fold::schema;
+use learn_hidden_fold_walk::{Fields, Link, propagate};
+use learn_hidden_readout::{MAX_OUTPUTS, MAX_WIDTH, Vector, fit_head, readouts};
+use ml_error::Error;
+
+const WEIGHTS: [i32; 5] = [0, 1, -1, 2, -2];
+
+const STEPS: [i32; 8] = [128, 64, 32, 16, 8, 4, 2, 1];
+
+/// A network in arrays of a fixed size, which the search changes in place. Cells past its
+/// dimensions are zero.
+#[derive(Copy)]
+struct Dense {
+    width: usize,
+    fields: usize,
+    /// The number of child positions.
+    links: usize,
+    payload: [Fields; 4],
+    children: [Link; 2],
+    bias: Vector,
+}
+
+/// The readouts of all output channels, their biases and the loss.
+#[derive(Copy)]
+struct Fitted {
+    squared: u64,
+    max: u8,
+    weights: [Vector; 8],
+    bias: [i32; 8],
+}
+
+fn less(a: Fitted, b: Fitted) -> bool {
+    if a.squared != b.squared {
+        return a.squared < b.squared;
+    }
+    a.max < b.max
+}
+
+fn unit(width: usize) -> Link {
+    let mut out: Link = [[0; 4]; 4];
+    for i in 0..4usize {
+        if i < width {
+            out[i][i] = 1;
+        }
+    }
+    out
+}
+
+/// Independent totals of the first fields.
+fn initial(width: usize, fields: usize, links: usize) -> Dense {
+    let mut payload: [Fields; 4] = [[0; 16]; 4];
+    for i in 0..4usize {
+        if i < width && i < fields {
+            payload[i][i] = 1;
+        }
+    }
+    let one = unit(width);
+    Dense {
+        width: width,
+        fields: fields,
+        links: links,
+        payload: payload,
+        children: if links > 1 { [one, one] } else { [one, unit(0)] },
+        bias: [0, 0, 0, 0],
+    }
+}
+
+/// Storage that every evaluation overwrites.
+struct Space {
+    /// All readouts for the width of the search.
+    heads: Vec<Vector>,
+    states: Vec<Vector>,
+    /// The state behind every supervised row, unless every node is one.
+    selected: Vec<Vector>,
+}
+
+fn select(selected: &mut [Vector], states: &[Vector], indices: &[usize]) {
+    for i in 0..selected.len() {
+        if i < indices.len() {
+            let p: usize = indices[i];
+            if p < states.len() {
+                selected[i] = states[p];
+            }
+        }
+    }
+}
+
+/// Fit the readouts one by one, and stop when the squared error exceeds `ceiling`.
+fn score(rows: &[Vector], columns: &[Vec<u8>], heads: &[Vector], ceiling: u64) -> Fitted {
+    let mut out = Fitted { squared: 0, max: 0, weights: [[0; 4]; 8], bias: [0; 8] };
+    for i in 0..columns.len() {
+        if i < 8 && out.squared <= ceiling {
+            let head = fit_head(&rows, &columns[i], &heads);
+            out.weights[i] = head.weights;
+            out.bias[i] = head.bias;
+            out.squared = out.squared +% head.squared;
+            if head.max > out.max {
+                out.max = head.max;
+            }
+        }
+    }
+    out
+}
+
+fn evaluate(
+    store: &mut Space,
+    nodes: &[Node],
+    columns: &[Vec<u8>],
+    emissions: &Option<Vec<usize>>,
+    net: &Dense,
+    ceiling: u64,
+) -> Fitted {
+    let links: usize = if net.links < 2 { 1 } else { 2 };
+    propagate(
+        &mut store.states,
+        &nodes,
+        net.width,
+        &net.payload,
+        &net.children[0..links],
+        net.bias,
+    );
+    match emissions {
+        Some(indices) => {
+            select(&mut store.selected, &store.states, &indices);
+            score(&store.selected, &columns, &store.heads, ceiling)
+        }
+        None => score(&store.states, &columns, &store.heads, ceiling),
+    }
+}
+
+/// One weight or bias of a network. A child weight has its position, its row and its column.
+#[derive(Copy)]
+enum Slot {
+    Payload(usize, usize),
+    Child(usize, usize, usize),
+    Bias(usize),
+}
+
+fn read(net: &Dense, slot: Slot) -> i32 {
+    match slot {
+        Slot::Payload(i, j) => {
+            if i >= 4 || j >= 16 {
+                return 0;
+            }
+            let row: Fields = net.payload[i];
+            row[j]
+        }
+        Slot::Child(l, i, j) => {
+            if l >= 2 || i >= 4 || j >= 4 {
+                return 0;
+            }
+            let link: Link = net.children[l];
+            let row: Vector = link[i];
+            row[j]
+        }
+        Slot::Bias(i) => {
+            if i >= 4 {
+                return 0;
+            }
+            let bias: Vector = net.bias;
+            bias[i]
+        }
+    }
+}
+
+fn write(net: &mut Dense, slot: Slot, value: i32) {
+    match slot {
+        Slot::Payload(i, j) => {
+            if i < 4 && j < 16 {
+                let mut row: Fields = net.payload[i];
+                row[j] = value;
+                net.payload[i] = row;
+            }
+        }
+        Slot::Child(l, i, j) => {
+            if l < 2 && i < 4 && j < 4 {
+                let mut link: Link = net.children[l];
+                let mut row: Vector = link[i];
+                row[j] = value;
+                link[i] = row;
+                net.children[l] = link;
+            }
+        }
+        Slot::Bias(i) => {
+            if i < 4 {
+                let mut bias: Vector = net.bias;
+                bias[i] = value;
+                net.bias = bias;
+            }
+        }
+    }
+}
+
+fn clamped(x: i32) -> i32 {
+    if x < -255 { -255 } else if x > 255 { 255 } else { x }
+}
+
+/// The best network so far with its readouts, and the number of trials that are left.
+struct Climb {
+    net: Dense,
+    best: Fitted,
+    remaining: usize,
+}
+
+/// Put `value` in a slot, or add it to a bias, and keep the change when it is a strict
+/// improvement.
+fn change(
+    store: &mut Space,
+    nodes: &[Node],
+    columns: &[Vec<u8>],
+    emissions: &Option<Vec<usize>>,
+    climb: &mut Climb,
+    slot: Slot,
+    value: i32,
+    relative: bool,
+) {
+    if climb.best.squared == 0 || climb.remaining == 0 {
+        return;
+    }
+    let present: i32 = read(&climb.net, slot);
+    let next: i32 = if relative { clamped(present +% value) } else { value };
+    if present == next {
+        return;
+    }
+    climb.remaining = climb.remaining - 1;
+    write(&mut climb.net, slot, next);
+    let ceiling: u64 = climb.best.squared;
+    let found = evaluate(&mut store, &nodes, &columns, &emissions, &climb.net, ceiling);
+    if less(found, climb.best) {
+        climb.best = found;
+    } else {
+        write(&mut climb.net, slot, present);
+    }
+}
+
+/// Try every weight in one slot.
+fn sweep(
+    store: &mut Space,
+    nodes: &[Node],
+    columns: &[Vec<u8>],
+    emissions: &Option<Vec<usize>>,
+    climb: &mut Climb,
+    slot: Slot,
+) {
+    for a in 0..5usize {
+        change(&mut store, &nodes, &columns, &emissions, &mut climb, slot, WEIGHTS[a], false);
+    }
+}
+
+/// Try the weights and the bias of one hidden channel.
+fn adjust(
+    store: &mut Space,
+    nodes: &[Node],
+    columns: &[Vec<u8>],
+    emissions: &Option<Vec<usize>>,
+    climb: &mut Climb,
+    i: usize,
+) {
+    for j in 0..climb.net.fields {
+        sweep(&mut store, &nodes, &columns, &emissions, &mut climb, Slot::Payload(i, j));
+    }
+    for l in 0..climb.net.links {
+        for j in 0..climb.net.width {
+            sweep(&mut store, &nodes, &columns, &emissions, &mut climb, Slot::Child(l, i, j));
+        }
+    }
+    let bias = Slot::Bias(i);
+    for s in 0..8usize {
+        let d: i32 = STEPS[s];
+        change(&mut store, &nodes, &columns, &emissions, &mut climb, bias, 0 -% d, true);
+        change(&mut store, &nodes, &columns, &emissions, &mut climb, bias, d, true);
+    }
+}
+
+/// Two passes over all weights and biases.
+fn refine(
+    store: &mut Space,
+    nodes: &[Node],
+    columns: &[Vec<u8>],
+    emissions: &Option<Vec<usize>>,
+    climb: &mut Climb,
+) {
+    for pass in 0..2u32 {
+        let before = climb.best;
+        for i in 0..climb.net.width {
+            adjust(&mut store, &nodes, &columns, &emissions, &mut climb, i);
+        }
+        if climb.best.squared == 0 || climb.remaining == 0 || !less(climb.best, before) {
+            return;
+        }
+    }
+}
+
+/// The first `count` cells of a row.
+fn cells(row: &[i32], count: usize) -> Result<Vec<i32>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i32> = vec_new();
+    for j in 0..row.len() {
+        if j < count {
+            put(&mut out, row[j])?;
+        }
+    }
+    Ok(out)
+}
+
+fn matrix(rows: &[Vector], count: usize, columns: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..rows.len() {
+        if i < count {
+            put(&mut out, cells(&rows[i], columns)?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The network in the form for callers.
+fn network(net: &Dense, head: &Fitted, outputs: usize) -> Result<MultiNetwork, Failure>
+    uses alloc
+{
+    let mut payload: Vec<Vec<i32>> = vec_new();
+    for i in 0..4usize {
+        if i < net.width {
+            put(&mut payload, cells(&net.payload[i], net.fields)?)?;
+        }
+    }
+    let mut children: Vec<Vec<Vec<i32>>> = vec_new();
+    for l in 0..2usize {
+        if l < net.links {
+            put(&mut children, matrix(&net.children[l], net.width, net.width)?)?;
+        }
+    }
+    let bias = cells(&net.bias, net.width)?;
+    let readout = matrix(&head.weights, outputs, net.width)?;
+    let output_bias = cells(&head.bias, outputs)?;
+    Ok(
+        MultiNetwork {
+            payload: payload,
+            children: children,
+            bias: bias,
+            readout: readout,
+            output_bias: output_bias,
+        },
+    )
+}
+
+fn long(columns: &[Vec<u8>], rows: usize) -> bool
+    ensures result && columns.len() > 0 ==> columns[0].len() == rows
+{
+    for c in 0..columns.len()
+        invariant c > 0 ==> columns[0].len() == rows
+    {
+        if columns[c].len() != rows {
+            return false;
+        }
+    }
+    true
+}
+
+fn below(indices: &[usize], limit: usize) -> bool {
+    for i in 0..indices.len() {
+        if indices[i] >= limit {
+            return false;
+        }
+    }
+    true
+}
+
+/// The number of supervised rows, or `None` when one names no node.
+fn supervised(nodes: usize, emissions: &Option<Vec<usize>>) -> Option<usize> {
+    match emissions {
+        Some(indices) => {
+            if !below(&indices, nodes) {
+                return None;
+            }
+            Some(indices.len())
+        }
+        None => Some(nodes),
+    }
+}
+
+fn gated(emissions: &Option<Vec<usize>>) -> bool {
+    match emissions {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether the arguments of a search are in range.
+fn valid(nodes: &[Node], columns: &[Vec<u8>], width: usize, emissions: &Option<Vec<usize>>) -> bool
+    ensures result ==> nodes.len() > 0 && 0 < width && width <= 4
+    ensures result ==> 0 < columns.len() && columns.len() <= 8
+{
+    if nodes.len() == 0 || nodes.len() > 65536 || width == 0 || width > MAX_WIDTH {
+        return false;
+    }
+    let fields: usize = nodes[0].payload.len();
+    let links: usize = nodes[0].children.len();
+    if fields == 0 || fields > 16 || links == 0 || links > 2 {
+        return false;
+    }
+    if columns.len() == 0 || columns.len() > MAX_OUTPUTS {
+        return false;
+    }
+    match supervised(nodes.len(), &emissions) {
+        Some(rows) => long(&columns, rows) && schema(&nodes, fields, links),
+        None => false,
+    }
+}
+
+/// How many trials may follow. Cap work on large forests. Every trial still computes its loss
+/// on all subtrees, including predictions propagated through descendants.
+fn budget(nodes: usize, rows: usize, heads: usize, outputs: usize) -> usize {
+    let longest: usize = if nodes > rows { nodes } else { rows };
+    let work: usize = longest *% heads *% outputs;
+    if work == 0 {
+        return 4;
+    }
+    let trials: usize = 32000000 / work;
+    if trials > 4 { trials } else { 4 }
+}
+
+pub fn train(
+    nodes: &[Node],
+    columns: &[Vec<u8>],
+    width: usize,
+    emissions: &Option<Vec<usize>>,
+) -> Result<MultiNetwork, Failure> {
+    if nodes.len() == 0 {
+        return Err(refuse(Error::Domain, "empty forest"));
+    }
+    if !valid(&nodes, &columns, width, &emissions) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected a postorder forest with consistent labels, 1..=16 fields, one or two links and 1..=4 hidden channels",
+            ),
+        );
+    }
+    let outputs: usize = columns.len();
+    let rows: usize = columns[0].len();
+    let first = initial(width, nodes[0].payload.len(), nodes[0].children.len());
+    let nothing = Fitted { squared: 0, max: 0, weights: [[0; 4]; 8], bias: [0; 8] };
+    if rows == 0 {
+        return network(&first, &nothing, outputs);
+    }
+    let zero: Vector = [0, 0, 0, 0];
+    let heads = readouts(width)?;
+    let states = made(nodes.len(), zero)?;
+    let selected = made(if gated(&emissions) { rows } else { 0 }, zero)?;
+    let trials: usize = budget(nodes.len(), rows, heads.len(), outputs);
+    let mut store = Space { heads: heads, states: states, selected: selected };
+    let mut climb = Climb { net: first, best: nothing, remaining: trials };
+    climb.best = evaluate(&mut store, &nodes, &columns, &emissions, &climb.net, u64::MAX);
+    if gated(&emissions) && climb.best.squared != 0 {
+        // A filter can simply return the selected payloads. Consider
+        // that whole transition before adjusting one weight at a time.
+        let mut local = first;
+        local.children = [unit(0), unit(0)];
+        let ceiling: u64 = climb.best.squared;
+        let found = evaluate(&mut store, &nodes, &columns, &emissions, &local, ceiling);
+        if less(found, climb.best) {
+            climb.net = local;
+            climb.best = found;
+        }
+    }
+    refine(&mut store, &nodes, &columns, &emissions, &mut climb);
+    network(&climb.net, &climb.best, outputs)
+}
+
+/// Column `c` of the labels.
+fn column(labels: &[Vec<u8>], c: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..labels.len() {
+        if c < labels[i].len() {
+            put(&mut out, labels[i][c])?;
+        }
+    }
+    Ok(out)
+}
+
+fn wide(labels: &[Vec<u8>], outputs: usize) -> bool {
+    for i in 0..labels.len() {
+        if labels[i].len() != outputs {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fit_multi(nodes: &[Node], labels: &[Vec<u8>], width: usize) -> Result<
+    MultiNetwork,
+    Failure,
+> {
+    let outputs: usize = if labels.len() == 0 { 0 } else { labels[0].len() };
+    let shaped = labels.len() == nodes.len() && wide(&labels, outputs);
+    if outputs == 0 || outputs > MAX_OUTPUTS || nodes.len() > 65536 || !shaped {
+        return Err(
+            refuse(Error::Domain, "expected 1..=65536 nodes with 1..=8 byte labels per node"),
+        );
+    }
+    // Transpose once, then each readout can scan contiguous labels.
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    for c in 0..outputs {
+        put(&mut columns, column(&labels, c)?)?;
+    }
+    let all: Option<Vec<usize>> = None;
+    train(&nodes, &columns, width, &all)
+}
+
+/// The same network with its only output.
+fn single(many: MultiNetwork) -> Result<Network, Failure> {
+    let mut own = many;
+    if own.readout.len() == 0 || own.output_bias.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let output_bias: i32 = own.output_bias[0];
+    let readout = mem_replace(&mut own.readout[0], vec_new());
+    let payload = mem_replace(&mut own.payload, vec_new());
+    let children = mem_replace(&mut own.children, vec_new());
+    let bias = mem_replace(&mut own.bias, vec_new());
+    Ok(
+        Network {
+            payload: payload,
+            children: children,
+            bias: bias,
+            readout: readout,
+            output_bias: output_bias,
+        },
+    )
+}
+
+pub fn fit(nodes: &[Node], labels: &[u8], width: usize) -> Result<Network, Failure> {
+    if width < 2 || width > MAX_WIDTH {
+        return Err(refuse(Error::Domain, "expected 2..=4 hidden channels"));
+    }
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    put(&mut columns, learn_failure::cloned(&labels)?)?;
+    let all: Option<Vec<usize>> = None;
+    let net = train(&nodes, &columns, width, &all)?;
+    single(net)
+}

@@ -1,0 +1,160 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_table::Table;
+
+/// Where the values of a table are missing.
+
+/// Which cells are missing: that of row `i` and column `j` at `i * cols + j`.
+pub struct Holes {
+    pub rows: usize,
+    pub cols: usize,
+    pub missing: Vec<bool>,
+}
+
+/// There is an entry for each cell.
+pub spec fn pierced(h: Holes) -> bool {
+    h.missing.len() == h.rows * h.cols
+}
+
+/// The NaN of a matrix. `Error::Shape` for a matrix that is not valid.
+pub fn holes(x: &Matrix) -> Result<Holes, Error>
+    uses alloc
+    ensures match result {
+        Ok(h) => pierced(h) && h.rows == x.rows && h.cols == x.cols,
+        Err(_) => true,
+    };
+
+/// The missing cells of all columns of a table, whatever they hold. `Error::Shape` when a column
+/// has another number of rows than the table.
+pub fn holes_of_table(t: &Table) -> Result<Holes, Error>
+    uses alloc
+    ensures match result {
+        Ok(h) => pierced(h) && h.rows == t.rows && h.cols == t.columns.len(),
+        Err(_) => true,
+    };
+
+/// The different patterns of missing cells in the rows.
+///
+/// The pattern that the most rows have comes first. Of several with equally many rows, the one
+/// that misses the fewest columns comes first, and of those the one whose first missing column is
+/// further to the right.
+pub struct Patterns {
+    pub rows: usize,
+    pub cols: usize,
+    /// The number of patterns.
+    pub count: usize,
+    /// Whether pattern `p` misses column `j`, at `p * cols + j`.
+    pub missing: Vec<bool>,
+    /// The number of rows with each pattern.
+    pub sizes: Vec<usize>,
+    /// The number of columns that each pattern misses.
+    pub holes: Vec<usize>,
+    /// The pattern of each row.
+    pub of: Vec<usize>,
+    /// The rows, one pattern after the other and in their own order within a pattern. Those of
+    /// pattern `p` are `order[starts[p]..starts[p + 1]]`.
+    pub order: Vec<usize>,
+    pub starts: Vec<usize>,
+    /// The number of missing cells in each column.
+    pub by_column: Vec<usize>,
+    /// Whether the columns can be put in an order in which every row that misses one also misses
+    /// all that follow it, as when people leave a study and do not come back.
+    pub monotone: bool,
+    /// The number of rows without a missing cell.
+    pub complete: usize,
+    /// The number of missing cells.
+    pub gaps: usize,
+}
+
+/// The lengths in `p` fit together.
+pub spec fn arranged(p: Patterns) -> bool {
+    p.missing.len() == p.count * p.cols
+        && p.sizes.len() == p.count
+        && p.holes.len() == p.count
+        && p.of.len() == p.rows
+        && p.order.len() == p.rows
+        && p.starts.len() == p.count + 1
+        && p.by_column.len() == p.cols
+}
+
+/// Whether `p` is `arranged`, for a record that arrives without a proof of it.
+pub fn is_arranged(p: &Patterns) -> bool
+    ensures result ==> arranged(p);
+
+example is_arranged(
+    Patterns {
+        rows: 0,
+        cols: 0,
+        count: 0,
+        missing: [],
+        sizes: [],
+        holes: [],
+        of: [],
+        order: [],
+        starts: [0],
+        by_column: [],
+        monotone: true,
+        complete: 0,
+        gaps: 0,
+    },
+) == true;
+example is_arranged(
+    Patterns {
+        rows: 1,
+        cols: 0,
+        count: 0,
+        missing: [],
+        sizes: [],
+        holes: [],
+        of: [],
+        order: [],
+        starts: [0],
+        by_column: [],
+        monotone: true,
+        complete: 0,
+        gaps: 0,
+    },
+) != true;
+
+/// The patterns of the rows. `Error::Shape` when `h` has not an entry for each cell.
+pub fn patterns(h: &Holes) -> Result<Patterns, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => arranged(p),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.rows == h.rows && p.cols == h.cols,
+        Err(_) => true,
+    };
+
+example patterns(Holes { rows: 1, cols: 1, missing: [] }) == Err(Error::Shape);
+example patterns(Holes { rows: 1, cols: 1, missing: [true] }) != Ok(
+    Patterns {
+        rows: 0,
+        cols: 0,
+        count: 0,
+        missing: [],
+        sizes: [],
+        holes: [],
+        of: [],
+        order: [],
+        starts: [0],
+        by_column: [],
+        monotone: true,
+        complete: 0,
+        gaps: 0,
+    },
+);
+
+/// How many rows have both of two columns, at `j * cols + k`. The diagonal has the numbers of rows
+/// that have one column. `Error::Shape` as for `patterns`.
+pub fn both_present(h: &Holes) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == h.cols * h.cols,
+        Err(_) => true,
+    };
+
+example both_present(Holes { rows: 1, cols: 2, missing: [false, true] }) == Ok([1, 0, 0, 0]);
+example both_present(Holes { rows: 1, cols: 2, missing: [false, true] }) != Ok([1]);

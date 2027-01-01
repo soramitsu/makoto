@@ -1,0 +1,136 @@
+use ml_clip::clip_polygon;
+use ml_geometry::Rect;
+use ml_path::Path;
+use ml_plot_scale::{Mapping, Scale, value};
+use ml_plot_stage::{spot, x_at, y_at};
+use ml_real::{is_finite, max, min};
+use ml_vec::push;
+
+const ACROSS: [f64; 6] = [0.0, 1.0, 1.0, 0.0, -1.0, -1.0];
+const UP: [f64; 6] = [1.0, 0.5, -0.5, -1.0, -0.5, 0.5];
+
+/// A page coordinate that nothing on a page has.
+const FAR: f64 = 1e6;
+
+/// Whether equal differences are equally long.
+fn even(scale: Scale) -> bool {
+    match scale {
+        Scale::Linear => true,
+        Scale::Category => true,
+        Scale::Date => true,
+        _ => false,
+    }
+}
+
+pub fn outline(on: &Stage, x: f64, y: f64, wide: f64, high: f64) -> Result<Vec<Point>, Error> {
+    let mut out: Vec<Point> = vec_new();
+    let finite = is_finite(x) && is_finite(y) && is_finite(wide) && is_finite(high);
+    if !finite || !(wide > 0.0 && high > 0.0) {
+        return Ok(out);
+    }
+    if even(on.x.scale) && even(on.y.scale) {
+        let mut near = true;
+        for k in 0..6usize {
+            let p = spot(&on, x + ACROSS[k] * wide, y + UP[k] * high);
+            near = near && f64_abs(p.x) < FAR && f64_abs(p.y) < FAR;
+            push(&mut out, p)?;
+        }
+        if near {
+            return Ok(out);
+        }
+        // No file has room for such numbers. What lies in the plot is cut out below.
+        out = vec_new();
+    }
+    // The corners and the ends of the axes in units of the size, from the centre.
+    let mut corners: Vec<Point> = vec_new();
+    for k in 0..6usize {
+        push(&mut corners, Point { x: ACROSS[k], y: UP[k] })?;
+    }
+    let a = window(&on.x, x, wide);
+    let b = window(&on.y, y, high);
+    let mut path = Path::new();
+    clip_polygon(&mut path, &corners, Rect { left: a.x, bottom: b.x, right: a.y, top: b.y })?;
+    ring(&mut out, &on, &path.points, Point { x: x, y: y }, Point { x: wide, y: high })?;
+    Ok(out)
+}
+
+/// Add the places on the page of the closed line through `points`, which are in units of `size` from
+/// `middle`.
+fn ring(out: &mut Vec<Point>, on: &Stage, points: &[Point], middle: Point, size: Point) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if points.len() == 0 {
+        return Ok(());
+    }
+    let first = datum(&on, points[0], middle, size);
+    let mut from = first;
+    for i in 1..points.len() {
+        let to = datum(&on, points[i], middle, size);
+        side(&mut out, &on, from, to)?;
+        from = to;
+    }
+    side(&mut out, &on, from, first)
+}
+
+/// The lower and the upper end of an axis in units of `size` from `middle`.
+fn window(m: &Mapping, middle: f64, size: f64) -> Point {
+    let low = min(m.from, m.to);
+    let high = max(m.from, m.to);
+    Point { x: (low - middle) / size, y: (high - middle) / size }
+}
+
+/// The datum at a place of the outline, within the axes whatever the rounding.
+fn datum(on: &Stage, p: Point, middle: Point, size: Point) -> Point {
+    Point { x: within(&on.x, middle.x + p.x * size.x), y: within(&on.y, middle.y + p.y * size.y) }
+}
+
+fn within(m: &Mapping, x: f64) -> f64 {
+    max(min(m.from, m.to), min(max(m.from, m.to), x))
+}
+
+/// Add the places on the page along a side between two data, without the last one. The steps are even
+/// along the axis on which the side is longer, so that they are the same from both ends.
+fn side(out: &mut Vec<Point>, on: &Stage, from: Point, to: Point) -> Result<(), Error>
+    uses alloc
+{
+    let p = spot(&on, from.x, from.y);
+    let q = spot(&on, to.x, to.y);
+    push(&mut out, p)?;
+    let across = f64_abs(x_at(&on, to.x) - x_at(&on, from.x));
+    let up = f64_abs(y_at(&on, to.y) - y_at(&on, from.y));
+    let far = max(across, up);
+    // A side along one axis is straight.
+    if !(far > 2.0) || from.x == to.x || from.y == to.y {
+        return Ok(());
+    }
+    let steps = min(f64_ceil(far / 2.0), 64.0);
+    let n = steps as% usize;
+    if n < 2 {
+        return Ok(());
+    }
+    for k in 1..n {
+        let t = k as% f64 / steps;
+        let mut u = t;
+        if across >= up {
+            let place = ml_plot_scale::place(&on.x, from.x) * (1.0 - t)
+                + ml_plot_scale::place(&on.x, to.x) * t;
+            u = (value(&on.x, place) - from.x) / (to.x - from.x);
+        } else {
+            let place = ml_plot_scale::place(&on.y, from.y) * (1.0 - t)
+                + ml_plot_scale::place(&on.y, to.y) * t;
+            u = (value(&on.y, place) - from.y) / (to.y - from.y);
+        }
+        push(
+            &mut out,
+            spot(
+                &on,
+                within(&on.x, from.x + u * (to.x - from.x)),
+                within(&on.y, from.y + u * (to.y - from.y)),
+            ),
+        )?;
+    }
+    Ok(())
+}

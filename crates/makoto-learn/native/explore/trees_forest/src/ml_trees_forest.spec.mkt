@@ -1,0 +1,121 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_random::Rng;
+use ml_trees::Tree;
+use ml_trees_tally::Criterion;
+
+/// Random forests (Breiman) and extremely randomized trees (Geurts, Ernst and Wehenkel) for
+/// classes and for numbers, with predictions for the rows that a tree did not see.
+///
+/// A forest is a function of the data, the configuration and the state of the generator. Tree
+/// `t` depends on the `t`-th number that is taken from the caller's generator and on nothing
+/// else that is random: `fit` takes one number for each tree, and the tree draws from
+/// `ml_random::seeded` of its number. The first 50 trees of a forest of 100 are therefore the
+/// forest of 50 trees from the same seed.
+///
+/// A tree first draws its rows and then grows as `ml_trees_grow` says. Splits are compared
+/// without rounding, so ties are decided by the rules there and never by a rounding error.
+/// Another order of the rows gives another forest, because the draws name rows by position,
+/// unless every tree uses all rows.
+
+/// Which rows a tree is grown on.
+#[derive(Copy)]
+pub enum Sampling {
+    /// All of them, with nothing drawn.
+    All,
+    /// Rows drawn with replacement. A row that is drawn `k` times has `k` times its weight.
+    /// Each draw is `below(m)`, the position in the list of the `m` rows with a positive weight.
+    Bootstrap,
+    /// Rows drawn without replacement: draw `i`, from 0 on, takes the element at
+    /// `i + below(m - i)` of that list and swaps it to place `i`.
+    Subset,
+}
+
+#[derive(Copy)]
+pub struct ForestConfig {
+    /// The number of trees.
+    pub trees: usize,
+    /// For classes, as in `ml_trees_cart::TreeConfig`.
+    pub criterion: Criterion,
+    /// The limits of `ml_trees_grow::Plan`.
+    pub max_depth: usize,
+    pub min_split: usize,
+    pub min_leaf: usize,
+    pub min_decrease: f64,
+    /// The number of columns tried in a node, of those that vary in it. 0 stands for
+    /// `floor(sqrt(p))` of `p` columns for classes and for `max(1, floor(p / 3))` for numbers.
+    pub tries: usize,
+    pub sampling: Sampling,
+    /// How many rows are drawn for a tree. 0, or more than there are rows with a positive
+    /// weight, stands for their number.
+    pub draws: usize,
+    /// Try one random threshold in each column, as extremely randomized trees do.
+    pub random_cuts: bool,
+}
+
+/// A random forest: 100 trees without limits, on bootstrap samples of the size of the data.
+pub fn forest_default() -> ForestConfig;
+
+/// Extremely randomized trees: 100 trees without limits, on all rows, with random thresholds.
+/// No row is left out, so there are no predictions out of the bag.
+pub fn extra_default() -> ForestConfig;
+
+pub struct Forest {
+    /// The number of columns, and the number of classes, or 1.
+    pub features: usize,
+    pub outputs: usize,
+    pub trees: Vec<Tree>,
+    /// For each row of the data, how many trees were grown without it, and the mean of their
+    /// predictions, `outputs` numbers for each row and NaN where there was no such tree.
+    pub absent: Vec<usize>,
+    pub out_of_bag: Vec<f64>,
+    /// The error of these predictions: the share of the wrong classes, or the mean squared
+    /// error, weighted by the weights, over the rows that have one. NaN when no row has one. A
+    /// class is the one with the largest proportion, the lowest among equals.
+    pub error: f64,
+}
+
+/// Grow a forest for classes. The arguments are those of `ml_trees_cart::fit_classes`, with
+/// its errors, and `Error::Domain` for a forest of no trees.
+pub fn fit_classes(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    config: &ForestConfig,
+    r: &mut Rng,
+) -> Result<Forest, Error>
+    uses alloc;
+
+/// Grow a forest for numbers.
+pub fn fit_values(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    config: &ForestConfig,
+    r: &mut Rng,
+) -> Result<Forest, Error>
+    uses alloc;
+
+/// The mean of the predictions of the trees, added in their order: a column for each class
+/// with its proportion, or one column of means. `ml_trees::largest` turns proportions into
+/// classes. Two classes that should tie may differ in the last bit of their means.
+pub fn predict(f: &Forest, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, x.rows as int, f.outputs as int),
+        Err(_) => true,
+    };
+
+/// The mean over the trees of `ml_trees::importance`: how much the splits by each column lower
+/// the impurity of a tree. `ml_trees::normalize` makes the sum 1.
+///
+/// This measure is known to favour columns with many different values, because they offer
+/// more splits, and it is computed on the training rows. Compare it with the importance by
+/// permutation in the package `trees_explain`.
+pub fn importance(f: &Forest) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == f.features,
+        Err(_) => true,
+    };

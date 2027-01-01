@@ -1,0 +1,344 @@
+// Messages of the interpreter commands: readable lines on standard error,
+// or one JSON object per line. The forms are those of the package commands
+// (kotowari/05-toolchain.md section 10): a status line names the component,
+// and a diagnostic has a code, a location with an excerpt, and notes.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use core_ids::PROGRAM_FILES;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_types::put;
+use core_types::put_text;
+
+// The source files of a program as far as their text is available.
+pub struct Sources {
+    pub text: Vec<u8>,
+    // For each file whether it is known, its text and whether it belongs to
+    // the package itself.
+    pub files: Vec<u64>,
+}
+
+pub const KNOWN: usize = 0;
+pub const START: usize = 1;
+pub const STOP: usize = 2;
+pub const OWNED: usize = 3;
+pub const FILE: usize = 4;
+
+pub struct Notes { text: Vec<u8>, ends: Vec<u64> }
+
+pub struct Report {
+    pub json: bool,
+    // Program output has standard output for itself.
+    pub to_error: bool,
+    // Messages not printed yet.
+    pub out: Vec<u8>,
+}
+
+fn number(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+pub fn sources(p: &Image) -> Sources uses alloc {
+    let mut s = Sources { text: vec_new(), files: vec_new() };
+    for i in 0usize..FILE*len(&p,get(&p,p.root,PROGRAM_FILES)) { number(&mut s.files,0); }
+    s
+}
+
+pub fn add_source(s: &mut Sources, file: usize, text: &[u8], owned: bool) uses alloc {
+    let start = s.text.len() as u64;
+    put(&mut s.text,&text);
+    let stop = s.text.len() as u64;
+    s.files[FILE*file+KNOWN] = 1;
+    s.files[FILE*file+START] = start;
+    s.files[FILE*file+STOP] = stop;
+    s.files[FILE*file+OWNED] = if owned { 1u64 } else { 0u64 };
+}
+
+pub fn notes() -> Notes uses alloc { Notes { text: vec_new(), ends: vec_new() } }
+
+pub fn add_note(n: &mut Notes, text: &[u8]) uses alloc {
+    put(&mut n.text,&text);
+    let end = n.text.len() as u64;
+    number(&mut n.ends,end);
+}
+
+// The notes in lines of their own.
+pub fn put_notes(n: &Notes, before: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut at = 0usize;
+    for i in 0usize..n.ends.len() {
+        put(&mut out,&before);
+        put(&mut out,&n.text[at..(n.ends[i] as usize)]);
+        put(&mut out,b"\n");
+        at = n.ends[i] as usize;
+    }
+}
+
+pub fn report(json: bool, to_error: bool) -> Report uses alloc { Report { json: json, to_error: to_error, out: vec_new() } }
+
+pub fn flush(r: &mut Report) uses alloc, io {
+    if r.json && !r.to_error { print_bytes(&r.out); } else { eprint_bytes(&r.out); }
+    let written = mem_replace(&mut r.out,vec_new());
+}
+
+// ---- JSON ---------------------------------------------------------------------------------
+
+// A string literal.
+pub fn put_string(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let s = match std::json_string::encode(&text) { Some(s) => s, None => { put(&mut out,b"null"); return; }, };
+    put(&mut out,&s);
+}
+
+fn put_schema(out: &mut Vec<u8>) uses alloc { put(&mut out,b"\"schema\":\"makoto.kamotsu.message.v0\""); }
+
+// The end of a record whose last field sorts before `schema`.
+pub fn end_record(r: &mut Report) uses alloc {
+    put(&mut r.out,b",");
+    put_schema(&mut r.out);
+    put(&mut r.out,b"}\n");
+}
+
+// ---- Status lines ---------------------------------------------------------------------------
+
+pub fn status(r: &mut Report, component: &[u8], message: &[u8]) uses alloc {
+    if r.json {
+        put(&mut r.out,b"{\"component\":");
+        put_string(&mut r.out,&component);
+        put(&mut r.out,b",\"kind\":\"status\",\"message\":");
+        put_string(&mut r.out,&message);
+        end_record(&mut r);
+        return;
+    }
+    for i in component.len()..12 { put(&mut r.out,b" "); }
+    put(&mut r.out,&component);
+    put(&mut r.out,b"  ");
+    put(&mut r.out,&message);
+    put(&mut r.out,b"\n");
+}
+
+// ---- Positions ------------------------------------------------------------------------------------
+
+fn boundary(text: &[u8], offset: usize) -> usize {
+    if offset >= text.len() { return text.len(); }
+    let mut i = offset;
+    while i > 0 && text[i] & 192 == 128 { i -= 1; }
+    i
+}
+
+fn characters(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() { if text[i] & 192 != 128 { n += 1; } }
+    n
+}
+
+// The start of the line that holds an offset, and its number from 1.
+pub fn line_of(text: &[u8], offset: usize) -> (usize, usize) {
+    let end = boundary(&text,offset);
+    let mut row = 1usize;
+    let mut start = 0usize;
+    for i in 0usize..end { if text[i] == 10 { row += 1; start = i+1; } }
+    (start,row)
+}
+
+fn hex(out: &mut Vec<u8>, n: u32) uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut shift = 24u32;
+    let mut some = false;
+    while true {
+        let d = (n >> shift) & 15;
+        if d != 0 || some || shift == 0 { some = true; let one = [digits[d as usize]]; put(&mut out,&one); }
+        if shift == 0 { break; }
+        shift -= 4;
+    }
+}
+
+fn scalar(text: &[u8], i: usize) -> (u32, usize) {
+    let c = text[i] as u32;
+    if c < 128 || i+1 >= text.len() { return (c,1usize); }
+    let d = (text[i+1] & 63) as u32;
+    if c < 224 || i+2 >= text.len() { return (((c & 31) << 6) | d,2usize); }
+    let e = (text[i+2] & 63) as u32;
+    if c < 240 || i+3 >= text.len() { return (((c & 15) << 12) | (d << 6) | e,3usize); }
+    (((c & 7) << 18) | (d << 12) | (e << 6) | ((text[i+3] & 63) as u32),4usize)
+}
+
+// Append text for a terminal. Control characters and marks that change the
+// direction of text are shown as escapes. Returns the characters written.
+fn put_visible(out: &mut Vec<u8>, text: &[u8], multiline: bool) -> usize uses alloc {
+    let start = out.len();
+    let mut i = 0usize;
+    while i < text.len() {
+        let (c,n) = scalar(&text,i);
+        let control = c < 32 || c >= 127 && c < 160 || c == 1564 || c == 8206 || c == 8207
+            || c >= 8232 && c <= 8238 || c >= 8294 && c <= 8297;
+        if !control || multiline && (c == 10 || c == 9) { put(&mut out,&text[i..i+n]); }
+        else if c == 9 { put(&mut out,b"\\t"); }
+        else if c == 10 { put(&mut out,b"\\n"); }
+        else if c == 13 { put(&mut out,b"\\r"); }
+        else { put(&mut out,b"\\u{"); hex(&mut out,c); put(&mut out,b"}"); }
+        i += n;
+    }
+    characters(&out[start..out.len()])
+}
+
+fn repeat(out: &mut Vec<u8>, c: &[u8], n: usize) uses alloc { for i in 0usize..n { put(&mut out,&c); } }
+
+fn put_size(out: &mut Vec<u8>, n: usize) uses alloc { int_heap::put_word(&mut out,n as u64); }
+
+const WIDTH: usize = 240;
+
+// The byte after `n` characters from `at`.
+fn after_characters(text: &[u8], at: usize, n: usize) -> usize {
+    let mut i = at;
+    let mut left = n;
+    while i < text.len() {
+        if text[i] & 192 != 128 { if left == 0 { return i; } left -= 1; }
+        i += 1;
+    }
+    i
+}
+
+fn excerpt(out: &mut Vec<u8>, path: &[u8], text: &[u8], lo: usize, hi: usize) uses alloc {
+    let (start,row) = line_of(&text,lo);
+    let from = boundary(&text,lo);
+    put(&mut out,b"  --> ");
+    put_visible(&mut out,&path,false);
+    put(&mut out,b":");
+    put_size(&mut out,row);
+    put(&mut out,b":");
+    put_size(&mut out,column(&text,start,lo));
+    put(&mut out,b"\n");
+    let mut stop = start;
+    while stop < text.len() && text[stop] != 10 { stop += 1; }
+    while stop > start && (text[stop-1] == 10 || text[stop-1] == 13) { stop -= 1; }
+    // Everything below is relative to the line.
+    let size = stop-start;
+    let at = if from-start < size { from-start } else { size };
+    let mut begin = 0usize;
+    let mut end = size;
+    // A generated file can hold a whole program in one line.
+    if size > WIDTH {
+        let mut plain = true;
+        for i in 0usize..text.len() { if text[i] >= 128 { plain = false; } }
+        if plain {
+            begin = if at > WIDTH/3 { at-WIDTH/3 } else { 0 };
+            end = if begin+WIDTH < size { begin+WIDTH } else { size };
+        } else {
+            if characters(&text[start..stop]) > WIDTH {
+                let mut left = WIDTH/3;
+                begin = at;
+                while begin > 0 && left > 0 { begin -= 1; if text[start+begin] & 192 != 128 { left -= 1; } }
+            }
+            end = after_characters(&text[start..stop],begin,WIDTH);
+        }
+    }
+    let far = if hi > start { hi-start } else { 0 };
+    let mut last = at;
+    let (other,ignored) = line_of(&text,hi);
+    if far <= size || other == start {
+        last = boundary(&text[start..stop],far);
+        if last > end { last = end; }
+        if last < at { last = at; }
+    }
+    let mut gutter: Vec<u8> = vec_new();
+    put_size(&mut gutter,row);
+    put(&mut out,b" ");
+    repeat(&mut out,b" ",gutter.len());
+    put(&mut out,b" |\n ");
+    put(&mut out,&gutter);
+    put(&mut out,b" | ");
+    let mut indent = 0usize;
+    if begin > 0 { put(&mut out,b"\xe2\x80\xa6"); indent = 1; }
+    indent += put_visible(&mut out,&text[start+begin..start+at],false);
+    let marked = put_visible(&mut out,&text[start+at..start+last],false);
+    put_visible(&mut out,&text[start+last..start+end],false);
+    if end < size { put(&mut out,b"\xe2\x80\xa6"); }
+    put(&mut out,b"\n ");
+    repeat(&mut out,b" ",gutter.len());
+    put(&mut out,b" | ");
+    repeat(&mut out,b" ",indent);
+    repeat(&mut out,b"^",if marked == 0 { 1 } else { marked });
+    put(&mut out,b"\n");
+}
+
+fn column(text: &[u8], start: usize, offset: usize) -> usize { characters(&text[start..boundary(&text,offset)])+1 }
+
+pub fn put_file(p: &Image, file: usize, out: &mut Vec<u8>) uses alloc { put_text(&p,item(&p,get(&p,p.root,PROGRAM_FILES),file),&mut out); }
+
+// The file of a span whose text is known, or the number of files.
+pub fn file_of(p: &Image, s: &Sources, span: u64) -> usize {
+    let n = s.files.len()/FILE;
+    if span == 0 { return n; }
+    let f = get(&p,span,SPAN_FILE);
+    if f >= n as u64 || s.files[FILE*(f as usize)+KNOWN] == 0 { return n; }
+    f as usize
+}
+
+// An error with its location. The span is an address of the program, or 0.
+pub fn diagnostic(r: &mut Report, p: &Image, s: &Sources, code: &[u8], span: u64, message: &[u8], n: &Notes) uses alloc {
+    let file = file_of(&p,&s,span);
+    let known = file < s.files.len()/FILE;
+    let mut path: Vec<u8> = vec_new();
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    if known {
+        put_file(&p,file,&mut path);
+        a = s.files[FILE*file+START] as usize;
+        b = s.files[FILE*file+STOP] as usize;
+        lo = get(&p,span,SPAN_LO) as usize;
+        hi = get(&p,span,SPAN_HI) as usize;
+    }
+    if !r.json {
+        put(&mut r.out,b"error[");
+        put(&mut r.out,&code);
+        put(&mut r.out,b"]: ");
+        put_visible(&mut r.out,&message,true);
+        put(&mut r.out,b"\n");
+        if known { excerpt(&mut r.out,&path,&s.text[a..b],lo,hi); }
+        let mut at = 0usize;
+        for i in 0usize..n.ends.len() {
+            put(&mut r.out,b"   = note: ");
+            put_visible(&mut r.out,&n.text[at..(n.ends[i] as usize)],true);
+            put(&mut r.out,b"\n");
+            at = n.ends[i] as usize;
+        }
+        return;
+    }
+    put(&mut r.out,b"{\"code\":");
+    put_string(&mut r.out,&code);
+    put(&mut r.out,b",\"kind\":\"diagnostic\",\"labels\":[],\"location\":");
+    if known {
+        let (start,row) = line_of(&s.text[a..b],lo);
+        let (start_of_last,last) = line_of(&s.text[a..b],hi);
+        put(&mut r.out,b"{\"column\":");
+        put_size(&mut r.out,column(&s.text[a..b],start,lo));
+        put(&mut r.out,b",\"end_column\":");
+        put_size(&mut r.out,column(&s.text[a..b],start_of_last,hi));
+        put(&mut r.out,b",\"end_line\":");
+        put_size(&mut r.out,last);
+        put(&mut r.out,b",\"file\":");
+        put_string(&mut r.out,&path);
+        put(&mut r.out,b",\"line\":");
+        put_size(&mut r.out,row);
+        put(&mut r.out,b"}");
+    }
+    if !known { put(&mut r.out,b"null"); }
+    put(&mut r.out,b",\"message\":");
+    put_string(&mut r.out,&message);
+    put(&mut r.out,b",\"notes\":[");
+    let mut at = 0usize;
+    for i in 0usize..n.ends.len() {
+        if i > 0 { put(&mut r.out,b","); }
+        put_string(&mut r.out,&n.text[at..(n.ends[i] as usize)]);
+        at = n.ends[i] as usize;
+    }
+    put(&mut r.out,b"],");
+    put_schema(&mut r.out);
+    put(&mut r.out,b",\"severity\":\"error\"}\n");
+}

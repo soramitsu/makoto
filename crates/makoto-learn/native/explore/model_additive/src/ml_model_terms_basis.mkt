@@ -1,0 +1,105 @@
+use ml_matrix::assemble;
+use ml_model_segments::difference_row;
+use ml_vec::filled;
+
+/// `out[j count + k] = sum over r < k of the projection` taken away from column `k`, twice.
+fn orthogonalize(u: &mut [f64], count: usize, k: usize)
+    ensures u.len() == old(u).len()
+{
+    for _pass in 0..2usize {
+        for r in 0..k {
+            let mut s = 0.0;
+            for b in 0..count {
+                s = s + read(&u, b *% count +% r) * read(&u, b *% count +% k);
+            }
+            for b in 0..count {
+                let v = read(&u, b *% count +% k) - s * read(&u, b *% count +% r);
+                write(&mut u, b *% count +% k, v);
+            }
+        }
+    }
+    let mut s = 0.0;
+    for b in 0..count {
+        let v = read(&u, b *% count +% k);
+        s = s + v * v;
+    }
+    let norm = f64_sqrt(s);
+    for b in 0..count {
+        let v = read(&u, b *% count +% k) / norm;
+        write(&mut u, b *% count +% k, v);
+    }
+}
+
+fn read(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { ml_real::NAN }
+}
+
+fn write(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The transposed table of differences, with a row for each coefficient.
+fn differences(count: usize, order: usize, out: &mut [f64])
+    requires order < count
+    ensures out.len() == old(out).len()
+{
+    let row = difference_row(order);
+    let width = count - order;
+    for j in 0..width {
+        for r in 0..6usize {
+            if r <= order {
+                write(&mut out, (j +% r) *% width +% j, row[r]);
+            }
+        }
+    }
+}
+
+pub fn marginal(count: usize, order: usize) -> Result<Marginal, Error> {
+    if order < 1 || order > 5 || order >= count {
+        return Err(Error::Domain);
+    }
+    let width = count - order;
+    let Some(size) = ml_vec::product(count, count) else {
+        return Err(Error::Limit);
+    };
+    let Some(small) = ml_vec::product(count, width) else {
+        return Err(Error::Limit);
+    };
+    let mut d = filled(small, 0.0)?;
+    differences(count, order, &mut d);
+    if d.len() != small {
+        return Err(Error::Shape);
+    }
+    let a = assemble(d, count, width);
+    let s = ml_svd::decompose(&a)?;
+    if !s.converged {
+        return Err(Error::Limit);
+    }
+    let mut u = filled(size, 0.0)?;
+    let centre = 0.5 * ((count as% f64) - 1.0);
+    let half = 0.5 * (count as% f64);
+    for b in 0..count {
+        let t = (b as% f64 - centre) / half;
+        let mut v = 1.0;
+        for k in 0..order {
+            write(&mut u, b *% count +% k, v);
+            v = v * t;
+        }
+        for k in 0..width {
+            write(&mut u, b *% count +% order +% k, read(&s.u.data, b *% width +% k));
+        }
+    }
+    for k in 0..order {
+        orthogonalize(&mut u, count, k);
+    }
+    let mut weights = filled(count, 0.0)?;
+    for k in 0..width {
+        let v = read(&s.values, k);
+        write(&mut weights, order +% k, v * v);
+    }
+    Ok(Marginal { count: count, table: u, weights: weights })
+}

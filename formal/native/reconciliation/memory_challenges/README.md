@@ -8,7 +8,7 @@ Lean controls, 16 one-sided checks and 22 refusal cases.
 
 For [live regeneration](../memory-calls.md#reproduce), `plan` selects
 the original requests and edits exactly one occurrence at each change
-site. The [Z3 observer](../memory_sources.py) runs the selected original
+site. The [symbolic observer](../memory_sources.sh) runs the selected original
 and altered bodies independently. The [native checker](src/main.mkt)
 matches each request, requires unchanged path counts and histograms,
 and checks that each coordinated edit changes the projection. It emits
@@ -19,7 +19,8 @@ between returned MemSingle partitions.
 The separate [guard driver](../memory_controls.sh) passes the command
 line to `options`, then uses [memory_guards](../memory_guards/README.md)
 to select, alter and check the additional 18 inputs and 2,560 alignment
-cases. Python still supplies the independent Z3 observations.
+cases. The [symbolic executor](../body_execution/README.md) supplies the
+independent Z3 observations.
 
 ## Qualification
 

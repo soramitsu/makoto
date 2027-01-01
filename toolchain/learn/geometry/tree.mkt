@@ -1,0 +1,299 @@
+// Fit a decision tree whose cuts compare the coordinates in `forms`. For
+// two inputs and two outputs it also considers one direction found from the
+// rows themselves. Each split minimizes the squared error that is left, and
+// a tie goes to the more even split, then to the simpler coordinate.
+use forms::Form;
+use forms::NONE;
+use report::output;
+
+const DEEPEST: usize = 8;
+// The largest set of rows from which a direction is inferred.
+const FEW: usize = 256;
+// Sort keys hold a shifted coordinate above the number of a row.
+const SHIFT: i64 = 1073741824;
+const ROWS: u64 = 131072;
+
+// Nodes are listed root first, each split before its left branch. A leaf
+// has no form. Coordinates up to the threshold go left.
+#[derive(Copy)]
+pub struct Node { pub form: usize, pub threshold: i64, pub right: usize, pub output: u64 }
+
+// Rows from..to make one branch below `parent`.
+#[derive(Copy)]
+struct Task { from: usize, to: usize, level: usize, parent: usize }
+
+#[derive(Copy)]
+struct Cut { form: usize, threshold: i64, gain: u128, even: usize }
+
+fn infer(x: &[u64], outputs: &[u64], forms: &mut Vec<Form>) uses alloc {
+    let first = outputs[0];
+    let mut other = first;
+    let mut low: Vec<u64> = vec_new();
+    let mut high: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut low, x.len()) && vec_try_reserve(&mut high, x.len());
+    for i in 0usize..outputs.len() {
+        if other == first { other = outputs[i]; }
+        if outputs[i] != first && outputs[i] != other { return; }
+    }
+    if other == first { return; }
+    // The smaller output belongs below the threshold.
+    let bottom = if first < other { first } else { other };
+    for i in 0usize..outputs.len() {
+        if outputs[i] == bottom {
+            vec_push(&mut low, x[2 * i]);
+            vec_push(&mut low, x[2 * i + 1]);
+        } else {
+            vec_push(&mut high, x[2 * i]);
+            vec_push(&mut high, x[2 * i + 1]);
+        }
+    }
+    let gap = forms::simplest(&low, &high);
+    if gap.found {
+        let form = gap.form;
+        assert vec_try_reserve(&mut forms, 1);
+        vec_push(&mut forms, form);
+    }
+}
+
+fn energy(sum: i64, count: usize) -> u128 {
+    let s = forms::size(sum) as u128;
+    s * s * 65536 / (count as u128)
+}
+
+// Try each threshold of one coordinate on the rows in `rows`.
+fn consider(x: &[u64], features: usize, outputs: &[u64], form: &Form, id: usize, rows: &[usize], total: i64, keys: &mut [u64], best: &mut Cut) {
+    let n = rows.len();
+    for k in 0usize..n {
+        let z = forms::value(&form, &x, rows[k] * features);
+        keys[k] = ((z + SHIFT) as u64) * ROWS + (rows[k] as u64);
+    }
+    heap::sort(&mut keys);
+    let mut sum = 0i64;
+    for k in 1usize..n {
+        let row = (keys[k - 1] % ROWS) as usize;
+        sum += output(outputs[row]);
+        let u = ((keys[k - 1] / ROWS) as i64) - SHIFT;
+        let v = ((keys[k] / ROWS) as i64) - SHIFT;
+        if u != v {
+            let gain = energy(sum, k) + energy(total - sum, n - k);
+            let even = if k < n - k { k } else { n - k };
+            if best.form == NONE || gain > best.gain || (gain == best.gain && even > best.even) {
+                best.form = id;
+                best.threshold = u + (v - u) / 2;
+                best.gain = gain;
+                best.even = even;
+            }
+        }
+    }
+}
+
+// Move the rows up to the threshold to the front and count them.
+fn divide(x: &[u64], features: usize, form: &Form, threshold: i64, rows: &mut [usize]) -> usize {
+    let mut left = 0usize;
+    for k in 0usize..rows.len() {
+        let row = rows[k];
+        let z = forms::value(&form, &x, row * features);
+        if z <= threshold {
+            rows[k] = rows[left];
+            rows[left] = row;
+            left += 1;
+        }
+    }
+    left
+}
+
+// Split rows until each leaf has one output.
+fn grow(x: &[u64], features: usize, outputs: &[u64], forms: &mut Vec<Form>, nodes: &mut Vec<Node>) -> bool uses alloc {
+    let count = outputs.len();
+    assert count >= 1 && (count as u64) < ROWS && x.len() == count * features;
+    forms::simple(features, &mut forms);
+    if features == 2 && count <= FEW { infer(&x, &outputs, &mut forms); }
+    let mut rows: Vec<usize> = vec_new();
+    let mut keys: Vec<u64> = vec_new();
+    let mut tasks: Vec<Task> = vec_new();
+    assert vec_try_reserve(&mut rows, count) && vec_try_reserve(&mut keys, count) && vec_try_reserve(&mut tasks, DEEPEST + 2);
+    for i in 0usize..count { vec_push(&mut rows, i); vec_push(&mut keys, 0u64); }
+    vec_push(&mut tasks, Task { from: 0, to: count, level: 0, parent: NONE });
+    let mut waiting = 1usize;
+    while waiting > 0 {
+        waiting -= 1;
+        let task = tasks[waiting];
+        let first = outputs[rows[task.from]];
+        let mut total = 0i64;
+        let mut same = true;
+        for k in task.from..task.to {
+            let label = outputs[rows[k]];
+            total += output(label);
+            if label != first { same = false; }
+        }
+        let at = nodes.len();
+        if task.parent != NONE {
+            let mut above = nodes[task.parent];
+            // The left branch directly follows its parent.
+            if above.right == NONE && at != task.parent + 1 { above.right = at; nodes[task.parent] = above; }
+        }
+        assert vec_try_reserve(&mut nodes, 1);
+        if same {
+            vec_push(&mut nodes, Node { form: NONE, threshold: 0, right: NONE, output: first });
+        } else {
+            if task.level == DEEPEST { return false; }
+            let mut best = Cut { form: NONE, threshold: 0, gain: 0, even: 0 };
+            for id in 0usize..forms.len() {
+                let form = forms[id];
+                consider(&x, features, &outputs, &form, id, &rows[task.from..task.to], total, &mut keys[0..task.to - task.from], &mut best);
+            }
+            // Rows with equal inputs but different outputs have no cut.
+            if best.form == NONE { return false; }
+            let form = forms[best.form];
+            let left = divide(&x, features, &form, best.threshold, &mut rows[task.from..task.to]);
+            vec_push(&mut nodes, Node { form: best.form, threshold: best.threshold, right: NONE, output: 0 });
+            let middle = task.from + left;
+            let right = Task { from: middle, to: task.to, level: task.level + 1, parent: at };
+            let next = Task { from: task.from, to: middle, level: task.level + 1, parent: at };
+            if waiting + 2 > tasks.len() { vec_push(&mut tasks, right); vec_push(&mut tasks, next); }
+            tasks[waiting] = right;
+            tasks[waiting + 1] = next;
+            waiting += 2;
+        }
+    }
+    true
+}
+
+// Copy the branch at `at` and return where the copy ends. A split whose two
+// sides came out the same is replaced by one of them. Until the whole tree
+// is copied, `right` counts from its own node, so equal sides look equal.
+fn settle(nodes: &[Node], at: usize, out: &mut [Node], start: usize) -> usize {
+    let mut node = nodes[at];
+    if node.form == NONE { out[start] = node; return start + 1; }
+    let middle = settle(&nodes, at + 1, &mut out, start + 1);
+    let end = settle(&nodes, node.right, &mut out, middle);
+    let mut same = end - middle == middle - start - 1;
+    for k in middle..end {
+        if same {
+            let u = out[k];
+            let v = out[k - middle + start + 1];
+            same = u.form == v.form && u.threshold == v.threshold && u.right == v.right && u.output == v.output;
+        }
+    }
+    if same {
+        for k in middle..end { out[k - middle + start] = out[k]; }
+        return start + end - middle;
+    }
+    node.right = middle - start;
+    out[start] = node;
+    end
+}
+
+// Fit rows of `features` shifted inputs. `forms` receives the coordinates.
+// The result is false when a tree of depth eight still misses an output.
+pub fn fit(x: &[u64], features: usize, outputs: &[u64], forms: &mut Vec<Form>, nodes: &mut Vec<Node>) -> bool uses alloc {
+    let mut grown: Vec<Node> = vec_new();
+    if !grow(&x, features, &outputs, &mut forms, &mut grown) { return false; }
+    let mut copy: Vec<Node> = vec_new();
+    assert vec_try_reserve(&mut copy, grown.len());
+    for k in 0usize..grown.len() { let node = grown[k]; vec_push(&mut copy, node); }
+    let count = settle(&grown, 0, &mut copy, 0);
+    assert vec_try_reserve(&mut nodes, count);
+    for k in 0usize..count {
+        let mut node = copy[k];
+        if node.form != NONE { node.right += k; }
+        vec_push(&mut nodes, node);
+    }
+    true
+}
+
+pub fn predict(forms: &[Form], nodes: &[Node], x: &[u64], at: usize) -> u64 {
+    let mut n = 0usize;
+    for step in 0usize..DEEPEST + 1 {
+        let node = nodes[n];
+        if node.form == NONE { return node.output; }
+        let form = forms[node.form];
+        let z = forms::value(&form, &x, at);
+        n = if z <= node.threshold { n + 1 } else { node.right };
+    }
+    assert false;
+    0
+}
+
+fn table(values: &[i64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, values.len());
+    for i in 0usize..values.len() { vec_push(&mut out, report::encoded(values[i])); }
+    out
+}
+
+fn twins(last: u64, out: &mut Vec<Node>) uses alloc {
+    assert vec_try_reserve(&mut out, 7);
+    vec_push(&mut out, Node { form: 0, threshold: 4, right: 4, output: 0 });
+    for side in 0usize..2 {
+        vec_push(&mut out, Node { form: 1, threshold: 2, right: 3 + 3 * side, output: 0 });
+        vec_push(&mut out, Node { form: NONE, threshold: 0, right: NONE, output: 8 });
+        let end = if side == 0 { 9 } else { last };
+        vec_push(&mut out, Node { form: NONE, threshold: 0, right: NONE, output: end });
+    }
+}
+
+#[test]
+fn leaves_are_exact_and_equal_sides_become_one() uses alloc {
+    // Both sides of the first split ask the same question.
+    let mut sides: Vec<Node> = vec_new();
+    twins(9, &mut sides);
+    let mut out: Vec<Node> = vec_new();
+    twins(9, &mut out);
+    assert settle(&sides, 0, &mut out, 0) == 3;
+    assert out[0].form == 1 && out[0].right == 2 && out[1].output == 8 && out[2].output == 9;
+    // One output differs, so nothing may be dropped.
+    let mut other: Vec<Node> = vec_new();
+    twins(10, &mut other);
+    assert settle(&other, 0, &mut out, 0) == 7 && out[0].right == 4 && out[4].right == 2 && out[6].output == 10;
+
+    let x_values = [-3i64, 9, 200, -128, 7, 5, 30, -2, 11, 60000, 4, 8, -3, 9, 201];
+    let x = table(&x_values);
+    let y_values = [-2147483648i64, 4294967295, 0, 12, -5];
+    let y = table(&y_values);
+    let mut forms: Vec<Form> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    assert fit(&x, 3, &y, &mut forms, &mut nodes) && nodes.len() == 9;
+    for i in 0usize..5 { assert predict(&forms, &nodes, &x, 3 * i) == y[i]; }
+}
+
+// Taking one row or three from the end gains exactly the same.
+#[test]
+fn equal_gains_go_to_the_more_even_split() uses alloc {
+    let x_values = [0i64, 1, 2, 3, 4, 5, 6, 7, 8];
+    let x = table(&x_values);
+    let y_values = [4i64, 1, 1, -1, -1, -1, -1, -1, -1];
+    let y = table(&y_values);
+    let back_values = [-1i64, -1, -1, -1, -1, -1, 1, 1, 4];
+    let back = table(&back_values);
+    let mut forms: Vec<Form> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    assert fit(&x, 1, &y, &mut forms, &mut nodes) && nodes.len() == 5;
+    assert nodes[0].threshold == 2 && nodes[1].threshold == 0;
+    let mut other: Vec<Form> = vec_new();
+    let mut turned: Vec<Node> = vec_new();
+    assert fit(&x, 1, &back, &mut other, &mut turned) && turned.len() == 5;
+    assert turned[0].threshold == 5 && turned[2].threshold == 7;
+}
+
+#[test]
+fn contradictions_and_very_deep_trees_are_refused() uses alloc {
+    let mut forms: Vec<Form> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let twice_values = [4i64, 4];
+    let twice = table(&twice_values);
+    let both_values = [0i64, 1];
+    let both = table(&both_values);
+    assert !fit(&twice, 1, &both, &mut forms, &mut nodes);
+    // One input that alternates through 300 values needs more than 256 leaves.
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x, 300) && vec_try_reserve(&mut y, 300);
+    for i in 0usize..300 {
+        vec_push(&mut x, report::encoded(i as i64));
+        vec_push(&mut y, report::encoded((i % 2) as i64));
+    }
+    let mut more: Vec<Form> = vec_new();
+    let mut none: Vec<Node> = vec_new();
+    assert !fit(&x, 1, &y, &mut more, &mut none);
+}

@@ -1,0 +1,353 @@
+// Static latency and emitted bytes. Feature names x0..x8 have two bytes,
+// and hidden names vh0..vh7 and vz0..vz3 have three. Count statements
+// including newlines plus the final expression, without allocating text.
+// Bound each partial sum, even if a later term could cancel it.
+#[derive(Copy)]
+struct Sum {
+    low: i64,
+    high: i64,
+    cost: usize,
+    bytes: usize,
+}
+
+// Decimal literal including its sign and i64 suffix. Avoid negating MIN.
+pub fn literal(v: i64) -> usize {
+    let mut n = v;
+    let mut bytes = if v < 0 { 5usize } else { 4usize };
+    while n <= -10 || n >= 10 { n = n/10; bytes += 1; }
+    bytes
+}
+
+fn checked(n: i128) -> Option<i64> {
+    if n < i64::MIN as i128 || n > i64::MAX as i128 { return None; }
+    Some(n as i64)
+}
+
+fn product(sum: Sum, low: i64, high: i64, weight: i64, size: usize) -> Option<Sum> {
+    if weight == 0 { return Some(sum); }
+    let a = checked((low as i128)*(weight as i128))?;
+    let b = checked((high as i128)*(weight as i128))?;
+    let lower = if a < b { a } else { b };
+    let upper = if a < b { b } else { a };
+    let lo = checked((sum.low as i128)+(lower as i128))?;
+    let hi = checked((sum.high as i128)+(upper as i128))?;
+    let mut cost = sum.cost;
+    let mut bytes = sum.bytes+size;
+    if sum.bytes != 0 { cost += 1; bytes += 3; } // " + " or " - "
+    if weight != 1 && !(sum.bytes != 0 && weight == -1) {
+        cost += 1;
+        bytes += 5+literal(weight); // " * (wi64)"
+    }
+    Some(Sum { low: lo, high: hi, cost: cost, bytes: bytes })
+}
+
+// The first two words are the bias and positive divisor. Each pair of
+// range words gives the lower and upper endpoint of one feature.
+fn linear(weights: &[u64], ranges: &[u64], n: usize, width: usize) -> Option<Sum> {
+    let bias = weights[0] as% i64;
+    let mut sum = Sum { low: bias, high: bias, cost: 0, bytes: 0 };
+    if bias != 0 { sum.bytes = literal(bias); }
+    for pass in 0usize..2 {
+        for j in 0usize..n {
+            let w = weights[j+2] as% i64;
+            if w == 0 || (w < 0) != (pass == 1) { continue; }
+            let size = if j < width { 2usize } else { 3usize };
+            let term = product(sum,ranges[2*j] as i64,ranges[2*j+1] as i64,w,size)?;
+            sum = term;
+        }
+    }
+    if sum.bytes == 0 { sum.bytes = 4; } // 0i64
+    Some(sum)
+}
+
+fn expand(unit: &[u64], size: usize, out: &mut [u64]) {
+    for i in 0usize..(2+size) { out[i] = 0; }
+    out[0] = unit[5];
+    out[2+(unit[0] as usize)] = unit[2];
+    if unit[3] != 0 { out[2+(unit[1] as usize)] = unit[3]; }
+    if unit[4] != 0 { out[size+1] = unit[4]; }
+}
+
+fn combine(base: &mut [u64], unit: &[u64], weight: i64, n: usize) -> Option<()> {
+    for i in 0usize..(n+2) {
+        if i == 1 { continue; }
+        let delta = checked((weight as i128)*((unit[i] as% i64) as i128))?;
+        let combined = checked(((base[i] as% i64) as i128)+(delta as i128))?;
+        base[i] = combined as% u64;
+    }
+    Some(())
+}
+
+fn bound(a: i64, b: i64, maximum: bool) -> i64 {
+    if (a > b) == maximum { a } else { b }
+}
+
+// With one ramp, test the positive terms against the negative terms.
+// The active and inactive arms share a maximum (or minimum) envelope.
+fn piecewise(weights: &[u64], units: &[u64], index: usize, width: usize,
+             ranges: &[u64], base: Sum) -> Option<Sum> {
+    let w = weights[2+width+index] as% i64;
+    let mut active = [0u64;19];
+    let mut unit = [0u64;19];
+    let mut half = [0u64;19];
+    for j in 0usize..(2+width) { active[j] = weights[j]; }
+    expand(&units[6*index..6*index+6],width,&mut unit);
+    combine(&mut active,&unit,w,width)?;
+    let a = linear(&active,&ranges,width,width)?;
+    // (if L >= R { A } else { B })
+    let mut bytes = 24+a.bytes+base.bytes;
+    let mut cost = 3+base.cost;
+    if a.cost > base.cost { cost = 3+a.cost; }
+    let mut opposite = true;
+    for pass in 0usize..2 {
+        for j in 0usize..(width+2) {
+            if j == 1 { continue; }
+            if ((active[j] as% i64) as i128) != -((weights[j] as% i64) as i128) { opposite = false; }
+            let v = unit[j] as% i64;
+            if v == i64::MIN { return None; }
+            half[j] = 0;
+            if (v < 0) == (pass == 1) {
+                half[j] = if v < 0 { (-v) as u64 } else { v as u64 };
+            }
+        }
+        let part = linear(&half,&ranges,width,width)?;
+        cost += part.cost;
+        bytes += part.bytes;
+    }
+    let mut lo = bound(a.low,base.low,w > 0);
+    let mut hi = bound(a.high,base.high,w > 0);
+    if opposite && w > 0 && lo < 0 { lo = 0; }
+    if opposite && w < 0 && hi > 0 { hi = 0; }
+    Some(Sum { low: lo, high: hi, cost: cost, bytes: bytes })
+}
+
+fn shallow(weights: &[u64], units: &[u64], width: usize, ranges: &[u64]) -> Option<Sum> {
+    let base = linear(&weights,&ranges,width,width)?;
+    let mut sum = base;
+    let mut unit = [0u64;19];
+    let mut count = 0usize;
+    let mut last = 0usize;
+    for i in 0usize..(units.len()/6) {
+        let w = weights[2+width+i] as% i64;
+        if w == 0 { continue; }
+        count += 1;
+        last = i;
+        expand(&units[6*i..6*i+6],width,&mut unit);
+        let h = linear(&unit,&ranges,width,width)?;
+        sum.cost += h.cost+2;
+        sum.bytes += 12+h.bytes; // let vh0 = H; with newline
+        let lo = bound(0,h.low,true);
+        let hi = bound(0,h.high,true);
+        let term = product(sum,lo,hi,w,34)?; // (if vh0 > 0 { vh0 } else { 0i64 })
+        sum = term;
+    }
+    if count == 1 {
+        match piecewise(&weights,&units,last,width,&ranges,base) {
+            Some(folded) => { return Some(folded); },
+            None => {},
+        }
+    }
+    Some(sum)
+}
+
+// Substitute layers in reverse when each inactive arm refers solely
+// to original inputs. Evaluate the resulting bounds in forward order.
+fn fold(weights: &[u64], units: &[u64], width: usize, ranges: &[u64]) -> Option<Sum> {
+    let mut current = [0u64;19];
+    let mut unit = [0u64;19];
+    let mut arms = [0u64;16];
+    let depth = units.len()/6;
+    for i in 0usize..(2+width+depth) { current[i] = weights[i]; }
+    let mut cost = 0usize;
+    let mut j = depth;
+    while j > 0 {
+        j -= 1;
+        let w = current[2+width+j] as% i64;
+        if w == 0 { return None; }
+        for k in 0usize..j { if current[2+width+k] != 0 { return None; } }
+        let arm = linear(&current,&ranges,width,width)?;
+        cost += arm.cost+3;
+        arms[4*j] = arm.low as% u64;
+        arms[4*j+1] = arm.high as% u64;
+        arms[4*j+2] = if w > 0 { 1u64 } else { 0u64 };
+        arms[4*j+3] = arm.bytes as u64;
+        expand(&units[6*j..6*j+6],width+j,&mut unit);
+        combine(&mut current,&unit,w,width+j)?;
+    }
+    let mut combined = linear(&current,&ranges,width,width)?;
+    let mut statements = 0usize;
+    for k in 0usize..depth {
+        combined.low = bound(combined.low,arms[4*k] as% i64,arms[4*k+2] == 1);
+        combined.high = bound(combined.high,arms[4*k+1] as% i64,arms[4*k+2] == 1);
+        // let vh0 = if A >= B { A } else { B }; (or <=)
+        statements += 34+2*(combined.bytes+(arms[4*k+3] as usize));
+        combined.bytes = 3;
+    }
+    combined.bytes += statements;
+    combined.cost += cost;
+    Some(combined)
+}
+
+fn chain(weights: &[u64], units: &[u64], width: usize, ranges: &mut [u64]) -> Option<Sum> {
+    let depth = units.len()/6;
+    let mut unit = [0u64;19];
+    let mut cost = 0usize;
+    let mut bytes = 0usize;
+    for i in 0usize..depth {
+        expand(&units[6*i..6*i+6],width+i,&mut unit);
+        let z = linear(&unit,&ranges,width+i,width)?;
+        bytes += 12; // let vh0 = H; with newline
+        if z.high > 0 {
+            cost += z.cost;
+            bytes += z.bytes;
+            if z.low < 0 {
+                cost += 2;
+                // let vz0 = Z; and if vz0 > 0 { vz0 } else { 0i64 }
+                bytes += 12+32;
+            }
+        } else { bytes += 4; }
+        ranges[2*(width+i)] = bound(z.low,0,true) as u64;
+        ranges[2*(width+i)+1] = bound(z.high,0,true) as u64;
+    }
+    let mut sum = linear(&weights,&ranges,width+depth,width)?;
+    sum.cost += cost;
+    sum.bytes += bytes;
+    match fold(&weights,&units,width,&ranges) {
+        Some(combined) => { if combined.cost <= sum.cost { return Some(combined); } },
+        None => {},
+    }
+    Some(sum)
+}
+
+// Saturating output for an unsigned byte (offset 0) or signed byte (128).
+// Both tests share one binding of the raw expression.
+pub fn finish(bytes: usize, latency: usize, low: i64, high: i64, offset: u8) -> u64 {
+    let minimum = 0i64-(offset as i64);
+    let maximum = 255i64-(offset as i64);
+    let mut size = bytes;
+    let mut cost = latency;
+    if low < minimum || high > maximum {
+        size += 13+10; // let vraw = E; with newline and ({ vraw })
+        // if vraw < Li64 { Li64 } else (or >)
+        if low < minimum { size += 21+2*literal(minimum); cost += 2; }
+        if high > maximum { size += 21+2*literal(maximum); cost += 2; }
+    }
+    ((size as u64) << 32)+(cost as u64)
+}
+
+pub fn metrics(weights: &[u64], units: &[u64], width: usize, domain: u8, deep: bool,
+               offset: u8) -> Option<u64> {
+    if width == 0 || width > 9 || units.len()%6 != 0 || units.len() > 48
+        || (deep && (units.len() < 12 || units.len() > 24))
+        || (offset != 0 && offset != 128)
+        || weights.len() < 2+width+units.len()/6 || weights[1] == 0 || weights[1] > i64::MAX as u64 {
+        return None;
+    }
+    for i in 0usize..(units.len()/6) {
+        let at = 6*i;
+        if units[at] >= width as u64 || (units[at+3] != 0 && units[at+1] >= width as u64)
+            || (units[at+4] != 0 && (!deep || i == 0)) { return None; }
+    }
+    let mut ranges = [0u64;34];
+    for j in 0usize..width { ranges[2*j+1] = domain as u64; }
+    let mut sum = Sum { low: 0, high: 0, cost: 0, bytes: 0 };
+    if deep {
+        let fitted = chain(&weights,&units,width,&mut ranges)?;
+        sum = fitted;
+    } else {
+        let fitted = shallow(&weights,&units,width,&ranges)?;
+        sum = fitted;
+    }
+    let d = weights[1] as i64;
+    if d > 1 {
+        // Q(E) = (((E) as u64) / Du64) as i64
+        let quotient = 23+literal(d);
+        if sum.low >= 0 {
+            sum.bytes += quotient;
+        } else if sum.low == i64::MIN {
+            sum.bytes += 5+literal(d); // (E) / Di64
+        } else {
+            // let vnum = E; with newline, then 0i64 - (Q(0i64 - vnum))
+            sum.bytes += 13+9+quotient+11;
+            sum.cost += 2;
+            if sum.high > 0 {
+                // (if vnum < 0 { negative } else { Q(vnum) })
+                sum.bytes += 28+quotient+4;
+                sum.cost += 2;
+            }
+        }
+        if (weights[1] & (weights[1]-1)) == 0 { sum.cost += 1; } else { sum.cost += 4; }
+        sum.low = sum.low/d;
+        sum.high = sum.high/d;
+    }
+    Some(finish(sum.bytes,sum.cost,sum.low,sum.high,offset))
+}
+
+pub fn measure(weights: &[u64], units: &[u64], width: usize, domain: u8, deep: bool) -> Option<usize> {
+    let packed = metrics(&weights,&units,width,domain,deep,0)?;
+    Some((packed & 0xffffffff) as usize)
+}
+
+#[test]
+fn division_clamping_and_intermediate_bounds() {
+    let empty = [0u64;1];
+    let mut weights = [0u64,1,1,0];
+    assert measure(&weights,&empty[0..0],2,255,false) == Some(0usize);
+    weights[1] = 3;
+    assert measure(&weights,&empty[0..0],2,255,false) == Some(4usize);
+    weights[1] = 2;
+    weights[3] = u64::MAX;
+    assert measure(&weights,&empty[0..0],2,255,false) == Some(8usize);
+    weights[2] = i64::MAX as u64;
+    assert measure(&weights,&empty[0..0],2,255,false) == None;
+}
+
+#[test]
+fn absolute_difference_uses_one_comparison() {
+    let weights = [0u64,1,u64::MAX,1,2];
+    let units = [0u64,1,1,u64::MAX,0,0];
+    assert measure(&weights,&units,2,1,false) == Some(4usize);
+    assert measure(&weights,&units,2,255,false) == Some(4usize);
+    // (if x0 >= x1 { x0 - x1 } else { x1 - x0 })
+    assert metrics(&weights,&units,2,255,false,0) == Some((42u64 << 32)+4);
+}
+
+#[test]
+fn affine_bytes_and_signed_clamps() {
+    let empty = [0u64;1];
+    let signed = [7u64,1,1,2,3,(-4i64) as% u64,1,u64::MAX];
+    // Sixty-two bytes before binding vraw and testing both signed limits.
+    assert metrics(&signed,&empty[0..0],6,255,false,128) == Some((153u64 << 32)+13);
+    assert metrics(&signed,&empty[0..0],6,255,false,1) == None;
+    assert literal(i64::MIN) == 23 && literal(0) == 4;
+    assert finish(2,0,-128,127,128) == (2u64 << 32);
+}
+
+#[test]
+fn four_division_forms() {
+    let empty = [0u64;1];
+    let positive = [0u64,3,1];
+    let negative = [0u64,2,u64::MAX];
+    let mixed = [0u64,2,1,u64::MAX];
+    let minimum = [i64::MIN as% u64,2,0];
+    assert metrics(&positive,&empty[0..0],1,255,false,0) == Some((29u64 << 32)+4);
+    assert metrics(&negative,&empty[0..0],1,255,false,128) == Some((72u64 << 32)+4);
+    assert metrics(&mixed,&empty[0..0],2,255,false,128) == Some((126u64 << 32)+6);
+    assert metrics(&minimum,&empty[0..0],1,255,false,0) == Some((84u64 << 32)+3);
+}
+
+#[test]
+fn rectifier_bindings_and_folded_chain() {
+    // Two separate ramps require both bindings and an upper clamp.
+    let pair = [0u64,1,0,0,1,1];
+    let ramps = [0u64,1,1,u64::MAX,0,0, 1,0,1,u64::MAX,0,0];
+    assert metrics(&pair,&ramps,2,255,false,0) == Some((172u64 << 32)+10);
+    // Both previous values reach the readout. Only the first ramp can fire.
+    let chain = [0u64,1,1,u64::MAX,0,0, 0,0,0,0,1,(-555i64) as% u64];
+    assert metrics(&pair,&chain,2,255,true,0) == Some((88u64 << 32)+4);
+    assert metrics(&pair,&chain,2,255,false,0) == None;
+    // max(x0,x1,x2) folds into two comparisons and a reference to vh1.
+    let top = [0u64,1,0,0,1,0,1];
+    let layers = [0u64,1,1,u64::MAX,0,0, 1,2,1,u64::MAX,1,0];
+    assert metrics(&top,&layers,3,255,true,0) == Some((89u64 << 32)+6);
+}

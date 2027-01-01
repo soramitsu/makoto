@@ -40,10 +40,14 @@ job=$work/job
 mkdir "$job"
 if ! "$driver" options "$action" "$@" >"$job/options"; then usage >&2; exit 2; fi
 arg() { jq -er --arg key "$1" --arg default "${2-}" '.[$key] // $default' "$job/options"; }
-compiler=$(arg compiler "$root/target/release/makotoc")
+installed() {
+    found=$(command -v "$1") || { echo "missing $2" >&2; return 1; }
+    realpath "$found"
+}
+compiler=$(arg compiler "${MAKOTOC:-makotoc}")
 ofuda=$(arg ofuda "$package/target/release/norito.ofuda")
 artifact=$(arg artifact "$package/target/release/norito")
-compiler=$(realpath "$compiler")
+compiler=$(installed "$compiler" makotoc)
 ofuda=$(realpath "$ofuda")
 artifact=$(realpath "$artifact")
 out=$(arg out)
@@ -59,8 +63,8 @@ if [ "$action" = build ]; then
     exit
 fi
 image=$(arg image)
-verifier=$(arg kamotsu "$root/target/release/kamotsu")
-verifier=$(realpath "$verifier")
+verifier=$(arg kamotsu "${KAMOTSU:-kamotsu}")
+verifier=$(installed "$verifier" kamotsu)
 cp -- "$image" "$job/candidate.dylib"
 mkdir "$job/source"
 cp -- "$artifact" "$job/source/norito.core"
@@ -113,6 +117,7 @@ if [ -n "$log" ]; then cp string.log "$stage/"; fi
 "$driver" receipt "$stage" >"$stage/coverage.json"
 mv verification-sources.json "$stage/"
 states=$("$driver" states)
+sh "$native/proof_store.sh" pack "$stage"
 pending=$(mktemp "$out/.coverage.XXXXXXXX")
 cp "$stage/coverage.json" "$pending"
 mv "$pending" "$out/coverage.json"

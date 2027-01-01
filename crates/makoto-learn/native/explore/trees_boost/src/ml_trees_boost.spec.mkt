@@ -1,0 +1,121 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_random::Rng;
+use ml_trees::Tree;
+use ml_trees_config::BoostConfig;
+use ml_trees_loss::Loss;
+
+/// Gradient boosting on binned columns: a sum of small trees, each fitted to the derivatives of
+/// a loss at the sum of the ones before it.
+///
+/// Columns are first divided into bins (`ml_trees_bins`). In a round the first and second
+/// derivatives `g` and `h` of the loss of every row by its score are multiplied by its weight,
+/// and a tree is grown that lowers the model `sum of g s + h s^2 / 2` for a step `s` that is
+/// constant in each leaf. A leaf with the sums `G` and `H` of its rows takes the step
+/// `-G / (H + l2)`, times `rate`, and a split gains
+///
+///   (G_L^2 / (H_L + l2) + G_R^2 / (H_R + l2) - G^2 / (H + l2)) / 2.
+///
+/// `ml_trees_leaves` says which leaf is divided next, and `ml_trees_cells` in which order the
+/// splits are tried. The first one with the greatest gain is taken.
+///
+/// `g` and `h` are added as whole numbers of a small unit, so sums do not depend on the order
+/// of the rows. Without `rows_share`, another order of the rows gives the same model to the
+/// last bit. A `g` is rounded by at most `2^-61` times the number of rows times the largest one.
+///
+/// For the squared, absolute and Huber loss and all rows in every round, the training loss
+/// never rises from one round to the next, except by rounding, because the second derivatives
+/// used are nowhere too small and `rate` is at most 1. For classes there is no such guarantee.
+///
+/// `ml_trees_config` has the configuration.
+
+pub struct Boost {
+    pub features: usize,
+    /// The number of scores: 1, or the number of classes when there are not two.
+    pub outputs: usize,
+    pub loss: Loss,
+    /// The scores before the first round.
+    pub start: Vec<f64>,
+    /// `outputs` trees for each round. Their fields are described at `ml_trees_leaves`.
+    pub trees: Vec<Tree>,
+    /// How many rounds predictions use. `fit` sets it to all of them, or with a `patience` to
+    /// the first round with the least validation loss. Lower it to see an earlier stage.
+    pub rounds: usize,
+    /// The mean loss (`ml_trees_loss::Loss`), weighted, over the training and the validation
+    /// rows: element `t` is after `t` rounds. `valid_loss` is empty without validation rows.
+    pub train_loss: Vec<f64>,
+    pub valid_loss: Vec<f64>,
+}
+
+/// Boost a model for finite targets of at most 2^500 in magnitude. `weights` is empty for
+/// weights of 1. The rows named in `valid`, in any order, are kept out of the training, of the
+/// bins and of the starting score, and measure the validation loss.
+///
+/// The starting score is the mean for the squared loss, and the median (`ml_trees_fixed`) for
+/// the absolute and the Huber loss. For the absolute loss, whose derivatives are signs, a leaf
+/// takes `rate` times the median of `y - f` over its rows as its step. The derivatives only
+/// choose the splits, and the values of inner nodes come from them.
+///
+/// One number is taken from `r`, and `ml_random::seeded` of it makes all draws. In a round,
+/// rows are drawn first and then the columns for each tree. Both are drawn without
+/// replacement: draw `i` takes the element at `i + below(n - i)` of the list 0, 1, .. and swaps
+/// it to place `i`.
+///
+/// `Error::Shape` when lengths differ or `valid` names a row that is not there, and
+/// `Error::Domain` for an infinity in `x`, a target or weight outside its domain, a
+/// configuration outside its ranges, or no training rows with a positive weight. Rows of
+/// weight 0 are left out.
+pub fn fit_values(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    valid: &[usize],
+    config: &BoostConfig,
+    r: &mut Rng,
+) -> Result<Boost, Error>
+    uses alloc;
+
+/// Boost a model for classes, given as labels below `classes`.
+///
+/// The scores start at `ln(p / (1 - p))` for the share `p` of class 1 of two, and at `ln p_k` for
+/// more classes. Shares are first moved into the range from 2^-20 to `1 - 2^-20`.
+///
+/// For more than two classes all trees of a round are fitted to the derivatives at its start:
+/// `g = p_k - (1 when y = k, else 0)` and `h = p_k (1 - p_k)`.
+pub fn fit_classes(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    valid: &[usize],
+    config: &BoostConfig,
+    r: &mut Rng,
+) -> Result<Boost, Error>
+    uses alloc;
+
+/// The sum of the starting scores and the values of the leaves, in the order of the trees: a
+/// column for each score.
+pub fn scores(m: &Boost, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => shaped(s, x.rows as int, m.outputs as int),
+        Err(_) => true,
+    };
+
+/// One column of numbers, or a column for each class with its probability.
+/// `ml_trees::largest` turns these into classes.
+pub fn predict(m: &Boost, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.rows == x.rows,
+        Err(_) => true,
+    };
+
+/// The sum of the gains of the splits by each column, over the trees that predictions use.
+/// `ml_trees::normalize` makes the sum 1.
+pub fn importance(m: &Boost) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == m.features,
+        Err(_) => true,
+    };

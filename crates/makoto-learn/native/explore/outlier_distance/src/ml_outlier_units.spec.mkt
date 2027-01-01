@@ -1,0 +1,42 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Columns brought to a common size before a covariance is formed, and the test whether they
+/// depend on each other.
+
+/// A table with columns moved and scaled: `z[i][j] = (x[i][j] - centres[j]) / 2^exponents[j]`,
+/// where the difference is rounded once. A Mahalanobis distance is the same for `x` and `z`.
+pub struct Prepared {
+    pub z: Matrix,
+    pub centres: Vec<f64>,
+    pub exponents: Vec<i32>,
+}
+
+/// Move the columns by their medians. With `bulk` the unit is about the median absolute
+/// deviation, or the largest deviation where that is 0, so that wild values cannot make the
+/// others small, and a number more than `2^1000` units away counts as `2^1000` units. Without it
+/// the unit is about the largest deviation.
+///
+/// `Error::Domain` for an infinity or a NaN, for a column of equal values, and for no rows or
+/// no columns.
+pub fn prepared(x: &Matrix, bulk: bool) -> Result<Prepared, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => shaped(p.z, x.rows as int, x.cols as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.centres.len() == x.cols && p.exponents.len() == x.cols,
+        Err(_) => true,
+    };
+
+/// Whether no column of a table is a linear combination of the others to working precision.
+///
+/// The rule: `ml_qr::factor_pivoted` takes the centred columns one by one, each time the one with
+/// the longest part at right angles to those taken before. The answer is false when that part is
+/// at most `max(rows, cols) 2^-52` of the length of its column (`ml_qr::independent`). The columns
+/// should have a common size, as those of `prepared` have. Without pivoting the answer would
+/// depend on the order of the columns: with `c = a + b` and a small `a`, the rounding errors of
+/// `c - b` are large beside `a`, and `a` seems to be independent of `c` and `b`.
+pub fn separate(z: &Matrix) -> Result<bool, Error>
+    uses alloc;

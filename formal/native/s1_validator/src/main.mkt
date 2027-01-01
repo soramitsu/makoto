@@ -234,37 +234,6 @@ fn stamp(doc: &mut Vec<u8>, dir: &[u8], name: &[u8]) -> Option<()> uses alloc,fs
     Some(())
 }
 
-// Include the exact crate sources (even non-Rust data), manifests,
-// optional build scripts and workspace lock. Recompute on both trees.
-fn sources(root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
-    let mut doc: Vec<u8> = vec_new();
-    stamp(&mut doc,&root,b"Cargo.toml")?;
-    stamp(&mut doc,&root,b"Cargo.lock")?;
-    let crates = b"makoto-base makoto-core makoto-validate";
-    let mut p = 0usize;
-    while p < crates.len() decreases crates.len()-p {
-        let s = word(&crates,p)?;
-        let base = concat(b"crates/",&crates[s.start..s.end])?;
-        let folder = path(&root,&base)?;
-        let manifest = concat(&base,b"/Cargo.toml")?;
-        stamp(&mut doc,&root,&manifest)?;
-        let items = match std::directory::names(&folder,4096) { Ok(x) => x, Err(_) => { return None; }, };
-        for i in 0usize..items.len() {
-            if i >= items.len() { return None; }
-            if equal(&items[i],b"build.rs") {
-                let file = concat(&base,b"/build.rs")?;
-                stamp(&mut doc,&root,&file)?;
-            }
-        }
-        let source = concat(&base,b"/src")?;
-        let src = path(&root,&source)?;
-        let contents = std::file_manifest::tree(&src,32768,48,67108864)?;
-        std::json_members::add(&mut doc,&source,&contents,false)?;
-        p = s.next;
-    }
-    std::json_members::object(&doc)
-}
-
 fn arity(n: usize) -> bool uses env {
     let mut buf = [0u8;1];
     let extra = os_arg(n,&mut buf);
@@ -273,24 +242,9 @@ fn arity(n: usize) -> bool uses env {
 
 fn run() -> Option<Vec<u8>> uses alloc,io,fs,env {
     let mode = path_argument(1)?;
-    if equal(&mode,b"nested-hook") && arity(3) {
-        let original = read_argument(2,67108864)?;
-        return flow::hook(&original);
-    }
-    if equal(&mode,b"nested-source") && arity(4) {
-        let manifest = read_argument(2,16777216)?;
-        let original = read_argument(3,67108864)?;
-        return flow::nested_source(&manifest,&original);
-    }
     if equal(&mode,b"join-plan") && arity(3) {
         let kind = path_argument(2)?;
         return flow::plan(&kind);
-    }
-    if equal(&mode,b"join-source") && arity(5) {
-        let manifest = read_argument(2,16777216)?;
-        let original = read_argument(3,67108864)?;
-        let observer = read_argument(4,1048576)?;
-        return flow::instrument(&manifest,&original,&observer);
     }
     if equal(&mode,b"join-rows") && arity(4) {
         let data = read_argument(2,33554432)?;
@@ -310,16 +264,12 @@ fn run() -> Option<Vec<u8>> uses alloc,io,fs,env {
         let c = control(i as usize)?;
         return changed(&data,&c);
     }
-    if equal(&mode,b"sources") && arity(3) {
-        let dir = path_argument(2)?;
-        return sources(&dir);
-    }
     None
 }
 
 fn main() -> u8 uses alloc,io,fs,env {
     match run() {
         Some(out) => { print_bytes(&out); 0 },
-        None => { eprint_bytes(b"invalid validator rows, edit or source snapshot\n"); 1 },
+        None => { eprint_bytes(b"invalid validator rows or edit\n"); 1 },
     }
 }

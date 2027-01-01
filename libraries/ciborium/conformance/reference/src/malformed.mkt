@@ -1,0 +1,249 @@
+// Inputs that are wrong in one way, with the correct forms next to them.
+use job::Job;
+use job::input;
+use job::hex_input;
+use job::add;
+use cbor_model::put_byte;
+use cbor_model::put_head;
+use cbor_model::put_wide;
+use std::hex::decode;
+
+const ARGUMENTS: [u64; 8] = [0, 1, 23, 24, 255, 256, 65535, 65536];
+const WIDTHS: [usize; 4] = [1, 2, 4, 8];
+
+fn repeat(out: &mut Vec<u8>, data: &[u8], count: usize) uses alloc {
+    for _i in 0usize..count { add(&mut out, &data); }
+}
+
+fn long_head(job: &mut Job, major: u8, value: u64, width: usize) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_wide(&mut data, major, value, width);
+    if major == 2 || major == 3 { repeat(&mut data, b"a", value as usize); }
+    if major == 4 { repeat(&mut data, b"\x00", value as usize); }
+    if major == 5 {
+        for i in 0u64..value {
+            put_byte(&mut data, (i % 24) as u8);
+            put_byte(&mut data, 0);
+        }
+    }
+    input(&mut job, &data);
+}
+
+// Heads in every width that holds the argument.
+fn long_heads(job: &mut Job) uses io, alloc {
+    for major in 0usize..6 {
+        let most: u64 = if major < 2 { 65536 } else if major < 4 { 300 } else { 24 };
+        for a in 0usize..8 {
+            for w in 0usize..4 {
+                let value = ARGUMENTS[a];
+                let width = WIDTHS[w];
+                if value <= most && (width > 2 || value >> ((8 * width) as u32) == 0) {
+                    long_head(&mut job, major as u8, value, width);
+                }
+            }
+        }
+    }
+}
+
+fn followed(job: &mut Job, first: u8, byte: &[u8], count: usize) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_byte(&mut data, first);
+    repeat(&mut data, &byte, count);
+    input(&mut job, &data);
+}
+
+// Reserved and indefinite heads, every simple value and float, every tag.
+fn unsupported(job: &mut Job) uses io, alloc {
+    for major in 0u8..8 {
+        for info in 28u8..32 {
+            followed(&mut job, major * 32 + info, b"", 0);
+            followed(&mut job, major * 32 + info, b"\x00", 8);
+        }
+    }
+    for low in 0u8..32 { followed(&mut job, 224 + low, b"\x00", 8); }
+    for simple in 0usize..256 {
+        let byte = [simple as u8];
+        followed(&mut job, 248, &byte, 1);
+    }
+    for tag in 0u8..32 { followed(&mut job, 192 + tag, b"\x00", 9); }
+}
+
+const SHORT: [u8; 12] = [0x18, 0x19, 0x1a, 0x1b, 0x38, 0x58, 0x59, 0x5a, 0x5b, 0x78, 0x98, 0xb8];
+
+fn truncated(job: &mut Job) uses io, alloc {
+    for i in 0usize..12 {
+        for n in 0usize..9 { followed(&mut job, SHORT[i], b"\x01", n); }
+    }
+    input(&mut job, b"");
+    hex_input(&mut job, b"41");
+    hex_input(&mut job, b"6261");
+    hex_input(&mut job, b"82");
+    hex_input(&mut job, b"8201");
+    hex_input(&mut job, b"a1");
+    hex_input(&mut job, b"a101");
+    hex_input(&mut job, b"a20102");
+    hex_input(&mut job, b"5bffffffffffffffff");
+    hex_input(&mut job, b"7bffffffffffffffff");
+    hex_input(&mut job, b"9bffffffffffffffff");
+    hex_input(&mut job, b"bbffffffffffffffff");
+    hex_input(&mut job, b"5b7fffffffffffffff");
+    hex_input(&mut job, b"9b0000000100000000");
+    hex_input(&mut job, b"bb0000000100000000");
+    hex_input(&mut job, b"5a00010000");
+    hex_input(&mut job, b"79ffff");
+}
+
+fn nested(job: &mut Job, depth: usize) uses io, alloc {
+    let mut arrays: Vec<u8> = vec_new();
+    repeat(&mut arrays, b"\x81", depth);
+    let mut maps: Vec<u8> = vec_new();
+    repeat(&mut maps, b"\xa1\x00", depth);
+    put_byte(&mut maps, 0);
+    let mut closed: Vec<u8> = vec_new();
+    add(&mut closed, &arrays);
+    put_byte(&mut closed, 0);
+    input(&mut job, &closed);
+    input(&mut job, &maps);
+    input(&mut job, &arrays);
+}
+
+const DEEP: [usize; 7] = [63, 64, 65, 66, 100, 1000, 8000];
+
+fn deep(job: &mut Job) uses io, alloc {
+    for depth in 0usize..20 { nested(&mut job, depth); }
+    for i in 0usize..7 { nested(&mut job, DEEP[i]); }
+    let mut both: Vec<u8> = vec_new();
+    repeat(&mut both, b"\x81", 3000);
+    repeat(&mut both, b"\xa1\x00", 1000);
+    put_byte(&mut both, 0);
+    input(&mut job, &both);
+}
+
+const MANY: [usize; 10] = [2, 3, 4, 63, 64, 65, 255, 256, 257, 1000];
+
+fn long(job: &mut Job) uses io, alloc {
+    for i in 0usize..10 {
+        let count = MANY[i];
+        let mut array: Vec<u8> = vec_new();
+        put_head(&mut array, 4, count as u64);
+        repeat(&mut array, b"\x00", count);
+        input(&mut job, &array);
+        let mut map: Vec<u8> = vec_new();
+        put_head(&mut map, 5, count as u64);
+        for key in 0usize..count {
+            put_head(&mut map, 0, key as u64);
+            put_byte(&mut map, 0);
+        }
+        input(&mut job, &map);
+        input(&mut job, &array[0..array.len() - 1]);
+    }
+}
+
+// Keys that are equal as values, some with different heads, and keys that only
+// look alike.
+fn duplicates(job: &mut Job) uses io, alloc {
+    hex_input(&mut job, b"a201000100");
+    hex_input(&mut job, b"a2616100616101");
+    hex_input(&mut job, b"a2416100616100");
+    hex_input(&mut job, b"a20100180100");
+    hex_input(&mut job, b"a201001900010000");
+    hex_input(&mut job, b"a2810100810100");
+    hex_input(&mut job, b"a2a1010200a1010200");
+    hex_input(&mut job, b"a2200001");
+    hex_input(&mut job, b"a2f400f500");
+    hex_input(&mut job, b"a2f600f600");
+    hex_input(&mut job, b"a2400040");
+    hex_input(&mut job, b"a240006000");
+    hex_input(&mut job, b"a3010002000100");
+    hex_input(&mut job, b"a301000200020000");
+    hex_input(&mut job, b"a2820102008201020000");
+    hex_input(&mut job, b"a28201020082010300");
+    hex_input(&mut job, b"a1a20100010000");
+    hex_input(&mut job, b"a2390100390100");
+    hex_input(&mut job, b"a2380100390001");
+    hex_input(&mut job, b"a2190100190100");
+    hex_input(&mut job, b"a26161006161");
+}
+
+fn trailing(job: &mut Job) uses io, alloc {
+    hex_input(&mut job, b"0000");
+    hex_input(&mut job, b"a0ff");
+    hex_input(&mut job, b"8000");
+    hex_input(&mut job, b"6161ff");
+    hex_input(&mut job, b"f600");
+    hex_input(&mut job, b"a1010200");
+}
+
+// The same bytes as text and as a byte string.
+fn string(job: &mut Job, hex: &[u8]) uses io, alloc {
+    let read = decode(&hex);
+    match read {
+        Some(v) => {
+            strings(&mut job, 3, &v);
+            strings(&mut job, 2, &v);
+        }
+        None => { job.wrong = true; }
+    }
+}
+
+fn strings(job: &mut Job, major: u8, raw: &[u8]) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_head(&mut data, major, raw.len() as u64);
+    add(&mut data, &raw);
+    input(&mut job, &data);
+}
+
+fn texts(job: &mut Job) uses io, alloc {
+    string(&mut job, b"80");
+    string(&mut job, b"c0");
+    string(&mut job, b"c080");
+    string(&mut job, b"c1bf");
+    string(&mut job, b"eda080");
+    string(&mut job, b"edbfbf");
+    string(&mut job, b"f4908080");
+    string(&mut job, b"ff");
+    string(&mut job, b"c328");
+    string(&mut job, b"e08080");
+    string(&mut job, b"f0808080");
+    string(&mut job, b"7f");
+    string(&mut job, b"dfbf");
+    string(&mut job, b"efbfbf");
+    string(&mut job, b"f48fbfbf");
+    string(&mut job, b"e282ac");
+    string(&mut job, b"f09f9880");
+    string(&mut job, b"e282");
+    string(&mut job, b"f09f98");
+    string(&mut job, b"c2");
+    string(&mut job, b"e0a080");
+    string(&mut job, b"f0908080");
+    string(&mut job, b"ed9fbf");
+    string(&mut job, b"ee8080");
+    string(&mut job, b"f8888080");
+    string(&mut job, b"fe");
+    string(&mut job, b"61c3");
+    string(&mut job, b"c3a9");
+}
+
+const EDGES: [u64; 12] = [0, 23, 24, 255, 256, 65535, 65536, 4294967295, 4294967296, 9223372036854775807, 9223372036854775808, 18446744073709551615];
+
+fn integers(job: &mut Job) uses io, alloc {
+    for i in 0usize..12 {
+        for major in 0u8..2 {
+            let mut data: Vec<u8> = vec_new();
+            put_head(&mut data, major, EDGES[i]);
+            input(&mut job, &data);
+        }
+    }
+}
+
+pub fn all(job: &mut Job) uses io, alloc {
+    long_heads(&mut job);
+    unsupported(&mut job);
+    truncated(&mut job);
+    deep(&mut job);
+    long(&mut job);
+    duplicates(&mut job);
+    trailing(&mut job);
+    texts(&mut job);
+    integers(&mut job);
+}

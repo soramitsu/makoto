@@ -1,0 +1,238 @@
+use models::Node;
+use models::Term;
+// Signed projections of the original coordinates. Normalizing the first
+// nonzero weight to be positive gives parallel cuts the same direction.
+use quotient::divide;
+
+pub fn dot(w: &[BigInt], x: &[BigInt]) -> BigInt {
+    let mut total = 0BigInt;
+    for j in 0usize..w.len() {
+        if w[j] != 0 { total += w[j]*x[j]; }
+    }
+    total
+}
+
+fn less(values: &[BigInt], i: usize, j: usize) -> bool {
+    if values[i] == values[j] { return i < j; }
+    values[i] < values[j]
+}
+
+fn sift(values: &[BigInt], ids: &mut [usize], start: usize, n: usize) {
+    let id = ids[start];
+    let mut i = start;
+    while i < n/2
+        decreases n-i
+    {
+        let mut j = 2*i+1;
+        if j+1 < n && less(&values,ids[j],ids[j+1]) { j += 1; }
+        if !less(&values,id,ids[j]) { break; }
+        ids[i] = ids[j];
+        i = j;
+    }
+    ids[i] = id;
+}
+
+// A subtree may use an arbitrary subset of the original observations.
+// Equal projections keep the original row order.
+pub fn sort(values: &[BigInt], ids: &mut [usize]) {
+    let n = ids.len();
+    let mut i = n/2;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        sift(&values,&mut ids,i,n);
+    }
+    for k in 1usize..ids.len() {
+        let end = ids.len()-k;
+        slice_swap(&mut ids,0,end);
+        sift(&values,&mut ids,0,end);
+    }
+}
+
+// Return the signed common factor. A constant difference has no normal.
+fn primitive(w: &mut [BigInt]) -> Option<BigInt> {
+    let mut g = 0BigInt;
+    let mut negative = false;
+    for j in 0usize..w.len() {
+        if w[j] == 0 { continue; }
+        if g == 0 { negative = w[j] < 0; }
+        g = basis::gcd(g,w[j]);
+        if g == 1 { break; }
+    }
+    if g == 0 { return None; }
+    if negative { g = -g; }
+    if g != 1 {
+        for j in 0usize..w.len() { w[j] = divide(w[j],g); }
+    }
+    Some(g)
+}
+
+// Clear the denominators of p - q before looking for its zero set.
+fn difference(nodes: &[Node], terms: &[Term], p: usize, q: usize, w: &mut [BigInt]) -> Option<BigInt> {
+    if p >= nodes.len() || q >= nodes.len() { return None; }
+    let a = nodes[p];
+    let b = nodes[q];
+    if !a.leaf || !b.leaf { return None; }
+    for j in 0usize..w.len() { w[j] = 0; }
+    for side in 0usize..2 {
+        let f = if side == 0 { a } else { b };
+        let scale = if side == 0 { b.divisor } else { -a.divisor };
+        for i in f.start..f.end {
+            let term = terms[i];
+            let mut j = 0usize;
+            while j < w.len() && term.power != (1u64 << ((4*j) as u32))
+                decreases w.len()-j
+            {
+                j += 1;
+            }
+            if j == w.len() { return None; }
+            w[j] += term.coefficient*scale;
+        }
+    }
+    Some(a.constant*b.divisor-b.constant*a.divisor)
+}
+
+// Keep the axes at the front. Remaining directions have a deterministic
+// order by total bits, then lexicographically by signed weights.
+fn insert(out: &mut Vec<BigInt>, sizes: &mut Vec<usize>, w: &[BigInt]) -> bool uses alloc {
+    let d = w.len();
+    let mut bits = 0usize;
+    let mut count = 0usize;
+    for j in 0usize..d {
+        if w[j] != 0 { count += 1; }
+        bits += domain::bits(w[j]);
+    }
+    if count <= 1 { return true; }
+    let mut at = sizes.len();
+    while at > 0
+        decreases at
+    {
+        if sizes[at-1] < bits { break; }
+        if sizes[at-1] == bits {
+            let start = (d+at-1)*d;
+            let mut j = 0usize;
+            while j < d && out[start+j] == w[j] { j += 1; }
+            if j == d { return true; }
+            if out[start+j] < w[j] { break; }
+        }
+        at -= 1;
+    }
+    if !vec_try_reserve(&mut out,d) || !vec_try_reserve(&mut sizes,1) { return false; }
+    let mut i = sizes.len();
+    vec_push(&mut sizes,bits);
+    for j in 0usize..d { vec_push(&mut out,0); }
+    while i > at
+        decreases i
+    {
+        let start = (d+i)*d;
+        for j in 0usize..d { out[start+j] = out[start+j-d]; }
+        sizes[i] = sizes[i-1];
+        i -= 1;
+    }
+    sizes[at] = bits;
+    for j in 0usize..d { out[(d+at)*d+j] = w[j]; }
+    true
+}
+
+pub fn directions(nodes: &[Node], terms: &[Term], planes: &[usize], d: usize) -> Option<Vec<BigInt>> uses alloc {
+    if d == 0 || d > 16 { return None; }
+    let mut out: Vec<BigInt> = vec_new();
+    let mut sizes: Vec<usize> = vec_new();
+    let mut w: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut out,d*d) || !vec_try_reserve(&mut w,d) { return None; }
+    for i in 0usize..d {
+        vec_push(&mut w,0);
+        for j in 0usize..d {
+            let x = if i == j { 1BigInt } else { 0BigInt };
+            vec_push(&mut out,x);
+        }
+    }
+    if d <= 6 {
+        for i in 0usize..d {
+            w[i] = 1;
+            for j in i+1..d {
+                w[j] = -1;
+                if !insert(&mut out,&mut sizes,&w) { return None; }
+                w[j] = 1;
+                if !insert(&mut out,&mut sizes,&w) { return None; }
+                w[j] = 0;
+            }
+            w[i] = 0;
+        }
+    }
+    for i in 0usize..planes.len() {
+        for j in i+1..planes.len() {
+            let _offset = difference(&nodes,&terms,planes[i],planes[j],&mut w)?;
+            if primitive(&mut w) != None && !insert(&mut out,&mut sizes,&w) { return None; }
+        }
+    }
+    Some(out)
+}
+
+// A transition is continuous only if the crossing of these two affine
+// pieces lies in the observed gap. Truncation is already ceiling for
+// negative quotients. Positive ones may require one further step.
+pub fn crossing(nodes: &[Node], terms: &[Term], w: &[BigInt], low: BigInt, high: BigInt,
+                p: usize, q: usize) -> Option<BigInt> uses alloc {
+    if low >= high || w.len() == 0 || w.len() > 16 { return None; }
+    let mut normal: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut normal,w.len()) { return None; }
+    for j in 0usize..w.len() { vec_push(&mut normal,0); }
+    let c = difference(&nodes,&terms,p,q,&mut normal)?;
+    let g = primitive(&mut normal)?;
+    for j in 0usize..w.len() { if w[j] != normal[j] { return None; } }
+    let n = if g < 0 { c } else { -c };
+    let den = domain::abs(g);
+    let mut x = divide(n,den);
+    if x*den < n { x += 1; }
+    if low < x && x <= high { return Some(x); }
+    None
+}
+
+pub fn middle(low: BigInt, high: BigInt) -> BigInt {
+    low+(high-low+1)/2
+}
+
+fn meetings() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1,16];
+    let a: [BigInt;3] = [7,6,-10];
+    let b: [BigInt;3] = [-7,6,-10];
+    let p = models::leaf(&mut nodes,&mut terms,&powers,&a,3)?;
+    let q = models::leaf(&mut nodes,&mut terms,&powers,&b,3)?;
+    let zero = models::constant(&mut nodes,&mut terms,0)?;
+    let planes = [zero,p,q];
+    let axes = directions(&nodes,&terms,&planes,2)?;
+    let want: [BigInt;10] = [1,0,0,1,1,-1,1,1,3,-5];
+    assert axes.len() == want.len();
+    for i in 0usize..want.len() { assert axes[i] == want[i]; }
+    let w: [BigInt;2] = [3,-5];
+    assert crossing(&nodes,&terms,&w,-8,-3,p,zero) == Some(-3BigInt);
+    assert crossing(&nodes,&terms,&w,-3,3,zero,p) == None;
+    assert crossing(&nodes,&terms,&w,0,4,zero,q) == Some(4BigInt);
+    assert crossing(&nodes,&terms,&w,0,4,p,q) == None;
+    let other: [BigInt;2] = [3,5];
+    assert crossing(&nodes,&terms,&other,-8,8,p,zero) == None;
+    let quadratic = [0u64,2,16];
+    let r = models::leaf(&mut nodes,&mut terms,&quadratic,&a,3)?;
+    assert crossing(&nodes,&terms,&w,-8,8,r,zero) == None;
+    Some(())
+}
+
+#[test]
+fn parallel_rational_planes_and_signed_crossing_limits() uses alloc {
+    assert meetings() == Some(());
+}
+
+#[test]
+fn tied_projections_keep_row_order_on_subsets() {
+    let n = 1BigInt << 600;
+    let values: [BigInt;6] = [-n,n,0,-n,n-1,0];
+    let mut ids = [5usize,1,4,3,2,0];
+    sort(&values,&mut ids[0..5]);
+    let expected = [3usize,2,5,4,1,0];
+    for i in 0usize..ids.len() { assert ids[i] == expected[i]; }
+    assert middle(-n,-n+5) == -n+3;
+}

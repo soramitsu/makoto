@@ -1,0 +1,63 @@
+// The active columns and the reported parameters must describe the same
+// complete model. Each expected fragment is the content of a JSON object.
+fn check(cells: &[i64], expected: &[usize], fields: &[u8]) uses alloc {
+    let m = model::listed(&cells);
+    assert expected.len() == 3 && model::complete(&m, 3);
+    let mut used = [0usize; 3];
+    model::mark(&m, &mut used);
+    for j in 0usize..3 { assert used[j] == expected[j]; }
+    let encoded = parameters::fields(&m, 3);
+    match encoded {
+        Some(text) => { assert std::bytes::equal(&text, &fields); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn hidden_units_mark_original_inputs_but_not_layer_outputs() uses alloc {
+    // The first input reaches the readout only through both layers.
+    let deep = [6i64, 3, 2, 2,  0, 0, 0, 1, 0, 1,  0, 2, 0, 0,  0, 0, 0, 0, 3];
+    let outer = [1usize, 0, 1];
+    check(&deep, &outer, b"\"layers\":[[{\"weights\":[2,0,0],\"bias\":0}],[{\"weights\":[0,0,0,3],\"bias\":0}]],\"readout\":{\"weights\":[0,0,1,0,1],\"bias\":0},\"divisor\":2");
+
+    let relu = [5i64, 3, 1, 1,  0, 1, 0, 0,  2, 0, 0, -1, 0];
+    let first_two = [1usize, 1, 0];
+    check(&relu, &first_two, b"\"linear\":{\"weights\":[1,0,0],\"bias\":0},\"hidden\":[{\"unit\":{\"weights\":[0,-1,0],\"bias\":0},\"weight\":2}],\"divisor\":1");
+}
+
+#[test]
+fn nested_splits_mark_both_children_and_each_boosted_tree() uses alloc {
+    // The third feature is read only on the right branch.
+    let tree = [8i64, 3,  2, 0, 0, 1, 3, 5, 0, 2, 0, 3];
+    let last_two = [0usize, 1, 1];
+    check(&tree, &last_two, b"\"tree\":{\"feature\":1,\"threshold\":0,\"left\":1,\"right\":{\"feature\":2,\"threshold\":5,\"left\":2,\"right\":3}}");
+
+    let boosted = [7i64, 3, 2, -4,  1, 3, 0, 0, 0, -2,  2, 0, 0, 1, 3, 5, 0, 2, 0, 3];
+    let all = [1usize; 3];
+    check(&boosted, &all, b"\"bias\":-4,\"trees\":[{\"feature\":0,\"threshold\":3,\"left\":0,\"right\":-2},{\"feature\":1,\"threshold\":0,\"left\":1,\"right\":{\"feature\":2,\"threshold\":5,\"left\":2,\"right\":3}}]");
+}
+
+#[test]
+fn constants_and_divided_affine_models_have_no_hidden_parameters() uses alloc {
+    let constant = [1i64, 7];
+    let unused = [0usize; 3];
+    check(&constant, &unused, b"\"value\":7");
+
+    let affine = [5i64, 3, 7, 0,  -9, 4, -2, 0];
+    let first_two = [1usize, 1, 0];
+    check(&affine, &first_two, b"\"linear\":{\"weights\":[4,-2,0],\"bias\":-9},\"divisor\":7");
+}
+
+fn refused(cells: &[i64]) -> bool uses alloc {
+    let m = model::listed(&cells);
+    let encoded = parameters::fields(&m, 3);
+    match encoded { Some(_) => false, None => true, }
+}
+
+#[test]
+fn incomplete_branches_layers_and_invalid_divisors_have_no_report() uses alloc {
+    let missing_leaf = [8i64, 3,  2, 0, 0, 1, 3, 5, 0, 2];
+    let missing_weight = [6i64, 3, 2, 2,  0, 0, 0, 1, 0, 1,  0, 2, 0, 0,  0, 0, 0, 0];
+    let zero_divisor = [5i64, 3, 0, 0,  -9, 4, -2, 0];
+    assert refused(&missing_leaf) && refused(&missing_weight) && refused(&zero_divisor);
+}

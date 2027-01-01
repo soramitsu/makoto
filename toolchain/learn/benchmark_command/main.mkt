@@ -1,0 +1,108 @@
+// Time two functions of a checked program without the command around it.
+//   main tune CORE ITEM AS MODULES INPUTS [TIES]     the report of a function
+//                             that changes its arguments
+//   main time CORE ITEM AS INPUTS                    the report of two others
+//   main each CORE ITEM AS INPUTS                    one series for each row
+//   main refine CORE ITEM AS MODULES INPUTS          the C text for two
+//                             functions with different results
+// MODULES are the exported modules with spaces between them. The program
+// must have been proved. check.sh uses this tool.
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+use lbench_library::Exports;
+
+fn argument(i: i64) -> Vec<u8> uses alloc,env {
+    let mut cells = [0u8;4096];
+    let n = os_arg(i as usize,&mut cells);
+    if n <= 0 { return vec_new(); }
+    cert_text::copy(&cells[0..n as usize])
+}
+
+fn words(text: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut k = 0usize;
+    let mut more = true;
+    while more {
+        let one = cert_text::word(&text,k);
+        more = one.len() > 0;
+        if more { cert_text::push(&mut out,&one); }
+        k += 1;
+    }
+    out
+}
+
+fn told(problem: &[u8]) -> u8 uses io {
+    print_bytes(b"says: ");
+    print_bytes(&problem);
+    print_bytes(b"\n");
+    1
+}
+
+fn show(d: &cert_value::Doc, n: usize, problem: &[u8]) -> u8 uses alloc,io {
+    if n == cert_value::NONE { return told(&problem); }
+    let mut out = lbench_json::pretty(&d,n);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    0
+}
+
+fn two(p: &Image, e: &Exports, f: usize, g: usize, path: &[u8], alone: bool) -> u8 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let mut x = int_state::exec(&p);
+    let mut left = lbench_cases::cases(0,false);
+    let mut right = lbench_cases::cases(0,false);
+    let text = match std::fs::read(&path,16777216) { Ok(data) => data, Err(_) => { return told(b"cannot read the rows"); }, };
+    if !lbench_state::observe_inputs(&mut x,&p,f,&text,&mut left,&mut problem) { return told(&problem); }
+    if !lbench_state::observe_inputs(&mut x,&p,g,&text,&mut right,&mut problem) { return told(&problem); }
+    if !lbench_measure::pair(&mut x.h,&mut left,&right,&mut problem) { return told(&problem); }
+    let n = lbench_measure::measure(&x.h,&p,&e,f,g,&left,alone,&mut d,&mut problem);
+    show(&d,n,&problem)
+}
+
+fn refined(p: &Image, e: &Exports, f: usize, g: usize, path: &[u8]) -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    let mut x = int_state::exec(&p);
+    let text = match std::fs::read(&path,16777216) { Ok(data) => data, Err(_) => { return told(b"cannot read the rows"); }, };
+    let rows = lbench_measure::refinement(&mut x,&p,&e,f,g,&text,&mut out,&mut problem);
+    if rows == 0 { return told(&problem); }
+    print_bytes(&out);
+    0
+}
+
+fn run(mode: &[u8], core: &[u8]) -> Option<u8> uses alloc,env,fs,io,time {
+    let input = match std::fs::read(&core,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&input)?;
+    let item = argument(3);
+    let other = argument(4);
+    let f = leval_pure::function(&p,&item);
+    let g = leval_pure::function(&p,&other);
+    if f == leval_pure::NOWHERE || g == leval_pure::NOWHERE { return None; }
+    let fifth = argument(5);
+    let sixth = argument(6);
+    let single = mode[0] == 116 && mode[1] == 105 || mode[0] == 101;
+    let named = if single { cert_text::list() } else { words(&fifth) };
+    let e = lbench_library::exports(&mut p,&s,&named);
+    if single { return Some(two(&p,&e,f,g,&fifth,mode[0] == 101)); }
+    if mode[0] == 114 { return Some(refined(&p,&e,f,g,&sixth)); }
+    let ties = argument(7);
+    let mut x = int_state::exec(&p);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = lbench_tune::tune(&mut x,&p,&e,f,g,&sixth,&ties,&mut d,&mut problem);
+    Some(show(&d,n,&problem))
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time {
+    let mode = argument(1);
+    let core = argument(2);
+    let status = if mode.len() < 2 || core.len() == 0 { None } else { run(&mode,&core) };
+    match status {
+        Some(code) => code,
+        None => { eprint_bytes(b"usage: main (tune|time|each|refine) CORE ITEM AS ...\n"); 2 },
+    }
+}

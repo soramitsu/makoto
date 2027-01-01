@@ -1,0 +1,182 @@
+// Compare individual rows and bulk materialization with exactly the
+// same model and input. Keep the teacher and all checks outside timing.
+mod data;
+mod network;
+mod forest;
+mod encoder;
+mod heads;
+mod decoder;
+mod fit;
+mod sequence;
+mod guard;
+mod terminal;
+mod report;
+mod timing;
+mod count;
+mod rows;
+mod emissions;
+mod stream;
+mod cases;
+mod stream_tests;
+
+fn train(kind: usize, inputs: &[u64], roots: &[usize],
+         labels: &[u8], lengths: &[usize]) -> Option<Vec<u64>> uses alloc {
+    let h = if kind == cases::SUM || kind == cases::NODES { 0usize } else { lengths.len() };
+    if kind >= cases::SWAP {
+        return stream::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2,&lengths[0..h]);
+    }
+    stream::fit_graph(&inputs,&labels,&lengths,1,0,1,1,1,&lengths[0..h])
+}
+
+fn elapsed(start: i64) -> u64 uses time {
+    let end = os_steady_ns();
+    assert start >= 0 && end >= start;
+    (end-start) as u64
+}
+
+fn fit_batch(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+             lengths: &[usize], n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let model = train(kind,&inputs,&roots,&labels,&lengths)?;
+        if model.len() == 0 { return None; }
+    }
+    Some(elapsed(start))
+}
+
+fn learn(kind: usize, json: bool) -> Option<Vec<u64>> uses alloc, time, io {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;6];
+    let mut lengths = [0usize;6];
+    let size = cases::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths);
+    let model = train(kind,&inputs,&roots[0..size],&labels,&lengths[0..size])?;
+    let words = if kind >= cases::SWAP { sequence::TREE } else { sequence::GRAPH };
+    assert model.len() == 3+words+decoder::WORDS;
+    let mut n = 1usize;
+    while n < 32768 {
+        let ns = fit_batch(kind,&inputs,&roots[0..size],&labels,&lengths[0..size],n)?;
+        if ns >= 1000000 { break; }
+        n *= 2;
+    }
+    let mut times = [0u64;16];
+    for i in 0usize..16 {
+        times[i] = fit_batch(kind,&inputs,&roots[0..size],&labels,&lengths[0..size],n)?;
+    }
+    let again = train(kind,&inputs,&roots[0..size],&labels,&lengths[0..size])?;
+    assert again.len() == model.len();
+    for i in 0usize..model.len() { assert again[i] == model[i]; }
+    if kind == cases::SUM {
+        assert model[0] == count::FEATURE;
+    } else if kind == cases::NODES {
+        assert model[0] == count::NODES;
+    } else {
+        assert model[0] == count::HORIZON;
+    }
+    if kind == cases::POSITION {
+        // The first transition head selects only the low position byte.
+        // Context and feedback have zero coefficients, encoded as 255.
+        let at = 3+words+128;
+        assert model[at] == 255 && model[at+1] == 255 && model[at+2] == 256;
+    }
+    report::training(kind,n,&times,json);
+    Some(model)
+}
+
+fn check(input: &[u64], model: &[u64], horizon: Option<usize>, expected: &[u8])
+         -> Option<()> uses alloc {
+    let individual = stream::predict(&input,&model,horizon,false)?;
+    let bulk = stream::predict(&input,&model,horizon,true)?;
+    assert individual.len() == expected.len() && bulk.len() == expected.len();
+    for i in 0usize..expected.len() {
+        assert individual[i] == expected[i] && bulk[i] == expected[i];
+    }
+    Some(())
+}
+
+fn batch(input: &[u64], model: &[u64], horizon: Option<usize>, bulk: bool,
+         n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let bytes = stream::predict(&input,&model,horizon,bulk)?;
+    }
+    Some(elapsed(start))
+}
+
+fn calibrate(input: &[u64], model: &[u64], horizon: Option<usize>,
+             bulk: bool) -> Option<usize> uses alloc, time {
+    let mut n = 1usize;
+    while n < 32768 {
+        let ns = batch(&input,&model,horizon,bulk,n)?;
+        if ns >= 1000000 { break; }
+        n *= 2;
+    }
+    Some(n)
+}
+
+fn measure(kind: usize, model: &[u64], size: usize, a: u8, b: u8,
+           rows: usize, json: bool) -> Option<()> uses alloc, time, io {
+    let mut input: Vec<u64> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    cases::append(kind,size,a,b,rows,&mut input,&mut expected);
+    let horizon = if kind == cases::SUM || kind == cases::NODES { None } else { Some(rows) };
+    check(&input,&model,horizon,&expected)?;
+    let fast_count = calibrate(&input,&model,horizon,true)?;
+    let ref_count = calibrate(&input,&model,horizon,false)?;
+    let n = if fast_count < 8*ref_count { fast_count } else { 8*ref_count };
+    let mut reference = [0u64;16];
+    let mut fast = [0u64;16];
+    for i in 0usize..16 {
+        if i%2 == 0 {
+            reference[i] = batch(&input,&model,horizon,false,n)?;
+            fast[i] = batch(&input,&model,horizon,true,n)?;
+        } else {
+            fast[i] = batch(&input,&model,horizon,true,n)?;
+            reference[i] = batch(&input,&model,horizon,false,n)?;
+        }
+    }
+    check(&input,&model,horizon,&expected)?;
+    report::prediction(kind,size,expected.len(),n,&reference,&fast,json);
+    Some(())
+}
+
+// Seek to the last row of a machine-sized stream without materializing it.
+fn last_row(kind: usize, model: &[u64], x: u8, expected: u8) -> Option<()> uses alloc {
+    let mut input: Vec<u64> = vec_new();
+    let mut empty: Vec<u8> = vec_new();
+    cases::append(kind,1,x,0,0,&mut input,&mut empty);
+    let mut last = [0u8;1];
+    let length = stream::at(&input,&model,Some(usize::MAX),usize::MAX-1,&mut last)?;
+    assert length == usize::MAX && last[0] == expected;
+    Some(())
+}
+
+fn study(kind: usize, json: bool) -> Option<()> uses alloc, time, io {
+    let model = learn(kind,json)?;
+    if kind == cases::PULSE {
+        let horizons = [0usize,257,65537,1048577];
+        for i in 0usize..4 { measure(kind,&model,1,51,0,horizons[i],json)?; }
+        last_row(kind,&model,51,51)?;
+    } else if kind == cases::SUM {
+        measure(kind,&model,4096,19,0,4096*19,json)?;
+    } else if kind == cases::POSITION {
+        measure(kind,&model,1,42,0,70000,json)?;
+        last_row(kind,&model,42,254)?;
+    } else if kind == cases::SWAP {
+        let depths = [1usize,1,4096,262144];
+        let horizons = [1usize,65537,70000,65537];
+        for i in 0usize..4 { measure(kind,&model,depths[i],22,93,horizons[i],json)?; }
+    } else {
+        measure(kind,&model,262144,19,27,262144,json)?;
+    }
+    Some(())
+}
+
+fn main() uses alloc, time, io, env {
+    if report::has_flag(b"--stack-check") {
+        assert stream_tests::counted_chain() == Some(());
+        return;
+    }
+    let json = report::json_lines();
+    for kind in cases::PULSE..(cases::NODES+1) { assert study(kind,json) == Some(()); }
+}

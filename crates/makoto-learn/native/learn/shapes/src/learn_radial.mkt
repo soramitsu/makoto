@@ -1,0 +1,135 @@
+use learn_failure::{made, plain, put, refuse};
+use learn_radial_axis::{Axis, Data, Frame, Profile, Reading, Scored, classify, cost};
+use learn_radial_cut::{Cut, MAX_CUTS};
+
+pub fn domain(inputs: &[Bounds]) -> Result<(), Failure> {
+    match learn_conic::domain(&inputs) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(
+            refuse(
+                Error::Domain,
+                "radial requires two integer features with at most 256 values each",
+            ),
+        ),
+    }
+}
+
+/// How good a choice of center and degree is: thresholds, whether the center is off the middle,
+/// degree, squared distance from the middle. Less is better, first to last.
+fn less(a: [i64; 4], b: [i64; 4]) -> bool {
+    for i in 0..4usize {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+fn rank(axis: Axis, cuts: usize, middle: [i64; 2]) -> [i64; 4] {
+    let dx: i64 = axis.center[0] -% middle[0];
+    let dy: i64 = axis.center[1] -% middle[1];
+    let distance: i64 = dx *% dx +% dy *% dy;
+    let count: i64 = if cuts <= MAX_CUTS { cuts as i64 } else { 7 };
+    [count, if distance != 0 { 1 } else { 0 }, axis.degree as i64, distance]
+}
+
+/// The best center and degree for readings of `classes` classes.
+fn best(frame: Frame, points: &[Reading], classes: usize, scratch: &mut [Scored]) -> Option<Axis>
+    requires scratch.len() >= points.len()
+{
+    let mut found: Option<Axis> = None;
+    let mut key: [i64; 4] = [0, 0, 0, 0];
+    let mut limit: usize = MAX_CUTS;
+    for k in 0..frame.axes()
+        invariant scratch.len() == old(scratch).len()
+    {
+        let axis = frame.axis(k);
+        let cuts = cost(axis, &points, limit, &mut scratch);
+        match cuts {
+            Some(n) => {
+                let own = rank(axis, n, frame.middle);
+                let wins = match found {
+                    Some(_) => less(own, key),
+                    None => true,
+                };
+                if wins {
+                    found = Some(axis);
+                    key = own;
+                    limit = n;
+                    if n +% 1 == classes && own[1] == 0 && axis.degree == 2 {
+                        return found;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    found
+}
+
+/// The radial function that changes at the lower end of each gap. `values` holds the response
+/// of each class.
+fn built(runs: &Profile, values: &[i64]) -> Result<Model, Failure>
+    uses alloc
+{
+    if runs.first >= values.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut thresholds: Vec<i64> = vec_new();
+    let mut levels = made(1, values[runs.first])?;
+    for k in 0..runs.count {
+        let g = runs.gaps[k];
+        if g.right >= values.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut thresholds, g.lo)?;
+        put(&mut levels, values[g.right])?;
+    }
+    let cut = Cut {
+        center: runs.axis.center,
+        degree: runs.axis.degree,
+        thresholds: thresholds,
+        values: levels,
+    };
+    Ok(Model::Radial(cut))
+}
+
+pub fn fit(rows: &[Sample], inputs: &[Bounds]) -> Result<Option<Model>, Failure> {
+    if rows.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut data = Data { points: vec_new(), values: vec_new() };
+    for i in 0..rows.len() {
+        if rows[i].x.len() != 2 {
+            return Err(plain(Error::Shape));
+        }
+        let class = classify(&mut data.values, rows[i].y)?;
+        match class {
+            Some(k) => {
+                put(&mut data.points, Reading { at: [rows[i].x[0], rows[i].x[1]], class: k })?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    if data.values.len() == 1 {
+        return Ok(Some(Model::Constant(data.values[0])));
+    }
+    chosen(&data, &inputs)
+}
+
+fn chosen(data: &Data, inputs: &[Bounds]) -> Result<Option<Model>, Failure>
+    uses alloc
+{
+    let mut scratch = made(data.points.len(), Scored { score: 0, class: 0 })?;
+    let axis = best(Frame::new(&inputs), &data.points, data.values.len(), &mut scratch);
+    match axis {
+        Some(a) => {
+            let runs = Profile::new(a, &data.points);
+            let model = built(&runs, &data.values)?;
+            Ok(Some(model))
+        }
+        None => Ok(None),
+    }
+}

@@ -1,0 +1,154 @@
+; The three segment selectors also index marker counts zero, one and
+; two. The result selector is introduced only by an actual finish.
+; No law about arbitrary functions of type MjSlot is assumed.
+(type PyMarks (-> MjSlot BiI BiI Prop))
+(def PyDispatch (-> Prop ByteStream BiI PyMarks)
+  (fn cert Prop s ByteStream len BiI count MjSlot l BiI r BiI
+    (Pi R PyMarks A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop)
+      (-> (A BiZ)
+          (Pi i BiI (-> (A i) (PyOther (s i)) (A (BiS i))))
+          (Pi i BiI (-> (A i) (PyByte (s i)) (PyMark cert) (B (BiS i) (PyPosition i))))
+          (Pi i BiI x BiI (-> (B i x) (PyOther (s i)) (B (BiS i) x)))
+          (Pi i BiI x BiI (-> (B i x) (PyByte (s i)) (PyMark cert) (C (BiS i) x (PyPosition i))))
+          (Pi i BiI x BiI y BiI (-> (C i x y) (PyOther (s i)) (C (BiS i) x y)))
+          (-> (A len) (PyDone cert MjLibrary) (R MjLibrary (PyStop len) (PyStop len)))
+          (Pi x BiI (-> (B len x) (PyDone cert MjProof) (R MjProof x (PyStop len))))
+          (Pi x BiI y BiI (-> (C len x y) (PyDone cert MjRequest) (R MjRequest x y)))
+          (R count l r)))))
+(def PyPlain (-> ByteStream BiI Prop)
+  (fn s ByteStream len BiI (Pi p Prop (-> (Pi count MjSlot l BiI r BiI
+    (-> (PyDispatch False s len count l r) p)) p))))
+(thm PyOnly
+  (Pi s ByteStream len BiI count MjSlot l BiI r BiI P (-> BiI Prop) R PyMarks
+    (-> (PyDispatch False s len count l r)
+        (P BiZ) (Pi i BiI (-> (P i) (BiNe (s i) BiZ) (P (BiS i))))
+        (-> (P len) (R MjLibrary len len)) (R count l r)))
+  (fn s ByteStream len BiI count MjSlot l BiI r BiI P (-> BiI Prop) R PyMarks
+      scan (PyDispatch False s len count l r)
+      start (P BiZ) skip (Pi i BiI (-> (P i) (BiNe (s i) BiZ) (P (BiS i))))
+      finish (-> (P len) (R MjLibrary len len))
+    (scan R P (fn i BiI x BiI False) (fn i BiI x BiI y BiI False)
+      start skip
+      (fn i BiI pre (P i) zero (PyByte (s i)) hit (PyMark False) hit)
+      (fn i BiI x BiI bad False nz (PyOther (s i)) bad)
+      (fn i BiI x BiI bad False zero (PyByte (s i)) hit (PyMark False) bad)
+      (fn i BiI x BiI y BiI bad False nz (PyOther (s i)) bad)
+      (fn clean (P len) done (PyDone False MjLibrary) (finish clean))
+      (fn x BiI bad False done (PyDone False MjProof) (bad (R MjProof x len)))
+      (fn x BiI y BiI bad False done (PyDone False MjRequest) (bad (R MjRequest x y))))))
+(thm PyPlainNat
+  (Pi s ByteStream len BiI (-> (PyPlain s len) (BiNat len)))
+  (fn s ByteStream len BiI input (PyPlain s len)
+    (input (BiNat len) (fn k MjSlot l BiI r BiI scan (PyDispatch False s len k l r)
+      (PyOnly s len k l r BiNat (fn step MjSlot x BiI y BiI (BiNat len)) scan
+        (BiSelf BiZ) (fn i BiI prev (BiNat i) nz (BiNe (s i) BiZ) (BiNext BiZ i prev))
+        (fn nat (BiNat len) nat))))))
+(thm PyPlainExact
+  (-> BiInj BiSep (Pi s ByteStream len BiI (-> (PyPlain s len) (BfNone s len))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI input (PyPlain s len)
+    (input (BfNone s len) (fn k MjSlot l BiI r BiI scan (PyDispatch False s len k l r)
+      (PyOnly s len k l r (BfNone s) (fn step MjSlot x BiI y BiI (BfNone s len)) scan
+        (BfStart sep s) (fn i BiI (BfSkip inj s i (fn j BiI False)))
+        (fn clean (BfNone s len) clean))))))
+(thm PyPlainStops
+  (Pi s ByteStream len BiI k MjSlot l BiI r BiI
+    (-> (PyDispatch False s len k l r) (Pi R PyMarks (-> (R MjLibrary len len) (R k l r)))))
+  (fn s ByteStream len BiI k MjSlot l BiI r BiI scan (PyDispatch False s len k l r)
+      R PyMarks plain (R MjLibrary len len)
+    (PyOnly s len k l r (fn i BiI MdTrue) R scan (fn f False f)
+      (fn i BiI before MdTrue nz (BiNe (s i) BiZ) before) (fn done MdTrue plain))))
+
+(thm PyRoutePlain
+  (Pi k MjSlot grew Prop (PyRoute False k grew))
+  (fn k MjSlot grew Prop cert False (cert (MtGate k grew))))
+(thm PyRouteCert
+  (Pi k MjSlot grew Prop (-> (PyRoute MdTrue k grew) (MtGate k grew)))
+  (fn k MjSlot grew Prop guard (PyRoute MdTrue k grew) (guard (fn f False f))))
+(thm PyExitPlain
+  (Pi proofs Prop checks Prop (-> (PyExit False proofs checks) proofs))
+  (fn proofs Prop checks Prop (left proofs (-> False checks))))
+(thm PyExitCert
+  (Pi proofs Prop checks Prop (-> (PyExit MdTrue proofs checks) (MtExit proofs checks)))
+  (fn proofs Prop checks Prop guard (PyExit MdTrue proofs checks)
+    (guard (MtExit proofs checks) (fn p proofs q (-> MdTrue checks)
+      (pair proofs checks p (q (fn f False f)))))))
+
+; In certificate mode a successful scan must have made both writes.
+; Converting to BfSmall keeps the two concrete indexes, so all of the
+; existing uniqueness and exact framing theorems apply unchanged.
+(thm PyFrameCert
+  (Pi s ByteStream len BiI k MjSlot l BiI r BiI
+    (-> (PyDispatch MdTrue s len k l r) (BfSmall s len l r)))
+  (fn s ByteStream len BiI k MjSlot l BiI r BiI scan (PyDispatch MdTrue s len k l r)
+      A (-> BiI Prop) B (-> BiI BiI Prop) C (-> BiI BiI BiI Prop)
+      start (A BiZ)
+      leftStep (Pi i BiI (-> (A i) (BiNe (s i) BiZ) (A (BiS i))))
+      first (Pi i BiI (-> (A i) (BiEq (s i) BiZ) (B (BiS i) i)))
+      middle (Pi i BiI x BiI (-> (B i x) (BiNe (s i) BiZ) (B (BiS i) x)))
+      second (Pi i BiI x BiI (-> (B i x) (BiEq (s i) BiZ) (C (BiS i) x i)))
+      rightStep (Pi i BiI x BiI y BiI (-> (C i x y) (BiNe (s i) BiZ) (C (BiS i) x y)))
+    (scan (fn count MjSlot x BiI y BiI (C len x y)) A B C start leftStep
+      (fn i BiI prev (A i) zero (PyByte (s i)) cert (PyMark MdTrue) (first i prev zero))
+      middle
+      (fn i BiI x BiI prev (B i x) zero (PyByte (s i)) cert (PyMark MdTrue)
+        (second i x prev zero))
+      rightStep
+      (fn empty (A len) done (PyDone MdTrue MjLibrary) (done (fn f False f) (C len len len)))
+      (fn x BiI one (B len x) done (PyDone MdTrue MjProof) (done (fn f False f) (C len x len)))
+      (fn x BiI y BiI two (C len x y) done (PyDone MdTrue MjRequest) two))))
+(thm PyCertCount
+  (Pi s ByteStream len BiI k MjSlot l BiI r BiI
+    (-> (PyDispatch MdTrue s len k l r) (Pi P (-> MjSlot Prop) (-> (P MjRequest) (P k)))))
+  (fn s ByteStream len BiI k MjSlot l BiI r BiI scan (PyDispatch MdTrue s len k l r)
+      P (-> MjSlot Prop) two (P MjRequest)
+    (scan (fn count MjSlot x BiI y BiI (P count))
+      (fn i BiI MdTrue) (fn i BiI x BiI MdTrue) (fn i BiI x BiI y BiI MdTrue)
+      (fn f False f)
+      (fn i BiI a MdTrue nz (PyOther (s i)) a)
+      (fn i BiI a MdTrue zero (PyByte (s i)) cert (PyMark MdTrue) a)
+      (fn i BiI x BiI a MdTrue nz (PyOther (s i)) a)
+      (fn i BiI x BiI a MdTrue zero (PyByte (s i)) cert (PyMark MdTrue) a)
+      (fn i BiI x BiI y BiI a MdTrue nz (PyOther (s i)) a)
+      (fn a MdTrue done (PyDone MdTrue MjLibrary) (done a (P MjLibrary)))
+      (fn x BiI a MdTrue done (PyDone MdTrue MjProof) (done a (P MjProof)))
+      (fn x BiI y BiI a MdTrue done (PyDone MdTrue MjRequest) two))))
+(thm PyCertExact
+  (-> BiInj BiSep (Pi s ByteStream len BiI k MjSlot l BiI r BiI
+    (-> (PyDispatch MdTrue s len k l r) (BfExact s len l r))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI k MjSlot l BiI r BiI
+      scan (PyDispatch MdTrue s len k l r)
+    (BfSmallExact inj sep s len l r (PyFrameCert s len k l r scan))))
+
+; Transport any initial invariant through the projected reader fields.
+(thm PyBegin
+  (Pi P (-> BiI BiI BiI BiI Prop Prop BiI Prop)
+    (-> (P BiZ BiZ BiZ BiZ False False BiZ)
+        (P PyCursor PyUsed PyGlobals PyDeclarations PyProofs PyChecks PySegment)))
+  (fn P (-> BiI BiI BiI BiI Prop Prop BiI Prop)
+      initial (P BiZ BiZ BiZ BiZ False False BiZ) initial))
+(thm PyStopPlain
+  (Pi s ByteStream len BiI i BiI j BiI
+    (-> (BlSkip s (PyStop len) i j) (PyBreak j (PyStop len))
+        (And (BdStop s len i) (PyLast PySegment BiZ))))
+  (fn s ByteStream len BiI i BiI j BiI skip (BlSkip s len i j) eq (BiEq j len)
+    (pair (BdStop s len i) (PyLast PySegment BiZ) (eq (BlSkip s len i) skip) (BiRefl BiZ))))
+(thm PyStopCert
+  (Pi s ByteStream stop BiI i BiI j BiI segment BiI markers BiI
+    (-> (BlSkip s stop i j) (PyBreak j stop) (PyLast segment markers)
+        (And (BdStop s stop i) (BiEq segment markers))))
+  (fn s ByteStream stop BiI i BiI j BiI segment BiI markers BiI
+      skip (BlSkip s stop i j) done (PyBreak j stop) last (PyLast segment markers)
+    (pair (BdStop s stop i) (BiEq segment markers) (done (BlSkip s stop i) skip) last)))
+(thm PyContinue
+  (Pi s ByteStream stop BiI i BiI j BiI segment BiI markers BiI
+    (-> (BlSkip s stop i j) (PyBreak j stop) (Not (PyLast segment markers))
+        (And (BdStop s stop i) (And (BiNe segment markers)
+          (And (BiEq (PyAdvanceSegment segment) (BiS segment))
+               (BiEq (PyAdvanceCursor j) (BiS stop)))))))
+  (fn s ByteStream stop BiI i BiI j BiI segment BiI markers BiI
+      skip (BlSkip s stop i j) done (PyBreak j stop) more (Not (PyLast segment markers))
+    (let N (BiNe segment markers)
+    (let A (BiEq (PyAdvanceSegment segment) (BiS segment))
+    (let B (BiEq (PyAdvanceCursor j) (BiS stop))
+      (pair (BdStop s stop i) (And N (And A B)) (done (BlSkip s stop i) skip)
+        (pair N (And A B) more (pair A B (BiRefl (BiS segment)) (BiSuccEq j stop done)))))))))

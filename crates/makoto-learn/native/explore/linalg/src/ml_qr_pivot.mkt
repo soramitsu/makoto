@@ -1,0 +1,157 @@
+use ml_matrix_cells::{cell_fits, read_column, rows_fit, swap_columns};
+use ml_reflect::{reflect_rows, reflection};
+use ml_vec::filled;
+use ml_vector::norm;
+
+/// The first position from `j` on with the largest norm.
+fn largest_from(norms: &[f64], j: usize) -> usize
+    requires j < norms.len()
+    ensures j <= result
+    ensures result < norms.len()
+{
+    let mut at = j;
+    for l in j..norms.len()
+        invariant j <= at && at < norms.len()
+    {
+        if norms[l] > norms[at] {
+            at = l;
+        }
+    }
+    at
+}
+
+/// The norm of column `l` from row `top` on. `spare` is overwritten.
+fn column_norm(a: &[f64], m: usize, n: usize, top: usize, l: usize, spare: &mut [f64]) -> f64
+    requires a.len() == m * n && top <= m && l < n && spare.len() == m
+{
+    for i in top..m {
+        proof {
+            cell_fits(i as int, l as int, m as int, n as int);
+        }
+        spare[i] = a[i * n + l];
+    }
+    norm(&spare[top..m])
+}
+
+/// The norms of the columns after `j` below row `j`.
+fn lower_norms(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    j: usize,
+    norms: &mut [f64],
+    last: &mut [f64],
+    spare: &mut [f64],
+)
+    requires a.len() == m * n && j < m && j < n && spare.len() == m
+    requires norms.len() == n && last.len() == n
+{
+    for l in j + 1..n {
+        proof {
+            cell_fits(j as int, l as int, m as int, n as int);
+        }
+        let size = norms[l];
+        if size != 0.0 {
+            let share = a[j * n + l] / size;
+            let rest = 1.0 - share * share;
+            let t = if rest > 0.0 { rest } else { 0.0 };
+            let drop = size / last[l];
+            if t * (drop * drop) <= 1.4901161193847656e-8 {
+                let new = column_norm(&a, m, n, j + 1, l, &mut spare);
+                norms[l] = new;
+                last[l] = new;
+            } else {
+                norms[l] = size * f64_sqrt(t);
+            }
+        }
+    }
+}
+
+fn exchange(x: &mut [f64], i: usize, j: usize)
+    requires i < x.len() && j < x.len()
+{
+    let t = x[i];
+    x[i] = x[j];
+    x[j] = t;
+}
+
+/// Bring the column with the largest norm to place `j`.
+fn bring(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    j: usize,
+    order: &mut [usize],
+    norms: &mut [f64],
+    last: &mut [f64],
+)
+    requires a.len() == m * n && j < n && order.len() == n && norms.len() == n && last.len() == n
+{
+    let p = largest_from(&norms, j);
+    if p != j {
+        swap_columns(&mut a, m, n, j, p);
+        exchange(&mut norms, j, p);
+        exchange(&mut last, j, p);
+        let t = order[j];
+        order[j] = order[p];
+        order[p] = t;
+    }
+}
+
+/// Reflect column `j` and apply the reflection to the columns after it.
+fn eliminate(a: &mut [f64], m: usize, n: usize, j: usize, column: &mut [f64], w: &mut [f64]) -> f64
+    requires a.len() == m * n && j < m && j < n && column.len() == m && w.len() == n
+{
+    read_column(&a, m, n, j, &mut column);
+    let r = reflection(&mut column[j..m]);
+    for i in j..m {
+        proof {
+            cell_fits(i as int, j as int, m as int, n as int);
+        }
+        a[i * n + j] = if i == j { r.beta } else { column[i] };
+    }
+    proof {
+        rows_fit(j as int, m as int, m as int, n as int);
+    }
+    reflect_rows(&mut a[j * n..m * n], n, j + 1, n, r.tau, &column[j..m], &mut w);
+    r.tau
+}
+
+fn reduce_pivoted(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    order: &mut [usize],
+    taus: &mut [f64],
+    norms: &mut [f64],
+    last: &mut [f64],
+    column: &mut [f64],
+    w: &mut [f64],
+)
+    requires a.len() == m * n && taus.len() <= m && taus.len() <= n && order.len() == n
+    requires norms.len() == n && last.len() == n && column.len() == m && w.len() == n
+{
+    for l in 0..n {
+        let size = column_norm(&a, m, n, 0, l, &mut column);
+        norms[l] = size;
+        last[l] = size;
+    }
+    for j in 0..taus.len() {
+        bring(&mut a, m, n, j, &mut order, &mut norms, &mut last);
+        let tau = eliminate(&mut a, m, n, j, &mut column, &mut w);
+        taus[j] = tau;
+        lower_norms(&a, m, n, j, &mut norms, &mut last, &mut column);
+    }
+}
+
+pub fn reduce(a: &mut [f64], m: usize, n: usize, order: &mut [usize], taus: &mut [f64]) -> Result<
+    (),
+    Error,
+> {
+    let mut norms = filled(n, 0.0)?;
+    let mut last = filled(n, 0.0)?;
+    let mut column = filled(m, 0.0)?;
+    let mut w = filled(n, 0.0)?;
+    reduce_pivoted(&mut a, m, n, &mut order, &mut taus, &mut norms, &mut last, &mut column, &mut w);
+    Ok(())
+}

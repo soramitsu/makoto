@@ -1,0 +1,387 @@
+use ml_cluster::renumbered;
+use ml_neighbors_pairs::{pair_count, pair_index};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{extend, filled, identity, push};
+
+/// The size of cluster `c`, or 0 for a cluster that merge `t` cannot join.
+fn size_before(l: &Linkage, c: usize, t: usize) -> usize {
+    if c < l.rows {
+        return 1;
+    }
+    let made = c - l.rows;
+    if made < t && made < l.sizes.len() { l.sizes[made] } else { 0 }
+}
+
+fn same_lengths(l: &Linkage) -> bool
+    ensures result ==> linked(l)
+{
+    l.rows >= 1
+        && l.first.len() == l.rows - 1
+        && l.second.len() == l.rows - 1
+        && l.heights.len() == l.rows - 1
+        && l.sizes.len() == l.rows - 1
+}
+
+/// Whether merge `t` joins two clusters that exist, with a right size and no smaller height.
+fn good_merge(l: &Linkage, t: usize) -> bool
+    requires linked(l) && t < l.rows - 1
+{
+    let a = size_before(&l, l.first[t], t);
+    let b = size_before(&l, l.second[t], t);
+    if a == 0 || b == 0 || l.first[t] >= l.second[t] || l.sizes[t] != a +% b {
+        return false;
+    }
+    if t == 0 { l.heights[t] == l.heights[t] } else { l.heights[t - 1] <= l.heights[t] }
+}
+
+/// Mark cluster `c`. The result is false when it was marked before.
+fn first_use(used: &mut [bool], c: usize) -> bool
+    ensures used.len() == old(used).len()
+{
+    if c < used.len() && !used[c] {
+        used[c] = true;
+        return true;
+    }
+    false
+}
+
+/// There are as many clusters below the last one as `n - 1` merges join, so when none is joined
+/// twice, all of them are joined.
+pub fn check(l: &Linkage) -> Result<(), Error> {
+    if !same_lengths(&l) {
+        return Err(Error::Shape);
+    }
+    let mut used = filled(l.rows +% l.first.len(), false)?;
+    for t in 0..l.rows - 1 {
+        let a = first_use(&mut used, l.first[t]);
+        let b = first_use(&mut used, l.second[t]);
+        if !a || !b || !good_merge(&l, t) {
+            return Err(Error::Shape);
+        }
+    }
+    Ok(())
+}
+
+/// Replace each place in `order` by the entry of `names` there.
+fn follow(names: &[usize], order: &mut [usize])
+    ensures order.len() == old(order).len()
+{
+    for t in 0..order.len()
+        invariant order.len() == old(order).len()
+    {
+        order[t] = get(&names, order[t]);
+    }
+}
+
+/// The places of the merges by height, then by `first` and by `second`.
+fn by_height(rows: usize, m: &Merges) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut names: Vec<u64> = vec_new();
+    for t in 0..m.first.len() {
+        let b = if t < m.second.len() { m.second[t] } else { 0 };
+        push(&mut names, (m.first[t] as u64) *% (rows as u64) +% b as u64)?;
+    }
+    let by_name = argsort(&names)?;
+    let mut keys: Vec<i64> = vec_new();
+    for t in 0..by_name.len() {
+        let i = get(&by_name, t);
+        push(&mut keys, if i < m.heights.len() { order_key(m.heights[i]) } else { 0 })?;
+    }
+    let mut order = argsort(&keys)?;
+    follow(&by_name, &mut order);
+    Ok(order)
+}
+
+/// `rank[order[t]] = t`.
+fn ranks(order: &[usize], rank: &mut [usize])
+    ensures rank.len() == old(rank).len()
+{
+    for t in 0..order.len()
+        invariant rank.len() == old(rank).len()
+    {
+        if order[t] < rank.len() {
+            rank[order[t]] = t;
+        }
+    }
+}
+
+/// Raise the rank of each merge to that of its parts. `made` holds for each lowest row the
+/// highest rank so far.
+fn raise(m: &Merges, rank: &mut [usize], made: &mut [usize])
+    ensures rank.len() == old(rank).len()
+{
+    for t in 0..rank.len()
+        invariant rank.len() == old(rank).len()
+        invariant made.len() == old(made).len()
+    {
+        if t < m.first.len() && t < m.second.len() {
+            let a = m.first[t];
+            let b = m.second[t];
+            if a < made.len() && b < made.len() {
+                let mut top = rank[t];
+                if made[a] > top {
+                    top = made[a];
+                }
+                if made[b] > top {
+                    top = made[b];
+                }
+                rank[t] = top;
+                made[a] = top;
+            }
+        }
+    }
+}
+
+/// An empty linkage of `rows` rows.
+fn unmerged(rows: usize) -> Linkage {
+    Linkage {
+        rows: rows,
+        first: vec_new(),
+        second: vec_new(),
+        heights: vec_new(),
+        sizes: vec_new(),
+    }
+}
+
+/// Append the merge of the clusters with the lowest rows `a < b`. `names` and `sizes` hold the
+/// number and the size of the cluster at its lowest row.
+fn append(
+    l: &mut Linkage,
+    a: usize,
+    b: usize,
+    height: f64,
+    names: &mut [usize],
+    sizes: &mut [usize],
+) -> Result<(), Error>
+    uses alloc
+    ensures names.len() == old(names).len()
+    ensures sizes.len() == old(sizes).len()
+{
+    if a >= b || b >= names.len() || b >= sizes.len() {
+        return Err(Error::Shape);
+    }
+    let x = names[a];
+    let y = names[b];
+    let both = sizes[a] +% sizes[b];
+    if sizes[a] == 0 || sizes[b] == 0 {
+        return Err(Error::Shape);
+    }
+    names[a] = l.rows +% l.first.len();
+    sizes[a] = both;
+    sizes[b] = 0;
+    push(&mut l.first, if x < y { x } else { y })?;
+    push(&mut l.second, if x < y { y } else { x })?;
+    push(&mut l.heights, height)?;
+    push(&mut l.sizes, both)?;
+    Ok(())
+}
+
+pub fn arranged(rows: usize, m: &Merges) -> Result<Linkage, Error> {
+    let count = m.first.len();
+    if rows == 0 || count != rows - 1 {
+        return Err(Error::Shape);
+    }
+    if m.second.len() != count || m.heights.len() != count {
+        return Err(Error::Shape);
+    }
+    let order = by_height(rows, &m)?;
+    let mut rank = filled(count, 0usize)?;
+    ranks(&order, &mut rank);
+    let mut made = filled(rows, 0usize)?;
+    raise(&m, &mut rank, &mut made);
+    // Equal ranks keep the order in which the merges came, parts first.
+    let places = argsort(&rank)?;
+    let mut names = identity(rows)?;
+    let mut sizes = filled(rows, 1usize)?;
+    let mut l = unmerged(rows);
+    for t in 0..places.len()
+        invariant names.len() == rows
+        invariant sizes.len() == rows
+    {
+        let i = get(&places, t);
+        if i < m.first.len() && i < m.second.len() && i < rank.len() && rank[i] < order.len() {
+            let source = order[rank[i]];
+            let height = if source < m.heights.len() { m.heights[source] } else { 0.0 };
+            append(&mut l, m.first[i], m.second[i], height, &mut names, &mut sizes)?;
+        }
+    }
+    check(&l)?;
+    Ok(l)
+}
+
+/// The lowest row of the cluster of row `i`. `above` leads from each row to a lower one of its
+/// cluster, and the ways that are walked are made shorter.
+fn find(above: &mut [usize], i: usize) -> usize
+    ensures above.len() == old(above).len()
+{
+    let mut at = i;
+    for _s in 0..above.len()
+        invariant above.len() == old(above).len()
+    {
+        if at >= above.len() || above[at] == at {
+            break;
+        }
+        let next = above[at];
+        if next < above.len() {
+            above[at] = above[next];
+        }
+        at = next;
+    }
+    at
+}
+
+pub fn spanned(rows: usize, edges: &Merges) -> Result<Linkage, Error> {
+    let order = by_height(rows, &edges)?;
+    let mut above = identity(rows)?;
+    let mut names = identity(rows)?;
+    let mut sizes = filled(rows, 1usize)?;
+    let mut l = unmerged(rows);
+    for t in 0..order.len()
+        invariant names.len() == rows
+        invariant sizes.len() == rows
+    {
+        let e = get(&order, t);
+        let x = find(&mut above, get(&edges.first, e));
+        let y = find(&mut above, get(&edges.second, e));
+        let a = if x < y { x } else { y };
+        let b = if x < y { y } else { x };
+        let height = if e < edges.heights.len() { edges.heights[e] } else { 0.0 };
+        append(&mut l, a, b, height, &mut names, &mut sizes)?;
+        if b < above.len() {
+            above[b] = a;
+        }
+    }
+    check(&l)?;
+    Ok(l)
+}
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// The clusters after the first `merges` merges.
+fn cut_at(l: &Linkage, merges: usize) -> Result<Clusters, Error>
+    uses alloc
+{
+    let mut above = identity(l.rows +% l.first.len())?;
+    // From the last merge down, each cluster takes the name of the one that holds it.
+    for back in 0..merges {
+        let t = merges - 1 - back;
+        let own = l.rows +% t;
+        let name = get(&above, own);
+        let a = get(&l.first, t);
+        let b = get(&l.second, t);
+        if a < above.len() {
+            above[a] = name;
+        }
+        if b < above.len() {
+            above[b] = name;
+        }
+    }
+    renumbered(&above[0..(if l.rows <= above.len() { l.rows } else { above.len() })], above.len())
+}
+
+pub fn cut_count(l: &Linkage, count: usize) -> Result<Clusters, Error> {
+    check(&l)?;
+    if count == 0 || count > l.rows {
+        return Err(Error::Domain);
+    }
+    cut_at(&l, l.rows - count)
+}
+
+pub fn cut_height(l: &Linkage, height: f64) -> Result<Clusters, Error> {
+    check(&l)?;
+    if height != height {
+        return Err(Error::Domain);
+    }
+    let mut merges: usize = 0;
+    for t in 0..l.heights.len()
+        invariant merges <= t
+    {
+        if l.heights[t] <= height {
+            merges = merges + 1;
+        }
+    }
+    cut_at(&l, merges)
+}
+
+/// Write `height` for all pairs of a row of the chain from `a` and one of the chain from `b`.
+fn write_pairs(next: &[usize], a: usize, b: usize, height: f64, rows: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let mut i = a;
+    for _s in 0..rows
+        invariant out.len() == old(out).len()
+    {
+        if i >= next.len() {
+            break;
+        }
+        let mut j = b;
+        for _t in 0..rows
+            invariant out.len() == old(out).len()
+        {
+            if j >= next.len() {
+                break;
+            }
+            let k = place(rows, i, j);
+            if k < out.len() {
+                out[k] = height;
+            }
+            j = next[j];
+        }
+        i = next[i];
+    }
+}
+
+/// The position of a pair of different rows in either order.
+fn place(rows: usize, i: usize, j: usize) -> usize {
+    if rows > 0x100000000 {
+        return usize::MAX;
+    }
+    if i < j && j < rows {
+        return pair_index(rows, i, j);
+    }
+    if j < i && i < rows {
+        return pair_index(rows, j, i);
+    }
+    usize::MAX
+}
+
+fn set(xs: &mut [usize], i: usize, x: usize)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+pub fn cophenetic(l: &Linkage) -> Result<Vec<f64>, Error> {
+    check(&l)?;
+    let Some(size) = pair_count(l.rows) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(size, 0.0)?;
+    let mut head = identity(l.rows)?;
+    let mut tail = identity(l.rows)?;
+    let more = filled(l.first.len(), usize::MAX)?;
+    extend(&mut head, &more)?;
+    extend(&mut tail, &more)?;
+    let mut next = filled(l.rows, usize::MAX)?;
+    for t in 0..l.first.len() {
+        let a = get(&l.first, t);
+        let b = get(&l.second, t);
+        let start = get(&head, a);
+        let middle = get(&tail, a);
+        let onward = get(&head, b);
+        let last = get(&tail, b);
+        if t < l.heights.len() {
+            write_pairs(&next, start, onward, l.heights[t], l.rows, &mut out);
+        }
+        set(&mut next, middle, onward);
+        set(&mut head, l.rows +% t, start);
+        set(&mut tail, l.rows +% t, last);
+    }
+    Ok(out)
+}

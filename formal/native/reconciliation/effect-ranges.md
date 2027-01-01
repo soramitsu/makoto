@@ -74,7 +74,7 @@ interval trees. The production archive remains a separate replay.
 
 The `inventory` mode reads pinned Sail files and raw C definitions. It
 checks both register declarations and counts narrowing spellings. The
-[host](effect_graph.py) counts parsed call sites separately and checks
+[host](effect_graph.sh) counts parsed call sites separately and checks
 object identity before serializing the trace. The `bounds` mode takes
 the projected traces, normalized and archived bodies, conversion visits,
 predecessor conditions and ordered call labels. It assigns interval tree
@@ -113,7 +113,7 @@ through the runtime check. The range command is part of that sequence.
 Set `object` to the repaired Arm object and `gmp` to the LP64 GMP prefix.
 
 ```bash
-python3.12 -OBS "$d/effect_graph.py" --conversion --packet "$packet" \
+sh "$d/effect_graph.sh" --conversion --packet "$packet" \
   --ranges "$out/ranges" --object "$object" --gmp "$gmp" --out "$out/conversions"
 ```
 

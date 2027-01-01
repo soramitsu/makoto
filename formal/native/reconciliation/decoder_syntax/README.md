@@ -2,7 +2,7 @@
 
 The [Makoto reader](src/main.mkt) processes one JSON string per line. It
 starts a new stack for each decoder and returns one JSON result per input
-line. It buffers the batch until every input passes. The [packet reader](../operand_proofs.py)
+line. It buffers the batch until every input passes. The [packet reader](../operand_proofs.sh)
 keeps the original Sail and C texts for the exit and location audits.
 
 * `normal` folds the Sail list patterns, tuple bindings, conditional

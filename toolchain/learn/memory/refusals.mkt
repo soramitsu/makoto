@@ -1,0 +1,99 @@
+// Check the refusal stage and the number and order of attempted calls.
+// A rejected fit must never supply even a partial memory.
+fn fit(x: &[u64], widths: &[usize], y: &[u64], output: usize, t: &mut oracle::Teacher,
+       info: &mut memory::Report) -> Option<usize> uses alloc {
+    let m = memory::learn(&x, &widths, &y, output, &mut t, &mut info)?;
+    Some(m.queries)
+}
+
+fn refused(kind: usize, x: &[u64], widths: &[usize], y: &[u64], output: usize,
+           status: usize, calls: usize, digest: u64) uses alloc {
+    let mut t = oracle::make(kind);
+    if status == cache::TEACHER { t.fail_at = calls; }
+    let mut info = memory::report();
+    match fit(&x, &widths, &y, output, &mut t, &mut info) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    assert info.status == status;
+    assert info.calls == calls && t.calls == calls;
+    if status != cache::TEACHER { assert t.digest == digest; }
+}
+
+#[test]
+fn conflicting_labels_and_invalid_answers() uses alloc {
+    let rows = [15u64,15];
+    let widths = [8usize];
+    let conflict = [15u64,16];
+    let same = [15u64,15];
+    refused(oracle::IDENTITY, &rows, &widths, &conflict, 8, memory::TRAINING, 256, 6199043177065533733);
+    refused(oracle::TOO_LARGE, &rows, &widths, &same, 8, cache::RANGE, 1, 590402592843611373);
+    refused(oracle::IDENTITY, &rows, &widths, &same, 8, cache::TEACHER, 1, 0);
+    refused(oracle::IDENTITY, &rows, &widths, &same, 8, cache::TEACHER, 71, 0);
+}
+
+#[test]
+fn malformed_observations_do_not_consult_the_teacher() uses alloc {
+    let x = [0u64,1,2];
+    let ok = [8usize];
+    let bad = [0usize,65];
+    for i in 0usize..2 {
+        refused(oracle::IDENTITY, &x[0..2], &bad[i..i+1], &x[0..2], 8, memory::INVALID, 0, oracle::INITIAL);
+        refused(oracle::IDENTITY, &x[0..2], &ok, &x[0..2], bad[i], memory::INVALID, 0, oracle::INITIAL);
+    }
+    let bits = [1usize];
+    refused(oracle::IDENTITY, &x, &ok, &x[0..2], 8, memory::INVALID, 0, oracle::INITIAL);
+    refused(oracle::IDENTITY, &x, &bits, &x, 8, memory::INVALID, 0, oracle::INITIAL);
+    refused(oracle::IDENTITY, &x, &ok, &x, 1, memory::INVALID, 0, oracle::INITIAL);
+    refused(oracle::IDENTITY, &x[0..1], &ok, &x[0..1], 8, memory::INVALID, 0, oracle::INITIAL);
+    refused(oracle::IDENTITY, &x, &ok[0..0], &x, 8, memory::INVALID, 0, oracle::INITIAL);
+}
+
+#[test]
+fn both_observation_sets_must_replay() uses alloc {
+    let x = [0u64,0,0, 1,1,1];
+    let widths = [1usize;3];
+    let y = [1u64,0];
+    refused(oracle::CANCELLATION, &x, &widths, &y, 8, memory::INTERVENTION, 11, 8244423408364822484);
+    let wide = [33usize];
+    let pair = [0u64,1];
+    refused(oracle::ALTERNATING, &pair, &wide, &pair, 8, memory::REGION, 42, 5327569591181691545);
+}
+
+#[test]
+fn depth_and_query_budgets() uses alloc {
+    let pair = [0u64,1025];
+    let labels = [0u64,1];
+    let width = [16usize];
+    refused(oracle::NARROW, &pair, &width, &labels, 8, cache::DEPTH, 3056, 8382812397968645147);
+    let mut x = [0u64;272];
+    let mut y = [0u64;17];
+    let widths = [1usize;16];
+    for i in 0usize..16 {
+        x[(i+1)*16+i] = 1;
+        y[i+1] = 1u64 << ((2*i) as u32);
+    }
+    refused(oracle::SQUARE, &x, &widths, &y, 32, cache::BUDGET, 65536, 1867627278053774880);
+}
+
+fn invalid_prediction(value: Option<u64>) {
+    match value { Some(_) => { assert false; }, None => {}, }
+}
+
+fn predict() -> Option<bool> uses alloc {
+    let mut t = oracle::make(oracle::THRESHOLD);
+    let b = fixtures::training(oracle::THRESHOLD, &t);
+    let mut info = memory::report();
+    let m = memory::learn(&b.x, &b.widths, &b.y, b.output, &mut t, &mut info)?;
+    let row = [4294967296u64,1000003];
+    invalid_prediction(model::predict(&m, &row[0..1]));
+    invalid_prediction(model::predict(&m, &row[0..0]));
+    invalid_prediction(model::lookup(&m, &row));
+    let value = model::lookup(&m, &row[1..2])?;
+    Some(value == 901)
+}
+
+#[test]
+fn prediction_requires_valid_coordinates() uses alloc {
+    match predict() { Some(ok) => { assert ok; }, None => { assert false; }, }
+}

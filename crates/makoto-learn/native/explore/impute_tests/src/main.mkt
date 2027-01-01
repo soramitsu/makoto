@@ -1,0 +1,716 @@
+// Checks of `ml_impute`. With an argument the program runs its own checks: what the functions
+// refuse, tables of every kind, and what filling does to a correlation. Without one it answers the
+// requests of `verify.py` from the standard input, as `ml_infer_requests` describes them.
+
+mod ml_buffer;
+mod ml_category;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_impute;
+mod ml_impute_data;
+mod ml_impute_draw;
+mod ml_impute_nearest;
+mod ml_impute_normal;
+mod ml_impute_regress;
+mod ml_impute_series;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_random;
+mod ml_real;
+mod ml_series_gaps;
+mod ml_table;
+mod ml_texts;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, normal};
+use ml_error::Error;
+use ml_impute::{Filled, Source, centres, completed, fill_with};
+use ml_impute_data::{Data, from_table, mixed, numbers};
+use ml_impute_draw::{groups_by, pool};
+use ml_impute_nearest::{NearestOptions, nearest_options};
+use ml_impute_normal::normal_options;
+use ml_impute_regress::{drawn, expected};
+use ml_impute_series::fill_series;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    show_number,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+};
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_series_gaps::Fill;
+use ml_table::{
+    Table,
+    Values,
+    add,
+    boolean_column,
+    category,
+    empty,
+    integer_column,
+    real_column,
+    text_column,
+};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+// Requests
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op == 9 {
+            of_work(&mut i, &mut b)?;
+        } else {
+            of_table(op, &mut i, &mut b)?;
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn take_matrix(i: &mut Input) -> Result<Matrix, Error>
+    uses alloc
+{
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let data = take_numbers(&mut i)?;
+    from_vec(data, rows, cols)
+}
+
+/// The first table makes the filler and the second is filled.
+fn of_table(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let x = take_matrix(&mut i)?;
+    let y = take_matrix(&mut i)?;
+    if op == 3 {
+        return of_regression(&x, &y, &mut i, &mut b);
+    }
+    if op == 5 {
+        let rule = take_rule(&mut i);
+        let longest = take_count(&mut i);
+        let r = fill_series(&y, rule, longest);
+        show_filled(&mut b, &r);
+        return Ok(());
+    }
+    let levels = take_counts(&mut i)?;
+    let again = ml_vec::copied(&levels)?;
+    let d = mixed(x, levels)?;
+    let e = mixed(y, again)?;
+    let r = match op {
+        1 => with_centres(&d, &e),
+        2 => with_nearest(&d, &e, &mut i),
+        _ => with_draws(&d, &e, &mut i),
+    };
+    show_filled(&mut b, &r);
+    Ok(())
+}
+
+fn with_centres(d: &Data, e: &Data) -> Result<Filled, Error>
+    uses alloc
+{
+    let c = centres(&d)?;
+    fill_with(&e, &c)
+}
+
+fn with_nearest(d: &Data, e: &Data, i: &mut Input) -> Result<Filled, Error>
+    uses alloc
+{
+    let k = take_count(&mut i);
+    let least = take_count(&mut i);
+    let limit = take_count(&mut i);
+    let seed = take_count(&mut i);
+    let o = NearestOptions { k: k, least: least, pool: limit, seed: seed as% u64 };
+    let m = ml_impute_nearest::fit(&d, o)?;
+    ml_impute_nearest::fill(&m, &e)
+}
+
+fn with_draws(d: &Data, e: &Data, i: &mut Input) -> Result<Filled, Error>
+    uses alloc
+{
+    let groups = take_count(&mut i);
+    let own = take_counts(&mut i)?;
+    let others = take_counts(&mut i)?;
+    let seed = take_count(&mut i);
+    let p = pool(&d, &own, groups)?;
+    let mut g = seeded(seed as% u64);
+    ml_impute_draw::fill(&p, &e, &others, &mut g)
+}
+
+fn of_regression(x: &Matrix, y: &Matrix, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let random = take_count(&mut i);
+    let seed = take_count(&mut i);
+    let f = ml_impute_normal::fit(&x, normal_options())?;
+    let mut g = seeded(seed as% u64);
+    let r = if random == 1 { drawn(&f, &y, &mut g) } else { expected(&f, &y) };
+    show_filled(&mut b, &r);
+    Ok(())
+}
+
+fn take_rule(i: &mut Input) -> Fill {
+    let code = take_count(&mut i);
+    let period = take_count(&mut i);
+    let value = take_number(&mut i);
+    match code {
+        0 => Fill::Previous,
+        1 => Fill::Next,
+        2 => Fill::Nearest,
+        3 => Fill::Linear,
+        4 => Fill::Season(period),
+        5 => Fill::Constant(value),
+        6 => Fill::Mean,
+        _ => Fill::Median,
+    }
+}
+
+fn code_of(s: Source) -> u64 {
+    match s {
+        Source::Column => 0,
+        Source::Neighbours => 1,
+        Source::Expected => 2,
+        Source::Drawn => 3,
+        Source::Random => 4,
+        Source::Group => 5,
+        Source::Rule => 6,
+    }
+}
+
+fn comma(b: &mut Buffer, n: usize)
+    uses alloc
+{
+    b.uint(n as% u64);
+    b.byte(44);
+}
+
+fn show_cells(b: &mut Buffer, f: &Filled)
+    uses alloc
+{
+    for i in 0..f.cells.len() {
+        let c = f.cells[i];
+        b.uint(code_of(c.how));
+        b.byte(44);
+        comma(&mut b, c.row);
+        comma(&mut b, c.column);
+        comma(&mut b, c.first);
+        comma(&mut b, c.count);
+    }
+}
+
+fn show_filled(b: &mut Buffer, r: &Result<Filled, Error>)
+    uses alloc
+{
+    match r {
+        Ok(f) => {
+            for i in 0..f.values.data.len() {
+                show_number(&mut b, f.values.data[i]);
+                b.byte(44);
+            }
+            b.byte(124);
+            show_cells(&mut b, &f);
+            b.byte(124);
+            for i in 0..f.donors.len() {
+                comma(&mut b, f.donors[i]);
+            }
+            b.byte(124);
+            b.uint(f.left as% u64);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+// Drawn data
+
+fn draw_row(row: &mut [f64], g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    let common = normal(&mut g);
+    for j in 0..row.len() {
+        let own = normal(&mut g);
+        row[j] = (common + own) * f64_sqrt(0.5);
+    }
+}
+
+fn punch(row: &mut [f64], share: f64, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len() {
+        let gone = chance(&mut g, share);
+        if gone {
+            row[j] = NAN;
+        }
+    }
+}
+
+fn draw_all(out: &mut [f64], cols: usize, share: f64, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    let n = out.len();
+    while cols > 0 && at <= n && cols <= n - at
+        invariant out.len() == n
+        decreases n + 1 - at
+    {
+        draw_row(&mut out[at..at + cols], &mut g);
+        punch(&mut out[at..at + cols], share, &mut g);
+        at = at + cols;
+    }
+}
+
+/// Columns with a correlation of 1/2 with each other, and a share of holes at random.
+fn data(rows: usize, cols: usize, share: f64, seed: u64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut x = zeros(rows, cols)?;
+    draw_all(&mut x.data, cols, share, &mut g);
+    Ok(x)
+}
+
+/// Work on drawn data, for its processor time: 0 for the data alone, 1 for the means, 2 for nearest
+/// neighbours, 3 for the regression, 4 for random draws and 5 for lines in series.
+fn of_work(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let what = take_count(&mut i);
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let limit = take_count(&mut i);
+    let x = data(rows, cols, 0.1, 7)?;
+    if what == 0 {
+        return Ok(());
+    }
+    let r = if what == 3 {
+        regressed(&x)
+    } else {
+        if what == 5 { fill_series(&x, Fill::Linear, rows) } else { by_data(x, what, limit) }
+    };
+    b.uint(r?.cells.len() as% u64);
+    Ok(())
+}
+
+fn regressed(x: &Matrix) -> Result<Filled, Error>
+    uses alloc
+{
+    let f = ml_impute_normal::fit(&x, normal_options())?;
+    expected(&f, &x)
+}
+
+fn by_data(x: Matrix, what: usize, limit: usize) -> Result<Filled, Error>
+    uses alloc
+{
+    let d = numbers(x)?;
+    if what == 1 {
+        return with_centres(&d, &d);
+    }
+    if what == 2 {
+        let mut o = nearest_options();
+        o.pool = limit;
+        let m = ml_impute_nearest::fit(&d, o)?;
+        return ml_impute_nearest::fill(&m, &d);
+    }
+    let none: [usize; 0] = [];
+    let p = pool(&d, &none, 1)?;
+    let mut g = seeded(3);
+    ml_impute_draw::fill(&p, &d, &none, &mut g)
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    tables(&mut r)?;
+    structure(&mut r)
+}
+
+fn is_domain(r: &Result<Filled, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape(r: &Result<Filled, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn matrix_of(x: &[f64], rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let v = ml_vec::copied(&x)?;
+    from_vec(v, rows, cols)
+}
+
+fn nearest_with(d: &Data, e: &Data, k: usize, least: usize) -> Result<Filled, Error>
+    uses alloc
+{
+    let o = NearestOptions { k: k, least: least, pool: 0, seed: 1 };
+    let m = ml_impute_nearest::fit(&d, o)?;
+    ml_impute_nearest::fill(&m, &e)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let cells = [1.0, 2.0, NAN, 4.0, 5.0, 9.0];
+    let d = numbers(matrix_of(&cells, 3, 2)?)?;
+    let e = numbers(matrix_of(&cells, 2, 3)?)?;
+    let a = nearest_with(&d, &d, 0, 1);
+    r.expect("no neighbours", is_domain(&a));
+    let b = nearest_with(&d, &d, 1, 0);
+    r.expect("no shared column", is_domain(&b));
+    let c = nearest_with(&d, &e, 1, 1);
+    r.expect("rows of another width", is_shape(&c));
+    let tiny = [1e-310, 2.0, 2e-310, 4.0, NAN, 9.0];
+    let small = numbers(matrix_of(&tiny, 3, 2)?)?;
+    let f = nearest_with(&small, &small, 1, 1);
+    r.expect("a column with a deviation below 2^-1000", is_domain(&f));
+    let one = [1.0];
+    let g = fill_with(&d, &one);
+    r.expect("too few centres", is_shape(&g));
+    let groups = [0usize, 1];
+    let h = pool(&d, &groups, 2);
+    let refused = match h {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("groups of another length", refused);
+    let none: [usize; 0] = [];
+    let k = pool(&d, &none, 0);
+    let zero = match k {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("no groups", zero);
+    let by_numbers = match groups_by(&d, 0) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("groups by a column of numbers", by_numbers);
+    let x = matrix_of(&cells, 3, 2)?;
+    let l = fill_series(&x, Fill::Season(0), 5);
+    r.expect("a period of 0", is_domain(&l));
+    let wild = [1.0, INFINITY, NAN, 4.0, 5.0, 9.0];
+    let w = matrix_of(&wild, 3, 2)?;
+    let m = fill_series(&w, Fill::Linear, 5);
+    r.expect("an infinity in a series", is_domain(&m));
+    Ok(())
+}
+
+fn letter(name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    ml_vec::copied(&name)
+}
+
+fn flags(x: &[bool]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut v: Vec<bool> = vec_new();
+    for i in 0..x.len() {
+        push(&mut v, x[i])?;
+    }
+    Ok(v)
+}
+
+fn put_reals(t: &mut Table, name: &[u8], x: &[f64], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = ml_vec::copied(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, real_column(label, own, valid))
+}
+
+fn put_integers(t: &mut Table, name: &[u8], x: &[i64], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = ml_vec::copied(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, integer_column(label, own, valid))
+}
+
+fn put_booleans(t: &mut Table, name: &[u8], x: &[bool], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = flags(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, boolean_column(label, own, valid))
+}
+
+fn put_category(t: &mut Table) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let mut labels = ml_texts::none();
+    ml_texts::append(&mut labels, "red")?;
+    ml_texts::append(&mut labels, "blue")?;
+    let codes = [1u32, 0, 1, 0];
+    let there = [false, true, true, true];
+    let own = ml_vec::copied(&codes)?;
+    let valid = flags(&there)?;
+    let k = ml_category::Category { codes: own, labels: labels };
+    let c = category(letter("k")?, k, valid)?;
+    add(&mut t, c)
+}
+
+/// A column of texts, each of them `w`.
+fn put_words(t: &mut Table, there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let mut words = ml_texts::none();
+    for _i in 0..there.len() {
+        ml_texts::append(&mut words, "w")?;
+    }
+    let valid = flags(&there)?;
+    let label = letter("w")?;
+    if words.spans.len() != valid.len() || !ml_texts::checked(&words) {
+        return Err(Error::Shape);
+    }
+    add(&mut t, text_column(label, words, valid))
+}
+
+fn all_valid(t: &Table, j: usize) -> bool {
+    if j >= t.columns.len() {
+        return false;
+    }
+    for i in 0..t.columns[j].valid.len() {
+        if !t.columns[j].valid[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn real_at(t: &Table, j: usize, i: usize) -> f64 {
+    if j < t.columns.len() {
+        match t.columns[j].values {
+            Values::Real(v) => {
+                return if i < v.len() { v[i] } else { INFINITY };
+            }
+            _ => {}
+        }
+    }
+    INFINITY
+}
+
+fn integer_at(t: &Table, j: usize, i: usize) -> i64 {
+    if j < t.columns.len() {
+        match t.columns[j].values {
+            Values::Integer(v) => {
+                return if i < v.len() { v[i] } else { -99 };
+            }
+            _ => {}
+        }
+    }
+    return -99;
+}
+
+fn truth_at(t: &Table, j: usize, i: usize) -> bool {
+    if j < t.columns.len() {
+        match t.columns[j].values {
+            Values::Boolean(v) => {
+                return i < v.len() && v[i];
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn code_at(t: &Table, j: usize, i: usize) -> u32 {
+    if j < t.columns.len() {
+        match t.columns[j].values {
+            Values::Category(k) => {
+                return if i < k.codes.len() { k.codes[i] } else { 99 };
+            }
+            _ => {}
+        }
+    }
+    99
+}
+
+fn tables(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = empty();
+    let v1 = [0.5, 1.5, 2.5, 3.5];
+    let v2 = [true, false, true, true];
+    put_reals(&mut t, "x", &v1, &v2)?;
+    let v3 = [7i64, 9, 0, 2];
+    let v4 = [true, true, false, true];
+    put_integers(&mut t, "n", &v3, &v4)?;
+    let v5 = [true, true, false, false];
+    let v6 = [true, true, true, false];
+    put_booleans(&mut t, "b", &v5, &v6)?;
+    put_category(&mut t)?;
+    let v7 = [true, false, true, true];
+    put_words(&mut t, &v7)?;
+    let columns = [3usize, 0, 2, 1];
+    let d = from_table(&t, &columns)?;
+    let c = centres(&d)?;
+    let f = fill_with(&d, &c)?;
+    let u = completed(&t, &columns, &f)?;
+    r.expect("four filled cells", f.cells.len() == 4 && f.left == 0);
+    let valid = all_valid(&u, 0) && all_valid(&u, 1) && all_valid(&u, 2) && all_valid(&u, 3);
+    r.expect("no hole in the filled columns", valid && !all_valid(&u, 4));
+    let x = (0.5 + 2.5 + 3.5) / 3.0;
+    r.expect("a number", real_at(&u, 0, 1) == x && real_at(&u, 0, 2) == 2.5);
+    r.expect("whole numbers stay integers", integer_at(&u, 1, 2) == 6 && integer_at(&u, 1, 3) == 2);
+    r.expect("a truth value", truth_at(&u, 2, 3) && !truth_at(&u, 2, 2));
+    r.expect("a class", code_at(&u, 3, 0) == 0 && code_at(&u, 3, 2) == 1);
+    r.expect("the table before is not changed", !all_valid(&t, 0));
+    let mut half = centres(&d)?;
+    if half.len() == 4 {
+        half[3] = 6.5;
+    }
+    let g = fill_with(&d, &half)?;
+    let v = completed(&t, &columns, &g)?;
+    r.expect("integers become numbers", real_at(&v, 1, 2) == 6.5 && real_at(&v, 1, 0) == 7.0);
+    if half.len() == 4 {
+        half[0] = 2.0;
+    }
+    let wrong = fill_with(&d, &half)?;
+    let refused = match completed(&t, &columns, &wrong) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a class that is not there", refused);
+    Ok(())
+}
+
+/// The correlation of the first two columns.
+fn correlation(x: &Matrix) -> f64 {
+    let mut n = 0.0;
+    let mut a = 0.0;
+    let mut b = 0.0;
+    let mut aa = 0.0;
+    let mut bb = 0.0;
+    let mut ab = 0.0;
+    for i in 0..x.rows {
+        let at = i *% x.cols;
+        if at +% 1 < x.data.len() && at < x.data.len() {
+            let u = x.data[at];
+            let v = x.data[at +% 1];
+            n = n + 1.0;
+            a = a + u;
+            b = b + v;
+            aa = aa + u * u;
+            bb = bb + v * v;
+            ab = ab + u * v;
+        }
+    }
+    (ab - a * b / n) / f64_sqrt((aa - a * a / n) * (bb - b * b / n))
+}
+
+fn say(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("correlation 0.5, 30% missing, ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((x * 1000.0 + 0.5) as% i64, 3);
+    print_line(b)
+}
+
+/// What filling does to a correlation of 1/2. The bounds are 4 standard errors wide, 0.03.
+fn structure(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = data(10000, 4, 0.3, 11)?;
+    let y = data(10000, 4, 0.3, 11)?;
+    let d = numbers(x)?;
+    let mean_filled = with_centres(&d, &d)?;
+    let by_mean = correlation(&mean_filled.values);
+    say("filled with means", by_mean)?;
+    r.expect("means weaken a correlation", by_mean < 0.45);
+    let f = ml_impute_normal::fit(&y, normal_options())?;
+    let line_filled = expected(&f, &y)?;
+    let by_line = correlation(&line_filled.values);
+    say("filled by regression", by_line)?;
+    r.expect("regression strengthens it", by_line > 0.53);
+    let mut g = seeded(12);
+    let draw_filled = drawn(&f, &y, &mut g)?;
+    let by_draw = correlation(&draw_filled.values);
+    say("filled by regression with errors", by_draw)?;
+    r.expect("regression with errors keeps it", f64_abs(by_draw - 0.5) < 0.03);
+    let none: [usize; 0] = [];
+    let p = pool(&d, &none, 1)?;
+    let chance_filled = ml_impute_draw::fill(&p, &d, &none, &mut g)?;
+    let by_chance = correlation(&chance_filled.values);
+    say("filled with random values", by_chance)?;
+    r.expect("random values weaken it", by_chance < 0.4);
+    let near = nearest_with(&d, &d, 1, 1)?;
+    let by_one = correlation(&near.values);
+    say("filled from the nearest row", by_one)?;
+    r.expect("the nearest row nearly keeps it", f64_abs(by_one - 0.5) < 0.1);
+    Ok(())
+}

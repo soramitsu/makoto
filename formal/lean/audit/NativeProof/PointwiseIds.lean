@@ -4,7 +4,13 @@ import audit.NativeProof.PointwiseStore
 
 /-! The successful calls below read the key table *after* append-only
 interning. Cache misses, unsupported terms and resource refusals need no
-semantic result. The probe ranges over all integers. -/
+semantic result. The probe ranges over all integers.
+
+`np_pointwise.mkt` names a value by the address that `ob_term::mk` returns.
+Equal keys share one address and a new key takes a free address, so each
+address stands for one entry of the table here. The pass adds an entry at
+the first use of its address and counts the entries against its limit.
+The probe is a new binder, which occurs in no source term. -/
 namespace NativeProof.PointwiseIds
 open PointwiseIdSource Descent.Symbols
 

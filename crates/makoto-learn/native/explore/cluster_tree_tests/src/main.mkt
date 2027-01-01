@@ -1,0 +1,434 @@
+// Checks of `ml_cluster_tree`: the four linkages, cuts, cophenetic distances and the drawing.
+//
+// The program records small data sets with everything that is computed from them in `cases.txt`.
+// `verify.py` joins the closest pair of clusters again and again, with exact numbers. Without
+// a directory the program prints a few cases for the interpreter.
+
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_buffer;
+mod ml_check;
+mod ml_cluster;
+mod ml_cluster_chain;
+mod ml_cluster_dendrogram;
+mod ml_cluster_frame;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_linkage;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_silhouette;
+mod ml_cluster_spanning;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_cluster_tree;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_text;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster_dendrogram::dendrogram;
+use ml_cluster_linkage::{Linkage, cophenetic, cut_count, cut_height};
+use ml_cluster_samples::{clumps, grid, pick, scattered};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_cluster_tree::{Merging, cluster, cluster_condensed};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_matrix_parts::take_rows;
+use ml_neighbors_metric::Metric;
+use ml_neighbors_pairs::{pairwise, square};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            let mut g = seeded(31);
+            cases(&mut b, 1000, 24, &mut g)?;
+            cases(&mut b, 24, 80, &mut g)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            symmetries(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let mut g = seeded(31);
+            cases(&mut b, 16, 9, &mut g)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+fn method_of(i: usize) -> Merging {
+    match i % 4 {
+        0 => Merging::Single,
+        1 => Merging::Complete,
+        2 => Merging::Average,
+        _ => Merging::Ward,
+    }
+}
+
+/// Fill `out` with random numbers below `n`.
+fn draw(out: &mut [usize], n: usize, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let x = pick(&mut g, n);
+        out[t] = x;
+    }
+}
+
+/// Whole numbers on a small grid, uniform numbers, and rows that repeat each other.
+fn data_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    if i % 3 == 0 {
+        return grid(rows, cols, 4, &mut g);
+    }
+    if i % 3 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    let few = scattered(5, cols, &mut g)?;
+    let mut chosen = filled(rows, 0usize)?;
+    draw(&mut chosen, 5, &mut g);
+    take_rows(&few, &chosen)
+}
+
+fn cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        case_of(&mut b, i, most, &mut g)?;
+    }
+    Ok(())
+}
+
+/// The clusters for every number and at the height of every merge.
+fn cut_lines(b: &mut Buffer, l: &Linkage) -> Result<(), Error>
+    uses alloc
+{
+    let mut by_count: Vec<usize> = vec_new();
+    for k in 0..l.rows {
+        let c = cut_count(&l, k +% 1)?;
+        extend(&mut by_count, &c.labels)?;
+    }
+    counts(&mut b, "by_count", &by_count);
+    let mut by_height: Vec<usize> = vec_new();
+    let mut found: Vec<usize> = vec_new();
+    for t in 0..l.heights.len() {
+        let c = cut_height(&l, l.heights[t])?;
+        extend(&mut by_height, &c.labels)?;
+        ml_vec::push(&mut found, c.count)?;
+    }
+    counts(&mut b, "by_height", &by_height);
+    counts(&mut b, "found", &found);
+    Ok(())
+}
+
+/// Every method for every kind of data. Single and complete linkage take Euclidean distances and
+/// average linkage the sums of coordinate differences, whose means are exact on a grid.
+fn case_of(b: &mut Buffer, i: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let extra = pick(&mut g, most / 2);
+    let rows = most / 2 +% extra +% 1;
+    let c = pick(&mut g, 3);
+    let cols = c +% 1;
+    let kind = i / 4;
+    let m = data_rows(kind, rows, cols, &mut g)?;
+    let metric = if i % 4 == 2 { Metric::Manhattan } else { Metric::Euclidean };
+    let l = cluster(&m, &metric, method_of(i))?;
+    b.text("case tree\n");
+    count(&mut b, "method", i % 4);
+    count(&mut b, "cols", cols);
+    floats(&mut b, "rows", &m.data);
+    counts(&mut b, "first", &l.first);
+    counts(&mut b, "second", &l.second);
+    floats(&mut b, "heights", &l.heights);
+    counts(&mut b, "sizes", &l.sizes);
+    cut_lines(&mut b, &l)?;
+    let c = cophenetic(&l)?;
+    floats(&mut b, "cophenetic", &c);
+    let d = dendrogram(&l)?;
+    counts(&mut b, "order", &d.order);
+    floats(&mut b, "left", &d.left);
+    floats(&mut b, "right", &d.right);
+    floats(&mut b, "left_base", &d.left_base);
+    floats(&mut b, "right_base", &d.right_base);
+    Ok(())
+}
+
+// Refusals and special cases
+
+fn fails_with(x: Result<Linkage, Error>, e: Error) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(f) => status(e) == status(f),
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let euclidean = Metric::Euclidean;
+    let manhattan = Metric::Manhattan;
+    let bad_values: [f64; 3] = [0.0, NAN, 1.0];
+    let bad = from_vec(copied(&bad_values)?, 3, 1)?;
+    let endless_values: [f64; 3] = [0.0, INFINITY, 1.0];
+    let endless = from_vec(copied(&endless_values)?, 3, 1)?;
+    let huge_values: [f64; 3] = [0.0, 1e160, 1.0];
+    let huge = from_vec(copied(&huge_values)?, 3, 1)?;
+    let none = zeros(0, 1)?;
+    for i in 0..4usize {
+        let m = method_of(i);
+        r.expect("a NaN is refused", fails_with(cluster(&bad, &euclidean, m), Error::Domain));
+        r.expect(
+            "infinity is refused",
+            fails_with(cluster(&endless, &euclidean, m), Error::Domain),
+        );
+        r.expect(
+            "huge numbers are refused",
+            fails_with(cluster(&huge, &euclidean, m), Error::Domain),
+        );
+        r.expect("no rows are refused", fails_with(cluster(&none, &euclidean, m), Error::Domain));
+    }
+    let m = zeros(3, 1)?;
+    let other = cluster(&m, &manhattan, Merging::Ward);
+    r.expect("Ward needs Euclidean distances", fails_with(other, Error::Domain));
+    let d: [f64; 3] = [1.0, 2.0, 3.0];
+    let below: [f64; 3] = [1.0, -2.0, 3.0];
+    let of_table = cluster_condensed(&d, 3, Merging::Ward);
+    r.expect("Ward needs the points", fails_with(of_table, Error::Domain));
+    let few = cluster_condensed(&d, 4, Merging::Complete);
+    r.expect("the number of distances must fit", fails_with(few, Error::Shape));
+    let negative = cluster_condensed(&below, 3, Merging::Complete);
+    r.expect("negative distances are refused", fails_with(negative, Error::Domain));
+    let mut l = cluster_condensed(&d, 3, Merging::Complete)?;
+    r.expect("no clusters are refused", is_refused(cut_count(&l, 0)));
+    r.expect("more clusters than rows are refused", is_refused(cut_count(&l, 4)));
+    r.expect("a cut at NaN is refused", is_refused(cut_height(&l, NAN)));
+    if l.second.len() == 2 {
+        l.second[1] = l.second[0];
+    }
+    r.expect("a cluster cannot be joined twice", is_refused(cut_count(&l, 1)));
+    Ok(())
+}
+
+fn is_refused<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let euclidean = Metric::Euclidean;
+    let single = zeros(1, 2)?;
+    let flat = zeros(4, 2)?;
+    let first: [usize; 3] = [0, 2, 3];
+    let second: [usize; 3] = [1, 4, 5];
+    let nothing: [f64; 3] = [0.0, 0.0, 0.0];
+    let in_order: [usize; 4] = [3, 2, 0, 1];
+    for i in 0..4usize {
+        let l = cluster(&single, &euclidean, method_of(i))?;
+        let c = cut_count(&l, 1)?;
+        let d = dendrogram(&l)?;
+        r.expect("one row has no merges", l.first.len() == 0 && c.count == 1);
+        r.expect("one row has one leaf", d.order.len() == 1 && d.left.len() == 0);
+        // Equal rows are joined in the order of their numbers.
+        let e = cluster(&flat, &euclidean, method_of(i))?;
+        r.expect(
+            "equal rows are joined in order",
+            same_counts(&e.first, &first) && same_counts(&e.second, &second),
+        );
+        r.expect("equal rows are joined at 0", same_floats(&e.heights, &nothing));
+        let f = dendrogram(&e)?;
+        r.expect("a single row stands left of a cluster", same_counts(&f.order, &in_order));
+    }
+    Ok(())
+}
+
+fn near(a: &[f64], b: &[f64], slack: f64) -> bool {
+    for i in 0..a.len() {
+        if i < b.len() && !(f64_abs(a[i] - b[i]) <= slack) {
+            return false;
+        }
+    }
+    a.len() == b.len()
+}
+
+/// The square table of the cophenetic distances with rows and columns in another order.
+fn turned(l: &Linkage, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let c = cophenetic(&l)?;
+    let s = square(&c, l.rows)?;
+    let rows = take_rows(&s, &order)?;
+    ml_matrix_parts::take_columns(&rows, &order)
+}
+
+/// Another order of the rows, another unit and another origin.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(33);
+    let euclidean = Metric::Euclidean;
+    let mut order_kept: bool = true;
+    let mut unit_kept: bool = true;
+    let mut origin_kept: bool = true;
+    let mut table_kept: bool = true;
+    for i in 0..400usize {
+        let how = method_of(i);
+        let m = scattered(40, 3, &mut g)?;
+        let l = cluster(&m, &euclidean, how)?;
+        let order = ml_random::permutation(40, &mut g)?;
+        let m2 = take_rows(&m, &order)?;
+        let l2 = cluster(&m2, &euclidean, how)?;
+        let s = turned(&l, &order)?;
+        let own = ml_vec::identity(40)?;
+        let s2 = turned(&l2, &own)?;
+        order_kept = order_kept && near(&s.data, &s2.data, 1e-14);
+        let mut larger = ml_matrix::copied(&m)?;
+        let four = filled(3, 4.0)?;
+        ml_matrix_columns::scale_columns(&mut larger, &four)?;
+        let l3 = cluster(&larger, &euclidean, how)?;
+        unit_kept = unit_kept
+            && same_counts(&l3.first, &l.first)
+            && same_counts(&l3.second, &l.second);
+        for t in 0..l.heights.len() {
+            unit_kept = unit_kept && t < l3.heights.len() && l3.heights[t] == 4.0 * l.heights[t];
+        }
+        let whole = grid(40, 3, 5, &mut g)?;
+        let mut far = ml_matrix::copied(&whole)?;
+        let away = filled(3, 1048576.0)?;
+        ml_matrix_columns::centre(&mut far, &away)?;
+        let l4 = cluster(&whole, &euclidean, how)?;
+        let l5 = cluster(&far, &euclidean, how)?;
+        origin_kept = origin_kept && same_counts(&l4.first, &l5.first);
+        origin_kept = origin_kept && same_counts(&l4.second, &l5.second);
+        origin_kept = origin_kept && same_floats(&l4.heights, &l5.heights);
+        if i % 4 != 3 {
+            let d = pairwise(&m, &euclidean)?;
+            let l6 = cluster_condensed(&d, 40, how)?;
+            table_kept = table_kept && same_floats(&l6.heights, &l.heights);
+        }
+    }
+    r.expect("the clusters do not depend on the order of the rows", order_kept);
+    r.expect("the clusters do not depend on the unit", unit_kept);
+    r.expect("the clusters do not depend on the origin", origin_kept);
+    r.expect("the distances can come from a table", table_kept);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the method and 9 for
+/// none, and the numbers of rows and columns.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let how = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let m = clumps(rows, cols, 20, 1.0, &mut owner, &mut g)?;
+    if how == 9 {
+        println();
+        return Ok(());
+    }
+    let metric = Metric::Euclidean;
+    let l = cluster(&m, &metric, method_of(how))?;
+    let mut b = Buffer::new();
+    if l.heights.len() > 0 {
+        let one = [l.heights[l.heights.len() - 1]];
+        floats(&mut b, "height", &one);
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

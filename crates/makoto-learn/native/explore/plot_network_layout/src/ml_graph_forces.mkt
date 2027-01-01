@@ -1,0 +1,337 @@
+use ml_geometry::point;
+use ml_graph::{chance, next_seed, same};
+use ml_order_links::{nth, real, set, set_real};
+use ml_pow::cbrt;
+use ml_real::{INFINITY, max, min};
+use ml_vec::{filled, push};
+
+pub fn rules() -> Rules {
+    Rules { rounds: 600, first: 0.3, least: 0.003 }
+}
+
+fn place(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+fn add_to(all: &mut [Point], i: usize, x: f64, y: f64) {
+    if i < all.len() {
+        all[i] = Point { x: all[i].x + x, y: all[i].y + y };
+    }
+}
+
+pub fn scattered(at: &[Point], far: f64, seed: u64) -> Result<Vec<Point>, Error> {
+    let mut out: Vec<Point> = vec_new();
+    let mut s = seed;
+    for i in 0..at.len() {
+        s = next_seed(s);
+        let x = far * (2.0 * chance(s) - 1.0);
+        s = next_seed(s);
+        let y = far * (2.0 * chance(s) - 1.0);
+        push(&mut out, point(at[i].x + 0.7 * x, at[i].y + 0.7 * y))?;
+    }
+    Ok(out)
+}
+
+/// The quarters of the page. Quarter `q` has the four parts `parts[4 q..4 q + 4]`: 0 for none, `1 + p` for quarter `p`, and `HALF + i` for the single
+/// thing `i`. `mass`, `x` and `y` are the number of its things and the sums of their coordinates.
+struct Quarters {
+    parts: Vec<usize>,
+    mass: Vec<f64>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+const HALF: usize = 0x8000_0000;
+/// How often the page is divided at most. Things that are still together then count as one.
+const DEEPEST: u32 = 40;
+
+fn add_quarter(q: &mut Quarters) -> Result<usize, Error>
+    uses alloc
+{
+    let n = q.mass.len();
+    for k in 0..4u32 {
+        push(&mut q.parts, 0usize)?;
+    }
+    push(&mut q.mass, 0.0)?;
+    push(&mut q.x, 0.0)?;
+    push(&mut q.y, 0.0)?;
+    Ok(n)
+}
+
+fn weigh(q: &mut Quarters, k: usize, p: Point) {
+    let m = real(&q.mass, k) + 1.0;
+    let x = real(&q.x, k) + p.x;
+    let y = real(&q.y, k) + p.y;
+    set_real(&mut q.mass, k, m);
+    set_real(&mut q.x, k, x);
+    set_real(&mut q.y, k, y);
+}
+
+/// The square around all points.
+#[derive(Copy)]
+struct Square {
+    x: f64,
+    y: f64,
+    side: f64,
+}
+
+fn around(at: &[Point]) -> Square {
+    let mut left: f64 = INFINITY;
+    let mut right: f64 = 0.0 - INFINITY;
+    let mut low: f64 = INFINITY;
+    let mut high: f64 = 0.0 - INFINITY;
+    for i in 0..at.len() {
+        left = min(left, at[i].x);
+        right = max(right, at[i].x);
+        low = min(low, at[i].y);
+        high = max(high, at[i].y);
+    }
+    Square { x: left, y: low, side: max(max(right - left, high - low), 1e-9) * 1.0001 }
+}
+
+/// Which part of a square a point is in, and that part.
+fn part_with(s: Square, p: Point) -> (usize, Square) {
+    let h = 0.5 * s.side;
+    let right = p.x >= s.x + h;
+    let upper = p.y >= s.y + h;
+    let k: usize = (if right { 1 } else { 0 }) +% (if upper { 2 } else { 0 });
+    let t = Square {
+        x: if right { s.x + h } else { s.x },
+        y: if upper { s.y + h } else { s.y },
+        side: h,
+    };
+    (k, t)
+}
+
+fn divided(at: &[Point], page: Square) -> Result<Quarters, Error>
+    uses alloc
+{
+    let mut q = Quarters { parts: vec_new(), mass: vec_new(), x: vec_new(), y: vec_new() };
+    add_quarter(&mut q)?;
+    for i in 0..at.len() {
+        let p = at[i];
+        let mut s = page;
+        let mut now: usize = 0;
+        for depth in 0..DEEPEST {
+            weigh(&mut q, now, p);
+            let (k, t) = part_with(s, p);
+            let slot: usize = 4 *% now +% k;
+            let there = nth(&q.parts, slot);
+            if there == 0 {
+                set(&mut q.parts, slot, HALF +% i);
+                break;
+            }
+            if there >= HALF {
+                // The thing that was alone here goes one level down.
+                let n = add_quarter(&mut q)?;
+                let other = there -% HALF;
+                let o = place(&at, other);
+                let (j, u) = part_with(t, o);
+                if depth +% 2 < DEEPEST {
+                    set(&mut q.parts, 4 *% n +% j, there);
+                }
+                weigh(&mut q, n, o);
+                set(&mut q.parts, slot, 1 +% n);
+                now = n;
+            } else {
+                now = there -% 1;
+            }
+            s = t;
+        }
+    }
+    Ok(q)
+}
+
+/// The push on a point from all other things.
+fn push_on(
+    q: &Quarters,
+    at: &[Point],
+    i: usize,
+    side: f64,
+    stack: &mut [usize],
+    sides: &mut [f64],
+) -> Point {
+    let p = place(&at, i);
+    let mut fx: f64 = 0.0;
+    let mut fy: f64 = 0.0;
+    let mut top: usize = 1;
+    set(&mut stack, 0, 0);
+    set_real(&mut sides, 0, side);
+    for step in 0..4 *% q.mass.len() +% 1 {
+        if top == 0 {
+            break;
+        }
+        top = top -% 1;
+        let k = nth(&stack, top);
+        let s = real(&sides, top);
+        let m = real(&q.mass, k);
+        let dx = p.x - real(&q.x, k) / m;
+        let dy = p.y - real(&q.y, k) / m;
+        let d2 = dx * dx + dy * dy;
+        if s * s < THETA * THETA * d2 {
+            fx += m * dx / d2;
+            fy += m * dy / d2;
+        } else {
+            let mut some = false;
+            for j in 0..4usize {
+                let there = nth(&q.parts, 4 *% k +% j);
+                if there >= HALF {
+                    some = true;
+                    if there -% HALF != i {
+                        let o = place(&at, there -% HALF);
+                        let ex = p.x - o.x;
+                        let ey = p.y - o.y;
+                        let e2 = ex * ex + ey * ey;
+                        if e2 > 0.0 {
+                            fx += ex / e2;
+                            fy += ey / e2;
+                        }
+                    }
+                } else {
+                    if there > 0 {
+                        some = true;
+                        set(&mut stack, top, there -% 1);
+                        set_real(&mut sides, top, 0.5 * s);
+                        top = top +% 1;
+                    }
+                }
+            }
+            if !some && d2 > 0.0 {
+                // Things that could not be parted.
+                fx += m * dx / d2;
+                fy += m * dy / d2;
+            }
+        }
+    }
+    point(fx, fy)
+}
+
+/// The push on a point, pair by pair.
+fn exact_push(at: &[Point], i: usize) -> Point {
+    let p = place(&at, i);
+    let mut fx: f64 = 0.0;
+    let mut fy: f64 = 0.0;
+    for j in 0..at.len() {
+        let dx = p.x - at[j].x;
+        let dy = p.y - at[j].y;
+        let d2 = dx * dx + dy * dy;
+        if d2 > 0.0 {
+            fx += dx / d2;
+            fy += dy / d2;
+        }
+    }
+    point(fx, fy)
+}
+
+/// The mean weight of a link.
+fn mean_weight(g: &Graph) -> f64 {
+    let mut most: f64 = 0.0;
+    for k in 0..g.weights.len() {
+        most = max(most, g.weights[k]);
+    }
+    let mut sum: f64 = 0.0;
+    for k in 0..g.weights.len() {
+        sum += g.weights[k] / most / (g.weights.len() as% f64);
+    }
+    if most > 0.0 { sum * most } else { 1.0 }
+}
+
+pub fn forces(g: &Graph, at: &[Point], exact: bool) -> Result<Vec<Point>, Error> {
+    if at.len() != g.count {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<Point> = vec_new();
+    if at.len() == 0 {
+        return Ok(out);
+    }
+    let page = around(&at);
+    let q = divided(&at, page)?;
+    let mut stack = filled(4 *% (DEEPEST as usize) +% 8, 0usize)?;
+    let mut sides = filled(4 *% (DEEPEST as usize) +% 8, 0.0)?;
+    for i in 0..at.len() {
+        if exact {
+            push(&mut out, exact_push(&at, i))?;
+        } else {
+            let f = push_on(&q, &at, i, page.side, &mut stack, &mut sides);
+            push(&mut out, f)?;
+        }
+    }
+    let mean = mean_weight(&g);
+    for k in 0..g.from.len() {
+        let a = g.from[k];
+        let b = nth(&g.to, k);
+        let p = place(&at, a);
+        let r = place(&at, b);
+        let dx = r.x - p.x;
+        let dy = r.y - p.y;
+        let f = f64_sqrt(dx * dx + dy * dy) * real(&g.weights, k) / mean;
+        add_to(&mut out, a, f * dx, f * dy);
+        add_to(&mut out, b, 0.0 - f * dx, 0.0 - f * dy);
+    }
+    Ok(out)
+}
+
+/// Scale a drawing about the origin to the size at which the forces along the scaling are in balance, where the sum of `w d^3` over all links is the
+/// number of pairs of things. The result is the mean length of a link then, or 1 if there is none.
+fn rested(g: &Graph, at: &mut [Point]) -> f64 {
+    let mean = mean_weight(&g);
+    let mut cubes: f64 = 0.0;
+    let mut lengths: f64 = 0.0;
+    for k in 0..g.from.len() {
+        let p = place(&at, g.from[k]);
+        let q = place(&at, nth(&g.to, k));
+        let d = f64_sqrt((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y));
+        cubes += real(&g.weights, k) / mean * d * d * d;
+        lengths += d;
+    }
+    if !(cubes > 0.0) {
+        return 1.0;
+    }
+    let n = g.count as% f64;
+    let s = cbrt(0.5 * n * (n - 1.0) / cubes);
+    for i in 0..at.len() {
+        at[i] = point(s * at[i].x, s * at[i].y);
+    }
+    s * lengths / (g.from.len() as% f64)
+}
+
+pub fn pulled(g: &Graph, from: &[Point], r: &Rules) -> Result<Vec<Point>, Error> {
+    if from.len() != g.count {
+        return Err(Error::Shape);
+    }
+    let mut at = same(&from)?;
+    let long = rested(&g, &mut at);
+    let mut step = r.first * long;
+    let mut last: f64 = INFINITY;
+    let mut good: u32 = 0;
+    for round in 0..r.rounds {
+        if step < r.least * long {
+            break;
+        }
+        let f = forces(&g, &at, false)?;
+        let mut sum: f64 = 0.0;
+        for i in 0..f.len() {
+            sum += f[i].x * f[i].x + f[i].y * f[i].y;
+        }
+        for i in 0..f.len() {
+            let much = f64_sqrt(f[i].x * f[i].x + f[i].y * f[i].y);
+            if much > 0.0 {
+                // A force smaller than that of two things at the length of a link moves a thing by less than the step, so that it comes to rest.
+                let pace = step / max(much, 1.0 / long);
+                add_to(&mut at, i, pace * f[i].x, pace * f[i].y);
+            }
+        }
+        if sum < last {
+            good = good +% 1;
+            if good >= 5 {
+                good = 0;
+                step = step / 0.9;
+            }
+        } else {
+            good = 0;
+            step = 0.9 * step;
+        }
+        last = sum;
+    }
+    Ok(at)
+}

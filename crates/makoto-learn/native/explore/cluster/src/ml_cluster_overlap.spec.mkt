@@ -1,0 +1,86 @@
+use ml_error::Error;
+
+/// How the clusters of two clusterings of the same rows overlap.
+///
+/// Only the pairs of clusters with a common row are kept, so the table is never larger than the
+/// number of rows, whatever the numbers of clusters. Rows that are noise in either clustering
+/// are left out of all counts.
+pub struct Overlap {
+    /// Cell `c` says that `common[c]` rows, at least 1, are in cluster `first[c]` of the first
+    /// clustering and `second[c]` of the second. The cells are in the order of these pairs.
+    pub first: Vec<usize>,
+    pub second: Vec<usize>,
+    pub common: Vec<usize>,
+    /// The rows of each cluster that are not left out. An element can be 0.
+    pub first_sizes: Vec<usize>,
+    pub second_sizes: Vec<usize>,
+    /// The number of rows that were counted and of those that were left out.
+    pub used: usize,
+    pub left_out: usize,
+}
+
+/// The most rows that the comparisons of two clusterings take, 2^32 - 1.
+pub const MOST: usize = 0xffffffff;
+
+/// The table for the labels `a` of `a_count` clusters and `b` of `b_count`. `Error::Shape` when
+/// the lengths differ, `Error::Domain` for a label above its count, and `Error::Limit` above
+/// `MOST` rows or when the product of the numbers of clusters does not fit. It sorts the pairs
+/// of labels, so the time is `O(n log n)`.
+pub fn overlap(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Result<Overlap, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.first_sizes.len() == a_count && t.second_sizes.len() == b_count,
+        Err(_) => true,
+    };
+
+example overlap([0, 0, 1], 2, [1, 2, 1], 2) == Ok(
+    Overlap {
+        first: [0, 1],
+        second: [1, 1],
+        common: [1, 1],
+        first_sizes: [1, 1],
+        second_sizes: [0, 2],
+        used: 2,
+        left_out: 1,
+    },
+);
+example overlap([0, 0, 1], 2, [1, 2, 1], 2) != Ok(
+    Overlap {
+        first: [],
+        second: [],
+        common: [],
+        first_sizes: [],
+        second_sizes: [],
+        used: 0,
+        left_out: 3,
+    },
+);
+
+/// Whether the two clusterings put the same rows together: every cluster that is not empty meets
+/// one cluster of the other only. True when no row was counted.
+pub fn same_partition(t: &Overlap) -> bool
+    ensures t.common.len() > t.first_sizes.len() ==> !result
+    ensures t.common.len() > t.second_sizes.len() ==> !result;
+
+example same_partition(
+    Overlap {
+        first: [0],
+        second: [1],
+        common: [2],
+        first_sizes: [2],
+        second_sizes: [0, 2],
+        used: 2,
+        left_out: 0,
+    },
+) == true;
+example same_partition(
+    Overlap {
+        first: [0, 0],
+        second: [0, 1],
+        common: [1, 1],
+        first_sizes: [2],
+        second_sizes: [1, 1],
+        used: 2,
+        left_out: 0,
+    },
+) != true;

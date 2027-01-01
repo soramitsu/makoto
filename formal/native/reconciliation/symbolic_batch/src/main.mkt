@@ -1,0 +1,789 @@
+// usage:
+//   graphs REQUESTS | edges BATCH
+// Modes that write the new file OUTPUT, under solver_terms/run.sh:
+//   selectors OUTPUT REQUESTS | answers OUTPUT REQUESTS ORDERS
+//   audit OUTPUT BATCH EDITS
+//   selector OUTPUT BATCH PLAN | replay OUTPUT BATCH PLAN ORDER
+use typed_steps::typed;
+use typed_steps::surroundings;
+use typed_steps::equivalent;
+use typed_steps::unrecorded;
+use effect_routes::Run;
+use effect_routes::start;
+use effect_routes::effect_at;
+use effect_routes::execute;
+use effect_routes::summands;
+use effect_routes::occurrences;
+use effect_routes::contributions;
+use effect_routes::abstracted;
+use effect_routes::destinations;
+use effect_routes::violation;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::boolean;
+use std::little_endian::load32;
+use solver_terms::Terms;
+use solver_terms::terms;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::apply;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::choose;
+use solver_terms::argument;
+use solver_terms::graph;
+use solver_session::Session;
+use solver_session::session;
+use instruction_operands::decode;
+use instruction_effects::effects;
+use batch_machine::Jump;
+use batch_machine::Machine;
+use batch_machine::fork;
+use batch_machine::loaded;
+use batch_machine::pointer;
+use batch_machine::set_x;
+use batch_machine::set_v;
+use batch_machine::step;
+use batch_machine::term;
+use batch_model::Model;
+use batch_model::model;
+use batch_model::fixed;
+use batch_model::layout;
+use batch_model::entry_machine;
+use batch_model::head_machine;
+use batch_model::all_read;
+use batch_words::keep;
+
+const ENTRY: u64 = 4295248336;
+const COUNT: usize = 989;
+const GATE: usize = 749;
+const RETURN: u32 = 3596551104;
+
+fn small(doc: &[u8], at: usize, limit: u64) -> Option<usize> {
+    let n = unsigned(&doc,at)?;
+    if n > limit { return None; }
+    Some(n as usize)
+}
+
+fn text_of(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let json = encode(&text)?;
+    put(&mut out,&json);
+    Some(())
+}
+
+fn answer(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    if text.len() == 0 { put(&mut out,b"null"); return Some(()); }
+    text_of(&mut out,&text)
+}
+
+// The terms for the path circuits, and the formula of a proof request.
+fn graphs(requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&requests)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        let name = string(&doc,row[0])?;
+        let mut t = terms();
+        let mut a = usize::MAX;
+        if equal(&name,b"extend") || equal(&name,b"shift") {
+            if row.len() != 3 { return None; }
+            let value = small(&doc,row[1],255)?;
+            let count = small(&doc,row[2],120)?;
+            let byte = literal(&mut t,value as u64,8)?;
+            if equal(&name,b"extend") {
+                let args = [byte];
+                let wide = apply(&mut t,b"sign_extend",&args,count,0)?;
+                a = wide;
+            } else {
+                let amount = literal(&mut t,count as u64,8)?;
+                let moved = pair(&mut t,b"bvshl",byte,amount)?;
+                a = moved;
+            }
+        }
+        if equal(&name,b"symbolic_shift") {
+            let one = literal(&mut t,1,8)?;
+            let amount = variable(&mut t,b"unknown_width",8)?;
+            let moved = pair(&mut t,b"bvshl",one,amount)?;
+            a = moved;
+        }
+        if equal(&name,b"proof") {
+            if row.len() < 2 { return None; }
+            let truth = boolean(&doc,row[1])?;
+            let bit = if truth { 1u64 } else { 0u64 };
+            let node = literal(&mut t,bit,0)?;
+            a = node;
+        }
+        if a == usize::MAX { put(&mut out,b"null\n"); }
+        else {
+            let roots = [a];
+            let bounds = [1usize];
+            let text = graph(&mut t,&roots,&bounds)?;
+            put(&mut out,&text);
+            put(&mut out,b"\n");
+        }
+    }
+    finish(out)
+}
+
+fn numbered(t: &mut Terms, prefix: &[u8], index: usize, bits: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,&prefix);
+    number(&mut out,index as u64);
+    let text = finish(out)?;
+    let a = variable(&mut t,&text,bits)?;
+    Some(a)
+}
+
+fn bytes(t: &mut Terms) -> Option<Vec<usize>> uses alloc {
+    let mut list: Vec<usize> = vec_new();
+    for i in 0usize..257 { let a = numbered(&mut t,b"byte_",i,8)?; keep(&mut list,a)?; }
+    Some(list)
+}
+
+// The sum of the first count comparisons, the last of which may be wrong.
+fn sum(t: &mut Terms, kinds: &[usize], count: usize, invert: bool) -> Option<usize> uses alloc {
+    let zero = literal(&mut t,0,64)?;
+    let one = literal(&mut t,1,64)?;
+    let mut total = zero;
+    if count > 256 || kinds.len() != 257 { return None; }
+    for i in 0usize..count {
+        if i+1 >= kinds.len() { return None; }
+        let same = pair(&mut t,b"=",kinds[i],kinds[i+1])?;
+        let swap = invert && i == 255;
+        let equals = if swap { one } else { zero };
+        let differs = if swap { zero } else { one };
+        let part = choose(&mut t,same,equals,differs)?;
+        let next = pair(&mut t,b"bvadd",total,part)?;
+        total = next;
+    }
+    Some(total)
+}
+
+fn selectors(s: &mut Session, requests: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&requests)?;
+    let rows = array_offsets(&doc,0)?;
+    let kinds = bytes(&mut s.terms)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"selector") {
+            if row.len() != 3 { return None; }
+            let count = small(&doc,row[1],256)?;
+            let invert = boolean(&doc,row[2])?;
+            let total = sum(&mut s.terms,&kinds,count,invert)?;
+            let list = summands(&mut s,total)?;
+            let text = occurrences(&mut s.terms,&kinds,&list)?;
+            put(&mut out,&text);
+            put(&mut out,b"\n");
+        }
+    }
+    finish(out)
+}
+
+fn order_of(doc: &[u8], at: usize) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = small(&doc,rows[i],255)?;
+        keep(&mut out,n)?;
+    }
+    Some(out)
+}
+
+fn head_at(s: &mut Session, m: &Model, root: usize) -> Option<Machine> uses alloc {
+    let at = layout(COUNT);
+    if root == 0 { return entry_machine(&mut s.terms,at.frame); }
+    head_machine(&mut s.terms,&m,at,root as% i64)
+}
+
+// ["symbolic", PC, WORD, TESTED, HEAD, SCALARS, VECTORS, POINTER]
+fn symbolic(s: &mut Session, m: &Model, doc: &[u8], row: &[usize]) -> Option<Vec<u8>> uses alloc,io {
+    if row.len() != 8 { return None; }
+    let pc = small(&doc,row[1],988)?;
+    let word = small(&doc,row[2],4294967295)?;
+    let tested = small(&doc,row[3],4294967295)?;
+    let root = small(&doc,row[4],988)?;
+    let scalars = array_offsets(&doc,row[5])?;
+    let vectors = array_offsets(&doc,row[6])?;
+    let place = boolean(&doc,row[7])?;
+    let mut before = head_at(&mut s,&m,root)?;
+    for i in 0usize..scalars.len() {
+        if i >= scalars.len() { return None; }
+        let r = small(&doc,scalars[i],30)?;
+        let a = numbered(&mut s.terms,b"given",r,64)?;
+        set_x(&mut before,r,term(a))?;
+    }
+    for i in 0usize..vectors.len() {
+        if i >= vectors.len() { return None; }
+        let r = small(&doc,vectors[i],31)?;
+        let a = numbered(&mut s.terms,b"given_q",r,128)?;
+        set_v(&mut before,r,term(a))?;
+    }
+    if place { set_x(&mut before,8,pointer(2,0,0))?; }
+    let ins = decode(ENTRY +% 4 *% (pc as u64),tested as% u32)?;
+    let e = effects(&mut s.terms,&ins,false)?;
+    if e.problem.len() > 0 { return std::bytes::copy(&e.problem); }
+    let known = surroundings(&mut s.terms,&m.kinds,root == 0)?;
+    let c = equivalent(&mut s,&known,&before,pc,word as% u32,&e)?;
+    labelled(pc,&c.text)
+}
+
+fn labelled(pc: usize, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let differs = equal(&text,b"symbolic effects differ");
+    if !differs && !equal(&text,b"unresolved symbolic comparison") { return std::bytes::copy(&text); }
+    let mut out = writer();
+    if differs { put(&mut out,b"Difference: "); }
+    put(&mut out,b"batch[");
+    number(&mut out,pc as u64);
+    put(&mut out,b"]: ");
+    put(&mut out,&text);
+    finish(out)
+}
+
+// Answer the requests that need the symbolic batch. ORDERS has the pairs
+// or the refusal of path_schedule for every selector request.
+fn answers(s: &mut Session, requests: &[u8], orders: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&requests)?;
+    let rows = array_offsets(&doc,0)?;
+    let given = std::json_text::compact(&orders)?;
+    let known = array_offsets(&given,0)?;
+    let m = model(&mut s.terms)?;
+    let kinds = bytes(&mut s.terms)?;
+    let mut used = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"symbolic") {
+            let text = symbolic(&mut s,&m,&doc,&row)?;
+            answer(&mut out,&text)?;
+        } else if equal(&name,b"unrecorded") {
+            if row.len() != 3 { return None; }
+            let root = small(&doc,row[1],988)?;
+            let at = small(&doc,row[2],88)?;
+            let before = head_at(&mut s,&m,root)?;
+            let prior = typed(&mut s.terms,&before)?;
+            let mut after = fork(&prior)?;
+            let a = variable(&mut s.terms,b"local_unrecorded",64)?;
+            if at%8 != 0 || at/8 >= after.out.len() { return None; }
+            after.out[at/8] = a;
+            let nothing: Vec<usize> = vec_new();
+            let changed = unrecorded(&prior,&after,&nothing);
+            if changed { answer(&mut out,b"unexpected live memory cells")?; } else { answer(&mut out,b"")?; }
+        } else if equal(&name,b"selector") {
+            if row.len() != 3 || used >= known.len() { return None; }
+            let at = known[used];
+            used = used+1;
+            if at >= given.len() { return None; }
+            if given[at] == 34 {
+                let refusal = string(&given,at)?;
+                answer(&mut out,&refusal)?;
+            } else {
+                let count = small(&doc,row[1],256)?;
+                let invert = boolean(&doc,row[2])?;
+                let total = sum(&mut s.terms,&kinds,count,invert)?;
+                let list = summands(&mut s,total)?;
+                let order = order_of(&given,at)?;
+                let text = contributions(&mut s,&kinds,&list,&order)?;
+                answer(&mut out,&text)?;
+            }
+        } else { put(&mut out,b"null"); }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn refused(pc: usize, text: &[u8]) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"batch[");
+    number(&mut out,pc as u64);
+    put(&mut out,b"]: ");
+    put(&mut out,&text);
+    put(&mut out,b"\n");
+    let line = finish(out)?;
+    eprint_bytes(&line);
+    Some(())
+}
+
+// Print a refusal as the reason that a path stopped.
+fn stopped(text: &[u8]) -> Option<()> uses alloc,io {
+    if text.len() == 0 { return Some(()); }
+    let mut out = writer();
+    put(&mut out,&text);
+    put(&mut out,b"\n");
+    let line = finish(out)?;
+    eprint_bytes(&line);
+    Some(())
+}
+
+// What a comparison depends on: the word, the depth of the stack, the pointers and
+// which registers and slots have a value.
+fn shape(m: &Machine, pc: usize, entry: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,pc as u64);
+    if entry { put(&mut out,b" entry "); } else { put(&mut out,b" head "); }
+    integer(&mut out,m.sp);
+    bank(&mut out,&m.x);
+    bank(&mut out,&m.v);
+    bank(&mut out,&m.stack);
+    bank(&mut out,&m.out);
+    finish(out)
+}
+
+fn bank(out: &mut Writer, list: &[usize]) uses alloc {
+    put(&mut out,b";");
+    for i in 0usize..list.len() {
+        let value = loaded(list[i]);
+        if value.space == 9 { continue; }
+        number(&mut out,i as u64);
+        put(&mut out,b":");
+        number(&mut out,value.space as u64);
+        if value.space != 0 {
+            put(&mut out,b".");
+            number(&mut out,value.at as u64);
+            put(&mut out,b".");
+            integer(&mut out,value.offset);
+        }
+        put(&mut out,b" ");
+    }
+}
+
+fn known_shape(seen: &[u8], key: &[u8]) -> bool {
+    if key.len() != 64 { return false; }
+    for i in 0usize..seen.len()/64 {
+        let at = 64*i;
+        if at < seen.len() && seen.len()-at >= 64 && equal(&seen[at..at+64],&key) { return true; }
+    }
+    false
+}
+
+struct Tally { visits: usize, unsat: usize, claims: usize }
+
+fn zeros(count: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count { keep(&mut out,0)?; }
+    Some(out)
+}
+
+fn head(pc: i64) -> bool {
+    let at = layout(COUNT);
+    pc == at.slow || pc == at.regular || pc == at.mixed
+}
+
+// The edited word at pc, or nothing.
+fn edit_at(edits: &[usize], pc: usize) -> Option<usize> {
+    for i in 0usize..edits.len()/2 { if 2*i+1 < edits.len() && edits[2*i] == pc { return Some(edits[2*i+1]); } }
+    None
+}
+
+// Compare every batch word in each typed context. Walk every edge and
+// stop at the return or at an inductive cut. plan has the decision at each
+// branch, and 2 marks one that ends at a cut and has no other side.
+fn audit(s: &mut Session, raw: &[u8], edits: &[usize]) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len() != 4*COUNT { return None; }
+    let m = model(&mut s.terms)?;
+    let at = layout(COUNT);
+    let roots = [0i64,at.slow,at.regular,at.mixed];
+    let mut counts = zeros(COUNT)?;
+    let mut found = zeros(COUNT)?;
+    let mut seen: Vec<u8> = vec_new();
+    let mut tally = Tally { visits:0, unsat:0, claims:0 };
+    let mut out = writer();
+    let mut sampled = usize::MAX;
+    put(&mut out,b"{\"selectors\":[");
+    for q in 0usize..4 {
+        let root = roots[q] as% usize;
+        let entry = q == 0;
+        let known = fixed(&m,entry)?;
+        let local = surroundings(&mut s.terms,&m.kinds,entry)?;
+        let mut plan: Vec<usize> = vec_new();
+        let mut fresh = 0usize;
+        for turn in 0usize..4096 {
+            let mut state = head_at(&mut s,&m,root)?;
+            let mut visited = zeros(COUNT)?;
+            let mut pc = root as% i64;
+            let mut depth = 0usize;
+            for length in 0usize..COUNT+1 {
+                if pc < 0 || pc >= COUNT as i64 { refused(0,b"unexpected control flow")?; return None; }
+                let i = pc as usize;
+                if i >= visited.len() || visited[i] != 0 { refused(i,b"unexpected control flow")?; return None; }
+                visited[i] = 1;
+                let new = depth >= fresh;
+                if i == GATE {
+                    if !all_read(&state) { refused(i,b"sample read set")?; return None; }
+                    if state.x.len() < 9 { return None; }
+                    let count = loaded(state.x[8]);
+                    if count.space != 0 { refused(i,b"unexpected expression sort")?; return None; }
+                    if count.at != sampled {
+                        if sampled != usize::MAX { put(&mut out,b",\n"); }
+                        sampled = count.at;
+                        let mut groups = batch_words::copied(&m.kinds)?;
+                        keep(&mut groups,count.at)?;
+                        let bounds = [257usize,258];
+                        let text = graph(&mut s.terms,&groups,&bounds)?;
+                        put(&mut out,&text);
+                    }
+                    set_x(&mut state,8,term(m.sample))?;
+                }
+                if 4*i+4 > raw.len() { return None; }
+                let word = load32(&raw,4*i);
+                if new && !supported(i,word) { refused(i,b"unsupported instruction")?; return None; }
+                if new {
+                    tally.visits = tally.visits +% 1;
+                    let text = shape(&state,i,entry)?;
+                    let key = std::sha256::hex(&text);
+                    if !known_shape(&seen,&key) {
+                        let kept = std::bytes::append(&mut seen,&key);
+                        if !kept { return None; }
+                        let e = effect_at(&mut s.terms,&raw,i)?;
+                        if e.problem.len() > 0 { refused(i,&e.problem)?; return None; }
+                        let c = equivalent(&mut s,&local,&state,i,word,&e)?;
+                        if c.text.len() > 0 { refused(i,&c.text)?; return None; }
+                        tally.unsat = tally.unsat +% 1;
+                        tally.claims = tally.claims +% c.claims;
+                        if i < counts.len() { counts[i] = counts[i] +% 1; }
+                    }
+                    let other = match edit_at(&edits,i) { Some(w) => w, None => usize::MAX, };
+                    if other != usize::MAX && i < found.len() && found[i] == 0 {
+                        found[i] = 1;
+                        if !supported(i,other as% u32) { refused(i,b"unsupported instruction")?; return None; }
+                        let ins = decode(ENTRY +% 4 *% (i as u64),other as% u32)?;
+                        let e = effects(&mut s.terms,&ins,false)?;
+                        if e.problem.len() > 0 { refused(i,&e.problem)?; return None; }
+                        let c = equivalent(&mut s,&local,&state,i,word,&e)?;
+                        if c.text.len() == 0 { refused(i,b"no symbolic witness")?; return None; }
+                        if !equal(&c.text,b"symbolic effects differ") { refused(i,&c.text)?; return None; }
+                    }
+                }
+                let taken = step(&mut s.terms,&known,&mut state,pc,word);
+                let next = match taken { Some(jump) => jump, None => Jump { kind:9, test:0, target:0 }, };
+                if next.kind == 9 { refused(i,&state.reason)?; return None; }
+                if next.kind == 0 { pc = pc+1; }
+                else if next.kind == 1 { pc = next.target; }
+                else {
+                    if depth >= plan.len() { let kind = if head(next.target) { 2usize } else { 0usize }; keep(&mut plan,kind)?; }
+                    if depth >= plan.len() { return None; }
+                    if plan[depth] == 1 { pc = next.target; } else { pc = pc+1; }
+                    depth = depth +% 1;
+                }
+                if pc == -1 || head(pc) { break; }
+            }
+            // Take the deepest branch that still has another side.
+            let mut last = plan.len();
+            for k in 0usize..plan.len() { if plan[k] == 0 { last = k; } }
+            if last >= plan.len() { break; }
+            let mut shorter: Vec<usize> = vec_new();
+            for k in 0usize..last { if k < plan.len() { keep(&mut shorter,plan[k])?; } }
+            keep(&mut shorter,1)?;
+            fresh = shorter.len();
+            plan = shorter;
+        }
+    }
+    for i in 0usize..counts.len() { if i >= counts.len() || counts[i] == 0 { refused(i,b"unreached instruction")?; return None; } }
+    put(&mut out,b"],\n\"symbolic_batch\":{\"words\":");
+    number(&mut out,COUNT as u64);
+    put(&mut out,b",\"visits\":");
+    number(&mut out,tally.visits as u64);
+    put(&mut out,b",\"unsat\":");
+    number(&mut out,tally.unsat as u64);
+    put(&mut out,b",\"claims\":");
+    number(&mut out,tally.claims as u64);
+    put(&mut out,b",\"distinct_contexts\":{");
+    let mut first = true;
+    for n in 1usize..256 {
+        let mut words = 0u64;
+        for i in 0usize..counts.len() { if counts[i] == n { words = words +% 1; } }
+        if words > 0 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"\"");
+            number(&mut out,n as u64);
+            put(&mut out,b"\":");
+            number(&mut out,words);
+        }
+    }
+    put(&mut out,b"}},\n\"symbolic_counterexamples\":[");
+    let mut some = false;
+    for i in 0usize..found.len() {
+        if found[i] != 0 {
+            if some { put(&mut out,b","); }
+            some = true;
+            number(&mut out,i as u64);
+        }
+    }
+    put(&mut out,b"]}\n");
+    for i in 0usize..edits.len()/2 {
+        if 2*i < edits.len() && (edits[2*i] >= found.len() || found[edits[2*i]] == 0) { refused(edits[2*i],b"missing mutation")?; return None; }
+    }
+    finish(out)
+}
+
+fn pairs(doc: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        let pc = small(&doc,row[0],988)?;
+        let word = small(&doc,row[1],4294967295)?;
+        keep(&mut out,pc)?;
+        keep(&mut out,word)?;
+    }
+    Some(out)
+}
+
+fn supported(pc: usize, word: u32) -> bool uses alloc {
+    match decode(ENTRY +% 4 *% (pc as u64),word) { Some(_) => true, None => false, }
+}
+
+fn edges(raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len()%4 != 0 { eprint_bytes(b"partial disassembly\n"); return None; }
+    if raw.len() != 4*COUNT { return None; }
+    let mut t = terms();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for pc in 0usize..COUNT {
+        if !supported(pc,load32(&raw,4*pc)) { refused(pc,b"unsupported instruction")?; return None; }
+        let e = effect_at(&mut t,&raw,pc)?;
+        if e.problem.len() > 0 { refused(pc,&e.problem)?; return None; }
+        let target = instruction_effects::change(&e,65)?;
+        let list = destinations(&t,&e,target)?;
+        if pc > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for i in 0usize..list.len() {
+            if i > 0 { put(&mut out,b","); }
+            if i < list.len() { integer(&mut out,list[i]); }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The routes of path_schedule with every step from the root. ends has the
+// end of each route in steps. A step is twice its word, plus one if its
+// branch is taken.
+struct Routes { steps: Vec<usize>, ends: Vec<usize> }
+
+fn routes(raw: &[u8], doc: &[u8], rows: &[usize]) -> Option<Routes> uses alloc {
+    let mut t = terms();
+    let mut branch = zeros(COUNT)?;
+    for pc in 0usize..COUNT {
+        let e = effect_at(&mut t,&raw,pc)?;
+        if e.conditional && pc < branch.len() { branch[pc] = 1; }
+    }
+    let mut r = Routes { steps:vec_new(), ends:vec_new() };
+    let mut pending: Vec<usize> = vec_new();
+    let mut waiting = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 4 { return None; }
+        let own = array_offsets(&doc,row[3])?;
+        if waiting > 0 {
+            // Copy the route up to this branch and take it.
+            waiting = waiting-1;
+            if waiting >= pending.len() { return None; }
+            let at = pending[waiting];
+            let mut from = 0usize;
+            for k in 0usize..r.ends.len() { if r.ends[k] <= at { from = r.ends[k]; } }
+            for k in 0usize..r.steps.len() {
+                if k < from || k > at { continue; }
+                if k >= r.steps.len() { return None; }
+                let code = if k == at { r.steps[k] | 1 } else { r.steps[k] };
+                keep(&mut r.steps,code)?;
+            }
+        }
+        for k in 0usize..own.len() {
+            if k >= own.len() { return None; }
+            let pc = small(&doc,own[k],988)?;
+            if pc < branch.len() && branch[pc] != 0 {
+                let here = r.steps.len();
+                if waiting >= pending.len() { keep(&mut pending,here)?; } else { pending[waiting] = here; }
+                waiting = waiting +% 1;
+            }
+            keep(&mut r.steps,2 *% pc)?;
+        }
+        let end = r.steps.len();
+        keep(&mut r.ends,end)?;
+    }
+    if waiting != 0 { return None; }
+    Some(r)
+}
+
+// Follow one route. until ends it before the selector sum is replaced.
+fn follow(s: &mut Session, m: &Model, r: &mut Run, raw: &[u8], steps: &[usize], order: &[usize], until: bool) -> Option<()> uses alloc,io {
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let pc = steps[i]/2;
+        if pc == GATE {
+            if until {
+                for k in 0usize..r.reads.len() {
+                    if k >= r.reads.len() || r.reads[k] == 0 { stopped(b"selector inputs")?; return None; }
+                }
+                return Some(());
+            }
+            abstracted(&mut s,&m,&mut r,&order)?;
+        }
+        let e = effect_at(&mut s.terms,&raw,pc)?;
+        let target = execute(&mut s,&m,&mut r,&e)?;
+        let before = instruction_effects::change(&e,65)?;
+        if e.word == RETURN {
+            let back = variable(&mut s.terms,b"saved_x30",64)?;
+            let returns = pair(&mut s.terms,b"=",target,back)?;
+            keep(&mut r.safety,returns)?;
+        } else if e.conditional {
+            for k in 1usize..3 {
+                let a = argument(&s.terms,target,k)?;
+                let b = argument(&s.terms,before,k)?;
+                if a != b { stopped(b"changed destination")?; return None; }
+            }
+            let guard = argument(&s.terms,target,0)?;
+            if steps[i]%2 == 1 { keep(&mut r.path,guard)?; }
+            else { let stay = unary(&mut s.terms,b"not",guard)?; keep(&mut r.path,stay)?; }
+        } else if target != before { stopped(b"changed destination")?; return None; }
+    }
+    Some(())
+}
+
+// Print a graph with the literal 2^128 in the place of two_to_128, the
+// only constant of batch_model with 129 bits.
+fn exact(out: &mut Writer, text: &[u8]) uses alloc {
+    let name = b"[\"input\",129]";
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        if i < from || i >= text.len() || text[i] != 91 || text.len()-i < 13 { continue; }
+        if equal(&text[i..i+13],&name) {
+            put(&mut out,&text[from..i]);
+            put(&mut out,b"[\"literal\",129,\"");
+            for k in 0usize..8 { put(&mut out,b"0000000000000000"); }
+            put(&mut out,b"1\"]");
+            from = i+13;
+        }
+    }
+    if from < text.len() { put(&mut out,&text[from..text.len()]); }
+}
+
+// The formula of every route, false if the route keeps its claims. With
+// first, only the terms of the selector sum.
+fn replay(s: &mut Session, raw: &[u8], schedule: &[u8], order: &[usize], first: bool) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len() != 4*COUNT { return None; }
+    let doc = std::json_text::compact(&schedule)?;
+    let rows = array_offsets(&doc,0)?;
+    let all = routes(&raw,&doc,&rows)?;
+    let m = model(&mut s.terms)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut from = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= all.ends.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 4 { return None; }
+        let root = small(&doc,row[0],988)?;
+        let end = signed(&doc,row[1])?;
+        let label = string(&doc,row[2])?;
+        let to = all.ends[i];
+        if from > to || to > all.steps.len() { return None; }
+        let mut r = start(&mut s.terms,&m,root)?;
+        let mut gate = false;
+        for k in from..to { if k < all.steps.len() && all.steps[k]/2 == GATE { gate = true; } }
+        if first && !gate { from = to; continue; }
+        let done = follow(&mut s,&m,&mut r,&raw,&all.steps[from..to],&order,first);
+        from = to;
+        if done == None { stopped(&r.reason)?; return None; }
+        if first {
+            if r.reg.len() < 9 { return None; }
+            let list = summands(&mut s,r.reg[8])?;
+            return occurrences(&mut s.terms,&m.kinds,&list);
+        }
+        let broken = violation(&mut s,&m,&mut r,root,end);
+        let formula = match broken { Some(a) => a, None => usize::MAX, };
+        if formula == usize::MAX { stopped(&r.reason)?; return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        text_of(&mut out,&label)?;
+        put(&mut out,b":");
+        let roots = [formula];
+        let bounds = [1usize];
+        let text = graph(&mut s.terms,&roots,&bounds)?;
+        exact(&mut out,&text);
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn save(path: &[u8], report: &[u8]) -> Option<()> uses alloc,fs {
+    match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"graphs") {
+        let requests = read_argument(2,1048576)?;
+        let text = graphs(&requests)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    if equal(&mode,b"edges") {
+        let raw = read_argument(2,65536)?;
+        let text = edges(&raw)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    let path = path_argument(2)?;
+    let mut s = session();
+    let raw = read_argument(3,1048576)?;
+    if equal(&mode,b"selectors") {
+        let text = selectors(&mut s,&raw)?;
+        return save(&path,&text);
+    }
+    let more = read_argument(4,16777216)?;
+    if equal(&mode,b"answers") {
+        let text = answers(&mut s,&raw,&more)?;
+        return save(&path,&text);
+    }
+    if equal(&mode,b"audit") {
+        let doc = std::json_text::compact(&more)?;
+        let edits = pairs(&doc)?;
+        let text = audit(&mut s,&raw,&edits)?;
+        return save(&path,&text);
+    }
+    if equal(&mode,b"selector") {
+        let nothing: Vec<usize> = vec_new();
+        let text = replay(&mut s,&raw,&more,&nothing,true)?;
+        return save(&path,&text);
+    }
+    if !equal(&mode,b"replay") { return None; }
+    let last = read_argument(5,65536)?;
+    let doc = std::json_text::compact(&last)?;
+    let order = order_of(&doc,0)?;
+    let text = replay(&mut s,&raw,&more,&order,false)?;
+    save(&path,&text)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

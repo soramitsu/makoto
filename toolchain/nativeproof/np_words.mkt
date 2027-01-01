@@ -1,0 +1,233 @@
+// Exclusive or of fixed width. Equal operands cancel in pairs. Every other
+// value is a new integer in the range of its type. An operand is recovered
+// only under its own range.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_BXOR;
+use np_term::applies;
+use np_term::is_op;
+use np_term::operands;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_VISITS: usize = 16384;
+const MAX_WORDS: usize = 64;
+
+// A word holds its identity, width, 1 if it is signed, the literal, and the
+// range of its variables in `members`. The variables are in ascending order.
+const WORD: usize = 6;
+struct Words {
+    integers: Table,
+    // From a variable to its literal by an equality of the context.
+    known: Table,
+    words: Vec<u64>,
+    members: Vec<u64>,
+    by_id: Table,
+    facts: Vec<u64>,
+    visits: usize,
+    failed: bool,
+    why: u64,
+}
+
+fn stop(p: &mut Words, text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if !p.failed { p.failed = true; p.why = ob_term::name(&text,&mut t); }
+    0
+}
+
+pub fn two_to(n: u64) -> i128 {
+    let mut v = 1i128;
+    for i in 0u64..n { v *= 2; }
+    v
+}
+// The least and the greatest value of a type.
+pub fn least(width: u64, signed: bool) -> i128 { if signed { 0-two_to(width-1) } else { 0 } }
+pub fn greatest(width: u64, signed: bool) -> i128 { two_to(if signed { width-1 } else { width })-1 }
+
+pub fn decode(v: u64, width: u64, signed: bool) -> i128 {
+    let n = v as i128;
+    if signed && n >= two_to(width-1) { n-two_to(width) } else { n }
+}
+pub fn within(x: u64, lo: i128, hi: i128, t: &mut Terms) -> u64 uses alloc {
+    let a = lit(lo,&mut t);
+    let b = lit(hi,&mut t);
+    let low = le(a,x,&mut t);
+    let high = le(x,b,&mut t);
+    and(low,high,&mut t)
+}
+
+// The literal term that a term equals, or zero.
+fn literal(p: &Words, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) == INT { return if int_value(&t,a).good { a } else { 0u64 }; }
+    if kind(&t,a) == VAR { get(&p.known,arg(&t,a,0)) } else { 0 }
+}
+
+// Add one operand to the bits: the literal in bits[0] and then variables.
+fn mix(p: &Words, a: u64, width: u64, bits: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    let n = literal(&p,a,&t);
+    if n != 0 {
+        let mask = (two_to(width)-1) as% u64;
+        bits[0] = bits[0] ^ ((int_value(&t,n).v as% u64) & mask);
+        return true;
+    }
+    if kind(&t,a) != VAR { return false; }
+    let id = arg(&t,a,0);
+    let at = get(&p.by_id,id) as usize;
+    if at != 0 {
+        let w = at-1;
+        if p.words[w+1] == width {
+            bits[0] = bits[0] ^ p.words[w+3];
+            for i in (p.words[w+4] as usize)..(p.words[w+5] as usize) { toggle(&mut bits,p.members[i]); }
+            return true;
+        }
+    }
+    if get(&p.integers,id) == 0 { return false; }
+    toggle(&mut bits,id);
+    true
+}
+// Insert a variable into the ordered list after bits[0], or remove it.
+fn toggle(bits: &mut Vec<u64>, id: u64) uses alloc {
+    let mut i = 1usize;
+    while i < bits.len() && bits[i] < id { i += 1; }
+    if i < bits.len() && bits[i] == id { let gone = vec_remove(&mut bits,i); return; }
+    push(&mut bits,id);
+    let mut j = bits.len()-1;
+    while j > i { let x = bits[j-1]; bits[j] = x; j -= 1; }
+    bits[i] = id;
+}
+
+fn same_word(p: &Words, w: usize, width: u64, signed: bool, bits: &[u64]) -> bool {
+    if p.words[w+1] != width || (p.words[w+2] == 1) != signed || p.words[w+3] != bits[0] { return false; }
+    let from = p.words[w+4] as usize;
+    if (p.words[w+5] as usize)-from != bits.len()-1 { return false; }
+    for i in 1usize..bits.len() { if p.members[from+i-1] != bits[i] { return false; } }
+    true
+}
+
+fn reduce(p: &mut Words, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,a,4) != F_BXOR { return 0; }
+    let sign = kind(&t,arg(&t,a,2));
+    if kind(&t,arg(&t,a,1)) != NAT || (sign != BTRUE && sign != BFALSE) { return 0; }
+    let signed = sign == BTRUE;
+    let n = np_num::value(&t,arg(&t,a,1));
+    if !n.good || n.v < 1 || n.v > 64 { return 0; }
+    let width = n.v as u64;
+    let mut bits: Vec<u64> = vec_new();
+    push(&mut bits,0);
+    if !mix(&p,arg(&t,a,3),width,&mut bits,&t) { return 0; }
+    if !mix(&p,arg(&t,a,4),width,&mut bits,&t) { return 0; }
+    if bits.len() == 1 { let v = decode(bits[0],width,signed); return lit(v,&mut t); }
+    let mut i = 0usize;
+    while i < p.words.len() {
+        if same_word(&p,i,width,signed,&bits) { let id = p.words[i]; return var(id,&mut t); }
+        i += WORD;
+    }
+    if p.words.len()/WORD >= MAX_WORDS { return stop(&mut p,b"native proof limit: abstract word values",&mut t); }
+    let b = ob_term::binder(b"word",&mut t);
+    let word = var(b,&mut t);
+    set(&mut p.integers,b,1);
+    let lo = least(width,signed);
+    let hi = greatest(width,signed);
+    let range = within(word,lo,hi,&mut t);
+    push(&mut p.facts,range);
+    if bits[0] == 0 && bits.len() == 2 {
+        let x = var(bits[1],&mut t);
+        let inside = within(x,lo,hi,&mut t);
+        let same = eq(word,x,&mut t);
+        let fact = ob_term::imp(inside,same,&mut t);
+        push(&mut p.facts,fact);
+    }
+    set(&mut p.by_id,b,(p.words.len() as u64)+1);
+    push(&mut p.words,b);
+    push(&mut p.words,width);
+    push(&mut p.words,if signed { 1u64 } else { 0u64 });
+    push(&mut p.words,bits[0]);
+    let from = p.members.len() as u64;
+    push(&mut p.words,from);
+    for j in 1usize..bits.len() { push(&mut p.members,bits[j]); }
+    let end = p.members.len() as u64;
+    push(&mut p.words,end);
+    word
+}
+
+fn rewrite(p: &mut Words, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    p.visits += 1;
+    if depth > 128 || p.visits > MAX_VISITS { return stop(&mut p,b"native proof limit: word traversal",&mut t); }
+    let k = kind(&t,a);
+    if k != APP && k != INFIX && k != NOT && k != NEG && k != BNOT { return a; }
+    let mut xs = operands(&t,a);
+    let from = if k == APP || k == INFIX { 1usize } else { 0usize };
+    for i in from..xs.len() {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if k != APP { return b; }
+    let r = reduce(&mut p,b,&mut t);
+    if p.failed { return 0; }
+    if r != 0 { r } else { b }
+}
+
+fn learn(p: &mut Words, a: u64, t: &Terms) uses alloc {
+    if !is_op(&t,a,EQ) { return; }
+    for i in 1usize..3 {
+        let x = arg(&t,a,i);
+        if kind(&t,x) != VAR { continue; }
+        let id = arg(&t,x,0);
+        if get(&p.integers,id) == 0 { continue; }
+        let n = literal(&p,arg(&t,a,3-i),&t);
+        if n != 0 && get(&p.known,id) == 0 { set(&mut p.known,id,n); }
+    }
+}
+
+fn refuse(g: &mut Goal, p: &Words) -> bool { if g.why == 0 { g.why = p.why; } false }
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let integers = outer_of(&g,&t,INT_C);
+    let a = new_table();
+    let b = new_table();
+    let mut p = Words { integers: integers, known: a, words: vec_new(), members: vec_new(), by_id: b, facts: vec_new(), visits: 0, failed: false, why: 0 };
+    // An earlier premise can give a constant for a later word.
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return refuse(&mut g,&p); }
+        g.hyps[i] = x;
+        learn(&mut p,x,&t);
+    }
+    let x = rewrite(&mut p,g.claim,0,&mut t);
+    if x == 0 { return refuse(&mut g,&p); }
+    g.claim = x;
+    let of = ob_term::leaf(INT_C,&mut t);
+    let mut i = 0usize;
+    while i < p.words.len() { add_binder(&mut g,p.words[i],of,PLAIN); i += WORD; }
+    append(&mut g.hyps,&p.facts);
+    true
+}

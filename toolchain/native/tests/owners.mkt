@@ -1,0 +1,435 @@
+// Write a random program about values that own storage. Standard input is
+// the number of the program. generate.mkt covers the operations on values,
+// and this one the paths on which owned values are released: options,
+// matches, `?`, assignments, moves, loops and early returns, also from
+// functions that check a clause at the end. It writes only forms that the
+// seed takes. The seed matches no Option<Vec<T>>, assigns
+// no vector from a call, and has no owned value inside Some(...) except a
+// local.
+const VECTOR: usize = 0;
+const BYTES: usize = 1;
+const STRUCT: usize = 2;
+const NUMBER: usize = 3;
+// Functions without an option as their result have a type from here.
+const PLAIN: usize = 4;
+
+struct Gen {
+    state: u64,
+    // The values in scope, with a number, a type and a state. A moved one
+    // has the type GONE.
+    names: [u64; 64], kinds: [u64; 64], states: [u64; 64], count: usize, named: u64,
+    // The result types of the functions so far.
+    funcs: [u64; 8], total: usize, ret: usize,
+    calls: usize, loops: usize,
+}
+const GONE: u64 = 9;
+const FIXED: u64 = 0;
+const WRITABLE: u64 = 1;
+// Bound by a match. It stays where it is.
+const BOUND: u64 = 2;
+
+fn roll(g: &mut Gen, n: u64) -> u64 {
+    let mut x = g.state;
+    x = x ^ (x <<% 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x <<% 17);
+    g.state = x;
+    return (x >> 11) % n;
+}
+fn pick(g: &mut Gen, n: usize) -> usize { roll(&mut g, n as u64) as usize }
+fn chance(g: &mut Gen, percent: u64) -> bool { roll(&mut g, 100) < percent }
+
+fn either(first: bool, a: &[u8], b: &[u8]) uses io {
+    if first { print_bytes(&a); } else { print_bytes(&b); }
+}
+
+fn type_name(ty: usize) uses io {
+    if ty == VECTOR { print_str("Vec<u64>"); }
+    else if ty == BYTES { print_str("Vec<u8>"); }
+    else if ty == STRUCT { print_str("Both"); }
+    else { print_str("u64"); }
+}
+
+fn name(n: u64) uses io { print_str("o"); print_uint(n); }
+
+fn enlist(g: &mut Gen, ty: usize, state: u64) -> u64 {
+    g.named += 1;
+    if g.count < 64 {
+        g.names[g.count] = g.named;
+        g.kinds[g.count] = ty as u64;
+        g.states[g.count] = state;
+        g.count += 1;
+    }
+    return g.named;
+}
+
+// A value in scope from number `from` on, in this state unless it is BOUND,
+// or 64.
+fn find(g: &mut Gen, ty: usize, from: usize, state: u64) -> usize {
+    if g.count <= from { return 64; }
+    let many = g.count - from;
+    let start = pick(&mut g, many);
+    let mut i: usize = 0;
+    while i < many
+        decreases many - i
+    {
+        let at = from + (start + i) % many;
+        if g.kinds[at] == ty as u64 && (state == BOUND || g.states[at] == state) { return at; }
+        i += 1;
+    }
+    return 64;
+}
+
+// A small number that depends on the argument of the function.
+fn number(g: &mut Gen) uses io {
+    let c = roll(&mut g, 7);
+    let how = pick(&mut g, 4);
+    if how == 0 { print_uint(c); return; }
+    if how == 1 { print_str("k"); return; }
+    if how == 2 {
+        let ty = pick(&mut g, 4);
+        let at = find(&mut g, ty, 0, BOUND);
+        if at < 64 {
+            if ty == NUMBER { print_str("("); name(g.names[at]); print_str(" % 9)"); }
+            else { print_str("size"); print_uint(ty as u64); print_str("(&"); name(g.names[at]); print_str(")"); }
+            return;
+        }
+    }
+    print_str("((k + ");
+    print_uint(c);
+    print_str(") % 5)");
+}
+
+// A new value of a type, without an option.
+fn fresh(g: &mut Gen, ty: usize) uses io {
+    if ty == NUMBER { number(&mut g); return; }
+    if chance(&mut g, 40) && g.calls > 0 {
+        let f = pick(&mut g, 8);
+        if f < g.total && g.funcs[f] == (ty + PLAIN) as u64 {
+            g.calls -= 1;
+            print_str("f"); print_uint(f as u64); print_str("(");
+            number(&mut g);
+            print_str(")");
+            return;
+        }
+    }
+    print_str("new"); print_uint(ty as u64); print_str("(");
+    number(&mut g);
+    print_str(")");
+}
+
+// An option of a type.
+fn maybe(g: &mut Gen, ty: usize) uses io {
+    if g.calls > 0 {
+        let start = pick(&mut g, 8);
+        let mut i: usize = 0;
+        while i < 8
+            decreases 8 - i
+        {
+            let f = (start + i) % 8;
+            if f < g.total && g.funcs[f] == ty as u64 {
+                g.calls -= 1;
+                print_str("f"); print_uint(f as u64); print_str("(");
+                number(&mut g);
+                print_str(")");
+                return;
+            }
+            i += 1;
+        }
+    }
+    print_str("try"); print_uint(ty as u64); print_str("(");
+    number(&mut g);
+    print_str(")");
+}
+
+// The seed compares no two literals.
+fn condition(g: &mut Gen) uses io {
+    print_str("(k + "); print_uint(roll(&mut g, 7)); print_str(") % 5");
+    either(chance(&mut g, 50), b" < ", b" != ");
+    number(&mut g);
+}
+
+// Leave the function.
+fn leave(g: &mut Gen) uses io {
+    let ty = g.ret % PLAIN;
+    print_str("return ");
+    if g.ret < PLAIN && chance(&mut g, 25) { print_str("None;\n"); return; }
+    let state = if chance(&mut g, 50) { FIXED } else { WRITABLE };
+    let at = find(&mut g, ty, 0, state);
+    if at < 64 && chance(&mut g, 80) {
+        if g.ret < PLAIN { print_str("Some("); }
+        name(g.names[at]);
+        if g.ret < PLAIN { print_str(")"); }
+    } else if g.ret < PLAIN { maybe(&mut g, ty); } else { fresh(&mut g, ty); }
+    print_str(";\n");
+}
+
+fn show(ty: usize, n: u64) uses io {
+    print_str("print_uint(");
+    if ty == NUMBER { name(n); }
+    else { print_str("size"); print_uint(ty as u64); print_str("(&"); name(n); print_str(")"); }
+    print_str("); print_str(\" \");\n");
+}
+
+// The arms of a match on an option. Say whether anything goes on after it.
+fn arms(g: &mut Gen, ty: usize, depth: usize) -> bool uses io {
+    let kept = g.count;
+    print_str(" {\nSome(");
+    let named = chance(&mut g, 90);
+    let first = chance(&mut g, 50);
+    if named {
+        let n = enlist(&mut g, ty, BOUND);
+        name(n);
+        print_str(") => {\n");
+        if first { show(ty, n); }
+    } else { print_str("_) => {\n"); }
+    let some = block(&mut g, depth);
+    g.count = kept;
+    print_str("}\nNone => {\n");
+    let none = block(&mut g, depth);
+    print_str("}\n}\n");
+    return some || none;
+}
+
+fn repeat(g: &mut Gen, depth: usize) uses io {
+    let kept = g.count;
+    let rounds = roll(&mut g, 4);
+    if chance(&mut g, 60) {
+        let n = enlist(&mut g, NUMBER, BOUND);
+        print_str("for "); name(n); print_str(" in 0u64.."); print_uint(rounds); print_str(" {\n");
+    } else {
+        // The counter is not in scope for the rest of the generator.
+        g.named += 1;
+        let n = g.named;
+        print_str("let mut "); name(n); print_str(": u64 = 0;\nwhile "); name(n);
+        print_str(" < "); print_uint(rounds);
+        if chance(&mut g, 50) { print_str(" decreases "); print_uint(rounds); print_str(" - "); name(n); }
+        print_str(" {\n"); name(n); print_str(" += 1;\n");
+    }
+    g.loops += 1;
+    let _ = block(&mut g, depth);
+    g.loops -= 1;
+    g.count = kept;
+    print_str("}\n");
+}
+
+// Move two vectors of this block into a struct. Say whether there are two.
+fn assemble(g: &mut Gen, from: usize) -> bool uses io {
+    let state = if chance(&mut g, 50) { FIXED } else { WRITABLE };
+    let v = find(&mut g, VECTOR, from, state);
+    let b = find(&mut g, BYTES, from, WRITABLE);
+    if v == 64 || b == 64 { return false; }
+    let n = g.named + 1;
+    print_str("let mut "); name(n); print_str(" = Both { n: ");
+    g.kinds[v] = GONE;
+    g.kinds[b] = GONE;
+    number(&mut g);
+    print_str(", v: "); name(g.names[v]);
+    print_str(", b: "); name(g.names[b]); print_str(" };\n");
+    let _ = enlist(&mut g, STRUCT, WRITABLE);
+    show(STRUCT, n);
+    return true;
+}
+
+// One statement. Say whether the next one can be reached. `from` is the
+// first value of this block. Only a value of this block is moved away from
+// a path that goes on.
+fn statement(g: &mut Gen, from: usize, depth: usize) -> bool uses io {
+    let ty = pick(&mut g, 4);
+    let how = pick(&mut g, 16);
+    if how < 2 {
+        let writable = chance(&mut g, 60);
+        either(writable, b"let mut ", b"let ");
+        let n = g.named + 1;
+        name(n); print_str(": "); type_name(ty); print_str(" = ");
+        fresh(&mut g, ty);
+        print_str(";\n");
+        let _ = enlist(&mut g, ty, if writable { WRITABLE } else { FIXED });
+        return true;
+    }
+    if how < 5 && g.ret < PLAIN {
+        let writable = chance(&mut g, 50);
+        either(writable, b"let mut ", b"let ");
+        let n = g.named + 1;
+        name(n); print_str(" = ");
+        maybe(&mut g, ty);
+        print_str("?;\n");
+        let _ = enlist(&mut g, ty, if writable { WRITABLE } else { FIXED });
+        show(ty, n);
+        return true;
+    }
+    if how < 7 {
+        let kind = if chance(&mut g, 70) { STRUCT } else { NUMBER };
+        let at = find(&mut g, kind, 0, WRITABLE);
+        if at < 64 {
+            let n = g.names[at];
+            name(n);
+            if kind == STRUCT && chance(&mut g, 25) { print_str(".n = "); number(&mut g); }
+            else { print_str(" = "); fresh(&mut g, kind); }
+            print_str(";\n");
+            show(kind, n);
+            return true;
+        }
+    }
+    if how == 7 && assemble(&mut g, from) { return true; }
+    if how < 9 {
+        let kind = pick(&mut g, 3);
+        let at = find(&mut g, kind, 0, WRITABLE);
+        if at < 64 {
+            print_str("grow"); print_uint(kind as u64); print_str("(&mut "); name(g.names[at]); print_str(", ");
+            g.kinds[at] = GONE;
+            number(&mut g);
+            g.kinds[at] = kind as u64;
+            print_str(");\n");
+            show(kind, g.names[at]);
+            return true;
+        }
+    }
+    if depth == 0 { print_str("print_uint("); number(&mut g); print_str(");\n"); return true; }
+    if how < 12 {
+        // An option that owns storage has a name.
+        let kind = if chance(&mut g, 75) { STRUCT } else { NUMBER };
+        if kind == NUMBER && chance(&mut g, 50) {
+            print_str("match ");
+            maybe(&mut g, kind);
+            return arms(&mut g, kind, depth - 1);
+        }
+        g.named += 1;
+        let n = g.named;
+        print_str("let "); name(n); print_str(" = "); maybe(&mut g, kind); print_str(";\n");
+        if chance(&mut g, 10) { return true; }
+        print_str("match "); name(n);
+        return arms(&mut g, kind, depth - 1);
+    }
+    if how == 12 { repeat(&mut g, depth - 1); return true; }
+    print_str("if ");
+    condition(&mut g);
+    print_str(" {\n");
+    let yes = block(&mut g, depth - 1);
+    print_str("}");
+    if chance(&mut g, 50) { print_str("\n"); return true; }
+    print_str(" else {\n");
+    let no = block(&mut g, depth - 1);
+    print_str("}\n");
+    return yes || no;
+}
+
+fn block(g: &mut Gen, depth: usize) -> bool uses io {
+    let from = g.count;
+    let mut left = pick(&mut g, 4) + depth;
+    let mut open = true;
+    while left > 0 && open
+        decreases left
+    {
+        left -= 1;
+        open = statement(&mut g, from, depth);
+    }
+    if open && chance(&mut g, 25) {
+        open = false;
+        if g.loops > 0 && chance(&mut g, 60) { either(chance(&mut g, 50), b"break;\n", b"continue;\n"); }
+        else { leave(&mut g); }
+    }
+    g.count = from;
+    return open;
+}
+
+fn function(g: &mut Gen) uses io {
+    g.count = 0;
+    g.calls = 3;
+    g.ret = pick(&mut g, 4);
+    if chance(&mut g, 25) { g.ret = PLAIN + pick(&mut g, 3); }
+    print_str("fn f"); print_uint(g.total as u64); print_str("(k: u64) -> ");
+    let ty = g.ret % PLAIN;
+    if g.ret < PLAIN { print_str("Option<"); type_name(ty); print_str(">"); } else { type_name(ty); }
+    print_str(" uses io, alloc");
+    // A clause or a measure of the function is checked after every value is
+    // released. Few arguments break the clause.
+    let promise = pick(&mut g, 4);
+    if promise == 0 { print_str("\nensures k < 8"); }
+    if promise < 2 { print_str("\ndecreases k"); }
+    print_str(" {\n");
+    let mut left = pick(&mut g, 5) + 2;
+    let mut open = true;
+    while left > 0 && open
+        decreases left
+    {
+        left -= 1;
+        open = statement(&mut g, 0, 2);
+    }
+    if open { leave(&mut g); }
+    print_str("}\n");
+    g.funcs[g.total] = g.ret as u64;
+    g.total += 1;
+}
+
+fn main() uses io {
+    let mut seed: u64 = 0;
+    let mut left: usize = 20;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        match read_byte() {
+            Some(byte) => { if byte >= 48 && byte <= 57 { seed = seed *% 10 +% (byte - 48) as u64; } else { left = 0; } }
+            None => { left = 0; }
+        }
+    }
+    let mut g = Gen {
+        state: 88172645463325252u64 ^ (seed *% 11400714819323198485u64), names: [0u64; 64], kinds: [0u64; 64],
+        states: [0u64; 64], count: 0, named: 0, funcs: [0u64; 8], total: 0, ret: 0, calls: 0, loops: 0,
+    };
+    left = 8;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        let _ = roll(&mut g, 2);
+    }
+    print_str("struct Both { n: u64, v: Vec<u64>, b: Vec<u8> }\n");
+    print_str("fn size0(v: &[u64]) -> u64 { let mut s = v.len() as u64; for i in 0..v.len() { s = s * 3 + v[i] % 8; } return s % 1000; }\n");
+    print_str("fn size1(v: &[u8]) -> u64 { let mut s = v.len() as u64; for i in 0..v.len() { s = s * 3 + (v[i] % 8) as u64; } return s % 1000; }\n");
+    print_str("fn size2(s: &Both) -> u64 { return s.n % 100 + size0(&s.v) + 10 * size1(&s.b); }\n");
+    print_str("fn grow0(v: &mut Vec<u64>, x: u64) uses alloc { if v.len() < 6 && vec_try_reserve(&mut v, 1) { vec_push(&mut v, x); } }\n");
+    print_str("fn grow1(v: &mut Vec<u8>, x: u64) uses alloc { if v.len() < 6 && vec_try_reserve(&mut v, 1) { vec_push(&mut v, (x % 200) as u8); } }\n");
+    print_str("fn grow2(s: &mut Both, x: u64) uses alloc { s.n = s.n / 2 + x % 100; grow0(&mut s.v, x); grow1(&mut s.b, x); }\n");
+    print_str("fn new0(k: u64) -> Vec<u64> uses alloc { let mut v: Vec<u64> = vec_new(); if k % 4 > 0 { grow0(&mut v, k); } return v; }\n");
+    print_str("fn new1(k: u64) -> Vec<u8> uses alloc { let mut v: Vec<u8> = vec_new(); if k % 4 > 0 { grow1(&mut v, k); } return v; }\n");
+    print_str("fn new2(k: u64) -> Both uses alloc { let mut s = Both { n: k % 50, v: vec_new(), b: vec_new() }; if k % 5 > 1 { grow2(&mut s, k); } return s; }\n");
+    print_str("fn try0(k: u64) -> Option<Vec<u64>> uses alloc { let mut v = new0(k); if k % 3 == 0 { return None; } if !vec_try_reserve(&mut v, 2) { return None; } vec_push(&mut v, k); return Some(v); }\n");
+    print_str("fn try1(k: u64) -> Option<Vec<u8>> uses alloc { if k % 3 == 1 { return None; } let v = new1(k); return Some(v); }\n");
+    print_str("fn try2(k: u64) -> Option<Both> uses alloc { let mut s = new2(k); if k % 4 == 1 { return None; } let v = try0(k + 1)?; if v.len() > 2 { s.n += 1; } return Some(s); }\n");
+    print_str("fn try3(k: u64) -> Option<u64> { if k % 3 == 2 { return None; } return Some(k + 1); }\n");
+    left = pick(&mut g, 4) + 2;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        function(&mut g);
+    }
+    // Every option is opened by `?` in a function of its own.
+    let total = g.total;
+    let mut f: usize = 0;
+    while f < total
+        decreases total - f
+    {
+        let ty = g.funcs[f] as usize;
+        if ty < PLAIN {
+            print_str("fn g"); print_uint(f as u64);
+            print_str("(k: u64) -> Option<bool> uses io, alloc {\nlet o0 = f"); print_uint(f as u64); print_str("(k)?;\n");
+            show(ty, 0);
+            print_str("return Some(true);\n}\n");
+        }
+        f += 1;
+    }
+    print_str("fn main() uses io, alloc {\nfor k in 0u64..6 {\n");
+    f = 0;
+    while f < total
+        decreases total - f
+    {
+        let ty = g.funcs[f] as usize;
+        if ty < PLAIN { print_str("match g"); print_uint(f as u64); print_str("(k) { Some(_) => {} None => { print_str(\"none \"); } }\n"); }
+        else { print_str("let o"); print_uint(f as u64); print_str(" = f"); print_uint(f as u64); print_str("(k);\n"); show(ty - PLAIN, f as u64); }
+        f += 1;
+    }
+    print_str("println();\n}\n}\n");
+}

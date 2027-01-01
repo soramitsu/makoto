@@ -1,0 +1,250 @@
+// Private synthetic comparison. The example CSV contains only puzzle data.
+// No solver code, contest data, clocks, trained parameters or prior puzzles.
+// Every family gets the same target counts, bank sizes and cap profiles.
+const TOP: u64 = 1000000000000000000;
+
+// L'Ecuyer's two-component multiplicative generator. Return a zero-based
+// digit. All products fit in u64, including the pair assembled below.
+fn digit(state: &mut [u64]) -> u64 {
+    state[0] = state[0]*40014%2147483563;
+    state[1] = state[1]*40692%2147483399;
+    if state[0] > state[1] { return state[0]-state[1]-1; }
+    state[0]+2147483562-state[1]-1
+}
+
+fn draw(state: &mut [u64]) -> u64 {
+    for trial in 0usize..64 {
+        let hi = digit(&mut state);
+        let lo = digit(&mut state);
+        let v = hi*2147483562+lo;
+        // Reject the partial final interval before reducing to [0, 10^18).
+        if v < 4000000000000000000 { return v%TOP; }
+    }
+    assert false;
+    0
+}
+
+fn slot(k: usize) -> usize {
+    let order = [11usize,2,16,20,8,1, 13,4,22,9,15,18,
+                 12,7,21,3,10,19, 0,17,14,23,6,5];
+    order[k]
+}
+
+// Index 0 gives the family, 1 the variant, 2 the size profile, 3 the bank
+// profile and 4 the limit profile. None appear as labels in the output.
+fn plan(k: usize) -> [usize;5] {
+    let m = slot(k);
+    let f = m/4;
+    let r = m%4;
+    let s = (r+f)%4;
+    let bank = [0usize,1,2,3,0,1];
+    let limits = [1usize,3,2,0,3,0];
+    [f,r,s,(s+bank[f])%4,(s+limits[f])%4]
+}
+
+fn limit(top: u64, profile: usize) -> u64 {
+    if profile == 0 { return top; }
+    if profile == 1 {
+        let extra = 1+top/1000000;
+        if extra >= TOP-top { return TOP; }
+        return top+extra;
+    }
+    if profile == 2 { return top+(TOP-top)/4; }
+    TOP
+}
+
+fn insert(xs: &mut [u64], n: usize, value: u64) -> bool {
+    if n >= xs.len() || value == 0 || value > TOP { return false; }
+    let mut pos = n;
+    while pos > 0 && xs[pos-1] > value { pos -= 1; }
+    if pos > 0 && xs[pos-1] == value { return false; }
+    let mut i = n;
+    while i > pos { xs[i] = xs[i-1]; i -= 1; }
+    xs[pos] = value;
+    true
+}
+
+fn valid(bank: &[u64], goals: &[u64], cap: u64) -> bool {
+    if cap < 32 || cap > TOP || bank.len() == 0 || bank.len() > 48 ||
+       goals.len() < 32 || goals.len() > 120 { return false; }
+    for i in 0usize..bank.len() {
+        if bank[i] == 0 || bank[i] > cap { return false; }
+    }
+    for i in 0usize..goals.len() {
+        if goals[i] == 0 || goals[i] > cap || (i > 0 && goals[i] <= goals[i-1]) {
+            return false;
+        }
+    }
+    // Feasibility certificate by construction: one exact self-division and
+    // 31 increments build 1..32, then at most 11 base-32 multiply-add pairs
+    // per goal with one scratch register. Every prefix is bounded by its goal.
+    32 + 22*goals.len() <= 4096
+}
+
+fn factor(x: u64) -> u64 { 30000001+x%924000000 }
+
+fn value(f: usize, r: usize, n: usize, h: &[u64], x: u64, y: u64) -> u64 {
+    let j = n as u64;
+    let a = 57000000000000000+h[0]%110000000000000000;
+    let d = 31000000000001+h[1]%1700000000000000;
+    let e = 9500000000003+h[2]%900000000000000;
+    let random = x+1;
+    let product = factor(h[3+n%7])*factor(x);
+    if f == 0 {
+        // Independent controls at three scales, including two full-range rows.
+        if r == 0 { return 1+x%1000000; }
+        if r == 1 { return 1+x%1000000000000; }
+        return random;
+    }
+    if f == 1 {
+        // Single progression, phased strands, mixed slopes, gapped with noise.
+        if r == 0 { return a+j*d; }
+        if r == 1 { return a+(j/7)*d+h[3+n%7]%d; }
+        if r == 2 {
+            let step = [d,e,d+e];
+            return a+(j/3)*step[n%3]+h[7+n%3]%(e/23);
+        }
+        if n%2 == 0 { return random; }
+        return a+(j/2+j/10)*d;
+    }
+    if f == 2 {
+        // Exact products, a partial rectangular table, wide corrections,
+        // then local corrections combined with unrelated values.
+        if r == 0 { return product; }
+        if r == 1 { return factor(h[n%11])*factor(h[11+n/11]); }
+        if r == 2 { return product+y%10001-5000; }
+        if n%2 == 0 { return random; }
+        return product+y%135-67;
+    }
+    if f == 3 {
+        // Quadratic growth, uneven clusters, independent squares, mirror pairs.
+        if r == 0 { return a+j*d+j*j*(e/137); }
+        if r == 1 {
+            let s = (x%9) as usize;
+            return 10000000000000000+h[s]%850000000000000000+y%(70003+h[s+9]%330000000);
+        }
+        if r == 2 { return factor(x)*factor(x); }
+        let z = 1000000+h[n/2]%390000000000000000;
+        if n%2 == 0 { return z; }
+        return 900000000000000000-z;
+    }
+    if f == 4 {
+        // Common decimal endings, near binary powers, common high digits,
+        // then a mixture of short and long integers without fixed phases.
+        if r == 0 { return (1+x%99999999999)*10000000+h[0]%10000000; }
+        if r == 1 { return (1u64 << ((30+x%30) as u32))+y%4000001-2000000; }
+        if r == 2 { return (1+h[n%6]%9999999)*100000000000+x%100000000000; }
+        let scale = [100003u64,1000000007,1000000000039,TOP];
+        return 1+x%scale[(y%4) as usize];
+    }
+    // Interleave nearly equal counts of additive, multiplicative and
+    // independent targets. Shift which component receives the extra target.
+    let kind = (n+r)%3;
+    if kind == 0 { return random; }
+    if kind == 1 { return product+y%(1+30*(r as u64))-15*(r as u64); }
+    a+(j/3)*d+h[10+(n/3)%(1+r)]%e
+}
+
+fn generate(k: usize, bank: &mut [u64], goals: &mut [u64]) -> Option<[u64;3]> {
+    if k >= 24 { return None; }
+    let p = plan(k);
+    let sizes = [32usize,64,96,120];
+    let banks = [1usize,6,17,48];
+    let widths = [43u64,403,65003,900000001];
+    let m = sizes[p[2]];
+    let b = banks[p[3]];
+    if goals.len() < m || bank.len() < b { return None; }
+    // Independent initial states per row. Changing one row cannot shift
+    // the random stream in any other row.
+    let mut state = [83629073u64+52025687*(k as u64),1857115997u64-68384693*(k as u64)];
+    let mut h = [0u64;60];
+    for i in 0usize..h.len() { h[i] = draw(&mut state); }
+    let mut n = 0usize;
+    for attempt in 0usize..4096 {
+        let x = draw(&mut state);
+        let y = draw(&mut state);
+        if insert(&mut goals,n,value(p[0],p[1],n,&h,x,y)) { n += 1; }
+        if n == m { break; }
+    }
+    if n != m { return None; }
+    let cap = limit(goals[m-1],p[4]);
+    let width = if widths[p[3]] > cap { cap } else { widths[p[3]] };
+    for i in 0usize..b { bank[i] = 1+draw(&mut state)%width; }
+    if !valid(&bank[0..b],&goals[0..m],cap) { return None; }
+    Some([b as u64,m as u64,cap])
+}
+
+fn numbers(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..24 {
+        match generate(k,&mut bank,&mut goals) {
+            None => { return 1; },
+            Some(row) => {
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                numbers(&bank[0..row[0] as usize]); print_str(",");
+                numbers(&goals[0..row[1] as usize]); print_str(",");
+                print_uint(row[2]); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+#[test]
+fn generation_and_refusals() {
+    let mut state = [1u64,1];
+    assert digit(&mut state) == 2147482883;
+    assert limit(777,0) == 777 && limit(777,1) == 778;
+    assert limit(TOP-1,1) == TOP && limit(TOP,2) == TOP;
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;120];
+    assert insert(&mut goals,0,37) && insert(&mut goals,1,1);
+    assert goals[0] == 1 && goals[1] == 37;
+    assert !insert(&mut goals,2,37) && !insert(&mut goals,120,38);
+    assert !insert(&mut goals,2,0) && !insert(&mut goals,2,TOP+1);
+    assert generate(24,&mut bank,&mut goals) == None;
+    assert generate(0,&mut bank[0..0],&mut goals) == None;
+    assert generate(0,&mut bank,&mut goals[0..31]) == None;
+    let mut profiles = [0usize;96];
+    let mut total = [0usize;6];
+    for k in 0usize..24 {
+        let p = plan(k);
+        for i in 1usize..5 { profiles[16*p[0]+4*(i-1)+p[i]] += 1; }
+        match generate(k,&mut bank,&mut goals) {
+            None => { assert false; },
+            Some(row) => {
+                let b = row[0] as usize;
+                let m = row[1] as usize;
+                total[p[0]] += m;
+                assert valid(&bank[0..b],&goals[0..m],row[2]);
+                assert !valid(&bank[0..b],&goals[0..m],goals[m-1]-1);
+                if p[0] == 1 && p[1] == 0 {
+                    for i in 2usize..m { assert goals[i]-goals[i-1] == goals[1]-goals[0]; }
+                }
+                if p[0] == 3 && p[1] == 3 {
+                    for i in 0usize..m/2 { assert goals[i]+goals[m-i-1] == 900000000000000000; }
+                }
+                bank[0] = 0;
+                assert !valid(&bank[0..b],&goals[0..m],row[2]);
+                bank[0] = 1;
+                goals[1] = goals[0];
+                assert !valid(&bank[0..b],&goals[0..m],row[2]);
+            }
+        }
+    }
+    for i in 0usize..profiles.len() { assert profiles[i] == 1; }
+    for i in 0usize..6 { assert total[i] == 312; }
+}

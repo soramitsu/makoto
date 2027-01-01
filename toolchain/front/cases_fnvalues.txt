@@ -1,0 +1,666 @@
+# arms 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8 ensures result > 0;
+fn one(x: u8) -> u8 ensures result == 1 { 1 }
+fn ident(x: u8) -> u8 { x }
+fn main() -> u8 {
+    let a: Op = one;
+    let b: Op = ident;
+    let c: Op = ident;
+    b(17)
+}
+--
+core sha256:a45702d2b266e37f5232eb300ada51dc4f36ca403a81039166693fd2caada750
+# closures 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8;
+fn main() -> u8 {
+    let a: Op = move |x: u8| -> u8 requires x > 0 ensures result <= x { x - 1 };
+    let offset: u8 = 5;
+    let b: Op = move |x| x + offset;
+    let first: u8 = b(10);
+    let second: u8 = b(first);
+    a(second)
+}
+--
+core sha256:738b552e7299c3e395335098afaddc8439c4e001d8a2ded54b23e4e3adb2fb12
+# unnamed 0.2
+== src/main.mkt
+type Op = fn(u8, &[u8]) -> u8;
+fn count(n: u8, data: &[u8]) -> u8 { n }
+fn main() -> u8 {
+    let mkDispatchArg1: u8 = 3;
+    let f: Op = count;
+    f(mkDispatchArg1, b"ab")
+}
+--
+core sha256:d195d99874feb461416f854e492617e4e4b31a3f016d7176689bc8903e6f1a94
+# callbacks 0.2
+== src/main.mkt
+use std::task;
+fn step(n: u32) -> u32 uses thread { n }
+fn bump(m: &Mutex<u32>, amount: u32) -> u32 uses thread {
+    m.with_lock(|v: &mut u32| -> u32 { v = amount; amount })
+}
+fn peek(m: &Mutex<u32>) -> u32 uses thread {
+    let extra: u32 = 7;
+    let got: u32 = m.with_lock(|v: &mut u32| { v + 0 });
+    if got > 3 { return m.with_lock(|v: &mut u32| extra); }
+    m.with_lock(move |v: &mut u32| { v = extra; v })
+}
+fn start(n: u32) uses alloc, thread {
+    match task::spawn(move || step(n)) { Ok(h) => { task_detach(h); }, Err(_) => {}, }
+}
+fn main() {}
+--
+core sha256:b8995ecf36833d96585e24d4a43f8da82c22b1d26d534baf9bc378854c1a609c
+# cycle 0.2
+== src/main.mkt
+type Op = fn(n: u8) -> u8;
+fn f(n: u8) -> u8 { let h: Op = g; h(n) }
+fn g(n: u8) -> u8 { f(n) }
+fn main() { let x: u8 = f(1); }
+--
+{"code":"E0740","kind":"diagnostic","labels":[],"location":{"column":36,"end_column":40,"end_line":2,"file":"src/main.mkt","line":2},"message":"a call through a function value forms a recursive cycle","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# partial 0.2
+== src/main.mkt
+type Op = fn(n: u8) -> u8;
+partial fn spin(n: u8) -> u8 { n }
+fn main() { let h: Op = spin; let x: u8 = h(1); }
+--
+{"code":"E0738","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":29,"end_line":3,"file":"src/main.mkt","line":3},"message":"total function `main::{fn#2994e030ae434783}::call` calls partial function `main::spin`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# moved 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8;
+fn ident(x: u8) -> u8 { x }
+fn apply(f: Op, x: u8) -> u8 { f(x) }
+fn main() -> u8 {
+    let h: Op = ident;
+    let first: u8 = apply(h, 8);
+    h(first)
+}
+--
+{"code":"E0650","kind":"diagnostic","labels":[],"location":{"column":5,"end_column":13,"end_line":7,"file":"src/main.mkt","line":7},"message":"use of `h`, which was moved on some path to here and not assigned again","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# escaping 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let h: Op = |x| x; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":30,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0527","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":30,"end_line":2,"file":"src/main.mkt","line":2},"message":"a stored closure must own its captures; use `move`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# closure-type 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let h: Op = move |x: u32| -> u32 { x }; }
+--
+{"code":"E0500","kind":"diagnostic","labels":[],"location":{"column":14,"end_column":16,"end_line":1,"file":"src/main.mkt","line":1},"message":"mismatched types: expected `u32`, found `u8`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":51,"end_line":2,"file":"src/main.mkt","line":2},"message":"the signature or effects do not match the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# effects 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 uses io { x }
+fn main() { let h: Op = f; }
+--
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":26,"end_line":3,"file":"src/main.mkt","line":3},"message":"the signature or effects do not match the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0700","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":26,"end_line":3,"file":"src/main.mkt","line":3},"message":"`f` uses `io`, which this function does not declare (add `uses io`)","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# hidden-variant 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { let h: Op = f; let g: Op = Op::Target0; }
+--
+{"code":"E0338","kind":"diagnostic","labels":[],"location":{"column":44,"end_column":51,"end_line":3,"file":"src/main.mkt","line":3},"message":"a function type has no source-visible variants","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# arity 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let h: Op = move |x, y| x; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":38,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":38,"end_line":2,"file":"src/main.mkt","line":2},"message":"closure arity differs from the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# spawn-borrow 0.2
+== src/main.mkt
+fn main() uses alloc, thread { let n: u8 = 1; let t = std::task::spawn(|| -> u8 { n }); }
+--
+{"code":"E0703","kind":"diagnostic","labels":[],"location":{"column":55,"end_column":87,"end_line":1,"file":"src/main.mkt","line":1},"message":"a spawned callback must own its captures","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":72,"end_column":86,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# spawn-reference 0.2
+== src/main.mkt
+fn go(n: &u8) uses alloc, thread { let t = std::task::spawn(move || -> u8 { n }); }
+fn main() {}
+--
+{"code":"E0703","kind":"diagnostic","labels":[],"location":{"column":44,"end_column":81,"end_line":1,"file":"src/main.mkt","line":1},"message":"a spawned callback cannot capture a reference parameter","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":61,"end_column":80,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# unknown-type 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let n = 3u8; let h: Op = move |x| x + n; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":38,"end_column":52,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captured-loan 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn go(n: &u8) { let h: Op = move |x| x + n; }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":29,"end_column":43,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# public 0.2
+== src/main.mkt
+pub type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { let h: Op = f; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":15,"end_column":27,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# after-pattern 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { let (a, b) = (1u8, 2u8); let h: Op = f; let x: u8 = h(a); }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# in-block 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { if true { let h: Op = f; } }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captured-match 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let n: u8 = 3; let h: Op = move |x| match n { 0 => x, _ => n, }; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":40,"end_column":76,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# loans-and-effects 0.2
+== src/main.mkt
+type Fill = partial fn(first: &mut [u32; 4], Option<bool>) uses io;
+partial fn fill(v: &mut [u32; 4], b: Option<bool>) uses io { print_uint(v[0] as u64); }
+partial fn main() uses io {
+    let f: Fill = fill;
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    f(&mut a, None);
+}
+--
+core sha256:49ff19f3f0c9de42330528990514ec66539d2c3ae8f7a660c3a352faee12deb5
+# two-families 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8;
+type Test = fn(x: u8) -> bool;
+fn low(x: u8) -> bool { x < 9 }
+fn main() -> u8 {
+    let n: u8 = 4;
+    let limit: u8 = 7;
+    let f: Op = move |x| if x < n { limit } else { n };
+    let t: Test = low;
+    let g: Op = move |x| -> u8 { let n = x; let y: u8 = limit; if y > n { y } else { n } };
+    if t(n) { f(1) } else { g(2) }
+}
+--
+core sha256:59618f00ee386859de5f3b832edff2195d810e3fda8b9c92e0bd76f88bed5bd0
+# nested-callbacks 0.2
+== src/main.mkt
+fn twice(a: &Mutex<u32>, b: &Mutex<u32>) -> u32 uses thread {
+    let mut i: u32 = 0;
+    let mut last: u32 = 0;
+    while i < 2 decreases 2 - i {
+        let step: u32 = i;
+        last = 0;
+        a.with_lock(|v: &mut u32| { v = step; });
+        i += 1;
+    }
+    { let k: u32 = last; if k == 0 { b.with_lock(|v: &mut u32| k) } else { b.with_lock(|v: &mut u32| -> u32 { v = k; k }) } }
+}
+fn main() {}
+--
+core sha256:16ce8bf082f23e33194b9eb7ef08131ac83b732e042632e26da664b5b5368087
+# lock-effect 0.2
+== src/main.mkt
+fn shout(m: &Mutex<u32>) uses io, thread { m.with_lock(|v: &mut u32| { println(); }); }
+fn main() {}
+--
+{"code":"E0702","kind":"diagnostic","labels":[],"location":{"column":44,"end_column":85,"end_line":1,"file":"src/main.mkt","line":1},"message":"a lock callback may only allocate, but `println` uses `io`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# lock-captures-loan 0.2
+== src/main.mkt
+fn both(m: &Mutex<u32>, n: &u32) -> u32 uses thread { m.with_lock(|v: &mut u32| -> u32 { n }) }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":67,"end_column":93,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# lock-by-value 0.2
+== src/main.mkt
+fn both(m: &Mutex<u32>) uses thread { m.with_lock(|v: u32| { }); }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":51,"end_column":63,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# reserved-name 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() -> u8 { let mkDispatchArg0: u8 = 1; let mkDispatchArg2: u8 = 2; let h: Op = f; h(mkDispatchArg0) }
+--
+core sha256:81e3ed427c22490f696d4331193fbc6dd1d6b820ec7b5e1be54f2d2cddb24fc1
+# duplicate-alias 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+type Op = fn(u16) -> u16;
+fn f(x: u8) -> u8 { x }
+fn main() { let h: Op = f; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":25,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+struct P { a: u8, b: u8 }
+struct W { p: P, n: u8 }
+fn two(a: u8, b: u8) -> u8 { a ^ b }
+fn first(p: P) -> u8 { p.a }
+fn main() -> u8 {
+    let k: u8 = 3;
+    let m: u8 = 4;
+    let arr: [u8; 3] = [1, 2, 3];
+    let i: usize = 1;
+    let a: Op = move |x| two(x, k);
+    let b: Op = move |x| first(P { a: x, b: k });
+    let c: Op = move |x| if x < k && k < m { m } else if x == k { x } else { arr[i] };
+    let d: Op = move |x| { let y = x ^ k; let mut z = y; z = m; assert z == m; z };
+    let e: Op = move |x| { return k; };
+    let f: Op = move |x| arr[i] ^ [k, x][i];
+    let g: Op = move |x| if x <= k { x } else { m };
+    a(b(c(d(e(f(g(2)))))))
+}
+--
+core sha256:0e50c34583a68ade4f6e639bdf8e997530cae87913df153dc14f5a2348a2375c
+# captures-more 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+#[derive(Copy)]
+struct P { a: u8, b: u8 }
+fn main() -> u8 {
+    let k: u8 = 3;
+    let p = P { a: 1, b: 2 };
+    let q: P = P { a: 1, b: 2 };
+    let t: (u8, u8) = (1, 2);
+    let a: Op = move |x| q.b;
+    let b: Op = move |x| t.1;
+    let c: Op = move |x| (P { a: x, b: q.a }).b;
+    let d: Op = move |x| (x, k).1;
+    let e: Op = move |x| k as u8;
+    let f: Op = move |x| !k;
+    let g: Op = move |x| { two(x, k); x };
+    a(b(c(d(e(f(g(2)))))))
+}
+fn two(a: u8, b: u8) -> u8 { a ^ b }
+--
+core sha256:0dbe7c1dbf914cba53898d10b288e79a47e4b9c9f950295b76598422eddd8b27
+# captures-untyped 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+#[derive(Copy)]
+struct P { a: u8, b: u8 }
+fn main() -> u8 {
+    let p = P { a: 1, b: 2 };
+    let a: Op = move |x| p.a;
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":29,"end_line":6,"file":"src/main.mkt","line":6},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| if let Some(y) = o { y } else { k };
+    let b: Op = move |x| match o { Some(y) => y, None => k };
+    let c: Op = move |x| { while k < 2 { } k };
+    let d: Op = move |x| { ghost let y = 3; k };
+    a(b(c(d(2))))
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":61,"end_line":5,"file":"src/main.mkt","line":5},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":61,"end_line":6,"file":"src/main.mkt","line":6},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":47,"end_line":7,"file":"src/main.mkt","line":7},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":48,"end_line":8,"file":"src/main.mkt","line":8},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-if 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| if (match o { Some(y) => true, None => false }) { x } else { k };
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":90,"end_line":5,"file":"src/main.mkt","line":5},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-then 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| if x < 3 { match o { Some(y) => y, None => 3 } } else { k };
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":85,"end_line":5,"file":"src/main.mkt","line":5},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-let 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| { let z = match o { Some(y) => y, None => 3 }; k };
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":76,"end_line":5,"file":"src/main.mkt","line":5},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-assign 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| { let mut z = k; z = match o { Some(y) => y, None => 3 }; z };
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":87,"end_line":5,"file":"src/main.mkt","line":5},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-return 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| { return match o { Some(y) => y, None => 3 }; };
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":73,"end_line":5,"file":"src/main.mkt","line":5},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-clause 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let a: Op = move |x| -> u8 ensures forall |i in 0..3| i >= 0 { k };
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":71,"end_line":4,"file":"src/main.mkt","line":4},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-refused-struct 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+#[derive(Copy)]
+struct P { a: u8, b: u8 }
+fn main() -> u8 {
+    let k: u8 = 3;
+    let o: Option<u8> = Some(3);
+    let a: Op = move |x| (P { a: match o { Some(y) => y, None => 3 }, b: k }).b;
+    a(2)
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":80,"end_line":7,"file":"src/main.mkt","line":7},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# return-closure 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn pick(n: u8) -> Op { let k: u8 = 3; if n < 2 { return move |x| k; } move |x| x }
+fn other(n: u8) -> Op { return move |x| n; }
+fn main() -> u8 { let a = pick(1); let b = other(2); a(b(2)) }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":57,"end_column":67,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":71,"end_column":81,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":32,"end_column":42,"end_line":3,"file":"src/main.mkt","line":3},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callbacks-o1 0.2
+== src/main.mkt
+use std::task;
+fn work() -> u8 { 3 }
+fn main() -> u8 uses thread {
+    ghost let g = 3;
+    let k: u8 = 3;
+    let m: Mutex<u8> = mutex_new(2);
+    let (p, q) = (1u8, 2u8);
+    let a: u8 = m.with_lock(|v: &mut u8| k);
+    a
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":29,"end_column":43,"end_line":8,"file":"src/main.mkt","line":8},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callbacks-ghost 0.2
+== src/main.mkt
+use std::task;
+fn work() -> u8 { 3 }
+fn main() -> u8 uses alloc, thread {
+    ghost let g = 3;
+    let k: u8 = 3;
+    let m: Mutex<u8> = mutex_new(2);
+    let a: u8 = m.with_lock(|v: &mut u8| -> u8 ensures true { k });
+    let t = task::spawn(move || work());
+    let u = task::spawn(move || -> u8 ensures result == 3 { 3 });
+    a
+}
+--
+{"code":"E0665","kind":"diagnostic","labels":[{"location":{"column":9,"end_column":10,"end_line":9,"file":"src/main.mkt","line":9},"text":"the value is owned here"}],"location":{"column":5,"end_column":6,"end_line":10,"file":"src/main.mkt","line":10},"message":"a linear value must be consumed on this path","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0665","kind":"diagnostic","labels":[{"location":{"column":9,"end_column":10,"end_line":8,"file":"src/main.mkt","line":8},"text":"the value is owned here"}],"location":{"column":5,"end_column":6,"end_line":10,"file":"src/main.mkt","line":10},"message":"a linear value must be consumed on this path","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callbacks-forms 0.2
+== src/main.mkt
+use std::task;
+fn work(x: u8) -> u8 { 3 }
+fn go(m: &Mutex<u8>) -> u8 {
+    let k: u8 = 3;
+    return m.with_lock(|v: &mut u8| k);
+}
+fn b1(m: &Mutex<u8>) -> u8 { m.with_lock::<u8>(|v: &mut u8| 3) }
+fn b2(m: &Mutex<u8>) -> u8 { m.with_lock(|v: &mut u8| 3, 3) }
+fn b3(m: &Mutex<u8>) -> u8 { m.with_lock(work) }
+fn b4(m: &Mutex<u8>) -> u8 { m.with_lock(|v: &mut u8, w: u8| 3) }
+fn b5(m: &Mutex<u8>) -> u8 { m.with_lock(|v| 3) }
+fn b6(m: &Mutex<u8>) -> u8 { m.with_lock(|v: &u8| 3) }
+fn b8(m: &Mutex<u8>, o: Option<u8>) -> u8 { m.with_lock(|v: &mut u8| match o { Some(y) => y, None => 3 }) }
+fn b9(m: &Mutex<u8>) -> u8 { m.other(|v: &mut u8| 3) }
+fn main() {}
+--
+{"code":"E0204","kind":"diagnostic","labels":[],"location":{"column":43,"end_column":47,"end_line":7,"file":"src/main.mkt","line":7},"message":"not yet supported by this 0.2 front end: generics","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":48,"end_column":62,"end_line":7,"file":"src/main.mkt","line":7},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":42,"end_column":56,"end_line":8,"file":"src/main.mkt","line":8},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":42,"end_column":63,"end_line":10,"file":"src/main.mkt","line":10},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":42,"end_column":47,"end_line":11,"file":"src/main.mkt","line":11},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":42,"end_column":52,"end_line":12,"file":"src/main.mkt","line":12},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":57,"end_column":105,"end_line":13,"file":"src/main.mkt","line":13},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":38,"end_column":52,"end_line":14,"file":"src/main.mkt","line":14},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# spawn-forms 0.2
+== src/main.mkt
+use std::task;
+fn work() -> u8 { 3 }
+fn spawn(x: u8) -> u8 { x }
+fn a() { let t = task::spawn::<u8>(move || work()); }
+fn b() { let t = spawn(3); }
+fn c() { let t = task::spawn(move |x: u8| x); }
+fn d() { let t = task::spawn(work); }
+fn e(o: Option<u8>) uses thread { let t = task::spawn(move || match o { Some(y) => y, None => 3 }); }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":36,"end_column":50,"end_line":4,"file":"src/main.mkt","line":4},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":30,"end_column":44,"end_line":6,"file":"src/main.mkt","line":6},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":55,"end_column":98,"end_line":8,"file":"src/main.mkt","line":8},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# coerce-generic 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn id<T>(x: T) -> T { x }
+fn plain(x: u8) -> u8 { x }
+fn main() -> u8 { let a: Op = id; a(2) }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# coerce-forms 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn plain(x: u8) -> u8 { x }
+fn main() -> u8 { let k: u8 = 3; let a: Op = (plain); let b: Op = if k < 2 { plain } else { plain }; let c: Op = 3; ghost let a = 4; a(2) }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captures-base 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+#[derive(Copy)]
+struct P { a: u8, b: u8 }
+fn main() -> u8 { let q: P = P { a: 1, b: 2 }; let c: Op = move |x| (P { a: x, ..q }).b; c(2) }
+--
+{"code":"E0100","kind":"diagnostic","labels":[],"location":{"column":82,"end_column":83,"end_line":4,"file":"src/main.mkt","line":4},"message":"not yet supported by this 0.2 front end: functional struct update `..base`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callbacks-borrowed 0.2
+== src/main.mkt
+fn b7(m: &Mutex<u8>) -> u8 { let k: u8 = 3; m.with_lock(&k) }
+fn main() {}
+--
+{"code":"E0525","kind":"diagnostic","labels":[],"location":{"column":47,"end_column":56,"end_line":1,"file":"src/main.mkt","line":1},"message":"no method `with_lock` on a value of type `Mutex<u8>`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callbacks-pattern 0.2
+== src/main.mkt
+fn main() -> u8 {
+    let k: u8 = 3;
+    let m: Mutex<u8> = mutex_new(2);
+    let b: u8 = m.with_lock(|v: &mut u8| 4);
+    let (p, q) = (1u8, 2u8);
+    let a: u8 = m.with_lock(|v: &mut u8| 5);
+    a
+}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":29,"end_column":43,"end_line":6,"file":"src/main.mkt","line":6},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callbacks-loops 0.2
+== src/main.mkt
+fn main() -> u8 uses alloc, thread {
+    let m: Mutex<u8> = mutex_new(2);
+    let mut n: u8 = 0;
+    while n < 3 decreases 3 - n { let k: u8 = 3; let b: u8 = m.with_lock(|v: &mut u8| k); n = n + 1; }
+    if n < 4 { let b: u8 = m.with_lock(|v: &mut u8| 6); } else { let b: u8 = m.with_lock(|v: &mut u8| 7); }
+    n
+}
+--
+core sha256:869d5a67437288acde502ea16104d9eb6ba497fc57c6739a54ce7dbf201d2c31
+# nested-callbacks-o3 0.2
+== src/main.mkt
+use std::task;
+#[derive(Copy)]
+struct P { a: u8, b: u8 }
+fn work() -> u8 { 3 }
+fn go(m: &Mutex<u8>, n: u8) -> u8 {
+    let k: u8 = 3;
+    if n < 3 {
+        ghost let g = 3;
+        let k: u8 = 4;
+        let a: u8 = m.with_lock(|v: &mut u8| k);
+        { let b: u8 = m.with_lock(|v: &mut u8| -> u8 { k }); return m.with_lock(|v: &mut u8| k); }
+    } else {
+        let P { a, b } = P { a: 1, b: 2 };
+        let c: u8 = a;
+        return m.with_lock(|v: &mut u8| work());
+    }
+}
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":28,"end_column":47,"end_line":15,"file":"src/main.mkt","line":15},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# nested-callbacks-more 0.2
+== src/main.mkt
+fn work() -> u8 { 3 }
+fn go(m: &Mutex<u8>, n: u8) -> u8 uses thread {
+    let k: u8 = 3;
+    if n < 3 {
+        ghost let g = 3;
+        let k: u8 = 4;
+        let a: u8 = m.with_lock(|v: &mut u8| k);
+        let b: u8 = m.with_lock(|v: &mut u8| -> u8 { k });
+    } else {
+        let c: u8 = m.with_lock(|v: &mut u8| work());
+        return m.with_lock(|v: &mut u8| k);
+    }
+    k
+}
+fn main() {}
+--
+core sha256:0d251c1ca01f80a07f14b02d7cbba3f4badde9153587d70bd4a373908a640eb2
+# callback-effects 0.2
+== src/main.mkt
+fn loud(x: u8) -> u8 uses alloc { 3 }
+fn go(m: &Mutex<u8>) -> u8 uses alloc, thread {
+    let k: u8 = 3;
+    let a: u8 = m.with_lock(|v: &mut u8| -> u8 requires true uses alloc, thread { loud(k) });
+    let b: u8 = m.with_lock(|v: &mut u8| loud(k));
+    a
+}
+fn main() {}
+--
+{"code":"E0702","kind":"diagnostic","labels":[],"location":{"column":17,"end_column":93,"end_line":4,"file":"src/main.mkt","line":4},"message":"a lock callback must be total and may only allocate","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# callback-clauses 0.2
+== src/main.mkt
+fn loud(x: u8) -> u8 uses alloc { 3 }
+fn go(m: &Mutex<u8>) -> u8 uses alloc, thread {
+    let k: u8 = 3;
+    let b: u8 = m.with_lock(|v: &mut u8| -> u8 requires true ensures result == 3 { loud(k) });
+    b
+}
+fn main() {}
+--
+{"code":"E0700","kind":"diagnostic","labels":[],"location":{"column":84,"end_column":91,"end_line":4,"file":"src/main.mkt","line":4},"message":"`loud` uses `alloc`, which this function does not declare (add `uses alloc`)","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# closure-uses 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 {
+    let k: u8 = 3;
+    let n: usize = 1;
+    let a: [u8; 3] = [1, 2, 3];
+    let s: [u8; 3] = [1, 2, 3];
+    let f: Op = move |x| -> u8 ensures 0 <= result <= 255 && s[0] == s[0] { k };
+    let g: Op = move |x| { let mut z = k; assert z == k; z = x; z };
+    let h: Op = move |x| a[n];
+    let i: Op = move |x| { if x < k { return k; } x };
+    f(g(h(i(2))))
+}
+--
+core sha256:5698f48c653a39ab802ef21da2c1b779a29bccf9bc9e1ec8e6acc972ddbf3fdb
+# closure-uses-effects 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() -> u8 { let k: u8 = 3; let f: Op = move |x| -> u8 uses alloc { k }; f(2) }
+--
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":46,"end_column":77,"end_line":2,"file":"src/main.mkt","line":2},"message":"the signature or effects do not match the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0700","kind":"diagnostic","labels":[],"location":{"column":46,"end_column":77,"end_line":2,"file":"src/main.mkt","line":2},"message":"`main::{closure#0}` uses `alloc`, which this function does not declare (add `uses alloc`)","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# closure-methods 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+mod m;
+#[derive(Copy)]
+struct P { a: u8, b: u8 }
+impl P { fn sum(self, n: u8) -> u8 { self.a ^ n } }
+enum E { A, B }
+fn pick(e: E) -> u8 { match e { E::A => 1, E::B => 2 } }
+fn main() -> u8 {
+    let k: u8 = 3;
+    let p: P = P { a: 1, b: 2 };
+    let f: Op = move |x| p.sum(k);
+    let g: Op = move |x| pick(E::A);
+    let h: Op = move |x| m::C;
+    let i: Op = move |x| m::f(k);
+    let j: Op = move |x| { pick(E::B); k };
+    f(g(h(i(j(2)))))
+}
+== src/m.mkt
+pub const C: u8 = 3;
+pub fn f(x: u8) -> u8 { x }
+--
+core sha256:37bd7e4dac99e6077a432411615344aa07808cd5d7270063b5d552b7b35efd94
+# coerce-generic-owner 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn plain(x: u8) -> u8 { x }
+fn g<T>(t: T) -> T { let a: Op = plain; let b: Op = move |x| x; t }
+fn main() -> u8 { let a: Op = plain; a(g(2)) }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":53,"end_column":63,"end_line":3,"file":"src/main.mkt","line":3},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}

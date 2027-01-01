@@ -1,0 +1,89 @@
+// Size-ranked integer fits on identical six-sensor grids.
+mod real;
+mod basis;
+mod quantize;
+mod knots;
+mod cost;
+mod network;
+mod partition;
+mod nodes;
+mod greedy;
+mod bounded;
+mod ensemble;
+mod reference;
+mod size;
+mod sensors;
+mod trials;
+
+use trials::Score;
+
+fn name(request: usize) uses io {
+    match request {
+        0 => print_str("affine"),
+        1 => print_str("tree"),
+        2 => print_str("error-tree"),
+        3 => print_str("relu"),
+        4 => print_str("deep"),
+        5 => print_str("boosted"),
+        6 => print_str("previous-auto"),
+        7 => print_str("auto"),
+        _ => print_str("constant"),
+    }
+}
+
+fn field(v: u64) uses io {
+    print_str(",");
+    print_uint(v);
+}
+
+fn scores(s: Score) uses io {
+    field(s.exact);
+    field(s.peak);
+    field(s.total);
+}
+
+fn compare(task: usize) uses alloc, io {
+    let mut x = [0u8;24576];
+    let mut y = [0u8;4096];
+    let n = sensors::grid(task,&mut x,&mut y);
+    let offset = sensors::offset(task);
+    let budget = sensors::budget(task);
+    let mut models = trials::empty();
+    let mut rows = [trials::absent();22];
+    assert trials::compare(&x[0..6*n],&y[0..n],offset,budget,&mut models,&mut rows);
+    for request in 0usize..8 {
+        sensors::name(task);
+        field(budget as u64);
+        field(n as u64);
+        field((4096-n) as u64);
+        print_str(",");
+        name(request);
+        print_str(",");
+        let id = trials::winner(&rows,request);
+        if id == trials::COUNT {
+            print_str("no-fit,,,,,,,,,,");
+            println();
+            continue;
+        }
+        let t = rows[id];
+        let s = trials::score(&models,id,&x[0..6*n],&y[0..n]);
+        assert s.peak <= budget as u64 && s.exact == t.train.exact
+            && s.peak == t.train.peak && s.total == t.train.total;
+        name(trials::family(id));
+        field(t.trees);
+        field(t.depth);
+        field(t.bytes);
+        field(t.latency);
+        scores(s);
+        if n == 4096 { print_str(",,,"); }
+        else { scores(trials::score(&models,id,&x[6*n..24576],&y[n..4096])); }
+        println();
+    }
+}
+
+fn main() uses alloc, io {
+    print_str("case,budget,train_n,test_n,request,selected,trees,max_tree_depth,bytes,cost,");
+    print_str("train_exact,train_max,train_total,test_exact,test_max,test_total");
+    println();
+    for task in 0usize..10 { compare(task); }
+}

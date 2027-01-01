@@ -1,0 +1,133 @@
+// Argon2id reference addresses from the original integer formula. A line of
+// three numbers is a count, a random word and the rank. A line of eight
+// holds the lanes, segment, pass, slice, lane, index, random word and address.
+mod reference;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+const LIMIT: u64 = 4294967295;
+const WORDS: [u64; 7] = [0, 1, 65535, 65536, 2147483648, 4294967294, 4294967295];
+
+// The rank as published, before the change to complementary high words. The
+// product of two 32-bit numbers fits in 64 bits.
+fn relative(available: u64, low: u64) -> u64 {
+    let squared = low * low / 4294967296;
+    available - 1 - available * squared / 4294967296
+}
+
+struct Place {
+    lanes: u64,
+    segment: u64,
+    pass: u64,
+    part: u64,
+    lane: u64,
+    index: u64,
+}
+
+// Only the first slice of the first pass is restricted to its own lane.
+fn address(p: &Place, high: u64, low: u64) -> Option<u64> {
+    let start = p.pass == 0 && p.part == 0;
+    let target = if start { p.lane } else { high % p.lanes };
+    let length = 4 * p.segment;
+    let mut eligible = 3 * p.segment;
+    if p.pass == 0 { eligible = p.part * p.segment; }
+    if target == p.lane { eligible = eligible + p.index; }
+    if target == p.lane || p.index == 0 {
+        if eligible == 0 { return None; }
+        eligible = eligible - 1;
+    }
+    if eligible < 1 || eligible >= length { return None; }
+    let rank = relative(eligible, low);
+    if rank >= eligible { return None; }
+    let mut origin: u64 = 0;
+    if p.pass != 0 { origin = (p.part + 1) * p.segment; }
+    Some(length * target + (origin + rank) % length)
+}
+
+fn cell(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out, n);
+    put(&mut out, b" ");
+}
+
+fn last(out: &mut Writer, n: u64) -> bool uses io, alloc {
+    number(&mut out, n);
+    put(&mut out, b"\n");
+    reference::flush(&mut out)
+}
+
+fn places(out: &mut Writer, p: &Place) -> bool uses io, alloc {
+    // The distinct high words among 0, the lane and the limit, in order.
+    let highs: [u64; 3] = [0, p.lane, LIMIT];
+    for i in 0usize..3 {
+        if i != 1 || p.lane != 0 {
+            for j in 0usize..7 {
+                let found = address(&p, highs[i], WORDS[j]);
+                let expected = match found { Some(n) => n, None => { return false; } };
+                cell(&mut out, p.lanes);
+                cell(&mut out, p.segment);
+                cell(&mut out, p.pass);
+                cell(&mut out, p.part);
+                cell(&mut out, p.lane);
+                cell(&mut out, p.index);
+                cell(&mut out, highs[i] * 4294967296 + WORDS[j]);
+                if !last(&mut out, expected) { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn segment(out: &mut Writer, lanes: u64, size: u64) -> bool uses io, alloc {
+    for pass in 0u64..2 {
+        for part in 0u64..4 {
+            let first: u64 = if pass == 0 && part == 0 { 2 } else { 0 };
+            if first < size {
+                let middle = if size / 2 > first { size / 2 } else { first };
+                let indices: [u64; 3] = [first, middle, size - 1];
+                for i in 0usize..3 {
+                    // Skip a repeated index. The three are in order.
+                    if i == 0 || indices[i] != indices[i - 1] {
+                        for lane in 0usize..2 {
+                            if lane == 0 || lanes > 1 {
+                                let at: u64 = if lane == 0 { 0 } else { lanes - 1 };
+                                let p = Place { lanes: lanes, segment: size, pass: pass, part: part, lane: at, index: indices[i] };
+                                if !places(&mut out, &p) { return false; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut out = writer();
+    let mut ok = true;
+    let counts: [u64; 9] = [1, 2, 3, 127, 128, 129, 2147483648, 4294967294, 4294967295];
+    for i in 0usize..9 {
+        for j in 0usize..7 {
+            cell(&mut out, counts[i]);
+            cell(&mut out, WORDS[j]);
+            ok = last(&mut out, relative(counts[i], WORDS[j])) && ok;
+        }
+    }
+    let lanes: [u64; 5] = [1, 2, 3, 17, 16777215];
+    let sizes: [u64; 5] = [2, 3, 127, 128, 129];
+    for i in 0usize..5 {
+        let maximum = LIMIT / (4 * lanes[i]);
+        let mut listed = false;
+        for j in 0usize..5 {
+            if sizes[j] <= maximum {
+                if sizes[j] == maximum { listed = true; }
+                ok = ok && segment(&mut out, lanes[i], sizes[j]);
+            }
+        }
+        // Sizes above the maximum are skipped, so it sorts last here.
+        if !listed { ok = ok && segment(&mut out, lanes[i], maximum); }
+    }
+    if ok { 0 } else { 1 }
+}

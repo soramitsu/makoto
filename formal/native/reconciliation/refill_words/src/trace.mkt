@@ -1,5 +1,7 @@
 use inputs::execution_edits;
-use std::sha256_ranges::digest;
+use std::sha256::stream;
+use std::sha256::update;
+use std::sha256::finalize;
 use std::bytes::equal;
 use std::bytes::concat;
 use std::byte_writer::Writer;
@@ -128,12 +130,12 @@ fn read_case(data: &[u8], seed: u64, rows: usize) -> Option<Vec<u8>> uses alloc,
     number(&mut out,50*rows as u64);
     put(&mut out,b",\"chunks\":[");
     let mut last = 0u64;
-    let mut hashes = [[0u8;64];11];
+    let mut hashes = [0u8;704];
     let offsets = [0usize,8,168,328,329,337,345,353,361,369,377,378];
     let chunks = (rows+WIDTH-1)/WIDTH;
     if chunks > 16 { return None; }
     for field in 0usize..11usize {
-        let mut spans = [[0usize;2];16];
+        let mut hash = stream();
         for i in 0usize..chunks {
             let lo = WIDTH*i;
             if lo >= rows { return None; }
@@ -145,27 +147,32 @@ fn read_case(data: &[u8], seed: u64, rows: usize) -> Option<Vec<u8>> uses alloc,
             let a = offsets[field];
             let b = offsets[field+1];
             if a > 378 || b > 378 { return None; }
-            spans[i] = [start+a*n,start+b*n];
+            let first = start+a*n;
+            let last_byte = start+b*n;
+            if first > last_byte || last_byte > data.len() { return None; }
+            let ok = update(&mut hash,&data[first..last_byte]);
+            if !ok { return None; }
             if field == 0 {
                 last = load64(&data,start+8*n-8);
                 chunk(&mut out,lo,hi,&data[start+328*n..start+378*n]);
             }
         }
-        hashes[field] = digest(&data,&spans[0..chunks])?;
+        let sum = finalize(&hash)?;
+        for j in 0usize..64 { hashes[64*field+j] = sum[j]; }
     }
-    if equal(&hashes[1],&hashes[2]) { eprint_bytes(b"identical stale scratch\n"); return None; }
+    if equal(&hashes[64..128],&hashes[128..192]) { eprint_bytes(b"identical stale scratch\n"); return None; }
     put(&mut out,b"],\"states_sha256\":\"");
-    put(&mut out,&hashes[0]);
+    put(&mut out,&hashes[0..64]);
     put(&mut out,b"\",\"final_state\":");
     number(&mut out,last);
     put(&mut out,b",\"receipts_sha256\":[\"");
-    put(&mut out,&hashes[1]);
+    put(&mut out,&hashes[64..128]);
     put(&mut out,b"\",\"");
-    put(&mut out,&hashes[2]);
+    put(&mut out,&hashes[128..192]);
     put(&mut out,b"\"],\"column_sha256\":{");
     for i in 0usize..8usize {
         column(&mut out,i);
-        put(&mut out,&hashes[i+3]);
+        put(&mut out,&hashes[(i+3)*64..(i+4)*64]);
         put(&mut out,b"\"");
     }
     put(&mut out,b"}}");
@@ -206,7 +213,7 @@ pub fn decode(data: &[u8], sample: bool) -> Option<Vec<u8>> {
     let edits = execution_edits(b"",false)?;
     put(&mut out,&edits);
     put(&mut out,b",\"input_sha256\":\"3a75f45f04fb114feade641f7daeceed84072340ea32319eb2bdd264a6eba5a2\"");
-    put(&mut out,b",\"interpreter_sha256\":\"aea58c625de1fc034457b656ed7d6a1573c4ac806358f1abf7dec475969688a3\"}");
+    put(&mut out,b",\"interpreter_sha256\":\"760c4400253cad3991040aeac3842d34d6798790364a73b3dbe821135649e01d\"}");
     let doc = finish(out)?;
     let sorted = sorted_ascii(&doc)?;
     let text = indented(&sorted,2)?;
@@ -220,9 +227,9 @@ pub fn push_columns(data: &[u8], rows: usize) -> Option<Vec<u8>> {
     let offsets = [0usize,1,9,17,25,33,41,49,50];
     let mut out = writer();
     put(&mut out,b"{\"chunks\":[");
-    let mut hashes = [[0u8;64];8];
+    let mut hashes = [0u8;512];
     for field in 0usize..8usize {
-        let mut spans = [[0usize;2];16];
+        let mut hash = stream();
         for i in 0usize..chunks {
             let lo = i*WIDTH;
             let mut hi = lo + WIDTH;
@@ -232,17 +239,22 @@ pub fn push_columns(data: &[u8], rows: usize) -> Option<Vec<u8>> {
             let a = offsets[field];
             let b = offsets[field+1];
             if a > 50 || b > 50 { return None; }
-            spans[i] = [50*lo+a*n,50*lo+b*n];
+            let first = 50*lo+a*n;
+            let last_byte = 50*lo+b*n;
+            if first > last_byte || last_byte > data.len() { return None; }
+            let ok = update(&mut hash,&data[first..last_byte]);
+            if !ok { return None; }
             if field == 0 {
                 chunk(&mut out,lo,hi,&data[50*lo..50*hi]);
             }
         }
-        hashes[field] = digest(&data,&spans[0..chunks])?;
+        let sum = finalize(&hash)?;
+        for j in 0usize..64 { hashes[64*field+j] = sum[j]; }
     }
     put(&mut out,b"],\"column_sha256\":{");
     for i in 0usize..8usize {
         column(&mut out,i);
-        put(&mut out,&hashes[i]);
+        put(&mut out,&hashes[i*64..(i+1)*64]);
         put(&mut out,b"\"");
     }
     put(&mut out,b"}}");

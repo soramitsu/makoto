@@ -1,0 +1,178 @@
+// Input rows are signed payloads followed by one or two postorder links.
+// Each child contributes independently, even if it emits no rows.
+fn binary(model: &mut [u64]) -> bool {
+    model[0] = 1; model[1] = (-7i64) as% u64; model[2] = 0; model[3] = 3;
+    encoder::tree(0,2,2,2,&mut model[4..148])
+}
+
+fn unary(model: &mut [u64]) -> bool {
+    model[0] = 0; model[1] = 1; model[2] = 0; model[3] = 4;
+    if !encoder::tree(0,1,1,4,&mut model[4..148]) { return false; }
+    // Only h0 reaches the readout. The other three channels evolve
+    // along the chain but must disappear from the optimized function.
+    model[4+16] = 254;
+    model[4+32] = 257;
+    model[4+48] = 256;
+    model[4+99] = 270;
+    model[4+143] = 1;
+    true
+}
+
+fn emit(label: &[u8], model: &[u64], array: bool, fallible: bool, optimize: bool)
+        -> Option<()> uses alloc, io {
+    let body = node_rows::write(&label,&model,array,fallible,optimize)?;
+    print_bytes(&body);
+    Some(())
+}
+
+// Check both emitted implementations against the independent forest
+// predictor in a separate compilation, with no model data in the replay.
+fn replay(label: &[u8], model: &[u64], nodes: &[u64], expected: &[u8]) -> Option<()> uses alloc, io {
+    let bytes = tree::predict(&nodes,&model)?;
+    if !std::bytes::equal(&bytes,&expected) { return None; }
+    let mut reference = std::bytes::copy(&label)?;
+    if !std::bytes::append(&mut reference,b"_reference") { return None; }
+    emit(&reference,&model,false,false,false)?;
+    emit(&label,&model,false,false,true)?;
+    print_str("#[test]\nfn replay_");
+    print_bytes(&label);
+    print_str("() uses alloc {\nlet nodes = [");
+    for i in 0usize..nodes.len() {
+        if i != 0 { print_str(","); }
+        print_uint(nodes[i]);
+        if i == 0 { print_str("u64"); }
+    }
+    print_str("];\nlet a = ");
+    print_bytes(&reference);
+    print_str("(&nodes);\nlet b = ");
+    print_bytes(&label);
+    print_str("(&nodes);\nassert a.len() == ");
+    print_uint(bytes.len() as u64);
+    print_str(" && b.len() == a.len();\n");
+    if bytes.len() > 0 {
+        print_str("let expected = [");
+        for i in 0usize..bytes.len() {
+            if i != 0 { print_str(","); }
+            print_uint(bytes[i] as u64);
+            if i == 0 { print_str("u8"); }
+        }
+        print_str("];\nfor i in 0usize..expected.len() { assert a[i] == expected[i] && b[i] == expected[i]; }\n");
+    }
+    print_str("}\n");
+    Some(())
+}
+
+fn learned() -> Option<()> uses alloc, io {
+    let nil = u64::MAX;
+    let inputs = [4u64,nil,nil, 5,nil,nil, 3,nil,nil, 7,2,nil, 10,nil,nil, 6,nil,4];
+    let roots = [0usize,1,3,5];
+    let lengths = [0usize,1,1,2];
+    let labels = [5u8,10,10,16];
+    let model = tree::fit(&inputs,1,2,&roots,&labels,&lengths,1,1)?;
+    if model[0] != 0 || model[1] != 5 || model[2] != 0 || model[3] != 1 { return None; }
+    let held = [4u64,nil,nil, 9,nil,nil, 6,0,1];
+    let expected = [9u8,19];
+    replay(b"learned_nodes",&model,&held,&expected)
+}
+
+fn repeated() -> Option<()> uses alloc, io {
+    let mut model = [255u64;148];
+    if !binary(&mut model) { return None; }
+    let nil = u64::MAX;
+    let nodes = [200u64,(-8i64) as% u64,nil,nil, 150,70,nil,nil, (-100i64) as% u64,(-7i64) as% u64,0,1];
+    // Add the negative payload before clipping the sum of both children.
+    // A third head reads h0 - h1 - 90 after the transition has clipped.
+    model[2] = 1; model[3] = 2; model[147] = 3;
+    model[4+110] = 256; model[4+111] = 254; model[4+114] = 165;
+    let mixed = [200u8,0,110, 150,70,0,150,70,0, 250,63,97,250,63,97];
+    replay(b"mixed_nodes",&model,&nodes,&mixed)?;
+    let twice = [200u8,0,200,0, 150,70,150,70, 250,63,250,63];
+    model[2] = 2; model[3] = 2; model[147] = 2;
+    replay(b"twice_each",&model,&nodes,&twice)?;
+    model[2] = 0; model[1] = i64::MIN as% u64;
+    replay(b"lowest_threshold",&model,&nodes,&twice)?;
+    model[1] = i64::MAX as u64;
+    replay(b"highest_threshold",&model,&nodes,&twice[0..0])?;
+    emit(b"silent_tree",&model,false,true,true)?;
+
+    // Keep only the lower branch. Weight the right child twice so a
+    // left/right swap is visible at the parent even for silent leaves.
+    model[1] = 1; model[2] = 1; model[3] = 0;
+    model[4+80] = 257;
+    let pair = [2u64,1,nil,nil, 3,2,nil,nil, 1,0,0,1];
+    let expected = [9u8,3];
+    replay(b"below_only",&model,&pair,&expected)
+}
+
+pub fn run() -> Option<()> uses alloc, io {
+    let mut model = [255u64;148];
+    if !binary(&mut model) { return None; }
+    emit(b"node_full",&model,false,true,false)?;
+    emit(b"node_fast",&model,false,true,true)?;
+    emit(b"node_fixed",&model[4..148],false,false,true)?;
+    if !unary(&mut model) { return None; }
+    emit(b"chain_full",&model,false,true,false)?;
+    emit(b"chain_fast",&model,false,true,true)?;
+    learned()?;
+    repeated()
+}
+
+pub fn arrays() -> Option<()> uses alloc, io {
+    let mut model = [255u64;148];
+    if !binary(&mut model) { return None; }
+    for i in 0usize..8 {
+        model[147] = (i+1) as u64;
+        model[4+100+5*i+i%2] = 256;
+        model[4+104+5*i] = 255+(i as u64);
+        let mut label = std::bytes::copy(b"tree_array")?;
+        if !std::bytes::append_decimal(&mut label,model[147]) { return None; }
+        emit(&label,&model,true,i == 7,true)?;
+    }
+    Some(())
+}
+
+fn refused(label: &[u8], model: &[u64]) -> bool uses alloc {
+    let body = node_rows::write(&label,&model,false,true,true);
+    match body { Some(_) => false, None => true, }
+}
+
+#[test]
+fn validate_gate_network_and_item_before_emitting() uses alloc {
+    let mut m = [255u64;148];
+    assert binary(&mut m);
+    assert !refused(b"rows",&m) && !refused(b"rows",&m[4..148]);
+    assert refused(b"",&m) && refused(b"bad();",&m) && refused(b"vec_push",&m);
+    assert refused(b"rows",&m[0..0]) && refused(b"rows",&m[0..147]) && refused(b"rows",&m[5..148]);
+    let fields = [0usize,2,3,4,4+64,4+80,4+96,4+106,144,145,146,147];
+    let bad = [2u64,5,u64::MAX,252,258,252,511,258,17,0,5,9];
+    for i in 0usize..bad.len() {
+        let at = fields[i];
+        let saved = m[at];
+        m[at] = bad[i];
+        assert refused(b"rows",&m);
+        m[at] = saved;
+    }
+    // Neither a constant zero count nor dead channels excuse bad weights.
+    assert unary(&mut m);
+    m[2] = 0; m[3] = 0;
+    assert !refused(b"rows",&m);
+    m[4+48] = 258;
+    assert refused(b"rows",&m);
+}
+
+fn pruned() -> Option<()> uses alloc {
+    let mut model = [255u64;148];
+    if !unary(&mut model) { return None; }
+    let full = node_rows::write(b"all_states",&model,false,true,false)?;
+    let fast = node_rows::write(b"only_live",&model,false,true,true)?;
+    assert std::bytes::occurrences(&full,b"let h3 = ") > 0;
+    assert std::bytes::occurrences(&fast,b"let h3 = ") == 0;
+    assert std::bytes::occurrences(&fast,b"let h0 = ") > 0;
+    assert std::bytes::occurrences(&fast,b"pending") == 0;
+    Some(())
+}
+
+#[test]
+fn unary_rows_keep_only_the_live_channel() uses alloc {
+    assert pruned() == Some(());
+}

@@ -1,0 +1,159 @@
+// A specification can stop inside a recursive model, a logical operand
+// or a quantifier. Save the state of the evaluator, never the remaining
+// budget. Only a language-level domain error can become speculative.
+use emit::temp;
+use lex::at;
+use lex::next;
+
+pub fn runtime() uses io {
+    print_str("#include <setjmp.h>\n");
+    print_str("static unsigned learn_guess,learn_first,learn_uncertain;\n");
+    print_str("typedef struct learn_measure {struct learn_measure *outer; m_usize *depth; m_z *previous,saved;} learn_measure;\n");
+    print_str("static learn_measure *learn_chain;\n");
+    print_str("static void learn_unwind(void){\n");
+    print_str("  learn_measure *m=learn_chain;if(!m||!*m->depth)exit(106);\n");
+    print_str("  --*m->depth;*m->previous=m->saved;learn_chain=m->outer;\n}\n");
+    print_str("typedef struct learn_point {\n");
+    print_str("  sigjmp_buf resume;struct learn_point *outer;zstore *base;learn_measure *chain;\n");
+    print_str("  unsigned depth,guess;\n  struct learn_point *first;\n} learn_point;\n");
+    print_str("static learn_point *learn_top,*learn_prior;\n");
+    print_str("static void learn_save(learn_point *p){\n");
+    print_str("  p->outer=learn_top;p->base=zhead;p->chain=learn_chain;p->depth=learn_spec_depth;\n");
+    print_str("  p->guess=learn_guess;p->first=learn_prior;learn_top=p;\n}\n");
+    // A domain error outside speculation and an exhausted step budget
+    // cannot be resolved by another operand or another iteration.
+    print_str("enum {LEARN_UNKNOWN=1,LEARN_DOMAIN,LEARN_EXHAUSTED};\n");
+    print_str("static unsigned learn_reason;\n");
+    print_str("static _Noreturn void learn_stop(unsigned reason){\n");
+    print_str("  learn_point *p=learn_top;\n");
+    print_str("  if(!learn_spec||!p||learn_measuring)exit(reason==LEARN_DOMAIN?103:109);\n");
+    print_str("  if(reason==LEARN_DOMAIN&&learn_guess)reason=LEARN_UNKNOWN;\n");
+    print_str("  if(reason==LEARN_DOMAIN&&learn_prior){p=learn_prior;reason=LEARN_UNKNOWN;}\n");
+    print_str("  if(reason!=LEARN_UNKNOWN)while(p->outer)p=p->outer;\n");
+    print_str("  while(learn_chain!=p->chain)learn_unwind();\n");
+    print_str("  zrestore(p->base);learn_spec_depth=p->depth;learn_guess=p->guess;\n");
+    print_str("  learn_prior=p->first;learn_top=p->outer;learn_reason=reason;\n");
+    print_str("  siglongjmp(p->resume,1);\n}\n");
+    print_str("static void learn_fault(void){learn_stop(LEARN_DOMAIN);}\n");
+    print_str("static void learn_unknown(void){learn_stop(LEARN_UNKNOWN);}\n");
+    print_str("static void learn_defer(void){\n");
+    print_str("  if(learn_reason==LEARN_DOMAIN)learn_domain=1;\n");
+    print_str("  else if(!learn_entry)learn_uncertain=1;\n");
+    print_str("  else if(!learn_first)learn_first=learn_entry;\n}\n");
+    print_str("static void learn_entry_result(void){\n");
+    print_str("  if(learn_first){fprintf(stderr,\"%u\\n\",learn_first);exit(108);}\n}\n");
+}
+
+// Use setjmp only as an if condition. On an exceptional path learn_stop
+// already unlinked the checkpoint. Do not read any discarded temporaries.
+pub fn save() uses io {
+    print_str("{learn_point learn_point_here;learn_save(&learn_point_here);\n");
+    print_str("if(!sigsetjmp(learn_point_here.resume,0)){\n");
+}
+
+pub fn caught() uses io {
+    print_str("learn_top=learn_point_here.outer;\n}else{\n");
+}
+
+pub fn end_clause() uses io {
+    caught();
+    print_str("learn_defer();\n}}\nlearn_spec_end();\n");
+}
+
+// Comparisons of bare variables and constants need no local checkpoint.
+// Keep calls, casts, indexing and arithmetic on the general path. Step
+// exhaustion always goes to the clause, even in a simple comparison.
+pub fn simple(s: &[u8], first: usize, limit: usize) -> bool {
+    let mut p = first;
+    while p < limit {
+        if at(&s,p,b"as") || at(&s,p,b"as%") { return false; }
+        if !lex::ident(&s,p) && !(s[p] >= 48 && s[p] <= 57)
+            && !at(&s,p,b"==") && !at(&s,p,b"!=") && !at(&s,p,b"<") && !at(&s,p,b"<=")
+            && !at(&s,p,b">") && !at(&s,p,b">=") && !at(&s,p,b"..")
+            && !at(&s,p,b"|") && !at(&s,p,b",") { return false; }
+        p = next(&s,p);
+    }
+    true
+}
+
+// Ordinary binary operators visit both operands. If the left is
+// unknown, still charge the right, keeping the first error. Jump past
+// the remaining left-hand temporaries and never read them on that path.
+pub fn eager(first: usize, limit: usize) uses io {
+    print_str("learn_point mark_early_");
+    temp(first,limit);
+    print_str(";\nm_bool missing_");
+    temp(first,limit);
+    print_str(";\nlearn_save(&mark_early_");
+    temp(first,limit);
+    print_str(");\nif(sigsetjmp(mark_early_");
+    temp(first,limit);
+    print_str(".resume,0)){\nif(!learn_prior)learn_prior=learn_top;\nmissing_");
+    temp(first,limit);
+    print_str("=1;goto rhs_");
+    temp(first,limit);
+    print_str(";\n}\n");
+}
+
+pub fn second(first: usize, limit: usize) uses io {
+    print_str("learn_top=mark_early_");
+    temp(first,limit);
+    print_str(".outer;\nmissing_");
+    temp(first,limit);
+    print_str("=0;\nrhs_");
+    temp(first,limit);
+    print_str(":;\n");
+}
+
+pub fn require_left(first: usize, limit: usize) uses io {
+    print_str("if(missing_");
+    temp(first,limit);
+    print_str(")learn_unknown();\n");
+}
+
+// Give a short-circuit operand a local recovery point. If it stops,
+// try the other operand under an undecided guard. Negate the left
+// operand of implication only when it returned a value.
+pub fn left(first: usize, limit: usize) uses io {
+    emit::define(2,first,limit);
+    print_str("0;\n{m_bool learn_missing=0;\n");
+    save();
+}
+
+pub fn right(first: usize, op: usize, limit: usize, rank: usize) uses io {
+    temp(first,limit);
+    print_str("=");
+    if rank == 3 { print_str("!"); }
+    temp(first,op);
+    print_str(";\n");
+    caught();
+    print_str("learn_missing=1;\n}}\nif(learn_missing||");
+    if rank != 5 { print_str("!"); }
+    temp(first,limit);
+    print_str("){\nlearn_guess+=learn_missing;\n");
+}
+
+pub fn logical(first: usize, rhs: usize, limit: usize, rank: usize) uses io {
+    print_str("learn_guess-=learn_missing;\nif(learn_missing&&");
+    if rank != 5 { print_str("!"); }
+    temp(rhs,limit);
+    print_str(")learn_unknown();\n");
+    temp(first,limit);
+    print_str("=");
+    temp(rhs,limit);
+    print_str(";\n}}\n");
+}
+
+// Unlike the right operand, later bindings remain non-speculative.
+// A later domain error must still invalidate the entire quantifier.
+pub fn end_iteration() uses io {
+    caught();
+    print_str("learn_pending=1;\n}}\nzrestore(learn_scope);\n");
+}
+
+pub fn quantified(first: usize, limit: usize, existential: bool) uses io {
+    print_str("if(learn_pending&&");
+    if existential { print_str("!"); }
+    temp(first,limit);
+    print_str(")learn_unknown();\n}\n");
+}

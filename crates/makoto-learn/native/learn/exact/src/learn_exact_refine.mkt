@@ -1,0 +1,344 @@
+use learn_exact_integer::{Positive, floor, larger, magnitude, positive};
+use learn_exact_model::{Branch, Cut};
+use learn_failure::{cloned, hushed, made, plain, put};
+
+impl Always {
+    fn value(&self) -> Result<Option<BigInt>, Failure> {
+        Ok(self.answer)
+    }
+}
+
+impl Teacher for Always {
+    fn answer(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+        uses io, alloc
+    {
+        let y = self.value();
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+/// What a prediction is compared with.
+#[derive(Copy)]
+struct Limits {
+    budget: usize,
+    range: Range,
+    max_error: BigInt,
+}
+
+/// The two closest observations on the sides of a cut, and the distance between them.
+struct Bracket {
+    below: Vec<BigInt>,
+    above: Vec<BigInt>,
+    steps: Positive,
+}
+
+/// A labeled input.
+struct Point {
+    x: Vec<BigInt>,
+    y: BigInt,
+}
+
+/// The integer position `k` of `steps` on the segment between two rows.
+fn point(b: &Bracket, k: BigInt) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut x: Vec<BigInt> = vec_new();
+    for j in 0..b.below.len() {
+        if j < b.above.len() {
+            put(&mut x, b.below[j] + (b.above[j] - b.below[j]) * k / b.steps)?;
+        }
+    }
+    Ok(x)
+}
+
+/// `None` at an ineligible input or an exhausted budget.
+fn query<T: Teacher>(
+    teacher: &mut T,
+    limits: &Limits,
+    log: &mut Refinement,
+    x: &[BigInt],
+) -> Result<Option<BigInt>, Failure>
+    uses io, alloc
+{
+    if log.queries >= limits.budget {
+        log.exhausted = true;
+        return Ok(None);
+    }
+    log.queries = log.queries +% 1;
+    let answer = teacher.answer(&x)?;
+    Ok(answer)
+}
+
+fn agrees(limits: &Limits, x: &[BigInt], y: BigInt, f: &Formula) -> bool {
+    magnitude(limits.range.clamp(f.predict(&x)) - y) <= limits.max_error
+}
+
+/// Record a labeled input.
+fn record(log: &mut Refinement, given: Point) -> Result<(), Failure>
+    uses alloc
+{
+    let mut p = given;
+    let x = mem_replace(&mut p.x, vec_new());
+    put(&mut log.rows, x)?;
+    put(&mut log.labels, p.y)
+}
+
+/// The last position whose point lies below the proposed limit. It needs no query.
+fn proposed(cut: &Cut, b: &Bracket) -> Result<BigInt, Failure>
+    uses alloc
+    ensures match result {
+        Ok(k) => 0 <= k && k < b.steps,
+        Err(_) => true,
+    }
+{
+    let mut low: BigInt = 0;
+    let mut high: BigInt = b.steps;
+    while high - low > 1
+        invariant 0 <= low && low < high && high <= b.steps
+        decreases high - low
+    {
+        let middle: BigInt = (low + high) / 2;
+        let x = point(&b, middle)?;
+        if cut.below(&x) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(low)
+}
+
+/// Find where the piece below stops between two positions, and record the closest answers on
+/// both sides.
+fn bisect<T: Teacher>(
+    teacher: &mut T,
+    limits: &Limits,
+    log: &mut Refinement,
+    b: &Bracket,
+    f: &Formula,
+    from: BigInt,
+    to: BigInt,
+) -> Result<(), Failure>
+    uses io, alloc
+    requires from < to
+{
+    let mut low: BigInt = from;
+    let mut high: BigInt = to;
+    let mut before: Option<Point> = None;
+    let mut after: Option<Point> = None;
+    while high - low > 1
+        invariant low < high
+        decreases high - low
+    {
+        let middle: BigInt = floor(low + high, 2);
+        let x = point(&b, middle)?;
+        let answer = query(&mut teacher, &limits, &mut log, &x)?;
+        match answer {
+            None => {
+                break;
+            }
+            Some(y) => {
+                if agrees(&limits, &x, y, &f) {
+                    low = middle;
+                    before = Some(Point { x: x, y: y });
+                } else {
+                    high = middle;
+                    after = Some(Point { x: x, y: y });
+                }
+            }
+        }
+    }
+    match before {
+        Some(p) => {
+            record(&mut log, p)?;
+        }
+        None => {}
+    }
+    match after {
+        Some(p) => {
+            record(&mut log, p)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Settle one cut between the pieces `f` below and `g` above it.
+fn settle<T: Teacher>(
+    teacher: &mut T,
+    limits: &Limits,
+    log: &mut Refinement,
+    cut: &Cut,
+    b: &Bracket,
+    f: &Formula,
+    g: &Formula,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let low = proposed(&cut, &b)?;
+    let left = point(&b, low)?;
+    let right = point(&b, low + 1)?;
+    let first = query(&mut teacher, &limits, &mut log, &left)?;
+    match first {
+        None => {
+            return Ok(());
+        }
+        Some(y) => {
+            let second = query(&mut teacher, &limits, &mut log, &right)?;
+            match second {
+                None => {
+                    return Ok(());
+                }
+                Some(z) => {
+                    let before = agrees(&limits, &left, y, &f);
+                    let after = agrees(&limits, &right, z, &g);
+                    record(&mut log, Point { x: left, y: y })?;
+                    record(&mut log, Point { x: right, y: z })?;
+                    // The piece below stops on whichever side disagreed.
+                    if !before {
+                        if low > 0 {
+                            bisect(&mut teacher, &limits, &mut log, &b, &f, 0, low)?;
+                        }
+                    } else if !after {
+                        bisect(&mut teacher, &limits, &mut log, &b, &f, low, b.steps)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The largest distance between two rows in one input.
+fn distance(a: &[BigInt], b: &[BigInt]) -> BigInt {
+    let mut most: BigInt = 0;
+    for j in 0..a.len() {
+        if j < b.len() {
+            most = larger(most, magnitude(a[j] - b[j]));
+        }
+    }
+    most
+}
+
+/// The row below the cut with the largest value, the last of equals, and the row above it with
+/// the smallest value, the first of equals. Only the rows whose place is `node` count.
+fn closest(cut: &Cut, rows: &[Vec<BigInt>], places: &[usize], node: usize) -> (
+    Option<usize>,
+    Option<usize>,
+) {
+    let mut below: Option<usize> = None;
+    let mut above: Option<usize> = None;
+    let mut low: BigInt = 0;
+    let mut high: BigInt = 0;
+    for i in 0..rows.len() {
+        if i < places.len() && places[i] == node {
+            let value = cut.value(&rows[i]);
+            if value < cut.limit {
+                if below == None || value >= low {
+                    below = Some(i);
+                    low = value;
+                }
+            } else if above == None || value < high {
+                above = Some(i);
+                high = value;
+            }
+        }
+    }
+    (below, above)
+}
+
+/// Move the rows at branch `node` to the sides that they take.
+fn advance(places: &mut [usize], rows: &[Vec<BigInt>], branch: &Branch, node: usize) {
+    for i in 0..places.len() {
+        if i < rows.len() && places[i] == node {
+            places[i] = if branch.cut.below(&rows[i]) { branch.below } else { branch.above };
+        }
+    }
+}
+
+/// Settle one cut of a model between two observations.
+fn between<T: Teacher>(
+    teacher: &mut T,
+    limits: &Limits,
+    log: &mut Refinement,
+    model: &Model,
+    cut: &Cut,
+    a: &[BigInt],
+    b: &[BigInt],
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let steps = distance(&a, &b);
+    if steps <= 1 {
+        return Ok(());
+    }
+    match model.leaf(&a) {
+        None => Err(plain(Error::Shape)),
+        Some(f) => match model.leaf(&b) {
+            None => Err(plain(Error::Shape)),
+            Some(g) => {
+                let below = cloned(&a)?;
+                let above = cloned(&b)?;
+                let distance = positive(steps)?;
+                let bracket = Bracket { below: below, above: above, steps: distance };
+                let left = model.leaves[f].copied()?;
+                let right = model.leaves[g].copied()?;
+                settle(&mut teacher, &limits, &mut log, &cut, &bracket, &left, &right)
+            }
+        },
+    }
+}
+
+/// Settle every cut, the root first and each lower side before the upper one.
+fn walk<T: Teacher>(
+    teacher: &mut T,
+    limits: &Limits,
+    log: &mut Refinement,
+    model: &Model,
+    rows: &[Vec<BigInt>],
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut places = made(rows.len(), 0usize)?;
+    for i in 0..model.branches.len() {
+        let (below, above) = closest(&model.branches[i].cut, &rows, &places, i);
+        if let Some(a) = below {
+            if let Some(b) = above {
+                if a >= rows.len() || b >= rows.len() {
+                    return Err(plain(Error::Shape));
+                }
+                between(
+                    &mut teacher,
+                    &limits,
+                    &mut log,
+                    &model,
+                    &model.branches[i].cut,
+                    &rows[a],
+                    &rows[b],
+                )?;
+            }
+        }
+        advance(&mut places, &rows, &model.branches[i], i);
+    }
+    Ok(())
+}
+
+pub fn refine<T: Teacher>(
+    model: &Model,
+    rows: &[Vec<BigInt>],
+    range: &Range,
+    max_error: BigInt,
+    budget: usize,
+    teacher: &mut T,
+) -> Result<Refinement, Failure> {
+    let mut log = Refinement { rows: vec_new(), labels: vec_new(), queries: 0, exhausted: false };
+    let limits = Limits { budget: budget, range: range, max_error: max_error };
+    walk(&mut teacher, &limits, &mut log, &model, &rows)?;
+    if log.queries > budget {
+        return Err(plain(Error::Shape));
+    }
+    Ok(log)
+}

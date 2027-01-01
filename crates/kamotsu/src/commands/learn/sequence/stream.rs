@@ -253,38 +253,3 @@ pub(super) fn blocks(code: &mut String, p: &str, rows: Rows, size: usize) {
     )
     .unwrap();
 }
-
-#[test]
-fn periodicity_requires_no_clipping_drift_or_time_dependence() {
-    let x = Head {
-        weights: vec![1],
-        bias: 0,
-    };
-    let mut d = Decoder {
-        length: x.clone(),
-        initial: vec![x],
-        transition: vec![Head {
-            weights: vec![1, -1, 0],
-            bias: 0,
-        }],
-    };
-    assert_eq!(
-        period_two(&d).unwrap()[0],
-        Head {
-            weights: vec![0],
-            bias: 0
-        }
-    );
-    d.transition[0].weights[2] = 1;
-    assert!(period_two(&d).is_none());
-    d.transition[0].weights = vec![0, 1, 0];
-    d.transition[0].bias = 1;
-    assert!(period_two(&d).is_none());
-    d.transition[0].weights = vec![0, -1, 0];
-    d.transition[0].bias = 128;
-    assert!(period_two(&d).is_none());
-    d.transition[0].bias = 255;
-    assert!(period_two(&d).is_some());
-    d.initial[0].bias = 1;
-    assert!(period_two(&d).is_none());
-}

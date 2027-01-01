@@ -1,0 +1,351 @@
+// Exact threshold families for the external one-bit teacher. Exercise
+// both operand orders and each orientation of the reflected word.
+use bit_teacher_tests::check_four_one_bit_guards;
+use bit_teacher_tests::check_inner_budget;
+
+fn maximum(width: usize) -> u64 { u64::MAX >> ((64-width) as u32) }
+
+// Hold the first coordinates fixed while moving both pairs on y.
+fn fixed(a: u64, b: u64, c: u64, d: u64, limit: usize) uses alloc {
+    let points = [0x12345678u64,a, 0x33445566,b, 0xa7392997,c, 0x84271911,d];
+    check_four_one_bit_guards(32,&points,limit);
+}
+
+fn mirrored(width: usize, targets: &[u64], reflect: u64, limit: usize) uses alloc {
+    for flip in 0usize..2 {
+        let mut points = [0u64;8];
+        for j in 0usize..4 {
+            points[2*j] = 0x17340011u64+(j as u64)*0x20000000;
+            points[2*j+1] = if flip == 0 { targets[j] } else { reflect-targets[j] };
+        }
+        check_four_one_bit_guards(width,&points,limit);
+    }
+}
+
+fn center_pair(a: u64, b: u64, cut: u64, limit: usize) uses alloc {
+    for flip in 0usize..2 {
+        let center = if flip == 0 { cut } else { (1u64 << 32)-cut };
+        fixed(a,b,center-0x1000,center+0x1000,limit);
+    }
+}
+
+#[test]
+fn one_bit_recovers_two_canceling_pairs_on_an_initially_flat_axis() uses alloc {
+    let points = [0x83729d41u64,0x323491d7, 0x64c23719,0x33b1a23d,
+                  0xa7b14e53,0xad25f145, 0x45d3c891,0xadb93741];
+    check_four_one_bit_guards(32,&points,4096);
+}
+
+#[test]
+fn one_bit_recovers_pairs_still_flat_after_midpoints() uses alloc {
+    let points = [0x824b9ce1u64,0x524211d1, 0x1631cc15,0x52af6663,
+                  0xe4a63417,0xcf060495, 0x35c318d1,0xcf7365db];
+    check_four_one_bit_guards(32,&points,16384);
+}
+
+#[test]
+fn one_bit_recovers_a_close_pair_alongside_two_visible_changes() uses alloc {
+    let points = [0x4baefe616c0a97bau64,0x1b1167778a92a15f, 0x8aed3d495bb42a97,0xf71ba4b12dbb7717,
+                  0x329ec70b437a32e5,0xa6e23f51abce451d, 0xd57bd211b1d75c93,0xa6ed8bcab0fb1234];
+    check_four_one_bit_guards(64,&points,16384);
+}
+
+#[test]
+fn one_bit_retries_a_cancelled_pair_beyond_the_fourteenth_bit() uses alloc {
+    let points = [0x3137e1593adb6012u64,0x5830234598dc4c8c, 0x486ab2128b93bea1,0x59a0455411221122,
+                  0x70858553145ad2e7,0x9281496793435001, 0xa15e8887fe2138a6,0x92830734c2190020];
+    check_four_one_bit_guards(64,&points,34816);
+}
+
+#[test]
+fn one_bit_finds_a_narrow_pair_between_dyadic_cuts() uses alloc {
+    let points = [0xe1cdd721u64,0x7043371e, 0xd45b0bc4,0x70decc01,
+                  0x4ef6a56e,0xba0db600, 0x2bcde54a,0xba0db700];
+    check_four_one_bit_guards(32,&points,34816);
+}
+
+#[test]
+fn one_bit_still_bisects_after_both_axes_are_flat_at_depth_ten() uses alloc {
+    let points = [0x4dfef123u64,0x410aba21, 0x3692c321,0x4132f441,
+                  0xacbea112,0xb301f561, 0xba540e17,0xb31e7526];
+    check_four_one_bit_guards(32,&points,8192);
+}
+
+#[test]
+fn one_bit_finds_narrow_pairs_near_the_edge_of_a_cell() uses alloc {
+    fixed(0x42400011,0x43c02203,0x53035000,0x53038000,34816);
+    fixed(0x410aba21,0x4132f441,0x60014000,0x60018000,34816);
+    fixed(0x42400011,0x43c02203,0x53046000,0x53066000,34816);
+    fixed(0x524211d1,0x52af6663,0x531b1000,0x531b6000,34816);
+    fixed(0x410aba21,0x416af441,0x60005000,0x60017000,34816);
+}
+
+#[test]
+fn one_bit_retries_when_both_pairs_hide_between_all_binary_cuts() uses alloc {
+    fixed(0x41090001,0x41190123,0x61690001,0x61790123,13312);
+}
+
+#[test]
+fn one_bit_retries_flat_cells_near_thirds_and_edges() uses alloc {
+    let step = 1u64 << 21;
+    let cells = [201u64,5, 806,11, 200,15, 807,14];
+    for i in 0usize..2 {
+        let a = cells[4*i]*step+cells[4*i+1]*(step/16);
+        let b = cells[4*i+2]*step+cells[4*i+3]*(step/16);
+        let targets = [a-1024,a+1024,b-1024,b+1024];
+        // This family reflects around a grid boundary, one past the maximum.
+        mirrored(32,&targets,1u64 << 32,14336);
+    }
+}
+
+#[test]
+fn one_bit_bisects_the_eighth_next_to_the_midpoint_after_an_early_retry() uses alloc {
+    fixed(0x42400011,0x43c02203,0x5311d000,0x53122000,26624);
+}
+
+#[test]
+fn one_bit_staggers_cuts_after_two_or_more_flat_sweeps() uses alloc {
+    fixed(0x410aba21,0x416af441,0x530df000,0x530f0000,26624);
+}
+
+#[test]
+fn one_bit_staggers_the_first_retry_at_both_ends_and_near_quarters() uses alloc {
+    let cuts = [0x53410000u64,0x53020000,0x53064000,0x53184000];
+    for i in 0usize..cuts.len() { center_pair(0x42400011,0x43c02203,cuts[i],34816); }
+}
+
+#[test]
+fn one_bit_staggers_the_last_binary_retry() uses alloc {
+    center_pair(0x411c0011,0x41242233,0x531d5555,34816);
+}
+
+#[test]
+fn one_bit_reaches_the_first_quarter_of_an_outer_eighth() uses alloc {
+    center_pair(0x13040311,0x854aa211,0x34100000,2048);
+}
+
+fn reflected_cut(width: usize, depth: usize, phase: usize, part: usize, divisor: usize) uses alloc {
+    let grid = 1u64 << ((width-depth) as u32);
+    let pivot = (1u64 << ((width-2) as u32))+grid;
+    let mut block = 1200u64;
+    let mut cell = 1u64 << ((width-11) as u32);
+    let mut radius = grid/4;
+    let mut limit = 26624usize;
+    if depth == 7 {
+        block = 80;
+        cell = grid;
+        radius = 5*grid;
+        limit = 3072;
+    } else if depth == 8 || (depth == 10 && part == 3) {
+        limit = 30720;
+    } else if depth == 9 && (part == 31 || part == 91 || part == 165) {
+        limit = 29184;
+    }
+    // The rounded numerator can exceed one machine word.
+    let numerator = (cell as u128)*(part as u128)+((divisor/2) as u128);
+    let center = (block+(phase as u64))*cell+(numerator/(divisor as u128)) as u64;
+    let targets = [pivot-radius,pivot+radius,center-cell/4096,center+cell/4096];
+    mirrored(width,&targets,maximum(width),limit);
+}
+
+#[test]
+fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() uses alloc {
+    // Each quadruple is depth, phase, numerator and denominator.
+    let cuts = [7usize,0,3,64,  7,0,7,8,  7,4,1,8,  7,4,15,32,
+                7,2,87,128,  7,3,239,256,  7,3,7,8,  7,4,589,2048,
+                7,20,743,2048,  7,6,45,128,  7,7,9,32,  7,7,179,256,
+                7,0,3,32,  7,1,205,512,  7,1,9,32,  7,3,51,256,
+                7,3,49,128,  7,3,29,64,  7,5,5,16,  7,5,11,32,
+                7,5,51,256,  7,5,27,128,  7,2,23,256,  7,2,13,128,
+                7,3,499,768,  7,2,9,64,  7,2,23,128,  7,2,7,32,
+                7,2,7,16,  7,2,15,32,  7,2,443,512,  7,3,3,64,
+                7,3,1,16,  7,4,57,128,  7,1,19,32,  7,4,19,32,
+                7,5,7,8,  7,6,3,64,  7,7,7,64,  7,4,205,512,
+                7,7,41,256,  8,0,109,112,  8,1,3,40,  8,5,3,40,
+                8,3,27,32,  8,6,47,128,  8,1,11,64,  8,2,11,64,
+                8,4,31,32,  8,1,25,64,  8,5,9,32,  8,5,31,128,
+                9,6,3,64,  9,0,5,64,  9,3,3,64,  9,1,43,128,
+                9,6,11,25,  9,6,31,64,  9,1,91,256,  9,6,165,256,
+                10,3,3,16,  10,5,1,48,  10,2,2,5,  10,6,3,5,
+                10,1,1,8,  10,0,5,12];
+    assert cuts.len() == 4*66;
+    for i in 0usize..66 {
+        for width in 0usize..2 {
+            reflected_cut(32+32*width,cuts[4*i],cuts[4*i+1],cuts[4*i+2],cuts[4*i+3]);
+        }
+    }
+}
+
+#[test]
+fn one_bit_staggers_end_cells_after_the_last_flat_pass() uses alloc {
+    let cells = [1207u64,104,20480, 1200,42,24576, 1207,35,24576];
+    let widths = [32usize,64];
+    for i in 0usize..2 {
+        let width = widths[i];
+        let step = 1u64 << ((width-11) as u32);
+        let a = 201*step+10*step/32;
+        let d = step/256;
+        for j in 0usize..3 {
+            let b = cells[3*j]*step+cells[3*j+1]*step/128;
+            let targets = [a-d,a+d,b-d,b+d];
+            mirrored(width,&targets,maximum(width),cells[3*j+2] as usize);
+        }
+    }
+}
+
+#[test]
+fn one_bit_finds_a_pair_near_an_edge_and_another_at_the_midpoint() uses alloc {
+    let step = 1u64 << 53;
+    let a = 327*step+3*(step/32);
+    let b = 882*step+step/2;
+    let targets = [a-step/512,a+step/512,b-step/512,b+step/512];
+    mirrored(64,&targets,u64::MAX,23000);
+}
+
+#[test]
+fn one_bit_tries_rounded_thirds_after_a_flat_sweep() uses alloc {
+    fixed(0x42400011,0x43c02203,0x53154000,0x5315f000,34816);
+    fixed(0x42400011,0x43c02203,0x530a1000,0x530a9000,34816);
+    fixed(0x42400011,0x43c02203,0x53157000,0x5315f000,34816);
+}
+
+#[test]
+fn one_bit_keeps_sevenths_for_deeper_retries() uses alloc {
+    fixed(0x410aba21,0x416af441,0x5308e000,0x5309f000,34816);
+}
+
+#[test]
+fn one_bit_checks_the_inner_quarters_with_two_visible_changes() uses alloc {
+    fixed(0x13040311,0x854aa211,0x334a0000,0x33510000,3072);
+    fixed(0x13040311,0x854aa211,0x323c0000,0x32440000,2048);
+}
+
+fn check_inner_guards(ys: &[u64]) uses alloc {
+    check_inner_budget(32,&ys,1984);
+}
+
+fn reflected_inner(width: usize, ys: &[u64], limit: usize) uses alloc {
+    check_inner_budget(width,&ys,limit);
+    let max = maximum(width);
+    let inverse = [max-ys[0],max-ys[1],max-ys[2]];
+    check_inner_budget(width,&inverse,limit);
+}
+
+#[test]
+fn one_bit_separates_inner_guards_in_the_same_binary_cell() uses alloc {
+    let ys = [0x53310001u64,0x53360123,0xb1368821];
+    check_inner_guards(&ys);
+}
+
+#[test]
+fn one_bit_brackets_the_midpoint_behind_a_shared_guard() uses alloc {
+    let lower = [0x53000123u64,0x53160123,0xb1368821];
+    let upper = [0x50ec0123u64,0x50ff0123,0xb1368821];
+    check_inner_guards(&lower);
+    check_inner_guards(&upper);
+}
+
+#[test]
+fn one_bit_splits_the_outer_tenths_behind_a_shared_guard() uses alloc {
+    let ys = [0x23ae3123456789abu64,0x23b8abcdef012345,0xb136882189ab3210];
+    reflected_inner(64,&ys,896);
+}
+
+#[test]
+fn one_bit_keeps_the_fifth_next_to_the_staggered_cut() uses alloc {
+    let ys = [0x405a1234u64,0x407a3456,0xa9261951];
+    reflected_inner(32,&ys,1984);
+}
+
+#[test]
+fn one_bit_checks_just_inside_the_fifths_behind_a_shared_guard() uses alloc {
+    let ys = [0x226e1000u64,0x22712000,0xaa541267];
+    reflected_inner(32,&ys,1984);
+}
+
+#[test]
+fn one_bit_staggers_quarters_and_fifths_behind_a_shared_guard() uses alloc {
+    let step = 1u64 << 57;
+    let offsets = [step/4,step*29/48];
+    for i in 0usize..2 {
+        let cut = 42*step+offsets[i];
+        let ys = [cut-step/1024,cut+step/1024,91*step+71];
+        reflected_inner(64,&ys,1024);
+    }
+}
+
+#[test]
+fn one_bit_brackets_the_quarter_without_losing_the_nearby_tenth() uses alloc {
+    let widths = [32usize,64];
+    let limits = [1280usize,1984];
+    for i in 0usize..2 {
+        let width = widths[i];
+        let step = 1u64 << ((width-7) as u32);
+        let offsets = [step*23/32,step*7/10];
+        for j in 0usize..2 {
+            let cut = 32*step+offsets[j];
+            let ys = [cut-step/512,cut+step/512,91*step+71];
+            reflected_inner(width,&ys,limits[j]);
+        }
+    }
+}
+
+#[test]
+fn one_bit_splits_narrow_pairs_across_a_shared_block() uses alloc {
+    // Cell, numerator and denominator. Compute 205/256 and the other
+    // positions with full precision before narrowing to the word.
+    let cuts = [48u64,7,12,  48,7,8,  48,2,3,  54,1,16,  54,31,64,
+                50,9,16,  50,15,16,  58,25,64,  50,3,4,  54,5,6,
+                54,63,64,  48,1,2,  54,1,3,  55,53,64,  55,47,60,
+                55,13,18,  52,6,25,  52,11,24,  52,205,256];
+    assert cuts.len() == 3*19;
+    let widths = [32usize,64];
+    for i in 0usize..2 {
+        let width = widths[i];
+        let step = 1u64 << ((width-7) as u32);
+        for j in 0usize..19 {
+            let offset = (step as u128)*(cuts[3*j+1] as u128)/(cuts[3*j+2] as u128);
+            let cut = cuts[3*j]*step+(offset as u64);
+            let ys = [cut-step/1024,cut+step/1024,91*step+5];
+            reflected_inner(width,&ys,1792);
+        }
+    }
+}
+
+#[test]
+fn one_bit_splits_narrow_pairs_next_to_an_inner_grid_line() uses alloc {
+    let step = 1u64 << 57;
+    let offsets = [step/128,step*3/10];
+    for i in 0usize..2 {
+        let cut = 20*step+offsets[i];
+        let ys = [cut-step/512,cut+step/512,93*step+71];
+        reflected_inner(64,&ys,1984);
+    }
+}
+
+#[test]
+fn one_bit_stops_on_well_separated_inner_changes() uses alloc {
+    let ys = [0x12567711u64,0x5a2212cd,0xb1368821];
+    check_inner_budget(32,&ys,192);
+}
+
+#[test]
+fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() uses alloc {
+    let widths = [32usize,64];
+    for i in 0usize..2 {
+        let width = widths[i];
+        let step = 1u64 << ((width-11) as u32);
+        let root = 16*step;
+        let pivot = (1u64 << ((width-2) as u32))+root/2;
+        let groups = [pivot-root/8,pivot+root/8,1202*step+step*37/128,
+                      201*step+step/4,201*step+step*3/8,1201*step+step*25/32];
+        for j in 0usize..2 {
+            let center = groups[3*j+2];
+            let targets = [groups[3*j],groups[3*j+1],center-step/4096,center+step/4096];
+            mirrored(width,&targets,maximum(width),34816);
+        }
+        let cut = 52*root+root*27/80;
+        let ys = [cut-root/1024,cut+root/1024,91*root+5];
+        reflected_inner(width,&ys,1984);
+    }
+}

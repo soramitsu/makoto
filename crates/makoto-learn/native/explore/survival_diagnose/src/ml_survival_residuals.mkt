@@ -1,0 +1,512 @@
+use ml_cox_layout::{Layout, moment_of};
+use ml_cox_ranked::pair_ranks;
+use ml_cox_precision::{coordinate, refine};
+use ml_extended::{exactly, times, negated};
+use ml_sum::{Pair, pair_mul, pair_add, total};
+use ml_infer::{Effect, Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_columns::{column_norms, divide_columns};
+use ml_matrix_parts::take_columns;
+use ml_matrix_triangular::Triangle;
+use ml_real::NAN;
+use ml_stats_order::order;
+use ml_survival_cox::{Resumed, resume};
+use ml_survival_sample::weight;
+use ml_survival_term::{chosen_term, term_report};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::dot;
+
+/// For disjoint risk sets containing only deaths, equal offsets
+/// within each set give an optimum at zero coefficients. A saturated
+/// design gives an optimum with equal fitted log risks even when the
+/// offsets differ. Each person then has the same fitted risk. For
+/// each death the sum of its risk shares over the terms is one under
+/// either treatment of ties. Its score residual is identically zero.
+/// Leave this identity unused for a fit without convergence.
+fn only_ties(r: &Resumed) -> bool {
+    let mut contrasts: usize = 0;
+    let mut common = true;
+    for i in 0..r.stage.layout.moments.len() {
+        let m = r.stage.layout.moments[i];
+        if !m.fresh || m.seen != m.end || m.seen <= m.first {
+            return false;
+        }
+        for p in m.first..m.seen {
+            if number(&r.stage.offset, p) != number(&r.stage.offset, m.first) {
+                common = false;
+            }
+        }
+        let k = m.seen - m.first - 1;
+        if k > usize::MAX - contrasts {
+            return false;
+        }
+        contrasts = contrasts + k;
+    }
+    common || contrasts == r.stage.table.k
+}
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+fn entry(x: &[Pair], i: usize) -> Pair {
+    if i < x.len() { x[i] } else { ZERO }
+}
+
+fn sub(x: Pair, y: Pair) -> Pair {
+    pair_add(x, negated(y))
+}
+
+/// Keep the low parts when subtracting the hazard up to late entry.
+fn accumulated(x: &[Pair], k: usize) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut out: Vec<Pair> = vec_new();
+    for i in 0..x.len() {
+        let prev = if i >= k { entry(&out, i - k) } else { ZERO };
+        push(&mut out, pair_add(prev, x[i]))?;
+    }
+    Ok(out)
+}
+
+/// Add the final term by itself. For Efron, rows having an event
+/// contribute only a fraction of their risk at that last moment.
+fn over(
+    x: &[Pair],
+    prefix: &[Pair],
+    shared: &[Pair],
+    k: usize,
+    j: usize,
+    first: usize,
+    last: usize,
+    seen: bool,
+) -> Pair {
+    let at = last *% k +% j;
+    let end = if seen { entry(&shared, at) } else { entry(&x, at) };
+    if last <= first {
+        return end;
+    }
+    let before = if first == 0 { ZERO } else { entry(&prefix, (first - 1) *% k +% j) };
+    let most = entry(&prefix, (last - 1) *% k +% j);
+    pair_add(sub(most, before), end)
+}
+
+fn change(v: &[Pair], row: &[Pair], j: usize) -> Pair {
+    let mut sum = ZERO;
+    for i in 0..row.len() {
+        sum = pair_add(sum, pair_mul(row[i], entry(&v, i *% row.len() +% j)));
+    }
+    sum
+}
+
+fn store(x: &mut [f64], i: usize, y: Pair)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = total(y);
+    }
+}
+
+fn score_table(s: &Study, f: &Cox, weighted: bool, changes: &mut Vec<Pair>) -> Result<Matrix, Error>
+    uses alloc
+{
+    let r = resume(&s, &f)?;
+    let k = r.stage.table.k;
+    let mut out = zeros(s.design.rows, k)?;
+    if k == 0 || (f.converged && f.basis.directions.rows == 0 && only_ties(&r)) {
+        return Ok(out);
+    }
+    let a = refine(&s, &f, &r)?;
+    let moments = moment_of(&r.stage.layout)?;
+    let hazard = accumulated(&a.hazard, 1)?;
+    let moved = accumulated(&a.moved, k)?;
+    let mut row = filled(k, ZERO)?;
+    for p in 0..r.stage.layout.rows.len() {
+        if p >= r.stage.layout.since.len()
+            || p >= moments.len()
+            || moments[p] >= r.stage.layout.moments.len() {
+            return Err(Error::Shape);
+        }
+        let e = moments[p];
+        let first = r.stage.layout.since[p];
+        let seen = p < r.stage.layout.moments[e].seen;
+        let h = over(&a.hazard, &hazard, &a.shared, 1, 0, first, e, seen);
+        let risk = entry(&a.exposure, p);
+        if p >= r.stage.layout.rows.len() {
+            return Err(Error::Shape);
+        }
+        let index = r.stage.layout.rows[p];
+        for j in 0..k {
+            let x = coordinate(&s, &f, &r, p, j);
+            let q = over(&a.moved, &moved, &a.moved_shared, k, j, first, e, seen);
+            let death = if seen { sub(x, entry(&a.means, e *% k +% j)) } else { ZERO };
+            let d = sub(death, pair_mul(risk, sub(pair_mul(x, h), q)));
+            if j < row.len() {
+                row[j] = times(d, number(&a.units, j));
+            }
+        }
+        for j in 0..k {
+            let own = if weighted {
+                pair_mul(exactly(weight(&s.sample, index)), change(&a.covariance, &row, j))
+            } else {
+                entry(&row, j)
+            };
+            store(&mut out.data, index *% k +% j, own);
+        }
+    }
+    if weighted {
+        for i in 0..a.change.len() {
+            if i >= a.change.len() {
+                return Err(Error::Shape);
+            }
+            let d = a.change[i];
+            push(&mut changes, d)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn score_residuals(s: &Study, f: &Cox) -> Result<Matrix, Error> {
+    let mut changes: Vec<Pair> = vec_new();
+    score_table(&s, &f, false, &mut changes)
+}
+
+pub fn influence(s: &Study, f: &Cox) -> Result<Matrix, Error> {
+    let mut changes: Vec<Pair> = vec_new();
+    score_table(&s, &f, true, &mut changes)
+}
+
+fn add_events(l: &Layout, out: &mut Schoenfeld) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut places: Vec<usize> = vec_new();
+    for e in 0..l.moments.len() {
+        let m = l.moments[e];
+        for p in m.first..(if m.seen < m.first { m.first } else { m.seen }) {
+            if p < l.rows.len() {
+                push(&mut places, p)?;
+                push(&mut out.rows, l.rows[p])?;
+                push(&mut out.times, m.time)?;
+                push(&mut out.strata, m.stratum)?;
+            }
+        }
+    }
+    Ok(places)
+}
+
+/// Subtract the average risk-set mean before rescaling. The
+/// coefficient itself has the same small correction used in the trace.
+pub fn schoenfeld(s: &Study, f: &Cox) -> Result<Schoenfeld, Error> {
+    let r = resume(&s, &f)?;
+    let k = r.stage.table.k;
+    let mut out = Schoenfeld {
+        rows: vec_new(),
+        times: vec_new(),
+        strata: vec_new(),
+        residuals: zeros(0, 0)?,
+        scaled: zeros(0, 0)?,
+    };
+    let places = add_events(&r.stage.layout, &mut out)?;
+    let moments = moment_of(&r.stage.layout)?;
+    let a = refine(&s, &f, &r)?;
+    let mut row = filled(k, ZERO)?;
+    let mut own = zeros(places.len(), k)?;
+    let mut scaled = zeros(places.len(), k)?;
+    let count = exactly(places.len() as% f64);
+    for i in 0..places.len() {
+        if i >= places.len() {
+            return Err(Error::Shape);
+        }
+        let p = places[i];
+        if p >= moments.len() {
+            return Err(Error::Shape);
+        }
+        let e = moments[p];
+        for j in 0..k {
+            let x = coordinate(&s, &f, &r, p, j);
+            let d = times(sub(x, entry(&a.means, e *% k +% j)), number(&a.units, j));
+            if j < row.len() {
+                row[j] = d;
+            }
+            store(&mut own.data, i *% k +% j, d);
+        }
+        for j in 0..k {
+            if j >= f.basis.kept.len() {
+                return Err(Error::Shape);
+            }
+            let b = exactly(number(&f.basis.coefficients, f.basis.kept[j]));
+            let beta = pair_add(b, entry(&a.change, j));
+            let dx = pair_mul(count, change(&a.covariance, &row, j));
+            store(&mut scaled.data, i *% k +% j, pair_add(beta, dx));
+        }
+    }
+    out.residuals = own;
+    out.scaled = scaled;
+    Ok(out)
+}
+
+/// The number of the cluster of each row, from 0 on, and `count` for a row of weight 0.
+struct Clusters {
+    codes: Vec<usize>,
+    count: usize,
+}
+
+fn clusters_of(s: &Study, clusters: &[usize]) -> Result<Clusters, Error>
+    uses alloc
+{
+    let n = s.design.rows;
+    let mut codes = filled(n, usize::MAX)?;
+    let mut count: usize = 0;
+    let by_code = pair_ranks(&clusters, &clusters)?;
+    // The clusters in the order of their first row.
+    let mut names = filled(n, usize::MAX)?;
+    for i in 0..n {
+        if weight(&s.sample, i) > 0.0 && i < codes.len() {
+            let g = if i < by_code.len() { by_code[i] } else { i };
+            if g < names.len() {
+                let mut own = names[g];
+                if own == usize::MAX {
+                    own = count;
+                    names[g] = own;
+                    count = count +% 1;
+                }
+                codes[i] = own;
+            }
+        }
+    }
+    Ok(Clusters { codes: codes, count: count })
+}
+
+fn add_to(x: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < x.len() {
+            out[j] = out[j] + x[j];
+        }
+    }
+}
+
+fn gather(a: &[f64], n: usize, k: usize, codes: &[usize], count: usize, out: &mut [f64])
+    requires a.len() == n * k && out.len() == count * k
+{
+    for i in 0..n
+        invariant out.len() == count * k
+    {
+        if i < codes.len() && codes[i] < count {
+            let g = codes[i];
+            proof {
+                row_fits(i as int, n as int, k as int);
+                row_fits(g as int, count as int, k as int);
+            }
+            add_to(&a[i * k..i * k + k], &mut out[g * k..g * k + k]);
+        }
+    }
+}
+
+fn summed(a: &Matrix, c: &Clusters) -> Result<Matrix, Error>
+    uses alloc
+{
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    let mut out = zeros(c.count, a.cols)?;
+    gather(&a.data, a.rows, a.cols, &c.codes, c.count, &mut out.data);
+    Ok(out)
+}
+
+fn fill_errors(v: &Matrix, f: &Cox, changes: &[Pair], errors: &mut [f64], ratios: &mut [f64])
+    ensures errors.len() == old(errors).len()
+    ensures ratios.len() == old(ratios).len()
+{
+    for l in 0..f.basis.kept.len()
+        invariant errors.len() == old(errors).len() && ratios.len() == old(ratios).len()
+    {
+        let j = f.basis.kept[l];
+        if j < errors.len() && j < ratios.len() && j < f.coefficients.len() && j < f.errors.len() {
+            let square = match ml_matrix::get(&v, l, l) {
+                Some(x) => x,
+                None => NAN,
+            };
+            if !ml_real::is_nan(f.errors[j]) {
+                errors[j] = f64_sqrt(square);
+                // Apply the same rounding correction as for the score
+                // residuals. Keep both parts of the standard error here.
+                ratios[j] = if square > 0.0
+                    && ml_real::is_finite(square)
+                    && ml_real::is_finite(f.coefficients[j]) {
+                    let b = pair_add(exactly(f.coefficients[j]), entry(&changes, l));
+                    total(ml_sum::pair_div(b, ml_sum::pair_sqrt(exactly(square))))
+                } else {
+                    f.coefficients[j] / errors[j]
+                };
+            }
+        }
+    }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+fn larger(x: &[f64], y: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, ml_real::max(x[i], number(&y, i)))?;
+    }
+    Ok(out)
+}
+
+pub fn robust(s: &Study, f: &Cox, clusters: &[usize]) -> Result<Robust, Error> {
+    if clusters.len() != 0 && clusters.len() != s.design.rows {
+        return Err(Error::Shape);
+    }
+    let mut changes: Vec<Pair> = vec_new();
+    let a = score_table(&s, &f, true, &mut changes)?;
+    let c = clusters_of(&s, &clusters)?;
+    if c.count < 2 && a.cols > 0 {
+        return Err(Error::Domain);
+    }
+    let sums = summed(&a, &c)?;
+    let v = ml_matrix_gram::gram(&sums)?;
+    let h = ml_qr::factor(&sums)?;
+    let root = ml_qr::upper(&h)?;
+    let (before, after) = (column_norms(&a)?, column_norms(&sums)?);
+    let sizes = larger(&before, &after)?;
+    let p = f.coefficients.len();
+    let mut errors = filled(p, NAN)?;
+    let mut ratios = filled(p, NAN)?;
+    fill_errors(&v, &f, &changes, &mut errors, &mut ratios);
+    Ok(
+        Robust {
+            covariance: v,
+            errors: errors,
+            ratios: ratios,
+            clusters: c.count,
+            root: root,
+            sizes: sizes,
+        },
+    )
+}
+
+/// The least part of the influences on a coefficient that the others must leave.
+const LEAST: f64 = 1.0e-9;
+
+/// Whether each of the `q` numbers on the diagonal is above `LEAST`.
+fn stands(t: &Matrix, q: usize) -> bool {
+    for l in 0..q {
+        let x = match ml_matrix::get(&t, l, l) {
+            Some(x) => x,
+            None => 0.0,
+        };
+        if !(x > LEAST) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The sizes of the coefficients `own`, or nothing when one is 0.
+fn sizes_of(r: &Robust, own: &[usize]) -> Result<Option<Vec<f64>>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for l in 0..own.len() {
+        let x = number(&r.sizes, own[l]);
+        if !(x > 0.0) {
+            return Ok(None);
+        }
+        push(&mut out, x)?;
+    }
+    Ok(Some(out))
+}
+
+/// `b / sizes` in the order of the columns.
+fn in_order(b: &[f64], sizes: &[f64], order: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut z: Vec<f64> = vec_new();
+    for l in 0..order.len() {
+        let j = order[l];
+        push(&mut z, number(&b, j) / number(&sizes, j))?;
+    }
+    Ok(z)
+}
+
+/// `b' V^-1 b` for the coefficients `b` at the places `own`, from the triangle of the influences with
+/// the largest column first.
+fn quadratic(kept: &[usize], r: &Robust, own: &[usize], b: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let q = own.len();
+    if q == 0 || r.clusters <= q {
+        return Err(Error::Domain);
+    }
+    let sizes = match sizes_of(&r, &own)? {
+        Some(x) => x,
+        None => {
+            return Err(Error::Domain);
+        }
+    };
+    let mut part = take_columns(&r.root, &own)?;
+    divide_columns(&mut part, &sizes)?;
+    let f = ml_qr::factor_pivoted(&part)?;
+    let t = ml_qr::upper(&f)?;
+    if t.rows != q || !stands(&t, q) {
+        return Err(Error::Domain);
+    }
+    // In one dimension the statistic is the square of the
+    // standardized coefficient. Its ratio uses the refined estimate.
+    if own.len() == 1 && own[0] < kept.len() {
+        let j = kept[own[0]];
+        if j < r.ratios.len() && ml_real::is_finite(r.ratios[j]) {
+            let u = r.ratios[j];
+            return Ok(u * u);
+        }
+    }
+    let z = in_order(&b, &sizes, &f.order)?;
+    let down = Triangle { lower: false, transposed: true, unit: false };
+    let y = ml_matrix_triangular::solve(&t, down, &z)?;
+    Ok(dot(&y, &y))
+}
+
+pub fn robust_wald(f: &Cox, r: &Robust) -> Result<Test, Error> {
+    let k = f.basis.kept.len();
+    if f.basis.directions.rows > 0 || k == 0 {
+        return Err(Error::Domain);
+    }
+    let mut b: Vec<f64> = vec_new();
+    for l in 0..k {
+        let j = f.basis.kept[l];
+        push(&mut b, number(&f.basis.coefficients, j))?;
+    }
+    let own = ml_vec::identity(k)?;
+    let x = quadratic(&f.basis.kept, &r, &own, &b)?;
+    if !(x >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut t = blank(Kind::RobustWald, options());
+    t.reference = Reference::ChiSquared;
+    t.statistic = x;
+    t.df = k as% f64;
+    t.first = f.statistics.observations;
+    t.groups = r.clusters;
+    put(&mut t, chi_squared(exactly(x), k as% f64));
+    Ok(t)
+}
+
+pub fn robust_term(f: &Cox, r: &Robust, columns: &[usize], level: f64) -> Result<Test, Error> {
+    let t = chosen_term(&f.coefficients, &f.basis.kept, &f.aliased, &r.covariance, &columns)?;
+    let x = quadratic(&f.basis.kept, &r, &t.places, &t.coefficients)?;
+    let mut out = term_report(
+        &t,
+        x,
+        Kind::RobustWald,
+        Effect::HazardRatio,
+        f.statistics.observations,
+        level,
+    )?;
+    out.groups = r.clusters;
+    Ok(out)
+}

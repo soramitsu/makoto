@@ -1,0 +1,473 @@
+// Observe the kernel and the bounded caller at the host boundary. Each mode
+// reads requests from a file and prints one trace. Independent models
+// predict every byte of the three traces.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Sums;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+
+fn token(line: &[u8], at: &mut [usize; 1]) -> u128 {
+    let mut n = 0u128;
+    let mut i = at[0];
+    let start = i;
+    while i < line.len() && line[i] >= 48 && line[i] <= 57 decreases line.len() - i {
+        let digit = (line[i] - 48) as u128;
+        assert n <= (corpus::MAX128 - digit) / 10;
+        n = 10 * n + digit;
+        i += 1;
+    }
+    assert i != start && i < line.len() && (line[i] == 32 || line[i] == 10);
+    at[0] = i + 1;
+    n
+}
+
+fn small(line: &[u8], at: &mut [usize; 1]) -> u64 {
+    let n = token(&line, &mut at);
+    assert n <= corpus::MAX64 as u128;
+    n as u64
+}
+
+// Each line gives a length, a width, the row to corrupt and the request
+// to refuse. The trace lists every request of one call in order.
+pub fn allocations(input: &[u8]) uses alloc, io {
+    let mut at = [0usize; 1];
+    while at[0] < input.len() decreases input.len() - at[0] {
+        let len = small(&input, &mut at) as usize;
+        let width = small(&input, &mut at) as usize;
+        let defect = small(&input, &mut at) as usize;
+        let refuse = small(&input, &mut at);
+        assert input[at[0] - 1] == 10;
+        let m = corpus::MAX64 as u128;
+        let mut t = Sums { maintenance: 1, scheduled: m, collected: 2 * m, waived: 3 * m, payments: 4,
+                           qualifying: 5 * m, fees: 6 * m };
+        let mut from = caller::source(caller::ALTERNATE, 1);
+        from.defect = defect;
+        let none = [corpus::payment(1, 1)];
+        native::watch(refuse);
+        let got = caller::record(caller::KERNEL, &mut t, &mut from, &none, len, width);
+        let requests = native::unwatch();
+        let mut out = std::byte_writer::writer();
+        if got.reserved {
+            number(&mut out, got.accepted as u64);
+            put(&mut out, b" ");
+            number(&mut out, got.code as u64);
+        } else { put(&mut out, b"err err"); }
+        put(&mut out, b" ");
+        number(&mut out, from.reads as u64);
+        put(&mut out, b" ");
+        amounts(&mut out, &t);
+        put(&mut out, b" ");
+        number(&mut out, native::released());
+        for i in 0u64..requests {
+            put(&mut out, b" ");
+            number(&mut out, native::request(i, 1));
+            put(&mut out, b" ");
+            number(&mut out, native::request(i, 2));
+        }
+        put(&mut out, b"\n");
+        assert mix::show(&mut out);
+    }
+}
+
+fn amounts(out: &mut Writer, t: &Sums) uses alloc {
+    number(&mut out, t.maintenance);
+    put(&mut out, b" ");
+    number128(&mut out, t.scheduled);
+    put(&mut out, b" ");
+    number128(&mut out, t.collected);
+    put(&mut out, b" ");
+    number128(&mut out, t.waived);
+    put(&mut out, b" ");
+    number(&mut out, t.payments);
+    put(&mut out, b" ");
+    number128(&mut out, t.qualifying);
+    put(&mut out, b" ");
+    number128(&mut out, t.fees);
+}
+
+fn bytes(v: &mut Vec<u8>, mode: u64, mask: u64, lane: u64, live: &mut [u64; 8]) uses alloc {
+    if (mask >> (lane as u32)) & 1 == 0 { return; }
+    let room = if mode < 2 { 7u64 } else { 9 + lane };
+    assert vec_try_reserve(&mut v, room as usize);
+    let used = fill(mode, room, lane, &mut live);
+    for i in 0u64..used { vec_push(&mut v, 160 + lane as u8); }
+}
+
+fn words(v: &mut Vec<u64>, mode: u64, mask: u64, lane: u64, live: &mut [u64; 8]) uses alloc {
+    if (mask >> (lane as u32)) & 1 == 0 { return; }
+    let room = if mode < 2 { 7u64 } else { 9 + lane };
+    assert vec_try_reserve(&mut v, room as usize);
+    let used = fill(mode, room, lane, &mut live);
+    for i in 0u64..used { vec_push(&mut v, 160 + lane); }
+}
+
+// Empty, full, partly filled, and full with a live prefix of zero or of
+// lane + 1 rows. Return the rows to write.
+fn fill(mode: u64, room: u64, lane: u64, live: &mut [u64; 8]) -> u64 {
+    let mut n = 0u64;
+    let mut used = room;
+    if mode == 0 { used = 0; }
+    if mode == 1 { n = room; }
+    if mode == 2 {
+        n = lane;
+        used = lane;
+    }
+    if mode == 4 { n = lane + 1; }
+    live[lane as usize] = n;
+    used
+}
+
+// Own one subset of the columns, register it, and return.
+fn subset(trace: &mut release::Trace, mode: u64, mask: u64) uses alloc {
+    let mut live = [0u64; 8];
+    let mut c = corpus::empty();
+    bytes(&mut c.kind, mode, mask, 0, &mut live);
+    words(&mut c.scheduled, mode, mask, 1, &mut live);
+    words(&mut c.collected, mode, mask, 2, &mut live);
+    words(&mut c.waived, mode, mask, 3, &mut live);
+    words(&mut c.count, mode, mask, 4, &mut live);
+    words(&mut c.assessed_count, mode, mask, 5, &mut live);
+    words(&mut c.assessed_fee, mode, mask, 6, &mut live);
+    bytes(&mut c.flags, mode, mask, 7, &mut live);
+    release::arm(&mut trace, &mut c, &live);
+}
+
+// Lines `MODE MASK` release one subset. Lines `5 ROWS WIDTH ROW` run the
+// bounded caller, which arms the observer before its last return.
+pub fn releases(input: &[u8]) uses alloc, io {
+    let mut at = [0usize; 1];
+    let mut id = 0u64;
+    while at[0] < input.len() decreases input.len() - at[0] {
+        let mode = small(&input, &mut at);
+        let first = small(&input, &mut at);
+        let mut out = std::byte_writer::writer();
+        if mode < 5 {
+            assert first < 256 && input[at[0] - 1] == 10;
+            let mut trace = release::trace();
+            subset(&mut trace, mode, first);
+            release::finish(&mut out, id, &trace);
+        } else {
+            let width = small(&input, &mut at) as usize;
+            let defect = small(&input, &mut at) as usize;
+            let len = first as usize;
+            assert mode == 5 && len >= 1 && len <= 1000000 && defect <= len && input[at[0] - 1] == 10;
+            let mut from = caller::source(caller::ALTERNATE, 1);
+            from.defect = defect;
+            let mut t = corpus::zero();
+            let none = [corpus::payment(1, 1)];
+            let got = caller::record(caller::WATCHED, &mut t, &mut from, &none, len, width);
+            release::finish(&mut out, id, &from.trace);
+            assert got.reserved;
+            put(&mut out, b" ");
+            number(&mut out, from.calls);
+            put(&mut out, b" ");
+            number(&mut out, from.reads as u64);
+            put(&mut out, b" ");
+            number(&mut out, got.accepted as u64);
+            put(&mut out, b" ");
+            number(&mut out, got.code as u64);
+            put(&mut out, b" ");
+            amounts(&mut out, &t);
+        }
+        put(&mut out, b"\n");
+        assert mix::show(&mut out);
+        id += 1;
+    }
+}
+
+// One line of the call schedule.
+struct Call { n: usize, lo: u64, hi: u64, pad: usize, issue: u64, at: usize, tag: u64 }
+
+fn room(c: &Call, lane: usize) -> usize { if c.pad == 0 { c.n } else { c.n + c.pad + lane } }
+
+fn canary_bytes(v: &mut Vec<u8>, n: usize, x: u8) uses alloc {
+    assert vec_try_reserve(&mut v, n);
+    for i in 0usize..n { vec_push(&mut v, x); }
+}
+
+fn canary_words(v: &mut Vec<u64>, n: usize, x: u64) uses alloc {
+    assert vec_try_reserve(&mut v, n);
+    for i in 0usize..n { vec_push(&mut v, x); }
+}
+
+// The columns hold their full capacity. A tag marks the spare rows, so a
+// write past the live length is visible.
+fn storage(c: &Call) -> Columns uses alloc {
+    let low = (c.tag & 255) as u8;
+    let mut cols = corpus::empty();
+    canary_bytes(&mut cols.kind, room(&c, 0), low);
+    canary_words(&mut cols.scheduled, room(&c, 1), c.tag ^ 1);
+    canary_words(&mut cols.collected, room(&c, 2), c.tag ^ 2);
+    canary_words(&mut cols.waived, room(&c, 3), c.tag ^ 3);
+    canary_words(&mut cols.count, room(&c, 4), c.tag ^ 4);
+    canary_words(&mut cols.assessed_count, room(&c, 5), c.tag ^ 5);
+    canary_words(&mut cols.assessed_fee, room(&c, 6), c.tag ^ 6);
+    canary_bytes(&mut cols.flags, room(&c, 7), 255 - low);
+    for i in 0usize..c.n {
+        let odd = i % 2 != 0;
+        cols.kind[i] = if odd { 1u8 } else { 0u8 };
+        cols.scheduled[i] = if odd { 7u64 } else { 5u64 };
+        cols.collected[i] = if odd { 7u64 } else { 2u64 };
+        cols.waived[i] = if odd { 0u64 } else { 3u64 };
+        cols.count[i] = if odd { 11u64 } else { 0u64 };
+        cols.assessed_count[i] = if odd { 11u64 } else { 0u64 };
+        cols.assessed_fee[i] = if odd { 7u64 } else { 0u64 };
+        cols.flags[i] = if odd { 11u8 } else { 4u8 };
+    }
+    if c.issue == 1 { cols.scheduled[c.at] = cols.scheduled[c.at] + 1; }
+    if c.issue == 2 || c.issue == 3 { cols.flags[c.at] = 0; }
+    if c.issue == 6 { cols.kind[c.at] = 2; }
+    cols
+}
+
+fn store_bytes(out: &mut Vec<u8>, column: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut out, column.len());
+    vec_extend_from_slice(&mut out, &column);
+}
+
+fn store_words(out: &mut Vec<u8>, column: &[u64]) uses alloc {
+    assert vec_try_reserve(&mut out, 8 * column.len());
+    for i in 0usize..column.len() {
+        let mut word = [0u8; 8];
+        assert std::little_endian::store64(&mut word, 0, column[i]);
+        vec_extend_from_slice(&mut out, &word);
+    }
+}
+
+// Every byte of the eight allocations in order, spare rows included.
+fn payload(c: &Columns) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    store_bytes(&mut out, &c.kind);
+    store_words(&mut out, &c.scheduled);
+    store_words(&mut out, &c.collected);
+    store_words(&mut out, &c.waived);
+    store_words(&mut out, &c.count);
+    store_words(&mut out, &c.assessed_count);
+    store_words(&mut out, &c.assessed_fee);
+    store_bytes(&mut out, &c.flags);
+    out
+}
+
+fn differing_byte(a: &[u8], b: &[u8]) -> usize {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { if a[i] != b[i] { return i; } }
+    a.len()
+}
+
+fn differing_word(a: &[u64], b: &[u64]) -> usize {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { if a[i] != b[i] { return i; } }
+    a.len()
+}
+
+// The first nineteen trace words are the registers after the call and the
+// stack around it. The rest is the caller's frame of 96 words: sixteen
+// arbitrary words, the totals, the column headers and 44 words above.
+const FRAME: usize = 19;
+const WORDS: usize = 115;
+const LEDGER: usize = 35;
+
+struct Scene { frame: [u64; 96], salt: u64 }
+
+fn pattern(s: &Scene, i: u64) -> u64 { s.salt ^ (i *% 0x9e3779b97f4a7c15) }
+
+// Whether two sets of columns hold the same rows.
+pub fn intact(a: &Columns, b: &Columns) -> bool {
+    differing_byte(&a.kind, &b.kind) == a.kind.len() && differing_byte(&a.flags, &b.flags) == a.flags.len()
+        && differing_word(&a.scheduled, &b.scheduled) == a.scheduled.len()
+        && differing_word(&a.collected, &b.collected) == a.collected.len()
+        && differing_word(&a.waived, &b.waived) == a.waived.len()
+        && differing_word(&a.count, &b.count) == a.count.len()
+        && differing_word(&a.assessed_count, &b.assessed_count) == a.assessed_count.len()
+        && differing_word(&a.assessed_fee, &b.assessed_fee) == a.assessed_fee.len()
+}
+
+fn reserved(c: &Columns) -> usize {
+    c.kind.len() + c.flags.len() + 8 * (c.scheduled.len() + c.collected.len() + c.waived.len() + c.count.len()
+        + c.assessed_count.len() + c.assessed_fee.len())
+}
+
+fn observe(out: &mut Writer, id: u64, phase: u64, c: &Call, s: &mut Scene, cols: &Columns, before: &Columns,
+           lo: u64, hi: u64, trace: &mut [u64]) uses alloc, io {
+    s.salt = c.tag ^ (phase *% 0x124962adeb775b61);
+    let mut regs = [0u64; 10];
+    for i in 0u64..16 { s.frame[i as usize] = pattern(&s, i); }
+    for i in 0u64..44 { s.frame[52 + i as usize] = pattern(&s, 52 + i); }
+    for i in 0u64..10 { regs[i as usize] = pattern(&s, 96 + i); }
+    let n = c.n as u64;
+    let mut sums = native::sums(&s.frame[16..28]);
+    let mut accepted = 0u64;
+    let mut code = 7u64;
+    if lo <= hi && hi <= n && hi - lo <= 65535 && c.issue < 8 {
+        let want = reference::record(reference::ORIGINAL, &mut sums, &cols, lo as usize, hi as usize);
+        accepted = want.accepted as u64;
+        code = want.code as u64;
+    }
+    native::frame(&s.frame, &regs, lo, hi, &mut trace);
+    let mut expected = [0u64; 115];
+    for i in 0usize..10 { expected[i] = regs[i]; }
+    let sp = trace[13];
+    let link = trace[14];
+    assert sp != 0 && sp % 16 == 0 && link != 0 && link % 4 == 0;
+    expected[10] = sp + 752;
+    expected[11] = link;
+    expected[12] = sp;
+    expected[13] = sp;
+    expected[14] = link;
+    expected[15] = accepted;
+    expected[16] = trace[16];
+    expected[17] = trace[17];
+    expected[18] = code;
+    let ledger = native::totals(&sums);
+    for i in 0usize..96 { expected[FRAME + i] = s.frame[i]; }
+    for i in 0usize..12 { expected[LEDGER + i] = ledger[i]; }
+    expected[113] = trace[16];
+    expected[114] = trace[17];
+    assert differing_word(&trace, &expected) == WORDS;
+    assert intact(&cols, &before);
+    number(&mut out, id);
+    put(&mut out, b" ");
+    number(&mut out, phase);
+    put(&mut out, b" ");
+    number(&mut out, lo);
+    put(&mut out, b" ");
+    number(&mut out, hi);
+    put(&mut out, b" ");
+    number(&mut out, trace[15]);
+    put(&mut out, b" ");
+    number(&mut out, trace[18]);
+    put(&mut out, b" ");
+    number(&mut out, reserved(&cols) as u64);
+    for i in 0usize..12 {
+        put(&mut out, b" ");
+        number(&mut out, trace[LEDGER + i]);
+    }
+    put(&mut out, b"\n");
+    if id == 0 && phase == 0 {
+        let bytes = payload(&cols);
+        controls(&mut out, &trace, &expected, &bytes);
+    }
+}
+
+// Change one captured word or one payload byte at a time. The comparison
+// must name exactly that position.
+fn controls(out: &mut Writer, trace: &[u64], expected: &[u64], before: &[u8]) uses alloc {
+    let mut changed = [0u64; 115];
+    for i in 0usize..WORDS { changed[i] = trace[i]; }
+    for i in 0usize..WORDS {
+        changed[i] = changed[i] ^ 1;
+        assert differing_word(&changed, &expected) == i;
+        changed[i] = changed[i] ^ 1;
+    }
+    let mut data: Vec<u8> = vec_new();
+    store_bytes(&mut data, &before);
+    for i in 0usize..before.len() {
+        data[i] = data[i] ^ 1;
+        assert differing_byte(&data, &before) == i;
+        data[i] = data[i] ^ 1;
+    }
+    put(&mut out, b"controls ");
+    number(&mut out, WORDS as u64);
+    put(&mut out, b" ");
+    number(&mut out, before.len() as u64);
+    put(&mut out, b"\n");
+}
+
+fn carry(s: &mut Scene, trace: &[u64]) { for i in 0usize..12 { s.frame[16 + i] = trace[LEDGER + i]; } }
+
+// The first difference between a continued call and the unsplit one.
+fn mismatch(whole: &[u64], next: &[u64], prefix: u64) -> usize {
+    if next[13] != whole[13] { return 13; }
+    if prefix > corpus::MAX64 - next[15] || prefix + next[15] != whole[15] { return 15; }
+    if next[18] != whole[18] { return 18; }
+    for i in LEDGER..LEDGER + 12 { if next[i] != whole[i] { return i; } }
+    0
+}
+
+fn compare(out: &mut Writer, id: u64, whole: &[u64], next: &mut [u64], prefix: u64) uses alloc {
+    assert mismatch(&whole, &next, prefix) == 0;
+    let mut edits = 0u64;
+    for i in 13usize..LEDGER + 12 {
+        if i == 13 || i == 15 || i == 18 || i >= LEDGER {
+            next[i] = next[i] ^ 1;
+            assert mismatch(&whole, &next, prefix) == i;
+            next[i] = next[i] ^ 1;
+            edits += 1;
+        }
+    }
+    put(&mut out, b"continuation ");
+    number(&mut out, id);
+    put(&mut out, b" ");
+    number(&mut out, edits);
+    put(&mut out, b"\n");
+}
+
+fn exercise(out: &mut Writer, id: u64, c: &Call, opening: &Sums) uses alloc, io {
+    let mut cols = storage(&c);
+    let before = storage(&c);
+    let mut scene = Scene { frame: [0u64; 96], salt: 0 };
+    let ledger = native::totals(&opening);
+    for i in 0usize..12 { scene.frame[16 + i] = ledger[i]; }
+    let place = release::addresses(&mut cols);
+    for lane in 0usize..8 {
+        let mut live = c.n as u64;
+        if c.issue >= 8 && c.issue - 8 == lane as u64 { live -= 1; }
+        scene.frame[28 + 3 * lane] = room(&c, lane) as u64;
+        scene.frame[29 + 3 * lane] = place[lane];
+        scene.frame[30 + 3 * lane] = live;
+    }
+    let mut whole = [0u64; 115];
+    observe(&mut out, id, 0, &c, &mut scene, &cols, &before, c.lo, c.hi, &mut whole);
+    if whole[18] == 7 { return; }
+    let mut next = [0u64; 115];
+    if whole[18] == 0 {
+        // Run the same range again in two pieces. Either may be empty.
+        let mid = c.lo + (c.hi - c.lo) / 2;
+        let mut left = [0u64; 115];
+        observe(&mut out, id, 1, &c, &mut scene, &cols, &before, c.lo, mid, &mut left);
+        assert left[13] == whole[13] && left[15] == mid - c.lo && left[18] == 0;
+        carry(&mut scene, &left);
+        observe(&mut out, id, 2, &c, &mut scene, &cols, &before, mid, c.hi, &mut next);
+        compare(&mut out, id, &whole, &mut next, left[15]);
+        return;
+    }
+    // Start the retry at the refused row. No earlier row counts again.
+    let start = c.lo + whole[15];
+    assert start < c.hi;
+    carry(&mut scene, &whole);
+    observe(&mut out, id, 3, &c, &mut scene, &cols, &before, start, c.hi, &mut next);
+    compare(&mut out, id, &whole, &mut next, whole[15]);
+}
+
+// A line holds the seven call fields and the seven opening totals.
+pub fn calls(input: &[u8]) uses alloc, io {
+    let mut at = [0usize; 1];
+    let mut id = 0u64;
+    while at[0] < input.len() decreases input.len() - at[0] {
+        let n = small(&input, &mut at) as usize;
+        let lo = small(&input, &mut at);
+        let hi = small(&input, &mut at);
+        let pad = small(&input, &mut at) as usize;
+        let issue = small(&input, &mut at);
+        let row = small(&input, &mut at) as usize;
+        let tag = small(&input, &mut at);
+        assert n <= 65536 && pad <= 32 && issue <= 15;
+        let c = Call { n: n, lo: lo, hi: hi, pad: pad, issue: issue, at: row, tag: tag };
+        let mut opening = corpus::zero();
+        opening.maintenance = small(&input, &mut at);
+        opening.scheduled = token(&input, &mut at);
+        opening.collected = token(&input, &mut at);
+        opening.waived = token(&input, &mut at);
+        opening.payments = small(&input, &mut at);
+        opening.qualifying = token(&input, &mut at);
+        opening.fees = token(&input, &mut at);
+        assert input[at[0] - 1] == 10;
+        let mut out = std::byte_writer::writer();
+        exercise(&mut out, id, &c, &opening);
+        assert mix::show(&mut out);
+        id += 1;
+    }
+}

@@ -1,0 +1,274 @@
+// The package graph of a command's root directory, and how `plan` and `why`
+// show its declarations and local replacements.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use diag::Sources;
+use src_graph::Graph;
+use src_object::quoted;
+use std::byte_index::compare;
+
+pub struct Loaded {
+    pub g: Graph,
+    // The source lock that selected the packages, or NONE.
+    pub d: Doc, pub lock: usize,
+    // What --replace changed, as cmd_replace::apply lists it.
+    pub r: Doc, pub replaced: usize
+}
+
+pub fn loaded() -> Loaded uses alloc {
+    let g = src_graph::graph();
+    let d = cert_value::new();
+    let mut r = cert_value::new();
+    let list = cert_value::array(&mut r);
+    Loaded { g: g, d: d, lock: NONE, r: r, replaced: list }
+}
+
+// Follow the source lock of a directory, or its path declarations.
+fn read(control: &[u8], g: &mut Graph, d: &mut Doc, lock: &mut [usize], list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    lock[0] = src_control::read(&control,&mut d,&mut problem);
+    if problem.len() > 0 { src_graph::refuse(&mut list,&problem); return false; }
+    let objects = src_graph::store(&control);
+    if lock[0] != NONE { return src_control::load(&d,lock[0],&objects,&control,&mut g,&mut list,&mut files); }
+    let mut from = src_graph::source(src_graph::LOCAL,&objects,b"");
+    put(&mut from.control,&control);
+    src_graph::discover(&mut g,&from,&control,&mut list,&mut files)
+}
+
+// Read the graph of the package in `root`, with the replacements in the
+// array `ask`. False with the reasons in `list`.
+pub fn load(root: &[u8], asked: &Doc, ask: usize, t: &mut Loaded, list: &mut Diagnostics, files: &mut Sources) -> bool uses alloc,env,fs,time {
+    let control = match host::canonical(&root) {
+        Ok(p) => p,
+        Err(code) => {
+            let words = host::message(code);
+            let line = fill(b"cannot open package {}: {}",&root,&words,b"");
+            src_graph::refuse(&mut list,&line);
+            return false;
+        },
+    };
+    let mut lock = [0usize;1];
+    lock[0] = NONE;
+    if cert_value::size(&asked,ask) == 0 {
+        let good = read(&control,&mut t.g,&mut t.d,&mut lock,&mut list,&mut files);
+        t.lock = lock[0];
+        return good;
+    }
+    let mut original = src_graph::graph();
+    let good = read(&control,&mut original,&mut t.d,&mut lock,&mut list,&mut files);
+    t.lock = lock[0];
+    if !good { return false; }
+    let place = t.replaced;
+    cmd_replace::apply(&original,&t.d,t.lock,&asked,ask,&mut t.g,&mut t.r,place,&mut list,&mut files)
+}
+
+pub fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
+
+pub fn of_manifest(t: &Loaded, n: usize, name: &[u8]) -> usize { find(&t.g.d,find(&t.g.d,n,b"manifest"),&name) }
+
+pub fn version(t: &Loaded, n: usize) -> Vec<u8> uses alloc { text(&t.g.d,of_manifest(&t,n,b"version")) }
+
+pub fn is_replaced(t: &Loaded, name: &[u8]) -> bool {
+    let mut c = first(&t.r,t.replaced);
+    while c != NONE {
+        if cert_value::text_is(&t.r,find(&t.r,c,b"package"),&name) { return true; }
+        c = next(&t.r,c);
+    }
+    false
+}
+
+// The exact pin of a package that the lock holds, or NONE.
+pub fn pin(t: &Loaded, name: &[u8]) -> usize {
+    if t.lock == NONE { return NONE; }
+    find(&t.d,find(&t.d,t.lock,b"packages"),&name)
+}
+
+// A copy of that pin, or null.
+pub fn put_pin(t: &Loaded, at: usize, d: &mut Doc, table: usize, name: &[u8]) uses alloc {
+    let made = if at == NONE { cert_value::null(&mut d) } else { cert_value::graft(&mut d,&t.d,at) };
+    cert_value::member(&mut d,table,&name,made);
+}
+
+// The declaration e of the package n as a table of `d`. `source` is the
+// digest of the package that it selects.
+pub fn edge(t: &Loaded, n: usize, e: usize, source: &[u8], d: &mut Doc) -> usize uses alloc {
+    let row = cert_value::table(&mut d);
+    let from = member(&t.g.d,n,b"name");
+    let to = member(&t.g.d,e,b"package");
+    cert_value::put_text(&mut d,row,b"from",&from);
+    cert_value::put_text(&mut d,row,b"to",&to);
+    let path = find(&t.g.d,e,b"path");
+    if path != NONE {
+        let words = text(&t.g.d,path);
+        cert_value::put_text(&mut d,row,b"requested",&words);
+        let field = fill(b"dependencies.{}.path",&to,b"",b"");
+        cert_value::put_text(&mut d,row,b"field",&field);
+    } else {
+        let range = member(&t.g.d,e,b"version");
+        let registry = member(&t.g.d,e,b"registry");
+        let selected = version(&t,src_graph::node(&t.g,&to));
+        cert_value::put_text(&mut d,row,b"requested",&range);
+        cert_value::put_text(&mut d,row,b"registry",&registry);
+        cert_value::put_text(&mut d,row,b"selected_version",&selected);
+        let field = fill(b"dependencies.{}.version",&to,b"",b"");
+        cert_value::put_text(&mut d,row,b"field",&field);
+    }
+    cert_value::put_text(&mut d,row,b"selected_source",&source);
+    cert_value::put_flag(&mut d,row,b"replaced",is_replaced(&t,&to));
+    let dir = member(&t.g.d,n,b"directory");
+    let file = src_object::below(&dir,b"Kamotsu.toml");
+    cert_value::put_text(&mut d,row,b"manifest",&file);
+    cert_value::put_integer(&mut d,row,b"line",cert_value::value(&t.g.d,find(&t.g.d,e,b"line")));
+    cert_value::put_integer(&mut d,row,b"column",cert_value::value(&t.g.d,find(&t.g.d,e,b"column")));
+    row
+}
+
+// The line that shows such a table.
+pub fn put_edge(out: &mut Vec<u8>, d: &Doc, row: usize) uses alloc {
+    let from = member(&d,row,b"from");
+    let to = member(&d,row,b"to");
+    let head = fill(b"  {} \xe2\x86\x92 {}",&from,&to,b"");
+    put(&mut out,&head);
+    if cert_value::is_true(&d,find(&d,row,b"replaced")) { put(&mut out,b" (replaced)"); }
+    let file = member(&d,row,b"manifest");
+    let mut place = fill(b"  {}:",&file,b"",b"");
+    cert_text::signed(&mut place,cert_value::value(&d,find(&d,row,b"line")));
+    cert_text::byte(&mut place,58);
+    cert_text::signed(&mut place,cert_value::value(&d,find(&d,row,b"column")));
+    put(&mut out,&place);
+    let field = member(&d,row,b"field");
+    let words = fill(b"  {} = ",&field,b"",b"");
+    put(&mut out,&words);
+    let requested = member(&d,row,b"requested");
+    quoted(&mut out,&requested);
+    if find(&d,row,b"registry") != NONE {
+        let registry = member(&d,row,b"registry");
+        let selected = member(&d,row,b"selected_version");
+        let tail = fill(b" (registry {}, selected {})",&registry,&selected,b"");
+        put(&mut out,&tail);
+    }
+    cert_text::byte(&mut out,10);
+}
+
+pub fn show_edge(r: &Reporter, d: &Doc, row: usize) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    put_edge(&mut out,&d,row);
+    cmd_report::text(&r,&out);
+}
+
+// Show each replacement with the old and new sources and every declaration
+// that it now satisfies, or add them to an array of `d` for JSON output.
+pub fn replacements(r: &Reporter, t: &Loaded, d: &mut Doc, list: usize) uses alloc,io {
+    if cert_value::size(&t.r,t.replaced) == 0 { return; }
+    if !r.json { cmd_report::text(&r,b"\nReplacements (a replaced plan is never released or locked)\n"); }
+    let mut c = first(&t.r,t.replaced);
+    while c != NONE {
+        let at = c;
+        c = next(&t.r,c);
+        let name = member(&t.r,at,b"package");
+        let source = member(&t.r,at,b"new_source");
+        let rows = cert_value::array(&mut d);
+        let all = cert_value::last_members(&t.g.d,t.g.nodes);
+        let mut i = 0usize;
+        while i < all.len() decreases all.len()-i {
+            let mut e = first(&t.g.d,find(&t.g.d,all[i],b"edges"));
+            while e != NONE {
+                if cert_value::text_is(&t.g.d,find(&t.g.d,e,b"package"),&name) {
+                    let row = edge(&t,all[i],e,&source,&mut d);
+                    cert_value::push(&mut d,rows,row);
+                }
+                e = next(&t.g.d,e);
+            }
+            i += 1;
+        }
+        let known = pin(&t,&name);
+        let fresh = member(&t.r,at,b"new_version");
+        let dir = member(&t.r,at,b"directory");
+        let was = find(&t.r,at,b"old");
+        let there = cert_value::kind(&t.r,was) == cert_value::TABLE;
+        if !r.json {
+            let mut words: Vec<u8> = vec_new();
+            if there {
+                let prior = member(&t.r,was,b"version");
+                let head = fill(b"  {} {}",&name,&prior,b"");
+                put(&mut words,&head);
+            } else {
+                let head = fill(b"  {} absent",&name,b"",b"");
+                put(&mut words,&head);
+            }
+            let line = fill(b" \xe2\x86\x92 {}  {}\n    old source  ",&fresh,&dir,b"");
+            put(&mut words,&line);
+            if there {
+                let prior = member(&t.r,was,b"source");
+                let place = member(&t.r,was,b"directory");
+                let shown = fill(b"{}  ({})",&prior,&place,b"");
+                put(&mut words,&shown);
+            } else { put(&mut words,b"absent (the unreplaced graph selects no such package)"); }
+            let last = fill(b"\n    new source  {}\n",&source,b"",b"");
+            put(&mut words,&last);
+            if known != NONE {
+                let url = member(&t.d,known,b"url");
+                let revision = member(&t.d,known,b"revision");
+                let git = fill(b"    replaces git  {} at {}\n",&url,&revision,b"");
+                put(&mut words,&git);
+            }
+            put(&mut words,b"    declarations selecting the replacement (");
+            cert_text::number(&mut words,cert_value::size(&d,rows) as u64);
+            put(&mut words,b")\n");
+            let mut row = first(&d,rows);
+            while row != NONE {
+                put(&mut words,b"  ");
+                put_edge(&mut words,&d,row);
+                row = next(&d,row);
+            }
+            cmd_report::text(&r,&words);
+            continue;
+        }
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,one);
+        cert_value::put_text(&mut d,one,b"package",&name);
+        cert_value::put_text(&mut d,one,b"directory",&dir);
+        cert_value::put_text(&mut d,one,b"new_version",&fresh);
+        cert_value::put_text(&mut d,one,b"new_source_digest",&source);
+        put_pin(&t,known,&mut d,one,b"replaced_pin");
+        cert_value::member(&mut d,one,b"declarations",rows);
+        put_old(&t.r,was,&mut d,one);
+    }
+}
+
+// The members about the package that a replacement displaced, or nulls.
+fn put_old(from: &Doc, was: usize, d: &mut Doc, one: usize) uses alloc {
+    let mut i = 0usize;
+    while i < 3 decreases 3-i {
+        let name = cert_text::word(b"old_directory old_version old_source_digest",i);
+        let part = cert_text::word(b"directory version source",i);
+        i += 1;
+        if cert_value::kind(&from,was) == cert_value::TABLE {
+            let words = member(&from,was,&part);
+            cert_value::put_text(&mut d,one,&name,&words);
+        } else {
+            let none = cert_value::null(&mut d);
+            cert_value::member(&mut d,one,&name,none);
+        }
+    }
+}
+
+// The exit status after these diagnostics: 3 when a tool or file is missing.
+pub fn status_of(list: &Diagnostics) -> i32 uses alloc {
+    let count = diag::count(&list);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let code = cert_report::code(&list,i);
+        if cmd_report::is_missing(&code) { return 3; }
+        i += 1;
+    }
+    1
+}

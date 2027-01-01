@@ -1,0 +1,237 @@
+use ml_infer::{Alternative, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_tail::{chi_squared, fisher, normal, put, student};
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_matrix_triangular::Triangle;
+use ml_real::{INFINITY, is_finite, is_infinite};
+use ml_stats::Estimate;
+use ml_stats_moments::{mean, variance};
+use ml_sum::{Pair, pair_add};
+use ml_vec::{filled, product, push, row_fits};
+use ml_vector::{add_scaled, dot};
+
+const FORWARD: Triangle = Triangle { lower: true, transposed: false, unit: false };
+
+/// Whether every number is finite and none is below `least`.
+fn all_from(x: &[f64], least: f64) -> bool {
+    for i in 0..x.len() {
+        if !is_finite(x[i]) || x[i] < least {
+            return false;
+        }
+    }
+    true
+}
+
+/// The degrees of freedom, from the shares of the variance that come from the holes and from the data.
+fn freedom(share: f64, rest: f64, tables: f64, complete: f64) -> f64 {
+    let a = share * share / (tables - 1.0);
+    let b = if is_infinite(complete) {
+        0.0
+    } else {
+        (complete + 3.0) / ((complete + 1.0) * complete * rest)
+    };
+    if a + b > 0.0 { 1.0 / (a + b) } else { INFINITY }
+}
+
+pub fn pool(estimates: &[f64], variances: &[f64], df: f64) -> Result<Pooled, Error> {
+    let m = estimates.len();
+    if variances.len() != m {
+        return Err(Error::Shape);
+    }
+    if m < 2 || !all_from(&estimates, -INFINITY) || !all_from(&variances, 0.0) || !(df > 0.0) {
+        return Err(Error::Domain);
+    }
+    let tables = m as% f64;
+    let centre = mean(&estimates)?;
+    let within = mean(&variances)?;
+    let between = variance(&estimates, Estimate::Sample)?;
+    let extra = between + between / tables;
+    let total = within + extra;
+    if !(within > 0.0) || is_infinite(total) {
+        return Err(Error::Domain);
+    }
+    let share = extra / total;
+    let r = extra / within;
+    let v = freedom(share, within / total, tables, df);
+    let more = if is_infinite(v) { 0.0 } else { 2.0 / (v + 3.0) };
+    Ok(
+        Pooled {
+            estimate: centre,
+            error: f64_sqrt(total),
+            within: within,
+            between: between,
+            total: total,
+            df: v,
+            increase: r,
+            share: share,
+            missing_information: (r + more) / (r + 1.0),
+            tables: m,
+        },
+    )
+}
+
+pub fn test(p: Pooled, o: Options) -> Result<Test, Error> {
+    check_options(o)?;
+    if !(p.total > 0.0) || !(p.df > 0.0) || !is_finite(p.estimate) {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(Kind::Imputed, o);
+    let d = pair_add(Pair { hi: p.estimate, lo: 0.0 }, Pair { hi: -o.null, lo: 0.0 });
+    let squared = Pair { hi: p.total, lo: 0.0 };
+    r.statistic = d.hi / p.error;
+    r.df = p.df;
+    if is_infinite(p.df) {
+        r.reference = Reference::Normal;
+        let z = Pair { hi: r.statistic, lo: 0.0 };
+        put(&mut r, normal(z, o.alternative));
+    } else {
+        r.reference = Reference::Student;
+        put(&mut r, student(d, squared, Pair { hi: p.df, lo: 0.0 }, o.alternative));
+    }
+    let reach = ml_student::sf_quantile(left_out(o), p.df) * p.error;
+    r.estimate = p.estimate;
+    r.low = match o.alternative {
+        Alternative::Less => -INFINITY,
+        _ => p.estimate - reach,
+    };
+    r.high = match o.alternative {
+        Alternative::Greater => INFINITY,
+        _ => p.estimate + reach,
+    };
+    r.groups = p.tables;
+    Ok(r)
+}
+
+// Several quantities
+
+/// Add the matrices that stand one after the other.
+fn add_all(x: &[f64], count: usize, size: usize, out: &mut [f64])
+    requires x.len() == count * size && out.len() == size
+    ensures out.len() == old(out).len()
+{
+    let share = 1.0 / (count as% f64);
+    for t in 0..count {
+        proof {
+            row_fits(t as int, count as int, size as int);
+        }
+        add_scaled(share, &x[t * size..t * size + size], &mut out);
+    }
+}
+
+/// The mean of the covariances.
+fn mean_covariance(x: &[f64], count: usize, k: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut w = zeros(k, k)?;
+    let size = w.data.len();
+    match product(count, size) {
+        Some(n) => {
+            if n != x.len() {
+                return Err(Error::Shape);
+            }
+        }
+        None => {
+            return Err(Error::Limit);
+        }
+    }
+    add_all(&x, count, size, &mut w.data);
+    Ok(w)
+}
+
+/// The mean of each column.
+fn means(x: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<f64> = vec_new();
+    let mut column = filled(x.rows, 0.0)?;
+    for j in 0..x.cols
+        invariant column.len() == x.rows
+    {
+        read_column(&x.data, x.rows, x.cols, j, &mut column);
+        push(&mut out, mean(&column)?)?;
+    }
+    Ok(out)
+}
+
+/// The row less the means.
+fn apart(row: &[f64], centre: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..row.len() {
+        push(&mut out, if j < centre.len() { row[j] - centre[j] } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+/// `trace(B W^-1)` for the Cholesky factor `l` of `W`: the mean over the tables of the squared distances of their
+/// estimates from the mean.
+fn trace(x: &Matrix, centre: &[f64], l: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut s = 0.0;
+    for t in 0..x.rows {
+        proof {
+            row_fits(t as int, x.rows as int, x.cols as int);
+        }
+        let d = apart(&x.data[t * x.cols..t * x.cols + x.cols], &centre)?;
+        let y = ml_matrix_triangular::solve(&l, FORWARD, &d)?;
+        s = s + dot(&y, &y);
+    }
+    Ok(s / (x.rows as% f64 - 1.0))
+}
+
+fn joint_freedom(k: f64, m: f64, r: f64) -> f64 {
+    if !(r > 0.0) {
+        return INFINITY;
+    }
+    let t = k * (m - 1.0);
+    if t > 4.0 {
+        let a = 1.0 + (1.0 - 2.0 / t) / r;
+        return 4.0 + (t - 4.0) * (a * a);
+    }
+    let a = 1.0 + 1.0 / r;
+    0.5 * t * (1.0 + 1.0 / k) * (a * a)
+}
+
+pub fn joint(estimates: &Matrix, covariances: &[f64]) -> Result<Test, Error> {
+    let m = estimates.rows;
+    let k = estimates.cols;
+    if m < 2
+        || k == 0
+        || !all_from(&estimates.data, -INFINITY)
+        || !all_from(&covariances, -INFINITY) {
+        return Err(Error::Domain);
+    }
+    let w = mean_covariance(&covariances, m, k)?;
+    let l = ml_cholesky::factor(&w)?;
+    let centre = means(&estimates)?;
+    let y = ml_matrix_triangular::solve(&l, FORWARD, &centre)?;
+    let square = dot(&y, &y);
+    let tables = m as% f64;
+    let count = k as% f64;
+    let r = (1.0 + 1.0 / tables) * trace(&estimates, &centre, &l)? / count;
+    let v = joint_freedom(count, tables, r);
+    let mut o = blank(Kind::ImputedJoint, options());
+    o.level = ml_real::NAN;
+    o.reference = Reference::Fisher;
+    o.statistic = square / (count * (1.0 + r));
+    o.df = count;
+    o.df_within = v;
+    if v < 1e100 {
+        let between = Pair { hi: o.statistic * count, lo: 0.0 };
+        let within = Pair { hi: v, lo: 0.0 };
+        put(&mut o, fisher(between, within, count, within, true));
+    } else {
+        let x = Pair { hi: o.statistic * count, lo: 0.0 };
+        put(&mut o, chi_squared(x, count));
+    }
+    o.groups = m;
+    Ok(o)
+}

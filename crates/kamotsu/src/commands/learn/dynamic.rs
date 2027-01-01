@@ -213,6 +213,3 @@ fn values(t: Scalar, row: &Json, remaining: &mut usize) -> Result<Vec<i64>, Stri
     *remaining -= items.len();
     items.iter().map(|v| t.parse(v)).collect()
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,0 +1,190 @@
+pub fn classify(x: u64) -> Class {
+    let m: u64 = x & 0x7fffffffffffffff;
+    if m == 0 {
+        return Class::Zero;
+    }
+    if m > INFINITY {
+        return Class::Nan;
+    }
+    if m == INFINITY {
+        return Class::Infinite;
+    }
+    if m < LEAST_NORMAL {
+        return Class::Subnormal;
+    }
+    Class::Normal
+}
+
+pub fn is_nan(x: u64) -> bool {
+    (x & 0x7fffffffffffffff) > INFINITY
+}
+
+pub fn is_finite(x: u64) -> bool {
+    (x & 0x7fffffffffffffff) < INFINITY
+}
+
+pub fn is_negative(x: u64) -> bool {
+    x >= SIGN
+}
+
+pub fn magnitude(x: u64) -> u64 {
+    x & 0x7fffffffffffffff
+}
+
+pub fn negated(x: u64) -> u64 {
+    x ^ SIGN
+}
+
+pub fn split(x: u64) -> Parts {
+    let field: u64 = (x >> 52) & 0x7ff;
+    let fraction: u64 = x & 0xfffffffffffff;
+    if field == 0 {
+        return Parts { negative: x >= SIGN, significand: fraction, exponent: -1074 };
+    }
+    Parts {
+        negative: x >= SIGN,
+        significand: fraction + 0x10000000000000,
+        exponent: (field as i32) - 1075,
+    }
+}
+
+pub fn assemble(negative: bool, significand: u64, exponent: i32) -> Rounded {
+    let sign: u64 = if negative { SIGN } else { 0 };
+    if significand == 0 {
+        return Rounded { bits: sign, exact: true };
+    }
+    let size: u64 = width(significand);
+    // The value is at least 2^(top - 1) and below 2^top.
+    let top: i64 = (exponent as i64) + (size as i64);
+    if top > 1024 {
+        return Rounded { bits: sign | INFINITY, exact: false };
+    }
+    if top < -1074 {
+        return Rounded { bits: sign, exact: false };
+    }
+    // The result keeps the bits from 2^low up.
+    let low: i64 = if top - 53 < -1074 { -1074 } else { top - 53 };
+    let shift: i64 = low - (exponent as i64);
+    let field: u64 = if top - 53 < -1074 { 0 } else { ((top + 1021) as% u64) <<% 52 };
+    if shift <= 0 {
+        // A normal significand has its top bit at 2^52, which adds one to the field.
+        let kept: u64 = significand <<% (((-shift) as% u32) & 63);
+        return Rounded { bits: sign | (field +% kept), exact: true };
+    }
+    let near = halved(significand, shift);
+    Rounded { bits: sign | (field +% near.bits), exact: near.exact }
+}
+
+/// `n / 2^shift` to the nearest integer, ties to even.
+fn halved(n: u64, shift: i64) -> Rounded
+    requires shift >= 1
+{
+    if shift > 64 {
+        return Rounded { bits: 0, exact: n == 0 };
+    }
+    let wide: u128 = n as u128;
+    let k: u32 = shift as u32;
+    let kept: u64 = (wide >> k) as% u64;
+    let rest: u128 = wide & ((1u128 <<% k) -% 1);
+    let half: u128 = 1u128 <<% (k - 1);
+    let up: u64 = if rest > half || (rest == half && kept % 2 == 1) { 1 } else { 0 };
+    Rounded { bits: kept +% up, exact: rest == 0 }
+}
+
+pub fn from_uint(n: u64) -> Rounded {
+    assemble(false, n, 0)
+}
+
+pub fn from_int(n: i64) -> Rounded {
+    if n < 0 {
+        return assemble(true, ((-(n + 1)) as u64) + 1, 0);
+    }
+    assemble(false, n as u64, 0)
+}
+
+pub fn to_int(x: u64) -> Option<Whole> {
+    if (x & 0x7fffffffffffffff) >= INFINITY {
+        return None;
+    }
+    let p = split(x);
+    if p.exponent >= 12 {
+        return None;
+    }
+    if p.exponent <= -53 {
+        return Some(Whole { value: 0, exact: p.significand == 0 });
+    }
+    if p.exponent < 0 {
+        let k: u32 = (-p.exponent) as u32;
+        let n: u64 = p.significand >> k;
+        return signed(n, p.negative, (n <<% k) == p.significand);
+    }
+    signed(p.significand <<% (p.exponent as u32), p.negative, true)
+}
+
+/// `n` or `-n` when it fits.
+fn signed(n: u64, negative: bool, exact: bool) -> Option<Whole> {
+    if n <= i64::MAX as u64 {
+        let v: i64 = n as i64;
+        return Some(Whole { value: if negative { -v } else { v }, exact: exact });
+    }
+    if negative && n == SIGN {
+        return Some(Whole { value: i64::MIN, exact: exact });
+    }
+    None
+}
+
+pub fn next_up(x: u64) -> u64 {
+    let m: u64 = x & 0x7fffffffffffffff;
+    if m == 0 {
+        return LEAST;
+    }
+    if m > INFINITY || x == INFINITY {
+        return x;
+    }
+    if x >= SIGN { x - 1 } else { x + 1 }
+}
+
+pub fn next_down(x: u64) -> u64 {
+    let m: u64 = x & 0x7fffffffffffffff;
+    if m == 0 {
+        return 0x8000000000000001;
+    }
+    if m > INFINITY || x == 0xfff0000000000000 {
+        return x;
+    }
+    if x >= SIGN { x +% 1 } else { x -% 1 }
+}
+
+pub fn less(a: u64, b: u64) -> bool {
+    let m: u64 = a & 0x7fffffffffffffff;
+    let n: u64 = b & 0x7fffffffffffffff;
+    if m > INFINITY || n > INFINITY || (m == 0 && n == 0) {
+        return false;
+    }
+    order(a) < order(b)
+}
+
+pub fn order(x: u64) -> u64 {
+    if x >= SIGN { x ^ 0xffffffffffffffff } else { x ^ SIGN }
+}
+
+pub fn from_order(k: u64) -> u64 {
+    if k >= SIGN { k ^ SIGN } else { k ^ 0xffffffffffffffff }
+}
+
+// The compiler recognizes this loop and counts the digits in one instruction.
+pub fn width(n: u64) -> u64 {
+    let mut rest: u64 = n;
+    let mut count: u64 = 0;
+    while rest > 0
+        invariant count <= 64
+        decreases rest
+    {
+        if count == 64 {
+            return 64;
+        }
+        rest = rest / 2;
+        count = count + 1;
+    }
+    count
+}

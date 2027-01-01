@@ -1,0 +1,138 @@
+// Seeded tabu search over single edge flips. rows[v] holds the red
+// neighbours of v and rows[64+v] the blue ones.
+pub fn ones(x: u64) -> u64 {
+    let a = x-((x >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333)+((a >> 2) & 0x3333333333333333);
+    let c = (b+(b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    (c *% 0x0101010101010101) >> 56
+}
+
+pub fn triangles(rows: &[u64], base: usize, inside: u64) -> u64 {
+    let mut sum = 0u64;
+    let mut left = inside;
+    while left != 0 {
+        let low = left & (0u64 -% left);
+        left = left ^ low;
+        let v = ones(low-1) as usize;
+        let mut near = left & rows[base+v];
+        while near != 0 {
+            let next = near & (0u64 -% near);
+            near = near ^ next;
+            sum += ones(near & rows[base+(ones(next-1) as usize)]);
+        }
+    }
+    sum
+}
+
+// Change in the number of monochromatic 5-sets if the colour of uv flips.
+// Only triangles in the common neighbourhood of one colour matter.
+pub fn delta(rows: &[u64], u: usize, v: usize) -> i64 {
+    let red = triangles(&rows,0,rows[u] & rows[v]) as i64;
+    let blue = triangles(&rows,64,rows[64+u] & rows[64+v]) as i64;
+    if (rows[u] >> (v as u32)) & 1 != 0 { blue-red } else { red-blue }
+}
+
+pub fn load(n: usize, adj: &[u64], rows: &mut [u64]) {
+    let all = (1u64 << (n as u32))-1;
+    for i in 0usize..64 { rows[i] = 0; rows[64+i] = 0; }
+    for i in 0usize..n {
+        rows[i] = adj[i];
+        rows[64+i] = all^adj[i]^(1u64 << (i as u32));
+    }
+}
+
+pub fn flip(rows: &mut [u64], u: usize, v: usize) {
+    let a = 1u64 << (u as u32);
+    let b = 1u64 << (v as u32);
+    rows[u] = rows[u]^b;
+    rows[v] = rows[v]^a;
+    rows[64+u] = rows[64+u]^b;
+    rows[64+v] = rows[64+v]^a;
+}
+
+// adj enters with count monochromatic 5-sets and leaves with the best graph
+// seen. A flipped edge is held for 8..23 steps unless it gives a new best.
+pub fn tabu(n: usize, adj: &mut [u64], count: u64, steps: usize, rng: &mut [u64]) -> u64 {
+    let mut rows = [0u64;128];
+    let mut held = [0usize;4096];
+    load(n,&adj,&mut rows);
+    let mut now = count as i64;
+    let mut best = now;
+    for step in 1usize..(steps+1) {
+        if best == 0 { break; }
+        let mut chosen = false;
+        let mut top = 0i64;
+        let mut ties = 0u64;
+        let mut a = 0usize;
+        let mut b = 0usize;
+        for u in 0usize..n {
+            for v in (u+1)..n {
+                let d = delta(&rows,u,v);
+                if held[64*u+v] >= step && now+d >= best { continue; }
+                if !chosen || d < top {
+                    chosen = true;
+                    top = d;
+                    ties = 0;
+                }
+                if d == top {
+                    ties += 1;
+                    if history::word(&mut rng)%ties == 0 { a = u; b = v; }
+                }
+            }
+        }
+        if !chosen { continue; }
+        flip(&mut rows,a,b);
+        now += top;
+        assert now >= 0;
+        held[64*a+b] = step+8+((history::word(&mut rng)%16) as usize);
+        if now < best {
+            best = now;
+            for i in 0usize..n { adj[i] = rows[i]; }
+        }
+    }
+    best as u64
+}
+
+#[test]
+fn deltas_match_complete_recounts() {
+    let mut adj = [0u64;64];
+    let mut rows = [0u64;128];
+    direct::from_mask(17,0b10110101,&mut adj);
+    load(17,&adj,&mut rows);
+    let mut rng = [7u64];
+    let mut before = 0i64;
+    match direct::total(17,&adj) { Some(x) => { before = x as i64; } None => { assert false; } }
+    for i in 0usize..200 {
+        let u = (history::word(&mut rng)%17) as usize;
+        let v = (history::word(&mut rng)%17) as usize;
+        if u == v { continue; }
+        let d = delta(&rows,u,v);
+        assert delta(&rows,v,u) == d;
+        flip(&mut rows,u,v);
+        assert delta(&rows,u,v) == -d;
+        let mut after = 0i64;
+        match direct::total(17,&rows) { Some(x) => { after = x as i64; } None => { assert false; } }
+        assert after == before+d;
+        before = after;
+    }
+}
+
+#[test]
+fn repairs_a_damaged_paley_graph() {
+    let mut adj = [0u64;64];
+    direct::paley(37,&mut adj);
+    let mut rng = [11u64];
+    // Already perfect input is returned without any step.
+    assert tabu(37,&mut adj,0,50,&mut rng) == 0 && rng[0] == 11;
+    let mut rows = [0u64;128];
+    load(37,&adj,&mut rows);
+    for i in 0usize..6 { flip(&mut rows,i,20+2*i); }
+    for i in 0usize..37 { adj[i] = rows[i]; }
+    let mut damage = 0u64;
+    match direct::total(37,&adj) { Some(x) => { damage = x; } None => { assert false; } }
+    assert damage > 0;
+    assert tabu(37,&mut adj,damage,0,&mut rng) == damage;
+    let left = tabu(37,&mut adj,damage,60,&mut rng);
+    assert left < damage;
+    match direct::total(37,&adj) { Some(x) => { assert x == left; } None => { assert false; } }
+}

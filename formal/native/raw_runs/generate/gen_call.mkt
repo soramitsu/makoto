@@ -1,0 +1,1012 @@
+// A seeded generator of functions that call each other. It tracks which boxes
+// are live and sometimes ignores what it knows, so its groups fall on both
+// sides of the rules for arguments, loans, results, joins and loops.
+//
+// The state of a path has one word for each variable. The two lowest bits
+// say whether its first and second half are live. Only a pair has two halves,
+// all other variables have both bits or none.
+use gen_core::Builder;
+use gen_core::NOWHERE;
+use gen_core::Place;
+use gen_core::block;
+use gen_core::byte;
+use gen_core::cp;
+use gen_core::cut;
+use gen_core::deref;
+use gen_core::field;
+use gen_core::index;
+use gen_core::mv;
+use gen_core::num;
+use gen_core::payload;
+use gen_core::pl;
+use gen_core::put;
+use gen_core::temp;
+use gen_kinds::K_BYTE;
+use gen_kinds::K_CELL;
+use gen_kinds::K_CELLS;
+use gen_kinds::K_FLAG;
+use gen_kinds::K_OPT;
+use gen_kinds::K_PAIR;
+use gen_kinds::K_PARCEL;
+use gen_kinds::K_ROW;
+use gen_kinds::K_SIZE;
+use gen_kinds::PAIR;
+use gen_kinds::PARCEL;
+use gen_kinds::plain;
+use gen_kinds::type_of;
+use gen_run::Batch;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::maybe;
+use gen_values::Dice;
+use gen_values::below;
+use gen_values::chance;
+use gen_values::one_of;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+
+// Which arguments the calls of a family use: values, whole variables lent, or
+// parts of variables lent.
+pub const VALUES: u64 = 0;
+pub const ROOTS: u64 = 1;
+pub const PLACES: u64 = 2;
+
+const OWNERS: [u64; 5] = [4,5,6,7,8];
+const FULL: u64 = 3;
+const GONE: u64 = 0;
+// A failure where an operand or a number of a variable is expected.
+const NONE: u64 = 18446744073709551615;
+const NOT: usize = 1000000;
+
+// How a block ends. The depth of the loop is always 0, because loops do not
+// nest here.
+const FALL: u64 = 0;
+const LEAVE: u64 = 1;
+const AGAIN: u64 = 2;
+const RETURN: u64 = 3;
+
+// Words for each variable. The mode is LOCAL when it is not a parameter, and
+// a kept variable is there for the result.
+const VAR: usize = 5;
+const V_ID: usize = 0;
+const V_KIND: usize = 1;
+const V_MODE: usize = 2;
+const V_MUTABLE: usize = 3;
+const V_KEPT: usize = 4;
+const LOCAL: u64 = 9;
+
+struct Gen {
+    d: Dice,
+    family: u64,
+    // Percentage of decisions that ignore the tracked state.
+    slip: u64,
+    // Kind and mode of every parameter. Those of function f are the pairs
+    // from starts[f] to starts[f+1]. `rets` has one more than the kind of the
+    // result, or 0.
+    params: Vec<u64>,
+    starts: Vec<u64>,
+    rets: Vec<u64>,
+    me: usize,
+    vars: Vec<u64>,
+    // How often each variable was changed.
+    turns: Vec<u64>,
+    // The state at the head of the enclosing loop.
+    looped: bool,
+    head: Vec<u64>,
+    // Variables that the arguments so far lend at all, and lend or move alone.
+    lent: Vec<u64>,
+    alone: Vec<u64>,
+    // Variables of which only parts are lent, with the last part.
+    parts: Vec<u64>,
+}
+
+fn generator(seed: u64, family: u64) -> Gen uses alloc {
+    Gen { d: Dice { state: seed }, family: family, slip: 0, params: vec_new(), starts: vec_new(), rets: vec_new(), me: 0, vars: vec_new(),
+        turns: vec_new(), looped: false, head: vec_new(), lent: vec_new(), alone: vec_new(), parts: vec_new() }
+}
+
+fn clear(v: &mut Vec<u64>) { cut(&mut v,0); }
+fn copied(v: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..v.len() { put(&mut out,v[i]); }
+    out
+}
+fn refill(v: &mut Vec<u64>, from: &[u64]) uses alloc {
+    cut(&mut v,0);
+    for i in 0usize..from.len() { put(&mut v,from[i]); }
+}
+fn has(v: &[u64], x: u64) -> bool {
+    for i in 0usize..v.len() { if v[i] == x { return true; } }
+    false
+}
+fn bit(s: u64, n: usize) -> bool { if n == 0 { s & 1 != 0 } else { s & 2 != 0 } }
+fn mask(n: usize) -> u64 { if n == 0 { 1 } else { 2 } }
+
+// ---- Signatures --------------------------------------------------------------
+
+fn parameter(g: &mut Gen, k: u64, mode: u64) uses alloc { put(&mut g.params,k); put(&mut g.params,mode); }
+fn boxes(g: &Gen, from: usize) -> usize {
+    let mut n = 0usize;
+    let mut i = 2*from;
+    while i < g.params.len() { if g.params[i] == K_CELL && g.params[i+1] == PARAMMODE_VALUE { n += 1; } i += 2; }
+    n
+}
+fn takes_pair(g: &Gen, from: usize, end: usize) -> bool {
+    for i in from..end { if g.params[2*i] == K_PAIR && g.params[2*i+1] == PARAMMODE_VALUE { return true; } }
+    false
+}
+fn signature(g: &mut Gen, main: bool) uses alloc {
+    let v = PARAMMODE_VALUE;
+    let from = g.params.len()/2;
+    put(&mut g.starts,from as u64);
+    // The first parameter bounds the depth of a recursion.
+    parameter(&mut g,K_BYTE,v);
+    if main {
+        parameter(&mut g,K_FLAG,v);
+        parameter(&mut g,K_FLAG,v);
+        parameter(&mut g,K_SIZE,v);
+        for i in 0usize..2 { let k = one_of(&mut g.d,&OWNERS); parameter(&mut g,k,v); }
+    }
+    if g.family == PLACES {
+        // Arrays and pairs to lend parts of, and callees with several loans.
+        if main {
+            parameter(&mut g,K_CELLS,v);
+            parameter(&mut g,K_PAIR,v);
+        } else {
+            let n = 1+below(&mut g.d,3);
+            for i in 0usize..n {
+                let kinds = [K_OPT,K_OPT,K_OPT,K_CELL,K_CELL,K_BYTE,K_CELLS,K_PAIR];
+                let modes = [PARAMMODE_REF,PARAMMODE_REFMUT,PARAMMODE_REFMUT];
+                let k = one_of(&mut g.d,&kinds);
+                let m = one_of(&mut g.d,&modes);
+                parameter(&mut g,k,m);
+            }
+        }
+    }
+    let n = 1+below(&mut g.d,3);
+    for i in 0usize..n {
+        let small = [K_BYTE,K_FLAG,K_SIZE,K_ROW];
+        let modes = [v,v,PARAMMODE_REF,PARAMMODE_REFMUT,PARAMMODE_REFMUT];
+        let mut k = 0u64;
+        if chance(&mut g.d,75) { k = one_of(&mut g.d,&OWNERS); } else { k = one_of(&mut g.d,&small); }
+        let mut m = v;
+        if !main && g.family != VALUES { m = one_of(&mut g.d,&modes); }
+        parameter(&mut g,k,m);
+    }
+    let mut ret = 0u64;
+    if !chance(&mut g.d,20) {
+        let kinds = [K_BYTE,K_FLAG,K_SIZE,K_ROW,K_CELL,K_CELL,K_OPT,K_OPT,K_PAIR,K_PARCEL,K_CELLS];
+        ret = one_of(&mut g.d,&kinds)+1;
+    }
+    put(&mut g.rets,ret);
+    // A box can only come from an argument.
+    let end = g.params.len()/2;
+    let mut want = 0usize;
+    if ret == K_CELL+1 { want = 1; }
+    if ret == K_PAIR+1 && !takes_pair(&g,from,end) { want = 2; }
+    while boxes(&g,from) < want { parameter(&mut g,K_CELL,v); }
+}
+
+// ---- Variables ---------------------------------------------------------------
+
+fn enter(g: &mut Gen, st: &mut Vec<u64>, id: u64, k: u64, mode: u64, mutable: bool) -> usize uses alloc {
+    put(&mut g.vars,id);
+    put(&mut g.vars,k);
+    put(&mut g.vars,mode);
+    put(&mut g.vars,if mutable { 1u64 } else { 0u64 });
+    put(&mut g.vars,0);
+    put(&mut g.turns,0);
+    put(&mut st,FULL);
+    st.len()-1
+}
+fn count(g: &Gen) -> usize { g.vars.len()/VAR }
+fn id_of(g: &Gen, i: usize) -> u64 { g.vars[VAR*i+V_ID] }
+fn kind_of(g: &Gen, i: usize) -> u64 { g.vars[VAR*i+V_KIND] }
+fn mode_of(g: &Gen, i: usize) -> u64 { g.vars[VAR*i+V_MODE] }
+fn mutable(g: &Gen, i: usize) -> bool { g.vars[VAR*i+V_MUTABLE] == 1 }
+fn kept(g: &Gen, i: usize) -> bool { g.vars[VAR*i+V_KEPT] == 1 }
+fn owned(g: &Gen, i: usize) -> bool { mode_of(&g,i) != PARAMMODE_REF && mode_of(&g,i) != PARAMMODE_REFMUT }
+fn turned(g: &mut Gen, i: usize) { let n = g.turns[i]; g.turns[i] = n+1; }
+fn shorten(g: &mut Gen, n: usize) { cut(&mut g.vars,VAR*n); cut(&mut g.turns,n); }
+fn slips(g: &mut Gen) -> bool { let p = g.slip; chance(&mut g.d,p) }
+fn half(g: &Gen, i: usize, n: usize) -> Place { field(pl(id_of(&g,i)),n as u64) }
+
+// Whether variable i may be used up here: nothing later expects it.
+fn spare(g: &Gen, i: usize, last: bool) -> bool {
+    let needed = g.looped && i < g.head.len() && g.head[i] != GONE;
+    owned(&g,i) && (last || !kept(&g,i) && !needed) && !has(&g.lent,i as u64)
+}
+// Whether variable i can still be lent, alone or not.
+fn free(g: &Gen, i: usize, single: bool) -> bool {
+    if single { mutable(&g,i) && !has(&g.lent,i as u64) } else { !has(&g.alone,i as u64) }
+}
+// Another part of a variable that has only lent parts is still free.
+fn other(g: &Gen, i: usize, n: usize, single: bool) -> bool {
+    if free(&g,i,single) { return true; }
+    if !mutable(&g,i) && single { return false; }
+    let mut k = 0usize;
+    while k < g.parts.len() { if g.parts[k] == i as u64 && g.parts[k+1] == n as u64 { return true; } k += 2; }
+    false
+}
+
+// What a use asks of a variable.
+const TO_DROP: u64 = 0;
+const TO_DROP_HALF: u64 = 1;
+const TO_FILL: u64 = 2;
+const TO_FILL_HALF: u64 = 3;
+const TO_EXCHANGE: u64 = 4;
+const TO_SPLIT: u64 = 5;
+const TO_USE: u64 = 6;
+const TO_USE_LAST: u64 = 7;
+const TO_LEND: u64 = 8;
+const TO_LEND_HALF: u64 = 9;
+const TO_LEND_ELEMENT: u64 = 10;
+
+fn good(g: &Gen, st: &[u64], i: usize, rule: u64, n: usize, single: bool) -> bool {
+    let k = kind_of(&g,i);
+    let s = st[i];
+    if rule == TO_DROP { return s == FULL && (spare(&g,i,false) || (k == K_OPT || k == K_PARCEL || k == K_CELLS) && mutable(&g,i)); }
+    if rule == TO_DROP_HALF { return bit(s,n) && mutable(&g,i) && spare(&g,i,false); }
+    if rule == TO_FILL { return mutable(&g,i) && (s == GONE || plain(k)); }
+    if rule == TO_FILL_HALF { return mutable(&g,i) && !bit(s,n) && bit(s,1-n); }
+    if rule == TO_EXCHANGE { return mutable(&g,i) && s == FULL && !kept(&g,i); }
+    if rule == TO_SPLIT { return s == FULL && spare(&g,i,false); }
+    if rule == TO_USE || rule == TO_USE_LAST {
+        if s != FULL { return false; }
+        if plain(k) { return !has(&g.alone,i as u64); }
+        return spare(&g,i,rule == TO_USE_LAST);
+    }
+    if rule == TO_LEND { return s == FULL && free(&g,i,single); }
+    if rule == TO_LEND_HALF { return bit(s,n) && other(&g,i,1-n,single); }
+    s == FULL && other(&g,i,2,single)
+}
+// A variable of kind k that the rule admits. A slip takes any variable of the
+// kind. The answer is NOT when there is none.
+fn pick(g: &mut Gen, st: &[u64], k: u64, rule: u64, n: usize, single: bool) -> usize uses alloc {
+    let slip = slips(&mut g);
+    let mut all: Vec<u64> = vec_new();
+    for i in 0usize..count(&g) {
+        if kind_of(&g,i) == k && (slip || good(&g,&st,i,rule,n,single)) { put(&mut all,i as u64); }
+    }
+    if all.len() == 0 { return NOT; }
+    one_of(&mut g.d,&all) as usize
+}
+fn of_kind(g: &Gen, k: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..count(&g) { if kind_of(&g,i) == k { put(&mut out,id_of(&g,i)); } }
+    out
+}
+
+// ---- Values ------------------------------------------------------------------
+
+// A value of kind k, moved or built from what is live. Without one the answer
+// is NONE and the caller gives up the block c.
+fn make(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>, k: u64, last: bool, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut best = NOT;
+    if last {
+        let mut i = count(&g);
+        while i > 0 { i -= 1; if kept(&g,i) && kind_of(&g,i) == k && st[i] == FULL { best = i; } }
+    }
+    let mut found = best;
+    if best == NOT || slips(&mut g) { found = pick(&mut g,&st,k,if last { TO_USE_LAST } else { TO_USE },0,false); }
+    if found != NOT && (k == K_CELL || best != NOT || chance(&mut g.d,75)) {
+        let x = id_of(&g,found);
+        if plain(k) { return cp(x); }
+        st[found] = GONE;
+        turned(&mut g,found);
+        put(&mut g.alone,found as u64);
+        put(&mut g.lent,found as u64);
+        return mv(x);
+    }
+    if k == K_BYTE { return byte(below(&mut g.d,8) as u64); }
+    if k == K_SIZE { return num(below(&mut g.d,2) as u64); }
+    if k == K_FLAG { return gen_core::flag(chance(&mut g.d,50)); }
+    if k == K_CELL { return NONE; }
+    // An option or an enum can also be made without a box.
+    let mut cells = 0usize;
+    for i in 0usize..count(&g) { if kind_of(&g,i) == K_CELL && st[i] == FULL && spare(&g,i,last) { cells += 1; } }
+    let mut xs = [0u64;3];
+    if k == K_OPT {
+        if cells == 0 || chance(&mut g.d,40) {
+            let t = temp(&mut b,type_of(k));
+            gen_core::let_none(&mut b,c,t);
+            return mv(t);
+        }
+        xs[0] = make(&mut b,&mut g,c,&mut st,K_CELL,last,fuel-1);
+        if xs[0] == NONE { return NONE; }
+        let t = temp(&mut b,type_of(k));
+        gen_core::let_some(&mut b,c,t,xs[0]);
+        return mv(t);
+    }
+    let mut kinds = [K_CELL,K_CELL,K_CELL];
+    let mut n = 2usize;
+    let mut variant = 0usize;
+    if k == K_PARCEL {
+        variant = below(&mut g.d,1+(if cells < 2 { cells } else { 2usize }));
+        if variant == 0 { n = 0; }
+        if variant == 1 { n = 1; }
+        if variant == 2 { n = 3; kinds[1] = K_BYTE; }
+    }
+    if k == K_ROW { kinds[0] = K_BYTE; kinds[1] = K_BYTE; }
+    if k == K_CELLS { kinds[0] = K_OPT; kinds[1] = K_OPT; }
+    for i in 0usize..n {
+        xs[i] = make(&mut b,&mut g,c,&mut st,kinds[i],last,fuel-1);
+        if xs[i] == NONE { return NONE; }
+    }
+    if k == K_ROW {
+        for i in 0usize..2 {
+            let t = temp(&mut b,maybe(BYTE));
+            if chance(&mut g.d,80) { gen_core::let_some(&mut b,c,t,xs[i]); } else { gen_core::let_none(&mut b,c,t); }
+            xs[i] = cp(t);
+        }
+    }
+    let t = temp(&mut b,type_of(k));
+    if k == K_PAIR { gen_core::let_struct(&mut b,c,t,PAIR,&xs[0..n]); }
+    else if k == K_PARCEL { gen_core::let_variant(&mut b,c,t,PARCEL,variant as u64,&xs[0..n]); }
+    else { gen_core::let_array(&mut b,c,t,&xs[0..n]); }
+    if plain(k) { cp(t) } else { mv(t) }
+}
+const SMALL: usize = 8;
+// The same outside an argument list.
+fn build(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>, k: u64, last: bool) -> u64 uses alloc {
+    clear(&mut g.lent);
+    clear(&mut g.alone);
+    let made = make(&mut b,&mut g,c,&mut st,k,last,SMALL);
+    clear(&mut g.lent);
+    clear(&mut g.alone);
+    made
+}
+
+// ---- Paths -------------------------------------------------------------------
+
+// Drop what is live outside the target, and refill what is missing.
+fn settle(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>, to: &[u64]) uses alloc {
+    let size = st.len();
+    for i in 0usize..size {
+        let k = kind_of(&g,i);
+        let now = st[i];
+        let want = if i < to.len() { to[i] } else { GONE };
+        if plain(k) || now == want || slips(&mut g) { continue; }
+        turned(&mut g,i);
+        if want == GONE && now == FULL {
+            gen_core::drop_place(&mut b,c,pl(id_of(&g,i)));
+            st[i] = GONE;
+        } else if k == K_PAIR && now != GONE {
+            for n in 0usize..2 {
+                if bit(now,n) && !bit(want,n) {
+                    gen_core::drop_place(&mut b,c,half(&g,i,n));
+                    st[i] = st[i] & mask(1-n);
+                } else if !bit(now,n) && bit(want,n) {
+                    let more = block(&mut b);
+                    let x = build(&mut b,&mut g,more,&mut st,K_CELL,false);
+                    if x != NONE {
+                        gen_core::append(&mut b,c,more);
+                        gen_core::assign(&mut b,c,half(&g,i,n),x);
+                        st[i] = st[i] | mask(n);
+                    }
+                }
+            }
+        } else if want == FULL && (mutable(&g,i) || slips(&mut g)) {
+            let more = block(&mut b);
+            let x = build(&mut b,&mut g,more,&mut st,k,false);
+            if x != NONE {
+                gen_core::append(&mut b,c,more);
+                gen_core::assign(&mut b,c,pl(id_of(&g,i)),x);
+                st[i] = FULL;
+            }
+        }
+    }
+    for i in 0usize..size { st[i] = if plain(kind_of(&g,i)) { FULL } else if i < to.len() { to[i] } else { GONE }; }
+}
+
+// The state in which every loan is whole and nothing else is left.
+fn closed(g: &Gen) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..count(&g) { put(&mut out,if owned(&g,i) { GONE } else { FULL }); }
+    out
+}
+
+fn finish(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>) uses alloc {
+    let looped = g.looped;
+    g.looped = false;
+    // Loans are refilled first, while boxes are left.
+    let mut whole = copied(&st);
+    for i in 0usize..count(&g) { if mode_of(&g,i) == PARAMMODE_REFMUT { whole[i] = FULL; } }
+    settle(&mut b,&mut g,c,&mut st,&whole);
+    let ret = g.rets[g.me];
+    if ret == 0 {
+        let to = closed(&g);
+        settle(&mut b,&mut g,c,&mut st,&to);
+        gen_core::return_unit(&mut b,c);
+    } else {
+        let k = ret-1;
+        let more = block(&mut b);
+        let x = build(&mut b,&mut g,more,&mut st,k,true);
+        if x == NONE { gen_core::dead_end(&mut b,c); }
+        else {
+            gen_core::append(&mut b,c,more);
+            let t = temp(&mut b,type_of(k));
+            gen_core::let_use(&mut b,c,t,x);
+            let to = closed(&g);
+            settle(&mut b,&mut g,c,&mut st,&to);
+            gen_core::give_back(&mut b,c,if plain(k) { cp(t) } else { mv(t) });
+        }
+    }
+    g.looped = looped;
+}
+
+fn code(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>, depth: usize, exit: u64, top: bool, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut n = 0usize;
+    if top { n = 3+below(&mut g.d,4); } else { n = below(&mut g.d,3); }
+    while n > 0 {
+        n -= 1;
+        let mut tries = 12usize;
+        while tries > 0 {
+            tries -= 1;
+            let old_state = copied(&st);
+            let old_turns = copied(&g.turns);
+            let done = action(&mut b,&mut g,&mut st,depth,fuel-1);
+            if done != 0 {
+                gen_core::append(&mut b,c,done);
+                break;
+            }
+            gen_core::drop_pending(&mut b);
+            refill(&mut st,&old_state);
+            shorten(&mut g,st.len());
+            refill(&mut g.turns,&old_turns);
+        }
+    }
+    if exit == RETURN { finish(&mut b,&mut g,c,&mut st); }
+    if exit == LEAVE || exit == AGAIN {
+        let head = copied(&g.head);
+        settle(&mut b,&mut g,c,&mut st,&head);
+        if exit == LEAVE { gen_core::leave(&mut b,c,0); } else { gen_core::again(&mut b,c,0); }
+    }
+}
+
+// The variables of a nested path end with it.
+fn close(b: &mut Builder, g: &mut Gen, c: u64, s: &mut Vec<u64>, n: usize, exit: u64) uses alloc {
+    if exit == FALL {
+        let to = copied(&s[0..n]);
+        settle(&mut b,&mut g,c,&mut s,&to);
+    }
+    cut(&mut s,n);
+    shorten(&mut g,n);
+}
+
+// Up to three paths from one place: their states one after another, their
+// code and how they end.
+struct Paths { n: usize, states: Vec<u64>, code: [u64; 3], exit: [u64; 3] }
+fn no_paths() -> Paths uses alloc { Paths { n: 0, states: vec_new(), code: [0u64;3], exit: [0u64;3] } }
+fn arrived(w: &mut Paths, s: &[u64], c: u64, exit: u64) uses alloc {
+    for i in 0usize..s.len() { put(&mut w.states,s[i]); }
+    w.code[w.n] = c;
+    w.exit[w.n] = exit;
+    w.n += 1;
+}
+fn path(b: &mut Builder, g: &mut Gen, w: &mut Paths, st: &[u64], depth: usize, exit: u64, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut s = copied(&st);
+    let c = block(&mut b);
+    code(&mut b,&mut g,c,&mut s,depth,exit,false,fuel-1);
+    close(&mut b,&mut g,c,&mut s,st.len(),exit);
+    arrived(&mut w,&s,c,exit);
+}
+// Close the paths so that they agree on what is live.
+fn join(b: &mut Builder, g: &mut Gen, st: &mut Vec<u64>, w: &Paths) uses alloc {
+    let n = st.len();
+    for i in 0usize..n {
+        let mut all = FULL;
+        for j in 0usize..w.n { if w.exit[j] == FALL { all = all & w.states[j*n+i]; } }
+        if kind_of(&g,i) != K_PAIR && all != FULL { all = GONE; }
+        st[i] = all;
+    }
+    for j in 0usize..w.n {
+        if w.exit[j] == FALL {
+            let mut s = copied(&w.states[j*n..(j+1)*n]);
+            settle(&mut b,&mut g,w.code[j],&mut s,&st);
+        }
+    }
+}
+// How a nested path ends. One path always falls through.
+fn ending(g: &mut Gen) -> u64 {
+    let n = below(&mut g.d,12);
+    if n == 0 { return RETURN; }
+    if g.looped && (n == 1 || n == 2) {
+        // The one loop around.
+        let depth = below(&mut g.d,1);
+        return if n == 1 { LEAVE } else { AGAIN };
+    }
+    FALL
+}
+
+// ---- Places ------------------------------------------------------------------
+
+// The check of an index into an array. The answer is the local that holds it.
+fn element(b: &mut Builder, g: &mut Gen, c: u64, root: Place) -> u64 uses alloc {
+    let d = temp(&mut b,SIZE);
+    let sizes = of_kind(&g,K_SIZE);
+    let mut i = 0u64;
+    if sizes.len() > 0 && chance(&mut g.d,60) { i = cp(one_of(&mut g.d,&sizes)); }
+    else if chance(&mut g.d,4) { i = num(2); }
+    else { i = num(below(&mut g.d,2) as u64); }
+    gen_core::check_index(&mut b,c,d,i,root);
+    d
+}
+// A byte inside variable i, with the checks on the way. The local of the
+// answer is NOWHERE when there is none.
+fn inner(b: &mut Builder, g: &mut Gen, c: u64, st: &[u64], i: usize) -> Place uses alloc {
+    let x = pl(id_of(&g,i));
+    let k = kind_of(&g,i);
+    let whole = st[i] == FULL || slips(&mut g);
+    let failed = pl(NOWHERE);
+    if k == K_BYTE { return x; }
+    if k == K_PAIR {
+        let n = below(&mut g.d,2);
+        if bit(st[i],n) || slips(&mut g) { return deref(half(&g,i,n)); }
+        return failed;
+    }
+    if !whole || k == K_FLAG || k == K_SIZE { return failed; }
+    if k == K_CELL { return deref(x); }
+    if k == K_OPT {
+        gen_core::check_variant(&mut b,c,x,1);
+        return deref(payload(x,1,0));
+    }
+    if k == K_PARCEL {
+        let which = below(&mut g.d,4) as u64;
+        let n = if which == 0 { 1u64 } else { 2u64 };
+        let part = if which == 0 { 0u64 } else { which-1 };
+        gen_core::check_variant(&mut b,c,x,n);
+        let p = payload(x,n,part);
+        return if part == 1 { p } else { deref(p) };
+    }
+    let e = index(x,element(&mut b,&mut g,c,x));
+    gen_core::check_variant(&mut b,c,e,1);
+    let p = payload(e,1,0);
+    if k == K_ROW { p } else { deref(p) }
+}
+fn condition(b: &mut Builder, g: &mut Gen, c: u64) -> u64 uses alloc {
+    let flags = of_kind(&g,K_FLAG);
+    if flags.len() > 0 && chance(&mut g.d,60) { return cp(one_of(&mut g.d,&flags)); }
+    let bytes = of_kind(&g,K_BYTE);
+    let t = temp(&mut b,BOOL);
+    let ops = [BINOP_EQ,BINOP_LT,BINOP_GT];
+    let op = one_of(&mut g.d,&ops);
+    let x = one_of(&mut g.d,&bytes);
+    let n = below(&mut g.d,4) as u64;
+    gen_core::let_bin(&mut b,c,t,op,cp(x),byte(n));
+    cp(t)
+}
+
+// ---- Actions -----------------------------------------------------------------
+
+// One step of a path as a new block, or 0 when it has no place here.
+fn action(b: &mut Builder, g: &mut Gen, st: &mut Vec<u64>, depth: usize, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let what = below(&mut g.d,24);
+    let c = block(&mut b);
+    if what <= 1 {
+        let k = one_of(&mut g.d,&OWNERS);
+        let i = pick(&mut g,&st,k,TO_DROP,0,false);
+        if i == NOT { return 0; }
+        st[i] = GONE;
+        turned(&mut g,i);
+        gen_core::drop_place(&mut b,c,pl(id_of(&g,i)));
+        return c;
+    }
+    if what == 2 {
+        let n = below(&mut g.d,2);
+        let i = pick(&mut g,&st,K_PAIR,TO_DROP_HALF,n,false);
+        if i == NOT { return 0; }
+        st[i] = st[i] & mask(1-n);
+        turned(&mut g,i);
+        gen_core::drop_place(&mut b,c,half(&g,i,n));
+        return c;
+    }
+    if what <= 4 {
+        // Fill an empty variable, or replace a plain one.
+        let kinds = [K_BYTE,K_FLAG,K_SIZE,K_ROW,K_CELL,K_OPT,K_PAIR,K_PARCEL,K_CELLS];
+        let k = one_of(&mut g.d,&kinds);
+        let i = pick(&mut g,&st,k,TO_FILL,0,false);
+        if i == NOT { return 0; }
+        let x = build(&mut b,&mut g,c,&mut st,k,false);
+        if x == NONE { return 0; }
+        st[i] = FULL;
+        turned(&mut g,i);
+        gen_core::assign(&mut b,c,pl(id_of(&g,i)),x);
+        return c;
+    }
+    if what == 5 {
+        let n = below(&mut g.d,2);
+        let i = pick(&mut g,&st,K_PAIR,TO_FILL_HALF,n,false);
+        if i == NOT { return 0; }
+        let x = build(&mut b,&mut g,c,&mut st,K_CELL,false);
+        if x == NONE { return 0; }
+        st[i] = st[i] | mask(n);
+        turned(&mut g,i);
+        gen_core::assign(&mut b,c,half(&g,i,n),x);
+        return c;
+    }
+    if what == 6 {
+        // Exchange a whole value, also behind a loan.
+        let k = one_of(&mut g.d,&OWNERS);
+        let i = pick(&mut g,&st,k,TO_EXCHANGE,0,false);
+        if i == NOT { return 0; }
+        clear(&mut g.lent);
+        clear(&mut g.alone);
+        put(&mut g.lent,i as u64);
+        put(&mut g.alone,i as u64);
+        let x = make(&mut b,&mut g,c,&mut st,k,false,SMALL);
+        if x == NONE { return 0; }
+        turned(&mut g,i);
+        gen_core::drop_place(&mut b,c,pl(id_of(&g,i)));
+        gen_core::assign(&mut b,c,pl(id_of(&g,i)),x);
+        return c;
+    }
+    if what <= 9 {
+        // Read or write inside a variable, and perhaps something between the
+        // checks and the use.
+        let all = count(&g);
+        let i = below(&mut g.d,all);
+        let p = inner(&mut b,&mut g,c,&st,i);
+        if p.local == NOWHERE { return 0; }
+        let n = st.len();
+        let turn = g.turns[i];
+        if chance(&mut g.d,25) {
+            let more = action(&mut b,&mut g,&mut st,0,fuel-1);
+            if more == 0 { return 0; }
+            gen_core::append(&mut b,c,more);
+        }
+        let still = g.turns[i] == turn && i < n;
+        if !still && !slips(&mut g) { return 0; }
+        if (mutable(&g,i) || slips(&mut g)) && chance(&mut g.d,50) {
+            gen_core::assign(&mut b,c,p,byte(below(&mut g.d,8) as u64));
+        } else {
+            let t = temp(&mut b,BYTE);
+            gen_core::let_load(&mut b,c,t,p);
+            let at = enter(&mut g,&mut st,t,K_BYTE,LOCAL,false);
+        }
+        return c;
+    }
+    if what >= 14 {
+        let later = g.rets.len()-g.me-1;
+        if later == 0 || chance(&mut g.d,30) {
+            if depth == 0 { return 0; }
+            return recursion(&mut b,&mut g,c,&mut st);
+        }
+        let target = g.me+1+below(&mut g.d,later);
+        if !call(&mut b,&mut g,c,&mut st,target,NOWHERE) { return 0; }
+        return c;
+    }
+    if depth == 0 { return 0; }
+    if what == 10 {
+        let state = copied(&st);
+        let cond = condition(&mut b,&mut g,c);
+        let end = ending(&mut g);
+        let turn = chance(&mut g.d,50);
+        let mut w = no_paths();
+        path(&mut b,&mut g,&mut w,&state,depth-1,if turn { FALL } else { end },fuel-1);
+        path(&mut b,&mut g,&mut w,&state,depth-1,if turn { end } else { FALL },fuel-1);
+        join(&mut b,&mut g,&mut st,&w);
+        gen_core::branch(&mut b,c,cond,w.code[0],w.code[1]);
+        return c;
+    }
+    if what <= 12 { return take_apart(&mut b,&mut g,c,&mut st,depth,fuel-1); }
+    if g.looped { return 0; }
+    // A counted loop.
+    let left = gen_core::local(&mut b,b"left",0,BYTE,true);
+    let more = temp(&mut b,BOOL);
+    let less = temp(&mut b,BYTE);
+    let times = 1+below(&mut g.d,3) as u64;
+    let state = copied(&st);
+    refill(&mut g.head,&state);
+    g.looped = true;
+    let body = block(&mut b);
+    gen_core::let_bin(&mut b,body,less,BINOP_SUBWRAP,cp(left),byte(1));
+    gen_core::assign(&mut b,body,pl(left),cp(less));
+    let mut s = copied(&state);
+    code(&mut b,&mut g,body,&mut s,depth-1,FALL,false,fuel-1);
+    settle(&mut b,&mut g,body,&mut s,&state);
+    close(&mut b,&mut g,body,&mut s,state.len(),FALL);
+    g.looped = false;
+    let head = block(&mut b);
+    gen_core::let_bin(&mut b,head,more,BINOP_GT,cp(left),byte(0));
+    gen_core::let_use(&mut b,c,left,byte(times));
+    gen_core::repeat(&mut b,c,head,cp(more),body);
+    c
+}
+
+// Take an option or an enum apart. Its cases come in either order, and the
+// last one may stand for all that are left.
+fn take_apart(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>, depth: usize, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let kinds = [K_OPT,K_PARCEL];
+    let k = one_of(&mut g.d,&kinds);
+    let i = pick(&mut g,&st,k,TO_SPLIT,0,false);
+    if i == NOT { return 0; }
+    st[i] = GONE;
+    turned(&mut g,i);
+    let state = copied(&st);
+    let cases = if k == K_OPT { 2usize } else { 3usize };
+    let reverse = chance(&mut g.d,50);
+    let wild = chance(&mut g.d,20);
+    let mut w = no_paths();
+    // The bindings of each case, and how many there are.
+    let mut binds = [NOWHERE;9];
+    for j in 0usize..cases {
+        let fields = if reverse { cases-1-j } else { j };
+        let mut s = copied(&state);
+        let mut exit = FALL;
+        if j > 0 { exit = ending(&mut g); }
+        for part in 0usize..fields {
+            let x = temp(&mut b,type_of(K_CELL));
+            if chance(&mut g.d,75) {
+                binds[3*j+2*part] = x;
+                let at = enter(&mut g,&mut s,x,K_CELL,LOCAL,false);
+            }
+        }
+        if wild && j == cases-1 {
+            cut(&mut s,state.len());
+            shorten(&mut g,state.len());
+        }
+        let d = block(&mut b);
+        code(&mut b,&mut g,d,&mut s,depth-1,exit,false,fuel-1);
+        close(&mut b,&mut g,d,&mut s,state.len(),exit);
+        arrived(&mut w,&s,d,exit);
+    }
+    join(&mut b,&mut g,&mut st,&w);
+    for j in 0usize..cases {
+        let fields = if reverse { cases-1-j } else { j };
+        // The byte between the two boxes has no name.
+        let n = if fields == 2 { 3usize } else { fields };
+        if wild && j == cases-1 { gen_core::on_any(&mut b,w.code[j]); }
+        else if k == K_OPT && fields == 0 { gen_core::on_none(&mut b,w.code[j]); }
+        else { gen_core::on_variant(&mut b,fields as u64,&binds[3*j..3*j+n],w.code[j]); }
+    }
+    gen_core::switch(&mut b,c,mv(id_of(&g,i)));
+    c
+}
+
+// The function calls itself while its first parameter is positive.
+fn recursion(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>) -> u64 uses alloc {
+    let bound = id_of(&g,0);
+    let more = temp(&mut b,BOOL);
+    let less = temp(&mut b,BYTE);
+    let mut s = copied(&st);
+    let yes = block(&mut b);
+    gen_core::let_bin(&mut b,yes,less,BINOP_SUBWRAP,cp(bound),byte(1));
+    // Without the decrement the depth limit ends the run.
+    let next = if chance(&mut g.d,8) { bound } else { less };
+    let me = g.me;
+    if !call(&mut b,&mut g,yes,&mut s,me,next) { return 0; }
+    close(&mut b,&mut g,yes,&mut s,st.len(),FALL);
+    let no = block(&mut b);
+    let mut w = no_paths();
+    arrived(&mut w,&s,yes,FALL);
+    arrived(&mut w,&st,no,FALL);
+    join(&mut b,&mut g,&mut st,&w);
+    gen_core::let_bin(&mut b,c,more,BINOP_GT,cp(bound),byte(0));
+    gen_core::branch(&mut b,c,cp(more),yes,no);
+    c
+}
+
+// ---- Calls -------------------------------------------------------------------
+
+// A place of kind k to lend. Its local is NOWHERE when there is none.
+fn loan(b: &mut Builder, g: &mut Gen, c: u64, st: &[u64], k: u64, single: bool) -> Place uses alloc {
+    let failed = pl(NOWHERE);
+    let mut deep = false;
+    if g.family == PLACES { deep = chance(&mut g.d,75); }
+    let mut i = 0usize;
+    let mut p = failed;
+    if deep && k == K_CELL {
+        let n = below(&mut g.d,2);
+        i = pick(&mut g,&st,K_PAIR,TO_LEND_HALF,n,single);
+        if i == NOT { return failed; }
+        let mut left: Vec<u64> = vec_new();
+        let mut j = 0usize;
+        while j < g.parts.len() {
+            if g.parts[j] != i as u64 { put(&mut left,g.parts[j]); put(&mut left,g.parts[j+1]); }
+            j += 2;
+        }
+        refill(&mut g.parts,&left);
+        if !has(&g.lent,i as u64) { put(&mut g.parts,i as u64); put(&mut g.parts,n as u64); }
+        p = half(&g,i,n);
+    } else if deep && k == K_OPT {
+        i = pick(&mut g,&st,K_CELLS,TO_LEND_ELEMENT,0,single);
+        if i == NOT { return failed; }
+        if !has(&g.lent,i as u64) { put(&mut g.parts,i as u64); put(&mut g.parts,2); }
+        let root = pl(id_of(&g,i));
+        p = index(root,element(&mut b,&mut g,c,root));
+    } else if deep && k == K_BYTE {
+        let mut all: Vec<u64> = vec_new();
+        for j in 0usize..st.len() { if free(&g,j,single) { put(&mut all,j as u64); } }
+        if all.len() == 0 { return failed; }
+        i = one_of(&mut g.d,&all) as usize;
+        p = inner(&mut b,&mut g,c,&st,i);
+        if p.local == NOWHERE { return failed; }
+    } else {
+        i = pick(&mut g,&st,k,TO_LEND,0,single);
+        if i == NOT { return failed; }
+        p = pl(id_of(&g,i));
+    }
+    put(&mut g.lent,i as u64);
+    if single { put(&mut g.alone,i as u64); }
+    p
+}
+
+// Call the function `target`. With another `bound` than NOWHERE that local is
+// the first argument. The answer is whether there were arguments for it.
+fn call(b: &mut Builder, g: &mut Gen, c: u64, st: &mut Vec<u64>, target: usize, bound: u64) -> bool uses alloc {
+    clear(&mut g.lent);
+    clear(&mut g.alone);
+    clear(&mut g.parts);
+    let from = g.starts[target] as usize;
+    let end = g.starts[target+1] as usize;
+    for n in from..end {
+        let k = g.params[2*n];
+        let mode = g.params[2*n+1];
+        if n == from && bound != NOWHERE { gen_core::same(&mut b,bound); continue; }
+        if mode == PARAMMODE_VALUE {
+            let x = make(&mut b,&mut g,c,&mut st,k,false,SMALL);
+            if x == NONE { return false; }
+            gen_core::value(&mut b,x);
+            continue;
+        }
+        let p = loan(&mut b,&mut g,c,&st,k,mode == PARAMMODE_REFMUT);
+        if p.local == NOWHERE { return false; }
+        if mode == PARAMMODE_REF { gen_core::look(&mut b,p); } else { gen_core::lend(&mut b,p); }
+    }
+    for i in 0usize..g.alone.len() { let x = g.alone[i] as usize; turned(&mut g,x); }
+    clear(&mut g.alone);
+    clear(&mut g.lent);
+    if slips(&mut g) {
+        // Two arguments change places.
+        let x = below(&mut g.d,end-from);
+        let y = below(&mut g.d,end-from);
+        for i in 0usize..2 {
+            let one = b.pending[2*x+i];
+            b.pending[2*x+i] = b.pending[2*y+i];
+            b.pending[2*y+i] = one;
+        }
+    }
+    let ret = g.rets[target];
+    if ret == 0 { gen_core::call(&mut b,c,NOWHERE,target as u64); return true; }
+    let k = ret-1;
+    let t = temp(&mut b,type_of(k));
+    gen_core::call(&mut b,c,t,target as u64);
+    let i = enter(&mut g,&mut st,t,k,LOCAL,false);
+    // Often the result moves on to an empty variable.
+    if chance(&mut g.d,40) {
+        let j = pick(&mut g,&st,k,TO_FILL,0,false);
+        if j != NOT {
+            gen_core::assign(&mut b,c,pl(id_of(&g,j)),if plain(k) { cp(t) } else { mv(t) });
+            turned(&mut g,j);
+            st[j] = FULL;
+            if !plain(k) { st[i] = GONE; }
+        }
+    }
+    true
+}
+
+// ---- Functions and groups ----------------------------------------------------
+
+const DEEP: usize = 100000;
+
+fn function(b: &mut Builder, g: &mut Gen, me: usize) uses alloc {
+    let from = g.starts[me] as usize;
+    let end = g.starts[me+1] as usize;
+    let ret = g.rets[me];
+    gen_core::start(&mut b,b"f",me as u64+1,if ret == 0 { gen_types::UNIT } else { type_of(ret-1) },true);
+    g.me = me;
+    g.looped = false;
+    clear(&mut g.vars);
+    clear(&mut g.turns);
+    clear(&mut g.lent);
+    clear(&mut g.alone);
+    clear(&mut g.parts);
+    let mut st: Vec<u64> = vec_new();
+    for n in from..end {
+        let k = g.params[2*n];
+        let mode = g.params[2*n+1];
+        let id = gen_core::param(&mut b,b"p",(n-from) as u64+1,type_of(k),mode);
+        let at = enter(&mut g,&mut st,id,k,mode,mode == PARAMMODE_REFMUT);
+    }
+    let c = block(&mut b);
+    for i in 0usize..end-from {
+        let k = kind_of(&g,i);
+        if mode_of(&g,i) != PARAMMODE_VALUE { continue; }
+        if chance(&mut g.d,if plain(k) { 40u64 } else if g.family == PLACES { 85u64 } else { 65u64 }) {
+            let x = id_of(&g,i);
+            let y = gen_core::local(&mut b,b"v",i as u64+1,type_of(k),true);
+            gen_core::let_use(&mut b,c,y,if plain(k) { cp(x) } else { mv(x) });
+            if !plain(k) { st[i] = GONE; }
+            let at = enter(&mut g,&mut st,y,k,LOCAL,true);
+        }
+    }
+    let total = gen_core::local(&mut b,b"total",0,BYTE,true);
+    gen_core::let_use(&mut b,c,total,byte(0));
+    let at = enter(&mut g,&mut st,total,K_BYTE,LOCAL,true);
+    // What the result will be made of stays.
+    let mut cells = 0usize;
+    let mut pairs = 0usize;
+    if ret == K_CELL+1 { cells = 1; }
+    if ret == K_PAIR+1 { if takes_pair(&g,from,end) { pairs = 1; } else { cells = 2; } }
+    for i in 0usize..count(&g) {
+        if st[i] != FULL || !owned(&g,i) { continue; }
+        let k = kind_of(&g,i);
+        if k == K_CELL && cells > 0 { cells -= 1; g.vars[VAR*i+V_KEPT] = 1; }
+        if k == K_PAIR && pairs > 0 { pairs -= 1; g.vars[VAR*i+V_KEPT] = 1; }
+    }
+    code(&mut b,&mut g,c,&mut st,2,RETURN,true,DEEP);
+    gen_core::finish(&mut b,c);
+}
+
+// Generate one group. The answer is its depth, or 0 when a function has too
+// many locals: the decoder on the Lean side reads lists of fewer than 250
+// entries. The random numbers of such a group are used up all the same.
+fn functions(b: &mut Builder, g: &mut Gen) -> u64 uses alloc {
+    let first = gen_core::functions(&b);
+    clear(&mut g.params);
+    clear(&mut g.rets);
+    clear(&mut g.starts);
+    let n = 2+below(&mut g.d,3);
+    for k in 0usize..n { signature(&mut g,k == 0); }
+    let all = g.params.len()/2;
+    put(&mut g.starts,all as u64);
+    for k in 0usize..n { function(&mut b,&mut g,k); }
+    let depths = [2u64,5u64,8u64,12u64];
+    let depth = one_of(&mut g.d,&depths);
+    for k in first..first+n { if gen_core::local_count(&b,k) > 200 { gen_core::forget_functions(&mut b,first); return 0; } }
+    depth
+}
+
+pub fn three_digits(name: &mut Vec<u8>, k: usize) uses alloc {
+    assert k < 1000;
+    if k < 100 { core_types::put(&mut name,b"0"); }
+    if k < 10 { core_types::put(&mut name,b"0"); }
+    core_types::put_number(k as u64,&mut name);
+}
+
+pub fn mixed(folder: &[u8], family: u64, count_of: usize) -> Option<()> uses alloc,fs,io {
+    let mut g = generator(20261224+family,family);
+    for k in 0usize..count_of {
+        let mut t = gen_run::batch(&folder,false);
+        g.slip = (k%4) as u64;
+        for i in 0usize..3 {
+            let first = gen_core::functions(&t.b);
+            let mut depth = 0u64;
+            while depth == 0 { depth = functions(&mut t.b,&mut g); }
+            let start = t.rows.len();
+            for r in 0usize..8 {
+                let at = gen_run::open_row(&mut t);
+                for n in 0usize..g.starts[1] as usize { gen_kinds::value(&mut t.rows,g.params[2*n],r,10*(n as u64)); }
+                gen_run::close_row(&mut t,at);
+            }
+            gen_run::add(&mut t,first,depth,start)?;
+        }
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_word(b"values_ roots_ places_",family,&mut name);
+        three_digits(&mut name,k);
+        gen_run::write(&t,&name)?;
+    }
+    Some(())
+}

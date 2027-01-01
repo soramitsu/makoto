@@ -1,0 +1,788 @@
+// makoto-hol/1. Intuitionistic natural deduction over simply typed terms.
+// No imports from either dependent checker. Types, objects and derivations
+// are disjoint judgements. Derivations never occur in types or objects.
+const TYPE: usize = 1;
+const OBJECT: usize = 2;
+const PROOF: usize = 3;
+const ATOM: usize = 4;
+const ARR: usize = 5;
+const VAR: usize = 6;
+const SYMBOL: usize = 7;
+const ABS: usize = 8;
+const CALL: usize = 9;
+const ALL: usize = 10;
+const IMP: usize = 11;
+// Every bucket probe spends fuel. Keep chains short on a book with
+// several million interned terms. Equality still compares all fields.
+const SIZE: usize = 1048573;
+const PROP: usize = 0;
+#[derive(Copy)]
+struct Item { role: usize, val: usize, ty: usize }
+struct Book {
+    pos: usize,
+    start: usize,
+    end: usize,
+    height: usize,
+    count: usize,
+    names: Vec<usize>,
+    terms: Vec<usize>,
+    top: usize,
+    mark: usize,
+    slots: Vec<usize>,
+    visits: Vec<usize>,
+    epoch: usize,
+    fuel: usize,
+}
+fn charge(b: &mut Book, d: usize) -> Option<()> {
+    if b.fuel == 0 || d > 1024 { return None; }
+    b.fuel -= 1;
+    Some(())
+}
+fn kind(b: &Book, n: usize) -> usize { b.terms[n] }
+fn x(b: &Book, n: usize) -> usize { b.terms[n+1] }
+fn y(b: &Book, n: usize) -> usize { b.terms[n+2] }
+fn bucket(k: usize, l: usize, r: usize) -> usize {
+    (k*104729+(l%SIZE)*257+r%SIZE)%SIZE
+}
+// The name table retains the statement of a theorem. Its derivation
+// and the comparison with a required conclusion need only scratch
+// terms. Each insertion prepends one bucket entry, so pop in reverse
+// order. Keep capacity for reuse. No work is refunded.
+fn release(b: &mut Book) -> Option<()> {
+    // No walk result can refer to an index after it is reused.
+    // Every released suffix starts a new cache generation, even if
+    // cleanup stops partway through on an exhausted budget.
+    b.epoch += 1;
+    while b.top > b.mark {
+        charge(&mut b,0)?;
+        let i = b.top-6;
+        let h = bucket(kind(&b,i),x(&b,i),y(&b,i));
+        if b.slots[h] != i+1 { return None; }
+        b.slots[h] = b.terms[i+4];
+        b.top = i;
+    }
+    b.mark = 0;
+    Some(())
+}
+// Interned expressions with the number of surrounding binders needed.
+// Prop is the first simple type and therefore has index zero.
+fn put(b: &mut Book, k: usize, l: usize, r: usize) -> Option<usize> uses alloc {
+    charge(&mut b,0)?;
+    let h = bucket(k,l,r);
+    let mut z = b.slots[h];
+    while z != 0 {
+        charge(&mut b,0)?;
+        let i = z-1;
+        if kind(&b,i) == k && x(&b,i) == l && y(&b,i) == r { return Some(i); }
+        z = b.terms[i+4];
+    }
+    let mut scope = 0usize;
+    if k == VAR { scope = l+1; }
+    if k >= ABS {
+        scope = b.terms[r+3];
+        if k == ABS || k == ALL {
+            if scope != 0 { scope -= 1; }
+        } else if b.terms[l+3] > scope { scope = b.terms[l+3]; }
+    }
+    let i = b.top;
+    if i >= 24000000 { return None; }
+    if i == b.terms.len() {
+        if !vec_try_reserve(&mut b.terms,6) { return None; }
+        for j in 0usize..6 { vec_push(&mut b.terms,0); }
+    }
+    b.terms[i] = k;
+    b.terms[i+1] = l;
+    b.terms[i+2] = r;
+    b.terms[i+3] = scope;
+    b.terms[i+4] = b.slots[h];
+    b.terms[i+5] = 0;
+    b.top += 6;
+    b.slots[h] = i+1;
+    Some(i)
+}
+
+const WALKS: usize = 262144;
+// Shared subterms occur at several recursion depths. Let these
+// walks occupy separate slots while checking the full key on hits.
+fn walk_slot(n: usize, op: usize, cut: usize, d: usize) -> usize {
+    ((n/6+op*43+cut*1777+d*7919)%WALKS)*6
+}
+// Either weaken by amount, or instantiate the variable at cutoff with
+// arg and decrement variables referring to the surrounding context.
+fn walk(b: &mut Book, n: usize, cut: usize, arg: usize, amount: usize, inst: bool, d: usize) -> Option<usize> uses alloc {
+    charge(&mut b,d)?;
+    if b.terms[n+3] <= cut || (!inst && amount == 0) { return Some(n); }
+    let k = kind(&b,n);
+    let l = x(&b,n);
+    let r = y(&b,n);
+    // Within this generation term indices cannot change meaning.
+    // Weakening uses only amount and substitution uses only arg.
+    // The low bit distinguishes the operations. Depth is part of the
+    // key so an earlier shallow walk cannot bypass the recursion bound.
+    let mut op = amount*2;
+    if inst { op = arg*2+1; }
+    let slot = walk_slot(n,op,cut,d);
+    if b.visits.len() == 0 {
+        if !vec_try_reserve(&mut b.visits,6*WALKS) { return None; }
+        for j in 0usize..6*WALKS { vec_push(&mut b.visits,0); }
+    }
+    if b.visits[slot] == b.epoch && b.visits[slot+1] == n && b.visits[slot+2] == cut
+        && b.visits[slot+4] == d && b.visits[slot+5] == op {
+        return Some(b.visits[slot+3]);
+    }
+    // A repeated variable can require the same shift of a large
+    // argument. Cache only a successful result, just as for a binder.
+    let mut out = 0usize;
+    if k == VAR {
+        if !inst { out = put(&mut b,VAR,l+amount,0)?; }
+        else if l == cut { out = walk(&mut b,arg,0,0,cut,false,d+1)?; }
+        else { out = put(&mut b,VAR,l-1,0)?; }
+    } else {
+        let mut a = l;
+        let mut c = cut;
+        if k == ABS || k == ALL {
+            c += 1;
+        } else {
+            if k != CALL && k != IMP { return None; }
+            a = walk(&mut b,l,cut,arg,amount,inst,d+1)?;
+        }
+        let v = walk(&mut b,r,c,arg,amount,inst,d+1)?;
+        out = put(&mut b,k,a,v)?;
+    }
+    b.visits[slot] = b.epoch;
+    b.visits[slot+1] = n;
+    b.visits[slot+2] = cut;
+    b.visits[slot+3] = out;
+    b.visits[slot+4] = d;
+    b.visits[slot+5] = op;
+    Some(out)
+}
+fn whnf(b: &mut Book, t: usize, d: usize) -> Option<usize> uses alloc {
+    charge(&mut b,d)?;
+    if kind(&b,t) != CALL { return Some(t); }
+    if b.terms[t+5] != 0 { return Some(b.terms[t+5]-1); }
+    let p = x(&b,t);
+    let q = y(&b,t);
+    let f = whnf(&mut b,p,d+1)?;
+    let mut v = t;
+    if kind(&b,f) == ABS {
+        let body = y(&b,f);
+        let reduced = walk(&mut b,body,0,q,0,true,0)?;
+        let value = whnf(&mut b,reduced,d+1)?;
+        v = value;
+    } else if f != p {
+        let rebuilt = put(&mut b,CALL,f,q)?;
+        v = rebuilt;
+    }
+    // A retained term must never cache a pointer into the scratch suffix.
+    if t >= b.mark || v < b.mark { b.terms[t+5] = v+1; }
+    Some(v)
+}
+fn same_prop(b: &mut Book, p: usize, q: usize, d: usize) -> Option<bool> uses alloc {
+    charge(&mut b,d)?;
+    if p == q { return Some(true); }
+    // Congruence can close f u = f v without unfolding the shared
+    // function. Distinct arguments still require reduction because
+    // a lambda can discard its argument.
+    let shared = kind(&b,p) == CALL && kind(&b,q) == CALL && x(&b,p) == x(&b,q);
+    if shared {
+        let u = y(&b,p);
+        let v = y(&b,q);
+        let equal = same_prop(&mut b,u,v,d+1)?;
+        if equal { return Some(true); }
+    }
+    let l = whnf(&mut b,p,0)?;
+    let r = whnf(&mut b,q,0)?;
+    if l == r { return Some(true); }
+    // If neither application reduced, descending into the same
+    // unequal arguments again would double the work at every level.
+    if shared && l == p && r == q { return Some(false); }
+    let k = kind(&b,l);
+    if k != kind(&b,r) || k < ABS { return Some(false); }
+    let a = x(&b,l);
+    let c = x(&b,r);
+    if k == ABS || k == ALL {
+        if a != c { return Some(false); }
+    } else if !same_prop(&mut b,a,c,d+1)? { return Some(false); }
+    let m = y(&b,l);
+    let n = y(&b,r);
+    same_prop(&mut b,m,n,d+1)
+}
+fn match_proof(b: &mut Book, expected: usize, supplied: Item) -> Option<()> uses alloc {
+    if supplied.role != PROOF { return None; }
+    if !same_prop(&mut b,expected,supplied.val,0)? { return None; }
+    Some(())
+}
+
+fn simple(t: usize) -> Item { Item { role: TYPE, val: t, ty: 0 } }
+fn obj(t: usize, ty: usize) -> Item { Item { role: OBJECT, val: t, ty: ty } }
+fn derived(p: usize) -> Item { Item { role: PROOF, val: p, ty: 0 } }
+fn formula(u: Item) -> bool { u.role == OBJECT && u.ty == PROP }
+fn apply(b: &mut Book, f: Item, v: Item) -> Option<Item> uses alloc {
+    if f.role == OBJECT && v.role == OBJECT {
+        if kind(&b,f.ty) != ARR || x(&b,f.ty) != v.ty { return None; }
+        let outcome = y(&b,f.ty);
+        let t = put(&mut b,CALL,f.val,v.val)?;
+        return Some(obj(t,outcome));
+    }
+    if f.role != PROOF { return None; }
+    let p = whnf(&mut b,f.val,0)?;
+    let a = x(&b,p);
+    let r = y(&b,p);
+    if kind(&b,p) == ALL && v.role == OBJECT && v.ty == a {
+        let q = walk(&mut b,r,0,v.val,0,true,0)?;
+        return Some(derived(q));
+    }
+    if kind(&b,p) == IMP {
+        match_proof(&mut b,a,v)?;
+        return Some(derived(r));
+    }
+    None
+}
+fn push(b: &mut Book, start: usize, stop: usize, e: Item) -> Option<()> uses alloc {
+    let i = 6*b.count;
+    if b.names.len() == i {
+        if !vec_try_reserve(&mut b.names,6) { return None; }
+        for j in 0usize..6 { vec_push(&mut b.names,0); }
+    }
+    b.names[i] = start;
+    b.names[i+1] = stop;
+    b.names[i+2] = b.height;
+    b.names[i+3] = e.role;
+    b.names[i+4] = e.val;
+    b.names[i+5] = e.ty;
+    b.count += 1;
+    Some(())
+}
+fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+fn lookup(s: &[u8], b: &Book, label: &[u8]) -> usize {
+    let mut j = b.count;
+    while j > 0 {
+        j -= 1;
+        let i = j*6;
+        if bytes_equal(&s[b.names[i]..b.names[i+1]],&label) { return j; }
+    }
+    b.count
+}
+fn read_name(s: &[u8], b: &mut Book, label: &[u8]) -> Option<Item> uses alloc {
+    if bytes_equal(&label,b"Prop") { return Some(simple(PROP)); }
+    let id = lookup(&s,&b,&label);
+    if id == b.count { return None; }
+    let i = 6*id;
+    let n = b.height-b.names[i+2];
+    let role = b.names[i+3];
+    let prev = b.names[i+4];
+    let ty = b.names[i+5];
+    let val = walk(&mut b,prev,0,0,n,false,0)?;
+    Some(Item { role: role, val: val, ty: ty })
+}
+fn skip(s: &[u8], b: &mut Book) {
+    while b.pos < s.len() {
+        let c = s[b.pos];
+        if c == 59 {
+            while b.pos < s.len() && s[b.pos] != 10 { b.pos += 1; }
+        } else if c == 32 || c == 10 || c == 13 || c == 9 { b.pos += 1; }
+        else { break; }
+    }
+}
+fn take(s: &[u8], b: &mut Book, c: u8) -> bool {
+    skip(&s,&mut b);
+    if b.pos >= s.len() || s[b.pos] != c { return false; }
+    b.pos += 1;
+    true
+}
+fn word(s: &[u8], b: &mut Book) -> Option<usize> {
+    skip(&s,&mut b);
+    let start = b.pos;
+    while b.pos < s.len() {
+        let c = s[b.pos];
+        if c == 40 || c == 41 || c == 59 || c <= 32 { break; }
+        if c > 126 || b.pos-start >= 128 { return None; }
+        b.pos += 1;
+    }
+    if start == b.pos { return None; }
+    Some(start)
+}
+fn keyword(s: &[u8]) -> bool {
+    bytes_equal(&s,b"Prop") || bytes_equal(&s,b"fn") || bytes_equal(&s,b"Pi")
+        || bytes_equal(&s,b"->") || bytes_equal(&s,b"let")
+}
+
+fn arrows(s: &[u8], b: &mut Book, first: bool, d: usize) -> Option<Item> uses alloc {
+    charge(&mut b,d)?;
+    let left = expression(&s,&mut b,d+1)?;
+    if take(&s,&mut b,41) {
+        if first { return None; }
+        return Some(left);
+    }
+    let right = arrows(&s,&mut b,false,d+1)?;
+    if left.role == TYPE && right.role == TYPE {
+        let ty = put(&mut b,ARR,left.val,right.val)?;
+        return Some(simple(ty));
+    }
+    if formula(left) && formula(right) {
+        let prop = put(&mut b,IMP,left.val,right.val)?;
+        return Some(obj(prop,PROP));
+    }
+    None
+}
+
+// An object variable increases the de Bruijn depth. A proof hypothesis
+// affects only the context of derivations and cannot be inspected by terms.
+fn binders(s: &[u8], b: &mut Book, universal: bool, d: usize) -> Option<Item> uses alloc {
+    charge(&mut b,d)?;
+    let start = word(&s,&mut b)?;
+    let stop = b.pos;
+    if keyword(&s[start..stop]) { return None; }
+    let dom = expression(&s,&mut b,d+1)?;
+    if dom.role == TYPE {
+        b.height += 1;
+        let v = put(&mut b,VAR,0,0)?;
+        push(&mut b,start,stop,obj(v,dom.val))?;
+    } else {
+        if universal || !formula(dom) { return None; }
+        push(&mut b,start,stop,derived(dom.val))?;
+    }
+    skip(&s,&mut b);
+    let after = b.pos;
+    let mut last = true;
+    if b.pos < s.len() && s[b.pos] != 40 {
+        let probe = word(&s,&mut b)?;
+        last = take(&s,&mut b,41);
+        b.pos = after;
+    }
+    let mut body = simple(0);
+    if last {
+        let v = expression(&s,&mut b,d+1)?;
+        if !take(&s,&mut b,41) { return None; }
+        body = v;
+    } else {
+        let v = binders(&s,&mut b,universal,d+1)?;
+        body = v;
+    }
+    b.count -= 1;
+    if dom.role == TYPE {
+        b.height -= 1;
+        if universal {
+            if !formula(body) { return None; }
+            let p = put(&mut b,ALL,dom.val,body.val)?;
+            return Some(obj(p,PROP));
+        }
+        if body.role == PROOF {
+            let p = put(&mut b,ALL,dom.val,body.val)?;
+            return Some(derived(p));
+        }
+        if body.role == OBJECT {
+            let ty = put(&mut b,ARR,dom.val,body.ty)?;
+            let f = put(&mut b,ABS,dom.val,body.val)?;
+            return Some(obj(f,ty));
+        }
+    } else if body.role == PROOF {
+        let p = put(&mut b,IMP,dom.val,body.val)?;
+        return Some(derived(p));
+    }
+    None
+}
+fn expression(s: &[u8], b: &mut Book, d: usize) -> Option<Item> uses alloc {
+    charge(&mut b,d)?;
+    if !take(&s,&mut b,40) {
+        let start = word(&s,&mut b)?;
+        let end = b.pos;
+        return read_name(&s,&mut b,&s[start..end]);
+    }
+    skip(&s,&mut b);
+    let saved = b.pos;
+    if b.pos < s.len() && s[b.pos] != 40 {
+        let a = word(&s,&mut b)?;
+        let z = b.pos;
+        if bytes_equal(&s[a..z],b"fn") { return binders(&s,&mut b,false,d+1); }
+        if bytes_equal(&s[a..z],b"Pi") { return binders(&s,&mut b,true,d+1); }
+        if bytes_equal(&s[a..z],b"->") { return arrows(&s,&mut b,true,d+1); }
+        if bytes_equal(&s[a..z],b"let") {
+            let first = word(&s,&mut b)?;
+            let end = b.pos;
+            if keyword(&s[first..end]) { return None; }
+            let v = expression(&s,&mut b,d+1)?;
+            push(&mut b,first,end,v)?;
+            let w = expression(&s,&mut b,d+1)?;
+            b.count -= 1;
+            if !take(&s,&mut b,41) { return None; }
+            return Some(w);
+        }
+        b.pos = saved;
+    }
+    let mut f = expression(&s,&mut b,d+1)?;
+    let mut n = 0usize;
+    while !take(&s,&mut b,41) {
+        let v = expression(&s,&mut b,d+1)?;
+        let outcome = apply(&mut b,f,v)?;
+        f = outcome;
+        n += 1;
+    }
+    if n == 0 { return None; }
+    Some(f)
+}
+
+fn statement(s: &[u8], b: &mut Book, check: bool) -> Option<bool> uses alloc {
+    if !take(&s,&mut b,40) { return None; }
+    let op = word(&s,&mut b)?;
+    let stop = b.pos;
+    let start = word(&s,&mut b)?;
+    let end = b.pos;
+    b.start = start;
+    b.end = end;
+    if keyword(&s[start..end]) { return None; }
+    let prev = lookup(&s,&b,&s[start..end]);
+    if check {
+        if !bytes_equal(&s[op..stop],b"check") || prev == b.count { return None; }
+        let prior = read_name(&s,&mut b,&s[start..end])?;
+        let prev_count = b.count;
+        b.mark = b.top;
+        let p = expression(&s,&mut b,0)?;
+        if !formula(p) || !take(&s,&mut b,41) { return None; }
+        match_proof(&mut b,p.val,prior)?;
+        if b.height != 0 || b.count != prev_count { return None; }
+        release(&mut b)?;
+        return Some(true);
+    }
+    if prev != b.count { return None; }
+    let mut outcome = simple(0);
+    if bytes_equal(&s[op..stop],b"sort") {
+        let t = put(&mut b,ATOM,start+1,0)?;
+        outcome = simple(t);
+    } else if bytes_equal(&s[op..stop],b"type") {
+        let t = expression(&s,&mut b,0)?;
+        if t.role != TYPE { return None; }
+        outcome = t;
+    } else if bytes_equal(&s[op..stop],b"const") {
+        let ty = expression(&s,&mut b,0)?;
+        if ty.role != TYPE { return None; }
+        let t = put(&mut b,SYMBOL,start,0)?;
+        outcome = obj(t,ty.val);
+    } else if bytes_equal(&s[op..stop],b"def") {
+        let ty = expression(&s,&mut b,0)?;
+        let term = expression(&s,&mut b,0)?;
+        if ty.role != TYPE || term.role != OBJECT || ty.val != term.ty { return None; }
+        outcome = term;
+    } else if bytes_equal(&s[op..stop],b"thm") {
+        let goal = expression(&s,&mut b,0)?;
+        if !formula(goal) { return None; }
+        b.mark = b.top;
+        let v = expression(&s,&mut b,0)?;
+        match_proof(&mut b,goal.val,v)?;
+        if b.height != 0 || b.count != prev { return None; }
+        release(&mut b)?;
+        outcome = derived(goal.val);
+    } else { return None; }
+    if !take(&s,&mut b,41) || b.height != 0 || b.count != prev || b.terms[outcome.val+3] != 0 { return None; }
+    push(&mut b,start,end,outcome)?;
+    Some(outcome.role == PROOF)
+}
+fn run(s: &[u8]) -> u8 uses io, alloc {
+    let mut split = s.len();
+    for i in 0usize..s.len() {
+        if s[i] == 0 {
+            if split != s.len() { return 1; }
+            split = i;
+        }
+    }
+    if split == s.len() { return 1; }
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 200000000 };
+    if !vec_try_reserve(&mut b.slots,SIZE) { return 1; }
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    if put(&mut b,ATOM,0,0) != Some(PROP) { return 1; }
+    let mut outcomes = 0usize;
+    let mut proofs = 0usize;
+    for part in 0usize..2 {
+        let stop = if part == 0 { split } else { s.len() };
+        while true {
+            skip(&s[0..stop],&mut b);
+            if b.pos == stop { break; }
+            match statement(&s[0..stop],&mut b,part == 1) {
+                Some(proved) => {
+                    if part == 1 { outcomes += 1; }
+                    else if proved { proofs += 1; }
+                },
+                None => {
+                    let mut line = 1usize;
+                    for i in 0usize..b.pos { if s[i] == 10 { line += 1; } }
+                    print_str("Rejected at line "); print_uint(line as u64);
+                    print_str(", byte "); print_uint(b.pos as u64);
+                    print_str(", declaration ");
+                    eprint_bytes(&s[b.start..b.end]);
+                    eprint_bytes(b"\n");
+                    return 1;
+                },
+            }
+        }
+        b.pos += 1;
+    }
+    if proofs == 0 || outcomes == 0 { return 1; }
+    print_str("makoto-hol/1: "); print_uint(proofs as u64);
+    print_str(" theorems, "); print_uint(outcomes as u64);
+    print_str(" required conclusions\n");
+    0
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut dummy = [0u8;8];
+    if os_arg(1,&mut dummy) != -2 { return 2; }
+    let mut data: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if data.len() == 16777216 || !vec_try_reserve(&mut data,1) { return 1; }
+                vec_push(&mut data,c);
+            },
+        }
+    }
+    run(&data)
+}
+
+#[test]
+fn congruence_preserves_reduction_and_refusal() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert put(&mut b,SYMBOL,2,0) == Some(12);
+    assert put(&mut b,VAR,0,0) == Some(18);
+    assert put(&mut b,ABS,PROP,18) == Some(24);
+    assert put(&mut b,CALL,24,6) == Some(30);
+    assert put(&mut b,CALL,24,30) == Some(36);
+    // id (id x) and id x agree without reducing the outer call.
+    assert same_prop(&mut b,36,30,0) == Some(true);
+    assert b.terms[41] == 0;
+    assert same_prop(&mut b,36,30,1024) == None;
+    assert put(&mut b,CALL,24,12) == Some(42);
+    assert same_prop(&mut b,30,42,0) == Some(false);
+    assert put(&mut b,ABS,PROP,6) == Some(48);
+    assert put(&mut b,CALL,48,6) == Some(54);
+    assert put(&mut b,CALL,48,12) == Some(60);
+    assert same_prop(&mut b,54,60,0) == Some(true);
+    assert same_prop(&mut b,42,60,0) == Some(false);
+    // Rigid applications with a difference at the leaf stay linear.
+    assert put(&mut b,SYMBOL,3,0) == Some(66);
+    let mut p = 6usize;
+    let mut q = 12usize;
+    for i in 0usize..16 {
+        let start = b.top;
+        assert put(&mut b,CALL,66,p) == Some(start);
+        assert put(&mut b,CALL,66,q) == Some(start+6);
+        p = start;
+        q = start+6;
+    }
+    b.fuel = 100;
+    assert same_prop(&mut b,p,q,0) == Some(false);
+    b.fuel = 1;
+    assert same_prop(&mut b,36,30,0) == None;
+}
+
+#[test]
+fn proof_and_object_are_distinct() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    let s = b"(thm id (Pi p Prop (-> p p)) (fn p Prop h p h)) (thm bad (Pi p Prop p) (fn p Prop p))";
+    assert statement(&s,&mut b,false) == Some(true);
+    assert statement(&s,&mut b,false) == None;
+    b.fuel = 0;
+    assert put(&mut b,ATOM,0,0) == None;
+}
+
+#[test]
+fn collisions_preserve_identity_and_charge_each_probe() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    // The two symbols have identical residues and different identities.
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert put(&mut b,SYMBOL,1+SIZE,0) == Some(12);
+    assert put(&mut b,SYMBOL,1+SIZE,0) == Some(12);
+    b.fuel = 2;
+    assert put(&mut b,SYMBOL,1,0) == None;
+    assert b.fuel == 0;
+    b.fuel = 3;
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert b.fuel == 0 && b.terms.len() == 18;
+}
+
+#[test]
+fn release_restores_collisions_and_charges_for_cleanup() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    b.mark = b.top;
+    assert put(&mut b,SYMBOL,1+SIZE,0) == Some(12);
+    assert put(&mut b,SYMBOL,1+2*SIZE,0) == Some(18);
+    let budget = b.fuel;
+    assert release(&mut b) == Some(());
+    assert b.top == 12 && b.mark == 0 && b.fuel+2 == budget;
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert put(&mut b,SYMBOL,2,0) == Some(12);
+    assert put(&mut b,SYMBOL,1+SIZE,0) == Some(18);
+    assert b.terms.len() == 24;
+    b.mark = b.top;
+    assert put(&mut b,SYMBOL,3,0) == Some(24);
+    assert put(&mut b,SYMBOL,3+SIZE,0) == Some(30);
+    b.fuel = 1;
+    assert release(&mut b) == None;
+    assert b.top == 30 && b.mark == 24 && b.fuel == 0;
+}
+
+#[test]
+fn statement_retains_the_goal_only() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    let s = b"(thm id (Pi p Prop (-> p p)) (let scratch (fn k Prop k) (fn p Prop h p h))) (check id (let tmp (fn x Prop x) (Pi p Prop (-> p p)))) (check id (Pi x Prop y Prop (-> x y)))";
+    assert statement(&s,&mut b,false) == Some(true);
+    // Prop, variable zero, implication and universal quantifier.
+    assert b.top == 24 && b.mark == 0 && b.count == 1 && b.height == 0;
+    assert b.terms.len() > b.top;
+    assert statement(&s,&mut b,true) == Some(true);
+    assert b.top == 24 && b.mark == 0 && b.count == 1 && b.height == 0;
+    assert statement(&s,&mut b,true) == None;
+}
+
+#[test]
+fn reduction_cannot_escape_the_scratch_suffix() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    // Reducing (fn p Prop q Prop p) c allocates the new term (fn q Prop c).
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert put(&mut b,VAR,1,0) == Some(12);
+    assert put(&mut b,ABS,PROP,12) == Some(18);
+    assert put(&mut b,ABS,PROP,18) == Some(24);
+    assert put(&mut b,CALL,24,6) == Some(30);
+    b.mark = b.top;
+    assert whnf(&mut b,30,0) == Some(36);
+    assert b.terms[35] == 0;
+    assert put(&mut b,CALL,36,6) == Some(42);
+    assert whnf(&mut b,42,0) == Some(6);
+    assert release(&mut b) == Some(());
+    // Occupy both slots before reducing the retained call again.
+    assert put(&mut b,SYMBOL,2,0) == Some(36);
+    assert put(&mut b,CALL,24,36) == Some(42);
+    assert b.terms[47] == 0;
+    assert whnf(&mut b,30,0) == Some(48);
+    assert kind(&b,48) == ABS && y(&b,48) == 6;
+    assert whnf(&mut b,42,0) == Some(54);
+    assert kind(&b,54) == ABS && y(&b,54) == 36;
+}
+
+#[test]
+fn walks_compare_every_key_and_charge_hits() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    assert put(&mut b,SYMBOL,7,0) == Some(6);
+    assert put(&mut b,VAR,0,0) == Some(12);
+    assert put(&mut b,VAR,1,0) == Some(18);
+    assert put(&mut b,IMP,12,18) == Some(24);
+    b.mark = b.top;
+    let t = 30usize;
+    assert walk(&mut b,24,0,6,0,true,0) == Some(t);
+    assert x(&b,t) == 6 && y(&b,t) == 12;
+    let budget = b.fuel;
+    assert walk(&mut b,24,0,6,0,true,0) == Some(t);
+    assert b.fuel+1 == budget;
+    assert walk(&mut b,24,0,6,0,true,1024) == None;
+    // Force a stale entry in the selected slot for each mismatched
+    // key field. A collision must recompute the implication.
+    let slot = walk_slot(24,13,0,0);
+    assert b.visits[slot+5] == 13;
+    for j in 0usize..6 {
+        if j != 3 {
+            b.visits[slot+j] += 1;
+            b.visits[slot+3] = 6;
+            assert walk(&mut b,24,0,6,0,true,0) == Some(t);
+        }
+    }
+    assert walk(&mut b,24,1,6,0,true,0) == Some(36);
+    assert x(&b,36) == 12 && y(&b,36) == 6;
+    assert walk(&mut b,24,0,18,0,true,0) == Some(42);
+    assert x(&b,42) == 18 && y(&b,42) == 12;
+    assert walk(&mut b,24,0,0,1,false,0) == Some(54);
+    assert x(&b,54) == 18 && y(&b,54) == 48 && x(&b,48) == 2;
+    assert walk(&mut b,24,0,6,0,true,0) == Some(t);
+    assert release(&mut b) == Some(());
+    // The old walk result now designates an unrelated symbol.
+    assert put(&mut b,SYMBOL,8,0) == Some(t);
+    assert walk(&mut b,24,0,6,0,true,0) == Some(t+6);
+    assert x(&b,t+6) == 6 && y(&b,t+6) == 12;
+    // The same numeric operand is a term index in one operation
+    // and a shift amount in the other.
+    assert walk(&mut b,24,0,0,6,false,0) == Some(54);
+    assert x(&b,54) == 42 && x(&b,42) == 6;
+    assert y(&b,54) == 48 && x(&b,48) == 7;
+    assert walk(&mut b,24,0,6,0,true,0) == Some(t+6);
+    // Two depths of the same substitution can now remain cached.
+    assert walk(&mut b,24,0,6,0,true,1) == Some(t+6);
+    let remaining = b.fuel;
+    assert walk(&mut b,24,0,6,0,true,0) == Some(t+6);
+    assert walk(&mut b,24,0,6,0,true,1) == Some(t+6);
+    assert b.fuel+2 == remaining;
+    b.fuel = 0;
+    assert walk(&mut b,24,0,6,0,true,0) == None;
+}
+
+#[test]
+fn variable_walks_respect_scope_depth_and_reuse() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    assert put(&mut b,VAR,0,0) == Some(6);
+    assert put(&mut b,VAR,1,0) == Some(12);
+    b.mark = b.top;
+    // At cutoff one, substituting variable one shifts it to two.
+    assert walk(&mut b,12,1,12,0,true,0) == Some(18);
+    assert kind(&b,18) == VAR && x(&b,18) == 2;
+    let budget = b.fuel;
+    assert walk(&mut b,12,1,12,0,true,0) == Some(18);
+    assert b.fuel+1 == budget;
+    assert walk(&mut b,12,0,12,0,true,0) == Some(6);
+    assert walk(&mut b,12,1,6,0,true,0) == Some(12);
+    // Substitution must still enter the argument at depth 1025.
+    assert walk(&mut b,12,1,12,0,true,1024) == None;
+    assert release(&mut b) == Some(());
+    assert put(&mut b,SYMBOL,9,0) == Some(18);
+    assert walk(&mut b,12,1,12,0,true,0) == Some(24);
+    assert kind(&b,24) == VAR && x(&b,24) == 2;
+    b.fuel = 1;
+    assert walk(&mut b,12,1,12,0,true,0) == Some(24);
+    assert b.fuel == 0;
+    assert walk(&mut b,12,1,12,0,true,0) == None;
+}

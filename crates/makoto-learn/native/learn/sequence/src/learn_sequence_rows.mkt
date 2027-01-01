@@ -1,0 +1,334 @@
+use learn_failure::{made, put};
+use learn_sequence_decoder::{Bank, bank, inputs};
+use ml_vec::product;
+
+impl Row {
+    pub fn same(&self, other: Row) -> bool {
+        self.width == other.width && self.bytes == other.bytes
+    }
+
+    pub fn append(&self, out: &mut Vec<u8>) -> Result<(), Failure> {
+        if self.width > 8 {
+            return Ok(());
+        }
+        for c in 0..self.width
+            invariant out.len() == old(out).len() + c
+        {
+            put(&mut out, self.bytes[c])?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether no head reads the position.
+fn stationary(transition: &[Head]) -> bool {
+    for c in 0..transition.len() {
+        let n: usize = transition[c].weights.len();
+        if n == 0 || transition[c].weights[n - 1] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn rows(decoder: &Decoder, context: &[u8], n: usize) -> Rows {
+    let channels: usize = decoder.initial.len();
+    let start: Inputs = inputs(&context);
+    let opening: Bank = bank(&decoder.initial);
+    let row = Row { bytes: opening.row(&start, channels), width: channels };
+    let mut out = Rows {
+        inputs: start,
+        context_width: context.len(),
+        row: row,
+        alternates: false,
+        other: row,
+        remaining: n,
+    };
+    // A time-independent recurrence is determined by the previous row. Returning to the first
+    // state after two updates proves both states repeat forever. Never reuse this argument for
+    // position-aware heads.
+    if n >= 3 && stationary(&decoder.transition) {
+        let second = out.update(&decoder.transition, row);
+        let third = out.update(&decoder.transition, second);
+        if third.same(row) {
+            out.alternates = true;
+            out.other = second;
+        }
+        out.inputs = start;
+    }
+    out
+}
+
+/// Put the previous row and the position behind the context.
+fn feed(x: &mut Inputs, row: Row, width: usize) {
+    for c in 0..8usize {
+        let at: usize = width +% c;
+        if c < row.width && at < 13 {
+            x[at] = row.bytes[c];
+        }
+    }
+    let end: usize = width +% row.width;
+    if end < 13 {
+        x[end] = x[end] +% 1;
+    }
+}
+
+/// Write a row at `at`.
+fn store(out: &mut [u8], at: usize, row: Row) {
+    for c in 0..8usize {
+        let k: usize = at +% c;
+        if c < row.width && k < out.len() {
+            out[k] = row.bytes[c];
+        }
+    }
+}
+
+/// Fill `out` from `end` on with repetitions of the block that ends there.
+fn repeat(out: &mut [u8], end: usize, block: usize) {
+    if block == 0 || end > out.len() {
+        return;
+    }
+    for k in end..out.len() {
+        if block <= k {
+            out[k] = out[k - block];
+        }
+    }
+}
+
+/// One row from some heads.
+fn read(heads: &[Head], x: &Inputs, width: usize) -> Row
+    ensures result.width == width
+{
+    let mut out: Row = Row { bytes: [0; 8], width: width };
+    for c in 0..8usize
+        invariant out.width == width
+    {
+        if c < heads.len() {
+            out.bytes[c] = heads[c].value(&x[0..13]);
+        }
+    }
+    out
+}
+
+impl Rows {
+    pub fn current(&self) -> Option<Row> {
+        if self.remaining == 0 {
+            return None;
+        }
+        Some(self.row)
+    }
+
+    fn update(&mut self, heads: &[Head], previous: Row) -> Row
+        ensures self.remaining == old(self).remaining
+    {
+        feed(&mut self.inputs, previous, self.context_width);
+        read(&heads, &self.inputs, previous.width)
+    }
+
+    /// `update` with the heads in a `Bank`, which is faster and takes time to build.
+    fn quick(&mut self, heads: &Bank, previous: Row) -> Row
+        ensures self.remaining == old(self).remaining
+    {
+        feed(&mut self.inputs, previous, self.context_width);
+        Row { bytes: heads.row(&self.inputs, previous.width), width: previous.width }
+    }
+
+    /// Exchange the two rows of a cycle.
+    fn turn(&mut self)
+        ensures self.remaining == old(self).remaining
+    {
+        let row: Row = self.row;
+        self.row = self.other;
+        self.other = row;
+    }
+
+    pub fn next(&mut self, decoder: &Decoder) -> Option<Row> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let row: Row = self.row;
+        self.remaining = self.remaining - 1;
+        if self.remaining != 0 {
+            if self.alternates {
+                self.turn();
+            } else {
+                let after = self.update(&decoder.transition, row);
+                self.row = after;
+            }
+        }
+        Some(row)
+    }
+
+    /// `next` with the heads in a `Bank`.
+    fn take(&mut self, heads: &Bank) -> Option<Row>
+        ensures old(self).remaining == 0 ==> self.remaining == 0
+        ensures old(self).remaining > 0 ==> self.remaining == old(self).remaining - 1
+    {
+        if self.remaining == 0 {
+            return None;
+        }
+        let row: Row = self.row;
+        self.remaining = self.remaining - 1;
+        if self.remaining != 0 {
+            if self.alternates {
+                self.turn();
+            } else {
+                let after = self.quick(&heads, row);
+                self.row = after;
+            }
+        }
+        Some(row)
+    }
+
+    /// Take up to `n` rows and drop them.
+    fn skip(&mut self, heads: &Bank, n: usize)
+        ensures old(self).remaining >= n ==> self.remaining == old(self).remaining - n
+    {
+        for k in 0..n
+            invariant old(self).remaining >= n ==> self.remaining == old(self).remaining - k
+        {
+            let dropped = self.take(&heads);
+        }
+    }
+
+    pub fn nth(&mut self, decoder: &Decoder, n: usize) -> Option<Row> {
+        if n >= self.remaining {
+            self.remaining = 0;
+            return None;
+        }
+        if n > 0 {
+            self.pass(&decoder, n);
+        }
+        self.next(&decoder)
+    }
+
+    /// Drop `n` rows, where more remain, without computing those of a cycle.
+    fn pass(&mut self, decoder: &Decoder, n: usize) {
+        if self.alternates {
+            if n % 2 == 1 {
+                self.turn();
+            }
+            self.remaining = self.remaining -% n;
+            return;
+        }
+        let heads: Bank = bank(&decoder.transition);
+        let mut left: usize = n;
+        while left >= 256
+            decreases left
+        {
+            let first: Row = self.row;
+            self.skip(&heads, 256);
+            left = left - 256;
+            if first.same(self.row) {
+                self.remaining = self.remaining -% (left - left % 256);
+                left = left % 256;
+            }
+        }
+        self.skip(&heads, left);
+    }
+
+    pub fn last(&mut self, decoder: &Decoder) -> Option<Row> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let n: usize = self.remaining - 1;
+        self.nth(&decoder, n)
+    }
+
+    /// Write rows from `at` on, `most` at most, and return the place after them.
+    fn write(&mut self, heads: &Bank, out: &mut [u8], at: usize, most: usize) -> usize
+        ensures out.len() == old(out).len()
+        ensures old(self).remaining > 0 && most > 0 ==> self.remaining < old(self).remaining
+    {
+        let mut to: usize = at;
+        let mut k: usize = 0;
+        while k < most
+            invariant out.len() == old(out).len()
+            invariant k > 0 && old(self).remaining > 0 ==> self.remaining < old(self).remaining
+            invariant k == 0 ==> self.remaining == old(self).remaining
+            decreases most - k
+        {
+            let one = self.take(&heads);
+            match one {
+                Some(row) => {
+                    store(&mut out, to, row);
+                    to = to +% row.width;
+                }
+                None => {}
+            }
+            k = k + 1;
+        }
+        to
+    }
+
+    /// Fill a destination of the right size with the remaining rows.
+    fn fill(&mut self, heads: &Bank, out: &mut [u8]) {
+        // For a general decoder, the index byte and previous row determine the next row. Once
+        // both repeat, reuse the entire generated block. Compare at a multiple of 256 to align
+        // even a wrapped position.
+        let block: usize = if self.alternates { 2 } else { 256 };
+        let mut at: usize = 0;
+        while self.remaining != 0
+            decreases self.remaining
+        {
+            let first: Row = self.row;
+            let start: usize = at;
+            let most: usize = if self.remaining < block { self.remaining } else { block };
+            at = self.write(&heads, &mut out, start, most);
+            if self.remaining != 0 && first.same(self.row) {
+                repeat(&mut out, at, at -% start);
+                self.remaining = 0;
+            }
+        }
+    }
+
+    pub fn try_collect_flat(&mut self, decoder: &Decoder) -> Option<Vec<u8>> {
+        if self.remaining == 0 {
+            return Some(vec_new());
+        }
+        let bytes = product(self.remaining, self.row.width)?;
+        match made(bytes, 0u8) {
+            Ok(v) => {
+                let mut out = v;
+                let heads: Bank = bank(&decoder.transition);
+                self.fill(&heads, &mut out);
+                Some(out)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn collect_rows(&mut self, decoder: &Decoder) -> Option<Vec<Vec<u8>>> {
+        let n: usize = self.remaining;
+        let mut out: Vec<Vec<u8>> = vec_new();
+        if n == 0 {
+            return Some(out);
+        }
+        let ready = vec_try_reserve(&mut out, n);
+        if !ready {
+            return None;
+        }
+        let done = self.gather(&decoder, &mut out, n);
+        match done {
+            Ok(_) => Some(out),
+            Err(_) => None,
+        }
+    }
+
+    fn gather(&mut self, decoder: &Decoder, out: &mut Vec<Vec<u8>>, n: usize) -> Result<(), Failure>
+        uses alloc
+    {
+        for i in 0..n {
+            let one = self.next(&decoder);
+            match one {
+                Some(row) => {
+                    let mut bytes: Vec<u8> = vec_new();
+                    row.append(&mut bytes)?;
+                    put(&mut out, bytes)?;
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}

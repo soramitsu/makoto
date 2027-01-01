@@ -1,0 +1,128 @@
+// GHASH and POLYVAL results for the inputs of the RustCrypto comparison.
+// Each line holds the GHASH result, then the POLYVAL result followed by the
+// doubled key. The two streams must match the digests of the output recorded
+// from GHASH 0.6.0 and POLYVAL 0.7.3.
+mod field_reference;
+mod reference;
+use field_reference::multiply;
+use field_reference::double;
+use field_reference::reverse;
+use field_reference::load;
+use field_reference::store;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::sha256::hex;
+
+// x^7 + x^2 + x + 1 and x^127 + x^126 + x^121 + 1.
+const G: u128 = 135;
+const P: u128 = 0xc2000000000000000000000000000001;
+
+struct Sums {
+    ghash: u128,
+    polyval: u128,
+    key: u128,
+    scaled: u128,
+}
+
+fn absorb(s: &mut Sums, block: &[u8; 16]) {
+    let raw = load(&block);
+    // GHASH reads a block from its highest bit, so reverse within each byte.
+    let mirrored = reverse(swap(raw));
+    s.ghash = multiply(s.ghash ^ mirrored, s.key, G);
+    s.polyval = multiply(s.polyval ^ raw, s.scaled, P);
+}
+
+// Reverse the order of the 16 bytes.
+fn swap(a: u128) -> u128 {
+    let data = store(a);
+    let mut out = [0u8; 16];
+    for i in 0usize..16 { out[i] = data[15 - i]; }
+    load(&out)
+}
+
+fn segment(s: &mut Sums, data: &[u8]) {
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let mut block = [0u8; 16];
+        for i in 0usize..16 { if at + i < data.len() { block[i] = data[at + i]; } }
+        absorb(&mut s, &block);
+        at += 16;
+    }
+}
+
+fn decimal_row(all: &mut Writer, data: &[u8]) uses alloc {
+    let mut out = writer();
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out, b" "); }
+        number(&mut out, data[i] as u64);
+    }
+    put(&mut out, b"\n");
+    let done = finish(out);
+    match done {
+        Some(row) => { put(&mut all, &row); },
+        None => {},
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    // The inverse of x^128, which scales POLYVAL's dot product.
+    let mut inverse: u128 = 1;
+    for i in 0usize..128 {
+        inverse = if inverse & 1 == 1 { ((inverse ^ P) >> 1) | (1u128 <<% 127) } else { inverse >> 1 };
+    }
+    let mut ok = true;
+    let mut out = writer();
+    let mut first = writer();
+    let mut second = writer();
+    for case in 0usize..384 {
+        let mut key = [0u8; 16];
+        let mut block = [0u8; 16];
+        for j in 0usize..16 {
+            key[j] = ((j * 19 + case + 149) % 256) as u8;
+            block[j] = ((j * 59 + case + 73) % 256) as u8;
+        }
+        if case < 128 { key = store(1u128 <<% (case as u32)); }
+        else if case < 256 { block = store(1u128 <<% ((case - 128) as u32)); }
+        let raw = load(&key);
+        let mut s = Sums { ghash: 0, polyval: 0, key: reverse(swap(raw)), scaled: multiply(raw, inverse, P) };
+        absorb(&mut s, &block);
+        if case >= 256 {
+            let mut data = [0u8; 81];
+            for j in 0usize..81 { data[j] = ((j * 37 + case * 71 + 109) % 256) as u8; }
+            let split = case - 256;
+            segment(&mut s, &data[3..3 + split % 66]);
+            segment(&mut s, &data[7..7 + split * 7 % 66]);
+            absorb(&mut s, &block);
+        }
+        let g = store(swap(reverse(s.ghash)));
+        let mut p = [0u8; 32];
+        let low = store(s.polyval);
+        let high = store(double(raw, P));
+        for i in 0usize..16 { p[i] = low[i]; p[16 + i] = high[i]; }
+        decimal_row(&mut first, &g);
+        decimal_row(&mut second, &p);
+        hex_bytes(&mut out, &g, false);
+        put(&mut out, b" ");
+        hex_bytes(&mut out, &p, false);
+        put(&mut out, b"\n");
+        ok = reference::flush(&mut out) && ok;
+    }
+    let one = finish(first);
+    let two = finish(second);
+    let ghash = b"494a1d6af2c96a04ce3b64721067b4ffe4b41b9e04ca854f420cd8fd3afe41fe";
+    let polyval = b"616eca78033a8db473c71b85f6635b0d0334ed6baa0ac9a0bdb9754f6b48653c";
+    let known = match one { Some(text) => { let sum = hex(&text); equal(&sum, &ghash) }, None => false };
+    let also = match two { Some(text) => { let sum = hex(&text); equal(&sum, &polyval) }, None => false };
+    if !known || !also {
+        eprint_bytes(b"Review the RustCrypto vectors\n");
+        return 1;
+    }
+    if ok { 0 } else { 1 }
+}

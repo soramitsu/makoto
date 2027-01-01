@@ -25,7 +25,7 @@ full budget. The first-hit column includes hits from longer runs.
 
 ## What held the search back
 
-The [optimizer](../../../../selfhost/learn/later.mkt)
+The [optimizer](../../../../toolchain/learn/later.mkt)
 chooses when to probe many coordinates together. It estimates the
 scale P from the largest absolute difference on calls 4–11 from
 the best cost of the first three calls. A record is a new low. The
@@ -240,7 +240,7 @@ gzip -dc reconsider/paths.csv.gz | cmp - "$work/paths.csv"
 
 Run from `examples/learn-minimize/scaling` with the
 [study tools](../studies/README.md) and a
-[self-hosted seed](../../../../selfhost/README.md#start-without-rust).
+[self-hosted seed](../../../../toolchain/README.md#start-without-rust).
 The first command checks the archive. Live replay uses the
 [pinned packages](../requirements.txt) and the named Makoto policies
 `crossing` and `reconsider`.

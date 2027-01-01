@@ -1,0 +1,135 @@
+use learn_failure::Failure;
+use learn_graph_layer::Layer;
+
+// Quantized message passing over records of node and edge features.
+//
+// Every vertex starts with a projected byte. Before propagation each edge adds a signed offset
+// to its sender's byte and clips that message to a byte. The same learned projections apply at
+// every position. A fresh set of shared weights mixes the incoming sum with the old state each
+// round. Training needs only the desired final byte at the root.
+
+/// The greatest number of node channels, and of edge channels.
+pub const MAX_CHANNELS: usize = 8;
+
+/// Feature rows follow vertex and edge order. Each edge stores its sender
+/// and receiver, with indices starting at zero. Parallel edges have separate
+/// features. If there are no edge channels, `edge_features` may be empty.
+pub struct Graph {
+    pub nodes: Vec<Vec<u8>>,
+    pub edges: Vec<[usize; 2]>,
+    pub edge_features: Vec<Vec<u8>>,
+    pub root: usize,
+}
+
+impl Graph {
+    /// Whether the graph has at most `MAX_LEN` vertices and edges, a root and edges among its
+    /// vertices, and rows of these widths.
+    pub fn valid(&self, node_width: usize, edge_width: usize) -> bool
+        ensures result ==> self.root < self.nodes.len()
+        ensures result ==> self.nodes.len() <= 4096
+        ensures result ==> self.edges.len() <= 4096;
+
+    /// The part of the graph within `hops` steps of the root. `None` when that is every vertex.
+    ///
+    /// A vertex can affect the answer only if it has a directed walk of at most `hops` edges to
+    /// the root. Compact large sparse examples once, before comparing thousands of projections.
+    /// The order and the multiplicity of the edges stay, and feature rows stay aligned with the
+    /// surviving edges. An edge into a vertex at the full distance is dropped too, since no
+    /// step uses it.
+    pub fn compact(&self, hops: usize) -> Result<Option<Graph>, Failure>
+        uses alloc
+        ensures self.root >= self.nodes.len() ==> result == Ok(None);
+
+    /// `compact` for a graph of more than 16 vertices, and `None` for a smaller one.
+    pub fn neighborhood(&self, hops: usize) -> Result<Option<Graph>, Failure>
+        uses alloc
+        ensures self.root >= self.nodes.len() ==> result == Ok(None);
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Graph, Failure>
+        uses alloc
+        ensures match result {
+            Ok(g) => g.root == self.root,
+            Err(_) => true,
+        };
+}
+
+example Graph::copied(Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 }) == Ok(
+    Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 },
+);
+example Graph::copied(Graph { nodes: [], edges: [], edge_features: [], root: 0 }) != Ok(
+    Graph { nodes: [], edges: [], edge_features: [], root: 1 },
+);
+example Graph::valid(Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 }, 1, 0) == true;
+example Graph::valid(Graph { nodes: [[5]], edges: [], edge_features: [], root: 1 }, 1, 0) != true;
+example Graph::compact(Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 }, 1) == Ok(
+    None,
+);
+example Graph::compact(Graph { nodes: [], edges: [], edge_features: [], root: 0 }, 1) != Ok(
+    Some(Graph { nodes: [], edges: [], edge_features: [], root: 0 }),
+);
+example Graph::neighborhood(Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 }, 1) == Ok(
+    None,
+);
+example Graph::neighborhood(Graph { nodes: [], edges: [], edge_features: [], root: 0 }, 1) != Ok(
+    Some(Graph { nodes: [], edges: [], edge_features: [], root: 0 }),
+);
+
+/// Whether two graphs have the same rows, edges and root.
+pub fn same(a: &Graph, b: &Graph) -> bool
+    ensures a.root != b.root ==> !result;
+
+example same(
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+) == true;
+example same(
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Graph { nodes: [], edges: [], edge_features: [], root: 1 },
+) != true;
+
+/// Each projection coefficient is an integer between -2 and 2.
+pub struct Network {
+    pub node_weights: Vec<i32>,
+    pub edge_weights: Vec<i32>,
+    pub layers: Vec<Layer>,
+}
+
+impl Network {
+    /// The final activation at the root, or `None` on malformed graphs, dimensions, depths or
+    /// weights. The error is a refused allocation.
+    pub fn predict(&self, graph: &Graph) -> Result<Option<u8>, Failure>
+        uses alloc
+        ensures graph.root >= graph.nodes.len() ==> result == Ok(None);
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Network, Failure>
+        uses alloc
+        ensures match result {
+            Ok(n) => n.layers.len() == self.layers.len(),
+            Err(_) => true,
+        };
+}
+
+example Network::predict(
+    Network {
+        node_weights: [1],
+        edge_weights: [],
+        layers: [Layer { own: 1, incoming: 1, bias: 2 }],
+    },
+    Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 },
+) == Ok(Some(7));
+example Network::predict(
+    Network { node_weights: [1], edge_weights: [], layers: [] },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+) != Ok(Some(7));
+example Network::copied(Network { node_weights: [1], edge_weights: [], layers: [] }) == Ok(
+    Network { node_weights: [1], edge_weights: [], layers: [] },
+);
+example Network::copied(Network { node_weights: [1], edge_weights: [], layers: [] }) != Ok(
+    Network {
+        node_weights: [1],
+        edge_weights: [],
+        layers: [Layer { own: 1, incoming: 1, bias: 2 }],
+    },
+);

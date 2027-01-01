@@ -74,10 +74,12 @@ is accepted only as a whole, so one such form in any function refuses it.
 Intrinsic declarations without a body are allowed because they cannot be
 entered. Types must unfold within 64 levels, which excludes recursive types.
 
-## The rules and the Rust validator
+## The rules and the validator
 
 The left column names definitions in `DataStaticCheck`, the right column
-functions in `crates/makoto-validate/src/validate.rs`.
+functions of the former Rust validator. The
+[flow](../../../../toolchain/validate/val_flow.mkt) and
+[body](../../../../toolchain/validate/val_body.mkt) modules replace it.
 
 | Checker | Validator |
 | --- | --- |
@@ -128,14 +130,15 @@ element, but two rules compared places by their spelling.
 Four minimal programs show the effect. In each of them the run with equal
 indices is ill-formed.
 
-| Program | Statements | Rust interpreter |
+| Program | Statements | Interpreter in Rust |
 | --- | --- | --- |
 | `case_alias_read` | check `l[k1]` is `Some`; `l[k2] = None`; read the payload of `l[k1]` | internal error |
 | `case_alias_write` | the same with a write to the payload | internal error |
 | `case_alias_box` | check `l[k1]` is `Some`; drop `l[k2]`; `l[k2] = None`; read through the box in `l[k1]` | internal error |
 | `case_alias_dropped` | drop `l[k1]`; write through the box in `l[k2]`; refill `l[k1]` | returns normally |
 
-In the last row Rust writes into the storage of a dropped box and continues.
+In the last row that interpreter writes into the storage of a dropped box and
+continues.
 Lean stops with `invalid`.
 
 The repaired validator asks in both places whether two paths may overlap
@@ -145,9 +148,9 @@ without touching the checked tag. Both sides accept them.
 
 | Generated functions | Spelling rules | Repaired |
 | --- | --- | --- |
-| Rust accepts | 720 | 681 |
-| Rust refuses | 453 | 492 |
-| Accepted by Rust only | 40 | 1 |
+| Validator accepts | 720 | 681 |
+| Validator refuses | 453 | 492 |
+| Accepted by the validator only | 40 | 1 |
 | of these with an ill-formed run | 33 | 0 |
 | Accepted by Lean only | 2 | 2 |
 
@@ -165,21 +168,22 @@ The validator also kept the wrong length facts for `Vec`. A new bounds check
 made an index valid again that had been checked against an earlier length, and
 a source program could reach this. `Vec` is outside this fragment, so nothing
 here covers that defect or its repair. Its tests are in
-`crates/kamotsu/tests/stale_index.rs` and
-`crates/makoto-validate/src/validate/profile_02.rs`.
+`toolchain/validate/cases/profile_02.txt`.
 
 ## What is tested
 
-[data_static.rs](data_static.rs) builds programs with the production builders.
+The [observer](../../../native/raw_runs/observe/run_static.mkt) reads the [directed
+programs](../../../native/raw_runs/observe/static.txt) and generates the others.
 It records the verdict of the unmodified validator and, for accepted programs,
 the runs of the unmodified interpreter. [DataStaticVM](DataStaticVM.lean) reads
 the same Core bytes, runs `accepts` and executes the Lean semantics. It stops
 if a program accepted by the checker reaches `invalid`, if a well-formed run
-differs from Rust in value, fault, site or step count, or if a box is lost or
+differs from the interpreter in value, fault, site or step count, or if a box is lost or
 repeated.
 
-* The 97 programs of `data_full.rs`: Lean accepts the 72 that Rust accepts. Of
-  the 25 that Rust refuses, Lean refuses 21 and cannot decode 4.
+* The 97 programs of [data_full](data_full.md): Lean accepts the 72 that the
+  validator accepts. Of the 25 that it refuses, Lean refuses 21 and cannot
+  decode 4.
 * Twenty-one directed programs for joins, drops of parts, refills, loop heads
   and equal indices.
 * 1152 functions from a seeded generator with nested branches, switches with
@@ -187,18 +191,18 @@ repeated.
   struct fields and array elements. The generator tracks live boxes and
   sometimes ignores what it knows.
 
-Rust accepts, Lean refuses: 1 of 1173 functions. `case_recursive_type` has a
+The validator accepts, Lean refuses: 1 of 1173 functions. `case_recursive_type` has a
 recursive type. Its run is well formed.
 
-Lean accepts, Rust refuses: 2 functions.
+Lean accepts, the validator refuses: 2 functions.
 
 * `case_no_measure` has a loop without `decreases`.
 * `case_second_let` binds a plain local twice.
 
-No run of a function that Rust accepts is ill-formed, and every such run
+No run of a function that the validator accepts is ill-formed, and every such run
 matches.
 
-These comparisons are finite tests. They do not prove anything about the Rust
+These comparisons are finite tests. They do not prove anything about the
 validator. The theorem is about `accepts`, not about the validator. The programs here have
 no ranges. Those of [data_slice](data_slice.md) do.
 
@@ -208,7 +212,7 @@ no ranges. Those of [data_slice](data_slice.md) do.
   theorem. They include both spelling rules, joins that keep one side, a loop
   that is checked once, a lost `Break` or `Continue` edge, a missing arm, an
   overwritten box and an open `Return`.
-* Five changes to the Rust validator make it accept directed programs with an
+* Five changes to the validator make it accept directed programs with an
   ill-formed run. The comparison must report each of them. The first change
   restores the spelling rules.
 * A changed answer, a changed step count and a removed `Drop` in recorded Core
@@ -223,40 +227,39 @@ no ranges. Those of [data_slice](data_slice.md) do.
 * Calls, intrinsics, loans, heap operations and tasks, and ghost code other than
   `Assert`
 * Types deeper than 64 levels and recursive types
-* The Rust validator, interpreter and compiler
+* The validator, interpreter and compiler
 * Termination. A run may use its whole step budget.
 
 ## Reproduction
 
-Build Kamotsu from this checkout and put it on the path or set
-`KAMOTSU` to the executable. A fresh replay also needs Cargo with the
-locked dependencies cached, Lean 4.30.0 and `leanchecker`. Set `original`
-to the source closure for the published archive.
+Build Kamotsu and `makoto-seed` from this checkout. `KAMOTSU` names the first,
+`MAKOTO_TOOLS` the directory of the second (`target/toolchain`). A fresh run also needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 cd formal/lean/audit/S1
-sh data_static.sh --sources "$original" --work /path/to/new/folder --jobs 2
-sh data_static.sh --sources "$original" --archive /path/to/new/folder
+work=$(mktemp -d)
+sh data_static.sh --work "$work/static" --jobs 2
+sh data_static.sh --archive "$work/static"
 ```
 
-The [Makoto replay](../../../native/raw_runs/src/verdicts.mkt) also
-supports a separate source snapshot at `7013f4fc`. Git supplies its
-sources when `--sources` is omitted. Its report digest is
-`8e3777dd2561c259b3977576f86ae84d530f6e037426173b4b050eda7f4d118f`.
-The default still requires the published digest
-`4d08224aca603cc52c230fadf6e67ce62df1371844cfb1d1329f8a93b8909301`.
+`--work` builds the observer from the modules of the validator and the
+interpreter, replays all modules with `leanchecker`, audits their assumptions,
+runs the comparisons and all controls. `--archive` runs neither the observer nor Lean.
+The [Makoto reader](../../../native/raw_runs/src/verdicts.mkt) checks the report digest, the current
+sources and every recorded observation.
 
-```sh
-sh data_static.sh --snapshot --work /path/to/fresh/snapshot --jobs 2
-sh data_static.sh --snapshot --archive /path/to/fresh/snapshot
-```
+| Record | Report SHA-256 |
+| --- | --- |
+| Validator and interpreter in Makoto | `56e2fcdf1edfd3093d3cbaed590e7afbb85b981599bb53027cb5c01ee1bd1146` |
+| December 23, in Rust | `4d08224aca603cc52c230fadf6e67ce62df1371844cfb1d1329f8a93b8909301` |
+| December 25 snapshot, in Rust | `8e3777dd2561c259b3977576f86ae84d530f6e037426173b4b050eda7f4d118f` |
 
-`--work` builds both harnesses in a copy of the source tree, replays all
-modules with `leanchecker`, audits their assumptions, runs the comparisons and
-all controls. `--archive` needs neither Rust nor Lean. It checks the report
-digest, the current sources and every recorded observation.
-
-The report records the sources of `makoto-base`, `makoto-core`,
-`makoto-validate` and `makoto-interp`, which are the crates that the harnesses
-link, and all manifests. A change to one of them makes the archive check fail.
-The front end is not recorded, because no harness uses it.
+The reader accepts only the first digest. It covers everything in
+the report except the digests of the observer's own modules, which the
+report also has. The sources of the snapshot, including the observer in Rust, are
+in Git revision `7013f4fc`. The numbers of accepted and refused functions are
+the ones published for the former records. The new observations and Lean messages
+give exactly the digest of the snapshot when the report has the old form, the
+source digests and the 1,274 audited theorems of that revision, and the list
+of source files that the [control report](RAW-SEMANTICS.md) describes.

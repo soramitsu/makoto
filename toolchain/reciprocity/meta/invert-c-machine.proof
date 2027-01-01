@@ -1,0 +1,76 @@
+; Instruction semantics for the projected scalar fragment. The state
+; is a heap and remaining budget. The observations are Some, None and
+; an abort from a failed runtime check, in that order.
+(type CxEnd (-> RwAddr BiI MsWord Prop))
+(type CxFail (-> RwAddr BiI Prop))
+(type CxCmd (-> RwAddr BiI CxEnd CxFail Prop Prop))
+(def CxSome (-> MsWord CxCmd)
+  (fn z MsWord h RwAddr b BiI ok CxEnd no CxFail trap Prop (ok h b z)))
+(def CxNone CxCmd
+  (fn h RwAddr b BiI ok CxEnd no CxFail trap Prop (no h b)))
+(def CxTrap CxCmd
+  (fn h RwAddr b BiI ok CxEnd no CxFail trap Prop trap))
+(def CxIf (-> Prop CxCmd CxCmd CxCmd)
+  (fn test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (Or (And test (yes h b ok no trap)) (And (Not test) (alt h b ok no trap)))))
+(def CxCheck (-> Prop CxCmd CxCmd)
+  (fn test Prop body CxCmd (CxIf test body CxTrap)))
+(def CxGet (-> PdUnary BiI BiI (-> MsWord CxCmd) CxCmd)
+  (fn ptr PdUnary len BiI i BiI use (-> MsWord CxCmd)
+    (CxCheck (BiLt i len) (fn h RwAddr (use (h (ptr i)) h)))))
+(def CxSet (-> CxMux PdUnary BiI MsWord CxCmd CxCmd)
+  (fn pick CxMux ptr PdUnary i BiI z MsWord body CxCmd h RwAddr
+    (body (CxPut pick h (ptr i) z))))
+(def CxBudget (-> (-> BiI CxCmd) CxCmd)
+  (fn use (-> BiI CxCmd) h RwAddr b BiI (use b h b)))
+(def CxPay (-> BiI CxCmd CxCmd)
+  (fn n BiI body CxCmd h RwAddr b BiI (body h n)))
+; An arithmetic operation supplies its value to a continuation.
+(type CxArith (-> BiI BiI BiI Prop))
+(def CxCalc (-> CxArith BiI BiI (-> BiI CxCmd) CxCmd)
+  (fn op CxArith x BiI y BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (Pi R Prop (-> (Pi z BiI (-> (op x y z) (k z h b ok no trap) R)) R))))
+(def CxAdd (-> BiI BiI BiI (-> BiI CxCmd) CxCmd)
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd)
+    (CxCheck (BiLe y max)
+      (CxCalc CxDiff max y (fn room BiI
+        (CxCheck (BiLe x room) (CxCalc PdPlus x y k)))))))
+(def CxSub (-> BiI BiI BiI (-> BiI CxCmd) CxCmd)
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd)
+    (CxCheck (BiLe x max) (CxCheck (BiLe y x) (CxCalc CxDiff x y k)))))
+; Selecting only a successful optional result excludes both failures.
+(def CxOk (-> CxCmd RwAddr BiI CxEnd Prop)
+  (fn code CxCmd h RwAddr b BiI ok CxEnd
+    (code h b ok (fn mem RwAddr fuel BiI False) False)))
+(thm CxCase
+  (Pi test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd
+    (-> (CxOk (CxIf test yes alt) h b ok)
+        (Pi R Prop (-> (-> test (CxOk yes h b ok) R)
+                       (-> (Not test) (CxOk alt h b ok) R) R))))
+  (fn test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd
+      run (CxOk (CxIf test yes alt) h b ok)
+      R Prop take (-> test (CxOk yes h b ok) R) skip (-> (Not test) (CxOk alt h b ok) R)
+    (run R
+      (fn l (And test (CxOk yes h b ok)) (l R take))
+      (fn r (And (Not test) (CxOk alt h b ok)) (r R skip)))))
+(thm CxChecked
+  (Pi test Prop body CxCmd h RwAddr b BiI ok CxEnd
+    (-> (CxOk (CxCheck test body) h b ok) (And test (CxOk body h b ok))))
+  (fn test Prop body CxCmd h RwAddr b BiI ok CxEnd run (CxOk (CxCheck test body) h b ok)
+    (let goal (And test (CxOk body h b ok))
+      (CxCase test body CxTrap h b ok run goal (pair test (CxOk body h b ok))
+        (fn bad (Not test) dead False (dead goal))))))
+(thm CxProceed
+  (Pi test Prop body CxCmd h RwAddr b BiI ok CxEnd
+    (-> (CxOk (CxIf test body CxNone) h b ok) (And test (CxOk body h b ok))))
+  (fn test Prop body CxCmd h RwAddr b BiI ok CxEnd run (CxOk (CxIf test body CxNone) h b ok)
+    (let goal (And test (CxOk body h b ok))
+      (CxCase test body CxNone h b ok run goal (pair test (CxOk body h b ok))
+        (fn bad (Not test) dead False (dead goal))))))
+(thm CxBypass
+  (Pi test Prop body CxCmd h RwAddr b BiI ok CxEnd
+    (-> (CxOk (CxIf test CxNone body) h b ok) (And (Not test) (CxOk body h b ok))))
+  (fn test Prop body CxCmd h RwAddr b BiI ok CxEnd run (CxOk (CxIf test CxNone body) h b ok)
+    (let goal (And (Not test) (CxOk body h b ok))
+      (CxCase test CxNone body h b ok run goal
+        (fn bad test dead False (dead goal)) (pair (Not test) (CxOk body h b ok))))))

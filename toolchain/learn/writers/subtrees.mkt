@@ -1,0 +1,161 @@
+// Recursive counts use the original payload, before the encoder clips
+// it to bytes. The enclosing writer applies the scale and offset once.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn child(out: &mut Vec<u8>, label: &[u8], field: &[u8], index: usize) -> bool uses alloc {
+    append(&mut out,b"let sub") && append_decimal(&mut out,index as u64)
+        && append(&mut out,b" = match node.") && append(&mut out,&field)
+        && append(&mut out,b" {\n    Some(child) => ") && append(&mut out,&label)
+        && append(&mut out,b"_size(&(*child), remaining - 1),\n    None => 0usize,\n};\n")
+}
+
+fn feature(out: &mut Vec<u8>, field: &[u8], kind: u8) -> bool uses alloc {
+    if kind == 1 {
+        return append(&mut out,b"let n0 = if node.") && append(&mut out,&field)
+            && append(&mut out,b" { 1usize } else { 0usize };\n");
+    }
+    if kind == 2 && (!append(&mut out,b"if node.") || !append(&mut out,&field)
+        || !append(&mut out,b" < 0 { return usize::MAX; }\n")) { return false; }
+    append(&mut out,b"let n0 = node.") && append(&mut out,&field) && append(&mut out,b" as usize;\n")
+}
+
+// Field kinds in declaration order are link, bool, signed and unsigned.
+// A feature index counts only payload fields, skipping either link.
+pub fn layout(names: &[Vec<u8>], kinds: &[u8], rule: &[u64]) -> bool {
+    if names.len() != kinds.len() || names.len() > 18 { return false; }
+    let mut links = 0usize;
+    for i in 0usize..names.len() {
+        if !source::name(&names[i]) || kinds[i] > 3 { return false; }
+        for j in 0usize..i {
+            if std::bytes::equal(&names[i],&names[j]) { return false; }
+        }
+        if kinds[i] == 0 { links += 1; }
+    }
+    let fields = kinds.len()-links;
+    links > 0 && links <= 2 && fields > 0 && fields <= 16 && count::valid(&rule,fields,false)
+}
+
+pub fn helper(label: &[u8], ty: &[u8], names: &[Vec<u8>], kinds: &[u8],
+              rule: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if !source::name(&label) || !source::name(&ty) || !layout(&names,&kinds,&rule)
+        || (rule[0] != count::NODES && rule[0] < count::FEATURE) { return None; }
+    let mut children = [0usize;2];
+    let mut payload = [0usize;16];
+    let mut links = 0usize;
+    let mut fields = 0usize;
+    for i in 0usize..names.len() {
+        if kinds[i] == 0 {
+            children[links] = i;
+            links += 1;
+        } else {
+            payload[fields] = i;
+            fields += 1;
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"fn ") || !append(&mut out,&label) || !append(&mut out,b"_size(node: &")
+        || !append(&mut out,&ty) || !append(&mut out,b", remaining: u64) -> usize\ndecreases remaining {\n")
+        || !append(&mut out,b"if remaining == 0 { return usize::MAX; }\n") { return None; }
+    for j in 0usize..links {
+        if !child(&mut out,&label,&names[children[j]],j) { return None; }
+    }
+    if rule[0] == count::NODES {
+        if !append(&mut out,b"let n0 = 1usize;\n") { return None; }
+    } else {
+        let i = payload[(rule[0]-count::FEATURE) as usize];
+        if !feature(&mut out,&names[i],kinds[i]) { return None; }
+    }
+    // Keep each partial sum immutable for explicit-stack fold lowering.
+    // MAX carries depth, sign and overflow failures back to the caller.
+    if !append(&mut out,b"if sub0 > usize::MAX - n0 { return usize::MAX; }\nlet n1 = n0 + sub0;\n") { return None; }
+    if links == 2 {
+        if !append(&mut out,b"if sub1 > usize::MAX - n1 { return usize::MAX; }\nlet n2 = n1 + sub1;\nn2\n}\n") { return None; }
+    } else if !append(&mut out,b"n1\n}\n") { return None; }
+    Some(out)
+}
+
+fn sample_fields(first: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut names,5) { return None; }
+    let left = std::bytes::copy(&first)?;
+    let flag = std::bytes::copy(b"enabled")?;
+    let right = std::bytes::copy(b"right")?;
+    let amount = std::bytes::copy(b"amount")?;
+    let limit = std::bytes::copy(b"limit")?;
+    vec_push(&mut names,left);
+    vec_push(&mut names,flag);
+    vec_push(&mut names,right);
+    vec_push(&mut names,amount);
+    vec_push(&mut names,limit);
+    Some(names)
+}
+
+fn projections() -> Option<()> uses alloc {
+    let names = sample_fields(b"left")?;
+    let kinds = [0u8,1,0,2,3];
+    let mut rule = [count::NODES,2,7];
+    let one_link = [0u8,1,1,2,3];
+    let unary = helper(b"walk",b"Tree",&names,&one_link,&rule)?;
+    assert std::bytes::starts_with(&unary,b"fn walk_size(node: &Tree, remaining: u64) -> usize\ndecreases remaining {\nif remaining == 0 { return usize::MAX; }");
+    assert std::bytes::occurrences(&unary,b"let n0 = 1usize;") == 1;
+    assert std::bytes::ends_with(&unary,b"let n1 = n0 + sub0;\nn1\n}\n");
+    rule[0] = count::FEATURE;
+    let flag = helper(b"walk",b"Tree",&names,&kinds,&rule)?;
+    assert std::bytes::occurrences(&flag,b"let n0 = if node.enabled { 1usize } else { 0usize };") == 1;
+    rule[0] += 1;
+    let signed = helper(b"walk",b"Tree",&names,&kinds,&rule)?;
+    assert std::bytes::occurrences(&signed,b"let sub0 = match node.left") == 1;
+    assert std::bytes::occurrences(&signed,b"let sub1 = match node.right") == 1;
+    assert std::bytes::occurrences(&signed,b"walk_size(&(*child), remaining - 1)") == 2;
+    assert std::bytes::occurrences(&signed,b"None => 0usize") == 2;
+    assert std::bytes::occurrences(&signed,b"if node.amount < 0 { return usize::MAX; }\nlet n0 = node.amount as usize;") == 1;
+    assert std::bytes::occurrences(&signed,b"let mut") == 0;
+    assert std::bytes::ends_with(&signed,b"if sub1 > usize::MAX - n1 { return usize::MAX; }\nlet n2 = n1 + sub1;\nn2\n}\n");
+    rule[0] += 1;
+    let unsigned = helper(b"walk",b"Tree",&names,&kinds,&rule)?;
+    assert std::bytes::occurrences(&unsigned,b"node.limit") == 1;
+    assert std::bytes::occurrences(&unsigned,b"let n0 = node.limit as usize;") == 1;
+    Some(())
+}
+
+#[test]
+fn one_or_two_links_skip_over_payloads() uses alloc {
+    assert projections() == Some(());
+}
+
+fn refused(label: &[u8], ty: &[u8], names: &[Vec<u8>], kinds: &[u8], rule: &[u64]) -> bool uses alloc {
+    let body = helper(&label,&ty,&names,&kinds,&rule);
+    match body { Some(_) => false, None => true, }
+}
+
+fn invalid() -> Option<()> uses alloc {
+    let names = sample_fields(b"left")?;
+    let kinds = [0u8,1,0,2,3];
+    let nodes = [count::NODES,1,0];
+    let bad = [count::HORIZON,1,0, count::EDGES,1,0, count::CONSTANT,0,4,
+               count::FEATURE+3,1,0, count::NODES,5,0, count::NODES,1,i64::MIN as% u64];
+    for i in 0usize..6 {
+        assert refused(b"a",b"Tree",&names,&kinds,&bad[3*i..3*i+3]);
+    }
+    assert refused(b"a",b"Tree",&names,&kinds,&nodes[0..0]);
+    assert refused(b"a.b",b"Tree",&names,&kinds,&nodes);
+    assert refused(b"a",b"fn",&names,&kinds,&nodes);
+    assert refused(b"a",b"Tree",&names,&kinds[0..4],&nodes);
+    let no_links = [1u8;5];
+    assert refused(b"a",b"Tree",&names,&no_links,&nodes);
+    let too_many = [0u8,1,0,0,2];
+    let unknown = [0u8,1,0,4,2];
+    assert refused(b"a",b"Tree",&names,&too_many,&nodes);
+    assert refused(b"a",b"Tree",&names,&unknown,&nodes);
+    let duplicate = sample_fields(b"enabled")?;
+    let bad_name = sample_fields(b"bad.field")?;
+    assert refused(b"a",b"Tree",&duplicate,&kinds,&nodes);
+    assert refused(b"a",b"Tree",&bad_name,&kinds,&nodes);
+    Some(())
+}
+
+#[test]
+fn reject_malformed_layouts_names_and_count_rules() uses alloc {
+    assert invalid() == Some(());
+}

@@ -1,0 +1,224 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_hidden_readout::Vector;
+
+// Quantized graph networks with a vector of hidden bytes at each vertex.
+//
+// Node features are projected once. Every edge adds a signed projection of its attributes to
+// its sender's previous state and clips each channel to a byte. Receivers sum incoming messages
+// before the layer mixes those sums with the old state. Readouts share one state traversal for
+// all requested vertices.
+
+/// Which final states receive supervised labels and predictions.
+#[derive(Copy)]
+pub enum Scope {
+    Root,
+    Nodes,
+}
+
+/// All matrices are row-major. Row `i` computes output channel `i`.
+/// Each state update clips only after both dot products and the bias.
+pub struct Layer {
+    pub own: Vec<Vec<i32>>,
+    pub incoming: Vec<Vec<i32>>,
+    pub bias: Vec<i32>,
+}
+
+/// Each weight is in -2..=2 and each bias in -255..=255. Both projections
+/// have one row per hidden byte. With no edge attributes, each row of
+/// `edge_weights` is empty. The final readout clips to a single byte.
+pub struct Network {
+    pub node_weights: Vec<Vec<i32>>,
+    pub edge_weights: Vec<Vec<i32>>,
+    pub layers: Vec<Layer>,
+    pub readout: Vec<i32>,
+    pub bias: i32,
+}
+
+/// `Network` with one row of readout weights and one bias per output channel.
+pub struct MultiNetwork {
+    pub node_weights: Vec<Vec<i32>>,
+    pub edge_weights: Vec<Vec<i32>>,
+    pub layers: Vec<Layer>,
+    pub readout: Vec<Vec<i32>>,
+    pub bias: Vec<i32>,
+}
+
+impl Layer {
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Layer, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.bias.len() == self.bias.len(),
+            Err(_) => true,
+        };
+
+    /// Whether both have the same matrices and biases.
+    pub fn same(&self, other: &Layer) -> bool
+        ensures self.bias.len() != other.bias.len() ==> !result;
+}
+
+example Layer::copied(Layer { own: [], incoming: [], bias: [3] }) == Ok(
+    Layer { own: [], incoming: [], bias: [3] },
+);
+example Layer::copied(Layer { own: [], incoming: [], bias: [3] }) != Ok(
+    Layer { own: [], incoming: [], bias: [] },
+);
+example Layer::same(
+    Layer { own: [], incoming: [], bias: [3] },
+    Layer { own: [], incoming: [], bias: [3] },
+) == true;
+example Layer::same(
+    Layer { own: [], incoming: [], bias: [3] },
+    Layer { own: [], incoming: [], bias: [] },
+) != true;
+
+impl Network {
+    /// Whether every dimension, weight and bias is in range, with 2 to 4 hidden channels.
+    pub fn valid(&self) -> bool
+        ensures result ==> 0 < self.layers.len() && self.layers.len() <= 8
+        ensures result ==> self.readout.len() > 1;
+
+    /// Evaluate synchronous message passing. `None` for malformed graphs, projections, state
+    /// updates or output coefficients. The error is a refused allocation.
+    pub fn predict(&self, graph: &Graph) -> Result<Option<u8>, Failure>
+        uses alloc
+        ensures graph.root >= graph.nodes.len() ==> result == Ok(None);
+
+    /// Whether both have the same parameters.
+    pub fn same(&self, other: &Network) -> bool
+        ensures self.bias != other.bias ==> !result;
+}
+
+example Network::valid(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+) == false;
+example Network::valid(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+) != true;
+example Network::predict(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+) == Ok(None);
+example Network::predict(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+) != Ok(Some(7));
+example Network::same(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+) == true;
+example Network::same(
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 0 },
+    Network { node_weights: [], edge_weights: [], layers: [], readout: [], bias: 1 },
+) != true;
+
+impl MultiNetwork {
+    /// Whether every dimension, weight and bias is in range, with 1 to 4 hidden channels and 1
+    /// to 8 output channels.
+    pub fn valid(&self) -> bool
+        ensures result ==> 0 < self.layers.len() && self.layers.len() <= 8
+        ensures result ==> 0 < self.node_weights.len() && self.node_weights.len() <= 4
+        ensures result ==> 0 < self.readout.len() && self.readout.len() <= 8;
+
+    /// The number of features of a vertex, zero without hidden channels.
+    pub fn node_width(&self) -> usize
+        ensures self.node_weights.len() == 0 ==> result == 0;
+
+    /// The number of features of an edge, zero without hidden channels.
+    pub fn edge_width(&self) -> usize
+        ensures self.edge_weights.len() == 0 ==> result == 0;
+
+    /// Append the outputs of one hidden state, a byte per output channel.
+    pub fn row(&self, state: Vector, out: &mut Vec<u8>) -> Result<(), Failure>
+        uses alloc
+        ensures is_ok(result) ==> out.len() == old(out).len() + self.readout.len();
+
+    /// The final state of every vertex. Assumes the caller has checked both the network and the
+    /// graph dimensions. For others the values mean nothing.
+    pub fn vertex_states(&self, graph: &Graph) -> Result<Vec<Vector>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.len() == graph.nodes.len(),
+            Err(_) => true,
+        };
+
+    /// A single row for the root, or one row per vertex in input order. `None` for malformed
+    /// networks and graphs. The error is a refused allocation.
+    pub fn predict(&self, graph: &Graph, scope: Scope) -> Result<Option<Vec<Vec<u8>>>, Failure>
+        uses alloc
+        ensures graph.root >= graph.nodes.len() ==> result == Ok(None);
+
+    /// Whether both have the same parameters.
+    pub fn same(&self, other: &MultiNetwork) -> bool
+        ensures self.bias.len() != other.bias.len() ==> !result;
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<MultiNetwork, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.bias.len() == self.bias.len(),
+            Err(_) => true,
+        };
+}
+
+example MultiNetwork::valid(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+) == false;
+example MultiNetwork::valid(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+) != true;
+example MultiNetwork::node_width(
+    MultiNetwork { node_weights: [[1, 0]], edge_weights: [], layers: [], readout: [], bias: [] },
+) == 2;
+example MultiNetwork::node_width(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+) != 2;
+example MultiNetwork::edge_width(
+    MultiNetwork { node_weights: [], edge_weights: [[1, 0]], layers: [], readout: [], bias: [] },
+) == 2;
+example MultiNetwork::edge_width(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+) != 2;
+example MultiNetwork::row(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [[1, 2]], bias: [3] },
+    [5, 6, 0, 0],
+    [] => [20],
+) == Ok(());
+example MultiNetwork::row(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [[1, 2]], bias: [3] },
+    [5, 6, 0, 0],
+    [] => [],
+) != Ok(());
+example MultiNetwork::vertex_states(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 },
+) == Ok([[0, 0, 0, 0]]);
+example MultiNetwork::vertex_states(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 },
+) != Ok([]);
+example MultiNetwork::predict(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Scope::Nodes,
+) == Ok(None);
+example MultiNetwork::predict(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Scope::Nodes,
+) != Ok(Some([]));
+example MultiNetwork::same(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [1] },
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [1] },
+) == true;
+example MultiNetwork::same(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [1] },
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] },
+) != true;
+example MultiNetwork::copied(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [1] },
+) == Ok(MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [1] });
+example MultiNetwork::copied(
+    MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [1] },
+) != Ok(MultiNetwork { node_weights: [], edge_weights: [], layers: [], readout: [], bias: [] });

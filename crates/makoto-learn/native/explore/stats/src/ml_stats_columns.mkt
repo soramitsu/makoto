@@ -1,0 +1,177 @@
+use ml_matrix::is_valid;
+use ml_matrix_cells::read_column;
+use ml_real::NAN;
+use ml_stats::{extent, maximum, minimum, noted, present, range};
+use ml_stats_means::{geometric_mean, harmonic_mean};
+use ml_stats_moments::{
+    kurtosis,
+    kurtosis_of,
+    mean,
+    mean_of,
+    moments,
+    skewness,
+    skewness_of,
+    standard_deviation,
+    standard_deviation_of,
+    variance,
+};
+use ml_stats_order::sorted;
+use ml_stats_quantile::{interquartile_range, median, quantile, quantile_of_sorted};
+use ml_stats_robust::{
+    median_absolute_deviation,
+    mode,
+    mode_of_sorted,
+    trimmed_mean,
+    winsorized_mean,
+};
+use ml_vec::{filled, push};
+
+pub fn statistic(xs: &[f64], which: Statistic) -> Result<f64, Error> {
+    match which {
+        Statistic::Mean => mean(&xs),
+        Statistic::Variance(e) => variance(&xs, e),
+        Statistic::StandardDeviation(e) => standard_deviation(&xs, e),
+        Statistic::Skewness(e) => skewness(&xs, e),
+        Statistic::Kurtosis(e) => kurtosis(&xs, e),
+        Statistic::Minimum => minimum(&xs),
+        Statistic::Maximum => maximum(&xs),
+        Statistic::Range => range(&xs),
+        Statistic::Median => median(&xs),
+        Statistic::Quantile(p, method) => quantile(&xs, p, method),
+        Statistic::InterquartileRange(method) => interquartile_range(&xs, method),
+        Statistic::MedianAbsoluteDeviation => median_absolute_deviation(&xs),
+        Statistic::TrimmedMean(f) => trimmed_mean(&xs, f),
+        Statistic::WinsorizedMean(f) => winsorized_mean(&xs, f),
+        Statistic::Mode => {
+            let m = mode(&xs)?;
+            Ok(m.value)
+        }
+        Statistic::GeometricMean => geometric_mean(&xs),
+        Statistic::HarmonicMean => harmonic_mean(&xs),
+    }
+}
+
+pub fn statistic_present(xs: &[f64], which: Statistic) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = statistic(&p.values, which)?;
+    Ok(noted(v, &p))
+}
+
+/// Whether the arguments of the statistic are in its domain, whatever the data.
+fn suitable(which: Statistic) -> bool {
+    match which {
+        Statistic::Quantile(p, _) => p >= 0.0 && p <= 1.0,
+        Statistic::TrimmedMean(f) => f >= 0.0 && f < 0.5,
+        Statistic::WinsorizedMean(f) => f >= 0.0 && f < 0.5,
+        _ => true,
+    }
+}
+
+/// The value, or NaN where the statistic is not defined. Other errors pass.
+fn or_nan(r: Result<f64, Error>) -> Result<f64, Error> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => match e {
+            Error::Domain => Ok(NAN),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Copy a column when there is one.
+fn load(data: &[f64], rows: usize, cols: usize, j: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    match ml_vec::product(rows, cols) {
+        Some(size) => {
+            if data.len() == size && j < cols && out.len() == rows {
+                read_column(&data, rows, cols, j, &mut out);
+            }
+        }
+        None => {}
+    }
+}
+
+fn each(m: &Matrix, which: Statistic, gaps: bool) -> Result<Columns, Error>
+    uses alloc
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if !suitable(which) {
+        return Err(Error::Domain);
+    }
+    if !gaps && m.data.len() > 0 {
+        extent(&m.data)?;
+    }
+    let mut values: Vec<f64> = vec_new();
+    let mut used: Vec<usize> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    let mut column = filled(m.rows, 0.0)?;
+    for j in 0..m.cols {
+        load(&m.data, m.rows, m.cols, j, &mut column);
+        let p = present(&column)?;
+        let v = or_nan(statistic(&p.values, which))?;
+        push(&mut values, v)?;
+        push(&mut used, p.used)?;
+        push(&mut missing, p.missing)?;
+    }
+    Ok(Columns { values: values, used: used, missing: missing })
+}
+
+pub fn by_column(m: &Matrix, which: Statistic) -> Result<Columns, Error> {
+    each(&m, which, false)
+}
+
+pub fn by_column_present(m: &Matrix, which: Statistic) -> Result<Columns, Error> {
+    each(&m, which, true)
+}
+
+pub fn describe(xs: &[f64]) -> Result<Description, Error> {
+    let p = present(&xs)?;
+    let mut d = Description {
+        used: p.used,
+        missing: p.missing,
+        distinct: 0,
+        mean: NAN,
+        standard_deviation: NAN,
+        skewness: NAN,
+        kurtosis: NAN,
+        minimum: NAN,
+        lower_quartile: NAN,
+        median: NAN,
+        upper_quartile: NAN,
+        maximum: NAN,
+    };
+    if p.used == 0 {
+        return Ok(d);
+    }
+    let m = moments(&p.values)?;
+    d.mean = mean_of(m)?;
+    d.standard_deviation = or_nan(standard_deviation_of(m, Estimate::Sample))?;
+    d.skewness = or_nan(skewness_of(m, Estimate::Sample))?;
+    d.kurtosis = or_nan(kurtosis_of(m, Estimate::Sample))?;
+    d.minimum = m.low;
+    d.maximum = m.high;
+    let s = sorted(&p.values)?;
+    let common = mode_of_sorted(&s)?;
+    d.distinct = common.distinct;
+    d.lower_quartile = quantile_of_sorted(&s, 0.25, Method::Linear)?;
+    d.median = quantile_of_sorted(&s, 0.5, Method::Linear)?;
+    d.upper_quartile = quantile_of_sorted(&s, 0.75, Method::Linear)?;
+    Ok(d)
+}
+
+pub fn describe_columns(m: &Matrix) -> Result<Vec<Description>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<Description> = vec_new();
+    let mut column = filled(m.rows, 0.0)?;
+    for j in 0..m.cols {
+        load(&m.data, m.rows, m.cols, j, &mut column);
+        let d = describe(&column)?;
+        push(&mut out, d)?;
+    }
+    Ok(out)
+}

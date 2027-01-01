@@ -151,7 +151,7 @@ observe_saved() {
         cmp "$job/Index0/kernel" "$stage/kernel"
     else
         { cat "$stage/kernel"; printf '\n'; } >"$job/frame"
-        "$KERNEL_MODEL" pinned "$job/frame" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+        "$KERNEL_MODEL" pinned "$job/frame" "$root/toolchain/nativeproof/np_audited.mkt" \
             "$job/blank" "$job"
     fi
     "$S1_LOAN_OBSERVER" witness "$name" "$stage/core" "$model/templates/observed.lean.in" \

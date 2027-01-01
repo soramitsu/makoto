@@ -1,0 +1,245 @@
+// Fixed-point gain ties favor the better-balanced split. Iterating
+// features and thresholds in ascending order breaks remaining ties.
+struct Cut {
+    score: u64,
+    balance: usize,
+    feature: usize,
+    threshold: u8,
+    left: usize,
+}
+
+// A sum is at most 4096 * 255. Squaring and shifting needs at most
+// 56 bits. Truncate each child's contribution before adding the two.
+fn energy(sum: u64, n: usize) -> u64 {
+    ((sum*sum)<<16)/(n as u64)
+}
+
+fn consider(best: &mut Cut, feature: usize, a: usize, b: usize,
+            n: usize, total: u64, left: usize, sum: u64) {
+    let right = n-left;
+    let score = energy(sum,left)+energy(total-sum,right);
+    let balance = if left < right { left } else { right };
+    if score > best.score || (score == best.score && balance > best.balance) {
+        best.score = score;
+        best.balance = balance;
+        best.feature = feature;
+        best.threshold = ((a+b)/2) as u8;
+        best.left = left;
+    }
+}
+
+// A single coordinate needs ordering only once. Most tables already
+// arrive in ascending order, including all the eight-point surveys.
+fn order(x: &[u8], ids: &mut [usize]) {
+    for i in 1usize..ids.len() {
+        if x[i-1] > x[i] {
+            let mut starts = [0usize;256];
+            for j in 0usize..x.len() { starts[x[j] as usize] += 1; }
+            let mut offset = 0usize;
+            for j in 0usize..256 {
+                let n = starts[j];
+                starts[j] = offset;
+                offset += n;
+            }
+            for j in 0usize..x.len() {
+                let v = x[j] as usize;
+                ids[starts[v]] = j;
+                starts[v] += 1;
+            }
+            return;
+        }
+    }
+}
+
+// A histogram groups equal byte values without sorting the row indices
+// at each feature. Score only the boundaries between occupied buckets.
+fn column(x: &[u8], y: &[u8], width: usize, feature: usize, ids: &[usize],
+          total: u64, best: &mut Cut) {
+    let mut counts = [0usize;256];
+    let mut sums = [0u64;256];
+    let mut lo = 255usize;
+    let mut hi = 0usize;
+    for i in 0usize..ids.len() {
+        let j = ids[i];
+        let v = x[j*width+feature] as usize;
+        counts[v] += 1;
+        sums[v] += y[j] as u64;
+        if v < lo { lo = v; }
+        if v > hi { hi = v; }
+    }
+    let mut a = lo;
+    let mut left = counts[a];
+    let mut sum = sums[a];
+    for b in (lo+1)..(hi+1) {
+        if counts[b] == 0 { continue; }
+        consider(&mut best,feature,a,b,ids.len(),total,left,sum);
+        a = b;
+        left += counts[b];
+        sum += sums[b];
+    }
+}
+
+fn partition(x: &[u8], y: &[u8], width: usize, ids: &mut [usize], total: u64, best: &mut Cut) {
+    if width == 1 {
+        let mut sum = 0u64;
+        for i in 1usize..ids.len() {
+            sum += y[ids[i-1]] as u64;
+            let a = x[ids[i-1]] as usize;
+            let b = x[ids[i]] as usize;
+            if a != b { consider(&mut best,0,a,b,ids.len(),total,i,sum); }
+        }
+        return;
+    }
+    for j in 0usize..width { column(&x,&y,width,j,&ids,total,&mut best); }
+    if best.left == 0 { return; }
+    let mut mid = 0usize;
+    for i in 0usize..ids.len() {
+        let id = ids[i];
+        if x[id*width+best.feature] <= best.threshold {
+            ids[i] = ids[mid];
+            ids[mid] = id;
+            mid += 1;
+        }
+    }
+    assert mid == best.left;
+}
+
+fn grow(x: &[u8], y: &[u8], width: usize, ids: &mut [usize], depth: usize,
+        balanced: bool, out: &mut [u64]) -> usize
+    decreases depth
+{
+    let mut lo = 255usize;
+    let mut hi = 0usize;
+    let mut total = 0u64;
+    for i in 0usize..ids.len() {
+        let v = y[ids[i]] as usize;
+        if v < lo { lo = v; }
+        if v > hi { hi = v; }
+        total += v as u64;
+    }
+    let value = ((lo+hi)/2) as u8;
+    if depth == 0 || lo == hi { return nodes::leaf(&mut out,value); }
+    let mut cut = Cut { score: 0, balance: 0, feature: 0, threshold: 0, left: 0 };
+    if balanced {
+        let m = ids.len()/2;
+        cut.left = m;
+        cut.threshold = (((x[ids[m-1]] as usize)+(x[ids[m]] as usize))/2) as u8;
+    } else {
+        partition(&x,&y,width,&mut ids,total,&mut cut);
+        if cut.left == 0 { return nodes::leaf(&mut out,value); }
+    }
+    let n = ids.len();
+    let left = grow(&x,&y,width,&mut ids[0..cut.left],depth-1,balanced,&mut out);
+    let right = grow(&x,&y,width,&mut ids[cut.left..n],depth-1,balanced,&mut out);
+    if !balanced && nodes::equal(&out,left,right) {
+        // The right subtree is the contiguous suffix after the left root.
+        out[0] = (left+1) as u64;
+        return left;
+    }
+    nodes::branch(&mut out,cut.feature,cut.threshold,left,right)
+}
+
+fn build(x: &[u8], y: &[u8], width: usize, depth: usize, ids: &mut [usize], out: &mut [u64]) {
+    for i in 0usize..ids.len() { ids[i] = i; }
+    if width == 1 { order(&x,&mut ids); }
+    grow(&x,&y,width,&mut ids,depth,false,&mut out);
+    // Depth eight can distinguish every distinct single-byte input.
+    // Only replace an inexact tree, and never separate duplicate keys.
+    if width == 1 && depth == 8 && ids.len() <= 256 {
+        for i in 1usize..ids.len() {
+            if x[ids[i-1]] == x[ids[i]] { return; }
+        }
+        for i in 0usize..ids.len() {
+            if nodes::predict(&out,&x[i..i+1]) != y[i] {
+                out[0] = 0;
+                grow(&x,&y,width,&mut ids,depth,true,&mut out);
+                return;
+            }
+        }
+    }
+}
+
+pub fn fit(x: &[u8], y: &[u8], width: usize, depth: usize, out: &mut [u64]) -> bool {
+    if out.len() == 0 { return false; }
+    out[0] = 0;
+    if depth > 8 || out.len() < nodes::WORDS || !nodes::valid(&x,&y,width) { return false; }
+    if y.len() <= 16 {
+        let mut ids = [0usize;16];
+        build(&x,&y,width,depth,&mut ids[0..y.len()],&mut out);
+    } else {
+        let mut ids = [0usize;4096];
+        build(&x,&y,width,depth,&mut ids[0..y.len()],&mut out);
+    }
+    true
+}
+
+#[test]
+fn fixed_point_balance_and_midpoint() {
+    let mut out = [0u64;2045];
+    // Splits after one and three observations both score 40.5.
+    // The latter is better balanced. Its boundary spans the gap 2..7.
+    let x = [0u8,1,2,7,8,9,10,11,12];
+    let y = [0u8,2,1,3,3,3,2,2,2];
+    assert fit(&x,&y,1,1,&mut out);
+    assert out[0] == 3 && out[10] == 4 && out[2] == 1 && out[6] == 2;
+    assert fit(&x,&y,1,0,&mut out) && out[0] == 1 && out[2] == 1;
+    // Tied outer cuts retain the lower threshold even on shuffled rows.
+    let shuffled = [251u8,10,14,20];
+    let labels = [0u8,0,255,255];
+    assert fit(&shuffled,&labels,1,1,&mut out) && out[10] == 12;
+}
+
+#[test]
+fn zero_gain_xor_and_collapsed_siblings() {
+    let mut out = [0u64;2045];
+    let mut x = [0u8;24];
+    let mut y = [0u8;8];
+    for i in 0usize..8 {
+        x[3*i] = (i/4) as u8;
+        x[3*i+1] = ((i/2)%2) as u8;
+        x[3*i+2] = (i%2) as u8;
+        y[i] = x[3*i+1] ^ x[3*i+2];
+    }
+    // All three features tie at the root. The first is irrelevant,
+    // so both completed XOR subtrees must collapse to just one.
+    assert fit(&x,&y,3,2,&mut out) && out[0] == 1;
+    assert fit(&x,&y,3,3,&mut out) && out[0] == 7;
+    assert out[25] == 1 && nodes::depth(&out) == 2;
+    for i in 0usize..8 { assert nodes::predict(&out,&x[3*i..3*i+3]) == y[i]; }
+}
+
+#[test]
+fn balanced_rescue_needs_distinct_inputs() {
+    let mut x = [0u8;256];
+    let mut y = [0u8;256];
+    let mut out = [0u64;2045];
+    for i in 0usize..256 {
+        x[i] = (255-i) as u8;
+        y[i] = (i%2) as u8;
+    }
+    // Greedy repeatedly isolates one endpoint of the alternating map.
+    assert fit(&x,&y,1,7,&mut out) && out[0] == 15;
+    assert fit(&x,&y,1,8,&mut out) && out[0] == 511;
+    assert out[2042] == 127 && nodes::depth(&out) == 8;
+    for i in 0usize..256 { assert nodes::predict(&out,&x[i..i+1]) == y[i]; }
+    // One duplicate forbids the rescue even if both labels agree.
+    x[0] = x[1];
+    y[0] = y[1];
+    assert fit(&x,&y,1,8,&mut out) && out[0] < 511;
+}
+
+#[test]
+fn repeated_keys_and_limits() {
+    let mut out = [0u64;2045];
+    let mut x = [255u8;4096];
+    let mut y = [255u8;4096];
+    y[0] = 254;
+    assert fit(&x,&y,1,8,&mut out) && out[0] == 1 && out[2] == 254;
+    x[0] = 0;
+    assert fit(&x,&y,1,8,&mut out) && out[0] == 3 && out[10] == 127;
+    assert !fit(&x,&y,1,9,&mut out) && out[0] == 0;
+    assert !fit(&x,&y,1,1,&mut out[0..2044]);
+    assert !fit(&x,&y,1,1,&mut out[0..0]);
+    assert !fit(&x,&y,2,1,&mut out);
+    assert !fit(&x[0..0],&y[0..0],1,1,&mut out);
+}

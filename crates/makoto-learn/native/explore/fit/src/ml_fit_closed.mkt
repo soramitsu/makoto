@@ -1,0 +1,149 @@
+use ml_fit_result::Reason;
+use ml_log::{ln, log1p};
+use ml_real::{INFINITY, NAN};
+use ml_stats_quantile::{Method, quantile};
+use ml_stats_weighted::weighted_median;
+use ml_sum::{Pair, accumulate_product, total};
+
+pub fn is_apart(family: Family) -> bool {
+    match family {
+        Family::Laplace => true,
+        Family::Uniform => true,
+        Family::Pareto => true,
+        Family::Normal => false,
+        _ => false,
+    }
+}
+
+fn failed(reason: Reason) -> Closed {
+    Closed {
+        outcome: Outcome::Without(reason),
+        basis: Basis::Absent,
+        estimates: [NAN; 3],
+        covariance: [NAN; 9],
+    }
+}
+
+fn weight(d: &Data, i: usize) -> f64 {
+    if i < d.w.len() { d.w[i] } else { 1.0 }
+}
+
+struct Ends {
+    low: f64,
+    high: f64,
+}
+
+fn ends(d: &Data) -> Ends {
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..d.x.len() {
+        let x = d.x[i];
+        low = if x < low { x } else { low };
+        high = if x > high { x } else { high };
+    }
+    Ends { low: low, high: high }
+}
+
+/// The median and the mean distance from it.
+fn laplace(d: &Data) -> Result<Closed, Error>
+    uses alloc
+{
+    let m = if d.w.len() == d.x.len() {
+        weighted_median(&d.x, &d.w)?
+    } else {
+        quantile(&d.x, 0.5, Method::Averaged)?
+    };
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..d.x.len() {
+        accumulate_product(&mut s, weight(&d, i), f64_abs(d.x[i] - m));
+    }
+    let scale = total(s) / d.total;
+    let v = scale * scale / d.total;
+    Ok(
+        Closed {
+            outcome: Outcome::Maximum,
+            basis: Basis::Expected,
+            estimates: [m, scale, 0.0],
+            covariance: [v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, 0.0],
+        },
+    )
+}
+
+/// The least and the greatest number. Their distances from the ends of the distribution are
+/// `high - low` times beta variables with the parameters 1 and `n`.
+fn uniform(d: &Data) -> Closed {
+    let e = ends(&d);
+    let n = d.total;
+    let length = e.high - e.low;
+    let c = length / (n + 1.0) * (length / (n + 1.0)) / (n + 2.0);
+    Closed {
+        outcome: Outcome::Maximum,
+        basis: Basis::Extremes,
+        estimates: [e.low, e.high, 0.0],
+        covariance: [n * c, c, 0.0, c, n * c, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// The least number `m`, which has a Pareto distribution of the shape `n a`, and the reciprocal of
+/// the mean of `ln(x / m)`.
+fn pareto(d: &Data) -> Closed {
+    let m = ends(&d).low;
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..d.x.len() {
+        let r = (d.x[i] - m) / m;
+        accumulate_product(&mut s, weight(&d, i), if r < 1.0 { log1p(r) } else { ln(d.x[i] / m) });
+    }
+    let a = d.total / total(s);
+    let k = d.total * a;
+    let spread = if k > 2.0 { m / (k - 1.0) * (m / (k - 1.0)) * (k / (k - 2.0)) } else { INFINITY };
+    Closed {
+        outcome: Outcome::Maximum,
+        basis: Basis::Extremes,
+        estimates: [a, m, 0.0],
+        covariance: [a * a / d.total, 0.0, 0.0, 0.0, spread, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+fn at_end(p: f64) -> Option<Closed> {
+    let mut c = failed(Reason::Impossible);
+    c.outcome = Outcome::AtEnd;
+    c.estimates = [p, 0.0, 0.0];
+    Some(c)
+}
+
+/// Counts that are all 0, or all as great as they can be.
+fn counts(d: &Data) -> Option<Closed> {
+    let e = ends(&d);
+    match d.family {
+        Family::Poisson => if e.high == 0.0 { at_end(0.0) } else { None },
+        Family::Geometric => if e.high == 0.0 { at_end(1.0) } else { None },
+        Family::NegativeBinomial => if e.high == 0.0 {
+            Some(failed(Reason::Falls(1)))
+        } else {
+            None
+        },
+        Family::Binomial(n) => if e.high == 0.0 {
+            at_end(0.0)
+        } else if e.low == n as% f64 {
+            at_end(1.0)
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+pub fn closed(d: &Data, plain: bool) -> Result<Option<Closed>, Error> {
+    if !plain {
+        return Ok(if is_apart(d.family) { Some(failed(Reason::NotOffered)) } else { None });
+    }
+    match d.family {
+        Family::Laplace => {
+            let c = laplace(&d)?;
+            Ok(Some(c))
+        }
+        Family::Uniform => Ok(Some(uniform(&d))),
+        Family::Pareto => Ok(Some(pareto(&d))),
+        _ => Ok(counts(&d)),
+    }
+}

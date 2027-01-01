@@ -1,0 +1,207 @@
+// Select a root's packages from a registry index and write down the choice.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+
+// An empty request: {pins, update, editable}.
+pub fn request(d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    cert_value::put_table(&mut d,made,b"pins");
+    cert_value::put_table(&mut d,made,b"update");
+    cert_value::put_array(&mut d,made,b"editable");
+    made
+}
+
+// The directory of a file.
+pub fn parent(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = path.len();
+    while end > 0 && path[end-1] != 47 decreases end { end -= 1; }
+    if end == 0 { return cert_text::copy(b"."); }
+    if end > 1 { end -= 1; }
+    cert_text::copy(&path[0..end])
+}
+
+// The versions and pins of a registry lock as {name: {version, pin}}.
+pub fn starting(d: &Doc, lock: usize, out: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut out);
+    let selection = find(&d,lock,b"registry");
+    if selection == NONE { return made; }
+    let packages = find(&d,lock,b"packages");
+    let mut v = first(&d,find(&d,selection,b"versions"));
+    while v != NONE {
+        let name = key(&d,v);
+        let version = text(&d,v);
+        let entry = cert_value::put_table(&mut out,made,&name);
+        cert_value::put_text(&mut out,entry,b"version",&version);
+        let pin = cert_value::graft(&mut out,&d,find(&d,packages,&name));
+        cert_value::member(&mut out,entry,b"pin",pin);
+        v = next(&d,v);
+    }
+    made
+}
+
+// The pins and the registry record of a finished search as {pins, registry}.
+fn selection(t: &src_solve::Task, s: &src_solve::Search, d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    let pins = cert_value::put_table(&mut d,made,b"pins");
+    let registry = cert_value::put_table(&mut d,made,b"registry");
+    let name = text(&t.index,find(&t.index,t.at,b"registry"));
+    let digest = text(&t.index,find(&t.index,t.at,b"digest"));
+    cert_value::put_text(&mut d,registry,b"name",&name);
+    cert_value::put_text(&mut d,registry,b"index_digest",&digest);
+    // An editable root has none, and its records leave the member out.
+    if t.range.len() > 0 { cert_value::put_text(&mut d,registry,b"root_requirement",&t.range); }
+    let versions = cert_value::put_table(&mut d,registry,b"versions");
+    let count = src_solve::count(&s);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let package = src_solve::package(&s,i);
+        let release = src_solve::release(&s,i);
+        let version = text(&t.index,find(&t.index,release,b"version"));
+        cert_value::put_text(&mut d,versions,&package,&version);
+        let pin = cert_value::graft(&mut d,&t.index,find(&t.index,release,b"pin"));
+        cert_value::member(&mut d,pins,&package,pin);
+        i += 1;
+    }
+    src_strict::sort_names(&mut d,versions);
+    src_strict::sort_names(&mut d,pins);
+    made
+}
+
+// The releases that a search passed over as [{name, version, reason, kind,
+// held}], for a report.
+fn report(s: &src_solve::Search, passed: &mut Doc) uses alloc {
+    let list = cert_value::array(&mut passed);
+    let mut b = first(&s.docs,s.passed);
+    while b != NONE {
+        let entry = cert_value::graft(&mut passed,&s.docs,b);
+        cert_value::push(&mut passed,list,entry);
+        b = next(&s.docs,b);
+    }
+}
+
+// Resolve a root that lives in the registry. Its lock in `d`, or NONE with
+// the reason in `problem`. `passed` must be new, and its first node becomes
+// the list of the releases passed over.
+pub fn resolve_registry(t: &src_solve::Task, d: &mut Doc, passed: &mut Doc, problem: &mut Vec<u8>) -> usize
+    uses alloc,env,fs,time
+{
+    let s = src_solve::solve(&t);
+    report(&s,&mut passed);
+    if s.problem.len() > 0 { put(&mut problem,&s.problem); return NONE; }
+    let mut from = src_graph::source(src_graph::SELECTED,&t.store,&t.folder);
+    let made = selection(&t,&s,&mut from.d);
+    from.pins = find(&from.d,made,b"pins");
+    from.registry = find(&from.d,made,b"registry");
+    pinned(&from,&t.root,&mut d,&mut problem)
+}
+
+// Follow the declarations of `root` from a selection, and write its lock.
+pub fn pinned(from: &src_graph::Source, root: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut g = src_graph::graph();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let whole = src_graph::discover(&mut g,&from,&root,&mut list,&mut files);
+    if !whole { diag::render_all(&mut problem,&list,&files); return NONE; }
+    src_graph::lock(&g,&from,&root,&mut d,&mut problem)
+}
+
+// Resolve a root whose dependencies are the exact pins {name: pin} of a
+// catalog, acquiring what is missing.
+pub fn resolve_catalog(catalog: &Doc, pins: usize, root: &[u8], store: &[u8], folder: &[u8], online: bool, d: &mut Doc, problem: &mut Vec<u8>) -> usize
+    uses alloc,env,fs,time
+{
+    let mut from = src_graph::source(src_graph::CATALOG,&store,&folder);
+    let made = cert_value::graft(&mut from.d,&catalog,pins);
+    from.pins = made;
+    from.online = online;
+    pinned(&from,&root,&mut d,&mut problem)
+}
+
+// Describe the editable packages of a graph to a search, parents before
+// their children.
+pub fn put_editable(g: &src_graph::Graph, d: &mut Doc, wants: usize) uses alloc {
+    let list = find(&d,wants,b"editable");
+    let names = cert_value::children(&g.d,g.order);
+    let mut i = names.len();
+    while i > 0 decreases i {
+        i -= 1;
+        let name = text(&g.d,names[i]);
+        let n = src_graph::node(&g,&name);
+        let made = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,made);
+        cert_value::put_text(&mut d,made,b"name",&name);
+        let directory = text(&g.d,find(&g.d,n,b"directory"));
+        let manifest = src_object::below(&directory,b"Kamotsu.toml");
+        cert_value::put_text(&mut d,made,b"manifest",&manifest);
+        let modules = cert_value::put_array(&mut d,made,b"modules");
+        src_graph::put_modules(&g,n,&mut d,modules);
+        let edges = cert_value::graft(&mut d,&g.d,find(&g.d,n,b"edges"));
+        cert_value::member(&mut d,made,b"edges",edges);
+    }
+}
+
+// The source requests of a manifest as a lock records them.
+fn requests(from: &Doc, manifest: usize, d: &mut Doc, table: usize) uses alloc {
+    let mut p = first(&from,find(&from,manifest,b"dependencies"));
+    while p != NONE {
+        let package = key(&from,p);
+        let path = find(&from,p,b"path");
+        if path != NONE {
+            let words = text(&from,path);
+            cert_value::put_text(&mut d,table,&package,&words);
+        } else {
+            let request = cert_value::graft(&mut d,&from,p);
+            cert_value::member(&mut d,table,&package,request);
+        }
+        p = next(&from,p);
+    }
+}
+
+// Resolve the registry requests of editable packages, which the task lists
+// and `g` holds. A format 3 lock in `d`, or NONE.
+pub fn resolve_editable(t: &src_solve::Task, g: &src_graph::Graph, d: &mut Doc, passed: &mut Doc, problem: &mut Vec<u8>) -> usize
+    uses alloc,env,fs,time
+{
+    let s = src_solve::solve(&t);
+    report(&s,&mut passed);
+    if s.problem.len() > 0 { put(&mut problem,&s.problem); return NONE; }
+    let mut chosen = cert_value::new();
+    let picked = selection(&t,&s,&mut chosen);
+    let made = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,made,b"format",3);
+    cert_value::put_text(&mut d,made,b"root",&t.root);
+    let names = cert_value::put_array(&mut d,made,b"editable");
+    let packages = cert_value::graft(&mut d,&chosen,find(&chosen,picked,b"pins"));
+    cert_value::member(&mut d,made,b"packages",packages);
+    let edges = cert_value::put_table(&mut d,made,b"edges");
+    let nodes = cert_value::members(&g.d,g.nodes);
+    let mut i = 0usize;
+    while i < nodes.len() decreases nodes.len()-i {
+        let name = key(&g.d,nodes[i]);
+        cert_value::push_text(&mut d,names,&name);
+        let table = cert_value::put_table(&mut d,edges,&name);
+        src_graph::put_requests(&g,nodes[i],&mut d,table);
+        i += 1;
+    }
+    cert_value::sort_texts(&mut d,names);
+    let count = src_solve::count(&s);
+    i = 0;
+    while i < count decreases count-i {
+        let name = src_solve::package(&s,i);
+        let table = cert_value::put_table(&mut d,edges,&name);
+        requests(&s.docs,src_solve::manifest_of(&s,i),&mut d,table);
+        i += 1;
+    }
+    src_strict::sort_names(&mut d,edges);
+    let registry = cert_value::graft(&mut d,&chosen,find(&chosen,picked,b"registry"));
+    cert_value::member(&mut d,made,b"registry",registry);
+    let good = src_lock::valid(&d,made,&mut problem);
+    if good { made } else { NONE }
+}

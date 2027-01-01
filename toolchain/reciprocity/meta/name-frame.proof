@@ -1,0 +1,122 @@
+; Balanced execution erases terms and keeps the actual vector, active
+; count and logical table. A pop reads the count left by the inner call.
+; It writes only that count, leaving the inner vector and table in place.
+(type NpTrace (-> RwAddr BiI PlTable RwAddr BiI PlTable Prop))
+(def NpIdle (-> NpTrace Prop)
+  (fn R NpTrace (Pi F RwAddr n BiI A PlTable (R F n A F n A))))
+(def NpSequence (-> NpTrace Prop)
+  (fn R NpTrace (Pi F RwAddr n BiI A PlTable H RwAddr k BiI C PlTable G RwAddr m BiI B PlTable
+    (-> (R F n A H k C) (R H k C G m B) (R F n A G m B)))))
+(def NpScope (-> NpAdd NrTest ByteStream NpTrace Prop)
+  (fn put NpAdd test NrTest s ByteStream R NpTrace
+    (Pi F RwAddr n BiI A PlTable a BiI b BiI x MsWord role Prop H RwAddr next BiI
+        G RwAddr k BiI B PlTable m BiI
+      (-> (put F n a b x role H next)
+          (R H next (PlWrite A n (NrBind test s a b)) G k B)
+          (PtDrop (fn i BiI i) k m)
+          (R F n A G m B)))))
+(def NpCalls (-> NpAdd NrTest ByteStream NpTrace)
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable G RwAddr m BiI B PlTable
+    (Pi R NpTrace (-> (NpIdle R) (NpSequence R) (NpScope put test s R) (R F n A G m B)))))
+
+; Explicit constructors keep the trace independent of its invariant.
+(thm NpNoop
+  (Pi put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable
+    (NpCalls put test s F n A F n A))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable
+      R NpTrace idle (NpIdle R) seq (NpSequence R) scope (NpScope put test s R)
+    (idle F n A)))
+(thm NpThen
+  (Pi put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable
+      H RwAddr k BiI C PlTable G RwAddr m BiI B PlTable
+    (-> (NpCalls put test s F n A H k C) (NpCalls put test s H k C G m B)
+        (NpCalls put test s F n A G m B)))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable
+      H RwAddr k BiI C PlTable G RwAddr m BiI B PlTable
+      first (NpCalls put test s F n A H k C) second (NpCalls put test s H k C G m B)
+      R NpTrace idle (NpIdle R) seq (NpSequence R) scope (NpScope put test s R)
+    (seq F n A H k C G m B (first R idle seq scope) (second R idle seq scope))))
+(thm NpUnder
+  (Pi put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable
+      a BiI b BiI x MsWord role Prop H RwAddr next BiI G RwAddr k BiI B PlTable m BiI
+    (-> (put F n a b x role H next)
+        (NpCalls put test s H next (PlWrite A n (NrBind test s a b)) G k B)
+        (PtDrop (fn i BiI i) k m)
+        (NpCalls put test s F n A G m B)))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable
+      a BiI b BiI x MsWord role Prop H RwAddr next BiI G RwAddr k BiI B PlTable m BiI
+      write (put F n a b x role H next)
+      inner (NpCalls put test s H next (PlWrite A n (NrBind test s a b)) G k B)
+      drop (PtDrop (fn i BiI i) k m)
+      R NpTrace idle (NpIdle R) seq (NpSequence R) scope (NpScope put test s R)
+    (scope F n A a b x role H next G k B m write (inner R idle seq scope) drop)))
+
+; The induction hypothesis requires a natural input count. The
+; installation theorem identifies the actual count returned by
+; add_name as the successor of the old count.
+(def NpEffect (-> JfAddr BiI NpTrace)
+  (fn at JfAddr w BiI F RwAddr n BiI A PlTable G RwAddr m BiI B PlTable
+    (-> (BiNat n) (PtFrame A n B m (NrKeep at w F n G)))))
+(thm NpStill
+  (Pi at JfAddr w BiI (NpIdle (NpEffect at w)))
+  (fn at JfAddr w BiI F RwAddr n BiI A PlTable nn (BiNat n)
+      p Prop give (-> (BiEq n n) (PlUpdates n A A) (NrKeep at w F n F) p)
+    (give (BiRefl n) (PtStay n A) (NrSame at w F n))))
+(thm NpJoin
+  (Pi at JfAddr w BiI (NpSequence (NpEffect at w)))
+  (fn at JfAddr w BiI F RwAddr n BiI A PlTable H RwAddr k BiI C PlTable G RwAddr m BiI B PlTable
+      first (NpEffect at w F n A H k C) second (NpEffect at w H k C G m B) nn (BiNat n)
+      p Prop give (-> (BiEq n m) (PlUpdates n A B) (NrKeep at w F n G) p)
+    (first nn p (fn nk (BiEq n k) ac (PlUpdates n A C) fh (NrKeep at w F n H)
+      (second (nk BiNat nn) p (fn km (BiEq k m) cb (PlUpdates k C B) hg (NrKeep at w H k G)
+        (give (km (BiEq n) nk)
+          (PtJoin n A C B ac (BiSym n k nk (fn i BiI (PlUpdates i C B)) cb))
+          (NrChain at w F n H k G (nk (BiLe n) (BiSelf n)) fh hg))))))))
+(thm NpRestore
+  (-> BiInj (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+    (-> (NpCorrect put small idx at w) (NpScope put test s (NpEffect at w)))))
+  (fn inj BiInj put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      correct (NpCorrect put small idx at w)
+      F RwAddr n BiI A PlTable a BiI b BiI x MsWord role Prop H RwAddr next BiI
+      G RwAddr k BiI B PlTable m BiI write (put F n a b x role H next)
+      inner (NpEffect at w H next (PlWrite A n (NrBind test s a b)) G k B)
+      drop (PtDrop (fn i BiI i) k m) nn (BiNat n)
+      p Prop give (-> (BiEq n m) (PlUpdates n A B) (NrKeep at w F n G) p)
+    (let c (NrBind test s a b)
+      (correct F n a b x role H next nn write p
+        (fn eq (BiEq next (BiS n)) cell (NrInstall small idx at w F n a b x role H)
+          (let body (eq (fn u BiI (NpEffect at w H u (PlWrite A n c) G k B)) inner)
+          (let first (left (NrKeep at w F n H) (Pi J RwAddr (-> (NrKeep at w H (BiS n) J)
+                (NrCell small idx at J n a b x role))) cell)
+            (body (BiNext BiZ n nn) p
+              (fn end (BiEq (BiS n) k) updates (PlUpdates (BiS n) (PlWrite A n c) B)
+                  rest (NrKeep at w H (BiS n) G)
+                (give (PtCancel inj n k m end drop)
+                      (PtPop n A c B updates)
+                      (NrChain at w F n H (BiS n) G (BiNext n n (BiSelf n)) first rest)))))))))))
+(thm NpFrame
+  (-> BiInj BiSep (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr n BiI A PlTable G RwAddr m BiI B PlTable
+    (-> (NpCorrect put small idx at w) (BiNat n) (NpCalls put test s F n A G m B)
+        (Pi p Prop (-> (-> (BiEq n m) (PlUpdates n A B) (NrKeep at w F n G) p) p)))))
+  (fn inj BiInj sep BiSep put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr n BiI A PlTable G RwAddr m BiI B PlTable
+      correct (NpCorrect put small idx at w) nn (BiNat n) calls (NpCalls put test s F n A G m B)
+    (calls (NpEffect at w) (NpStill at w) (NpJoin at w)
+      (NpRestore inj put test small idx at w s correct) nn)))
+
+; Logical cells in the original active prefix survive too. Cells in
+; the suffix can still contain the values left by any completed call.
+(thm NpPrefix
+  (-> BiInj BiSep (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr n BiI A PlTable G RwAddr m BiI B PlTable
+    (-> (NpCorrect put small idx at w) (BiNat n) (NpCalls put test s F n A G m B)
+        (And (PlKeep A B n) (NrKeep at w F n G)))))
+  (fn inj BiInj sep BiSep put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr n BiI A PlTable G RwAddr m BiI B PlTable
+      correct (NpCorrect put small idx at w) nn (BiNat n) calls (NpCalls put test s F n A G m B)
+    (NpFrame inj sep put test small idx at w s F n A G m B correct nn calls
+      (And (PlKeep A B n) (NrKeep at w F n G))
+      (fn eq (BiEq n m) updates (PlUpdates n A B) keep (NrKeep at w F n G)
+        (pair (PlKeep A B n) (NrKeep at w F n G)
+          (PlNested inj sep n A B nn updates) keep)))))

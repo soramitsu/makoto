@@ -1,0 +1,735 @@
+// Closed statements about finite maps, sets, records and vectors, for the
+// evidence of makoto-linear/4-closed-store/1. The whole conclusion is
+// evaluated with no variable in scope, and a call of a specification function
+// gets a scope of its own and the complete body, with its test for the domain.
+//
+// A value is a term. Equal values of one carrier have the same address, so a
+// map is its entries in order and nothing about its history. Nothing here
+// comes from the evidence. Every form without a rule leaves the goal open.
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_map::pop;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_CAP;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_MAP_EMPTY;
+use np_term::F_MAP_GET;
+use np_term::F_MAP_INSERT;
+use np_term::F_MAP_REMOVE;
+use np_term::F_PUSH;
+use np_term::F_SET_CONTAINS;
+use np_term::F_SET_EMPTY;
+use np_term::F_SET_INSERT;
+use np_term::F_SET_REMOVE;
+use np_term::F_SOME;
+use np_term::F_TOBOOL;
+use np_term::applies;
+use np_term::conditional;
+use np_term::constant;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::named;
+use np_term::operands;
+use np_term::right;
+use ob_datatypes::at;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAMED_C;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SET_C;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::push;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+const MAX_DEPTH: usize = 96;
+const MAX_WIDTH: usize = 128;
+const MAX_SIZE: usize = 4096;
+const MAX_VISITS: usize = 262144;
+
+// Values that have no term of their own. No statement holds these kinds.
+//   VARIANT    carrier, position of the constructor plus one, fields
+//   MAP        carriers of the keys and values, then the entries in order
+//   SET        carrier, then the members in order
+//   PRESENT    the value of an option
+const VARIANT: u64 = 200;
+const MAP: u64 = 201;
+const SET: u64 = 202;
+const PRESENT: u64 = 203;
+
+// The first entry of a map and the first member of a set.
+const ENTRIES: usize = 2;
+const MEMBERS: usize = 1;
+
+struct Eval {
+    // The variables in scope from `base` on, an identity and a value each.
+    env: Vec<u64>,
+    base: usize,
+    fuel: usize,
+    // Whether a rule beyond the scalar ones was used.
+    extended: bool,
+}
+
+// The value of a variable in scope, or 0.
+fn lookup(e: &Eval, id: u64) -> u64 {
+    let mut i = e.base;
+    while i < e.env.len() { if e.env[i] == id { return e.env[i+1]; } i += 2; }
+    0
+}
+fn enter(e: &mut Eval, id: u64, value: u64) uses alloc { push(&mut e.env,id); push(&mut e.env,value); }
+fn leave(e: &mut Eval, to: usize) { while e.env.len() > to { let _gone = pop(&mut e.env); } }
+
+// The carrier of a value.
+fn carrier(v: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,v);
+    if k == UNIT { return leaf(UNIT_C,&mut t); }
+    if k == INT { return leaf(INT_C,&mut t); }
+    if k == BTRUE || k == BFALSE { return leaf(BOOL_C,&mut t); }
+    if k == TRUE || k == FALSE { return leaf(PROP_C,&mut t); }
+    let own = arg(&t,v,0);
+    if k == LIST { return mk1(LIST_C,own,&mut t); }
+    if k == NONE { return mk1(OPTION_C,own,&mut t); }
+    if k == PRESENT { let c = carrier(own,&mut t); return mk1(OPTION_C,c,&mut t); }
+    if k == SET { return mk1(SET_C,own,&mut t); }
+    if k == MAP { let c = arg(&t,v,1); return mk2(MAP_C,own,c,&mut t); }
+    own
+}
+
+// 0, 1 or 2 when `a` comes before, is or comes after `b`, a value of the same
+// carrier. The order of a quantifier over a map or a set follows from it.
+fn order(a: u64, b: u64, t: &Terms) -> u64 {
+    if a == b { return 1; }
+    let k = kind(&t,a);
+    if k == INT { return if np_num::less(&t,a,b) { 0 } else { 2 }; }
+    if k == BFALSE || k == FALSE || k == NONE { return 0; }
+    if kind(&t,b) != k { return 2; }
+    let mut i = 0usize;
+    let mut step = 1usize;
+    if k == LIST || k == SET || k == VARIANT { i = 1; }
+    if k == MAP { i = 2; }
+    if k == STRUCT { i = 2; step = 2; }
+    if k == VARIANT && arg(&t,a,1) != arg(&t,b,1) { return if arg(&t,a,1) < arg(&t,b,1) { 0 } else { 2 }; }
+    while i < count(&t,a) && i < count(&t,b) {
+        let r = order(arg(&t,a,i),arg(&t,b,i),&t);
+        if r != 1 { return r; }
+        i += step;
+    }
+    if count(&t,a) < count(&t,b) { 0 } else { 2 }
+}
+
+// Count a value with every shared part each time that it occurs. False when
+// `room` does not hold it.
+fn charge(v: u64, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,v);
+    let mut i = 0usize;
+    let mut step = 1usize;
+    if k == LIST || k == SET { i = 1; }
+    else if k == MAP || k == VARIANT { i = 2; }
+    else if k == STRUCT { i = 2; step = 2; }
+    else if k != PRESENT { return true; }
+    while i < count(&t,v) {
+        if !charge(arg(&t,v,i),&mut room,&t) { return false; }
+        i += step;
+    }
+    true
+}
+
+// The slot of a key among entries of `step` operands from `from` on, or the
+// slot where it belongs.
+fn place(m: u64, from: usize, step: usize, key: u64, t: &Terms) -> usize {
+    let mut i = from;
+    while i < count(&t,m) { if order(key,arg(&t,m,i),&t) != 2 { return i; } i += step; }
+    i
+}
+fn has(m: u64, i: usize, key: u64, t: &Terms) -> bool { i < count(&t,m) && arg(&t,m,i) == key }
+
+fn prop(b: bool, t: &mut Terms) -> u64 uses alloc { if b { leaf(TRUE,&mut t) } else { leaf(FALSE,&mut t) } }
+fn boolean(b: bool, t: &mut Terms) -> u64 uses alloc { if b { leaf(BTRUE,&mut t) } else { leaf(BFALSE,&mut t) } }
+fn is_prop(v: u64, t: &Terms) -> bool { v != 0 && (kind(&t,v) == TRUE || kind(&t,v) == FALSE) }
+fn holds(v: u64, t: &Terms) -> bool { kind(&t,v) == TRUE }
+fn length(n: usize, t: &mut Terms) -> u64 uses alloc { ob_term::num(n as u64,&mut t) }
+
+// The map or set `m` with `key` at slot `i`, or without the entry there.
+fn put(m: u64, i: usize, step: usize, key: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    let present = has(m,i,key,&t);
+    let was = operands(&t,m);
+    let mut xs: Vec<u64> = vec_new();
+    for j in 0usize..i { push(&mut xs,was[j]); }
+    push(&mut xs,key);
+    if step == 2 { push(&mut xs,value); }
+    let next = if present { i+step } else { i };
+    for j in next..was.len() { push(&mut xs,was[j]); }
+    let k = kind(&t,m);
+    mk(k,&xs,&mut t)
+}
+fn drop_entry(m: u64, i: usize, step: usize, key: u64, t: &mut Terms) -> u64 uses alloc {
+    if !has(m,i,key,&t) { return m; }
+    let was = operands(&t,m);
+    let mut xs: Vec<u64> = vec_new();
+    for j in 0usize..was.len() { if j < i || j >= i+step { push(&mut xs,was[j]); } }
+    let k = kind(&t,m);
+    mk(k,&xs,&mut t)
+}
+
+// ---- Operators --------------------------------------------------------------------
+
+fn numbers(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = int_value(&t,a);
+    let y = int_value(&t,b);
+    if !x.good || !y.good { return 0; }
+    if op == LE { return prop(x.v <= y.v,&mut t); }
+    if op == LT { return prop(x.v < y.v,&mut t); }
+    if op == GE { return prop(x.v >= y.v,&mut t); }
+    if op == GT { return prop(x.v > y.v,&mut t); }
+    let mut n = np_num::none();
+    if op == ADD { n = np_num::add(x.v,y.v); }
+    if op == SUB { n = np_num::sub(x.v,y.v); }
+    if op == MUL { n = np_num::mul(x.v,y.v); }
+    if op == MOD && y.v > 0 { n = np_num::some(np_num::rem(x.v,y.v)); }
+    if n.good { lit(n.v,&mut t) } else { 0 }
+}
+
+fn binary(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    if op == EQ || op == NE {
+        if carrier(a,&mut t) != carrier(b,&mut t) { return 0; }
+        return prop((a == b) == (op == EQ),&mut t);
+    }
+    if is_prop(a,&t) && is_prop(b,&t) {
+        let x = holds(a,&t);
+        let y = holds(b,&t);
+        if op == AND { return prop(x && y,&mut t); }
+        if op == OR { return prop(x || y,&mut t); }
+        if op == IMP { return prop(!x || y,&mut t); }
+        if op == IFF { return prop(x == y,&mut t); }
+        return 0;
+    }
+    if kind(&t,a) == INT && kind(&t,b) == INT { return numbers(op,a,b,&mut t); }
+    0
+}
+
+// ---- Library functions ------------------------------------------------------------
+
+fn of_map(h: u64, m: u64, key: u64, t: &mut Terms) -> u64 uses alloc {
+    if carrier(key,&mut t) != arg(&t,m,0) { return 0; }
+    let i = place(m,ENTRIES,2,key,&t);
+    if h == F_MAP_REMOVE { return drop_entry(m,i,2,key,&mut t); }
+    if h != F_MAP_GET { return 0; }
+    if has(m,i,key,&t) { let value = arg(&t,m,i+1); return mk1(PRESENT,value,&mut t); }
+    let c = arg(&t,m,1);
+    mk1(NONE,c,&mut t)
+}
+
+fn of_set(h: u64, s: u64, key: u64, t: &mut Terms) -> u64 uses alloc {
+    if carrier(key,&mut t) != arg(&t,s,0) { return 0; }
+    let i = place(s,MEMBERS,1,key,&t);
+    if h == F_SET_REMOVE { return drop_entry(s,i,1,key,&mut t); }
+    if h == F_SET_CONTAINS { let found = has(s,i,key,&t); return boolean(found,&mut t); }
+    if h != F_SET_INSERT { return 0; }
+    let out = put(s,i,1,key,0,&mut t);
+    if count(&t,out)-MEMBERS > MAX_WIDTH { 0 } else { out }
+}
+
+fn keys(m: u64, t: &mut Terms) -> u64 uses alloc {
+    let was = operands(&t,m);
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,was[0]);
+    let mut i = ENTRIES;
+    while i < was.len() { push(&mut xs,was[i]); i += 2; }
+    mk(SET,&xs,&mut t)
+}
+
+fn field(v: u64, name: u64, t: &Terms) -> u64 {
+    let mut i = 1usize;
+    while i+1 < count(&t,v) { if arg(&t,v,i) == name { return arg(&t,v,i+1); } i += 2; }
+    0
+}
+
+fn pushed(list: u64, x: u64, t: &mut Terms) -> u64 uses alloc {
+    if carrier(x,&mut t) != arg(&t,list,0) || count(&t,list) > MAX_WIDTH { return 0; }
+    let mut xs = operands(&t,list);
+    push(&mut xs,x);
+    mk(LIST,&xs,&mut t)
+}
+
+// The value of a library function of one argument, or 0 for another one.
+fn simple(e: &mut Eval, f: u64, h: u64, x: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,x);
+    if (h == F_DECIDE || h == F_TOBOOL) && is_prop(x,&t) { return boolean(k == TRUE,&mut t); }
+    if h == F_ISSOME && (k == NONE || k == PRESENT) { return boolean(k == PRESENT,&mut t); }
+    if h == F_SOME { return mk1(PRESENT,x,&mut t); }
+    if h == F_LEN && k == LIST { let n = count(&t,x)-1; return length(n,&mut t); }
+    if h == F_CAP && k == STRUCT {
+        if kind(&t,arg(&t,x,0)) != VECTOR_C { return 0; }
+        e.extended = true;
+        let label = ob_term::name(b"cap",&mut t);
+        return field(x,label,&t);
+    }
+    if k == MAP && named(&t,f,b"Makoto.V2.Map.dom") { return keys(x,&mut t); }
+    if k == SET && named(&t,f,b"Makoto.V2.Set.finite") { return prop(true,&mut t); }
+    if k == SET && named(&t,f,b"Makoto.V2.Set.len") { let n = count(&t,x)-MEMBERS; return length(n,&mut t); }
+    0
+}
+
+fn builtin(e: &mut Eval, d: &Definitions, head: u64, xs: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let f = arg(&t,head,0);
+    let h = constant(&t,head);
+    if xs.len() == 1 {
+        let v = simple(&mut e,f,h,xs[0],&mut t);
+        if v != 0 { return v; }
+        // The predicate of a recursive record, with its own scope.
+        let row = ob_datatypes::recursive_guard(&d.bodies.types,f);
+        if row == 0 { return 0; }
+        if at(&d.bodies.types,row,1) != carrier(xs[0],&mut t) { return 0; }
+        e.extended = true;
+        let base = e.base;
+        let top = e.env.len();
+        e.base = top;
+        enter(&mut e,at(&d.bodies.types,row,0),xs[0]);
+        let v = eval(&mut e,&d,at(&d.bodies.types,row,2),depth,&mut t);
+        leave(&mut e,top);
+        e.base = base;
+        return if is_prop(v,&t) { v } else { 0 };
+    }
+    if xs.len() == 2 {
+        let k = kind(&t,xs[0]);
+        if h == F_GET && k == LIST && kind(&t,xs[1]) == INT {
+            let i = int_value(&t,xs[1]);
+            if !i.good || i.v < 0 || i.v >= (count(&t,xs[0])-1) as i128 { return 0; }
+            return arg(&t,xs[0],(i.v as usize)+1);
+        }
+        if h == F_PUSH && k == LIST { return pushed(xs[0],xs[1],&mut t); }
+        if k == MAP { return of_map(h,xs[0],xs[1],&mut t); }
+        if k == SET { return of_set(h,xs[0],xs[1],&mut t); }
+        return 0;
+    }
+    if xs.len() == 3 && h == F_MAP_INSERT && kind(&t,xs[0]) == MAP {
+        if carrier(xs[1],&mut t) != arg(&t,xs[0],0) || carrier(xs[2],&mut t) != arg(&t,xs[0],1) { return 0; }
+        let i = place(xs[0],ENTRIES,2,xs[1],&t);
+        let out = put(xs[0],i,2,xs[1],xs[2],&mut t);
+        return if (count(&t,out)-ENTRIES)/2 > MAX_WIDTH { 0 } else { out };
+    }
+    0
+}
+
+// ---- Evaluation. 0 is a term without a value under these rules. --------------------
+
+// The value of an admitted specification function.
+fn call(e: &mut Eval, d: &Definitions, f: u64, xs: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let row = ob_bodies::body(&d.bodies,f);
+    if row == 0 { return 0; }
+    if ob_bodies::arity(&d.bodies,row) != xs.len() { return 0; }
+    let base = e.base;
+    let top = e.env.len();
+    e.base = top;
+    let mut ok = true;
+    for i in 0usize..xs.len() {
+        let id = ob_bodies::param(&d.bodies,row,i);
+        if carrier(xs[i],&mut t) != ob_bodies::param_carrier(&d.bodies,row,i) || lookup(&e,id) != 0 { ok = false; break; }
+        enter(&mut e,id,xs[i]);
+    }
+    let mut v = 0u64;
+    if ok { v = eval(&mut e,&d,ob_bodies::body_term(&d.bodies,row),depth,&mut t); }
+    leave(&mut e,top);
+    e.base = base;
+    if v == 0 { return 0; }
+    if carrier(v,&mut t) == ob_bodies::result_carrier(&d.bodies,row) { v } else { 0 }
+}
+
+fn scoped(e: &mut Eval, d: &Definitions, id: u64, x: u64, body: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if lookup(&e,id) != 0 { return 0; }
+    let top = e.env.len();
+    enter(&mut e,id,x);
+    let v = eval(&mut e,&d,body,depth,&mut t);
+    leave(&mut e,top);
+    v
+}
+
+fn apply(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let head = arg(&t,a,0);
+    let n = count(&t,a)-1;
+    if n > MAX_WIDTH { return 0; }
+    let h = constant(&t,head);
+    if h == F_MAP_EMPTY && n == 2 {
+        let k = arg(&t,a,1);
+        let v = arg(&t,a,2);
+        if kind(&t,k) == TYPE && kind(&t,v) == TYPE {
+            e.extended = true;
+            let kc = arg(&t,k,0);
+            let vc = arg(&t,v,0);
+            return mk2(MAP,kc,vc,&mut t);
+        }
+    }
+    if n == 1 && kind(&t,head) == CONST {
+        let x = arg(&t,a,1);
+        if h == F_SET_EMPTY && kind(&t,x) == TYPE {
+            e.extended = true;
+            let c = arg(&t,x,0);
+            return mk1(SET,c,&mut t);
+        }
+        // The tag or a field of a constructor, before its arguments.
+        let helper = arg(&t,head,0);
+        let seen = ob_datatypes::constructor_observation(&d.bodies.types,helper,x,&mut t);
+        if seen != 0 { return eval(&mut e,&d,seen,depth,&mut t); }
+    }
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let part1 = arg(&t,a,i+1); let v = eval(&mut e,&d,part1,depth,&mut t);
+        if v == 0 { return 0; }
+        push(&mut xs,v);
+    }
+    let k = kind(&t,head);
+    if k == CONST { return builtin(&mut e,&d,head,&xs,depth,&mut t); }
+    if k == SPECFN { return call(&mut e,&d,head,&xs,depth,&mut t); }
+    if k == CTOR { return variant(&d,head,a,&xs,&mut t); }
+    0
+}
+
+fn variant(d: &Definitions, head: u64, a: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let module = arg(&t,head,0);
+    let own = arg(&t,head,1);
+    let c = mk2(NAMED_C,module,own,&mut t);
+    let k = ob_datatypes::constructor_tag(&d.bodies.types,c,a,&t);
+    if k == 0 { return 0; }
+    let mut all: Vec<u64> = vec_new();
+    push(&mut all,c);
+    push(&mut all,k);
+    for i in 0usize..xs.len() { push(&mut all,xs[i]); }
+    mk(VARIANT,&all,&mut t)
+}
+
+// One field of a record literal after the fields in `xs`.
+fn add_field(e: &mut Eval, d: &Definitions, a: u64, label: u64, c: u64, depth: usize, xs: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let own = field(a,label,&t);
+    if own == 0 { return false; }
+    let v = eval(&mut e,&d,own,depth,&mut t);
+    if v == 0 { return false; }
+    if carrier(v,&mut t) != c { return false; }
+    push(&mut xs,label);
+    push(&mut xs,v);
+    true
+}
+fn record(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let c = arg(&t,a,0);
+    let n = (count(&t,a)-1)/2;
+    if n > MAX_WIDTH { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,c);
+    if kind(&t,c) == VECTOR_C {
+        e.extended = true;
+        if n != 2 { return 0; }
+        let el = arg(&t,c,0);
+        let list = mk1(LIST_C,el,&mut t);
+        let elems = ob_term::name(b"elems",&mut t);
+        if !add_field(&mut e,&d,a,elems,list,depth,&mut xs,&mut t) { return 0; }
+        let number = leaf(INT_C,&mut t);
+        let cap = ob_term::name(b"cap",&mut t);
+        if !add_field(&mut e,&d,a,cap,number,depth,&mut xs,&mut t) { return 0; }
+        return mk(STRUCT,&xs,&mut t);
+    }
+    let row = ob_datatypes::record(&d.bodies.types,c);
+    if row == 0 || ob_datatypes::size(&d.bodies.types,row) != n { return 0; }
+    for i in 0usize..n {
+        let label = at(&d.bodies.types,row,2*i);
+        let own = at(&d.bodies.types,row,2*i+1);
+        if !add_field(&mut e,&d,a,label,own,depth,&mut xs,&mut t) { return 0; }
+    }
+    mk(STRUCT,&xs,&mut t)
+}
+
+// ---- Quantifiers ------------------------------------------------------------------
+//
+// A guard has to bind exactly the variables of the quantifier, and its source
+// is evaluated outside their scope. No other form of a quantifier has a value.
+
+// Whether `a` is `some x` for the variable of a quantifier.
+fn is_present(a: u64, id: u64, t: &Terms) -> bool { applies(&t,a,1) == F_SOME && is_var(&t,arg(&t,a,1),id) }
+
+// All entries of a map: for all k v, get m k = some v -> P.
+fn over_map(e: &mut Eval, d: &Definitions, id: u64, c: u64, body: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let v = arg(&t,body,0);
+    let vc = arg(&t,body,1);
+    let inner = arg(&t,body,2);
+    if !is_op(&t,inner,IMP) { return 0; }
+    let guard = left(&t,inner);
+    let predicate = right(&t,inner);
+    if !is_op(&t,guard,EQ) { return 0; }
+    let source = left(&t,guard);
+    if applies(&t,source,2) != F_MAP_GET || !is_var(&t,arg(&t,source,2),id) || v == id || lookup(&e,v) != 0 || !is_present(right(&t,guard),v,&t) { return 0; }
+    let part2 = arg(&t,source,1); let m = eval(&mut e,&d,part2,depth,&mut t);
+    if m == 0 { return 0; }
+    if kind(&t,m) != MAP || arg(&t,m,0) != c || arg(&t,m,1) != vc { return 0; }
+    let entries = operands(&t,m);
+    let mut i = ENTRIES;
+    while i < entries.len() {
+        let top = e.env.len();
+        enter(&mut e,id,entries[i]);
+        let r = scoped(&mut e,&d,v,entries[i+1],predicate,depth,&mut t);
+        leave(&mut e,top);
+        if !is_prop(r,&t) { return 0; }
+        if !holds(r,&t) { return r; }
+        i += 2;
+    }
+    prop(true,&mut t)
+}
+
+// All members of a set: for all k, contains s k = true -> P.
+fn over_set(e: &mut Eval, d: &Definitions, id: u64, c: u64, source: u64, rest: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let part3 = arg(&t,source,1); let s = eval(&mut e,&d,part3,depth,&mut t);
+    if s == 0 { return 0; }
+    if kind(&t,s) != SET || arg(&t,s,0) != c { return 0; }
+    let members = operands(&t,s);
+    for i in MEMBERS..members.len() {
+        let r = scoped(&mut e,&d,id,members[i],rest,depth,&mut t);
+        if !is_prop(r,&t) { return 0; }
+        if !holds(r,&t) { return r; }
+    }
+    prop(true,&mut t)
+}
+
+// All integers of a range: for all i, a <= i and i < b -> P.
+fn over_range(e: &mut Eval, d: &Definitions, id: u64, low: u64, high: u64, predicate: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let a = eval(&mut e,&d,low,depth,&mut t);
+    if a == 0 { return 0; }
+    let lo = int_value(&t,a);
+    if !lo.good { return 0; }
+    let b = eval(&mut e,&d,high,depth,&mut t);
+    if b == 0 { return 0; }
+    let hi = int_value(&t,b);
+    if !hi.good { return 0; }
+    if hi.v > lo.v {
+        let width = np_num::sub(hi.v,lo.v);
+        if !width.good || width.v > MAX_WIDTH as i128 { return 0; }
+    }
+    let mut n = lo.v;
+    while n < hi.v {
+        let x = lit(n,&mut t);
+        let r = scoped(&mut e,&d,id,x,predicate,depth,&mut t);
+        if !is_prop(r,&t) { return 0; }
+        if !holds(r,&t) { return r; }
+        n += 1;
+    }
+    prop(true,&mut t)
+}
+
+fn universal(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let id = arg(&t,a,0);
+    let c = arg(&t,a,1);
+    let body = arg(&t,a,2);
+    if lookup(&e,id) != 0 { return 0; }
+    if kind(&t,body) == FORALL { return over_map(&mut e,&d,id,c,body,depth,&mut t); }
+    if !is_op(&t,body,IMP) { return 0; }
+    let guard = left(&t,body);
+    let rest = right(&t,body);
+    if is_op(&t,guard,EQ) {
+        let source = left(&t,guard);
+        if is_present(right(&t,guard),id,&t) {
+            let x = eval(&mut e,&d,source,depth,&mut t);
+            if x == 0 { return 0; }
+            let option = mk1(OPTION_C,c,&mut t);
+            if carrier(x,&mut t) != option { return 0; }
+            if kind(&t,x) == NONE { return prop(true,&mut t); }
+            let part4 = arg(&t,x,0); let r = scoped(&mut e,&d,id,part4,rest,depth,&mut t);
+            return if is_prop(r,&t) { r } else { 0 };
+        }
+        if applies(&t,source,2) != F_SET_CONTAINS || !is_var(&t,arg(&t,source,2),id) || kind(&t,right(&t,guard)) != BTRUE { return 0; }
+        return over_set(&mut e,&d,id,c,source,rest,depth,&mut t);
+    }
+    let mut first = guard;
+    let mut second = 0u64;
+    let mut predicate = rest;
+    if is_op(&t,guard,AND) { first = left(&t,guard); second = right(&t,guard); }
+    else if is_op(&t,rest,IMP) { second = left(&t,rest); predicate = right(&t,rest); }
+    else { return 0; }
+    if !is_op(&t,first,LE) || !is_op(&t,second,LT) || kind(&t,c) != INT_C || !is_var(&t,right(&t,first),id) || !is_var(&t,left(&t,second),id) { return 0; }
+    let part5 = left(&t,first); let part6 = right(&t,second); over_range(&mut e,&d,id,part5,part6,predicate,depth,&mut t)
+}
+
+// ---- Terms ------------------------------------------------------------------------
+
+fn matched(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let n = count(&t,a);
+    if (n-1)/2 > MAX_WIDTH { return 0; }
+    let part7 = arg(&t,a,0); let x = eval(&mut e,&d,part7,depth,&mut t);
+    if x == 0 { return 0; }
+    let present = kind(&t,x) == PRESENT;
+    if !present && kind(&t,x) != NONE { return 0; }
+    let mut i = 1usize;
+    while i+1 < n {
+        let p = arg(&t,a,i);
+        let body = arg(&t,a,i+1);
+        let k = kind(&t,p);
+        i += 2;
+        if k == P_CTOR { return 0; }
+        if k == P_SOME && present {
+            let b = arg(&t,p,0);
+            if b != 0 { let part8 = arg(&t,x,0); return scoped(&mut e,&d,b-1,part8,body,depth,&mut t); }
+            return eval(&mut e,&d,body,depth,&mut t);
+        }
+        if k == P_WILD || (k == P_NONE && !present) { return eval(&mut e,&d,body,depth,&mut t); }
+    }
+    0
+}
+
+fn infix(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let op = arg(&t,a,0);
+    let part9 = arg(&t,a,1); let x = eval(&mut e,&d,part9,depth,&mut t);
+    if x == 0 { return 0; }
+    let k = kind(&t,x);
+    if (k == FALSE && op == IMP) || (k == TRUE && op == OR) { return prop(true,&mut t); }
+    if k == FALSE && op == AND { return x; }
+    let part10 = arg(&t,a,2); let y = eval(&mut e,&d,part10,depth,&mut t);
+    if y == 0 { 0 } else { binary(op,x,y,&mut t) }
+}
+
+fn list(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let n = count(&t,a)-1;
+    if n > MAX_WIDTH { return 0; }
+    let c = arg(&t,a,0);
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,c);
+    for i in 0usize..n {
+        let part11 = arg(&t,a,i+1); let v = eval(&mut e,&d,part11,depth,&mut t);
+        if v == 0 { return 0; }
+        push(&mut xs,v);
+    }
+    for i in 0usize..n { if carrier(xs[i+1],&mut t) != c { return 0; } }
+    mk(LIST,&xs,&mut t)
+}
+
+fn chosen(e: &mut Eval, d: &Definitions, a: u64, k: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let first = conditional(k);
+    let part12 = arg(&t,a,first); let test = eval(&mut e,&d,part12,depth,&mut t);
+    if !is_prop(test,&t) { return 0; }
+    let branch = if holds(test,&t) { arg(&t,a,first+1) } else { arg(&t,a,first+2) };
+    let v = eval(&mut e,&d,branch,depth,&mut t);
+    if v == 0 { return 0; }
+    if (k == CITE || k == CDITE) && carrier(v,&mut t) != arg(&t,a,0) { return 0; }
+    v
+}
+
+fn value(e: &mut Eval, d: &Definitions, a: u64, k: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if k == VAR { return lookup(&e,arg(&t,a,0)); }
+    if k == INT { let n = int_value(&t,a); return if n.good { a } else { 0 }; }
+    if k == UNIT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == NONE { return a; }
+    let nothing: [u64;0] = [];
+    if k == SPECFN { return call(&mut e,&d,a,&nothing,depth,&mut t); }
+    if k == CTOR { return variant(&d,a,a,&nothing,&mut t); }
+    if k == APP { return apply(&mut e,&d,a,depth,&mut t); }
+    if k == INFIX { return infix(&mut e,&d,a,depth,&mut t); }
+    if k == LIST { return list(&mut e,&d,a,depth,&mut t); }
+    if k == STRUCT { return record(&mut e,&d,a,depth,&mut t); }
+    if k == FORALL { return universal(&mut e,&d,a,depth,&mut t); }
+    if conditional(k) != np_term::NO_SLOT { return chosen(&mut e,&d,a,k,depth,&mut t); }
+    if k == LET {
+        let part13 = arg(&t,a,2); let x = eval(&mut e,&d,part13,depth,&mut t);
+        if x == 0 { return 0; }
+        if carrier(x,&mut t) != arg(&t,a,1) { return 0; }
+        let part14 = arg(&t,a,0); let part15 = arg(&t,a,3); return scoped(&mut e,&d,part14,x,part15,depth,&mut t);
+    }
+    if k != NOT && k != BNOT && k != NEG && k != PROJ { return 0; }
+    let part16 = arg(&t,a,0); let x = eval(&mut e,&d,part16,depth,&mut t);
+    if x == 0 { return 0; }
+    let own = kind(&t,x);
+    if k == PROJ { return if own == STRUCT { field(x,arg(&t,a,1),&t) } else { 0 }; }
+    if k == NOT && is_prop(x,&t) { return prop(own == FALSE,&mut t); }
+    if k == BNOT && (own == BTRUE || own == BFALSE) { return boolean(own == BFALSE,&mut t); }
+    if k == NEG && own == INT {
+        let n = int_value(&t,x);
+        let m = np_num::neg(n.v);
+        return if m.good { lit(m.v,&mut t) } else { 0 };
+    }
+    0
+}
+
+fn eval(e: &mut Eval, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > MAX_DEPTH || e.fuel == 0 { return 0; }
+    e.fuel -= 1;
+    let k = kind(&t,a);
+    if k == MATCH { return matched(&mut e,&d,a,depth+1,&mut t); }
+    let v = value(&mut e,&d,a,k,depth+1,&mut t);
+    if v == 0 { return 0; }
+    let before = if e.fuel < MAX_SIZE { e.fuel } else { MAX_SIZE };
+    let mut room = before;
+    if !charge(v,&mut room,&t) { return 0; }
+    e.fuel -= before-room;
+    v
+}
+
+// Replace a goal without variables by the value of its conclusion. The
+// premises are not used. The arithmetic checker still wants evidence for the
+// result, and nothing proves a false one.
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.binders.len() != 0 { return fail(&mut g,b"expected a closed conclusion",&mut t); }
+    let mut e = Eval { env: vec_new(), base: 0, fuel: MAX_VISITS, extended: false };
+    let v = eval(&mut e,&d,g.claim,0,&mut t);
+    if e.fuel == 0 { return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t); }
+    if !is_prop(v,&t) { return fail(&mut g,b"unsupported closed evaluation",&mut t); }
+    if !e.extended { return fail(&mut g,b"no closed collection or recursive guard",&mut t); }
+    let next = new_goal(v);
+    replace_goal(&mut g,&next);
+    true
+}

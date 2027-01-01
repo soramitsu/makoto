@@ -1,0 +1,406 @@
+// Programs of whole-word instructions, fitted to a wide record.
+//
+// Interface
+//   given(o, values, problem) -> bool    the inputs of --probe-values
+//   learn(p, teacher, l, rows, labels, o, values, problem) -> Option<Program>
+//        `values` is empty without --probe-values. The reason of a refusal
+//        ends with what the search had spent
+//   predict(m, row) -> Option<u64>       None where an instruction is undefined
+//   fields(m) -> Vec<usize>              the columns of its instructions
+//   expression(m, l, problem) -> Option<Vec<u8>>    its source text
+//   describe(d, out, m)                  its own members of the report
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use lpkg_options::Options;
+use lwide_i_checked::Session;
+use lwide_i_program::Step;
+use lwide_i_refinement::Coverage;
+use lwide_i_search::Stats;
+use lwide_layout::Layout;
+use lwide_teacher::Teacher;
+
+const WORK_LIMIT: usize = 16777216;
+const SOURCE_LIMIT: usize = 262144;
+
+// By the number of the operation.
+const SPELLINGS: [u8; 76] = b"field literal ! as as% + - * +% -% *% / % << <<% >> & | ^ == != < <= > >= if";
+
+pub struct Program {
+    // Five cells for each instruction, because the compiler refuses a field
+    // that is a vector of copyable records.
+    cells: Vec<usize>,
+    // Witnesses, candidates, classes and instructions of each round.
+    pub rounds: Vec<usize>,
+    pub stats: Stats,
+    pub coverage: Coverage,
+    pub ranking: usize,
+    pub mode: usize,
+    pub limit: usize,
+    // The identity of the cost table and of the values, or nothing.
+    pub costs: Vec<u8>,
+    pub inputs: Vec<u8>
+}
+
+pub fn empty() -> Program uses alloc {
+    Program { cells: vec_new(), rounds: vec_new(), stats: lwide_i_search::zero(), coverage: lwide_i_refinement::empty(), ranking: 0, mode: 0,
+              limit: 0, costs: vec_new(), inputs: vec_new() }
+}
+
+fn keep(m: &mut Program, code: &[Step]) uses alloc {
+    for i in 0usize..code.len() {
+        let s = code[i];
+        cert_text::cell(&mut m.cells,s.op);
+        cert_text::cell(&mut m.cells,s.width);
+        cert_text::cell(&mut m.cells,s.a);
+        cert_text::cell(&mut m.cells,s.b);
+        cert_text::cell(&mut m.cells,s.c);
+    }
+}
+
+fn steps(m: &Program, code: &mut Vec<Step>) uses alloc {
+    let n = m.cells.len()/5;
+    let room = vec_try_reserve(&mut code,n);
+    assert room;
+    for i in 0usize..n {
+        let k = 5*i;
+        let s = Step { op: m.cells[k], width: m.cells[k+1], a: m.cells[k+2], b: m.cells[k+3], c: m.cells[k+4] };
+        vec_push(&mut code,s);
+    }
+}
+
+fn identity(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut hash = std::sha256::stream();
+    let _more = std::sha256::update(&mut hash,&words);
+    lwide_rows::finished(&hash)
+}
+
+pub fn given(o: &Options, values: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    if o.policy != lpkg_options::INDUCE || o.probe_values.len() == 0 { return true; }
+    let k = match lwide_values::read(&o.probe_values,&mut problem) { Some(k) => k, None => { return false; }, };
+    for i in 0usize..k.values.len() { core_types::append(&mut values,k.values[i]); }
+    true
+}
+
+// ---- The search ---------------------------------------------------------------
+
+fn session(p: &Image, teacher: usize, l: &Layout, rows: &[u64], labels: &[u64], o: &Options, table: &[usize], values: &[u64]) -> Session uses alloc {
+    let mode = o.counterexamples;
+    let how = o.ranking;
+    let word = l.output;
+    if mode == lpkg_options::GUIDED {
+        let core = written(&p);
+        return lwide_i_checked::guided(&l.widths,&rows,&labels,word,how,WORK_LIMIT,&table,&l.options,&core,teacher);
+    }
+    if mode == lpkg_options::OPAQUE {
+        return lwide_i_checked::opaque(&l.widths,&rows,&labels,word,how,WORK_LIMIT,&table,&l.options,&values,o.probe_limit);
+    }
+    if mode == lpkg_options::FEEDBACK { return lwide_i_checked::feedback(&l.widths,&rows,&labels,word,how,WORK_LIMIT,&table,&l.options,o.probe_limit); }
+    if mode == lpkg_options::BIT { return lwide_i_checked::bit(&l.widths,&rows,&labels,word,how,WORK_LIMIT,&table,&l.options,o.probe_limit); }
+    let policy = if mode == lpkg_options::EVERY { lwide_i_checked::EXHAUSTIVE } else if mode == lpkg_options::BOUNDARY { lwide_i_checked::BOUNDARY } else { lwide_i_checked::AUTO };
+    lwide_i_checked::start(&l.widths,&rows,&labels,word,how,WORK_LIMIT,&table,policy,&l.options)
+}
+
+// The canonical text of the checked program. A failure leaves it empty, and
+// the guided search then refuses.
+fn written(p: &Image) -> Vec<u8> uses alloc {
+    let none: Vec<u8> = vec_new();
+    let s = match image::schema() { Some(s) => s, None => { return none; }, };
+    let ty = match wire::named(&s,b"Program") { Some(ty) => ty, None => { return none; }, };
+    let text = match image::encode(&s,ty,&p,p.root) { Some(text) => text, None => { return none; }, };
+    text
+}
+
+// The teacher reduces the orders of its comparisons to one bit itself.
+fn less(orders: &[u64]) -> bool {
+    let mut odd = false;
+    for i in 0usize..orders.len() { if i < 32 && orders[i] == 0 { odd = !odd; } }
+    odd
+}
+
+fn reply(p: &Image, t: &mut Teacher, s: &mut Session, mode: usize, row: &[u64]) -> bool uses alloc,io {
+    if mode != lpkg_options::FEEDBACK && !lwide_i_checked::requested(&s) {
+        match lwide_teacher::query(&p,&mut t,&row) { Some(y) => { return lwide_i_checked::answer(&mut s,y); }, None => { return false; }, }
+    }
+    let mut orders: Vec<u64> = vec_new();
+    let y = match lwide_teacher::compared(&p,&mut t,&row,&mut orders) { Some(y) => y, None => { return false; }, };
+    if mode == lpkg_options::BIT { let bit = less(&orders); return lwide_i_checked::answer_bit(&mut s,y,Some(bit)); }
+    let mut codes: Vec<u8> = vec_new();
+    for i in 0usize..orders.len() { cert_text::byte(&mut codes,1+orders[i] as u8); }
+    lwide_i_checked::answer_orders(&mut s,y,&codes)
+}
+
+fn spent(m: &Program, problem: &mut Vec<u8>) uses alloc {
+    let s = m.stats;
+    put(&mut problem,b" (work=");
+    number(&mut problem,s.work as u64);
+    put(&mut problem,b", candidates=");
+    number(&mut problem,s.candidates as u64);
+    put(&mut problem,b", peak_classes=");
+    number(&mut problem,s.peak_classes as u64);
+    put(&mut problem,b", rounds=");
+    number(&mut problem,s.rounds as u64);
+    put(&mut problem,b", fallbacks=");
+    number(&mut problem,s.fallbacks as u64);
+    put(&mut problem,b", queries=");
+    number(&mut problem,s.queries as u64);
+    if m.mode != lpkg_options::OFF {
+        put(&mut problem,b", checked=");
+        number(&mut problem,m.coverage.checked as u64);
+        put(&mut problem,b", found=");
+        number(&mut problem,m.coverage.found as u64);
+    }
+    put(&mut problem,b")");
+}
+
+fn ended(status: usize, problem: &mut Vec<u8>) uses alloc {
+    if status == lwide_i_bank::WORK { put(&mut problem,b"program induction exhausted its work budget"); }
+    else if status == lwide_i_bank::SPACE { put(&mut problem,b"program induction exceeded its class storage budget"); }
+    else { put(&mut problem,b"inconsistent whole-value observations"); }
+}
+
+// Without counterexamples nothing is remembered between two questions.
+fn plain(p: &Image, t: &mut Teacher, l: &Layout, rows: &[u64], labels: &[u64], table: &[usize], m: &mut Program, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut book = lwide_i_ledger::new(&l.widths[0..0]);
+    let mut ignored: Vec<u64> = vec_new();
+    let mut code: Vec<Step> = vec_new();
+    let status = lwide_induce::learn(&p,&mut t,&rows,&labels,&l.widths,l.output,m.ranking,WORK_LIMIT,&table,lwide_induce::NOTHING,&mut book,&mut ignored,0,&mut m.stats,&mut m.rounds,&mut code);
+    if status == lwide_i_bank::FOUND { keep(&mut m,&code); return true; }
+    if t.problem.len() > 0 { put(&mut problem,&t.problem); } else { ended(status,&mut problem); }
+    false
+}
+
+fn repaired(p: &Image, t: &mut Teacher, s: &mut Session, columns: usize, m: &mut Program, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut row: Vec<u64> = vec_new();
+    for j in 0usize..columns { core_types::append(&mut row,0); }
+    let mut status = lwide_i_checked::next(&p,&mut t,&mut s,&mut row);
+    while status == lwide_i_bank::OPEN {
+        if !reply(&p,&mut t,&mut s,m.mode,&row) && t.problem.len() > 0 { break; }
+        status = lwide_i_checked::next(&p,&mut t,&mut s,&mut row);
+    }
+    m.stats = s.stats;
+    m.coverage = s.coverage;
+    for i in 0usize..s.rounds.len() { cert_text::cell(&mut m.rounds,s.rounds[i]); }
+    let mut code: Vec<Step> = vec_new();
+    if status == lwide_i_bank::FOUND && lwide_i_checked::publish(&s,&mut code) { keep(&mut m,&code); return true; }
+    if t.problem.len() > 0 { put(&mut problem,&t.problem); } else { put(&mut problem,&s.error); }
+    false
+}
+
+pub fn learn(p: &Image, teacher: usize, l: &Layout, rows: &[u64], labels: &[u64], o: &Options, values: &[u64], problem: &mut Vec<u8>) -> Option<Program> uses alloc,io {
+    let mut t = lwide_teacher::start(&p,teacher,&mut problem)?;
+    let mut m = empty();
+    m.ranking = o.ranking;
+    m.mode = o.counterexamples;
+    m.limit = o.probe_limit;
+    let mut table: Vec<usize> = vec_new();
+    if m.ranking != lpkg_options::BY_SIZE {
+        for i in 0usize..lwide_i_costs::WORDS { cert_text::cell(&mut table,0); }
+        lwide_i_corpus::train(&mut table);
+        let mut text: Vec<u8> = vec_new();
+        if !lwide_i_costs::canonical(&table,&mut text) { put(&mut problem,b"the operator costs have no table"); return None; }
+        let name = identity(&text);
+        put(&mut m.costs,&name);
+    }
+    if values.len() > 0 {
+        let mut text: Vec<u8> = vec_new();
+        let ok = std::little_endian::append_words64(&mut text,&values);
+        assert ok;
+        let name = identity(&text);
+        put(&mut m.inputs,&name);
+    }
+    let mut done = false;
+    if m.mode == lpkg_options::OFF { done = plain(&p,&mut t,&l,&rows,&labels,&table,&mut m,&mut problem); }
+    else {
+        let mut s = session(&p,teacher,&l,&rows,&labels,&o,&table,&values);
+        done = repaired(&p,&mut t,&mut s,l.widths.len(),&mut m,&mut problem);
+    }
+    if !done { spent(&m,&mut problem); return None; }
+    Some(m)
+}
+
+// ---- What a program is --------------------------------------------------------
+
+pub fn predict(m: &Program, row: &[u64]) -> Option<u64> uses alloc {
+    if m.cells.len() == 0 { return None; }
+    let mut code: Vec<Step> = vec_new();
+    steps(&m,&mut code);
+    let y = lwide_i_program::predict(&code,&row);
+    if y == lwide_i_program::FAULT { return None; }
+    Some(y as u64)
+}
+
+pub fn fields(m: &Program) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut code: Vec<Step> = vec_new();
+    steps(&m,&mut code);
+    for i in 0usize..code.len() { let s = code[i]; if s.op == lwide_i_program::FIELD { cert_text::cell(&mut out,s.a); } }
+    out
+}
+
+fn spelling(op: usize) -> Vec<u8> uses alloc { cert_text::word(&SPELLINGS,op) }
+
+// How many of a, b and c are earlier instructions.
+fn operands(op: usize) -> usize {
+    if op < lwide_i_program::NOT { return 0; }
+    if op < lwide_i_program::ADD { return 1; }
+    if op < lwide_i_program::IF { return 2; }
+    3
+}
+
+// The texts of the instructions so far, one after the other.
+struct Pool { text: Vec<u8>, ends: Vec<usize> }
+
+fn part(s: &Pool, k: usize, out: &mut Vec<u8>) uses alloc {
+    let from = if k == 0 { 0usize } else { s.ends[k-1] };
+    put(&mut out,&s.text[from..s.ends[k]]);
+}
+
+fn phrase(s: &Pool, step: Step, last: bool, l: &Layout, out: &mut Vec<u8>) uses alloc {
+    let sign = spelling(step.op);
+    if step.op == lwide_i_program::FIELD { put(&mut out,&l.code[l.paths[step.a]..l.paths[step.a+1]]); return; }
+    if step.op == lwide_i_program::LITERAL {
+        if step.width == 1 { if step.a != 0 { put(&mut out,b"true"); } else { put(&mut out,b"false"); } return; }
+        number(&mut out,step.a as u64);
+        put(&mut out,b"u");
+        number(&mut out,step.width as u64);
+        return;
+    }
+    if step.op == lwide_i_program::IF {
+        if !last { put(&mut out,b"("); }
+        put(&mut out,b"if ");
+        part(&s,step.a,&mut out);
+        put(&mut out,b" { ");
+        part(&s,step.b,&mut out);
+        put(&mut out,b" } else { ");
+        part(&s,step.c,&mut out);
+        put(&mut out,b" }");
+        if !last { put(&mut out,b")"); }
+        return;
+    }
+    put(&mut out,b"(");
+    if step.op == lwide_i_program::NOT { put(&mut out,&sign); part(&s,step.a,&mut out); put(&mut out,b")"); return; }
+    part(&s,step.a,&mut out);
+    put(&mut out,b" ");
+    put(&mut out,&sign);
+    put(&mut out,b" ");
+    if operands(step.op) == 1 { put(&mut out,b"u"); number(&mut out,step.width as u64); } else { part(&s,step.b,&mut out); }
+    put(&mut out,b")");
+}
+
+pub fn expression(m: &Program, l: &Layout, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut s = Pool { text: vec_new(), ends: vec_new() };
+    let mut code: Vec<Step> = vec_new();
+    steps(&m,&mut code);
+    let n = code.len();
+    if n == 0 { put(&mut problem,b"empty induced program"); return None; }
+    for i in 0usize..n {
+        let mut out: Vec<u8> = vec_new();
+        phrase(&s,code[i],i+1 == n,&l,&mut out);
+        if s.text.len()+out.len() > SOURCE_LIMIT { put(&mut problem,b"induced expression exceeds source budget"); return None; }
+        put(&mut s.text,&out);
+        let end = s.text.len();
+        cert_text::cell(&mut s.ends,end);
+    }
+    let mut last: Vec<u8> = vec_new();
+    part(&s,n-1,&mut last);
+    Some(last)
+}
+
+// ---- Its report ---------------------------------------------------------------
+
+fn count(d: &mut Doc, t: usize, name: &[u8], n: usize) uses alloc { lbench_json::put_count(&mut d,t,&name,n as u64); }
+
+fn optional(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,t,&name,&words); return; }
+    let n = cert_value::null(&mut d);
+    cert_value::member(&mut d,t,&name,n);
+}
+
+fn instruction(d: &mut Doc, list: usize, s: Step) uses alloc {
+    let out = cert_value::table(&mut d);
+    let sign = spelling(s.op);
+    cert_value::put_text(&mut d,out,b"op",&sign);
+    count(&mut d,out,b"width",s.width);
+    let args = cert_value::put_array(&mut d,out,b"args");
+    let used = [s.a,s.b,s.c];
+    for k in 0usize..operands(s.op) { let n = cert_value::integer(&mut d,used[k] as i64); cert_value::push(&mut d,args,n); }
+    if s.op == lwide_i_program::FIELD { count(&mut d,out,b"column",s.a); }
+    if s.op == lwide_i_program::LITERAL { count(&mut d,out,b"value",s.a); }
+    cert_value::push(&mut d,list,out);
+}
+
+fn found(d: &mut Doc, parent: usize, m: &Program) uses alloc {
+    let c = m.coverage;
+    let mode = m.mode;
+    let out = cert_value::put_table(&mut d,parent,b"counterexamples");
+    let name = cert_text::word(&lpkg_options::COUNTEREXAMPLE_NAMES,mode);
+    cert_value::put_text(&mut d,out,b"mode",&name);
+    count(&mut d,out,b"checked",c.checked);
+    count(&mut d,out,b"queries",c.queries);
+    count(&mut d,out,b"found",c.found);
+    cert_value::put_flag(&mut d,out,b"exhaustive",c.exhaustive);
+    count(&mut d,out,b"corrections",c.corrections);
+    count(&mut d,out,b"refits",c.refits);
+    if c.grid_side != 0 { count(&mut d,out,b"grid_side",c.grid_side); }
+    if mode == lpkg_options::BIT { count(&mut d,out,b"feedback_bits",c.feedback_bits); }
+    if mode == lpkg_options::BIT || mode == lpkg_options::FEEDBACK {
+        count(&mut d,out,b"feedback_queries",c.feedback_queries);
+        count(&mut d,out,b"feedback_found",c.feedback_found);
+    }
+    if mode == lpkg_options::BIT || mode == lpkg_options::FEEDBACK || mode == lpkg_options::OPAQUE {
+        count(&mut d,out,b"opaque_queries",c.opaque_queries);
+        count(&mut d,out,b"opaque_found",c.opaque_found);
+        count(&mut d,out,b"range_guards",c.range_guards);
+        count(&mut d,out,b"shift_guards",c.shift_guards);
+        if m.limit != lpkg_options::QUERY_LIMIT { count(&mut d,out,b"query_limit",m.limit); }
+        if m.inputs.len() > 0 {
+            cert_value::put_text(&mut d,out,b"probe_values_digest",&m.inputs);
+            count(&mut d,out,b"probe_values",c.probe_values);
+            count(&mut d,out,b"value_queries",c.value_queries);
+            count(&mut d,out,b"value_found",c.value_found);
+        }
+    }
+    if mode == lpkg_options::GUIDED {
+        count(&mut d,out,b"guidance_values",c.guidance_values);
+        count(&mut d,out,b"guided_queries",c.guided_queries);
+        count(&mut d,out,b"guided_found",c.guided_found);
+    }
+}
+
+pub fn describe(d: &mut Doc, out: usize, m: &Program) uses alloc {
+    let s = m.stats;
+    cert_value::put_text(&mut d,out,b"family",b"program");
+    cert_value::put_text(&mut d,out,b"architecture",b"induced");
+    let list = cert_value::put_array(&mut d,out,b"program");
+    let mut code: Vec<Step> = vec_new();
+    steps(&m,&mut code);
+    for i in 0usize..code.len() { instruction(&mut d,list,code[i]); }
+    let name = cert_text::word(&lpkg_options::RANKING_NAMES,m.ranking);
+    cert_value::put_text(&mut d,out,b"ranking",&name);
+    optional(&mut d,out,b"cost_table_digest",&m.costs);
+    let search = cert_value::put_table(&mut d,out,b"search");
+    count(&mut d,search,b"work",s.work);
+    count(&mut d,search,b"work_limit",WORK_LIMIT);
+    count(&mut d,search,b"candidates",s.candidates);
+    count(&mut d,search,b"peak_classes",s.peak_classes);
+    count(&mut d,search,b"rounds",s.rounds);
+    count(&mut d,search,b"fallbacks",s.fallbacks);
+    if m.ranking == lpkg_options::ADAPTIVE {
+        count(&mut d,search,b"size_work",s.size_work);
+        count(&mut d,search,b"learned_work",s.work-s.size_work);
+        if s.selected == 1 { cert_value::put_text(&mut d,search,b"selected",b"size"); } else { cert_value::put_text(&mut d,search,b"selected",b"learned"); }
+    }
+    count(&mut d,out,b"additional_queries",s.queries);
+    let rounds = cert_value::put_array(&mut d,out,b"refinement");
+    for i in 0usize..m.rounds.len()/4 {
+        let one = cert_value::table(&mut d);
+        count(&mut d,one,b"witnesses",m.rounds[4*i]);
+        count(&mut d,one,b"candidates",m.rounds[4*i+1]);
+        count(&mut d,one,b"classes",m.rounds[4*i+2]);
+        count(&mut d,one,b"instructions",m.rounds[4*i+3]);
+        cert_value::push(&mut d,rounds,one);
+    }
+    if m.mode != lpkg_options::OFF { found(&mut d,out,&m); }
+}

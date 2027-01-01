@@ -1,0 +1,388 @@
+// Keep the whole propositional form of a goal when an operation has no
+// arithmetic rule. Every valuation of the goal extends to one of the result:
+// a proposition takes its truth value, an integer its value, and another
+// expression a number that is its own within the carrier. Nothing says that
+// different expressions have different values.
+use np_defs::NONE;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_products::Products;
+use np_term::F_DECIDE;
+use np_term::F_LEN;
+use np_term::F_TOBOOL;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::DITE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::IFF;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LIST;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROP_C;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::not;
+use ob_term::push;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+const MAX_BINDERS: usize = 128;
+const MAX_CALLS: usize = 24;
+const MAX_FACTS: usize = 32;
+
+struct Pass {
+    // The goal variables that stand for propositions.
+    props: Table,
+    // The new goal, whose claim comes last.
+    out: Goal,
+    numeric: Table,
+    logical: Table,
+    facts: Vec<u64>,
+    // The calls so far: the function, 1 for a proposition, the variable of
+    // the result, the number of arguments and the arguments.
+    calls: Vec<u64>,
+    starts: Vec<u64>,
+    // The variable and the expression of each integer.
+    meanings: Vec<u64>,
+    fuel: usize,
+}
+
+fn tick(p: &mut Pass, depth: usize) -> bool {
+    if depth > 96 || p.fuel == 0 { return false; }
+    p.fuel -= 1;
+    true
+}
+
+fn known(p: &Pass, a: u64, prop: bool) -> u64 { if prop { get(&p.logical,a) } else { get(&p.numeric,a) } }
+// The variable of a new expression, or 0 at the limit.
+fn atom(p: &mut Pass, a: u64, prop: bool, t: &mut Terms) -> u64 uses alloc {
+    if p.out.binders.len()/np_goal::BIND >= MAX_BINDERS { return 0; }
+    let b = ob_term::binder(b"observed",&mut t);
+    let v = var(b,&mut t);
+    if prop { set(&mut p.logical,a,v); }
+    else {
+        set(&mut p.numeric,a,v);
+        push(&mut p.meanings,b);
+        push(&mut p.meanings,a);
+    }
+    let c = leaf(if prop { PROP_C } else { INT_C },&mut t);
+    add_binder(&mut p.out,b,c,PLAIN);
+    v
+}
+
+fn is_prop(p: &Pass, d: &Definitions, a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    if k == VAR { return get(&p.props,arg(&t,a,0)) != 0; }
+    if k == TRUE || k == FALSE || k == FORALL || k == EXISTS || k == NOT { return true; }
+    if k == INFIX { return arg(&t,a,0) > MOD; }
+    if k == APP { return is_prop(&p,&d,arg(&t,a,0),&t); }
+    if k == SPECFN {
+        if np_defs::arity(&d,a) == NONE { return false; }
+        return kind(&t,np_defs::result_carrier(&d,a)) == PROP_C;
+    }
+    if k == CITE || k == CDITE { return kind(&t,arg(&t,a,0)) == PROP_C; }
+    if k == ITE { return is_prop(&p,&d,arg(&t,a,1),&t); }
+    if k == DITE { return is_prop(&p,&d,arg(&t,a,2),&t); }
+    false
+}
+
+// Equal arguments give equal results, for each earlier call of a function.
+fn compare_calls(p: &mut Pass, at: usize, t: &mut Terms) uses alloc {
+    let n = p.calls[at+3] as usize;
+    for i in 0usize..p.starts.len() {
+        if p.facts.len() >= MAX_FACTS { return; }
+        let seen = p.starts[i] as usize;
+        if p.calls[seen] != p.calls[at] || p.calls[seen+1] != p.calls[at+1] || p.calls[seen+3] != p.calls[at+3] { continue; }
+        let mut tests: Vec<u64> = vec_new();
+        for j in 0usize..n {
+            let x = p.calls[seen+4+j];
+            let y = p.calls[at+4+j];
+            if x != y { push(&mut tests,eq(x,y,&mut t)); }
+        }
+        if tests.len() > 2 { continue; }
+        let guard = conj(&tests,&mut t);
+        let same = infix(if p.calls[at+1] == 1 { IFF } else { EQ },p.calls[seen+2],p.calls[at+2],&mut t);
+        push(&mut p.facts,imp(guard,same,&mut t));
+    }
+}
+
+// The variable for an expression without a rule. Calls of one specification
+// function also get their congruence.
+fn observed(p: &mut Pass, q: &mut Products, d: &Definitions, a: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let seen = known(&p,a,prop);
+    if seen != 0 { return seen; }
+    let v = atom(&mut p,a,prop,&mut t);
+    if v == 0 || kind(&t,a) != APP { return v; }
+    let n = count(&t,a)-1;
+    if kind(&t,arg(&t,a,0)) != SPECFN || p.starts.len() >= MAX_CALLS || n > 6 { return v; }
+    let mut row: Vec<u64> = vec_new();
+    push(&mut row,arg(&t,a,0));
+    push(&mut row,if prop { 1u64 } else { 0u64 });
+    push(&mut row,v);
+    push(&mut row,n as u64);
+    for i in 0usize..n {
+        let part1 = arg(&t,a,i+1);
+        let x = data(&mut p,&mut q,&d,part1,depth+1,&mut t);
+        if x == 0 { return 0; }
+        push(&mut row,x);
+    }
+    let at = p.calls.len();
+    np_map::append(&mut p.calls,&row);
+    compare_calls(&mut p,at,&mut t);
+    push(&mut p.starts,at as u64);
+    v
+}
+
+fn both(p: &mut Pass, q: &mut Products, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let part1 = left(&t,a);
+    let x = data(&mut p,&mut q,&d,part1,depth+1,&mut t);
+    if x == 0 { return 0; }
+    let part2 = right(&t,a);
+    let y = data(&mut p,&mut q,&d,part2,depth+1,&mut t);
+    if y == 0 { return 0; }
+    let op = arg(&t,a,0);
+    infix(op,x,y,&mut t)
+}
+
+fn length(p: &mut Pass, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let s = arg(&t,a,1);
+    if kind(&t,s) == LIST { let n = (count(&t,s)-1) as i128; return lit(n,&mut t); }
+    let seen = known(&p,a,false);
+    if seen != 0 { return seen; }
+    let v = atom(&mut p,a,false,&mut t);
+    if v == 0 { return 0; }
+    let zero = lit(0,&mut t);
+    push(&mut p.facts,le(zero,v,&mut t));
+    v
+}
+
+// The name of an expression, with an equation for a new one.
+fn named(p: &mut Pass, a: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    let seen = known(&p,a,false);
+    if seen != 0 { return seen; }
+    let v = atom(&mut p,a,false,&mut t);
+    if v != 0 { push(&mut p.facts,eq(v,value,&mut t)); }
+    v
+}
+// A factor as a linear form over names. A conditional or a quotient takes a
+// name of its own.
+fn factor(p: &mut Pass, q: &mut Products, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let value = data(&mut p,&mut q,&d,a,depth,&mut t);
+    if value == 0 || np_products::linear(&mut q,value,&t) != np_polynomial::NONE { return value; }
+    named(&mut p,a,value,&mut t)
+}
+// A product of linear forms over monomials with shared names. A product
+// beyond the degree or the size of a polynomial multiplies the names of its
+// factors.
+fn product(p: &mut Pass, q: &mut Products, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let part1 = left(&t,a);
+    let part2 = right(&t,a);
+    let x = factor(&mut p,&mut q,&d,part1,depth,&mut t);
+    if x == 0 { return 0; }
+    let y = factor(&mut p,&mut q,&d,part2,depth,&mut t);
+    if y == 0 { return 0; }
+    let mut fresh: Vec<u64> = vec_new();
+    let mut all = np_products::multiply(&mut q,x,y,&mut fresh,&mut t);
+    if all == 0 {
+        let u = named(&mut p,part1,x,&mut t);
+        if u == 0 { return 0; }
+        let v = named(&mut p,part2,y,&mut t);
+        if v == 0 { return 0; }
+        all = np_products::multiply(&mut q,u,v,&mut fresh,&mut t);
+    }
+    if all == 0 { return 0; }
+    for i in 0usize..fresh.len() {
+        if p.out.binders.len()/np_goal::BIND >= MAX_BINDERS { return 0; }
+        let c = leaf(INT_C,&mut t);
+        add_binder(&mut p.out,fresh[i],c,PLAIN);
+    }
+    all
+}
+
+// Whether an operation keeps its arithmetic.
+fn affine(a: u64, t: &Terms) -> bool {
+    let op = arg(&t,a,0);
+    if op == ADD || op == SUB { return true; }
+    let y = right(&t,a);
+    if op == MUL { return kind(&t,left(&t,a)) == INT || kind(&t,y) == INT; }
+    if op > MOD { return false; }
+    let v = int_value(&t,y);
+    v.good && v.v > 0
+}
+
+// A value as an integer term over the new variables, or 0 at a limit.
+fn data(p: &mut Pass, q: &mut Products, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !tick(&mut p,depth) { return 0; }
+    let k = kind(&t,a);
+    if k == INT { return a; }
+    if k == BTRUE { return lit(1,&mut t); }
+    if k == BFALSE { return lit(0,&mut t); }
+    // Naturals are only parameters of the prelude, outside of arithmetic.
+    if k == NAT { let digits = arg(&t,a,0); return mk1(INT,digits,&mut t); }
+    if k == NEG {
+        let part1 = arg(&t,a,0);
+        let x = data(&mut p,&mut q,&d,part1,depth+1,&mut t);
+        if x == 0 { return 0; }
+        return mk1(NEG,x,&mut t);
+    }
+    if k == INFIX { if affine(a,&t) { return both(&mut p,&mut q,&d,a,depth,&mut t); } }
+    if q.on && is_op(&t,a,MUL) { return product(&mut p,&mut q,&d,a,depth+1,&mut t); }
+    if k == ITE || k == CITE {
+        let at = choice(k);
+        let part2 = arg(&t,a,at);
+        let c = formula(&mut p,&mut q,&d,part2,depth+1,&mut t);
+        if c == 0 { return 0; }
+        let part3 = arg(&t,a,at+1);
+        let x = data(&mut p,&mut q,&d,part3,depth+1,&mut t);
+        if x == 0 { return 0; }
+        let part4 = arg(&t,a,at+2);
+        let y = data(&mut p,&mut q,&d,part4,depth+1,&mut t);
+        if y == 0 { return 0; }
+        return mk3(ITE,c,x,y,&mut t);
+    }
+    let f = applies(&t,a,1);
+    if f == F_DECIDE || f == F_TOBOOL {
+        let part5 = arg(&t,a,1);
+        let c = formula(&mut p,&mut q,&d,part5,depth+1,&mut t);
+        if c == 0 { return 0; }
+        let x = lit(1,&mut t);
+        let y = lit(0,&mut t);
+        return mk3(ITE,c,x,y,&mut t);
+    }
+    if f == F_LEN { return length(&mut p,a,&mut t); }
+    observed(&mut p,&mut q,&d,a,false,depth,&mut t)
+}
+
+// A proposition over the new variables, or 0 at a limit.
+fn formula(p: &mut Pass, q: &mut Products, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !tick(&mut p,depth) { return 0; }
+    let k = kind(&t,a);
+    if k == TRUE || k == FALSE { return a; }
+    if k == NOT {
+        let part1 = arg(&t,a,0);
+        let x = formula(&mut p,&mut q,&d,part1,depth+1,&mut t);
+        if x == 0 { return 0; }
+        return not(x,&mut t);
+    }
+    if k == INFIX && arg(&t,a,0) > MOD {
+        let op = arg(&t,a,0);
+        let equation = op == EQ || op == NE;
+        let mut logical = op >= AND;
+        if equation { logical = is_prop(&p,&d,left(&t,a),&t) || is_prop(&p,&d,right(&t,a),&t); }
+        if !logical { return both(&mut p,&mut q,&d,a,depth,&mut t); }
+        let part2 = left(&t,a);
+        let x = formula(&mut p,&mut q,&d,part2,depth+1,&mut t);
+        if x == 0 { return 0; }
+        let part3 = right(&t,a);
+        let y = formula(&mut p,&mut q,&d,part3,depth+1,&mut t);
+        if y == 0 { return 0; }
+        let r = infix(if equation { IFF } else { op },x,y,&mut t);
+        return if op == NE { not(r,&mut t) } else { r };
+    }
+    if k == ITE || k == CITE {
+        let at = choice(k);
+        let part4 = arg(&t,a,at);
+        let c = formula(&mut p,&mut q,&d,part4,depth+1,&mut t);
+        if c == 0 { return 0; }
+        let part5 = arg(&t,a,at+1);
+        let x = formula(&mut p,&mut q,&d,part5,depth+1,&mut t);
+        if x == 0 { return 0; }
+        let part6 = arg(&t,a,at+2);
+        let y = formula(&mut p,&mut q,&d,part6,depth+1,&mut t);
+        if y == 0 { return 0; }
+        let first = imp(c,x,&mut t);
+        let otherwise = not(c,&mut t);
+        let second = imp(otherwise,y,&mut t);
+        return and(first,second,&mut t);
+    }
+    // A quantified proposition is one variable. np_lifted.mkt needs this: a
+    // product of bound variables has no single value and takes no monomial.
+    observed(&mut p,&mut q,&d,a,true,depth,&mut t)
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: propositional abstraction",&mut t) }
+
+// Replace the goal by one over variables of its own.
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut q = np_products::no_products();
+    prepare_products(&d,&mut g,&mut q,&mut t)
+}
+
+// The same with every product of names expanded into monomials, when `q` is
+// on.
+pub fn prepare_products(d: &Definitions, g: &mut Goal, q: &mut Products, t: &mut Terms) -> bool uses alloc {
+    if !np_cases::tidy(&mut g,&mut t) { return false; }
+    if g.hyps.len() > 96 { if !np_premises::select(&mut g,96,40,&mut t) { return false; } }
+    if !np_open::open(&mut g,&mut t) { return false; }
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    if g.hyps.len() > 48 { if !np_premises::select(&mut g,48,28,&mut t) { return false; } }
+    if !np_instances::extend(&mut g,&mut t) { return false; }
+    if !np_specialize::extend(&mut g,&mut t) { return false; }
+    if g.hyps.len() <= 128 { if !np_instantiate::extend(&mut g,&mut t) { return false; } }
+    let props = np_goal::outer_of(&g,&t,PROP_C);
+    let out = np_goal::new_goal(g.claim);
+    let numeric = new_table();
+    let logical = new_table();
+    let mut p = Pass { props: props, out: out, numeric: numeric, logical: logical, facts: vec_new(), calls: vec_new(), starts: vec_new(), meanings: vec_new(), fuel: 32768 };
+    let claim = formula(&mut p,&mut q,&d,g.claim,0,&mut t);
+    if claim == 0 { return limit(&mut g,&mut t); }
+    let mut hyps: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let h = formula(&mut p,&mut q,&d,g.hyps[i],0,&mut t);
+        if h == 0 { return limit(&mut g,&mut t); }
+        push(&mut hyps,h);
+    }
+    np_map::append(&mut hyps,&p.facts);
+    np_map::append(&mut p.out.hyps,&hyps);
+    p.out.claim = claim;
+    np_map::append(&mut q.meanings,&p.meanings);
+    replace_goal(&mut g,&p.out);
+    if !np_conditionals::normalize(&mut g,&mut t) { return false; }
+    np_division::normalize(&mut g,&mut t)
+}

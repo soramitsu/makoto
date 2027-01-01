@@ -1,0 +1,136 @@
+use learn_failure::Failure;
+
+/// A row-major table of integers.
+pub struct Grid {
+    pub data: Vec<BigInt>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// The storage holds exactly the cells.
+pub spec fn full(g: Grid) -> bool {
+    g.data.len() == g.rows * g.cols
+}
+
+/// A table over given cells.
+pub fn grid(data: Vec<BigInt>, rows: usize, cols: usize) -> Grid
+    requires data.len() == rows * cols
+    ensures full(result)
+    ensures result.rows == rows
+    ensures result.cols == cols;
+
+example grid([1, 2], 1, 2) == Grid { data: [1, 2], rows: 1, cols: 2 };
+example grid([1, 2], 1, 2) != Grid { data: [1, 2], rows: 2, cols: 1 };
+
+/// The storage of a table.
+pub fn cells(g: Grid) -> Vec<BigInt>
+    requires full(g)
+    ensures result.len() == g.rows * g.cols;
+
+example cells(Grid { data: [1, 2], rows: 1, cols: 2 }) == [1, 2];
+example cells(Grid { data: [1, 2], rows: 1, cols: 2 }) != [1];
+
+/// Copy rows of `cols` values each. Another length is `Error::Shape`.
+pub fn flat(rows: &[Vec<BigInt>], cols: usize) -> Result<Grid, Failure>
+    uses alloc
+    ensures match result {
+        Ok(g) => full(g),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.rows == rows.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.cols == cols,
+        Err(_) => true,
+    };
+
+example flat([[1, 2], [3, 4]], 2) == Ok(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 });
+example flat([[1, 2], [3, 4]], 2) != Ok(Grid { data: [1, 2, 3, 4], rows: 4, cols: 1 });
+
+pub fn cell(g: &Grid, i: usize, j: usize) -> BigInt
+    requires full(g) && i < g.rows && j < g.cols
+    ensures result == g.data[i * g.cols + j];
+
+example cell(Grid { data: [1, 2], rows: 1, cols: 2 }, 0, 1) == 2;
+example cell(Grid { data: [1, 2], rows: 1, cols: 2 }, 0, 1) != 1;
+
+/// A copy of one row of a table with `rows` rows of `cols` cells.
+pub fn line(data: &[BigInt], rows: usize, cols: usize, i: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires data.len() == rows * cols && i < rows
+    ensures match result {
+        Ok(v) => v.len() == cols,
+        Err(_) => true,
+    };
+
+example line([1, 2, 3, 4], 2, 2, 1) == Ok([3, 4]);
+example line([1, 2, 3, 4], 2, 2, 1) != Ok([3]);
+
+/// `x . row i`. An `x` longer than the row is cut off.
+pub fn along(g: &Grid, i: usize, x: &[BigInt]) -> BigInt
+    requires full(g) && i < g.rows
+    ensures x.len() == 0 ==> result == 0;
+
+example along(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 }, 1, [10, 1]) == 34;
+example along(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 }, 1, []) != 1;
+
+/// The cells at the crossings of some rows and columns, in the given orders.
+pub fn crossings(g: &Grid, rows: &[usize], cols: &[usize]) -> Result<Grid, Failure>
+    uses alloc
+    requires full(g)
+    ensures match result {
+        Ok(s) => full(s),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.rows == rows.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.cols == cols.len(),
+        Err(_) => true,
+    };
+
+example crossings(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 }, [1, 0], [1]) == Ok(
+    Grid { data: [4, 2], rows: 2, cols: 1 },
+);
+example crossings(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 }, [1, 0], [1]) != Ok(
+    Grid { data: [4, 2], rows: 1, cols: 2 },
+);
+
+/// Some whole rows, in the given order.
+pub fn chosen(g: &Grid, rows: &[usize]) -> Result<Grid, Failure>
+    uses alloc
+    requires full(g)
+    ensures match result {
+        Ok(s) => full(s),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.rows == rows.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.cols == g.cols,
+        Err(_) => true,
+    };
+
+example chosen(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 }, [1]) == Ok(
+    Grid { data: [3, 4], rows: 1, cols: 2 },
+);
+example chosen(Grid { data: [1, 2, 3, 4], rows: 2, cols: 2 }, [1]) != Ok(
+    Grid { data: [3, 4], rows: 2, cols: 1 },
+);
+
+/// The values at some positions. A position past the end is `Error::Shape`.
+pub fn picked(values: &[BigInt], at: &[usize]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == at.len(),
+        Err(_) => true,
+    };
+
+example picked([10, 20, 30], [2, 0]) == Ok([30, 10]);
+example picked([10, 20, 30], [2, 0]) != Ok([30]);

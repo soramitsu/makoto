@@ -1,0 +1,138 @@
+use ml_matrix::{Matrix, zeros};
+use ml_model_additive_state::cell;
+use ml_real::{INFINITY, NAN};
+use ml_vec::{filled, push};
+
+pub fn freedom_at(m: &Model, j: usize) -> f64 {
+    let s = cell(&m.ridge, j);
+    if s < INFINITY { 1.0 - s * cell(&m.inverse, j *% m.g.len() +% j) } else { 0.0 }
+}
+
+fn put(a: &mut Matrix, i: usize, v: f64) {
+    if i < a.data.len() {
+        a.data[i] = v;
+    }
+}
+
+/// The part of the covariance over repeated samples between the columns `a` and `b`:
+/// `H^-1 X^T W X H^-1 = H^-1 - H^-1 diag(s) H^-1`.
+fn repeated(m: &Model, a: usize, b: usize) -> f64 {
+    let p = m.g.len();
+    let mut s = cell(&m.inverse, a *% p +% b);
+    for j in 0..p {
+        let r = cell(&m.ridge, j);
+        if r > 0.0 && r < INFINITY {
+            s = s - r * cell(&m.inverse, a *% p +% j) * cell(&m.inverse, b *% p +% j);
+        }
+    }
+    s
+}
+
+fn effect(m: &Model, b: Block, dispersion: f64, left: f64, searched: bool) -> Result<
+    TermTest,
+    Error,
+>
+    uses alloc
+{
+    let p = m.g.len();
+    let mut used: Vec<usize> = vec_new();
+    let mut freedom = 0.0;
+    for r in 0..b.columns {
+        let j = b.column +% r;
+        if cell(&m.ridge, j) < INFINITY {
+            push(&mut used, j)?;
+            freedom = freedom + freedom_at(&m, j);
+        }
+    }
+    let size = used.len();
+    let chosen = searched && b.penalties > 0;
+    let none = TermTest {
+        block: b,
+        freedom: freedom,
+        statistic: NAN,
+        reference: NAN,
+        chance: NAN,
+        chosen: chosen,
+    };
+    if size == 0 {
+        return Ok(none);
+    }
+    let mut own = zeros(size, size)?;
+    let mut other = zeros(size, size)?;
+    let mut g = filled(size, 0.0)?;
+    for i in 0..size {
+        if i < used.len() && i < g.len() {
+            let a = used[i];
+            g[i] = cell(&m.g, a);
+            for k in 0..size {
+                if k < used.len() {
+                    put(&mut own, i *% size +% k, cell(&m.inverse, a *% p +% used[k]));
+                    put(&mut other, i *% size +% k, repeated(&m, a, used[k]));
+                }
+            }
+        }
+    }
+    let l = match ml_cholesky::factor(&own) {
+        Ok(l) => l,
+        Err(e) => {
+            return match e {
+                Error::Domain => Ok(none),
+                _ => Err(e),
+            };
+        }
+    };
+    let turned = ml_cholesky::solve_many(&l, &other)?;
+    let mut sum = 0.0;
+    let mut squares = 0.0;
+    for i in 0..size {
+        sum = sum + cell(&turned.data, i *% size +% i);
+        for k in 0..size {
+            squares = squares
+                + cell(&turned.data, i *% size +% k) * cell(&turned.data, k *% size +% i);
+        }
+    }
+    let solved = ml_cholesky::solve(&l, &g)?;
+    let mut t = 0.0;
+    for i in 0..size {
+        t = t + cell(&g, i) * cell(&solved, i);
+    }
+    let reference = sum * sum / squares;
+    let statistic = t / (dispersion * sum);
+    let chance = if left < INFINITY {
+        ml_fisher::sf(statistic, reference, left)
+    } else {
+        ml_chi_squared::sf(statistic * reference, reference)
+    };
+    Ok(
+        TermTest {
+            block: b,
+            freedom: freedom,
+            statistic: statistic,
+            reference: reference,
+            chance: chance,
+            chosen: chosen,
+        },
+    )
+}
+
+pub fn effects(m: &Model, dispersion: f64, left: f64, searched: bool) -> Result<
+    Vec<TermTest>,
+    Error,
+> {
+    let mut out: Vec<TermTest> = vec_new();
+    for k in 0..m.layout.blocks.len() {
+        push(&mut out, effect(&m, m.layout.blocks[k], dispersion, left, searched)?)?;
+    }
+    Ok(out)
+}
+
+pub fn write_caution(b: &mut Buffer, t: &TermTest) {
+    if t.chosen {
+        b.text(
+            "approximate: with the penalty chosen from the same data, a part that does nothing was found",
+        );
+        b.text(" in 8 to 10 of 100 samples at the level 0.05, and in 2 to 3 of 100 at 0.01");
+    } else {
+        b.text("approximate: the penalties are taken as known");
+    }
+}

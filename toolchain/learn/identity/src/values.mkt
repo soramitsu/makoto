@@ -1,0 +1,191 @@
+// Rewrite executable slots, including the indices of places. A ghost or
+// missing slot has no executable number.
+use ids::comma;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::only_member;
+use std::json::is_value;
+use std::json_value::array_offsets;
+
+pub fn local(d: &[u8], p: usize, slots: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    let id = ids::index(&d,p)?;
+    if id >= slots.len() || slots[id] == usize::MAX { return None; }
+    number(&mut out,slots[id] as u64);
+    Some(())
+}
+
+pub fn maybe(d: &[u8], p: usize, slots: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    if is_value(&d,p,b"null") { put(&mut out,b"null"); return Some(()); }
+    local(&d,p,&slots,&mut out)
+}
+
+pub fn operand(d: &[u8], p: usize, slots: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    let m = only_member(&d,p)?;
+    if is_value(&d,m.key,b"\"Const\"") {
+        literals::operand(&d,m.value)?;
+        return put_json(&mut out,&d,p);
+    }
+    if !is_value(&d,m.key,b"\"Copy\"") && !is_value(&d,m.key,b"\"Move\"") { return None; }
+    put(&mut out,&d[p..m.value]);
+    local(&d,m.value,&slots,&mut out)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn place(d: &[u8], p: usize, slots: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"{\"local\":");
+    local(&d,field(&d,p,b"local"),&slots,&mut out)?;
+    put(&mut out,b",\"proj\":[");
+    let parts = array_offsets(&d,field(&d,p,b"proj"))?;
+    for i in 0usize..parts.len() {
+        let a = parts[i];
+        comma(&mut out,i);
+        if is_value(&d,a,b"\"Deref\"") { put(&mut out,b"\"Deref\""); continue; }
+        let m = only_member(&d,a)?;
+        put(&mut out,&d[a..m.value]);
+        if is_value(&d,m.key,b"\"Index\"") {
+            local(&d,m.value,&slots,&mut out)?;
+        } else if is_value(&d,m.key,b"\"Range\"") {
+            let ends = array_offsets(&d,m.value)?;
+            if ends.len() != 2 { return None; }
+            put(&mut out,b"[");
+            local(&d,ends[0],&slots,&mut out)?;
+            put(&mut out,b",");
+            local(&d,ends[1],&slots,&mut out)?;
+            put(&mut out,b"]");
+        } else if is_value(&d,m.key,b"\"Field\"") || is_value(&d,m.key,b"\"Variant\"") {
+            let k = ids::index(&d,m.value)?;
+            number(&mut out,k as u64);
+        } else { return None; }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+pub fn pattern(d: &[u8], p: usize, slots: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    if is_value(&d,p,b"\"None\"") || is_value(&d,p,b"\"Wildcard\"") {
+        return put_json(&mut out,&d,p);
+    }
+    let m = only_member(&d,p)?;
+    if is_value(&d,m.key,b"\"Some\"") {
+        put(&mut out,b"{\"Some\":");
+        maybe(&d,m.value,&slots,&mut out)?;
+        put(&mut out,b"}");
+    } else if is_value(&d,m.key,b"\"Bind\"") {
+        let variant = ids::index(&d,field(&d,m.value,b"variant"))?;
+        let binds = array_offsets(&d,field(&d,m.value,b"binds"))?;
+        put(&mut out,b"{\"Bind\":{\"variant\":");
+        number(&mut out,variant as u64);
+        put(&mut out,b",\"binds\":[");
+        for i in 0usize..binds.len() {
+            comma(&mut out,i);
+            maybe(&d,binds[i],&slots,&mut out)?;
+        }
+        put(&mut out,b"]}}");
+    } else if is_value(&d,m.key,b"\"Variant\"") || is_value(&d,m.key,b"\"Int\"")
+        || is_value(&d,m.key,b"\"Bool\"") {
+        put_json(&mut out,&d,p)?;
+    } else { return None; }
+    Some(())
+}
+
+fn operands(d: &[u8], p: usize, slots: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    let xs = array_offsets(&d,p)?;
+    put(&mut out,b"[");
+    for i in 0usize..xs.len() {
+        comma(&mut out,i);
+        operand(&d,xs[i],&slots,&mut out)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn operator(d: &[u8], p: usize, unary: bool) -> bool {
+    if unary {
+        return is_value(&d,p,b"\"Neg\"") || is_value(&d,p,b"\"Not\"") || is_value(&d,p,b"\"BitNot\"");
+    }
+    is_value(&d,p,b"\"Add\"") || is_value(&d,p,b"\"Sub\"") || is_value(&d,p,b"\"Mul\"")
+        || is_value(&d,p,b"\"AddWrap\"") || is_value(&d,p,b"\"SubWrap\"") || is_value(&d,p,b"\"MulWrap\"")
+        || is_value(&d,p,b"\"Div\"") || is_value(&d,p,b"\"Rem\"") || is_value(&d,p,b"\"Shl\"")
+        || is_value(&d,p,b"\"ShlWrap\"") || is_value(&d,p,b"\"Shr\"") || is_value(&d,p,b"\"BitAnd\"")
+        || is_value(&d,p,b"\"BitOr\"") || is_value(&d,p,b"\"BitXor\"") || is_value(&d,p,b"\"Eq\"")
+        || is_value(&d,p,b"\"Ne\"") || is_value(&d,p,b"\"Lt\"") || is_value(&d,p,b"\"Le\"")
+        || is_value(&d,p,b"\"Gt\"") || is_value(&d,p,b"\"Ge\"")
+}
+
+pub fn rvalue(d: &[u8], p: usize, slots: &[usize], t: &mut ids::Table, out: &mut Writer)
+    -> Option<()> uses alloc {
+    if is_value(&d,p,b"\"None\"") { return put_json(&mut out,&d,p); }
+    let m = only_member(&d,p)?;
+    let k = m.key;
+    let v = m.value;
+    put(&mut out,&d[p..v]);
+    if is_value(&d,k,b"\"Use\"") || is_value(&d,k,b"\"Coerce\"") || is_value(&d,k,b"\"Some\"")
+        || is_value(&d,k,b"\"Unbox\"") || is_value(&d,k,b"\"Unpack\"") {
+        operand(&d,v,&slots,&mut out)?;
+    } else if is_value(&d,k,b"\"Load\"") || is_value(&d,k,b"\"Len\"") || is_value(&d,k,b"\"Tag\"") {
+        place(&d,v,&slots,&mut out)?;
+    } else if is_value(&d,k,b"\"Binary\"") || is_value(&d,k,b"\"Unary\"") {
+        let op = field(&d,v,b"op");
+        let unary = is_value(&d,k,b"\"Unary\"");
+        if !operator(&d,op,unary) { return None; }
+        put(&mut out,b"{\"op\":");
+        put_json(&mut out,&d,op)?;
+        if unary {
+            put(&mut out,b",\"arg\":");
+            operand(&d,field(&d,v,b"arg"),&slots,&mut out)?;
+        } else {
+            put(&mut out,b",\"lhs\":");
+            operand(&d,field(&d,v,b"lhs"),&slots,&mut out)?;
+            put(&mut out,b",\"rhs\":");
+            operand(&d,field(&d,v,b"rhs"),&slots,&mut out)?;
+        }
+        put(&mut out,b"}");
+    } else if is_value(&d,k,b"\"Cast\"") {
+        let to = field(&d,v,b"to");
+        let wrap = field(&d,v,b"wrapping");
+        let _flag = std::json_value::boolean(&d,wrap)?;
+        if !ids::word(&d,to) { return None; }
+        put(&mut out,b"{\"arg\":");
+        operand(&d,field(&d,v,b"arg"),&slots,&mut out)?;
+        put(&mut out,b",\"to\":");
+        put_json(&mut out,&d,to)?;
+        put(&mut out,b",\"wrapping\":");
+        put_json(&mut out,&d,wrap)?;
+        put(&mut out,b"}");
+    } else if is_value(&d,k,b"\"Struct\"") || is_value(&d,k,b"\"Variant\"") {
+        let xs = field(&d,v,b"fields");
+        let tag = field(&d,v,b"ty");
+        put(&mut out,b"{\"ty\":");
+        if is_value(&d,k,b"\"Struct\"") {
+            layout::named(&d,tag,b"Struct",&mut t,&mut out)?;
+            put(&mut out,b",\"fields\":");
+            operands(&d,xs,&slots,&mut out)?;
+        } else {
+            layout::named(&d,tag,b"Enum",&mut t,&mut out)?;
+            let index = ids::index(&d,field(&d,v,b"index"))?;
+            put(&mut out,b",\"index\":");
+            number(&mut out,index as u64);
+            if xs < d.len() && !is_value(&d,xs,b"[]") {
+                put(&mut out,b",\"fields\":");
+                operands(&d,xs,&slots,&mut out)?;
+            }
+        }
+        put(&mut out,b"}");
+    } else if is_value(&d,k,b"\"Array\"") {
+        operands(&d,v,&slots,&mut out)?;
+    } else if is_value(&d,k,b"\"Repeat\"") {
+        let n = ids::index(&d,field(&d,v,b"len"))?;
+        put(&mut out,b"{\"len\":");
+        number(&mut out,n as u64);
+        put(&mut out,b",\"elem\":");
+        operand(&d,field(&d,v,b"elem"),&slots,&mut out)?;
+        put(&mut out,b"}");
+    } else { return None; }
+    put(&mut out,b"}");
+    Some(())
+}

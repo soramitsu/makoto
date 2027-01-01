@@ -1,0 +1,778 @@
+// Two loops that both sides reach together.
+//
+// Induction: a trial runs one head and one body from arbitrary values of
+// everything the loops write. Facts that hold at the start restrict these
+// values, and only facts that hold again after every round are kept. A
+// variable has to move in one direction in each round, so the loops end. The
+// exits of an accepted trial, together with those before the first round,
+// stand for all exits of the loops.
+//
+// Counted: with a deadline or a resource model the costs of all rounds
+// matter, so each round is executed, 4,096 at most.
+//
+// A loop inside a loop has its own work and gives its exits to the outer
+// one. Every fragment runs to its end before its results are used. This
+// order decides which coordinate a new value gets, and the diagrams.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ZERO;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_frame::Frames;
+use eq_relation::Relation;
+use eq_relation::COUNTERS;
+use eq_path::Paths;
+use eq_path::NEXT;
+use eq_path::BREAK;
+use eq_path::CONTINUE;
+use eq_path::FRAME;
+use eq_path::LIVE;
+use eq_path::FLOW;
+use eq_path::DEPTH;
+use eq_path::COSTS;
+use eq_path::PREVIOUS;
+use eq_path::cell;
+use eq_path::put_cell;
+use eq_path::live;
+use core_types::append;
+use core_ids::ARG_MUT;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_NE;
+use core_ids::PLACE_LOCAL;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+
+// What the fragment that runs now is for.
+const INITIAL_HEAD: u64 = 0;
+const TRIAL_HEAD: u64 = 1;
+const TRIAL_BODY: u64 = 2;
+const FINAL_HEAD: u64 = 3;
+const COUNTED_HEAD: u64 = 4;
+const COUNTED_BODY: u64 = 5;
+
+const ROUNDS: usize = 4096;
+
+// One pair of loops. Lists of paths are those of `eq_path`. Writes, facts
+// and saved statistics are blocks of `notes`, which never change.
+#[derive(Copy)]
+struct Pair {
+    // The two statements, and the locals each loop writes.
+    x: u64,
+    y: u64,
+    writes_x: usize,
+    writes_y: usize,
+    // The path that reached the loops, behind both statements.
+    initial: u64,
+    todo: u64,
+    finished: u64,
+    exits: u64,
+    phase: u64,
+    round: usize,
+    // The trial: where the loops are entered, the first coordinate that is
+    // not from before, the arbitrary frames, and those restricted by facts.
+    enter: usize,
+    cutoff: u64,
+    any_x: u64,
+    any_y: u64,
+    before_x: u64,
+    before_y: u64,
+    facts: usize,
+    saved: usize,
+    // Exits from the body of the accepted trial.
+    positive: u64,
+}
+
+// ---- Notes -----------------------------------------------------------------
+
+// Append a block: its length, then the items.
+fn note(notes: &mut Vec<u64>, items: &[u64]) -> usize uses alloc {
+    let at = notes.len();
+    append(&mut notes,items.len() as u64);
+    for i in 0usize..items.len() { append(&mut notes,items[i]); }
+    at
+}
+
+fn note_len(notes: &[u64], at: usize) -> usize { notes[at] as usize }
+fn note_item(notes: &[u64], at: usize, i: usize) -> u64 { notes[at+1+i] }
+
+fn save(cx: &Checker, notes: &mut Vec<u64>) -> usize uses alloc {
+    let numbers = [cx.paths as u64,cx.calls as u64,cx.loops as u64,cx.counted_loops as u64,cx.loop_depth as u64,cx.helper_count as u64,cx.contract_count as u64];
+    note(&mut notes,&numbers)
+}
+
+fn restore_statistics(cx: &mut Checker, notes: &[u64], at: usize) {
+    cx.paths = note_item(&notes,at,0) as usize;
+    cx.calls = note_item(&notes,at,1) as usize;
+    cx.loops = note_item(&notes,at,2) as usize;
+    cx.counted_loops = note_item(&notes,at,3) as usize;
+    cx.loop_depth = note_item(&notes,at,4) as usize;
+    cx.helper_count = note_item(&notes,at,5) as usize;
+    cx.contract_count = note_item(&notes,at,6) as usize;
+}
+
+// ---- Written locals --------------------------------------------------------
+
+// Mark a local that had a value before the loop. A local that begins in the
+// loop is set again in each round and is carried by an inner loop only.
+fn changed(fs: &Frames, frame: u64, marks: &mut Vec<u64>, local: u64) {
+    if local < marks.len() as u64 && eq_frame::is_set(&fs,frame,local) { marks[local as usize] = 1u64; }
+}
+
+// The locals that a loop can change, in order.
+fn writes(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, body: u64, notes: &mut Vec<u64>) -> Option<usize> uses alloc {
+    let mut marks: Vec<u64> = vec_new();
+    for _i in 0usize..eq_frame::locals(&fs,frame) { append(&mut marks,0); }
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,get(&p,body,STMTWHILE_HEAD));
+    append(&mut todo,get(&p,body,STMTWHILE_BODY));
+    let mut fuel = p.cells.len();
+    while todo.len() > 0
+        decreases fuel
+    {
+        if fuel == 0 { return None; }
+        fuel -= 1;
+        let block = eq_value::pop(&mut todo);
+        charge(&mut cx,len(&p,block))?;
+        for i in 0usize..len(&p,block) {
+            let stmt = get(&p,item(&p,block,i),STMT_KIND);
+            let k = tag(&p,stmt);
+            if k == STMTKIND_GHOST || k == STMTKIND_BREAK || k == STMTKIND_CONTINUE || k == STMTKIND_RETURN || k == STMTKIND_UNREACHABLE { continue; }
+            let at = payload(&p,stmt);
+            if k == STMTKIND_LET { changed(&fs,frame,&mut marks,get(&p,at,STMTLET_DST)); continue; }
+            if k == STMTKIND_BOUNDSCHECK { changed(&fs,frame,&mut marks,get(&p,at,STMTBOUNDSCHECK_DST)); continue; }
+            if k == STMTKIND_ASSIGN { changed(&fs,frame,&mut marks,get(&p,get(&p,at,STMTASSIGN_PLACE),PLACE_LOCAL)); continue; }
+            if k == STMTKIND_IF {
+                append(&mut todo,get(&p,at,STMTIF_THEN_BLOCK));
+                append(&mut todo,get(&p,at,STMTIF_ELSE_BLOCK));
+                continue;
+            }
+            if k == STMTKIND_WHILE {
+                append(&mut todo,get(&p,at,STMTWHILE_HEAD));
+                append(&mut todo,get(&p,at,STMTWHILE_BODY));
+                continue;
+            }
+            if k == STMTKIND_SWITCH {
+                // The locals of a pattern are new by validation.
+                let arms = get(&p,at,STMTSWITCH_ARMS);
+                charge(&mut cx,len(&p,arms))?;
+                for j in 0usize..len(&p,arms) { append(&mut todo,get(&p,item(&p,arms,j),SWITCHARM_BODY)); }
+                continue;
+            }
+            if k != STMTKIND_CALL { return None; }
+            let args = get(&p,at,STMTCALL_ARGS);
+            charge(&mut cx,len(&p,args))?;
+            let dst = get(&p,at,STMTCALL_DST);
+            if dst != 0 { changed(&fs,frame,&mut marks,dst-1); }
+            // A loan of a part can change the whole local.
+            for j in 0usize..len(&p,args) {
+                let arg = item(&p,args,j);
+                if tag(&p,arg) == ARG_MUT { changed(&fs,frame,&mut marks,get(&p,payload(&p,arg),PLACE_LOCAL)); }
+            }
+        }
+    }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..marks.len() { if marks[i] == 1 { append(&mut out,i as u64); } }
+    let made = note(&mut notes,&out);
+    Some(made)
+}
+
+// ---- Facts -----------------------------------------------------------------
+
+// A fact is a kind, an operator and two terms, in six numbers. EQUAL: two
+// locals, one of each side, hold one value, also of an array or a record.
+// ORDER: a comparison of two terms. A term is an operand of one side, or a
+// local when the operand is 0.
+const EQUAL: u64 = 0;
+const ORDER: u64 = 1;
+const FACT: usize = 6;
+
+#[derive(Copy)]
+struct Term { side: u64, local: u64, operand: u64 }
+
+fn add_fact(out: &mut Vec<u64>, kind: u64, op: u64, x: Term, y: Term) uses alloc {
+    append(&mut out,kind);
+    append(&mut out,op);
+    append(&mut out,2*x.local+x.side);
+    append(&mut out,x.operand);
+    append(&mut out,2*y.local+y.side);
+    append(&mut out,y.operand);
+}
+
+fn term(facts: &[u64], at: usize) -> Term { Term { side: facts[at]%2, local: facts[at]/2, operand: facts[at+1] } }
+
+fn read(cx: &mut Checker, fs: &Frames, p: &Image, left: u64, right: u64, t: Term) -> Option<Value> uses alloc {
+    let frame = if t.side == 0 { left } else { right };
+    if t.operand == 0 { return eq_frame::read_local(&fs,frame,t.local); }
+    eq_frame::read(&mut cx,&fs,&p,frame,t.operand)
+}
+
+fn compare(cx: &mut Checker, p: &Image, x: Value, op: u64, y: Value) -> Option<usize> uses alloc {
+    let u = eq_value::word(&mut cx,&p,x)?;
+    let v = eq_value::word(&mut cx,&p,y)?;
+    let answer = eq_word::binary(&mut cx.bdd,op,&u,&v)?;
+    if answer.bits.len() != 1 { return None; }
+    Some(answer.bits[0])
+}
+
+fn order(cx: &mut Checker, fs: &Frames, p: &Image, left: u64, right: u64, op: u64, x: Term, y: Term) -> Option<usize> uses alloc {
+    let u = read(&mut cx,&fs,&p,left,right,x)?;
+    let v = read(&mut cx,&fs,&p,left,right,y)?;
+    compare(&mut cx,&p,u,op,v)
+}
+
+// Where the fact at `at` holds, at least inside `guard`.
+fn test(cx: &mut Checker, fs: &Frames, p: &Image, left: u64, right: u64, guard: usize, facts: &[u64], at: usize) -> Option<usize> uses alloc {
+    let x = term(&facts,at+2);
+    let y = term(&facts,at+4);
+    if facts[at] == ORDER { return order(&mut cx,&fs,&p,left,right,facts[at+1],x,y); }
+    let u = eq_frame::read_local(&fs,left,x.local)?;
+    let v = eq_frame::read_local(&fs,right,y.local)?;
+    eq_value::equal_guard(&mut cx,&p,guard,u,v)
+}
+
+fn holds(cx: &mut Checker, guard: usize, formula: usize) -> Option<bool> uses alloc {
+    let both = eq_bdd::and(&mut cx.bdd,guard,formula)?;
+    Some(both == guard)
+}
+
+// Twice the width of a scalar value, plus one if it is signed.
+fn word_shape(cx: &mut Checker, p: &Image, v: Value) -> Option<usize> uses alloc {
+    let w = eq_value::word(&mut cx,&p,v)?;
+    Some(2*w.bits.len()+(if w.signed { 1usize } else { 0usize }))
+}
+
+// Whether both terms had a value before the loops, and words of one shape.
+// A guard can read a local of its own head, which had none.
+fn comparable(cx: &mut Checker, fs: &Frames, p: &Image, left: u64, right: u64, x: Term, y: Term) -> Option<()> uses alloc {
+    let u = read(&mut cx,&fs,&p,left,right,x)?;
+    let v = read(&mut cx,&fs,&p,left,right,y)?;
+    // Both words are made in any case, because they can add to the diagrams.
+    let one = word_shape(&mut cx,&p,u);
+    let other = word_shape(&mut cx,&p,v);
+    match one {
+        Some(a) => { match other { Some(b) => { return if a == b { Some(()) } else { None }; }, None => {}, } },
+        None => {},
+    }
+    None
+}
+
+// Add the orders between two terms that hold at the start.
+fn infer(cx: &mut Checker, fs: &Frames, p: &Image, left: u64, right: u64, guard: usize, x: Term, y: Term, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    let same_shape = comparable(&mut cx,&fs,&p,left,right,x,y);
+    match same_shape { Some(_) => {}, None => { return Some(()); }, }
+    let found = order(&mut cx,&fs,&p,left,right,BINOP_LE,x,y)?;
+    let below = holds(&mut cx,guard,found)?;
+    if below { add_fact(&mut out,ORDER,BINOP_LE,x,y); }
+    let other = order(&mut cx,&fs,&p,left,right,BINOP_GE,x,y)?;
+    let above = holds(&mut cx,guard,other)?;
+    if above { add_fact(&mut out,ORDER,BINOP_GE,x,y); }
+    Some(())
+}
+
+fn is_test(op: u64) -> bool { op == BINOP_LT || op == BINOP_GT || op == BINOP_LE || op == BINOP_GE || op == BINOP_NE || op == BINOP_EQ }
+
+// Orders between the operands of the comparisons in a head.
+fn infer_guards(cx: &mut Checker, fs: &Frames, p: &Image, left: u64, right: u64, guard: usize, body: u64, side: u64, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    let head = get(&p,body,STMTWHILE_HEAD);
+    for i in 0usize..len(&p,head) {
+        let stmt = get(&p,item(&p,head,i),STMT_KIND);
+        if tag(&p,stmt) != STMTKIND_LET { continue; }
+        let rv = get(&p,payload(&p,stmt),STMTLET_RV);
+        if tag(&p,rv) != RVALUE_BINARY || !is_test(get(&p,payload(&p,rv),RVBINARY_OP)) { continue; }
+        let x = Term { side: side, local: 0, operand: get(&p,payload(&p,rv),RVBINARY_LHS) };
+        let y = Term { side: side, local: 0, operand: get(&p,payload(&p,rv),RVBINARY_RHS) };
+        infer(&mut cx,&fs,&p,left,right,guard,x,y,&mut out)?;
+    }
+    Some(())
+}
+
+fn arbitrary(cx: &mut Checker, fs: &mut Frames, p: &Image, frame: u64, notes: &[u64], list: usize) -> Option<()> uses alloc {
+    for i in 0usize..note_len(&notes,list) {
+        let local = note_item(&notes,list,i);
+        let ty = eq_frame::type_of(&fs,&p,frame,local);
+        if ty == 0 { return None; }
+        let v = eq_value::fresh(&mut cx,&p,ty)?;
+        eq_frame::set(&mut fs,frame,local,v)?;
+    }
+    Some(())
+}
+
+// Give the written locals arbitrary values, and find the facts. That two
+// locals stand at one position of the two lists only proposes a relation.
+fn generalize(cx: &mut Checker, fs: &mut Frames, ps: &Paths, p: &Image, w: &mut Pair, notes: &mut Vec<u64>) -> Option<()> uses alloc {
+    let left = cell(&ps,w.initial,FRAME);
+    let right = cell(&ps,w.initial,FRAME+1);
+    let guard = w.enter;
+    eq_path::charge_pair(&mut cx,&fs,left,right)?;
+    let any_x = eq_frame::fork(&mut fs,left)?;
+    let any_y = eq_frame::fork(&mut fs,right)?;
+    w.any_x = any_x;
+    w.any_y = any_y;
+    arbitrary(&mut cx,&mut fs,&p,any_x,&notes,w.writes_x)?;
+    arbitrary(&mut cx,&mut fs,&p,any_y,&notes,w.writes_y)?;
+    let mut out: Vec<u64> = vec_new();
+    let n = note_len(&notes,w.writes_x);
+    let m = note_len(&notes,w.writes_y);
+    for i in 0usize..n {
+        if i >= m { break; }
+        let x = Term { side: 0, local: note_item(&notes,w.writes_x,i), operand: 0 };
+        let y = Term { side: 1, local: note_item(&notes,w.writes_y,i), operand: 0 };
+        if !core_types::same_type(&p,eq_frame::type_of(&fs,&p,left,x.local),eq_frame::type_of(&fs,&p,right,y.local)) { continue; }
+        let u = eq_frame::read_local(&fs,left,x.local)?;
+        let v = eq_frame::read_local(&fs,right,y.local)?;
+        let same = eq_value::equal_guard(&mut cx,&p,guard,u,v)?;
+        if same == guard { add_fact(&mut out,EQUAL,0,x,y); }
+        infer(&mut cx,&fs,&p,left,right,guard,x,y,&mut out)?;
+    }
+    infer_guards(&mut cx,&fs,&p,left,right,guard,payload(&p,w.x),0,&mut out)?;
+    infer_guards(&mut cx,&fs,&p,left,right,guard,payload(&p,w.y),1,&mut out)?;
+    let made = note(&mut notes,&out);
+    w.facts = made;
+    Some(())
+}
+
+// ---- Fragments -------------------------------------------------------------
+
+// Run the heads or the bodies next, from each path of the list.
+fn fragment(fs: &mut Frames, ps: &Paths, p: &Image, w: &mut Pair, paths: u64, phase: u64) -> Option<()> uses alloc {
+    let field = if phase == TRIAL_BODY || phase == COUNTED_BODY { STMTWHILE_BODY } else { STMTWHILE_HEAD };
+    let all = eq_path::members(&ps,paths);
+    for i in 0usize..all.len() {
+        eq_frame::restart(&mut fs,cell(&ps,all[i],FRAME),get(&p,payload(&p,w.x),field))?;
+        eq_frame::restart(&mut fs,cell(&ps,all[i],FRAME+1),get(&p,payload(&p,w.y),field))?;
+    }
+    w.todo = paths;
+    w.phase = phase;
+    Some(())
+}
+
+// Start the work on the loops at which both sides of `path` stand.
+fn begin(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, p: &Image, path: u64, exact: bool, depth: usize, notes: &mut Vec<u64>) -> Option<Pair> uses alloc {
+    let left = cell(&ps,path,FRAME);
+    let right = cell(&ps,path,FRAME+1);
+    let x = eq_frame::next(&mut fs,&p,left);
+    let y = eq_frame::next(&mut fs,&p,right);
+    if x == 0 || y == 0 { return None; }
+    if tag(&p,x) != STMTKIND_WHILE || tag(&p,y) != STMTKIND_WHILE { return None; }
+    let writes_x = writes(&mut cx,&fs,&p,left,payload(&p,x),&mut notes)?;
+    let writes_y = writes(&mut cx,&fs,&p,right,payload(&p,y),&mut notes)?;
+    if depth > cx.loop_depth { cx.loop_depth = depth; }
+    eq_frame::consume(&mut fs,&p,left)?;
+    eq_frame::consume(&mut fs,&p,right)?;
+    let guard = live(&ps,path);
+    let first = eq_path::split(&mut cx,&mut fs,&mut ps,path,guard)?;
+    let mut w = Pair { x: x, y: y, writes_x: writes_x, writes_y: writes_y, initial: path, todo: 0, finished: 0, exits: 0, phase: INITIAL_HEAD,
+        round: 1, enter: ZERO, cutoff: 0, any_x: 0, any_y: 0, before_x: 0, before_y: 0, facts: 0, saved: 0, positive: 0 };
+    if exact {
+        cx.counted_loops += 1;
+        charge(&mut cx,1)?;
+        fragment(&mut fs,&ps,&p,&mut w,first,COUNTED_HEAD)?;
+    } else {
+        cx.loops += 1;
+        fragment(&mut fs,&ps,&p,&mut w,first,INITIAL_HEAD)?;
+    }
+    Some(w)
+}
+
+// The two lists that the end of a fragment gives.
+#[derive(Copy)]
+struct Lists { more: u64, exits: u64 }
+
+fn condition(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, stmt: u64) -> Option<usize> uses alloc {
+    let v = eq_frame::read(&mut cx,&fs,&p,frame,get(&p,payload(&p,stmt),STMTWHILE_COND))?;
+    eq_value::boolean(&mut cx,&p,v)
+}
+
+// Take the finished heads apart: where the loops go on, and where they end.
+// Both sides have to agree on that. A head can write before it is false, so
+// an exit keeps the frames of its head.
+fn heads(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &mut Relation, p: &Image, w: &mut Pair) -> Option<Lists> uses alloc {
+    let paths = eq_path::members(&ps,w.finished);
+    w.finished = 0;
+    let mut take = 0u64;
+    let mut leave = 0u64;
+    for i in 0usize..paths.len() {
+        let path = paths[i];
+        eq_path::count_both(&mut ps,&mut r,&p,path,w.x,w.y)?;
+        if cell(&ps,path,FLOW) != NEXT { leave = eq_path::push(&mut ps,leave,path); continue; }
+        let guard = live(&ps,path);
+        let a = condition(&mut cx,&fs,&p,cell(&ps,path,FRAME),w.x)?;
+        let b = condition(&mut cx,&fs,&p,cell(&ps,path,FRAME+1),w.y)?;
+        let diff = eq_bdd::xor(&mut cx.bdd,a,b)?;
+        let bad = eq_bdd::and(&mut cx.bdd,guard,diff)?;
+        if bad != ZERO { return None; }
+        let yes = eq_bdd::and(&mut cx.bdd,guard,a)?;
+        let no = eq_bdd::xor(&mut cx.bdd,guard,yes)?;
+        if no != ZERO {
+            if yes == ZERO { leave = eq_path::push(&mut ps,leave,path); continue; }
+            let gone = eq_path::split(&mut cx,&mut fs,&mut ps,path,no)?;
+            leave = eq_path::push(&mut ps,leave,gone);
+        }
+        put_cell(&mut ps,path,LIVE,yes as u64);
+        take = eq_path::push(&mut ps,take,path);
+    }
+    Some(Lists { more: take, exits: leave })
+}
+
+// Take the finished bodies apart: the next round, and other exits.
+fn bodies(ps: &mut Paths, w: &mut Pair) -> Lists uses alloc {
+    let paths = eq_path::members(&ps,w.finished);
+    w.finished = 0;
+    let mut steps = 0u64;
+    let mut leave = 0u64;
+    for i in 0usize..paths.len() {
+        let path = paths[i];
+        let flow = cell(&ps,path,FLOW);
+        if flow == NEXT || (flow == CONTINUE && cell(&ps,path,DEPTH) == 0) {
+            put_cell(&mut ps,path,FLOW,NEXT);
+            steps = eq_path::push(&mut ps,steps,path);
+        } else {
+            leave = eq_path::push(&mut ps,leave,path);
+        }
+    }
+    Lists { more: steps, exits: leave }
+}
+
+fn union(cx: &mut Checker, ps: &Paths, list: u64) -> Option<usize> uses alloc {
+    let paths = eq_path::members(&ps,list);
+    let mut all = ZERO;
+    for i in 0usize..paths.len() { all = eq_bdd::or(&mut cx.bdd,all,live(&ps,paths[i]))?; }
+    Some(all)
+}
+
+fn carry(fs: &mut Frames, from: u64, to: u64, notes: &[u64], list: usize) -> Option<()> {
+    for i in 0usize..note_len(&notes,list) {
+        let local = note_item(&notes,list,i);
+        let v = eq_frame::read_local(&fs,from,local)?;
+        eq_frame::set(&mut fs,to,local,v)?;
+    }
+    Some(())
+}
+
+// Only what the loops write leaves a round. Everything else is taken from
+// before the loops, also what waits after them.
+fn restore(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, w: &Pair, notes: &[u64], path: u64) -> Option<()> uses alloc {
+    let left = cell(&ps,w.initial,FRAME);
+    let right = cell(&ps,w.initial,FRAME+1);
+    eq_path::charge_pair(&mut cx,&fs,left,right)?;
+    let x = eq_frame::fork(&mut fs,left)?;
+    let y = eq_frame::fork(&mut fs,right)?;
+    carry(&mut fs,cell(&ps,path,FRAME),x,&notes,w.writes_x)?;
+    carry(&mut fs,cell(&ps,path,FRAME+1),y,&notes,w.writes_y)?;
+    put_cell(&mut ps,path,FRAME,x);
+    put_cell(&mut ps,path,FRAME+1,y);
+    Some(())
+}
+
+// ---- Trials ----------------------------------------------------------------
+
+fn copy_note(notes: &[u64], at: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..note_len(&notes,at) { append(&mut out,note_item(&notes,at,i)); }
+    out
+}
+
+// Start a round from arbitrary values that satisfy the facts.
+fn trial(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, p: &Image, w: &mut Pair, notes: &mut Vec<u64>) -> Option<()> uses alloc {
+    let facts = copy_note(&notes,w.facts);
+    let n = facts.len()/FACT;
+    charge(&mut cx,n+1)?;
+    let saved = save(&cx,&mut notes);
+    w.saved = saved;
+    eq_path::charge_pair(&mut cx,&fs,w.any_x,w.any_y)?;
+    let left = eq_frame::fork(&mut fs,w.any_x)?;
+    let right = eq_frame::fork(&mut fs,w.any_y)?;
+    w.before_x = left;
+    w.before_y = right;
+    for i in 0usize..n {
+        if facts[FACT*i] != EQUAL { continue; }
+        let x = term(&facts,FACT*i+2);
+        let y = term(&facts,FACT*i+4);
+        let v = eq_frame::read_local(&fs,left,x.local)?;
+        eq_frame::set(&mut fs,right,y.local,v)?;
+    }
+    let mut domain = w.enter;
+    for i in 0usize..n {
+        if facts[FACT*i] != ORDER { continue; }
+        let held = test(&mut cx,&fs,&p,left,right,domain,&facts,FACT*i)?;
+        domain = eq_bdd::and(&mut cx.bdd,domain,held)?;
+    }
+    eq_path::charge_pair(&mut cx,&fs,left,right)?;
+    let x = eq_frame::fork(&mut fs,left)?;
+    let y = eq_frame::fork(&mut fs,right)?;
+    let first = eq_path::start(&mut ps,w.initial,x,y,domain);
+    fragment(&mut fs,&ps,&p,&mut w,first,TRIAL_HEAD)
+}
+
+// Whether a local moves in the direction of `op` on every path.
+fn moves(cx: &mut Checker, fs: &Frames, ps: &Paths, p: &Image, before: u64, side: usize, local: u64, op: u64, steps: &[u64]) -> Option<bool> uses alloc {
+    for i in 0usize..steps.len() {
+        charge(&mut cx,1)?;
+        let old_value = eq_frame::read_local(&fs,before,local)?;
+        let new_value = eq_frame::read_local(&fs,cell(&ps,steps[i],FRAME+side),local)?;
+        let moved = compare(&mut cx,&p,old_value,op,new_value)?;
+        let always = holds(&mut cx,live(&ps,steps[i]),moved)?;
+        if !always { return Some(false); }
+    }
+    Some(true)
+}
+
+// One written local of finite width has to move in one direction on every
+// path that goes on, also after exits of inner loops.
+fn progresses(cx: &mut Checker, fs: &Frames, ps: &Paths, p: &Image, w: &Pair, notes: &[u64], steps: &[u64]) -> Option<()> uses alloc {
+    if steps.len() == 0 { return Some(()); }
+    for side in 0usize..2 {
+        let list = if side == 0 { w.writes_x } else { w.writes_y };
+        let before = if side == 0 { w.before_x } else { w.before_y };
+        for i in 0usize..note_len(&notes,list) {
+            let local = note_item(&notes,list,i);
+            let ty = eq_frame::type_of(&fs,&p,before,local);
+            if ty == 0 { return None; }
+            if tag(&p,ty) != TY_INT && tag(&p,ty) != TY_BOOL { continue; }
+            let up = moves(&mut cx,&fs,&ps,&p,before,side,local,BINOP_LT,&steps)?;
+            if up { return Some(()); }
+            let down = moves(&mut cx,&fs,&ps,&p,before,side,local,BINOP_GT,&steps)?;
+            if down { return Some(()); }
+        }
+    }
+    None
+}
+
+// The cost of the omitted rounds must not be higher for the candidate. The
+// last round and the exit are counted by themselves.
+fn round_costs(ps: &Paths, r: &Relation, initial: u64, path: u64) -> Option<()> {
+    if !r.active { return Some(()); }
+    for i in 0usize..r.metrics.len() {
+        let old_cost = COSTS+r.metrics[i];
+        let new_cost = COSTS+COUNTERS+r.metrics[i];
+        if cell(&ps,path,new_cost) < cell(&ps,initial,new_cost) || cell(&ps,path,old_cost) < cell(&ps,initial,old_cost) { return None; }
+        if cell(&ps,path,new_cost)-cell(&ps,initial,new_cost) > cell(&ps,path,old_cost)-cell(&ps,initial,old_cost) { return None; }
+    }
+    Some(())
+}
+
+// Whether the fact at `at` holds after every round.
+fn keeps(cx: &mut Checker, fs: &Frames, ps: &Paths, p: &Image, facts: &[u64], at: usize, steps: &[u64]) -> Option<bool> uses alloc {
+    for i in 0usize..steps.len() {
+        charge(&mut cx,1)?;
+        let guard = live(&ps,steps[i]);
+        let held = test(&mut cx,&fs,&p,cell(&ps,steps[i],FRAME),cell(&ps,steps[i],FRAME+1),guard,&facts,at)?;
+        let always = holds(&mut cx,guard,held)?;
+        if !always { return Some(false); }
+    }
+    Some(true)
+}
+
+// A trial is over. A fact that does not hold after the round is dropped,
+// and the trial starts again without it. Work that was spent stays spent,
+// and no coordinate is used twice.
+fn backedges(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &Relation, p: &Image, w: &mut Pair, notes: &mut Vec<u64>) -> Option<()> uses alloc {
+    let parts = bodies(&mut ps,&mut w);
+    let steps = eq_path::members(&ps,parts.more);
+    let facts = copy_note(&notes,w.facts);
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..facts.len()/FACT {
+        let survives = keeps(&mut cx,&fs,&ps,&p,&facts,FACT*i,&steps)?;
+        if survives { for j in 0usize..FACT { append(&mut kept,facts[FACT*i+j]); } }
+    }
+    if kept.len() != facts.len() {
+        restore_statistics(&mut cx,&notes,w.saved);
+        let fewer = note(&mut notes,&kept);
+        w.facts = fewer;
+        return trial(&mut cx,&mut fs,&mut ps,&p,&mut w,&mut notes);
+    }
+    progresses(&mut cx,&fs,&ps,&p,&w,&notes,&steps)?;
+    for i in 0usize..steps.len() {
+        round_costs(&ps,&r,w.initial,steps[i])?;
+        restore(&mut cx,&mut fs,&mut ps,&w,&notes,steps[i])?;
+    }
+    // A loop that runs at all ends at a head just after some round.
+    w.positive = parts.exits;
+    fragment(&mut fs,&ps,&p,&mut w,parts.more,FINAL_HEAD)
+}
+
+// ---- Phases ----------------------------------------------------------------
+
+// The current fragment is finished on all paths. False when another one was
+// started, true when `w.exits` is complete.
+fn resume(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &mut Relation, p: &Image, w: &mut Pair, notes: &mut Vec<u64>) -> Option<bool> uses alloc {
+    if w.phase == TRIAL_BODY {
+        backedges(&mut cx,&mut fs,&mut ps,&r,&p,&mut w,&mut notes)?;
+        return Some(false);
+    }
+    if w.phase == COUNTED_BODY { return next_round(&mut cx,&mut fs,&mut ps,&p,&mut w,&notes); }
+    let parts = heads(&mut cx,&mut fs,&mut ps,&mut r,&p,&mut w)?;
+    if w.phase == INITIAL_HEAD {
+        w.exits = parts.exits;
+        let enter = union(&mut cx,&ps,parts.more)?;
+        w.enter = enter;
+        if enter == ZERO { return Some(true); }
+        w.cutoff = cx.inputs;
+        generalize(&mut cx,&mut fs,&ps,&p,&mut w,&mut notes)?;
+        trial(&mut cx,&mut fs,&mut ps,&p,&mut w,&mut notes)?;
+        return Some(false);
+    }
+    if w.phase == TRIAL_HEAD {
+        // What ends here is covered by the head after some round.
+        if parts.more == 0 { return None; }
+        fragment(&mut fs,&ps,&p,&mut w,parts.more,TRIAL_BODY)?;
+        return Some(false);
+    }
+    if w.phase == COUNTED_HEAD {
+        let all = eq_path::extend(&mut ps,w.exits,parts.exits);
+        w.exits = all;
+        fragment(&mut fs,&ps,&p,&mut w,parts.more,COUNTED_BODY)?;
+        return Some(false);
+    }
+    let ends = eq_path::extend(&mut ps,w.positive,parts.exits);
+    let end = union(&mut cx,&ps,ends)?;
+    // Every choice from before the loops, also an earlier reply of a helper,
+    // has to reach an exit. Otherwise the summary lost one.
+    let reached = eq_bdd::project(&mut cx.bdd,end,w.cutoff,false)?;
+    if reached != w.enter { return None; }
+    let all = eq_path::extend(&mut ps,w.exits,ends);
+    w.exits = all;
+    Some(true)
+}
+
+// A round of counted loops is over. At the end all paths have to be there.
+fn next_round(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, p: &Image, w: &mut Pair, notes: &[u64]) -> Option<bool> uses alloc {
+    let parts = bodies(&mut ps,&mut w);
+    let all = eq_path::extend(&mut ps,w.exits,parts.exits);
+    w.exits = all;
+    if parts.more == 0 {
+        let end = union(&mut cx,&ps,w.exits)?;
+        return if end == live(&ps,w.initial) { Some(true) } else { None };
+    }
+    if w.round >= ROUNDS { return None; }
+    let steps = eq_path::members(&ps,parts.more);
+    for i in 0usize..steps.len() { restore(&mut cx,&mut fs,&mut ps,&w,&notes,steps[i])?; }
+    charge(&mut cx,1)?;
+    w.round += 1;
+    fragment(&mut fs,&ps,&p,&mut w,parts.more,COUNTED_HEAD)?;
+    Some(false)
+}
+
+// The exits as paths of the enclosing block. `outer` is a summarized loop
+// in no other loop: there the summary can contain exits that do not exist,
+// and they must not count as a gain of the candidate.
+fn finish(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &mut Relation, w: &Pair, notes: &[u64], outer: bool) -> Option<u64> uses alloc {
+    if w.exits == 0 { return None; }
+    let paths = eq_path::members(&ps,w.exits);
+    for i in 0usize..paths.len() {
+        let path = paths[i];
+        restore(&mut cx,&mut fs,&mut ps,&w,&notes,path)?;
+        let flow = cell(&ps,path,FLOW);
+        if flow != BREAK && flow != CONTINUE { continue; }
+        let depth = cell(&ps,path,DEPTH);
+        if depth == 0 {
+            if flow == CONTINUE { return None; }
+            put_cell(&mut ps,path,FLOW,NEXT);
+        } else {
+            put_cell(&mut ps,path,DEPTH,depth-1);
+        }
+    }
+    if outer && r.active {
+        let end = union(&mut cx,&ps,w.exits)?;
+        let impossible = eq_bdd::xor(&mut cx.bdd,live(&ps,w.initial),end)?;
+        eq_relation::exclude(&mut r,&mut cx,impossible)?;
+    }
+    Some(w.exits)
+}
+
+// The exits of the pair of loops at which `path` stands, as a list.
+pub fn summarize(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &mut Relation, p: &Image, path: u64) -> Option<u64> uses alloc {
+    let exact = r.active && (r.has_deadline || r.resources);
+    let outside = ps.pending;
+    let mut notes: Vec<u64> = vec_new();
+    let mut open: Vec<Pair> = vec_new();
+    let first = begin(&mut cx,&mut fs,&mut ps,&p,path,exact,1,&mut notes)?;
+    let room = vec_try_reserve(&mut open,1);
+    if !room { return None; }
+    vec_push(&mut open,first);
+    // The pairs that are open now are the first `depth` ones.
+    let mut depth = 1usize;
+    // A round costs a part of the budget, but not every step of one does.
+    let mut steps = eq_path::STEPS;
+    while depth > 0
+        decreases steps
+    {
+        if steps == 0 { return None; }
+        steps -= 1;
+        let mut w = open[depth-1];
+        if w.todo != 0 {
+            let current = w.todo;
+            ps.pending = cell(&ps,current,PREVIOUS);
+            put_cell(&mut ps,current,PREVIOUS,0);
+            let paused = eq_path::drive(&mut cx,&mut fs,&mut ps,&mut r,&p,current)?;
+            w.todo = ps.pending;
+            if paused {
+                open[depth-1] = w;
+                let nested = begin(&mut cx,&mut fs,&mut ps,&p,current,exact,depth+1,&mut notes)?;
+                if depth < open.len() { open[depth] = nested; } else {
+                    let more = vec_try_reserve(&mut open,1);
+                    if !more { return None; }
+                    vec_push(&mut open,nested);
+                }
+                depth += 1;
+                continue;
+            }
+            let finished = eq_path::push(&mut ps,w.finished,current);
+            w.finished = finished;
+            open[depth-1] = w;
+            continue;
+        }
+        let complete = resume(&mut cx,&mut fs,&mut ps,&mut r,&p,&mut w,&mut notes)?;
+        if !complete { open[depth-1] = w; continue; }
+        let exits = finish(&mut cx,&mut fs,&mut ps,&mut r,&w,&notes,depth == 1 && !exact)?;
+        depth -= 1;
+        if depth == 0 {
+            ps.pending = outside;
+            return Some(exits);
+        }
+        let mut parent = open[depth-1];
+        let waiting = eq_path::extend(&mut ps,parent.todo,exits);
+        parent.todo = waiting;
+        open[depth-1] = parent;
+    }
+    None
+}

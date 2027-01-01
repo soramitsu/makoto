@@ -1,0 +1,133 @@
+use access_state::refuse;
+use solver_session::decide;
+use solver_terms::Terms;
+use solver_terms::literal;
+use solver_terms::wide_literal;
+use solver_terms::variable;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::resize;
+
+const FRAME: u64 = 640;
+const CALLER: u64 = 448;
+
+fn number(t: &mut Terms, value: u64) -> Option<usize> uses alloc { literal(&mut t,value,64) }
+
+fn compare(t: &mut Terms, op: &[u8], a: usize, value: u64) -> Option<usize> uses alloc {
+    let b = number(&mut t,value)?;
+    pair(&mut t,&op,a,b)
+}
+
+// Whether the low bits of an address are zero.
+fn aligned(t: &mut Terms, a: usize, mask: u64) -> Option<usize> uses alloc {
+    let m = number(&mut t,mask)?;
+    let low = pair(&mut t,b"bvand",a,m)?;
+    compare(&mut t,b"=",low,0)
+}
+
+fn proved(p: &mut Prover, premises: &[usize], claim: usize) -> Option<()> uses alloc,io {
+    if premises.len() == 0 { return None; }
+    let some = decide(&mut p.s,&premises,30000)?;
+    if some == 2 {
+        let open = refuse(&mut p,b"inconclusive suffix range")?;
+        return None;
+    }
+    if some != 1 {
+        let bad = refuse(&mut p,b"empty suffix range")?;
+        return None;
+    }
+    let mut all: Vec<usize> = vec_new();
+    let other = unary(&mut p.s.terms,b"not",claim)?;
+    for i in 0usize..premises.len() {
+        let room = vec_try_reserve(&mut all,1);
+        if !room { return None; }
+        vec_push(&mut all,premises[i]);
+    }
+    let more = vec_try_reserve(&mut all,1);
+    if !more { return None; }
+    vec_push(&mut all,other);
+    if all.len() == 0 { return None; }
+    let verdict = decide(&mut p.s,&all,30000)?;
+    if verdict == 0 { return Some(()); }
+    if verdict == 2 {
+        let open = refuse(&mut p,b"inconclusive suffix address")?;
+        return None;
+    }
+    let bad = refuse(&mut p,b"suffix address wrap or alignment")?;
+    None
+}
+
+fn frame(p: &mut Prover, base: usize, i: usize, limit: usize) -> Option<()> uses alloc,io {
+    let enough = compare(&mut p.s.terms,b"bvuge",base,FRAME)?;
+    let wide = resize(&mut p.s.terms,base,65)?;
+    let caller = literal(&mut p.s.terms,CALLER,65)?;
+    let top = pair(&mut p.s.terms,b"bvadd",wide,caller)?;
+    let fits = pair(&mut p.s.terms,b"bvule",top,limit)?;
+    let even = aligned(&mut p.s.terms,base,15)?;
+    let inside = compare(&mut p.s.terms,b"bvult",i,FRAME+CALLER)?;
+    let size = number(&mut p.s.terms,FRAME)?;
+    let bottom = pair(&mut p.s.terms,b"bvsub",base,size)?;
+    let address = pair(&mut p.s.terms,b"bvadd",bottom,i)?;
+    let actual = resize(&mut p.s.terms,address,65)?;
+    let down = literal(&mut p.s.terms,FRAME,65)?;
+    let lower = pair(&mut p.s.terms,b"bvsub",wide,down)?;
+    let index = resize(&mut p.s.terms,i,65)?;
+    let exact = pair(&mut p.s.terms,b"bvadd",lower,index)?;
+    let same = pair(&mut p.s.terms,b"=",actual,exact)?;
+    let first = aligned(&mut p.s.terms,bottom,15)?;
+    let used = number(&mut p.s.terms,160)?;
+    let saved = pair(&mut p.s.terms,b"bvsub",base,used)?;
+    let second = aligned(&mut p.s.terms,saved,15)?;
+    let both = pair(&mut p.s.terms,b"and",first,second)?;
+    let claim = pair(&mut p.s.terms,b"and",same,both)?;
+    let premises = [enough,fits,even,inside];
+    proved(&mut p,&premises,claim)
+}
+
+fn column(p: &mut Prover, vars: [usize;4], limit: usize, width: u64) -> Option<()> uses alloc,io {
+    let base = vars[0];
+    let i = vars[1];
+    let b = vars[2];
+    let n = vars[3];
+    let wide = resize(&mut p.s.terms,base,65)?;
+    let rows = resize(&mut p.s.terms,n,65)?;
+    let size = literal(&mut p.s.terms,width,65)?;
+    let bytes = pair(&mut p.s.terms,b"bvmul",rows,size)?;
+    let end = pair(&mut p.s.terms,b"bvadd",wide,bytes)?;
+    let few = compare(&mut p.s.terms,b"bvule",n,65535)?;
+    let below = pair(&mut p.s.terms,b"bvult",i,n)?;
+    let within = compare(&mut p.s.terms,b"bvult",b,width)?;
+    let fits = pair(&mut p.s.terms,b"bvule",end,limit)?;
+    let even = aligned(&mut p.s.terms,base,width -% 1)?;
+    let scale = number(&mut p.s.terms,width)?;
+    let shift = pair(&mut p.s.terms,b"bvmul",i,scale)?;
+    let element = pair(&mut p.s.terms,b"bvadd",base,shift)?;
+    let address = pair(&mut p.s.terms,b"bvadd",element,b)?;
+    let actual = resize(&mut p.s.terms,address,65)?;
+    let index = resize(&mut p.s.terms,i,65)?;
+    let part = resize(&mut p.s.terms,b,65)?;
+    let scaled = pair(&mut p.s.terms,b"bvmul",index,size)?;
+    let start = pair(&mut p.s.terms,b"bvadd",wide,scaled)?;
+    let exact = pair(&mut p.s.terms,b"bvadd",start,part)?;
+    let same = pair(&mut p.s.terms,b"=",actual,exact)?;
+    let under = pair(&mut p.s.terms,b"bvult",actual,end)?;
+    let level = aligned(&mut p.s.terms,element,width -% 1)?;
+    let both = pair(&mut p.s.terms,b"and",under,level)?;
+    let claim = pair(&mut p.s.terms,b"and",same,both)?;
+    let premises = [few,below,within,fits,even];
+    proved(&mut p,&premises,claim)
+}
+
+// Byte bounds have 65 bits, so a one-past address may equal 2^64.
+pub fn spans(p: &mut Prover, rows: usize) -> Option<()> {
+    let base = variable(&mut p.s.terms,b"origin",64)?;
+    let i = variable(&mut p.s.terms,b"position",64)?;
+    let b = variable(&mut p.s.terms,b"byte",64)?;
+    let limit = wide_literal(&mut p.s.terms,0,1,65)?;
+    frame(&mut p,base,i,limit)?;
+    let vars = [base,i,b,rows];
+    column(&mut p,vars,limit,1)?;
+    column(&mut p,vars,limit,8)?;
+    if p.problem.len() < p.skipped { return None; }
+    Some(())
+}

@@ -1,0 +1,408 @@
+// Execution of one function between its calls and returns.
+//
+// A frame holds the values of the locals and what is left to execute: a
+// stack of block suffixes, the innermost first, with the continuations after
+// each enclosing statement. Frames are the only storage here that changes.
+// A frame belongs to one path. `fork` copies it, and a caller that keeps a
+// path and goes on with another one must fork.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_word::Word;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_value::ABSENT;
+use eq_value::PARTS;
+use eq_value::MAYBE;
+use eq_value::VARIANT;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CONSTVAL_UNIT;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::LOCALDECL_TY;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_INDEX;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMT_KIND;
+
+pub struct Frames {
+    // Four cells for each frame: the first cell of its locals, their number,
+    // the stack, and the function. Frame 0 is no frame.
+    frames: Vec<u64>,
+    // Three cells for each local.
+    slots: Vec<u64>,
+    // Four cells for each entry of a stack: the block, the statements that
+    // are done, the entry below, and the height. Entry 0 is the empty stack.
+    // An entry is never changed, so frames may share them.
+    stacks: Vec<u64>,
+}
+
+const FRAME: usize = 4;
+const F_SLOTS: usize = 0;
+const F_COUNT: usize = 1;
+const F_STACK: usize = 2;
+const F_FUNC: usize = 3;
+const S_BLOCK: usize = 0;
+const S_DONE: usize = 1;
+const S_BELOW: usize = 2;
+const S_HEIGHT: usize = 3;
+
+pub fn open() -> Frames uses alloc {
+    let mut frames: Vec<u64> = vec_new();
+    let mut stacks: Vec<u64> = vec_new();
+    let slots: Vec<u64> = vec_new();
+    for _i in 0usize..FRAME {
+        core_types::append(&mut frames,0);
+        core_types::append(&mut stacks,0);
+    }
+    Frames { frames: frames, slots: slots, stacks: stacks }
+}
+
+fn cell(fs: &Frames, frame: u64, field: usize) -> usize { fs.frames[frame as usize*FRAME+field] as usize }
+
+fn push_cell(out: &mut Vec<u64>, value: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,value);
+    Some(())
+}
+
+fn add_frame(fs: &mut Frames, slots: usize, count: usize, stack: u64, func: u64) -> Option<u64> uses alloc {
+    let id = (fs.frames.len()/FRAME) as u64;
+    push_cell(&mut fs.frames,slots as u64)?;
+    push_cell(&mut fs.frames,count as u64)?;
+    push_cell(&mut fs.frames,stack)?;
+    push_cell(&mut fs.frames,func)?;
+    Some(id)
+}
+
+// ---- Stack -----------------------------------------------------------------
+
+// Continue with `block` before anything else.
+pub fn enter(fs: &mut Frames, frame: u64, block: u64) -> Option<()> uses alloc {
+    let below = cell(&fs,frame,F_STACK);
+    set_top(&mut fs,frame,block,0,below as u64)
+}
+
+fn set_top(fs: &mut Frames, frame: u64, block: u64, finished: u64, below: u64) -> Option<()> uses alloc {
+    let id = (fs.stacks.len()/FRAME) as u64;
+    let height = fs.stacks[below as usize*FRAME+S_HEIGHT]+1;
+    push_cell(&mut fs.stacks,block)?;
+    push_cell(&mut fs.stacks,finished)?;
+    push_cell(&mut fs.stacks,below)?;
+    push_cell(&mut fs.stacks,height)?;
+    fs.frames[frame as usize*FRAME+F_STACK] = id;
+    Some(())
+}
+
+// Execute nothing but `block`.
+pub fn restart(fs: &mut Frames, frame: u64, block: u64) -> Option<()> uses alloc { set_top(&mut fs,frame,block,0,0) }
+
+// The kind of the next statement, which stays where it is, or 0 at the end.
+pub fn next(fs: &mut Frames, p: &Image, frame: u64) -> u64 {
+    let mut top = cell(&fs,frame,F_STACK);
+    while top != 0
+        decreases top
+    {
+        let block = fs.stacks[top*FRAME+S_BLOCK];
+        let finished = fs.stacks[top*FRAME+S_DONE] as usize;
+        if finished < len(&p,block) { return get(&p,item(&p,block,finished),STMT_KIND); }
+        let below = fs.stacks[top*FRAME+S_BELOW];
+        fs.frames[frame as usize*FRAME+F_STACK] = below;
+        top = below as usize;
+    }
+    0
+}
+
+// Step over the statement that `next` gave.
+pub fn consume(fs: &mut Frames, p: &Image, frame: u64) -> Option<()> uses alloc {
+    let top = cell(&fs,frame,F_STACK);
+    let block = fs.stacks[top*FRAME+S_BLOCK];
+    let finished = fs.stacks[top*FRAME+S_DONE];
+    if top == 0 || finished >= len(&p,block) as u64 { return None; }
+    let below = fs.stacks[top*FRAME+S_BELOW];
+    set_top(&mut fs,frame,block,finished+1,below)
+}
+
+// ---- Locals ----------------------------------------------------------------
+
+pub fn create(cx: &mut Checker, fs: &mut Frames, p: &Image, func: u64) -> Option<u64> uses alloc {
+    let count = len(&p,get(&p,func,FUNC_LOCALS));
+    charge(&mut cx,count)?;
+    let body = get(&p,func,FUNC_BODY);
+    if body == 0 { return None; }
+    let slots = fs.slots.len();
+    for _i in 0usize..3*count { push_cell(&mut fs.slots,ABSENT)?; }
+    let id = add_frame(&mut fs,slots,count,0,func)?;
+    enter(&mut fs,id,body-1)?;
+    Some(id)
+}
+
+pub fn locals(fs: &Frames, frame: u64) -> usize { cell(&fs,frame,F_COUNT) }
+
+// What a copy costs: the locals and the height of the stack.
+pub fn size(fs: &Frames, frame: u64) -> usize {
+    cell(&fs,frame,F_COUNT)+fs.stacks[cell(&fs,frame,F_STACK)*FRAME+S_HEIGHT] as usize
+}
+
+// A copy that no other path uses. The caller has charged its size.
+pub fn fork(fs: &mut Frames, frame: u64) -> Option<u64> uses alloc {
+    let start = cell(&fs,frame,F_SLOTS);
+    let count = cell(&fs,frame,F_COUNT);
+    let stack = cell(&fs,frame,F_STACK) as u64;
+    let func = cell(&fs,frame,F_FUNC) as u64;
+    let slots = fs.slots.len();
+    let room = vec_try_reserve(&mut fs.slots,3*count);
+    if !room { return None; }
+    for i in start..start+3*count {
+        let value = fs.slots[i];
+        vec_push(&mut fs.slots,value);
+    }
+    add_frame(&mut fs,slots,count,stack,func)
+}
+
+// The type of a local, or 0 when there is none.
+pub fn type_of(fs: &Frames, p: &Image, frame: u64, local: u64) -> u64 {
+    let locals = get(&p,cell(&fs,frame,F_FUNC) as u64,FUNC_LOCALS);
+    if local >= len(&p,locals) as u64 { return 0; }
+    get(&p,item(&p,locals,local as usize),LOCALDECL_TY)
+}
+
+pub fn is_set(fs: &Frames, frame: u64, local: u64) -> bool {
+    local < cell(&fs,frame,F_COUNT) as u64 && fs.slots[cell(&fs,frame,F_SLOTS)+3*(local as usize)] != ABSENT
+}
+
+pub fn read_local(fs: &Frames, frame: u64, local: u64) -> Option<Value> {
+    if !is_set(&fs,frame,local) { return None; }
+    let k = cell(&fs,frame,F_SLOTS)+3*(local as usize);
+    Some(Value { kind: fs.slots[k], a: fs.slots[k+1], b: fs.slots[k+2] })
+}
+
+pub fn set(fs: &mut Frames, frame: u64, local: u64, v: Value) -> Option<()> {
+    if local >= cell(&fs,frame,F_COUNT) as u64 { return None; }
+    let k = cell(&fs,frame,F_SLOTS)+3*(local as usize);
+    fs.slots[k] = v.kind;
+    fs.slots[k+1] = v.a;
+    fs.slots[k+2] = v.b;
+    Some(())
+}
+
+// ---- Places and operands ---------------------------------------------------
+
+// The element that one step of a place selects.
+fn step_index(cx: &Checker, fs: &Frames, p: &Image, frame: u64, proj: u64) -> Option<usize> {
+    if tag(&p,proj) == PROJ_FIELD { return Some(payload(&p,proj) as usize); }
+    if tag(&p,proj) != PROJ_INDEX { return None; }
+    let v = read_local(&fs,frame,payload(&p,proj))?;
+    eq_value::index(&cx,v)
+}
+
+pub fn load(cx: &Checker, fs: &Frames, p: &Image, frame: u64, place: u64) -> Option<Value> {
+    let mut v = read_local(&fs,frame,get(&p,place,PLACE_LOCAL))?;
+    let steps = get(&p,place,PLACE_PROJ);
+    for i in 0usize..len(&p,steps) {
+        if v.kind != PARTS { return None; }
+        let k = step_index(&cx,&fs,&p,frame,item(&p,steps,i))?;
+        if k >= eq_value::count(&cx,v.a) { return None; }
+        v = eq_value::at(&cx,v.a,k);
+    }
+    Some(v)
+}
+
+// The blocks on the way are replaced, not changed. Whoever else holds the
+// old value keeps it.
+pub fn store(cx: &mut Checker, fs: &mut Frames, p: &Image, frame: u64, place: u64, v: Value) -> Option<()> uses alloc {
+    let local = get(&p,place,PLACE_LOCAL);
+    let steps = get(&p,place,PLACE_PROJ);
+    let n = len(&p,steps);
+    if n == 0 { return set(&mut fs,frame,local,v); }
+    let mut lists: Vec<u64> = vec_new();
+    let mut picks: Vec<usize> = vec_new();
+    let mut at = read_local(&fs,frame,local)?;
+    for i in 0usize..n {
+        if at.kind != PARTS { return None; }
+        let count = eq_value::count(&cx,at.a);
+        charge(&mut cx,count)?;
+        let k = step_index(&cx,&fs,&p,frame,item(&p,steps,i))?;
+        if k >= count { return None; }
+        core_types::append(&mut lists,at.a);
+        core_types::append_index(&mut picks,k);
+        at = eq_value::at(&cx,at.a,k);
+    }
+    let mut made = v;
+    let mut i = n;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let fields = eq_value::replaced(&mut cx,lists[i],picks[i],made)?;
+        made = Value { kind: PARTS, a: fields, b: 0 };
+    }
+    set(&mut fs,frame,local,made)
+}
+
+pub fn read(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, operand: u64) -> Option<Value> uses alloc {
+    if tag(&p,operand) == OPERAND_COPY { return read_local(&fs,frame,payload(&p,operand)); }
+    if tag(&p,operand) != OPERAND_CONST { return None; }
+    let c = payload(&p,operand);
+    if tag(&p,c) == CONSTVAL_UNIT { return Some(eq_value::unit()); }
+    eq_value::constant(&mut cx,&p,c)
+}
+
+pub fn argument(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, arg: u64) -> Option<Value> uses alloc {
+    let k = tag(&p,arg);
+    if k == ARG_VALUE { return read(&mut cx,&fs,&p,frame,payload(&p,arg)); }
+    if k != ARG_SHARED && k != ARG_MUT { return None; }
+    load(&cx,&fs,&p,frame,payload(&p,arg))
+}
+
+// ---- Statements ------------------------------------------------------------
+
+fn read_all(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, operands: u64) -> Option<u64> uses alloc {
+    let n = len(&p,operands);
+    charge(&mut cx,n)?;
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let v = read(&mut cx,&fs,&p,frame,item(&p,operands,i))?;
+        eq_value::put(&mut items,v);
+    }
+    eq_value::list(&mut cx,&items)
+}
+
+fn read_word(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, operand: u64) -> Option<Word> uses alloc {
+    let v = read(&mut cx,&fs,&p,frame,operand)?;
+    eq_value::word(&mut cx,&p,v)
+}
+
+// The word of a unary, binary or cast expression.
+fn scalar(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, rv: u64) -> Option<Word> uses alloc {
+    let k = tag(&p,rv);
+    let body = payload(&p,rv);
+    if k == RVALUE_UNARY {
+        let x = read_word(&mut cx,&fs,&p,frame,get(&p,body,RVUNARY_ARG))?;
+        return eq_word::unary(&mut cx.bdd,get(&p,body,RVUNARY_OP),&x);
+    }
+    if k == RVALUE_CAST {
+        let x = read_word(&mut cx,&fs,&p,frame,get(&p,body,RVCAST_ARG))?;
+        return eq_word::cast(&mut cx.bdd,&x,get(&p,body,RVCAST_TO),get(&p,body,RVCAST_WRAPPING) == 1);
+    }
+    if k != RVALUE_BINARY { return None; }
+    let x = read_word(&mut cx,&fs,&p,frame,get(&p,body,RVBINARY_LHS))?;
+    let y = read_word(&mut cx,&fs,&p,frame,get(&p,body,RVBINARY_RHS))?;
+    eq_word::binary(&mut cx.bdd,get(&p,body,RVBINARY_OP),&x,&y)
+}
+
+// A word that must not have a fault anywhere in `live`.
+pub fn checked(cx: &mut Checker, live: usize, w: &Word) -> Option<Value> uses alloc {
+    let bad = eq_bdd::and(&mut cx.bdd,live,w.fault)?;
+    if bad != ZERO { return None; }
+    eq_value::bits(&mut cx,&w)
+}
+
+fn evaluate(cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, live: usize, rv: u64) -> Option<Value> uses alloc {
+    let k = tag(&p,rv);
+    let body = payload(&p,rv);
+    if k == RVALUE_USE { return read(&mut cx,&fs,&p,frame,body); }
+    if k == RVALUE_LOAD { return load(&cx,&fs,&p,frame,body); }
+    if k == RVALUE_LEN {
+        let v = load(&cx,&fs,&p,frame,body)?;
+        if v.kind != PARTS { return None; }
+        let n = eq_value::count(&cx,v.a);
+        return eq_value::number(&mut cx,n);
+    }
+    if k == RVALUE_NONE { return Some(Value { kind: MAYBE, a: ZERO as u64, b: 0 }); }
+    if k == RVALUE_SOME {
+        let v = read(&mut cx,&fs,&p,frame,body)?;
+        let inner = eq_value::one(&mut cx,v)?;
+        return Some(Value { kind: MAYBE, a: ONE as u64, b: inner });
+    }
+    if k == RVALUE_VARIANT {
+        let fields = read_all(&mut cx,&fs,&p,frame,get(&p,body,RVVARIANT_FIELDS))?;
+        return Some(Value { kind: VARIANT, a: get(&p,body,RVVARIANT_INDEX), b: fields });
+    }
+    if k == RVALUE_STRUCT || k == RVALUE_ARRAY {
+        let operands = if k == RVALUE_ARRAY { body } else { get(&p,body,RVSTRUCT_FIELDS) };
+        let fields = read_all(&mut cx,&fs,&p,frame,operands)?;
+        return Some(Value { kind: PARTS, a: fields, b: 0 });
+    }
+    if k == RVALUE_REPEAT {
+        let n = get(&p,body,RVREPEAT_LEN) as usize;
+        charge(&mut cx,n)?;
+        let v = read(&mut cx,&fs,&p,frame,get(&p,body,RVREPEAT_ELEM))?;
+        let mut items: Vec<u64> = vec_new();
+        for _i in 0usize..n { eq_value::put(&mut items,v); }
+        let fields = eq_value::list(&mut cx,&items)?;
+        return Some(Value { kind: PARTS, a: fields, b: 0 });
+    }
+    let w = scalar(&mut cx,&fs,&p,frame,rv)?;
+    checked(&mut cx,live,&w)
+}
+
+// One statement that neither branches nor leaves the function.
+pub fn step(cx: &mut Checker, fs: &mut Frames, p: &Image, frame: u64, live: usize, stmt: u64) -> Option<()> uses alloc {
+    let k = tag(&p,stmt);
+    let body = payload(&p,stmt);
+    if k == STMTKIND_GHOST { return Some(()); }
+    if k == STMTKIND_LET {
+        let v = evaluate(&mut cx,&fs,&p,frame,live,get(&p,body,STMTLET_RV))?;
+        return set(&mut fs,frame,get(&p,body,STMTLET_DST),v);
+    }
+    if k == STMTKIND_ASSIGN {
+        let v = read(&mut cx,&fs,&p,frame,get(&p,body,STMTASSIGN_SRC))?;
+        return store(&mut cx,&mut fs,&p,frame,get(&p,body,STMTASSIGN_PLACE),v);
+    }
+    if k != STMTKIND_BOUNDSCHECK { return None; }
+    let v = read(&mut cx,&fs,&p,frame,get(&p,body,STMTBOUNDSCHECK_INDEX))?;
+    let base = load(&cx,&fs,&p,frame,get(&p,body,STMTBOUNDSCHECK_PLACE))?;
+    if base.kind != PARTS { return None; }
+    let i = eq_value::index(&cx,v)?;
+    if i >= eq_value::count(&cx,base.a) { return None; }
+    set(&mut fs,frame,get(&p,body,STMTBOUNDSCHECK_DST),v)
+}

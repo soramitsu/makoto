@@ -1,0 +1,429 @@
+use cases_land::{Land, NOISE, VALLEY, explore, land};
+use cases_look::{Look, at, begins, best_of, compute, cost_at, count, equal_points, row_is};
+use learn_failure::{cloned, made, put, refuse};
+use learn_minimize::{Minimum, minimize};
+use learn_minimize_big_shared::Stop;
+use learn_minimize_regions_profile::{Knot, LIMIT, Profile};
+use ml_error::Error;
+use ml_text::equal;
+
+pub fn region_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    axis_searches_find_a_basin_beyond_the_local_probes(&mut r)?;
+    a_small_box_measures_its_axes_before_any_joint_step(&mut r)?;
+    a_rotated_valley_is_followed_along_its_floor(&mut r)?;
+    a_dead_end_gives_way_to_another_region_and_keeps_the_winner(&mut r)?;
+    every_region_search_is_distinct_in_bounds_and_independent_of_the_budget(&mut r)?;
+    region_searches_exhaust_small_boxes_and_stop_on_any_failed_call(&mut r)?;
+    a_plan_descends_between_measured_points_at_full_width(&mut r)?;
+    carried_costs_survive_only_while_they_predict(&mut r)?;
+    a_surprise_never_drops_the_incumbent(&mut r)?;
+    a_profile_stays_small_and_keeps_its_incumbent(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+/// A cost with several basins on every axis, wide enough that a local fit from the middle of the
+/// box cannot see them.
+fn basins(r: &mut Report, bits: u32) -> Result<(), Failure>
+    uses io, alloc
+    requires bits < 128
+{
+    let span: u128 = pow2(bits);
+    let spans = made(8, span)?;
+    let p: [u128; 3] = [span / 3 +% 1, span / 8, span / 11 *% 10 -% 1];
+    // The first call measures the middle.
+    let first = compute(
+        &mut r,
+        &spans,
+        1,
+        None,
+        "[ x c0 j + gap c1 + x c2 j - gap min k64 / ]+",
+        &p,
+    )?;
+    let goal: u128 = first.end.value / 10;
+    let m = compute(
+        &mut r,
+        &spans,
+        256,
+        Some(goal),
+        "[ x c0 j + gap c1 + x c2 j - gap min k64 / ]+",
+        &p,
+    )?;
+    r.expect("axis_searches_find_a_basin_beyond_the_local_probes", m.end.stop == Stop::Target);
+    Ok(())
+}
+
+fn axis_searches_find_a_basin_beyond_the_local_probes(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    basins(&mut r, 16)?;
+    basins(&mut r, 64)?;
+    basins(&mut r, 120)
+}
+
+/// The axis in which rows `i` and `k` differ, or nothing if they differ in none or in several.
+fn single(m: &Look, i: usize, k: usize) -> Option<usize> {
+    let mut axis: Option<usize> = None;
+    for j in 0..m.end.model.spans.len() {
+        if at(&m, i, j) != at(&m, k, j) {
+            if axis != None {
+                return None;
+            }
+            axis = Some(j);
+        }
+    }
+    axis
+}
+
+fn axes_first(r: &mut Report, d: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The middle beats both corners.
+    let span: u128 = pow2(100);
+    let calls: usize = 3 +% 2 *% (d +% 1);
+    let spans = made(d, span)?;
+    let p: [u128; 1] = [span / 20 *% 9];
+    let m = compute(&mut r, &spans, calls, None, "[ x c0 gap ]+", &p)?;
+    let mut tried = made(d, 0u128)?;
+    let mut good: bool = count(&m) == calls;
+    for i in 0..calls {
+        if i >= 3 {
+            match single(&m, i, best_of(&m, i)) {
+                Some(j) => {
+                    if j < tried.len() {
+                        tried[j] = 1;
+                    }
+                }
+                None => {
+                    good = false;
+                }
+            }
+        }
+    }
+    let every = made(d, 1u128)?;
+    good = good && equal_points(&tried, &every);
+    r.expect("a_small_box_measures_its_axes_before_any_joint_step", good);
+    Ok(())
+}
+
+fn a_small_box_measures_its_axes_before_any_joint_step(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    axes_first(&mut r, 5)?;
+    axes_first(&mut r, 16)
+}
+
+fn a_rotated_valley_is_followed_along_its_floor(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let span: u128 = pow2(48);
+    let spans = made(6, span)?;
+    let mut o: Land = land(VALLEY, span, 0);
+    let first = explore(&mut r, &spans, 1, None, &mut o)?;
+    let goal: u128 = first.end.value / 100;
+    let m = explore(&mut r, &spans, 512, Some(goal), &mut o)?;
+    r.expect("a_rotated_valley_is_followed_along_its_floor", m.end.stop == Stop::Target);
+    Ok(())
+}
+
+/// Whether every coordinate of row `i` is more than a thousandth of `span` away from the middle.
+fn away(m: &Look, i: usize, span: u128) -> bool {
+    for j in 0..m.end.model.spans.len() {
+        let x: u128 = at(&m, i, j);
+        let half: u128 = span / 2;
+        let d: u128 = if x < half { half - x } else { x - half };
+        if d <= span / 1000 {
+            return false;
+        }
+    }
+    true
+}
+
+fn a_dead_end_gives_way_to_another_region_and_keeps_the_winner(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The middle is the best point nearby, and the cost is flat around it.
+    let span: u128 = pow2(32);
+    let spans = made(5, span)?;
+    let p: [u128; 2] = [span / 2, span];
+    let m = compute(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "[ x c0 gap ]+ c0 lt [ x c0 gap ]+ c1 / k100 + k200 if",
+        &p,
+    )?;
+    let mut far: bool = false;
+    for i in 0..count(&m) {
+        if i >= 3 && away(&m, i, span) {
+            far = true;
+        }
+    }
+    let good: bool = m.end.value == 100 && row_is(&m, 0, &m.end.input) && far;
+    r.expect("a_dead_end_gives_way_to_another_region_and_keeps_the_winner", good);
+    Ok(())
+}
+
+/// A search with one of four costs: flat, noise, a slope, and the count of coordinates that are
+/// not 3 modulo 7.
+fn costed(r: &mut Report, spans: &[u128], n: usize, at_most: Option<u128>, kind: usize) -> Result<
+    Look,
+    Failure,
+>
+    uses io, alloc
+{
+    if kind == 0 {
+        return compute(&mut r, &spans, n, at_most, "k5", &spans);
+    }
+    if kind == 1 {
+        let mut o: Land = land(NOISE, 0, 0);
+        return explore(&mut r, &spans, n, at_most, &mut o);
+    }
+    if kind == 2 {
+        return compute(&mut r, &spans, n, at_most, "[ x k1024 / ]sat k1 sat", &spans);
+    }
+    compute(&mut r, &spans, n, at_most, "[ k0 x k7 % k3 gap lt ]+ k1 +", &spans)
+}
+
+fn independent(r: &mut Report, spans: &[u128]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let budgets: [usize; 8] = [1, 3, 4, 17, 60, 131, 333, 699];
+    for kind in 0..4usize {
+        // `confirm` in these searches checks the bounds, the distinct points and the winner.
+        let long = costed(&mut r, &spans, 700, None, kind)?;
+        let mut good: bool = count(&long) > 0;
+        for i in 0..8usize {
+            let n: usize = budgets[i];
+            let short = costed(&mut r, &spans, n, None, kind)?;
+            let k: usize = if n < count(&long) { n } else { count(&long) };
+            good = good && begins(&short, &long, k) && (k == n || short.end.stop == long.end.stop);
+        }
+        // An inclusive ceiling stops on its first measurement.
+        let low: u128 = long.end.value;
+        let stopped = costed(&mut r, &spans, 700, Some(low), kind)?;
+        good = good && begins(&stopped, &long, best_of(&long, count(&long)) +% 1);
+        r.expect("every_region_search_is_distinct_in_bounds_and_independent_of_the_budget", good);
+    }
+    Ok(())
+}
+
+fn every_region_search_is_distinct_in_bounds_and_independent_of_the_budget(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let top: u128 = u128::MAX;
+    let a: [u128; 2] = [top, 1];
+    independent(&mut r, &a)?;
+    let b: [u128; 4] = [top, 0, 255, u64::MAX as u128];
+    independent(&mut r, &b)?;
+    let c: [u128; 6] = [19, 0, 3, 7, 0, 65_535];
+    independent(&mut r, &c)?;
+    let d = made(7, top)?;
+    independent(&mut r, &d)?;
+    let e: [u128; 10] = [1000, 0, top, pow2(90), 77, 0, 3, 12_345_678, 9, pow2(40)];
+    independent(&mut r, &e)?;
+    let f = made(40, pow2(64) +% 12_345)?;
+    independent(&mut r, &f)?;
+    let g = made(287, top)?;
+    independent(&mut r, &g)
+}
+
+fn failed_with(end: &Result<Minimum, Failure>, text: &[u8]) -> bool {
+    match end {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+/// Measure a whole box, then fail at every call in turn.
+fn exhausted(r: &mut Report, spans: &[u128]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut size: usize = 1;
+    for j in 0..spans.len() {
+        size = size *% ((spans[j] as% usize) +% 1);
+    }
+    let mut o: Land = land(NOISE, 1, 0);
+    let m = explore(&mut r, &spans, size +% 9, None, &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Exhausted && m.end.evaluations == size;
+    let text = refuse(Error::Domain, "stop");
+    for n in 0..size {
+        let mut bad: Land = land(NOISE, 1, 0);
+        bad.fail_at = n +% 1;
+        bad.fail = cloned(&text.text)?;
+        let end = minimize(&spans, size, None, &mut bad);
+        good = good && failed_with(&end, "stop") && bad.calls == n +% 1;
+    }
+    r.expect("region_searches_exhaust_small_boxes_and_stop_on_any_failed_call", good);
+    Ok(())
+}
+
+fn region_searches_exhaust_small_boxes_and_stop_on_any_failed_call(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let a: [u128; 2] = [6, 5];
+    exhausted(&mut r, &a)?;
+    let b: [u128; 4] = [2, 0, 3, 4];
+    exhausted(&mut r, &b)?;
+    let c = made(6, 1u128)?;
+    exhausted(&mut r, &c)?;
+    let d: [u128; 7] = [1, 2, 0, 1, 2, 1, 1];
+    exhausted(&mut r, &d)
+}
+
+// The tests of `minimize/regions.rs`.
+
+fn profile(max: u128, at: &[u128], costs: &[f64]) -> Result<Profile, Failure>
+    uses alloc
+{
+    let mut knots: Vec<Knot> = vec_new();
+    for i in 0..at.len() {
+        if i < costs.len() {
+            put(&mut knots, Knot { at: at[i], cost: costs[i], line: 1 })?;
+        }
+    }
+    Ok(
+        Profile {
+            axis: 0,
+            max: max,
+            home: if at.len() > 0 { at[0] } else { 0 },
+            knots: knots,
+            slope: 0.0,
+            gain: 0.0,
+            next: 0,
+        },
+    )
+}
+
+fn a_plan_descends_between_measured_points_at_full_width(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Equal costs and a steep neighbor leave the most room halfway.
+    let top: u128 = u128::MAX;
+    let quarter: u128 = top / 4;
+    let a_at: [u128; 4] = [0, quarter, 3 * quarter, top];
+    let a_costs: [f64; 4] = [4.0, 0.0, 0.0, 4.0];
+    let mut a = profile(top, &a_at, &a_costs)?;
+    a.plan();
+    let half: u128 = 2 * quarter;
+    let off: u128 = if a.next < half { half - a.next } else { a.next - half };
+    let mut good: bool = a.gain > 0.0 && off < quarter / 1000;
+    // No measured response promises nothing.
+    let b_at: [u128; 2] = [quarter, 3 * quarter];
+    let b_costs: [f64; 2] = [0.0, 0.0];
+    let mut b = profile(top, &b_at, &b_costs)?;
+    b.plan();
+    good = good && b.gain == 0.0;
+    // The response of the block fit opens the unmeasured side.
+    let c_at: [u128; 1] = [90];
+    let c_costs: [f64; 1] = [0.0];
+    let mut c = profile(100, &c_at, &c_costs)?;
+    c.slope = 1.0;
+    c.plan();
+    good = good && c.next == 30 && c.gain == 60.0;
+    r.expect("a_plan_descends_between_measured_points_at_full_width", good);
+    Ok(())
+}
+
+fn rising(k: &[Knot]) -> bool {
+    for i in 0..k.len() {
+        if i > 0 && k[i - 1].at >= k[i].at {
+            return false;
+        }
+    }
+    true
+}
+
+fn carried(r: &mut Report, cost: f64, kept: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let places: [u128; 3] = [0, 50, 100];
+    let costs: [f64; 3] = [10.0, 0.0, 10.0];
+    let mut p = profile(100, &places, &costs)?;
+    p.rebase(50, 2)?;
+    p.learn(Knot { at: 75, cost: cost, line: 2 })?;
+    let good: bool = p.knots.len() == kept && rising(&p.knots);
+    r.expect("carried_costs_survive_only_while_they_predict", good);
+    Ok(())
+}
+
+fn carried_costs_survive_only_while_they_predict(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    carried(&mut r, 5.0, 4)?;
+    carried(&mut r, 9.0, 2)
+}
+
+fn place(k: &[Knot], i: usize) -> u128 {
+    if i < k.len() { k[i].at } else { u128::MAX }
+}
+
+fn a_surprise_never_drops_the_incumbent(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Another axis improved the incumbent, so its knot has an old line.
+    let places: [u128; 2] = [0, 50];
+    let costs: [f64; 2] = [10.0, 0.0];
+    let mut p = profile(100, &places, &costs)?;
+    p.home = 50;
+    p.learn(Knot { at: 75, cost: 90.0, line: 2 })?;
+    let mut good: bool = p.home == 50 && p.knots.len() == 2;
+    good = good && place(&p.knots, 0) == 50 && place(&p.knots, 1) == 75;
+    r.expect("a_surprise_never_drops_the_incumbent", good);
+    Ok(())
+}
+
+fn small_profile(r: &mut Report, slope: f64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let places: [u128; 1] = [1000];
+    let costs: [f64; 1] = [0.0];
+    let mut p = profile(u128::MAX, &places, &costs)?;
+    let mut good: bool = true;
+    for i in 1..1000usize {
+        let x: u128 = (i as u128) * 7919 % 100_000;
+        p.insert(Knot { at: x, cost: slope * (i as% f64), line: 1 })?;
+        p.plan();
+        let mut held: bool = false;
+        for k in 0..p.knots.len() {
+            if p.knots[k].at == 1000 {
+                held = true;
+            }
+        }
+        good = good && held && p.knots.len() <= LIMIT;
+    }
+    r.expect("a_profile_stays_small_and_keeps_its_incumbent", good);
+    Ok(())
+}
+
+fn a_profile_stays_small_and_keeps_its_incumbent(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // On a plateau every cost equals that of the incumbent.
+    small_profile(&mut r, 0.0)?;
+    small_profile(&mut r, 1.0)
+}

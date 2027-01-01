@@ -22,12 +22,34 @@ use std::json_text::indented;
 use std::json_value::string;
 use std::json_value::unsigned;
 
+// These pins cover every byte of the archived and self-hosted reports.
+// Their only differences are the interpreter source digests. No field
+// is removed or rewritten when checking a supplied report.
+fn generation(raw: &[u8], push: bool) -> u8 {
+    let sum = hex(&raw);
+    if push {
+        if equal(&sum,b"287e5aa027d710ffacdb3569a3ba3348ff8e436ec15486fc76efd0b338e9b849") { return 1; }
+        if equal(&sum,b"29c969f88adb7be66d7b72d99324bfa67b49210f24fff9085d1838b8a2e0d230") { return 2; }
+        return 0;
+    }
+    if equal(&sum,b"ef43201b512127f336b57f5087b202b3de2a4c65c85ef0bb0a79e4ddba18b474") { return 1; }
+    if equal(&sum,b"eaef533a699a43198fc8d0f0c3978e1a50bf8da1c4ffe11a7ef4b54a1071b6cd") { return 2; }
+    0
+}
+
+pub fn reproduces(prior: &[u8], replayed: &[u8], push: bool) -> bool {
+    let size = if push { 24477usize } else { 18235usize };
+    if prior.len() != size || replayed.len() != prior.len() { return false; }
+    let first = generation(&prior,push);
+    if first == 0 { return false; }
+    if equal(&prior,&replayed) { return true; }
+    first == 1 && generation(&replayed,push) == 2
+}
+
 fn pinned(sorted: &[u8], push: bool) -> Option<bool> uses alloc {
     let text = indented(&sorted,2)?;
     let raw = concat(&text,b"\n")?;
-    let sum = hex(&raw);
-    if push { return Some(equal(&sum,b"287e5aa027d710ffacdb3569a3ba3348ff8e436ec15486fc76efd0b338e9b849")); }
-    Some(equal(&sum,b"ef43201b512127f336b57f5087b202b3de2a4c65c85ef0bb0a79e4ddba18b474"))
+    Some(generation(&raw,push) != 0)
 }
 
 // Remove the first member, last item or last character, or change a
@@ -65,7 +87,8 @@ fn rejected(doc: &[u8], push: bool) -> Option<Vec<u8>> uses alloc {
     for i in 0usize..n {
         let m = member(&doc,pos)?;
         let candidate = altered(&doc,m.value)?;
-        if pinned(&candidate,push)? { return None; }
+        let accepted = pinned(&candidate,push)?;
+        if accepted { return None; }
         if i > 0 { put(&mut out,b","); }
         put_json(&mut out,&doc,m.key)?;
         pos = m.next;
@@ -77,7 +100,8 @@ fn rejected(doc: &[u8], push: bool) -> Option<Vec<u8>> uses alloc {
 pub fn validate(data: &[u8], controls: bool, push: bool) -> Option<Vec<u8>> {
     if data.len() == 0 { return None; }
     let doc = sorted_ascii(&data)?;
-    if !pinned(&doc,push)? {
+    let accepted = pinned(&doc,push)?;
+    if !accepted {
         if push { eprint_bytes(b"changed push observations\n"); return None; }
         eprint_bytes(b"changed generator observations\n");
         return None;
@@ -162,7 +186,8 @@ fn coverage(doc: &[u8]) -> bool {
 pub fn compare(report: &[u8], seeded: &[u8], bounded: &[u8], controls: bool) -> Option<Vec<u8>> {
     if report.len() == 0 { return None; }
     let doc = sorted_ascii(&report)?;
-    if !pinned(&doc,false)? {
+    let accepted = pinned(&doc,false)?;
+    if !accepted {
         eprint_bytes(b"changed generator observations\n");
         return None;
     }

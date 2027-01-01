@@ -1,0 +1,239 @@
+use ml_bounds::{mapped, union};
+use ml_eps_marks::any_faint;
+use ml_eps_press::bare;
+use ml_eps_reach::{
+    face_index,
+    is_drawn,
+    is_faint,
+    label_map,
+    magnification,
+    mark_box,
+    path_boxes,
+    span_box,
+    style_margin,
+};
+use ml_eps_shape::shape;
+use ml_geometry::{Point, unmoved};
+use ml_label::{Font, Glyph, Span};
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_scene::{Device, Group, Image, Pixels, Text};
+use ml_vec::{pop, push};
+
+pub fn survey(page: &Page) -> Survey {
+    Survey {
+        field: Field::new(&page),
+        ink: nothing(),
+        groups: vec_new(),
+        open: vec_new(),
+        press: bare(),
+        faces: [false; 13],
+        images: false,
+        faint: false,
+        shapes: vec_new(),
+        scales: vec_new(),
+        label: unmoved(),
+    }
+}
+
+fn nothing() -> Extent {
+    Extent { area: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }, some: false }
+}
+
+fn joined(a: Extent, b: Extent) -> Extent {
+    if !a.some {
+        return b;
+    }
+    if !b.some {
+        return a;
+    }
+    Extent { area: union(a.area, b.area), some: true }
+}
+
+/// Add `e` to entry `k`.
+fn widen(extents: &mut [Extent], k: usize, e: Extent) {
+    if k < extents.len() {
+        extents[k] = joined(extents[k], e);
+    }
+}
+
+fn raise(scales: &mut [f64], k: usize, scale: f64) {
+    if k < scales.len() {
+        if scales[k] < scale {
+            scales[k] = scale;
+        }
+    }
+}
+
+impl Survey {
+    /// Add a rectangle of the page to the drawing and to the innermost group.
+    fn see(&mut self, area: &Rect) -> bool {
+        let seen = self.field.visible(&area);
+        let Some(r) = seen else {
+            return false;
+        };
+        self.count(Extent { area: r, some: true });
+        true
+    }
+
+    fn count(&mut self, e: Extent) {
+        let n = self.open.len();
+        if n > 0 {
+            let k = self.open[n - 1];
+            widen(&mut self.groups, k, e);
+        } else {
+            self.ink = joined(self.ink, e);
+        }
+    }
+
+    fn check(&mut self, done: Result<(), ml_error::Error>) {
+        if let Err(_) = done {
+            self.field.full = true;
+        }
+    }
+}
+
+impl Device for Survey {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let kept = push(&mut self.shapes, shape(&verbs, &points));
+        self.check(kept);
+        let begun = push(&mut self.scales, 0.0);
+        self.check(begun);
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.field.now.hidden {
+            return;
+        }
+        let form = shape(&verbs, &points);
+        let found = path_boxes(&style, &form, &verbs, &points, &self.field.now.map);
+        match found {
+            Ok(boxes) => {
+                for i in 0..boxes.len() {
+                    let seen = self.see(&boxes[i]);
+                }
+            }
+            Err(_) => {
+                self.field.full = true;
+            }
+        }
+        self.faint = self.faint || is_faint(&style);
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if self.field.now.hidden || symbol >= self.shapes.len() {
+            return;
+        }
+        let form = self.shapes[symbol];
+        let map = self.field.now.map;
+        let ink = style_margin(&style, &form, &map);
+        let mut most: f64 = 0.0;
+        for i in 0..at.len() {
+            let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+            if is_drawn(&form, size) {
+                let r = mark_box(&form, ink, at[i], size, &map);
+                let seen = self.see(&r);
+                if seen && size > most {
+                    most = size;
+                }
+            }
+        }
+        raise(&mut self.scales, symbol, most * magnification(&map));
+        self.faint = self.faint || is_faint(&style) || any_faint(&colors);
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        if self.field.now.hidden {
+            return;
+        }
+        let r = mapped(image.place, self.field.now.map);
+        let seen = self.see(&r);
+        self.images = self.images || seen;
+        self.faint = self.faint || image.pixels == Pixels::Rgba;
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.label = label_map(&text, &self.field.now.map);
+        self.faint = self.faint || text.color.a < 1.0;
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let run = self.press.take();
+        if self.field.now.hidden {
+            return;
+        }
+        if run.font > 0 {
+            let area = self.press.area(&run, &span, &self.label);
+            let shown = self.see(&area);
+            if shown {
+                self.press.see(&run);
+            }
+            return;
+        }
+        let r = span_box(&span, &glyphs, &self.label);
+        let seen = self.see(&r);
+        if seen {
+            if let Font::Standard(face) = span.font {
+                let k = face_index(face);
+                self.faces[k] = true;
+            }
+        }
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        self.field.enter(&group, &verbs, &points);
+        self.faint = self.faint || group.opacity < 1.0;
+        let k = self.groups.len();
+        let begun = push(&mut self.groups, nothing());
+        self.check(begun);
+        let entered = push(&mut self.open, k);
+        self.check(entered);
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        self.field.leave();
+        let last = pop(&mut self.open);
+        if let Some(k) = last {
+            if k < self.groups.len() {
+                let e = self.groups[k];
+                self.count(e);
+            }
+        }
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}

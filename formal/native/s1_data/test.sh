@@ -40,7 +40,7 @@ saniwa_profile = "makoto-linear/3"
 [toolchain.kernel]
 name = "makoto-linear"
 version = "3"
-build = "compiler"
+build = "checker"
 [[obligation]]
 id = "second"
 goal = "g2"
@@ -50,8 +50,14 @@ goal = "g1"
 EOF
 "$bin" lock lock >manifest
 jq -e '.locked == {"first":"g1","second":"g2"} and .toolchain.kernel.version == "3"' manifest >/dev/null
+"$bin" checker lock >checker-build.txt
+[[ $(cat checker-build.txt) == checker ]] || exit 1
+: >empty
+reject lock empty
+reject checker empty
 sed 's/second/first/' lock >bad
 reject lock bad
+reject checker bad
 sed 's/ukehi_rules = 1/ukehi_rules = 2/' lock >bad
 reject lock bad
 
@@ -69,17 +75,42 @@ printf '{"b":2,"a":1}\nlean\n' >observed
 printf '{"a":1}\nlean\n' >observed
 reject observation sample observed
 
-mkdir -p sources/crates/{ukehi/src,kamotsu/src/native_proof} sources/std/text/src
-touch sources/crates/ukehi/src/{symex,scope}.rs sources/crates/kamotsu/src/native_proof/mod.rs
-touch sources/std/text/src/module.mkt sources/std/unrelated.txt
-(cd sources && find crates std -type f -print0) >files
+mkdir -p sources/std/text/src sources/toolchain/{commands,nativeproof,obligations}
+touch sources/std/{bytes.mkt,unrelated.txt,text/src/module.mkt} sources/toolchain/commands/{build.sh,main.mkt} \
+    sources/toolchain/nativeproof/np_check.mkt sources/toolchain/obligations/{ob_items,ob_term}.mkt
+(cd sources && find std toolchain -type f -name '*.*' | grep -v unrelated | LC_ALL=C sort) >files
 hash=$(shasum -a 256 </dev/null | cut -d' ' -f1)
-jq -ncj --arg hash "$hash" '(["crates/kamotsu/src/native_proof/mod.rs","crates/ukehi/src/scope.rs",
-    "crates/ukehi/src/symex.rs","std/module.mkt"]|map([.,$hash]))+[["rustc","synthetic"]]' >candidate
+jq -Rncj --arg hash "$hash" '[inputs|[.,$hash]]' <files >candidate
+"$bin" sources sources files >inventory
+cmp candidate inventory
 "$bin" inventory sources files candidate >inventory
 cmp candidate inventory
-echo changed >sources/crates/ukehi/src/symex.rs
+# A changed, a missing and an additional source, then lists that no build
+# script writes: cut short, in another order, with a repeated or a wrong path.
+echo changed >sources/toolchain/obligations/ob_term.mkt
 reject inventory sources files candidate
+rm sources/toolchain/obligations/ob_term.mkt
+reject inventory sources files candidate
+reject sources sources files
+touch sources/toolchain/obligations/ob_term.mkt sources/toolchain/obligations/ob_added.mkt
+(cd sources && find std toolchain -type f -name '*.*' | grep -v unrelated | LC_ALL=C sort) >more
+reject inventory sources more candidate
+grep -v ob_term files >less
+reject inventory sources less candidate
+grep -v ob_items files >less
+reject sources sources less
+sort -r files >order
+reject sources sources order
+sed '$p' files >twice
+reject sources sources twice
+sed '/ob_items\.mkt$/p' files >repeated
+reject sources sources repeated
+tr -d '\n' <files >joined
+reject sources sources joined
+for path in ../std/bytes.mkt /std/bytes.mkt std//bytes.mkt std/./bytes.mkt std/none.mkt 'std/by tes.mkt'; do
+    { echo "$path"; cat files; } | LC_ALL=C sort >wrong
+    reject sources sources wrong
+done
 
 echo '{"add_at":5,"add_product":6,"greater":7,"contradiction":8}' >ids.json
 printf 'def actual := 0\n' >Matched.lean

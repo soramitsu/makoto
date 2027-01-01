@@ -1,0 +1,102 @@
+
+// The cases of ../runner/worklist.sh, appended to a copy of np_expand.mkt.
+// Rows are indexed by the kind of a gate and by which of the gate and its
+// operands coincide, columns by the known values before the visit.
+
+fn see_digit(v: u64) -> u64 { if v == UNKNOWN { 0 } else { v+1 } }
+fn see_value(d: usize) -> u64 { if d == 0 { UNKNOWN } else { (d-1) as u64 } }
+
+// The new values and 1, or 0 for a contradiction. For the queues: the
+// assigned ports in their order, first in the lowest digits of base 4, and
+// whether the gate waits for a split.
+fn see_visit(k: usize, a: usize, b: usize, input: usize, queues: bool) -> u64 uses alloc {
+    let mut f = Formulas { list: vec_new(), cells: vec_new(), width: 1 };
+    push(&mut f.list,k as u64);
+    push(&mut f.list,a as u64);
+    push(&mut f.list,b as u64);
+    let mut c = Case { changed: vec_new(), known: vec_new(), splits: vec_new(), first: 0, rows: vec_new(), tight: vec_new() };
+    push(&mut c.known,see_value(input%3));
+    push(&mut c.known,see_value(input/3%3));
+    push(&mut c.known,see_value(input/9));
+    let ok = propagate(&mut c,0,&f);
+    assert c.known.len() == 3 && c.rows.len() == 0 && c.tight.len() == 0 && c.first == 0;
+    if !ok { return 0; }
+    if !queues { return 1+see_digit(c.known[0])+3*see_digit(c.known[1])+9*see_digit(c.known[2]); }
+    assert c.changed.len() <= 3 && c.splits.len() <= 1;
+    let mut packed = 0u64;
+    let mut i = c.changed.len();
+    while i > 0 {
+        i -= 1;
+        packed = 4*packed+c.changed[i]+1;
+    }
+    if c.splits.len() == 1 { assert c.splits[0] == 0; }
+    2*packed+c.splits.len() as u64
+}
+
+// A split of the gates x k y and x k z that both require a choice. The first
+// one splits x, the other one then finds it known in both cases. The copy
+// records in the term arena each waiting gate with the value of its first
+// operand, then the value of the other case and that of the current one.
+const SEE_SPLIT: u64 = 7;
+const SEE_COPY: u64 = 8;
+fn see_split(k: u64, value: u64, t: &mut Terms) uses alloc { push(&mut t.cells,SEE_SPLIT); push(&mut t.cells,k); push(&mut t.cells,value); }
+fn see_copy(value: u64, t: &mut Terms) uses alloc { push(&mut t.cells,SEE_COPY); push(&mut t.cells,value); }
+fn see_forks(t: &mut Terms) uses alloc, io {
+    let mut table = [99u64; 6];
+    for k in 3u64..5 {
+        let mut f = Formulas { list: vec_new(), cells: vec_new(), width: 4 };
+        for i in 0u64..3 {
+            push(&mut f.list,INEQUALITY);
+            push(&mut f.list,i);
+            push(&mut f.list,0);
+            for j in 0u64..4 { push(&mut f.cells,if j == i+1 { 1u64 } else { 0u64 }); push(&mut f.cells,0); }
+        }
+        for i in 1u64..3 { push(&mut f.list,k); push(&mut f.list,0); push(&mut f.list,i); }
+        let required = if k == CONJUNCTION { 0u64 } else { 1u64 };
+        let pending = [3u64,required,4,required];
+        let mut cuts = Cuts { at: vec_new(), used: 0, from: 0, found: 0 };
+        let mut out = np_rows::no_branches();
+        let from = t.cells.len();
+        let ok = expand(&f,&pending,&mut cuts,&mut out,&mut t);
+        assert ok;
+        let first = if k == CONJUNCTION { 0usize } else { 1usize };
+        let mut i = from;
+        while i < t.cells.len() {
+            assert t.cells[i] == SEE_SPLIT && t.cells[i+1] == k;
+            let slot = 2*(see_digit(t.cells[i+2]) as usize)+first;
+            i += 3;
+            let mut packed = 0u64;
+            if i < t.cells.len() {
+                if t.cells[i] == SEE_COPY {
+                    assert t.cells[i+2] == SEE_COPY;
+                    packed = see_digit(t.cells[i+3])+3*see_digit(t.cells[i+1]);
+                    i += 4;
+                }
+            }
+            assert table[slot] == 99 || table[slot] == packed;
+            table[slot] = packed;
+        }
+    }
+    print_str("[");
+    for i in 0usize..6 {
+        if i > 0 { print_str(", "); }
+        print_uint(table[i]);
+    }
+    print_str("]\n");
+}
+
+pub fn see_table(queues: bool, t: &mut Terms) uses alloc, io {
+    for k in 0usize..6 {
+        for shape in 0usize..5 {
+            let a = if shape < 2 { 0usize } else { 1usize };
+            let b = if shape == 0 || shape == 2 { 0usize } else if shape == 3 { 1usize } else { 2usize };
+            print_str("[");
+            for input in 0usize..27 {
+                if input > 0 { print_str(", "); }
+                print_uint(see_visit(k,a,b,input,queues));
+            }
+            print_str("]\n");
+        }
+    }
+    see_forks(&mut t);
+}

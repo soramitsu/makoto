@@ -1,0 +1,289 @@
+// Eight programs publish different bytes under one name at the same moment,
+// through src_control::publish, while four others read that name.
+//   dr_publish_test race DIRECTORY ROUNDS
+// One of the eight wins, the others are told that the file has different
+// bytes, and nothing of theirs stays. Whoever reads the name finds all bytes
+// of one of them. When all eight have the same bytes, all succeed. The other
+// calls are those of the programs that `race` starts:
+//   dr_publish_test write DIRECTORY NUMBER    0 published, 1 refused, 2 else
+//   dr_publish_test read DIRECTORY NUMBER     0 only whole files, 2 else
+// In a last round the eight write in place, and the one that makes the file
+// pauses after half of it until every reader has looked. Each reader has to
+// say that the file is not whole, so that a silent reader proves something.
+//   dr_publish_test write-halves DIRECTORY NUMBER   as write
+//   dr_publish_test read-half DIRECTORY NUMBER      3 not a whole file, 2 else
+use cert_text::fill;
+use cert_text::put;
+use std::file_args::path_argument;
+
+const WRITERS: usize = 8;
+const PROGRAMS: usize = 12;
+const NAME: [u8; 20] = b"Kamotsu.sources.lock";
+// How long a program waits for the others.
+const PATIENCE: usize = 60000;
+// How often a reader looks for the file between two pauses.
+const LOOKS: usize = 256;
+// The rounds: every writer has its own bytes, all have the same, or all write
+// in place.
+const DIFFERENT: usize = 0;
+const SAME: usize = 1;
+const HALVES: usize = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn words(i: usize) -> Vec<u8> uses alloc,env {
+    let word = match path_argument(i) { Some(v) => v, None => { return vec_new(); }, };
+    word
+}
+
+fn number(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() { if text[i] >= 48 && text[i] <= 57 && n < 1000000 { n = n*10+(text[i]-48) as usize; } }
+    n
+}
+
+fn below(directory: &[u8], name: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    cert_text::number(&mut digits,n as u64);
+    let words = fill(b"{}/{}{}",&directory,&name,&digits);
+    words
+}
+
+fn target(directory: &[u8]) -> Vec<u8> uses alloc {
+    let words = fill(b"{}/place/{}",&directory,&NAME,b"");
+    words
+}
+
+fn leave(status: i32) uses env,io { let _never = host_calls::sys_exit(status); }
+
+fn say(a: &[u8], b: &[u8], c: &[u8]) uses alloc,io {
+    let line = fill(b"dr_publish_test: {}{}{}\n",&a,&b,&c);
+    eprint_bytes(&line);
+}
+
+// What the writer with this number publishes. It takes many reads and writes,
+// and no two have the same length.
+fn content(n: usize) -> Vec<u8> uses alloc {
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line,b"lock ");
+    cert_text::number(&mut line,n as u64);
+    put(&mut line,b"\n");
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..30000+1000*n { put(&mut out,&line); }
+    out
+}
+
+// The bytes of a file. 0, or the error.
+fn take(path: &[u8], out: &mut Vec<u8>) -> i64 uses alloc,fs {
+    let h = os_open(&path,path.len(),0);
+    if h < 0 { return h; }
+    let mut piece = [0u8;16384];
+    let mut n = 1i64;
+    while n > 0 {
+        n = os_read(h,&mut piece,0,16384);
+        if n > 0 { put(&mut out,&piece[0..n as usize]); }
+    }
+    let _shut = os_close(h);
+    n
+}
+
+// The writer whose bytes these are, or WRITERS.
+fn author(data: &[u8]) -> usize uses alloc {
+    if data.len() < 6 || data[5] < 48 || data[5] > 55 { return WRITERS; }
+    let n = (data[5]-48) as usize;
+    let whole = content(n);
+    if is(&whole,&data) { n } else { WRITERS }
+}
+
+// Say that this program is there, and wait until the gate opens for all.
+fn wait(directory: &[u8], n: usize) -> bool uses alloc,env,fs,io {
+    let here = below(&directory,b"ready-",n);
+    let gate = below(&directory,b"gate-",0);
+    if host::write_new(&here,b"",0o666) != 0 { say(b"cannot write ",&here,b""); return false; }
+    let h = host_calls::sys_share(&gate,true);
+    if h < 0 { say(b"cannot wait at ",&gate,b""); return false; }
+    let _shut = os_close(h);
+    true
+}
+
+// Write under the name itself, with a pause after the first half.
+fn halves(directory: &[u8], n: usize) -> i32 uses alloc,env,fs,io,time {
+    let data = content(n);
+    let path = target(&directory);
+    let half = data.len()/2;
+    let place = fill(b"{}/place",&directory,b"",b"");
+    let made = host::create_directories(&place);
+    if made < 0 { let why = host::message(made); say(b"a writer: ",&why,b""); return 2; }
+    if !wait(&directory,n) { return 2; }
+    let h = host_calls::sys_create(&path,0o666);
+    if h == -17 { return 1; }
+    if h < 0 { let why = host::message(h); say(b"a writer: ",&why,b""); return 2; }
+    let first = os_write(h,&data,0,half);
+    let looked = first == half as i64 && gathered(&directory,b"looked-",WRITERS);
+    let rest = os_write(h,&data,half,data.len()-half);
+    let closed = os_close(h);
+    if looked && rest == (data.len()-half) as i64 && closed == 0 { return 0; }
+    say(b"a writer: the halves were not written while all looked",b"",b"");
+    2
+}
+
+fn write(directory: &[u8], n: usize, same: bool) -> i32 uses alloc,env,fs,io {
+    let who = if same { 0usize } else { n };
+    let data = content(who);
+    let path = target(&directory);
+    let place = fill(b"{}/place",&directory,b"",b"");
+    if !wait(&directory,n) { return 2; }
+    let mut problem: Vec<u8> = vec_new();
+    src_control::publish(&place,&path,&data,&mut problem);
+    if problem.len() == 0 { return 0; }
+    let expected = fill(b"{} exists with different bytes; remove it to rerun this case",&path,b"",b"");
+    if is(&problem,&expected) { return 1; }
+    say(b"a writer: ",&problem,b"");
+    2
+}
+
+// Read the name from before it exists until some time after.
+fn follow(directory: &[u8], n: usize, half: bool) -> i32 uses alloc,env,fs,io,time {
+    let path = target(&directory);
+    if !wait(&directory,n) { return 2; }
+    let mut first = WRITERS;
+    let mut seen = 0usize;
+    let mut turn = 0usize;
+    // Half of a file stays until this program has looked.
+    let looks = if half { 1usize } else { LOOKS };
+    while seen < 20 && turn < PATIENCE*looks decreases PATIENCE*looks-turn {
+        turn += 1;
+        let mut data: Vec<u8> = vec_new();
+        let code = take(&path,&mut data);
+        // Nothing is there yet. A file that is not whole is there only for a
+        // moment, so the next look follows at once most of the time.
+        if code == -2 && seen == 0 {
+            if turn%looks == 0 { let _nap = os_sleep_ms(1); }
+            continue;
+        }
+        if code < 0 { let why = host::message(code); say(b"a reader: ",&why,b""); return 2; }
+        let who = author(&data);
+        if half {
+            let here = below(&directory,b"looked-",n);
+            if host::write_new(&here,b"",0o666) != 0 { say(b"cannot write ",&here,b""); return 2; }
+            return if who == WRITERS { 3 } else { 2 };
+        }
+        if who == WRITERS { say(b"a reader: these are not all bytes of one writer",b"",b""); return 2; }
+        if seen > 0 && who != first { say(b"a reader: the file was replaced",b"",b""); return 2; }
+        first = who;
+        seen += 1;
+    }
+    if seen == 20 { return 0; }
+    say(b"a reader: there is no file",b"",b"");
+    2
+}
+
+fn started(program: &[u8], directory: &[u8], n: usize, kind: usize) -> i64 uses alloc,env {
+    let mut c = host::command(&program);
+    let mut word: Vec<u8> = vec_new();
+    if n >= WRITERS { put(&mut word,b"read"); if kind == HALVES { put(&mut word,b"-half"); } }
+    else {
+        put(&mut word,b"write");
+        if kind == SAME { put(&mut word,b"-same"); }
+        if kind == HALVES { put(&mut word,b"-halves"); }
+    }
+    host::arg(&mut c,&word);
+    host::arg(&mut c,&directory);
+    let mut digits: Vec<u8> = vec_new();
+    cert_text::number(&mut digits,n as u64);
+    host::arg(&mut c,&digits);
+    host::start(&c,0,-1,-1)
+}
+
+// All programs of a round from this number on have left such a mark.
+fn gathered(directory: &[u8], mark: &[u8], from: usize) -> bool uses alloc,fs,time {
+    let mut turn = 0usize;
+    let mut n = from;
+    while n < PROGRAMS && turn < PATIENCE decreases PATIENCE-turn {
+        turn += 1;
+        let one = below(&directory,&mark,n);
+        if host::present(&one) { n += 1; } else { let _nap = os_sleep_ms(2); }
+    }
+    n == PROGRAMS
+}
+
+// What is wrong after a round, or nothing.
+fn judged(directory: &[u8], ends: &[i64], kind: usize) -> Vec<u8> uses alloc,fs {
+    let mut winner = WRITERS;
+    let mut winners = 0usize;
+    let mut losers = 0usize;
+    for i in 0usize..WRITERS {
+        if ends[i] == 0 { winners += 1; winner = i; }
+        if ends[i] == 1 { losers += 1; }
+    }
+    let silent = if kind == HALVES { 3i64 } else { 0 };
+    for i in WRITERS..PROGRAMS { if ends[i] != silent { return cert_text::copy(b"a reader failed"); } }
+    if winners+losers != WRITERS { return cert_text::copy(b"a writer failed"); }
+    if kind == SAME { winner = 0; if losers > 0 { return cert_text::copy(b"the same bytes were refused"); } }
+    else if winners != 1 {
+        let mut out = cert_text::copy(b"writers that won: ");
+        cert_text::number(&mut out,winners as u64);
+        return out;
+    }
+    let path = target(&directory);
+    let mut data: Vec<u8> = vec_new();
+    if take(&path,&mut data) < 0 { return cert_text::copy(b"the file cannot be read"); }
+    if author(&data) != winner { return cert_text::copy(b"the file is not that of the winner"); }
+    let place = fill(b"{}/place",&directory,b"",b"");
+    let names = match std::directory::names(&place,65536) { Ok(list) => list, Err(e) => { return cert_text::copy(b"the directory cannot be read"); }, };
+    if names.len() != 1 { return cert_text::copy(b"something was left beside the file"); }
+    vec_new()
+}
+
+fn round(program: &[u8], directory: &[u8], kind: usize) -> bool uses alloc,env,fs,io,time {
+    let made = host::create_directories(&directory);
+    let gate = below(&directory,b"gate-",0);
+    if made < 0 || host::write_new(&gate,b"",0o666) != 0 { say(b"cannot write below ",&directory,b""); return false; }
+    let closed = host_calls::sys_lock(&gate,true);
+    if closed < 0 { say(b"cannot close the gate",b"",b""); return false; }
+    let mut pids = [0i64;12];
+    let mut good = true;
+    for i in 0usize..PROGRAMS {
+        pids[i] = started(&program,&directory,i,kind);
+        if pids[i] < 0 { good = false; }
+    }
+    let there = good && gathered(&directory,b"ready-",0);
+    // The gate opens, also for those that came when others are missing.
+    let _open = os_close(closed);
+    let mut ends = [0i64;12];
+    for i in 0usize..PROGRAMS { ends[i] = if pids[i] < 0 { pids[i] } else { host_calls::sys_wait(pids[i],host::FOREVER) }; }
+    if !there { say(b"a program did not come",b"",b""); return false; }
+    let wrong = judged(&directory,&ends,kind);
+    if wrong.len() > 0 { say(&directory,b": ",&wrong); return false; }
+    true
+}
+
+fn race(directory: &[u8], rounds: usize) -> bool uses alloc,env,fs,io,time {
+    let mut own = [0u8;4096];
+    let n = host_calls::sys_program(&mut own);
+    if n <= 0 { say(b"this program has no path",b"",b""); return false; }
+    for i in 0usize..rounds {
+        let one = below(&directory,b"different-",i);
+        if !round(&own[0..n as usize],&one,DIFFERENT) { return false; }
+        let two = below(&directory,b"same-",i);
+        if !round(&own[0..n as usize],&two,SAME) { return false; }
+    }
+    let last = below(&directory,b"halves-",0);
+    round(&own[0..n as usize],&last,HALVES)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let command = words(1);
+    let directory = words(2);
+    let given = words(3);
+    let n = number(&given);
+    if directory.len() == 0 || given.len() == 0 { say(b"race|write|read DIRECTORY NUMBER",b"",b""); leave(2); return; }
+    let mut status = 2i32;
+    if is(&command,b"race") { if race(&directory,n) { status = 0; } else { status = 1; } }
+    else if is(&command,b"write") { status = write(&directory,n,false); }
+    else if is(&command,b"write-same") { status = write(&directory,n,true); }
+    else if is(&command,b"write-halves") { status = halves(&directory,n); }
+    else if is(&command,b"read") { status = follow(&directory,n,false); }
+    else if is(&command,b"read-half") { status = follow(&directory,n,true); }
+    leave(status);
+}

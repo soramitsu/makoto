@@ -1,0 +1,546 @@
+use learn_conic::domain;
+use learn_conic_space::{Gap, Space, Strip, difference, midpoint, observe, value};
+use learn_failure::{described, hushed, made, plain, put, refuse};
+use learn_geometry::{Always, validate};
+use learn_model_int::{clamp, max, min};
+
+const LIMIT: usize = 256;
+const ONE: u64 = 0x100000;
+
+impl Stop {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Stop::Budget => out.text("budget"),
+            Stop::Agreement => out.text("agreement"),
+        }
+    }
+}
+
+// Uniform vote over all integer thresholds lo..hi. The strict interior
+// is preserved under rounding (the full coordinate span is below ONE).
+fn vote(g: Gap, point: [i64; 2]) -> u64 {
+    if g.lo >= g.hi {
+        return 0;
+    }
+    let z = clamp(value(g.form, difference(point, g.center)), g.lo, g.hi);
+    let height: u64 = to_word(z -% g.lo) *% ONE;
+    let span: u64 = to_word(g.hi -% g.lo);
+    if span == 0 { 0 } else { height / span }
+}
+
+/// A number that is not negative.
+fn to_word(n: i64) -> u64 {
+    if n < 0 { 0 } else { n as u64 }
+}
+
+/// The squared distance of two points.
+fn distance(a: [i64; 2], b: [i64; 2]) -> i64 {
+    value([1, 0, 1], difference(a, b))
+}
+
+fn magnitude(n: i64) -> i64 {
+    if n < 0 { 0i64 -% n } else { n }
+}
+
+// Screen for radial symmetry about the input midpoint. Break ties
+// by distance from previous queries. A violation drops this preference.
+fn radial(space: &Space, pool: &[[i64; 2]], nearest: &[i64], center: [i64; 2]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < pool.len(),
+        None => true,
+    }
+{
+    let gap = Gap::new([1, 0, 1], center, &space);
+    if gap.lo >= gap.hi {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    let mut least: i64 = 0;
+    let mut far: i64 = 0;
+    for i in 0..pool.len()
+        invariant match best {
+            Some(b) => b < pool.len(),
+            None => true,
+        }
+    {
+        let z = distance(pool[i], center);
+        if gap.lo < z && z < gap.hi && i < nearest.len() {
+            let off = magnitude(2i64 *% z -% gap.lo -% gap.hi);
+            let first = match best {
+                Some(_) => off < least || (off == least && nearest[i] > far),
+                None => true,
+            };
+            if first {
+                best = Some(i);
+                least = off;
+                far = nearest[i];
+            }
+        }
+    }
+    best
+}
+
+// Stratify across all feasible (form,x,y) triples without expanding
+// the y intervals. Every center contributes when count <= LIMIT.
+fn sample(gaps: &mut Vec<Gap>, space: &Space, strips: usize, count: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let n: usize = if count < LIMIT { count } else { LIMIT };
+    let mut taken: usize = 0;
+    let mut base: usize = 0;
+    for s in 0..strips {
+        if s < space.strips.len() {
+            let strip = space.strips[s];
+            let size = strip.centers();
+            while taken < n
+                decreases n - taken
+            {
+                let index: usize = (2 * taken + 1) *% count / (2 * n);
+                if index < base || index - base >= size {
+                    break;
+                }
+                let y: i64 = strip.lo +% offset(index - base);
+                put(&mut gaps, Gap::new(strip.form, [strip.x, y], &space))?;
+                taken = taken + 1;
+            }
+            base = base +% size;
+        }
+    }
+    Ok(())
+}
+
+/// A position within a strip, which has at most 256 centers.
+fn offset(k: usize) -> i64 {
+    if k < 65536 { k as i64 } else { 0 }
+}
+
+/// The number of strips at the front whose form is a circle.
+fn circles(strips: &[Strip]) -> usize
+    ensures result <= strips.len()
+{
+    for i in 0..strips.len() {
+        let form = strips[i].form;
+        if form[0] != form[2] || form[1] != 0 {
+            return i;
+        }
+    }
+    strips.len()
+}
+
+fn next(space: &Space, pool: &[[i64; 2]], seen: &[bool], count: usize, slot: usize) -> Result<
+    Option<usize>,
+    Failure,
+>
+    uses alloc
+{
+    let mut gaps: Vec<Gap> = vec_new();
+    sample(&mut gaps, &space, space.strips.len(), count)?;
+    // Oversample circles when many more tilted forms remain feasible.
+    let end = circles(&space.strips);
+    if end > 0 && count > LIMIT {
+        let mut n: usize = 0;
+        for i in 0..end {
+            if i < space.strips.len() {
+                n = n +% space.strips[i].centers();
+            }
+        }
+        sample(&mut gaps, &space, end, n)?;
+    }
+    // Early on use a deterministic subset of large pools. Resolve close
+    // competitors over the full pool, including one-point disagreements.
+    if pool.len() > 2048 && count > LIMIT {
+        match sampled_vote(&pool, &seen, &gaps, slot) {
+            Some(i) => {
+                return Ok(Some(i));
+            }
+            None => {}
+        }
+    }
+    let mut lead = Lead { balance: 0, index: None };
+    for i in 0..pool.len() {
+        lead = ballot(&pool, &seen, &gaps, i, lead);
+    }
+    Ok(lead.index)
+}
+
+/// The most balanced vote so far.
+#[derive(Copy)]
+struct Lead {
+    balance: u64,
+    index: Option<usize>,
+}
+
+/// The best vote over 2048 rows of a large pool.
+fn sampled_vote(pool: &[[i64; 2]], seen: &[bool], gaps: &[Gap], slot: usize) -> Option<usize> {
+    if pool.len() == 0 {
+        return None;
+    }
+    let mut seed: u64 = (slot as u64) +% 1;
+    let mut lead = Lead { balance: 0, index: None };
+    for k in 0..2048usize {
+        seed = seed *% 6364136223846793005 +% 1;
+        let i: usize = ((seed >> 32) as usize) % pool.len();
+        lead = ballot(&pool, &seen, &gaps, i, lead);
+    }
+    lead.index
+}
+
+/// Count the votes on one row, and keep the better of it and the leader.
+fn ballot(pool: &[[i64; 2]], seen: &[bool], gaps: &[Gap], i: usize, lead: Lead) -> Lead {
+    if i >= seen.len() || i >= pool.len() {
+        return lead;
+    }
+    if seen[i] {
+        return lead;
+    }
+    let mut votes: u64 = 0;
+    for k in 0..gaps.len() {
+        votes = votes +% vote(gaps[k], pool[i]);
+    }
+    let rest: u64 = (gaps.len() as u64) *% ONE -% votes;
+    let balance: u64 = if votes < rest { votes } else { rest };
+    if balance > lead.balance {
+        return Lead { balance: balance, index: Some(i) };
+    }
+    lead
+}
+
+/// The rows as points, or a refusal when one lies outside the declared box.
+fn points(rows: &[Vec<i64>], inputs: &[Bounds]) -> Result<Vec<[i64; 2]>, Failure>
+    uses alloc
+{
+    let mut pool: Vec<[i64; 2]> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i].len() != 2 || inputs.len() != 2 {
+            return Err(outside());
+        }
+        let x: i64 = rows[i][0];
+        let y: i64 = rows[i][1];
+        if !inputs[0].contains(x) || !inputs[1].contains(y) {
+            return Err(outside());
+        }
+        put(&mut pool, [x, y])?;
+    }
+    Ok(pool)
+}
+
+fn outside() -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, "conic pool rows must lie in the two declared input ranges")
+}
+
+/// The first row closest to the center.
+fn central(pool: &[[i64; 2]], center: [i64; 2]) -> usize {
+    let mut best: usize = 0;
+    for i in 0..pool.len() {
+        if best < pool.len() && distance(pool[i], center) < distance(pool[best], center) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The least distance of a point from the four sides of the box.
+fn edge(p: [i64; 2], x: Bounds, y: Bounds) -> i64 {
+    min(min(p[0] -% x.min, x.max -% p[0]), min(p[1] -% y.min, y.max -% p[1]))
+}
+
+// Coverage until the second class appears, or when a sample of
+// the large feasible set happened to agree on the whole pool.
+fn covering(
+    pool: &[[i64; 2]],
+    seen: &[bool],
+    nearest: &[i64],
+    inputs: &[Bounds],
+    first: bool,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut width: i64 = 0;
+    let mut far: i64 = 0;
+    if inputs.len() != 2 {
+        return None;
+    }
+    for i in 0..pool.len() {
+        if i < seen.len() && i < nearest.len() {
+            if !seen[i] {
+                // Reserve room around a trial point for a small unseen
+                // region. The second measurement still spans the box.
+                let side: i64 = 2i64 *% edge(pool[i], inputs[0], inputs[1]) +% 1;
+                let radius: i64 = if first { nearest[i] } else { min(nearest[i], side *% side) };
+                let wins = match best {
+                    Some(_) => radius > width || (radius == width && nearest[i] > far),
+                    None => true,
+                };
+                if wins {
+                    best = Some(i);
+                    width = radius;
+                    far = nearest[i];
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The state of a search between two queries.
+struct Run {
+    space: Space,
+    seen: Vec<bool>,
+    nearest: Vec<i64>,
+    /// The one or two responses so far, in order of appearance.
+    classes: Vec<i64>,
+    indices: Vec<usize>,
+    labels: Vec<Vec<i64>>,
+    remaining: Vec<usize>,
+}
+
+impl Run {
+    /// The class of a response, which may be the second new one.
+    fn class(&mut self, y: i64) -> Result<usize, Failure>
+        uses alloc
+    {
+        for k in 0..self.classes.len() {
+            if self.classes[k] == y {
+                return Ok(k);
+            }
+        }
+        if self.classes.len() >= 2 {
+            return Err(refuse(Error::Domain, "conic requires at most two observed output values"));
+        }
+        put(&mut self.classes, y)?;
+        Ok(if self.classes.len() == 1 { 0 } else { 1 })
+    }
+
+    /// Record a response, and return the number of feasible forms and centers.
+    fn record(&mut self, pool: &[[i64; 2]], index: usize, label: Vec<i64>, slot: usize) -> Result<
+        usize,
+        Failure,
+    >
+        uses alloc
+    {
+        if label.len() != 1 {
+            return Err(refuse(Error::Shape, "conic requires a single output"));
+        }
+        let y: i64 = label[0];
+        let class = self.class(y)?;
+        if index >= pool.len() || index >= self.seen.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut self.indices, index)?;
+        put(&mut self.labels, label)?;
+        self.seen[index] = true;
+        if class == 0 {
+            observe(&mut self.space.strips, &self.space.second, pool[index], 0);
+            put(&mut self.space.first, pool[index])?;
+        } else {
+            observe(&mut self.space.strips, &self.space.first, pool[index], 1);
+            put(&mut self.space.second, pool[index])?;
+        }
+        let count = self.space.count();
+        put(&mut self.remaining, count)?;
+        if count == 0 {
+            return Err(spent(slot));
+        }
+        Ok(count)
+    }
+
+    fn approach(&mut self, pool: &[[i64; 2]], point: [i64; 2]) {
+        for i in 0..self.nearest.len() {
+            if i < pool.len() && i < self.nearest.len() {
+                self.nearest[i] = min(self.nearest[i], distance(point, pool[i]));
+            }
+        }
+    }
+}
+
+fn spent(slot: usize) -> Failure
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("no separating conic after ");
+    text.uint((slot as u64) +% 1);
+    text.text(" probes");
+    described(Error::Domain, text)
+}
+
+pub fn probe<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: &mut T,
+) -> Result<Trace, Failure> {
+    let done = probed(&rows, &inputs, budget, &mut teacher);
+    quiet(done)
+}
+
+fn quiet(r: Result<Trace, Failure>) -> Result<Trace, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match r {
+        Ok(t) => Ok(t),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn probed<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: &mut T,
+) -> Result<Trace, Failure>
+    uses io, alloc
+{
+    domain(&inputs)?;
+    validate(&rows, budget)?;
+    let pool = points(&rows, &inputs)?;
+    let mut run = Run {
+        space: Space::new(&inputs)?,
+        seen: made(pool.len(), false)?,
+        nearest: made(pool.len(), i64::MAX)?,
+        classes: vec_new(),
+        indices: vec_new(),
+        labels: vec_new(),
+        remaining: vec_new(),
+    };
+    let center = midpoint(&inputs);
+    let mut index = central(&pool, center);
+    let mut stop = Stop::Budget;
+    for slot in 0..budget {
+        let label = teacher.measure(index)?;
+        let count = run.record(&pool, index, label, slot)?;
+        // A sampled vote cannot establish agreement. At the cap there
+        // is no need to compute one just to choose an unused next row.
+        if slot + 1 == budget && count > LIMIT {
+            break;
+        }
+        if index < pool.len() {
+            run.approach(&pool, pool[index]);
+        }
+        match choice(&run, &pool, center, count, slot)? {
+            Some(i) => {
+                index = i;
+                continue;
+            }
+            None => {}
+        }
+        if run.classes.len() == 2 && count <= LIMIT {
+            stop = Stop::Agreement;
+            break;
+        }
+        if slot + 1 < budget {
+            match covering(&pool, &run.seen, &run.nearest, &inputs, slot == 0) {
+                Some(i) => {
+                    index = i;
+                }
+                None => {
+                    return Err(plain(Error::Limit));
+                }
+            }
+        }
+    }
+    Ok(finished(run, stop))
+}
+
+/// The row that divides the feasible conics best, once both responses are known.
+fn choice(run: &Run, pool: &[[i64; 2]], center: [i64; 2], count: usize, slot: usize) -> Result<
+    Option<usize>,
+    Failure,
+>
+    uses alloc
+{
+    if run.classes.len() != 2 {
+        return Ok(None);
+    }
+    match radial(&run.space, &pool, &run.nearest, center) {
+        Some(i) => Ok(Some(i)),
+        None => next(&run.space, &pool, &run.seen, count, slot),
+    }
+}
+
+fn finished(run: Run, stop: Stop) -> Trace {
+    let mut last = run;
+    let indices = mem_replace(&mut last.indices, vec_new());
+    let labels = mem_replace(&mut last.labels, vec_new());
+    let remaining = mem_replace(&mut last.remaining, vec_new());
+    let samples = learn_geometry::Trace { indices: indices, labels: labels };
+    Trace { samples: samples, remaining: remaining, stop: stop }
+}
+
+example probe([], [], 2, Always { answer: 5 } => Always { answer: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            99,
+            111,
+            110,
+            105,
+            99,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            115,
+            32,
+            116,
+            119,
+            111,
+            32,
+            105,
+            110,
+            116,
+            101,
+            103,
+            101,
+            114,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+            32,
+            119,
+            105,
+            116,
+            104,
+            32,
+            97,
+            116,
+            32,
+            109,
+            111,
+            115,
+            116,
+            32,
+            50,
+            53,
+            54,
+            32,
+            118,
+            97,
+            108,
+            117,
+            101,
+            115,
+            32,
+            101,
+            97,
+            99,
+            104,
+        ],
+    },
+);
+example probe([], [], 2, Always { answer: 5 } => Always { answer: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);

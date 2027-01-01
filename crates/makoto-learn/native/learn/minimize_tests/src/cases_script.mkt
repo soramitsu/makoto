@@ -1,0 +1,135 @@
+use cases_machine::{field, words};
+use learn_failure::{hushed, plain, put, refuse};
+use ml_text::{Span, inside};
+
+/// The position of a byte, or the length without one.
+fn find(s: &[u8], b: u8) -> usize
+    ensures result <= s.len()
+{
+    for i in 0..s.len() {
+        if s[i] == b {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// A decimal number or a parameter at the start of `s`.
+fn term(s: &[u8], p: &[u128]) -> u128 {
+    if s.len() == 0 {
+        return 0;
+    }
+    if 97 <= s[0] && s[0] <= 122 {
+        let i: usize = (s[0] - 97) as usize;
+        return if i < p.len() { p[i] } else { 0 };
+    }
+    let mut n: u128 = 0;
+    for i in 0..s.len() {
+        if s[i] < 48 || s[i] > 57 {
+            return n;
+        }
+        n = n *% 10 +% ((s[i] - 48) as u128);
+    }
+    n
+}
+
+/// The number after a mark, or `other` without the mark.
+fn after(s: &[u8], mark: u8, p: &[u128], other: u128) -> u128 {
+    let at: usize = find(&s, mark);
+    if at < s.len() { term(&s[at + 1..s.len()], &p) } else { other }
+}
+
+/// The piece of a word with an equals sign at `at`.
+fn piece(s: &[u8], at: usize, p: &[u128]) -> Piece
+    requires at < s.len()
+{
+    let calls: usize = find(&s[0..at], 45);
+    let mut from: u128 = term(&s[0..at], &p);
+    let mut to: u128 = after(&s[0..at], 45, &p, from);
+    if at > 0 && s[0] == 42 {
+        from = 0;
+        to = u128::MAX;
+    }
+    let bare: bool = find(&s[at + 1..s.len()], 37) == s.len() - at - 1;
+    Piece {
+        from: from,
+        to: to,
+        base: term(&s[at + 1..s.len()], &p),
+        factor: if bare { 0 } else { after(&s[at + 1..s.len()], 42, &p, 1) },
+        modulus: after(&s[at + 1..s.len()], 37, &p, 1),
+        fall: after(&s[at + 1..s.len()], 47, &p, 0),
+        fails: at + 1 < s.len() && s[at + 1] == 33,
+    }
+}
+
+fn read(o: &mut Table, w: &[u8], p: &[u128]) -> Result<(), Failure>
+    uses alloc
+{
+    if w.len() == 0 {
+        return Ok(());
+    }
+    if w[0] == 43 {
+        o.offset = term(&w[1..w.len()], &p);
+        return Ok(());
+    }
+    let at: usize = find(&w, 61);
+    if at < w.len() {
+        put(&mut o.pieces, piece(&w, at, &p))?;
+    }
+    Ok(())
+}
+
+pub fn script(s: &[u8], p: &[u128]) -> Result<Script, Failure> {
+    if s.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut t = Table { pieces: vec_new(), offset: 0 };
+    let f = words(&s)?;
+    for i in 0..f.len()
+        invariant inside(f@, s.len())
+    {
+        let w: Span = field(&s, &f, i);
+        read(&mut t, &s[w.start..w.end], &p)?;
+    }
+    Ok(Script { table: Some(t), calls: 0 })
+}
+
+pub fn cost(t: &Table, call: usize) -> Option<u128> {
+    let n: u128 = call as u128;
+    for i in 0..t.pieces.len() {
+        let p: Piece = t.pieces[i];
+        if p.from <= n && n <= p.to {
+            if p.fails {
+                return None;
+            }
+            let part: u128 = if p.modulus == 0 { 0 } else { n *% p.factor % p.modulus };
+            return Some(t.offset +% p.base +% part -% p.fall *% (n - p.from));
+        }
+    }
+    None
+}
+
+fn answer(t: &Table, call: usize) -> Result<u128, Failure>
+    uses alloc
+{
+    match cost(&t, call) {
+        Some(y) => Ok(y),
+        None => Err(refuse(Error::Domain, "bad data")),
+    }
+}
+
+impl Objective for Script {
+    fn measure(&mut self, x: &[u128]) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        let y: Result<u128, Failure> = match self.table {
+            Some(t) => answer(&t, self.calls),
+            None => Err(plain(Error::Domain)),
+        };
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}

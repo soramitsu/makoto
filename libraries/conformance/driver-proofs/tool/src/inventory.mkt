@@ -1,0 +1,122 @@
+// The recorded inputs and results in inventory.json
+use std::bytes::copy;
+use std::bytes::find;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+const LIMIT: usize = 16777216;
+
+/// What a report must say. A recorded driver has its own goals, and
+/// `dependencies` is empty if no digest of the linked goals was recorded.
+pub struct Expected {
+    pub driver: bool,
+    pub total: u64,
+    pub profile: Vec<u8>,
+    pub source_tree: Vec<u8>,
+    pub goals: Vec<u8>,
+    pub dependencies: Vec<u8>,
+}
+
+/// Say why a check failed.
+pub fn refused(why: &[u8]) uses io {
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+}
+
+/// A JSON file in compact form, without repeated names
+pub fn json_file(path: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    let text: Vec<u8> = match std::fs::read(&path, LIMIT) {
+        Ok(v) => v,
+        Err(_) => { refused(b"The inventory can't be read."); return None; }
+    };
+    let doc = std::json_object::checked(&text)?;
+    if doc[0] != 123 { return None; }
+    Some(doc)
+}
+
+// Print the string or number at `pos`, or a dash if it is missing.
+fn column(doc: &[u8], pos: usize) -> Option<()> uses io, alloc {
+    print_str(" ");
+    if pos >= doc.len() { print_str("-"); return Some(()); }
+    if doc[pos] != 34 {
+        let n = unsigned(&doc, pos)?;
+        print_uint(n);
+        return Some(());
+    }
+    let text = string(&doc, pos)?;
+    // Shell reads the columns.
+    if text.len() == 0 || find(&text, b" ", 0) < text.len() || find(&text, b"\n", 0) < text.len() { return None; }
+    print_bytes(&text);
+    Some(())
+}
+
+// Print the members of the object at `pos`: the name, then the strings with
+// these names.
+fn members(doc: &[u8], pos: usize, names: &[Vec<u8>]) -> Option<()> uses io, alloc {
+    if pos >= doc.len() || doc[pos] != 123 { return None; }
+    let mut at = pos + 1;
+    while at < doc.len() && doc[at] == 34 {
+        let member = std::json::member(&doc, at)?;
+        let name = string(&doc, member.key)?;
+        if !std::path::is_normal_relative(&name) || find(&name, b" ", 0) < name.len() { return None; }
+        print_bytes(&name);
+        for i in 0usize..names.len() { column(&doc, field(&doc, member.value, &names[i]))?; }
+        println();
+        at = member.next;
+    }
+    Some(())
+}
+
+/// A line for each library: its name, revision, port, driver patch and the
+/// digests before and after that patch
+pub fn libraries(doc: &[u8]) -> Option<()> uses io, alloc {
+    let names = [copy(b"revision")?, copy(b"port")?, copy(b"patch")?, copy(b"before")?, copy(b"after")?];
+    members(&doc, field(&doc, 0, b"libraries"), &names)
+}
+
+/// A line for each driver: its name, number of goals and profile, the goals, open
+/// goals and load error before the repair, and the digests of the linked goals,
+/// of all goals and of the source tree
+pub fn drivers(doc: &[u8]) -> Option<()> uses io, alloc {
+    let names = [copy(b"total")?, copy(b"profile")?, copy(b"prior_total")?, copy(b"prior_open")?,
+        copy(b"load_error")?, copy(b"dependencies")?, copy(b"expected")?, copy(b"source_tree")?];
+    members(&doc, field(&doc, 0, b"drivers"), &names)
+}
+
+/// The digest of the recorded compiler
+pub fn compiler(doc: &[u8]) -> Option<()> uses io, alloc {
+    let text = string(&doc, field(&doc, 0, b"compiler"))?;
+    print_bytes(&text);
+    println();
+    Some(())
+}
+
+// The digest at `pos`, or an empty one if it is missing
+fn optional(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if pos >= doc.len() { return copy(b""); }
+    let text = string(&doc, pos)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+/// The recorded result of one driver
+pub fn driver(doc: &[u8], name: &[u8]) -> Option<Expected> uses alloc {
+    let drivers = field(&doc, 0, b"drivers");
+    let pos = field(&doc, drivers, &name);
+    if pos >= doc.len() { return None; }
+    let total = unsigned(&doc, field(&doc, pos, b"total"))?;
+    let profile = string(&doc, field(&doc, pos, b"profile"))?;
+    let source_tree = string(&doc, field(&doc, pos, b"source_tree"))?;
+    let goals = string(&doc, field(&doc, pos, b"expected"))?;
+    let dependencies = optional(&doc, field(&doc, pos, b"dependencies"))?;
+    let expected = Expected {
+        driver: true,
+        total: total,
+        profile: profile,
+        source_tree: source_tree,
+        goals: goals,
+        dependencies: dependencies,
+    };
+    Some(expected)
+}

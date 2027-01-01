@@ -156,10 +156,14 @@ import audit.NativeProof.IntervalRead
 import audit.NativeProof.IntervalVerdict
 import audit.NativeProof.FrameFootprint
 import audit.NativeProof.Polynomial
+import audit.NativeProof.CertificateReader
 
 run_cmd
   checkNativeProofAxioms `NativeProof.AssumptionLedger.ghost_exact
   checkNativeProofAxioms `NativeProof.AssumptionLedger.exec_exact
+  checkNativeProofAxioms `NativeProof.AssumptionLedger.drains_exact
+  checkNativeProofAxioms `NativeProof.AssumptionLedger.walk_body
+  checkNativeProofAxioms `NativeProof.AssumptionLedger.walk_proof
   checkNativeProofAxioms `NativeProof.AssumptionLedger.records_checked
   checkNativeProofAxioms `NativeProof.AssumptionLedger.compiler_admission
   checkNativeProofAxioms `NativeProof.SourceAssumptions.admitted_source
@@ -534,7 +538,7 @@ run_cmd
       `NativeProof.Descent.normalize_sound, `NativeProof.Descent.assume_sound,
       `NativeProof.BinderScope.rendered_meaning, `NativeProof.BinderScope.printed_reference, `NativeProof.BinderScope.open_preserves,
       `NativeProof.GuardedSum.unique_value, `NativeProof.GuardedSum.canonical_equation,
-      `NativeProof.GuardedSum.normalized_update, `NativeProof.Measure.calls_wellFounded, `NativeProof.GoalInventory.enumerated, `NativeProof.BinderScope.close_preserves, `NativeProof.BinderScope.chosen_fresh,
+      `NativeProof.GuardedSum.normalized_update, `NativeProof.Measure.calls_wellFounded, `NativeProof.GoalInventory.enumerated, `NativeProof.GoalInventory.numbered_by_site, `NativeProof.GoalInventory.every_item, `NativeProof.BinderScope.close_preserves, `NativeProof.BinderScope.chosen_fresh,
       `NativeProof.QuantifiedContext.opened_sound, `NativeProof.QuantifiedContext.instance_from_universal,
       `NativeProof.PointwiseIds.realize, `NativeProof.PointwiseIds.step_sound, `NativeProof.PointwiseIds.read_sound,
       `NativeProof.PointwiseIds.keep_values, `NativeProof.PointwiseIds.learn_eq,
@@ -542,7 +546,7 @@ run_cmd
       `NativeProof.PointwiseCopy.copy_sound, `NativeProof.PointwiseCopy.guard_copy, `NativeProof.PointwiseCopy.erase_witness,
       `NativeProof.PointwiseCopy.positional, `NativeProof.PointwiseCopy.applied, `NativeProof.PointwiseCopy.application,
       `NativeProof.PointwiseIds.store, `NativeProof.PointwiseIds.expanded, `NativeProof.PointwiseIds.prefix_expression,
-      `NativeProof.PointwiseStore.extends_prefix, `NativeProof.LoopGoal.terminates, `NativeProof.BranchGoal.after_assert, `NativeProof.BranchGoal.taken,
+      `NativeProof.PointwiseStore.extends_prefix, `NativeProof.LoopGoal.terminates, `NativeProof.BranchGoal.retained_exactly, `NativeProof.BranchGoal.after_assert_in, `NativeProof.BranchGoal.after_assert, `NativeProof.BranchGoal.taken,
       `NativeProof.BranchGoal.path_facts, `NativeProof.BranchGoal.path_local,
       `NativeProof.BranchGoal.raises_exactly, `NativeProof.BranchGoal.observations_dominate, `NativeProof.BranchGoal.guard_erases,
       `NativeProof.RecordCall.congruence, `NativeProof.IntervalRead.literal_read, `NativeProof.IntervalArithmetic.verdict, `NativeProof.IntervalArithmetic.observation_sound, `NativeProof.IntervalArithmetic.bounded_read,
@@ -824,6 +828,8 @@ run_cmd
 run_cmd
   checkNativeProofAxioms `NativeProof.StatementPrinter.chosen_fresh
   checkNativeProofAxioms `NativeProof.StatementFrame.run_agrees
+  checkNativeProofAxioms `NativeProof.StatementFrame.printed_names_agree
+  checkNativeProofAxioms `NativeProof.StatementFrame.strict_run
 
 run_cmd
   checkNativeProofAxioms `NativeProof.ContextualClosed.finite_interval
@@ -860,8 +866,12 @@ run_cmd
   checkNativeProofAxioms `NativeProof.EvidenceRoundtrip.extended_rejected
   checkNativeProofAxioms `NativeProof.ContextualClosed.decoded_candidate
   checkNativeProofAxioms `NativeProof.ContextualClosed.decoded_success
+
+run_cmd
   checkNativeProofAxioms `NativeProof.StatementCarriers.carrier_agrees
   checkNativeProofAxioms `NativeProof.StatementCarriers.operator_agrees
+  checkNativeProofAxioms `NativeProof.StatementCarriers.limited_text
+  checkNativeProofAxioms `NativeProof.StatementCarriers.limited_total
   checkNativeProofAxioms `NativeProof.StatementBindings.fresh_total
   checkNativeProofAxioms `NativeProof.StatementBindings.fresh_first
   checkNativeProofAxioms `NativeProof.StatementBindings.choose_first
@@ -955,3 +965,13 @@ run_cmd
   checkNativeProofAxioms `NativeProof.GuardedSplice.subrange_slice
   checkNativeProofAxioms `NativeProof.GuardedSplice.h3
   checkNativeProofAxioms `NativeProof.GuardedSplice.outside
+  checkNativeProofAxioms `NativeProof.WriterText.quoted_bytes
+  checkNativeProofAxioms `NativeProof.WriterNumber.number_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.quoted_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.numbers_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.translation_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.step_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.encode_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.canonical_bytes
+  checkNativeProofAxioms `NativeProof.CertificateReader.decoded
+  checkNativeProofAxioms `NativeProof.CertificateReader.accepted

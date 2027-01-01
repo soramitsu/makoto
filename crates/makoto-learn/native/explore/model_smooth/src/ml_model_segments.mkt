@@ -1,0 +1,61 @@
+use ml_real::clamp;
+
+/// The values of degree `q` from those of degree `q - 1`, at the distance `t` into the segment.
+fn raised(b: [f64; 6], q: usize, t: f64) -> [f64; 6] {
+    let mut out: [f64; 6] = [0.0; 6];
+    let d = q as% f64;
+    for r in 0..6usize {
+        if r <= q {
+            let k = r as% f64;
+            let left = if r > 0 { (t + (d - k)) * b[r - 1] } else { 0.0 };
+            let right = if r < q { ((1.0 - t) + k) * b[r] } else { 0.0 };
+            out[r] = (left + right) / d;
+        }
+    }
+    out
+}
+
+/// The derivatives of the B-splines of a degree from the numbers of the degree below.
+fn differences(b: [f64; 6]) -> [f64; 6] {
+    let mut out: [f64; 6] = [0.0; 6];
+    for r in 0..6usize {
+        out[r] = (if r > 0 { b[r - 1] } else { 0.0 }) - b[r];
+    }
+    out
+}
+
+pub fn active(u: f64, segments: usize, degree: usize) -> Active {
+    let last = if segments > 0 { segments - 1 } else { 0 };
+    let k = u as% usize;
+    let first = if k < last { k } else { last };
+    let t = u - first as% f64;
+    let mut b: [f64; 6] = [0.0; 6];
+    b[0] = 1.0;
+    let mut below = b;
+    let mut lower = b;
+    for q in 1..6usize {
+        if q <= degree {
+            lower = below;
+            below = b;
+            b = raised(b, q, t);
+        }
+    }
+    let slopes = differences(below);
+    let once = differences(lower);
+    let bends = if degree >= 2 { differences(once) } else { [0.0; 6] };
+    Active { first: first, values: b, slopes: slopes, bends: bends }
+}
+
+pub fn position(x: f64, low: f64, high: f64, segments: usize) -> f64 {
+    let n = segments as% f64;
+    clamp((x - low) / (high - low) * n, 0.0, n)
+}
+
+pub fn difference_row(order: usize) -> [f64; 6] {
+    let mut row: [f64; 6] = [0.0; 6];
+    row[0] = 1.0;
+    for _step in 0..order {
+        row = differences(row);
+    }
+    row
+}

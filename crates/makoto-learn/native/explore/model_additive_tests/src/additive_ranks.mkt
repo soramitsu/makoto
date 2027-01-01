@@ -1,0 +1,287 @@
+use additive_data::response;
+use additive_show::show_numbers;
+use ml_draw::{normal, uniform};
+use ml_matrix::{Matrix, from_vec};
+use ml_model_additive::{Additive, Options, defaults, dependences, fit};
+use ml_model_additive_dependence::Dependence;
+use ml_model_family::{Family, Link};
+use ml_model_terms::Part;
+use ml_random::{Rng, seeded};
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+/// The columns of the table: `a`, `b`, a combination of both, a free one, and a category.
+const COLUMNS: usize = 5;
+
+fn whole(g: &mut Rng, most: f64) -> f64 {
+    let u = uniform(&mut g);
+    f64_floor(u * most)
+}
+
+fn put(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The first three columns of a row, for a case.
+fn three(k: usize, p: f64, q: f64, g: &mut Rng) -> [f64; 3] {
+    // Whole numbers, with the second in thousands.
+    if k < 2 || k == 6 || k == 7 {
+        let a = whole(&mut g, 20.0);
+        let c = whole(&mut g, 20.0);
+        let b = 1000.0 * c;
+        return [a, b, a + b];
+    }
+    let a = normal(&mut g);
+    let b = normal(&mut g);
+    // Combinations that are exact but for the rounding of the sum.
+    if k == 2 || k == 3 {
+        return [a, b, p * a + q * b];
+    }
+    // The same with predictors far from 0.
+    if k == 4 {
+        return [1000000.0 + a, b, p * (1000000.0 + a) + q * b];
+    }
+    // A year and a combination of it with the constant. The mean is far beyond the differences.
+    if k == 19 {
+        let year = whole(&mut g, 11.0);
+        let t = 2000.0 + year;
+        return [t, b, 3.0 * t + 7.0];
+    }
+    if k == 20 {
+        let year = whole(&mut g, 11.0);
+        let t = 2000.0 + year;
+        return [t, b, 0.1 * t + 0.3];
+    }
+    // Times in milliseconds within a hundredth of a second.
+    if k == 21 {
+        let part = whole(&mut g, 11.0);
+        let t = 1735000000000.0 + part;
+        return [t, b, 0.1 * t + 0.3];
+    }
+    // A combination with a small part of its own.
+    if k == 5 {
+        let e = normal(&mut g);
+        return [a, b, a + b + 0.00001 * e];
+    }
+    return [a, b, a + b];
+}
+
+fn place(x: &[usize], i: usize) -> usize {
+    if i < x.len() { x[i] } else { 0 }
+}
+
+/// The parts of a case in the order `order` of six.
+fn parts_of(k: usize, order: usize) -> [Part; 3] {
+    let t = [0usize, 1, 2, 0, 2, 1, 1, 0, 2, 1, 2, 0, 2, 0, 1, 2, 1, 0];
+    let (u, v, w) = (place(&t, 3 *% order), place(&t, 3 *% order +% 1), place(&t, 3 *% order +% 2));
+    if k < 8 || (k >= 19 && k <= 21) {
+        return [Part::Line(u), Part::Line(v), Part::Line(w)];
+    }
+    // The part of the third place is one that disturbs nothing.
+    let list = match k {
+        8 => [Part::Curve(0), Part::Curve(0), Part::Line(3)],
+        9 => [Part::Curve(0), Part::Curve(0), Part::Line(3)],
+        10 => [Part::Curve(0), Part::Line(0), Part::Line(3)],
+        11 => [Part::Curve(0), Part::Curve(1), Part::Curve(2)],
+        12 => [Part::Surface(0, 1), Part::Curve(0), Part::Line(3)],
+        13 => [Part::Curve(0), Part::Curve(1), Part::Interaction(0, 1)],
+        14 => [Part::Groups(4), Part::Groups(4), Part::Line(3)],
+        15 => [Part::Groups(4), Part::Line(4), Part::Curve(3)],
+        16 => [Part::Curve(0), Part::Curve(1), Part::Line(3)],
+        17 => [Part::Curve(0), Part::Line(1), Part::Line(3)],
+        22 => [Part::Curve(0), Part::Curve(0), Part::Line(3)],
+        _ => [Part::Curves(0, 4), Part::Curve(0), Part::Groups(4)],
+    };
+    if u > 2 || v > 2 || w > 2 {
+        return list;
+    }
+    return [list[u], list[v], list[w]];
+}
+
+fn family_of(k: usize) -> Family {
+    match k {
+        1 => Family::Binomial,
+        3 => Family::Poisson,
+        7 => Family::Gamma,
+        _ => Family::Gaussian,
+    }
+}
+
+fn largest(x: &[f64]) -> f64 {
+    let mut a = 0.0;
+    for i in 0..x.len() {
+        if !(f64_abs(x[i]) <= a) {
+            a = f64_abs(x[i]);
+        }
+    }
+    a
+}
+
+fn apart(a: &[f64], b: &[f64]) -> f64 {
+    let mut most = 0.0;
+    for i in 0..a.len() {
+        if i < b.len() && !(f64_abs(a[i] - b[i]) <= most) {
+            most = f64_abs(a[i] - b[i]);
+        }
+    }
+    most
+}
+
+/// The numbers of the line `named` for these dependent columns.
+fn told(list: &[Dependence], out: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for d in 0..list.len() {
+        push(&mut out, list[d].block.part as% f64)?;
+        push(&mut out, list[d].block.level as% f64)?;
+        push(&mut out, list[d].column as% f64)?;
+        push(&mut out, if list[d].bare { 1.0 } else { 0.0 })?;
+        let all = powers(&list[d].others);
+        push(&mut out, all)?;
+    }
+    Ok(())
+}
+
+/// The sum of these powers of 2.
+fn powers(others: &[usize]) -> f64 {
+    let mut all = 0.0;
+    for i in 0..others.len() {
+        let mut power = 1.0;
+        for _j in 0..others[i] {
+            power = 2.0 * power;
+        }
+        all = all + power;
+    }
+    all
+}
+
+/// Ask which parts depend on each other. True when there are some. `show` prints a line `named` with the
+/// case, the order, and for each dependent column its part, its category, its place in the part, whether
+/// it has no penalty, and the parts that give it as a sum of powers of 2.
+fn named(
+    k: usize,
+    order: usize,
+    show: bool,
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    given: &[f64],
+    o: &Options,
+) -> Result<bool, Error>
+    uses io, alloc
+{
+    let none: [f64; 0] = [];
+    let list = dependences(&parts, &x, &y, &none, &none, &given, &o)?;
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, k as% f64)?;
+    push(&mut out, order as% f64)?;
+    told(&list, &mut out)?;
+    if show {
+        show_numbers("named", &out)?;
+    }
+    Ok(list.len() > 0)
+}
+
+fn case(k: usize, count: usize, noise: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1000 +% k as u64);
+    let n: usize = 60;
+    let family = family_of(k);
+    let mut o = defaults(family);
+    if k == 7 {
+        o.link = Link::Log;
+    }
+    if k == 9 || k == 22 {
+        o.grid.order = 1;
+    }
+    if k == 16 {
+        o.grid.segments = 4;
+    }
+    let none: [f64; 0] = [];
+    let given = if k == 16 {
+        // A penalty of 0 for every curve.
+        filled(2, 0.0)?
+    } else {
+        if k == 17 {
+            filled(1, 0.0)?
+        } else {
+            // Penalties that keep the two halves of a curve apart, but are lost beside the data.
+            if k == 22 { filled(2, 1e-14)? } else { filled(0, 0.0)? }
+        }
+    };
+    let mut sums = [0.0; 9];
+    sums[0] = k as% f64;
+    for run in 0..count {
+        let p = normal(&mut g);
+        let q = normal(&mut g);
+        let mut table: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        for i in 0..n {
+            let t = three(k, p, q, &mut g);
+            // The curve without a penalty has only 12 different predictors for its 23 B-splines.
+            let first = if k == 17 { (i % 12) as% f64 } else { t[0] };
+            let d = normal(&mut g);
+            push(&mut table, first)?;
+            push(&mut table, t[1])?;
+            push(&mut table, t[2])?;
+            push(&mut table, d)?;
+            push(&mut table, (i % 3) as% f64)?;
+            let m = match family {
+                Family::Binomial => 0.5,
+                _ => 2.0,
+            };
+            let v = response(family, m, noise, &mut g);
+            push(&mut y, v)?;
+        }
+        let x = from_vec(table, n, COLUMNS)?;
+        let mut before = filled(0, 0.0)?;
+        for order in 0..6usize {
+            let parts = parts_of(k, order);
+            let made = fit(&parts, &x, &y, &none, &none, &given, &o);
+            sums[1] = sums[1] + 1.0;
+            match made {
+                Ok(f) => {
+                    sums[2] = sums[2] + 1.0;
+                    let v = largest(&f.coefficients);
+                    if !(v <= sums[5]) {
+                        sums[5] = if v == v { v } else { INFINITY };
+                    }
+                    if before.len() == f.fitted.len() {
+                        let d = apart(&before, &f.fitted);
+                        if !(d <= sums[6]) {
+                            sums[6] = if d == d { d } else { INFINITY };
+                        }
+                    }
+                    before = ml_vec::copied(&f.fitted)?;
+                    // A design that is fitted has no dependences.
+                    let list = dependences(&parts, &x, &y, &none, &none, &given, &o)?;
+                    sums[8] = sums[8] + list.len() as% f64;
+                }
+                Err(e) => match e {
+                    Error::Domain => {
+                        sums[3] = sums[3] + 1.0;
+                        if named(k, order, run < 2, &parts, &x, &y, &given, &o)? {
+                            sums[7] = sums[7] + 1.0;
+                        }
+                    }
+                    _ => {
+                        sums[4] = sums[4] + 1.0;
+                    }
+                },
+            }
+        }
+    }
+    show_numbers("rank", &sums)
+}
+
+pub fn ranks(count: usize, noise: f64) -> Result<(), Error> {
+    for k in 0..CASES {
+        case(k, count, noise)?;
+    }
+    Ok(())
+}

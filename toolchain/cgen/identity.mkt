@@ -1,0 +1,51 @@
+// Print the executable identity of every function of a program, for check.sh:
+//   INDEX FUNCTIONS DIGEST KIND
+// or `INDEX none` when the graph is outside what the recognizers read. KIND is
+// the number of the SHA-256 routine that the normalized graph is, or 0.
+use std::file_args::path_argument;
+
+fn digest(img: &mut image::Image, s: &wire::Layout, id: u64, count: &mut u64) -> Option<[u8;64]> uses alloc {
+    let g = cg_identity::graph(&mut img,id)?;
+    count = g.fns.len() as u64;
+    let to = image::block(&mut img,core_ids::PROGRAM_SIZE)? as u64;
+    let fns = image::list(&mut img,&g.fns)?;
+    image::set(&mut img,to,core_ids::PROGRAM_FNS,fns);
+    let ty = wire::named(&s,b"Program")?;
+    let text = image::encode(&s,ty,&img,to)?;
+    image::core_digest(&text)
+}
+
+fn run() -> Option<u8> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&input)?;
+    let n = image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS));
+    for i in 0usize..n {
+        let id = i as u64;
+        print_uint(id);
+        let mut count = 0u64;
+        match digest(&mut p,&s,id,&mut count) {
+            Some(hex) => {
+                print_str(" ");
+                print_uint(count);
+                print_str(" ");
+                print_bytes(&hex);
+                print_str(" ");
+                let kind = cg_sha::kind(&mut p,&s,id);
+                print_uint(kind);
+            },
+            None => { print_str(" none"); },
+        }
+        println();
+    }
+    Some(0)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(status) => status,
+        None => { eprint_bytes(b"identity: cannot read the program\n"); 2 },
+    }
+}

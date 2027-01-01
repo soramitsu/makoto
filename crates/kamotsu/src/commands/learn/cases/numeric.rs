@@ -1,7 +1,5 @@
-use super::super::numeric::{mark_columns, parameters};
 use super::*;
 use crate::native::WorkDir;
-use makoto_learn::{Linear, Model, Tree};
 use serde_json::json;
 
 #[test]
@@ -141,62 +139,4 @@ fn unique_empty_and_nonempty_results_allow_endpoint_only_code() {
     assert_eq!(report["attempts"][0]["accepted"], true);
     assert!(report["validation"]["inputs_digest"].is_string());
     assert_eq!(report["validation"]["exact"], 256);
-}
-
-#[test]
-fn feature_use_includes_hidden_units_and_tree_children() {
-    let active = |model: &Model| {
-        let mut used = [false; 3];
-        mark_columns(model, &mut used);
-        used
-    };
-    let linear = |weights| Linear { weights, bias: 0 };
-    let deep = Model::Deep {
-        layers: vec![vec![linear(vec![2, 0, 0])], vec![linear(vec![0, 0, 0, 3])]],
-        readout: linear(vec![0, 0, 1, 0, 1]),
-        divisor: 2,
-    };
-    assert_eq!(active(&deep), [true, false, true]);
-    assert_eq!(
-        parameters(&deep)["layers"][1][0]["weights"],
-        json!([0, 0, 0, 3])
-    );
-    let relu = Model::Relu {
-        linear: linear(vec![1, 0, 0]),
-        hidden: vec![(linear(vec![0, -1, 0]), 2)],
-        divisor: 1,
-    };
-    assert_eq!(active(&relu), [true, true, false]);
-    let split = Tree::Split {
-        feature: 1,
-        threshold: 0,
-        left: Box::new(Tree::Leaf(1)),
-        right: Box::new(Tree::Split {
-            feature: 2,
-            threshold: 5,
-            left: Box::new(Tree::Leaf(2)),
-            right: Box::new(Tree::Leaf(3)),
-        }),
-    };
-    let tree = Model::Tree(split.clone());
-    assert_eq!(active(&tree), [false, true, true]);
-    assert_eq!(parameters(&tree)["tree"]["right"]["right"], 3);
-    let boosted = Model::Boosted {
-        bias: -4,
-        trees: vec![
-            Tree::Split {
-                feature: 0,
-                threshold: 3,
-                left: Box::new(Tree::Leaf(0)),
-                right: Box::new(Tree::Leaf(-2)),
-            },
-            split,
-        ],
-    };
-    assert_eq!(active(&boosted), [true; 3]);
-    assert_eq!(parameters(&boosted)["bias"], -4);
-    assert_eq!(parameters(&boosted)["trees"][0]["right"], -2);
-    assert_eq!(parameters(&boosted)["trees"][1], parameters(&tree)["tree"]);
-    assert_eq!(active(&Model::Constant(7)), [false; 3]);
-    assert_eq!(parameters(&Model::Constant(7)), json!({"value": 7}));
 }

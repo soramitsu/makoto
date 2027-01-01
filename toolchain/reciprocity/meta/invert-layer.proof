@@ -1,0 +1,94 @@
+; Give a single grammar layer separate parameters for its children
+; and its result. Atoms have no children. At R = X the six clauses
+; reduce to the original PsRules, including variable-length spines.
+(def IxSub (-> PsTree PsTree Prop)
+  (fn R PsTree Q PsTree
+    (Pi d BiI L PaCtx m BiI i BiI j BiI x KT (-> (R d L m i j x) (Q d L m i j x)))))
+(thm IxArgsMap
+  (Pi s ByteStream z BiI R PsTree Q PsTree d BiI L PaCtx n BiI i BiI x KT j BiI y KT
+    (-> (IxSub R Q) (PsArgs s z R d L n i x j y) (PsArgs s z Q d L n i x j y)))
+  (fn s ByteStream z BiI R PsTree Q PsTree d BiI L PaCtx n BiI i BiI x KT j BiI y KT
+      sub (IxSub R Q) args (PsArgs s z R d L n i x j y)
+      P PsSpine stop (Pi c BiI k BiI h KT e BiI
+        (-> (BlAccept s z k BlClose e) (BiNe c BiZ) (P c k h e h)))
+      more (Pi c BiI k BiI h KT u BiI v BiI a KT e BiI b KT
+        (-> (BlReject s z k BlClose u) (BiLt c BpCap) (Q (BiS d) L BiZ u v a)
+            (P (BiS c) v (KApp h a) e b) (P c k h e b)))
+    (args P stop
+      (fn c BiI k BiI h KT u BiI v BiI a KT e BiI b KT
+          miss (BlReject s z k BlClose u) lt (BiLt c BpCap) child (R (BiS d) L BiZ u v a)
+        (more c k h u v a e b miss lt (sub (BiS d) L BiZ u v a child)))))
+)
+(def IxKey (-> ByteStream BiI PsKeywords PsTree PsTree Prop)
+  (fn s ByteStream z BiI K PsKeywords R PsTree X PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI x KT
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v)
+        (BiLt v z) (BiNe (s v) BlOpen) (BlWord s z v a b) (BnSlice s a b n) (K n tag)
+        (R (BiS d) L tag b w x) (BlAccept s z w BlClose j) (X d L BiZ i j x)))))
+(def IxApply (-> ByteStream BiI PsKeywords PsTree PsTree Prop)
+  (fn s ByteStream z BiI K PsKeywords R PsTree X PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI x KT y KT
+      (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v) (BiLt v z)
+        (PsHead s z K v f) (R (BiS d) L BiZ f w x) (PsArgs s z R d L BiZ w x j y)
+        (X d L BiZ i j y)))))
+(def IxFinal (-> ByteStream BiI PsTree PsTree Prop)
+  (fn s ByteStream z BiI R PsTree X PsTree
+    (Pi d BiI L PaCtx i BiI k BiI u BiI j BiI x KT
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u x)
+        (BlSkip s z u j) (BpHit s z j BlClose) (X d L BpTail i j x)))))
+(def IxMore (-> ByteStream BiI PsTree PsTree Prop)
+  (fn s ByteStream z BiI R PsTree X PsTree
+    (Pi d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI x KT y KT
+      (-> (PsEntry s z d i k) (R (BiS d) L BiZ k u x) (BlSkip s z u v)
+        (PsContinue s z m v) (R (BiS d) (PaPush L BnNil) BpTail v j y)
+        (X d L m i j (KPi x y))))))
+(def IxNamed (-> ByteStream BiI PsTree PsTree Prop)
+  (fn s ByteStream z BiI R PsTree X PsTree
+    (Pi d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+        F PaCtor x KT y KT
+      (-> (PsEntry s z d i k) (BpBind m) (BlWord s z k a b) (BnSlice s a b n)
+        (R (BiS d) L BiZ b u x) (BlSkip s z u v) (BiLt v z) (BpNext s z m v next)
+        (R (BiS d) (PaPush L n) next v j y) (PaKind m F) (X d L m i j (F x y))))))
+(def IxCases (-> ByteStream BiI PsKeywords PaLeaf PsTree PsTree Prop)
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf R PsTree X PsTree
+    (Pi p Prop (-> (-> (PsAtom s z A X) (IxKey s z K R X) (IxApply s z K R X)
+      (IxFinal s z R X) (IxMore s z R X) (IxNamed s z R X) p) p))))
+(thm IxPull
+  (Pi s ByteStream z BiI K PsKeywords A PaLeaf R PsTree Q PsTree X PsTree
+    (-> (IxSub R Q) (IxCases s z K A Q X) (IxCases s z K A R X)))
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf R PsTree Q PsTree X PsTree
+      sub (IxSub R Q) cases (IxCases s z K A Q X) p Prop
+      give (-> (PsAtom s z A X) (IxKey s z K R X) (IxApply s z K R X)
+        (IxFinal s z R X) (IxMore s z R X) (IxNamed s z R X) p)
+    (cases p
+      (fn atom (PsAtom s z A X) key (IxKey s z K Q X) app (IxApply s z K Q X)
+          last (IxFinal s z Q X) more (IxMore s z Q X) named (IxNamed s z Q X)
+        (give atom
+          (fn d BiI L PaCtx i BiI k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI j BiI x KT
+              start (PsEntry s z d i k) open (BlAccept s z k BlOpen u) skip (BlSkip s z u v)
+              lt (BiLt v z) bare (BiNe (s v) BlOpen) word (BlWord s z v a b)
+              text (BnSlice s a b n) hit (K n tag) body (R (BiS d) L tag b w x)
+            (key d L i k u v a b n tag w j x start open skip lt bare word text hit
+              (sub (BiS d) L tag b w x body)))
+          (fn d BiI L PaCtx i BiI k BiI u BiI v BiI f BiI w BiI j BiI x KT y KT
+              start (PsEntry s z d i k) open (BlAccept s z k BlOpen u) skip (BlSkip s z u v)
+              lt (BiLt v z) first (PsHead s z K v f) child (R (BiS d) L BiZ f w x)
+              args (PsArgs s z R d L BiZ w x j y)
+            (app d L i k u v f w j x y start open skip lt first
+              (sub (BiS d) L BiZ f w x child) (IxArgsMap s z R Q d L BiZ w x j y sub args)))
+          (fn d BiI L PaCtx i BiI k BiI u BiI j BiI x KT
+              start (PsEntry s z d i k) child (R (BiS d) L BiZ k u x)
+            (last d L i k u j x start (sub (BiS d) L BiZ k u x child)))
+          (fn d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI x KT y KT
+              start (PsEntry s z d i k) child (R (BiS d) L BiZ k u x) skip (BlSkip s z u v)
+              again (PsContinue s z m v) body (R (BiS d) (PaPush L BnNil) BpTail v j y)
+            (more d L m i k u v j x y start (sub (BiS d) L BiZ k u x child) skip again
+              (sub (BiS d) (PaPush L BnNil) BpTail v j y body)))
+          (fn d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+              F PaCtor x KT y KT start (PsEntry s z d i k) bind (BpBind m)
+              word (BlWord s z k a b) text (BnSlice s a b n) child (R (BiS d) L BiZ b u x)
+              skip (BlSkip s z u v) lt (BiLt v z) mode (BpNext s z m v next)
+              body (R (BiS d) (PaPush L n) next v j y)
+            (named d L m i k a b n u v next j F x y start bind word text
+              (sub (BiS d) L BiZ b u x child) skip lt mode
+              (sub (BiS d) (PaPush L n) next v j y body))))))))

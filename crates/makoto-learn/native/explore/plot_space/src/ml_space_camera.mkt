@@ -1,0 +1,86 @@
+use ml_geometry::{point, turn};
+use ml_real::{fmod, is_finite, round};
+
+pub fn solid(x: f64, y: f64, z: f64) -> Solid {
+    Solid { x: x, y: y, z: z }
+}
+
+pub fn dot(a: Solid, b: Solid) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn cross(a: Solid, b: Solid) -> Solid {
+    solid(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+pub fn minus(a: Solid, b: Solid) -> Solid {
+    solid(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+pub fn unit(a: Solid) -> Solid {
+    let long = f64_sqrt(dot(a, a));
+    if long > 0.0 { solid(a.x / long, a.y / long, a.z / long) } else { solid(0.0, 0.0, 0.0) }
+}
+
+pub fn camera() -> Camera {
+    Camera { azimuth: -60.0, elevation: 30.0, distance: None }
+}
+
+/// An angle from 0 to 360 degrees.
+fn reduced(degrees: f64) -> f64 {
+    let part = fmod(degrees, 360.0);
+    let near = round((if part < 0.0 { part + 360.0 } else { part }) * 1e9) / 1e9;
+    if near >= 360.0 { 0.0 } else { near }
+}
+
+pub fn view(c: Camera) -> Result<View, Error> {
+    if !is_finite(c.azimuth) || !(f64_abs(c.elevation) <= 90.0) {
+        return Err(Error::Domain);
+    }
+    let far = match c.distance {
+        Some(d) => d,
+        None => 0.0,
+    };
+    let near = match c.distance {
+        Some(d) => !(d >= NEAREST) || !is_finite(d),
+        None => false,
+    };
+    if near {
+        return Err(Error::Domain);
+    }
+    let a = turn(reduced(c.azimuth));
+    let e = turn(c.elevation);
+    Ok(
+        View {
+            right: solid(0.0 - a.sin, a.cos, 0.0),
+            up: solid(0.0 - e.sin * a.cos, 0.0 - e.sin * a.sin, e.cos),
+            toward: solid(e.cos * a.cos, e.cos * a.sin, e.sin),
+            far: far,
+            scale: 1.0,
+            at: point(0.0, 0.0),
+        },
+    )
+}
+
+pub fn moved(v: &View, scale: f64, at: Point) -> View {
+    View { right: v.right, up: v.up, toward: v.toward, far: v.far, scale: scale, at: at }
+}
+
+pub fn nearness(v: &View, p: Solid) -> f64 {
+    dot(v.toward, p)
+}
+
+pub fn seen(v: &View, p: Solid) -> Place {
+    let z = nearness(&v, p);
+    let k = if v.far > 0.0 { v.scale * (v.far / (v.far - z)) } else { v.scale };
+    Place { x: v.at.x + k * dot(v.right, p), y: v.at.y + k * dot(v.up, p), z: k * z }
+}
+
+pub fn faces(v: &View, at: Solid, out: Solid) -> bool {
+    if v.far > 0.0 {
+        let eye = solid(v.far * v.toward.x, v.far * v.toward.y, v.far * v.toward.z);
+        dot(minus(eye, at), out) > 0.0
+    } else {
+        dot(v.toward, out) > 0.0
+    }
+}

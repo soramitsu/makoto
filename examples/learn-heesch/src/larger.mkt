@@ -1,0 +1,373 @@
+// Look for shapes of nine to twelve cells with at least three checked
+// coronas and no tiling. Three orders get the same pool, the same number of
+// probes and the same limits. The shuffled order is the control.
+const GOAL: usize = 3;
+const FIRST: usize = 9;
+const LAST: usize = 12;
+// Nine-cell shapes drawn from the complete list, and parents afterwards.
+const SAMPLE: usize = 2400;
+const PARENTS: usize = 40;
+const PROBES: usize = 240;
+// Steps for one corona, two coronas, and each depth from three.
+const SHALLOW: usize = 200;
+const MIDDLE: usize = 600;
+const DEEP: usize = 2000;
+// Copies per period and steps per lattice, while screening and at the end.
+const SMALL_PERIOD: usize = 4;
+const PERIOD: usize = 8;
+const LATTICE: usize = 500;
+// Shapes studied further, and the steps per depth each search then gets.
+const STUDIED: usize = 8;
+const STUDY: usize = 20000;
+
+// Bounds for one run: probes per order, parents kept per size, steps for
+// one corona, two coronas and each later depth, copies per period while
+// screening and at the end, and the shapes studied with their step limit.
+pub struct Plan {
+    pub sample: usize,
+    pub parents: usize,
+    pub probes: usize,
+    pub shallow: usize,
+    pub middle: usize,
+    pub deep: usize,
+    pub small: usize,
+    pub period: usize,
+    pub studied: usize,
+    pub study: usize,
+}
+
+fn first_plan() -> Plan {
+    Plan { sample: SAMPLE, parents: PARENTS, probes: PROBES, shallow: SHALLOW, middle: MIDDLE,
+           deep: DEEP, small: SMALL_PERIOD, period: PERIOD, studied: STUDIED, study: STUDY }
+}
+
+pub struct Screen {
+    // Checked coronas, and the outcome and steps at the next depth.
+    pub depth: usize,
+    pub outcome: usize,
+    pub steps: usize,
+    pub loose: bool,
+    // Copies per period of a checked tiling, or zero.
+    pub copies: usize,
+}
+
+// The checker must accept the patch at its depth and refuse it at the next
+// depth, without its last tile, and with that tile replaced by the centre.
+pub fn witness(shape: u128, n: usize, cells: &[usize], depth: usize) -> bool uses alloc {
+    let size = cells.len();
+    if size < 4*n || !check::patch(shape, n, &cells, depth) { return false; }
+    if check::patch(shape, n, &cells, depth+1) { return false; }
+    if check::patch(shape, n, &cells[0..size-2*n], depth) { return false; }
+    let mut twice: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut twice, size);
+    for i in 0usize..size {
+        vec_push(&mut twice, if i < size-2*n { cells[i] } else { cells[i-(size-2*n)] });
+    }
+    !check::patch(shape, n, &twice, depth)
+}
+
+// Lattices tried, lattices cut at the limit, copies found.
+pub fn periods(shape: u128, n: usize, low: usize, high: usize, out: &mut [usize]) uses alloc {
+    let mut t = lattice::new(LATTICE);
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    for copies in low..high+1 {
+        if copies*n >= 128 { break; }
+        let hit = lattice::find(&mut t, shape, n, copies);
+        out[0] += t.tried;
+        out[1] += t.cut;
+        if hit {
+            let cells = lattice::placed(&t, shape, n);
+            assert check::periodic(shape, n, &cells, t.a, t.b, t.d);
+            out[2] = copies;
+            return;
+        }
+    }
+}
+
+pub fn screen(shape: u128, n: usize, steps: usize) -> Screen uses alloc {
+    let mut p = first_plan();
+    p.deep = steps;
+    probe(shape, n, &p)
+}
+
+pub fn probe(shape: u128, n: usize, p: &Plan) -> Screen uses alloc {
+    let mut r = Screen { depth: 0, outcome: corona::REACHED, steps: 0, loose: false, copies: 0 };
+    let mut s = layers::new(shape, n);
+    for target in 1usize..survey::CAP+1 {
+        let limit = if target == 1 { p.shallow } else if target == 2 { p.middle } else { p.deep };
+        r.outcome = layers::run(&mut s, target, limit);
+        r.steps = s.steps;
+        r.loose = s.loose;
+        if r.outcome != corona::REACHED { break; }
+        r.depth = target;
+        if target >= GOAL {
+            let cells = survey::placed(&s.patch[0..s.kept]);
+            assert witness(shape, n, &cells, target);
+            // Most shapes that get this far tile. Settle that first.
+            if target == GOAL {
+                let mut found = [0usize; 3];
+                periods(shape, n, 1, p.small, &mut found);
+                r.copies = found[2];
+                if r.copies != 0 { return r; }
+            }
+        }
+    }
+    r
+}
+
+pub fn comma(x: usize) uses io { print_str(","); print_uint(x as u64); }
+
+fn name(outcome: usize) uses io {
+    if outcome == corona::EXHAUSTED { print_str(",exhausted"); }
+    else if outcome == corona::REACHED { print_str(",reached"); }
+    else { print_str(",limit"); }
+}
+
+pub fn draw(shape: u128, n: usize) uses io {
+    for j in 0usize..n {
+        if j > 0 { print_str(" "); }
+        print_uint((hex::cell(shape, j) & 15) as u64);
+        print_str(":");
+        print_uint((hex::cell(shape, j) >> 4) as u64);
+    }
+}
+
+// Probe one pool with the three orders. Shapes at the goal without a tiling
+// join the finds as key words, cells, depth and outcome.
+fn level(keys: &[u64], n: usize, p: &Plan, rng: &mut [u64], memo: &mut Vec<usize>,
+         finds: &mut Vec<u64>) uses io, alloc {
+    let count = keys.len()/2;
+    let mut flat: Vec<usize> = vec_new();
+    let mut copies: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut memo, count) && vec_try_reserve(&mut copies, count);
+    for i in 0usize..count {
+        rank::features(point::get(&keys, i), n, &mut flat);
+        vec_push(&mut memo, usize::MAX);
+        vec_push(&mut copies, 0usize);
+    }
+    let probes = if count < p.probes { count } else { p.probes };
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, flat.len()) && vec_try_reserve(&mut costs, probes);
+    for i in 0usize..flat.len() { vec_push(&mut rows, flat[i] as u128); }
+    let order = rank::shuffle(count, &mut rng);
+    let compact = rank::sorted(&rows, &order, 1);
+    let mut state = pool::new(&rows, rank::WIDTH);
+    for policy in 0usize..3 {
+        let mut best = 0usize;
+        let mut high = 0u128;
+        let mut tilers = 0usize;
+        let mut two = 0usize;
+        let mut three = 0usize;
+        let mut first = 0usize;
+        let mut top = 0usize;
+        let mut sum = 0usize;
+        for i in 0usize..probes {
+            let mut x = if policy == 1 { compact[i] } else { order[i] };
+            if policy == 0 {
+                match pool::next(&mut state, &rows, &costs, best, high) {
+                    None => { assert false; },
+                    Some(choice) => { x = choice; }
+                }
+            }
+            if memo[x] == usize::MAX {
+                let r = probe(point::get(&keys, x), n, &p);
+                memo[x] = if r.copies != 0 { 0 } else { r.depth };
+                copies[x] = r.copies;
+                if r.copies == 0 && r.depth >= GOAL {
+                    assert vec_try_reserve(&mut finds, 5);
+                    vec_push(&mut finds, keys[2*x]);
+                    vec_push(&mut finds, keys[2*x+1]);
+                    vec_push(&mut finds, n as u64);
+                    vec_push(&mut finds, r.depth as u64);
+                    vec_push(&mut finds, r.outcome as u64);
+                }
+            }
+            let depth = memo[x];
+            if copies[x] != 0 { tilers += 1; }
+            if depth >= 2 { two += 1; }
+            if depth >= GOAL { three += 1; if first == 0 { first = i+1; } }
+            if depth > top { top = depth; }
+            sum += depth;
+            if policy == 0 {
+                let cost = (survey::CAP - depth) as u128;
+                vec_push(&mut costs, cost);
+                if cost < costs[best] { best = i; }
+                if cost > high { high = cost; }
+            }
+        }
+        if policy == 0 { print_str("learn"); }
+        else if policy == 1 { print_str("compact"); }
+        else { print_str("shuffled"); }
+        comma(n); comma(count); comma(probes); comma(tilers); comma(two); comma(three);
+        comma(first); comma(top); comma(if probes == 0 { 0 } else { 100*sum/probes });
+        println();
+    }
+}
+
+// The deepest probed shapes without a tiling, then the most compact.
+fn choose(keys: &[u64], n: usize, memo: &[usize], p: &Plan) -> Vec<u64> uses alloc {
+    let count = memo.len();
+    let mut flat: Vec<usize> = vec_new();
+    let mut taken: Vec<usize> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut taken, count) && vec_try_reserve(&mut out, 2*p.parents);
+    for i in 0usize..count {
+        rank::features(point::get(&keys, i), n, &mut flat);
+        vec_push(&mut taken, if memo[i] == usize::MAX { 1usize } else { 0usize });
+    }
+    for k in 0usize..p.parents {
+        let mut pick = count;
+        for i in 0usize..count {
+            if taken[i] != 0 { continue; }
+            if pick == count || memo[i] > memo[pick] || (memo[i] == memo[pick] &&
+               flat[i*rank::WIDTH+1] < flat[pick*rank::WIDTH+1]) { pick = i; }
+        }
+        if pick == count { break; }
+        taken[pick] = 1;
+        vec_push(&mut out, keys[2*pick]);
+        vec_push(&mut out, keys[2*pick+1]);
+    }
+    out
+}
+
+// Study the deepest finds with both corona searches and larger periods.
+fn follow(finds: &[u64], p: &Plan) uses io, alloc {
+    let count = finds.len()/5;
+    let mut taken: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut taken, count);
+    for i in 0usize..count { vec_push(&mut taken, 0usize); }
+    print_str("study,cells,checked_coronas,next_depth,steps,loose_cover,plain_next_depth,plain_steps,");
+    print_str("lattices,lattices_cut,tiling_copies,verdict,shape\n");
+    let mut open = 0usize;
+    let mut seven = 0usize;
+    for k in 0usize..p.studied {
+        let mut pick = count;
+        for i in 0usize..count {
+            if taken[i] == 0 && (pick == count || finds[5*i+3] > finds[5*pick+3]) { pick = i; }
+        }
+        if pick == count { break; }
+        taken[pick] = 1;
+        let n = finds[5*pick+2] as usize;
+        let shape = (finds[5*pick] as u128) | ((finds[5*pick+1] as u128) << 64);
+        let mut found = [0usize; 3];
+        periods(shape, n, 1, p.period, &mut found);
+        print_uint((k+1) as u64); comma(n);
+        if found[2] != 0 {
+            print_str(",,,,,,"); comma(found[0]); comma(found[1]); comma(found[2]);
+            print_str(",tiles,"); draw(shape, n); println();
+            continue;
+        }
+        // The period search is done, so ask only for the corona searches.
+        let f = resolve::study(shape, n, p.study, p.study, LATTICE, 0);
+        comma(f.coronas); name(f.outcome); comma(f.steps);
+        if f.loose { print_str(",yes"); } else { print_str(",no"); }
+        name(f.plain); comma(f.plain_steps); comma(found[0]); comma(found[1]); comma(0);
+        if f.refuted { print_str(",exact_no_tiling,"); }
+        else if f.kind == resolve::EXACT { print_str(",exact_tiling_open,"); }
+        else {
+            open += 1;
+            if f.coronas >= survey::CAP { seven += 1; }
+            print_str(",open,");
+        }
+        draw(shape, n); println();
+    }
+    print_str("finds"); comma(count); print_str(",open_after_study"); comma(open);
+    print_str(",seven_or_more"); comma(seven); println();
+}
+
+pub fn limits(p: &Plan) uses io {
+    print_str("limits,sample"); comma(p.sample); print_str(",parents"); comma(p.parents);
+    print_str(",probes"); comma(p.probes); print_str(",steps"); comma(p.shallow); comma(p.middle); comma(p.deep);
+    print_str(",periods"); comma(p.small); comma(p.period); print_str(",lattice_steps"); comma(LATTICE);
+    print_str(",study_steps"); comma(p.study); println();
+}
+
+// The complete list of free shapes with this many cells.
+pub fn complete(cells: usize) -> Vec<u64> uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, 0u64);
+    vec_push(&mut list, 0u64);
+    for i in 1usize..cells { let next = hex::grow(&list, i); list = next; }
+    list
+}
+
+// Grow the parents through the given sizes, probe each pool, and study the
+// finds. The parents of one size come from the probes of the last.
+pub fn search(start: &[u64], low: usize, high: usize, p: &Plan, rng: &mut [u64])
+        uses io, alloc {
+    let mut parents: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut parents, start.len());
+    for i in 0usize..start.len() { vec_push(&mut parents, start[i]); }
+    let mut finds: Vec<u64> = vec_new();
+    print_str("order,cells,pool,probes,tilers,two_or_more,three_or_more,first_three,best,mean_coronas_x100\n");
+    for n in low..high+1 {
+        let all = hex::grow(&parents, n-1);
+        let draws = rank::shuffle(all.len()/2, &mut rng);
+        let mut keys: Vec<u64> = vec_new();
+        for i in 0usize..draws.len() {
+            if i == p.sample { break; }
+            let x = draws[i];
+            let shape = point::get(&all, x);
+            if !hex::hole_free(shape, n) || survey::tiling(shape, n, 1, 2) != 0 { continue; }
+            assert vec_try_reserve(&mut keys, 2);
+            vec_push(&mut keys, all[2*x]);
+            vec_push(&mut keys, all[2*x+1]);
+        }
+        let mut memo: Vec<usize> = vec_new();
+        level(&keys, n, &p, &mut rng, &mut memo, &mut finds);
+        let next = choose(&keys, n, &memo, &p);
+        parents = next;
+        if parents.len() == 0 { break; }
+    }
+    print_str("find,cells,checked_coronas,next_depth,shape\n");
+    for i in 0usize..finds.len()/5 {
+        let n = finds[5*i+2] as usize;
+        let shape = (finds[5*i] as u128) | ((finds[5*i+1] as u128) << 64);
+        print_uint((i+1) as u64); comma(n); comma(finds[5*i+3] as usize);
+        name(finds[5*i+4] as usize); print_str(","); draw(shape, n); println();
+    }
+    follow(&finds, &p);
+}
+
+pub fn report() uses io, alloc {
+    let p = first_plan();
+    limits(&p);
+    let parents = complete(FIRST-1);
+    let mut rng = [20270101u64];
+    search(&parents, FIRST, LAST, &p, &mut rng);
+}
+
+#[test]
+fn screen_separates_tilers_from_dead_ends() uses alloc {
+    // Positive: a three-cell bar passes the goal and has a checked tiling.
+    let bar = screen(0x020100, 3, 2000);
+    assert bar.depth == GOAL && bar.copies == 1;
+    // Negative: the fifth survivor stops at two coronas, without a tiling.
+    let dead = screen(resolve::key(4), 8, 2000);
+    assert dead.depth == 2 && dead.outcome == corona::EXHAUSTED;
+    assert !dead.loose && dead.copies == 0;
+    // The third survivor needs far more steps, so it must stay undecided.
+    let short = screen(resolve::key(2), 8, 100);
+    assert short.depth == 2 && short.outcome == corona::LIMIT;
+    let mut found = [0usize; 3];
+    periods(resolve::key(4), 8, 1, 4, &mut found);
+    assert found[0] == 15+31+60+63 && found[1] == 0 && found[2] == 0;
+}
+
+#[test]
+fn witness_needs_a_sound_patch() uses alloc {
+    let mut s = layers::new(0x020100, 3);
+    assert layers::run(&mut s, 3, 20000) == corona::REACHED;
+    let mut cells = survey::placed(&s.patch[0..s.kept]);
+    let size = cells.len();
+    assert witness(0x020100, 3, &cells, 3);
+    assert !witness(0x020100, 3, &cells, 2) && !witness(0x100100, 3, &cells, 3);
+    assert !witness(0x020100, 3, &cells[0..size-6], 3);
+    // Shift one whole tile by a cell.
+    for i in 0usize..3 { cells[size-6+2*i] += 1; }
+    assert !witness(0x020100, 3, &cells, 3);
+}

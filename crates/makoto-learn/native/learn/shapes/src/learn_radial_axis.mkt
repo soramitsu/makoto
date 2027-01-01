@@ -1,0 +1,286 @@
+use learn_conic_space::midpoint;
+use learn_failure::{hushed, put};
+use learn_radial_cut::MAX_CUTS;
+
+impl Axis {
+    pub fn score(&self, p: [i64; 2]) -> i64 {
+        let dx: i64 = p[0] -% self.center[0];
+        let dy: i64 = p[1] -% self.center[1];
+        if dx == 0 && dy == 0 {
+            return 0;
+        }
+        let u: i64 = dx *% dx;
+        let v: i64 = dy *% dy;
+        if self.degree == 2 {
+            return u +% v;
+        }
+        if self.degree == 4 {
+            return u *% u +% v *% v;
+        }
+        u *% u *% u +% v *% v *% v
+    }
+}
+
+/// The number of values in a range, or zero when there are more than 256.
+fn side(b: Bounds) -> Side {
+    if b.min < -4294967296 || b.max > 4294967296 || b.max < b.min {
+        return 0;
+    }
+    if b.max - b.min > 255 {
+        return 0;
+    }
+    (b.max - b.min + 1) as usize
+}
+
+impl Frame {
+    pub fn new(inputs: &[Bounds]) -> Frame {
+        if inputs.len() != 2 {
+            return Frame { low: [0, 0], width: 0, height: 0, middle: [0, 0] };
+        }
+        Frame {
+            low: [inputs[0].min, inputs[1].min],
+            width: side(inputs[0]),
+            height: side(inputs[1]),
+            middle: midpoint(&inputs),
+        }
+    }
+
+    pub fn axes(&self) -> usize {
+        3 * (self.width * self.height)
+    }
+
+    pub fn axis(&self, k: usize) -> Axis {
+        let area: usize = self.width * self.height;
+        if area == 0 || self.height == 0 {
+            return Axis { center: self.low, degree: 2 };
+        }
+        let at: usize = k % area;
+        let x: i64 = self.low[0] +% offset(at / self.height);
+        let y: i64 = self.low[1] +% offset(at % self.height);
+        let power: usize = k / area;
+        let degree: u32 = if power == 0 { 2 } else if power == 1 { 4 } else { 6 };
+        Axis { center: [x, y], degree: degree }
+    }
+}
+
+/// A position along a side, which has at most 256 values.
+fn offset(k: usize) -> i64 {
+    if k < 65536 { k as i64 } else { 0 }
+}
+
+fn known(values: &mut Vec<i64>, y: i64) -> Result<Option<Class>, Failure>
+    uses alloc
+{
+    let count: usize = values.len();
+    for k in 0..count {
+        if k < values.len() {
+            if values[k] == y {
+                return Ok(checked(k));
+            }
+        }
+    }
+    let class = checked(count);
+    if class != None {
+        put(&mut values, y)?;
+    }
+    Ok(class)
+}
+
+fn checked(k: usize) -> Option<Class> {
+    if k > MAX_CUTS {
+        return None;
+    }
+    Some(k)
+}
+
+pub fn classify(values: &mut Vec<i64>, y: i64) -> Result<Option<Class>, Failure> {
+    let done = known(&mut values, y);
+    match done {
+        Ok(k) => Ok(k),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+/// The first item with the least score.
+fn least(items: &[Scored]) -> Scored
+    requires items.len() > 0
+{
+    let mut best = items[0];
+    for i in 0..items.len() {
+        if items[i].score < best.score {
+            best = items[i];
+        }
+    }
+    best
+}
+
+/// The first item with the least score at or above `from.score` among those of other classes
+/// than `from.class`. Its score is `i64::MAX` when there is none.
+fn jump(items: &[Scored], from: Scored) -> Scored {
+    let mut next = Scored { score: i64::MAX, class: from.class };
+    for i in 0..items.len() {
+        let z: i64 = items[i].score;
+        if items[i].class != from.class && z >= from.score && z < next.score {
+            next = items[i];
+        }
+    }
+    next
+}
+
+pub fn changes(items: &[Scored], limit: usize) -> Option<usize> {
+    if items.len() == 0 {
+        return None;
+    }
+    let mut at = least(&items);
+    let mut n: usize = 0;
+    while n <= limit
+        decreases limit + 1 - n
+    {
+        let next = jump(&items, at);
+        if next.score == i64::MAX {
+            return Some(n);
+        }
+        if next.score == at.score || n == limit {
+            return None;
+        }
+        at = next;
+        n = n + 1;
+    }
+    None
+}
+
+fn rate(axis: Axis, points: &[Reading], out: &mut [Scored])
+    requires points.len() == out.len()
+{
+    for i in 0..points.len() {
+        out[i] = Scored { score: axis.score(points[i].at), class: points[i].class };
+    }
+}
+
+pub fn cost(axis: Axis, points: &[Reading], limit: usize, scratch: &mut [Scored]) -> Option<usize> {
+    let n: usize = points.len();
+    // Prefix counts are lower bounds. Reject poor coordinates before
+    // scoring a large, fully observed grid for each of them.
+    let mut done: usize = 0;
+    while done < n
+        invariant done <= n
+        invariant scratch.len() == old(scratch).len()
+        decreases n - done
+    {
+        let mut end: usize = n;
+        if done == 0 {
+            if n > 16 {
+                end = 16;
+            }
+        } else if done <= n / 8 {
+            end = done * 8;
+        }
+        if end <= done {
+            return None;
+        }
+        rate(axis, &points[done..end], &mut scratch[done..end]);
+        let found = changes(&scratch[0..end], limit);
+        match found {
+            Some(k) => {
+                if end == n {
+                    return Some(k);
+                }
+            }
+            None => {
+                return None;
+            }
+        }
+        done = end;
+    }
+    None
+}
+
+/// The first reading with the least score.
+fn nearest(axis: Axis, points: &[Reading]) -> Scored {
+    let mut best = Scored { score: i64::MAX, class: 0 };
+    for i in 0..points.len() {
+        let z: i64 = axis.score(points[i].at);
+        if z < best.score {
+            best = Scored { score: z, class: points[i].class };
+        }
+    }
+    best
+}
+
+/// `jump` on the readings themselves.
+fn leap(axis: Axis, points: &[Reading], from: Scored) -> Scored {
+    let mut next = Scored { score: i64::MAX, class: from.class };
+    for i in 0..points.len() {
+        if points[i].class != from.class {
+            let z: i64 = axis.score(points[i].at);
+            if z >= from.score && z < next.score {
+                next = Scored { score: z, class: points[i].class };
+            }
+        }
+    }
+    next
+}
+
+/// The greatest score below `score`.
+fn beneath(axis: Axis, points: &[Reading], score: i64) -> i64 {
+    let mut best: i64 = 0;
+    for i in 0..points.len() {
+        let z: i64 = axis.score(points[i].at);
+        if z < score && z > best {
+            best = z;
+        }
+    }
+    best
+}
+
+/// A class again, after it has been in a `Scored`.
+fn limited(k: usize) -> Class {
+    if k > 6 { 6 } else { k }
+}
+
+impl Profile {
+    pub fn new(axis: Axis, points: &[Reading]) -> Profile {
+        let mut at = nearest(axis, &points);
+        let mut p = Profile {
+            axis: axis,
+            first: limited(at.class),
+            count: 0,
+            gaps: [Gap { lo: 0, hi: 0, left: 0, right: 0 }; 6],
+        };
+        if points.len() == 0 {
+            return p;
+        }
+        for k in 0..6usize {
+            let next = leap(axis, &points, at);
+            if next.score == i64::MAX || next.score == at.score {
+                return p;
+            }
+            let lo: i64 = beneath(axis, &points, next.score);
+            p.gaps[k] = Gap {
+                lo: lo,
+                hi: next.score,
+                left: limited(at.class),
+                right: limited(next.class),
+            };
+            p.count = k + 1;
+            at = next;
+        }
+        p
+    }
+}
+
+example Profile::new(
+    Axis { center: [0, 0], degree: 2 },
+    [Reading { at: [1, 1], class: 0 }],
+) == Profile {
+    axis: Axis { center: [0, 0], degree: 2 },
+    first: 0,
+    count: 0,
+    gaps: [Gap { lo: 0, hi: 0, left: 0, right: 0 }; 6],
+};
+example Profile::new(Axis { center: [0, 0], degree: 2 }, []) != Profile {
+    axis: Axis { center: [0, 0], degree: 2 },
+    first: 0,
+    count: 1,
+    gaps: [Gap { lo: 0, hi: 0, left: 0, right: 0 }; 6],
+};

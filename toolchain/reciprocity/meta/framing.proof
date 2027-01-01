@@ -1,0 +1,204 @@
+; BfSmall and BfJoint are generated independently. The small scan
+; specializes cert=true. In the joint reader buf.len() is the number
+; of bytes consumed before vec_push, hence the index of the new byte.
+; The three state predicates below track exactly the live stop slots.
+(type BfPred (-> BiI Prop))
+(def BfZero (-> ByteStream BfPred) (fn s ByteStream j BiI (BiEq (s j) BiZ)))
+(def BfEither (-> BiI BiI BfPred) (fn l BiI r BiI j BiI (Or (BiEq j l) (BiEq j r))))
+(def BfExact (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream len BiI l BiI r BiI
+    (And (BiLt l r) (And (BiLt r len) (Pi j BiI (-> (BiLt j len)
+      (Iff (BiEq (s j) BiZ) (Or (BiEq j l) (BiEq j r)))))))))
+(def BfCover (-> ByteStream BiI BfPred Prop)
+  (fn s ByteStream i BiI P BfPred (Pi j BiI (-> (BiLt j i) (BfZero s j) (P j)))))
+(def BfNone (-> ByteStream BfPred)
+  (fn s ByteStream i BiI (BfCover s i (fn j BiI False))))
+(def BfAt (-> BiI BfPred) (fn l BiI j BiI (BiEq j l)))
+(def BfOne (-> ByteStream BiI BiI Prop)
+  (fn s ByteStream i BiI l BiI
+    (And (BiLt l i) (And (BfZero s l) (BfCover s i (BfAt l))))))
+(def BfTwo (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream i BiI l BiI r BiI
+    (Pi p Prop (-> (-> (BiLt l r) (BiLt r i) (BfZero s l) (BfZero s r)
+      (BfCover s i (BfEither l r)) p) p))))
+(thm BfIndex
+  (-> BiInj (Pi j BiI i BiI (-> (BiLt j (BiS i)) (Or (BiEq j i) (BiLt j i)))))
+  (fn inj BiInj j BiI i BiI h (BiLt j (BiS i))
+    (BiDown inj j i h (fn k BiI (Or (BiEq j k) (BiLt j k)))
+      (inl (BiEq j j) (BiLt j j) (BiRefl j))
+      (fn k BiI ih (Or (BiEq j k) (BiLt j k))
+        (inr (BiEq j (BiS k)) (BiLt j (BiS k))
+          (ih (BiLt j (BiS k))
+            (fn e (BiEq j k) (e (fn n BiI (BiLt j (BiS n))) (BiSelf (BiS j))))
+            (fn lt (BiLt j k) (BiNext (BiS j) k lt))))))))
+(thm BfExtend
+  (-> BiInj (Pi s ByteStream i BiI P BfPred Q BfPred
+    (-> (BfCover s i P) (Pi j BiI (-> (P j) (Q j)))
+        (-> (BfZero s i) (Q i)) (BfCover s (BiS i) Q))))
+  (fn inj BiInj s ByteStream i BiI P BfPred Q BfPred covered (BfCover s i P)
+      old (Pi j BiI (-> (P j) (Q j))) here (-> (BfZero s i) (Q i))
+      j BiI h (BiLt j (BiS i)) zero (BfZero s j)
+    (BfIndex inj j i h (Q j)
+      (fn e (BiEq j i) (BiSym j i e Q (here (e (BfZero s) zero))))
+      (fn lt (BiLt j i) (old j (covered j lt zero))))))
+(thm BfSkip
+  (-> BiInj (Pi s ByteStream i BiI P BfPred
+    (-> (BfCover s i P) (BiNe (s i) BiZ) (BfCover s (BiS i) P))))
+  (fn inj BiInj s ByteStream i BiI P BfPred covered (BfCover s i P) nz (BiNe (s i) BiZ)
+    (BfExtend inj s i P P covered (fn j BiI h (P j) h) (fn eq (BfZero s i) (nz eq (P i))))))
+(thm BfStart
+  (-> BiSep (Pi s ByteStream (BfNone s BiZ)))
+  (fn sep BiSep s ByteStream j BiI h (BiLt j BiZ) zero (BfZero s j)
+    (sep j (BiZeroOnly sep (BiS j) h))))
+(thm BfFirst
+  (-> BiInj (Pi s ByteStream i BiI
+    (-> (BfNone s i) (BfZero s i) (BfOne s (BiS i) i))))
+  (fn inj BiInj s ByteStream i BiI clean (BfNone s i) hit (BfZero s i)
+    (let T (BfCover s (BiS i) (BfAt i))
+      (pair (BiLt i (BiS i)) (And (BfZero s i) T) (BiSelf (BiS i))
+        (pair (BfZero s i) T hit
+          (BfExtend inj s i (fn j BiI False) (BfAt i) clean
+            (fn j BiI f False (f (BiEq j i))) (fn a (BfZero s i) (BiRefl i))))))))
+(thm BfBetween
+  (-> BiInj (Pi s ByteStream i BiI l BiI
+    (-> (BfOne s i l) (BiNe (s i) BiZ) (BfOne s (BiS i) l))))
+  (fn inj BiInj s ByteStream i BiI l BiI h (BfOne s i l) nz (BiNe (s i) BiZ)
+    (let T (BfCover s (BiS i) (BfAt l))
+      (h (BfOne s (BiS i) l)
+        (fn lt (BiLt l i) info (And (BfZero s l) (BfCover s i (BfAt l)))
+          (pair (BiLt l (BiS i)) (And (BfZero s l) T) (BiNext (BiS l) i lt)
+            (info (And (BfZero s l) T)
+              (fn z (BfZero s l) c (BfCover s i (BfAt l))
+                (pair (BfZero s l) T z (BfSkip inj s i (BfAt l) c nz))))))))))
+(thm BfSecond
+  (-> BiInj (Pi s ByteStream i BiI l BiI
+    (-> (BfOne s i l) (BfZero s i) (BfTwo s (BiS i) l i))))
+  (fn inj BiInj s ByteStream i BiI l BiI h (BfOne s i l) z (BfZero s i)
+      p Prop k (-> (BiLt l i) (BiLt i (BiS i)) (BfZero s l) (BfZero s i)
+        (BfCover s (BiS i) (BfEither l i)) p)
+    (h p (fn lt (BiLt l i) info (And (BfZero s l) (BfCover s i (BfAt l)))
+      (info p (fn a (BfZero s l) c (BfCover s i (BfAt l))
+        (k lt (BiSelf (BiS i)) a z
+          (BfExtend inj s i (BfAt l) (BfEither l i) c
+            (fn j BiI (inl (BiEq j l) (BiEq j i)))
+            (fn b (BfZero s i) (inr (BiEq i l) (BiEq i i) (BiRefl i)))))))))))
+(thm BfAfter
+  (-> BiInj (Pi s ByteStream i BiI l BiI r BiI
+    (-> (BfTwo s i l r) (BiNe (s i) BiZ) (BfTwo s (BiS i) l r))))
+  (fn inj BiInj s ByteStream i BiI l BiI r BiI h (BfTwo s i l r) nz (BiNe (s i) BiZ)
+      p Prop k (-> (BiLt l r) (BiLt r (BiS i)) (BfZero s l) (BfZero s r)
+        (BfCover s (BiS i) (BfEither l r)) p)
+    (h p (fn a (BiLt l r) b (BiLt r i) x (BfZero s l) y (BfZero s r)
+        c (BfCover s i (BfEither l r))
+      (k a (BiNext (BiS r) i b) x y (BfSkip inj s i (BfEither l r) c nz))))))
+(thm BfFinish
+  (Pi s ByteStream len BiI l BiI r BiI (-> (BfTwo s len l r) (BfExact s len l r)))
+  (fn s ByteStream len BiI l BiI r BiI h (BfTwo s len l r)
+    (let M (Pi j BiI (-> (BiLt j len) (Iff (BfZero s j) (BfEither l r j))))
+      (h (BfExact s len l r)
+        (fn a (BiLt l r) b (BiLt r len) x (BfZero s l) y (BfZero s r)
+            c (BfCover s len (BfEither l r))
+          (pair (BiLt l r) (And (BiLt r len) M) a
+            (pair (BiLt r len) M b
+              (fn j BiI lt (BiLt j len)
+                (pair (-> (BfZero s j) (BfEither l r j)) (-> (BfEither l r j) (BfZero s j)) (c j lt)
+                  (fn e (BfEither l r j)
+                    (e (BfZero s j)
+                      (fn el (BiEq j l) (BiSym j l el (BfZero s) x))
+                      (fn er (BiEq j r) (BiSym j r er (BfZero s) y)))))))))))))
+(thm BfSmallExact
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI
+    (-> (BfSmall s len l r) (BfExact s len l r))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI run (BfSmall s len l r)
+    (BfFinish s len l r
+      (run (BfNone s) (BfOne s) (BfTwo s) (BfStart sep s)
+        (fn i BiI (BfSkip inj s i (fn j BiI False)))
+        (BfFirst inj s) (BfBetween inj s) (BfSecond inj s) (BfAfter inj s)))))
+(thm BfJointExact
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI
+    (-> (BfJoint s len l r) (BfExact s len l r))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI run (BfJoint s len l r)
+    (BfFinish s len l r
+      (run (BfNone s) (BfOne s) (BfTwo s) (BfStart sep s)
+        (fn i BiI (BfSkip inj s i (fn j BiI False)))
+        (BfFirst inj s) (BfBetween inj s) (BfSecond inj s) (BfAfter inj s)))))
+
+; BiI permits nonnumeral elements. The scan itself starts at zero
+; and increments by one, so no separate naturalness premise is needed.
+(def BfNumbers (-> BiI BiI BiI Prop)
+  (fn i BiI l BiI r BiI (And (BiNat i) (And (BiNat l) (BiNat r)))))
+(thm BfSmallNat
+  (Pi s ByteStream len BiI l BiI r BiI (-> (BfSmall s len l r) (BfNumbers len l r)))
+  (fn s ByteStream len BiI l BiI r BiI run (BfSmall s len l r)
+    (let B (fn i BiI x BiI (And (BiNat i) (BiNat x)))
+      (run BiNat B BfNumbers (BiSelf BiZ)
+        (fn i BiI hi (BiNat i) nz (BiNe (s i) BiZ) (BiNext BiZ i hi))
+        (fn i BiI hi (BiNat i) z (BfZero s i)
+          (pair (BiNat (BiS i)) (BiNat i) (BiNext BiZ i hi) hi))
+        (fn i BiI x BiI h (B i x) nz (BiNe (s i) BiZ)
+          (h (B (BiS i) x) (fn hi (BiNat i) hx (BiNat x)
+            (pair (BiNat (BiS i)) (BiNat x) (BiNext BiZ i hi) hx))))
+        (fn i BiI x BiI h (B i x) z (BfZero s i)
+          (h (BfNumbers (BiS i) x i) (fn hi (BiNat i) hx (BiNat x)
+            (pair (BiNat (BiS i)) (B x i) (BiNext BiZ i hi)
+              (pair (BiNat x) (BiNat i) hx hi)))))
+        (fn i BiI x BiI y BiI h (BfNumbers i x y) nz (BiNe (s i) BiZ)
+          (h (BfNumbers (BiS i) x y) (fn hi (BiNat i) a (B x y)
+            (pair (BiNat (BiS i)) (B x y) (BiNext BiZ i hi) a))))))))
+(thm BfJointNat
+  (Pi s ByteStream len BiI l BiI r BiI (-> (BfJoint s len l r) (BfNumbers len l r)))
+  BfSmallNat)
+(thm BfOrder
+  (-> BiInj BiSep (Pi l BiI r BiI a BiI b BiI
+    (-> (BiNat r) (BiLt l r) (BiLt a b) (BfEither a b l) (BfEither a b r)
+        (And (BiEq l a) (BiEq r b)))))
+  (fn inj BiInj sep BiSep l BiI r BiI a BiI b BiI
+      hr (BiNat r) first (BiLt l r) second (BiLt a b)
+      hl (BfEither a b l) h (BfEither a b r)
+    (let G (And (BiEq l a) (BiEq r b))
+      (let bad (fn e (BiEq l r) (BiDifferent inj sep l r hr first e G))
+        (h G
+          (fn ra (BiEq r a)
+            (hl G
+              (fn la (BiEq l a) (bad (BiSym r a ra (BiEq l) la)))
+              (fn lb (BiEq l b)
+                (let back (BiSym r a ra (fn i BiI (BiLt i b)) second)
+                  (let rev (BiSym l b lb (BiLt r) back)
+                    (BiStrict inj sep r hr (BiEarlier r l r
+                      (BiTrans r (BiS r) l (BiNext r r (BiSelf r)) rev) first) G))))))
+          (fn rb (BiEq r b)
+            (hl G (fn la (BiEq l a) (pair (BiEq l a) (BiEq r b) la rb))
+              (fn lb (BiEq l b) (bad (BiSym r b rb (BiEq l) lb))))))))))
+(def BfMatches (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream len BiI l BiI r BiI (Pi j BiI
+    (-> (BiLt j len) (Iff (BfZero s j) (BfEither l r j))))))
+(thm BfUnique
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI a BiI b BiI
+    (-> (BfNumbers len l r) (BfExact s len l r) (BfExact s len a b)
+        (And (BiEq l a) (BiEq r b)))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI a BiI b BiI
+      nums (BfNumbers len l r) u (BfExact s len l r) v (BfExact s len a b)
+    (let G (And (BiEq l a) (BiEq r b))
+      (let hr (right (BiNat l) (BiNat r)
+        (right (BiNat len) (And (BiNat l) (BiNat r)) nums))
+        (u G (fn lr (BiLt l r) first (And (BiLt r len) (BfMatches s len l r))
+          (v G (fn ab (BiLt a b) second (And (BiLt b len) (BfMatches s len a b))
+            (let rn (left (BiLt r len) (BfMatches s len l r) first)
+              (let ln (BiEarlier l r len
+                (BiTrans l (BiS l) r (BiNext l l (BiSelf l)) lr) rn)
+                (let f (right (BiLt r len) (BfMatches s len l r) first)
+                  (let g (right (BiLt b len) (BfMatches s len a b) second)
+                    (BfOrder inj sep l r a b hr lr ab
+                      (mp (BfZero s l) (BfEither a b l) (g l ln)
+                        (mpr (BfZero s l) (BfEither l r l) (f l ln)
+                          (inl (BiEq l l) (BiEq l r) (BiRefl l))))
+                      (mp (BfZero s r) (BfEither a b r) (g r rn)
+                        (mpr (BfZero s r) (BfEither l r r) (f r rn)
+                          (inr (BiEq r l) (BiEq r r) (BiRefl r)))))))))))))))))
+(thm BfAgree
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI a BiI b BiI
+    (-> (BfSmall s len l r) (BfJoint s len a b) (And (BiEq l a) (BiEq r b)))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI a BiI b BiI
+      u (BfSmall s len l r) v (BfJoint s len a b)
+    (BfUnique inj sep s len l r a b (BfSmallNat s len l r u)
+      (BfSmallExact inj sep s len l r u) (BfJointExact inj sep s len a b v))))

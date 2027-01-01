@@ -1,0 +1,357 @@
+// Accept-Language as actix-web 4.15 and language-tags 0.3.2 parse it, and the
+// choice between English (0), Niuean (1) and Japanese (2) that the operator
+// gateway and the FI services make.
+use characters::Piece;
+use characters::code;
+use characters::piece;
+use lists::Span;
+use lists::count;
+use lists::item;
+
+/// A tag or q-value that is not valid.
+const REFUSED: usize = 1000000;
+
+fn upper(c: u8) -> bool { c >= 65 && c <= 90 }
+
+fn lower(c: u8) -> u8 { if upper(c) { c + 32 } else { c } }
+
+fn letter(c: u8) -> bool { lower(c) >= 97 && lower(c) <= 122 }
+
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn letters(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if !letter(text[i]) { return false; } }
+    true
+}
+
+fn digits(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if !digit(text[i]) { return false; } }
+    true
+}
+
+fn alphanumeric(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if !letter(text[i]) && !digit(text[i]) { return false; } }
+    true
+}
+
+/// Equal without the case of ASCII letters. `name` is in small letters.
+fn spells(text: &[u8], name: &[u8]) -> bool {
+    if text.len() != name.len() { return false; }
+    for i in 0usize..text.len() { if lower(text[i]) != name[i] { return false; } }
+    true
+}
+
+// ---- Q-values ----
+
+/// The f32 nearest to num / den is value / 2^shift, with ties to even. The
+/// quotient is above 2^-80 and below 2^24.
+#[derive(Copy)]
+struct Single {
+    value: u128,
+    shift: u32,
+}
+
+fn nearest(num: u128, den: u128) -> Single {
+    let mut shift = 0u32;
+    while shift < 104 && (num << shift) / den < 8388608
+        decreases 104 - shift
+    {
+        shift += 1;
+    }
+    let whole = (num << shift) / den;
+    let rest = (num << shift) % den * 2;
+    let up = rest > den || (rest == den && whole % 2 == 1);
+    let step = if up { 1u128 } else { 0 };
+    Single { value: whole + step, shift: shift }
+}
+
+/// f32::from_str and Quality::try_from for at most five bytes: thousandths of
+/// a value from 0 to 1. Infinity and NaN are out of that range.
+fn quality(text: &[u8]) -> usize {
+    let n = text.len();
+    let signed = n > 0 && (text[0] == 43 || text[0] == 45);
+    let negative = signed && text[0] == 45;
+    let mut at = if signed { 1usize } else { 0 };
+    let mut value = 0u128;
+    let mut read = 0usize;
+    let mut point = false;
+    // The value is value / 10^down.
+    let mut down = 0usize;
+    while at < n && (digit(text[at]) || (text[at] == 46 && !point))
+        decreases n - at
+    {
+        if text[at] == 46 { point = true; }
+        else {
+            value = value * 10 + (text[at] - 48) as u128;
+            read += 1;
+            if point { down += 1; }
+        }
+        at += 1;
+    }
+    if read == 0 { return REFUSED; }
+    let mut up = 0usize;
+    if at < n {
+        if lower(text[at]) != 101 { return REFUSED; }
+        at += 1;
+        let less = at < n && text[at] == 45;
+        if at < n && (text[at] == 43 || text[at] == 45) { at += 1; }
+        if at == n || !digits(&text[at..n]) { return REFUSED; }
+        let mut exponent = 0usize;
+        for i in at..n { exponent = exponent * 10 + (text[i] - 48) as usize; }
+        if less { down += exponent; } else { up = exponent; }
+    }
+    if value == 0 { return 0; }
+    if negative || up > down { return REFUSED; }
+    // Less than half of a thousandth is left.
+    if down - up > 12 { return 0; }
+    let mut den = 1u128;
+    for i in up..down { den *= 10; }
+    let single = nearest(value, den);
+    if single.value > (1u128 << single.shift) { return REFUSED; }
+    let scaled = nearest(single.value * 1000, 1u128 << single.shift);
+    (scaled.value >> scaled.shift) as usize
+}
+
+// ---- Tags ----
+
+fn grandfathered(text: &[u8], names: &[u8]) -> bool {
+    for i in 0usize..count(&names, 32) {
+        let at = item(&names, 32, i);
+        if spells(&text, &names[at.start..at.end]) { return true; }
+    }
+    false
+}
+
+/// LanguageTag::parse for a tag that starts with x-: letters, digits and
+/// dashes after it.
+fn private_tag(text: &[u8]) -> usize {
+    for i in 0usize..text.len() {
+        if text[i] != 45 && !letter(text[i]) && !digit(text[i]) { return REFUSED; }
+    }
+    if text.len() == 2 { REFUSED } else { text.len() }
+}
+
+// What may follow in a tag, in this order.
+const START: u8 = 0;
+const LANGUAGE: u8 = 1;
+const EXTENDED: u8 = 2;
+const SCRIPT: u8 = 3;
+const REGION: u8 = 4;
+const EXTENSION: u8 = 5;
+const PRIVATE: u8 = 6;
+
+/// LanguageTag::parse and primary_language: the size of the primary language.
+fn primary(text: &[u8]) -> usize {
+    if grandfathered(&text, b"art-lojban cel-gaulish en-gb-oed i-ami i-bnn i-default i-enochian i-hak i-klingon i-lux i-mingo i-navajo i-pwn i-tao i-tay i-tsu no-bok no-nyn sgn-be-fr sgn-be-nl sgn-ch-de zh-guoyu zh-hakka zh-min zh-min-nan zh-xiang") {
+        return text.len();
+    }
+    if text.len() >= 2 && lower(text[0]) == 120 && text[1] == 45 { return private_tag(&text); }
+    let mut state = START;
+    // A single letter or digit needs a part after it.
+    let mut open = false;
+    let mut language = 0usize;
+    let mut extended = 0usize;
+    for i in 0usize..count(&text, 45) {
+        let at = item(&text, 45, i);
+        let n = at.end - at.start;
+        if n == 0 || n > 8 || !alphanumeric(&text[at.start..at.end]) { return REFUSED; }
+        let words = letters(&text[at.start..at.end]);
+        let numbers = digits(&text[at.start..at.end]);
+        if state == START {
+            if n < 2 || !words { return REFUSED; }
+            language = at.end;
+            state = if n < 4 { LANGUAGE } else { EXTENDED };
+        } else if state == PRIVATE {
+            open = false;
+        } else if n == 1 {
+            if open { return REFUSED; }
+            open = true;
+            state = if lower(text[at.start]) == 120 { PRIVATE } else { EXTENSION };
+        } else if state == EXTENSION {
+            open = false;
+        } else if state == LANGUAGE && n == 3 && words {
+            extended += 1;
+            if extended > 3 { return REFUSED; }
+        } else if state <= EXTENDED && n == 4 && words {
+            state = SCRIPT;
+        } else if state <= SCRIPT && ((n == 2 && words) || (n == 3 && numbers)) {
+            state = REGION;
+        } else if (n >= 5 && letter(text[at.start])) || (n >= 4 && digit(text[at.start])) {
+            state = REGION;
+        } else {
+            return REFUSED;
+        }
+    }
+    if open || language == 0 { REFUSED } else { language }
+}
+
+// ---- The choice ----
+
+const ENGLISH: usize = 1;
+const NIUEAN: usize = 2;
+const JAPANESE: usize = 3;
+const OTHER: usize = 4;
+
+/// The language of a primary subtag.
+fn language(text: &[u8]) -> usize {
+    if spells(&text, b"en") { return ENGLISH; }
+    if spells(&text, b"niu") { return NIUEAN; }
+    if spells(&text, b"ja") { return JAPANESE; }
+    OTHER
+}
+
+fn trim_blanks(text: &[u8], span: Span) -> Span {
+    let mut start = span.start;
+    let mut end = span.end;
+    while start < end && blank(text[start] as usize)
+        decreases end - start
+    {
+        start += 1;
+    }
+    while end > start && blank(text[end - 1] as usize)
+        decreases end - start
+    {
+        end -= 1;
+    }
+    Span { start: start, end: end }
+}
+
+fn blank(c: usize) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+/// An item of the header. Kind 0 is the wildcard. An item that actix refuses
+/// has no quality.
+#[derive(Copy)]
+struct Item {
+    kind: usize,
+    quality: usize,
+}
+
+fn no_item() -> Item { Item { kind: 4, quality: REFUSED } }
+
+/// QualityItem::from_str. The q-value is after the last semicolon.
+fn quality_item(text: &[u8], part: Span) -> Item {
+    let mut tag = trim_blanks(&text, part);
+    if tag.start == tag.end { return no_item(); }
+    let mut q = 1000usize;
+    let mut after = tag.end;
+    while after > tag.start && text[after - 1] != 59
+        decreases after
+    {
+        after -= 1;
+    }
+    if after > tag.start {
+        let value = trim_blanks(&text, Span { start: after, end: tag.end });
+        let size = value.end - value.start;
+        if size < 2 { return no_item(); }
+        if lower(text[value.start]) == 113 && text[value.start + 1] == 61 {
+            if size > 7 { return no_item(); }
+            q = quality(&text[value.start + 2..value.end]);
+            if q == REFUSED { return no_item(); }
+            tag = trim_blanks(&text, Span { start: tag.start, end: after - 1 });
+        }
+    }
+    if tag.end == tag.start + 1 && text[tag.start] == 42 { return Item { kind: 0, quality: q }; }
+    let size = primary(&text[tag.start..tag.end]);
+    if size == REFUSED { return no_item(); }
+    let kind = language(&text[tag.start..tag.start + size]);
+    Item { kind: kind, quality: q }
+}
+
+/// HeaderValue::to_str takes a tab and the visible characters of ASCII.
+fn visible(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if text[i] != 9 && (text[i] < 32 || text[i] > 126) { return false; } }
+    true
+}
+
+/// operator-gateway i18n.rs: the first item with the highest quality. The
+/// wildcard means English.
+pub fn gateway(header: &[u8]) -> usize {
+    if !visible(&header) { return 0; }
+    let mut best = 0usize;
+    let mut chosen = ENGLISH;
+    for i in 0usize..count(&header, 44) {
+        let found = quality_item(&header, item(&header, 44, i));
+        if found.quality != REFUSED && found.quality > best && found.kind != OTHER {
+            best = found.quality;
+            chosen = if found.kind == 0 { ENGLISH } else { found.kind };
+        }
+    }
+    chosen - 1
+}
+
+/// The best item of a language: its quality, and its place from the end. No
+/// item has quality 0, which excludes the language too.
+#[derive(Copy)]
+struct Rank {
+    quality: usize,
+    left: usize,
+}
+
+fn above(a: Rank, b: Rank) -> bool {
+    a.quality > b.quality || (a.quality == b.quality && a.left > b.left)
+}
+
+/// FI locale.rs: a selected language wins. Otherwise each language has its best
+/// item, or the wildcard's when it has none. The order is by quality, then by
+/// place, then English, Niuean, Japanese.
+pub fn negotiated(selected: usize, header: &[u8]) -> usize {
+    if selected != 0 { return selected - 1; }
+    if !visible(&header) { return 0; }
+    let mut quality = [0usize; 4];
+    let mut left = [0usize; 4];
+    let mut present = [false; 4];
+    let n = count(&header, 44);
+    for i in 0usize..n {
+        let found = quality_item(&header, item(&header, 44, i));
+        if found.quality != REFUSED && found.kind != OTHER {
+            // An earlier item stays when the quality is the same.
+            let k = found.kind;
+            if !present[k] || found.quality > quality[k] {
+                quality[k] = found.quality;
+                left[k] = n - i;
+                present[k] = true;
+            }
+        }
+    }
+    let mut best = Rank { quality: 0, left: n + 1 };
+    let mut chosen = ENGLISH;
+    for kind in ENGLISH..OTHER {
+        let from = if present[kind] { kind } else { 0 };
+        let rank = Rank { quality: quality[from], left: left[from] };
+        if rank.quality > 0 && above(rank, best) {
+            best = rank;
+            chosen = kind;
+        }
+    }
+    chosen - 1
+}
+
+fn white_space(c: usize) -> bool {
+    blank(c) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// Language::from_tag: the language of a tag between White_Space, 0 for
+/// another language or no tag. The text is UTF-8.
+pub fn tag(text: &[u8]) -> usize {
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut started = false;
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let next = piece(&text, at);
+        if !white_space(code(&text, at, next.size)) {
+            if !started { start = at; }
+            started = true;
+            end = at + next.size;
+        }
+        at += next.size;
+    }
+    if !started { return 0; }
+    let size = primary(&text[start..end]);
+    if size == REFUSED { return 0; }
+    let found = language(&text[start..start + size]);
+    if found == OTHER { 0 } else { found }
+}

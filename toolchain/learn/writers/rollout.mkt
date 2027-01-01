@@ -1,0 +1,231 @@
+// Streams can supply a count independently of the decoder's length head.
+fn readouts(model: &[u64]) -> bool {
+    model.len() == decoder::WORDS && model[0] <= 4
+        && decoder::valid_readouts(&model,model[0] as usize)
+}
+
+// A fixed signed bias can be applied once per row or multiplied by its
+// index. The only input to the transition must be this same channel.
+pub fn translation(model: &[u64], channel: usize) -> bool {
+    if !readouts(&model) || channel >= model[1] as usize { return false; }
+    let width = model[0] as usize;
+    let at = 128+14*channel;
+    for j in 0usize..(width+(model[1] as usize)+1) {
+        let weight = if j == width+channel { 256u64 } else { 255u64 };
+        if model[at+j] != weight { return false; }
+    }
+    true
+}
+
+// A position formula also supplies row zero. Valid biases are at most
+// 255, so all nonpositive biases produce the same initial byte.
+pub fn positional(model: &[u64]) -> bool {
+    if !readouts(&model) { return false; }
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    for c in 0usize..channels {
+        for j in 0usize..width {
+            if model[16+14*c+j] != 255 { return false; }
+        }
+        for j in 0usize..(width+channels) {
+            if model[128+14*c+j] != 255 { return false; }
+        }
+        let a = model[29+14*c];
+        let b = model[141+14*c];
+        if a != b && (a > 255 || b > 255) { return false; }
+    }
+    true
+}
+
+// Each channel is an affine form in the context bytes. Its five slots
+// hold the bias followed by up to four signed coefficients.
+fn affine(model: &[u64], at: usize, width: usize, out: &mut [i64]) {
+    out[0] = (model[at+13] as i64)-255;
+    for j in 0usize..width { out[1+j] = (model[at+j] as i64)-255; }
+}
+
+// A negative coefficient attains its minimum at 255 and its maximum
+// at zero. Check both extremes before substituting the next row.
+fn unclipped(form: &[i64]) -> bool {
+    let mut lo = form[0];
+    let mut hi = form[0];
+    for j in 1usize..form.len() {
+        if form[j] < 0 { lo += 255*form[j]; }
+        else { hi += 255*form[j]; }
+    }
+    lo >= 0 && hi <= 255
+}
+
+fn advance(model: &[u64], previous: &[i64], out: &mut [i64]) -> bool {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    for c in 0usize..channels {
+        let at = 128+14*c;
+        let start = 5*c;
+        affine(&model,at,width,&mut out[start..start+5]);
+        for k in 0usize..channels {
+            let w = (model[at+width+k] as i64)-255;
+            if w == 0 { continue; }
+            for j in 0usize..(width+1) { out[start+j] += w*previous[5*k+j]; }
+        }
+        if !unclipped(&out[start..start+5]) { return false; }
+    }
+    true
+}
+
+// Two simultaneous updates must recover every coefficient of the
+// initial row, with no dependence on the position and no active clamp.
+pub fn period_two(model: &[u64]) -> bool {
+    if model.len() != decoder::WORDS || model[0] > 4 { return false; }
+    let width = model[0] as usize;
+    if !decoder::valid(&model,width) { return false; }
+    let channels = model[1] as usize;
+    let mut first = [0i64;40];
+    let mut second = [0i64;40];
+    let mut third = [0i64;40];
+    for c in 0usize..channels {
+        if model[128+14*c+width+channels] != 255 { return false; }
+        affine(&model,16+14*c,width,&mut first[5*c..5*c+5]);
+        if !unclipped(&first[5*c..5*c+5]) { return false; }
+    }
+    if !advance(&model,&first,&mut second) || !advance(&model,&second,&mut third) { return false; }
+    for i in 0usize..(5*channels) {
+        if first[i] != third[i] { return false; }
+    }
+    true
+}
+
+#[test]
+fn only_the_same_channel_can_translate() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    // Both heads subtract one from channel one.
+    m[130] = 256;
+    m[141] = 254;
+    m[144] = 256;
+    m[155] = 254;
+    assert translation(&m,1) && !translation(&m,0);
+    for i in 0usize..4 {
+        m[142+i] += 1;
+        assert !translation(&m,1);
+        m[142+i] -= 1;
+    }
+    m[155] = 510;
+    assert translation(&m,1) && !translation(&m,2) && !translation(&m,usize::MAX);
+}
+
+#[test]
+fn position_alone_must_reproduce_the_clipped_initial_bytes() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[29] = 0;
+    m[131] = 257;
+    m[43] = 510;
+    m[145] = 253;
+    m[155] = 510;
+    assert positional(&m);
+    m[141] = 256;
+    assert !positional(&m);
+    m[141] = 254;
+    assert positional(&m);
+    m[155] = 509;
+    assert !positional(&m);
+    m[155] = 510;
+    m[30] = 256;
+    assert !positional(&m);
+    m[30] = 255;
+    for j in 0usize..3 {
+        m[142+j] = 254;
+        assert !positional(&m);
+        m[142+j] = 255;
+    }
+}
+
+fn alternating(model: &[u64], complement: bool) -> Option<()> uses alloc {
+    let mut ctx = [0u8;1];
+    for x in 0usize..256 {
+        ctx[0] = x as u8;
+        let bytes = decoder::generate_count(&model,&ctx,4)?;
+        let odd = if complement { (255-x) as u8 } else { 0u8 };
+        assert bytes.len() == 4 && bytes[0] == ctx[0] && bytes[1] == odd;
+        assert bytes[2] == ctx[0] && bytes[3] == odd;
+    }
+    Some(())
+}
+
+#[test]
+fn reject_clipping_drift_and_time_dependence() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[2] = 256;
+    m[16] = 256;
+    m[128] = 256;
+    m[129] = 254;
+    // x - previous alternates between x and zero.
+    let first = [0i64,1,0,0,0];
+    let mut second = [0i64;5];
+    assert advance(&m,&first,&mut second) && second[0] == 0 && second[1] == 0;
+    assert period_two(&m) && alternating(&m,false) == Some(());
+    m[130] = 256;
+    assert !period_two(&m);
+    m[130] = 255;
+    m[128] = 255;
+    m[129] = 256;
+    m[141] = 256;
+    assert !period_two(&m);
+    m[129] = 254;
+    m[141] = 383;
+    assert !period_two(&m);
+    m[141] = 510;
+    assert period_two(&m) && alternating(&m,true) == Some(());
+    m[29] = 256;
+    assert !period_two(&m);
+}
+
+#[test]
+fn simultaneous_swaps_and_nonreturning_rows() {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 2;
+    m[16] = 256;
+    m[31] = 256;
+    m[131] = 256;
+    m[144] = 256;
+    assert period_two(&m);
+    // Copying channel zero twice stays in range but loses channel one.
+    m[131] = 255;
+    m[130] = 256;
+    assert !period_two(&m);
+}
+
+fn refused(model: &[u64]) -> bool {
+    !translation(&model,0) && !positional(&model) && !period_two(&model)
+}
+
+#[test]
+fn malformed_models_and_unused_length_heads() {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    assert positional(&m) && period_two(&m);
+    assert refused(&m[0..0]) && refused(&m[0..239]);
+    m[0] = u64::MAX;
+    assert refused(&m);
+    m[0] = 1;
+    m[1] = 9;
+    assert refused(&m);
+    m[1] = 1;
+    m[141] = 511;
+    assert refused(&m);
+    m[141] = 255;
+    m[239] = 256;
+    assert refused(&m);
+    m[239] = 255;
+    m[2] = u64::MAX;
+    assert positional(&m) && !period_two(&m);
+    m[129] = 256;
+    assert translation(&m,0) && !period_two(&m);
+}

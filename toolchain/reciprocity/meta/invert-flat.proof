@@ -1,0 +1,61 @@
+; The caller supplies a finite store at the offset read from synth.
+; The live domain and the row edit follow from its two views.
+; The stride of this vector is independent of the name-table stride.
+(def FvAfter (-> KH MsDecode RwMemory RwKey RwFlag RwAddr JwIndex MsState MsWord MsWord Prop)
+  (fn h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex
+      S MsState t MsWord v MsWord
+    (Pi at JfAddr N BiI F RwAddr G RwAddr pos BiI T KsTable U MsState
+      (-> (JfStride at IaEight) (BiNat N) (JwRange word idx (at N BiZ))
+          (FvView m S word at N F) (FvView m U word at N G)
+          (PdPlus (idx t) LuCache pos) (FvStore F (at N BiZ) pos v G)
+          (MrReach (MbSmall (KsType h)) T) (McDecode d U) (RwView m (RwCompact key) U)
+          (RwMemos m Rw5 Rw6 flag S) (RwMemos m Rw5 Rw6 flag U)
+          (And (BiLt pos (at N BiZ)) (And (IaLoad d m key flag S U) (IcClaim h d T S U t v)))))))
+(thm FvTransfer
+  (-> BiInj BiSep
+    (Pi h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex
+        S MsState t MsWord v MsWord
+      (-> (McLive S t) (IcAfter h d m key flag S t v)
+          (FvAfter h d m key flag word idx S t v))))
+  (fn inj BiInj sep BiSep h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex
+      S MsState t MsWord v MsWord live (McLive S t) apply (IcAfter h d m key flag S t v)
+      at JfAddr N BiI F RwAddr G RwAddr pos BiI T KsTable U MsState
+      stride (JfStride at IaEight) size (BiNat N) range (JwRange word idx (at N BiZ))
+      pre (FvView m S word at N F) post (FvView m U word at N G)
+      plus (PdPlus (idx t) Pk6 pos) put (FvStore F (at N BiZ) pos v G)
+      seq (MrReach (MbSmall (KsType h)) T) read (McDecode d U) view (RwView m (RwCompact key) U)
+      before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag U)
+    (let bound (BiLt pos (at N BiZ))
+    (let result (And (IaLoad d m key flag S U) (IcClaim h d T S U t v))
+      (FvEdit inj sep m S U word idx at N F t pos v G stride size range pre post live plus put
+        (And bound result)
+        (fn fits bound row (And (IcDomain S U) (IcWrite m S U t v))
+          (pair bound result fits
+            (row result (fn domain (IcDomain S U) write (IcWrite m S U t v)
+              (apply T U seq read domain view before after write))))))))))
+(thm FvDirect
+  (-> VTheory VInfinity BiInj BiSep BiKeys
+    (Pi h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex names JfAddr
+        init MsState A RwAddr B MsState x BiI t MsWord S MsState
+      (-> (KHierarchy h) (mem VInfinite (KsType h)) (IlProfile d m key flag word idx names (KsType h))
+          (IlStartup h d m key flag word idx names init A) (McPrefix init B)
+          (PzEmit (PnArena d m key flag word) word PkSmallFixed Pk13 x B t S)
+          (Pi p Prop (-> (Pi i BiI (-> (IlLookup A Pk11 Pk13 x i (A i))
+            (IcAnswer h d S t (A i)) (FvAfter h d m key flag word idx S t (A i)) p)) p)))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys
+      h KH d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex names JfAddr
+      init MsState A RwAddr B MsState x BiI t MsWord S MsState
+      rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      profile (IlProfile d m key flag word idx names (KsType h))
+      boot (IlStartup h d m key flag word idx names init A) prefix (McPrefix init B)
+      emit (PzEmit (PnArena d m key flag word) word PkSmallFixed Pk13 x B t S)
+      p Prop use (Pi i BiI (-> (IlLookup A Pk11 Pk13 x i (A i))
+        (IcAnswer h d S t (A i)) (FvAfter h d m key flag word idx S t (A i)) p))
+    (IcDirect th inf inj sep keys h d m key flag word idx names init A B x t S
+      rank bound profile boot prefix emit p
+      (fn i BiI hit (IlLookup A Pk11 Pk13 x i (A i))
+          answer (IcAnswer h d S t (A i)) after (IcAfter h d m key flag S t (A i))
+        (let v (A i)
+        (let live (left (McLive S t)
+              (And (McLive S v) (KsLookup (MbSmall (KsType h)) (d S t) (d S v))) answer)
+          (use i hit answer (FvTransfer inj sep h d m key flag word idx S t v live after))))))))

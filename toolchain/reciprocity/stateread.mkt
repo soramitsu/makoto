@@ -1,0 +1,174 @@
+// Read both parser bodies and add_name. The seven recursive calls
+// share one depth operation only if every operand agrees. The pop
+// functions receive the predecessor of the count at the pop site.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+struct Sites { parse: usize, add: usize }
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut a = Sites { parse: 0, add: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn parse") {
+            if a.parse != 0 { return None; }
+            a.parse = p.at;
+        } else if depth == 0 && matches(&s,&mut p,b"fn add_name") {
+            if a.add != 0 { return None; }
+            a.add = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.parse == 0 || a.add == 0 { return None; }
+    Some(a)
+}
+fn pick(s: &[u8], p: &mut Scan, x: &[u8], y: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&x) { return Some(true); }
+    if matches(&s,&mut p,&y) { return Some(false); }
+    None
+}
+fn increment(s: &[u8], at: usize, small: bool) -> Option<bool> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(p:&mut Reader,start:usize,end:usize,t:usize") { return None; }
+    if small && !matches(&s,&mut p,b",theorem:bool") { return None; }
+    if !matches(&s,&mut p,b")->Option<()> uses alloc{if p.used>=200000{return None;}let i=") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"4*p.used;let flag=if theorem{1usize}else{0usize};") { return None; }
+    } else if !matches(&s,&mut p,b"3*p.used;") { return None; }
+    if !matches(&s,&mut p,b"if i==p.names.len(){if !vec_try_reserve(&mut p.names,") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"4") { return None; }
+    } else if !matches(&s,&mut p,b"3") { return None; }
+    if !matches(&s,&mut p,b"){return None;}vec_push(&mut p.names,start);vec_push(&mut p.names,end);vec_push(&mut p.names,t);") { return None; }
+    if small && !matches(&s,&mut p,b"vec_push(&mut p.names,flag);") { return None; }
+    if !matches(&s,&mut p,b"}else{p.names[i]=start;p.names[i+1]=end;p.names[i+2]=t;") { return None; }
+    if small && !matches(&s,&mut p,b"p.names[i+3]=flag;") { return None; }
+    if !matches(&s,&mut p,b"}p.used+=") { return None; }
+    let plus = pick(&s,&mut p,b"1",b"0")?;
+    if !matches(&s,&mut p,b";Some(())}") { return None; }
+    Some(plus)
+}
+fn child(s: &[u8], p: &mut Scan, mode: &[u8]) -> Option<bool> {
+    if !matches(&s,&mut p,b"parse(&s,&mut p,&mut a,") || !matches(&s,&mut p,&mode)
+        || !matches(&s,&mut p,b",depth+") { return None; }
+    pick(&s,&mut p,b"1)?;",b"0)?;")
+}
+fn pushed(s: &[u8], p: &mut Scan, small: bool) -> bool {
+    if small { return matches(&s,&mut p,b",0,false)?;"); }
+    matches(&s,&mut p,b",0)?;")
+}
+fn pop(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if !matches(&s,&mut p,b"p.used-=") { return None; }
+    pick(&s,&mut p,b"1;",b"0;")
+}
+struct State {
+    lo: bool, hi: bool, arrow_lo: bool, arrow_hi: bool,
+    enter: bool, leave: bool, arrow_leave: bool, child: bool, resume: bool
+}
+fn read(s: &[u8]) -> Option<State> {
+    let a = locate(&s)?;
+    let mut p = Scan { at: a.parse };
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,a:&mut") { return None; }
+    let small = pick(&s,&mut p,b"Arena",b"Graph")?;
+    let enter = increment(&s,a.add,small)?;
+    if !matches(&s,&mut p,b",mode:usize,depth:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"if depth>1024{return None;}skip(&s,&mut p);if p.cursor>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"if mode!=0{let mut start=0usize;let mut end=0usize;if mode==99||mode==98{let domain=") { return None; }
+    let depth = child(&s,&mut p,b"0")?;
+    if !matches(&s,&mut p,b"skip(&s,&mut p);if mode==98&&p.cursor<s.len()&&s[p.cursor]==41{return Some(domain);}")
+        || !matches(&s,&mut p,b"add_name(&mut p,") { return None; }
+    let arrow_lo = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let arrow_hi = pick(&s,&mut p,b"0",b"1")?;
+    if !pushed(&s,&mut p,small) || !matches(&s,&mut p,b"let codomain=")
+        || child(&s,&mut p,b"98") != Some(depth) { return None; }
+    let arrow_leave = pop(&s,&mut p)?;
+    if !matches(&s,&mut p,b"return node(&mut a,PI,domain,codomain);}else{let v=word(&s,&mut p)?;start=v;end=p.cursor;")
+        || !matches(&s,&mut p,b"if builtin(&s[start..end]){return None;}}let ty=")
+        || child(&s,&mut p,b"0") != Some(depth) || !matches(&s,&mut p,b"add_name(&mut p,") { return None; }
+    let lo = pick(&s,&mut p,b"start",b"end")?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let hi = pick(&s,&mut p,b"start",b"end")?;
+    if !pushed(&s,&mut p,small) || !matches(&s,&mut p,b"skip(&s,&mut p);let saved=p.cursor;if saved>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"let mut last=mode==LET;if s[saved]==40{last=true;}if !last{let check=word(&s,&mut p)?;")
+        || !matches(&s,&mut p,b"skip(&s,&mut p);last=p.cursor<s.len()&&s[p.cursor]==41;p.cursor=") { return None; }
+    let resume = pick(&s,&mut p,b"saved",b"p.cursor")?;
+    if !matches(&s,&mut p,b";}let next=if last{0usize}else{mode};let body=")
+        || child(&s,&mut p,b"next") != Some(depth) { return None; }
+    let leave = pop(&s,&mut p)?;
+    if !matches(&s,&mut p,b"return node(&mut a,mode,ty,body);}if !accept(&s,&mut p,40){let start=word(&s,&mut p)?;")
+        || !matches(&s,&mut p,b"return atom(&s,&p,&mut a,&s[start..p.cursor]);}skip(&s,&mut p);if p.cursor>=s.len(){return None;}")
+        || !matches(&s,&mut p,b"if s[p.cursor]!=40{let start=word(&s,&mut p)?;let k=keyword(&s[start..p.cursor]);if k!=0{let term=")
+        || child(&s,&mut p,b"k") != Some(depth)
+        || !matches(&s,&mut p,b"if !accept(&s,&mut p,41){return None;}return Some(term);}p.cursor=start;}let mut t=")
+        || child(&s,&mut p,b"0") != Some(depth)
+        || !matches(&s,&mut p,b"let mut n=0usize;while !accept(&s,&mut p,41){if n>=1024{return None;}let arg=")
+        || child(&s,&mut p,b"0") != Some(depth)
+        || !matches(&s,&mut p,b"let applied=node(&mut a,APP,t,arg)?;t=applied;n+=1;}if n==0{return None;}Some(t)}") { return None; }
+    Some(State { lo: lo, hi: hi, arrow_lo: arrow_lo, arrow_hi: arrow_hi, enter: enter,
+        leave: leave, arrow_leave: arrow_leave, child: depth, resume: resume })
+}
+fn endpoint(first: bool) uses io {
+    print_str(" (-> BiI BiI BiI) (fn start BiI end BiI ");
+    if first { print_str("start"); } else { print_str("end"); }
+    print_str("))\n");
+}
+fn offset(zero: bool) uses io {
+    if zero { print_str(" BiI BiZ)\n"); } else { print_str(" BiI (BiS BiZ))\n"); }
+}
+fn update(plus: bool) uses io {
+    print_str(" (-> BiI BiI) (fn u BiI ");
+    if plus { print_str("(BiS u)"); } else { print_str("u"); }
+    print_str("))\n");
+}
+fn emit(c: &State) uses io {
+    print_str("(def PtNamedLo"); endpoint(c.lo);
+    print_str("(def PtNamedHi"); endpoint(c.hi);
+    print_str("(def PtArrowLo"); offset(c.arrow_lo);
+    print_str("(def PtArrowHi"); offset(c.arrow_hi);
+    print_str("(def PtEnter"); update(c.enter);
+    print_str("(def PtLeave"); update(!c.leave);
+    print_str("(def PtArrowLeave"); update(!c.arrow_leave);
+    print_str("(def PtChild (-> BiI BiI) (fn depth BiI ");
+    if c.child { print_str("(BiS depth)"); } else { print_str("depth"); }
+    print_str("))\n(def PtResume (-> BiI BiI BiI) (fn saved BiI cursor BiI ");
+    if c.resume { print_str("saved"); } else { print_str("cursor"); }
+    print_str("))\n");
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match read(&s) {
+        None => { 1 },
+        Some(c) => { emit(&c); 0 },
+    }
+}
+#[test]
+fn caller_depth() {
+    let mut p = Scan { at: 0 };
+    let s = b"parse(&s,&mut p,&mut a,98,depth+1)?; parse(&s,&mut p,&mut a,k,depth+0)?;";
+    assert child(&s,&mut p,b"98") == Some(true);
+    assert child(&s,&mut p,b"k") == Some(false);
+    p.at = 0;
+    assert child(&s,&mut p,b"next") == None;
+    assert locate(b"fn parse(){} fn add_name(){} fn parse(){}") == None;
+}

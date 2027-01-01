@@ -1,6 +1,6 @@
 #!/bin/sh
-# Prepare the named Lean probe inputs with the native drivers. Only the
-# copy of the Rust validator in this disposable tree sees the extra test.
+# Prepare the named Lean probe inputs with the native drivers. The observer
+# is built from a copy of the production validator that shows its states.
 set -eu
 set -f
 export LC_ALL=C
@@ -22,7 +22,9 @@ done
 [ -n "$work" ] && [ -n "$checked" ] || { usage >&2; exit 2; }
 checked=$(CDPATH='' cd -- "$checked" && pwd -P)
 parent=$(CDPATH='' cd -- "$(dirname "$work")" && pwd -P)
-case "$parent" in "$root/crates"|"$root/crates/"*) fail 'work inside Rust sources' ;; esac
+case "$parent" in "$root/toolchain"|"$root/toolchain/"*|"$root/std"|"$root/std/"*|"$here/observers"|"$here/observers/"*)
+    fail 'work inside the validator sources' ;;
+esac
 mkdir -- "$work"
 work=$(CDPATH='' cd -- "$work" && pwd -P)
 build() { sh "$here/service_build.sh" "$1" "$work/tools"; }
@@ -85,52 +87,35 @@ cmp "$work/expected-windows" "$work/windows" || fail 'changed Windows statement 
 
 "$validator" join-rows "$work/nested" 13 >"$work/original-nested" || fail 'incomplete nested table'
 
+# Build the observer against a copy of the production validator.
+compiler=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
 src=$work/source
-"$validator" sources "$root" >"$work/before"
-mkdir "$src"
-cp "$root/Cargo.toml" "$root/Cargo.lock" "$src/"
-tar -cf "$work/crates.tar" --exclude .git --exclude target -C "$root" crates
-tar -xf "$work/crates.tar" -C "$src"
-rm "$work/crates.tar"
-tests=$src/crates/makoto-validate/src/validate/tests.rs
-cp "$here/validator_join.rs" "$work/observer.rs"
-"$validator" join-source "$work/before" "$tests" "$work/observer.rs" >"$work/frozen" || fail 'changed tests'
-{ printf '\n'; cat "$work/observer.rs"; } >>"$tests"
-snapshot() {
-    "$validator" sources "$src" >"$work/current"
-    cmp "$work/frozen" "$work/current" || fail 'unexpected validator edits'
-    "$validator" sources "$root" >"$work/live"
-    cmp "$work/before" "$work/live" || fail 'changed validator or test'
-    cmp "$here/validator_join.rs" "$work/observer.rs" || fail 'changed validator or test'
-}
+sh "$here/observers/freeze.sh" copy "$root" "$src" toolchain/core toolchain/image toolchain/validate
+observer=$work/validator
+sh "$src/formal/lean/audit/S1/observers/build.sh" "$compiler" "$observer" validator
+snapshot() { sh "$here/observers/freeze.sh" check "$root" "$src" || fail 'changed validator or observer'; }
 snapshot
 
-export CARGO_TARGET_DIR="$work/target"
-export MAKOTO_WINDOWS_DIR="$work" MAKOTO_WINDOWS_ROWS="$work/windows.jsonl"
-export MAKOTO_NESTED_ROWS="$work/nested.jsonl"
-export MAKOTO_JOIN_ROWS="$work/rows.jsonl" MAKOTO_BRANCH_ROWS="$work/branches.jsonl"
 compare() {
-    cp "$work/original-rows" "$MAKOTO_JOIN_ROWS"
-    cp "$work/original-branches" "$MAKOTO_BRANCH_ROWS"
-    cp "$work/original-windows" "$MAKOTO_WINDOWS_ROWS"
-    cp "$work/original-nested" "$MAKOTO_NESTED_ROWS"
+    cp "$work/original-rows" "$work/rows.jsonl"
+    cp "$work/original-branches" "$work/branches.jsonl"
+    cp "$work/original-windows" "$work/windows.jsonl"
+    cp "$work/original-nested" "$work/nested.jsonl"
     case "$1" in
         11) ;;
-        16|17|18|19) "$validator" join-rows "$work/original-windows" "$1" >"$MAKOTO_WINDOWS_ROWS" ;;
-        14) "$validator" join-rows "$work/original-nested" "$1" >"$MAKOTO_NESTED_ROWS" ;;
-        7|8|9|10) "$validator" join-rows "$work/original-branches" "$1" >"$MAKOTO_BRANCH_ROWS" ;;
-        *) "$validator" join-rows "$work/original-rows" "$1" >"$MAKOTO_JOIN_ROWS" ;;
+        16|17|18|19) "$validator" join-rows "$work/original-windows" "$1" >"$work/windows.jsonl" ;;
+        14) "$validator" join-rows "$work/original-nested" "$1" >"$work/nested.jsonl" ;;
+        7|8|9|10) "$validator" join-rows "$work/original-branches" "$1" >"$work/branches.jsonl" ;;
+        *) "$validator" join-rows "$work/original-rows" "$1" >"$work/rows.jsonl" ;;
     esac
     rc=0
-    (
-        cd "$src" || exit 1
-        cargo test -q --locked --offline -j2 -p makoto-validate --lib \
-            validate::tests::s1_join_rows -- --exact --nocapture
-    ) >"$work/rust-$1.log" 2>&1 || rc=$?
-    "$validator" join-check "$work/rust-$1.log" "$1" "$rc" || {
-        tail -c 2500 "$work/rust-$1.log" >&2
+    "$observer" join "$work/rows.jsonl" "$work/branches.jsonl" "$work/nested.jsonl" "$work/windows.jsonl" "$work" \
+        >"$work/observed-$1.log" 2>&1 || rc=$?
+    "$validator" join-check "$work/observed-$1.log" "$1" "$rc" >"$work/report" || {
+        tail -c 2500 "$work/observed-$1.log" >&2
         exit 1
     }
+    if [ -s "$work/report" ]; then cat "$work/observed-$1.log"; fi
 }
 compare 11
 for trial in 0 1 2 3 4 5 6 7 8 9 10 14 16 17 18 19; do compare "$trial"; done

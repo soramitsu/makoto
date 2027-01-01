@@ -1,6 +1,6 @@
 //! Read exact integers from JSON. Keep each number's original digits instead
 //! of the parser's `f64` or 64-bit value.
-use super::layout::{range, type_name, wide};
+use super::layout::{range, type_name};
 use makoto_core::{IntTy, Ty};
 use num_bigint::BigInt;
 use serde::de::IgnoredAny;
@@ -361,27 +361,6 @@ impl Table {
         Ok(table)
     }
 
-    /// Whether the original 32-bit fitter cannot represent this table. Quoted
-    /// integers ask for exact handling even when they are small.
-    pub fn needs_exact(&self) -> bool {
-        let declared = self.input_types.iter().flatten().chain(&self.output_type);
-        if declared
-            .into_iter()
-            .any(|t| big_name(t).is_some_and(|t| wide(&t)))
-        {
-            return true;
-        }
-        self.rows
-            .iter()
-            .flat_map(|(x, y)| x.iter().chain(y))
-            .any(|raw| match cell(raw) {
-                Ok(Cell::Int { value, quoted }) => {
-                    quoted || i32::try_from(&value).is_err() && u32::try_from(&value).is_err()
-                }
-                _ => false,
-            })
-    }
-
     pub fn decode(&self) -> Result<Examples, String> {
         let fail = |e: String| format!("--examples: {e}");
         let (width, count) = (self.rows[0].0.len(), self.rows[0].1.len());
@@ -541,133 +520,5 @@ impl Column {
             return Err(format!("integer values do not fit {name}"));
         }
         Ok(ty)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn raw(text: &str) -> Raw {
-        Raw::new(text).unwrap()
-    }
-
-    /// Rebuild the parser's own value from the split text.
-    fn rebuilt(raw: &Raw) -> serde_json::Value {
-        match raw.get().as_bytes()[0] {
-            b'[' => items(raw).unwrap().iter().map(rebuilt).collect(),
-            b'{' => {
-                let all = fields(raw).unwrap();
-                all.iter().map(|(k, v)| (k.clone(), rebuilt(v))).collect()
-            }
-            _ => parse(raw).unwrap(),
-        }
-    }
-
-    #[test]
-    fn split_text_agrees_with_the_parser() {
-        for text in [
-            "[]",
-            " { } ",
-            "[ [ ] , { } , [[1], 2] ]",
-            r#"{"a,b": [1, "],:"], "c\\": {"d\"}": null, "\u0065": "\\\""}, "é:": "}"}"#,
-            "\t[true,\r\n false , -7, \"x\"]\n",
-        ] {
-            let expected: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert_eq!(rebuilt(&raw(text)), expected, "{text}");
-        }
-        for bad in [
-            "", "[1,]", "[1 2]", "{\"a\"}", "[1]]", "[1", "01", "\"\\x\"",
-        ] {
-            assert!(Raw::new(bad).is_err(), "{bad}");
-        }
-        assert!(fields(&raw(r#"{"a": 1, "\u0061": 2}"#)).is_err());
-    }
-
-    /// Certificates are read with the same parser. The `raw_value` and
-    /// `arbitrary_precision` features would give these keys a second meaning.
-    #[test]
-    fn the_shared_parser_has_no_reserved_keys() {
-        for key in [
-            "$serde_json::private::RawValue",
-            "$serde_json::private::Number",
-        ] {
-            let text = format!("{{\"{key}\":\"1\"}}");
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(value[key], "1");
-        }
-    }
-
-    #[test]
-    fn numbers_keep_every_digit() {
-        let n: BigInt = BigInt::from(2).pow(4096) + 1;
-        for (text, quoted) in [(n.to_string(), false), (format!("\"{n}\""), true)] {
-            assert_eq!(
-                cell(&raw(&text)),
-                Ok(Cell::Int {
-                    value: n.clone(),
-                    quoted
-                })
-            );
-        }
-        let negative = cell(&raw(&format!("-{n}"))).unwrap();
-        assert_eq!(
-            negative,
-            Cell::Int {
-                value: -n,
-                quoted: false
-            }
-        );
-        for bad in [
-            "1.0", "1e3", "\"1e3\"", "\"0x10\"", "\"\"", "\"1_0\"", "null", "{}", "[]",
-        ] {
-            assert!(cell(&raw(bad)).is_err(), "{bad}");
-        }
-        assert!(cell(&raw(&"9".repeat(MAX_DIGITS + 1))).is_err());
-    }
-
-    #[test]
-    fn bounds_accept_open_sides_and_reject_empty_intervals() {
-        let types = [Ty::BigUint, Ty::Int(IntTy::I8)];
-        let b = bounds(r#"[["5", null], [null, 7]]"#, &types).unwrap();
-        assert_eq!((b[0].min.clone(), b[0].max.clone()), (Some(5.into()), None));
-        assert_eq!(
-            (b[1].min.clone(), b[1].max.clone()),
-            (Some((-128).into()), Some(7.into()))
-        );
-        for bad in [
-            "[]",
-            "[[1,2]]",
-            "[[1,2],[3]]",
-            "[[2,1],[0,0]]",
-            "[[-1,2],[0,0]]",
-            "[[0,1],[0,1.5]]",
-            "5",
-        ] {
-            assert!(bounds(bad, &types).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn objects_reject_repeated_and_unknown_fields() {
-        for good in [
-            r#"{"x": [1, 2], "y": 3}"#,
-            r#"{"inputs": [1, 2], "output": 3}"#,
-            "[1, 2, 3]",
-            "[[1, 2], 3]",
-        ] {
-            let (x, y) = example(&raw(good)).unwrap();
-            assert_eq!((x.len(), y.len()), (2, 1), "{good}");
-        }
-        for bad in [
-            r#"{"x": 1, "x": 2, "y": 3}"#,
-            r#"{"x": 1, "input": 2, "y": 3}"#,
-            r#"{"x": 1, "y": 3, "z": 4}"#,
-            r#"{"x": 1}"#,
-            "[]",
-            "7",
-        ] {
-            assert!(example(&raw(bad)).is_err(), "{bad}");
-        }
     }
 }

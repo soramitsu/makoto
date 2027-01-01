@@ -1,0 +1,82 @@
+use cmd_form::Words;
+use learn_failure::Failure;
+use learn_length_gate::Gate;
+use ml_error::Error;
+
+// Code for a function that returns a vector of rows, each a byte or an array of bytes.
+
+/// The result of such a function.
+#[derive(Copy)]
+pub struct Rows {
+    /// The bytes of a row, from 1 to 8.
+    pub width: usize,
+    /// Whether a row is an array.
+    pub array: bool,
+    /// Whether the result is a `Result` with `AllocError`.
+    pub fallible: bool,
+}
+
+/// Let `out` stand for the name of the vector, which is `{p}out`, `ty` for its type, `fail` and
+/// `failure` for the result when memory ran out, `empty` for a result without rows, and `success`
+/// for the result with the vector.
+pub fn name_rows(w: &mut Words, r: Rows)
+    uses alloc
+    ensures old(w).full ==> w.full;
+
+example name_rows(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: true },
+    Rows { width: 1, array: false, fallible: false },
+);
+example name_rows(
+    Words { keys: [], values: [], full: true } => Words { keys: [], values: [], full: false },
+    Rows { width: 1, array: false, fallible: false },
+) forbids ();
+
+/// A row of these expressions, of which there is at least one.
+pub fn row(r: Rows, items: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures items.len() == 0 ==> is_err(result);
+
+example row(Rows { width: 1, array: true, fallible: true }, []) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example row(Rows { width: 1, array: true, fallible: true }, []) forbids Ok([]);
+
+/// Code that appends the row as many times as the gate says for `feature`. The push follows its
+/// reservation at once. The repetitions are written out, so that a recursive function with this
+/// code has no loop and can run on a stack of its own. With `reserved`, an expression for the
+/// rows that already have room, there is no reservation. New names begin with `prefix`.
+pub fn append(
+    gate: Gate,
+    feature: &[u8],
+    item: &[u8],
+    output: &[u8],
+    failed: &[u8],
+    prefix: &[u8],
+    reserved: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures gate.below == 0 && gate.above == 0
+        ==> match result {
+            Ok(s) => s.len() == 0,
+            Err(_) => true,
+        };
+
+example append(
+    Gate { feature: 0, threshold: 1, below: 0, above: 0 },
+    "f",
+    "r",
+    "o",
+    "e",
+    "p",
+    "",
+) admits Ok([]);
+example append(
+    Gate { feature: 0, threshold: 1, below: 0, above: 0 },
+    "f",
+    "r",
+    "o",
+    "e",
+    "p",
+    "",
+) forbids Ok([1]);

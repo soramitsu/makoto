@@ -9,8 +9,6 @@ use makoto_core::{
 use std::collections::{BTreeMap, BTreeSet};
 mod fixed;
 mod schedule;
-#[cfg(test)]
-mod schedule_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rotation {

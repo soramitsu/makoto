@@ -1,0 +1,109 @@
+use ml_draw::{normal, uniform};
+use ml_exp::exp;
+use ml_log::ln;
+use ml_real::{INFINITY, NAN};
+
+/// Below this mean or number of trials the numbers are counted one by one.
+const FEW: f64 = 30.0;
+
+pub fn gamma(shape: f64, g: &mut Rng) -> f64 {
+    if !(shape > 0.0 && shape < INFINITY) {
+        return NAN;
+    }
+    let mut factor = 1.0;
+    let mut a = shape;
+    if a < 1.0 {
+        let u = uniform(&mut g);
+        factor = exp(ln(1.0 - u) / a);
+        a = a + 1.0;
+    }
+    let d = a - 1.0 / 3.0;
+    let c = 1.0 / f64_sqrt(9.0 * d);
+    // More than 95 of 100 tries are taken, so the limit is never reached.
+    for _try in 0..1000usize {
+        let z = normal(&mut g);
+        let t = 1.0 + c * z;
+        if t > 0.0 {
+            let v = t * t * t;
+            let u = uniform(&mut g);
+            if ln(1.0 - u) < 0.5 * z * z + d - d * v + d * ln(v) {
+                return factor * d * v;
+            }
+        }
+    }
+    factor * d
+}
+
+pub fn binomial(n: u64, p: f64, g: &mut Rng) -> f64 {
+    if !(p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    let mut left = n as% f64;
+    let mut q = p;
+    let mut count = 0.0;
+    // Each pass halves the number of trials.
+    for _pass in 0..70usize {
+        if left <= FEW {
+            break;
+        }
+        // The place of trial `i` when the uniform numbers of all trials are put in order.
+        let i = f64_floor(0.5 * left) + 1.0;
+        let u = gamma(i, &mut g);
+        let v = gamma(left + 1.0 - i, &mut g);
+        let at = u / (u + v);
+        if at <= q {
+            count = count + i;
+            left = left - i;
+            q = if at < 1.0 { (q - at) / (1.0 - at) } else { 0.0 };
+        } else {
+            left = i - 1.0;
+            q = q / at;
+        }
+    }
+    let mut done = 0.0;
+    for _trial in 0..32usize {
+        if !(done < left) {
+            break;
+        }
+        let u = uniform(&mut g);
+        if u < q {
+            count = count + 1.0;
+        }
+        done = done + 1.0;
+    }
+    count
+}
+
+pub fn poisson(mean: f64, g: &mut Rng) -> f64 {
+    if !(mean >= 0.0 && mean <= 1e15) {
+        return NAN;
+    }
+    let mut left = mean;
+    let mut count = 0.0;
+    // Each pass leaves about an eighth of the mean.
+    for _pass in 0..70usize {
+        if left <= FEW {
+            break;
+        }
+        let k = f64_floor(0.875 * left);
+        let time = gamma(k, &mut g);
+        if time > left {
+            // The event `k` comes too late. The ones before it are spread evenly over its time.
+            let more = binomial((k - 1.0) as% u64, left / time, &mut g);
+            return count + more;
+        }
+        count = count + k;
+        left = left - time;
+    }
+    let end = exp(0.0 - left);
+    let mut product = 1.0;
+    for _event in 0..1000usize {
+        let u = uniform(&mut g);
+        product = product * (1.0 - u);
+        if !(product > end) {
+            break;
+        }
+        count = count + 1.0;
+    }
+    count
+}

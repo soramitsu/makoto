@@ -1,0 +1,245 @@
+use ml_matrix::{Matrix, copied, is_valid, zeros};
+use ml_model_linear::{Linear, Options, defaults, fit, fit_weighted};
+use ml_model_statistics::Weighting;
+use ml_random::{Rng, seeded};
+use ml_real::{EPSILON, ldexp};
+use ml_sum::{Pair, accumulate_product, total};
+use ml_vec::filled;
+use ml_vector::norm;
+use model_data::{counts, digits, fill_fine, fine, mix, set_column};
+
+fn standard(x: &Matrix, y: &[f64]) -> Result<Linear, Error>
+    uses alloc
+{
+    let options = defaults();
+    fit(&x, &y, &options)
+}
+
+fn larger(a: f64, b: f64) -> f64 {
+    if b > a || b != b { b } else { a }
+}
+
+/// `|a - b| / |b|` in units of 2^-52, 0 for equal numbers and two NaNs.
+fn apart(a: f64, b: f64) -> f64 {
+    if a == b || (a != a && b != b) {
+        return 0.0;
+    }
+    f64_abs(a - b) / f64_abs(b) / EPSILON
+}
+
+fn apart_all(a: &[f64], b: &[f64], from: usize) -> f64 {
+    if a.len() != b.len() || from > a.len() {
+        return ml_real::INFINITY;
+    }
+    let mut most = 0.0;
+    for i in from..a.len() {
+        most = larger(most, apart(a[i], b[i]));
+    }
+    most
+}
+
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The largest `|x_j^T W r|` over the product of the norms.
+fn slant(x: &Matrix, w: &[f64], r: &[f64]) -> f64 {
+    let (n, p) = (x.rows, x.cols);
+    if !is_valid(&x) || w.len() != n || r.len() != n {
+        return ml_real::INFINITY;
+    }
+    let mut most = 0.0;
+    for j in 0..p {
+        most = larger(most, slant_of(&x.data, n, p, j, &w, &r));
+    }
+    most
+}
+
+fn slant_of(x: &[f64], n: usize, p: usize, j: usize, w: &[f64], r: &[f64]) -> f64
+    requires x.len() == n * p && j < p && w.len() == n && r.len() == n
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut a = 0.0;
+    let mut b = 0.0;
+    for i in 0..n {
+        let v = x[i * p + j];
+        accumulate_product(&mut s, w[i] * v, r[i]);
+        a = a + w[i] * v * v;
+        b = b + w[i] * r[i] * r[i];
+    }
+    f64_abs(total(s)) / f64_sqrt(a * b) / EPSILON
+}
+
+fn all_within(h: &[f64]) -> bool {
+    for i in 0..h.len() {
+        if !(h[i] >= 0.0 && h[i] <= 1.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rows of `x` and elements of `y` repeated as often as `w` says.
+fn repeated(x: &Matrix, y: &[f64], w: &[f64]) -> Result<(Matrix, Vec<f64>), Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..w.len() {
+        if i < y.len() {
+            for c in 0..8usize {
+                if (c as% f64) < w[i] {
+                    ml_vec::push(&mut rows, i)?;
+                    ml_vec::push(&mut out, y[i])?;
+                }
+            }
+        }
+    }
+    Ok((ml_matrix_parts::take_rows(&x, &rows)?, out))
+}
+
+/// The statistics that repeated rows and counts must share.
+fn shared(f: &Linear) -> [f64; 12] {
+    let s = f.statistics;
+    [
+        s.observations,
+        s.residual_df,
+        s.residual_squares,
+        s.total_squares,
+        s.explained_squares,
+        s.deviation,
+        s.r_squared,
+        s.adjusted_r_squared,
+        s.f,
+        s.log_likelihood,
+        s.aic,
+        s.bic,
+    ]
+}
+
+fn counted(x: &Matrix, y: &[f64], g: &mut Rng) -> Result<f64, Error>
+    uses alloc
+{
+    let mut w = filled(y.len(), 1.0)?;
+    counts(&mut w, &mut g);
+    let options = Options { tolerance: None, weighting: Weighting::Frequency };
+    let short = fit_weighted(&x, &y, &w, &options)?;
+    let (rows, all) = repeated(&x, &y, &w)?;
+    let long = standard(&rows, &all)?;
+    let a = larger(
+        apart_all(&short.coefficients, &long.coefficients, 0),
+        apart_all(&short.errors, &long.errors, 0),
+    );
+    let (p, q) = (shared(&short), shared(&long));
+    Ok(larger(a, apart_all(&p, &q, 0)))
+}
+
+/// Whether multiplying column 2 by a power of two changes its coefficient and error by exactly
+/// that factor and nothing else.
+fn exactly_scaled(x: &Matrix, y: &[f64], f: &Linear) -> Result<bool, Error>
+    uses alloc
+{
+    let mut z = copied(&x)?;
+    mix(&mut z, 2, 128.0, 2, 0.0, 2);
+    let g = standard(&z, &y)?;
+    let mut b = ml_vec::copied(&f.coefficients)?;
+    let mut e = ml_vec::copied(&f.errors)?;
+    if b.len() > 2 && e.len() > 2 {
+        b[2] = ldexp(b[2], -7);
+        e[2] = ldexp(e[2], -7);
+    }
+    let one = same_bits(&g.coefficients, &b) && same_bits(&g.errors, &e) && same_bits(&g.t, &f.t);
+    let two = same_bits(&g.fitted, &f.fitted) && same_bits(&g.residuals, &f.residuals);
+    let three = same_bits(&g.leverage, &f.leverage) && same_bits(&g.inflation, &f.inflation);
+    let (p, q) = (shared(&g), shared(&f));
+    Ok(one && two && three && same_bits(&p, &q))
+}
+
+/// Multiply column 2 by 3. Its own coefficient, times 3, and the others must stay.
+fn tripled(x: &Matrix, y: &[f64], f: &Linear) -> Result<f64, Error>
+    uses alloc
+{
+    let mut z = copied(&x)?;
+    mix(&mut z, 2, 3.0, 2, 0.0, 2);
+    let mut g = standard(&z, &y)?;
+    if g.coefficients.len() > 2 && g.errors.len() > 2 {
+        g.coefficients[2] = g.coefficients[2] * 3.0;
+        g.errors[2] = g.errors[2] * 3.0;
+    }
+    Ok(larger(apart_all(&g.coefficients, &f.coefficients, 0), apart_all(&g.errors, &f.errors, 0)))
+}
+
+/// Add 3 to column 2 of whole numbers. Only the intercept may change.
+fn moved(g: &mut Rng) -> Result<f64, Error>
+    uses alloc
+{
+    let x = digits(60, 6, &mut g)?;
+    let mut y = filled(60, 0.0)?;
+    fill_fine(&mut y, &mut g);
+    let mut z = copied(&x)?;
+    mix(&mut z, 2, 1.0, 2, 3.0, 0);
+    let a = standard(&x, &y)?;
+    let b = standard(&z, &y)?;
+    let one = larger(
+        apart_all(&b.coefficients, &a.coefficients, 1),
+        apart_all(&b.errors, &a.errors, 1),
+    );
+    let (p, q) = (shared(&b), shared(&a));
+    let two = larger(apart_all(&p, &q, 0), apart_all(&b.inflation, &a.inflation, 1));
+    Ok(larger(one, larger(two, apart_all(&b.leverage, &a.leverage, 0))))
+}
+
+/// `w[i] + amount` in place.
+fn lift(w: &mut [f64], amount: f64) {
+    for i in 0..w.len() {
+        w[i] = w[i] + amount;
+    }
+}
+
+fn trial(r: &mut Report, g: &mut Rng, worst: Worst) -> Result<Worst, Error>
+    uses io, alloc
+{
+    let mut x = zeros(60, 6)?;
+    fill_fine(&mut x.data, &mut g);
+    set_column(&mut x, 0, 1.0);
+    let mut y = filled(60, 0.0)?;
+    fill_fine(&mut y, &mut g);
+    let mut w = filled(60, 0.0)?;
+    fill_fine(&mut w, &mut g);
+    lift(&mut w, 0.625);
+    let mut now = worst;
+    let options = defaults();
+    let f = fit_weighted(&x, &y, &w, &options)?;
+    now.orthogonal = larger(now.orthogonal, slant(&x, &w, &f.residuals));
+    r.expect("a leverage lies from 0 to 1", all_within(&f.leverage));
+    now.levers = larger(now.levers, apart(ml_sum::sum(&f.leverage), 6.0));
+    let again = fit_weighted(&x, &y, &w, &options)?;
+    r.expect("the same bits twice", same_bits(&again.coefficients, &f.coefficients));
+    let even = standard(&x, &y)?;
+    now.orthogonal = larger(now.orthogonal, slant(&x, &even.weights, &even.residuals));
+    let scaled = exactly_scaled(&x, &y, &even)?;
+    r.expect("a power of two times a column", scaled);
+    now.tripled = larger(now.tripled, tripled(&x, &y, &even)?);
+    let copies = counted(&x, &y, &mut g)?;
+    let shift = moved(&mut g)?;
+    now.copies = larger(now.copies, copies);
+    now.moved = larger(now.moved, shift);
+    Ok(now)
+}
+
+pub fn check(r: &mut Report, trials: usize) -> Result<Worst, Error> {
+    let mut g = seeded(4);
+    let mut worst = Worst { orthogonal: 0.0, levers: 0.0, moved: 0.0, tripled: 0.0, copies: 0.0 };
+    for i in 0..trials {
+        worst = trial(&mut r, &mut g, worst)?;
+    }
+    Ok(worst)
+}

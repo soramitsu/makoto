@@ -1,0 +1,88 @@
+use ml_decompose_independent_step::Contrast;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Independent components by the FastICA method of Hyvarinen: rows that are mixtures of
+/// independent sources, `x = mean + A s`, are taken apart again.
+///
+/// The data are whitened with the principal components of `ml_decompose`, with the divisor `n`.
+/// Then the method looks for directions in which the distribution is far from normal, because a
+/// mixture is closer to normal than its sources. The objective is the sum over the components of
+/// `(mean of G(s_k) - G0)^2`, where `G0` is the mean of `G` over a standard normal number. The
+/// search never lowers it, except by rounding. See `ml_decompose_independent_step`.
+///
+/// Order, sign and size of independent sources cannot be known. Here every source has the mean 0
+/// and the variance 1 with the divisor `n`. The components are in falling order of their part of
+/// the objective, and the leading element of each column of `A` is positive, by the rule of
+/// `ml_decompose`. At most one source may be normal. A search can end at a local maximum.
+
+#[derive(Copy)]
+pub enum Method {
+    /// All directions at once, so that no error of an early one passes to the later ones.
+    Symmetric,
+    /// One after another, each orthogonal to those before.
+    Deflation,
+}
+
+#[derive(Copy)]
+pub struct Config {
+    /// The number of components, or 0 for the rank of the data. With fewer, the components are
+    /// looked for in the space of that many principal components.
+    pub components: usize,
+    pub contrast: Contrast,
+    pub method: Method,
+    /// The number of random starts. The one with the largest objective counts.
+    pub starts: usize,
+    /// The search has converged when a whole step, before any shortening, changes no element of a
+    /// direction by more than this.
+    pub tolerance: f64,
+    /// The most iterations for each search.
+    pub limit: usize,
+}
+
+/// All components, `LogCosh`, `Symmetric`, one start, the tolerance 1e-9 and at most 1000
+/// iterations.
+pub fn defaults() -> Config;
+
+pub struct Independent {
+    pub mean: Vec<f64>,
+    /// The sources: a row for each row of the data and a column for each component.
+    pub sources: Matrix,
+    /// `A`, a row for each column of the data. `sources A^T + mean` gives the data back when all
+    /// components are kept.
+    pub mixing: Matrix,
+    /// `W`, a row for each column of the data, with `(x - mean) W = sources`.
+    pub unmixing: Matrix,
+    /// The part of the objective of each component, the largest first.
+    pub each: Vec<f64>,
+    /// The objective of the best start, and that after each iteration. For `Deflation` the
+    /// searches follow one another, each with the objective of one direction, and `begins` has
+    /// the position where each begins.
+    pub objective: Vec<f64>,
+    pub begins: Vec<usize>,
+    /// The largest fall from one element to the next within a search, or 0.
+    pub fall: f64,
+    /// The final objective of every start.
+    pub finals: Vec<f64>,
+    /// The iterations of the best start, over all its searches.
+    pub iterations: usize,
+    /// False when a search of the best start did not converge, or the iteration for the
+    /// principal components stopped at its limit.
+    pub converged: bool,
+    /// The largest derivative of the objective by a turn that is left at the end.
+    pub slope: f64,
+    /// The rank of the data, by the rule of `ml_decompose` with the solver `Automatic`.
+    pub rank: usize,
+}
+
+/// Take the rows of `x` apart, from starts drawn with `g`.
+///
+/// The errors of `ml_decompose::fit`. `Error::Domain` also for more components than the rank and
+/// for data of rank 0, and `Error::Limit` for no starts.
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Independent, Error>
+    uses alloc;
+
+/// The sources of new rows, `(x - mean) W`.
+pub fn transform(f: &Independent, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

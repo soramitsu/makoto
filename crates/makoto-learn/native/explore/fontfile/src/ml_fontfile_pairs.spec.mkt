@@ -1,0 +1,70 @@
+use ml_error::Error;
+
+/// A list or a table of kerning values for pairs of glyphs, as it lies in `kern` or `GPOS`.
+/// Positions count from the beginning of that table.
+#[derive(Copy)]
+pub struct Pairs {
+    /// `LIST`, `SETS` or `CLASSES`.
+    pub form: u8,
+    /// Subtables with the same number belong together, and only the first of them that has the
+    /// pair counts.
+    pub lookup: u32,
+    pub at: u32,
+    /// The glyphs that can stand on the left.
+    pub coverage: u32,
+    /// The classes of the glyphs on the left and on the right, for `CLASSES`.
+    pub left: u32,
+    pub right: u32,
+    /// The pairs of a list, the sets of `SETS`, or the classes on the left.
+    pub count: u32,
+    /// The classes on the right.
+    pub width: u32,
+    /// The bytes of the values of one pair, and those before the change of the advance.
+    pub step: u8,
+    pub skip: u8,
+    /// Whether the value replaces the sum of those before it, which only `kern` can ask for.
+    pub replaces: bool,
+}
+
+/// The values of `Pairs::form`: one list of all pairs, in `kern`; a list of right glyphs for each
+/// glyph on the left; and a table of values by the classes of both glyphs.
+pub const LIST: u8 = 0;
+pub const SETS: u8 = 1;
+pub const CLASSES: u8 = 2;
+
+/// The most subtables for kerning that a font may have.
+pub const MOST_SUBTABLES: usize = 1024;
+
+/// Note the lists of the table `kern` in `out`. Only horizontal lists of pairs count, the one form
+/// that TrueType on Windows knows. A table of the form that only Apple's systems read has none.
+///
+/// `Error::Format` holds the position in the table of a list that leads out of it, and
+/// `Error::Limit` means more than `MOST_SUBTABLES` lists.
+pub fn add_lists(t: &[u8], out: &mut Vec<Pairs>) -> Result<(), Error>
+    uses alloc
+    ensures t.len() < 4 ==> is_err(result);
+
+example add_lists([0, 0], [] => []) == Err(Error::Format(0));
+example add_lists([0, 0], [] => []) != Ok(());
+
+/// Note the subtables of the feature `kern` of the table `GPOS` in `out`, and return whether the
+/// font has that feature. The script is `latn`, `DFLT` in a font without it, and else the first
+/// one, always in its default language.
+///
+/// `Error::Format` holds the position in the table of what leads out of it. `Error::Limit` means
+/// more than `MOST_SUBTABLES` subtables, or a feature that names lookups more than 65,536 times
+/// or has more than 1,000,000 glyphs on the left.
+pub fn add_positions(t: &[u8], out: &mut Vec<Pairs>) -> Result<bool, Error>
+    uses alloc
+    ensures t.len() < 10 ==> is_err(result);
+
+example add_positions([0, 0], [] => []) == Err(Error::Format(0));
+example add_positions([0, 0], [] => []) != Ok(false);
+
+/// What to add to the advance of the glyph `left` before the glyph `right`, in font units. `t` is
+/// the table that `all` came from.
+pub fn kern_of(t: &[u8], all: &[Pairs], left: u16, right: u16) -> i16
+    ensures all.len() == 0 ==> result == 0;
+
+example kern_of([], [], 1, 2) == 0;
+example kern_of([], [], 1, 2) != 5;

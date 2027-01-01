@@ -46,7 +46,7 @@ polymorphic recursion and chains deeper than 64 instances.
 
 The compiler can specialize a generic record at one concrete argument list
 per package. Every use and inherent implementation must agree on that list.
-The [record tests](../crates/makoto-front/src/tests_02/collections.rs)
+The [record tests](../toolchain/front/cases_tests.txt)
 cover inconsistent arguments, nested layouts and depth through aliases.
 Multiple layouts for the same generic record, generic methods and general
 generic enum and trait implementations remain open.
@@ -88,8 +88,8 @@ at write-back (ch. 04 §9.4).
 
 General aggregate refinement aliases, spec function calls and quantifiers in
 predicates, and functional struct update remain open.
-Run `cargo test --locked --offline -p makoto-front -j2` for the front-end
-regressions. Proof and release qualification are separate gates under §4.
+Run `sh toolchain/check-tools.sh target/toolchain/makoto-seed front` for the
+front-end regressions. Proof and release qualification are separate gates under §4.
 
 ## 2. Deliverables
 
@@ -104,7 +104,7 @@ regressions. Proof and release qualification are separate gates under §4.
 | native profile | `makoto-linear/4` (appendix A3 §5), with its qualification |
 | `makoto-interp` | the semantics of ch. 03 §6.4: tasks with a seeded scheduler, the allocation oracle, the world file |
 | `makoto-cgen` | the layouts and lowering of ch. 05 §11.6; the host runtime with scheduler and context switch; recipes `/2` |
-| `ofuda`, `kamotsu` | manifest, policy and Ofuda fields of ch. 05 §11; the commands of §11.3; `emit-rust` |
+| `ofuda`, `kamotsu` | manifest, policy and Ofuda fields of ch. 05 §11; the commands of §11.3 |
 | `std` | the toolchain library, including `std::intrinsics` with every intrinsic contract |
 | frameworks | makoto-tokio, makoto-actix-web and makoto-serde-json at the acceptance level of §5 |
 
@@ -148,12 +148,12 @@ fixture checked with obligations regenerated.
 
 **Merging slices.** The [merge proof](../examples/0.2/split/src/split.proof.mkt)
 joins the two sorted slices at an ordered boundary and adds their counts for
-each value. The [interpreter test](../crates/kamotsu/tests/services_acceptance/split_merge.rs)
+each value. The [interpreter test](../toolchain/package-tests/service-merge.sh)
 compares the entire modified slice with an independently sorted copy for all 175
 valid cuts of arrays of lengths 1 through 4 over `0`, `1` and `u32::MAX`. A second
 test supplies enough ordered input for either loan and checks that extending the
 left loan by one leaves only `disjoint` open at the isolated call. Run both with
-`cargo test --locked --offline -p kamotsu --test services_acceptance split_merge`.
+`sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-merge service-mutants`.
 The current Apple ARM64 release of `split` uses `cc-macos-arm64/1` because it
 needs no host or task runtime ([ch. 05 §11.6](05-toolchain.md#116-back-end-and-runtime)).
 
@@ -172,10 +172,10 @@ failed or stalled write may end the trace with a complete line still pending.
 The property concerns bytes accepted by the host. It makes no claim about delivery
 by a peer.
 
-The [trace tests](../crates/kamotsu/tests/services_acceptance/echo_trace.rs)
-run the Makoto line framer under the interpreter and reject missing, duplicated,
-reordered and premature output. Run `cargo test --locked --offline -p kamotsu
---test services_acceptance echo_trace`. The loopback test also checks the reply
+The [framer test](../toolchain/package-tests/service-frame.sh) runs the Makoto line
+framer in the interpreter for every cut of an input into two reads.
+`toolchain/package-tests/service-trace.sh`
+rejects missing, duplicated, reordered and premature output. The loopback test also checks the reply
 through EOF once the full server builds. In the [Lean trace model](../formal/lean/audit/NativeProof/EchoTrace.lean),
 `sent_prefix` holds after every event, `exact_echo` gives the complete ordered
 output at clean EOF and `segmentation` shows that chunk boundaries do not
@@ -267,7 +267,9 @@ replays the conformance corpus of D-198.
 
 ## 7. Definition of done
 
-1. `cargo build --workspace` and `cargo test --workspace` pass with no warnings.
+1. The toolchain builds from its stored snapshot (`toolchain/bootstrap.sh`), and
+   `toolchain/check-tools.sh`, `toolchain/commands/check.sh` and
+   `toolchain/package-tests/check.sh` pass.
 2. The Lean project builds for both preludes, and the forbidden-token check passes.
 3. Fixture S2-22: the ch. 06 suite and `libraries/norito` pass under the 0.2 toolchain,
    with byte-identical Core digests.

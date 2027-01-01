@@ -1,0 +1,156 @@
+// Compare compact ChainId and PeerId framing with an encoder that does not
+// use the Makoto codecs.
+// packages: iroha_model_base
+mod probe;
+mod reference;
+use probe::Calls;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::take;
+
+fn taken(out: &mut Writer) -> Vec<u8> uses alloc {
+    let done = take(&mut out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+// The outer length covers the inner length and the label.
+fn chain_wire(label: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    reference::compact(&mut out, label.len() as u64);
+    put(&mut out, &label);
+    let inner = taken(&mut out);
+    reference::compact(&mut out, inner.len() as u64);
+    put(&mut out, &inner);
+    return taken(&mut out);
+}
+
+// The destination holds a sentinel around the record. One byte too few must
+// leave every byte alone.
+fn chain_write(calls: &mut Calls, label: &[u8], wire: &[u8], start: usize, fits: bool) {
+    let mut out = [0x93u8; 160];
+    let mut want = [0x93u8; 160];
+    let end = start + wire.len();
+    if end + 2 > 160 { probe::record(&mut calls, false); return; }
+    let capacity = if fits { end + 2 } else { end - 1 };
+    if fits { for i in 0usize..wire.len() { want[start + i] = wire[i]; } }
+    let answer = chain_id::encode(&mut out[0..capacity], start, &label);
+    let sized = match answer { Some(n) => fits && n == end, None => !fits };
+    probe::record(&mut calls, sized && equal(&out, &want));
+}
+
+fn chain_read(calls: &mut Calls, input: &[u8], start: usize, end: usize, text: usize, accept: bool) {
+    let answer = chain_id::decode(&input, start, end);
+    let same = match answer {
+        Some(label) => accept && label.start == text && label.end == end,
+        None => !accept,
+    };
+    probe::record(&mut calls, same);
+}
+
+fn chain(writes: &mut Calls, reads: &mut Calls) uses alloc {
+    let mut letters = [0u8; 129];
+    for i in 0usize..129 { letters[i] = (65 + i % 26) as u8; }
+    for n in 1usize..129 {
+        let wire = chain_wire(&letters[0..n]);
+        let start = n % 7;
+        let end = start + wire.len();
+        if wire.len() <= n || end >= 160 { probe::record(&mut writes, false); return; }
+        let text = end - n;
+        chain_write(&mut writes, &letters[0..n], &wire, start, true);
+        chain_write(&mut writes, &letters[0..n], &wire, start, false);
+        let mut input = [0x93u8; 160];
+        for i in 0usize..wire.len() { input[start + i] = wire[i]; }
+        let size = end + 1;
+        chain_read(&mut reads, &input[0..size], start, end, text, true);
+        chain_read(&mut reads, &input[0..size], start, end - 1, text, false);
+        chain_read(&mut reads, &input[0..size], start, end + 1, text, false);
+        for k in start..text {
+            input[k] = input[k] ^ 1;
+            chain_read(&mut reads, &input[0..size], start, end, text, false);
+            input[k] = input[k] ^ 1;
+        }
+        input[text] = 45;
+        chain_read(&mut reads, &input[0..size], start, end, text, false);
+    }
+}
+
+fn refused(calls: &mut Calls, label: &[u8]) {
+    let mut out = [0x93u8; 140];
+    let want = [0x93u8; 140];
+    let answer = chain_id::encode(&mut out, 3, &label);
+    probe::record(&mut calls, answer == None && equal(&out, &want));
+}
+
+fn peer_read(calls: &mut Calls, input: &[u8], start: usize, end: usize, key: &[u8; 32], accept: bool) {
+    let answer = peer_id::ed25519_key(&input, start, end);
+    let same = match answer {
+        Some(found) => accept && equal(&found, &key),
+        None => !accept,
+    };
+    probe::record(&mut calls, same);
+}
+
+fn peer(writes: &mut Calls, reads: &mut Calls, seed: usize) {
+    let mut key = [0u8; 32];
+    for i in 0usize..32 { key[i] = ((seed + 13 * i) % 256) as u8; }
+    // One length byte, a fixed count of 33, then a marker before the
+    // algorithm and before each key byte.
+    let start = seed % 7;
+    let end = start + 75;
+    let mut input = [0x93u8; 84];
+    input[start] = 74;
+    input[start + 1] = 33;
+    for i in 2usize..9 { input[start + i] = 0; }
+    for i in 0usize..33 {
+        input[start + 9 + 2 * i] = 1;
+        input[start + 10 + 2 * i] = if i == 0 { 0 } else { key[i - 1] };
+    }
+    let mut out = [0x93u8; 84];
+    let mut want = [0x93u8; 84];
+    let short = peer_id::write_ed25519(&mut out[0..end - 1], start, &key);
+    let kept = equal(&out, &want);
+    for i in start..end { want[i] = input[i]; }
+    let wrote = peer_id::write_ed25519(&mut out[0..end + 2], start, &key);
+    probe::record(&mut writes, wrote == Some(end) && equal(&out, &want));
+    probe::record(&mut writes, short == None && kept);
+    input[end] = 0;
+    let size = end + 1;
+    peer_read(&mut reads, &input[0..size], start, end, &key, true);
+    peer_read(&mut reads, &input[0..size], start, end + 1, &key, false);
+    for n in 0usize..75 { peer_read(&mut reads, &input[0..size], start, start + n, &key, false); }
+    for k in 0usize..75 {
+        if k < 11 || k % 2 == 1 {
+            input[start + k] = input[start + k] ^ 1;
+            peer_read(&mut reads, &input[0..size], start, end, &key, false);
+            input[start + k] = input[start + k] ^ 1;
+        }
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut encode = probe::calls();
+    let mut decode = probe::calls();
+    chain(&mut encode, &mut decode);
+    let long = [65u8; 129];
+    refused(&mut encode, b"");
+    refused(&mut encode, &long);
+    refused(&mut encode, b"A-");
+    refused(&mut encode, b"a/b");
+    let high = [255u8; 1];
+    refused(&mut encode, &high);
+    let mut write = probe::calls();
+    let mut read = probe::calls();
+    let seeds: [usize; 4] = [0, 1, 127, 255];
+    for i in 0usize..4 { peer(&mut write, &mut read, seeds[i]); }
+    let a = probe::report(&encode, b"chain_id::encode");
+    let b = probe::report(&decode, b"chain_id::decode");
+    let c = probe::report(&write, b"peer_id::write_ed25519");
+    let d = probe::report(&read, b"peer_id::ed25519_key");
+    if a && b && c && d { 0 } else { 1 }
+}

@@ -1,0 +1,79 @@
+// All workers use the same shared record and helpers. Every earlier
+// worker has the right spelling and path but the wrong import owner.
+fn worker(i: usize) uses io {
+    print_str("worker");
+    print_uint(i as u64);
+}
+
+fn workers(count: usize, padding: usize) uses io {
+    print_str("mod state;\n");
+    for i in 0usize..count {
+        print_str("mod ");
+        worker(i);
+        print_str(";\n");
+    }
+    print_str("fn main() {\n");
+    for i in 0usize..count {
+        print_str("    assert ");
+        worker(i);
+        print_str("::check() == 28;\n");
+    }
+    print_str("}\n#file state\n");
+    for k in 0usize..padding {
+        print_str("fn empty");
+        print_uint(k as u64);
+        print_str("() {}\n");
+    }
+    print_str("#[derive(Copy)] pub struct Ctx { pub lo: u32, pub hi: u32 }\n");
+    for j in 0usize..8 {
+        print_str("pub fn add");
+        print_uint(j as u64);
+        print_str("(n: u32) -> u32 { n + ");
+        print_uint(j as u64);
+        print_str(" }\n");
+    }
+    for i in 0usize..count {
+        print_str("#file ");
+        worker(i);
+        print_str("\n");
+        for j in 0usize..8 {
+            print_str("use state::add");
+            print_uint(j as u64);
+            print_str(";\n");
+        }
+        print_str("use state::Ctx;\n");
+        print_str("const START: u32 = 0;\ntype Limits = [u32; 2];\n");
+        print_str("#[derive(Copy)] struct Span { lo: u32, hi: u32 }\n");
+        print_str("fn run(ctx: Ctx) -> u32 {\n    let mut n = ctx.lo;\n");
+        for j in 0usize..8 {
+            print_str("    n = add");
+            print_uint(j as u64);
+            print_str("(n);\n    assert ctx.lo <= n && n <= ctx.hi;\n");
+        }
+        if padding > 0 {
+            for k in 0usize..32 { print_str("    assert ctx.lo <= n && n <= ctx.hi;\n"); }
+        }
+        print_str("    n\n}\n");
+        print_str("pub fn check() -> u32 {\n    let limits: Limits = [START, 28u32];\n");
+        print_str("    let ctx = Ctx { lo: limits[0], hi: limits[1] };\n    run(ctx)\n}\n");
+    }
+}
+
+fn main() -> u8 uses io {
+    match read_byte() {
+        Some(mode) => {
+            if mode == 100 { workers(32, 0); }         // dense
+            else if mode == 115 { workers(1, 2048); }  // sparse
+            else if mode == 102 {
+                // Overflow the optional index. Resolve Ctx lexically
+                // before encountering the duplicate alias.
+                print_str("mod state; use state::Ctx;\nfn main() {}\n");
+                print_str("fn read(ctx: Ctx) -> u32 { ctx.lo }\n");
+                print_str("#file state\n#[derive(Copy)] pub struct Ctx { pub lo: u32 }\n");
+                for i in 0usize..8192 { print_str("type Padding = [u8; 2];\n"); }
+            } else { return 1; }
+        }
+        None => { return 1; }
+    }
+    0
+}

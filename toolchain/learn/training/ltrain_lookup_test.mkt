@@ -1,0 +1,154 @@
+// Only the public messages and published report enter this checker. No
+// fitting, command or report writer modules are linked into the test.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use std::bytes::equal;
+
+fn integer(d: &Doc, root: usize, path: &[u8]) -> i64 {
+    let n = at(&d,root,&path);
+    if n == NONE || kind(&d,n) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,n)
+}
+
+fn array(d: &Doc, n: usize, count: usize) -> bool {
+    n != NONE && kind(&d,n) == cert_value::ARRAY && cert_value::size(&d,n) == count
+}
+
+fn positive(d: &Doc, n: usize) -> bool uses alloc {
+    if n == NONE { return false; }
+    if kind(&d,n) == cert_value::INTEGER { return cert_value::value(&d,n) > 0; }
+    if kind(&d,n) != cert_value::FLOAT { return false; }
+    let text = cert_value::text(&d,n);
+    match std::float_parse::parse(&text) {
+        Some(bits) => bits > 0 && bits < 0x7ff0000000000000,
+        None => false,
+    }
+}
+
+// Durations vary between runs. Require actual paired samples and the
+// matching number of calls, including the two out-of-table lookup rows.
+fn measurement(d: &Doc, n: usize, rows: i64) -> bool uses alloc {
+    let repeats = integer(&d,n,b"repeats");
+    let samples = find(&d,n,b"paired_batch_ns");
+    if integer(&d,n,b"rows") != rows || rows <= 0 || repeats <= 0 || repeats > 262144i64/rows
+        || (repeats as u64) & ((repeats-1) as u64) != 0
+        || integer(&d,n,b"calls_per_batch") != rows*repeats
+        || integer(&d,n,b"pairs") != 16 || integer(&d,n,b"warmup_pairs") != 4
+        || !text_is(&d,find(&d,n,b"order"),b"alternating-teacher-first")
+        || !text_is(&d,find(&d,n,b"measurement"),b"batch-throughput")
+        || !text_is(&d,find(&d,n,b"clock"),b"monotonic")
+        || !array(&d,samples,16) { return false; }
+    for i in 0usize..16 {
+        let pair = cert_value::nth(&d,samples,i);
+        if !array(&d,pair,2) || integer(&d,pair,b"0") <= 0 || integer(&d,pair,b"1") <= 0 { return false; }
+    }
+    positive(&d,find(&d,n,b"candidate_ns")) && positive(&d,find(&d,n,b"teacher_ns"))
+        && positive(&d,find(&d,n,b"speedup"))
+}
+
+fn report(d: &Doc, root: usize, name: &[u8], selection: &[u8]) -> bool uses alloc {
+    let tone = equal(&name,b"tone");
+    let composed = equal(&name,b"both");
+    let duplicate = equal(&name,b"duplicate");
+    let obligations = if tone { 89i64 } else if composed { 98 } else { 96 };
+    let rows = if tone { 256i64 } else if duplicate { 7 } else { 34 };
+    if !text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        || !text_is(&d,find(&d,root,b"selection"),&selection)
+        || !text_is(&d,find(&d,root,b"optimize"),b"latency")
+        || !text_is(&d,find(&d,root,b"review_digest"),b"sha256:592ba5619528dc72c9a71b0e7d5a95f763c5ccf37a0da9c14f7aea25076bc10b")
+        || integer(&d,root,b"proof.obligations") != obligations || integer(&d,root,b"proof.assumptions") != 0
+        || integer(&d,root,b"selected_attempt") != 0 || !array(&d,find(&d,root,b"attempts"),1)
+        || !cert_value::is_true(&d,at(&d,root,b"attempts.0.accepted")) { return false; }
+    let native = at(&d,root,b"attempts.0.native");
+    if equal(&selection,b"native") {
+        if !measurement(&d,native,rows) { return false; }
+    } else if !equal(&selection,b"static") || native != NONE { return false; }
+    let original = b"sha256:ddd43d4413578e629fac534d3fe98a8feb8e09fe42920cb814572e0d0cf6a203";
+    let first = b"sha256:19474cfd387417f6220d6a6a1105df639632d89199dcaa6013eee6b97c2fd50d";
+    let input = find(&d,root,b"input_sources");
+    if composed {
+        if !text_is(&d,input,&first) { return false; }
+    } else if !text_is(&d,input,&original) { return false; }
+    if tone {
+        return text_is(&d,find(&d,root,b"item"),b"tone::exact") && text_is(&d,find(&d,root,b"as"),b"tone::preview")
+            && text_is(&d,find(&d,root,b"output_sources"),&first)
+            && integer(&d,root,b"model.divisor") == 256 && integer(&d,root,b"validation.inputs") == 65536
+            && integer(&d,root,b"validation.max_error") == 1;
+    }
+    let divisor = if duplicate { 10i64 } else if equal(&name,b"stride") { 13 } else { 1000 };
+    let hits = if duplicate { 3i64 } else { 32 };
+    text_is(&d,find(&d,root,b"item"),b"search::binary_search") && text_is(&d,find(&d,root,b"as"),b"search::lookup")
+        && text_is(&d,find(&d,root,b"teacher_model"),b"sha256:75cd24921f934946a81113047f027a1c9f22f1c54d4334e870b77a0d4d2dfab5")
+        && text_is(&d,at(&d,root,b"model.family"),b"guarded-rank")
+        && integer(&d,root,b"model.divisor") == divisor && integer(&d,root,b"model.observations") == hits
+        && integer(&d,root,b"validation.direct_hits") == hits && integer(&d,root,b"validation.inputs") == rows-2
+}
+
+// The contract permits every matching index. Require the interpreter to
+// observe the exact result, and exercise a distinct admissible index too.
+fn observe(d: &Doc, row: usize, seen: &mut [u8;4]) -> bool {
+    let name = find(&d,row,b"name");
+    let index = if text_is(&d,name,b"search::@example12") { 0usize }
+        else if text_is(&d,name,b"search::@example13") { 1usize }
+        else if text_is(&d,name,b"search::@example14") { 2usize }
+        else if text_is(&d,name,b"search::@example15") { 3usize }
+        else { return true; };
+    let same = find(&d,row,b"stated_outcome_matches");
+    if seen[index] != 0 || !text_is(&d,find(&d,row,b"mode"),b"interpreter")
+        || !text_is(&d,find(&d,row,b"contract"),b"admits") || !cert_value::is_true(&d,find(&d,row,b"passed"))
+        || same == NONE || kind(&d,same) != cert_value::BOOL || cert_value::is_true(&d,same) != (index < 3) { return false; }
+    seen[index] = 1;
+    index < 3 || (text_is(&d,at(&d,row,b"difference.stated"),b"Some(0)")
+        && text_is(&d,at(&d,row,b"difference.observed"),b"Some(1)"))
+}
+
+fn check(name: &[u8], lines: &[u8], dest: &[u8], selection: &[u8]) -> bool uses alloc,fs {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let mut found = NONE;
+    let mut start = 0usize;
+    let mut seen = [0u8;4];
+    let unseen = equal(&name,b"unseen");
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let msg = cert_json::any(&lines[start..end],&mut d,&mut problem);
+        if msg == NONE || !text_is(&d,find(&d,msg,b"schema"),b"makoto.kamotsu.message.v0") { return false; }
+        let tag = find(&d,msg,b"kind");
+        if text_is(&d,tag,b"learn") {
+            if found != NONE || !text_is(&d,find(&d,msg,b"output"),&dest) { return false; }
+            found = msg;
+        }
+        if unseen && text_is(&d,tag,b"example") && !observe(&d,msg,&mut seen) { return false; }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    if unseen { return found == NONE && seen[0] == 1 && seen[1] == 1 && seen[2] == 1 && seen[3] == 1; }
+    let published = find(&d,found,b"report");
+    if published == NONE || !report(&d,published,&name,&selection) { return false; }
+    let path = cert_text::fill(b"{}/learn.json",&dest,b"",b"");
+    let saved = match std::file_snapshot::read(&path,16777216) { Ok(data) => data, Err(_) => { return false; }, };
+    let mut data = cert_value::new();
+    let root = cert_json::any(&saved,&mut data,&mut problem);
+    root != NONE && cert_value::same(&d,published,&data,root)
+}
+
+fn arg(i: usize) -> Vec<u8> uses alloc,env {
+    let path = match std::file_args::path_argument(i) { Some(s) => s, None => { return vec_new(); }, };
+    path
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let name = arg(1);
+    let lines = match std::file_args::read_argument(2,16777216) { Some(s) => s, None => { return 2; }, };
+    let dest = arg(3);
+    let selection = arg(4);
+    if check(&name,&lines,&dest,&selection) { return 0; }
+    eprint_bytes(b"unexpected command messages or published report for ");
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    1
+}

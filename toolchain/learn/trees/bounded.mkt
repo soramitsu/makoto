@@ -1,0 +1,308 @@
+// Fit a leaf wherever the label range is at most twice the error.
+// Each segment stores first key, last key, minimum and maximum label.
+const MAX_LEAVES: usize = 256;
+const MAX_LOOKAHEAD_VISITS: usize = 4194304;
+
+fn midpoint(a: u8, b: u8) -> u8 {
+    (((a as usize)+(b as usize))/2) as u8
+}
+
+// Append one complete key group. Taking the longest feasible prefix
+// never increases the number of segments needed for the suffix.
+fn append(pieces: &mut [u8], n: usize, key: u8, low: u8, high: u8, span: usize, limit: usize) -> usize {
+    if (high-low) as usize > span { return 0; }
+    if n != 0 {
+        let lo = if low < pieces[4*n-2] { low } else { pieces[4*n-2] };
+        let hi = if high > pieces[4*n-1] { high } else { pieces[4*n-1] };
+        if (hi-lo) as usize <= span {
+            pieces[4*n-3] = key;
+            pieces[4*n-2] = lo;
+            pieces[4*n-1] = hi;
+            return n;
+        }
+    }
+    if n == limit { return 0; }
+    pieces[4*n] = key;
+    pieces[4*n+1] = key;
+    pieces[4*n+2] = low;
+    pieces[4*n+3] = high;
+    n+1
+}
+
+// Ordered one-dimensional samples need no histogram. Return a count
+// above the limit to request the unordered scan.
+fn ordered(x: &[u8], y: &[u8], span: usize, pieces: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < y.len() {
+        let key = x[i];
+        let mut low = y[i];
+        let mut high = low;
+        i += 1;
+        while i < y.len() && x[i] == key {
+            if y[i] < low { low = y[i]; }
+            if y[i] > high { high = y[i]; }
+            i += 1;
+        }
+        if i < y.len() && x[i] < key { return MAX_LEAVES+1; }
+        n = append(&mut pieces,n,key,low,high,span,MAX_LEAVES);
+        if n == 0 { return 0; }
+    }
+    n
+}
+
+// Byte-key histograms give the sorted groups directly. A missing key
+// keeps its minimum above its maximum. root == width selects all rows.
+fn segments(x: &[u8], y: &[u8], width: usize, feature: usize, root: usize,
+            cut: u8, right: bool, span: usize, limit: usize, pieces: &mut [u8]) -> usize {
+    let mut low = [255u8;256];
+    let mut high = [0u8;256];
+    let mut first = 255usize;
+    let mut last = 0usize;
+    for i in 0usize..y.len() {
+        if root < width && (x[i*width+root] > cut) != right { continue; }
+        let key = x[i*width+feature] as usize;
+        if key < first { first = key; }
+        if key > last { last = key; }
+        if y[i] < low[key] { low[key] = y[i]; }
+        if y[i] > high[key] { high[key] = y[i]; }
+        if (high[key]-low[key]) as usize > span { return 0; }
+    }
+    let mut n = 0usize;
+    for key in first..(last+1) {
+        if low[key] > high[key] { continue; }
+        n = append(&mut pieces,n,key as u8,low[key],high[key],span,limit);
+        if n == 0 { return 0; }
+    }
+    n
+}
+
+// Keep the earliest feature on a tie. The first byte of the selection
+// is the feature number, followed by the winning segments.
+fn projected(x: &[u8], y: &[u8], width: usize, root: usize, cut: u8, right: bool,
+             span: usize, limit: usize, best: &mut [u8]) -> usize {
+    let mut pieces = [0u8;1024];
+    let mut count = 0usize;
+    let mut cap = limit;
+    for f in 0usize..width {
+        let n = segments(&x,&y,width,f,root,cut,right,span,cap,&mut pieces);
+        if n == 0 { continue; }
+        best[0] = f as u8;
+        for j in 0usize..(4*n) { best[1+j] = pieces[j]; }
+        count = n;
+        if n == 1 { break; }
+        cap = n-1;
+    }
+    count
+}
+
+// Postorder with floor(n/2) pieces on the left. At most eight levels
+// of splits suffice for the 256 distinct byte keys.
+fn balance(out: &mut [u64], feature: usize, pieces: &[u8]) -> usize {
+    if pieces.len() == 4 { return nodes::leaf(&mut out,midpoint(pieces[2],pieces[3])); }
+    let split = 4*(pieces.len()/8);
+    let cut = midpoint(pieces[split-3],pieces[split]);
+    let a = balance(&mut out,feature,&pieces[0..split]);
+    let b = balance(&mut out,feature,&pieces[split..pieces.len()]);
+    nodes::branch(&mut out,feature,cut,a,b)
+}
+
+// Try all root cuts only if the entire sweep fits the visit budget.
+// The first depth-two candidate of a given size wins, and the original
+// one-coordinate tree wins a tie against every candidate here.
+fn lookahead(x: &[u8], y: &[u8], width: usize, span: usize, leaves: usize, out: &mut [u64]) -> bool {
+    let mut seen = [0u8;4096];
+    let mut distinct = 0usize;
+    for i in 0usize..y.len() {
+        for f in 0usize..width {
+            let at = 256*f+(x[i*width+f] as usize);
+            if seen[at] == 0 { distinct += 1; seen[at] = 1; }
+        }
+    }
+    if distinct-width > MAX_LOOKAHEAD_VISITS/y.len()/width/2 { return false; }
+    let mut left = [0u8;9];
+    let mut right = [0u8;9];
+    let mut best = leaves;
+    for f in 0usize..width {
+        let mut previous = 256usize;
+        for key in 0usize..256 {
+            if seen[256*f+key] == 0 { continue; }
+            let prior = previous;
+            previous = key;
+            if prior == 256 { continue; }
+            let cut = midpoint(prior as u8,key as u8);
+            let n = projected(&x,&y,width,f,cut,false,span,2,&mut left);
+            if n == 0 { continue; }
+            let m = projected(&x,&y,width,f,cut,true,span,2,&mut right);
+            if m == 0 || n+m >= best { continue; }
+            best = n+m;
+            out[0] = 0;
+            let a = balance(&mut out,left[0] as usize,&left[1..1+4*n]);
+            let b = balance(&mut out,right[0] as usize,&right[1..1+4*m]);
+            nodes::branch(&mut out,f,cut,a,b);
+            if best == 3 { return true; }
+        }
+    }
+    best < leaves
+}
+
+pub fn fit(x: &[u8], y: &[u8], width: usize, error: usize, out: &mut [u64]) -> bool {
+    if out.len() == 0 { return false; }
+    out[0] = 0;
+    if !nodes::valid(&x,&y,width) { return false; }
+    refit(&x,&y,width,error,&mut out)
+}
+
+// Unlike greedy growth, the interval search retains key histograms
+// rather than row indices. It can refit on the whole observation set.
+pub fn refit(x: &[u8], y: &[u8], width: usize, error: usize, out: &mut [u64]) -> bool {
+    if out.len() == 0 { return false; }
+    out[0] = 0;
+    if out.len() < nodes::WORDS || error > 255 || width == 0 || width > 16
+        || y.len() == 0 || y.len() > 65536 || x.len() != width*y.len() { return false; }
+    let span = 2*error;
+    let mut best = [0u8;1025];
+    let mut n = MAX_LEAVES+1;
+    if width == 1 { n = ordered(&x,&y,span,&mut best[1..1025]); }
+    if n > MAX_LEAVES {
+        n = projected(&x,&y,width,width,0,false,span,MAX_LEAVES,&mut best);
+    }
+    let leaves = if n == 0 { MAX_LEAVES+1 } else { n };
+    if width > 1 && leaves > 3 && lookahead(&x,&y,width,span,leaves,&mut out) { return true; }
+    if n == 0 { return false; }
+    balance(&mut out,best[0] as usize,&best[1..1+4*n]);
+    true
+}
+
+// Independent small-domain oracle. Enumerate both the cuts and the
+// eligible constant predictions rather than using the range criterion.
+fn feasible(y: &[u8], error: usize) -> bool {
+    for value in 0usize..4 {
+        let mut ok = true;
+        for i in 0usize..y.len() {
+            let label = y[i] as usize;
+            if label > value+error || value > label+error { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    false
+}
+
+fn optimum(y: &[u8], error: usize) -> usize {
+    let mut best = 6usize;
+    for cuts in 0usize..16 {
+        let mut start = 0usize;
+        let mut leaves = 0usize;
+        for end in 1usize..6 {
+            if end == 5 || ((cuts >> ((end-1) as u32)) & 1) != 0 {
+                if !feasible(&y[start..end],error) { break; }
+                leaves += 1;
+                start = end;
+            }
+        }
+        if start == 5 && leaves < best { best = leaves; }
+    }
+    best
+}
+
+#[test]
+fn minimum_leaves_for_every_five_point_table() {
+    let x = [0u8,1,2,3,4];
+    let mut y = [0u8;5];
+    let mut out = [0u64;2045];
+    for bits in 0usize..1024 {
+        for i in 0usize..5 { y[i] = ((bits >> ((2*i) as u32)) & 3) as u8; }
+        for error in 0usize..3 {
+            assert fit(&x,&y,1,error,&mut out);
+            assert out[0] == (2*optimum(&y,error)-1) as u64;
+            for i in 0usize..5 {
+                let actual = nodes::predict(&out,&x[i..i+1]) as usize;
+                assert actual <= (y[i] as usize)+error && y[i] as usize <= actual+error;
+            }
+        }
+    }
+}
+
+#[test]
+fn tied_keys_midpoints_and_order() {
+    let x = [0u8,1,2,3,4,5];
+    let y = [0u8,0,0,2,3,5];
+    let mut out = [0u64;2045];
+    assert fit(&x,&y,1,1,&mut out);
+    assert out[0] == 3 && out[10] == 3 && out[2] == 1 && out[6] == 4;
+    let reversed = [255u8,255,0];
+    let labels = [4u8,2,0];
+    assert fit(&reversed,&labels,1,1,&mut out);
+    assert out[0] == 3 && out[10] == 127 && out[2] == 0 && out[6] == 3;
+    assert !fit(&reversed,&labels,1,0,&mut out) && out[0] == 0;
+    let endpoints = [0u8,255];
+    let tied = [7u8,7];
+    assert !fit(&tied,&endpoints,1,127,&mut out);
+    assert fit(&tied,&endpoints,1,128,&mut out);
+    assert out[0] == 1 && out[2] == 127;
+    assert !fit(&tied,&endpoints,1,256,&mut out);
+    assert !fit(&tied,&endpoints,2,0,&mut out);
+    assert !fit(&tied,&endpoints,1,128,&mut out[0..2044]);
+}
+
+#[test]
+fn all_byte_keys_and_conflicting_duplicate() {
+    let mut x = [255u8;257];
+    let mut y = [0u8;257];
+    for i in 0usize..256 {
+        x[i] = i as u8;
+        y[i] = (i%2) as u8;
+    }
+    let mut out = [0u64;2045];
+    assert fit(&x[0..256],&y[0..256],1,0,&mut out);
+    assert out[0] == 511 && nodes::depth(&out) == 8;
+    for i in 0usize..256 { assert nodes::predict(&out,&x[i..i+1]) == y[i]; }
+    assert !fit(&x,&y,1,0,&mut out);
+}
+
+#[test]
+fn prefer_projection_on_tie_and_smaller_lookahead() {
+    let x = [0u8,0, 0,1, 1,2, 1,3];
+    let y = [0u8,1,2,3];
+    let mut out = [0u64;2045];
+    // A split on column zero followed by column one also fits in four.
+    assert fit(&x,&y,2,0,&mut out);
+    assert out[0] == 7 && out[25] == 1 && out[26] == 1;
+    let grid = [0u8,0, 0,255, 10,0, 10,255];
+    let labels = [0u8,0,1,2];
+    assert fit(&grid,&labels,2,0,&mut out);
+    assert out[0] == 5 && out[17] == 0 && out[18] == 5 && out[13] == 1 && out[14] == 127;
+    for i in 0usize..4 { assert nodes::predict(&out,&grid[2*i..2*i+2]) == labels[i]; }
+}
+
+#[test]
+fn xor_behind_seven_noise_features() {
+    let mut x = [0u8;4608];
+    let mut y = [0u8;512];
+    for i in 0usize..512 {
+        for j in 0usize..9 { x[9*i+j] = ((i >> (j as u32)) & 1) as u8; }
+        y[i] = x[9*i+7] ^ x[9*i+8];
+    }
+    let mut out = [0u64;2045];
+    assert fit(&x,&y,9,0,&mut out);
+    assert out[0] == 7 && nodes::depth(&out) == 2;
+    assert out[25] == 7 && out[9] == 8 && out[21] == 8;
+    for i in 0usize..512 { assert nodes::predict(&out,&x[9*i..9*i+9]) == y[i]; }
+}
+
+#[test]
+fn lookahead_budget_applies_to_the_whole_sweep() {
+    let mut x = [0u8;12288];
+    let mut y = [0u8;4096];
+    for i in 0usize..4096 {
+        x[3*i] = ((i/4)%169) as u8;
+        x[3*i+1] = ((i/2)%2) as u8;
+        x[3*i+2] = (i%2) as u8;
+        y[i] = x[3*i+1] ^ x[3*i+2];
+    }
+    // 168 + 1 + 1 cuts fit. A single extra key exceeds the budget.
+    let mut out = [0u64;2045];
+    assert fit(&x,&y,3,0,&mut out) && nodes::depth(&out) == 2;
+    x[12285] = 169;
+    assert !fit(&x,&y,3,0,&mut out) && out[0] == 0;
+}

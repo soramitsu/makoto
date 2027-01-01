@@ -104,14 +104,14 @@ verify_imports() {
     jq -cnS --arg phase "$1" --slurpfile bound "$2" --slurpfile compiled "$3" \
         '{$phase,bound:$bound[0],compiled:$compiled[0]}' >"$work/inputs"
     "$driver" imports "$work/inputs" >"$work/pair"
-    "$MAKOTO_MODULE_IDENTITY" compare "$work/pair" >/dev/null
+    confirm "$MAKOTO_MODULE_IDENTITY" compare "$work/pair"
 }
 models() {
     sh "$release/crc_schedule/linked.sh" "$work/image" "$phase" "$@" >"$work/models"
     jq -er '.modules|to_entries[]|[.key,.value[0],.value[1]]|@tsv' "$work/models" >"$work/jobs"
 }
 projection() {
-    [[ $1 =~ ^[0-9]+$ && $2 =~ ^[A-Za-z][A-Za-z_0-9]*$ ]]
+    [[ $1 =~ ^[0-9]+$ && $2 =~ ^[A-Za-z][A-Za-z_0-9]*$ ]] || return 1
     jq -ejr --argjson i "$1" --arg name "$2" \
         '.modules[$i]|select(.[1]==$name)|.[2]|select(type=="string")' "$work/models" >"$work/source"
 }
@@ -149,7 +149,7 @@ read_proof() {
         fi
         endpoint=$name
     done <"$work/jobs"
-    [[ -z $predecessor && -n $endpoint ]]
+    [[ -z $predecessor && -n $endpoint ]] || return 1
     jq -cS --slurpfile models "$work/models" '.+$models[0].detail' "$work/base" >"$work/report"
     filename=crc-read-${phase//_/-}.json
 }

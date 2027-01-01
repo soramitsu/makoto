@@ -1,0 +1,174 @@
+// Independent checked Core fragments for the Lean value printer.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use lean_expr::rvalue;
+
+fn array(n: usize, repeat: bool) -> Option<Vec<u8>> uses alloc {
+    let mut doc = writer();
+    put(&mut doc,b"{\"dst\":{\"Array\":[{\"Int\":\"U8\"},");
+    number(&mut doc,n as u64);
+    put(&mut doc,b"]},\"locals\":[{\"ty\":{\"Array\":[{\"Int\":\"U8\"},129]}},{\"ty\":{\"Int\":\"Usize\"}}],\"rv\":{");
+    if repeat {
+        put(&mut doc,b"\"Repeat\":{\"elem\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"1\"}}},\"len\":");
+        number(&mut doc,n as u64);
+        put(&mut doc,b"}");
+    } else {
+        put(&mut doc,b"\"Array\":[");
+        for i in 0usize..n {
+            if i > 0 { put(&mut doc,b","); }
+            put(&mut doc,b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"");
+            number(&mut doc,i as u64);
+            put(&mut doc,b"\"}}}");
+        }
+        put(&mut doc,b"]");
+    }
+    put(&mut doc,b"}}");
+    let d = finish(doc)?;
+    rvalue(&d,field(&d,0,b"locals"),field(&d,0,b"rv"),field(&d,0,b"dst"))
+}
+
+fn dynamic() -> Option<()> uses alloc {
+    let mut doc = writer();
+    put(&mut doc,b"{\"bad\":{\"local\":0,\"proj\":[{\"Index\":0}]},");
+    put(&mut doc,b"\"len\":{\"Len\":{\"local\":0,\"proj\":[]}},");
+    put(&mut doc,b"\"load\":{\"Load\":{\"local\":0,\"proj\":[{\"Index\":1}]}},");
+    put(&mut doc,b"\"locals\":[{\"ty\":{\"Array\":[{\"Int\":\"U8\"},129]}},{\"ty\":{\"Int\":\"Usize\"}}]}");
+    let d = finish(doc)?;
+    let locals = field(&d,0,b"locals");
+    let t = field(&d,item(&d,locals,0),b"ty");
+    let ty = lean_terms::ty(&d,t)?;
+    assert equal(&ty,b"(Vector (BitVec 8) 129)");
+    let rv = field(&d,0,b"load");
+    let cell = field(&d,rv,b"Load");
+    let loaded = lean_places::load(&d,locals,cell)?;
+    assert equal(&loaded,b"(Vector.getD v0 v1.toNat default)");
+    let term = rvalue(&d,locals,rv,item(&d,field(&d,t,b"Array"),0))?;
+    assert equal(&term,&loaded);
+    let stored = lean_places::store(&d,locals,cell,b"x")?;
+    assert equal(&stored,b"(Vector.setIfInBounds v0 v1.toNat x)");
+    let length = rvalue(&d,locals,field(&d,0,b"len"),field(&d,item(&d,locals,1),b"ty"))?;
+    assert equal(&length,b"(129 : BitVec 64)");
+    let bad = lean_places::load(&d,locals,field(&d,0,b"bad"));
+    match bad {
+        Some(_) => { return None; },
+        None => { },
+    }
+    Some(())
+}
+
+fn lengths() -> Option<()> uses alloc {
+    let small = array(16,false)?;
+    assert std::bytes::starts_with(&small,b"((0 : BitVec 8),");
+    let vector = array(17,false)?;
+    assert std::bytes::starts_with(&vector,b"(#[(0 : BitVec 8),");
+    let leaf = array(128,false)?;
+    assert std::bytes::occurrences(&leaf,b"Vector.append") == 0;
+    let large = array(129,false)?;
+    assert std::bytes::starts_with(&large,b"(Vector.append (n := 64) (m := 65) ");
+    assert std::bytes::occurrences(&large,b"(63 : BitVec 8)].toVector) (#[(64 : BitVec 8)") == 1;
+    assert std::bytes::ends_with(&large,b"(128 : BitVec 8)].toVector))");
+    assert std::bytes::occurrences(&large,b" : BitVec 8)") == 129;
+    dynamic()?;
+    let two = array(2,true)?;
+    let many = array(129,true)?;
+    assert equal(&two,b"((1 : BitVec 8), (1 : BitVec 8))");
+    assert equal(&many,b"(Vector.replicate 129 (1 : BitVec 8))");
+    Some(())
+}
+
+#[test]
+fn long_array_literals_and_dynamic_indices_keep_the_exact_length() uses alloc {
+    assert lengths() == Some(());
+}
+
+fn empty_and_singleton() -> Option<()> uses alloc {
+    let empty = array(0,false)?;
+    let single = array(1,false)?;
+    let no_copies = array(0,true)?;
+    let one_copy = array(1,true)?;
+    assert equal(&empty,b"()") && equal(&single,b"(0 : BitVec 8)");
+    assert equal(&no_copies,b"()") && equal(&one_copy,b"(1 : BitVec 8)");
+    Some(())
+}
+
+#[test]
+fn empty_and_singleton_arrays_reduce_as_products() uses alloc {
+    assert empty_and_singleton() == Some(());
+}
+
+// The destination selects the annotation on None and Variant. Other
+// expressions derive their spelling from the checked source operands.
+fn expression(rv: &[u8], dst: usize) -> Option<Vec<u8>> uses alloc {
+    let mut doc = writer();
+    put(&mut doc,b"{\"locals\":[{\"ty\":{\"Int\":\"I8\"}},{\"ty\":{\"Int\":\"U8\"}},");
+    put(&mut doc,b"{\"ty\":{\"Option\":{\"Int\":\"U8\"}}},{\"ty\":{\"Enum\":0}},");
+    put(&mut doc,b"{\"ty\":{\"Refined\":1}},{\"ty\":{\"Enum\":2}}],\"rv\":");
+    put(&mut doc,&rv);
+    put(&mut doc,b",\"types\":[{\"Enum\":{\"variants\":[\"A\",\"B\",\"C\"]}},");
+    put(&mut doc,b"{\"Refine\":{\"base\":{\"Int\":\"I8\"}}},{\"Enum\":{\"variants\":[\"Only\"]}}]}");
+    let d = finish(doc)?;
+    let locals = field(&d,0,b"locals");
+    rvalue(&d,locals,field(&d,0,b"rv"),field(&d,item(&d,locals,dst),b"ty"))
+}
+
+fn expect(rv: &[u8], dst: usize, wanted: &[u8]) uses alloc {
+    let answer = expression(&rv,dst);
+    match answer {
+        Some(text) => { assert equal(&text,&wanted); },
+        None => { assert false; },
+    }
+}
+
+fn refuse(rv: &[u8]) uses alloc {
+    let answer = expression(&rv,0);
+    match answer {
+        Some(_) => { assert false; },
+        None => { },
+    }
+}
+
+#[test]
+fn signed_operators_and_refined_comparisons_use_the_left_type() uses alloc {
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Div\",\"rhs\":{\"Copy\":0}}}",0,b"(BitVec.sdiv v0 v0)");
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Rem\",\"rhs\":{\"Copy\":0}}}",0,b"(BitVec.srem v0 v0)");
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Shr\",\"rhs\":{\"Copy\":1}}}",0,b"(BitVec.sshiftRight' v0 v1)");
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":4},\"op\":\"Gt\",\"rhs\":{\"Copy\":0}}}",0,b"(BitVec.slt v0 v4)");
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Le\",\"rhs\":{\"Copy\":4}}}",0,b"(BitVec.sle v0 v4)");
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":1},\"op\":\"Ge\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"3\"}}}}}",1,
+           b"(decide ((3 : BitVec 8) ≤ v1))");
+    expect(b"{\"Binary\":{\"lhs\":{\"Copy\":1},\"op\":\"AddWrap\",\"rhs\":{\"Copy\":1}}}",1,b"(v1 + v1)");
+    expect(b"{\"Cast\":{\"arg\":{\"Copy\":0},\"to\":\"U16\",\"wrapping\":false}}",1,b"(BitVec.signExtend 16 v0)");
+    expect(b"{\"Cast\":{\"arg\":{\"Copy\":1},\"to\":\"I16\",\"wrapping\":true}}",0,b"(BitVec.zeroExtend 16 v1)");
+    expect(b"{\"Unary\":{\"arg\":{\"Copy\":0},\"op\":\"BitNot\"}}",0,b"(~~~v0)");
+}
+
+#[test]
+fn options_and_enums_distinguish_identical_payloads() uses alloc {
+    expect(b"\"None\"",2,b"(Option.none : (Option (BitVec 8)))");
+    expect(b"{\"Some\":{\"Copy\":1}}",2,b"(Option.some v1)");
+    expect(b"{\"Tag\":{\"local\":2,\"proj\":[]}}",1,b"(if Option.isSome v2 then (1 : BitVec 32) else (0 : BitVec 32))");
+    expect(b"{\"Tag\":{\"local\":3,\"proj\":[]}}",1,
+           b"((Sum.elim (fun _ => (0 : BitVec 32)) (Sum.elim (fun _ => (1 : BitVec 32)) (fun _ => (2 : BitVec 32)))) v3)");
+    expect(b"{\"Variant\":{\"index\":1,\"ty\":0}}",3,b"((Sum.inr (Sum.inl ())) : (Unit ⊕ Unit ⊕ Unit))");
+    expect(b"{\"Tag\":{\"local\":5,\"proj\":[]}}",1,b"(0 : BitVec 32)");
+    refuse(b"{\"Tag\":{\"local\":0,\"proj\":[]}}");
+    refuse(b"{\"Variant\":{\"index\":3,\"ty\":0}}");
+}
+
+#[test]
+fn unsupported_operands_and_unparsed_literals_produce_no_term() uses alloc {
+    expect(b"{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"I8\",\"value\":\"-1\"}}}}",0,b"(255 : BitVec 8)");
+    expect(b"{\"Coerce\":{\"Copy\":4}}",0,b"v4");
+    refuse(b"{\"Use\":{\"Move\":0}}");
+    refuse(b"{\"Use\":{\"Const\":{\"Bytes\":[1]}}}");
+    refuse(b"{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"I8\",\"value\":\"128\"}}}}");
+    refuse(b"{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"0)\\n#check False\"}}}}");
+    refuse(b"{\"Array\":[{\"Copy\":1},{\"Move\":1}]}");
+    refuse(b"{\"Unbox\":{\"Copy\":1}}");
+    refuse(b"{\"Unpack\":{\"Copy\":1}}");
+}

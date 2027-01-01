@@ -1,0 +1,313 @@
+// Edit and inspect the generated C translation behind the two joint builds.
+//
+//   model PROFILE CHOICES REPLY SPANS MODEL    put the two checked size
+//                                              choices into the translation
+//   compare CHOICES SPANS OLD SPANS NEW        require that nothing else
+//                                              changed
+//   bodies NAMES SPANS MODEL                   the definitions with these
+//                                              names
+//
+// SPANS is the output of `compiler_views index` for the following file.
+// REPLY is the output of `choice_trials patch`. Its first line has the
+// digest of the edited translation and the two replacement definitions.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn refuse(reason: &mut Vec<u8>, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let kept = std::bytes::append(&mut reason,&text);
+    None
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,67108864)?;
+    std::json_object::checked(&raw)
+}
+
+fn model(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(i,536870912)
+}
+
+fn field(doc: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let table = index(&doc,0)?;
+    get(&table,&name)
+}
+
+// The byte range of one definition. An index must lie within the source.
+fn range(spans: &[u8], at: usize, size: usize) -> Option<[usize;2]> uses alloc {
+    let a = unsigned(&spans,item(&spans,at,0))?;
+    let b = unsigned(&spans,item(&spans,at,1))?;
+    if a > b || b > size as u64 { return None; }
+    Some([a as usize,b as usize])
+}
+
+// Name number i of a list that starts at position at.
+fn name_at(plan: &[u8], at: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&plan,at)?;
+    if i >= rows.len() { return None; }
+    string(&plan,rows[i])
+}
+
+// Replace the only occurrence of the temporary name in a definition.
+fn renamed(reason: &mut Vec<u8>, body: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let marked = concat(b"new_",&name)?;
+    let i = find(&body,&marked,0);
+    if i >= body.len() || marked.len() > body.len()-i { return refuse(&mut reason,b"ambiguous replacement"); }
+    let end = i+marked.len();
+    if end < body.len() && find(&body,&marked,end) < body.len() {
+        return refuse(&mut reason,b"ambiguous replacement");
+    }
+    let mut out = writer();
+    put(&mut out,&body[0..i]);
+    put(&mut out,&name);
+    put(&mut out,&body[end..body.len()]);
+    finish(out)
+}
+
+fn joint(reason: &mut Vec<u8>, profile: &[u8], plan: &[u8], reply: &[u8], spans: &[u8], code: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let original_at = field(&profile,b"original")?;
+    let original = string(&profile,original_at)?;
+    let model_at = field(&profile,b"model")?;
+    let expected = string(&profile,model_at)?;
+    let before = hex(&code);
+    if !equal(&before,&original) {
+        return refuse(&mut reason,b"expected the repaired dispatch translation");
+    }
+    let end = find(&reply,b"\n",0);
+    if end > reply.len() { return None; }
+    let head = std::json_object::checked(&reply[0..end])?;
+    let parts = array_offsets(&head,0)?;
+    if parts.len() != 2 { return None; }
+    let pin = string(&head,parts[0])?;
+    if !equal(&pin,&expected) { return refuse(&mut reason,b"choice policy drift"); }
+    let texts = array_offsets(&head,parts[1])?;
+    let choices = field(&plan,b"choices")?;
+    let names = array_offsets(&plan,choices)?;
+    if texts.len() != 2 || names.len() != 2 { return None; }
+    let left = string(&plan,names[0])?;
+    let right = string(&plan,names[1])?;
+    let new_left = string(&head,texts[0])?;
+    let new_right = string(&head,texts[1])?;
+    let first = renamed(&mut reason,&new_left,&left)?;
+    let second = renamed(&mut reason,&new_right,&right)?;
+    let table = index(&spans,0)?;
+    let left_at = get(&table,&left)?;
+    let right_at = get(&table,&right)?;
+    let a = range(&spans,left_at,code.len())?;
+    let b = range(&spans,right_at,code.len())?;
+    let mut out = writer();
+    if a[0] <= a[1] && a[1] <= b[0] && b[0] <= b[1] && b[1] <= code.len() {
+        put(&mut out,&code[0..a[0]]);
+        put(&mut out,&first);
+        put(&mut out,&code[a[1]..b[0]]);
+        put(&mut out,&second);
+        put(&mut out,&code[b[1]..code.len()]);
+    } else if b[0] <= b[1] && b[1] <= a[0] && a[0] <= a[1] && a[1] <= code.len() {
+        put(&mut out,&code[0..b[0]]);
+        put(&mut out,&second);
+        put(&mut out,&code[b[1]..a[0]]);
+        put(&mut out,&first);
+        put(&mut out,&code[a[1]..code.len()]);
+    } else { return None; }
+    let edited = finish(out)?;
+    let after = hex(&edited);
+    if !equal(&after,&expected) { return refuse(&mut reason,b"wrong integrated model"); }
+    Some(edited)
+}
+
+// JSON list of the other definitions that call this one, in source order.
+fn callers(code: &[u8], spans: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let call = concat(&name,b"(")?;
+    let entries = std::json_value::member_offsets(&spans,0)?;
+    let mut out = writer();
+    let mut found = false;
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let s = range(&spans,entries[i].value,code.len())?;
+        if s[0] > s[1] || s[1] > code.len() { return None; }
+        let user = string(&spans,entries[i].key)?;
+        if !equal(&user,&name) && find(&code[0..s[1]],&call,s[0]) < s[1] {
+            if found { put(&mut out,b","); }
+            let text = std::json_string::encode(&user)?;
+            put(&mut out,&text);
+            found = true;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The two expected callers of a choice are neighbors in the target list.
+fn expected_callers(users: &[u8], plan: &[u8], right: bool) -> Option<bool> uses alloc {
+    let targets = field(&plan,b"targets")?;
+    let rows = array_offsets(&users,0)?;
+    if rows.len() != 2 { return Some(false); }
+    let a = string(&users,rows[0])?;
+    let b = string(&users,rows[1])?;
+    let c = name_at(&plan,targets,if right { 2 } else { 0 })?;
+    let d = name_at(&plan,targets,if right { 3 } else { 1 })?;
+    Some((equal(&a,&c) && equal(&b,&d)) || (equal(&a,&d) && equal(&b,&c)))
+}
+
+fn digests(prior: &[u8], current: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = hex(&prior);
+    let b = hex(&current);
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&a);
+    put(&mut out,b"\",\"");
+    put(&mut out,&b);
+    put(&mut out,b"\"]");
+    finish(out)
+}
+
+// Definitions keep their names and order.
+fn same_inventory(left: &[u8], right: &[u8]) -> Option<bool> uses alloc {
+    let a = std::json_value::member_offsets(&left,0)?;
+    let b = std::json_value::member_offsets(&right,0)?;
+    if a.len() != b.len() { return Some(false); }
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() { return None; }
+        if !std::json_value::same_encoded(&left,a[i].key,&right,b[i].key) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn compare(reason: &mut Vec<u8>, plan: &[u8], left: &[u8], prior: &[u8], right: &[u8], current: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let choices = field(&plan,b"choices")?;
+    let first = name_at(&plan,choices,0)?;
+    let second = name_at(&plan,choices,1)?;
+    let same = same_inventory(&left,&right)?;
+    if !same { return refuse(&mut reason,b"changed generated symbol inventory"); }
+    let before = std::json_value::member_offsets(&left,0)?;
+    let after = std::json_value::member_offsets(&right,0)?;
+    let mut pos = 0usize;
+    let mut end = 0usize;
+    let mut changed: Vec<u8> = vec_new();
+    let mut calls: Vec<u8> = vec_new();
+    let mut edits = 0usize;
+    for i in 0usize..before.len() {
+        if i >= before.len() || i >= after.len() { return None; }
+        let name = string(&left,before[i].key)?;
+        let b = range(&left,before[i].value,prior.len())?;
+        let a = range(&right,after[i].value,current.len())?;
+        if pos > b[0] || b[0] > b[1] || b[1] > prior.len() ||
+           end > a[0] || a[0] > a[1] || a[1] > current.len() { return None; }
+        if !equal(&prior[pos..b[0]],&current[end..a[0]]) {
+            let text = concat(b"unexpected edit before ",&name)?;
+            return refuse(&mut reason,&text);
+        }
+        if !equal(&prior[b[0]..b[1]],&current[a[0]..a[1]]) {
+            let known = equal(&name,&second) || equal(&name,&first);
+            // Report edits between definitions first.
+            if !known || edits >= 2 { edits = 3; } else { edits += 1; }
+            let pair = digests(&prior[b[0]..b[1]],&current[a[0]..a[1]])?;
+            add(&mut changed,&name,&pair,false)?;
+            let users = callers(&current,&right,&name)?;
+            add(&mut calls,&name,&users,false)?;
+        }
+        pos = b[1];
+        end = a[1];
+    }
+    if pos > prior.len() || end > current.len() { return None; }
+    if edits != 2 || !equal(&prior[pos..prior.len()],&current[end..current.len()]) {
+        return refuse(&mut reason,b"wrong edits");
+    }
+    let called = object(&calls)?;
+    let table = index(&called,0)?;
+    let first_at = get(&table,&first)?;
+    let second_at = get(&table,&second)?;
+    let first_users = std::json_value::encoded(&called,first_at)?;
+    let second_users = std::json_value::encoded(&called,second_at)?;
+    let first_ok = expected_callers(&first_users,&plan,false)?;
+    let second_ok = expected_callers(&second_users,&plan,true)?;
+    if !first_ok || !second_ok { return refuse(&mut reason,b"unexpected choice callers"); }
+    let edited = object(&changed)?;
+    let mut out = writer();
+    put(&mut out,b"{\"functions\":");
+    number(&mut out,before.len() as u64);
+    put(&mut out,b",\"changed\":");
+    put(&mut out,&edited);
+    put(&mut out,b",\"callers\":");
+    put(&mut out,&called);
+    put(&mut out,b"}");
+    let report = finish(out)?;
+    let sorted = sorted_ascii(&report)?;
+    concat(&sorted,b"\n")
+}
+
+fn bodies(reason: &mut Vec<u8>, names: &[u8], spans: &[u8], code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&names,0)?;
+    let table = index(&spans,0)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&names,rows[i])?;
+        let at = match get(&table,&name) { Some(k) => k, None => spans.len(), };
+        if at >= spans.len() {
+            let text = concat(b"missing C definition ",&name)?;
+            return refuse(&mut reason,&text);
+        }
+        let s = range(&spans,at,code.len())?;
+        if s[0] > s[1] || s[1] > code.len() { return None; }
+        add(&mut out,&name,&code[s[0]..s[1]],true)?;
+    }
+    let table_out = object(&out)?;
+    let sorted = sorted_ascii(&table_out)?;
+    concat(&sorted,b"\n")
+}
+
+fn run(reason: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let plan = document(2)?;
+    if equal(&mode,b"model") {
+        let edits = document(3)?;
+        let reply = read_argument(4,67108864)?;
+        let spans = document(5)?;
+        let code = model(6)?;
+        return joint(&mut reason,&plan,&edits,&reply,&spans,&code);
+    }
+    let left = document(3)?;
+    let code = model(4)?;
+    if equal(&mode,b"bodies") { return bodies(&mut reason,&plan,&left,&code); }
+    if !equal(&mode,b"compare") { return None; }
+    let right = document(5)?;
+    let current = model(6)?;
+    compare(&mut reason,&plan,&left,&code,&right,&current)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut reason: Vec<u8> = vec_new();
+    let answer = run(&mut reason);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if reason.len() == 0 { eprint_bytes(b"invalid joint translation"); }
+            eprint_bytes(&reason);
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

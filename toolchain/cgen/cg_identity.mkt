@@ -1,0 +1,225 @@
+// The identity of a function and everything it calls, for the few known
+// algorithms that have a faster fixed implementation. A copy of the Core
+// without names, spans, contracts and ghosts is encoded and hashed as a Core
+// program is. A changed constant, operation, branch, check or callee gives
+// another identity, and names cannot claim one.
+use image::Image;
+use image::get;
+use image::set;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use wire::Layout;
+use cg_unit::push;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::CALLEE_FN;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CLEAR_REGISTERS;
+use core_ids::FUNC_CONTRACT_CASES;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INLINE_ALWAYS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_SIZE;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALDECL_SPAN;
+use core_ids::LOCALDECL_TY;
+use core_ids::LOCALORIGIN_TEMP;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_SIZE;
+use core_ids::SPAN_FILE;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMTWHILE_UNROLL;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::STMT_SPAN;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+
+pub const NONE: u64 = 0;
+pub const UTF8: u64 = 1;
+pub const CRC16: u64 = 2;
+pub const SHA_BYTES: u64 = 3;
+pub const SHA_WORDS: u64 = 4;
+pub const SHA_PREFIX: u64 = 5;
+
+const CALLEES: usize = 4;
+
+pub struct Graph { ids: Vec<u64>, pub fns: Vec<u64> }
+
+fn copied(img: &mut Image, at: u64, size: usize) -> Option<u64> uses alloc {
+    let to = image::block(&mut img,size)? as u64;
+    for i in 0usize..size { let v = get(&img,at,i); set(&mut img,to,i,v); }
+    Some(to)
+}
+
+// The position of a callee in the graph, which grows in the order of calls.
+fn callee(ids: &mut Vec<u64>, id: u64) -> Option<u64> uses alloc {
+    for i in 0usize..ids.len() { if ids[i] == id { return Some(i as u64); } }
+    if ids.len() >= CALLEES { return None; }
+    push(&mut ids,id);
+    Some((ids.len()-1) as u64)
+}
+
+fn statements(img: &mut Image, from: u64, span: u64, ids: &mut Vec<u64>, fuel: usize) -> Option<u64>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&img,from) {
+        let s = item(&img,from,i);
+        let form = get(&img,s,STMT_KIND);
+        let k = tag(&img,form);
+        if k == STMTKIND_GHOST { continue; }
+        if k == STMTKIND_SWITCH { return None; }
+        let mut body = if k == STMTKIND_UNREACHABLE { 0 } else { payload(&img,form) };
+        if k == STMTKIND_CALL {
+            body = copied(&mut img,body,4)?;
+            let target = get(&img,body,STMTCALL_CALLEE);
+            let id = payload(&img,target);
+            let at = callee(&mut ids,id)?;
+            let name = [CALLEE_FN,at];
+            let to = image::node(&mut img,&name)?;
+            set(&mut img,body,STMTCALL_CALLEE,to);
+            set(&mut img,body,STMTCALL_GHOST_ARGS,0);
+        } else if k == STMTKIND_IF {
+            body = copied(&mut img,body,3)?;
+            let first = get(&img,body,STMTIF_THEN_BLOCK);
+            let then = statements(&mut img,first,span,&mut ids,fuel-1)?;
+            set(&mut img,body,STMTIF_THEN_BLOCK,then);
+            let second = get(&img,body,STMTIF_ELSE_BLOCK);
+            let other = statements(&mut img,second,span,&mut ids,fuel-1)?;
+            set(&mut img,body,STMTIF_ELSE_BLOCK,other);
+        } else if k == STMTKIND_WHILE {
+            body = copied(&mut img,body,6)?;
+            set(&mut img,body,STMTWHILE_UNROLL,0);
+            set(&mut img,body,STMTWHILE_INVARIANTS,0);
+            set(&mut img,body,STMTWHILE_DECREASES,0);
+            let first = get(&img,body,STMTWHILE_HEAD);
+            let head = statements(&mut img,first,span,&mut ids,fuel-1)?;
+            set(&mut img,body,STMTWHILE_HEAD,head);
+            let second = get(&img,body,STMTWHILE_BODY);
+            let inner = statements(&mut img,second,span,&mut ids,fuel-1)?;
+            set(&mut img,body,STMTWHILE_BODY,inner);
+        }
+        let pair = [k,body];
+        let kind = image::node(&mut img,&pair)?;
+        let to = image::block(&mut img,3)? as u64;
+        set(&mut img,to,STMT_KIND,kind);
+        set(&mut img,to,STMT_SITE,0);
+        set(&mut img,to,STMT_SPAN,span);
+        push(&mut out,to);
+    }
+    image::list(&mut img,&out)
+}
+
+// Named types would need their definitions in the graph.
+fn is_closed(img: &Image, ty: u64) -> bool {
+    let k = tag(&img,ty);
+    if k == TY_INT || k == TY_BOOL { return true; }
+    if k == TY_SLICE { return cg_core::is_int_type(&img,payload(&img,ty),INTTY_U8); }
+    k == TY_ARRAY && tag(&img,get(&img,payload(&img,ty),ARRAYTY_0)) == TY_INT
+}
+
+fn function(img: &mut Image, id: u64, span: u64, g: &mut Graph) -> Option<()> uses alloc {
+    let f = cg_core::func(&img,id);
+    // A function that clears registers keeps its own code.
+    if len(&img,get(&img,f,FUNC_EFFECTS)) != 0 || get(&img,f,FUNC_INTRINSIC) != 0
+        || get(&img,f,FUNC_CLEAR_REGISTERS) != 0 || get(&img,f,FUNC_BODY) == 0 { return None; }
+    let to = copied(&mut img,f,FUNC_SIZE)?;
+    set(&mut img,to,FUNC_SPAN,span);
+    let blank = [0u64;2];
+    let name = image::node(&mut img,&blank)?;
+    set(&mut img,to,FUNC_NAME,name);
+    for i in 0usize..7 {
+        let field = if i == 0 { FUNC_PUBLIC } else { if i == 1 { FUNC_TEST } else { if i == 2 { FUNC_INLINE_ALWAYS }
+            else { if i == 3 { FUNC_CONTRACT_CASES } else { if i == 4 { FUNC_REQUIRES } else { if i == 5 { FUNC_ENSURES } else { FUNC_DECREASES } } } } } };
+        set(&mut img,to,field,0);
+    }
+    let from = get(&img,f,FUNC_LOCALS);
+    let temp = [LOCALORIGIN_TEMP,0u64];
+    let origin = image::node(&mut img,&temp)?;
+    let mut locals: Vec<u64> = vec_new();
+    for i in 0usize..len(&img,from) {
+        let v = item(&img,from,i);
+        if !is_closed(&img,get(&img,v,LOCALDECL_TY)) { return None; }
+        let one = copied(&mut img,v,5)?;
+        set(&mut img,one,LOCALDECL_SPAN,span);
+        set(&mut img,one,LOCALDECL_ORIGIN,origin);
+        push(&mut locals,one);
+    }
+    let list = image::list(&mut img,&locals)?;
+    set(&mut img,to,FUNC_LOCALS,list);
+    let first = cg_core::body(&img,f);
+    let body = statements(&mut img,first,span,&mut g.ids,256)?;
+    set(&mut img,to,FUNC_BODY,body+1);
+    push(&mut g.fns,to);
+    Some(())
+}
+
+// Build the normalized functions behind the original program.
+pub fn graph(img: &mut Image, entry: u64) -> Option<Graph> uses alloc {
+    let zero = [0u64;3];
+    let span = image::node(&mut img,&zero)?;
+    set(&mut img,span,SPAN_FILE,4294967295);
+    let mut g = Graph { ids: vec_new(), fns: vec_new() };
+    push(&mut g.ids,entry);
+    while g.fns.len() < g.ids.len() {
+        let id = g.ids[g.fns.len()];
+        function(&mut img,id,span,&mut g)?;
+    }
+    Some(g)
+}
+
+pub fn is_digest(img: &mut Image, s: &Layout, g: &Graph, hex: &[u8]) -> Option<bool> uses alloc {
+    let to = image::block(&mut img,PROGRAM_SIZE)? as u64;
+    let fns = image::list(&mut img,&g.fns)?;
+    set(&mut img,to,PROGRAM_FNS,fns);
+    let ty = wire::named(&s,b"Program")?;
+    let text = image::encode(&s,ty,&img,to)?;
+    let digest = image::core_digest(&text)?;
+    Some(std::byte_index::compare(&digest,&hex) == 0)
+}
+
+pub fn param(img: &Image, f: u64, i: usize, mode: u64) -> u64 {
+    let v = item(&img,get(&img,f,FUNC_PARAMS),i);
+    if get(&img,v,PARAM_MODE) != mode { return 0; }
+    cg_core::local_type(&img,f,get(&img,v,PARAM_LOCAL))
+}
+
+pub fn is_bytes(img: &Image, ty: u64) -> bool { ty != 0 && tag(&img,ty) == TY_SLICE && cg_core::is_int_type(&img,payload(&img,ty),INTTY_U8) }
+pub fn is_usize(img: &Image, ty: u64) -> bool { ty != 0 && cg_core::is_int_type(&img,ty,INTTY_USIZE) }
+pub fn is_array(img: &Image, ty: u64, n: u64, element: u64) -> bool {
+    ty != 0 && tag(&img,ty) == TY_ARRAY && get(&img,payload(&img,ty),ARRAYTY_1) == n
+        && cg_core::is_int_type(&img,get(&img,payload(&img,ty),ARRAYTY_0),element)
+}

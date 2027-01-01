@@ -120,7 +120,7 @@ for patch in '.pending.L="link"' '.previous["1"]="other"' '.audited=11' '.abi={}
     refuse reached "$plan" all wrong "$proof"
 done
 refuse reached "$plan" logs data "$proof"
-for mode in flags threaded; do
+for mode in bodies flags threaded; do
     jq ".$mode.current" "$plan" > current
     jq ".$mode.issued" "$plan" > issued
     for driver in $(jq -r 'keys[]' current); do

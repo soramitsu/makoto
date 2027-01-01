@@ -1,0 +1,436 @@
+use ml_exp::exp;
+use ml_hyper::tanh;
+use ml_log::log1p;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::scale_columns;
+use ml_matrix_gram::cross;
+use ml_matrix_product::multiply;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::{dot, largest_abs, scale};
+
+/// The unit roundoff times 8.
+const LEVEL: f64 = 8.881784197001252e-16;
+
+/// The mean of `ln cosh` over a standard normal number.
+const LOG_COSH: f64 = 0.374567207491438;
+
+/// The mean of `-exp(-y^2 / 2)`, `-1 / sqrt(2)`.
+const GAUSS: f64 = -0.7071067811865476;
+
+/// The natural logarithm of 2.
+const LOG_TWO: f64 = 0.6931471805599453;
+
+/// `G(y)`, its derivative and its second derivative.
+#[derive(Copy)]
+struct Values {
+    whole: f64,
+    first: f64,
+    second: f64,
+}
+
+fn values(contrast: Contrast, y: f64) -> Values {
+    match contrast {
+        Contrast::LogCosh => {
+            let t = tanh(y);
+            let size = f64_abs(y);
+            let whole = size + log1p(exp(-2.0 * size)) - LOG_TWO;
+            Values { whole: whole, first: t, second: 1.0 - t * t }
+        }
+        Contrast::Gauss => {
+            let e = exp(-0.5 * y * y);
+            Values { whole: -e, first: y * e, second: (1.0 - y * y) * e }
+        }
+        Contrast::Quartic => {
+            let s = y * y;
+            Values { whole: 0.25 * s * s, first: y * s, second: 3.0 * s }
+        }
+    }
+}
+
+fn normal_mean(contrast: Contrast) -> f64 {
+    match contrast {
+        Contrast::LogCosh => LOG_COSH,
+        Contrast::Gauss => GAUSS,
+        Contrast::Quartic => 0.75,
+    }
+}
+
+/// The sums of one direction.
+#[derive(Copy)]
+struct Means {
+    whole: f64,
+    second: f64,
+}
+
+/// Replace each `y` by `g(y)`. The means of `G` and of `g'`.
+fn apply(contrast: Contrast, y: &mut [f64]) -> Means
+    ensures y.len() == old(y).len()
+{
+    let n = y.len();
+    let mut a = Pair { hi: 0.0, lo: 0.0 };
+    let mut b = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..n {
+        let v = values(contrast, y[i]);
+        accumulate(&mut a, v.whole);
+        accumulate(&mut b, v.second);
+        y[i] = v.first;
+    }
+    Means { whole: total(a) / (n as% f64), second: total(b) / (n as% f64) }
+}
+
+fn apply_rows(
+    contrast: Contrast,
+    y: &mut [f64],
+    m: usize,
+    n: usize,
+    above: &mut [f64],
+    curve: &mut [f64],
+    each: &mut [f64],
+)
+    requires y.len() == m * n && above.len() == m && curve.len() == m && each.len() == m
+    ensures y.len() == old(y).len()
+{
+    let reference = normal_mean(contrast);
+    for j in 0..m {
+        proof {
+            row_fits(j as int, m as int, n as int);
+        }
+        let s = apply(contrast, &mut y[j * n..j * n + n]);
+        let d = s.whole - reference;
+        above[j] = d;
+        curve[j] = s.second;
+        each[j] = d * d;
+    }
+}
+
+pub fn look(z: &Matrix, w: &Matrix, contrast: Contrast) -> Result<Look, Error> {
+    let y = multiply(&z, &w)?;
+    let mut t = transposed(&y)?;
+    let (m, n) = (t.rows, t.cols);
+    let mut above = filled(m, 0.0)?;
+    let mut curve = filled(m, 0.0)?;
+    let mut each = filled(m, 0.0)?;
+    if !is_valid(&t) || above.len() != m || curve.len() != m || each.len() != m {
+        return Err(Error::Shape);
+    }
+    apply_rows(contrast, &mut t.data, m, n, &mut above, &mut curve, &mut each);
+    let g = transposed(&t)?;
+    let mut pull = cross(&z, &g)?;
+    scale(1.0 / (n as% f64), &mut pull.data);
+    let objective = ml_sum::sum(&each);
+    if objective != objective {
+        return Err(Error::Domain);
+    }
+    Ok(Look { objective: objective, each: each, pull: pull, curve: curve, above: above })
+}
+
+/// `a - b`.
+fn less(a: &Matrix, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    if a.rows != b.rows || a.cols != b.cols {
+        return Err(Error::Shape);
+    }
+    let mut c = copied(&a)?;
+    add(&mut c.data, &b.data, -1.0);
+    Ok(c)
+}
+
+/// `x = x + factor y`.
+fn add(x: &mut [f64], y: &[f64], factor: f64) {
+    for i in 0..x.len() {
+        if i < y.len() {
+            x[i] = x[i] + factor * y[i];
+        }
+    }
+}
+
+/// `w` less its part in the space of `fixed`.
+fn outside(w: &Matrix, fixed: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    if fixed.cols == 0 {
+        return copied(&w);
+    }
+    let c = cross(&fixed, &w)?;
+    let part = multiply(&fixed, &c)?;
+    less(&w, &part)
+}
+
+/// The number of values above a part `2^-26` of the largest.
+fn clear(values: &[f64]) -> usize {
+    let mut n = 0usize;
+    for i in 0..values.len() {
+        if values[i] > 1.4901161193847656e-8 * values[0] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn orthonormal(w: &Matrix, fixed: &Matrix) -> Result<Matrix, Error> {
+    let once = outside(&w, &fixed)?;
+    let s = ml_svd::decompose(&once)?;
+    if !s.converged || clear(&s.values) < w.cols {
+        return Err(Error::Domain);
+    }
+    let t = transposed(&s.v)?;
+    let near = multiply(&s.u, &t)?;
+    // The first pass can leave a part in the space of `fixed` that is large beside a short rest.
+    let twice = outside(&near, &fixed)?;
+    let again = ml_svd::decompose(&twice)?;
+    if !again.converged {
+        return Err(Error::Domain);
+    }
+    let v = transposed(&again.v)?;
+    multiply(&again.u, &v)
+}
+
+/// By how much rounding can change the objective `j`: a sum of squares of means whose errors are
+/// about `2^-53`.
+fn allowance(j: f64) -> f64 {
+    LEVEL * (j + f64_sqrt(j))
+}
+
+/// The table whose nearest orthonormal one is the next step: `mean of z g(y) - (mean of g'(y)) w`
+/// for each column, times the mean of `G` less `G0`, plus a multiple of `w`.
+fn weighted_step(w: &Matrix, l: &Look) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut part = copied(&w)?;
+    scale_columns(&mut part, &l.curve)?;
+    let mut t = less(&l.pull, &part)?;
+    scale_columns(&mut t, &l.above)?;
+    let mut rows = transposed(&t)?;
+    let own = transposed(&w)?;
+    let (m, k) = (rows.rows, rows.cols);
+    if !is_valid(&rows) || !is_valid(&own) || own.rows != m || own.cols != k {
+        return Err(Error::Shape);
+    }
+    let most = largest_share(&rows.data, &own.data, m, k);
+    make_positive(&mut rows.data, &own.data, m, k, 0.0009765625 * most);
+    transposed(&rows)
+}
+
+/// The largest magnitude of a product of a row of `t` with that row of `w`.
+fn largest_share(t: &[f64], w: &[f64], m: usize, k: usize) -> f64
+    requires t.len() == m * k && w.len() == m * k
+{
+    let mut most = 0.0;
+    for j in 0..m {
+        proof {
+            row_fits(j as int, m as int, k as int);
+        }
+        let own = f64_abs(dot(&t[j * k..j * k + k], &w[j * k..j * k + k]));
+        most = if own > most { own } else { most };
+    }
+    most
+}
+
+/// Add a multiple of each row of `w` to that row of `t`, so that their product becomes its
+/// magnitude, or `least` if that is larger.
+fn make_positive(t: &mut [f64], w: &[f64], m: usize, k: usize, least: f64)
+    requires t.len() == m * k && w.len() == m * k
+    ensures t.len() == old(t).len()
+{
+    for j in 0..m {
+        proof {
+            row_fits(j as int, m as int, k as int);
+        }
+        let own = dot(&t[j * k..j * k + k], &w[j * k..j * k + k]);
+        let size = f64_abs(own);
+        let wanted = if size > least { size } else { least };
+        if wanted != own {
+            ml_vector::add_scaled(wanted - own, &w[j * k..j * k + k], &mut t[j * k..j * k + k]);
+        }
+    }
+}
+
+/// The derivative of the objective by the elements of `w`.
+fn derivative(l: &Look) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut d = copied(&l.pull)?;
+    let mut twice = ml_vec::copied::<f64>(&l.above)?;
+    scale(2.0, &mut twice);
+    scale_columns(&mut d, &twice)?;
+    Ok(d)
+}
+
+/// The part of the derivative `d` that turns `w` and leaves `fixed`: `d - w (w^T d + d^T w) / 2`,
+/// without the part in the space of `fixed`.
+fn tangent(d: &Matrix, w: &Matrix, fixed: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let free = outside(&d, &fixed)?;
+    let mut a = cross(&w, &free)?;
+    let b = transposed(&a)?;
+    add(&mut a.data, &b.data, 1.0);
+    scale(0.5, &mut a.data);
+    let back = multiply(&w, &a)?;
+    less(&free, &back)
+}
+
+/// The largest derivative by a turn, from the tangent `t`.
+fn slope(t: &Matrix, w: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    // Turning direction `i` into `j` moves both, which counts twice.
+    let inner = cross(&w, &t)?;
+    let inside = multiply(&w, &inner)?;
+    let rest = less(&t, &inside)?;
+    let a = 2.0 * largest_abs(&inner.data);
+    let b = largest_abs(&rest.data);
+    Ok(if a > b { a } else { b })
+}
+
+fn try_at(w: &Matrix, change: &Matrix, size: f64, fixed: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut c = copied(&w)?;
+    add(&mut c.data, &change.data, size);
+    orthonormal(&c, &fixed)
+}
+
+/// The next directions with what they give.
+struct Next {
+    w: Matrix,
+    l: Look,
+    found: bool,
+    /// The largest change of an element by the whole step, before it was shortened.
+    far: f64,
+}
+
+/// The slope at `w`.
+fn slope_at(w: &Matrix, l: &Look, fixed: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let d = derivative(&l)?;
+    let t = tangent(&d, &w, &fixed)?;
+    slope(&t, &w)
+}
+
+/// Try `tries` steps along `change`, each half as long as the one before. A step is good when it
+/// raises the objective `start` by more than rounding, or changes it by no more and lowers the
+/// slope `steep`.
+fn halve(
+    z: &Matrix,
+    w: &Matrix,
+    change: &Matrix,
+    longest: f64,
+    tries: u32,
+    fixed: &Matrix,
+    contrast: Contrast,
+    start: f64,
+    steep: f64,
+) -> Result<Next, Error>
+    uses alloc
+{
+    let slack = allowance(start);
+    let mut size = longest;
+    for _i in 0..tries {
+        let candidate = try_at(&w, &change, size, &fixed);
+        match candidate {
+            Ok(c) => {
+                let l = look(&z, &c, contrast)?;
+                let better = l.objective > start + slack;
+                let same = l.objective >= start - slack;
+                if better || (same && slope_at(&c, &l, &fixed)? < steep) {
+                    return Ok(Next { w: c, l: l, found: true, far: ml_real::INFINITY });
+                }
+            }
+            Err(e) => match e {
+                Error::Domain => {}
+                _ => {
+                    return Err(e);
+                }
+            },
+        }
+        size = 0.5 * size;
+    }
+    let same = copied(&w)?;
+    let l = look(&z, &same, contrast)?;
+    Ok(Next { w: same, l: l, found: false, far: ml_real::INFINITY })
+}
+
+fn next(z: &Matrix, w: &Matrix, l: &Look, fixed: &Matrix, contrast: Contrast) -> Result<Next, Error>
+    uses alloc
+{
+    let raw = weighted_step(&w, &l)?;
+    let mut whole = ml_real::INFINITY;
+    let start = l.objective;
+    let steep = slope_at(&w, &l, &fixed)?;
+    let aim = orthonormal(&raw, &fixed);
+    match aim {
+        Ok(aimed) => {
+            let change = less(&aimed, &w)?;
+            whole = largest_abs(&change.data);
+            let mut first = halve(&z, &w, &change, 1.0, 9, &fixed, contrast, start, steep)?;
+            if first.found {
+                first.far = whole;
+                return Ok(first);
+            }
+        }
+        // All means of `G` are those of normal numbers.
+        Err(e) => match e {
+            Error::Domain => {}
+            _ => {
+                return Err(e);
+            }
+        },
+    }
+    let d = derivative(&l)?;
+    let t = tangent(&d, &w, &fixed)?;
+    let far = largest_abs(&t.data);
+    let (longest, tries) = if far > 0.0 { (0.5 / far, 40u32) } else { (0.0, 0u32) };
+    let mut last = halve(&z, &w, &t, longest, tries, &fixed, contrast, start, steep)?;
+    last.far = whole;
+    Ok(last)
+}
+
+pub fn climb(
+    z: &Matrix,
+    start: &Matrix,
+    fixed: &Matrix,
+    contrast: Contrast,
+    tolerance: f64,
+    limit: usize,
+) -> Result<Climb, Error> {
+    let mut w = orthonormal(&start, &fixed)?;
+    let mut l = look(&z, &w, contrast)?;
+    let mut trace: Vec<f64> = vec_new();
+    push(&mut trace, l.objective)?;
+    let mut fall = 0.0;
+    let mut steps = 0usize;
+    let mut converged = false;
+    let mut done = false;
+    for i in 0..limit {
+        if !done {
+            let mut n = next(&z, &w, &l, &fixed, contrast)?;
+            converged = n.far <= tolerance;
+            done = converged || !n.found;
+            if n.found {
+                let down = l.objective - n.l.objective;
+                fall = if down > fall { down } else { fall };
+                w = mem_replace(&mut n.w, zeros(0, 0)?);
+                l = look(&z, &w, contrast)?;
+                push(&mut trace, l.objective)?;
+                steps = i +% 1;
+            }
+        }
+    }
+    let s = slope_at(&w, &l, &fixed)?;
+    let each = mem_replace(&mut l.each, vec_new());
+    Ok(
+        Climb {
+            directions: w,
+            each: each,
+            objective: trace,
+            fall: fall,
+            iterations: steps,
+            converged: converged,
+            slope: s,
+        },
+    )
+}

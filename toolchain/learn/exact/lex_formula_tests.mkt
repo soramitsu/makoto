@@ -1,0 +1,103 @@
+use models::Node;
+use models::Term;
+use cert_text::list;
+use cert_text::push;
+use std::bytes::equal;
+use lex_formula::sum;
+use lex_formula::numerator;
+use lex_formula::condition;
+
+fn sums() -> Option<()> uses alloc {
+    let mut factors = list();
+    push(&mut factors,b"x");
+    push(&mut factors,b"");
+    let a: [BigInt;2] = [3,-5];
+    let linear = sum(&a,&factors,b"BigInt")?;
+    assert equal(&linear,b"3 * x - 5");
+
+    let mut variables = list();
+    push(&mut variables,b"x");
+    push(&mut variables,b"y");
+    push(&mut variables,b"z");
+    let b: [BigInt;3] = [-1,1,0];
+    let difference = sum(&b,&variables,b"")?;
+    assert equal(&difference,b"-x + y");
+
+    let mut one = list();
+    push(&mut one,b"");
+    let c: [BigInt;1] = [-7];
+    let negative = sum(&c,&one,b"BigInt")?;
+    assert equal(&negative,b"-7BigInt");
+    let empty = list();
+    let none: Vec<BigInt> = vec_new();
+    let zero = sum(&none,&empty,b"BigUint")?;
+    assert equal(&zero,b"0BigUint");
+    Some(())
+}
+
+#[test]
+fn sums_keep_signs_and_type_lone_literals() uses alloc {
+    assert sums() == Some(());
+}
+
+fn polynomial() -> Option<()> uses alloc {
+    let mut inputs = list();
+    push(&mut inputs,b"(p.x as BigInt)");
+    push(&mut inputs,b"y");
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,18,32,1];
+    let coeff: [BigInt;4] = [5,-1,3,0];
+    let id = models::leaf(&mut nodes,&mut terms,&powers,&coeff,7)?;
+    let node = nodes[id];
+    let text = numerator(&node,&terms,&inputs,b"BigInt")?;
+    assert equal(&text,b"-(p.x as BigInt) * (p.x as BigInt) * y + 3 * y * y + 5");
+    let wide = (1BigInt << 256)+1;
+    let constant = models::constant(&mut nodes,&mut terms,-wide)?;
+    let big = nodes[constant];
+    let literal = numerator(&big,&terms,&inputs,b"BigInt")?;
+    assert equal(&literal,b"-115792089237316195423570985008687907853269984665640564039457584007913129639937BigInt");
+    Some(())
+}
+
+#[test]
+fn numerator_repeats_cross_term_factors_and_preserves_wide_integers() uses alloc {
+    assert polynomial() == Some(());
+}
+
+fn cuts() -> Option<()> uses alloc {
+    let mut inputs = list();
+    push(&mut inputs,b"x");
+    push(&mut inputs,b"(if p.ok { 1 } else { 0 })");
+    push(&mut inputs,b"z");
+    let mut paths = list();
+    push(&mut paths,b"");
+    push(&mut paths,b"p.ok");
+    push(&mut paths,b"");
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = models::constant(&mut nodes,&mut terms,3)?;
+    let b = models::constant(&mut nodes,&mut terms,5)?;
+    let w: [BigInt;3] = [-1,0,3];
+    let id = models::split(&mut nodes,&mut terms,&w,-7,-8,-7,a,b)?;
+    let node = nodes[id];
+    let mut reverse = true;
+    let signed = condition(&node,&terms,&inputs,&paths,&mut reverse)?;
+    assert !reverse && equal(&signed,b"-x + 3 * z < -7");
+    let positive: [BigInt;3] = [0,1,0];
+    let flag = models::split(&mut nodes,&mut terms,&positive,1,0,1,a,b)?;
+    let check = nodes[flag];
+    let bare = condition(&check,&terms,&inputs,&paths,&mut reverse)?;
+    assert reverse && equal(&bare,b"p.ok");
+    let negative: [BigInt;3] = [0,-1,0];
+    let other = models::split(&mut nodes,&mut terms,&negative,0,-1,0,a,b)?;
+    let cut = nodes[other];
+    let expression = condition(&cut,&terms,&inputs,&paths,&mut reverse)?;
+    assert !reverse && equal(&expression,b"-(if p.ok { 1 } else { 0 }) < 0");
+    Some(())
+}
+
+#[test]
+fn signed_cuts_select_below_and_boolean_paths_select_above() uses alloc {
+    assert cuts() == Some(());
+}

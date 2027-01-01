@@ -1,0 +1,546 @@
+// The match with the whole rest of the function in both arms, and the fields
+// of the return value read at different points on the two paths.
+//
+// Interface
+//   single(r)          one or two fields, or one operand, at a chosen point
+//   exits(r)           where both arms already have the result of the call
+//                      against where they need a return value
+//   crossover(r)       a saved operand in one arm and another field in the
+//                      other
+//   staged(r, mixed)   a read moved around the effects of an arm, or a field
+//                      read at a later boundary
+//   guarded(r)         the exit before the match inside its arms, with saved
+//                      inputs of the condition and of the return
+//   separate(r)        each arm saves a different part of one expression
+//
+// A point is one of the constants of lref_payload: before the match, before
+// the call, after it, or where the return has it.
+use lref_payload::AFTER;
+use lref_payload::BEFORE;
+use lref_payload::MATCH;
+use lref_payload::RETURN;
+use lref_payload::capture;
+use lref_payload::capture1;
+use lref_payload::capture2;
+use lref_rules::AFTER_TEST;
+use lref_rules::BEFORE_TEST;
+use lref_rules::IN_BRANCHES;
+use lref_rules::Rules;
+use lref_rules::add;
+use lref_rules::arms;
+use lref_rules::at;
+use lref_rules::both;
+use lref_rules::branch;
+use lref_rules::def;
+use lref_rules::empty;
+use lref_rules::exit;
+use lref_rules::finish;
+use lref_rules::fork;
+use lref_rules::lines;
+use lref_rules::nested;
+use lref_rules::open;
+use lref_rules::say;
+use lref_rules::sites;
+use lref_rules::statement;
+use lref_rules::what;
+
+/// The value the match looks at.
+pub fn scrutinee(r: &Rules) -> usize { at(&r,r.matching,syn_ast::MATCH_VALUE) }
+
+// ---- One field -------------------------------------------------------------
+
+// Both arms end on their own. One pair of orders has the assignment in the
+// branches of the first arm, the other binds the test in the second.
+fn path(r: &mut Rules, family: &[u8], hit: usize, picks: &[usize], guards: bool) uses alloc {
+    capture(&mut r,b"",hit,&picks,b"learn_payload");
+    for k in 0usize..2 {
+        for i in 0usize..2 {
+            r.w.at = i;
+            let order = if i == 0 { if k == 0 { IN_BRANCHES } else { BEFORE_TEST } }
+                else { if k == 0 { BEFORE_TEST } else { AFTER_TEST } };
+            finish(&mut r,b"tail",order,b"{cond}",b"return {result@};\n",b"{no}");
+            def(&mut r,b"arm@",b"{read}{before@}{call}{after@}{tail}");
+        }
+        fork(&mut r,b"forked",b"{arm0}",b"{arm1}");
+        def(&mut r,b"path",b"{shared}{forked}\n");
+        add(&mut r,&family,b"{head}{path}");
+        if !guards { continue; }
+        nested(&mut r,b"nest-paths",b"{path}");
+        // The exits can also move into the arms, before all their effects.
+        // A read before the match would then come before an exit.
+        if !empty(&r,b"shared") || r.base < 1 || r.base > 8 { continue; }
+        if !lref_rules::is_place(&r,scrutinee(&r)) { continue; }
+        for n in 1usize..3 {
+            if n > r.base || exit(&r,statement(&r,r.base-n)) == 0 { break; }
+            let from = r.base-n;
+            let to = r.base;
+            lines(&mut r,b"moved",from,to);
+            lines(&mut r,b"front",0,from);
+            arms(&mut r,b"forked",b"{arm0}",b"{arm1}",b"{moved}",b"{moved}",false);
+            add(&mut r,b"guard-arms",b"{front}{forked}\n");
+        }
+    }
+}
+
+const FIELD_POINTS: [u8; 10] = [0,0, 1,1, 1,3, 2,3, 2,2];
+const OPERAND_POINTS: [u8; 8] = [0,0, 1,1, 1,3, 2,3];
+const LEFT_POINTS: [u8; 6] = [0,0, 1,3, 3,1];
+const RIGHT_POINTS: [u8; 8] = [1,1, 1,3, 3,1, 2,2];
+
+pub fn single(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = lref_payload::fields(&r);
+    if !f.good || f.count == 0 { return; }
+    let none = [0usize; 3];
+    path(&mut r,b"split-paths",f.hit,&none[0..0],true);
+    for k in 0usize..f.count {
+        let field = if k == 0 { f.first } else { f.second };
+        for i in 0usize..5 {
+            let picks = [field,FIELD_POINTS[2*i] as usize,FIELD_POINTS[2*i+1] as usize];
+            path(&mut r,b"path-read",f.hit,&picks,i < 2);
+        }
+        if what(&r,field) != syn_ast::BINARY { continue; }
+        for side in 0usize..2 {
+            let part = if side == 0 { lref_payload::left(&r,field) } else { lref_payload::right(&r,field) };
+            for i in 0usize..4 {
+                let picks = [part,OPERAND_POINTS[2*i] as usize,OPERAND_POINTS[2*i+1] as usize];
+                path(&mut r,b"path-operand",f.hit,&picks,false);
+            }
+        }
+    }
+    if f.count < 2 { return; }
+    for i in 0usize..3 {
+        for k in 0usize..4 {
+            let picks = [f.first,LEFT_POINTS[2*i] as usize,LEFT_POINTS[2*i+1] as usize,
+                f.second,RIGHT_POINTS[2*k] as usize,RIGHT_POINTS[2*k+1] as usize];
+            path(&mut r,b"path-pair",f.hit,&picks,false);
+        }
+    }
+}
+
+// ---- Exits -----------------------------------------------------------------
+
+// On one outcome the arms return on their own. Only the other one carries the
+// result of the call on.
+fn join_hits(r: &mut Rules, delayed: bool, reversible: bool) uses alloc {
+    if delayed { say(&mut r,b"early",b""); def(&mut r,b"late",b"{store}"); }
+    else { def(&mut r,b"early",b"{store}"); say(&mut r,b"late",b""); }
+    def(&mut r,b"leave",b"{late}{no}");
+    def(&mut r,b"local",b"{copy}{call}{early}if !({asked}) {#leave}\n{name}");
+    // An arm can still end on both outcomes.
+    branch(&mut r,b"done",b"{asked}",b"{late}{yes}",b"{late}{no}");
+    def(&mut r,b"done",b"{copy}{call}{early}{done}");
+    for k in 0usize..3 {
+        for t in 0usize..2 {
+            let reverse = t == 1;
+            if reverse && !reversible { continue; }
+            if k == 0 { arms(&mut r,b"forked",b"{local}",b"{local}",b"",b"",reverse); }
+            else if k == 1 { arms(&mut r,b"forked",b"{done}",b"{local}",b"",b"",reverse); }
+            else { arms(&mut r,b"forked",b"{local}",b"{done}",b"",b"",reverse); }
+            def(&mut r,b"joint",b"{head}{read}let {name} = {forked};\n{late}{yes}");
+            if delayed { add(&mut r,b"defer-hit-store",b"{joint}"); } else { add(&mut r,b"join-hit",b"{joint}"); }
+        }
+    }
+}
+
+fn staged_exits(r: &mut Rules) uses alloc {
+    if at(&r,r.write,syn_ast::ASSIGN_OP) != 0 { return; }
+    if what(&r,at(&r,r.write,syn_ast::ASSIGN_VALUE)) != syn_ast::BINARY { return; }
+    lref_plain::stage(&mut r);
+    lref_rules::finish_with(&mut r,b"way0",BEFORE_TEST,b"{guard}",b"{commit}",b"{yes}",b"{no}");
+    lref_rules::finish_with(&mut r,b"way1",IN_BRANCHES,b"{guard}",b"{commit}",b"{yes}",b"{no}");
+    lref_rules::finish_with(&mut r,b"way2",AFTER_TEST,b"{guard}",b"{commit}",b"{yes}",b"{no}");
+    for i in 0usize..3 {
+        r.w.at = i;
+        add(&mut r,b"stage-snapshot",b"{head}{selected}{read}{next}{snapshot}{call}{way@}");
+        add(&mut r,b"stage-snapshot",b"{head}{read}{next}{selected}{snapshot}{call}{way@}");
+        add(&mut r,b"stage-snapshot",b"{head}{read}{next}{snapshot}{joined}{way@}");
+        add(&mut r,b"stage-snapshot",b"{head}{read}{snapshot}{joined}{next}{way@}");
+        def(&mut r,b"staged",b"{read}{next}{snapshot}{call}{way@}");
+        fork(&mut r,b"forked",b"{staged}",b"{direct}");
+        add(&mut r,b"stage-arm",b"{head}{forked}\n");
+        fork(&mut r,b"forked",b"{direct}",b"{staged}");
+        add(&mut r,b"stage-arm",b"{head}{forked}\n");
+        fork(&mut r,b"forked",b"{staged}",b"{staged}");
+        add(&mut r,b"stage-arm",b"{head}{forked}\n");
+    }
+}
+
+pub fn exits(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    let after = r.total-2;
+    lref_rules::rest(&mut r,b"direct",after);
+    def(&mut r,b"direct",b"{read}{call}{direct}");
+    let saved = lref_payload::snapshot(&mut r);
+    let reversible = !lref_rules::catches_all(&r);
+    for k in 0usize..2 {
+        if k == 1 && !saved { break; }
+        if k == 0 { say(&mut r,b"copy",b""); def(&mut r,b"asked",b"{cond}"); }
+        else { def(&mut r,b"copy",b"{snapshot}"); def(&mut r,b"asked",b"{guard}"); }
+        join_hits(&mut r,false,reversible);
+        join_hits(&mut r,true,reversible);
+    }
+    if !saved { return; }
+    def(&mut r,b"joined",b"let {name} = {join};\n");
+    staged_exits(&mut r);
+    for i in 0usize..lref_payload::variants(&r) {
+        lref_payload::variant(&mut r,i);
+        def(&mut r,b"hit",b"return {value};\n");
+        for k in 0usize..2 {
+            finish(&mut r,b"tail",if k == 0 { BEFORE_TEST } else { IN_BRANCHES },b"{guard}",b"{hit}",b"{no}");
+            add(&mut r,b"payload-snapshot",b"{head}{selected}{read}{reads}{snapshot}{call}{tail}");
+            add(&mut r,b"payload-snapshot",b"{head}{selected}{read}{snapshot}{reads}{call}{tail}");
+            add(&mut r,b"payload-snapshot",b"{head}{reads}{selected}{read}{snapshot}{call}{tail}");
+            add(&mut r,b"payload-snapshot",b"{head}{read}{snapshot}{reads}{joined}{tail}");
+            def(&mut r,b"captured",b"{read}{snapshot}{reads}{call}{tail}");
+            fork(&mut r,b"forked",b"{captured}",b"{direct}");
+            add(&mut r,b"payload-arm",b"{head}{forked}\n");
+            fork(&mut r,b"forked",b"{direct}",b"{captured}");
+            add(&mut r,b"payload-arm",b"{head}{forked}\n");
+            fork(&mut r,b"forked",b"{captured}",b"{captured}");
+            add(&mut r,b"payload-arm",b"{head}{forked}\n");
+        }
+    }
+}
+
+// ---- Crossover -------------------------------------------------------------
+
+/// The first operand (0) or the second (1) of a binary expression.
+pub fn operand(r: &Rules, field: usize, side: usize) -> usize {
+    if side == 0 { lref_payload::left(&r,field) } else { lref_payload::right(&r,field) }
+}
+
+// The start and the successful return of each arm.
+fn starts(r: &mut Rules) uses alloc {
+    for i in 0usize..2 {
+        r.w.at = i;
+        def(&mut r,b"start@",b"{read}{before@}{call}");
+        def(&mut r,b"yes@",b"return {result@};\n");
+    }
+}
+
+fn arm(r: &mut Rules, i: usize, order: usize) uses alloc {
+    r.w.at = i;
+    finish(&mut r,b"tail",order,b"{cond}",b"{yes@}",b"{no}");
+    def(&mut r,b"arm@",b"{start@}{tail}");
+}
+
+fn cross(r: &mut Rules, family: &[u8], template: &[u8]) uses alloc {
+    def(&mut r,b"crossed",&template);
+    add(&mut r,&family,b"{head}{crossed}");
+    nested(&mut r,b"nested-crossover",b"{crossed}");
+}
+
+fn crossed_forks(r: &mut Rules, family: &[u8]) uses alloc {
+    starts(&mut r);
+    for k in 0usize..3 {
+        arm(&mut r,0,if k < 2 { IN_BRANCHES } else { BEFORE_TEST });
+        arm(&mut r,1,if k == 1 { BEFORE_TEST } else { AFTER_TEST });
+        fork(&mut r,b"forked",b"{arm0}",b"{arm1}");
+        cross(&mut r,&family,b"{shared}{forked}\n");
+    }
+}
+
+const OTHER_POINTS: [u8; 6] = [3,1, 1,1, 3,3];
+
+pub fn crossover(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count < 2 || what(&r,f.first) != syn_ast::BINARY { return; }
+    for side in 0usize..2 {
+        let part = operand(&r,f.first,side);
+        for u in 0usize..2 {
+            for i in 0usize..3 {
+                capture2(&mut r,b"",f.hit,part,MATCH,if u == 0 { RETURN } else { MATCH },
+                    f.second,OTHER_POINTS[2*i] as usize,OTHER_POINTS[2*i+1] as usize,b"learn_payload");
+                crossed_forks(&mut r,b"operand-crossover");
+            }
+        }
+        // One arm ends inside the match. The other one gives its value to a
+        // straight line after it.
+        capture2(&mut r,b"",f.hit,part,MATCH,RETURN,f.second,RETURN,BEFORE,b"learn_payload");
+        starts(&mut r);
+        arm(&mut r,0,IN_BRANCHES);
+        arm(&mut r,1,AFTER_TEST);
+        fork(&mut r,b"forked",b"{arm0}",b"");
+        cross(&mut r,b"peel-crossover",b"{shared}let {binding} = {forked};\n{arm1}");
+        fork(&mut r,b"forked",b"",b"{arm1}");
+        cross(&mut r,b"peel-crossover",b"{shared}let {binding} = {forked};\n{arm0}");
+        // Only the last expression is shared. Both arms assign on their own.
+        if what(&r,r.tail) == syn_ast::PATH {
+            def(&mut r,b"hit",b"{store}{yes0}");
+            def(&mut r,b"left",b"{start0}if {cond} {#hit}\n{store}");
+            def(&mut r,b"right",b"{start1}let learn_test = {cond};\n{store}if learn_test {#yes1}\n");
+            fork(&mut r,b"forked",b"{left}",b"{right}");
+            cross(&mut r,b"share-miss",b"{shared}{forked}\n{no}");
+        }
+    }
+    for side in 0usize..2 {
+        let part = operand(&r,f.first,side);
+        capture2(&mut r,b"",f.hit,part,BEFORE,RETURN,f.second,RETURN,BEFORE,b"learn_payload");
+        crossed_forks(&mut r,b"arm-crossover");
+    }
+}
+
+// ---- Staged ----------------------------------------------------------------
+
+/// Both arms with the reads of `capture`, the first with the assignment in
+/// its branches and the second with a named test.
+pub fn resolved(r: &mut Rules) uses alloc {
+    for i in 0usize..2 {
+        r.w.at = i;
+        finish(&mut r,b"tail",if i == 0 { IN_BRANCHES } else { AFTER_TEST },b"{cond}",b"return {result@};\n",b"{no}");
+        def(&mut r,b"arm@",b"{read}{before@}{call}{after@}{tail}");
+    }
+}
+
+fn staged_split(r: &mut Rules, family: &[u8], shared: &[u8], a: &[u8], b: &[u8]) uses alloc {
+    fork(&mut r,b"forked",&a,&b);
+    def(&mut r,b"path",&shared);
+    both(&mut r,&family,b"{path}{forked}\n");
+}
+
+fn staged_slot(r: &mut Rules, a: &[u8], b: &[u8], position: usize) uses alloc {
+    if !lref_rules::slotted(&mut r,b"forked",&a,&b,b"",position,b"{read}") { return; }
+    both(&mut r,b"arm-read",b"{shared}{forked}\n");
+}
+
+// A shared operand with the first assignment in the branches, or one field
+// read in each arm with the first assignment before the test.
+fn pattern(r: &mut Rules, i: usize, hit: usize, field: usize, second: usize) -> usize uses alloc {
+    if i < 2 {
+        let part = operand(&r,field,i);
+        capture1(&mut r,b"",hit,part,MATCH,MATCH,b"learn_payload");
+        return IN_BRANCHES;
+    }
+    capture1(&mut r,b"",hit,second,BEFORE,BEFORE,b"learn_payload");
+    BEFORE_TEST
+}
+
+fn staged_reads(r: &mut Rules, commit: usize) uses alloc {
+    def(&mut r,b"yes0",b"return {result0};\n");
+    def(&mut r,b"yes1",b"return {result1};\n");
+    finish(&mut r,b"first",commit,b"{cond}",b"{yes0}",b"{no}");
+    def(&mut r,b"first",b"{before0}{call}{first}");
+    def(&mut r,b"start",b"{before1}{call}");
+    finish(&mut r,b"last",AFTER_TEST,b"{cond}",b"{yes1}",b"{no}");
+    def(&mut r,b"last",b"{start}{last}");
+    if r.has_read {
+        staged_split(&mut r,b"lift-read",b"{read}{shared}",b"{first}",b"{last}");
+        staged_split(&mut r,b"lift-read",b"{shared}{read}",b"{first}",b"{last}");
+        finish(&mut r,b"early",BEFORE_TEST,b"{cond}",b"{yes1}",b"{no}");
+        for position in 0usize..2 {
+            staged_slot(&mut r,b"{read}{first}",b"{last}",position);
+            if commit == IN_BRANCHES { staged_slot(&mut r,b"{read}{first}",b"{start}{early}",position); }
+        }
+    }
+    branch(&mut r,b"reverse",b"!learn_test",b"{no}",b"{yes1}");
+    staged_split(&mut r,b"reverse-test",b"{shared}",b"{read}{first}",b"{read}{start}let learn_test = {cond};\n{store}{reverse}");
+    branch(&mut r,b"reverse",b"learn_test",b"{no}",b"{yes1}");
+    staged_split(&mut r,b"reverse-test",b"{shared}",b"{read}{first}",b"{read}{start}let learn_test = !({cond});\n{store}{reverse}");
+}
+
+// The other operand or the next field is needed only by the return.
+fn late_returns(r: &mut Rules, hit: usize, common: usize, late: usize) uses alloc {
+    if lref_rules::lo(&r,common) <= lref_rules::lo(&r,late) {
+        capture2(&mut r,b"",hit,common,MATCH,MATCH,late,RETURN,AFTER,b"learn_payload");
+    } else {
+        capture2(&mut r,b"",hit,late,RETURN,AFTER,common,MATCH,MATCH,b"learn_payload");
+    }
+    finish(&mut r,b"cached",IN_BRANCHES,b"{cond}",b"return {result0};\n",b"{no}");
+    for position in 0usize..4 {
+        sites(&mut r,4,position,b"{after1}");
+        branch(&mut r,b"tail",b"learn_test",b"{site3}return {result1};\n",b"{no}");
+        staged_split(&mut r,b"late-return",b"{shared}",b"{read}{call}{cached}",
+            b"{read}{call}{site0}let learn_test = {cond};\n{site1}{store}{site2}{tail}");
+    }
+}
+
+// One argument of the test is copied before or after the call.
+fn predicates(r: &mut Rules, commit: usize) uses alloc {
+    for k in 0usize..3 {
+        for after in 0usize..2 {
+            for i in 0usize..2 {
+                r.w.at = i;
+                let selected = k == 2 || k != i;
+                let order = if i == 0 { commit } else { AFTER_TEST };
+                if !selected {
+                    finish(&mut r,b"tail",order,b"{cond}",b"return {result@};\n",b"{no}");
+                    def(&mut r,b"arm@",b"{read}{before@}{call}{tail}");
+                    continue;
+                }
+                finish(&mut r,b"tail",order,b"{guard}",b"return {result@};\n",b"{no}");
+                if after == 0 { def(&mut r,b"arm@",b"{read}{before@}{snapshot}{call}{tail}"); }
+                else { def(&mut r,b"arm@",b"{read}{before@}{call}{snapshot}{tail}"); }
+            }
+            staged_split(&mut r,b"path-predicate",b"{shared}",b"{arm0}",b"{arm1}");
+        }
+    }
+}
+
+const MIXED_POINTS: [u8; 8] = [0,1, 0,2, 1,2, 2,1];
+const LOCAL_POINTS: [u8; 12] = [1,1, 2,2, 1,3, 2,3, 3,1, 3,2];
+
+pub fn staged(r: &mut Rules, mixed: bool) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count < 2 || what(&r,f.first) != syn_ast::BINARY { return; }
+    if mixed {
+        for side in 0usize..2 {
+            let part = operand(&r,f.first,side);
+            for i in 0usize..4 {
+                capture1(&mut r,b"",f.hit,part,MIXED_POINTS[2*i] as usize,MIXED_POINTS[2*i+1] as usize,b"learn_payload");
+                resolved(&mut r);
+                staged_split(&mut r,b"mixed-operand",b"{shared}",b"{arm0}",b"{arm1}");
+            }
+        }
+        return;
+    }
+    for i in 0usize..3 {
+        let commit = pattern(&mut r,i,f.hit,f.first,f.second);
+        staged_reads(&mut r,commit);
+    }
+    for side in 0usize..2 {
+        let common = operand(&r,f.first,side);
+        let other = operand(&r,f.first,1-side);
+        late_returns(&mut r,f.hit,common,other);
+        late_returns(&mut r,f.hit,common,f.second);
+    }
+    for k in 0usize..3 {
+        let part = if k == 2 { f.second } else { operand(&r,f.first,k) };
+        for i in 0usize..6 {
+            capture1(&mut r,b"",f.hit,part,LOCAL_POINTS[2*i] as usize,LOCAL_POINTS[2*i+1] as usize,b"learn_payload");
+            resolved(&mut r);
+            staged_split(&mut r,b"local-return",b"",b"{arm0}",b"{arm1}");
+        }
+    }
+    if !lref_payload::snapshot(&mut r) { return; }
+    for i in 0usize..3 {
+        let commit = pattern(&mut r,i,f.hit,f.first,f.second);
+        predicates(&mut r,commit);
+    }
+}
+
+// ---- Guarded ---------------------------------------------------------------
+
+fn guarded_group(r: &mut Rules, hit: usize, picks: &[usize]) uses alloc {
+    capture(&mut r,b"",hit,&picks,b"learn_payload");
+    def(&mut r,b"hit",b"return {result0};\n");
+    for k in 0usize..2 {
+        finish(&mut r,b"tail",if k == 0 { BEFORE_TEST } else { AFTER_TEST },b"{guard}",b"{hit}",b"{no}");
+        add(&mut r,b"guarded-capture",b"{prior}{shared}{joined}{read}{snapshot}{call}{tail}");
+        add(&mut r,b"guarded-capture",b"{prior}{snapshot}{shared}{joined}{read}{call}{tail}");
+        add(&mut r,b"guarded-capture",b"{prior}{shared}{read}{joined}{snapshot}{call}{tail}");
+        add(&mut r,b"guarded-capture",b"{prior}{stop}{shared}{snapshot}{selected}{read}{call}{tail}");
+        add(&mut r,b"guarded-capture",b"{prior}{stop}{shared}{read}{selected}{snapshot}{call}{tail}");
+        def(&mut r,b"local",b"{read}{snapshot}{call}{tail}");
+        // One arm returns on both outcomes, with the exit in the arms or
+        // before the match.
+        arms(&mut r,b"forked",b"{local}",b"",b"{stop}",b"{stop}",false);
+        add(&mut r,b"peel-capture",b"{prior}{shared}let {binding} = {forked};\n{local}");
+        arms(&mut r,b"forked",b"",b"{local}",b"{stop}",b"{stop}",false);
+        add(&mut r,b"peel-capture",b"{prior}{shared}let {binding} = {forked};\n{local}");
+        fork(&mut r,b"forked",b"{local}",b"");
+        add(&mut r,b"peel-capture",b"{prior}{stop}{shared}let {binding} = {forked};\n{local}");
+        fork(&mut r,b"forked",b"",b"{local}");
+        add(&mut r,b"peel-capture",b"{prior}{stop}{shared}let {binding} = {forked};\n{local}");
+        // Only one arm copies the argument of the test.
+        finish(&mut r,b"borrowed",BEFORE_TEST,b"{cond}",b"{hit}",b"{no}");
+        def(&mut r,b"borrowed",b"{read}{call}{borrowed}");
+        arms(&mut r,b"forked",b"{local}",b"{borrowed}",b"{stop}",b"{stop}",false);
+        add(&mut r,b"guarded-borrow",b"{prior}{shared}{forked}\n");
+        arms(&mut r,b"forked",b"{borrowed}",b"{local}",b"{stop}",b"{stop}",false);
+        add(&mut r,b"guarded-borrow",b"{prior}{shared}{forked}\n");
+    }
+}
+
+pub fn guarded(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    if r.gate == 0 || !lref_rules::is_plain(&r,scrutinee(&r)) { return; }
+    if !lref_payload::snapshot(&mut r) { return; }
+    let f = lref_payload::fields(&r);
+    if !f.good || f.count == 0 { return; }
+    arms(&mut r,b"joined",b"",b"",b"{stop}",b"{stop}",false);
+    def(&mut r,b"joined",b"let {binding} = {joined};\n");
+    let pair = [f.first,MATCH,MATCH,f.second,MATCH,MATCH];
+    guarded_group(&mut r,f.hit,&pair[0..3]);
+    if f.count == 2 {
+        guarded_group(&mut r,f.hit,&pair[3..6]);
+        guarded_group(&mut r,f.hit,&pair);
+    }
+    if what(&r,f.first) != syn_ast::BINARY { return; }
+    for side in 0usize..2 {
+        let part = operand(&r,f.first,side);
+        let one = [part,MATCH,MATCH];
+        guarded_group(&mut r,f.hit,&one);
+    }
+}
+
+// ---- Separate --------------------------------------------------------------
+
+fn separate_order(r: &mut Rules, reverse: bool, movable: bool) uses alloc {
+    if r.gate != 0 && movable {
+        arms(&mut r,b"forked",b"{first}",b"{second}",b"{save}{stop}",b"{stop}",reverse);
+        add(&mut r,b"guarded-operand",b"{prior}{forked}\n");
+        arms(&mut r,b"forked",b"{first}",b"{second}",b"{stop}{save}",b"{stop}",reverse);
+        add(&mut r,b"guarded-operand",b"{prior}{forked}\n");
+    }
+    for k in 0usize..2 {
+        if k == 0 { def(&mut r,b"outside",b"{save}"); say(&mut r,b"inside",b""); }
+        else { say(&mut r,b"outside",b""); def(&mut r,b"inside",b"{save}"); }
+        arms(&mut r,b"forked",b"{first}",b"{second}",b"{inside}",b"",reverse);
+        add(&mut r,b"separate-operand",b"{head}{outside}{forked}\n");
+        nested(&mut r,b"nested-operand",b"{outside}{forked}\n");
+        // Only a hit on the second path leaves the match.
+        def(&mut r,b"carry",b"{call}let learn_test = {cond};\n{store}if !learn_test {#no}\n{name}");
+        arms(&mut r,b"forked",b"{local}",b"{carry}",b"{inside}",b"",reverse);
+        add(&mut r,b"single-hit",b"{head}{outside}{read}let {name} = {forked};\n{r_after1}return {r_result1};\n");
+    }
+}
+
+// How long the other operand lives on the second path.
+fn separate_late(r: &mut Rules, hit: usize, early: usize, late: usize) uses alloc {
+    capture1(&mut r,b"l_",hit,early,MATCH,RETURN,b"learn_payload");
+    capture1(&mut r,b"r_",hit,late,RETURN,AFTER,b"learn_late");
+    finish(&mut r,b"first",IN_BRANCHES,b"{cond}",b"return {l_result0};\n",b"{no}");
+    def(&mut r,b"first",b"{read}{call}{first}");
+    for position in 0usize..4 {
+        sites(&mut r,4,position,b"{r_after1}");
+        branch(&mut r,b"done",b"learn_test",b"{site3}return {r_result1};\n",b"{no}");
+        fork(&mut r,b"forked",b"{first}",b"{read}{call}{site0}let learn_test = {cond};\n{site1}{store}{site2}{done}");
+        if position > 0 { both(&mut r,b"late-operand",b"{l_shared}{forked}\n"); continue; }
+        if r.gate == 0 { continue; }
+        let gate = r.gate;
+        add(&mut r,b"before-guard",b"{prior}{l_shared}{stop}{forked}\n");
+        lref_rules::inverted(&mut r,b"tree",gate,b"{forked}");
+        add(&mut r,b"before-guard",b"{prior}{l_shared}{tree}");
+    }
+}
+
+pub fn separate(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count == 0 || what(&r,f.first) != syn_ast::BINARY { return; }
+    let reversible = !lref_rules::catches_all(&r);
+    let movable = lref_rules::is_place(&r,scrutinee(&r));
+    for side in 0usize..2 {
+        let early = operand(&r,f.first,side);
+        capture1(&mut r,b"l_",f.hit,early,MATCH,RETURN,b"learn_payload");
+        def(&mut r,b"save",b"{l_shared}");
+        finish(&mut r,b"local",IN_BRANCHES,b"{cond}",b"return {l_result0};\n",b"{no}");
+        def(&mut r,b"local",b"{call}{local}");
+        def(&mut r,b"first",b"{read}{local}");
+        for k in 0usize..3 {
+            let late = if k == 2 { f.first } else { operand(&r,f.first,k) };
+            capture1(&mut r,b"r_",f.hit,late,RETURN,AFTER,b"learn_late");
+            finish(&mut r,b"second",AFTER_TEST,b"{cond}",b"return {r_result1};\n",b"{no}");
+            def(&mut r,b"second",b"{read}{call}{r_after1}{second}");
+            separate_order(&mut r,false,movable);
+            if reversible { separate_order(&mut r,true,movable); }
+        }
+    }
+    let first = operand(&r,f.first,0);
+    let second = operand(&r,f.first,1);
+    separate_late(&mut r,f.hit,first,second);
+    separate_late(&mut r,f.hit,second,first);
+}

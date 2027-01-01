@@ -1,0 +1,160 @@
+// What the library must read from the DER of a key, in the order of pem.mkt.
+use armor::ALGORITHM;
+use armor::BUFFER;
+use armor::KEY;
+use armor::LENGTH;
+use armor::TAG;
+use armor::TRAILING;
+use armor::VERSION;
+use der::P256_CURVE;
+use der::Tlv;
+use der::add;
+use der::byte;
+use der::read;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+const ED_SPKI: [u8; 12] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
+const ED_PKCS8: [u8; 16] = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+const ED_PKCS8_V2: [u8; 16] = b"\x30\x51\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+const P256_SPKI: [u8; 27] = b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04";
+const P256_ALG: [u8; 19] = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07";
+/// The order of the curve.
+pub const ORDER: [u8; 32] = b"\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x51";
+
+/// An error, or a number and the bytes for the two buffers.
+pub struct Answer {
+    pub error: u8,
+    pub number: usize,
+    pub first: Vec<u8>,
+    pub second: Vec<u8>,
+}
+
+fn failed(error: u8) -> Answer uses alloc {
+    Answer { error: error, number: 0, first: vec_new(), second: vec_new() }
+}
+
+fn found(number: usize, first: &[u8], second: &[u8]) -> Answer uses alloc {
+    let mut a = failed(0);
+    a.number = number;
+    add(&mut a.first, &first);
+    add(&mut a.second, &second);
+    return a;
+}
+
+pub fn ed_public(d: &[u8], capacity: usize) -> Answer uses alloc {
+    if d.len() != 44 { return failed(LENGTH); }
+    if !starts_with(&d, &ED_SPKI) { return failed(ALGORITHM); }
+    if capacity < 32 { return failed(BUFFER); }
+    let a = found(32, &d[12..44], b"");
+    return a;
+}
+
+pub fn ed_private(d: &[u8], seed: usize, public: usize) -> Answer uses alloc {
+    if d.len() == 48 {
+        if !starts_with(&d, &ED_PKCS8) { return failed(ALGORITHM); }
+        if seed < 32 { return failed(BUFFER); }
+        let v1 = found(0, &d[16..48], b"");
+        return v1;
+    }
+    if d.len() != 83 { return failed(LENGTH); }
+    if !starts_with(&d, &ED_PKCS8_V2) { return failed(ALGORITHM); }
+    if !equal(&d[48..51], b"\x81\x21\x00") { return failed(KEY); }
+    if seed < 32 || public < 32 { return failed(BUFFER); }
+    let v2 = found(32, &d[16..48], &d[51..83]);
+    return v2;
+}
+
+pub fn p256_public(d: &[u8], capacity: usize) -> Answer uses alloc {
+    if d.len() != 91 { return failed(LENGTH); }
+    if !starts_with(&d, &P256_SPKI) { return failed(ALGORITHM); }
+    if capacity < 65 { return failed(BUFFER); }
+    let a = found(65, &d[26..91], b"");
+    return a;
+}
+
+/// The 32 bytes of a scalar of p256 0.13 (SecretKey::from_slice and from_bytes
+/// of elliptic-curve 0.13.8), or nothing: 24 to 32 bytes, padded on the left,
+/// and a value from 1 to the order minus 1.
+pub fn scalar(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let nothing: Vec<u8> = vec_new();
+    if data.len() < 24 || data.len() > 32 { return nothing; }
+    for _i in data.len()..32 { byte(&mut out, 0); }
+    add(&mut out, &data);
+    let mut zero = true;
+    let mut different: usize = 32;
+    for i in 0usize..32 {
+        if out[i] != 0 { zero = false; }
+        if different == 32 && out[i] != ORDER[i] { different = i; }
+    }
+    if zero || different == 32 || out[different] > ORDER[different] { return nothing; }
+    return out;
+}
+
+fn tagged(t: Tlv, tag: u8) -> bool { t.ok && t.tag == tag }
+
+// ECPrivateKey in d[start..end].
+fn ec_key(d: &[u8], start: usize, end: usize) -> Answer uses alloc {
+    let whole = read(&d, start, end);
+    if !tagged(whole, 48) { return failed(TAG); }
+    if whole.end != end { return failed(TRAILING); }
+    let version = read(&d, whole.start, end);
+    if !tagged(version, 2) { return failed(TAG); }
+    if version.end - version.start != 1 || d[version.start] != 1 { return failed(VERSION); }
+    let key = read(&d, version.end, end);
+    if !tagged(key, 4) { return failed(TAG); }
+    let padded = scalar(&d[key.start..key.end]);
+    if padded.len() == 0 { return failed(KEY); }
+    let mut at = key.end;
+    if at < end && d[at] == 160 {
+        let curve = read(&d, at, end);
+        if !curve.ok { return failed(LENGTH); }
+        if !equal(&d[curve.start..curve.end], &P256_CURVE) { return failed(ALGORITHM); }
+        at = curve.end;
+    }
+    let mut point = [0usize; 2];
+    if at < end && d[at] == 161 {
+        let public = read(&d, at, end);
+        if !public.ok { return failed(LENGTH); }
+        let bits = read(&d, public.start, public.end);
+        if !tagged(bits, 3) || bits.end != public.end { return failed(TAG); }
+        if bits.end - bits.start != 66 || d[bits.start] != 0 || d[bits.start + 1] != 4 { return failed(KEY); }
+        point[0] = bits.start + 1;
+        point[1] = bits.end;
+        at = public.end;
+    }
+    if at != end { return failed(TRAILING); }
+    let a = found(point[1] - point[0], &padded, &d[point[0]..point[1]]);
+    return a;
+}
+
+fn fit(key: &mut Answer, first: usize, second: usize) {
+    if key.error == 0 && (first < 32 || second < 65) { key.error = BUFFER; }
+}
+
+pub fn p256_sec1(d: &[u8], first: usize, second: usize) -> Answer uses alloc {
+    if d.len() < 31 { return failed(TAG); }
+    let mut key = ec_key(&d, 0, d.len());
+    fit(&mut key, first, second);
+    return key;
+}
+
+pub fn p256_private(d: &[u8], first: usize, second: usize) -> Answer uses alloc {
+    if d.len() < 59 { return failed(TAG); }
+    let whole = read(&d, 0, d.len());
+    if !tagged(whole, 48) { return failed(TAG); }
+    if whole.end != d.len() { return failed(TRAILING); }
+    let version = read(&d, whole.start, whole.end);
+    if !tagged(version, 2) { return failed(TAG); }
+    if version.end - version.start != 1 || d[version.start] != 0 { return failed(VERSION); }
+    let algorithm = read(&d, version.end, whole.end);
+    if !tagged(algorithm, 48) { return failed(TAG); }
+    if !equal(&d[algorithm.start..algorithm.end], &P256_ALG) { return failed(ALGORITHM); }
+    let octets = read(&d, algorithm.end, whole.end);
+    if !tagged(octets, 4) { return failed(TAG); }
+    if octets.end != whole.end { return failed(TRAILING); }
+    let mut key = ec_key(&d, octets.start, octets.end);
+    fit(&mut key, first, second);
+    return key;
+}

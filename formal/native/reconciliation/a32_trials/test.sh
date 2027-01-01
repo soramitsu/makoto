@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fixture digests are from the independent reference generator. The
-# linked object and its full input archive are checked by integrated_proof.py --run-a32.
+# linked object and its full input archive are checked by integrated_proof.sh --run-a32.
 set -eu
 KAMOTSU=${KAMOTSU:-kamotsu}
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)

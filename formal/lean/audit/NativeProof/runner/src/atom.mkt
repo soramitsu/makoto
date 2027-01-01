@@ -1,50 +1,27 @@
-// Bind the entire arithmetic-leaf constructor and Euclidean reduction loop
-// before observing production results. Keep the signed extrema as text.
-use rust_source::tokens;
-use rust_source::unique;
-use std::bytes::append;
+// Bind the arithmetic-leaf constructor and the Euclidean reduction loop of
+// the lowerer before observing their results. Keep the signed extrema as text.
+use pinned::input;
+use pinned::part;
+use pinned::reviewed;
 use std::bytes::find;
-use std::bytes::equal;
-use std::fs::read;
-use std::sha256::hex;
-use std::source_text::replace_unique;
 
-fn input(file: &[u8]) -> Option<Vec<u8>>
-    uses fs, alloc
+fn constructor() -> Option<()>
+    uses fs, alloc, io
 {
-    match read(&file, 16777216) {
-        Ok(data) => Some(data),
-        Err(_) => None,
-    }
-}
-
-fn methods(data: &[u8], driver: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let a = unique(&data, b"    fn nonnegative(")?;
-    let b = unique(&data, b"    fn variable(")?;
-    let c = unique(&data, b"pub(super) fn reduce_integer_row(")?;
-    let d = unique(&data, b"// Give v and -v")?;
-    if a >= b || b >= c || c >= d || d >= data.len() {
-        return None;
-    }
-    let mut whole: Vec<u8> = vec_new();
-    let left = append(&mut whole, &data[a..b]);
-    let right = append(&mut whole, &data[c..d]);
-    if !left || !right {
-        return None;
-    }
-    let text = tokens(&whole)?;
-    let count = text.len();
-    if count == 0 {
-        return None;
-    }
-    let digest = hex(&text[0..count - 1]);
-    if !equal(&digest, b"20a301d10ced3c8d132d254b86291bf8ef428422c6f5c7cdb184aab958bc34d2") {
-        return None;
-    }
-    let src = replace_unique(&driver, b"CONSTRUCTOR", &data[a..b])?;
-    replace_unique(&src, b"REDUCER", &data[c..d])
+    let lower = input(b"np_lower.mkt")?;
+    let rows = input(b"np_rows.mkt")?;
+    let text_1 = part(&lower, b"fn is_constant(", b"\nconst ROW_ADD")?;
+    reviewed(&text_1,
+        b"fd84e8bbd6b206df1ce6b04413b4d4f8087947472f2dc7ae0eda992276abbec3")?;
+    let text_2 = part(&lower, b"fn reduce_row(", b"\n// Formulas.")?;
+    reviewed(&text_2,
+        b"c796e469ebf549a3d8f4065d6e7205252ec763895c3bdd5bb17bf33eb616b3a4")?;
+    let text_3 = part(&lower, b"fn nonnegative(", b"\nfn copy_row(")?;
+    reviewed(&text_3,
+        b"89f16ac8946bcd1cc44ac817e140c2ecd8c718073a20fde7536a919317916ee8")?;
+    let text_4 = part(&rows, b"pub fn reduce(", b"\n// Append a branch")?;
+    reviewed(&text_4,
+        b"445dfc407d252d1af6f181d940b8638f422b6ecc09a956de11105472d972fe01")
 }
 
 fn cases(data: &[u8], results: &[u8], lean: bool) -> Option<bool>
@@ -104,38 +81,20 @@ fn cases(data: &[u8], results: &[u8], lean: bool) -> Option<bool>
 fn run(mode: usize) -> Option<bool>
     uses fs, io, alloc
 {
-    if mode == 6 || mode == 7 {
-        let rows = input(b"affine_atom.tsv")?;
-        if mode == 6 {
-            return cases(&rows, b"", false);
-        }
-        let records = input(b"actual")?;
-        return cases(&rows, &records, true);
-    }
-    let lower = input(b"lower.rs")?;
-    let driver = input(b"affine_atom.rs.in")?;
-    let code = methods(&lower, &driver)?;
     if mode == 0 {
-        print_bytes(&code);
+        constructor()?;
         return Some(true);
     }
-    let changed = if mode == 1 {
-        replace_unique(&code, b"row[0] >= 0", b"row[0] > 0")?
-    } else if mode == 2 {
-        replace_unique(&code, b"let mut divisor = 0u128", b"let mut divisor = 1u128")?
-    } else if mode == 3 {
-        replace_unique(&code, b"row[0].div_euclid(positive)", b"row[0] / positive")?
-    } else if mode == 4 {
-        replace_unique(&code, b"if *coefficient < 0", b"if *coefficient <= 0")?
-    } else {
-        replace_unique(&code, b"*coefficient /= positive", b"*coefficient /= 1")?
-    };
-    print_bytes(&changed);
-    Some(true)
+    let rows = input(b"affine_atom.tsv")?;
+    if mode == 6 {
+        return cases(&rows, b"", false);
+    }
+    let records = input(b"actual")?;
+    cases(&rows, &records, true)
 }
 
 pub fn atom(mode: usize) -> bool {
-    if mode > 7 {
+    if mode != 0 && mode != 6 && mode != 7 {
         return false;
     }
     match run(mode) {

@@ -1,0 +1,74 @@
+use cmd_host::{incomplete, request, stopped};
+use cmd_value::{contents, field, put_key, put_map, put_text};
+use ml_buffer::Buffer;
+use ml_vec::copied;
+
+const OPEN: u8 = 7;
+const CLAIM: u8 = 16;
+
+pub fn entry(v: &Value, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let k = match field(&v, 0, &key) {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let at = match contents(&v, k) {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let done = copied::<u8>(&v.bytes[at.start..at.end]);
+    match done {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn unusable(kind: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "file");
+    put_text(&mut b, &path);
+    put_key(&mut b, "kind");
+    put_text(&mut b, &kind);
+    let v = request(CLAIM, b)?;
+    entry(&v, "error")
+}
+
+pub fn enter() -> Result<Option<Class>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let v = request(OPEN, b)?;
+    Ok(stopped(&v))
+}
+
+pub fn prove() -> Result<Proved, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let v = request(CLAIM, b)?;
+    match stopped(&v) {
+        Some(class) => {
+            return Ok(Proved::Stopped(class));
+        }
+        None => {}
+    }
+    let found = entry(&v, "description")?;
+    match found {
+        Some(s) => Ok(Proved::Sentence(s)),
+        None => {
+            let why = incomplete();
+            Err(why)
+        }
+    }
+}
+
+pub fn replay() -> Result<Option<Class>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "kind");
+    put_text(&mut b, "replay");
+    let v = request(CLAIM, b)?;
+    Ok(stopped(&v))
+}

@@ -1,0 +1,617 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+use arena::fail;
+use arena::failed;
+
+// The scanner turns the source into a table of tokens and a table of names.
+// A token is four words: its kind, the offsets where it starts and ends, and
+// its name record. A one-byte operator is its own ASCII code as a kind.
+
+pub const KIND: usize = 0;
+pub const START: usize = 1;
+pub const END: usize = 2;
+pub const NAME: usize = 3;
+pub const TOKEN_SIZE: usize = 4;
+
+pub const FINISH: usize = 0;
+pub const NUMBER: usize = 1;
+pub const FLOAT: usize = 2;
+pub const STRING: usize = 3;
+pub const BYTES: usize = 4;
+pub const IDENT: usize = 5;
+pub const LABEL: usize = 6;
+pub const MARK: usize = 7;
+
+pub const EQ_EQ: usize = 128;
+pub const NOT_EQ: usize = 129;
+pub const LESS_EQ: usize = 130;
+pub const MORE_EQ: usize = 131;
+pub const AND_AND: usize = 132;
+pub const OR_OR: usize = 133;
+pub const SHIFT_LEFT: usize = 134;
+pub const SHIFT_RIGHT: usize = 135;
+pub const WRAP_ADD: usize = 136;
+pub const WRAP_SUB: usize = 137;
+pub const WRAP_MUL: usize = 138;
+pub const WRAP_SHIFT: usize = 139;
+pub const ARROW: usize = 140;
+pub const FAT_ARROW: usize = 141;
+pub const DOTS: usize = 142;
+pub const DOTS_EQ: usize = 143;
+pub const COLONS: usize = 144;
+pub const IMPLIES: usize = 145;
+pub const IFF: usize = 146;
+pub const ADD_EQ: usize = 147;
+pub const SUB_EQ: usize = 148;
+pub const MUL_EQ: usize = 149;
+pub const DIV_EQ: usize = 150;
+pub const REM_EQ: usize = 151;
+pub const AND_EQ: usize = 152;
+pub const OR_EQ: usize = 153;
+pub const XOR_EQ: usize = 154;
+pub const SHL_EQ: usize = 155;
+pub const SHR_EQ: usize = 156;
+pub const AS_WRAP: usize = 157;
+
+// A keyword has the kind WORD plus its number in `words`.
+pub const WORD: usize = 256;
+
+// A name record. SCOPE is the innermost binding of the name while a body is
+// being checked. MODULE is the module of that name.
+pub const TEXT: usize = 0;
+pub const TEXT_END: usize = 1;
+pub const HASH: usize = 2;
+pub const LINK: usize = 3;
+pub const CODE: usize = 4;
+pub const SCOPE: usize = 5;
+pub const MODULE: usize = 6;
+pub const NAME_SIZE: usize = 7;
+
+pub fn byte(s: &[u8], p: usize) -> u8 {
+    if p < s.len() { return s[p]; }
+    return 0;
+}
+
+fn digit(c: u8) -> bool { return c >= 48 && c <= 57; }
+
+fn letter(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+// The value of a digit in any radix up to sixteen, or sixteen.
+pub fn digit_value(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return 16;
+}
+
+// The end of a nested block comment, or zero when it does not close.
+fn comment_end(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    let mut depth: usize = 0;
+    while p < s.len()
+        invariant depth <= p
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        p = p + 1;
+        if p < s.len() {
+            if c == 47 && s[p] == 42 {
+                p = p + 1;
+                depth = depth + 1;
+            } else if c == 42 && s[p] == 47 && depth > 0 {
+                p = p + 1;
+                depth = depth - 1;
+                if depth == 0 { return p; }
+            }
+        }
+    }
+    return 0;
+}
+
+// The next offset that starts a token. An unclosed comment stops the scan at
+// its opening, where the slash and star are then refused.
+pub fn blank_end(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    let mut line: bool = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if line {
+            if c == 10 { line = false; }
+            p = p + 1;
+        } else if c == 32 || (c >= 9 && c <= 10) || c == 13 {
+            p = p + 1;
+        } else if c == 47 && byte(&s, p + 1) == 47 {
+            line = true;
+            p = p + 1;
+        } else if c == 47 && byte(&s, p + 1) == 42 {
+            let after: usize = comment_end(&s, p);
+            if after <= p || after > s.len() { return p; }
+            p = after;
+        } else {
+            return p;
+        }
+    }
+    return p;
+}
+
+fn word_end(s: &[u8], start: usize) -> usize {
+    let mut p: usize = start;
+    while p < s.len()
+        invariant p <= s.len() || p == start
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if !letter(c) && !digit(c) { return p; }
+        p = p + 1;
+    }
+    return p;
+}
+
+// In a hexadecimal number the B of a suffix is also a digit.
+fn big_suffix(s: &[u8], p: usize) -> bool {
+    let stop: usize = word_end(&s, p);
+    return same_bytes(&s, p, stop, b"BigInt") || same_bytes(&s, p, stop, b"BigUint");
+}
+
+// Digits of one radix with single separators between them. The result is the
+// start itself when no digit is there or a separator is misplaced.
+fn digits_end(s: &[u8], start: usize, radix: u8) -> usize {
+    let mut p: usize = start;
+    let mut apart: bool = true;
+    while p < s.len()
+        invariant start <= p
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if c == 95 {
+            if apart { return start; }
+            apart = true;
+        } else if radix == 16 && c == 66 && big_suffix(&s, p) {
+            if apart { return start; }
+            return p;
+        } else if digit_value(c) < radix {
+            apart = false;
+        } else {
+            if apart { return start; }
+            return p;
+        }
+        p = p + 1;
+    }
+    if apart { return start; }
+    return p;
+}
+
+pub fn radix_of(s: &[u8], start: usize) -> u8 {
+    if byte(&s, start) != 48 { return 10; }
+    let c: u8 = byte(&s, start +% 1);
+    if c == 120 { return 16; }
+    if c == 111 { return 8; }
+    if c == 98 { return 2; }
+    return 10;
+}
+
+// The end of the digits of a number, before any suffix. Zero is malformed.
+// `whole` keeps `a.0.1` as two tuple fields.
+pub fn number_body(s: &[u8], start: usize, whole: bool) -> usize {
+    let radix: u8 = radix_of(&s, start);
+    let first: usize = if radix == 10 { start } else { start +% 2 };
+    let stop: usize = digits_end(&s, first, radix);
+    if stop <= first { return 0; }
+    if whole || radix != 10 { return stop; }
+    let mut p: usize = stop;
+    if byte(&s, p) == 46 && digit(byte(&s, p +% 1)) {
+        let fraction: usize = digits_end(&s, p +% 1, 10);
+        if fraction <= p { return 0; }
+        p = fraction;
+    }
+    let c: u8 = byte(&s, p);
+    if c == 101 || c == 69 {
+        let mut q: usize = p +% 1;
+        if byte(&s, q) == 43 || byte(&s, q) == 45 { q = q +% 1; }
+        if !digit(byte(&s, q)) { return 0; }
+        let power: usize = digits_end(&s, q, 10);
+        if power <= q { return 0; }
+        p = power;
+    }
+    return p;
+}
+
+// Whether the digits of a decimal number contain a point or an exponent.
+fn fractional(s: &[u8], start: usize, stop: usize) -> bool {
+    if radix_of(&s, start) != 10 { return false; }
+    let mut p: usize = start;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if c == 46 || c == 101 || c == 69 { return true; }
+        p = p + 1;
+    }
+    return false;
+}
+
+fn same_bytes(s: &[u8], start: usize, stop: usize, word: &[u8]) -> bool {
+    if stop < start || stop > s.len() || stop - start != word.len() { return false; }
+    let mut i: usize = 0;
+    while i < word.len()
+        decreases word.len() - i
+    {
+        if byte(&s, start +% i) != word[i] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether a name record spells `word`.
+pub fn spells(s: &[u8], m: &[usize], name: usize, word: &[u8]) -> bool {
+    return same_bytes(&s, get(&m, name, TEXT), get(&m, name, TEXT_END), &word);
+}
+
+fn integer_suffix(s: &[u8], a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    if same_bytes(&s, a, b, b"usize") || same_bytes(&s, a, b, b"u8") || same_bytes(&s, a, b, b"u16") { return true; }
+    if same_bytes(&s, a, b, b"u32") || same_bytes(&s, a, b, b"u64") || same_bytes(&s, a, b, b"u128") { return true; }
+    if same_bytes(&s, a, b, b"i8") || same_bytes(&s, a, b, b"i16") || same_bytes(&s, a, b, b"i32") { return true; }
+    if same_bytes(&s, a, b, b"i64") || same_bytes(&s, a, b, b"i128") { return true; }
+    return same_bytes(&s, a, b, b"BigInt") || same_bytes(&s, a, b, b"BigUint");
+}
+
+// One character of a literal, written directly or as an escape. Zero means
+// that the literal ends or is malformed here.
+pub fn character_end(s: &[u8], p: usize) -> usize {
+    let c: u8 = byte(&s, p);
+    if c == 0 || c == 34 { return 0; }
+    if c != 92 { return p +% 1; }
+    let e: u8 = byte(&s, p +% 1);
+    if e == 110 || e == 114 || e == 116 || e == 92 || e == 34 || e == 48 { return p +% 2; }
+    if e != 120 { return 0; }
+    if digit_value(byte(&s, p +% 2)) >= 16 || digit_value(byte(&s, p +% 3)) >= 16 { return 0; }
+    return p +% 4;
+}
+
+pub fn character(s: &[u8], p: usize) -> u8 {
+    let c: u8 = byte(&s, p);
+    if c != 92 { return c; }
+    let e: u8 = byte(&s, p +% 1);
+    if e == 110 { return 10; }
+    if e == 114 { return 13; }
+    if e == 116 { return 9; }
+    if e == 48 { return 0; }
+    if e != 120 { return e; }
+    let high: u8 = digit_value(byte(&s, p +% 2));
+    let low: u8 = digit_value(byte(&s, p +% 3));
+    if high >= 16 || low >= 16 { return 0; }
+    return high * 16 + low;
+}
+
+// The offset after the closing quote, or zero.
+fn string_end(s: &[u8], quote: usize) -> usize {
+    let mut p: usize = quote +% 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 34 { return p + 1; }
+        let after: usize = character_end(&s, p);
+        if after <= p { return 0; }
+        p = after;
+    }
+    return 0;
+}
+
+fn three(a: u8, b: u8, c: u8) -> usize {
+    if a == 61 && b == 61 && c == 62 { return IMPLIES; }
+    if a == 60 && b == 60 && c == 61 { return SHL_EQ; }
+    if a == 62 && b == 62 && c == 61 { return SHR_EQ; }
+    if a == 60 && b == 60 && c == 37 { return WRAP_SHIFT; }
+    if a == 46 && b == 46 && c == 61 { return DOTS_EQ; }
+    return 0;
+}
+
+fn assigned(a: u8) -> usize {
+    if a == 61 { return EQ_EQ; }
+    if a == 33 { return NOT_EQ; }
+    if a == 60 { return LESS_EQ; }
+    if a == 62 { return MORE_EQ; }
+    if a == 43 { return ADD_EQ; }
+    if a == 45 { return SUB_EQ; }
+    if a == 42 { return MUL_EQ; }
+    if a == 47 { return DIV_EQ; }
+    if a == 37 { return REM_EQ; }
+    if a == 38 { return AND_EQ; }
+    if a == 124 { return OR_EQ; }
+    if a == 94 { return XOR_EQ; }
+    return 0;
+}
+
+fn two(a: u8, b: u8) -> usize {
+    if b == 61 { return assigned(a); }
+    if b == 37 {
+        if a == 43 { return WRAP_ADD; }
+        if a == 45 { return WRAP_SUB; }
+        if a == 42 { return WRAP_MUL; }
+        return 0;
+    }
+    if b == 62 {
+        if a == 45 { return ARROW; }
+        if a == 61 { return FAT_ARROW; }
+        if a == 62 { return SHIFT_RIGHT; }
+        return 0;
+    }
+    if a != b { return 0; }
+    if a == 38 { return AND_AND; }
+    if a == 124 { return OR_OR; }
+    if a == 60 { return SHIFT_LEFT; }
+    if a == 46 { return DOTS; }
+    if a == 58 { return COLONS; }
+    return 0;
+}
+
+fn single(c: u8) -> bool {
+    return c == 33 || c == 35 || (c >= 37 && c <= 38) || (c >= 40 && c <= 47)
+        || (c >= 58 && c <= 64) || c == 91 || c == 93 || c == 94 || (c >= 123 && c <= 125);
+}
+
+// The kind of an operator, or zero.
+fn operator(s: &[u8], p: usize) -> usize {
+    let a: u8 = byte(&s, p);
+    let b: u8 = byte(&s, p +% 1);
+    let c: u8 = byte(&s, p +% 2);
+    // An unclosed comment is not a division.
+    if a == 47 && b == 42 { return 0; }
+    if a == 60 && b == 61 && c == 61 && byte(&s, p +% 3) == 62 { return IFF; }
+    let long: usize = three(a, b, c);
+    if long != 0 { return long; }
+    let pair: usize = two(a, b);
+    if pair != 0 { return pair; }
+    if single(a) { return a as usize; }
+    return 0;
+}
+
+fn operator_size(kind: usize) -> usize {
+    if kind < 128 { return 1; }
+    if kind == IFF { return 4; }
+    if kind == IMPLIES || kind == SHL_EQ || kind == SHR_EQ || kind == WRAP_SHIFT || kind == DOTS_EQ { return 3; }
+    return 2;
+}
+
+// Only the package driver writes a section marker, on a line of its own.
+fn marker(s: &[u8], p: usize) -> bool {
+    if byte(&s, p) != 35 || p == 0 || byte(&s, p - 1) != 10 { return false; }
+    let stop: usize = word_end(&s, p + 1);
+    return same_bytes(&s, p + 1, stop, b"file") || same_bytes(&s, p + 1, stop, b"spec") || same_bytes(&s, p + 1, stop, b"proof");
+}
+
+// The kind of the token at `p` when it is not an operator. Zero is an error.
+fn class(s: &[u8], p: usize, stop: usize) -> usize {
+    let c: u8 = byte(&s, p);
+    if marker(&s, p) { return MARK; }
+    if c == 34 { return STRING; }
+    if c == 98 && byte(&s, p +% 1) == 34 { return BYTES; }
+    if c == 39 { return LABEL; }
+    if digit(c) {
+        let body: usize = number_body(&s, p, p > 0 && byte(&s, p - 1) == 46 && byte(&s, p -% 2) != 46);
+        if body == 0 { return 0; }
+        if same_bytes(&s, body, stop, b"f64") && radix_of(&s, p) == 10 { return FLOAT; }
+        if fractional(&s, p, body) {
+            if body == stop { return FLOAT; }
+            return 0;
+        }
+        if integer_suffix(&s, body, stop) { return NUMBER; }
+        return 0;
+    }
+    if letter(c) { return IDENT; }
+    return 0;
+}
+
+// The offset after the token at `p`. It is `p` itself when nothing valid
+// starts there.
+fn token_end(s: &[u8], p: usize) -> usize {
+    let c: u8 = byte(&s, p);
+    if marker(&s, p) { return word_end(&s, p +% 1); }
+    if c == 34 { return string_end(&s, p); }
+    if c == 98 && byte(&s, p +% 1) == 34 { return string_end(&s, p +% 1); }
+    if c == 39 { return word_end(&s, p +% 1); }
+    if digit(c) {
+        let body: usize = number_body(&s, p, p > 0 && byte(&s, p - 1) == 46 && byte(&s, p -% 2) != 46);
+        if body == 0 { return p; }
+        return word_end(&s, body);
+    }
+    if letter(c) {
+        let stop: usize = word_end(&s, p);
+        // `as%` is one token. `as %` is not.
+        if byte(&s, stop) == 37 && same_bytes(&s, p, stop, b"as") { return stop +% 1; }
+        return stop;
+    }
+    let kind: usize = operator(&s, p);
+    if kind == 0 { return p; }
+    return p +% operator_size(kind);
+}
+
+fn hash(s: &[u8], start: usize, stop: usize) -> usize {
+    let mut h: usize = 14695981039346656037;
+    let mut p: usize = start;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        h = (h ^ (s[p] as usize)) *% 1099511628211;
+        p = p + 1;
+    }
+    return h ^ (h >> 29);
+}
+
+fn same_name(s: &[u8], m: &[usize], name: usize, start: usize, stop: usize) -> bool {
+    let a: usize = get(&m, name, TEXT);
+    let b: usize = get(&m, name, TEXT_END);
+    if b < a || stop < start || b - a != stop - start { return false; }
+    let mut i: usize = 0;
+    let size: usize = b - a;
+    while i < size
+        decreases size - i
+    {
+        if byte(&s, a +% i) != byte(&s, start +% i) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The record of the name between two offsets, made on first sight.
+pub fn intern(s: &[u8], m: &mut Vec<usize>, start: usize, stop: usize) -> usize {
+    let count: usize = global(&m, arena::BUCKET_COUNT);
+    if count == 0 { return 0; }
+    let table: usize = global(&m, arena::BUCKETS);
+    let h: usize = hash(&s, start, stop);
+    let mut name: usize = get(&m, table, h % count);
+    let mut fuel: usize = m.len();
+    while name != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, name, HASH) == h && same_name(&s, &m, name, start, stop) { return name; }
+        name = get(&m, name, LINK);
+    }
+    let made: usize = take(&mut m, NAME_SIZE);
+    let first: usize = get(&m, table, h % count);
+    put(&mut m, made, TEXT, start);
+    put(&mut m, made, TEXT_END, stop);
+    put(&mut m, made, HASH, h);
+    put(&mut m, made, LINK, first);
+    put(&mut m, table, h % count, made);
+    return made;
+}
+
+// The name record of a word of `words`.
+pub fn word_name(m: &[usize], word: usize) -> usize {
+    return get(&m, global(&m, arena::WORD_NAMES), word);
+}
+
+fn count_tokens(s: &[u8], start: usize) -> usize {
+    let mut p: usize = blank_end(&s, start);
+    let mut count: usize = 0;
+    while p < s.len()
+        invariant count <= p
+        decreases s.len() - p
+    {
+        let stop: usize = token_end(&s, p);
+        count = count + 1;
+        if stop <= p { return count; }
+        p = blank_end(&s, stop);
+        if p < stop { return count; }
+    }
+    return count;
+}
+
+// Number the words of the first line in the order in which they stand.
+fn number_words(s: &[u8], m: &mut Vec<usize>, count: usize) -> usize uses alloc {
+    let mut p: usize = blank_end(&s, 0);
+    let mut i: usize = 0;
+    let table: usize = take(&mut m, count +% 1);
+    set_global(&mut m, arena::WORD_NAMES, table);
+    while i < count
+        decreases count - i
+    {
+        i = i + 1;
+        let stop: usize = word_end(&s, p);
+        let name: usize = intern(&s, &mut m, p, stop);
+        put(&mut m, name, CODE, i);
+        put(&mut m, table, i, name);
+        p = blank_end(&s, stop);
+    }
+    return p;
+}
+
+fn token_kind(s: &[u8], m: &[usize], p: usize, stop: usize, name: usize, keywords: usize) -> usize {
+    let special: usize = class(&s, p, stop);
+    if special == IDENT {
+        if byte(&s, stop -% 1) == 37 { return AS_WRAP; }
+        let code: usize = get(&m, name, CODE);
+        if code != 0 && code <= keywords { return WORD +% code; }
+        return IDENT;
+    }
+    if special != 0 { return special; }
+    if digit(byte(&s, p)) { return 0; }
+    return operator(&s, p);
+}
+
+// Fill the token table. The word list occupies the start of the source and
+// yields no tokens. The table ends with a FINISH token.
+pub fn scan(s: &[u8], m: &mut Vec<usize>, words: usize, keywords: usize) {
+    let table: usize = take(&mut m, 65536);
+    set_global(&mut m, arena::BUCKETS, table);
+    set_global(&mut m, arena::BUCKET_COUNT, 65536);
+    let begin: usize = number_words(&s, &mut m, words);
+    let count: usize = count_tokens(&s, begin);
+    let tokens: usize = take(&mut m, (count +% 1) *% 4);
+    set_global(&mut m, arena::TOKENS, tokens);
+    set_global(&mut m, arena::TOKEN_COUNT, count);
+    let mut p: usize = begin;
+    let mut i: usize = 0;
+    while i < count && !failed(&m)
+        decreases count - i
+    {
+        let token: usize = tokens +% i *% 4;
+        i = i + 1;
+        let stop: usize = token_end(&s, p);
+        let c: u8 = byte(&s, p);
+        let mut name: usize = 0;
+        if letter(c) && !(c == 98 && byte(&s, p +% 1) == 34) { name = intern(&s, &mut m, p, stop); }
+        let kind: usize = token_kind(&s, &m, p, stop, name, keywords);
+        put(&mut m, token, KIND, kind);
+        put(&mut m, token, START, p);
+        put(&mut m, token, END, stop);
+        if stop <= p { put(&mut m, token, END, p +% 1); }
+        put(&mut m, token, NAME, name);
+        if kind == 0 || stop <= p { fail(&mut m, faults::TOKEN, token); }
+        p = blank_end(&s, stop);
+    }
+    let last: usize = tokens +% count *% 4;
+    put(&mut m, last, START, s.len());
+    put(&mut m, last, END, s.len());
+    let bad: usize = unreadable(&s);
+    if bad < s.len() {
+        let place: usize = take(&mut m, 4);
+        put(&mut m, place, START, bad);
+        put(&mut m, place, END, bad);
+        fail(&mut m, faults::BYTES, place);
+    }
+}
+
+// The bytes that no Makoto source may contain. The result is the offset of
+// the first one, or the length.
+pub fn unreadable(s: &[u8]) -> usize {
+    let mut p: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if c == 0 || (c == 13 && byte(&s, p +% 1) != 10) { return p; }
+        if c < 128 {
+            p = p + 1;
+        } else {
+            let size: usize = scalar_size(&s, p);
+            if size == 0 || size > s.len() - p { return p; }
+            p = p + size;
+        }
+    }
+    return p;
+}
+
+fn tail(c: u8) -> bool { return c >= 128 && c <= 191; }
+
+// The length of a well-formed UTF-8 scalar beyond ASCII, or zero.
+fn scalar_size(s: &[u8], p: usize) -> usize {
+    let a: u8 = byte(&s, p);
+    let b: u8 = byte(&s, p +% 1);
+    if a < 194 || a > 244 || !tail(b) { return 0; }
+    if a < 224 { return 2; }
+    if (a == 224 && b < 160) || (a == 237 && b >= 160) || !tail(byte(&s, p +% 2)) { return 0; }
+    if a < 240 { return 3; }
+    if (a == 240 && b < 144) || (a == 244 && b >= 144) || !tail(byte(&s, p +% 3)) { return 0; }
+    return 4;
+}

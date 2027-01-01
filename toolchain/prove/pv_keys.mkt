@@ -1,0 +1,291 @@
+// The keys of the witness store. A key covers the toolchain, the proof
+// profile and search, and the goal with the definitions that its statement
+// reaches. A change to another definition of the package leaves the key as
+// it is. Instantiated lemmas are already part of a canonical statement.
+//
+// The obligation generator writes declarations in blocks with a blank line
+// between them, each after what it uses. Every reference to one is written
+// MakotoPkg.m_module.name, perhaps with a suffix such as .v_Variant. In
+// text of another form a key covers every definition. A wrong key could
+// only cost a search: a stored witness is replayed before it counts.
+//
+// Interface
+//   index(definitions)             the declarations of a package
+//   key(toolchain, search, names, goals, statement)
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::put;
+use std::byte_index::compare;
+
+const PREFIX: [u8; 10] = b"MakotoPkg.";
+const SECTION: [u8; 23] = b"noncomputable section\n\n";
+const END: [u8; 18] = b"end\nend MakotoPkg\n";
+
+// Names with the digest of their block, in the order of the text. `slots`
+// finds a name by its hash and holds one more than its index.
+pub struct Names { pub good: bool, names: List, digests: List, slots: Vec<usize> }
+
+fn hash(name: &[u8], size: usize) -> usize {
+    let mut h = 5381u64;
+    for i in 0usize..name.len() { h = (h*33+name[i] as u64) & 4294967295; }
+    h as usize%size
+}
+
+fn empty(size: usize) -> Names uses alloc {
+    let mut slots: Vec<usize> = vec_new();
+    for _i in 0usize..size { cert_text::cell(&mut slots,0); }
+    Names { good: true, names: cert_text::list(), digests: cert_text::list(), slots: slots }
+}
+
+// The index of a name, or the number of names.
+fn find(n: &Names, name: &[u8]) -> usize {
+    let mut at = hash(&name,n.slots.len());
+    while n.slots[at] != 0 {
+        if cert_text::compare_entry(&n.names,n.slots[at]-1,&name) == 0 { return n.slots[at]-1; }
+        at = if at+1 == n.slots.len() { 0 } else { at+1 };
+    }
+    cert_text::entries(&n.names)
+}
+
+// False for a name that is there already.
+fn insert(n: &mut Names, name: &[u8], digest: &[u8]) -> bool uses alloc {
+    if find(&n,&name) < cert_text::entries(&n.names) { return false; }
+    let mut at = hash(&name,n.slots.len());
+    while n.slots[at] != 0 { at = if at+1 == n.slots.len() { 0 } else { at+1 }; }
+    cert_text::push(&mut n.names,&name);
+    cert_text::push(&mut n.digests,&digest);
+    n.slots[at] = cert_text::entries(&n.names);
+    true
+}
+
+fn starts_at(text: &[u8], at: usize, end: usize, part: &[u8]) -> bool {
+    end-at >= part.len() && compare(&text[at..at+part.len()],&part) == 0
+}
+
+// The first place of `part` in a range, or its end.
+fn next(text: &[u8], from: usize, end: usize, part: &[u8]) -> usize {
+    let mut i = from;
+    while i < end decreases end-i {
+        if text[i] == part[0] && starts_at(&text,i,end,&part) { return i; }
+        i += 1;
+    }
+    end
+}
+
+fn hex(b: u8) -> u8 { if b >= 97 { b-87 } else { b-48 } }
+
+// The bytes of `sha256:` and 64 digits.
+fn raw(digest: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..32 { byte(&mut out,hex(digest[7+2*i])*16+hex(digest[8+2*i])); }
+    out
+}
+
+fn has(l: &List, name: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&l) { if cert_text::compare_entry(&l,i,&name) == 0 { return true; } }
+    false
+}
+
+fn is_letter(b: u8) -> bool { b == 95 || cert_text::is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+// The digest of the declarations that a range refers to, without those in
+// `own`. Nothing when a reference is not known.
+fn dependencies(text: &[u8], from: usize, end: usize, known: &Names, own: &List) -> Vec<u8> uses alloc {
+    let mut found = cert_text::list();
+    let mut at = next(&text,from,end,&PREFIX);
+    while at < end {
+        let start = at+PREFIX.len();
+        let stop = next(&text,start,end,&PREFIX);
+        let dot = next(&text,start,stop,b".");
+        if dot == stop { return copy(b""); }
+        let mut last = dot+1;
+        while last < stop && is_letter(text[last]) decreases stop-last { last += 1; }
+        if !has(&own,&text[start..last]) {
+            let index = find(&known,&text[start..last]);
+            if index == cert_text::entries(&known.names) { return copy(b""); }
+            let digest = cert_text::entry(&known.digests,index);
+            let bytes = raw(&digest);
+            cert_text::push(&mut found,&bytes);
+        }
+        at = stop;
+    }
+    let sorted = cert_text::sorted(&found);
+    let mut all: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&sorted) {
+        let bytes = cert_text::entry(&sorted,i);
+        if i == 0 || cert_text::compare_entry(&sorted,i-1,&bytes) != 0 { put(&mut all,&bytes); }
+    }
+    cert_digest::of(b"definitions",&all)
+}
+
+fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+// The names that the lines of a block declare.
+fn declared(text: &[u8], from: usize, end: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut at = from;
+    while at < end decreases end-at {
+        let stop = next(&text,at,end,b"\n");
+        let space = next(&text,at,stop,b" ");
+        let keyword = compare(&text[at..space],b"def") == 0 || compare(&text[at..space],b"structure") == 0 || compare(&text[at..space],b"inductive") == 0;
+        if keyword && space < stop {
+            let mut start = space;
+            while start < stop && is_space(text[start]) decreases stop-start { start += 1; }
+            let mut last = start;
+            while last < stop && !is_space(text[last]) decreases stop-last { last += 1; }
+            if last > start && !has(&out,&text[start..last]) { cert_text::push(&mut out,&text[start..last]); }
+        }
+        at = stop+1;
+    }
+    out
+}
+
+fn unknown() -> Names uses alloc { let mut out = empty(1); out.good = false; out }
+
+// `good` is false for text of another form.
+pub fn index(definitions: &[u8]) -> Names uses alloc {
+    let all = definitions.len();
+    let head = next(&definitions,0,all,&SECTION);
+    if head == all || all < END.len() || compare(&definitions[all-END.len()..all],&END) != 0 { return unknown(); }
+    let mut at = head+SECTION.len();
+    let end = all-END.len();
+    if at > end { return unknown(); }
+    let mut lines = 0usize;
+    for i in at..end { if definitions[i] == 10 { lines += 1; } }
+    let mut out = empty(2*lines+16);
+    while at < end {
+        let stop = next(&definitions,at,end,b"\n\n");
+        let own = declared(&definitions,at,stop);
+        if cert_text::entries(&own) == 0 { return unknown(); }
+        // A definition that calls itself has that call in its own text.
+        let used = dependencies(&definitions,at,stop,&out,&own);
+        if used.len() == 0 { return unknown(); }
+        let mut whole = copy(&used);
+        byte(&mut whole,10);
+        put(&mut whole,&definitions[at..stop]);
+        let digest = cert_digest::of(b"definitions",&whole);
+        for i in 0usize..cert_text::entries(&own) {
+            let name = cert_text::entry(&own,i);
+            let fresh = insert(&mut out,&name,&digest);
+            if !fresh { return unknown(); }
+        }
+        at = if end-stop < 2 { end } else { stop+2 };
+    }
+    out
+}
+
+// What a statement refers to, or nothing when that is not known.
+pub fn reached(names: &Names, statement: &[u8]) -> Vec<u8> uses alloc {
+    if !names.good { return copy(b""); }
+    let none = cert_text::list();
+    dependencies(&statement,0,statement.len(),&names,&none)
+}
+
+// The profile and the search that a package selects.
+pub struct Search { pub profile: Vec<u8>, pub portfolio: Vec<u8> }
+
+// The rules version of the goals of a package, and the digests of their
+// prelude and of all definitions.
+pub struct Goals { pub rules: i64, pub prelude: Vec<u8>, pub definitions: Vec<u8> }
+
+fn goal(g: &Goals, definitions: &[u8], statement: &[u8]) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"definitions",&definitions);
+    cert_value::put_text(&mut d,t,b"prelude",&g.prelude);
+    cert_value::put_integer(&mut d,t,b"rules",g.rules);
+    cert_value::put_text(&mut d,t,b"statement",&statement);
+    let text = cert_value::canonical(&d,t);
+    cert_digest::of(b"goal",&text)
+}
+
+fn bind(toolchain: &[u8], s: &Search, local: &[u8]) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let list = cert_value::array(&mut d);
+    cert_value::push_text(&mut d,list,b"makoto.witness-key.v2");
+    cert_value::push_text(&mut d,list,&toolchain);
+    cert_value::push_text(&mut d,list,&s.profile);
+    cert_value::push_text(&mut d,list,&s.portfolio);
+    cert_value::push_text(&mut d,list,&local);
+    let text = cert_value::canonical(&d,list);
+    cert_digest::of(b"tool",&text)
+}
+
+// The 64 digits that name the directory of a goal.
+pub fn key(toolchain: &[u8], s: &Search, names: &Names, g: &Goals, statement: &[u8]) -> Vec<u8> uses alloc {
+    let mut used = reached(&names,&statement);
+    if used.len() == 0 { put(&mut used,&g.definitions); }
+    let local = goal(&g,&used,&statement);
+    let whole = bind(&toolchain,&s,&local);
+    copy(&whole[7..whole.len()])
+}
+
+fn sample(ff: &[u8], field: &[u8], call: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&SECTION);
+    put(&mut out,b"inductive m_a.T_T where\n  | v_X\n");
+    put(&mut out,b"def m_a.tag_T : MakotoPkg.m_a.T_T \xe2\x86\x92 Int\n  | .v_X => 0\n");
+    put(&mut out,b"def m_a.field_T_0_0 : MakotoPkg.m_a.T_T \xe2\x86\x92 Int\n  | .v_X => ");
+    put(&mut out,&field);
+    put(&mut out,b"\n\ndef m_a.sf_f := MakotoPkg.m_a.field_T_0_0 MakotoPkg.m_a.T_T.v_X\n\ndef m_a.sf_ff := ");
+    put(&mut out,&ff);
+    put(&mut out,b"\n\ndef m_a.sf_g := MakotoPkg.m_a.sf_g + MakotoPkg.m_a.");
+    put(&mut out,&call);
+    put(&mut out,b"\n\n");
+    put(&mut out,&END);
+    out
+}
+
+fn look(text: &[u8], statement: &[u8]) -> Vec<u8> uses alloc {
+    let names = index(&text);
+    reached(&names,&statement)
+}
+
+const STATEMENTS: [u8; 109] = b"MakotoPkg.m_a.sf_g = 0\n(MakotoPkg.m_a.T_T.v_X = x)\nMakotoPkg.m_a.tag_T x = 0\nx : List MakotoPkg.m_a.T_T, True";
+
+#[test]
+fn only_reached_declarations_change_a_key() uses alloc {
+    let text = sample(b"7",b"4",b"sf_f");
+    let other = sample(b"8",b"4",b"sf_f");
+    let field = sample(b"7",b"5",b"sf_f");
+    for i in 0usize..4 {
+        let statement = cert_text::line(&STATEMENTS,i);
+        let original = look(&text,&statement);
+        assert original.len() == 71;
+        let same = look(&other,&statement);
+        assert compare(&original,&same) == 0;
+        let changed = look(&field,&statement);
+        assert changed.len() == 71 && compare(&original,&changed) != 0;
+    }
+    // A longer name is another one, and a call that nothing declares makes
+    // the text unknown.
+    let missing = look(&text,b"MakotoPkg.m_a.sf_missing");
+    assert missing.len() == 0;
+    let broken = sample(b"7",b"4",b"sf_missing");
+    let names = index(&broken);
+    assert !names.good;
+}
+
+fn search(profile: &[u8], portfolio: &[u8]) -> Search uses alloc { let a = copy(&profile); let b = copy(&portfolio); Search { profile: a, portfolio: b } }
+
+#[test]
+fn a_key_covers_the_toolchain_the_search_and_the_goal() uses alloc {
+    let one = cert_digest::of(b"tool",b"1");
+    let two = cert_digest::of(b"tool",b"2");
+    let three = search(b"makoto-linear/3",b"a/3");
+    let four = search(b"makoto-linear/4",b"a/3");
+    let more = search(b"makoto-linear/3",b"a/4");
+    let text = sample(b"7",b"4",b"sf_f");
+    let names = index(&text);
+    let prelude = copy(&one);
+    let all = copy(&two);
+    let g = Goals { rules: 1, prelude: prelude, definitions: all };
+    let original = key(&one,&three,&names,&g,b"True");
+    assert original.len() == 64;
+    let a = key(&two,&three,&names,&g,b"True");
+    let b = key(&one,&four,&names,&g,b"True");
+    let c = key(&one,&more,&names,&g,b"True");
+    let d = key(&one,&three,&names,&g,b"False");
+    assert compare(&original,&a) != 0 && compare(&original,&b) != 0;
+    assert compare(&original,&c) != 0 && compare(&original,&d) != 0;
+}

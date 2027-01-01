@@ -1,0 +1,245 @@
+// Compare actual solver proposals and costs across budget cuts. All row
+// indices below are zero-based, including the first midpoint measurement.
+use history::gap;
+
+struct Trace {
+    width: usize,
+    points: Vec<u64>,
+    values: Vec<u64>,
+    best: usize,
+    calls: usize,
+}
+
+fn trial(kind: usize, d: usize, span: u128, budget: usize, target: Option<u128>) -> Trace uses alloc {
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans,d);
+    for j in 0usize..d {
+        let fixed = (kind == sweep_cost::BALANCED && j%3 == 1)
+            || ((kind == sweep_cost::BOWL || kind == sweep_cost::FINE) && j%2 == 1);
+        vec_push(&mut spans,if fixed { 0u128 } else { span });
+    }
+    let mut points: Vec<u64> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let s = probe_log::measure(&spans,budget,target,kind,&spans[0..0],false,&mut points,&mut values);
+    match target {
+        Some(limit) => {
+            assert s.stop == 1 && s.best+1 == s.calls && point::get(&values,s.best) == limit;
+        },
+        None => {
+            if kind == sweep_cost::BITS { assert s.stop == 4 && s.calls == 256; }
+            else { assert s.stop == 3 && s.calls == budget; }
+        },
+    }
+    Trace { width: d, points: points, values: values, best: s.best, calls: s.calls }
+}
+
+fn at(t: &Trace, row: usize, j: usize) -> u128 {
+    probe_log::at(&t.points,t.width,row,j)
+}
+
+fn cost(t: &Trace, row: usize) -> u128 { point::get(&t.values,row) }
+
+fn prefix(short: &Trace, full: &Trace) {
+    assert short.width == full.width && short.calls < full.calls;
+    for i in 0usize..short.points.len() { assert short.points[i] == full.points[i]; }
+    for i in 0usize..short.values.len() { assert short.values[i] == full.values[i]; }
+}
+
+fn distance(t: &Trace, row: usize, center: u128) -> u128 {
+    let mut total = 0u128;
+    for j in 0usize..t.width { total += gap(at(&t,row,j),center); }
+    total
+}
+
+fn moved(t: &Trace, row: usize, center: u128) -> usize {
+    let mut count = 0usize;
+    for j in 0usize..t.width { if at(&t,row,j) != center { count += 1; } }
+    count
+}
+
+#[test]
+fn stalled_blocks_cross_a_barrier_or_plateau() uses alloc {
+    for k in 0usize..2 {
+        let kind = if k == 0 { sweep_cost::RIDGE } else { sweep_cost::PLATEAU };
+        let full = trial(kind,20,120,14,Some(1u128));
+        let short = trial(kind,20,120,11,None);
+        prefix(&short,&full);
+        assert moved(&full,full.best,60) == 1;
+        assert distance(&full,full.best,60) == (if k == 0 { 40u128 } else { 15u128 });
+    }
+}
+
+#[test]
+fn large_local_changes_keep_the_last_probe_nearby() uses alloc {
+    let t = trial(sweep_cost::STEEP,20,120,14,None);
+    assert distance(&t,13,60) == 6;
+}
+
+#[test]
+fn small_contrasts_recover_a_joint_direction() uses alloc {
+    let t = trial(sweep_cost::BALANCED,60,128,100,Some(u128::MAX-101));
+    assert t.calls == 78;
+    let short = trial(sweep_cost::BALANCED,60,128,44,None);
+    prefix(&short,&t);
+    for j in 0usize..60 {
+        if j%3 == 1 { assert at(&t,t.best,j) == 0; continue; }
+        assert at(&t,t.best,j) == (if j%3 == 0 { 48u128 } else { 80u128 });
+        let mut high = 0usize;
+        let mut low = 0usize;
+        for row in 13usize..77 {
+            let v = at(&t,row,j);
+            if v == 96 { high += 1; }
+            if v == 32 { low += 1; }
+        }
+        assert high == 32 && low == 32;
+    }
+}
+
+#[test]
+fn no_contrast_returns_to_a_single_axis() uses alloc {
+    let t = trial(sweep_cost::FLAT,63,128,79,None);
+    assert moved(&t,13,96) == 0 && moved(&t,78,64) == 1;
+    assert cost(&t,t.best) == 100;
+}
+
+#[test]
+fn full_width_box_includes_the_short_final_group() uses alloc {
+    let t = trial(sweep_cost::GROUPS,640,u128::MAX,1024,Some(1u128));
+    let goal = (1u128 << 127)+(1u128 << 126);
+    assert moved(&t,t.best,goal) == 0;
+}
+
+#[test]
+fn rough_search_keeps_each_improvement() uses alloc {
+    let t = trial(sweep_cost::ROUGH,40,u128::MAX,40,Some(7u128));
+    assert t.calls == 16;
+    for i in 0usize..3 { assert cost(&t,13+i) == 9-(i as u128); }
+}
+
+#[test]
+fn joint_steps_follow_costs_near_the_maximum() uses alloc {
+    let t = trial(sweep_cost::JOINT,20,100,30,Some(u128::MAX-2000));
+    for j in 0usize..20 { assert at(&t,t.best,j) == (if j%2 == 0 { 20u128 } else { 80u128 }); }
+}
+
+#[test]
+fn equal_keys_still_visit_every_point_once() uses alloc {
+    let t = trial(sweep_cost::BITS,8,1,257,None);
+    assert t.calls == 256 && t.best == 0;
+    let mut a = [0u64;4];
+    let mut b = [0u64;4];
+    point::set(&mut a,0,u128::MAX);
+    point::set(&mut a,1,1);
+    point::set(&mut b,0,2);
+    assert history::weighted(&a) == history::weighted(&b);
+}
+
+#[test]
+fn smaller_probes_find_the_deeper_well() uses alloc {
+    let span = 1u128 << 40;
+    let t = trial(sweep_cost::BOWL,80,span,100,Some(1u128));
+    let short = trial(sweep_cost::BOWL,80,span,40,None);
+    prefix(&short,&t);
+    assert t.calls == 54;
+    for j in 0usize..40 {
+        assert at(&t,t.best,2*j) == span/2+span/8 && at(&t,t.best,2*j+1) == 0;
+    }
+}
+
+#[test]
+fn offset_sweep_uses_the_corner_only_for_contrasts() uses alloc {
+    let t = trial(sweep_cost::OFFSET,132,80000,180,None);
+    let mut inactive = 0usize;
+    for j in 0usize..132 {
+        let start = at(&t,3,j);
+        if at(&t,13,j) == 80000 {
+            inactive += 1;
+            for i in 13usize..141 { assert at(&t,i,j) == 80000; }
+            assert at(&t,141,j) == start;
+        } else {
+            let mut lower = 0usize;
+            for i in 13usize..141 { if at(&t,i,j) == 4000 { lower += 1; } }
+            assert lower == 64 && at(&t,141,j) == start+10000;
+        }
+    }
+    assert inactive == 5;
+}
+
+#[test]
+fn stalled_sweep_keeps_the_winner_and_prefix() uses alloc {
+    let span = 1u128 << 40;
+    let short = trial(sweep_cost::GREEDY,40,span,256,None);
+    let t = trial(sweep_cost::GREEDY,40,span,300,None);
+    prefix(&short,&t);
+    assert t.best == short.best && cost(&t,t.best) == 9;
+    for i in 3usize..200 { assert moved(&t,i,span/2) <= 8; }
+    assert moved(&t,256,span/2) == 40;
+}
+
+#[test]
+fn only_large_variation_slows_decay() uses alloc {
+    let span = 1u128 << 40;
+    let low = trial(sweep_cost::LOW,320,span,60,None);
+    let high = trial(sweep_cost::HIGH,320,span,60,None);
+    for i in 48usize..60 {
+        assert distance(&low,i,span/2) == span/2;
+        if i > 48 { assert distance(&high,i,span/2) < distance(&high,i-1,span/2); }
+    }
+}
+
+#[test]
+fn scaled_coordinate_step_preserves_the_word_boundary() uses alloc {
+    // At call 49 the scale is 29/64. Adjacent spans one binary64 spacing
+    // apart give steps 4096 below, at and 4096 above the word boundary.
+    let middle = (1u128 << 70)/29;
+    let word = 1u128 << 64;
+    for i in 0usize..3 {
+        let span = middle-8192+8192*(i as u128);
+        let t = trial(sweep_cost::HIGH,384,span,49,None);
+        assert distance(&t,48,span/2) == word-4096+4096*(i as u128);
+    }
+}
+
+fn count(mask: u128) -> usize {
+    let mut bits = mask;
+    let mut n = 0usize;
+    while bits != 0 {
+        n += 1;
+        bits = bits & (bits-1);
+    }
+    n
+}
+
+#[test]
+fn repeated_fine_probes_abandon_incomplete_directions() uses alloc {
+    let t = trial(sweep_cost::FINE,80,19,40,None);
+    let mut axes = [0u128;40];
+    let mut joint = 0usize;
+    for i in 3usize..40 {
+        let mut mask = 0u128;
+        for j in 0usize..40 {
+            assert at(&t,i,2*j+1) == 0;
+            if at(&t,i,2*j) != 10 { mask = mask | (1u128 << (j as u32)); }
+        }
+        axes[i] = mask;
+        if count(mask) > 1 && count(axes[i-1]) == 1 {
+            assert i >= 11;
+            let mut probed = 0u128;
+            for k in i-8..i { probed = probed | axes[k]; }
+            assert count(mask) == 8 && mask == probed;
+            joint += 1;
+        }
+    }
+    assert joint >= 2;
+}
+
+#[test]
+fn productive_sweeps_keep_the_original_step() uses alloc {
+    let span = 1u128 << 40;
+    let t = trial(sweep_cost::PRODUCTIVE,320,span,60,None);
+    assert cost(&t,t.best) == 4;
+    for i in 13usize..48 { assert cost(&t,i) < 10; }
+    for i in 48usize..60 {
+        for j in 0usize..320 { assert at(&t,i,j)%(span/2) == 0; }
+    }
+}

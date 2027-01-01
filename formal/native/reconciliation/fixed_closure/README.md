@@ -6,7 +6,7 @@ The synthetic example has the full numbers of sites, forms and programs.
 It also exercises 25 changes to the parent modules, source tables,
 callers, decoder tags, lane schedule and input frames.
 
-The [shared host](../integrated_float_trials.py) accepts `--run-fixed`
+The [shared host](../integrated_float_trials.sh) accepts `--run-fixed`
 for the [complete packet](../closure_vector.md). It supplies the earlier
 vector packets and the exact local Lean files. The
 [primitive reader](../vector_fixed/README.md) continues to bind all 17 C

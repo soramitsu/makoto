@@ -7,12 +7,12 @@ standard input and writes it back with the region between the markers
 replaced. A source without exactly one region produces no output.
 
 Run these commands from the repository root with the
-[self-hosted tools](../../../selfhost/README.md#start-without-rust) and a
+[self-hosted tools](../../../toolchain/README.md#start-without-rust) and a
 writable scratch directory in `WORK`.
 
 ```sh
 src=libraries/generators/h2
-target/selfhost/makoto-package build "$src" > "$WORK/h2.c"
+target/toolchain/makoto-package build "$src" > "$WORK/h2.c"
 cc -std=c11 -O1 "$WORK/h2.c" -o "$WORK/h2"
 sh "$src/test.sh" "$WORK/h2" libraries/h2
 "$WORK/h2" huffman < libraries/h2/src/huffman.mkt > "$WORK/huffman.mkt"

@@ -1,0 +1,129 @@
+use ml_real::NAN;
+
+/// The nearest values are those from `from` up to `to`, and the farthest of all places that still
+/// have a weight is less than `d` away.
+#[derive(Copy)]
+struct Near {
+    from: usize,
+    to: usize,
+    d: f64,
+}
+
+fn distance(at: &[i64], i: usize, x: i64) -> f64 {
+    if i < at.len() { f64_abs((at[i] -% x) as% f64) } else { 0.0 }
+}
+
+fn weight_of(weights: &[f64], i: usize) -> f64 {
+    if i < weights.len() { weights[i] } else { 1.0 }
+}
+
+fn tricube(u: f64) -> f64 {
+    let c = 1.0 - u * u * u;
+    if u < 1.0 { c * c * c } else { 0.0 }
+}
+
+/// The weighted line or mean at `x`. NaN when no value has a weight.
+fn fit(at: &[i64], ys: &[f64], weights: &[f64], n: Near, line: bool, x: i64, plain: bool) -> f64 {
+    let mut w = 0.0;
+    let mut wu = 0.0;
+    let mut wy = 0.0;
+    let size = at.len();
+    if ys.len() != size {
+        return NAN;
+    }
+    // Distances in units of the width, so that the sums do not depend on it.
+    for i in 0..size {
+        let j = n.from +% i;
+        if j >= n.to || j >= size {
+            break;
+        }
+        let u = (at[j] -% x) as% f64 / n.d;
+        let v = tricube(f64_abs(u)) * (if plain { 1.0 } else { weight_of(&weights, j) });
+        w = w + v;
+        wu = wu + v * u;
+        wy = wy + v * ys[j];
+    }
+    if !(w > 0.0) {
+        return NAN;
+    }
+    let mean = wy / w;
+    if !line {
+        return mean;
+    }
+    let middle = wu / w;
+    let mut across = 0.0;
+    let mut square = 0.0;
+    for i in 0..size {
+        let j = n.from +% i;
+        if j >= n.to || j >= size {
+            break;
+        }
+        let u = (at[j] -% x) as% f64 / n.d;
+        let v = tricube(f64_abs(u)) * (if plain { 1.0 } else { weight_of(&weights, j) });
+        across = across + v * (u - middle) * (ys[j] - mean);
+        square = square + v * (u - middle) * (u - middle);
+    }
+    // One place alone, or others that weigh next to nothing beside it, give no slope.
+    if square > 1e-9 * w { mean - middle * (across / square) } else { mean }
+}
+
+pub fn fit_places(
+    at: &[i64],
+    ys: &[f64],
+    weights: &[f64],
+    l: Local,
+    first: i64,
+    out: &mut [f64],
+) -> Result<(), Error> {
+    let n = at.len();
+    if ys.len() != n || (weights.len() != n && weights.len() != 0) {
+        return Err(Error::Shape);
+    }
+    if l.span == 0 {
+        return Err(Error::Domain);
+    }
+    if n == 0 {
+        for k in 0..out.len() {
+            out[k] = NAN;
+        }
+        return Ok(());
+    }
+    let width = if l.span < n { l.span } else { n };
+    let mut from: usize = 0;
+    for k in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let x = first +% k as% i64;
+        // The window moves on while the next value is nearer than its first one.
+        for _s in 0..n {
+            if from +% width >= n || !(distance(&at, from +% width, x) < distance(&at, from, x)) {
+                break;
+            }
+            from = from +% 1;
+        }
+        let last = from +% width -% 1;
+        let a = distance(&at, from, x);
+        let b = distance(&at, last, x);
+        let mut d = if a > b { a } else { b };
+        if l.span > n {
+            d = d * (l.span as% f64 / n as% f64);
+        }
+        if !(d > 0.0) {
+            d = 1.0;
+        }
+        let near = Near { from: from, to: last +% 1, d: d };
+        let y = fit(&at, &ys, &weights, near, l.line, x, false);
+        out[k] = if y == y { y } else { fallback(&at, &ys, near, l.line, x) };
+    }
+    Ok(())
+}
+
+fn fallback(at: &[i64], ys: &[f64], n: Near, line: bool, x: i64) -> f64 {
+    let none: [f64; 0] = [];
+    let y = fit(&at, &ys, &none, n, line, x, true);
+    if y == y {
+        return y;
+    }
+    // Both nearest places are equally far, and both at the edge of the window.
+    fit(&at, &ys, &none, Near { from: n.from, to: n.to, d: 2.0 * n.d }, line, x, true)
+}

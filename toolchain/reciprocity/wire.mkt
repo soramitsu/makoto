@@ -1,0 +1,64 @@
+// Each line has a fixed tag, arity and LF. Small signed coefficients
+// are proof data. The quantified prime is never read from the stream.
+pub fn literal(s: &[u8]) -> bool uses io {
+    for i in 0usize..s.len() {
+        if read_byte() != Some(s[i]) { return false; }
+    }
+    true
+}
+
+fn integer(end: u8) -> Option<i64> uses io {
+    let mut c = read_byte()?;
+    let negative = c == 45;
+    if negative { c = read_byte()?; }
+    if c == 48 {
+        if negative || read_byte() != Some(end) { return None; }
+        return Some(0i64);
+    }
+    let mut n = 0i64;
+    for i in 0usize..3 {
+        if c < 48 || c > 57 { return None; }
+        n = n*10 + ((c-48) as i64);
+        c = read_byte()?;
+        if c == end {
+            if negative { return Some(-n); }
+            return Some(n);
+        }
+    }
+    None
+}
+
+pub fn row(tag: &[u8], data: &mut [i64]) -> bool uses io {
+    if !literal(&tag) { return false; }
+    for i in 0usize..data.len() {
+        let end = if i+1 == data.len() { 10u8 } else { 32u8 };
+        match integer(end) {
+            Some(n) => { data[i] = n; },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+// The same grammar is used for the caller's goal and for the claim
+// embedded by the producer. Replaying a different theorem is an error.
+#[derive(Copy)]
+pub struct Laws {
+    pub square: [i64; 2],
+    pub counts: [i64; 24],
+    pub cubic: [i64; 2],
+    pub eta: [i64; 4],
+}
+
+pub fn laws() -> Option<Laws> uses io {
+    let mut q = [0i64; 2];
+    let mut counts = [-1i64; 24];
+    let mut f = [0i64; 2];
+    let mut eta = [0i64; 4];
+    if !literal(b"makoto-prime-laws/1\n") || !row(b"square ", &mut q)
+        || q[1] < 2 || q[1] > 24 { return None; }
+    let m = q[1] as usize;
+    if !row(b"counts ", &mut counts[0..m]) || !row(b"cubic ", &mut f)
+        || !row(b"eta ", &mut eta) { return None; }
+    Some(Laws { square: q, counts: counts, cubic: f, eta: eta })
+}

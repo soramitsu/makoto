@@ -1,0 +1,84 @@
+// Private synthetic step diagnostic. The last row has no repeated gap.
+const STEP: u64 = 951874327109683;
+const CAP: u64 = 1000000000000000000;
+
+fn valid(xs: &[u64]) -> bool {
+    if xs.len() != 48 || xs[0] == 0 || xs[47] > CAP { return false; }
+    for i in 1usize..48 { if xs[i] <= xs[i-1] { return false; } }
+    true
+}
+
+fn generate(k: usize, xs: &mut [u64]) -> bool {
+    let widths = [7usize,8,9,12,16,24,25,48];
+    if k >= widths.len() || xs.len() != 48 { return false; }
+    let w = widths[k];
+    let span = if w == 48 { 4*STEP } else { STEP };
+    let bin = span/(w as u64);
+    let mut seed = if w == 48 { 96537349u64 } else { 41882993u64 };
+    for i in 0usize..48 {
+        if i < w {
+            // Jitter one offset per disjoint bin in the first period.
+            seed = seed*48271%2147483647;
+            xs[i] = 123709431204159179+(i as u64)*bin+seed*(bin/2147483647);
+        } else { xs[i] = xs[i-w]+STEP; }
+    }
+    valid(&xs)
+}
+
+fn main() -> u8 uses io {
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    let mut xs = [0u64;48];
+    for k in 0usize..8 {
+        if !generate(k,&mut xs) { return 1; }
+        print_str("example_000"); print_uint((k+1) as u64);
+        print_str(",\"[3,11,23,31,47,71]\",\"[");
+        for j in 0usize..48 {
+            if j > 0 { print_str(","); }
+            print_uint(xs[j]);
+        }
+        print_str("]\","); print_uint(CAP); print_str(",48\n");
+    }
+    0
+}
+
+#[test]
+fn all_pair_counts() {
+    let hits = [41usize,40,39,36,32,24,23,0];
+    let mut xs = [0u64;48];
+    let mut gaps = [0u64;1128];
+    for k in 0usize..8 {
+        assert generate(k,&mut xs);
+        let mut n = 0usize;
+        let mut seen = 0usize;
+        for i in 0usize..48 {
+            for j in i+1..48 {
+                gaps[n] = xs[j]-xs[i];
+                if gaps[n] == STEP { seen += 1; }
+                n += 1;
+            }
+        }
+        assert n == 1128 && seen == hits[k];
+        for i in 0usize..n {
+            let mut count = 0usize;
+            for j in 0usize..n { if gaps[j] == gaps[i] { count += 1; } }
+            // Unbroken strands force 48 - m*w copies of m*STEP when
+            // positive. In the four narrowest rows even 2*STEP hits 24.
+            if gaps[i]%STEP == 0 {
+                assert count+((gaps[i]/STEP) as usize)*(48-seen) == 48;
+            } else { assert count <= 7; }
+            if k == 7 { assert count == 1; }
+            else if gaps[i] != STEP { assert count < seen; }
+        }
+    }
+}
+
+#[test]
+fn reject_invalid_rows() {
+    let mut xs = [0u64;48];
+    assert !generate(8,&mut xs) && !generate(0,&mut xs[0..47]);
+    assert generate(0,&mut xs);
+    xs[47] = CAP+1;
+    assert !valid(&xs);
+    xs[47] = xs[46];
+    assert !valid(&xs);
+}

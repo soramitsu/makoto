@@ -1,0 +1,134 @@
+use ml_real::{INFINITY, is_finite, powi};
+use ml_vec::{filled, push};
+
+pub fn places(xs: &[f64], count: usize) -> Result<Vec<f64>, Error> {
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) {
+            if xs[i] < low {
+                low = xs[i];
+            }
+            if xs[i] > high {
+                high = xs[i];
+            }
+        }
+    }
+    let mut out: Vec<f64> = vec_new();
+    if !(low <= high) {
+        return Ok(out);
+    }
+    for i in 0..count {
+        let u = if count > 1 { i as% f64 / (count as% f64 - 1.0) } else { 0.5 };
+        let x = if u >= 1.0 { high } else { low + u * (high - low) };
+        push(&mut out, if x > high { high } else { x })?;
+    }
+    Ok(out)
+}
+
+fn scaled(x: f64, power: f64, ten: f64) -> f64 {
+    if power < 0.0 { x / ten } else { x * ten }
+}
+
+pub fn round_levels(low: f64, high: f64, most: usize) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    if !(low < high) || !is_finite(high - low) || most == 0 {
+        return Ok(out);
+    }
+    // The power of ten below the least step that could do.
+    let least = (high - low) / (most as% f64 + 1.0);
+    let power = f64_floor(ml_log::log10(least));
+    // Powers of ten with a positive exponent are exact as far as 10^22, so divide by them.
+    let ten = powi(10.0, f64_abs(power) as% i32);
+    let factors = [1.0, 2.0, 5.0, 10.0, 20.0];
+    for k in 0..5usize {
+        let step = scaled(factors[k], power, ten);
+        let first = f64_ceil(low / step);
+        let last = f64_floor(high / step);
+        if last - first + 1.0 <= most as% f64 {
+            let mut j = first;
+            for _i in 0..most {
+                if j <= last {
+                    push(&mut out, scaled(j * factors[k], power, ten))?;
+                }
+                j = j + 1.0;
+            }
+            return Ok(out);
+        }
+    }
+    Ok(out)
+}
+
+/// The step of the grid that is nearest to `x`.
+fn cell_of(g: &[f64], x: f64) -> usize {
+    let n = g.len();
+    if n < 2 {
+        return 0;
+    }
+    let u = (x - g[0]) / (g[n - 1] - g[0]) * (n as% f64 - 1.0) + 0.5;
+    if !(u > 0.0) {
+        return 0;
+    }
+    let k = u as% usize;
+    if k < n { k } else { n - 1 }
+}
+
+pub fn near_data(gx: &[f64], gy: &[f64], xs: &[f64], ys: &[f64], reach: f64) -> Result<
+    Vec<bool>,
+    Error,
+> {
+    let nx = gx.len();
+    let ny = gy.len();
+    let size = match ml_vec::product(nx, ny) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut hit = filled(size, false)?;
+    let mut out = filled(size, false)?;
+    for i in 0..xs.len() {
+        if i < ys.len() && is_finite(xs[i]) && is_finite(ys[i]) {
+            mark(&mut hit, cell_of(&gy, ys[i]) *% nx +% cell_of(&gx, xs[i]));
+        }
+    }
+    let wide = f64_floor(reach * (nx as% f64 - 1.0)) as% usize;
+    let high = f64_floor(reach * (ny as% f64 - 1.0)) as% usize;
+    for i in 0..ny {
+        for j in 0..nx {
+            if is_set(&hit, i *% nx +% j) {
+                for a in 0..2 *% high +% 1 {
+                    for b in 0..2 *% wide +% 1 {
+                        let u = (a as% f64 - high as% f64) / (ny as% f64 - 1.0);
+                        let v = (b as% f64 - wide as% f64) / (nx as% f64 - 1.0);
+                        let row = i +% a;
+                        let col = j +% b;
+                        let inside = row >= high
+                            && row < ny +% high
+                            && col >= wide
+                            && col < nx +% wide;
+                        if inside && u * u + v * v <= reach * reach {
+                            mark(&mut out, (row -% high) *% nx +% (col -% wide));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn mark(x: &mut [bool], i: usize)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = true;
+    }
+}
+
+fn is_set(x: &[bool], i: usize) -> bool {
+    i < x.len() && x[i]
+}

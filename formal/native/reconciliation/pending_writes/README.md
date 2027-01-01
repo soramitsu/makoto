@@ -24,7 +24,7 @@ An optional first argument selects a frozen reader. The fixture includes
 both branches of a guard, shared cleanup, a cycle, a caller buffer and a
 catch. It checks two equivalent inputs, all six issued mutation records
 and 18 rejected changes. The [complete replay](../semantics_ir.md#reproduce)
-uses `semantics_link.py --pending FLOW --ir IR` with the same archive or
+uses `semantics_link.sh --pending FLOW --ir IR` with the same archive or
 fresh-output options as the flow check. The host authenticates the
 parent and the decompressed listing before running these commands.
 

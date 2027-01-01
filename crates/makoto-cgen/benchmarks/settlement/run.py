@@ -6,11 +6,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
+sys.path.insert(0, str(ROOT / "scripts"))
+from service_releases import private_compiler
+
 MAX = (1 << 64) - 1
 
 
@@ -76,7 +80,7 @@ def check_control(binary, narrow, wrapping):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=Path, default=ROOT / "target/selfhost/makoto-seed",
+    parser.add_argument("--seed", type=Path, default=ROOT / "target/toolchain/makoto-seed",
                         help="self-hosted Makoto compiler")
     parser.add_argument("--tool", type=Path, help="also run legacy source-proof tests with this Kamotsu executable")
     args = parser.parse_args()
@@ -87,7 +91,7 @@ def main():
             for wrapping in (False, True):
                 check_control(binary, narrow, wrapping)
         if args.tool is not None:
-            tool = Path(shutil.copy2(args.tool, work))
+            tool = private_compiler(args.tool, work)
             subprocess.run([tool, "--version"], check=True)
             check_makoto(tool, work)
         else:

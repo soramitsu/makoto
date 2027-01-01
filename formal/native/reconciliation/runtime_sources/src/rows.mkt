@@ -1,0 +1,113 @@
+// Rows of the compiled helpers for Lean, and edits of the runtime.
+use plan::cell;
+use plan::entry;
+use plan::rows;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use text::extend;
+use text::line_end;
+use text::replace;
+use text::swap;
+
+fn say(note: &mut Vec<u8>, text: &[u8]) uses alloc { let ok = append(&mut note,&text); }
+
+fn named(plan: &[u8], name: &[u8], count: usize) -> Option<usize> uses alloc {
+    for i in 0usize..count {
+        let word = entry(&plan,b"rows",i)?;
+        if equal(&word,&name) { return Some(i); }
+    }
+    None
+}
+
+// One row as a tuple of the function number and three vectors.
+fn tuple(out: &mut Vec<u8>, plan: &[u8], line: &[u8], count: usize, seen: &mut Vec<usize>) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    for part in 0usize..7 {
+        while p < line.len() && line[p] == 32
+            decreases line.len()-p
+        {
+            p += 1;
+        }
+        let start = p;
+        while p < line.len() && line[p] != 32
+            invariant start <= p
+            decreases line.len()-p
+        {
+            p += 1;
+        }
+        if p <= start || p > line.len() { return None; }
+        if part == 0 {
+            let k = named(&plan,&line[start..p],count)?;
+            if k < seen.len() { seen[k] = 1; }
+            let n = digits(k as u64)?;
+            let ok = append(&mut out,b"⟨");
+            let ok = append(&mut out,&n);
+        } else {
+            let ok = if part % 2 == 1 { append(&mut out,b", ⟨") } else { append(&mut out,b",") };
+            let ok = append(&mut out,&line[start..p]);
+            if part % 2 == 0 { let ok = append(&mut out,b"⟩"); }
+        }
+    }
+    let ok = append(&mut out,b"⟩");
+    if !ok { return None; }
+    Some(())
+}
+
+fn missing(seen: &[usize]) -> bool {
+    for k in 0usize..seen.len() { if seen[k] == 0 { return true; } }
+    false
+}
+
+fn tuples(plan: &[u8], output: &[u8], count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        let ready = vec_try_reserve(&mut seen,1);
+        if !ready { return None; }
+        vec_push(&mut seen,0);
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < output.len()
+        invariant n <= i
+        decreases output.len()-i
+    {
+        let end = line_end(&output,i);
+        if end < i || end > output.len() { return None; }
+        let mut row: Vec<u8> = vec_new();
+        tuple(&mut row,&plan,&output[i..end],count,&mut seen)?;
+        if n > 0 { let ok = extend(&mut text,b",\n  "); if !ok { return None; } }
+        let ok = extend(&mut text,&row);
+        if !ok { return None; }
+        n += 1;
+        i = if end < output.len() { end+1 } else { end };
+    }
+    if missing(&seen) { return None; }
+    if n != 329 || count != 20 { return None; }
+    Some(text)
+}
+
+pub fn observed(plan: &[u8], template: &[u8], output: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if output.len() == 0 { return None; }
+    // The reason stands if a row is refused.
+    say(&mut note,b"helper rows");
+    let text = tuples(&plan,&output,rows(&plan,b"rows"))?;
+    let first = replace(&template,b"@0@",b"329")?;
+    replace(&first,b"@1@",&text)
+}
+
+pub fn applied(plan: &[u8], key: &[u8], source: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if plan.len() == 0 { return None; }
+    let count = rows(&plan,&key);
+    if count == 0 { return None; }
+    let mut text = copy(&source)?;
+    for i in 0usize..count {
+        let before = cell(&plan,&key,i,0)?;
+        let after = cell(&plan,&key,i,1)?;
+        let next = swap(&text,&before,&after,true,&mut note)?;
+        text = copy(&next)?;
+    }
+    Some(text)
+}

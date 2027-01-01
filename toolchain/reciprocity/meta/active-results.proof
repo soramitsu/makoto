@@ -1,0 +1,309 @@
+; Erase terms from a mutable parse while retaining all changes to the
+; name array. This induction works even with opaque atom and node
+; operations, before any representation of the memory is selected.
+(def PtObserve (-> BpRec PtTree)
+  (fn R BpRec d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+    (PtFrame A u B v (R d m i j))))
+(def PtObserveArgs (-> ByteStream BiI BpSub PtLoop)
+  (fn s ByteStream z BiI R BpSub n BiI k BiI h MsWord A PlTable u BiI S MsState
+      j BiI f MsWord C PlTable w BiI V MsState
+    (PtFrame A u C w (PsCursorTail s z R n k j))))
+(thm PtRetain
+  (Pi A PlTable u BiI B PlTable v BiI P Prop Q Prop
+    (-> (PtFrame A u B v P) (-> P Q) (PtFrame A u B v Q)))
+  (fn A PlTable u BiI B PlTable v BiI P Prop Q Prop run (PtFrame A u B v P)
+      lift (-> P Q) g Prop give (-> (BiEq u v) (PlUpdates u A B) Q g)
+    (run g (fn eq (BiEq u v) edits (PlUpdates u A B) fact P (give eq edits (lift fact))))))
+(thm PtCompose
+  (Pi A PlTable u BiI B PlTable v BiI C PlTable w BiI P Prop Q Prop G Prop
+    (-> (PtFrame A u B v P) (PtFrame B v C w Q) (-> P Q G) (PtFrame A u C w G)))
+  (fn A PlTable u BiI B PlTable v BiI C PlTable w BiI P Prop Q Prop G Prop
+      one (PtFrame A u B v P) two (PtFrame B v C w Q) join (-> P Q G)
+      g Prop give (-> (BiEq u w) (PlUpdates u A C) G g)
+    (one g (fn uv (BiEq u v) ab (PlUpdates u A B) p P
+      (two g (fn vw (BiEq v w) bc (PlUpdates v B C) q Q
+        (give (vw (BiEq u) uv)
+          (PtJoin u A B C ab (BiSym u v uv (fn k BiI (PlUpdates k B C)) bc))
+          (join p q))))))))
+(thm PtUnscope
+  (-> BiInj (Pi A PlTable u BiI c PlCell B PlTable v BiI w BiI P Prop
+    (-> (PtFrame (PlWrite A u c) (BiS u) B v P) (PtDrop (fn i BiI i) v w)
+        (PtFrame A u B w P))))
+  (fn inj BiInj A PlTable u BiI c PlCell B PlTable v BiI w BiI P Prop
+      run (PtFrame (PlWrite A u c) (BiS u) B v P) dec (PtDrop (fn i BiI i) v w)
+      g Prop give (-> (BiEq u w) (PlUpdates u A B) P g)
+    (run g (fn eq (BiEq (BiS u) v) edit (PlUpdates (BiS u) (PlWrite A u c) B)
+      (give (PtCancel inj u v w eq dec) (PtPop u A c B edit))))))
+(thm PtCursorEnd
+  (Pi s ByteStream z BiI R BpSub (PtEnd s z (PtObserveArgs s z R)))
+  (fn s ByteStream z BiI R BpSub n BiI k BiI h MsWord A PlTable u BiI S MsState j BiI
+      close (BlAccept s z k BlClose j) some (BiNe n BiZ)
+      g Prop give (-> (BiEq u u) (PlUpdates u A A) (PsCursorTail s z R n k j) g)
+    (give (BiRefl u) (PtStay u A)
+      (fn P (-> BiI BiI Prop)
+          stop (Pi i BiI a BiI (-> (BlAccept s z a BlClose j) (BiNe i BiZ) (P i a)))
+          step (Pi i BiI a BiI b BiI c BiI
+            (-> (BlReject s z a BlClose b) (BiLt i BpCap) (R BiZ b c) (P (BiS i) c) (P i a)))
+        (stop n k close some)))))
+(thm PtCursorStep
+  (Pi s ByteStream z BiI node PaNode R BpRec d BiI
+    (PtLoopStep s z node (PtObserve R) d (PtObserveArgs s z (R (BiS d)))))
+  (fn s ByteStream z BiI node PaNode R BpRec d BiI
+      n BiI k BiI h MsWord A PlTable u BiI S MsState a BiI b BiI x MsWord B PlTable v BiI
+      T MsState y MsWord U MsState j BiI f MsWord C PlTable w BiI V MsState
+      miss (BlReject s z k BlClose a) cap (BiLt n BpCap)
+      arg (PtFrame A u B v (R (BiS d) BiZ a b))
+      apply (PrApplyNode node PaApp h x T y U)
+      rest (PtFrame B v C w (PsCursorTail s z (R (BiS d)) (BiS n) b j))
+    (let sub (R (BiS d)) (let tail (PsCursorTail s z sub)
+      (PtCompose A u B v C w (sub BiZ a b) (tail (BiS n) b j) (tail n k j) arg rest
+        (fn term (sub BiZ a b) more (tail (BiS n) b j) P (-> BiI BiI Prop)
+            stop (Pi i BiI q BiI (-> (BlAccept s z q BlClose j) (BiNe i BiZ) (P i q)))
+            step (Pi i BiI q BiI r BiI t BiI
+              (-> (BlReject s z q BlClose r) (BiLt i BpCap) (sub BiZ r t) (P (BiS i) t) (P i q)))
+          (step n k a b miss cap term (more P stop step))))))))
+
+(thm PtCursorRules
+  (-> BiInj (Pi s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode R BpRec
+    (-> (BpRules s z R) (PtRules s z bind reserved atom node (PtObserve R)))))
+  (fn inj BiInj s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      R BpRec rules (BpRules s z R) g Prop
+      cases (-> (PtAtom s z atom (PtObserve R)) (PtKey s z (PtObserve R))
+        (PtApply s z node (PtObserve R)) (PtFinal s z (PtObserve R))
+        (PtMore s z bind node (PtObserve R)) (PtNamedArm s z bind reserved node (PtObserve R)) g)
+    (let start (PsCursorEntry s z R rules)
+      (cases
+        (fn d BiI i BiI k BiI f BiI a BiI j BiI n MdName A PlTable u BiI S MsState x MsWord T MsState
+            entry (PsEntry s z d i k) miss (BlReject s z k BlOpen f) word (BlWord s z f a j)
+            bytes (BnSlice s a j n) run (atom s a j n A u S x T)
+            q Prop give (-> (BiEq u u) (PlUpdates u A A) (R d BiZ i j) q)
+          (let V (R (BiS d))
+            (give (BiRefl u) (PtStay u A) (start d BiZ i k j entry
+              (fn p Prop leaf (BpAtom s z V BiZ k j p) key (BpKey s z V BiZ k j p)
+                  apply (BpApply s z V BiZ k j p) final (BpFinal s z V BiZ k j p)
+                  more (BpMore s z V BiZ k j p) named (BpNamed s z V BiZ k j p)
+                (leaf f a (BiRefl BiZ) miss word))))))
+        (fn d BiI i BiI k BiI f BiI t BiI a BiI b BiI n MdName tag BiI e BiI j BiI
+            A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+            entry (PsEntry s z d i k) open (BlAccept s z k BlOpen f) skip (BlSkip s z f t)
+            live (BiLt t z) ne (BiNe (s t) BlOpen) word (BlWord s z t a b)
+            bytes (BnSlice s a b n) keyword (PkKey n tag)
+            child (PtFrame A u B v (R (BiS d) tag b e)) close (BlAccept s z e BlClose j)
+          (let V (R (BiS d))
+            (PtRetain A u B v (V tag b e) (R d BiZ i j) child
+              (fn call (V tag b e)
+                (start d BiZ i k j entry
+                  (fn p Prop leaf (BpAtom s z V BiZ k j p) key (BpKey s z V BiZ k j p)
+                      apply (BpApply s z V BiZ k j p) final (BpFinal s z V BiZ k j p)
+                      more (BpMore s z V BiZ k j p) named (BpNamed s z V BiZ k j p)
+                    (key f t a b tag e (BiRefl BiZ) open skip live ne word
+                      (PkTag n tag keyword) call close)))))))
+        (fn d BiI i BiI k BiI f BiI t BiI a BiI b BiI j BiI
+            A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState y MsWord C PlTable w BiI U MsState
+            entry (PsEntry s z d i k) open (BlAccept s z k BlOpen f) skip (BlSkip s z f t)
+            live (BiLt t z) head (PsHead s z PkKey t a)
+            first (PtFrame A u B v (R (BiS d) BiZ a b))
+            args (PtArgs s z node (PtObserve R) d BiZ b x B v T j y C w U)
+          (let V (R (BiS d))
+            (PtCompose A u B v C w (V BiZ a b) (PsCursorTail s z V BiZ b j) (R d BiZ i j)
+              first (args (PtObserveArgs s z V) (PtCursorEnd s z V) (PtCursorStep s z node R d))
+              (fn call (V BiZ a b) rest (PsCursorTail s z V BiZ b j)
+                (start d BiZ i k j entry
+                  (fn p Prop leaf (BpAtom s z V BiZ k j p) key (BpKey s z V BiZ k j p)
+                      apply (BpApply s z V BiZ k j p) final (BpFinal s z V BiZ k j p)
+                      more (BpMore s z V BiZ k j p) named (BpNamed s z V BiZ k j p)
+                    (apply f t a b (BiRefl BiZ) open skip live (PsCursorHead s z PkKey t a head)
+                      call rest)))))))
+        (fn d BiI i BiI k BiI e BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+            entry (PsEntry s z d i k) domain (PtFrame A u B v (R (BiS d) BiZ k e))
+            skip (BlSkip s z e j) hit (BpHit s z j BlClose)
+          (let V (R (BiS d))
+            (PtRetain A u B v (V BiZ k e) (R d BpTail i j) domain
+              (fn call (V BiZ k e)
+                (start d BpTail i k j entry
+                  (fn p Prop leaf (BpAtom s z V BpTail k j p) key (BpKey s z V BpTail k j p)
+                      apply (BpApply s z V BpTail k j p) final (BpFinal s z V BpTail k j p)
+                      more (BpMore s z V BpTail k j p) named (BpNamed s z V BpTail k j p)
+                    (final e (BiRefl BpTail) call skip hit)))))))
+        (fn d BiI m BiI i BiI k BiI e BiI f BiI j BiI
+            A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+            y MsWord C PlTable w BiI U MsState r BiI h MsWord V MsState
+            entry (PsEntry s z d i k) domain (PtFrame A u B v (R (BiS d) BiZ k e))
+            skip (BlSkip s z e f) cont (PsContinue s z m f)
+            child (PtFrame (PlWrite B v (bind s BiZ BiZ)) (BiS v) C w (R (BiS d) BpTail f j))
+            pop (PtDrop (fn t BiI t) w r) make (PrArrowNode node m x y U h V)
+          (let D (R (BiS d))
+            (PtCompose A u B v C r (D BiZ k e) (D BpTail f j) (R d m i j) domain
+              (PtUnscope inj B v (bind s BiZ BiZ) C w r (D BpTail f j) child pop)
+              (fn call (D BiZ k e) tail (D BpTail f j)
+                (start d m i k j entry
+                  (fn p Prop leaf (BpAtom s z D m k j p) key (BpKey s z D m k j p)
+                      apply (BpApply s z D m k j p) final (BpFinal s z D m k j p)
+                      more (BpMore s z D m k j p) named (BpNamed s z D m k j p)
+                    (more e f call skip cont tail)))))))
+        (fn d BiI m BiI i BiI k BiI a BiI b BiI n MdName e BiI f BiI next BiI resume BiI j BiI
+            A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+            y MsWord C PlTable w BiI U MsState r BiI h MsWord V MsState
+            entry (PsEntry s z d i k) tag (BpBind m) word (BlWord s z k a b)
+            bytes (BnSlice s a b n) fresh (Not (reserved n))
+            domain (PtFrame A u B v (R (BiS d) BiZ b e))
+            skip (BlSkip s z e f) live (BiLt f z) pick (PtPick s z m f next resume)
+            child (PtFrame (PlWrite B v (bind s a b)) (BiS v) C w (R (BiS d) next resume j))
+            pop (PtDrop (fn t BiI t) w r) make (PrNamedNode node m x y U h V)
+          (let D (R (BiS d))
+            (PtCompose A u B v C r (D BiZ b e) (D next resume j) (R d m i j) domain
+              (PtUnscope inj B v (bind s a b) C w r (D next resume j) child pop)
+              (fn call (D BiZ b e) body (D next resume j)
+                (PtRestore s z m f next resume pick (R d m i j)
+                  (fn choice (BpNext s z m f next) eq (BiEq resume f)
+                    (start d m i k j entry
+                      (fn p Prop leaf (BpAtom s z D m k j p) key (BpKey s z D m k j p)
+                          apply (BpApply s z D m k j p) final (BpFinal s z D m k j p)
+                          more (BpMore s z D m k j p) named (BpNamed s z D m k j p)
+                        (named a b e f next tag word call skip live choice
+                          (eq (fn pos BiI (D next pos j)) body))))))))))))))
+
+(thm PtCursorFrame
+  (-> BiInj (Pi s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+    (-> (PtCall s z bind reserved atom node d m i j A u S x B v U)
+        (PtFrame A u B v (BpCall s z d m i j)))))
+  (fn inj BiInj s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+      run (PtCall s z bind reserved atom node d m i j A u S x B v U)
+      g Prop give (-> (BiEq u v) (PlUpdates u A B) (BpCall s z d m i j) g)
+    (let erase (fn R BpRec rules (BpRules s z R)
+          (run (PtObserve R) (PtCursorRules inj s z bind reserved atom node R rules)))
+    (let any (fn depth BiI mode BiI a BiI b BiI MdTrue)
+      (erase any
+        (fn depth BiI mode BiI a BiI k BiI b BiI cap (BiLe depth BpCap) skip (BlSkip s z a k)
+            lt (BiLt k z) branch (BpBranch s z (any (BiS depth)) mode k b) no False no)
+        g (fn eq (BiEq u v) updates (PlUpdates u A B) ignored MdTrue
+          (give eq updates
+            (fn R BpRec rules (BpRules s z R)
+              (erase R rules (R d m i j)
+                (fn same (BiEq u v) edits (PlUpdates u A B) fact (R d m i j) fact))))))))))
+(thm PtBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+    (-> (PtCall s z bind reserved atom node d m i j A u S x B v U) (BpCall s z d m i j))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+      run (PtCall s z bind reserved atom node d m i j A u S x B v U)
+    (let cursor (BpCall s z d m i j)
+      (PtCursorFrame inj s z bind reserved atom node d m i j A u S x B v U run
+        cursor (fn eq (BiEq u v) updates (PlUpdates u A B) accepted cursor accepted)))))
+
+; In either direction a row below used is present exactly as before.
+; For arbitrary calls we need only that the incoming used is a natural
+; number. A packed history supplies this fact in both concrete instances.
+(def PtUnchanged (-> PlTable BiI PlTable BiI Prop)
+  (fn A PlTable u BiI B PlTable v BiI
+    (Pi g Prop (-> (-> (BiEq u v) (PlUpdates u A B) (PlKeep A B u) (PlKeep B A u) g) g))))
+(thm PtRestored
+  (-> BiInj BiSep (Pi s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+    (-> (BiNat u) (PtCall s z bind reserved atom node d m i j A u S x B v U)
+        (And (BpProgress z i j) (PtUnchanged A u B v)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI U MsState
+      nat (BiNat u) run (PtCall s z bind reserved atom node d m i j A u S x B v U)
+    (let progress (BpProgress z i j) (let rows (PtUnchanged A u B v)
+      (PtCursorFrame inj s z bind reserved atom node d m i j A u S x B v U run
+        (And progress rows)
+        (fn eq (BiEq u v) updates (PlUpdates u A B) cursor (BpCall s z d m i j)
+          (pair progress rows (BpCallBounds inj sep s z d m i j cursor)
+            (fn g Prop give (-> (BiEq u v) (PlUpdates u A B) (PlKeep A B u) (PlKeep B A u) g)
+              (give eq updates (PlNested inj sep u A B nat updates) (PtBefore inj sep u A B nat updates))))))))))
+
+; Recover parsing, table restoration, and arena preservation from the
+; same run. The returned active prefix has its original interpretation.
+(def PtSolved (-> PzGlobal PzBind (-> MdName Prop) PtRead PaNode MdNames MsDecode PaLeaf Prop)
+  (fn decl PzGlobal bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      N MdNames D MsDecode grammar PaLeaf
+    (Pi s ByteStream z BiI d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord
+        B PlTable v BiI U MsState T PlStack L PaCtx
+      (-> (BiNat z) (PzPacked decl bind A u T N L)
+          (PtCall s z bind reserved atom node d m i j A u S x B v U)
+          (Pi g Prop (-> (-> (BpProgress z i j) (PtUnchanged A u B v)
+              (PzPacked decl bind B v T N L) (PaExt D S U) (McLive U x)
+              (PsSyntax s z PkKey grammar d L m i j (D U x)) g) g))))))
+(thm PtSolve
+  (-> BiInj BiSep (Pi decl PzGlobal bind PzBind reserved (-> MdName Prop)
+      atom PtRead node PaNode N MdNames D MsDecode grammar PaLeaf read PaRead
+    (-> (PtCompatible decl bind atom N read) (PvReader D node read grammar)
+        (PtSolved decl bind reserved atom node N D grammar))))
+  (fn inj BiInj sep BiSep decl PzGlobal bind PzBind reserved (-> MdName Prop)
+      atom PtRead node PaNode N MdNames D MsDecode grammar PaLeaf read PaRead
+      compatible (PtCompatible decl bind atom N read) reader (PvReader D node read grammar)
+      s ByteStream z BiI d BiI m BiI i BiI j BiI A PlTable u BiI S MsState x MsWord
+      B PlTable v BiI U MsState T PlStack L PaCtx
+      nz (BiNat z) active (PzPacked decl bind A u T N L)
+      run (PtCall s z bind reserved atom node d m i j A u S x B v U)
+      g Prop give (-> (BpProgress z i j) (PtUnchanged A u B v)
+        (PzPacked decl bind B v T N L) (PaExt D S U) (McLive U x)
+        (PsSyntax s z PkKey grammar d L m i j (D U x)) g)
+    (let nat (PlRowsNat A u T (left (PlRows A u T) (PtCells A u)
+          (PtHistory inj sep decl bind A u T N L active)))
+    (let syntax (PsSyntax s z PkKey grammar d L m i j (D U x))
+      (PtProject inj sep s z decl bind reserved atom node N read d m i j A u S x B v U T L
+        nz compatible active run g
+        (fn eq (BiEq u v) edits (PlUpdates u A B) projected (PrCall s z PkKey read node d L m i j S x U)
+          (PtRestored inj sep s z bind reserved atom node d m i j A u S x B v U nat run g
+            (fn bounds (BpProgress z i j) rows (PtUnchanged A u B v)
+              (reader s z d L m i j S x U projected g
+                (fn ext (PaExt D S U) result (And (McLive U x) syntax)
+                  (result g (give bounds rows
+                    (eq (fn k BiI (PzPacked decl bind B k T N L))
+                      (PtStale decl bind A u T N L B active edits))
+                    ext))))))))))))
+(thm PtCompactResult
+  (-> BiInj BiSep BiKeys (Pi D MsDecode memory RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames universe V
+    (-> (RwZero flag)
+        (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+        (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+        (PzIndices key word) (PnReach D base)
+        (PzDictionary key word word PkSmallFixed (PkCodesAt universe)) (PvCompactCode key word)
+        (PtSolved PlSmallGlobal PlSmallBind PkSmallBuiltin
+          (PtCompact D memory key flag word base) (PnArenaCall (PnArena D memory key flag word))
+          N D (PkSmallLeaf universe PdNumber (PzGlobals N (D base)))))))
+  (fn inj BiInj sep BiSep keys BiKeys D MsDecode memory RwMemory key RwKey flag RwFlag word RwAddr
+      base MsState N MdNames universe V zero (RwZero flag)
+      pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) prefix (PnReach D base)
+      dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt universe))
+      codes (PvCompactCode key word)
+    (PtSolve inj sep PlSmallGlobal PlSmallBind PkSmallBuiltin
+      (PtCompact D memory key flag word base) (PnArenaCall (PnArena D memory key flag word))
+      N D (PkSmallLeaf universe PdNumber (PzGlobals N (D base))) (PvCompactRead D memory key flag word base N)
+      (PtCompactOk inj sep keys D memory key flag word base N)
+      (PvCompact inj sep keys D memory key flag word base N universe
+        zero pi lam bind app indices prefix dictionary codes))))
+(thm PtGraphResult
+  (-> BiInj BiSep BiKeys (Pi D MsDecode memory RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+    (-> (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+        (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+        (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+        (PzDictionary key word sorts PkJointFixed PkSortCodes)
+        (PeLayout key word) (PvPoolCode key word pool)
+        (PtSolved PlJointGlobal PlJointBind PkJointBuiltin
+          (PtGraph D memory key word sorts pool table arity levels) (PnGraphCall (PnGraph D memory key word))
+          N D (PeGrammar key word N sorts table arity levels)))))
+  (fn inj BiInj sep BiSep keys BiKeys D MsDecode memory RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+      pi (PnCode key (word MaFour) KPi) lam (PnCode key (word MaFive) KLam)
+      bind (PnCode key (word PnLet) KLet) app (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PeLayout key word) codes (PvPoolCode key word pool)
+    (let ext (PeExternal D memory key word table arity sorts levels)
+      (PtSolve inj sep PlJointGlobal PlJointBind PkJointBuiltin
+        (PtGraph D memory key word sorts pool table arity levels) (PnGraphCall (PnGraph D memory key word))
+        N D (PeGrammar key word N sorts table arity levels) (PvGraphRead D memory key word N sorts pool ext)
+        (PtGraphOk inj sep keys D memory key word N sorts pool table arity levels)
+        (PvGraph inj sep keys D memory key word N sorts pool ext (PeReadback table arity sorts levels key word)
+          pi lam bind app indices inert dictionary
+          (PeOk inj sep D memory key word table arity sorts levels path) codes)))))

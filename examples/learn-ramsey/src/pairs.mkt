@@ -1,0 +1,460 @@
+// Recolour every edge at two vertices u and v at once. H is the graph on
+// the other vertices and keeps its edges. A forbidden 5-set lies in H,
+// meets {u,v} once, or contains both. The first kind is fixed. The second
+// depends on one neighbourhood at a time, so list every x = N(u) in H that
+// adds at most one. The same list serves v. The third kind is a red or
+// blue triangle in the common neighbourhood of the colour of uv.
+pub struct Lists { pub nodes: u64, pub covered: u64, limit: u64, pub zero: Vec<u64>, pub one: Vec<u64> }
+
+// The branching rule of attach::tree. Stop at the node limit. Assignments
+// not yet decided are then missing from covered.
+fn extend(rows: &[u64], left: u64, r: attach::Side, b: attach::Side, used: bool, t: &mut Lists) uses alloc {
+    if t.nodes >= t.limit { return; }
+    t.nodes += 1;
+    if left == 0 {
+        t.covered += 1;
+        if used {
+            assert vec_try_reserve(&mut t.one,1);
+            vec_push(&mut t.one,r.chosen);
+        } else {
+            assert vec_try_reserve(&mut t.zero,1);
+            vec_push(&mut t.zero,r.chosen);
+        }
+        return;
+    }
+    let red = if used { r.once } else { r.twice };
+    let blue = if used { b.once } else { b.twice };
+    let forced = (red | blue) & left;
+    if forced & red & blue != 0 {
+        t.covered += 1u64 << (flip::ones(left) as u32);
+        return;
+    }
+    let bit = if forced == 0 { attach::low(left) } else { attach::low(forced) };
+    let rest = left^bit;
+    if forced != 0 { t.covered += 1u64 << (flip::ones(rest) as u32); }
+    if red & bit == 0 {
+        extend(&rows,rest,attach::add(&rows,0,r,bit,rest),b,used || r.once & bit != 0,&mut t);
+    }
+    if blue & bit == 0 {
+        extend(&rows,rest,r,attach::add(&rows,64,b,bit,rest),used || b.once & bit != 0,&mut t);
+    }
+}
+
+pub fn lists(n: usize, adj: &[u64], limit: u64) -> Lists uses alloc {
+    assert direct::valid(n,&adj);
+    let mut rows = [0u64;128];
+    flip::load(n,&adj,&mut rows);
+    let empty = attach::Side { chosen: 0, once: 0, twice: 0 };
+    let mut t = Lists { nodes: 0, covered: 0, limit: limit, zero: vec_new(), one: vec_new() };
+    extend(&rows,(1u64 << (n as u32))-1,empty,empty,false,&mut t);
+    assert t.covered <= 1u64 << (n as u32);
+    t
+}
+
+// extra is the least number of 5-sets added, or 2 if none is below.
+#[derive(Copy)]
+pub struct Found { pub tested: u64, pub zero: u64, pub one: u64, pub mixed: u64, pub extra: u64, pub x: u64, pub y: u64, pub red: u64 }
+
+// All choices of N(v) and of the colour of uv for one fixed N(u) = x that
+// adds nothing by itself. Count those that add zero and one in total.
+// mixed counts the latter when the added 5-set avoids u.
+fn partners(n: usize, rows: &[u64], t: &Lists, x: u64) -> Found {
+    let all = (1u64 << (n as u32))-1;
+    let mut f = Found { tested: 0, zero: 0, one: 0, mixed: 0, extra: 2, x: x, y: 0, red: 0 };
+    let split = t.zero.len();
+    for j in 0usize..split+t.one.len() {
+        let own = if j < split { 0u64 } else { 1u64 };
+        let y = if j < split { t.zero[j] } else { t.one[j-split] };
+        for red in 0u64..2 {
+            f.tested += 1;
+            let both = if red == 1 { flip::triangles(&rows,0,x & y) }
+                       else { flip::triangles(&rows,64,all^(x | y)) };
+            let sum = own+both;
+            if sum == 0 { f.zero += 1; }
+            if sum == 1 { f.one += 1; f.mixed += own; }
+            if sum < f.extra { f.extra = sum; f.y = y; f.red = red; }
+        }
+    }
+    f
+}
+
+// Count all assignments (N(u), N(v), uv) that add zero or one. At least
+// one of the two neighbourhoods then adds nothing. A mixed assignment is
+// found once and has a mirror image with u and v exchanged.
+pub fn join(n: usize, adj: &[u64], t: &Lists) -> Found {
+    let mut rows = [0u64;128];
+    flip::load(n,&adj,&mut rows);
+    let mut best = Found { tested: 0, zero: 0, one: 0, mixed: 0, extra: 2, x: 0, y: 0, red: 0 };
+    for i in 0usize..t.zero.len() {
+        let f = partners(n,&rows,&t,t.zero[i]);
+        best.tested += f.tested;
+        best.zero += f.zero;
+        best.one += f.one+f.mixed;
+        best.mixed += f.mixed;
+        if f.extra < best.extra { best.extra = f.extra; best.x = f.x; best.y = f.y; best.red = f.red; }
+    }
+    best
+}
+
+// H plus u = n with neighbours x, v = n+1 with neighbours y, and uv.
+pub fn build(n: usize, adj: &[u64], x: u64, y: u64, red: u64, out: &mut [u64]) {
+    for i in 0usize..out.len() { out[i] = 0; }
+    for i in 0usize..n {
+        out[i] = adj[i] | (((x >> (i as u32)) & 1) << (n as u32)) | (((y >> (i as u32)) & 1) << ((n+1) as u32));
+    }
+    out[n] = x | (red << ((n+1) as u32));
+    out[n+1] = y | (red << (n as u32));
+}
+
+// Close the gap left by one deleted vertex.
+pub fn squeeze(mask: u64, gone: usize) -> u64 {
+    (mask & ((1u64 << (gone as u32))-1)) | ((mask >> ((gone+1) as u32)) << (gone as u32))
+}
+
+// Delete u < v. The original neighbourhoods are returned in order x, y, uv.
+pub fn detach(n: usize, adj: &[u64], u: usize, v: usize, out: &mut [u64]) -> [u64;3] {
+    assert u < v && v < n;
+    let mut less = [0u64;64];
+    direct::without(n,&adj,v,&mut less);
+    direct::without(n-1,&less,u,&mut out);
+    let x = squeeze(squeeze(adj[u],v),u);
+    let y = squeeze(squeeze(adj[v],v),u);
+    let red = (adj[u] >> (v as u32)) & 1;
+    [x,y,red]
+}
+
+fn listed(v: &[u64], x: u64) -> bool {
+    for i in 0usize..v.len() { if v[i] == x { return true; } }
+    false
+}
+
+// Fix N(u) = x and solve for N(v) and uv as one new vertex on 42 others.
+// This route uses neither the lists of N(v) nor the common triangles.
+fn confirm(n: usize, adj: &[u64], t: &Lists, x: u64) uses alloc {
+    let mut rows = [0u64;128];
+    let mut more = [0u64;64];
+    let mut less = [0u64;64];
+    flip::load(n,&adj,&mut rows);
+    let f = partners(n,&rows,&t,x);
+    build(n,&adj,x,0,0,&mut more);
+    direct::without(n+2,&more,n+1,&mut less);
+    let one = attach::solve(n+1,&less);
+    assert one.zero == f.zero && one.one == f.one;
+}
+
+fn comma(x: u64) uses io { print_str(","); print_uint(x); }
+
+// Direct enumeration of the complete graph must give the claimed count.
+fn witness(n: usize, adj: &[u64], f: Found, claimed: u64, planted: bool) uses io {
+    let mut graph = [0u64;64];
+    build(n,&adj,f.x,f.y,f.red,&mut graph);
+    assert direct::total(n+2,&graph) == Some(claimed);
+    if planted { print_str("# recovered"); } else { print_str("# WITNESS"); }
+    print_str(" vertices="); print_uint((n+2) as u64);
+    print_str(" forbidden="); print_uint(claimed);
+    print_str(" red_neighbours=");
+    for i in 0usize..n+2 { if i > 0 { print_str(" "); } print_uint(graph[i]); }
+    println();
+}
+
+const LIMIT: u64 = 4000000;
+
+struct Sum { searched: u64, kept: u64, complete: u64, checks: u64, zero: u64, one: u64, least: u64 }
+
+fn pair(k: usize, adj: &[u64], u: usize, v: usize, s: &mut Sum) uses io, alloc {
+    let mut less = [0u64;64];
+    let was = detach(43,&adj,u,v,&mut less);
+    let fixed = circulant::known(direct::total(41,&less));
+    if fixed >= 2 { s.kept += 1; return; }
+    s.searched += 1;
+    let t = lists(41,&less,LIMIT);
+    let done = t.covered == 1u64 << 41;
+    if done {
+        s.complete += 1;
+        let counts = attach::reference(41,&less);
+        assert t.zero.len() as u64 == counts[0] && t.one.len() as u64 == counts[1];
+        // The candidate itself is a positive control for the lists.
+        for i in 0usize..2 {
+            let own = attach::check(41,&less,was[i])-fixed;
+            assert listed(&t.zero,was[i]) == (own == 0);
+            assert listed(&t.one,was[i]) == (own == 1);
+        }
+        for i in 0usize..t.zero.len() { confirm(41,&less,&t,t.zero[i]); s.checks += 1; }
+    }
+    let f = join(41,&less,&t);
+    let least = if fixed+f.extra < 2 { fixed+f.extra } else { 2u64 };
+    if least < s.least { s.least = least; }
+    s.zero += f.zero;
+    s.one += f.one;
+    print_uint(k as u64); comma(u as u64); comma(v as u64); comma(fixed);
+    comma(t.nodes); comma(t.covered); comma(t.zero.len() as u64); comma(t.one.len() as u64);
+    comma(f.tested); comma(f.zero); comma(f.one); comma(least); println();
+    if least < 2 { witness(41,&less,f,least,false); }
+}
+
+// Delete two vertices from a 42-vertex graph without forbidden 5-sets.
+// The search must find such a graph again.
+fn control(k: usize, adj: &[u64]) uses io, alloc {
+    let mut good = [0u64;64];
+    let mut less = [0u64;64];
+    let mut gone = 43usize;
+    for v in 0usize..43 {
+        direct::without(43,&adj,v,&mut good);
+        if direct::total(42,&good) == Some(0u64) { gone = v; break; }
+    }
+    assert gone < 43;
+    let was = detach(42,&good,0,1,&mut less);
+    let t = lists(40,&less,LIMIT);
+    assert t.covered == 1u64 << 40 && listed(&t.zero,was[0]) && listed(&t.zero,was[1]);
+    let f = join(40,&less,&t);
+    assert f.extra == 0 && f.zero > 0;
+    print_str("# control run="); print_uint(k as u64);
+    print_str(" deleted="); print_uint(gone as u64);
+    print_str(" lists="); print_uint(t.zero.len() as u64); comma(t.one.len() as u64);
+    print_str(" add_zero="); print_uint(f.zero);
+    println();
+    witness(40,&less,f,0,true);
+}
+
+// Extend a partial relabelling from a to b. open[i] holds the vertices of b
+// that still agree with every placed vertex. Try the tightest one first.
+fn place(n: usize, a: &[u64], b: &[u64], open: &[u64], left: u64, map: &mut [usize]) -> bool {
+    if left == 0 { return true; }
+    let mut v = 0usize;
+    let mut size = 64u64;
+    for i in 0usize..n {
+        if (left >> (i as u32)) & 1 == 0 { continue; }
+        let c = flip::ones(open[i]);
+        if c < size { size = c; v = i; }
+    }
+    let rest = left^(1u64 << (v as u32));
+    let mut choices = open[v];
+    while choices != 0 {
+        let bit = attach::low(choices);
+        choices = choices^bit;
+        let j = flip::ones(bit-1) as usize;
+        let apart = ((1u64 << (n as u32))-1)^b[j]^bit;
+        let mut next = [0u64;64];
+        for i in 0usize..n {
+            next[i] = open[i] & if (a[v] >> (i as u32)) & 1 != 0 { b[j] } else { apart };
+        }
+        map[v] = j;
+        if place(n,&a,&b,&next,rest,&mut map) { return true; }
+    }
+    false
+}
+
+// Decide whether a and b are the same graph up to vertex names. A map that
+// is found is checked on every pair. The search itself is exhaustive.
+pub fn relabelling(n: usize, a: &[u64], b: &[u64], map: &mut [usize]) -> bool {
+    assert direct::valid(n,&a) && direct::valid(n,&b);
+    let mut open = [0u64;64];
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if flip::ones(a[i]) == flip::ones(b[j]) { open[i] = open[i] | (1u64 << (j as u32)); }
+        }
+    }
+    if !place(n,&a,&b,&open,(1u64 << (n as u32))-1,&mut map) { return false; }
+    let mut used = 0u64;
+    for i in 0usize..n {
+        used = used | (1u64 << (map[i] as u32));
+        for j in 0usize..n {
+            assert (a[i] >> (j as u32)) & 1 == (b[map[i]] >> (map[j] as u32)) & 1;
+        }
+    }
+    assert used == (1u64 << (n as u32))-1;
+    true
+}
+
+fn relate(k: usize, adj: &[u64]) uses io {
+    let mut first = [0u64;64];
+    let mut map = [0usize;64];
+    attach::candidate(0,&mut first);
+    print_str("# run="); print_uint(k as u64);
+    if relabelling(43,&first,&adj,&mut map) {
+        print_str(" is run 0 with vertices renamed to=");
+        for i in 0usize..43 { if i > 0 { print_str(" "); } print_uint(map[i] as u64); }
+    } else {
+        print_str(" is not isomorphic to run 0");
+    }
+    println();
+}
+
+pub fn run(first: usize, last: usize) uses io, alloc {
+    print_str("run,u,v,retained,nodes,covered,own_zero,own_one,joined,add_zero,add_one,minimum");
+    println();
+    for k in first..last {
+        let mut adj = [0u64;64];
+        attach::candidate(k,&mut adj);
+        let mut s = Sum { searched: 0, kept: 0, complete: 0, checks: 0, zero: 0, one: 0, least: 2 };
+        for u in 0usize..43 {
+            for v in (u+1)..43 { pair(k,&adj,u,v,&mut s); }
+        }
+        print_str("# run="); print_uint(k as u64);
+        print_str(" pairs="); print_uint(s.searched+s.kept);
+        print_str(" retaining_two="); print_uint(s.kept);
+        print_str(" searched="); print_uint(s.searched);
+        print_str(" complete="); print_uint(s.complete);
+        print_str(" confirmed="); print_uint(s.checks);
+        print_str(" add_zero="); print_uint(s.zero);
+        print_str(" add_one="); print_uint(s.one);
+        print_str(" minimum="); print_uint(s.least);
+        println();
+        control(k,&adj);
+        if k > 0 { relate(k,&adj); }
+    }
+}
+
+// Compare with every assignment to both neighbourhoods and uv, counted
+// directly. Empty and complete graphs force 5-sets of all three kinds.
+#[test]
+fn small_pairs_match_direct_enumeration() uses alloc {
+    let mut adj = [0u64;64];
+    let mut graph = [0u64;64];
+    let mut mirrored = 0usize;
+    for n in 3usize..7 {
+        for i in 0usize..4 {
+            direct::from_mask(n,if i == 3 { circulant::full(n) } else { i as u64 },&mut adj);
+            let fixed = circulant::known(direct::total(n,&adj));
+            let t = lists(n,&adj,LIMIT);
+            let counts = attach::reference(n,&adj);
+            assert t.covered == 1u64 << (n as u32);
+            assert t.zero.len() as u64 == counts[0] && t.one.len() as u64 == counts[1];
+            let f = join(n,&adj,&t);
+            let mut seen = [0u64;2];
+            for x in 0u64..(1u64 << (n as u32)) {
+                for y in 0u64..(1u64 << (n as u32)) {
+                    for red in 0u64..2 {
+                        build(n,&adj,x,y,red,&mut graph);
+                        let c = circulant::known(direct::total(n+2,&graph))-fixed;
+                        if c < 2 { seen[c as usize] += 1; }
+                    }
+                }
+            }
+            assert f.zero == seen[0] && f.one == seen[1];
+            if f.mixed > 0 { mirrored += 1; }
+            for j in 0usize..t.zero.len() { confirm(n,&adj,&t,t.zero[j]); }
+        }
+    }
+    assert mirrored > 0;
+}
+
+// A stopped search must show a shortfall and never a false completion.
+#[test]
+fn node_limit_reports_missing_assignments() uses alloc {
+    let mut adj = [0u64;64];
+    direct::from_mask(9,5,&mut adj);
+    let whole = lists(9,&adj,LIMIT);
+    assert whole.covered == 512 && whole.nodes > 20;
+    let stopped = lists(9,&adj,20);
+    assert stopped.nodes == 20 && stopped.covered < 512;
+    assert stopped.zero.len()+stopped.one.len() < whole.zero.len()+whole.one.len();
+    for i in 0usize..stopped.zero.len() { assert listed(&whole.zero,stopped.zero[i]); }
+    let exact = lists(9,&adj,whole.nodes);
+    assert exact.covered == 512;
+    let empty = lists(9,&adj,0);
+    assert empty.covered == 0 && empty.zero.len() == 0;
+}
+
+// The first best graph printed by the default study.
+pub fn recorded(adj: &mut [u64]) {
+    let rows = [5483139322866u64,2170166749157,4340333498314,8680675385236,8565391965993,8334388919891,7872684817575,6949410830671,5104876122783,1408827385151,2817654770302,5654636893436,2513180764665,4949052118002,1102011213797,2513260072906,5026520145812,19996688169,39993376338,5027789077668,159973505353,319947010704,639894021408,1279788042825,2559576085648,5119152171264,1442211320321,2884422640786,5768845281540,2741597540361,5483195080722,2170297141541,4340594282570,8681188556948,8566284093737,8336475198035,7876857365671,6957621578063,5119150166687,1442207835455,2884414491262,5768828982524,2741565467129];
+    for i in 0usize..43 { adj[i] = rows[i]; }
+}
+
+#[test]
+fn recorded_graph_controls() uses alloc {
+    let mut adj = [0u64;64];
+    let mut less = [0u64;64];
+    let mut graph = [0u64;64];
+    recorded(&mut adj);
+    match direct::count(43,&adj) {
+        Some(c) => { assert c.cliques == 0 && c.independent == 2; }
+        None => { assert false; }
+    }
+    // Taking two vertices out and putting them back changes nothing.
+    let mut moved = 0usize;
+    for u in 0usize..43 {
+        let v = 42usize;
+        if u == v { continue; }
+        let was = detach(43,&adj,u,v,&mut less);
+        build(41,&less,was[0],was[1],was[2],&mut graph);
+        assert direct::valid(43,&graph);
+        for i in 0usize..41 {
+            let from = if i < u { i } else { i+1 };
+            assert squeeze(squeeze(adj[from],v),u) == less[i];
+            assert (graph[i] >> 41) & 1 == (adj[u] >> (from as u32)) & 1;
+            assert (graph[i] >> 42) & 1 == (adj[v] >> (from as u32)) & 1;
+        }
+        moved += 1;
+    }
+    assert moved == 42 && direct::total(43,&graph) == Some(2u64);
+    // One wrong edge colour in a planted 5-clique is caught directly.
+    for i in 0usize..5 { for j in 0usize..5 { if i != j { graph[i] = graph[i] | (1u64 << (j as u32)); } } }
+    match direct::count(43,&graph) { Some(c) => { assert c.cliques > 0; } None => { assert false; } }
+}
+
+// Two vertices of a 42-vertex graph without forbidden 5-sets are lost.
+// A search over their 81 edges must find a graph without any again.
+#[test]
+fn a_lost_pair_is_recovered() uses alloc {
+    let mut adj = [0u64;64];
+    let mut good = [0u64;64];
+    let mut less = [0u64;64];
+    let mut graph = [0u64;64];
+    recorded(&mut adj);
+    let mut found = false;
+    for w in 0usize..43 {
+        direct::without(43,&adj,w,&mut good);
+        if direct::total(42,&good) == Some(0u64) { found = true; break; }
+    }
+    assert found;
+    let was = detach(42,&good,3,17,&mut less);
+    let t = lists(40,&less,LIMIT);
+    assert t.covered == 1u64 << 40;
+    assert listed(&t.zero,was[0]) && listed(&t.zero,was[1]);
+    let f = join(40,&less,&t);
+    assert f.extra == 0 && f.zero >= 2;
+    build(40,&less,f.x,f.y,f.red,&mut graph);
+    assert direct::total(42,&graph) == Some(0u64);
+    // The opposite colour on every edge of u is not among the solutions.
+    assert !listed(&t.zero,was[0]^((1u64 << 40)-1));
+}
+
+#[test]
+fn relabellings_are_found_and_refused() {
+    let mut adj = [0u64;64];
+    let mut other = [0u64;64];
+    let mut map = [0usize;64];
+    recorded(&mut adj);
+    for i in 0usize..43 {
+        for j in 0usize..43 {
+            if (adj[i] >> (j as u32)) & 1 != 0 {
+                other[(5*i+3)%43] = other[(5*i+3)%43] | (1u64 << (((5*j+3)%43) as u32));
+            }
+        }
+    }
+    assert relabelling(43,&adj,&other,&mut map);
+    // Exchange edges ab, cd for ac, bd. All degrees stay equal but the
+    // direct count changes, so no relabelling can exist.
+    let mut tried = 0usize;
+    for b in 1usize..43 {
+        for d in (b+1)..43 {
+            let c = (b+d)%43;
+            if c == 0 || c == b || c == d || tried == 5 { continue; }
+            let ab = other[0] >> (b as u32) & 1;
+            let cd = other[c] >> (d as u32) & 1;
+            let ac = other[0] >> (c as u32) & 1;
+            let bd = other[b] >> (d as u32) & 1;
+            if ab+cd != 2 || ac+bd != 0 { continue; }
+            let mut rows = [0u64;128];
+            flip::load(43,&other,&mut rows);
+            flip::flip(&mut rows,0,b); flip::flip(&mut rows,c,d);
+            flip::flip(&mut rows,0,c); flip::flip(&mut rows,b,d);
+            if direct::total(43,&rows) == Some(2u64) { continue; }
+            assert !relabelling(43,&adj,&rows[0..64],&mut map);
+            tried += 1;
+        }
+    }
+    assert tried == 5;
+}

@@ -1,0 +1,136 @@
+// The line that the driver in ../../src/main.mkt must print for one record.
+use cbor_model::Limits;
+use cbor_model::OK;
+use cbor_model::head;
+use cbor_model::scan;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::take;
+use std::bytes::equal;
+
+pub const CANONICAL: u8 = 1;
+pub const EXACT: u8 = 2;
+pub const REENCODE: u8 = 4;
+pub const LOOKUP: u8 = 8;
+
+fn reason(out: &mut Writer, status: u8) uses alloc {
+    if status == cbor_model::TRUNCATED { put(&mut out, b"truncated"); }
+    if status == cbor_model::RESERVED { put(&mut out, b"reserved"); }
+    if status == cbor_model::INDEFINITE { put(&mut out, b"indefinite"); }
+    if status == cbor_model::UNSUPPORTED { put(&mut out, b"unsupported"); }
+    if status == cbor_model::NON_CANONICAL { put(&mut out, b"non-canonical"); }
+    if status == cbor_model::DEPTH { put(&mut out, b"depth"); }
+    if status == cbor_model::ITEMS { put(&mut out, b"items"); }
+    if status == cbor_model::UTF8 { put(&mut out, b"utf8"); }
+    if status == cbor_model::DUPLICATE { put(&mut out, b"duplicate"); }
+    if status == cbor_model::TRAILING { put(&mut out, b"trailing"); }
+}
+
+// Show the item at `at` of a shortest encoding and return its end.
+fn show(out: &mut Writer, value: &[u8], at: usize, levels: usize) -> usize uses alloc
+    decreases levels
+{
+    let h = head(&value, at, false);
+    if h.status != OK || levels == 0 { return value.len(); }
+    if h.major < 2 {
+        if h.major == 0 { put(&mut out, b"u"); } else { put(&mut out, b"n"); }
+        number(&mut out, h.value);
+        return h.next;
+    }
+    if h.major < 4 {
+        let end = h.next + h.value as usize;
+        if h.major == 2 { put(&mut out, b"b"); } else { put(&mut out, b"t"); }
+        hex_bytes(&mut out, &value[h.next..end], false);
+        return end;
+    }
+    if h.major == 7 {
+        if h.info == 20 { put(&mut out, b"F"); }
+        else if h.info == 21 { put(&mut out, b"T"); }
+        else { put(&mut out, b"N"); }
+        return h.next;
+    }
+    if h.major == 4 { put(&mut out, b"["); } else { put(&mut out, b"{"); }
+    let mut next = h.next;
+    for i in 0u64..h.value {
+        if i > 0 { put(&mut out, b","); }
+        next = show(&mut out, &value, next, levels - 1);
+        if h.major == 5 {
+            put(&mut out, b":");
+            next = show(&mut out, &value, next, levels - 1);
+        }
+    }
+    if h.major == 4 { put(&mut out, b"]"); } else { put(&mut out, b"}"); }
+    next
+}
+
+// Where the value of the first of these keys starts: the text "authData" and
+// the integers 1, 3, -1 and -2.
+fn lookup(out: &mut Writer, data: &[u8], limits: &Limits) uses alloc {
+    let mut found = [0usize; 5];
+    let h = head(&data, 0, limits.canonical);
+    if h.status == OK && h.major == 5 {
+        let mut at = h.next;
+        for _i in 0u64..h.value {
+            let key = scan(&data, at, limits.depth, &limits);
+            if key.status != OK { return; }
+            let mut value: Vec<u8> = vec_new();
+            cbor_model::put_shortest(&mut value, &data, at, key.end);
+            let place = wanted(&value);
+            if place < 5 && found[place] == 0 { found[place] = key.end; }
+            let next = scan(&data, key.end, limits.depth, &limits);
+            if next.status != OK { return; }
+            at = next.end;
+        }
+    }
+    for i in 0usize..5 {
+        put(&mut out, b" ");
+        if found[i] == 0 { put(&mut out, b"-"); } else { number(&mut out, found[i] as u64); }
+    }
+}
+
+fn wanted(key: &[u8]) -> usize {
+    if equal(&key, b"\x68authData") { return 0; }
+    if equal(&key, b"\x01") { return 1; }
+    if equal(&key, b"\x03") { return 2; }
+    if equal(&key, b"\x20") { return 3; }
+    if equal(&key, b"\x21") { return 4; }
+    5
+}
+
+fn line(out: &mut Writer, data: &[u8], mode: u8, limits: &Limits) uses alloc
+    requires limits.depth <= 64
+{
+    let mut value: Vec<u8> = vec_new();
+    let item = cbor_model::decode(&data, &limits, mode / EXACT % 2 == 1, &mut value);
+    if item.status != OK {
+        put(&mut out, b"err ");
+        reason(&mut out, item.status);
+        return;
+    }
+    put(&mut out, b"ok ");
+    number(&mut out, item.end as u64);
+    put(&mut out, b" ");
+    let _end = show(&mut out, &value, 0, limits.depth + 1);
+    if mode / REENCODE % 2 == 1 {
+        put(&mut out, b" ");
+        hex_bytes(&mut out, &value, false);
+    }
+    if mode / LOOKUP % 2 == 1 { lookup(&mut out, &data[0..item.end], &limits); }
+}
+
+pub fn answer(data: &[u8], mode: u8, depth: usize, items: usize) -> Vec<u8> uses alloc
+    requires depth <= 64
+{
+    let limits = Limits { depth: depth, items: items as u64, canonical: mode % 2 == 1 };
+    let mut out = writer();
+    line(&mut out, &data, mode, &limits);
+    let made = take(&mut out);
+    let text: Vec<u8> = match made {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return text;
+}

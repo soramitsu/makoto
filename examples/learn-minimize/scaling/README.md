@@ -360,7 +360,7 @@ On the 720-case fixed suite, the median paired time to target or cap
 rose 0.5%. The [short runs](#wall-time-at-128-calls) show how much
 the result varies with the workload and timing method.
 
-Build the [self-hosted seed](../../../selfhost/README.md#start-without-rust)
+Build the [self-hosted seed](../../../toolchain/README.md#start-without-rust)
 in this checkout or set `MAKOTO_SEED` to its absolute path. The case
 planner, worker planner and result writer use this seed. The older
 report packages still use Kamotsu.
@@ -412,7 +412,7 @@ The [target timer](studies/README.md#timing-searches-with-a-cost-ceiling)
 builds two Makoto search libraries from named policies. It checks the
 signed evaluation counts against each study's recorded first hits.
 
-The [runner](benchmark.sh) compiles the [Learn solver](../../../selfhost/learn/minimize.mkt)
+The [runner](benchmark.sh) compiles the [Learn solver](../../../toolchain/learn/minimize.mkt)
 with the [Makoto adapter](coco/solver.mkt). A [C binding](coco/solver.c)
 connects the shared library to the external objectives.
 The CLI still limits numeric inputs to 256 coordinates and the budget
@@ -444,7 +444,7 @@ gain from the midpoint to the better of the second center and the
 best probe in the third batch. The old solver kept drawing new random
 groups of axes and made slow progress toward the target.
 
-[Learn](../../../selfhost/learn/projection.mkt) now checks
+[Learn](../../../toolchain/learn/projection.mkt) now checks
 for that disagreement on early starts with more than 512 movable axes.
 It finishes the batch spanning call 256, keeps the latest center,
 then balances the groups and varies the signs within each group.
@@ -822,7 +822,7 @@ cd examples/learn-minimize/scaling
 ```
 
 Run the following commands from `examples/learn-minimize/scaling`.
-Build the [self-hosted compiler](../../../selfhost/README.md) first or set
+Build the [self-hosted compiler](../../../toolchain/README.md) first or set
 `MAKOTO_SEED` to its absolute path. Live trials require a C11 compiler, a
 C++17 compiler, Python 3.12 with development headers and the
 [pinned packages](requirements.txt). Use the named `review` policy for this

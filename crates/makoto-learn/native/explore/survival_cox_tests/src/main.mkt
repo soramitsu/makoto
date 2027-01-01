@@ -1,0 +1,477 @@
+// Checks of `ml_survival_cox`. With an argument the program runs its own checks: what the functions
+// refuse, and how close the estimates come to planted coefficients in simulated samples. Without one
+// it answers the requests of `verify.py` from the standard input.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_cox_requests;
+mod ml_cox_stage;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_model_glm;
+mod ml_random;
+mod ml_real;
+mod ml_survival_cox;
+mod ml_survival_requests;
+mod ml_survival_sample;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cox_requests::{coarse, simulated, take_request};
+use ml_cox_stage::{Study, study};
+use ml_error::Error;
+use ml_infer::Test;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+};
+use ml_matrix::from_vec;
+use ml_model_glm::Separation;
+use ml_random::seeded;
+use ml_real::{INFINITY, NAN, is_nan};
+use ml_survival_cox::{
+    Cox,
+    CoxOptions,
+    cox,
+    cox_options,
+    likelihood_ratio,
+    nested,
+    score,
+    term,
+    wald,
+};
+use ml_survival_requests::{
+    exponential_sample,
+    field,
+    field_count,
+    fields,
+    fields_of_test,
+    take_sample,
+};
+use ml_survival_sample::sample;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            of_fits(op, &mut i, &mut b)?;
+        } else {
+            repeated(op, &mut i, &mut b)?;
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+// Requests
+
+fn field_list(b: &mut Buffer, xs: &[usize])
+    uses alloc
+{
+    field_count(&mut b, xs.len());
+    for k in 0..xs.len() {
+        field_count(&mut b, xs[k]);
+    }
+}
+
+fn number_of(s: Separation) -> usize {
+    match s {
+        Separation::Absent => 0,
+        Separation::Quasi => 1,
+        Separation::Complete => 2,
+    }
+}
+
+fn show_fit(b: &mut Buffer, f: &Cox)
+    uses alloc
+{
+    b.text("cox");
+    field_list(&mut b, &f.kept);
+    field_list(&mut b, &f.basis.kept);
+    fields(&mut b, &f.aliases.data);
+    fields(&mut b, &f.coefficients);
+    fields(&mut b, &f.basis.coefficients);
+    fields(&mut b, &f.errors);
+    fields(&mut b, &f.ratios);
+    fields(&mut b, &f.covariance.data);
+    fields(&mut b, &f.centres);
+    fields(&mut b, &f.linear);
+    for k in 0..f.levels.len() {
+        field_count(&mut b, f.levels[k]);
+    }
+    fields(&mut b, &f.martingale);
+    fields(&mut b, &f.deviances);
+    field_count(&mut b, f.statistics.observations);
+    field_count(&mut b, f.statistics.events);
+    field_count(&mut b, f.statistics.rank);
+    field(&mut b, f.statistics.likelihood);
+    field(&mut b, f.statistics.null_likelihood);
+    field(&mut b, f.statistics.wald);
+    field(&mut b, f.statistics.score);
+    field_count(&mut b, number_of(f.separation));
+    field_count(&mut b, if f.converged { 1 } else { 0 });
+    field_count(&mut b, f.iterations);
+    field_count(&mut b, f.halvings);
+}
+
+fn show_test(b: &mut Buffer, t: Result<Test, Error>)
+    uses alloc
+{
+    match t {
+        Ok(t) => fields_of_test(&mut b, &t),
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn of_fits(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let r = take_request(&mut i)?;
+    let mut columns: Vec<usize> = vec_new();
+    let mut level = 0.95;
+    if op == 4 {
+        columns = take_counts(&mut i)?;
+        level = take_number(&mut i);
+    }
+    match cox(&r.study, &r.options) {
+        Ok(f) => match op {
+            0 => show_fit(&mut b, &f),
+            1 => show_test(&mut b, likelihood_ratio(&f)),
+            2 => show_test(&mut b, wald(&f)),
+            3 => show_test(&mut b, score(&f)),
+            _ => show_test(&mut b, term(&f, &columns, level)),
+        },
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+// Simulated samples
+
+/// Repeated fits, for their processor time.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let p = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let truth = filled(p, 0.3)?;
+    let mut s = simulated(n, &truth, 0.5, &mut g)?;
+    if op == 11 {
+        coarse(&mut s.sample.times);
+    }
+    let o = cox_options();
+    let mut sum = 0.0;
+    let mut steps: usize = 0;
+    for _k in 0..times {
+        let f = cox(&s, &o)?;
+        sum = sum + f.statistics.likelihood;
+        steps = f.iterations;
+    }
+    b.text("sum");
+    field(&mut b, sum);
+    field_count(&mut b, steps);
+    Ok(())
+}
+
+// The checks of the program itself
+
+fn is_domain<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn numbers2(a: f64, b: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    push(&mut v, a)?;
+    push(&mut v, b)?;
+    Ok(v)
+}
+
+fn numbers4(a: f64, b: f64, c: f64, d: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = numbers2(a, b)?;
+    push(&mut v, c)?;
+    push(&mut v, d)?;
+    Ok(v)
+}
+
+/// Four rows with one predictor.
+fn four() -> Result<Study, Error>
+    uses alloc
+{
+    let times = numbers4(1.0, 2.0, 3.0, 4.0)?;
+    let x = numbers4(0.0, 1.0, 0.0, 1.0)?;
+    let mut seen: Vec<bool> = vec_new();
+    for k in 0..4usize {
+        push(&mut seen, k != 3)?;
+    }
+    Ok(study(from_vec(x, 4, 1)?, sample(times, seen)))
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    recovery(&mut r)
+}
+
+fn refused(r: &mut Report, name: &[u8], s: &Study, o: &CoxOptions)
+    uses io, alloc
+{
+    r.expect(&name, is_domain(cox(&s, &o)));
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = cox_options();
+    let s = four()?;
+    let f = cox(&s, &o)?;
+    r.expect("four rows are fitted", f.converged);
+    r.expect("a model is not nested in itself", is_domain(nested(&f, &f)));
+    let mut a = four()?;
+    a.design.data = numbers4(0.0, 1.0, NAN, 1.0)?;
+    refused(&mut r, b"a missing predictor", &a, &o);
+    a.design.data = numbers4(0.0, 1.0, INFINITY, 1.0)?;
+    refused(&mut r, b"an infinite predictor", &a, &o);
+    a.design.data = numbers2(0.0, 1.0)?;
+    r.expect("a design that is too short", is_shape(cox(&a, &o)));
+    let mut c = four()?;
+    c.offset = numbers4(0.0, 1.0, INFINITY, 1.0)?;
+    refused(&mut r, b"an infinite offset", &c, &o);
+    c.offset = numbers2(0.0, 1.0)?;
+    r.expect("an offset that is too short", is_shape(cox(&c, &o)));
+    let mut d = four()?;
+    d.sample.times = numbers4(1.0, -2.0, 3.0, 4.0)?;
+    refused(&mut r, b"a negative time", &d, &o);
+    let mut e = four()?;
+    e.sample.weights = numbers4(0.0, 0.0, 0.0, 1.0)?;
+    refused(&mut r, b"no event of positive weight", &e, &o);
+    let mut q = cox_options();
+    q.tolerance = 0.0;
+    refused(&mut r, b"a tolerance of 0", &s, &q);
+    q.tolerance = NAN;
+    refused(&mut r, b"a tolerance that is a NaN", &s, &q);
+    let mut z = four()?;
+    z.design.data = numbers4(2.0, 2.0, 2.0, 2.0)?;
+    let g = cox(&z, &o)?;
+    r.expect(
+        "a constant column is aliased",
+        g.kept.len() == 0 && is_nan(first_of(&g.coefficients)),
+    );
+    r.expect("no test without a column", is_domain(likelihood_ratio(&g)));
+    let n = nested(&g, &f)?;
+    r.expect("nested in the empty model", n.statistic == likelihood_ratio(&f)?.statistic);
+    terms(&mut r, &f, &g, 0.95)?;
+    Ok(())
+}
+
+/// The test of the only column of `f`, and what `term` refuses. `g` has no independent column.
+fn terms(r: &mut Report, f: &Cox, g: &Cox, level: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let first: [usize; 1] = [0];
+    let twice: [usize; 2] = [0, 0];
+    let second: [usize; 1] = [1];
+    let nothing: [usize; 0] = [];
+    let t = term(&f, &first, level)?;
+    let u = term(&f, &twice, level)?;
+    let w = wald(&f)?;
+    r.expect(
+        "the test of the only column is that of all",
+        f64_abs(t.statistic - w.statistic) <= 1.0e-14 * w.statistic,
+    );
+    r.expect("a column given twice counts once", u.statistic == t.statistic && u.df == 1.0);
+    r.expect("a hazard ratio lies in its interval", t.low < t.effect && t.effect < t.high);
+    r.expect("a column that does not exist", is_domain(term(&f, &second, level)));
+    r.expect("a term without a column", is_domain(term(&f, &nothing, level)));
+    r.expect("a term of a dependent column", is_domain(term(&g, &first, level)));
+    r.expect("a term at the level 1", is_domain(term(&f, &first, 1.0)));
+    Ok(())
+}
+
+fn first_of(x: &[f64]) -> f64 {
+    if x.len() > 0 { x[0] } else { NAN }
+}
+
+/// What the estimates of one coefficient in many samples add up to.
+#[derive(Copy)]
+struct Tally {
+    sum: f64,
+    squares: f64,
+    errors: f64,
+    inside: usize,
+    rounds: usize,
+    endless: usize,
+    /// The rows with the event.
+    events: usize,
+}
+
+/// Fit simulated samples and compare the first coefficient with the planted one.
+fn rounds_of(n: usize, truth: f64, cut: f64, ties: bool, rounds: usize, seed: u64) -> Result<
+    Tally,
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut t = Tally {
+        sum: 0.0,
+        squares: 0.0,
+        errors: 0.0,
+        inside: 0,
+        rounds: 0,
+        endless: 0,
+        events: 0,
+    };
+    let planted = numbers2(truth, -0.5)?;
+    let o = cox_options();
+    for _k in 0..rounds {
+        let mut s = simulated(n, &planted, cut, &mut g)?;
+        if ties {
+            coarse(&mut s.sample.times);
+        }
+        let f = cox(&s, &o)?;
+        let (b, e) = (first_of(&f.coefficients), first_of(&f.errors));
+        t.events = t.events +% f.statistics.events;
+        if is_nan(e) {
+            t.endless = t.endless +% 1;
+        } else {
+            t.sum = t.sum + (b - truth);
+            t.squares = t.squares + (b - truth) * (b - truth);
+            t.errors = t.errors + e;
+            t.rounds = t.rounds +% 1;
+            if f64_abs(b - truth) <= 1.959963984540054 * e {
+                t.inside = t.inside +% 1;
+            }
+        }
+    }
+    Ok(t)
+}
+
+fn one_setting(
+    r: &mut Report,
+    n: usize,
+    truth: f64,
+    cut: f64,
+    ties: bool,
+    seed: u64,
+    slack: f64,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 10000;
+    let t = rounds_of(n, truth, cut, ties, rounds, seed)?;
+    let m = t.rounds as% f64;
+    let bias = t.sum / m;
+    let spread = f64_sqrt(t.squares / m - bias * bias);
+    let share = t.inside as% f64 / m;
+    let mut b = Buffer::new();
+    b.text("n = ");
+    b.uint(n as% u64);
+    b.text(", coefficient ");
+    decimal(&mut b, truth);
+    b.text(", cut off ");
+    decimal(&mut b, 1.0 - t.events as% f64 / (n *% rounds) as% f64);
+    if ties {
+        b.text(", times rounded up to 1/64");
+    }
+    b.text(": bias ");
+    decimal(&mut b, bias);
+    b.text(", deviation ");
+    decimal(&mut b, spread);
+    b.text(", mean error ");
+    decimal(&mut b, t.errors / m);
+    b.text(", coverage ");
+    decimal(&mut b, share);
+    b.text(", separated ");
+    b.uint(t.endless as% u64);
+    print_line(b)?;
+    let chance = 4.0 * f64_sqrt(0.95 * 0.05 / m);
+    r.expect("the interval holds the coefficient", f64_abs(share - 0.95) <= chance + slack);
+    r.expect(
+        "small bias",
+        f64_abs(bias) <= 4.0 * spread / f64_sqrt(m) + 4.0 * f64_abs(truth) / n as% f64,
+    );
+    Ok(())
+}
+
+/// Four digits after the point.
+fn decimal(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    if x < 0.0 {
+        b.text("-");
+    }
+    b.fixed((f64_abs(x) * 10000.0 + 0.5) as% i64, 4);
+}
+
+/// Planted coefficients in samples of several sizes and shares of cut-off times. The estimate is
+/// biased by about the coefficient over the number of events, and the interval is a little narrow
+/// for few events.
+fn recovery(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    one_setting(&mut r, 50, 0.7, 0.0, false, 1001, 0.015)?;
+    one_setting(&mut r, 50, 0.7, 1.0, false, 1002, 0.02)?;
+    one_setting(&mut r, 200, 0.7, 0.5, false, 1003, 0.01)?;
+    one_setting(&mut r, 200, 0.7, 4.0, false, 1004, 0.015)?;
+    one_setting(&mut r, 200, 0.0, 1.0, false, 1005, 0.01)?;
+    one_setting(&mut r, 1000, 0.7, 1.0, false, 1006, 0.005)?;
+    one_setting(&mut r, 1000, 0.7, 1.0, true, 1007, 0.005)
+}

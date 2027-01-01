@@ -1,0 +1,474 @@
+use lex::next;
+use lex::at;
+use lex::digit_value;
+use lex::end;
+use lex::number_end;
+use lex::number_start;
+use lex::numeric_end;
+
+// Keep the value spelling intact for a future correctly rounded reader.
+// A zero offset refuses plain integers as well as malformed decimal runs.
+pub fn decimal_body_end(s: &[u8], start: usize, after_dot: bool) -> usize {
+    let stop: usize = numeric_end(&s, start, after_dot);
+    if stop <= start || stop > s.len() || after_dot || number_start(&s, start) != start { return 0; }
+    let whole: usize = number_end(&s, start);
+    if whole <= start || whole >= stop { return 0; }
+    let marker: u8 = s[whole];
+    if marker != 46 && marker != 69 && marker != 101 && marker != 102 { return 0; }
+    if stop - start >= 4 && s[stop - 3] == 102 { return stop - 3; }
+    return stop;
+}
+
+// Parse a wide word with four base-2^32 digits. Each limb
+// update fits in 36 bits. The last carry must be zero, even when the
+// caller is interested only in the low word. Part 2 asks for the tag.
+pub fn number_half(s: &[u8], p: usize, part: usize) -> u64 {
+    if p >= s.len() || p + 1 >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    let limit: usize = number_end(&s, p);
+    let start: usize = number_start(&s, p);
+    if limit <= start || limit > s.len() { return 0; }
+    if limit != end(&s, p) && !at(&s, limit, b"u128") && !at(&s, limit, b"i128") { return 0; }
+    let mut words: [u64; 4] = [0; 4];
+    let mut i: usize = start;
+    while i < limit
+        invariant i <= limit && limit <= s.len()
+        decreases limit - i
+    {
+        if s[i] == 95 {
+            if limit - i < 2 { return 0; }
+            i += 1;
+        }
+        let mut carry: u64 = digit_value(s[i]) as u64;
+        let mut k: usize = 0;
+        while k < 4
+            decreases 4 - k
+        {
+            let n: u64 = words[k];
+            if n > 4294967295u64 || carry > 15 { return 0; }
+            let mut x: u64 = 0;
+            if start == p { x = n * 10 + carry; }
+            else if s[p + 1] == 98 { x = n * 2 + carry; }
+            else if s[p + 1] == 111 { x = n * 8 + carry; }
+            else { x = n * 16 + carry; }
+            words[k] = x % 4294967296u64;
+            carry = x / 4294967296u64;
+            k += 1;
+        }
+        if carry != 0 { return 0; }
+        i += 1;
+    }
+    if part == 2 {
+        if limit < end(&s, p) && at(&s, limit, b"i128") {
+            if words[3] > 2147483648 { return 0; }
+            if words[3] == 2147483648 && (words[0] != 0 || words[1] != 0 || words[2] != 0) { return 0; }
+            return 52;
+        }
+        return 39;
+    }
+    let mut off: usize = 0;
+    if part == 1 { off = 2; }
+    let lo: u64 = words[off];
+    let hi: u64 = words[off + 1];
+    if lo > 4294967295u64 || hi > 4294967295u64 { return 0; }
+    return hi * 4294967296u64 + lo;
+}
+
+// Classification and emission use the same overflow checks. A nonzero
+// type code distinguishes a valid zero literal from malformed input.
+// Makoto defines usize as 64 bits on all supported targets.
+fn number_read(s: &[u8], p: usize, classify: bool) -> u64 {
+    if p >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    if p + 1 == s.len() {
+        if classify { return 9; }
+        return (s[p] - 48) as u64;
+    }
+    let binary: bool = s[p + 1] == 98;
+    let octal: bool = s[p + 1] == 111;
+    let stop: usize = end(&s, p);
+    if stop <= p || stop > s.len() { return 0; }
+    let digits: usize = number_end(&s, p);
+    let start: usize = number_start(&s, p);
+    if digits <= start || digits > stop { return 0; }
+    if digits < stop && (at(&s, digits, b"u128") || at(&s, digits, b"i128")) {
+        if classify { return number_half(&s, p, 2); }
+        return 0;
+    }
+    let mut n: u64 = 0;
+    let mut i: usize = start;
+    while i < digits
+        invariant i <= digits && digits <= s.len()
+        decreases digits - i
+    {
+        if s[i] == 95 {
+            if digits - i < 2 { return 0; }
+            i += 1;
+        }
+        let d: u64 = digit_value(s[i]) as u64;
+        // Split the 64-bit limit before multiplying to avoid overflow.
+        if start == p {
+            if d > 9 || n > 1844674407370955161u64 { return 0; }
+            if n == 1844674407370955161u64 && d > 5 { return 0; }
+            n = n * 10 + d;
+        } else if binary {
+            if d > 1 || n > 9223372036854775807u64 { return 0; }
+            n = n * 2 + d;
+        } else if octal {
+            if d > 7 || n > 2305843009213693951u64 { return 0; }
+            n = n * 8 + d;
+        } else {
+            if d > 15 || n > 1152921504606846975u64 { return 0; }
+            n = n * 16 + d;
+        }
+        i = i + 1;
+    }
+    // Handle the narrow signed minima before the common suffix chain.
+    // A positive literal is range checked again when its type is known.
+    if digits < stop && at(&s, digits, b"i8") {
+        if n > 128 { return 0; }
+        if classify { return 60; }
+        return n;
+    }
+    if digits < stop && at(&s, digits, b"i16") {
+        if n > 32768 { return 0; }
+        if classify { return 61; }
+        return n;
+    }
+    let mut kind: u64 = 9;
+    if digits < stop {
+        if at(&s, digits, b"u8") && n <= 255 {
+            kind = 3;
+        } else if at(&s, digits, b"u16") && n <= 65535 {
+            kind = 27;
+        } else if at(&s, digits, b"u32") && n <= 4294967295u64 {
+            kind = 4;
+        } else if at(&s, digits, b"u64") {
+            kind = 5;
+        // Unary minus may consume exactly one extra unit of magnitude.
+        // Positive occurrences are checked when the expression is typed.
+        } else if at(&s, digits, b"i32") && n <= 2147483648 {
+            kind = 28;
+        } else if at(&s, digits, b"i64") && n <= 9223372036854775808 {
+            kind = 18;
+        } else if at(&s, digits, b"usize") {
+            kind = 6;
+        } else {
+            return 0;
+        }
+    }
+    if classify { return kind; }
+    return n;
+}
+
+pub fn number_type(s: &[u8], p: usize) -> usize {
+    return number_read(&s, p, true) as usize;
+}
+
+// Only expression contexts may infer a wide word. Keep dimensions,
+// byte lists and other users of number_value on the narrow reader.
+pub fn expression_number(s: &[u8], p: usize) -> usize {
+    let kind: usize = number_type(&s, p);
+    if kind != 0 { return kind; }
+    return number_half(&s, p, 2) as usize;
+}
+
+pub fn number_value(s: &[u8], p: usize) -> u64 {
+    return number_read(&s, p, false);
+}
+
+// Machine-size readers must never truncate a big literal.
+pub fn big_literal(s: &[u8], p: usize) -> usize {
+    if p >= s.len() || s[p] < 48 || s[p] > 57 { return 0; }
+    let q: usize = number_end(&s, p);
+    if q <= p || q >= s.len() || s[q] != 66 || end(&s, p) <= q { return 0; }
+    if at(&s, q, b"BigInt") { return 80; }
+    if at(&s, q, b"BigUint") { return 81; }
+    return 0;
+}
+
+// An unsigned constant may sum literal terms. Check each suffix and
+// intermediate result in source order, including unused declarations.
+// The semicolon offset is nonzero on success. Request that offset
+// before reading the value, since zero is itself a legal total.
+pub fn unsigned_total(s: &[u8], first: usize, kind: usize, end_only: bool) -> u64 {
+    return unsigned_sum(&s, first, kind, end_only, false);
+}
+
+pub fn unsigned_field(s: &[u8], first: usize, kind: usize, end_only: bool) -> u64 {
+    return unsigned_sum(&s, first, kind, end_only, true);
+}
+
+fn unsigned_name(s: &[u8], p: usize, kind: usize) -> bool {
+    if kind == 3 { return at(&s, p, b"u8"); }
+    if kind == 27 { return at(&s, p, b"u16"); }
+    if kind == 4 { return at(&s, p, b"u32"); }
+    if kind == 5 { return at(&s, p, b"u64"); }
+    return kind == 6 && at(&s, p, b"usize");
+}
+
+// The two reads share the same literal and suffix validation. Zero
+// is a valid value but never a valid offset after a token.
+fn unsigned_term(s: &[u8], p: usize, kind: usize, limit: u64, end_only: bool) -> u64 {
+    let op = next(&s, p);
+    if at(&s, op, b"::") {
+        if !unsigned_name(&s, p, kind) { return 0; }
+        let member = next(&s, op);
+        if !at(&s, member, b"MAX") && !at(&s, member, b"MIN") { return 0; }
+        if end_only { return next(&s, member) as u64; }
+        if at(&s, member, b"MAX") { return limit; }
+        return 0;
+    }
+    let tag = number_type(&s, p);
+    if tag != 9 && tag != kind { return 0; }
+    if end_only { return op as u64; }
+    return number_value(&s, p);
+}
+
+fn sum_end(s: &[u8], op: usize, field: bool) -> bool {
+    if field { return at(&s, op, b",") || at(&s, op, b"}"); }
+    return at(&s, op, b";");
+}
+
+// A field expression cannot consume the next label or terminate a
+// declaration with a partial value.
+fn unsigned_sum(s: &[u8], first: usize, kind: usize, end_only: bool, field: bool) -> u64 {
+    if first >= s.len() || ((kind < 3 || kind > 6) && kind != 27) { return 0; }
+    let mut limit: u64 = 18446744073709551615;
+    if kind == 3 { limit = 255; }
+    else if kind == 27 { limit = 65535; }
+    else if kind == 4 { limit = 4294967295; }
+    let mut p: usize = first;
+    let mut total: u64 = 0;
+    let mut subtract: bool = false;
+    while p < s.len()
+        invariant total <= limit
+        decreases s.len() - p
+    {
+        let op = unsigned_term(&s, p, kind, limit, true) as usize;
+        let term = unsigned_term(&s, p, kind, limit, false);
+        if term > limit { return 0; }
+        if subtract {
+            if total < term { return 0; }
+            total -= term;
+        } else {
+            if term > limit - total { return 0; }
+            total += term;
+        }
+        if op <= p || op >= s.len() { return 0; }
+        if sum_end(&s, op, field) {
+            if end_only { return op as u64; }
+            return total;
+        }
+        subtract = at(&s, op, b"-");
+        if !subtract && !at(&s, op, b"+") { return 0; }
+        p = next(&s, op);
+        if p <= op { return 0; }
+    }
+    return 0;
+}
+
+// Unsigned binary64 literal conversion. Special outcomes are all outside
+// the nonnegative finite encoding range, including the encoding of zero.
+// 2^64 - 1 means no decimal token, 2^64 - 2 overflow, and 2^64 - 3 a
+// resource refusal. Decimal exponents are stored with a bias of 2^30.
+
+// Each array holds a natural number, least significant 32-bit word first.
+// The factor is 10 or 2, so a product and its carry fit in a 64-bit word.
+fn decimal_scale(a: &mut [u64; 120], ten: bool, add: u64) -> bool {
+    let mut carry: u64 = add;
+    let mut i: usize = 0;
+    while i < 120
+        decreases 120 - i
+    {
+        let n: u64 = a[i];
+        if n > 4294967295u64 || carry > 15 { return false; }
+        let mut x: u64 = 0;
+        if ten { x = n * 10 + carry; }
+        else { x = n * 2 + carry; }
+        a[i] = x % 4294967296u64;
+        carry = x / 4294967296u64;
+        i += 1;
+    }
+    return carry == 0;
+}
+
+// Zero for smaller, one for equal, two for greater.
+fn decimal_order(a: &[u64; 120], b: &[u64; 120]) -> u8 {
+    let mut i: usize = 120;
+    while i > 0
+        invariant i <= 120
+        decreases i
+    {
+        i -= 1;
+        if a[i] < b[i] { return 0; }
+        if a[i] > b[i] { return 2; }
+    }
+    return 1;
+}
+
+fn decimal_subtract(a: &mut [u64; 120], b: &[u64; 120]) -> bool {
+    let mut borrow: u64 = 0;
+    let mut i: usize = 0;
+    while i < 120
+        decreases 120 - i
+    {
+        let x: u64 = a[i];
+        let y: u64 = b[i];
+        if x > 4294967295u64 || y > 4294967295u64 || borrow > 1 { return false; }
+        let n: u64 = 4294967296u64 + x - y - borrow;
+        a[i] = n % 4294967296u64;
+        borrow = 0;
+        if n < 4294967296u64 { borrow = 1; }
+        i += 1;
+    }
+    return borrow == 0;
+}
+
+// For a 16 MiB source, an exponent of magnitude 2^25 or greater dominates
+// every possible point position. Do not accumulate unbounded exponents.
+// Return the biased exponent, or zero for a malformed one.
+fn decimal_shift(s: &[u8], start: usize, stop: usize) -> u64 {
+    if start >= stop || stop > s.len() { return 0; }
+    let negative: bool = s[start] == 45;
+    let mut i: usize = start;
+    if negative || s[start] == 43 { i += 1; }
+    let mut n: u64 = 0;
+    while i < stop
+        invariant n < 335544320
+        decreases stop - i
+    {
+        let c: u8 = s[i];
+        if c != 95 {
+            if c < 48 || c > 57 { return 0; }
+            if n < 33554432 { n = n * 10 + ((c - 48) as u64); }
+        }
+        i += 1;
+    }
+    if negative { return 1073741824u64 - n; }
+    return 1073741824u64 + n;
+}
+
+// For up to 800 significant digits in the possible finite, nonzero range,
+// the denominator is at most 10^1123. Normalizing and extracting bits need
+// less than twice this bound. 120 words hold 3840 bits with room to spare.
+fn decimal_ratio(n: &mut [u64; 120], power: u64, sticky: bool) -> u64 {
+    if power < 1073740701 || power > 1073742132 { return 18446744073709551613u64; }
+    let mut d: [u64; 120] = [0; 120];
+    d[0] = 1;
+    let mut p: u64 = power;
+    while p < 1073741824
+        decreases 1073741824 - p
+    {
+        let scaled: bool = decimal_scale(&mut d, true, 0);
+        if !scaled { return 18446744073709551613u64; }
+        p += 1;
+    }
+    while p > 1073741824
+        decreases p
+    {
+        let scaled: bool = decimal_scale(&mut n, true, 0);
+        if !scaled { return 18446744073709551613u64; }
+        p -= 1;
+    }
+
+    // The exact value is (n/d) * 2^(scale-1022). Normalize into [1,2),
+    // unless the minimum normal exponent forces a subnormal significand.
+    let mut scale: u64 = 1022;
+    while scale < 2046 && decimal_order(&n, &d) != 0
+        decreases 2046 - scale
+    {
+        let scaled: bool = decimal_scale(&mut d, false, 0);
+        if !scaled { return 18446744073709551613u64; }
+        scale += 1;
+    }
+    if decimal_order(&n, &d) != 0 { return 18446744073709551614u64; }
+    while scale > 0 && decimal_order(&n, &d) == 0
+        decreases scale
+    {
+        let scaled: bool = decimal_scale(&mut n, false, 0);
+        if !scaled { return 18446744073709551613u64; }
+        scale -= 1;
+    }
+
+    // One integer bit and 52 fractional bits, then n holds twice the
+    // remainder. On a tie, round up for an odd low bit or discarded data.
+    let mut significand: u64 = 0;
+    let mut i: usize = 0;
+    while i < 53
+        decreases 53 - i
+    {
+        if significand >= 4503599627370496u64 { return 18446744073709551613u64; }
+        significand = significand * 2;
+        if decimal_order(&n, &d) != 0 {
+            let subtracted: bool = decimal_subtract(&mut n, &d);
+            if !subtracted { return 18446744073709551613u64; }
+            significand += 1;
+        }
+        let scaled: bool = decimal_scale(&mut n, false, 0);
+        if !scaled { return 18446744073709551613u64; }
+        i += 1;
+    }
+    if scale > 2046 || significand >= 9007199254740992u64 { return 18446744073709551613u64; }
+    let halfway: u8 = decimal_order(&n, &d);
+    if halfway == 2 || (halfway == 1 && (sticky || significand % 2 == 1)) {
+        significand += 1;
+    }
+    // Adding the full significand supplies the implicit bit in the exponent
+    // field and handles carries, including rounding to the first normal.
+    let bits: u64 = scale * 4503599627370496u64 + significand;
+    if bits >= 9218868437227405312u64 { return 18446744073709551614u64; }
+    return bits;
+}
+
+pub fn decimal_bits(s: &[u8], start: usize, after_dot: bool) -> u64 {
+    if s.len() > 16777216 { return 18446744073709551613u64; }
+    let stop: usize = decimal_body_end(&s, start, after_dot);
+    if stop <= start || stop > s.len() { return 18446744073709551615u64; }
+    let mut n: [u64; 120] = [0; 120];
+    let mut fractional: bool = false;
+    let mut sticky: bool = false;
+    let mut places: usize = 0;
+    let mut significant: usize = 0;
+    let mut kept: usize = 0;
+    let mut shift: u64 = 1073741824;
+    let mut i: usize = start;
+    let mut last: usize = stop;
+    while i < last
+        invariant i <= last && last <= stop
+        invariant places <= i
+        invariant significant <= i
+        invariant kept <= significant
+        decreases last - i
+    {
+        let c: u8 = s[i];
+        if c == 101 || c == 69 {
+            shift = decimal_shift(&s, i + 1, stop);
+            if shift == 0 { return 18446744073709551615u64; }
+            last = i;
+        } else {
+            if c == 46 {
+                fractional = true;
+            } else if c != 95 {
+                if c < 48 || c > 57 { return 18446744073709551615u64; }
+                if fractional { places += 1; }
+                if significant != 0 || c != 48 {
+                    significant += 1;
+                    // Every binary64 midpoint has at most 768 decimal significant
+                    // digits. A nonzero tail can only move an exact tie upward.
+                    if kept < 800 {
+                        let scaled: bool = decimal_scale(&mut n, true, (c - 48) as u64);
+                        if !scaled { return 18446744073709551613u64; }
+                        kept += 1;
+                    } else if c != 48 { sticky = true; }
+                }
+            }
+            i += 1;
+        }
+    }
+    if significant == 0 { return 0; }
+    if shift < 738197504 || shift > 1409286144 || kept > 800 { return 18446744073709551613u64; }
+    let point: u64 = shift + (significant as u64) - (places as u64);
+    if point > 1073742133 { return 18446744073709551614u64; }
+    if point < 1073741501 { return 0; }
+    let bits: u64 = decimal_ratio(&mut n, point - (kept as u64), sticky);
+    return bits;
+}

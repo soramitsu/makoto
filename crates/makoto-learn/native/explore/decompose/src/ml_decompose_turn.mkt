@@ -1,0 +1,177 @@
+use ml_matrix_cells::swap_rows;
+use ml_pow::hypot;
+use ml_vec::row_fits;
+use ml_vector::{dot, norm};
+
+/// The unit roundoff, `2^-53`.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+/// The sweeps after which the method stops.
+const LIMIT: usize = 60;
+
+/// `x = x - s (y + r x)` and `y = y + s (x - r y)`.
+fn turn(x: &mut [f64], y: &mut [f64], s: f64, r: f64)
+    ensures x.len() == old(x).len()
+    ensures y.len() == old(y).len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for i in 0..n {
+        let a = x[i];
+        let b = y[i];
+        x[i] = a - s * (b + r * a);
+        y[i] = b + s * (a - r * b);
+    }
+}
+
+fn turn_rows(a: &mut [f64], n: usize, p: usize, q: usize, s: f64, r: f64)
+    requires a.len() == n * n && p < q && q < n
+    ensures a.len() == old(a).len()
+{
+    proof {
+        row_fits(p as int, q as int, n as int);
+        row_fits(q as int, n as int, n as int);
+    }
+    turn(&mut a[p * n..p * n + n], &mut a[q * n..q * n + n], s, r);
+}
+
+fn row_norm(a: &[f64], n: usize, p: usize) -> f64
+    requires a.len() == n * n && p < n
+{
+    proof {
+        row_fits(p as int, n as int, n as int);
+    }
+    norm(&a[p * n..p * n + n])
+}
+
+fn row_norms(a: &[f64], n: usize, d: &mut [f64])
+    requires a.len() == n * n && d.len() == n
+    ensures d.len() == old(d).len()
+{
+    for i in 0..n {
+        d[i] = row_norm(&a, n, i);
+    }
+}
+
+/// The product of rows `p` and `q`.
+fn product_of(a: &[f64], n: usize, p: usize, q: usize) -> f64
+    requires a.len() == n * n && p < n && q < n
+{
+    proof {
+        row_fits(p as int, n as int, n as int);
+        row_fits(q as int, n as int, n as int);
+    }
+    dot(&a[p * n..p * n + n], &a[q * n..q * n + n])
+}
+
+/// The first position from `p` on with the largest number.
+fn largest_from(d: &[f64], p: usize) -> usize
+    requires p < d.len()
+    ensures p <= result && result < d.len()
+{
+    let mut at = p;
+    for i in p..d.len()
+        invariant p <= at && at < d.len()
+    {
+        if d[i] > d[at] {
+            at = i;
+        }
+    }
+    at
+}
+
+fn exchange(d: &mut [f64], p: usize, q: usize)
+    requires p < d.len() && q < d.len()
+    ensures d.len() == old(d).len()
+{
+    let x = d[p];
+    let y = d[q];
+    d[p] = y;
+    d[q] = x;
+}
+
+/// Turn rows `p` and `q` when their cosine exceeds `limit`. The magnitude of the cosine before.
+/// `d` holds the norms of the rows.
+fn rotate(
+    a: &mut [f64],
+    z: &mut [f64],
+    d: &mut [f64],
+    n: usize,
+    p: usize,
+    q: usize,
+    limit: f64,
+) -> f64
+    requires a.len() == n * n && z.len() == n * n && d.len() == n && p < q && q < n
+    ensures a.len() == old(a).len()
+    ensures z.len() == old(z).len()
+    ensures d.len() == old(d).len()
+{
+    let x = d[p];
+    let y = d[q];
+    if !(x > 0.0) || !(y > 0.0) {
+        return 0.0;
+    }
+    let cosine = product_of(&a, n, p, q) / x / y;
+    let size = f64_abs(cosine);
+    if !(size > limit) {
+        return size;
+    }
+    let h = (y / x - x / y) / (2.0 * cosine);
+    let far = 1.0 / (f64_abs(h) + hypot(h, 1.0));
+    let t = if h >= 0.0 { far } else { -far };
+    let c = 1.0 / hypot(t, 1.0);
+    let s = t * c;
+    let r = s / (1.0 + c);
+    turn_rows(&mut a, n, p, q, s, r);
+    turn_rows(&mut z, n, p, q, s, r);
+    d[p] = row_norm(&a, n, p);
+    d[q] = row_norm(&a, n, q);
+    size
+}
+
+/// One sweep. The largest cosine that it met.
+fn sweep(a: &mut [f64], z: &mut [f64], d: &mut [f64], n: usize, limit: f64) -> f64
+    requires a.len() == n * n && z.len() == n * n && d.len() == n
+    ensures a.len() == old(a).len()
+    ensures z.len() == old(z).len()
+    ensures d.len() == old(d).len()
+{
+    let mut most = 0.0;
+    for p in 0..n {
+        let at = largest_from(&d, p);
+        swap_rows(&mut a, n, n, p, at);
+        swap_rows(&mut z, n, n, p, at);
+        exchange(&mut d, p, at);
+        for q in p + 1..n {
+            let size = rotate(&mut a, &mut z, &mut d, n, p, q, limit);
+            if size > most {
+                most = size;
+            }
+        }
+    }
+    most
+}
+
+pub fn orthogonalize(a: &mut [f64], z: &mut [f64], d: &mut [f64], n: usize) -> Progress {
+    let limit = UNIT * f64_sqrt(n as% f64);
+    let mut left = 0.0;
+    row_norms(&a, n, &mut d);
+    for k in 0..LIMIT {
+        left = sweep(&mut a, &mut z, &mut d, n, limit);
+        if !(left > limit) {
+            return Progress { sweeps: k, converged: true, off_diagonal: left };
+        }
+    }
+    Progress { sweeps: LIMIT, converged: false, off_diagonal: left }
+}
+
+pub fn normalize(a: &mut [f64], n: usize, d: &[f64]) {
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        ml_linalg::divide(&mut a[i * n..i * n + n], d[i]);
+    }
+}

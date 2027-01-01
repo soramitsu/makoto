@@ -139,7 +139,8 @@ have programs for every premise. The kernel evaluates their runs.
 
 ## What is tested
 
-[data_vec.rs](data_vec.rs) has 69 directed programs. Among them are ten ways to
+[The generator](../../../native/raw_runs/generate/gen_vec.mkt) has
+[69 directed programs](../../../native/raw_runs/generate/gen_vec_case.mkt). Among them are ten ways to
 change a vector after a check of its index, each followed by a read, a write and a
 loan. The generator writes functions that push, remove, insert, exchange and drop
 elements, lend vectors and parts of vectors, branch and loop. Half of the generated
@@ -163,7 +164,7 @@ validator, the interpreter or Ukehi.
 ## Controls
 
 * Twelve changes to a definition or a statement must fail at a named theorem.
-* Six changes to the Rust validator make it accept directed programs with an
+* Six changes to the Makoto validator make it accept directed programs with an
   ill-formed run. Three of them bring one of the repaired defects back. The others keep
   a length after an exclusive loan, return an exclusive argument that is not whole, and
   drop a shared argument.
@@ -176,14 +177,14 @@ validator, the interpreter or Ukehi.
 * `Shared`, `Mutex`, `Atomic`, tasks, and the environment
 * `Arg::Const` and `Arg::Scratch`
 * The proof of a `disjoint` or `precondition` goal, and the step from it to the premise
-* The Rust validator, interpreter, Ukehi and compiler
+* The validator, interpreter, Ukehi and compiler
 * Termination
 
-The Rust validator rejects a `VecTruncate` record with a linear element
+The validator rejects a `VecTruncate` record with a linear element
 type (`E0925`). This agrees with the Lean call checker and the front end's
 restriction on vector elements (`E0666`). The validator also rejects
 `BoxTryNew` and `SharedTryNew` with a linear payload because allocation
-refusal drops the input. [The regression](../../../../crates/makoto-validate/src/validate/profile_02.rs)
+refusal drops the input. [The regression](../../../../toolchain/validate/cases/profile_02.txt)
 covers nested types, task handles, Copy values and affine values.
 Ukehi still lacks a published `VecTruncate` contract.
 
@@ -191,22 +192,30 @@ Ukehi still lacks a published `VecTruncate` contract.
 
 Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
 selects the comparison plan and generates the changes to the Lean proofs,
-Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
-and `leanchecker` on the path.
+[Makoto validator](../../../../toolchain/validate/val_body.mkt) and recorded
+observations. A fresh replay needs Lean 4.30.0 and `leanchecker` on the path,
+and builds the generator with `makoto-seed` from the directory `MAKOTO_TOOLS`, by
+default `target/toolchain`.
 
 ```sh
 cd formal/lean/audit/S1
-sh data_call.sh --snapshot --family vectors --work /path/to/new/folder --jobs 1
-sh data_call.sh --snapshot --family vectors --archive /path/to/new/folder
+sh data_call.sh --family vectors --work /path/to/new/folder --jobs 1
+sh data_call.sh --family vectors --archive /path/to/new/folder
 ```
 
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
-the original logs and constructs the complete report. `--snapshot`
-exports the sources from `99ee3e40` and the control plan from `64e4720f`.
-The vectors report has SHA-256
-`27a345a526bf002082f4b322d36028586682f162dd18f802e0e42cebe45e4618`.
-For the published archive omit `--snapshot` and supply its matching
-source tree with `--sources ROOT`. The two digests are checked separately.
+the original logs and constructs the complete report. The digests of the
+generator, the interpreter and the validator stand beside the report.
+
+A Rust generator wrote these programs first. Its report on the proofs of
+`99ee3e40` with the plan of `64e4720f` has SHA-256
+`27a345a526bf002082f4b322d36028586682f162dd18f802e0e42cebe45e4618`
+and contains a digest of each generated file. On 2027-01-01 the files of the
+Makoto generator gave the same report. That comparison took over the lines on
+the rejected proofs, which were not run again, and did not run `leanchecker`.
+[counts.txt](../../../native/raw_runs/generate/counts.txt) and
+[controls.txt](../../../native/raw_runs/generate/controls.txt) keep digests of
+these files, and [the test](../../../native/raw_runs/generate/test.sh) compares them.
 
 `--work` replays all modules, also those of the earlier packets, and runs the
-comparisons and all controls. `--archive` needs neither Rust nor Lean.
+comparisons and all controls. `--archive` needs no Lean.

@@ -1,0 +1,148 @@
+use ml_real::is_nan;
+use ml_vec::{filled, push};
+
+/// Sums over the rows that are left, of numbers centred at the means of all rows.
+#[derive(Copy)]
+struct Sums {
+    n: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    yy: f64,
+    xy: f64,
+}
+
+/// The correlation from the sums, or NaN when a variable does not vary.
+fn of_sums(s: Sums) -> f64 {
+    let xx = s.xx - s.x * s.x / s.n;
+    let yy = s.yy - s.y * s.y / s.n;
+    let xy = s.xy - s.x * s.y / s.n;
+    // What is left of a sum of squares after the differences above cancel is not a variance.
+    if !(xx > 1e-12 * s.xx) || !(yy > 1e-12 * s.yy) {
+        return f64_from_bits(0x7ff8000000000000);
+    }
+    let r = xy / f64_sqrt(xx) / f64_sqrt(yy);
+    if r > 1.0 {
+        return 1.0;
+    }
+    if r < -1.0 { -1.0 } else { r }
+}
+
+fn less(s: Sums, x: f64, y: f64) -> Sums {
+    Sums {
+        n: s.n - 1.0,
+        x: s.x - x,
+        y: s.y - y,
+        xx: s.xx - x * x,
+        yy: s.yy - y * y,
+        xy: s.xy - x * y,
+    }
+}
+
+/// The numbers less their mean and divided by the largest magnitude that leaves, so that no square
+/// overflows. A row in which either is missing is left out.
+fn scaled(xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut n: f64 = 0.0;
+    let mut mean: f64 = 0.0;
+    for i in 0..xs.len() {
+        if i < ys.len() && !is_nan(xs[i]) && !is_nan(ys[i]) {
+            n += 1.0;
+            mean += (xs[i] / 2.0 - mean) / n;
+        }
+    }
+    let mut far: f64 = 0.0;
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let mut d = f64_from_bits(0x7ff8000000000000);
+        if i < ys.len() && !is_nan(xs[i]) && !is_nan(ys[i]) {
+            d = xs[i] / 2.0 - mean;
+            if f64_abs(d) > far {
+                far = f64_abs(d);
+            }
+        }
+        push(&mut v, d)?;
+    }
+    if far > 0.0 {
+        divide(&mut v, far);
+    }
+    Ok(v)
+}
+
+fn divide(v: &mut [f64], size: f64) {
+    for i in 0..v.len() {
+        v[i] = v[i] / size;
+    }
+}
+
+pub fn influence(xs: &[f64], ys: &[f64], most: usize) -> Result<Influence, Error> {
+    let x = scaled(&xs, &ys)?;
+    let y = scaled(&ys, &xs)?;
+    let mut s = Sums { n: 0.0, x: 0.0, y: 0.0, xx: 0.0, yy: 0.0, xy: 0.0 };
+    for i in 0..x.len() {
+        if i < y.len() && !is_nan(x[i]) && !is_nan(y[i]) {
+            s = Sums {
+                n: s.n + 1.0,
+                x: s.x + x[i],
+                y: s.y + y[i],
+                xx: s.xx + x[i] * x[i],
+                yy: s.yy + y[i] * y[i],
+                xy: s.xy + x[i] * y[i],
+            };
+        }
+    }
+    let first = of_sums(s);
+    if s.n < 3.0 || is_nan(first) {
+        return Err(Error::Domain);
+    }
+    let mut out = Influence {
+        all: first,
+        used: s.n as% usize,
+        rows: vec_new(),
+        without: vec_new(),
+    };
+    let mut gone: Vec<u8> = filled(x.len(), 0u8)?;
+    let sign: f64 = if first < 0.0 { -1.0 } else { 1.0 };
+    for turn in 0..most {
+        if s.n > 3.0 {
+            let i = weightiest(&x, &y, &gone, s, sign);
+            if i < x.len() && i < y.len() && i < gone.len() {
+                gone[i] = 1;
+                s = less(s, x[i], y[i]);
+                push(&mut out.rows, i)?;
+                push(&mut out.without, of_sums(s))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The row without which the correlation times `sign` is least.
+fn weightiest(x: &[f64], y: &[f64], gone: &[u8], s: Sums, sign: f64) -> usize {
+    let mut best = x.len();
+    let mut least: f64 = 2.0;
+    for i in 0..x.len() {
+        if i < y.len() && i < gone.len() && gone[i] == 0 && !is_nan(x[i]) && !is_nan(y[i]) {
+            let r = of_sums(less(s, x[i], y[i]));
+            // Without this row a variable does not vary, so nothing is left of the correlation.
+            let left = if is_nan(r) { 0.0 } else { r * sign };
+            if left < least {
+                least = left;
+                best = i;
+            }
+        }
+    }
+    best
+}
+
+pub fn carried(i: &Influence) -> usize {
+    let sign: f64 = if i.all < 0.0 { -1.0 } else { 1.0 };
+    for k in 0..i.without.len() {
+        let left = i.without[k] * sign;
+        if is_nan(left) || left <= f64_abs(i.all) / 2.0 {
+            return k +% 1;
+        }
+    }
+    0
+}

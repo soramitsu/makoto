@@ -1,0 +1,359 @@
+use ml_geometry::Rect;
+use ml_paint::{Cap, line, pen, stroke};
+use ml_path::Path;
+use ml_plot::Place;
+use ml_plot_axes::{draw_grid, draw_side};
+use ml_plot_cover::{Cover, cover, take};
+use ml_plot_key::{Key, Seat, draw_samples, extent, keys_in, length, write_key};
+use ml_plot_layout::layout_in;
+use ml_plot_maps::fill_bar;
+use ml_plot_marks::draw;
+use ml_plot_model::{Kind, LAYERS, Mark, layer_of};
+use ml_plot_note::draw_pointers;
+use ml_plot_plan::{Role, around, quad};
+use ml_plot_reach::{Need, needs};
+use ml_plot_scale::place;
+use ml_plot_stages::stage_of;
+use ml_plot_theme::{Frame, Grid, Theme};
+use ml_plot_vacancy::vacancy;
+use ml_scene::play;
+
+impl Figure {
+    pub fn scene(&self) -> Result<Scene, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.scene_in(&none)
+    }
+
+    pub fn scene_in(&self, fonts: &[Loaded]) -> Result<Scene, Error> {
+        let mut d = self.drawn_in(&fonts)?;
+        let s = mem_replace(&mut d.scene, Scene::new(1.0, 1.0));
+        Ok(s)
+    }
+
+    pub fn drawn(&self) -> Result<Drawn, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.drawn_in(&none)
+    }
+
+    pub fn drawn_in(&self, fonts: &[Loaded]) -> Result<Drawn, Error> {
+        if let Some(e) = self.fault {
+            return Err(e);
+        }
+        let need = needs(&self)?;
+        let mut k = keys_in(&fonts, &self)?;
+        for round in 0..3u32 {
+            let mut l = layout_in(&fonts, &self, &need, &k)?;
+            let cells = mem_replace(&mut l.cells, vec_new());
+            let heading = mem_replace(&mut l.heading, vec_new());
+            let mut d = Drawn { scene: started(&self), cells: cells, heading: heading };
+            let grids = draw_grids(&mut d.scene, &self, &d.cells);
+            draw_marks(&mut d.scene, &self, &d.cells, &need)?;
+            let done = seat_all(&mut d, &self, &mut k, grids)?;
+            if done {
+                finish(&mut d.scene, &self, &d.cells, &d.heading, &need)?;
+                return Ok(d);
+            }
+            if round == 1 {
+                // Plots that became smaller have lost the place that they had.
+                all_outside(&mut k, &self.theme);
+            }
+        }
+        Err(Error::Limit)
+    }
+}
+
+fn started(f: &Figure) -> Scene
+    uses alloc
+{
+    let mut s = Scene::new(f.theme.width, f.theme.height);
+    if f.theme.painted {
+        s.background(f.theme.paper);
+    }
+    s.describe(&f.title, &f.about);
+    s
+}
+
+/// Draw the grids and return how many items they are.
+fn draw_grids(s: &mut Scene, f: &Figure, cells: &[Cell]) -> usize
+    uses alloc
+{
+    let t = f.theme;
+    for i in 0..cells.len() {
+        let plot = cells[i].plot;
+        let upright = match t.grid {
+            Grid::Off => false,
+            _ => true,
+        };
+        let across = match t.grid {
+            Grid::Both => true,
+            _ => false,
+        };
+        let turned = cells[i].x.upright;
+        if upright && !turned || across && turned {
+            draw_grid(&mut s, &t, &cells[i].y, plot);
+        }
+        if across && !turned || upright && turned {
+            draw_grid(&mut s, &t, &cells[i].x, plot);
+        }
+    }
+    s.count()
+}
+
+fn draw_marks(s: &mut Scene, f: &Figure, cells: &[Cell], need: &[Need]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..cells.len() {
+        if i < need.len() {
+            for rank in 0..LAYERS {
+                draw_layer(&mut s, &f, &cells[i], &need[i], rank)?;
+            }
+            draw_pointers(&mut s, &f, &cells[i]);
+        }
+    }
+    Ok(())
+}
+
+fn draw_layer(s: &mut Scene, f: &Figure, c: &Cell, need: &Need, rank: usize) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..f.marks.len() {
+        if f.marks[i].panel == c.panel && layer_of(&f.marks[i]) == rank {
+            let on = stage_of(&f, &c, &need, i);
+            draw(&mut s, &f.marks[i], &on, &f.theme, need.histograms > 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn all_outside(k: &mut [Key], t: &Theme) {
+    for i in 0..k.len() {
+        if let Seat::Inside(_) = k[i].seat {
+            k[i].seat = Seat::Above;
+        }
+        if let Seat::Sought = k[i].seat {
+            k[i].seat = Seat::Above;
+        }
+    }
+}
+
+/// Find places for the legends within the plots. False if a legend has to go outside, which changes
+/// the layout.
+fn seat_all(d: &mut Drawn, f: &Figure, k: &mut [Key], skip: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let mut wanted = false;
+    for i in 0..k.len() {
+        if let Seat::Sought = k[i].seat {
+            wanted = true;
+        }
+    }
+    if !wanted {
+        return Ok(true);
+    }
+    let mut c = cover(f.theme.width, f.theme.height, skip)?;
+    play(&d.scene, &mut c)?;
+    if c.full {
+        return Err(Error::Memory);
+    }
+    take_notes(&mut c, &d.cells);
+    let mut done = true;
+    for i in 0..k.len() {
+        if let Seat::Sought = k[i].seat {
+            if i < d.cells.len() && i < f.panels.len() {
+                let size = extent(&f.theme, &k[i]);
+                let area = inner(&f.theme, d.cells[i].plot);
+                let r = match f.panels[i].legend {
+                    Place::Auto => vacancy(&c, area, size.x, size.y, 0.5 * f.theme.small),
+                    _ => cornered(area, size.x, size.y, f.panels[i].legend),
+                };
+                if let Some(q) = r {
+                    d.cells[i].key = Some(q);
+                } else {
+                    k[i].seat = outside(&f.theme, &k[i], area.right - area.left);
+                    done = false;
+                }
+            }
+        }
+    }
+    if done {
+        for i in 0..k.len() {
+            if i < d.cells.len() {
+                seat_key(&mut d.cells[i], &f.theme, &k[i])?;
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Mark the places of the notes, which are written after the marks.
+fn take_notes(c: &mut Cover, cells: &[Cell]) {
+    for i in 0..cells.len() {
+        for k in 0..cells[i].texts.len() {
+            if cells[i].texts[k].role == Role::Note {
+                take(&mut c, around(quad(&cells[i].texts[k].label, cells[i].texts[k].spot)));
+            }
+        }
+    }
+}
+
+fn seat_key(c: &mut Cell, t: &Theme, k: &Key) -> Result<(), Error>
+    uses alloc
+{
+    if let Seat::Sought = k.seat {
+        if let Some(r) = c.key {
+            write_key(&mut c.texts, &mut c.samples, &t, &k, r.left, r.top, 0.0)?;
+        }
+    }
+    Ok(())
+}
+
+/// The part of a plot in which a legend stands.
+fn inner(t: &Theme, r: Rect) -> Rect {
+    let d = match t.frame {
+        Frame::Open => 0.0,
+        Frame::Box => 0.7 * t.small,
+    };
+    Rect {
+        left: r.left + d + 0.4 * t.small,
+        bottom: r.bottom + d,
+        right: r.right - d,
+        top: r.top - d,
+    }
+}
+
+/// The place in a corner, unless the legend is larger than the plot.
+fn cornered(area: Rect, w: f64, h: f64, place: Place) -> Option<Rect> {
+    if !(w <= area.right - area.left) || !(h <= area.top - area.bottom) {
+        return None;
+    }
+    Some(corner(area, w, h, place))
+}
+
+fn corner(area: Rect, w: f64, h: f64, place: Place) -> Rect {
+    let left = match place {
+        Place::TopLeft => area.left,
+        Place::BottomLeft => area.left,
+        _ => area.right - w,
+    };
+    let bottom = match place {
+        Place::BottomRight => area.bottom,
+        Place::BottomLeft => area.bottom,
+        _ => area.top - h,
+    };
+    Rect { left: left, bottom: bottom, right: left + w, top: bottom + h }
+}
+
+/// Where a legend goes that has no room in its plot: above in at most two rows, or beside.
+fn outside(t: &Theme, k: &Key, wide: f64) -> Seat {
+    let size = extent(&t, &k);
+    if length(&t, &k) > 2.0 * wide && size.x < 0.4 * wide { Seat::Beside } else { Seat::Above }
+}
+
+/// Draw all axes, legends and texts.
+fn finish(s: &mut Scene, f: &Figure, cells: &[Cell], heading: &[Written], need: &[Need]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let t = f.theme;
+    for i in 0..cells.len() {
+        if i < need.len() {
+            if lined(&f, cells[i].panel) {
+                finish_lines(&mut s, &f, &cells[i], &need[i]);
+            }
+            finish_cell(&mut s, &f, &cells[i], &need[i])?;
+        }
+    }
+    write_all(&mut s, &heading, &t);
+    match s.fault() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn lined(f: &Figure, panel: usize) -> bool {
+    panel < f.panels.len() && f.panels[panel].lines
+}
+
+/// The frame and the axes of a panel.
+fn finish_lines(s: &mut Scene, f: &Figure, c: &Cell, need: &Need)
+    uses alloc
+{
+    let t = f.theme;
+    let boxed = match t.frame {
+        Frame::Open => need.x_tight && need.y_tight,
+        Frame::Box => true,
+    };
+    if boxed {
+        let mut path = Path::new();
+        path.rect(c.plot);
+        s.draw(&path, stroke(t.ink, t.axis));
+    }
+    // Names below or beside bars of both signs need no axis of their own.
+    let crossed = zero_line(&mut s, &t, &c, &need);
+    if !crossed || !c.x.named {
+        draw_side(&mut s, &t, &c.x, c.plot, false);
+    }
+    draw_side(&mut s, &t, &c.y, c.plot, false);
+}
+
+fn finish_cell(s: &mut Scene, f: &Figure, c: &Cell, need: &Need) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    if let Some(r) = c.bar {
+        draw_bar(&mut s, &f.marks, &need, r)?;
+        if c.scale.len() > 0 {
+            draw_side(&mut s, &t, &c.scale[0], r, true);
+        }
+    }
+    draw_samples(&mut s, &f, &c, &need)?;
+    write_all(&mut s, &c.texts, &t);
+    Ok(())
+}
+
+/// Draw a line where bars of both signs stand, if there are any.
+fn zero_line(s: &mut Scene, t: &Theme, c: &Cell, need: &Need) -> bool
+    uses alloc
+{
+    if !need.y_tight || need.x_tight && need.lanes == 0 {
+        return false;
+    }
+    let p = place(&c.y.map, 0.0);
+    if !(p > 0.0 && p < 1.0) {
+        return false;
+    }
+    let r = c.plot;
+    let mut path = Path::new();
+    if c.x.upright {
+        let x = r.left + p * (r.right - r.left);
+        path.move_to(x, r.bottom);
+        path.line_to(x, r.top);
+    } else {
+        let y = r.bottom + p * (r.top - r.bottom);
+        path.move_to(r.left, y);
+        path.line_to(r.right, y);
+    }
+    s.draw(&path, stroke(t.ink, t.axis));
+    true
+}
+
+/// Fill a colour bar.
+fn draw_bar(s: &mut Scene, marks: &[Mark], need: &Need, r: Rect) -> Result<(), Error>
+    uses alloc
+{
+    if need.valued < marks.len() {
+        return fill_bar(&mut s, &marks[need.valued], need.values.low, need.values.high, r);
+    }
+    Ok(())
+}
+
+fn write_all(s: &mut Scene, texts: &[Written], t: &Theme)
+    uses alloc
+{
+    for i in 0..texts.len() {
+        let k = texts[i].spot;
+        s.label(&texts[i].label, k.at, k.anchor, k.baseline, k.turn, t.ink);
+    }
+}

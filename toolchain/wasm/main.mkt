@@ -1,0 +1,369 @@
+// Run package generators.
+//   makoto-wasm generate ROOT [--check | --inputs-digest]
+//   makoto-wasm check TOOL.wasm
+//   makoto-wasm run TOOL.wasm ROOT OUTPUT_ROOT OUTPUT,... [INPUT,...]
+// `generate` does what `kamotsu generate` does for a package without a
+// source lock. `check` only decodes and validates. `run` needs no manifest
+// or pins, prints the fuel that was used, and publishes the outputs in
+// OUTPUT_ROOT/src.
+use std::file_args::path_argument;
+use std::bytes::equal;
+use cert_value::Doc;
+use wasm_exec::Files;
+use wasm_generator::Recipe;
+use wasm_generator::text;
+use wasm_vec::put_bytes;
+
+fn refuse(problem: &[u8]) -> u8 uses alloc,io {
+    let mut out = text(b"error: ");
+    put_bytes(&mut out,&problem);
+    put_bytes(&mut out,b"\n");
+    eprint_bytes(&out);
+    1
+}
+
+fn put_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let ok = std::bytes::append_decimal(&mut out,n);
+    assert ok;
+}
+
+fn say(before: &[u8], count: usize, after: &[u8]) uses alloc,io {
+    let mut out = text(&before);
+    put_number(&mut out,count as u64);
+    put_bytes(&mut out,&after);
+    print_bytes(&out);
+}
+
+fn field(d: &Doc, table: usize, key: &[u8]) -> Vec<u8> uses alloc {
+    let n = cert_value::find(&d,table,&key);
+    cert_value::text(&d,n)
+}
+
+fn fields(d: &Doc, table: usize, key: &[u8]) -> Files uses alloc {
+    let mut out = wasm_exec::no_files();
+    let n = cert_value::find(&d,table,&key);
+    let list = cert_value::children(&d,n);
+    for i in 0usize..list.len() {
+        let path = cert_value::text(&d,list[i]);
+        wasm_exec::add_file(&mut out,&path,b"");
+    }
+    out
+}
+
+fn generate(path: &[u8], digest: bool, check: bool) -> u8 uses alloc,env,fs,io {
+    // The package itself can be named by a link. Nothing in it can be one.
+    let root = match host::canonical(&path) {
+        Ok(p) => p,
+        Err(e) => { let why = host::message(e); return refuse(&why); },
+    };
+    // Everything below works in this open directory.
+    let held = wasm_files::lock(&root,!digest && !check);
+    if held < 0 {
+        let mut out = text(b"cannot lock package directory: ");
+        let why = host::message(held);
+        put_bytes(&mut out,&why);
+        return refuse(&out);
+    }
+    // A package with a source lock takes its generator from the package
+    // graph, which is not part of this program.
+    let lock = wasm_files::read_in(held,b"Kamotsu.sources.lock");
+    if lock.problem.len() == 0 { return refuse(b"the package has a source lock"); }
+    let absent = host::message(-2);
+    if !equal(&lock.problem,&absent) {
+        let mut out = text(b"cannot read Kamotsu.sources.lock: ");
+        put_bytes(&mut out,&lock.problem);
+        return refuse(&out);
+    }
+    let source = wasm_files::read_in(held,b"Kamotsu.toml");
+    if source.problem.len() > 0 {
+        let mut out = text(b"cannot read Kamotsu.toml: ");
+        put_bytes(&mut out,&source.problem);
+        return refuse(&out);
+    }
+    let mut files = diag::sources();
+    let file = diag::add_source(&mut files,b"Kamotsu.toml",&source.data);
+    let mut list = diag::diagnostics();
+    let mut d = cert_value::new();
+    let model = cert_manifest::read(&source.data,file,&mut list,&mut d);
+    let mut good = model != cert_value::NONE;
+    if good { good = cert_manifest::check_toolchain(&d,model,file,b"0.1.0",&mut list); }
+    if !good {
+        let mut out: Vec<u8> = vec_new();
+        diag::render_all(&mut out,&list,&files);
+        eprint_bytes(&out);
+        return 1;
+    }
+    let table = cert_value::find(&d,model,b"generator");
+    if table == cert_value::NONE || cert_value::kind(&d,table) != cert_value::TABLE {
+        return refuse(b"package has no [generator] declaration");
+    }
+    let tool = field(&d,table,b"tool");
+    let tool_sha256 = field(&d,table,b"tool_sha256");
+    let wanted = fields(&d,table,b"inputs");
+    let inputs_sha256 = field(&d,table,b"inputs_sha256");
+    let outputs = fields(&d,table,b"outputs");
+    let r = Recipe { tool: tool, tool_sha256: tool_sha256, inputs: wanted, inputs_sha256: inputs_sha256, outputs: outputs };
+    if digest {
+        let mut inputs = wasm_exec::no_files();
+        let missing = wasm_files::collect_inputs_in(held,&r,&mut inputs);
+        if missing.len() > 0 { return refuse(&missing); }
+        let mut out = wasm_generator::inputs_digest(&inputs);
+        put_bytes(&mut out,b"\n");
+        print_bytes(&out);
+        return 0;
+    }
+    let mut made = wasm_exec::no_files();
+    let problem = wasm_files::generate_in(held,&r,&mut made);
+    if problem.len() > 0 { return refuse(&problem); }
+    let count = wasm_exec::file_count(&made);
+    if check {
+        let differs = wasm_files::check_in(held,&made);
+        if differs.len() > 0 { return refuse(&differs); }
+        say(b"checked ",count,b" generated sources\n");
+        return 0;
+    }
+    let done = wasm_files::publish_in(held,&made);
+    published(&done,&made)
+}
+
+fn published(done: &wasm_files::Published, made: &Files) -> u8 uses alloc,io {
+    if done.problem.len() > 0 {
+        let mut out = text(b"cannot publish generated sources: ");
+        put_bytes(&mut out,&done.problem);
+        return refuse(&out);
+    }
+    let count = wasm_exec::file_count(&made);
+    say(b"reproduced ",count,b" generated sources, ");
+    say(b"updated ",done.changed,b"\n");
+    0
+}
+
+fn check(tool: &[u8]) -> u8 uses alloc,io {
+    if tool.len() > wasm_run::MAX_TOOL { return refuse(b"generator exceeds the Wasm module size limit"); }
+    let mut m = wasm_module::empty();
+    let mut b = wasm_body::empty();
+    match wasm_load::load(&tool,&mut m,&mut b) {
+        Ok(_) => { print_bytes(b"valid\n"); return 0; },
+        Err(e) => {
+            let mut out: Vec<u8> = vec_new();
+            wasm_fault::put(&mut out,e);
+            return refuse(&out);
+        },
+    }
+}
+
+fn split(words: &[u8]) -> Files uses alloc {
+    let mut out = wasm_exec::no_files();
+    let mut start = 0usize;
+    for i in 0usize..words.len()+1 {
+        if i < words.len() && words[i] != 44 { continue; }
+        if i > start { wasm_exec::add_file(&mut out,&words[start..i],b""); }
+        start = i+1;
+    }
+    out
+}
+
+fn execute(tool: &[u8], root: &[u8], to: &[u8], outputs: &Files, wanted: &Files) -> u8 uses alloc,env,fs,io {
+    let mut inputs = wasm_exec::no_files();
+    if wasm_exec::file_count(&wanted) > 0 {
+        let from = wasm_files::open(&root);
+        if from < 0 { let why = host::message(from); return refuse(&why); }
+        for i in 0usize..wasm_exec::file_count(&wanted) {
+            let path = wasm_run::name(&wanted,i);
+            let c = wasm_files::read_in(from,&path);
+            if c.problem.len() > 0 { return refuse(&c.problem); }
+            wasm_exec::add_file(&mut inputs,&path,&c.data);
+        }
+        let _shut = os_close(from);
+    }
+    let mut made = wasm_exec::no_files();
+    let mut x = wasm_exec::machine(wasm_exec::MAX_FUEL);
+    let problem = wasm_run::run(&tool,&inputs,&outputs,&mut x,&mut made);
+    let used = (wasm_exec::MAX_FUEL-x.fuel) as usize;
+    say(b"fuel ",used,b"\n");
+    if problem.len() > 0 { return refuse(&problem); }
+    let done = wasm_files::publish(&to,&made);
+    published(&done,&made)
+}
+
+fn start() -> Option<u8> uses alloc,env,fs,io {
+    let command = path_argument(1)?;
+    let path = path_argument(2)?;
+    let mut byte = [0u8;1];
+    if equal(&command,b"generate") {
+        if os_arg(3,&mut byte) == -2 { return Some(generate(&path,false,false)); }
+        if os_arg(4,&mut byte) != -2 { return None; }
+        let mode = path_argument(3)?;
+        if equal(&mode,b"--check") { return Some(generate(&path,false,true)); }
+        if equal(&mode,b"--inputs-digest") { return Some(generate(&path,true,false)); }
+        return None;
+    }
+    if !equal(&command,b"check") && !equal(&command,b"run") { return None; }
+    let tool = match std::file_snapshot::read(&path,33554432) {
+        Ok(bytes) => bytes,
+        Err(e) => { let why = host::message(e); return Some(refuse(&why)); },
+    };
+    if equal(&command,b"check") {
+        if os_arg(3,&mut byte) != -2 { return None; }
+        return Some(check(&tool));
+    }
+    let root = path_argument(3)?;
+    let to = path_argument(4)?;
+    let made = path_argument(5)?;
+    let outputs = split(&made);
+    if os_arg(6,&mut byte) == -2 {
+        let none = wasm_exec::no_files();
+        return Some(execute(&tool,&root,&to,&outputs,&none));
+    }
+    let list = path_argument(6)?;
+    let wanted = split(&list);
+    Some(execute(&tool,&root,&to,&outputs,&wanted))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match start() {
+        Some(status) => status,
+        None => {
+            eprint_bytes(b"usage: makoto-wasm generate ROOT [--check|--inputs-digest] | check TOOL.wasm | run TOOL.wasm ROOT OUTPUT_ROOT OUTPUT,... [INPUT,...]\n");
+            2
+        },
+    }
+}
+
+// The current directory is a new one of check.sh.
+fn undone() -> Option<()> uses alloc,env,fs {
+    let mut made = wasm_exec::no_files();
+    wasm_exec::add_file(&mut made,b"src/a.mkt",b"new a");
+    wasm_exec::add_file(&mut made,b"src/b.mkt",b"new b");
+    wasm_exec::add_file(&mut made,b"src/c.mkt",b"new c");
+    let mut rows: Vec<usize> = vec_new();
+    let mut modes: Vec<u64> = vec_new();
+    for i in 0usize..3 { wasm_vec::put(&mut rows,i); }
+    wasm_vec::put64(&mut modes,0o644);
+    wasm_vec::put64(&mut modes,wasm_files::NEW);
+    wasm_vec::put64(&mut modes,0o644);
+    // The third file was staged and then lost.
+    if host::create_directories(b"undo/src/stage") != 0 { return None; }
+    if host::write_new(b"undo/src/a.mkt",b"old a",0o644) != 0 { return None; }
+    if host::write_new(b"undo/src/c.mkt",b"old c",0o644) != 0 { return None; }
+    if host::write_new(b"undo/src/stage/new-0",b"new a",0o644) != 0 { return None; }
+    if host::write_new(b"undo/src/stage/new-1",b"new b",0o644) != 0 { return None; }
+    if host::write_new(b"undo/src/stage/old-0",b"old a",0o644) != 0 { return None; }
+    if host::write_new(b"undo/src/stage/old-2",b"old c",0o644) != 0 { return None; }
+    let done = wasm_files::replace(b"undo/src",b"undo/src/stage",&made,&rows,&modes);
+    let why = host::message(-2);
+    if done.changed != 0 || !equal(&done.problem,&why) { return None; }
+    let a = wasm_files::read_at(b"undo",b"src/a.mkt");
+    let c = wasm_files::read_at(b"undo",b"src/c.mkt");
+    if !equal(&a.data,b"old a") || !equal(&c.data,b"old c") { return None; }
+    if host::present(b"undo/src/b.mkt") || host::present(b"undo/src/stage") { return None; }
+    // Without its backup a file cannot be put back, and the stage stays.
+    if host::create_directories(b"undo/src/stage") != 0 { return None; }
+    if host::write_new(b"undo/src/stage/new-0",b"new a",0o644) != 0 { return None; }
+    let lost = wasm_files::replace(b"undo/src",b"undo/src/stage",&made,&rows,&modes);
+    if lost.changed != 0 || lost.problem.len() < why.len()+40 || !host::present(b"undo/src/stage") { return None; }
+    Some(())
+}
+
+#[test]
+fn a_failed_rename_is_undone() uses alloc,env,fs {
+    match undone() { Some(_) => {}, None => { assert false; }, }
+}
+
+fn alone() -> Option<()> uses alloc,env,fs {
+    if host::create_directories(b"locked") != 0 { return None; }
+    let reader = wasm_files::lock(b"locked",false);
+    let other = wasm_files::lock(b"locked",false);
+    if reader < 0 || other < 0 || host_calls::sys_lock(b"locked",false) >= 0 { return None; }
+    if os_close(reader) != 0 || os_close(other) != 0 { return None; }
+    let writer = wasm_files::lock(b"locked",true);
+    if writer < 0 || host_calls::sys_share(b"locked",false) >= 0 { return None; }
+    if os_close(writer) != 0 || wasm_files::lock(b"locked/nothing",true) != -2 { return None; }
+    Some(())
+}
+
+#[test]
+fn a_writer_has_the_package_alone() uses alloc,env,fs {
+    match alone() { Some(_) => {}, None => { assert false; }, }
+}
+
+fn write(path: &[u8], data: &[u8]) -> bool uses fs { host::write_new(&path,&data,0o644) == 0 }
+
+fn move_to(from: &[u8], to: &[u8]) -> bool uses fs { host_calls::sys_rename(&from,&to,true) == 0 }
+
+fn one(data: &[u8]) -> Files uses alloc {
+    let mut made = wasm_exec::no_files();
+    wasm_exec::add_file(&mut made,b"src/out.mkt",&data);
+    made
+}
+
+fn holds(root: i64, made: &Files) -> bool uses alloc,env,fs {
+    let problem = wasm_files::check_in(root,&made);
+    problem.len() == 0
+}
+
+// check.sh looks at the files that these two tests leave.
+fn package_moved() -> Option<()> uses alloc,env,fs {
+    if host::create_directories(b"opened/src") != 0 || host::create_directories(b"decoy/src") != 0 { return None; }
+    if !write(b"opened/input.txt",b"right") || !write(b"decoy/input.txt",b"wrong") { return None; }
+    if !write(b"opened/src/out.mkt",b"old") || !write(b"decoy/src/out.mkt",b"decoy") { return None; }
+    let root = wasm_files::lock(b"opened",true);
+    if root < 0 { return None; }
+    // A link takes the place of the package.
+    if !move_to(b"opened",b"moved") || host_calls::sys_symlink(b"decoy",b"opened") != 0 { return None; }
+    let input = wasm_files::read_in(root,b"input.txt");
+    if !equal(&input.data,b"right") { return None; }
+    let first = one(b"first");
+    let a = wasm_files::publish_in(root,&first);
+    if a.changed != 1 || a.problem.len() != 0 || !holds(root,&first) { return None; }
+    let b = wasm_files::publish(b"opened",&first);
+    let c = wasm_files::read_at(b"opened",b"input.txt");
+    if b.problem.len() == 0 || c.problem.len() == 0 || wasm_files::lock(b"opened",false) >= 0 { return None; }
+    // Then another directory does.
+    if os_unlink(b"opened",6) != 0 || !move_to(b"decoy",b"opened") { return None; }
+    let second = one(b"second");
+    let d = wasm_files::publish_in(root,&second);
+    if d.changed != 1 || d.problem.len() != 0 || !holds(root,&second) { return None; }
+    let other = wasm_files::check(b"opened",&second);
+    if other.len() == 0 { return None; }
+    if os_close(root) != 0 { return None; }
+    Some(())
+}
+
+#[test]
+fn a_package_stays_the_one_that_was_opened() uses alloc,env,fs {
+    match package_moved() { Some(_) => {}, None => { assert false; }, }
+}
+
+// The directories change after the files were staged and before they get
+// their names.
+fn source_moved() -> Option<()> uses alloc,env,fs {
+    if host::create_directories(b"half/src/stage") != 0 || host::create_directories(b"aside/stage") != 0 { return None; }
+    if !write(b"half/src/out.mkt",b"old") || !write(b"half/src/stage/new-0",b"new") { return None; }
+    if !write(b"aside/out.mkt",b"aside") || !write(b"aside/stage/new-0",b"wrong") { return None; }
+    let root = wasm_files::open(b"half");
+    let src = host_calls::sys_folder(root,b"src",false);
+    let stage = host_calls::sys_folder(src,b"stage",false);
+    if root < 0 || src < 0 || stage < 0 { return None; }
+    if host_calls::sys_link_in(src,b"out.mkt",stage,b"old-0") != 0 { return None; }
+    if !move_to(b"half/src/stage",b"half/src/staged") || host_calls::sys_symlink(b"../../aside/stage",b"half/src/stage") != 0 { return None; }
+    if !move_to(b"half/src",b"half/was") || host_calls::sys_symlink(b"../aside",b"half/src") != 0 { return None; }
+    let made = one(b"new");
+    let mut rows: Vec<usize> = vec_new();
+    let mut modes: Vec<u64> = vec_new();
+    wasm_vec::put(&mut rows,0);
+    wasm_vec::put64(&mut modes,0o644);
+    let done = wasm_files::replace_in(src,stage,b"stage",&made,&rows,&modes);
+    if done.changed != 1 || done.problem.len() != 0 { return None; }
+    // From now on src is a link in the package.
+    let later = wasm_files::publish_in(root,&made);
+    let seen = wasm_files::read_in(root,b"src/out.mkt");
+    if later.problem.len() == 0 || seen.problem.len() == 0 { return None; }
+    if os_close(stage) != 0 || os_close(src) != 0 || os_close(root) != 0 { return None; }
+    Some(())
+}
+
+#[test]
+fn a_source_directory_stays_the_one_that_was_opened() uses alloc,env,fs {
+    match source_moved() { Some(_) => {}, None => { assert false; }, }
+}

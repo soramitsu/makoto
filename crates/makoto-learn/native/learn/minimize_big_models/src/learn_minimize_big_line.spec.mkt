@@ -1,0 +1,214 @@
+use learn_minimize_big_curve::{Curve, Local};
+use learn_minimize_big_knots::{Aim, Knot};
+use learn_minimize_big_shared::Halt;
+
+/// Search along one integer line. Two models compete to predict the next measurement: a
+/// polynomial through nearby knots, and straight pieces that meet at a kink. The recent accuracy
+/// of each decides which one to follow.
+pub struct Line {
+    /// Ascending positions with their values.
+    pub knots: Vec<Knot>,
+    /// Low points reached from separate starts.
+    pub wells: Vec<Knot>,
+    /// Whether `curve` holds the fit to the present knots. Methods that read the curve compute it
+    /// on first use. Rust keeps it in a `OnceCell`, so those methods take `&mut self` here.
+    pub fitted: bool,
+    pub curve: Option<Curve>,
+    /// Relative errors in bits for the curve and the kink models.
+    pub curve_score: Option<i64>,
+    pub kink_score: Option<i64>,
+    pub curve_forecast: Option<BigInt>,
+    pub kink_forecast: Option<BigInt>,
+    pub mirrored: bool,
+    pub probing: bool,
+    pub coarse: bool,
+    /// Consecutive poor predictions of the kink model.
+    pub misses: u32,
+    pub runs: u32,
+    pub flat: u32,
+    pub grain: BigInt,
+    pub level: BigInt,
+    pub stale: u32,
+    pub width: BigInt,
+}
+
+/// A line with these knots, first step and level, for examples.
+pub spec fn drawn(knots: Vec<Knot>, grain: BigInt, level: BigInt) -> Line {
+    Line {
+        knots: knots,
+        wells: [],
+        fitted: false,
+        curve: None,
+        curve_score: None,
+        kink_score: None,
+        curve_forecast: None,
+        kink_forecast: None,
+        mirrored: false,
+        probing: false,
+        coarse: false,
+        misses: 0,
+        runs: 0,
+        flat: 0,
+        grain: grain,
+        level: level,
+        stale: 0,
+        width: 0,
+    }
+}
+
+/// `drawn` without knots, after a look for a curve and with this forecast.
+pub spec fn looked(fitted: bool, forecast: Option<BigInt>) -> Line {
+    Line {
+        knots: [],
+        wells: [],
+        fitted: fitted,
+        curve: None,
+        curve_score: None,
+        kink_score: None,
+        curve_forecast: forecast,
+        kink_forecast: None,
+        mirrored: false,
+        probing: false,
+        coarse: false,
+        misses: 0,
+        runs: 0,
+        flat: 0,
+        grain: 1,
+        level: 0,
+        stale: 0,
+        width: 0,
+    }
+}
+
+impl Line {
+    /// A line through knots at distinct positions in any order.
+    pub fn new(knots: Vec<Knot>) -> Result<Line, Halt>
+        uses alloc
+        ensures match result {
+            Ok(l) => l.knots.len() == knots.len(),
+            Err(_) => true,
+        };
+
+    /// Take first steps of this size instead of one.
+    pub fn start(&mut self, grain: BigInt)
+        ensures self.grain == grain;
+
+    /// Extrapolate slopes toward this value instead of zero.
+    pub fn toward(&mut self, level: BigInt)
+        ensures self.level == level;
+
+    /// Measure positions from `t` and add `rise` to every value.
+    pub fn shift(&mut self, t: BigInt, rise: BigInt, level: BigInt)
+        ensures self.level == level && self.knots.len() == old(self).knots.len();
+
+    /// Use a prediction confirmed by a joint move as if it were measured. Rust calls this
+    /// `assume`.
+    pub fn assume_at(&mut self, t: BigInt, y: BigInt) -> Result<(), Halt>
+        uses alloc
+        ensures is_ok(result) ==> self.knots.len() >= old(self).knots.len();
+
+    /// The best knot is at an end that the models expect to keep falling.
+    pub fn falling(&mut self) -> bool
+        ensures old(self).knots.len() <= 1 ==> !result;
+
+    /// The value measured or confirmed at `t`.
+    pub fn at(&self, t: BigInt) -> Option<BigInt>
+        ensures self.knots.len() == 0 ==> result == None;
+
+    /// The lowest knot. Among adjacent ties choose the middle one. Without knots, zero at zero.
+    pub fn lowest(&self) -> Knot
+        ensures self.knots.len() == 0 ==> result.t == 0;
+
+    pub fn is_flat(&self) -> bool
+        ensures self.knots.len() <= 1 ==> result;
+
+    /// Add a measurement and score the forecasts. A second one at the same position is ignored.
+    pub fn record(&mut self, t: BigInt, y: BigInt) -> Result<(), Halt>
+        uses alloc
+        ensures is_ok(result) ==> self.knots.len() >= old(self).knots.len();
+
+    /// Where the preferred model puts the minimum, without spending a call.
+    pub fn aim(&mut self) -> Option<Aim>
+        ensures old(self).knots.len() < 3 ==> result == None;
+
+    /// The minimum of the other model, if it has one.
+    pub fn alternative(&mut self) -> Option<Aim>
+        ensures old(self).knots.len() < 3 ==> result == None;
+
+    /// The model placed its minimum at a point whose value it predicted.
+    pub fn confirmed(&mut self) -> bool
+        ensures old(self).knots.len() < 3 ==> !result;
+
+    /// A polynomial explains the line so far.
+    pub fn smooth(&mut self) -> bool
+        ensures old(self).knots.len() <= 1 ==> result;
+
+    /// Slope and curvature of the polynomial at `t` with their denominator.
+    pub fn local(&mut self, t: BigInt) -> Option<Local>
+        ensures old(self).knots.len() < 3 ==> result == None;
+
+    /// The next point in `[min, max]`, or nothing once a model or the neighboring measurements
+    /// indicate a minimum on this line. The line needs a knot.
+    pub fn next(&mut self, min: BigInt, max: BigInt) -> Option<BigInt>
+        ensures min >= max ==> result == None;
+
+    /// Let the models predict the value at `t` before it is measured.
+    pub fn expect(&mut self, t: BigInt)
+        ensures old(self).knots.len() < 3 ==> self.curve_forecast == None;
+}
+
+example Line::new([Knot { t: 4, y: 5 }]) == Ok(drawn([Knot { t: 4, y: 5 }], 1, 0));
+example Line::new([Knot { t: 4, y: 5 }]) != Ok(drawn([], 1, 0));
+example Line::start(drawn([], 1, 0) => drawn([], 9, 0), 9);
+example Line::start(drawn([], 1, 0) => drawn([], 8, 0), 9) forbids ();
+example Line::toward(drawn([], 1, 0) => drawn([], 1, 9), 9);
+example Line::toward(drawn([], 1, 0) => drawn([], 1, 8), 9) forbids ();
+example Line::shift(
+    drawn([Knot { t: 4, y: 5 }], 1, 0) => drawn([Knot { t: 1, y: 7 }], 1, 9),
+    3,
+    2,
+    9,
+);
+example Line::shift(drawn([Knot { t: 4, y: 5 }], 1, 0) => drawn([], 1, 9), 3, 2, 9) forbids ();
+example Line::assume_at(
+    drawn([Knot { t: 4, y: 5 }], 1, 0) => drawn([Knot { t: 4, y: 5 }], 1, 0),
+    4,
+    5,
+) == Ok(());
+example Line::assume_at(drawn([Knot { t: 4, y: 5 }], 1, 0) => drawn([], 1, 0), 4, 5) != Ok(());
+example Line::falling(drawn([], 1, 0) => drawn([], 1, 0)) == false;
+example Line::falling(drawn([], 1, 0) => drawn([], 1, 0)) != true;
+example Line::at(drawn([Knot { t: 4, y: 5 }], 1, 0), 4) == Some(5);
+example Line::at(drawn([], 1, 0), 4) != Some(5);
+example Line::lowest(drawn([Knot { t: 4, y: 5 }], 1, 0)) == Knot { t: 4, y: 5 };
+example Line::lowest(drawn([], 1, 0)) != Knot { t: 4, y: 5 };
+example Line::is_flat(drawn([], 1, 0)) == true;
+example Line::is_flat(drawn([], 1, 0)) != false;
+example Line::record(
+    drawn([Knot { t: 4, y: 5 }], 1, 0) => drawn([Knot { t: 4, y: 5 }], 1, 0),
+    4,
+    5,
+) == Ok(());
+example Line::record(drawn([Knot { t: 4, y: 5 }], 1, 0) => drawn([], 1, 0), 4, 5) != Ok(());
+example Line::aim(drawn([], 1, 0) => drawn([], 1, 0)) == None;
+example Line::aim(drawn([], 1, 0) => drawn([], 1, 0)) != Some(Aim { t: 0, y: 0, settled: true });
+example Line::alternative(drawn([], 1, 0) => drawn([], 1, 0)) == None;
+example Line::alternative(drawn([], 1, 0) => drawn([], 1, 0)) != Some(Aim {
+    t: 0,
+    y: 0,
+    settled: true,
+});
+example Line::confirmed(drawn([], 1, 0) => drawn([], 1, 0)) == false;
+example Line::confirmed(drawn([], 1, 0) => drawn([], 1, 0)) != true;
+example Line::smooth(drawn([], 1, 0) => drawn([], 1, 0)) == true;
+example Line::smooth(drawn([], 1, 0) => drawn([], 1, 0)) != false;
+example Line::local(looked(false, None) => looked(true, None), 4) == None;
+example Line::local(looked(false, None) => looked(true, None), 4) != Some(Local {
+    slope: 0,
+    bend: 0,
+    den: 1,
+});
+example Line::next(drawn([], 1, 0) => drawn([], 1, 0), 3, 3) == None;
+example Line::next(drawn([], 1, 0) => drawn([], 1, 0), 3, 3) != Some(3);
+example Line::expect(looked(false, None) => looked(false, None), 3);
+example Line::expect(looked(false, None) => looked(false, Some(3)), 3) forbids ();

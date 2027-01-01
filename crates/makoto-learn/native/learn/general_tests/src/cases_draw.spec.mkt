@@ -1,0 +1,83 @@
+use learn_failure::Failure;
+use learn_model::Model;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// The upper 31 bits of a linear congruential generator, as in `differential/src/main.rs`.
+pub fn next(state: &mut u64) -> u64
+    ensures result < 2147483648;
+
+example next(5 => 14816632086413376816) == 1724882992;
+example next(5 => 14816632086413376816) != 2147483648;
+
+pub fn below(state: &mut u64, n: u64) -> u64
+    requires n > 0
+    ensures result < n;
+
+example below(5 => 14816632086413376816, 10) == 2;
+example below(5 => 14816632086413376816, 10) != 10;
+
+pub fn signed(state: &mut u64, span: i64) -> i64
+    requires 0 <= span && span <= 1073741824
+    ensures -span <= result && result <= span;
+
+example signed(5 => 14816632086413376816, 4) == 3;
+example signed(5 => 14816632086413376816, 4) != 5;
+
+/// A coefficient of one of four sizes, from a digit to the ends of the type.
+pub fn number(state: &mut u64, size: u64) -> i64
+    ensures size == 0 ==> -9 <= result && result <= 9;
+
+example number(5 => 14816632086413376816, 0) == -2;
+example number(5 => 14816632086413376816, 0) != 10;
+
+/// Mostly digits, sometimes one of the other sizes.
+pub fn size(state: &mut u64) -> u64
+    ensures result <= 4;
+
+example size(5 => 14816632086413376816) == 1;
+example size(5 => 14816632086413376816) != 5;
+
+/// Text on one line. A long one is replaced by its length and its FNV-1a hash.
+pub fn text(out: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example text(
+    Buffer { data: [], full: false } => Buffer { data: [32, 91, 65, 93], full: false },
+    [65],
+);
+example text(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [65],
+) forbids ();
+
+pub fn model_text(out: &mut Buffer, m: &Model)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example model_text(
+    Buffer { data: [], full: false } => Buffer {
+        data: [32, 99, 111, 110, 115, 116, 97, 110, 116, 32, 51],
+        full: false,
+    },
+    Model::Constant(3),
+);
+example model_text(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Model::Constant(3),
+) forbids ();
+
+/// The failure of a case that the harness could not build.
+pub fn broken() -> Failure
+    ensures result.kind == Error::Shape;
+
+example broken() == Failure { kind: Error::Shape, text: [] };
+example broken() != Failure { kind: Error::Memory, text: [] };
+
+/// Whether `part` occurs in `source`. False for an empty source.
+pub fn contains(source: &[u8], part: &[u8]) -> bool
+    ensures source.len() == 0 ==> !result;
+
+example contains("abc", "bc") == true;
+example contains("", "bc") != true;

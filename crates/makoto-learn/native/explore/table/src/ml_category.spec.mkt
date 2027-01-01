@@ -1,0 +1,96 @@
+use ml_error::Error;
+use ml_text::Span;
+use ml_texts::{Texts, readable};
+use ml_vec::within;
+
+/// Texts from a dictionary. Row `i` holds the label `codes[i]`. The order of the labels is the
+/// order of the category, for sorting and for axes.
+pub struct Category {
+    pub codes: Vec<u32>,
+    pub labels: Texts,
+}
+
+/// A row that is not missing has a code below `labels`.
+pub spec fn named(code: u32, present: bool, labels: int) -> bool {
+    present ==> code < labels
+}
+
+/// Every code of a row that is not missing is below `labels`.
+pub spec fn coded(codes: Seq<u32>, valid: Seq<bool>, labels: int) -> bool
+    requires codes.len() == valid.len()
+{
+    forall |i in 0..codes.len()| named(codes[i], valid[i], labels)
+}
+
+/// The invariant of a category whose rows have the mask `valid`.
+pub spec fn consistent(k: Category, valid: Seq<bool>) -> bool {
+    k.codes.len() == valid.len()
+        && readable(k.labels)
+        && coded(k.codes@, valid, k.labels.spans.len())
+}
+
+/// Whether `k` is `consistent` with `valid`, found by reading every code and span.
+pub fn checked(k: &Category, valid: &[bool]) -> bool
+    ensures result ==> consistent(k, valid@);
+
+example checked(Category { codes: [], labels: Texts { bytes: [], spans: [] } }, []) == true;
+example checked(Category { codes: [1], labels: Texts { bytes: [], spans: [] } }, [true]) != true;
+
+/// The positions of the texts in byte order. Equal texts keep their order.
+pub fn sorted(t: &Texts) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == t.spans.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, t.spans.len()),
+        Err(_) => true,
+    };
+
+example sorted(
+    Texts { bytes: [66, 65], spans: [Span { start: 0, end: 1 }, Span { start: 1, end: 2 }] },
+) == Ok([1, 0]);
+example sorted(
+    Texts { bytes: [66, 65], spans: [Span { start: 0, end: 1 }, Span { start: 1, end: 2 }] },
+) != Ok([1, 2]);
+
+/// The category of the texts for which `valid` is true. Its labels are the different texts in
+/// byte order. The codes of the other rows are 0. `Error::Shape` when the lengths differ and
+/// `Error::Limit` for more than 2^32 - 1 labels.
+///
+/// Texts are found by a hash. When too many of them collide, as they can in a file made to that
+/// end, the texts are sorted instead, with the same result. So the time is that of a sort at
+/// worst.
+pub fn encode(t: &Texts, valid: &[bool]) -> Result<Category, Error>
+    uses alloc
+    ensures match result {
+        Ok(k) => consistent(k, valid@),
+        Err(_) => true,
+    };
+
+example encode(Texts { bytes: [], spans: [] }, []) == Ok(
+    Category { codes: [], labels: Texts { bytes: [], spans: [] } },
+);
+example encode(Texts { bytes: [], spans: [] }, []) != Ok(
+    Category { codes: [1], labels: Texts { bytes: [], spans: [] } },
+);
+
+/// `encode`, unless there are more than `limit` different texts. The result is then `None`, found
+/// as soon as one label too many appears.
+pub fn encode_within(t: &Texts, valid: &[bool], limit: usize) -> Result<Option<Category>, Error>
+    uses alloc
+    ensures match result {
+        Ok(o) => match o {
+            Some(k) => consistent(k, valid@),
+            None => true,
+        },
+        Err(_) => true,
+    };
+
+example encode_within(Texts { bytes: [], spans: [] }, [], 1) == Ok(
+    Some(Category { codes: [], labels: Texts { bytes: [], spans: [] } }),
+);
+example encode_within(Texts { bytes: [], spans: [] }, [], 1) != Ok(
+    Some(Category { codes: [1], labels: Texts { bytes: [], spans: [] } }),
+);

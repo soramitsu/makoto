@@ -122,75 +122,93 @@ new timings include generation and allocation.
 
 ## Reproduce locally
 
-Use a trusted local checkout of the NiuePay reconciliation package, including
-its Rust self-check. The benchmark compiles those sources. The optional
-`--mutations` flag also runs its Python rejection tests. These inputs live
-outside the Makoto repository. The commands below run offline once Cargo's
-dependencies are available. They write locks, releases and test evidence in a
-temporary directory and leave the input package alone.
+The checks and timings run in a Makoto [driver](driver/main.mkt) linked to
+one emitted kernel. It holds the kernel against four separate programs:
+
+* the [column references](driver/reference.mkt), one per comparison
+  control, each with its own validation order and way of keeping totals
+* the [receipt rules](driver/port.mkt), which read whole receipts and
+  credit each total as they go
+* an [oracle](driver/oracle.mkt) of plain sums
+* the [bounded caller](driver/caller.mkt) described in [projection.md](projection.md)
+
+None of them imports the kernel's sources. A small [C host](driver/host.c)
+supplies the foreign call, the clocks and the allocation hooks.
+
+The archived results on these pages used Rust controls that ran the same
+algorithms. Those programs are retired. The archives keep their sources,
+executables and clocks, and the readers here still check them as data. A
+new run compares two programs compiled from Makoto, so its ratios cannot
+be set against the archived ones.
+
+Build the toolchain with `sh toolchain/bootstrap.sh --snapshot`. Then check
+and time one emitted kernel. `KERNEL` is the output of
+`makotoc emit-c --library --release`.
 
 ```sh
-cargo build --locked --offline --release -p kamotsu -p makotoc
+driver=crates/makoto-cgen/benchmarks/reconciliation/driver
+sh "$driver/test.sh" "$KERNEL"
+sh "$driver/study.sh" --boundaries "$KERNEL" boundary-checks
+sh "$driver/study.sh" --samples 120 "$KERNEL" new-study
+```
+
+`test.sh` runs every mode, compares each result with the archived digest
+and requires the altered oracle, the six altered callers and the malformed
+requests to fail. `study.sh` repeats the boundary checks before timing.
+It writes the trials, the expected totals, the host load and a digest of
+every input. `--references "delta valid-first"` selects the controls to
+time. `--against OTHER.c` adds a direct comparison with a second kernel
+in both link orders.
+
+To start from a reconciliation package, let [run.py](run.py) build the
+release first. The package lives outside this repository. The script
+works on a temporary copy and leaves the package alone.
+
+```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation/run.py
 pkg=../niue-payments/niue-makoto/money/reconciliation
-python3 "$bench" "$pkg"
-python3 "$bench" "$pkg" --services --mutations --samples 120 --trials-csv trials.csv --require-faster
+python3 "$bench" "$pkg" --tools "$TOOLS" --out new-run
+python3 "$bench" "$pkg" --tools "$TOOLS" --services --mutations --samples 120 \
+  --out services-run --require-faster
 ```
 
 The first invocation uses the fixture's own Makoto 0.1.0 and
 `makoto-linear/3` pins. The second changes only those two manifest pins to
 0.2.0 and `makoto-linear/4` on the copy. The fee algorithm uses the same
-source syntax in both. To compare another compiler, pass `--tools DIR` with
-its matching `kamotsu` and `makotoc` binaries. The pre-services compiler
-requires the first invocation. Use `--samples N` for any positive multiple of
-six. Add `--require-faster` to fail unless Makoto wins more than half the
-paired trials against Rust reading the identical columns and its unrounded
-paired median speedup exceeds 1.0. The receipt-struct comparison remains
-informational. With review-aware tools this disposable benchmark uses
-`--unreviewed` and provides no specification approval.
+source syntax in both. `--tools DIR` names the directory with matching
+`kamotsu` and `makotoc` programs. The pre-services compiler requires the
+first invocation. Use `--samples N` for any positive multiple of twelve.
+Add `--require-faster` to fail unless Makoto wins more than half the pairs
+and has a paired median speedup above 1.0 in every trial set. With
+review-aware tools this disposable benchmark uses `--unreviewed` and
+provides no specification approval.
 
-The driver copies both tools, builds a native-proof library release, runs a
+The script copies both tools, builds a native-proof library release, runs a
 fresh verifier and emits C in release mode. The library Ofuda certifies the
-source and reproduced Core at stage S0. The separately compiled C and Rust
-benchmark executable is outside that certificate. The driver prints input
-hashes and tool versions.
+source and reproduced Core at stage S0. The separately compiled C and the
+driver are outside that certificate.
 
-Clang uses C11, `-O3 -fwrapv -fno-strict-aliasing -fno-builtin`. Rust uses
-`-C opt-level=3 -C codegen-units=1 -C lto=fat` and permits inlining the Rust
-port. Each arm starts with zero totals and processes the same seeded retail
-ledger in chunks of at most 65,535 rows. All timed receipts are valid, and
-each trial reuses the same ledger. Overflow and rejection checks run outside
-the timer. Each chunk checks its accepted count
+The C compiler uses C11, `-O3 -fwrapv -fno-strict-aliasing -fno-builtin`
+for the kernel. Each arm starts with zero totals and processes the same
+seeded retail ledger in chunks of at most 65,535 rows. All timed receipts
+are valid, and each trial reuses the same ledger. Overflow and rejection
+checks run outside the timer. Each chunk checks its accepted count
 and result code. Every repetition compares all seven final totals with the
-independent prefix sums. Six warm-up trials precede timing. Each group of six
-timed trials uses all permutations of the three arms. Speedup is the median
-of the paired Rust time divided by Makoto time. A value above one favors
-Makoto. The driver also counts how many six-trial groups have a paired
-median above one. This group count is informational.
+independent prefix sums. The chain rotates its three arms through all six
+orders. Speedup is the median of the paired reference time divided by
+Makoto time. A value above one favors Makoto.
 
-`--trials-csv FILE` saves the measured trials after timing finishes. Use
-a new file in an existing directory. Each row includes the trial number,
-execution order, number of receipts and total wall nanoseconds per arm.
-The order codes are M for Makoto, C for Rust columns and R for Rust
-receipts. Divide each row's `rust_columns_ns` by `makoto_ns`, then take
-the median of those ratios. Keep the slow trials in the sample.
+Each trial row records the elapsed and thread CPU time of every arm. The
+decision uses elapsed time. A gap between the two clocks can help explain
+a busy machine's results. Keep the two sets of ratios separate, and keep
+the slow trials in the sample.
 
-On macOS and Linux, add `--thread-cpu` to measure how much CPU time
-the benchmark thread used during each of those same calls. The driver
-reads the fixture's thread clock just outside the elapsed timer and
-appends `makoto_cpu_ns`, `rust_columns_cpu_ns` and `rust_receipts_cpu_ns`
-to the CSV. The original columns and the `--require-faster` decision
-still use elapsed time. A gap between the two measurements can help
-explain a busy machine's results. Keep the two sets of ratios separate.
+## Check an archived run
 
-## Keep and check the measured executable
-
-Add `--archive DIR` to retain a run in a new directory. This includes
-the actual linked `measure`, all four Rust inputs, emitted C and its
-object, the package and release, `trials.csv`, `measurement.log` and
-a SHA-256 inventory. The driver prints the digest of the inventory.
-Keep the matching compiler pair separately. The archive survives a
-missed speed gate. The optional source rejection suite runs afterwards.
+An archived run holds the linked `measure`, its four driver sources, the
+emitted C and its object, the package and release, `trials.csv`,
+`measurement.log` and a SHA-256 inventory. The readers identify the
+retired sources by digest and never compile or run them.
 
 For the 844-goal services fixture on Darwin ARM64, the
 [linked batch audit](../../../../formal/native/reconciliation/README.md)

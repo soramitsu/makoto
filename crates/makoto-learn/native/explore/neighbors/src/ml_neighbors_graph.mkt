@@ -1,0 +1,291 @@
+use ml_neighbors::{is_linked, link};
+use ml_vec::{filled, product, push};
+
+/// The number of entries of each index, moved up by one place, and then added up: where the
+/// list of each index begins.
+fn starts(indices: &[usize], at: &mut [usize])
+    ensures at.len() == old(at).len()
+{
+    for t in 0..indices.len()
+        invariant at.len() == old(at).len()
+    {
+        let j = indices[t];
+        if j < at.len() && at.len() - j > 1 {
+            at[j + 1] = at[j + 1] +% 1;
+        }
+    }
+    if at.len() == 0 {
+        return;
+    }
+    for j in 0..at.len() - 1
+        invariant at.len() == old(at).len()
+    {
+        at[j + 1] = at[j + 1] +% at[j];
+    }
+}
+
+/// Put the entries `from` to `end`, which are row `i`, where the lists of their indices have the
+/// next free place.
+fn scatter(
+    l: &Links,
+    i: usize,
+    from: usize,
+    end: usize,
+    next: &mut [usize],
+    to: &mut [usize],
+    out: &mut [f64],
+)
+    requires from <= end && end <= l.indices.len() && end <= l.distances.len()
+    requires to.len() == out.len()
+    ensures next.len() == old(next).len()
+    ensures to.len() == old(to).len()
+    ensures out.len() == old(out).len()
+{
+    for t in from..end
+        invariant next.len() == old(next).len()
+        invariant to.len() == old(to).len()
+        invariant out.len() == old(out).len()
+    {
+        let j = l.indices[t];
+        if j < next.len() {
+            let p = next[j];
+            if p < to.len() {
+                to[p] = i;
+                out[p] = l.distances[t];
+                next[j] = p + 1;
+            }
+        }
+    }
+}
+
+/// The entries of all rows, in the order of the rows.
+fn scatter_all(l: &Links, rows: usize, next: &mut [usize], to: &mut [usize], out: &mut [f64])
+    requires rows < l.offsets.len() && to.len() == out.len()
+    ensures to.len() == old(to).len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows
+        invariant to.len() == out.len()
+        invariant to.len() == old(to).len()
+        invariant out.len() == old(out).len()
+    {
+        let from = l.offsets[i];
+        let end = l.offsets[i + 1];
+        if from <= end && end <= l.indices.len() && end <= l.distances.len() {
+            scatter(&l, i, from, end, &mut next, &mut to, &mut out);
+        }
+    }
+}
+
+pub fn reversed(l: &Links, points: usize) -> Result<Links, Error> {
+    if !is_linked(&l, points) || points == usize::MAX {
+        return Err(Error::Shape);
+    }
+    let rows = l.offsets.len() - 1;
+    let mut offsets = filled(points + 1, 0usize)?;
+    starts(&l.indices, &mut offsets);
+    let mut next = ml_vec::copied(&offsets)?;
+    let mut to = filled(l.indices.len(), 0usize)?;
+    let mut out = filled(l.indices.len(), 0.0)?;
+    scatter_all(&l, rows, &mut next, &mut to, &mut out);
+    link(offsets, to, out, points, rows)
+}
+
+pub fn sorted(l: &Links, points: usize) -> Result<Links, Error> {
+    if l.offsets.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let rows = l.offsets.len() - 1;
+    let other = reversed(&l, points)?;
+    reversed(&other, rows)
+}
+
+/// `0, k, 2 k, ..`.
+fn even_offsets(rows: usize, k: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows + 1,
+        Err(_) => true,
+    }
+{
+    if rows == usize::MAX {
+        return Err(Error::Limit);
+    }
+    let mut v = filled(rows + 1, 0usize)?;
+    for i in 0..rows
+        invariant v.len() == rows + 1
+    {
+        v[i + 1] = v[i] +% k;
+    }
+    Ok(v)
+}
+
+pub fn graph(r: &Nearest, points: usize) -> Result<Links, Error> {
+    let Some(n) = product(r.rows, r.k) else {
+        return Err(Error::Limit);
+    };
+    if r.indices.len() != n || r.distances.len() != n {
+        return Err(Error::Shape);
+    }
+    let offsets = even_offsets(r.rows, r.k)?;
+    let indices = ml_vec::copied(&r.indices)?;
+    let ds = ml_vec::copied(&r.distances)?;
+    let l = Links { offsets: offsets, indices: indices, distances: ds };
+    sorted(&l, points)
+}
+
+fn is_rising(v: &[usize]) -> bool {
+    if v.len() == 0 {
+        return true;
+    }
+    for t in 0..v.len() - 1 {
+        if v[t] >= v[t + 1] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every list goes up.
+fn is_sorted(l: &Links) -> bool {
+    if l.offsets.len() == 0 {
+        return false;
+    }
+    for i in 0..l.offsets.len() - 1 {
+        let from = l.offsets[i];
+        let end = l.offsets[i + 1];
+        if from <= end && end <= l.indices.len() {
+            let up = is_rising(&l.indices[from..end]);
+            if !up {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Append an entry.
+fn put(out: &mut Links, j: usize, d: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out.indices, j)?;
+    push(&mut out.distances, d)
+}
+
+/// The weight of an edge that both ends have.
+fn weight(d: f64, e: f64, how: Join) -> f64 {
+    match how {
+        Join::Union => if d < e { d } else { e },
+        Join::Mutual => if d < e { e } else { d },
+    }
+}
+
+/// Merge the list of a row with that of the reversed graph.
+fn merge(a: &[usize], ds: &[f64], b: &[usize], es: &[f64], how: Join, out: &mut Links) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if a.len() != ds.len() || b.len() != es.len() {
+        return Err(Error::Shape);
+    }
+    let all = match how {
+        Join::Union => true,
+        Join::Mutual => false,
+    };
+    let mut s: usize = 0;
+    let mut t: usize = 0;
+    while s < a.len() || t < b.len()
+        invariant s <= a.len() && t <= b.len()
+        decreases (a.len() - s) + (b.len() - t)
+    {
+        if s < a.len() && t < b.len() && a[s] == b[t] {
+            put(&mut out, a[s], weight(ds[s], es[t], how))?;
+            s = s + 1;
+            t = t + 1;
+        } else if s < a.len() && (t >= b.len() || a[s] < b[t]) {
+            if all {
+                put(&mut out, a[s], ds[s])?;
+            }
+            s = s + 1;
+        } else {
+            if t < b.len() {
+                if all {
+                    put(&mut out, b[t], es[t])?;
+                }
+                t = t + 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The list of row `i` of both graphs.
+fn merge_row(g: &Links, r: &Links, i: usize, how: Join, out: &mut Links) -> Result<(), Error>
+    uses alloc
+    requires i + 1 < g.offsets.len() && i + 1 < r.offsets.len()
+{
+    let a = g.offsets[i];
+    let b = g.offsets[i + 1];
+    let c = r.offsets[i];
+    let d = r.offsets[i + 1];
+    if a > b || b > g.indices.len() || b > g.distances.len() {
+        return Err(Error::Shape);
+    }
+    if c > d || d > r.indices.len() || d > r.distances.len() {
+        return Err(Error::Shape);
+    }
+    merge(&g.indices[a..b], &g.distances[a..b], &r.indices[c..d], &r.distances[c..d], how, &mut out)
+}
+
+/// The lists of all rows. `offsets[i + 1]` receives the end of the list of row `i`.
+fn merge_all(
+    g: &Links,
+    r: &Links,
+    rows: usize,
+    how: Join,
+    offsets: &mut [usize],
+    out: &mut Links,
+) -> Result<(), Error>
+    uses alloc
+    requires rows < g.offsets.len() && rows < r.offsets.len() && rows < offsets.len()
+    ensures offsets.len() == old(offsets).len()
+{
+    for i in 0..rows
+        invariant offsets.len() == old(offsets).len()
+    {
+        merge_row(&g, &r, i, how, &mut out)?;
+        offsets[i + 1] = out.indices.len();
+    }
+    Ok(())
+}
+
+/// The union or the intersection of a graph and its reverse.
+fn merged(g: &Links, r: &Links, rows: usize, how: Join) -> Result<Links, Error>
+    uses alloc
+    requires rows < g.offsets.len() && rows < r.offsets.len()
+    ensures match result {
+        Ok(s) => linked(s, rows as int, rows as int),
+        Err(_) => true,
+    }
+{
+    let mut offsets = filled(g.offsets.len(), 0usize)?;
+    let mut out = Links { offsets: vec_new(), indices: vec_new(), distances: vec_new() };
+    merge_all(&g, &r, rows, how, &mut offsets, &mut out)?;
+    let indices = mem_replace(&mut out.indices, vec_new());
+    let ds = mem_replace(&mut out.distances, vec_new());
+    link(offsets, indices, ds, rows, rows)
+}
+
+pub fn symmetric(g: &Links, how: Join) -> Result<Links, Error> {
+    if g.offsets.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let n = g.offsets.len() - 1;
+    if !is_linked(&g, n) || !is_sorted(&g) {
+        return Err(Error::Shape);
+    }
+    let r = reversed(&g, n)?;
+    merged(&g, &r, n, how)
+}

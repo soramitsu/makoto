@@ -1,0 +1,337 @@
+// Checks of `ml_model_design` and the modules beside it.
+//
+// The program prints the arguments of each call and the columns with their terms. `verify.py`
+// computes the columns from the definitions with exact rational arithmetic.
+
+mod ml_check;
+mod ml_error;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_model_category;
+mod ml_model_design;
+mod ml_model_polynomial;
+mod ml_model_spline;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_vec;
+mod ml_vector;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_model_design::{Design, Kind, append, intercept, interactions, linear, matrix, start};
+use ml_model_category::{contrasts, indicators};
+use ml_model_polynomial::{orthogonal, powers};
+use ml_model_spline::{b_spline, natural, quantile_knots};
+use ml_random::{Rng, below, next, seeded};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(11);
+    for i in 0..4usize {
+        curves(i as u64, &mut g)?;
+    }
+    far()?;
+    mixed(&mut g)?;
+    refusals(&mut r)
+}
+
+fn print_vector(name: &[u8], v: &[f64])
+    uses io
+{
+    print_str("vector ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(v[i]));
+    }
+    println();
+}
+
+fn print_whole(name: &[u8], v: usize)
+    uses io
+{
+    print_str("whole ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(v as u64);
+    println();
+}
+
+fn code(kind: Kind) -> u64 {
+    match kind {
+        Kind::Intercept => 0,
+        Kind::Linear => 1,
+        Kind::Power => 2,
+        Kind::Orthogonal => 3,
+        Kind::Spline => 4,
+        Kind::Natural => 5,
+        Kind::Indicator => 6,
+        Kind::Product => 7,
+    }
+}
+
+fn begin(name: &[u8])
+    uses io
+{
+    print_str("case ");
+    print_bytes(&name);
+    println();
+}
+
+/// The terms and the matrix of a design.
+fn print_design(d: &Design) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("terms");
+    for j in 0..d.terms.len() {
+        let t = d.terms[j];
+        print_str(" ");
+        print_uint(code(t.kind));
+        print_str(",");
+        print_uint(t.variable as u64);
+        print_str(",");
+        print_uint(t.part as u64);
+    }
+    println();
+    let m = matrix(&d)?;
+    print_vector("design", &m.data);
+    Ok(())
+}
+
+/// A number from 0 to 1 with 53 random bits.
+fn fine(g: &mut Rng) -> f64 {
+    let v = next(&mut g);
+    (v >> 11) as% f64 * 1.1102230246251565e-16
+}
+
+fn points(n: usize, scale: f64, shift: f64, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut x = filled(n, 0.0)?;
+    place(&mut x, scale, shift, &mut g);
+    Ok(x)
+}
+
+/// Random numbers from `shift` to `shift + scale`.
+fn place(x: &mut [f64], scale: f64, shift: f64, g: &mut Rng) {
+    for i in 0..x.len() {
+        let v = fine(&mut g);
+        x[i] = shift + scale * v;
+    }
+}
+
+fn spline_case(x: &[f64], knots: &[f64], degree: usize, whole: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut d = start(x.len());
+    b_spline(&mut d, &x, 5, &knots, degree, whole)?;
+    begin("spline");
+    print_vector("x", &x);
+    print_vector("knots", &knots);
+    print_whole("degree", degree);
+    print_whole("all", if whole { 1 } else { 0 });
+    print_design(&d)
+}
+
+fn natural_case(x: &[f64], knots: &[f64], whole: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut d = start(x.len());
+    natural(&mut d, &x, 6, &knots, whole)?;
+    begin("natural");
+    print_vector("x", &x);
+    print_vector("knots", &knots);
+    print_whole("all", if whole { 1 } else { 0 });
+    print_design(&d)
+}
+
+/// Orthogonal polynomials made from `x`, at `x` and at `z`.
+fn orthogonal_case(x: &[f64], z: &[f64], degree: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let b = ml_model_polynomial::fit(&x, degree)?;
+    let mut d = start(x.len());
+    orthogonal(&mut d, &b, &x, 4)?;
+    begin("orthogonal");
+    print_vector("from", &x);
+    print_vector("x", &x);
+    print_whole("degree", degree);
+    print_design(&d)?;
+    let mut e = start(z.len());
+    orthogonal(&mut e, &b, &z, 4)?;
+    begin("orthogonal");
+    print_vector("from", &x);
+    print_vector("x", &z);
+    print_whole("degree", degree);
+    print_design(&e)
+}
+
+fn power_case(x: &[f64], degree: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut d = start(x.len());
+    powers(&mut d, &x, 3, degree)?;
+    begin("powers");
+    print_vector("x", &x);
+    print_whole("degree", degree);
+    print_design(&d)
+}
+
+/// Curves on random points, with knots among them.
+fn curves(round: u64, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = points(20, 10.0, -3.0, &mut g)?;
+    let z = points(6, 14.0, -5.0, &mut g)?;
+    let more = round as usize % 4;
+    power_case(&x, 3 + more)?;
+    orthogonal_case(&x, &z, 2 + more)?;
+    let knots = quantile_knots(&x, 4 + more)?;
+    begin("knots");
+    print_vector("x", &x);
+    print_whole("count", 4 + more);
+    print_vector("knots", &knots);
+    // The points include every knot at the quantiles 0 and 1, the ends of the range.
+    spline_case(&x, &knots, more, more % 2 == 0)?;
+    spline_case(&x, &knots, 3, more % 2 == 1)?;
+    natural_case(&x, &knots, more % 2 == 0)?;
+    // Outside the knots, and at each of them.
+    natural_case(&z, &knots, true)?;
+    natural_case(&knots, &knots, true)?;
+    spline_case(&knots, &knots, 3, true)
+}
+
+/// Years, which are far from 0, and a range of 10^-200.
+fn far() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut x = filled(30, 0.0)?;
+    let mut y = filled(30, 0.0)?;
+    for i in 0..30usize {
+        if i < x.len() && i < y.len() {
+            x[i] = 1990.0 + i as% f64;
+            y[i] = 1.0e-200 * (i * i) as% f64;
+        }
+    }
+    orthogonal_case(&x, &x, 9)?;
+    orthogonal_case(&y, &y, 4)?;
+    let two = [1990.0, 2019.0];
+    natural_case(&x, &two, true)?;
+    spline_case(&x, &two, 3, true)?;
+    let knots = [1990.0, 1990.25, 2000.0, 2019.0];
+    natural_case(&x, &knots, false)?;
+    spline_case(&x, &knots, 3, false)
+}
+
+/// Categories, contrasts and interactions in one design.
+fn mixed(g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = points(12, 4.0, 1.0, &mut g)?;
+    let mut codes = filled(12, 0u32)?;
+    for i in 0..12usize
+        invariant codes.len() == 12
+    {
+        let c = below(&mut g, 3);
+        codes[i] = c as% u32;
+    }
+    let mut d = start(12);
+    intercept(&mut d)?;
+    linear(&mut d, &x, 0)?;
+    indicators(&mut d, &codes, 1, 4, Some(2))?;
+    indicators(&mut d, &codes, 1, 3, None)?;
+    contrasts(&mut d, &codes, 1, 3)?;
+    interactions(&mut d, 1, 3, 2, 5)?;
+    begin("mixed");
+    print_vector("x", &x);
+    print_str("codes");
+    for i in 0..codes.len() {
+        print_str(" ");
+        print_uint(codes[i] as u64);
+    }
+    println();
+    print_design(&d)
+}
+
+fn is_domain(e: Result<(), Error>) -> bool {
+    match e {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    }
+}
+
+fn is_shape(e: Result<(), Error>) -> bool {
+    match e {
+        Ok(_) => false,
+        Err(e) => e == Error::Shape,
+    }
+}
+
+/// The documented errors, none of which may change the design.
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = [1.0, 2.0, 2.0, 4.0];
+    let short = [1.0, 2.0];
+    let odd = [1.0, 2.0, ml_real::NAN, 4.0];
+    let codes = [0u32, 1, 2, 1];
+    let mut d = start(4);
+    let e = linear(&mut d, &short, 0);
+    r.expect("a column of another length", is_shape(e));
+    let e = powers(&mut d, &odd, 0, 2);
+    r.expect("a power of a NaN", is_domain(e));
+    let big = [1.0e200, 1.0, 1.0, 1.0];
+    let e = powers(&mut d, &big, 0, 2);
+    r.expect("a power that overflows", is_domain(e));
+    let e = b_spline(&mut d, &x, 0, &short, 3, true);
+    r.expect("a point outside the knots", is_domain(e));
+    let same = [1.0, 1.0, 4.0];
+    let e = b_spline(&mut d, &x, 0, &same, 3, true);
+    r.expect("equal knots of a B-spline", is_domain(e));
+    let e = natural(&mut d, &x, 0, &same, true);
+    r.expect("equal knots of a natural spline", is_domain(e));
+    let one = [1.0];
+    let e = natural(&mut d, &x, 0, &one, true);
+    r.expect("a single knot", is_domain(e));
+    let e = indicators(&mut d, &codes, 0, 2, None);
+    r.expect("a code that is no category", is_domain(e));
+    let e = indicators(&mut d, &codes, 0, 3, Some(3));
+    r.expect("a reference that is no category", is_domain(e));
+    let e = contrasts(&mut d, &codes, 0, 0);
+    r.expect("contrasts without categories", is_domain(e));
+    let e = interactions(&mut d, 0, 1, 0, 1);
+    r.expect("a product of columns that do not exist", is_domain(e));
+    r.expect("the design is still empty", d.terms.len() == 0 && d.columns.len() == 0);
+    let three = match ml_model_polynomial::fit(&x, 3) {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("a cubic on three different points", three);
+    let two = match ml_model_polynomial::fit(&x, 2) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    r.expect("a parabola on three different points", two);
+    let none = match quantile_knots(&x, 1) {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("a single quantile", none);
+    Ok(())
+}

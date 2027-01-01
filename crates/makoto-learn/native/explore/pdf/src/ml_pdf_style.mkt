@@ -1,0 +1,100 @@
+use ml_geometry::inverse;
+use ml_paint::Join;
+
+pub fn shows(group: &Group, map: Affine, points: &[Point]) -> bool {
+    if steps_of(group.opacity) == 0 {
+        return false;
+    }
+    if let Some(_) = group.clip {
+        if !has_area(&points) {
+            return false;
+        }
+    }
+    match inverse(map) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether not all points lie on one line, to nine digits.
+fn has_area(points: &[Point]) -> bool {
+    if points.len() == 0 {
+        return false;
+    }
+    let first = points[0];
+    let mut far = first;
+    let mut most: f64 = 0.0;
+    for i in 0..points.len() {
+        let away = length_of(points[i], first);
+        if away > most {
+            most = away;
+            far = points[i];
+        }
+    }
+    let least = most * most * 1e-9;
+    for i in 0..points.len() {
+        let p = points[i];
+        let twice = (far.x - first.x) * (p.y - first.y) - (far.y - first.y) * (p.x - first.x);
+        if twice > least || -twice > least {
+            return true;
+        }
+    }
+    false
+}
+
+fn length_of(p: Point, q: Point) -> f64 {
+    let x = p.x - q.x;
+    let y = p.y - q.y;
+    f64_sqrt(x * x + y * y)
+}
+
+pub fn steps_of(a: f64) -> usize {
+    let k = (a * 10000.0 + 0.5) as% usize;
+    if k < 10000 { k } else { 10000 }
+}
+
+pub fn mode_of(s: &Style, faint: bool) -> Mode {
+    let Some(f) = s.fill else {
+        return Mode::Line;
+    };
+    let Some(t) = s.stroke else {
+        return Mode::Area(f.rule);
+    };
+    if faint || f.color.a < 1.0 || t.color.a < 1.0 {
+        return Mode::Apart(f.rule);
+    }
+    Mode::Both(f.rule)
+}
+
+pub fn is_faint(colors: &[Rgba]) -> bool {
+    for i in 0..colors.len() {
+        if colors[i].a < 1.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn mode_code(m: Mode) -> u32 {
+    match m {
+        Mode::Line => 0,
+        Mode::Area(rule) => if rule == Rule::EvenOdd { 2 } else { 1 },
+        Mode::Both(rule) => if rule == Rule::EvenOdd { 4 } else { 3 },
+        Mode::Apart(rule) => if rule == Rule::EvenOdd { 6 } else { 5 },
+    }
+}
+
+pub fn reach_of(s: &Style, sizes: &[f64]) -> f64 {
+    let Some(t) = s.stroke else {
+        return 0.0;
+    };
+    let mut least: f64 = 1.0;
+    for i in 0..sizes.len() {
+        if sizes[i] >= LEAST && sizes[i] < least {
+            least = sizes[i];
+        }
+    }
+    // Half the width, and to the corner of a square cap or the point of a corner.
+    let tip: f64 = if t.join == Join::Miter && t.miter > 1.5 { t.miter } else { 1.5 };
+    0.5 * t.width * tip / least
+}

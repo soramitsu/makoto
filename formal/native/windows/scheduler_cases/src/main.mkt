@@ -4,6 +4,8 @@ mod models;
 use std::bytes::equal;
 use std::file_args::path_argument;
 use std::file_args::read_argument;
+use std::source_tokens::find_sequence;
+use std::source_tokens::next;
 
 use std::json::field;
 use std::json_value::array_offsets;
@@ -76,21 +78,62 @@ fn log(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
     std::bytes::concat(&raw,b"\n")
 }
 
-fn flags(out: &mut std::byte_writer::Writer, values: &[Vec<u8>], leading: bool) -> Option<()> uses alloc {
-    for i in 0usize..values.len() {
-        if i >= values.len() { return None; }
+// Each word of `text` as a JSON string.
+fn flags(out: &mut std::byte_writer::Writer, text: &[u8], leading: bool) -> Option<()> uses alloc {
+    let parts = std::byte_fields::split_ranges(&text,b" ")?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let start = parts[i].start;
+        let end = parts[i].end;
+        if start >= end || end > text.len() { return None; }
         if leading || i > 0 { put(&mut out,b","); }
-        let value = std::json_string::encode(&values[i])?;
+        let value = std::json_string::encode(&text[start..end])?;
         put(&mut out,&value);
     }
     Some(())
 }
 
+// The words of the only constant with this name, `const NAME: [u8; N] =
+// b"...";`. Single spaces separate the words. An escape, a computed value,
+// a wrong length or a second declaration gives nothing.
+fn words(source: &[u8], signature: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hit = find_sequence(&source,&signature,0)?;
+    match find_sequence(&source,&signature,hit.end) { Some(_) => { return None; }, None => {}, }
+    let size = next(&source,hit.end)?;
+    let mut mark = size.end;
+    let shape = b"]=b";
+    for i in 0usize..shape.len() {
+        if i >= shape.len() { return None; }
+        let part = next(&source,mark)?;
+        if part.start >= source.len() || part.end != part.start+1 || source[part.start] != shape[i] { return None; }
+        mark = part.end;
+    }
+    let text = next(&source,mark)?;
+    if text.start != mark || text.start >= text.end || text.end > source.len() { return None; }
+    if text.end - text.start <= 2 || source[mark] != 34 { return None; }
+    let end = next(&source,text.end)?;
+    if end.start >= source.len() || source[end.start] != 59 { return None; }
+    let body = std::bytes::copy(&source[text.start+1..text.end-1])?;
+    let mut length = writer();
+    number(&mut length,body.len() as u64);
+    let written = finish(length)?;
+    if size.start > size.end || size.end > source.len() || !equal(&source[size.start..size.end],&written) { return None; }
+    let mut gap = true;
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let c = body[i];
+        if c < 32 || c > 126 || c == 92 || (c == 32 && gap) { return None; }
+        gap = c == 32;
+    }
+    if gap { return None; }
+    Some(body)
+}
+
 // Follow the same literal flag lists used for a Windows service build.
 // Return a JSON argument vector, never a shell command.
 fn recipe(source: &[u8], arch: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let common = std::rust_tokens::literal_string_slice(&source,b"const COMMON_CLANG: &[&str] = &[")?;
-    let args = std::rust_tokens::literal_string_slice(&source,b"const C_FLAGS: &[&str] = &[")?;
+    let common = words(&source,b"const COMMON: [u8;")?;
+    let args = words(&source,b"const C_FLAGS: [u8;")?;
     let mut out = writer();
     put(&mut out,b"[");
     flags(&mut out,&common,false)?;

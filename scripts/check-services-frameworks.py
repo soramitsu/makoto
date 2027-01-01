@@ -19,6 +19,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from service_releases import private_compiler
 from libraries.studies.qualification import isolated_env, qualify_export, require
 
 # Pin the complete linked inventory, including dependency tests and examples.
@@ -158,7 +159,7 @@ def qualify(tool, work, name, apps, *, native_examples=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/makoto/bin/kamotsu")
     parser.add_argument("--package", choices=CASES)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--conformance", action="store_true",
@@ -174,9 +175,7 @@ def main():
         parser.error("--tokio-seeds only applies to tokio")
     with tempfile.TemporaryDirectory(prefix="makoto-frameworks-") as tmp:
         work = Path(tmp).resolve()
-        tool = work / "kamotsu"
-        shutil.copy2(args.kamotsu, tool)
-        tool.chmod(0o555)
+        tool = private_compiler(args.kamotsu, work)
         if args.tokio_seeds:
             return tokio_seeds(tool, work, args.jobs)
         for name in ([args.package] if args.package else CASES):

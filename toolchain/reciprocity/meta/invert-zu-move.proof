@@ -1,0 +1,46 @@
+; A reserve may retain the data pointer or move the initialized
+; prefix to a disjoint slice. No condition on spare cells is needed.
+(def ZuBases (-> PdUnary PdUnary BiI Prop)
+  (fn D PdUnary A PdUnary a BiI
+    (Or (Pi P (-> PdUnary Prop) (-> (P D) (P A)))
+        (Pi i BiI j BiI (-> (BiLt i a) (BiLt j a) (BiNe (D j) (A i)))))))
+
+; Construct a representative heap, keeping the input heap on reuse.
+(thm ZuMove
+  (Pi D PdUnary A PdUnary pick CxMux G RwAddr a BiI
+    (-> (BiNat a) (ZuBases D A a)
+        (Pi R Prop (-> (Pi J RwAddr (-> (ZiMove D A pick G J a) R)) R))))
+  (fn D PdUnary A PdUnary pick CxMux G RwAddr a BiI
+      nat (BiNat a) bases (ZuBases D A a)
+      R Prop give (Pi J RwAddr (-> (ZiMove D A pick G J a) R))
+    (let apart (Pi i BiI j BiI (-> (BiLt i j) (BiLt j a) (BiNe (D j) (A i))))
+    (let copy (ZiCopy D A pick G a)
+      (bases R
+        (fn same (Pi P (-> PdUnary Prop) (-> (P D) (P A)))
+          (give G (inl (ZiStill D A G G) (And apart (copy G))
+            (fn P (-> PdUnary RwAddr Prop) old (P D G)
+              (same (fn B PdUnary (P B G)) old)))))
+        (fn disjoint (Pi i BiI j BiI (-> (BiLt i a) (BiLt j a) (BiNe (D j) (A i))))
+          (ZiBuild D A pick G a nat R
+            (fn J RwAddr run (copy J)
+              (give J (inr (ZiStill D A G J) (And apart (copy J))
+                (pair apart (copy J)
+                  (fn i BiI j BiI earlier (BiLt i j) live (BiLt j a)
+                    (disjoint i j (BiTrans (BiS i) j a earlier (BlBefore j a live)) live))
+                  run)))))))))))
+
+; Agreement of the source slices transfers to the two destinations.
+(thm ZuCells
+  (Pi D PdUnary A PdUnary a BiI F RwAddr G RwAddr H RwAddr J RwAddr
+    (-> (EzCopy (FbAt D F) a (FbAt D G))
+        (EzCopy (FbAt D F) a (FbAt A H))
+        (EzCopy (FbAt D G) a (FbAt A J))
+        (EzCopy (FbAt A H) a (FbAt A J))))
+  (fn D PdUnary A PdUnary a BiI F RwAddr G RwAddr H RwAddr J RwAddr
+      source (EzCopy (FbAt D F) a (FbAt D G))
+      first (EzCopy (FbAt D F) a (FbAt A H))
+      second (EzCopy (FbAt D G) a (FbAt A J))
+      i BiI live (BiLt i a)
+    (RwTrans (H (A i)) (F (D i)) (J (A i))
+      (McBack (F (D i)) (H (A i)) (first i live))
+      (RwTrans (F (D i)) (G (D i)) (J (A i)) (source i live) (second i live)))))

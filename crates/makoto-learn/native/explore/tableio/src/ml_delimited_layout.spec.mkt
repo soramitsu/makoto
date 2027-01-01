@@ -1,0 +1,69 @@
+use ml_delimited::Dialect;
+use ml_error::Error;
+use ml_text::Span;
+use ml_texts::Texts;
+
+/// The delimiter of `s`, whose first row starts at `from`. Tab, semicolon, bar and comma are
+/// tried in this order on the first 100 rows, and the first one wins that gives every row the
+/// same number of cells, at least two. The comma comes last because files with another delimiter
+/// often hold decimal commas in every row. When none of them divides all rows evenly, the one
+/// wins that gives the shortest row the most cells, and the comma when no row can be divided.
+pub fn detect(s: &[u8], from: usize, quote: u8) -> u8
+    requires from <= s.len()
+    ensures result == 9 || result == 59 || result == 124 || result == 44;
+
+example detect([97, 59, 98], 0, 34) == 59;
+example detect([97, 59, 98], 0, 34) != 0;
+
+/// The first row of a file.
+pub struct Head {
+    pub cells: Texts,
+    /// Where it starts, behind any empty lines, and where the row after it starts.
+    pub start: usize,
+    pub next: usize,
+    /// The number of a problem in `ml_delimited_cells`.
+    pub what: u8,
+}
+
+/// Read the first row at or after `from`. Spaces around a cell without quotes are dropped. A
+/// file without a row gives no cells.
+pub fn head(s: &[u8], from: usize, d: &Dialect) -> Result<Head, Error>
+    uses alloc
+    requires from <= s.len()
+    ensures match result {
+        Ok(h) => h.start <= s.len() && h.next <= s.len(),
+        Err(_) => true,
+    };
+
+example head([], 0, Dialect { delimiter: 44, quote: 34, skip_spaces: false }) == Ok(
+    Head { cells: Texts { bytes: [], spans: [] }, start: 0, next: 0, what: 0 },
+);
+example head([], 0, Dialect { delimiter: 44, quote: 34, skip_spaces: false }) != Ok(
+    Head { cells: Texts { bytes: [], spans: [] }, start: 0, next: 1, what: 0 },
+);
+
+/// `names` with a different name for every column. An empty name becomes `column_3` for the third
+/// column. A repeated one gets `_2`, `_3` and so on, whichever is free, and so does `column_3` if
+/// another column has that name.
+pub fn distinct_names(names: &Texts) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.spans.len() == names.spans.len(),
+        Err(_) => true,
+    };
+
+example distinct_names(Texts { bytes: [], spans: [] }) == Ok(Texts { bytes: [], spans: [] });
+example distinct_names(Texts { bytes: [], spans: [] }) != Ok(
+    Texts { bytes: [], spans: [Span { start: 0, end: 0 }] },
+);
+
+/// The names `column_1` to `column_n`.
+pub fn numbered_names(n: usize) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.spans.len() == n,
+        Err(_) => true,
+    };
+
+example numbered_names(0) == Ok(Texts { bytes: [], spans: [] });
+example numbered_names(1) != Ok(Texts { bytes: [], spans: [] });

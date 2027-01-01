@@ -1,0 +1,384 @@
+// Local search only. The trained proposal order is never used as a proof.
+mod real;
+mod point;
+mod history;
+mod pool;
+mod maps;
+mod color;
+mod lift;
+mod critical;
+mod verify;
+mod attachments;
+mod patch;
+mod coupled;
+
+const N: usize = 28;
+const COUNT: usize = 256;
+const BUDGET: usize = 64;
+const WIDTH: usize = 4;
+const LEARN: usize = 0;
+const SEED_ORDER: usize = 1;
+const SULANKE: usize = 2;
+const AUDIT: usize = 3;
+
+fn edges(g: &[u64]) -> usize {
+    let mut arcs = 0usize;
+    for i in 0usize..N { arcs += color::size(g[i]); }
+    arcs/2
+}
+
+fn describe(g: &[u64]) -> [usize;4] {
+    let mut prefix = 0usize;
+    let mut shortfall = 0usize;
+    let mut triangles = 0usize;
+    for i in 0usize..N {
+        let d = color::size(g[i]);
+        if d < 9 { shortfall += 9-d; }
+        for j in 0usize..i {
+            if (g[i]&color::bit(j)) == 0 { continue; }
+            triangles += color::size(g[i]&g[j]);
+            if maps::target(i,j) { prefix += 1; }
+        }
+    }
+    [prefix,shortfall,edges(&g),triangles/3]
+}
+
+// Every vertex in a 10-critical subgraph has degree at least 9 in it.
+// Prefer a larger surviving core on equal chromatic numbers.
+fn core(g: &[u64]) -> usize {
+    let mut live = color::bit(N)-1;
+    for pass in 0usize..N {
+        let before = live;
+        for v in 0usize..N {
+            if color::size(g[v]&live) < 9 { live = live & (u64::MAX ^ color::bit(v)); }
+        }
+        if live == before { break; }
+    }
+    color::size(live)
+}
+
+fn loss(g: &[u64], k: usize) -> u128 {
+    assert k >= 1 && k <= 12;
+    ((12-k)*10000+(N-core(&g))*200+(156-edges(&g))) as u128
+}
+
+struct Trial {
+    index: usize,
+    k: usize,
+    cost: u128,
+    nine: usize,
+    complete: usize,
+    copies: usize,
+    ten: usize,
+}
+
+// Static baseline. Rank only by the number of retained edges from the
+// designated construction. The first seed breaks ties, without feedback.
+fn highest(rows: &[u128], seen: &[usize]) -> usize {
+    let mut best = seen.len();
+    for j in 0usize..seen.len() {
+        if seen[j] == 0 && (best == seen.len() || rows[j*WIDTH] > rows[best*WIDTH]) {
+            best = j;
+        }
+    }
+    best
+}
+
+fn run(rows: &[u128], graphs: &[u64], policy: usize, base: u64, json: bool) -> Trial uses alloc, io {
+    let mut p = pool::new(&rows,WIDTH);
+    let mut costs: Vec<u128> = vec_new();
+    let probes = if policy == AUDIT { COUNT } else { BUDGET };
+    assert vec_try_reserve(&mut costs,probes);
+    let mut seen = [0usize;256];
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut result_row = Trial { index: 0, k: 0, cost: u128::MAX, nine: 0, complete: 0, copies: 0, ten: 0 };
+    let mut colors = [0usize;28];
+    for i in 0usize..probes {
+        let mut j = i;
+        if policy == LEARN {
+            j = match pool::next(&mut p,&rows,&costs,best,high) {
+                Some(index) => index,
+                None => { assert false; 0usize },
+            };
+        } else if policy == SULANKE {
+            j = highest(&rows,&seen);
+        }
+        assert j < COUNT && seen[j] == 0;
+        seen[j] = 1;
+        let offset = j*N;
+        let k = color::exact(&graphs[offset..offset+N],&mut colors);
+        let cost = loss(&graphs[offset..offset+N],k);
+        vec_push(&mut costs,cost);
+        if cost > high { high = cost; }
+        if cost < result_row.cost {
+            result_row.index = j;
+            result_row.k = k;
+            result_row.cost = cost;
+            best = i;
+        }
+        if k == 9 {
+            result_row.nine += 1;
+            if rows[j*WIDTH] == 50 { result_row.complete += 1; }
+            let copy = color::sulanke(&graphs[offset..offset+N]);
+            assert rows[j*WIDTH] != 50 || copy;
+            if copy { result_row.copies += 1; }
+            if policy == AUDIT && !json && rows[j*WIDTH] < 50 {
+                print_str("other_nine seed="); print_uint(base+(j as u64));
+                if copy { print_str(" relabeled_sulanke"); } else { print_str(" no_sulanke"); }
+                println();
+            }
+        }
+        if k >= 10 {
+            result_row.ten += 1;
+            if !json {
+                print_str("target_hit seed="); print_uint(base+(j as u64));
+                print_str(" exact_k="); print_uint(k as u64); println();
+            }
+        }
+    }
+    result_row
+}
+
+fn report(r: &Trial, probes: usize) uses io {
+    print_str(" probes="); print_uint(probes as u64);
+    print_str(" exact_9="); print_uint(r.nine as u64);
+    print_str(" at_least_10="); print_uint(r.ten as u64);
+    print_str(" best_k="); print_uint(r.k as u64);
+    print_str(" row="); print_uint(r.index as u64);
+    print_str(" nines_with_all_50="); print_uint(r.complete as u64);
+    print_str(" nines_any_label="); print_uint(r.copies as u64);
+    println();
+}
+
+fn emit(t: &[usize], colors: &[usize], k: usize) uses io {
+    print_str("{\n  \"num_vertices\": "); print_uint(N as u64);
+    for part in 1usize..3 {
+        if part == 1 { print_str(",\n  \"edges_part1\": ["); }
+        else { print_str(",\n  \"edges_part2\": ["); }
+        let mut first = true;
+        for x in 0usize..N {
+            for y in x+1..N {
+                if maps::layer(&t,x,y) != part { continue; }
+                if !first { print_str(","); }
+                print_str("["); print_uint(x as u64); print_str(","); print_uint(y as u64); print_str("]");
+                first = false;
+            }
+        }
+        print_str("]");
+    }
+    print_str(",\n  \"coloring\": [");
+    for x in 0usize..N {
+        if x != 0 { print_str(","); }
+        print_uint(colors[x] as u64);
+    }
+    print_str("],\n  \"chromatic_number\": "); print_uint(k as u64);
+    print_str("\n}\n");
+}
+
+fn replay(seed: u64) uses io {
+    let mut t = [0usize;1568];
+    let mut g = [0u64;28];
+    let mut colors = [0usize;28];
+    maps::generate(&mut t,seed);
+    maps::graph(&t,&mut g);
+    let k = color::exact(&g,&mut colors);
+    assert k >= 1 && k <= 12;
+    emit(&t,&colors,k);
+}
+
+fn search(base: u64, json: bool, flips: bool, audit: bool) uses alloc, io {
+    let mut rows: Vec<u128> = vec_new();
+    let mut graphs: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,COUNT*WIDTH);
+    assert vec_try_reserve(&mut graphs,COUNT*N);
+    let mut t = [0usize;1568];
+    let mut g = [0u64;28];
+    for j in 0usize..COUNT {
+        maps::generate(&mut t,base+(j as u64));
+        maps::graph(&t,&mut g);
+        let features = describe(&g);
+        for axis in 0usize..WIDTH { vec_push(&mut rows,features[axis] as u128); }
+        for v in 0usize..N { vec_push(&mut graphs,g[v]); }
+    }
+    let a = run(&rows,&graphs,LEARN,base,json);
+    let b = run(&rows,&graphs,SEED_ORDER,base,json);
+    let c = run(&rows,&graphs,SULANKE,base,json);
+    let mut index = a.index;
+    let mut cost = a.cost;
+    if b.cost < cost { cost = b.cost; index = b.index; }
+    if c.cost < cost { cost = c.cost; index = c.index; }
+    if !json {
+        print_str("earth-moon vertices="); print_uint(N as u64);
+        print_str(" candidates="); print_uint(COUNT as u64);
+        print_str(" first_seed="); print_uint(base); println();
+        print_str("learn"); report(&a,BUDGET);
+        print_str("seed-order"); report(&b,BUDGET);
+        print_str("sulanke-edges"); report(&c,BUDGET);
+    }
+    if audit {
+        let all = run(&rows,&graphs,AUDIT,base,json);
+        assert all.cost <= cost;
+        if all.cost < cost { cost = all.cost; index = all.index; }
+        if !json { print_str("all-rows"); report(&all,COUNT); }
+    }
+    let seed = base+(index as u64);
+    maps::generate(&mut t,seed);
+    maps::graph(&t,&mut g);
+    for v in 0usize..N { assert graphs[index*N+v] == g[v]; }
+    let mut colors = [0usize;28];
+    let k = color::exact(&g,&mut colors);
+    assert loss(&g,k) == cost;
+    if !json {
+        print_str("replay seed="); print_uint(seed);
+        print_str(" edges="); print_uint(edges(&g) as u64);
+        print_str(" core9="); print_uint(core(&g) as u64);
+        print_str(" exact_k="); print_uint(k as u64);
+        if k < 10 { print_str(" below_target"); }
+        println();
+    }
+    if flips && k < 10 {
+        let mut visits = [0usize;4];
+        let found = maps::neighborhood(&mut t,&mut g,&colors,3,&mut visits);
+        let mut check = [0u64;28];
+        maps::graph(&t,&mut check);
+        assert g == check;
+        if found {
+            let improved = color::exact(&g,&mut colors);
+            assert improved >= 10;
+            if !json {
+                print_str("flip_hit parent_seed="); print_uint(seed);
+                print_str(" exact_k="); print_uint(improved as u64); println();
+            }
+            emit(&t,&colors,improved);
+            return;
+        }
+        for v in 0usize..N { assert g[v] == graphs[index*N+v]; }
+        if !json {
+            print_str("flip_walks length_1="); print_uint(visits[3] as u64);
+            print_str(" length_2="); print_uint(visits[2] as u64);
+            print_str(" length_3="); print_uint(visits[1] as u64);
+            print_str(" recolored="); print_uint(visits[0] as u64);
+            print_str(" all_9_colorable\n");
+        }
+    }
+    if json || k >= 10 { emit(&t,&colors,k); }
+}
+
+fn option(at: usize, flag: &[u8]) -> bool uses env {
+    let mut buf = [0u8;16];
+    if os_arg(at,&mut buf) != flag.len() as i64 { return false; }
+    for i in 0usize..flag.len() { if buf[i] != flag[i] { return false; } }
+    true
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut buf = [0u8;16];
+    if option(1,b"--coupled") && os_arg(2,&mut buf) == -2 {
+        coupled::run();
+        return 0;
+    }
+    if option(1,b"--patch") && os_arg(2,&mut buf) == -2 {
+        if patch::check() { return 0; }
+        eprint_bytes(b"invalid patch witness\n");
+        return 1;
+    }
+    if option(1,b"--attachments") && os_arg(2,&mut buf) == -2 {
+        let mut t = [0usize;1568];
+        let mut labels = [0usize;28];
+        let k = attachments::run(&mut t,&mut labels);
+        if k >= 10 { emit(&t,&labels,k); }
+        return 0;
+    }
+    if option(1,b"--lift") && os_arg(2,&mut buf) == -2 {
+        let mut t = [0usize;1568];
+        let mut colors = [0usize;28];
+        let k = lift::run(&mut t,&mut colors);
+        if k >= 10 { emit(&t,&colors,k); }
+        return 0;
+    }
+    let single = option(1,b"--replay");
+    let json = option(1,b"--graph");
+    let mode = if json { 2usize } else { 1usize };
+    let flips = option(mode,b"--flips");
+    let audit = option(mode,b"--audit");
+    let guided = option(mode,b"--critical");
+    let arg = if single || flips || audit || guided { mode+1 } else { mode };
+    let count = os_arg(arg,&mut buf);
+    let mut base = 0u64;
+    let mut valid = count == -2 && !single;
+    if count >= 1 && (count <= 12 || (single && count == 13)) {
+        valid = true;
+        for i in 0usize..(count as usize) {
+            if buf[i] < 48 || buf[i] > 57 { valid = false; break; }
+            base = base*10+((buf[i]-48) as u64);
+        }
+    }
+    if !valid || os_arg(arg+1,&mut buf) != -2 {
+        eprint_bytes(b"usage: earth-moon [--graph] [--flips | --audit | --critical] [first-seed] | --replay seed | --lift | --attachments | --coupled | --patch\n");
+        return 2;
+    }
+    if guided {
+        let mut winner = [0usize;1568];
+        let mut labels = [0usize;28];
+        let k = critical::study(base,&mut winner,&mut labels,json);
+        if json || k >= 10 { emit(&winner,&labels,k); }
+    } else if single { replay(base); } else { search(base,json,flips,audit); }
+    0
+}
+
+#[test]
+fn order_by_prescribed_edges_only() uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows,12);
+    let input = [48u128,0,156,300,49,3,152,120,49,0,156,400];
+    for i in 0usize..12 { vec_push(&mut rows,input[i]); }
+    let mut seen = [0usize;3];
+    assert highest(&rows,&seen) == 1;
+    seen[1] = 1;
+    assert highest(&rows,&seen) == 2;
+    seen[2] = 1;
+    assert highest(&rows,&seen) == 0;
+}
+
+#[test]
+fn nine_without_a_sulanke_subgraph() {
+    let mut t = [0usize;1568];
+    let mut g = [0u64;28];
+    let mut colors = [0usize;28];
+    maps::generate(&mut t,2921);
+    maps::graph(&t,&mut g);
+    assert color::exact(&g,&mut colors) == 9 && !color::sulanke(&g);
+    // Check every edge used in the separate 12-vertex argument in README.
+    for x in 0usize..6 { assert (g[x]&63) == (63 ^ color::bit(x)); }
+    let path = [7usize,6,10,9];
+    for i in 0usize..4 {
+        assert (g[path[i]]&63) == 63;
+        if i > 0 { assert (g[path[i]] & color::bit(path[i-1])) != 0; }
+    }
+    let five = 63u64 ^ color::bit(3);
+    let a = five | color::bit(7) | color::bit(9) | color::bit(23);
+    let b = five | color::bit(10) | color::bit(9);
+    assert (g[8]&a) == a && (g[23]&b) == b;
+}
+
+#[test]
+fn default_winner_and_backtracking() {
+    let mut t = [0usize;1568];
+    let mut g = [0u64;28];
+    let mut colors = [0usize;28];
+    maps::generate(&mut t,31);
+    maps::graph(&t,&mut g);
+    let features = describe(&g);
+    assert features[0] == 50 && edges(&g) == 156 && core(&g) == 28;
+    assert color::exact(&g,&mut colors) == 9;
+    let mut visits = [0usize;3];
+    assert !maps::neighborhood(&mut t,&mut g,&colors,2,&mut visits);
+    assert visits[2] == 120 && visits[1] == 14326 && visits[0] > 0;
+    let mut check = [0usize;1568];
+    maps::generate(&mut check,31);
+    assert check == t;
+    let mut original = [0u64;28];
+    maps::graph(&check,&mut original);
+    assert original == g && color::proper(&g,&colors,9);
+}

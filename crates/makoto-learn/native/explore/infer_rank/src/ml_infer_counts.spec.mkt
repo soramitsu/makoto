@@ -1,0 +1,66 @@
+use ml_error::Error;
+use ml_extended::Tail;
+use ml_infer::{Alternative, Options, Test};
+use ml_sum::Pair;
+
+/// Exact distributions of rank statistics, as whole numbers of equally probable arrangements.
+///
+/// Element `i` of a list of counts is the number of arrangements with the value `i`. All counts
+/// here are below 2^127, so 128 bits hold them.
+
+/// Fill `v` with the numbers of ways to choose `m` of `m + n` places in a row so that `i` pairs
+/// of a chosen and an earlier free place exist. This is the distribution of the statistic of Mann
+/// and Whitney without ties. For the whole of it `v` has `m n + 1` elements. The caller sees to
+/// it that the total fits: it does for `m n` up to 4096.
+pub fn choices(v: &mut [u128], m: usize, n: usize)
+    ensures v.len() == old(v).len()
+    ensures m == 0 && v.len() > 0 ==> v[0] == 1;
+
+example choices([0u128, 0, 0] => [1, 1, 1], 1, 2);
+example choices([7u128] => [0], 0, 2) forbids ();
+
+/// The same when places are tied, for twice the statistic. `sizes` holds the numbers of tied
+/// places from the first group to the last, and their sum is `m` plus the free places. A pair in
+/// one group counts 1, and a pair with the free place in an earlier group counts 2. For the whole
+/// distribution `v` has `2 m n + 1` elements. `Error::Limit` for more than 65535 places and for
+/// `m` above their number.
+pub fn tied_choices(v: &mut [u128], sizes: &[usize], m: usize) -> Result<(), Error>
+    uses alloc
+    ensures v.len() == old(v).len()
+    ensures m > 65535 ==> is_err(result);
+
+example tied_choices([0u128, 0, 0, 0, 0] => [0, 2, 0, 0, 1], [2, 1], 1) == Ok(());
+example tied_choices([0u128] => [0], [2, 1], 65536) != Ok(());
+
+/// Fill `v` with the number of subsets of `weights` that have the sum `i`. For all sums `v` has one
+/// element more than the sum of the weights. The numbers fit for up to 127 weights.
+pub fn subsets(v: &mut [u128], weights: &[usize])
+    ensures v.len() == old(v).len()
+    ensures weights.len() == 0 && v.len() > 0 ==> v[0] == 1;
+
+example subsets([0u128, 0, 0, 0, 0, 0, 0] => [1, 1, 1, 2, 1, 1, 1], [1, 2, 3]);
+example subsets([7u128] => [0], []) forbids ();
+
+/// The probability of a value at least as extreme as `at`: of at most `at` for `Less`, of at
+/// least `at` for `Greater`, and for `TwoSided` of a value at least as far as `at` from the
+/// middle of the list, which is the mean of all statistics here.
+pub fn exact_tail(counts: &[u128], at: usize, side: Alternative) -> Tail;
+
+/// Put that probability in a result. The logarithm of one next to 1 comes from the other counts, so
+/// it keeps its digits.
+pub fn put_exact(r: &mut Test, counts: &[u128], at: usize, side: Alternative);
+
+/// The greatest `c` for which the first `c` counts together have at most the probability `q`.
+pub fn reach(counts: &[u128], q: f64) -> usize;
+
+/// The same `c` for a statistic with this mean and variance, from the normal distribution. With
+/// `half`, a value is taken for the range half a step around it.
+pub fn reach_of_normal(mean: Pair, variance: Pair, q: f64, half: bool) -> usize;
+
+/// Set the probability from the normal distribution for a statistic that lies `d` from its mean.
+/// With `o.continuity` it is first moved half a step toward the mean, and for `TwoSided` not
+/// past it.
+pub fn put_normal(r: &mut Test, d: Pair, variance: Pair, o: Options);
+
+/// A whole number as a pair, rounded to its 106 bits.
+pub fn wide(v: u128) -> Pair;

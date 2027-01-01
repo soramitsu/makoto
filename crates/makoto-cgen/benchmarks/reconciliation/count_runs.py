@@ -7,19 +7,14 @@ All 17 elapsed comparisons must pass independently for --require-faster.
 The execution-order diagnostics do not affect the gate.
 """
 import argparse
-from contextlib import redirect_stdout
-from dataclasses import replace
 import json
 from pathlib import Path
-import sys
 
 import grouped_runs
 import local_ref
 import mixes
 import paired_stats
 import room_chain
-import room_controls
-from run import check_timing
 
 
 REFERENCES = {"difference": local_ref.DIFFERENCE}
@@ -29,28 +24,6 @@ CHAIN_CODE = {
     "original": "e1bb56b337d510270ad5c4d31433d1b8e0be47425a7eadbcfe9513653ddae9b7",
     "difference": "2e3f9b131d6fd8e806d6ab5088fc922faae2078ce95f94777e34855ada140661",
 }
-
-
-def measure(base, folder):
-    fixture = mixes.count_fixture(base)
-    candidate = replace(fixture, reference=local_ref.DIFFERENCE)
-    body = mixes.check_inputs(base, candidate)
-    meta = grouped_runs.load(base)
-    check_timing(base, meta)
-    mixes.require(meta["thread_cpu"] and meta["samples"] % 4 == 0, "incomplete primary run")
-    mixes.require(grouped_runs.rust_body(base / "measure") == CHAIN_CODE["original"],
-                  "changed primary Rust loop")
-    folder.mkdir()
-    controls = folder / "comparisons/difference"
-    controls.mkdir(parents=True)
-    for label in room_chain.RUNS:
-        mixes.measure(base, controls / label, meta["samples"], body, candidate)
-    room_chain.check(base, controls / "chain", measure=True, fixture=candidate)
-    edge = folder / "edges/difference"
-    edge.mkdir(parents=True)
-    # Keep the CLI output valid JSON or Markdown even on a fresh run.
-    with redirect_stdout(sys.stderr):
-        room_controls.run(base, fixture, edge, reference=candidate.reference)
 
 
 def check(base, folder):
@@ -98,15 +71,11 @@ def markdown(result):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("primary", type=Path, help="count-run primary archive")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--out", type=Path, help="run a fresh comparison on Apple ARM64")
-    mode.add_argument("--replay", type=Path, help="read retained data without running binaries")
+    parser.add_argument("--replay", type=Path, required=True, help="read retained data without running binaries")
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--require-faster", action="store_true", help="exit 2 on any missed gate")
     args = parser.parse_args()
-    if args.out:
-        measure(args.primary, args.out)
-    summary = check(args.primary, args.out or args.replay)
+    summary = check(args.primary, args.replay)
     if args.markdown:
         print(markdown(summary), end="")
     else:

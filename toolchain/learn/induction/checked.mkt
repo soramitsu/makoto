@@ -1,0 +1,729 @@
+// Checked whole-word induction with an external teacher. Only a cache miss
+// returns OPEN to the caller. Keep candidate programs private until a
+// complete probe pass and any repair or refit have succeeded.
+use program::Step;
+use search::Stats;
+use panels::Stream;
+use ledger::Ledger;
+use refinement::Coverage;
+
+pub const AUTO: usize = 0;
+pub const EXHAUSTIVE: usize = 1;
+pub const BOUNDARY: usize = 2;
+
+pub const GUIDED: usize = 3;
+pub const OPAQUE: usize = 4;
+pub const FEEDBACK: usize = 5;
+pub const BIT: usize = 6;
+pub const MAX_OPAQUE_QUERIES: usize = 131072;
+
+const LIMIT: usize = 65536;
+const TRAIN: usize = 0;
+const ENUMERATE: usize = 1;
+const EDGES: usize = 2;
+const RELATED: usize = 3;
+const GRID: usize = 4;
+
+const PRODUCT: usize = 5;
+const EXPLORE: usize = 6;
+const RANGE: usize = 7;
+const NEIGHBORS: usize = 8;
+const SWEEP: usize = 9;
+
+pub struct Session {
+    pub stats: Stats,
+    pub coverage: Coverage,
+    pub error: Vec<u8>,
+    status: usize,
+    phase: usize,
+    pending: bool,
+    request: [u64;4],
+    widths: Vec<usize>,
+    rows: Vec<u64>,
+    labels: Vec<u64>,
+    options: Vec<usize>,
+    table: Vec<usize>,
+    output: usize,
+    ranking: usize,
+    budget: usize,
+    policy: usize,
+    bits: usize,
+    book: Ledger,
+    initial: usize,
+    calls: usize,
+    trace: Vec<u64>,
+    replies: Vec<u64>,
+    code: Vec<usize>,
+    revised: Vec<usize>,
+    selected: usize,
+    cursor: usize,
+    stream: Stream,
+    shifts: Vec<usize>,
+    limit: usize,
+    values: [u64;64],
+    nvalues: usize,
+    points: [u64;20],
+    hits: usize,
+    first_label: u64,
+    verified: usize,
+    hint: hints::Stream,
+    explorer: exploration::Stream,
+    interval: intervals::Probe,
+    sweep: ordered::Sweep,
+    signals: Vec<u64>,
+    probe: bit_probe::Probe,
+    attempts: usize,
+    prefix: bool,
+    deferred: bool,
+    late: bool,
+    late_hit: bool,
+}
+
+fn stop(s: &mut Session, status: usize, message: &[u8]) -> usize uses alloc {
+    s.status = status;
+    s.pending = false;
+    s.stats.selected = 0;
+    if vec_try_reserve(&mut s.error,message.len()) {
+        for i in 0usize..message.len() { vec_push(&mut s.error,message[i]); }
+    }
+    status
+}
+
+fn failure(s: &mut Session, status: usize) -> usize uses alloc {
+    if status == bank::WORK {
+        return stop(&mut s,status,b"program induction exhausted its work budget");
+    }
+    if status == bank::SPACE {
+        return stop(&mut s,status,b"program induction exceeded its storage limit");
+    }
+    stop(&mut s,bank::INVALID,b"invalid unsigned program observations")
+}
+
+fn fits(value: u64, width: usize) -> bool {
+    value <= (u64::MAX >> ((64-width) as u32))
+}
+
+// Pairs of field positions delimit a tag and its exclusive payload end.
+// Training rows must be canonical already. Generated requests normalize
+// absent payloads before looking up an answer or calling the teacher.
+fn canonical(row: &[u64], options: &[usize]) -> bool {
+    for i in 0usize..options.len()/2 {
+        let tag = options[2*i];
+        if row[tag] == 0 {
+            for j in tag+1..options[2*i+1] { if row[j] != 0 { return false; } }
+        }
+    }
+    true
+}
+
+fn prepare(s: &mut Session, widths: &[usize], rows: &[u64], labels: &[u64],
+           table: &[usize], options: &[usize]) -> usize uses alloc {
+    let n = widths.len();
+    if s.budget == 0 || s.budget > 16777216 {
+        return stop(&mut s,bank::INVALID,b"induction work budget must be in 1..=16777216");
+    }
+    if s.policy > BIT || s.ranking > 2
+        || (s.ranking != 0 && table.len() == 0) || !costs::valid(&table)
+        || n == 0 || n > 4 || labels.len() < 2 || labels.len() > 256 || rows.len() != n*labels.len()
+        || (s.ranking == 2 && n > 3)
+        || s.output == 1 || !program::supported(s.output) {
+        return failure(&mut s,bank::INVALID);
+    }
+    for i in 0usize..n {
+        if !program::supported(widths[i]) { return failure(&mut s,bank::INVALID); }
+        s.bits += widths[i];
+    }
+    if options.len()%2 != 0 { return stop(&mut s,bank::INVALID,b"invalid optional input layout"); }
+    for i in 0usize..options.len()/2 {
+        let tag = options[2*i];
+        let end = options[2*i+1];
+        if tag >= n || widths[tag] != 1 || tag+1 >= end || end > n {
+            return stop(&mut s,bank::INVALID,b"invalid optional input layout");
+        }
+    }
+    if s.policy == EXHAUSTIVE && s.bits > 16 {
+        return stop(&mut s,bank::INVALID,b"exhaustive counterexamples require at most 16 input bits");
+    }
+    if !vec_try_reserve(&mut s.widths,n) || !vec_try_reserve(&mut s.rows,rows.len())
+        || !vec_try_reserve(&mut s.labels,labels.len()) || !vec_try_reserve(&mut s.options,options.len())
+        || !vec_try_reserve(&mut s.table,table.len()) || !vec_try_reserve(&mut s.replies,1037)
+        || !vec_try_reserve(&mut s.shifts,64) { return failure(&mut s,bank::SPACE); }
+    for j in 0usize..n { vec_push(&mut s.widths,widths[j]); }
+    for j in 0usize..options.len() { vec_push(&mut s.options,options[j]); }
+    for j in 0usize..table.len() { vec_push(&mut s.table,table[j]); }
+    for i in 0usize..labels.len() {
+        if !canonical(&rows[n*i..n*(i+1)],&options) {
+            return stop(&mut s,bank::INVALID,b"invalid or unpadded input record");
+        }
+        if !fits(labels[i],s.output) { return failure(&mut s,bank::INVALID); }
+        for j in 0usize..n {
+            if !fits(rows[n*i+j],widths[j]) { return failure(&mut s,bank::INVALID); }
+            vec_push(&mut s.rows,rows[n*i+j]);
+        }
+        vec_push(&mut s.labels,labels[i]);
+        let id = ledger::find(&s.book,&rows[n*i..n*(i+1)]);
+        if id < s.book.labels.len() {
+            if s.book.labels[id] != labels[i] {
+                return stop(&mut s,bank::INVALID,b"inconsistent whole-value observations");
+            }
+        } else if !ledger::add(&mut s.book,&rows[n*i..n*(i+1)],labels[i]) { return failure(&mut s,bank::SPACE); }
+    }
+    s.initial = s.book.labels.len();
+    bank::OPEN
+}
+
+fn configure(s: &mut Session, values: &[u64], image: &[u8], root: usize) -> usize uses alloc {
+    if s.policy == GUIDED {
+        let count = operands::values(&image,root,&mut s.values[0..32]);
+        match count {
+            Some(n) => { s.nvalues = n; },
+            None => return stop(&mut s,bank::INVALID,b"guided counterexamples require a checked teacher"),
+        }
+    }
+    if s.policy == OPAQUE {
+        let message = b"opaque probes require at most 64 distinct unsigned values";
+        if values.len() > 64 { return stop(&mut s,bank::INVALID,&message); }
+        for i in 0usize..values.len() {
+            for j in 0usize..i {
+                if values[i] == values[j] { return stop(&mut s,bank::INVALID,&message); }
+            }
+            s.values[i] = values[i];
+        }
+        s.nvalues = values.len();
+    }
+    if s.policy == OPAQUE || s.policy == FEEDBACK || s.policy == BIT {
+        if s.limit < LIMIT || s.limit > MAX_OPAQUE_QUERIES {
+            return stop(&mut s,bank::INVALID,b"opaque query limit must be in 65536..=131072");
+        }
+    }
+    bank::OPEN
+}
+
+pub fn start(widths: &[usize], rows: &[u64], labels: &[u64], output: usize,
+             ranking: usize, budget: usize, table: &[usize], policy: usize,
+             options: &[usize]) -> Session uses alloc {
+    begin(&widths,&rows,&labels,output,ranking,budget,&table,policy,&options,&rows[0..0],LIMIT,b"",0,false)
+}
+
+// As for operands::values, the input is the checked Core of the teacher.
+// Keep only the comparison operands. The caller still answers every miss.
+pub fn guided(widths: &[usize], rows: &[u64], labels: &[u64], output: usize,
+              ranking: usize, budget: usize, table: &[usize], options: &[usize],
+              image: &[u8], root: usize) -> Session uses alloc {
+    begin(&widths,&rows,&labels,output,ranking,budget,&table,GUIDED,&options,&rows[0..0],LIMIT,&image,root,false)
+}
+
+pub fn opaque(widths: &[usize], rows: &[u64], labels: &[u64], output: usize,
+              ranking: usize, budget: usize, table: &[usize], options: &[usize],
+              values: &[u64], limit: usize) -> Session uses alloc {
+    begin(&widths,&rows,&labels,output,ranking,budget,&table,OPAQUE,&options,&values,limit,b"",0,false)
+}
+
+pub fn feedback(widths: &[usize], rows: &[u64], labels: &[u64], output: usize,
+                ranking: usize, budget: usize, table: &[usize], options: &[usize],
+                limit: usize) -> Session uses alloc {
+    begin(&widths,&rows,&labels,output,ranking,budget,&table,FEEDBACK,&options,&rows[0..0],limit,b"",0,true)
+}
+
+pub fn bit(widths: &[usize], rows: &[u64], labels: &[u64], output: usize,
+           ranking: usize, budget: usize, table: &[usize], options: &[usize],
+           limit: usize) -> Session uses alloc {
+    begin(&widths,&rows,&labels,output,ranking,budget,&table,BIT,&options,&rows[0..0],limit,b"",0,true)
+}
+
+fn begin(widths: &[usize], rows: &[u64], labels: &[u64], output: usize,
+         ranking: usize, budget: usize, table: &[usize], policy: usize, options: &[usize],
+         values: &[u64], limit: usize, image: &[u8], root: usize, comparisons: bool) -> Session uses alloc {
+    let mut s = Session { stats: search::zero(), coverage: refinement::empty(), error: vec_new(),
+        status: bank::OPEN, phase: TRAIN, pending: false, request: [0u64;4],
+        widths: vec_new(), rows: vec_new(), labels: vec_new(), options: vec_new(), table: vec_new(),
+        output: output, ranking: ranking, budget: budget, policy: policy, bits: 0,
+        book: ledger::new(&widths), initial: 0, calls: 0, trace: vec_new(), replies: vec_new(),
+        code: vec_new(), revised: vec_new(), selected: 0, cursor: 0,
+        stream: panels::grid(&widths,0), shifts: vec_new(),
+        limit: limit, values: [0u64;64], nvalues: 0, points: [0u64;20], hits: 0,
+        first_label: 0, verified: 0, hint: hints::isolated(&widths,&rows[0..0],0),
+        explorer: exploration::start(&widths,&rows,0), interval: intervals::empty(),
+        sweep: ordered::start(&widths,0), signals: vec_new(), probe: bit_probe::start(&widths,0,false),
+        attempts: 0, prefix: false, deferred: false, late: false, late_hit: false };
+    if policy == BIT && !comparisons {
+        let unused = stop(&mut s,bank::INVALID,b"bit counterexamples require a comparison teacher");
+        return s;
+    }
+    if policy == FEEDBACK && !comparisons {
+        let unused = stop(&mut s,bank::INVALID,b"feedback counterexamples require a comparison teacher");
+        return s;
+    }
+    if configure(&mut s,&values,&image,root) != bank::OPEN { return s; }
+    let status = prepare(&mut s,&widths,&rows,&labels,&table,&options);
+    assert status == s.status;
+    s
+}
+
+// Each option tag is tested on the original request. This keeps the
+// normalization independent of the order of nested payload ranges.
+fn normalize(row: &mut [u64], options: &[usize]) {
+    let mut clear = 0usize;
+    for i in 0usize..options.len()/2 {
+        let tag = options[2*i];
+        if row[tag] == 0 {
+            for j in tag+1..options[2*i+1] { clear = clear | (1usize << (j as u32)); }
+        }
+    }
+    for j in 0usize..row.len() {
+        if (clear & (1usize << (j as u32))) != 0 { row[j] = 0; }
+    }
+}
+
+// Remember up to five distinct canonical disagreements in proposal order.
+// The fifth rules out point repair. Keep every label in the ledger for
+// whole-cache verification, including new misses found by context checks.
+fn record(s: &mut Session, value: u64) {
+    if s.hits == 5 { return; }
+    let n = s.widths.len();
+    for i in 0usize..s.hits {
+        let mut j = 0usize;
+        while j < n && s.request[j] == s.points[n*i+j] { j += 1; }
+        if j == n { return; }
+    }
+    if s.hits == 0 { s.first_label = value; }
+    for j in 0usize..n { s.points[n*s.hits+j] = s.request[j]; }
+    s.hits += 1;
+}
+
+fn distance(s: &mut Session, k: usize) uses alloc {
+    if k <= 1 { return; }
+    for i in 0usize..s.shifts.len() { if s.shifts[i] == k { return; } }
+    vec_push(&mut s.shifts,k);
+}
+
+// Both cached and newly supplied answers steer the same probe sequence.
+// Count only actual teacher calls and their newly discovered disagreements.
+fn observe(s: &mut Session, value: u64, signal: u64, fresh: bool) -> bool uses alloc {
+    if s.phase == TRAIN { vec_push(&mut s.replies,value); return true; }
+    if s.phase == ENUMERATE || s.phase == GRID || s.policy == BOUNDARY { return true; }
+    let forecast = bank::prediction(&s.code,&s.request[0..s.widths.len()]);
+    let wrong = match forecast {
+        Some(x) => x != value as u128,
+        None => { let unused = failure(&mut s,bank::SPACE); return false; },
+    };
+    if wrong {
+        if s.late && (s.phase == EDGES || s.phase == RELATED) { s.late_hit = true; }
+        if s.phase == RELATED { let k = s.stream.shift; distance(&mut s,k); }
+        if s.phase == EXPLORE { let k = s.explorer.shift; distance(&mut s,k); }
+        if s.phase != RANGE && s.phase != NEIGHBORS { record(&mut s,value); }
+        if fresh {
+            if s.phase == PRODUCT {
+                if s.policy == GUIDED { s.coverage.guided_found += 1; }
+                else { s.coverage.value_found += 1; }
+            } else if s.phase == SWEEP { s.coverage.feedback_found += 1; }
+            else if s.phase >= EXPLORE { s.coverage.opaque_found += 1; }
+        }
+    }
+    let mut accepted = true;
+    if s.phase == SWEEP {
+        if s.policy == BIT { accepted = respond(&mut s.probe,signal,wrong && fresh); }
+        else { accepted = ordered::answer(&mut s.sweep,signal); }
+    }
+    if s.phase == PRODUCT || s.phase == NEIGHBORS { accepted = hints::answer(&mut s.hint,wrong); }
+    if s.phase == EXPLORE { accepted = exploration::answer(&mut s.explorer,wrong); }
+    if s.phase == RANGE { accepted = intervals::answer(&mut s.interval,value,wrong); }
+    if !accepted { let unused = failure(&mut s,bank::INVALID); }
+    accepted
+}
+
+// Only fresh records proposed by the bit sweep request a signal.
+// Keep cached label-only records distinct from observed false bits.
+pub fn requested(s: &Session) -> bool {
+    s.pending && s.policy == BIT && s.phase == SWEEP
+}
+
+pub fn answer_bit(s: &mut Session, value: u64, bit: Option<bool>) -> bool uses alloc {
+    if !s.pending || s.status != bank::OPEN { return false; }
+    if s.policy != BIT || requested(&s) != (bit != None) {
+        let unused = stop(&mut s,bank::INVALID,b"expected exactly one feedback bit on requested probes only");
+        return false;
+    }
+    let signal = if bit == None { 0u64 } else if bit == Some(true) { 2u64 } else { 1u64 };
+    accept(&mut s,value,signal)
+}
+
+fn respond(p: &mut bit_probe::Probe, signal: u64, wrong: bool) -> bool uses alloc {
+    if signal == 0 { return bit_probe::answer(&mut p,None,wrong); }
+    bit_probe::answer(&mut p,Some(signal == 2),wrong)
+}
+
+pub fn answer(s: &mut Session, value: u64) -> bool uses alloc {
+    if s.policy == BIT { return answer_bit(&mut s,value,None); }
+    if !s.pending || s.status != bank::OPEN { return false; }
+    if s.policy == FEEDBACK {
+        let unused = stop(&mut s,bank::INVALID,b"expected a comparison teacher response");
+        return false;
+    }
+    accept(&mut s,value,0)
+}
+
+// A trace contains only the first 32 executed comparison orderings.
+// Each fits two bits, earliest first. Zero denotes an absent observation.
+fn encode(orders: &[u8]) -> Option<u64> {
+    let mut bits = 0u64;
+    let count = if orders.len() < 32 { orders.len() } else { 32usize };
+    for i in 0usize..count {
+        let order = orders[i];
+        if order < 1 || order > 3 { return None; }
+        bits = bits | ((order as u64) << ((2*i) as u32));
+    }
+    Some(bits)
+}
+
+pub fn answer_orders(s: &mut Session, value: u64, orders: &[u8]) -> bool uses alloc {
+    if !s.pending || s.status != bank::OPEN { return false; }
+    if s.policy != FEEDBACK {
+        let unused = stop(&mut s,bank::INVALID,b"unexpected comparison teacher response");
+        return false;
+    }
+    let signal = match encode(&orders) {
+        Some(bits) => bits,
+        None => {
+            let unused = stop(&mut s,bank::INVALID,b"invalid comparison ordering");
+            return false;
+        },
+    };
+    accept(&mut s,value,signal)
+}
+
+fn accept(s: &mut Session, value: u64, signal: u64) -> bool uses alloc {
+    if !s.pending || s.status != bank::OPEN { return false; }
+    s.pending = false;
+    if !fits(value,s.output) {
+        let unused = stop(&mut s,bank::INVALID,b"counterexample exceeded the result type");
+        return false;
+    }
+    if !ledger::add(&mut s.book,&s.request[0..s.widths.len()],value) {
+        let unused = failure(&mut s,bank::SPACE);
+        return false;
+    }
+    if s.policy == FEEDBACK || s.policy == BIT {
+        if !vec_try_reserve(&mut s.signals,1) {
+            let unused = failure(&mut s,bank::SPACE);
+            return false;
+        }
+        vec_push(&mut s.signals,signal);
+    }
+    observe(&mut s,value,signal,true)
+}
+
+pub fn reject(s: &mut Session, message: &[u8]) -> bool uses alloc {
+    if !s.pending || s.status != bank::OPEN { return false; }
+    let unused = stop(&mut s,bank::INVALID,&message);
+    true
+}
+
+fn staged(s: &Session) -> bool {
+    if s.policy != BIT || s.labels.len() < 2 || s.widths.len() < 2 { return false; }
+    for j in 0usize..s.widths.len() { if s.widths[j] < 16 { return false; } }
+    true
+}
+
+fn ordinary(s: &mut Session, prefix: bool) {
+    s.phase = EDGES;
+    s.prefix = prefix;
+    let n = s.widths.len();
+    let rows = if prefix { n } else { s.rows.len() };
+    let limit = if prefix { 24*n*n } else { 4096usize };
+    let left = s.limit-s.calls;
+    let allowance = if left < limit { left } else { limit };
+    s.stream = panels::boundary(&s.widths,&s.rows[0..rows],allowance);
+}
+
+// On wide records, defer most label-only checks until the first sweep
+// has had a chance to fill the four correction slots. An early hit
+// finishes those checks immediately. A late ordinary discrepancy may
+// justify one retry using only the unused part of the 4096 attempts.
+fn bit_pass(s: &mut Session, remaining: usize) -> bool uses alloc {
+    if s.phase == SWEEP {
+        if s.deferred && !(s.coverage.feedback_found == 4 && s.hits <= 4) {
+            s.deferred = false;
+            s.late = true;
+            ordinary(&mut s,false);
+            return true;
+        }
+        return false;
+    }
+    if s.phase != RELATED { return false; }
+    if s.prefix {
+        if s.hits != 0 { ordinary(&mut s,false); return true; }
+        s.deferred = true;
+        s.prefix = false;
+    }
+    let mut limit = remaining;
+    if s.late {
+        if !s.late_hit || s.hits > 2 || s.attempts >= 4096 { return false; }
+        if limit > 4096-s.attempts { limit = 4096-s.attempts; }
+    }
+    if s.hits > 4 || limit == 0 { return false; }
+    s.phase = SWEEP;
+    s.probe = bit_probe::start(&s.widths,limit,s.hits != 0);
+    true
+}
+
+fn propose(s: &mut Session) -> bool uses alloc {
+    let n = s.widths.len();
+    if s.phase == TRAIN {
+        let mut code: Vec<Step> = vec_new();
+        let status = interventions::resume_ranked(&s.rows,&s.labels,&s.widths,s.output,s.ranking,
+            s.budget,&s.table,&s.replies,&mut s.trace,&mut s.stats,&mut code);
+        s.stats.queries = s.calls;
+        if status == bank::OPEN {
+            let pos = s.trace.len()-n;
+            for j in 0usize..n { s.request[j] = s.trace[pos+j]; }
+            return true;
+        }
+        if status != bank::FOUND {
+            let unused = failure(&mut s,status);
+            return false;
+        }
+        if !bank::save(&code,&mut s.code) {
+            let unused = failure(&mut s,bank::SPACE);
+            return false;
+        }
+        if s.policy == OPAQUE { s.coverage.probe_values = s.nvalues; }
+        s.selected = s.stats.selected;
+        s.stats.selected = 0;
+        if s.policy != BOUNDARY && s.bits <= 16 { s.phase = ENUMERATE; }
+        else {
+            let prefix = staged(&s);
+            ordinary(&mut s,prefix);
+        }
+    }
+    if s.phase == ENUMERATE {
+        if s.cursor == (1usize << (s.bits as u32)) { return false; }
+        let mut value = s.cursor as u64;
+        for k in 0usize..n {
+            let j = n-1-k;
+            let bits = s.widths[j] as u32;
+            s.request[j] = value & ((1u64 << bits)-1);
+            value = value >> bits;
+        }
+        s.cursor += 1;
+        return true;
+    }
+    if s.phase == SWEEP {
+        if s.hits > 4 { return false; }
+        let status = if s.policy == BIT {
+            bit_probe::next(&mut s.probe,&mut s.request[0..n])
+        } else { ordered::next(&mut s.sweep,&mut s.request[0..n]) };
+        if s.policy == BIT && status == bank::OPEN { s.attempts += 1; }
+        if status == bank::OPEN { return true; }
+        if status != bank::FOUND { let unused = failure(&mut s,status); }
+        return false;
+    }
+    if s.phase == EXPLORE {
+        let status = exploration::next(&mut s.explorer,&mut s.request[0..n]);
+        if status == bank::OPEN { return true; }
+        if status != bank::FOUND { let unused = failure(&mut s,status); }
+        return false;
+    }
+    if s.phase == RANGE {
+        let status = intervals::next(&mut s.interval,s.limit-s.calls,&mut s.request[0..n]);
+        if status == bank::OPEN { return true; }
+        if status == bank::FOUND { return false; }
+        if status != intervals::NO_RANGE {
+            let unused = failure(&mut s,status);
+            return false;
+        }
+        s.phase = NEIGHBORS;
+        s.hint = hints::isolated(&s.widths,&s.points[0..n*s.hits],s.limit-s.calls);
+    }
+    if s.phase == PRODUCT || s.phase == NEIGHBORS {
+        return hints::next(&mut s.hint,&mut s.request[0..n]);
+    }
+    let length = if s.prefix { n } else { s.rows.len() };
+    while !panels::next(&mut s.stream,&s.widths,&s.rows[0..length],&mut s.request[0..n]) {
+        if s.phase == EDGES && s.policy != BOUNDARY {
+            s.phase = RELATED;
+            let remaining = s.limit-s.calls;
+            let cap = if remaining < 1024 { remaining } else { 1024usize };
+            s.stream = panels::related(&s.widths,&s.rows[0..length],cap);
+        } else {
+            if s.phase == GRID { s.coverage.grid_side = s.stream.side; }
+            return false;
+        }
+    }
+    true
+}
+
+// Finish one targeted pass at a time. A disagreement skips the grid.
+// Each new pass gets only the remaining allowance for external calls.
+fn advance(s: &mut Session) -> bool uses alloc {
+    let n = s.widths.len();
+    let left = s.limit-s.calls;
+    if s.phase == RELATED && s.hits <= 4 && s.nvalues != 0 {
+        if s.policy == GUIDED { s.coverage.guidance_values = s.nvalues; }
+        s.phase = PRODUCT;
+        s.hint = hints::combinations(&s.widths,&s.values[0..s.nvalues],left,&s.points[0..n*s.hits]);
+        return true;
+    }
+    if s.phase == PRODUCT || s.phase == NEIGHBORS {
+        if hints::complete(&s.hint) { s.verified = s.hits; return false; }
+    }
+    if s.policy == BIT && bit_pass(&mut s,left) { return true; }
+    if s.phase == RELATED && s.policy == FEEDBACK && s.hits <= 4 {
+        s.phase = SWEEP;
+        s.sweep = ordered::start(&s.widths,left);
+        return true;
+    }
+    if s.phase != RELATED && s.phase != PRODUCT && s.phase != EXPLORE && s.phase != SWEEP {
+        return false;
+    }
+    if s.policy == OPAQUE || s.policy == FEEDBACK || s.policy == BIT {
+        if s.hits == 0 && s.phase != EXPLORE {
+            s.phase = EXPLORE;
+            s.explorer = exploration::start(&s.widths,&s.rows,left);
+            return true;
+        }
+        if s.hits != 0 {
+            for j in 0usize..n { if s.widths[j] == 1 { return false; } }
+            s.phase = RANGE;
+            s.interval = intervals::start(&s.widths,&s.rows,s.output,&s.points[0..n*s.hits],s.first_label);
+            return true;
+        }
+    }
+    if s.hits != 0 { return false; }
+    s.phase = GRID;
+    s.stream = panels::grid(&s.widths,left);
+    true
+}
+
+// Local agreement only proposes a guard. Rejecting a range leaves the
+// original program intact for a shifted relation, point repair or refit.
+fn guards(s: &mut Session, code: &[Step]) -> usize uses alloc {
+    if s.phase == RANGE {
+        let mut ranged: Vec<Step> = vec_new();
+        if !intervals::candidate(&s.interval,&code,&mut ranged) { return bank::SPACE; }
+        let misses = program::mismatches(&ranged,&s.book.rows,s.widths.len(),&s.book.labels);
+        if misses == None { return bank::SPACE; }
+        if misses == Some(0usize) {
+            if !bank::save(&ranged,&mut s.revised) { return bank::SPACE; }
+            s.coverage.range_guards = 1;
+            return bank::FOUND;
+        }
+    }
+    let mut shifted_code: Vec<Step> = vec_new();
+    let mut status = bank::OPEN;
+    if s.shifts.len() != 0 {
+        status = shifted::candidate(&s.book,s.initial,&s.widths,s.output,&s.shifts,&code,&mut shifted_code);
+    } else if s.policy == BIT && s.coverage.feedback_found >= 3 {
+        // A bit transition can reveal a relation before the distance
+        // panel does. Only observed distances may seed a later refit.
+        let mut width = 1usize;
+        for i in 0usize..s.widths.len() {
+            if s.widths[i] > width { width = s.widths[i]; }
+        }
+        let mut shifts = [0usize;63];
+        for i in 1usize..width { shifts[i-1] = i; }
+        status = shifted::candidate(&s.book,s.initial,&s.widths,s.output,&shifts[0..width-1],
+                                    &code,&mut shifted_code);
+    }
+    if status == bank::FOUND {
+        if !bank::save(&shifted_code,&mut s.revised) { return bank::SPACE; }
+        s.coverage.shift_guards = 1;
+    }
+    status
+}
+
+fn finish(s: &mut Session) -> usize uses alloc {
+    if advance(&mut s) { return bank::OPEN; }
+    let mut code: Vec<Step> = vec_new();
+    let mut revised: Vec<Step> = vec_new();
+    if !bank::restore(&s.code,&mut code) { return failure(&mut s,bank::SPACE); }
+    s.coverage.checked = s.book.labels.len();
+    s.coverage.exhaustive = s.phase == ENUMERATE
+        || (s.bits <= 16 && s.coverage.checked == (1usize << (s.bits as u32)));
+    if (s.policy == OPAQUE || s.policy == FEEDBACK || s.policy == BIT) && s.hits != 0 {
+        let verdict = guards(&mut s,&code);
+        if verdict == bank::FOUND {
+            let misses = program::mismatches(&code,&s.book.rows,s.widths.len(),&s.book.labels);
+            match misses {
+                Some(n) => { s.coverage.found = n; },
+                None => return failure(&mut s,bank::SPACE),
+            }
+            s.stats.selected = s.selected;
+            s.status = bank::FOUND;
+            return bank::FOUND;
+        }
+        if verdict != bank::OPEN { return failure(&mut s,verdict); }
+    }
+    let status = refinement::finish(&s.book,s.initial,&s.rows,&s.labels,&s.widths,s.output,
+        s.ranking,s.budget,&s.table,&s.shifts,s.selected,s.verified,&mut s.stats,&mut s.coverage,
+        &mut code,&mut revised);
+    if status != bank::FOUND { return failure(&mut s,status); }
+    if revised.len() != 0 {
+        if !bank::save(&revised,&mut s.revised) { return failure(&mut s,bank::SPACE); }
+    } else if !bank::save(&code,&mut s.revised) { return failure(&mut s,bank::SPACE); }
+    s.status = bank::FOUND;
+    bank::FOUND
+}
+
+// A caller must answer or reject exactly one outstanding row. Repeated
+// calls after termination return the final status without more queries.
+pub fn next(s: &mut Session, row: &mut [u64]) -> usize uses alloc {
+    if s.status != bank::OPEN { return s.status; }
+    let n = s.widths.len();
+    if row.len() != n || s.pending { return failure(&mut s,bank::INVALID); }
+    while true {
+        while propose(&mut s) {
+            normalize(&mut s.request[0..n],&s.options);
+            let id = ledger::find(&s.book,&s.request[0..n]);
+            if id < s.book.labels.len() {
+                let value = s.book.labels[id];
+                // The initial records carry labels only. A later query
+                // reuses the exact trace that arrived with its label.
+                let signal = if (s.policy == FEEDBACK || s.policy == BIT) && id >= s.initial {
+                    s.signals[id-s.initial]
+                } else { 0u64 };
+                if !observe(&mut s,value,signal,false) { return s.status; }
+            } else {
+                if s.calls >= s.limit {
+                    return stop(&mut s,bank::INVALID,b"counterexamples exceeded the teacher query or storage budget");
+                }
+                s.calls += 1;
+                s.stats.queries = s.calls;
+                if s.phase != TRAIN { s.coverage.queries += 1; }
+                if s.phase == PRODUCT {
+                    if s.policy == GUIDED { s.coverage.guided_queries += 1; }
+                    else { s.coverage.value_queries += 1; }
+                } else if s.phase == SWEEP {
+                    s.coverage.feedback_queries += 1;
+                    if s.policy == BIT { s.coverage.feedback_bits += 1; }
+                } else if s.phase >= EXPLORE { s.coverage.opaque_queries += 1; }
+                s.pending = true;
+                for j in 0usize..n { row[j] = s.request[j]; }
+                return bank::OPEN;
+            }
+        }
+        if s.status != bank::OPEN { return s.status; }
+        let status = finish(&mut s);
+        if status != bank::OPEN { return status; }
+    }
+    bank::INVALID
+}
+
+pub fn publish(s: &Session, code: &mut Vec<Step>) -> bool uses alloc {
+    s.status == bank::FOUND && bank::restore(&s.revised,&mut code)
+}
+
+#[test]
+fn order_trace_preserves_the_first_32_positions_only() {
+    let mut orders = [3u8;33];
+    orders[0] = 1;
+    orders[1] = 2;
+    orders[32] = 0;
+    assert encode(&orders[0..0]) == Some(0u64);
+    assert encode(&orders[0..3]) == Some(57u64);
+    assert encode(&orders) == Some(u64::MAX-6);
+    orders[31] = 0;
+    assert encode(&orders) == None;
+    orders[31] = 4;
+    assert encode(&orders) == None;
+}

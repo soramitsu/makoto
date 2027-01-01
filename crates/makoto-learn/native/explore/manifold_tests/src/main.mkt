@@ -1,0 +1,594 @@
+// Checks of `ml_manifold`: the scores of an embedding, the Shepard diagram, graphs and starts.
+//
+// With a directory as argument 1 the program runs all checks and writes its inputs and results
+// to `tables.txt` there, which `verify.py` computes again. Without an argument it prints the
+// small tables only, which `verify.py` asks of the interpreter. `bench.py` passes `-` and a task.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_manifold;
+mod ml_manifold_judge;
+mod ml_manifold_links;
+mod ml_manifold_samples;
+mod ml_manifold_scores;
+mod ml_manifold_shepard;
+mod ml_manifold_text;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_set;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_columns;
+mod ml_stats_means;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_stats_weighted;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_manifold::{Start, begin, principal, random};
+use ml_manifold_judge::{alike, eighths};
+use ml_manifold_links::{Blend, blended, largest, members, parts, restricted};
+use ml_manifold_samples::{Sample, clusters};
+use ml_manifold_scores::{Faithfulness, faithfulness, largest_k};
+use ml_manifold_shepard::{Shepard, shepard};
+use ml_manifold_text::{counts, floats, same, same_counts};
+use ml_matrix::{Matrix, assemble, copied, from_vec, zeros};
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{Links, link};
+use ml_neighbors_graph::graph;
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, below, permutation, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_text::parse_uint;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(1) {
+        Ok(a) => { if ml_text::equal(&a, "-") { bench() } else { all(&mut r, &a) } }
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { small() } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+/// The small tables, for the interpreter.
+fn small() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    print_str("all checks and tables");
+    println();
+    edges(&mut r)?;
+    closed_forms(&mut r)?;
+    order_free(&mut r)?;
+    refusals(&mut r)?;
+    starts(&mut r)?;
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    large_tables(&mut b)?;
+    let text = b.finish()?;
+    let mut path = ml_vec::copied(&directory)?;
+    ml_vec::extend(&mut path, "/tables.txt")?;
+    let _n = write_file(&path, &text)?;
+    Ok(())
+}
+
+// Data
+
+/// The first two columns with another multiple of 1/8 up to `size` added.
+fn shaken(x: &Matrix, size: u64, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..x.rows {
+        for j in 0..2usize {
+            let at = match ml_matrix::get(&x, i, j) {
+                Some(a) => a,
+                None => 0.0,
+            };
+            let k = below(&mut g, 2 *% size +% 1);
+            push(&mut v, at + ((k as% f64) - (size as% f64)) / 8.0)?;
+        }
+    }
+    from_vec(v, x.rows, 2)
+}
+
+// Tables
+
+fn score_case(
+    b: &mut Buffer,
+    seed: u64,
+    n: usize,
+    d: usize,
+    size: u64,
+    k: usize,
+    metric: &Metric,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let x = eighths(n, d, &mut g)?;
+    let y = shaken(&x, size, &mut g)?;
+    let s = faithfulness(&x, &metric, &y, k)?;
+    let shape = [n, d, k];
+    counts(&mut b, "score", &shape);
+    floats(&mut b, "x", &x.data);
+    floats(&mut b, "y", &y.data);
+    let whole = [s.trustworthiness, s.continuity, s.kept];
+    floats(&mut b, "whole", &whole);
+    floats(&mut b, "trust", &s.trust_of);
+    floats(&mut b, "continuity", &s.continuity_of);
+    floats(&mut b, "kept", &s.kept_of);
+    Ok(())
+}
+
+fn shepard_case(b: &mut Buffer, seed: u64, n: usize, d: usize, size: u64, most: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let x = eighths(n, d, &mut g)?;
+    let y = shaken(&x, size, &mut g)?;
+    let mut h = seeded(seed +% 1000);
+    let plain = Metric::Euclidean;
+    let s = shepard(&x, &plain, &y, most, &mut h)?;
+    let shape = [n, d, most, (seed +% 1000) as usize, s.pairs];
+    counts(&mut b, "shepard", &shape);
+    floats(&mut b, "x", &x.data);
+    floats(&mut b, "y", &y.data);
+    counts(&mut b, "first", &s.first);
+    counts(&mut b, "second", &s.second);
+    floats(&mut b, "original", &s.original);
+    floats(&mut b, "embedded", &s.embedded);
+    floats(&mut b, "fitted", &s.fitted);
+    let whole = [s.stress, s.scale, s.scaled_stress, s.order_stress, s.rank_correlation];
+    floats(&mut b, "whole", &whole);
+    Ok(())
+}
+
+fn drawn(g: &mut Rng, n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    below(&mut g, n)
+}
+
+/// A graph with up to `most` entries for each point, not symmetric and not in order.
+fn some_graph(n: usize, most: u64, g: &mut Rng) -> Result<Links, Error>
+    uses alloc
+{
+    let mut offsets: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    let mut ws: Vec<f64> = vec_new();
+    push(&mut offsets, 0usize)?;
+    for i in 0..n {
+        let count = drawn(&mut g, most +% 1);
+        let order = permutation(n, &mut g)?;
+        for t in 0..order.len() {
+            let j = if t < order.len() { order[t] } else { i };
+            if (t as u64) < count && j != i {
+                let w = below(&mut g, 1025);
+                push(&mut to, j)?;
+                push(&mut ws, (w as% f64) / 1024.0)?;
+            }
+        }
+        push(&mut offsets, to.len())?;
+    }
+    link(offsets, to, ws, n, n)
+}
+
+fn write_graph(b: &mut Buffer, g: &Links)
+    uses alloc
+{
+    counts(&mut b, "offsets", &g.offsets);
+    counts(&mut b, "indices", &g.indices);
+    floats(&mut b, "weights", &g.distances);
+}
+
+fn graph_case(b: &mut Buffer, seed: u64, n: usize, most: u64) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let l = some_graph(n, most, &mut g)?;
+    let shape = [n];
+    counts(&mut b, "graph", &shape);
+    write_graph(&mut b, &l);
+    let p = parts(&l)?;
+    counts(&mut b, "part", &p.part);
+    counts(&mut b, "sizes", &p.sizes);
+    let c = largest(&p.sizes);
+    let rows = members(&p, c)?;
+    counts(&mut b, "members", &rows);
+    let inside = restricted(&l, &rows)?;
+    write_graph(&mut b, &inside);
+    let mean = blended(&l, Blend::Mean)?;
+    write_graph(&mut b, &mean);
+    let fuzzy = blended(&l, Blend::Fuzzy)?;
+    write_graph(&mut b, &fuzzy);
+    Ok(())
+}
+
+fn start_case(b: &mut Buffer, seed: u64, n: usize, d: usize, dims: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let x = eighths(n, d, &mut g)?;
+    let y = principal(&x, dims, 0.5, &mut g)?;
+    let shape = [n, d, dims];
+    counts(&mut b, "start", &shape);
+    floats(&mut b, "x", &x.data);
+    floats(&mut b, "y", &y.data);
+    Ok(())
+}
+
+fn small_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let plain = Metric::Euclidean;
+    score_case(&mut b, 1, 9, 3, 6, 2, &plain)?;
+    score_case(&mut b, 2, 12, 2, 0, 5, &plain)?;
+    shepard_case(&mut b, 3, 8, 3, 4, 100)?;
+    shepard_case(&mut b, 4, 12, 3, 9, 20)?;
+    graph_case(&mut b, 5, 9, 2)?;
+    start_case(&mut b, 6, 10, 3, 2)
+}
+
+fn large_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let plain = Metric::Euclidean;
+    for t in 0..24usize {
+        let n = 3 +% 7 *% t;
+        let most = largest_k(n);
+        let k = if t % 3 == 0 { most } else { 1 +% t % (most +% 1) };
+        let at_most = if k < most { k } else { most };
+        score_case(&mut b, 100 +% (t as u64), n, 1 +% t % 5, (t as u64) % 9 *% 3, at_most, &plain)?;
+    }
+    // All the neighbours wrong and the ranks by sorting.
+    score_case(&mut b, 200, 300, 4, 40, 120, &plain)?;
+    score_case(&mut b, 201, 300, 4, 40, 5, &plain)?;
+    for t in 0..12usize {
+        let n = 2 +% 5 *% t;
+        shepard_case(
+            &mut b,
+            300 +% (t as u64),
+            n,
+            1 +% t % 4,
+            (t as u64) % 5 *% 4,
+            60 *% (1 +% t),
+        )?;
+        graph_case(&mut b, 400 +% (t as u64), 1 +% 6 *% t, (t as u64) % 4)?;
+        start_case(&mut b, 500 +% (t as u64), 1 +% 3 *% t, 1 +% t % 6, 1 +% t % 3)?;
+    }
+    Ok(())
+}
+
+// Checks
+
+fn ok_scores(r: Result<Faithfulness, Error>, trust: f64, continuity: f64, kept: f64) -> bool {
+    match r {
+        Ok(s) => s.trustworthiness == trust && s.continuity == continuity && s.kept == kept,
+        Err(_) => false,
+    }
+}
+
+fn failed_with(r: Result<Faithfulness, Error>, wanted: u8) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => status(e) == wanted,
+    }
+}
+
+fn column(v: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    from_vec(ml_vec::copied(&v)?, v.len(), 1)
+}
+
+fn closed_forms(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    // Five points on a line.
+    let line = [0.0, 1.0, 2.5, 4.5, 7.0];
+    let x = column(&line)?;
+    r.expect(
+        "an embedding that is the data",
+        ok_scores(faithfulness(&x, &plain, &x, 2), 1.0, 1.0, 1.0),
+    );
+    let turned = [0.0, -2.0, -5.0, -9.0, -14.0];
+    let y = column(&turned)?;
+    r.expect("turned and scaled", ok_scores(faithfulness(&x, &plain, &y, 2), 1.0, 1.0, 1.0));
+    // Four points: 0, 1, 10, 11 become 0, 10, 1, 11. Each has a wrong nearest neighbour, and
+    // n k (2 n - 3 k - 1) = 16.
+    let pairs = [0.0, 1.0, 10.0, 11.0];
+    let mixed = [0.0, 10.0, 1.0, 11.0];
+    let x = column(&pairs)?;
+    let y = column(&mixed)?;
+    // The wrong neighbours have the ranks 2, 3, 3 and 2, which gives 1 - 2 (1 + 2 + 2 + 1) / 16.
+    r.expect("two pairs torn apart", ok_scores(faithfulness(&x, &plain, &y, 1), 0.25, 0.25, 0.0));
+    let mut g = seeded(1);
+    let s = shepard(&x, &plain, &x, 100, &mut g)?;
+    r.expect("no stress", s.stress == 0.0 && s.scaled_stress == 0.0 && s.order_stress == 0.0);
+    r.expect("one scale", s.scale == 1.0 && s.rank_correlation == 1.0 && s.pairs == 6);
+    r.expect(
+        "the distances themselves",
+        same(&s.fitted, &s.embedded) && same(&s.original, &s.embedded),
+    );
+    let after = ml_random::next(&mut g);
+    r.expect("nothing drawn", after == first_draw(1));
+    Ok(())
+}
+
+fn first_draw(seed: u64) -> u64 {
+    let mut g = seeded(seed);
+    ml_random::next(&mut g)
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    // All points equal: neighbours by row number in both spaces.
+    let x = ml_matrix::constant(7, 3, 2.0)?;
+    let y = ml_matrix::constant(7, 2, -1.0)?;
+    r.expect("equal points", ok_scores(faithfulness(&x, &plain, &y, 3), 1.0, 1.0, 1.0));
+    let mut g = seeded(2);
+    let s = shepard(&x, &plain, &y, 100, &mut g)?;
+    r.expect(
+        "equal points, stress",
+        s.stress == 0.0 && s.scaled_stress == 0.0 && s.order_stress == 0.0,
+    );
+    r.expect("equal points, no correlation", s.rank_correlation != s.rank_correlation);
+    for n in 0..3usize {
+        let a = zeros(n, 2)?;
+        r.expect("too few points for k", failed_with(faithfulness(&a, &plain, &a, 1), 6));
+        let s = shepard(&a, &plain, &a, 5, &mut g)?;
+        r.expect("pairs of few points", s.pairs == s.first.len() && s.first.len() == n / 2);
+    }
+    r.expect(
+        "largest k",
+        largest_k(0) == 0 && largest_k(2) == 0 && largest_k(3) == 1 && largest_k(9) == 4,
+    );
+    Ok(())
+}
+
+fn failed<T>(outcome: &Result<T, Error>, code: u8) -> bool {
+    match outcome {
+        Ok(_) => false,
+        Err(e) => status(e) == code,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    let mut g = seeded(3);
+    let x = eighths(9, 3, &mut g)?;
+    let y = eighths(9, 2, &mut g)?;
+    let short = eighths(8, 2, &mut g)?;
+    r.expect("k of 0", failed_with(faithfulness(&x, &plain, &y, 0), 6));
+    r.expect("k at half the points", failed_with(faithfulness(&x, &plain, &y, 5), 6));
+    r.expect("the largest k", !failed_with(faithfulness(&x, &plain, &y, 4), 6));
+    r.expect("other rows", failed_with(faithfulness(&x, &plain, &short, 2), 5));
+    let mut bad = copied(&y)?;
+    if bad.data.len() > 5 {
+        poke(&mut bad.data, 5, NAN);
+    }
+    r.expect("a NaN in the embedding", failed_with(faithfulness(&x, &plain, &bad, 2), 6));
+    r.expect("a NaN in the data", failed_with(faithfulness(&bad, &plain, &y, 2), 6));
+    let outcome = shepard(&x, &plain, &bad, 4, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN in a sampled diagram", refused);
+    let outcome = shepard(&x, &plain, &y, 0, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a diagram of no pairs", refused);
+    let outcome = principal(&bad, 2, 1.0, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN in a start", refused);
+    let how = Start::Given(short);
+    let outcome = begin(&x, &how, 2, 1.0, &mut g);
+    let refused = failed(&outcome, 5);
+    r.expect("a given start of another size", refused);
+    Ok(())
+}
+
+fn poke(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Rows in another order give the scores of the points in that order, when no two distances
+/// are equal.
+fn order_free(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    let mut g = seeded(4);
+    let x = random(150, 5, 1.0, &mut g)?;
+    let y = random(150, 2, 1.0, &mut g)?;
+    let order = permutation(150, &mut g)?;
+    let u = take_rows(&x, &order)?;
+    let v = take_rows(&y, &order)?;
+    let a = faithfulness(&x, &plain, &y, 10)?;
+    let b = faithfulness(&u, &plain, &v, 10)?;
+    r.expect("rows in another order", a.trustworthiness == b.trustworthiness && a.kept == b.kept);
+    r.expect("points in another order", moved(&a.trust_of, &order, &b.trust_of));
+    // An embedding that has nothing to do with the data.
+    r.expect("chance", a.trustworthiness > 0.4 && a.trustworthiness < 0.6 && a.kept < 0.15);
+    Ok(())
+}
+
+fn moved(a: &[f64], order: &[usize], b: &[f64]) -> bool {
+    if b.len() != order.len() {
+        return false;
+    }
+    for t in 0..order.len() {
+        if t < b.len() && order[t] < a.len() {
+            if a[order[t]] != b[t] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn starts(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let x = ml_matrix::constant(6, 3, 2.0)?;
+    let a = principal(&x, 2, 1.0, &mut g)?;
+    let mut h = seeded(5);
+    let b = random(6, 2, 0.01, &mut h)?;
+    r.expect("equal rows get the faint numbers", same(&a.data, &b.data));
+    let one = eighths(1, 3, &mut g)?;
+    let a = principal(&one, 2, 1.0, &mut g)?;
+    r.expect("one row", a.rows == 1 && a.cols == 2);
+    let none = zeros(0, 3)?;
+    let a = principal(&none, 2, 1.0, &mut g)?;
+    r.expect("no row", a.rows == 0 && a.cols == 2);
+    let no_column = zeros(4, 0)?;
+    let a = principal(&no_column, 2, 1.0, &mut g)?;
+    r.expect("no column", a.rows == 4 && a.cols == 2);
+    // Equal rows stay together.
+    let x = eighths(12, 3, &mut g)?;
+    let twice = [0usize, 1, 2, 3, 4, 5, 0, 7];
+    let u = take_rows(&x, &twice)?;
+    let y = principal(&u, 2, 1.0, &mut g)?;
+    r.expect("a repeated row", y.data.len() == 16 && same(&y.data[0..2], &y.data[12..14]));
+    // Above 500 rows and columns the other solver gives the same directions.
+    let s: Sample = clusters(520, 3, 510, 40.0, &mut g)?;
+    let wide = principal(&s.x, 2, 1.0, &mut g)?;
+    let share = alike(&wide, &s.label, 1)?;
+    r.expect("a large table", wide.rows == 520 && share == 1.0);
+    let mut g1 = seeded(9);
+    let mut g2 = seeded(9);
+    let a = principal(&s.x, 2, 1.0, &mut g1)?;
+    let b = principal(&s.x, 2, 1.0, &mut g2)?;
+    r.expect("the same bits again", same(&a.data, &b.data));
+    Ok(())
+}
+
+// Timing
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let a = argument(i)?;
+    let n = parse_uint(&a)?;
+    Ok(n as usize)
+}
+
+/// `- 0|1 ROWS COLS K`: make the data, and with 1 also score an embedding of them.
+fn bench() -> Result<(), Error>
+    uses io, env, alloc
+{
+    let work = number(2)?;
+    let n = number(3)?;
+    let d = number(4)?;
+    let k = number(5)?;
+    if d == 0 {
+        return Err(Error::Domain);
+    }
+    let mut g = seeded(1);
+    let s = clusters(n, if d < 10 { d } else { 10 }, d, 6.0, &mut g)?;
+    let y = principal(&s.x, 2, 1.0, &mut g)?;
+    if work == 1 {
+        let plain = Metric::Euclidean;
+        let f = faithfulness(&s.x, &plain, &y, k)?;
+        print_uint(f64_to_bits(f.trustworthiness));
+        println();
+        print_uint((f.trustworthiness * 1000000.0) as% u64);
+        println();
+    }
+    Ok(())
+}

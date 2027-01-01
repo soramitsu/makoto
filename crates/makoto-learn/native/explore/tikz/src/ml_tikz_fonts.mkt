@@ -1,0 +1,319 @@
+use ml_label::{loaded, standard};
+use ml_label_fonts::{place, replacement};
+use ml_text::{is_digit, is_letter};
+use ml_vec::push;
+
+pub fn shelf(fonts: &[Loaded]) -> Result<Shelf, Error> {
+    let mut cuts: Vec<Cut> = vec_new();
+    let mut families: usize = 0;
+    for i in 0..fonts.len()
+        invariant cuts.len() == i
+    {
+        let mut family: usize = 0;
+        for j in 0..cuts.len() {
+            if j < fonts.len() && family == 0 && are_related(&fonts[j], &fonts[i]) {
+                family = cuts[j].family;
+            }
+        }
+        if family == 0 {
+            families = families +% 1;
+            family = families;
+        }
+        let face = face_of(fonts[i].style);
+        let stands = face_instead(&fonts[i], face);
+        push(&mut cuts, Cut { family: family, face: face, stands: stands })?;
+    }
+    let mut instead: [u16; 12] = [0; 12];
+    for i in 0..12usize
+        invariant fonts.len() == 0 ==> instead[0] == 0
+    {
+        if let Some(k) = replacement(&fonts, text_face(i)) {
+            instead[i] = k +% 1;
+        }
+    }
+    Ok(Shelf { cuts: cuts, instead: instead })
+}
+
+/// The first standard face whose place a font takes, or `own` where it takes none.
+fn face_instead(f: &Loaded, own: Face) -> Face {
+    for j in 0..12usize {
+        if f.instead[j] {
+            return text_face(j);
+        }
+    }
+    own
+}
+
+/// Face `i` of those for text, in the order of `Face`.
+fn text_face(i: usize) -> Face {
+    let faces = [
+        Face::Helvetica,
+        Face::HelveticaBold,
+        Face::HelveticaOblique,
+        Face::HelveticaBoldOblique,
+        Face::TimesRoman,
+        Face::TimesBold,
+        Face::TimesItalic,
+        Face::TimesBoldItalic,
+        Face::Courier,
+        Face::CourierBold,
+        Face::CourierOblique,
+        Face::CourierBoldOblique,
+    ];
+    if i < 12 { faces[i] } else { Face::Symbol }
+}
+
+/// Whether two fonts belong to one family. One without relatives has none.
+fn are_related(a: &Loaded, b: &Loaded) -> bool {
+    let mut same = a.family[0] > 0;
+    for i in 0..4usize {
+        same = same && a.family[i] == b.family[i];
+    }
+    same
+}
+
+/// A face with the weight and the slant of a style.
+fn face_of(style: u8) -> Face {
+    if style == 1 {
+        Face::HelveticaBold
+    } else if style == 2 {
+        Face::HelveticaOblique
+    } else if style == 3 {
+        Face::HelveticaBoldOblique
+    } else {
+        Face::Helvetica
+    }
+}
+
+pub fn cut_of(s: &Shelf, font: Font) -> Option<Cut> {
+    if let Some(k) = loaded(font) {
+        let at = k as usize;
+        return if at < s.cuts.len() { Some(s.cuts[at]) } else { None };
+    }
+    let Some(face) = standard(font) else {
+        return None;
+    };
+    let at = place(face);
+    if at < 12 {
+        let k = s.instead[at] as usize;
+        if k > 0 && k - 1 < s.cuts.len() {
+            return Some(s.cuts[k - 1]);
+        }
+    }
+    Some(Cut { family: 0, face: face, stands: face })
+}
+
+pub fn put_macro(b: &mut Buffer, family: usize) {
+    b.text("\\makotofont");
+    // The digits of a number without a zero, from the last to the first.
+    let mut letters: [u8; 14] = [0; 14];
+    let mut count: usize = 0;
+    let mut rest = family;
+    while rest > 0 && count < 14
+        invariant count <= 14
+        decreases 14 - count
+    {
+        rest = rest - 1;
+        letters[count] = 65 +% ((rest % 26) as u8);
+        rest = rest / 26;
+        count = count + 1;
+    }
+    while count > 0
+        invariant count <= 14
+        invariant b.data.len() >= old(b).data.len()
+        decreases count
+    {
+        count = count - 1;
+        b.byte(letters[count]);
+    }
+}
+
+/// The number of the first font of a family.
+fn first_of(s: &Shelf, family: usize) -> usize {
+    for i in 0..s.cuts.len() {
+        if s.cuts[i].family == family {
+            return i;
+        }
+    }
+    s.cuts.len()
+}
+
+/// The number of the font of one style in the family of font `k`.
+fn relative(fonts: &[Loaded], k: usize, style: usize) -> usize {
+    if k < fonts.len() && style < 4 {
+        let n = fonts[k].family[style] as usize;
+        if n > 0 {
+            return n - 1;
+        }
+    }
+    k
+}
+
+/// Whether LaTeX can ask for the font `k` by its name.
+fn has_name(fonts: &[Loaded], k: usize) -> bool {
+    if k >= fonts.len() {
+        return false;
+    }
+    let n = fonts[k].file.name.len();
+    for i in 0..n {
+        if i < fonts[k].file.name.len() {
+            let c = fonts[k].file.name[i];
+            if !(is_letter(c) || is_digit(c) || c == 45 || c == 46 || c == 95) {
+                return false;
+            }
+        }
+    }
+    n > 0
+}
+
+fn put_name(b: &mut Buffer, fonts: &[Loaded], k: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if k < fonts.len() {
+        b.text(&fonts[k].file.name);
+    }
+}
+
+/// `\newfontfamily\makotofontA{…}[BoldFont=…]` for the family that font `k` begins.
+fn put_definition(b: &mut Buffer, fonts: &[Loaded], k: usize, family: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let regular = relative(&fonts, k, 0);
+    b.text("\\newfontfamily");
+    put_macro(&mut b, family);
+    b.byte(123);
+    put_name(&mut b, &fonts, regular);
+    b.byte(125);
+    let mut some = false;
+    for style in 1..4usize
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let r = relative(&fonts, k, style);
+        if r != regular && has_name(&fonts, r) {
+            b.byte(if some { 44 } else { 91 });
+            some = true;
+            if style == 1 {
+                b.text("BoldFont=");
+            } else if style == 2 {
+                b.text("ItalicFont=");
+            } else {
+                b.text("BoldItalicFont=");
+            }
+            put_name(&mut b, &fonts, r);
+        }
+    }
+    if some {
+        b.byte(93);
+    }
+}
+
+/// How many families there are.
+fn count_of(s: &Shelf) -> usize {
+    let mut most: usize = 0;
+    for i in 0..s.cuts.len() {
+        if s.cuts[i].family > most {
+            most = s.cuts[i].family;
+        }
+    }
+    most
+}
+
+pub fn put_families(b: &mut Buffer, fonts: &[Loaded], s: &Shelf, used: &[bool]) {
+    let mut any = false;
+    for i in 0..used.len() {
+        any = any || used[i];
+    }
+    if !any {
+        return;
+    }
+    b.text(
+        "% The labels are laid out in the fonts named here. LaTeX sets them in the font around the\n",
+    );
+    b.text(
+        "% figure, or in the one that the document gives to these macros. For the same fonts, load\n",
+    );
+    b.text("% fontspec under LuaLaTeX or XeLaTeX and define before \\begin{document}:\n");
+    for i in 0..used.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if used[i] {
+            let k = first_of(&s, i +% 1);
+            b.text("% ");
+            if has_name(&fonts, relative(&fonts, k, 0)) {
+                put_definition(&mut b, &fonts, k, i +% 1);
+            } else {
+                put_macro(&mut b, i +% 1);
+                b.text(" (this font has no name that LaTeX could ask for)");
+            }
+            b.byte(10);
+        }
+    }
+    for i in 0..used.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if used[i] {
+            b.text("\\ifdefined");
+            put_macro(&mut b, i +% 1);
+            b.text("\\else\\def");
+            put_macro(&mut b, i +% 1);
+            b.byte(123);
+            if is_fixed(&fonts, &s, i +% 1) {
+                b.text("\\ttfamily");
+            }
+            b.text("}\\PackageInfo{makoto}\n{The document does not define \\string");
+            put_macro(&mut b, i +% 1);
+            b.text(",\\MessageBreak\n");
+            b.text("so its own font sets labels laid out in another}\\fi\n");
+        }
+    }
+}
+
+/// Whether a family takes the place of Courier alone. One that takes the place of Helvetica or Times
+/// too is no typewriter face.
+fn is_fixed(fonts: &[Loaded], s: &Shelf, family: usize) -> bool {
+    let mut fixed = false;
+    let mut other = false;
+    for i in 0..fonts.len() {
+        if i < s.cuts.len() && s.cuts[i].family == family {
+            for j in 0..8usize {
+                other = other || fonts[i].instead[j];
+            }
+            for j in 8..12usize {
+                fixed = fixed || fonts[i].instead[j];
+            }
+        }
+    }
+    fixed && !other
+}
+
+pub fn put_definitions(b: &mut Buffer, fonts: &[Loaded], s: &Shelf) {
+    if fonts.len() == 0 {
+        return;
+    }
+    b.text("\\ifdefined\\Umathchar\n\\usepackage{fontspec}\n");
+    let families = count_of(&s);
+    for i in 0..families
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let k = first_of(&s, i +% 1);
+        let regular = relative(&fonts, k, 0);
+        if has_name(&fonts, regular) {
+            b.text("\\IfFontExistsTF{");
+            put_name(&mut b, &fonts, regular);
+            b.text("}{");
+            put_definition(&mut b, &fonts, k, i +% 1);
+            b.text("}\n{\\PackageWarningNoLine{makoto}{There is no font ");
+            put_name(&mut b, &fonts, regular);
+            b.text(" for \\string");
+            put_macro(&mut b, i +% 1);
+            b.text("}}\n");
+        } else {
+            b.text("% ");
+            put_macro(&mut b, i +% 1);
+            b.text(" stands for a font that has no name to ask for.\n");
+        }
+    }
+    b.text("\\fi\n");
+}

@@ -1,20 +1,19 @@
-use source::inner;
 use std::byte_fields::line;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::finish;
 use std::bytes::find;
-use std::bytes::copy;
 use std::bytes::ascii_lowercase;
+use std::decimal::digits;
 use std::json::item;
 use std::json::field;
 use std::json::is_value;
 use std::json_value::string;
 use std::json_value::array_offsets;
+use std::json_value::unsigned;
 use std::source_text::snake_case;
 use std::source_text::lower_camel_case;
-use std::source_tokens::next;
 use std::template::render;
 
 fn selectors(schema: &[u8], group: usize, spelling: bool) -> Option<Vec<u8>> uses alloc {
@@ -44,8 +43,8 @@ fn selectors(schema: &[u8], group: usize, spelling: bool) -> Option<Vec<u8>> use
     finish(out)
 }
 
-// Step's source order determines the constructor ordinals. Use the
-// extracted type map only for the arguments, never for their order.
+// The codes of the steps determine the order of the constructors. The map
+// of the operands is used for the arguments and never for the order.
 fn step(out: &mut Writer, schema: &[u8], name: &[u8], encoding: bool) -> Option<()> uses alloc {
     let id = lower_camel_case(&name)?;
     let pos = field(&schema,item(&schema,0,2),&name);
@@ -78,19 +77,13 @@ fn step(out: &mut Writer, schema: &[u8], name: &[u8], encoding: bool) -> Option<
     Some(())
 }
 
-fn steps(schema: &[u8], body: &[u8], encoding: bool) -> Option<Vec<u8>> uses alloc {
+fn steps(schema: &[u8], encoding: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&schema,item(&schema,0,3))?;
     let mut out = writer();
-    let mut p = 0usize;
-    while p < body.len()
-        decreases body.len()-p
-    {
-        let s = line(&body,p)?;
-        if s.end > p {
-            let id = next(&body[p..s.end],0)?;
-            let name = snake_case(&body[p+id.start..p+id.end])?;
-            step(&mut out,&schema,&name,encoding)?;
-        }
-        p = s.next;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&schema,rows[i])?;
+        step(&mut out,&schema,&name,encoding)?;
     }
     finish(out)
 }
@@ -102,15 +95,15 @@ fn profile(out: &mut Writer, text: &[u8], index: usize) -> Option<()> uses alloc
         p = row.next;
     }
     let s = line(&text,p)?;
-    let colon = find(&text,b":",p);
+    let space = find(&text,b" ",p);
     let quote = find(&text,b"\"",p);
-    if p >= s.end || s.end-p <= 6 || colon <= p+6 || colon >= quote || quote >= s.end-1 { return None; }
-    let lower = ascii_lowercase(&text[p+6..colon])?;
+    if space >= s.end || quote != space+1 || quote+1 >= s.end { return None; }
+    let lower = ascii_lowercase(&text[p..space])?;
     let name = lower_camel_case(&lower)?;
     put(&mut out,b"def ");
     put(&mut out,&name);
     put(&mut out,b" : String := ");
-    put(&mut out,&text[quote..s.end-1]);
+    put(&mut out,&text[quote..s.end]);
     put(&mut out,b"\n");
     Some(())
 }
@@ -126,14 +119,12 @@ fn profiles(text: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-pub fn declarations(items: &Items, schema: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+pub fn declarations(schema: &[u8], registry: &[u8], template: &[u8]) -> Option<Vec<u8>> {
     if schema.len() == 0 || template.len() == 0 { return None; }
-    let step_body = inner(&items.step)?;
-    let p = find(&items.limit,b"<< ",0);
-    if p >= items.limit.len() || items.limit.len()-p < 5 { return None; }
-    let exponent = copy(&items.limit[p+3..items.limit.len()-1])?;
-    let values = [selectors(&schema,0,false)?,steps(&schema,&step_body,false)?,
-                  selectors(&schema,0,true)?,steps(&schema,&step_body,true)?,
-                  selectors(&schema,1,false)?,exponent,profiles(&items.profiles)?];
+    let exponent = unsigned(&schema,item(&schema,0,4))?;
+    let limit = digits(exponent)?;
+    let values = [selectors(&schema,0,false)?,steps(&schema,false)?,
+                  selectors(&schema,0,true)?,steps(&schema,true)?,
+                  selectors(&schema,1,false)?,limit,profiles(&registry)?];
     render(&template,&values)
 }

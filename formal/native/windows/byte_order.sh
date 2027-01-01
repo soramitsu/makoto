@@ -14,7 +14,7 @@ if [ "${1:-}" = --windows ]; then
     set -- "--target=$2-pc-windows-msvc" -fuse-ld=lld
 else
     cc=${CC:-clang}
-    seed=${SEED:-"$here/../../../target/selfhost/makoto-seed"}
+    seed=${SEED:-"$here/../../../target/toolchain/makoto-seed"}
     "$seed" < "$here/byte_order.mkt" > "$tmp/full.c"
     # Keep the emitted probe and main, and only the portable runtime helpers
     # they call. Replace the single call to the identity stub with the shim.

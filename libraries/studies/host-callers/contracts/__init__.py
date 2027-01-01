@@ -1,5 +1,6 @@
 """Strengthen the trial declarations after verifying both upstream patch layers."""
 from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -8,27 +9,22 @@ import subprocess
 
 
 HERE = Path(__file__).resolve().parent
+# equations.sh checks the same digest, the names and the number of rows.
+EQUATIONS = "71f260d34e6ebf9c485fd09d1dbe1c4c2a4c5b8f45774ebe4b4f46426afe8a52"
 
 
 def inventory():
     return json.loads((HERE / "inventory.json").read_bytes())
 
 
-def equations():
-    """Historical independent vectors. These are never used by a catalog export."""
-    from . import frame_reference, ledger_reference, operator_reference, stream_blake2, stream_blake3
+def equations(path):
+    """Read the historical vectors written by equations.sh. A catalog export never uses them."""
+    data = Path(path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != EQUATIONS:
+        raise ValueError(f"Unexpected contract equations in {path}")
     result = defaultdict(set)
-    for generator in (stream_blake2, stream_blake3, operator_reference, ledger_reference, frame_reference):
-        for name, rows in generator.equations().items():
-            if name in result or not rows:
-                raise ValueError(f"Repeated or empty equation family for {name}")
-            result[name].update(rows)
-    for line in (HERE / "equations.tsv").read_text(encoding="utf-8").splitlines():
+    for line in data.decode().splitlines():
         name, row = line.split("\t")
-        if not re.fullmatch(r"\w+::\w+", name) or not re.fullmatch(r"[-A-Za-z0-9(),;#\[\]]+ => [-A-Za-z0-9(),;#\[\]]+", row):
-            raise ValueError(f"Invalid contract syntax for {name}")
-        if row in result[name]:
-            raise ValueError(f"Duplicate equation for {name}")
         result[name].add(row)
     return result
 

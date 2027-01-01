@@ -73,7 +73,7 @@ if (( mutations )); then
         mv "$job/before" "$file"
         count=$((count+1))
     done
-    [[ $count == 26 ]]
+    [[ $count == 26 ]] || exit 1
     printf 'extra' >"$copy/arith.evidence/extra"
     rejected
     rm "$copy/arith.evidence/extra"

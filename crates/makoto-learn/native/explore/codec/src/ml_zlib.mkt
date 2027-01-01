@@ -1,0 +1,64 @@
+use ml_crc::adler32;
+
+pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>, Error> {
+    let mut out = Buffer::new();
+    append(&mut out, &data, level);
+    let v = out.finish()?;
+    if v.len() < 2 {
+        // Every stream has its header.
+        return Err(Error::Memory);
+    }
+    Ok(v)
+}
+
+pub fn append(out: &mut Buffer, data: &[u8], level: Level) {
+    // The second byte states the level and makes the header a multiple of 31.
+    out.byte(0x78);
+    match level {
+        Level::Stored => out.byte(0x01),
+        Level::Fast => out.byte(0x5e),
+        Level::Default => out.byte(0x9c),
+    }
+    ml_deflate::append(&mut out, &data, level);
+    let sum = adler32(&data);
+    let four: [u8; 4] = [(sum >> 24) as u8, (sum >> 16) as% u8, (sum >> 8) as% u8, sum as% u8];
+    out.text(&four);
+}
+
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if data.len() < 7 {
+        return Err(Error::Format(data.len()));
+    }
+    // Method 8 with a window of at most 32 KiB.
+    if data[0] % 16 != 8 || data[0] > 0x78 {
+        return Err(Error::Format(0));
+    }
+    let dictionary = data[1] / 32 % 2 == 1;
+    if ((data[0] as u32) * 256 + (data[1] as u32)) % 31 != 0 || dictionary {
+        return Err(Error::Format(1));
+    }
+    let mut out: Vec<u8> = vec_new();
+    let end = ml_inflate::append(&mut out, &data, 2, limit)?;
+    trailer(&data, end, adler32(&out))?;
+    Ok(out)
+}
+
+/// Compare the last four bytes, which begin at `at`, with the checksum of the result.
+fn trailer(data: &[u8], at: usize, sum: u32) -> Result<(), Error>
+    requires at <= data.len()
+{
+    if data.len() - at < 4 {
+        return Err(Error::Format(data.len()));
+    }
+    let stated: u32 = ((data[at] as u32) << 24)
+        | ((data[at + 1] as u32) << 16)
+        | ((data[at + 2] as u32) << 8)
+        | (data[at + 3] as u32);
+    if stated != sum {
+        return Err(Error::Format(at));
+    }
+    if data.len() - at > 4 {
+        return Err(Error::Format(at + 4));
+    }
+    Ok(())
+}

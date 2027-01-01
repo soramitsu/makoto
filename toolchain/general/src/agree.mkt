@@ -1,0 +1,121 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+
+// When a value of one type may stand where another is expected.
+
+pub fn type_of(m: &[usize], n: usize) -> usize { return get(&m, n, tree::TYPE); }
+
+pub fn give(m: &mut Vec<usize>, n: usize, tag: usize) {
+    let t: usize = types::scalar(&mut m, tag);
+    put(&mut m, n, tree::TYPE, t);
+}
+
+fn unbounded(tag: usize) -> bool { return tag == types::INT || tag == types::NAT; }
+
+fn sequence(tag: usize) -> bool { return tag >= types::ARRAY && tag <= types::SEQ; }
+
+// A text is the sequence of its bytes.
+fn spelled(m: &[usize], text: usize, bytes: usize) -> bool {
+    if get(&m, text, types::TAG) != types::STR || !sequence(get(&m, bytes, types::TAG)) { return false; }
+    return types::base_tag(&m, get(&m, bytes, types::A)) == types::U8;
+}
+
+// In a specification a sequence is its elements, a box is its payload and a
+// natural number is an integer.
+fn specified(m: &mut [usize], a: usize, b: usize) -> bool {
+    let mut left: usize = types::base(&m, a);
+    let mut right: usize = types::base(&m, b);
+    if get(&m, left, types::TAG) == types::BOX { left = types::base(&m, get(&m, left, types::A)); }
+    if get(&m, right, types::TAG) == types::BOX { right = types::base(&m, get(&m, right, types::A)); }
+    let one: usize = get(&m, left, types::TAG);
+    let other: usize = get(&m, right, types::TAG);
+    if unbounded(one) && unbounded(other) { return true; }
+    if spelled(&m, left, right) || spelled(&m, right, left) { return true; }
+    if sequence(one) && sequence(other) {
+        let part1: usize = get(&m, left, types::A);
+        let part2: usize = get(&m, right, types::A);
+        let same: bool = types::unify(&mut m, part1, part2, 4096);
+        return same;
+    }
+    let done: bool = types::unify(&mut m, left, right, 4096);
+    return done;
+}
+
+// Whether a value of type `a` fits where `b` is expected. A refinement fits
+// its base, and a base fits its refinement under an obligation.
+pub fn fits(m: &mut [usize], a: usize, b: usize, logic: bool) -> bool {
+    let left: usize = types::resolve(&m, a);
+    let right: usize = types::resolve(&m, b);
+    if left == 0 || right == 0 { return false; }
+    let one: usize = get(&m, left, types::TAG);
+    let other: usize = get(&m, right, types::TAG);
+    if left == right || one == types::NEVER { return true; }
+    if one != types::VAR && other != types::VAR {
+        if logic { let same: bool = specified(&mut m, left, right); return same; }
+        if one == types::REFINED || other == types::REFINED {
+            let near: usize = types::base(&m, left);
+            let far: usize = types::base(&m, right);
+            let same: bool = types::unify(&mut m, near, far, 4096);
+            return same;
+        }
+    }
+    let done: bool = types::unify(&mut m, left, right, 4096);
+    return done;
+}
+
+// The type that a value of an example is written at: the content of a box.
+pub fn opened(m: &[usize], n: usize, t: usize) -> usize {
+    if !tree::has(mode::of(&m, n), mode::CLOSED) { return t; }
+    let mut at: usize = t;
+    let mut fuel: usize = 64;
+    while types::base_tag(&m, at) == types::BOX && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        at = types::first(&m, types::base(&m, at));
+    }
+    return at;
+}
+
+// Require that an expression fits a type.
+pub fn want(m: &mut [usize], n: usize, t: usize) {
+    let logic: bool = mode::logic(&m, n);
+    let part1: usize = type_of(&m, n);
+    let part2: usize = if types::base_tag(&m, part1) == types::BOX { t } else { opened(&m, n, t) };
+    let fine: bool = fits(&mut m, part1, part2, logic);
+    if !fine { blame(&mut m, faults::MISMATCH, n); }
+}
+
+pub fn want_scalar(m: &mut Vec<usize>, n: usize, tag: usize) {
+    let t: usize = types::scalar(&mut m, tag);
+    want(&mut m, n, t);
+}
+
+// The common type of two branches. One that never ends has no say, and a
+// refinement that meets its base becomes the base.
+pub fn join(m: &mut [usize], n: usize, a: usize, b: usize) -> usize {
+    if a == 0 || types::tag(&m, a) == types::NEVER { return b; }
+    if types::tag(&m, b) == types::NEVER { return a; }
+    let logic: bool = mode::logic(&m, n);
+    let fine: bool = fits(&mut m, b, a, logic);
+    if !fine { blame(&mut m, faults::MISMATCH, n); return a; }
+    let left: usize = types::resolve(&m, a);
+    let right: usize = types::resolve(&m, b);
+    if left == right { return a; }
+    if get(&m, left, types::TAG) == types::NAT { return b; }
+    return types::base(&m, left);
+}
+
+// A new open number: `int` by default in a specification, `i32` elsewhere.
+pub fn number(m: &mut Vec<usize>, n: usize) -> usize {
+    let logic: bool = mode::logic(&m, n);
+    let token: usize = get(&m, n, tree::AT);
+    return types::variable(&mut m, if logic { types::EXACT } else { types::WHOLE }, token);
+}
+
+pub fn unknown(m: &mut Vec<usize>, n: usize) -> usize {
+    let token: usize = get(&m, n, tree::AT);
+    return types::variable(&mut m, types::ANY, token);
+}

@@ -1,0 +1,128 @@
+use ml_sort::sort;
+use ml_vec::filled;
+
+const SIGN: u64 = 0x8000000000000000;
+
+pub fn sum(x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    let mut lost = 0.0;
+    for i in 0..x.len() {
+        let v = x[i];
+        let t = s + v;
+        if f64_abs(s) >= f64_abs(v) {
+            lost += (s - t) + v;
+        } else {
+            lost += (v - t) + s;
+        }
+        s = t;
+    }
+    // An infinite sum has no error to add back.
+    if s - s == 0.0 { s + lost } else { s }
+}
+
+pub fn mean(x: &[f64]) -> f64 {
+    if x.len() == 0 {
+        return 0.0 / 0.0;
+    }
+    sum(&x) / (x.len() as% f64)
+}
+
+pub fn variance(x: &[f64]) -> f64 {
+    if x.len() < 2 {
+        return 0.0 / 0.0;
+    }
+    let m = mean(&x);
+    let mut squares = 0.0;
+    let mut lost = 0.0;
+    let mut rest = 0.0;
+    for i in 0..x.len() {
+        let d = x[i] - m;
+        let v = d * d;
+        let t = squares + v;
+        if squares >= v {
+            lost += (squares - t) + v;
+        } else {
+            lost += (v - t) + squares;
+        }
+        squares = t;
+        rest += d;
+    }
+    if squares - squares != 0.0 {
+        return squares;
+    }
+    // `rest` would be 0 with an exact mean. The second term corrects for its rounding.
+    let n = x.len() as% f64;
+    let total = (squares + lost) - rest * rest / n;
+    if total > 0.0 { total / (n - 1.0) } else { 0.0 }
+}
+
+/// The bits of `x`, changed so that they have the order of the numbers.
+fn key(x: f64) -> u64 {
+    if x != x {
+        return u64::MAX;
+    }
+    if x == 0.0 {
+        return SIGN;
+    }
+    let b: u64 = f64_to_bits(x);
+    if b & SIGN != 0 { b ^ u64::MAX } else { b ^ SIGN }
+}
+
+/// The number with this key.
+fn number(k: u64) -> f64 {
+    if k == u64::MAX {
+        return 0.0 / 0.0;
+    }
+    f64_from_bits(if k & SIGN != 0 { k ^ SIGN } else { k ^ u64::MAX })
+}
+
+fn put_keys(x: &[f64], k: &mut [u64])
+    ensures k.len() == old(k).len()
+{
+    for i in 0..k.len()
+        invariant k.len() == old(k).len()
+    {
+        if i < x.len() {
+            k[i] = key(x[i]);
+        }
+    }
+}
+
+fn put_numbers(k: &[u64], x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if i < k.len() {
+            x[i] = number(k[i]);
+        }
+    }
+}
+
+pub fn sort_numbers(x: &mut [f64]) -> Result<(), Error> {
+    let mut k = filled(x.len(), 0u64)?;
+    put_keys(&x, &mut k);
+    sort(&mut k)?;
+    put_numbers(&k, &mut x);
+    Ok(())
+}
+
+pub fn quantile(x: &[f64], p: f64) -> f64 {
+    if x.len() == 0 || !(p >= 0.0 && p <= 1.0) {
+        return 0.0 / 0.0;
+    }
+    let at = p * ((x.len() - 1) as% f64);
+    let low: usize = f64_floor(at) as% usize;
+    if low >= x.len() {
+        return x[x.len() - 1];
+    }
+    let part = at - f64_floor(at);
+    if part == 0.0 || low + 1 >= x.len() || x[low] == x[low + 1] {
+        return x[low];
+    }
+    let a = x[low];
+    let b = x[low + 1];
+    // From the nearer end, which gives both ends exactly.
+    if part < 0.5 { a + (b - a) * part } else { b - (b - a) * (1.0 - part) }
+}

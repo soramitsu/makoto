@@ -1,0 +1,349 @@
+// Versions of one package in a source graph. A trial changes one module and
+// at most its companion. All versions keep their bytes in the `files` of the
+// graph, and a version is a list of rows into them, so an unchanged file is
+// there once however many trials there are. Bytes are only appended, and the
+// rows of an earlier version stay valid.
+//
+// Interface
+//   whole(g, n)                  the package at node n as the graph has it
+//   changes(), change(c, path, bytes)
+//                                the files that a trial adds or replaces
+//   candidate(files, base, c, list)
+//                                the base with these changes and without its
+//                                Kamotsu.lock. Every path is checked again.
+//                                It is not `good` after a refusal
+//   select(g, n, v)              let the graph have this version of node n
+//   count, path, contents, find  its files in the order of paths
+//   place(v, i)                  where the bytes of a file are. Two versions
+//                                share a file exactly if this is equal
+//   has_lock, lock               Kamotsu.lock, which is no source
+//
+// `candidate` copies names and rows and only the bytes of the changes. The
+// first version of a package is its base. `select` it again to go back.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::first;
+use cert_value::next;
+use diag::Diagnostics;
+use src_graph::Graph;
+use src_object::Object;
+use src_object::ROW;
+use std::byte_index::compare;
+
+const LOCK: [u8; 12] = b"Kamotsu.lock";
+
+pub struct Version {
+    pub good: bool,
+    // `NAME/`, with which the graph starts every name of a file.
+    pub prefix: Vec<u8>,
+    // As in Object: the range of the name, the range of the bytes and 1 for
+    // an executable file.
+    pub rows: Vec<usize>,
+    // One such row, or nothing.
+    pub lock: Vec<usize>
+}
+
+pub struct Changes { paths: List, texts: List }
+
+pub fn changes() -> Changes uses alloc {
+    let paths = cert_text::list();
+    let texts = cert_text::list();
+    Changes { paths: paths, texts: texts }
+}
+
+pub fn change(c: &mut Changes, path: &[u8], bytes: &[u8]) uses alloc {
+    cert_text::push(&mut c.paths,&path);
+    cert_text::push(&mut c.texts,&bytes);
+}
+
+fn version(prefix: &[u8]) -> Version uses alloc {
+    let own = copy(&prefix);
+    Version { good: true, prefix: own, rows: vec_new(), lock: vec_new() }
+}
+
+fn row(out: &mut Vec<usize>, rows: &[usize], i: usize) uses alloc {
+    for k in 0usize..ROW { cell(&mut out,rows[i*ROW+k]); }
+}
+
+pub fn count(v: &Version) -> usize { v.rows.len()/ROW }
+
+pub fn path(files: &Object, v: &Version, i: usize) -> Vec<u8> uses alloc {
+    copy(&files.names[v.rows[i*ROW]+v.prefix.len()..v.rows[i*ROW+1]])
+}
+
+pub fn contents(files: &Object, v: &Version, i: usize) -> Vec<u8> uses alloc {
+    copy(&files.data[v.rows[i*ROW+2]..v.rows[i*ROW+3]])
+}
+
+pub fn place(v: &Version, i: usize) -> usize { v.rows[i*ROW+2] }
+
+pub fn find(files: &Object, v: &Version, name: &[u8]) -> Option<usize> {
+    let mut low = 0usize;
+    let mut high = count(&v);
+    while low < high decreases high-low {
+        let mid = low+(high-low)/2;
+        let order = compare(&files.names[v.rows[mid*ROW]+v.prefix.len()..v.rows[mid*ROW+1]],&name);
+        if order == 0 { return Some(mid); }
+        if order < 0 { low = mid+1; } else { high = mid; }
+    }
+    None
+}
+
+pub fn has_lock(v: &Version) -> bool { v.lock.len() > 0 }
+
+pub fn lock(files: &Object, v: &Version) -> Vec<u8> uses alloc {
+    if v.lock.len() == 0 { return copy(b""); }
+    copy(&files.data[v.lock[2]..v.lock[3]])
+}
+
+pub fn whole(g: &Graph, n: usize) -> Version uses alloc {
+    let name = cert_value::text(&g.d,cert_value::find(&g.d,n,b"name"));
+    let prefix = src_object::below(&name,b"");
+    let mut v = version(&prefix);
+    // The graph lists the paths in the order of the snapshot it read.
+    let mut p = first(&g.d,cert_value::find(&g.d,n,b"paths"));
+    while p != NONE {
+        let own = cert_value::text(&g.d,p);
+        let full = src_object::below(&name,&own);
+        match src_object::find(&g.files,&full) {
+            Some(i) => { row(&mut v.rows,&g.files.rows,i); },
+            None => { v.good = false; },
+        }
+        p = next(&g.d,p);
+    }
+    let full = src_object::below(&name,&LOCK);
+    match src_object::find(&g.files,&full) {
+        Some(i) => { row(&mut v.lock,&g.files.rows,i); },
+        None => {},
+    }
+    v
+}
+
+fn changed(c: &Changes, name: &[u8]) -> Option<usize> {
+    for i in 0usize..cert_text::entries(&c.paths) {
+        if cert_text::compare_entry(&c.paths,i,&name) == 0 { return Some(i); }
+    }
+    None
+}
+
+// Add the bytes of change i, and its name unless the base has it.
+fn append(files: &mut Object, base: &Version, c: &Changes, i: usize, name: &[u8], rows: &mut Vec<usize>) uses alloc {
+    let known = find(&files,&base,&name);
+    match known {
+        Some(at) => { cell(&mut rows,base.rows[at*ROW]); cell(&mut rows,base.rows[at*ROW+1]); },
+        None => {
+            cell(&mut rows,files.names.len());
+            put(&mut files.names,&base.prefix);
+            put(&mut files.names,&name);
+            cell(&mut rows,files.names.len());
+        },
+    }
+    let bytes = cert_text::entry(&c.texts,i);
+    cell(&mut rows,files.data.len());
+    put(&mut files.data,&bytes);
+    cell(&mut rows,files.data.len());
+    // No source of a package is a program.
+    cell(&mut rows,0);
+}
+
+pub fn candidate(files: &mut Object, base: &Version, c: &Changes, list: &mut Diagnostics) -> Version uses alloc {
+    let mut v = version(&base.prefix);
+    // The rules of a snapshot are about names alone. The bytes stay here.
+    let mut names = cert_sources::snapshot();
+    for i in 0usize..count(&base) {
+        let own = path(&files,&base,i);
+        match changed(&c,&own) {
+            Some(_) => {},
+            None => { cert_sources::add(&mut names,&own,b""); },
+        }
+    }
+    for i in 0usize..cert_text::entries(&c.paths) {
+        let own = cert_text::entry(&c.paths,i);
+        cert_sources::add(&mut names,&own,b"");
+    }
+    v.good = cert_sources::seal(&mut names,&mut list);
+    if !v.good { return v; }
+    for k in 0usize..cert_sources::count(&names) {
+        let own = cert_sources::path(&names,k);
+        match changed(&c,&own) {
+            Some(i) => { append(&mut files,&base,&c,i,&own,&mut v.rows); },
+            None => {
+                match find(&files,&base,&own) {
+                    Some(at) => { row(&mut v.rows,&base.rows,at); },
+                    None => { v.good = false; },
+                }
+            },
+        }
+    }
+    v
+}
+
+// Whether node n lists exactly the paths of a version, in the same order.
+fn listed(g: &Graph, n: usize, v: &Version) -> bool uses alloc {
+    let mut p = first(&g.d,cert_value::find(&g.d,n,b"paths"));
+    for i in 0usize..count(&v) {
+        if p == NONE { return false; }
+        let own = path(&g.files,&v,i);
+        if !cert_value::text_is(&g.d,p,&own) { return false; }
+        p = next(&g.d,p);
+    }
+    p == NONE
+}
+
+// The rows of all other packages and of what a generator reads.
+fn others(g: &Graph, was: &Version) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let size = was.prefix.len();
+    for i in 0usize..src_object::files(&g.files) {
+        let full = src_object::name(&g.files,i);
+        if full.len() > size && compare(&full[0..size],&was.prefix) == 0 {
+            if compare(&full[size..full.len()],&LOCK) == 0 { continue; }
+            match find(&g.files,&was,&full[size..full.len()]) { Some(_) => { continue; }, None => {}, }
+        }
+        row(&mut out,&g.files.rows,i);
+    }
+    out
+}
+
+fn before(files: &Object, a: &[usize], i: usize, b: &[usize], j: usize) -> bool {
+    compare(&files.names[a[i*ROW]..a[i*ROW+1]],&files.names[b[j*ROW]..b[j*ROW+1]]) < 0
+}
+
+// The rows of two ordered lists without a common name, in order.
+fn merged(files: &Object, a: &[usize], b: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len()/ROW || j < b.len()/ROW decreases a.len()/ROW-i+(b.len()/ROW-j) {
+        let left = j == b.len()/ROW || (i < a.len()/ROW && before(&files,&a,i,&b,j));
+        if left { row(&mut out,&a,i); i += 1; } else { row(&mut out,&b,j); j += 1; }
+    }
+    out
+}
+
+pub fn select(g: &mut Graph, n: usize, v: &Version) uses alloc {
+    let was = whole(&g,n);
+    let rest = others(&g,&was);
+    let own = merged(&g.files,&v.rows,&v.lock);
+    let all = merged(&g.files,&rest,&own);
+    let _rows = mem_replace(&mut g.files.rows,all);
+    if listed(&g,n,&v) { return; }
+    let list = cert_value::array(&mut g.d);
+    for i in 0usize..count(&v) {
+        let words = path(&g.files,&v,i);
+        cert_value::push_text(&mut g.d,list,&words);
+    }
+    cert_value::set(&mut g.d,n,b"paths",list);
+}
+
+#[test]
+fn candidates_share_only_unchanged_files_and_drop_the_old_lock() uses alloc {
+    let mut g = two_files();
+    let n = src_graph::node(&g,b"pkg");
+    let base = whole(&g,n);
+    assert base.good && count(&base) == 2;
+    let mut c = changes();
+    change(&mut c,b"src/a.mkt",b"\x03");
+    change(&mut c,b"src/a.spec.mkt",b"\x04");
+    let mut list = diag::diagnostics();
+    let trial = candidate(&mut g.files,&base,&c,&mut list);
+    assert trial.good && diag::count(&list) == 0 && count(&trial) == 3;
+    assert holds(&g,&base,b"src/a.mkt",b"\x01");
+    assert holds(&g,&trial,b"src/a.mkt",b"\x03");
+    assert holds(&g,&trial,b"src/a.spec.mkt",b"\x04");
+    assert place(&base,1) == place(&trial,2);
+    assert place(&base,0) != place(&trial,0);
+    let kept = lock(&g.files,&base);
+    assert has_lock(&base) && kept.len() == 1 && kept[0] == 9;
+    assert !has_lock(&trial);
+}
+
+#[test]
+fn candidates_refuse_paths_that_a_package_cannot_have() uses alloc {
+    let mut g = two_files();
+    let n = src_graph::node(&g,b"pkg");
+    let base = whole(&g,n);
+    let size = stored(&g.files);
+    let mut escape = changes();
+    change(&mut escape,b"src/../a.mkt",b"");
+    assert refused(&mut g,&base,&escape,&cert_codes::PATH_ESCAPE,b"not a package path: `src/../a.mkt` has a `..` component");
+    let mut folded = changes();
+    change(&mut folded,b"src/A.mkt",b"");
+    assert refused(&mut g,&base,&folded,&cert_codes::CASE_COLLISION,b"paths collide under case folding: `src/A.mkt`, `src/a.mkt`");
+    let mut twice = changes();
+    change(&mut twice,b"src/b.mkt",b"");
+    change(&mut twice,b"src/b.mkt",b"");
+    assert refused(&mut g,&base,&twice,&cert_codes::INVALID_NAME,b"`src/b.mkt` is given twice");
+    let mut other = changes();
+    change(&mut other,b"learn.json",b"");
+    assert refused(&mut g,&base,&other,&cert_codes::INVALID_NAME,b"`learn.json` is not a source path");
+    assert stored(&g.files) == size;
+}
+
+#[test]
+fn a_graph_goes_to_a_candidate_and_back() uses alloc {
+    let mut g = two_files();
+    // A package whose name starts like the first one, and one after it.
+    src_object::add(&mut g.files,b"pkg-more/src/a.mkt",b"\x07",false);
+    src_object::add(&mut g.files,b"zed/src/a.mkt",b"\x08",false);
+    // What a generator reads is in no list of paths.
+    src_object::add(&mut g.files,b"pkg/tool.txt",b"\x05",true);
+    let n = src_graph::node(&g,b"pkg");
+    let base = whole(&g,n);
+    let mut c = changes();
+    change(&mut c,b"src/a.spec.mkt",b"\x04");
+    let mut list = diag::diagnostics();
+    let trial = candidate(&mut g.files,&base,&c,&mut list);
+    select(&mut g,n,&trial);
+    assert ordered(&g) && src_object::files(&g.files) == 6;
+    let now = whole(&g,n);
+    assert now.good && count(&now) == 3 && !has_lock(&now);
+    assert holds(&g,&now,b"src/a.spec.mkt",b"\x04");
+    select(&mut g,n,&base);
+    assert ordered(&g) && src_object::files(&g.files) == 6;
+    let again = whole(&g,n);
+    assert again.good && count(&again) == 2 && has_lock(&again);
+    match src_object::find(&g.files,b"pkg/src/a.spec.mkt") { Some(_) => { assert false; }, None => {}, }
+    match src_object::find(&g.files,b"pkg/tool.txt") { Some(i) => { assert src_object::executable(&g.files,i); }, None => { assert false; }, }
+}
+
+// The rest is used by the tests only.
+fn stored(files: &Object) -> usize { files.data.len() }
+
+fn two_files() -> Graph uses alloc {
+    let mut g = src_graph::graph();
+    let n = cert_value::table(&mut g.d);
+    let nodes = g.nodes;
+    cert_value::member(&mut g.d,nodes,b"pkg",n);
+    cert_value::put_text(&mut g.d,n,b"name",b"pkg");
+    let paths = cert_value::put_array(&mut g.d,n,b"paths");
+    cert_value::push_text(&mut g.d,paths,b"src/a.mkt");
+    cert_value::push_text(&mut g.d,paths,b"src/b.mkt");
+    src_object::add(&mut g.files,b"pkg/src/a.mkt",b"\x01",false);
+    src_object::add(&mut g.files,b"pkg/src/b.mkt",b"\x02",false);
+    src_graph::keep_lock(&mut g,b"pkg",b"\x09");
+    g
+}
+
+fn holds(g: &Graph, v: &Version, name: &[u8], bytes: &[u8]) -> bool uses alloc {
+    match find(&g.files,&v,&name) {
+        Some(i) => { let own = contents(&g.files,&v,i); compare(&own,&bytes) == 0 },
+        None => false,
+    }
+}
+
+fn refused(g: &mut Graph, base: &Version, c: &Changes, code: &[u8], message: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let v = candidate(&mut g.files,&base,&c,&mut list);
+    if v.good || count(&v) != 0 || diag::count(&list) != 1 { return false; }
+    let own = cert_report::message(&list,0);
+    diag::has_code(&list,0,&code) && compare(&own,&message) == 0
+}
+
+fn ordered(g: &Graph) -> bool {
+    for i in 1usize..src_object::files(&g.files) { if !before(&g.files,&g.files.rows,i-1,&g.files.rows,i) { return false; } }
+    true
+}

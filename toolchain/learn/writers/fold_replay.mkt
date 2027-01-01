@@ -1,0 +1,91 @@
+// Check each implementation against the two expected root bytes. A
+// malformed tree must return Err even if its root could be evaluated.
+fn fold_pair(bytes: &[u8]) -> usize {
+    assert bytes.len() == 2;
+    256usize*(bytes[0] as usize)+(bytes[1] as usize)
+}
+
+fn fold_result(input: &[u64], full: bool) -> Option<usize> uses alloc {
+    if full {
+        let v: Vec<u8> = match folded_full(&input) {
+            Ok(bytes) => bytes,
+            Err(_) => { return None; },
+        };
+        return Some(fold_pair(&v));
+    }
+    let v: Vec<u8> = match folded(&input) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    Some(fold_pair(&v))
+}
+
+fn fold_bytes(input: &[u64], first: usize, second: usize) uses alloc {
+    let expected: Option<usize> = Some(256usize*first+second);
+    expect_count(fold_result(&input,false),expected);
+    expect_count(fold_result(&input,true),expected);
+}
+
+fn fold_refuse(input: &[u64]) uses alloc {
+    expect_count(fold_result(&input,false),None);
+    expect_count(fold_result(&input,true),None);
+}
+
+#[test]
+fn fold_follows_the_right_left_right_path() uses alloc {
+    let nil = u64::MAX;
+    // Along the path back to the root, h2 goes from 35 to 109,
+    // h1 is 109 - 18 = 91, and h0 is 131 - 91 + 13 = 53.
+    let mut input = [0u64,27,nil,nil, 220,0,nil,nil, 181,0,nil,1,
+                     0,(-9i64) as% u64,2,nil, 131,0,0,3];
+    fold_bytes(&input,53,139);
+    input[4] = 206;
+    fold_bytes(&input,39,167);
+    // Clip the leaf to 255 before adding 255 - 280 at its parent.
+    // The resulting 230 feeds the signed sum 230 - 216.
+    input[4] = (-200i64) as% u64;
+    input[8] = 280;
+    input[13] = (-108i64) as% u64;
+    input[16] = 100;
+    fold_bytes(&input,99,47);
+}
+
+#[test]
+fn fold_clips_after_signed_accumulation() uses alloc {
+    let nil = u64::MAX;
+    let low = (-2147483648i64) as% u64;
+    let high = 4294967295u64;
+    let mut input = [low,high,nil,nil, 271,0,nil,0];
+    fold_bytes(&input[0..4],0,245);
+    fold_bytes(&input,29,187);
+    input[0] = high;
+    input[1] = low;
+    fold_bytes(&input[0..4],255,0);
+    input[4] = 109;
+    fold_bytes(&input,122,1);
+    input[4] = 110;
+    fold_bytes(&input,123,0);
+    input[0] = low-1;
+    fold_refuse(&input);
+    input[0] = high;
+    input[5] = high+1;
+    fold_refuse(&input);
+}
+
+#[test]
+fn fold_requires_a_single_ordered_tree() uses alloc {
+    let nil = u64::MAX;
+    let mut input = [0u64,7,nil,nil, 0,2,nil,nil, 20,0,0,1];
+    fold_bytes(&input,29,187);
+    fold_refuse(&input[0..0]);
+    fold_refuse(&input[0..8]);
+    fold_refuse(&input[0..11]);
+    input[10] = 1;
+    fold_refuse(&input);
+    input[11] = 0;
+    fold_refuse(&input);
+    input[10] = 0;
+    input[11] = 1;
+    input[2] = 2;
+    fold_refuse(&input);
+}

@@ -1,0 +1,397 @@
+// Exercises host.mkt. check.sh supplies the expected text, which comes from
+// the shell and the POSIX utilities.
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn shell(script: &[u8]) -> host::Command uses alloc {
+    let mut c = host::command(b"/bin/sh");
+    host::arg(&mut c,b"-c");
+    host::arg(&mut c,&script);
+    c
+}
+
+fn attempt(c: &host::Command, input: &[u8], timeout_ms: u64, limit: usize) uses alloc,env,fs,io,time {
+    let o = host::run(&c,&input,timeout_ms,limit);
+    print_int(o.status);
+    print_bytes(b" [");
+    print_bytes(&o.out);
+    print_bytes(b"] [");
+    print_bytes(&o.err);
+    print_bytes(b"]\n");
+}
+
+fn number(n: i64) uses io { print_int(n); println(); }
+
+fn programs(work: &[u8]) uses alloc,env,fs,io,time {
+    let a = shell(b"printf out; printf err >&2; exit 3");
+    attempt(&a,b"",60000,1024);
+    let b = shell(b"cat; printf '|%s' \"$#\" \"$0\"");
+    attempt(&b,b"fed\n",60000,1024);
+    let mut c = shell(b"pwd -P; env | sort | grep -v '^PWD=\\|^SHLVL=\\|^_='");
+    host::directory(&mut c,&work);
+    host::set(&mut c,b"B=2");
+    host::set(&mut c,b"A=1");
+    host::set(&mut c,b"B=x=y");
+    attempt(&c,b"",60000,4096);
+    let mut d = shell(b"env | grep '^HOST_' | sort");
+    host::inherit(&mut d);
+    host::remove(&mut d,b"HOST_DROP");
+    host::set(&mut d,b"HOST_NEW=n");
+    attempt(&d,b"",60000,1024);
+    let e = shell(b"kill -TERM $$");
+    attempt(&e,b"",60000,1024);
+    // The sleep keeps the shell's output open after the shell is stopped.
+    let f = shell(b"printf partial; exec sleep 30");
+    attempt(&f,b"",700,1024);
+    let g = shell(b"while :; do printf 0123456789; done");
+    attempt(&g,b"",60000,100000);
+    let h = host::command(b"/nonexistent/program");
+    attempt(&h,b"",60000,1024);
+    let i = host::command(&work);
+    attempt(&i,b"",60000,1024);
+    let mut j = shell(b"for x; do printf '<%s>' \"$x\"; done");
+    host::args(&mut j,b"sh one  two");
+    host::arg(&mut j,b"");
+    host::arg(&mut j,b"a b=c");
+    attempt(&j,b"",60000,1024);
+    host::arg(&mut j,b"bad\0byte");
+    attempt(&j,b"",60000,1024);
+    let mut k = shell(b"cd /");
+    host::directory(&mut k,b"/nonexistent");
+    attempt(&k,b"",60000,1024);
+}
+
+fn at(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&work,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn files(work: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let deep = at(&work,b"a/b/c")?;
+    number(host::create_directories(&deep));
+    number(host::create_directories(&deep));
+    let one = at(&work,b"a/one")?;
+    number(host::publish(&one,b"first"));
+    number(host::write_new(&one,b"again",0o644));
+    number(host::create_directories(&one));
+    let exe = at(&work,b"a/b/exe")?;
+    number(host::write_new(&exe,b"#!/bin/sh\n",0o755));
+    let link = at(&work,b"a/link")?;
+    number(host_calls::sys_symlink(b"one",&link));
+    number(host::publish(&link,b"never"));
+    let mut target = [0u8;64];
+    let n = host_calls::sys_readlink(&link,&mut target);
+    assert n == 3 && equal(&target[0..3],b"one");
+    let same = match host::canonical(&link) { Ok(p) => p, Err(_) => { return None; }, };
+    let own = match host::canonical(&one) { Ok(p) => p, Err(_) => { return None; }, };
+    assert equal(&same,&own);
+    match host::look(&link,false) { Ok(f) => { assert f.kind == host::LINK; }, Err(_) => { return None; }, }
+    match host::look(&link,true) {
+        Ok(f) => { assert f.kind == host::REGULAR && f.size == 5; },
+        Err(_) => { return None; },
+    }
+    match host::look(&exe,false) { Ok(f) => { print_uint(f.mode); println(); }, Err(_) => { return None; }, }
+    // A private file stays private when it is replaced.
+    let secret = at(&work,b"a/private")?;
+    number(host::write_new(&secret,b"old",0o600));
+    number(host::publish(&secret,b"new"));
+    match host::look(&secret,false) { Ok(f) => { print_uint(f.mode); println(); }, Err(_) => { return None; }, }
+    let moved = at(&work,b"a/moved")?;
+    number(host_calls::sys_rename(&deep,&moved,true));
+    number(host_calls::sys_rename(&one,&secret,true));
+    let private = match host::work_directory(&work,b"run-") { Ok(p) => p, Err(_) => { return None; }, };
+    match host::look(&private,false) {
+        Ok(f) => { assert f.kind == host::DIRECTORY && f.mode == 0o700; },
+        Err(_) => { return None; },
+    }
+    number(host::remove_tree(&private,4));
+    // Removal deletes the link and leaves what it points at.
+    let outside = at(&work,b"keep")?;
+    number(host::create_directories(&outside));
+    let inside = at(&work,b"keep/file")?;
+    number(host::publish(&inside,b"kept"));
+    let tree = at(&work,b"a")?;
+    let escape = at(&work,b"a/moved/escape")?;
+    number(host_calls::sys_symlink(&outside,&escape));
+    number(host::remove_tree(&tree,1));
+    number(host::remove_tree(&tree,8));
+    assert !host::present(&tree) && host::present(&inside);
+    number(host::remove_tree(&tree,8));
+    number(host::publish(&outside,b"x"));
+    number(host::publish(b"",b"x"));
+    let dots = at(&work,b"keep/..")?;
+    number(host::publish(&dots,b"x"));
+    // One holder at a time, until the handle closes.
+    let held = host_calls::sys_lock(&outside,false);
+    assert held > 0;
+    assert host_calls::sys_lock(&outside,false) < 0;
+    number(os_close(held));
+    let again = host_calls::sys_lock(&outside,true);
+    assert again > 0;
+    number(os_close(again));
+    number(host_calls::sys_lock(&tree,true));
+    // Any number of holders share it, and none of them alone.
+    let one_share = host_calls::sys_share(&outside,false);
+    let two_share = host_calls::sys_share(&outside,true);
+    assert one_share > 0 && two_share > 0;
+    assert host_calls::sys_lock(&outside,false) < 0;
+    number(os_close(one_share));
+    number(os_close(two_share));
+    let alone = host_calls::sys_lock(&outside,false);
+    assert alone > 0;
+    assert host_calls::sys_share(&outside,false) < 0;
+    number(os_close(alone));
+    Some(())
+}
+
+fn contents(dir: i64, name: &[u8], want: &[u8]) uses alloc,fs {
+    let got = match host::read_in(dir,&name,64) { Ok(data) => data, Err(_) => { assert false; return; }, };
+    assert equal(&got,&want);
+}
+
+fn unread(dir: i64, name: &[u8]) uses alloc,fs,io {
+    let got = match host::read_in(dir,&name,4) { Ok(data) => data, Err(code) => { number(code); return; }, };
+    number(got.len() as i64);
+    assert false;
+}
+
+// Names inside an open directory: links are refused, and the directory
+// stays the same one after its path names another.
+fn folders(work: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let top = host_calls::sys_folder(-1,&work,false);
+    assert top > 0;
+    number(host_calls::sys_folder(top,b"room",false));
+    let room = host_calls::sys_folder(top,b"room",true);
+    let same = host_calls::sys_folder(top,b"room",true);
+    assert room > 0 && same > 0;
+    number(os_close(same));
+    let path = at(&work,b"room")?;
+    let moved = at(&work,b"moved")?;
+    let other = at(&work,b"other")?;
+    number(host::create_directories(&other));
+    number(host_calls::sys_rename(&path,&moved,true));
+    number(host_calls::sys_symlink(b"other",&path));
+    assert host_calls::sys_folder(top,b"room",true) < 0;
+    number(host::publish_in(room,b"note",b"kept"));
+    number(host::publish_in(room,b"note",b"new"));
+    contents(room,b"note",b"new");
+    let note = at(&moved,b"note")?;
+    let astray = at(&other,b"note")?;
+    assert host::present(&note) && !host::present(&astray);
+    // A lock has one name and is no link.
+    let held = host_calls::sys_open_in(room,b"lock",2,0o666);
+    assert held > 0;
+    number(os_close(held));
+    let lock = at(&moved,b"lock")?;
+    let twin = at(&moved,b"twin")?;
+    match std::fs::hard_link(&lock,&twin) { Ok(_) => {}, Err(_) => { return None; }, }
+    number(host_calls::sys_open_in(room,b"lock",2,0o666));
+    let link = at(&moved,b"link")?;
+    number(host_calls::sys_symlink(b"note",&link));
+    number(host::publish_in(room,b"link",b"never"));
+    unread(room,b"absent");
+    unread(room,b"lock/x");
+    unread(room,b"..");
+    number(host_calls::sys_unlink_in(room,b"twin"));
+    number(host::publish_in(room,b"note",b"longer"));
+    unread(room,b"note");
+    contents(room,b"note",b"longer");
+    // The second name is a link here, so nothing is written through it.
+    number(host::publish_below(&work,b"moved/note",b"again"));
+    contents(room,b"note",b"again");
+    number(host::publish_below(&work,b"moved/none/note",b"x"));
+    number(host::publish_below(&work,b"moved/../note",b"x"));
+    assert host::publish_below(&work,b"room/note",b"x") < 0 && !host::present(&astray);
+    assert host_calls::sys_open_in(room,b"link",0,0) < 0;
+    number(os_close(room));
+    number(os_close(top));
+    number(host_calls::sys_open_in(room,b"note",0,0));
+    Some(())
+}
+
+// From one open directory to another, whatever their paths name now.
+fn between(work: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let top = host_calls::sys_folder(-1,&work,false);
+    number(host_calls::sys_mkdir_in(top,b"from",0o700));
+    number(host_calls::sys_mkdir_in(top,b"from",0o700));
+    number(host_calls::sys_mkdir_in(top,b"from/deep",0o700));
+    let path = at(&work,b"from")?;
+    match host::look(&path,false) { Ok(f) => { print_uint(f.mode); println(); }, Err(_) => { return None; }, }
+    let from = host_calls::sys_folder(top,b"from",false);
+    let to = host_calls::sys_folder(top,b"to",true);
+    assert from > 0 && to > 0;
+    number(host::publish_in(from,b"one",b"first"));
+    number(host::publish_in(to,b"old",b"old"));
+    let named = at(&work,b"to")?;
+    let away = at(&work,b"away")?;
+    number(host_calls::sys_rename(&named,&away,true));
+    number(host_calls::sys_symlink(b"from",&named));
+    number(host_calls::sys_link_in(from,b"one",to,b"second"));
+    number(host_calls::sys_link_in(from,b"one",to,b"old"));
+    number(host_calls::sys_move_in(from,b"one",to,b"old"));
+    contents(to,b"old",b"first");
+    contents(to,b"second",b"first");
+    number(host_calls::sys_move_in(from,b"one",to,b"old"));
+    number(host_calls::sys_link_in(from,b"one",to,b"new"));
+    number(host_calls::sys_move_in(to,b"old",from,b".."));
+    number(host_calls::sys_link_in(to,b"old",from,b"../one"));
+    // Neither a link nor a directory with files in it is removed.
+    number(host_calls::sys_rmdir_in(top,b"to"));
+    assert host_calls::sys_rmdir_in(top,b"away") < 0 && host::present(&away);
+    number(host_calls::sys_rmdir_in(top,b"from"));
+    assert !host::present(&path);
+    number(os_close(from));
+    // The lock belongs to the open directory and not to its path.
+    let other = host_calls::sys_folder(top,b"away",false);
+    number(host_calls::sys_hold(to,false));
+    let busy = host_calls::sys_hold(other,false);
+    // EWOULDBLOCK on macOS and on Linux.
+    assert busy == -35 || busy == -11;
+    assert host_calls::sys_hold_shared(other,false) == busy;
+    assert host_calls::sys_share(&away,false) == busy;
+    number(os_close(to));
+    number(host_calls::sys_hold(other,false));
+    number(os_close(other));
+    let one = host_calls::sys_folder(top,b"away",false);
+    let two = host_calls::sys_folder(top,b"away",false);
+    number(host_calls::sys_hold_shared(one,true));
+    number(host_calls::sys_hold_shared(two,false));
+    assert host_calls::sys_hold(two,false) == busy;
+    number(os_close(one));
+    number(host_calls::sys_hold(two,true));
+    number(os_close(two));
+    number(host_calls::sys_hold(to,false));
+    number(host_calls::sys_move_in(to,b"old",top,b"old"));
+    number(os_close(top));
+    Some(())
+}
+
+// Print the file built into this program, seven bytes at a time.
+fn embedded() uses env,io {
+    let mut piece = [0u8;7];
+    let mut at = 0u64;
+    let mut left = 1000usize;
+    while left > 0 decreases left {
+        let count = host_calls::sys_embedded(at,&mut piece);
+        if count <= 0 { number(count); return; }
+        print_bytes(&piece[0..count as usize]);
+        at += count as u64;
+        left -= 1;
+    }
+}
+
+// Each variable between angle brackets, or a dash if it is not set.
+fn variables() uses alloc,env,io {
+    let mut i = 0usize;
+    while i < 3 decreases 3-i {
+        let mut value: Vec<u8> = vec_new();
+        let name: &[u8] = if i == 0 { b"HOST_KEEP" } else if i == 1 { b"HOST_EMPTY" } else { b"HOST_ABSENT" };
+        if host::variable(&name,&mut value) { print_bytes(b"<"); print_bytes(&value); print_bytes(b">"); } else { print_bytes(b"-"); }
+        i += 1;
+    }
+    let mut small = [0u8;1];
+    number(host_calls::sys_env(b"HOST_LONG",&mut small));
+}
+
+// Its own path, and a refusal to cut it short.
+fn program() uses env,io {
+    let mut path = [0u8;4096];
+    let size = host_calls::sys_program(&mut path);
+    if size > 0 { print_bytes(&path[0..size as usize]); println(); } else { number(size); }
+    let mut small = [0u8;1];
+    number(host_calls::sys_program(&mut small));
+}
+
+// Run the script in the third argument, here or below another copy of this
+// program.
+fn started(work: &[u8], below: bool) uses alloc,env,io {
+    let script = match path_argument(3) { Some(text) => text, None => { return; }, };
+    let mut c = shell(&script);
+    if below {
+        let mut path = [0u8;4096];
+        let size = host_calls::sys_program(&mut path);
+        if size <= 0 { number(size); return; }
+        c = host::command(&path[0..size as usize]);
+        host::arg(&mut c,&work);
+        host::arg(&mut c,b"child");
+        host::arg(&mut c,&script);
+    }
+    host::inherit(&mut c);
+    number(host::pass(&c));
+}
+
+fn words(code: i64) uses alloc,env,io {
+    let text = host::message(code);
+    print_bytes(&text);
+    println();
+}
+
+fn errors() uses alloc,env,io {
+    let c = shell(b"printf out; printf err >&2; exit 3");
+    number(host::pass_into(&c,-2));
+    number(host::pass(&c));
+}
+
+// Names for a stage that are taken stay as they are. When all of them are
+// taken, nothing is written.
+fn occupied(work: &[u8]) -> Option<()> uses alloc,env,fs {
+    let room = at(&work,b"occupied")?;
+    let out = at(&room,b"record")?;
+    assert host::create_directories(&room) == 0 && host::write_new(&out,b"old",0o644) == 0;
+    for n in 0u64..64 { let path = stage(&room,n)?; assert host::write_new(&path,b"other",0o644) == 0; }
+    assert host::publish(&out,b"new") == -17 && holds(&out,b"old");
+    let free = stage(&room,63)?;
+    assert os_unlink(&free,free.len()) == 0;
+    assert host::publish(&out,b"new") == 0 && holds(&out,b"new") && !host::present(&free);
+    for n in 0u64..63 { let path = stage(&room,n)?; assert holds(&path,b"other"); }
+    // A path from the root of the disk and a directory are no file below it.
+    assert host::publish_below(&work,b"/occupied/record",b"x") < 0 && host::publish_below(&work,b"occupied",b"x") == -22 && holds(&out,b"new");
+    assert host::remove_tree(&room,2) == 0;
+    Some(())
+}
+
+// The name that this process gives to its stage number n.
+fn stage(room: &[u8], n: u64) -> Option<Vec<u8>> uses alloc,env {
+    let own = std::decimal::digits(host_calls::sys_process_id() as u64)?;
+    let number = std::decimal::digits(n)?;
+    let mut name: Vec<u8> = vec_new();
+    add(&mut name,b".kamotsu-write-");
+    add(&mut name,&own);
+    add(&mut name,b"-");
+    add(&mut name,&number);
+    at(&room,&name)
+}
+
+fn add(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out,text.len());
+    assert room;
+    vec_extend_from_slice(&mut out,&text);
+}
+
+fn holds(path: &[u8], data: &[u8]) -> bool uses alloc,fs {
+    let own = match std::fs::read(&path,64) { Ok(found) => found, Err(_) => { return false; }, };
+    equal(&own,&data)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let work = match path_argument(1) { Some(p) => p, None => { return; }, };
+    // A second argument asks for one thing: `embedded` for the file built
+    // into the program, `variables` for the environment, `program` for its
+    // own path, `errors` for a program with its output on the standard error,
+    // `child` and `grandchild` for a script, anything else for an exit status.
+    let mut wish = [0u8;64];
+    let size = os_arg(2,&mut wish);
+    if size == 8 { embedded(); return; }
+    if size == 9 { variables(); return; }
+    if size == 7 { program(); return; }
+    if size == 6 { errors(); return; }
+    if size == 5 || size == 10 { started(&work,size == 10); return; }
+    if size > 0 { print_bytes(b"last words"); number(host_calls::sys_exit(7)); }
+    programs(&work);
+    words(-2);
+    words(-21);
+    words(0);
+    match files(&work) { Some(_) => {}, None => { assert false; }, }
+    match folders(&work) { Some(_) => {}, None => { assert false; }, }
+    match between(&work) { Some(_) => {}, None => { assert false; }, }
+    match occupied(&work) { Some(_) => {}, None => { assert false; }, }
+}

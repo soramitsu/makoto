@@ -1,0 +1,598 @@
+use learn_failure::{cloned, hushed, made, plain, put, refuse};
+use learn_minimize_big_shared::SEED;
+use learn_minimize_block::{Blocks, FIRST_BLOCK, PROJECTED};
+use learn_minimize_block_costs::at;
+use learn_minimize_block_model::{Observation, Point, record};
+use learn_minimize_block_table::lowered;
+use learn_minimize_block_visited::{Visited, key, point};
+use learn_minimize_neighbor::{Neighbor, distance, lost};
+use learn_minimize_proposal::{explore_box, line, perturb};
+use learn_minimize_regions::Regions;
+use ml_real::INFINITY;
+
+impl Objective for Constant {
+    fn measure(&mut self, x: &[u128]) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        Ok(self.value)
+    }
+}
+
+impl IndexObjective for Level {
+    fn measure(&mut self, index: usize) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        Ok(self.value)
+    }
+}
+
+/// The measurements of a search and what it knows about them.
+struct Log {
+    model: Surrogate,
+    /// The row of the least cost, and the greatest cost.
+    best: usize,
+    high: u128,
+}
+
+fn needs() -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, "minimization needs a positive budget and at least one coordinate")
+}
+
+/// Enter a measurement. The answer says whether its cost ends the search.
+fn enter(log: &mut Log, o: Observation, at_most: Option<u128>) -> Result<Option<Stop>, Failure>
+    uses alloc
+{
+    let n: usize = log.model.observations.len();
+    let value: u128 = o.value;
+    if n == 0 {
+        log.best = 0;
+    } else {
+        if log.best >= n {
+            return Err(lost());
+        }
+        if value < log.model.observations[log.best].value {
+            log.best = n;
+        }
+    }
+    if value > log.high {
+        log.high = value;
+    }
+    record(&mut log.model.observations, &mut log.model.costs, o, value)?;
+    if let Some(t) = at_most {
+        if value <= t {
+            return Ok(Some(Stop::Target));
+        }
+    }
+    if value == 0 {
+        return Ok(Some(Stop::LowerBound));
+    }
+    Ok(None)
+}
+
+/// The result of a search that ended with `stop`.
+fn conclude(log: Log, stop: Stop, width: usize) -> Result<Minimum, Failure>
+    uses alloc
+    ensures match result {
+        Ok(m) => m.input.len() == width,
+        Err(_) => true,
+    }
+{
+    let best: usize = log.best;
+    if best >= log.model.observations.len() {
+        return Err(lost());
+    }
+    let input = cloned(&log.model.observations[best].input)?;
+    if input.len() != width {
+        return Err(lost());
+    }
+    let value: u128 = log.model.observations[best].value;
+    let index: Option<usize> = log.model.observations[best].index;
+    let count: usize = log.model.observations.len();
+    let mut own: Log = log;
+    let model = mem_replace(&mut own.model, Surrogate::new(vec_new()));
+    Ok(
+        Minimum {
+            input: input,
+            value: value,
+            index: index,
+            evaluations: count,
+            stop: stop,
+            model: model,
+        },
+    )
+}
+
+// The search over a box.
+
+/// `x / 2` rounded up.
+fn half(x: u128) -> u128 {
+    x / 2 + x % 2
+}
+
+/// The state of a search over a box between two measurements.
+struct Chooser {
+    seen: Visited,
+    /// The last point of the enumeration that fills a box when every proposal was measured.
+    cursor: Vec<u128>,
+    rng: u64,
+    /// The span of every axis if they are all equal.
+    uniform: Option<u128>,
+    /// Whether no axis can move.
+    fixed: bool,
+    /// The only movable axis.
+    axis: Option<usize>,
+    blocks: Option<Blocks>,
+    /// For boxes too small for the projection search. Wider boxes leave local minima with joint
+    /// probes across all axes.
+    regions: Option<Regions>,
+}
+
+/// The common value of all elements, if there is one.
+fn common(maxes: &[u128]) -> Option<u128> {
+    if maxes.len() == 0 {
+        return None;
+    }
+    let m: u128 = maxes[0];
+    for j in 0..maxes.len() {
+        if maxes[j] != m {
+            return None;
+        }
+    }
+    Some(m)
+}
+
+/// The axes that can move.
+fn movable(maxes: &[u128]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut active: Vec<usize> = vec_new();
+    for j in 0..maxes.len() {
+        if maxes[j] != 0 {
+            put(&mut active, j)?;
+        }
+    }
+    Ok(active)
+}
+
+fn prepare(maxes: &[u128], budget: usize) -> Result<Chooser, Failure>
+    uses alloc
+{
+    let seen = Visited::new(budget)?;
+    let uniform: Option<u128> = common(&maxes);
+    let span: u128 = match uniform {
+        Some(m) => m,
+        None => 0,
+    };
+    // For uniform blocks the first permutation can fill the entire axis buffer directly. A single
+    // axis still needs its index here.
+    let deferred: bool = span != 0 && maxes.len() >= FIRST_BLOCK;
+    let mut active: Vec<usize> = vec_new();
+    let mut count: usize = maxes.len();
+    if !deferred {
+        active = movable(&maxes)?;
+        count = active.len();
+    }
+    // The block search takes the active list as its shuffle buffer. One movable axis retains the
+    // list for its line search.
+    let word_wide: bool = uniform != None && span <= u64::MAX as u128;
+    let blocks = Blocks::new(&mut active, count, word_wide);
+    let axis: Option<usize> = if active.len() > 0 { Some(active[0]) } else { None };
+    Ok(
+        Chooser {
+            seen: seen,
+            cursor: vec_new(),
+            rng: SEED,
+            uniform: uniform,
+            fixed: count == 0,
+            axis: axis,
+            blocks: blocks,
+            regions: if 2 <= count && count < PROJECTED { Some(Regions::new()) } else { None },
+        },
+    )
+}
+
+/// Replace every coordinate by its upper midpoint.
+fn halve(x: &mut [u128]) {
+    for j in 0..x.len() {
+        x[j] = half(x[j]);
+    }
+}
+
+/// The point with every coordinate `x`. The sum of the first `d` odd weights is `d^2`, so the
+/// equal coordinate is a factor of the key.
+fn level(d: usize, x: u128) -> Result<Point, Failure>
+    uses alloc
+{
+    let input = made(d, x)?;
+    let weight: u128 = (d as u128) *% (d as u128);
+    Ok(Point { input: input, key: x *% weight })
+}
+
+/// Go to the next point of the enumeration, with the first coordinate changing fastest. False at
+/// its end.
+fn advance(cursor: &mut [u128], maxes: &[u128]) -> bool
+    ensures cursor.len() == old(cursor).len()
+{
+    for j in 0..cursor.len()
+        invariant cursor.len() == old(cursor).len()
+    {
+        if j >= maxes.len() {
+            return false;
+        }
+        if cursor[j] < maxes[j] {
+            cursor[j] = cursor[j] + 1;
+            return true;
+        }
+        // Every coordinate before the one that moves starts again.
+        cursor[j] = 0;
+    }
+    false
+}
+
+impl Chooser {
+    /// What the models propose for the next measurement, whether or not it was measured before.
+    fn candidate(&mut self, model: &Surrogate, best: usize) -> Result<Option<Point>, Failure>
+        uses alloc
+    {
+        let n: usize = model.observations.len();
+        let d: usize = model.spans.len();
+        if n == 0 {
+            if let Some(m) = self.uniform {
+                let p = level(d, half(m))?;
+                return Ok(Some(p));
+            }
+            let mut x = cloned(&model.spans)?;
+            halve(&mut x);
+            return Ok(Some(point(x)));
+        }
+        if n == 1 {
+            let p = level(d, 0)?;
+            return Ok(Some(p));
+        }
+        if n == 2 {
+            if let Some(m) = self.uniform {
+                let p = level(d, m)?;
+                return Ok(Some(p));
+            }
+            let x = cloned(&model.spans)?;
+            return Ok(Some(point(x)));
+        }
+        let taken = mem_replace(&mut self.blocks, None);
+        if let Some(b) = taken {
+            let mut own = b;
+            let found = self.descend(&mut own, &model, best);
+            self.blocks = Some(own);
+            return found;
+        }
+        if n % 8 == 0 {
+            return Ok(None);
+        }
+        match self.axis {
+            Some(j) => {
+                let found = line(&model, best, j)?;
+                match found {
+                    Some(x) => Ok(Some(point(x))),
+                    None => Ok(None),
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn descend(&mut self, blocks: &mut Blocks, model: &Surrogate, best: usize) -> Result<
+        Option<Point>,
+        Failure,
+    >
+        uses alloc
+    {
+        let taken = mem_replace(&mut self.regions, None);
+        match taken {
+            Some(r) => {
+                let mut own = r;
+                let found = own.next(&mut blocks, &model, best, &mut self.rng, &self.seen);
+                self.regions = Some(own);
+                found
+            }
+            None => blocks.next(&model, best, &mut self.rng, &self.seen),
+        }
+    }
+
+    /// The next input to measure, entered in the index. None when the box is exhausted.
+    fn next(&mut self, model: &Surrogate, best: usize, high: u128) -> Result<
+        Option<Vec<u128>>,
+        Failure,
+    >
+        uses alloc
+    {
+        if model.observations.len() > 0 && self.fixed {
+            return Ok(None);
+        }
+        let found = self.candidate(&model, best)?;
+        if let Some(p) = found {
+            let new: bool = self.seen.insert(&model.observations, &p.input, p.key)?;
+            if new {
+                let mut own = p;
+                let x: Vec<u128> = mem_replace(&mut own.input, vec_new());
+                return Ok(Some(x));
+            }
+        }
+        // A duplicate, flat block or exhausted line gets a fresh proposal. Never interpret that
+        // measurement as a slope on the skipped line.
+        let other = self.alternative(&model, best, high)?;
+        if let Some(x) = other {
+            let k: u128 = key(&x);
+            let new: bool = self.seen.insert(&model.observations, &x, k)?;
+            if new {
+                return Ok(Some(x));
+            }
+        }
+        self.enumerate(&model)
+    }
+
+    fn alternative(&mut self, model: &Surrogate, best: usize, high: u128) -> Result<
+        Option<Vec<u128>>,
+        Failure,
+    >
+        uses alloc
+    {
+        let taken = mem_replace(&mut self.blocks, None);
+        match taken {
+            Some(b) => {
+                let mut own = b;
+                own.restart();
+                self.blocks = Some(own);
+                let x = perturb(&model, best, &mut self.rng, false)?;
+                Ok(Some(x))
+            }
+            None => explore_box(&model, best, high, &mut self.rng),
+        }
+    }
+
+    /// The first point of the enumeration that was not measured. The cursor advances at most once
+    /// per distinct measured point.
+    fn enumerate(&mut self, model: &Surrogate) -> Result<Option<Vec<u128>>, Failure>
+        uses alloc
+    {
+        if self.cursor.len() != model.spans.len() {
+            self.cursor = made(model.spans.len(), 0u128)?;
+        }
+        for _measured in 0..model.observations.len() +% 2 {
+            let k: u128 = key(&self.cursor);
+            let new: bool = self.seen.insert(&model.observations, &self.cursor, k)?;
+            if new {
+                let x = cloned(&self.cursor)?;
+                return Ok(Some(x));
+            }
+            let more: bool = advance(&mut self.cursor, &model.spans);
+            if !more {
+                return Ok(None);
+            }
+        }
+        Err(lost())
+    }
+}
+
+fn over_box<O: Objective>(
+    maxes: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(m) => m.input.len() == maxes.len(),
+        Err(_) => true,
+    }
+{
+    if budget == 0 || maxes.len() == 0 {
+        return Err(needs());
+    }
+    let spans = cloned(&maxes)?;
+    let mut log = Log { model: Surrogate::new(spans), best: 0, high: 0 };
+    let stop: Stop = drive(&mut log, budget, at_most, &mut o)?;
+    conclude(log, stop, maxes.len())
+}
+
+/// Measure until something ends the search.
+fn drive<O: Objective>(log: &mut Log, budget: usize, at_most: Option<u128>, o: &mut O) -> Result<
+    Stop,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut chooser = prepare(&log.model.spans, budget)?;
+    for _call in 0..budget {
+        let found = chooser.next(&log.model, log.best, log.high)?;
+        match found {
+            None => {
+                return Ok(Stop::Exhausted);
+            }
+            Some(x) => {
+                let value: u128 = o.measure(&x)?;
+                let row = Observation { input: x, value: value, index: None };
+                let ended: Option<Stop> = enter(&mut log, row, at_most)?;
+                if let Some(s) = ended {
+                    return Ok(s);
+                }
+            }
+        }
+    }
+    Ok(Stop::Budget)
+}
+
+pub fn minimize<O: Objective>(
+    maxes: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Minimum, Failure> {
+    let found = over_box(&maxes, budget, at_most, &mut o);
+    match found {
+        Ok(m) => Ok(m),
+        Err(f) => Err(hushed(f)),
+    }
+}
+
+// The search over a list of rows.
+
+/// Widen the ranges by a row of the same length.
+fn stretch(lo: &mut [u128], hi: &mut [u128], row: &[u128])
+    requires lo.len() == row.len() && hi.len() == row.len()
+{
+    for j in 0..row.len()
+        invariant lo.len() == row.len() && hi.len() == row.len()
+    {
+        if row[j] < lo[j] {
+            lo[j] = row[j];
+        }
+        if row[j] > hi[j] {
+            hi[j] = row[j];
+        }
+    }
+}
+
+/// `hi - lo` in place of `hi`.
+fn reduce(hi: &mut [u128], lo: &[u128])
+    ensures hi.len() == old(hi).len()
+{
+    for j in 0..hi.len()
+        invariant hi.len() == old(hi).len()
+    {
+        if j < lo.len() {
+            hi[j] = lowered(hi[j], lo[j]);
+        }
+    }
+}
+
+/// The range of each feature.
+fn ranges(rows: &[Vec<u128>]) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    if rows.len() == 0 {
+        return Err(refuse(Error::Domain, "empty minimization pool"));
+    }
+    let mut lo = cloned(&rows[0])?;
+    let mut hi = cloned(&rows[0])?;
+    for i in 0..rows.len() {
+        if rows[i].len() != lo.len() || rows[i].len() != hi.len() {
+            return Err(refuse(Error::Shape, "inconsistent feature dimensions"));
+        }
+        stretch(&mut lo, &mut hi, &rows[i]);
+    }
+    reduce(&mut hi, &lo);
+    Ok(hi)
+}
+
+/// An unused row and its nearest measurement. A used one is not `open`.
+#[derive(Copy)]
+struct Entry {
+    near: Neighbor,
+    open: bool,
+}
+
+/// Compare every unused row with the last measurement, and choose the most promising one.
+fn choose(
+    entries: &mut [Entry],
+    rows: &[Vec<u128>],
+    model: &Surrogate,
+    low: u128,
+    high: u128,
+) -> Option<usize> {
+    let n: usize = model.observations.len();
+    if n == 0 {
+        return Some(0);
+    }
+    let value: u128 = model.observations[n - 1].value;
+    // Periodically use distance alone.
+    let explore: bool = n % 4 == 0;
+    let mut priority = -INFINITY;
+    let mut chosen: Option<usize> = None;
+    for i in 0..entries.len() {
+        if i < rows.len() && entries[i].open {
+            let d = distance(&model.spans, &model.observations[n - 1].input, &rows[i]);
+            if d < entries[i].near.distance {
+                entries[i] = Entry { near: Neighbor { distance: d, value: value }, open: true };
+            }
+            let score = entries[i].near.priority(low, high, explore);
+            if score > priority {
+                priority = score;
+                chosen = Some(i);
+            }
+        }
+    }
+    chosen
+}
+
+fn use_up(entries: &mut [Entry], i: usize) {
+    if i < entries.len() {
+        entries[i].open = false;
+    }
+}
+
+fn over_rows<O: IndexObjective>(
+    rows: &[Vec<u128>],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    let spans = ranges(&rows)?;
+    let width: usize = spans.len();
+    if budget == 0 || width == 0 {
+        return Err(needs());
+    }
+    let mut log = Log { model: Surrogate::new(spans), best: 0, high: 0 };
+    let stop: Stop = drive_rows(&mut log, &rows, budget, at_most, &mut o)?;
+    conclude(log, stop, width)
+}
+
+fn drive_rows<O: IndexObjective>(
+    log: &mut Log,
+    rows: &[Vec<u128>],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Stop, Failure>
+    uses io, alloc
+{
+    let unknown = Neighbor { distance: INFINITY, value: 0 };
+    let mut entries = made(rows.len(), Entry { near: unknown, open: true })?;
+    for _call in 0..budget {
+        let low: u128 = at(&log.model.costs, log.best);
+        let chosen: Option<usize> = choose(&mut entries, &rows, &log.model, low, log.high);
+        let i: usize = match chosen {
+            None => {
+                return Ok(Stop::Exhausted);
+            }
+            Some(k) => k,
+        };
+        use_up(&mut entries, i);
+        if i >= rows.len() {
+            return Err(lost());
+        }
+        let x = cloned(&rows[i])?;
+        let value: u128 = o.measure(i)?;
+        let row = Observation { input: x, value: value, index: Some(i) };
+        let ended: Option<Stop> = enter(&mut log, row, at_most)?;
+        if let Some(s) = ended {
+            return Ok(s);
+        }
+    }
+    Ok(Stop::Budget)
+}
+
+pub fn minimize_pool<O: IndexObjective>(
+    rows: &[Vec<u128>],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Minimum, Failure> {
+    let found = over_rows(&rows, budget, at_most, &mut o);
+    match found {
+        Ok(m) => Ok(m),
+        Err(f) => Err(hushed(f)),
+    }
+}

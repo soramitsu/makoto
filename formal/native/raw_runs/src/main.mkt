@@ -40,6 +40,7 @@ use edits::theorem;
 use edits::compared;
 use sources::extended;
 use sources::goal_inputs;
+use sources::goal_production;
 use sources::call_inputs;
 use std::decimal::digits;
 use full::survey;
@@ -49,8 +50,8 @@ use control::coverage;
 use events::traces;
 use packets::check;
 use packets::check_parent;
-use sources::instrument;
 use sources::production;
+use sources::call_production;
 use sources::inputs;
 use std::bytes::equal;
 use std::json_order::sorted_utf8;
@@ -79,11 +80,9 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
             let doc = read_argument(1,67108864)?;
             return sorted_utf8(&doc);
         }
-        if equal(&op,b"instrument") {
-            let exec_src = read_argument(1,16777216)?;
-            return instrument(&exec_src);
-        }
-        if equal(&op,b"production") { return production(&path,b""); }
+        if equal(&op,b"production") { return production(&path); }
+        if equal(&op,b"call-production") { return call_production(&path); }
+        if equal(&op,b"goal-production") { return goal_production(&path); }
         if equal(&op,b"full") { return survey(&path); }
         if equal(&op,b"calls") { return call_inventory(&path); }
         if equal(&op,b"goals") { return inventory(&path); }
@@ -99,7 +98,7 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
             return assemble(&path,&arg,equal(&op,b"pack-duty"));
         }
         if equal(&op,b"full-inputs") { return extended(&path,&arg,false); }
-        if equal(&op,b"goal-inputs") { return goal_inputs(&path,&arg,&path); }
+        if equal(&op,b"goal-inputs") { return goal_inputs(&path,&arg); }
         if equal(&op,b"static-inputs") { return extended(&path,&arg,true); }
         if equal(&op,b"differences") {
             let core = read_argument(1,16777216)?;
@@ -111,7 +110,8 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
             let log = read_argument(1,16777216)?;
             return traces(&log,&arg);
         }
-        if equal(&op,b"data-inputs") { return inputs(&path,&arg,b"",true); }
+        if equal(&op,b"control-inputs") { return inputs(&path,&arg,false); }
+        if equal(&op,b"data-inputs") { return inputs(&path,&arg,true); }
         if equal(&op,b"parent-proof") {
             check_parent(&path,&arg)?;
             return Some(vec_new());
@@ -144,7 +144,7 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
         let cases = path_argument(4)?;
         return compared(&text,&arg,&cases);
     }
-    if equal(&op,b"rust-edit") || equal(&op,b"lean-edit") || equal(&op,b"theorem") {
+    if equal(&op,b"lean-edit") || equal(&op,b"theorem") {
         let text = read_argument(1,16777216)?;
         let plan = read_argument(3,1048576)?;
         let label = path_argument(4)?;
@@ -156,17 +156,11 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
             return theorem(&text,&plan,&label,&log);
         }
         if !last(4) { return None; }
-        return change(&text,&plan,&label,equal(&op,b"rust-edit"));
-    }
-    if equal(&op,b"inputs") && last(4) {
-        let exec_src = read_argument(4,16777216)?;
-        if exec_src.len() == 0 { return None; }
-        return inputs(&path,&arg,&exec_src,false);
+        return change(&text,&plan,&label);
     }
     let assets = path_argument(4)?;
     if last(4) {
         if equal(&op,b"call-inputs") { return call_inputs(&path,&arg,&assets); }
-        if equal(&op,b"goal-inputs") { return goal_inputs(&path,&arg,&assets); }
         if equal(&op,b"unpack") || equal(&op,b"unpack-duty") {
             let data = read_argument(4,16777216)?;
             distribute(&path,&arg,&data,equal(&op,b"unpack-duty"))?;
@@ -177,29 +171,21 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
             return Some(vec_new());
         }
         if equal(&op,b"finish-goals") || equal(&op,b"archive-goals") {
-            return goal_check(&path,&arg,&assets,equal(&op,b"finish-goals"),false);
-        }
-        if equal(&op,b"finish-goals-snapshot") || equal(&op,b"archive-goals-snapshot") {
-            return goal_check(&path,&arg,&assets,equal(&op,b"finish-goals-snapshot"),true);
+            return goal_check(&path,&arg,&assets,equal(&op,b"finish-goals"));
         }
         if equal(&op,b"finish-static") || equal(&op,b"archive-static") {
-            return full_check(&path,&arg,&assets,equal(&op,b"finish-static"),false,true);
+            return full_check(&path,&arg,&assets,equal(&op,b"finish-static"),true);
         }
-        if equal(&op,b"finish-static-snapshot") || equal(&op,b"archive-static-snapshot") {
-            return full_check(&path,&arg,&assets,equal(&op,b"finish-static-snapshot"),true,true);
+        if equal(&op,b"finish-full") || equal(&op,b"archive-full") {
+            return full_check(&path,&arg,&assets,equal(&op,b"finish-full"),false);
         }
-        let current = equal(&op,b"finish-full") || equal(&op,b"finish-snapshot");
-        let snapshot = equal(&op,b"archive-snapshot") || equal(&op,b"finish-snapshot");
-        if !current && !snapshot && !equal(&op,b"archive-full") { return None; }
-        return full_check(&path,&arg,&assets,current,snapshot,false);
+        if !equal(&op,b"finish-control") && !equal(&op,b"archive-control") { return None; }
+        return check(&path,&arg,&assets,b"",equal(&op,b"finish-control"));
     }
     let parent = path_argument(5)?;
     if !last(5) { return None; }
     if equal(&op,b"archive-calls") || equal(&op,b"finish-calls") {
-        return call_check(&path,&arg,&assets,&parent,equal(&op,b"finish-calls"),false);
-    }
-    if equal(&op,b"archive-calls-snapshot") || equal(&op,b"finish-calls-snapshot") {
-        return call_check(&path,&arg,&assets,&parent,equal(&op,b"finish-calls-snapshot"),true);
+        return call_check(&path,&arg,&assets,&parent,equal(&op,b"finish-calls"));
     }
     if equal(&op,b"contrast") {
         let log = read_argument(3,16777216)?;
@@ -209,10 +195,8 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env {
         select(&path,&arg,&assets,&parent,equal(&op,b"select-cases"))?;
         return Some(vec_new());
     }
-    let data = equal(&op,b"archive-data") || equal(&op,b"finish-data");
-    let fresh = equal(&op,b"finish") || equal(&op,b"finish-data");
-    if !data && !fresh && !equal(&op,b"archive") { return None; }
-    check(&path,&arg,&assets,&parent,data,fresh)
+    if !equal(&op,b"finish-data") && !equal(&op,b"archive-data") { return None; }
+    check(&path,&arg,&assets,&parent,equal(&op,b"finish-data"))
 }
 
 fn main() -> u8 uses alloc,env,fs,io {

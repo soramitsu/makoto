@@ -1,0 +1,163 @@
+// Objects with known members, read from a text that leval_json::check
+// accepted. The first fault counts, in the order of the text.
+//
+// Interface
+//   entries(s, v)                 the members of an object
+//   entry(s, list, i, name)       the value of a member. `name` gets its key
+//   member(s, list, i, table, seen, placed, problem) -> usize
+//                                 the place of the key in a table of words,
+//                                 or NONE for an unknown or repeated one
+//   unknown(what, name, table, problem)
+//   missing(name, problem)        the words for a member that is not there
+//   at(s, offset, problem)        a place, counted in bytes
+//   wrong(s, v, expected, placed, problem)     a value of another type
+//   natural(s, v, expected, placed, problem)   a number below 2^64
+//   signed(s, v, problem)         a number of 64 bits with a sign
+//
+// `placed` is false for a value that was read as a whole before its type was
+// known: such a fault has no place.
+use cert_text::fill;
+use cert_text::put;
+use leval_json::Span;
+
+pub const NONE: usize = 18446744073709551615;
+
+fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+pub fn at(s: &[u8], offset: usize, problem: &mut Vec<u8>) uses alloc {
+    let mut line = 1usize;
+    let mut start = 0usize;
+    for i in 0usize..offset { if s[i] == 10 { line += 1; start = i+1; } }
+    put(&mut problem,b" at line ");
+    cert_text::number(&mut problem,line as u64);
+    put(&mut problem,b" column ");
+    cert_text::number(&mut problem,(offset-start) as u64);
+}
+
+pub fn entries(s: &[u8], v: Span) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    leval_json::members(&s,v,&mut out);
+    out
+}
+
+// The end of the string that starts here.
+fn string_end(s: &[u8], from: usize) -> usize {
+    let mut i = from+1;
+    while s[i] != 34 { if s[i] == 92 { i += 1; } i += 1; }
+    i+1
+}
+
+fn after_spaces(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && is_space(s[i]) { i += 1; }
+    i
+}
+
+pub fn entry(s: &[u8], list: &[usize], i: usize, name: &mut Vec<u8>, problem: &mut Vec<u8>) -> Span uses alloc {
+    let whole = leval_json::nth(&list,i);
+    let end = string_end(&s,whole.start);
+    let _good = leval_json::string(&s,0,Span { start: whole.start, end: end },&mut name,&mut problem);
+    let colon = after_spaces(&s,end);
+    Span { start: after_spaces(&s,colon+1), end: whole.end }
+}
+
+pub fn colon_of(s: &[u8], list: &[usize], i: usize) -> usize { after_spaces(&s,string_end(&s,leval_json::nth(&list,i).start)) }
+
+fn words_of(table: &[u8]) -> usize {
+    let mut n = 1usize;
+    for i in 0usize..table.len() { if table[i] == 32 { n += 1; } }
+    n
+}
+
+/// A name that is not in the table, which is a field or a variant.
+pub fn unknown(what: &[u8], name: &[u8], table: &[u8], problem: &mut Vec<u8>) uses alloc {
+    let words = fill(b"unknown {} `{}`, expected ",&what,&name,b"");
+    put(&mut problem,&words);
+    let n = words_of(&table);
+    if n > 2 { put(&mut problem,b"one of "); }
+    for i in 0usize..n {
+        if i > 0 { if n == 2 { put(&mut problem,b" or "); } else { put(&mut problem,b", "); } }
+        let word = cert_text::word(&table,i);
+        put(&mut problem,b"`");
+        put(&mut problem,&word);
+        put(&mut problem,b"`");
+    }
+}
+
+pub fn member(s: &[u8], list: &[usize], i: usize, name: &[u8], table: &[u8], seen: &mut Vec<usize>, placed: bool, problem: &mut Vec<u8>) -> usize uses alloc {
+    let k = match cert_text::word_index(&table,&name) { Some(found) => found, None => NONE };
+    let mut again = false;
+    for j in 0usize..seen.len() { if seen[j] == k { again = true; } }
+    if k == NONE { unknown(b"field",&name,&table,&mut problem); }
+    else if again { let words = fill(b"duplicate field `{}`",&name,b"",b""); put(&mut problem,&words); }
+    else { cert_text::cell(&mut seen,k); return k; }
+    if placed { at(&s,colon_of(&s,&list,i),&mut problem); }
+    NONE
+}
+
+pub fn missing(name: &[u8], problem: &mut Vec<u8>) uses alloc {
+    let words = fill(b"missing field `{}`",&name,b"",b"");
+    put(&mut problem,&words);
+}
+
+pub fn has(seen: &[usize], k: usize) -> bool {
+    for j in 0usize..seen.len() { if seen[j] == k { return true; } }
+    false
+}
+
+pub fn wrong(s: &[u8], v: Span, expected: &[u8], placed: bool, problem: &mut Vec<u8>) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    leval_json::mistyped(&s,0,v,&expected,&mut words);
+    if placed { put(&mut problem,&words); return; }
+    // The place follows the expected type.
+    let mut end = words.len();
+    for i in 0usize..words.len() {
+        if std::bytes::starts_with(&words[i..words.len()],b" at line ") { end = i; }
+    }
+    put(&mut problem,&words[0..end]);
+}
+
+// A whole number that another type cannot have.
+fn beyond(s: &[u8], v: Span, digits: &[u8], expected: &[u8], placed: bool, problem: &mut Vec<u8>) uses alloc {
+    let words = fill(b"invalid value: integer `{}`, expected {}",&digits,&expected,b"");
+    put(&mut problem,&words);
+    if placed { at(&s,v.end,&mut problem); }
+}
+
+fn is_number(s: &[u8], v: Span) -> bool { s[v.start] == 45 || cert_text::is_digit(s[v.start]) }
+
+pub fn natural(s: &[u8], v: Span, expected: &[u8], placed: bool, problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let none: Vec<u8> = vec_new();
+    if !is_number(&s,v) { wrong(&s,v,&expected,placed,&mut problem); return none; }
+    let mut d = cert_value::new();
+    let n = cert_json::any(&s[v.start..v.end],&mut d,&mut problem);
+    if n == cert_value::NONE { return none; }
+    if cert_value::kind(&d,n) == cert_value::INTEGER && cert_value::value(&d,n) < 0 {
+        let mut shown: Vec<u8> = vec_new();
+        cert_text::signed(&mut shown,cert_value::value(&d,n));
+        beyond(&s,v,&shown,&expected,placed,&mut problem);
+        return none;
+    }
+    let found = lmin_json::unsigned(&d,n);
+    match found {
+        Some(value) => { let mut out: Vec<u8> = vec_new(); cert_text::number(&mut out,value); return out; },
+        None => {},
+    }
+    wrong(&s,v,&expected,placed,&mut problem);
+    none
+}
+
+pub fn signed(s: &[u8], v: Span, placed: bool, problem: &mut Vec<u8>) -> i64 uses alloc {
+    if !is_number(&s,v) { wrong(&s,v,b"i64",placed,&mut problem); return 0; }
+    let mut d = cert_value::new();
+    let n = cert_json::any(&s[v.start..v.end],&mut d,&mut problem);
+    if n == cert_value::NONE { return 0; }
+    if cert_value::kind(&d,n) == cert_value::INTEGER { return cert_value::value(&d,n); }
+    let found = lmin_json::unsigned(&d,n);
+    match found {
+        Some(value) => { let mut shown: Vec<u8> = vec_new(); cert_text::number(&mut shown,value); beyond(&s,v,&shown,b"i64",placed,&mut problem); return 0; },
+        None => {},
+    }
+    wrong(&s,v,b"i64",placed,&mut problem);
+    0
+}

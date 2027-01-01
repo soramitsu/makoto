@@ -1,0 +1,182 @@
+use ml_select_exact::{quotient, whole};
+use ml_vec::{filled, product};
+
+/// The most classes. Their matrix has 134 MB.
+const MOST_CLASSES: usize = 4096;
+
+/// Add one to the count at `(t, p)`.
+fn mark(counts: &mut [u64], at: usize)
+    ensures counts.len() == old(counts).len()
+{
+    if at < counts.len() {
+        counts[at] = plus(counts[at], 1);
+    }
+}
+
+/// Count each pair of classes. False when a class is out of range.
+fn tally(truth: &[usize], predicted: &[usize], classes: usize, counts: &mut [u64]) -> bool
+    requires truth.len() == predicted.len() && classes <= 4096
+    ensures counts.len() == old(counts).len()
+{
+    for i in 0..truth.len()
+        invariant counts.len() == old(counts).len()
+    {
+        let t: usize = truth[i];
+        let p: usize = predicted[i];
+        if t >= classes || p >= classes {
+            return false;
+        }
+        mark(&mut counts, t *% classes +% p);
+    }
+    true
+}
+
+fn assembled(counts: Vec<u64>, classes: usize) -> Confusion
+    requires counts.len() == classes * classes
+    ensures square(result) && result.classes == classes
+{
+    Confusion { classes: classes, counts: counts }
+}
+
+fn counted(truth: &[usize], predicted: &[usize], classes: usize, size: usize) -> Result<
+    Confusion,
+    Error,
+>
+    uses alloc
+    requires truth.len() == predicted.len() && classes <= 4096 && size == classes * classes
+    ensures match result {
+        Ok(c) => square(c) && c.classes == classes,
+        Err(_) => true,
+    }
+{
+    let mut counts = filled(size, 0u64)?;
+    let known = tally(&truth, &predicted, classes, &mut counts);
+    if !known {
+        return Err(Error::Domain);
+    }
+    Ok(assembled(counts, classes))
+}
+
+pub fn confusion(truth: &[usize], predicted: &[usize], classes: usize) -> Result<Confusion, Error> {
+    if truth.len() != predicted.len() {
+        return Err(Error::Shape);
+    }
+    if classes > MOST_CLASSES {
+        return Err(Error::Limit);
+    }
+    match product(classes, classes) {
+        None => Err(Error::Limit),
+        Some(size) => counted(&truth, &predicted, classes, size),
+    }
+}
+
+pub fn count(c: &Confusion, t: usize, p: usize) -> u64 {
+    if t >= c.classes || p >= c.classes {
+        return 0;
+    }
+    let at: usize = t *% c.classes +% p;
+    if at < c.counts.len() { c.counts[at] } else { 0 }
+}
+
+pub fn plus(a: u64, b: u64) -> u64 {
+    if a > u64::MAX - b {
+        return u64::MAX;
+    }
+    a + b
+}
+
+pub fn true_rows(c: &Confusion, k: usize) -> u64 {
+    let mut n: u64 = 0;
+    for j in 0..c.classes
+        invariant c.counts.len() == 0 ==> n == 0
+    {
+        n = plus(n, count(&c, k, j));
+    }
+    n
+}
+
+pub fn predicted_rows(c: &Confusion, k: usize) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..c.classes
+        invariant c.counts.len() == 0 ==> n == 0
+    {
+        n = plus(n, count(&c, i, k));
+    }
+    n
+}
+
+/// `a - b`, or 0 when `b` is larger.
+fn less(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+pub fn outcomes(c: &Confusion, k: usize) -> Outcomes {
+    let hits = count(&c, k, k);
+    let missed = less(true_rows(&c, k), hits);
+    let false_alarms = less(predicted_rows(&c, k), hits);
+    let others = less(rows(&c), plus(plus(hits, missed), false_alarms));
+    Outcomes {
+        true_positives: hits,
+        false_positives: false_alarms,
+        false_negatives: missed,
+        true_negatives: if k < c.classes { others } else { 0 },
+    }
+}
+
+pub fn rows(c: &Confusion) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..c.counts.len()
+        invariant c.counts.len() == 0 ==> n == 0
+    {
+        n = plus(n, c.counts[i]);
+    }
+    n
+}
+
+/// Divide the counts of each row by `divisors` at its class, or at the predicted class of each
+/// count.
+fn divide(c: &Confusion, by_truth: bool, divisors: &[u64], out: &mut [f64])
+    requires out.len() == c.counts.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..c.classes
+        invariant out.len() == old(out).len()
+    {
+        for j in 0..c.classes
+            invariant out.len() == old(out).len()
+        {
+            let at: usize = i *% c.classes +% j;
+            let k = if by_truth { i } else { j };
+            if at < out.len() && k < divisors.len() {
+                out[at] = quotient(whole(count(&c, i, j)), whole(divisors[k]));
+            }
+        }
+    }
+}
+
+fn fill_divisors(c: &Confusion, of: Share, out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    let all = rows(&c);
+    for k in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[k] = match of {
+            Share::OfTruth => true_rows(&c, k),
+            Share::OfPredicted => predicted_rows(&c, k),
+            Share::OfAll => all,
+        };
+    }
+}
+
+pub fn shares(c: &Confusion, of: Share) -> Result<Vec<f64>, Error> {
+    let mut out = filled(c.counts.len(), 0.0)?;
+    let mut divisors = filled(c.classes, 0u64)?;
+    fill_divisors(&c, of, &mut divisors);
+    let by_truth = match of {
+        Share::OfPredicted => false,
+        _ => true,
+    };
+    divide(&c, by_truth, &divisors, &mut out);
+    Ok(out)
+}

@@ -1,0 +1,115 @@
+// Four bytes per instruction: ASCII operator, left, right, destination.
+// This interpreter has no dependency on the search or its register allocator.
+pub fn missing(start: &[u64], targets: &[u64]) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..targets.len() {
+        let mut already = false;
+        for j in 0usize..start.len() {
+            if start[j] == targets[i] { already = true; break; }
+        }
+        if !already { count += 1; }
+    }
+    count
+}
+
+pub fn valid(start: &[u64], targets: &[u64], limit: u64) -> bool {
+    if limit == 0 || limit > 1000000000000000000 || start.len() == 0 || start.len() > 48 ||
+       targets.len() == 0 || targets.len() > 4144 { return false; }
+    for i in 0usize..start.len() {
+        if start[i] == 0 || start[i] > limit { return false; }
+    }
+    for i in 0usize..targets.len() {
+        if targets[i] == 0 || targets[i] > limit || (i > 0 && targets[i-1] >= targets[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn score(start: &[u64], targets: &[u64], limit: u64, code: &[u8]) -> Option<usize> {
+    if !valid(&start,&targets,limit) || code.len()%4 != 0 || code.len() > 16384 { return None; }
+    let mut bank = [0u64;48];
+    let mut hit = [0u8;4144];
+    for i in 0usize..start.len() { bank[i] = start[i]; }
+    for step in 0usize..(start.len()+code.len()/4) {
+        let mut value = 0u64;
+        if step < start.len() {
+            value = start[step];
+        } else {
+            let p = 4*(step-start.len());
+            let l = code[p+1] as usize;
+            let r = code[p+2] as usize;
+            let d = code[p+3] as usize;
+            if l >= 48 || r >= 48 || d >= 48 { return None; }
+            let a = bank[l];
+            let b = bank[r];
+            if a == 0 || b == 0 { return None; }
+            let op = code[p];
+            if op == 43 { value = a+b; }
+            else if op == 45 && a > b { value = a-b; }
+            else if op == 42 && a <= limit/b { value = a*b; }
+            else if op == 47 && a%b == 0 { value = a/b; }
+            else { return None; }
+            if value == 0 || value > limit { return None; }
+            bank[d] = value;
+        }
+        let mut lo = 0usize;
+        let mut hi = targets.len();
+        while lo < hi {
+            let mid = (lo+hi)/2;
+            if targets[mid] < value { lo = mid+1; } else { hi = mid; }
+        }
+        if lo < targets.len() && targets[lo] == value { hit[lo] = 1; }
+    }
+    for i in 0usize..targets.len() {
+        if hit[i] == 0 { return None; }
+    }
+    Some(code.len()/4)
+}
+
+#[test]
+fn aliasing_overwrites_and_tail_cost() {
+    let start = [3u64];
+    let targets = [1u64,2,3,5,8];
+    let program = [47u8,0,0,1, 45,0,1,1, 43,0,1,1, 43,1,0,0, 47,0,0,0];
+    assert score(&start,&targets,9,&program) == Some(5usize);
+    assert score(&start,&targets,9,&program[0..16]) == Some(4usize);
+    assert score(&start,&targets,9,&program[0..12]) == None;
+    assert score(&start,&targets,9,&program[0..15]) == None;
+}
+
+#[test]
+fn illegal_instructions_even_after_coverage() {
+    let start = [3u64,4];
+    let bad = [47u8,1,0,2, 45,0,1,2, 45,1,1,2, 43,2,1,2, 43,48,0,2, 43,0,48,2,
+               43,1,1,48, 42,0,1,2, 43,1,0,2, 88,0,0,2];
+    for i in 0usize..(bad.len()/4) {
+        assert score(&start,&start,6,&bad[4*i..4*i+4]) == None;
+    }
+    let huge = [1000000000000000000u64];
+    let square = [42u8,0,0,0];
+    assert score(&huge,&huge,huge[0],&square) == None;
+    let mut long = [0u8;16388];
+    for i in 0usize..4097 { long[4*i] = 47; }
+    assert score(&start,&start,9,&long[0..16384]) == Some(4096usize);
+    assert score(&start,&start,9,&long) == None;
+}
+
+#[test]
+fn reject_out_of_domain_puzzles() {
+    let one = [1u64];
+    let many = [1u64;49];
+    let zero = [0u64];
+    let duplicate = [1u64,1];
+    let unsorted = [2u64,1];
+    assert valid(&one,&one,1);
+    assert !valid(&one,&one,1000000000000000001);
+    assert !valid(&one,&one,0);
+    assert !valid(&zero,&one,1);
+    assert !valid(&one,&zero,1);
+    assert !valid(&many,&one,1);
+    assert !valid(&one,&duplicate,2);
+    assert !valid(&one,&unsorted,2);
+    assert !valid(&one[0..0],&one,1);
+    assert !valid(&one,&one[0..0],1);
+}

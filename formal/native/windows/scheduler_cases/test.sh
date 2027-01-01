@@ -20,7 +20,7 @@ build() {
         printf '%s\n' "$work/$1/target/debug/$1.exe"
         return
     fi
-    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+    sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
         "$windows/$1" "$work/$1" >&2 || return 1
     printf '%s\n' "$work/$1"
 }
@@ -96,30 +96,30 @@ done
 echo 'Matched ten publication cuts and rejected changed bytes, early visibility, copies and ordinary exits.'
 
 # Compare both service build plans, including the flags after -march.
-# A line in a comment cannot supply a missing Rust constant.
-cat >flags.rs <<'EOF'
-// const C_FLAGS: &[&str] = &["ignore",];
-const COMMON_CLANG: &[&str] = &[
-    "--no-default-config",
-    "-nostdinc",
-];
-const C_FLAGS: &[&str] = &["-O3", "-isystem", "include dir",];
+# A line in a comment cannot supply a missing constant.
+cat >flags.mkt <<'EOF'
+// const C_FLAGS: [u8; 6] = b"ignore";
+const COMMON: [u8; 29] =
+    b"--no-default-config -nostdinc";
+const C_FLAGS: [u8; 24] = b"-O3 -isystem include-dir";
 EOF
-recipe=$windows/../../../crates/makoto-cgen/src/recipe/windows.rs
+recipe=$windows/../../../toolchain/recipe/rc_windows.mkt
 for arch in x86_64 aarch64; do
     if [ "$arch" = x86_64 ]; then march=x86-64; else march=armv8-a; fi
-    "$driver" recipe flags.rs "$arch" >actual
-    printf '%s' '["--no-default-config","-nostdinc","-target","'"$arch"'-pc-windows-msvc","-march='"$march"'","-O3","-isystem","include dir","-MD","-MF","services.d","-MT","program.o","-c","services.c","-o","services.obj"]' >expected
+    "$driver" recipe flags.mkt "$arch" >actual
+    printf '%s' '["--no-default-config","-nostdinc","-target","'"$arch"'-pc-windows-msvc","-march='"$march"'","-O3","-isystem","include-dir","-MD","-MF","services.d","-MT","program.o","-c","services.c","-o","services.obj"]' >expected
     cmp expected actual
     "$driver" recipe "$recipe" "$arch" >production
     grep -Fq '"-target","'"$arch"'-pc-windows-msvc","-march='"$march"'"' production
 done
-refuse "$driver" recipe flags.rs unknown
-for change in 's/"-O3",/arg(),/' 's/"-O3",/"",/' 's/"include dir",/"include dir"/' '/^const C_FLAGS/d'; do
-    sed "$change" flags.rs >changed
+refuse "$driver" recipe flags.mkt unknown
+for change in 's/-O3 -isystem/-O3  isystem/' 's/-O3 /\\x33 /' 's/u8; 24/u8; 25/' 's/ include-dir"/ include-dir/' \
+    's/b"-O3/flag("-O3/' 's/const C_FLAGS/const OTHER/'; do
+    sed "$change" flags.mkt >changed
+    if cmp -s flags.mkt changed; then exit 1; fi
     refuse "$driver" recipe changed x86_64
 done
-cat flags.rs flags.rs >changed
+cat flags.mkt flags.mkt >changed
 refuse "$driver" recipe changed aarch64
 echo 'Matched the literal service compiler arguments for both targets.'
 

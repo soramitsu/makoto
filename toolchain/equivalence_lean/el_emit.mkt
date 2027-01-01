@@ -1,0 +1,647 @@
+// The body of a function as a Lean term. Rust's equivalence/lean/emit.rs.
+//
+// Straight code becomes lets. A branch gets the term of everything after it
+// in each arm, and a jump drops that rest. A loop becomes a step function of
+// its own and a call of `loop`. It returns its complete state, or the answer
+// of the function on a return. Nothing is said about what a loop does.
+//
+// A block is read from its last statement to its first, because each
+// statement is put before the term of its rest. The open work is in a list,
+// so no nesting is too deep.
+use cm_work::Work;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use core_types::append;
+use core_types::append_byte;
+use core_types::put;
+use core_types::put_number;
+use el_alignment::Hint;
+use el_layout::Layouts;
+use el_layout::RETURN;
+use el_layout::BREAK;
+use el_layout::CONTINUE;
+use el_tree::Tree;
+use el_tree::insert;
+use el_tree::pop;
+use el_values::name;
+
+// The longest text. A body also may not write more than this, with every
+// branch counted at its full length.
+pub const LIMIT: usize = 2000000;
+
+// One loop: its layout, the text of its step, and the proposed induction.
+#[derive(Copy)]
+pub struct Cut { pub layout: u64, pub step: u64, pub inv: u64, pub rank: u64 }
+
+pub struct Body {
+    pub layouts: Layouts,
+    pub tree: Tree,
+    // The functions and constants that the body uses, in ascending order.
+    pub calls: Vec<u64>,
+    pub constants: Vec<u64>,
+    func: u64,
+    side: u8,
+    traced: bool,
+    left: usize,
+    // The open work, TASK numbers each, and the texts it is made of.
+    tasks: Vec<u64>,
+    texts: Vec<u64>,
+}
+
+pub fn open(func: u64, side: u8, traced: bool) -> Body uses alloc {
+    let layouts = el_layout::open();
+    let tree = el_tree::open();
+    let calls: Vec<u64> = vec_new();
+    let constants: Vec<u64> = vec_new();
+    let tasks: Vec<u64> = vec_new();
+    let texts: Vec<u64> = vec_new();
+    Body { layouts: layouts, tree: tree, calls: calls, constants: constants, func: func, side: side, traced: traced, left: LIMIT, tasks: tasks, texts: texts }
+}
+
+// ---- Work ------------------------------------------------------------------
+
+const TASK: usize = 6;
+// Statement `at-1` of a block and all before it. The text of the rest is on
+// top of the texts.
+const BLOCK: u64 = 0;
+// After the then block, and after the else block.
+const OTHERWISE: u64 = 1;
+const JOIN: u64 = 2;
+// Before and after arm `at` of a match, and of a chain of integer tests.
+const ARM: u64 = 3;
+const ARM_DONE: u64 = 4;
+const TEST: u64 = 5;
+const TEST_DONE: u64 = 6;
+// After the body, and after the head of a loop.
+const HEAD: u64 = 7;
+const LOOP: u64 = 8;
+
+// `at` is a statement or a block, `i` a position, and `inside` the layout of
+// the loop around it, or 0. `lp` and `first` are only used for a loop.
+#[derive(Copy)]
+struct Task { kind: u64, at: u64, i: u64, inside: u64, lp: u64, first: u64 }
+
+fn later(b: &mut Body, t: Task) uses alloc {
+    append(&mut b.tasks,t.kind);
+    append(&mut b.tasks,t.at);
+    append(&mut b.tasks,t.i);
+    append(&mut b.tasks,t.inside);
+    append(&mut b.tasks,t.lp);
+    append(&mut b.tasks,t.first);
+}
+
+fn next(b: &mut Body) -> Task
+    requires b.tasks.len() >= TASK
+{
+    let first = pop(&mut b.tasks);
+    let lp = pop(&mut b.tasks);
+    let inside = pop(&mut b.tasks);
+    let i = pop(&mut b.tasks);
+    let at = pop(&mut b.tasks);
+    let kind = pop(&mut b.tasks);
+    Task { kind: kind, at: at, i: i, inside: inside, lp: lp, first: first }
+}
+
+fn plain(kind: u64, at: u64, i: usize, inside: u64) -> Task { Task { kind: kind, at: at, i: i as u64, inside: inside, lp: 0, first: 0 } }
+
+fn charge(b: &mut Body, count: usize) -> Option<()> {
+    if count > b.left { return None; }
+    b.left -= count;
+    Some(())
+}
+
+fn top(b: &Body, below: usize) -> u64 { b.texts[b.texts.len()-1-below] }
+
+fn text(b: &mut Body, words: &[u8]) -> u64 uses alloc {
+    let out = el_tree::leaf(&mut b.tree,&words);
+    out
+}
+
+fn joined(b: &mut Body, x: u64, y: u64) -> u64 uses alloc {
+    let out = el_tree::join(&mut b.tree,x,y);
+    out
+}
+
+fn fits(b: &Body, one: u64) -> bool { el_tree::length(&b.tree,one) <= LIMIT }
+
+// Read a block whose rest has the text `rest`.
+fn start(b: &mut Body, p: &Image, block: u64, inside: u64, rest: u64) -> Option<()> uses alloc {
+    if !fits(&b,rest) { return None; }
+    append(&mut b.texts,rest);
+    later(&mut b,plain(BLOCK,block,len(&p,block),inside));
+    Some(())
+}
+
+// The text of the rest changes completely.
+fn replace(b: &mut Body, now: u64) -> Option<()> uses alloc {
+    let gone = pop(&mut b.texts);
+    append(&mut b.texts,now);
+    let count = el_tree::length(&b.tree,now);
+    charge(&mut b,count)
+}
+
+fn say(b: &mut Body, words: &[u8]) -> Option<()> uses alloc {
+    let now = text(&mut b,&words);
+    replace(&mut b,now)
+}
+
+fn prepend(b: &mut Body, words: &[u8]) -> Option<()> uses alloc {
+    charge(&mut b,words.len())?;
+    let before = text(&mut b,&words);
+    let rest = pop(&mut b.texts);
+    let now = joined(&mut b,before,rest);
+    append(&mut b.texts,now);
+    Some(())
+}
+
+// ---- Jumps -----------------------------------------------------------------
+
+// The term of a jump. `answer` is the answer of a return. BREAK and CONTINUE
+// alone have the loop around them as their target.
+fn jump(ls: &Layouts, inside: u64, kind: u64, answer: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if inside == 0 {
+        if kind != RETURN { return None; }
+        put(&mut out,b"some ");
+        put(&mut out,&answer);
+        return Some(());
+    }
+    if kind == RETURN {
+        put(&mut out,b"some (.inr (.ret ");
+        put(&mut out,&answer);
+        put(&mut out,b"))");
+        return Some(());
+    }
+    if kind == BREAK { el_layout::finish(&ls,inside,&mut out); return Some(()); }
+    if kind == CONTINUE {
+        put(&mut out,b"some (.inl ");
+        el_layout::state(&ls,inside,&mut out);
+        put(&mut out,b")");
+        return Some(());
+    }
+    put(&mut out,b"some (.inr (.");
+    el_layout::jump_name(kind,&mut out);
+    put(&mut out,b" ");
+    el_layout::state(&ls,inside,&mut out);
+    put(&mut out,b"))");
+    Some(())
+}
+
+// The call of a loop and what follows each of its ends.
+fn enter(b: &mut Body, lp: u64, inside: u64, rest: u64) -> Option<u64> uses alloc {
+    let captures = el_layout::cell(&b.layouts,lp,el_layout::CAPTURES);
+    let carried = el_layout::cell(&b.layouts,lp,el_layout::CARRIED);
+    let jumps = el_layout::jumps(&b.layouts,lp);
+    let mut before: Vec<u8> = vec_new();
+    let mut after: Vec<u8> = vec_new();
+    let mut bind: Vec<u8> = vec_new();
+    el_layout::unpack(&b.layouts,carried,true,b"z",&mut bind)?;
+    put(&mut before,b"(");
+    append_byte(&mut before,b.side);
+    put_number(el_layout::cell(&b.layouts,lp,el_layout::INDEX),&mut before);
+    put(&mut before,b" h ");
+    el_layout::pack(&b.layouts,captures,false,&mut before);
+    put(&mut before,b" ");
+    el_layout::state(&b.layouts,lp,&mut before);
+    if el_layout::count(&b.layouts,jumps) == 0 {
+        put(&mut before,b").bind (fun z => ");
+        put(&mut after,b")");
+    } else {
+        put(&mut before,b").bind (fun exit => (match exit with | .done z => (");
+        put(&mut after,b")");
+        for i in 0usize..el_layout::count(&b.layouts,jumps) {
+            let one = el_layout::nth(&b.layouts,jumps,i);
+            put(&mut after,b" | .");
+            el_layout::jump_name(one,&mut after);
+            put(&mut after,b" z => (");
+            if one != RETURN { put(&mut after,&bind); }
+            // Outside of this loop the target is one loop nearer.
+            jump(&b.layouts,inside,if one == RETURN { RETURN } else { one-1 },b"z",&mut after)?;
+            put(&mut after,b")");
+        }
+        put(&mut after,b"))");
+    }
+    put(&mut before,&bind);
+    let x = text(&mut b,&before);
+    let y = text(&mut b,&after);
+    let half = joined(&mut b,x,rest);
+    let out = joined(&mut b,half,y);
+    Some(out)
+}
+
+// ---- Statements ------------------------------------------------------------
+
+// A call. All inputs are read before it. The loans are exclusive and a
+// checked index does not change, so the results are written back one after
+// another, each into what the last one left of the root.
+fn call(b: &mut Body, p: &Image, locals: u64, r: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let callee = get(&p,r,core_ids::STMTCALL_CALLEE);
+    if tag(&p,callee) != core_ids::CALLEE_FN { return None; }
+    let id = payload(&p,callee);
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if id >= len(&p,fns) as u64 { return None; }
+    insert(&mut b.calls,id);
+    let args = get(&p,r,core_ids::STMTCALL_ARGS);
+    let params = get(&p,item(&p,fns,id as usize),core_ids::FUNC_PARAMS);
+    let count = len(&p,args);
+    if len(&p,params) != count { return None; }
+    let mut inputs: Vec<u8> = vec_new();
+    let mut writes: Vec<u64> = vec_new();
+    el_values::begin(count,&mut inputs);
+    for i in 0usize..count {
+        el_values::comma(i,&mut inputs);
+        let arg = item(&p,args,i);
+        let mode = get(&p,item(&p,params,i),core_ids::PARAM_MODE);
+        let k = tag(&p,arg);
+        let v = payload(&p,arg);
+        if k == core_ids::ARG_VALUE && mode == core_ids::PARAMMODE_VALUE {
+            el_values::operand(&p,v,&mut inputs)?;
+        } else if (k == core_ids::ARG_SHARED && mode == core_ids::PARAMMODE_REF) || (k == core_ids::ARG_MUT && mode == core_ids::PARAMMODE_REFMUT) {
+            if k == core_ids::ARG_MUT { append(&mut writes,v); }
+            el_values::load(&p,locals,v,&mut inputs)?;
+        } else if k == core_ids::ARG_CONST && mode == core_ids::PARAMMODE_REF {
+            insert(&mut b.constants,v);
+            put(&mut inputs,b"h.const");
+            put_number(v,&mut inputs);
+        } else {
+            return None;
+        }
+    }
+    el_values::end(count,&mut inputs);
+    if b.traced {
+        // The history keeps the whole input of every call. So an extra call
+        // or another input shows, even when nobody uses the result.
+        put(&mut out,b"let actual := ");
+        put(&mut out,&inputs);
+        put(&mut out,b"; let reply := h.f");
+        put_number(id,&mut out);
+        put(&mut out,b" tick.length actual; let tick := Event.call");
+        put_number(id,&mut out);
+        put(&mut out,b" actual :: tick; ");
+    } else {
+        put(&mut out,b"let reply := h.f");
+        put_number(id,&mut out);
+        put(&mut out,b" tick ");
+        put(&mut out,&inputs);
+        put(&mut out,b"; let tick := tick + 1; ");
+    }
+    let all = writes.len()+1;
+    for i in 0usize..writes.len() {
+        let mut post: Vec<u8> = vec_new();
+        el_values::field(b"reply",i+1,all,&mut post)?;
+        put(&mut out,b"let ");
+        name(get(&p,writes[i],core_ids::PLACE_LOCAL),&mut out);
+        put(&mut out,b" := ");
+        el_values::store(&p,locals,writes[i],&post,&mut out)?;
+        put(&mut out,b"; ");
+    }
+    let dst = get(&p,r,core_ids::STMTCALL_DST);
+    if dst != 0 {
+        put(&mut out,b"let ");
+        name(dst-1,&mut out);
+        put(&mut out,b" := ");
+        el_values::field(b"reply",0,all,&mut out)?;
+        put(&mut out,b"; ");
+    }
+    Some(())
+}
+
+fn returned(b: &mut Body, p: &Image, r: u64, inside: u64) -> Option<()> uses alloc {
+    let mut answer: Vec<u8> = vec_new();
+    put(&mut answer,b"(tick, ");
+    let value = get(&p,r,core_ids::STMTRETURN_VALUE);
+    if value == 0 { put(&mut answer,b"()"); } else { el_values::operand(&p,value-1,&mut answer)?; }
+    let params = get(&p,b.func,core_ids::FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let param = item(&p,params,i);
+        if get(&p,param,core_ids::PARAM_MODE) != core_ids::PARAMMODE_REFMUT { continue; }
+        put(&mut answer,b", ");
+        name(get(&p,param,core_ids::PARAM_LOCAL),&mut answer);
+    }
+    put(&mut answer,b")");
+    let mut out: Vec<u8> = vec_new();
+    jump(&b.layouts,inside,RETURN,&answer,&mut out)?;
+    say(&mut b,&out)
+}
+
+// Statement `t.i` of the block `t.at`.
+fn statement(b: &mut Body, w: &mut Work, p: &Image, t: Task, first: u64) -> Option<()> uses alloc {
+    let s = item(&p,t.at,t.i as usize);
+    let k = tag(&p,get(&p,s,core_ids::STMT_KIND));
+    let r = payload(&p,get(&p,s,core_ids::STMT_KIND));
+    let locals = get(&p,b.func,core_ids::FUNC_LOCALS);
+    let mut out: Vec<u8> = vec_new();
+    if k == core_ids::STMTKIND_GHOST { return Some(()); }
+    if k == core_ids::STMTKIND_LET {
+        let dst = get(&p,r,core_ids::STMTLET_DST);
+        let own = el_values::local_type(&p,locals,dst)?;
+        put(&mut out,b"let ");
+        name(dst,&mut out);
+        put(&mut out,b" : ");
+        el_values::ty(&p,own,&mut out)?;
+        put(&mut out,b" := ");
+        el_values::rvalue(&p,locals,get(&p,r,core_ids::STMTLET_RV),own,&mut out)?;
+        put(&mut out,b"; ");
+        return prepend(&mut b,&out);
+    }
+    if k == core_ids::STMTKIND_BOUNDSCHECK {
+        let dst = get(&p,r,core_ids::STMTBOUNDSCHECK_DST);
+        let count = el_values::array_length(&p,locals,get(&p,r,core_ids::STMTBOUNDSCHECK_PLACE))?;
+        put(&mut out,b"let ");
+        name(dst,&mut out);
+        put(&mut out,b" := ");
+        el_values::operand(&p,get(&p,r,core_ids::STMTBOUNDSCHECK_INDEX),&mut out)?;
+        put(&mut out,b"; if ");
+        name(dst,&mut out);
+        put(&mut out,b".toNat ≥ ");
+        put_number(count,&mut out);
+        put(&mut out,b" then none else ");
+        return prepend(&mut b,&out);
+    }
+    if k == core_ids::STMTKIND_ASSIGN {
+        let place = get(&p,r,core_ids::STMTASSIGN_PLACE);
+        let mut value: Vec<u8> = vec_new();
+        el_values::operand(&p,get(&p,r,core_ids::STMTASSIGN_SRC),&mut value)?;
+        put(&mut out,b"let ");
+        name(get(&p,place,core_ids::PLACE_LOCAL),&mut out);
+        put(&mut out,b" := ");
+        el_values::store(&p,locals,place,&value,&mut out)?;
+        put(&mut out,b"; ");
+        return prepend(&mut b,&out);
+    }
+    if k == core_ids::STMTKIND_CALL {
+        call(&mut b,&p,locals,r,&mut out)?;
+        return prepend(&mut b,&out);
+    }
+    if k == core_ids::STMTKIND_IF {
+        later(&mut b,plain(OTHERWISE,s,0,t.inside));
+        let rest = top(&b,0);
+        return start(&mut b,&p,get(&p,r,core_ids::STMTIF_THEN_BLOCK),t.inside,rest);
+    }
+    if k == core_ids::STMTKIND_SWITCH {
+        let x = get(&p,r,core_ids::STMTSWITCH_SCRUTINEE);
+        let kind = el_values::operand_type(&p,locals,x,false)?;
+        if kind.form == core_ids::TY_INT {
+            let none = text(&mut b,b"none");
+            append(&mut b.texts,none);
+            later(&mut b,plain(TEST,s,len(&p,get(&p,r,core_ids::STMTSWITCH_ARMS)),t.inside));
+        } else {
+            append(&mut b.texts,0);
+            later(&mut b,plain(ARM,s,0,t.inside));
+        }
+        return Some(());
+    }
+    if k == core_ids::STMTKIND_WHILE {
+        let lp = el_layout::read(&mut b.layouts,&mut w,&p,b.func,s)?;
+        // The statements before the loop count for the plan.
+        later(&mut b,Task { kind: LOOP, at: t.at, i: t.i, inside: t.inside, lp: lp, first: first });
+        later(&mut b,plain(HEAD,s,0,lp));
+        jump(&b.layouts,lp,CONTINUE,b"",&mut out)?;
+        let again = text(&mut b,&out);
+        return start(&mut b,&p,get(&p,r,core_ids::STMTWHILE_BODY),lp,again);
+    }
+    if k == core_ids::STMTKIND_RETURN { return returned(&mut b,&p,r,t.inside); }
+    if k == core_ids::STMTKIND_BREAK || k == core_ids::STMTKIND_CONTINUE {
+        let target = get(&p,r,core_ids::LOOPJUMP_DEPTH);
+        if target >= BREAK { return None; }
+        jump(&b.layouts,t.inside,(if k == core_ids::STMTKIND_BREAK { BREAK } else { CONTINUE })+target,b"",&mut out)?;
+        return say(&mut b,&out);
+    }
+    if k == core_ids::STMTKIND_UNREACHABLE { return say(&mut b,b"none"); }
+    None
+}
+
+// "(if COND then (YES) else (NO))"
+fn choose(b: &mut Body, cond: &[u8], yes: u64, no: u64) -> u64 uses alloc {
+    let mut open: Vec<u8> = vec_new();
+    put(&mut open,b"(if ");
+    put(&mut open,&cond);
+    put(&mut open,b" then (");
+    let x = text(&mut b,&open);
+    let y = text(&mut b,b") else (");
+    let z = text(&mut b,b"))");
+    let end = joined(&mut b,no,z);
+    let other = joined(&mut b,y,end);
+    let both = joined(&mut b,yes,other);
+    let out = joined(&mut b,x,both);
+    out
+}
+
+fn optional_name(value: u64, out: &mut Vec<u8>) uses alloc { if value == 0 { append_byte(&mut out,95); } else { name(value-1,&mut out); } }
+
+// The pattern of an arm. `kind` is the type of the matched value.
+fn pattern(p: &Image, kind: el_values::Kind, pat: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let k = tag(&p,pat);
+    let v = payload(&p,pat);
+    if k == core_ids::PATTERN_BOOL {
+        if v != 0 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        return Some(());
+    }
+    if k == core_ids::PATTERN_WILDCARD { put(&mut out,b"_"); return Some(()); }
+    if k == core_ids::PATTERN_NONE { put(&mut out,b"none"); return Some(()); }
+    if k == core_ids::PATTERN_SOME {
+        put(&mut out,b"some ");
+        optional_name(v,&mut out);
+        return Some(());
+    }
+    if k != core_ids::PATTERN_BIND && k != core_ids::PATTERN_VARIANT { return None; }
+    let number = if k == core_ids::PATTERN_BIND { get(&p,v,core_ids::PATTERNBIND_VARIANT) } else { v };
+    let binds = if k == core_ids::PATTERN_BIND { get(&p,v,core_ids::PATTERNBIND_BINDS) } else { 0u64 };
+    if k == core_ids::PATTERN_BIND && kind.form == core_ids::TY_OPTION {
+        if number == 0 { put(&mut out,b"none"); return Some(()); }
+        if number != 1 || len(&p,binds) == 0 { return None; }
+        put(&mut out,b"some ");
+        optional_name(item(&p,binds,0),&mut out);
+        return Some(());
+    }
+    if kind.form != core_ids::TY_ENUM { return None; }
+    let count = el_values::variant_count(&p,kind.value)?;
+    el_values::begin_variant(number as usize,count,&mut out)?;
+    if k == core_ids::PATTERN_VARIANT { put(&mut out,b"_"); }
+    else {
+        let all = len(&p,binds);
+        el_values::begin(all,&mut out);
+        for i in 0usize..all {
+            el_values::comma(i,&mut out);
+            optional_name(item(&p,binds,i),&mut out);
+        }
+        el_values::end(all,&mut out);
+    }
+    el_values::end_variant(number as usize,count,&mut out);
+    Some(())
+}
+
+// ---- The machine -----------------------------------------------------------
+
+fn arms(p: &Image, s: u64) -> u64 { get(&p,payload(&p,get(&p,s,core_ids::STMT_KIND)),core_ids::STMTSWITCH_ARMS) }
+fn arm_body(p: &Image, s: u64, i: usize) -> u64 { get(&p,item(&p,arms(&p,s),i),core_ids::SWITCHARM_BODY) }
+fn arm_pattern(p: &Image, s: u64, i: usize) -> u64 { get(&p,item(&p,arms(&p,s),i),core_ids::SWITCHARM_PATTERN) }
+
+// One step of a match that is not on an integer. The texts are the rest, the
+// finished cases, and the body of this arm when it is done.
+fn arm(b: &mut Body, p: &Image, t: Task) -> Option<()> uses alloc {
+    let i = t.i as usize;
+    let x = get(&p,payload(&p,get(&p,t.at,core_ids::STMT_KIND)),core_ids::STMTSWITCH_SCRUTINEE);
+    let mut out: Vec<u8> = vec_new();
+    if t.kind == ARM {
+        if i < len(&p,arms(&p,t.at)) {
+            later(&mut b,plain(ARM_DONE,t.at,i,t.inside));
+            let rest = top(&b,1);
+            return start(&mut b,&p,arm_body(&p,t.at,i),t.inside,rest);
+        }
+        put(&mut out,b"(match ");
+        el_values::operand(&p,x,&mut out)?;
+        put(&mut out,b" with");
+        let cases = pop(&mut b.texts);
+        let before = text(&mut b,&out);
+        let end = text(&mut b,b")");
+        let half = joined(&mut b,before,cases);
+        let now = joined(&mut b,half,end);
+        return replace(&mut b,now);
+    }
+    let body = pop(&mut b.texts);
+    let cases = pop(&mut b.texts);
+    let kind = el_values::operand_type(&p,get(&p,b.func,core_ids::FUNC_LOCALS),x,false)?;
+    put(&mut out,b" | ");
+    pattern(&p,kind,arm_pattern(&p,t.at,i),&mut out)?;
+    put(&mut out,b" => (");
+    let before = text(&mut b,&out);
+    let end = text(&mut b,b")");
+    let head = joined(&mut b,cases,before);
+    let half = joined(&mut b,head,body);
+    let now = joined(&mut b,half,end);
+    if !fits(&b,now) { return None; }
+    append(&mut b.texts,now);
+    later(&mut b,plain(ARM,t.at,i+1,t.inside));
+    Some(())
+}
+
+// The same for an integer, from the last arm to the first. In the place of
+// the cases stands the term of all later arms.
+fn test(b: &mut Body, p: &Image, t: Task) -> Option<()> uses alloc {
+    let i = t.i as usize;
+    if t.kind == TEST {
+        if i > 0 {
+            later(&mut b,plain(TEST_DONE,t.at,i-1,t.inside));
+            let rest = top(&b,1);
+            return start(&mut b,&p,arm_body(&p,t.at,i-1),t.inside,rest);
+        }
+        let now = pop(&mut b.texts);
+        return replace(&mut b,now);
+    }
+    let body = pop(&mut b.texts);
+    let others = pop(&mut b.texts);
+    let pat = arm_pattern(&p,t.at,i);
+    let mut now = body;
+    if tag(&p,pat) == core_ids::PATTERN_INT {
+        let x = get(&p,payload(&p,get(&p,t.at,core_ids::STMT_KIND)),core_ids::STMTSWITCH_SCRUTINEE);
+        let kind = el_values::operand_type(&p,get(&p,b.func,core_ids::FUNC_LOCALS),x,false)?;
+        let mut cond: Vec<u8> = vec_new();
+        el_values::operand(&p,x,&mut cond)?;
+        put(&mut cond,b" == ");
+        el_values::put_integer(&p,payload(&p,pat),kind.value,&mut cond)?;
+        let both = choose(&mut b,&cond,body,others);
+        now = both;
+    } else if tag(&p,pat) != core_ids::PATTERN_WILDCARD {
+        return None;
+    }
+    if !fits(&b,now) { return None; }
+    append(&mut b.texts,now);
+    later(&mut b,plain(TEST,t.at,i,t.inside));
+    Some(())
+}
+
+// The body of a function as the definition of its side. `cuts` and `hints`
+// get its loops, a loop after those inside it.
+pub fn entry(b: &mut Body, w: &mut Work, p: &Image, cuts: &mut Vec<Cut>, hints: &mut Vec<Hint>) -> Option<u64> uses alloc {
+    let body = get(&p,b.func,core_ids::FUNC_BODY);
+    if body == 0 { return None; }
+    let none = text(&mut b,b"none");
+    start(&mut b,&p,body-1,0,none)?;
+    // Every statement and every arm takes a few steps, and each has cells.
+    let mut steps = 8*p.cells.len()+8;
+    while b.tasks.len() >= TASK && steps > 0
+        decreases steps
+    {
+        steps -= 1;
+        let t = next(&mut b);
+        if t.kind == BLOCK {
+            if t.i == 0 { continue; }
+            let now = plain(BLOCK,t.at,(t.i-1) as usize,t.inside);
+            later(&mut b,now);
+            statement(&mut b,&mut w,&p,now,cuts.len() as u64)?;
+        } else if t.kind == OTHERWISE || t.kind == JOIN {
+            let r = payload(&p,get(&p,t.at,core_ids::STMT_KIND));
+            if t.kind == OTHERWISE {
+                later(&mut b,plain(JOIN,t.at,0,t.inside));
+                let rest = top(&b,1);
+                start(&mut b,&p,get(&p,r,core_ids::STMTIF_ELSE_BLOCK),t.inside,rest)?;
+                continue;
+            }
+            let no = pop(&mut b.texts);
+            let yes = pop(&mut b.texts);
+            let mut cond: Vec<u8> = vec_new();
+            el_values::operand(&p,get(&p,r,core_ids::STMTIF_COND),&mut cond)?;
+            let now = choose(&mut b,&cond,yes,no);
+            replace(&mut b,now)?;
+        } else if t.kind == ARM || t.kind == ARM_DONE {
+            arm(&mut b,&p,t)?;
+        } else if t.kind == TEST || t.kind == TEST_DONE {
+            test(&mut b,&p,t)?;
+        } else if t.kind == HEAD {
+            // `inside` is the loop itself here.
+            let r = payload(&p,get(&p,t.at,core_ids::STMT_KIND));
+            let again = pop(&mut b.texts);
+            let mut cond: Vec<u8> = vec_new();
+            let mut done: Vec<u8> = vec_new();
+            el_values::operand(&p,get(&p,r,core_ids::STMTWHILE_COND),&mut cond)?;
+            el_layout::finish(&b.layouts,t.inside,&mut done);
+            let end = text(&mut b,&done);
+            let guard = choose(&mut b,&cond,again,end);
+            start(&mut b,&p,get(&p,r,core_ids::STMTWHILE_HEAD),t.inside,guard)?;
+        } else {
+            let r = payload(&p,get(&p,item(&p,t.at,t.i as usize),core_ids::STMT_KIND));
+            let head = pop(&mut b.texts);
+            let mut bind: Vec<u8> = vec_new();
+            el_layout::bind(&b.layouts,t.lp,&mut bind)?;
+            let before = text(&mut b,&bind);
+            let step = joined(&mut b,before,head);
+            let index = cuts.len() as u64;
+            b.layouts.cells[t.lp as usize+el_layout::INDEX] = index;
+            let hint = el_alignment::infer(&b.layouts,&p,t.lp,t.at,t.i as usize,r,index-t.first);
+            let mut inv: Vec<u8> = vec_new();
+            let mut rank: Vec<u8> = vec_new();
+            el_layout::induction(&b.layouts,&p,b.func,t.lp,r,&mut inv,&mut rank)?;
+            let rest = top(&b,0);
+            let now = enter(&mut b,t.lp,t.inside,rest)?;
+            let x = text(&mut b,&inv);
+            let y = text(&mut b,&rank);
+            let ready = vec_try_reserve(&mut cuts,1);
+            let also = vec_try_reserve(&mut hints,1);
+            if !ready || !also { return None; }
+            vec_push(&mut cuts,Cut { layout: t.lp, step: step, inv: x, rank: y });
+            vec_push(&mut hints,hint);
+            replace(&mut b,now)?;
+        }
+    }
+    if b.tasks.len() > 0 || b.texts.len() != 1 { return None; }
+    let params = get(&p,b.func,core_ids::FUNC_PARAMS);
+    let mut own: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,params) { append(&mut own,get(&p,item(&p,params,i),core_ids::PARAM_LOCAL)); }
+    let list = el_layout::add(&mut b.layouts,&own);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"def ");
+    append_byte(&mut out,b.side);
+    put(&mut out,b" (h : Helpers) (args : Inputs) : Option Answer :=\n  ");
+    el_layout::unpack(&b.layouts,list,false,b"args",&mut out)?;
+    if b.traced { put(&mut out,b"let tick : History := []; "); } else { put(&mut out,b"let tick : Nat := 0; "); }
+    let before = text(&mut b,&out);
+    let end = text(&mut b,b"\n");
+    let term = pop(&mut b.texts);
+    let half = joined(&mut b,before,term);
+    let all = joined(&mut b,half,end);
+    Some(all)
+}

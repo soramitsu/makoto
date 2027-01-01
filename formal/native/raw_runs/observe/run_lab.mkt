@@ -1,0 +1,136 @@
+// Reading programs, running the validator and writing files for the
+// observers of this directory.
+use image::Image;
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+pub fn put(out: &mut Vec<u8>, bytes: &[u8]) uses alloc { core_types::put(&mut out,&bytes); }
+pub fn number(out: &mut Vec<u8>, n: u64) uses alloc { int_heap::put_word(&mut out,n); }
+
+pub fn refuse(name: &[u8], what: &[u8]) -> Option<()> uses alloc,io {
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line,b"runs: ");
+    put(&mut line,&name);
+    put(&mut line,b": ");
+    put(&mut line,&what);
+    put(&mut line,b"\n");
+    eprint_bytes(&line);
+    None
+}
+
+pub fn contents(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let data = match std::file_snapshot::read(&path,8388608) {
+        Ok(found) => found,
+        Err(_) => { refuse(&path,b"cannot read the file")?; return None; },
+    };
+    Some(data)
+}
+
+pub fn store(folder: &[u8], name: &[u8], suffix: &[u8], data: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path,&folder);
+    put(&mut path,b"/");
+    put(&mut path,&name);
+    put(&mut path,&suffix);
+    match std::fs::write_new(&path,&data) {
+        Ok(_) => Some(()),
+        Err(_) => { return refuse(&path,b"cannot write the file"); },
+    }
+}
+
+// The end of the line that starts at `at`.
+pub fn line_end(text: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < text.len() && text[i] != 10 { i += 1; }
+    i
+}
+
+// The text between the lines `base NAME` and `end`.
+#[derive(Copy)]
+pub struct Part { pub from: usize, pub to: usize }
+
+pub fn part(text: &[u8], name: &[u8]) -> Option<Part> uses alloc,io {
+    let mut head: Vec<u8> = vec_new();
+    put(&mut head,b"base ");
+    put(&mut head,&name);
+    let mut at = 0usize;
+    let mut from = 0usize;
+    let mut to = 0usize;
+    let mut found = 0usize;
+    while at < text.len() {
+        let end = line_end(&text,at);
+        if is(&text[at..end],&head) { found += 1; from = end+1; }
+        else if from > to && is(&text[at..end],b"end") { to = at; }
+        at = end+1;
+    }
+    if found != 1 || to <= from { refuse(&name,b"no such program")?; return None; }
+    Some(Part { from: from, to: to })
+}
+
+// The Core JSON of a program in the notation of val_asm.
+pub fn core(name: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut a = val_asm::parse(&text)?;
+    if !val_asm::assemble(&mut a) { refuse(&name,b"the program is not in the notation")?; return None; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&a.out);
+    Some(out)
+}
+
+pub fn assembled(text: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let found = part(&text,&name)?;
+    core(&name,&text[found.from..found.to])
+}
+
+// The canonical bytes and the decoded form are the same program.
+pub fn decoded(name: &[u8], text: &[u8]) -> Option<Image> uses alloc,io {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&text)?;
+    let again = image::encode(&s,ty,&p,p.root)?;
+    if !is(&again,&text) { refuse(&name,b"the Core is not canonical")?; return None; }
+    Some(p)
+}
+
+// Whether the validator accepts a program. Otherwise the list of its codes,
+// sorted and without repetition, goes to `out`.
+pub fn accepted(p: &Image, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PARTIAL);
+    if val_diag::clean(&v) { return true; }
+    let mut last = 0u64;
+    put(&mut out,b"[");
+    while true {
+        let mut least = 10000u64;
+        let mut k = 0usize;
+        while k < v.diags.len() {
+            let code = v.diags[k];
+            if code > last && code < least { least = code; }
+            k += 5;
+        }
+        if least == 10000 { break; }
+        if last > 0 { put(&mut out,b","); }
+        assert least < 1000;
+        put(&mut out,b"\"E0");
+        number(&mut out,least);
+        put(&mut out,b"\"");
+        last = least;
+    }
+    put(&mut out,b"]");
+    false
+}
+
+// The deviations from the language's rules that a run reported.
+pub fn issues(x: &int_state::Exec, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if x.dropped > 0 { return None; }
+    put(&mut out,b"[");
+    let mut k = 0usize;
+    while k < x.conformance.len() {
+        if k > 0 { put(&mut out,b","); }
+        let mut reason: Vec<u8> = vec_new();
+        int_heap::put_text(&x.h,x.conformance[k+int_state::R_REASON],&mut reason);
+        let quoted = std::json_string::encode(&reason)?;
+        put(&mut out,&quoted);
+        k += int_state::RECORD;
+    }
+    put(&mut out,b"]");
+    Some(())
+}

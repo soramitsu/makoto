@@ -1,0 +1,319 @@
+// Exhaustive corona search on the hexagonal grid. Corona i is the set of
+// tiles covering the empty cells next to the patch through corona i-1.
+// Two hexagon-grid cells that meet at a point also share an edge.
+pub const WIDTH: usize = 256;
+const TILES: usize = 1600;
+const FRONT: usize = 32768;
+// An empty component above this size is treated as the outside.
+const POCKET: usize = 64;
+
+pub const EXHAUSTED: usize = 0;
+pub const REACHED: usize = 1;
+pub const LIMIT: usize = 2;
+
+pub struct Search {
+    n: usize,
+    // Largest distance between two cells of the shape.
+    reach: usize,
+    places: usize,
+    rel: Vec<usize>,
+    // Tile index plus one, or zero for an empty cell.
+    grid: Vec<usize>,
+    mark: Vec<usize>,
+    stamp: usize,
+    tiles: Vec<usize>,
+    count: usize,
+    first: [usize; 12],
+    // Cells next to the patch, each listed when its first neighbour is
+    // covered, and a placement that last covered it.
+    front: Vec<usize>,
+    hint: Vec<usize>,
+    top: usize,
+    pocket: [usize; 64],
+    target: usize,
+    cap: usize,
+    limit: usize,
+    used: usize,
+    // A strict search requires every patch to be a topological disk. The
+    // other one tolerates holes and can refute a tiling.
+    pub strict: bool,
+    // Steps over all depths, the deepest patch found, and its cells as n
+    // grid positions per tile.
+    pub nodes: usize,
+    pub deep: usize,
+    pub patch: Vec<usize>,
+    pub kept: usize,
+}
+
+fn near(k: usize) -> usize {
+    if k == 0 { 1 } else if k == 1 { WIDTH } else if k == 2 { WIDTH-1 }
+    else if k == 3 { usize::MAX } else if k == 4 { 0usize -% WIDTH } else { 1usize -% WIDTH }
+}
+
+fn zeros(n: usize) -> Vec<usize> uses alloc {
+    let mut v: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut v, n);
+    for i in 0usize..n { vec_push(&mut v, 0usize); }
+    v
+}
+
+fn position(key: u128, i: usize) -> usize {
+    let c = hex::cell(key, i);
+    (c & 15) + WIDTH*(c >> 4)
+}
+
+pub fn new(key: u128, n: usize, cap: usize, limit: usize, strict: bool) -> Search uses alloc {
+    assert n > 0 && n <= 16 && cap > 0 && cap < 10;
+    let reach = hex::reach(key, n);
+    let grid = zeros(WIDTH*WIDTH);
+    let mark = zeros(WIDTH*WIDTH);
+    let tiles = zeros(TILES*n);
+    let front = zeros(FRONT);
+    let hint = zeros(FRONT);
+    let patch = zeros(TILES*n);
+    let mut s = Search { n: n, reach: reach, places: 0, rel: vec_new(), grid: grid, mark: mark, stamp: 0,
+        tiles: tiles, count: 0, first: [0usize; 12], front: front, hint: hint, top: 0,
+        pocket: [0usize; 64], target: 0, cap: cap, limit: limit, used: 0, strict: strict,
+        nodes: 0, deep: 0, patch: patch, kept: 0 };
+    let mut qs = [0i64; 16];
+    let mut rs = [0i64; 16];
+    hex::unpack(key, n, &mut qs, &mut rs);
+    let mut seen = [0u128; 12];
+    let mut kinds = 0usize;
+    assert vec_try_reserve(&mut s.rel, 12*n*n);
+    for t in 0usize..12 {
+        let turned = hex::oriented(&qs, &rs, n, t);
+        let mut known = false;
+        for i in 0usize..kinds { if seen[i] == turned { known = true; } }
+        if known { continue; }
+        seen[kinds] = turned;
+        kinds += 1;
+        for j in 0usize..n {
+            let anchor = position(turned, j);
+            for i in 0usize..n { vec_push(&mut s.rel, position(turned, i) -% anchor); }
+        }
+    }
+    s.places = kinds*n;
+    s
+}
+
+fn fits(s: &Search, place: usize, x: usize) -> bool {
+    let base = place*s.n;
+    for i in 0usize..s.n {
+        if s.grid[x +% s.rel[base+i]] != 0 { return false; }
+    }
+    true
+}
+
+fn options(s: &Search, x: usize, bound: usize) -> usize {
+    let mut found = 0usize;
+    for p in 0usize..s.places {
+        if fits(&s, p, x) {
+            found += 1;
+            if found >= bound { return found; }
+        }
+    }
+    found
+}
+
+fn coverable(s: &mut Search, entry: usize) -> bool {
+    let x = s.front[entry];
+    if s.grid[x] != 0 { return true; }
+    let last = s.hint[entry];
+    if last < s.places && fits(&s, last, x) { return true; }
+    for p in 0usize..s.places {
+        if fits(&s, p, x) { s.hint[entry] = p; return true; }
+    }
+    false
+}
+
+// Place a tile, list the cells it touches first, and return the change in
+// Euler characteristic of the occupied set. A cell with m occupied runs
+// around it changes it by 1-m, or by 1 when it fills a one-cell hole.
+fn put(s: &mut Search, place: usize, x: usize) -> i64 {
+    let base = place*s.n;
+    let to = s.count*s.n;
+    assert s.count < TILES && s.top + 6*s.n <= FRONT;
+    let mut change = 0i64;
+    for i in 0usize..s.n {
+        let y = x +% s.rel[base+i];
+        assert s.grid[y] == 0;
+        let mut runs = 0i64;
+        let mut last = s.grid[y +% near(5)] != 0;
+        for k in 0usize..6 {
+            let now = s.grid[y +% near(k)] != 0;
+            if now && !last { runs += 1; }
+            last = now;
+        }
+        change += 1 - runs;
+        s.grid[y] = s.count+1;
+        s.tiles[to+i] = y;
+    }
+    s.stamp += 1;
+    for i in 0usize..s.n {
+        for k in 0usize..6 {
+            let y = s.tiles[to+i] +% near(k);
+            if s.grid[y] != 0 || s.mark[y] == s.stamp { continue; }
+            s.mark[y] = s.stamp;
+            let mut fresh = true;
+            for e in 0usize..6 {
+                let owner = s.grid[y +% near(e)];
+                if owner != 0 && owner <= s.count { fresh = false; break; }
+            }
+            if fresh {
+                s.front[s.top] = y;
+                s.hint[s.top] = 0;
+                s.top += 1;
+            }
+        }
+    }
+    s.count += 1;
+    change
+}
+
+fn lift(s: &mut Search, top: usize) {
+    s.count -= 1;
+    s.top = top;
+    let from = s.count*s.n;
+    for i in 0usize..s.n { s.grid[s.tiles[from+i]] = 0; }
+}
+
+// Every bounded empty component must be a union of tiles in a tiling, and
+// must be filled by this level in a disk patch. Check those the last tile
+// closed. A component can only be filled now if it meets the frontier.
+fn pockets(s: &mut Search, level: usize) -> bool {
+    let from = (s.count-1)*s.n;
+    s.stamp += 1;
+    for i in from..from+s.n {
+        for k in 0usize..6 {
+            let start = s.tiles[i] +% near(k);
+            if s.grid[start] != 0 || s.mark[start] == s.stamp { continue; }
+            s.mark[start] = s.stamp;
+            s.pocket[0] = start;
+            let mut head = 0usize;
+            let mut tail = 1usize;
+            let mut open = false;
+            let mut due = false;
+            while head < tail && !open {
+                let x = s.pocket[head];
+                head += 1;
+                for e in 0usize..6 {
+                    let y = x +% near(e);
+                    let owner = s.grid[y];
+                    if owner != 0 {
+                        if owner <= s.first[level] { due = true; }
+                        continue;
+                    }
+                    if s.mark[y] == s.stamp { continue; }
+                    if tail == POCKET { open = true; break; }
+                    s.mark[y] = s.stamp;
+                    s.pocket[tail] = y;
+                    tail += 1;
+                }
+            }
+            // The marked part of a large component may be met again. Its
+            // remaining cells then look small, so stop at the first one.
+            if open { return true; }
+            if tail % s.n != 0 || (s.strict && !due) { return false; }
+        }
+    }
+    true
+}
+
+// Cover front[start..end], always branching on a cell with the fewest
+// placements. Every cover of the level is generated once. Below the target
+// level, cells touched by this level's tiles must stay coverable.
+fn extend(s: &mut Search, level: usize, start: usize, end: usize, euler: i64) -> usize {
+    if s.used >= s.limit { return LIMIT; }
+    s.used += 1;
+    if level < s.target {
+        for i in end..s.top { if !coverable(&mut s, i) { return EXHAUSTED; } }
+    }
+    let mut pick = 0usize;
+    let mut fewest = usize::MAX;
+    for i in start..end {
+        if !coverable(&mut s, i) { return EXHAUSTED; }
+    }
+    for i in start..end {
+        let x = s.front[i];
+        if s.grid[x] != 0 { continue; }
+        let count = options(&s, x, fewest);
+        if count < fewest { fewest = count; pick = x; }
+        if fewest == 1 { break; }
+    }
+    if fewest == usize::MAX {
+        if s.strict && euler != 1 { return EXHAUSTED; }
+        if level == s.target {
+            s.deep = level;
+            s.kept = s.count*s.n;
+            for i in 0usize..s.kept { s.patch[i] = s.tiles[i]; }
+            return REACHED;
+        }
+        s.first[level+1] = s.count;
+        let next = s.top;
+        return extend(&mut s, level+1, end, next, euler);
+    }
+    for p in 0usize..s.places {
+        if fits(&s, p, pick) {
+            // A resource ceiling cannot rule out a geometric extension.
+            if s.count >= TILES || s.top + 6*s.n > FRONT { return LIMIT; }
+            let top = s.top;
+            let now = euler + put(&mut s, p, pick);
+            let mut outcome = EXHAUSTED;
+            if now == 1 || pockets(&mut s, level) {
+                outcome = extend(&mut s, level, start, end, now);
+            }
+            lift(&mut s, top);
+            if outcome != EXHAUSTED { return outcome; }
+        }
+    }
+    EXHAUSTED
+}
+
+// Search for 1, 2, ... coronas with a fresh step limit at each depth. After
+// EXHAUSTED, a strict deep is the exact maximum for grid placements, and an
+// exhausted search with holes refutes every tiling. LIMIT and REACHED give
+// lower bounds only.
+pub fn run(s: &mut Search) -> usize {
+    let centre = (WIDTH/2)*WIDTH + WIDTH/2;
+    s.nodes = 0;
+    s.deep = 0;
+    for target in 1usize..s.cap+1 {
+        // A chain of target+1 neighbouring tiles from the centre has to stay in
+        // the grid. A long shape at a deep target may not, which decides nothing.
+        if (target+1)*s.reach + target + 2 >= WIDTH/2 { return LIMIT; }
+        s.target = target;
+        s.used = 0;
+        s.count = 0;
+        s.top = 0;
+        s.first[0] = 0;
+        s.first[1] = 1;
+        let euler = put(&mut s, 0, centre);
+        if target == 1 {
+            s.kept = s.n;
+            for i in 0usize..s.n { s.patch[i] = s.tiles[i]; }
+        }
+        let end = s.top;
+        let outcome = if euler == 1 { extend(&mut s, 1, 0, end, euler) } else { EXHAUSTED };
+        lift(&mut s, 0);
+        assert s.count == 0;
+        s.nodes += s.used;
+        if outcome != REACHED { return outcome; }
+    }
+    REACHED
+}
+
+#[test]
+fn one_hexagon_has_seven_coronas() uses alloc {
+    let mut s = new(0, 1, 7, 1000, true);
+    assert run(&mut s) == REACHED;
+    assert s.deep == 7 && s.kept == 169;
+}
+
+#[test]
+fn step_limit_is_not_exhaustion() uses alloc {
+    // Two coronas take 1+6 and 1+12 steps, plus the call completing each.
+    let mut s = new(0, 1, 7, 20, true);
+    assert run(&mut s) == LIMIT;
+    assert s.deep == 2;
+}

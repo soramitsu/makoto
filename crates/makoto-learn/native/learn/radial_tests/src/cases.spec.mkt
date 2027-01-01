@@ -1,0 +1,172 @@
+use learn_failure::{Failure, silent};
+use learn_radial_queries::Trace;
+use learn_radial_subunit::BandTrace;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// What the seeded cases of the radial query searches share. `differential/src/main.rs` is the
+// Rust half.
+
+/// The upper 31 bits of a linear congruential generator.
+pub fn next(state: &mut u64) -> u64
+    ensures result < 2147483648;
+
+example next(5 => 14816632086413376816) == 1724882992;
+example next(5 => 14816632086413376816) != 2147483648;
+
+pub fn below(state: &mut u64, n: u64) -> u64
+    requires n > 0
+    ensures result < n;
+
+example below(5 => 14816632086413376816, 10) == 2;
+example below(5 => 14816632086413376816, 10) != 10;
+
+pub fn signed(state: &mut u64, span: i64) -> i64
+    requires 0 <= span && span <= 1073741824
+    ensures -span <= result && result <= span;
+
+example signed(5 => 14816632086413376816, 4) == 3;
+example signed(5 => 14816632086413376816, 4) != 5;
+
+/// A teacher that reads its answers from a table with `width` values per row. It counts the
+/// questions, and from question number `stop` on it refuses with "the teacher stopped". A
+/// `counting` one answers with that number.
+pub struct Table {
+    pub cells: Vec<i64>,
+    pub width: usize,
+    pub stop: usize,
+    pub counting: bool,
+    pub asked: usize,
+}
+
+example Table::measure(
+    Table { cells: [5, 6], width: 1, stop: 9, counting: false, asked: 0 } => Table {
+        cells: [5, 6],
+        width: 1,
+        stop: 9,
+        counting: false,
+        asked: 1,
+    },
+    1,
+) == Ok([6]);
+example Table::measure(
+    Table { cells: [5, 6], width: 1, stop: 9, counting: false, asked: 0 } => Table {
+        cells: [5, 6],
+        width: 1,
+        stop: 9,
+        counting: false,
+        asked: 1,
+    },
+    1,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Text on one line, after a space. A long one is replaced by its length and its FNV-1a hash.
+pub fn text(out: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example text(
+    Buffer { data: [], full: false } => Buffer { data: [32, 91, 65, 93], full: false },
+    [65],
+);
+example text(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [65],
+) forbids ();
+
+pub fn numbers(out: &mut Buffer, v: &[usize])
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example numbers(
+    Buffer { data: [], full: false } => Buffer { data: [32, 91, 32, 55, 93], full: false },
+    [7],
+);
+example numbers(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [7],
+) forbids ();
+
+/// A line for the result of `probe`: its stop, the number of queries, and lists of the rows,
+/// the labels, the cuts, the remaining choices and the checks, or a refusal.
+pub fn outcome(out: &mut Buffer, found: &Result<Trace, Failure>)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example outcome(
+    Buffer { data: [], full: false } => Buffer {
+        data: [114, 101, 102, 117, 115, 101, 100, 32, 91, 65, 93, 10],
+        full: false,
+    },
+    Err(Failure { kind: Error::Shape, text: [65] }),
+);
+example outcome(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Err(Failure { kind: Error::Shape, text: [65] }),
+) forbids ();
+
+/// A line for the result of a search for a thin band.
+pub fn band_outcome(out: &mut Buffer, found: &Result<BandTrace, Failure>)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example band_outcome(
+    Buffer { data: [], full: false } => Buffer {
+        data: [114, 101, 102, 117, 115, 101, 100, 32, 91, 65, 93, 10],
+        full: false,
+    },
+    Err(Failure { kind: Error::Shape, text: [65] }),
+);
+example band_outcome(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Err(Failure { kind: Error::Shape, text: [65] }),
+) forbids ();
+
+/// `v` to the power 2, 4 or 6, for `degree` 0, 1 or 2.
+pub fn power(v: i64, half: u64) -> i64
+    ensures v == 0 ==> result == 0;
+
+example power(-3, 1) == 81;
+example power(0, 1) != 81;
+
+/// A row of two cells.
+pub fn pair(x: i64, y: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example pair(1, 2) == Ok([1, 2]);
+example pair(1, 2) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The ranges `min..=max` and `low..=high`.
+pub fn ranges(min: i64, max: i64, low: i64, high: i64) -> [Bounds; 2]
+    ensures result[0].min == min;
+
+example ranges(1, 2, 3, 4) == [Bounds { min: 1, max: 2 }, Bounds { min: 3, max: 4 }];
+example ranges(1, 2, 3, 4) != [Bounds { min: 0, max: 2 }, Bounds { min: 3, max: 4 }];
+
+/// The first `count` places of the byte square moved to `low`, all of them with 65536. Row
+/// `(step * place + first) % count` holds each place `x + 256 * y`.
+pub fn square(low: [i64; 2], count: usize, step: u64, first: u64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example square([5, 7], 2, 1, 1) == Ok([[6, 7], [5, 7]]);
+example square([5, 7], 2, 1, 1) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The places of the rows of such a square.
+pub fn places(count: usize, step: u64, first: u64) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example places(2, 1, 1) == Ok([1, 0]);
+example places(2, 1, 1) != Err(Failure { kind: Error::Memory, text: [65] });

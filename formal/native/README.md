@@ -35,8 +35,9 @@ The [checked replay driver](checked_replay/) uses Kamotsu built from this
 checkout for the Makoto readers. Set `KAMOTSU` to its absolute path or
 put it on PATH. The separate `--kamotsu` argument selects the source
 verifier for the signed Ofuda. The [proof workers](checked_workers/) bind callee proofs in Makoto.
-Python still supplies the independent symbolic execution for scalar
-entries, closed fixtures and timed frames.
+The [Core observer](core_observer/README.md), the [closed fixture
+observer](closed_fixtures/README.md) and the [encoder frame
+interpreter](encoder_frame.sh) supply the independent symbolic execution.
 
 `coverage.json` binds the report to the presented image, Core and Ofuda. A successful ordinary run means every recorded check passed. `--require-entries` checks coverage of all concrete Core entries. An optional `--benchmark-log` checks every case on both clocks against the saved executable digest. `--replay-core` accepts a prior `core-proofs/core-results.json`, and `--replay-frame` accepts a prior `prepared-frame` directory. Both modes regenerate the obligations and check retained refutations against the new CNFs.
 
@@ -49,7 +50,7 @@ Kamotsu from this checkout. Put that compiler on PATH or set `KAMOTSU`
 to its absolute path. Use the matching archived verifier for the signed
 source evidence. The [entry reader](saniwa/native_entries/README.md)
 binds the retained ranges and guard observations to the signed Core.
-The independent Python interpreters still lift the requested scalar,
+The independent [Core observer](core_observer/README.md) lifts the requested scalar,
 width and CRC terms. Makoto emits the Lean propositions that Saniwa
 checks against each proof object.
 
@@ -319,10 +320,14 @@ mode it also verifies the three helper bindings, the original artifact's
 framed and raw hashes and the A2 and diagnostic report identities.
 Full entry coverage leaves whole-package functional refinement open.
 The Python bridge passes the image reader's index, Core names and
-checker observations. Each checker builds once per process using
-`KAMOTSU` or PATH. Set `KAMOTSU` to a current compiler when
-passing a historical verifier separately. Python still interfaces with
-the Mach-O loader and symbolic executors. Lean checks the machine proofs.
+checker observations. Each checker builds once per process from a private
+copy of its sources. `kamotsu build` also proves the obligations of the
+checker and an open one stops the run. The bridge uses the program named
+by `KAMOTSU`, otherwise `target/makoto/bin/kamotsu`.
+Build it with `sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`.
+Set `KAMOTSU` to a current compiler when passing a historical verifier
+separately. Python still interfaces with the Mach-O loader and symbolic
+executors. Lean checks the machine proofs.
 
 The [diagnostic generator](diagnostics/README.md) checks Core fingerprints,
 diagnostic sites and the linked word ranges for 26 proof windows. It emits
@@ -346,12 +351,15 @@ formal/native/core_tables/test.sh
 formal/native/binding_controls/test.sh
 formal/native/copy_loop/test.sh
 formal/native/core_controls/test.sh
-python3 -B formal/native/core_binding.py --controls
+formal/native/binding_controls/run.sh
 formal/native/frame_obligations/test.sh
 formal/native/inventory/test.sh
 formal/native/image_controls/test.sh
 formal/native/signed_abi/test.sh
 formal/native/encoder_controls/test.sh
+formal/native/encoder_frames/test.sh
+formal/native/encoder_preflight/test.sh
+formal/native/core_equivalence/test.sh
 formal/native/diagnostics/test.sh
 formal/native/batch_controls/test.sh
 formal/native/portable_goals/test.sh
@@ -380,14 +388,14 @@ formal/native/release/benchmark.sh --image "$work/release-string-benchmark" \
 The dynamic-library benchmark exercises a C entry that supplies a 16-byte schema to the same proved Makoto program as the executable. Its linker emits distinct ARM64 bytes. The library checker rebuilds the shared object, resolves the exported address in the Mach-O export trie, loads it through dyld and checks the complete encoder on those bytes. The source replay binds the signed package to the emitted Core. Both emission steps replay the consumer’s 2,838 obligations. A separate receipt compares the timed and proved libraries byte for byte and recomputes the paired measurements from their original CSV files. [Library checker](release/prepared_adapter/README.md) · [Measurement binding](release/prepared_timings/src/main.mkt) · [Build and timing commands](../../examples/norito/benchmark/typed.md#prepared-string-entry-points-on-darwin-arm64)
 
 ```sh
-sh formal/native/release/prepared_library_timings.sh --seed target/selfhost/makoto-seed \
+sh formal/native/release/prepared_library_timings.sh --seed target/toolchain/makoto-seed \
   --proof "$proofs/prepared-library.json" --timings "$timings/fixed-prevalidated.json" \
   --out "$proofs/verified-timings.json"
 ```
 
 In this command, `proofs` and `timings` name the output directories from the library checker and fixed-schema timing driver. The launcher uses `jq` and the seed to stage the receipts and build the Makoto reader. Use `--kamotsu PATH` for a package build. It reads both libraries as data. The reader checks every process and pair across 26 cases for each route. It divides each pair of binary64 times before taking the median and preserves ties and losses.
 
-The self-hosted runs bind the same Makoto driver input, CRC source and seed identity to the two measurements. The checker verifies each guard sum and the original three-call report alongside the fixed-schema receipt. Historical Rust measurements keep their own reference identity and columns. Mixing the two formats fails. Run `sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed` for disposable fixtures and negative controls.
+The self-hosted runs bind the same Makoto driver input, CRC source and seed identity to the two measurements. The checker verifies each guard sum and the original three-call report alongside the fixed-schema receipt. Historical Rust measurements keep their own reference identity and columns. Mixing the two formats fails. Run `sh formal/native/release/prepared_timings/test.sh --seed target/toolchain/makoto-seed` for disposable fixtures and negative controls.
 
 Speedups are measured properties of the selected host, corpus and call interface. The native proof establishes the returned length, frame bytes, checksum, memory effects and termination throughout its ABI domain.
 
@@ -599,15 +607,15 @@ See the [measured results](../../docs/native-proof-tasks.md#store-replay-and-lin
 
 ```sh
 sh formal/native/text_copy.sh --mutations --image "$work/rebuild/library.dylib" --core "$work/rebuild/library.core.json"
-python3 formal/native/core_closed.py --mutations --object "$work/rebuild/library.dylib" --core "$work/rebuild/library.core.json"
+bash formal/native/core_closed.sh edits "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 sh formal/native/span_calls.sh --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
-python3 formal/native/core_verify.py --mutations --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
+bash formal/native/core_verify.sh --mutations --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
 sh formal/native/prepared.sh --mutations --image "$work/string-benchmark" --core "$work/rebuild/library.core.json"
-python3 formal/native/prepared_frame.py --mutations "$work/string-benchmark"
+sh formal/native/encoder_frame.sh --mutations "$work/string-benchmark"
 sh formal/native/prepared.sh --mutations --release --image "$work/release-string-benchmark" --core "$work/rebuild/library.core.json"
-python3 formal/native/prepared_frame.py --mutations --release "$work/release-string-benchmark"
+sh formal/native/encoder_frame.sh --mutations --release "$work/release-string-benchmark"
 sh formal/native/sha_mutations.sh "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
-python3 formal/native/package_closed.py --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
+bash formal/native/core_closed.sh mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 sh formal/native/faults/mutations.sh --image "$archive/library.dylib" \
   --core "$archive/norito.core" --ofuda "$archive/norito.ofuda"
 composition_archive=$(jq -er .proof_directory \

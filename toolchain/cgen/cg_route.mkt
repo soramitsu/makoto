@@ -1,0 +1,334 @@
+// Carry one disjoint byte copy through helpers to a checksum reader.
+//
+// A specialized function tracks one slice loan. The copy source descends
+// only through shared loans from an immutable parameter of the caller of
+// the pair, so both pointers stay live and the source stays unchanged until
+// the caller drains the pending write. Loan checking excludes other aliases
+// of the output. Every operation that can observe its bytes forwards the
+// same loan or drains the write first. Ordinary entry points keep their
+// calling convention.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_text::num;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_SLICE;
+
+// Kinds of a route. An unrelated scalar helper can still end a checked
+// execution, so it takes the pending write to its fault sites.
+pub const NONE: u64 = 0;
+pub const ON_FAULT: u64 = 1;
+// The loan of dst. The copy source plus one, or 0 for a checksum reader.
+pub const LOAN: u64 = 2;
+
+// The routes of the program are rows of a function, dst and src in order.
+const ROW: usize = 3;
+
+fn has_param(p: &Image, f: u64, id: u64, mode: u64) -> bool { cg_core::mode_of(&p,f,id) == mode }
+
+fn supported(p: &Image, f: u64, dst: u64, src: u64) -> bool {
+    tag(&p,cg_core::local_type(&p,f,dst)) == TY_SLICE && (has_param(&p,f,dst,PARAMMODE_REF) || has_param(&p,f,dst,PARAMMODE_REFMUT))
+        && (src == 0 || (src-1 != dst && has_param(&p,f,src-1,PARAMMODE_REF)))
+}
+
+// Whether an argument lends a part of this local.
+pub fn borrows(p: &Image, arg: u64, id: u64) -> bool { cg_core::is_loan(&p,arg) && cg_core::place_local(&p,payload(&p,arg)) == id }
+fn loans(p: &Image, args: u64, id: u64) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..len(&p,args) { if borrows(&p,item(&p,args,i),id) { n += 1; } }
+    n
+}
+// The argument for a parameter that exists at run time, or 0.
+fn actual(p: &Image, f: u64, args: u64, id: u64) -> u64 {
+    for i in 0usize..cg_core::real_params(&p,f) {
+        if cg_core::param_local(&p,f,cg_core::real_param(&p,f,i)) == id { return if i < len(&p,args) { item(&p,args,i) } else { 0 }; }
+    }
+    0
+}
+
+pub struct Route { pub kind: u64, pub dst: u64, pub src: u64 }
+fn no_route() -> Route { Route { kind: NONE, dst: 0, src: 0 } }
+
+// The caller's route for a route of its callee. A second loan of the output
+// would escape the barriers.
+fn through(p: &Image, f: u64, args: u64, dst: u64, src: u64) -> Route {
+    let out = actual(&p,f,args,dst);
+    if out == 0 || !cg_core::is_loan(&p,out) || !cg_core::is_whole(&p,payload(&p,out)) { return no_route(); }
+    let id = cg_core::place_local(&p,payload(&p,out));
+    if loans(&p,args,id) != 1 { return no_route(); }
+    if src == 0 { return Route { kind: LOAN, dst: id, src: 0 }; }
+    let input = actual(&p,f,args,src-1);
+    if input == 0 || tag(&p,input) != ARG_SHARED { return no_route(); }
+    Route { kind: LOAN, dst: id, src: cg_core::place_local(&p,payload(&p,input))+1 }
+}
+
+fn insert(rows: &mut Vec<u64>, index: u64, dst: u64, src: u64) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < rows.len() && (rows[i] < index || (rows[i] == index && (rows[i+1] < dst || (rows[i+1] == dst && rows[i+2] < src)))) { i += ROW; }
+    if i < rows.len() && rows[i] == index && rows[i+1] == dst && rows[i+2] == src { return false; }
+    push(&mut rows,0);
+    push(&mut rows,0);
+    push(&mut rows,0);
+    let mut k = rows.len();
+    while k > i+ROW { k -= 1; rows[k] = rows[k-ROW]; }
+    rows[i] = index;
+    rows[i+1] = dst;
+    rows[i+2] = src;
+    true
+}
+
+fn has_memos(u: &Unit, index: u64) -> bool { cg_memo::count(&u.reuse,index) != 0 }
+
+// Find the routes of every function. Only parameters cross a call, so the
+// fixed point is finite and also covers recursive helpers.
+pub fn analyze(p: &Image, u: &mut Unit) uses alloc {
+    let count = cg_core::fn_count(&p);
+    let mut found = false;
+    for i in 0usize..count {
+        let r = cg_crc::recognize(&p,cg_core::func(&p,i as u64));
+        push(&mut u.sums,if r.ok { 1 } else { 0 });
+        push(&mut u.sums,r.data);
+        push(&mut u.sums,r.start);
+        push(&mut u.sums,r.end);
+        if r.ok { found = true; }
+    }
+    if !found { return; }
+    let mut rows: Vec<u64> = vec_new();
+    // A caller, a callee and the arguments.
+    let mut edges: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let index = i as u64;
+        if has_memos(&u,index) || u.known[i] == cg_identity::UTF8 { continue; }
+        if u.sums[4*i] == 1 { let fresh = insert(&mut rows,index,u.sums[4*i+1],0); continue; }
+        let f = cg_core::func(&p,index);
+        if !cg_core::has_body(&p,f) { continue; }
+        u.cur.f = f;
+        cg_unit::zeros(&mut u.cur.tables,cg_core::local_count(&p,f));
+        let mut blocks: Vec<u64> = vec_new();
+        push(&mut blocks,cg_core::body(&p,f));
+        while blocks.len() > 0 {
+            let list = blocks[blocks.len()-1];
+            cg_unit::pop(&mut blocks);
+            for k in 0usize..len(&p,list) { visit(&p,&mut u,index,item(&p,list,k),&mut blocks,&mut edges,&mut rows); }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut e = 0usize;
+        while e < edges.len() {
+            let more = extend(&p,&mut rows,edges[e],edges[e+1],edges[e+2]);
+            if more { changed = true; }
+            e += 3;
+        }
+    }
+    u.routes = rows;
+}
+
+fn visit(p: &Image, u: &mut Unit, index: u64, s: u64, blocks: &mut Vec<u64>, edges: &mut Vec<u64>, rows: &mut Vec<u64>) uses alloc {
+    let k = cg_core::kind(&p,s);
+    let r = cg_core::part(&p,s);
+    if k == STMTKIND_IF {
+        push(&mut blocks,get(&p,r,STMTIF_THEN_BLOCK));
+        push(&mut blocks,get(&p,r,STMTIF_ELSE_BLOCK));
+    } else if k == STMTKIND_SWITCH {
+        let arms = get(&p,r,STMTSWITCH_ARMS);
+        for a in 0usize..len(&p,arms) { push(&mut blocks,get(&p,item(&p,arms,a),SWITCHARM_BODY)); }
+    } else if k == STMTKIND_CALL {
+        push(&mut edges,index);
+        push(&mut edges,cg_core::callee(&p,s));
+        push(&mut edges,cg_core::args(&p,s));
+    } else if k == STMTKIND_WHILE {
+        let plan = cg_plan::analyze(&p,&mut u,s);
+        if !cg_plan::is_byte_copy(&plan) { return; }
+        let dst = cg_plan::output(&plan);
+        let src = cg_plan::input(&plan)+1;
+        if supported(&p,u.cur.f,dst,src) { let fresh = insert(&mut rows,index,dst,src); }
+    }
+}
+
+// Add the caller's routes for all routes of a callee.
+fn extend(p: &Image, rows: &mut Vec<u64>, caller: u64, callee: u64, args: u64) -> bool uses alloc {
+    let mut mapped: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        if rows[i] == callee {
+            let r = through(&p,cg_core::func(&p,callee),args,rows[i+1],rows[i+2]);
+            if r.kind == LOAN && supported(&p,cg_core::func(&p,caller),r.dst,r.src) { push(&mut mapped,r.dst); push(&mut mapped,r.src); }
+        }
+        i += ROW;
+    }
+    let mut more = false;
+    let mut k = 0usize;
+    while k < mapped.len() {
+        let fresh = insert(&mut rows,caller,mapped[k],mapped[k+1]);
+        if fresh { more = true; }
+        k += 2;
+    }
+    more
+}
+
+// The callee's route that carries this route of the caller.
+fn forward(p: &Image, u: &Unit, id: u64, args: u64, dst: u64, src: u64) -> Route {
+    let mut i = 0usize;
+    while i < u.routes.len() {
+        if u.routes[i] == id {
+            let r = through(&p,cg_core::func(&p,id),args,u.routes[i+1],u.routes[i+2]);
+            if r.kind == LOAN && r.dst == dst && r.src == src { return Route { kind: LOAN, dst: u.routes[i+1], src: u.routes[i+2] }; }
+        }
+        i += ROW;
+    }
+    no_route()
+}
+
+// Carry the loan through a mutable helper between the copy and the checksum.
+// A shared helper can have a specialized reader, so it needs a route or a
+// drained write.
+fn relay(p: &Image, f: u64, args: u64, dst: u64) -> Route {
+    if loans(&p,args,dst) != 1 { return no_route(); }
+    for i in 0usize..cg_core::real_params(&p,f) {
+        let k = cg_core::real_param(&p,f,i);
+        if i >= len(&p,args) || cg_core::param_mode(&p,f,k) != PARAMMODE_REFMUT { continue; }
+        let arg = item(&p,args,i);
+        if tag(&p,arg) == ARG_MUT && cg_core::is_root(&p,payload(&p,arg),dst) { return Route { kind: LOAN, dst: cg_core::param_local(&p,f,k), src: 0 }; }
+    }
+    no_route()
+}
+
+fn is_pure(p: &Image, id: u64) -> bool {
+    let f = cg_core::func(&p,id);
+    len(&p,cg_core::effects(&p,f)) == 0 && cg_core::intrinsic(&p,f) == 0
+}
+
+// Successive calls on one mutable output, from a copy to a checksum: the
+// callee routes as pairs of dst and src.
+pub fn group(p: &Image, u: &Unit, list: u64, from: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let start = item(&p,list,from);
+    if u.routes.len() == 0 || !cg_core::is_call(&p,start) { return out; }
+    let id = cg_core::callee(&p,start);
+    let mut i = 0usize;
+    while i < u.routes.len() {
+        let dst = u.routes[i+1];
+        let src = u.routes[i+2];
+        let here = u.routes[i] == id;
+        i += ROW;
+        if !here { continue; }
+        let outer = through(&p,cg_core::func(&p,id),cg_core::args(&p,start),dst,src);
+        if outer.kind != LOAN || outer.src == 0 || !supported(&p,u.cur.f,outer.dst,outer.src) { continue; }
+        cg_text::cut(&mut out,0);
+        push(&mut out,dst);
+        push(&mut out,src);
+        for k in from+1..len(&p,list) {
+            let s = item(&p,list,k);
+            if !cg_core::is_call(&p,s) { break; }
+            let callee = cg_core::callee(&p,s);
+            let args = cg_core::args(&p,s);
+            let reader = forward(&p,&u,callee,args,outer.dst,0);
+            if reader.kind == LOAN { push(&mut out,reader.dst); push(&mut out,reader.src); return out; }
+            if !is_pure(&p,callee) || has_memos(&u,callee) { break; }
+            let next = relay(&p,cg_core::func(&p,callee),args,outer.dst);
+            if next.kind == NONE { break; }
+            push(&mut out,next.dst);
+            push(&mut out,next.src);
+        }
+    }
+    cg_text::cut(&mut out,0);
+    out
+}
+
+// The route for a call inside a routed body. It drains the pending write
+// when the callee can observe it.
+pub fn choose(p: &Image, u: &mut Unit, s: u64) -> Route uses alloc {
+    if u.cur.route == NONE { return no_route(); }
+    let id = cg_core::callee(&p,s);
+    let args = cg_core::args(&p,s);
+    if u.cur.route == LOAN {
+        let inner = forward(&p,&u,id,args,u.cur.route_dst,u.cur.route_src);
+        if inner.kind == LOAN { return inner; }
+        if loans(&p,args,u.cur.route_dst) != 0 {
+            if is_pure(&p,id) && !has_memos(&u,id) && u.cur.route_src == 0 {
+                let next = relay(&p,cg_core::func(&p,id),args,u.cur.route_dst);
+                if next.kind == LOAN { return next; }
+            }
+            drain(&mut u);
+            return no_route();
+        }
+    }
+    if is_pure(&p,id) {
+        if u.release { return no_route(); }
+        if !has_memos(&u,id) { return Route { kind: ON_FAULT, dst: 0, src: 0 }; }
+    }
+    drain(&mut u);
+    no_route()
+}
+
+pub fn drain(u: &mut Unit) uses alloc { cg_unit::text(&mut u,b"mk_commit_copy(pending);"); }
+
+pub fn name(u: &mut Unit, id: u64, r: &Route) -> u64 uses alloc {
+    let n = num(&mut u.t,id);
+    if r.kind == ON_FAULT { return f1(&mut u.t,b"mk_pending_fault_#",n); }
+    let dst = num(&mut u.t,r.dst);
+    if r.src == 0 { return f2(&mut u.t,b"mk_pending_read_#_#",n,dst); }
+    let src = num(&mut u.t,r.src-1);
+    f3(&mut u.t,b"mk_pending_copy_#_#_#",n,dst,src)
+}
+
+// ---- Requested bodies ------------------------------------------------------
+
+// Rows of a function, a kind and the route, in the order in which the bodies
+// are emitted: by function, loans before fault paths.
+const WANTED: usize = 4;
+
+fn is_before(rows: &[u64], a: usize, b: usize) -> bool {
+    if rows[a] != rows[b] { return rows[a] < rows[b]; }
+    if rows[a+1] != rows[b+1] { return rows[a+1] == LOAN; }
+    if rows[a+2] != rows[b+2] { return rows[a+2] < rows[b+2]; }
+    rows[a+3] < rows[b+3]
+}
+pub fn request(u: &mut Unit, id: u64, r: &Route) uses alloc {
+    let mut i = 0usize;
+    while i < u.wanted.len() {
+        if u.wanted[i] == id && u.wanted[i+1] == r.kind && u.wanted[i+2] == r.dst && u.wanted[i+3] == r.src { return; }
+        i += WANTED;
+    }
+    push(&mut u.wanted,id);
+    push(&mut u.wanted,r.kind);
+    push(&mut u.wanted,r.dst);
+    push(&mut u.wanted,r.src);
+    push(&mut u.done,0);
+}
+// The position plus one of the first requested body without text, or 0.
+pub fn next(u: &mut Unit) -> usize {
+    let mut best = 0usize;
+    for i in 0usize..u.done.len() {
+        if u.done[i] == 1 { continue; }
+        if best == 0 || is_before(&u.wanted,i*WANTED,(best-1)*WANTED) { best = i+1; }
+    }
+    if best != 0 { u.done[best-1] = 1; }
+    best
+}
+pub fn wanted(u: &Unit, row: usize) -> Route {
+    let i = (row-1)*WANTED;
+    Route { kind: u.wanted[i+1], dst: u.wanted[i+2], src: u.wanted[i+3] }
+}
+pub fn wanted_function(u: &Unit, row: usize) -> u64 { u.wanted[(row-1)*WANTED] }

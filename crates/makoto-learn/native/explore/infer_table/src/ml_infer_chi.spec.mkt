@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_infer::Test;
+use ml_stats_category::{Contingency, sized};
+
+/// Pearson's chi-squared tests of counts.
+///
+/// The statistic is the sum of `(count - e)^2 / e` over the cells, where `e` is the count that
+/// the hypothesis expects. It is computed from the counts without rounding before the end. The
+/// probability comes from the chi-squared distribution, which is a limit for large counts. When
+/// an expected count is below 1, or more than a fifth of them are below 5, `caution` is
+/// `SmallExpected`. The test is computed all the same.
+
+/// Whether counts come from a distribution with probabilities proportional to `shares`.
+///
+/// `fitted` is the number of parameters of that distribution that were estimated from the same
+/// counts. The degrees of freedom are `k - 1 - fitted`, where `k` is the number of cells with a
+/// share above 0. The effect is Cohen's `w = sqrt(statistic / n)`.
+///
+/// `Error::Domain` when a share is negative or not finite, when an observation lies in a cell
+/// with the share 0, without observations, and below one degree of freedom. `Error::Limit` from
+/// 2^32 observations on.
+pub fn fit(counts: &[usize], shares: &[f64], fitted: usize) -> Result<Test, Error>;
+
+/// `fit` for equal probabilities.
+pub fn fit_equal(counts: &[usize]) -> Result<Test, Error>
+    uses alloc;
+
+/// Whether the rows and columns of a table are independent. An expected count is
+/// `row total * column total / n`, rows and columns without observations do not count, and the
+/// degrees of freedom are `(r - 1) (c - 1)`.
+///
+/// With `continuity`, a table of two rows and two columns gets the correction of Yates: every
+/// `|count - e|` is reduced by 1/2, though not below 0. Larger tables are never corrected.
+///
+/// The effect is Cramér's `V = sqrt(x / (n min(r - 1, c - 1)))`, where `x` is the statistic
+/// without the correction.
+///
+/// `Error::Shape` when the table is not consistent, and `Error::Domain` when fewer than two rows
+/// or two columns have observations.
+pub fn independence(t: &Contingency, continuity: bool) -> Result<Test, Error>;
+
+/// The table with these counts, row after row, and its totals.
+pub fn tabulated(counts: &[usize], rows: usize, cols: usize) -> Result<Contingency, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sized(t, rows as int, cols as int),
+        Err(_) => true,
+    };
+
+example tabulated([1, 2, 3, 4], 2, 2) == Ok(
+    Contingency {
+        counts: [1, 2, 3, 4],
+        rows: 2,
+        cols: 2,
+        row_totals: [3, 7],
+        col_totals: [4, 6],
+        used: 10,
+        missing: 0,
+    },
+);
+example tabulated([1, 2, 3], 2, 2) != Ok(
+    Contingency {
+        counts: [1, 2, 3],
+        rows: 2,
+        cols: 2,
+        row_totals: [3, 3],
+        col_totals: [4, 2],
+        used: 6,
+        missing: 0,
+    },
+);
+
+/// The expected counts under independence, in the order of `t.counts`.
+pub fn expected(t: &Contingency) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == t.counts.len(),
+        Err(_) => true,
+    };
+
+/// The Pearson residuals `(count - e) / sqrt(e)`, whose squares add up to the statistic. When
+/// `adjusted`, each is also divided by `sqrt((1 - row total / n) (1 - column total / n))`, which
+/// makes it a standard normal number in the limit under independence. A NaN where the divisor
+/// is 0.
+pub fn residuals(t: &Contingency, adjusted: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == t.counts.len(),
+        Err(_) => true,
+    };

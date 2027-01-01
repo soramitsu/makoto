@@ -1,0 +1,170 @@
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// The largest count that a sensor of the count searches can report.
+pub const MAX_COUNT: u16 = 256;
+
+/// Whether a search looks for the largest or the smallest value.
+#[derive(Copy)]
+pub enum Direction {
+    Max,
+    Min,
+}
+
+/// What ends a count search before its budget.
+#[derive(Copy)]
+pub enum Target {
+    /// Use the whole budget unless the absolute limit is measured.
+    Best,
+    /// Stop at or above this count for Max, at or below for Min.
+    Threshold(u16),
+    /// Seek the top (Max) or bottom (Min) fraction, counting ties favorably. Both numbers are in
+    /// (0, 1]. A smaller cap reduces the confidence.
+    Rank { fraction: f64, confidence: f64 },
+    /// The caller guarantees that adjacent counts differ by at most `max_change`. Stop when the
+    /// worst possible count gap is at most `gap`.
+    Bounded { max_change: u16, gap: u16 },
+}
+
+/// A count search: `learn_extrema` runs it.
+#[derive(Copy)]
+pub struct Policy {
+    pub direction: Direction,
+    pub budget: usize,
+    pub target: Target,
+    /// The seed of a uniform search. Set it to a previous report's seed to replay that search.
+    /// `None` uses `DEFAULT_SEED`. Bounded searches ignore this field.
+    pub seed: Option<u64>,
+}
+
+/// The seed of a randomized search whose caller names none. Rust draws a fresh one from the
+/// operating system for each search. Here every run is the same unless the caller supplies a seed,
+/// so a sampling claim describes the plan and needs a seed that was drawn at random.
+pub const DEFAULT_SEED: u64 = 0x6d616b6f746f;
+
+/// One measured count.
+#[derive(Copy)]
+pub struct Observation {
+    /// Zero-based index in the recording.
+    pub time: usize,
+    pub count: u16,
+}
+
+/// Why a search ended.
+#[derive(Copy)]
+pub enum StopReason {
+    PhysicalLimit,
+    Exhausted,
+    ThresholdReached,
+    /// The planned number of uniform draws was completed.
+    RankBudget,
+    GapCertified,
+    BudgetReached,
+}
+
+/// What a search establishes about its best value.
+#[derive(Copy)]
+pub enum Claim {
+    /// Best measured value only. Training performance need not transfer.
+    Empirical,
+    /// Lower bound on the probability of attaining the requested rank under uniform sampling
+    /// without replacement on a fixed recording. This is a property of the sampling plan, not of
+    /// any particular seed.
+    Sampling { fraction: f64, confidence: f64 },
+    /// A zero gap certifies an exact optimum. A nonzero gap is in sensor counts and relies on the
+    /// physical bound supplied to `Target::Bounded`.
+    Deterministic { gap: u16 },
+}
+
+/// The outcome of a count search. A search over other values reports a
+/// `learn_extrema_series::Found`, because a record cannot be generic over its best value.
+#[derive(Copy)]
+pub struct Report {
+    pub best: Observation,
+    pub calls: usize,
+    /// Draws uniform over the recording without replacement. Excludes local, stratified, bounded
+    /// and sequential probes.
+    pub uniform_calls: usize,
+    pub stop: StopReason,
+    /// Present for threshold searches, even when a stronger stop reason wins.
+    pub threshold_hit: Option<bool>,
+    pub claim: Claim,
+    /// Replay seed for randomized searches, absent for deterministic probes.
+    pub seed: Option<u64>,
+}
+
+/// A recording of counts whose rows are measured one at a time: the closure `read` of the Rust
+/// count searches.
+pub trait Reader {
+    /// The count at `time`. A failure, or a count above `MAX_COUNT`, ends the search.
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// The desirability of a count: larger is always better. It is its own inverse.
+pub fn score(direction: Direction, count: u16) -> u16
+    requires count <= 256
+    ensures result <= 256
+    ensures direction == Direction::Max ==> result == count
+    ensures direction == Direction::Min ==> result == 256 - count;
+
+example score(Direction::Min, 100) == 156;
+example score(Direction::Min, 100) != 100;
+
+/// Refuse a count above `MAX_COUNT` that was read at `time`.
+pub fn checked(count: u16, time: usize) -> Result<u16, Failure>
+    uses alloc
+    ensures match result {
+        Ok(c) => c <= 256 && c == count,
+        Err(e) => silent(e),
+    };
+
+example checked(5, 1) == Ok(5);
+example checked(300, 1) != Ok(300);
+
+/// Measure one count and refuse one above `MAX_COUNT`.
+pub fn checked_read<T: Reader>(read: &mut T, time: usize) -> Result<u16, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(c) => c <= 256,
+        Err(e) => silent(e),
+    };
+
+/// Refuse a probability outside (0, 1].
+pub fn validate_probability(p: f64) -> Result<(), Failure>
+    uses alloc;
+
+/// The failure that reports a broken invariant of these packages. No search is known to return
+/// it. The Rust crate would panic there.
+pub fn lost() -> Failure
+    ensures result.kind == Error::Limit && result.text.len() == 0;
+
+example lost() == Failure { kind: Error::Limit, text: [] };
+example lost() != Failure { kind: Error::Memory, text: [] };
+
+/// The seed that a search uses.
+pub fn seed_or(seed: Option<u64>) -> u64
+    ensures match seed {
+        Some(s) => result == s,
+        None => result == 0x6d616b6f746f,
+    };
+
+example seed_or(Some(7)) == 7;
+example seed_or(None) != 7;
+
+/// A recording with the same count everywhere, for examples.
+#[derive(Copy)]
+pub struct Level {
+    pub count: u16,
+}
+
+example Level::read(Level { count: 5 } => Level { count: 5 }, 1) == Ok(5);
+example Level::read(Level { count: 5 } => Level { count: 5 }, 1) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example checked_read(Level { count: 5 } => Level { count: 5 }, 1) == Ok(5);
+example checked_read(Level { count: 300 } => Level { count: 300 }, 1) != Ok(300);

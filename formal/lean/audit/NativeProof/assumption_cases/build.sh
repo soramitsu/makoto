@@ -5,14 +5,11 @@ work=$(cd "$work" && pwd -P)
 trap 'rm -r "$work"' EXIT
 trap 'exit 1' INT TERM HUP
 if [[ -z $compiler ]]; then
-    (cd "$root" && cargo build --release --locked --offline -p kamotsu --bin kamotsu)
-    target=${CARGO_TARGET_DIR:-target}
-    if [[ $target != /* ]]; then target=$root/$target; fi
-    compiler=$target/release/kamotsu
+    compiler=$(command -v "${KAMOTSU:-kamotsu}") ||
+        { echo "missing ${KAMOTSU:-kamotsu}, give --kamotsu FILE" >&2; exit 2; }
 fi
-cp "$compiler" "$work/kamotsu"
-compiler=$work/kamotsu
-chmod 555 "$compiler"
+. "$here/production/tools.sh"
+compiler=$(production_frozen_compiler "$compiler")
 help=$("$compiler" --help 2>&1)
 flags=()
 if [[ $help =~ [[:space:]]--unreviewed[[:space:]] ]]; then flags+=(--unreviewed); fi

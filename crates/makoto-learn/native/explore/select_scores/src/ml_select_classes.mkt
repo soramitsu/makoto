@@ -1,0 +1,223 @@
+use ml_select_confusion::{count, predicted_rows, rows, true_rows};
+use ml_select_exact::{pair_subtract, quotient, whole, zero};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_square};
+use ml_vec::filled;
+
+/// A numerator and a denominator.
+#[derive(Copy)]
+struct Ratio {
+    top: Pair,
+    bottom: Pair,
+}
+
+/// Which score: `(true_weight + predicted_weight) h / (true_weight t + predicted_weight p)`.
+/// Precision has the weights 0 and 1, recall 1 and 0, and an F-measure `beta^2` and 1.
+#[derive(Copy)]
+struct Weights {
+    of_true: Pair,
+    of_predicted: Pair,
+}
+
+fn one() -> Pair {
+    Pair { hi: 1.0, lo: 0.0 }
+}
+
+fn precision_weights() -> Weights {
+    Weights { of_true: zero(), of_predicted: one() }
+}
+
+fn recall_weights() -> Weights {
+    Weights { of_true: one(), of_predicted: zero() }
+}
+
+/// The ratio for `h` rows found of `t`, with `p` predicted.
+fn ratio(w: Weights, h: Pair, t: Pair, p: Pair) -> Ratio {
+    Ratio {
+        top: pair_mul(pair_add(w.of_true, w.of_predicted), h),
+        bottom: pair_add(pair_mul(w.of_true, t), pair_mul(w.of_predicted, p)),
+    }
+}
+
+fn ratio_of(c: &Confusion, w: Weights, k: usize) -> Ratio {
+    ratio(w, whole(count(&c, k, k)), whole(true_rows(&c, k)), whole(predicted_rows(&c, k)))
+}
+
+/// The value of a ratio, or 0 when the denominator is zero.
+fn value(r: Ratio) -> Pair {
+    if r.bottom.hi == 0.0 { zero() } else { pair_div(r.top, r.bottom) }
+}
+
+/// The sum of the counts on the diagonal.
+fn hits(c: &Confusion) -> Pair {
+    let mut s = zero();
+    for k in 0..c.classes {
+        s = pair_add(s, whole(count(&c, k, k)));
+    }
+    s
+}
+
+fn averaged(c: &Confusion, w: Weights, over: Average) -> f64 {
+    match over {
+        Average::Class(k) => {
+            let r = ratio_of(&c, w, k);
+            quotient(r.top, r.bottom)
+        }
+        Average::Micro => {
+            let n = whole(rows(&c));
+            let r = ratio(w, hits(&c), n, n);
+            quotient(r.top, r.bottom)
+        }
+        Average::Macro => plain_mean(&c, w),
+        Average::Weighted => weighted_mean(&c, w),
+    }
+}
+
+fn plain_mean(c: &Confusion, w: Weights) -> f64 {
+    let mut s = zero();
+    let mut classes: u64 = 0;
+    for k in 0..c.classes {
+        if true_rows(&c, k) > 0 || predicted_rows(&c, k) > 0 {
+            s = pair_add(s, value(ratio_of(&c, w, k)));
+            classes = classes +% 1;
+        }
+    }
+    quotient(s, whole(classes))
+}
+
+fn weighted_mean(c: &Confusion, w: Weights) -> f64 {
+    let mut s = zero();
+    for k in 0..c.classes {
+        let weight = whole(true_rows(&c, k));
+        s = pair_add(s, pair_mul(weight, value(ratio_of(&c, w, k))));
+    }
+    quotient(s, whole(rows(&c)))
+}
+
+pub fn accuracy(c: &Confusion) -> f64 {
+    quotient(hits(&c), whole(rows(&c)))
+}
+
+pub fn balanced_accuracy(c: &Confusion) -> f64 {
+    let mut s = zero();
+    let mut classes: u64 = 0;
+    for k in 0..c.classes {
+        if true_rows(&c, k) > 0 {
+            s = pair_add(s, value(ratio_of(&c, recall_weights(), k)));
+            classes = classes +% 1;
+        }
+    }
+    quotient(s, whole(classes))
+}
+
+pub fn precision(c: &Confusion, over: Average) -> f64 {
+    averaged(&c, precision_weights(), over)
+}
+
+pub fn recall(c: &Confusion, over: Average) -> f64 {
+    averaged(&c, recall_weights(), over)
+}
+
+pub fn f_measure(c: &Confusion, beta: f64, over: Average) -> f64 {
+    if beta >= 0.0 && beta <= 1e15 {
+        return averaged(&c, Weights { of_true: two_square(beta), of_predicted: one() }, over);
+    }
+    0.0 / 0.0
+}
+
+/// Sums over the classes that `matthews` and `kappa` share.
+#[derive(Copy)]
+struct Sums {
+    /// The square of the number of rows.
+    all: Pair,
+    /// `n H - S`.
+    beyond: Pair,
+    /// `S`.
+    chance: Pair,
+    true_squares: Pair,
+    predicted_squares: Pair,
+}
+
+fn sums(c: &Confusion) -> Sums {
+    let n = whole(rows(&c));
+    let mut chance = zero();
+    let mut true_squares = zero();
+    let mut predicted_squares = zero();
+    for k in 0..c.classes {
+        let t = whole(true_rows(&c, k));
+        let p = whole(predicted_rows(&c, k));
+        chance = pair_add(chance, pair_mul(t, p));
+        true_squares = pair_add(true_squares, pair_mul(t, t));
+        predicted_squares = pair_add(predicted_squares, pair_mul(p, p));
+    }
+    Sums {
+        all: pair_mul(n, n),
+        beyond: pair_subtract(pair_mul(n, hits(&c)), chance),
+        chance: chance,
+        true_squares: true_squares,
+        predicted_squares: predicted_squares,
+    }
+}
+
+pub fn matthews(c: &Confusion) -> f64 {
+    let s = sums(&c);
+    let a = pair_subtract(s.all, s.predicted_squares);
+    let b = pair_subtract(s.all, s.true_squares);
+    quotient(s.beyond, pair_sqrt(pair_mul(a, b)))
+}
+
+pub fn kappa(c: &Confusion) -> f64 {
+    let s = sums(&c);
+    quotient(s.beyond, pair_subtract(s.all, s.chance))
+}
+
+/// Write the score with weights `w` for each class.
+fn fill_scores(c: &Confusion, w: Weights, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[k] = averaged(&c, w, Average::Class(k));
+    }
+}
+
+fn fill_rows(c: &Confusion, of_true: &mut [u64], predicted: &mut [u64])
+    requires of_true.len() == predicted.len()
+    ensures of_true.len() == old(of_true).len()
+    ensures predicted.len() == old(predicted).len()
+{
+    for k in 0..of_true.len()
+        invariant of_true.len() == old(of_true).len()
+        invariant predicted.len() == of_true.len()
+    {
+        of_true[k] = true_rows(&c, k);
+        predicted[k] = predicted_rows(&c, k);
+    }
+}
+
+fn scored(c: &Confusion) -> Result<PerClass, Error>
+    uses alloc
+{
+    let mut precision = filled(c.classes, 0.0)?;
+    let mut recall = filled(c.classes, 0.0)?;
+    let mut f1 = filled(c.classes, 0.0)?;
+    let mut rows = filled(c.classes, 0u64)?;
+    let mut predicted = filled(c.classes, 0u64)?;
+    fill_scores(&c, precision_weights(), &mut precision);
+    fill_scores(&c, recall_weights(), &mut recall);
+    fill_scores(&c, Weights { of_true: one(), of_predicted: one() }, &mut f1);
+    fill_rows(&c, &mut rows, &mut predicted);
+    Ok(PerClass { precision: precision, recall: recall, f1: f1, rows: rows, predicted: predicted })
+}
+
+pub fn per_class(c: &Confusion) -> Result<PerClass, Error> {
+    let r = scored(&c)?;
+    // The test proves the contract. It cannot fail.
+    if r.precision.len() != c.classes || r.recall.len() != c.classes || r.f1.len() != c.classes {
+        return Err(Error::Shape);
+    }
+    if r.rows.len() != c.classes || r.predicted.len() != c.classes {
+        return Err(Error::Shape);
+    }
+    Ok(r)
+}

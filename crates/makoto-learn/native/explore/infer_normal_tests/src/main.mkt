@@ -1,0 +1,264 @@
+// Checks of `ml_infer_normal`. With an argument the program runs its own checks: what the tests
+// refuse, how often they reject normal samples, and how often they notice others. Without one
+// it answers the requests of `verify.py` from the standard input, as `ml_infer_requests` describes
+// them.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_francia;
+mod ml_infer_normality;
+mod ml_infer_requests;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{exponential, fill_normal};
+use ml_error::Error;
+use ml_infer::Test;
+use ml_infer_francia::{normal_scores, shapiro_francia, shapiro_francia_present};
+use ml_infer_normality::{
+    dagostino_pearson,
+    dagostino_pearson_present,
+    jarque_bera,
+    jarque_bera_present,
+};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_numbers,
+    show_test,
+    take_byte,
+    take_count,
+    take_numbers,
+};
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            let seed = take_count(&mut i);
+            let draws = take_count(&mut i);
+            let xs = take_numbers(&mut i)?;
+            let mut g = seeded(seed as u64);
+            let r = tested(op, &xs, draws, &mut g);
+            show_test(&mut b, &r);
+            // The next draw shows how many came before.
+            let next = below(&mut g, 1000000);
+            b.text("|");
+            b.uint(next);
+        } else {
+            if op == 10 {
+                let n = take_count(&mut i);
+                let v = normal_scores(n);
+                show_numbers(&mut b, &v);
+            } else {
+                repeated(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn tested(op: usize, xs: &[f64], draws: usize, g: &mut Rng) -> Result<Test, Error>
+    uses alloc
+{
+    match op {
+        0 => jarque_bera(&xs),
+        1 => jarque_bera_present(&xs),
+        2 => dagostino_pearson(&xs),
+        3 => dagostino_pearson_present(&xs),
+        4 => shapiro_francia(&xs, draws, &mut g),
+        _ => shapiro_francia_present(&xs, draws, &mut g),
+    }
+}
+
+/// Repeated work, for its processor time.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let draws = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let mut xs = filled(n, 0.0)?;
+    fill_normal(&mut xs, &mut g);
+    let mut s = 0.0;
+    for _k in 0..times {
+        let t = tested(op % 10, &xs, draws, &mut g)?;
+        s = s + t.p_value;
+    }
+    show_number(&mut b, s);
+    Ok(())
+}
+
+fn is_domain(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    let mut g = seeded(2033);
+    levels(&mut r, 20, 20000, &mut g)?;
+    levels(&mut r, 100, 20000, &mut g)?;
+    levels(&mut r, 2000, 4000, &mut g)?;
+    simulated(&mut r, &mut g)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1);
+    let none: [f64; 0] = [];
+    let same = filled(30, 0.1)?;
+    let mut hole = filled(30, 0.1)?;
+    hole[3] = NAN;
+    let mut wild = filled(30, 0.1)?;
+    wild[3] = INFINITY;
+    for t in 0..3usize {
+        let op = 2 * t;
+        let a = tested(op, &none, 9, &mut g);
+        r.expect("no values", is_domain(a));
+        let b = tested(op, &same, 9, &mut g);
+        r.expect("equal values", is_domain(b));
+        let c = tested(op, &hole, 9, &mut g);
+        r.expect("a missing value", is_domain(c));
+        let d = tested(op + 1, &wild, 9, &mut g);
+        r.expect("an infinity among gaps", is_domain(d));
+    }
+    let seven = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0];
+    r.expect("seven values", is_domain(dagostino_pearson(&seven)));
+    let e = shapiro_francia(&seven, 0, &mut g);
+    r.expect("no draws", is_domain(e));
+    let f = shapiro_francia(&seven[0..2], 9, &mut g);
+    r.expect("two values", is_domain(f));
+    Ok(())
+}
+
+fn report(name: &[u8], n: usize, share: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(" of ");
+    b.uint(n as u64);
+    b.text(" values: ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// The shares of normal samples that the two tests from the shape reject at 0.05 and 0.01.
+fn levels(r: &mut Report, n: usize, rounds: usize, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut xs = filled(n, 0.0)?;
+    let mut hits = [0usize; 4];
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        let a = jarque_bera(&xs)?.p_value;
+        let b = dagostino_pearson(&xs)?.p_value;
+        if a <= 0.05 {
+            hits[0] = hits[0] +% 1;
+        }
+        if a <= 0.01 {
+            hits[1] = hits[1] +% 1;
+        }
+        if b <= 0.05 {
+            hits[2] = hits[2] +% 1;
+        }
+        if b <= 0.01 {
+            hits[3] = hits[3] +% 1;
+        }
+    }
+    let mut s = [0.0; 4];
+    for k in 0..4usize {
+        s[k] = hits[k] as% f64 / (rounds as% f64);
+    }
+    r.expect("Jarque-Bera is near its level", s[0] > 0.015 && s[0] < 0.065);
+    r.expect("D'Agostino-Pearson is near its level", s[2] > 0.04 && s[2] < 0.07);
+    report("Jarque-Bera, rejected at 0.05, samples", n, s[0])?;
+    report("Jarque-Bera, rejected at 0.01, samples", n, s[1])?;
+    report("D'Agostino-Pearson, rejected at 0.05, samples", n, s[2])?;
+    report("D'Agostino-Pearson, rejected at 0.01, samples", n, s[3])
+}
+
+fn fill_exponential(xs: &mut [f64], g: &mut Rng)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        let x = exponential(&mut g);
+        xs[i] = x;
+    }
+}
+
+/// The test by simulation keeps its level, and mostly rejects exponential samples of 30 values.
+fn simulated(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut xs = filled(30, 0.0)?;
+    let mut hits: usize = 0;
+    let mut seen: usize = 0;
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        let a = shapiro_francia(&xs, 99, &mut g)?;
+        if a.p_value <= 0.1 {
+            hits = hits +% 1;
+        }
+        fill_exponential(&mut xs, &mut g);
+        let b = shapiro_francia(&xs, 99, &mut g)?;
+        if b.p_value <= 0.1 {
+            seen = seen +% 1;
+        }
+    }
+    let share = hits as% f64 / (rounds as% f64);
+    let error = f64_sqrt(0.1 * 0.9 / (rounds as% f64));
+    r.expect("Shapiro-Francia keeps its level", f64_abs(share - 0.1) <= 4.0 * error);
+    let power = seen as% f64 / (rounds as% f64);
+    r.expect("exponential samples are noticed", power > 0.8);
+    report("Shapiro-Francia, rejected at 0.1, samples", 30, share)?;
+    report("Shapiro-Francia, rejected at 0.1, exponential samples", 30, power)
+}

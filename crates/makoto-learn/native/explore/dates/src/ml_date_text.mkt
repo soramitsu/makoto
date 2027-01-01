@@ -1,0 +1,232 @@
+use ml_date::{FIRST_DAY, LAST_DAY, weekday};
+use ml_date_clock::{Told, at, clock_at, digits, half_at, past_spaces};
+use ml_date_moment::later;
+use ml_date_scan::{Named, date_at};
+use ml_date_words::weekday_named;
+use ml_text::{Span, is_digit, is_letter, trim};
+
+pub fn bit(o: Order) -> u8 {
+    match o {
+        Order::YearFirst => 1,
+        Order::DayFirst => 2,
+        Order::MonthFirst => 4,
+        Order::ClockOnly => 8,
+    }
+}
+
+fn lost(next: usize) -> Reading
+    ensures !result.found && result.orders == 0
+{
+    Reading {
+        found: false,
+        orders: 0,
+        year_first: 0,
+        day_first: 0,
+        month_first: 0,
+        detail: Detail::Nothing,
+        short: false,
+        clock: false,
+        nano: 0,
+        digits: 0,
+        zoned: false,
+        offset: 0,
+        next: next,
+    }
+}
+
+/// Whether a time of day stands at `from` rather than a date.
+fn starts_clock(s: &[u8], from: usize) -> bool {
+    let first: u8 = at(&s, from);
+    if (first == 84 || first == 116) && is_digit(at(&s, from +% 1)) {
+        return true;
+    }
+    let d = digits(&s, from);
+    if d.count == 0 || d.count > 2 {
+        return false;
+    }
+    at(&s, d.next) == 58 || half_at(&s, past_spaces(&s, d.next)) != 0
+}
+
+/// A time alone from `from` to `end`.
+fn clock_alone(s: &[u8], from: usize, end: usize) -> Reading
+    ensures result.orders <= 15
+    ensures !result.found ==> result.orders == 0
+{
+    let mark = !is_digit(at(&s, from));
+    let t = clock_at(&s, if mark { from +% 1 } else { from }, mark);
+    if !t.found || t.next < end {
+        return lost(t.next);
+    }
+    let mut r = lost(t.next);
+    r.found = true;
+    if t.real {
+        r.orders = 8;
+    }
+    with_clock(r, t)
+}
+
+/// `r` with a time.
+fn with_clock(r: Reading, t: Told) -> Reading
+    ensures result.orders == r.orders && result.found == r.found
+{
+    let mut q = r;
+    q.clock = true;
+    q.nano = t.nano;
+    q.digits = t.digits;
+    q.zoned = t.zoned;
+    q.offset = t.offset;
+    q.next = t.next;
+    q
+}
+
+/// The day of the week in front of a date, and where the date starts.
+#[derive(Copy)]
+struct Prefix {
+    weekday: u8,
+    next: usize,
+}
+
+fn prefix(s: &[u8], from: usize) -> Prefix {
+    let mut end: usize = from;
+    while end < s.len() && is_letter(s[end])
+        decreases s.len() - end
+    {
+        end = end + 1;
+    }
+    if from > end || end > s.len() {
+        return Prefix { weekday: 0, next: from };
+    }
+    let w: u8 = weekday_named(&s[from..end]);
+    if w == 0 {
+        return Prefix { weekday: 0, next: from };
+    }
+    let mark: u8 = at(&s, end);
+    Prefix {
+        weekday: w,
+        next: past_spaces(&s, if mark == 44 || mark == 46 { end + 1 } else { end }),
+    }
+}
+
+/// The orders whose day is this day of the week. 0 allows all.
+fn on_weekday(d: Named, w: u8) -> u8
+    requires d.orders <= 7
+    ensures result <= 7
+{
+    if w == 0 {
+        return d.orders;
+    }
+    let a: u8 = if d.orders & 1 == 1 && weekday(d.year_first) == w { 1 } else { 0 };
+    let b: u8 = if d.orders & 2 == 2 && weekday(d.day_first) == w { 2 } else { 0 };
+    let c: u8 = if d.orders & 4 == 4 && weekday(d.month_first) == w { 4 } else { 0 };
+    a + b + c
+}
+
+fn with_date(d: Named, orders: u8) -> Reading
+    requires orders <= 7
+    ensures result.orders == orders && result.found
+{
+    Reading {
+        found: true,
+        orders: orders,
+        year_first: d.year_first,
+        day_first: d.day_first,
+        month_first: d.month_first,
+        detail: d.detail,
+        short: d.short,
+        clock: false,
+        nano: 0,
+        digits: 0,
+        zoned: false,
+        offset: 0,
+        next: d.next,
+    }
+}
+
+pub fn reading(s: &[u8], century: i32) -> Reading {
+    let all = trim(&s, Span { start: 0, end: s.len() });
+    if all.start == all.end {
+        return lost(all.start);
+    }
+    if starts_clock(&s, all.start) {
+        return clock_alone(&s, all.start, all.end);
+    }
+    let p = prefix(&s, all.start);
+    let d = date_at(&s, p.next, century);
+    if !d.found || d.next > all.end {
+        return lost(d.next);
+    }
+    let r = with_date(d, on_weekday(d, p.weekday));
+    if d.next == all.end {
+        return r;
+    }
+    let mark: u8 = at(&s, d.next);
+    let basic = mark == 84 || mark == 116;
+    if !basic && mark != 32 && mark != 44 {
+        return lost(d.next);
+    }
+    let from: usize = if basic { d.next +% 1 } else { past_comma(&s, d.next) };
+    let t = clock_at(&s, from, basic);
+    if !t.found || t.next < all.end {
+        return lost(t.next);
+    }
+    timed(r, t)
+}
+
+/// `r` with a time, and without any order when no day has the time.
+fn timed(r: Reading, t: Told) -> Reading
+    ensures result.orders == r.orders || result.orders == 0
+    ensures result.found == r.found
+{
+    let mut q = with_clock(r, t);
+    if !t.real {
+        q.orders = 0;
+    }
+    q
+}
+
+/// The position after a comma, if there is one, and spaces.
+fn past_comma(s: &[u8], from: usize) -> usize {
+    past_spaces(&s, if at(&s, from) == 44 { from +% 1 } else { from })
+}
+
+/// The number of the day in an order.
+fn day_in(r: Reading, o: Order) -> i64 {
+    match o {
+        Order::YearFirst => r.year_first,
+        Order::DayFirst => r.day_first,
+        Order::MonthFirst => r.month_first,
+        Order::ClockOnly => 0,
+    }
+}
+
+pub fn moment_in(r: Reading, o: Order, local: bool) -> Option<Moment> {
+    if !r.found || r.orders & bit(o) == 0 {
+        return None;
+    }
+    let shift: i64 = if r.zoned && !local { 0 -% r.offset *% 1000000000 } else { 0 };
+    let start = Moment { day: day_in(r, o), nano: 0 };
+    match later(start, r.nano +% shift) {
+        Some(m) => {
+            if m.day < FIRST_DAY || m.day > LAST_DAY {
+                return None;
+            }
+            Some(m)
+        }
+        None => None,
+    }
+}
+
+pub fn parse(s: &[u8], o: Order) -> Result<Moment, Error> {
+    let r = reading(&s, CENTURY);
+    if !r.found {
+        return Err(Error::Format(r.next));
+    }
+    match moment_in(r, o, false) {
+        Some(m) => Ok(m),
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn parse_iso(s: &[u8]) -> Result<Moment, Error> {
+    parse(&s, Order::YearFirst)
+}

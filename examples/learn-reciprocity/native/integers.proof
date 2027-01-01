@@ -1,0 +1,418 @@
+; Integers are normalized pairs of naturals. Each represents a difference.
+; The type carries the normalization invariant. Arithmetic re-normalizes.
+(def ZiPair Type (Prod Nat Nat))
+(def ZiNorm (-> Nat Nat Prop)
+  (fn a Nat b Nat (Or (E a 0) (E b 0))))
+(def ZiGood (-> ZiPair Prop)
+  (fn x ZiPair (ZiNorm (fst Nat Nat x) (snd Nat Nat x))))
+(def Zi Type (Sub ZiPair ZiGood))
+(def ZiHi (-> Zi Nat) (fn x Zi (fst Nat Nat (val ZiPair ZiGood x))))
+(def ZiLo (-> Zi Nat) (fn x Zi (snd Nat Nat (val ZiPair ZiGood x))))
+(def ZiEq (-> Zi Zi Prop) (Eq Zi))
+(def ZiT (Pi x Zi y Zi z Zi (-> (ZiEq x y) (ZiEq y z) (ZiEq x z))) (trans Zi))
+(def ZiS (Pi x Zi y Zi (-> (ZiEq x y) (ZiEq y x))) (symm Zi))
+(thm ZiExt (Pi x Zi y Zi
+    (-> (E (ZiHi x) (ZiHi y)) (E (ZiLo x) (ZiLo y)) (ZiEq x y)))
+  (fn x Zi y Zi h (E (ZiHi x) (ZiHi y)) k (E (ZiLo x) (ZiLo y))
+    (subExt ZiPair ZiGood x y
+      (SpExt Nat Nat (val ZiPair ZiGood x) (val ZiPair ZiGood y) h k))))
+
+; A simultaneous induction records the common offset lost to truncation.
+(def ZiParts (-> Nat Nat Nat Nat Prop)
+  (fn a Nat b Nat u Nat v Nat
+    (Pi G Prop
+      (-> (Pi t Nat (-> (ZiNorm u v) (E a (add u t)) (E b (add v t)) G)) G))))
+(def ZiPartsOf (-> Nat Nat Prop)
+  (fn a Nat b Nat (ZiParts a b (CbSub a b) (CbSub b a))))
+(thm ZiDecompose (Pi a Nat b Nat (ZiPartsOf a b))
+  (ind (fn a Nat (Pi b Nat (ZiPartsOf a b)))
+    (fn b Nat G Prop
+        use (Pi t Nat (-> (ZiNorm (CbSub 0 b) b) (E 0 (add (CbSub 0 b) t)) (E b (add b t)) G))
+      (use 0 (inl (E (CbSub 0 b) 0) (E b 0) (CbCutZero b))
+        (S (CbSub 0 b) 0 (CbCutZero b)) (R b)))
+    (fn a Nat ih (Pi b Nat (ZiPartsOf a b))
+      (cases (ZiPartsOf (succ a))
+        (fn G Prop use (Pi t Nat (-> (ZiNorm (succ a) (CbSub 0 (succ a))) (E (succ a) (add (succ a) t))
+                               (E 0 (add (CbSub 0 (succ a)) t)) G))
+          (use 0 (inr (E (succ a) 0) (E (CbSub 0 (succ a)) 0) (CbCutZero (succ a)))
+            (R (succ a)) (S (CbSub 0 (succ a)) 0 (CbCutZero (succ a)))))
+        (fn b Nat
+          (let u (CbSub a b)
+          (let v (CbSub b a)
+          (let s (CbSub (succ a) (succ b))
+          (let r (CbSub (succ b) (succ a))
+            (subst Nat u s (fn i Nat (ZiParts (succ a) (succ b) i r)) (S s u (CbCutSucc a b))
+              (subst Nat v r (ZiParts (succ a) (succ b) u) (S r v (CbCutSucc b a))
+                (fn G Prop use (Pi t Nat (-> (ZiNorm u v) (E (succ a) (add u t)) (E (succ b) (add v t)) G))
+                  (ih b G (fn t Nat h (ZiNorm u v) p (E a (add u t)) q (E b (add v t))
+                    (use (succ t) h (C succ a (add u t) p) (C succ b (add v t) q))))))))))))))))
+(thm ZiNormalized (Pi a Nat b Nat (ZiNorm (CbSub a b) (CbSub b a)))
+  (fn a Nat b Nat
+    (ZiDecompose a b (ZiNorm (CbSub a b) (CbSub b a))
+      (fn t Nat h (ZiNorm (CbSub a b) (CbSub b a))
+          x (E a (add (CbSub a b) t)) y (E b (add (CbSub b a) t)) h))))
+(def ZiDiff (-> Nat Nat Zi)
+  (fn a Nat b Nat
+    (pack ZiPair ZiGood (mkPair Nat Nat (CbSub a b) (CbSub b a)) (ZiNormalized a b))))
+(thm ZiCong (Pi a Nat b Nat c Nat d Nat
+    (-> (E a c) (E b d) (ZiEq (ZiDiff a b) (ZiDiff c d))))
+  (fn a Nat b Nat c Nat d Nat h (E a c) k (E b d)
+    (ZiT (ZiDiff a b) (ZiDiff a d) (ZiDiff c d)
+      (cong Nat Zi (ZiDiff a) b d k)
+      (cong Nat Zi (fn n Nat (ZiDiff n d)) a c h))))
+(thm ZiShift (Pi a Nat b Nat t Nat (ZiEq (ZiDiff (add a t) (add b t)) (ZiDiff a b)))
+  (fn a Nat b Nat
+    (ind (fn t Nat (ZiEq (ZiDiff (add a t) (add b t)) (ZiDiff a b))) (refl Zi (ZiDiff a b))
+      (fn t Nat ih (ZiEq (ZiDiff (add a t) (add b t)) (ZiDiff a b))
+        (let u (add a t)
+        (let v (add b t)
+          (ZiT (ZiDiff (succ u) (succ v)) (ZiDiff u v) (ZiDiff a b)
+            (ZiExt (ZiDiff (succ u) (succ v)) (ZiDiff u v) (CbCutSucc u v) (CbCutSucc v u)) ih)))))))
+(thm ZiNormalForm (Pi x Zi (ZiEq (ZiDiff (ZiHi x) (ZiLo x)) x))
+  (fn x Zi
+    (let a (ZiHi x)
+    (let b (ZiLo x)
+      (ZiExt (ZiDiff a b) x
+        ((sat ZiPair ZiGood x) (E (CbSub a b) a)
+          (fn h (E a 0) (subst Nat 0 a (fn i Nat (E (CbSub i b) i)) (S a 0 h) (CbCutZero b)))
+          (fn h (E b 0) (subst Nat 0 b (fn j Nat (E (CbSub a j) a)) (S b 0 h) (R a))))
+        ((sat ZiPair ZiGood x) (E (CbSub b a) b)
+          (fn h (E a 0) (subst Nat 0 a (fn i Nat (E (CbSub b i) b)) (S a 0 h) (R b)))
+          (fn h (E b 0) (subst Nat 0 b (fn j Nat (E (CbSub j a) j)) (S b 0 h) (CbCutZero a)))))))))
+(def ZiPos (-> Nat Zi) (fn a Nat (ZiDiff a 0)))
+(def ZiMinus (-> Nat Zi) (ZiDiff 0))
+(def ZiZero Zi (ZiPos 0))
+(def ZiOne Zi (ZiPos 1))
+(def ZiNeg (-> Zi Zi) (fn x Zi (ZiDiff (ZiLo x) (ZiHi x))))
+(thm ZiCases (Pi x Zi P (-> Zi Prop)
+    (-> (Pi n Nat (P (ZiPos n))) (Pi n Nat (P (ZiMinus n))) (P x)))
+  (fn x Zi P (-> Zi Prop) pos (Pi n Nat (P (ZiPos n))) neg (Pi n Nat (P (ZiMinus n)))
+    (let a (ZiHi x)
+    (let b (ZiLo x)
+      (subst Zi (ZiDiff a b) x P (ZiNormalForm x)
+        ((sat ZiPair ZiGood x) (P (ZiDiff a b))
+          (fn h (E a 0) (subst Nat 0 a (fn i Nat (P (ZiDiff i b))) (S a 0 h) (neg b)))
+          (fn h (E b 0) (subst Nat 0 b (fn j Nat (P (ZiDiff a j))) (S b 0 h) (pos a)))))))))
+
+; Translation by an equal offset in both coordinates leaves addition unchanged.
+(def ZiAdd (-> Zi Zi Zi)
+  (fn x Zi y Zi (ZiDiff (add (ZiHi x) (ZiHi y)) (add (ZiLo x) (ZiLo y)))))
+(thm ZiAddComm (Pi x Zi y Zi (ZiEq (ZiAdd x y) (ZiAdd y x)))
+  (fn x Zi y Zi
+    (ZiCong (add (ZiHi x) (ZiHi y)) (add (ZiLo x) (ZiLo y))
+      (add (ZiHi y) (ZiHi x)) (add (ZiLo y) (ZiLo x))
+      (plusComm (ZiHi x) (ZiHi y)) (plusComm (ZiLo x) (ZiLo y)))))
+(thm ZiAddRestore (Pi a Nat b Nat c Nat d Nat
+    (ZiEq (ZiDiff (add (CbSub a b) c) (add (CbSub b a) d)) (ZiDiff (add a c) (add b d))))
+  (fn a Nat b Nat c Nat d Nat
+    (let u (CbSub a b)
+    (let v (CbSub b a)
+    (let x (add u c)
+    (let y (add v d)
+      (ZiS (ZiDiff (add a c) (add b d)) (ZiDiff x y)
+        (ZiDecompose a b (ZiEq (ZiDiff (add a c) (add b d)) (ZiDiff x y))
+          (fn t Nat h (ZiNorm u v) p (E a (add u t)) q (E b (add v t))
+            (ZiT (ZiDiff (add a c) (add b d)) (ZiDiff (add x t) (add y t)) (ZiDiff x y)
+              (ZiCong (add a c) (add b d) (add x t) (add y t)
+                (T (add a c) (add (add u t) c) (add x t)
+                  (plusZip a c (add u t) c p (R c)) (plusSwap u t c))
+                (T (add b d) (add (add v t) d) (add y t)
+                  (plusZip b d (add v t) d q (R d)) (plusSwap v t d)))
+              (ZiShift x y t)))))))))))
+(thm ZiAddLeft (Pi a Nat b Nat y Zi
+    (ZiEq (ZiAdd (ZiDiff a b) y) (ZiDiff (add a (ZiHi y)) (add b (ZiLo y)))))
+  (fn a Nat b Nat y Zi (ZiAddRestore a b (ZiHi y) (ZiLo y))))
+(thm ZiAddRight (Pi x Zi c Nat d Nat
+    (ZiEq (ZiAdd x (ZiDiff c d)) (ZiDiff (add (ZiHi x) c) (add (ZiLo x) d))))
+  (fn x Zi c Nat d Nat
+    (let a (ZiHi x)
+    (let b (ZiLo x)
+      (ZiT (ZiAdd x (ZiDiff c d)) (ZiAdd (ZiDiff c d) x) (ZiDiff (add a c) (add b d))
+        (ZiAddComm x (ZiDiff c d))
+        (ZiT (ZiAdd (ZiDiff c d) x) (ZiDiff (add c a) (add d b)) (ZiDiff (add a c) (add b d))
+          (ZiAddLeft c d x)
+          (ZiCong (add c a) (add d b) (add a c) (add b d) (plusComm c a) (plusComm d b))))))))
+(thm ZiAddBoth (Pi a Nat b Nat c Nat d Nat
+    (ZiEq (ZiAdd (ZiDiff a b) (ZiDiff c d)) (ZiDiff (add a c) (add b d))))
+  (fn a Nat b Nat c Nat d Nat
+    (let u (CbSub c d)
+    (let v (CbSub d c)
+    (let z (ZiDiff (add a c) (add b d))
+      (ZiT (ZiAdd (ZiDiff a b) (ZiDiff c d)) (ZiDiff (add a u) (add b v)) z
+        (ZiAddLeft a b (ZiDiff c d))
+        (ZiT (ZiDiff (add a u) (add b v)) (ZiDiff (add u a) (add v b)) z
+          (ZiCong (add a u) (add b v) (add u a) (add v b) (plusComm a u) (plusComm b v))
+          (ZiT (ZiDiff (add u a) (add v b)) (ZiDiff (add c a) (add d b)) z
+            (ZiAddRestore c d a b)
+            (ZiCong (add c a) (add d b) (add a c) (add b d) (plusComm c a) (plusComm d b))))))))))
+(thm ZiAddZero (Pi x Zi (ZiEq (ZiAdd x ZiZero) x)) ZiNormalForm)
+(thm ZiAddNeg (Pi x Zi (ZiEq (ZiAdd x (ZiNeg x)) ZiZero))
+  (fn x Zi
+    (let a (ZiHi x)
+    (let b (ZiLo x)
+    (let u (add a b)
+      (ZiT (ZiAdd x (ZiNeg x)) (ZiDiff u (add b a)) ZiZero
+        (ZiAddRight x b a)
+        (ZiT (ZiDiff u (add b a)) (ZiDiff (add 0 u) (add 0 u)) ZiZero
+          (ZiCong u (add b a) (add 0 u) (add 0 u) (S (add 0 u) u (plusLeft u))
+            (T (add b a) u (add 0 u) (plusComm b a) (S (add 0 u) u (plusLeft u))))
+          (ZiShift 0 0 u))))))))
+(thm ZiAddAssoc (Pi x Zi y Zi z Zi (ZiEq (ZiAdd (ZiAdd x y) z) (ZiAdd x (ZiAdd y z))))
+  (fn x Zi y Zi z Zi
+    (let a (ZiHi x) (let b (ZiLo x)
+    (let c (ZiHi y) (let d (ZiLo y)
+    (let e (ZiHi z) (let f (ZiLo z)
+      (ZiT (ZiAdd (ZiAdd x y) z) (ZiDiff (add (add a c) e) (add (add b d) f))
+        (ZiAdd x (ZiAdd y z)) (ZiAddLeft (add a c) (add b d) z)
+        (ZiT (ZiDiff (add (add a c) e) (add (add b d) f))
+          (ZiDiff (add a (add c e)) (add b (add d f))) (ZiAdd x (ZiAdd y z))
+          (ZiCong (add (add a c) e) (add (add b d) f) (add a (add c e)) (add b (add d f))
+            (plusAssoc a c e) (plusAssoc b d f))
+          (ZiS (ZiAdd x (ZiAdd y z)) (ZiDiff (add a (add c e)) (add b (add d f)))
+            (ZiAddRight x (add c e) (add d f)))))))))))))
+; Multiplication restores a removed offset t as the offset t*(c+d).
+(def ZiDot (-> Nat Nat Nat Nat Nat)
+  (fn a Nat b Nat c Nat d Nat (add (mul a c) (mul b d))))
+(def ZiProd (-> Nat Nat Nat Nat Zi)
+  (fn a Nat b Nat c Nat d Nat (ZiDiff (ZiDot a b c d) (ZiDot a b d c))))
+(def ZiMul (-> Zi Zi Zi)
+  (fn x Zi y Zi (ZiProd (ZiHi x) (ZiLo x) (ZiHi y) (ZiLo y))))
+(thm ZiDotComm (Pi a Nat b Nat c Nat d Nat (E (ZiDot a b c d) (ZiDot c d a b)))
+  (fn a Nat b Nat c Nat d Nat
+    (plusZip (mul a c) (mul b d) (mul c a) (mul d b) (timesComm a c) (timesComm b d))))
+(thm ZiProdComm (Pi a Nat b Nat c Nat d Nat
+    (ZiEq (ZiProd a b c d) (ZiProd c d a b)))
+  (fn a Nat b Nat c Nat d Nat
+    (ZiCong (ZiDot a b c d) (ZiDot a b d c) (ZiDot c d a b) (ZiDot c d b a)
+      (ZiDotComm a b c d)
+      (T (ZiDot a b d c) (ZiDot d c a b) (ZiDot c d b a)
+        (ZiDotComm a b d c) (plusComm (mul d a) (mul c b))))))
+(thm ZiMulComm (Pi x Zi y Zi (ZiEq (ZiMul x y) (ZiMul y x)))
+  (fn x Zi y Zi (ZiProdComm (ZiHi x) (ZiLo x) (ZiHi y) (ZiLo y))))
+(thm ZiDotLeft (Pi a Nat b Nat c Nat d Nat e Nat f Nat
+    (E (ZiDot (add a c) (add b d) e f) (add (ZiDot a b e f) (ZiDot c d e f))))
+  (fn a Nat b Nat c Nat d Nat e Nat f Nat
+    (T (ZiDot (add a c) (add b d) e f)
+      (CbSum (mul a e) (mul c e) (mul b f) (mul d f)) (add (ZiDot a b e f) (ZiDot c d e f))
+      (plusZip (mul (add a c) e) (mul (add b d) f)
+        (add (mul a e) (mul c e)) (add (mul b f) (mul d f))
+        (addTimes a c e) (addTimes b d f))
+      (CbInterchange (mul a e) (mul c e) (mul b f) (mul d f)))))
+(thm ZiDotRight (Pi a Nat b Nat c Nat d Nat e Nat f Nat
+    (E (ZiDot a b (add c e) (add d f)) (add (ZiDot a b c d) (ZiDot a b e f))))
+  (fn a Nat b Nat c Nat d Nat e Nat f Nat
+    (T (ZiDot a b (add c e) (add d f))
+      (CbSum (mul a c) (mul a e) (mul b d) (mul b f)) (add (ZiDot a b c d) (ZiDot a b e f))
+      (plusZip (mul a (add c e)) (mul b (add d f))
+        (add (mul a c) (mul a e)) (add (mul b d) (mul b f))
+        (timesAdd a c e) (timesAdd b d f))
+      (CbInterchange (mul a c) (mul a e) (mul b d) (mul b f)))))
+(thm ZiProdShift (Pi a Nat b Nat c Nat d Nat t Nat
+    (ZiEq (ZiProd (add a t) (add b t) c d) (ZiProd a b c d)))
+  (fn a Nat b Nat c Nat d Nat t Nat
+    (let u (ZiDot a b c d)
+    (let v (ZiDot a b d c)
+    (let w (ZiDot t t c d)
+      (ZiT (ZiProd (add a t) (add b t) c d) (ZiDiff (add u w) (add v w)) (ZiProd a b c d)
+        (ZiCong (ZiDot (add a t) (add b t) c d) (ZiDot (add a t) (add b t) d c)
+          (add u w) (add v w) (ZiDotLeft a b t t c d)
+          (T (ZiDot (add a t) (add b t) d c) (add v (ZiDot t t d c)) (add v w)
+            (ZiDotLeft a b t t d c)
+            (C (add v) (ZiDot t t d c) w (plusComm (mul t d) (mul t c)))))
+        (ZiShift u v w)))))))
+(thm ZiMulLeft (Pi a Nat b Nat y Zi
+    (ZiEq (ZiMul (ZiDiff a b) y) (ZiProd a b (ZiHi y) (ZiLo y))))
+  (fn a Nat b Nat y Zi
+    (let u (CbSub a b)
+    (let v (CbSub b a)
+    (let c (ZiHi y)
+    (let d (ZiLo y)
+      (ZiS (ZiProd a b c d) (ZiProd u v c d)
+        (ZiDecompose a b (ZiEq (ZiProd a b c d) (ZiProd u v c d))
+          (fn t Nat h (ZiNorm u v) p (E a (add u t)) q (E b (add v t))
+            (subst Nat (add u t) a (fn i Nat (ZiEq (ZiProd i b c d) (ZiProd u v c d)))
+              (S a (add u t) p)
+              (subst Nat (add v t) b
+                (fn j Nat (ZiEq (ZiProd (add u t) j c d) (ZiProd u v c d)))
+                (S b (add v t) q) (ZiProdShift u v c d t))))))))))))
+(thm ZiMulRight (Pi x Zi c Nat d Nat
+    (ZiEq (ZiMul x (ZiDiff c d)) (ZiProd (ZiHi x) (ZiLo x) c d)))
+  (fn x Zi c Nat d Nat
+    (let a (ZiHi x)
+    (let b (ZiLo x)
+      (ZiT (ZiMul x (ZiDiff c d)) (ZiMul (ZiDiff c d) x) (ZiProd a b c d)
+        (ZiMulComm x (ZiDiff c d))
+        (ZiT (ZiMul (ZiDiff c d) x) (ZiProd c d a b) (ZiProd a b c d)
+          (ZiMulLeft c d x) (ZiProdComm c d a b)))))))
+
+(thm ZiDotFactor (Pi a Nat c Nat d Nat e Nat f Nat
+    (E (ZiDot (mul a c) (mul a d) e f) (mul a (ZiDot c d e f))))
+  (fn a Nat c Nat d Nat e Nat f Nat
+    (T (ZiDot (mul a c) (mul a d) e f) (add (mul a (mul c e)) (mul a (mul d f)))
+      (mul a (ZiDot c d e f))
+      (plusZip (mul (mul a c) e) (mul (mul a d) f) (mul a (mul c e)) (mul a (mul d f))
+        (timesAssoc a c e) (timesAssoc a d f))
+      (S (mul a (ZiDot c d e f)) (add (mul a (mul c e)) (mul a (mul d f)))
+        (timesAdd a (mul c e) (mul d f))))))
+(thm ZiDotAssoc (Pi a Nat b Nat c Nat d Nat e Nat f Nat
+    (E (ZiDot (ZiDot a b c d) (ZiDot a b d c) e f)
+       (ZiDot a b (ZiDot c d e f) (ZiDot c d f e))))
+  (fn a Nat b Nat c Nat d Nat e Nat f Nat
+    (let u (ZiDot (mul a c) (mul a d) e f)
+    (let v (ZiDot (mul b d) (mul b c) e f)
+      (T (ZiDot (ZiDot a b c d) (ZiDot a b d c) e f)
+        (add u v) (ZiDot a b (ZiDot c d e f) (ZiDot c d f e))
+        (ZiDotLeft (mul a c) (mul a d) (mul b d) (mul b c) e f)
+        (plusZip u v (mul a (ZiDot c d e f)) (mul b (ZiDot c d f e))
+          (ZiDotFactor a c d e f)
+          (T v (mul b (ZiDot d c e f)) (mul b (ZiDot c d f e))
+            (ZiDotFactor b d c e f)
+            (C (mul b) (ZiDot d c e f) (ZiDot c d f e) (plusComm (mul d e) (mul c f))))))))))
+(thm ZiMulAssoc (Pi x Zi y Zi z Zi (ZiEq (ZiMul (ZiMul x y) z) (ZiMul x (ZiMul y z))))
+  (fn x Zi y Zi z Zi
+    (let a (ZiHi x) (let b (ZiLo x)
+    (let c (ZiHi y) (let d (ZiLo y)
+    (let e (ZiHi z) (let f (ZiLo z)
+    (let u (ZiDot a b c d) (let v (ZiDot a b d c)
+    (let m (ZiDot c d e f) (let n (ZiDot c d f e)
+      (ZiT (ZiMul (ZiMul x y) z) (ZiProd u v e f) (ZiMul x (ZiMul y z))
+        (ZiMulLeft u v z)
+        (ZiT (ZiProd u v e f) (ZiProd a b m n) (ZiMul x (ZiMul y z))
+          (ZiCong (ZiDot u v e f) (ZiDot u v f e) (ZiDot a b m n) (ZiDot a b n m)
+            (ZiDotAssoc a b c d e f) (ZiDotAssoc a b c d f e))
+          (ZiS (ZiMul x (ZiMul y z)) (ZiProd a b m n) (ZiMulRight x m n))))))))))))))))
+(thm ZiMulDist (Pi x Zi y Zi z Zi
+    (ZiEq (ZiMul x (ZiAdd y z)) (ZiAdd (ZiMul x y) (ZiMul x z))))
+  (fn x Zi y Zi z Zi
+    (let a (ZiHi x) (let b (ZiLo x)
+    (let c (ZiHi y) (let d (ZiLo y)
+    (let e (ZiHi z) (let f (ZiLo z)
+    (let u (ZiDot a b c d) (let v (ZiDot a b d c)
+    (let m (ZiDot a b e f) (let n (ZiDot a b f e)
+    (let s (add c e) (let t (add d f)
+    (let rhs (ZiAdd (ZiMul x y) (ZiMul x z))
+      (ZiT (ZiMul x (ZiAdd y z)) (ZiProd a b s t) rhs (ZiMulRight x s t)
+        (ZiT (ZiProd a b s t) (ZiDiff (add u m) (add v n)) rhs
+          (ZiCong (ZiDot a b s t) (ZiDot a b t s) (add u m) (add v n)
+            (ZiDotRight a b c d e f) (ZiDotRight a b d c f e))
+          (ZiS rhs (ZiDiff (add u m) (add v n)) (ZiAddBoth u v m n)))))))))))))))))))
+(thm ZiMulOne (Pi x Zi (ZiEq (ZiMul x ZiOne) x))
+  (fn x Zi
+    (let a (ZiHi x)
+    (let b (ZiLo x)
+      (ZiT (ZiMul x ZiOne) (ZiProd a b 1 0) x (ZiMulRight x 1 0)
+        (ZiT (ZiProd a b 1 0) (ZiDiff a b) x
+          (ZiCong (ZiDot a b 1 0) (ZiDot a b 0 1) a b (plusLeft a)
+            (T (add 0 (mul b 1)) (mul b 1) b (plusLeft (mul b 1)) (plusLeft b)))
+          (ZiNormalForm x)))))))
+(thm ZiNontrivial (Not (ZiEq ZiOne ZiZero))
+  (fn h (ZiEq ZiOne ZiZero) (zeroNotPos 0
+    (S 1 0 (cong Zi Nat ZiHi ZiOne ZiZero h)))))
+
+; A difference vanishes exactly when the two coordinates agree.
+(thm ZiEqualParts (Pi a Nat b Nat (-> (ZiEq (ZiDiff a b) ZiZero) (E a b)))
+  (fn a Nat b Nat h (ZiEq (ZiDiff a b) ZiZero)
+    (let u (CbSub a b)
+    (let v (CbSub b a)
+    (let p (cong Zi Nat ZiHi (ZiDiff a b) ZiZero h)
+    (let q (cong Zi Nat ZiLo (ZiDiff a b) ZiZero h)
+      (ZiDecompose a b (E a b)
+        (fn t Nat norm (ZiNorm u v) x (E a (add u t)) y (E b (add v t))
+          (T a (add u t) b x
+            (T (add u t) (add v t) b
+              (plusZip u t v t (T u 0 v p (S v 0 q)) (R t)) (S b (add v t) y)))))))))))
+(thm ZiEqZero (Pi y Zi (-> (E (ZiHi y) (ZiLo y)) (ZiEq y ZiZero)))
+  (fn y Zi h (E (ZiHi y) (ZiLo y))
+    (let u (ZiHi y)
+    (let v (ZiLo y)
+      (ZiT y (ZiDiff u v) ZiZero (ZiS (ZiDiff u v) y (ZiNormalForm y))
+        (ZiT (ZiDiff u v) (ZiDiff (add 0 v) (add 0 v)) ZiZero
+          (ZiCong u v (add 0 v) (add 0 v)
+            (T u v (add 0 v) h (S (add 0 v) v (plusLeft v))) (S (add 0 v) v (plusLeft v)))
+          (ZiShift 0 0 v)))))))
+(thm ZiPosDot (Pi a Nat c Nat d Nat (E (ZiDot a 0 c d) (mul a c)))
+  (fn a Nat c Nat d Nat (C (add (mul a c)) (mul 0 d) 0 (timesLeft d))))
+(thm ZiNegDot (Pi a Nat c Nat d Nat (E (ZiDot 0 a c d) (mul a d)))
+  (fn a Nat c Nat d Nat
+    (T (ZiDot 0 a c d) (add 0 (mul a d)) (mul a d)
+      (plusZip (mul 0 c) (mul a d) 0 (mul a d) (timesLeft c) (R (mul a d)))
+      (plusLeft (mul a d)))))
+(def ZiNoDiv (-> Zi Zi Prop)
+  (fn x Zi y Zi (-> (ZiEq (ZiMul x y) ZiZero) (Or (ZiEq x ZiZero) (ZiEq y ZiZero)))))
+(thm ZiNoZeroDivisors (Pi x Zi y Zi (ZiNoDiv x y))
+  (fn x Zi y Zi
+    (let c (ZiHi y)
+    (let d (ZiLo y)
+    (let zero (fn h (ZiEq (ZiMul ZiZero y) ZiZero)
+      (inl (ZiEq ZiZero ZiZero) (ZiEq y ZiZero) (refl Zi ZiZero)))
+      (ZiCases x (fn w Zi (ZiNoDiv w y))
+        (cases (fn a Nat (ZiNoDiv (ZiPos a) y)) zero
+          (fn n Nat
+            (let a (succ n)
+              (fn h (ZiEq (ZiMul (ZiPos a) y) ZiZero)
+                (let u (ZiDot a 0 c d)
+                (let v (ZiDot a 0 d c)
+                (let eq (ZiEqualParts u v
+                  (ZiT (ZiProd a 0 c d) (ZiMul (ZiPos a) y) ZiZero
+                    (ZiS (ZiMul (ZiPos a) y) (ZiProd a 0 c d) (ZiMulLeft a 0 y)) h))
+                  (inr (ZiEq (ZiPos a) ZiZero) (ZiEq y ZiZero)
+                    (ZiEqZero y (CbMulCancel n c d
+                      (T (mul a c) u (mul a d)
+                        (S u (mul a c) (ZiPosDot a c d)) (T u v (mul a d) eq (ZiPosDot a d c)))))))))))))
+        (cases (fn a Nat (ZiNoDiv (ZiMinus a) y)) zero
+          (fn n Nat
+            (let a (succ n)
+              (fn h (ZiEq (ZiMul (ZiMinus a) y) ZiZero)
+                (let u (ZiDot 0 a c d)
+                (let v (ZiDot 0 a d c)
+                (let eq (ZiEqualParts u v
+                  (ZiT (ZiProd 0 a c d) (ZiMul (ZiMinus a) y) ZiZero
+                    (ZiS (ZiMul (ZiMinus a) y) (ZiProd 0 a c d) (ZiMulLeft 0 a y)) h))
+                  (inr (ZiEq (ZiMinus a) ZiZero) (ZiEq y ZiZero)
+                    (ZiEqZero y (CbMulCancel n c d
+                      (T (mul a c) v (mul a d)
+                        (S v (mul a c) (ZiNegDot a d c)) (T v u (mul a d) (S u v eq)
+                          (ZiNegDot a c d)))))))))))))))))))
+
+(thm ZiRing (sqRing Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg)
+  (fn G Prop
+      use (Pi az (Pi x Zi (ZiEq (ZiAdd x ZiZero) x))
+              ac (Pi x Zi y Zi (ZiEq (ZiAdd x y) (ZiAdd y x)))
+              aa (Pi x Zi y Zi z Zi (ZiEq (ZiAdd (ZiAdd x y) z) (ZiAdd x (ZiAdd y z))))
+              an (Pi x Zi (ZiEq (ZiAdd x (ZiNeg x)) ZiZero))
+              mi (Pi x Zi (ZiEq (ZiMul x ZiOne) x))
+              mc (Pi x Zi y Zi (ZiEq (ZiMul x y) (ZiMul y x)))
+              ma (Pi x Zi y Zi z Zi (ZiEq (ZiMul (ZiMul x y) z) (ZiMul x (ZiMul y z))))
+              md (Pi x Zi y Zi z Zi (ZiEq (ZiMul x (ZiAdd y z)) (ZiAdd (ZiMul x y) (ZiMul x z))))
+              nz (Not (ZiEq ZiOne ZiZero))
+              nd (Pi x Zi y Zi (ZiNoDiv x y))
+              G)
+    (use ZiAddZero ZiAddComm ZiAddAssoc ZiAddNeg ZiMulOne ZiMulComm ZiMulAssoc ZiMulDist
+      ZiNontrivial ZiNoZeroDivisors)))
+
+; The additive natural-number cast is injective and generates the carrier
+; under negation.
+(def ZiCast (-> Nat Zi) (sqCast Zi ZiZero ZiOne ZiAdd))
+(thm ZiCastPos (Pi n Nat (ZiEq (ZiCast n) (ZiPos n)))
+  (ind (fn n Nat (ZiEq (ZiCast n) (ZiPos n))) (refl Zi ZiZero)
+    (fn n Nat h (ZiEq (ZiCast n) (ZiPos n))
+      (ZiT (ZiCast (succ n)) (ZiAdd (ZiPos n) ZiOne) (ZiPos (succ n))
+        (cong Zi Zi (fn x Zi (ZiAdd x ZiOne)) (ZiCast n) (ZiPos n) h)
+        (ZiAddBoth n 0 1 0)))))
+(thm ZiFaithful (AtFaithful Zi ZiCast)
+  (fn a Nat b Nat h (ZiEq (ZiCast a) (ZiCast b))
+    (cong Zi Nat ZiHi (ZiPos a) (ZiPos b)
+      (ZiT (ZiPos a) (ZiCast a) (ZiPos b)
+        (ZiS (ZiCast a) (ZiPos a) (ZiCastPos a))
+        (ZiT (ZiCast a) (ZiCast b) (ZiPos b) h (ZiCastPos b))))))
+(thm ZiCastNeg (Pi n Nat (ZiEq (ZiNeg (ZiCast n)) (ZiMinus n)))
+  (fn n Nat
+    (ZiT (ZiNeg (ZiCast n)) (ZiNeg (ZiPos n)) (ZiMinus n)
+      (cong Zi Zi ZiNeg (ZiCast n) (ZiPos n) (ZiCastPos n))
+      (ZiCong (CbSub 0 n) n 0 n (CbCutZero n) (R n)))))
+(thm ZiSigned (SpSigned Zi ZiCast ZiNeg)
+  (fn x Zi P (-> Zi Prop) pos (Pi i Nat (P (ZiCast i))) neg (Pi i Nat (P (ZiNeg (ZiCast i))))
+    (ZiCases x P
+      (fn i Nat (subst Zi (ZiCast i) (ZiPos i) P (ZiCastPos i) (pos i)))
+      (fn i Nat (subst Zi (ZiNeg (ZiCast i)) (ZiMinus i) P (ZiCastNeg i) (neg i))))))
+

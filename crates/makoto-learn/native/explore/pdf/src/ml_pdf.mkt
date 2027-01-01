@@ -1,0 +1,350 @@
+use ml_buffer::Buffer;
+use ml_pdf_canvas::put_number;
+use ml_pdf_file::{File, put_reference, put_text};
+use ml_pdf_page::blank;
+use ml_scene::play;
+use ml_typeface::cast;
+use ml_vec::{copied, extend, filled, push};
+
+pub fn options() -> Options {
+    Options { places: 3, level: Level::Default, open: 2 }
+}
+
+pub fn write(scene: &Scene, options: &Options) -> Result<Drawing, Error> {
+    let mut d = Document::new(&options);
+    let lost = d.add(&scene)?;
+    let bytes = d.finish()?;
+    Ok(Drawing { bytes: bytes, lost: lost })
+}
+
+pub fn write_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Edition, Error> {
+    let mut d = Document::new(&options);
+    let outcome = d.add_in(&scene, &fonts)?;
+    let bytes = d.finish_in(&fonts)?;
+    Ok(Edition { bytes: bytes, outcome: outcome })
+}
+
+/// Deeper entries stand at this depth.
+const DEEPEST: usize = 14;
+
+impl Document {
+    pub fn new(options: &Options) -> Document {
+        Document {
+            writer: blank(options.places, options.level),
+            options: options,
+            title: vec_new(),
+            about: vec_new(),
+            author: vec_new(),
+            entries: vec_new(),
+            names: vec_new(),
+        }
+    }
+
+    pub fn describe(&mut self, title: &[u8], about: &[u8], author: &[u8]) {
+        let a = copied(&title);
+        let b = copied(&about);
+        let c = copied(&author);
+        match a {
+            Ok(v) => {
+                self.title = v;
+            }
+            Err(_) => self.fail(),
+        }
+        match b {
+            Ok(v) => {
+                self.about = v;
+            }
+            Err(_) => self.fail(),
+        }
+        match c {
+            Ok(v) => {
+                self.author = v;
+            }
+            Err(_) => self.fail(),
+        }
+    }
+
+    fn fail(&mut self) {
+        self.writer.file.out.full = true;
+    }
+
+    pub fn add(&mut self, scene: &Scene) -> Result<Vec<Loss>, Error> {
+        let none: Vec<Loaded> = vec_new();
+        let mut outcome = self.add_in(&scene, &none)?;
+        let lost = mem_replace(&mut outcome.lost, vec_new());
+        Ok(lost)
+    }
+
+    pub fn add_in(&mut self, scene: &Scene, fonts: &[Loaded]) -> Result<Outcome, Error> {
+        self.writer.press.turn();
+        cast(&mut self.writer.press.cast, &scene, &fonts)?;
+        play(&scene, &mut self.writer)?;
+        if self.writer.pages.len() == 1 && self.title.len() == 0 {
+            let title = mem_replace(&mut self.writer.title, vec_new());
+            self.title = title;
+            if self.about.len() == 0 {
+                let about = mem_replace(&mut self.writer.about, vec_new());
+                self.about = about;
+            }
+        }
+        let lost = mem_replace(&mut self.writer.lost, vec_new());
+        let named = mem_replace(&mut self.writer.press.named, vec_new());
+        Ok(Outcome { lost: lost, named: named })
+    }
+
+    pub fn count(&self) -> usize {
+        self.writer.pages.len()
+    }
+
+    pub fn entry(&mut self, title: &[u8], depth: usize, y: f64) {
+        let from = self.names.len();
+        let named = extend(&mut self.names, &title);
+        if let Err(_) = named {
+            self.fail();
+        }
+        let n = self.writer.pages.len();
+        let e = Entry {
+            from: from,
+            to: self.names.len(),
+            depth: if depth < DEEPEST { depth } else { DEEPEST },
+            page: if n > 0 { n - 1 } else { 0 },
+            y: y,
+        };
+        let done = push(&mut self.entries, e);
+        if let Err(_) = done {
+            self.fail();
+        }
+    }
+
+    /// Write the outline and return its number, or 0 for a document without one.
+    fn outline(&mut self) -> Result<usize, Error>
+        uses alloc
+    {
+        let n = self.entries.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut nodes = filled(
+            n +% 1,
+            Node { parent: 0, before: 0, after: 0, first: 0, last: 0, below: 0, depth: 0 },
+        )?;
+        connect(&self.entries, &mut nodes);
+        tally(&mut nodes, self.options.open);
+        // The numbers follow each other, so that of entry `i` is `root + i`.
+        let root = self.writer.file.reserve();
+        for i in 0..n {
+            let k = self.writer.file.reserve();
+        }
+        for i in 0..nodes.len() {
+            self.put_node(root, i, &nodes);
+        }
+        Ok(root)
+    }
+
+    fn put_node(&mut self, root: usize, i: usize, nodes: &[Node])
+        uses alloc
+    {
+        if i >= nodes.len() {
+            return;
+        }
+        let x = nodes[i];
+        self.writer.file.begin(root +% i);
+        let mut d = Buffer::new();
+        if i == 0 {
+            d.text("<< /Type /Outlines");
+        } else {
+            d.text("<< /Title ");
+            self.put_target(&mut d, i - 1);
+            put_link(&mut d, " /Parent ", root +% x.parent, true);
+        }
+        put_link(&mut d, " /Prev ", root +% x.before, x.before > 0);
+        put_link(&mut d, " /Next ", root +% x.after, x.after > 0);
+        put_link(&mut d, " /First ", root +% x.first, x.first > 0);
+        put_link(&mut d, " /Last ", root +% x.last, x.last > 0);
+        if x.below > 0 {
+            d.text(" /Count ");
+            if i > 0 && !is_open(x.depth, self.options.open) {
+                d.byte(45);
+            }
+            d.uint(x.below as u64);
+        }
+        d.text(" >>");
+        if d.full {
+            self.fail();
+        }
+        self.writer.file.out.text(&d.data);
+        self.writer.file.end();
+    }
+
+    /// The title of an entry and where it leads.
+    fn put_target(&self, d: &mut Buffer, i: usize)
+        uses alloc
+    {
+        if i >= self.entries.len() {
+            return;
+        }
+        let e = self.entries[i];
+        if e.from <= e.to && e.to <= self.names.len() {
+            put_text(&mut d, &self.names[e.from..e.to]);
+        }
+        d.text(" /Dest [");
+        if e.page < self.writer.pages.len() {
+            put_reference(&mut d, self.writer.pages[e.page]);
+        }
+        if e.y - e.y == 0.0 {
+            d.text(" /XYZ null ");
+            put_number(&mut d, e.y, 3);
+            d.text("null]");
+        } else {
+            d.text(" /Fit]");
+        }
+    }
+
+    /// Write the list of the pages.
+    fn put_tree(&mut self)
+        uses alloc
+    {
+        self.writer.file.begin(self.writer.tree);
+        self.writer.file.out.text("<< /Type /Pages /Kids [");
+        put_kids(&mut self.writer.file.out, &self.writer.pages);
+        self.writer.file.out.text("] /Count ");
+        self.writer.file.out.uint(self.writer.pages.len() as u64);
+        self.writer.file.out.text(" >>");
+        self.writer.file.end();
+    }
+
+    /// Write the title and the like, and return the number of the object.
+    fn put_info(&mut self) -> usize
+        uses alloc
+    {
+        let n = self.writer.file.reserve();
+        self.writer.file.begin(n);
+        self.writer.file.out.text("<< /Producer (Makoto Learn)");
+        if self.title.len() > 0 {
+            self.writer.file.out.text(" /Title ");
+            put_text(&mut self.writer.file.out, &self.title);
+        }
+        if self.about.len() > 0 {
+            self.writer.file.out.text(" /Subject ");
+            put_text(&mut self.writer.file.out, &self.about);
+        }
+        if self.author.len() > 0 {
+            self.writer.file.out.text(" /Author ");
+            put_text(&mut self.writer.file.out, &self.author);
+        }
+        self.writer.file.out.text(" >>");
+        self.writer.file.end();
+        n
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
+        if self.writer.press.is_used() {
+            return Err(Error::Domain);
+        }
+        let none: Vec<Loaded> = vec_new();
+        self.finish_in(&none)
+    }
+
+    pub fn finish_in(self, fonts: &[Loaded]) -> Result<Vec<u8>, Error> {
+        let mut d = self;
+        if d.writer.pages.len() == 0 {
+            return Err(Error::Shape);
+        }
+        d.writer.press.put_fonts(&mut d.writer.file, &fonts, d.options.level)?;
+        let outline = d.outline()?;
+        d.put_tree();
+        let info = d.put_info();
+        d.writer.file.begin(1);
+        d.writer.file.out.text("<< /Type /Catalog /Pages ");
+        put_reference(&mut d.writer.file.out, d.writer.tree);
+        if outline > 0 {
+            d.writer.file.out.text(" /Outlines ");
+            put_reference(&mut d.writer.file.out, outline);
+            d.writer.file.out.text(" /PageMode /UseOutlines");
+        }
+        if d.title.len() > 0 {
+            d.writer.file.out.text(" /ViewerPreferences << /DisplayDocTitle true >>");
+        }
+        d.writer.file.out.text(" >>");
+        d.writer.file.end();
+        let empty = File { out: Buffer::new(), at: vec_new() };
+        let file = mem_replace(&mut d.writer.file, empty);
+        file.finish(1, info)
+    }
+}
+
+fn put_kids(b: &mut Buffer, pages: &[usize])
+    uses alloc
+{
+    for i in 0..pages.len() {
+        if i > 0 {
+            b.byte(32);
+        }
+        put_reference(&mut b, pages[i]);
+    }
+}
+
+/// Whether what lies below an entry is unfolded when `open` levels are.
+fn is_open(depth: usize, open: usize) -> bool {
+    depth +% 1 < open
+}
+
+/// ` /Name n 0 R` if `some`.
+fn put_link(d: &mut Buffer, name: &[u8], n: usize, some: bool)
+    uses alloc
+{
+    if some {
+        d.text(&name);
+        put_reference(&mut d, n);
+    }
+}
+
+/// Make a tree of entries that are listed with their depths. `nodes[i + 1]` is entry `i`.
+fn connect(entries: &[Entry], nodes: &mut [Node]) {
+    // The last node of each depth, where the outline itself has depth 0.
+    let mut path: [usize; 16] = [0; 16];
+    let mut most: usize = 0;
+    for i in 0..entries.len()
+        invariant most <= 14
+    {
+        let want = entries[i].depth;
+        let depth: usize = if want < most { want } else { most };
+        let parent = path[depth];
+        join(&mut nodes, i + 1, parent, depth);
+        path[depth + 1] = i + 1;
+        most = if depth < 14 { depth + 1 } else { 14 };
+    }
+}
+
+/// Append node `i` to the children of `parent`.
+fn join(nodes: &mut [Node], i: usize, parent: usize, depth: usize)
+    ensures nodes.len() == old(nodes).len()
+{
+    if i >= nodes.len() || parent >= nodes.len() {
+        return;
+    }
+    let before = nodes[parent].last;
+    nodes[i].parent = parent;
+    nodes[i].before = before;
+    nodes[i].depth = depth;
+    nodes[parent].last = i;
+    if before == 0 {
+        nodes[parent].first = i;
+    } else if before < nodes.len() {
+        nodes[before].after = i;
+    }
+}
+
+/// Count what each node shows below it, from the last to the first.
+fn tally(nodes: &mut [Node], open: usize) {
+    for k in 0..nodes.len() {
+        let i = nodes.len() - 1 - k;
+        if i > 0 {
+            let x = nodes[i];
+            let seen: usize = 1 +% (if is_open(x.depth, open) { x.below } else { 0 });
+            if x.parent < nodes.len() {
+                nodes[x.parent].below = nodes[x.parent].below +% seen;
+            }
+        }
+    }
+}

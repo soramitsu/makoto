@@ -1,0 +1,75 @@
+/// Clip a wide sum to a byte.
+fn clipped(x: i64) -> i32 {
+    if x < 0 { 0 } else if x > 255 { 255 } else { x as% i32 }
+}
+
+// A node has at most 16 fields below 2^32 in magnitude, two children with four bytes each, and
+// a bias of 255. With weights up to 2 every sum stays far inside an `i64`.
+fn weighted(weights: Fields, row: &[i64]) -> i64 {
+    let mut sum: i64 = 0;
+    for j in 0..row.len() {
+        if j < 16 {
+            sum = sum +% (weights[j] as i64) *% row[j];
+        }
+    }
+    sum
+}
+
+fn applied(link: Link, state: Vector) -> Vector {
+    let mut out: Vector = [0, 0, 0, 0];
+    for i in 0..4usize {
+        let row: Vector = link[i];
+        out[i] = learn_hidden_readout::dot(row, state);
+    }
+    out
+}
+
+fn plus(a: Vector, b: Vector) -> Vector {
+    [a[0] +% b[0], a[1] +% b[1], a[2] +% b[2], a[3] +% b[3]]
+}
+
+/// The sum of the messages of all children, which is at most 4 * 2 * 255 per child.
+fn incoming(states: &[Vector], children: &[Option<usize>], links: &[Link]) -> Vector {
+    let mut sum: Vector = [0, 0, 0, 0];
+    for l in 0..children.len() {
+        match children[l] {
+            Some(j) => {
+                if l < links.len() && j < states.len() {
+                    sum = plus(sum, applied(links[l], states[j]));
+                }
+            }
+            None => {}
+        }
+    }
+    sum
+}
+
+/// The state of a node from the messages of its children.
+fn settled(node: &Node, width: usize, payload: &[Fields], sum: Vector, bias: Vector) -> Vector {
+    let mut out: Vector = [0, 0, 0, 0];
+    for i in 0..4usize {
+        if i < width && i < payload.len() {
+            let x: i64 = weighted(payload[i], &node.payload);
+            out[i] = clipped(x +% (bias[i] as i64) +% (sum[i] as i64));
+        }
+    }
+    out
+}
+
+pub fn propagate(
+    states: &mut [Vector],
+    nodes: &[Node],
+    width: usize,
+    payload: &[Fields],
+    links: &[Link],
+    bias: Vector,
+) {
+    for i in 0..states.len()
+        invariant nodes.len() == 0 ==> states@ == old(states)@
+    {
+        if i < nodes.len() {
+            let sum = incoming(&states, &nodes[i].children, &links);
+            states[i] = settled(&nodes[i], width, &payload, sum, bias);
+        }
+    }
+}

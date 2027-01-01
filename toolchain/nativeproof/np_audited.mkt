@@ -1,0 +1,102 @@
+// The audited arithmetic checker. It is a Core program with a fixed digest,
+// run by the reference interpreter of toolchain/interp.
+//
+// The source is crates/kamotsu/src/native_proof/kernel.mkt. The digest is
+// the one in kernel.rs, from the maintainer review of that Core that
+// docs/native-proof-soundness.md describes. Only a new review changes it.
+// A program with any other digest is refused before anything of it runs.
+use core_ids::FUNC_NAME;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use image::Image;
+use image::get;
+use image::is_text;
+use image::item;
+use image::len;
+use int_heap::Heap;
+use int_heap::V;
+use int_heap::number;
+use int_state::Exec;
+
+const AUDITED: [u8;64] = b"db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001";
+
+pub const REJECTED: u64 = 0;
+pub const ACCEPTED: u64 = 1;
+// The checker reached no verdict, so the obligation stays open.
+pub const INCONCLUSIVE: u64 = 2;
+
+pub struct Kernel {
+    pub p: Image,
+    pub x: Exec,
+    contradiction: u64,
+}
+
+// The canonical text, without the newline that ends a file.
+fn text_end(core: &[u8]) -> usize {
+    let n = core.len();
+    if n > 0 && core[n-1] == 10 { n-1 } else { n }
+}
+
+// Whether a Core program is the audited one.
+pub fn is_audited(core: &[u8]) -> bool uses alloc {
+    let digest = image::core_digest(&core[0..text_end(&core)]);
+    match digest {
+        Some(d) => std::bytes::equal(&d,&AUDITED),
+        None => false,
+    }
+}
+
+fn position(p: &Image) -> Option<u64> {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let name = get(&p,item(&p,fns,i),FUNC_NAME);
+        if is_text(&p,get(&p,name,QNAME_MODULE),b"main") && is_text(&p,get(&p,name,QNAME_NAME),b"contradiction") { return Some(i as u64); }
+    }
+    None
+}
+
+// The checker from its canonical Core JSON. None for any other program.
+// The interpreter keeps its usual limits and checks no contract.
+pub fn kernel(core: &[u8]) -> Option<Kernel> uses alloc {
+    if !is_audited(&core) { return None; }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&core[0..text_end(&core)])?;
+    let f = position(&p)?;
+    let mut x = int_state::exec(&p);
+    x.check = false;
+    let k = Kernel { p: p, x: x, contradiction: f };
+    Some(k)
+}
+
+fn words(h: &mut Heap, list: &[u64]) -> V uses alloc {
+    let at = int_heap::block(&mut h,2*list.len(),list.len() as u64);
+    for i in 0usize..list.len() { int_heap::set(&mut h,at,i,number(INTTY_U64,list[i])); }
+    V { t: int_heap::ARRAY, d: at }
+}
+
+// Run contradiction(cells, weights, columns). Anything but a returned
+// Boolean is no verdict.
+pub fn contradiction(k: &mut Kernel, cells: &[u64], weights: &[u64], columns: usize) -> u64 uses alloc,io {
+    int_state::reset(&mut k.x);
+    let a = words(&mut k.x.h,&cells);
+    let b = words(&mut k.x.h,&weights);
+    let c = number(INTTY_USIZE,columns as u64);
+    let args = [a.t,a.d,b.t,b.d,c.t,c.d];
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let f = k.contradiction;
+    let frame = int_run::prepare(&mut k.x,&k.p,f,&args,&none,&mut message);
+    let mut verdict = INCONCLUSIVE;
+    if frame != 0 {
+        let returned = int_run::call(&mut k.x,&k.p,frame,false);
+        let v = k.x.returned;
+        if returned && int_heap::kind(v) == int_heap::BOOL { verdict = if v.d == 1 { ACCEPTED } else { REJECTED }; }
+    }
+    int_heap::release(&mut k.x.h,a);
+    int_heap::release(&mut k.x.h,b);
+    verdict
+}

@@ -7,13 +7,13 @@ rebuild_module() (
     local name=$1 source_hash=$2 object_hash=$3 cnf=$4 lrat=$5
     local root=$6 rel scratch source object setup
     : "${work:?}" "${stage:?}" "${native:?}" "${formal:?}" "${suite:?}"
-    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
+    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || return 1
     rel=${name//.//}
     scratch=$work/rebuild/$name
     mkdir -p "$scratch"
     source=$root/$rel.lean
     object=$scratch/${rel##*/}.olean
-    "$suite" check-hash "$source" "$source_hash" >/dev/null
+    confirm "$suite" check-hash "$source" "$source_hash"
     set --
     setup=$formal/.lake/build/ir/$rel.setup.json
     if [[ $name = MakotoPkg.Defs ]]; then
@@ -30,10 +30,10 @@ rebuild_module() (
         tail -c 3000 "$scratch/compile.log" >&2
         exit 1
     }
-    "$suite" check-hash "$object" "$object_hash" >/dev/null
+    confirm "$suite" check-hash "$object" "$object_hash"
     if [[ $cnf != - ]]; then
-        "$suite" check-hash "$scratch/problem.cnf" "$cnf" >/dev/null
-        "$suite" check-hash "$scratch/refutation.lrat" "$lrat" >/dev/null
+        confirm "$suite" check-hash "$scratch/problem.cnf" "$cnf"
+        confirm "$suite" check-hash "$scratch/refutation.lrat" "$lrat"
         # Keep fallback compiler outputs private to each concurrent job.
         work=$scratch literal_rup "$scratch"
     fi

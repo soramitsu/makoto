@@ -1,0 +1,212 @@
+use ml_buffer::Buffer;
+
+/// The integer types whose operators have a meaning here. `Usize` has 64 bits.
+#[derive(Copy)]
+pub enum IntTy {
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    I8,
+    I16,
+    I32,
+    I64,
+}
+
+/// A prefix operator. `Not` is `!` on a `bool`, and `BitNot` is `!` on an integer.
+#[derive(Copy)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+/// An infix operator.
+#[derive(Copy)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    Div,
+    Rem,
+    Shl,
+    ShlWrap,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Why an operator has no value for its operands.
+#[derive(Copy)]
+pub enum Fault {
+    Overflow,
+    DivZero,
+    Shift,
+}
+
+/// Every integer type, in the order of the compiler's `IntTy::ALL`.
+pub const TYPES: [IntTy; 9] = [
+    IntTy::U8,
+    IntTy::U16,
+    IntTy::U32,
+    IntTy::U64,
+    IntTy::Usize,
+    IntTy::I8,
+    IntTy::I16,
+    IntTy::I32,
+    IntTy::I64,
+];
+
+/// Every prefix operator, in the order of the compiler's `UnOp::ALL`. A search tries them in
+/// this order.
+pub const UNARY: [UnOp; 3] = [UnOp::Neg, UnOp::Not, UnOp::BitNot];
+
+/// Every infix operator, in the order of the compiler's `BinOp::ALL`. A search tries them in
+/// this order.
+pub const BINARY: [BinOp; 20] = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::AddWrap,
+    BinOp::SubWrap,
+    BinOp::MulWrap,
+    BinOp::Div,
+    BinOp::Rem,
+    BinOp::Shl,
+    BinOp::ShlWrap,
+    BinOp::Shr,
+    BinOp::BitAnd,
+    BinOp::BitOr,
+    BinOp::BitXor,
+    BinOp::Eq,
+    BinOp::Ne,
+    BinOp::Lt,
+    BinOp::Le,
+    BinOp::Gt,
+    BinOp::Ge,
+];
+
+/// The number of bits of a type.
+pub fn bits(t: IntTy) -> u32
+    ensures 8 <= result && result <= 64;
+
+example bits(IntTy::I16) == 16;
+example bits(IntTy::I16) != 0;
+
+pub fn signed(t: IntTy) -> bool
+    ensures t == IntTy::U8 ==> !result;
+
+example signed(IntTy::U8) == false;
+example signed(IntTy::U8) != true;
+
+/// The least value of a type.
+pub fn least(t: IntTy) -> i128
+    ensures -9223372036854775808 <= result && result <= 0;
+
+example least(IntTy::I8) == -128;
+example least(IntTy::I8) != 1;
+
+/// The largest value of a type.
+pub fn most(t: IntTy) -> i128
+    ensures 127 <= result && result <= 18446744073709551615;
+
+example most(IntTy::I8) == 127;
+example most(IntTy::I8) != 0;
+
+/// The unsigned type with `width` bits, or `None`. 64 bits are a `u64` and never a `usize`.
+pub fn integer(width: u32) -> Option<IntTy>
+    ensures match result {
+        Some(_) => width == 8 || width == 16 || width == 32 || width == 64,
+        None => true,
+    };
+
+example integer(16) == Some(IntTy::U16);
+example integer(12) != Some(IntTy::U16);
+
+pub fn is_shift(op: BinOp) -> bool
+    ensures op == BinOp::Shl ==> result;
+
+example is_shift(BinOp::Shl) == true;
+example is_shift(BinOp::Shl) != false;
+
+pub fn is_comparison(op: BinOp) -> bool
+    ensures op == BinOp::Eq ==> result;
+
+example is_comparison(BinOp::Eq) == true;
+example is_comparison(BinOp::Eq) != false;
+
+/// Append the operator as the language writes it.
+pub fn prefix(op: UnOp, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example prefix(UnOp::Neg, Buffer { data: [], full: false } => Buffer { data: [45], full: false });
+example prefix(
+    UnOp::Neg,
+    Buffer { data: [1], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append the operator as the language writes it.
+pub fn infix(op: BinOp, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example infix(BinOp::Sub, Buffer { data: [], full: false } => Buffer { data: [45], full: false });
+example infix(
+    BinOp::Sub,
+    Buffer { data: [1], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// `a op b` at an unsigned type of `width` bits, for operands that the type holds. The count of
+/// a shift is a value of its own type and may be any word. A comparison gives 0 or 1.
+///
+/// This is the evaluation of the language definition, section 6.1 of its first chapter: the
+/// plain operators fault when the exact result does not fit, those with `%` wrap, and a shift
+/// faults for a count of `width` or more.
+pub fn word(op: BinOp, width: u32, a: u64, b: u64) -> Result<u64, Fault>
+    ensures match result {
+        Ok(v) => width <= 8 ==> v <= 255,
+        Err(_) => true,
+    };
+
+example word(BinOp::AddWrap, 8, 200, 100) == Ok(44);
+example word(BinOp::Add, 8, 200, 100) != Ok(300);
+
+/// `a op b` at any type. The operands must be values of the type, except for the count of a
+/// shift. Other operands give `Overflow`.
+pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    };
+
+example arith(BinOp::Div, IntTy::I8, -7, 2) == Ok(-3);
+example arith(BinOp::Mul, IntTy::U64, 18446744073709551615, 2) != Ok(36893488147419103230);
+
+/// The complement of the bits of `a` at a type.
+pub fn bitnot(t: IntTy, a: i128) -> i128
+    ensures -9223372036854775808 <= result && result <= 18446744073709551615;
+
+example bitnot(IntTy::U8, 1) == 254;
+example bitnot(IntTy::U8, 1) != -9223372036854775809;
+
+/// `a as to`, or `a as% to` when `wrapping`.
+pub fn cast(a: i128, to: IntTy, wrapping: bool) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    };
+
+example cast(300, IntTy::U8, true) == Ok(44);
+example cast(18446744073709551616, IntTy::U64, false) != Ok(18446744073709551616);

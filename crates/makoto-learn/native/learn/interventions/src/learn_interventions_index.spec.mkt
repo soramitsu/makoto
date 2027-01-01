@@ -1,0 +1,66 @@
+use learn_failure::Failure;
+use ml_set::Slot;
+
+/// Numbers sequences of words in the order of their first insertion. The learners use it where
+/// the Rust crate has a `BTreeMap` or a `HashSet` with vectors as keys: only membership matters
+/// there, never the order of iteration. A search compares whole sequences, so two that share a
+/// hash are never confused.
+pub struct Index {
+    /// Every sequence, one after the other.
+    pub words: Vec<u64>,
+    /// Where sequence `i` ends in `words`. It begins where the one before it ends.
+    pub ends: Vec<usize>,
+    /// The hash table, with 0 for an unused slot and `i + 1` for sequence `i`.
+    pub slots: Vec<usize>,
+}
+
+impl Index {
+    /// An index of nothing.
+    pub fn new() -> Index
+        ensures result.words.len() == 0 && result.ends.len() == 0 && result.slots.len() == 0;
+
+    /// The number of a sequence, or `None` when it was never inserted.
+    pub fn find(&self, key: &[u64]) -> Option<usize>
+        ensures match result {
+            Some(i) => i < self.ends.len(),
+            None => true,
+        };
+
+    /// The number of a sequence, which is new when the answer is `Added`.
+    pub fn insert(&mut self, key: &[u64]) -> Result<Slot, Failure>
+        uses alloc
+        ensures match result {
+            Ok(slot) => match slot {
+                Slot::Found(i) => i < self.ends.len(),
+                Slot::Added(i) => i + 1 == self.ends.len(),
+            },
+            Err(_) => true,
+        };
+
+    /// Word `k` of sequence `i`, or 0 when there is none.
+    pub fn word(&self, i: usize, k: usize) -> u64
+        ensures i >= self.ends.len() ==> result == 0;
+}
+
+example Index::new() == Index { words: [], ends: [], slots: [] };
+example Index::new() != Index { words: [1], ends: [], slots: [] };
+example Index::find(Index { words: [5, 6], ends: [2], slots: [1] }, [5, 6]) == Some(0);
+example Index::find(Index { words: [5, 6], ends: [2], slots: [1] }, [5, 6]) != Some(1);
+example Index::word(Index { words: [5, 6, 7], ends: [2, 3], slots: [1, 2] }, 1, 0) == 7;
+example Index::word(Index { words: [5, 6, 7], ends: [2, 3], slots: [1, 2] }, 2, 0) != 7;
+example Index::insert(
+    Index { words: [5], ends: [1], slots: [1, 0, 0, 0] } => Index {
+        words: [5],
+        ends: [1],
+        slots: [1, 0, 0, 0],
+    },
+    [5],
+) == Ok(Slot::Found(0));
+example Index::insert(
+    Index { words: [5], ends: [1], slots: [1, 0, 0, 0] } => Index {
+        words: [5],
+        ends: [1],
+        slots: [1, 0, 0, 0],
+    },
+    [5],
+) != Ok(Slot::Found(1));

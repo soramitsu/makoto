@@ -49,10 +49,7 @@ fn supports_big(root: &Path) -> bool {
 pub(super) fn intercept(ctx: &Ctx, args: &[String], strict: bool) -> Option<Result<(), i32>> {
     let request = Request::parse(args).ok()?;
     let chosen = match &request.source {
-        Source::Examples(path) => match Table::read(path) {
-            Ok(table) => !strict || table.needs_exact(),
-            Err(_) => false,
-        },
+        Source::Examples(path) => !strict,
         Source::Teacher(name) => {
             // A 0.1 package has only machine integers. Check that cheaply.
             if !supports_big(&ctx.root) {
@@ -446,7 +443,7 @@ fn run(ctx: &Ctx, request: &Request) -> Result<(), i32> {
         Source::Teacher(_) => None,
     };
     let scratch = if table.is_some() && super::standalone(ctx, name, request.implicit_target)? {
-        Some(generate::library(&name.module, true).map_err(|e| fail(e.to_string()))?)
+        Some(generate::library(&name.module).map_err(|e| fail(e.to_string()))?)
     } else {
         None
     };

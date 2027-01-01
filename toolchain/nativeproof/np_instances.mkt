@@ -1,0 +1,185 @@
+// Instances of integer universals at the reads that a claim observes. The
+// matching selects a value only, so each instance keeps its range guards.
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_goal::outer_table;
+use np_instantiate::instance;
+use np_instantiate::one;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_num::int_value;
+use np_num::is_int;
+use np_term::F_GET;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use np_term::slot;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::push;
+
+// Collect up to 48 different reads. Answer the work that is left.
+fn reads(a: u64, out: &mut Vec<u64>, fuel: usize, t: &Terms) -> usize uses alloc {
+    if fuel == 0 || out.len() >= 48 { return fuel; }
+    let mut rest = fuel-1;
+    if applies(&t,a,2) == F_GET && !contains(&out,a) { push(&mut out,a); }
+    let k = kind(&t,a);
+    if k != INFIX && k != UPDATE && k != NEG && k != NOT && k != BNOT && k != PROJ && k != APP && k != LIST && k != STRUCT && choice(k) == NO_SLOT { return rest; }
+    let n = count(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,n,i) != NO_SLOT { rest = reads(arg(&t,a,slot(k,n,i)),&mut out,rest,&t); i += 1; }
+    rest
+}
+
+fn integer(a: u64, outer: &Table, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return np_context::DEAD; }
+    let k = kind(&t,a);
+    if k == INT { return budget-1; }
+    if k == VAR { return if get(&outer,arg(&t,a,0)) != 0 { budget-1 } else { np_context::DEAD }; }
+    if k == NEG { return integer(arg(&t,a,0),&outer,budget-1,&t); }
+    if k != INFIX || arg(&t,a,0) > MOD { return np_context::DEAD; }
+    let rest = integer(left(&t,a),&outer,budget-1,&t);
+    if rest == np_context::DEAD { return rest; }
+    integer(right(&t,a),&outer,rest,&t)
+}
+
+// The value of the variable b at which an index pattern gives the actual
+// index, or zero.
+fn index(b: u64, pattern: u64, actual: u64, integers: &Table, t: &mut Terms) -> u64 uses alloc {
+    if integer(actual,&integers,32,&t) == np_context::DEAD { return 0; }
+    if is_var(&t,pattern,b) { return actual; }
+    if !is_op(&t,pattern,ADD) && !is_op(&t,pattern,SUB) { return 0; }
+    let op = arg(&t,pattern,0);
+    let x = left(&t,pattern);
+    let y = right(&t,pattern);
+    if is_op(&t,actual,op) {
+        if x == left(&t,actual) && is_var(&t,y,b) { return right(&t,actual); }
+        if y == right(&t,actual) && is_var(&t,x,b) { return left(&t,actual); }
+    }
+    if is_var(&t,x,b) && integer(y,&integers,16,&t) != np_context::DEAD { return infix(if op == ADD { SUB } else { ADD },actual,y,&mut t); }
+    if !is_var(&t,y,b) || integer(x,&integers,16,&t) == np_context::DEAD { return 0; }
+    if op == ADD { infix(SUB,actual,x,&mut t) } else { infix(SUB,x,actual,&mut t) }
+}
+
+// The premise 0 <= i -> i < end -> lo <= s[i] and s[i] <= hi. The list is
+// zero for another shape.
+#[derive(Copy)]
+pub struct Cell { pub list: u64, pub end: u64, pub lo: i128, pub hi: i128 }
+pub fn cell_interval(b: u64, body: u64, t: &Terms) -> Cell {
+    let none = Cell { list: 0, end: 0, lo: 0, hi: 0 };
+    if !is_op(&t,body,IMP) { return none; }
+    let start = left(&t,body);
+    let tail = right(&t,body);
+    if !is_op(&t,tail,IMP) || !is_op(&t,start,LE) { return none; }
+    if !is_int(&t,left(&t,start),0) || !is_var(&t,right(&t,start),b) { return none; }
+    let stop = left(&t,tail);
+    let both = right(&t,tail);
+    if !is_op(&t,stop,LT) || !is_op(&t,both,AND) { return none; }
+    let low = left(&t,both);
+    let high = right(&t,both);
+    if !is_var(&t,left(&t,stop),b) || !is_op(&t,low,LE) || !is_op(&t,high,LE) { return none; }
+    let r = right(&t,low);
+    if kind(&t,left(&t,low)) != INT || kind(&t,right(&t,high)) != INT || left(&t,high) != r { return none; }
+    if applies(&t,r,2) != F_GET { return none; }
+    if !is_var(&t,arg(&t,r,2),b) { return none; }
+    let lo = int_value(&t,left(&t,low));
+    let hi = int_value(&t,right(&t,high));
+    if !lo.good || !hi.good { return none; }
+    Cell { list: arg(&t,r,1), end: right(&t,stop), lo: lo.v, hi: hi.v }
+}
+
+// An element outside its list is zero. So a closed interval with zero holds
+// at every index if it holds inside the list.
+fn cells(b: u64, body: u64, g: &Goal, t: &mut Terms) -> Cell uses alloc {
+    let none = Cell { list: 0, end: 0, lo: 0, hi: 0 };
+    let c = cell_interval(b,body,&t);
+    if c.list == 0 || c.lo > 0 || c.hi < 0 { return none; }
+    let size = ob_term::seq_len(c.list,&mut t);
+    if c.end == size { return c; }
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        let x = left(&t,h);
+        let y = right(&t,h);
+        if (x == size && y == c.end) || (y == size && x == c.end) { return c; }
+    }
+    none
+}
+
+pub fn extend(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut targets: Vec<u64> = vec_new();
+    let mut fuel = reads(g.claim,&mut targets,8192,&t);
+    if targets.len() == 0 { return true; }
+    let outer = outer_table(&g);
+    let integers = outer_of(&g,&t,INT_C);
+    let mut added: Vec<u64> = vec_new();
+    for j in 0usize..g.hyps.len() {
+        let h = g.hyps[j];
+        if kind(&t,h) != FORALL { continue; }
+        if kind(&t,arg(&t,h,1)) != INT_C { continue; }
+        let b = arg(&t,h,0);
+        let body = arg(&t,h,2);
+        if get(&outer,b) != 0 { return fail(&mut g,b"universal index is already bound",&mut t); }
+        let mut pattern: Vec<u64> = vec_new();
+        fuel = reads(body,&mut pattern,fuel,&t);
+        let whole = cells(b,body,&g,&mut t);
+        for i in 0usize..targets.len() {
+            let r = targets[i];
+            let s = arg(&t,r,1);
+            let at = arg(&t,r,2);
+            if whole.list != 0 && whole.list == s {
+                let p = np_words::within(r,whole.lo,whole.hi,&mut t);
+                if !contains(&added,p) { push(&mut added,p); }
+                if added.len() >= 24 { break; }
+                continue;
+            }
+            for k in 0usize..pattern.len() {
+                if arg(&t,pattern[k],1) != s { continue; }
+                let shape = arg(&t,pattern[k],2);
+                let v = index(b,shape,at,&integers,&mut t);
+                if v == 0 { continue; }
+                if fuel < 256 || added.len() >= 24 { break; }
+                let mut w = np_instantiate::work_of(fuel);
+                let a = instance(body,one(b,v),&outer,0,&mut w,&mut t);
+                fuel = np_instantiate::work_left(&w);
+                if np_instantiate::stopped(&w) { return np_instantiate::refuse(&mut g,&w,&mut t); }
+                if a != 0 && !contains(&added,a) { push(&mut added,a); }
+            }
+            if added.len() >= 24 { break; }
+        }
+        if fuel < 256 || added.len() >= 24 { break; }
+    }
+    append(&mut g.hyps,&added);
+    true
+}

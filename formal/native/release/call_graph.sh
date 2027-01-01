@@ -95,19 +95,23 @@ if [ -n "$action" ]; then
     exit 0
 fi
 
+# Keep the program that makes and replays the evidence tied to the sources
+# that the inventory lists. A program from elsewhere has no such list.
+unset MAKOTO_LINKED_PROOFS
+prover=$(sh "$here/../saniwa/linked_proofs/build.sh")
+sh "$here/../saniwa/linked_proofs/build.sh" --sources >"$tmp/prover.sources"
+test -s "$tmp/prover.sources"
 # The checker hashes the actual list again after every external invocation
-# has finished, including the Rust process's independent --emit call.
+# has finished, including the independent --emit call.
 inventory() (
     cd "$root"
     {
         printf '%s\0' formal/native/release/call_graph.sh formal/native/release/call_graph*.lean.inc \
             formal/native/release/call_rank/Kamotsu.toml formal/native/Flow.lean formal/native/flow.sh \
-            formal/native/linked_flow/Kamotsu.toml formal/native/image/Kamotsu.toml \
-            crates/saniwa/examples/norito_call_graph.rs Cargo.lock crates/saniwa/Cargo.toml \
-            formal/saniwa/*.lean formal/saniwa/lean-toolchain formal/saniwa/lake-manifest.json formal/saniwa/lakefile.toml
+            formal/native/linked_flow/Kamotsu.toml formal/native/image/Kamotsu.toml
         find formal/native/release/call_rank/src formal/native/image/src formal/native/linked_flow/src -name '*.mkt' -print0
-        find crates/saniwa/src -name '*.rs' -print0
-        find formal/saniwa/Saniwa -name '*.lean' -print0
+        # This includes formal/saniwa and the Lean library of the base.
+        tr '\n' '\0' <"$tmp/prover.sources"
     } >"$tmp/paths"
     "$check" sources "$tmp/paths" >"$tmp/$1"
 )
@@ -126,11 +130,10 @@ if [ -n "$previous" ]; then
     mode=replay
     cat <"$previous" >"$tmp/evidence.json"
 fi
-if ! (
-    cd "$root"
-    cargo run --locked --release -q -p saniwa --example norito_call_graph -- \
-        "$mode" "$candidate" "$tmp" "$tmp/evidence.json"
-) >"$tmp/call-graph.log" 2>&1; then
+# A second process derives the goals from the copied image. The program
+# compares the image with the digest that they name.
+if ! sh "$here/call_graph.sh" --emit "$candidate" >"$tmp/goals" 2>"$tmp/call-graph.log" ||
+    ! "$prover" graph "$mode" "$candidate" "$tmp/goals" "$tmp" "$tmp/evidence.json" >"$tmp/call-graph.log" 2>&1; then
     tail -c 3500 "$tmp/call-graph.log" >&2
     exit 1
 fi

@@ -1,0 +1,233 @@
+use ml_explore_profile::{Facts, Role, active};
+use ml_explore_values::{numbers, sampled};
+use ml_real::is_nan;
+use ml_vec::push;
+
+pub fn put_link(b: &mut Buffer, l: Link) {
+    match l {
+        Link::Same => b.text("copy"),
+        Link::Line => b.text("linear"),
+        Link::Rising => b.text("rising"),
+        Link::Falling => b.text("falling"),
+        Link::Renamed => b.text("renamed"),
+        Link::Sum => b.text("sum"),
+        Link::Product => b.text("product"),
+    }
+}
+
+pub fn copies(t: &Table, p: &Profile) -> Result<Vec<Copy>, Error> {
+    let mut found: Vec<Copy> = vec_new();
+    if t.rows < 10 {
+        return Ok(found);
+    }
+    for y in 0..p.facts.len() {
+        let x = source(&p.facts, y);
+        if x < y {
+            let c = compared(&t, &p, x, y)?;
+            push(&mut found, c)?;
+        }
+    }
+    Ok(found)
+}
+
+/// The first column that column `y` agrees with, or `y`.
+fn source(f: &[Facts], y: usize) -> usize {
+    for x in 0..y {
+        if x < f.len() && y < f.len() && alike(f[x], f[y]) {
+            return x;
+        }
+    }
+    y
+}
+
+fn alike(a: Facts, b: Facts) -> bool {
+    if !active(a.role)
+        || !active(b.role)
+        || a.present < 10
+        || a.present != b.present
+        || a.distinct != b.distinct {
+        return false;
+    }
+    if a.ranks == b.ranks || a.ranks == b.down {
+        return true;
+    }
+    // Two columns whose cells all differ agree in that without having to do with each other.
+    a.groups == b.groups && a.distinct <= a.present / 2
+}
+
+fn compared(t: &Table, p: &Profile, x: usize, y: usize) -> Result<Copy, Error>
+    uses alloc
+{
+    let mut c = Copy {
+        link: Link::Renamed,
+        y: y,
+        x: x,
+        z: x,
+        slope: 0.0,
+        offset: 0.0,
+        rows: 0,
+        worst: 0.0,
+    };
+    if x >= p.facts.len() || y >= p.facts.len() || x >= t.columns.len() || y >= t.columns.len() {
+        return Ok(c);
+    }
+    c.rows = p.facts[x].present;
+    let numeric = p.facts[x].role != Role::Category && p.facts[y].role != Role::Category;
+    if !numeric {
+        return Ok(c);
+    }
+    let all = sampled(t.rows, t.rows, 0)?;
+    let xs = numbers(&t.columns[x], &p.facts[x], &all)?;
+    let ys = numbers(&t.columns[y], &p.facts[y], &all)?;
+    if p.facts[x].ranks == p.facts[y].ranks {
+        c.link = Link::Rising;
+    } else if p.facts[x].ranks == p.facts[y].down {
+        c.link = Link::Falling;
+    }
+    line(&mut c, &xs, &ys);
+    Ok(c)
+}
+
+/// Set `link` when a straight line, or the values themselves, account for all rows.
+fn line(c: &mut Copy, xs: &[f64], ys: &[f64]) {
+    let low = extreme(&xs, true);
+    let high = extreme(&xs, false);
+    if low >= xs.len()
+        || high >= xs.len()
+        || low >= ys.len()
+        || high >= ys.len()
+        || xs[low] == xs[high] {
+        return;
+    }
+    let slope = (ys[high] - ys[low]) / (xs[high] - xs[low]);
+    let mut size: f64 = 0.0;
+    let mut same = true;
+    for i in 0..xs.len() {
+        if i < ys.len() && !is_nan(xs[i]) && !is_nan(ys[i]) {
+            if f64_abs(ys[i]) > size {
+                size = f64_abs(ys[i]);
+            }
+            if xs[i] != ys[i] {
+                same = false;
+            }
+        }
+    }
+    if same {
+        c.link = Link::Same;
+        c.slope = 1.0;
+        return;
+    }
+    // What rounding leaves of two columns in different units is no offset.
+    let start = ys[low] - slope * xs[low];
+    let offset = if f64_abs(start) <= 1e-12 * size { 0.0 } else { start };
+    let worst = misfit(&xs, &ys, slope, offset);
+    if worst <= 1e-9 * size {
+        c.link = Link::Line;
+        c.slope = slope;
+        c.offset = offset;
+        c.worst = worst;
+    }
+}
+
+/// The largest distance of a `y` from the line.
+fn misfit(xs: &[f64], ys: &[f64], slope: f64, offset: f64) -> f64 {
+    let mut worst: f64 = 0.0;
+    for i in 0..xs.len() {
+        if i < ys.len() && !is_nan(xs[i]) && !is_nan(ys[i]) {
+            let d = f64_abs(ys[i] - (slope * xs[i] + offset));
+            if !(d <= worst) {
+                worst = d;
+            }
+        }
+    }
+    worst
+}
+
+/// The place of the smallest or the largest number, or the length without one.
+fn extreme(v: &[f64], small: bool) -> usize {
+    let mut best = v.len();
+    for i in 0..v.len() {
+        if !is_nan(v[i]) {
+            if best >= v.len() || small && v[i] < v[best] || !small && v[i] > v[best] {
+                best = i;
+            }
+        }
+    }
+    best
+}
+
+pub fn sums(fields: &[Field], most: usize) -> Result<Vec<Copy>, Error> {
+    let mut found: Vec<Copy> = vec_new();
+    let mut some: Vec<usize> = vec_new();
+    for i in 0..fields.len() {
+        if fields[i].numeric && some.len() < most {
+            push(&mut some, i)?;
+        }
+    }
+    for i in 0..some.len() {
+        for j in 0..i {
+            for k in 0..some.len() {
+                if k != i && k != j && i < some.len() && j < some.len() && k < some.len() {
+                    third(&mut found, &fields, some[j], some[i], some[k])?;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// See whether field `c` is the sum or the product of `a` and `b`.
+fn third(found: &mut Vec<Copy>, f: &[Field], a: usize, b: usize, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    if a >= f.len() || b >= f.len() || c >= f.len() {
+        return Ok(());
+    }
+    for turn in 0..2usize {
+        let times = turn == 1;
+        let r = agreeing(&f[a].numbers, &f[b].numbers, &f[c].numbers, times);
+        if r.rows >= 10 {
+            let link = if times { Link::Product } else { Link::Sum };
+            push(
+                &mut found,
+                Copy {
+                    link: link,
+                    y: f[c].column,
+                    x: f[a].column,
+                    z: f[b].column,
+                    slope: 1.0,
+                    offset: 0.0,
+                    rows: r.rows,
+                    worst: r.worst,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Copy)]
+struct Agreement {
+    /// How many rows were compared, or 0 when one disagrees.
+    rows: usize,
+    worst: f64,
+}
+
+fn agreeing(a: &[f64], b: &[f64], c: &[f64], times: bool) -> Agreement {
+    let mut r = Agreement { rows: 0, worst: 0.0 };
+    for i in 0..a.len() {
+        if i < b.len() && i < c.len() && !is_nan(a[i]) && !is_nan(b[i]) && !is_nan(c[i]) {
+            let made = if times { a[i] * b[i] } else { a[i] + b[i] };
+            let d = f64_abs(made - c[i]);
+            let size = f64_abs(c[i]) + (if times { 0.0 } else { f64_abs(a[i]) + f64_abs(b[i]) });
+            if !(d <= 1e-9 * size) {
+                return Agreement { rows: 0, worst: 0.0 };
+            }
+            if d > r.worst {
+                r.worst = d;
+            }
+            r.rows = r.rows +% 1;
+        }
+    }
+    r
+}

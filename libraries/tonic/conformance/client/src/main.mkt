@@ -1,5 +1,5 @@
 // Conformance driver for the tonic library: unary gRPC calls through a `tn_pool` pool,
-// driven line by line from standard input by `conformance/run.py`.
+// driven by commands on standard input. `conformance/run.sh` plays the cases.
 //
 //   tonic_conformance HOST PORT SERVER_NAME AUTHORITY CA CERT KEY PINS WORKERS QUEUE
 //
@@ -238,14 +238,15 @@ fn tok_bytes(s: &[u8], len: usize, k: usize) -> Vec<u8>
     v
 }
 
-/// The test message: octet i is (i + fill) mod 251.
-fn message(len: usize, fill: u64) -> Option<Vec<u8>>
+/// The test message: octet i is (i + fill) mod 251. It is shorter when there is
+/// no room for it.
+fn message(len: usize, fill: u64) -> Vec<u8>
     uses alloc
 {
     let mut v: Vec<u8> = vec_new();
     let ok: bool = vec_try_reserve(&mut v, len);
     if !ok {
-        return None;
+        return v;
     }
     let mut x: u64 = fill % 251;
     let mut i: usize = 0;
@@ -254,7 +255,7 @@ fn message(len: usize, fill: u64) -> Option<Vec<u8>>
         decreases len - i
     {
         if v.len() >= vec_capacity(&v) {
-            return None;
+            return v;
         }
         vec_push(&mut v, x as u8);
         x = x + 1;
@@ -263,7 +264,7 @@ fn message(len: usize, fill: u64) -> Option<Vec<u8>>
         }
         i = i + 1;
     }
-    Some(v)
+    v
 }
 
 /// `n` octets `a`.
@@ -352,6 +353,23 @@ fn deadline_for(timeout_ms: u64) -> u64
     clk.after(timeout_ms)
 }
 
+/// One call with the message of `len` bytes from `fill`. `sum` receives the
+/// checksum of the message. makoto-seed accepts a moved Vec next to slices only
+/// when the slices and the reply are parameters.
+fn call_filled(p: &tn_pool::Pool, path: &[u8], token: &[u8], timed: bool, len: usize, fill: u64,
+               max_recv: usize, timeout: u64, sum: &mut u64, reply: &mut tn_call::Reply) -> tn_call::Outcome
+    uses alloc, time, thread
+{
+    let msg: Vec<u8> = message(len, fill);
+    if msg.len() != len {
+        return tn_call::failure(tn_call::KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, false);
+    }
+    sum = adler(&msg);
+    let d: u64 = deadline_for(timeout);
+    let o: tn_call::Outcome = tn_pool::call(&p, &path, &token, timed, msg, max_recv, d, &mut reply);
+    o
+}
+
 /// The `C` command.
 fn one_call(p: &tn_pool::Pool, line: &[u8], len: usize)
     uses io, alloc, time, thread
@@ -363,7 +381,7 @@ fn one_call(p: &tn_pool::Pool, line: &[u8], len: usize)
     let fill: Option<u64> = tok_number(&line, len, 4);
     let timeout: Option<u64> = tok_number(&line, len, 5);
     let max_recv: Option<u64> = tok_number(&line, len, 6);
-    let timed: Option<u64> = tok_number(&line, len, 7);
+    let stamped: Option<u64> = tok_number(&line, len, 7);
     let tlen: Option<u64> = tok_number(&line, len, 8);
     let mut v: [u64; 7] = [0u64; 7];
     match id { Some(x) => { v[0] = x; } None => { print_str("E"); println(); return; } }
@@ -371,28 +389,22 @@ fn one_call(p: &tn_pool::Pool, line: &[u8], len: usize)
     match fill { Some(x) => { v[2] = x; } None => { print_str("E"); println(); return; } }
     match timeout { Some(x) => { v[3] = x; } None => { print_str("E"); println(); return; } }
     match max_recv { Some(x) => { v[4] = x; } None => { print_str("E"); println(); return; } }
-    match timed { Some(x) => { v[5] = x; } None => { print_str("E"); println(); return; } }
+    match stamped { Some(x) => { v[5] = x; } None => { print_str("E"); println(); return; } }
     match tlen { Some(x) => { v[6] = x; } None => { print_str("E"); println(); return; } }
     if v[1] > 100000000 || v[4] > 100000000 || v[6] > 100000 {
         print_str("E");
         println();
         return;
     }
-    let made: Option<Vec<u8>> = message(v[1] as usize, v[2]);
-    let msg: Vec<u8> = match made {
-        Some(m) => m,
-        None => {
-            print_str("E");
-            println();
-            return;
-        }
-    };
     let token: Vec<u8> = token_of(v[6] as usize);
     let mut clk: deadline::Clock = deadline::clock();
     let t0: u64 = clk.now();
-    let d: u64 = deadline_for(v[3]);
+    let mut sum: u64 = 0;
     let mut reply: tn_call::Reply = tn_call::Reply { body: vec_new(), message: vec_new(), details: vec_new() };
-    let o: tn_call::Outcome = tn_pool::call(&p, &path, &token, v[5] == 1, msg, v[4] as usize, d, &mut reply);
+    let timed: bool = v[5] == 1;
+    let most: usize = v[4] as usize;
+    let o: tn_call::Outcome =
+        call_filled(&p, &path, &token, timed, v[1] as usize, v[2], most, v[3], &mut sum, &mut reply);
     let t1: u64 = clk.now();
     print_str("R ");
     print_uint(v[0]);
@@ -427,8 +439,10 @@ fn one_call(p: &tn_pool::Pool, line: &[u8], len: usize)
     println();
 }
 
-/// Counts of a `P` run, shared by its tasks.
+/// The plans of a `P` run, one for each task, and its counts.
 struct Tally {
+    plans: Vec<Plan>,
+    taken: usize,
     done: u64,
     ok: u64,
     bad: u64,
@@ -499,52 +513,86 @@ fn tally_record(cell: &Shared<Mutex<Tally>>, ok: bool, bad: bool, refused: bool,
     n
 }
 
-fn spawn_task(q: tn_pool::Pool, mine: Shared<Mutex<Tally>>, pv: Vec<u8>, count: u64, len: usize,
-              timeout: u64, max_recv: usize, seed: u64) -> bool
+/// The calls of one task.
+struct Plan {
+    path: Vec<u8>,
+    count: u64,
+    len: usize,
+    timeout: u64,
+    max_recv: usize,
+    seed: u64,
+}
+
+fn plan_of(path: &[u8], count: u64, len: usize, timeout: u64, max_recv: usize, seed: u64) -> Plan
+    uses alloc
+{
+    let own: Vec<u8> = tok_bytes(&path, path.len(), 0);
+    Plan { path: own, count: count, len: len, timeout: timeout, max_recv: max_recv, seed: seed }
+}
+
+fn no_plan() -> Plan {
+    Plan { path: vec_new(), count: 0, len: 0, timeout: 0, max_recv: 0, seed: 0 }
+}
+
+fn claim(t: &mut Tally) -> Plan
+    uses alloc
+{
+    let i: usize = t.taken;
+    if i >= t.plans.len() {
+        return no_plan();
+    }
+    t.taken = i + 1;
+    let plan: Plan = mem_replace(&mut t.plans[i], no_plan());
+    return plan;
+}
+
+/// A task captures one shared cell and one record that owns a value: the counts
+/// and the pool. It takes its plan from the cell.
+fn spawn_task(mine: Shared<Mutex<Tally>>, q: tn_pool::Pool) -> bool
     uses alloc, net, time, thread
 {
-    let h: Result<Task<()>, AllocError> = task::spawn(move || run_task(q, mine, pv, count, len, timeout, max_recv, seed));
+    let h: Result<Task<()>, AllocError> = task::spawn(move || run_task(mine, q));
     match h {
-        Ok(t) => {
-            task_detach(t);
+        Ok(j) => {
+            task_detach(j);
             true
         }
         Err(_) => false,
     }
 }
 
-/// One task of a `P` run: `count` echo calls.
-fn run_task(p: tn_pool::Pool, cell: Shared<Mutex<Tally>>, path: Vec<u8>, count: u64, len: usize,
-            timeout: u64, max_recv: usize, seed: u64)
+fn run_task(cell: Shared<Mutex<Tally>>, q: tn_pool::Pool)
+    uses alloc, net, time, thread
+{
+    let plan: Plan = cell.with_lock(|t: &mut Tally| claim(&mut t));
+    run_calls(&q, &cell, &plan);
+    let f: u64 = cell.with_lock(|t: &mut Tally| finish_task(&mut t));
+}
+
+/// `plan.count` echo calls.
+fn run_calls(p: &tn_pool::Pool, cell: &Shared<Mutex<Tally>>, plan: &Plan)
     uses alloc, time, thread
 {
     let mut reply: tn_call::Reply = tn_call::Reply { body: vec_new(), message: vec_new(), details: vec_new() };
     let empty: [u8; 0] = [];
+    let count: u64 = plan.count;
+    let len: usize = plan.len;
     let mut k: u64 = 0;
     while k < count
         decreases count - k
     {
-        let fill: u64 = (seed % 1000003) + (k % 1000003);
-        let made: Option<Vec<u8>> = message(len, fill);
-        match made {
-            None => {
-                let n: u64 = tally_record(&cell, false, false, false, 5, 8);
-            }
-            Some(msg) => {
-                let want: u64 = adler(&msg);
-                let d: u64 = deadline_for(timeout);
-                let o: tn_call::Outcome = tn_pool::call(&p, &path, &empty, true, msg, max_recv, d, &mut reply);
-                let bad: bool = reply.body.len() != len || adler(&reply.body) != want;
-                let ok: bool = o.ok;
-                let kind: u64 = o.kind as u64;
-                let code: u64 = o.code as u64;
-                let refused: bool = o.refused;
-                let n: u64 = tally_record(&cell, ok, bad, refused, kind, code);
-            }
-        }
+        let fill: u64 = (plan.seed % 1000003) + (k % 1000003);
+        let mut want: u64 = 0;
+        let o: tn_call::Outcome =
+            call_filled(&p, &plan.path, &empty, true, len, fill, plan.max_recv, plan.timeout, &mut want, &mut reply);
+        let bad: bool = reply.body.len() != len || adler(&reply.body) != want;
+        let ok: bool = o.ok;
+        let kind: u64 = o.kind as u64;
+        let code: u64 = o.code as u64;
+        let refused: bool = o.refused;
+        let n: u64 = tally_record(&cell, ok, bad, refused, kind, code);
         k = k + 1;
     }
-    let f: u64 = cell.with_lock(|t: &mut Tally| finish_task(&mut t));
 }
 
 /// The `P` command.
@@ -565,7 +613,30 @@ fn parallel(p: &tn_pool::Pool, line: &[u8], len: usize)
         println();
         return;
     }
-    let tally: Tally = Tally { done: 0, ok: 0, bad: 0, failed: 0, refused: 0, first_kind: 0, first_code: 0, finished: 0 };
+    let per: u64 = calls / tasks;
+    let extra: u64 = calls % tasks;
+    let mut plans: Vec<Plan> = vec_new();
+    let room: bool = vec_try_reserve(&mut plans, tasks as usize);
+    let mut i: u64 = 0;
+    while i < tasks && room
+        invariant i <= tasks
+        decreases tasks - i
+    {
+        let count: u64 = if i < extra && per < 18446744073709551615 { per + 1 } else { per };
+        if plans.len() < vec_capacity(&plans) {
+            let fill: u64 = i * 7919;
+            vec_push(&mut plans, plan_of(&path, count, mlen as usize, timeout, max_recv as usize, fill));
+        }
+        i = i + 1;
+    }
+    if plans.len() as u64 != tasks {
+        print_str("E");
+        println();
+        return;
+    }
+    let tally: Tally = Tally {
+        plans: plans, taken: 0, done: 0, ok: 0, bad: 0, failed: 0, refused: 0, first_kind: 0, first_code: 0, finished: 0,
+    };
     let made: Option<Shared<Mutex<Tally>>> = shared_try_new(Mutex::new(tally));
     let cell: Shared<Mutex<Tally>> = match made {
         Some(c) => c,
@@ -577,23 +648,18 @@ fn parallel(p: &tn_pool::Pool, line: &[u8], len: usize)
     };
     let mut clk: deadline::Clock = deadline::clock();
     let t0: u64 = clk.now();
-    let per: u64 = calls / tasks;
-    let extra: u64 = calls % tasks;
     let mut spawned: u64 = 0;
     let mut k: u64 = 0;
     while k < tasks
         invariant k <= tasks && spawned <= k
         decreases tasks - k
     {
-        let count: u64 = if k < extra && per < 18446744073709551615 { per + 1 } else { per };
         let shared: Option<tn_pool::Pool> = tn_pool::share(&p);
         match shared {
             None => {}
             Some(q) => {
                 let mine: Shared<Mutex<Tally>> = shared_clone(&cell);
-                let pv: Vec<u8> = tok_bytes(&line, len, 4);
-                let seed: u64 = k * 7919;
-                let started: bool = spawn_task(q, mine, pv, count, mlen as usize, timeout, max_recv as usize, seed);
+                let started: bool = spawn_task(mine, q);
                 if started {
                     spawned = spawned + 1;
                 }
@@ -668,17 +734,14 @@ partial fn main() -> u8
         println();
         return 2;
     }
+    let roots: Vec<u8> = read_file(&ca_path);
+    let cert_chain: Vec<u8> = read_file(&cert_path);
+    let key: Vec<u8> = read_file(&key_path);
+    let pins: Vec<u8> = read_file(&pins_path);
+    let number: u16 = port as u16;
     let t: tn_call::Target = tn_call::Target {
-        host: host,
-        port: port as u16,
-        server_name: server_name,
-        authority: authority,
-        roots: read_file(&ca_path),
-        cert_chain: read_file(&cert_path),
-        key: read_file(&key_path),
-        pins: read_file(&pins_path),
-        connect_ms: 5000,
-        max_send: 16777216,
+        host: host, port: number, server_name: server_name, authority: authority, roots: roots,
+        cert_chain: cert_chain, key: key, pins: pins, connect_ms: 5000, max_send: 16777216,
     };
     let started: Option<tn_pool::Pool> = tn_pool::start(&t, workers, queue);
     let p: tn_pool::Pool = match started {

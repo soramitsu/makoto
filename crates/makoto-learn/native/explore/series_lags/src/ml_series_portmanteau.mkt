@@ -1,0 +1,137 @@
+use ml_chi_squared::sf;
+use ml_infer::{Caution, Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_normal::sf_quantile;
+use ml_real::NAN;
+use ml_stats_sums::{ZERO, collect, number, plain, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_square};
+use ml_vec::{filled, push};
+
+/// The term of the lag `k` without the factor that all lags share, a NaN when it is not defined.
+fn term(a: &Autocorrelation, k: usize, newer: bool) -> Pair {
+    if k >= a.values.len() || k >= a.pairs.len() || a.pairs[k] == 0 {
+        return plain(NAN);
+    }
+    let p = number(a.pairs[k]);
+    let n = number(a.pairs[k] +% k);
+    let square = two_square(a.values[k]);
+    let whole = pair_mul(square, n);
+    if newer { pair_div(pair_mul(whole, n), p) } else { whole }
+}
+
+/// `1 + 2 / m`.
+fn factor(m: usize) -> Pair {
+    pair_add(plain(1.0), pair_div(plain(2.0), number(m)))
+}
+
+fn test(a: &Autocorrelation, lags: usize, fitted: usize, newer: bool) -> Result<
+    Portmanteau,
+    Error,
+> {
+    if lags == 0 || fitted >= lags || lags >= a.values.len() || a.used == 0 {
+        return Err(Error::Domain);
+    }
+    let mut s = ZERO;
+    for j in 0..lags {
+        collect(&mut s, term(&a, j +% 1, newer));
+    }
+    let mut q = settled(s);
+    if newer {
+        q = pair_mul(q, factor(a.used));
+    }
+    if q.hi != q.hi {
+        return Err(Error::Domain);
+    }
+    let df = (lags - fitted) as% f64;
+    Ok(Portmanteau { statistic: q.hi, df: df, p_value: sf(q.hi, df), lags: lags })
+}
+
+pub fn ljung_box(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Portmanteau, Error> {
+    test(&a, lags, fitted, true)
+}
+
+pub fn box_pierce(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Portmanteau, Error> {
+    test(&a, lags, fitted, false)
+}
+
+fn shared(kind: Kind, p: Portmanteau, a: &Autocorrelation) -> Test {
+    let mut r = blank(kind, options());
+    r.level = NAN;
+    r.statistic = p.statistic;
+    r.df = p.df;
+    r.reference = Reference::ChiSquared;
+    put(&mut r, chi_squared(plain(p.statistic), p.df));
+    r.first = a.used;
+    r.missing = a.missing;
+    if a.used < 100 {
+        r.caution = Caution::SmallSample;
+    }
+    r
+}
+
+pub fn ljung_box_test(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Test, Error> {
+    Ok(shared(Kind::LjungBox, ljung_box(&a, lags, fitted)?, &a))
+}
+
+pub fn box_pierce_test(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Test, Error> {
+    Ok(shared(Kind::BoxPierce, box_pierce(&a, lags, fitted)?, &a))
+}
+
+pub fn ljung_box_by_lag(a: &Autocorrelation, fitted: usize) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    let scale = factor(a.used);
+    let mut s = ZERO;
+    for k in 0..a.values.len() {
+        let mut p = NAN;
+        if k > 0 {
+            collect(&mut s, term(&a, k, true));
+            if k > fitted {
+                p = sf(pair_mul(settled(s), scale).hi, (k - fitted) as% f64);
+            }
+        }
+        push(&mut out, p)?;
+    }
+    Ok(out)
+}
+
+/// The number that a standard normal value exceeds in magnitude with the probability `1 - level`.
+fn limit(level: f64) -> f64 {
+    if level > 0.0 && level < 1.0 { sf_quantile(0.5 * (1.0 - level)) } else { NAN }
+}
+
+/// `steps` is the length of the series with its gaps.
+fn widths(values: &[f64], pairs: &[usize], steps: usize, z: f64, assumed: Band, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    // Twice the squares of the coefficients at the smaller lags.
+    let mut s = ZERO;
+    for k in 0..out.len() {
+        if k > 0 && k < pairs.len() && k < values.len() {
+            let own = pair_div(plain(1.0), number(pairs[k] +% k));
+            let share = match assumed {
+                Band::White => own,
+                Band::Bartlett => pair_add(own, pair_div(settled(s), number(steps))),
+            };
+            out[k] = pair_mul(pair_sqrt(share), plain(z)).hi;
+            let square = two_square(values[k]);
+            collect(&mut s, Pair { hi: 2.0 * square.hi, lo: 2.0 * square.lo });
+        }
+    }
+}
+
+pub fn band(a: &Autocorrelation, level: f64, assumed: Band) -> Result<Vec<f64>, Error> {
+    let z = limit(level);
+    if z != z {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(a.values.len(), 0.0)?;
+    widths(&a.values, &a.pairs, a.used +% a.missing, z, assumed, &mut out);
+    Ok(out)
+}
+
+pub fn partial_band(n: usize, level: f64) -> f64 {
+    if n == 0 {
+        return NAN;
+    }
+    limit(level) / f64_sqrt(n as% f64)
+}

@@ -112,35 +112,42 @@ for `iroha_pasta`, and checked both generators after relocating the consumer
 project and registry cache for offline use.
 [Packaging run](https://github.com/soramitsu/makoto/actions/runs/47492046648)
 
-To repeat the Apple silicon build, run these commands from the qualified compiler
-checkout with Python 3.11 or newer. The registry check needs Git and network
-access for the initial fetch.
-[Compiler revision](https://github.com/soramitsu/makoto/tree/61b2e55d59866ccd9332cabebeb625bdacf041c627c22f8175b597a7904d9b68)
+That generation was written in Rust. This page at its
+[compiler revision](https://github.com/soramitsu/makoto/blob/61b2e55d59866ccd9332cabebeb625bdacf041c627c22f8175b597a7904d9b68/site/README.md)
+has the commands that repeat its builds.
+
+The toolchain of this source tree is written in Makoto. To build its archives for
+the platform you are on, run these commands from the repository root. The build
+needs a C11 compiler and the POSIX utilities, on Linux with a static musl library
+and `CC=musl-gcc`. The installer test needs Python 3.11 or newer. Its registry
+check needs Git and network access for the initial fetch.
 
 ```sh
-rustup toolchain install 1.94.1 --profile minimal --target aarch64-apple-darwin
-RUSTUP_TOOLCHAIN=1.94.1 python3 scripts/package-toolchain.py aarch64-apple-darwin --include-source --output built
+sh toolchain/package.sh --source --output built
 python3 site/tests/test_install.py --dist built --check-registry
 ```
 
+The platform archive also contains the programs that `kamotsu` starts, in
+`libexec/makoto`. Keep `bin` and `libexec` together when you move it.
+
 ### Native Windows packages
 
-The [package workflow](../.github/workflows/package-toolchain.yml) builds x64
-and ARM64 on matching Windows hosts. Each GitHub artifact contains
-`install.ps1`, a ZIP with the two executables and license, the matching source
-archive, and checksum sidecars. Windows uses the embedded proof checker.
-The workflow compares both archives with fresh builds from the packaged source
-and exercises the installer in Windows PowerShell 5.1 and PowerShell 7.
+This source tree has no working Windows package yet. Runs of the
+[package workflow](../.github/workflows/package-toolchain.yml) from before the
+change to Makoto built x64 and ARM64 on matching Windows hosts. Each of their
+GitHub artifacts contains `install.ps1`, a ZIP with the two executables and
+license, the matching source archive, and checksum sidecars. Windows uses the
+embedded proof checker. Those runs compared both archives with fresh builds from
+the packaged source and exercised the installer in Windows PowerShell 5.1 and
+PowerShell 7.
 
-For a local x64 build, use the following commands in PowerShell with the
-MSVC build tools and Python 3.11 or later. On ARM64, substitute `aarch64`
-for `x86_64`. The test uses a temporary directory and child processes.
+To exercise the installer with such an artifact, unpack it into `built` and use
+the following commands in PowerShell with Python 3.11 or later. On ARM64,
+substitute `aarch64` for `x86_64`. The test uses a temporary directory and child
+processes.
 
 ```powershell
 $target = 'x86_64-pc-windows-msvc'
-$env:RUSTUP_TOOLCHAIN = "1.94.1-$target"
-rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
-python -B scripts/package-toolchain.py $target --include-source --output built
 python -B site/tests/test_install_windows.py --dist built --target $target
 ```
 

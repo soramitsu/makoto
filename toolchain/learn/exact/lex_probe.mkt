@@ -1,0 +1,66 @@
+// A fresh table target has one parameter per column. First propose both
+// sides of each example. Rebuild the specification with just the lines
+// selected from actual replay outcomes before checking the final package.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::put;
+use lex_columns::Draft;
+use lex_select::Selection;
+
+pub struct Proposal {
+    pub draft: Draft,
+    pub lines: List,
+    pub observed: usize,
+}
+
+pub fn propose(name: &[u8], e: &leval_table::Examples, fitted: &lex_observed::Fit,
+               nodes: &[models::Node], terms: &[models::Term], choices: &[search::Candidate])
+        -> Option<Proposal> uses alloc {
+    if fitted.bounds.len() != e.outputs || e.outputs == 0 { return None; }
+    let bounds = fitted.bounds[0];
+    let draft = lex_columns::emit(&name,&e.inputs,e.output,&bounds,&nodes,&terms,&choices)?;
+    let mut xs: Vec<BigInt> = vec_new();
+    let mut ys: Vec<BigInt> = vec_new();
+    let observed = lex_samples::gather(&e,&fitted,&nodes,&terms,&choices,true,&mut xs,&mut ys)?;
+    let mut lines = cert_text::list();
+    lex_examples::render(&name,&e.inputs,e.output,e.outputs,&xs,&ys,&mut lines)?;
+    let proposed = Proposal { draft: draft, lines: lines, observed: observed };
+    Some(proposed)
+}
+
+fn specification(draft: &Draft, examples: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&draft.declaration);
+    put(&mut out,b";\n");
+    if examples.len() > 0 {
+        put(&mut out,&examples);
+        put(&mut out,b"\n");
+    }
+    out
+}
+
+pub fn all(proposed: &Proposal) -> Vec<u8> uses alloc {
+    let mut examples: Vec<u8> = vec_new();
+    for i in 0usize..entries(&proposed.lines) {
+        let line = cert_text::entry(&proposed.lines,i);
+        put(&mut examples,&line);
+    }
+    specification(&proposed.draft,&examples)
+}
+
+pub fn selected(proposed: &Proposal, kept: &Selection) -> Vec<u8> uses alloc {
+    specification(&proposed.draft,&kept.text)
+}
+
+// Use a report only to filter examples. In particular an open result
+// from another item cannot establish any of the function's own claims.
+pub fn choose(proposed: &Proposal, target: &[u8], package_name: &[u8], tree: &[u8],
+              profile: &[u8], coverage: &cert_value::Doc, root: usize,
+              positive: usize, negative: usize, problem: &mut Vec<u8>)
+        -> Option<Selection> uses alloc {
+    let sep = std::bytes::find(&target,b"::",0);
+    if sep == 0 || sep == target.len() { return None; }
+    cert_text::reset(&mut problem,b"proof coverage does not match the generated contract examples");
+    let failures = lex_coverage::read(&coverage,root,&package_name,&tree,&profile,&target[0..sep],
+                                      entries(&proposed.lines))?;
+    lex_select::choose(&target,&proposed.lines,proposed.observed,&failures,positive,negative,&mut problem)
+}

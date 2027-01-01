@@ -1,0 +1,91 @@
+// Offline inspection reads a saved history without running a teacher.
+mod observations;
+mod inspect_output;
+mod saved_search;
+
+use observations::Issue;
+use std::bytes::equal;
+
+fn refuse(path: &[u8], issue: &Issue, json: bool) -> u8 uses alloc, io {
+    let msg = match saved_search::message(&path,&issue,json) {
+        Some(text) => text,
+        None => { eprint_bytes(b"cannot format saved search error\n"); return 1; },
+    };
+    if json {
+        let encoded = match std::json_string::encode(&msg) {
+            Some(text) => text,
+            None => { eprint_bytes(b"cannot encode saved search error\n"); return 1; },
+        };
+        print_bytes(b"{\"code\":\"K0603\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":null,\"message\":");
+        print_bytes(&encoded);
+        print_bytes(b",\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n");
+    } else {
+        eprint_bytes(b"error[K0603]: ");
+        eprint_bytes(&msg);
+        eprint_bytes(b"\n");
+    }
+    1
+}
+
+// Kamotsu removes globals before matching the three words of the command.
+// A package argument is consumed even when it looks like a flag. Inspection
+// always resolves the saved file in the caller's working directory.
+fn command() -> Option<u8> uses env, alloc, fs, io {
+    let mut i = 1usize;
+    let mut learn = false;
+    let mut inspecting = false;
+    let mut file = 0usize;
+    let mut classroom = false;
+    let mut message_format = false;
+    let mut short_json = false;
+    let mut json = false;
+    let mut arg = [0u8;4096];
+    while true {
+        let size = os_arg(i,&mut arg);
+        if size == -2 { break; }
+        if size <= 0 { return None; }
+        let n = size as usize;
+        if equal(&arg[0..n],b"--package") {
+            i += 1;
+            if os_arg(i,&mut arg) == -2 { return None; }
+        } else if equal(&arg[0..n],b"--classroom") {
+            if classroom { return None; }
+            classroom = true;
+        } else if equal(&arg[0..n],b"--message-format") {
+            if short_json { return None; }
+            message_format = true;
+            i += 1;
+            let length = os_arg(i,&mut arg);
+            if length <= 0 { return None; }
+            json = equal(&arg[0..length as usize],b"json");
+            if !json && !equal(&arg[0..length as usize],b"human") { return None; }
+        } else if equal(&arg[0..n],b"--json") {
+            if short_json || message_format { return None; }
+            short_json = true;
+        } else if !learn {
+            if !equal(&arg[0..n],b"learn") { return None; }
+            learn = true;
+        } else if !inspecting {
+            if !equal(&arg[0..n],b"--inspect") { return None; }
+            inspecting = true;
+        } else if file == 0 {
+            file = i;
+        } else { return None; }
+        i += 1;
+    }
+    if file == 0 { return None; }
+    let n = os_arg(file,&mut arg);
+    if n <= 0 { return None; }
+    let format = short_json || json;
+    match saved_search::inspect(&arg[0..n as usize],format) {
+        Some(issue) => Some(refuse(&arg[0..n as usize],&issue,format)),
+        None => Some(0),
+    }
+}
+
+fn main() -> u8 uses env, alloc, fs, io {
+    match command() {
+        Some(code) => code,
+        None => { eprint_bytes(b"usage: learn --inspect FILE [--json | --message-format human|json]\n"); 2 },
+    }
+}

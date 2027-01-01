@@ -1,0 +1,322 @@
+// Choose a starting stride from the first quarter of the read budget and
+// compare it with fixed strides on held-out stars, people and earthquakes.
+// pilot DATA_DIRECTORY plain|confidence|uniform|sparse|paired
+//     [max|min] [64|256|512] [--decisions NEW_FILE]
+mod real;
+mod elementary;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod walk;
+mod staged;
+mod fields;
+mod prefix;
+mod ledger;
+mod ridge;
+use cohort::Cohort;
+use fields::Fields;
+use prefix::Memo;
+use ridge::Fit;
+use ridge::Decision;
+use score::Truth;
+use ledger::Log;
+
+#[derive(Copy)]
+struct Task { design: usize, plain: bool, minimum: bool, budget: usize }
+
+fn design_name(t: Task) uses io {
+    if t.design == prefix::UNIFORM { print_str("2/8-"); }
+    else if t.design == prefix::LAGGED { print_str("uniform-"); }
+    else if t.design == prefix::PAIRED { print_str("paired-"); }
+    else { print_str("sparse-"); }
+}
+
+// Test every seed with one stride. The pilot takes a quarter of the reads.
+fn constant(c: &Cohort, r: usize, truth: Truth, t: Task, choice: usize) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let budget = t.budget;
+    let size = ridge::pilot(budget);
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    for seed in 0usize..score::SEEDS {
+        let from = seed * budget;
+        let start = os_steady_ns();
+        prefix::positions(t.design, end - base, seed as u64, &mut traces[from..from + size]);
+        walk::refine(t.minimum, &c.ranks[base..end], size, ridge::stride(choice), &mut traces[from..from + budget]);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+    }
+    score::show(&c, r, truth, budget, &traces);
+    print_str(",");
+    design_name(t);
+    print_uint(ridge::stride(choice) as u64);
+    print_str("rows");
+    score::field(score::median(&mut elapsed), 0);
+    print_str("\n");
+}
+
+// Let the model set the stride after the pilot of every search. The log
+// lists the strides, then the proposals, gains, errors and lengths.
+fn conditional(m: &mut Memo, c: &Cohort, r: usize, truth: Truth, t: Task, f: &Fit, guarded: bool, log: &mut Log) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let budget = t.budget;
+    let size = ridge::pilot(budget);
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    let mut read = [0u64; 128];
+    let mut counts = [0usize; 8];
+    let mut choices = [0usize; 101];
+    let mut proposals = [0usize; 101];
+    let mut gains = [0u64; 101];
+    let mut errors = [0u64; 101];
+    let mut lengths = [0u64; 101];
+    for seed in 0usize..score::SEEDS {
+        let from = seed * budget;
+        let start = os_steady_ns();
+        prefix::positions(t.design, end - base, seed as u64, &mut traces[from..from + size]);
+        for i in 0usize..size { read[i] = c.values[base + traces[from + i]]; }
+        let mut x = [0u64; 11];
+        lengths[seed] = prefix::describe(&mut m, t.design, t.minimum, end - base, &traces[from..from + size], &read[0usize..size], f.correlated, &mut x);
+        let d = ridge::decide(&f, &x, guarded);
+        walk::refine(t.minimum, &c.ranks[base..end], size, ridge::stride(d.choice), &mut traces[from..from + budget]);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+        choices[seed] = d.choice;
+        proposals[seed] = d.proposed;
+        gains[seed] = d.gain;
+        errors[seed] = d.error;
+        counts[d.choice] += 1;
+    }
+    score::show(&c, r, truth, budget, &traces);
+    print_str(",");
+    design_name(t);
+    print_str("counts=");
+    for j in 0usize..8 {
+        if j > 0 { print_str("|"); }
+        print_uint(counts[j] as u64);
+    }
+    score::field(score::median(&mut elapsed), 0);
+    print_str("\n");
+    if !log.on { return; }
+    let columns = if t.plain { 1usize } else { 5 };
+    for column in 0usize..columns { for seed in 0usize..score::SEEDS {
+        if seed == 0 { ledger::put(&mut log, b","); } else { ledger::put(&mut log, b"|"); }
+        if column == 0 { ledger::number(&mut log, ridge::stride(choices[seed])); }
+        else if column == 1 { ledger::number(&mut log, ridge::stride(proposals[seed])); }
+        else if column == 2 { ledger::real(&mut log, gains[seed]); }
+        else if column == 3 { ledger::real(&mut log, errors[seed]); }
+        else { ledger::real(&mut log, lengths[seed]); }
+    } }
+    ledger::put(&mut log, b"\n");
+}
+
+// The columns up to the method name.
+fn begin(f: &Fields, c: &Cohort, target: usize, held: usize, r: usize, family: usize, t: Task) uses io {
+    fields::describe(&c, target, held == fields::EXTERNAL, r);
+    if family == 0 { fields::sources(&f, target); }
+    else if family == 1 { fields::peers(&f, target, held); }
+    else { print_str(",-"); }
+    fields::task(t.minimum, t.budget);
+    if family == 0 { print_str("cross"); } else if family == 1 { print_str("same"); }
+}
+
+// The same columns of the decision log.
+fn note(log: &mut Log, c: &Cohort, target: usize, external: bool, r: usize, t: Task, family: usize, suffix: &[u8]) uses alloc {
+    if !log.on { return; }
+    if external { ledger::put(&mut log, b"nz,"); }
+    else if target == fields::STARS { ledger::put(&mut log, b"kepler,"); }
+    else if target == fields::PEOPLE { ledger::put(&mut log, b"eeg,"); }
+    else { ledger::put(&mut log, b"us,"); }
+    ledger::put(&mut log, &c.names[c.ends[r]..fields::label_end(&c, target, r)]);
+    if target != fields::EVENTS { ledger::put(&mut log, b",-"); }
+    if t.minimum { ledger::put(&mut log, b",Min,"); } else { ledger::put(&mut log, b",Max,"); }
+    ledger::number(&mut log, t.budget);
+    if family == 0 { ledger::put(&mut log, b",cross"); } else { ledger::put(&mut log, b",same"); }
+    ledger::put(&mut log, &suffix);
+}
+
+// Fits on both other fields and on the rest of the target field. The second
+// of each pair also uses the correlation length.
+struct Fits { cross: Fit, cross_length: Fit, own: Fit, own_length: Fit }
+
+fn learn(rows: &[u64], target: usize, held: usize) -> Fits uses alloc {
+    // The moments of stars, people and Californian events in this order.
+    let from = [0usize, 16, 36];
+    let mut others = ridge::blank(36);
+    let mut peers = ridge::blank(20);
+    let mut n = 0usize;
+    let mut split = 0usize;
+    for k in 0usize..2 {
+        let source = if k == 0 { fields::first_source(target) } else { fields::second_source(target) };
+        for g in 0usize..fields::groups(source) {
+            others[n] = from[source] + g;
+            n += 1;
+        }
+        if k == 0 { split = n; }
+    }
+    let mut own = 0usize;
+    for g in 0usize..fields::groups(target) {
+        if fields::trains(target, g, held) {
+            peers[own] = from[target] + g;
+            own += 1;
+        }
+    }
+    let a = ridge::fit(&rows, &others[0..n], split, false);
+    let b = ridge::fit(&rows, &others[0..n], split, true);
+    let c = ridge::fit(&rows, &peers[0..own], own, false);
+    let d = ridge::fit(&rows, &peers[0..own], own, true);
+    Fits { cross: a, cross_length: b, own: c, own_length: d }
+}
+
+fn evaluate(m: &mut Memo, f: &Fields, target: usize, c: &Cohort, from: usize, to: usize, held: usize, fits: &Fits, t: Task, log: &mut Log) uses alloc, io, time {
+    let external = held == fields::EXTERNAL;
+    for r in from..to {
+        let truth = score::truth(&c, r, t.minimum);
+        begin(&f, &c, target, held, r, 2, t);
+        print_str("refined");
+        let base = c.starts[r];
+        let end = c.starts[r + 1];
+        let mut elapsed = [0u64; 101];
+        let mut traces = score::room(t.budget);
+        for seed in 0usize..score::SEEDS {
+            let start = os_steady_ns();
+            staged::probe(t.minimum, &c.ranks[base..end], 6, 1, seed as u64, &mut traces[seed * t.budget..(seed + 1) * t.budget]);
+            elapsed[seed] = (os_steady_ns() - start) as u64;
+        }
+        score::show(&c, r, truth, t.budget, &traces);
+        print_str(",6/8-1rows");
+        score::field(score::median(&mut elapsed), 0);
+        print_str("\n");
+        for j in 0usize..ridge::STRIDES {
+            begin(&f, &c, target, held, r, 2, t);
+            print_str("fixed");
+            print_uint(ridge::stride(j) as u64);
+            constant(&c, r, truth, t, j);
+        }
+        for family in 0usize..2 {
+            begin(&f, &c, target, held, r, family, t);
+            let still = if family == 0 { ridge::fixed(&fits.cross) } else { ridge::fixed(&fits.own) };
+            constant(&c, r, truth, t, still);
+            let kinds = if t.plain { 1usize } else { 4 };
+            for kind in 0usize..kinds {
+                begin(&f, &c, target, held, r, family, t);
+                let guarded = kind % 2 == 1;
+                if kind == 0 { print_str("_pilot"); note(&mut log, &c, target, external, r, t, family, b"_pilot"); }
+                else if kind == 1 { print_str("_confident"); note(&mut log, &c, target, external, r, t, family, b"_confident"); }
+                else if kind == 2 { print_str("_length"); note(&mut log, &c, target, external, r, t, family, b"_length"); }
+                else { print_str("_length_confident"); note(&mut log, &c, target, external, r, t, family, b"_length_confident"); }
+                if family == 0 {
+                    if kind < 2 { conditional(&mut m, &c, r, truth, t, &fits.cross, guarded, &mut log); }
+                    else { conditional(&mut m, &c, r, truth, t, &fits.cross_length, guarded, &mut log); }
+                } else {
+                    if kind < 2 { conditional(&mut m, &c, r, truth, t, &fits.own, guarded, &mut log); }
+                    else { conditional(&mut m, &c, r, truth, t, &fits.own_length, guarded, &mut log); }
+                }
+            }
+        }
+    }
+}
+
+fn compare(m: &mut Memo, f: &Fields, t: Task, log: &mut Log) uses alloc, io, time {
+    let width = ridge::MOMENTS;
+    let mut rows: Vec<u64> = vec_new();
+    let size = fields::TRAINING * width;
+    assert vec_try_reserve(&mut rows, size);
+    for i in 0usize..size { vec_push(&mut rows, 0u64); }
+    for g in 0usize..16 {
+        ridge::measure(&mut m, &f.kepler, g, g + 1, t.minimum, t.budget, t.design, ridge::SEEDS, &mut rows[g * width..(g + 1) * width]);
+    }
+    for g in 0usize..20 {
+        ridge::measure(&mut m, &f.eeg, g, g + 1, t.minimum, t.budget, t.design, ridge::SEEDS, &mut rows[(16 + g) * width..(17 + g) * width]);
+    }
+    for g in 0usize..16 {
+        ridge::measure(&mut m, &f.us, f.events[g], f.events[g + 1], t.minimum, t.budget, t.design, ridge::SEEDS, &mut rows[(36 + g) * width..(37 + g) * width]);
+    }
+    for g in 0usize..16 {
+        let fits = learn(&rows, fields::STARS, g);
+        evaluate(&mut m, &f, fields::STARS, &f.kepler, g, g + 1, g, &fits, t, &mut log);
+    }
+    for g in 0usize..20 {
+        let fits = learn(&rows, fields::PEOPLE, g);
+        evaluate(&mut m, &f, fields::PEOPLE, &f.eeg, g, g + 1, g, &fits, t, &mut log);
+    }
+    for g in 0usize..16 {
+        let fits = learn(&rows, fields::EVENTS, g);
+        evaluate(&mut m, &f, fields::EVENTS, &f.us, f.events[g], f.events[g + 1], g, &fits, t, &mut log);
+    }
+    let fits = learn(&rows, fields::EVENTS, fields::EXTERNAL);
+    evaluate(&mut m, &f, fields::EVENTS, &f.nz, 0, f.nz.count, fields::EXTERNAL, &fits, t, &mut log);
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: pilot DATA_DIRECTORY plain|confidence|uniform|sparse|paired [max|min] [64|256|512] [--decisions NEW_FILE]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut path = [0u8; 4096];
+    let mut target = [0u8; 4096];
+    let mut more = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    if n <= 0 || os_arg(7, &mut more) != -2 { return usage(); }
+    let mut design = 9usize;
+    let mut plain = false;
+    let mut side = 2usize;
+    let mut only = 3usize;
+    let mut saved = 0usize;
+    let mut i = 2usize;
+    let mut reading = true;
+    while reading {
+        let mut word = [0u8; 16];
+        let k = os_arg(i, &mut word);
+        if k == -2 { reading = false; }
+        else {
+            if k <= 0 { return usage(); }
+            let used = k as usize;
+            if i == 2 {
+                if fields::same(&word[0usize..used], b"plain") { design = prefix::UNIFORM; plain = true; }
+                else if fields::same(&word[0usize..used], b"confidence") { design = prefix::UNIFORM; }
+                else if fields::same(&word[0usize..used], b"uniform") { design = prefix::LAGGED; }
+                else if fields::same(&word[0usize..used], b"sparse") { design = prefix::SPARSE; }
+                else if fields::same(&word[0usize..used], b"paired") { design = prefix::PAIRED; }
+                else { return usage(); }
+            }
+            else if side == 2 && fields::same(&word[0usize..used], b"max") { side = 0; }
+            else if side == 2 && fields::same(&word[0usize..used], b"min") { side = 1; }
+            else if only == 3 && fields::same(&word[0usize..used], b"64") { only = 0; }
+            else if only == 3 && fields::same(&word[0usize..used], b"256") { only = 1; }
+            else if only == 3 && fields::same(&word[0usize..used], b"512") { only = 2; }
+            else if saved == 0 && fields::same(&word[0usize..used], b"--decisions") {
+                i += 1;
+                let size = os_arg(i, &mut target);
+                if size <= 0 { return usage(); }
+                saved = size as usize;
+            }
+            else { return usage(); }
+            i += 1;
+        }
+    }
+    if design == 9 { return usage(); }
+    let f = fields::load(&path[0usize..n as usize]);
+    if !f.good { return fields::refuse(); }
+    let mut log = ledger::open(&target[0usize..saved]);
+    if !ledger::ready(&log) { return 1; }
+    fields::credit();
+    fields::header();
+    print_str("\n");
+    let mut m = prefix::memo();
+    ledger::put(&mut log, b"cohort,id,station,direction,budget,method,strides");
+    if !plain { ledger::put(&mut log, b",proposals,gains,errors,lengths"); }
+    ledger::put(&mut log, b"\n");
+    for k in 0usize..2 { for size in 0usize..3 {
+        if (side == 2 || side == k) && (only == 3 || only == size) {
+            let t = Task { design: design, plain: plain, minimum: k == 1, budget: fields::budget(size) };
+            compare(&mut m, &f, t, &mut log);
+        }
+    } }
+    if ledger::save(&log) { 0 } else { 1 }
+}

@@ -1,0 +1,380 @@
+// What a function must be to be measured, and how its parameters become a
+// row of scalar coordinates in parameter, field and index order.
+//
+// Interface
+//   function(p, name)               the index of MODULE::FN, or NOWHERE
+//   pure(p, root)                   every function that `root` can reach is
+//                                   total and has neither effects nor calls
+//                                   of the host
+//   reaches(p, from, wanted)        whether one function can call another
+//   makes_rows(p, ty)               a result that the vector model describes
+//   signature(p, fid, problem)      the parameters of a search
+//   axes(p, fid, problem)           the type of each coordinate
+//   axis_name(axis, out)            its name
+//   describe(p, ty, out, fuel)      a type as a message about a wrong one
+//                                   shows it
+//   put_result(h, v, out)             an integer in the form of lmin_wide
+//   argument(h, p, ty, row, ends, k)
+//                                   a parameter from the coordinates from k on
+//   parameter(p, fid, i), mode(p, fid, i), arity(p, fid), output(p, fid)
+//
+// An axis is an integer type of int_heap, or TRUTH for bool. The decimal
+// texts of a row lie one after the other in `row`, each up to its end.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_types::append;
+use core_types::put;
+use core_types::put_number;
+use core_types::put_name;
+use core_types::put_text;
+use int_heap::Heap;
+use int_heap::V;
+use core_ids::PROGRAM_FNS;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_TEST;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::STMT_KIND;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::ARG_SCRATCH;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::STRUCTDEF_COPY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::INTTY_U8;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TYPEORIGIN_INSTANCE;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_STRUCT;
+use core_ids::TY_REFINED;
+use core_ids::TY_VEC;
+
+pub const NOWHERE: usize = 18446744073709551615;
+pub const TRUTH: u64 = 64;
+pub const MOST_AXES: usize = 256;
+// A type and 32 levels below it.
+const MOST_LEVELS: usize = 33;
+// An owned row has one to eight channels.
+const MOST_CHANNELS: u64 = 8;
+
+fn func(p: &Image, fid: usize) -> u64 { item(&p,get(&p,p.root,PROGRAM_FNS),fid) }
+
+pub fn arity(p: &Image, fid: usize) -> usize { len(&p,get(&p,func(&p,fid),FUNC_PARAMS)) }
+pub fn output(p: &Image, fid: usize) -> u64 { get(&p,func(&p,fid),FUNC_RET) }
+pub fn guarded(p: &Image, fid: usize) -> bool { len(&p,get(&p,func(&p,fid),FUNC_REQUIRES)) != 0 }
+pub fn tests(p: &Image, fid: usize) -> bool { get(&p,func(&p,fid),FUNC_TEST) == 1 }
+
+pub fn mode(p: &Image, fid: usize, i: usize) -> u64 { get(&p,item(&p,get(&p,func(&p,fid),FUNC_PARAMS),i),PARAM_MODE) }
+
+pub fn parameter(p: &Image, fid: usize, i: usize) -> u64 {
+    let f = func(&p,fid);
+    let local = get(&p,item(&p,get(&p,f,FUNC_PARAMS),i),PARAM_LOCAL) as usize;
+    get(&p,item(&p,get(&p,f,FUNC_LOCALS),local),LOCALDECL_TY)
+}
+
+// The name was read as MODULE::FN, so the first separator is the only one.
+pub fn function(p: &Image, name: &[u8]) -> usize {
+    let cut = std::bytes::find(&name,b"::",0);
+    if cut+2 > name.len() { return NOWHERE; }
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let q = get(&p,item(&p,fns,i),FUNC_NAME);
+        if image::is_text(&p,get(&p,q,QNAME_MODULE),&name[0..cut])
+            && image::is_text(&p,get(&p,q,QNAME_NAME),&name[cut+2..name.len()]) { return i; }
+    }
+    NOWHERE
+}
+
+fn mark(seen: &mut [u8], id: usize) { seen[id] = 1; }
+
+fn add(list: &mut Vec<usize>, seen: &mut Vec<u8>, id: usize) uses alloc {
+    if seen[id] != 0 { return; }
+    mark(&mut seen,id);
+    core_types::append_index(&mut list,id);
+}
+
+// Add the functions that a body calls. False for a statement that a pure
+// function cannot have.
+fn callees(p: &Image, fid: usize, list: &mut Vec<usize>, seen: &mut Vec<u8>) -> bool uses alloc {
+    let body = get(&p,func(&p,fid),FUNC_BODY);
+    if body == 0 { return false; }
+    let mut all: Vec<u64> = vec_new();
+    core_types::statements(&p,body-1,&mut all);
+    let mut good = true;
+    for i in 0usize..all.len() {
+        let kind = get(&p,all[i],STMT_KIND);
+        let k = tag(&p,kind);
+        if k == STMTKIND_SPAWN || k == STMTKIND_WITHLOCK { good = false; }
+        if k != STMTKIND_CALL { continue; }
+        let call = payload(&p,kind);
+        let args = get(&p,call,STMTCALL_ARGS);
+        for j in 0usize..len(&p,args) { if tag(&p,item(&p,args,j)) == ARG_SCRATCH { good = false; } }
+        add(&mut list,&mut seen,payload(&p,get(&p,call,STMTCALL_CALLEE)) as usize);
+    }
+    good
+}
+
+fn unseen(p: &Image) -> Vec<u8> uses alloc {
+    let mut seen: Vec<u8> = vec_new();
+    for i in 0usize..len(&p,get(&p,p.root,PROGRAM_FNS)) { core_types::append_byte(&mut seen,0u8); }
+    seen
+}
+
+pub fn pure(p: &Image, root: usize) -> bool uses alloc {
+    let mut seen = unseen(&p);
+    let mut list: Vec<usize> = vec_new();
+    add(&mut list,&mut seen,root);
+    let mut at = 0usize;
+    while at < list.len() {
+        let id = list[at];
+        let f = func(&p,id);
+        if tests(&p,id) || get(&p,f,FUNC_PARTIAL) == 1 || len(&p,get(&p,f,FUNC_EFFECTS)) != 0
+            || get(&p,f,FUNC_INTRINSIC) != 0 { return false; }
+        if !callees(&p,id,&mut list,&mut seen) { return false; }
+        at += 1;
+    }
+    true
+}
+
+pub fn reaches(p: &Image, from: usize, wanted: usize) -> bool uses alloc {
+    let mut seen = unseen(&p);
+    let mut list: Vec<usize> = vec_new();
+    add(&mut list,&mut seen,from);
+    let mut at = 0usize;
+    while at < list.len() {
+        if list[at] == wanted { return true; }
+        let here = list[at];
+        let _pure = callees(&p,here,&mut list,&mut seen);
+        at += 1;
+    }
+    false
+}
+
+fn prelude(p: &Image, name: u64, short: &[u8]) -> bool {
+    image::is_text(&p,get(&p,name,QNAME_MODULE),b"prelude")
+        && (short.len() == 0 || image::is_text(&p,get(&p,name,QNAME_NAME),&short))
+}
+
+// The vector in `Result<Vec<..>, AllocError>`, or the type itself.
+fn owned(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != TY_ENUM { return ty; }
+    let def = core_types::type_def(&p,payload(&p,ty));
+    if tag(&p,def) != TYPEDEF_ENUM { return 0; }
+    let e = payload(&p,def);
+    let origin = get(&p,e,ENUMDEF_ORIGIN);
+    let variants = get(&p,e,ENUMDEF_VARIANTS);
+    if origin != TYPEORIGIN_INSTANCE+1 || !prelude(&p,get(&p,e,ENUMDEF_NAME),b"") || len(&p,variants) != 2
+        || !image::is_text(&p,item(&p,variants,0),b"Ok") || !image::is_text(&p,item(&p,variants,1),b"Err") { return 0; }
+    let good = core_types::payload_list(&p,e,0);
+    let bad = core_types::payload_list(&p,e,1);
+    if len(&p,good) != 1 || len(&p,bad) != 1 || tag(&p,item(&p,bad,0)) != TY_STRUCT { return 0; }
+    let error = core_types::type_def(&p,payload(&p,item(&p,bad,0)));
+    if tag(&p,error) != TYPEDEF_STRUCT { return 0; }
+    let s = payload(&p,error);
+    if !prelude(&p,get(&p,s,STRUCTDEF_NAME),b"AllocError") || len(&p,get(&p,s,STRUCTDEF_FIELDS)) != 0 { return 0; }
+    item(&p,good,0)
+}
+
+pub fn makes_rows(p: &Image, ty: u64) -> bool {
+    let vector = owned(&p,ty);
+    if vector == 0 || tag(&p,vector) != TY_VEC { return false; }
+    let row = payload(&p,vector);
+    if core_types::is_int(&p,row,INTTY_U8) { return true; }
+    if tag(&p,row) != TY_ARRAY || !core_types::is_int(&p,core_types::ty_child(&p,row),INTTY_U8) { return false; }
+    let width = core_types::ty_ordinal(&p,row);
+    width >= 1 && width <= MOST_CHANNELS
+}
+
+pub fn signature(p: &Image, fid: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let n = arity(&p,fid);
+    let mut erased = false;
+    let mut changed = false;
+    for i in 0usize..n {
+        if mode(&p,fid,i) == PARAMMODE_GHOST { erased = true; }
+        if mode(&p,fid,i) == PARAMMODE_REFMUT { changed = true; }
+    }
+    if guarded(&p,fid) { put(&mut problem,b"general learning needs functions without preconditions"); }
+    else if n == 0 { put(&mut problem,b"learning needs at least one input"); }
+    else if erased { put(&mut problem,b"learning requires executable parameters"); }
+    else if changed {
+        put(&mut problem,b"learning accepts only values and shared references in this mode. For mutable transitions use learn --synthesize with --equivalence full-state or --equivalence lean-full-state");
+    }
+    problem.len() == 0
+}
+
+pub fn axis_name(axis: u64, out: &mut Vec<u8>) uses alloc {
+    if axis == TRUTH { put(&mut out,b"bool"); }
+    else if axis == int_heap::BIGINT { put(&mut out,b"BigInt"); }
+    else if axis == int_heap::BIGUINT { put(&mut out,b"BigUint"); }
+    else { core_types::int_name(axis,&mut out); }
+}
+
+const VARIANTS: [u8; 136] = b"Unit Bool Int Array Slice Option Struct Enum Refined MathInt MathNat Seq Box Vec Shared Mutex Atomic Task MathMap MathSet BigInt BigUint";
+const WIDTHS: [u8; 49] = b"U8 U16 U32 U64 Usize I8 I16 I32 I64 U128 I128 - -";
+
+pub fn describe(p: &Image, ty: u64, out: &mut Vec<u8>, fuel: usize) uses alloc decreases fuel {
+    assert fuel > 0;
+    let k = tag(&p,ty);
+    core_types::put_word(&VARIANTS,k,&mut out);
+    if k == TY_BOOL || k == core_ids::TY_UNIT || k == core_ids::TY_MATHINT || k == core_ids::TY_MATHNAT
+        || k == TY_BIGINT || k == TY_BIGUINT { return; }
+    put(&mut out,b"(");
+    if k == TY_INT { core_types::put_word(&WIDTHS,payload(&p,ty),&mut out); }
+    else if k >= TY_STRUCT && k <= TY_REFINED {
+        put(&mut out,b"TypeId(");
+        put_number(payload(&p,ty),&mut out);
+        put(&mut out,b")");
+    }
+    else if k == TY_ARRAY {
+        describe(&p,core_types::ty_child(&p,ty),&mut out,fuel-1);
+        put(&mut out,b", ");
+        put_number(core_types::ty_ordinal(&p,ty),&mut out);
+    }
+    else if k == TY_MATHMAP {
+        let pair = payload(&p,ty);
+        describe(&p,get(&p,pair,0),&mut out,fuel-1);
+        put(&mut out,b", ");
+        describe(&p,get(&p,pair,core_ids::MAPTY_1),&mut out,fuel-1);
+    }
+    else { describe(&p,payload(&p,ty),&mut out,fuel-1); }
+    put(&mut out,b")");
+}
+
+// Add the coordinates of one type. A type that is too large is refused
+// before it is unfolded.
+fn unfold(p: &Image, ty: u64, out: &mut Vec<u64>, problem: &mut Vec<u8>, left: usize) -> bool uses alloc decreases left {
+    if out.len() >= MOST_AXES {
+        put(&mut problem,b"minimization supports at most 256 input coordinates");
+        return false;
+    }
+    if left == 0 {
+        put(&mut problem,b"learning supports up to 32 levels of nesting");
+        return false;
+    }
+    let k = tag(&p,ty);
+    if k == TY_BOOL { append(&mut out,TRUTH); return true; }
+    if k == TY_INT { append(&mut out,payload(&p,ty)); return true; }
+    if k == TY_BIGINT { append(&mut out,int_heap::BIGINT); return true; }
+    if k == TY_BIGUINT { append(&mut out,int_heap::BIGUINT); return true; }
+    if k == TY_ARRAY && core_types::ty_ordinal(&p,ty) != 0 {
+        let inner = core_types::ty_child(&p,ty);
+        for i in 0u64..core_types::ty_ordinal(&p,ty) { if !unfold(&p,inner,&mut out,&mut problem,left-1) { return false; } }
+        return true;
+    }
+    if k == TY_STRUCT {
+        let s = payload(&p,core_types::type_def(&p,payload(&p,ty)));
+        let fields = get(&p,s,STRUCTDEF_FIELDS);
+        if get(&p,s,STRUCTDEF_COPY) == 0 || get(&p,s,STRUCTDEF_LINEAR) != 0 || get(&p,s,STRUCTDEF_ORIGIN) != 0 || len(&p,fields) == 0 {
+            put(&mut problem,b"learning requires a nonempty named Copy struct, got ");
+            put_name(&p,get(&p,s,STRUCTDEF_NAME),&mut problem);
+            return false;
+        }
+        for i in 0usize..len(&p,fields) {
+            if !unfold(&p,int_types::field_type(&p,fields,i),&mut out,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    put(&mut problem,b"unsupported type ");
+    describe(&p,ty,&mut problem,1024);
+    put(&mut problem,b", expected bool, an integer, a nonempty fixed array or a Copy struct");
+    false
+}
+
+pub fn axes(p: &Image, fid: usize, problem: &mut Vec<u8>) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..arity(&p,fid) { if !unfold(&p,parameter(&p,fid,i),&mut out,&mut problem,MOST_LEVELS) { break; } }
+    out
+}
+
+// The search only proposes values of the coordinate's type, in the form of
+// lmin_wide. The heap holds a magnitude in the same words.
+fn scalar(h: &mut Heap, ty: u64, text: &[u8]) -> V uses alloc {
+    if ty == TRUTH { return int_heap::boolean(!(text.len() == 1 && text[0] == 48)); }
+    let mut w: Vec<u64> = vec_new();
+    if !lmin_wide::read_hex(&text,&mut w) { return V { t: 0, d: 0 }; }
+    let negative = text[0] == 45;
+    let n = w.len();
+    if n <= 2 {
+        let high = if n == 2 { w[1] as u128 } else { 0u128 };
+        return int_heap::from_magnitude(&mut h,ty,negative,(high << 64) | (w[0] as u128));
+    }
+    let d = int_heap::block(&mut h,n,n as u64);
+    for i in 0usize..n { h.cells[(d as usize)+int_heap::HEAD+i] = w[i]; }
+    V { t: int_heap::BIG | (ty << 8) | (if negative { int_heap::NEGATIVE } else { 0u64 }), d: d }
+}
+
+pub fn put_result(h: &Heap, v: V, out: &mut Vec<u8>) uses alloc {
+    let negative = int_heap::is_negative(v);
+    let mut w: Vec<u64> = vec_new();
+    if v.t & 31 == int_heap::BIG {
+        let n = int_heap::len(&h,v.d);
+        let room = vec_try_reserve(&mut w,n);
+        assert room;
+        for i in 0usize..n { vec_push(&mut w,h.cells[(v.d as usize)+int_heap::HEAD+i]); }
+    } else {
+        // A negative value is the payload less 2^64.
+        let room = vec_try_reserve(&mut w,2);
+        assert room;
+        vec_push(&mut w,if negative { 0u64 -% v.d } else { v.d });
+        if negative && v.d == 0 { vec_push(&mut w,1); }
+    }
+    lmin_wide::put_hex(&mut out,negative,&w);
+}
+
+pub fn argument(h: &mut Heap, p: &Image, ty: u64, row: &[u8], ends: &[usize], k: &mut usize) -> V uses alloc {
+    let g = tag(&p,ty);
+    let fixed = g == TY_ARRAY;
+    if !fixed && g != TY_STRUCT {
+        let start = if k == 0 { 0usize } else { ends[k-1] };
+        let axis = if g == TY_BOOL { TRUTH } else if g == TY_BIGINT { int_heap::BIGINT } else if g == TY_BIGUINT { int_heap::BIGUINT }
+            else { payload(&p,ty) };
+        let stop = ends[k];
+        k = k+1;
+        return scalar(&mut h,axis,&row[start..stop]);
+    }
+    let id = payload(&p,ty);
+    let fields = if fixed { 0u64 } else { int_types::struct_fields(&p,id) };
+    let n = if fixed { core_types::ty_ordinal(&p,ty) as usize } else { len(&p,fields) };
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    // A block that is taken from the free list still holds old cells.
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: 0, d: 0 }); }
+    for i in 0usize..n {
+        let inner = if fixed { core_types::ty_child(&p,ty) } else { int_types::field_type(&p,fields,i) };
+        let v = argument(&mut h,&p,inner,&row,&ends,&mut k);
+        int_heap::set(&mut h,d,i,v);
+    }
+    if fixed { return V { t: int_heap::ARRAY, d: d }; }
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}

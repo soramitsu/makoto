@@ -1,0 +1,143 @@
+use cmd_kind::Kind;
+use cmd_fields::{Layout, Side};
+use learn_exact_model::Model;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// The callable interface shared by the body and its specification.
+pub struct Signature {
+    /// From the opening parenthesis up to the result type.
+    pub parameters: Vec<u8>,
+    pub returned: Vec<u8>,
+    pub names: Vec<Vec<u8>>,
+}
+
+/// The source of a fitted function.
+pub struct Emitted {
+    /// Including the braces.
+    pub body: Vec<u8>,
+    pub helpers: Vec<u8>,
+    pub helper_names: Vec<Vec<u8>>,
+    /// One postcondition per output, without `ensures`.
+    pub clauses: Vec<Vec<u8>>,
+}
+
+/// The names in the function that compares both versions: its own, and those of the two results.
+pub struct Names {
+    pub own: Vec<u8>,
+    pub original: Vec<u8>,
+    pub learned: Vec<u8>,
+}
+
+/// One parameter for each input column of a table, as in `columns` of `cmd_fields`.
+pub fn signature(inputs: &[Kind], outputs: &[Kind]) -> Result<Signature, Failure>
+    uses alloc
+    ensures outputs.len() == 0 ==> is_err(result);
+
+example signature([], []) == Err(Failure { kind: Error::Shape, text: [] });
+example signature([], []) != Ok(Signature { parameters: [], returned: [], names: [] });
+
+/// `base`, or `base` with the first number from 2 on that makes it differ from every name in
+/// `taken`, where it is added.
+pub fn fresh(taken: &mut Vec<Vec<u8>>, base: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures is_ok(result) ==> taken.len() == old(taken).len() + 1;
+
+example fresh([] => [[97]], "a") == Ok([97]);
+example fresh([] => [], "a") != Ok([97]);
+
+/// Turn one model for each output into a body and matching postconditions. The names of the
+/// helpers are added to `taken`. The body computes in `BigInt` and clamps to the result type in
+/// explicit branches. It uses `BigUint` directly only when no step can subtract. The
+/// postcondition spells out the same formula, so the proof covers the arithmetic and every
+/// checked conversion for all inputs. Without outputs every part is empty.
+pub fn emit(
+    l: &Layout,
+    s: &Signature,
+    target: &[u8],
+    taken: &mut Vec<Vec<u8>>,
+    models: &[Model],
+) -> Result<Emitted, Failure>
+    uses alloc
+    ensures models.len() != l.outputs.kinds.len() ==> is_err(result)
+    ensures models.len() == 0
+        ==> match result {
+            Ok(e) => e.body.len() == 0,
+            Err(_) => true,
+        };
+
+example emit(
+    Layout {
+        names: [],
+        inputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+        outputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    },
+    Signature { parameters: [], returned: [], names: [] },
+    "f",
+    [] => [],
+    [],
+) == Ok(Emitted { body: [], helpers: [], helper_names: [], clauses: [] });
+example emit(
+    Layout {
+        names: [],
+        inputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+        outputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    },
+    Signature { parameters: [], returned: [], names: [] },
+    "f",
+    [] => [],
+    [],
+) != Ok(Emitted { body: [65], helpers: [], helper_names: [], clauses: [] });
+
+/// Reserve the names for the function that compares both versions.
+pub fn reserved(taken: &mut Vec<Vec<u8>>, learned: &[u8]) -> Result<Names, Failure>
+    uses alloc
+    ensures is_ok(result) ==> taken.len() == old(taken).len() + 3;
+
+example reserved([] => [], "g") admits Err(Failure { kind: Error::Memory, text: [] });
+example reserved([] => [], "g") forbids Ok(Names { own: [], original: [], learned: [] });
+
+/// Append a private function that calls both versions. Its postcondition bounds their difference
+/// on every eligible input, using only their two contracts.
+pub fn put_agreement(
+    l: &Layout,
+    s: &Signature,
+    names: &Names,
+    original: &[u8],
+    learned: &[u8],
+    demands: &[Vec<u8>],
+    max_error: BigInt,
+    out: &mut Buffer,
+)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example put_agreement(
+    Layout {
+        names: [],
+        inputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+        outputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    },
+    Signature { parameters: [], returned: [], names: [] },
+    Names { own: [], original: [], learned: [] },
+    "f",
+    "g",
+    [],
+    0,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_agreement(
+    Layout {
+        names: [],
+        inputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+        outputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    },
+    Signature { parameters: [], returned: [], names: [] },
+    Names { own: [], original: [], learned: [] },
+    "f",
+    "g",
+    [],
+    0,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();

@@ -1,0 +1,44 @@
+// Modules: soranet_session
+// The ciphertext at the relay boundary. Expected bytes come from the message
+// positions, and the verdict from a scan of the message itself.
+fn compare(msg: &[u8], n: &mut usize) uses io {
+    let mut kem: [u8; 1088] = [0; 1088];
+    for i in 0usize..1088 { kem[i] = ((i * 53 + 99) % 256) as u8; }
+    let answer: bool = soranet_session::trial_relay(&msg, &mut kem);
+    let whole: bool = msg.len() >= 1302;
+    let mut some: bool = false;
+    let mut good: bool = true;
+    for i in 0usize..1088 {
+        let mut want: u8 = ((i * 53 + 99) % 256) as u8;
+        if whole { want = msg[214 + i]; }
+        if whole && want != 0 { some = true; }
+        if kem[i] != want { good = false; }
+    }
+    trial::check(good && answer == some, b"soranet_session::relay_ciphertext", &mut n);
+}
+
+pub fn run() uses io {
+    let mut n: usize = 0;
+    let sizes: [usize; 10] = [0, 1, 213, 214, 215, 1300, 1301, 1302, 1303, 4096];
+    let mut long: [u8; 4096] = [0; 4096];
+    for i in 0usize..4096 { long[i] = ((i * 13 + 37) % 256) as u8; }
+    for k in 0usize..10 { compare(&long[0..sizes[k]], &mut n); }
+    let places: [usize; 8] = [0, 213, 214, 215, 756, 1300, 1301, 1302];
+    let mut msg: [u8; 1303] = [0; 1303];
+    for k in 0usize..8 {
+        msg[places[k]] = 255;
+        compare(&msg, &mut n);
+        msg[places[k]] = 0;
+    }
+    compare(&msg[0..1302], &mut n);
+    // A single set bit at any position in the payload must suffice. Vary
+    // the bit to exercise all eight positions without changing the frame.
+    let mut bit: u8 = 1;
+    for at in 0usize..1088 {
+        msg[214 + at] = bit;
+        compare(&msg[0..1302], &mut n);
+        msg[214 + at] = 0;
+        if bit == 128 { bit = 1; } else { bit = bit * 2; }
+    }
+    trial::matched(b"soranet_session::relay_ciphertext", n);
+}

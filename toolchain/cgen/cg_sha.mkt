@@ -1,0 +1,628 @@
+// The SHA-256 transitions that a fixed implementation can replace. Equal
+// spellings of a rotation, a wrapping sum, Ch, Maj and an exclusive or of
+// rotations take one form before the graph is hashed. The hash still binds
+// every other operation, operand, type, call, store and check.
+use image::Image;
+use image::get;
+use image::set;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use wire::Layout;
+use cg_unit::push;
+use core_ids::ARG_VALUE;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U8;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_TY;
+use core_ids::OPERAND_COPY;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PROJ_INDEX;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVBINARY_SIZE;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_SIZE;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_SIZE;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::RVUNARY_SIZE;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SIZE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTBOUNDSCHECK_SIZE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_SIZE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMT_KIND;
+use core_ids::TY_UNIT;
+use core_ids::UNOP_BITNOT;
+
+const MAX_OPS: usize = 8;
+
+// ---- Building statements ---------------------------------------------------
+
+// Records are written with their fields in the schema's order.
+
+fn copy_of(img: &mut Image, id: u64) -> Option<u64> uses alloc {
+    let o = [OPERAND_COPY,id];
+    image::node(&mut img,&o)
+}
+
+// Give a statement of the graph another form. Its own block is not shared.
+fn replace(img: &mut Image, s: u64, kind: u64, part: u64) -> Option<()> uses alloc {
+    let pair = [kind,part];
+    let form = image::node(&mut img,&pair)?;
+    set(&mut img,s,STMT_KIND,form);
+    Some(())
+}
+
+fn let_rvalue(img: &mut Image, s: u64, dst: u64, kind: u64, value: u64) -> Option<()> uses alloc {
+    let pair = [kind,value];
+    let rv = image::node(&mut img,&pair)?;
+    let part = [dst,rv];
+    let r = image::node(&mut img,&part)?;
+    replace(&mut img,s,STMTKIND_LET,r)
+}
+
+fn let_operands(img: &mut Image, s: u64, dst: u64, op: u64, a: u64, b: u64) -> Option<()> uses alloc {
+    let r = [a,op,b];
+    let v = image::node(&mut img,&r)?;
+    let_rvalue(&mut img,s,dst,RVALUE_BINARY,v)
+}
+
+fn let_binary(img: &mut Image, s: u64, dst: u64, op: u64, a: u64, b: u64) -> Option<()> uses alloc {
+    let x = copy_of(&mut img,a)?;
+    let y = copy_of(&mut img,b)?;
+    let_operands(&mut img,s,dst,op,x,y)
+}
+
+fn is_step(p: &Image, s: u64, dst: u64, op: u64, a: u64, b: u64) -> bool {
+    cg_core::is_binary(&p,s,op) && cg_core::dst(&p,s) == dst && cg_core::copies(&p,cg_core::lhs(&p,s),a)
+        && cg_core::copies(&p,cg_core::rhs(&p,s),b)
+}
+
+// ---- The rotation ----------------------------------------------------------
+
+fn is_complement(p: &Image, s: u64, dst: u64) -> bool {
+    (cg_core::is_binary(&p,s,BINOP_SUB) || cg_core::is_binary(&p,s,BINOP_SUBWRAP)) && cg_core::dst(&p,s) == dst
+        && cg_core::is_value(&p,cg_core::lhs(&p,s),32,INTTY_U32) && cg_core::copies(&p,cg_core::rhs(&p,s),1)
+}
+
+fn combines(p: &Image, s: u64, a: u64, b: u64) -> bool {
+    let ops = [BINOP_BITOR,BINOP_BITXOR,BINOP_ADDWRAP];
+    for i in 0usize..3 { if is_step(&p,s,5,ops[i],a,b) || is_step(&p,s,5,ops[i],b,a) { return true; } }
+    false
+}
+
+// The compression calls the helper only with literal counts from 1 to 31.
+// Then the subtraction cannot fail and the two shifts have disjoint bits.
+// Slots 0 and 1 are the word and the count, 5 is the result.
+fn rotation(img: &mut Image, f: u64) -> Option<()> uses alloc {
+    let body = cg_core::body(&img,f);
+    if len(&img,body) != 5 { return None; }
+    let a = item(&img,body,0);
+    let b = item(&img,body,1);
+    let c = item(&img,body,2);
+    let join = item(&img,body,3);
+    let leave = item(&img,body,4);
+    if cg_core::kind(&img,leave) != STMTKIND_RETURN { return None; }
+    let value = get(&img,cg_core::part(&img,leave),STMTRETURN_VALUE);
+    if value == 0 || !cg_core::copies(&img,value-1,5) { return None; }
+    let first = is_step(&img,a,2,BINOP_SHR,0,1) && is_complement(&img,b,3) && is_step(&img,c,4,BINOP_SHLWRAP,0,3)
+        && combines(&img,join,2,4);
+    let second = is_complement(&img,a,2) && is_step(&img,b,3,BINOP_SHLWRAP,0,2) && is_step(&img,c,4,BINOP_SHR,0,1)
+        && combines(&img,join,3,4);
+    if !first && !second { return None; }
+    let width = if first { cg_core::lhs(&img,b) } else { cg_core::lhs(&img,a) };
+    let_binary(&mut img,a,2,BINOP_SHR,0,1)?;
+    let count = copy_of(&mut img,1)?;
+    let_operands(&mut img,b,3,BINOP_SUB,width,count)?;
+    let_binary(&mut img,c,4,BINOP_SHLWRAP,0,3)?;
+    let_binary(&mut img,join,5,BINOP_BITOR,2,4)
+}
+
+// ---- Local expressions -----------------------------------------------------
+
+struct Slots { f: u64, params: u64, reads: Vec<u64>, removed: Vec<u64> }
+
+fn is_word(p: &Image, t: &Slots, id: u64) -> bool {
+    if id < t.params || id as usize >= t.reads.len() { return false; }
+    let v = item(&p,get(&p,t.f,FUNC_LOCALS),id as usize);
+    get(&p,v,LOCALDECL_GHOST) == 0 && cg_core::is_int_type(&p,get(&p,v,LOCALDECL_TY),INTTY_U32)
+}
+
+fn is_fresh(p: &Image, t: &Slots, id: u64) -> bool { is_word(&p,&t,id) && !cg_core::is_mutable(&p,t.f,id) }
+
+// One read inside an expression whose slots start at `first`.
+fn leaf(p: &Image, t: &Slots, o: u64, first: u64, dst: u64, leaves: &mut Vec<u64>, consumed: &mut Vec<u64>) -> bool uses alloc {
+    if !cg_core::is_copy(&p,o) { return false; }
+    let id = payload(&p,o);
+    if !is_word(&p,&t,id) { return false; }
+    if id < first {
+        // Keep the leaves sorted.
+        let mut i = leaves.len();
+        push(&mut leaves,id);
+        while i > 0 && leaves[i-1] > id {
+            let v = leaves[i-1];
+            leaves[i] = v;
+            i -= 1;
+        }
+        leaves[i] = id;
+        return true;
+    }
+    if id >= dst || t.reads[id as usize] != 1 { return false; }
+    consumed[(id-first) as usize] = 1;
+    true
+}
+
+// n statements that write fresh consecutive slots, read only slots, and
+// give nothing but the last value to the rest of the function. An outside
+// word can occur any number of times.
+fn is_tree(p: &Image, t: &Slots, list: u64, at: usize, n: usize, leaves: &mut Vec<u64>) -> bool uses alloc {
+    cg_text::cut(&mut leaves,0);
+    let mut consumed: Vec<u64> = vec_new();
+    for _i in 0usize..n { push(&mut consumed,0); }
+    let first = cg_core::dst(&p,item(&p,list,at));
+    for i in 0usize..n {
+        let s = item(&p,list,at+i);
+        let dst = cg_core::dst(&p,s);
+        if !is_fresh(&p,&t,dst) || dst != first+(i as u64) { return false; }
+        if cg_core::is_let(&p,s,RVALUE_UNARY) {
+            if get(&p,cg_core::rv(&p,s),RVUNARY_OP) != UNOP_BITNOT { return false; }
+            if !leaf(&p,&t,get(&p,cg_core::rv(&p,s),RVUNARY_ARG),first,dst,&mut leaves,&mut consumed) { return false; }
+        } else {
+            if !cg_core::is_let(&p,s,RVALUE_BINARY) { return false; }
+            if !leaf(&p,&t,cg_core::lhs(&p,s),first,dst,&mut leaves,&mut consumed) { return false; }
+            if !leaf(&p,&t,cg_core::rhs(&p,s),first,dst,&mut leaves,&mut consumed) { return false; }
+        }
+    }
+    for i in 0usize..n-1 { if consumed[i] == 0 { return false; } }
+    true
+}
+
+fn column(o: u64, leaves: &[u64], first: u64, bits: &[u64]) -> u64 {
+    if o == leaves[0] { return 170; }
+    if o == leaves[1] { return 204; }
+    if o == leaves[2] { return 240; }
+    bits[(o-first) as usize]
+}
+
+// A bit of the result depends on the same bit of three words, so eight
+// columns decide it. Return 3 for Ch, 4 for Maj, which is also the number of
+// statements in the common form, or 0.
+fn mask(p: &Image, t: &Slots, list: u64, at: usize, n: usize, leaves: &mut Vec<u64>) -> usize uses alloc {
+    if !is_tree(&p,&t,list,at,n,&mut leaves) { return 0; }
+    let mut i = 1usize;
+    while i < leaves.len() {
+        if leaves[i] == leaves[i-1] { let gone = vec_remove(&mut leaves,i); } else { i += 1; }
+    }
+    if leaves.len() != 3 { return 0; }
+    let first = cg_core::dst(&p,item(&p,list,at));
+    let mut bits = [0u64;MAX_OPS];
+    for k in 0usize..n {
+        let s = item(&p,list,at+k);
+        if cg_core::is_let(&p,s,RVALUE_UNARY) {
+            bits[k] = 255 ^ column(payload(&p,get(&p,cg_core::rv(&p,s),RVUNARY_ARG)),&leaves,first,&bits);
+        } else {
+            let x = column(payload(&p,cg_core::lhs(&p,s)),&leaves,first,&bits);
+            let y = column(payload(&p,cg_core::rhs(&p,s)),&leaves,first,&bits);
+            let op = cg_core::binop(&p,s);
+            if op == BINOP_BITAND { bits[k] = x & y; }
+            else if op == BINOP_BITOR { bits[k] = x | y; }
+            else if op == BINOP_BITXOR { bits[k] = x ^ y; }
+            else { return 0; }
+        }
+    }
+    if n >= 3 && bits[n-1] == 216 { return 3; }
+    if n >= 4 && bits[n-1] == 232 { return 4; }
+    0
+}
+
+fn is_bitwise(p: &Image, s: u64) -> bool {
+    if cg_core::is_let(&p,s,RVALUE_UNARY) { return get(&p,cg_core::rv(&p,s),RVUNARY_OP) == UNOP_BITNOT; }
+    if !cg_core::is_let(&p,s,RVALUE_BINARY) { return false; }
+    let op = cg_core::binop(&p,s);
+    op == BINOP_BITAND || op == BINOP_BITOR || op == BINOP_BITXOR
+}
+
+// n calls of the rotation on one word, joined only by exclusive or, where
+// nothing else sees the parts. Sort them by count. False changes nothing.
+fn rotations(img: &mut Image, t: &Slots, list: u64, at: usize, n: usize) -> Option<bool> uses alloc {
+    if at+n > len(&img,list) { return Some(false); }
+    let head = cg_core::part(&img,item(&img,list,at));
+    if get(&img,head,STMTCALL_DST) == 0 { return Some(false); }
+    let first = get(&img,head,STMTCALL_DST)-1;
+    let args = get(&img,head,STMTCALL_ARGS);
+    if len(&img,args) == 0 || tag(&img,item(&img,args,0)) != ARG_VALUE || !cg_core::is_copy(&img,payload(&img,item(&img,args,0))) { return Some(false); }
+    let word = payload(&img,payload(&img,item(&img,args,0)));
+    if !is_word(&img,&t,word) || word >= first { return Some(false); }
+    let mut calls: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let s = item(&img,list,at+i);
+        let mut dst = 0u64;
+        if cg_core::kind(&img,s) == STMTKIND_CALL {
+            // Every call here has a word and a literal count. See `counted`.
+            let r = cg_core::part(&img,s);
+            if get(&img,r,STMTCALL_DST) == 0 { return Some(false); }
+            dst = get(&img,r,STMTCALL_DST)-1;
+            if payload(&img,payload(&img,item(&img,get(&img,r,STMTCALL_ARGS),0))) != word { return Some(false); }
+            let mut k = calls.len();
+            push(&mut calls,r);
+            while k > 0 && rotation_count(&img,calls[k-1]) > rotation_count(&img,r) {
+                let v = calls[k-1];
+                calls[k] = v;
+                k -= 1;
+            }
+            calls[k] = r;
+        } else {
+            if !cg_core::is_binary(&img,s,BINOP_BITXOR) { return Some(false); }
+            dst = cg_core::dst(&img,s);
+            let a = cg_core::lhs(&img,s);
+            let b = cg_core::rhs(&img,s);
+            if !cg_core::is_copy(&img,a) || !cg_core::is_copy(&img,b) || payload(&img,a) < first || payload(&img,a) >= dst
+                || payload(&img,b) < first || payload(&img,b) >= dst { return Some(false); }
+        }
+        if !is_fresh(&img,&t,dst) || dst != first+(i as u64) || (i+1 < n && t.reads[dst as usize] != 1) { return Some(false); }
+    }
+    if 2*calls.len() != n+1 { return Some(false); }
+    let mut dst = first;
+    let mut to = at;
+    for i in 0usize..calls.len() {
+        let prior = dst;
+        if i != 0 { dst += 1; }
+        let r = image::block(&mut img,STMTCALL_SIZE)? as u64;
+        for k in 0usize..STMTCALL_SIZE { let v = get(&img,calls[i],k); set(&mut img,r,k,v); }
+        set(&mut img,r,STMTCALL_DST,dst+1);
+        let s = item(&img,list,to);
+        replace(&mut img,s,STMTKIND_CALL,r)?;
+        to += 1;
+        if i != 0 {
+            let join = item(&img,list,to);
+            let_binary(&mut img,join,dst+1,BINOP_BITXOR,prior,dst)?;
+            dst += 1;
+            to += 1;
+        }
+    }
+    Some(true)
+}
+fn rotation_count(p: &Image, r: u64) -> i128 {
+    match cg_core::int_value(&p,payload(&p,item(&p,get(&p,r,STMTCALL_ARGS),1))) { Some(n) => n, None => 0-1, }
+}
+
+// Replace n statements by the common form of Ch or Maj, which keeps the last
+// slots. The order of the inputs matters for Ch, and the hash binds it.
+fn rewrite_mask(img: &mut Image, t: &mut Slots, list: u64, at: usize, n: usize, keep: usize, leaves: &[u64]) -> Option<()> uses alloc {
+    let drop = n-keep;
+    for i in 0usize..drop { let id = cg_core::dst(&img,item(&img,list,at+i)); t.removed[id as usize] = 1; }
+    let size = len(&img,list);
+    for i in at..size-drop { let s = item(&img,list,i+drop); set(&mut img,list,i+1,s); }
+    set(&mut img,list,0,(size-drop) as u64);
+    let a = leaves[0];
+    let b = leaves[1];
+    let c = leaves[2];
+    let first = cg_core::dst(&img,item(&img,list,at));
+    let s0 = item(&img,list,at);
+    let s1 = item(&img,list,at+1);
+    let s2 = item(&img,list,at+2);
+    if keep == 3 {
+        let_binary(&mut img,s0,first,BINOP_BITXOR,b,c)?;
+        let_binary(&mut img,s1,first+1,BINOP_BITAND,a,first)?;
+        return let_binary(&mut img,s2,first+2,BINOP_BITXOR,c,first+1);
+    }
+    let s3 = item(&img,list,at+3);
+    let_binary(&mut img,s0,first,BINOP_BITXOR,a,b)?;
+    let_binary(&mut img,s1,first+1,BINOP_BITXOR,a,c)?;
+    let_binary(&mut img,s2,first+2,BINOP_BITAND,first,first+1)?;
+    let_binary(&mut img,s3,first+3,BINOP_BITXOR,a,first+2)
+}
+
+fn normalize(img: &mut Image, t: &mut Slots, list: u64, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let mut leaves: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < len(&img,list) {
+        let s = item(&img,list,i);
+        let k = cg_core::kind(&img,s);
+        if k == STMTKIND_WHILE {
+            let body = cg_core::loop_body(&img,s);
+            normalize(&mut img,&mut t,body,fuel-1)?;
+        } else if k == STMTKIND_CALL {
+            let five = rotations(&mut img,&t,list,i,5)?;
+            if five { i += 5; continue; }
+            let three = rotations(&mut img,&t,list,i,3)?;
+            if three { i += 3; continue; }
+        } else if cg_core::is_binary(&img,s,BINOP_ADDWRAP) {
+            // Only neighboring sums can be regrouped. None moves across a
+            // checked load.
+            let mut n = 1usize;
+            while n < MAX_OPS && i+n < len(&img,list) && cg_core::is_binary(&img,item(&img,list,i+n),BINOP_ADDWRAP) { n += 1; }
+            if is_tree(&img,&t,list,i,n,&mut leaves) {
+                let mut left = leaves[0];
+                for j in 0usize..n {
+                    let one = item(&img,list,i+j);
+                    let dst = cg_core::dst(&img,one);
+                    let_binary(&mut img,one,dst,BINOP_ADDWRAP,left,leaves[j+1])?;
+                    left = dst;
+                }
+                i += n;
+                continue;
+            }
+        } else if k == STMTKIND_LET {
+            let mut n = 0usize;
+            while n < MAX_OPS && i+n < len(&img,list) && is_bitwise(&img,item(&img,list,i+n)) { n += 1; }
+            if n >= 3 {
+                let keep = mask(&img,&t,list,i,n,&mut leaves);
+                if keep != 0 {
+                    rewrite_mask(&mut img,&mut t,list,i,n,keep,&leaves)?;
+                    i += keep;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(())
+}
+
+// ---- Dropped slots ---------------------------------------------------------
+
+// Slots get new numbers after the dropped ones are gone. `map` holds the new
+// number plus one. A form outside these algorithms is refused.
+fn renamed(map: &[u64], id: u64) -> Option<u64> {
+    if id as usize >= map.len() || map[id as usize] == 0 { return None; }
+    Some(map[id as usize]-1)
+}
+fn operand(img: &mut Image, map: &[u64], o: u64) -> Option<u64> uses alloc {
+    if cg_core::is_const(&img,o) { return Some(o); }
+    if !cg_core::is_copy(&img,o) { return None; }
+    let id = renamed(&map,payload(&img,o))?;
+    copy_of(&mut img,id)
+}
+fn place(img: &mut Image, map: &[u64], from: u64) -> Option<u64> uses alloc {
+    let id = renamed(&map,cg_core::place_local(&img,from))?;
+    let projs = cg_core::projections(&img,from);
+    let mut list: Vec<u64> = vec_new();
+    for i in 0usize..len(&img,projs) {
+        let one = item(&img,projs,i);
+        if tag(&img,one) != PROJ_INDEX { return None; }
+        let index = renamed(&map,payload(&img,one))?;
+        let pair = [PROJ_INDEX,index];
+        let to = image::node(&mut img,&pair)?;
+        push(&mut list,to);
+    }
+    let tail = image::list(&mut img,&list)?;
+    let r = [id,tail];
+    image::node(&mut img,&r)
+}
+
+fn copied(img: &mut Image, at: u64, size: usize) -> Option<u64> uses alloc {
+    let to = image::block(&mut img,size)? as u64;
+    for i in 0usize..size { let v = get(&img,at,i); set(&mut img,to,i,v); }
+    Some(to)
+}
+fn field(img: &mut Image, map: &[u64], r: u64, at: usize) -> Option<()> uses alloc {
+    let from = get(&img,r,at);
+    let v = operand(&mut img,&map,from)?;
+    set(&mut img,r,at,v);
+    Some(())
+}
+
+fn rvalue(img: &mut Image, map: &[u64], k: u64, v: u64) -> Option<u64> uses alloc {
+    if k == RVALUE_USE { return operand(&mut img,&map,v); }
+    if k == RVALUE_LOAD { return place(&mut img,&map,v); }
+    if k == RVALUE_ARRAY {
+        let mut list: Vec<u64> = vec_new();
+        for i in 0usize..len(&img,v) { let from = item(&img,v,i); let o = operand(&mut img,&map,from)?; push(&mut list,o); }
+        return image::list(&mut img,&list);
+    }
+    if k == RVALUE_BINARY {
+        let r = copied(&mut img,v,RVBINARY_SIZE)?;
+        field(&mut img,&map,r,RVBINARY_LHS)?;
+        field(&mut img,&map,r,RVBINARY_RHS)?;
+        return Some(r);
+    }
+    if k == RVALUE_UNARY { let r = copied(&mut img,v,RVUNARY_SIZE)?; field(&mut img,&map,r,RVUNARY_ARG)?; return Some(r); }
+    if k == RVALUE_CAST { let r = copied(&mut img,v,RVCAST_SIZE)?; field(&mut img,&map,r,RVCAST_ARG)?; return Some(r); }
+    if k == RVALUE_REPEAT { let r = copied(&mut img,v,RVREPEAT_SIZE)?; field(&mut img,&map,r,RVREPEAT_ELEM)?; return Some(r); }
+    None
+}
+
+fn rename(img: &mut Image, map: &[u64], list: u64, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    for i in 0usize..len(&img,list) {
+        let s = item(&img,list,i);
+        let k = cg_core::kind(&img,s);
+        if k == STMTKIND_LET {
+            let dst = renamed(&map,cg_core::dst(&img,s))?;
+            let form = tag(&img,get(&img,cg_core::part(&img,s),STMTLET_RV));
+            if form == RVALUE_NONE { return None; }
+            let from = cg_core::rv(&img,s);
+            let v = rvalue(&mut img,&map,form,from)?;
+            let_rvalue(&mut img,s,dst,form,v)?;
+        } else if k == STMTKIND_ASSIGN {
+            let from = cg_core::part(&img,s);
+            let r = copied(&mut img,from,STMTASSIGN_SIZE)?;
+            let at = get(&img,r,STMTASSIGN_PLACE);
+            let to = place(&mut img,&map,at)?;
+            set(&mut img,r,STMTASSIGN_PLACE,to);
+            field(&mut img,&map,r,STMTASSIGN_SRC)?;
+            replace(&mut img,s,k,r)?;
+        } else if k == STMTKIND_BOUNDSCHECK {
+            let from = cg_core::part(&img,s);
+            let r = copied(&mut img,from,STMTBOUNDSCHECK_SIZE)?;
+            let dst = renamed(&map,get(&img,r,STMTBOUNDSCHECK_DST))?;
+            set(&mut img,r,STMTBOUNDSCHECK_DST,dst);
+            let at = get(&img,r,STMTBOUNDSCHECK_PLACE);
+            let to = place(&mut img,&map,at)?;
+            set(&mut img,r,STMTBOUNDSCHECK_PLACE,to);
+            field(&mut img,&map,r,STMTBOUNDSCHECK_INDEX)?;
+            replace(&mut img,s,k,r)?;
+        } else if k == STMTKIND_WHILE {
+            let r = cg_core::part(&img,s);
+            let head = cg_core::head(&img,s);
+            rename(&mut img,&map,head,fuel-1)?;
+            field(&mut img,&map,r,STMTWHILE_COND)?;
+            let body = cg_core::loop_body(&img,s);
+            rename(&mut img,&map,body,fuel-1)?;
+        } else if k == STMTKIND_CALL {
+            let from = cg_core::part(&img,s);
+            let r = copied(&mut img,from,STMTCALL_SIZE)?;
+            if get(&img,r,STMTCALL_DST) == 0 { return None; }
+            let dst = renamed(&map,get(&img,r,STMTCALL_DST)-1)?;
+            set(&mut img,r,STMTCALL_DST,dst+1);
+            let args = get(&img,r,STMTCALL_ARGS);
+            let mut list2: Vec<u64> = vec_new();
+            for j in 0usize..len(&img,args) {
+                let one = item(&img,args,j);
+                if tag(&img,one) != ARG_VALUE { return None; }
+                let value = payload(&img,one);
+                let o = operand(&mut img,&map,value)?;
+                let pair = [ARG_VALUE,o];
+                let to = image::node(&mut img,&pair)?;
+                push(&mut list2,to);
+            }
+            let to = image::list(&mut img,&list2)?;
+            set(&mut img,r,STMTCALL_ARGS,to);
+            replace(&mut img,s,k,r)?;
+        } else if k == STMTKIND_RETURN {
+            let from = cg_core::part(&img,s);
+            let value = get(&img,from,STMTRETURN_VALUE);
+            if value != 0 {
+                let o = operand(&mut img,&map,value-1)?;
+                let part = [o+1];
+                let r = image::node(&mut img,&part)?;
+                replace(&mut img,s,k,r)?;
+            }
+        } else { return None; }
+    }
+    Some(())
+}
+
+// ---- The compression -------------------------------------------------------
+
+// The rotation above needs a count between 1 and 31 at every call.
+fn counted(p: &Image, s: u64, helper: u64) -> bool {
+    let r = cg_core::part(&p,s);
+    let args = get(&p,r,STMTCALL_ARGS);
+    if len(&p,args) != 2 || payload(&p,get(&p,r,STMTCALL_CALLEE)) != helper || tag(&p,item(&p,args,0)) != ARG_VALUE
+        || tag(&p,item(&p,args,1)) != ARG_VALUE || !cg_core::is_copy(&p,payload(&p,item(&p,args,0))) { return false; }
+    let count = payload(&p,item(&p,args,1));
+    if !cg_core::is_int(&p,count) || cg_core::int_type(&p,count) != INTTY_U32 { return false; }
+    let n = rotation_count(&p,r);
+    n >= 1 && n <= 31
+}
+
+fn compression(img: &mut Image, f: u64, helper: u64) -> Option<()> uses alloc {
+    let locals = get(&img,f,FUNC_LOCALS);
+    // The known block has 141 slots. Leave room for other spellings and
+    // bound the work on unrelated functions.
+    if len(&img,locals) > 192 { return None; }
+    let mut t = Slots { f: f, params: len(&img,get(&img,f,FUNC_PARAMS)) as u64, reads: vec_new(), removed: vec_new() };
+    for _i in 0usize..len(&img,locals) { push(&mut t.reads,0); push(&mut t.removed,0); }
+    let body = cg_core::body(&img,f);
+    let flat = cg_walk::flatten(&img,body);
+    if flat.stmt.len() > 256 { return None; }
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..flat.stmt.len() {
+        let s = flat.stmt[i];
+        if cg_core::kind(&img,s) == STMTKIND_CALL && !counted(&img,s,helper) { return None; }
+        cg_walk::inputs(&img,s,&mut reads);
+        for j in 0usize..reads.len() {
+            let id = (reads[j]/2) as usize;
+            if id >= t.reads.len() { return None; }
+            t.reads[id] += 1;
+        }
+    }
+    normalize(&mut img,&mut t,body,64)?;
+    let mut map: Vec<u64> = vec_new();
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..len(&img,locals) {
+        if t.removed[i] == 1 { push(&mut map,0); continue; }
+        push(&mut kept,item(&img,locals,i));
+        push(&mut map,kept.len() as u64);
+    }
+    let to = image::list(&mut img,&kept)?;
+    set(&mut img,f,FUNC_LOCALS,to);
+    rename(&mut img,&map,body,64)
+}
+
+// ---- Recognition -----------------------------------------------------------
+
+fn is_match(img: &mut Image, s: &Layout, id: u64, count: usize, hex: &[u8]) -> Option<bool> uses alloc {
+    let g = cg_identity::graph(&mut img,id)?;
+    if g.fns.len() != count { return None; }
+    rotation(&mut img,g.fns[count-1])?;
+    compression(&mut img,g.fns[count-2],(count-1) as u64)?;
+    cg_identity::is_digest(&mut img,&s,&g,&hex)
+}
+
+fn matches(img: &mut Image, s: &Layout, id: u64, count: usize, hex: &[u8]) -> bool uses alloc {
+    match is_match(&mut img,&s,id,count,&hex) { Some(yes) => yes, None => false, }
+}
+
+// Compression and rotation come from makoto-sha2 at revision
+// 234a3df94e6e5c6847dd31d8932a5b32ef29827a with all 64 constants.
+pub fn kind(img: &mut Image, s: &Layout, id: u64) -> u64 uses alloc {
+    let f = cg_core::func(&img,id);
+    let n = len(&img,get(&img,f,FUNC_PARAMS));
+    let ret = get(&img,f,FUNC_RET);
+    if n == 2 && tag(&img,ret) == TY_UNIT && cg_identity::is_array(&img,cg_identity::param(&img,f,0,PARAMMODE_REFMUT),8,INTTY_U32) {
+        let block = cg_identity::param(&img,f,1,PARAMMODE_REF);
+        if cg_identity::is_array(&img,block,64,INTTY_U8) {
+            if matches(&mut img,&s,id,2,b"ce593549dfd5ccfa2150b16fbb1c90fb860c72c79ffc7aef45cd559d093df5e4") { return cg_identity::SHA_BYTES; }
+        } else if cg_identity::is_array(&img,block,16,INTTY_U32) {
+            if matches(&mut img,&s,id,3,b"bb512975436c21ce4a4fdfb64a3b4a1c46b117b1d48607727824f2ae4e07626f") { return cg_identity::SHA_WORDS; }
+        }
+        return cg_identity::NONE;
+    }
+    // The first rounds return the working state and extend the schedule.
+    if n == 3 && cg_identity::is_array(&img,ret,8,INTTY_U32) && cg_identity::is_array(&img,cg_identity::param(&img,f,0,PARAMMODE_REF),8,INTTY_U32)
+        && cg_identity::is_array(&img,cg_identity::param(&img,f,1,PARAMMODE_REFMUT),64,INTTY_U32)
+        && cg_identity::is_usize(&img,cg_identity::param(&img,f,2,PARAMMODE_VALUE)) {
+        if matches(&mut img,&s,id,2,b"b8d6a9ff33148501eca629e5c546ea7d8178d4b64eeb9014d5649857753bd2c3") { return cg_identity::SHA_PREFIX; }
+    }
+    cg_identity::NONE
+}

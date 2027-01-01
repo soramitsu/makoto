@@ -1,0 +1,171 @@
+// Compare compact account controllers and big-endian block counters with an
+// independent encoder and native integers.
+// packages: iroha_data_model ctr
+mod probe;
+mod reference;
+use probe::Calls;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// The single-account tag, one minimal length, then the fixed count of
+// framed bytes including the algorithm.
+fn wire(algorithm: u8, key: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"\0\0\0\0");
+    reference::compact(&mut out, (10 + 2 * key.len()) as u64);
+    reference::little(&mut out, (key.len() + 1) as u64, 8);
+    let first: [u8; 2] = [1, algorithm];
+    put(&mut out, &first);
+    for i in 0usize..key.len() {
+        let pair: [u8; 2] = [1, key[i]];
+        put(&mut out, &pair);
+    }
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn whole(calls: &mut Calls, data: &[u8], used: usize, key: &[u8; 32]) {
+    let answer = account_id::ed25519_key(&data, used);
+    let same = match answer {
+        Some(found) => used == 79 && equal(&found, &key),
+        None => used != 79,
+    };
+    probe::record(&mut calls, same);
+}
+
+fn embedded(calls: &mut Calls, data: &[u8], at: usize, used: usize, key: &[u8; 32], accept: bool) {
+    let answer = account_id::ed25519_key_at(&data, at, used);
+    let same = match answer {
+        Some(found) => accept && equal(&found, &key),
+        None => !accept,
+    };
+    probe::record(&mut calls, same);
+}
+
+fn ed(first: &mut Calls, second: &mut Calls) uses alloc {
+    let mut key = [0u8; 32];
+    for i in 0usize..32 { key[i] = (i * 7 + 3) as u8; }
+    let authority = wire(0, &key);
+    if authority.len() != 79 { probe::record(&mut first, false); return; }
+    let mut input = [0x92u8; 207];
+    for i in 0usize..79 { input[i] = authority[i]; }
+    input[79] = 0xa5;
+    for used in 0usize..83 { whole(&mut first, &input[0..80], used, &key); }
+    whole(&mut first, &input[0..80], usize::MAX, &key);
+    let offsets: [usize; 4] = [0, 1, 7, 127];
+    for i in 0usize..4 {
+        let at = offsets[i];
+        let end = at + 79;
+        for j in 0usize..at { input[j] = 0x92; }
+        for j in 0usize..79 { input[at + j] = authority[j]; }
+        input[end] = 0xa5;
+        embedded(&mut second, &input[0..end + 1], at, end, &key, true);
+        embedded(&mut second, &input[0..end + 1], at, end - 1, &key, false);
+        embedded(&mut second, &input[0..end + 1], at, end + 1, &key, false);
+        embedded(&mut second, &input[0..end + 1], usize::MAX, end, &key, false);
+        for byte in 0usize..4 {
+            input[at + byte] = input[at + byte] ^ 1;
+            embedded(&mut second, &input[0..end + 1], at, end, &key, false);
+            input[at + byte] = input[at + byte] ^ 1;
+        }
+    }
+}
+
+fn secp(calls: &mut Calls) uses alloc {
+    let prefixes: [u8; 6] = [0, 1, 2, 3, 4, 255];
+    for i in 0usize..6 {
+        let mut key = [0x87u8; 33];
+        key[0] = prefixes[i];
+        let data = wire(1, &key);
+        for used in 80usize..83 {
+            let accept = used == 81 && (prefixes[i] == 2 || prefixes[i] == 3);
+            let answer = account_id::secp256k1_key(&data, used);
+            let same = match answer {
+                Some(found) => accept && equal(&found, &key),
+                None => !accept,
+            };
+            probe::record(&mut calls, same);
+        }
+    }
+}
+
+fn sm2(calls: &mut Calls, key: &[u8], capacity: usize, used: usize) uses alloc {
+    let n = key.len();
+    let data = wire(10, &key);
+    let short = n - used;
+    let accept = n >= 67 && n <= 8258 && capacity >= n && used == n;
+    let before = repeat(0xa5, capacity);
+    let mut out: Vec<u8> = match before {
+        Some(v) => v,
+        None => { probe::record(&mut calls, false); return; }
+    };
+    let answer = account_id::sm2_key(&data, data.len() - short, &mut out);
+    let mut same = match answer { Some(size) => accept && size == n, None => !accept };
+    for i in 0usize..out.len() {
+        let want = if accept && i < n { key[i] } else { 0xa5 };
+        if out[i] != want { same = false; }
+    }
+    probe::record(&mut calls, same);
+}
+
+fn large(word: u64, i: usize) -> u8 {
+    if i == 12 { return (word / 16777216 % 256) as u8; }
+    if i == 13 { return (word / 65536 % 256) as u8; }
+    if i == 14 { return (word / 256 % 256) as u8; }
+    (word % 256) as u8
+}
+
+fn counters(calls: &mut Calls) {
+    let values: [u32; 12] = [
+        0, 1, 2, 255, 256, 65535, 65536, 0xffffff, 0x1000000, 0x80000000, 0xfffffffe, 0xffffffff,
+    ];
+    for i in 0usize..12 {
+        for j in 0usize..12 {
+            let mut block = [0u8; 16];
+            for k in 0usize..12 { block[k] = ((k * 29 + 7) % 256) as u8; }
+            let mut want = block;
+            let total = (values[i] as u64 + values[j] as u64) % 4294967296;
+            for k in 12usize..16 {
+                block[k] = large(values[i] as u64, k);
+                want[k] = large(total, k);
+            }
+            let answer = ctr32_be::block_at(&block, values[j]);
+            probe::record(&mut calls, equal(&answer, &want));
+        }
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut key = probe::calls();
+    let mut key_at = probe::calls();
+    let mut compressed = probe::calls();
+    let mut distinguished = probe::calls();
+    let mut counter = probe::calls();
+    ed(&mut key, &mut key_at);
+    secp(&mut compressed);
+    // The framed body crosses 16,384 bytes at 8,187 key bytes.
+    let mut material = [0u8; 8259];
+    for i in 0usize..8259 { material[i] = ((13 * i + 7) % 256) as u8; }
+    let sizes: [usize; 7] = [66, 67, 68, 8186, 8187, 8258, 8259];
+    for i in 0usize..7 {
+        let n = sizes[i];
+        sm2(&mut distinguished, &material[0..n], n, n);
+        sm2(&mut distinguished, &material[0..n], n + 2, n);
+        sm2(&mut distinguished, &material[0..n], n - 1, n);
+        sm2(&mut distinguished, &material[0..n], n + 2, n - 1);
+    }
+    counters(&mut counter);
+    let a = probe::report(&key, b"account_id::ed25519_key");
+    let b = probe::report(&key_at, b"account_id::ed25519_key_at");
+    let c = probe::report(&compressed, b"account_id::secp256k1_key");
+    let d = probe::report(&distinguished, b"account_id::sm2_key");
+    let e = probe::report(&counter, b"ctr32_be::block_at");
+    if a && b && c && d && e { 0 } else { 1 }
+}

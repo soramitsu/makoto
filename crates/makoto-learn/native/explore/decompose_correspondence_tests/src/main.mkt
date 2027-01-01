@@ -1,0 +1,301 @@
+// Checks of `ml_decompose_correspondence`. The program writes its tables and results as bits, and
+// `verify.py` compares them with exact fractions and with Jacobi's method in 130 digits.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose_correspondence;
+mod ml_decompose_print;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_correspondence::{Correspondence, Side, fit, project_columns, project_rows};
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, copied, zeros};
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{filled, row_fits};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 4, 3)?;
+    put_case(&mut b, 1, 3, 4)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    let rows = [4usize, 3, 2, 2, 1, 3, 8, 6, 12, 40];
+    let cols = [3usize, 4, 2, 5, 3, 1, 6, 9, 12, 5];
+    for i in 0..10usize {
+        for kind in 0..8usize {
+            put_case(&mut b, kind, rows[i], cols[i])?;
+        }
+    }
+    let text = b.finish()?;
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    edges(&mut r)
+}
+
+/// The count in row `i` and column `j` for a kind of table.
+///
+/// - 0: from 1 to 20
+/// - 1: proportional rows, `(i + 1) (j + 2)`
+/// - 2: proportional rows of large counts with one more in every place where `i + j` is
+///   divisible by 3
+/// - 3: from 1 to 20, with the last row three times the first
+/// - 4: from 1 to 4, with 0 in some places
+/// - 5: tenths, which binary numbers do not hold exactly
+/// - 6: counts near 10^12
+/// - 7: from 1 to 20, times 1e-200
+fn count_at(kind: usize, i: usize, j: usize, g: &mut Rng) -> f64 {
+    let drawn = below(&mut g, 20);
+    let n = (drawn as% f64) + 1.0;
+    let a = i as% f64;
+    let c = j as% f64;
+    if kind == 1 {
+        return (a + 1.0) * (c + 2.0);
+    }
+    if kind == 2 {
+        let more = if (i +% j) % 3 == 0 { 1.0 } else { 0.0 };
+        return 1000000.0 * (a + 1.0) * (c + 2.0) + more;
+    }
+    if kind == 4 {
+        return if i != j && n > 16.0 { 0.0 } else { f64_ceil(n / 5.0) };
+    }
+    if kind == 5 {
+        return n / 10.0;
+    }
+    if kind == 6 {
+        return 1e12 + n * n * n;
+    }
+    if kind == 7 {
+        return n * 1e-200;
+    }
+    n
+}
+
+fn fill_counts(x: &mut [f64], rows: usize, cols: usize, kind: usize, g: &mut Rng)
+    requires x.len() == rows * cols
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows {
+        for j in 0..cols {
+            let n = count_at(kind, i, j, &mut g);
+            proof {
+                ml_matrix_cells::cell_fits(i as int, j as int, rows as int, cols as int);
+            }
+            x[i * cols + j] = n;
+        }
+    }
+}
+
+/// Make the last row three times the first.
+fn repeat_first(x: &mut [f64], rows: usize, cols: usize)
+    requires x.len() == rows * cols && rows >= 1
+    ensures x.len() == old(x).len()
+{
+    for j in 0..cols {
+        proof {
+            ml_matrix_cells::cell_fits(0, j as int, rows as int, cols as int);
+            ml_matrix_cells::cell_fits(rows as int - 1, j as int, rows as int, cols as int);
+        }
+        x[(rows - 1) * cols + j] = 3.0 * x[j];
+    }
+}
+
+fn counts(kind: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = zeros(rows, cols)?;
+    fill_counts(&mut m.data, rows, cols, kind, &mut g);
+    if kind == 3 && rows > 1 {
+        repeat_first(&mut m.data, rows, cols);
+    }
+    Ok(m)
+}
+
+fn put_side(b: &mut Buffer, s: &Side, names: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    put_named(&mut b, &names, "masses", &s.masses)?;
+    put_named(&mut b, &names, "inertias", &s.inertias)?;
+    put_table(&mut b, &names, "standard", &s.standard)?;
+    put_table(&mut b, &names, "principal", &s.principal)?;
+    put_table(&mut b, &names, "contributions", &s.contributions)?;
+    put_table(&mut b, &names, "cosines", &s.cosines)
+}
+
+fn joined(first: &[u8], second: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut name = Buffer::new();
+    name.text(&first);
+    name.byte(95);
+    name.text(&second);
+    name.finish()
+}
+
+fn put_named(b: &mut Buffer, side: &[u8], name: &[u8], xs: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let full = joined(&side, &name)?;
+    list(&mut b, &full, &xs);
+    Ok(())
+}
+
+fn put_table(b: &mut Buffer, side: &[u8], name: &[u8], m: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let full = joined(&side, &name)?;
+    table(&mut b, &full, &m);
+    Ok(())
+}
+
+fn put_case(b: &mut Buffer, kind: usize, rows: usize, cols: usize) -> Result<(), Error>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64;
+    let mut g = seeded(seed);
+    let x = counts(kind, rows, cols, &mut g)?;
+    begin(&mut b, "correspondence", kind as u64, rows as u64, cols as u64, 0);
+    table(&mut b, "data", &x);
+    let fitted = fit(&x, 0);
+    match fitted {
+        Ok(c) => put_result(&mut b, &x, &c),
+        Err(_) => {
+            count(&mut b, "refused", 1);
+            Ok(())
+        }
+    }
+}
+
+fn put_result(b: &mut Buffer, x: &Matrix, c: &Correspondence) -> Result<(), Error>
+    uses alloc
+{
+    number(&mut b, "total", c.total);
+    list(&mut b, "values", &c.values);
+    list(&mut b, "inertias", &c.inertias);
+    list(&mut b, "ratios", &c.ratios);
+    list(&mut b, "running", &c.running);
+    number(&mut b, "total_inertia", c.total_inertia);
+    number(&mut b, "chi_squared", c.chi_squared);
+    count(&mut b, "rank", c.rank);
+    count(&mut b, "converged", if c.converged { 1 } else { 0 });
+    put_side(&mut b, &c.rows, "rows")?;
+    put_side(&mut b, &c.columns, "columns")?;
+    let p = project_rows(&c, &x)?;
+    table(&mut b, "projected_rows", &p);
+    let q = project_columns(&c, &x)?;
+    table(&mut b, "projected_columns", &q);
+    Ok(())
+}
+
+// Inputs that are refused, and the choice of axes
+
+fn failure(x: Result<Correspondence, Error>) -> u8 {
+    match x {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none = zeros(0, 3)?;
+    r.expect("a table without rows is refused", failure(fit(&none, 0)) == 6);
+    let empty = zeros(3, 2)?;
+    r.expect("a table of zeros is refused", failure(fit(&empty, 0)) == 6);
+    let mut g = seeded(8);
+    let x = counts(0, 5, 4, &mut g)?;
+    let mut bad = copied(&x)?;
+    bad.data = filled(20, -1.0)?;
+    r.expect("negative counts are refused", failure(fit(&bad, 0)) == 6);
+    bad.data = filled(20, NAN)?;
+    r.expect("a NaN is refused", failure(fit(&bad, 0)) == 6);
+    bad.data = filled(20, INFINITY)?;
+    r.expect("an infinity is refused", failure(fit(&bad, 0)) == 6);
+    bad.data = filled(19, 1.0)?;
+    r.expect("a wrong length is refused", failure(fit(&bad, 0)) == 5);
+    let c = fit(&x, 0)?;
+    let two = fit(&x, 2)?;
+    r.expect("three axes", c.rank == 3 && c.values.len() == 3);
+    r.expect("two of three axes", two.rank == 3 && two.values.len() == 2);
+    r.expect("the total inertia does not depend on the axes", c.total_inertia == two.total_inertia);
+    r.expect("projection needs the same columns", refused(project_rows(&c, &empty)));
+    Ok(())
+}
+
+fn refused(x: Result<Matrix, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}

@@ -1,0 +1,310 @@
+use ml_float_format::coordinate;
+
+pub fn put_prolog(
+    b: &mut Buffer,
+    parts: &Parts,
+    width: f64,
+    height: f64,
+    title: &[u8],
+    about: &[u8],
+    families: &[u8],
+    folder: &[u8],
+) {
+    b.text(
+        "% A figure by Makoto Learn. Read it with \\input in a LaTeX document that loads pgf or tikz.\n",
+    );
+    put_comment(&mut b, "% Title: ", &title);
+    put_comment(&mut b, "% About: ", &about);
+    b.text("% Size: ");
+    put_length(&mut b, width);
+    b.text(" by ");
+    put_length(&mut b, height);
+    b.text(" bp. The macros below hold inside this file only.\n");
+    put_codes(&mut b);
+    put_paths(&mut b);
+    put_labels(&mut b);
+    b.text(&families);
+    if parts.letters {
+        put_letters(&mut b);
+    }
+    if parts.signs {
+        put_signs(&mut b);
+    }
+    if parts.own {
+        put_own(&mut b);
+    }
+    if parts.pairs {
+        put_pairs(&mut b);
+    }
+    if parts.marks {
+        put_marks(&mut b);
+    }
+    if parts.batches {
+        put_batches(&mut b, width, height);
+    }
+    if parts.images || parts.faint {
+        b.text("\\def\\mldvips{pgfsys-dvips.def}\n");
+    }
+    if parts.images {
+        put_images(&mut b, &folder, parts.postscript);
+    }
+    if parts.faint {
+        b.text("\\ifx\\pgfsysdriver\\mldvips\\PackageWarningNoLine{makoto}{Ghostscript\n");
+        b.text(
+            "\\space shows translucent parts of this figure only under -dALLOWPSTRANSPARENCY}\\fi\n",
+        );
+    }
+    if parts.words > ROOMY || parts.most > ROOMY {
+        put_warning(&mut b, parts.words, parts.most);
+    }
+}
+
+fn put_length(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    coordinate(&mut b, f64_to_bits(x), 5);
+}
+
+/// A comment of one line, without control characters.
+fn put_comment(b: &mut Buffer, name: &[u8], text: &[u8])
+    uses alloc
+{
+    if text.len() == 0 {
+        return;
+    }
+    b.text(&name);
+    for i in 0..text.len() {
+        let c = text[i];
+        b.byte(if c < 32 || c == 127 { 32 } else { c });
+    }
+    b.byte(10);
+}
+
+/// Packages for languages give some characters a meaning of their own, so each has its usual one
+/// here. The ends of lines count for nothing.
+fn put_codes(b: &mut Buffer)
+    uses alloc
+{
+    b.text(
+        "\\begingroup\\catcode64 11 \\catcode33 12 \\catcode34 12 \\catcode39 12 \\catcode40 12\n",
+    );
+    b.text(
+        "\\catcode41 12 \\catcode42 12 \\catcode43 12 \\catcode44 12 \\catcode45 12 \\catcode46 12\n",
+    );
+    b.text(
+        "\\catcode47 12 \\catcode58 12 \\catcode59 12 \\catcode60 12 \\catcode61 12 \\catcode62 12\n",
+    );
+    b.text(
+        "\\catcode63 12 \\catcode91 12 \\catcode93 12 \\catcode96 12 \\catcode124 12 \\catcode94 7\n",
+    );
+    b.text(
+        "\\catcode95 8 \\catcode36 3 \\catcode38 4 \\catcode126 13 \\catcode35 6 \\endlinechar\\m@ne\n",
+    );
+    b.text(
+        "\\ifx\\pgfpicture\\undefined\\PackageError{makoto}{This figure needs the package pgf}\n",
+    );
+    b.text("{Write \\string\\usepackage{pgf} before \\string\\begin{document}.}\n");
+    b.text("\\expandafter\\endgroup\\expandafter\\endinput\\fi\n");
+    b.text("\\ifx\\mlbox\\undefined\\csname newbox\\endcsname\\mlbox\\fi\n");
+}
+
+fn put_paths(b: &mut Buffer)
+    uses alloc
+{
+    b.text("\\def\\mlm#1 #2;{\\pgfsys@moveto{#1bp}{#2bp}}\n");
+    b.text("\\def\\mll#1 #2;{\\pgfsys@lineto{#1bp}{#2bp}}\n");
+    b.text("\\def\\mlc#1 #2 #3 #4 #5 #6;{\\pgfsys@curveto{#1bp}{#2bp}{#3bp}{#4bp}{#5bp}{#6bp}}\n");
+    b.text("\\def\\mlr#1 #2 #3 #4;{\\pgfsys@rect{#1bp}{#2bp}{#3bp}{#4bp}}\n");
+    b.text("\\let\\mlh\\pgfsys@closepath\\def\\mlk{\\pgfsys@clipnext\\pgfsys@discardpath}\n");
+    b.text("\\let\\mlf\\pgfsys@fill\\let\\mls\\pgfsys@stroke\\let\\mlb\\pgfsys@fillstroke\n");
+    b.text("\\let\\mlq\\pgfscope\\let\\mlQ\\endpgfscope\n");
+    b.text("\\def\\mlA#1;{\\definecolor{mlarea}{rgb}{#1}\\pgfsetfillcolor{mlarea}}\n");
+    b.text("\\def\\mlG#1;{\\definecolor{mlarea}{gray}{#1}\\pgfsetfillcolor{mlarea}}\n");
+    b.text("\\def\\mlK#1;{\\definecolor{mlline}{rgb}{#1}\\pgfsetstrokecolor{mlline}}\n");
+    b.text("\\def\\mlH#1;{\\definecolor{mlline}{gray}{#1}\\pgfsetstrokecolor{mlline}}\n");
+    b.text("\\def\\mlo#1;{\\pgfsetfillopacity{#1}}\\def\\mlO#1;{\\pgfsetstrokeopacity{#1}}\n");
+    b.text("\\def\\mlw#1;{\\pgfsys@setlinewidth{#1bp}}\n");
+    b.text("\\def\\mln#1 #2 #3 #4 #5 #6;{\\pgfsys@transformcm{#1}{#2}{#3}{#4}{#5bp}{#6bp}}\n");
+}
+
+/// `\mlt` puts a label in place. Its arguments are the part of the width that lies left of the
+/// point, a matrix, the point, and the largest width.
+fn put_labels(b: &mut Buffer)
+    uses alloc
+{
+    b.text(
+        "\\def\\mlI#1;{\\definecolor{mlink}{rgb}{#1}}\\def\\mlJ#1;{\\definecolor{mlink}{gray}{#1}}\n",
+    );
+    b.text("\\def\\mlz#1{\\fontsize{#1}{#1}\\selectfont}\\def\\mlj{\\kern\\z@}\n");
+    b.text("\\def\\mlt#1 #2 #3 #4 #5 #6 #7 #8;#9{\\setbox\\mlbox\\hbox{\\pgfinterruptpicture\n");
+    b.text("\\upshape\\mdseries\\frenchspacing\\color{mlink}#9\\endpgfinterruptpicture}\n");
+    b.text("\\begingroup\\pgftransformcm{#2}{#3}{#4}{#5}{\\pgfqpoint{#6bp}{#7bp}}\n");
+    b.text("\\ifdim\\wd\\mlbox>#8pt \\mlfit{#8}\\fi\n");
+    b.text(
+        "\\setbox\\mlbox\\hbox{\\kern#1\\wd\\mlbox\\box\\mlbox}\\pgfqboxsynced\\mlbox\\endgroup}\n",
+    );
+    b.text(
+        "\\def\\mlfit#1{\\count@\\dimexpr#1pt\\relax\\count@\\numexpr\\count@*1000/\\wd\\mlbox\\relax\n",
+    );
+    b.text("\\pgftransformscale{\\strip@pt\\dimexpr1pt*\\count@/1000\\relax}\n");
+    b.text(
+        "\\ifnum\\count@<750 \\expandafter\\PackageWarning\\else\\expandafter\\PackageInfo\\fi{makoto}\n",
+    );
+    b.text(
+        "{A label is set at 0.\\ifnum\\count@<100 0\\fi\\the\\count@\\space of its size to fit}}\n",
+    );
+}
+
+/// The old encoding OT1 lacks some characters of ASCII and of French. Latin Modern has them in
+/// the shapes of Computer Modern, and other families have them under T1.
+fn put_letters(b: &mut Buffer)
+    uses alloc
+{
+    b.text("\\def\\mlold{OT1}\\def\\mlrm{cmr}\\def\\mlsf{cmss}\\def\\mltt{cmtt}\n");
+    b.text("\\def\\mlx#1{{\\edef\\mlnow{\\f@encoding}\\ifx\\mlnow\\mlold\\mlnew\\fi#1}}\n");
+    b.text("\\def\\mlnew{\\edef\\mlnow{\\f@family}\\ifx\\mlnow\\mlrm\\fontfamily{lmr}\\fi\n");
+    b.text("\\ifx\\mlnow\\mlsf\\fontfamily{lmss}\\fi\\ifx\\mlnow\\mltt\\fontfamily{lmtt}\\fi\n");
+    b.text("\\fontencoding{T1}\\selectfont}\n");
+    b.text("\\IfFileExists{t1lmr.fd}{}{\\def\\mlnew{\\fontencoding{T1}\\selectfont}}\n");
+}
+
+/// `\mla` sets a sign and says which character it is, in the words of the PDF format. DVI files
+/// have no such words.
+fn put_signs(b: &mut Buffer)
+    uses alloc
+{
+    b.text("\\def\\mlL#1{}\\ifdefined\\pdfextension\\ifnum\\outputmode>0\n");
+    b.text("\\def\\mlL#1{\\pdfextension literal page{#1}}\\fi\\else\\ifdefined\\XeTeXversion\n");
+    b.text("\\def\\mlL#1{\\special{pdf:literal direct #1}}\\else\\ifdefined\\pdfoutput\n");
+    b.text("\\ifnum\\pdfoutput>0\\def\\mlL#1{\\pdfliteral page{#1}}\\fi\\fi\\fi\\fi\n");
+    b.text("\\def\\mla#1#2{\\mlL{/Span<</ActualText<FEFF#1>>>BDC}#2\\mlL{EMC}}\n");
+}
+
+/// `\mlv` takes a character from the font if LuaTeX or XeTeX has one in Unicode that holds it.
+fn put_own(b: &mut Buffer)
+    uses alloc
+{
+    b.text("\\def\\mlv#1#2{#2}\\ifdefined\\Umathchar\\def\\mltu{TU}\n");
+    b.text("\\def\\mlv#1#2{{\\edef\\mlnow{\\f@encoding}\\ifx\\mlnow\\mltu\n");
+    b.text("\\iffontchar\\font\"#1 \\char\"#1 \\else#2\\fi\\else#2\\fi}}\\fi\n");
+}
+
+/// `\mlu` takes the superscript first, and `\mld` the subscript.
+fn put_pairs(b: &mut Buffer)
+    uses alloc
+{
+    b.text("\\def\\mlu#1#2{{\\m@th\\ensuremath{^{\\mbox{\\fontsize\\sf@size\\z@\\selectfont#1}}\n");
+    b.text("_{\\mbox{\\fontsize\\sf@size\\z@\\selectfont#2}}}}}\\def\\mld#1#2{\\mlu{#2}{#1}}\n");
+}
+
+/// `\mlS` defines a shape, `\mlM` draws it at a point, and `\mlN` draws it at a point in a size.
+fn put_marks(b: &mut Buffer)
+    uses alloc
+{
+    b.text("\\def\\mlS#1{\\pgfsys@defobject{mlshape#1}{\\pgfpointorigin}{\\pgfpointorigin}}\n");
+    b.text("\\def\\mlM#1 #2;{\\pgfsys@useobject{\\mlshape}{\\pgfsys@beginscope\n");
+    b.text("\\pgfsys@transformshift{#1bp}{#2bp}}\\pgfsys@endscope}\n");
+    b.text("\\def\\mlN#1 #2 #3;{\\pgfsys@useobject{\\mlshape}{\\pgfsys@beginscope\n");
+    b.text("\\pgfsys@transformcm{#3}{0}{0}{#3}{#1bp}{#2bp}}\\pgfsys@endscope}\n");
+    b.text("\\def\\mlW#1 #2 #3 #4;{\\pgfsys@useobject{\\mlshape}{\\pgfsys@beginscope\n");
+    b.text(
+        "\\pgfsys@transformcm{#3}{0}{0}{#3}{#1bp}{#2bp}\\pgfsys@setlinewidth{#4bp}}\\pgfsys@endscope}\n",
+    );
+}
+
+/// pdfTeX keeps a page in a memory of fixed size until the page is full. What stands between
+/// `\mlB` and `\mlE` leaves it at once.
+fn put_batches(b: &mut Buffer, width: f64, height: f64)
+    uses alloc
+{
+    b.text(
+        "\\let\\mlB\\pgfscope\\let\\mlE\\endpgfscope\\ifdefined\\pdfoutput\\ifnum\\pdfoutput>0\n",
+    );
+    b.text("\\def\\mlB{\\setbox\\mlbox\\hbox\\bgroup\\rlap\\bgroup\\pgfscope}\n");
+    b.text("\\def\\mlE{\\endpgfscope\\egroup\\hskip");
+    put_length(&mut b, width);
+    b.text("bp \\vrule width\\z@ height");
+    put_length(&mut b, height);
+    b.text(
+        "bp \\egroup\n\\immediate\\pdfxform\\mlbox\\rlap{\\pdfrefxform\\pdflastxform}}\\fi\\fi\n",
+    );
+}
+
+/// `\mlp` puts an image in place. Without a folder from the caller the images are looked for
+/// beside the figure.
+fn put_images(b: &mut Buffer, folder: &[u8], postscript: bool)
+    uses alloc
+{
+    if folder.len() > 0 {
+        b.text("\\def\\mlfolder{");
+        b.text(&folder);
+        b.text("}\n");
+    } else {
+        b.text(
+            "\\def\\mlfolder{}\\ifdefined\\CurrentFilePath\\ifx\\CurrentFilePath\\@empty\\else\n",
+        );
+        b.text("\\edef\\mlfolder{\\CurrentFilePath/}\\fi\\fi\n");
+    }
+    b.text("\\def\\mlp#1 #2 #3 #4 #5 #6;#7#8{\\setbox\\mlbox\\hbox{\\pgfinterruptpicture\n");
+    b.text("\\includegraphics[#7]{\\mlfolder#8\\mlending}\\endpgfinterruptpicture}\n");
+    b.text("\\begingroup\\pgftransformcm{#1}{#2}{#3}{#4}{\\pgfqpoint{#5bp}{#6bp}}\n");
+    b.text("\\pgfqboxsynced\\mlbox\\endgroup}\\def\\mlending{.png}\n");
+    if postscript {
+        b.text("\\ifx\\pgfsysdriver\\mldvips\\def\\mlending{.eps}\\fi\n");
+    } else {
+        b.text("\\ifx\\pgfsysdriver\\mldvips\\def\\mlp#1;#2#3{}\\PackageError{makoto}\n");
+        b.text("{dvips cannot read the PNG images of this figure}\n");
+        b.text("{Write the figure with the option postscript, or use pdflatex.}\\fi\n");
+    }
+}
+
+/// A figure that may be too large for the memory of TeX says so before TeX stops.
+fn put_warning(b: &mut Buffer, words: u64, most: u64)
+    uses alloc
+{
+    b.text("\\def\\mlneeds#1{\\PackageWarningNoLine{makoto}{This figure takes about #1 words\n");
+    b.text("\\space of the memory of TeX, which has 5000000 in TeX Live. If TeX stops with\n");
+    b.text("\\space `capacity exceeded', use LuaLaTeX, or include a PDF file of the figure}}\n");
+    b.text("\\ifdefined\\directlua\\else\\ifdefined\\pdfoutput\\ifnum\\pdfoutput>0 ");
+    if most > ROOMY {
+        put_needs(&mut b, most);
+    }
+    b.text("\\else ");
+    put_needs(&mut b, words);
+    b.text("\\fi\\else ");
+    put_needs(&mut b, words);
+    b.text("\\fi\\fi\n");
+}
+
+fn put_needs(b: &mut Buffer, words: u64)
+    uses alloc
+{
+    b.text("\\mlneeds{");
+    b.uint(words);
+    b.byte(125);
+}
+
+pub fn put_opening(b: &mut Buffer, preamble: &[u8], width: f64, height: f64) {
+    b.text("% A figure by Makoto Learn, as a document of one page.\n");
+    b.text(
+        "\\IfFileExists{standalone.cls}{\\documentclass{standalone}}{\\documentclass{article}\n",
+    );
+    b.text(
+        "\\def\\mlcut{\\pagestyle{empty}\\hoffset-1in \\voffset-1in \\oddsidemargin0pt \\topmargin0pt\n",
+    );
+    b.text("\\headheight0pt \\headsep0pt \\topskip0pt \\parindent0pt \\footskip0pt\n");
+    b.text("\\paperwidth");
+    put_length(&mut b, width);
+    b.text("bp \\paperheight");
+    put_length(&mut b, height);
+    b.text("bp \\textwidth\\paperwidth \\textheight\\paperheight\n");
+    b.text("\\ifdefined\\pdfpagewidth\\pdfpagewidth\\paperwidth\\pdfpageheight\\paperheight\\fi\n");
+    b.text("\\ifdefined\\pagewidth\\pagewidth\\paperwidth\\pageheight\\paperheight\\fi\n");
+    b.text("\\AtBeginDvi{\\special{papersize=\\the\\paperwidth,\\the\\paperheight}}}}\n");
+    b.text("\\usepackage{pgf}\n");
+    if preamble.len() > 0 {
+        b.text(&preamble);
+        b.byte(10);
+    }
+    b.text("\\ifdefined\\mlcut\\mlcut\\fi\n\\begin{document}%\n");
+}

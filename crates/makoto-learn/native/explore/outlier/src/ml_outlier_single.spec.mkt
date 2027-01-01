@@ -1,0 +1,139 @@
+use ml_error::Error;
+use ml_outlier::{Cut, Flagged, Limits, covers};
+use ml_stats::Estimate;
+use ml_stats_moments::Moments;
+use ml_stats_quantile::Method;
+
+/// Outlier rules for one variable that compare every value with a centre and a scale.
+///
+/// All of them follow one pattern. The rule computes two numbers `lower <= upper` and a
+/// `scale`. The score of `x` is 0 from `lower` to `upper`, `(x - upper) / scale` above and
+/// `(lower - x) / scale` below, and `x` is flagged when the score is above the threshold.
+///
+/// | Rule | `lower`, `upper` | `scale` | Usual threshold |
+/// | --- | --- | --- | --- |
+/// | `z_scores` | the mean | the standard deviation | 3 |
+/// | `modified_z` | the median | `MAD / z(3/4)` | 3.5 |
+/// | `hampel` | the median | `MAD / z(3/4)` | 3 |
+/// | `tukey` | the quartiles | their difference | 1.5 |
+///
+/// `MAD` is the median of `|x - median|`, and `z(3/4)` is the quantile of the standard normal
+/// distribution for 3/4, from `ml_normal`. `MAD / z(3/4)` estimates the standard deviation of
+/// normal data. The usual thresholds are conventions. `modified_z` is the score of Iglewicz and
+/// Hoaglin, `z(3/4) |x - median| / MAD`, so `hampel` differs from it in the threshold only.
+///
+/// **A scale of zero.** The definition is `|x - centre| > threshold * scale`, and it still has a
+/// meaning: every value that differs from the centre is flagged, with an infinite score. The
+/// standard deviation is 0 only when all values are equal, and then nothing is flagged. The
+/// other two scales are 0 as soon as half of the values are equal, and then the rule says
+/// little about outliers. `limits.scale` shows it.
+///
+/// **Masking.** Outliers enter the mean and the standard deviation. With the divisor `n - 1` no
+/// score of `z_scores` can exceed `(n - 1) / sqrt(n)`, so among 10 values or fewer none
+/// reaches 3 (`largest_z`). The other rules stand up to almost a quarter (`tukey`) or half of
+/// the values being wild.
+///
+/// The mean and the standard deviation enter as pairs of numbers before they are rounded. The
+/// median, the quartiles and `MAD` are the rounded results of `ml_stats`. From these numbers a
+/// score is computed with twice the precision and rounded once, unless it exceeds 2^990. Its error
+/// is at most 0.51 units in the last place, plus `2^-104 |centre| / scale`. The second part shows
+/// only in small scores of data far from 0, where `x - centre` loses its leading digits.
+///
+/// When a value exceeds 2^980 the median rules work on all values divided by 2^54. Values below
+/// 2^-968 beside it can then lose digits.
+///
+/// `f(xs, ..)` answers `Error::Domain` for a NaN or an infinity in `xs`. `f_present(xs, ..)`
+/// takes a NaN as a missing value: it is left out, counted in `missing`, has the score NaN and
+/// is not flagged. Both answer `Error::Domain` for too few values (one, or two for the
+/// standard deviation with the divisor `n - 1`) and for a threshold that is a NaN or negative.
+///
+/// `Cut::Each(p)` gives the threshold that a normal value exceeds with probability `p`, on both
+/// sides together: `z(1 - p / 2)`, and `(z(1 - p / 2) / z(3/4) - 1) / 2` for `tukey`, but not
+/// below 0. The location and scale are taken as known, which makes small samples exceed it more
+/// often.
+
+/// Distance from the mean in standard deviations.
+pub fn z_scores(xs: &[f64], estimate: Estimate, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+pub fn z_scores_present(xs: &[f64], estimate: Estimate, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+/// The largest score that `z_scores` can give to one of `n` values: `(n - 1) / sqrt(n)` for a
+/// sample and `sqrt(n - 1)` for a population.
+pub fn largest_z(n: usize, estimate: Estimate) -> f64;
+
+/// Distance from the median in units of `MAD / z(3/4)`.
+pub fn modified_z(xs: &[f64], cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+pub fn modified_z_present(xs: &[f64], cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+/// The Hampel identifier: the scores of `modified_z`, for another threshold. This is the rule for
+/// a whole sample and not the filter with a moving window.
+pub fn hampel(xs: &[f64], cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+pub fn hampel_present(xs: &[f64], cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+/// Tukey's fences: distance outside the quartiles in interquartile ranges. `method` says how the
+/// quartiles are defined, and `Method::Linear` is the usual one in software. Tukey's own hinges are
+/// medians of the two halves, which none of the nine definitions gives for every `n`. The
+/// threshold 1.5 marks values as outside and 3 as far out. Of normal data 0.7 % lie outside.
+pub fn tukey(xs: &[f64], method: Method, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+pub fn tukey_present(xs: &[f64], method: Method, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    };
+
+/// Scores and the numbers behind them.
+pub struct Measured {
+    pub scores: Vec<f64>,
+    pub limits: Limits,
+}
+
+/// The scores of `z_scores` for `xs` with the mean and the deviation of other data, whose
+/// summary is `m`, and the limits for a threshold. A NaN in `xs` gives a NaN.
+pub fn measured(xs: &[f64], m: Moments, estimate: Estimate, threshold: f64) -> Result<
+    Measured,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.scores.len() == xs.len(),
+        Err(_) => true,
+    };

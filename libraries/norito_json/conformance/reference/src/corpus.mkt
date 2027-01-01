@@ -1,0 +1,672 @@
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::next_word;
+use std::mt19937::fraction53;
+use pool::add;
+use pool::add_byte;
+use pool::add_number;
+use pool::add_repeated;
+use pool::add_hex;
+use pool::add_new;
+
+const SEED: u32 = 20261223;
+// The first fraction53 value whose quotient by 2^53 is not below 0.3.
+const P30: u64 = 2702159776422298;
+const POPULATION: usize = 100000;
+
+struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+// Texts one after another.
+struct Texts {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+fn seeded(key: u32) -> Random {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, key);
+    r
+}
+
+fn draw(r: &mut Random, upper: usize) -> usize {
+    below(&mut r.state, &mut r.cursor, upper)
+}
+
+// ---- Lists ----
+
+fn none() -> Texts { Texts { bytes: vec_new(), ends: vec_new() } }
+
+fn close(z: &mut Texts) uses alloc {
+    let end = z.bytes.len();
+    let ready = vec_try_reserve(&mut z.ends, 1);
+    assert ready;
+    vec_push(&mut z.ends, end);
+}
+
+fn first(z: &Texts, i: usize) -> usize {
+    if i == 0 { 0 } else { z.ends[i - 1] }
+}
+
+fn add_text(z: &mut Texts, text: &[u8]) uses alloc {
+    add(&mut z.bytes, &text);
+    close(&mut z);
+}
+
+// Add the texts of a list. Each ends with a tilde.
+fn add_list(z: &mut Texts, list: &[u8]) uses alloc {
+    let mut from: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 126 {
+            add_text(&mut z, &list[from..i]);
+            from = i + 1;
+        }
+    }
+}
+
+// Add before + text + after.
+fn add_within(z: &mut Texts, before: &[u8], text: &[u8], after: &[u8]) uses alloc {
+    add(&mut z.bytes, &before);
+    add(&mut z.bytes, &text);
+    add_text(&mut z, &after);
+}
+
+fn group(cases: &mut Cases, kind: usize, root: usize, text: &[u8]) uses alloc {
+    let new = add_new(&mut cases.texts, root, &text);
+    if new {
+        let ready = vec_try_reserve(&mut cases.groups, 1);
+        assert ready;
+        vec_push(&mut cases.groups, kind);
+    }
+}
+
+fn group_all(cases: &mut Cases, kind: usize, z: &Texts) uses alloc {
+    for i in 0usize..z.ends.len() {
+        let from = first(&z, i);
+        let end = z.ends[i];
+        group(&mut cases, kind, 1, &z.bytes[from..end]);
+    }
+}
+
+// ---- Numbers ----
+
+// 2^1024 - 2^970, halfway between the largest f64 and 2^1024.
+pub fn overflow_digits() -> [u8; 309] {
+    let mut digits = [0u8; 309];
+    let start = b"18014398509481983";
+    for i in 0usize..17 { digits[292 + i] = start[i] - 48; }
+    for i in 0usize..970 {
+        let mut carry: u8 = 0;
+        for j in 0usize..309 {
+            let value = digits[308 - j] * 2 + carry;
+            digits[308 - j] = value % 10;
+            carry = value / 10;
+        }
+    }
+    for i in 0usize..309 { digits[i] += 48; }
+    digits
+}
+
+// Expand one template. x*n; stands for n times x. T is the overflow
+// threshold, L is one less and H one more. T is F, R in two parts, and also
+// A, B. Q is R without its last digit.
+fn expand(out: &mut Vec<u8>, template: &[u8], t: &[u8]) uses alloc {
+    let mut i: usize = 0;
+    while i < template.len()
+        decreases template.len() - i
+    {
+        let c = template[i];
+        i += 1;
+        if i < template.len() && template[i] == 42 {
+            let mut count: usize = 0;
+            i += 1;
+            while template[i] != 59
+                decreases template.len() - i
+            {
+                count = count * 10 + (template[i] - 48) as usize;
+                i += 1;
+            }
+            i += 1;
+            let one = [c];
+            add_repeated(&mut out, &one, count);
+        } else if c == 84 { add(&mut out, &t); }
+        else if c == 70 { add(&mut out, &t[0..1]); }
+        else if c == 82 { add(&mut out, &t[1..309]); }
+        else if c == 81 { add(&mut out, &t[1..308]); }
+        else if c == 65 { add(&mut out, &t[0..17]); }
+        else if c == 66 { add(&mut out, &t[17..309]); }
+        else if c == 76 {
+            // The last digit is 2.
+            add(&mut out, &t[0..308]);
+            add_byte(&mut out, t[308] - 1);
+        }
+        else if c == 72 {
+            // The last digit is 2.
+            add(&mut out, &t[0..308]);
+            add_byte(&mut out, t[308] + 1);
+        } else { add_byte(&mut out, c); }
+    }
+}
+
+fn add_templates(z: &mut Texts, list: &[u8], t: &[u8], both_signs: bool) uses alloc {
+    let mut from: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 126 {
+            expand(&mut z.bytes, &list[from..i], &t);
+            close(&mut z);
+            if both_signs {
+                add_byte(&mut z.bytes, 45);
+                expand(&mut z.bytes, &list[from..i], &t);
+                close(&mut z);
+            }
+            from = i + 1;
+        }
+    }
+}
+
+fn numbers(cases: &mut Cases) uses alloc {
+    let mut out = none();
+    add_list(&mut out, b"0~1~9~10~123~00~01~-~-0~-00~-01~-1~+1~--1~-a~.5~-.5~1.~1.e1~1.5~0.0~0.50~1e~1e+~1e-~1e5~");
+    add_list(&mut out, b"1E5~1e+5~1e-5~1e05~1ee5~1e5.5~1.5e3~1.5E-3~0e0~-0e0~-0.0~1.5.5~1_000~0x10~1f~");
+    let t = overflow_digits();
+    // 2^63, 2^64, 2^127, 2^128, 10^18, 10^19, 10^38 and 10^39 with their
+    // neighbors.
+    add_templates(&mut out, b"9223372036854775807~9223372036854775808~9223372036854775809~", &t, true);
+    add_templates(&mut out, b"18446744073709551615~18446744073709551616~18446744073709551617~", &t, true);
+    add_templates(&mut out, b"170141183460469231731687303715884105727~170141183460469231731687303715884105728~170141183460469231731687303715884105729~", &t, true);
+    add_templates(&mut out, b"340282366920938463463374607431768211455~340282366920938463463374607431768211456~340282366920938463463374607431768211457~", &t, true);
+    add_templates(&mut out, b"9*18;~10*18;~10*17;1~9*19;~10*19;~10*18;1~", &t, true);
+    add_templates(&mut out, b"9*38;~10*38;~10*37;1~9*39;~10*39;~10*38;1~", &t, true);
+    add_templates(&mut out, b"9*19;~9*20;~9*38;~9*39;~9*40;~9*400;~-9*18;~-9*19;~-9*20;~-9*400;~", &t, false);
+    add_templates(&mut out, b"1e308~1e309~-1e309~1.7976931348623157e308~1.7976931348623158e308~", &t, false);
+    add_templates(&mut out, b"1.7976931348623159e308~17976931348623159e292~0.0*400;1~1e-400~", &t, false);
+    add_templates(&mut out, b"0e999999~0.0e999999999999~1e65535~1e65536~", &t, false);
+    add_templates(&mut out, b"1e99999999999999999999~1e-99999999999999999999~", &t, false);
+    add_templates(&mut out, b"T.0~Te0~L.0~H.0~L.9~T0e-1~L9e-1~F.Re308~F.R0001e308~F.Qe308~A.Be292~", &t, false);
+    add_templates(&mut out, b"0.Te309~0.000Te312~0.000Te311~0.9*400;e309~9*308;.5~9*309;.5~", &t, false);
+    add_templates(&mut out, b"10*70000;e-70000~0.0*70000;1e70001~10*660000;e-660000~0.0*660000;1e660001~", &t, false);
+    group_all(&mut cases, 0, &out);
+    let mut listed = none();
+    for i in 0usize..out.ends.len() {
+        let from = first(&out, i);
+        let end = out.ends[i];
+        if end - from < 1000 { add_within(&mut listed, b"[", &out.bytes[from..end], b",0]"); }
+    }
+    group_all(&mut cases, 0, &listed);
+}
+
+// ---- Strings and keys ----
+
+fn strings(cases: &mut Cases) uses alloc {
+    let mut out = none();
+    add_list(&mut out, b"\"\"~\"a\"~\"~\"a~\"\\~\"\\\"~\"\\q\"~\"\\u\"~\"\\u1~\"\\u12\"~\"\\u123\"~\"\\u1234~");
+    add_list(&mut out, b"\"\\u1234\"~\"\\u12g4\"~\"\\U1234\"~\"\x7f\"~\"\\ud800\"~\"\\ud800\\\"~\"\\ud800\\n\"~");
+    add_list(&mut out, b"\"\\ud800x\"~\"\\ud800\\u\"~\"\\ud800\\u0041\"~\"\\ud800\\ud800\"~\"\\ud800\\udbff\"~");
+    add_list(&mut out, b"\"\\ud800\\udc00\"~\"\\udbff\\udfff\"~\"\\uDBFF\\uDFFF\"~\"\\udc00\"~\"\\udfff\\ud800\"~");
+    add_list(&mut out, b"\"\\ud7ff\\ue000\"~\"\\u0000\"~\"\\ud800\\udc0~\"\\ud800\\udc\"~\"a\nb\"~\"a\\\nb\"~");
+    add_list(&mut out, b"\"\xc3\xa9\xe6\xbc\xa2\xf0\x9f\x98\x80\"~\"\xe2\x80\xa8\xef\xbb\xbf\"~'a'~\"a'b/c\"~");
+    for i in 0usize..32 {
+        let c = [i as u8];
+        add_within(&mut out, b"\"", &c, b"\"");
+    }
+    for i in 32usize..127 {
+        let c = [i as u8];
+        add_within(&mut out, b"\"\\", &c, b"\"");
+    }
+    group_all(&mut cases, 1, &out);
+    let mut keys = none();
+    for i in 0usize..out.ends.len() {
+        let from = first(&out, i);
+        let end = out.ends[i];
+        add_within(&mut keys, b"{", &out.bytes[from..end], b":0}");
+    }
+    group_all(&mut cases, 1, &keys);
+}
+
+fn encodings(cases: &mut Cases) uses alloc {
+    let mut bodies = none();
+    add_list(&mut bodies, b"\x80~\xbf~\xc0\x80~\xc1\xbf~\xc2~\xc2\x80~\xc2\x7f~\xdf\xbf~\xdf\xc0~\xe0\x9f\xbf~");
+    add_list(&mut bodies, b"\xe0\xa0\x80~\xe0\xa0~\xe0~\xe1\x80\x7f~\xec\xbf\xbf~\xed\x9f\xbf~\xed\xa0\x80~");
+    add_list(&mut bodies, b"\xed\xbf\xbf~\xee\x80\x80~\xef\xbf\xbf~\xf0\x8f\xbf\xbf~\xf0\x90\x80\x80~\xf0\x90\x80~");
+    add_list(&mut bodies, b"\xf0\x90~\xf0~\xf0\x90\x80\x7f~\xf0\x90\x7f\x80~\xf3\xbf\xbf\xbf~\xf4\x8f\xbf\xbf~");
+    add_list(&mut bodies, b"\xf4\x90\x80\x80~\xf5\x80\x80\x80~\xff~\xfe~");
+    let mut out = none();
+    for i in 0usize..bodies.ends.len() {
+        let from = first(&bodies, i);
+        let end = bodies.ends[i];
+        add_within(&mut out, b"\"", &bodies.bytes[from..end], b"\"");
+        add_within(&mut out, b"\"", &bodies.bytes[from..end], b"");
+        add_within(&mut out, b"", &bodies.bytes[from..end], b"");
+        add_within(&mut out, b"[1,", &bodies.bytes[from..end], b"");
+    }
+    group_all(&mut cases, 2, &out);
+}
+
+fn add_member(out: &mut Vec<u8>, name: usize, value: usize) uses alloc {
+    add(&mut out, b"\"k");
+    add_number(&mut out, name);
+    add(&mut out, b"\":");
+    add_number(&mut out, value);
+}
+
+// Members k0 to the last, or the other way round.
+fn add_members(out: &mut Vec<u8>, count: usize, reversed: bool) uses alloc {
+    add_byte(&mut out, 123);
+    for i in 0usize..count {
+        if i > 0 { add_byte(&mut out, 44); }
+        let name = if reversed { count - 1 - i } else { i };
+        add_member(&mut out, name, name);
+    }
+}
+
+fn keys(cases: &mut Cases) uses alloc {
+    let mut pairs = none();
+    add_list(&mut pairs, b"a~a~a~b~a~\\u0061~\\u0061~\\u0061~~~~a~a~A~a~ab~ab~a~\\n~\\u000a~\\n~\\u000A~\\/~/~\\\\~");
+    add_list(&mut pairs, b"\\u005c~\\\"~\\u0022~\\b~\\u0008~\\f~\\u000c~\\t~\\u0009~\\r~\\u000d~\\t~\\n~\xc3\xa9~");
+    add_list(&mut pairs, b"\\u00e9~\xc3\xa9~\\u00c9~\xe6\xbc\xa2~\\u6f22~\xf0\x9f\x98\x80~\\ud83d\\ude00~");
+    add_list(&mut pairs, b"\xf0\x9f\x98\x80~\\ud83d\\ude01~e\xcc\x81~\xc3\xa9~\\u0000~\\u0000~\x7f~\\u007f~");
+    add_list(&mut pairs, b"\xe0\xa0\x80~\\u0800~\xef\xbf\xbf~\\uffff~\xf4\x8f\xbf\xbf~\\udbff\\udfff~\xdf\xbf~");
+    add_list(&mut pairs, b"\\u07ff~");
+    let mut out = none();
+    for i in 0usize..pairs.ends.len() / 2 {
+        let from = first(&pairs, 2 * i);
+        let middle = pairs.ends[2 * i];
+        let end = pairs.ends[2 * i + 1];
+        add(&mut out.bytes, b"{\"");
+        add(&mut out.bytes, &pairs.bytes[from..middle]);
+        add(&mut out.bytes, b"\":1,\"");
+        add(&mut out.bytes, &pairs.bytes[middle..end]);
+        add_text(&mut out, b"\":2}");
+        add(&mut out.bytes, b"{\"");
+        add(&mut out.bytes, &pairs.bytes[from..middle]);
+        add(&mut out.bytes, b"\":1,\"z\":0,\"");
+        add(&mut out.bytes, &pairs.bytes[middle..end]);
+        add_text(&mut out, b"\":2 }");
+    }
+    add_list(&mut out, b"{\"a\":1,\"b\":2,\"b\":3,\"a\":4}~{\"a\":{\"a\":1},\"b\":{\"a\":1}}~");
+    add_list(&mut out, b"{\"a\":{\"b\":1,\"b\":2},\"a\":3}~{\"a\":1,\"a\":{\"b\":1,\"b\":2}}~");
+    add_list(&mut out, b"{\"a\":1,\"a\":1e999}~{\"a\":1e999,\"a\":1}~{\"a\":1,\"a\":01}~{\"a\":1,\"a\":2} x~");
+    add_list(&mut out, b"{\"a\":1,\"a\"\n:\t2\n\n,\"c\":1}~[{\"a\":1},{\"a\":1}]~[{\"a\":1,\"a\":1}]~");
+    add_list(&mut out, b"{\"a\":[{\"b\":0},{\"b\":0,\"b\":0}]}~");
+    let counts = [15usize, 16, 17, 40, 300];
+    for i in 0usize..5 {
+        let count = counts[i];
+        let again = [0usize, count / 2, count - 1];
+        add_members(&mut out.bytes, count, false);
+        add_text(&mut out, b"}");
+        for j in 0usize..3 {
+            add_members(&mut out.bytes, count, false);
+            add_byte(&mut out.bytes, 44);
+            add_member(&mut out.bytes, again[j], 0);
+            add_text(&mut out, b"}");
+        }
+        add_members(&mut out.bytes, count, true);
+        add_text(&mut out, b"}");
+    }
+    group_all(&mut cases, 3, &out);
+}
+
+// ---- Structure ----
+
+fn containers(cases: &mut Cases) uses alloc {
+    let mut out = none();
+    add_list(&mut out, b"[]~{}~[ ]~{ }~[1]~[1,2]~[1,]~[,1]~[,]~[1,,2]~[1 2]~[1~[1,~[~{~]~}~[}~{]~[1}~{\"a\":1]~");
+    add_list(&mut out, b"{\"a\":1,}~{\"a\":1,,\"b\":2}~{,\"a\":1}~{\"a\"}~{\"a\":}~{\"a\" 1}~{\"a\":1 \"b\":2}~");
+    add_list(&mut out, b"{a:1}~{1:2}~{'a':1}~{\"a\"~{\"a\":~{\"a\":1~{\"a\":1,~{\"a~{\"a\":1,\"b\"~{\"a\"::1}~");
+    add_list(&mut out, b"{\"a\",1}~[[[]]]~{\"a\":{\"b\":[]}}~[{}]~[{},[]]~ \t\r\n[ 1 , 2 ] \n~");
+    add_list(&mut out, b"\n{ \"a\" : 1 , \"b\" : [ ] }\n~[1]]~{}{}~1 2~null,~[1]\x00~[1]\x0b~\x0c1~\xc2\xa01~");
+    add_list(&mut out, b"\xef\xbb\xbf{}~/**/1~[1]//x~[true false]~[null]~[\n\n 1,\n  x]~~ ~\n\n~[1,\n2,\n\n]~");
+    group_all(&mut cases, 4, &out);
+}
+
+fn literals(cases: &mut Cases) uses alloc {
+    let mut out = none();
+    add_list(&mut out, b"true~tru~truex~TRUE~True~truetrue~[true]~[tru]~t~tr~tru~false~fals~falsex~FALSE~False~");
+    add_list(&mut out, b"falsefalse~[false]~[fals]~f~fa~fal~fals~null~nul~nullx~NULL~Null~nullnull~[null]~[nul]~n~");
+    add_list(&mut out, b"nu~nul~nan~NaN~inf~Infinity~-Infinity~undefined~true~nulL~");
+    group_all(&mut cases, 5, &out);
+}
+
+fn nested(cases: &mut Cases, open: &[u8], total: usize, core: &[u8], end: &[u8], ends: usize) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    add_repeated(&mut text, &open, total);
+    add(&mut text, &core);
+    add_repeated(&mut text, &end, ends);
+    group(&mut cases, 6, 1, &text);
+}
+
+fn depths(cases: &mut Cases) uses alloc {
+    let totals = [1usize, 2, 3, 31, 32, 33, 34, 35, 60];
+    let mut cores = none();
+    add_list(&mut cores, b"~1~x~[]~{}~01~");
+    for i in 0usize..9 {
+        let total = totals[i];
+        for j in 0usize..6 {
+            let from = first(&cores, j);
+            let end = cores.ends[j];
+            nested(&mut cases, b"[", total, &cores.bytes[from..end], b"]", total);
+            if j == 0 { nested(&mut cases, b"{\"a\":", total, b"0", b"}", total); }
+            else { nested(&mut cases, b"{\"a\":", total, &cores.bytes[from..end], b"}", total); }
+        }
+        nested(&mut cases, b"[", total, b"", b"]", 0);
+        nested(&mut cases, b"[", total, b"", b"]", total - 1);
+    }
+    let roots = [0usize, 1, 2, 32, 33, 34, 100];
+    let mut texts = none();
+    add_list(&mut texts, b"1~[]~[1]~[[]]~[[1]]~~x~{\"a\":[]}~[1,[2]]~1 1~");
+    for i in 0usize..7 {
+        for j in 0usize..10 {
+            let from = first(&texts, j);
+            let end = texts.ends[j];
+            group(&mut cases, 6, roots[i], &texts.bytes[from..end]);
+        }
+    }
+}
+
+// Every ASCII byte, and one character for each first byte in UTF-8, where a
+// value should start.
+fn unexpected(cases: &mut Cases) uses alloc {
+    let mut out = none();
+    for i in 0usize..128 {
+        let c = [i as u8];
+        add_text(&mut out, &c);
+    }
+    for i in 0usize..128 {
+        let c = [i as u8];
+        add_within(&mut out, b"[", &c, b"]");
+    }
+    for lead in 194usize..245 {
+        let second: u8 = if lead == 0xe0 { 0xa0 } else if lead == 0xf0 { 0x90 } else { 0x80 };
+        let character = [lead as u8, second, 0x80, 0x80];
+        let size = if lead < 0xe0 { 2usize } else if lead < 0xf0 { 3 } else { 4 };
+        add_within(&mut out, b"[1,\n", &character[0..size], b"]");
+    }
+    group_all(&mut cases, 7, &out);
+}
+
+// Every text of up to three of the characters the grammar is made of.
+fn short(cases: &mut Cases) uses alloc {
+    let alphabet = b"{}[],:\"\\ 01-.e";
+    let mut total: usize = 1;
+    for size in 0usize..4 {
+        for i in 0usize..total {
+            let mut text: Vec<u8> = vec_new();
+            let mut unit = total;
+            for j in 0usize..size {
+                unit = unit / 14;
+                add_byte(&mut text, alphabet[i / unit % 14]);
+            }
+            group(&mut cases, 8, 1, &text);
+        }
+        total = total * 14;
+    }
+}
+
+// ---- Random texts ----
+
+// randrange(-10^6, 10^21)
+fn add_wide(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let mut value: u128 = 0;
+    let mut found = false;
+    for i in 0usize..128 {
+        if !found {
+            let low = word(&mut r);
+            let middle = word(&mut r);
+            let high = word(&mut r);
+            value = low as u128 + (middle as u128) * 4294967296;
+            value += (high >> 26) as u128 * 18446744073709551616;
+            found = value < 1000000000000001000000;
+        }
+    }
+    assert found;
+    if value < 1000000 {
+        add_byte(&mut out, 45);
+        add_number(&mut out, 1000000 - value as usize);
+        return;
+    }
+    value -= 1000000;
+    let top = (value / 1000000000000) as usize;
+    let rest = (value % 1000000000000) as usize;
+    if top == 0 {
+        add_number(&mut out, rest);
+        return;
+    }
+    add_number(&mut out, top);
+    let mut unit: usize = 100000000000;
+    for i in 0usize..12 {
+        add_byte(&mut out, 48 + (rest / unit % 10) as u8);
+        if i < 11 { unit = unit / 10; }
+    }
+}
+
+fn word(r: &mut Random) -> u32 {
+    let i = r.cursor[0];
+    r.cursor[0] = (i + 1) % 624;
+    let value = next_word(&mut r.state, i);
+    value
+}
+
+fn add_random_number(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let mut wide: Vec<u8> = vec_new();
+    add_wide(&mut wide, &mut r);
+    let whole = draw(&mut r, 100);
+    let fraction = draw(&mut r, 1000);
+    let digits = draw(&mut r, 98);
+    let exponent = draw(&mut r, 640);
+    let half = draw(&mut r, 50);
+    let which = draw(&mut r, 6);
+    if which == 0 { add(&mut out, b"0"); }
+    else if which == 1 { add(&mut out, b"-0"); }
+    else if which == 2 { add(&mut out, &wide); }
+    else if which == 3 {
+        add_number(&mut out, whole);
+        add_byte(&mut out, 46);
+        add_number(&mut out, fraction);
+    } else if which == 4 {
+        add_number(&mut out, digits + 1);
+        add_byte(&mut out, 101);
+        if exponent < 320 {
+            add_byte(&mut out, 45);
+            add_number(&mut out, 320 - exponent);
+        } else { add_number(&mut out, exponent - 320); }
+    } else {
+        add_byte(&mut out, 45);
+        add_number(&mut out, half);
+        add(&mut out, b".5E+2");
+    }
+}
+
+// random.choice over a list whose texts each end with a tilde.
+fn add_choice(out: &mut Vec<u8>, r: &mut Random, list: &[u8]) uses alloc {
+    let mut count: usize = 0;
+    for i in 0usize..list.len() { if list[i] == 126 { count += 1; } }
+    let mut left = draw(&mut r, count);
+    let mut from: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 126 {
+            if left == 0 {
+                add(&mut out, &list[from..i]);
+                return;
+            }
+            left -= 1;
+            from = i + 1;
+        }
+    }
+}
+
+fn add_space(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let sizes = [0usize, 0, 0, 1, 2];
+    let which = draw(&mut r, 5);
+    let blanks = b" \n\t\r";
+    for i in 0usize..sizes[which] {
+        let blank = draw(&mut r, 4);
+        add_byte(&mut out, blanks[blank]);
+    }
+}
+
+fn add_name(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    add_byte(&mut out, 34);
+    let count = draw(&mut r, 4);
+    for i in 0usize..count {
+        add_choice(&mut out, &mut r, b"a~b~c~\\n~\\u0061~\\ud83d\\ude00~\xc3\xa9~\xf0\x9f\x98\x80~\\\\~\\u00e9~/~ ~");
+    }
+    add_byte(&mut out, 34);
+}
+
+fn add_value(out: &mut Vec<u8>, r: &mut Random, depth: usize) uses alloc
+    decreases depth
+{
+    let kinds = if depth > 0 { 9usize } else { 6 };
+    let kind = draw(&mut r, kinds);
+    if kind == 0 { add_choice(&mut out, &mut r, b"true~false~null~"); }
+    else if kind < 3 { add_random_number(&mut out, &mut r); }
+    else if kind < 6 { add_name(&mut out, &mut r); }
+    else {
+        let count = draw(&mut r, 5);
+        let first: u8 = if kind < 8 { 91 } else { 123 };
+        add_byte(&mut out, first);
+        if count == 0 { add_space(&mut out, &mut r); }
+        for i in 0usize..count {
+            if i > 0 { add_byte(&mut out, 44); }
+            add_space(&mut out, &mut r);
+            if kind == 8 {
+                add_name(&mut out, &mut r);
+                add_space(&mut out, &mut r);
+                add_byte(&mut out, 58);
+                add_space(&mut out, &mut r);
+            }
+            add_value(&mut out, &mut r, depth - 1);
+            add_space(&mut out, &mut r);
+        }
+        let last: u8 = if kind < 8 { 93 } else { 125 };
+        add_byte(&mut out, last);
+    }
+}
+
+fn mutated(cases: &mut Cases, r: &mut Random) uses alloc {
+    let alphabet = b"{}[],:\"\\ 019-+.eEtfnu\n\x00\x80\xc3\xffdD8";
+    for i in 0usize..5000 {
+        let mut text: Vec<u8> = vec_new();
+        add_value(&mut text, &mut r, 4);
+        group(&mut cases, 9, 1, &text);
+        for j in 0usize..3 {
+            let mut now: Vec<u8> = vec_new();
+            add(&mut now, &text);
+            let twice = draw(&mut r, 4);
+            let steps = if twice == 3 { 2usize } else { 1 };
+            for k in 0usize..steps {
+                let at = draw(&mut r, now.len() + 1);
+                let action = draw(&mut r, 4);
+                let mut next: Vec<u8> = vec_new();
+                add(&mut next, &now[0..at]);
+                if action == 1 || (action == 2 && at < now.len()) {
+                    let which = draw(&mut r, alphabet.len());
+                    add_byte(&mut next, alphabet[which]);
+                }
+                // Deletion and replacement leave out one byte, an insertion
+                // none, and a cut all the rest.
+                if action == 1 { add(&mut next, &now[at..now.len()]); }
+                else if action < 3 && at < now.len() { add(&mut next, &now[at + 1..now.len()]); }
+                now = next;
+            }
+            group(&mut cases, 9, 1, &now);
+        }
+    }
+}
+
+// ---- Objects with many keys ----
+
+// Fill keys with random.sample(range(10^5), count) and as many repeats, in
+// random order.
+fn sampled(r: &mut Random, count: usize, repeats: usize, taken: &mut [u8], out: &mut Vec<usize>) uses alloc {
+    let ready = vec_try_reserve(&mut out, count + repeats);
+    assert ready;
+    for i in 0usize..count {
+        let mut found = draw(&mut r, POPULATION);
+        let mut tries: usize = 1000;
+        while taken[found] != 0
+            decreases tries
+        {
+            found = draw(&mut r, POPULATION);
+            tries -= 1;
+        }
+        taken[found] = 1;
+        vec_push(&mut out, found);
+    }
+    for i in 0usize..count { taken[out[i]] = 0; }
+    for i in 0usize..repeats {
+        let which = draw(&mut r, count);
+        let again = out[which];
+        vec_push(&mut out, again);
+    }
+    for i in 1usize..count + repeats {
+        let last = count + repeats - i;
+        let other = draw(&mut r, last + 1);
+        let kept = out[last];
+        out[last] = out[other];
+        out[other] = kept;
+    }
+}
+
+fn many(cases: &mut Cases) uses alloc {
+    let mut r = seeded(SEED + 1);
+    let sizes = [22usize, 23, 24, 25, 26, 27, 31, 32, 33, 64, 100];
+    let mut taken: Vec<u8> = vec_new();
+    add_repeated(&mut taken, b"\x00", POPULATION);
+    for i in 0usize..71 {
+        let count = if i < 66 { sizes[i % 11] } else if i < 69 { 1000 } else { 6000 };
+        for repeats in 0usize..4 {
+            let mut order: Vec<usize> = vec_new();
+            sampled(&mut r, count, repeats, &mut taken, &mut order);
+            let mut text: Vec<u8> = vec_new();
+            add_byte(&mut text, 123);
+            for j in 0usize..order.len() {
+                if j > 0 { add_byte(&mut text, 44); }
+                let mut name: Vec<u8> = vec_new();
+                add_hex(&mut name, order[j], 1);
+                add_byte(&mut text, 34);
+                let chance = fraction53(&mut r.state, &mut r.cursor);
+                if chance < P30 {
+                    add(&mut text, b"\\u");
+                    add_hex(&mut text, name[0] as usize, 4);
+                    add(&mut text, &name[1..name.len()]);
+                } else { add(&mut text, &name); }
+                add(&mut text, b"\":");
+                add_choice(&mut text, &mut r, b"0~[]~{\"a\":1}~\"x\"~ null ~[1,2]~");
+            }
+            let open = text.len();
+            add_byte(&mut text, 125);
+            group(&mut cases, 10, 1, &text);
+            if repeats == 1 {
+                let mut around: Vec<u8> = vec_new();
+                add(&mut around, b"{\"q\":");
+                add(&mut around, &text);
+                add(&mut around, b",\"q\":1e999}");
+                group(&mut cases, 10, 1, &around);
+                let mut longer: Vec<u8> = vec_new();
+                add(&mut longer, &text[0..open]);
+                add(&mut longer, b",\"zz\":1e999}");
+                group(&mut cases, 10, 1, &longer);
+            }
+        }
+    }
+}
+
+pub fn cases() -> Cases uses alloc {
+    let mut z = Cases { texts: pool::pool(), groups: vec_new() };
+    numbers(&mut z);
+    strings(&mut z);
+    encodings(&mut z);
+    keys(&mut z);
+    containers(&mut z);
+    literals(&mut z);
+    depths(&mut z);
+    unexpected(&mut z);
+    short(&mut z);
+    let mut r = seeded(SEED);
+    mutated(&mut z, &mut r);
+    many(&mut z);
+    z
+}

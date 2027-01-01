@@ -1,0 +1,105 @@
+use ml_font_data::{
+    COURIER,
+    COURIER_BOLD,
+    COURIER_BOLD_OBLIQUE,
+    COURIER_OBLIQUE,
+    HELVETICA,
+    HELVETICA_BOLD,
+    HELVETICA_BOLD_OBLIQUE,
+    HELVETICA_OBLIQUE,
+    LEFT,
+    PAIRS,
+    RIGHT,
+    SYMBOL,
+    TIMES_BOLD,
+    TIMES_BOLD_ITALIC,
+    TIMES_ITALIC,
+    TIMES_ROMAN,
+    WIDTHS,
+};
+
+pub fn metrics(face: Face) -> Metrics {
+    match face {
+        Face::Helvetica => HELVETICA,
+        Face::HelveticaBold => HELVETICA_BOLD,
+        Face::HelveticaOblique => HELVETICA_OBLIQUE,
+        Face::HelveticaBoldOblique => HELVETICA_BOLD_OBLIQUE,
+        Face::TimesRoman => TIMES_ROMAN,
+        Face::TimesBold => TIMES_BOLD,
+        Face::TimesItalic => TIMES_ITALIC,
+        Face::TimesBoldItalic => TIMES_BOLD_ITALIC,
+        Face::Courier => COURIER,
+        Face::CourierBold => COURIER_BOLD,
+        Face::CourierOblique => COURIER_OBLIQUE,
+        Face::CourierBoldOblique => COURIER_BOLD_OBLIQUE,
+        Face::Symbol => SYMBOL,
+    }
+}
+
+/// The number of the width table of a face. Tables 0 to 5 also have kerning.
+fn table(face: Face) -> u32
+    ensures result < 8
+{
+    match face {
+        Face::Helvetica => 0,
+        Face::HelveticaOblique => 0,
+        Face::HelveticaBold => 1,
+        Face::HelveticaBoldOblique => 1,
+        Face::TimesRoman => 2,
+        Face::TimesBold => 3,
+        Face::TimesItalic => 4,
+        Face::TimesBoldItalic => 5,
+        Face::Courier => 6,
+        Face::CourierBold => 6,
+        Face::CourierOblique => 6,
+        Face::CourierBoldOblique => 6,
+        Face::Symbol => 7,
+    }
+}
+
+// The remainders here and in `kern` change no value of the tables. They give the checker the
+// bounds, which it does not read out of a constant array at a variable index.
+pub fn width(face: Face, code: u8) -> u16 {
+    if code < 32 {
+        return 0;
+    }
+    WIDTHS[table(face) as usize * 224 + (code - 32) as usize] % 2048
+}
+
+pub fn kern(face: Face, left: u8, right: u8) -> i16 {
+    let t: u32 = table(face);
+    if t > 5 {
+        return 0;
+    }
+    let a: u32 = (LEFT[left as usize] % 64) as u32;
+    let b: u32 = (RIGHT[right as usize] % 64) as u32;
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    pair(t * 4096 + a * 64 + b)
+}
+
+/// The value of a key in `PAIRS`, or 0.
+fn pair(key: u32) -> i16
+    ensures 0 - 512 <= result && result < 512
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = PAIRS.len();
+    while lo < hi
+        invariant lo <= hi
+        invariant hi <= PAIRS.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        let entry: u32 = PAIRS[mid];
+        if entry / 4096 == key {
+            return ((entry % 1024) as i16) - 512;
+        }
+        if entry / 4096 < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    0
+}

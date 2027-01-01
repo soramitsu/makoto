@@ -1,0 +1,251 @@
+// Enable metering only across the call in the linker-generated bridge.
+// Row conversion and the bridge itself are outside both budgets.
+use lex::at;
+use lex::next;
+use scan::pivot;
+use tokens::closing;
+use tokens::opener;
+
+pub fn runtime() uses io {
+    print_str("#define MAKOTO_LEARN_METER 3\n");
+    print_str("static unsigned learn_phase,learn_steps,learn_linear,learn_ghost,learn_depth;\n");
+    specifications();
+    print_str("static void learn_start(void){learn_phase=1;learn_steps=0;learn_linear=1;learn_ghost=0;learn_depth=0;\n");
+    print_str("  learn_first=0;learn_uncertain=0;learn_domain=0;}\n");
+    print_str("static void learn_body(void){if(learn_phase==2)learn_linear=0;\n");
+    print_str("  if(learn_phase==1){learn_entry_result();learn_phase=2;}}\n");
+    print_str("static void learn_tick(unsigned n){if(learn_phase==2&&!learn_ghost){\n");
+    print_str("  if(n>10000000U-learn_steps)exit(learn_domain?103:104);\n  learn_steps+=n;\n}}\n");
+    // Count a Call after all its arguments have returned. The bridge
+    // pushes the first frame but contributes no statement of its own.
+    print_str("static void learn_push(void){if(!learn_phase)return;\n");
+    print_str("  if(learn_ghost)exit(103);\n  learn_tick(1);\n");
+    print_str("  if(learn_depth>=2000)exit(learn_domain?103:107);\n  ++learn_depth;\n}\n");
+    print_str("static void learn_pop(void){if(learn_phase){if(!learn_depth)exit(106);--learn_depth;}}\n");
+    print_str("static void learn_branch(void){if(learn_phase==2&&!learn_ghost)learn_linear=0;learn_tick(1);}\n");
+    print_str("static void learn_contract(m_bool ok,unsigned post){\n");
+    print_str("  if(ok)return;\n");
+    print_str("  if(learn_phase==1&&!post)exit(102);\n");
+    print_str("  if(learn_phase==2&&post&&learn_linear&&learn_steps){\n");
+    print_str("    fprintf(stderr,\"%u.postcondition.%u\\n\",learn_steps-1,post);exit(105);}\n");
+    print_str("  if(learn_phase)exit(103);\n  check(ok);\n}\n");
+    print_str("static void learn_assert(m_bool ok){if(ok)return;\n");
+    print_str("  if(learn_phase==2&&learn_linear&&learn_steps&&learn_ghost){\n");
+    print_str("    fprintf(stderr,\"%u.assert.1\\n\",learn_steps-1);exit(105);}\n");
+    print_str("  if(learn_phase)exit(103);\n  check(ok);\n}\n");
+    print_str("static void learn_finish(void){if(learn_phase!=2||learn_depth||learn_spec||learn_chain||learn_top||learn_guess)exit(106);\n");
+    print_str("  if(learn_domain)exit(103);\n  if(learn_uncertain)exit(109);\n");
+    print_str("#ifdef MAKOTO_TEST_STEPS\n  fprintf(stderr,\"%u\\n\",learn_steps);\n#endif\n");
+    print_str("  learn_phase=0;\n}\n");
+}
+
+// Each top-level check gets a fresh evaluator. A specification function
+// shares its caller's budget across its own preconditions and body.
+// Its compiler-generated termination guard is separate from that body.
+fn specifications() uses io {
+    print_str("static unsigned learn_spec_steps,learn_spec_depth,learn_peak,learn_entry,learn_measuring;\n");
+    decide::runtime();
+    print_str("static void learn_spec_begin(unsigned ordinal){\n");
+    print_str("  if(!learn_phase||learn_spec_depth)return;\n");
+    print_str("  if(learn_spec)exit(106);\n");
+    print_str("  learn_spec=1;learn_spec_steps=0;learn_peak=0;learn_entry=learn_phase==1?ordinal:0;\n}\n");
+    print_str("static void learn_spec_tick(unsigned n){if(learn_spec&&!learn_measuring){\n");
+    print_str("  if(n>2000000U-learn_spec_steps)learn_stop(LEARN_EXHAUSTED);\n  learn_spec_steps+=n;\n}}\n");
+    print_str("static void learn_spec_push(void){if(learn_spec){\n");
+    print_str("  if(learn_spec_depth>=1000)learn_unknown();\n");
+    print_str("  ++learn_spec_depth;if(learn_spec_depth>learn_peak)learn_peak=learn_spec_depth;\n");
+    print_str("  learn_measuring=1;\n}}\n");
+    print_str("static void learn_spec_pop(void){if(learn_spec){\n");
+    print_str("  if(!learn_spec_depth)exit(106);\n  --learn_spec_depth;\n}}\n");
+    print_str("static void learn_spec_end(void){if(learn_spec&&!learn_spec_depth){\n");
+    print_str("  if(learn_top||learn_chain||learn_guess||learn_measuring||learn_prior)exit(106);\n");
+    print_str("#ifdef MAKOTO_TEST_SPECS\n  fprintf(stderr,\"%u %u\\n\",learn_spec_steps,learn_peak);\n#endif\n");
+    print_str("  learn_spec=0;\n}}\n");
+}
+
+pub fn begin(ordinal: usize) uses io {
+    print_str("learn_spec_begin(");
+    print_uint(ordinal as u64);
+    print_str(");\n");
+    decide::save();
+}
+
+// Core has no parenthesis nodes. Dotted fields project from a base
+// value. An array index or length also reads its sequence view.
+pub fn node(s: &[u8], first: usize, limit: usize) uses io {
+    let rest = next(&s,first);
+    if at(&s,first,b"(") && next(&s,closing(&s,first)) == limit { return; }
+    let mut n = 1usize;
+    let op = pivot(&s,first,limit);
+    // A cast to int is just a Lift if the operand needs one. The
+    // reader charges casts after it knows the source type.
+    if op < limit && (at(&s,op,b"as") || at(&s,op,b"as%"))
+        && !at(&s,first,b"forall") && !at(&s,first,b"exists") { return; }
+    if rest < limit && (lex::ident(&s,first) || at(&s,first,b"result")) && op == limit {
+        let mut p = rest;
+        while p < limit {
+            if at(&s,p,b"[") {
+                n += 2;
+                p = next(&s,closing(&s,p));
+            } else if at(&s,p,b".") {
+                n += 1;
+                let name = next(&s,p);
+                p = next(&s,name);
+                if at(&s,name,b"len") && at(&s,p,b"(") { n += 1; }
+            } else { break; }
+        }
+    }
+    print_str("learn_spec_tick(");
+    print_uint(n as u64);
+    print_str(");\n");
+}
+
+// The reader uses kind 9 for unsuffixed integer literals and kind 29
+// for mathematical integers. Only machine values add a Lift node.
+pub fn lift(kind: usize) uses io {
+    if kind != 9 && kind != 29 { print_str("learn_spec_tick(1);\n"); }
+}
+
+// Keep unannotated numbers independent of the C type inferred from
+// the other operand. A sequence length already has mathematical type.
+pub fn kind(s: &[u8], first: usize, limit: usize, native: usize) -> usize {
+    let rest = next(&s,first);
+    if rest == limit && s[first] >= 48 && s[first] <= 57 && number::number_type(&s,first) == 9 { return 9; }
+    if native == 6 && at(&s,rest,b".") {
+        let name = next(&s,rest);
+        let open = next(&s,name);
+        if at(&s,name,b"len") && at(&s,open,b"(") && next(&s,closing(&s,open)) == limit { return 29; }
+    }
+    native
+}
+
+pub fn operands(s: &[u8], op: usize, a: usize, b: usize) uses io {
+    if at(&s,op,b"==") || at(&s,op,b"!=") {
+        if a == b || a == 9 || b == 9 { return; }
+    }
+    lift(a);
+    lift(b);
+}
+
+// The compiler lowers its own magnitude arithmetic with the same
+// statement emitter. Those internal loops implement one Core operation.
+// Keep the arithmetic checks enabled, including its internal asserts.
+pub fn support(enter: bool) uses io {
+    if enter {
+        print_str("#define learn_tick(n) ((void)0)\n#define learn_branch() ((void)0)\n");
+        print_str("#define learn_body() ((void)0)\n#define learn_assert(ok) check(ok)\n");
+        print_str("#define learn_push() ((void)0)\n#define learn_pop() ((void)0)\n");
+        print_str("#define learn_phase 0\n#define learn_ghost learn_helper_ghost\n");
+        print_str("static unsigned learn_helper_ghost;\n");
+        print_str("#define learn_spec_begin(n) ((void)0)\n#define learn_spec_end() ((void)0)\n");
+        print_str("#define learn_spec_tick(n) ((void)0)\n");
+    } else {
+        print_str("#undef learn_tick\n#undef learn_branch\n#undef learn_body\n");
+        print_str("#undef learn_assert\n#undef learn_phase\n#undef learn_ghost\n");
+        print_str("#undef learn_push\n#undef learn_pop\n");
+        print_str("#undef learn_spec_begin\n#undef learn_spec_end\n#undef learn_spec_tick\n");
+    }
+}
+
+pub fn charge(n: usize) uses io {
+    if n > 0 {
+        print_str("learn_tick(");
+        print_uint(n as u64);
+        print_str(");\n");
+    }
+}
+
+// The compiler emits each reached operand in its own scope, including
+// the right operand of a short-circuit operator. Plain reads of locals,
+// constants and parenthesis boundaries are not Core statements.
+const ATOM: usize = 0;
+const VALUE: usize = 1;
+const CALL: usize = 2;
+const LAZY: usize = 3;
+
+fn form(s: &[u8], first: usize, limit: usize) -> usize {
+    if first >= limit { return ATOM; }
+    let rest = next(&s,first);
+    if rest >= limit { return ATOM; }
+    if at(&s,first,b"if") || at(&s,first,b"match") { return LAZY; }
+    let op = pivot(&s,first,limit);
+    if op < limit {
+        if at(&s,op,b"&&") || at(&s,op,b"||") { return LAZY; }
+        return VALUE;
+    }
+    if at(&s,first,b"(") || at(&s,first,b"&") || at(&s,first,b"let") { return ATOM; }
+    if at(&s,first,b"-") && next(&s,rest) == limit && s[rest] >= 48 && s[rest] <= 57 { return ATOM; }
+    let mut call = rest;
+    if at(&s,rest,b"::") {
+        call = next(&s,next(&s,rest));
+        if call == limit { return ATOM; }
+    }
+    if at(&s,call,b"(") && lex::ident(&s,first) { return CALL; }
+    VALUE
+}
+
+pub fn expression(s: &[u8], first: usize, limit: usize) uses io {
+    let kind = form(&s,first,limit);
+    if kind == ATOM || kind == CALL { return; }
+    if kind == LAZY {
+        print_str("learn_branch();\n");
+        if !at(&s,first,b"if") && !at(&s,first,b"match") { charge(1); }
+        return;
+    }
+    charge(1);
+    // A projected place has one Load even for chained fields. Each
+    // indexed projection also emits a separate BoundsCheck.
+    if kind == VALUE && lex::ident(&s,first) && pivot(&s,first,limit) == limit {
+        let mut p = next(&s,first);
+        while p < limit {
+            if at(&s,p,b"[") { charge(1); }
+            if opener(&s,p) { p = closing(&s,p); }
+            p = next(&s,p);
+        }
+    }
+}
+
+// A Let can absorb the root rvalue into its initializer. A call or
+// conditional has already delivered an operand and still needs a Let.
+pub fn binding(s: &[u8], start: usize, stop: usize) uses io {
+    let mut lo = start;
+    let mut hi = stop;
+    while lo < hi && at(&s,lo,b"(") {
+        let close = closing(&s,lo);
+        if close >= hi || next(&s,close) != hi { break; }
+        lo = next(&s,lo);
+        hi = close;
+    }
+    if form(&s,lo,hi) != VALUE { charge(1); }
+}
+
+pub fn bridge(s: &[u8], owner: usize, p: usize) -> bool {
+    at(&s,owner,b"learn_saved_call") && at(&s,p,b"let") && at(&s,next(&s,p),b"r")
+}
+
+pub fn statement(s: &[u8], p: usize, stop: usize, tail: bool, nested: bool) uses io {
+    if tail || at(&s,p,b"return") {
+        if tail && nested { binding(&s,p,stop); }
+        charge(1);
+    } else if at(&s,p,b"assert") {
+        charge(1);
+        print_str("learn_ghost=1;\n");
+    } else if at(&s,p,b"let") {
+        let mut eq = next(&s,p);
+        while eq < stop && !at(&s,eq,b"=") {
+            if opener(&s,eq) { eq = closing(&s,eq); }
+            eq = next(&s,eq);
+        }
+        binding(&s,next(&s,eq),stop);
+    } else if !at(&s,next(&s,p),b"(") && !at(&s,next(&s,p),b"::") {
+        // Store, plus the old Load and binary operation for op=.
+        let mut q = next(&s,p);
+        while q < stop {
+            if at(&s,q,b"[") { charge(1); q = closing(&s,q); }
+            else if at(&s,q,b".") { q = next(&s,q); }
+            else { break; }
+            q = next(&s,q);
+        }
+        if at(&s,q,b"=") { charge(1); } else { charge(3); }
+    }
+}

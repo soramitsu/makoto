@@ -1,0 +1,181 @@
+// Produce kernel terms for the ordinary ideal class group over number fields.
+mod paths;
+
+// Each vertex denotes an expression at the current binders. Edges are
+// theorem instances below. Search can use an equality in either direction.
+// The elaborator checks both endpoint expressions and the kernel checks
+// their full proofs independently of these numerical hints.
+fn witness(id: i64) uses io {
+    if id == 1 { print_str("(smallHilbertClassFieldQuotientEquivClassGroup_mk a)"); }
+    else if id == 2 { print_str("(IdeleGroup.idealClass_finitePrimeIdele p)"); }
+    else if id == 3 { print_str("(ClassGroup.mk_mk0 K ⟨p.asIdeal, mem_nonZeroDivisors_iff_ne_zero.mpr p.ne_bot⟩)"); }
+    else if id == 4 { print_str("(arithmeticGlobalReciprocityContinuousMulEquiv_symm_mk K L c)"); }
+    else if id == 5 {
+        print_str("(arithmeticFinitePlacePrimeArtin_eq_arithmeticGlobalNormResidue\n");
+        print_str("      (K := K) (L := L) p)");
+    } else {
+        assert id == 6;
+        print_str("(ClassFieldTheory.GlobalClassFieldComparison.arithmeticPrimeArtin_eq_arithmeticFrobeniusAt\n");
+        print_str("        p w hw (hu w))");
+    }
+}
+
+fn equality(path: &paths::Path, indent: usize) uses io {
+    for i in 0usize..path.n {
+        if i != 0 {
+            print_str(".trans\n");
+            for j in 0usize..indent+2*(i-1) { print_str(" "); }
+            if i+1 != path.n { print_str("("); }
+        }
+        let edge = path.steps[i];
+        if edge < 0 { witness(-edge); print_str(".symm"); }
+        else { witness(edge); }
+    }
+    for j in 2usize..path.n { print_str(")"); }
+    println();
+}
+
+fn imports() uses io {
+    print_str("import Nyll.ClassFieldTheory.Theorems.ConductorsAndRayClassFields.RayClassIdealNormImageEqArtinKer\n");
+    print_str("import Nyll.ClassFieldTheory.AlgebraicNumberTheory.RayClass.OrdinaryClassGroupComparison\n");
+    print_str("import Nyll.ClassFieldTheory.GlobalClassFieldTheory.GlobalClassFields.MathlibFrobeniusHilbertComparison\n");
+    print_str("open scoped NumberField IsMulCommutative\n");
+    print_str("open NumberField IsDedekindDomain\n");
+    print_str("open GlobalClassFieldTheory.GlobalClassFields GlobalClassFieldTheory.Reciprocity\n");
+    print_str("universe u v\n\n");
+}
+
+// Both statements have the same hypotheses and arithmetic normalization.
+// The second adds the ideal norm, defined on prime exponents independently
+// of the Galois action. The first statement uses only Mathlib definitions.
+fn statement(with_norm: bool) uses io {
+    if with_norm { print_str("\nopen ClassFieldTheory\n"); }
+    print_str("theorem Makoto.unramifiedArtin");
+    if with_norm { print_str("Norm"); }
+    print_str(" (K : Type u) (L : Type v)\n");
+    print_str("    [Field K] [NumberField K] [Field L] [NumberField L] [Algebra K L]\n");
+    print_str("    [IsAbelianGalois K L] [IsUnramifiedAtInfinitePlaces K L]\n");
+    print_str("    (hu : ∀ w : HeightOneSpectrum (𝓞 L), Algebra.IsUnramifiedAt (𝓞 K) w.asIdeal) :\n");
+    print_str("    ∃ σ : ClassGroup (𝓞 K) →* (L ≃ₐ[K] L), Function.Surjective σ ∧\n");
+    if with_norm {
+        print_str("      σ.ker = ((ClassGroup.mk K).comp (fractionalIdealNorm K L)).range ∧\n");
+    }
+    print_str("      ∀ (p : HeightOneSpectrum (𝓞 K)) (w : HeightOneSpectrum (𝓞 L)),\n");
+    print_str("        w.asIdeal.LiesOver p.asIdeal →\n");
+    print_str("        σ (ClassGroup.mk0 ⟨p.asIdeal, mem_nonZeroDivisors_iff_ne_zero.mpr p.ne_bot⟩) =\n");
+    print_str("          arithFrobAt (𝓞 K) (L ≃ₐ[K] L) w.asIdeal := by\n");
+}
+
+// The integral ideles and principal ideles map to the identity in the
+// norm quotient. Use the ordinary class group projection and invert the
+// arithmetic reciprocity equivalence to obtain a surjective homomorphism.
+fn projection() uses io {
+    print_str("  have h : ramifiedBaseFinitePlaces (K := K) (L := L) = ∅ := by\n");
+    print_str("    apply Finset.eq_empty_iff_forall_notMem.mpr\n");
+    print_str("    intro p hp\n");
+    print_str("    obtain ⟨w, _, hw⟩ := (mem_ramifiedBaseFinitePlaces_iff (K := K) (L := L) p).mp hp\n");
+    print_str("    exact hw (hu w)\n");
+    print_str("  let proj := classGroupToIdeleClassNormQuotient (K := K) (L := L) h\n");
+    print_str("  let recp := (arithmeticGlobalReciprocityContinuousMulEquiv K L).symm.toMulEquiv\n");
+    print_str("  refine ⟨recp.toMonoidHom.comp proj, recp.surjective.comp\n");
+    print_str("    (classGroupToIdeleClassNormQuotient_surjective (K := K) (L := L) h), ?_⟩\n");
+}
+
+// Transport the prime class back to the idele supported at p. Its image
+// in the norm quotient has the same representative. Fix the arithmetic
+// normalization by identifying its action at every w over p.
+fn prime(classes: &paths::Path, frobenius: &paths::Path) uses io {
+    print_str("  intro p w hw\n");
+    print_str("  let a := IdeleGroup.finitePrimeIdele p\n");
+    print_str("  let c := IdeleGroup.toStandardClass K a\n");
+    print_str("  let x := QuotientGroup.mk' (smallHilbertClassFieldNormSubgroup (K := K)) c\n");
+    print_str("  let e := smallHilbertClassFieldQuotientEquivClassGroup (K := K)\n");
+    print_str("  have hclass : e x = ClassGroup.mk0\n");
+    print_str("      ⟨p.asIdeal, mem_nonZeroDivisors_iff_ne_zero.mpr p.ne_bot⟩ :=\n");
+    print_str("    ");
+    equality(&classes, 6);
+    print_str("  rw [← hclass]\n");
+    print_str("  change recp (smallHilbertClassFieldQuotientToIdeleClassNormQuotient\n");
+    print_str("    (K := K) (L := L) h (e.symm (e x))) = _\n");
+    print_str("  rw [e.symm_apply_apply]\n");
+    print_str("  exact ");
+    equality(&frobenius, 4);
+}
+
+// Specialize the ideal-norm comparison to the empty modulus. Build the
+// finite reciprocity datum using the proved ordinary map, including the
+// image of every prime and unramifiedness at the real places.
+fn ordinary() uses io {
+    print_str("  obtain ⟨σ, hs, hp⟩ := Makoto.unramifiedArtin K L hu\n");
+    print_str("  refine ⟨σ, hs, ?_, hp⟩\n");
+    print_str("  let m := ordinaryRayClassModulus K\n");
+    print_str("  let r := ordinaryRayClassGroupEquivClassGroup (K := K)\n");
+    print_str("  have hf : IsUnramifiedOutsideModulus K L m := by\n");
+    print_str("    refine ⟨?_, fun v _ _ => InfinitePlace.isUnramifiedIn L v⟩\n");
+    print_str("    intro p _ Q hQ hOver\n");
+    print_str("    let : Q.LiesOver p.asIdeal := hOver\n");
+    print_str("    exact hu ⟨Q, hQ, Ideal.ne_bot_of_liesOver_of_ne_bot p.ne_bot Q⟩\n");
+    print_str("  let D : FiniteAbelianReciprocityData K L :=\n");
+    print_str("    ⟨m, hf, σ.comp r.toMonoidHom, hs.comp r.surjective, by\n");
+    print_str("      intro p _ w hw\n");
+    print_str("      change σ (ordinaryRayClassGroupEquivClassGroup (ordinaryRayClassOfFinitePrime p)) = _\n");
+    print_str("      rw [ordinaryRayClassGroupEquivClassGroup_prime]\n");
+    print_str("      exact (congrArg σ (ClassGroup.mk_mk0 K\n");
+    print_str("        ⟨p.asIdeal, mem_nonZeroDivisors_iff_ne_zero.mpr p.ne_bot⟩)).trans (hp p w hw)⟩\n");
+    print_str("  have hk : (rayClassIdealNorm K L m).range = (σ.comp r.toMonoidHom).ker :=\n");
+    print_str("    rayClassIdealNormImage_eq_artinKer K L D\n");
+}
+
+// The ordinary ray quotient sends every fractional ideal to its usual
+// class. Empty support means all ideals upstairs are in the norm domain.
+fn kernel() uses io {
+    print_str("  have hn (I : rayClassPrimeToIdealNormDomain K L m) :\n");
+    print_str("      r (rayClassIdealNorm K L m I) = ClassGroup.mk K (fractionalIdealNorm K L I.val) := by\n");
+    print_str("    let J := rayClassPrimeToIdealNorm K L m I\n");
+    print_str("    change ordinaryRayClassGroupEquivClassGroup (QuotientGroup.mk'\n");
+    print_str("      (rayPrincipalIdealSubgroupInPrimeTo m) J) = ClassGroup.mk K J.val\n");
+    print_str("    apply (ClassGroup.equiv K).injective\n");
+    print_str("    simp only [ordinaryRayClassGroupEquivClassGroup, MulEquiv.trans_apply,\n");
+    print_str("      MulEquiv.apply_symm_apply, ClassGroup.equiv_mk]\n");
+    print_str("    rw [QuotientGroup.congr_mk']\n");
+    print_str("    have hj : ordinaryRayIdealsEquiv J = J.val := rfl\n");
+    print_str("    rw [hj]\n");
+    print_str("    simp only [FractionalIdeal.canonicalEquiv_self, RingEquiv.coe_mulEquiv_refl]\n");
+    print_str("    congr 1\n");
+    print_str("  apply Subgroup.ext\n");
+    print_str("  intro x\n");
+    print_str("  obtain ⟨y, rfl⟩ := r.surjective x\n");
+    print_str("  change y ∈ (σ.comp r.toMonoidHom).ker ↔ _\n");
+    print_str("  rw [← hk]\n");
+    print_str("  constructor\n");
+    print_str("  · rintro ⟨I, rfl⟩\n");
+    print_str("    exact ⟨I.val, (hn I).symm⟩\n");
+    print_str("  · rintro ⟨I, hI⟩\n");
+    print_str("    have hdom : I ∈ rayClassPrimeToIdealNormDomain K L m := by\n");
+    print_str("      intro w hw\n");
+    print_str("      change finitePlaceBelow (K := K) w ∈ (0 : HeightOneSpectrum (𝓞 K) →₀ ℕ).support at hw\n");
+    print_str("      simp only [Finsupp.support_zero, Finset.notMem_empty] at hw\n");
+    print_str("    exact ⟨⟨I, hdom⟩, r.injective ((hn ⟨I, hdom⟩).trans hI)⟩\n");
+}
+
+fn derive() -> Option<()> uses io {
+    // 0–3 identify the finite idele's class in four presentations.
+    // 4–7 identify its reciprocity image with arithmetic Frobenius.
+    let left = [0usize,1,2,4,6,6];
+    let right = [1usize,2,3,5,5,7];
+    let classes = paths::find(&left, &right, 0, 3, true)?;
+    let frobenius = paths::find(&left, &right, 4, 7, true)?;
+    imports();
+    statement(false);
+    projection();
+    prime(&classes, &frobenius);
+    statement(true);
+    ordinary();
+    kernel();
+    Some(())
+}
+
+fn main() -> u8 uses io {
+    if derive() == None { return 1; }
+    0
+}

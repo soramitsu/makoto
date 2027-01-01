@@ -1,0 +1,92 @@
+; Keep the states produced by inference, comparison, and the successful
+; return. The failed branch has no execution. Thus both cache paths
+; contribute to reachability of the result of check.
+(thm PyCallReach
+  (Pi D KSig d MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (MdCall D d x a s t) (PnReach d t)))
+  (fn D KSig d MsDecode x MsWord a MsWord s MsState t MsState run (MdCall D d x a s t)
+    (let G (PnReach d t) (let I (MmInfer D KNil d) (let E (MmCompare D KNil d)
+      (run G (fn start (MmReach D KNil d s) live (McLive s a) checked (MsSmall I E x a s t)
+        (checked G (fn y MsWord u MsState infer (I x s y u)
+            test (MsTest (E a y) (fn b Prop (MsIf b MsReturn MsFail)) u t)
+          (test G (fn b Prop v MsState equal (E a y u b v) done (MsIf b MsReturn MsFail v t)
+            (done G
+              (fn yes (And b (MsReturn v t))
+                (right b (MsReturn v t) yes (PnReach d)
+                  (infer (PnReach d v) (fn lx (McLive s x) first (MmPath D KNil d s u)
+                      ly (McLive u y) call (MxOpen (MmBasis D) KNil d u McI x y)
+                    (equal (PnReach d v) (fn ready (MmReach D KNil d u) la (McLive u a) ly2 (McLive u y)
+                        second (MmPath D KNil d u v) eq (-> b (MxOpen (MmBasis D) KNil d v McC a y))
+                      (PnReachable (MmBasis D) KNil d v
+                        (MmAfter D KNil d u v (MmAfter D KNil d s u start first) second))))))))
+              (fn no (And (Not b) False) (right (Not b) False no G))))))))))))))
+
+; An intern hit retains the old decoding. A successful append supplies
+; the decoding for the larger arena. No constructor interpretation or
+; liveness premise for the numeric fresh identifier is needed here.
+(thm PyArenaDecode
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr i BiI x MsWord y MsWord
+      s MsState z MsWord t MsState
+    (-> (PnArena d m key flag word i x y s z t) (McDecode d t)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr i BiI x MsWord y MsWord
+      s MsState z MsWord t MsState run (PnArena d m key flag word i x y s z t)
+    (let k (word i)
+      (run (McDecode d t)
+        (fn reach (PnReach d s) reserved (McLive s McZero)
+            pre (RwView m (RwCompact key) s) links (RwLinks m Rw7 s)
+            call (Pi P PnOut (-> (PnSmallHit m s k x y P) (PnSmallNew d m key flag s k x y P) (P z t)))
+          (call (fn a MsWord u MsState (McDecode d u))
+            (fn first MsWord a MsWord ptr (RwPointer s first)
+                seek (RwSeek (m s) Rw7 (RwGateAt RwSGate k x y McZero) first a)
+              (left (McDecode d s) (McStable d s) (PnStable d s reach)))
+            (fn u MsState addr RwAddr n BiI l MsWord f MsWord p MsWord
+                size (BiNat n) safe (RwNoWrap addr n) start (RwLayout s addr n)
+                end (RwLayout u addr (BiS n)) post (RwView m (RwCompact key) u)
+                before (RwMemos m Rw5 Rw6 flag s) after (RwMemos m Rw5 Rw6 flag u)
+                ptr (RwPointer s p) write (RwWrite m s u (addr n)
+                  (RwSStore k x y McZero l f p McZero McZero McZero)) read (McDecode d u)
+              read)))))))
+(thm PyFreshReach
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr i BiI x MsWord y MsWord
+      s MsState z MsWord t MsState
+    (-> (PnReach d s) (PnArena d m key flag word i x y s z t) (McFresh s t z) (PnReach d t)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr i BiI x MsWord y MsWord
+      s MsState z MsWord t MsState reach (PnReach d s)
+      run (PnArena d m key flag word i x y s z t) fresh (McFresh s t z)
+      P McInv start (Pi u MsState (-> (McDecode d u)
+        (Pi a MsWord (-> (McLive u a) (McWordEq McZero a))) (P u)))
+      step (Pi u MsState v MsState (-> (P u) (McExtend u v) (McDecode d v) (P v)))
+    (step s t (reach P start step) (McAllocate s t z fresh)
+      (PyArenaDecode d m key flag word i x y s z t run))))
+
+; Empty sections retain the entry invariant. Each definition finishes
+; in the state returned by check, each theorem after allocating SEALED.
+(thm PyReach
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI atom PyCodec
+      low BiI A PlTable size BiI S MsState T KsTable N MdNames p Prop
+      B PlTable used BiI U MsState D KsTable M MdNames q Prop
+    (-> (PnReach d S)
+        (PySection s z d atom (PnArena d m key flag word) low A size S T N p B used U D M q)
+        (PnReach d U)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr s ByteStream z BiI atom PyCodec
+      low BiI A PlTable size BiI S MsState T KsTable N MdNames p Prop
+      B PlTable used BiI U MsState D KsTable M MdNames q Prop
+      initial (PnReach d S)
+      run (PySection s z d atom (PnArena d m key flag word) low A size S T N p B used U D M q)
+    (let node (PnArena d m key flag word) (let parse (PnArenaCall node)
+      (run (fn i BiI table PlTable k BiI w MsState sig KsTable names MdNames role Prop (PnReach d w))
+        initial
+        (fn u BiI v BiI H PlTable k BiI R MsState C PlTable j BiI w MsState n MdName b BiI c BiI
+            a MsWord x MsWord Y MsState V MsState F KsTable L MdNames role Prop t MsState prev (PnReach d R)
+            raw (PyRaw s z atom parse PyDef u v H k R C j w n b c a x Y V)
+            level (PyType (KsLookup F) d a Y V) check (MdCall (KsLookup F) d x a w t)
+          (PyCallReach (KsLookup F) d x a w t check))
+        (fn u BiI v BiI H PlTable k BiI R MsState C PlTable j BiI w MsState n MdName b BiI c BiI
+            a MsWord x MsWord Y MsState V MsState F KsTable L MdNames role Prop t MsState ty KT
+            id MsWord opaque MsWord out MsState prev (PnReach d R)
+            raw (PyRaw s z atom parse PySeal u v H k R C j w n b c a x Y V)
+            level (PyProbe (KsLookup F) d a Y V (PyZero ty)) check (MdCall (KsLookup F) d x a w t)
+            alloc (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+          (PyFreshReach d m key flag word (BiS Pk11) id a t opaque out
+            (PyCallReach (KsLookup F) d x a w t check) alloc fresh))
+        (PnReach d U) (fn last BiI reach (PnReach d U) stop (BdStop s z last) reach))))))

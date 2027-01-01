@@ -1,0 +1,413 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on, squared};
+use ml_charts_page::{blank, brief, grid_length, page_width, tell, tell_all, title_from};
+use ml_charts_text::{count, counted, decimals, percent};
+use ml_colormap::Map;
+use ml_plot::{Place, Share};
+use ml_plot_theme::{Pattern, column, hue};
+use ml_real::{max, min};
+use ml_vec::push;
+
+pub fn score_options() -> ScoreOptions {
+    let mut t = column();
+    t.height = 235.0;
+    ScoreOptions { theme: t, stated: true }
+}
+
+/// The square from 0 to 1.
+fn unit_square(f: &mut Figure) {
+    f.x_range(0.0, 1.0);
+    f.y_range(0.0, 1.0);
+    f.equal();
+}
+
+fn diagonal(f: &mut Figure)
+    uses alloc
+{
+    // Going to the panel again ends the open series. The curves come first and so have the first colours.
+    let h = f.here;
+    if h < f.panels.len() {
+        let row = f.panels[h].row;
+        let col = f.panels[h].col;
+        f.panel(row, col);
+    }
+    let quiet = f.theme.quiet;
+    let ends = [0.0, 1.0];
+    f.line(&ends, &ends);
+    f.color(quiet);
+    f.dash(Pattern::Dashed);
+}
+
+/// Open the series of a curve, whose name ends with its area.
+fn open(f: &mut Figure, c: &ScoreCurve, what: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if c.name.len() > 0 {
+        let name = brief(&c.name, 30)?;
+        b.text(&name);
+        b.text(" (");
+    }
+    b.text(&what);
+    if c.area == c.area {
+        b.byte(32);
+        decimals(&mut b, c.area, 3);
+    }
+    if c.name.len() > 0 {
+        b.byte(41);
+    }
+    let text = b.finish()?;
+    f.series(&text);
+    Ok(())
+}
+
+/// Append each area to the description.
+fn tell_areas(f: &mut Figure, curves: &[ScoreCurve], what: &[u8])
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..curves.len() {
+        if curves[i].area == curves[i].area {
+            if b.data.len() > 0 {
+                b.byte(32);
+            }
+            ml_charts_page::plain_name(&mut b, &curves[i].name);
+            if curves[i].name.len() > 0 {
+                b.text(": ");
+            }
+            b.text(&what);
+            b.byte(32);
+            decimals(&mut b, curves[i].area, 3);
+            b.byte(46);
+        }
+    }
+    tell_all(&mut f, b);
+}
+
+fn sound(curves: &[ScoreCurve]) -> bool {
+    for i in 0..curves.len() {
+        if curves[i].x.len() != curves[i].y.len() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn roc_on(f: &mut Figure, curves: &[ScoreCurve], o: ScoreOptions) -> Result<(), Error> {
+    if !sound(&curves) {
+        return Err(Error::Shape);
+    }
+    f.x_label("False positive rate");
+    f.y_label("True positive rate");
+    unit_square(&mut f);
+    if curves.len() == 0 {
+        blank(&mut f, "No curves");
+        return Ok(());
+    }
+    f.legend(Place::BottomRight);
+    for i in 0..curves.len() {
+        open(&mut f, &curves[i], "AUC")?;
+        f.line(&curves[i].x, &curves[i].y);
+    }
+    diagonal(&mut f);
+    tell(&mut f, "Receiver operating characteristics. The dashed diagonal is that of guessing.");
+    tell_areas(&mut f, &curves, "area under the curve");
+    Ok(())
+}
+
+pub fn roc(curves: &[ScoreCurve], o: ScoreOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    roc_on(&mut f, &curves, o)?;
+    Ok(f)
+}
+
+fn backwards(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let n = xs.len();
+    for i in 0..n {
+        push(&mut out, xs[n - 1 - i])?;
+    }
+    Ok(out)
+}
+
+/// The points in the order of falling recall, in which a staircase keeps each precision to the recall before.
+fn falling(xs: &[f64], by_recall: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = by_recall.len();
+    let rising = n > 1 && by_recall[n - 1] > by_recall[0];
+    if rising { backwards(&xs) } else { ml_vec::copied(&xs) }
+}
+
+fn last(xs: &[f64]) -> f64 {
+    let n = xs.len();
+    if n > 0 { xs[n - 1] } else { 0.0 }
+}
+
+pub fn precision_recall_on(
+    f: &mut Figure,
+    curves: &[ScoreCurve],
+    share: f64,
+    o: ScoreOptions,
+) -> Result<(), Error> {
+    if !sound(&curves) {
+        return Err(Error::Shape);
+    }
+    f.x_label("Recall");
+    f.y_label("Precision");
+    unit_square(&mut f);
+    if curves.len() == 0 {
+        blank(&mut f, "No curves");
+        return Ok(());
+    }
+    if share == share {
+        f.level(share);
+        let quiet = f.theme.quiet;
+        f.color(quiet);
+        f.dash(Pattern::Dashed);
+    }
+    for i in 0..curves.len() {
+        open(&mut f, &curves[i], "AP")?;
+        let mut x = falling(&curves[i].x, &curves[i].x)?;
+        let mut y = falling(&curves[i].y, &curves[i].x)?;
+        // The precision at the first cutoff holds from the recall 0 on.
+        let least = last(&x);
+        let first = last(&y);
+        if least > 0.0 {
+            push(&mut x, 0.0)?;
+            push(&mut y, first)?;
+        }
+        f.steps(&x, &y);
+    }
+    tell(
+        &mut f,
+        "Precision over recall. The dashed line is the share of positive cases, the precision of guessing.",
+    );
+    tell_areas(&mut f, &curves, "average precision");
+    Ok(())
+}
+
+pub fn precision_recall(curves: &[ScoreCurve], share: f64, o: ScoreOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    precision_recall_on(&mut f, &curves, share, o)?;
+    Ok(f)
+}
+
+/// The bins with a case.
+struct Filled {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    low: Vec<f64>,
+    high: Vec<f64>,
+    rows: Vec<f64>,
+}
+
+/// Wilson's interval for the share `p` of `n` cases.
+fn add_bin(b: &mut Filled, x: f64, p: f64, n: f64) -> Result<(), Error>
+    uses alloc
+{
+    let z = 1.959963984540054;
+    let q = z * z / n;
+    let middle = (p + q / 2.0) / (1.0 + q);
+    let half = z / (1.0 + q) * f64_sqrt(p * (1.0 - p) / n + q / (4.0 * n));
+    push(&mut b.x, x)?;
+    push(&mut b.y, p)?;
+    push(&mut b.low, max(min(middle - half, p), 0.0))?;
+    push(&mut b.high, min(max(middle + half, p), 1.0))?;
+    push(&mut b.rows, n)
+}
+
+fn filled_bins(c: &Reliability) -> Result<Filled, Error>
+    uses alloc
+{
+    if c.predicted.len() != c.observed.len() || c.predicted.len() != c.rows.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = Filled {
+        x: vec_new(),
+        y: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        rows: vec_new(),
+    };
+    for i in 0..c.predicted.len() {
+        if i < c.observed.len() && i < c.rows.len() && c.rows[i] > 0 {
+            add_bin(&mut out, c.predicted[i], c.observed[i], c.rows[i] as% f64)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn calibration(curves: &[Reliability], o: ScoreOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    t.height = max(1.12 * t.height, grid_length(&t, 4, true));
+    let mut f = Figure::new(t);
+    f.panels(4, 1);
+    f.share_x(Share::Grid);
+    f.panel(0, 0);
+    f.spanning(3, 1);
+    f.y_label("Observed share");
+    f.x_range(0.0, 1.0);
+    f.y_range(0.0, 1.0);
+    if curves.len() == 0 {
+        blank(&mut f, "No curves");
+        return Ok(f);
+    }
+    f.legend(Place::TopLeft);
+    for i in 0..curves.len() {
+        let b = filled_bins(&curves[i])?;
+        f.series(&curves[i].name);
+        f.errors_between(&b.x, &b.low, &b.high);
+        f.line(&b.x, &b.y);
+        f.scatter(&b.x, &b.y);
+    }
+    diagonal(&mut f);
+    f.panel(3, 0);
+    f.x_label("Predicted probability");
+    f.y_label("Cases");
+    f.x_range(0.0, 1.0);
+    f.y_range(0.0, 0.0 / 0.0);
+    f.legend(Place::Hidden);
+    let mut all: f64 = 0.0;
+    for i in 0..curves.len() {
+        let b = filled_bins(&curves[i])?;
+        f.series(&curves[i].name);
+        f.stems(&b.x, &b.rows);
+        all = 0.0;
+        for k in 0..b.rows.len() {
+            all += b.rows[k];
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("Observed shares of positive cases over the mean predicted probabilities of ");
+    counted(&mut b, all as% usize, "case");
+    b.text(
+        " in bins, with Wilson's 95% intervals. The dashed diagonal is that of perfect calibration. ",
+    );
+    b.text("Below, the number of cases of each bin.");
+    tell_all(&mut f, b);
+    Ok(f)
+}
+
+fn total(xs: &[u64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        n = n +% xs[i] as% usize;
+    }
+    n
+}
+
+fn of(xs: &[u64], i: usize) -> usize {
+    if i < xs.len() { xs[i] as% usize } else { 0 }
+}
+
+fn table(names: &[Vec<u8>], counts: &[u64]) -> Result<Cells, Error>
+    uses alloc
+{
+    let k = names.len();
+    let mut out = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    for i in 0..k {
+        push(&mut out.rows, brief(&names[i], 24)?)?;
+        push(&mut out.cols, brief(&names[i], 24)?)?;
+    }
+    for i in 0..k {
+        let mut whole: usize = 0;
+        for j in 0..k {
+            whole = whole +% of(&counts, i *% k +% j);
+        }
+        for j in 0..k {
+            let n = of(&counts, i *% k +% j);
+            push(&mut out.values, if whole > 0 { n as% f64 / whole as% f64 } else { 0.0 / 0.0 })?;
+            push(&mut out.texts, cell_text(n, whole)?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The count, and after it its share of the row.
+fn cell_text(n: usize, whole: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    count(&mut b, n);
+    b.text(" (");
+    percent(&mut b, n, whole);
+    b.text(")");
+    b.finish()
+}
+
+fn right(counts: &[u64], k: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..k {
+        n = n +% of(&counts, i *% k +% i);
+    }
+    n
+}
+
+pub fn confusion_on(f: &mut Figure, names: &[Vec<u8>], counts: &[u64], o: ScoreOptions) -> Result<
+    (),
+    Error,
+> {
+    let k = names.len();
+    if ml_vec::product(k, k) != Some(counts.len()) {
+        return Err(Error::Shape);
+    }
+    f.x_label("Predicted class");
+    f.y_label("True class");
+    let all = total(&counts);
+    if k == 0 || all == 0 {
+        blank(&mut f, "No cases");
+        return Ok(());
+    }
+    if o.stated {
+        let mut b = Buffer::new();
+        b.text("\\it{n} = ");
+        count(&mut b, all);
+        b.text(", ");
+        percent(&mut b, right(&counts, k), all);
+        b.text(" right");
+        title_from(&mut f, b);
+    }
+    let c = table(&names, &counts)?;
+    let look = Shading { map: Map::Blue, reversed: true, diverging: false, low: 0.0, high: 1.0 };
+    let written = cells_on(&mut f, &c, look, "Share of the true class")?;
+    let mut b = Buffer::new();
+    b.text("Of ");
+    counted(&mut b, all, "case");
+    b.text(", ");
+    count(&mut b, right(&counts, k));
+    b.text(" have the right class. Colours and percentages are shares of the true class.");
+    if !written {
+        b.text(" The counts are not written since the cells are too small.");
+    }
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+pub fn confusion(names: &[Vec<u8>], counts: &[u64], o: ScoreOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    let k = names.len();
+    if k > 8 {
+        t.width = page_width(&t);
+    }
+    let mut f = Figure::new(t);
+    confusion_on(&mut f, &names, &counts, o)?;
+    if k == 0 || total(&counts) == 0 {
+        return Ok(f);
+    }
+    for round in 0..3usize {
+        let changed = squared(&mut f, k, k)?;
+        if !changed {
+            return Ok(f);
+        }
+        t = f.theme;
+        f = Figure::new(t);
+        confusion_on(&mut f, &names, &counts, o)?;
+    }
+    Ok(f)
+}

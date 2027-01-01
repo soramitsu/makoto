@@ -1,0 +1,84 @@
+; The three reads in synth are at consecutive offsets. Record
+; the bounds separately so that no read can use a padding cell.
+(def FgBounds (-> BiI BiI Prop)
+  (fn len BiI p BiI
+    (And (BiLt p len) (And (BiLt (BiS p) len) (BiLt (BiS (BiS p)) len)))))
+(def FgValues (-> RwAddr BiI MsWord MsWord MsWord Prop)
+  (fn buf RwAddr p BiI k MsWord x MsWord y MsWord
+    (And (McWordEq (buf p) k)
+      (And (McWordEq (buf (BiS p)) x) (McWordEq (buf (BiS (BiS p))) y)))))
+(def FgLoaded (-> RwAddr BiI BiI RwRow Prop)
+  (fn buf RwAddr len BiI p BiI r RwRow
+    (And (FgBounds len p) (FgValues buf p (r Rw0) (r Rw1) (r Rw2)))))
+(thm FgRow
+  (Pi at JfAddr N BiI F RwAddr buf RwAddr n BiI
+    (-> (JfStride at IaEight) (NwVView buf (at N BiZ) F) (BiLt n N)
+        (FgLoaded buf (at N BiZ) (at n BiZ) (FwPack (FvSlice at F n)))))
+  (fn at JfAddr N BiI F RwAddr buf RwAddr n BiI
+      stride (JfStride at IaEight) view (NwVView buf (at N BiZ) F) lt (BiLt n N)
+    (let p (at n BiZ) (let len (at N BiZ)
+    (let bound (fn q BiI (BiLt q len))
+    (let col (NwColumns at IaEight stride n)
+    (let one (col BiZ)
+    (let two (one (fn q BiI (BiEq (at n Pk2) (BiS q))) (col Pk1))
+    (let small (BlBefore Pk3 IaEight (BlBefore Pk4 IaEight (BlBefore Pk5 IaEight
+          (BlBefore Pk6 IaEight (BlBefore Pk7 IaEight (BiSelf IaEight))))))
+    (let last (JfEarlier at IaEight n Pk2 N BiZ stride lt small (BiSelf BiZ))
+    (let b2 (two bound last)
+    (let b1 (BlBefore (BiS (BiS p)) len b2)
+    (let b0 (BlBefore (BiS p) len b1)
+    (let get (FsRead buf F len)
+    (let first (McWordEq (buf (BiS p)) (F (at n Pk1)))
+    (let second (McWordEq (buf (BiS (BiS p))) (F (at n Pk2)))
+      (pair (FgBounds len p) (FgValues buf p (F p) (F (at n Pk1)) (F (at n Pk2)))
+        (pair (bound p) (And (bound (BiS p)) (bound (BiS (BiS p)))) b0
+          (pair (bound (BiS p)) (bound (BiS (BiS p))) b1 b2))
+        (pair (McWordEq (buf p) (F p)) (And first second) (get p view b0)
+          (pair first second
+            (one (fn q BiI (McWordEq (buf q) (F (at n Pk1))))
+              (get (at n Pk1) view (BiSym (at n Pk1) (BiS p) one bound b1)))
+            (two (fn q BiI (McWordEq (buf q) (F (at n Pk2))))
+              (get (at n Pk2) view last)))))))))))))))))))))
+; The live handle selects the row. Its recovered base address is the
+; same one used by each of the three backing-buffer reads.
+(thm FgLive
+  (Pi m RwMemory S MsState word RwAddr idx JwIndex at JfAddr N BiI F RwAddr buf RwAddr t MsWord
+    (-> (JfStride at IaEight) (JwRange word idx (at N BiZ)) (FvView m S word at N F)
+        (NwVView buf (at N BiZ) F) (McLive S t)
+        (FgLoaded buf (at N BiZ) (idx t) (m S t))))
+  (fn m RwMemory S MsState word RwAddr idx JwIndex at JfAddr N BiI F RwAddr buf RwAddr t MsWord
+      stride (JfStride at IaEight) range (JwRange word idx (at N BiZ)) pre (FvView m S word at N F)
+      view (NwVView buf (at N BiZ) F) live (McLive S t)
+    (let loaded (FgLoaded buf (at N BiZ))
+    (let addr (FvAddr word at)
+    (let layout (left (RwLayout S addr N) (FvRows m S addr at N F) pre)
+    (let rows (right (RwLayout S addr N) (FvRows m S addr at N F) pre)
+      (mp (McLive S t) (RwBefore addr N t) (layout t) live (loaded (idx t) (m S t))
+        (fn n BiI lt (BiLt n N) eq (McWordEq (addr n) t)
+          (let pos (at n BiZ)
+          (let base (FvPointer word idx at N n t stride range lt eq)
+            (BiSym (idx t) pos base (fn i BiI (loaded i (m S t)))
+              (eq (fn w MsWord (loaded pos (m S w)))
+                (IcReadBack (loaded pos) (m S (addr n)) (FwPack (FvSlice at F n))
+                  (rows n lt) (FgRow at N F buf n stride view lt))))))))))))))
+(thm FgOperands
+  (Pi m RwMemory S MsState word RwAddr idx JwIndex at JfAddr N BiI F RwAddr buf RwAddr
+      t MsWord tag BiI x BiI
+    (-> (JfStride at IaEight) (JwRange word idx (at N BiZ)) (FvView m S word at N F)
+        (NwVView buf (at N BiZ) F) (IcFields m word S t tag x)
+        (And (McWordEq (buf (idx t)) (word tag))
+          (And (McWordEq (buf (BiS (idx t))) (word x))
+               (McWordEq (buf (BiS (BiS (idx t)))) McZero)))))
+  (fn m RwMemory S MsState word RwAddr idx JwIndex at JfAddr N BiI F RwAddr buf RwAddr
+      t MsWord tag BiI x BiI stride (JfStride at IaEight) range (JwRange word idx (at N BiZ))
+      pre (FvView m S word at N F) view (NwVView buf (at N BiZ) F) fields (IcFields m word S t tag x)
+    (let r (m S t)
+    (let values (FgValues buf (idx t))
+      (fields (values (word tag) (word x) McZero)
+        (fn live (McLive S t) k (McWordEq (r Rw0) (word tag))
+            a (McWordEq (r Rw1) (word x)) b (McWordEq (r Rw2) McZero)
+          (let raw (right (FgBounds (at N BiZ) (idx t)) (values (r Rw0) (r Rw1) (r Rw2))
+            (FgLive m S word idx at N F buf t stride range pre view live))
+            (b (values (word tag) (word x))
+              (a (fn v MsWord (values (word tag) v (r Rw2)))
+                (k (fn v MsWord (values v (r Rw1) (r Rw2))) raw))))))))))

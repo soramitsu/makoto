@@ -1,0 +1,312 @@
+// Lift seed 2921 by changing the identification of outside vertices,
+// then allowing simultaneous diagonal flips on each original sphere.
+const N: usize = 28;
+const SIDE: usize = 784;
+
+fn anchor(v: usize) -> bool { v < 11 || v == 23 }
+
+struct Layer {
+    original: [u64;28],
+    enlarged: [u64;28],
+    count: usize,
+    removed: [usize;64],
+    added: [usize;64],
+    conflict: [u64;64],
+}
+
+fn add(g: &mut [u64], edge: usize) {
+    let x = edge/N;
+    let y = edge%N;
+    g[x] = g[x] | color::bit(y);
+    g[y] = g[y] | color::bit(x);
+}
+
+fn touches(edge: usize, v: usize) -> bool { edge/N == v || edge%N == v }
+
+// A flip consumes two triangles. Exclude any other flip using either
+// triangle, and exclude duplicate replacements within the same layer.
+fn clash(removed: usize, added: usize, other: usize, replacement: usize) -> bool {
+    if added == replacement { return true; }
+    (touches(other,removed/N) || touches(other,removed%N)) &&
+    (touches(other,added/N) || touches(other,added%N))
+}
+
+fn prepare(t: &[usize]) -> Layer {
+    assert maps::sphere(&t);
+    let mut l = Layer { original: [0u64;28], enlarged: [0u64;28], count: 0,
+                        removed: [0usize;64], added: [0usize;64], conflict: [0u64;64] };
+    for x in 0usize..N {
+        for y in x+1..N {
+            let e = x*N+y;
+            if t[e] == 0 { continue; }
+            add(&mut l.original,e);
+            add(&mut l.enlarged,e);
+            if anchor(x) && anchor(y) { continue; }
+            let a = t[e]-1;
+            let b = t[y*N+x]-1;
+            if a == b || t[a*N+b] != 0 { continue; }
+            let f = if a < b { a*N+b } else { b*N+a };
+            let i = l.count;
+            assert i < 63;
+            l.removed[i] = e;
+            l.added[i] = f;
+            add(&mut l.enlarged,f);
+            for j in 0usize..i {
+                if clash(e,f,l.removed[j],l.added[j]) {
+                    l.conflict[i] = l.conflict[i] | color::bit(j);
+                    l.conflict[j] = l.conflict[j] | color::bit(i);
+                }
+            }
+            l.count += 1;
+        }
+    }
+    l
+}
+
+// Number of independent sets of the conflict graph. Branch on a
+// highest-degree choice. If none conflict, every subset is available.
+fn ways(l: &Layer, free: u64) -> u64 decreases free {
+    let mut most = 0usize;
+    let mut branch = 0usize;
+    for i in 0usize..l.count {
+        if (free & color::bit(i)) != 0 {
+            let degree = color::size(free & l.conflict[i]);
+            if degree > most { most = degree; branch = i; }
+        }
+    }
+    if most == 0 { return color::bit(color::size(free)); }
+    let rest = free ^ color::bit(branch);
+    ways(&l,rest)+ways(&l,rest & (u64::MAX ^ l.conflict[branch]))
+}
+
+// The union of all possible edges after fixing some choices. Keep both
+// diagonals of undecided flips. This bound itself need not be planar.
+fn envelope(l: &Layer, free: u64, fixed: u64, g: &mut [u64]) {
+    assert (free & fixed) == 0;
+    for i in 0usize..N { g[i] = l.original[i]; }
+    for i in 0usize..l.count {
+        if (fixed & color::bit(i)) != 0 {
+            let x = l.removed[i]/N;
+            let y = l.removed[i]%N;
+            g[x] = g[x] ^ color::bit(y);
+            g[y] = g[y] ^ color::bit(x);
+        }
+        if ((fixed|free) & color::bit(i)) != 0 { add(&mut g,l.added[i]); }
+    }
+}
+
+fn nine(a: &[u64], b: &[u64], perm: &[usize], limit: usize) -> bool {
+    let mut g = [0u64;28];
+    let mut colors = [0usize;28];
+    for x in 0usize..N { g[x] = a[x]; }
+    for x in 0usize..N {
+        for y in x+1..N {
+            if (b[x] & color::bit(y)) != 0 { add(&mut g,perm[x]*N+perm[y]); }
+        }
+    }
+    if limit == 0 { color::nine(&g,&mut colors) } else { color::try_nine(&g,&mut colors,limit) }
+}
+
+fn cover(a: &Layer, b: &Layer, perm: &[usize], free: u128, fixed: u128,
+         counts: &mut [usize], answer: &mut [u64]) -> bool decreases free {
+    let mut earth = [0u64;28];
+    let mut moon = [0u64;28];
+    envelope(&a,free as% u64,fixed as% u64,&mut earth);
+    envelope(&b,(free >> 64) as u64,(fixed >> 64) as u64,&mut moon);
+    counts[5] += 1;
+    if nine(&earth,&moon,&perm,if free == 0 { 0usize } else { 1024usize }) { return true; }
+    if free == 0 {
+        answer[0] = fixed as% u64;
+        answer[1] = (fixed >> 64) as u64;
+        return false;
+    }
+    // Branch first on a flip whose exclusion leaves a colorable family.
+    // This ordering does not enter the proof of either child.
+    let mut pick = 0u128;
+    let mut clashes = 0u128;
+    let mut most = 0usize;
+    for i in 0usize..128 {
+        let bit = 1u128 << (i as u32);
+        if (free & bit) == 0 { continue; }
+        let hit = if i < 64 { a.conflict[i] as u128 } else { (b.conflict[i-64] as u128) << 64 };
+        let mut other = [0u64;28];
+        if i < 64 {
+            envelope(&a,(free ^ bit) as% u64,fixed as% u64,&mut other);
+            if nine(&other,&moon,&perm,128) {
+                return cover(&a,&b,&perm,(free ^ bit) & (u128::MAX ^ hit),fixed | bit,&mut counts,&mut answer);
+            }
+        } else {
+            envelope(&b,((free ^ bit) >> 64) as u64,(fixed >> 64) as u64,&mut other);
+            if nine(&earth,&other,&perm,128) {
+                return cover(&a,&b,&perm,(free ^ bit) & (u128::MAX ^ hit),fixed | bit,&mut counts,&mut answer);
+            }
+        }
+        let n = color::size((hit & free) as% u64)+color::size(((hit & free) >> 64) as u64);
+        if pick == 0 || n > most { most = n; pick = bit; clashes = hit; }
+    }
+    let rest = free ^ pick;
+    cover(&a,&b,&perm,rest,fixed,&mut counts,&mut answer) &&
+    cover(&a,&b,&perm,rest & (u128::MAX ^ clashes),fixed | pick,&mut counts,&mut answer)
+}
+
+// Permutations have a unique factorization into transpositions (i,j)
+// with increasing i and j < i. Each such move joins two cycles.
+fn visit(a: &Layer, b: &Layer, perm: &mut [usize], start: usize, depth: usize,
+         counts: &mut [usize], answer: &mut [u64]) -> bool decreases depth {
+    counts[3-depth] += 1;
+    if !nine(&a.enlarged,&b.enlarged,&perm,0) {
+        counts[4] += 1;
+        let free = ((color::bit(a.count)-1) as u128) | (((color::bit(b.count)-1) as u128) << 64);
+        if !cover(&a,&b,&perm,free,0,&mut counts,&mut answer) { return false; }
+    }
+    if depth == 0 { return true; }
+    for i in start..N {
+        if anchor(i) { continue; }
+        for j in 11usize..i {
+            if anchor(j) { continue; }
+            let tmp = perm[i];
+            perm[i] = perm[j];
+            perm[j] = tmp;
+            if !visit(&a,&b,&mut perm,i+1,depth-1,&mut counts,&mut answer) { return false; }
+            perm[j] = perm[i];
+            perm[i] = tmp;
+        }
+    }
+    true
+}
+
+// Reconstruct an actual sphere from the selected flips. Compare the
+// result against the independently maintained graph with no free flips.
+fn realize(t: &mut [usize], l: &Layer, mask: u64) -> bool {
+    if mask >= color::bit(l.count) { return false; }
+    for i in 0usize..l.count {
+        if (mask & color::bit(i)) != 0 && (l.conflict[i]&mask) != 0 { return false; }
+    }
+    for i in 0usize..l.count {
+        if (mask & color::bit(i)) == 0 { continue; }
+        if !maps::exchange(&mut t,l.removed[i],l.added[i]) { return false; }
+    }
+    let mut g = [0u64;28];
+    envelope(&l,0,mask,&mut g);
+    for i in 0usize..SIDE {
+        if ((g[i/N]&color::bit(i%N)) != 0) != (t[i] != 0) { return false; }
+    }
+    maps::sphere(&t)
+}
+
+fn rename(t: &mut [usize], perm: &[usize]) {
+    let mut out = [0usize;784];
+    for i in 0usize..SIDE {
+        if t[i] != 0 { out[perm[i/N]*N+perm[i%N]] = perm[t[i]-1]+1; }
+    }
+    for i in 0usize..SIDE { t[i] = out[i]; }
+}
+
+fn anchor_number(t: &[usize]) -> usize {
+    let mut graph = [0u64;12];
+    let mut colors = [0usize;12];
+    for i in 0usize..12 {
+        let x = if i == 11 { 23usize } else { i };
+        for j in 0usize..i {
+            if maps::layer(&t,x,j) != 0 {
+                graph[i] = graph[i] | color::bit(j);
+                graph[j] = graph[j] | color::bit(i);
+            }
+        }
+    }
+    color::exact(&graph,&mut colors)
+}
+
+fn decimal(x: u128) uses io decreases x {
+    if x >= 10 { decimal(x/10); }
+    print_uint((x%10) as u64);
+}
+
+pub fn run(t: &mut [usize], colors: &mut [usize]) -> usize uses io {
+    let mut perm = [0usize;28];
+    let mut counts = [0usize;6];
+    let mut answer = [0u64;2];
+    for i in 0usize..N { perm[i] = i; }
+    maps::generate(&mut t,2921);
+    let a = prepare(&t[0..SIDE]);
+    let b = prepare(&t[SIDE..2*SIDE]);
+    assert anchor_number(&t) == 9;
+    let left = ways(&a,color::bit(a.count)-1);
+    let right = ways(&b,color::bit(b.count)-1);
+    print_str("lift seed=2921 earth_flips="); print_uint(a.count as u64);
+    print_str(" moon_flips="); print_uint(b.count as u64);
+    print_str(" earth_sets="); print_uint(left);
+    print_str(" moon_sets="); print_uint(right); println();
+    if !visit(&a,&b,&mut perm,11,3,&mut counts,&mut answer) {
+        let ok = realize(&mut t[0..SIDE],&a,answer[0]) && realize(&mut t[SIDE..2*SIDE],&b,answer[1]);
+        assert ok;
+        rename(&mut t[SIDE..2*SIDE],&perm);
+        let mut g = [0u64;28];
+        maps::graph(&t,&mut g);
+        let k = color::exact(&g,&mut colors);
+        assert k >= 10;
+        print_str("target_hit seed=2921 exact_k="); print_uint(k as u64); println();
+        return k;
+    }
+    assert counts[0] == 1 && counts[1] == 120 && counts[2] == 6580 && counts[3] == 218400;
+    let total = counts[0]+counts[1]+counts[2]+counts[3];
+    print_str("identifications="); print_uint(total as u64);
+    print_str(" split="); print_uint(counts[4] as u64);
+    print_str(" recursive_calls="); print_uint(counts[5] as u64);
+    print_str(" choices="); decimal((total as u128)*(left as u128)*(right as u128));
+    print_str(" all_exact_9\n");
+    9
+}
+
+#[test]
+fn matching_counts_and_replays() {
+    let mut t = [0usize;1568];
+    maps::generate(&mut t,2921);
+    assert anchor_number(&t) == 9;
+    let totals = [6185535u64,17273620];
+    for side in 0usize..2 {
+        let p = side*SIDE;
+        let l = prepare(&t[p..p+SIDE]);
+        assert ways(&l,color::bit(l.count)-1) == totals[side];
+        // Independent test on the first ten diagonals. Attempt each
+        // exchange on the current map, without consulting conflicts.
+        let mut accepted = 0u64;
+        let mut work = [0usize;784];
+        for mask in 0u64..1024 {
+            for j in 0usize..SIDE { work[j] = t[p+j]; }
+            let mut legal = true;
+            for j in 0usize..10 {
+                if (mask & color::bit(j)) != 0 && !maps::exchange(&mut work,l.removed[j],l.added[j]) {
+                    legal = false;
+                    break;
+                }
+            }
+            if legal { accepted += 1; assert maps::sphere(&work); }
+            for j in 0usize..SIDE { work[j] = t[p+j]; }
+            assert realize(&mut work,&l,mask) == legal;
+        }
+        assert accepted > 0 && accepted < 1024 && ways(&l,1023) == accepted;
+        assert !realize(&mut work,&l,color::bit(l.count));
+        assert !maps::exchange(&mut work,0,0);
+    }
+}
+
+#[test]
+fn unresolved_envelope_requires_a_split() {
+    let mut t = [0usize;1568];
+    maps::generate(&mut t,2921);
+    let a = prepare(&t[0..SIDE]);
+    let b = prepare(&t[SIDE..2*SIDE]);
+    let perm = [0usize,1,2,3,4,5,6,7,8,9,10,11,12,21,14,15,16,17,18,13,27,19,22,23,24,25,26,20];
+    assert !nine(&a.enlarged,&b.enlarged,&perm,0);
+    let free = ((color::bit(a.count)-1) as u128) | (((color::bit(b.count)-1) as u128) << 64);
+    let mut counts = [0usize;6];
+    let mut answer = [0u64;2];
+    assert cover(&a,&b,&perm,free,0,&mut counts,&mut answer) && counts[5] > 1;
+    rename(&mut t[SIDE..2*SIDE],&perm);
+    let mut g = [0u64;28];
+    let mut colors = [0usize;28];
+    maps::graph(&t,&mut g);
+    assert !color::try_nine(&g,&mut colors,1);
+    assert color::exact(&g,&mut colors) == 9;
+}

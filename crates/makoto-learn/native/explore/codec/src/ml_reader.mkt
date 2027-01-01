@@ -1,0 +1,97 @@
+use ml_decode::find;
+
+pub fn place(r: Reader) -> usize {
+    r.at - (r.count / 8) as usize
+}
+
+pub fn near(r: Reader) -> usize {
+    r.at - ((r.count + 7) / 8) as usize
+}
+
+/// Read ahead until at least 32 bits wait or the input ends.
+fn refill(r: &mut Reader, data: &[u8])
+    requires sane(r, data.len())
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) == left(old(r), data.len())
+{
+    if r.count >= 32 {
+        return;
+    }
+    if data.len() - r.at >= 4 {
+        let i: usize = r.at;
+        let four: u32 = (data[i] as u32)
+            | ((data[i + 1] as u32) << 8)
+            | ((data[i + 2] as u32) << 16)
+            | ((data[i + 3] as u32) << 24);
+        r.word = r.word | ((four as u64) <<% r.count);
+        r.at = i + 4;
+        r.count = r.count + 32;
+        return;
+    }
+    for k in 0..3
+        invariant sane(r, data.len())
+        invariant left(r, data.len()) == left(old(r), data.len())
+        invariant r.count < 32 + 8 * k
+    {
+        if r.at < data.len() {
+            r.word = r.word | ((data[r.at] as u64) <<% r.count);
+            r.at = r.at + 1;
+            r.count = r.count + 8;
+        }
+    }
+}
+
+/// Remove `n` waiting bits.
+fn skip(r: &mut Reader, n: u32)
+    requires n <= r.count && r.count <= 64 && n <= 32
+    ensures r.count == old(r).count - n && r.at == old(r).at
+{
+    r.word = r.word >> n;
+    r.count = r.count - n;
+}
+
+pub fn bits(r: &mut Reader, data: &[u8], n: u32) -> Result<u32, Error> {
+    refill(&mut r, &data);
+    if n > r.count {
+        return Err(Error::Format(data.len()));
+    }
+    let value = lowest(r.word, n);
+    skip(&mut r, n);
+    Ok(value)
+}
+
+/// The lowest `n` bits of `word`.
+fn lowest(word: u64, n: u32) -> u32
+    requires n <= 16
+    ensures result < 65536
+{
+    ((word & ((1u64 <<% n) -% 1)) & 65535) as u32
+}
+
+pub fn symbol(r: &mut Reader, data: &[u8], code: &Code) -> Result<u32, Error> {
+    refill(&mut r, &data);
+    let entry = find(&code, r.word);
+    let used: u32 = entry % 16;
+    if used > r.count {
+        return Err(Error::Format(data.len()));
+    }
+    if used == 0 {
+        return Err(Error::Format(near(r)));
+    }
+    skip(&mut r, used);
+    Ok(entry / 16)
+}
+
+pub fn counted(r: &mut Reader, data: &[u8], step: u32) -> Result<usize, Error> {
+    if step == 0 {
+        return Err(Error::Format(near(r)));
+    }
+    refill(&mut r, &data);
+    let extra: u32 = step % 16;
+    if extra > r.count {
+        return Err(Error::Format(data.len()));
+    }
+    let more = lowest(r.word, extra);
+    skip(&mut r, extra);
+    Ok(((step / 16) as usize) + (more as usize))
+}

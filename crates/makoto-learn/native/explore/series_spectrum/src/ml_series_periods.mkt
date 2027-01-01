@@ -1,0 +1,414 @@
+use ml_atrig::atan2;
+use ml_infer::{Effect, Kind, Reference, blank, options};
+use ml_pow::hypot;
+use ml_real::{frexp, is_finite, max, min, power_of_two, round};
+use ml_series_fisher::{any_of, fisher_p, ln_fisher_p, local_p, share_p};
+use ml_series_fourier::{Plan, plan, transform};
+use ml_sum::{sum, two_product};
+use ml_trig::{SinCos, sin_cos};
+use ml_vec::{copied, filled, push};
+
+const TURN: f64 = 6.283185307179586;
+
+/// Angles are computed anew after this many steps and turned on in between.
+const RUN: usize = 32;
+
+/// The sine and cosine of `2 pi f j`, with the whole turns taken off exactly.
+fn angle(f: f64, j: usize) -> SinCos {
+    let p = two_product(f, j as% f64);
+    sin_cos(TURN * ((p.hi - round(p.hi)) + p.lo))
+}
+
+fn turned(a: SinCos, b: SinCos) -> SinCos {
+    SinCos { sin: a.sin * b.cos + a.cos * b.sin, cos: a.cos * b.cos - a.sin * b.sin }
+}
+
+/// `level + a cos(2 pi f j) + b sin(2 pi f j)`, and by how much it lowers the sum of squares
+/// beyond what a constant does.
+#[derive(Copy)]
+struct Wave {
+    f: f64,
+    a: f64,
+    b: f64,
+    level: f64,
+    gain: f64,
+}
+
+fn fit(xs: &[f64], f: f64) -> Wave {
+    let n = xs.len();
+    let mut c = 0.0;
+    let mut s = 0.0;
+    let mut cc = 0.0;
+    let mut cs = 0.0;
+    let mut xc = 0.0;
+    let mut xs_ = 0.0;
+    let mut x = 0.0;
+    let one = angle(f, 1);
+    let mut t = SinCos { sin: 0.0, cos: 1.0 };
+    for j in 0..n {
+        if j % RUN == 0 {
+            t = angle(f, j);
+        }
+        c = c + t.cos;
+        s = s + t.sin;
+        cc = cc + t.cos * t.cos;
+        cs = cs + t.cos * t.sin;
+        xc = xc + xs[j] * t.cos;
+        xs_ = xs_ + xs[j] * t.sin;
+        x = x + xs[j];
+        t = turned(t, one);
+    }
+    let m = n as% f64;
+    let ss = m - cc - s * s / m;
+    cc = cc - c * c / m;
+    cs = cs - c * s / m;
+    xc = xc - x * c / m;
+    xs_ = xs_ - x * s / m;
+    let size = cc * ss - cs * cs;
+    if !(size > 1e-10 * m * m) {
+        // Near the frequency 1/2 there is no sine to fit.
+        let a = if cc > 0.0 { xc / cc } else { 0.0 };
+        return Wave { f: f, a: a, b: 0.0, level: (x - a * c) / m, gain: a * xc };
+    }
+    let a = (xc * ss - xs_ * cs) / size;
+    let b = (xs_ * cc - xc * cs) / size;
+    Wave { f: f, a: a, b: b, level: (x - a * c - b * s) / m, gain: a * xc + b * xs_ }
+}
+
+/// `xs[j] += sign (a cos + b sin)`.
+fn add(xs: &mut [f64], w: Wave, sign: f64)
+    ensures xs.len() == old(xs).len()
+{
+    let one = angle(w.f, 1);
+    let mut t = SinCos { sin: 0.0, cos: 1.0 };
+    for j in 0..xs.len() {
+        if j % RUN == 0 {
+            t = angle(w.f, j);
+        }
+        xs[j] = xs[j] + sign * (w.a * t.cos + w.b * t.sin);
+        t = turned(t, one);
+    }
+}
+
+/// The best wave with a frequency from `low` to `high`, by the golden section.
+fn best(xs: &[f64], low: f64, high: f64) -> Wave {
+    let part = 0.6180339887498949;
+    let mut a = low;
+    let mut b = high;
+    let mut u = fit(&xs, b - part * (b - a));
+    let mut v = fit(&xs, a + part * (b - a));
+    for _k in 0..38u32 {
+        if u.gain > v.gain {
+            b = v.f;
+            v = u;
+            u = fit(&xs, b - part * (b - a));
+        } else {
+            a = u.f;
+            u = v;
+            v = fit(&xs, a + part * (b - a));
+        }
+    }
+    if u.gain > v.gain { u } else { v }
+}
+
+/// The best wave near `f` in a series of `n` steps.
+fn near(xs: &[f64], f: f64) -> Wave {
+    let step = 1.0 / xs.len() as% f64;
+    best(&xs, max(f - 0.75 * step, 0.25 * step), min(f + 0.75 * step, 0.5))
+}
+
+/// A peak at the frequency `k / n`, for `k` from 1. `k` 0 is none.
+#[derive(Copy)]
+struct Peak {
+    k: usize,
+    /// Its power, and as a share of all or as a ratio.
+    power: f64,
+    height: f64,
+    named: f64,
+    searched: f64,
+}
+
+const NO_PEAK: Peak = Peak { k: 0, power: 0.0, height: 0.0, named: 0.0 / 0.0, searched: 0.0 / 0.0 };
+
+fn most_powerful(power: &[f64], found: usize) -> Peak {
+    let mut k: usize = 0;
+    let mut top = 0.0;
+    let mut whole = 0.0;
+    for i in 0..power.len() {
+        if i == 0 {
+            continue;
+        }
+        whole = whole + power[i];
+        if power[i] > top {
+            top = power[i];
+            k = i;
+        }
+    }
+    let m = power.len();
+    if k == 0 || m < 3 || found > m - 3 {
+        return NO_PEAK;
+    }
+    // One power is gone with each cycle.
+    let g = top / whole;
+    let count = m - 1 - found;
+    Peak { k: k, power: top, height: g, named: share_p(g, count), searched: fisher_p(g, count) }
+}
+
+/// The power `i` over the mean of the `2 side` others around it.
+fn prominence(power: &[f64], i: usize, side: usize) -> f64 {
+    let n = power.len();
+    let mut from: usize = 1;
+    if i > side {
+        from = i - side;
+    }
+    if from +% 2 *% side >= n {
+        from = if n > 2 *% side +% 1 { n - 1 -% 2 *% side } else { 1 };
+    }
+    let mut s = 0.0;
+    for d in 0..2 *% side +% 1 {
+        let at = from +% d;
+        if at < n && at != i {
+            s = s + power[at];
+        }
+    }
+    if i < n && s > 0.0 { power[i] / (s / (2.0 * side as% f64)) } else { 0.0 }
+}
+
+fn most_prominent(power: &[f64], side: usize) -> Peak {
+    let mut k: usize = 0;
+    let mut top = 0.0;
+    for i in 0..power.len() {
+        if i == 0 {
+            continue;
+        }
+        let r = prominence(&power, i, side);
+        if r > top {
+            top = r;
+            k = i;
+        }
+    }
+    if k == 0 || power.len() == 0 {
+        return NO_PEAK;
+    }
+    let p = local_p(top, 2 *% side);
+    Peak {
+        k: k,
+        power: if k < power.len() { power[k] } else { 0.0 },
+        height: top,
+        named: p,
+        searched: any_of(p, power.len() - 1),
+    }
+}
+
+fn squares(out: &mut [f64], re: &[f64], im: &[f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < re.len() && k < im.len() {
+            out[k] = re[k] * re[k] + im[k] * im[k];
+        }
+    }
+}
+
+fn peak(p: &Plan, rest: &[f64], noise: Noise, found: usize) -> Result<Peak, Error>
+    uses alloc
+{
+    let n = rest.len();
+    let none = filled(n, 0.0)?;
+    let t = transform(&p, &rest, &none)?;
+    // The places 1 to (n - 1) / 2, with 0 left out.
+    let mut power = filled((n +% 1) / 2, 0.0)?;
+    squares(&mut power, &t.re, &t.im);
+    Ok(
+        match noise {
+            Noise::White => most_powerful(&power, found),
+            Noise::Local(side) => most_prominent(&power, side),
+        },
+    )
+}
+
+fn refit(rest: &mut [f64], waves: &mut [Wave])
+    ensures rest.len() == old(rest).len()
+    ensures waves.len() == old(waves).len()
+{
+    for i in 0..waves.len()
+        invariant rest.len() == old(rest).len()
+        invariant waves.len() == old(waves).len()
+    {
+        add(&mut rest, waves[i], 1.0);
+        let w = near(&rest, waves[i].f);
+        waves[i] = w;
+        add(&mut rest, w, -1.0);
+    }
+}
+
+fn shift(xs: &mut [f64], less: f64, unit: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for j in 0..xs.len() {
+        xs[j] = xs[j] * unit - less;
+    }
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for j in 0..xs.len() {
+        if !is_finite(xs[j]) {
+            return 0.0 / 0.0;
+        }
+        m = max(m, f64_abs(xs[j]));
+    }
+    m
+}
+
+/// The power of two next to `size`, but one whose reciprocal is a normal number.
+fn near_power(size: f64) -> f64 {
+    let k: i32 = frexp(size).exponent;
+    if k < -1000 {
+        return power_of_two(-1000);
+    }
+    power_of_two(if k > 1000 { 1000 } else { k })
+}
+
+fn mean_square(xs: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for j in 0..xs.len() {
+        s = s + xs[j] * xs[j];
+    }
+    s / max(xs.len() as% f64, 1.0)
+}
+
+fn cycle(w: Wave, variance: f64, size: f64, p: Peak) -> Cycle {
+    let amplitude = hypot(w.a, w.b);
+    let mut phase = atan2(w.b, w.a) / TURN;
+    if phase < 0.0 {
+        phase = phase + 1.0;
+    }
+    if phase >= 1.0 {
+        phase = 0.0;
+    }
+    Cycle {
+        frequency: w.f,
+        period: 1.0 / w.f,
+        amplitude: amplitude * size,
+        phase: phase,
+        share: amplitude * amplitude / 2.0 / variance,
+        p_named: p.named,
+        p_searched: p.searched,
+    }
+}
+
+fn describe(waves: &[Wave], ps: &[Peak], variance: f64, size: f64) -> Result<Vec<Cycle>, Error>
+    uses alloc
+{
+    let mut out: Vec<Cycle> = vec_new();
+    for i in 0..waves.len() {
+        if i < ps.len() {
+            push(&mut out, cycle(waves[i], variance, size, ps[i]))?;
+        }
+    }
+    Ok(out)
+}
+
+fn suits(noise: Noise, n: usize) -> bool {
+    match noise {
+        Noise::White => true,
+        Noise::Local(side) => side >= 4 && side <= n / 8,
+    }
+}
+
+/// The series less its mean in a unit near its largest value.
+struct Ready {
+    rest: Vec<f64>,
+    unit: f64,
+    mean: f64,
+    variance: f64,
+}
+
+fn ready(xs: &[f64]) -> Result<Ready, Error>
+    uses alloc
+{
+    let n = xs.len();
+    let size = largest(&xs);
+    if n < 8 || !(size > 0.0) {
+        return Err(Error::Domain);
+    }
+    // A power of two near the largest value keeps the squares in range without rounding.
+    let unit = near_power(size);
+    let mut rest = copied(&xs)?;
+    shift(&mut rest, 0.0, 1.0 / unit);
+    let mean = sum(&rest) / n as% f64;
+    shift(&mut rest, mean, 1.0);
+    let variance = mean_square(&rest);
+    if !(variance > 0.0) {
+        return Err(Error::Domain);
+    }
+    Ok(Ready { rest: rest, unit: unit, mean: mean, variance: variance })
+}
+
+pub fn fisher_test(xs: &[f64]) -> Result<Test, Error> {
+    let r = ready(&xs)?;
+    let n = xs.len();
+    let p = plan(n)?;
+    let top = peak(&p, &r.rest, Noise::White, 0)?;
+    let size = n as% f64;
+    let mut t = blank(Kind::FisherPeriodicity, options());
+    t.level = 0.0 / 0.0;
+    t.reference = Reference::Exact;
+    t.statistic = top.height;
+    t.p_value = top.searched;
+    t.ln_p = ln_fisher_p(top.height, (n -% 1) / 2);
+    t.effect_kind = Effect::VarianceShare;
+    t.effect = 2.0 * top.power / size / size / r.variance;
+    t.estimate = top.k as% f64 / size;
+    t.first = n;
+    Ok(t)
+}
+
+pub fn cycles(xs: &[f64], noise: Noise, level: f64, most: usize) -> Result<Cycles, Error> {
+    let n = xs.len();
+    if !(level >= 0.0 && level <= 1.0) || !suits(noise, n) {
+        return Err(Error::Domain);
+    }
+    let mut r = ready(&xs)?;
+    let mut rest = mem_replace(&mut r.rest, vec_new());
+    let unit = r.unit;
+    let mean = r.mean;
+    let variance = r.variance;
+    let p = plan(n)?;
+    let mut waves: Vec<Wave> = vec_new();
+    let mut ps: Vec<Peak> = vec_new();
+    let mut next = 0.0 / 0.0;
+    for k in 0..most +% 1 {
+        // What is left of an exact sum of cycles is rounding.
+        if mean_square(&rest) < 1e-24 * variance {
+            next = 0.0 / 0.0;
+            break;
+        }
+        let top = peak(&p, &rest, noise, k)?;
+        next = top.searched;
+        if top.k == 0 || !(top.searched <= level) || k >= most {
+            break;
+        }
+        let w = near(&rest, top.k as% f64 / n as% f64);
+        add(&mut rest, w, -1.0);
+        push(&mut waves, w)?;
+        push(&mut ps, top)?;
+        if k > 0 {
+            refit(&mut rest, &mut waves);
+            refit(&mut rest, &mut waves);
+        }
+        next = 0.0 / 0.0;
+    }
+    let own = sum(&rest) / n as% f64;
+    shift(&mut rest, own, 1.0);
+    shift(&mut rest, 0.0, unit);
+    Ok(
+        Cycles {
+            found: describe(&waves, &ps, variance, unit)?,
+            next_searched: next,
+            mean: (mean + own) * unit,
+            rest: rest,
+        },
+    )
+}

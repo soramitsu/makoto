@@ -79,7 +79,7 @@ theorem found {key : Path} {n : Int} {v : Values} {hs : List Hyp} {fuel : Nat}
         · exact ih ok tail
       | fixed | bounded | ordered | capped | skip => exact ih ok tail
 
-/-- Lifted from the Rust side-condition constructors by field_slice.py. -/
+/-- Lifted from the claim template of the rule by lowering.sh field_slice. -/
 def production (lo hi n : Int) : Prop :=
   ((0 ≤ lo) ∧ ((lo < hi) ∧ (hi ≤ n)))
 

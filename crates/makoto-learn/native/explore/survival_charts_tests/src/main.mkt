@@ -1,0 +1,154 @@
+// The gallery of the survival figures, and random figures for the rules of their layout. Argument 1 is
+// the folder for the files. With an argument 2 the program makes one figure of much data instead, for its time.
+
+mod figures;
+mod ml_buffer;
+mod ml_charts_effects;
+mod ml_charts_page;
+mod ml_charts_record;
+mod ml_check;
+mod ml_cox_stage;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_matrix;
+mod ml_plot;
+mod ml_plot_compose;
+mod ml_plot_model;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_survival_baseline;
+mod ml_survival_causes;
+mod ml_survival_chart_curves;
+mod ml_survival_chart_incidence;
+mod ml_survival_chart_parts;
+mod ml_survival_chart_residuals;
+mod ml_survival_cox;
+mod ml_survival_curve;
+mod ml_survival_incidence;
+mod ml_survival_residuals;
+mod ml_survival_sample;
+mod ml_vec;
+
+use figures::{COUNT, figure, random_figure};
+use ml_buffer::Buffer;
+use ml_charts_record::{record_data, record_layout, save_figure, save_text};
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::argument;
+use ml_plot_model::Kind;
+
+/// The random figures have the numbers from 1000 on.
+const RANDOM: usize = 60;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut r = Report::new();
+    let mut layout = Buffer::new();
+    let mut data = Buffer::new();
+    let mut inputs = Buffer::new();
+    for n in 0..COUNT {
+        let done = draw(&folder, n, &mut layout, &mut data, &mut inputs);
+        match done {
+            Ok(bad) => r.expect("the layout keeps its rules", bad == 0),
+            Err(e) => told(&mut r, n, e),
+        }
+    }
+    for k in 0..RANDOM {
+        let done = draw_random(1000 +% k, &mut layout, &mut data, &mut inputs);
+        match done {
+            Ok(_) => {}
+            Err(e) => told(&mut r, 1000 +% k, e),
+        }
+    }
+    for n in 8..10usize {
+        let over = lines_over(n);
+        r.expect("the curve lies over the residuals", over == Ok(1));
+    }
+    r.expect("control: residuals without a curve", lines_over(10) == Ok(0));
+    let kept = keep(&folder, layout, data, inputs);
+    if let Err(e) = kept {
+        return stop(e);
+    }
+    r.finish()
+}
+
+/// How many lines of figure `n` lie over its points.
+fn lines_over(n: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let f = figure(n, &mut b)?;
+    let mut over: usize = 0;
+    for i in 0..f.marks.len() {
+        if f.marks[i].kind == Kind::Line && f.marks[i].look.front {
+            over = over +% 1;
+        }
+    }
+    Ok(over)
+}
+
+fn told(r: &mut Report, n: usize, e: Error)
+    uses io
+{
+    print_str("figure ");
+    print_uint(n as u64);
+    print_str(": ");
+    stop(e);
+    r.expect("a figure is drawn", false);
+}
+
+fn draw(
+    folder: &[u8],
+    n: usize,
+    layout: &mut Buffer,
+    data: &mut Buffer,
+    inputs: &mut Buffer,
+) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    let f = figure(n, &mut inputs)?;
+    save_figure(&folder, n, &f, &mut layout, &mut data)
+}
+
+fn draw_random(n: usize, layout: &mut Buffer, data: &mut Buffer, inputs: &mut Buffer) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let f = random_figure(n, &mut inputs)?;
+    let d = f.drawn()?;
+    record_layout(&mut layout, &d, n, &f)?;
+    record_data(&mut data, &f, n);
+    Ok(())
+}
+
+fn keep(folder: &[u8], layout: Buffer, data: Buffer, inputs: Buffer) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let a = layout.finish()?;
+    save_text(&folder, "layout.txt", &a)?;
+    let b = data.finish()?;
+    save_text(&folder, "data.txt", &b)?;
+    let c = inputs.finish()?;
+    save_text(&folder, "inputs.txt", &c)
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

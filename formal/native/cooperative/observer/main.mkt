@@ -1,0 +1,525 @@
+// Observations of the interpreter's scheduler, wake-ups, sleeps, cells and
+// task results, one line for each case:
+//   s SEED STATES TASK ANSWER CLOCK RANDOM  a dispatch among three waiting tasks
+//   p KIND CLOCK DEADLINE FLAGS STATUS      a park, a sleep until, a sleep
+//   h STATE SIGNALS STATUS                  cancellations and unparks in turn
+//   a OPERATION CELL B C AFTER ANSWER       an atomic operation on bytes
+//   k X BEFORE AFTER                        a lock body that replaces X by 255-X
+//   l ORDER VALUE KEPT ANSWER               a join or detach around the end of a task
+//   r SEED OUTPUT                           a whole program with two workers
+// STATUS is the wait, its deadline or task, the permit, the cancellation and
+// the answer. An answer is -1 for none, -2 for an expired deadline, -3 for a
+// cancellation and -4 for the unit value.
+//
+// The operations are those of toolchain/interp. This program sets up their
+// states and prints what they leave behind. Any answer of a kind that the
+// line cannot show ends it without a transcript.
+use image::Image;
+use image::get;
+use image::item;
+use core_ids::FUNC_NAME;
+use core_ids::HOSTOP_SLEEP;
+use core_ids::HOSTOP_SLEEPUNTIL;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_NAME;
+use core_ids::SYNCOP_ATOMICCOMPAREEXCHANGE;
+use core_ids::SYNCOP_ATOMICFETCHADDWRAP;
+use core_ids::SYNCOP_ATOMICINTOINNER;
+use core_ids::SYNCOP_ATOMICLOAD;
+use core_ids::SYNCOP_ATOMICNEW;
+use core_ids::SYNCOP_ATOMICSTORE;
+use core_ids::SYNCOP_ATOMICSWAP;
+use core_ids::SYNCOP_RUNTIMEWORKERS;
+use core_ids::SYNCOP_TASKCANCEL;
+use core_ids::SYNCOP_TASKCURRENT;
+use core_ids::SYNCOP_TASKDETACH;
+use core_ids::SYNCOP_TASKID;
+use core_ids::SYNCOP_TASKJOIN;
+use core_ids::SYNCOP_TASKPARK;
+use core_ids::SYNCOP_TASKUNPARK;
+use core_ids::SYNCOP_TASKYIELD;
+use core_types::put;
+use int_builtin::BLOCKED;
+use int_builtin::FINISHED;
+use int_builtin::STOPPED;
+use int_builtin::SWITCHES;
+use int_heap::V;
+use int_sched::CANCELLED;
+use int_sched::MAIN;
+use int_sched::MISSING;
+use int_sched::NEVER;
+use int_sched::PERMIT;
+use int_sched::STATE;
+use int_sched::UNTIL;
+use int_sched::WAIT;
+use int_sched::WAKE;
+use int_state::Exec;
+use int_state::NOTHING;
+use int_state::RUNNING;
+
+const TOP: u64 = 9223372036854775808;
+
+// Where a program has its function `main`, whose frames also hold the
+// parameters of an operation, and the first of the nodes that name the
+// synchronization and host operations. A node has two cells.
+#[derive(Copy)]
+struct Ids {
+    main: u64,
+    sync: u64,
+    host: u64,
+}
+
+fn put_signed(out: &mut Vec<u8>, n: i128) uses alloc {
+    if n < 0 { put(&mut out,b"-"); int_heap::put_word(&mut out,(0-n) as u64); } else { int_heap::put_word(&mut out,n as u64); }
+}
+fn put_field(out: &mut Vec<u8>, n: u64) uses alloc { put(&mut out,b" "); int_heap::put_word(&mut out,n); }
+fn put_answer(out: &mut Vec<u8>, n: i128) uses alloc { put(&mut out,b" "); put_signed(&mut out,n); }
+
+fn raw(n: u64) -> V { int_heap::number(INTTY_U64,n) }
+fn byte(n: u8) -> V { int_heap::number(INTTY_U8,n as u64) }
+fn task(id: u64) -> V { V { t: int_heap::TASK, d: id } }
+
+// The number for a value. The two error numbers depend on the system.
+fn answer(x: &Exec, v: V) -> Option<i128> {
+    if v.t & 31 == int_heap::UNIT { return Some(-4); }
+    if v.t & 31 != int_heap::INT { return None; }
+    let n = int_heap::small(v);
+    let late: i128 = if x.linux { -110 } else { -60 };
+    let gone: i128 = if x.linux { -125 } else { -89 };
+    if n == late { return Some(-2); }
+    if n == gone { return Some(-3); }
+    Some(n)
+}
+
+// ---- Operations --------------------------------------------------------------
+
+// Run an operation of the interpreter on up to three values.
+fn operate(x: &mut Exec, p: &Image, at: Ids, node: u64, a: V, b: V, c: V) -> u64 uses alloc,io {
+    let frame = int_state::new_frame(&mut x,&p,at.main);
+    int_state::put_slot(&mut x,frame,0,a);
+    int_state::put_slot(&mut x,frame,1,b);
+    int_state::put_slot(&mut x,frame,2,c);
+    let func = function(&p,at.main);
+    let how = int_builtin::run(&mut x,&p,frame,func,node);
+    int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+    how
+}
+fn sync(x: &mut Exec, p: &Image, at: Ids, op: u64, a: V, b: V, c: V) -> u64 uses alloc,io {
+    let node = at.sync+2*op;
+    operate(&mut x,&p,at,node,a,b,c)
+}
+fn returned(x: &mut Exec) -> V {
+    let v = x.returned;
+    x.returned = NOTHING;
+    v
+}
+// The answer of an operation that must finish without a switch.
+fn done(x: &mut Exec, p: &Image, at: Ids, op: u64, a: V, b: V, c: V) -> Option<V> uses alloc,io {
+    let how = sync(&mut x,&p,at,op,a,b,c);
+    if how != FINISHED { return None; }
+    let v = returned(&mut x);
+    Some(v)
+}
+fn quiet(x: &mut Exec, p: &Image, at: Ids, op: u64, a: V) -> bool uses alloc,io {
+    match done(&mut x,&p,at,op,a,NOTHING,NOTHING) { Some(v) => v.t & 31 == int_heap::UNIT, None => false, }
+}
+// Whether the run stopped for a reason that starts with `text`. It can go on.
+fn stopped(x: &mut Exec, kind: u64, text: &[u8]) -> bool {
+    let good = x.stop == kind && x.stop_text.len() >= text.len()
+        && std::byte_index::compare(&x.stop_text[0..text.len()],&text) == 0;
+    x.stop = RUNNING;
+    let said = mem_replace(&mut x.stop_text,vec_new());
+    good
+}
+fn refused(x: &mut Exec, p: &Image, at: Ids, op: u64, a: V, text: &[u8]) -> bool uses alloc,io {
+    let how = sync(&mut x,&p,at,op,a,NOTHING,NOTHING);
+    let good = stopped(&mut x,int_state::INTERNAL,&text);
+    how == STOPPED && good
+}
+
+// ---- Tasks -------------------------------------------------------------------
+
+fn function(p: &Image, id: u64) -> u64 { item(&p,get(&p,p.root,PROGRAM_FNS),id as usize) }
+
+fn fresh(x: &mut Exec, seed: u64) uses alloc {
+    x.sched_seed = seed;
+    int_state::reset(&mut x);
+}
+// A frame of the entry function that has not started.
+fn body(x: &mut Exec, p: &Image, at: Ids) -> u64 uses alloc {
+    let frame = int_state::new_frame(&mut x,&p,at.main);
+    let start = x.b.info[int_body::INFO*(at.main as usize)+int_body::START];
+    int_state::set_meta(&mut x,frame,int_state::RESUME,start);
+    frame
+}
+fn waits(x: &mut Exec, k: usize, wait: u64, until: u64) {
+    x.s.tasks[k+WAIT] = wait;
+    x.s.tasks[k+UNTIL] = until;
+}
+// The ten states of a task that the lines number.
+fn enter(x: &mut Exec, id: u64, state: u64) -> bool {
+    let k = int_sched::find(&x.s,id);
+    if k == MISSING { return false; }
+    if state == 1 { int_sched::wake(&mut x.s,k,raw(71)); }
+    if state == 2 { waits(&mut x,k,int_sched::PARK,NEVER); }
+    if state == 3 { waits(&mut x,k,int_sched::PARK,5); }
+    if state == 4 { waits(&mut x,k,int_sched::SLEEP,5); }
+    if state == 5 { waits(&mut x,k,int_sched::SLEEP,1); }
+    if state == 6 { waits(&mut x,k,int_sched::JOIN,7); }
+    if state == 7 {
+        x.s.tasks[k+STATE] = int_sched::DONE;
+        let v = raw(73);
+        x.s.tasks[k+int_sched::RETURNED] = v.t;
+        x.s.tasks[k+int_sched::RETURNED+1] = v.d;
+        x.s.live -= 1;
+    }
+    if state == 8 { waits(&mut x,k,int_sched::SLEEP,NEVER); }
+    if state == 9 { waits(&mut x,k,int_sched::PARK,0); }
+    state < 10
+}
+fn put_status(out: &mut Vec<u8>, x: &Exec, k: usize, value: i128) uses alloc {
+    let wait = x.s.tasks[k+WAIT];
+    put_field(&mut out,wait);
+    put_field(&mut out,if wait == int_sched::READY { 0 } else { x.s.tasks[k+UNTIL] });
+    put_field(&mut out,x.s.tasks[k+PERMIT]);
+    put_field(&mut out,x.s.tasks[k+CANCELLED]);
+    put_answer(&mut out,value);
+    put(&mut out,b"\n");
+}
+
+fn dispatch(x: &mut Exec, p: &Image, at: Ids, seed: u64, code: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    fresh(&mut x,seed);
+    x.s.clock = seed%9;
+    let mut left = code;
+    for id in 1u64..4 {
+        let frame = body(&mut x,&p,at);
+        int_state::put_slot(&mut x,frame,0,raw(93));
+        if id == MAIN { int_sched::start(&mut x.s,frame); }
+        else { let given = int_sched::spawn(&mut x.s,frame); if given != id { return None; } }
+        if !enter(&mut x,id,left%10) { return None; }
+        let k = int_sched::find(&x.s,id);
+        x.s.tasks[k+int_sched::DST] = 1;
+        left = left/10;
+    }
+    // The task that ran before has returned and is gone.
+    x.s.current = 0;
+    let mut who = 0u64;
+    let mut n: i128 = -1;
+    if int_exec::reschedule(&mut x,true) {
+        who = x.s.current;
+        let k = int_sched::find(&x.s,who);
+        if k == MISSING || x.s.tasks[k+STATE] != int_sched::LIVE || x.s.tasks[k+WAIT] != int_sched::READY
+            || x.s.tasks[k+WAKE] != 0 || x.s.tasks[k+int_sched::DST] != 0 { return None; }
+        n = answer(&x,int_state::slot_value(&x,0))?;
+    } else if !stopped(&mut x,int_state::INCONCLUSIVE,b"deadlock: ") { return None; }
+    for id in 1u64..4 { if int_sched::find(&x.s,id) == MISSING { return None; } }
+    put(&mut out,b"s");
+    put_field(&mut out,seed);
+    put_field(&mut out,code);
+    put_field(&mut out,who);
+    put_answer(&mut out,n);
+    put_field(&mut out,x.s.clock);
+    put_field(&mut out,x.s.random);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn sleep(x: &mut Exec, p: &Image, at: Ids, kind: u64, now: u64, deadline: u64, flags: u64, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    fresh(&mut x,0);
+    int_sched::start(&mut x.s,0);
+    let k = int_sched::find(&x.s,MAIN);
+    x.s.clock = now;
+    x.s.tasks[k+PERMIT] = flags%2;
+    x.s.tasks[k+CANCELLED] = flags/2;
+    let node = if kind == 0 { at.sync+2*SYNCOP_TASKPARK } else if kind == 1 { at.host+2*HOSTOP_SLEEPUNTIL } else { at.host+2*HOSTOP_SLEEP };
+    let how = operate(&mut x,&p,at,node,raw(deadline),NOTHING,NOTHING);
+    let mut n: i128 = -1;
+    if how == SWITCHES { let v = returned(&mut x); n = answer(&x,v)?; } else if how != BLOCKED { return None; }
+    put(&mut out,b"p");
+    put_field(&mut out,kind);
+    put_field(&mut out,now);
+    put_field(&mut out,deadline);
+    put_field(&mut out,flags);
+    put_status(&mut out,&x,k,n);
+    Some(())
+}
+
+fn signals(x: &mut Exec, p: &Image, at: Ids, state: u64, pattern: u64, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    fresh(&mut x,0);
+    int_sched::start(&mut x.s,0);
+    int_sched::spawn(&mut x.s,0);
+    if !enter(&mut x,2,state) { return None; }
+    let mut left = pattern;
+    while left > 1 {
+        let good = if left%2 == 0 { quiet(&mut x,&p,at,SYNCOP_TASKCANCEL,task(2)) } else { quiet(&mut x,&p,at,SYNCOP_TASKUNPARK,raw(2)) };
+        if !good { return None; }
+        left = left/2;
+    }
+    let k = int_sched::find(&x.s,2);
+    if k == MISSING { return None; }
+    let v = V { t: x.s.tasks[k+WAKE], d: x.s.tasks[k+WAKE+1] };
+    let mut n: i128 = -1;
+    if v.t != 0 { n = answer(&x,v)?; }
+    put(&mut out,b"h");
+    put_field(&mut out,state);
+    put_field(&mut out,pattern);
+    put_status(&mut out,&x,k,n);
+    Some(())
+}
+
+// ---- Cells -------------------------------------------------------------------
+
+fn atomic(x: &mut Exec, p: &Image, at: Ids, kind: u64, a: u8, b: u8, c: u8, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    fresh(&mut x,700);
+    int_sched::start(&mut x.s,0);
+    let cell = done(&mut x,&p,at,SYNCOP_ATOMICNEW,byte(a),NOTHING,NOTHING)?;
+    if cell.t & 31 != int_heap::ATOMIC { return None; }
+    let op = if kind == 0 { SYNCOP_ATOMICLOAD } else if kind == 1 { SYNCOP_ATOMICSTORE } else if kind == 2 { SYNCOP_ATOMICSWAP }
+        else if kind == 3 { SYNCOP_ATOMICCOMPAREEXCHANGE } else { SYNCOP_ATOMICFETCHADDWRAP };
+    let second = if kind == 0 { NOTHING } else { byte(b) };
+    let third = if kind == 3 { byte(c) } else { NOTHING };
+    let got = done(&mut x,&p,at,op,cell,second,third)?;
+    let n = answer(&x,got)?;
+    let last = done(&mut x,&p,at,SYNCOP_ATOMICINTOINNER,cell,NOTHING,NOTHING)?;
+    let after = answer(&x,last)?;
+    if int_sched::cell(&x.s,cell.d) != MISSING { return None; }
+    put(&mut out,b"a");
+    put_field(&mut out,kind);
+    put_field(&mut out,a as u64);
+    put_field(&mut out,b as u64);
+    put_field(&mut out,c as u64);
+    put_answer(&mut out,after);
+    put_answer(&mut out,n);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+// main(x) of the lock program makes a mutex of x, locks it for a body that
+// takes the content and leaves 255-x, and consumes the mutex. A limit of two
+// steps stops it in the body.
+fn begin(x: &mut Exec, p: &Image, at: Ids, value: u64, steps: u64) -> Option<u64> uses alloc,io {
+    fresh(&mut x,0);
+    x.max_steps = steps;
+    let mut said: Vec<u8> = vec_new();
+    let v = raw(value);
+    let args = [v.t,v.d];
+    let frame = int_run::prepare(&mut x,&p,at.main,&args,&args[0..0],&mut said);
+    if frame == 0 { return None; }
+    Some(frame)
+}
+fn lock(x: &mut Exec, p: &Image, at: Ids, value: u64, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let limit = x.max_steps;
+    let frame = begin(&mut x,&p,at,value,limit)?;
+    if !int_run::call(&mut x,&p,frame,true) || !int_run::passed(&x) { return None; }
+    let before = answer(&x,int_state::slot_value(&x,2))?;
+    let last = returned(&mut x);
+    let after = answer(&x,last)?;
+    if int_sched::cell(&x.s,1) != MISSING { return None; }
+    put(&mut out,b"k");
+    put_field(&mut out,value);
+    put_answer(&mut out,before);
+    put_answer(&mut out,after);
+    put(&mut out,b"\n");
+    // Stop inside the body, where the cell has no content.
+    for again in 0u64..2 {
+        let outer = begin(&mut x,&p,at,value,2)?;
+        let ran = int_run::call(&mut x,&p,outer,true);
+        let limited = stopped(&mut x,int_state::STEPS,b"");
+        let k = int_sched::cell(&x.s,1);
+        if ran || !limited || k == MISSING || int_sched::content(&x.s,k).t != 0 || x.frame == outer { return None; }
+        x.max_steps = limit;
+        if again == 0 {
+            // A second lock of the same cell.
+            let inner = x.frame;
+            int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: inner });
+            int_state::load(&mut x,outer);
+            x.pc -= 1;
+        } else {
+            // Another unlock before that of the body.
+            int_sched::put_content(&mut x.s,k,raw(0));
+            x.pc -= 1;
+        }
+        let how = int_exec::run_frames(&mut x,&p);
+        let row = int_sched::find(&x.s,MAIN);
+        let top = x.frame;
+        x.s.tasks[row+int_sched::FRAME] = top;
+        if how != int_exec::ABORTED { return None; }
+        let good = if again == 0 { stopped(&mut x,int_state::INCONCLUSIVE,b"deadlock: mutex cell 1 is already locked") }
+            else { stopped(&mut x,int_state::INTERNAL,b"unlock of mutex cell 1, which is not locked") };
+        if !good { return None; }
+    }
+    Some(())
+}
+
+// ---- The end of a task ---------------------------------------------------------
+
+fn life(x: &mut Exec, p: &Image, at: Ids, order: u64, value: u64, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    fresh(&mut x,0);
+    int_sched::start(&mut x.s,0);
+    let frame = body(&mut x,&p,at);
+    let id = int_sched::spawn(&mut x.s,frame);
+    if id != 2 || x.s.live != 2 { return None; }
+    let join = order < 2;
+    let mut n: i128 = -1;
+    if order%2 == 0 {
+        if join { let how = sync(&mut x,&p,at,SYNCOP_TASKJOIN,task(2),NOTHING,NOTHING); if how != BLOCKED { return None; } }
+        else if !quiet(&mut x,&p,at,SYNCOP_TASKDETACH,task(2)) { return None; }
+    }
+    x.s.current = 2;
+    x.frame = frame;
+    x.returned = raw(value);
+    int_exec::finish_task(&mut x);
+    x.s.current = MAIN;
+    let kept = int_sched::find(&x.s,2) != MISSING;
+    if order%2 == 1 {
+        if join {
+            let how = sync(&mut x,&p,at,SYNCOP_TASKJOIN,task(2),NOTHING,NOTHING);
+            if how != SWITCHES { return None; }
+            let v = returned(&mut x);
+            n = answer(&x,v)?;
+        } else if !quiet(&mut x,&p,at,SYNCOP_TASKDETACH,task(2)) { return None; }
+    } else {
+        let k = int_sched::find(&x.s,MAIN);
+        let v = V { t: x.s.tasks[k+WAKE], d: x.s.tasks[k+WAKE+1] };
+        if v.t != 0 { n = answer(&x,v)?; }
+    }
+    if int_sched::find(&x.s,2) != MISSING || !refused(&mut x,&p,at,SYNCOP_TASKJOIN,task(2),b"task_join of unknown task 2") { return None; }
+    put(&mut out,b"l");
+    put_field(&mut out,order);
+    put_field(&mut out,value);
+    put_field(&mut out,if kept { 1 } else { 0 });
+    put_answer(&mut out,n);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+// ---- Whole runs ------------------------------------------------------------------
+
+fn program_row(x: &mut Exec, p: &Image, at: Ids, seed: u64, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    fresh(&mut x,seed);
+    let frame = int_state::new_frame(&mut x,&p,at.main);
+    if !int_run::call(&mut x,&p,frame,true) || !int_run::passed(&x) { return None; }
+    let v = returned(&mut x);
+    if v.t & 31 != int_heap::UNIT || x.s.spawned != 2 || x.allocations != 2 || x.err.len() != 0 { return None; }
+    put(&mut out,b"r");
+    put_field(&mut out,seed);
+    put(&mut out,b" ");
+    put(&mut out,&x.out);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+// What the running task learns about itself.
+fn itself(x: &mut Exec, p: &Image, at: Ids) -> Option<()> uses alloc,io {
+    fresh(&mut x,0);
+    int_sched::start(&mut x.s,0);
+    let current = done(&mut x,&p,at,SYNCOP_TASKCURRENT,NOTHING,NOTHING,NOTHING)?;
+    let workers = done(&mut x,&p,at,SYNCOP_RUNTIMEWORKERS,NOTHING,NOTHING,NOTHING)?;
+    let id = done(&mut x,&p,at,SYNCOP_TASKID,task(2),NOTHING,NOTHING)?;
+    let a = answer(&x,current)?;
+    let b = answer(&x,workers)?;
+    let c = answer(&x,id)?;
+    if a != 1 || b != 1 || c != 2 { return None; }
+    let how = sync(&mut x,&p,at,SYNCOP_TASKYIELD,NOTHING,NOTHING,NOTHING);
+    let v = returned(&mut x);
+    if how != SWITCHES || v.t & 31 != int_heap::UNIT || !quiet(&mut x,&p,at,SYNCOP_TASKUNPARK,raw(1)) { return None; }
+    if x.s.tasks[int_sched::find(&x.s,MAIN)+PERMIT] != 1 { return None; }
+    Some(())
+}
+
+fn observe(x: &mut Exec, p: &Image, at: Ids, y: &mut Exec, q: &Image, to: Ids, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let seeds = [0u64,1,462,TOP,NEVER];
+    for i in 0usize..5 { for code in 0u64..1000 { dispatch(&mut x,&p,at,seeds[i],code,&mut out)?; } }
+    let clocks = [0u64,1,5,NEVER-1,NEVER];
+    let deadlines = [0u64,1,4,5,6,NEVER-1,NEVER];
+    for kind in 0u64..3 {
+        for i in 0usize..5 { for j in 0usize..7 { for flags in 0u64..4 { sleep(&mut x,&p,at,kind,clocks[i],deadlines[j],flags,&mut out)?; } } }
+    }
+    for state in 0u64..10 { for pattern in 1u64..256 { signals(&mut x,&p,at,state,pattern,&mut out)?; } }
+    let bytes = [0u8,1,127,128,255];
+    for kind in 0u64..5 {
+        for i in 0usize..5 { for j in 0usize..5 { for k in 0usize..5 { atomic(&mut x,&p,at,kind,bytes[i],bytes[j],bytes[k],&mut out)?; } } }
+    }
+    for value in 0u64..256 { lock(&mut y,&q,to,value,&mut out)?; }
+    for order in 0u64..4 { for value in 0u64..64 { life(&mut x,&p,at,order,value,&mut out)?; } }
+    for seed in 0u64..256 { program_row(&mut x,&p,at,seed,&mut out)?; }
+    itself(&mut x,&p,at)
+}
+
+// ---- The programs ----------------------------------------------------------------
+
+fn failed(text: &[u8]) uses io { eprint_bytes(b"task-observer: "); eprint_bytes(&text); eprint_bytes(b"\n"); }
+
+// The program in a file, which has to be Core in canonical form. Both programs
+// are test inputs that the validator does not admit: their intrinsics have no
+// effects and stand before the functions of the program.
+fn program(path: &[u8]) -> Option<Image> uses alloc,fs,io {
+    let core = match std::file_snapshot::read(&path,1048576) { Ok(b) => b, Err(_) => { failed(b"cannot read a program"); return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = match image::decode(&s,ty,&core) { Some(q) => q, None => { failed(b"not a Core program"); return None; }, };
+    let again = image::encode(&s,ty,&p,p.root)?;
+    if again.len() != core.len() || std::byte_index::compare(&again,&core) != 0 { failed(b"the program is not in canonical form"); return None; }
+    Some(p)
+}
+// The number of the function `main`.
+fn named_main(p: &Image) -> Option<u64> {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..image::len(&p,fns) {
+        if image::is_text(&p,get(&p,get(&p,item(&p,fns,i),FUNC_NAME),QNAME_NAME),b"main") { return Some(i as u64); }
+    }
+    None
+}
+// Add the nodes of the operations to a program.
+fn prepare(p: &mut Image) -> Option<Ids> uses alloc {
+    let main = named_main(&p)?;
+    let mut sync = 0u64;
+    for op in 0u64..SYNCOP_ATOMICINTOINNER+1 {
+        let pair = [INTRINSIC_SYNC,op];
+        let at = image::node(&mut p,&pair)?;
+        if op == 0 { sync = at; }
+        if at != sync+2*op { return None; }
+    }
+    let mut host = 0u64;
+    for op in 0u64..HOSTOP_SLEEPUNTIL+1 {
+        let pair = [INTRINSIC_HOST,op];
+        let at = image::node(&mut p,&pair)?;
+        if op == 0 { host = at; }
+        if at != host+2*op { return None; }
+    }
+    Some(Ids { main: main, sync: sync, host: host })
+}
+
+fn work() -> Option<()> uses alloc,env,fs,io {
+    let mut tail = [0u8;1];
+    let tasks_path = std::file_args::path_argument(1)?;
+    let lock_path = std::file_args::path_argument(2)?;
+    let out_path = std::file_args::path_argument(3)?;
+    if os_arg(4,&mut tail) != -2 { return None; }
+    let mut tasks = program(&tasks_path)?;
+    let mut locks = program(&lock_path)?;
+    let at = prepare(&mut tasks)?;
+    let to = prepare(&mut locks)?;
+    let mut x = int_state::exec(&tasks);
+    let mut y = int_state::exec(&locks);
+    // The error numbers of either system give the same lines.
+    let mut first: Vec<u8> = vec_new();
+    observe(&mut x,&tasks,at,&mut y,&locks,to,&mut first)?;
+    x.linux = true;
+    y.linux = true;
+    let mut second: Vec<u8> = vec_new();
+    observe(&mut x,&tasks,at,&mut y,&locks,to,&mut second)?;
+    if first.len() != second.len() || std::byte_index::compare(&first,&second) != 0 { failed(b"the lines depend on the system"); return None; }
+    match std::fs::write_new(&out_path,&first) { Ok(_) => Some(()), Err(_) => { failed(b"cannot write the transcript"); None }, }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match work() {
+        Some(_) => 0,
+        None => { failed(b"no transcript. usage: task-observer TASKS.json LOCK.json NEW_FILE"); 1 },
+    }
+}

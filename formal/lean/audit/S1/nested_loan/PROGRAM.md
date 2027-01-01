@@ -9,21 +9,18 @@ reproducible.
 
 ## Reproduction
 
-Use a frozen source tree, Bash, jq, the locked offline Rust
-dependencies, Lean 4.30.0 and its matching `leanchecker`. From the root
+Use a frozen source tree, Bash, jq, `target/toolchain/makoto-seed` from
+`toolchain/bootstrap.sh`, Lean 4.30.0 and its matching `leanchecker`. From the root
 of that tree on Apple ARM64 run
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.94.1
-export CARGO_BUILD_JOBS=2
-export CARGO_TARGET_DIR="$(mktemp -d)"
-cargo build --locked --offline --release -p kamotsu -p makotoc
-export PATH="$CARGO_TARGET_DIR/release:$PATH"
+tool=$(mktemp -d)
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$tool"
+export PATH="$tool/bin:$PATH"
 export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
-tool="$CARGO_TARGET_DIR/release/kamotsu"
-shasum -a 256 "$tool"
-bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu "$tool"
+shasum -a 256 "$tool/bin/kamotsu"
+bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu "$tool/bin/kamotsu"
 ```
 
 The pinned run used compiler SHA-256

@@ -1,0 +1,157 @@
+use ml_buffer::Buffer;
+use ml_fontfile_bytes::{i16_at, u16_at};
+use ml_fontfile_glyf::{Place, entry_size, place};
+use ml_fontfile_write::{put_u16, put_u32};
+use ml_vec::{copied, filled, push};
+
+/// Stands for a glyph that has no new number.
+const NONE: u16 = 0xffff;
+
+pub fn gather(d: &[u8], t: &Glyf, kept: &[u16], first: &[u8]) -> Result<Quadratic, Error> {
+    if kept.len() > (t.glyphs as usize) {
+        return Err(Error::Domain);
+    }
+    let mut glyphs = copied(&kept)?;
+    let mut numbers = filled(t.glyphs as usize, NONE)?;
+    let fresh = enter(&kept, &mut numbers);
+    if !fresh {
+        return Err(Error::Domain);
+    }
+    // A part with the number 0 is the glyph of the font, which gets a number of its own.
+    if numbers.len() > 0 {
+        numbers[0] = NONE;
+    }
+    let mut b = Buffer::new();
+    let mut starts: Vec<u32> = vec_new();
+    // Parts join the end of the list while it is worked off. No glyph enters it twice.
+    // At most every glyph, and glyph 0 a second time.
+    for i in 0..(t.glyphs as usize) + 1 {
+        if i < glyphs.len() {
+            push(&mut starts, position(&b)?)?;
+            if i == 0 && glyphs[0] == 0 {
+                b.text(&first);
+            } else {
+                let found = place(&d, &t, glyphs[i]);
+                if let Some(p) = found {
+                    add(&mut b, &d, p, &mut glyphs, &mut numbers)?;
+                }
+            }
+            let gap = (4 - b.data.len() % 4) % 4;
+            b.repeat(0, gap);
+        }
+    }
+    push(&mut starts, position(&b)?)?;
+    let long = b.data.len() > 0x1fffe;
+    let loca = places(&starts, long)?;
+    let glyf = b.finish()?;
+    Ok(Quadratic { glyphs: glyphs, glyf: glyf, loca: loca, long: long })
+}
+
+fn position(b: &Buffer) -> Result<u32, Error> {
+    let n = b.data.len();
+    if n > 0x7fffffff { Err(Error::Limit) } else { Ok(n as u32) }
+}
+
+/// Give the glyphs their new numbers. The result is false for one that is missing or named twice.
+fn enter(kept: &[u16], numbers: &mut [u16]) -> bool
+    ensures numbers.len() == old(numbers).len()
+{
+    for i in 0..kept.len()
+        invariant numbers.len() == old(numbers).len()
+    {
+        let g = kept[i] as usize;
+        if g >= numbers.len() || numbers[g] != NONE || i >= 0xffff {
+            return false;
+        }
+        numbers[g] = i as u16;
+    }
+    true
+}
+
+fn places(starts: &[u32], long: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..starts.len() {
+        if long {
+            put_u32(&mut b, starts[i]);
+        } else {
+            put_u16(&mut b, (starts[i] / 2) as% u16);
+        }
+    }
+    b.finish()
+}
+
+fn add(b: &mut Buffer, d: &[u8], p: Place, glyphs: &mut Vec<u16>, numbers: &mut [u16]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if p.from > p.to || p.to > d.len() || p.to - p.from < 10 {
+        return Err(Error::Format(p.from));
+    }
+    let good = if i16_at(&d, p.from) >= 0 {
+        add_simple(&mut b, &d[p.from..p.to])
+    } else {
+        add_joined(&mut b, &d[p.from..p.to], &mut glyphs, &mut numbers)?
+    };
+    if good { Ok(()) } else { Err(Error::Format(p.from)) }
+}
+
+/// Copy a glyph with contours of its own, without its instructions.
+fn add_simple(b: &mut Buffer, t: &[u8]) -> bool
+    uses alloc
+{
+    let ends: usize = 10 + 2 * (u16_at(&t, 0) as usize);
+    let from: usize = ends + 2 + (u16_at(&t, ends) as usize);
+    if from > t.len() || ends > t.len() {
+        return false;
+    }
+    b.text(&t[0..ends]);
+    put_u16(&mut b, 0);
+    b.text(&t[from..t.len()]);
+    true
+}
+
+/// Copy a glyph made of others with their new numbers.
+fn add_joined(b: &mut Buffer, t: &[u8], glyphs: &mut Vec<u16>, numbers: &mut [u16]) -> Result<
+    bool,
+    Error,
+>
+    uses alloc
+    requires t.len() >= 10
+    ensures numbers.len() == old(numbers).len()
+{
+    b.text(&t[0..10]);
+    let mut at: usize = 10;
+    let mut more = true;
+    while more
+        invariant 10 <= at && at <= t.len() && numbers.len() == old(numbers).len()
+        decreases t.len() - at
+    {
+        if t.len() - at < 4 {
+            return Ok(false);
+        }
+        let flags = u16_at(&t, at);
+        let size = entry_size(flags);
+        let part = u16_at(&t, at + 2) as usize;
+        if size > t.len() - at || part >= numbers.len() {
+            return Ok(false);
+        }
+        if numbers[part] == NONE {
+            if glyphs.len() >= 0xffff {
+                return Err(Error::Limit);
+            }
+            numbers[part] = glyphs.len() as u16;
+            push(&mut glyphs, part as% u16)?;
+        }
+        // Without the sign that instructions follow.
+        put_u16(&mut b, flags & 0xfeff);
+        put_u16(&mut b, numbers[part]);
+        b.text(&t[at + 4..at + size]);
+        at = at + size;
+        more = flags & 0x20 != 0;
+    }
+    Ok(true)
+}

@@ -1,0 +1,145 @@
+// The learned lookup beside its teacher in the interpreter of the packages.
+//
+// Interface
+//   compare(p, f, teacher, target, problem) -> Comparison
+//               both functions on the queries of llook_fit::probes, with all
+//               contracts checked. An index must point to the key and None
+//               must mean that the key is absent. Both must give the same
+//               answer, also where several indices satisfy the contract.
+//               None with the reason otherwise
+//   cases(x, p, f, teacher, target, c, problem)
+//               the rows of a native measurement and the results of both
+//               functions without contract checks. The values belong to the
+//               heap of x. False with the reason for a row without a result
+//
+// `p` is the package with the new body. The runs share one interpreter, and
+// every run has the usual number of steps and starts with an empty state.
+use cert_text::fill;
+use cert_text::put;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_USIZE;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use lbench_cases::Cases;
+use llook_fit::Comparison;
+use llook_fit::Fit;
+
+// What a run without a usable answer has for an index.
+const UNUSABLE: usize = 18446744073709551615;
+
+fn slice(x: &mut Exec, data: &[u64]) -> V uses alloc {
+    let n = data.len();
+    let d = int_heap::block(&mut x.h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut x.h,d,i,int_heap::number(INTTY_U32,data[i])); }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+// False when the interpreter could not finish the run by its own rules.
+fn run(x: &mut Exec, p: &Image, fid: usize, keys: V, query: u64, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let q = int_heap::number(INTTY_U32,query);
+    let args = [keys.t,keys.d,q.t,q.d];
+    let none: [u64; 0] = [];
+    let frame = int_run::prepare(&mut x,&p,fid as u64,&args,&none,&mut problem);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop == int_state::INTERNAL { put(&mut problem,b"internal interpreter error: "); }
+    else if x.stop == int_state::IO { put(&mut problem,b"console I/O: "); }
+    else { return true; }
+    put(&mut problem,&x.stop_text);
+    false
+}
+
+// The function returned, and nothing about the run is left open.
+fn is_clean(x: &Exec) -> bool {
+    int_run::passed(&x) && x.unknown == 0 && x.undecided.len() == 0 && x.dropped == 0
+}
+
+// The index that a run returned, or the number of keys for None.
+fn index(x: &Exec, keys: usize) -> usize {
+    let v = x.returned;
+    if !is_clean(&x) { return UNUSABLE; }
+    if int_heap::kind(v) == int_heap::NONE { return keys; }
+    if int_heap::kind(v) != int_heap::SOME || int_heap::len(&x.h,v.d) != 1 { return UNUSABLE; }
+    let k = int_heap::at(&x.h,v.d,0);
+    if int_heap::kind(k) != int_heap::INT || int_heap::int_type(k) != INTTY_USIZE || k.d >= keys as u64 { return UNUSABLE; }
+    k.d as usize
+}
+
+// Whether an index is an answer that the search may give.
+fn is_answer(data: &[u64], query: u64, found: usize) -> bool {
+    if found < data.len() { return data[found] == query; }
+    if found == UNUSABLE { return false; }
+    for i in 0usize..data.len() { if data[i] == query { return false; } }
+    true
+}
+
+fn indices(x: &mut Exec, p: &Image, fid: usize, keys: V, count: usize, queries: &[u64], out: &mut Vec<usize>, steps: &mut u64, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    for i in 0usize..queries.len() {
+        if !run(&mut x,&p,fid,keys,queries[i],&mut problem) { return false; }
+        cert_text::cell(&mut out,index(&x,count));
+        steps += x.steps;
+    }
+    true
+}
+
+fn differs(query: u64, count: usize, problem: &mut Vec<u8>) uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let mut entries: Vec<u8> = vec_new();
+    cert_text::number(&mut key,query);
+    cert_text::number(&mut entries,count as u64);
+    let words = fill(b"lookup comparison failed for key {} on the first {} entries",&key,&entries,b"");
+    put(&mut problem,&words);
+}
+
+pub fn compare(p: &Image, f: &Fit, teacher: usize, target: usize, problem: &mut Vec<u8>) -> Option<Comparison> uses alloc,io {
+    if problem.len() != 0 || !int_admit::admitted(&p,&mut problem) || !llook_signature::eligible(&p,target,&mut problem)
+        || !llook_signature::eligible(&p,teacher,&mut problem) { return None; }
+    let queries = llook_fit::probes(&f);
+    let n = f.data.len();
+    let mut x = int_state::exec(&p);
+    let keys = slice(&mut x,&f.data);
+    let mut before: Vec<usize> = vec_new();
+    let mut after: Vec<usize> = vec_new();
+    let mut teacher_steps = 0u64;
+    let mut candidate_steps = 0u64;
+    if !indices(&mut x,&p,teacher,keys,n,&queries,&mut before,&mut teacher_steps,&mut problem)
+        || !indices(&mut x,&p,target,keys,n,&queries,&mut after,&mut candidate_steps,&mut problem) { return None; }
+    for i in 0usize..queries.len() {
+        if before[i] != after[i] || !is_answer(&f.data,queries[i],before[i]) { differs(queries[i],n,&mut problem); return None; }
+    }
+    Some(Comparison { queries: queries.len(), teacher_steps: teacher_steps, candidate_steps: candidate_steps })
+}
+
+fn results(x: &mut Exec, p: &Image, fid: usize, keys: V, queries: &[u64], out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    for i in 0usize..queries.len() {
+        if !run(&mut x,&p,fid,keys,queries[i],&mut problem) { return false; }
+        if !is_clean(&x) {
+            core_types::put_name(&p,image::get(&p,llook_signature::func(&p,fid),core_ids::FUNC_NAME),&mut problem);
+            put(&mut problem,b" failed on native benchmark input");
+            return false;
+        }
+        let v = x.returned;
+        int_heap::retain(&mut x.h,v);
+        lbench_cases::push_value(&mut out,v);
+    }
+    true
+}
+
+pub fn cases(x: &mut Exec, p: &Image, f: &Fit, teacher: usize, target: usize, c: &mut Cases, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let queries = llook_fit::measured(&f);
+    let keys = slice(&mut x,&f.data);
+    for i in 0usize..queries.len() {
+        int_heap::retain(&mut x.h,keys);
+        lbench_cases::push_value(&mut c.args,keys);
+        lbench_cases::push_value(&mut c.args,int_heap::number(INTTY_U32,queries[i]));
+    }
+    let checked = x.check;
+    x.check = false;
+    let good = results(&mut x,&p,teacher,keys,&queries,&mut c.teacher,&mut problem)
+        && results(&mut x,&p,target,keys,&queries,&mut c.candidate,&mut problem);
+    x.check = checked;
+    int_heap::release(&mut x.h,keys);
+    good
+}

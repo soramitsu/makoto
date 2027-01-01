@@ -1,0 +1,263 @@
+use ml_exp::exp;
+use ml_extended::{complement, exactly, ln_extended, negated, polynomial, rounded, times, value};
+use ml_real::{INFINITY, NAN, copy_sign, frexp, pair_ldexp};
+use ml_special_tables::{
+    ERFCX_A,
+    ERFCX_B,
+    ERFCX_C,
+    ERFCX_D,
+    ERFCX_E,
+    ERFCX_LARGE,
+    ERF_SMALL,
+    LN_2,
+    QUANTILE_A,
+    QUANTILE_B,
+    QUANTILE_C,
+    QUANTILE_MIDDLE,
+    ROOT_HALF,
+    ROOT_PI_INVERSE,
+    ROOT_TAU_INVERSE,
+};
+use ml_sum::{fast_two_sum, horner, pair_add, pair_div, pair_mul, two_square, two_sum};
+
+/// Below it `erf x` is `2 x / sqrt(pi)` to the last bit.
+const TINY: f64 = 1e-10;
+
+/// Where `e^(-t^2)` becomes 0 for certain.
+const FAR: f64 = 1e100;
+
+/// `2.5066..`, the square root of `2 pi`.
+const ROOT_TAU: f64 = 2.5066282746310007;
+
+pub fn erf_near(t: Pair) -> Pair {
+    let c = ERF_SMALL;
+    pair_mul(t, polynomial(&c, pair_mul(t, t)))
+}
+
+/// `t - c`, which is exact when `t.hi` is near `c`.
+fn less(t: Pair, c: f64) -> Pair {
+    two_sum(t.hi - c, t.lo)
+}
+
+pub fn scaled_erfc(t: Pair) -> Pair {
+    let x = t.hi;
+    if x < 1.25 {
+        let c = ERFCX_A;
+        return polynomial(&c, less(t, 1.0));
+    }
+    if x < 2.0 {
+        let c = ERFCX_B;
+        return polynomial(&c, less(t, 1.625));
+    }
+    if x < 3.25 {
+        let c = ERFCX_C;
+        return polynomial(&c, less(t, 2.625));
+    }
+    if x < 5.5 {
+        let c = ERFCX_D;
+        return polynomial(&c, less(t, 4.25));
+    }
+    if x < 9.0 {
+        let c = ERFCX_E;
+        return polynomial(&c, less(t, 7.0));
+    }
+    if x > FAR {
+        return exactly(ROOT_PI_INVERSE[0] / x);
+    }
+    let c = ERFCX_LARGE;
+    let q = pair_div(exactly(1.0), t);
+    pair_mul(q, polynomial(&c, pair_mul(q, q)))
+}
+
+/// `x` times a constant, rounded once also when the result is subnormal.
+fn product(x: f64, c: Pair) -> f64 {
+    if x == 0.0 {
+        return x;
+    }
+    let s = frexp(x);
+    pair_ldexp(pair_mul(exactly(s.fraction), c), s.exponent)
+}
+
+/// `erfc x` for finite `x >= 0.75`.
+fn far(x: f64) -> Tail {
+    let log = if x > FAR { exactly(-INFINITY) } else { negated(two_square(x)) };
+    Tail { log: log, factor: scaled_erfc(exactly(x)) }
+}
+
+pub fn erf(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a < TINY {
+        return product(x, times(Pair { hi: ROOT_PI_INVERSE[0], lo: ROOT_PI_INVERSE[1] }, 2.0));
+    }
+    if a < 0.75 {
+        let p = erf_near(exactly(x));
+        return p.hi + p.lo;
+    }
+    if a > 6.0 {
+        return copy_sign(1.0, x);
+    }
+    if x != x {
+        return x;
+    }
+    copy_sign(rounded(complement(far(a))), x)
+}
+
+/// `erfc x` for finite `x < 0.75`.
+fn near(x: f64) -> Pair {
+    if x > -0.75 {
+        return pair_add(exactly(1.0), negated(erf_near(exactly(x))));
+    }
+    pair_add(exactly(2.0), negated(value(far(-x))))
+}
+
+pub fn erfc(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x >= 0.75 {
+        return if x == INFINITY { 0.0 } else { rounded(far(x)) };
+    }
+    if x < -6.0 {
+        return 2.0;
+    }
+    let p = near(x);
+    p.hi + p.lo
+}
+
+pub fn erfcx(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x >= 0.75 {
+        let p = scaled_erfc(exactly(x));
+        return p.hi + p.lo;
+    }
+    if x < -30.0 {
+        return INFINITY;
+    }
+    rounded(Tail { log: two_square(x), factor: near(x) })
+}
+
+pub fn normal_tail(z: Pair, upper: bool) -> Tail {
+    let a = if z.hi < 0.0 { negated(z) } else { z };
+    let small: bool = (z.hi < 0.0) != upper;
+    let t = pair_mul(a, Pair { hi: ROOT_HALF[0], lo: ROOT_HALF[1] });
+    if t.hi < 0.75 {
+        let half = times(erf_near(t), 0.5);
+        return Tail {
+            log: exactly(0.0),
+            factor: pair_add(exactly(0.5), if small { negated(half) } else { half }),
+        };
+    }
+    let s = if a.hi > FAR {
+        Tail { log: exactly(-INFINITY), factor: exactly(0.5) }
+    } else {
+        Tail { log: times(pair_mul(a, a), -0.5), factor: times(scaled_erfc(t), 0.5) }
+    };
+    if small { s } else { complement(s) }
+}
+
+pub fn normal_quantile_middle(q: Pair) -> Pair {
+    let c = QUANTILE_MIDDLE;
+    let x = q.hi * horner(&c, q.hi * q.hi);
+    let t = pair_mul(exactly(x), Pair { hi: ROOT_HALF[0], lo: ROOT_HALF[1] });
+    // The probability between `x` and the wanted number.
+    let miss = if t.hi < 0.75 {
+        pair_add(q, times(erf_near(t), -0.5))
+    } else {
+        pair_add(pair_add(exactly(-0.5), q), value(normal_tail(exactly(x), true)))
+    };
+    let d = miss.hi * ROOT_TAU * exp(0.5 * x * x);
+    fast_two_sum(x, d + 0.5 * x * d * d)
+}
+
+pub fn normal_quantile_far(l: Pair) -> Pair {
+    let r = f64_sqrt(-2.0 * l.hi);
+    let x = far_start(r);
+    let t = pair_mul(exactly(x), Pair { hi: ROOT_HALF[0], lo: ROOT_HALF[1] });
+    let f = times(scaled_erfc(t), 0.5);
+    // The logarithm of the quotient of the two probabilities.
+    let log = pair_add(times(two_square(x), -0.5), ln_extended(f));
+    let miss = pair_add(log, negated(l));
+    let m = f.hi * ROOT_TAU;
+    let d = m * miss.hi;
+    fast_two_sum(x, d - 0.5 * d * d * (1.0 / m - x))
+}
+
+pub fn normal_start(l: f64) -> f64 {
+    let p = if l > -3.0 { exp(l) } else { 0.0 };
+    if p > 0.08 {
+        let c = QUANTILE_MIDDLE;
+        let q = 0.5 - p;
+        return q * horner(&c, q * q);
+    }
+    far_start(f64_sqrt(-2.0 * l))
+}
+
+fn far_start(r: f64) -> f64 {
+    if r < 4.5 {
+        let c = QUANTILE_A;
+        return horner(&c, r - 3.25);
+    }
+    if r < 11.0 {
+        let c = QUANTILE_B;
+        return horner(&c, r - 7.0);
+    }
+    let c = QUANTILE_C;
+    horner(&c, r - 22.0)
+}
+
+/// A normal quantile divided by `sqrt(2)`.
+fn inverse(z: Pair) -> f64 {
+    let t = pair_mul(z, Pair { hi: ROOT_HALF[0], lo: ROOT_HALF[1] });
+    t.hi + t.lo
+}
+
+pub fn erf_inv(y: f64) -> f64 {
+    let a = f64_abs(y);
+    if a < TINY {
+        // sqrt(pi) / 2 = (2 / sqrt(pi)) pi / 4.
+        return product(
+            y,
+            pair_div(exactly(0.5), Pair { hi: ROOT_PI_INVERSE[0], lo: ROOT_PI_INVERSE[1] }),
+        );
+    }
+    if a <= 0.85 {
+        return copy_sign(inverse(normal_quantile_middle(exactly(0.5 * a))), y);
+    }
+    if a < 1.0 {
+        let l = pair_add(ln_extended(exactly(1.0 - a)), ln_two(-1.0));
+        return copy_sign(inverse(normal_quantile_far(l)), y);
+    }
+    if a == 1.0 { copy_sign(INFINITY, y) } else { NAN }
+}
+
+/// `n ln 2` for a small integer `n`.
+fn ln_two(n: f64) -> Pair {
+    let s = fast_two_sum(n * LN_2[0], n * LN_2[1]);
+    fast_two_sum(s.hi, s.lo + n * LN_2[2])
+}
+
+pub fn erfc_inv(y: f64) -> f64 {
+    if y == 0.0 {
+        return INFINITY;
+    }
+    if y == 2.0 {
+        return -INFINITY;
+    }
+    if !(y > 0.0 && y < 2.0) {
+        return NAN;
+    }
+    if y < 0.15 {
+        return inverse(normal_quantile_far(pair_add(ln_extended(exactly(y)), ln_two(-1.0))));
+    }
+    if y > 1.85 {
+        // `2 - y` is exact.
+        return -inverse(normal_quantile_far(pair_add(ln_extended(exactly(2.0 - y)), ln_two(-1.0))));
+    }
+    let q = times(two_sum(1.0, -y), 0.5);
+    if q.hi < 0.0 {
+        return -inverse(normal_quantile_middle(negated(q)));
+    }
+    inverse(normal_quantile_middle(q))
+}

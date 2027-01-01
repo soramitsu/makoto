@@ -21,7 +21,7 @@ reject() {
         echo 'Accepted a changed direct graph or receipt' >&2
         exit 1
     fi
-    [[ ! -s $work/out && ! -e $work/refused/SignedBranch.lean ]]
+    [[ ! -s $work/out && ! -e $work/refused/SignedBranch.lean ]] || exit 1
     grep -q 'Direct graph, syntax, receipt or source row correspondence failed' "$work/error"
 }
 mkdir "$work/accepted" "$work/refused"
@@ -72,7 +72,7 @@ must_fail() {
         echo 'Accepted an altered closure input' >&2
         exit 1
     fi
-    [[ ! -s $work/out ]]
+    [[ ! -s $work/out ]] || exit 1
     grep -q 'Direct graph, syntax, receipt or source row correspondence failed' "$work/error"
 }
 for pattern in 's/"columns":\[0,1\]/"columns":[1,0]/' \
@@ -122,7 +122,7 @@ done
 cp -R "$t/after.evidence" "$work/appended"
 for file in "$work"/appended/*; do printf ' ' >> "$file"; done
 must_fail transfer_pair "$t/after.json" "$work/appended" "$t/after.jsonl" "$work/no-transfer"
-[[ ! -e $work/no-transfer/SignedBase.lean ]]
+[[ ! -e $work/no-transfer/SignedBase.lean ]] || exit 1
 echo 'Matched both base prefixes and rejected eleven changed transfers.'
 
 # Cover the denied claim, signed premises, an implicit length row, a
@@ -146,5 +146,5 @@ for pattern in '1s/"columns":\[0\]/"columns":[1]/' \
 done
 sed '2s/false\]\]}/true]]}/' "$r/records.jsonl" > "$work/edit"
 must_fail rows sum "$r/syntax.json" "$work/edit" "$work/unsupported"
-[[ ! -e $work/unsupported/inventory.json ]]
+[[ ! -e $work/unsupported/inventory.json ]] || exit 1
 echo 'Matched paired and weighted source proofs and refused eight unsupported edits.'

@@ -1,0 +1,292 @@
+use cmd_kind::{put_value, range};
+use cmd_fields::put_expression;
+use cmd_set::same;
+use learn_exact_integer::bits;
+use learn_failure::{cloned, made, plain, put};
+
+/// Observed rows tried as contract examples.
+const SAMPLES: usize = 8;
+
+fn predicted_at(models: &[Candidate], kinds: &[Kind], x: &[BigInt]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut y: Vec<BigInt> = vec_new();
+    for k in 0..models.len() {
+        if k < kinds.len() {
+            let whole = range(kinds[k]);
+            put(&mut y, whole.clamp(models[k].model.predict(&x)))?;
+        }
+    }
+    Ok(y)
+}
+
+pub fn predictions(models: &[Candidate], kinds: &[Kind], rows: &[Vec<BigInt>]) -> Result<
+    Vec<Vec<BigInt>>,
+    Failure,
+> {
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..rows.len()
+        invariant out.len() == i
+    {
+        let y = predicted_at(&models, &kinds, &rows[i])?;
+        put(&mut out, y)?;
+    }
+    Ok(out)
+}
+
+/// How well a row illustrates the contract. The least comes first.
+#[derive(Copy)]
+struct Rank {
+    missed: bool,
+    bits: u64,
+}
+
+fn weight(x: &[BigInt]) -> u64 {
+    let mut n: u64 = 0;
+    for j in 0..x.len() {
+        n = n +% bits(x[j]);
+    }
+    n
+}
+
+/// Whether row `a` comes before row `b` in the order of their coordinates.
+fn earlier(a: &[BigInt], b: &[BigInt]) -> bool {
+    for j in 0..a.len() {
+        if j >= b.len() {
+            return false;
+        }
+        if a[j] != b[j] {
+            return a[j] < b[j];
+        }
+    }
+    a.len() < b.len()
+}
+
+fn ranks(d: &Data, predicted: &[Vec<BigInt>]) -> Result<Vec<Rank>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Rank> = vec_new();
+    for i in 0..d.rows.len() {
+        if i < predicted.len() && i < d.labels.len() {
+            let r = Rank {
+                missed: !same(&d.labels[i], &predicted[i]),
+                bits: weight(&d.rows[i]) +% weight(&predicted[i]),
+            };
+            put(&mut out, r)?;
+        }
+    }
+    Ok(out)
+}
+
+fn before(d: &Data, ranks: &[Rank], i: usize, k: usize) -> bool {
+    if i >= ranks.len() || k >= ranks.len() || i >= d.rows.len() || k >= d.rows.len() {
+        return false;
+    }
+    let a = ranks[i];
+    let b = ranks[k];
+    if a.missed != b.missed {
+        return b.missed;
+    }
+    if a.bits != b.bits {
+        return a.bits < b.bits;
+    }
+    earlier(&d.rows[i], &d.rows[k])
+}
+
+fn mark(v: &mut [bool], i: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = true;
+    }
+}
+
+/// The best row that is not taken.
+fn next(d: &Data, ranks: &[Rank], taken: &[bool]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for i in 0..ranks.len() {
+        if i < taken.len() && !taken[i] {
+            let better = match best {
+                Some(k) => before(&d, &ranks, i, k),
+                None => true,
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+    }
+    best
+}
+
+fn fits(kinds: &[Kind], n: BigInt) -> bool {
+    for j in 0..kinds.len() {
+        let whole = range(kinds[j]);
+        if !whole.contains(n) {
+            return false;
+        }
+    }
+    true
+}
+
+fn known(samples: &[Sample], x: &[BigInt]) -> bool {
+    for i in 0..samples.len() {
+        if same(&samples[i].x, &x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Add the row whose coordinates are all `n`.
+fn derived(models: &[Candidate], l: &Layout, n: BigInt, out: &mut Vec<Sample>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    ensures out.len() <= old(out).len() + 1
+{
+    if !fits(&l.inputs.kinds, n) {
+        return Ok(());
+    }
+    let x = made(l.inputs.kinds.len(), n)?;
+    if known(&out, &x) {
+        return Ok(());
+    }
+    let y = predicted_at(&models, &l.outputs.kinds, &x)?;
+    put(&mut out, Sample { x: x, y: y, observed: false })
+}
+
+/// The best observed rows with the outputs of the models.
+fn best(d: &Data, predicted: &[Vec<BigInt>]) -> Result<Vec<Sample>, Failure>
+    uses alloc
+{
+    let order = ranks(&d, &predicted)?;
+    let mut taken = made(order.len(), false)?;
+    let mut out: Vec<Sample> = vec_new();
+    for round in 0..SAMPLES {
+        match next(&d, &order, &taken) {
+            Some(i) => if i < d.rows.len() && i < predicted.len() {
+                mark(&mut taken, i);
+                let x = cloned::<BigInt>(&d.rows[i])?;
+                let y = cloned::<BigInt>(&predicted[i])?;
+                put(&mut out, Sample { x: x, y: y, observed: true })?;
+            },
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Add the rows of zeros, ones and minus ones.
+fn extend(models: &[Candidate], l: &Layout, out: &mut Vec<Sample>) -> Result<(), Failure>
+    uses alloc
+    ensures out.len() <= old(out).len() + 3
+{
+    derived(&models, &l, 0, &mut out)?;
+    derived(&models, &l, 1, &mut out)?;
+    derived(&models, &l, -1, &mut out)
+}
+
+pub fn candidates(
+    models: &[Candidate],
+    l: &Layout,
+    d: &Data,
+    predicted: &[Vec<BigInt>],
+    derive: bool,
+) -> Result<Vec<Sample>, Failure> {
+    if predicted.len() == 0 && !derive {
+        return Ok(vec_new());
+    }
+    let mut out = best(&d, &predicted)?;
+    if derive {
+        extend(&models, &l, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// The text of each scalar.
+fn scalars(kinds: &[Kind], x: &[BigInt], why: &mut Buffer) -> Vec<Vec<u8>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for j in 0..kinds.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let mut b = Buffer::new();
+        if j < x.len() {
+            put_value(kinds[j], x[j], &mut b);
+        }
+        let done = b.finish();
+        let kept = match done {
+            Ok(s) => put(&mut out, s),
+            Err(e) => Err(plain(e)),
+        };
+        match kept {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+            }
+        }
+    }
+    out
+}
+
+/// The shortest output changed by one.
+fn beside(kinds: &[Kind], y: &[BigInt], why: &mut Buffer) -> Vec<BigInt>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut least: usize = 0;
+    for j in 0..y.len()
+        invariant y.len() > 0 ==> least < y.len()
+    {
+        if bits(y[j]) < bits(y[least]) {
+            least = j;
+        }
+    }
+    let mut out: Vec<BigInt> = vec_new();
+    for j in 0..y.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let mut n = y[j];
+        if j == least {
+            let whole = if j < kinds.len() { range(kinds[j]) } else { range(Kind::BigInt) };
+            n = if whole.contains(n + 1) { n + 1 } else { n - 1 };
+        }
+        let kept = put(&mut out, n);
+        match kept {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+            }
+        }
+    }
+    out
+}
+
+pub fn put_example(name: &[u8], l: &Layout, s: &Sample, admits: bool, b: &mut Buffer) {
+    b.text("\nexample ");
+    b.text(&name);
+    b.byte(40);
+    let given = scalars(&l.inputs.kinds, &s.x, &mut b);
+    for i in 0..l.inputs.ends.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if i > 0 {
+            b.text(", ");
+        }
+        put_expression(&l.inputs, i, &given, &mut b);
+    }
+    if admits {
+        b.text(") admits ");
+        let shown = scalars(&l.outputs.kinds, &s.y, &mut b);
+        put_expression(&l.outputs, 0, &shown, &mut b);
+    } else {
+        b.text(") forbids ");
+        let other = beside(&l.outputs.kinds, &s.y, &mut b);
+        let shown = scalars(&l.outputs.kinds, &other, &mut b);
+        put_expression(&l.outputs, 0, &shown, &mut b);
+    }
+    b.byte(59);
+}

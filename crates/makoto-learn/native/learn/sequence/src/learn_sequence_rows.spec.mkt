@@ -1,0 +1,331 @@
+use learn_failure::Failure;
+use learn_sequence_decoder::{Decoder, Head, Inputs};
+
+// Rows on demand. The state is the decoder's inputs, the current row and an optional second row
+// for stationary period-two recurrences. Each next step reads the complete previous row, even
+// for simultaneous updates such as swaps. A record cannot hold a reference, so every step takes
+// the decoder again. It must be the one that the rows started with.
+
+/// One row, stored inline. Only its first `width` bytes belong to it, and the others are zero.
+#[derive(Copy)]
+pub struct Row {
+    pub bytes: [u8; 8],
+    pub width: usize,
+}
+
+impl Row {
+    /// Whether both have the same bytes.
+    pub fn same(&self, other: Row) -> bool
+        ensures self.width != other.width ==> !result;
+
+    /// Append the bytes.
+    pub fn append(&self, out: &mut Vec<u8>) -> Result<(), Failure>
+        uses alloc
+        ensures is_ok(result) && self.width <= 8 ==> out.len() == old(out).len() + self.width;
+}
+
+example Row::same(
+    Row { bytes: [1, 2, 0, 0, 0, 0, 0, 0], width: 2 },
+    Row { bytes: [1, 2, 0, 0, 0, 0, 0, 0], width: 2 },
+) == true;
+example Row::same(
+    Row { bytes: [1, 2, 0, 0, 0, 0, 0, 0], width: 2 },
+    Row { bytes: [1, 2, 0, 0, 0, 0, 0, 0], width: 3 },
+) != true;
+example Row::append(Row { bytes: [1, 2, 0, 0, 0, 0, 0, 0], width: 2 }, [9] => [9, 1, 2]) == Ok(());
+example Row::append(Row { bytes: [1, 2, 0, 0, 0, 0, 0, 0], width: 2 }, [9] => [9]) != Ok(());
+
+/// The state of incremental decoding after the encoder has finished. It has a fixed size.
+/// `remaining` counts the rows still to come and can reach `usize::MAX` regardless of row width.
+#[derive(Copy)]
+pub struct Rows {
+    pub inputs: Inputs,
+    pub context_width: usize,
+    /// The next row.
+    pub row: Row,
+    /// Whether the next two rows alternate for ever.
+    pub alternates: bool,
+    /// The row after the next one, if they do. Otherwise it means nothing.
+    pub other: Row,
+    pub remaining: usize,
+}
+
+/// The rows of the examples.
+pub const NONE: Row = Row { bytes: [0; 8], width: 0 };
+pub const FIVE: Row = Row { bytes: [5, 0, 0, 0, 0, 0, 0, 0], width: 1 };
+pub const START: Inputs = [0; 13];
+
+/// The first `n` rows of a decoder. Assumes `decoder.valid_readouts(context.len())`. For others
+/// the bytes mean nothing.
+pub fn rows(decoder: &Decoder, context: &[u8], n: usize) -> Rows
+    ensures result.remaining == n;
+
+example rows(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    0,
+) == Rows {
+    inputs: START,
+    context_width: 0,
+    row: NONE,
+    alternates: false,
+    other: NONE,
+    remaining: 0,
+};
+example rows(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    0,
+) != Rows {
+    inputs: START,
+    context_width: 0,
+    row: NONE,
+    alternates: false,
+    other: NONE,
+    remaining: 1,
+};
+
+impl Rows {
+    /// The next row, without taking it.
+    pub fn current(&self) -> Option<Row>
+        ensures self.remaining == 0 ==> result == None
+        ensures self.remaining > 0 ==> result == Some(self.row);
+
+    /// Take the next row.
+    pub fn next(&mut self, decoder: &Decoder) -> Option<Row>
+        ensures old(self).remaining == 0 ==> result == None
+        ensures old(self).remaining == 0 ==> self.remaining == 0
+        ensures old(self).remaining > 0 ==> result == Some(old(self).row)
+        ensures old(self).remaining > 0 ==> self.remaining == old(self).remaining - 1;
+
+    /// Skip `n` rows and take the one after them. `None` when fewer remain, and none remain then.
+    pub fn nth(&mut self, decoder: &Decoder, n: usize) -> Option<Row>
+        ensures n >= old(self).remaining ==> result == None
+        ensures n >= old(self).remaining ==> self.remaining == 0;
+
+    /// Take the last row.
+    pub fn last(&mut self, decoder: &Decoder) -> Option<Row>
+        ensures old(self).remaining == 0 ==> result == None;
+
+    /// Collect the remaining flat bytes, checking the byte count and reserving the entire
+    /// destination before decoding. `None` if the result cannot be represented or reserved.
+    pub fn try_collect_flat(&mut self, decoder: &Decoder) -> Option<Vec<u8>>
+        uses alloc
+        ensures old(self).remaining == 0
+            ==> match result {
+                Some(v) => v.len() == 0,
+                None => true,
+            };
+
+    /// The remaining rows, each in a vector of its own. `None` if the list cannot be reserved.
+    pub fn collect_rows(&mut self, decoder: &Decoder) -> Option<Vec<Vec<u8>>>
+        uses alloc
+        ensures old(self).remaining == 0
+            ==> match result {
+                Some(v) => v.len() == 0,
+                None => true,
+            };
+}
+
+example Rows::current(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 2,
+    },
+) == Some(FIVE);
+example Rows::current(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 2,
+    },
+) != None;
+example Rows::next(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 1,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) == Some(FIVE);
+example Rows::next(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 1,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != None;
+example Rows::nth(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 2,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    2,
+) == None;
+example Rows::nth(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 2,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    2,
+) != Some(FIVE);
+example Rows::last(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) == None;
+example Rows::last(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != Some(FIVE);
+example Rows::try_collect_flat(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) == Some([]);
+example Rows::try_collect_flat(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != Some([5]);
+example Rows::collect_rows(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) == Some([]);
+example Rows::collect_rows(
+    Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    } => Rows {
+        inputs: START,
+        context_width: 0,
+        row: FIVE,
+        alternates: false,
+        other: NONE,
+        remaining: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != Some([[5]]);

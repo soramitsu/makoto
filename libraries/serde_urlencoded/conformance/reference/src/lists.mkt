@@ -1,0 +1,85 @@
+// Growing texts, and lists that are one text with a separator between the
+// items.
+
+#[derive(Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+pub fn add_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, byte);
+}
+
+pub fn add_number(out: &mut Vec<u8>, value: u64) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at = 20usize;
+    let mut rest = value;
+    while rest > 0 || at == 20
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    add(&mut out, &digits[at..20]);
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// The bytes in hex, or a dash for none.
+pub fn add_hex(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    if data.len() == 0 { add(&mut out, b"-"); }
+    for i in 0usize..data.len() {
+        add_byte(&mut out, hex_digit(data[i] / 16));
+        add_byte(&mut out, hex_digit(data[i] % 16));
+    }
+}
+
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+/// The number of items. An empty text has none.
+pub fn count(list: &[u8], separator: u8) -> usize {
+    if list.len() == 0 { return 0; }
+    let mut n = 1usize;
+    for i in 0usize..list.len() { if list[i] == separator { n += 1; } }
+    n
+}
+
+pub fn item(list: &[u8], separator: u8, index: usize) -> Span {
+    let mut start = 0usize;
+    let mut left = index;
+    for i in 0usize..list.len() {
+        if list[i] == separator {
+            if left == 0 { return Span { start: start, end: i }; }
+            left -= 1;
+            start = i + 1;
+        }
+    }
+    assert left == 0;
+    Span { start: start, end: list.len() }
+}
+
+/// Where the text is in the list, or the number of items.
+pub fn find(list: &[u8], separator: u8, text: &[u8]) -> usize {
+    let n = count(&list, separator);
+    for i in 0usize..n {
+        let at = item(&list, separator, i);
+        if same(&list[at.start..at.end], &text) { return i; }
+    }
+    n
+}

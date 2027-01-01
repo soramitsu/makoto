@@ -1,0 +1,466 @@
+use cmd_kind::{named, put_kind, put_scalar};
+use cmd_types::{Group, Parts, definition, head, parts, says};
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use learn_failure::{closed, cloned, plain, put, refuse};
+use ml_text::{Span, equal, find};
+
+/// Types inside each other, the outermost included.
+const LEVELS: usize = 33;
+
+/// The scalars found so far. `text` is the source text after the last one.
+struct Flat {
+    side: Side,
+    text: Buffer,
+}
+
+/// What does not change on the way through a type.
+#[derive(Copy)]
+struct Place {
+    /// The definitions of the types.
+    types: usize,
+    /// The most scalars.
+    most: usize,
+    /// The module of the function, whose types have no prefix.
+    module: Span,
+}
+
+fn empty() -> Side {
+    Side {
+        kinds: vec_new(),
+        paths: vec_new(),
+        before: vec_new(),
+        after: vec_new(),
+        ends: vec_new(),
+    }
+}
+
+pub fn kind_at(v: &Value, k: usize) -> Option<Kind> {
+    if k >= v.nodes.len() {
+        return None;
+    }
+    if says(&v, k, "bigint") {
+        return Some(Kind::BigInt);
+    }
+    if says(&v, k, "biguint") {
+        return Some(Kind::BigUint);
+    }
+    match contents(&v, k) {
+        Some(x) => named(&v.bytes[x.start..x.end]),
+        None => None,
+    }
+}
+
+/// Append the contents of a node.
+fn put_contents(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    match contents(&v, k) {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+}
+
+/// The length of the module in `module::name`.
+fn prefix(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    find(&s, 58, 0)
+}
+
+/// Append the name of a type, without its module if that is `module` or if `short` is set.
+fn put_type_name(v: &Value, d: usize, module: Span, short: bool, b: &mut Buffer)
+    uses alloc
+{
+    let name = match field(&v, d, "name") {
+        Some(k) => contents(&v, k),
+        None => None,
+    };
+    match name {
+        Some(x) => if module.start <= module.end && module.end <= v.bytes.len() {
+            put_member(&v.bytes[x.start..x.end], &v.bytes[module.start..module.end], short, &mut b);
+        },
+        None => {}
+    }
+}
+
+fn put_member(name: &[u8], module: &[u8], short: bool, b: &mut Buffer)
+    uses alloc
+{
+    let split = prefix(&name);
+    if name.len() - split >= 2 && (short || equal(&module, &name[0..split])) {
+        b.text(&name[split + 2..name.len()]);
+    } else {
+        b.text(&name);
+    }
+}
+
+/// Append a type as the compiler prints it.
+fn put_type(v: &Value, types: usize, k: usize, fuel: usize, b: &mut Buffer)
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || k == usize::MAX {
+        return;
+    }
+    match kind_at(&v, k) {
+        Some(kind) => {
+            put_kind(kind, &mut b);
+            return;
+        }
+        None => {}
+    }
+    if tag(&v, k) != 7 {
+        // The only other type without parts.
+        b.text("()");
+        return;
+    }
+    let kind: usize = k + 1;
+    if says(&v, kind, "other") {
+        put_contents(&v, after(&v, kind), &mut b);
+        return;
+    }
+    if says(&v, kind, "struct") || says(&v, kind, "enum") || says(&v, kind, "refined") {
+        match definition(&v, types, kind) {
+            Some(d) => put_type_name(&v, d, Span { start: 0, end: 0 }, true, &mut b),
+            None => {}
+        }
+        return;
+    }
+    let inner = after(&v, kind);
+    let list = says(&v, kind, "array") || says(&v, kind, "slice");
+    if says(&v, kind, "option") {
+        b.text("Option<");
+    } else if says(&v, kind, "box") {
+        b.text("Box<");
+    } else if says(&v, kind, "vec") {
+        b.text("Vec<");
+    } else if says(&v, kind, "shared") {
+        b.text("Shared<");
+    } else {
+        b.byte(91);
+    }
+    put_type(&v, types, inner, fuel - 1, &mut b);
+    if says(&v, kind, "array") {
+        b.text("; ");
+        match unsigned(&v, after(&v, inner)) {
+            Some(n) => b.uint(n),
+            None => {}
+        }
+    }
+    b.byte(if list { 93 } else { 62 });
+}
+
+fn built(kind: Error, b: Buffer) -> Failure
+    ensures result.kind == kind
+{
+    learn_failure::described(kind, b)
+}
+
+fn unsupported(v: &Value, types: usize, k: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("unsupported type ");
+    put_type(&v, types, k, LEVELS, &mut b);
+    b.text(", expected bool, an integer, a nonempty fixed array or a Copy struct");
+    built(Error::Domain, b)
+}
+
+/// The parts of the type at node `k`, or why it has none.
+fn group(v: &Value, types: usize, k: usize) -> Result<Group, Failure>
+    uses alloc
+{
+    match parts(&v, types, k) {
+        Parts::Group(g) => {
+            return Ok(g);
+        }
+        Parts::Struct(d) => {
+            let mut b = Buffer::new();
+            b.text("expected a nonempty Copy struct, got ");
+            put_type_name(&v, d, Span { start: 0, end: 0 }, false, &mut b);
+            let e = built(Error::Domain, b);
+            return Err(e);
+        }
+        Parts::Other => {}
+    }
+    let e = unsupported(&v, types, k);
+    Err(e)
+}
+
+/// Append how an expression for the group starts.
+fn put_start(v: &Value, g: Group, module: Span, b: &mut Buffer)
+    uses alloc
+{
+    if g.definition == 0 {
+        b.byte(91);
+    } else {
+        put_type_name(&v, g.definition, module, false, &mut b);
+        b.text(" { ");
+    }
+}
+
+/// The path of part `i`, whose node is `entry`.
+fn part(v: &Value, g: Group, path: &[u8], i: u64, entry: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&path);
+    if g.definition == 0 {
+        b.byte(91);
+        b.uint(i);
+        b.byte(93);
+    } else {
+        b.byte(46);
+        put_contents(&v, head(entry), &mut b);
+    }
+    closed(b)
+}
+
+/// Refuse a type that has too many parts or levels.
+fn room(found: usize, most: usize, fuel: usize) -> Result<(), Failure>
+    uses alloc
+    ensures fuel == 0 ==> is_err(result)
+{
+    if found >= most {
+        let mut b = Buffer::new();
+        b.text("expected at most ");
+        b.uint(most as u64);
+        b.text(" scalar coordinates");
+        let e = built(Error::Limit, b);
+        return Err(e);
+    }
+    if fuel == 0 {
+        let e = refuse(Error::Limit, "expected at most 32 levels of nesting");
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Take the text before a scalar.
+fn cut(out: &mut Flat) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let text = mem_replace(&mut out.text, Buffer::new());
+    closed(text)
+}
+
+fn leaf(out: &mut Flat, path: &[u8], kind: Kind) -> Result<(), Failure>
+    uses alloc
+{
+    let own = cloned::<u8>(&path)?;
+    put(&mut out.side.paths, own)?;
+    put(&mut out.side.kinds, kind)?;
+    let piece = cut(&mut out)?;
+    put(&mut out.side.before, piece)
+}
+
+/// Finish a value.
+fn close(out: &mut Flat) -> Result<(), Failure>
+    uses alloc
+{
+    let piece = cut(&mut out)?;
+    put(&mut out.side.after, piece)?;
+    let end = out.side.kinds.len();
+    put(&mut out.side.ends, end)
+}
+
+/// Add the scalars of the type at node `k`.
+fn walk(v: &Value, at: Place, k: usize, path: &[u8], fuel: usize, out: &mut Flat) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    decreases fuel
+{
+    room(out.side.kinds.len(), at.most, fuel)?;
+    if fuel == 0 {
+        return Ok(());
+    }
+    match kind_at(&v, k) {
+        Some(kind) => {
+            leaf(&mut out, &path, kind)?;
+            return Ok(());
+        }
+        None => {}
+    }
+    let g = group(&v, at.types, k)?;
+    put_start(&v, g, at.module, &mut out.text);
+    let mut entry = g.first;
+    for i in 0..g.count {
+        if i > 0 {
+            out.text.text(", ");
+        }
+        let next = part(&v, g, &path, i, entry)?;
+        if g.definition == 0 {
+            walk(&v, at, entry, &next, fuel - 1, &mut out)?;
+        } else {
+            // A field is a list of its name and its type.
+            let key = head(entry);
+            put_contents(&v, key, &mut out.text);
+            out.text.text(": ");
+            walk(&v, at, after(&v, key), &next, fuel - 1, &mut out)?;
+            entry = after(&v, entry);
+        }
+    }
+    if g.definition != 0 {
+        out.text.byte(32);
+    }
+    out.text.byte(if g.definition == 0 { 93 } else { 125 });
+    Ok(())
+}
+
+/// The module in the name of the function at node `f`.
+fn home(v: &Value, f: usize) -> Span {
+    let name = match field(&v, f, "name") {
+        Some(k) => contents(&v, k),
+        None => None,
+    };
+    match name {
+        Some(x) => {
+            let split = prefix(&v.bytes[x.start..x.end]);
+            Span { start: x.start, end: x.start +% split }
+        }
+        None => Span { start: 0, end: 0 },
+    }
+}
+
+/// The host sent something other than a description.
+fn malformed() -> Failure {
+    plain(Error::Shape)
+}
+
+fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, Failure>
+    ensures k >= v.nodes.len() ==> is_err(result)
+{
+    if k >= v.nodes.len() {
+        return Err(malformed());
+    }
+    match field(&v, k, &key) {
+        Some(i) => Ok(i),
+        None => Err(malformed()),
+    }
+}
+
+/// A message about the function at node `f`.
+fn about(v: &Value, f: usize, text: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match field(&v, f, "name") {
+        Some(k) => put_contents(&v, k, &mut b),
+        None => {}
+    }
+    b.text(&text);
+    built(Error::Domain, b)
+}
+
+pub fn declared(v: &Value, f: usize, most: usize, returned: usize) -> Result<Layout, Failure> {
+    if f >= v.nodes.len() {
+        return Err(malformed());
+    }
+    let params = need(&v, f, "params")?;
+    let types = need(&v, f, "types")?;
+    let answer = need(&v, f, "result")?;
+    let module = home(&v, f);
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut given = Flat { side: empty(), text: Buffer::new() };
+    let place = Place { types: types, most: most, module: module };
+    let mut at = head(params);
+    for i in 0..count(&v, params) {
+        let mode = need(&v, at, "mode")?;
+        if !says(&v, mode, "value") && !says(&v, mode, "ref") {
+            let e = about(&v, f, " needs only value and shared reference parameters");
+            return Err(e);
+        }
+        let label = need(&v, at, "name")?;
+        let mut name = Buffer::new();
+        put_contents(&v, label, &mut name);
+        let name = closed(name)?;
+        let kind = need(&v, at, "type")?;
+        walk(&v, place, kind, &name, LEVELS, &mut given)?;
+        close(&mut given)?;
+        put(&mut names, name)?;
+        at = after(&v, at);
+    }
+    if given.side.kinds.len() == 0 {
+        let e = about(&v, f, " needs at least one input");
+        return Err(e);
+    }
+    let mut made = Flat { side: empty(), text: Buffer::new() };
+    let place = Place { types: types, most: returned, module: module };
+    walk(&v, place, answer, "result", LEVELS, &mut made)?;
+    close(&mut made)?;
+    let inputs = mem_replace(&mut given.side, empty());
+    let outputs = mem_replace(&mut made.side, empty());
+    Ok(Layout { names: names, inputs: inputs, outputs: outputs })
+}
+
+pub fn columns(inputs: &[Kind], output: Kind, outputs: usize) -> Result<Layout, Failure> {
+    if outputs == 0 {
+        return Err(malformed());
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut given = Flat { side: empty(), text: Buffer::new() };
+    for i in 0..inputs.len() {
+        let mut name = Buffer::new();
+        name.byte(120);
+        name.uint(i as u64);
+        let name = closed(name)?;
+        leaf(&mut given, &name, inputs[i])?;
+        close(&mut given)?;
+        put(&mut names, name)?;
+    }
+    let mut made = Flat { side: empty(), text: Buffer::new() };
+    for i in 0..outputs {
+        let mut path = Buffer::new();
+        path.text("result");
+        if outputs > 1 {
+            path.byte(91);
+            path.uint(i as u64);
+            path.byte(93);
+            if i == 0 {
+                made.text.byte(91);
+            } else {
+                made.text.text(", ");
+            }
+        }
+        let path = closed(path)?;
+        leaf(&mut made, &path, output)?;
+    }
+    if outputs > 1 {
+        made.text.byte(93);
+    }
+    close(&mut made)?;
+    let inputs = mem_replace(&mut given.side, empty());
+    let outputs = mem_replace(&mut made.side, empty());
+    Ok(Layout { names: names, inputs: inputs, outputs: outputs })
+}
+
+pub fn put_expression(side: &Side, i: usize, scalars: &[Vec<u8>], b: &mut Buffer) {
+    if i >= side.ends.len() || i >= side.after.len() {
+        return;
+    }
+    let end = side.ends[i];
+    let start: usize = if i > 0 { side.ends[i - 1] } else { 0 };
+    if start <= end {
+        for k in start..end
+            invariant b.data.len() >= old(b).data.len()
+        {
+            if k < side.before.len() && k < scalars.len() {
+                b.text(&side.before[k]);
+                b.text(&scalars[k]);
+            }
+        }
+    }
+    b.text(&side.after[i]);
+}
+
+pub fn put_scalars(kinds: &[Kind], row: &[BigInt], b: &mut Buffer) {
+    for i in 0..kinds.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if i < row.len() {
+            put_scalar(kinds[i], row[i], &mut b);
+        }
+    }
+}

@@ -1,0 +1,316 @@
+// Project the centered signs through the same QR factors as the
+// labels. For a signed target t, the midpoint of the numerators that
+// truncate to t is d*t + sign(t)*(d-1)/2.
+fn correction(state: &[u64], y: &[u8], offset: u8, delta: &mut [u64]) -> bool {
+    let mut positive = 0usize;
+    let mut negative = 0usize;
+    for i in 0usize..y.len() {
+        if y[i] > offset { positive += 1; }
+        if y[i] < offset { negative += 1; }
+    }
+    if positive == y.len() || negative == y.len() || positive+negative == 0 { return true; }
+    let mean = real::div(real::delta(positive as u128,negative as u128),real::f(y.len()));
+    let above = real::sub(real::f(1),mean);
+    let zero = real::sub(0,mean);
+    let below = real::sub(real::neg(real::f(1)),mean);
+    for j in 0usize..basis::count(&state) {
+        let at = basis::q(&state,j);
+        let mut total = 0u64;
+        for i in 0usize..y.len() {
+            let sign = if y[i] < offset { below } else if y[i] > offset { above } else { zero };
+            total = real::add(total,real::mul(state[at+i],sign));
+        }
+        delta[j] = total;
+    }
+    basis::backsolve(&state,&mut delta)
+}
+
+fn insert(scales: &mut [u64], size: usize, d: u64) -> usize {
+    let mut i = size;
+    while i > 0 && scales[i-1] > d { i -= 1; }
+    if i > 0 && scales[i-1] == d { return size; }
+    let mut j = size;
+    while j > i {
+        scales[j] = scales[j-1];
+        j -= 1;
+    }
+    scales[i] = d;
+    size+1
+}
+
+fn fraction(x: u64) -> u64 {
+    if x >= 0x4330000000000000 { return 0; }
+    real::sub(x,real::mag(real::trunc(x)))
+}
+
+// The first 128 scales are consecutive. Generate only the extras,
+// in increasing order and without duplicates. Continued-fraction
+// denominators grow at least as fast as Fibonacci numbers, giving
+// fewer than 32 per weight up to 2^20.
+fn divisors(weights: &[u64], scales: &mut [u64]) -> usize {
+    let fixed = [255u64,256,257,512,1024,4096,65536,1048576];
+    for i in 0usize..8 { scales[i] = fixed[i]; }
+    let mut size = 8usize;
+    for j in 0usize..weights.len() {
+        let mut part = fraction(real::abs(weights[j]));
+        let mut prev = 0u64;
+        let mut curr = 1u64;
+        while part >= 0x3eb0c6f7a0b5ed8d { // 1e-6
+            let inverse = real::div(real::f(1),part);
+            let next = curr*(real::trunc(inverse) as u64)+prev;
+            if next > 1048576 { break; }
+            if next > 128 { size = insert(&mut scales,size,next); }
+            prev = curr;
+            curr = next;
+            part = fraction(inverse);
+        }
+    }
+    size
+}
+
+fn rounded(x: u64) -> u64 {
+    let mag = real::trunc(real::abs(real::round(x)));
+    if x >= 0x8000000000000000 {
+        if mag > i64::MAX as u128 { return i64::MIN as% u64; }
+        return (-(mag as i64)) as% u64;
+    }
+    if mag > i64::MAX as u128 { return i64::MAX as u64; }
+    mag as u64
+}
+
+// Clipping removes one bound at each endpoint of the target range.
+// Balance the two worst misses when the bias intervals do not overlap.
+fn bias(low: i128, high: i128) -> Option<i64> {
+    let mut b = 0i128;
+    if low > high { b = (low+high)/2; }
+    else if low > 0 { b = low; }
+    else if high < 0 { b = high; }
+    if b < i64::MIN as i128 || b > i64::MAX as i128 { return None; }
+    Some(b as i64)
+}
+
+// Output words: signed bias, divisor, then seventeen signed weights
+// in the original input and hidden-unit order. Missing slots stay zero.
+pub fn readout(state: &[u64], y: &[u8], weights: &mut [u64]) -> bool {
+    fit(&state,&y,0,&mut weights)
+}
+
+// Use the same offset as basis::start. The model predicts in the
+// original signed range. Only the training labels carry the offset.
+pub fn fit(state: &[u64], y: &[u8], offset: u8, weights: &mut [u64]) -> bool {
+    if offset != 0 && offset != 128 { return false; }
+    let mut slopes = [0u64;17];
+    let mut delta = [0u64;17];
+    if weights.len() < 19 || !basis::solve(&state,&mut slopes) || state[0] != y.len() as u64
+        || !correction(&state,&y,offset,&mut delta) { return false; }
+    let rank = basis::count(&state);
+    let mut slots = [0usize;17];
+    let mut raw = [0usize;17];
+    for j in 0usize..rank {
+        slots[j] = basis::slot(&state,j);
+        if slots[j] >= 17 { return false; }
+        raw[j] = basis::raw(&state,j);
+    }
+    for j in 0usize..19 { weights[j] = 0; }
+    let mut extra = [0u64;552];
+    let mut trial = [0u64;17];
+    let mut sums = [0u128;4096];
+    let mut best = u64::MAX;
+    let mut limit = 129usize;
+    let mut k = 0usize;
+    while k < limit {
+        if k == 128 { limit = 128+divisors(&slopes[0..rank],&mut extra); }
+        let d = if k < 128 { (k+1) as u64 } else { extra[k-128] };
+        let factor = real::f(d as usize);
+        let shift = real::f((d-1) as usize);
+        k += 1;
+        for j in 0usize..rank {
+            let mut value = slopes[j];
+            if d > 1 {
+                value = real::mul(value,factor);
+                if real::abs(delta[j]) != 0 {
+                    let adjust = real::div(real::mul(delta[j],shift),real::f(2));
+                    value = real::add(value,adjust);
+                }
+            }
+            trial[j] = rounded(value);
+        }
+        let mut low = i128::MIN;
+        let mut high = i128::MAX;
+        let divisor = d as i128;
+        for i in 0usize..y.len() {
+            let mut sum = 0i128;
+            for j in 0usize..rank {
+                if trial[j] != 0 {
+                    sum += ((trial[j] as% i64) as i128)*(state[raw[j]+i] as i128);
+                }
+            }
+            sums[i] = sum as% u128;
+            // The zero target spans both signs of the numerator.
+            let b = ((y[i] as i128)-(offset as i128))*divisor-sum;
+            let left = if y[i] > offset { b } else { b-divisor+1 };
+            let right = if y[i] < offset { b } else { b+divisor-1 };
+            if y[i] > 0 && left > low { low = left; }
+            if y[i] < 255 && right < high { high = right; }
+        }
+
+        let intercept = match bias(low,high) {
+            None => { continue; },
+            Some(b) => b,
+        };
+        // At most 4096 byte errors keep their sum below 2^20.
+        // Compare maximum error first, then total absolute error.
+        let mut worst = 0u64;
+        let mut total = 0u64;
+        for i in 0usize..y.len() {
+            let value = ((sums[i] as% i128)+(intercept as i128))/divisor+(offset as i128);
+            let mut predicted = 0u64;
+            if value >= 255 { predicted = 255; }
+            else if value > 0 { predicted = value as u64; }
+            let label = y[i] as u64;
+            let diff = if predicted > label { predicted-label } else { label-predicted };
+            if diff > worst { worst = diff; }
+            total += diff;
+            if (worst << 32) + total >= best { break; }
+        }
+        let loss = (worst << 32) + total;
+        if loss < best {
+            best = loss;
+            weights[0] = intercept as% u64;
+            weights[1] = d;
+            for j in 0usize..rank { weights[2+slots[j]] = trial[j]; }
+            if loss == 0 { break; }
+        }
+    }
+    best != u64::MAX
+}
+
+#[test]
+fn all_seventeen_original_and_hidden_slots() {
+    // Each input occurs independently once, with one all-zero row.
+    let mut x = [0u8;162];
+    let mut y = [7u8;18];
+    for j in 0usize..9 { x[(j+1)*9+j] = 1; }
+    for i in 1usize..18 { y[i] += i as u8; }
+    let mut state = [0u64;956];
+    assert basis::init(&x,&y,9,&mut state);
+    let mut unit = [0u64;18];
+    for j in 9usize..17 {
+        unit[j+1] = 1;
+        assert basis::add(&mut state,&unit,j);
+        unit[j+1] = 0;
+    }
+    assert basis::count(&state) == 17 && !basis::add(&mut state,&unit,17);
+    let mut output = [0u64;19];
+    assert readout(&state,&y,&mut output) && output[0] == 7 && output[1] == 1;
+    for j in 0usize..17 { assert output[2+j] == (j+1) as u64; }
+}
+
+#[test]
+fn xor_uses_signed_hidden_weight() {
+    let x = [0u8,0, 0,1, 1,0, 1,1];
+    let y = [0u8,1,1,0];
+    let mut state = [0u64;466];
+    assert basis::init(&x,&y,2,&mut state);
+    let hidden = [0u64,0,0,1];
+    assert basis::add(&mut state,&hidden,2);
+    let mut output = [u64::MAX;19];
+    assert readout(&state,&y,&mut output);
+    assert output[0] == 0 && output[1] == 1 && output[2] == 1 && output[3] == 1;
+    assert (output[4] as% i64) == -2;
+    for i in 5usize..19 { assert output[i] == 0; }
+}
+
+#[test]
+fn signed_integer_readout_and_inexact_ties() {
+    let mut x = [0u8;256];
+    let mut y = [0u8;256];
+    for i in 0usize..256 {
+        x[i] = i as u8;
+        y[i] = ((255-i)/5) as u8;
+    }
+    let mut state = [0u64;9286];
+    let mut output = [0u64;19];
+    assert basis::init(&x,&y,1,&mut state);
+    assert readout(&state,&y,&mut output);
+    assert output[0] == 255 && output[1] == 5 && (output[2] as% i64) == -1;
+    let constant = [7u8,7];
+    let conflict = [0u8,255];
+    assert basis::init(&constant,&conflict,1,&mut state) && basis::count(&state) == 0;
+    assert readout(&state,&conflict,&mut output);
+    assert output[0] == 127 && output[1] == 1 && output[2] == 0;
+    assert !readout(&state,&conflict[0..1],&mut output);
+    assert !readout(&state,&conflict,&mut output[0..18]);
+}
+
+#[test]
+fn signed_division_with_redundant_features() {
+    // Translate the two -12..12 axes by 12 to encode them as bytes.
+    // The third column is their sum and the last is constant.
+    let mut x = [0u8;2500];
+    let mut y = [0u8;625];
+    let mut state = [0u64;22201];
+    let mut weights = [0u64;19];
+    let scales = [1i64,3,17];
+    for k in 0usize..3 {
+        let d = scales[k];
+        for i in 0usize..625 {
+            let a = (i/25) as u8;
+            let b = (i%25) as u8;
+            x[4*i] = a;
+            x[4*i+1] = b;
+            x[4*i+2] = a+b;
+            x[4*i+3] = 42;
+            let label = (3*((a as i64)-12)+5*((b as i64)-12)+7)/d;
+            y[i] = (label+128) as u8;
+        }
+        assert basis::start(&x,&y,4,128,&mut state) && basis::count(&state) == 2;
+        assert fit(&state,&y,128,&mut weights);
+        assert (weights[0] as% i64) == -89 && weights[1] == d as u64;
+        assert weights[2] == 3 && weights[3] == 5 && weights[4] == 0 && weights[5] == 0;
+    }
+    assert !fit(&state,&y,1,&mut weights);
+}
+
+#[test]
+fn signed_clipping_on_full_grid() uses alloc {
+    let mut x = [0u8;4097];
+    let mut y = [0u8;4097];
+    let mut state: Vec<u64> = vec_new();
+    let size = basis::words(4097);
+    assert vec_try_reserve(&mut state,size);
+    for i in 0usize..size { vec_push(&mut state,0u64); }
+    let mut weights = [0u64;19];
+    assert !basis::start(&x,&y,1,128,&mut state);
+    for k in 0usize..2 {
+        // Exact except for one clipped endpoint, either -129 or +128.
+        let b = (k as i64)-129;
+        for i in 0usize..4096 {
+            x[i] = (i%9) as u8;
+            let value = 32*(x[i] as i64)+b+128;
+            y[i] = if value <= 0 { 0u8 } else if value >= 255 { 255u8 } else { value as u8 };
+        }
+        assert basis::start(&x[0..4096],&y[0..4096],1,128,&mut state);
+        assert fit(&state,&y[0..4096],128,&mut weights);
+        assert (weights[0] as% i64) == b && weights[1] == 1 && weights[2] == 32;
+    }
+}
+
+#[test]
+fn candidate_scales_and_rounding() {
+    let fraction = real::frac(1,997);
+    let slopes = [fraction,real::neg(fraction),real::f(5)];
+    let mut extra = [0u64;552];
+    let n = divisors(&slopes,&mut extra);
+    let mut found = false;
+    for i in 0usize..n {
+        if i > 0 { assert extra[i] > extra[i-1]; }
+        if extra[i] == 997 { found = true; }
+    }
+    assert found && extra[n-1] == 1048576;
+    assert rounded(real::frac(3,2)) == 2;
+    assert (rounded(real::neg(real::frac(5,2))) as% i64) == -3;
+    assert bias(-3,-6) == Some(-4i64);
+    assert bias(i128::MIN,7) == Some(0i64);
+    assert bias(11,i128::MAX) == Some(11i64);
+}

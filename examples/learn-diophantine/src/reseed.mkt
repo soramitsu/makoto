@@ -1,0 +1,512 @@
+// A three-anchor extension needs a K4 on the other four vertices.
+// Any 20-pair solution gives at least a diamond (K4 minus an edge).
+// Search for the shared edge of two triangles before exact reconstruction.
+const CAP: usize = 16;
+// 15 inputs and four signs times C(16,3) give at most 2255 candidates.
+const WORDS: usize = 36;
+const COUNT: usize = 20;
+const FIELD: usize = 2048;
+
+fn small(x: BigInt, p: usize) -> usize {
+    ((x%(p as BigInt)+(p as BigInt))%(p as BigInt)) as usize
+}
+
+fn prime(n: usize) -> bool {
+    let mut i = 3usize;
+    while i*i <= n {
+        if n%i == 0 { return false; }
+        i += 2;
+    }
+    true
+}
+
+fn points(three: &[BigInt], vals: &[BigInt], out: &mut Vec<BigInt>) uses alloc {
+    assert three.len() == 6 && vals.len() <= 2*(CAP-1);
+    assert vec_try_reserve(&mut out,3*CAP);
+    for i in 0usize..(1+vals.len()/2) {
+        let x = if i == 0 { interpolate::Ratio { n: 0, d: 1 } } else { sixths::get(&vals,i-1) };
+        let a = triangles::node(&three,x);
+        vec_push(&mut out,a.n); vec_push(&mut out,a.d); vec_push(&mut out,a.y);
+    }
+}
+
+// Indices 0..m-2 are the nonzero inputs. The rest encode triples
+// including the origin at position zero, with two independent signs.
+fn enumerate(m: usize, code: &mut [usize]) -> usize {
+    assert m >= 2 && m <= CAP;
+    for i in 1usize..m { code[i-1] = i; }
+    let mut n = m-1;
+    for i in 0usize..m {
+        for j in (i+1)..m {
+            for k in (j+1)..m {
+                for sign in 0usize..4 {
+                    code[n] = i+16*j+256*k+4096*sign;
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn exact(f: triangles::Poly, pts: &[BigInt], w: usize) -> interpolate::Ratio {
+    let x = triangles::load(&pts,w%16,false);
+    if w < 16 { return interpolate::Ratio { n: x.n, d: x.d }; }
+    let y = triangles::load(&pts,w/16%16,w&4096 != 0);
+    let z = triangles::load(&pts,w/256%16,w&8192 != 0);
+    triangles::fourth(f,x,y,z)
+}
+
+// Reduce the input abscissas and signed ordinates to affine coordinates.
+// Keep only primes where abc is a unit and all abscissas stay distinct.
+// If the leading term u vanishes, abc*delta^2 is a unit. The residual
+// point is at infinity there, so that prime cannot reject a candidate.
+fn column(f: triangles::Poly, pts: &[BigInt], code: &[usize], p: usize, pos: usize, image: &mut [usize]) -> bool {
+    let den = small(f.den,p);
+    let coeff = small(f.three,p);
+    if den == 0 || coeff == 0 { return false; }
+    let mut inverse = [0usize;2048];
+    inverse[1] = 1;
+    for i in 2usize..p { inverse[i] = p-((p/i)*inverse[p%i])%p; }
+    let abc = coeff*inverse[den]%p;
+    let mut x = [0usize;16];
+    let mut y = [0usize;16];
+    for i in 0usize..pts.len()/3 {
+        let a = triangles::load(&pts,i,false);
+        let d = small(a.d,p);
+        if d == 0 { return false; }
+        x[i] = small(a.n,p)*inverse[d]%p;
+        for j in 0usize..i { if x[i] == x[j] { return false; } }
+        y[i] = small(a.y,p)*inverse[den]*inverse[d]*inverse[d]%p;
+    }
+    for r in 0usize..code.len() {
+        let w = code[r];
+        let i = w%16;
+        if w < 16 { image[r*COUNT+pos] = x[i]; continue; }
+        let j = w/16%16;
+        let k = w/256%16;
+        let xy = x[i]+p-x[j];
+        let xz = x[i]+p-x[k];
+        let yz = x[j]+p-x[k];
+        let delta = xy*xz*yz%p;
+        let a = y[i]*yz%p;
+        let b = (if w&4096 == 0 { p-y[j] } else { y[j] })*xz%p;
+        let c = (if w&8192 == 0 { y[k] } else { p-y[k] })*xy%p;
+        let u = (a+b+c)%p;
+        let v = (a*(x[j]+x[k])+b*(x[i]+x[k])+c*(x[i]+x[j]))%p;
+        let sum = (2*u*v+abc*delta*delta)%p;
+        image[r*COUNT+pos] = if u == 0 { p } else {
+            (sum*inverse[u]*inverse[u]+3*p-x[i]-x[j]-x[k])%p
+        };
+    }
+    true
+}
+
+fn project(f: triangles::Poly, pts: &[BigInt], code: &[usize], primes: &mut [usize], square: &mut [usize], image: &mut [usize]) {
+    let mut pos = 0usize;
+    for h in 0usize..760 {
+        let p = 521+2*h;
+        if !prime(p) || !column(f,&pts,&code,p,pos,&mut image) { continue; }
+        primes[pos] = p;
+        for i in 0usize..p { square[pos*FIELD+i] = 0; }
+        for i in 0usize..p { square[pos*FIELD+i*i%p] = 1; }
+        pos += 1;
+        if pos == COUNT { break; }
+    }
+    assert pos == COUNT;
+}
+
+fn passes(a: usize, b: usize, primes: &[usize], square: &[usize], image: &[usize]) -> bool {
+    for k in 0usize..COUNT {
+        let p = primes[k];
+        let x = image[a*COUNT+k];
+        let y = image[b*COUNT+k];
+        if square[k*FIELD+(1+x*y)%p] == 0 { return false; }
+    }
+    true
+}
+
+fn support(f: triangles::Poly, pts: &[BigInt], code: &[usize], primes: &[usize], square: &[usize], image: &[usize], keep: &mut [usize], stats: &mut [usize]) uses alloc {
+    let n = code.len();
+    let mut skip = [false;2255];
+    let mut degree = [0usize;2255];
+    let mut links: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut links,WORDS*n);
+    for i in 0usize..WORDS*n { vec_push(&mut links,0); }
+    let mut pairs: Vec<usize> = vec_new();
+    // A zero or a degree drop would be universal in all modular graphs.
+    // Require exact evidence before discarding either.
+    for i in 0usize..n {
+        let mut all = true;
+        for k in 0usize..COUNT {
+            let x = image[i*COUNT+k];
+            if x != 0 && x != primes[k] { all = false; break; }
+        }
+        if all {
+            let a = exact(f,&pts,code[i]);
+            if a.n == 0 || a.d == 0 { skip[i] = true; stats[0] += 1; }
+        }
+    }
+    for i in 0usize..n {
+        if skip[i] { continue; }
+        for j in 0usize..i {
+            if skip[j] { continue; }
+            stats[1] += 1;
+            if passes(i,j,&primes,&square,&image) {
+                degree[i] += 1; degree[j] += 1;
+                links[i*WORDS+j/64] = links[i*WORDS+j/64] | (1u64 << ((j%64) as u32));
+                links[j*WORDS+i/64] = links[j*WORDS+i/64] | (1u64 << ((i%64) as u32));
+                assert vec_try_reserve(&mut pairs,2);
+                vec_push(&mut pairs,i); vec_push(&mut pairs,j);
+            }
+        }
+    }
+    stats[2] += pairs.len()/2;
+    // Only an edge with >=2 common neighbors can be the center. Ignore
+    // other edges, even if their endpoints individually have degree two.
+    for t in 0usize..pairs.len()/2 {
+        let i = pairs[2*t];
+        let j = pairs[2*t+1];
+        if degree[i] < 3 || degree[j] < 3 { continue; }
+        let mut seen = false;
+        let mut ok = false;
+        let end = (n+63)/64;
+        for h in 0usize..end {
+            let s = links[i*WORDS+h]&links[j*WORDS+h];
+            if s == 0 { continue; }
+            if seen || s&(s-1) != 0 { ok = true; break; }
+            seen = true;
+        }
+        if !ok { continue; }
+        keep[i] = 1; keep[j] = 1;
+        for h in 0usize..end {
+            let s = links[i*WORDS+h]&links[j*WORDS+h];
+            if s == 0 { continue; }
+            for k in 0usize..64 {
+                if s&(1u64 << (k as u32)) != 0 { keep[64*h+k] = 1; }
+            }
+        }
+    }
+}
+
+pub fn meets(three: &[BigInt], x: interpolate::Ratio) -> bool {
+    if x.n == 0 || x.d <= 0 || sixths::member(&three,x) { return false; }
+    for j in 0usize..3 { if !sixths::edge(x,sixths::get(&three,j)) { return false; } }
+    true
+}
+
+pub fn seeds(three: &[BigInt], pool: &[BigInt], vals: &mut Vec<BigInt>) uses alloc {
+    // Keep all direct and compatible recovered vertices. Then insert regular
+    // fourths and fifths, taking smallest heights in case of overflow.
+    let mut candidates: Vec<BigInt> = vec_new();
+    for i in 0usize..pool.len()/2 {
+        let x = sixths::get(&pool,i);
+        if meets(&three,x) { triangles::add(&mut vals,x); }
+    }
+    assert vals.len() <= 2*(CAP-1);
+    sixths::propose(&three,3,&mut candidates);
+    let mut base: Vec<BigInt> = vec_new();
+    triangles::merge(&mut base,&vals);
+    triangles::merge(&mut base,&candidates);
+    for i in 0usize..base.len()/2 {
+        let mut four: Vec<BigInt> = vec_new();
+        triangles::merge(&mut four,&three);
+        triangles::add(&mut four,sixths::get(&base,i));
+        sixths::propose(&four,4,&mut candidates);
+    }
+    while vals.len() < 2*(CAP-1) {
+        let mut best = candidates.len();
+        for j in 0usize..candidates.len()/2 {
+            let x = sixths::get(&candidates,j);
+            if sixths::member(&vals,x) { continue; }
+            if best == candidates.len() || triangles::height(x) < triangles::height(sixths::get(&candidates,best)) { best = j; }
+        }
+        if best == candidates.len() { break; }
+        let y = sixths::get(&candidates,best);
+        assert meets(&three,y);
+        triangles::add(&mut vals,y);
+    }
+}
+
+pub fn recover(three: &[BigInt], vals: &[BigInt], image: &mut [usize], live: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    let mut pts: Vec<BigInt> = vec_new();
+    points(&three,&vals,&mut pts);
+    let mut code = [0usize;2255];
+    let n = enumerate(pts.len()/3,&mut code);
+    let mut primes = [0usize;20];
+    let mut square = [0usize;40960];
+    let f = triangles::poly(&three);
+    project(f,&pts,&code[0..n],&mut primes,&mut square,&mut image);
+    let mut keep = [0usize;2255];
+    stats[0] += vals.len()/2; stats[1] += n;
+    support(f,&pts,&code[0..n],&primes,&square,&image,&mut keep,&mut stats[2..5]);
+    // Merge every surviving identity by exact comparison only.
+    for i in 0usize..n {
+        if keep[i] == 0 { continue; }
+        stats[5] += 1;
+        let w = exact(f,&pts,code[i]);
+        if w.n == 0 || w.d <= 0 || sixths::member(&three,w) || sixths::member(&live,w) { continue; }
+        let r = interpolate::reduced(w);
+        if !meets(&three,r) { continue; }
+        triangles::add(&mut live,r);
+    }
+    stats[6] += live.len()/2;
+}
+
+fn report(three: &[BigInt], live: &[BigInt], ids: &[usize], score: usize, source: usize, trial: usize) uses alloc, io {
+    let mut six: Vec<BigInt> = vec_new();
+    triangles::merge(&mut six,&three);
+    for i in 0usize..3 { triangles::add(&mut six,sixths::get(&live,ids[i])); }
+    let last = sixths::get(&live,ids[3]);
+    assert six.len() == 12 && sixths::audit(&six,last) == score;
+    print_str("set,"); print_uint(source as u64); print_str(","); print_uint(trial as u64); print_str(",");
+    if score == 20 { sixths::witness(&six,last,20); }
+    else {
+        print_str("21");
+        for h in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,h)); }
+        print_str(","); sixths::show(last); print_str(",0"); println();
+    }
+}
+
+pub fn search(three: &[BigInt], vals: &[BigInt], live: &[BigInt], row: &[BigInt], source: usize, trial: usize, stats: &mut [usize]) uses alloc, io {
+    let n = live.len()/2;
+    let mut edges: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut edges,n*n);
+    for j in 0usize..n*n { vec_push(&mut edges,0); }
+    for i in 0usize..n {
+        for j in 0usize..i {
+            stats[0] += 1;
+            if !sixths::edge(sixths::get(&live,i),sixths::get(&live,j)) { continue; }
+            stats[1] += 1;
+            edges[i*n+j] = 1; edges[j*n+i] = 1;
+        }
+    }
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if edges[i*n+j] == 0 { continue; }
+            for k in 0usize..n {
+                if edges[i*n+k] == 0 || edges[j*n+k] == 0 { continue; }
+                for l in 0usize..k {
+                    if edges[i*n+l] == 0 || edges[j*n+l] == 0 { continue; }
+                    let score = 20+edges[k*n+l];
+                    if score == 21 && j < k { continue; }
+                    let ids = [i,j,k,l];
+                    let mut changed = false;
+                    for h in 0usize..3 {
+                        if !sixths::member(&row,sixths::get(&three,h)) { changed = true; }
+                    }
+                    let mut initial = true;
+                    for a in 0usize..4 {
+                        let x = sixths::get(&live,ids[a]);
+                        if !sixths::member(&row,x) { changed = true; }
+                        if !sixths::member(&vals,x) { initial = false; }
+                    }
+                    stats[score-18] += 1;
+                    if initial { stats[4] += 1; }
+                    if changed { stats[5] += 1; }
+                    if source > 0 && (changed || score == 21 || trial == 1) {
+                        report(&three,&live,&ids,score,source,trial);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn collect(five: &[BigInt], data: &mut [usize], masks: &[u64], pool: &mut Vec<BigInt>) uses alloc {
+    triangles::merge(&mut pool,&five);
+    for i in 0usize..5 {
+        let mut four: Vec<BigInt> = vec_new();
+        triangles::withhold(&five,i,&mut four);
+        let mut hits: Vec<BigInt> = vec_new();
+        let mut stats = [0usize;29];
+        triangles::generate(&four,&mut hits,&mut data,&masks,&mut stats);
+        triangles::merge(&mut pool,&hits);
+    }
+}
+
+pub fn probe(three: &[BigInt], vals: &[BigInt], rng: &mut [u64], bench: &mut [usize]) uses alloc {
+    let n = vals.len()/2;
+    let mut edges = [0usize;225];
+    for j in 0usize..n {
+        for i in 0usize..j {
+            if sixths::edge(sixths::get(&vals,i),sixths::get(&vals,j)) { edges[j*n+i] = 1; }
+        }
+    }
+    triangles::benchmark(&three,&vals,&edges,&mut rng,&mut bench);
+}
+
+fn process(row: &[BigInt], pool: &[BigInt], image: &mut [usize], id: usize, total: &mut [usize], rng: &mut [u64], bench: &mut [usize], direct: &mut [usize]) uses alloc, io {
+    // Graph generation is independent of which two entries failed.
+    // Use the published row only to label changed solutions, to divide
+    // trials into three strata and to choose which control to serialize.
+    let mut ordered: Vec<BigInt> = vec_new();
+    for j in 0usize..7 {
+        let x = sixths::get(&row,j);
+        assert sixths::member(&pool,x);
+        triangles::add(&mut ordered,x);
+    }
+    triangles::merge(&mut ordered,&pool);
+    let m = ordered.len()/2;
+    assert m <= 64;
+    let mut edges = [false;4096];
+    for i in 0usize..m {
+        for j in 0usize..i {
+            edges[i*m+j] = sixths::edge(sixths::get(&ordered,i),sixths::get(&ordered,j));
+        }
+    }
+    let mut trial = 0usize;
+    for c in 2usize..m {
+        for b in 1usize..c {
+            if !edges[c*m+b] { continue; }
+            for a in 0usize..b {
+                if !edges[b*m+a] || !edges[c*m+a] { continue; }
+                trial += 1;
+                let mut three: Vec<BigInt> = vec_new();
+                triangles::add(&mut three,sixths::get(&ordered,a));
+                triangles::add(&mut three,sixths::get(&ordered,b));
+                triangles::add(&mut three,sixths::get(&ordered,c));
+                let mut vals: Vec<BigInt> = vec_new();
+                powers::bounded(&three,100000,&mut image,&mut vals,&mut direct[0..4]);
+                for h in 0usize..vals.len()/2 {
+                    let x = sixths::get(&vals,h);
+                    assert meets(&three,x);
+                    if !sixths::member(&pool,x) { direct[4] += 1; }
+                }
+                seeds(&three,&pool,&mut vals);
+                probe(&three,&vals,&mut rng,&mut bench);
+                let mut live: Vec<BigInt> = vec_new();
+                let mut stats = [0usize;13];
+                recover(&three,&vals,&mut image,&mut live,&mut stats[0..7]);
+                search(&three,&vals,&live,&row,id,trial,&mut stats[7..13]);
+                print_str("graph,"); print_uint(id as u64); print_str(","); print_uint(trial as u64); print_str(",");
+                triangles::show(&stats);
+                let group = if c < 5 { 0usize } else if c < 7 { 1usize } else { 2usize };
+                for i in 0usize..13 { total[14*group+i] += stats[i]; }
+                total[14*group+13] += 1;
+            }
+        }
+    }
+    assert trial >= 30;
+}
+
+pub fn run() uses alloc, io {
+    let mut prior: Vec<BigInt> = vec_new();
+    triangles::archive(&mut prior);
+    let mut data = [0usize;40960];
+    let masks = interpolate::filters();
+    let mut image = [0usize;45100];
+    let mut total = [0usize;42];
+    let mut bench = [0usize;9];
+    let mut direct = [0usize;5];
+    let mut rng = [42u64];
+    print_str("# graph,source,trial,inputs,expressions,invalid,pairs,edges,kept,distinct,exact_pairs,exact_edges,t20,t21,initial,changed"); println();
+    for i in 0usize..27 {
+        let mut row: Vec<BigInt> = vec_new();
+        triangles::reference(i,&mut row);
+        if secants::contains(&prior,&row[0..10]) { continue; }
+        let mut pool: Vec<BigInt> = vec_new();
+        collect(&row[0..10],&mut data,&masks,&mut pool);
+        print_str("pool,"); print_uint((i+1) as u64); print_str(","); print_uint((pool.len()/2) as u64); println();
+        process(&row,&pool,&mut image,i+1,&mut total,&mut rng,&mut bench,&mut direct);
+    }
+    print_str("# totals,stratum,inputs,expressions,invalid,pairs,edges,kept,distinct,exact_pairs,exact_edges,t20,t21,initial,changed,graphs"); println();
+    print_str("totals,common,"); triangles::show(&total[0..14]);
+    print_str("totals,endpoint,"); triangles::show(&total[14..28]);
+    print_str("totals,extra,"); triangles::show(&total[28..42]);
+    print_str("# direct,classes,probes,primitive,hits,outside_pool"); println();
+    print_str("direct,"); triangles::show(&direct);
+    print_str("# probes,pools,learn,shuffle,height,formula,learn_two,shuffle_two,height_two,formula_two"); println();
+    print_str("probes,"); triangles::show(&bench);
+}
+
+// Reference without modular filtering. Compare every pair in a small
+// signed-intersection pool and score every four-subset by edge count.
+#[test]
+fn signed_projection_and_diamond() uses alloc, io {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(0,&mut row);
+    let mut pts: Vec<BigInt> = vec_new();
+    points(&row[0..6],&row[6..14],&mut pts);
+    let f = triangles::poly(&row[0..6]);
+    let mut code = [0usize;44];
+    assert enumerate(5,&mut code) == 44;
+    let mut primes = [0usize;20];
+    let mut square = [0usize;40960];
+    let mut image = [0usize;880];
+    project(f,&pts,&code,&mut primes,&mut square,&mut image);
+    let mut full: Vec<BigInt> = vec_new();
+    let mut ids = [0usize;44];
+    for i in 0usize..44 {
+        let w = exact(f,&pts,code[i]);
+        for h in 0usize..COUNT {
+            let p = primes[h];
+            let d = small(w.d,p);
+            let x = image[i*COUNT+h];
+            if d == 0 { assert x == p; }
+            else { assert x < p && x*d%p == small(w.n,p); }
+        }
+        if !meets(&row[0..6],w) || sixths::member(&full,w) { continue; }
+        ids[full.len()/2] = i;
+        triangles::add(&mut full,w);
+    }
+    let n = full.len()/2;
+    let mut edges = [0usize;1936];
+    let mut fail = 0usize;
+    for i in 0usize..n {
+        for j in 0usize..i {
+            let possible = passes(ids[i],ids[j],&primes,&square,&image);
+            if sixths::edge(sixths::get(&full,i),sixths::get(&full,j)) {
+                assert possible;
+                edges[n*i+j] = 1;
+            } else if !possible { fail += 1; }
+        }
+    }
+    assert fail > 0 && n > 4;
+    let mut expected = [0usize;2];
+    for i in 0usize..n {
+        for j in 0usize..i {
+            for k in 0usize..j {
+                for l in 0usize..k {
+                    let score = edges[n*i+j]+edges[n*i+k]+edges[n*i+l]+edges[n*j+k]+edges[n*j+l]+edges[n*k+l];
+                    if score >= 5 { expected[score-5] += 1; }
+                }
+            }
+        }
+    }
+    let mut live: Vec<BigInt> = vec_new();
+    let mut stats = [0usize;13];
+    recover(&row[0..6],&row[6..14],&mut image,&mut live,&mut stats[0..7]);
+    search(&row[0..6],&row[6..14],&live,&row,0,0,&mut stats[7..13]);
+    assert expected[0] == 1 && expected[1] == 0;
+    assert stats[9] == expected[0] && stats[10] == expected[1] && stats[12] == 0;
+    assert !meets(&row[0..6],sixths::get(&row,0));
+    assert !meets(&row[0..6],interpolate::Ratio { n: 0, d: 1 });
+}
+
+#[test]
+fn direct_triple_box() uses alloc {
+    let mut data = [0usize;40704];
+    let mut stats = [0usize;4];
+    let mut three: Vec<BigInt> = vec_new();
+    parabola::put(&mut three,1,1);
+    parabola::put(&mut three,3,1);
+    parabola::put(&mut three,8,1);
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&three,120,&mut data,&mut direct,&mut stats);
+    let mut found = 0usize;
+    for j in 1usize..121 {
+        for i in 0usize..241 {
+            let r = (i as i128)-120;
+            if r == 0 || fraction::gcd(r,j as i128) != 1 { continue; }
+            if j == 1 && (r == 1 || r == 3 || r == 8) { continue; }
+            let x = fraction::reduced(r,j as i128);
+            if !fraction::edge(x,fraction::reduced(1,1)) || !fraction::edge(x,fraction::reduced(3,1)) || !fraction::edge(x,fraction::reduced(8,1)) { continue; }
+            assert sixths::member(&direct,interpolate::Ratio { n: r as BigInt, d: j as BigInt });
+            found += 1;
+        }
+    }
+    assert 2*found == direct.len();
+    assert sixths::member(&direct,interpolate::Ratio { n: 120, d: 1 });
+    assert !sixths::member(&direct,interpolate::Ratio { n: 119, d: 1 });
+}

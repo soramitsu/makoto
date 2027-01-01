@@ -1,0 +1,465 @@
+use additive_data::response;
+use additive_show::show_numbers;
+use ml_draw::uniform;
+use ml_exp::exp;
+use ml_matrix::{Matrix, assemble};
+use ml_model_additive::{Additive, bias_corrected_logit_curve, curve, defaults, fit};
+use ml_model_choice::Band;
+use ml_model_family::Link;
+use ml_model_terms::Part;
+use ml_random::seeded;
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+const COLUMNS: usize = 4;
+
+/// The planted curve of variable `j`.
+fn planted(j: usize, x: f64) -> f64 {
+    if j == 0 {
+        return x;
+    }
+    if j == 1 {
+        return 6.0 * (x - 0.5) * (x - 0.5);
+    }
+    if j == 2 {
+        return 2.0 / (1.0 + exp(-(x - 0.5) * 16.0)) - 1.0;
+    }
+    0.0
+}
+
+fn mean_of(family: Family, u: f64) -> f64 {
+    match family {
+        Family::Gaussian => u,
+        Family::Binomial => 1.0 / (1.0 + exp(-u)),
+        _ => exp(0.7 * u + 1.0),
+    }
+}
+
+/// The factor of the linear predictor in `mean_of`.
+fn stretch(family: Family) -> f64 {
+    match family {
+        Family::Gaussian => 1.0,
+        Family::Binomial => 1.0,
+        _ => 0.7,
+    }
+}
+
+fn number_of(family: Family) -> f64 {
+    match family {
+        Family::Gaussian => 0.0,
+        Family::Binomial => 1.0,
+        Family::Poisson => 2.0,
+        Family::Gamma => 3.0,
+    }
+}
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { ml_real::NAN }
+}
+
+fn add(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = x[i] + v;
+    }
+}
+
+/// The share of the rows at which the band holds the planted curve of variable `j`, taken around
+/// its mean over the rows plus `more`.
+fn share_held(b: &Band, xs: &[f64], j: usize, scale: f64, more: f64) -> f64 {
+    let n = xs.len();
+    let mut mean = 0.0;
+    for i in 0..n {
+        mean = mean + scale * planted(j, xs[i]) / (n as% f64);
+    }
+    let mut held = 0.0;
+    for i in 0..n {
+        let f = scale * planted(j, xs[i]) - mean + more;
+        if cell(&b.low, i) <= f && f <= cell(&b.high, i) {
+            held = held + 1.0;
+        }
+    }
+    held / (n as% f64)
+}
+
+pub fn trial(family: Family, n: usize, noise: f64, runs: usize, seed: u64) -> Result<(), Error> {
+    experiment(family, n, noise, runs, seed, 2, false, 0, false)
+}
+
+pub fn sensitivity(n: usize, runs: usize, seed: u64) -> Result<(), Error> {
+    if runs == 0 || n == 0 {
+        return Err(Error::Domain);
+    }
+    experiment(Family::Binomial, n, 0.0, runs, seed, 2, true, 0, false)?;
+    experiment(Family::Binomial, n, 0.0, runs, seed, 4, true, 0, false)?;
+    experiment(Family::Binomial, n, 0.0, runs, seed, 2, true, 4, false)
+}
+
+pub fn adjusted(n: usize, runs: usize, seed: u64) -> Result<(), Error> {
+    if runs == 0 || n == 0 || n > 100000000 {
+        return Err(Error::Domain);
+    }
+    for s in 1..101usize {
+        if s *% s *% s *% s >= n {
+            experiment(Family::Binomial, n, 0.0, runs, seed, 2, true, s, false)?;
+            return experiment(Family::Binomial, n, 0.0, runs, seed, 2, true, s, true);
+        }
+    }
+    Err(Error::Domain)
+}
+
+fn same_band(a: &Band, b: &Band) -> bool {
+    if a.factor != b.factor {
+        return false;
+    }
+    same_words(&a.values, &b.values) && same_words(&a.low, &b.low) && same_words(&a.high, &b.high)
+}
+
+fn same_words(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        if f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_band(name: &[u8], b: &Band, xs: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    let hits = share_held(&b, &xs, 2, 1.0, 0.0);
+    let row = [hits, b.factor];
+    show_numbers(&name, &row)?;
+    show_numbers("values", &b.values)?;
+    show_numbers("low", &b.low)?;
+    show_numbers("high", &b.high)
+}
+
+fn record_fixed(x: &Matrix, y: &[f64], xs: &[f64], segments: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2), Part::Curve(3)];
+    let none: [f64; 0] = [];
+    let mut o = defaults(Family::Binomial);
+    match fit(&parts, &x, &y, &none, &none, &none, &o) {
+        Ok(f) => {
+            let b = curve(&f, 2, &xs, 0.95, false)?;
+            let flags = [
+                if f.statistics.settled { 1.0 } else { 0.0 },
+                if f.statistics.converged { 1.0 } else { 0.0 },
+                cell(&f.penalties, 1),
+            ];
+            show_numbers("smooth", &flags)?;
+            record_band("default", &b, &xs)?;
+        }
+        Err(e) => {
+            let status = [ml_error::status(e) as% f64];
+            show_numbers("smooth_refused", &status)?;
+        }
+    }
+    let paired = ml_model_additive::fixed_logit_curve(&parts, &x, &y, 2, &xs, 0.95);
+    match paired {
+        Err(e) => {
+            let status = [ml_error::status(e) as% f64];
+            return show_numbers("fixed_refused", &status);
+        }
+        Ok(q) => {
+            if q.segments != segments || !q.statistics.converged || !q.statistics.settled {
+                return Err(Error::Domain);
+            }
+            o.grid.segments = segments;
+            let penalties = [0.0, 0.0, 0.0];
+            let f = fit(&parts, &x, &y, &none, &none, &penalties, &o)?;
+            let b = curve(&f, 2, &xs, 0.95, false)?;
+            let c = bias_corrected_logit_curve(&f, &x, 2, &xs, 0.95, false)?;
+            if !same_band(&b, &q.ordinary) || !same_band(&c, &q.corrected) {
+                return Err(Error::Domain);
+            }
+            let info = [q.segments as% f64, q.statistics.freedom];
+            show_numbers("fixed", &info)?;
+            record_band("ordinary", &q.ordinary, &xs)?;
+            record_band("corrected", &q.corrected, &xs)
+        }
+    }
+}
+
+fn refusal(parts: &[Part], x: &Matrix, y: &[f64], k: usize, level: f64, expected: u8) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let xs = [0.5];
+    match ml_model_additive::fixed_logit_curve(&parts, &x, &y, k, &xs, level) {
+        Err(e) => {
+            if ml_error::status(e) == expected {
+                return Ok(());
+            }
+            Err(Error::Domain)
+        }
+        Ok(_) => Err(Error::Domain),
+    }
+}
+
+fn fixed_controls() -> Result<(), Error>
+    uses io, alloc
+{
+    let one = [Part::Curve(0)];
+    let line = [Part::Line(0)];
+    let grouped = [Part::Curve(0), Part::Curves(0, 0)];
+    let surface = [Part::Curve(0), Part::Surface(0, 0)];
+    let interaction = [Part::Curve(0), Part::Interaction(0, 0)];
+    let dependent = [Part::Curve(0), Part::Line(0)];
+    let empty: [f64; 0] = [];
+    let zero = assemble(filled(0, 0.0)?, 0, 1);
+    refusal(&one, &zero, &empty, 0, 0.95, 6)?;
+    let mut t: Vec<f64> = vec_new();
+    for i in 0..16 {
+        push(&mut t, i as% f64)?;
+    }
+    if t.len() != 16 {
+        return Err(Error::Shape);
+    }
+    let x = assemble(t, 16, 1);
+    let mut y = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    refusal(&one, &x, &empty, 0, 0.95, 5)?;
+    refusal(&one, &x, &y, 1, 0.95, 6)?;
+    refusal(&one, &x, &y, 0, 0.0, 6)?;
+    refusal(&one, &x, &y, 0, 1.0, 6)?;
+    refusal(&one, &x, &y, 0, ml_real::NAN, 6)?;
+    refusal(&line, &x, &y, 0, 0.95, 6)?;
+    refusal(&grouped, &x, &y, 0, 0.95, 6)?;
+    refusal(&surface, &x, &y, 0, 0.95, 6)?;
+    refusal(&interaction, &x, &y, 0, 0.95, 6)?;
+    refusal(&dependent, &x, &y, 0, 0.95, 6)?;
+    let xs = [0.0, 15.0];
+    let f = ml_model_additive::fixed_logit_curve(&one, &x, &y, 0, &xs, 0.95)?;
+    if f.segments != 2 || f.ordinary.values.len() != 2 || f.corrected.values.len() != 2 {
+        return Err(Error::Domain);
+    }
+    y[10] = 0.5;
+    refusal(&one, &x, &y, 0, 0.95, 6)?;
+    y[10] = ml_real::NAN;
+    refusal(&one, &x, &y, 0, 0.95, 6)?;
+    let summary = [13.0, 1.0];
+    show_numbers("controls", &summary)
+}
+
+pub fn fixed_comparison(n: usize, runs: usize, seed: u64) -> Result<(), Error> {
+    if runs == 0 || n == 0 || n > 100000000 {
+        return Err(Error::Domain);
+    }
+    fixed_controls()?;
+    let mut size = 0usize;
+    for s in 1..101usize {
+        if size == 0 && s *% s *% s *% s >= n {
+            size = s;
+        }
+    }
+    let family = Family::Binomial;
+    let mut g = seeded(seed);
+    for rep in 0..runs {
+        let mut table: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        let mut xs: Vec<f64> = vec_new();
+        for _i in 0..n {
+            let mut u = 0.0;
+            for j in 0..COLUMNS {
+                let x = uniform(&mut g);
+                push(&mut table, x)?;
+                if j == 2 {
+                    push(&mut xs, x)?;
+                }
+                u = u + planted(j, x);
+            }
+            u = u - 0.5;
+            let v = response(family, mean_of(family, u), 0.0, &mut g);
+            push(&mut y, v)?;
+        }
+        if n > 100000000 || table.len() != n * COLUMNS {
+            return Err(Error::Shape);
+        }
+        let x = assemble(table, n, COLUMNS);
+        let info = [rep as% f64, n as% f64, seed as% f64];
+        show_numbers("sample", &info)?;
+        show_numbers("x", &x.data)?;
+        show_numbers("y", &y)?;
+        record_fixed(&x, &y, &xs, size)?;
+    }
+    Ok(())
+}
+
+fn experiment(
+    family: Family,
+    n: usize,
+    noise: f64,
+    runs: usize,
+    seed: u64,
+    order: usize,
+    report: bool,
+    segments: usize,
+    adjust: bool,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed);
+    let mut o = defaults(family);
+    match family {
+        Family::Gamma => {
+            o.link = Link::Log;
+        }
+        _ => {}
+    }
+    o.grid.order = order;
+    // An ordinary regression spline. Fix a small basis for all three
+    // curves before looking at the data and estimate every coefficient.
+    let fixed = segments > 0;
+    if fixed {
+        o.grid.segments = segments;
+    }
+    let penalties = filled(if fixed { 3 } else { 0 }, 0.0)?;
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2), Part::Curve(3)];
+    let scale = stretch(family);
+    let none: [f64; 0] = [];
+    // The sums over the runs, in the order of the line that is printed.
+    // In a sensitivity study add the fraction with an infinite penalty,
+    // their contribution to coverage, the second moment of per-fit coverage
+    // and the average width. Refused fits count as zero throughout.
+    let mut sums = filled(if report { 28 } else { 24 }, 0.0)?;
+    for _run in 0..runs {
+        let mut table: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        let mut centre = 0.0;
+        for _i in 0..n {
+            let mut u = 0.0;
+            for j in 0..COLUMNS {
+                let x = uniform(&mut g);
+                push(&mut table, x)?;
+                u = u + planted(j, x);
+            }
+            u = u - 0.5;
+            centre = centre + (if scale < 1.0 { 0.7 * u + 1.0 } else { u }) / (n as% f64);
+            let v = response(family, mean_of(family, u), noise, &mut g);
+            push(&mut y, v)?;
+        }
+        if n > 100000000 || table.len() != n * COLUMNS {
+            return Err(Error::Shape);
+        }
+        let x = assemble(table, n, COLUMNS);
+        match fit(&parts, &x, &y, &none, &none, &penalties, &o) {
+            Ok(f) => {
+                if adjust {
+                    match bias_corrected_logit_curve(&f, &x, 2, &none, 0.95, false) {
+                        Ok(_) => note(&mut sums, &f, &x, n, scale, centre, true)?,
+                        Err(Error::Domain) => add(&mut sums, 23, 1.0),
+                        Err(e) => {
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    note(&mut sums, &f, &x, n, scale, centre, false)?;
+                }
+            }
+            Err(_) => add(&mut sums, 23, 1.0),
+        }
+    }
+    let r = runs as% f64;
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, number_of(family))?;
+    push(&mut out, n as% f64)?;
+    push(&mut out, noise)?;
+    push(&mut out, r)?;
+    for i in 0..sums.len() {
+        push(&mut out, cell(&sums, i) / r)?;
+    }
+    if report {
+        push(&mut out, if fixed { 0.0 } else { order as% f64 })?;
+        push(&mut out, seed as% f64)?;
+        push(&mut out, o.grid.segments as% f64)?;
+        if adjust {
+            return show_numbers("adjusted", &out);
+        }
+        return show_numbers("sensitivity", &out);
+    }
+    show_numbers("trial", &out)
+}
+
+fn note(
+    sums: &mut [f64],
+    f: &Additive,
+    x: &Matrix,
+    n: usize,
+    scale: f64,
+    centre: f64,
+    adjust: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    // 0 to 3: the bands of the four variables, 4 to 7: the same with the constant.
+    for j in 0..COLUMNS {
+        let mut xs: Vec<f64> = vec_new();
+        for i in 0..n {
+            push(&mut xs, cell(&x.data, i *% COLUMNS +% j))?;
+        }
+        let b = if adjust {
+            bias_corrected_logit_curve(&f, &x, j, &xs, 0.95, false)?
+        } else {
+            curve(&f, j, &xs, 0.95, false)?
+        };
+        let held = share_held(&b, &xs, j, scale, 0.0);
+        add(&mut sums, j, held);
+        if j == 2 && sums.len() > 24 {
+            if f.penalties.len() > 1 && f.penalties[1] == INFINITY {
+                add(&mut sums, 24, 1.0);
+                add(&mut sums, 25, held);
+            }
+            add(&mut sums, 26, held * held);
+            let mut width = 0.0;
+            for i in 0..n {
+                width = width + (cell(&b.high, i) - cell(&b.low, i));
+            }
+            add(&mut sums, 27, width / (n as% f64));
+        }
+        let c = if adjust {
+            bias_corrected_logit_curve(&f, &x, j, &xs, 0.95, true)?
+        } else {
+            curve(&f, j, &xs, 0.95, true)?
+        };
+        add(&mut sums, 4 +% j, share_held(&c, &xs, j, scale, centre));
+        // 8 to 11: found at the level 0.05, 12 to 15: the effective degrees of freedom.
+        if j < f.effects.len() {
+            let e = f.effects[j];
+            if e.chance < 0.05 {
+                add(&mut sums, 8 +% j, 1.0);
+            }
+            add(&mut sums, 12 +% j, e.freedom);
+            if j == 3 && e.chance < 0.01 {
+                add(&mut sums, 16, 1.0);
+            }
+        }
+    }
+    // The curve that does nothing came out as a line.
+    if f.penalties.len() == 3 && !(f.penalties[2] < INFINITY) {
+        add(&mut sums, 17, 1.0);
+    }
+    let s = f.statistics;
+    add(&mut sums, 18, f64_sqrt(s.dispersion));
+    if !s.settled {
+        add(&mut sums, 19, 1.0);
+    }
+    if !s.converged {
+        add(&mut sums, 20, 1.0);
+    }
+    if s.edge {
+        add(&mut sums, 21, 1.0);
+    }
+    add(&mut sums, 22, s.trials as% f64);
+    Ok(())
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The linked audit provides the Rust observer and a prepared Lean path.
+# The linked audit provides the interpreter observer of production/ and a
+# prepared Lean path.
 # Makoto orders the proofs, checks the coverage and builds their sources.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -52,8 +53,8 @@ while IFS='|' read -r action name notice <&3; do
             fi
             "$RETRY_LEDGER" coverage "$name" "$work/report" ;;
         observe)
-            "$observer" "$history/core.json" > "$work/retries"
-            "$observer" "$history/core.json" --clean > "$work/clean"
+            "$observer" retries "$history/core.json" > "$work/retries"
+            "$observer" retries "$history/core.json" --clean > "$work/clean"
             cp "$work/retries" "$history/retries.json"
             cp "$work/clean" "$history/clean.json" ;;
         compare) ledger "$@" ;;

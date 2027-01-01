@@ -1,0 +1,93 @@
+use ml_cluster_chain::{chain_sums, chain_table};
+use ml_cluster_frame::{moved, origin};
+use ml_cluster_linkage::{arranged, spanned};
+use ml_cluster_spanning::spanning;
+use ml_matrix::is_valid;
+use ml_neighbors_pairs::{pair_count, pairwise};
+use ml_vec::copied;
+
+/// Whether all numbers are from `least` to `most`.
+fn within_limits(xs: &[f64], least: f64, most: f64) -> bool {
+    let mut good: bool = true;
+    for i in 0..xs.len() {
+        good = good && xs[i] >= least && xs[i] <= most;
+    }
+    good
+}
+
+fn ward(points: &Matrix) -> Result<Linkage, Error>
+    uses alloc
+{
+    let start = origin(&points)?;
+    let near = moved(&points, &start)?;
+    if !is_valid(&near) {
+        return Err(Error::Shape);
+    }
+    if !within_limits(&near.data, -1e100, 1e100) {
+        return Err(Error::Domain);
+    }
+    let m = chain_sums(&near.data, near.rows, near.cols)?;
+    arranged(near.rows, &m)
+}
+
+fn is_euclidean(metric: &Metric) -> bool {
+    match metric {
+        Metric::Euclidean => true,
+        _ => false,
+    }
+}
+
+/// The linkage of distances that may be overwritten.
+fn cluster_table(d: &mut [f64], rows: usize, merging: Merging) -> Result<Linkage, Error>
+    uses alloc
+{
+    if rows == 0 || !within_limits(&d, 0.0, 1e150) {
+        return Err(Error::Domain);
+    }
+    if pair_count(rows) != Some(d.len()) {
+        return Err(Error::Shape);
+    }
+    match merging {
+        Merging::Single => {
+            let t = spanning(&d, rows)?;
+            spanned(rows, &t)
+        }
+        Merging::Ward => Err(Error::Domain),
+        Merging::Complete => {
+            let m = chain_table(&mut d, rows, false)?;
+            arranged(rows, &m)
+        }
+        Merging::Average => {
+            let m = chain_table(&mut d, rows, true)?;
+            arranged(rows, &m)
+        }
+    }
+}
+
+pub fn cluster(points: &Matrix, metric: &Metric, merging: Merging) -> Result<Linkage, Error> {
+    if points.rows == 0 {
+        return Err(Error::Domain);
+    }
+    match merging {
+        Merging::Ward => {
+            if !is_euclidean(&metric) {
+                return Err(Error::Domain);
+            }
+            ward(&points)
+        }
+        _ => {
+            let mut d = pairwise(&points, &metric)?;
+            let l = cluster_table(&mut d, points.rows, merging);
+            l
+        }
+    }
+}
+
+pub fn cluster_condensed(condensed: &[f64], rows: usize, merging: Merging) -> Result<
+    Linkage,
+    Error,
+> {
+    let mut d = copied(&condensed)?;
+    let l = cluster_table(&mut d, rows, merging);
+    l
+}

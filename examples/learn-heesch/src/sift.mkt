@@ -1,0 +1,266 @@
+// Every marking of the outer edges of one shape, sorted by relations instead
+// of marks. An edge has two halves, and a mark says which of them the tile
+// keeps. Two halves can face each other exactly when their states differ, so
+// a set of markings is a set of relations "same" and "different" of halves.
+//
+// At each step the search looks for a tiling, or else for a patch with the
+// wanted coronas, that breaks none of the relations known so far. All
+// markings under which every contact of that tiling works are tilers, and go
+// together. The others make some contact fail. They are split by the first
+// contact that does. When not even one patch is left, the set is empty.
+// A step limit never removes a marking.
+const FEW: usize = 4;
+// Halves of one tile, two for each of six edges a cell.
+pub const WIDTH: usize = 120;
+const NOTHING: usize = 1000;
+
+pub struct Sift {
+    pub key: u128,
+    pub n: usize,
+    pub family: usize,
+    // Wanted coronas, steps per corona search, the same once all relations
+    // are known, copies per period, steps per lattice and sets to look at.
+    pub depth: usize,
+    pub steps: usize,
+    pub last: usize,
+    pub copies: usize,
+    pub lattice: usize,
+    pub budget: usize,
+    // Sets looked at, sets of tilers, sets without a patch, sets split
+    // blindly at a limit, and sets never looked at for lack of budget.
+    pub nodes: usize,
+    pub tilers: usize,
+    pub empty: usize,
+    pub blind: usize,
+    pub missed: usize,
+    // Single markings still at a limit with every relation known, and sets
+    // with a patch and no tiling. WIDTH numbers each, 2x and 2x+1 for
+    // halves known to differ.
+    pub open: Vec<usize>,
+    pub out: Vec<usize>,
+}
+
+pub fn new(key: u128, n: usize, family: usize, depth: usize, steps: usize, last: usize,
+           copies: usize, lattice: usize, budget: usize) -> Sift {
+    Sift { key: key, n: n, family: family, depth: depth, steps: steps, last: last, copies: copies,
+           lattice: lattice, budget: budget, nodes: 0, tilers: 0, empty: 0, blind: 0, missed: 0,
+           open: vec_new(), out: vec_new() }
+}
+
+// No relation known, except that a bump or dent treats both halves alike.
+pub fn start(key: u128, n: usize, family: usize, state: &mut [usize]) {
+    let mut outer = [0usize; 60];
+    let m = edges::outer(key, n, &mut outer);
+    assert 4*m <= marked::HALF;
+    for i in 0usize..WIDTH { state[i] = NOTHING; }
+    for i in 0usize..m {
+        state[2*outer[i]] = 4*i;
+        state[2*outer[i]+1] = if family == edges::PAIRS { 4*i } else { 4*i+2 };
+    }
+}
+
+fn flip(m: usize) -> usize { if m % 2 == 0 { m+1 } else { m-1 } }
+
+pub fn known(a: usize, b: usize) -> bool { a/2 == b/2 }
+
+// Record that halves a and b are equal, or different. The caller has checked
+// that their relation is open.
+fn join(state: &mut [usize], a: usize, b: usize, equal: bool) {
+    let from = state[b];
+    let to = if equal { state[a] } else { flip(state[a]) };
+    for i in 0usize..WIDTH {
+        if state[i] == from { state[i] = to; }
+        else if state[i] == flip(from) { state[i] = flip(to); }
+    }
+}
+
+fn keep(out: &mut Vec<usize>, state: &[usize]) uses alloc {
+    assert vec_try_reserve(&mut out, WIDTH);
+    for i in 0usize..WIDTH { vec_push(&mut out, state[i]); }
+}
+
+// Whether some marking of a set keeps exactly half of its outer edge halves.
+// Every contact pairs a kept half with a missing one, and in a periodic
+// tiling every half has a contact, so no other marking can have one.
+pub fn balanced(state: &[usize], n: usize) -> bool {
+    let mut weight = [0i64; 128];
+    for i in 0usize..12*n {
+        if state[i] == NOTHING { continue; }
+        weight[state[i]/2] += if state[i]%2 == 0 { 1i64 } else { 0i64-1 };
+    }
+    // Sums that some choice of sides reaches, shifted by 128.
+    let mut sums = [0usize; 257];
+    sums[128] = 1;
+    for g in 0usize..128 {
+        let size = if weight[g] < 0 { 0-weight[g] } else { weight[g] };
+        let w = size as usize;
+        if w == 0 { continue; }
+        let mut next = [0usize; 257];
+        for x in 0usize..257 {
+            if sums[x] == 0 { continue; }
+            next[x+w] = 1;
+            next[x-w] = 1;
+        }
+        for x in 0usize..257 { sums[x] = next[x]; }
+    }
+    sums[128] == 1
+}
+
+// Turn the numbers of halves in a list of cells into the marks that one
+// marking of the set gives them.
+fn settle(given: &[usize], n: usize, marks: &[usize], cells: &mut [usize]) {
+    let mut kept = [2usize; 128];
+    for i in 0usize..12*n {
+        if given[i] == NOTHING { continue; }
+        let m = marks[i/2];
+        let side = if m == marked::BUMP || (m == marked::LEFT && i%2 == 0) ||
+                      (m == marked::RIGHT && i%2 == 1) { 1usize } else { 0usize };
+        kept[given[i]] = side;
+        kept[flip(given[i])] = 1-side;
+    }
+    for i in 0usize..cells.len() {
+        if i % 8 < 2 || cells[i] < marked::OWN { continue; }
+        let l = kept[(cells[i]-marked::OWN) % marked::HALF];
+        let r = kept[(cells[i]-marked::OWN) / marked::HALF];
+        assert l < 2 && r < 2;
+        cells[i] = if l == 1 && r == 1 { marked::BUMP } else if l == 0 && r == 0 { marked::DENT }
+                   else if l == 1 { marked::LEFT } else { marked::RIGHT };
+    }
+}
+
+pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc {
+    if t.nodes >= t.budget { t.missed += 1; return; }
+    t.nodes += 1;
+    let n = t.n;
+    let across = 12*n;
+    let mut state = [0usize; 120];
+    let mut marks = [0usize; 60];
+    let mut first = WIDTH;
+    let mut settled = true;
+    for i in 0usize..WIDTH {
+        state[i] = given[i];
+        if given[i] == NOTHING { continue; }
+        if first == WIDTH { first = i; }
+        if !known(given[first], given[i]) { settled = false; }
+    }
+    for i in 0usize..6*n {
+        marks[i] = if state[2*i] == NOTHING { marked::INNER } else { marked::halves(state[2*i], state[2*i+1]) };
+    }
+    let mirror = t.family != edges::TURNS;
+    marked::load(&mut f, t.key, n, &marks, edges::turns(t.family));
+    let none = [0usize; 0];
+    let mut outcome = corona::REACHED;
+    let mut reached = 0usize;
+    let limit = if settled { t.last } else { t.steps };
+    for target in 1usize..t.depth+1 {
+        outcome = marked::run(&mut f, &none, mirror, target, limit);
+        if outcome == corona::EXHAUSTED { t.empty += 1; return; }
+        if outcome == corona::LIMIT { break; }
+        reached = target;
+    }
+    let mut pairs: Vec<usize> = vec_new();
+    let mut tiles = false;
+    let mut c = marked::cycles(&f, t.lattice);
+    // Without a patch in hand, a few copies are enough to learn from.
+    let most = if !balanced(&state, n) { 0usize }
+               else if settled || outcome == corona::REACHED || t.copies < FEW { t.copies } else { FEW };
+    for copies in 1usize..most+1 {
+        if cycle::find(&mut c, copies) { tiles = true; break; }
+    }
+    let mut cells: Vec<usize> = vec_new();
+    if tiles {
+        marked::repeated_contacts(&f, &c, &mut pairs);
+        let place = cycle::tiles(&c);
+        let period = marked::repeated(&f, &place);
+        assert vec_try_reserve(&mut cells, period.len());
+        for i in 0usize..period.len() { vec_push(&mut cells, period[i]); }
+    }
+    else {
+        // At a limit, learn from the last patch that was reached.
+        if outcome == corona::LIMIT && reached > 0 {
+            assert marked::run(&mut f, &none, mirror, reached, limit) == corona::REACHED;
+        }
+        if reached > 0 { marked::contacts(&mut f, &mut pairs); }
+    }
+    if !tiles && outcome != corona::REACHED {
+        if settled { keep(&mut t.open, &state); return; }
+        let mut fresh = false;
+        for i in 0usize..pairs.len() {
+            if !known(state[pairs[i]/across], state[pairs[i]%across]) { fresh = true; }
+        }
+        if !fresh {
+            // Nothing to learn from, so decide any open relation.
+            t.blind += 1;
+            for i in 0usize..across {
+                if state[i] == NOTHING || known(state[first], state[i]) { continue; }
+                assert vec_try_reserve(&mut pairs, 1);
+                vec_push(&mut pairs, first*across+i);
+                break;
+            }
+        }
+    }
+    for i in 0usize..pairs.len() {
+        let a = pairs[i]/across;
+        let b = pairs[i]%across;
+        // Earlier contacts can force this one to fail. Then all that is
+        // left makes it fail.
+        if state[a] == state[b] { explore(&mut t, &mut f, &state); return; }
+        if known(state[a], state[b]) { continue; }
+        let mut next = [0usize; 120];
+        for j in 0usize..WIDTH { next[j] = state[j]; }
+        join(&mut next, a, b, true);
+        explore(&mut t, &mut f, &next);
+        join(&mut state, a, b, false);
+    }
+    if tiles {
+        // Every contact works for what is left. The checker replays the tiling
+        // for one marking, and the others only meet along the same halves.
+        t.tilers += 1;
+        choose(&state, n, 0, &mut marks);
+        settle(&given, n, &marks, &mut cells);
+        let tile = marked::described(t.key, n, &marks);
+        assert check::matched_periodic(&tile, mirror, &cells, c.a, c.b, c.d);
+        return;
+    }
+    if outcome != corona::REACHED { explore(&mut t, &mut f, &state); return; }
+    keep(&mut t.out, &state);
+}
+
+// One marking from a set. Bit i of choice picks the side of the i-th group
+// of related halves. Returns the number of groups.
+pub fn choose(given: &[usize], n: usize, choice: usize, marks: &mut [usize]) -> usize {
+    let mut groups = 0usize;
+    let mut kept = [2usize; 120];
+    for i in 0usize..12*n {
+        if given[i] == NOTHING || kept[i] != 2 { continue; }
+        for j in i..12*n {
+            if given[j] == NOTHING || !known(given[i], given[j]) { continue; }
+            let side = if given[j] == given[i] { 0usize } else { 1usize };
+            kept[j] = (side + (choice >> (groups as u32))) & 1;
+        }
+        groups += 1;
+    }
+    for i in 0usize..6*n {
+        let l = kept[2*i];
+        let r = kept[2*i+1];
+        marks[i] = if l == 2 { marked::INNER } else if l == 1 && r == 1 { marked::BUMP }
+                   else if l == 0 && r == 0 { marked::DENT }
+                   else if l == 1 { marked::LEFT } else { marked::RIGHT };
+    }
+    groups
+}
+
+// Whether a marking satisfies every relation of a set.
+pub fn inside(given: &[usize], n: usize, marks: &[usize]) -> bool {
+    let mut first = [1000usize; 128];
+    for i in 0usize..12*n {
+        if given[i] == NOTHING { continue; }
+        let m = marks[i/2];
+        let kept = m == marked::BUMP || (m == marked::LEFT && i%2 == 0) || (m == marked::RIGHT && i%2 == 1);
+        // The state its whole group would have if this half had number 2x.
+        let state = if kept == (given[i]%2 == 0) { 1usize } else { 0usize };
+        if first[given[i]/2] == NOTHING { first[given[i]/2] = state; }
+        if first[given[i]/2] != state { return false; }
+    }
+    true
+}

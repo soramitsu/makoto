@@ -1,0 +1,106 @@
+
+// Appended to a scratch copy of epoch_boundary for epoch.mkt. A row holds
+// three pairs of offsets, then the authorization in declaration order, the
+// context digest, the counted keys, the proofs and the committee root.
+fn row_word(row: &[u8], at: usize, width: usize) -> u64
+    requires at + width <= row.len() && width <= 8
+{
+    let mut n: u64 = 0;
+    for i in 0usize..width { n = n | ((row[at + i] as u64) <<% ((8 * i) as u32)); }
+    n
+}
+
+fn row_hash(row: &[u8], at: usize) -> [u8; 32]
+    requires at + 32 <= row.len()
+{
+    let mut out = [0u8; 32];
+    for i in 0usize..32 { out[i] = row[at + i]; }
+    return out;
+}
+
+fn row_span(row: &[u8], at: usize) -> Span
+    requires at + 8 <= row.len()
+{
+    Span { start: row_word(&row, at, 4) as usize, end: row_word(&row, at + 4, 4) as usize }
+}
+
+fn row_epoch(row: &[u8]) -> Epoch
+    requires row.len() == 902
+{
+    let authority = Authorization {
+        epoch: row_word(&row, 24, 8),
+        first: row_word(&row, 32, 8),
+        last: row_word(&row, 40, 8),
+        generation: row_word(&row, 48, 8),
+        network: row_hash(&row, 56),
+        authority: row_hash(&row, 88),
+        previous: row_hash(&row, 120),
+        transition: row_hash(&row, 152),
+        decision: row[184],
+        installed: row[185],
+        session: row_hash(&row, 186),
+        transcript: row_hash(&row, 218),
+    };
+    Epoch { authority: authority, layout: row_span(&row, 8), roster: row_span(&row, 16) }
+}
+
+pub fn epoch_is(d: &[u8], row: &[u8], accept: bool) -> bool
+    requires row.len() == 902
+{
+    let want = row_epoch(&row);
+    match epoch(&d, row_span(&row, 0)) {
+        Some(e) => accept && e == want,
+        None => !accept,
+    }
+}
+
+pub fn related_is(d: &[u8], before: &[u8], after: &[u8], accept: bool) -> bool
+    requires before.len() == 902 && after.len() == 902
+{
+    let a = row_epoch(&before);
+    let b = row_epoch(&after);
+    related(&d, &a, &b) == accept
+}
+
+pub fn context_is(d: &[u8], row: &[u8]) -> bool
+    requires row.len() == 902
+{
+    let s = row_span(&row, 0);
+    if s.start > s.end || s.end > d.len() { return false; }
+    let want = row_hash(&row, 250);
+    match context_hash(&d, s) {
+        Some(h) => h == want,
+        None => false,
+    }
+}
+
+pub fn context_refused(d: &[u8], start: usize, end: usize) -> bool
+    requires start <= end <= d.len()
+{
+    match context_hash(&d, Span { start: start, end: end }) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// Both arrays must be zero after the four admitted seats.
+pub fn roster_is(d: &[u8], row: &[u8], accept: bool) -> bool
+    requires row.len() == 902
+{
+    let e = row_epoch(&row);
+    match roster(&d, &e) {
+        Some(r) => {
+            let mut same = accept && r.count == 4 && r.root == row_hash(&row, 870);
+            for i in 0usize..1554 {
+                let want = if i < 204 { row[282 + i] } else { 0 };
+                if r.keys[i] != want { same = false; }
+            }
+            for i in 0usize..2976 {
+                let want = if i < 384 { row[486 + i] } else { 0 };
+                if r.proofs[i] != want { same = false; }
+            }
+            same
+        },
+        None => !accept,
+    }
+}

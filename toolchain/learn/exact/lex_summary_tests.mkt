@@ -1,0 +1,87 @@
+use lex_observed::Fit;
+use lex_select::Selection;
+use lex_summary::render;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use std::bytes::equal;
+
+fn train(rows: &[u8], family: usize, budget: BigInt, nodes: &mut Vec<Node>,
+         terms: &mut Vec<Term>, choices: &mut Vec<Candidate>) -> Option<Fit> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let table = leval_table::parse(&rows,&mut problem);
+    if problem.len() != 0 { return None; }
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() != 0 { return None; }
+    let declared: Vec<u64> = vec_new();
+    let mut policy = options::defaults();
+    policy.family = family;
+    policy.max_error = budget;
+    lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut choices,&mut problem)
+}
+
+// Only the counts and open IDs from the example probe reach the summary.
+fn selection(missed: bool) -> Selection uses alloc {
+    let mut unproved = cert_text::list();
+    if missed { cert_text::push(&mut unproved,b"model::@example4#d.example.2"); }
+    let text: Vec<u8> = vec_new();
+    let chosen = Selection { text: text, admits: 2, forbids: 1, derived: 0, unproved: unproved };
+    chosen
+}
+
+fn reference() -> Option<()> uses alloc {
+    let rows = b"{\"input_types\":[\"BigInt\",\"bool\"],\"output_type\":\"i16\",\"examples\":[[[0,false],[0,1]],[[0,true],[1,1]],[[1,false],[3,-1]],[[1,true],[4,-1]],[[2,false],[6,-3]],[[2,true],[7,-3]],[[3,false],[9,-5]],[[3,true],[10,-5]],[[4,false],[12,-7]],[[4,true],[13,-7]]]}";
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    let fit = train(&rows,options::AUTO,0,&mut nodes,&mut terms,&mut choices)?;
+    let chosen = selection(false);
+    let text = render(b"model::predict",b"rows",&fit,&nodes,&terms,&choices,&chosen,16,14)?;
+    assert equal(&text,b"examples → model::predict using an affine model\nTraining: 8 of 8 inputs exact, maximum error 0, total error 0.\nHoldout: 2 of 2 inputs exact, maximum error 0, total error 0.\nProved for every input of the declared types: the result equals the generated formula (14 obligations).\nContract examples: kept 3 of 16 candidates from observations.\nChecked package and learn.json written to rows\n");
+    Some(())
+}
+
+#[test]
+fn typed_table_summary_matches_the_published_output_with_a_holdout() uses alloc {
+    assert reference() == Some(());
+}
+
+fn approximate() -> Option<()> uses alloc {
+    let rows = b"{\"input_types\":[\"BigInt\"],\"output_type\":\"BigInt\",\"examples\":[[0,0],[1,\"2923003274661805836407369665432566039311865085952\"]]}";
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    let fit = train(&rows,options::CONSTANT,1BigInt << 160,&mut nodes,&mut terms,&mut choices)?;
+    let chosen = selection(true);
+    let text = render(b"m::estimate",b"my models/out",&fit,&nodes,&terms,&choices,&chosen,6,7)?;
+    assert equal(&text,b"examples → m::estimate using a constant model\nTraining: 0 of 2 inputs exact, maximum error 1461501637330902918203684832716283019655932542976, total error 2923003274661805836407369665432566039311865085952.\nHoldout: none, there are too few observations to set any aside.\nProved for every input of the declared types: the result equals the generated formula (7 obligations).\nContract examples: kept 3 of 6 candidates from observations, 1 did not prove.\nChecked package and learn.json written to my models/out\n");
+    Some(())
+}
+
+#[test]
+fn empty_holdout_keeps_full_decimal_errors_and_counts_rejected_examples() uses alloc {
+    assert approximate() == Some(());
+}
+
+fn formatted(fit: &Fit, nodes: &[Node], terms: &[Term], choices: &[Candidate],
+             chosen: &Selection, n: usize) -> Option<()> uses alloc {
+    let _message = render(b"m::f",b"out",&fit,&nodes,&terms,&choices,&chosen,6,n)?;
+    Some(())
+}
+
+fn refusals() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    let fit = train(b"[[0,1],[1,1]]",options::CONSTANT,0,&mut nodes,&mut terms,&mut choices)?;
+    let chosen = selection(false);
+    let none: Vec<Candidate> = vec_new();
+    assert formatted(&fit,&nodes,&terms,&none,&chosen,7) == None;
+    assert formatted(&fit,&nodes,&terms,&choices,&chosen,0) == None;
+    Some(())
+}
+
+#[test]
+fn a_missing_model_or_empty_proof_cannot_produce_a_success_summary() uses alloc {
+    assert refusals() == Some(());
+}

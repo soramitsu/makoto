@@ -1,0 +1,142 @@
+use ml_buffer::Buffer;
+use ml_paint::Rgba;
+
+/// A writer of JSON for a data block in a page. It puts the commas. Whoever calls it opens and closes the
+/// objects and lists in pairs, and writes a name before each value of an object.
+pub struct Json {
+    pub out: Buffer,
+    /// Whether the next value needs a comma before it.
+    pub more: bool,
+}
+
+pub fn json() -> Json
+    ensures result.out.data.len() == 0 && !result.out.full && !result.more;
+
+example json() == Json { out: Buffer { data: [], full: false }, more: false };
+example json() != Json { out: Buffer { data: [], full: false }, more: true };
+
+impl Json {
+    /// Begin or end an object or a list with one of the bytes `{`, `}`, `[` and `]`.
+    pub fn open(&mut self, bracket: u8)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+    pub fn close(&mut self, bracket: u8)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// The name of the next value.
+    pub fn name(&mut self, name: &[u8])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// A number with all its digits. A NaN becomes `null`, and an infinite one `1e999`, which JavaScript
+    /// reads as infinite.
+    pub fn number(&mut self, x: f64)
+        uses alloc;
+
+    pub fn whole(&mut self, n: usize)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn truth(&mut self, x: bool)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// Text, escaped by `ml_html_text::put_quoted`.
+    pub fn text(&mut self, text: &[u8])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// A colour as `["#0072b2",1]`, with the opacity in the second place.
+    pub fn color(&mut self, c: Rgba)
+        uses alloc;
+}
+
+example Json::open(
+    Json { out: Buffer { data: [91, 49], full: false }, more: true } => Json {
+        out: Buffer { data: [91, 49, 44, 123], full: false },
+        more: false,
+    },
+    123,
+);
+example Json::open(
+    Json { out: Buffer { data: [65], full: false }, more: false } => Json {
+        out: Buffer { data: [], full: false },
+        more: false,
+    },
+    123,
+) forbids ();
+example Json::close(
+    Json { out: Buffer { data: [123], full: false }, more: false } => Json {
+        out: Buffer { data: [123, 125], full: false },
+        more: true,
+    },
+    125,
+);
+example Json::close(
+    Json { out: Buffer { data: [65], full: false }, more: false } => Json {
+        out: Buffer { data: [], full: false },
+        more: false,
+    },
+    125,
+) forbids ();
+example Json::name(
+    Json { out: Buffer { data: [123], full: false }, more: false } => Json {
+        out: Buffer { data: [123, 34, 97, 34, 58], full: false },
+        more: false,
+    },
+    "a",
+);
+example Json::name(
+    Json { out: Buffer { data: [65], full: false }, more: false } => Json {
+        out: Buffer { data: [], full: false },
+        more: false,
+    },
+    "a",
+) forbids ();
+example Json::whole(
+    Json { out: Buffer { data: [91, 48], full: false }, more: true } => Json {
+        out: Buffer { data: [91, 48, 44, 49, 50], full: false },
+        more: true,
+    },
+    12,
+);
+example Json::whole(
+    Json { out: Buffer { data: [65], full: false }, more: false } => Json {
+        out: Buffer { data: [], full: false },
+        more: false,
+    },
+    12,
+) forbids ();
+example Json::truth(
+    Json { out: Buffer { data: [], full: false }, more: false } => Json {
+        out: Buffer { data: [116, 114, 117, 101], full: false },
+        more: true,
+    },
+    true,
+);
+example Json::truth(
+    Json { out: Buffer { data: [65], full: false }, more: false } => Json {
+        out: Buffer { data: [], full: false },
+        more: false,
+    },
+    true,
+) forbids ();
+example Json::text(
+    Json { out: Buffer { data: [], full: false }, more: false } => Json {
+        out: Buffer { data: [34, 97, 34], full: false },
+        more: true,
+    },
+    "a",
+);
+example Json::text(
+    Json { out: Buffer { data: [65], full: false }, more: false } => Json {
+        out: Buffer { data: [], full: false },
+        more: false,
+    },
+    "a",
+) forbids ();
+
+/// Append a colour as `ml_svg` writes it: `#rrggbb`, or `#rgb` where that is the same.
+pub fn put_color(b: &mut Buffer, c: Rgba)
+    uses alloc;

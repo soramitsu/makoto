@@ -1,54 +1,65 @@
 # Interpreter checks for the embedded arithmetic kernel
 
-[frame_replay.sh](frame_replay.sh) runs five Makoto source readers, builds
-the 43 Lean modules reachable from `RuntimeRefinement` and checks each
-module again with `leanchecker`. The [Makoto replay package](frame_replay/src)
-collects the reviewed sources, orders their imports and validates both
-fresh and archived evidence. The source projections leave the generated
-Lean definitions and audited kernel digest unchanged.
+[frame_replay.sh](frame_replay.sh) compares the Makoto code that runs the
+arithmetic checker with its model, builds the 46 Lean modules reachable
+from `RuntimeRefinement` and checks each module again with `leanchecker`.
+The [Makoto replay package](frame_replay/src) collects the reviewed
+sources, orders their imports and validates both fresh and archived
+evidence.
 
 ## Interpreter checks
 
-* [runtime_rvalues](../NativeProof/runtime_rvalues.sh) follows the
-  lifetime-bearing slot type. Borrowed values are read through an
-  immutable reference and are cloned before mutation.
-* [runtime_frames](../NativeProof/runtime_frames.sh) checks that
-  taking a borrowed slot clears the old slot and clones its value,
-  while a shared snapshot detaches on write. It checks the split
-  between root lookup and projection, shared argument binding,
-  writeback, the call path and the continuation stack.
-* [runtime_entry](../NativeProof/runtime_entry.sh) checks the
-  complete validation work list and the shape and type-stripping
-  functions. It checks how explicit depth limits reach the machine.
-* [runtime_refinement](../NativeProof/runtime_refinement.sh) checks
-  initial depth settings, explicit overrides and cache invalidation.
-* The [arithmetic reader](../NativeProof/runtime_arithmetic.sh) compares
-  symbolic word operations with the independent Rust harness. It checks
-  the optional comparison observer and its disabled initial state.
+[One reader](../NativeProof/host_call/README.md) serves the five scripts.
+It compares the driver `np_kernel` and `np_audited` in
+`toolchain/nativeproof` and the interpreter in `toolchain/interp` with
+[the reviewed list](../NativeProof/host_call/reviewed.txt).
 
-A recursive child call can now reuse a frame for certain borrowed
-structs. The frame audit checks the eligibility guard, the initially
-empty fold stack, the depth calculation, the fresh eligibility cache
-and the dispatch that can create or resume suspended folds.
+* [runtime_entry](../NativeProof/runtime_entry.sh) lifts the step and
+  depth limits and both tests against them.
+* [runtime_frames](../NativeProof/runtime_frames.sh) lifts the bounds test
+  and the stored index. The slot, place, argument and return functions are
+  compared as a whole.
+* [runtime_arithmetic](../NativeProof/runtime_arithmetic.sh) and
+  [runtime_rvalues](../NativeProof/runtime_rvalues.sh) lift the word
+  operations. [HostWord](../NativeProof/HostWord.lean) proves them equal to
+  the word model for every pair of words.
+* [runtime_refinement](../NativeProof/runtime_refinement.sh) lifts the
+  verdict and checks that nothing but the driver changes the settings of
+  its interpreter.
+
 [CoreDecode.type](../NativeProof/CoreDecode.lean) permits only scalars,
-word arrays and word slices as locals of the four decoded functions.
-The first-local struct test therefore rules out the fold path for
-this fragment. This reasoning specializes the audit to the kernel.
-It does not verify the compact recursive implementation on trees.
+word arrays and word slices as locals of the four decoded functions. So no
+argument of the checker is a struct, and no frame gets the mark that lets a
+fold go below the depth limit. This reasoning specializes the audit to the
+checker. It does not verify the interpreter on other programs.
+
+The comparison establishes that the code is the reviewed one. That the
+frame model describes this code is a review and not a theorem.
 
 ## Measured checks
 
-* All 43 modules imported by or including
-  [RuntimeRefinement](../NativeProof/RuntimeRefinement.lean) compile
-  with warnings as errors and pass `leanchecker`.
-* The frame reader rejects 17 frame changes and four fold changes.
-  The slot reader refuses nine slot changes and a changed carrier.
-  Entry checks reject 19 changes. Bounds, shifts and the step gate
-  also produce deliberately different models.
-* The current refinement reader refuses 31 source changes. An extra
-  early rejection gives the same acceptance rule. Each of five changed
-  outcome conversions builds its source module and then fails in
-  the downstream `RuntimeRefinement` proof.
+* The [controls](../NativeProof/host_call/changes.json) change one line of
+  the source. The reader refuses 84 of them and lifts 17 into a different
+  model. Two changes of comments and layout give the same model.
+* Each of five changed outcome conversions builds its source module and
+  then fails in the downstream `RuntimeRefinement` proof.
+* The replay itself has not been rerun since the host changed from Rust to
+  Makoto. The digest in [current.sha256](frame_replay/current.sha256) is
+  that of the last report about the Rust host. A new one needs the full
+  run and a review.
+
+### Record of revision 48cecfbf
+
+Until this revision the host was the Rust interpreter in
+`crates/makoto-interp` and `kernel::check` in `crates/kamotsu`. Nothing
+runs these checks any more. The last replay compiled 43 modules, all
+accepted by `leanchecker`. Its readers rejected 17 frame changes, four fold
+changes, nine slot changes, a changed carrier and 19 entry changes. The
+refinement reader refused 31 changes, and an extra early rejection gave the
+same acceptance rule. All five changed outcome conversions failed in
+`RuntimeRefinement`. The symbolic word operations matched a compiled Rust
+harness. That interpreter shared arrays between slots and copied them
+before a write, and it could suspend a fold in the frame of its caller.
 
 ## From the frame stack to the arithmetic checker
 
@@ -192,8 +203,8 @@ the caller and restoring its mutable roots.
 to tagged executions with the same iteration count, result, statement
 count and final slots. Acceptance on generated inputs is equivalent to
 `Cursor.agrees`. This covers the arithmetic fragment with contracts
-disabled. Connecting Rust control flow, primitive operations and
-reference behavior to these signals and transitions remains open.
+disabled. [The machine of the interpreter](#the-machine-of-the-interpreter)
+connects these drivers with `toolchain/interp`.
 
 ### Source values and the pinned kernel
 
@@ -267,8 +278,6 @@ choice of fresh addresses cannot change the verdict or statement count.
 
 The [pinned criterion](frame_raw_events.lean.inc) reduces `Raw.covered`
 to a successful computation on each accepting generated request.
-Connecting those computations to all real Rust executions still
-requires a proof of the Rust operations and control flow.
 
 The [slot invariant](FrameVectorOriginSlots.lean) restricts slots
 reachable from owned entry values to uninitialized slots, owned
@@ -280,6 +289,60 @@ Consequently [the borrowed first-slot test](FrameVectorOriginGuard.lean)
 for fold descent always fails in this model. Every recorded row of
 a successful run comes from such a state.
 
+### The machine of the interpreter
+
+The drivers above keep a stack of blocks in every frame and tag each slot
+as owned, shared or borrowed. `toolchain/interp` does neither. These
+modules describe what it does.
+
+* [The code](FrameFlatCode.lean) is the list of words that
+  `int_body.mkt` makes of a function body. A branch adds the target of its
+  other side and a jump, a loop adds its top, a slot, the test, the exit
+  and the jump back. A frame has one position in this code.
+* [The machine](FrameFlatMachine.lean) is the loop of
+  `int_exec.mkt::run_frames` with contracts disabled. One step is one pass.
+  Every statement and every loop top costs one tick.
+* [The storage](FrameFlatStorage.lean) is that of `int_state.mkt` and
+  `int_heap.mkt`. A scalar stays in its slot. An array with elements is a
+  block with a count of its holders. A copy or a shared loan adds a holder
+  and copies nothing. A mutable argument leaves the slot of the caller and
+  comes back at the return, before the result is stored. An indexed write
+  works in place exactly for a single holder and otherwise in a new block.
+  The host holds the two arrays that it passed.
+
+[Each pass of the block driver](FrameFlatSimulation.lean) is one pass of
+the machine or none. The driver removes a finished block in a pass of its
+own, for which the machine has a pass only if its code has a jump there. So
+the machine needs fewer passes. [FrameFlatExact](FrameFlatExact.lean)
+proves for any two word arrays, any heap in which they stand, any choice of
+new blocks and any further holders of the host:
+
+* at the bound of 50,000,001 passes and at every larger allowance the
+  verdict, the statement count and the absence of a result are those of the
+  source-value driver,
+* a verdict within any smaller allowance is this same verdict,
+* the typed evaluator reports that verdict and count, and `Refines` follows
+  for calls whose acceptances are runs of this machine.
+
+Unlike the vector driver above, the machine and the block driver can differ
+at an allowance too small for one of them.
+[Every reachable slot](FrameFlatOrigin.lean) is empty, a scalar, an array
+without elements or a block of words.
+
+[The rows](FrameFlatTrace.lean) that the diagnostic program prints can be
+read back in one way only. Two slots have the same number in a row exactly
+when they hold the same block, and the recorded count of a block is the
+number of its holders, on which the next write decides.
+[Replay](FrameFlatReplay.lean) takes a row only at the state that has this
+row. It accepts exactly the rows that the model prints, and for generated
+inputs a replay for every acceptance is equivalent to the open premise
+below. [The pinned instance](frame_flat_pinned.lean.inc) applies all of
+this to the four kernel functions and to the twelve recorded calls.
+
+That this machine describes the text of `toolchain/interp` is a review and
+not a theorem. The [reader](../NativeProof/host_call/README.md) ties the
+review to the text, and the comparisons below test it.
+
 ### Recorded matrix calls
 
 The [observations](FrameRawObserved.lean) give the request, returned
@@ -287,8 +350,8 @@ Boolean and statement count of each of twelve calls. They define a
 finite call relation without consulting either evaluator. The
 [pinned replay](frame_raw_records.lean.inc) proves every result by
 evaluating the ordinary source-value driver in Lean and checking the
-proof in the kernel. A separate Rust comparison requires identical
-outputs from the same inputs. The proof of `Observed.covered` therefore
+proof in the kernel. A separate comparison with the interpreter requires
+identical outputs from the same inputs. The proof of `Observed.covered` therefore
 needs no supplied history for this finite relation.
 
 The one-column request with cells `[1,1,0]` and weight 1 returns true
@@ -305,14 +368,14 @@ The [scalar batch](frame_raw_scalar.lean.inc) instantiates
 `ScalarHost.Source` with these observations. Both matrices replay under
 one common fuel bound, including the zero-weight extensions. This
 discharges the interpreter premise for these calls only. Establishing
-which calls every Rust verifier release makes remains separate.
+which calls the verifier makes for every release remains separate.
 
-The open obligation is `Raw.covered` for Rust. Every real accepting
-invocation on host-generated inputs must yield an accepting history of
-the source-value driver. This requires a semantics of Rust control flow,
-primitive execution and memory effects, including the contents of
-shared and borrowed slots. The type preservation theorem starts from
-the extracted Core program.
+The open obligation is `Raw.covered` for the interpreter. Every real
+accepting invocation on host-generated inputs must yield an accepting
+history of the source-value driver. This requires a semantics of the
+Makoto that `toolchain/interp` is written in, of the C program that the
+compiler makes of it, and a proof that its loop is the machine above. The
+type preservation theorem starts from the extracted Core program.
 
 ### Executing a scalar release
 
@@ -342,7 +405,7 @@ covered storage histories has such an execution. For a separately
 accepted release, `required` reduces the remaining interpreter check
 to the accepting inputs in that release's regenerated list. Agreement
 on unrelated calls is unnecessary. The proof does not establish that
-the Rust verifier uses these package fields and sends those requests.
+the verifier uses these package fields and sends those requests.
 
 ### Controls and replay
 
@@ -360,34 +423,34 @@ parameters among four arguments, and a result overwriting a restored
 root. Reusing a consumed slot or referring to a truncated slot fails.
 
 The [slot controls](FrameSlotControls.lean) compute both returns with
-storage tags. The [Rust comparison](frame_slots.sh) extracts the
-interpreter's `Slot` methods and `operand_slot` from the same snapshot
-as the source readers. A [small harness](frame_slots.rs.in) supplies
-value and frame carriers. It compares storage tags and contents for 94
-examples, including empty arrays, the maximum word, past-end writes
-and non-executable slots. Replacing a shared loan's snapshot with a
-plain clone changed 30 rows.
+storage tags. [Their 94 cases](FrameFlatControls.lean) with the storage of
+the interpreter have the same values at every place, which Lean checks, and
+their own rows for what a slot is made of. They include empty arrays, the
+maximum word, writes past the end and slots without a value. The
+[comparison](frame_slots.sh) runs a [small program](observers/frame_slots.mkt)
+that calls the unchanged functions `operand`, `write_place`, `callee_frame`
+and `complete`. All 94 rows matched. It then builds changed copies of one
+module each. Without the new holder of a copy 18 rows changed, and
+with a write that ignores the other holders 54.
 
 The [ownership controls](FrameHeapControls.lean) exercise 192 arrangements
-of locals, suspended callers and saved snapshots with strong references
-only. They compare owner counts, pointer equality and payloads before
-and after a write. The Rust methods matched every row. Copying each
-snapshot into a separately allocated `Arc` preserved all 94 tag and
-payload cases but changed 189 ownership rows. These checks cover the
-extracted methods on these examples only.
+of a block that is also held in the same frame, in a waiting frame and by
+the host. They compare its count, the identity of the block and the words
+before and after a write. All rows matched. A copy in a block of its own
+left the 94 cases as they were and changed 189 of the 192. These
+checks cover the functions on these examples only.
 
-Pass `--events` for the [full interpreter control](frame_events.rs).
+Pass `--events` for the [full interpreter control](observers/s1_vm.mkt).
 The earlier nine-tick sample is a model example. Its uninitialized
 result on a path with no loop iterations prevents ordinary validation.
 The [validated example](FrameEventControls.lean) initializes a result
 before the loop, uses a fresh call temporary and writes the answer back
 before the next iteration. The helper clears its mutable parameter.
 
-The [comparison](frame_events.sh) builds `makoto-interp` offline in
-a fresh Cargo target. Set `FRAME_EVENT_DEPS` to a trusted matching
-`target/debug/deps` directory to reuse the three libraries instead.
-The eight Rust runs matched Lean on the Boolean, statement count and
-final mutable referent. A skipped loop took four statements. A direct
+The [comparison](frame_events.sh) builds the observer of the Makoto
+interpreter with the compiler named by `MAKOTO_SEED`. Set `S1_RUNS` to a
+trusted matching observer to reuse it instead. Eight runs of the interpreter matched Lean on the
+Boolean, statement count and final mutable referent. A skipped loop took four statements. A direct
 return took nine and a conditional return took ten. Lower limits
 stopped eight executions at the step bound and four at the depth bound.
 The validator also rejected four variants that used the call temporary
@@ -395,7 +458,7 @@ after a potentially empty loop.
 
 Run the [simulation replay](frame_simulation.sh) with the same tools as
 the frame audit. It reruns the five source readers and checks 44
-additional modules with 917 theorem declarations over 43 prerequisites.
+additional modules with 917 theorem declarations over 46 prerequisites.
 To reuse trusted objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
 The driver compares each reused module's source with the fresh closure.
@@ -405,73 +468,49 @@ bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
 ```
 
 For the [source-value replay](frame_raw.sh), run the following command
-with the same Kamotsu and an offline Cargo cache. Omit `--checked` to
-rebuild the 84 prerequisite modules. Pass `--runner PATH` to reuse a
-frozen `native_kernel_audit` executable from this source revision.
+with the same Kamotsu. Omit `--checked` to rebuild the 88
+prerequisite modules. Pass `--runner PATH` to reuse the runner that
+[production_kernel_runner](../NativeProof/production/tools.sh) built from
+this source revision.
 
 ```sh
 bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 1,031 theorem declarations in 38 modules, including
+The audit checked 1,458 theorem declarations in 48 modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
-comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
-statement counts matched both Lean drivers. The cases include a wide product, a
+comparison](frame_raw_trials.lean.inc), all twelve verdicts and statement
+counts of the interpreter matched both Lean drivers. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
 
 Append `--passes` to compare the state before each pass. The
-[observer](frame_passes.rs.in) runs in a private copy of the Rust
-interpreter. It records ticks, active and suspended frames, parameter
-counts, pending writebacks, block lengths and positions, loop phases,
-slot tags and typed values. It numbers shared allocations by first
-appearance and records their strong counts without cloning them.
+[comparison](frame_passes.sh) inserts one call into a private copy of
+`run_frames`. [The inserted module](observers/frame_rows.mkt) prints the
+statement count and for each live frame its function, parameter count, what
+its return owes to the caller, position and slots, with a number, the
+count and the words of each block. The answers have to be those of the
+unchanged interpreter.
 
-The [trace proof](FrameVectorTrace.lean) shows that recording leaves
-the vector result unchanged. Each successful trace has one row for
-each event on its path. The [reader](frame_passes.lean.inc) and
-[comparison](frame_passes.sh) require identical rows and compare both
-outputs with the independent uninstrumented adapter.
+The [reader](frame_passes.lean.inc) first compares the code that the
+interpreter made of the four kernel functions with that of the model. It
+requires the rows of the model, refuses each row with one number more or
+less, and replays the rows. Beside them it runs the vector driver and
+compares statement counts, frames, pending returns and all values in each
+of its passes.
 
-The [row decoder](FrameVectorReadStack.lean) reads the counted
-[fields](FrameVectorReadParts.lean) from each Rust row. For every
-[checked execution](FrameVectorReadEvents.lean), the row determines
-the recorded stack, including all pending transfers and typed slot
-contents. An extra suffix is rejected. A matching cursor records
-the block length and position or loop phase. The code in a block
-still comes from the pinned program.
+The twelve controls matched in all 1,842 rows and 2,162 passes of the
+driver, the eleven calls of the loop package in 18,078 rows and 20,517
+passes. The driver counts and all statement counts are those recorded for
+the Rust interpreter. The reader refused two edits of every row, 39,840 in
+all. With a separate copy in place of every shared block all twelve answers
+stayed the same and 276 rows changed. Replay refused them.
 
-The [parser proof](FrameVectorReadExact.lean) shows that re-encoding
-any successfully decoded row recovers the original words. No proper
-prefix or extension of that row is accepted. [Replay](FrameVectorReadReplay.lean)
-consumes the supplied Rust observations in order. At each active state
-it checks that the decoded row encodes the current stack, then computes
-the next state from the pinned program. Returning requires an empty
-input. A successful replay uniquely determines the rows, tick count
-and answer. Conversely, every successful run from a checked entry with
-well-sized arguments has a replay at the same budget.
-
-The [alias proof](FrameVectorReadAliases.lean) shows that two live
-slots receive the same sharing index exactly when they hold the same
-allocation, including across frames. Injectively renumbering the
-shared addresses and transporting the heap contents preserves the
-entire row. The proof places no requirement on absolute addresses.
-
-The 12 controls matched all 2,162 rows. Replacing a shared loan's
-snapshot with a plain clone preserved every answer and tick count
-but changed 371 rows. Replay rejected that trace. With `--release`,
-the eleven loop package calls matched all 20,517 rows. The reader rejected every row with
-one extra word or its last word removed, 45,358 edits in total.
-This checks the recorded fields on these executions. It leaves the general Rust semantics proof open.
-
-The comparison builds `makoto-front` and `makoto-interp` offline in a
-private target. Set `FRAME_PASS_DEPS` to reuse trusted Rust libraries
-from a matching `target/debug/deps` directory. The two independent
-observations are under `passes/controls` and `passes/release` in the
-work directory.
+This checks the recorded fields on these executions. It leaves the general
+proof open.
 
 For the batch and package theorems, append `--scalar` and supply
 checked objects for the scalar imports too. After running
@@ -482,16 +521,17 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 1,095 declarations across 42 modules,
-reusing 258 prerequisites after comparing their sources. Omit both
+Without the ten modules of the interpreter's machine, the scalar run
+checked 1,095 declarations across 42 modules, reusing 258 prerequisites
+after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
 
-### Comparing a release with Rust
+### Comparing a release with the interpreter
 
 The [release comparison](frame_raw_compare.lean.inc) takes a nonempty
 scalar release and runs the executable replay in Lean. It submits each
-transported request to the Rust audit adapter and compares every answer
-and statement count. This control is independent of the general kernel
+transported request to the interpreter and compares every answer and
+statement count. This control is independent of the general kernel
 theorem. It does not trace the verifier's own choice of requests.
 
 To reproduce the loop control from the repository root, use the same
@@ -503,7 +543,7 @@ example uses an unreviewed local release in a temporary package.
 ```sh
 s1=formal/lean/audit/S1
 work=$(mktemp -d)
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 cp -R "$s1/fixture" "$work/loop"
 cp "$s1/entry_loop/main.mkt" "$work/loop/src/main.mkt"
 : > "$work/loop/src/main.spec.mkt"
@@ -525,8 +565,9 @@ bash "$s1/frame_raw.sh" --work "$work/compared" --jobs 2 --passes \
 The separate locked build and verification reproduced the original
 lock, Ofuda, artifact and six evidence files byte for byte.
 Both routes accepted the six original receipts and generated the same
-eleven requests. The answers and counts matched Rust on all eleven,
-with 635 to 3,085 statements per call and 15,705 in all. Changes to
+eleven requests. The answers and counts of the interpreter matched on all
+eleven, with 635 to 3,085 statements per call and 15,705 in all. The Rust
+interpreter had given the same numbers. In its run, changes to
 the Prelude, a Core argument, the Ofuda entry name and an evidence
 file failed. Removing a receipt also failed. A changed statement count
 failed the comparison. The successful request and response logs are
@@ -586,10 +627,11 @@ bash "$s1/frame_receipts.sh" --work "$work/inputs" --checked "$work/compared/lea
 ```
 
 Use a fresh work directory with `structured` for the second route.
-Omit `--checked` to rebuild the scalar frame proofs. By default Cargo
-builds the observer and the independent interpreter adapter offline.
-Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
-library test binary and `native_kernel_audit` from the same frozen
+Omit `--checked` to rebuild the scalar frame proofs. By default the script
+builds the observer and the interpreter adapter from the Makoto sources of
+this checkout. Pass `--observer PATH` to reuse a program that
+`toolchain/nativeproof/observe/build.sh` built, and `--runner PATH` to reuse
+the `kernel_runner` of an earlier run. Both must come from the same frozen
 source revision. The toolchain identity must match the release.
 
 The replay checked 87 theorem declarations across six modules over
@@ -602,9 +644,8 @@ records and swapped receipts. The per-receipt JSON is in
 
 ## Reproduction
 
-For a fresh run use Kamotsu built from this checkout, Rust with the
-2024 edition, Lean 4.30.0 and `leanchecker`. Run from the repository
-root using a new working directory.
+For a fresh run use Kamotsu built from this checkout, Lean 4.30.0 and
+`leanchecker`. Run from the repository root using a new working directory.
 
 ```sh
 work=$(mktemp -d)
@@ -612,10 +653,10 @@ bash formal/lean/audit/S1/frame_replay.sh --work "$work/replay" --jobs 2
 bash formal/lean/audit/S1/frame_replay.sh --archive "$work/replay"
 ```
 
-The driver snapshots the 168 reviewed source files and its launcher,
-then compares them again after execution. These include the Rust files
-in Core and the interpreter, the kernel entry point, the 43 proof modules,
-the reader packages and their fixtures. The report binds the five reader
+The driver snapshots the reviewed source files and its launcher, then
+compares them again after execution. These include the modules of the
+toolchain directories in which the reader looks, the 46 proof modules, the
+reader package and its data. The report binds the five reader
 logs, proof records and mutation transcript. Each changed proof gets a
 fresh temporary directory. The current report SHA-256 is in
 [current.sha256](frame_replay/current.sha256).

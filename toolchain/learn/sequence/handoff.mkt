@@ -1,0 +1,156 @@
+// One channel adds the position to a copy of the previous row. The
+// others exchange values in pairs or copy themselves. None may read
+// the stamped channel, so clipping it cannot affect the next step.
+pub struct Plan {
+    pub channels: usize,
+    pub stamp: usize,
+    pub even: [usize;8],
+    pub odd: [usize;8],
+}
+
+pub fn plan(model: &[u64]) -> Option<Plan> uses alloc {
+    if model.len() != decoder::WORDS || model[0] > 4 { return None; }
+    let width = model[0] as usize;
+    if !decoder::valid(&model,width) { return None; }
+    let n = model[1] as usize;
+    let mut stamp = n;
+    let mut even = [0usize;8];
+    let mut odd = [0usize;8];
+    for c in 0usize..n {
+        let start = 128+14*c;
+        if model[start+13] != 255 { return None; }
+        for j in 0usize..width {
+            if model[start+j] != 255 { return None; }
+        }
+        let mut source = n;
+        for j in 0usize..n {
+            let weight = model[start+width+j];
+            if weight == 255 { continue; }
+            if weight != 256 || source != n { return None; }
+            source = j;
+        }
+        if source == n { return None; }
+        odd[c] = source;
+        let step = model[start+width+n];
+        if step != 255 {
+            if step != 256 || stamp != n { return None; }
+            stamp = c;
+        }
+    }
+    if stamp == n { return None; }
+    for c in 0usize..n {
+        if odd[c] == stamp { return None; }
+        even[c] = odd[odd[c]];
+        if c == stamp {
+            // At index zero the initial head itself must agree with
+            // the base selected by the two-step projection.
+            for j in 0usize..14 {
+                if model[16+14*c+j] != model[16+14*even[c]+j] { return None; }
+            }
+        } else if even[c] != c { return None; }
+    }
+    Some(Plan { channels: n, stamp: stamp, even: even, odd: odd })
+}
+
+// The caller supplies the initial bytes and checks its length head.
+// The byte-length decoder has at most 255 rows, indexed 0 through 254.
+pub fn project(p: &Plan, initial: &[u8], index: usize, out: &mut [u8]) -> bool {
+    if p.channels > 8 || p.stamp >= p.channels || initial.len() != p.channels
+        || out.len() < p.channels || index >= 255 { return false; }
+    for c in 0usize..p.channels {
+        let source = if index%2 == 0 { p.even[c] } else { p.odd[c] };
+        if source >= initial.len() { return false; }
+        let mut x = initial[source] as usize;
+        if c == p.stamp { x += index; }
+        out[c] = if x > 255 { 255u8 } else { x as u8 };
+    }
+    true
+}
+
+// The middle channel is stamped. Its even and odd bases both vary.
+fn example_model() -> [u64;240] uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 3;
+    m[2] = 256;
+    m[16] = 256;
+    m[31] = 256;
+    m[45] = 256;
+    m[132] = 256;
+    m[144] = 256;
+    m[147] = 256;
+    m[158] = 256;
+    m
+}
+
+fn replay() -> Option<()> uses alloc {
+    let m = example_model();
+    let p = plan(&m)?;
+    let even = [0usize,2,2];
+    let odd = [2usize,0,0];
+    assert p.channels == 3 && p.stamp == 1;
+    for i in 0usize..3 { assert p.even[i] == even[i] && p.odd[i] == odd[i]; }
+    let other = [0u8,1,100,254,255];
+    let mut row = [0u8;3];
+    for n in 0usize..256 {
+        for k in 0usize..other.len() {
+            let ctx = [n as u8,other[k]];
+            let initial = [n as u8,other[k],other[k]];
+            let bytes = decoder::predict(&m,&ctx)?;
+            assert bytes.len() == n*3;
+            for i in 0usize..n {
+                assert project(&p,&initial,i,&mut row);
+                for j in 0usize..3 {
+                    assert row[j] == bytes[3*i+j];
+                }
+                let x = if i%2 == 0 { n } else { other[k] as usize };
+                let y = if i%2 == 0 { other[k] as usize } else { n };
+                let middle = if y+i > 255 { 255usize } else { y+i };
+                assert row[0] == x as u8 && row[1] == middle as u8 && row[2] == y as u8;
+            }
+        }
+    }
+    let first = [1u8,2,2];
+    assert !project(&p,&first,255,&mut row);
+    assert !project(&p,&first[0..2],0,&mut row);
+    assert !project(&p,&first,0,&mut row[0..2]);
+    Some(())
+}
+
+#[test]
+fn both_phases_match_the_decoder_and_clip_only_the_stamp() uses alloc {
+    assert replay() == Some(());
+}
+
+fn refused(m: &[u64]) -> bool uses alloc {
+    match plan(&m) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[test]
+fn reject_drift_feedback_and_inconsistent_initial_heads() uses alloc {
+    let mut m = example_model();
+    assert !refused(&m) && refused(&m[0..239]);
+    // Transition bias, direct context, two stamps, reversed or absent
+    // stamp, two input channels, negative gain, and changed first row.
+    let slots = [141usize,142,161,147,147,146,132,43,132];
+    let edits = [256u64,256,256,254,255,256,254,258,255];
+    for i in 0usize..slots.len() {
+        let prev = m[slots[i]];
+        m[slots[i]] = edits[i];
+        assert refused(&m);
+        m[slots[i]] = prev;
+    }
+    // Feed the stamped byte back, break the exchange, or read itself.
+    let from = [158usize,158,144];
+    let to = [159usize,160,145];
+    for i in 0usize..from.len() {
+        m[from[i]] = 255;
+        m[to[i]] = 256;
+        assert refused(&m);
+        m[to[i]] = 255;
+        m[from[i]] = 256;
+    }
+}

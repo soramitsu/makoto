@@ -1,0 +1,156 @@
+use cmd_hidden_emit::Record;
+use cmd_rows_emit::Rows;
+use cmd_table::Type;
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// The results of a function of a graph or a tree. They are one integer, or bytes in an array, a
+// record or a vector.
+
+/// The place of the bytes in a result.
+pub struct Layout {
+    /// The entries of an array that has one for each vertex. The entries after the last vertex
+    /// are zero.
+    pub capacity: Option<usize>,
+    /// The bytes of the root, or of each vertex or row.
+    pub width: usize,
+    pub record: Option<Record>,
+    /// A vector of rows.
+    pub rows: Option<Rows>,
+}
+
+/// The layout of the result of a function that the host described, or `None` for any other one.
+/// With `rooted` an array or a record belongs to the root alone.
+pub fn layout(v: &Value, rooted: bool) -> Result<Option<Layout>, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result);
+
+example layout(Value { bytes: [], nodes: [] }, true) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example layout(Value { bytes: [], nodes: [] }, true) forbids Ok(None);
+
+/// The rows of a result that is a vector.
+pub fn owned(v: &Value) -> Option<Rows>
+    ensures v.nodes.len() == 0 ==> result == None;
+
+example owned(Value { bytes: [], nodes: [] }) == None;
+example owned(Value { bytes: [], nodes: [] }) != Some(Rows {
+    width: 1,
+    array: false,
+    fallible: false,
+});
+
+/// The number of vertices for which the results have a place, or `None` when they are those of the
+/// root.
+pub fn places(l: &Layout) -> Option<usize>
+    ensures l.capacity == None && l.rows == None ==> result == None;
+
+example places(Layout { capacity: None, width: 2, record: None, rows: None }) == None;
+example places(Layout { capacity: None, width: 2, record: None, rows: None }) != Some(4096);
+
+/// How many rows a vector has.
+#[derive(Copy)]
+pub enum Extent {
+    /// One for each vertex.
+    Vertices,
+    /// Up to four for each vertex.
+    Copies,
+    /// Any number.
+    Free,
+}
+
+/// What a function answered.
+pub struct Seen {
+    /// The integers or bytes of all rows.
+    pub labels: Vec<i64>,
+    /// The bytes of each result, for results of any length.
+    pub lengths: Vec<usize>,
+    /// The work of the interpreter.
+    pub steps: u64,
+}
+
+/// What the results are.
+#[derive(Copy)]
+pub enum Reading {
+    Integer(Type),
+    Bytes(Extent),
+}
+
+/// Append the results in an answer of the host to `seen`. The answer belongs to the rows from
+/// `first` on, and row `i` of it has `nodes[i]` vertices. A layout is only read for bytes. `name`
+/// is the function, for a message.
+pub fn read(
+    answer: &[u8],
+    name: &[u8],
+    first: usize,
+    nodes: &[usize],
+    l: &Option<Layout>,
+    how: Reading,
+    seen: &mut Seen,
+) -> Result<(), Failure>
+    uses alloc
+    ensures nodes.len() == 0 ==> is_ok(result);
+
+example read(
+    [],
+    [],
+    0,
+    [],
+    None,
+    Reading::Integer(Type::U8),
+    Seen { labels: [], lengths: [], steps: 0 } => Seen { labels: [], lengths: [], steps: 0 },
+) admits Ok(());
+example read(
+    [],
+    [],
+    0,
+    [],
+    None,
+    Reading::Integer(Type::U8),
+    Seen { labels: [], lengths: [], steps: 0 } => Seen { labels: [], lengths: [], steps: 0 },
+) forbids Err(Failure { kind: Error::Shape, text: [] });
+
+/// The bytes that the result for an argument with so many vertices has.
+pub fn volume(l: &Layout, nodes: usize) -> usize
+    ensures l.capacity == None && l.rows == None ==> result == l.width;
+
+example volume(Layout { capacity: None, width: 2, record: None, rows: None }, 9) == 2;
+example volume(Layout { capacity: None, width: 2, record: None, rows: None }, 9) != 18;
+
+/// A copy.
+pub fn twin(r: &Option<Record>) -> Result<Option<Record>, Failure>
+    uses alloc
+    ensures match r {
+        Some(_) => true,
+        None => match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        },
+    };
+
+example twin(None) admits Ok(None);
+example twin(None) forbids Ok(Some(Record { ty: [], fields: [] }));
+
+/// A copy of a layout for the root, whose results have no rows.
+pub fn root_layout(l: &Option<Layout>) -> Result<Option<Layout>, Failure>
+    uses alloc
+    ensures match l {
+        Some(_) => true,
+        None => match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        },
+    };
+
+example root_layout(None) admits Ok(None);
+example root_layout(None) forbids Ok(
+    Some(Layout { capacity: None, width: 1, record: None, rows: None }),
+);

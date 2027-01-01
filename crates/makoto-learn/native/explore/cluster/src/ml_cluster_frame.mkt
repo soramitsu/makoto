@@ -1,0 +1,79 @@
+use ml_matrix::{copied, is_valid};
+use ml_matrix_columns::{centre, column_means};
+use ml_sum::two_sum;
+use ml_vec::{filled, row_fits};
+use ml_vector::all_finite;
+
+/// Replace `best[j]` by `x[j]` where that is nearer to `mean[j]`.
+fn nearer(x: &[f64], mean: &[f64], best: &mut [f64])
+    requires x.len() == mean.len() && best.len() == mean.len()
+    ensures best.len() == old(best).len()
+{
+    for j in 0..mean.len()
+        invariant best.len() == mean.len()
+    {
+        if f64_abs(x[j] - mean[j]) < f64_abs(best[j] - mean[j]) {
+            best[j] = x[j];
+        }
+    }
+}
+
+fn nearest_values(data: &[f64], rows: usize, cols: usize, mean: &[f64], best: &mut [f64])
+    requires data.len() == rows * cols && mean.len() == cols && best.len() == cols
+    ensures best.len() == old(best).len()
+{
+    for i in 0..rows
+        invariant best.len() == cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        nearer(&data[i * cols..i * cols + cols], &mean, &mut best);
+    }
+}
+
+pub fn origin(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&m.data) {
+        return Err(Error::Domain);
+    }
+    let mean = column_means(&m)?;
+    // An infinite start loses against every value.
+    let mut best = filled(m.cols, 1.0 / 0.0)?;
+    nearest_values(&m.data, m.rows, m.cols, &mean, &mut best);
+    Ok(best)
+}
+
+/// `centre` for a matrix of a known shape.
+fn shift(r: &mut Matrix, start: &[f64], ghost rows: int, ghost cols: int) -> Result<(), Error>
+    requires shaped(r, rows, cols)
+    ensures shaped(r, rows, cols)
+{
+    let done = centre(&mut r, &start);
+    proof {
+        assert shaped(r, rows, cols);
+    }
+    done
+}
+
+pub fn moved(m: &Matrix, start: &[f64]) -> Result<Matrix, Error> {
+    let mut r = copied(&m)?;
+    shift(&mut r, &start, m.rows as int, m.cols as int)?;
+    if !all_finite(&r.data) {
+        return Err(Error::Domain);
+    }
+    Ok(r)
+}
+
+pub fn add_row(hi: &mut [f64], lo: &mut [f64], x: &[f64]) {
+    for j in 0..x.len()
+        invariant hi.len() == x.len()
+        invariant lo.len() == x.len()
+    {
+        let p = two_sum(hi[j], x[j]);
+        hi[j] = p.hi;
+        lo[j] = lo[j] + p.lo;
+    }
+}

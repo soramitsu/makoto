@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     bin=$tmp/branch_terms
-    sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
+    sh "$here/../../toolchain.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
@@ -97,7 +97,7 @@ if [ -n "${MAKOTO_TEST_SAIL_SOURCE:-}" ] && [ -n "${MAKOTO_TEST_SAIL_SNAPSHOT:-}
     snap=${SAIL_SNAPSHOT:-}
     if [ -z "$snap" ]; then
         snap=$tmp/sail_snapshot
-        sh "$here/../../selfhost.sh" "$MAKOTO_DRIVER" "$here/../sail_snapshot" "$snap"
+        sh "$here/../../toolchain.sh" "$MAKOTO_DRIVER" "$here/../sail_snapshot" "$snap"
     fi
     schedule=$here/fixtures/schedule.json
     "$snap" snapshot "$MAKOTO_TEST_SAIL_SNAPSHOT" "$tmp"
@@ -105,7 +105,14 @@ if [ -n "${MAKOTO_TEST_SAIL_SOURCE:-}" ] && [ -n "${MAKOTO_TEST_SAIL_SNAPSHOT:-}
     "$snap" model model "$tmp"
     "$bin" pairs "$MAKOTO_TEST_SAIL_SOURCE" armv9.c >binding
     "$bin" fresh "$schedule" binding >requests
-    "${PYTHON:-python3.12}" -OB "$here/../execute_bodies.py" --states requests >states
+    evaluator=${BODY_EXECUTION:-}
+    if [ -z "$evaluator" ]; then
+        mkdir evaluator
+        cp -R "$here/../body_execution/src" "$here/../body_execution/Kamotsu.toml" evaluator/
+        "${KAMOTSU:-kamotsu}" --package "$tmp/evaluator" build >&2
+        evaluator=$tmp/evaluator/target/debug/body_execution
+    fi
+    sh "$here/../body_execution/run.sh" "$evaluator" states requests >states
     "$bin" project "$schedule" states >report
     jq -acS '.[0]' report >modules
     jq -acS '.[1] | del(.z3)' report >metadata

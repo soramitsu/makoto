@@ -1,0 +1,285 @@
+// Fit translated response blocks. A region with at most 256 points is
+// fully measured. Larger regions are compared at corresponding samples,
+// then every merge is checked against the caller's observation log.
+use model::Axis;
+use model::Block;
+use model::Offset;
+use cache::Cache;
+use oracle::Teacher;
+use dictionary::Entry;
+
+const PAGE: usize = 256;
+const DEPTH: usize = 256;
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b { a-b } else { b-a }
+}
+
+// The product is only needed for small pages. The early test also covers
+// a full-width span, whose length would not fit in a machine word.
+fn cells(lo: &[u64], hi: &[u64]) -> usize {
+    let mut n = 1usize;
+    for i in 0usize..lo.len() {
+        let span = hi[i]-lo[i];
+        if span >= (PAGE/n) as u64 { return PAGE+1; }
+        n *= (span as usize)+1;
+    }
+    n
+}
+
+fn copy(to: &mut [u64], from: &[u64]) {
+    for i in 0usize..from.len() { to[i] = from[i]; }
+}
+
+fn page(lo: &[u64], hi: &[u64], base: u64, point: &mut [u64], values: &mut [Offset],
+        c: &mut Cache, t: &mut Teacher) -> Option<usize> uses alloc {
+    copy(&mut point, &lo);
+    for k in 0usize..values.len() {
+        let y = cache::query(&mut c, &mut t, &point)?;
+        values[k] = Offset { value: (y as i128) - (base as i128) };
+        // Last axis fastest, including singleton axes.
+        let mut j = point.len();
+        while j > 0 {
+            j -= 1;
+            if point[j] < hi[j] { point[j] += 1; break; }
+            point[j] = lo[j];
+        }
+    }
+    Some(values.len())
+}
+
+// Equal contrast favors a two-point axis, then the longest span. An
+// exact tie keeps the earliest sample and field.
+fn prefer(contrast: u64, span: u64, best: u64, previous: u64) -> bool {
+    if contrast != best { return contrast > best; }
+    if span == 1 || previous == 1 { return span == 1 && previous != 1; }
+    span > previous
+}
+
+fn sample(lo: &[u64], hi: &[u64], base: u64, point: &mut [u64], context: &mut [u64],
+          values: &mut [Offset], c: &mut Cache, t: &mut Teacher) -> Option<usize> uses alloc {
+    let mut state = 37u64;
+    let mut at = 0usize;
+    let mut axis = lo.len();
+    let mut best = 0u64;
+    let mut previous = 0u64;
+    for k in 0usize..6 {
+        for j in 0usize..lo.len() {
+            state = state *% 6364136223846793005 +% 1;
+            let span = hi[j]-lo[j];
+            point[j] = if k == 0 { lo[j] } else if k == 1 { hi[j] }
+                       else if span == u64::MAX { state } else { lo[j] + state % (span+1) };
+        }
+        let y = cache::query(&mut c, &mut t, &point)?;
+        values[at] = Offset { value: (y as i128) - (base as i128) };
+        at += 1;
+        for j in 0usize..lo.len() {
+            let span = hi[j]-lo[j];
+            if span == 0 { continue; }
+            let x = point[j];
+            point[j] = lo[j];
+            let first = cache::query(&mut c, &mut t, &point)?;
+            point[j] = hi[j];
+            let last = cache::query(&mut c, &mut t, &point)?;
+            point[j] = x;
+            values[at] = Offset { value: (first as i128) - (base as i128) };
+            values[at+1] = Offset { value: (last as i128) - (base as i128) };
+            at += 2;
+            let contrast = distance(last, first);
+            if prefer(contrast, span, best, previous) {
+                best = contrast;
+                previous = span;
+                axis = j;
+                copy(&mut context, &point);
+            }
+        }
+    }
+    assert at == values.len();
+    Some(axis)
+}
+
+// Try the sampled context and both global corners. Locate a crossing
+// halfway through the strongest change in response, not in input.
+fn boundary(axes: &[Axis], axis: usize, lo: u64, hi: u64, point: &mut [u64],
+            context: &mut [u64], c: &mut Cache, t: &mut Teacher) -> Option<u64> uses alloc {
+    if hi-lo == 1 { return Some(hi); }
+    let mut best = 0u64;
+    let mut start = 0u64;
+    for k in 0usize..3 {
+        for i in 0usize..axes.len() {
+            point[i] = if k == 0 { context[i] } else if k == 1 { 0u64 }
+                       else { model::limit(axes[i].width) };
+        }
+        point[axis] = lo;
+        let left = cache::query(&mut c, &mut t, &point)?;
+        point[axis] = hi;
+        let right = cache::query(&mut c, &mut t, &point)?;
+        let change = distance(right, left);
+        if change > best {
+            best = change;
+            start = left;
+            copy(&mut context, &point);
+        }
+    }
+    let half = best/2 + best%2;
+    let mut a = lo;
+    let mut b = hi;
+    while b-a > 1 {
+        let mid = a + (b-a)/2;
+        context[axis] = mid;
+        let y = cache::query(&mut c, &mut t, &context)?;
+        if distance(y, start) >= half { b = mid; } else { a = mid; }
+    }
+    Some(b)
+}
+
+// One reversible bound change per pending split. A zero low index means
+// the low child is in progress. Otherwise the stored index is its ID + 1.
+#[derive(Copy)]
+struct Frame {
+    key: usize,
+    lo: u64,
+    hi: u64,
+    pivot: u64,
+    axis: usize,
+    delta: i128,
+    low: usize,
+}
+
+fn emit(blocks: &mut Vec<Block>, keys: &mut [Entry], key: usize, block: Block) -> Option<usize> uses alloc {
+    if !vec_try_reserve(&mut blocks, 1) { return None; }
+    let id = blocks.len();
+    vec_push(&mut blocks, block);
+    dictionary::finish(&mut keys, key, id);
+    Some(id)
+}
+
+fn fit(axes: &[Axis], blocks: &mut Vec<Block>, entries: &mut Vec<Offset>, ids: &mut [usize],
+       c: &mut Cache, t: &mut Teacher) -> Option<usize> uses alloc {
+    let n = axes.len();
+    let mut lo: Vec<u64> = vec_new();
+    let mut hi: Vec<u64> = vec_new();
+    let mut point: Vec<u64> = vec_new();
+    let mut context: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut lo, n) || !vec_try_reserve(&mut hi, n)
+        || !vec_try_reserve(&mut point, n) || !vec_try_reserve(&mut context, n) { return None; }
+    for i in 0usize..n {
+        if axes[i].width == 0 || axes[i].width > 64 { return None; }
+        vec_push(&mut lo, 0u64);
+        vec_push(&mut hi, model::limit(axes[i].width));
+        vec_push(&mut point, 0u64);
+        vec_push(&mut context, 0u64);
+    }
+    let mut slots: Vec<usize> = vec_new();
+    let mut keys: Vec<Entry> = vec_new();
+    let mut data: Vec<Offset> = vec_new();
+    let mut stack: Vec<Frame> = vec_new();
+    let mut depth = 0usize;
+    let mut reused = 0usize;
+    // One scratch key for the current region. Every row contributes one
+    // answer and at most two endpoints per axis for each of six samples.
+    let mut key: Vec<Offset> = vec_new();
+    let capacity = n + if 6+12*n > PAGE { 6+12*n } else { PAGE };
+    if !vec_try_reserve(&mut key, capacity) || !vec_try_reserve(&mut stack, DEPTH) { return None; }
+    for k in 0usize..capacity { vec_push(&mut key, Offset { value: 0 }); }
+    while true {
+        let mut varying = 0usize;
+        for j in 0usize..n {
+            let span = hi[j]-lo[j];
+            key[j] = Offset { value: span as i128 };
+            if span > 0 { varying += 1; }
+        }
+        let size = cells(&lo, &hi);
+        let length = if size <= PAGE { size } else { 6+12*varying };
+        let base = cache::query(&mut c, &mut t, &lo)?;
+        let mut axis = n;
+        if size <= PAGE {
+            let measured = page(&lo, &hi, base, &mut point, &mut key[n..n+length], &mut c, &mut t)?;
+        } else {
+            axis = sample(&lo, &hi, base, &mut point, &mut context, &mut key[n..n+length], &mut c, &mut t)?;
+        }
+        let id = dictionary::intern(&mut slots, &mut keys, &mut data, &key[0..n+length])?;
+        let mut node = 0usize;
+        let prior = dictionary::node(&keys, id);
+        let mut found = false;
+        match prior {
+            Some(existing) => { reused += 1; node = existing; found = true; },
+            None => {},
+        }
+        if !found {
+            let mut flat = true;
+            for i in n..n+length {
+                if key[i].value != 0 { flat = false; break; }
+            }
+            let mut block = model::flat();
+            if !flat && size <= PAGE {
+                if !vec_try_reserve(&mut entries, size) { return None; }
+                block.kind = model::TABLE;
+                block.start = entries.len();
+                block.length = size;
+                for k in 0usize..size { vec_push(&mut entries, key[n+k]); }
+            } else if !flat {
+                if axis >= n { return None; }
+                let pivot = boundary(&axes, axis, lo[axis], hi[axis], &mut point, &mut context, &mut c, &mut t)?;
+                copy(&mut point, &lo);
+                point[axis] = pivot;
+                let right = cache::query(&mut c, &mut t, &point)?;
+                if depth == DEPTH { c.status = cache::DEPTH; return None; }
+                let frame = Frame { key: id, lo: lo[axis], hi: hi[axis], pivot: pivot, axis: axis,
+                                    delta: (right as i128) - (base as i128), low: 0 };
+                if depth == stack.len() { vec_push(&mut stack, frame); } else { stack[depth] = frame; }
+                depth += 1;
+                hi[axis] = pivot-1;
+                continue;
+            }
+            node = emit(&mut blocks, &mut keys, id, block)?;
+        }
+
+        // On return from a low child, descend into the high child.
+        // On return from a high child, restore the parent bounds and emit.
+        while depth > 0 {
+            let mut f = stack[depth-1];
+            if f.low == 0 {
+                f.low = node+1;
+                stack[depth-1] = f;
+                lo[f.axis] = f.pivot;
+                hi[f.axis] = f.hi;
+                break;
+            }
+            depth -= 1;
+            lo[f.axis] = f.lo;
+            let parent = Block { kind: model::SPLIT, axis: f.axis, cut: f.pivot-f.lo, low: f.low-1,
+                                 high: node, delta: f.delta, start: 0, length: 0 };
+            node = emit(&mut blocks, &mut keys, f.key, parent)?;
+        }
+        if depth == 0 { ids[1] = reused; return Some(node); }
+    }
+    None
+}
+
+pub fn build(axes: &[Axis], blocks: &mut Vec<Block>, entries: &mut Vec<Offset>, ids: &mut [usize],
+             c: &mut Cache, t: &mut Teacher) -> bool uses alloc {
+    if ids.len() < 2 || blocks.len() != 0 || entries.len() != 0 { return false; }
+    match fit(&axes, &mut blocks, &mut entries, &mut ids, &mut c, &mut t) {
+        Some(root) => { ids[0] = root; true },
+        None => false,
+    }
+}
+
+#[test]
+fn page_limit_and_split_priority() {
+    let lo = [0u64, 4, 0];
+    let mut hi = [15u64, 19, 0];
+    assert cells(&lo, &hi) == PAGE;
+    hi[1] = 20;
+    assert cells(&lo, &hi) > PAGE;
+    hi[1] = 4;
+    hi[0] = u64::MAX;
+    assert cells(&lo, &hi) > PAGE;
+
+    assert prefer(1, 2, 0, 1);
+    assert prefer(1, 1, 1, u64::MAX);
+    assert !prefer(1, u64::MAX, 1, 1);
+    assert prefer(1, 9, 1, 8);
+    assert !prefer(1, 9, 1, 9);
+}

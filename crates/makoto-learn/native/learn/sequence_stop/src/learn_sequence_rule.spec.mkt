@@ -1,0 +1,164 @@
+use learn_sequence_decoder::{Context, Decoder, Head};
+use learn_sequence_guard::{Guard, Moment};
+use learn_sequence_rows::Row;
+
+// A comparison that ends a sequence, and how it is learned from the rows of a decoder.
+
+/// A byte of the current row or of the fixed encoder context, or an inferred constant.
+#[derive(Copy)]
+pub struct Operand {
+    /// 0 for a constant, 1 for a channel of the row, and 2 for a byte of the context. A test in
+    /// a tree also has 3 for the position.
+    pub kind: u8,
+    /// The constant or the index.
+    pub value: usize,
+}
+
+impl Operand {
+    /// The byte. 0 for an index past the end, and for any other kind.
+    pub fn read(self, row: Row, context: Context) -> u8
+        ensures self.kind > 2 ==> result == 0;
+}
+
+example Operand::read(
+    Operand { kind: 1, value: 0 },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+) == 3;
+example Operand::read(
+    Operand { kind: 3, value: 0 },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+) != 3;
+
+pub fn constant(x: u8) -> Operand
+    ensures result.kind == 0;
+
+example constant(7) == Operand { kind: 0, value: 7 };
+example constant(7) != Operand { kind: 1, value: 7 };
+
+pub fn channel(i: usize) -> Operand
+    ensures result.kind == 1 && result.value == i;
+
+example channel(7) == Operand { kind: 1, value: 7 };
+example channel(7) != Operand { kind: 2, value: 7 };
+
+pub fn encoded(i: usize) -> Operand
+    ensures result.kind == 2 && result.value == i;
+
+example encoded(7) == Operand { kind: 2, value: 7 };
+example encoded(7) != Operand { kind: 1, value: 7 };
+
+/// Compare two bytes before the current row is emitted.
+#[derive(Copy)]
+pub struct Stop {
+    /// The channel of the left operand.
+    pub channel: usize,
+    /// Stop when the left byte is at least the right operand. Otherwise stop when it is at most
+    /// the right operand.
+    pub at_least: bool,
+    pub rhs: Operand,
+}
+
+impl Stop {
+    /// Whether the rule can be used with this encoder width and row width.
+    pub fn valid(self, width: usize, channels: usize) -> bool
+        ensures self.channel >= channels ==> !result;
+
+    /// Whether the sequence ends before this row.
+    pub fn fires(self, row: Row, context: Context) -> bool
+        ensures self.channel >= 8 ==> !result;
+
+    /// For independent, converging unit translations, the number of gap bytes closed per step.
+    /// The first crossing occurs in ceil(gap / stride) steps, including a zero gap at the
+    /// start. For a rule with "at most" the gap is left minus right floored at zero. Reverse the
+    /// subtraction for the other kind. `None` for missing or incompatible heads.
+    pub fn stride(self, decoder: &Decoder) -> Option<usize>
+        ensures decoder.initial.len() == 0 ==> result == None;
+
+    /// `stride` for a valid rule and a decoder of translations.
+    pub fn unit_stride(self, decoder: &Decoder) -> Option<usize>
+        ensures self.channel >= decoder.transition.len() ==> result == None;
+
+    pub fn same(self, other: Stop) -> bool
+        ensures self.channel != other.channel ==> !result;
+}
+
+example Stop::valid(
+    Stop { channel: 0, at_least: true, rhs: Operand { kind: 2, value: 1 } },
+    2,
+    1,
+) == true;
+example Stop::valid(
+    Stop { channel: 1, at_least: true, rhs: Operand { kind: 2, value: 1 } },
+    2,
+    1,
+) != true;
+example Stop::fires(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+) == true;
+example Stop::fires(
+    Stop { channel: 8, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+) != true;
+example Stop::stride(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Decoder {
+        length: Head { weights: [], bias: 0 },
+        initial: [Head { weights: [1], bias: 0 }],
+        transition: [Head { weights: [0, 1, 0], bias: -1 }],
+    },
+) == Some(1);
+example Stop::stride(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != Some(1);
+example Stop::unit_stride(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Decoder {
+        length: Head { weights: [], bias: 0 },
+        initial: [],
+        transition: [Head { weights: [0, 1, 0], bias: -1 }],
+    },
+) == Some(1);
+example Stop::unit_stride(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != Some(1);
+example Stop::same(
+    Stop { channel: 0, at_least: true, rhs: Operand { kind: 2, value: 1 } },
+    Stop { channel: 0, at_least: true, rhs: Operand { kind: 2, value: 1 } },
+) == true;
+example Stop::same(
+    Stop { channel: 0, at_least: true, rhs: Operand { kind: 2, value: 1 } },
+    Stop { channel: 1, at_least: true, rhs: Operand { kind: 2, value: 1 } },
+) != true;
+
+example Stop::stops(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+    0,
+) == true;
+example Stop::stops(
+    Stop { channel: 0, at_least: false, rhs: Operand { kind: 0, value: 3 } },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 0 },
+    [0, 0, 0, 0],
+    0,
+) != true;
+
+/// The first comparison that is true at every stop among the moments and false at the others.
+/// Constants come first, for each channel "at most" before "at least", and then other channels and
+/// the context. `None` if there is none.
+pub fn learned(moments: &[Moment], width: usize, channels: usize) -> Option<Stop>
+    ensures channels == 0 ==> result == None;
+
+example learned([], 1, 0) == None;
+example learned([], 1, 0) != Some(Stop {
+    channel: 0,
+    at_least: false,
+    rhs: Operand { kind: 0, value: 0 },
+});

@@ -1,90 +1,47 @@
-use std::fs::read;
+mod ring;
+mod quartic;
+mod frame;
+mod shells;
 
-// Each byte pair has one classify/preview pair per module, in launcher order.
-const WIDTH: usize = 8;
-
-fn agrees(exported: &[u8], offset: usize, teacher: u8, preview: u8, expected: bool) -> bool {
-    let label = if expected { 1u8 } else { 0u8 };
-    teacher == label
-        && preview == label
-        && offset < exported.len()
-        && offset + 1 < exported.len()
-        && exported[offset] == label
-        && exported[offset + 1] == label
+// Compare each original and learned function with a formula that shares no
+// code with either of them.
+fn agrees(original: u8, learned: u8, inside: bool) -> bool {
+    let expected = if inside { 1u8 } else { 0 };
+    original == expected && learned == expected
 }
 
-fn main() -> u8
-    uses io, env, fs, alloc
-{
-    let mut path = [0u8; 4096];
-    let n = os_arg(1, &mut path);
-    if n <= 0 {
-        return 6;
-    }
-    let exported = match read(&path[0..n as usize], 65536 * WIDTH) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return 6;
-        },
-    };
-    if exported.len() != 65536 * WIDTH {
-        return 6;
-    }
+fn main() -> u8 uses io {
     for i in 0usize..65536 {
-        let start = i * WIDTH;
         let a = (i / 256) as u8;
         let b = (i % 256) as u8;
         let x = a as i64;
         let y = b as i64;
-        let ring_score = (x - 113) * (x - 113) + (y - 131) * (y - 131);
+        let ring_score = x * x + y * y - 226 * x - 262 * y + 29930;
         let qx = (x - 142) * (x - 142);
         let qy = (y - 117) * (y - 117);
+        let quartic_score = qx * qx + qy * qy;
         let fx = (x - 104) * (x - 104);
         let fy = (y - 142) * (y - 142);
         let frame_score = fx * fx + fy * fy;
-        let shells_score = (x - 136) * (x - 136) + (y - 122) * (y - 122);
-        if !agrees(
-            &exported,
-            start,
-            ring::classify(a, b),
-            ring::preview(a, b),
-            ring_score > 34 * 34 && ring_score <= 83 * 83,
-        ) {
+        let shells_score = x * x + y * y - 272 * x - 244 * y + 33380;
+        if !agrees(ring::classify(a, b), ring::preview(a, b), ring_score > 34 * 34 && ring_score <= 83 * 83) {
             eprint_bytes(b"ring disagrees with the oracle\n");
             return 1;
         }
-        if !agrees(
-            &exported,
-            start + 2,
-            quartic::classify(a, b),
-            quartic::preview(a, b),
-            qx * qx + qy * qy > 69 * 69 * 69 * 69,
-        ) {
+        if !agrees(quartic::classify(a, b), quartic::preview(a, b), quartic_score > 69 * 69 * 69 * 69) {
             eprint_bytes(b"quartic disagrees with the oracle\n");
             return 2;
         }
-        if !agrees(
-            &exported,
-            start + 4,
-            frame::classify(a, b),
-            frame::preview(a, b),
-            frame_score > 42 * 42 * 42 * 42 && frame_score <= 88 * 88 * 88 * 88,
-        ) {
+        if !agrees(frame::classify(a, b), frame::preview(a, b), frame_score > 42 * 42 * 42 * 42 && frame_score <= 88 * 88 * 88 * 88) {
             eprint_bytes(b"frame disagrees with the oracle\n");
             return 3;
         }
-        if !agrees(
-            &exported,
-            start + 6,
-            shells::classify(a, b),
-            shells::preview(a, b),
-            (shells_score > 28 * 28 && shells_score <= 62 * 62) || shells_score > 97 * 97,
-        ) {
+        if !agrees(shells::classify(a, b), shells::preview(a, b), (shells_score > 28 * 28 && shells_score <= 62 * 62) || shells_score > 97 * 97) {
             eprint_bytes(b"shells disagrees with the oracle\n");
             return 4;
         }
     }
     print_uint(65536);
-    println();
+    print_str("\n");
     0
 }

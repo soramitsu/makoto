@@ -1,0 +1,236 @@
+// What the random programs of data_goal.md are made of: their types, and one
+// function while it is written in the notation of val_asm. Statements are
+// text. A set of locals is a list with 1 at each member.
+use core_types::append_byte;
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+
+// The integer types in the order of the table of operators, then the types
+// that the programs define. The others are made of these.
+pub const U8: usize = 0;
+pub const U32: usize = 2;
+pub const USIZE: usize = 4;
+pub const I32: usize = 7;
+pub const INTS: usize = 11;
+pub const BOOL: usize = 11;
+pub const UNIT: usize = 12;
+pub const PAIR: usize = 13;
+pub const NEST: usize = 14;
+pub const COLOR: usize = 15;
+pub const SHAPE: usize = 16;
+pub const OWN: usize = 17;
+const NAMES: [u8; 109] = b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128 bool () main::Pair main::Nest main::Color main::Shape main::Own";
+const PLAIN: usize = 18;
+
+pub const ARRAY: u8 = 1;
+pub const SLICE: u8 = 2;
+pub const OPTION: u8 = 3;
+pub const BOX: u8 = 4;
+
+// Type t is of this form over `of`. A type is entered once.
+pub struct Types { pub form: Vec<u8>, pub of: Vec<usize>, pub size: Vec<usize> }
+
+pub fn start() -> Types uses alloc {
+    let mut t = Types { form: vec_new(), of: vec_new(), size: vec_new() };
+    for i in 0usize..PLAIN { append_byte(&mut t.form,0); append_index(&mut t.of,0); append_index(&mut t.size,0); }
+    t
+}
+pub fn made(t: &mut Types, form: u8, of: usize, size: usize) -> usize uses alloc {
+    for i in PLAIN..t.form.len() { if t.form[i] == form && t.of[i] == of && t.size[i] == size { return i; } }
+    append_byte(&mut t.form,form);
+    append_index(&mut t.of,of);
+    append_index(&mut t.size,size);
+    t.form.len()-1
+}
+pub fn array(t: &mut Types, of: usize, size: usize) -> usize uses alloc { made(&mut t,ARRAY,of,size) }
+pub fn slice(t: &mut Types, of: usize) -> usize uses alloc { made(&mut t,SLICE,of,0) }
+pub fn option(t: &mut Types, of: usize) -> usize uses alloc { made(&mut t,OPTION,of,0) }
+pub fn boxed(t: &mut Types, of: usize) -> usize uses alloc { made(&mut t,BOX,of,0) }
+
+pub fn put_type(out: &mut Vec<u8>, t: &Types, k: usize) uses alloc {
+    let mut at = k;
+    let mut depth = 0usize;
+    let mut sizes: Vec<usize> = vec_new();
+    while t.form[at] != 0 {
+        if t.form[at] == ARRAY { put(&mut out,b"(Array "); append_index(&mut sizes,t.size[at]+1); }
+        else {
+            if t.form[at] == SLICE { put(&mut out,b"(Slice "); } else if t.form[at] == OPTION { put(&mut out,b"(Option "); } else { put(&mut out,b"(Box "); }
+            append_index(&mut sizes,0);
+        }
+        at = t.of[at];
+        depth += 1;
+    }
+    core_types::put_word(&NAMES,at as u64,&mut out);
+    while depth > 0 {
+        depth -= 1;
+        if sizes[depth] > 0 { put(&mut out,b" "); put_number((sizes[depth]-1) as u64,&mut out); }
+        put(&mut out,b")");
+    }
+}
+
+// The types of the fields in variant `k`, for a struct those of 0.
+pub fn fields(t: &mut Types, k: usize, variant: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if k == PAIR { append_index(&mut out,I32); append_index(&mut out,BOOL); }
+    else if k == NEST { append_index(&mut out,PAIR); append_index(&mut out,array(&mut t,U8,3)); append_index(&mut out,option(&mut t,I32)); }
+    else if k == SHAPE {
+        if variant == 1 || variant == 2 { append_index(&mut out,I32); }
+        if variant == 2 { append_index(&mut out,U8); }
+        if variant == 3 { append_index(&mut out,PAIR); append_index(&mut out,option(&mut t,U8)); }
+    } else if t.form[k] == OPTION && variant == 1 { append_index(&mut out,t.of[k]); }
+    out
+}
+pub fn variants(t: &Types, k: usize) -> usize {
+    if k == COLOR { 3 } else if k == SHAPE { 4 } else if t.form[k] == OPTION { 2 } else { 0 }
+}
+
+// ---- One function ------------------------------------------------------------
+
+pub struct Fun {
+    // The type of each local and its name in the notation.
+    pub types: Vec<usize>,
+    names: Vec<u8>,
+    starts: Vec<usize>,
+    pub params: Vec<u8>,
+    pub clauses: Vec<u8>,
+    pub locals: Vec<u8>,
+    temps: usize,
+    bound: usize,
+}
+pub fn empty() -> Fun uses alloc {
+    let mut f = Fun { types: vec_new(), names: vec_new(), starts: vec_new(), params: vec_new(), clauses: vec_new(), locals: vec_new(), temps: 0, bound: 0 };
+    append_index(&mut f.starts,0);
+    f
+}
+// The next function starts again without locals.
+pub fn clear(f: &mut Fun) uses alloc {
+    let types: Vec<usize> = vec_new();
+    let starts: Vec<usize> = vec_new();
+    f.types = types;
+    f.starts = starts;
+    append_index(&mut f.starts,0);
+    f.temps = 0;
+    f.bound = 0;
+    clear_names(&mut f);
+    clear_params(&mut f);
+    clear_clauses(&mut f);
+    clear_locals(&mut f);
+}
+fn clear_names(f: &mut Fun) uses alloc { let none: Vec<u8> = vec_new(); f.names = none; }
+fn clear_params(f: &mut Fun) uses alloc { let none: Vec<u8> = vec_new(); f.params = none; }
+fn clear_clauses(f: &mut Fun) uses alloc { let none: Vec<u8> = vec_new(); f.clauses = none; }
+fn clear_locals(f: &mut Fun) uses alloc { let none: Vec<u8> = vec_new(); f.locals = none; }
+pub fn put_local(out: &mut Vec<u8>, f: &Fun, l: usize) uses alloc { put(&mut out,&f.names[f.starts[l]..f.starts[l+1]]); }
+fn entered(f: &mut Fun, t: usize) -> usize uses alloc {
+    append_index(&mut f.types,t);
+    append_index(&mut f.starts,f.names.len());
+    f.types.len()-1
+}
+// Whether local `l` has the source name `name`.
+fn named(f: &Fun, l: usize, name: u8) -> bool {
+    let from = f.starts[l];
+    let to = f.starts[l+1];
+    f.names[from] == name && (to == from+1 || f.names[from+1] == 39)
+}
+// A second local of one source name is written with a mark for each before it.
+// Every source name but `go` has one letter.
+fn source(f: &mut Fun, name: u8, t: usize) -> usize uses alloc {
+    let mut before = 0usize;
+    for l in 0usize..f.types.len() { if named(&f,l,name) { before += 1; } }
+    append_byte(&mut f.names,name);
+    for i in 0usize..before { append_byte(&mut f.names,39); }
+    entered(&mut f,t)
+}
+pub fn param(f: &mut Fun, name: u8, types: &Types, t: usize, mode: &[u8]) -> usize uses alloc {
+    let l = source(&mut f,name,t);
+    if l > 0 { put(&mut f.params,b" "); }
+    append_byte(&mut f.params,40);
+    append_byte(&mut f.params,name);
+    put(&mut f.params,b" ");
+    put(&mut f.params,&mode);
+    put_type(&mut f.params,&types,t);
+    put(&mut f.params,b")");
+    l
+}
+fn declared(f: &mut Fun, how: &[u8], l: usize, types: &Types) -> usize uses alloc {
+    put(&mut f.locals,&how);
+    put(&mut f.locals,&f.names[f.starts[l]..f.starts[l+1]]);
+    put(&mut f.locals,b" ");
+    put_type(&mut f.locals,&types,f.types[l]);
+    put(&mut f.locals,b")");
+    l
+}
+pub fn local(f: &mut Fun, name: u8, types: &Types, t: usize) -> usize uses alloc { let l = source(&mut f,name,t); declared(&mut f,b" (var ",l,&types) }
+pub fn local_mut(f: &mut Fun, name: u8, types: &Types, t: usize) -> usize uses alloc { let l = source(&mut f,name,t); declared(&mut f,b" (mut ",l,&types) }
+pub fn flag_mut(f: &mut Fun, types: &Types) -> usize uses alloc {
+    put(&mut f.names,b"go");
+    let l = entered(&mut f,BOOL);
+    declared(&mut f,b" (mut ",l,&types)
+}
+pub fn temp(f: &mut Fun, types: &Types, t: usize) -> usize uses alloc {
+    append_byte(&mut f.names,116);
+    put_number(f.temps as u64,&mut f.names);
+    f.temps += 1;
+    let l = entered(&mut f,t);
+    declared(&mut f,b" (temp ",l,&types)
+}
+// A new bound variable. Its name in the notation has its number.
+pub fn bound(f: &mut Fun, name: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,name);
+    put(&mut out,b"$");
+    put_number(f.bound as u64,&mut out);
+    f.bound += 1;
+    out
+}
+
+pub fn finish(f: &Fun, name: &[u8], ret: usize, types: &Types, diverges: bool, code: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"(fn main::");
+    put(&mut out,&name);
+    put(&mut out,b" (");
+    put(&mut out,&f.params);
+    put(&mut out,b") ");
+    put_type(&mut out,&types,ret);
+    put(&mut out,b" pub");
+    if diverges { put(&mut out,b" partial"); }
+    put(&mut out,&f.clauses);
+    put(&mut out,&f.locals);
+    put(&mut out,b" (do");
+    put(&mut out,&code);
+    put(&mut out,b"))\n");
+    out
+}
+
+// ---- Sets of locals ------------------------------------------------------------
+
+pub fn has(s: &[u8], l: usize) -> bool { l < s.len() && s[l] == 1 }
+fn set(s: &mut [u8], l: usize, one: u8) { s[l] = one; }
+pub fn insert(s: &mut Vec<u8>, l: usize) uses alloc {
+    while s.len() <= l { append_byte(&mut s,0); }
+    set(&mut s,l,1);
+}
+pub fn remove(s: &mut Vec<u8>, l: usize) { if l < s.len() { set(&mut s,l,0); } }
+pub fn again(s: &[u8]) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); put(&mut out,&s); out }
+// The members of `s` become those of `x`, those of both, and those of either.
+pub fn become(s: &mut Vec<u8>, x: &[u8]) uses alloc {
+    for i in 0usize..s.len() { set(&mut s,i,0); }
+    unite(&mut s,&x);
+}
+pub fn meet(s: &mut Vec<u8>, x: &[u8]) { for i in 0usize..s.len() { if !has(&x,i) { set(&mut s,i,0); } } }
+pub fn unite(s: &mut Vec<u8>, x: &[u8]) uses alloc { for i in 0usize..x.len() { if x[i] == 1 { insert(&mut s,i); } } }
+pub fn among(list: &[usize], x: usize) -> bool {
+    for i in 0usize..list.len() { if list[i] == x { return true; } }
+    false
+}
+
+// A place without its parentheses, such as `x .0 [t3]`.
+pub fn put_place(out: &mut Vec<u8>, q: &[u8]) uses alloc {
+    let mut whole = true;
+    for i in 0usize..q.len() { if q[i] == 32 { whole = false; } }
+    if whole { put(&mut out,&q); return; }
+    put(&mut out,b"(");
+    put(&mut out,&q);
+    put(&mut out,b")");
+}

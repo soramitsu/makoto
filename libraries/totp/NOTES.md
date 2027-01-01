@@ -130,7 +130,7 @@ match wins and is returned.
   return at the first match, so how many HMACs run depends on which step
   matched.
 - These are source-level properties. No machine-code check was run on this
-  package (p256's `ct_check.py` checks p256's secret entry points only).
+  package (p256's `conformance/ct/check.sh` checks p256's secret entry points only).
 
 ## Proofs
 

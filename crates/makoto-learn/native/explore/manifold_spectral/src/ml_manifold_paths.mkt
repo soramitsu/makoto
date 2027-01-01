@@ -1,0 +1,244 @@
+use ml_matrix::from_vec;
+use ml_neighbors::is_linked;
+use ml_real::INFINITY;
+use ml_vec::{fill, filled, product, row_fits};
+
+// Points that wait are in a heap with the nearest one first, in two slices: the lengths of their
+// paths and their numbers. A point can be in it more than once, with the lengths found so far.
+
+/// Move `(d, v)` up from the place `from`.
+fn rise(ds: &mut [f64], nodes: &mut [usize], from: usize, d: f64, v: usize)
+    requires ds.len() == nodes.len() && from < ds.len()
+    ensures ds.len() == old(ds).len()
+    ensures nodes.len() == old(nodes).len()
+{
+    let mut at: usize = from;
+    while at > 0
+        invariant at < ds.len()
+        invariant ds.len() == nodes.len()
+        invariant ds.len() == old(ds).len()
+        decreases at
+    {
+        let up = (at - 1) / 2;
+        if !(d < ds[up]) {
+            ds[at] = d;
+            nodes[at] = v;
+            return;
+        }
+        ds[at] = ds[up];
+        nodes[at] = nodes[up];
+        at = up;
+    }
+    ds[at] = d;
+    nodes[at] = v;
+}
+
+/// Move `(d, v)` down from the top of a heap of `n` elements.
+fn sink(ds: &mut [f64], nodes: &mut [usize], n: usize, d: f64, v: usize)
+    requires ds.len() == nodes.len() && n <= ds.len() && n > 0
+    ensures ds.len() == old(ds).len()
+    ensures nodes.len() == old(nodes).len()
+{
+    let mut at: usize = 0;
+    while at < n / 2
+        invariant at < n && n <= ds.len()
+        invariant ds.len() == nodes.len()
+        invariant ds.len() == old(ds).len()
+        decreases n - at
+    {
+        let mut child: usize = 2 * at + 1;
+        if child + 1 < n && ds[child + 1] < ds[child] {
+            child = child + 1;
+        }
+        if !(ds[child] < d) {
+            ds[at] = d;
+            nodes[at] = v;
+            return;
+        }
+        ds[at] = ds[child];
+        nodes[at] = nodes[child];
+        at = child;
+    }
+    ds[at] = d;
+    nodes[at] = v;
+}
+
+/// Offer the paths over point `u`, whose own length is `d`. Returns the new number of elements
+/// in the heap.
+fn relax(
+    list: &[usize],
+    ws: &[f64],
+    d: f64,
+    out: &mut [f64],
+    ds: &mut [f64],
+    nodes: &mut [usize],
+    count: usize,
+) -> usize
+    requires ds.len() == nodes.len() && count <= ds.len()
+    ensures out.len() == old(out).len()
+    ensures ds.len() == old(ds).len()
+    ensures nodes.len() == old(nodes).len()
+    ensures result <= ds.len()
+{
+    let mut n: usize = count;
+    if ws.len() != list.len() {
+        return n;
+    }
+    for t in 0..list.len()
+        invariant list.len() == ws.len()
+        invariant ds.len() == nodes.len() && n <= ds.len()
+        invariant out.len() == old(out).len()
+        invariant ds.len() == old(ds).len()
+    {
+        let v = list[t];
+        let far = d + ws[t];
+        if v < out.len() && far < out[v] && n < ds.len() {
+            out[v] = far;
+            rise(&mut ds, &mut nodes, n, far, v);
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// The paths from one point. The heap has room for every edge and one more, because a point
+/// offers its edges once.
+fn from_point(g: &Links, source: usize, out: &mut [f64], ds: &mut [f64], nodes: &mut [usize])
+    requires ds.len() == nodes.len() && ds.len() > 0
+    ensures out.len() == old(out).len()
+    ensures ds.len() == old(ds).len()
+    ensures nodes.len() == old(nodes).len()
+{
+    fill(&mut out, INFINITY);
+    if source >= out.len() {
+        return;
+    }
+    out[source] = 0.0;
+    ds[0] = 0.0;
+    nodes[0] = source;
+    let mut n: usize = 1;
+    for _step in 0..ds.len()
+        invariant n <= ds.len() && ds.len() == nodes.len()
+        invariant out.len() == old(out).len()
+        invariant ds.len() == old(ds).len()
+    {
+        if n == 0 {
+            break;
+        }
+        let d = ds[0];
+        let u = nodes[0];
+        n = n - 1;
+        if n > 0 {
+            let last = ds[n];
+            let other = nodes[n];
+            sink(&mut ds, &mut nodes, n, last, other);
+        }
+        // An older and longer path to a point that is done.
+        if u < out.len() && d <= out[u] && u < g.offsets.len() && g.offsets.len() - u > 1 {
+            let from = g.offsets[u];
+            let end = g.offsets[u + 1];
+            if from <= end && end <= g.indices.len() && end <= g.distances.len() {
+                n = relax(
+                    &g.indices[from..end],
+                    &g.distances[from..end],
+                    d,
+                    &mut out,
+                    &mut ds,
+                    &mut nodes,
+                    n,
+                );
+            }
+        }
+    }
+}
+
+fn from_all(g: &Links, n: usize, out: &mut [f64], ds: &mut [f64], nodes: &mut [usize])
+    requires out.len() == n * n && ds.len() == nodes.len() && ds.len() > 0
+    ensures out.len() == old(out).len()
+{
+    for s in 0..n
+        invariant out.len() == n * n && ds.len() == nodes.len() && ds.len() > 0
+    {
+        proof {
+            row_fits(s as int, n as int, n as int);
+        }
+        from_point(&g, s, &mut out[s * n..s * n + n], &mut ds, &mut nodes);
+    }
+}
+
+/// Put the smaller of `(i, j)` and `(j, i)` into both.
+fn settle(out: &mut [f64], n: usize)
+    requires out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n * n
+    {
+        for j in 0..i
+            invariant out.len() == n * n
+        {
+            let a = out[i * n + j];
+            let b = out[j * n + i];
+            if a < b {
+                out[j * n + i] = a;
+            } else {
+                out[i * n + j] = b;
+            }
+        }
+    }
+}
+
+fn usable(ws: &[f64]) -> bool {
+    for t in 0..ws.len() {
+        if !(ws[t] >= 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn paths(g: &Links) -> Result<Matrix, Error> {
+    if g.offsets.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let n = g.offsets.len() - 1;
+    if !is_linked(&g, n) {
+        return Err(Error::Shape);
+    }
+    if n > MOST || g.indices.len() >= 0x100000000 {
+        return Err(Error::Limit);
+    }
+    if !usable(&g.distances) {
+        return Err(Error::Domain);
+    }
+    table(&g, n, g.indices.len() + 1)
+}
+
+/// The table for `n` points with a heap of `room` places.
+fn table(g: &Links, n: usize, room: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires room > 0
+    ensures match result {
+        Ok(d) => shaped(d, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let Some(size) = product(n, n) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(size, INFINITY)?;
+    fill_table(&g, n, room, &mut out)?;
+    from_vec(out, n, n)
+}
+
+fn fill_table(g: &Links, n: usize, room: usize, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires out.len() == n * n && room > 0
+    ensures out.len() == old(out).len()
+{
+    let mut ds = filled(room, 0.0)?;
+    let mut nodes = filled(room, 0usize)?;
+    from_all(&g, n, &mut out, &mut ds, &mut nodes);
+    settle(&mut out, n);
+    Ok(())
+}

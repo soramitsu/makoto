@@ -1,0 +1,130 @@
+// Do learned searches generalize to new recordings? Fit on three quarters
+// of the stars, participants or stations and search all of them. Each CSV
+// row covers one recording, fit, direction, read budget and method.
+// transfer DATA_DIRECTORY [kepler|eeg|parkfield]
+mod real;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+mod cohort;
+mod score;
+mod region;
+mod lag;
+mod learned;
+use cohort::Cohort;
+use learned::Model;
+use score::Truth;
+use score::field;
+
+const ARRAY: usize = 4;
+
+fn name(c: &Cohort, r: usize) uses io { print_bytes(&c.names[c.ends[r]..c.ends[r + 1]]); }
+
+fn domain(source: usize) uses io {
+    if source == cohort::KEPLER { print_str("kepler"); }
+    else if source == cohort::EEG { print_str("eeg"); }
+    else { print_str("parkfield"); }
+}
+
+// Row numbers modulo four assign the test folds. The array fold holds out
+// every station of the dense array.
+fn held(c: &Cohort, fold: usize, r: usize) -> bool {
+    if fold < ARRAY { return r % 4 == fold; }
+    c.names[c.ends[r]] == 85
+}
+
+fn measure(c: &Cohort, r: usize, m: &Model, method: usize, budget: usize, t: Truth) uses alloc, io, time {
+    let base = c.starts[r];
+    let end = c.starts[r + 1];
+    let mut elapsed = [0u64; 101];
+    let mut traces = score::room(budget);
+    for seed in 0usize..score::SEEDS {
+        let start = os_steady_ns();
+        learned::probe(&m, method, &c.ranks[base..end], seed as u64, &mut traces[seed * budget..(seed + 1) * budget]);
+        elapsed[seed] = (os_steady_ns() - start) as u64;
+    }
+    score::show(&c, r, t, budget, &traces);
+    field(score::median(&mut elapsed), 0);
+}
+
+fn evaluate(c: &Cohort, source: usize, fold: usize) uses alloc, io, time {
+    let mut rows: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows, c.count);
+    for r in 0usize..c.count { if !held(&c, fold, r) { vec_push(&mut rows, r); } }
+    assert rows.len() >= 2 && rows.len() < c.count;
+    for side in 0usize..2 {
+        let minimum = side == 0;
+        let coded = learned::codes(&c, minimum);
+        let m = learned::fit(minimum, &coded, &c.starts, &rows);
+        for r in 0usize..c.count {
+            let t = score::truth(&c, r, minimum);
+            for size in 0usize..3 {
+                let budget = if size == 0 { 64usize } else if size == 1 { 256 } else { 512 };
+                for method in 0usize..learned::METHODS {
+                    domain(source);
+                    if fold == ARRAY { print_str(",array"); } else { field(fold as u64, 0); }
+                    if held(&c, fold, r) { print_str(",test,"); } else { print_str(",train,"); }
+                    name(&c, r);
+                    for i in 0usize..rows.len() {
+                        if i == 0 { print_str(","); } else { print_str("|"); }
+                        name(&c, rows[i]);
+                    }
+                    field((c.starts[r + 1] - c.starts[r]) as u64, 0);
+                    if minimum { print_str(",Min"); } else { print_str(",Max"); }
+                    field(budget as u64, 0);
+                    print_str(",");
+                    learned::show(method);
+                    measure(&c, r, &m, method, budget, t);
+                    print_str(",");
+                    region::show(m.region.feature);
+                    print_str("\n");
+                }
+            }
+        }
+    }
+}
+
+fn same(word: &[u8], expected: &[u8]) -> bool {
+    if word.len() != expected.len() { return false; }
+    for i in 0usize..word.len() { if word[i] != expected[i] { return false; } }
+    true
+}
+
+fn chosen(word: &[u8]) -> usize {
+    if same(&word, b"kepler") { cohort::KEPLER }
+    else if same(&word, b"eeg") { cohort::EEG }
+    else if same(&word, b"parkfield") { cohort::PARKFIELD }
+    else { 3 }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: transfer DATA_DIRECTORY [kepler|eeg|parkfield]\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let mut path = [0u8; 4096];
+    let mut word = [0u8; 16];
+    let mut more = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    let k = os_arg(2, &mut word);
+    if n <= 0 || (k != -2 && k <= 0) || os_arg(3, &mut more) != -2 { return usage(); }
+    let only = if k == -2 { 3usize } else { chosen(&word[0usize..k as usize]) };
+    if k != -2 && only == 3 { return usage(); }
+    eprint_bytes(b"NASA Kepler via MAST. USGS Parkfield. G. Schalk, EEG Motor Movement/Imagery Dataset v1.0.0, PhysioNet (2009) https://physionet.org/content/eegmmidb/1.0.0/ under ODC-By https://physionet.org/content/eegmmidb/view-license/1.0.0/\n");
+    print_str("domain,fold,split,id,train_ids,len,direction,budget,method,seeds,calls,mean_gap,gap_pct,exact_pct,tail_pct,median_ns,region_feature\n");
+    for source in 0usize..3 {
+        if only == 3 || only == source {
+            let c = cohort::load(&path[0usize..n as usize], source);
+            if c.count == 0 {
+                eprint_bytes(b"missing or malformed recordings\n");
+                return 1;
+            }
+            for fold in 0usize..ARRAY { evaluate(&c, source, fold); }
+            if source == cohort::PARKFIELD { evaluate(&c, source, ARRAY); }
+        }
+    }
+    0
+}

@@ -1,0 +1,77 @@
+// kamotsu fmt [--check]: put every `.mkt` source of the package in the
+// canonical format. With --check nothing is written, and a file in another
+// format is an error.
+use cert_text::fill;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use std::byte_index::compare;
+
+const MISOGI: [u8; 6] = b"Misogi";
+
+struct Counts { total: usize, changed: usize, failed: bool }
+
+fn told(r: &mut Reporter, list: &Diagnostics, path: &[u8], text: &[u8]) uses alloc,io {
+    let mut files = diag::sources();
+    let _file = diag::add_source(&mut files,&path,&text);
+    cmd_report::diagnostics(&mut r,&list,&files);
+}
+
+fn one(r: &mut Reporter, c: &mut Counts, root: &[u8], path: &[u8], source: &[u8], check: bool) uses alloc,env,fs,io {
+    c.total += 1;
+    let mut list = diag::diagnostics();
+    if !syn_utf8::check(&mut list,&source,0) {
+        let readable = syn_utf8::lossy(&source);
+        told(&mut r,&list,&path,&readable);
+        c.failed = true;
+        return;
+    }
+    let mut p = syn_parse::parser();
+    let mut out: Vec<u8> = vec_new();
+    if !syn_format::format(&mut p,&mut out,&source,0) {
+        told(&mut r,&p.diags,&path,&source);
+        c.failed = true;
+        return;
+    }
+    if compare(&out,&source) == 0 { return; }
+    c.changed += 1;
+    if check {
+        let words = fill(b"`{}` is not in canonical format (run `kamotsu fmt`)",&path,b"",b"");
+        diag::error(&mut list,b"K0601",diag::span(0,0,0),&words);
+        told(&mut r,&list,&path,&source);
+        c.failed = true;
+        return;
+    }
+    let code = host::publish_below(&root,&path,&out);
+    if code < 0 {
+        let why = cmd_report::unwritten(code);
+        let words = fill(b"cannot write `{}`: {}",&path,&why,b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        c.failed = true;
+        return;
+    }
+    let words = fill(b"formatted {}",&path,b"",b"");
+    cmd_report::status(&r,&MISOGI,&words);
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], check: bool) -> i32 uses alloc,env,fs,io {
+    let mut found = syn_scan::files();
+    let list = syn_scan::scan(&mut found,&root);
+    if diag::error_count(&list) > 0 {
+        let none = diag::sources();
+        cmd_report::diagnostics(&mut r,&list,&none);
+        return 1;
+    }
+    let mut c = Counts { total: 0, changed: 0, failed: false };
+    for i in 0usize..syn_scan::count(&found) {
+        let path = syn_scan::path_of(&found,i);
+        let source = syn_scan::text_of(&found,i);
+        one(&mut r,&mut c,&root,&path,&source,check);
+    }
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,c.total as u64);
+    if check { cert_text::put(&mut words,b" files checked, "); } else { cert_text::put(&mut words,b" files, "); }
+    cert_text::number(&mut words,c.changed as u64);
+    if check { cert_text::put(&mut words,b" not in canonical format"); } else { cert_text::put(&mut words,b" reformatted"); }
+    cmd_report::status(&r,&MISOGI,&words);
+    if c.failed { 1 } else { 0 }
+}

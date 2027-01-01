@@ -1,0 +1,146 @@
+; Cases for the proof rules, moved from the tests in options.rs of crates/kamotsu/src/native_proof.
+; A case starts with == and a title, then a program in the notation of
+; toolchain/validate/val_asm.mkt, then these lines after a line --. A case
+; without a program uses the one before it. Terms are written as described in
+; toolchain/nativeproof/np_text.mkt.
+;   var x CARRIER         a variable of the goal
+;   free x CARRIER        a variable that the goal does not declare
+;   def NAME TERM         a name for a term
+;   hyp TERM              one more hypothesis
+;   no-hyp                drop the last hypothesis
+;   claim TERM            the claim; the goal starts again without any rule
+;   again                 start again
+;   run RULE...           apply rules, none of which refuses the goal
+;   refused RULE TEXT     the rule refuses the goal, and the reason holds TEXT
+;   settled RULE yes|no   whether a rule proves the goal alone
+;   proves yes|no         whether every branch of the arithmetic has weights
+;   proves refused        the arithmetic refuses the goal
+;   lowering TEXT         the arithmetic refuses the goal for this reason
+;   model N... yes|no     whether the values of the columns are a counterexample
+;   cuts N... yes|no      the same as proves, with selected prefixes
+;   by TRANSLATION ...    yes, no or refused TEXT for a whole translation
+;   branches N hyps N vars N changed unchanged claims T has T lacks T
+== a match on an option uses the tag and the payload
+(package p)
+--
+var o (Option Int)
+claim (= (match o (some x) x none -1) -1)
+run options conditionals
+proves no
+hyp (= o (some 17))
+claim (= (match o (some x) x none -1) 17)
+run options closed
+proves yes
+no-hyp
+hyp (= o (none Int))
+claim (= (match o (some x) x none -1) -1)
+run options closed
+proves yes
+no-hyp
+
+== constructors are disjoint and some is injective
+--
+var o (Option Int)
+claim (!= (none Int) (some 0))
+run options closed
+proves yes
+claim (= (none Int) (some 0))
+run options closed
+proves no
+claim (= (some 3) (some 3))
+run options closed
+proves yes
+claim (= (some 3) (some 4))
+run options closed
+proves no
+claim (= (Option.isSome (none Int)) false)
+run options closed
+proves yes
+hyp (= (some 8) o)
+claim (match o (some x) (= x 8) none False)
+run options closed
+proves yes
+no-hyp
+hyp (= o (some 7))
+claim (match o (some x) (= x 8) none False)
+run options closed
+proves no
+no-hyp
+hyp (-> False (= o (some 8)))
+claim (match o (some x) (= x 8) none False)
+run options closed
+proves no
+no-hyp
+
+== arbitrary options compare payloads only when present
+--
+var a (Option Int)
+var b (Option Int)
+hyp (= (Option.isSome a) false)
+hyp (= (Option.isSome b) false)
+claim (= a b)
+run options closed
+proves yes
+no-hyp
+no-hyp
+hyp (= (Option.isSome a) false)
+claim (= a b)
+run options closed
+proves no
+no-hyp
+hyp (= a b)
+hyp (= b (some 4))
+claim (match a (some x) (= x 4) none False)
+run options closed
+proves yes
+no-hyp
+no-hyp
+hyp (= a (some 2))
+hyp (= b (some 5))
+claim (= a b)
+run options closed
+proves no
+no-hyp
+no-hyp
+hyp (= (Option.isSome b) false)
+claim (match b (some x) False none True)
+run options closed
+proves yes
+no-hyp
+
+== a substitution respects nested binders and payload types
+--
+var x Int
+def inner (all x$3 Int (= x$2 x$3))
+claim (match (some x) (some x$2) (all x$3 Int (= x$2 x$3)) none False)
+run options
+changed
+proves refused
+claim (match (some true) (some x$2) True none False)
+run options
+unchanged
+claim (= (len (some 3)) 1)
+run options
+unchanged
+
+== a guard with a payload needs a fixed option
+--
+var a (Option Int)
+hyp (= a (none Int))
+claim (all x Int (-> (= a (some x)) (= x 4)))
+run options closed
+proves yes
+no-hyp
+hyp (= a (some 4))
+claim (all x Int (-> (= a (some x)) (= x 4)))
+run options closed
+proves yes
+no-hyp
+hyp (= a (some 3))
+claim (all x Int (-> (= a (some x)) (= x 4)))
+run options closed
+proves no
+no-hyp
+claim (all x Int (-> (= (some x) (some x)) (= x 4)))
+run options
+proves refused

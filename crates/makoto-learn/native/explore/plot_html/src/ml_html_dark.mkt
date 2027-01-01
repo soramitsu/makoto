@@ -1,0 +1,266 @@
+use ml_color::{Oklab, contrast, encoded, from_oklab, light, luminance, oklab};
+use ml_html_json::put_color;
+use ml_html_parts::Act;
+use ml_paint::hex;
+use ml_plot_model::has_values;
+use ml_plot_stages::color_of_series;
+use ml_real::{max, min};
+use ml_vec::push;
+
+/// The lightness of white paper turned dark.
+const NIGHT: f64 = 0.21;
+
+/// How much lighter than the paper the lightest ink is.
+const REACH: f64 = 0.75;
+
+fn at_lightness(c: Oklab, l: f64, a: f64) -> Rgba {
+    encoded(from_oklab(Oklab { l: l, a: c.a, b: c.b }), a)
+}
+
+pub fn dimmed(c: Rgba, paper: Rgba) -> Rgba {
+    if luminance(paper) < 0.4 {
+        return c;
+    }
+    let own = oklab(light(c));
+    let sheet = oklab(light(paper));
+    let grey = own.a * own.a + own.b * own.b < 0.0009;
+    let before = contrast(c, paper);
+    if grey || before < 1.6 {
+        let part = max(0.0, 1.0 - own.l / max(sheet.l, 0.01));
+        return at_lightness(own, NIGHT + REACH * part, c.a);
+    }
+    let night = at_lightness(Oklab { l: NIGHT, a: 0.0, b: 0.0 }, NIGHT, 1.0);
+    let wanted = max(3.0, min(before, 4.5));
+    let mut low = own.l;
+    if contrast(c, night) >= wanted {
+        return c;
+    }
+    let mut high: f64 = 1.0;
+    for i in 0..30u32 {
+        let middle = (low + high) / 2.0;
+        if contrast(at_lightness(own, middle, 1.0), night) >= wanted {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    at_lightness(own, high, c.a)
+}
+
+/// The value of a hexadecimal digit, or 16.
+fn digit(b: u8) -> u32 {
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u32;
+    }
+    if b >= 97 && b <= 102 { (b - 87) as u32 } else { 16 }
+}
+
+/// The colour that begins after the `#` at `at`, or `None`. Three digits stand for six.
+fn color_at(s: &[u8], at: usize) -> Option<u32> {
+    let mut code: u32 = 0;
+    let mut short: u32 = 0;
+    let mut n: usize = 0;
+    for i in 0..6usize {
+        let k: usize = at +% 1 +% i;
+        if k >= s.len() || digit(s[k]) > 15 {
+            break;
+        }
+        let d = digit(s[k]);
+        code = code *% 16 +% d;
+        short = short *% 256 +% d *% 17;
+        n = i + 1;
+    }
+    let end: usize = at +% 1 +% n;
+    if end >= s.len() || s[end] != 34 {
+        return None;
+    }
+    if n == 6 {
+        return Some(code);
+    }
+    if n == 3 { Some(short) } else { None }
+}
+
+fn add(all: &mut Vec<Swap>, code: u32, paper: Rgba) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..all.len() {
+        if all[i].light == code {
+            return Ok(());
+        }
+    }
+    let c = dimmed(hex(code), paper);
+    push(&mut all, Swap { light: code, dark: code_of(c) })
+}
+
+/// A colour as a number.
+fn code_of(c: Rgba) -> u32 {
+    (level(c.r) *% 65536) +% (level(c.g) *% 256) +% level(c.b)
+}
+
+fn level(x: f64) -> u32 {
+    let n = x * 255.0 + 0.5;
+    if !(n > 0.0) {
+        return 0;
+    }
+    if n > 255.0 { 255 } else { (n as% u8) as u32 }
+}
+
+/// Whether `s` has `what` at `i`.
+fn begins(s: &[u8], i: usize, what: &[u8]) -> bool {
+    if i > s.len() || s.len() - i < what.len() {
+        return false;
+    }
+    for k in 0..what.len() {
+        if s[i + k] != what[k] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the colours of a part stand for values.
+fn valued(f: &Figure, p: Part) -> bool {
+    match p.act {
+        Act::Bar => true,
+        Act::Mark => if p.which < f.marks.len() { has_values(&f.marks[p.which]) } else { false },
+        _ => false,
+    }
+}
+
+pub fn dressed(svg: &[u8], parts: &[Part], f: &Figure, name: &[u8]) -> Result<Dressed, Error> {
+    let mut swaps: Vec<Swap> = vec_new();
+    let paper = f.theme.paper;
+    add(&mut swaps, code_of(f.theme.paper), paper)?;
+    add(&mut swaps, code_of(f.theme.ink), paper)?;
+    add(&mut swaps, code_of(f.theme.quiet), paper)?;
+    for i in 0..f.series.len() {
+        add(&mut swaps, code_of(color_of_series(&f, i)), paper)?;
+    }
+    for i in 0..f.marks.len() {
+        if let Some(c) = f.marks[i].look.color {
+            add(&mut swaps, code_of(c), paper)?;
+        }
+    }
+    let mut b = Buffer::new();
+    let mut deep: usize = 0;
+    let mut next: usize = 0;
+    let mut values = false;
+    let mut from: usize = 0;
+    // The first line is the element of the drawing. The style goes before the first part.
+    for i in 0..svg.len() {
+        if svg[i] == 10 {
+            if from <= i {
+                let opens = begins(&svg, from, "<g");
+                let closes = begins(&svg, from, "</g");
+                if opens && deep == 0 && next < parts.len() {
+                    values = valued(&f, parts[next]);
+                    b.text("<g class=\"ml-part ");
+                    if values {
+                        b.text("ml-values");
+                    } else {
+                        b.text("ml-plain");
+                    }
+                    b.text("\" data-part=\"");
+                    b.uint(next as u64);
+                    b.text("\">\n");
+                    next = next + 1;
+                } else {
+                    b.text(&svg[from..i + 1]);
+                    if !values && next > 0 {
+                        colors_of(&svg[from..i], &mut swaps, paper)?;
+                    }
+                }
+                if opens {
+                    deep = deep +% 1;
+                }
+                if closes && deep > 0 {
+                    deep = deep - 1;
+                }
+            }
+            from = i + 1;
+        }
+    }
+    if next != parts.len() {
+        return Err(Error::Shape);
+    }
+    let whole = b.finish()?;
+    let markup = styled(&whole, &swaps, &name)?;
+    Ok(Dressed { markup: markup, swaps: swaps })
+}
+
+/// Collect the colours of a line of markup.
+fn colors_of(line: &[u8], swaps: &mut Vec<Swap>, paper: Rgba) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..line.len() {
+        if line[i] == 35 && i >= 2 && line[i - 1] == 34 && line[i - 2] == 61 {
+            if let Some(c) = color_at(&line, i) {
+                add(&mut swaps, c, paper)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Put the style of the dark scheme after the first line, which opens the drawing.
+fn styled(svg: &[u8], swaps: &[Swap], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut end: usize = 0;
+    while end < svg.len() && svg[end] != 10
+        invariant end <= svg.len()
+        decreases svg.len() - end
+    {
+        end = end + 1;
+    }
+    if end < 5 || end >= svg.len() || svg[end - 1] != 62 {
+        return Err(Error::Shape);
+    }
+    b.text(&svg[0..end - 1]);
+    b.text(" class=\"ml-svg\" role=\"img\">\n<style>@media (prefers-color-scheme:dark){\n");
+    for i in 0..swaps.len() {
+        if swaps[i].light != swaps[i].dark {
+            rule(&mut b, swaps[i], &name, "fill", " .ml-plain [fill=\"");
+            rule(&mut b, swaps[i], &name, "stroke", " .ml-plain [stroke=\"");
+            if i == 0 {
+                rule(&mut b, swaps[i], &name, "fill", " .ml-svg>rect[fill=\"");
+            }
+            if i < 2 {
+                rule(&mut b, swaps[i], &name, "stroke", " .ml-values g[stroke=\"");
+            }
+        }
+    }
+    b.text("}</style>\n");
+    b.text(&svg[end + 1..svg.len()]);
+    b.finish()
+}
+
+fn rule(b: &mut Buffer, s: Swap, name: &[u8], what: &[u8], selector: &[u8])
+    uses alloc
+{
+    b.byte(46);
+    b.text(&name);
+    b.text(&selector);
+    put_color(&mut b, hex(s.light));
+    b.text("\"]{");
+    b.text(&what);
+    b.byte(58);
+    put_color(&mut b, hex(s.dark));
+    b.text("}\n");
+}
+
+pub fn put_swaps(j: &mut Json, swaps: &[Swap]) {
+    j.open(123);
+    for i in 0..swaps.len()
+        invariant j.out.data.len() >= old(j).out.data.len()
+    {
+        let mut b = Buffer::new();
+        put_color(&mut b, hex(swaps[i].light));
+        j.name(&b.data);
+        let mut c = Buffer::new();
+        put_color(&mut c, hex(swaps[i].dark));
+        j.text(&c.data);
+    }
+    j.close(125);
+}

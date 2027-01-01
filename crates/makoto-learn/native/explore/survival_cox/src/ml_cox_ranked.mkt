@@ -1,0 +1,107 @@
+use ml_sort::argsort;
+use ml_stats_order::order;
+use ml_sum::{accumulate, total};
+use ml_vec::{filled, push};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+fn name(xs: &[f64], places: &[usize], gap: f64, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    let mut rank: usize = 0;
+    let mut last = 0.0;
+    for k in 0..places.len()
+        invariant out.len() == old(out).len()
+    {
+        let i = places[k];
+        if i < xs.len() && i < out.len() {
+            if k > 0 && xs[i] - last > gap {
+                rank = rank +% 1;
+            }
+            last = xs[i];
+            out[i] = rank;
+        }
+    }
+}
+
+pub fn ranks(xs: &[f64], gap: f64) -> Result<Vec<usize>, Error> {
+    let places = order(&xs)?;
+    let mut out = filled(xs.len(), 0usize)?;
+    name(&xs, &places, gap, &mut out);
+    Ok(out)
+}
+
+fn pick(v: &[usize], places: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..places.len() {
+        push(&mut out, if places[k] < v.len() { v[places[k]] } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn name_pairs(a: &[usize], b: &[usize], places: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    let mut rank: usize = 0;
+    let (mut x, mut y): (usize, usize) = (0, 0);
+    for k in 0..places.len()
+        invariant out.len() == old(out).len()
+    {
+        let i = places[k];
+        if i < a.len() && i < b.len() && i < out.len() {
+            if k > 0 && (a[i] != x || b[i] != y) {
+                rank = rank +% 1;
+            }
+            x = a[i];
+            y = b[i];
+            out[i] = rank;
+        }
+    }
+}
+
+pub fn pair_ranks(a: &[usize], b: &[usize]) -> Result<Vec<usize>, Error> {
+    if a.len() != b.len() {
+        return Err(Error::Shape);
+    }
+    // Sorting by the second and then stably by the first sorts by both.
+    let inner = argsort(&b)?;
+    let keys = pick(&a, &inner)?;
+    let turns = argsort(&keys)?;
+    let places = pick(&inner, &turns)?;
+    let mut out = filled(a.len(), 0usize)?;
+    name_pairs(&a, &b, &places, &mut out);
+    Ok(out)
+}
+
+pub fn add_at(sums: &mut [Pair], rank: usize, w: f64) {
+    let n = sums.len();
+    let mut i = rank;
+    for _hop in 0..64usize
+        invariant sums.len() == n
+    {
+        if i >= n {
+            break;
+        }
+        let mut p = sums[i];
+        accumulate(&mut p, w);
+        sums[i] = p;
+        i = i | (i +% 1);
+    }
+}
+
+pub fn sum_below(sums: &[Pair], rank: usize) -> Pair {
+    let mut s = ZERO;
+    let mut i = rank;
+    for _hop in 0..64usize {
+        if i == 0 || i > sums.len() {
+            break;
+        }
+        let p = sums[i - 1];
+        accumulate(&mut s, p.hi);
+        accumulate(&mut s, p.lo);
+        i = i & (i - 1);
+    }
+    s
+}

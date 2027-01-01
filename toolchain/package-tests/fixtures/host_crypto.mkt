@@ -1,0 +1,92 @@
+// Runtime-sized reads convert the provider fixtures into exact-width algorithm inputs.
+fn fill(fd: i64, data: &mut [u8]) uses io {
+    let size = data.len();
+    let n = os_read(fd, &mut data, 0, size);
+    assert n == data.len() as i64;
+}
+
+fn emit(fd: i64, data: &[u8]) uses io {
+    let n = os_write(fd, &data, 0, data.len());
+    assert n == data.len() as i64;
+}
+
+fn main() uses io {
+    let input = [105u8];
+    let output = [111u8];
+    let i = os_open(&input, 1, 0);
+    let o = os_open(&output, 1, 1);
+    let mut sk = [0u8; 32];
+    let mut pk = [0u8; 32];
+    let mut shared = [0u8; 32];
+    fill(i, &mut sk);
+    fill(i, &mut pk);
+    let pubkey = os_x25519_public(&sk, &mut shared);
+    assert pubkey == 32;
+    emit(o, &shared);
+    let dh = os_x25519_shared(&sk, &pk, &mut shared);
+    assert dh == 32;
+    emit(o, &shared);
+
+    let mut seed = [0u8; 64];
+    let mut ct = [0u8; 1088];
+    let mut kem_pk = [0u8; 1184];
+    fill(i, &mut seed);
+    fill(i, &mut ct);
+    let derived = os_mlkem768_public(&seed, &mut kem_pk);
+    assert derived == 1184;
+    emit(o, &kem_pk);
+    let decap = os_mlkem768_decap(&seed, &ct, &mut shared);
+    assert decap == 32;
+    emit(o, &shared);
+
+    let mut ml_pk = [0u8; 1952];
+    let mut ml_sig = [0u8; 3309];
+    fill(i, &mut ml_pk);
+    fill(i, &mut ml_sig);
+    let ctx = [99u8];
+    let mut msg = [97u8, 98u8, 99u8, 0u8];
+    let valid = os_mldsa65_verify(&ml_pk, &ml_sig, &ctx, &msg, 3);
+    assert valid == 1;
+    msg[0] = 98;
+    let reject = os_mldsa65_verify(&ml_pk, &ml_sig, &ctx, &msg, 3);
+    assert reject == 0;
+
+    let mut aead_key = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    let mut aad = [0u8; 12];
+    let mut plain = [0u8; 114];
+    let mut sealed = [0u8; 130];
+    fill(i, &mut aead_key);
+    fill(i, &mut nonce);
+    fill(i, &mut aad);
+    fill(i, &mut plain);
+    let cipher = os_chacha_seal(&aead_key, &nonce, &aad, 12, &plain, 114, &mut sealed);
+    assert cipher == 130;
+    emit(o, &sealed);
+    let opened = os_chacha_open(&aead_key, &nonce, &aad, 12, &sealed, 130, &mut plain);
+    assert opened == 114;
+    emit(o, &plain);
+    sealed[129] ^= 1u8;
+    let forged = os_chacha_open(&aead_key, &nonce, &aad, 12, &sealed, 130, &mut plain);
+    assert forged < 0;
+    emit(o, &plain);
+
+    let mut password = [0u8; 8];
+    let mut salt = [0u8; 8];
+    fill(i, &mut password);
+    fill(i, &mut salt);
+    let hashed = os_argon2id(&password, 8, &salt, 32, 2, 1, &mut shared);
+    assert hashed == 32;
+    emit(o, &shared);
+
+    let mut dst = [0u8; 50];
+    fill(i, &mut dst);
+    let mut scalar = [0u8; 32];
+    scalar[0] = 1;
+    let aug = [97u8];
+    let message = [98u8, 99u8];
+    let mut signature = [0u8; 96];
+    let signed = os_bls_sign(&scalar, &message, 2, &dst, &aug, &mut signature);
+    assert signed == 96;
+    emit(o, &signature);
+}

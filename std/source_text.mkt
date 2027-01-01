@@ -1,8 +1,70 @@
 use std::bytes::append;
 use std::bytes::find;
+use std::bytes::find_byte;
+
+// Split long sources so checked prefix comparisons stay within a small
+// leaf. The two ranges meet at mid and cover every byte exactly once.
+fn equal_range(a: &[u8], b: &[u8], lo: usize, hi: usize) -> bool
+    requires lo <= hi && hi <= a.len() && hi <= b.len()
+    ensures result ==> forall |j in lo..hi| a[j] == b[j]
+    decreases hi - lo
+{
+    if hi - lo <= 16 {
+        for i in lo..hi
+            invariant forall |j in lo..i| a[j] == b[j]
+        {
+            if a[i] != b[i] { return false; }
+        }
+        return true;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if !equal_range(&a, &b, lo, mid) { return false; }
+    equal_range(&a, &b, mid, hi)
+}
+
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    equal_range(&a, &b, 0, a.len())
+}
+
+// Search candidate positions in [lo, hi). Split the range so a checked
+// execution only rechecks each skipped prefix once per level.
+fn marker_range(text: &[u8], marker: &[u8], lo: usize, hi: usize) -> usize
+    requires marker.len() > 0 && lo < hi && hi <= text.len()
+    ensures lo <= result && result <= hi
+    ensures result < hi ==> result + marker.len() <= text.len()
+    ensures result < hi ==> forall |k in 0..marker.len()| text[result+k] == marker[k]
+    ensures forall |p in lo..result|
+        p + marker.len() <= text.len() ==> text@.subrange(p, p + marker.len()) != marker@
+    decreases hi - lo
+{
+    if hi - lo == 1 {
+        if marker.len() > text.len() - lo { return hi; }
+        let mut j = 0usize;
+        while j < marker.len()
+            invariant j <= marker.len()
+            invariant forall |k in 0..j| text[lo+k] == marker[k]
+            decreases marker.len() - j
+        {
+            if text[lo+j] != marker[j] {
+                proof {
+                    mismatch(text@, marker@, lo as int, j as int);
+                }
+                return hi;
+            }
+            j += 1;
+        }
+        return lo;
+    }
+    let mid = lo + (hi - lo) / 2;
+    let first = marker_range(&text,&marker,lo,mid);
+    if first < mid { return first; }
+    marker_range(&text,&marker,mid,hi)
+}
 
 pub fn find_marker(text: &[u8], marker: &[u8], start: usize) -> usize {
-    find(&text, &marker, start)
+    if marker.len() == 0 || start >= text.len() { return text.len(); }
+    marker_range(&text,&marker,start,text.len())
 }
 
 fn space(c: u8) -> bool {
@@ -30,7 +92,7 @@ fn normalize(text: &[u8], remove: bool) -> Option<Vec<u8>>
         decreases text.len() - i
     {
         if remove && text[i] == 47 && text.len() - i >= 2 && text[i + 1] == 47 {
-            let end = find(&text, b"\n", i + 2);
+            let end = find_byte(&text,10,i + 2);
             if end <= i || end > text.len() {
                 return None;
             }
@@ -216,7 +278,7 @@ pub fn strip_c_comments(text: &[u8]) -> Option<Vec<u8>> {
             let line = text[i] == 47;
             i += 1;
             if line {
-                let stop = find(&text,b"\n",i);
+                let stop = find_byte(&text,10,i);
                 if stop < i || stop > text.len() { return None; }
                 i = stop;
             } else {
@@ -399,7 +461,7 @@ pub fn same_tokens(left: &[u8], right: &[u8], operators: &[u8]) -> bool {
 
 pub fn braced_definition(text: &[u8], prefix: &[u8], opening: &[u8]) -> Option<Vec<u8>> {
     if prefix.len() == 0 || opening.len() == 0 || opening[opening.len()-1] != 123 { return None; }
-    if find(&prefix,b"\n",0) != prefix.len() || find(&opening,b"\n",0) != opening.len() { return None; }
+    if find_byte(&prefix,10,0) != prefix.len() || find_byte(&opening,10,0) != opening.len() { return None; }
     let mut pos = 0usize;
     while pos < text.len()
         decreases text.len()-pos
@@ -408,7 +470,7 @@ pub fn braced_definition(text: &[u8], prefix: &[u8], opening: &[u8]) -> Option<V
         if i >= text.len() || i < pos { return None; }
         pos = i+1;
         if i > 0 && text[i-1] != 10 { continue; }
-        let j = find(&text,b"\n",i);
+        let j = find_byte(&text,10,i);
         if j >= text.len() || j <= i || j-i <= prefix.len() { continue; }
         if j-i-prefix.len() <= opening.len() || !std::bytes::ends_with(&text[i..j],&opening) { continue; }
         let k = find(&text,b"\n}",j);
@@ -456,7 +518,7 @@ pub fn unescape_identifier(text: &[u8], marker: u8) -> Option<Vec<u8>> {
 
 pub fn unique_declaration(text: &[u8], label: &[u8], block: bool) -> Option<Vec<u8>> {
     if label.len() == 0 || !word_byte(label[label.len()-1]) ||
-       find(&label,b"\n",0) != label.len() { return None; }
+       find_byte(&label,10,0) != label.len() { return None; }
     let mut pos = 0usize;
     let mut start = 0usize;
     let mut end = 0usize;
@@ -470,7 +532,7 @@ pub fn unique_declaration(text: &[u8], label: &[u8], block: bool) -> Option<Vec<
         if i > 0 && text[i-1] != 10 { continue; }
         let j = i+label.len();
         if j < text.len() && word_byte(text[j]) { continue; }
-        let mut stop = find(&text,b"\n",j);
+        let mut stop = find_byte(&text,10,j);
         if block {
             if stop >= text.len() { continue; }
             let mut k = stop;

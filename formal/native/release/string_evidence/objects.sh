@@ -1,5 +1,13 @@
 # Bash adapter for the signed proof archive checks. The caller supplies
 # the ordered search array, work area and the two native readers.
+# confirm PROGRAM ARGUMENT...: these checks answer ok. A program that ends
+# with status 0 and prints nothing has not checked anything.
+confirm() {
+    local answer
+    answer=$("$@") || return 1
+    [[ $answer = ok ]] || { echo "no answer to $2" >&2; return 1; }
+}
+
 archive() {
     local input leaf record parent
     input=$(realpath "$1")
@@ -27,13 +35,13 @@ archive_support() (
     local module source_hash object_hash source setup rel stamp
     jq -er 'to_entries[] | [.key,.value.source_sha256,.value.object_sha256] | @tsv' "$work/objects" >"$work/support"
     while IFS=$'\t' read -r module source_hash object_hash; do
-        [[ $module =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
-        [[ $source_hash =~ ^[a-f0-9]{64}$ && $object_hash =~ ^[a-f0-9]{64}$ ]]
+        [[ $module =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || return 1
+        [[ $source_hash =~ ^[a-f0-9]{64}$ && $object_hash =~ ^[a-f0-9]{64}$ ]] || return 1
         rel=${module//.//}
         source=$formal/$rel.lean
         [[ -f $source ]] || continue
         stamp=$work/cache/$module.$source_hash.$object_hash
-        "$suite" check-hash "$source" "$source_hash" >/dev/null
+        confirm "$suite" check-hash "$source" "$source_hash"
         [[ ! -f $stamp ]] || continue
         setup=$formal/.lake/build/ir/$rel.setup.json
         cd "$formal"
@@ -41,7 +49,7 @@ archive_support() (
         if [[ -f $setup ]]; then set -- --setup "$setup"; fi
         LEAN_PATH="$formal/.lake/build/lib/lean" lean -j1 -R "$formal" "$@" \
             -o "$work/cache/$module.olean" "$source" </dev/null
-        "$suite" check-hash "$work/cache/$module.olean" "$object_hash" >/dev/null
+        confirm "$suite" check-hash "$work/cache/$module.olean" "$object_hash"
         touch "$stamp"
     done <"$work/support"
 )
@@ -58,7 +66,7 @@ archive_objects() {
 archive_compare() {
     archive_objects "$2"
     jq -Sc --slurpfile actual "$work/objects" '[.compiled_modules,$actual[0]]' "$1" >"$work/compare"
-    "$MAKOTO_MODULE_IDENTITY" compare "$work/compare" >/dev/null
+    confirm "$MAKOTO_MODULE_IDENTITY" compare "$work/compare"
 }
 
 # Overlay a second compiled object on the first module's original source.
@@ -68,7 +76,7 @@ archive_stale() (
     local overlay=$work/overlay
     mkdir -p "$overlay"
     set -- "$dir"/*.olean
-    (( $# >= 2 ))
+    (( $# >= 2 )) || return 1
     first=$1
     second=$2
     name=${first##*/}
@@ -79,12 +87,17 @@ archive_stale() (
     search=("$overlay" "${search[@]}")
     archive_resolve "$overlay/$name.olean" >"$work/observed"
     jq -Sc --slurpfile actual "$work/observed" '[.,$actual[0]]' "$work/baseline" >"$work/compare"
-    if "$MAKOTO_MODULE_IDENTITY" compare "$work/compare" >/dev/null 2>&1; then
+    if confirm "$MAKOTO_MODULE_IDENTITY" compare "$work/compare" 2>"$work/refusal"; then
         echo 'Accepted substituted proof object' >&2
         exit 1
     fi
+    grep -Fqx "changed Lean source or compiled module $name" "$work/refusal" || {
+        cat "$work/refusal" >&2
+        echo 'The substituted proof object was not compared' >&2
+        exit 1
+    }
     jq -Sc --arg name "$name" '.+[$name]' "$work/compare" >"$work/control"
-    "$MAKOTO_MODULE_IDENTITY" stale "$work/control" >/dev/null
+    confirm "$MAKOTO_MODULE_IDENTITY" stale "$work/control"
     printf '%s' "$name" >"$work/stale"
     rm -f "$overlay/$name.lean" "$overlay/$name.olean"
 )

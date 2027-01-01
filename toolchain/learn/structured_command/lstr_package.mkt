@@ -1,0 +1,145 @@
+// A fit over graphs or trees for the package command. The functions are
+// those of training/ltrain_fit, which that command calls in this order.
+//
+// Interface
+//   applies(p, a, o)                whether `train` takes this function.
+//        The numeric learners take the others. It is also true for options
+//        that `train` refuses
+//   train(p, a, b, o, params, problem) -> Option<Fit>
+//   trials(d, f, o) -> Trials       one choice for each model, [rank]
+//   body(f, p, a, b, choice, optimized, out, helper, problem) -> bool
+//   model(d, f, choice) -> node
+//   validate(d, f, q, a, b, choice, problem) -> node, NONE after a refusal
+//   cases(x, q, f, a, b, c, problem) -> bool
+//   none(p, a, o) -> Fit            no model, for a caller whose record has
+//        the fits of several learners
+//
+// `p` is the program of the input package and `q` the one with the new body.
+// `a` is the teacher and `b` the function that has or gives the signature.
+// All inputs stay on the heap of this fit.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use lbench_cases::Cases;
+use lpkg_options::Options;
+use lstr_task::Setting;
+
+pub struct Fit {
+    fit: lstr_fit::Fit,
+    x: Exec,
+}
+
+fn target(o: &Options) -> Vec<u8> uses alloc { cert_text::fill(b"{}::{}",&o.target_module,&o.target,b"") }
+
+pub fn applies(p: &Image, a: usize, o: &Options) -> bool uses alloc {
+    let mut s = lstr_train::blank();
+    let mut problem: Vec<u8> = vec_new();
+    let name = target(&o);
+    lstr_train::setting(&p,a,a,&name,&o,&mut s,&mut problem) != lstr_train::ELSEWHERE
+}
+
+pub fn none(p: &Image, a: usize, o: &Options) -> Fit uses alloc {
+    let mut s = lstr_train::blank();
+    s.teacher = a;
+    let f = lstr_fit::start(&o,&s,lstr_train::form(&p,&s));
+    let x = int_state::exec(&p);
+    Fit { fit: f, x: x }
+}
+
+pub fn train(p: &Image, a: usize, b: usize, o: &Options, params: &List, problem: &mut Vec<u8>)
+        -> Option<Fit> uses alloc,env,fs,io {
+    let mut s = lstr_train::blank();
+    let name = target(&o);
+    let way = lstr_train::setting(&p,a,b,&name,&o,&mut s,&mut problem);
+    if way == lstr_train::ELSEWHERE { put(&mut problem,b"expected a function over a graph or a tree"); }
+    if way != lstr_train::TRAINED { return None; }
+    let mut x = int_state::exec(&p);
+    let mut f = lstr_fit::start(&o,&s,lstr_train::form(&p,&s));
+    if !lstr_train::train(&mut x,&p,&s,&o,&mut f,&mut problem) { return None; }
+    let all = Fit { fit: f, x: x };
+    Some(all)
+}
+
+pub fn trials(d: &mut Doc, f: &Fit, o: &Options) -> ltrain_selection::Trials uses alloc {
+    let native = o.native != lpkg_options::STATIC;
+    let mut t = ltrain_selection::start(&mut d,native,false);
+    let ranks = lstr_fit::choices(&f.fit,native);
+    for i in 0usize..ranks.len() {
+        let choice = [ranks[i]];
+        let other = lstr_fit::optimization(&f.fit,ranks[i]);
+        ltrain_selection::offer(&mut t,&choice,&other,b"");
+    }
+    t
+}
+
+fn chosen(f: &Fit, choice: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    if choice.len() == 1 && choice[0] < lstr_fit::models(&f.fit) { return true; }
+    put(&mut problem,b"invalid structured model choice");
+    false
+}
+
+pub fn body(f: &Fit, p: &Image, a: usize, b: usize, choice: &[usize], optimized: bool,
+            out: &mut Vec<u8>, helper: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if !chosen(&f,&choice,&mut problem) { return false; }
+    let other = lstr_fit::optimization(&f.fit,choice[0]);
+    if optimized && other.len() == 0 { put(&mut problem,b"this model has one form"); return false; }
+    let code = lstr_fit::body(&f.fit,choice[0],optimized);
+    put(&mut out,&code);
+    let more = lstr_fit::helper(&f.fit,choice[0]);
+    put(&mut helper,&more);
+    true
+}
+
+pub fn model(d: &mut Doc, f: &Fit, choice: &[usize]) -> usize uses alloc {
+    if choice.len() != 1 || choice[0] >= lstr_fit::models(&f.fit) { return cert_value::NONE; }
+    lstr_fit::model(&mut d,&f.fit,choice[0])
+}
+
+pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, choice: &[usize],
+                problem: &mut Vec<u8>) -> usize uses alloc,io {
+    if !chosen(&f,&choice,&mut problem) { return cert_value::NONE; }
+    let mut x = int_state::exec(&q);
+    lstr_fit::validate(&mut d,&f.fit,&f.x.h,&mut x,&q,b,choice[0],&mut problem)
+}
+
+fn measured(x: &mut Exec, q: &Image, fid: usize, args: &[u64], cells: usize, out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    for row in 0usize..args.len()/cells {
+        if !lstr_observe::call(&mut x,&q,fid,&args[row*cells..(row+1)*cells],&mut problem) { return false; }
+        if !lstr_observe::clean(&x) {
+            let name = lstr_observe::name(&q,fid);
+            put(&mut problem,&name);
+            put(&mut problem,b" failed on native benchmark input");
+            return false;
+        }
+        let v = x.returned;
+        int_heap::retain(&mut x.h,v);
+        lbench_cases::push_value(&mut out,v);
+    }
+    true
+}
+
+pub fn cases(x: &mut Exec, q: &Image, f: &Fit, a: usize, b: usize, c: &mut Cases,
+             problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let rows = lstr_fit::benchmark(&f.fit);
+    let cells = f.fit.cells;
+    if cells != 2*c.arity { put(&mut problem,b"another number of arguments"); return false; }
+    let mut args: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        for k in 0usize..c.arity {
+            let at = rows[i]*cells+2*k;
+            let v = lstr_observe::moved(&f.x.h,&mut x.h,V { t: f.fit.args[at], d: f.fit.args[at+1] });
+            core_types::append(&mut args,v.t);
+            core_types::append(&mut args,v.d);
+            lbench_cases::push_value(&mut c.args,v);
+        }
+    }
+    let checked = x.check;
+    x.check = false;
+    let good = measured(&mut x,&q,a,&args,cells,&mut c.teacher,&mut problem)
+        && measured(&mut x,&q,b,&args,cells,&mut c.candidate,&mut problem);
+    x.check = checked;
+    good
+}

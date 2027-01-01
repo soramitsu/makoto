@@ -1,0 +1,148 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// The parts of an additive model and the numbers of its rows.
+///
+/// The data are a table with a row for each observation and a column for each variable. A
+/// category is a column of whole numbers from 0. A model is a list of parts, which are added.
+/// Each part is centred: its mean over the rows, with their weights, is 0. So the constant of the
+/// model is the mean of the linear predictor, and a part tells how the response moves around it.
+
+#[derive(Copy)]
+pub enum Part {
+    /// A straight line in this variable.
+    Line(usize),
+    /// A level for each category of this variable.
+    Groups(usize),
+    /// A smooth curve of this variable. It holds the straight line, so do not add a `Line` of the
+    /// same variable.
+    Curve(usize),
+    /// A smooth curve of the first variable for each category of the second one, each with its own
+    /// penalty. Each is centred over the rows of its category, so add the `Groups` as well unless
+    /// all categories have the same mean.
+    Curves(usize, usize),
+    /// A smooth surface over two variables, with a penalty for each direction. It holds the curves
+    /// of both variables.
+    Surface(usize, usize),
+    /// What a surface has beyond the sum of a curve of each variable. Use it with both curves.
+    Interaction(usize, usize),
+}
+
+/// How the curves are made.
+#[derive(Copy)]
+pub struct Grid {
+    /// The number of equal parts of the range of a curve.
+    pub segments: usize,
+    /// The number for each of the two directions of a surface.
+    pub sides: usize,
+    /// The degree of the pieces, from 1 to 5.
+    pub degree: usize,
+    /// The order of the differences in the penalties, from 1 to 5.
+    pub order: usize,
+}
+
+/// The number that stands for no column.
+pub const NONE: usize = 18446744073709551615;
+
+#[derive(Copy)]
+pub enum TermKind {
+    Line,
+    Groups,
+    Curve,
+    Surface,
+}
+
+/// One direction of a curve or a surface.
+#[derive(Copy)]
+pub struct Axis {
+    pub variable: usize,
+    pub low: f64,
+    pub high: f64,
+    pub segments: usize,
+    /// The number of B-splines.
+    pub count: usize,
+}
+
+/// A part, or the curve of one category of a part.
+#[derive(Copy)]
+pub struct Block {
+    pub kind: TermKind,
+    /// The position in the list of parts.
+    pub part: usize,
+    pub first: Axis,
+    /// For a surface.
+    pub second: Axis,
+    /// Whether the curves of both variables are left out.
+    pub pure: bool,
+    /// The variable with the categories, or `NONE`.
+    pub category: usize,
+    /// The number of categories.
+    pub levels: usize,
+    /// The category that this curve belongs to.
+    pub level: usize,
+    /// What a `Line` takes away from its variable.
+    pub centre: f64,
+    /// The first coefficient and their number.
+    pub raw: usize,
+    pub size: usize,
+    /// The first column of the fit and their number. There are fewer than coefficients, because
+    /// the part is centred.
+    pub column: usize,
+    pub columns: usize,
+    /// Where its table begins in `Layout::turns`.
+    pub turn: usize,
+    /// The number of its first penalty, and how many it has.
+    pub penalty: usize,
+    pub penalties: usize,
+}
+
+/// The coefficients `c` of the B-splines come from the numbers `g` of the fit by `c = T g`, with a
+/// table `T` for each block. In terms of `g` every penalty is a sum of squares with weights.
+pub struct Layout {
+    pub blocks: Vec<Block>,
+    pub degree: usize,
+    pub order: usize,
+    /// The number of coefficients, with the constant as the first.
+    pub raws: usize,
+    /// The number of columns of the fit, with the constant as the first.
+    pub columns: usize,
+    pub penalties: usize,
+    /// The largest number of coefficients that take part in one row.
+    pub slots: usize,
+    /// The tables `T`, by rows, one after the other.
+    pub turns: Vec<f64>,
+    /// Two penalties for each column of the fit, or `NONE`, and their weights.
+    pub owners: Vec<usize>,
+    pub factors: Vec<f64>,
+}
+
+/// Lay out the parts for these rows. `weights` has a number for each row.
+///
+/// `Error::Shape` when a variable is not in the table. `Error::Domain` for an infinity or a NaN in
+/// a variable in use, a category that is not a whole number from 0, a category without a row of
+/// positive weight, a variable of a curve with a single value, and for a grid that is not allowed.
+/// `Error::Limit` for more than 10000 coefficients or 1000 categories.
+pub fn lay(parts: &[Part], x: &Matrix, weights: &[f64], grid: &Grid) -> Result<Layout, Error>
+    uses alloc;
+
+/// The coefficients that take part in the row that begins at `start` in `data`, with their
+/// factors, in increasing order. Returns how many there are, or `NONE` when the row lies outside
+/// the range of a curve or has a category that the model does not know. The slices need
+/// `l.slots` elements.
+pub fn enter(l: &Layout, data: &[f64], start: usize, at: &mut [usize], values: &mut [f64]) -> usize
+    ensures at.len() == old(at).len()
+    ensures values.len() == old(values).len();
+
+/// The same for one block. Its entries are written from position `k` on. Returns the position
+/// after them.
+pub fn enter_block(
+    l: &Layout,
+    b: Block,
+    data: &[f64],
+    start: usize,
+    at: &mut [usize],
+    values: &mut [f64],
+    k: usize,
+) -> usize
+    ensures at.len() == old(at).len()
+    ensures values.len() == old(values).len();

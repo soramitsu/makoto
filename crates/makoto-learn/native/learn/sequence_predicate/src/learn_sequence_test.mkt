@@ -1,0 +1,78 @@
+use learn_sequence_rule::constant;
+
+pub fn usable(x: Operand, channels: usize, width: usize) -> bool {
+    match x.kind {
+        0 => x.value < 256,
+        1 => x.value < channels,
+        2 => x.value < width,
+        3 => true,
+        _ => false,
+    }
+}
+
+pub fn read(x: Operand, row: Row, context: Context, index: u8) -> u8 {
+    if x.kind == 3 {
+        return index;
+    }
+    x.read(row, context)
+}
+
+pub fn at_most(a: Operand, b: Operand) -> Test {
+    Test { kind: 0, a: a, b: b, bit: 0 }
+}
+
+pub fn equal(a: Operand, b: Operand) -> Test {
+    Test { kind: 1, a: a, b: b, bit: 0 }
+}
+
+pub fn bit(a: Operand, i: u8) -> Test {
+    Test { kind: 2, a: a, b: constant(0), bit: i }
+}
+
+fn alike(a: Operand, b: Operand) -> bool {
+    a.kind == b.kind && a.value == b.value
+}
+
+const BITS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+impl Test {
+    pub fn valid(self, channels: usize, width: usize) -> bool {
+        if self.kind > 2 {
+            return false;
+        }
+        if self.kind == 2 {
+            return self.bit < 8 && usable(self.a, channels, width);
+        }
+        usable(self.a, channels, width) && usable(self.b, channels, width)
+    }
+
+    pub fn holds(self, a: u8, b: u8) -> bool {
+        if self.kind == 0 {
+            return a <= b;
+        }
+        if self.kind == 1 {
+            return a == b;
+        }
+        if self.kind == 2 && self.bit < 8 {
+            let at: usize = self.bit as usize;
+            return a & BITS[at] != 0;
+        }
+        false
+    }
+
+    pub fn matches(self, row: Row, context: Context, index: u8) -> bool {
+        if self.kind > 2 {
+            return false;
+        }
+        let a = read(self.a, row, context, index);
+        let b = read(self.b, row, context, index);
+        self.holds(a, b)
+    }
+
+    pub fn same(self, other: Test) -> bool {
+        self.kind == other.kind
+            && alike(self.a, other.a)
+            && alike(self.b, other.b)
+            && self.bit == other.bit
+    }
+}

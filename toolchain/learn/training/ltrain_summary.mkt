@@ -1,0 +1,123 @@
+// Display the same validated model and measurements that go to learn.json.
+// The caller supplies the proof description and native figures rounded by
+// the comparison command (three places for ns, two for relative speed).
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+
+fn word(d: &Doc, parent: usize, key: &[u8], fallback: &[u8]) -> Vec<u8> uses alloc {
+    let n = find(&d,parent,&key);
+    if n == NONE || cert_value::kind(&d,n) != cert_value::STRING { return cert_text::copy(&fallback); }
+    cert_value::text(&d,n)
+}
+
+fn show(out: &mut Vec<u8>, d: &Doc, n: usize, name: &[u8]) uses alloc {
+    let v = find(&d,n,&name);
+    if v == NONE { put(&mut out,b"null"); return; }
+    let value = lbench_json::text(&d,v);
+    put(&mut out,&value);
+}
+
+fn warm(out: &mut Vec<u8>, d: &Doc, model: usize, validation: usize) uses alloc {
+    let seed = word(&d,find(&d,model,b"seed"),b"family",b"numeric");
+    put(&mut out,b"Learned ");
+    put(&mut out,&seed);
+    put(&mut out,b" seed on ");
+    show(&mut out,&d,find(&d,validation,b"seed"),b"inputs");
+    put(&mut out,b" inputs. Kept the original guard and contract.\nCompared full searches on ");
+    number(&mut out,cert_value::size(&d,find(&d,validation,b"selection_rows")) as u64);
+    put(&mut out,b" separate inputs. Fewer Core steps on ");
+    show(&mut out,&d,validation,b"faster");
+    put(&mut out,b", more on ");
+    show(&mut out,&d,validation,b"slower");
+    put(&mut out,b".\n");
+}
+
+fn approximate(out: &mut Vec<u8>, d: &Doc, v: usize, proved: bool) uses alloc {
+    let probes = find(&d,v,b"probes");
+    if probes != NONE {
+        put(&mut out,b"Adaptively queried ");
+        show(&mut out,&d,v,b"inputs");
+        put(&mut out,b" of ");
+        show(&mut out,&d,probes,b"pool_size");
+        put(&mut out,b" pool rows for fitting.\n");
+    }
+    show(&mut out,&d,v,b"exact");
+    put(&mut out,b" exact out of ");
+    show(&mut out,&d,v,b"inputs");
+    put(&mut out,b" inputs, maximum error ");
+    show(&mut out,&d,v,b"max_error");
+    if proved { put(&mut out,b". Training validation.\n"); }
+    else if cert_value::is_true(&d,find(&d,v,b"exhaustive")) { put(&mut out,b". Exhaustive comparison.\n"); }
+    else { put(&mut out,b". Measured on samples only. The proof covers the declared contract.\n"); }
+}
+
+fn lookup(out: &mut Vec<u8>, d: &Doc, v: usize) uses alloc {
+    show(&mut out,&d,v,b"direct_hits");
+    put(&mut out,b" direct predictions out of ");
+    show(&mut out,&d,v,b"inputs");
+    put(&mut out,b" training keys\nCompared ");
+    show(&mut out,&d,v,b"probe_queries");
+    put(&mut out,b" queries over the first ");
+    show(&mut out,&d,v,b"probe_keys");
+    put(&mut out,b" keys. The proof covers the declared contract.\n");
+}
+
+pub fn human(d: &Doc, root: usize, destination: &[u8], description: &[u8],
+             nanoseconds: &[u8], speedup: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let model = find(&d,root,b"model");
+    let v = find(&d,root,b"validation");
+    let proved = find(&d,root,b"equivalence") != NONE;
+    let native = cert_value::text_is(&d,find(&d,root,b"selection"),b"native");
+    let starting = cert_value::text_is(&d,find(&d,root,b"optimize"),b"time-to-target");
+    let name = word(&d,root,b"item",b"");
+    let target = word(&d,root,b"as",b"");
+    if model == NONE || v == NONE || name.len() == 0 || target.len() == 0
+        || proved != (description.len() > 0) || native != (nanoseconds.len() > 0)
+        || native != (speedup.len() > 0) { return None; }
+    let family = word(&d,model,b"family",b"model");
+    let mut out = cert_text::fill(b"{} \xe2\x86\x92 {} using {}",&name,&target,&family);
+    let divisor = lmin_json::unsigned(&d,find(&d,model,b"divisor"));
+    match divisor {
+        Some(n) => { put(&mut out,b" with divisor "); number(&mut out,n); },
+        None => {},
+    }
+    put(&mut out,b"\n");
+    if starting {
+        let rows = find(&d,v,b"selection_rows");
+        if rows == NONE || cert_value::kind(&d,rows) != cert_value::ARRAY { return None; }
+        warm(&mut out,&d,model,v);
+    } else if find(&d,v,b"direct_hits") != NONE { lookup(&mut out,&d,v); }
+    else { approximate(&mut out,&d,v,proved); }
+    if proved { put(&mut out,&description); put(&mut out,b"\n"); }
+    put(&mut out,b"Interpreter steps on validation inputs: ");
+    show(&mut out,&d,v,b"teacher_steps");
+    put(&mut out,b" \xe2\x86\x92 ");
+    show(&mut out,&d,v,b"candidate_steps");
+    put(&mut out,b".\n");
+    if native {
+        let winner = lmin_json::unsigned(&d,find(&d,root,b"selected_attempt"))?;
+        let attempts = find(&d,root,b"attempts");
+        if attempts == NONE || winner >= cert_value::size(&d,attempts) as u64 { return None; }
+        let timing = find(&d,cert_value::nth(&d,attempts,winner as usize),b"native");
+        if timing == NONE { return None; }
+        put(&mut out,b"Selected candidate ");
+        number(&mut out,winner+1);
+        put(&mut out,b" at ");
+        put(&mut out,&nanoseconds);
+        put(&mut out,b" ns per call");
+        if starting { put(&mut out,b", averaged over input medians"); }
+        else { put(&mut out,b" in batches"); }
+        put(&mut out,b" (");
+        put(&mut out,&speedup);
+        put(&mut out,b"\xc3\x97 relative to teacher, ");
+        show(&mut out,&d,timing,b"rows");
+        put(&mut out,b" cases).\n");
+    }
+    put(&mut out,b"Checked package and learn.json written to ");
+    put(&mut out,&destination);
+    put(&mut out,b"\n");
+    Some(out)
+}

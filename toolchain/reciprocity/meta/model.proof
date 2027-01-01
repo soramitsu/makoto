@@ -1,0 +1,58 @@
+; Construct the interpretation required by KInvariant. The stack is a
+; nested pair ending in the empty set. Let and substitution are different
+; constructors in KT with the same value after the operands are swapped.
+(def KSubOp KBinary (fn b KV x KV r V (b (VPair r (x r)))))
+(def KPiOp KBinary (fn a KV b KV r V (VProd (a r) (fn x V (b (VPair r x))))))
+(def KLamOp KBinary (fn a KV b KV r V (VLam (a r) (fn x V (b (VPair r x))))))
+(def KAppOp KBinary (fn f KV x KV r V (VApp (f r) (x r))))
+(def KLetOp KBinary (fn x KV b KV (KSubOp b x)))
+(def KDen (-> KH KRead)
+  (fn h KH u KT
+    (u (fn i UvCut r V (h i)) VCdr (fn a KV r V (a (VCar r)))
+       KSubOp KPiOp KLamOp KAppOp KLetOp)))
+(def KExtend (-> KRead KSnoc)
+  (fn e KRead ok KPred a KT s V (Pi p Prop
+    (-> (Pi r V x V (-> (ok r) (mem x (e a r)) (VEq (VPair r x) s) p)) p))))
+(def KStack (-> KH KFit)
+  (fn h KH g KG (g (VEq VEmpty) (KExtend (KDen h)))))
+(thm KStackPush (Pi h KH (KPush (KDen h) (KStack h)))
+  (fn h KH g KG a KT r V x V o (KStack h g r) m (mem x (KDen h a r))
+    p Prop use (Pi u V y V (-> (KStack h g u) (mem y (KDen h a u)) (VEq (VPair u y) (VPair r x)) p))
+    (use r x o m (VRefl (VPair r x)))))
+(thm KStackPop (Pi h KH (KPop (KDen h) (KStack h)))
+  (fn h KH g KG a KT p KPred use (Pi r V x V (-> (KStack h g r) (mem x (KDen h a r)) (p (VPair r x))))
+      s V valid (KStack h (KBind g a) s)
+    (valid (p s)
+      (fn r V x V o (KStack h g r) m (mem x (KDen h a r)) q (VEq (VPair r x) s)
+        (q p (use r x o m))))))
+(thm KBuildModel
+  (-> VTheory (Pi h KH (KModel (KDen h) (KStack h) h)))
+  (fn t VTheory h KH
+    (let e (KDen h) (let ok (KStack h)
+      (fn p Prop use (-> (KInitial ok) (KPush e ok) (KPop e ok) (KReadTop e) (KReadUp e)
+          (KReadSub e) (KReadSort e h) (KReadBin e KPi VProd)
+          (KReadBin e KLam VLam) (KReadApp e) (KReadLet e) p)
+        (use (VRefl VEmpty) (KStackPush h) (KStackPop h) (VCdrPair t)
+          (fn a KT r V x V (VCong (e a) (VCar (VPair r x)) r (VCarPair t r x)))
+          (fn a KT x KT r V (VRefl (KBody e a r (e x r))))
+          (fn i UvCut r V (VRefl (h i)))
+          (fn a KT b KT r V (VRefl (VProd (e a r) (KBody e b r))))
+          (fn a KT b KT r V (VRefl (VLam (e a r) (KBody e b r))))
+          (fn f KT x KT r V (VRefl (VApp (e f r) (e x r))))
+          (fn x KT u KT r V (VRefl (KBody e u r (e x r))))))))))
+(thm KCoreSound
+  (-> VTheory (Pi h KH (-> (KHierarchy h)
+    (Pi g KG x KT a KT (-> (KHas KVoid g x a) (KIn (KDen h) (KStack h) g x a))))))
+  (fn t VTheory h KH hierarchy (KHierarchy h)
+    (KTypingSound t (KDen h) (KStack h) h KVoid hierarchy (KBuildModel t h)
+      (KNoConstants (KDen h) (KStack h)))))
+(thm KCoreEqual
+  (-> VTheory (Pi h KH (-> (KHierarchy h)
+    (Pi g KG x KT y KT (-> (KEqual KVoid g x y) (KMatch (KDen h) (KStack h) g x y))))))
+  (fn t VTheory h KH hierarchy (KHierarchy h)
+    (KConversionSound t (KDen h) (KStack h) h KVoid hierarchy (KBuildModel t h)
+      (KNoConstants (KDen h) (KStack h)))))
+(thm KCoreConsistent
+  (-> VTheory (Pi h KH (-> (KHierarchy h) (Pi x KT (Not (KHas KVoid KNil x KAbsurd))))))
+  (fn t VTheory h KH hierarchy (KHierarchy h)
+    (KConsistent t (KDen h) (KStack h) h hierarchy (KBuildModel t h))))

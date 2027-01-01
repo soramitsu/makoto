@@ -34,7 +34,9 @@ generators share a Makoto package. To print one data program or check the origin
 200 compiled-value seeds, use a Kamotsu built from this checkout.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/data_programs.sh 1
 sh formal/search/programs/test.sh
 ```
@@ -68,14 +70,13 @@ and `programs claims FILE` counts claims. The report records the digests
 of the generator sources alongside the compiler digest.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/search/runner/test.sh
-bash formal/search/search.sh --compiler target/release/kamotsu --family data --seeds 0 3000 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --family arithmetic --seeds 0 2000 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --family contracts --seeds 0 1000 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --driver target/release/makotoc --family compiled --seeds 0 200 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --family collections --seeds 0 300 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family data --seeds 0 3000 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family arithmetic --seeds 0 2000 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family contracts --seeds 0 1000 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --driver target/makoto/bin/makotoc --family compiled --seeds 0 200 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family collections --seeds 0 300 --limit 180
 ```
 
 The [runner](runner/src/main.mkt) filters coverage, classifies process
@@ -106,7 +107,13 @@ bash formal/search/controls.sh --work /path/to/another/empty/folder
 ```
 
 On 2026-12-23 no accepted program broke a proved claim. The runs were 2,067 programs with stored data, 1,945 with 13,999 arithmetic claims, 1,000 with 8,253 claims about calls and loops, 300 with 2,049 claims about collections, and 200 compiled programs with 1,310 compared functions. The compiler refused 965 of the 6,500 programs, and 23 reached the time limit. All of these were data programs with seeds from 1178 on. Those 1,822 seeds ran again on 2026-12-24 with a limit of 25 minutes: 1,248 ran without a finding, 574 were refused and none reached the limit.
-All 11 planted defects were found.
+All 11 planted defects were found. These are results of the former Rust
+compiler. [The controls](controls/src/main.mkt) now plant the same eleven
+defects in the Makoto modules. On 2027-01-01 a search with the Makoto toolchain found the three
+defects of the C back end: `narrow-group` at seeds 3, 5 and 10, `swapped-count` at seed 3 and
+`unsigned-shift` at seeds 13 and 27. Without a defect these seeds had no finding. Only a few
+seeds were run, chosen because their programs contain a grouped loop or a signed shift. The
+search for the other eight defects has not been measured yet.
 
 ## False goals
 
@@ -116,9 +123,11 @@ changes them, and looks for values that satisfy every hypothesis and falsify the
 A goal with such values is false, and the checker must leave it open. An unchanged goal
 that was proved must not have such values either.
 
-The values come from an evaluator in [goal_claims.rs](goal_claims.rs). It follows the
-Lean prelude and shares no code with the checker. The tool adds it to a copy of the
-compiler, so the source tree stays as it is.
+The values come from an evaluator in [observers](observers/sg_value.mkt). It follows the
+Lean prelude and shares no code with the checker. The [observer](observers/goal_claims.mkt)
+joins it with the goal generator, the proof search and the checker of the Makoto
+toolchain. The tool builds that program from a private copy of the sources, so the
+source tree stays as it is.
 
 Use a dedicated `--work` directory for each search. The drivers replace
 the generated programs and observer outputs there. Use `--built` to
@@ -134,14 +143,19 @@ Duplicate rows cannot stand in for missing results. Both checkers use
 `std::file_manifest` to record their source inputs. Bash launches the
 independent observers and collects their output.
 
+[observers/build.sh](observers/build.sh) builds an observer with the compiler
+named by `MAKOTO_SEED`, or `target/toolchain/makoto-seed`. In the C of a goal
+observer, [goal_checks/compile.sh](goal_checks/compile.sh) fills in the two
+functions that count and select the planted places.
+
 ```sh
 sh formal/search/goal_checks/test.sh
 bash formal/search/goals.sh --work /path/to/folder --seeds 0 40 --attack 2000
 bash formal/search/goals.sh --work /path/to/folder --seeds 0 40 --attack 2000 --controls strict-quotient
 ```
 
-The goals come from the generated programs above, from the programs in the compiler's tests,
-and from any package given with `--core`, as printed by `makotoc emit-core`. The changes
+The goals come from the generated programs above, from the [stored programs](samples) of the
+compiler's tests, and from any package given with `--core`, as printed by `makotoc emit-core`. The changes
 depend only on the program and the goal. `--hides` also gives bound variables the
 identity of other variables.
 
@@ -159,13 +173,14 @@ goal, and proof trees with one step above their leaves. It solves the resulting 
 writes the certificate and gives it to the verifier. `N` limits the translations tried on one
 goal. A new translation in the compiler stops the build of the tool until it is listed.
 
-The attack also runs on the true goals. The report counts what it proves there, by profile,
+The attack also tries the `big-integers` profile, which the runs below did not list.
+It also runs on the true goals. The report counts what it proves there, by profile,
 translation and proof step. This shows which rules its certificates can use at all.
 
 Not tried are proof trees with more steps, selections of prefixes, and weights other than
 those that the solver finds. The verifier checks weights with exact arithmetic.
 
-On 2026-12-24, 15,205 goals of 303 programs were changed into 105,475 versions. The evaluator found values that satisfy the hypotheses of 79,451 of them and falsify 32,776. The checker accepted none of the false goals and 14,429 of the unchanged ones. The attack tried 25,434,609 translations and submitted 0 certificates for false goals. So no translation of a false goal gave inequalities that contradict each other, and the verifier had nothing to refuse.
+The published runs used the former Rust observer and the Rust proof search. On 2026-12-24, 15,205 goals of 303 programs were changed into 105,475 versions. The evaluator found values that satisfy the hypotheses of 79,451 of them and falsify 32,776. The checker accepted none of the false goals and 14,429 of the unchanged ones. The attack tried 25,434,609 translations and submitted 0 certificates for false goals. So no translation of a false goal gave inequalities that contradict each other, and the verifier had nothing to refuse.
 Each of the 31 planted defects made the tool find an accepted false goal.
 
 ## Emitted C
@@ -183,19 +198,19 @@ Both compiler comparisons use [compiler_checks](compiler_checks/src/main.mkt).
 Set `KAMOTSU` to a Kamotsu built from this checkout. If the Norito and SIMD
 UTF-8 sources live outside `libraries/`, add `--libraries DIR` with
 `DIR/norito/src` and `DIR/simdutf8/src` populated. The host collects the
-files, builds the Makoto checker in a temporary directory and runs the Rust
-observers. [The extractor](compiler_checks/src/programs.mkt) expands Rust
-test templates and assembles the library cases. The checker counts each
+files, builds the Makoto checker in a temporary directory and runs the
+observers. [The extractor](compiler_checks/src/programs.mkt) expands the
+templates of the stored programs and assembles the library cases. The checker counts each
 rewrite once per program and retains the first four mismatches per program.
 
-The programs come from the tests of the back end, the examples, the targets of the searches
+The programs come from the [stored tests](samples) of the back end, the examples, the targets of the searches
 above, and any package given with `--core`. The checksum, UTF-8 and SHA-256 loops that the
 back end replaces by special code are taken from the library sources. `--generated N` adds
 `N` programs of the families `data` and `collections`. With `--mutations N`
 each program is also used in `N` versions with one or two changed tokens, as long as the
 front end accepts them.
 
-[native_claims.rs](native_claims.rs) makes the inputs: limits of every type, slices of up to
+[native_claims.mkt](observers/native_claims.mkt) makes the inputs: limits of every type, slices of up to
 4,500 elements, index pairs that take most of a slice, values that a slice contains, nearly
 equal slices, shared slices that overlap, vectors with spare capacity, and trees up to 290
 levels deep. After each call it frees what the caller owns, and no allocation may be left.
@@ -212,25 +227,30 @@ Functions with a `Shared`, a lock, a task or a ghost value among their arguments
 effect other than allocation, are left out. Failed allocations are not tried.
 
 With `--base`, [native.sh](native.sh) compares two versions of the compiler.
-[The Rust observer](emitted.rs) writes checked, release, ARM64, library and
+[The observer](observers/emitted.mkt) writes checked, release, ARM64, library and
 header output for the same programs. The Makoto checker accepts identical
 texts and [the exported method-name change](compiler_checks/src/names.mkt).
 It reports new `E0668` refusals separately, allowing only a previously
 accepted program or `E0890` followed by `E0916`, `E0920` or `E0921`.
 `--controls` must detect a changed digit in every mode and reject four
 unrelated changes to refusals. The small local test exercises both report
-formats without building the Rust observers.
+formats without building the observers. A tree given with `--base` must have the
+Makoto toolchain sources.
 
 ```sh
 sh formal/search/compiler_checks/test.sh
 bash formal/search/native.sh --work /path/to/folder --base /path/to/other/tree --controls
 ```
 
-On 2026-12-23 the interpreter and the emitted C agreed on every call: 3,226 functions of 835
+These counts come from the former Rust observers. On 2026-12-23 the interpreter and the emitted C agreed on every call: 3,226 functions of 835
 programs, 496 of them with `Box`, `Vec` or nested data, 168,447 calls that returned and 3,376
 that stopped with a fault. No allocation was left over. All 21 kinds of change were noticed.
 The programs were the corpus above, 20 generated ones, three changed versions of each, and
 the 30 packages given with `--core`. The compiler did not accept 371 further programs.
+
+On 2027-01-01 the Makoto observer noticed all 21 kinds of change with 60 inputs for each
+function. The interpreter and the emitted C agreed on two unchanged programs, with 159 calls
+that returned and 5 faults. The corpus above has not been run again.
 
 On 2026-12-24 the compiler before the repairs and this one gave 3,703 texts for 884 programs,
 365 of them with heap types. 3,701 texts are equal. The other two differ in an exported method
@@ -240,6 +260,18 @@ that now get the source error `E0668`. It accepted one program that is now refus
 not compare index values (ch. 01 §8.4), because with equal indices the write would reach a
 removed payload. The run noticed a changed digit in each of the five kinds of text, and
 refused four pairs of refusals that this rule does not explain.
+
+On 2027-01-01 the Makoto observer compared this compiler with a copy whose grouped sums had
+half their width. They gave 1,895 texts for 517 programs, and 133 of these programs were not
+accepted. Exactly 22 texts differed, all in the width of a grouped sum. The run also noticed
+the changed digit in each of the five kinds of text and refused the four pairs of refusals.
+
+## Stored programs
+
+[samples](samples) has the programs that the tests of the former Rust compiler
+contained, one text file for each test source. A program stands between `r#"` and
+`"#`, with one or more hashes. The searches name a program by its file and its
+position, so an entry that is no program of its own stays as an empty one.
 
 ## Scope
 

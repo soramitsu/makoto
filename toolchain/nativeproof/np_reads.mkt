@@ -1,0 +1,559 @@
+// Name the elements of integer lists at the indices that occur in a goal.
+// The facts describe the total lookup and the point update of the prelude.
+// Every valuation of the lists extends to the new variables by reading.
+use np_context::integers;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::set;
+use np_num::Num;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_CONCAT;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_PUSH;
+use np_term::F_REPLICATE;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::mk4;
+use ob_term::no;
+use ob_term::not;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_term::yes;
+
+const MAX_VISITS: usize = 16384;
+const MAX_DEPTH: usize = 128;
+const MAX_READS: usize = 48;
+const MAX_LITERAL: usize = 16;
+const MAX_FACTS: usize = 128;
+
+struct Reads {
+    lists: Table,
+    integers: Table,
+    // A rewrite of a list variable that a premise gives.
+    aliases: Table,
+    positive: Table,
+    unequal: Table,
+    by_key: Table,
+    // Lists on the path of the resolution of an alias.
+    path: Table,
+    // The list, the index and the variable of each named element.
+    observations: Vec<u64>,
+    facts: Vec<u64>,
+    visits: usize,
+    frame: bool,
+    failed: bool,
+    why: u64,
+}
+
+fn stop(p: &mut Reads, text: &[u8], t: &mut Terms) -> bool uses alloc {
+    if !p.failed { p.failed = true; p.why = ob_term::name(&text,&mut t); }
+    false
+}
+fn visit(p: &mut Reads, depth: usize, t: &mut Terms) -> bool uses alloc {
+    p.visits += 1;
+    if depth <= MAX_DEPTH && p.visits <= MAX_VISITS { return true; }
+    stop(&mut p,b"native proof limit: sequence read traversal",&mut t)
+}
+
+// Whether a term is an integer expression over goal variables. The caller
+// looks at p.failed.
+fn integer(p: &mut Reads, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut p,depth,&mut t) { return false; }
+    let k = kind(&t,a);
+    if k == INT { return int_value(&t,a).good; }
+    if k == VAR { return get(&p.integers,arg(&t,a,0)) != 0; }
+    if k == NEG { let x = arg(&t,a,0); return integer(&mut p,x,depth+1,&mut t); }
+    if k == INFIX {
+        if arg(&t,a,0) > MUL { return false; }
+        let x = left(&t,a);
+        let y = right(&t,a);
+        let ok = integer(&mut p,x,depth+1,&mut t);
+        if !ok { return false; }
+        return integer(&mut p,y,depth+1,&mut t);
+    }
+    if applies(&t,a,1) != F_LEN { return false; }
+    let s = arg(&t,a,1);
+    kind(&t,s) == VAR && get(&p.lists,arg(&t,s,0)) != 0
+}
+
+fn is_list(p: &Reads, a: u64, t: &Terms) -> bool { kind(&t,a) == VAR && get(&p.lists,arg(&t,a,0)) != 0 }
+
+fn learn(p: &mut Reads, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut p,depth,&mut t) { return false; }
+    if kind(&t,a) == NOT {
+        let e = arg(&t,a,0);
+        if is_op(&t,e,EQ) { set(&mut p.unequal,pair(left(&t,e),right(&t,e)),1); }
+        return true;
+    }
+    if kind(&t,a) != INFIX { return true; }
+    let op = arg(&t,a,0);
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if op == AND {
+        if !learn(&mut p,x,depth+1,&mut t) { return false; }
+        return learn(&mut p,y,depth+1,&mut t);
+    }
+    if op == EQ && x != y {
+        // Only a list variable is replaced. Its value is checked at its use.
+        if is_list(&p,x,&t) { if get(&p.aliases,arg(&t,x,0)) == 0 { set(&mut p.aliases,arg(&t,x,0),y); } }
+        else if is_list(&p,y,&t) { if get(&p.aliases,arg(&t,y,0)) == 0 { set(&mut p.aliases,arg(&t,y,0),x); } }
+    }
+    if op == NE { set(&mut p.unequal,pair(x,y),1); }
+    if op == LE || op == LT { set(&mut p.positive,a,1); }
+    true
+}
+
+fn bounded_guard(a: u64, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return np_context::DEAD; }
+    let k = kind(&t,a);
+    if k == VAR || k == INT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == CONST { return budget-1; }
+    if k != NOT && k != BNOT && k != NEG && k != INFIX && k != APP { return np_context::DEAD; }
+    let mut rest = budget-1;
+    for i in (if k == INFIX { 1usize } else { 0usize })..count(&t,a) {
+        rest = bounded_guard(arg(&t,a,i),rest,&t);
+        if rest == np_context::DEAD { return rest; }
+    }
+    rest
+}
+
+// The list with the values of its variables in place, or zero.
+fn sequence(p: &mut Reads, s: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth,&mut t) { return 0; }
+    let next = depth+1;
+    let k = kind(&t,s);
+    if k == VAR {
+        let id = arg(&t,s,0);
+        if get(&p.lists,id) == 0 { return 0; }
+        let alias = get(&p.aliases,id);
+        if get(&p.path,id) == 0 && alias != 0 {
+            set(&mut p.path,id,1);
+            let x = sequence(&mut p,alias,next,&mut t);
+            set(&mut p.path,id,0);
+            if x != 0 || p.failed { return x; }
+        }
+        return s;
+    }
+    if k == LIST {
+        if !integers(s,&t) || count(&t,s)-1 > 128 { return 0; }
+        for i in 1usize..count(&t,s) {
+            let x = arg(&t,s,i);
+            let ok = integer(&mut p,x,next,&mut t);
+            if !ok { return 0; }
+        }
+        return s;
+    }
+    let from = choice(k);
+    if from != NO_SLOT {
+        let c = arg(&t,s,from);
+        let yes_list = arg(&t,s,from+1);
+        let no_list = arg(&t,s,from+2);
+        if bounded_guard(c,64,&t) == np_context::DEAD { return 0; }
+        let x = sequence(&mut p,yes_list,next,&mut t);
+        if p.failed { return 0; }
+        let y = sequence(&mut p,no_list,next,&mut t);
+        if x == 0 || y == 0 { return 0; }
+        return mk3(ITE,c,x,y,&mut t);
+    }
+    if k != APP { return 0; }
+    let mut xs = operands(&t,s);
+    let f = applies(&t,s,xs.len()-1);
+    if f == F_REPLICATE && xs.len() == 3 {
+        if kind(&t,xs[1]) != NAT { return 0; }
+        // The term can spell a negative number, which is no natural number.
+        let times = np_num::value(&t,xs[1]);
+        if !times.good || times.v < 0 { return 0; }
+        let ok = integer(&mut p,xs[2],next,&mut t);
+        return if ok { s } else { 0u64 };
+    }
+    if (f == F_UPDATE || f == F_SUBRANGE) && xs.len() == 4 {
+        let ok = integer(&mut p,xs[2],next,&mut t);
+        if !ok { return 0; }
+        let fine = integer(&mut p,xs[3],next,&mut t);
+        if !fine { return 0; }
+    } else if f == F_PUSH && xs.len() == 3 {
+        let ok = integer(&mut p,xs[2],next,&mut t);
+        if !ok { return 0; }
+    } else if f != F_CONCAT || xs.len() != 3 { return 0; }
+    let base = sequence(&mut p,xs[1],next,&mut t);
+    if p.failed { return 0; }
+    if f == F_CONCAT {
+        let tail = sequence(&mut p,xs[2],next,&mut t);
+        if tail == 0 { return 0; }
+        xs[2] = tail;
+    }
+    if base == 0 { return 0; }
+    xs[1] = base;
+    mk(APP,&xs,&mut t)
+}
+
+fn fact(p: &mut Reads, a: u64, t: &mut Terms) -> bool uses alloc {
+    if p.facts.len() >= MAX_FACTS { return stop(&mut p,b"native proof limit: sequence read facts",&mut t); }
+    push(&mut p.facts,a);
+    true
+}
+
+fn both(a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) == FALSE || kind(&t,b) == FALSE { return no(&mut t); }
+    if kind(&t,a) == TRUE { return b; }
+    if kind(&t,b) == TRUE { return a; }
+    and(a,b,&mut t)
+}
+fn number(a: u64, t: &Terms) -> Num {
+    if kind(&t,a) != INT { return np_num::none(); }
+    int_value(&t,a)
+}
+
+// Compare two integers. A fact of the context decides the comparison.
+fn relation(p: &Reads, op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = number(a,&t);
+    let y = number(b,&t);
+    if x.good && y.good {
+        let holds = if op == EQ { x.v == y.v } else if op == LE { x.v <= y.v } else { x.v < y.v };
+        return if holds { yes(&mut t) } else { no(&mut t) };
+    }
+    if a == b { return if op == LT { no(&mut t) } else { yes(&mut t) }; }
+    if op == EQ && (get(&p.unequal,pair(a,b)) != 0 || get(&p.unequal,pair(b,a)) != 0) { return no(&mut t); }
+    let r = infix(op,a,b,&mut t);
+    if get(&p.positive,r) != 0 { yes(&mut t) } else { r }
+}
+
+fn choose(guard: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,guard) == TRUE { return x; }
+    if kind(&t,guard) == FALSE { return y; }
+    if x == y { return x; }
+    let c = ob_term::leaf(INT_C,&mut t);
+    mk4(CITE,c,guard,x,y,&mut t)
+}
+// max(0, a)
+fn from_zero(p: &Reads, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let zero = lit(0,&mut t);
+    let below = relation(&p,LT,a,zero,&mut t);
+    choose(below,zero,a,&mut t)
+}
+
+fn length(p: &Reads, s: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,s) == ITE {
+        let c = arg(&t,s,0);
+        let x = arg(&t,s,1);
+        let y = arg(&t,s,2);
+        let n = seq_len(x,&mut t);
+        let m = seq_len(y,&mut t);
+        return choose(c,n,m,&mut t);
+    }
+    if kind(&t,s) == LIST { let n = count(&t,s)-1; return lit(n as i128,&mut t); }
+    if applies(&t,s,2) == F_REPLICATE {
+        if kind(&t,arg(&t,s,1)) == NAT { let text = arg(&t,arg(&t,s,1),0); return mk1(INT,text,&mut t); }
+    }
+    if applies(&t,s,3) != F_SUBRANGE { return seq_len(s,&mut t); }
+    // min(length, b) - max(0, a), and not below zero. This covers negative
+    // and reversed ends as well.
+    let base = arg(&t,s,1);
+    let a = arg(&t,s,2);
+    let b = arg(&t,s,3);
+    let end = seq_len(base,&mut t);
+    let inside = relation(&p,LE,b,end,&mut t);
+    let top = choose(inside,b,end,&mut t);
+    let start = from_zero(&p,a,&mut t);
+    let empty = relation(&p,LE,top,start,&mut t);
+    let zero = lit(0,&mut t);
+    let size = infix(SUB,top,start,&mut t);
+    choose(empty,zero,size,&mut t)
+}
+
+fn in_bounds(p: &Reads, s: u64, i: u64, t: &mut Terms) -> u64 uses alloc {
+    let zero = lit(0,&mut t);
+    let low = relation(&p,LE,zero,i,&mut t);
+    let size = length(&p,s,&mut t);
+    let high = relation(&p,LT,i,size,&mut t);
+    both(low,high,&mut t)
+}
+
+fn fresh_read(p: &mut Reads, s: u64, i: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.observations.len()/3 >= MAX_READS { let end = stop(&mut p,b"native proof limit: sequence read values",&mut t); return 0; }
+    let b = ob_term::binder(b"element",&mut t);
+    let v = var(b,&mut t);
+    set(&mut p.integers,b,1);
+    let mut j = 0usize;
+    while j < p.observations.len() {
+        let other = p.observations[j];
+        let index = p.observations[j+1];
+        let value = p.observations[j+2];
+        j += 3;
+        if other != s { continue; }
+        let same = relation(&p,EQ,i,index,&mut t);
+        if kind(&t,same) == FALSE { continue; }
+        let x = eq(i,index,&mut t);
+        let y = eq(v,value,&mut t);
+        let f = imp(x,y,&mut t);
+        if !fact(&mut p,f,&mut t) { return 0; }
+    }
+    push(&mut p.observations,s);
+    push(&mut p.observations,i);
+    push(&mut p.observations,v);
+    v
+}
+
+// (guard or v = 0)
+fn default_outside(p: &mut Reads, guard: u64, v: u64, t: &mut Terms) -> bool uses alloc {
+    let zero = lit(0,&mut t);
+    let e = eq(v,zero,&mut t);
+    let parts = [guard,e];
+    let f = ob_term::disj(&parts,&mut t);
+    fact(&mut p,f,&mut t)
+}
+
+fn read_literal(p: &mut Reads, s: u64, i: u64, range: u64, t: &mut Terms) -> u64 uses alloc {
+    let v = fresh_read(&mut p,s,i,&mut t);
+    if v == 0 { return 0; }
+    let n = count(&t,s)-1;
+    if n > MAX_LITERAL { return if default_outside(&mut p,range,v,&mut t) { v } else { 0u64 }; }
+    let mut cases: Vec<u64> = vec_new();
+    for j in 0usize..n {
+        let x = arg(&t,s,j+1);
+        let index = lit(j as i128,&mut t);
+        let at = eq(i,index,&mut t);
+        let same = eq(v,x,&mut t);
+        let case = and(at,same,&mut t);
+        push(&mut cases,case);
+    }
+    let outside = not(range,&mut t);
+    let zero = lit(0,&mut t);
+    let none = eq(v,zero,&mut t);
+    let last = and(outside,none,&mut t);
+    push(&mut cases,last);
+    let f = ob_term::disj(&cases,&mut t);
+    if fact(&mut p,f,&mut t) { v } else { 0 }
+}
+
+fn read_replicate(p: &mut Reads, s: u64, i: u64, range: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = arg(&t,s,2);
+    if kind(&t,range) == TRUE || np_num::is_int(&t,x,0) { return x; }
+    let v = fresh_read(&mut p,s,i,&mut t);
+    if v == 0 { return 0; }
+    let same = eq(v,x,&mut t);
+    let first = imp(range,same,&mut t);
+    let outside = not(range,&mut t);
+    let zero = lit(0,&mut t);
+    let none = eq(v,zero,&mut t);
+    let second = imp(outside,none,&mut t);
+    let f = and(first,second,&mut t);
+    if fact(&mut p,f,&mut t) { v } else { 0 }
+}
+
+fn read_update(p: &mut Reads, s: u64, i: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let base = arg(&t,s,1);
+    let at = arg(&t,s,2);
+    let written = arg(&t,s,3);
+    let same = relation(&p,EQ,at,i,&mut t);
+    let inside = in_bounds(&p,base,at,&mut t);
+    let hit = both(same,inside,&mut t);
+    if kind(&t,hit) == TRUE { return written; }
+    let before = read(&mut p,base,i,depth+1,&mut t);
+    if before == 0 || kind(&t,hit) == FALSE { return before; }
+    let v = fresh_read(&mut p,s,i,&mut t);
+    if v == 0 { return 0; }
+    let x = eq(v,written,&mut t);
+    let first = and(hit,x,&mut t);
+    let missed = not(hit,&mut t);
+    let y = eq(v,before,&mut t);
+    let second = and(missed,y,&mut t);
+    let parts = [first,second];
+    let f = ob_term::disj(&parts,&mut t);
+    if fact(&mut p,f,&mut t) { v } else { 0 }
+}
+
+fn read_concat(p: &mut Reads, s: u64, i: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let base = arg(&t,s,1);
+    let tail = arg(&t,s,2);
+    let n = length(&p,base,&mut t);
+    let guard = relation(&p,LT,i,n,&mut t);
+    let mut x = 0u64;
+    if kind(&t,guard) != FALSE {
+        x = read(&mut p,base,i,depth+1,&mut t);
+        if x == 0 || kind(&t,guard) == TRUE { return x; }
+    }
+    let at = infix(SUB,i,n,&mut t);
+    let y = read(&mut p,tail,at,depth+1,&mut t);
+    if y == 0 || kind(&t,guard) == FALSE { return y; }
+    choose(guard,x,y,&mut t)
+}
+
+fn read_subrange(p: &mut Reads, s: u64, i: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let base = arg(&t,s,1);
+    let a = arg(&t,s,2);
+    let b = arg(&t,s,3);
+    let start = from_zero(&p,a,&mut t);
+    let at = infix(ADD,start,i,&mut t);
+    let zero = lit(0,&mut t);
+    let low = relation(&p,LE,zero,i,&mut t);
+    let high = relation(&p,LT,at,b,&mut t);
+    let guard = both(low,high,&mut t);
+    if kind(&t,guard) == FALSE { return zero; }
+    let x = read(&mut p,base,at,depth+1,&mut t);
+    if x == 0 { return 0; }
+    choose(guard,x,zero,&mut t)
+}
+
+fn read(p: &mut Reads, s: u64, i: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth,&mut t) { return 0; }
+    let key = pair(s,i);
+    let known = get(&p.by_key,key);
+    if known != 0 { return known; }
+    let range = in_bounds(&p,s,i,&mut t);
+    if kind(&t,range) == FALSE { return lit(0,&mut t); }
+    let n = number(i,&t);
+    let k = kind(&t,s);
+    if k == LIST && n.good {
+        let size = (count(&t,s)-1) as i128;
+        if n.v >= 0 && n.v < size { return arg(&t,s,(n.v as usize)+1); }
+        return lit(0,&mut t);
+    }
+    let f = if k == APP { applies(&t,s,count(&t,s)-1) } else { 0u64 };
+    let arity = count(&t,s);
+    let mut v = 0u64;
+    if k == ITE {
+        let c = arg(&t,s,0);
+        let yes_list = arg(&t,s,1);
+        let no_list = arg(&t,s,2);
+        let x = read(&mut p,yes_list,i,depth+1,&mut t);
+        if x == 0 { return 0; }
+        let y = read(&mut p,no_list,i,depth+1,&mut t);
+        if y == 0 { return 0; }
+        v = choose(c,x,y,&mut t);
+    }
+    else if f == F_REPLICATE && arity == 3 && kind(&t,arg(&t,s,1)) == NAT { v = read_replicate(&mut p,s,i,range,&mut t); }
+    else if f == F_PUSH && arity == 3 {
+        let base = arg(&t,s,1);
+        let x = arg(&t,s,2);
+        let size = length(&p,base,&mut t);
+        let guard = relation(&p,EQ,i,size,&mut t);
+        let y = read(&mut p,base,i,depth+1,&mut t);
+        if y == 0 { return 0; }
+        v = choose(guard,x,y,&mut t);
+    }
+    else if f == F_CONCAT && arity == 3 { v = read_concat(&mut p,s,i,depth,&mut t); }
+    else if f == F_SUBRANGE && arity == 4 { v = read_subrange(&mut p,s,i,depth,&mut t); }
+    else if f == F_UPDATE && arity == 4 { v = read_update(&mut p,s,i,depth,&mut t); }
+    else if k == LIST { v = read_literal(&mut p,s,i,range,&mut t); }
+    else {
+        v = fresh_read(&mut p,s,i,&mut t);
+        if v == 0 { return 0; }
+        // An element in range is arbitrary. Every other one is zero.
+        if !p.frame && kind(&t,range) != TRUE { if !default_outside(&mut p,range,v,&mut t) { return 0; } }
+    }
+    if v != 0 { set(&mut p.by_key,key,v); }
+    v
+}
+
+// Local scopes and branches are outside the facts of the goal.
+fn rewrite(p: &mut Reads, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth,&mut t) { return 0; }
+    let k = kind(&t,a);
+    if k != APP && k != INFIX && k != NEG && k != NOT && k != BNOT { return a; }
+    let mut xs = operands(&t,a);
+    let from = if k == APP || k == INFIX { 1usize } else { 0usize };
+    for i in from..xs.len() {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if applies(&t,b,1) == F_LEN {
+        let s = xs[1];
+        let shape = kind(&t,s) == ITE || kind(&t,s) == CITE || np_term::head(&t,s) == F_REPLICATE || np_term::head(&t,s) == F_SUBRANGE;
+        if !shape { return b; }
+        let list = sequence(&mut p,s,depth+1,&mut t);
+        if p.failed { return 0; }
+        return if list != 0 { length(&p,list,&mut t) } else { b };
+    }
+    if applies(&t,b,2) != F_GET { return b; }
+    let ok = integer(&mut p,xs[2],depth+1,&mut t);
+    if p.failed { return 0; }
+    if !ok { return b; }
+    let list = sequence(&mut p,xs[1],depth+1,&mut t);
+    if p.failed { return 0; }
+    if list == 0 { return b; }
+    read(&mut p,list,xs[2],0,&mut t)
+}
+
+fn refuse(g: &mut Goal, p: &Reads) -> bool { if g.why == 0 { g.why = p.why; } false }
+
+// With `frame` an element outside its list is arbitrary, which is weaker.
+pub fn normalize(g: &mut Goal, frame: bool, t: &mut Terms) -> bool uses alloc {
+    let lists = np_prefixes::integer_lists(&g,&t);
+    let numbers = outer_of(&g,&t,INT_C);
+    let a = new_table();
+    let b = new_table();
+    let c = new_table();
+    let d = new_table();
+    let e = new_table();
+    let mut p = Reads { lists: lists, integers: numbers, aliases: a, positive: b, unequal: c, by_key: d, path: e, observations: vec_new(), facts: vec_new(), visits: 0, frame: frame, failed: false, why: 0 };
+    for i in 0usize..g.hyps.len() { if !learn(&mut p,g.hyps[i],0,&mut t) { return refuse(&mut g,&p); } }
+    let claim = rewrite(&mut p,g.claim,0,&mut t);
+    if claim == 0 { return refuse(&mut g,&p); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return refuse(&mut g,&p); }
+        g.hyps[i] = x;
+    }
+    let of = ob_term::leaf(INT_C,&mut t);
+    let mut j = 0usize;
+    while j < p.observations.len() { add_binder(&mut g,arg(&t,p.observations[j+2],0),of,PLAIN); j += 3; }
+    append(&mut g.hyps,&p.facts);
+    true
+}

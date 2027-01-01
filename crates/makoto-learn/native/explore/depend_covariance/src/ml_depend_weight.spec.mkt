@@ -1,0 +1,68 @@
+use ml_error::Error;
+
+/// How much weight a simple matrix gets beside the sample covariance.
+///
+/// Let `S` be the sample covariance of `n` rows with the divisor `n - 1`, whose mean is the
+/// covariance `C` of the population, and `T` a matrix with few parameters. The mean of the squared
+/// error `|(1 - w) S + w T - C|^2`, the sum over all elements, is least for
+///
+/// `w = (sum var(s_ij) - sum cov(t_ij, s_ij)) / mean |S - T|^2`.
+///
+/// README.md derives this and the two estimates of it that are here.
+
+/// The matrix toward which the covariance is moved.
+#[derive(Copy)]
+pub enum Target {
+    /// `m I`, where `m` is the mean of the variances. It makes every variable alike, so it
+    /// depends on their units, unless they are standardized.
+    Identity,
+    /// The variances of the sample, and zeros elsewhere.
+    Diagonal,
+    /// The variances of the sample, and one correlation for all pairs: the mean of those of the
+    /// sample.
+    Correlation,
+}
+
+/// How the weight is found.
+#[derive(Copy)]
+pub enum Rule {
+    /// The estimate of Ledoit and Wolf. The variances and covariances of the elements are
+    /// estimated from how the products of each row vary, which needs no distribution. For
+    /// `Correlation` the target depends on the variances and on the mean correlation, and its
+    /// covariance with the sample is estimated to the first order in both. With few rows the
+    /// variances come out too small, and for two rows they are 0.
+    LedoitWolf,
+    /// The oracle approximating estimate: the best weight for normal data, in which the unknown
+    /// covariance is replaced by the estimate itself until nothing changes. The limit has a closed
+    /// form. For `Identity` and `Diagonal` only.
+    Oracle,
+    /// This weight, from 0 to 1. With 0 the result is the sample covariance.
+    Fixed(f64),
+}
+
+#[derive(Copy)]
+pub struct Weight {
+    /// The estimate before it is held between 0 and 1. 0 when the sample covariance is its own target:
+    /// the squared distance between them is at most `(n 2^-52)^2` of the sum of the squared elements
+    /// of the sample covariance. That is so for one column, and for two with `Correlation`.
+    pub wanted: f64,
+    /// The mean variance for `Identity`, the mean correlation for `Correlation`, and 0 for
+    /// `Diagonal`.
+    pub level: f64,
+}
+
+/// The weight for the table with the rows `z[i][j] f[j]`, whose columns have the mean 0. `gram`
+/// holds the products of the columns of `z`, on and above the diagonal at least. `Error::Domain`
+/// for fewer than two rows, for a fixed weight outside of 0 to 1, and for `Oracle` with
+/// `Correlation`.
+pub fn weight(
+    z: &[f64],
+    rows: usize,
+    cols: usize,
+    gram: &[f64],
+    f: &[f64],
+    target: Target,
+    rule: Rule,
+) -> Result<Weight, Error>
+    uses alloc
+    requires z.len() == rows * cols && gram.len() == cols * cols && f.len() == cols;

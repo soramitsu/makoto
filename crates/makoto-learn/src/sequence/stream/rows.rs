@@ -108,18 +108,6 @@ impl<'a> Rows<'a> {
         }
         Some(out)
     }
-
-    pub(super) fn collect_rows(self) -> Option<Vec<Vec<u8>>> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(self.remaining).ok()?;
-        for row in self {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(row.as_ref().len()).ok()?;
-            bytes.extend_from_slice(row.as_ref());
-            rows.push(bytes);
-        }
-        Some(rows)
-    }
 }
 
 impl Iterator for Rows<'_> {
@@ -139,45 +127,6 @@ impl Iterator for Rows<'_> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
-    }
-
-    fn count(self) -> usize {
-        self.remaining
-    }
-
-    fn last(mut self) -> Option<Row> {
-        self.nth(self.remaining.checked_sub(1)?)
-    }
-
-    fn nth(&mut self, n: usize) -> Option<Row> {
-        if n >= self.remaining {
-            self.remaining = 0;
-            return None;
-        }
-        if let Some(other) = &mut self.alternate {
-            if n % 2 == 1 {
-                std::mem::swap(&mut self.row, other);
-            }
-            self.remaining -= n;
-        } else {
-            let mut left = n;
-            while left >= 256 {
-                let first = self.row;
-                for _ in 0..256 {
-                    self.next()?;
-                }
-                left -= 256;
-                if self.row == first {
-                    self.remaining -= left - left % 256;
-                    left %= 256;
-                    break;
-                }
-            }
-            for _ in 0..left {
-                self.next()?;
-            }
-        }
-        self.next()
     }
 }
 

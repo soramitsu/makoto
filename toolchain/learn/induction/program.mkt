@@ -1,0 +1,371 @@
+// Typed whole-word instructions. For fields and literals a holds the
+// field number or value. All operands otherwise refer to earlier steps.
+#[derive(Copy)]
+pub struct Step {
+    pub op: usize,
+    pub width: usize,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+}
+
+pub const FIELD: usize = 0;
+pub const LITERAL: usize = 1;
+pub const NOT: usize = 2;
+pub const CAST: usize = 3;
+pub const WRAP: usize = 4;
+// The binary operators follow Core's enumeration order.
+pub const ADD: usize = 5;
+pub const SUB: usize = 6;
+pub const MUL: usize = 7;
+pub const ADD_WRAP: usize = 8;
+pub const SUB_WRAP: usize = 9;
+pub const MUL_WRAP: usize = 10;
+pub const DIV: usize = 11;
+pub const REM: usize = 12;
+pub const SHL: usize = 13;
+pub const SHL_WRAP: usize = 14;
+pub const SHR: usize = 15;
+pub const AND: usize = 16;
+pub const OR: usize = 17;
+pub const XOR: usize = 18;
+pub const EQ: usize = 19;
+pub const NE: usize = 20;
+pub const LT: usize = 21;
+pub const LE: usize = 22;
+pub const GT: usize = 23;
+pub const GE: usize = 24;
+pub const IF: usize = 25;
+
+// One past the largest scalar, including a full-width literal.
+pub const FAULT: u128 = 18446744073709551616;
+
+pub fn supported(width: usize) -> bool {
+    width == 1 || width == 8 || width == 16 || width == 32 || width == 64
+}
+
+fn mask(width: usize) -> u128 {
+    (1u128 << (width as u32))-1
+}
+
+fn checked(value: u128, limit: u128) -> u128 {
+    if value > limit { FAULT } else { value }
+}
+
+// width is the result width, including for casts and comparisons.
+// Products and shifts of two valid machine operands fit in u128.
+pub fn eval(op: usize, width: usize, x: u128, y: u128, z: u128) -> u128 {
+    if x >= FAULT || !supported(width) { return FAULT; }
+    let limit = mask(width);
+    if op == IF {
+        if x > 1 { return FAULT; }
+        if x == 1 { return checked(y,limit); }
+        return checked(z,limit);
+    }
+    if op == NOT {
+        if x > limit { return FAULT; }
+        return x ^ limit;
+    }
+    if op >= EQ && op <= GE {
+        if width != 1 || y >= FAULT { return FAULT; }
+        let matches = (op == EQ && x == y) || (op == NE && x != y)
+            || (op == LT && x < y) || (op == LE && x <= y)
+            || (op == GT && x > y) || (op == GE && x >= y);
+        return if matches { 1 } else { 0 };
+    }
+    if width == 1 { return FAULT; }
+    if op == CAST { return checked(x,limit); }
+    if op == WRAP { return x & limit; }
+    if x > limit || y > limit { return FAULT; }
+    if op == ADD { return checked(x+y,limit); }
+    if op == SUB {
+        if x < y { return FAULT; }
+        return x-y;
+    }
+    if op == MUL { return checked(x*y,limit); }
+    if op == ADD_WRAP { return (x+y) & limit; }
+    if op == SUB_WRAP { return (x+limit+1-y) & limit; }
+    if op == MUL_WRAP { return (x*y) & limit; }
+    if op == DIV || op == REM {
+        if y == 0 { return FAULT; }
+        if op == DIV { return x/y; }
+        return x%y;
+    }
+    if op >= SHL && op <= SHR {
+        if y >= width as u128 { return FAULT; }
+        let distance = y as u32;
+        if op == SHR { return x >> distance; }
+        if op == SHL { return checked(x << distance,limit); }
+        return (x << distance) & limit;
+    }
+    if op == AND { return x & y; }
+    if op == OR { return x | y; }
+    if op == XOR { return x ^ y; }
+    FAULT
+}
+
+// Validate the complete instruction graph even if a conditional will
+// ignore some computed values. Only run-time faults can be masked.
+pub fn valid(code: &[Step]) -> bool {
+    if code.len() == 0 { return false; }
+    for i in 0usize..code.len() {
+        let s = code[i];
+        if !supported(s.width) || s.op > IF { return false; }
+        if s.op == FIELD { continue; }
+        if s.op == LITERAL {
+            if s.a as u128 > mask(s.width) { return false; }
+            continue;
+        }
+        if s.a >= i { return false; }
+        let left = code[s.a].width;
+        if s.op == NOT {
+            if left != s.width { return false; }
+            continue;
+        }
+        if s.op == CAST || s.op == WRAP {
+            if left == 1 || s.width == 1 { return false; }
+            continue;
+        }
+        if s.b >= i { return false; }
+        let right = code[s.b].width;
+        if s.op == IF {
+            if s.c >= i || left != 1 || right != s.width || code[s.c].width != s.width {
+                return false;
+            }
+        } else if s.op >= EQ {
+            if s.width != 1 || left != right || (left == 1 && s.op > NE) { return false; }
+        } else {
+            let rhs = if s.op >= SHL && s.op <= SHR { 32usize } else { left };
+            if left == 1 || left != s.width || right != rhs { return false; }
+        }
+    }
+    true
+}
+
+// A record lets the seed share the same slice implementation for the
+// small stack array and a larger vector of 128-bit values.
+#[derive(Copy)]
+struct Value { bits: u128 }
+
+fn execute(s: Step, row: &[u64], values: &[Value]) -> u128 {
+    if s.op == FIELD {
+        if s.a >= row.len() { return FAULT; }
+        return checked(row[s.a] as u128,mask(s.width));
+    }
+    if s.op == LITERAL { return s.a as u128; }
+    let x = values[s.a].bits;
+    let y = if s.op >= ADD { values[s.b].bits } else { 0u128 };
+    let z = if s.op == IF { values[s.c].bits } else { 0u128 };
+    eval(s.op,s.width,x,y,z)
+}
+
+fn run(code: &[Step], row: &[u64], values: &mut [Value]) -> u128 {
+    for i in 0usize..code.len() {
+        let value = execute(code[i],&row,&values);
+        values[i] = Value { bits: value };
+    }
+    values[code.len()-1].bits
+}
+
+pub fn small(code: &[Step], row: &[u64]) -> u128 {
+    if code.len() > 256 || !valid(&code) { return FAULT; }
+    let zero = Value { bits: 0 };
+    // Short expressions dominate the held-out grids. Only initialize
+    // the larger frame for programs that actually need it.
+    if code.len() <= 16 {
+        let mut local = [zero;16];
+        return run(&code,&row,&mut local);
+    }
+    let mut values = [zero;256];
+    run(&code,&row,&mut values)
+}
+
+pub fn predict(code: &[Step], row: &[u64]) -> u128 uses alloc {
+    if code.len() <= 256 { return small(&code,&row); }
+    if !valid(&code) { return FAULT; }
+    let mut values: Vec<Value> = vec_new();
+    if !vec_try_reserve(&mut values,code.len()) { return FAULT; }
+    for i in 0usize..code.len() {
+        let value = execute(code[i],&row,&values);
+        vec_push(&mut values,Value { bits: value });
+    }
+    values[code.len()-1].bits
+}
+
+// Validate the immutable instruction graph once per scoring panel and
+// reuse its workspace. Each row overwrites every value before it is read.
+// A failed scalar prediction still counts as an incorrect answer.
+fn count(code: &[Step], rows: &[u64], labels: &[u64], n: usize,
+         values: &mut [Value], first: &mut [usize]) -> usize {
+    let mut misses = 0usize;
+    for i in 0usize..labels.len() {
+        if run(&code,&rows[i*n..i*n+n],&mut values) != labels[i] as u128 {
+            if misses < first.len() { first[misses] = i; }
+            misses += 1;
+        }
+    }
+    misses
+}
+
+pub fn mismatches(code: &[Step], rows: &[u64], n: usize, labels: &[u64]) -> Option<usize> uses alloc {
+    let mut empty = [0usize;1];
+    disagreements(&code,&rows,n,&labels,&mut empty[0..0])
+}
+
+// Retain the first few indices for point repairs, but always count the
+// whole panel. A fifth miss must rule out a four-point correction.
+pub fn disagreements(code: &[Step], rows: &[u64], n: usize, labels: &[u64],
+                     first: &mut [usize]) -> Option<usize> uses alloc {
+    if n == 0 || rows.len()%n != 0 || rows.len()/n != labels.len() || !valid(&code) {
+        return None;
+    }
+    let zero = Value { bits: 0 };
+    if code.len() <= 256 {
+        let mut local = [zero;256];
+        return Some(count(&code,&rows,&labels,n,&mut local,&mut first));
+    }
+    let mut values: Vec<Value> = vec_new();
+    if !vec_try_reserve(&mut values,code.len()) { return None; }
+    for i in 0usize..code.len() { vec_push(&mut values,zero); }
+    Some(count(&code,&rows,&labels,n,&mut values,&mut first))
+}
+
+#[test]
+fn panel_scores_include_faults_and_reject_truncated_rows() uses alloc {
+    let a = Step { op: FIELD, width: 64, a: 0, b: 0, c: 0 };
+    let b = Step { op: FIELD, width: 64, a: 1, b: 0, c: 0 };
+    let div = Step { op: DIV, width: 64, a: 0, b: 1, c: 0 };
+    let short = [a,b,div];
+    let mut long = [a;257];
+    long[1] = b;
+    long[256] = div;
+    let rows = [8u64,2,0,0,u64::MAX,1,8,4];
+    let labels = [4u64,0,u64::MAX,3];
+    assert mismatches(&short,&rows,2,&labels) == Some(2usize);
+    assert mismatches(&long,&rows,2,&labels) == Some(2usize);
+    let mut first = [0usize;1];
+    assert disagreements(&short,&rows,2,&labels,&mut first) == Some(2usize) && first[0] == 1;
+    let mut both = [0usize;2];
+    assert disagreements(&long,&rows,2,&labels,&mut both) == Some(2usize);
+    assert both[0] == 1 && both[1] == 3;
+    assert mismatches(&short,&rows[0..7],2,&labels) == None;
+    assert mismatches(&short[2..3],&rows,2,&labels) == None;
+}
+
+#[test]
+fn byte_operators() {
+    for a in 0usize..256 {
+        let x = a as u128;
+        assert eval(NOT,8,x,FAULT,FAULT) == 255-x;
+        for b in 0usize..256 {
+            let y = b as u128;
+            let sum = a+b;
+            let product = a*b;
+            let diff = a+256-b;
+            assert eval(ADD,8,x,y,0) == if sum <= 255 { sum as u128 } else { FAULT };
+            assert eval(SUB,8,x,y,0) == if a >= b { (a-b) as u128 } else { FAULT };
+            assert eval(MUL,8,x,y,0) == if product <= 255 { product as u128 } else { FAULT };
+            assert eval(ADD_WRAP,8,x,y,0) == (sum%256) as u128;
+            assert eval(SUB_WRAP,8,x,y,0) == (diff%256) as u128;
+            assert eval(MUL_WRAP,8,x,y,0) == (product%256) as u128;
+            if b == 0 {
+                assert eval(DIV,8,x,y,0) == FAULT && eval(REM,8,x,y,0) == FAULT;
+            } else {
+                assert eval(DIV,8,x,y,0) == (a/b) as u128;
+                assert eval(REM,8,x,y,0) == (a%b) as u128;
+            }
+            if b < 8 {
+                let scale = 1usize << (b as u32);
+                let shifted = a*scale;
+                let full = if shifted <= 255 { shifted as u128 } else { FAULT };
+                assert eval(SHL,8,x,y,0) == full;
+                assert eval(SHL_WRAP,8,x,y,0) == (shifted%256) as u128;
+                assert eval(SHR,8,x,y,0) == (a/scale) as u128;
+            } else {
+                assert eval(SHL,8,x,y,0) == FAULT;
+                assert eval(SHL_WRAP,8,x,y,0) == FAULT;
+                assert eval(SHR,8,x,y,0) == FAULT;
+            }
+            assert eval(AND,8,x,y,0) == (a&b) as u128;
+            assert eval(OR,8,x,y,0) == (a|b) as u128;
+            assert eval(XOR,8,x,y,0) == (a^b) as u128;
+            assert (eval(EQ,1,x,y,0) == 1) == (a == b);
+            assert (eval(NE,1,x,y,0) == 1) == (a != b);
+            assert (eval(LT,1,x,y,0) == 1) == (a < b);
+            assert (eval(LE,1,x,y,0) == 1) == (a <= b);
+            assert (eval(GT,1,x,y,0) == 1) == (a > b);
+            assert (eval(GE,1,x,y,0) == 1) == (a >= b);
+        }
+    }
+}
+
+#[test]
+fn full_width_and_fault_propagation() {
+    let max = u64::MAX as u128;
+    assert FAULT == max+1;
+    assert eval(NOT,1,1,0,0) == 0 && eval(NOT,1,0,0,0) == 1;
+    assert eval(NOT,64,0,0,0) == max;
+    assert eval(WRAP,16,max,0,0) == 65535 && eval(CAST,16,max,0,0) == FAULT;
+    assert eval(CAST,32,65535,FAULT,FAULT) == 65535;
+    assert eval(ADD,64,max,1,0) == FAULT && eval(ADD_WRAP,64,max,1,0) == 0;
+    assert eval(SUB_WRAP,64,0,1,0) == max && eval(SUB_WRAP,64,0,max,0) == 1;
+    assert eval(MUL,64,max,max,0) == FAULT && eval(MUL_WRAP,64,max,max,0) == 1;
+    assert eval(SHL,64,max,63,0) == FAULT;
+    assert eval(SHL_WRAP,64,max,63,0) == 1u128 << 63;
+    assert eval(SHL_WRAP,64,max,64,0) == FAULT && eval(SHR,64,max,63,0) == 1;
+    assert eval(GT,1,max,1,0) == 1 && eval(LT,1,max,1,0) == 0;
+    assert eval(WRAP,8,FAULT,0,0) == FAULT;
+    assert eval(EQ,1,FAULT,FAULT,0) == FAULT && eval(NE,1,1,FAULT,0) == FAULT;
+    assert eval(IF,64,0,FAULT,max) == max && eval(IF,64,1,max,FAULT) == max;
+    assert eval(IF,64,FAULT,max,max) == FAULT && eval(IF,64,2,1,1) == FAULT;
+    assert eval(ADD,1,1,0,0) == FAULT && eval(ADD,7,1,0,0) == FAULT;
+    assert eval(26,8,0,0,0) == FAULT && eval(CAST,1,0,0,0) == FAULT;
+}
+
+#[test]
+fn guarded_division_and_malformed_steps() {
+    let field = Step { op: FIELD, width: 8, a: 0, b: 0, c: 0 };
+    let mut code = [field;6];
+    code[1] = Step { op: FIELD, width: 8, a: 1, b: 0, c: 0 };
+    code[2] = Step { op: LITERAL, width: 8, a: 0, b: 0, c: 0 };
+    code[3] = Step { op: EQ, width: 1, a: 1, b: 2, c: 0 };
+    code[4] = Step { op: DIV, width: 8, a: 0, b: 1, c: 0 };
+    code[5] = Step { op: IF, width: 8, a: 3, b: 2, c: 4 };
+    let mut row = [255u64,0];
+    assert valid(&code) && small(&code[0..5],&row) == FAULT;
+    for b in 0usize..256 {
+        row[1] = b as u64;
+        let expected = if b == 0 { 0u128 } else { (255/b) as u128 };
+        assert small(&code,&row) == expected;
+    }
+    assert small(&code,&row[0..1]) == FAULT;
+    row[1] = 256;
+    assert small(&code,&row) == FAULT;
+    assert !valid(&code[0..0]);
+    row[1] = 0;
+    // The untaken arm can fault at run time, but must remain well typed.
+    code[4] = Step { op: SHR, width: 8, a: 0, b: 1, c: 0 };
+    assert small(&code,&row) == FAULT;
+    code[4] = Step { op: NOT, width: 8, a: 4, b: 0, c: 0 };
+    assert small(&code,&row) == FAULT;
+    code[4] = Step { op: LITERAL, width: 8, a: 256, b: 0, c: 0 };
+    assert small(&code,&row) == FAULT;
+    code[4] = Step { op: LITERAL, width: 16, a: 1, b: 0, c: 0 };
+    assert small(&code,&row) == FAULT;
+}
+
+#[test]
+fn long_program_and_shift_count_type() uses alloc {
+    let first = Step { op: LITERAL, width: 64, a: usize::MAX, b: 0, c: 0 };
+    let mut code = [first;257];
+    let empty = [0u64;1];
+    for i in 1usize..257 {
+        code[i] = Step { op: NOT, width: 64, a: i-1, b: 0, c: 0 };
+    }
+    assert small(&code,&empty) == FAULT;
+    assert predict(&code[0..256],&empty) == 0;
+    assert predict(&code,&empty) == u64::MAX as u128;
+    code[1] = Step { op: LITERAL, width: 32, a: 63, b: 0, c: 0 };
+    code[2] = Step { op: SHR, width: 64, a: 0, b: 1, c: 0 };
+    assert predict(&code,&empty) == 1;
+}

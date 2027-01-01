@@ -1,0 +1,332 @@
+use ml_cluster_bounds::{Placed, drifts, half_gaps, margin, place, widen};
+use ml_cluster_centres::{fill_empty, move_centres, own_squares, touch};
+use ml_cluster_lanes::{nearest, pack, packed};
+use ml_real::INFINITY;
+use ml_vec::{copied, fill, filled, product, row_fits};
+
+pub fn begin(rows: usize, centres: &Matrix, accelerated: bool) -> Result<Walk, Error> {
+    let labels = filled(rows, usize::MAX)?;
+    let upper = filled(rows, INFINITY)?;
+    let lower = filled(rows, 0.0)?;
+    let spare = filled(rows, 0.0)?;
+    let sizes = filled(centres.rows, 0usize)?;
+    let drift = filled(centres.rows, 0.0)?;
+    let half = filled(centres.rows, 0.0)?;
+    let touched = filled(centres.rows, false)?;
+    let now = copied(&centres.data)?;
+    let before = copied(&centres.data)?;
+    let low = copied(&centres.data)?;
+    let mut panels: Vec<f64> = vec_new();
+    if is_table(centres.data.len(), centres.rows, centres.cols) {
+        panels = packed(&centres.data, centres.rows, centres.cols)?;
+    }
+    checked(
+        Walk {
+            rows: rows,
+            cols: centres.cols,
+            count: centres.rows,
+            labels: labels,
+            sizes: sizes,
+            centres: now,
+            before: before,
+            evaluations: 0,
+            accelerated: accelerated,
+            upper: upper,
+            lower: lower,
+            drift: drift,
+            panels: panels,
+            half: half,
+            touched: touched,
+            low: low,
+            spare: spare,
+        },
+    )
+}
+
+/// `w` when its lengths agree.
+fn checked(w: Walk) -> Result<Walk, Error> {
+    if !is_walk(&w) {
+        return Err(Error::Shape);
+    }
+    Ok(w)
+}
+
+fn is_table(size: usize, count: usize, cols: usize) -> bool
+    ensures result ==> size == count * cols
+{
+    match product(count, cols) {
+        Some(n) => n == size,
+        None => false,
+    }
+}
+
+fn is_walk(w: &Walk) -> bool
+    ensures result ==> walks(w)
+{
+    is_table(w.centres.len(), w.count, w.cols)
+        && w.before.len() == w.centres.len()
+        && w.low.len() == w.centres.len()
+        && w.labels.len() == w.rows
+        && w.upper.len() == w.rows
+        && w.lower.len() == w.rows
+        && w.spare.len() == w.rows
+        && w.sizes.len() == w.count
+        && w.drift.len() == w.count
+        && w.half.len() == w.count
+        && w.touched.len() == w.count
+}
+
+/// Whether `w` can take a step with `data`. The parts of a step ask for it themselves.
+fn ready(data: &[f64], w: &Walk) -> bool
+    ensures result ==> walks(w) && data.len() == w.rows * w.cols
+{
+    is_walk(&w) && is_table(data.len(), w.rows, w.cols)
+}
+
+fn unmark(touched: &mut [bool])
+    ensures touched.len() == old(touched).len()
+{
+    for j in 0..touched.len()
+        invariant touched.len() == old(touched).len()
+    {
+        touched[j] = false;
+    }
+}
+
+/// How many labels changed, and how many distances were computed.
+#[derive(Copy)]
+struct Moves {
+    changed: usize,
+    evaluations: u64,
+}
+
+/// Give each row the label of its nearest centre and mark the clusters that lose or gain rows.
+fn assign(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    panels: &[f64],
+    count: usize,
+    labels: &mut [usize],
+    touched: &mut [bool],
+) -> Moves
+    requires data.len() == rows * cols && labels.len() == rows
+    ensures labels.len() == old(labels).len()
+    ensures touched.len() == old(touched).len()
+{
+    let mut changed: usize = 0;
+    for i in 0..rows
+        invariant labels.len() == rows
+        invariant touched.len() == old(touched).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let n = nearest(&panels, &data[i * cols..i * cols + cols]);
+        if n.at != labels[i] {
+            touch(&mut touched, labels[i]);
+            touch(&mut touched, n.at);
+            labels[i] = n.at;
+            changed = changed +% 1;
+        }
+    }
+    Moves { changed: changed, evaluations: (rows as u64) *% (count as u64) }
+}
+
+/// `assign` with bounds, which it renews.
+fn assign_bounded(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    panels: &[f64],
+    centres: &[f64],
+    count: usize,
+    half: &[f64],
+    labels: &mut [usize],
+    upper: &mut [f64],
+    lower: &mut [f64],
+    touched: &mut [bool],
+) -> Moves
+    requires data.len() == rows * cols && centres.len() == count * cols && half.len() == count
+    requires labels.len() == rows && upper.len() == rows && lower.len() == rows
+    ensures labels.len() == old(labels).len()
+    ensures upper.len() == old(upper).len()
+    ensures lower.len() == old(lower).len()
+    ensures touched.len() == old(touched).len()
+{
+    let slack = margin(cols);
+    let mut changed: usize = 0;
+    let mut evaluations: u64 = 0;
+    for i in 0..rows
+        invariant labels.len() == rows && upper.len() == rows && lower.len() == rows
+        invariant touched.len() == old(touched).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let was = Placed { label: labels[i], upper: upper[i], lower: lower[i], evaluations: 0 };
+        let p = place(
+            &data[i * cols..i * cols + cols],
+            &panels,
+            &centres,
+            count,
+            cols,
+            &half,
+            slack,
+            was,
+        );
+        upper[i] = p.upper;
+        lower[i] = p.lower;
+        evaluations = evaluations +% p.evaluations as u64;
+        if p.label != was.label {
+            touch(&mut touched, was.label);
+            touch(&mut touched, p.label);
+            labels[i] = p.label;
+            changed = changed +% 1;
+        }
+    }
+    Moves { changed: changed, evaluations: evaluations }
+}
+
+fn count_sizes(labels: &[usize], sizes: &mut [usize])
+    ensures sizes.len() == old(sizes).len()
+{
+    fill(&mut sizes, 0);
+    for i in 0..labels.len()
+        invariant sizes.len() == old(sizes).len()
+    {
+        let j = labels[i];
+        if j < sizes.len() {
+            sizes[j] = sizes[j] +% 1;
+        }
+    }
+}
+
+fn has_empty(sizes: &[usize]) -> bool {
+    for j in 0..sizes.len() {
+        if sizes[j] == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the nearest centres.
+fn find(data: &[f64], w: &mut Walk) -> Result<usize, Error> {
+    if !ready(&data, &w) {
+        return Err(Error::Shape);
+    }
+    let rows = w.rows;
+    let cols = w.cols;
+    let count = w.count;
+    pack(&w.centres, count, cols, &mut w.panels);
+    unmark(&mut w.touched);
+    let m = assign(&data, rows, cols, &w.panels, count, &mut w.labels, &mut w.touched);
+    w.evaluations = w.evaluations +% m.evaluations;
+    Ok(m.changed)
+}
+
+/// `find` with bounds.
+fn find_bounded(data: &[f64], w: &mut Walk) -> Result<usize, Error> {
+    if !ready(&data, &w) {
+        return Err(Error::Shape);
+    }
+    let rows = w.rows;
+    let cols = w.cols;
+    let count = w.count;
+    pack(&w.centres, count, cols, &mut w.panels);
+    unmark(&mut w.touched);
+    half_gaps(&w.centres, count, cols, margin(cols), &mut w.half);
+    let m = assign_bounded(
+        &data,
+        rows,
+        cols,
+        &w.panels,
+        &w.centres,
+        count,
+        &w.half,
+        &mut w.labels,
+        &mut w.upper,
+        &mut w.lower,
+        &mut w.touched,
+    );
+    w.evaluations = w.evaluations +% m.evaluations +% pairs(count);
+    Ok(m.changed)
+}
+
+/// Count the rows of each cluster and give rows to the empty ones. The result is how many.
+fn supply(data: &[f64], w: &mut Walk) -> Result<usize, Error> {
+    if !ready(&data, &w) {
+        return Err(Error::Shape);
+    }
+    count_sizes(&w.labels, &mut w.sizes);
+    if !has_empty(&w.sizes) {
+        return Ok(0);
+    }
+    let rows = w.rows;
+    own_squares(&data, rows, w.cols, &w.centres, w.count, &w.labels, &mut w.spare);
+    w.evaluations = w.evaluations +% rows as u64;
+    let taken = fill_empty(
+        &mut w.spare,
+        &mut w.labels,
+        &mut w.sizes,
+        &mut w.upper,
+        &mut w.lower,
+        &mut w.touched,
+    );
+    Ok(taken)
+}
+
+/// Move the centres of the clusters that changed.
+fn recentre(data: &[f64], w: &mut Walk) -> Result<(), Error> {
+    if !ready(&data, &w) {
+        return Err(Error::Shape);
+    }
+    let rows = w.rows;
+    let cols = w.cols;
+    let count = w.count;
+    ml_matrix_cells::copy(&w.centres, &mut w.before);
+    move_centres(
+        &data,
+        rows,
+        cols,
+        &w.labels,
+        &w.sizes,
+        &w.touched,
+        &mut w.centres,
+        &mut w.low,
+        count,
+    );
+    Ok(())
+}
+
+/// Bring the bounds up to the centres that have moved.
+fn follow(data: &[f64], w: &mut Walk) -> Result<(), Error> {
+    if !ready(&data, &w) {
+        return Err(Error::Shape);
+    }
+    drifts(&w.before, &w.centres, w.count, w.cols, &mut w.drift);
+    widen(&w.labels, &w.drift, &mut w.upper, &mut w.lower);
+    w.evaluations = w.evaluations +% w.count as u64;
+    Ok(())
+}
+
+/// The number of pairs of centres.
+fn pairs(count: usize) -> u64 {
+    if count == 0 { 0 } else { (count as u64 *% (count as u64 -% 1)) / 2 }
+}
+
+pub fn step(data: &[f64], w: &mut Walk) -> Result<usize, Error> {
+    let mut changed: usize = 0;
+    if w.accelerated {
+        changed = find_bounded(&data, &mut w)?;
+    } else {
+        changed = find(&data, &mut w)?;
+    }
+    let taken = supply(&data, &mut w)?;
+    recentre(&data, &mut w)?;
+    if w.accelerated {
+        follow(&data, &mut w)?;
+    }
+    Ok(changed +% taken)
+}

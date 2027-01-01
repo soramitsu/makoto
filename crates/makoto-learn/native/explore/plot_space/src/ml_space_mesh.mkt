@@ -1,0 +1,479 @@
+use ml_color::mix;
+use ml_paint::faded;
+use ml_plot_maps::{Ramp, ramp, shade};
+use ml_plot_model::{Kind, Mark};
+use ml_plot_scale::{Scale, nothing, spanned, usable};
+use ml_plot_stage::color_of;
+use ml_plot_theme::{Theme, tint};
+use ml_real::{clamp, max};
+use ml_space::{Body, Shape};
+use ml_space_camera::{cross, faces, minus, solid};
+use ml_space_facet::{join_last, no_facets};
+use ml_space_light::{lamp, lit};
+use ml_space_look::stage_in;
+use ml_space_outline::{Outline, put, triangle, trimmed};
+use ml_space_room::{ground, settled};
+use ml_space_thin::{departure, picks};
+use ml_vec::push;
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn number_of(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+fn point_at(xs: &[Solid], i: usize) -> Solid {
+    if i < xs.len() { xs[i] } else { solid(0.0 / 0.0, 0.0, 0.0) }
+}
+
+/// Whether the colours of a body stand for values.
+fn has_colors(s: &Space, b: &Body) -> bool {
+    if b.mark >= s.flat.marks.len() {
+        return false;
+    }
+    match s.flat.marks[b.mark].kind {
+        Kind::Heat => true,
+        Kind::Scatter => s.flat.marks[b.mark].z.len() > 0,
+        _ => false,
+    }
+}
+
+/// How strong the light is that falls on a body.
+fn strength(s: &Space, b: &Body) -> f64 {
+    if b.bare {
+        return 0.0;
+    }
+    match b.light {
+        Some(x) => x,
+        None => if has_colors(&s, &b) { 0.0 } else { 1.0 },
+    }
+}
+
+/// Whether a surface shows its form by a few lines of its grid, because its colours stand for values and no light falls on it.
+fn has_lines(s: &Space, b: &Body) -> bool {
+    let sheet = match b.shape {
+        Shape::Sheet => true,
+        _ => false,
+    };
+    let open = match b.edge {
+        Some(_) => false,
+        None => true,
+    };
+    sheet && open && !b.bare && has_colors(&s, &b) && strength(&s, &b) == 0.0
+}
+
+/// The value of corner, point or bar `i` of a body: the one that was given for its colour, or its height.
+fn value_of(m: &Mark, b: &Body, i: usize) -> f64 {
+    if m.z.len() > 0 { number(&m.z, i) } else { number(&b.z, i) }
+}
+
+pub fn valued(s: &Space) -> Valued {
+    let mut out = Valued { range: nothing(), mark: s.flat.marks.len() };
+    let mut scale = Scale::Linear;
+    for i in 0..s.bodies.len() {
+        if has_colors(&s, &s.bodies[i]) {
+            let k = s.bodies[i].mark;
+            if k < s.flat.marks.len() {
+                if out.mark >= s.flat.marks.len() {
+                    out.mark = k;
+                    scale = s.flat.marks[k].look.scale;
+                }
+                if s.flat.marks[k].z.len() > 0 {
+                    out.range = spanned(out.range, scale, &s.flat.marks[k].z);
+                } else {
+                    out.range = spanned(out.range, scale, &s.bodies[i].z);
+                }
+            }
+        }
+    }
+    out.range = usable(out.range, scale);
+    if out.mark < s.flat.marks.len() {
+        if let Some(x) = s.flat.marks[out.mark].look.low {
+            out.range.low = x;
+        }
+        if let Some(x) = s.flat.marks[out.mark].look.high {
+            out.range.high = x;
+        }
+    }
+    out
+}
+
+pub fn look_of(s: &Space, mark: usize, values: Range) -> Stage {
+    stage_in(&s.flat, mark, values)
+}
+
+/// What gives a body its colours.
+struct Dye {
+    ramp: Ramp,
+    /// Whether the colours stand for values, and the one colour otherwise.
+    mapped: bool,
+    plain: Rgba,
+    weight: f64,
+    /// How strong the light is, 0 for none.
+    light: f64,
+    lamp: Solid,
+}
+
+fn dye(s: &Space, v: &View, body: usize, values: Range) -> Result<Dye, Error>
+    uses alloc
+{
+    if body >= s.bodies.len() {
+        return Err(Error::Shape);
+    }
+    let k = s.bodies[body].mark;
+    if k >= s.flat.marks.len() {
+        return Err(Error::Shape);
+    }
+    let on = look_of(&s, k, values);
+    let weight = match s.flat.marks[k].look.weight {
+        Some(w) => clamp(w, 0.0, 1.0),
+        None => 1.0,
+    };
+    Ok(
+        Dye {
+            ramp: ramp(&s.flat.marks[k], &on)?,
+            mapped: has_colors(&s, &s.bodies[body]),
+            plain: color_of(&s.flat.marks[k], &on, &s.flat.theme, 1.0),
+            weight: weight,
+            light: strength(&s, &s.bodies[body]),
+            lamp: lamp(&v),
+        },
+    )
+}
+
+/// The colour of a face with a value and a normal, or `None` if the value is missing.
+fn dyed(d: &Dye, t: &Theme, v: &View, value: f64, normal: Solid) -> Option<Rgba> {
+    let mut c = d.plain;
+    if d.mapped {
+        match shade(&d.ramp, value) {
+            Some(x) => {
+                c = faded(x, d.weight);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    if d.light > 0.0 {
+        c = lit(c, normal, &v, d.lamp, d.light);
+    }
+    if t.flat && c.a < 1.0 {
+        c = faded(mix(t.paper, faded(c, 1.0), c.a), 1.0);
+    }
+    Some(c)
+}
+
+pub fn points_of(s: &Space, r: &Room, body: usize) -> Result<Vec<Solid>, Error> {
+    let mut out: Vec<Solid> = vec_new();
+    if body < s.bodies.len() {
+        let n = s.bodies[body].z.len();
+        for i in 0..n {
+            let x = number(&s.bodies[body].x, i);
+            let y = number(&s.bodies[body].y, i);
+            push(&mut out, settled(&r, x, y, number(&s.bodies[body].z, i)))?;
+        }
+    }
+    Ok(out)
+}
+
+fn is_whole(p: Solid) -> bool {
+    p.x - p.x == 0.0 && p.y - p.y == 0.0 && p.z - p.z == 0.0
+}
+
+/// A cell of a sheet, with the numbers of its corners.
+#[derive(Copy)]
+struct Cell {
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    /// Whether its sides from `a` to `b` and so on are edges.
+    ab: bool,
+    bc: bool,
+    cd: bool,
+    da: bool,
+}
+
+/// Add the next source and return its number.
+fn source(m: &mut Mesh, color: Rgba, body: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let n = m.colors.len();
+    push(&mut m.colors, color)?;
+    push(&mut m.owners, body)?;
+    Ok(n)
+}
+
+fn add_cell(
+    m: &mut Mesh,
+    s: &Space,
+    r: &Room,
+    v: &View,
+    d: &Dye,
+    body: usize,
+    at: &[Solid],
+    k: Cell,
+) -> Result<(), Error>
+    uses alloc
+{
+    let a = point_at(&at, k.a);
+    let b = point_at(&at, k.b);
+    let c = point_at(&at, k.c);
+    let e = point_at(&at, k.d);
+    m.cells = m.cells +% 1;
+    if !is_whole(a) || !is_whole(b) || !is_whole(c) || !is_whole(e) || body >= s.bodies.len() {
+        m.missing = m.missing +% 1;
+        return Ok(());
+    }
+    let mark = s.bodies[body].mark;
+    if mark >= s.flat.marks.len() {
+        return Ok(());
+    }
+    let value = mean(&s.flat.marks[mark], &s.bodies[body], k);
+    let normal = cross(minus(c, a), minus(e, b));
+    let paint = if s.bodies[body].bare {
+        Some(s.flat.theme.paper)
+    } else {
+        dyed(&d, &s.flat.theme, &v, value, normal)
+    };
+    match paint {
+        Some(color) => {
+            let n = source(&mut m, color, body)?;
+            let one = trimmed(triangle(a, b, c, k.ab, k.bc, false)?, &r)?;
+            let two = trimmed(triangle(a, c, e, false, k.cd, k.da)?, &r)?;
+            let first = put(&mut m.facets, &one, &v, n, color.a < 1.0)?;
+            let second = put(&mut m.facets, &two, &v, n, color.a < 1.0)?;
+            if first && second {
+                join_last(&mut m.facets);
+            }
+        }
+        None => {
+            m.missing = m.missing +% 1;
+        }
+    }
+    Ok(())
+}
+
+fn mean(m: &Mark, b: &Body, k: Cell) -> f64 {
+    let one = value_of(&m, &b, k.a) / 4.0 + value_of(&m, &b, k.b) / 4.0;
+    one + value_of(&m, &b, k.c) / 4.0 + value_of(&m, &b, k.d) / 4.0
+}
+
+/// Every how many rows a line is drawn so that there are at most `LINES` bands between them.
+fn spacing(rows: usize) -> usize {
+    let bands: usize = rows -% 1;
+    if rows < 2 { 1 } else { (bands +% (LINES -% 1)) / LINES }
+}
+
+/// Whether row `i` has a line. The first and the last one have.
+fn is_drawn(i: usize, rows: usize, every: usize) -> bool {
+    every == 0 || i % every == 0 || i +% 1 == rows
+}
+
+fn add_sheet(m: &mut Mesh, s: &Space, r: &Room, v: &View, body: usize, values: Range) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if body >= s.bodies.len() || s.bodies[body].cols == 0 {
+        return Err(Error::Shape);
+    }
+    let cols = s.bodies[body].cols;
+    let rows = s.bodies[body].z.len() / cols;
+    let at = points_of(&s, &r, body)?;
+    let p = picks(rows, cols, s.most_cells)?;
+    let drawn: usize = (p.rows.len() -% 1) *% (p.cols.len() -% 1);
+    let whole: usize = (rows -% 1) *% (cols -% 1);
+    if drawn < whole {
+        m.reduced = m.reduced +% whole;
+        m.departure = max(m.departure, departure(&at, cols, &p));
+    }
+    let d = dye(&s, &v, body, values)?;
+    let few = has_lines(&s, &s.bodies[body]);
+    let down = if few { spacing(p.rows.len()) } else { 1 };
+    let over = if few { spacing(p.cols.len()) } else { 1 };
+    for i in 0..p.rows.len() {
+        for j in 0..p.cols.len() {
+            if i > 0 && j > 0 {
+                let low = number_of(&p.rows, i -% 1) *% cols;
+                let high = number_of(&p.rows, i) *% cols;
+                let left = number_of(&p.cols, j -% 1);
+                let right = number_of(&p.cols, j);
+                let k = Cell {
+                    a: low +% left,
+                    b: low +% right,
+                    c: high +% right,
+                    d: high +% left,
+                    ab: is_drawn(i -% 1, p.rows.len(), down),
+                    bc: is_drawn(j, p.cols.len(), over),
+                    cd: is_drawn(i, p.rows.len(), down),
+                    da: is_drawn(j -% 1, p.cols.len(), over),
+                };
+                add_cell(&mut m, &s, &r, &v, &d, body, &at, k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add the faces of a bar that the reader sees.
+fn add_box(
+    m: &mut Mesh,
+    s: &Space,
+    v: &View,
+    d: &Dye,
+    body: usize,
+    low: Solid,
+    high: Solid,
+    value: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = s.flat.theme;
+    for k in 0..6usize {
+        let up = k % 2 == 1;
+        let sign = if up { 1.0 } else { -1.0 };
+        let end = if up { high } else { low };
+        let axis: usize = k / 2;
+        let out = solid(
+            if axis == 0 { sign } else { 0.0 },
+            if axis == 1 { sign } else { 0.0 },
+            if axis == 2 { sign } else { 0.0 },
+        );
+        if faces(&v, end, out) {
+            let paint = dyed(&d, &t, &v, value, out);
+            if let Some(color) = paint {
+                let n = source(&mut m, color, body)?;
+                let o = face(axis, end, low, high)?;
+                let done = put(&mut m.facets, &o, &v, n, color.a < 1.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The face of a box at a point `end` of an axis.
+fn face(axis: usize, end: Solid, low: Solid, high: Solid) -> Result<Outline, Error>
+    uses alloc
+{
+    let mut o = Outline { corners: vec_new(), flags: vec_new() };
+    for i in 0..4usize {
+        // Around the face: low low, high low, high high, low high.
+        let a = i == 1 || i == 2;
+        let b = i >= 2;
+        let x = if axis == 0 { end.x } else { if a { high.x } else { low.x } };
+        let y = if axis == 1 {
+            end.y
+        } else {
+            if axis == 0 && a || axis == 2 && b { high.y } else { low.y }
+        };
+        let z = if axis == 2 { end.z } else { if b { high.z } else { low.z } };
+        push(&mut o.corners, solid(x, y, z))?;
+        push(&mut o.flags, true)?;
+    }
+    Ok(o)
+}
+
+fn add_bars(m: &mut Mesh, s: &Space, r: &Room, v: &View, body: usize, values: Range) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if body >= s.bodies.len() {
+        return Err(Error::Shape);
+    }
+    let mark = s.bodies[body].mark;
+    if mark >= s.flat.marks.len() {
+        return Err(Error::Shape);
+    }
+    let d = dye(&s, &v, body, values)?;
+    let floor = ground(&r);
+    let w = s.bodies[body].wide / 2.0;
+    let e = s.bodies[body].deep / 2.0;
+    let h = r.half;
+    for i in 0..s.bodies[body].z.len() {
+        let x = number(&s.bodies[body].x, i);
+        let y = number(&s.bodies[body].y, i);
+        let z = number(&s.bodies[body].z, i);
+        let a = settled(&r, x - w, y - e, z);
+        let b = settled(&r, x + w, y + e, z);
+        m.cells = m.cells +% 1;
+        if is_whole(a) && is_whole(b) {
+            let low = solid(least(a.x, b.x, h.x), least(a.y, b.y, h.y), least(a.z, floor, h.z));
+            let high = solid(most(a.x, b.x, h.x), most(a.y, b.y, h.y), most(a.z, floor, h.z));
+            if low.x < high.x && low.y < high.y {
+                let value = value_of(&s.flat.marks[mark], &s.bodies[body], i);
+                add_box(&mut m, &s, &v, &d, body, low, high, value)?;
+            }
+        } else {
+            m.missing = m.missing +% 1;
+        }
+    }
+    Ok(())
+}
+
+/// The smaller and the larger one of two coordinates, kept in the box.
+fn least(a: f64, b: f64, half: f64) -> f64 {
+    clamp(if a < b { a } else { b }, 0.0 - half, half)
+}
+
+fn most(a: f64, b: f64, half: f64) -> f64 {
+    clamp(if a < b { b } else { a }, 0.0 - half, half)
+}
+
+/// The edges of the pieces of a body.
+fn coat(s: &Space, body: usize, values: Range) -> Coat {
+    let t = s.flat.theme;
+    let mut out = Coat { edge: 0.0, edge_color: t.ink, filled: true };
+    if body >= s.bodies.len() {
+        return out;
+    }
+    let k = s.bodies[body].mark;
+    out.edge = match s.bodies[body].edge {
+        Some(x) => x,
+        None => 0.0,
+    };
+    if has_lines(&s, &s.bodies[body]) {
+        out.edge = 0.4 * t.axis;
+        out.edge_color = tint(&t, t.ink, 0.55);
+    }
+    out.filled = !s.bodies[body].bare || !s.bodies[body].open;
+    if s.bodies[body].bare && k < s.flat.marks.len() {
+        let on = look_of(&s, k, values);
+        out.edge_color = color_of(&s.flat.marks[k], &on, &t, 1.0);
+    }
+    if let Some(c) = s.bodies[body].edge_color {
+        out.edge_color = c;
+    }
+    out
+}
+
+pub fn mesh(s: &Space, r: &Room, v: &View, values: Range) -> Result<Mesh, Error> {
+    let mut m = Mesh {
+        facets: no_facets(),
+        colors: vec_new(),
+        owners: vec_new(),
+        coats: vec_new(),
+        cells: 0,
+        missing: 0,
+        reduced: 0,
+        departure: 0.0,
+    };
+    for i in 0..s.bodies.len() {
+        push(&mut m.coats, coat(&s, i, values))?;
+        match s.bodies[i].shape {
+            Shape::Sheet => {
+                if !s.bodies[i].bare || !s.bodies[i].open {
+                    add_sheet(&mut m, &s, &r, &v, i, values)?;
+                }
+            }
+            Shape::Bars => add_bars(&mut m, &s, &r, &v, i, values)?,
+            _ => {}
+        }
+    }
+    Ok(m)
+}

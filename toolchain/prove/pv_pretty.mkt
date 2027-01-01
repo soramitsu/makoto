@@ -1,0 +1,56 @@
+// Lay out canonical JSON for people, with one member on each line and two
+// spaces for each level. An empty array or object stays on its line. The
+// words of the text do not change, so it must be valid JSON already.
+use cert_text::byte;
+
+fn indent(out: &mut Vec<u8>, depth: usize) uses alloc {
+    byte(&mut out,10);
+    for i in 0usize..2*depth { byte(&mut out,32); }
+}
+
+pub fn pretty(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut skip = false;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if quoted {
+            byte(&mut out,c);
+            if skip { skip = false; } else if c == 92 { skip = true; } else if c == 34 { quoted = false; }
+            continue;
+        }
+        let empty = i+1 < text.len() && (c == 91 && text[i+1] == 93 || c == 123 && text[i+1] == 125);
+        let closes = i > 0 && (c == 93 && text[i-1] == 91 || c == 125 && text[i-1] == 123);
+        if c == 34 { quoted = true; byte(&mut out,c); }
+        else if empty { byte(&mut out,c); }
+        else if closes { byte(&mut out,c); }
+        else if c == 91 || c == 123 { byte(&mut out,c); depth += 1; indent(&mut out,depth); }
+        else if c == 93 || c == 125 { if depth > 0 { depth -= 1; } indent(&mut out,depth); byte(&mut out,c); }
+        else if c == 44 { byte(&mut out,c); indent(&mut out,depth); }
+        else if c == 58 { byte(&mut out,c); byte(&mut out,32); }
+        else { byte(&mut out,c); }
+    }
+    out
+}
+
+fn same(text: &[u8], wanted: &[u8]) -> bool uses alloc {
+    let made = pretty(&text);
+    std::byte_index::compare(&made,&wanted) == 0
+}
+
+#[test]
+fn members_have_their_own_lines() uses alloc {
+    assert same(b"{\"a\":[1,2],\"b\":{\"c\":null}}",b"{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": null\n  }\n}");
+}
+
+#[test]
+fn empty_values_stay_on_their_line() uses alloc {
+    assert same(b"[]",b"[]");
+    assert same(b"{\"a\":{},\"b\":[[],0]}",b"{\n  \"a\": {},\n  \"b\": [\n    [],\n    0\n  ]\n}");
+}
+
+#[test]
+fn strings_are_not_changed() uses alloc {
+    assert same(b"[\"a,b:{}[]\\\"]\",\"\\\\\"]",b"[\n  \"a,b:{}[]\\\"]\",\n  \"\\\\\"\n]");
+}

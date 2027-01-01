@@ -1,0 +1,167 @@
+use ml_buffer::Buffer;
+use ml_delimited_read::{Header, Options, Problem, Report, options, read, report};
+use ml_delimited_write::{style, write};
+use ml_table::Table;
+use ml_text::Span;
+use show::put_table;
+
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+/// Four bytes, the lowest first.
+fn word(s: &[u8], i: usize) -> usize {
+    let mut v: usize = 0;
+    for k in 0..4usize {
+        v = (v *% 256) +% (at(&s, i +% (3 - k)) as usize);
+    }
+    v
+}
+
+pub fn answers(requests: &[u8]) -> Result<Vec<u8>, Error> {
+    if requests.len() == 0 {
+        return Ok(vec_new());
+    }
+    let mut b = Buffer::new();
+    let mut from: usize = 0;
+    for _k in 0..requests.len() {
+        if from >= requests.len() {
+            break;
+        }
+        let n: usize = word(&requests, from +% 6);
+        let start: usize = from +% 10;
+        let mut end: usize = start +% n;
+        if start > requests.len() || end > requests.len() || end < start {
+            return Err(Error::Format(from));
+        }
+        answer(&mut b, &requests, from, Span { start: start, end: end })?;
+        from = end;
+    }
+    b.finish()
+}
+
+/// Read the file at `part` with the options at `from`, write the table and read that again.
+fn answer(b: &mut Buffer, s: &[u8], from: usize, part: Span) -> Result<(), Error>
+    uses alloc
+    requires part.start <= part.end && part.end <= s.len()
+{
+    let f: u8 = at(&s, from);
+    let mut o = options();
+    o.quoted_text = f & 1 != 0;
+    o.fill = f & 2 != 0;
+    if f & 4 != 0 {
+        o.header = Header::No;
+    }
+    if f & 8 != 0 {
+        o.header = Header::Detect;
+    }
+    o.quoted_missing = f & 16 != 0;
+    o.infer = f & 32 == 0;
+    o.skip_spaces = f & 64 != 0;
+    o.delimiter = at(&s, from +% 1);
+    o.categories = word(&s, from +% 2);
+    b.text("case\n");
+    let mut r = report();
+    let first = read(&s[part.start..part.end], &o, &mut r);
+    put_report(&mut b, &r);
+    match first {
+        Ok(t) => {
+            put_table(&mut b, &t);
+            again(&mut b, &t, o.categories)
+        }
+        Err(e) => {
+            put_error(&mut b, e);
+            Ok(())
+        }
+    }
+}
+
+/// Write `t` and read it back.
+fn again(b: &mut Buffer, t: &Table, categories: usize) -> Result<(), Error>
+    uses alloc
+{
+    let plain = style();
+    let out = write(&t, &plain)?;
+    b.text("written ");
+    put_hex(&mut b, &out);
+    b.byte(10);
+    let mut o = options();
+    o.quoted_text = true;
+    o.delimiter = 44;
+    o.categories = categories;
+    let mut r = report();
+    let second = read(&out, &o, &mut r);
+    put_report(&mut b, &r);
+    match second {
+        Ok(u) => put_table(&mut b, &u),
+        Err(e) => put_error(&mut b, e),
+    }
+    Ok(())
+}
+
+/// Append `s` in hexadecimal.
+fn put_hex(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    for i in 0..s.len() {
+        b.hex(s[i] as u64, 2);
+    }
+}
+
+fn number(p: Problem) -> u64 {
+    match p {
+        Problem::Nothing => 0,
+        Problem::OpenQuote => 1,
+        Problem::AfterQuote => 2,
+        Problem::ShortRow => 3,
+        Problem::LongRow => 4,
+        Problem::Utf16 => 5,
+        Problem::Gzip => 6,
+    }
+}
+
+/// Append `report DELIMITER HEADER ROWS BLANK FILLED CUT`, then the defect, all as numbers.
+fn put_report(b: &mut Buffer, r: &Report)
+    uses alloc
+{
+    b.text("report");
+    let d = r.defect;
+    let all: [u64; 12] = [
+        r.delimiter as u64,
+        if r.header { 1 } else { 0 },
+        r.rows as u64,
+        r.blank as u64,
+        r.filled as u64,
+        r.cut as u64,
+        number(d.what),
+        d.position as u64,
+        d.line as u64,
+        d.row as u64,
+        d.found as u64,
+        d.expected as u64,
+    ];
+    for i in 0..12usize {
+        b.byte(32);
+        b.uint(all[i]);
+    }
+    b.byte(10);
+}
+
+/// Append `error NUMBER POSITION`.
+fn put_error(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    b.text("error ");
+    match e {
+        Error::Format(at) => {
+            b.text("format ");
+            b.uint(at as u64);
+        }
+        Error::Memory => b.text("memory"),
+        Error::Shape => b.text("shape"),
+        Error::Domain => b.text("domain"),
+        Error::Limit => b.text("limit"),
+        _ => b.text("other"),
+    }
+    b.byte(10);
+}

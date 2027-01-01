@@ -1,4 +1,6 @@
--- Generated from the Rust interpreter by runtime_rvalues.sh.
+-- The other word operations of the model. They were lifted from the Rust
+-- interpreter at revision 48cecfbf. HostWord.lean proves that toolchain/interp
+-- computes the same results.
 namespace NativeProof.RuntimeBits
 
 def divide (a b : Int) : Option Int := if b = 0 then none else some (Int.tdiv a b)

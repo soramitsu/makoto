@@ -1,0 +1,48 @@
+// Which measured candidates are as good as the best one. Times are binary64
+// numbers as their bits.
+//
+// Interface
+//   within(indices, times, band)      the indices whose time is at most the
+//                                     smallest time multiplied by the band
+//
+// The order of the proposals is kept. Every time is compared with the best
+// one, so a chain of near ties cannot widen a band.
+
+// 1.02, 1.0025 and 1.005
+pub const SCREEN: u64 = 0x3ff051eb851eb852;
+pub const PRIMARY: u64 = 0x3ff00a3d70a3d70a;
+pub const TIE: u64 = 0x3ff0147ae147ae14;
+
+pub fn within(indices: &[usize], times: &[u64], band: u64) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if times.len() == 0 { return out; }
+    let mut best = times[0];
+    for i in 1usize..times.len() { best = real::min(best,times[i]); }
+    let limit = real::mul(best,band);
+    for i in 0usize..times.len() { if real::le(times[i],limit) { cert_text::cell(&mut out,indices[i]); } }
+    out
+}
+
+fn chosen(indices: &[usize], times: &[u64], band: u64, wanted: &[usize]) -> bool uses alloc {
+    let found = within(&indices,&times,band);
+    if found.len() != wanted.len() { return false; }
+    for i in 0usize..found.len() { if found[i] != wanted[i] { return false; } }
+    true
+}
+
+// The times are 100.6, 100.3, 100.0 and 102.1.
+#[test]
+fn bands_follow_timings_and_do_not_chain_near_ties() uses alloc {
+    let indices = [8usize,5,2,1];
+    let times = [0x4059266666666666u64,0x4059133333333333,0x4059000000000000,0x4059866666666666];
+    let screened = [8usize,5,2];
+    assert chosen(&indices,&times,SCREEN,&screened);
+    let tied = [5usize,2];
+    assert chosen(&indices,&times,TIE,&tied);
+    let best = [2usize];
+    assert chosen(&indices,&times,PRIMARY,&best);
+    let two = [2usize,5];
+    let apart = [0x405a000000000000u64,0x4058c00000000000];
+    let last = [5usize];
+    assert chosen(&two,&apart,TIE,&last);
+}

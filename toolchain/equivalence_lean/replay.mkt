@@ -1,0 +1,48 @@
+// Let the pinned Lean answer the question of one text of equivalence-lean.
+//   equivalence-lean-replay LEAN_DIRECTORY TEXT.lean
+// It prints one line and ends with 0 when Lean accepted the text, with 1
+// when it did not, and with 2 when the check could not finish. It says
+// nothing about where the text comes from.
+use cert_text::copy;
+use cert_text::put;
+use ln_verdict::Verdict;
+
+const LARGEST: usize = 268435456;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return copy(b""); }
+    copy(&words[0..n as usize])
+}
+
+fn answer() -> Verdict uses alloc,env,fs,time {
+    let root = argument(1);
+    let path = argument(2);
+    let more = argument(3);
+    if root.len() == 0 || path.len() == 0 || more.len() > 0 { return ln_verdict::unfinished(b"usage: equivalence-lean-replay LEAN_DIRECTORY TEXT.lean"); }
+    let mut text: Vec<u8> = vec_new();
+    let wrong = ln_process::read_regular(&path,LARGEST,&mut text);
+    if wrong.len() > 0 { return ln_verdict::unfinished(&wrong); }
+    el_replay::check(&root,&text)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    // The program that measures the installation starts itself.
+    let first = argument(1);
+    if rc_base::is(&first,&ln_measure::CHILD) {
+        let good = ln_measure::child();
+        let _end = host_calls::sys_exit(if good { 0i32 } else { 1i32 });
+        return;
+    }
+    let v = answer();
+    let mut line: Vec<u8> = vec_new();
+    if v.kind == ln_verdict::ACCEPTED { put(&mut line,b"accepted, axioms: "); put(&mut line,&v.axioms); }
+    else {
+        if v.kind == ln_verdict::REJECTED { put(&mut line,b"rejected: "); } else { put(&mut line,b"unfinished: "); }
+        put(&mut line,&v.problem);
+    }
+    put(&mut line,b"\n");
+    print_bytes(&line);
+    let _end = host_calls::sys_exit(v.kind as i32);
+}

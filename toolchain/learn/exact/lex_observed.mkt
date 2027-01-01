@@ -1,0 +1,323 @@
+// Fit a finite set of labeled observations. Row IDs always refer to the
+// original input order, including after a held row joins the training set.
+use domain::Axis;
+use models::Node;
+use models::Term;
+use models::Score;
+use options::Config;
+use search::Candidate;
+use cert_text::put;
+
+pub const ROUNDS: usize = 16;
+pub const ATTEMPTS: usize = 5;
+
+pub struct Data {
+    pub width: usize,
+    pub ranges: Vec<Axis>,
+    pub types: Vec<u64>,
+}
+
+pub struct Fit {
+    pub bounds: Vec<Axis>,
+    pub train: Vec<usize>,
+    pub held: Vec<usize>,
+    pub rounds: usize,
+    pub counterexamples: usize,
+    pub training: Score,
+    pub holdout: Score,
+}
+
+#[derive(Copy)]
+pub struct Miss { pub family: usize, pub rows: usize, pub budget: BigInt }
+
+pub struct Columns {
+    pub miss: Miss,
+    pub missing: Vec<u8>,
+}
+
+pub fn axis(ty: u64) -> Option<Axis> uses alloc {
+    if ty > 10 && ty != leval_types::BIGINT && ty != leval_types::BIGUINT && ty != leval_types::BOOL {
+        return None;
+    }
+    let low = leval_types::low(ty);
+    let high = leval_types::high(ty);
+    let lo = if low.len() == 0 { 0BigInt } else { leval_types::big(&low) };
+    let hi = if high.len() == 0 { 0BigInt } else { leval_types::big(&high) };
+    Some(Axis { lower: low.len() != 0, upper: high.len() != 0, lo: lo, hi: hi })
+}
+
+// A fresh target has the table's common output type. For a declared
+// target, first call leval_table::check_types and supply its actual types.
+fn data(e: &leval_table::Examples, declared: &[u64]) -> Option<Data> uses alloc {
+    if e.count == 0 || e.count > 65536 || e.width == 0 || e.width > 16
+        || e.outputs == 0 || e.outputs > 8 || e.width != e.inputs.len()
+        || leval_cells::count(&e.rows) != e.width*e.count
+        || leval_cells::count(&e.labels) != e.outputs*e.count
+        || (declared.len() != 0 && declared.len() != e.outputs) { return None; }
+    layout(e.width,e.outputs,e.output,&declared)
+}
+
+pub fn layout(width: usize, outputs: usize, common: u64, declared: &[u64]) -> Option<Data> uses alloc {
+    if width == 0 || width > 16 || outputs == 0 || outputs > 8
+        || (declared.len() != 0 && declared.len() != outputs) { return None; }
+    let mut ranges: Vec<Axis> = vec_new();
+    let mut types: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut ranges,outputs) || !vec_try_reserve(&mut types,outputs) { return None; }
+    for k in 0usize..outputs {
+        let ty = if declared.len() == 0 { common } else { declared[k] };
+        let a = axis(ty)?;
+        vec_push(&mut ranges,a);
+        vec_push(&mut types,ty);
+    }
+    let panel = Data { width: width, ranges: ranges, types: types };
+    Some(panel)
+}
+
+fn zero() -> Score { Score { exact: 0, max_error: 0, total_error: 0 } }
+
+fn coordinate(d: &Data, inputs: &[BigInt], targets: &[BigInt],
+             nodes: &[Node], terms: &[Term], winners: &[Candidate], i: usize, k: usize) -> Option<BigInt> {
+    let c = winners[k];
+    let x = i*d.width;
+    let raw = models::predict(&nodes,&terms,c.root,&inputs[x..x+d.width])?;
+    let label = targets[i*d.ranges.len()+k];
+    let range = d.ranges[k];
+    let error = domain::abs(domain::clamp(&range,raw)-label);
+    Some(error)
+}
+
+// Row accuracy is joint. Total error counts every coordinate separately.
+fn measure(d: &Data, inputs: &[BigInt], targets: &[BigInt],
+             nodes: &[Node], terms: &[Term], winners: &[Candidate], ids: &[usize]) -> Option<Score> {
+    let mut score = zero();
+    for j in 0usize..ids.len() {
+        let mut exact = true;
+        for k in 0usize..d.ranges.len() {
+            let error = coordinate(&d,&inputs,&targets,&nodes,&terms,&winners,ids[j],k)?;
+            if error != 0 { exact = false; }
+            if error > score.max_error { score.max_error = error; }
+            score.total_error += error;
+        }
+        if exact { score.exact += 1; }
+    }
+    Some(score)
+}
+
+// A failed coordinate can identify observations that have no local formula.
+// Combine the indices across outputs in the order of the training set.
+fn mark(missing: &[usize], flags: &mut [u8], nodes: &[Node], terms: &[Term], root: usize,
+        rows: &[BigInt], width: usize, labels: &[BigInt], range: &Axis) -> Option<()> {
+    if missing.len() != 0 {
+        for i in 0usize..missing.len() {
+            let index = missing[i];
+            if index >= flags.len() { return None; }
+            flags[index] = 1;
+        }
+    } else {
+        for i in 0usize..labels.len() {
+            let raw = models::predict(&nodes,&terms,root,&rows[i*width..(i+1)*width])?;
+            if domain::clamp(&range,raw) != labels[i] { flags[i] = 1; }
+        }
+    }
+    Some(())
+}
+
+pub fn fit_columns(d: &Data, inputs: &[BigInt], targets: &[BigInt], ids: &[usize], policy: &Config,
+                   exhaustive: bool, diagnose: bool, rows: &mut Vec<BigInt>,
+                   nodes: &mut Vec<Node>, terms: &mut Vec<Term>,
+                   winners: &mut Vec<Candidate>, problem: &mut Vec<u8>) -> Option<Columns> uses alloc {
+    if rows.len() != 0 { return None; }
+    let mut flags: Vec<u8> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut rows,ids.len()*d.width) || !vec_try_reserve(&mut labels,ids.len())
+        || !vec_try_reserve(&mut winners,d.ranges.len()) { return None; }
+    for j in 0usize..ids.len() {
+        for col in 0usize..d.width { vec_push(&mut rows,inputs[ids[j]*d.width+col]); }
+        vec_push(&mut labels,0);
+    }
+    let mut maximum = 0BigInt;
+    let mut worst = Miss { family: policy.family, rows: ids.len(), budget: 0 };
+    for k in 0usize..d.ranges.len() {
+        for j in 0usize..ids.len() { labels[j] = targets[ids[j]*d.ranges.len()+k]; }
+        let limit = if d.types[k] == leval_types::BOOL { 0BigInt } else { policy.max_error };
+        let config = Config { family: policy.family, range: d.ranges[k],
+                              max_error: limit, accurate: policy.accurate };
+        let mut choices: Vec<Candidate> = vec_new();
+        let mut missing: Vec<usize> = vec_new();
+        if search::run(&mut nodes,&mut terms,&rows,d.width,&labels,&config,&mut choices,&mut missing) == None {
+            let code = options::check(&rows,d.width,&labels,&config);
+            let message = lex_miss::search_error(code);
+            put(&mut problem,&message);
+            return None;
+        }
+        if choices.len() == 0 {
+            put(&mut problem,b"no candidate for the requested architecture on these observations");
+            return None;
+        }
+        let mut winner = choices[0];
+        let first = winner.score;
+        // Only complete enumeration makes a table an exact general answer.
+        if exhaustive && policy.family == options::AUTO && ids.len() <= 64 && first.max_error > limit {
+            let mut table = config;
+            table.family = options::TABLE;
+            let mut fallback: Vec<Candidate> = vec_new();
+            let mut unused: Vec<usize> = vec_new();
+            search::run(&mut nodes,&mut terms,&rows,d.width,&labels,&table,&mut fallback,&mut unused)?;
+            if fallback.len() != 1 { return None; }
+            winner = fallback[0];
+        }
+        let score = winner.score;
+        if score.max_error >= maximum { worst.family = winner.family; maximum = score.max_error; }
+        if score.max_error > limit {
+            if score.max_error > worst.budget { worst.budget = score.max_error; }
+            if diagnose {
+                if flags.len() == 0 {
+                    if !vec_try_reserve(&mut flags,ids.len()) { return None; }
+                    for i in 0usize..ids.len() { vec_push(&mut flags,0); }
+                }
+                mark(&missing,&mut flags,&nodes,&terms,winner.root,&rows,d.width,&labels,&config.range)?;
+            }
+        }
+        vec_push(&mut winners,winner);
+    }
+    let fitted = Columns { miss: worst, missing: flags };
+    Some(fitted)
+}
+
+pub fn fits(d: &Data, inputs: &[BigInt], targets: &[BigInt], nodes: &[Node], terms: &[Term],
+            winners: &[Candidate], limit: BigInt, row: usize) -> Option<bool> {
+    for k in 0usize..d.ranges.len() {
+        let error = coordinate(&d,&inputs,&targets,&nodes,&terms,&winners,row,k)?;
+        if error > limit || (d.types[k] == leval_types::BOOL && error != 0) { return Some(false); }
+    }
+    Some(true)
+}
+
+// Only failing holdout rows move, in pool order. No synthetic observations
+// or boundary queries are available for a file of labeled examples.
+fn validate(d: &Data, inputs: &[BigInt], targets: &[BigInt],
+            nodes: &[Node], terms: &[Term], winners: &[Candidate], limit: BigInt,
+            train: &mut Vec<usize>, held: &mut Vec<usize>, count: usize) -> Option<usize> uses alloc {
+    let mut left = 0usize;
+    for j in 0usize..count {
+        let row = held[j];
+        let good = fits(&d,&inputs,&targets,&nodes,&terms,&winners,limit,row)?;
+        if good { held[left] = row; left += 1; }
+        else { vec_push(&mut train,row); }
+    }
+    Some(left)
+}
+
+fn empty() -> Fit uses alloc {
+    let bounds: Vec<Axis> = vec_new();
+    let train: Vec<usize> = vec_new();
+    let held: Vec<usize> = vec_new();
+    let blank = zero();
+    let fitted = Fit { bounds: bounds, train: train, held: held, rounds: 0, counterexamples: 0,
+          training: blank, holdout: blank };
+    fitted
+}
+
+// The model and the joint row scores must describe the same final
+// partition. Reserve every destination before exposing the first root.
+pub fn finish(d: &Data, inputs: &[BigInt], targets: &[BigInt], train: &[usize], held: &[usize],
+              rounds: usize, added: usize, nodes: &[Node], terms: &[Term], winners: &[Candidate],
+              forest: &mut Vec<Node>, weights: &mut Vec<Term>, selected: &mut Vec<Candidate>)
+        -> Option<Fit> uses alloc {
+    let training = measure(&d,&inputs,&targets,&nodes,&terms,&winners,&train)?;
+    let holdout = measure(&d,&inputs,&targets,&nodes,&terms,&winners,&held)?;
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut train_ids: Vec<usize> = vec_new();
+    let mut rest_ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut train_ids,train.len()) || !vec_try_reserve(&mut rest_ids,held.len())
+        || !vec_try_reserve(&mut bounds,d.ranges.len())
+        || !vec_try_reserve(&mut forest,nodes.len()) || !vec_try_reserve(&mut weights,terms.len())
+        || !vec_try_reserve(&mut selected,winners.len()) { return None; }
+    for i in 0usize..train.len() { vec_push(&mut train_ids,train[i]); }
+    for i in 0usize..held.len() { vec_push(&mut rest_ids,held[i]); }
+    for k in 0usize..d.ranges.len() { vec_push(&mut bounds,d.ranges[k]); }
+    for i in 0usize..nodes.len() { vec_push(&mut forest,nodes[i]); }
+    for i in 0usize..terms.len() { vec_push(&mut weights,terms[i]); }
+    for k in 0usize..winners.len() { vec_push(&mut selected,winners[k]); }
+    let fitted = Fit { bounds: bounds, train: train_ids, held: rest_ids, rounds: rounds,
+                       counterexamples: added, training: training, holdout: holdout };
+    Some(fitted)
+}
+
+// Raise the budget only after a failed search. The caller confirms the
+// proposed limit with a fresh partition before suggesting it to the user.
+fn attempt(d: &Data, inputs: &[BigInt], targets: &[BigInt],
+           policy: &Config, miss: &mut Miss, forest: &mut Vec<Node>, weights: &mut Vec<Term>,
+           selected: &mut Vec<Candidate>, problem: &mut Vec<u8>)
+        -> Option<Fit> uses alloc {
+    let mut train: Vec<usize> = vec_new();
+    let mut held: Vec<usize> = vec_new();
+    let n = inputs.len()/d.width;
+    lex_partition::observed(n,policy.family == options::TABLE,&mut train,&mut held)?;
+    if !vec_try_reserve(&mut train,held.len()) { return None; }
+    let mut count = held.len();
+    let budget = miss.budget;
+    for round in 0usize..ROUNDS+1 {
+        let mut config = Config { family: policy.family, range: policy.range,
+                                  max_error: budget, accurate: policy.accurate };
+        // After the last failing validation, measure the closest result
+        // on the enlarged training set for the next budget suggestion.
+        if round == ROUNDS { config.max_error = 0; config.accurate = true; }
+        let mut winners: Vec<Candidate> = vec_new();
+        let mut nodes: Vec<Node> = vec_new();
+        let mut terms: Vec<Term> = vec_new();
+        let mut rows: Vec<BigInt> = vec_new();
+        let fitted = fit_columns(&d,&inputs,&targets,&train,&config,false,false,&mut rows,
+                                 &mut nodes,&mut terms,&mut winners,&mut problem)?;
+        let worst = fitted.miss;
+        if worst.budget != 0 || round == ROUNDS {
+            miss.rows = worst.rows;
+            miss.family = worst.family;
+            miss.budget = worst.budget;
+            if miss.budget <= budget { miss.budget = budget+1; }
+            let failed = empty();
+            return Some(failed);
+        }
+        let rest = validate(&d,&inputs,&targets,&nodes,&terms,&winners,budget,&mut train,&mut held,count)?;
+        if rest == count {
+            if budget != policy.max_error {
+                let reason = lex_miss::explain(policy.max_error,policy.family,n,miss.family,
+                    miss.rows,budget,&nodes,&terms,&winners,train.len());
+                put(&mut problem,&reason);
+                return None;
+            }
+            let added = held.len()-count;
+            return finish(&d,&inputs,&targets,&train,&held[0..count],round+1,added,&nodes,&terms,
+                          &winners,&mut forest,&mut weights,&mut selected);
+        }
+        count = rest;
+    }
+    None
+}
+
+// A miss leaves all three caller-owned vectors empty. The selected roots
+// and their terms become visible only after the whole holdout passes.
+pub fn settle(e: &leval_table::Examples, declared: &[u64], policy: &Config,
+              forest: &mut Vec<Node>, weights: &mut Vec<Term>, selected: &mut Vec<Candidate>,
+              problem: &mut Vec<u8>) -> Option<Fit> uses alloc {
+    if problem.len() != 0 || selected.len() != 0 || forest.len() != 0 || weights.len() != 0 { return None; }
+    let d = data(&e,&declared)?;
+    let mut inputs: Vec<BigInt> = vec_new();
+    let mut targets: Vec<BigInt> = vec_new();
+    leval_table::numbers(&e.rows,&mut inputs);
+    leval_table::numbers(&e.labels,&mut targets);
+    let mut boolean = true;
+    for i in 0usize..d.types.len() { if d.types[i] != leval_types::BOOL { boolean = false; } }
+    let mut miss = Miss { family: policy.family, rows: 0, budget: policy.max_error };
+    let size = inputs.len()/d.width;
+    for trial in 0usize..ATTEMPTS {
+        let fitted = attempt(&d,&inputs,&targets,&policy,&mut miss,
+                             &mut forest,&mut weights,&mut selected,&mut problem)?;
+        if fitted.rounds > 0 { return Some(fitted); }
+        if boolean { break; }
+    }
+    let reason = lex_miss::explain(policy.max_error,policy.family,size,miss.family,
+        miss.rows,miss.budget,&forest,&weights,&selected,0);
+    put(&mut problem,&reason);
+    None
+}

@@ -59,6 +59,34 @@ cmp "$whole" "$part"
 )
 cmp "$whole" "$part"
 
+# An empty checkpoint fits but the final observations do not. A search
+# must leave a readable checkpoint and withhold its success output.
+late_failure() {
+    file=$1
+    shift
+    (
+        trap '' XFSZ
+        ulimit -f 1
+        umask 000
+        refuse 1 --probes 12 --save "$file" "$@"
+    )
+    [ ! -s "$tmp/out" ]
+    [ -s "$file" ] && [ "$(find "$file" -perm 0600 -print)" = "$file" ] || exit 1
+    "$inspect" learn --inspect "$file" --json > "$tmp/report"
+    grep -Fq '"item":"cost::loss"' "$tmp/report"
+}
+late_failure "$tmp/unfinished"
+
+# A completed new save follows the umask. The unfinished file above and
+# an existing private history below must stay private even under umask 000.
+for mask in 000 027 077; do
+    case "$mask" in 000) mode=0666 ;; 027) mode=0640 ;; 077) mode=0600 ;; esac
+    new="$tmp/new-$mask"
+    ( umask "$mask"; run --probes 3 --save "$new" )
+    [ "$(find "$new" -perm "$mode" -print)" = "$new" ]
+    cmp "$tmp/original" "$new"
+done
+
 # Only one writer can claim a fresh destination. Either result must
 # be a complete independently readable checkpoint.
 "$search" --probes 3 --save "$tmp/race" > "$tmp/a" 2> "$tmp/a.err" &
@@ -84,6 +112,15 @@ run --probes 9 --at-most "$zero" --resume "$target" --save "$tmp/settled"
 grep -Fq '"evaluations":0,"reused":1,"outside_domain":0,"rechecks":1,"stop":"target"' "$tmp/out"
 cmp "$target" "$tmp/settled"
 
+# With a nonzero target the first extrapolation reaches the minimum of
+# cost::loss. Check the actual call count and the independent trace.
+floor=340282366920938463463374607431768211463
+minimum="$tmp/minimum.json"
+run --item cost::loss --probes 32 --at-most "$floor" --save "$minimum"
+grep -Fq '"evaluations":3,"reused":0,"outside_domain":0,"rechecks":0,"stop":"target"' "$tmp/out"
+report "$minimum" 3
+grep -Fq '"input":["-1606938044258990275541962092341162602522202993782792835301393"],"value":"340282366920938463463374607431768211463"' "$tmp/report"
+
 # Pin the line to zero. Reopening it must recover all eleven excluded rows.
 run --probes 2 --resume "$part" --save "$part" --bounds '[[0,0]]'
 report "$part" 1
@@ -98,6 +135,8 @@ grep -Fq '"outside_domain":[]' "$tmp/report"
 # The digest fixture was computed over "makoto.source.v1\0" and the compact array.
 inputs="$tmp/candidates.json"
 pool="$tmp/pool.json"
+printf '%s\n' '[[0],[1],[2],[3],[4],[5],[6],[7],[8],[9],[10],[11]]' > "$inputs"
+late_failure "$tmp/unfinished-pool" --inputs "$inputs"
 printf '%s\n' '[[4], [-9], ["-77777777777777777777777"], [0], [12]]' > "$inputs"
 run --inputs "$inputs" --probes 2 --save "$pool"
 report "$pool" 2
@@ -116,7 +155,7 @@ refuse 2 --probes 1 --inputs "$inputs" --bounds '[[null,null]]'
 printf '%s\n' '[[4],[-9],["-77777777777777777777777"],[0],[13]]' > "$inputs"
 refuse 1 --probes 1 --inputs "$inputs" --resume "$pool" --save "$pool"
 cmp "$pool" "$tmp/uninterrupted"
-for bad in '[]' '[[1]]' '[[1,2],[0]]' '[[4],["\u0034"]]' '[[3.5],[0]]' '[[null],[0]]' \
+for bad in '[]' '[[1]]' '[[0],[]]' '[[1,2],[0]]' '[[4],["\u0034"]]' '[[3.5],[0]]' '[[null],[0]]' \
     '[[0],["-0"]]' '[[123],["+000123"]]' '[[0],[18446744073709551616]]'; do
     printf '%s\n' "$bad" > "$inputs"
     refuse 1 --probes 1 --inputs "$inputs" --save "$tmp/rejected"

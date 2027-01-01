@@ -1,0 +1,233 @@
+// The text of one source file with its tokens, and the names that stand for
+// values, functions and fields while a body is read.
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::rust_tokens::scan;
+use std::utf8::valid;
+
+pub fn source(module: &[u8], text: Vec<u8>) -> Option<Source> {
+    if !valid(&text) { return None; }
+    let mut marks: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let s = scan(&text,p)?;
+        if s.start == text.len() { break; }
+        if s.next <= p { return None; }
+        p = s.next;
+        push_word(&mut marks,s.start as u64)?;
+        push_word(&mut marks,s.end as u64)?;
+    }
+    if marks.len() > MOST { return None; }
+    let own = copy(&module)?;
+    Some(Source { module: own, text: text, marks: marks })
+}
+
+pub fn size(s: &Source) -> usize { s.marks.len()/2 }
+
+pub fn plus(i: usize, k: usize) -> usize {
+    if i > MOST || k > MOST { return 33554432; }
+    i+k
+}
+
+pub fn is(s: &Source, i: usize, word: &[u8]) -> bool {
+    if i >= s.marks.len()/2 { return false; }
+    let a = s.marks[2*i] as usize;
+    let b = s.marks[2*i+1] as usize;
+    if a > b || b > s.text.len() { return false; }
+    equal(&s.text[a..b],&word)
+}
+
+pub fn word(s: &Source, i: usize) -> Option<Vec<u8>> {
+    if i >= s.marks.len()/2 { return None; }
+    let a = s.marks[2*i] as usize;
+    let b = s.marks[2*i+1] as usize;
+    if a > b || b > s.text.len() { return None; }
+    copy(&s.text[a..b])
+}
+
+pub fn close(s: &Source, i: usize) -> bool {
+    let n = s.marks.len()/2;
+    if i >= n || i+1 >= n { return false; }
+    s.marks[2*i+1] == s.marks[2*i+2]
+}
+
+fn first_byte(s: &Source, i: usize) -> u8
+    ensures i >= s.marks.len()/2 ==> result == 0
+{
+    if i >= s.marks.len()/2 { return 0; }
+    let a = s.marks[2*i] as usize;
+    if a >= s.text.len() { return 0; }
+    s.text[a]
+}
+pub fn is_name(s: &Source, i: usize) -> bool {
+    let c = first_byte(&s,i);
+    let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+    letter && !is(&s,i,b"_") && !is_string(&s,i)
+}
+pub fn is_string(s: &Source, i: usize) -> bool { is(&s,i,b"b") && close(&s,i) && first_byte(&s,plus(i,1)) == 34 }
+pub fn is_digit(s: &Source, i: usize) -> bool { let c = first_byte(&s,i); c >= 48 && c <= 57 }
+
+pub fn opens(s: &Source, i: usize) -> bool { is(&s,i,b"(") || is(&s,i,b"[") || is(&s,i,b"{") }
+pub fn closes(s: &Source, i: usize) -> bool { is(&s,i,b")") || is(&s,i,b"]") || is(&s,i,b"}") }
+
+pub fn matching(s: &Source, i: usize) -> Option<usize> {
+    if !opens(&s,i) { return None; }
+    let n = s.marks.len()/2;
+    if i > n { return None; }
+    let mut depth = 0usize;
+    for k in i..n {
+        if opens(&s,k) {
+            if depth >= MOST { return None; }
+            depth += 1;
+        }
+        if closes(&s,k) {
+            if depth == 0 { return None; }
+            depth -= 1;
+            if depth == 0 { return Some(k+1); }
+        }
+    }
+    None
+}
+
+pub fn type_name(kind: u64) -> Option<Vec<u8>> {
+    if kind == WORD || kind == BYTE { return copy(b"Nat"); }
+    if kind == BYTES { return copy(b"Bytes"); }
+    if kind == WORDS { return copy(b"List Nat"); }
+    if kind == FLAG { return copy(b"Bool"); }
+    if kind == RECORD { return copy(b"Certificate"); }
+    if kind == DOCUMENT { return copy(b"Document"); }
+    if kind == SIGNED { return copy(b"Int"); }
+    None
+}
+
+pub fn read_type(s: &Source, i: usize) -> Option<Type> {
+    let mut p = i;
+    let mut writes = false;
+    if is(&s,p,b"&") {
+        p = plus(p,1);
+        if is(&s,p,b"mut") { writes = true; p = plus(p,1); }
+        if is(&s,p,b"[") && is(&s,plus(p,2),b"]") {
+            if writes { return None; }
+            if is(&s,plus(p,1),b"u8") { return Some(Type { kind: BYTES, writes: false, next: plus(p,3) }); }
+            if is(&s,plus(p,1),b"u64") { return Some(Type { kind: WORDS, writes: false, next: plus(p,3) }); }
+            return None;
+        }
+        if is(&s,p,b"Certificate") { return Some(Type { kind: RECORD, writes: writes, next: plus(p,1) }); }
+        if is(&s,p,b"Doc") { return Some(Type { kind: DOCUMENT, writes: writes, next: plus(p,1) }); }
+        if !writes { return None; }
+    }
+    if is(&s,p,b"Vec") && is(&s,plus(p,1),b"<") && is(&s,plus(p,3),b">") {
+        if is(&s,plus(p,2),b"u8") { return Some(Type { kind: BYTES, writes: writes, next: plus(p,4) }); }
+        if is(&s,plus(p,2),b"u64") { return Some(Type { kind: WORDS, writes: writes, next: plus(p,4) }); }
+        return None;
+    }
+    if is(&s,p,b"u64") || is(&s,p,b"usize") { return Some(Type { kind: WORD, writes: writes, next: plus(p,1) }); }
+    if writes { return None; }
+    if is(&s,p,b"Certificate") { return Some(Type { kind: RECORD, writes: false, next: plus(p,1) }); }
+    if is(&s,p,b"bool") { return Some(Type { kind: FLAG, writes: false, next: plus(p,1) }); }
+    if is(&s,p,b"i64") { return Some(Type { kind: SIGNED, writes: false, next: plus(p,1) }); }
+    None
+}
+
+pub fn no_names() -> Names { Names { names: vec_new(), homes: vec_new(), kinds: vec_new(), open: vec_new() } }
+
+pub fn add(n: &mut Names, name: &[u8], kind: u64) -> Option<()> {
+    if find(&n,&name) < n.names.len() { return None; }
+    declare(&mut n,b"",&name,kind)
+}
+pub fn declare(n: &mut Names, home: &[u8], name: &[u8], kind: u64) -> Option<()> {
+    push_text(&mut n.homes,&home)?;
+    push_text(&mut n.names,&name)?;
+    push_word(&mut n.kinds,kind)?;
+    push_word(&mut n.open,1)
+}
+pub fn kind_of(n: &Names, i: usize) -> u64 {
+    if i >= n.kinds.len() { return UNKNOWN; }
+    n.kinds[i]
+}
+pub fn is_open(n: &Names, i: usize) -> bool { i < n.open.len() && n.open[i] == 1 }
+pub fn name_of(n: &Names, i: usize) -> Option<Vec<u8>> {
+    if i >= n.names.len() { return None; }
+    copy(&n.names[i])
+}
+pub fn home_of(n: &Names, i: usize) -> Option<Vec<u8>> {
+    if i >= n.homes.len() { return None; }
+    copy(&n.homes[i])
+}
+pub fn find(n: &Names, name: &[u8]) -> usize {
+    for i in 0usize..n.names.len() {
+        if i >= n.names.len() { break; }
+        if is_open(&n,i) && equal(&n.names[i],&name) { return i; }
+    }
+    n.names.len()
+}
+
+fn imported(s: &Source, j: usize, home: &[u8], name: &[u8]) -> bool {
+    is(&s,plus(j,1),&home) && is(&s,plus(j,2),b"::") && is(&s,plus(j,3),&name) && is(&s,plus(j,4),b";")
+}
+pub fn declared(s: &Source, n: &Names, i: usize) -> Option<Found> {
+    let qualified = is(&s,plus(i,1),b"::");
+    let at = if qualified { plus(i,2) } else { i };
+    for k in 0usize..n.names.len() {
+        if k >= n.names.len() || k >= n.homes.len() { return None; }
+        if !is(&s,at,&n.names[k]) { continue; }
+        let mut right = if qualified { is(&s,i,&n.homes[k]) } else { equal(&n.homes[k],&s.module) };
+        if !right && !qualified {
+            for j in 0usize..size(&s) {
+                if is(&s,j,b"use") && imported(&s,j,&n.homes[k],&n.names[k]) { right = true; }
+            }
+        }
+        if right { return Some(Found { index: k, next: plus(at,1) }); }
+    }
+    None
+}
+
+fn zeros(list: &mut [u64], first: usize)
+    ensures list.len() == old(list).len()
+{
+    let mut i = first;
+    while i < list.len()
+        invariant list.len() == old(list).len()
+        decreases list.len() - i
+    {
+        list[i] = 0;
+        i += 1;
+    }
+}
+pub fn close_from(n: &mut Names, first: usize) { zeros(&mut n.open,first); }
+
+lemma word_pushed(xs: Seq<u64>, n: u64)
+    ensures xs.push(n).len() == xs.len()+1
+{}
+pub fn push_word(list: &mut Vec<u64>, n: u64) -> Option<()> {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    proof { word_pushed(list@,n); }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+lemma text_pushed(xs: Seq<Vec<u8>>, text: Vec<u8>)
+    ensures xs.push(text).len() == xs.len()+1
+{}
+pub fn push_text(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> {
+    let own = copy(&text)?;
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    proof { text_pushed(list@,own); }
+    vec_push(&mut list,own);
+    Some(())
+}
+pub fn number_at(list: &[u64], i: usize) -> Option<u64> {
+    if i >= list.len() { return None; }
+    Some(list[i])
+}
+
+pub fn put(out: &mut Vec<u8>, text: &[u8]) -> Option<()> {
+    let ok = append(&mut out,&text);
+    if !ok { return None; }
+    Some(())
+}

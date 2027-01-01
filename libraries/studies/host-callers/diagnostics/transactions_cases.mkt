@@ -1,0 +1,95 @@
+// Fee receipts and executed frames around the compact length and BLAKE2b
+// block boundaries. Each line holds the kind, a size, the marked digest and
+// the bytes.
+mod reference;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+
+fn taken(out: &mut Writer) -> Vec<u8> uses alloc {
+    let done = take(&mut out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn line(out: &mut Writer, kind: &[u8], size: usize, hashed: &[u8], data: &[u8]) uses alloc {
+    let mut digest = reference::blake2b_256(&hashed);
+    digest[31] = digest[31] | 1;
+    put(&mut out, &kind);
+    put(&mut out, b" ");
+    number(&mut out, size as u64);
+    put(&mut out, b" ");
+    hex_bytes(&mut out, &digest, false);
+    put(&mut out, b" ");
+    hex_bytes(&mut out, &data, false);
+    put(&mut out, b"\n");
+}
+
+// A fee digest covers a four-byte tag, the compact length and the payload.
+fn fee(out: &mut Writer, n: usize) uses alloc {
+    let mut part = writer();
+    reference::compact(&mut part, n as u64);
+    for i in 0usize..n {
+        let byte = [((131 * i + n + 7) % 256) as u8];
+        put(&mut part, &byte);
+    }
+    let field = taken(&mut part);
+    put(&mut part, b"\0\0\0\0");
+    put(&mut part, &field);
+    let tagged = taken(&mut part);
+    line(&mut out, b"fee", n + 40, &tagged, &field);
+}
+
+// Keep the version, root header and first three opaque fields. The executed
+// form has a new length and checksum, and ends with a compact None.
+fn certificate(out: &mut Writer, n: usize) uses alloc {
+    let mut part = writer();
+    put(&mut part, b"\x01NRT0\0\0");
+    for i in 0usize..16 {
+        let byte = [i as u8];
+        put(&mut part, &byte);
+    }
+    put(&mut part, b"\0");
+    let header = taken(&mut part);
+    for i in 0usize..n {
+        let byte = [((29 * i + n + 13) % 256) as u8];
+        put(&mut part, &byte);
+    }
+    let body = taken(&mut part);
+    put(&mut part, &header);
+    let filler = [0xa5u8; 16];
+    put(&mut part, &filler);
+    put(&mut part, b"\x02");
+    put(&mut part, &body);
+    let prefix = taken(&mut part);
+    put(&mut part, &body);
+    put(&mut part, b"\x01\0");
+    let regenerated = taken(&mut part);
+    put(&mut part, &header);
+    reference::little(&mut part, regenerated.len() as u64, 8);
+    reference::little(&mut part, reference::crc64(&regenerated), 8);
+    put(&mut part, b"\x02");
+    put(&mut part, &regenerated);
+    let executed = taken(&mut part);
+    line(&mut out, b"certificate", executed.len(), &executed, &prefix);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut out = writer();
+    let fees: [usize; 12] = [0, 1, 122, 123, 124, 127, 128, 129, 249, 250, 251, 512];
+    for i in 0usize..12 { fee(&mut out, fees[i]); }
+    let sizes: [usize; 12] = [0, 1, 84, 85, 86, 127, 128, 129, 212, 213, 214, 512];
+    for i in 0usize..12 { certificate(&mut out, sizes[i]); }
+    let done = finish(out);
+    match done {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => 1,
+    }
+}

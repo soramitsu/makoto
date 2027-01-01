@@ -1,0 +1,157 @@
+use cmd_host::{incomplete, request};
+use cmd_value::{
+    Value,
+    after,
+    contents,
+    count,
+    field,
+    put_key,
+    put_list,
+    put_map,
+    put_text,
+    unsigned,
+};
+use ml_buffer::Buffer;
+use ml_vec::{copied, push};
+
+const TRY: u8 = 10;
+
+/// The text of the entry `key` at node `k`.
+fn text(v: &Value, k: usize, key: &[u8]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let n = match field(&v, k, &key) {
+        Some(n) => n,
+        None => {
+            return Ok(None);
+        }
+    };
+    let at = match contents(&v, n) {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let done = copied::<u8>(&v.bytes[at.start..at.end]);
+    match done {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn number(v: &Value, k: usize, key: &[u8]) -> Option<u64> {
+    match field(&v, k, &key) {
+        Some(n) => unsigned(&v, n),
+        None => None,
+    }
+}
+
+/// What the map at node `k` says about a body.
+fn judged(v: &Value, k: usize) -> Result<Option<Judged>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let refused = text(&v, k, "error")?;
+    match refused {
+        Some(s) => {
+            return Ok(Some(Judged::Rejected(s)));
+        }
+        None => {}
+    }
+    let fatal = text(&v, k, "fatal")?;
+    match fatal {
+        Some(s) => {
+            return Ok(Some(Judged::Fatal(s)));
+        }
+        None => {}
+    }
+    let build = number(&v, k, "build");
+    let first = number(&v, k, "representative");
+    let sentence = text(&v, k, "description")?;
+    match sentence {
+        Some(s) => match build {
+            Some(n) => match first {
+                Some(r) => Ok(Some(Judged::Built(n, r, s))),
+                None => Ok(None),
+            },
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// The results in an answer. `None` when an entry is missing.
+fn results(v: &Value) -> Result<Option<Vec<Judged>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let mut out: Vec<Judged> = vec_new();
+    let list = match field(&v, 0, "results") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    if list == usize::MAX {
+        return Ok(None);
+    }
+    let mut at = list + 1;
+    for _ in 0..count(&v, list) {
+        let one = judged(&v, at)?;
+        match one {
+            Some(j) => {
+                let added = push(&mut out, j);
+                match added {
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(Error::Memory);
+                    }
+                }
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+        at = after(&v, at);
+    }
+    Ok(Some(out))
+}
+
+pub fn attempt(bodies: &[Vec<u8>], from: usize) -> Result<Vec<Judged>, Error> {
+    let left = if from < bodies.len() { bodies.len() - from } else { 0 };
+    let n = if left < GROUP { left } else { GROUP };
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "bodies");
+    put_list(&mut b, n);
+    for i in 0..n {
+        if from < bodies.len() && i < bodies.len() - from {
+            put_text(&mut b, &bodies[from + i]);
+        }
+    }
+    let v = request(TRY, b)?;
+    let found = results(&v);
+    match found {
+        Ok(list) => match list {
+            Some(v) => {
+                return Ok(v);
+            }
+            None => {}
+        },
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    }
+    let why = incomplete();
+    Err(why)
+}

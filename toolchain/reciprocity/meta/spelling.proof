@@ -1,0 +1,263 @@
+; A name is a tree of successful byte reads, newest byte outermost.
+; Its encoding uses one fixed binary tag. No properties of the tag are needed.
+(const BnTag BiK)
+(def BnNil MdName (BiB BiZ))
+(def BnPut (-> MdName BiI MdName) (fn n MdName c BiI (BiFork BnTag BiStay n (BiB c))))
+(def BnCheck MdName (BnSmallCheck BnTag))
+(def BnThm MdName (BnSmallThm BnTag))
+(def BnDef MdName (BnSmallDef BnTag))
+; Independent decimal spellings of the keyword bytes.
+(def BnTen (-> BiI BiI) (fn i BiI (BiS (BiS (BiS (BiS (BiS (BiS (BiS (BiS (BiS (BiS i))))))))))))
+(def Bn90 BiI (BnTen (BnTen (BnTen (BnTen (BnTen (BnTen (BnTen (BnTen (BnTen BiZ))))))))))
+(def Bn99 BiI (BiS (BiS (BiS (BiS (BiS (BiS (BiS (BiS (BiS Bn90))))))))))
+(def Bn100 BiI (BiS Bn99))
+(def Bn101 BiI (BiS Bn100))
+(def Bn102 BiI (BiS Bn101))
+(def Bn104 BiI (BiS (BiS Bn102)))
+(def Bn107 BiI (BiS (BiS (BiS Bn104))))
+(def Bn109 BiI (BiS (BiS Bn107)))
+(def Bn116 BiI (BiS (BiS (BiS (BiS (BiS (BiS (BiS Bn109))))))))
+(thm BnCheckExact
+  (BiSame BnCheck (BnPut (BnPut (BnPut (BnPut (BnPut BnNil Bn99) Bn104) Bn101) Bn99) Bn107))
+  (BiId BnCheck))
+(thm BnThmExact
+  (BiSame BnThm (BnPut (BnPut (BnPut BnNil Bn116) Bn104) Bn109)) (BiId BnThm))
+(thm BnDefExact
+  (BiSame BnDef (BnPut (BnPut (BnPut BnNil Bn100) Bn101) Bn102)) (BiId BnDef))
+(thm BnJointCheckExact (BiSame (BnJointCheck BnTag) BnCheck) (BiId BnCheck))
+(thm BnJointThmExact (BiSame (BnJointThm BnTag) BnThm) (BiId BnThm))
+(thm BnJointDefExact (BiSame (BnJointDef BnTag) BnDef) (BiId BnDef))
+
+; Consume precisely the half-open interval [i,j).
+(def BnSlice (-> ByteStream BiI BiI MdName Prop)
+  (fn s ByteStream i BiI j BiI n MdName
+    (Pi R (-> BiI MdName Prop)
+      (-> (R i BnNil)
+          (Pi k BiI x MdName (-> (R k x) (R (BiS k) (BnPut x (s k)))))
+          (R j n)))))
+(thm BnStart (Pi s ByteStream i BiI (BnSlice s i i BnNil))
+  (fn s ByteStream i BiI R (-> BiI MdName Prop) nil (R i BnNil)
+      add (Pi k BiI x MdName (-> (R k x) (R (BiS k) (BnPut x (s k))))) nil))
+(thm BnPush
+  (Pi s ByteStream i BiI j BiI n MdName
+    (-> (BnSlice s i j n) (BnSlice s i (BiS j) (BnPut n (s j)))))
+  (fn s ByteStream i BiI j BiI n MdName h (BnSlice s i j n)
+      R (-> BiI MdName Prop) nil (R i BnNil)
+      add (Pi k BiI x MdName (-> (R k x) (R (BiS k) (BnPut x (s k)))))
+    (add j n (h R nil add))))
+(thm BnRange
+  (Pi s ByteStream i BiI j BiI n MdName (-> (BnSlice s i j n) (BiLe i j)))
+  (fn s ByteStream i BiI j BiI n MdName h (BnSlice s i j n)
+    (h (fn k BiI x MdName (BiLe i k)) (BiSelf i)
+      (fn k BiI x MdName (BiNext i k)))))
+; Strong induction remembers the shorter slice as well as the invariant.
+(thm BnInd
+  (Pi s ByteStream i BiI j BiI n MdName R (-> BiI MdName Prop)
+    (-> (BnSlice s i j n) (R i BnNil)
+        (Pi k BiI x MdName (-> (BnSlice s i k x) (R k x) (R (BiS k) (BnPut x (s k)))))
+        (R j n)))
+  (fn s ByteStream i BiI j BiI n MdName R (-> BiI MdName Prop) h (BnSlice s i j n)
+      nil (R i BnNil)
+      add (Pi k BiI x MdName (-> (BnSlice s i k x) (R k x) (R (BiS k) (BnPut x (s k)))))
+    (right (BnSlice s i j n) (R j n)
+      (h (fn k BiI x MdName (And (BnSlice s i k x) (R k x)))
+        (pair (BnSlice s i i BnNil) (R i BnNil) (BnStart s i) nil)
+        (fn k BiI x MdName ih (And (BnSlice s i k x) (R k x))
+          (let a (BnSlice s i (BiS k) (BnPut x (s k)))
+          (let b (R (BiS k) (BnPut x (s k)))
+            (ih (And a b) (fn pre (BnSlice s i k x) p (R k x)
+              (pair a b (BnPush s i k x pre) (add k x pre p)))))))))))
+; Eliminate the final read by pattern matching on the endpoints.
+(thm BnLast
+  (Pi s ByteStream i BiI j BiI n MdName R (-> BiI MdName Prop)
+    (-> (BnSlice s i j n) (R i BnNil)
+        (Pi k BiI x MdName (-> (BnSlice s i k x) (R (BiS k) (BnPut x (s k)))))
+        (R j n)))
+  (fn s ByteStream i BiI j BiI n MdName R (-> BiI MdName Prop) h (BnSlice s i j n)
+      nil (R i BnNil)
+      add (Pi k BiI x MdName (-> (BnSlice s i k x) (R (BiS k) (BnPut x (s k)))))
+    (BnInd s i j n R h nil
+      (fn k BiI x MdName pre (BnSlice s i k x) p (R k x) (add k x pre)))))
+(thm BnNonempty
+  (-> BiInj BiSep (Pi s ByteStream i BiI j BiI n MdName
+    (-> (BiNat i) (BnSlice s i j n) (BiNe (BiS j) i))))
+  (fn inj BiInj sep BiSep s ByteStream i BiI j BiI n MdName
+      ni (BiNat i) h (BnSlice s i j n) eq (BiEq (BiS j) i)
+    (BiStrict inj sep i ni (eq (BiLt i) (BiUp i j (BnRange s i j n h))))))
+(thm BnUnique
+  (-> BiInj BiSep (Pi s ByteStream i BiI j BiI n MdName m MdName
+    (-> (BiNat i) (BnSlice s i j n) (BnSlice s i j m) (BiSame n m))))
+  (fn inj BiInj sep BiSep s ByteStream i BiI j BiI n MdName m MdName ni (BiNat i)
+      h (BnSlice s i j n)
+    (let R (fn k BiI x MdName (Pi y MdName (-> (BnSlice s i k y) (BiSame x y))))
+      (BnInd s i j n R h
+        (fn y MdName z (BnSlice s i i y)
+          (BnLast s i i y (fn p BiI q MdName (-> (BiEq p i) (BiSame BnNil q))) z
+            (fn e (BiEq i i) (BiId BnNil))
+            (fn p BiI q MdName pre (BnSlice s i p q) e (BiEq (BiS p) i)
+              (BnNonempty inj sep s i p q ni pre e (BiSame BnNil (BnPut q (s p)))))
+            (BiRefl i)))
+        (fn k BiI x MdName prev (BnSlice s i k x) ih (R k x) y MdName z (BnSlice s i (BiS k) y)
+          (let u (BnPut x (s k))
+            (BnLast s i (BiS k) y (fn p BiI q MdName (-> (BiEq (BiS k) p) (BiSame u q))) z
+              (fn e (BiEq (BiS k) i) (BnNonempty inj sep s i k x ni prev e (BiSame u BnNil)))
+              (fn p BiI q MdName pre (BnSlice s i p q) e (BiEq (BiS k) (BiS p))
+                ((inj k p e) (fn t BiI (-> (BnSlice s i t q) (BiSame u (BnPut q (s t)))))
+                  (fn g (BnSlice s i k q)
+                    (BiCong (fn v MdName (BnPut v (s k))) x q (ih q g))) pre))
+              (BiRefl (BiS k)))))
+        m))))
+
+; Each synchronized comparison constructs a *single* spelling consumed
+; by both cursors. This direction needs no tree or index assumptions.
+(def BnCommon (-> ByteStream BiI BiI ByteStream BiI BiI Prop)
+  (fn x ByteStream i BiI j BiI y ByteStream k BiI l BiI
+    (Pi G Prop (-> (Pi n MdName (-> (BnSlice x i j n) (BnSlice y k l n) G)) G))))
+(thm BnSmallCommon
+  (Pi x ByteStream i BiI j BiI y ByteStream k BiI l BiI
+    (-> (BnSmallSame x i j y k l) (BnCommon x i j y k l)))
+  (fn x ByteStream i BiI j BiI y ByteStream k BiI l BiI h (BnSmallSame x i j y k l)
+    (h (fn a BiI b BiI (BnCommon x i a y k b))
+      (fn G Prop use (Pi n MdName (-> (BnSlice x i i n) (BnSlice y k k n) G))
+        (use BnNil (BnStart x i) (BnStart y k)))
+      (fn a BiI b BiI ih (BnCommon x i a y k b) eq (BiEq (x a) (y b))
+          G Prop use (Pi n MdName (-> (BnSlice x i (BiS a) n) (BnSlice y k (BiS b) n) G))
+        (ih G (fn n MdName u (BnSlice x i a n) v (BnSlice y k b n)
+          (use (BnPut n (y b))
+            (eq (fn c BiI (BnSlice x i (BiS a) (BnPut n c))) (BnPush x i a n u))
+            (BnPush y k b n v))))))))
+(thm BnJointCommon
+  (Pi x ByteStream i BiI j BiI y ByteStream k BiI l BiI
+    (-> (BnJointSame x i j y k l) (BnCommon x i j y k l)))
+  BnSmallCommon)
+(thm BnSmallSameSound
+  (-> BiInj BiSep (Pi x ByteStream i BiI j BiI y ByteStream k BiI l BiI n MdName m MdName
+    (-> (BiNat i) (BiNat k) (BnSmallSame x i j y k l)
+        (BnSlice x i j n) (BnSlice y k l m) (BiSame n m))))
+  (fn inj BiInj sep BiSep x ByteStream i BiI j BiI y ByteStream k BiI l BiI n MdName m MdName
+      ni (BiNat i) nk (BiNat k) h (BnSmallSame x i j y k l) u (BnSlice x i j n) v (BnSlice y k l m)
+    (BnSmallCommon x i j y k l h (BiSame n m)
+      (fn w MdName a (BnSlice x i j w) b (BnSlice y k l w)
+        (BiChain n w m (BnUnique inj sep x i j n w ni u a) (BnUnique inj sep y k l w m nk b v))))))
+(thm BnJointSameSound
+  (-> BiInj BiSep (Pi x ByteStream i BiI j BiI y ByteStream k BiI l BiI n MdName m MdName
+    (-> (BiNat i) (BiNat k) (BnJointSame x i j y k l)
+        (BnSlice x i j n) (BnSlice y k l m) (BiSame n m))))
+  BnSmallSameSound)
+
+; No collisions. Specialize arena key inversion to the two constructors
+; used by the scanner. The empty spelling can never consume a byte.
+(type BnLeafP (-> BiI Prop))
+(type BnNodeP (-> MdName MdName Prop))
+(def BnA (-> BiA Prop) (fn a BiA False))
+(def BnV (-> BiI Prop) (fn i BiI False))
+(def BnF (-> BnNodeP BiK (-> BiI BiI) MdName MdName Prop)
+  (fn f BnNodeP k BiK s (-> BiI BiI) f))
+(def BnCase (-> BnLeafP BnNodeP MdName Prop)
+  (fn B BnLeafP F BnNodeP (BiCase BnA BnV B (BnF F))))
+(def BnOnLeaf (-> BnLeafP BnNodeP Prop)
+  (fn B BnLeafP F BnNodeP (Pi i BiI (-> (BnCase B F (BiB i)) (B i)))))
+(def BnOnNode (-> BnLeafP BnNodeP Prop)
+  (fn B BnLeafP F BnNodeP (Pi k BiK s (-> BiI BiI) x BiT y BiT
+    (-> (BnCase B F (BiFork k s x y)) (F x y)))))
+(thm BnPeel
+  (-> BiKeys (Pi B BnLeafP F BnNodeP G Prop
+    (-> (-> (BnOnLeaf B F) (BnOnNode B F) G) G)))
+  (fn keys BiKeys B BnLeafP F BnNodeP G Prop use (-> (BnOnLeaf B F) (BnOnNode B F) G)
+    (keys BnA BnV B (BnF F) G
+      (fn a (Pi v BiA (-> (BnCase B F (BiAtom v)) False))
+          b (Pi i BiI (-> (BnCase B F (BiV i)) False)) use))))
+(thm BnLeaf
+  (Pi B BnLeafP F BnNodeP i BiI (-> (B i) (BnCase B F (BiB i))))
+  (fn B BnLeafP F BnNodeP i BiI h (B i) P (-> BiT Prop)
+      a (Pi v BiA (-> False (P (BiAtom v)))) b (Pi j BiI (-> False (P (BiV j))))
+      leaf (Pi j BiI (-> (B j) (P (BiB j))))
+      node (Pi k BiK s (-> BiI BiI) x BiT y BiT (-> (F x y) (P (BiFork k s x y))))
+    (leaf i h)))
+(thm BnNode
+  (Pi B BnLeafP F BnNodeP n MdName c BiI (-> (F n (BiB c)) (BnCase B F (BnPut n c))))
+  (fn B BnLeafP F BnNodeP n MdName c BiI h (F n (BiB c)) P (-> BiT Prop)
+      a (Pi v BiA (-> False (P (BiAtom v)))) b (Pi j BiI (-> False (P (BiV j))))
+      leaf (Pi j BiI (-> (B j) (P (BiB j))))
+      node (Pi k BiK s (-> BiI BiI) x BiT y BiT (-> (F x y) (P (BiFork k s x y))))
+    (node BnTag BiStay n (BiB c) h)))
+(thm BnNotNil
+  (-> BiKeys (Pi n MdName c BiI (Not (BiSame BnNil (BnPut n c)))))
+  (fn keys BiKeys n MdName c BiI eq (BiSame BnNil (BnPut n c))
+    (let B (BiEq BiZ)
+    (let F (fn x MdName y MdName False)
+      (BnPeel keys B F False
+        (fn leaf (BnOnLeaf B F) node (BnOnNode B F)
+          (node BnTag BiStay n (BiB c) (eq (BnCase B F) (BnLeaf B F BiZ (BiRefl BiZ))))))))))
+(thm BnByte
+  (-> BiKeys (Pi a BiI b BiI (-> (BiSame (BiB a) (BiB b)) (BiEq a b))))
+  (fn keys BiKeys a BiI b BiI eq (BiSame (BiB a) (BiB b))
+    (let B (BiEq a)
+    (let F (fn x MdName y MdName False)
+      (BnPeel keys B F (BiEq a b)
+        (fn leaf (BnOnLeaf B F) node (BnOnNode B F)
+          (leaf b (eq (BnCase B F) (BnLeaf B F a (BiRefl a))))))))))
+(thm BnUncons
+  (-> BiKeys (Pi n MdName c BiI m MdName d BiI
+    (-> (BiSame (BnPut n c) (BnPut m d)) (And (BiSame n m) (BiEq c d)))))
+  (fn keys BiKeys n MdName c BiI m MdName d BiI eq (BiSame (BnPut n c) (BnPut m d))
+    (let B BnV
+    (let F (fn x MdName y MdName (And (BiSame n x) (BiSame (BiB c) y)))
+      (BnPeel keys B F (And (BiSame n m) (BiEq c d))
+        (fn leaf (BnOnLeaf B F) node (BnOnNode B F)
+          (let start (pair (BiSame n n) (BiSame (BiB c) (BiB c)) (BiId n) (BiId (BiB c)))
+            (node BnTag BiStay m (BiB d) (eq (BnCase B F) (BnNode B F n c start))
+              (And (BiSame n m) (BiEq c d))
+              (fn u (BiSame n m) v (BiSame (BiB c) (BiB d))
+                (pair (BiSame n m) (BiEq c d) u (BnByte keys c d v)))))))))))
+
+; Conversely equal encoded spellings force synchronized successful
+; comparisons, including the length check. Both empty and nonempty
+; cases follow from the slice derivations, without index assumptions.
+(thm BnSmallSameComplete
+  (-> BiKeys (Pi x ByteStream i BiI j BiI y ByteStream k BiI l BiI n MdName m MdName
+    (-> (BnSlice x i j n) (BnSlice y k l m) (BiSame n m) (BnSmallSame x i j y k l))))
+  (fn keys BiKeys x ByteStream i BiI j BiI y ByteStream k BiI l BiI n MdName m MdName
+      u (BnSlice x i j n) v (BnSlice y k l m) eq (BiSame n m)
+      R (-> BiI BiI Prop) base (R i k)
+      step (Pi a BiI b BiI (-> (R a b) (BiEq (x a) (y b)) (R (BiS a) (BiS b))))
+    (let Q (fn a BiI p MdName b BiI q MdName (-> (BiSame p q) (R a b)))
+    (let P (fn a BiI p MdName (Pi b BiI q MdName (-> (BnSlice y k b q) (Q a p b q))))
+      (u P
+        (fn b BiI q MdName r (BnSlice y k b q)
+          (BnLast y k b q (Q i BnNil) r (fn id (BiSame BnNil BnNil) base)
+            (fn d BiI w MdName lefts (BnSlice y k d w) e (BiSame BnNil (BnPut w (y d)))
+              (BnNotNil keys w (y d) e (R i (BiS d))))))
+        (fn a BiI p MdName ih (P a p) b BiI q MdName r (BnSlice y k b q)
+          (let z (BnPut p (x a))
+            (BnLast y k b q (Q (BiS a) z) r
+              (fn e (BiSame z BnNil) (BnNotNil keys p (x a) (BiRev z BnNil e) (R (BiS a) k)))
+              (fn d BiI w MdName lefts (BnSlice y k d w) e (BiSame z (BnPut w (y d)))
+                (BnUncons keys p (x a) w (y d) e (R (BiS a) (BiS d))
+                  (fn fp (BiSame p w) fc (BiEq (x a) (y d))
+                    (step a d (ih d w lefts fp) fc)))))))
+        l m v eq)))))
+(thm BnJointSameComplete
+  (-> BiKeys (Pi x ByteStream i BiI j BiI y ByteStream k BiI l BiI n MdName m MdName
+    (-> (BnSlice x i j n) (BnSlice y k l m) (BiSame n m) (BnJointSame x i j y k l))))
+  BnSmallSameComplete)
+
+; Every ordered interval has a spelling. A spelling at a fixed start
+; position also determines the end position, even across two streams.
+(thm BnTotal
+  (Pi s ByteStream i BiI j BiI (-> (BiLe i j)
+    (Pi G Prop (-> (Pi n MdName (-> (BnSlice s i j n) G)) G))))
+  (fn s ByteStream i BiI j BiI le (BiLe i j)
+    (let R (fn a BiI (Pi G Prop (-> (Pi n MdName (-> (BnSlice s i a n) G)) G)))
+      (le R
+        (fn G Prop use (Pi n MdName (-> (BnSlice s i i n) G)) (use BnNil (BnStart s i)))
+        (fn a BiI ih (R a) G Prop use (Pi n MdName (-> (BnSlice s i (BiS a) n) G))
+          (ih G (fn n MdName pre (BnSlice s i a n)
+            (use (BnPut n (s a)) (BnPush s i a n pre)))))))))
+(thm BnEndUnique
+  (-> BiKeys (Pi x ByteStream y ByteStream i BiI j BiI l BiI n MdName
+    (-> (BnSlice x i j n) (BnSlice y i l n) (BiEq j l))))
+  (fn keys BiKeys x ByteStream y ByteStream i BiI j BiI l BiI n MdName
+      u (BnSlice x i j n) v (BnSlice y i l n)
+    (BnSmallSameComplete keys x i j y i l n n u v (BiId n) BiEq (BiRefl i)
+      (fn a BiI b BiI e (BiEq a b) c (BiEq (x a) (y b)) (BiSuccEq a b e)))))

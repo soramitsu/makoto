@@ -1,0 +1,496 @@
+use learn_case_draw::{below, biases, forest, graph, matrix};
+use learn_case_part::mine;
+use learn_case_show::{bytes, failure, ints, number, rows, title};
+use learn_failure::{cloned, put};
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_hidden_graph::Layer;
+use learn_length::{GraphModel, TreeModel};
+use learn_length_fit::{fit_graph, fit_tree};
+use learn_length_gate::Gate;
+
+fn gate(state: &mut u64, features: usize) -> Gate {
+    let f = below(&mut state, if features == 0 { 1 } else { features as% u64 });
+    let t = below(&mut state, 30);
+    let b = below(&mut state, 5);
+    let a = below(&mut state, 5);
+    Gate { feature: f as% usize, threshold: (t as% i64) -% 4, below: b as% u8, above: a as% u8 }
+}
+
+fn graph_network(
+    state: &mut u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<learn_hidden_graph::MultiNetwork, Failure>
+    uses alloc
+{
+    let node_weights = matrix(&mut state, width, node_width)?;
+    let edge_weights = matrix(&mut state, width, edge_width)?;
+    let depth = below(&mut state, 3);
+    let mut layers: Vec<Layer> = vec_new();
+    for k in 0..depth + 1 {
+        let own = matrix(&mut state, width, width)?;
+        let incoming = matrix(&mut state, width, width)?;
+        let b = biases(&mut state, width)?;
+        put(&mut layers, Layer { own: own, incoming: incoming, bias: b })?;
+    }
+    let readout = matrix(&mut state, outputs, width)?;
+    let b = biases(&mut state, outputs)?;
+    Ok(
+        learn_hidden_graph::MultiNetwork {
+            node_weights: node_weights,
+            edge_weights: edge_weights,
+            layers: layers,
+            readout: readout,
+            bias: b,
+        },
+    )
+}
+
+fn graph_model(
+    state: &mut u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<GraphModel, Failure>
+    uses alloc
+{
+    let g = gate(&mut state, node_width);
+    let net = graph_network(&mut state, node_width, edge_width, width, outputs)?;
+    Ok(GraphModel { gate: g, network: net })
+}
+
+fn tree_model(state: &mut u64, fields: usize, links: usize, width: usize, outputs: usize) -> Result<
+    TreeModel,
+    Failure,
+>
+    uses alloc
+{
+    let g = gate(&mut state, fields);
+    let payload = matrix(&mut state, width, fields)?;
+    let mut children: Vec<Vec<Vec<i32>>> = vec_new();
+    for k in 0..links {
+        let one = matrix(&mut state, width, width)?;
+        put(&mut children, one)?;
+    }
+    let b = biases(&mut state, width)?;
+    let readout = matrix(&mut state, outputs, width)?;
+    let last = biases(&mut state, outputs)?;
+    Ok(
+        TreeModel {
+            gate: g,
+            network: learn_hidden_fold::MultiNetwork {
+                payload: payload,
+                children: children,
+                bias: b,
+                readout: readout,
+                output_bias: last,
+            },
+        },
+    )
+}
+
+fn spoil_gate(g: &mut Gate, kind: u64) {
+    match kind {
+        0 => {
+            g.feature = 3;
+        }
+        1 => {
+            g.below = 5;
+        }
+        2 => {
+            g.above = 5;
+        }
+        3 => {
+            g.below = 0;
+            g.above = 0;
+        }
+        _ => {}
+    }
+}
+
+fn show_rows(ys: &Option<Vec<Vec<u8>>>)
+    uses io
+{
+    match ys {
+        Some(y) => rows(&y),
+        None => print_str(" none"),
+    }
+}
+
+fn show_flat(ys: &Option<Vec<u8>>)
+    uses io
+{
+    match ys {
+        Some(y) => bytes(&y),
+        None => print_str(" none"),
+    }
+}
+
+fn show_gate(g: Gate)
+    uses io
+{
+    print_str(" gate");
+    number(g.feature as% i64);
+    number(g.threshold);
+    number(g.below as i64);
+    number(g.above as i64);
+}
+
+fn graph_prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let w = below(&mut state, 4);
+    let width: usize = (w as% usize) +% 1;
+    let o = below(&mut state, 9);
+    let g = graph(&mut state, 10, node_width, edge_width, true)?;
+    let mut model = graph_model(&mut state, node_width, edge_width, width, o as% usize)?;
+    let kind = below(&mut state, 24);
+    spoil_gate(&mut model.gate, kind);
+    if !on {
+        return Ok(());
+    }
+    title("graph", i);
+    let nested = model.predict(&g)?;
+    show_rows(&nested);
+    let flat = model.predict_flat(&g)?;
+    show_flat(&flat);
+    println();
+    Ok(())
+}
+
+fn tree_prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 2);
+    let links: usize = (l as% usize) +% 1;
+    let w = below(&mut state, 4);
+    let width: usize = (w as% usize) +% 1;
+    let o = below(&mut state, 9);
+    let nodes = forest(&mut state, 1, 9, fields, links, true)?;
+    let mut model = tree_model(&mut state, fields, links, width, o as% usize)?;
+    let kind = below(&mut state, 24);
+    spoil_gate(&mut model.gate, kind);
+    if !on {
+        return Ok(());
+    }
+    title("tree", i);
+    let nested = model.predict(&nodes.nodes)?;
+    show_rows(&nested);
+    let flat = model.predict_flat(&nodes.nodes)?;
+    show_flat(&flat);
+    println();
+    Ok(())
+}
+
+/// Replace the values of rows, or for kind 3 the rows. Kinds 0 and 1 keep them.
+fn distort(state: &mut u64, ys: &mut Vec<Vec<u8>>, outputs: usize, kind: u64) -> Result<(), Failure>
+    uses alloc
+{
+    if kind < 2 {
+        return Ok(());
+    }
+    let mut n: usize = ys.len();
+    if kind == 3 {
+        let drawn = below(&mut state, 5);
+        n = drawn as% usize;
+    }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for v in 0..n {
+        let mut one: Vec<u8> = vec_new();
+        for o in 0..outputs {
+            let y = below(&mut state, 256);
+            put(&mut one, y as% u8)?;
+        }
+        put(&mut out, one)?;
+    }
+    let gone = mem_replace(&mut ys, out);
+    Ok(())
+}
+
+struct GraphTask {
+    graphs: Vec<Graph>,
+    labels: Vec<Vec<Vec<u8>>>,
+}
+
+fn graph_task(
+    state: &mut u64,
+    count: u64,
+    most: u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<GraphTask, Failure>
+    uses alloc
+{
+    let teacher = graph_model(&mut state, node_width, edge_width, width, outputs)?;
+    let kind = below(&mut state, 5);
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..count {
+        let g = graph(&mut state, most, node_width, edge_width, false)?;
+        let mut ys: Vec<Vec<u8>> = vec_new();
+        match teacher.predict(&g)? {
+            Some(v) => {
+                ys = v;
+            }
+            None => {}
+        }
+        distort(&mut state, &mut ys, outputs, kind)?;
+        put(&mut graphs, g)?;
+        put(&mut labels, ys)?;
+    }
+    Ok(GraphTask { graphs: graphs, labels: labels })
+}
+
+fn show_graph_models(models: &[GraphModel])
+    uses io
+{
+    for i in 0..models.len() {
+        show_gate(models[i].gate);
+        learn_case_show::matrix(&models[i].network.node_weights);
+        learn_case_show::matrix(&models[i].network.edge_weights);
+        for k in 0..models[i].network.layers.len() {
+            print_str(" layer");
+            learn_case_show::matrix(&models[i].network.layers[k].own);
+            learn_case_show::matrix(&models[i].network.layers[k].incoming);
+            ints(&models[i].network.layers[k].bias);
+        }
+        learn_case_show::matrix(&models[i].network.readout);
+        ints(&models[i].network.bias);
+    }
+}
+
+fn graph_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 2);
+    let edge_width: usize = e as% usize;
+    let w = below(&mut state, 3);
+    let mut width: usize = (w as% usize) +% 1;
+    let h = below(&mut state, 2);
+    let mut hops: usize = (h as% usize) +% 1;
+    let o = below(&mut state, 3);
+    let mut outputs: usize = (o as% usize) +% 1;
+    let count = below(&mut state, 8);
+    let mut t = graph_task(&mut state, count + 1, 5, node_width, edge_width, width, outputs)?;
+    let kind = below(&mut state, 20);
+    match kind {
+        0 => {
+            put(&mut t.labels, vec_new())?;
+        }
+        1 => {
+            outputs = outputs +% 1;
+        }
+        2 => {
+            hops = 9;
+        }
+        3 => {
+            width = 5;
+        }
+        4 => {
+            if t.graphs.len() > 0 {
+                t.graphs[0].root = 6;
+            }
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fitgraph", i);
+    match fit_graph(&t.graphs, &t.labels, node_width, edge_width, hops, width, outputs) {
+        Ok(models) => show_graph_models(&models),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+struct TreeTask {
+    nodes: Vec<Node>,
+    roots: Vec<usize>,
+    labels: Vec<Vec<Vec<u8>>>,
+}
+
+/// Copies of the rows of nodes `from..=to` as the gate of the teacher wants them.
+fn tree_rows(
+    teacher: &TreeModel,
+    nodes: &[Node],
+    all: &[Vec<u8>],
+    from: usize,
+    to: usize,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let f: usize = teacher.gate.feature;
+    for v in 0..nodes.len() {
+        if from <= v && v <= to && v < all.len() && v < nodes.len() {
+            if f < nodes[v].payload.len() {
+                for copy in 0..teacher.gate.count(nodes[v].payload[f]) {
+                    if v < all.len() {
+                        put(&mut out, cloned(&all[v])?)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn tree_task(
+    state: &mut u64,
+    trees: usize,
+    most: u64,
+    fields: usize,
+    links: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<TreeTask, Failure>
+    uses alloc
+{
+    let teacher = tree_model(&mut state, fields, links, width, outputs)?;
+    let kind = below(&mut state, 5);
+    let mut drawn = forest(&mut state, trees, most, fields, links, false)?;
+    let mut all: Vec<Vec<u8>> = vec_new();
+    match teacher.network.predict(&drawn.nodes)? {
+        Some(v) => {
+            all = v;
+        }
+        None => {}
+    }
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    let mut from: usize = 0;
+    for t in 0..drawn.roots.len() {
+        let to: usize = if t < drawn.roots.len() { drawn.roots[t] } else { 0 };
+        let mut ys = tree_rows(&teacher, &drawn.nodes, &all, from, to)?;
+        distort(&mut state, &mut ys, outputs, kind)?;
+        put(&mut labels, ys)?;
+        from = to +% 1;
+    }
+    let no_nodes: Vec<Node> = vec_new();
+    let nodes = mem_replace(&mut drawn.nodes, no_nodes);
+    let no_roots: Vec<usize> = vec_new();
+    let roots = mem_replace(&mut drawn.roots, no_roots);
+    Ok(TreeTask { nodes: nodes, roots: roots, labels: labels })
+}
+
+fn show_tree_model(m: &TreeModel)
+    uses io
+{
+    show_gate(m.gate);
+    learn_case_show::matrix(&m.network.payload);
+    for k in 0..m.network.children.len() {
+        learn_case_show::matrix(&m.network.children[k]);
+    }
+    ints(&m.network.bias);
+    learn_case_show::matrix(&m.network.readout);
+    ints(&m.network.output_bias);
+}
+
+fn tree_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = below(&mut state, 3);
+    let fields: usize = (f as% usize) +% 1;
+    let l = below(&mut state, 2);
+    let links: usize = (l as% usize) +% 1;
+    let w = below(&mut state, 3);
+    let mut width: usize = (w as% usize) +% 1;
+    let o = below(&mut state, 3);
+    let mut outputs: usize = (o as% usize) +% 1;
+    let trees = below(&mut state, 5);
+    let mut t = tree_task(&mut state, (trees as% usize) +% 1, 5, fields, links, width, outputs)?;
+    let kind = below(&mut state, 20);
+    match kind {
+        0 => {
+            put(&mut t.labels, vec_new())?;
+        }
+        1 => {
+            outputs = outputs +% 1;
+        }
+        2 => {
+            width = 0;
+        }
+        3 => {
+            width = 5;
+        }
+        4 => {
+            put(&mut t.roots, 0usize)?;
+            put(&mut t.labels, vec_new())?;
+        }
+        5 => {
+            if t.roots.len() > 0 {
+                t.roots[0] = t.roots[0] +% 1;
+            }
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fittree", i);
+    match fit_tree(&t.nodes, &t.roots, &t.labels, width, outputs) {
+        Ok(model) => show_tree_model(&model),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    for i in 0..40u64 {
+        let t = graph_task(&mut state, 24, 16, 3, 2, 2, 2)?;
+        match fit_graph(&t.graphs, &t.labels, 3, 2, 2, 2, 2) {
+            Ok(models) => show_graph_models(&models),
+            Err(e) => failure(&e),
+        }
+        println();
+        let s = tree_task(&mut state, 24, 16, 3, 2, 2, 2)?;
+        match fit_tree(&s.nodes, &s.roots, &s.labels, 2, 2) {
+            Ok(model) => show_tree_model(&model),
+            Err(e) => failure(&e),
+        }
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20260917;
+    for i in 0..500u64 {
+        graph_prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..500u64 {
+        tree_prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..160u64 {
+        graph_fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..160u64 {
+        tree_fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

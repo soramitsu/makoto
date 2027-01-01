@@ -1,0 +1,518 @@
+// The Lean text that states and proves that two functions are equal on all
+// inputs. Rust's `module` in equivalence/lean.rs.
+//
+// THE TEXT IS A QUESTION, not an answer. Only Lean's kernel decides it, on
+// the whole text with its report of axioms. This module never says that two
+// functions are equal, and its None only means that there is no text.
+//
+// The caller has discharged the program's own obligations. It has compared
+// the signatures, and has shown for each function alone that no path of it
+// faults (Rust's `generate`). The terms rely on that: see `el_values`.
+use cm_work::Work;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use core_types::put;
+use core_types::put_number;
+use core_types::append_byte;
+use el_alignment::Hint;
+use el_emit::Body;
+use el_emit::Cut;
+use el_layout::CAPTURES;
+use el_layout::CARRIED;
+use el_layout::INDEX;
+use el_tree::insert;
+use el_tree::put_tree;
+use el_values::index;
+
+// What Rust says when there is no text in the history form. It gives one
+// message for all reasons, and so do we.
+pub const REFUSED: [u8; 81] = b"unsupported loop alignment, incompatible layouts, or exhausted translation budget";
+
+// `loops` is the number of steps of the plan, and `alignment` describes the
+// plan as JSON.
+pub struct Module { pub text: Vec<u8>, pub loops: usize, pub alignment: Vec<u8> }
+
+// The lemmas and invariants that are proved so far, each with ", " before
+// it. `norms` has the lemmas that replace a whole loop.
+struct Rules { traced: bool, lemmas: Vec<u8>, norms: Vec<u8>, inv: Vec<u8> }
+
+fn clock(traced: bool, out: &mut Vec<u8>) uses alloc { if traced { put(&mut out,b"History"); } else { put(&mut out,b"Nat"); } }
+
+fn append_name(out: &mut Vec<u8>, word: &[u8], key: &[u8]) uses alloc {
+    put(&mut out,b", ");
+    put(&mut out,&word);
+    put(&mut out,&key);
+}
+
+fn key(side: u8, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,side);
+    index(i,&mut out);
+    out
+}
+
+// The tactics that prove a goal with the definitions `defs`.
+fn solve(r: &Rules, defs: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut discharge: Vec<u8> = vec_new();
+    put(&mut discharge,b"(disch := first | assumption | (simp_all [BitVec.le_def, BitVec.lt_def");
+    put(&mut discharge,&r.inv);
+    put(&mut discharge,b"] <;> omega) | fail) [");
+    put(&mut out,b"  simp ");
+    put(&mut out,&discharge);
+    put(&mut out,&defs);
+    put(&mut out,&r.lemmas);
+    if r.traced { put(&mut out,b", peel, stride, resume"); }
+    put(&mut out,b", BitVec.add_comm, -Prod.exists]\n");
+    if r.traced {
+        put(&mut out,b"  all_goals repeat' (split at * <;> (try simp_all [BitVec.add_comm, -Prod.exists]) <;> subst_vars)\n");
+        put(&mut out,b"  all_goals try simp_all [BitVec.add_comm, -Prod.exists]\n");
+    } else {
+        put(&mut out,b"  all_goals repeat' (split <;> try simp_all [BitVec.add_comm, -Prod.exists])\n");
+    }
+    put(&mut out,b"  all_goals try simp_all [-Prod.exists, BitVec.le_def, BitVec.lt_def, BitVec.toNat_not, BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_eq]\n");
+    // A step can establish the invariant of the loop after it only when its
+    // guard has been split into both cases.
+    if r.traced && r.norms.len() > 2 {
+        put(&mut out,b"  all_goals try simp ");
+        put(&mut out,&discharge);
+        put(&mut out,&r.norms[2..r.norms.len()]);
+        put(&mut out,b", -Prod.exists]\n");
+    }
+    put(&mut out,b"  all_goals omega\n");
+}
+
+fn product_end(count: usize, out: &mut Vec<u8>) uses alloc { if count == 0 { put(&mut out,b"Unit"); } else { el_values::end(count,&mut out); } }
+
+// The types of all inputs, and of everything that a function gives back: the
+// clock if `timed` is set, the result and the final values.
+fn signature(p: &Image, func: u64, timed: bool, traced: bool, args: &mut Vec<u8>, answer: &mut Vec<u8>) -> Option<()> uses alloc {
+    let params = get(&p,func,core_ids::FUNC_PARAMS);
+    let locals = get(&p,func,core_ids::FUNC_LOCALS);
+    let count = len(&p,params);
+    let mut all = if timed { 2usize } else { 1usize };
+    for i in 0usize..count { if get(&p,item(&p,params,i),core_ids::PARAM_MODE) == core_ids::PARAMMODE_REFMUT { all += 1; } }
+    if count > 0 { el_values::begin(count,&mut args); }
+    el_values::begin(all,&mut answer);
+    if timed {
+        clock(traced,&mut answer);
+        el_values::times(1,&mut answer);
+    }
+    el_values::ty(&p,get(&p,func,core_ids::FUNC_RET),&mut answer)?;
+    for i in 0usize..count {
+        let param = item(&p,params,i);
+        let mode = get(&p,param,core_ids::PARAM_MODE);
+        if mode == core_ids::PARAMMODE_GHOST { return None; }
+        let t = el_values::local_type(&p,locals,get(&p,param,core_ids::PARAM_LOCAL))?;
+        el_values::times(i,&mut args);
+        el_values::ty(&p,t,&mut args)?;
+        if mode == core_ids::PARAMMODE_REFMUT {
+            el_values::times(1,&mut answer);
+            el_values::ty(&p,t,&mut answer)?;
+        }
+    }
+    product_end(count,&mut args);
+    el_values::end(all,&mut answer);
+    Some(())
+}
+
+// The product of the types of a list of locals.
+fn shape(b: &Body, p: &Image, func: u64, list: u64, timed: bool, traced: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let locals = get(&p,func,core_ids::FUNC_LOCALS);
+    let first = if timed { 1usize } else { 0usize };
+    let count = el_layout::count(&b.layouts,list)+first;
+    if count > 0 { el_values::begin(count,&mut out); }
+    if timed { clock(traced,&mut out); }
+    for i in first..count {
+        el_values::times(i,&mut out);
+        let t = el_values::local_type(&p,locals,el_layout::nth(&b.layouts,list,i-first))?;
+        el_values::ty(&p,t,&mut out)?;
+    }
+    product_end(count,&mut out);
+    Some(())
+}
+
+// The types of the captures, the state and the ends of a loop.
+fn types(b: &Body, p: &Image, func: u64, lp: u64, k: &[u8], traced: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    put(&mut out,b"abbrev C");
+    put(&mut out,&k);
+    put(&mut out,b" := ");
+    shape(&b,&p,func,el_layout::cell(&b.layouts,lp,CAPTURES),false,traced,&mut out)?;
+    put(&mut out,b"\nabbrev S");
+    put(&mut out,&k);
+    put(&mut out,b" := ");
+    shape(&b,&p,func,el_layout::cell(&b.layouts,lp,CARRIED),true,traced,&mut out)?;
+    let jumps = el_layout::jumps(&b.layouts,lp);
+    if el_layout::count(&b.layouts,jumps) == 0 {
+        put(&mut out,b"\nabbrev O");
+        put(&mut out,&k);
+        put(&mut out,b" := S");
+        put(&mut out,&k);
+        put(&mut out,b"\n");
+        return Some(());
+    }
+    put(&mut out,b"\ninductive O");
+    put(&mut out,&k);
+    put(&mut out,b" where\n  | done (s : S");
+    put(&mut out,&k);
+    put(&mut out,b")\n");
+    for i in 0usize..el_layout::count(&b.layouts,jumps) {
+        let jump = el_layout::nth(&b.layouts,jumps,i);
+        put(&mut out,b"  | ");
+        el_layout::jump_name(jump,&mut out);
+        put(&mut out,b" (s : ");
+        if jump == el_layout::RETURN { put(&mut out,b"Answer"); }
+        else {
+            put(&mut out,b"S");
+            put(&mut out,&k);
+        }
+        put(&mut out,b")\n");
+    }
+    put(&mut out,b"  deriving Inhabited\n");
+    Some(())
+}
+
+// "(h : Helpers) (c : C) (s : S)"
+fn params(k: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"(h : Helpers) (c : C");
+    put(&mut out,&k);
+    put(&mut out,b") (s : S");
+    put(&mut out,&k);
+    put(&mut out,b")");
+}
+
+// The step of a loop and the loop. `k` is the key of their types.
+fn step(b: &Body, side: u8, cut: Cut, k: &[u8], out: &mut Vec<u8>) uses alloc {
+    let i = el_layout::cell(&b.layouts,cut.layout,INDEX) as usize;
+    let own = key(side,i);
+    put(&mut out,b"def ");
+    append_byte(&mut out,side);
+    put(&mut out,b"step");
+    index(i,&mut out);
+    put(&mut out,b" ");
+    params(&k,&mut out);
+    put(&mut out,b" : Option (Sum S");
+    put(&mut out,&k);
+    put(&mut out,b" O");
+    put(&mut out,&k);
+    put(&mut out,b") :=\n  ");
+    put_tree(&b.tree,cut.step,&mut out);
+    put(&mut out,b"\ndef ");
+    put(&mut out,&own);
+    put(&mut out,b" ");
+    params(&k,&mut out);
+    put(&mut out,b" := loop (");
+    append_byte(&mut out,side);
+    put(&mut out,b"step");
+    index(i,&mut out);
+    put(&mut out,b" h c) s\n");
+}
+
+fn step_name(side: u8, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,side);
+    put(&mut out,b"step");
+    index(i,&mut out);
+    out
+}
+
+// A loop that is unrolled `fuel` times and then goes on.
+fn expand(b: &Body, p: &Image, func: u64, cut: Cut, side: u8, i: usize, fuel: u64, r: &mut Rules, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let k = key(side,i);
+    let own = step_name(side,i);
+    types(&b,&p,func,cut.layout,&k,r.traced,&mut out)?;
+    step(&b,side,cut,&k,&mut out);
+    put(&mut out,b"theorem expose");
+    put(&mut out,&k);
+    put(&mut out,b" ");
+    params(&k,&mut out);
+    put(&mut out,b" : ");
+    put(&mut out,&k);
+    put(&mut out,b" h c s = peel (");
+    put(&mut out,&own);
+    put(&mut out,b" h c) ");
+    put_number(fuel,&mut out);
+    put(&mut out,b" s := (peel_eq _ _ _).symm\n");
+    append_name(&mut r.lemmas,b"expose",&k);
+    append_name(&mut r.lemmas,b"",&own);
+    Some(())
+}
+
+// "NAMEI (c : C) (s : S) : TYPE := BIND TERM"
+fn proposal(b: &Body, cut: Cut, word: &[u8], kind: &[u8], k: &[u8], term: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    put(&mut out,b"def ");
+    put(&mut out,&word);
+    put(&mut out,&k);
+    put(&mut out,b" (c : C");
+    put(&mut out,&k);
+    put(&mut out,b") (s : S");
+    put(&mut out,&k);
+    put(&mut out,b") : ");
+    put(&mut out,&kind);
+    put(&mut out,b" := ");
+    el_layout::bind(&b.layouts,cut.layout,&mut out)?;
+    put_tree(&b.tree,term,&mut out);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+// The lemma that replaces one side of a pair by the common total. If this
+// side starts ahead, the lemma is about the loop after those steps.
+fn normal(side: u8, i: usize, pair: &[u8], ahead: u64, r: &mut Rules, out: &mut Vec<u8>) uses alloc {
+    let k = key(side,i);
+    let own = step_name(side,i);
+    if ahead > 0 {
+        put(&mut out,b"theorem start");
+        put(&mut out,&k);
+        put(&mut out,b" ");
+        params(&pair,&mut out);
+        put(&mut out,b" : ");
+        put(&mut out,&k);
+        put(&mut out,b" h c s = resume (");
+        put(&mut out,&own);
+        put(&mut out,b" h c) ");
+        put_number(ahead,&mut out);
+        put(&mut out,b" s := (resume_eq _ _ _).symm\n");
+        append_name(&mut r.lemmas,b"start",&k);
+        append_name(&mut r.lemmas,b"",&own);
+    }
+    put(&mut out,b"theorem norm");
+    put(&mut out,&k);
+    put(&mut out,b" ");
+    params(&pair,&mut out);
+    put(&mut out,b" (ok : inv");
+    put(&mut out,&pair);
+    put(&mut out,b" c s) :\n    ");
+    if ahead > 0 {
+        put(&mut out,b"loop (");
+        put(&mut out,&own);
+        put(&mut out,b" h c) s");
+    } else {
+        put(&mut out,&k);
+        put(&mut out,b" h c s");
+    }
+    put(&mut out,b" = some (total");
+    put(&mut out,&pair);
+    put(&mut out,b" h c s) := by\n  obtain ⟨z, hl, hr⟩ := check");
+    put(&mut out,&pair);
+    put(&mut out,b" h c s ok\n");
+    if ahead > 0 {
+        put(&mut out,b"  change ");
+        put(&mut out,&k);
+        put(&mut out,b" h c s = _\n");
+    }
+    put(&mut out,b"  simp [total");
+    put(&mut out,&pair);
+    put(&mut out,b", hl, hr]\n");
+    append_name(&mut r.lemmas,b"norm",&k);
+    append_name(&mut r.norms,b"norm",&k);
+}
+
+// Two loops that end with equal states from every equal start. `more` is
+// that of a plan: further steps of each side, then the steps it is ahead.
+fn pair(l: &Body, m: &Body, p: &Image, a: u64, b: u64, x: Cut, y: Cut, more: [u64; 4], r: &mut Rules, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let i = el_layout::cell(&l.layouts,x.layout,INDEX) as usize;
+    let j = el_layout::cell(&m.layouts,y.layout,INDEX) as usize;
+    let mut k: Vec<u8> = vec_new();
+    index(i,&mut k);
+    let mut own: Vec<u8> = vec_new();
+    let mut other: Vec<u8> = vec_new();
+    types(&l,&p,a,x.layout,&k,r.traced,&mut own)?;
+    types(&m,&p,b,y.layout,&k,r.traced,&mut other)?;
+    if !std::bytes::equal(&own,&other) { return None; }
+    put(&mut out,&own);
+    proposal(&l,x,b"inv",b"Prop",&k,x.inv,&mut out)?;
+    proposal(&l,x,b"rank",b"Nat",&k,x.rank,&mut out)?;
+    step(&l,76,x,&k,&mut out);
+    step(&m,82,y,&k,&mut out);
+    put(&mut out,b"theorem check");
+    put(&mut out,&k);
+    put(&mut out,b" ");
+    params(&k,&mut out);
+    put(&mut out,b" (ok : inv");
+    put(&mut out,&k);
+    put(&mut out,b" c s) :\n    ∃ z, L");
+    put(&mut out,&k);
+    put(&mut out,b" h c s = some z ∧ R");
+    index(j,&mut out);
+    put(&mut out,b" h c s = some z := by\n  apply ");
+    if more[0] == 0 && more[1] == 0 { put(&mut out,b"paired _ _"); }
+    else {
+        put(&mut out,b"pairedStride _ _ ");
+        put_number(more[0],&mut out);
+        put(&mut out,b" ");
+        put_number(more[1],&mut out);
+    }
+    put(&mut out,b" (inv");
+    put(&mut out,&k);
+    put(&mut out,b" c) (rank");
+    put(&mut out,&k);
+    put(&mut out,b" c) _ _ ok\n  intro u hu\n  simp only [inv");
+    put(&mut out,&k);
+    put(&mut out,b"] at hu\n");
+    let mut defs: Vec<u8> = vec_new();
+    put(&mut defs,b"Lstep");
+    put(&mut defs,&k);
+    put(&mut defs,b", Rstep");
+    index(j,&mut defs);
+    append_name(&mut defs,b"inv",&k);
+    append_name(&mut defs,b"rank",&k);
+    solve(&r,&defs,&mut out);
+    put(&mut out,b"def total");
+    put(&mut out,&k);
+    put(&mut out,b" ");
+    params(&k,&mut out);
+    put(&mut out,b" := (L");
+    put(&mut out,&k);
+    put(&mut out,b" h c s).getD default\n");
+    normal(76,i,&k,more[2],&mut r,&mut out);
+    normal(82,j,&k,more[3],&mut r,&mut out);
+    append_name(&mut r.inv,b"inv",&k);
+    Some(())
+}
+
+fn evidence(plan: &[u64], at: usize, out: &mut Vec<u8>) uses alloc {
+    let kind = plan[at];
+    if kind != el_alignment::PAIR {
+        put(&mut out,b"{\"expose\":\"");
+        append_byte(&mut out,if kind == el_alignment::EXPAND_LEFT { 76u8 } else { 82u8 });
+        put_number(plan[at+1],&mut out);
+        put(&mut out,b"\",\"steps\":");
+        put_number(plan[at+2],&mut out);
+        put(&mut out,b"}");
+        return;
+    }
+    put(&mut out,b"{\"pair\":[");
+    put_number(plan[at+1],&mut out);
+    put(&mut out,b",");
+    put_number(plan[at+2],&mut out);
+    put(&mut out,b"],\"prefix\":[");
+    put_number(plan[at+5],&mut out);
+    put(&mut out,b",");
+    put_number(plan[at+6],&mut out);
+    put(&mut out,b"],\"steps\":[");
+    put_number(plan[at+3]+1,&mut out);
+    put(&mut out,b",");
+    put_number(plan[at+4]+1,&mut out);
+    put(&mut out,b"]}");
+}
+
+// The names and types of what the two bodies call and read, as arbitrary
+// functions and values, and the events of a history.
+fn helpers(l: &Body, m: &Body, p: &Image, traced: bool, out: &mut Vec<u8>, fields: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut constants: Vec<u64> = vec_new();
+    let mut calls: Vec<u64> = vec_new();
+    for i in 0usize..l.constants.len() { insert(&mut constants,l.constants[i]); }
+    for i in 0usize..m.constants.len() { insert(&mut constants,m.constants[i]); }
+    for i in 0usize..l.calls.len() { insert(&mut calls,l.calls[i]); }
+    for i in 0usize..m.calls.len() { insert(&mut calls,m.calls[i]); }
+    let consts = get(&p,p.root,core_ids::PROGRAM_CONSTS);
+    for i in 0usize..constants.len() {
+        if constants[i] >= len(&p,consts) as u64 { return None; }
+        put(&mut fields,b"  const");
+        put_number(constants[i],&mut fields);
+        put(&mut fields,b" : ");
+        el_values::ty(&p,get(&p,item(&p,consts,constants[i] as usize),core_ids::CONSTDEF_TY),&mut fields)?;
+        put(&mut fields,b"\n");
+    }
+    if traced { put(&mut out,b"inductive Event where\n"); }
+    for i in 0usize..calls.len() {
+        let mut args: Vec<u8> = vec_new();
+        let mut answer: Vec<u8> = vec_new();
+        signature(&p,item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),calls[i] as usize),false,traced,&mut args,&mut answer)?;
+        if traced {
+            put(&mut out,b"  | call");
+            put_number(calls[i],&mut out);
+            put(&mut out,b" (args : ");
+            put(&mut out,&args);
+            put(&mut out,b")\n");
+        }
+        put(&mut fields,b"  f");
+        put_number(calls[i],&mut fields);
+        put(&mut fields,b" : Nat → ");
+        put(&mut fields,&args);
+        put(&mut fields,b" → ");
+        put(&mut fields,&answer);
+        put(&mut fields,b"\n");
+    }
+    if traced { put(&mut out,b"abbrev History := List Event\n"); }
+    Some(())
+}
+
+fn preamble(traced: bool, out: &mut Vec<u8>) uses alloc {
+    el_lean::semantics(&mut out);
+    if traced { el_lean::alignment(&mut out); }
+    put(&mut out,b"\nnamespace MakotoProof\nopen MakotoLoop\nnoncomputable section\nset_option linter.all false\n");
+    put(&mut out,b"set_option maxHeartbeats 4000000\nset_option maxRecDepth 4096\n");
+    put(&mut out,b"local instance {α β : Type} [Inhabited α] : Inhabited (Sum α β) := ⟨Sum.inl default⟩\n\n");
+}
+
+// The text for the functions `a` and `b`. `traced` is for functions that do
+// not take the same steps: the clock is then the history of all calls with
+// their inputs, and not only their number.
+pub fn module(w: &mut Work, p: &Image, a: u64, b: u64, traced: bool) -> Option<Module> uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if a >= len(&p,fns) as u64 || b >= len(&p,fns) as u64 { return None; }
+    let f = item(&p,fns,a as usize);
+    let g = item(&p,fns,b as usize);
+    let mut l = el_emit::open(f,76,traced);
+    let mut m = el_emit::open(g,82,traced);
+    let mut left: Vec<Cut> = vec_new();
+    let mut right: Vec<Cut> = vec_new();
+    let mut left_hints: Vec<Hint> = vec_new();
+    let mut right_hints: Vec<Hint> = vec_new();
+    let first = el_emit::entry(&mut l,&mut w,&p,&mut left,&mut left_hints)?;
+    let second = el_emit::entry(&mut m,&mut w,&p,&mut right,&mut right_hints)?;
+    let plan = el_alignment::plan(&left_hints,&right_hints,traced)?;
+    let mut inputs: Vec<u8> = vec_new();
+    let mut answer: Vec<u8> = vec_new();
+    signature(&p,f,true,traced,&mut inputs,&mut answer)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut fields: Vec<u8> = vec_new();
+    preamble(traced,&mut out);
+    helpers(&l,&m,&p,traced,&mut out,&mut fields)?;
+    put(&mut out,b"abbrev Inputs := ");
+    put(&mut out,&inputs);
+    put(&mut out,b"\nabbrev Answer := ");
+    put(&mut out,&answer);
+    put(&mut out,b"\nstructure Helpers where\n");
+    put(&mut out,&fields);
+    put(&mut out,b"\n");
+    let mut r = Rules { traced: traced, lemmas: vec_new(), norms: vec_new(), inv: vec_new() };
+    let mut about: Vec<u8> = vec_new();
+    let steps = plan.len()/el_alignment::ACTION;
+    for n in 0usize..steps {
+        let at = n*el_alignment::ACTION;
+        let kind = plan[at];
+        let i = plan[at+1] as usize;
+        if kind == el_alignment::EXPAND_LEFT {
+            expand(&l,&p,f,left[i],76,i,plan[at+2],&mut r,&mut out)?;
+        } else if kind == el_alignment::EXPAND_RIGHT {
+            expand(&m,&p,g,right[i],82,i,plan[at+2],&mut r,&mut out)?;
+        } else {
+            let more = [plan[at+3],plan[at+4],plan[at+5],plan[at+6]];
+            pair(&l,&m,&p,f,g,left[i],right[plan[at+2] as usize],more,&mut r,&mut out)?;
+        }
+        if traced {
+            if n > 0 { put(&mut about,b","); }
+            evidence(&plan,at,&mut about);
+        }
+        if out.len() > el_emit::LIMIT { return None; }
+    }
+    put_tree(&l.tree,first,&mut out);
+    put_tree(&m.tree,second,&mut out);
+    put(&mut out,b"\ntheorem equivalent (h : Helpers) (args : Inputs) :\n    ∃ o, L h args = some o ∧ R h args = some o := by\n");
+    solve(&r,b"L, R",&mut out);
+    put(&mut out,b"end\nend MakotoProof\n#print axioms MakotoProof.equivalent\n");
+    if out.len() > el_emit::LIMIT { return None; }
+    let mut alignment: Vec<u8> = vec_new();
+    put(&mut alignment,b"{\"left_loops\":");
+    index(left.len(),&mut alignment);
+    put(&mut alignment,b",\"proof\":[");
+    put(&mut alignment,&about);
+    put(&mut alignment,b"],\"right_loops\":");
+    index(right.len(),&mut alignment);
+    put(&mut alignment,b"}");
+    Some(Module { text: out, loops: steps, alignment: alignment })
+}

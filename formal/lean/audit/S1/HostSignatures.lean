@@ -1,6 +1,6 @@
 import SchemaSyntax
 
-/-! The 0.2 host operation signatures observed by production.rs from HostOp::ALL.
+/-! The 0.2 host operation signatures observed by observers/production.mkt.
     This checks the decoded interface. The meaning and exact contents of each
     postcondition, and the ordering and use of records in a package, are separate
     checks. A 0.1 host record with the blanket Io effect is outside this table. -/

@@ -1,0 +1,153 @@
+// Push further on the eight-cell shapes that --deep leaves open with two
+// checked coronas. The table lists them in census order. Each entry must
+// reproduce that verdict before anything else is tried, so eight distinct
+// entries are all of the eight shapes the deeper census counts.
+pub const COUNT: usize = 8;
+const CELLS: usize = 8;
+const KEYS: [u64; 8] = [3468936242473014276, 3467793785197691650, 3468651408596799747,
+    3468076363997774594, 3468651408596799746, 3467793785198478082, 3467792681391030528,
+    2459282142112253185];
+
+// The step limit that left them open, then the limits used here.
+const CENSUS: usize = 1000;
+const LAYER_STEPS: usize = 200000;
+const PLAIN_STEPS: usize = 500000;
+const LATTICE_STEPS: usize = 2000;
+// The torus masks hold at most 127 cells.
+const PERIOD: usize = 15;
+
+pub const TILES: usize = 0;
+pub const EXACT: usize = 1;
+pub const OPEN: usize = 2;
+
+pub struct Finding {
+    // TILES has a checked tiling. EXACT means coronas is the exact maximum.
+    pub kind: usize,
+    pub coronas: usize,
+    // Outcome, steps and loose covers at the first depth not reached.
+    pub outcome: usize,
+    pub steps: usize,
+    pub loose: bool,
+    // The older level-by-level search through the same depth, holes allowed.
+    pub plain: usize,
+    pub plain_steps: usize,
+    // Some search ruled out every tiling.
+    pub refuted: bool,
+    // Period search: lattices tried, those cut at the limit, and copies per
+    // period of a checked tiling or zero.
+    pub tried: usize,
+    pub cut: usize,
+    pub copies: usize,
+}
+
+pub fn key(which: usize) -> u128 { KEYS[which] as u128 }
+
+// Reproduce the deeper census verdict for one table entry.
+pub fn listed(which: usize) -> bool uses alloc {
+    let v = survey::classify(key(which), CELLS, CENSUS);
+    v.kind == survey::OPEN && v.coronas == 2
+}
+
+pub fn study(shape: u128, n: usize, layer_steps: usize, plain_steps: usize,
+             lattice_steps: usize, period: usize) -> Finding uses alloc {
+    let mut f = Finding { kind: OPEN, coronas: 0, outcome: corona::REACHED, steps: 0,
+                          loose: false, plain: corona::LIMIT, plain_steps: 0, refuted: false,
+                          tried: 0, cut: 0, copies: 0 };
+    let mut s = layers::new(shape, n);
+    for target in 1usize..survey::CAP+1 {
+        f.outcome = layers::run(&mut s, target, layer_steps);
+        f.steps = s.steps;
+        f.loose = s.loose;
+        if f.outcome != corona::REACHED { break; }
+        // Replay the stored patch, not the one the search handed over.
+        let cells = survey::placed(&s.patch[0..s.kept]);
+        assert check::patch(shape, n, &cells, target);
+        f.coronas = target;
+    }
+    if f.outcome != corona::REACHED {
+        // Holes are allowed here, so exhaustion rules out a tiling as well
+        // as another corona. Reaching the depth would prove neither.
+        let mut plain = corona::new(shape, n, f.coronas+1, plain_steps, false);
+        f.plain = corona::run(&mut plain);
+        f.plain_steps = plain.nodes;
+        // Two finished searches may never disagree.
+        if f.outcome == corona::EXHAUSTED && !f.loose { assert f.plain != corona::REACHED; }
+        if f.plain == corona::EXHAUSTED { assert plain.deep == f.coronas; }
+    }
+    let bare = f.outcome == corona::EXHAUSTED && !f.loose;
+    f.refuted = bare || f.plain == corona::EXHAUSTED;
+    let mut t = lattice::new(lattice_steps);
+    for copies in 1usize..period+1 {
+        let hit = lattice::find(&mut t, shape, n, copies);
+        f.tried += t.tried;
+        f.cut += t.cut;
+        if hit {
+            let cells = lattice::placed(&t, shape, n);
+            assert check::periodic(shape, n, &cells, t.a, t.b, t.d);
+            f.copies = copies;
+            break;
+        }
+    }
+    // A checked tiling of a refuted shape would expose a wrong search.
+    if f.refuted { assert f.copies == 0; }
+    let exact = f.refuted || f.outcome == corona::EXHAUSTED;
+    f.kind = if f.copies != 0 { TILES } else if exact { EXACT } else { OPEN };
+    f
+}
+
+fn comma(x: usize) uses io { print_str(","); print_uint(x as u64); }
+
+fn name(outcome: usize) uses io {
+    if outcome == corona::EXHAUSTED { print_str(",exhausted"); }
+    else if outcome == corona::REACHED { print_str(",reached"); }
+    else { print_str(",limit"); }
+}
+
+pub fn report() -> bool uses io, alloc {
+    print_str("shape,cells\n");
+    for i in 0usize..COUNT {
+        if !listed(i) { return false; }
+        print_uint((i+1) as u64);
+        print_str(",");
+        for j in 0usize..CELLS {
+            if j > 0 { print_str(" "); }
+            print_uint((hex::cell(key(i), j) & 15) as u64);
+            print_str(":");
+            print_uint((hex::cell(key(i), j) >> 4) as u64);
+        }
+        println();
+    }
+    print_str("limits,layer_steps,"); print_uint(LAYER_STEPS as u64);
+    print_str(",plain_steps,"); print_uint(PLAIN_STEPS as u64);
+    print_str(",lattice_steps,"); print_uint(LATTICE_STEPS as u64);
+    print_str(",largest_period,"); print_uint(PERIOD as u64); println();
+    print_str("shape,checked_coronas,next_depth,steps,loose_cover,plain_next_depth,plain_steps,");
+    print_str("lattices,lattices_cut,tiling_copies,verdict\n");
+    let mut kinds = [0usize; 3];
+    let mut refuted = 0usize;
+    let mut deeper = 0usize;
+    for i in 0usize..COUNT {
+        let f = study(key(i), CELLS, LAYER_STEPS, PLAIN_STEPS, LATTICE_STEPS, PERIOD);
+        print_uint((i+1) as u64);
+        comma(f.coronas);
+        name(f.outcome);
+        comma(f.steps);
+        if f.loose { print_str(",yes"); } else { print_str(",no"); }
+        name(f.plain);
+        comma(f.plain_steps); comma(f.tried); comma(f.cut); comma(f.copies);
+        kinds[f.kind] += 1;
+        if f.coronas > 2 { deeper += 1; }
+        if f.kind == TILES { print_str(",tiles\n"); }
+        else if f.kind == OPEN { print_str(",open\n"); }
+        else if f.refuted {
+            refuted += 1;
+            print_str(",exact_no_tiling\n");
+        } else { print_str(",exact_tiling_open\n"); }
+    }
+    print_str("tilers"); comma(kinds[TILES]);
+    print_str(",exact"); comma(kinds[EXACT]);
+    print_str(",no_tiling"); comma(refuted);
+    print_str(",open"); comma(kinds[OPEN]);
+    print_str(",three_or_more"); comma(deeper); println();
+    true
+}

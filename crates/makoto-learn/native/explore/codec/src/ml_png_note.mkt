@@ -1,0 +1,122 @@
+use ml_crc::{crc32, crc32_update};
+
+/// The bytes of `n`, the highest first.
+fn big(n: u32) -> [u8; 4] {
+    [(n >> 24) as u8, (n >> 16) as% u8, (n >> 8) as% u8, n as% u8]
+}
+
+pub fn put_chunk(out: &mut Buffer, kind: &[u8], data: &[u8]) {
+    let length = big(data.len() as% u32);
+    out.text(&length);
+    out.text(&kind);
+    out.text(&data);
+    let sum = big(crc32_update(crc32(&kind), &data));
+    out.text(&sum);
+}
+
+pub fn put_note(out: &mut Buffer, keyword: &[u8], text: &[u8]) {
+    if text.len() == 0 {
+        return;
+    }
+    let mut b = Buffer::new();
+    b.text(&keyword);
+    b.byte(0);
+    if is_plain(&text) {
+        put_clean(&mut b, &text);
+        put_chunk(&mut out, "tEXt", &b.data);
+    } else {
+        // Not compressed, by method 0, in no stated language, and without a translated keyword.
+        let form: [u8; 4] = [0, 0, 0, 0];
+        b.text(&form);
+        put_clean(&mut b, &text);
+        put_chunk(&mut out, "iTXt", &b.data);
+    }
+    if b.full {
+        out.full = true;
+    }
+}
+
+fn is_plain(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] >= 128 {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_clean(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let mut at: usize = 0;
+    while at < s.len()
+        decreases s.len() - at
+    {
+        let n = span(&s, at);
+        let c: u8 = s[at];
+        if n == 0 {
+            b.byte(0xEF);
+            b.byte(0xBF);
+            b.byte(0xBD);
+            at = at + 1;
+        } else if c == 13 {
+            b.byte(10);
+            at = at + 1;
+            if at < s.len() && s[at] == 10 {
+                at = at + 1;
+            }
+        } else if c < 32 && c != 10 || c == 127 || is_control(&s, at, n) {
+            b.byte(32);
+            at = at + n;
+        } else {
+            b.text(&s[at..at + n]);
+            at = at + n;
+        }
+    }
+}
+
+/// Whether the character is one of U+0080 to U+009F.
+fn is_control(s: &[u8], at: usize, n: usize) -> bool
+    requires at + n <= s.len()
+{
+    n == 2 && s[at] == 0xC2 && s[at + 1] < 0xA0
+}
+
+/// The bytes of the character in strict UTF-8 that begins at `at`, or 0 if none does.
+fn span(s: &[u8], at: usize) -> usize
+    requires at < s.len()
+    ensures result <= 4 && at + result <= s.len()
+{
+    let c: u8 = s[at];
+    if c < 0x80 {
+        return 1;
+    }
+    let left: usize = s.len() - at;
+    if left < 2 || c < 0xC2 || c > 0xF4 {
+        return 0;
+    }
+    // The second byte tells longer forms than needed, surrogates, and what is above U+10FFFF.
+    let d: u8 = s[at + 1];
+    let least: u8 = if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 };
+    let most: u8 = if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF };
+    if d < least || d > most {
+        return 0;
+    }
+    if c < 0xE0 {
+        return 2;
+    }
+    if left < 3 || !follows(s[at + 2]) {
+        return 0;
+    }
+    if c < 0xF0 {
+        return 3;
+    }
+    if left < 4 || !follows(s[at + 3]) {
+        return 0;
+    }
+    4
+}
+
+fn follows(c: u8) -> bool {
+    c >= 0x80 && c < 0xC0
+}

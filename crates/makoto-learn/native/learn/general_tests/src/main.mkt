@@ -1,0 +1,156 @@
+mod cases_draw;
+mod cases_fit;
+mod cases_model;
+mod cases_radial;
+mod cases_readout;
+mod cases_search;
+mod cases_shape;
+mod divisor_checks;
+mod float_checks;
+mod learn_body;
+mod learn_config;
+mod learn_conic;
+mod learn_conic_cut;
+mod learn_conic_queries;
+mod learn_conic_space;
+mod learn_divisor;
+mod learn_emit;
+mod learn_emit_cut;
+mod learn_emit_net;
+mod learn_emit_sum;
+mod learn_failure;
+mod learn_general;
+mod learn_general_fit;
+mod learn_geometry;
+mod learn_model;
+mod learn_model_int;
+mod learn_oblique;
+mod learn_oblique_axes;
+mod learn_oblique_queries;
+mod learn_partition;
+mod learn_radial;
+mod learn_radial_axis;
+mod learn_radial_cut;
+mod learn_regression_readout;
+mod learn_sample;
+mod learn_tree;
+mod learn_tree_path;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_sort;
+mod ml_text;
+mod ml_vec;
+mod model_checks;
+mod radial_checks;
+
+use learn_config::Architecture;
+use learn_failure::{Failure, closed, plain};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::status;
+use ml_files::{argument, write_file};
+
+/// Run every check. With a directory as argument 1, also write the cases there that
+/// `golden/cases.txt` holds as computed by the Rust library.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e.kind) as u64);
+            println();
+            status(e.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    divisor_checks::run(&mut r, true)?;
+    model_checks::run(&mut r, true)?;
+    radial_checks::run(&mut r, true)?;
+    float_checks::run(&mut r, true)?;
+    let directory = match argument(1) {
+        Ok(d) => d,
+        Err(_) => {
+            return Ok(());
+        }
+    };
+    let cases = written()?;
+    let mut path = Buffer::new();
+    path.text(&directory);
+    path.text("/cases.txt");
+    let place = closed(path)?;
+    match write_file(&place, &cases) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// The cases, one line each, in the order of `differential/src/main.rs`.
+fn written() -> Result<Vec<u8>, Failure>
+    uses io, alloc
+{
+    let mut out = Buffer::new();
+    let mut state: u64 = 20260917;
+    cases_fit::scales(&mut out, &mut state, 300)?;
+    cases_fit::strides(&mut out, &mut state, 300)?;
+    cases_fit::bodies(&mut out, &mut state, 60)?;
+    cases_search::refusals(&mut out, true)?;
+    cases_search::searches(
+        &mut out,
+        &mut state,
+        Architecture::Constant,
+        Architecture::Constant,
+        60,
+        60,
+    )?;
+    cases_search::searches(&mut out, &mut state, Architecture::Scale, Architecture::Scale, 60, 60)?;
+    cases_search::searches(&mut out, &mut state, Architecture::Tree, Architecture::Tree, 200, 300)?;
+    cases_search::searches(
+        &mut out,
+        &mut state,
+        Architecture::Scale,
+        Architecture::Scale,
+        2,
+        60000,
+    )?;
+    cases_search::searches(&mut out, &mut state, Architecture::Tree, Architecture::Tree, 4, 9000)?;
+    cases_model::models(&mut out, &mut state, 1200)?;
+    cases_shape::shapes(&mut out, &mut state, true, 120, 200)?;
+    cases_shape::shapes(&mut out, &mut state, false, 120, 200)?;
+    cases_shape::shapes(&mut out, &mut state, true, 3, 5000)?;
+    cases_shape::shapes(&mut out, &mut state, false, 2, 5000)?;
+    cases_shape::probes(&mut out, &mut state, true, 150)?;
+    cases_shape::probes(&mut out, &mut state, false, 200)?;
+    cases_readout::readouts(&mut out, &mut state, 400)?;
+    cases_radial::radials(&mut out, &mut state, 100, 200)?;
+    cases_radial::radials(&mut out, &mut state, 80, 1500)?;
+    cases_radial::radials(&mut out, &mut state, 6, 9000)?;
+    floats(&mut out, &mut state)?;
+    closed(out)
+}
+
+/// The families that fit in `f64`, alone and together.
+fn floats(out: &mut Buffer, state: &mut u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let auto = Architecture::Auto;
+    let affine = Architecture::Affine;
+    let relu = Architecture::Relu;
+    let deep = Architecture::Deep;
+    cases_search::searches(&mut out, &mut state, affine, affine, 150, 300)?;
+    cases_search::searches(&mut out, &mut state, relu, relu, 120, 300)?;
+    cases_search::searches(&mut out, &mut state, deep, deep, 120, 300)?;
+    cases_search::searches(&mut out, &mut state, auto, auto, 200, 300)?;
+    cases_search::searches(&mut out, &mut state, Architecture::Scale, auto, 40, 300)?;
+    cases_search::searches(&mut out, &mut state, auto, auto, 6, 9000)?;
+    Ok(())
+}

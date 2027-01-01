@@ -1,0 +1,377 @@
+// Inferred stop functions as Makoto text. Position tests use the whole usize
+// even though the position that feeds a transition stays a byte. Programs have
+// the five-word nodes or the table of learn/function/program.mkt.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_value::Doc;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::say;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+
+const MODULO: u64 = 5;
+const DEADLINE: u64 = 6;
+const AT_LEAST: u64 = 7;
+const AT: u64 = 8;
+const TABLE: u64 = 10;
+const NO_BASE: u64 = 13;
+
+fn put_word(d: &mut Doc, t: usize, name: &[u8], n: u64) uses alloc {
+    assert n <= i64::MAX as u64;
+    cert_value::put_integer(&mut d,t,&name,n as i64);
+}
+
+fn put_bytes(d: &mut Doc, t: usize, name: &[u8], word: u64, n: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,t,&name);
+    for i in 0usize..n {
+        let item = cert_value::integer(&mut d,ordering::byte(word,i) as i64);
+        cert_value::push(&mut d,list,item);
+    }
+}
+
+fn record_test(d: &mut Doc, tree: &[u64], at: usize, width: usize, channels: usize) -> usize uses alloc {
+    let kind = tree[at];
+    let a = tree[at+1];
+    let b = tree[at+2];
+    let extra = tree[at+4];
+    if kind < MODULO { return lgra_decision::record_test(&mut d,kind,a,b); }
+    let t = cert_value::table(&mut d);
+    if kind == MODULO {
+        cert_value::put_text(&mut d,t,b"op",b"modulo");
+        let f = lgra_decision::feature(&mut d,a);
+        cert_value::member(&mut d,t,b"feature",f);
+        put_word(&mut d,t,b"modulus",b);
+        put_word(&mut d,t,b"remainder",extra);
+    } else if kind == DEADLINE {
+        cert_value::put_text(&mut d,t,b"op",b"deadline");
+        put_bytes(&mut d,t,b"context",extra,width);
+        put_bytes(&mut d,t,b"row",b,channels);
+        put_word(&mut d,t,b"offset",a);
+    } else if kind == AT_LEAST {
+        cert_value::put_text(&mut d,t,b"op",b">=");
+        if a == NO_BASE {
+            let none = cert_value::null(&mut d);
+            cert_value::member(&mut d,t,b"base",none);
+        } else {
+            let f = lgra_decision::feature(&mut d,a);
+            cert_value::member(&mut d,t,b"base",f);
+        }
+        put_word(&mut d,t,b"offset",b);
+    } else if kind == AT {
+        cert_value::put_text(&mut d,t,b"op",b"at");
+        put_word(&mut d,t,b"index",a);
+    } else {
+        cert_value::put_text(&mut d,t,b"op",b"index-bit");
+        put_word(&mut d,t,b"bit",a);
+    }
+    t
+}
+
+fn node(d: &mut Doc, tree: &[u64], i: usize, width: usize, channels: usize, left: usize) -> usize
+    uses alloc decreases left
+{
+    let at = 5*i;
+    if left == 0 || tree[at] <= 1 { return cert_value::boolean(&mut d,tree[at] == 1); }
+    let t = cert_value::table(&mut d);
+    let test = record_test(&mut d,&tree,at,width,channels);
+    cert_value::member(&mut d,t,b"test",test);
+    let yes = node(&mut d,&tree,i+1,width,channels,left-1);
+    cert_value::member(&mut d,t,b"yes",yes);
+    let no = node(&mut d,&tree,tree[at+3] as usize,width,channels,left-1);
+    cert_value::member(&mut d,t,b"no",no);
+    t
+}
+
+fn stops(d: &mut Doc, tree: &[u64], width: usize, channels: usize) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,t,b"default",false);
+    let list = cert_value::put_array(&mut d,t,b"stops");
+    for i in 1usize..tree.len()/3 {
+        let row = cert_value::table(&mut d);
+        put_word(&mut d,row,b"index",tree[3*i]);
+        put_bytes(&mut d,row,b"row",tree[3*i+1],channels);
+        put_bytes(&mut d,row,b"context",tree[3*i+2],width);
+        cert_value::push(&mut d,list,row);
+    }
+    t
+}
+
+pub fn record(d: &mut Doc, tree: &[u64], limit: &[u8], width: usize, channels: usize) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,t,b"before_emit",true);
+    lgra_decision::put_limit(&mut d,t,&limit);
+    cert_value::put_text(&mut d,t,b"index",b"usize");
+    if tree[0] == TABLE {
+        let all = stops(&mut d,&tree,width,channels);
+        cert_value::member(&mut d,t,b"tree",all);
+    } else {
+        let root = node(&mut d,&tree,0,width,channels,tree.len());
+        cert_value::member(&mut d,t,b"tree",root);
+    }
+    t
+}
+
+fn threshold(base: u64, offset: u64, row: &List, context: &List, k: &[u8]) -> Vec<u8> uses alloc {
+    let mut e = env();
+    set_number(&mut e,b"o",offset as usize);
+    if base == NO_BASE { return text(&e,b"@ousize"); }
+    let x = lgra_decision::operand(base,&row,&context,&k);
+    set(&mut e,b"x",&x);
+    text(&e,b"(@x as usize) + @ousize")
+}
+
+fn weighted(out: &mut Vec<u8>, names: &List, weights: u64) uses alloc {
+    for i in 0usize..entries(&names) {
+        let w = ordering::byte(weights,i);
+        if w == 0 { continue; }
+        let mut e = env();
+        let x = entry(&names,i);
+        set(&mut e,b"x",&x);
+        set_number(&mut e,b"w",w as usize);
+        say(&mut out,&e,b"(@x as usize) * @wusize + ");
+    }
+}
+
+// The validated offset leaves room even when every input byte is 255. The
+// order of the sum is the same for each step and before the loop.
+fn deadline(offset: u64, weights: u64, context_weights: u64, row: &List, context: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    weighted(&mut out,&context,context_weights);
+    weighted(&mut out,&row,weights);
+    cert_text::number(&mut out,offset);
+    put(&mut out,b"usize");
+    out
+}
+
+fn condition(kind: u64, a: u64, b: u64, extra: u64, row: &List, context: &List, k: &[u8]) -> Vec<u8> uses alloc {
+    if kind < MODULO { return lgra_decision::test_expression(kind,a,b,&row,&context,&k); }
+    let mut e = env();
+    set(&mut e,b"k",&k);
+    if kind == AT_LEAST {
+        let bound = threshold(a,b,&row,&context,&k);
+        set(&mut e,b"b",&bound);
+        return text(&e,b"@k >= @b");
+    }
+    if kind == DEADLINE {
+        let bound = deadline(a,b,extra,&row,&context);
+        set(&mut e,b"b",&bound);
+        return text(&e,b"@k >= @b");
+    }
+    if kind == MODULO {
+        let x = lgra_decision::operand(a,&row,&context,&k);
+        set(&mut e,b"x",&x);
+        set_number(&mut e,b"m",b as usize);
+        set_number(&mut e,b"r",extra as usize);
+        return text(&e,b"(@x % @mu8) == @ru8");
+    }
+    if kind == AT {
+        set_number(&mut e,b"n",a as usize);
+        return text(&e,b"@k == @nusize");
+    }
+    set_number(&mut e,b"n",1usize << (a as u32));
+    text(&e,b"(@k & @nusize) != 0")
+}
+
+// One column of a terminal state: the index, a byte of the row or a byte of
+// the context. With a limit the index is the answer and no column.
+fn column(keys: &[u64], id: usize, col: usize, channels: usize) -> u64 {
+    if col == 0 { return keys[id]; }
+    if col <= channels { return ordering::byte(keys[id+1],col-1); }
+    ordering::byte(keys[id+2],col-channels-1)
+}
+
+fn exact(keys: &[u64], id: usize, fields: &List, skip: usize, channels: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..entries(&fields) {
+        if i > 0 { put(&mut out,b" && "); }
+        let x = entry(&fields,i);
+        put(&mut out,&x);
+        put(&mut out,b" == ");
+        cert_text::number(&mut out,column(&keys,id,i+skip,channels));
+    }
+    out
+}
+
+// Sorted keys are lexicographic. Split on the first column in which the ends
+// differ and keep equal ranges together. A leaf still compares every column,
+// so states that were never seen always continue. With a limit the answer is
+// the earliest stop of the row and context, otherwise a Boolean.
+fn lookup(keys: &[u64], ids: &[usize], fields: &List, limit: &[u8], channels: usize, left: usize) -> Vec<u8>
+    uses alloc decreases left
+{
+    assert left > 0;
+    let skip = if limit.len() == 0 { 0usize } else { 1usize };
+    if ids.len() == 0 {
+        if skip == 0 { return copy(b"false"); }
+        return copy(&limit);
+    }
+    let mut e = env();
+    set(&mut e,b"n",&limit);
+    if ids.len() == 1 {
+        let check = exact(&keys,ids[0],&fields,skip,channels);
+        if skip == 0 { return check; }
+        set(&mut e,b"c",&check);
+        set_number(&mut e,b"i",keys[ids[0]] as usize);
+        return text(&e,b"if @c { @iusize } else { @n }");
+    }
+    let first = ids[0];
+    let last = ids[ids.len()-1];
+    let mut col = 0usize;
+    while col < entries(&fields) && column(&keys,first,col+skip,channels) == column(&keys,last,col+skip,channels) {
+        col += 1;
+    }
+    assert col < entries(&fields);
+    let middle = column(&keys,ids[ids.len()/2],col+skip,channels);
+    let mut pivot = middle;
+    if middle == column(&keys,first,col+skip,channels) { pivot = middle+1; }
+    let mut split = 0usize;
+    while split < ids.len() && column(&keys,ids[split],col+skip,channels) < pivot { split += 1; }
+    assert split > 0 && split < ids.len();
+    let below = lookup(&keys,&ids[0..split],&fields,&limit,channels,left-1);
+    let above = lookup(&keys,&ids[split..ids.len()],&fields,&limit,channels,left-1);
+    let name = entry(&fields,col);
+    set(&mut e,b"x",&name);
+    set_number(&mut e,b"v",pivot as usize);
+    set(&mut e,b"a",&below);
+    set(&mut e,b"b",&above);
+    text(&e,b"if @x < @v { @a } else { @b }")
+}
+
+fn expression_at(tree: &[u64], i: usize, row: &List, context: &List, k: &[u8], left: usize) -> Vec<u8>
+    uses alloc decreases left
+{
+    let at = 5*i;
+    if tree[at] == 1 { return copy(b"true"); }
+    if left == 0 || tree[at] == 0 { return copy(b"false"); }
+    let check = condition(tree[at],tree[at+1],tree[at+2],tree[at+4],&row,&context,&k);
+    let yes = expression_at(&tree,i+1,&row,&context,&k,left-1);
+    let no = expression_at(&tree,tree[at+3] as usize,&row,&context,&k,left-1);
+    lgra_decision::branch(&check,&yes,&no)
+}
+
+/// Whether to stop before row k.
+pub fn expression(tree: &[u64], row: &List, context: &List, k: &[u8]) -> Vec<u8> uses alloc {
+    if tree[0] != TABLE { return expression_at(&tree,0,&row,&context,&k,tree.len()); }
+    let mut fields = cert_text::list();
+    cert_text::push(&mut fields,&k);
+    lgra_text::extend(&mut fields,&row,0,entries(&row));
+    lgra_text::extend(&mut fields,&context,0,entries(&context));
+    let mut ids: Vec<usize> = vec_new();
+    for i in 1usize..tree.len()/3 { cell(&mut ids,3*i); }
+    lookup(&tree,&ids,&fields,b"",entries(&row),ids.len()+1)
+}
+
+/// Whether the number of rows is known from the first row. Only the channels
+/// that a guard reads need to keep their value. The others may change, also
+/// through one another.
+pub fn planned(tree: &[u64], model: &[u64]) -> bool {
+    let width = model[0] as usize;
+    if tree[0] == TABLE {
+        for c in 0usize..model[1] as usize { if !program::fixed(&model,width,c) { return false; } }
+        return true;
+    }
+    let mut tests = [0u64;252];
+    let n = match program::any_of(&tree,&mut tests) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    for i in 0usize..n {
+        let node = [tests[4*i],tests[4*i+1],tests[4*i+2],0u64,tests[4*i+3]];
+        if !program::can_precompute(&node,&model,width) { return false; }
+    }
+    true
+}
+
+// The earliest stop of each row and context, in the order of both.
+fn earliest(tree: &[u64]) -> Vec<usize> uses alloc {
+    let mut turned: Vec<u64> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut turned,tree.len());
+    assert room;
+    for i in 0usize..tree.len()/3 {
+        assert turned.len()+3 <= tree.len();
+        vec_push(&mut turned,tree[3*i]);
+        vec_push(&mut turned,tree[3*i+2]);
+        vec_push(&mut turned,tree[3*i+1]);
+        if i > 0 { cell(&mut ids,3*i); }
+    }
+    ordering::sort(&turned,&mut ids,true);
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        if out.len() > 0 {
+            let before = out[out.len()-1];
+            if tree[before+1] == tree[at+1] && tree[before+2] == tree[at+2] { continue; }
+        }
+        cell(&mut out,at);
+    }
+    out
+}
+
+fn table_count(code: &mut Vec<u8>, p: &[u8], tree: &[u64], row: &List, context: &List, limit: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let ids = earliest(&tree);
+    let mut fields = lgra_text::part(&row,0,entries(&row));
+    lgra_text::extend(&mut fields,&context,0,entries(&context));
+    let hit = lookup(&tree,&ids,&fields,&limit,entries(&row),ids.len()+1);
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"h",&hit);
+    set(&mut e,b"l",&limit);
+    line(&mut code,&e,b"let @pdeadline = @h;
+                let @puntil=if @pdeadline<@l { @pdeadline } else { @l };");
+    text(&e,b"@puntil")
+}
+
+/// Write the number of rows of a planned guard. The result names it.
+pub fn count(code: &mut Vec<u8>, p: &[u8], tree: &[u64], row: &List, context: &List, limit: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    if tree[0] == TABLE { return table_count(&mut code,&p,&tree,&row,&context,&limit); }
+    let mut tests = [0u64;252];
+    let found = match program::any_of(&tree,&mut tests) {
+        Some(n) => n,
+        None => 0usize,
+    };
+    let mut n = copy(&limit);
+    for i in 0usize..found {
+        let kind = tests[4*i];
+        let a = tests[4*i+1];
+        let b = tests[4*i+2];
+        let extra = tests[4*i+3];
+        let mut e = env();
+        set(&mut e,b"p",&p);
+        set(&mut e,b"n",&n);
+        set_number(&mut e,b"i",i);
+        if kind <= MODULO {
+            let check = condition(kind,a,b,extra,&row,&context,b"0usize");
+            set(&mut e,b"c",&check);
+            define(&mut e,b"h=if @c {0usize} else {@n}");
+        } else if kind == DEADLINE {
+            let bound = deadline(a,b,extra,&row,&context);
+            set(&mut e,b"h",&bound);
+        } else if kind == AT_LEAST {
+            let bound = threshold(a,b,&row,&context,b"0usize");
+            set(&mut e,b"h",&bound);
+        } else if kind == AT {
+            set_number(&mut e,b"x",a as usize);
+            define(&mut e,b"h=@xusize");
+        } else {
+            set_number(&mut e,b"x",1usize << (a as u32));
+            define(&mut e,b"h=@xusize");
+        }
+        line(&mut code,&e,b"let @phit@i = @h;
+            let @puntil@i=if @phit@i<@n { @phit@i } else { @n };");
+        let next = text(&e,b"@puntil@i");
+        cert_text::reset(&mut n,&next);
+    }
+    n
+}

@@ -1,0 +1,234 @@
+use ml_model_local_window::{POWERS, RESPONSES, add, no_sums};
+use ml_vec::{extend, filled, push};
+
+/// The number of observations in a leaf.
+const LEAF: usize = 32;
+
+/// The sums of a block.
+const SIZE: usize = 20;
+
+/// The sums of `s` for the distance `alpha + beta u` in place of `u`.
+fn moved(s: Sums, alpha: f64, beta: f64) -> Sums {
+    let mut t = s;
+    let mut p = 1.0;
+    for k in 0..13usize {
+        t.weights[k] = t.weights[k] * p;
+        if k < 7 {
+            t.responses[k] = t.responses[k] * p;
+        }
+        p = p * beta;
+    }
+    for i in 0..12usize {
+        for j in 0..12 - i {
+            let k = 12 - j;
+            t.weights[k] = t.weights[k] + alpha * t.weights[k - 1];
+        }
+    }
+    for i in 0..6usize {
+        for j in 0..6 - i {
+            let k = 6 - j;
+            t.responses[k] = t.responses[k] + alpha * t.responses[k - 1];
+        }
+    }
+    t
+}
+
+fn together(a: Sums, b: Sums) -> Sums {
+    let mut t = a;
+    for k in 0..13usize {
+        t.weights[k] = t.weights[k] + b.weights[k];
+    }
+    for k in 0..7usize {
+        t.responses[k] = t.responses[k] + b.responses[k];
+    }
+    t
+}
+
+fn put(out: &mut Vec<f64>, s: Sums) -> Result<(), Error>
+    uses alloc
+{
+    let (a, b) = (s.weights, s.responses);
+    extend(&mut out, &a)?;
+    extend(&mut out, &b)
+}
+
+/// The sums of block `i`.
+fn taken(v: &[f64], i: usize) -> Sums {
+    let mut s = no_sums();
+    if i >= v.len() / SIZE {
+        return s;
+    }
+    let at = SIZE * i;
+    for k in 0..13usize {
+        if at + k < v.len() {
+            s.weights[k] = v[at + k];
+        }
+    }
+    for k in 0..7usize {
+        if at + 13 + k < v.len() {
+            s.responses[k] = v[at + 13 + k];
+        }
+    }
+    s
+}
+
+fn leaves(x: &[f64], w: &[f64], y: &[f64], t: &mut Tree) -> Result<(), Error>
+    uses alloc
+{
+    let n = x.len();
+    if w.len() != n || y.len() != n {
+        return Err(Error::Shape);
+    }
+    let whole = n / LEAF + (if n % LEAF == 0 { 0 } else { 1 });
+    for b in 0..whole {
+        let from = LEAF * b;
+        if from >= n {
+            break;
+        }
+        let end = if LEAF < n - from { from + LEAF } else { n };
+        let (low, high) = (x[from], x[end - 1]);
+        let middle = low + 0.5 * (high - low);
+        let radius = 0.5 * (high - low);
+        let mut s = no_sums();
+        for i in from..end {
+            let u = if radius > 0.0 { (x[i] - middle) / radius } else { 0.0 };
+            s = add(s, u, w[i], y[i]);
+        }
+        push(&mut t.middles, middle)?;
+        push(&mut t.radii, radius)?;
+        put(&mut t.sums, s)?;
+    }
+    Ok(())
+}
+
+/// Add the level above the blocks from `from` on. `ends` are the first and last places of these
+/// blocks.
+fn raise(t: &mut Tree, from: usize) -> Result<(), Error>
+    uses alloc
+{
+    let end = t.middles.len();
+    if from >= end {
+        return Ok(());
+    }
+    let n = end - from;
+    for i in 0..n / 2 + n % 2 {
+        let a = from +% 2 *% i;
+        if a >= t.middles.len() || a >= t.radii.len() {
+            break;
+        }
+        let (m1, r1) = (t.middles[a], t.radii[a]);
+        let first = taken(&t.sums, a);
+        let b = a +% 1;
+        if b < end && b < t.middles.len() && b < t.radii.len() {
+            let (m2, r2) = (t.middles[b], t.radii[b]);
+            let second = taken(&t.sums, b);
+            let (low, high) = (m1 - r1, m2 + r2);
+            let middle = low + 0.5 * (high - low);
+            let radius = 0.5 * (high - low);
+            let one = moved(first, (m1 - middle) / radius, r1 / radius);
+            let two = moved(second, (m2 - middle) / radius, r2 / radius);
+            push(&mut t.middles, middle)?;
+            push(&mut t.radii, radius)?;
+            put(&mut t.sums, together(one, two))?;
+        } else {
+            push(&mut t.middles, m1)?;
+            push(&mut t.radii, r1)?;
+            put(&mut t.sums, first)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn build(x: &[f64], w: &[f64], y: &[f64]) -> Result<Tree, Error> {
+    let mut t = Tree {
+        count: x.len(),
+        levels: vec_new(),
+        middles: vec_new(),
+        radii: vec_new(),
+        sums: vec_new(),
+    };
+    push(&mut t.levels, 0)?;
+    leaves(&x, &w, &y, &mut t)?;
+    let mut from: usize = 0;
+    for _level in 0..64u32 {
+        let end = t.middles.len();
+        if end <= from +% 1 {
+            break;
+        }
+        push(&mut t.levels, end)?;
+        raise(&mut t, from)?;
+        from = end;
+    }
+    Ok(t)
+}
+
+fn single(
+    s: Sums,
+    x: &[f64],
+    w: &[f64],
+    y: &[f64],
+    from: usize,
+    end: usize,
+    at: f64,
+    h: f64,
+) -> Sums {
+    let mut t = s;
+    if from <= end && end <= x.len() && w.len() == x.len() && y.len() == x.len() {
+        for i in from..end {
+            t = add(t, (x[i] - at) / h, w[i], y[i]);
+        }
+    }
+    t
+}
+
+/// The sums of a block about `at`.
+fn block(t: &Tree, level: usize, i: usize, at: f64, h: f64) -> Sums {
+    if level >= t.levels.len() {
+        return no_sums();
+    }
+    let b = t.levels[level] +% i;
+    if b >= t.middles.len() || b >= t.radii.len() {
+        return no_sums();
+    }
+    moved(taken(&t.sums, b), (t.middles[b] - at) / h, t.radii[b] / h)
+}
+
+pub fn sums(
+    t: &Tree,
+    x: &[f64],
+    w: &[f64],
+    y: &[f64],
+    from: usize,
+    end: usize,
+    at: f64,
+    h: f64,
+) -> Sums {
+    let n = x.len();
+    if from >= end || end > n {
+        return no_sums();
+    }
+    let mut a = from / LEAF + (if from % LEAF == 0 { 0 } else { 1 });
+    let mut b = end / LEAF;
+    if a >= b {
+        return single(no_sums(), &x, &w, &y, from, end, at, h);
+    }
+    let mut s = single(no_sums(), &x, &w, &y, from, LEAF *% a, at, h);
+    s = single(s, &x, &w, &y, LEAF *% b, end, at, h);
+    let mut level: usize = 0;
+    while a < b && level < 64
+        decreases 64 - level
+    {
+        if a % 2 == 1 {
+            s = together(s, block(&t, level, a, at, h));
+            a = a + 1;
+        }
+        if b % 2 == 1 {
+            b = b - 1;
+            s = together(s, block(&t, level, b, at, h));
+        }
+        a = a / 2;
+        b = b / 2;
+        level = level + 1;
+    }
+    s
+}

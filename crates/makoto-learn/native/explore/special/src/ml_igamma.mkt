@@ -1,0 +1,340 @@
+use ml_erf::normal_start;
+use ml_exp::exp;
+use ml_extended::{
+    complement,
+    exactly,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    rounded,
+    value,
+};
+use ml_gamma::{ln_gamma_one, ln_gamma_pair, stirling};
+use ml_log::{ln, log1p};
+use ml_real::{INFINITY, NAN, clamp};
+use ml_special_tables::{GAMMA_SERIES, ROOT_TAU_INVERSE};
+use ml_sum::{fast_two_sum, pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+use ml_transition::{deviance, first_correction, middle, near_middle};
+
+/// Above it, `e^-x` leaves no trace of `x^a` for any shape.
+const FAR: f64 = 1e150;
+
+/// Up to here in both arguments the power series is used.
+const NEAR: f64 = 1.5;
+
+pub fn shape(a: f64) -> bool {
+    a >= 1e-100 && a <= 1e100
+}
+
+/// The density and the deviance in its exponent.
+struct Density {
+    log: Pair,
+    factor: Pair,
+    deviance: Pair,
+}
+
+fn density(a: f64, x: Pair, d: Pair) -> Density {
+    let e = deviance(exactly(a), x, negated(d));
+    let root = pair_mul(
+        pair_sqrt(exactly(a)),
+        Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+    );
+    Density { log: negated(pair_add(e, stirling(exactly(a)))), factor: root, deviance: e }
+}
+
+/// `ln gamma(1 + a)` with a relative error that stays small for small `a`.
+fn ln_gamma_above(a: f64) -> Pair {
+    if a <= 0.5 { ln_gamma_one(exactly(a)) } else { ln_gamma_pair(two_sum(1.0, a)) }
+}
+
+pub fn gamma_density(a: f64, x: Pair) -> Tail {
+    if x.hi > FAR {
+        return Tail { log: negated(x), factor: exactly(1.0) };
+    }
+    if a < 1.0 {
+        // a x^a e^-x / gamma(1 + a).
+        let l = pair_add(pair_mul(exactly(a), ln_extended(x)), negated(ln_gamma_above(a)));
+        return Tail { log: pair_add(l, negated(x)), factor: exactly(a) };
+    }
+    let p = density(a, x, pair_add(x, exactly(-a)));
+    Tail { log: p.log, factor: p.factor }
+}
+
+/// `1 / (a + 1) - x / 2 (1 / (a + 2) - x / 3 (1 / (a + 3) - ..))` for `x < 1.5`.
+fn series(a: f64, x: Pair) -> Pair {
+    let mut s: f64 = 0.0;
+    for k in 0..19u32 {
+        let n = (24 - k) as f64;
+        s = 1.0 / (a + n) - x.hi / (n + 1.0) * s;
+    }
+    let mut p = exactly(s);
+    for k in 0..5u32 {
+        let n = (5 - k) as f64;
+        let first = pair_div(exactly(1.0), two_sum(n, a));
+        p = pair_add(first, negated(pair_mul(pair_div(x, exactly(n + 1.0)), p)));
+    }
+    p
+}
+
+/// Both arguments are below 1.5. With `e^l = x^a / gamma(1 + a)`, `P = e^l (1 - a x s)`.
+fn near_zero(a: f64, x: Pair, upper: bool) -> Place {
+    let l = pair_add(pair_mul(exactly(a), ln_extended(x)), negated(ln_gamma_above(a)));
+    let rest = pair_mul(exactly(a), pair_mul(x, series(a, x)));
+    let density = Tail { log: pair_add(l, negated(x)), factor: exactly(a) };
+    if !upper {
+        let t = Tail { log: l, factor: pair_add(exactly(1.0), negated(rest)) };
+        return Place { tail: t, density: density };
+    }
+    // 1 - P without cancellation, also when `a` is tiny and both terms are of its size.
+    let less = expm1_extended(l);
+    let whole = pair_mul(pair_add(exactly(1.0), less), rest);
+    let t = Tail { log: exactly(0.0), factor: pair_add(whole, negated(less)) };
+    Place { tail: t, density: density }
+}
+
+/// One step of a continued fraction `b0 + a1 / (b1 + a2 / (b2 + ..))`.
+struct Step {
+    a: Pair,
+    b: Pair,
+}
+
+/// How many steps are taken with pairs.
+const PAIRS: u32 = 8;
+
+/// The sum of a fraction stops where a step changes it by less than `2^-60`. The steps after
+/// it add up to a few times as much.
+const ENOUGH: f64 = 8.673617379884035e-19;
+
+/// The reciprocal of the end of the fraction for `Q`, from the step `PAIRS` on. Steed's method
+/// turns the fraction into a sum whose terms have a small relative error.
+fn upper_end(a: f64, d: f64) -> f64 {
+    let mut n = PAIRS as f64;
+    let mut last = 1.0 / (d + 1.0 + 2.0 * n);
+    let mut term = last;
+    let mut sum = last;
+    for _step in 0..400u32 {
+        n = n + 1.0;
+        let p = n * (a - n) * last;
+        last = 1.0 / (d + 1.0 + 2.0 * n + p);
+        term = -(p * last) * term;
+        sum = sum + term;
+        if f64_abs(term) < ENOUGH * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// `density / Q` for `d = x - a > 0`.
+fn upper_fraction(a: f64, d: Pair) -> Pair {
+    let mut f = exactly(upper_end(a, d.hi));
+    for k in 0..PAIRS {
+        let n = (PAIRS - k) as f64;
+        let p = pair_mul(exactly(n), two_sum(a, -n));
+        let q = pair_add(pair_add(d, exactly(2.0 * n - 1.0)), pair_mul(p, f));
+        f = if n > 1.0 { pair_div(exactly(1.0), q) } else { q };
+    }
+    f
+}
+
+/// Step `n` of the fraction for `P`, where `d = a - x`:
+/// `(a + n - 1) n q^2` and `n + n q + (a + n) (d + 1 + 2 n) / (a + 2 n + 1)` with
+/// `q = x / (a + 2 n - 1)`.
+fn lower_step(a: f64, x: Pair, d: Pair, n: f64) -> Step {
+    let last = pair_div(
+        pair_mul(two_sum(a, n), pair_add(d, exactly(1.0 + 2.0 * n))),
+        two_sum(a, 2.0 * n + 1.0),
+    );
+    if n == 0.0 {
+        return Step { a: exactly(0.0), b: last };
+    }
+    let q = pair_div(x, two_sum(a, 2.0 * n - 1.0));
+    let square = pair_mul(pair_mul(q, q), exactly(n));
+    let b = pair_add(pair_add(exactly(n), pair_mul(q, exactly(n))), last);
+    Step { a: pair_mul(two_sum(a, n - 1.0), square), b: b }
+}
+
+fn lower_end(a: f64, x: f64, d: f64) -> f64 {
+    let mut n = PAIRS as f64;
+    let mut last = 1.0
+        / (n
+            + n * (x / (a + 2.0 * n - 1.0))
+            + (a + n) * ((d + 1.0 + 2.0 * n) / (a + 2.0 * n + 1.0)));
+    let mut term = last;
+    let mut sum = last;
+    for _step in 0..400u32 {
+        n = n + 1.0;
+        let r = x / (a + 2.0 * n - 1.0);
+        let p = (a + n - 1.0) * n * (r * r) * last;
+        last = 1.0 / (n + n * r + (a + n) * ((d + 1.0 + 2.0 * n) / (a + 2.0 * n + 1.0)) + p);
+        term = -(p * last) * term;
+        sum = sum + term;
+        if f64_abs(term) < ENOUGH * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// `density / P` for `d = a - x > 0`.
+fn lower_fraction(a: f64, x: Pair, d: Pair) -> Pair {
+    let mut f = exactly(lower_end(a, x.hi, d.hi));
+    let mut p = lower_step(a, x, d, PAIRS as f64).a;
+    for k in 0..PAIRS {
+        let s = lower_step(a, x, d, (PAIRS - 1 - k) as f64);
+        let q = pair_add(s.b, pair_mul(p, f));
+        f = if k + 1 < PAIRS { pair_div(exactly(1.0), q) } else { q };
+        p = s.a;
+    }
+    f
+}
+
+/// A tail and the density at the same place.
+struct Place {
+    tail: Tail,
+    density: Tail,
+}
+
+fn place(a: f64, x: Pair, upper: bool) -> Place {
+    if x.hi <= 0.0 {
+        let t = Tail { log: exactly(0.0), factor: exactly(if upper { 1.0 } else { 0.0 }) };
+        return Place { tail: t, density: t };
+    }
+    if x.hi > FAR {
+        let t = Tail { log: negated(x), factor: exactly(1.0) };
+        return Place { tail: if upper { t } else { complement(t) }, density: t };
+    }
+    if a < NEAR && x.hi < NEAR {
+        return near_zero(a, x, upper);
+    }
+    let d = pair_add(x, exactly(-a));
+    let above: bool = d.hi > 0.0;
+    if a < 1.0 {
+        let p = gamma_density(a, x);
+        let t = Tail { log: p.log, factor: pair_div(p.factor, upper_fraction(a, d)) };
+        return Place { tail: if upper { t } else { complement(t) }, density: p };
+    }
+    let p = density(a, x, d);
+    let q = Tail { log: p.log, factor: p.factor };
+    if near_middle(a, p.deviance) {
+        let g = GAMMA_SERIES;
+        let first = first_correction(exactly(1.0), exactly(a));
+        let t = middle(p.deviance, above, a, &g, first, stirling(exactly(a)).hi, upper);
+        return Place { tail: t, density: q };
+    }
+    let f = if above { upper_fraction(a, d) } else { lower_fraction(a, x, negated(d)) };
+    let t = Tail { log: p.log, factor: pair_div(p.factor, f) };
+    Place { tail: if above == upper { t } else { complement(t) }, density: q }
+}
+
+pub fn gamma_tail(a: f64, x: Pair, upper: bool) -> Tail {
+    place(a, x, upper).tail
+}
+
+/// Whether the arguments of `P` and `Q` are in their domain.
+fn inside(a: f64, x: f64) -> bool {
+    shape(a) && x >= 0.0
+}
+
+pub fn gamma_p(a: f64, x: f64) -> f64 {
+    if inside(a, x) { rounded(gamma_tail(a, exactly(x), false)) } else { NAN }
+}
+
+pub fn gamma_q(a: f64, x: f64) -> f64 {
+    if inside(a, x) { rounded(gamma_tail(a, exactly(x), true)) } else { NAN }
+}
+
+pub fn gamma_tail_near_zero(a: f64, ln_x: Pair, upper: bool) -> Tail {
+    let l = pair_add(pair_mul(exactly(a), ln_x), negated(ln_gamma_above(a)));
+    if upper {
+        return Tail { log: exactly(0.0), factor: negated(expm1_extended(l)) };
+    }
+    Tail { log: l, factor: exactly(1.0) }
+}
+
+/// The logarithm of a first guess for `gamma_quantile`, where the wanted tail is `e^l`.
+fn start(a: f64, l: f64, upper: bool) -> f64 {
+    if a < NEAR {
+        let g = ln_gamma_above(a).hi;
+        let other = log1p(-exp(l));
+        // P is close to x^a / gamma(1 + a) for small `x`.
+        let w = ((if upper { other } else { l }) + g) / a;
+        if w < 0.0 {
+            return w;
+        }
+        // Q is close to x^(a - 1) e^-x / gamma(a) for large `x`.
+        let y = ln(a) - g - (if upper { l } else { other });
+        return if y > 1.0 { ln(y + (a - 1.0) * ln(y)) } else { 0.0 };
+    }
+    // The cube root of a gamma number is nearly normal (Wilson and Hilferty).
+    let c = 1.0 / (9.0 * a);
+    let z = normal_start(l);
+    let r = 1.0 - c + (if upper { z } else { -z }) * f64_sqrt(c);
+    if r > 0.3 {
+        return ln(a * (r * r * r));
+    }
+    (l + ln_gamma_above(a).hi) / a
+}
+
+/// The `x` at which the tail is `e^l`, for `l <= ln(1/2)` or a little more. The logarithm of
+/// the tail is a concave function of `ln x`, so Newton's method converges from every start.
+/// Near the solution each step takes the curvature into account, and the error of the last
+/// one is of third order.
+fn solve(a: f64, l: Pair, upper: bool) -> Tail {
+    let w = start(a, l.hi, upper);
+    if w < -650.0 {
+        // Here P is x^a / gamma(1 + a).
+        let p = if upper {
+            log1p_extended(negated(value(Tail { log: l, factor: exactly(1.0) })))
+        } else {
+            l
+        };
+        let log = pair_div(pair_add(p, ln_gamma_above(a)), exactly(a));
+        return Tail { log: log, factor: exactly(1.0) };
+    }
+    let mut x = exp(w);
+    let sign = if upper { -1.0 } else { 1.0 };
+    for _step in 0..200u32 {
+        let p = place(a, exactly(x), upper);
+        let tail = pair_add(p.tail.log, ln_extended(p.tail.factor));
+        let miss = pair_add(tail, negated(l)).hi;
+        // The tail divided by the density.
+        let m = exp(pair_add(p.tail.log, negated(p.density.log)).hi)
+            * (p.tail.factor.hi / p.density.factor.hi);
+        let t = sign * m * miss;
+        let bend = 0.5 * ((a - x) - sign / m) * t * t;
+        if f64_abs(miss) < 1e-7 {
+            let d = -t - bend;
+            return Tail { log: exactly(0.0), factor: fast_two_sum(x, x * (d + 0.5 * d * d)) };
+        }
+        let step = -t - (if f64_abs(miss) < 0.5 { bend } else { 0.0 });
+        x = x * exp(clamp(step, -4.0, 4.0));
+    }
+    Tail { log: exactly(0.0), factor: exactly(x) }
+}
+
+pub fn gamma_quantile(a: f64, p: Pair, rest: Pair, upper: bool) -> Tail {
+    if p.hi <= 0.0 || rest.hi <= 0.0 {
+        let x = if (p.hi <= 0.0) == upper { INFINITY } else { 0.0 };
+        return Tail { log: exactly(0.0), factor: exactly(x) };
+    }
+    // The smaller probability decides.
+    if p.hi <= 0.5 { solve(a, ln_extended(p), upper) } else { solve(a, ln_extended(rest), !upper) }
+}
+
+/// The quantile for a probability that is a number.
+fn inverse(a: f64, p: f64, upper: bool) -> f64 {
+    if !(shape(a) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    rounded(gamma_quantile(a, exactly(p), two_sum(1.0, -p), upper))
+}
+
+pub fn gamma_p_inv(a: f64, p: f64) -> f64 {
+    inverse(a, p, false)
+}
+
+pub fn gamma_q_inv(a: f64, q: f64) -> f64 {
+    inverse(a, q, true)
+}

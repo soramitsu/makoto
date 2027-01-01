@@ -1,0 +1,80 @@
+// Assemble the selected package's report only after verification. The
+// selection loop retains the winning snapshot and its matching node IDs.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::member;
+use cert_value::put_text;
+use lpkg_options::Options;
+use ltrain_selection::Trials;
+
+pub struct Checked {
+    pub attempt: usize,
+    pub input: Vec<u8>,
+    pub output: Vec<u8>,
+    pub review: Vec<u8>,
+    pub obligations: usize,
+    pub assumptions: usize,
+    pub model: usize,
+    pub validation: usize,
+    pub equivalence: usize,
+}
+
+fn object(d: &Doc, n: usize) -> bool {
+    n < cert_value::count(&d) && cert_value::kind(&d,n) == cert_value::TABLE
+}
+
+fn objective(o: &Options) -> Vec<u8> uses alloc {
+    if o.warm_start { return cert_text::copy(b"time-to-target"); }
+    if o.keys.len() > 0 { return cert_text::copy(b"latency"); }
+    cert_text::word(&lpkg_options::OBJECTIVE_NAMES,o.objective)
+}
+
+// identity is the unprefixed teacher closure digest. Only a generated
+// declaration has a contract label. Table fitting uses lex_report instead.
+pub fn make(d: &mut Doc, o: &Options, trials: &Trials, checked: &Checked,
+            identity: &[u8], contract: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut teacher = cert_text::copy(b"sha256:");
+    put(&mut teacher,&identity);
+    let requested = o.equivalence.len() != 0;
+    let certificate = checked.equivalence;
+    if o.problem.len() != 0 || o.item.len() == 0 || o.target.len() == 0
+        || !cert_digest::is_digest(&teacher) || !cert_digest::is_digest(&checked.input)
+        || !cert_digest::is_digest(&checked.output) || !cert_digest::is_digest(&checked.review)
+        || !object(&d,checked.model) || !object(&d,checked.validation)
+        || requested != (certificate != NONE) || requested && !object(&d,certificate)
+        || trials.warm != o.warm_start || checked.attempt != trials.winner {
+        put(&mut problem,b"incomplete or inconsistent checked candidate");
+        return NONE;
+    }
+    let root = cert_value::table(&mut d);
+    if !ltrain_selection::finish(&trials,&mut d,root,&mut problem) { return NONE; }
+    let name = cert_text::fill(b"{}::{}",&o.module,&o.item,b"");
+    let target = cert_text::fill(b"{}::{}",&o.target_module,&o.target,b"");
+    let optimize = objective(&o);
+    put_text(&mut d,root,b"schema",b"makoto.learn.v1");
+    put_text(&mut d,root,b"item",&name);
+    put_text(&mut d,root,b"as",&target);
+    put_text(&mut d,root,b"teacher_model",&teacher);
+    put_text(&mut d,root,b"optimize",&optimize);
+    put_text(&mut d,root,b"input_sources",&checked.input);
+    put_text(&mut d,root,b"output_sources",&checked.output);
+    put_text(&mut d,root,b"review_digest",&checked.review);
+    let goals = cert_value::put_table(&mut d,root,b"proof");
+    lbench_json::put_count(&mut d,goals,b"obligations",checked.obligations as u64);
+    lbench_json::put_count(&mut d,goals,b"assumptions",checked.assumptions as u64);
+    member(&mut d,root,b"model",checked.model);
+    member(&mut d,root,b"validation",checked.validation);
+    if contract.len() > 0 {
+        let generated = cert_value::put_table(&mut d,root,b"generated_target");
+        put_text(&mut d,generated,b"contract",&contract);
+    }
+    if requested { member(&mut d,root,b"equivalence",certificate); }
+    root
+}
+
+pub fn saved(d: &Doc, report: usize) -> Vec<u8> uses alloc {
+    let mut out = lbench_json::pretty(&d,report);
+    cert_text::byte(&mut out,10);
+    out
+}

@@ -1,0 +1,387 @@
+// The records of built-in operations (ch. 03 sections 5 and 6.2, codes
+// E0914 and E0925). The five output records keep their numbers. Later come
+// at most one record of each input or 0.1 host operation in its exact 0.1
+// form, and the 0.2 records. Those follow every user function in strictly
+// increasing order of name, and each is called somewhere.
+use core_types::append;
+use core_types::append_byte;
+use core_types::effect_bit;
+use core_types::effect_name;
+use core_types::effect_set;
+use core_types::fits_signature;
+use core_types::host_effects;
+use core_types::host_name;
+use core_types::instance_name;
+use core_types::intrinsic_02;
+use core_types::intrinsic_arity;
+use core_types::intrinsic_effects;
+use core_types::intrinsic_name;
+use core_types::is_plain_record;
+use core_types::put;
+use core_types::put_name;
+use core_types::put_word;
+use core_types::statements;
+use core_types::sync_atomic;
+use val_diag::Check;
+use val_diag::close;
+use val_diag::enter;
+use val_diag::err;
+use val_diag::insert;
+use val_diag::is_dummy;
+use val_diag::open;
+use val_diag::reset;
+use val_diag::say;
+use val_types::EXEC;
+use val_types::SLICE;
+use val_types::is_copy;
+use val_types::is_linear;
+use val_types::strip_tag;
+use val_types::wf_ty;
+use val_spec::PARAMS;
+use val_spec::over;
+use val_spec::prop;
+use image::Image;
+use image::get;
+use image::is_text;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::CLAUSEORIGIN_INTRINSIC;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CLEAR_REGISTERS;
+use core_ids::FUNC_CONTRACT_CASES;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INLINE_ALWAYS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::HEAPOP_BOXTRYNEW;
+use core_ids::HEAPOP_SHAREDTRYNEW;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECTRUNCATE;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_READBYTE;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_MUTABLE;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALDECL_SPAN;
+use core_ids::LOCALDECL_TY;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::SOURCEORIGIN_NAME;
+use core_ids::SOURCEORIGIN_SHADOW;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMT_KIND;
+use core_ids::SYNCOP_ATOMICFETCHADDWRAP;
+use core_ids::SYNCOP_TASKDETACH;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_BOX;
+use core_ids::TY_INT;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_TASK;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+
+const FIXED: usize = 5;
+
+pub fn intrinsic_records(p: &Image, v: &mut Check) uses alloc {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let n = len(&p,fns);
+    v.locals = 0;
+    for k in 0usize..FIXED {
+        if k < n && intrinsic_kind(&p,item(&p,fns,k)) == k as u64+1 && is_plain_record(&p,item(&p,fns,k)) { continue; }
+        open(&mut v,914,0);
+        if k < n { say(&p,&mut v,b"fns[%n] (%q) is not the exact record of intrinsic ",k as u64,get(&p,item(&p,fns,k),FUNC_NAME),0); }
+        else { say(&p,&mut v,b"fns[%n] must be the record of intrinsic ",k as u64,0,0); }
+        put_word(b"PrintInt PrintUint PrintBool PrintStr Println",k as u64,&mut v.text);
+        if k < n { say(&p,&mut v,b" (module `@builtin`, its source name, public, not a test, Span::DUMMY, effect io, no contract, no body, parameter `x` as local 0 where it has one)",0,0,0); }
+        close(&mut v);
+    }
+    let mut called: Vec<u8> = vec_new();
+    for i in 0usize..n { append_byte(&mut called,0u8); }
+    for i in 0usize..n {
+        let body = get(&p,item(&p,fns,i),FUNC_BODY);
+        if body == 0 { continue; }
+        let mut all: Vec<u64> = vec_new();
+        statements(&p,body-1,&mut all);
+        for j in 0usize..all.len() {
+            let kind = get(&p,all[j],STMT_KIND);
+            if tag(&p,kind) != STMTKIND_CALL { continue; }
+            let f = payload(&p,get(&p,payload(&p,kind),STMTCALL_CALLEE));
+            if f < n as u64 { called[f as usize] = 1; }
+        }
+    }
+    // The input and host operations met so far, and the last 0.2 record.
+    let mut met: Vec<u64> = vec_new();
+    let mut last = 0u64;
+    for i in FIXED..n {
+        let f = item(&p,fns,i);
+        let k = i as u64;
+        let name = get(&p,f,FUNC_NAME);
+        let span = get(&p,f,FUNC_SPAN);
+        let slot = get(&p,f,FUNC_INTRINSIC);
+        if slot == 0 {
+            if last != 0 { err(&p,&mut v,925,span,b"fns[%n] (%q): a user function follows the 0.2 intrinsic record %q; those records come after every user function",k,name,last); }
+            continue;
+        }
+        let op = slot-1;
+        let kind = tag(&p,op);
+        if kind < FIXED as u64 { err(&p,&mut v,914,span,b"fns[%n] (%q) duplicates the fixed record of %b",k,name,op); continue; }
+        let same = kind*256+(if kind == INTRINSIC_HOST { payload(&p,op) } else { 0 });
+        let mut again = false;
+        for j in 0usize..met.len() { if met[j] == same { again = true; } }
+        let prior = (kind == INTRINSIC_READBYTE || kind == INTRINSIC_HOST) && !intrinsic_02(&p,op) && is_plain_record(&p,f);
+        if prior || kind == INTRINSIC_READBYTE {
+            if !prior || again { err(&p,&mut v,914,span,b"fns[%n] (%q) is an invalid or duplicate input intrinsic",k,name,0); }
+            append(&mut met,same);
+            continue;
+        }
+        if last != 0 && !name_before(&p,last,name) {
+            err(&p,&mut v,925,span,b"fns[%n] (%q): 0.2 intrinsic records must be in strictly increasing order of name (after %q)",k,name,last);
+        }
+        last = name;
+        if called[i] == 0 { err(&p,&mut v,925,span,b"fns[%n] (%q): the record of an intrinsic that is never called",k,name,0); }
+        if kind == INTRINSIC_HOST {
+            if again {
+                open(&mut v,925,span);
+                say(&p,&mut v,b"fns[%n] (%q): a second record of host operation ",k,name,0);
+                host_name(payload(&p,op),&mut v.text);
+                close(&mut v);
+            }
+            append(&mut met,same);
+            host_record(&p,&mut v,k,f,op);
+        } else if kind == INTRINSIC_HEAP || kind == INTRINSIC_SYNC { family_record(&p,&mut v,k,f,op); }
+        else if !is_plain_record(&p,f) {
+            err(&p,&mut v,925,span,b"fns[%n] (%q) is not the exact record of %b (one parameter, effect io, no contract)",k,name,op);
+        }
+    }
+}
+
+// The operation of a function plus one, zero for none.
+fn intrinsic_kind(p: &Image, f: u64) -> u64 {
+    let slot = get(&p,f,FUNC_INTRINSIC);
+    if slot == 0 { 0 } else { tag(&p,slot-1)+1 }
+}
+
+// Whether the full text of name a sorts strictly before that of b.
+fn name_before(p: &Image, a: u64, b: u64) -> bool uses alloc {
+    let mut x: Vec<u8> = vec_new();
+    let mut y: Vec<u8> = vec_new();
+    put_name(&p,a,&mut x);
+    put_name(&p,b,&mut y);
+    let n = if x.len() < y.len() { x.len() } else { y.len() };
+    for i in 0usize..n { if x[i] != y[i] { return x[i] < y[i]; } }
+    x.len() < y.len()
+}
+
+// A message about record k, a = k and b = its name.
+fn bad(p: &Image, v: &mut Check, k: u64, f: u64, text: &[u8]) uses alloc {
+    open(&mut v,925,get(&p,f,FUNC_SPAN));
+    say(&p,&mut v,b"fns[%n] (%q): ",k,get(&p,f,FUNC_NAME),0);
+    say(&p,&mut v,&text,0,0,0);
+    close(&mut v);
+}
+
+// The shape that every 0.2 record shares. Its clauses are typed over the
+// parameters, and `result` and `old` in ensures clauses.
+fn record_shape(p: &Image, v: &mut Check, k: u64, f: u64) -> bool uses alloc {
+    let locals = get(&p,f,FUNC_LOCALS);
+    let params = get(&p,f,FUNC_PARAMS);
+    let pres = get(&p,f,FUNC_REQUIRES);
+    let posts = get(&p,f,FUNC_ENSURES);
+    let mut ok = true;
+    if !is_text(&p,get(&p,get(&p,f,FUNC_NAME),QNAME_MODULE),b"@builtin") {
+        bad(&p,&mut v,k,f,b"an intrinsic record lives in module `@builtin`");
+        ok = false;
+    }
+    let mut plain_flags = get(&p,f,FUNC_PUBLIC) == 1 && is_dummy(&p,get(&p,f,FUNC_SPAN));
+    let zero: [usize; 7] = [FUNC_TEST,FUNC_INLINE_ALWAYS,FUNC_CLEAR_REGISTERS,FUNC_CONTRACT_CASES,FUNC_PARTIAL,FUNC_BODY,FUNC_DECREASES];
+    for i in 0usize..7 { if get(&p,f,zero[i]) != 0 { plain_flags = false; } }
+    if !plain_flags {
+        bad(&p,&mut v,k,f,b"an intrinsic record is public, not a test, not inline, does not clear registers, not partial, has no body, no `decreases` and `Span::DUMMY`");
+        ok = false;
+    }
+    let mut formals = len(&p,locals) == len(&p,params);
+    for i in 0usize..len(&p,params) {
+        let prm = item(&p,params,i);
+        if get(&p,prm,PARAM_LOCAL) != i as u64 || get(&p,prm,PARAM_MODE) == PARAMMODE_GHOST { formals = false; }
+    }
+    if !formals {
+        bad(&p,&mut v,k,f,b"the locals of an intrinsic record are exactly its executable parameters, as locals 0..n in order");
+        ok = false;
+    }
+    let mut decls = true;
+    reset(&mut v.once);
+    for i in 0usize..len(&p,locals) {
+        let d = item(&p,locals,i);
+        let origin = get(&p,d,LOCALDECL_ORIGIN);
+        let mut fine = get(&p,d,LOCALDECL_GHOST) == 0 && get(&p,d,LOCALDECL_MUTABLE) == 0 && is_dummy(&p,get(&p,d,LOCALDECL_SPAN));
+        if tag(&p,origin) != LOCALORIGIN_SOURCE || get(&p,payload(&p,origin),SOURCEORIGIN_SHADOW) != 0 { fine = false; }
+        else if !insert(&mut v.once,get(&p,payload(&p,origin),SOURCEORIGIN_NAME)) { fine = false; }
+        if !fine { decls = false; }
+    }
+    if !decls {
+        bad(&p,&mut v,k,f,b"each parameter is an immutable, non-ghost `Source` local with shadow 0, a distinct name and `Span::DUMMY`");
+        ok = false;
+    }
+    let mut origins = true;
+    for i in 0usize..len(&p,pres) { if get(&p,item(&p,pres,i),CLAUSE_ORIGIN) != CLAUSEORIGIN_INTRINSIC { origins = false; } }
+    for i in 0usize..len(&p,posts) { if get(&p,item(&p,posts,i),CLAUSE_ORIGIN) != CLAUSEORIGIN_INTRINSIC { origins = false; } }
+    if !origins {
+        bad(&p,&mut v,k,f,b"every clause of an intrinsic record has origin `Intrinsic`");
+        ok = false;
+    }
+    if !ok { return false; }
+    enter(&p,&mut v,get(&p,f,FUNC_NAME),locals);
+    reset(&mut v.seen);
+    let mut cx = over(PARAMS,len(&p,params));
+    for i in 0usize..len(&p,pres) { prop(&p,&mut v,cx,get(&p,item(&p,pres,i),CLAUSE_PROP),b"requires clause"); }
+    cx.old_ok = 1;
+    let op = get(&p,f,FUNC_INTRINSIC)-1;
+    if tag(&p,op) == INTRINSIC_HEAP { cx.heap_post = payload(&p,op)+1; }
+    if tag(&p,get(&p,f,FUNC_RET)) != TY_UNIT { cx.ret = get(&p,f,FUNC_RET); }
+    for i in 0usize..len(&p,posts) { prop(&p,&mut v,cx,get(&p,item(&p,posts,i),CLAUSE_PROP),b"ensures clause"); }
+    true
+}
+
+// The names of an effect set in brackets.
+fn put_effects(set: u64, out: &mut Vec<u8>) uses alloc {
+    let mut some = false;
+    put(&mut out,b"[");
+    for e in 0u64..8 {
+        if set & effect_bit(e) == 0 { continue; }
+        if some { put(&mut out,b", "); }
+        effect_name(e,&mut out);
+        some = true;
+    }
+    put(&mut out,b"]");
+}
+
+// Whether a list of effects is exactly a set of at most one effect.
+fn has_effects(p: &Image, f: u64, set: u64) -> bool {
+    let list = get(&p,f,FUNC_EFFECTS);
+    effect_set(&p,list) == set && len(&p,list) == (if set == 0 { 0usize } else { 1usize })
+}
+
+// A host record in its 0.2 form: the formals and result of its table entry
+// and its own effect. Parameter names are free.
+fn host_record(p: &Image, v: &mut Check, k: u64, f: u64, op: u64) uses alloc {
+    if !record_shape(&p,&mut v,k,f) { return; }
+    let mut name: Vec<u8> = vec_new();
+    host_name(payload(&p,op),&mut name);
+    let set = host_effects(payload(&p,op));
+    let named = is_text(&p,get(&p,get(&p,f,FUNC_NAME),QNAME_NAME),&name);
+    if named && fits_signature(&p,op,0,f,false) && has_effects(&p,f,set) { return; }
+    open(&mut v,925,get(&p,f,FUNC_SPAN));
+    say(&p,&mut v,b"fns[%n] (%q): not the 0.2 record of host operation ",k,get(&p,f,FUNC_NAME),0);
+    put(&mut v.text,&name);
+    say(&p,&mut v,b" (its formals and result from the host table, effects ",0,0,0);
+    put_effects(set,&mut v.text);
+    put(&mut v.text,b")");
+    close(&mut v);
+}
+
+// The type argument of an instantiation, found among the types of the
+// record and the types inside them. Zero when none fits.
+fn type_argument(p: &Image, f: u64, op: u64) -> u64 uses alloc {
+    let locals = get(&p,f,FUNC_LOCALS);
+    let n = len(&p,locals);
+    for i in 0usize..n+1 {
+        let mut at = if i < n { get(&p,item(&p,locals,i),LOCALDECL_TY) } else { get(&p,f,FUNC_RET) };
+        for depth in 0usize..3 {
+            if fits_signature(&p,op,at,f,true) { return at; }
+            let k = tag(&p,at);
+            if k != TY_OPTION && k != TY_SLICE && k != TY_BOX && k != TY_VEC && k != TY_SHARED && k != TY_MUTEX && k != TY_ATOMIC && k != TY_TASK { break; }
+            at = payload(&p,at);
+        }
+    }
+    0
+}
+
+// Truncation drops the suffix, a failed allocation drops the input and
+// detaching drops the task result. None may discard a linear value.
+fn admissible(p: &Image, v: &Check, op: u64, t: u64) -> bool {
+    let k = payload(&p,op);
+    if tag(&p,op) == INTRINSIC_HEAP {
+        if k == HEAPOP_VECEXTENDFROMSLICE { return is_copy(&p,&v,t); }
+        if k == HEAPOP_VECTRUNCATE || k == HEAPOP_BOXTRYNEW || k == HEAPOP_SHAREDTRYNEW { return !is_linear(&p,&v,t); }
+        return true;
+    }
+    if k == SYNCOP_ATOMICFETCHADDWRAP { return tag(&p,t) == TY_INT; }
+    if sync_atomic(k) { return strip_tag(&p,t) == TY_INT; }
+    k != SYNCOP_TASKDETACH || !is_linear(&p,&v,t)
+}
+
+// The record of one instantiation of a heap, task, lock or atomic family,
+// compared with the schema at the type argument that its types show.
+fn family_record(p: &Image, v: &mut Check, k: u64, f: u64, op: u64) uses alloc {
+    if !record_shape(&p,&mut v,k,f) { return; }
+    let span = get(&p,f,FUNC_SPAN);
+    let name = get(&p,f,FUNC_NAME);
+    let mut source: Vec<u8> = vec_new();
+    intrinsic_name(&p,op,&mut source);
+    let one = intrinsic_arity(&p,op) == 1;
+    let t = if one { type_argument(&p,f,op) } else { 0 };
+    let fits = if one { t != 0 } else { fits_signature(&p,op,0,f,true) };
+    if !fits {
+        open(&mut v,925,span);
+        say(&p,&mut v,b"fns[%n] (%q): the parameters (modes, types, names) and result match no instantiation of `",k,name,0);
+        put(&mut v.text,&source);
+        put(&mut v.text,b"`");
+        close(&mut v);
+        return;
+    }
+    let mut want: Vec<u8> = vec_new();
+    let args: [u64; 1] = [t];
+    if one { instance_name(&p,&source,&args,&mut want); } else { put(&mut want,&source); }
+    if !is_text(&p,get(&p,name,QNAME_NAME),&want) {
+        open(&mut v,925,span);
+        say(&p,&mut v,b"fns[%n] (%q): the record of `",k,name,0);
+        put(&mut v.text,&want);
+        put(&mut v.text,b"` must be named so");
+        close(&mut v);
+    }
+    let set = intrinsic_effects(&p,op);
+    if !has_effects(&p,f,set) {
+        open(&mut v,925,span);
+        say(&p,&mut v,b"fns[%n] (%q): effects must be ",k,name,0);
+        put_effects(set,&mut v.text);
+        close(&mut v);
+    }
+    let locals = get(&p,f,FUNC_LOCALS);
+    for j in 0usize..len(&p,locals) {
+        let admits = if get(&p,item(&p,get(&p,f,FUNC_PARAMS),j),PARAM_MODE) == PARAMMODE_VALUE { EXEC } else { SLICE };
+        let ok = wf_ty(&p,&mut v,get(&p,item(&p,locals,j),LOCALDECL_TY),admits,span,b"fns[%n] (%q), parameter %n",k,name,j as u64);
+    }
+    let ok = wf_ty(&p,&mut v,get(&p,f,FUNC_RET),EXEC,span,b"fns[%n] (%q), result",k,name,0);
+    if !one || !wf_ty(&p,&mut v,t,EXEC,span,b"fns[%n] (%q), type argument",k,name,0) || admissible(&p,&v,op,t) { return; }
+    open(&mut v,925,span);
+    say(&p,&mut v,b"fns[%n] (%q): `%t` is not an admissible type argument of `",k,name,t);
+    put(&mut v.text,&source);
+    put(&mut v.text,b"`");
+    close(&mut v);
+}

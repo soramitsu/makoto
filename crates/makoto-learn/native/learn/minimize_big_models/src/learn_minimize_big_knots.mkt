@@ -1,0 +1,399 @@
+use learn_minimize_big_int::{abs, bits, clamp, max, round};
+
+pub fn find(k: &[Knot], t: BigInt) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = k.len();
+    while lo < hi
+        invariant lo <= hi && hi <= k.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if k[mid].t < t {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn at(k: &[Knot], t: BigInt) -> Option<BigInt> {
+    let i: usize = find(&k, t);
+    if i < k.len() && k[i].t == t { Some(k[i].y) } else { None }
+}
+
+pub fn has(k: &[Knot], t: BigInt) -> bool {
+    let i: usize = find(&k, t);
+    i < k.len() && k[i].t == t
+}
+
+pub fn best(k: &[Knot]) -> usize {
+    if k.len() == 0 {
+        return 0;
+    }
+    let mut first: usize = 0;
+    for i in 0..k.len()
+        invariant first < k.len()
+    {
+        if k[i].y < k[first].y {
+            first = i;
+        }
+    }
+    let last: usize = tie_after(&k, first);
+    first + (last - first) / 2
+}
+
+pub fn is_flat(k: &[Knot]) -> bool {
+    if k.len() <= 1 {
+        return true;
+    }
+    for i in 0..k.len() {
+        if k[i].y != k[0].y {
+            return false;
+        }
+    }
+    true
+}
+
+/// The end of the run of values equal to the one at `b`.
+fn tie_after(k: &[Knot], b: usize) -> usize
+    requires b < k.len()
+    ensures b <= result && result < k.len()
+{
+    let mut last: usize = b;
+    for i in b..k.len()
+        invariant b <= last && last < k.len()
+    {
+        if k[i].y != k[b].y {
+            return last;
+        }
+        last = i;
+    }
+    last
+}
+
+fn tie_before(k: &[Knot], b: usize) -> usize
+    requires b < k.len()
+    ensures result <= b
+{
+    let mut first: usize = b;
+    for d in 0..b
+        invariant first <= b
+    {
+        let i: usize = b - 1 - d;
+        if k[i].y != k[b].y {
+            return first;
+        }
+        first = i;
+    }
+    first
+}
+
+/// Extend the line through knots `i` and `j` to `t`.
+fn extend(k: &[Knot], i: usize, j: usize, t: BigInt) -> BigInt
+    requires i < k.len() && j < k.len()
+{
+    let a: Knot = k[i];
+    let b: Knot = k[j];
+    a.y + round((b.y - a.y) * (t - a.t), b.t - a.t)
+}
+
+/// Whether the straight piece from `a` to `b` says something about a gap of this width. Skip
+/// equal values, which carry no slope on a staircase. A coarse view also skips knots closer than
+/// the width of the gap.
+fn far(a: Knot, b: Knot, width: BigInt, coarse: bool) -> bool {
+    a.y != b.y && (!coarse || abs(a.t - b.t) >= width)
+}
+
+/// The knot where the straight piece begins that enters the gap from the left, at `i`.
+fn from_left(k: &[Knot], i: usize, width: BigInt, coarse: bool) -> Option<usize>
+    requires i < k.len()
+    ensures match result {
+        Some(j) => j < i,
+        None => true,
+    }
+{
+    for d in 0..i {
+        let j: usize = i - 1 - d;
+        if far(k[j], k[i], width, coarse) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+fn from_right(k: &[Knot], e: usize, width: BigInt, coarse: bool) -> Option<usize>
+    requires e < k.len()
+    ensures match result {
+        Some(j) => e < j && j < k.len(),
+        None => true,
+    }
+{
+    for j in e + 1..k.len() {
+        if far(k[j], k[e], width, coarse) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+pub fn straight(k: &[Knot], t: BigInt, coarse: bool) -> Option<BigInt> {
+    let n: usize = k.len();
+    if n < 2 {
+        return None;
+    }
+    let i: usize = find(&k, t);
+    if i == n {
+        return Some(extend(&k, n - 1, n - 2, t));
+    }
+    if k[i].t == t {
+        return None;
+    }
+    if i == 0 {
+        return Some(extend(&k, 0, 1, t));
+    }
+    let width: BigInt = k[i].t - k[i - 1].t;
+    let left: Option<BigInt> = match from_left(&k, i - 1, width, coarse) {
+        Some(j) => Some(extend(&k, i - 1, j, t)),
+        None => None,
+    };
+    let right: Option<BigInt> = match from_right(&k, i, width, coarse) {
+        Some(j) => Some(extend(&k, i, j, t)),
+        None => None,
+    };
+    match left {
+        Some(l) => match right {
+            Some(r) => Some(max(l, r)),
+            None => left,
+        },
+        None => right,
+    }
+}
+
+/// A straight piece at one end of a gap, with a rise and a run measured outward.
+#[derive(Copy)]
+struct Piece {
+    rise: BigInt,
+    run: BigInt,
+}
+
+/// Straight pieces from both ends of a gap. A missing piece has no neighbor to define it.
+#[derive(Copy)]
+struct Gap {
+    left: Option<Piece>,
+    right: Option<Piece>,
+    width: BigInt,
+}
+
+fn outward(k: &[Knot], from: usize, j: Option<usize>) -> Option<Piece> {
+    if let Some(i) = j {
+        if i < k.len() && from < k.len() {
+            return Some(Piece { rise: k[i].y - k[from].y, run: abs(k[i].t - k[from].t) });
+        }
+    }
+    None
+}
+
+fn falls(s: Option<Piece>) -> bool {
+    match s {
+        Some(p) => p.rise > 0,
+        None => true,
+    }
+}
+
+fn known(s: Option<Piece>) -> bool {
+    match s {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn gap(k: &[Knot], start: usize, end: usize, coarse: bool) -> Option<Gap>
+    requires start < end && end < k.len()
+{
+    let width: BigInt = k[end].t - k[start].t;
+    if width == 1 {
+        return None;
+    }
+    let left: Option<Piece> = outward(&k, start, from_left(&k, start, width, coarse));
+    let right: Option<Piece> = outward(&k, end, from_right(&k, end, width, coarse));
+    // Both ends must fall toward the gap for it to hide a lower kink.
+    if falls(left) && falls(right) && (known(left) || known(right)) {
+        return Some(Gap { left: left, right: right, width: width });
+    }
+    None
+}
+
+/// Where the pieces entering a gap meet. Suppose equal slopes if only one is known. For a convex
+/// objective with both known, no value in the gap is lower than this one.
+fn meet(k: &[Knot], start: usize, end: usize, coarse: bool) -> Option<Kink>
+    requires start < end && end < k.len()
+    ensures match result {
+        Some(x) => x.start == start && x.end == end,
+        None => true,
+    }
+{
+    let g: Gap = gap(&k, start, end, coarse)?;
+    let a: Knot = k[start];
+    let b: Knot = k[end];
+    let settled: bool = known(g.left) && known(g.right);
+    let l: Piece = match g.left {
+        Some(p) => p,
+        None => g.right?,
+    };
+    let r: Piece = match g.right {
+        Some(p) => p,
+        None => g.left?,
+    };
+    // y_a - (dl/wl) u = y_b - (dr/wr) (w - u)
+    let num: BigInt = (a.y - b.y) * l.run * r.run + r.rise * l.run * g.width;
+    let den: BigInt = l.rise * r.run + r.rise * l.run;
+    let u: BigInt = round(num, den);
+    if !settled && (u <= 0 || u >= g.width) {
+        return Some(Kink { start: start, end: end, aim: None });
+    }
+    let v: BigInt = clamp(u, 0, g.width);
+    let aim = Aim { t: a.t + v, y: a.y - round(l.rise * v, l.run), settled: settled };
+    Some(Kink { start: start, end: end, aim: Some(aim) })
+}
+
+/// Whether gap `a` comes before gap `b`: an undetermined one first, then the lower expected
+/// value, then the wider gap.
+fn before(k: &[Knot], a: Kink, b: Kink) -> bool
+    requires a.start < k.len() && a.end < k.len() && b.start < k.len() && b.end < k.len()
+{
+    match a.aim {
+        Some(x) => match b.aim {
+            Some(y) => {
+                if x.y != y.y {
+                    return x.y < y.y;
+                }
+            }
+            None => {
+                return false;
+            }
+        },
+        None => match b.aim {
+            Some(_) => {
+                return true;
+            }
+            None => {}
+        },
+    }
+    k[a.end].t - k[a.start].t > k[b.end].t - k[b.start].t
+}
+
+/// The first of two gaps in the order of `before`. The earlier one wins a tie.
+fn first(k: &[Knot], a: Option<Kink>, b: Option<Kink>) -> Option<Kink>
+    requires match a {
+        Some(x) => x.start < x.end && x.end < k.len(),
+        None => true,
+    }
+    requires match b {
+        Some(x) => x.start < x.end && x.end < k.len(),
+        None => true,
+    }
+    ensures match result {
+        Some(x) => x.start < x.end && x.end < k.len(),
+        None => true,
+    }
+{
+    if let Some(x) = a {
+        if let Some(y) = b {
+            if !before(&k, y, x) {
+                return a;
+            }
+            return b;
+        }
+        return a;
+    }
+    b
+}
+
+/// The plateau from `start` to `end` as a gap, unless its center was already measured.
+fn level(k: &[Knot], start: usize, end: usize, coarse: bool) -> Option<Kink>
+    requires start < end && end < k.len()
+    ensures match result {
+        Some(x) => x.start == start && x.end == end,
+        None => true,
+    }
+{
+    let x: Kink = meet(&k, start, end, coarse)?;
+    if end - start < 2 {
+        return Some(x);
+    }
+    if let Some(aim) = x.aim {
+        if !has(&k, aim.t) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+pub fn kink(k: &[Knot], b: usize, coarse: bool) -> Option<Kink> {
+    let n: usize = k.len();
+    if b >= n {
+        return None;
+    }
+    let start: usize = tie_before(&k, b);
+    let end: usize = tie_after(&k, b);
+    let mut low: Option<Kink> = None;
+    if start > 0 {
+        low = meet(&k, start - 1, start, coarse);
+    }
+    if end + 1 < n {
+        let right: Option<Kink> = meet(&k, end, end + 1, coarse);
+        low = first(&k, low, right);
+    }
+    if start > 0 && start < end && end + 1 < n {
+        let middle: Option<Kink> = level(&k, start, end, coarse);
+        low = first(&k, low, middle);
+    }
+    low
+}
+
+/// A secant over a short distance, or one with an integral slope over a long distance, very
+/// likely follows a single straight piece.
+fn tight(p: Piece, width: BigInt) -> bool {
+    p.run <= (width >> 8) + 1 || (bits(p.run) > 10 && p.run != 0 && p.rise % p.run == 0)
+}
+
+fn loose(s: Option<Piece>, width: BigInt) -> bool {
+    match s {
+        Some(p) => !tight(p, width),
+        None => true,
+    }
+}
+
+pub fn slope(k: &[Knot], start: usize, end: usize, b: usize, coarse: bool) -> Option<BigInt> {
+    if coarse || start >= end || end >= k.len() || end - start > 1 {
+        return None;
+    }
+    let g: Gap = gap(&k, start, end, coarse)?;
+    let step: BigInt = (g.width >> 16) + 1;
+    let left: Option<BigInt> = if loose(g.left, g.width) { Some(k[start].t + step) } else { None };
+    let right: Option<BigInt> = if loose(g.right, g.width) { Some(k[end].t - step) } else { None };
+    if b <= start { or(left, right) } else { or(right, left) }
+}
+
+fn or(a: Option<BigInt>, b: Option<BigInt>) -> Option<BigInt> {
+    match a {
+        Some(_) => a,
+        None => b,
+    }
+}
+
+pub fn halve(k: &[Knot], b: usize) -> Option<BigInt> {
+    let n: usize = k.len();
+    if b >= n {
+        return None;
+    }
+    let start: usize = tie_before(&k, b);
+    let end: usize = tie_after(&k, b);
+    let before: usize = if start > 0 { start - 1 } else { 0 };
+    let next: usize = if end + 1 < n { end + 1 } else { n - 1 };
+    let left: BigInt = k[start].t - k[before].t;
+    let right: BigInt = k[next].t - k[end].t;
+    let t: BigInt = if left > right { k[start].t - (left >> 1) } else { k[end].t + (right >> 1) };
+    if has(&k, t) { None } else { Some(t) }
+}

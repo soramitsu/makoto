@@ -23,6 +23,10 @@ CHAIN = "MCR CRM RMC MRC RCM CMR".split()
 MIX_HEADER = "mix,trial,order,makoto_ns,rust_ns,makoto_cpu_ns,rust_cpu_ns"
 CHAIN_HEADER = ("trial,order,receipts,makoto_ns,rust_columns_ns,rust_receipts_ns,"
                 "makoto_cpu_ns,rust_columns_cpu_ns,rust_receipts_cpu_ns")
+# The Makoto driver writes the same schedules. Its control arm is the
+# independent reference, so the columns carry that name.
+NATIVE_MIX, NATIVE_CHAIN = (h.replace("rust_", "reference_") for h in (MIX_HEADER, CHAIN_HEADER))
+NATIVE_SEED = NATIVE_MIX.replace("mix,", "mix,seed,")
 
 
 def central_rank(n, positions):
@@ -62,7 +66,7 @@ def estimate(ratios, orders):
 
 def _clocks(rows, mix, samples):
     orders = CHAIN if mix == "chain" else SLICE
-    # main.rs records nanoseconds through f64. Match the exact-integer
+    # The archived chain recorded nanoseconds through f64. Match the exact-integer
     # range in the independent chain reader, including the receipts arm.
     limit = 1 << (53 if mix == "chain" else 64)
     if samples is not None and (type(samples) is not int or samples <= 0 or samples % len(orders)):
@@ -78,7 +82,7 @@ def _clocks(rows, mix, samples):
         if any(not s.isascii() or not s.isdecimal() or s.startswith("0")
                or len(s) > 20 or int(s) >= limit for s in row[3:]):
             raise ValueError(f"bad clock in {mix} at trial {trial}")
-        # The third arm is the separate Rust receipts port. Compare columns.
+        # The third arm is the separate receipts port. Compare columns.
         clocks = list(map(int, row[3:]))
         mw, rw = clocks[:2]
         mc, rc = clocks[len(order):len(order) + 2]
@@ -102,7 +106,7 @@ def summarize(rows, mix, samples):
 
 
 def trial_rows(source, *, digest=None):
-    """Read the unquoted ASCII format written by the Rust timing drivers."""
+    """Read the unquoted ASCII format written by the timing drivers."""
     # Even the six-clock rows fit in 160 bytes with twenty digits per
     # timestamp and trial number. Bound a line before splitting it.
     while line := source.readline(161):
@@ -130,9 +134,18 @@ def read_blocks(path, samples=None, *, seen=None, expected_sha256=None):
     with path.open(encoding="ascii", newline="") as f:
         reader = trial_rows(f, digest=digest)
         header = next(reader, [])
-        if header == CHAIN_HEADER.split(","):
+        if ",".join(header) in (CHAIN_HEADER, NATIVE_CHAIN):
             result["chain"] = _clocks(reader, "chain", samples)
-        elif header == MIX_HEADER.split(","):
+        elif ",".join(header) == NATIVE_SEED:
+            for (mix, seed), rows in groupby(reader, key=lambda row: tuple(row[:2])):
+                if mix not in MIXES or not seed.isdecimal() or f"{mix}/{seed}" in result:
+                    raise ValueError("unexpected or repeated seed")
+                block = _clocks([[row[0], *row[2:]] for row in rows], mix, samples)
+                result[f"{mix}/{seed}"] = block
+                samples = len(block)
+            if not result:
+                raise ValueError("missing seed trials")
+        elif ",".join(header) in (MIX_HEADER, NATIVE_MIX):
             groups = groupby(reader, key=lambda row: row[0])
             for mix in MIXES:
                 label, rows = next(groups, (None, ()))
@@ -158,7 +171,7 @@ def read_blocks(path, samples=None, *, seen=None, expected_sha256=None):
 
 def analyze(path, samples=None, *, seen=None):
     blocks = read_blocks(path, samples, seen=seen)
-    return {mix: _stats(block, mix) for mix, block in blocks.items()}
+    return {mix: _stats(block, mix.partition("/")[0]) for mix, block in blocks.items()}
 
 
 def archive(root, primary="grouped-run"):
@@ -191,11 +204,11 @@ def archive(root, primary="grouped-run"):
     return result
 
 
-def markdown(results):
+def markdown(results, control="Rust columns"):
     lines = [
         "# Paired timing diagnostics",
         "",
-        "Speedups are Rust columns time divided by Makoto time. Above one favors Makoto.",
+        f"Speedups are {control} time divided by Makoto time. Above one favors Makoto.",
         "Each scheduled position contributes its median log speedup with equal weight.",
         "M and R first indicate which column implementation ran earlier in the pair.",
         "The last column counts pairs where either elapsed time exceeded twice its",
@@ -233,6 +246,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     report = archive(args.archive, args.primary) if args.archive else {"csv": analyze(args.csv)}
     if args.markdown:
-        print(markdown(report), end="")
+        native = args.csv and "reference_" in args.csv.read_text(encoding="ascii").partition("\n")[0]
+        print(markdown(report, "independent reference" if native else "Rust columns"), end="")
     else:
         print(json.dumps(report, indent=2, allow_nan=False))

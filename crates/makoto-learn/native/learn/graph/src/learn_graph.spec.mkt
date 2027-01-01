@@ -1,0 +1,84 @@
+use learn_failure::Failure;
+use learn_graph_layer::Layer;
+use learn_model::Model;
+use learn_sample::{Bounds, Linear};
+use ml_error::Error;
+
+// Quantized message passing for a scalar prediction at a designated vertex.
+//
+// Each hidden layer shares one set of learned weights across the vertices. Edges are directed
+// from sender to receiver. The affine readout can use the initial root value and the root
+// activation after each propagation step.
+
+/// A directed multigraph. Repeated edges and self-loops contribute once
+/// per occurrence. Vertex identity is its index, independent of its value.
+pub struct Graph {
+    pub nodes: Vec<u8>,
+    pub edges: Vec<[usize; 2]>,
+    pub root: usize,
+}
+
+impl Graph {
+    /// Whether the root and all ends of edges are vertices, with at most 4096 vertices and 4096
+    /// edges.
+    pub fn valid(&self) -> bool
+        ensures result ==> self.root < self.nodes.len() && self.nodes.len() <= 4096
+        ensures result ==> self.edges.len() <= 4096;
+}
+
+example Graph::valid(Graph { nodes: [5], edges: [], root: 0 }) == true;
+example Graph::valid(Graph { nodes: [5], edges: [], root: 1 }) != true;
+
+pub struct Network {
+    pub layers: Vec<Layer>,
+    /// Weights in order of distance, starting with the input at the root.
+    pub readout: Linear,
+    pub divisor: i64,
+}
+
+impl Network {
+    /// The integer output layer, also usable with the scalar source emitter. `None` for a
+    /// divisor that is not positive, which no valid network has. The Rust library returns a
+    /// model there that predicts nothing.
+    pub fn readout_model(&self) -> Result<Option<Model>, Failure>
+        uses alloc
+        ensures self.divisor <= 0 ==> result == Ok(None);
+
+    /// Invalid graphs, malformed layers and unsafe readouts give `None`. The error is a refused
+    /// allocation.
+    pub fn predict(&self, graph: &Graph, output: Bounds) -> Result<Option<i64>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(Some(y)) => output.min <= y && y <= output.max,
+            _ => true,
+        };
+
+    /// Whether both have the same parameters.
+    pub fn same(&self, other: &Network) -> bool
+        ensures self.divisor != other.divisor ==> !result;
+}
+
+example Network::readout_model(
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 0 },
+) == Ok(None);
+example Network::readout_model(
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 0 },
+) != Err(Failure { kind: Error::Memory, text: [] });
+example Network::predict(
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 2 },
+    Graph { nodes: [5], edges: [], root: 0 },
+    Bounds { min: 0, max: 255 },
+) == Ok(None);
+example Network::predict(
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 2 },
+    Graph { nodes: [5], edges: [], root: 0 },
+    Bounds { min: 0, max: 255 },
+) != Ok(Some(256));
+example Network::same(
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 2 },
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 2 },
+) == true;
+example Network::same(
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 2 },
+    Network { layers: [], readout: Linear { bias: 3, weights: [] }, divisor: 1 },
+) != true;

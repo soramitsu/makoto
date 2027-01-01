@@ -1,0 +1,173 @@
+use ml_infer::{Alternative, Caution, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_band::{limit_rest, limit_tail};
+use ml_infer_paths::{path_rest, path_tail};
+use ml_infer_tail::{next_to_one, put, put_rest};
+use ml_real::NAN;
+use ml_stats::{extent, present};
+use ml_stats_kendall::exact;
+use ml_stats_order::sorted;
+use ml_stats_sums::number;
+use ml_sum::{pair_div, pair_mul, pair_sqrt};
+use ml_vec::filled;
+
+/// The largest product of the sizes for the exact distribution.
+const LARGEST: u64 = 0x100000;
+
+const LIMIT: usize = 0x100000000;
+
+pub fn exact_sizes(n1: usize, n2: usize) -> bool {
+    n1 < LIMIT && n2 < LIMIT && (n1 as% u64) *% (n2 as% u64) <= LARGEST
+}
+
+/// The number of elements from `i` on that equal `v`.
+fn run(xs: &[f64], i: usize, v: f64) -> usize {
+    let mut n: usize = 0;
+    if i >= xs.len() {
+        return 0;
+    }
+    for k in i..xs.len() {
+        if xs[k] != v {
+            break;
+        }
+        n = n +% 1;
+    }
+    n
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// The largest distances times `n1 n2`.
+struct Distances {
+    // Of `F1 - F2` and of `F2 - F1`.
+    first: u64,
+    second: u64,
+    tied: usize,
+}
+
+/// Go through both sorted samples, and set `open[s]` where no value lies on both sides of the
+/// first `s`.
+fn distances(xs: &[f64], ys: &[f64], open: &mut [bool]) -> Distances
+    ensures open.len() == old(open).len()
+{
+    let n1 = xs.len();
+    let n2 = ys.len();
+    let mut d = Distances { first: 0, second: 0, tied: 0 };
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    mark(&mut open, 0);
+    for _group in 0..n1 +% n2 {
+        if i >= n1 && j >= n2 {
+            break;
+        }
+        let v = if j >= n2 || (i < n1 && at(&xs, i) < at(&ys, j)) {
+            at(&xs, i)
+        } else {
+            at(&ys, j)
+        };
+        let a = run(&xs, i, v);
+        let b = run(&ys, j, v);
+        i = i +% a;
+        j = j +% b;
+        if a +% b > 1 {
+            d.tied = d.tied +% a +% b;
+        }
+        mark(&mut open, i +% j);
+        let p = (i as% u64) *% (n2 as% u64);
+        let q = (j as% u64) *% (n1 as% u64);
+        if p > q && p -% q > d.first {
+            d.first = p -% q;
+        }
+        if q > p && q -% p > d.second {
+            d.second = q -% p;
+        }
+    }
+    d
+}
+
+fn mark(open: &mut [bool], s: usize)
+    ensures open.len() == old(open).len()
+{
+    if s < open.len() {
+        open[s] = true;
+    }
+}
+
+/// Whether to use the exact distribution.
+fn chosen(m: Method, small: bool) -> Result<bool, Error> {
+    match m {
+        Method::Automatic => Ok(small),
+        Method::Asymptotic => Ok(false),
+        Method::Exact => if small { Ok(true) } else { Err(Error::Limit) },
+    }
+}
+
+fn is_two_sided(a: Alternative) -> bool {
+    match a {
+        Alternative::TwoSided => true,
+        _ => false,
+    }
+}
+
+pub fn smirnov(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    extent(&xs)?;
+    extent(&ys)?;
+    let n1 = xs.len();
+    let n2 = ys.len();
+    if n1 >= LIMIT || n2 >= LIMIT || n1 +% n2 >= LIMIT {
+        return Err(Error::Limit);
+    }
+    let is_exact = chosen(o.method, exact_sizes(n1, n2))?;
+    let a = sorted(&xs)?;
+    let b = sorted(&ys)?;
+    let mut open = filled(if is_exact { n1 +% n2 +% 1 } else { 0 }, false)?;
+    let d = distances(&a, &b, &mut open);
+    let far = match o.alternative {
+        Alternative::Less => d.first,
+        Alternative::Greater => d.second,
+        Alternative::TwoSided => if d.first > d.second { d.first } else { d.second },
+    };
+    let mut plain = options();
+    plain.alternative = o.alternative;
+    plain.level = NAN;
+    let mut r = blank(Kind::SmirnovTwoSample, plain);
+    let sizes = pair_mul(number(n1), number(n2));
+    let share = pair_div(exact(far), sizes);
+    r.statistic = share.hi + share.lo;
+    r.effect = r.statistic;
+    r.effect_kind = Effect::LargestDistance;
+    r.first = n1;
+    r.second = n2;
+    r.tied = d.tied;
+    if is_exact {
+        r.reference = Reference::Exact;
+        put(&mut r, path_tail(n1, n2, far, &open, o.alternative)?);
+        if next_to_one(&r) {
+            put_rest(&mut r, path_rest(n1, n2, far, &open, o.alternative)?);
+        }
+        return Ok(r);
+    }
+    r.reference = Reference::Kolmogorov;
+    let z = pair_mul(share, pair_sqrt(pair_div(sizes, number(n1 +% n2))));
+    put(&mut r, limit_tail(z, is_two_sided(o.alternative)));
+    if next_to_one(&r) && is_two_sided(o.alternative) && z.hi > 0.0 {
+        put_rest(&mut r, limit_rest(z));
+    }
+    if n1 < 100 || n2 < 100 {
+        r.caution = Caution::SmallSample;
+    } else {
+        if d.tied > 0 {
+            r.caution = Caution::Ties;
+        }
+    }
+    Ok(r)
+}
+
+pub fn smirnov_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut r = smirnov(&p.values, &q.values, o)?;
+    r.missing = p.missing +% q.missing;
+    Ok(r)
+}

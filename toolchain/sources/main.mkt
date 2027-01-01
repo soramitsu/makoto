@@ -1,0 +1,239 @@
+// Source store commands for tests and scripts.
+//   read NAME URL REVISION SHA256 DIRECTORY          check an exported tree
+//   fetch STORE NAME URL REVISION SHA256 [CHECKOUT]  fill the store offline
+//   new STORE NAME URL REVISION SHA256 [CHECKOUT]    always read the commit
+//   write STORE NAME URL REVISION SHA256 NEW_DIR     copy out a stored tree
+//   lock FILE                                        check a source lock
+//   index FILE [LOCK]                                its digest, checked against a lock
+//   diff OLD NEW                                     compare two registry indexes
+//   object DIRECTORY STORE                           store a tree, print its digest
+//   solve STORE INDEX ROOT RANGE [NAME=VERSION ...]  the lock of a registry root,
+//                     reading checkouts beside the index
+//   publish DIRECTORY NAME TEXT                      a file that is never replaced
+use std::file_args::path_argument;
+use std::byte_index::compare;
+
+fn list(o: &src_object::Object) uses alloc,io {
+    let count = src_object::files(&o);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let path = src_object::name(&o,i);
+        let data = src_object::contents(&o,i);
+        if src_object::executable(&o,i) { print_bytes(b"100755 "); } else { print_bytes(b"100644 "); }
+        print_uint(data.len() as u64);
+        print_bytes(b" ");
+        print_bytes(&path);
+        println();
+        i += 1;
+    }
+}
+
+// A missing argument is empty, and every use refuses an empty value or
+// treats it as absent.
+fn word(i: usize) -> Vec<u8> uses alloc,env {
+    let text = match path_argument(i) { Some(v) => v, None => { return cert_text::copy(b""); }, };
+    text
+}
+
+fn act(problem: &mut Vec<u8>) -> src_object::Object uses alloc,env,fs,time {
+    let mode = word(1);
+    let first = word(2);
+    if compare(&mode,b"read") == 0 {
+        let url = word(3);
+        let revision = word(4);
+        let sha = word(5);
+        let dir = word(6);
+        let p = src_object::pin(&url,&revision,&sha);
+        return src_object::read_directory(&dir,&first,&p,&mut problem);
+    }
+    let name = word(3);
+    let url = word(4);
+    let revision = word(5);
+    let sha = word(6);
+    let p = src_object::pin(&url,&revision,&sha);
+    let place = word(7);
+    if compare(&mode,b"fetch") == 0 { return src_git::fetch(&first,&name,&p,&place,false,&mut problem); }
+    if compare(&mode,b"new") == 0 { return src_git::fetch_new(&first,&name,&p,&place,false,&mut problem); }
+    if compare(&mode,b"write") != 0 { return src_object::refused(); }
+    let o = src_object::load(&first,&name,&p,&mut problem);
+    if !o.good { return o; }
+    let ok = src_object::write_to(&o,&place,&mut problem);
+    if ok { o } else { src_object::refused() }
+}
+
+fn refuse(problem: &[u8]) uses io {
+    eprint_bytes(&problem);
+    eprint_bytes(b"\n");
+    assert false;
+}
+
+fn lock(path: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,io {
+    let mut data: Vec<u8> = vec_new();
+    let read = src_object::regular(&path,&mut data,&mut problem);
+    if read < 0 { return; }
+    let mut d = cert_value::new();
+    let root = src_lock::parse(&data,&mut d,&mut problem);
+    if root == cert_value::NONE { return; }
+    let digest = src_lock::digest(&d,root);
+    print_bytes(&digest);
+    println();
+}
+
+fn index(path: &[u8], against: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,io {
+    let mut m = cert_value::new();
+    let i = src_index::read(&path,&mut m,&mut problem);
+    if i == cert_value::NONE { return; }
+    if against.len() > 0 {
+        let mut data: Vec<u8> = vec_new();
+        let mode = src_object::regular(&against,&mut data,&mut problem);
+        if mode < 0 { return; }
+        let mut d = cert_value::new();
+        let lock = src_lock::parse(&data,&mut d,&mut problem);
+        if lock == cert_value::NONE { return; }
+        let same = src_index::check_lock(&m,i,&d,lock,&mut problem);
+        if !same { return; }
+    }
+    let digest = cert_value::text(&m,cert_value::find(&m,i,b"digest"));
+    print_bytes(&digest);
+    println();
+}
+
+// The last line says whether the second index keeps every earlier pin.
+fn diff(a: &[u8], b: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,io {
+    let mut x = cert_value::new();
+    let mut y = cert_value::new();
+    let i = src_index::read(&a,&mut x,&mut problem);
+    if i == cert_value::NONE { return; }
+    let j = src_index::read(&b,&mut y,&mut problem);
+    if j == cert_value::NONE { return; }
+    let mut out = cert_value::new();
+    let changes = src_index::diff(&x,i,&y,j,&mut out,&mut problem);
+    if changes == cert_value::NONE { return; }
+    let mut extends = true;
+    let mut c = cert_value::first(&out,changes);
+    while c != cert_value::NONE {
+        let mut line: Vec<u8> = vec_new();
+        src_index::put_change(&mut line,&out,c);
+        print_bytes(&line);
+        println();
+        if src_index::rewrites(&out,c) { extends = false; }
+        c = cert_value::next(&out,c);
+    }
+    let was = cert_value::text(&x,cert_value::find(&x,i,b"digest"));
+    let now = cert_value::text(&y,cert_value::find(&y,j,b"digest"));
+    print_bytes(&now);
+    if extends { print_bytes(b" extends "); } else { print_bytes(b" rewrites "); }
+    print_bytes(&was);
+    println();
+}
+
+fn object(dir: &[u8], store: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,io {
+    let o = src_object::read_tree(&dir,&mut problem);
+    if !o.good { return; }
+    let sha = match src_object::digest(&o) { Some(d) => d, None => { return; }, };
+    let place = src_object::below(&store,&sha);
+    if !host::present(&place) {
+        let ok = src_object::write_to(&o,&place,&mut problem);
+        if !ok { return; }
+    }
+    print_bytes(&sha);
+    println();
+}
+
+fn equals(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < s.len() && s[i] != 61 decreases s.len()-i { i += 1; }
+    i
+}
+
+fn solve(problem: &mut Vec<u8>) uses alloc,env,fs,io,time {
+    let store = word(2);
+    let path = word(3);
+    let root = word(4);
+    let range = word(5);
+    let mut m = cert_value::new();
+    let at = src_index::read(&path,&mut m,&mut problem);
+    if at == cert_value::NONE { return; }
+    let mut request = cert_value::new();
+    let wants = src_fetch::request(&mut request);
+    let pins = cert_value::find(&request,wants,b"pins");
+    let mut i = 6usize;
+    while i < 64 decreases 64-i {
+        let pin = word(i);
+        i += 1;
+        if pin.len() == 0 { break; }
+        let split = equals(&pin);
+        cert_value::put_text(&mut request,pins,&pin[0..split],&pin[split+1..pin.len()]);
+    }
+    src_strict::sort_names(&mut request,pins);
+    let mut locked = cert_value::new();
+    let held = cert_value::table(&mut locked);
+    let folder = src_fetch::parent(&path);
+    let reviewed = cert_text::copy(b"");
+    let t = src_solve::Task { index: m, at: at, locked: locked, held: held, request: request, wants: wants, root: root, range: range,
+        kind: src_solve::ROOT_RANGE, bounds: false, store: store, folder: folder, online: false, reviewed: reviewed };
+    let mut d = cert_value::new();
+    let mut passed = cert_value::new();
+    let lock = src_fetch::resolve_registry(&t,&mut d,&mut passed,&mut problem);
+    if lock == cert_value::NONE { return; }
+    let bytes = src_lock::bytes(&d,lock);
+    let mut b = cert_value::first(&passed,0);
+    while b != cert_value::NONE {
+        let name = cert_value::text(&passed,cert_value::find(&passed,b,b"name"));
+        let version = cert_value::text(&passed,cert_value::find(&passed,b,b"version"));
+        let reason = cert_value::text(&passed,cert_value::find(&passed,b,b"reason"));
+        let line = cert_text::fill(b"bypassed {}@{}: {}\n",&name,&version,&reason);
+        print_bytes(&line);
+        b = cert_value::next(&passed,b);
+    }
+    print_bytes(&bytes);
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let mode = word(1);
+    if compare(&mode,b"lock") == 0 {
+        let path = word(2);
+        lock(&path,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return;
+    }
+    if compare(&mode,b"index") == 0 {
+        let path = word(2);
+        let against = word(3);
+        index(&path,&against,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return;
+    }
+    if compare(&mode,b"diff") == 0 {
+        let a = word(2);
+        let b = word(3);
+        diff(&a,&b,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return;
+    }
+    if compare(&mode,b"object") == 0 {
+        let dir = word(2);
+        let store = word(3);
+        object(&dir,&store,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return;
+    }
+    if compare(&mode,b"solve") == 0 {
+        solve(&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return;
+    }
+    if compare(&mode,b"publish") == 0 {
+        let dir = word(2);
+        let name = word(3);
+        let data = word(4);
+        let path = src_object::below(&dir,&name);
+        src_control::publish(&dir,&path,&data,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return;
+    }
+    let o = act(&mut problem);
+    if o.good { list(&o); return; }
+    refuse(&problem);
+}

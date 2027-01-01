@@ -1,0 +1,188 @@
+use learn_failure::{made, plain, put};
+use ml_error::Error;
+
+/// Space for short runs, whatever budget the user names.
+const INITIAL_CAPACITY: usize = 256;
+
+pub fn term(j: usize, x: u128) -> u128 {
+    x *% ((j as u128) * 2 + 1)
+}
+
+pub fn key(x: &[u128]) -> u128 {
+    let mut sum: u128 = 0;
+    for j in 0..x.len()
+        invariant x.len() == 0 ==> sum == 0
+    {
+        sum = sum +% term(j, x[j]);
+    }
+    sum
+}
+
+pub fn step_key(input: &[u128], max: Option<u128>) -> u128 {
+    let short: bool = match max {
+        Some(m) => m <= 0xffffffffffff,
+        None => false,
+    };
+    if input.len() > 2048 || !short {
+        return key(&input);
+    }
+    // Nothing wraps before the sum of the groups, by the bounds in the declaration.
+    let mut sum: u128 = 0;
+    let mut group: u64 = 0;
+    let mut weight: u64 = 1;
+    for j in 0..input.len()
+        invariant input.len() == 0 ==> sum == 0 && group == 0
+    {
+        if j % 16 == 0 {
+            sum = sum +% (group as u128);
+            group = 0;
+        }
+        group = group +% (input[j] as% u64) *% weight;
+        weight = weight +% 2;
+    }
+    sum +% (group as u128)
+}
+
+pub fn point(x: Vec<u128>) -> Point {
+    let k: u128 = key(&x);
+    Point { input: x, key: k }
+}
+
+fn same(a: &[u128], b: &[u128]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// How often `n` can be halved before it is 1.
+fn exponent(n: usize) -> u32
+    ensures result <= 63
+{
+    let mut x: usize = n;
+    let mut k: u32 = 0;
+    while x > 1 && k < 63
+        decreases 63 - k
+        invariant k <= 63
+    {
+        x = x / 2;
+        k = k + 1;
+    }
+    k
+}
+
+/// Fold high and low bits before mixing the sum into a bucket. Inputs with matching sums still
+/// require exact comparison.
+fn bucket(key: u128, slots: usize) -> usize {
+    let top: u64 = (key >> 64) as% u64;
+    let folded: u64 = (key as% u64) ^ ((top <<% 23) | (top >> 41));
+    let bits: u32 = exponent(slots);
+    if bits == 0 {
+        return 0;
+    }
+    ((folded *% 0x9e3779b97f4a7c15) >> (64 - bits)) as usize
+}
+
+/// The slot of the row with this input, or the first vacant slot. Triangular offsets visit every
+/// slot in a power-of-two table: for `0 <= i < j < len`, `(j - i) (j + i + 1)` cannot be a
+/// multiple of `2 len` since one factor is odd and the other is below `2 len`. There are no
+/// deletions, so the first vacant slot ends a lookup.
+///
+/// With `all` false every row counts as different.
+fn locate(
+    slots: &[usize],
+    keys: &[u128],
+    rows: &[Observation],
+    x: &[u128],
+    key: u128,
+    all: bool,
+) -> usize {
+    let n: usize = slots.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut slot: usize = bucket(key, n);
+    for distance in 1..n {
+        if slot >= n {
+            slot = slot % n;
+        }
+        let row: usize = slots[slot];
+        if row == 0 {
+            return slot;
+        }
+        let i: usize = row - 1;
+        if all && i < keys.len() && keys[i] == key && i < rows.len() {
+            if same(&rows[i].input, &x) {
+                return slot;
+            }
+        }
+        slot = slot +% distance;
+    }
+    slot % n
+}
+
+/// Reinsert the known distinct rows.
+fn refill(slots: &mut [usize], keys: &[u128], rows: &[Observation]) {
+    for i in 0..keys.len() {
+        let slot: usize = locate(&slots, &keys, &rows, &keys, keys[i], false);
+        if slot < slots.len() {
+            slots[slot] = i +% 1;
+        }
+    }
+}
+
+impl Visited {
+    pub fn new(budget: usize) -> Result<Visited, Failure> {
+        // Start sparsely for short searches. Limit the initial table to 1024 slots.
+        let capacity: usize = if budget < INITIAL_CAPACITY { budget } else { INITIAL_CAPACITY };
+        let mut slots: usize = 2;
+        for _double in 0..9u32 {
+            if slots >= capacity * 8 {
+                break;
+            }
+            slots = slots *% 2;
+        }
+        let empty = made(slots, 0usize)?;
+        Ok(Visited { keys: vec_new(), slots: empty })
+    }
+
+    pub fn contains(&self, rows: &[Observation], x: &[u128], key: u128) -> bool {
+        let slot: usize = locate(&self.slots, &self.keys, &rows, &x, key, true);
+        if slot < self.slots.len() {
+            return self.slots[slot] != 0;
+        }
+        false
+    }
+
+    pub fn insert(&mut self, rows: &[Observation], x: &[u128], key: u128) -> Result<bool, Failure> {
+        let mut slot: usize = locate(&self.slots, &self.keys, &rows, &x, key, true);
+        if slot >= self.slots.len() {
+            return Err(plain(Error::Limit));
+        }
+        if self.slots[slot] != 0 {
+            return Ok(false);
+        }
+        let size: usize = self.slots.len();
+        if self.keys.len() >= size / 2 {
+            if size > 0x1000000000000000 {
+                return Err(plain(Error::Limit));
+            }
+            let mut wider = made(size * 2, 0usize)?;
+            refill(&mut wider, &self.keys, &rows);
+            slot = locate(&wider, &self.keys, &rows, &x, key, false);
+            self.slots = wider;
+        }
+        put(&mut self.keys, key)?;
+        let row: usize = self.keys.len();
+        if slot >= self.slots.len() {
+            return Err(plain(Error::Limit));
+        }
+        self.slots[slot] = row;
+        Ok(true)
+    }
+}

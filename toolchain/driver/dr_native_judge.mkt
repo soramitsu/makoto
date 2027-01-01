@@ -1,0 +1,319 @@
+// Compare the compiled cases of a test suite with what the interpreter saw
+// (kotowari/05-toolchain.md section 8). core-tests wrote the cases, and
+// toolchain/harness/th_cases.mkt describes the file.
+//
+// Interface
+//   read(text)                 the cases, or a problem
+//   skips(r, c, mode, files)   report the cases without a harness
+//   judge(r, c, program, dir, mode, limit, files)
+//                              run each case in a fresh process and report
+//                              it. False after a report that no verdict is
+//                              possible
+//   total(r, c)                the last line
+//
+// The mode is "native", or "asan" or "tsan" for a build with that sanitizer.
+// Only a case whose process ends in the same way with the same bytes agrees.
+// A process that was stopped, printed something else or never ended does not.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cert_value::text_is;
+use cmd_report::Reporter;
+use diag::Sources;
+use diag::Span;
+use host::Output;
+
+pub const DISAGREES: [u8; 5] = b"K0505";
+pub const SKIPPED: [u8; 5] = b"K0506";
+const COMPONENT: [u8; 6] = b"Native";
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+// A case that runs longer than this is stopped and counts as a failure. The
+// interpreter ends after ten million steps, which compiled code takes in
+// about a second.
+pub const LIMIT: u64 = 600000;
+// What a process may print beyond the expected bytes before it is stopped.
+const MORE: usize = 1048576;
+
+pub struct Cases {
+    pub d: Doc,
+    // The list of cases and that of the program's files.
+    pub list: usize,
+    files: usize,
+    pub agreed: u64,
+    pub disagreed: u64,
+    pub skipped: u64,
+    // The cases that have a harness in the suite.
+    pub built: u64,
+    pub problem: Vec<u8>,
+}
+
+fn is_hex(d: &Doc, n: usize) -> bool uses alloc {
+    if n == NONE || cert_value::kind(&d,n) != cert_value::STRING { return false; }
+    let words = text(&d,n);
+    match std::hex::decode(&words) { Some(_) => true, None => false, }
+}
+
+fn is_number(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::INTEGER && cert_value::value(&d,n) >= 0 }
+
+fn is_text(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::STRING }
+
+// Whether a case has the parts that its end calls for.
+fn whole(d: &Doc, n: usize) -> bool uses alloc {
+    let kind = find(&d,n,b"kind");
+    let span = find(&d,n,b"span");
+    let end = find(&d,n,b"end");
+    if !text_is(&d,kind,b"test") && !text_is(&d,kind,b"example") || !is_text(&d,find(&d,n,b"name")) { return false; }
+    if !is_number(&d,find(&d,span,b"file")) || !is_number(&d,find(&d,span,b"lo")) || !is_number(&d,find(&d,span,b"hi")) { return false; }
+    if text_is(&d,end,b"skipped") || text_is(&d,end,b"open") { return is_text(&d,find(&d,n,b"why")); }
+    let fault = text_is(&d,end,b"fault");
+    if !fault && !text_is(&d,end,b"return") { return false; }
+    let status = find(&d,n,b"status");
+    if !is_number(&d,status) || fault != is_text(&d,find(&d,n,b"fault")) { return false; }
+    let code = cert_value::value(&d,status);
+    if fault && (code < 101 || code > 106) || !fault && code != 0 { return false; }
+    is_hex(&d,find(&d,n,b"stderr")) && is_hex(&d,find(&d,n,b"stdout"))
+}
+
+pub fn read(bytes: &[u8]) -> Cases uses alloc {
+    let mut c = Cases { d: cert_value::new(), list: NONE, files: NONE, agreed: 0, disagreed: 0, skipped: 0, built: 0, problem: vec_new() };
+    let root = cert_json::read(&bytes,&mut c.d,&mut c.problem);
+    if root == NONE { return c; }
+    let list = find(&c.d,root,b"cases");
+    let files = find(&c.d,root,b"files");
+    let mut good = text_is(&c.d,find(&c.d,root,b"schema"),b"makoto.harness.cases.v0") && list != NONE && files != NONE;
+    good = good && cert_value::kind(&c.d,list) == cert_value::ARRAY && cert_value::kind(&c.d,files) == cert_value::ARRAY;
+    if good {
+        let mut n = first(&c.d,list);
+        while n != NONE && good {
+            good = whole(&c.d,n);
+            if !text_is(&c.d,find(&c.d,n,b"end"),b"skipped") { c.built += 1; }
+            n = next(&c.d,n);
+        }
+    }
+    if !good { put(&mut c.problem,b"a part is missing or of another kind"); return c; }
+    c.list = list;
+    c.files = files;
+    c
+}
+
+// The place of a case. The program and the caller may number files
+// differently, so the path counts.
+fn place(c: &Cases, n: usize, files: &Sources) -> Span uses alloc {
+    let span = find(&c.d,n,b"span");
+    let file = cert_value::value(&c.d,find(&c.d,span,b"file")) as usize;
+    if file >= cert_value::size(&c.d,c.files) { return diag::generated(); }
+    let path = text(&c.d,cert_value::nth(&c.d,c.files,file));
+    for i in 0usize..diag::source_count(&files) {
+        if is(&files.paths[i],&path) {
+            return diag::span(i,cert_value::value(&c.d,find(&c.d,span,b"lo")) as usize,cert_value::value(&c.d,find(&c.d,span,b"hi")) as usize);
+        }
+    }
+    diag::generated()
+}
+
+fn record(r: &Reporter, c: &Cases, n: usize, mode: &[u8], passed: bool, skipped: bool) uses alloc,io {
+    if !r.json { return; }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let name = text(&c.d,find(&c.d,n,b"name"));
+    let kind = text(&c.d,find(&c.d,n,b"kind"));
+    cert_value::put_text(&mut d,t,b"name",&name);
+    cert_value::put_text(&mut d,t,b"mode",&mode);
+    cert_value::put_flag(&mut d,t,b"passed",passed);
+    cert_value::put_flag(&mut d,t,b"skipped",skipped);
+    cmd_report::record(&r,&kind,&mut d,t);
+}
+
+// Words with the kind and the name of a case for the first two gaps.
+fn about(c: &Cases, n: usize, words: &[u8], last: &[u8]) -> Vec<u8> uses alloc {
+    let name = text(&c.d,find(&c.d,n,b"name"));
+    let kind = text(&c.d,find(&c.d,n,b"kind"));
+    fill(&words,&kind,&name,&last)
+}
+
+// Report every case without a harness, in the order of the cases.
+pub fn skips(r: &mut Reporter, c: &mut Cases, mode: &[u8], files: &Sources) uses alloc,io {
+    let mut n = first(&c.d,c.list);
+    while n != NONE {
+        if text_is(&c.d,find(&c.d,n,b"end"),b"skipped") {
+            let why = text(&c.d,find(&c.d,n,b"why"));
+            let words = about(&c,n,b"{} `{}` not run natively: {}",&why);
+            let mut list = diag::diagnostics();
+            let at = place(&c,n,&files);
+            diag::warning(&mut list,&SKIPPED,at,&words);
+            cmd_report::diagnostics(&mut r,&list,&files);
+            record(&r,&c,n,&mode,false,true);
+            c.skipped += 1;
+        }
+        n = next(&c.d,n);
+    }
+}
+
+// Bytes in quotes, as the messages of the original show them: controls and
+// double quotes escaped, and U+FFFD for bytes that are not UTF-8.
+fn shown(bytes: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let words = cert_text::lossy(&bytes);
+    cert_text::byte(&mut out,34);
+    let mut i = 0usize;
+    while i < words.len() {
+        let size = cert_text::scalar_size(&words,i);
+        if words[i] == 39 { cert_text::byte(&mut out,39); } else { cert_text::put_escaped(&mut out,&words[i..i+size]); }
+        i += size;
+    }
+    cert_text::byte(&mut out,34);
+    out
+}
+
+// The exit code. A process that a signal ended has none.
+fn status_words(status: i64) -> Vec<u8> uses alloc {
+    if status < 0 || status > 255 { return cert_text::copy(b"None"); }
+    let mut out = cert_text::copy(b"Some(");
+    cert_text::number(&mut out,status as u64);
+    put(&mut out,b")");
+    out
+}
+
+fn differ(what: &[u8], want: &[u8], have: &[u8]) -> Vec<u8> uses alloc {
+    let a = shown(&want);
+    let b = shown(&have);
+    fill(b"{}:\n  interpreter: {}\n  native:      {}",&what,&a,&b)
+}
+
+fn starts(s: &[u8], with: &[u8]) -> bool { s.len() >= with.len() && is(&s[0..with.len()],&with) }
+
+// The identity in the fault record that follows the program's own bytes.
+fn fault_name(err: &[u8], from: usize) -> Vec<u8> uses alloc {
+    let words = cert_text::lossy(&err[from..err.len()]);
+    let mut a = 0usize;
+    while a < words.len() && cert_text::is_space(cert_text::scalar(&words,a)) { a += cert_text::scalar_size(&words,a); }
+    let mut b = a;
+    while b < words.len() && !cert_text::is_space(cert_text::scalar(&words,b)) { b += cert_text::scalar_size(&words,b); }
+    cert_text::copy(&words[a..b])
+}
+
+// `whole` has read the digits once, so there is no other end.
+fn bytes_of(c: &Cases, n: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let words = text(&c.d,find(&c.d,n,&name));
+    let bytes = match std::hex::decode(&words) { Some(b) => b, None => { return vec_new(); }, };
+    bytes
+}
+
+// Why a finished process disagrees with the interpreter. Empty when they
+// agree.
+fn difference(c: &Cases, n: usize, o: &Output) -> Vec<u8> uses alloc {
+    let want = bytes_of(&c,n,b"stdout");
+    let before = bytes_of(&c,n,b"stderr");
+    let status = status_words(o.status);
+    let code = cert_value::value(&c.d,find(&c.d,n,b"status"));
+    if text_is(&c.d,find(&c.d,n,b"end"),b"return") {
+        if o.status != code || !is(&o.err,&before) {
+            let err = shown(&o.err);
+            return fill(b"the interpreter returned normally; the native run ended with status {} and stderr {}",&status,&err,b"");
+        }
+        if !is(&o.out,&want) { return differ(b"observations differ",&want,&o.out); }
+        return vec_new();
+    }
+    if !starts(&o.err,&before) { return cert_text::copy(b"stderr before the fault differs"); }
+    let id = fault_name(&o.err,before.len());
+    let expected = text(&c.d,find(&c.d,n,b"fault"));
+    if o.status != code || !is(&id,&expected) {
+        return fill(b"the interpreter faulted with `{}`; the native run ended with status {} and fault record `{}`",&expected,&status,&id);
+    }
+    if !is(&o.out,&want) { return differ(b"output before the fault differs",&want,&o.out); }
+    vec_new()
+}
+
+const FAILED: usize = 0;
+const AGREES: usize = 1;
+const DIFFERS: usize = 2;
+
+// Run one case, the harness with this position in the suite.
+fn run_case(r: &mut Reporter, c: &Cases, n: usize, position: u64, program: &[u8], dir: &[u8], mode: &[u8], limit: u64, why: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    // Nothing can agree with a run that a limit stopped, and the compiled
+    // case may take much longer.
+    if text_is(&c.d,find(&c.d,n,b"end"),b"open") { let words = text(&c.d,find(&c.d,n,b"why")); put(&mut why,&words); return DIFFERS; }
+    let mut command = host::command(&program);
+    host::directory(&mut command,&dir);
+    let mut number: Vec<u8> = vec_new();
+    cert_text::number(&mut number,position);
+    host::arg(&mut command,&number);
+    // There is no PATH. A report keeps its raw addresses instead of starting
+    // a symbolizer, and any finding still ends the process.
+    if is(&mode,b"asan") { host::set(&mut command,b"ASAN_OPTIONS=symbolize=0:halt_on_error=1"); }
+    if is(&mode,b"tsan") { host::set(&mut command,b"TSAN_OPTIONS=symbolize=0:halt_on_error=1"); }
+    let want = bytes_of(&c,n,b"stdout");
+    let before = bytes_of(&c,n,b"stderr");
+    let longer = if want.len() > before.len() { want.len() } else { before.len() };
+    let o = host::run(&command,b"",limit,longer+MORE);
+    if o.status == host::RUNNING {
+        let mut seconds: Vec<u8> = vec_new();
+        cert_text::number(&mut seconds,limit/1000);
+        let words = fill(b"the native run did not end within {} seconds and was stopped",&seconds,b"",b"");
+        put(&mut why,&words);
+        return DIFFERS;
+    }
+    // host::run stops a process that prints without an end.
+    if o.status == -27 {
+        let mut most: Vec<u8> = vec_new();
+        cert_text::number(&mut most,(longer+MORE) as u64);
+        let words = fill(b"the native run printed more than {} bytes and was stopped",&most,b"",b"");
+        put(&mut why,&words);
+        return DIFFERS;
+    }
+    if o.status < 0 {
+        let reason = host::message(o.status);
+        let words = fill(b"cannot run the native harness: {}",&reason,b"",b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return FAILED;
+    }
+    let words = difference(&c,n,&o);
+    put(&mut why,&words);
+    if words.len() == 0 { AGREES } else { DIFFERS }
+}
+
+pub fn judge(r: &mut Reporter, c: &mut Cases, program: &[u8], dir: &[u8], mode: &[u8], limit: u64, files: &Sources) -> bool uses alloc,env,fs,io,time {
+    let mut position = 0u64;
+    let mut n = first(&c.d,c.list);
+    while n != NONE {
+        if text_is(&c.d,find(&c.d,n,b"end"),b"skipped") { n = next(&c.d,n); continue; }
+        let mut why: Vec<u8> = vec_new();
+        let verdict = run_case(&mut r,&c,n,position,&program,&dir,&mode,limit,&mut why);
+        position += 1;
+        if verdict == FAILED { return false; }
+        if verdict == AGREES {
+            c.agreed += 1;
+            let words = about(&c,n,b"{} {} ... agrees with the interpreter",b"");
+            cmd_report::status(&r,&COMPONENT,&words);
+        } else {
+            c.disagreed += 1;
+            let words = about(&c,n,b"{} `{}`: the native execution disagrees with the interpreter",b"");
+            let mut list = diag::diagnostics();
+            let at = place(&c,n,&files);
+            diag::error(&mut list,&DISAGREES,at,&words);
+            diag::note(&mut list,&why);
+            cmd_report::diagnostics(&mut r,&list,&files);
+        }
+        record(&r,&c,n,&mode,verdict == AGREES,false);
+        n = next(&c.d,n);
+    }
+    true
+}
+
+pub fn total(r: &Reporter, c: &Cases) uses alloc,io {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,c.agreed);
+    put(&mut words,b" agree with the interpreter, ");
+    cert_text::number(&mut words,c.disagreed);
+    put(&mut words,b" disagree, ");
+    cert_text::number(&mut words,c.skipped);
+    put(&mut words,b" not run natively (checked builds; native code generated by the trusted back end, stage S0)");
+    cmd_report::status(&r,&COMPONENT,&words);
+}

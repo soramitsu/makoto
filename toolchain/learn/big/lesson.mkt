@@ -1,0 +1,137 @@
+// Link the example functions directly. Their source identities are
+// separate from the package driver's checked Core digests.
+use domain::Axis;
+use std::bytes::equal;
+
+pub const NUMERIC: usize = 0;
+pub const SEQUENCE: usize = 1;
+pub const GRAPH: usize = 2;
+pub const SIGNED: usize = 3;
+pub const RECURSIVE: usize = 4;
+
+pub struct Inputs {
+    pub sequences: sequence::Table,
+    pub graphs: graph::Table,
+    pub histories: recursive::Table,
+}
+
+pub fn inputs() -> Inputs uses alloc {
+    Inputs { sequences: sequence::empty(), graphs: graph::empty(), histories: recursive::empty() }
+}
+
+#[derive(Copy)]
+pub struct Source {
+    pub prefix: usize,
+    pub calls: usize,
+    item: usize,
+    guide: usize,
+    child: i64,
+    channel: i64,
+    pub encoding: usize,
+}
+
+pub fn width(s: &Source, axes: &[Axis], table: &Inputs) -> Option<usize> {
+    if s.encoding == NUMERIC && axes.len() > 0 { return Some(axes.len()); }
+    if axes.len() != 0 { return None; }
+    if s.encoding == SEQUENCE || s.encoding == SIGNED { return Some(sequence::WIDTH); }
+    if s.encoding == GRAPH { return Some(graph::WIDTH); }
+    if s.encoding == RECURSIVE {
+        let d = table.histories.width;
+        if d%2 == 1 && d < 16 { return Some(d); }
+    }
+    None
+}
+
+// The layout tool appends the selector, signatures, digests and typed
+// calls from the same frozen modules that are passed to the seed.
+pub fn guided(s: &Source) -> bool { s.guide != usize::MAX }
+pub fn done(s: &Source) -> bool { false }
+
+// Keep the teacher slot and its count unchanged, even on refusal.
+fn advisor(s: &Source) -> Source {
+    Source { prefix: 0, calls: 0, item: s.guide, guide: usize::MAX,
+             child: 0, channel: 0, encoding: s.encoding }
+}
+
+pub fn predict(s: &mut Source, data: &[BigInt], x: &[BigInt]) -> Option<BigInt> uses alloc {
+    if !guided(&s) || s.encoding != NUMERIC { return None; }
+    let a = advisor(&s);
+    prediction(&mut s,&a,&x)
+}
+
+pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt],
+               x: &[BigInt], start: usize) -> Option<BigInt> uses time, io, alloc {
+    if s.encoding != NUMERIC || x.len() != bounds.len() { return None; }
+    for j in 0usize..x.len() {
+        if !saved::within(&bounds[j],x[j]) { return None; }
+    }
+    s.calls += 1;
+    evaluate(&s,&x)
+}
+
+fn sequence_value(s: &Source, table: &sequence::Table, k: usize) -> Option<BigInt> uses alloc {
+    if k >= table.offsets.len() || k+1 >= table.offsets.len() { return None; }
+    let lo = table.offsets[k];
+    let hi = table.offsets[k+1];
+    if lo > hi || hi > table.bytes.len() { return None; }
+    evaluate_bytes(&s,&table.bytes[lo..hi])
+}
+
+// Keep the input edge order. The seed accepts bounded u32 arrays as
+// slice storage, so split only the selected graph into parallel buffers.
+fn graph_value(s: &Source, table: &graph::Table, k: usize) -> Option<BigInt> uses alloc {
+    if k >= table.roots.len() || k+1 >= table.offsets.len() || k+1 >= table.ranges.len() { return None; }
+    let lo = table.offsets[k];
+    let hi = table.offsets[k+1];
+    let start = table.ranges[k];
+    let stop = table.ranges[k+1];
+    if lo >= hi || hi > table.nodes.len() || hi-lo > 4096 || table.roots[k] >= hi-lo
+        || start > stop || stop > table.endpoints.len() || (stop-start)%2 != 0 { return None; }
+    let n = (stop-start)/2;
+    if n > 4096 { return None; }
+    let mut src = [0u32;4096];
+    let mut dst = [0u32;4096];
+    for i in 0usize..n {
+        let u = table.endpoints[start+2*i];
+        let v = table.endpoints[start+2*i+1];
+        if u >= hi-lo || v >= hi-lo { return None; }
+        src[i] = u as u32;
+        dst[i] = v as u32;
+    }
+    evaluate_graph(&s,&table.nodes[lo..hi],&src[0..n],&dst[0..n],table.roots[k] as u32)
+}
+
+// Padded feature rows drive the search. The objective takes exactly
+// the readings present in the original history, including any zeros.
+fn history_value(s: &Source, table: &recursive::Table, k: usize) -> Option<BigInt> uses alloc {
+    if k >= table.offsets.len() || k+1 >= table.offsets.len() { return None; }
+    let lo = table.offsets[k];
+    let hi = table.offsets[k+1];
+    if lo >= hi || hi > table.values.len() || hi-lo > 8 { return None; }
+    evaluate_history(&s,&table.values[lo..hi])
+}
+
+fn encoded_value(s: &Source, table: &Inputs, k: usize) -> Option<BigInt> uses alloc {
+    if s.encoding == SEQUENCE || s.encoding == SIGNED { return sequence_value(&s,&table.sequences,k); }
+    if s.encoding == GRAPH { return graph_value(&s,&table.graphs,k); }
+    if s.encoding == RECURSIVE { return history_value(&s,&table.histories,k); }
+    None
+}
+
+pub fn estimate_row(s: &mut Source, x: &[BigInt], table: &Inputs, k: usize) -> Option<BigInt> uses alloc {
+    if !guided(&s) { return None; }
+    let a = advisor(&s);
+    if s.encoding != NUMERIC { return encoded_value(&a,&table,k); }
+    prediction(&mut s,&a,&x)
+}
+
+pub fn measure(s: &mut Source, axes: &[Axis], data: &[BigInt], x: &[BigInt],
+               table: &Inputs, k: usize) -> Option<BigInt> uses time, io, alloc {
+    if s.encoding == NUMERIC {
+        let prefix = s.prefix;
+        return observe(&mut s,&axes,&data,&x,prefix);
+    }
+    let y = encoded_value(&s,&table,k)?;
+    s.calls += 1;
+    Some(y)
+}

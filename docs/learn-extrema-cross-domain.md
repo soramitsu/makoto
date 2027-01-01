@@ -1,6 +1,6 @@
 # Does multiscale search transfer across scientific domains?
 
-The [benchmark](../selfhost/learn/extrema/cross_domain.mkt)
+The [benchmark](../toolchain/learn/extrema/cross_domain.mkt)
 learns a search schedule from two fields and applies it to a third
 without fitting on any recording in that field. Each comparison uses
 the same test recordings, read budgets, search directions and seeds.
@@ -110,7 +110,7 @@ This compares the available training sets, without controlling their sizes.
   neighbors of the strongest readings.
 * **Other two domains** (`cross`) selects one schedule per target field,
   direction and budget. For each candidate, the
-  [staged search](../selfhost/learn/extrema/staged.mkt) averages
+  [staged search](../toolchain/learn/extrema/staged.mkt) averages
   normalized losses within each source field. Each field gets
   half the total weight. Each event has one vote after averaging stations.
   The resulting schedule stays fixed across all recordings of the target
@@ -142,7 +142,7 @@ settings would conflate this difference with transfer.
 
 ## Reproduction and checks
 
-From the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+From the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust)
 and Python 3, run
 
 ```sh
@@ -152,9 +152,9 @@ do
 done
 mkdir -p target/extrema
 work=$(mktemp -d)
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/cross_domain" cross_domain
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/cross_domain" cross_domain
 "$work/cross_domain" crates/makoto-learn/examples/extrema/data > target/extrema/cross-domain.csv
-sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/studies-check.sh target/toolchain/makoto-seed
 python3 -B crates/makoto-learn/examples/extrema/cross_domain.py < target/extrema/cross-domain.csv > target/extrema/cross-domain-summary.csv
 ```
 

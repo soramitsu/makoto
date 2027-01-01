@@ -1,0 +1,163 @@
+// A bounded caller for the reconciliation kernel. It projects receipts into
+// eight reusable columns of at most 65,535 rows. The kernel sees only the
+// initialized prefix of each column. The kernel and the reference share this
+// projection, so a comparison measures only the selected batch loop.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Rng;
+use corpus::Sums;
+use reference::Stop;
+
+pub const LIMIT: usize = 65535;
+// Select the compiled kernel. Smaller values name a reference variant.
+pub const KERNEL: u64 = 100;
+// The kernel again, after writing the columns to standard output.
+pub const OBSERVED: u64 = 101;
+// The kernel again. Watch the release of the columns after the last batch.
+pub const WATCHED: u64 = 102;
+
+pub const SLICE: u64 = 0;
+pub const RETAIL: u64 = 1;
+pub const CONSTANT: u64 = 2;
+pub const ALTERNATE: u64 = 3;
+
+// A replayable producer of receipts. `reads` counts the rows supplied.
+pub struct Source {
+    pub kind: u64, pub rng: Rng, pub reads: usize, pub defect: usize,
+    pub calls: u64, pub trace: release::Trace,
+}
+
+pub fn source(kind: u64, seed: u64) -> Source {
+    Source { kind: kind, rng: corpus::seeded(seed), reads: 0, defect: 0xffffffffffffffff,
+             calls: 0, trace: release::trace() }
+}
+
+fn supply(from: &mut Source, rows: &[Receipt], i: usize) -> Receipt {
+    from.reads += 1;
+    if from.kind == SLICE { return rows[i]; }
+    if from.kind == RETAIL { return corpus::retail(&mut from.rng); }
+    if from.kind == CONSTANT { return rows[0]; }
+    let mut row = corpus::of_row(0, 5, 2, 3, 0, 0, 0, 4, 0);
+    if i % 2 != 0 { row = corpus::of_row(1, 7, 7, 0, 11, 11, 7, 11, 0); }
+    if i == from.defect { row.scheduled += 1; }
+    row
+}
+
+// Finish all fallible reservations before reading a receipt or changing the
+// totals. A failure drops the columns already reserved.
+fn scratch(c: &mut Columns, n: usize) -> bool uses alloc {
+    if !vec_try_reserve(&mut c.kind, n) { return false; }
+    if !vec_try_reserve(&mut c.scheduled, n) { return false; }
+    if !vec_try_reserve(&mut c.collected, n) { return false; }
+    if !vec_try_reserve(&mut c.waived, n) { return false; }
+    if !vec_try_reserve(&mut c.count, n) { return false; }
+    if !vec_try_reserve(&mut c.assessed_count, n) { return false; }
+    if !vec_try_reserve(&mut c.assessed_fee, n) { return false; }
+    vec_try_reserve(&mut c.flags, n)
+}
+
+// Store row i of the live prefix. Values of an earlier batch past the
+// prefix stay private to this call.
+fn place(c: &mut Columns, i: usize, r: &Receipt) uses alloc {
+    if i == c.kind.len() {
+        corpus::push(&mut c, &r);
+        return;
+    }
+    c.kind[i] = if r.payment { 1u8 } else { 0u8 };
+    c.scheduled[i] = r.scheduled;
+    c.collected[i] = r.collected;
+    c.waived[i] = r.waived;
+    c.count[i] = r.count;
+    c.assessed_count[i] = r.signed_count;
+    c.assessed_fee[i] = r.signed_fee;
+    c.flags[i] = corpus::flags(&r);
+}
+
+fn put_word(x: u64) uses io {
+    let mut bytes = [0u8; 8];
+    let ok = std::little_endian::store64(&mut bytes, 0, x);
+    assert ok;
+    print_bytes(&bytes);
+}
+
+fn put_words(words: &[u64]) uses io {
+    let mut bytes = [0u8; 4096];
+    let mut i = 0usize;
+    while i < words.len() decreases words.len() - i {
+        let mut n = 0usize;
+        while n < 512 && i < words.len() decreases 512 - n {
+            let ok = std::little_endian::store64(&mut bytes, 8 * n, words[i]);
+            assert ok;
+            n += 1;
+            i += 1;
+        }
+        print_bytes(&bytes[0..8 * n]);
+    }
+}
+
+// Write one batch as the kernel sees it: its length, the eight capacities
+// and the live prefix of every column.
+fn observe(c: &mut Columns, n: usize) uses io {
+    put_word(n as u64);
+    let room = release::capacities(&mut c);
+    for i in 0usize..8 { put_word(room[i]); }
+    print_bytes(&c.kind[0..n]);
+    put_words(&c.scheduled[0..n]);
+    put_words(&c.collected[0..n]);
+    put_words(&c.waived[0..n]);
+    put_words(&c.count[0..n]);
+    put_words(&c.assessed_count[0..n]);
+    put_words(&c.assessed_fee[0..n]);
+    print_bytes(&c.flags[0..n]);
+}
+
+// `fees` is the live length of the sixth word column.
+fn consume(which: u64, t: &mut Sums, c: &mut Columns, n: usize, fees: usize) -> Stop uses io {
+    if which == OBSERVED { observe(&mut c, n); }
+    if which >= KERNEL {
+        let mut words = native::totals(&t);
+        let got = native::raw(&mut words, &c.kind[0..n], &c.scheduled[0..n], &c.collected[0..n], &c.waived[0..n],
+                              &c.count[0..n], &c.assessed_count[0..n], &c.assessed_fee[0..fees], &c.flags[0..n]);
+        let sums = native::sums(&words);
+        corpus::store(&mut t, &sums);
+        return got;
+    }
+    reference::record(which, &mut t, &c, 0, n)
+}
+
+// The rows accepted and the first code. Without `reserved` nothing was read
+// or recorded. A refusal can follow reads up to the end of its batch, but
+// none of a later batch. Resume a replayable source at `accepted`.
+#[derive(Copy)]
+pub struct Outcome { pub accepted: usize, pub code: u8, pub reserved: bool }
+
+pub fn record(which: u64, t: &mut Sums, from: &mut Source, rows: &[Receipt], len: usize, width: usize) -> Outcome uses alloc, io {
+    if width < 1 || width > LIMIT { return Outcome { accepted: 0, code: 7, reserved: true }; }
+    let mut size = width;
+    if len < width { size = len; }
+    let mut c = corpus::empty();
+    if !scratch(&mut c, size) { return Outcome { accepted: 0, code: 0, reserved: false }; }
+    let mut lo = 0usize;
+    while lo < len decreases len - lo {
+        let mut hi = len;
+        if len - lo > width { hi = lo + width; }
+        for i in lo..hi {
+            let r = supply(&mut from, &rows, i);
+            place(&mut c, i - lo, &r);
+        }
+        let got = consume(which, &mut t, &mut c, hi - lo, hi - lo);
+        from.calls += 1;
+        if which == WATCHED && (got.code != 0 || hi == len) {
+            let mut live = [0u64; 8];
+            for lane in 0usize..8 { live[lane] = (hi - lo) as u64; }
+            release::arm(&mut from.trace, &mut c, &live);
+        }
+        if got.code != 0 {
+            assert got.accepted < hi - lo;
+            return Outcome { accepted: lo + got.accepted, code: got.code, reserved: true };
+        }
+        assert got.accepted == hi - lo;
+        lo = hi;
+    }
+    Outcome { accepted: lo, code: 0, reserved: true }
+}

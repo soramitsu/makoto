@@ -1,0 +1,102 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_model_additive_rows::Response;
+use ml_model_terms::Layout;
+
+/// An additive model with given penalties: the numbers `g` of the fit, and how the restricted
+/// likelihood changes with the penalties.
+///
+/// `g` makes `D(g) + sum s_j g_j^2` least, where `D` is the deviance and `s_j` the sum of the
+/// penalties of column `j` times their weights. A column with an infinite `s_j` is left out. With
+/// the normal family and the identity link this is one linear system. Otherwise Fisher scoring
+/// finds it, and halves the steps that do not lower that sum.
+///
+/// The score of the penalties is, up to a constant, `-2` times the logarithm of their restricted
+/// likelihood, by the approximation of Laplace:
+///
+///   `f(D + sum s_j g_j^2) + ln det(H) - sum ln s_j`, `H = X^T W X + diag(s)`,
+///
+/// over the columns in use, and in the last sum over those with a penalty. `W` holds the expected
+/// information at `g`. With a known dispersion of 1, `f(v) = v`. Otherwise `f(v) = (n - m) ln v`
+/// for `n` rows and `m` columns without a penalty, which is what the best dispersion gives when
+/// the deviance is taken as the quadratic form of a normal response. For the normal family with
+/// the identity link the score is exact.
+
+pub struct Model {
+    pub layout: Layout,
+    pub response: Response,
+    /// The number of rows of positive weight.
+    pub used: usize,
+    /// Whether the dispersion is 1.
+    pub known: bool,
+    /// Whether the family is the normal one with the identity link.
+    pub plain: bool,
+    /// The number of columns without a penalty.
+    pub free: usize,
+    /// The numbers of the fit.
+    pub g: Vec<f64>,
+    /// `s_j`.
+    pub ridge: Vec<f64>,
+    /// `X^T W X`, and `X^T` times the derivative of the log-likelihood. For the normal family
+    /// that is at the mean of the response, and otherwise at `g`.
+    pub gram: Vec<f64>,
+    pub score: Vec<f64>,
+    /// The inverse of `H`, with zeros for the columns that are left out.
+    pub inverse: Vec<f64>,
+    /// `ln det(H)`.
+    pub log_determinant: f64,
+    pub deviance: f64,
+    /// `sum s_j g_j^2`.
+    pub penalty: f64,
+    /// The linear predictors with the offset. Kept up to date only when the fit iterates.
+    pub linear: Vec<f64>,
+    /// The mean of the response, and the sum of the squares around it, for the normal family.
+    pub base: f64,
+    pub total: f64,
+    /// How often a linear system was solved, and whether the last fit converged.
+    pub solutions: usize,
+    pub converged: bool,
+    /// Whether the last penalties gave a fit at all.
+    pub found: bool,
+    /// The largest number of steps of one fit, and the length of the last step in standard errors
+    /// at which it ends.
+    pub limit: usize,
+    pub tolerance: f64,
+}
+
+/// A model with the constant alone. `Error::Domain` when a response is not one that the family can
+/// have or the link does not suit it, and without rows of positive weight.
+pub fn begin(layout: Layout, response: Response, x: &Matrix, known: bool) -> Result<Model, Error>
+    uses alloc;
+
+/// The deviance of the best constant linear predictor plus the offset, for a model from `begin`.
+pub fn null_deviance(m: &Model) -> Result<f64, Error>
+    uses alloc;
+
+/// Fit with these penalties and return the score. Infinity when no fit was found.
+pub fn assess(m: &mut Model, x: &Matrix, penalties: &[f64]) -> Result<f64, Error>
+    uses alloc;
+
+/// Two passes over the rows that take the rounding of the linear system out of `g`, for the normal
+/// family. Afterwards `linear` is up to date.
+pub fn refine(m: &mut Model, x: &Matrix) -> Result<(), Error>
+    uses alloc;
+
+/// `x[i]`, or NaN outside.
+pub fn cell(x: &[f64], i: usize) -> f64;
+
+/// Write the inverse of `gram + diag(ridge)`, with zeros for the columns of an infinite ridge, and
+/// return the logarithm of its determinant without them. `None` when the table is not positive
+/// definite.
+pub fn invert(gram: &[f64], ridge: &[f64], inverse: &mut [f64]) -> Result<Option<f64>, Error>
+    uses alloc
+    ensures inverse.len() == old(inverse).len();
+
+/// Whether the penalties and the data together determine every column well enough for the normal
+/// equations of the last fit, by the rule of `ml_model_additive_rank::stand_out`.
+pub fn is_resolved(m: &Model) -> Result<bool, Error>
+    uses alloc;
+
+/// `out = a v` for a square table with a column for each element of `v`.
+pub fn image(a: &[f64], v: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len();

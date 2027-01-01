@@ -1,0 +1,69 @@
+// `kamotsu learn --item MODULE::FN --minimize`: search the inputs of a
+// function for its least output. This part belongs to the package command. It
+// reads the options, loads the package and has every obligation proved. Then
+// it starts learn-minimize (main.mkt), which loads the interpreter and
+// searches in a process of its own. Nothing is written to the package.
+//
+// Interface
+//   run(r, root, f, carried)    the exit status. lmin_options::wanted says
+//                               whether the arguments ask for this mode
+//
+// Exit status: 0 with a result, 1 when the target was missed or the search
+// was refused, 2 on a usage error, 3 when a program could not finish.
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use src_object::Object;
+
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+const PROGRAM: [u8; 14] = b"learn-minimize";
+
+// The words are passed on in a file. An argument of a program is limited to
+// 4096 bytes there, and --bounds can be longer.
+fn words(f: &Flags) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&f.rest) {
+        let word = cert_text::entry(&f.rest,i);
+        cert_text::put(&mut out,&word);
+        cert_text::byte(&mut out,0);
+    }
+    out
+}
+
+fn search(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], f: &Flags) -> i32 uses alloc,env,fs,io {
+    let options = src_object::below(&dir,b"options");
+    let given = words(&f);
+    if !dr_stage::keep(&mut r,&options,&given) { return FAILURE; }
+    let core = src_object::below(&dir,b"core.json");
+    let tree = cert_value::text(&p.k,cert_value::find(&p.k,p.table,b"tree"));
+    let review = rel_review::candidate(&p.k,p.table);
+    let mut c = dr_stage::command(&s,&PROGRAM);
+    host::arg(&mut c,&core);
+    host::arg(&mut c,&options);
+    host::arg(&mut c,&tree);
+    if review.len() == 0 { host::arg(&mut c,b"-"); } else { host::arg(&mut c,&review); }
+    if r.json { host::arg(&mut c,b"json"); } else { host::arg(&mut c,b"human"); }
+    // The search ends with this lock when the command is stopped alone.
+    let held = host_calls::sys_lock(&options,false);
+    let code = dr_stage::pass(&mut r,&s,&c,&PROGRAM);
+    if held >= 0 { let _closed = os_close(held); }
+    code
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    // A wrong option is reported before anything is read.
+    let asked = lmin_options::read(&f.rest);
+    if asked.problem.len() > 0 { cmd_help::usage(&asked.problem); return USAGE; }
+    let s = dr_stage::stages(&carried);
+    let o = cmd_approval::operation(b"learn",cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    let p = match dr_load::load(&mut r,&root,&f,&o,true,&carried,&mut unused) { Some(made) => made, None => { return FAILURE; }, };
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() == 0 { return FAILURE; }
+    let mut code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
+    if code == 0 { code = search(&mut r,&p,&s,&dir,&f); }
+    dr_stage::remove(&dir);
+    code
+}

@@ -1,0 +1,440 @@
+// The shape of the entry points, the exported functions and the function
+// that wipes the stack.
+use text::Part;
+use text::is;
+use text::starts;
+use program::Program;
+use report::Report;
+use listing::Insn;
+use listing::operand;
+
+pub const ENTRIES: usize = 5;
+const EXPORTS: usize = 6;
+/// The bytes that one level of the scrub overwrites.
+const AREA: usize = 2048;
+/// The scrub was not found or its number of levels is not known.
+pub const NONE: usize = 0xffffffffffff;
+
+/// The recursive functions that carry all secret work, in the order of their
+/// names.
+pub fn entry(p: &Program, i: usize) -> usize {
+    match i {
+        0 => program::named(&p, b"p256::nonce_entry"),
+        1 => program::named(&p, b"p256::public_key_entry"),
+        2 => program::named(&p, b"p256::secret_valid_entry"),
+        3 => program::named(&p, b"p256::sign_entry"),
+        _ => program::named(&p, b"p256::sign_rfc6979_entry"),
+    }
+}
+
+pub fn put_entry(out: &mut Vec<u8>, i: usize, width: usize) uses alloc {
+    match i {
+        0 => text::padded(&mut out, b"p256::nonce_entry", width),
+        1 => text::padded(&mut out, b"p256::public_key_entry", width),
+        2 => text::padded(&mut out, b"p256::secret_valid_entry", width),
+        3 => text::padded(&mut out, b"p256::sign_entry", width),
+        _ => text::padded(&mut out, b"p256::sign_rfc6979_entry", width),
+    }
+}
+
+pub fn scrub(p: &Program) -> usize { program::named(&p, b"p256::scrub_stack") }
+
+fn push(rows: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut rows, 1);
+    assert room;
+    vec_push(&mut rows, value);
+}
+
+/// The instructions that a function with a depth parameter runs when it is
+/// not 0. Empty when there is another branch.
+pub fn outer_path(p: &Program, entry: usize, code: usize) -> Vec<usize> uses alloc {
+    let f = listing::function(&p.list, code);
+    let register = program::arguments(&p, entry) - 1;
+    let mut path: Vec<usize> = vec_new();
+    let mut i = f.from;
+    while i < f.to && path.len() < 400
+        decreases 400 - path.len()
+    {
+        let insn = listing::insn(&p.list, i);
+        push(&mut path, i);
+        let target = listing::at_address(&p.list, f, listing::target(&p.asm, &insn));
+        let zero = is(&p.asm, insn.op, b"cbz");
+        let test = zero || is(&p.asm, insn.op, b"cbnz");
+        let first = operand(&p.asm, insn.ops, 0);
+        let branches = decode::conditional(&p.asm, insn.op);
+        if test && decode::register(&p.asm, first) == register {
+            i = if zero { i + 1 } else { target };
+        }
+        else if branches { return vec_new(); }
+        else if is(&p.asm, insn.op, b"ret") { return path; }
+        else if is(&p.asm, insn.op, b"b") {
+            if !text::empty(insn.callee) { return path; }
+            i = target;
+        }
+        else { i += 1; }
+    }
+    return vec_new();
+}
+
+fn calls(p: &Program, insn: &Insn) -> bool {
+    let direct = is(&p.asm, insn.op, b"bl") || is(&p.asm, insn.op, b"b");
+    direct && !text::empty(insn.callee)
+}
+
+/// A load or store that is not relative to the stack pointer.
+fn elsewhere(p: &Program, insn: &Insn) -> bool {
+    let moves = starts(&p.asm, insn.op, b"ld") || starts(&p.asm, insn.op, b"st");
+    moves && !text::has(&p.asm, insn.ops, b"[sp")
+}
+
+fn is_function(p: &Program, insn: &Insn, code: usize) -> bool {
+    if code == listing::NONE { return false; }
+    let f = listing::function(&p.list, code);
+    text::same(&p.asm, insn.callee, &p.asm, f.name)
+}
+
+/// The number that the last move before `path[at]` puts in x0.
+fn first_argument(p: &Program, path: &[usize], at: usize) -> usize {
+    let mut j = at;
+    while j > 0
+        decreases j
+    {
+        j -= 1;
+        let insn = listing::insn(&p.list, path[j]);
+        let moves = is(&p.asm, insn.op, b"mov");
+        if moves && decode::register(&p.asm, operand(&p.asm, insn.ops, 0)) == 0 {
+            let from = operand(&p.asm, insn.ops, 1);
+            if !starts(&p.asm, from, b"#") { return NONE; }
+            let n = text::integer(&p.asm, text::part(from.from + 1, from.to));
+            return match n { Some(v) => if v < 0 { NONE } else { v as usize }, None => NONE };
+        }
+    }
+    NONE
+}
+
+/// Check the outer path of one entry. The levels of its scrub, or NONE.
+fn outer(r: &mut Report, p: &Program, i: usize, code: usize) -> usize uses alloc {
+    let path = outer_path(&p, entry(&p, i), code);
+    if path.len() == 0 {
+        report::verdict(&mut r, false, report::ENTRY);
+        put_entry(&mut r.text, i, 0);
+        report::put(&mut r, b": unexpected control flow on the depth != 0 path\n");
+        return NONE;
+    }
+    let wipe = program::code(&p, scrub(&p));
+    let mut called: Vec<u8> = vec_new();
+    let mut bad: Vec<u8> = vec_new();
+    let mut levels = NONE;
+    let mut count: usize = 0;
+    let mut good = true;
+    for j in 0usize..path.len() {
+        let insn = listing::insn(&p.list, path[j]);
+        let call = calls(&p, &insn);
+        if call {
+            let right = if count == 0 { code } else { wipe };
+            let expected = count < 2 && is_function(&p, &insn, right);
+            if !expected { good = false; }
+            if count > 0 { text::put(&mut called, b" then "); }
+            program::put_symbol(&mut called, &p, insn.callee);
+            count += 1;
+            let wipes = is(&p.asm, insn.op, b"bl") && is_function(&p, &insn, wipe);
+            if wipes { levels = first_argument(&p, &path, j); }
+        }
+        let outside = elsewhere(&p, &insn);
+        if outside {
+            if bad.len() == 0 { text::put(&mut bad, b", non-stack memory access: "); } else { text::put(&mut bad, b"; "); }
+            text::put_part(&mut bad, &p.asm, insn.line);
+        }
+    }
+    report::verdict(&mut r, good && count == 2 && bad.len() == 0 && levels != NONE, report::ENTRY);
+    put_entry(&mut r.text, i, 28);
+    report::put(&mut r, b" ");
+    let f = listing::function(&p.list, code);
+    text::put_part(&mut r.text, &p.asm, f.name);
+    report::put(&mut r, b": outer path ");
+    report::put_number(&mut r, path.len() as u64);
+    report::put(&mut r, b" instructions, calls ");
+    report::put(&mut r, &called);
+    report::put(&mut r, b", scrub levels ");
+    put_levels(&mut r, levels);
+    report::put(&mut r, &bad);
+    report::put(&mut r, b"\n");
+    levels
+}
+
+pub fn put_levels(r: &mut Report, levels: usize) uses alloc {
+    if levels == NONE { report::put(&mut r, b"None"); } else { report::put_number(&mut r, levels as u64); }
+}
+
+/// Check each entry. The result has the levels of its scrub, or NONE.
+pub fn entries(r: &mut Report, p: &Program) -> Vec<usize> uses alloc {
+    let mut levels: Vec<usize> = vec_new();
+    for i in 0usize..ENTRIES {
+        let e = entry(&p, i);
+        let code = program::code(&p, e);
+        let used = program::used(&p, e);
+        let mut level = NONE;
+        if e == program::NONE {
+            report::put(&mut r, b"  ");
+            put_entry(&mut r.text, i, 28);
+            report::put(&mut r, b" not in this program (not called)\n");
+        }
+        else if code != listing::NONE { level = outer(&mut r, &p, i, code); }
+        else if used {
+            report::verdict(&mut r, false, report::ENTRY);
+            put_entry(&mut r.text, i, 0);
+            report::put(&mut r, b": inlined (no out-of-line symbol _");
+            let symbol = program::c_name(&p, e);
+            report::put(&mut r, &symbol);
+            report::put(&mut r, b")\n");
+        }
+        else {
+            report::put(&mut r, b"  --   ");
+            put_entry(&mut r.text, i, 28);
+            report::put(&mut r, b" not called by this program\n");
+        }
+        push(&mut levels, level);
+    }
+    return levels;
+}
+
+fn put_export(out: &mut Vec<u8>, i: usize) uses alloc {
+    match i {
+        0 => text::put(&mut out, b"secret_key_valid"),
+        1 => text::put(&mut out, b"public_key_from_secret"),
+        2 => text::put(&mut out, b"sign_prehashed"),
+        3 => text::put(&mut out, b"rfc6979_nonce"),
+        4 => text::put(&mut out, b"sign_prehashed_rfc6979"),
+        _ => text::put(&mut out, b"sign_sha256"),
+    }
+}
+
+/// The entry that an exported function must call, as an index of `entry`.
+fn entry_of_export(i: usize) -> usize {
+    match i { 0 => 2, 1 => 1, 2 => 3, 3 => 0, _ => 4 }
+}
+
+fn problem(problems: &mut Vec<u8>, message: &[u8]) uses alloc {
+    if problems.len() > 0 { text::put(&mut problems, b"; "); }
+    text::put(&mut problems, &message);
+}
+
+/// Forget that a register holds the secret pointer.
+fn forget(holders: &mut [u8], register: usize) { if register < decode::ZERO { holders[register] = 0; } }
+
+fn holds(p: &Program, holders: &[u8], from: Part) -> bool {
+    let r = decode::register(&p.asm, from);
+    r < decode::ZERO && holders[r] == 1
+}
+
+/// The base register of a load or store.
+fn base(p: &Program, insn: &Insn) -> Part {
+    let at = text::find(&p.asm, insn.ops, b"[");
+    if at >= insn.ops.to { return text::part(0, 0); }
+    text::word(&p.asm, at + 1)
+}
+
+/// A load or store in an exported function.
+fn export_access(p: &Program, insn: &Insn, holders: &mut [u8], problems: &mut Vec<u8>) uses alloc {
+    let first = operand(&p.asm, insn.ops, 0);
+    let second = operand(&p.asm, insn.ops, 1);
+    if holds(&p, &holders, base(&p, &insn)) {
+        problem(&mut problems, b"memory access through the secret pointer: ");
+        text::put_part(&mut problems, &p.asm, insn.line);
+    }
+    let stores = starts(&p.asm, insn.op, b"st");
+    if stores && (holds(&p, &holders, first) || holds(&p, &holders, second)) {
+        problem(&mut problems, b"stores the secret pointer: ");
+        text::put_part(&mut problems, &p.asm, insn.line);
+    }
+    if !stores {
+        forget(&mut holders, decode::register(&p.asm, first));
+        forget(&mut holders, decode::register(&p.asm, second));
+    }
+}
+
+/// A call to a function that may not have the secret pointer.
+fn export_call(p: &Program, insn: &Insn, holders: &[u8], problems: &mut Vec<u8>) uses alloc {
+    let mut count: usize = 0;
+    for r in 0usize..8 {
+        if holders[r] == 1 {
+            if count == 0 { problem(&mut problems, b"passes the secret pointer (x"); } else { text::put(&mut problems, b",x"); }
+            text::put_number(&mut problems, r as u64);
+            count += 1;
+        }
+    }
+    if count == 0 { return; }
+    text::put(&mut problems, b") to ");
+    program::put_symbol(&mut problems, &p, insn.callee);
+}
+
+/// Follow the secret pointer from x0 through one function. True when the
+/// entry, or the public function `own`, is called.
+fn export_body(p: &Program, code: usize, entry: usize, own: usize, problems: &mut Vec<u8>) -> bool uses alloc {
+    let f = listing::function(&p.list, code);
+    let mut holders = [0u8; 65];
+    holders[0] = 1;
+    let mut reached = false;
+    for i in f.from..f.to {
+        let insn = listing::insn(&p.list, i);
+        let first = operand(&p.asm, insn.ops, 0);
+        let moves = is(&p.asm, insn.op, b"mov") && listing::operands(&p.asm, insn.ops) == 2;
+        let copies = moves && holds(&p, &holders, operand(&p.asm, insn.ops, 1));
+        let memory = starts(&p.asm, insn.op, b"ld") || starts(&p.asm, insn.op, b"st");
+        let call = calls(&p, &insn);
+        let r = decode::register(&p.asm, first);
+        if copies { if r < decode::ZERO { holders[r] = 1; } }
+        else if memory { export_access(&p, &insn, &mut holders, &mut problems); }
+        else if call {
+            if is_function(&p, &insn, entry) || is_function(&p, &insn, own) { reached = true; }
+            else { export_call(&p, &insn, &holders, &mut problems); }
+            for k in 0usize..65 {
+                let kept = (k >= 19 && k < 30) || (k >= decode::VECTOR + 8 && k < decode::VECTOR + 16);
+                if !kept { holders[k] = 0; }
+            }
+        }
+        else {
+            let reads = decode::conditional(&p.asm, insn.op) || decode::compares(&p.asm, insn.op);
+            if !reads { forget(&mut holders, r); }
+        }
+    }
+    reached
+}
+
+/// Check that exported functions hand the secret pointer to their entry only
+/// and never load through it.
+pub fn exports(r: &mut Report, p: &Program) uses alloc {
+    for i in 0usize..EXPORTS {
+        let mut symbol: Vec<u8> = vec_new();
+        text::put(&mut symbol, b"_makoto_4p256_4p256_");
+        put_export(&mut symbol, i);
+        let code = listing::named(&p.list, &p.asm, &symbol);
+        if code != listing::NONE {
+            let mut name: Vec<u8> = vec_new();
+            text::put(&mut name, b"p256::");
+            put_export(&mut name, i);
+            let own = program::code(&p, program::named(&p, &name));
+            let entry = program::code(&p, entry(&p, entry_of_export(i)));
+            let mut problems: Vec<u8> = vec_new();
+            let mut reached = export_body(&p, code, entry, own, &mut problems);
+            if own != listing::NONE {
+                let also = export_body(&p, own, entry, own, &mut problems);
+                if also { reached = true; }
+            }
+            if !reached {
+                problem(&mut problems, b"never calls ");
+                put_entry(&mut problems, entry_of_export(i), 0);
+            }
+            report::verdict(&mut r, problems.len() == 0, report::EXPORT);
+            text::padded(&mut r.text, &name, 28);
+            report::put(&mut r, b" -> ");
+            put_entry(&mut r.text, entry_of_export(i), 0);
+            if problems.len() > 0 { report::put(&mut r, b": "); }
+            report::put(&mut r, &problems);
+            report::put(&mut r, b"\n");
+        }
+    }
+}
+
+fn immediate(p: &Program, from: Part) -> usize {
+    if !starts(&p.asm, from, b"#") { return 0; }
+    let n = text::integer(&p.asm, text::part(from.from + 1, from.to));
+    match n { Some(v) => if v < 0 { (0 - v) as usize } else { v as usize }, None => 0 }
+}
+
+/// The bytes that the prologue of a function takes from the stack.
+fn frame(p: &Program, f: listing::Function) -> usize {
+    let mut size: usize = 0;
+    let mut i = f.from;
+    while i < f.to
+        decreases f.to - i
+    {
+        let insn = listing::insn(&p.list, i);
+        let third = operand(&p.asm, insn.ops, 2);
+        let stack = decode::register(&p.asm, operand(&p.asm, insn.ops, 0)) == decode::SP
+            && decode::register(&p.asm, operand(&p.asm, insn.ops, 1)) == decode::SP;
+        if is(&p.asm, insn.op, b"stp") && starts(&p.asm, third, b"[sp, #-") && text::ends(&p.asm, third, b"]!") {
+            size += immediate(&p, text::part(third.from + 5, third.to - 2));
+        }
+        else if is(&p.asm, insn.op, b"sub") && stack {
+            let pages = is(&p.asm, operand(&p.asm, insn.ops, 3), b"lsl #12");
+            size += immediate(&p, third) * if pages { 4096 } else { 1 };
+        }
+        else if is(&p.asm, insn.op, b"bl") || starts(&p.asm, insn.op, b"cb") { return size; }
+        i += 1;
+    }
+    size
+}
+
+/// The bytes of the registers that a function saves.
+fn saved(p: &Program, f: listing::Function) -> usize {
+    let mut size: usize = 0;
+    for i in f.from..f.to {
+        let insn = listing::insn(&p.list, i);
+        let pair = is(&p.asm, insn.op, b"stp") && text::has(&p.asm, operand(&p.asm, insn.ops, 2), b"[sp");
+        if pair && starts(&p.asm, insn.ops, b"x") { size += 16; }
+    }
+    size
+}
+
+/// The next instruction with these operands: a register or any other text
+/// for each. NONE when there is none.
+fn next(p: &Program, f: listing::Function, from: usize, op: &[u8], first: &[u8], second: &[u8], third: &[u8]) -> usize {
+    for i in from..f.to {
+        let insn = listing::insn(&p.list, i);
+        let same = is(&p.asm, insn.op, &op) && is(&p.asm, operand(&p.asm, insn.ops, 0), &first)
+            && is(&p.asm, operand(&p.asm, insn.ops, 1), &second) && is(&p.asm, operand(&p.asm, insn.ops, 2), &third);
+        if same { return i; }
+    }
+    NONE
+}
+
+/// A loop that stores a zero byte at each place of the area: a register with
+/// the stack pointer, a store at it plus a counter, a step of the counter and
+/// a comparison with the size.
+fn wipes(p: &Program, f: listing::Function) -> bool uses alloc {
+    for i in f.from..f.to {
+        let insn = listing::insn(&p.list, i);
+        let place = operand(&p.asm, insn.ops, 1);
+        let store = is(&p.asm, insn.op, b"strb") && starts(&p.asm, insn.ops, b"wzr,") && starts(&p.asm, place, b"[x");
+        if store && text::ends(&p.asm, place, b"]") {
+            let inner = text::part(place.from + 1, place.to - 1);
+            let area = operand(&p.asm, inner, 0);
+            let counter = operand(&p.asm, inner, 1);
+            let pointer = next(&p, f, f.from, b"mov", &p.asm[area.from..area.to], b"sp", b"");
+            let step = next(&p, f, i, b"add", &p.asm[counter.from..counter.to], &p.asm[counter.from..counter.to], b"#0x1");
+            if pointer < i && step != NONE {
+                let bound = next(&p, f, step, b"cmp", &p.asm[counter.from..counter.to], b"#0x800", b"");
+                if bound != NONE { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// Check the function that wipes the stack. The bytes of one level, or NONE.
+pub fn scrubs(r: &mut Report, p: &Program) -> usize uses alloc {
+    let code = program::code(&p, scrub(&p));
+    if code == listing::NONE {
+        report::verdict(&mut r, false, report::SCRUB);
+        report::put(&mut r, b"scrub_stack not out of line\n");
+        return NONE;
+    }
+    let f = listing::function(&p.list, code);
+    let size = frame(&p, f);
+    let registers = saved(&p, f);
+    let looped = wipes(&p, f);
+    let full = size == AREA + registers && looped;
+    report::verdict(&mut r, full, report::SCRUB);
+    report::put(&mut r, b"scrub_stack ");
+    text::put_part(&mut r.text, &p.asm, f.name);
+    report::put(&mut r, b": frame ");
+    report::put_number(&mut r, size as u64);
+    report::put(&mut r, b" bytes = ");
+    report::put_number(&mut r, AREA as u64);
+    report::put(&mut r, b" area + ");
+    report::put_number(&mut r, registers as u64);
+    report::put(&mut r, b" saved registers; volatile byte loop over the area ");
+    if looped { report::put(&mut r, b"found\n"); } else { report::put(&mut r, b"NOT found\n"); }
+    if full { size } else { NONE }
+}

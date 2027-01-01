@@ -1,0 +1,477 @@
+// Checks of `ml_cluster_density`: DBSCAN, OPTICS and the clusters that it gives at a radius.
+//
+// The program records small data sets with their results in `cases.txt`, and `verify.py` works them
+// out again from the definitions. Without a directory it prints a few cases for the interpreter.
+
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_buffer;
+mod ml_check;
+mod ml_cluster;
+mod ml_cluster_dbscan;
+mod ml_cluster_frame;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_optics;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_range;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_silhouette;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_text;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster::Clusters;
+use ml_cluster_dbscan::{Dbscan, dbscan};
+use ml_cluster_optics::{Optics, at_radius, optics};
+use ml_cluster_samples::{clumps, grid, pick, scattered};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{Index, Method, build};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            let mut g = seeded(51);
+            cases(&mut b, 1500, 60, &mut g)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            methods(&mut r)?;
+            symmetries(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let mut g = seeded(51);
+            cases(&mut b, 14, 12, &mut g)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+/// Fill `out` with random numbers below `n`.
+fn draw(out: &mut [usize], n: usize, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let x = pick(&mut g, n);
+        out[t] = x;
+    }
+}
+
+/// Whole numbers on a small grid, uniform numbers, clumps, and rows that repeat each other.
+fn data_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut owner = filled(rows, 0usize)?;
+    if i % 4 == 0 {
+        return grid(rows, cols, if cols == 1 { 40 } else { 9 }, &mut g);
+    }
+    if i % 4 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    if i % 4 == 2 {
+        return clumps(rows, cols, 4, 1.0, &mut owner, &mut g);
+    }
+    let few = scattered(12, cols, &mut g)?;
+    let mut chosen = filled(rows, 0usize)?;
+    draw(&mut chosen, 12, &mut g);
+    take_rows(&few, &chosen)
+}
+
+/// A radius with which some rows are core rows and some are not.
+fn radius_of(i: usize, cols: usize, g: &mut Rng) -> f64 {
+    let u = pick(&mut g, 5);
+    let step = (u +% 1) as% f64;
+    let wide = cols as% f64;
+    if i % 4 == 0 {
+        return 0.5 * step + (if cols == 1 { 0.0 } else { 0.5 });
+    }
+    if i % 4 == 2 {
+        return 0.25 * step * wide;
+    }
+    0.05 * step * wide
+}
+
+fn cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        case_of(&mut b, i, most, &mut g)?;
+    }
+    Ok(())
+}
+
+fn flags(xs: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        ml_vec::push(&mut v, if xs[i] { 1 } else { 0 })?;
+    }
+    Ok(v)
+}
+
+fn put_clusters(b: &mut Buffer, name: &[u8], c: &Clusters)
+    uses alloc
+{
+    b.text(&name);
+    counts(&mut b, "_labels", &c.labels);
+    b.text(&name);
+    count(&mut b, "_count", c.count);
+}
+
+fn method_of(i: usize) -> Method {
+    match i % 3 {
+        0 => Method::Brute,
+        1 => Method::KdTree,
+        _ => Method::BallTree,
+    }
+}
+
+fn case_of(b: &mut Buffer, i: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let extra = pick(&mut g, most);
+    let rows = extra +% 1;
+    let c = pick(&mut g, 3);
+    let cols = c +% 1;
+    let m = data_rows(i, rows, cols, &mut g)?;
+    let radius = radius_of(i, cols, &mut g);
+    let l = pick(&mut g, 7);
+    let least = l +% 1;
+    let metric = Metric::Euclidean;
+    let ix = build(&m, &metric, method_of(i / 4))?;
+    b.text("case density\n");
+    count(&mut b, "cols", cols);
+    floats(&mut b, "rows", &m.data);
+    count(&mut b, "least", least);
+    let d = dbscan(&ix, radius, least)?;
+    let core = flags(&d.core)?;
+    let wide = if i % 5 == 0 { INFINITY } else { radius * 1.5 };
+    let radii = [radius, wide, radius * 0.75];
+    floats(&mut b, "radii", &radii);
+    put_clusters(&mut b, "dbscan", &d.clusters);
+    counts(&mut b, "core", &core);
+    let o = optics(&ix, wide, least)?;
+    counts(&mut b, "order", &o.order);
+    floats(&mut b, "reachability", &o.reachability);
+    floats(&mut b, "core_distances", &o.core_distances);
+    counts(&mut b, "from", &o.from);
+    let same = at_radius(&o, radius)?;
+    put_clusters(&mut b, "same", &same);
+    let nearer = at_radius(&o, radii[2])?;
+    put_clusters(&mut b, "nearer", &nearer);
+    Ok(())
+}
+
+// Refusals and special cases
+
+fn is_domain<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(52);
+    let metric = Metric::Euclidean;
+    let m = scattered(10, 2, &mut g)?;
+    let ix = build(&m, &metric, Method::Brute)?;
+    r.expect("DBSCAN refuses a negative radius", is_domain(dbscan(&ix, -1.0, 2)));
+    r.expect("DBSCAN refuses the radius NaN", is_domain(dbscan(&ix, NAN, 2)));
+    r.expect("DBSCAN refuses to need no rows", is_domain(dbscan(&ix, 1.0, 0)));
+    r.expect("OPTICS refuses a negative radius", is_domain(optics(&ix, -1.0, 2)));
+    r.expect("OPTICS refuses the radius NaN", is_domain(optics(&ix, NAN, 2)));
+    r.expect("OPTICS refuses to need no rows", is_domain(optics(&ix, 1.0, 0)));
+    let o = optics(&ix, 0.5, 2)?;
+    r.expect("a larger radius than that of the walk is refused", is_domain(at_radius(&o, 0.6)));
+    r.expect("a cut at a negative radius is refused", is_domain(at_radius(&o, -0.5)));
+    r.expect("a cut at the radius NaN is refused", is_domain(at_radius(&o, NAN)));
+    let mut bad = scattered(10, 2, &mut g)?;
+    if bad.data.len() > 3 {
+        bad.data[3] = NAN;
+    }
+    r.expect("a NaN is refused", is_domain(build(&bad, &metric, Method::Brute)));
+    Ok(())
+}
+
+fn has_labels(d: &Dbscan, label: usize, clusters: usize) -> bool {
+    for i in 0..d.clusters.labels.len() {
+        if d.clusters.labels[i] != label {
+            return false;
+        }
+    }
+    d.clusters.count == clusters
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(53);
+    let metric = Metric::Euclidean;
+    for i in 0..3usize {
+        let how = method_of(i);
+        let m = scattered(30, 2, &mut g)?;
+        let ix = build(&m, &metric, how)?;
+        let whole = dbscan(&ix, INFINITY, 30)?;
+        r.expect("an infinite radius joins all rows", has_labels(&whole, 0, 1));
+        let nothing = dbscan(&ix, INFINITY, 31)?;
+        r.expect("without enough rows all are noise", has_labels(&nothing, 0, 0));
+        let each = dbscan(&ix, 0.0, 1)?;
+        let own = ml_vec::identity(30)?;
+        r.expect("a row can be a cluster", same_counts(&each.clusters.labels, &own));
+        let flat = zeros(9, 2)?;
+        let same = build(&flat, &metric, how)?;
+        let all_equal = dbscan(&same, 0.0, 9)?;
+        r.expect("equal rows are within the radius 0", has_labels(&all_equal, 0, 1));
+        let few = dbscan(&same, 0.0, 10)?;
+        r.expect("nine equal rows are not ten", has_labels(&few, 0, 0));
+        let o = optics(&same, INFINITY, 9)?;
+        let in_order = ml_vec::identity(9)?;
+        r.expect("equal rows are visited in order", same_counts(&o.order, &in_order));
+        let none = zeros(0, 2)?;
+        let empty = build(&none, &metric, how)?;
+        let no_rows = dbscan(&empty, 1.0, 1)?;
+        r.expect("no rows have no clusters", has_labels(&no_rows, 0, 0));
+        let no_walk = optics(&empty, 1.0, 1)?;
+        r.expect("no rows have no walk", no_walk.order.len() == 0);
+    }
+    Ok(())
+}
+
+fn same_walk(a: &Optics, b: &Optics) -> bool {
+    same_counts(&a.order, &b.order)
+        && same_counts(&a.from, &b.from)
+        && same_floats(&a.reachability, &b.reachability)
+        && same_floats(&a.core_distances, &b.core_distances)
+}
+
+fn indexed(m: &Matrix, i: usize) -> Result<Index, Error>
+    uses alloc
+{
+    let metric = Metric::Euclidean;
+    build(&m, &metric, method_of(i))
+}
+
+/// Larger data, where the three kinds of index work in different portions.
+fn methods(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(54);
+    let mut dbscan_same: bool = true;
+    let mut optics_same: bool = true;
+    for i in 0..24usize {
+        let m = data_rows(i, 1500, 2, &mut g)?;
+        let large = radius_of(i, 2, &mut g);
+        let radius = 0.2 * large;
+        let brute = indexed(&m, 0)?;
+        let kd = indexed(&m, 1)?;
+        let ball = indexed(&m, 2)?;
+        let a = dbscan(&brute, radius, 4)?;
+        let b = dbscan(&kd, radius, 4)?;
+        let c = dbscan(&ball, radius, 4)?;
+        dbscan_same = dbscan_same && same_counts(&a.clusters.labels, &b.clusters.labels);
+        dbscan_same = dbscan_same && same_counts(&a.clusters.labels, &c.clusters.labels);
+        let x = optics(&brute, 2.0 * radius, 4)?;
+        let y = optics(&kd, 2.0 * radius, 4)?;
+        let z = optics(&ball, 2.0 * radius, 4)?;
+        optics_same = optics_same && same_walk(&x, &y) && same_walk(&x, &z);
+    }
+    r.expect("DBSCAN is the same with every index", dbscan_same);
+    r.expect("OPTICS is the same with every index", optics_same);
+    Ok(())
+}
+
+/// The labels `x` for the rows in another order.
+fn picked(x: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// Another order of the rows, another unit and another origin.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(55);
+    let mut order_kept: bool = true;
+    let mut unit_kept: bool = true;
+    let mut origin_kept: bool = true;
+    for i in 0..300usize {
+        let m = scattered(80, 2, &mut g)?;
+        let ix = indexed(&m, i)?;
+        let radius = 0.05 + 0.02 * (i % 10) as% f64;
+        let d = dbscan(&ix, radius, 4)?;
+        let order = ml_random::permutation(80, &mut g)?;
+        let m2 = take_rows(&m, &order)?;
+        let ix2 = indexed(&m2, i)?;
+        let d2 = dbscan(&ix2, radius, 4)?;
+        // The clusters have other numbers, because other rows are the lowest.
+        let mut x2 = filled(80, 0usize)?;
+        picked(&d.clusters.labels, &order, &mut x2);
+        let again = ml_cluster::renumbered(&x2, d.clusters.count)?;
+        order_kept = order_kept && same_counts(&again.labels, &d2.clusters.labels);
+        let mut larger = ml_matrix::copied(&m)?;
+        let four = filled(2, 4.0)?;
+        ml_matrix_columns::scale_columns(&mut larger, &four)?;
+        let ix3 = indexed(&larger, i)?;
+        let d3 = dbscan(&ix3, 4.0 * radius, 4)?;
+        unit_kept = unit_kept && same_counts(&d3.clusters.labels, &d.clusters.labels);
+        let whole = grid(80, 2, 12, &mut g)?;
+        let mut far = ml_matrix::copied(&whole)?;
+        let away = filled(2, 1048576.0)?;
+        ml_matrix_columns::centre(&mut far, &away)?;
+        let ix4 = indexed(&whole, i)?;
+        let ix5 = indexed(&far, i)?;
+        let d4 = dbscan(&ix4, 1.0, 3)?;
+        let d5 = dbscan(&ix5, 1.0, 3)?;
+        origin_kept = origin_kept && same_counts(&d4.clusters.labels, &d5.clusters.labels);
+        let o4 = optics(&ix4, INFINITY, 3)?;
+        let o5 = optics(&ix5, INFINITY, 3)?;
+        origin_kept = origin_kept && same_walk(&o4, &o5);
+    }
+    r.expect("DBSCAN does not depend on the order of the rows", order_kept);
+    r.expect("DBSCAN does not depend on the unit", unit_kept);
+    r.expect("DBSCAN and OPTICS do not depend on the origin", origin_kept);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task and the
+/// numbers of rows and columns. The radius holds about 10 rows of uniform data in a square.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let shape = number(5)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let mut m = zeros(0, 0)?;
+    if shape == 0 {
+        m = scattered(rows, cols, &mut g)?;
+    } else {
+        m = clumps(rows, cols, 50, 1.0, &mut owner, &mut g)?;
+    }
+    if task == 0 {
+        println();
+        return Ok(());
+    }
+    let wide = if shape == 0 { 2.0 } else { 20.0 };
+    let radius = wide * f64_sqrt(10.0 / (3.141592653589793 * rows as% f64));
+    let ix = indexed(&m, 1)?;
+    let mut b = Buffer::new();
+    if task == 1 {
+        let d = dbscan(&ix, radius, 5)?;
+        count(&mut b, "clusters", d.clusters.count);
+    }
+    if task == 2 {
+        let o = optics(&ix, 2.0 * radius, 5)?;
+        let c = at_radius(&o, radius)?;
+        count(&mut b, "clusters", c.count);
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

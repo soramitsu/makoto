@@ -1,0 +1,185 @@
+// What a path means where a value is expected: in code, specifications and
+// proofs. Local variables are found before, by fr_body::lookup.
+use diag::Span;
+use fr_state::Ctx;
+use fr_state::Env;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::is;
+use fr_state::say;
+use fr_state::say_def;
+use fr_state::say_text;
+use fr_state::say_ty;
+
+pub const VALUE_FN: usize = 1; // index in `fns`
+pub const VALUE_INTRINSIC: usize = 2; // a number of fr_state::intrinsic
+pub const VALUE_SPEC: usize = 3;
+pub const VALUE_LEMMA: usize = 4;
+pub const VALUE_CONST: usize = 5;
+pub const VALUE_TYPE: usize = 6;
+pub const VALUE_VARIANT: usize = 7; // the index, with the Core id of the enum
+#[derive(Copy)]
+pub struct Value { pub kind: usize, pub index: usize, pub ty: u64 }
+
+fn value(kind: usize, index: usize) -> Value { Value { kind: kind, index: index, ty: 0 } }
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+fn name(e: &Env, ident: usize) -> usize { syn_ast::name(&e.tree, ident) }
+fn span(e: &Env, n: usize) -> Span { syn_ast::span(&e.tree, n) }
+
+// `x` (an item, an import or a built-in), `m::x`, a variant `E::V`, or a
+// member `T::x` of an implementation. Reports why it is none of them.
+pub fn resolve_value(e: &mut Env, cx: Ctx, path: usize) -> Option<Value> uses alloc {
+    if fr_state::waiting(&e) { return None; }
+    let prefix = node(&e, path, syn_ast::PATH_PREFIX);
+    let ident = node(&e, path, syn_ast::PATH_NAME);
+    let place = span(&e, path);
+    if prefix != 0 {
+        let word = name(&e, prefix);
+        let module = fr_env::module_of(&e, word) != 0;
+        if module && fr_state::def_kind(fr_env::lookup(&e, cx.module, word)) == fr_state::DEF_TYPE {
+            let at = span(&e, prefix);
+            say(&mut e, b"`");
+            say_text(&mut e, word);
+            say(&mut e, b"` names both a module and a type in scope");
+            fail(&mut e, fr_codes::AMBIGUOUS_PATH, at);
+            return None;
+        }
+        if !module { return if e.v02 { member(&mut e, cx, prefix, ident) } else { variant(&mut e, cx, prefix, ident) }; }
+    } else {
+        let word = name(&e, ident);
+        if fr_env::lookup(&e, cx.module, word) == 0 {
+            let op = fr_state::operation(&e, word, e.v02);
+            if op != 0 { return Some(value(VALUE_INTRINSIC, op - 1)); }
+        }
+    }
+    let d = fr_env::resolve(&mut e, cx, path)?;
+    let k = fr_state::def_kind(d);
+    let i = fr_state::def_index(d);
+    if k == fr_state::DEF_FN { return Some(value(VALUE_FN, i)); }
+    if k == fr_state::DEF_SPEC { return Some(value(VALUE_SPEC, i)); }
+    if k == fr_state::DEF_LEMMA { return Some(value(VALUE_LEMMA, i)); }
+    if k == fr_state::DEF_CONST { return Some(value(VALUE_CONST, i)); }
+    if k == fr_state::DEF_TYPE { return Some(value(VALUE_TYPE, i)); }
+    if k == fr_state::DEF_TRAIT { err(&mut e, fr_codes::WRONG_KIND, place, b"a trait is not a value"); return None; }
+    err(&mut e, fr_codes::WRONG_KIND, place, b"a const fn can only be called in a constant expression");
+    None
+}
+
+// The index of a variant of the enum type `ty` plus one, or 0.
+fn find_variant(e: &mut Env, ty: u64, ident: usize) -> usize uses alloc {
+    let id = fr_state::part(&e, ty);
+    let rows = fr_sema::enum_variants(&mut e, id);
+    fr_sema::index_named(&e, rows, name(&e, ident))
+}
+fn chosen(id: u64, i: usize) -> Value { Value { kind: VALUE_VARIANT, index: i - 1, ty: id } }
+
+// `E::V` in a file of 0.1.
+fn variant(e: &mut Env, cx: Ctx, prefix: usize, ident: usize) -> Option<Value> uses alloc {
+    let place = span(&e, prefix);
+    let d = fr_env::resolve_word(&mut e, cx, prefix, place)?;
+    let mut t = 0u64;
+    if fr_state::def_kind(d) == fr_state::DEF_TYPE { t = fr_sema::type_of(&mut e, fr_state::def_index(d), place)?; }
+    if t == 0 || fr_state::tag(&e, t) != core_ids::TY_ENUM {
+        say(&mut e, b"`");
+        if t == 0 { say_def(&mut e, d); } else { say_ty(&mut e, t); }
+        say(&mut e, b"` is not an enum");
+        fail(&mut e, fr_codes::WRONG_KIND, place);
+        return None;
+    }
+    let i = find_variant(&mut e, t, ident);
+    if i != 0 { return Some(chosen(fr_state::part(&e, t), i)); }
+    let at = span(&e, ident);
+    let owner = name(&e, prefix);
+    let word = name(&e, ident);
+    say(&mut e, b"enum `");
+    say_text(&mut e, owner);
+    say(&mut e, b"` has no variant `");
+    say_text(&mut e, word);
+    say(&mut e, b"`");
+    fail(&mut e, fr_codes::UNKNOWN_MEMBER, at);
+    None
+}
+
+// The type before `::` of a member, or None after an error.
+fn owner(e: &mut Env, cx: Ctx, prefix: usize) -> Option<u64> uses alloc {
+    let word = name(&e, prefix);
+    let place = span(&e, prefix);
+    if is(&e, word, b"Self") {
+        let own = fr_sema::impl_self_ty(&mut e, cx);
+        if own != 0 { return Some(own); }
+        err(&mut e, fr_codes::UNKNOWN_NAME, place, b"`Self` is the type of an `impl` block and is not available here");
+        return None;
+    }
+    let width = fr_sema::named_width(&e, word);
+    if width != 0 { return Some(fr_sema::int_ty(&mut e, width - 1)); }
+    let bound = fr_sema::word_argument(&e, cx, word);
+    if bound != 0 { return fr_sema::argument_type(&mut e, bound, place); }
+    let d = fr_env::resolve_word(&mut e, cx, prefix, place)?;
+    if fr_state::def_kind(d) == fr_state::DEF_TYPE { return fr_sema::type_of(&mut e, fr_state::def_index(d), place); }
+    say(&mut e, b"`");
+    say_def(&mut e, d);
+    say(&mut e, b"` is not a type");
+    fail(&mut e, fr_codes::WRONG_KIND, place);
+    None
+}
+
+// `T::x`: a variant, or a function, spec function or lemma of an
+// implementation for the type.
+fn member(e: &mut Env, cx: Ctx, prefix: usize, ident: usize) -> Option<Value> uses alloc {
+    let t = owner(&mut e, cx, prefix)?;
+    let place = span(&e, ident);
+    let word = name(&e, ident);
+    let bare = fr_sema::strip(&mut e, t);
+    let k = fr_state::tag(&e, bare);
+    if k == core_ids::TY_ENUM {
+        if fr_sema::is_fn_enum_ty(&e, bare) && !fr_sema::is_fn_name(&e, name(&e, prefix)) {
+            err(&mut e, fr_codes::UNKNOWN_MEMBER, place, b"a function type has no source-visible variants");
+            return None;
+        }
+        let i = find_variant(&mut e, bare, ident);
+        if i != 0 { return Some(chosen(fr_state::part(&e, bare), i)); }
+    }
+    if k != core_ids::TY_ENUM && k != core_ids::TY_STRUCT && k != core_ids::TY_INT {
+        let at = span(&e, prefix);
+        say(&mut e, b"`");
+        say_ty(&mut e, t);
+        say(&mut e, b"` has no variants or associated functions");
+        fail(&mut e, fr_codes::WRONG_KIND, at);
+        return None;
+    }
+    let r = fr_sema::receiver(&e, bare);
+    // A method of an inherent block hides the members of traits.
+    if k == core_ids::TY_INT || fr_state::find(&e, fr_state::MAP_METHOD, r / 2 - 1, word, 0) == 0 {
+        let d = fr_sema::resolve_logic(&mut e, cx, r, ident)?;
+        if d != 0 { return Some(value(if fr_state::def_kind(d) == fr_state::DEF_SPEC { VALUE_SPEC } else { VALUE_LEMMA }, fr_state::def_index(d))); }
+    }
+    let f = fr_sema::resolve_method(&mut e, cx, r, ident)?;
+    if f == 0 {
+        if k == core_ids::TY_INT && fr_sema::named_width(&e, name(&e, prefix)) != 0 {
+            say(&mut e, b"not yet supported by this 0.2 front end: `");
+            say_ty(&mut e, bare);
+            say(&mut e, b"::");
+            say_text(&mut e, word);
+            say(&mut e, b"` has no visible implementation");
+            fail(&mut e, fr_codes::METHODS, place);
+            return None;
+        }
+        say(&mut e, b"`");
+        say_ty(&mut e, t);
+        if fr_state::tag(&e, t) == core_ids::TY_ENUM { say(&mut e, b"` has no variant or associated function `"); } else { say(&mut e, b"` has no associated function `"); }
+        say_text(&mut e, word);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::METHOD_NOT_FOUND, place);
+        return None;
+    }
+    let row = e.fns[f - 1];
+    if h(&e, row, fr_state::FN_MODULE) != cx.module && !fr_state::def_public(&e, fr_state::def(fr_state::DEF_FN, f - 1)) {
+        say(&mut e, b"`");
+        say_text(&mut e, word);
+        say(&mut e, b"` is private to its module");
+        fail(&mut e, fr_codes::PRIVATE_ITEM, place);
+        return None;
+    }
+    Some(value(VALUE_FN, f - 1))
+}

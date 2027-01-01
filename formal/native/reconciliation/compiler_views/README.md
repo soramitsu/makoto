@@ -15,9 +15,12 @@ sh "$d/compiler_views/test.sh"
 ```
 
 For a full run use the [compiler reproduction commands](../runtime-reads.md).
-The [host](../compiler_execution.py) authenticates the model through
-[compiler_inputs](../compiler_inputs/README.md), runs the two dispatch
-readers, compiles trusted local code and transports the resulting bytes.
+The [host](../compiler_execution.sh) authenticates the model through
+[compiler_inputs](../compiler_inputs/README.md), compiles trusted local
+code and transports the resulting bytes.
+The [handler steps](../handler_host.sh) repeat the symbolic readers of the
+instructions. The [run functions](../retail_host.sh) execute the retail
+call and compare it with the evidence bundle.
 All checker inputs after the mode and optional profile and identity are
 file paths. Most modes write one JSON value on success.
 
@@ -51,7 +54,7 @@ temporary build. To replay a local recording, replace `--out DIR --gmp
 PATH` with `--archive DIR` and retain `--packet` and `--evidence`.
 The evidence root supplies the independent boot and trace reference.
 
-The security replay also supplies a [pinned reader table](../security_trials/issued-readers.json).
+The security replay also supplies a [pinned reader table](../security_packet/readers.json).
 The `readers TABLE ACTUAL` mode checks every current entry before returning
 the issued reader hashes. The `issued TABLE ACTUAL MANIFEST PIN` and
 `current TABLE ACTUAL MANIFEST PIN` modes check the respective reader

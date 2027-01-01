@@ -1,0 +1,327 @@
+use ml_vec::{fill, filled, product};
+
+/// The largest number of values for the sums over all pairings.
+const MOST: usize = 12;
+
+fn set_first(v: &mut [u128])
+    ensures v.len() == old(v).len()
+    ensures v.len() > 0 ==> v[0] == 1
+{
+    if v.len() > 0 {
+        v[0] = 1;
+    }
+}
+
+/// Multiply by `1 - x^k`, up to the last power that is kept.
+fn times_less(v: &mut [u128], k: usize)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if k < n {
+        for back in 0..n - k
+            invariant v.len() == n
+        {
+            let s = n - 1 - back;
+            v[s] = v[s] -% v[s - k];
+        }
+    }
+}
+
+/// Divide by `1 - x^k`.
+fn over_less(v: &mut [u128], k: usize)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if k < n {
+        for s in k..n
+            invariant v.len() == n
+        {
+            v[s] = v[s] +% v[s - k];
+        }
+    }
+}
+
+pub fn inversions(v: &mut [u128], sizes: &[usize]) {
+    fill(&mut v, 0u128);
+    set_first(&mut v);
+    if sizes.len() == 0 {
+        return;
+    }
+    // The product of `(1 - x^k) / (1 - x)` for `k` up to `n`, over the like products for the
+    // groups. The powers of `1 - x` cancel.
+    let mut n: usize = 0;
+    for g in 0..sizes.len() {
+        for k in 0..sizes[g] {
+            n = n +% 1;
+            times_less(&mut v, n);
+            over_less(&mut v, k +% 1);
+        }
+    }
+}
+
+/// `to[i + shift] += from[i]`.
+fn add_shifted(to: &mut [u128], from: &[u128], shift: usize)
+    ensures to.len() == old(to).len()
+{
+    let end = to.len();
+    if shift < end {
+        add(&mut to[shift..end], &from);
+    }
+}
+
+fn add(to: &mut [u128], from: &[u128])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        if i >= from.len() {
+            break;
+        }
+        to[i] = to[i] +% from[i];
+    }
+}
+
+/// How many bits are set.
+fn bits(mask: usize) -> usize {
+    let mut n: usize = 0;
+    let mut m = mask;
+    for _bit in 0..16u32 {
+        n = n +% (m & 1);
+        m = m >> 1;
+    }
+    n
+}
+
+/// Pairs of a value in `new` and one in `placed` in the same order less those in the opposite
+/// order, when those in `placed` come first. `n^2` is added to stay above 0.
+fn sign_sum(ranks: &[usize], placed: usize, new: usize) -> usize {
+    let n = ranks.len();
+    let mut s = n *% n;
+    for j in 0..n {
+        if (new >> (j as% u32 & 15)) & 1 == 1 {
+            for k in 0..n {
+                if (placed >> (k as% u32 & 15)) & 1 == 1 {
+                    if ranks[j] > ranks[k] {
+                        s = s +% 1;
+                    }
+                    if ranks[j] < ranks[k] {
+                        s = s -% 1;
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Give the values in `new` to the next group, in the row of `placed`.
+fn place(rows: &mut [u128], width: usize, ranks: &[usize], placed: usize, new: usize)
+    ensures rows.len() == old(rows).len()
+{
+    let n = ranks.len();
+    let s = sign_sum(&ranks, placed, new);
+    let from = placed *% width;
+    let to = (placed | new) *% width;
+    let end = to +% width;
+    // `new` is not empty, so the target lies behind the source.
+    if from +% width <= to && from <= from +% width && to <= end && end <= rows.len() {
+        for i in 0..width {
+            let a = from +% i;
+            let b = to +% i +% s -% n *% n;
+            if a < rows.len() && b < rows.len() && b >= to && b < end {
+                rows[b] = rows[b] +% rows[a];
+            }
+        }
+    }
+}
+
+/// Go on from every way to place `before` values with the next `size` ones.
+fn next_group(
+    rows: &mut [u128],
+    width: usize,
+    ranks: &[usize],
+    before: usize,
+    size: usize,
+    all: usize,
+)
+    ensures rows.len() == old(rows).len()
+{
+    for placed in 0..all +% 1 {
+        if bits(placed) == before {
+            let free = all & !placed;
+            let mut new = free;
+            for _step in 0..all +% 1 {
+                if new == 0 {
+                    break;
+                }
+                if bits(new) == size {
+                    place(&mut rows, width, &ranks, placed, new);
+                }
+                new = (new -% 1) & free;
+            }
+        }
+    }
+}
+
+/// Copy the last row.
+fn take_last(to: &mut [u128], from: &[u128])
+    ensures to.len() == old(to).len()
+{
+    let start = from.len() -% to.len();
+    for i in 0..to.len() {
+        let at = start +% i;
+        if at < from.len() {
+            to[i] = from[at];
+        }
+    }
+}
+
+pub fn sign_sums(v: &mut [u128], sizes: &[usize], ranks: &[usize]) -> Result<(), Error> {
+    let n = ranks.len();
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    let width = n *% (n -% 1) +% 1;
+    if v.len() != width || n == 0 {
+        return Err(Error::Shape);
+    }
+    let masks = 1usize << (n as% u32 & 15);
+    let mut rows = filled(masks *% width, 0u128)?;
+    let middle = width / 2;
+    if middle < rows.len() {
+        rows[middle] = 1;
+    }
+    let mut before: usize = 0;
+    for g in 0..sizes.len() {
+        next_group(&mut rows, width, &ranks, before, sizes[g], masks -% 1);
+        before = before +% sizes[g];
+    }
+    if before != n {
+        return Err(Error::Shape);
+    }
+    take_last(&mut v, &rows);
+    Ok(())
+}
+
+/// The place of each set of values among those with the same number of values.
+fn put_places(places: &mut [usize])
+    ensures places.len() == old(places).len()
+{
+    let mut seen = [0usize; 17];
+    for mask in 0..places.len() {
+        let c = bits(mask);
+        if c < 17 {
+            places[mask] = seen[c];
+            seen[c] = seen[c] +% 1;
+        }
+    }
+}
+
+fn add_counts(to: &mut [u64], from: &[u64], shift: usize)
+    ensures to.len() == old(to).len()
+{
+    let end = to.len();
+    if shift < end {
+        add_all(&mut to[shift..end], &from);
+    }
+}
+
+fn add_all(to: &mut [u64], from: &[u64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        if i >= from.len() {
+            break;
+        }
+        to[i] = to[i] +% from[i];
+    }
+}
+
+/// From the sets of `count` values make those with one more, which is multiplied by `x`.
+fn one_more(
+    last: &[u64],
+    next: &mut [u64],
+    places: &[usize],
+    ys: &[usize],
+    width: usize,
+    count: usize,
+    x: usize,
+)
+    ensures next.len() == old(next).len()
+{
+    fill(&mut next, 0u64);
+    for mask in 0..places.len() {
+        if bits(mask) == count {
+            let from = places[mask] *% width;
+            let from_end = from +% width;
+            for j in 0..ys.len() {
+                let with = mask | (1usize << (j as% u32 & 15));
+                if with != mask && with < places.len() {
+                    let to = places[with] *% width;
+                    let to_end = to +% width;
+                    if from <= from_end
+                        && from_end <= last.len()
+                        && to <= to_end
+                        && to_end <= next.len() {
+                        add_counts(&mut next[to..to_end], &last[from..from_end], x *% ys[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn copy_front(to: &mut [u64], from: &[u64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        if i < from.len() {
+            to[i] = from[i];
+        }
+    }
+}
+
+/// The most sets of the same number of values out of `n`, which is 924 for 12.
+fn most_sets(n: usize) -> usize {
+    let mut c: usize = 1;
+    for i in 0..n / 2 {
+        c = c *% (n -% i) / (i + 1);
+    }
+    c
+}
+
+pub fn product_sums(v: &mut [u64], xs: &[usize], ys: &[usize]) -> Result<(), Error> {
+    let n = xs.len();
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    let width = v.len();
+    let size: usize = match product(most_sets(n), width) {
+        Some(p) => p,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut places = filled(1usize << (n as% u32 & 15), 0usize)?;
+    put_places(&mut places);
+    let mut a = filled(size, 0u64)?;
+    let mut b = filled(size, 0u64)?;
+    if a.len() > 0 {
+        a[0] = 1;
+    }
+    for i in 0..n {
+        if i % 2 == 0 {
+            one_more(&a, &mut b, &places, &ys, width, i, xs[i]);
+        } else {
+            one_more(&b, &mut a, &places, &ys, width, i, xs[i]);
+        }
+    }
+    if n % 2 == 0 {
+        copy_front(&mut v, &a);
+    } else {
+        copy_front(&mut v, &b);
+    }
+    Ok(())
+}

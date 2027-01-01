@@ -1,0 +1,167 @@
+use ml_vec::push;
+
+pub fn is_digit(b: u8) -> bool {
+    48 <= b && b <= 57
+}
+
+pub fn is_letter(b: u8) -> bool {
+    (65 <= b && b <= 90) || (97 <= b && b <= 122)
+}
+
+pub fn is_space(b: u8) -> bool {
+    b == 32 || (9 <= b && b <= 13)
+}
+
+pub fn lower(b: u8) -> u8 {
+    if 65 <= b && b <= 90 { b + 32 } else { b }
+}
+
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant forall |k in 0..i| a[k] == b[k]
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    proof {
+        same_bytes(a@, b@);
+    }
+    true
+}
+
+pub fn before(a: &[u8], b: &[u8]) -> bool {
+    let n: usize = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    a.len() < b.len()
+}
+
+pub fn find(s: &[u8], b: u8, from: usize) -> usize {
+    for i in from..s.len()
+        invariant forall |k in from..i| s[k] != b
+    {
+        if s[i] == b {
+            return i;
+        }
+    }
+    s.len()
+}
+
+pub fn trim(s: &[u8], at: Span) -> Span {
+    let mut start: usize = at.start;
+    let mut end: usize = at.end;
+    while start < end && is_space(s[start])
+        invariant at.start <= start && start <= end && end == at.end
+        decreases end - start
+    {
+        start = start + 1;
+    }
+    while start < end && is_space(s[end - 1])
+        invariant at.start <= start && start <= end && end <= at.end
+        decreases end
+    {
+        end = end - 1;
+    }
+    Span { start: start, end: end }
+}
+
+pub fn split(s: &[u8], delimiter: u8) -> Result<Vec<Span>, Error> {
+    let mut fields: Vec<Span> = vec_new();
+    let mut start: usize = 0;
+    for i in 0..s.len()
+        invariant start <= i
+        invariant inside(fields@, s.len())
+    {
+        if s[i] == delimiter {
+            field(&mut fields, start, i, s.len())?;
+            start = i + 1;
+        }
+    }
+    field(&mut fields, start, s.len(), s.len())?;
+    Ok(fields)
+}
+
+/// Append one span of a text of `n` bytes.
+fn field(fields: &mut Vec<Span>, start: usize, end: usize, n: usize) -> Result<(), Error>
+    uses alloc
+    requires start <= end && end <= n && inside(fields@, n as int)
+    ensures inside(fields@, n as int)
+    ensures is_ok(result) ==> fields.len() >= 1
+{
+    let at = Span { start: start, end: end };
+    ghost let earlier = fields@;
+    push(&mut fields, at)?;
+    proof {
+        inside_pushed(fields@, earlier, at, n as int);
+    }
+    Ok(())
+}
+
+pub fn parse_uint(s: &[u8]) -> Result<u64, Error> {
+    if s.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let mut n: u64 = 0;
+    for i in 0..s.len()
+        invariant n == decimal(s@, i as int)
+    {
+        if !is_digit(s[i]) {
+            return Err(Error::Format(i));
+        }
+        let d: u64 = (s[i] - 48) as u64;
+        if n > (u64::MAX - d) / 10 {
+            return Err(Error::Limit);
+        }
+        n = n * 10 + d;
+    }
+    Ok(n)
+}
+
+pub fn parse_sint(s: &[u8]) -> Result<i64, Error> {
+    if s.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let negative = s[0] == 45;
+    let from: usize = if negative || s[0] == 43 { 1 } else { 0 };
+    let n = parse_from(&s, from)?;
+    signed(n, negative)
+}
+
+/// `parse_uint` of `s[from..]`, with error positions counted from the start of `s`.
+fn parse_from(s: &[u8], from: usize) -> Result<u64, Error>
+    requires from <= s.len()
+{
+    match parse_uint(&s[from..s.len()]) {
+        Ok(n) => Ok(n),
+        Err(e) => match e {
+            Error::Format(at) => Err(Error::Format(at +% from)),
+            _ => Err(e),
+        },
+    }
+}
+
+fn signed(n: u64, negative: bool) -> Result<i64, Error>
+    ensures match result {
+        Ok(v) => negative ==> v <= 0,
+        Err(_) => true,
+    }
+{
+    if n <= i64::MAX as u64 {
+        let v: i64 = n as i64;
+        if negative {
+            return Ok(-v);
+        }
+        return Ok(v);
+    }
+    if negative && n == 9223372036854775808 {
+        return Ok(i64::MIN);
+    }
+    Err(Error::Limit)
+}

@@ -1,0 +1,296 @@
+use ml_order_links::{nth, real};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{copied, filled, push};
+
+fn word_at(xs: &[u64], i: usize) -> u64 {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// The bit of a set in its number.
+fn bit(i: usize) -> u64 {
+    1u64 <<% ((63 - i % 64) as% u32)
+}
+
+/// Add a bit to a number of a list.
+fn mark(xs: &mut [u64], i: usize, b: u64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = xs[i] | b;
+    }
+}
+
+fn words_for(sets: usize) -> usize {
+    sets / 64 + 1
+}
+
+/// Names of sets, copied.
+fn copied_names(names: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..names.len() {
+        push(&mut out, copied(&names[i])?)?;
+    }
+    Ok(out)
+}
+
+pub fn from_lists(names: &[Vec<u8>], lists: &[Vec<usize>]) -> Result<Overlaps, Error> {
+    if names.len() != lists.len() {
+        return Err(Error::Shape);
+    }
+    let words = words_for(names.len());
+    // Every pair of an element and one of its sets, sorted by the elements.
+    let mut elements: Vec<usize> = vec_new();
+    let mut sets: Vec<usize> = vec_new();
+    for i in 0..lists.len() {
+        for k in 0..lists[i].len() {
+            push(&mut elements, lists[i][k])?;
+            push(&mut sets, i)?;
+        }
+    }
+    let order = argsort(&elements)?;
+    let mut rows: Vec<u64> = vec_new();
+    let mut count: usize = 0;
+    let mut last: usize = 0;
+    for k in 0..order.len() {
+        let at = nth(&order, k);
+        let e = nth(&elements, at);
+        if k == 0 || e != last {
+            for w in 0..words {
+                push(&mut rows, 0u64)?;
+            }
+            count = count +% 1;
+            last = e;
+        }
+        let i = nth(&sets, at);
+        mark(&mut rows, (count -% 1) *% words +% i / 64, bit(i));
+    }
+    let ones = filled(count, 1.0)?;
+    merged(&names, words, &rows, &ones)
+}
+
+pub fn from_columns(names: &[Vec<u8>], columns: &[Vec<bool>], weights: &[f64]) -> Result<
+    Overlaps,
+    Error,
+> {
+    if names.len() != columns.len() {
+        return Err(Error::Shape);
+    }
+    let n = if columns.len() > 0 { columns[0].len() } else { weights.len() };
+    for i in 0..columns.len() {
+        if columns[i].len() != n {
+            return Err(Error::Shape);
+        }
+    }
+    if weights.len() > 0 && weights.len() != n {
+        return Err(Error::Shape);
+    }
+    let words = words_for(names.len());
+    let mut rows = filled(n *% words, 0u64)?;
+    for i in 0..columns.len() {
+        for r in 0..columns[i].len() {
+            if columns[i][r] {
+                mark(&mut rows, r *% words +% i / 64, bit(i));
+            }
+        }
+    }
+    if weights.len() > 0 {
+        return merged(&names, words, &rows, &weights);
+    }
+    let ones = filled(n, 1.0)?;
+    merged(&names, words, &rows, &ones)
+}
+
+pub fn from_sizes(names: &[Vec<u8>], members: &[Vec<usize>], sizes: &[f64]) -> Result<
+    Overlaps,
+    Error,
+> {
+    if members.len() != sizes.len() {
+        return Err(Error::Shape);
+    }
+    let words = words_for(names.len());
+    let mut rows = filled(members.len() *% words, 0u64)?;
+    for k in 0..members.len() {
+        for j in 0..members[k].len() {
+            let i = members[k][j];
+            if i >= names.len() {
+                return Err(Error::Shape);
+            }
+            mark(&mut rows, k *% words +% i / 64, bit(i));
+        }
+    }
+    merged(&names, words, &rows, &sizes)
+}
+
+/// Sort rows of `words` numbers each from the largest to the smallest, and add up equal ones.
+fn merged(names: &[Vec<u8>], words: usize, rows: &[u64], sizes: &[f64]) -> Result<Overlaps, Error>
+    uses alloc
+{
+    for k in 0..sizes.len() {
+        if !ml_real::is_finite(sizes[k]) || sizes[k] < 0.0 {
+            return Err(Error::Domain);
+        }
+    }
+    // From the last number of the rows to the first, each time without disturbing equal ones.
+    let mut order = ml_vec::identity(sizes.len())?;
+    for w in 0..words {
+        let mut keys: Vec<u64> = vec_new();
+        for k in 0..order.len() {
+            push(&mut keys, !word_at(&rows, nth(&order, k) *% words +% (words -% 1 -% w)))?;
+        }
+        let next = argsort(&keys)?;
+        let mut better: Vec<usize> = vec_new();
+        for k in 0..next.len() {
+            push(&mut better, nth(&order, nth(&next, k)))?;
+        }
+        order = better;
+    }
+    let mut out = Overlaps {
+        names: copied_names(&names)?,
+        words: words,
+        masks: vec_new(),
+        sizes: vec_new(),
+    };
+    let mut sum: f64 = 0.0;
+    for k in 0..order.len() {
+        let row = nth(&order, k);
+        sum += real(&sizes, row);
+        let last = k + 1 == order.len() || !same(&rows, words, row, nth(&order, k +% 1));
+        if last && sum > 0.0 {
+            for w in 0..words {
+                push(&mut out.masks, word_at(&rows, row *% words +% w))?;
+            }
+            push(&mut out.sizes, sum)?;
+        }
+        if last {
+            sum = 0.0;
+        }
+    }
+    if !(whole(&out) < ml_real::INFINITY) {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+fn same(rows: &[u64], words: usize, a: usize, b: usize) -> bool {
+    for w in 0..words {
+        if word_at(&rows, a *% words +% w) != word_at(&rows, b *% words +% w) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn has(o: &Overlaps, k: usize, i: usize) -> bool {
+    i < o.names.len() && word_at(&o.masks, k *% o.words +% i / 64) & bit(i) != 0
+}
+
+pub fn degree(o: &Overlaps, k: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..o.names.len() {
+        if has(&o, k, i) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn set_size(o: &Overlaps, i: usize) -> f64 {
+    let mut sum: f64 = 0.0;
+    for k in 0..o.sizes.len() {
+        if has(&o, k, i) {
+            sum += o.sizes[k];
+        }
+    }
+    sum
+}
+
+pub fn common(o: &Overlaps, i: usize, j: usize) -> f64 {
+    let mut sum: f64 = 0.0;
+    for k in 0..o.sizes.len() {
+        if has(&o, k, i) && has(&o, k, j) {
+            sum += o.sizes[k];
+        }
+    }
+    sum
+}
+
+pub fn whole(o: &Overlaps) -> f64 {
+    let mut sum: f64 = 0.0;
+    for k in 0..o.sizes.len() {
+        sum += o.sizes[k];
+    }
+    sum
+}
+
+pub fn arranged(o: &Overlaps, order: Order, nowhere: bool) -> Result<Vec<usize>, Error> {
+    let mut chosen: Vec<usize> = vec_new();
+    let mut degrees: Vec<usize> = vec_new();
+    for k in 0..o.sizes.len() {
+        let d = degree(&o, k);
+        push(&mut degrees, d)?;
+        if d > 0 || nowhere {
+            push(&mut chosen, k)?;
+        }
+    }
+    match order {
+        Order::Given => Ok(chosen),
+        Order::Largest => {
+            let few = by_degree(&chosen, &degrees)?;
+            by_size(&few, &o.sizes)
+        }
+        Order::Fewest => {
+            let large = by_size(&chosen, &o.sizes)?;
+            by_degree(&large, &degrees)
+        }
+    }
+}
+
+/// Sort numbers of things by their sizes, from the largest.
+fn by_size(all: &[usize], sizes: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..all.len() {
+        push(&mut keys, order_key(0.0 - real(&sizes, all[k])))?;
+    }
+    let order = argsort(&keys)?;
+    picked(&all, &order)
+}
+
+fn by_degree(all: &[usize], degrees: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<usize> = vec_new();
+    for k in 0..all.len() {
+        push(&mut keys, nth(&degrees, all[k]))?;
+    }
+    let order = argsort(&keys)?;
+    picked(&all, &order)
+}
+
+fn picked(all: &[usize], order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        push(&mut out, nth(&all, order[k]))?;
+    }
+    Ok(out)
+}
+
+pub fn arranged_sets(o: &Overlaps, order: Order) -> Result<Vec<usize>, Error> {
+    let all = ml_vec::identity(o.names.len())?;
+    match order {
+        Order::Given => Ok(all),
+        _ => {
+            let mut sizes: Vec<f64> = vec_new();
+            for i in 0..o.names.len() {
+                push(&mut sizes, set_size(&o, i))?;
+            }
+            by_size(&all, &sizes)
+        }
+    }
+}

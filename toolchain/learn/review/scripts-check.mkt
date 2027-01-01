@@ -1,0 +1,70 @@
+// These test fragments isolate item membership from directory scanning.
+mod lex;
+mod tokens;
+mod scripts;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+
+fn membership() -> Option<bool> uses alloc {
+    let names = scripts::targets(
+        b"use other::helper; fn hidden() {} #[test] fn check() {} pub fn read() { let s = b\"example fn fake\"; }",
+        b"pub spec fn cost() -> int { 1 } pub fn read(); example read() admits 1; /* example read() admits 0; */ example read() forbids 2;",
+        b"// lemma fake() {}\nlemma simple() {} axiom ready();")?;
+    let a = locate(&names,b"hidden")?;
+    let b = locate(&names,b"check")?;
+    let c = locate(&names,b"read")?;
+    let d = locate(&names,b"cost")?;
+    let e = locate(&names,b"simple")?;
+    let f = locate(&names,b"ready")?;
+    let g = locate(&names,b"@example1")?;
+    let h = locate(&names,b"@example2")?;
+    Some(size(&names) == 8)
+}
+
+fn types() -> Option<bool> uses alloc {
+    let names = scripts::targets(
+        b"#[derive(Copy)] struct Record { value: u8 } enum State { Active, Idle } const N: usize = 2;",
+        b"type Pair = [u8;2]; type Small = u8 where self <= 10; const fn plus(x: usize) -> usize { x + 1 }",b"")?;
+    let a = locate(&names,b"Record")?;
+    let b = locate(&names,b"State")?;
+    let c = locate(&names,b"N")?;
+    let d = locate(&names,b"Small")?;
+    Some(size(&names) == 4)
+}
+
+fn numbers() -> Option<bool> uses alloc {
+    let mut source: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut source,4096) { return None; }
+    for i in 0usize..100 {
+        vec_extend_from_slice(&mut source,b"example f() admits 0;");
+    }
+    let names = scripts::targets(b"fn f() -> u8 { 0 }",&source,b"")?;
+    let a = locate(&names,b"@example1")?;
+    let b = locate(&names,b"@example10")?;
+    let c = locate(&names,b"@example100")?;
+    match locate(&names,b"@example01") { Some(_) => { return None; }, None => {}, }
+    match locate(&names,b"@example0") { Some(_) => { return None; }, None => {}, }
+    let other = scripts::targets(b"",b"",b"")?;
+    Some(size(&names) == 101 && size(&other) == 0)
+}
+
+fn refused(body: &[u8]) -> bool uses alloc {
+    match scripts::targets(&body,b"",b"") { Some(_) => false, None => true, }
+}
+
+fn passed(check: Option<bool>) -> bool {
+    match check { Some(ok) => ok, None => false, }
+}
+
+fn main() -> u8 uses alloc {
+    if !passed(membership()) { return 1; }
+    if !passed(types()) { return 2; }
+    if !passed(numbers()) { return 3; }
+    if !refused(b"fn id<T>(x: T) -> T { x }") { return 4; }
+    if !refused(b"impl State { fn method() {} }") { return 5; }
+    if !refused(b"trait State { fn method(); }") { return 6; }
+    if !refused(b"lemma broken() {") { return 7; }
+    if !refused(b"fn _() {}") { return 8; }
+    if !refused(b"type Bad = [u8;2]") { return 9; }
+    0
+}

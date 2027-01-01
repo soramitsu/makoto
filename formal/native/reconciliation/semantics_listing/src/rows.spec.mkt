@@ -1,0 +1,44 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// Keyed top-level lines. A line holds its first byte, its end without
+/// the newline, and how many lines have the same key.
+pub struct Rows {
+    pub keys: Pool,
+    pub lines: Vec<[usize;3]>,
+}
+
+/// The lines outside functions: types and globals by name, declarations
+/// by function name and attribute groups by number. The target lines keep
+/// their order. Lines without a plain key are left out.
+pub struct Top {
+    pub globals: Rows,
+    pub declared: Rows,
+    pub attributes: Rows,
+    pub targets: Vec<[usize;2]>,
+}
+
+pub fn top(text: &[u8]) -> Option<Top>
+    uses alloc
+    ensures match result { Some(t) => t.targets.len() <= text.len(), None => true, };
+example top(b"") admits Some(Top {
+    globals:Rows { keys:empty_pool(), lines:[] }, declared:Rows { keys:empty_pool(), lines:[] },
+    attributes:Rows { keys:empty_pool(), lines:[] }, targets:[] });
+example top(b"") forbids Some(Top {
+    globals:Rows { keys:empty_pool(), lines:[] }, declared:Rows { keys:empty_pool(), lines:[] },
+    attributes:Rows { keys:empty_pool(), lines:[] }, targets:[[0,1]] });
+
+/// The line for a key. The third number is zero when there is none.
+pub fn line_of(rows: &Rows, key: &[u8]) -> [usize;3]
+    ensures result[2] > 0 ==> rows.lines.len() > 0;
+example line_of(Rows { keys:empty_pool(), lines:[] },b"@x") == [0,0,0];
+example line_of(Rows { keys:empty_pool(), lines:[] },b"@x") != [0,1,1];
+
+/// The attribute group that ends a line, before an optional brace, as the
+/// span of the number sign and its digits. The bounds select the line.
+pub fn group(text: &[u8], from: usize, end: usize) -> [usize;2]
+    ensures result[1] > 0 ==> from < result[0] && result[0] < result[1] && result[1] <= end;
+example group(b"call void @f() #12",0,18) == [15,18];
+example group(b"define void @f() #3 {",0,21) == [17,19];
+example group(b"ret void",0,8) == [0,0];
+example group(b"ret void",0,8) != [0,9];

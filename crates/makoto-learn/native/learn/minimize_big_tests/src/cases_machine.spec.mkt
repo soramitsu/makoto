@@ -1,0 +1,120 @@
+use learn_failure::{Failure, silent};
+use learn_minimize_big_types::{IndexObjective, Objective, Observation};
+use ml_error::Error;
+use ml_text::{Span, inside};
+
+// Objectives given by stack programs, which this package and the Rust harness both interpret. A
+// machine keeps the digest of every call, so equal digests mean equal calls in the same order.
+
+/// One operation of a stack program: its name, a position and a small number.
+#[derive(Copy)]
+pub struct Op {
+    pub code: u8,
+    pub at: usize,
+    pub number: BigInt,
+}
+
+/// An objective and a guide given by programs.
+pub struct Machine {
+    pub code: Vec<Op>,
+    pub guide: Vec<Op>,
+    pub consts: Vec<BigInt>,
+    /// The candidates of a search over rows.
+    pub rows: Vec<Vec<BigInt>>,
+    /// The digest of all calls so far.
+    pub chain: u64,
+    /// The low half of the digest after each measurement.
+    pub trace: Vec<u32>,
+    /// How often the guide was asked.
+    pub guides: usize,
+}
+
+/// A machine without programs, for examples.
+pub spec fn idle() -> Machine {
+    Machine { code: [], guide: [], consts: [], rows: [], chain: 0, trace: [], guides: 0 }
+}
+
+/// Read an objective and a guide, whose words are separated by spaces. `xN` is coordinate `N`,
+/// `cN` constant `N`, `kN` the number `N`, `i` the index of a candidate, and `no` rejects the
+/// input if the top of the stack is positive.
+pub fn machine(code: &[u8], guide: &[u8], consts: Vec<BigInt>) -> Result<Machine, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(f) => silent(f),
+    };
+
+example machine("", "", []) == Ok(idle());
+example machine("", "", []) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The output function of SplitMix64.
+pub fn mixed(x: u64) -> u64
+    ensures x == 0 ==> result == 0;
+
+example mixed(0) == 0;
+example mixed(0) != 1;
+
+/// `x` modulo 2^64.
+pub fn low_word(x: BigInt) -> u64
+    ensures x == 0 ==> result == 0;
+
+example low_word(0x10000000000000005) == 5;
+example low_word(0) != 1;
+
+/// The digest of the numbers of a vector.
+pub fn chained(x: &[BigInt]) -> u64
+    ensures x.len() == 0 ==> result == 0;
+
+example chained([]) == 0;
+example chained([]) != 1;
+
+/// The digest of all measurements of a search.
+pub fn summary(rows: &[Observation]) -> u64
+    ensures rows.len() == 0 ==> result == 0;
+
+example summary([]) == 0;
+example summary([]) != 1;
+
+/// The words of a line, some of them empty.
+pub fn words(s: &[u8]) -> Result<Vec<Span>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => inside(v@, s.len()),
+        Err(_) => true,
+    };
+
+example words("ab") == Ok([Span { start: 0, end: 2 }]);
+example words("ab") != Ok([Span { start: 0, end: 5 }]);
+
+/// Word `i` of a line, empty when there are fewer.
+pub fn field(s: &[u8], f: &[Span], i: usize) -> Span
+    requires inside(f@, s.len())
+    ensures result.start <= result.end && result.end <= s.len()
+    ensures f.len() == 0 ==> result.end == 0;
+
+example field("ab", [], 5) == Span { start: 0, end: 0 };
+example field("ab", [], 5) != Span { start: 0, end: 1 };
+
+/// A machine as the objective of a search over coordinates. Without one the objective is 0.
+pub struct Task {
+    pub m: Option<Machine>,
+}
+
+example Task::measure(Task { m: None } => Task { m: None }, [1BigInt]) == Ok(0);
+example Task::measure(Task { m: None } => Task { m: None }, [1BigInt]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Task::guide(Task { m: None } => Task { m: None }, []) == None;
+example Task::guide(Task { m: None } => Task { m: None }, []) != Some(5);
+
+/// A machine as the objective of a search over its rows. Without one the objective is 0.
+pub struct Listed {
+    pub m: Option<Machine>,
+}
+
+example Listed::measure(Listed { m: None } => Listed { m: None }, 1) == Ok(0);
+example Listed::measure(Listed { m: None } => Listed { m: None }, 1) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Listed::guide(Listed { m: None } => Listed { m: None }, usize::MAX) == None;
+example Listed::guide(Listed { m: None } => Listed { m: None }, usize::MAX) != Some(5);

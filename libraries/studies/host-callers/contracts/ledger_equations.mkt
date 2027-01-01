@@ -1,0 +1,366 @@
+// Compact account and query fixtures, marked hashes and Merkle trees,
+// rebuilt from their fields.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use cells::bytes;
+use cells::text;
+
+const AUTHORITY: [u8; 32] = [
+    0x1f, 0x85, 0x7f, 0xe9, 0x80, 0x52, 0x4a, 0x2e, 0xe4, 0xfe, 0x65, 0xe5, 0xd3, 0x46, 0xf7, 0xaa,
+    0xad, 0xcb, 0x63, 0x6a, 0x64, 0x0f, 0x1d, 0x19, 0x1d, 0x1c, 0x6e, 0x15, 0x86, 0x07, 0xba, 0x1e,
+];
+const SENDER: [u8; 32] = [
+    0x8a, 0x88, 0xe3, 0xdd, 0x74, 0x09, 0xf1, 0x95, 0xfd, 0x52, 0xdb, 0x2d, 0x3c, 0xba, 0x5d, 0x72,
+    0xca, 0x67, 0x09, 0xbf, 0x1d, 0x94, 0x12, 0x1b, 0xf3, 0x74, 0x88, 0x01, 0xb4, 0x0f, 0x6f, 0x5c,
+];
+const ASSET: [u8; 16] = [
+    0xe3, 0x5d, 0x83, 0x9e, 0xfe, 0xa4, 0x48, 0x9d, 0xa5, 0x5f, 0xe3, 0x77, 0x48, 0xa4, 0x9e, 0x0e,
+];
+
+// The bytes written so far. The writer is empty again afterwards.
+fn done(out: &mut Writer) -> Vec<u8> uses alloc {
+    let held = take(&mut out);
+    let data: Vec<u8> = match held { Some(v) => v, None => { return vec_new(); } };
+    return data;
+}
+
+fn field(out: &mut Writer, data: &[u8]) uses alloc {
+    reference::compact(&mut out, data.len() as u64);
+    put(&mut out, &data);
+}
+
+// A sequence of single bytes, each with its own length.
+fn octets(out: &mut Writer, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() { field(&mut out, &data[i..i + 1]); }
+}
+
+// Single(PublicKey) with the Ed25519 algorithm byte and a fixed-width count.
+fn account(key: &[u8; 32]) -> Vec<u8> uses alloc {
+    let mut inner = writer();
+    reference::little(&mut inner, 33, 8);
+    octets(&mut inner, b"\0");
+    octets(&mut inner, &key);
+    let body = done(&mut inner);
+    let mut out = writer();
+    reference::little(&mut out, 0, 4);
+    field(&mut out, &body);
+    done(&mut out)
+}
+
+fn marked(data: &[u8]) -> [u8; 32] {
+    let mut digest = reference::blake2b_256(&data);
+    digest[31] = digest[31] | 1;
+    digest
+}
+
+fn node(domain: &[u8], left: &[u8], right: &[u8]) -> [u8; 32] uses alloc {
+    let mut out = writer();
+    put(&mut out, &domain);
+    put(&mut out, &left);
+    put(&mut out, &right);
+    let data = done(&mut out);
+    marked(&data)
+}
+
+fn leaf(digest: &[u8]) -> [u8; 32] uses alloc {
+    node(b"iroha:merkle:leaf:v1\0", &digest, b"")
+}
+
+fn pair(left: &[u8], right: &[u8]) -> [u8; 32] uses alloc {
+    node(b"iroha:merkle:internal:v1\0", &left, &right)
+}
+
+// Split 32-byte leaves at the largest complete left subtree. A lone right
+// node moves up unchanged.
+fn subtree(leaves: &[u8], lo: usize, hi: usize) -> [u8; 32]
+    uses alloc
+    requires lo + 32 <= hi && hi <= leaves.len() && (hi - lo) % 32 == 0
+    decreases hi - lo
+{
+    if hi - lo == 32 { return leaf(&leaves[lo..hi]); }
+    let mut split: usize = 32;
+    while 2 * split < hi - lo
+        decreases hi - lo - split
+    { split = 2 * split; }
+    let left = subtree(&leaves, lo, lo + split);
+    let right = subtree(&leaves, lo + split, hi);
+    pair(&left, &right)
+}
+
+fn root(leaves: &[u8]) -> [u8; 32] uses alloc {
+    subtree(&leaves, 0, leaves.len())
+}
+
+// The transaction authority is followed by a sentinel in the input buffer.
+fn accounts(out: &mut Writer) uses alloc {
+    let key = AUTHORITY;
+    let mut data = account(&key);
+    let size = data.len();
+    let room = vec_try_reserve(&mut data, 1);
+    if !room { return; }
+    vec_push(&mut data, 255);
+    for used in 0usize..size + 3 {
+        text(&mut out, b"account_id::ed25519_key\t(");
+        bytes(&mut out, &data);
+        text(&mut out, b",");
+        number(&mut out, used as u64);
+        if used == size {
+            text(&mut out, b") => (Some(");
+            bytes(&mut out, &key);
+            text(&mut out, b"))\n");
+        } else {
+            text(&mut out, b") => (None)\n");
+        }
+    }
+    // Two other algorithm tags, in the low and the high byte.
+    for i in 0usize..2 {
+        data[3 * i] = 1;
+        text(&mut out, b"account_id::ed25519_key\t(");
+        bytes(&mut out, &data);
+        text(&mut out, b",");
+        number(&mut out, size as u64);
+        text(&mut out, b") => (None)\n");
+        data[3 * i] = 0;
+    }
+}
+
+fn forest(out: &mut Writer, count: u64, nodes: &[u8]) uses alloc {
+    text(&mut out, b"(");
+    number(&mut out, count);
+    text(&mut out, b",");
+    bytes(&mut out, &nodes);
+    text(&mut out, b")");
+}
+
+// Each append writes just the largest complete subtree ending at that leaf.
+// Lower storage slots keep their stale bytes.
+fn merkle(out: &mut Writer) uses alloc {
+    let mut nodes = [0u8; 2048];
+    let mut leaves = [0u8; 224];
+    let zero = [0u8; 32];
+    text(&mut out, b"iroha_merkle::empty\t() => (");
+    forest(&mut out, 0, &nodes);
+    text(&mut out, b")\niroha_merkle::append\t(");
+    forest(&mut out, 0, &nodes);
+    text(&mut out, b",");
+    bytes(&mut out, &zero);
+    text(&mut out, b") => (false,");
+    forest(&mut out, 0, &nodes);
+    text(&mut out, b")\niroha_merkle::root\t(");
+    forest(&mut out, 0, &nodes);
+    text(&mut out, b") => (None)\n");
+    for count in 1usize..8 {
+        let end = 32 * count;
+        for i in end - 32..end { leaves[i] = (2 * count - 1) as u8; }
+        text(&mut out, b"iroha_merkle::append\t(");
+        forest(&mut out, count as u64 - 1, &nodes);
+        text(&mut out, b",");
+        bytes(&mut out, &leaves[end - 32..end]);
+        text(&mut out, b") => (true,");
+        let mut width: usize = 1;
+        let mut slot: usize = 0;
+        while count % (2 * width) == 0
+            decreases count - width
+        {
+            width = 2 * width;
+            slot += 1;
+        }
+        let written = root(&leaves[end - 32 * width..end]);
+        for i in 0usize..32 { nodes[32 * slot + i] = written[i]; }
+        forest(&mut out, count as u64, &nodes);
+        text(&mut out, b")\niroha_merkle::root\t(");
+        forest(&mut out, count as u64, &nodes);
+        text(&mut out, b") => (Some(");
+        let whole = root(&leaves[0..end]);
+        bytes(&mut out, &whole);
+        text(&mut out, b"))\n");
+    }
+}
+
+fn hashed(out: &mut Writer, data: &[u8]) uses alloc {
+    text(&mut out, b"iroha_hash::hash_bytes\t(");
+    bytes(&mut out, &data);
+    text(&mut out, b") => (");
+    let digest = marked(&data);
+    bytes(&mut out, &digest);
+    text(&mut out, b")\n");
+}
+
+// Singular(FindAssetDefinitionById { id }) in the signed query payload.
+fn query(out: &mut Writer) uses alloc {
+    let asset = ASSET;
+    let key = SENDER;
+    let network = [5u8; 32];
+    let nonce = [0x2fu8; 32];
+    let created: u64 = 0x123456789;
+    let ttl: u64 = 60000;
+    let mut part = writer();
+    octets(&mut part, &asset);
+    let id = done(&mut part);
+    field(&mut part, &id);
+    let nested = done(&mut part);
+    reference::little(&mut part, 10, 4);
+    field(&mut part, &nested);
+    let find = done(&mut part);
+    reference::little(&mut part, 0, 4);
+    field(&mut part, &find);
+    let request = done(&mut part);
+    text(&mut out, b"definition_query::request\t(");
+    bytes(&mut out, &asset);
+    text(&mut out, b") => (Some(");
+    bytes(&mut out, &request);
+    text(&mut out, b"))\n");
+
+    let sender = account(&key);
+    field(&mut part, &network);
+    field(&mut part, &sender);
+    reference::compact(&mut part, 8);
+    reference::little(&mut part, created, 8);
+    reference::compact(&mut part, 8);
+    reference::little(&mut part, ttl, 8);
+    field(&mut part, &nonce);
+    field(&mut part, &request);
+    let payload = done(&mut part);
+    let blank = [0u8; 208];
+    text(&mut out, b"query_envelope::payload_bytes\t(");
+    bytes(&mut out, &network);
+    text(&mut out, b",");
+    bytes(&mut out, &key);
+    text(&mut out, b",");
+    bytes(&mut out, &request);
+    text(&mut out, b",");
+    number(&mut out, created);
+    text(&mut out, b",");
+    number(&mut out, ttl);
+    text(&mut out, b",");
+    bytes(&mut out, &nonce);
+    text(&mut out, b",");
+    bytes(&mut out, &blank);
+    text(&mut out, b") => (Some(");
+    number(&mut out, payload.len() as u64);
+    text(&mut out, b"),");
+    bytes(&mut out, &payload);
+    text(&mut out, b")\n");
+    hashed(&mut out, b"");
+    hashed(&mut out, b"123");
+    hashed(&mut out, b"abc");
+    hashed(&mut out, &payload);
+}
+
+fn ranges(out: &mut Writer) uses alloc {
+    let abc = marked(b"abc");
+    text(&mut out, b"iroha_hash::hash_prefix\t(");
+    bytes(&mut out, b"abcXYZ");
+    text(&mut out, b",3) => (");
+    bytes(&mut out, &abc);
+    text(&mut out, b")\n");
+    let source = b"p123s";
+    for start in 1usize..3 {
+        let size = start + 2;
+        text(&mut out, b"iroha_hash::hash_range\t(");
+        bytes(&mut out, &source);
+        text(&mut out, b",");
+        number(&mut out, start as u64);
+        text(&mut out, b",");
+        number(&mut out, size as u64);
+        if start + size <= source.len() {
+            let digest = marked(&source[start..start + size]);
+            text(&mut out, b") => (Some(");
+            bytes(&mut out, &digest);
+            text(&mut out, b"))\n");
+        } else {
+            text(&mut out, b") => (None)\n");
+        }
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    match std::sha256::digest(&data) { Some(d) => d, None => [0u8; 32] }
+}
+
+/// The first 16 bytes of the SHA-256 of a type name after its domain.
+pub fn schema(name: &[u8]) -> [u8; 16] uses alloc {
+    let mut part = writer();
+    put(&mut part, b"norito:v1:type-name\0");
+    put(&mut part, &name);
+    let data = done(&mut part);
+    let digest = sha256(&data);
+    let mut id = [0u8; 16];
+    for i in 0usize..16 { id[i] = digest[i]; }
+    id
+}
+
+fn schema_row(out: &mut Writer, name: &[u8]) uses alloc {
+    text(&mut out, b"sha256::schema_hash\t(");
+    bytes(&mut out, &name);
+    text(&mut out, b") => (");
+    let id = schema(&name);
+    bytes(&mut out, &id);
+    text(&mut out, b")\n");
+}
+
+pub fn write() -> bool uses io, alloc {
+    let mut out = writer();
+    accounts(&mut out);
+    query(&mut out);
+    ranges(&mut out);
+    merkle(&mut out);
+    schema_row(&mut out, b"iroha.torii.v1.ledger.resource-names.response");
+    schema_row(&mut out, b"iroha_data_model::transaction::signed::model::TransactionPayload");
+    schema_row(&mut out, b"iroha_data_model::block::model::SignedBlock");
+    schema_row(&mut out, b"iroha_data_model::block::stream::model::BlockMessage");
+    let zero = [0u8; 64];
+    let digest = sha256(&zero);
+    text(&mut out, b"sha2::digest\t(");
+    bytes(&mut out, &zero);
+    text(&mut out, b") => (");
+    bytes(&mut out, &digest);
+    text(&mut out, b")\n");
+    reference::flush(&mut out)
+}
+
+#[test]
+fn account_layout() uses alloc {
+    let mut key = [0u8; 32];
+    for i in 0usize..32 { key[i] = i as u8; }
+    let record = account(&key);
+    assert record.len() == 79;
+    assert record[0] == 0 && record[1] == 0 && record[2] == 0 && record[3] == 0;
+    assert record[4] == 0x4a && record[5] == 33;
+    for i in 6usize..13 { assert record[i] == 0; }
+    for i in 0usize..33 { assert record[13 + 2 * i] == 1; }
+    assert record[14] == 0;
+    for i in 0usize..32 { assert record[16 + 2 * i] == key[i]; }
+}
+
+// Reduce whole levels instead, promoting an odd last node.
+#[test]
+fn merkle_split_matches_whole_levels() uses alloc {
+    let mut leaves = [0u8; 1056];
+    for count in 1usize..34 {
+        for i in 32 * count - 32..32 * count { leaves[i] = (2 * count - 1) as u8; }
+        let mut level = [0u8; 1056];
+        for k in 0usize..count {
+            let one = leaf(&leaves[32 * k..32 * k + 32]);
+            for i in 0usize..32 { level[32 * k + i] = one[i]; }
+        }
+        let mut left: usize = count;
+        while left > 1
+            decreases left
+        {
+            for k in 0usize..left / 2 {
+                let joined = pair(&level[64 * k..64 * k + 32], &level[64 * k + 32..64 * k + 64]);
+                for i in 0usize..32 { level[32 * k + i] = joined[i]; }
+            }
+            if left % 2 == 1 {
+                for i in 0usize..32 { level[32 * (left / 2) + i] = level[32 * (left - 1) + i]; }
+            }
+            left = left / 2 + left % 2;
+        }
+        let found = root(&leaves[0..32 * count]);
+        for i in 0usize..32 { assert found[i] == level[i]; }
+    }
+}

@@ -1,0 +1,164 @@
+use ml_select::apart;
+use ml_vec::{distinct, filled, product, within};
+
+impl Plan for Forward {
+    spec fn size(p: Forward) -> int {
+        p.rows as int
+    }
+    fn rows(&self) -> usize {
+        self.rows
+    }
+    fn splits(&self) -> usize {
+        if self.rows == 0 { 0 } else { self.count }
+    }
+    fn split(&self, i: usize) -> Result<Split, Error>
+        uses alloc
+    {
+        forward_split(&self, i)
+    }
+}
+
+/// The plan, for numbers that leave a training row.
+fn planned(rows: usize, count: usize, test: usize, gap: usize, window: usize) -> Forward
+    requires count * test + gap < rows
+    ensures result.rows == rows && result.count == count && result.test == test
+    ensures result.gap == gap && result.window == window
+{
+    Forward { rows: rows, count: count, test: test, gap: gap, window: window }
+}
+
+/// Whether the first division has a training row.
+fn leaves_rows(rows: usize, count: usize, test: usize, gap: usize) -> bool
+    ensures result ==> count * test + gap < rows
+{
+    match product(count, test) {
+        None => false,
+        Some(tested) => tested < rows && gap < rows - tested,
+    }
+}
+
+pub fn forward(rows: usize, count: usize, test: usize, gap: usize, window: usize) -> Result<
+    Forward,
+    Error,
+> {
+    if count == 0 || test == 0 {
+        return Err(Error::Domain);
+    }
+    if !leaves_rows(rows, count, test, gap) {
+        return Err(Error::Domain);
+    }
+    Ok(planned(rows, count, test, gap, window))
+}
+
+/// `out[i] = from + i`, up to a number below `to`.
+fn count_from(from: usize, out: &mut [usize], to: usize)
+    requires from + out.len() <= to
+    ensures out.len() == old(out).len()
+    ensures forall |i in 0..out.len()| out[i] == from + i
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |k in 0..i| out[k] == from + k
+    {
+        out[i] = from + i;
+    }
+}
+
+/// The rows from `from` up to `to`.
+fn range(from: usize, to: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires from <= to
+    ensures match result {
+        Ok(v) => v.len() == to - from,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => forall |i in 0..v.len()| v[i] == from + i,
+        Err(_) => true,
+    }
+{
+    let mut out = filled(to - from, 0usize)?;
+    count_from(from, &mut out, to);
+    Ok(out)
+}
+
+/// The rows of a division: `from` to `middle` to learn from, and `start` to `end` to test on.
+#[derive(Copy)]
+struct Bounds {
+    from: usize,
+    middle: usize,
+    start: usize,
+    end: usize,
+}
+
+/// The bounds lie in order, with the gap between them.
+spec fn placed(b: Bounds, gap: int, rows: int) -> bool {
+    b.from <= b.middle && b.middle + gap <= b.start && b.start <= b.end && b.end <= rows
+}
+
+fn ranges(b: Bounds, ghost gap: int, ghost rows: int) -> Result<Split, Error>
+    uses alloc
+    requires 0 <= gap && placed(b, gap, rows)
+    ensures match result {
+        Ok(s) => clean(s, rows),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => before(s.train@, s.test@, gap),
+        Err(_) => true,
+    }
+{
+    let train = range(b.from, b.middle)?;
+    let test = range(b.start, b.end)?;
+    proof {
+        counted(train@, b.from as int, rows);
+        counted(test@, b.start as int, rows);
+        ordered(train@, test@, b.from as int, b.start as int, gap);
+    }
+    Ok(Split { train: train, test: test })
+}
+
+/// The training rows are the last `window` before `middle`, or all for 0.
+fn first_row(middle: usize, window: usize) -> usize
+    ensures result <= middle
+{
+    if window > 0 && window < middle { middle - window } else { 0 }
+}
+
+/// The bounds when `rest` rows are left from the start of the test rows on.
+fn bounds(f: &Forward, rest: usize) -> Option<Bounds>
+    ensures match result {
+        Some(b) => placed(b, f.gap as int, f.rows as int),
+        None => true,
+    }
+{
+    if rest > f.rows || rest < f.test {
+        return None;
+    }
+    let start: usize = f.rows - rest;
+    if f.gap > start {
+        return None;
+    }
+    let middle: usize = start - f.gap;
+    Some(Bounds {
+        from: first_row(middle, f.window),
+        middle: middle,
+        start: start,
+        end: start + f.test,
+    })
+}
+
+pub fn forward_split(f: &Forward, i: usize) -> Result<Split, Error> {
+    if i >= f.count {
+        return Err(Error::Domain);
+    }
+    match product(f.count - i, f.test) {
+        None => Err(Error::Domain),
+        Some(rest) => {
+            match bounds(&f, rest) {
+                None => Err(Error::Domain),
+                Some(b) => ranges(b, f.gap as int, f.rows as int),
+            }
+        }
+    }
+}

@@ -1,0 +1,360 @@
+// The rows of a benchmark for a function that changes its arguments. A row
+// describes the whole input, private fields too, in the order in which they
+// are declared. Every call gets fresh storage with the same values.
+//
+// Interface
+//   observe(x, p, f, path, c, problem)          run the function on the rows
+//                              of a file and keep results and final states
+//   observe_inputs(x, p, f, text, c, problem)   the same with the text
+//   validate(x, p, g, c, problem)               whether another function has
+//                              the same results and final states
+//   cases(x, p, f, g, path, c, problem)         observe f and validate g
+//   matching(p, f, g, problem)                  whether two functions can be
+//                              compared at all
+//
+// The values stay in the heap of `x` until the execution ends.
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::V;
+use int_state::Exec;
+use lbench_cases::Cases;
+
+const LARGEST_FILE: usize = 16777216;
+const STORAGE: usize = 1048576;
+const LEVELS: usize = 32;
+const LIMIT: [u8; 60] = b"state benchmark exceeds the fixture storage or nesting limit";
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn told(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8]) -> bool uses alloc {
+    let words = fill(&template,&a,&b,b"");
+    fail(&mut problem,&words)
+}
+
+fn decimal(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,n as u64);
+    out
+}
+
+// ---- Storage ----------------------------------------------------------------
+
+// Bound what a type takes before any of its values is made, also for
+// elements without a size and for large payloads that are seldom returned.
+fn charge(p: &Image, ty: u64, output: bool, copies: usize, levels: usize, left: &mut usize, problem: &mut Vec<u8>) -> bool uses alloc decreases levels {
+    if levels == 0 || copies > left { return fail(&mut problem,&LIMIT); }
+    left = left-copies;
+    let k = tag(&p,ty);
+    if k == core_ids::TY_UNIT || k == core_ids::TY_BOOL || k == core_ids::TY_INT && !core_types::int_wide(payload(&p,ty)) { return true; }
+    if k == core_ids::TY_OPTION { return charge(&p,core_types::ty_child(&p,ty),output,copies,levels-1,&mut left,&mut problem); }
+    if k == core_ids::TY_ARRAY {
+        let mut n = core_types::ty_ordinal(&p,ty) as usize;
+        if n == 0 { n = 1; }
+        // Neither factor is above 2^32 once the product is below the limit.
+        if copies > 0 && n > usize::MAX/copies { return fail(&mut problem,&LIMIT); }
+        return charge(&p,core_types::ty_child(&p,ty),output,copies*n,levels-1,&mut left,&mut problem);
+    }
+    if k == core_ids::TY_STRUCT {
+        let def = core_types::type_def(&p,payload(&p,ty));
+        if get(&p,payload(&p,def),core_ids::STRUCTDEF_COPY) == 0 { return fail(&mut problem,b"state benchmarks require Copy records"); }
+        let fields = int_types::struct_fields(&p,payload(&p,ty));
+        for i in 0usize..len(&p,fields) {
+            if !charge(&p,int_types::field_type(&p,fields,i),output,copies,levels-1,&mut left,&mut problem) { return false; }
+        }
+        return true;
+    }
+    if k != core_ids::TY_ENUM || !output { return fail(&mut problem,b"unsupported state benchmark type"); }
+    let id = payload(&p,ty);
+    if get(&p,payload(&p,core_types::type_def(&p,id)),core_ids::ENUMDEF_ORIGIN) == core_ids::TYPEORIGIN_FNTYPE+1 {
+        return fail(&mut problem,b"state benchmarks cannot return functions");
+    }
+    for v in 0usize..int_types::variant_count(&p,id) {
+        let list = int_types::variant_types(&p,id,v as u64);
+        for i in 0usize..len(&p,list) { if !charge(&p,item(&p,list,i),output,copies,levels-1,&mut left,&mut problem) { return false; } }
+    }
+    true
+}
+
+fn affordable(p: &Image, f: usize, rows: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut left = STORAGE;
+    for i in 0usize..lbench_types::arity(&p,f) {
+        let copies = if lbench_types::mode(&p,f,i) == core_ids::PARAMMODE_REFMUT { 2*rows } else { rows };
+        if !charge(&p,lbench_types::parameter(&p,f,i),false,copies,LEVELS+1,&mut left,&mut problem) { return false; }
+    }
+    charge(&p,lbench_types::returned(&p,f),true,rows,LEVELS+1,&mut left,&mut problem)
+}
+
+// ---- Coordinates ------------------------------------------------------------
+
+// A signed number of up to 128 bits, as its text or as a number of the file.
+fn exact(d: &Doc, n: usize, boolean: bool) -> Option<i128> uses alloc {
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::BOOL && boolean { return Some(cert_value::value(&d,n) as i128); }
+    if k == cert_value::INTEGER { return Some(cert_value::value(&d,n) as i128); }
+    if k == cert_value::FLOAT {
+        let large = lmin_json::unsigned(&d,n)?;
+        return Some(large as i128);
+    }
+    if k != cert_value::STRING || boolean { return None; }
+    let s = cert_value::text(&d,n);
+    parsed(&s)
+}
+
+fn parsed(s: &[u8]) -> Option<i128> {
+    let mut i = 0usize;
+    let negative = s.len() > 0 && s[0] == 45;
+    if negative || s.len() > 0 && s[0] == 43 { i = 1; }
+    if i == s.len() { return None; }
+    let most = if negative { 170141183460469231731687303715884105728u128 } else { 170141183460469231731687303715884105727 };
+    let mut n = 0u128;
+    while i < s.len() {
+        if !cert_text::is_digit(s[i]) { return None; }
+        let digit = (s[i]-48) as u128;
+        if n > (most-digit)/10 { return None; }
+        n = n*10+digit;
+        i += 1;
+    }
+    if !negative { return Some(n as i128); }
+    if n == 0 { return Some(0); }
+    Some(-1-((n-1) as i128))
+}
+
+// The row that is read, its next coordinate, and why it was refused.
+struct Row { at: usize, why: Vec<u8> }
+
+fn scalar(x: &mut Exec, p: &Image, d: &Doc, r: &mut Row, ty: u64, inactive: bool) -> V uses alloc {
+    let boolean = tag(&p,ty) == core_ids::TY_BOOL;
+    if r.at == NONE { put(&mut r.why,b"missing input coordinate"); return int_state::NOTHING; }
+    let n = match exact(&d,r.at,boolean) { Some(v) => v, None => {
+        put(&mut r.why,b"expected an exact integer or Boolean");
+        return int_state::NOTHING;
+    }, };
+    r.at = cert_value::next(&d,r.at);
+    if inactive && n != 0 { put(&mut r.why,b"inactive Option payload must be zero"); return int_state::NOTHING; }
+    if boolean && (n == 0 || n == 1) { return int_heap::boolean(n == 1); }
+    if !boolean {
+        let v = int_heap::integer(&mut x.h,payload(&p,ty),n);
+        if int_heap::contains(&x.h,payload(&p,ty),v) { return v; }
+    }
+    put(&mut r.why,b"input coordinate outside ");
+    lbench_types::put_debug(&p,ty,&mut r.why);
+    int_state::NOTHING
+}
+
+// An absent Option has the coordinates of its payload too, all zero, so the
+// place of a coordinate does not depend on another one.
+fn decode(x: &mut Exec, p: &Image, d: &Doc, r: &mut Row, ty: u64, inactive: bool, left: usize) -> V uses alloc decreases left {
+    let k = tag(&p,ty);
+    if k == core_ids::TY_UNIT { return int_heap::plain(int_heap::UNIT); }
+    if k == core_ids::TY_INT || k == core_ids::TY_BOOL { return scalar(&mut x,&p,&d,&mut r,ty,inactive); }
+    if left == 0 || k != core_ids::TY_ARRAY && k != core_ids::TY_STRUCT && k != core_ids::TY_OPTION {
+        put(&mut r.why,b"unsupported state benchmark input");
+        return int_state::NOTHING;
+    }
+    if k == core_ids::TY_OPTION {
+        let mark = present(&mut x,&p,&d,&mut r,inactive);
+        if r.why.len() > 0 { return int_state::NOTHING; }
+        let part = decode(&mut x,&p,&d,&mut r,core_types::ty_child(&p,ty),!mark,left-1);
+        if r.why.len() > 0 { return int_state::NOTHING; }
+        if mark { return int_heap::wrap_one(&mut x.h,int_heap::SOME,part); }
+        return int_heap::plain(int_heap::NONE);
+    }
+    let fixed = k == core_ids::TY_ARRAY;
+    let id = payload(&p,ty);
+    let list = if fixed { 0u64 } else { int_types::struct_fields(&p,id) };
+    let n = if fixed { core_types::ty_ordinal(&p,ty) as usize } else { len(&p,list) };
+    let b = int_heap::block(&mut x.h,2*n,n as u64);
+    // A block can still hold old cells.
+    for i in 0usize..n { int_heap::set(&mut x.h,b,i,int_state::NOTHING); }
+    for i in 0usize..n {
+        let inner = if fixed { core_types::ty_child(&p,ty) } else { int_types::field_type(&p,list,i) };
+        let v = decode(&mut x,&p,&d,&mut r,inner,inactive,left-1);
+        if r.why.len() > 0 { return int_state::NOTHING; }
+        int_heap::set(&mut x.h,b,i,v);
+    }
+    if fixed { return V { t: int_heap::ARRAY, d: b }; }
+    V { t: int_heap::STRUCT | (id << 32), d: b }
+}
+
+// The coordinate that tells whether an Option has a value.
+fn present(x: &mut Exec, p: &Image, d: &Doc, r: &mut Row, inactive: bool) -> bool uses alloc {
+    if r.at == NONE { put(&mut r.why,b"missing input coordinate"); return false; }
+    let n = match exact(&d,r.at,true) { Some(v) => v, None => { put(&mut r.why,b"expected an exact integer or Boolean"); return false; }, };
+    r.at = cert_value::next(&d,r.at);
+    if inactive && n != 0 { put(&mut r.why,b"inactive Option payload must be zero"); return false; }
+    if n != 0 && n != 1 { put(&mut r.why,b"input coordinate outside Bool"); return false; }
+    n == 1
+}
+
+// ---- Transitions ------------------------------------------------------------
+
+fn put_function(p: &Image, f: usize, out: &mut Vec<u8>) uses alloc { core_types::put_name(&p,get(&p,lbench_types::func(&p,f),core_ids::FUNC_NAME),&mut out); }
+
+// The words for the end of a run that did not return.
+fn put_end(x: &Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    if x.stop == int_state::FAULTED { put(&mut out,b"Fault "); int_run::put_fault(&x,&p,&mut out); return; }
+    if x.stop == int_state::INCONCLUSIVE {
+        put(&mut out,b"Inconclusive(\"");
+        cert_text::put_escaped(&mut out,&x.stop_text);
+        put(&mut out,b"\")");
+        return;
+    }
+    put(&mut out,b"ResourceLimit(");
+    if x.stop == int_state::STEPS { put(&mut out,b"Steps("); number(&mut out,x.max_steps); }
+    if x.stop == int_state::CALL_DEPTH { put(&mut out,b"CallDepth("); number(&mut out,x.max_call_depth); }
+    if x.stop == int_state::OUTPUT { put(&mut out,b"Output("); number(&mut out,x.max_output); }
+    if x.stop == int_state::WORKSPACE { put(&mut out,b"Workspace("); number(&mut out,x.max_workspace); }
+    put(&mut out,b"))");
+}
+
+// Run the function on a row. The result is in x.returned, and the final
+// state of the arguments is appended to `after`.
+fn transition(x: &mut Exec, p: &Image, f: usize, c: &Cases, row: usize, after: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let none: [u64; 0] = [];
+    let from = 2*row*c.arity;
+    let frame = int_run::prepare(&mut x,&p,f as u64,&c.args[from..from+2*c.arity],&none,&mut problem);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop == int_state::INTERNAL { return told(&mut problem,b"internal interpreter error: {}",&x.stop_text,b""); }
+    if x.stop == int_state::IO { return told(&mut problem,b"console I/O: {}",&x.stop_text,b""); }
+    let clean = int_run::contracts_ok(&x) && x.undecided.len() == 0 && x.conformance.len() == 0 && x.dropped == 0
+        && x.unknown == 0 && x.unexplored == 0 && x.out.len() == 0 && x.err.len() == 0;
+    if !clean || x.stop != int_state::RUNNING {
+        put_function(&p,f,&mut problem);
+        let place = decimal(row);
+        if !clean { return told(&mut problem,b" on row {}: failed, unknown or incomplete interpreter checks",&place,b""); }
+        let mut words: Vec<u8> = vec_new();
+        put_end(&x,&p,&mut words);
+        return told(&mut problem,b" on row {}: did not return normally ({})",&place,&words);
+    }
+    let last = x.returned;
+    int_heap::retain(&mut x.h,last);
+    for i in 0usize..c.arity {
+        let v = int_run::referent(&x,&p,i);
+        if (lbench_types::mode(&p,f,i) == core_ids::PARAMMODE_REFMUT) != (v.t != 0) {
+            let place = decimal(row);
+            return told(&mut problem,b"incomplete final mutable state on row {}",&place,b"");
+        }
+        int_heap::retain(&mut x.h,v);
+        lbench_cases::push_value(&mut after,v);
+    }
+    true
+}
+
+fn agrees(x: &mut Exec, a: V, b: V) -> bool uses alloc {
+    if a.t == 0 || b.t == 0 { return a.t == b.t; }
+    int_heap::same(&mut x.h,a,b)
+}
+
+pub fn validate(x: &mut Exec, p: &Image, g: usize, c: &Cases, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if !int_admit::admitted(&p,&mut problem) { return false; }
+    for row in 0usize..lbench_cases::count(&c) {
+        let mut after: Vec<u64> = vec_new();
+        if !transition(&mut x,&p,g,&c,row,&mut after,&mut problem) { return false; }
+        let last = x.returned;
+        let mut same = agrees(&mut x,last,lbench_cases::value(&c.teacher,row));
+        for i in 0usize..c.arity {
+            let one = agrees(&mut x,lbench_cases::value(&after,i),lbench_cases::value(&c.teacher_after,row*c.arity+i));
+            if !one { same = false; }
+        }
+        for i in 0usize..c.arity { int_heap::release(&mut x.h,lbench_cases::value(&after,i)); }
+        int_heap::release(&mut x.h,last);
+        if !same {
+            let place = decimal(row);
+            return told(&mut problem,b"interpreter transitions differ on row {}",&place,b"");
+        }
+    }
+    true
+}
+
+// ---- Rows of a file ---------------------------------------------------------
+
+fn rows(text: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    let mut root = NONE;
+    if !lbench_typed::misplaced(&text,&mut words) { root = cert_json::any(&text,&mut d,&mut words); }
+    if words.len() > 0 { let _no = told(&mut problem,b"--inputs expects an array of coordinate rows: {}",&words,b""); return NONE; }
+    let n = cert_value::size(&d,root);
+    if n < 1 || n > lbench_times::MAX_ROWS {
+        let most = decimal(lbench_times::MAX_ROWS);
+        let _no = told(&mut problem,b"--inputs needs 1..={} state benchmark rows",&most,b"");
+        return NONE;
+    }
+    root
+}
+
+pub fn observe_inputs(x: &mut Exec, p: &Image, f: usize, text: &[u8], c: &mut Cases, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut d = cert_value::new();
+    let root = rows(&text,&mut d,&mut problem);
+    if root == NONE || !affordable(&p,f,cert_value::size(&d,root),&mut problem) || !int_admit::admitted(&p,&mut problem) { return false; }
+    c.arity = lbench_types::arity(&p,f);
+    c.state = lbench_types::mutable(&p,f);
+    let mut n = cert_value::first(&d,root);
+    let mut row = 0usize;
+    while n != NONE {
+        let place = decimal(row);
+        let mut r = Row { at: cert_value::first(&d,n), why: vec_new() };
+        for i in 0usize..c.arity {
+            let v = decode(&mut x,&p,&d,&mut r,lbench_types::parameter(&p,f,i),false,LEVELS+2);
+            if r.why.len() > 0 { return told(&mut problem,b"--inputs row {}: {}",&place,&r.why); }
+            lbench_cases::push_value(&mut c.args,v);
+        }
+        if r.at != NONE { return told(&mut problem,b"--inputs row {} has extra coordinates",&place,b""); }
+        let mut after: Vec<u64> = vec_new();
+        if !transition(&mut x,&p,f,&c,row,&mut after,&mut problem) { return false; }
+        for i in 0usize..c.arity { lbench_cases::push_value(&mut c.teacher_after,lbench_cases::value(&after,i)); }
+        lbench_cases::push_value(&mut c.teacher,x.returned);
+        n = cert_value::next(&d,n);
+        row += 1;
+    }
+    true
+}
+
+pub fn observe(x: &mut Exec, p: &Image, f: usize, path: &[u8], c: &mut Cases, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    if !lbench_types::mutable(&p,f) { return fail(&mut problem,b"state benchmark needs at least one mutable argument"); }
+    let text = match std::fs::read(&path,LARGEST_FILE) {
+        Ok(data) => data,
+        Err(e) => {
+            if e == -27 { return told(&mut problem,b"{} exceeds 16777216 bytes",&path,b""); }
+            let words = lmin_json::problem_of(e);
+            return told(&mut problem,b"cannot read {}: {}",&path,&words);
+        },
+    };
+    observe_inputs(&mut x,&p,f,&text,&mut c,&mut problem)
+}
+
+// ---- Two functions ----------------------------------------------------------
+
+pub fn matching(p: &Image, f: usize, g: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let a = lbench_types::func(&p,f);
+    let b = lbench_types::func(&p,g);
+    if len(&p,get(&p,a,core_ids::FUNC_REQUIRES)) != 0 || len(&p,get(&p,b,core_ids::FUNC_REQUIRES)) != 0 {
+        return fail(&mut problem,b"general learning needs functions without preconditions");
+    }
+    let n = lbench_types::arity(&p,f);
+    if !core_types::same_type(&p,lbench_types::returned(&p,f),lbench_types::returned(&p,g)) || n != lbench_types::arity(&p,g) {
+        return fail(&mut problem,b"learning needs matching parameter and result types");
+    }
+    if n == 0 { return fail(&mut problem,b"learning needs at least one input"); }
+    for i in 0usize..n {
+        if lbench_types::mode(&p,f,i) != lbench_types::mode(&p,g,i) || !core_types::same_type(&p,lbench_types::parameter(&p,f,i),lbench_types::parameter(&p,g,i)) {
+            return fail(&mut problem,b"learning needs matching parameter types and modes");
+        }
+        if lbench_types::mode(&p,g,i) == core_ids::PARAMMODE_GHOST { return fail(&mut problem,b"learning requires executable parameters"); }
+    }
+    true
+}
+
+pub fn cases(x: &mut Exec, p: &Image, f: usize, g: usize, path: &[u8], c: &mut Cases, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    matching(&p,f,g,&mut problem) && observe(&mut x,&p,f,&path,&mut c,&mut problem) && validate(&mut x,&p,g,&c,&mut problem)
+}

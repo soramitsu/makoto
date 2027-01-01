@@ -86,7 +86,7 @@ enough to lose to the static control on average.
 
 ## What the model sees
 
-The [pilot model](../crates/makoto-learn/src/extrema/series/multiscale/pilot.rs)
+The [pilot model](../toolchain/learn/extrema/ridge.mkt)
 spends one quarter of the budget on uniform sampling without replacement,
 rounded up. It then chooses one starting stride from 16, 32, 64, 128, 256,
 512, 1,024 and 2,048 retained samples. It keeps the readings, their priority
@@ -108,9 +108,9 @@ the recording length. The ten predictors describe
 
 A flat pilot gives a zero feature vector. The predictor receives no
 recording identifiers, sample rate, exhaustive optimum or full-recording
-range at inference. The search callback can supply structured records and
-native values through `Model::search_by`. Only the pilot needs a numeric
-projection. The original values determine the winner.
+range at inference. Only the [pilot features](../toolchain/learn/extrema/prefix.mkt)
+need numeric values. The [search](../toolchain/learn/extrema/walk.mkt)
+compares the order of the original readings to find the winner.
 
 ## What is learned
 
@@ -143,7 +143,7 @@ weight. Earthquake stations are averaged within events in training and
 evaluation.
 
 We test minima and maxima with 64, 256 and 512 reads and matched test
-seeds 0–100. The [benchmark](../crates/makoto-learn/benches/extrema_pilot.rs)
+seeds 0–100. The [benchmark](../toolchain/learn/extrema/pilot.mkt)
 checks every search for duplicate reads and budget use. The 113 recordings
 and 13 methods give 890,214 test searches. Results average seeds and
 stations before giving each of the six tasks and each ID equal weight
@@ -163,17 +163,24 @@ evidence that the pairing helped on that set of draws.
 ## Reproduction
 
 Use the [checked extracts and source credits](learn-extrema-cross-domain.md#sources-and-attribution)
-from the repository root.
+from the repository root, with a [bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
 mkdir -p target/extrema
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale
-MAKOTO_PILOT_DECISIONS=target/extrema/pilot-decisions.csv \
-  cargo bench --locked --offline -p makoto-learn --bench extrema_pilot > target/extrema/pilot.csv
+work=$(mktemp -d)
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/pilot" pilot
+"$work/pilot" crates/makoto-learn/examples/extrema/data plain \
+  --decisions target/extrema/pilot-decisions.csv > target/extrema/pilot.csv
 python3 -B crates/makoto-learn/examples/extrema/pilot.py < target/extrema/pilot.csv > target/extrema/pilot-summary.csv
 ```
 
-The optional decision file lists choices in seed order. The raw results
+The optional decision file must be new. It lists choices in seed order.
+Add `max` or `min` and `64`, `256` or `512` to run one part of the study.
+The [check](../toolchain/learn/extrema/pilot-check.sh) repeats this study
+and the [confidence](learn-extrema-confidence.md), [paired](learn-extrema-paired.md)
+and [online](learn-extrema-online.md) ones on the tasks with 64 reads, or on
+all of them with `--all`. It compares each row and decision with recorded
+results. The raw results
 include a histogram of chosen strides in ascending stride order, training
 IDs, average errors, exact and 1% tail hit rates and median timing including
 observer overhead. The [report script](../crates/makoto-learn/examples/extrema/pilot.py)

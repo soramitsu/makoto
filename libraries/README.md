@@ -16,8 +16,8 @@ of the missing external dependency. These commands need the standalone
 toolchain, a C11 compiler and Unix build tools.
 
 ```sh
-export BIN="$PWD/target/selfhost"
-sh selfhost/maintainer/current-sources.sh "$CLONES" "$WORK/ports" --ports --local-locale
+export BIN="$PWD/target/toolchain"
+sh toolchain/maintainer/current-sources.sh "$CLONES" "$WORK/ports" --ports --local-locale
 sh libraries/standalone/kit.sh "$WORK/ports" "$WORK/out"
 "$WORK/out/verify-libraries" "$WORK/out/makoto-libraries"
 ```
@@ -86,19 +86,13 @@ It keeps the four original tests and adds 18 examples and a sign-extension
 test at the machine-word limit. Zero encodes in one byte. A zero return
 from `signed_le::encoded_len` means the required sign byte would make the
 length exceed `usize::MAX`. In that case `write` returns `None` and preserves
-the destination. The [wide slice check](conformance/num_bigint/check.py)
+the destination. The [wide slice check](conformance/num_bigint/check.sh)
 exercises this distinction under the 0.2 length bound.
 
-With a warm Iroha build of the vendored Rust `num-bigint` 0.5.1, compare all 792 cases
-including unchanged destination bytes on failure. Use the Rust toolchain
-that built the dependency and an absolute path to its `deps` directory.
-
-```sh
-work=$(mktemp -d)
-python3 -B libraries/checkout.py --export-release num_bigint "$work/export"
-python3 -B "$work/export/num_bigint/conformance/compare.py" \
-    --kamotsu "$PWD/target/release/kamotsu" --deps "$IROHA_DEPS"
-```
+The release also holds a comparison with the Rust `num-bigint` 0.5.1 that
+Iroha vendors, in `conformance/compare.py`. Its 792 cases include unchanged
+destination bytes on failure. It builds a Rust program, so nothing in this
+repository runs it.
 
 Eleven more 0.1 libraries use the same pinned export and verification procedure.
 Each keeps its original manifest, public executable signatures and tests.
@@ -117,9 +111,9 @@ Each keeps its original manifest, public executable signatures and tests.
 | [`sm4`](patches/sm4-e7db59fb-proofs.patch) | 284 | 6 | All 32 round keys and the block transformation in both key orders |
 | `subtle` | 66 | 14 | Byte equality, initialized ranges, invalid extents and selection by a choice bit |
 
-For example, run `python3 -B scripts/check-services-libraries.py --package arrayvec --native`
+For example, run `sh scripts/check-services-libraries.sh --package arrayvec --native`
 to test the pinned export, verify its local unreviewed release and compare
-the cold locked rebuild. For every catalog entry the [runner](studies/qualification.py)
+the cold locked rebuild. For every catalog entry the [runner](studies/qualify.sh)
 matches the ordered goals to the receipt and checks the evidence directory
 against the receipt's addresses. Each certificate must agree with the coverage
 report on the proof base, ID, goal digest, rule and evidence profile. The
@@ -129,7 +123,7 @@ distinct profile under the package profile.
 The runner also changes the arithmetic evidence
 for one bounds check in each new export and recomputes its digest. The
 verifier must reject the modified weights at that goal. The
-[source checks](../scripts/check-services-libraries.py) also change
+[source checks](../scripts/check-services-libraries.sh) also change
 Subtle byte equality and the accumulation of differences across a range,
 hex digit order and error positions, HTTP case folding and acceptance,
 ChaCha20 rotation and subkey selection, SM4 round-key selection and
@@ -144,50 +138,34 @@ The decimal writer reserves one output byte per digit as it divides by
 ten. It writes the quotient first and the sign last. The largest magnitude
 requires 39 recursive levels. The runner changes the digit, write position,
 sign, carry, recursive limit and a short-buffer assertion in separate copies.
-Each [edit](conformance/itoa/check.py) must reopen the expected obligations.
-To compare both execution modes with the 364 Rust records, cache the locked
-Rust dependencies and run the comparison from a disposable export.
+Each [edit](conformance/itoa/controls.tsv) must reopen the expected obligations.
+
+The releases of `itoa`, `sm3`, `http` and `sm4` also hold comparisons with
+Rust crates, in `conformance/compare.py`. They build those crates with
+Cargo, so nothing in this repository runs them. To run the tests and
+examples of the same four exports in both execution modes and verify their
+releases, use the service check.
 
 ```sh
-work=$(mktemp -d)
-kamotsu="$PWD/target/release/kamotsu"
-python3 -B libraries/checkout.py --export-release itoa "$work/export"
-(cd "$work/export/itoa/conformance" && cargo fetch --locked)
-CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
+for name in itoa sm3 http sm4
+do
+    sh scripts/check-services-libraries.sh --package "$name" --native
+done
 ```
 
-To compare SM3 at all prefix lengths from 0 through 257 with RustCrypto
-0.5.0, split each input at one third of its length. The linked
+The `itoa` comparison has 364 Rust records for both execution modes. The
+SM3 comparison covers all prefix lengths from 0 through 257 with RustCrypto
+0.5.0 and splits each input at one third of its length. The linked
 [permutation checks](studies/host-callers/diagnostics/README.md#stream-and-encoding-regressions)
 also exercise Keccak with zero through 24 rounds and invalid counts.
-
-```sh
-work=$(mktemp -d)
-kamotsu="$PWD/target/release/kamotsu"
-python3 -B libraries/checkout.py --export-release sm3 "$work/export"
-(cd "$work/export/sm3/conformance" && cargo fetch --locked)
-CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/sm3/conformance/compare.py" --kamotsu "$kamotsu"
-```
 
 The HTTP comparison checks every `u16` status and every possible
 header byte against Rust `http` 1.5.0. With `--short-interpreter`, the
 checked native probe still covers all eight name lengths through 65,536.
 The interpreter stops at 65 to avoid rechecking full prefixes on every
-loop iteration. Omit the flag to include the three longest names in both
-modes. The SM4 probe checks 320 encryptions and 320 decryptions against
+loop iteration. Without the flag both modes include the three longest
+names. The SM4 probe checks 320 encryptions and 320 decryptions against
 RustCrypto `sm4` 0.6.0.
-
-```sh
-work=$(mktemp -d)
-kamotsu="$PWD/target/release/kamotsu"
-for name in http sm4
-do
-    python3 -B libraries/checkout.py --export-release "$name" "$work/$name"
-    (cd "$work/$name/$name/conformance" && cargo fetch --locked)
-done
-python3 -B "$work/http/http/conformance/compare.py" "$kamotsu" --short-interpreter
-python3 -B "$work/sm4/sm4/conformance/compare.py" --kamotsu "$kamotsu" --backend native
-```
 
 ### Exporting a services library
 
@@ -231,14 +209,16 @@ kamotsu --package "$work/services/getrandom" test --native \
 ```
 
 To check all ten services exports and fifteen compatibility libraries, build the
-release compiler and run `python3 -B scripts/check-services-libraries.py`.
+[Makoto tools](../toolchain/README.md#start-without-rust), run
+`sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`
+and then run `sh scripts/check-services-libraries.sh`.
 The following commands split the same run into four jobs.
 
 ```sh
-python3 -B scripts/check-services-libraries.py --standalone
-python3 -B scripts/check-services-libraries.py --package iroha_config
-python3 -B scripts/check-services-libraries.py --package iroha
-python3 -B scripts/check-services-libraries.py --package iroha_p2p
+sh scripts/check-services-libraries.sh --standalone
+sh scripts/check-services-libraries.sh --package iroha_config
+sh scripts/check-services-libraries.sh --package iroha
+sh scripts/check-services-libraries.sh --package iroha_p2p
 ```
 
 Add `--native` for checked native cases. The WebSocket run includes 14

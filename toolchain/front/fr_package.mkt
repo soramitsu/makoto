@@ -1,0 +1,472 @@
+// Check one package of a source graph with the libraries that it links, up to
+// the point where proofs begin (kotowari/05, 3.2, 6.3 and 11.4).
+//
+// Every package is checked by itself with the packages that it declares,
+// directly or not, and with the effects that its own manifest grants. Module
+// names are flat, so each module has one owner. A package in language 0.2
+// also links the modules of the carried standard library that the graph
+// imports.
+//
+// Interface
+//   closure(g, n)       the names of the packages that a node links
+//   check(...) -> bool  whether node n passes. The reasons go to `list`, and
+//                       their places are in e.src
+//   check_kept(..., out)
+//                       the same, and leaves the files that were checked and
+//                       their records in `out`
+//   certified(g, n, library, k, out) -> node
+//                       the records of a certificate, which are not those of
+//                       the checked files
+use cert_sources::Snapshot;
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::locate;
+use cert_text::push;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+use diag::Sources;
+use fr_state::Env;
+use src_graph::Graph;
+use src_object::Object;
+
+fn begins(path: &[u8], head: &[u8]) -> bool {
+    path.len() >= head.len() && std::byte_index::compare(&path[0..head.len()], &head) == 0
+}
+fn ends(path: &[u8], tail: &[u8]) -> bool {
+    path.len() >= tail.len() && std::byte_index::compare(&path[path.len() - tail.len()..path.len()], &tail) == 0
+}
+
+pub fn language_02(g: &Graph, n: usize) -> bool {
+    cert_value::text_is(&g.d, find(&g.d, find(&g.d, n, b"manifest"), b"language"), b"0.2.0")
+}
+
+fn holds(names: &List, name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < entries(&names) {
+        if cert_text::compare_entry(&names, i, &name) == 0 { return true; }
+        i += 1;
+    }
+    false
+}
+fn declared(g: &Graph, n: usize, found: &mut List) uses alloc {
+    let mut c = first(&g.d, find(&g.d, n, b"edges"));
+    while c != NONE {
+        let name = text(&g.d, find(&g.d, c, b"package"));
+        if !holds(&found, &name) { push(&mut found, &name); }
+        c = next(&g.d, c);
+    }
+}
+
+// The packages that a node depends on, directly or not, in byte order.
+pub fn closure(g: &Graph, n: usize) -> List uses alloc {
+    let mut found = cert_text::list();
+    declared(&g, n, &mut found);
+    let mut i = 0usize;
+    while i < entries(&found) {
+        let name = entry(&found, i);
+        declared(&g, src_graph::node(&g, &name), &mut found);
+        i += 1;
+    }
+    cert_text::sorted(&found)
+}
+
+// The modules of the carried library files with these paths.
+fn standard_modules(library: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut i = 0usize;
+    while i < entries(&library) {
+        let path = entry(&library, i);
+        i += 1;
+        let file = rc_archive::standard(&path);
+        if !ends(&file, b".mkt") || ends(&file, b".spec.mkt") || ends(&file, b".proof.mkt") { continue; }
+        push(&mut out, &file[0..file.len() - 4]);
+    }
+    cert_text::sorted(&out)
+}
+
+// The first file of a package that belongs to a module of the carried
+// library.
+fn conflicts(g: &Graph, n: usize, standard: &List, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = first(&g.d, find(&g.d, n, b"paths"));
+    while p != NONE {
+        let path = text(&g.d, p);
+        let module = src_graph::source_module(&path);
+        if module.len() > 0 && holds(&standard, &module) {
+            let words = fill(b"`{}` conflicts with the toolchain library module `std::{}`", &path, &module, b"");
+            put(&mut out, &words);
+            return true;
+        }
+        p = next(&g.d, p);
+    }
+    false
+}
+
+// Add the captured files of a package, or only its sources and scripts.
+fn add_files(g: &Graph, n: usize, whole: bool, s: &mut Snapshot) uses alloc {
+    let name = text(&g.d, find(&g.d, n, b"name"));
+    let mut p = first(&g.d, find(&g.d, n, b"paths"));
+    while p != NONE {
+        let path = text(&g.d, p);
+        p = next(&g.d, p);
+        if !whole {
+            let module = src_graph::source_module(&path);
+            if module.len() == 0 { continue; }
+        }
+        let place = src_object::below(&name, &path);
+        match src_object::find(&g.files, &place) {
+            Some(row) => { let bytes = src_object::contents(&g.files, row); cert_sources::add(&mut s, &path, &bytes); },
+            None => {},
+        }
+    }
+}
+
+fn add_line(out: &mut Vec<u8>, name: &[u8]) uses alloc { put(&mut out, &name); cert_text::byte(&mut out, 10); }
+fn library_of(g: &Graph, n: usize) -> usize { find(&g.d, find(&g.d, n, b"manifest"), b"library") }
+
+// The effects that a manifest grants, a bit for each.
+fn granted(g: &Graph, n: usize) -> u64 uses alloc {
+    let manifest = find(&g.d, n, b"manifest");
+    let mut out = 0u64;
+    let mut k = 0u64;
+    while k < 8 {
+        let mut name: Vec<u8> = vec_new();
+        core_types::effect_name(k, &mut name);
+        if cert_manifest::has_capability(&g.d, manifest, &name) { out = out | core_types::effect_bit(k); }
+        k += 1;
+    }
+    out
+}
+
+// Every linked file is text, scripts too.
+fn is_text(s: &Snapshot, list: &mut Diagnostics) -> bool uses alloc {
+    let mut good = true;
+    let mut i = 0usize;
+    while i < cert_sources::count(&s) {
+        let path = cert_sources::path(&s, i);
+        let bytes = cert_sources::contents(&s, i);
+        i += 1;
+        if !begins(&path, b"proofs/") || std::utf8::valid(&bytes) { continue; }
+        let bad = cert_text::fault(&bytes, 0);
+        let mut words = fill(b"`{}` is not UTF-8 (invalid byte at offset ", &path, b"", b"");
+        cert_text::number(&mut words, bad.at as u64);
+        cert_text::byte(&mut words, 41);
+        src_graph::refuse(&mut list, &words);
+        good = false;
+    }
+    good
+}
+
+// ---- The inventory ---------------------------------------------------------
+
+fn core_text(e: &Env, s: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_core(&mut out, &e.img, s as usize);
+    out
+}
+fn list_items(e: &Env, table: usize, field: usize, d: &mut Doc, items: usize) uses alloc {
+    let all = fr_core::at(&e, e.img.root, table);
+    let mut i = 0usize;
+    while i < fr_core::size(&e, all) {
+        let row = fr_core::item(&e, all, i);
+        i += 1;
+        let name = if table == core_ids::PROGRAM_TYPES { core_types::def_name(&e.img, row) } else { fr_core::at(&e, row, field) };
+        let module = core_text(&e, fr_core::at(&e, name, core_ids::QNAME_MODULE));
+        if std::byte_index::compare(&module, b"@builtin") == 0 { continue; }
+        let word_of = core_text(&e, fr_core::at(&e, name, core_ids::QNAME_NAME));
+        let mut own = find(&d, items, &module);
+        if own == NONE { own = cert_value::put_array(&mut d, items, &module); }
+        cert_value::push_text(&mut d, own, &word_of);
+    }
+}
+
+// Every file must belong to a declared module, and every script to an item.
+// The result has the records of the files, or is NONE.
+fn inventory(e: &Env, s: &Snapshot, list: &mut Diagnostics, out: &mut Doc) -> usize uses alloc {
+    let mut d = cert_value::new();
+    let shape = cert_value::table(&mut d);
+    let modules = cert_value::put_array(&mut d, shape, b"modules");
+    let items = cert_value::put_table(&mut d, shape, b"items");
+    let mut m = 0usize;
+    while m < e.mods.len() {
+        let mut name: Vec<u8> = vec_new();
+        fr_state::put_text(&mut name, &e.tree, fr_state::module_name(&e, m));
+        if std::byte_index::compare(&name, b"main") != 0 { cert_value::push_text(&mut d, modules, &name); }
+        m += 1;
+    }
+    list_items(&e, core_ids::PROGRAM_FNS, core_ids::FUNC_NAME, &mut d, items);
+    list_items(&e, core_ids::PROGRAM_SPEC_FNS, core_ids::SPECFN_NAME, &mut d, items);
+    list_items(&e, core_ids::PROGRAM_LEMMAS, core_ids::LEMMA_NAME, &mut d, items);
+    list_items(&e, core_ids::PROGRAM_TYPES, 0, &mut d, items);
+    list_items(&e, core_ids::PROGRAM_CONSTS, core_ids::CONSTDEF_NAME, &mut d, items);
+    list_items(&e, core_ids::PROGRAM_EXAMPLES, core_ids::EXAMPLE_NAME, &mut d, items);
+    cert_inventory::inventory(&s, &d, shape, &mut list, &mut out)
+}
+
+// What one check has read. `s` is the sealed snapshot of all files that were
+// linked: those of the package, the sources and scripts of the packages that
+// it links, and the files of the carried library in src/. A library also has
+// the entry supplied here as src/main.mkt. `rows` is the array in `d` of the
+// records {path, role, digest} of exactly these files, by path. It is NONE
+// when the package did not pass, and `s` is then only what was read so far.
+//
+// This is not the inventory of a certificate, nor the one that is counted as
+// "N source files". That one leaves out the supplied entry and adds the
+// manifest and the policy of every linked package. `certified` makes it.
+pub struct Kept { pub s: Snapshot, pub d: Doc, pub rows: usize }
+
+pub fn kept() -> Kept uses alloc {
+    let s = cert_sources::snapshot();
+    let d = cert_value::new();
+    Kept { s: s, d: d, rows: NONE }
+}
+
+// The manifest of the carried library with the modules in `library`.
+pub fn standard_manifest(library: &List) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"[package]\nname = \"std\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n[dependencies]\n\n[library]\nmodules = [");
+    let modules = standard_modules(&library);
+    let mut i = 0usize;
+    while i < entries(&modules) {
+        if i > 0 { put(&mut out, b", "); }
+        let module = entry(&modules, i);
+        let words = fill(b"\"{}\"", &module, b"", b"");
+        put(&mut out, &words);
+        i += 1;
+    }
+    put(&mut out, b"]\n\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\n\n[capabilities]\n");
+    let mut k = 0usize;
+    while k < 8 {
+        let name = cert_text::word(&cert_names::CAPABILITIES, k);
+        put(&mut out, &name);
+        put(&mut out, b" = true\n");
+        k += 1;
+    }
+    out
+}
+
+// The record of a manifest or a policy of the linked package `name`.
+fn record(d: &mut Doc, name: &[u8], path: &[u8], bytes: &[u8]) -> usize uses alloc {
+    let role = if std::byte_index::compare(&path, b"Kamotsu.toml") == 0 { cert_sources::MANIFEST } else { cert_sources::POLICY };
+    let digest = cert_digest::of(b"source", &bytes);
+    let place = fill(b"dependencies/{}/{}", &name, &path, b"");
+    let word_of = cert_text::word(&cert_sources::ROLES, role);
+    let r = cert_value::table(&mut d);
+    cert_value::put_text(&mut d, r, b"digest", &digest);
+    cert_value::put_text(&mut d, r, b"path", &place);
+    cert_value::put_text(&mut d, r, b"role", &word_of);
+    r
+}
+
+// The source records of the certificate of node n, by path, as an array of
+// `out`. Their number is the one in "N source files", and
+// cert_inventory::tree_digest(out, result) is the tree of the certificate.
+// `k` comes from a check of n that passed, with the same `library`.
+pub fn certified(g: &Graph, n: usize, library: &List, k: &Kept, out: &mut Doc) -> usize uses alloc {
+    if k.rows == NONE { return NONE; }
+    let mut rows: Vec<usize> = vec_new();
+    let own = src_graph::is_library(&g, n);
+    let mut c = first(&k.d, k.rows);
+    while c != NONE {
+        if !own || !cert_value::text_is(&k.d, find(&k.d, c, b"path"), b"src/main.mkt") {
+            let r = cert_value::graft(&mut out, &k.d, c);
+            cert_text::cell(&mut rows, r);
+        }
+        c = next(&k.d, c);
+    }
+    if language_02(&g, n) && entries(&library) > 0 {
+        let bytes = standard_manifest(&library);
+        let r = record(&mut out, b"std", b"Kamotsu.toml", &bytes);
+        cert_text::cell(&mut rows, r);
+    }
+    let linked = closure(&g, n);
+    let mut i = 0usize;
+    while i < entries(&linked) {
+        let name = entry(&linked, i);
+        i += 1;
+        let mut p = first(&g.d, find(&g.d, src_graph::node(&g, &name), b"paths"));
+        while p != NONE {
+            let path = text(&g.d, p);
+            p = next(&g.d, p);
+            let module = src_graph::source_module(&path);
+            if module.len() > 0 { continue; }
+            let place = src_object::below(&name, &path);
+            match src_object::find(&g.files, &place) {
+                Some(row) => { let bytes = src_object::contents(&g.files, row); let r = record(&mut out, &name, &path, &bytes); cert_text::cell(&mut rows, r); },
+                None => {},
+            }
+        }
+    }
+    let mut paths: Vec<usize> = vec_new();
+    i = 0;
+    while i < rows.len() { cert_text::cell(&mut paths, find(&out, rows[i], b"path")); i += 1; }
+    let order = cert_value::text_order(&out, &paths);
+    let all = cert_value::array(&mut out);
+    i = 0;
+    while i < order.len() { cert_value::push(&mut out, all, rows[order[i]]); i += 1; }
+    all
+}
+
+// ---- One package -----------------------------------------------------------
+
+// The package that owns a module in the compilation of `name`.
+fn owner(g: &Graph, linked: &List, standard: &List, name: &[u8], module: &[u8]) -> Vec<u8> uses alloc {
+    let mut i = 0usize;
+    while i < entries(&linked) {
+        let library = entry(&linked, i);
+        if cert_value::has_text(&g.d, library_of(&g, src_graph::node(&g, &library)), &module) { return library; }
+        i += 1;
+    }
+    if holds(&standard, &module) { return cert_text::copy(b"std"); }
+    cert_text::copy(&name)
+}
+fn module_text(e: &Env, m: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, m));
+    out
+}
+
+// An impl belongs to the package of its type or of its trait.
+fn orphan(e: &mut Env, g: &Graph, linked: &List, standard: &List, name: &[u8]) -> bool uses alloc {
+    let all = fr_facts::implementations(&e);
+    let mut i = 0usize;
+    while i < all.len() {
+        let module = module_text(&e, all[i]);
+        let package = owner(&g, &linked, &standard, &name, &module);
+        let of = module_text(&e, all[i + 2]);
+        let of_type = owner(&g, &linked, &standard, &name, &of);
+        let mut own = std::byte_index::compare(&package, &of_type) == 0;
+        if !own && all[i + 1] != 0 {
+            let home = module_text(&e, all[i + 1] - 1);
+            let of_trait = owner(&g, &linked, &standard, &name, &home);
+            own = std::byte_index::compare(&package, &of_trait) == 0;
+        }
+        if !own {
+            let place = syn_ast::span(&e.tree, all[i + 3]);
+            let words = fill(b"an impl in `{}` must own the type or implement a trait defined in `{}`", &package, &package, b"");
+            fr_state::err(&mut e, fr_codes::ORPHAN_IMPL, place, &words);
+            return true;
+        }
+        i += 4;
+    }
+    false
+}
+
+fn sources(s: &Snapshot) -> Sources uses alloc {
+    let mut out = diag::sources();
+    let mut i = 0usize;
+    while i < cert_sources::count(&s) {
+        let path = cert_sources::path(&s, i);
+        if ends(&path, b".mkt") { let bytes = cert_sources::contents(&s, i); let f = diag::add_source(&mut out, &path, &bytes); }
+        i += 1;
+    }
+    out
+}
+
+// The front end proper, on the files of the snapshot.
+fn front(e: &mut Env, input: &Sources, names: &fr_load::Names, name: &[u8], contracts: &[u8], grants: u64) -> bool uses alloc {
+    if !fr_load::load(&mut e, &input, &names) { return false; }
+    if !fr_program::check(&mut e, &name, &contracts) { return false; }
+    let facts = fr_facts::effects(&e, &names.std);
+    if !fr_facts::capabilities(&mut e, &facts, grants) { return false; }
+    // A newer form must not reach the rules of version 1, whatever the front
+    // end said about it.
+    if !e.v02 && val_profile::beyond_01(&e.img) {
+        fr_state::err(&mut e, fr_codes::INTERNAL, diag::generated(), b"internal compiler error: a 0.1.0 package has Core of a later version");
+        return false;
+    }
+    true
+}
+
+// `library` has the paths of the files in `carried` that the graph needs
+// (cmd_needs::carried_modules). `e` is a new state for the language of n.
+pub fn check(g: &Graph, n: usize, carried: &Object, library: &List, e: &mut Env, list: &mut Diagnostics) -> bool uses alloc {
+    let mut unused = kept();
+    check_kept(&g, n, &carried, &library, &mut e, &mut list, &mut unused)
+}
+
+// The same check. `out` is a new kept().
+pub fn check_kept(g: &Graph, n: usize, carried: &Object, library: &List, e: &mut Env, list: &mut Diagnostics, out: &mut Kept) -> bool uses alloc {
+    let name = text(&g.d, find(&g.d, n, b"name"));
+    let linked = closure(&g, n);
+    let mut standard = cert_text::list();
+    let mut modules = cert_text::list();
+    let mut names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    if e.v02 {
+        if holds(&linked, b"std") {
+            let words = fill(b"`{}` is a 0.2.0 package and links a package named `std` from its dependencies; in 0.2.0 `std` is the library the toolchain carries", &name, b"", b"");
+            src_graph::refuse(&mut list, &words);
+            return false;
+        }
+        let own = standard_modules(&library);
+        let mut k = 0usize;
+        while k < entries(&own) { let module = entry(&own, k); push(&mut standard, &module); push(&mut modules, &module); add_line(&mut names.std, &module); k += 1; }
+        let mut words: Vec<u8> = vec_new();
+        let mut taken = conflicts(&g, n, &standard, &mut words);
+        k = 0;
+        while !taken && k < entries(&linked) {
+            let other = entry(&linked, k);
+            taken = conflicts(&g, src_graph::node(&g, &other), &standard, &mut words);
+            k += 1;
+        }
+        if taken { src_graph::refuse(&mut list, &words); return false; }
+        k = 0;
+        while k < entries(&library) {
+            let path = entry(&library, k);
+            let file = rc_archive::standard(&path);
+            let bytes = rc_archive::file(&carried, &path);
+            let place = src_object::below(b"src", &file);
+            cert_sources::add(&mut out.s, &place, &bytes);
+            k += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i < entries(&linked) {
+        let other = entry(&linked, i);
+        let m = src_graph::node(&g, &other);
+        i += 1;
+        let old_rules = e.v02 && !language_02(&g, m);
+        let mut c = first(&g.d, library_of(&g, m));
+        while c != NONE {
+            let module = text(&g.d, c);
+            push(&mut modules, &module);
+            if old_rules { add_line(&mut names.legacy, &module); }
+            c = next(&g.d, c);
+        }
+        add_files(&g, m, false, &mut out.s);
+    }
+    let all = cert_text::sorted(&modules);
+    i = 0;
+    while i < entries(&all) { let module = entry(&all, i); add_line(&mut names.linked, &module); i += 1; }
+    add_files(&g, n, true, &mut out.s);
+    if src_graph::is_library(&g, n) {
+        let mut own = cert_text::list();
+        let mut c = first(&g.d, library_of(&g, n));
+        while c != NONE { let module = text(&g.d, c); push(&mut own, &module); c = next(&g.d, c); }
+        let ranked = cert_text::sorted(&own);
+        i = 0;
+        while i < entries(&ranked) { let module = entry(&ranked, i); add_line(&mut names.linked, &module); i += 1; }
+        // The entry of a library is supplied here and is no source of it.
+        cert_sources::add(&mut out.s, b"src/main.mkt", b"fn main() {}\n");
+    }
+    let sealed = cert_sources::seal(&mut out.s, &mut list);
+    if !sealed { return false; }
+    let written = is_text(&out.s, &mut list);
+    if !written { return false; }
+    let input = sources(&out.s);
+    let contracts = rc_archive::file(&carried, b"std/intrinsics.spec.mkt");
+    let mut good = front(&mut e, &input, &names, &name, &contracts, granted(&g, n));
+    let mut rows = NONE;
+    if good { rows = inventory(&e, &out.s, &mut list, &mut out.d); good = rows != NONE; }
+    if good && entries(&linked) + entries(&standard) > 0 { good = !orphan(&mut e, &g, &linked, &standard, &name); }
+    let found = fr_declare::sorted(&e.diags);
+    diag::extend(&mut list, &found);
+    if good { out.rows = rows; }
+    good
+}

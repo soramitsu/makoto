@@ -1,0 +1,254 @@
+use cmd_host::{entry, request, stopped};
+use cmd_value::{
+    contents,
+    field,
+    float_bits,
+    put_bool,
+    put_bytes,
+    put_key,
+    put_map,
+    put_text,
+    put_uint,
+    tag,
+    whole,
+};
+use ml_buffer::Buffer;
+use ml_vec::copied;
+
+const DESCRIBE: u8 = 8;
+const RUN: u8 = 12;
+const TIME: u8 = 14;
+const CLAIM: u8 = 16;
+
+/// Whether the entry `key` of the map at node `k` is true.
+fn truth(v: &Value, k: usize, key: &[u8]) -> bool {
+    match field(&v, k, &key) {
+        Some(i) => tag(&v, i) == 2,
+        None => false,
+    }
+}
+
+fn asked(name: &[u8], signature: &[u8]) -> Result<Known, Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "function");
+    put_text(&mut b, &name);
+    put_key(&mut b, "signature");
+    put_text(&mut b, &signature);
+    let v = request(DESCRIBE, b)?;
+    if field(&v, 0, "error") != None {
+        let reason = entry(&v, "error")?;
+        return Ok(Known::Refused(reason));
+    }
+    // Without the facts, the first entry that is missing ends the exchange.
+    let at = match field(&v, 0, "facts") {
+        Some(k) => k,
+        None => {
+            let missing = entry(&v, "facts")?;
+            return Ok(Known::Refused(missing));
+        }
+    };
+    let mut reason = Buffer::new();
+    match field(&v, at, "signature") {
+        Some(k) => match contents(&v, k) {
+            Some(x) => if x.start <= x.end && x.end <= v.bytes.len() {
+                reason.text(&v.bytes[x.start..x.end]);
+            },
+            None => {}
+        },
+        None => {}
+    }
+    let reason = reason.finish()?;
+    let known = Facts {
+        identified: truth(&v, at, "identified"),
+        same_contract: truth(&v, at, "same_contract"),
+        signature: reason,
+        unique_result: truth(&v, at, "unique_result"),
+    };
+    Ok(Known::Function(v, known))
+}
+
+pub fn described(name: &[u8], signature: &[u8]) -> Result<Known, Error> {
+    let made = asked(&name, &signature);
+    match made {
+        Ok(x) => {
+            return Ok(x);
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    }
+}
+
+pub fn teach(count: u64, rows: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "count");
+    put_uint(&mut b, count);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &rows);
+    put_key(&mut b, "teacher");
+    put_bool(&mut b, true);
+    let v = request(RUN, b)?;
+    entry(&v, "rows")
+}
+
+pub fn guidance() -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "guidance");
+    put_bool(&mut b, true);
+    let v = request(RUN, b)?;
+    entry(&v, "rows")
+}
+
+pub fn comparison(row: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "comparison");
+    put_bool(&mut b, true);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &row);
+    let v = request(RUN, b)?;
+    entry(&v, "rows")
+}
+
+/// The fields of a request about a candidate with rows.
+fn about(candidate: u64, count: u64, rows: &[u8]) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "candidate");
+    put_uint(&mut b, candidate);
+    put_key(&mut b, "count");
+    put_uint(&mut b, count);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &rows);
+    b
+}
+
+pub fn compare(candidate: u64, count: u64, rows: &[u8]) -> Result<Compared, Error> {
+    let b = about(candidate, count, &rows);
+    let v = request(RUN, b)?;
+    let own = entry(&v, "rows")?;
+    let teacher = entry(&v, "teacher")?;
+    Ok(Compared { candidate: own, teacher: teacher })
+}
+
+pub fn prove(candidate: u64, report: bool) -> Result<Proved, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "candidate");
+    put_uint(&mut b, candidate);
+    put_key(&mut b, "report");
+    put_bool(&mut b, report);
+    let v = request(CLAIM, b)?;
+    match stopped(&v) {
+        Some(class) => Ok(Proved::Stopped(class)),
+        None => {
+            let claim = entry(&v, "description")?;
+            Ok(Proved::Claim(claim))
+        }
+    }
+}
+
+/// The encoded entry `timing`.
+fn measured(v: &Value) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let k = match field(&v, 0, "timing") {
+        Some(k) => k,
+        None => {
+            return Err(Error::Io(-5));
+        }
+    };
+    let at = match whole(&v, k) {
+        Some(x) => x,
+        None => {
+            return Err(Error::Io(-5));
+        }
+    };
+    let done = copied::<u8>(&v.bytes[at.start..at.end]);
+    match done {
+        Ok(s) => {
+            return Ok(s);
+        }
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    }
+}
+
+/// The host sends the measured time twice. The primary value ranks the
+/// candidate and the report records that same measurement. Only positive
+/// finite floats have bit patterns in this interval in increasing order.
+fn duration(v: &Value) -> Option<u64>
+    ensures match result {
+        Some(x) => 0 < x && x < 0x7ff0000000000000u64,
+        None => true,
+    }
+{
+    let at = match field(&v, 0, "nanoseconds") {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    let bits = match float_bits(&v, at) {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    if bits == 0 || bits >= 0x7ff0000000000000u64 {
+        return None;
+    }
+    let report = match field(&v, 0, "timing") {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    match field(&v, report, "candidate_ns") {
+        Some(k) => if float_bits(&v, k) == Some(bits) { Some(bits) } else { None },
+        None => None,
+    }
+}
+
+pub fn time(candidate: u64, count: u64, rows: &[u8]) -> Result<Timed, Error> {
+    let b = about(candidate, count, &rows);
+    let v = request(TIME, b)?;
+    match stopped(&v) {
+        Some(class) => {
+            return Ok(Timed::Stopped(class));
+        }
+        None => {}
+    }
+    let nanoseconds = match duration(&v) {
+        Some(x) => x,
+        None => {
+            return Err(cmd_host::incomplete());
+        }
+    };
+    let shown = entry(&v, "candidate")?;
+    let speedup = entry(&v, "speedup")?;
+    let report = measured(&v)?;
+    Ok(
+        Timed::Time(
+            Timing { report: report, nanoseconds: nanoseconds, shown: shown, speedup: speedup },
+        ),
+    )
+}

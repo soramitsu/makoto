@@ -1,0 +1,164 @@
+// The numeric candidate family for unsigned records. Rows are flat in
+// declaration order. The caller shares the training indices with the
+// bit-tree fit and retains every trial for the final comparison.
+use model::Models;
+use general_search::Config;
+use general_search::Search;
+use general_search::Trial;
+use write::Box;
+
+pub struct Numeric {
+    pub columns: Vec<usize>,
+    pub bounds: Box,
+    pub report: Search,
+    pub trials: Vec<Trial>,
+    pub kept: Models,
+}
+
+#[derive(Copy)]
+struct Rank { column: usize, identity: bool, score: u64 }
+
+fn machine(width: usize) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+fn valid_train(train: &[usize], rows: usize) -> bool {
+    if train.len() == 0 || train.len() > rows || train.len() > fit::ROWS { return false; }
+    let mut seen = [0u64;1024];
+    for i in 0usize..train.len() {
+        let row = train[i];
+        if row >= rows { return false; }
+        let flag = 1u64 << ((row%64) as u32);
+        if (seen[row/64] & flag) != 0 { return false; }
+        seen[row/64] = seen[row/64] | flag;
+    }
+    true
+}
+
+// At most 4096 training rows and u32 cells put both centered products
+// below 2^88. Center before converting to binary64, including for nearly
+// constant columns near u32::MAX. Output variance is common to all ranks.
+fn rank(rows: &[u64], d: usize, column: usize, labels: &[u64], train: &[usize], sy: u128) -> Rank {
+    let mut sx = 0u128;
+    let mut xx = 0u128;
+    let mut xy = 0u128;
+    let mut identity = true;
+    for i in 0usize..train.len() {
+        let row = train[i];
+        let x = rows[row*d+column] as u128;
+        let y = labels[row] as u128;
+        sx += x;
+        xx += x*x;
+        xy += x*y;
+        if x != y { identity = false; }
+    }
+    let n = train.len() as u128;
+    let variance = n*xx-sx*sx;
+    let covariance = real::abs(real::delta(n*xy,sx*sy));
+    let scale = if variance == 0 { 1u128 } else { variance };
+    let score = real::div(real::mul(covariance,covariance),real::mag(scale));
+    Rank { column: column, identity: identity, score: score }
+}
+
+fn better(a: Rank, b: Rank) -> bool {
+    if a.identity != b.identity { return a.identity; }
+    real::gt(a.score,b.score)
+}
+
+// None is a malformed table or split. An empty selection means the
+// numeric fitter cannot represent this valid record or output.
+pub fn screen(rows: &[u64], widths: &[usize], labels: &[u64], output: usize, train: &[usize])
+        -> Option<Vec<usize>> uses alloc {
+    let mut issue = 0usize;
+    columns_for(&rows,&widths,&labels,output,&train,&mut issue)
+}
+
+fn columns_for(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+               train: &[usize], issue: &mut usize) -> Option<Vec<usize>> uses alloc {
+    let invalid = forest::check(&rows,&widths,&labels,output);
+    if invalid != 0 { issue = invalid; return None; }
+    if labels.len() < 2 || !machine(output) || !valid_train(&train,labels.len()) { return None; }
+    for j in 0usize..widths.len() {
+        if widths[j] != 1 && !machine(widths[j]) { return None; }
+    }
+    let mut columns: Vec<usize> = vec_new();
+    if output > 32 { return Some(columns); }
+    let mut sy = 0u128;
+    for i in 0usize..train.len() { sy += labels[train[i]] as u128; }
+    // Insert after all ties. A bounded prefix avoids allocating and
+    // sorting a full rank table for records with thousands of inputs.
+    let empty = Rank { column: 0, identity: false, score: 0 };
+    let mut best = [empty;16];
+    let mut count = 0usize;
+    for j in 0usize..widths.len() {
+        if widths[j] > 32 { continue; }
+        let entry = rank(&rows,widths.len(),j,&labels,&train,sy);
+        let mut at = count;
+        while at > 0 && better(entry,best[at-1]) {
+            if at < 16 { best[at] = best[at-1]; }
+            at -= 1;
+        }
+        if at < 16 { best[at] = entry; }
+        if count < 16 { count += 1; }
+    }
+    if !vec_try_reserve(&mut columns,count) { return None; }
+    for j in 0usize..count { vec_push(&mut columns,best[j].column); }
+    Some(columns)
+}
+
+// All selected widths have passed the numeric screen, including booleans.
+fn upper(width: usize) -> i64 { (1i64 << (width as u32))-1 }
+
+pub fn search(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+              objective: usize, train: &[usize]) -> Option<Numeric> uses alloc {
+    let mut issue = 0usize;
+    diagnosed(&rows,&widths,&labels,output,objective,&train,&mut issue)
+}
+
+// Preserve the caller's default error unless the table itself is malformed.
+pub fn diagnosed(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+                 objective: usize, train: &[usize], issue: &mut usize) -> Option<Numeric> uses alloc {
+    if objective != general_search::LATENCY && objective != general_search::ACCURACY && objective != general_search::SIZE {
+        return None;
+    }
+    let columns = columns_for(&rows,&widths,&labels,output,&train,&mut issue)?;
+    let mut b = Box { count: columns.len(), lows: [0i64;16], highs: [0i64;16], low: 0, high: 0 };
+    let mut report = general_search::start();
+    let mut trials: Vec<Trial> = vec_new();
+    let mut kept = model::empty();
+    if b.count != 0 {
+        b.high = upper(output);
+        for j in 0usize..b.count { b.highs[j] = upper(widths[columns[j]]); }
+        // The general search makes its own deterministic partition.
+        // Project the original table, never a shuffled training subset.
+        let mut samples: Vec<u64> = vec_new();
+        if !vec_try_reserve(&mut samples,labels.len()*b.count) { return None; }
+        for i in 0usize..labels.len() {
+            for j in 0usize..b.count {
+                vec_push(&mut samples,rows[i*widths.len()+columns[j]]);
+            }
+        }
+        let config = Config { family: general_search::AUTO, objective: objective, error: 0 };
+        general_search::run(&samples,&labels,&b,&config,&mut report,&mut trials,&mut kept);
+        if report.trial_ends.len() != 1 { return None; }
+    }
+    let fitted = Numeric { columns: columns, bounds: b, report: report, trials: trials, kept: kept };
+    Some(fitted)
+}
+
+// A ranked trial retains its own model and the original column mapping.
+pub fn predict(fit: &Numeric, trial: usize, row: &[u64]) -> Option<u64> {
+    if trial >= fit.trials.len() || fit.trials[trial].outcome != general_search::RANKED { return None; }
+    let mut x = [0u64;16];
+    for i in 0usize..fit.columns.len() {
+        let j = fit.columns[i];
+        if j >= row.len() || row[j] > i64::MAX as u64 { return None; }
+        x[i] = row[j];
+    }
+    let k = fit.trials[trial].model;
+    let start = model::first(&fit.kept,k);
+    let n = model::predict(&fit.kept.cells[start..fit.kept.ends[k]],&x[0..fit.columns.len()],
+                           fit.bounds.low,fit.bounds.high)?;
+    if n < 0 { return None; }
+    Some(n as u64)
+}

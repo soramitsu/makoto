@@ -1,0 +1,128 @@
+use learn_failure::hushed;
+use learn_model_int::abs_diff;
+
+pub fn accumulate(sums: &mut Vec<i128>, weight: i64, column: &[i64]) {
+    for i in 0..column.len()
+        invariant sums.len() == old(sums).len()
+    {
+        if i < sums.len() {
+            sums[i] = sums[i] +% (weight as i128) *% (column[i] as i128);
+        }
+    }
+}
+
+pub fn bias(sums: &[i128], rows: &[Sample], output: Bounds, divisor: i64) -> Option<i64> {
+    if divisor < 1 {
+        return None;
+    }
+    let d: i128 = divisor as i128;
+    let mut lo: i128 = i128::MIN;
+    let mut hi: i128 = i128::MAX;
+    for i in 0..rows.len() {
+        if i < sums.len() {
+            let y: i64 = rows[i].y;
+            let b: i128 = (y as i128) *% d -% sums[i];
+            if y > output.min {
+                let least: i128 = if y > 0 { b } else { b -% d +% 1 };
+                lo = if least > lo { least } else { lo };
+            }
+            if y < output.max {
+                let most: i128 = if y < 0 { b } else { b +% d -% 1 };
+                hi = if most < hi { most } else { hi };
+            }
+        }
+    }
+    if lo > hi {
+        return narrow((lo +% hi) / 2);
+    }
+    if lo > 0 {
+        return narrow(lo);
+    }
+    if hi < 0 {
+        return narrow(hi);
+    }
+    Some(0)
+}
+
+fn narrow(n: i128) -> Option<i64> {
+    if n < -9223372036854775808 || n > 9223372036854775807 {
+        return None;
+    }
+    Some(n as i64)
+}
+
+impl Loss {
+    pub fn most() -> Loss {
+        Loss { worst: i64::MAX, total: i128::MAX }
+    }
+
+    pub fn below(&self, other: Loss) -> bool {
+        if self.worst != other.worst {
+            return self.worst < other.worst;
+        }
+        self.total < other.total
+    }
+}
+
+/// `n` clipped to a range that is not empty.
+fn clip(n: i128, output: Bounds) -> i64
+    requires output.min <= output.max
+{
+    if n < (output.min as i128) {
+        return output.min;
+    }
+    if n > (output.max as i128) {
+        return output.max;
+    }
+    n as i64
+}
+
+pub fn loss(sums: &[i128], bias: i64, divisor: i64, rows: &[Sample], output: Bounds) -> Loss {
+    if divisor < 1 || output.min > output.max {
+        return Loss::most();
+    }
+    let d: i128 = divisor as i128;
+    let mut worst: i64 = 0;
+    let mut total: i128 = 0;
+    for i in 0..rows.len() {
+        if i < sums.len() {
+            let y = clip((sums[i] +% (bias as i128)) / d, output);
+            // Both are within the output range, which spans at most 33 bits.
+            let gap: i64 = y -% rows[i].y;
+            let miss: i64 = if gap < 0 { 0i64 -% gap } else { gap };
+            worst = if miss > worst { miss } else { worst };
+            total = total +% (miss as i128);
+        }
+    }
+    Loss { worst: worst, total: total }
+}
+
+pub fn errors(model: &Model, rows: &[Sample], output: Bounds) -> Result<
+    Option<(u64, u64)>,
+    Failure,
+> {
+    let done = counted(&model, &rows, output);
+    match done {
+        Ok(n) => Ok(n),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn counted(model: &Model, rows: &[Sample], output: Bounds) -> Result<Option<(u64, u64)>, Failure>
+    uses alloc
+{
+    let mut worst: u64 = 0;
+    let mut total: u64 = 0;
+    for i in 0..rows.len() {
+        let y = match model.predict(&rows[i].x, output)? {
+            Some(v) => v,
+            None => {
+                return Ok(None);
+            }
+        };
+        let e = abs_diff(y, rows[i].y);
+        worst = if e > worst { e } else { worst };
+        total = total +% e;
+    }
+    Ok(Some((worst, total)))
+}

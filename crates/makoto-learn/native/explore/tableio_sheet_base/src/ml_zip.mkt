@@ -1,0 +1,435 @@
+use ml_crc::crc32;
+use ml_text::{equal, lower};
+use ml_vec::{copied, push};
+
+pub fn bounds() -> Bounds {
+    Bounds { entries: 4096, size: 1073741824, total: 1073741824 }
+}
+
+pub fn sound() -> Defect {
+    Defect { what: Wrong::Nothing, position: 0, entry: 0 }
+}
+
+fn no_entry() -> Entry {
+    Entry { name: Span { start: 0, end: 0 }, deflated: false, crc: 0, size: 0, start: 0, end: 0 }
+}
+
+/// The byte at `i`, or 0.
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+/// Two and four bytes from `i` on, the least significant first.
+fn two(s: &[u8], i: usize) -> u32
+    ensures result <= 65535
+{
+    (at(&s, i) as u32) + (at(&s, i +% 1) as u32) * 256
+}
+
+fn four(s: &[u8], i: usize) -> u32 {
+    two(&s, i) +% two(&s, i +% 2) *% 65536
+}
+
+fn small(s: &[u8], i: usize) -> usize
+    ensures result <= 65535
+{
+    two(&s, i) as usize
+}
+
+fn wide(s: &[u8], i: usize) -> usize {
+    four(&s, i) as usize
+}
+
+pub fn is_zip(s: &[u8]) -> bool {
+    s.len() >= 4 && (four(&s, 0) == 0x04034b50 || four(&s, 0) == 0x06054b50)
+}
+
+/// Where the record is that ends an archive. Its comment has to reach to the end of the data.
+fn end_record(s: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(i) => i + 22 <= s.len(),
+        None => true,
+    }
+{
+    if s.len() < 22 {
+        return None;
+    }
+    let last: usize = s.len() - 22;
+    for comment in 0..65536usize {
+        if comment > last {
+            return None;
+        }
+        let i: usize = last - comment;
+        if at(&s, i) == 80 && four(&s, i) == 0x06054b50 && small(&s, i +% 20) == comment {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn blame(d: &mut Defect, what: Wrong, position: usize, entry: usize) -> Error {
+    d.what = what;
+    d.position = position;
+    d.entry = entry;
+    match what {
+        Wrong::Many => Error::Limit,
+        Wrong::Large => Error::Limit,
+        _ => Error::Format(position),
+    }
+}
+
+pub fn is_unsafe(name: &[u8]) -> bool {
+    if name.len() == 0 || name[0] == 47 {
+        return true;
+    }
+    let mut part: usize = 0;
+    for i in 0..name.len() {
+        let b: u8 = name[i];
+        if b < 32 || b == 92 || b == 58 {
+            return true;
+        }
+        if b == 47 {
+            if is_up(&name, part, i) {
+                return true;
+            }
+            part = i + 1;
+        }
+    }
+    is_up(&name, part, name.len())
+}
+
+/// Whether the part of a name from `from` to `to` is `..`.
+fn is_up(name: &[u8], from: usize, to: usize) -> bool {
+    to >= from && to - from == 2 && at(&name, from) == 46 && at(&name, from +% 1) == 46
+}
+
+/// The sizes and the offset of an entry in the directory.
+#[derive(Copy)]
+struct Sizes {
+    size: usize,
+    packed: usize,
+    offset: usize,
+}
+
+const FULL: usize = 0xffffffff;
+
+/// Eight bytes from `i` on.
+fn eight(s: &[u8], i: usize) -> usize {
+    wide(&s, i) +% wide(&s, i +% 4) *% 4294967296
+}
+
+/// The sizes of the entry at `i`. Those that do not fit 32 bits are in an extra field.
+fn sizes(s: &[u8], i: usize) -> Sizes {
+    let mut x = Sizes {
+        size: wide(&s, i +% 24),
+        packed: wide(&s, i +% 20),
+        offset: wide(&s, i +% 42),
+    };
+    if x.size != FULL && x.packed != FULL && x.offset != FULL {
+        return x;
+    }
+    let mut k: usize = i +% 46 +% small(&s, i +% 28);
+    let end: usize = k +% small(&s, i +% 30);
+    for _n in 0..16384usize {
+        if k +% 4 > end {
+            break;
+        }
+        if two(&s, k) == 1 {
+            let mut v: usize = k +% 4;
+            if x.size == FULL {
+                x.size = eight(&s, v);
+                v = v +% 8;
+            }
+            if x.packed == FULL {
+                x.packed = eight(&s, v);
+                v = v +% 8;
+            }
+            if x.offset == FULL {
+                x.offset = eight(&s, v);
+            }
+            break;
+        }
+        k = k +% 4 +% small(&s, k +% 2);
+    }
+    x
+}
+
+/// Where an entry of the directory begins and ends.
+#[derive(Copy)]
+struct Place {
+    header: usize,
+    entry: Entry,
+    wrong: Wrong,
+}
+
+fn wrong_place(wrong: Wrong) -> Place {
+    Place { header: 0, entry: no_entry(), wrong: wrong }
+}
+
+/// The entry whose header in the directory is at `i`. The directory begins at `limit`.
+fn placed(s: &[u8], i: usize, limit: usize) -> Place {
+    let flags = two(&s, i +% 8);
+    // Encryption, strong encryption and hidden headers
+    if flags & 0x2041 != 0 {
+        return wrong_place(Wrong::Encrypted);
+    }
+    // Data that patch another file
+    if flags & 0x20 != 0 {
+        return wrong_place(Wrong::Method);
+    }
+    let method: u32 = two(&s, i +% 10);
+    if method != 0 && method != 8 {
+        return wrong_place(Wrong::Method);
+    }
+    if small(&s, i +% 34) != 0 {
+        return wrong_place(Wrong::Volumes);
+    }
+    let x = sizes(&s, i);
+    if x.offset >= limit || limit - x.offset < 30 || four(&s, x.offset) != 0x04034b50 {
+        return wrong_place(Wrong::Header);
+    }
+    let length: usize = small(&s, i +% 28);
+    let name: usize = i +% 46;
+    // The two headers have to agree, or two programs would see different archives.
+    if small(&s, x.offset +% 26) != length || two(&s, x.offset +% 8) != method {
+        return wrong_place(Wrong::Header);
+    }
+    if !same_bytes(&s, name, x.offset +% 30, length) {
+        return wrong_place(Wrong::Header);
+    }
+    let start: usize = x.offset +% 30 +% length +% small(&s, x.offset +% 28);
+    if start > limit || x.packed > limit - start {
+        return wrong_place(Wrong::Overlap);
+    }
+    if method == 0 && x.packed != x.size {
+        return wrong_place(Wrong::Data);
+    }
+    Place {
+        header: x.offset,
+        entry: Entry {
+            name: Span { start: name, end: name +% length },
+            deflated: method == 8,
+            crc: four(&s, i +% 16),
+            size: x.size,
+            start: start,
+            end: start +% x.packed,
+        },
+        wrong: Wrong::Nothing,
+    }
+}
+
+fn same_bytes(s: &[u8], i: usize, j: usize, n: usize) -> bool {
+    for k in 0..n {
+        if at(&s, i +% k) != at(&s, j +% k) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_sound(w: Wrong) -> bool {
+    match w {
+        Wrong::Nothing => true,
+        _ => false,
+    }
+}
+
+/// A number for a name, the same for all ways to write its letters.
+fn hash(s: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..s.len() {
+        h = (h ^ (lower(s[i]) as u64)) *% 0x100000001b3;
+    }
+    h
+}
+
+/// The bytes at `at`, or none.
+fn inner(s: &[u8], at: Span) -> Span
+    ensures result.start <= result.end && result.end <= s.len()
+{
+    if at.start <= at.end && at.end <= s.len() { at } else { Span { start: 0, end: 0 } }
+}
+
+pub fn same_name(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && lower(a[i]) != lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Entries that were read, with the place of their headers and the numbers of their names.
+struct Found {
+    entries: Vec<Entry>,
+    headers: Vec<usize>,
+    hashes: Vec<u64>,
+}
+
+/// What is wrong with a new entry beside those before it.
+fn clash(f: &Found, s: &[u8], p: Place, h: u64) -> Wrong {
+    for k in 0..f.entries.len() {
+        let e = f.entries[k];
+        if k < f.headers.len() && p.header < e.end && f.headers[k] < p.entry.end {
+            return Wrong::Overlap;
+        }
+        if k < f.hashes.len() && f.hashes[k] == h {
+            let a = inner(&s, e.name);
+            let b = inner(&s, p.entry.name);
+            if same_name(&s[a.start..a.end], &s[b.start..b.end]) {
+                return Wrong::Twice;
+            }
+        }
+    }
+    Wrong::Nothing
+}
+
+pub fn open(s: &[u8], bounds: Bounds, d: &mut Defect) -> Result<Archive, Error> {
+    if s.len() < 22 {
+        let _e = blame(&mut d, Wrong::NoEnd, s.len(), 0);
+        return Err(Error::Format(s.len()));
+    }
+    match end_record(&s) {
+        None => {
+            let e = blame(&mut d, Wrong::NoEnd, s.len(), 0);
+            Err(e)
+        }
+        Some(end) => {
+            let entries = listed(&s, bounds, end, &mut d)?;
+            Ok(Archive { entries: entries, most: bounds.size, left: bounds.total })
+        }
+    }
+}
+
+/// The entries of the archive whose end record is at `end`.
+fn listed(s: &[u8], bounds: Bounds, end: usize, d: &mut Defect) -> Result<Vec<Entry>, Error>
+    uses alloc
+{
+    let count: usize = small(&s, end +% 10);
+    let size: usize = wide(&s, end +% 12);
+    let start: usize = wide(&s, end +% 16);
+    if two(&s, end +% 4) != 0 || small(&s, end +% 8) != count || count == 65535 || start == FULL {
+        let e = blame(&mut d, Wrong::Volumes, end, 0);
+        return Err(e);
+    }
+    if start > end || size != end - start {
+        let e = blame(&mut d, Wrong::Header, end, 0);
+        return Err(e);
+    }
+    if count > bounds.entries {
+        let e = blame(&mut d, Wrong::Many, end, 0);
+        return Err(e);
+    }
+    let mut f = Found { entries: vec_new(), headers: vec_new(), hashes: vec_new() };
+    let mut i: usize = start;
+    for k in 0..count {
+        if i > end || end - i < 46 || four(&s, i) != 0x02014b50 {
+            let e = blame(&mut d, Wrong::Header, i, k + 1);
+            return Err(e);
+        }
+        let next: usize = i +% 46 +% small(&s, i +% 28) +% small(&s, i +% 30) +% small(&s, i +% 32);
+        if next > end {
+            let e = blame(&mut d, Wrong::Header, i, k + 1);
+            return Err(e);
+        }
+        let wrong = added(&mut f, &s, i, start)?;
+        if !is_sound(wrong) {
+            let e = blame(&mut d, wrong, i, k + 1);
+            return Err(e);
+        }
+        i = next;
+    }
+    if i != end {
+        let e = blame(&mut d, Wrong::Header, i, 0);
+        return Err(e);
+    }
+    let entries = mem_replace(&mut f.entries, vec_new());
+    Ok(entries)
+}
+
+/// Add the entry whose header in the directory is at `i`, or tell what is wrong with it.
+fn added(f: &mut Found, s: &[u8], i: usize, limit: usize) -> Result<Wrong, Error>
+    uses alloc
+{
+    let p = placed(&s, i, limit);
+    if !is_sound(p.wrong) {
+        return Ok(p.wrong);
+    }
+    let name = inner(&s, p.entry.name);
+    if is_unsafe(&s[name.start..name.end]) {
+        return Ok(Wrong::Name);
+    }
+    let h: u64 = hash(&s[name.start..name.end]);
+    let wrong = clash(&f, &s, p, h);
+    if is_sound(wrong) {
+        push(&mut f.entries, p.entry)?;
+        push(&mut f.headers, p.header)?;
+        push(&mut f.hashes, h)?;
+    }
+    Ok(wrong)
+}
+
+pub fn find(a: &Archive, s: &[u8], name: &[u8]) -> Option<usize> {
+    for i in 0..a.entries.len() {
+        let at = inner(&s, a.entries[i].name);
+        if same_name(&s[at.start..at.end], &name) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn extract(a: &mut Archive, s: &[u8], i: usize, d: &mut Defect) -> Result<Vec<u8>, Error> {
+    if i >= a.entries.len() {
+        return Err(Error::Domain);
+    }
+    let x = a.entries[i];
+    if x.size > a.most || x.size > a.left {
+        let e = blame(&mut d, Wrong::Large, x.start, i +% 1);
+        return Err(e);
+    }
+    a.left = a.left - x.size;
+    let at = inner(&s, Span { start: x.start, end: x.end });
+    if !x.deflated {
+        let out = copied::<u8>(&s[at.start..at.end])?;
+        return checked(out, x, i, &mut d);
+    }
+    let mut out: Vec<u8> = vec_new();
+    let done = ml_inflate::append(&mut out, &s[0..at.end], at.start, x.size);
+    match done {
+        Ok(end) => {
+            if end != at.end {
+                let e = blame(&mut d, Wrong::Data, end, i +% 1);
+                return Err(e);
+            }
+            checked(out, x, i, &mut d)
+        }
+        Err(e) => {
+            let position: usize = match e {
+                Error::Format(p) => p,
+                Error::Limit => x.start,
+                _ => {
+                    return Err(e);
+                }
+            };
+            let f = blame(&mut d, Wrong::Data, position, i +% 1);
+            Err(f)
+        }
+    }
+}
+
+/// The data of entry `i` when their length and checksum are right.
+fn checked(out: Vec<u8>, x: Entry, i: usize, d: &mut Defect) -> Result<Vec<u8>, Error> {
+    if out.len() != x.size {
+        let e = blame(&mut d, Wrong::Data, x.start, i +% 1);
+        return Err(e);
+    }
+    if crc32(&out) != x.crc {
+        let e = blame(&mut d, Wrong::Checksum, x.start, i +% 1);
+        return Err(e);
+    }
+    Ok(out)
+}

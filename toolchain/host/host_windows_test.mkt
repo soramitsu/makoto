@@ -1,0 +1,497 @@
+// Exercises host.mkt and the runtime on Windows, where links, permission
+// bits and signals differ. host_test.mkt has the cases for POSIX systems.
+// windows/check.sh runs this program and expects every result.
+//   host_windows_test DIRECTORY     the cases, in an empty directory
+//   host_windows_test words WORD…   the arguments as they arrived
+//   host_windows_test hold DIRECTORY   lock it until the program is stopped
+//   host_windows_test embedded      the file that was built into the program
+//   host_windows_test errors        a program with its output on the errors
+//   host_windows_test exit          end with the status 7
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+struct Tally { good: u64, bad: u64 }
+
+fn number(n: i64) uses io { print_int(n); println(); }
+
+fn want(t: &mut Tally, name: &[u8], got: i64, expected: i64) uses io {
+    if got == expected { t.good += 1; return; }
+    t.bad += 1;
+    print_bytes(&name);
+    print_bytes(b": ");
+    print_int(got);
+    print_bytes(b", expected ");
+    number(expected);
+}
+
+fn holds(t: &mut Tally, name: &[u8], ok: bool) uses io { want(&mut t,&name,if ok { 1 } else { 0 },1); }
+
+fn same(t: &mut Tally, name: &[u8], got: &[u8], expected: &[u8]) uses io {
+    if equal(&got,&expected) { t.good += 1; return; }
+    t.bad += 1;
+    print_bytes(&name);
+    print_bytes(b": [");
+    print_bytes(&got);
+    print_bytes(b"], expected [");
+    print_bytes(&expected);
+    print_bytes(b"]\n");
+}
+
+fn plus(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let x = std::bytes::append(&mut out,&a);
+    let y = std::bytes::append(&mut out,&b);
+    assert x && y;
+    out
+}
+
+fn at(work: &[u8], name: &[u8]) -> Vec<u8> uses alloc { let head = plus(&work,b"/"); plus(&head,&name) }
+
+fn own() -> Vec<u8> uses alloc,env {
+    let mut path = [0u8;4096];
+    let size = host_calls::sys_program(&mut path);
+    assert size > 0;
+    plus(&path[0..size as usize],b"")
+}
+
+fn shell(script: &[u8]) -> host::Command uses alloc {
+    let mut c = host::command(b"sh");
+    host::arg(&mut c,b"-c");
+    host::arg(&mut c,&script);
+    c
+}
+
+fn ran(t: &mut Tally, name: &[u8], c: &host::Command, input: &[u8], status: i64, out: &[u8]) uses alloc,env,fs,io,time {
+    let o = host::run(&c,&input,60000,100000);
+    want(&mut t,&name,o.status,status);
+    same(&mut t,&name,&o.out,&out);
+}
+
+fn programs(t: &mut Tally, work: &[u8]) uses alloc,env,fs,io,time {
+    // The shell comes from PATH, and its own name may lack the ending .exe.
+    let mut a = shell(b"cat; printf err >&2; exit 3");
+    host::inherit(&mut a);
+    let first = host::run(&a,b"fed\n",60000,1024);
+    want(&mut t,b"exit status",first.status,3);
+    same(&mut t,b"standard output",&first.out,b"fed\n");
+    same(&mut t,b"standard error",&first.err,b"err");
+    // Every argument arrives as it was given.
+    let me = own();
+    let mut b = host::command(&me);
+    host::args(&mut b,b"words one  two");
+    host::arg(&mut b,b"");
+    host::arg(&mut b,b"a b=c");
+    host::arg(&mut b,b"\"quoted\"");
+    host::arg(&mut b,b"back\\slash\\");
+    host::arg(&mut b,b"with space\\");
+    host::arg(&mut b,b"\\\\\"\\\\");
+    host::arg(&mut b,b"*.c %PATH% ^& | <x> 'y'");
+    host::arg(&mut b,b"tab\tline\nend");
+    host::arg(&mut b,b"\xe8\xaa\xa0 \xf0\x9f\x90\xbe");
+    ran(&mut t,b"arguments",&b,b"",0,b"<one><two><><a b=c><\"quoted\"><back\\slash\\><with space\\><\\\\\"\\\\><*.c %PATH% ^& | <x> 'y'><tab\tline\nend><\xe8\xaa\xa0 \xf0\x9f\x90\xbe>");
+    host::arg(&mut b,b"bad\0byte");
+    ran(&mut t,b"argument with a zero",&b,b"",-22,b"");
+    // The environment, whose names have no case.
+    let mut c = shell(b"printf '%s|%s|%s' \"$HOST_ONE\" \"$HOST_TWO\" \"$HOST_GONE\"");
+    host::inherit(&mut c);
+    host::remove(&mut c,b"HOST_GONE");
+    host::set(&mut c,b"HOST_ONE=1");
+    host::set(&mut c,b"HOST_TWO=2");
+    host::set(&mut c,b"HOST_TWO=x=y");
+    ran(&mut t,b"environment",&c,b"",0,b"1|x=y|");
+    let mut d = shell(b"printf . > made");
+    host::inherit(&mut d);
+    host::directory(&mut d,&work);
+    ran(&mut t,b"working directory",&d,b"",0,b"");
+    let made = at(&work,b"made");
+    holds(&mut t,b"file from the working directory",host::present(&made));
+    let mut e = shell(b"cd .");
+    host::inherit(&mut e);
+    let absent = at(&work,b"absent");
+    host::directory(&mut e,&absent);
+    ran(&mut t,b"missing working directory",&e,b"",-2,b"");
+    // One that is too slow is ended, with what it had printed.
+    let mut f = shell(b"printf partial; exec sleep 30");
+    host::inherit(&mut f);
+    let slow = host::run(&f,b"",3000,1024);
+    want(&mut t,b"time limit",slow.status,host::RUNNING);
+    same(&mut t,b"output before the time limit",&slow.out,b"partial");
+    let mut g = shell(b"while :; do printf 0123456789; done");
+    host::inherit(&mut g);
+    let much = host::run(&g,b"",60000,100000);
+    want(&mut t,b"output limit",much.status,-27);
+    let h = host::command(b"C:/nonexistent/program");
+    ran(&mut t,b"missing program",&h,b"",-2,b"");
+    let i = host::command(b"nonexistent-program");
+    ran(&mut t,b"program that PATH lacks",&i,b"",-2,b"");
+    let j = host::command(&work);
+    let refused = host::run(&j,b"",60000,1024);
+    holds(&mut t,b"directory as a program",refused.status == -13 || refused.status == -2);
+}
+
+fn content(t: &mut Tally, name: &[u8], path: &[u8], expected: &[u8]) uses alloc,fs,io {
+    let got = match std::fs::read(&path,1024) { Ok(data) => data, Err(e) => { want(&mut t,&name,e,0); return; }, };
+    same(&mut t,&name,&got,&expected);
+}
+
+fn mode(t: &mut Tally, name: &[u8], path: &[u8], kind: u64, bits: u64) uses alloc,fs,io {
+    match host::look(&path,false) {
+        Ok(f) => { want(&mut t,&name,f.kind as i64,kind as i64); want(&mut t,&name,f.mode as i64,bits as i64); },
+        Err(e) => { want(&mut t,&name,e,0); },
+    }
+}
+
+// Six directories below another one, each with a name of 70 bytes.
+fn distant(work: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = at(&work,b"long");
+    let room = vec_try_reserve(&mut out,420);
+    assert room;
+    let mut i = 0usize;
+    while i < 420 decreases 420-i {
+        vec_push(&mut out,if i%70 == 0 { 47u8 } else { 120u8 });
+        i += 1;
+    }
+    out
+}
+
+fn files(t: &mut Tally, work: &[u8]) uses alloc,env,fs,io {
+    let deep = at(&work,b"a/b/c");
+    want(&mut t,b"new directories",host::create_directories(&deep),0);
+    want(&mut t,b"the same directories",host::create_directories(&deep),0);
+    want(&mut t,b"the root of a drive",host::create_directories(b"C:/"),0);
+    want(&mut t,b"a drive alone",host::create_directories(b"C:"),0);
+    let one = at(&work,b"a/one");
+    want(&mut t,b"publish",host::publish(&one,b"first"),0);
+    want(&mut t,b"new file in place of another",host::write_new(&one,b"again",0o644),-17);
+    want(&mut t,b"directory in place of a file",host::create_directories(&one),-17);
+    content(&mut t,b"published file",&one,b"first");
+    mode(&mut t,b"plain file",&one,host::REGULAR,0o644);
+    mode(&mut t,b"directory",&deep,host::DIRECTORY,0o755);
+    // The execution bit is kept beside the content.
+    let exe = at(&work,b"a/b/exe");
+    want(&mut t,b"executable source",host::write_new(&exe,b"#!/bin/sh\n",0o755),0);
+    want(&mut t,b"existing executable",host::write_new(&exe,b"other",0o644),-17);
+    mode(&mut t,b"executable source",&exe,host::REGULAR,0o755);
+    content(&mut t,b"executable source",&exe,b"#!/bin/sh\n");
+    want(&mut t,b"replaced executable",host::publish(&exe,b"new"),0);
+    mode(&mut t,b"replaced executable",&exe,host::REGULAR,0o644);
+    let link = at(&work,b"a/link");
+    want(&mut t,b"symbolic link",host_calls::sys_symlink(b"one",&link),-95);
+    let mut target = [0u8;64];
+    want(&mut t,b"target of a file",host_calls::sys_readlink(&one,&mut target),-22);
+    // One spelling for each file, whatever case and separators are used.
+    let odd = at(&work,b"A\\.\\b\\..\\ONE");
+    let first = whole(&one);
+    let second = whole(&odd);
+    same(&mut t,b"canonical path",&second,&first);
+    holds(&mut t,b"form of a canonical path",first.len() > 3 && first[1] == 58 && first[2] == 47 && host::is_absolute(&first));
+    // An open file can be replaced and removed.
+    let held = os_open(&one,one.len(),0);
+    holds(&mut t,b"open file",held > 0);
+    want(&mut t,b"replace an open file",host::publish(&one,b"second"),0);
+    let mut byte = [0u8;8];
+    want(&mut t,b"read the old file",os_read(held,&mut byte,0,8),5);
+    let still = os_open(&one,one.len(),0);
+    want(&mut t,b"remove an open file",os_unlink(&one,one.len()),0);
+    holds(&mut t,b"removed file",!host::present(&one));
+    want(&mut t,b"new file with its name",host::write_new(&one,b"third",0o644),0);
+    want(&mut t,b"close",os_close(held),0);
+    want(&mut t,b"close",os_close(still),0);
+    let moved = at(&work,b"a/moved");
+    want(&mut t,b"rename a directory",host_calls::sys_rename(&deep,&moved,true),0);
+    want(&mut t,b"rename onto a file",host_calls::sys_rename(&one,&exe,true),-17);
+    want(&mut t,b"replace a file",host_calls::sys_rename(&one,&exe,false),0);
+    content(&mut t,b"replaced file",&exe,b"third");
+    // Names that Windows would take for something else.
+    let mut i = 0usize;
+    while i < 9 decreases 9-i {
+        let name: &[u8] = if i == 0 { b"a/con" } else if i == 1 { b"a/Nul.txt" } else if i == 2 { b"a/com1" } else if i == 3 { b"a/point." }
+            else if i == 4 { b"a/space " } else if i == 5 { b"a/one:two" } else if i == 6 { b"a/what?" } else if i == 7 { b"a/\xff" } else { b"a/C:/x" };
+        let path = at(&work,&name);
+        want(&mut t,&name,host::write_new(&path,b"x",0o644),-22);
+        i += 1;
+    }
+    want(&mut t,b"path relative to a drive",host::write_new(b"C:name",b"x",0o644),-22);
+    let private = working(&work);
+    mode(&mut t,b"private directory",&private,host::DIRECTORY,0o755);
+    want(&mut t,b"remove a private directory",host::remove_tree(&private,4),0);
+    // Longer than the 260 characters of old programs, and not in ASCII.
+    let long = distant(&work);
+    want(&mut t,b"long path",host::create_directories(&long),0);
+    let name: &[u8] = b"\xe8\xaa\xa0 \xf0\x9f\x90\xbe.txt";
+    let far = at(&long,&name);
+    want(&mut t,b"file at a long path",host::publish(&far,b"far"),0);
+    content(&mut t,b"file at a long path",&far,b"far");
+    let found = match std::directory::names(&long,16) { Ok(l) => l, Err(e) => { want(&mut t,b"list",e,0); return; }, };
+    want(&mut t,b"names in a directory",found.len() as i64,1);
+    if found.len() == 1 { same(&mut t,b"name in a directory",&found[0],&name); }
+    let top = at(&work,b"long");
+    want(&mut t,b"remove a tree that is too deep",host::remove_tree(&top,2),-40);
+    want(&mut t,b"remove a tree",host::remove_tree(&top,16),0);
+    let tree = at(&work,b"a");
+    want(&mut t,b"remove a tree",host::remove_tree(&tree,8),0);
+    holds(&mut t,b"removed tree",!host::present(&tree));
+    let text = host::message(-2);
+    holds(&mut t,b"message",text.len() > 15 && text.len() < 512 && equal(&text[text.len()-13..text.len()],b" (os error 2)"));
+    let shown = host::message(-2);
+    want(&mut t,b"unknown error",host_calls::sys_message(1,&mut target),-22);
+    holds(&mut t,b"same message",equal(&text,&shown));
+}
+
+fn whole(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let found = match host::canonical(&path) { Ok(p) => p, Err(_) => { return vec_new(); }, };
+    found
+}
+
+fn working(parent: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let made = match host::work_directory(&parent,b"run-") { Ok(p) => p, Err(_) => { return vec_new(); }, };
+    made
+}
+
+fn many(t: &mut Tally, work: &[u8]) uses alloc,env,fs,io {
+    // A list that no buffer holds at once.
+    let dir = at(&work,b"many");
+    want(&mut t,b"directory",host::create_directories(&dir),0);
+    let mut i = 0usize;
+    while i < 200 decreases 200-i {
+        let mut name = plus(b"file-with-a-long-name-to-fill-the-buffer-of-one-call-",b"");
+        let room = vec_try_reserve(&mut name,3);
+        assert room;
+        vec_push(&mut name,(48+i/100) as u8);
+        vec_push(&mut name,(48+i/10%10) as u8);
+        vec_push(&mut name,(48+i%10) as u8);
+        let path = at(&dir,&name);
+        let rc = host::write_new(&path,b"",0o644);
+        if rc != 0 { want(&mut t,b"one of many",rc,0); return; }
+        i += 1;
+    }
+    let found = match std::directory::names(&dir,1000) { Ok(l) => l, Err(e) => { want(&mut t,b"list",e,0); return; }, };
+    want(&mut t,b"many names",found.len() as i64,200);
+    want(&mut t,b"remove many",host::remove_tree(&dir,2),0);
+}
+
+// Locks of a directory and of a file, by path and by handle.
+fn locks(t: &mut Tally, work: &[u8]) uses alloc,env,fs,io,time {
+    let mut i = 0usize;
+    while i < 2 decreases 2-i {
+        let name: &[u8] = if i == 0 { b"locked" } else { b"locked/file" };
+        let place = at(&work,&name);
+        if i == 0 { want(&mut t,b"directory",host::create_directories(&place),0); } else { want(&mut t,b"file",host::write_new(&place,b"content",0o644),0); }
+        i += 1;
+        let held = host_calls::sys_lock(&place,false);
+        holds(&mut t,b"lock",held > 0);
+        want(&mut t,b"second lock",host_calls::sys_lock(&place,false),-11);
+        want(&mut t,b"share a locked place",host_calls::sys_share(&place,false),-11);
+        want(&mut t,b"unlock",os_close(held),0);
+        let one = host_calls::sys_share(&place,false);
+        let two = host_calls::sys_share(&place,true);
+        holds(&mut t,b"two that share",one > 0 && two > 0);
+        want(&mut t,b"lock a shared place",host_calls::sys_lock(&place,false),-11);
+        want(&mut t,b"end of a share",os_close(one),0);
+        want(&mut t,b"lock a place that one shares",host_calls::sys_lock(&place,false),-11);
+        want(&mut t,b"end of a share",os_close(two),0);
+        let again = host_calls::sys_lock(&place,true);
+        holds(&mut t,b"lock after the shares",again > 0);
+        want(&mut t,b"unlock",os_close(again),0);
+    }
+    let dir = at(&work,b"locked");
+    let away = at(&work,b"renamed");
+    let a = host_calls::sys_folder(-1,&dir,false);
+    let b = host_calls::sys_folder(-1,&dir,false);
+    want(&mut t,b"hold",host_calls::sys_hold(a,false),0);
+    want(&mut t,b"hold again",host_calls::sys_hold(a,false),0);
+    want(&mut t,b"held elsewhere",host_calls::sys_hold(b,false),-11);
+    // The lock belongs to the directory and not to its path.
+    want(&mut t,b"rename a held directory",host_calls::sys_rename(&dir,&away,true),0);
+    want(&mut t,b"lock at the new path",host_calls::sys_lock(&away,false),-11);
+    want(&mut t,b"change to a share",host_calls::sys_hold_shared(a,true),0);
+    want(&mut t,b"share with it",host_calls::sys_hold_shared(b,false),0);
+    want(&mut t,b"close",os_close(a),0);
+    want(&mut t,b"alone at last",host_calls::sys_hold(b,true),0);
+    // Its holder can remove it.
+    let file = at(&away,b"file");
+    want(&mut t,b"unlink",os_unlink(&file,file.len()),0);
+    want(&mut t,b"remove a held directory",host_calls::sys_rmdir(&away),0);
+    want(&mut t,b"close",os_close(b),0);
+    holds(&mut t,b"removed directory",!host::present(&away));
+    want(&mut t,b"lock nothing",host_calls::sys_lock(&away,true),-2);
+    // A program that is ended loses its lock.
+    let me = own();
+    let mut c = host::command(&me);
+    host::arg(&mut c,b"hold");
+    host::arg(&mut c,&work);
+    let pid = host::start(&c,0,-1,-1);
+    holds(&mut t,b"other program",pid > 0);
+    let mut waits = 0usize;
+    let mut busy = false;
+    while waits < 600 && !busy decreases 600-waits {
+        let h = host_calls::sys_lock(&work,false);
+        if h == -11 { busy = true; } else { if h > 0 { let _shut = os_close(h); } let _nap = os_sleep_ms(100); }
+        waits += 1;
+    }
+    holds(&mut t,b"lock of another program",busy);
+    want(&mut t,b"end of another program",host_calls::sys_stop(pid),265);
+    let free = host_calls::sys_lock(&work,true);
+    holds(&mut t,b"lock of an ended program",free > 0);
+    want(&mut t,b"unlock",os_close(free),0);
+}
+
+// Names inside an open directory.
+fn folders(t: &mut Tally, work: &[u8]) uses alloc,env,fs,io {
+    let top = host_calls::sys_folder(-1,&work,false);
+    holds(&mut t,b"folder",top > 0);
+    want(&mut t,b"missing folder",host_calls::sys_folder(top,b"room",false),-2);
+    let room = host_calls::sys_folder(top,b"room",true);
+    holds(&mut t,b"new folder",room > 0);
+    let path = at(&work,b"room");
+    let moved = at(&work,b"elsewhere");
+    want(&mut t,b"rename an open folder",host_calls::sys_rename(&path,&moved,true),0);
+    want(&mut t,b"write in a renamed folder",host::publish_in(room,b"note",b"kept"),0);
+    want(&mut t,b"replace in a renamed folder",host::publish_in(room,b"note",b"new"),0);
+    let note = at(&moved,b"note");
+    content(&mut t,b"file in a renamed folder",&note,b"new");
+    let executable = at(&moved,b"script");
+    let script = host_calls::sys_open_in(room,b"script",1,0o755);
+    holds(&mut t,b"create executable in folder",script > 0);
+    if script > 0 {
+        want(&mut t,b"repeat executable mode",host_calls::sys_chmod(script,0o755),0);
+        want(&mut t,b"close executable",os_close(script),0);
+    }
+    mode(&mut t,b"executable in folder",&executable,host::REGULAR,0o755);
+    want(&mut t,b"replace executable in folder",host::publish_in(room,b"script",b"plain"),0);
+    mode(&mut t,b"plain replacement",&executable,host::REGULAR,0o644);
+    content(&mut t,b"replacement in folder",&executable,b"plain");
+    want(&mut t,b"unlink replacement",host_calls::sys_unlink_in(room,b"script"),0);
+    want(&mut t,b"missing file",unread(room,b"absent"),-2);
+    want(&mut t,b"path in place of a name",unread(room,b"a/x"),-22);
+    want(&mut t,b"path with a backslash",unread(room,b"a\\x"),-22);
+    want(&mut t,b"parent",unread(room,b".."),-22);
+    want(&mut t,b"stream of a file",unread(room,b"note:x"),-22);
+    want(&mut t,b"too long",unread(room,b"note"),3);
+    let held = host_calls::sys_open_in(room,b"lock",2,0o666);
+    holds(&mut t,b"lock file",held > 0);
+    want(&mut t,b"unlock",os_close(held),0);
+    let lock = at(&moved,b"lock");
+    let twin = at(&moved,b"twin");
+    match std::fs::hard_link(&lock,&twin) { Ok(_) => {}, Err(e) => { want(&mut t,b"hard link",e,0); }, }
+    want(&mut t,b"lock file with two names",host_calls::sys_open_in(room,b"lock",2,0o666),-22);
+    want(&mut t,b"unlink",host_calls::sys_unlink_in(room,b"twin"),0);
+    want(&mut t,b"publish below",host::publish_below(&work,b"elsewhere/note",b"again"),0);
+    content(&mut t,b"file that was published below",&note,b"again");
+    want(&mut t,b"publish below nothing",host::publish_below(&work,b"elsewhere/none/note",b"x"),-2);
+    want(&mut t,b"publish above",host::publish_below(&work,b"elsewhere/../note",b"x"),-22);
+    // The sources of the package archive are opened like this.
+    let place = whole(&note);
+    let walked = os_open(&place,place.len(),6);
+    holds(&mut t,b"open without links",walked > 0);
+    let mut words = [0u8;64];
+    let mut other = [0u8;80];
+    want(&mut t,b"facts of an open file",os_file_stat(walked,&mut words),64);
+    want(&mut t,b"facts of a name",host_calls::sys_stat_in(room,b"note",&mut other),80);
+    holds(&mut t,b"identity of a file",equal(&words[40..56],&other[24..40]));
+    want(&mut t,b"close",os_close(walked),0);
+    want(&mut t,b"new directory",host_calls::sys_mkdir_in(top,b"from",0o700),0);
+    want(&mut t,b"the same directory",host_calls::sys_mkdir_in(top,b"from",0o700),-17);
+    let from = host_calls::sys_folder(top,b"from",false);
+    want(&mut t,b"second name",host_calls::sys_link_in(room,b"note",from,b"note"),0);
+    want(&mut t,b"second name in use",host_calls::sys_link_in(room,b"note",from,b"note"),-17);
+    want(&mut t,b"move",host_calls::sys_move_in(room,b"lock",from,b"note"),0);
+    want(&mut t,b"move nothing",host_calls::sys_move_in(room,b"lock",from,b"note"),-2);
+    let full = host_calls::sys_rmdir_in(top,b"from");
+    want(&mut t,b"remove a full directory",full,-39);
+    want(&mut t,b"unlink",host_calls::sys_unlink_in(from,b"note"),0);
+    want(&mut t,b"remove an open directory",host_calls::sys_rmdir_in(top,b"from"),0);
+    want(&mut t,b"close",os_close(from),0);
+    want(&mut t,b"close",os_close(room),0);
+    want(&mut t,b"close",os_close(top),0);
+    want(&mut t,b"closed folder",host_calls::sys_open_in(room,b"note",0,0),-9);
+    want(&mut t,b"remove a tree",host::remove_tree(&moved,4),0);
+}
+
+fn unread(dir: i64, name: &[u8]) -> i64 uses alloc,fs {
+    let got = match host::read_in(dir,&name,2) { Ok(data) => data, Err(code) => { return if code == -27 { 3 } else { code }; }, };
+    1000+got.len() as i64
+}
+
+// What the tools ask about the system.
+fn surroundings(t: &mut Tally) uses alloc,env,io,rand {
+    holds(&mut t,b"system",host::windows());
+    holds(&mut t,b"absolute paths",host::is_absolute(b"C:/a") && host::is_absolute(b"c:\\a") && host::is_absolute(b"/a") && host::is_absolute(b"\\\\host\\share\\a"));
+    holds(&mut t,b"other paths",!host::is_absolute(b"") && !host::is_absolute(b"a/C:/b") && !host::is_absolute(b"C:a") && !host::is_absolute(b".\\a"));
+    let path = host::slashes(b"C:\\a\\b c");
+    same(&mut t,b"slashes",&path,b"C:/a/b c");
+    let mut value: Vec<u8> = vec_new();
+    let given = host::variable(b"host_case",&mut value);
+    holds(&mut t,b"variable of any case",given && equal(&value,b"a\\b"));
+    let mut spelled: Vec<u8> = vec_new();
+    let set = host::path_variable(b"HOST_CASE",&mut spelled);
+    holds(&mut t,b"path in a variable",set && equal(&spelled,b"a/b"));
+    let absent = host::variable(b"HOST_ABSENT",&mut value);
+    holds(&mut t,b"missing variable",!absent);
+    let mut here = [0u8;4096];
+    let size = host_calls::sys_cwd(&mut here);
+    holds(&mut t,b"current directory",size > 2 && here[1] == 58 && here[2] == 47);
+    holds(&mut t,b"processors",host_calls::sys_processors() > 0);
+    want(&mut t,b"terminal",host_calls::sys_terminal(1),0);
+    let temporary = host::temporary();
+    holds(&mut t,b"temporary directory",host::is_absolute(&temporary));
+    let mut bytes = [0u8;16];
+    want(&mut t,b"random bytes",os_random(&mut bytes,16),0);
+    holds(&mut t,b"random bytes",std::little_endian::load64(&bytes,0) != std::little_endian::load64(&bytes,8));
+}
+
+// Seven bytes at a time.
+fn embedded() uses env,io {
+    let mut piece = [0u8;7];
+    let mut at = 0u64;
+    let mut left = 1000usize;
+    while left > 0 decreases left {
+        let count = host_calls::sys_embedded(at,&mut piece);
+        if count <= 0 { number(count); return; }
+        print_bytes(&piece[0..count as usize]);
+        at += count as u64;
+        left -= 1;
+    }
+}
+
+fn main() uses alloc,env,fs,io,rand,time {
+    let work = match path_argument(1) { Some(p) => p, None => { return; }, };
+    if equal(&work,b"words") {
+        let mut i = 2usize;
+        while true {
+            let mut word = [0u8;256];
+            let n = os_arg(i,&mut word);
+            if n < 0 { return; }
+            print_bytes(b"<");
+            print_bytes(&word[0..n as usize]);
+            print_bytes(b">");
+            i += 1;
+        }
+    }
+    if equal(&work,b"hold") {
+        let place = match path_argument(2) { Some(p) => p, None => { return; }, };
+        let held = host_calls::sys_lock(&place,true);
+        if held > 0 { while true { let _nap = os_sleep_ms(1000); } }
+        return;
+    }
+    if equal(&work,b"embedded") { embedded(); return; }
+    if equal(&work,b"errors") {
+        let mut c = shell(b"printf out; printf err >&2; exit 3");
+        host::inherit(&mut c);
+        number(host::pass_into(&c,-2));
+        number(host::pass(&c));
+        return;
+    }
+    if equal(&work,b"exit") { print_bytes(b"last words"); number(host_calls::sys_exit(7)); }
+    let mut t = Tally { good: 0, bad: 0 };
+    surroundings(&mut t);
+    programs(&mut t,&work);
+    files(&mut t,&work);
+    many(&mut t,&work);
+    locks(&mut t,&work);
+    folders(&mut t,&work);
+    print_uint(t.good);
+    print_bytes(b" results as expected, ");
+    print_uint(t.bad);
+    print_bytes(b" others\n");
+}

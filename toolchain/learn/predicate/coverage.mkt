@@ -1,0 +1,149 @@
+#[test]
+fn channel_bit_and_inconsistent_samples() uses alloc {
+    let mut data = [0u8;771];
+    for i in 0usize..256 {
+        data[3*i] = i as u8;
+        data[3*i+2] = ((i/8)%2) as u8;
+    }
+    let mut tree: Vec<u64> = vec_new();
+    assert split::fit(&data[0..768],0,1,&mut tree) == Some(true);
+    let mut test = [0u64;3];
+    assert decision::any_of(&tree,&mut test) == Some(1usize);
+    assert test[0] == 4 && test[1] == 0 && test[2] == 3;
+
+    // Append the same row and position with the opposite decision.
+    data[768] = 8;
+    let mut rejected: Vec<u64> = vec_new();
+    assert split::fit(&data,0,1,&mut rejected) == Some(false) && rejected.len() == 0;
+    // A second record with an extra channel or context byte cannot
+    // silently change the declared stride or leave a trailing byte.
+    let mixed = [5u8,0,1, 1,0,0,1];
+    assert split::fit(&mixed,0,1,&mut rejected) == None;
+    assert split::fit(&mixed,0,2,&mut rejected) == None;
+    assert split::fit(&mixed,1,1,&mut rejected) == None && rejected.len() == 0;
+}
+
+fn countdown(model: &[u64], x: u8, cap: Option<usize>, n: usize) -> Option<()> uses alloc {
+    let graph = [1u64,1,0,0,x as u64,0,0];
+    let bytes = predicate::predict(&graph,&model,cap,true,0)?;
+    assert bytes.len() == n;
+    let start = x as usize;
+    for i in 0usize..n {
+        let expected = if i < start { (start-i) as u8 } else { 0u8 };
+        assert bytes[i] == expected;
+    }
+    Some(())
+}
+
+fn trained(kind: usize) -> Option<Vec<u64>> uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;26];
+    let mut lengths = [0usize;26];
+    let mut limits = [0usize;26];
+    let n = observations::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+    if kind == observations::EQUALITY {
+        return predicate::fit_graph(&inputs,&labels,&lengths[0..n],1,0,1,1,1,&limits[0..n]);
+    }
+    predicate::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits)
+}
+
+fn horizons() -> Option<()> uses alloc {
+    let mut model = trained(observations::EQUALITY)?;
+    countdown(&model,1,None,sequence::DEFAULT_LIMIT)?;
+    countdown(&model,2,Some(65537usize),65537)?;
+
+    // At position 17 the first input is already zero. Starting at 200
+    // requires waiting for the same position byte on the next cycle.
+    let mut data = [0u8;1536];
+    for i in 0usize..512 {
+        data[3*i+1] = (i%256) as u8;
+        if i == 17 || i == 273 { data[3*i+2] = 1; }
+    }
+    let mut phase: Vec<u64> = vec_new();
+    assert split::fit(&data,0,1,&mut phase) == Some(true);
+    let mut test = [0u64;3];
+    assert decision::any_of(&phase,&mut test) == Some(1usize);
+    assert test[0] == 3 && test[1] == 12 && test[2] == 33;
+    let early = predicate::replace(&model,&phase)?;
+    countdown(&early,0,Some(usize::MAX),17)?;
+    let both = [3u64,0,16,4, 3,12,33,3, 1,0,0,0, 0,0,0,0, 0,0,0,0];
+    let wrapped = predicate::replace(&model,&both)?;
+    countdown(&wrapped,200,Some(65537usize),273)?;
+
+    // The context bit stays clear even when the countdown passes one.
+    let odd = [4u64,8,0,2, 1,0,0,0, 0,0,0,0];
+    let context = predicate::replace(&model,&odd)?;
+    countdown(&context,2,Some(65537usize),65537)?;
+    countdown(&context,3,Some(usize::MAX),0)?;
+
+    // Channel one is outside this graph decoder's single output.
+    let at = trials::boundary(&model,4)?;
+    model[at+1] = 1;
+    assert !decision::valid(&model[at..model.len()],1,1);
+    assert countdown(&model,4,None,0) == None;
+    Some(())
+}
+
+// The input with an odd start skips six when decrementing by two.
+// A complement transition repeats the row but changes the position.
+fn moving_rules() -> Option<()> uses alloc {
+    let mut model = trained(observations::EQUALITY)?;
+    let head = 1+sequence::GRAPH+128;
+    model[head+13] = 253;
+    let six = [3u64,0,22,2, 1,0,0,0, 0,0,0,0];
+    let changed = predicate::replace(&model,&six)?;
+    let mut graph = [1u64,1,0,0,255,0,0];
+    let miss = predicate::predict(&graph,&changed,Some(4096usize),true,0)?;
+    assert miss.len() == 4096;
+    graph[4] = 10;
+    let hit = predicate::predict(&graph,&changed,None,true,0)?;
+    assert hit.len() == 2 && hit[0] == 10 && hit[1] == 8;
+    graph[4] = 255;
+    model[head+1] = 254;
+    model[head+13] = 510;
+    let pos = [3u64,12,21,2, 1,0,0,0, 0,0,0,0];
+    let indexed = predicate::replace(&model,&pos)?;
+    let short = predicate::predict(&graph,&indexed,None,true,0)?;
+    let nineteen = [3u64,0,35,2, 1,0,0,0, 0,0,0,0];
+    let alternating = predicate::replace(&model,&nineteen)?;
+    let long = predicate::predict(&graph,&alternating,Some(65537usize),true,0)?;
+    assert short.len() == 5 && long.len() == 65537;
+    for i in 0usize..long.len() {
+        let want = if i%2 == 0 { 255u8 } else { 0u8 };
+        assert long[i] == want;
+        if i < short.len() { assert short[i] == want; }
+    }
+    Some(())
+}
+
+#[test]
+fn position_wrap_and_fixed_context_on_a_countdown() uses alloc {
+    assert horizons() == Some(());
+    assert moving_rules() == Some(());
+}
+
+fn check_roots() -> Option<()> uses alloc {
+    let model = trained(observations::THRESHOLDS)?;
+    let m = u64::MAX;
+    let nodes = [10u64,0,m,m, 3,1,m,0, 8,1,m,m, 2,8,m,m];
+    let roots = [1usize,2,3];
+    let limits = [1usize,12,9];
+    let mut offsets = [0usize;4];
+    let bytes = predicate::predict_forest(&nodes,&roots,&model,&limits,&mut offsets)?;
+    let expected = [13u8,1, 8,1, 7,2, 6,3, 5,4, 4,5, 3,6];
+    assert offsets[0] == 0 && offsets[1] == 2 && offsets[2] == 14 && offsets[3] == 14;
+    assert bytes.len() == expected.len();
+    for i in 0usize..bytes.len() { assert bytes[i] == expected[i]; }
+    let short = predicate::predict_forest(&nodes,&roots,&model,&limits[0..2],&mut offsets);
+    match short {
+        Some(_) => { return None; },
+        None => {},
+    }
+    Some(())
+}
+
+#[test]
+fn capped_right_child_and_empty_final_root() uses alloc {
+    assert check_roots() == Some(());
+}

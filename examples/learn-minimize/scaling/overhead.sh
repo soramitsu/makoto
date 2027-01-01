@@ -55,8 +55,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/optimizer-overhead.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-seed=${MAKOTO_SEED:-$here/../../../target/selfhost/makoto-seed}
-learn=$here/../../../selfhost/learn
+seed=${MAKOTO_SEED:-$here/../../../target/toolchain/makoto-seed}
+learn=$here/../../../toolchain/learn
 builder=$here/overhead/build.sh
 if [ "$previous" -ef "$here/regions/previous.mkt" ]; then previous=ridge6; fi
 if [ "$mode" = --out ]; then

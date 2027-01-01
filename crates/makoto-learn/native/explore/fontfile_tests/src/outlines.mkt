@@ -1,0 +1,165 @@
+use ml_buffer::Buffer;
+use ml_files::read_file;
+use ml_float_format::coordinate;
+use ml_fontfile::{FontFile, advance, layout, open};
+use ml_fontfile_outline::{Outlines, outline, outlines};
+use ml_path::{Path, Verb};
+use ml_text::{Span, equal, split};
+use ml_vec::copied;
+use requests::{put_u32, save};
+
+pub fn run(directory: &[u8], words: &[Vec<u8>], data: &[u8], index: usize) -> Result<bool, Error> {
+    if words.len() < 5 {
+        return Err(Error::Shape);
+    }
+    let own = copied(&data)?;
+    if equal(&words[0], "outlines") {
+        all(&directory, &words[1], own, index)?;
+        return Ok(true);
+    }
+    if equal(&words[0], "draw") {
+        draw(&directory, &words[1], own, index, &words[4])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn all(directory: &[u8], name: &[u8], data: Vec<u8>, index: usize) -> Result<(), Error>
+    uses fs, alloc
+{
+    let f = open(data, index)?;
+    let o = outlines(&f)?;
+    let mut b = Buffer::new();
+    for g in 0..f.glyphs {
+        let p = outline(&f, &o, g)?;
+        put_path(&mut b, &p);
+    }
+    save(&directory, &name, ".outlines", b)
+}
+
+/// The number of steps, a byte for each, and the points as pairs of `f64`.
+fn put_path(b: &mut Buffer, p: &Path)
+    uses alloc
+{
+    put_u32(&mut b, p.verbs.len() as% u32);
+    for i in 0..p.verbs.len() {
+        b.byte(
+            match p.verbs[i] {
+                Verb::Move => 77,
+                Verb::Line => 76,
+                Verb::Curve => 67,
+                Verb::Close => 90,
+            },
+        );
+    }
+    for i in 0..p.points.len() {
+        put_bits(&mut b, p.points[i].x);
+        put_bits(&mut b, p.points[i].y);
+    }
+}
+
+fn put_bits(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    // Zeros of both signs are the same place.
+    let bits = f64_to_bits(x + 0.0);
+    put_u32(&mut b, (bits / 0x100000000) as u32);
+    put_u32(&mut b, (bits % 0x100000000) as u32);
+}
+
+fn draw(directory: &[u8], name: &[u8], data: Vec<u8>, index: usize, file: &[u8]) -> Result<
+    (),
+    Error,
+>
+    uses fs, alloc
+{
+    let text = read_file(&file)?;
+    let lines = split(&text, 10)?;
+    let f = open(data, index)?;
+    let o = outlines(&f)?;
+    let mut b = Buffer::new();
+    b.text("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1200 ");
+    b.uint(100 *% (lines.len() as u64) +% 20);
+    b.text("\">\n");
+    draw_lines(&mut b, &f, &o, &text, &lines)?;
+    b.text("</svg>\n");
+    save(&directory, &name, ".svg", b)
+}
+
+fn draw_lines(b: &mut Buffer, f: &FontFile, o: &Outlines, text: &[u8], lines: &[Span]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let size = 72.0 / (f.units as f64);
+    for i in 0..lines.len() {
+        let s = lines[i];
+        if s.start < s.end && s.end <= text.len() {
+            let l = layout(&f, &text[s.start..s.end], true)?;
+            draw_line(&mut b, &f, &o, &l.glyphs, &l.kerns, 80.0 + 100.0 * (i as% f64), size)?;
+        }
+    }
+    Ok(())
+}
+
+/// One line of text with its baseline at the height `y`.
+fn draw_line(
+    b: &mut Buffer,
+    f: &FontFile,
+    o: &Outlines,
+    glyphs: &[u16],
+    kerns: &[i16],
+    y: f64,
+    size: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut x: i64 = 0;
+    for k in 0..glyphs.len() {
+        let p = outline(&f, &o, glyphs[k])?;
+        if p.verbs.len() > 0 {
+            b.text("<path d=\"");
+            put_steps(&mut b, &p, 10.0 + size * (x as% f64), y, size);
+            b.text("\"/>\n");
+        }
+        x = x +% (advance(&f, glyphs[k]) as i64);
+        if k < kerns.len() {
+            x = x +% (kerns[k] as i64);
+        }
+    }
+    Ok(())
+}
+
+/// The steps of a path in the notation of SVG, whose y axis points down.
+fn put_steps(b: &mut Buffer, p: &Path, x: f64, y: f64, size: f64)
+    uses alloc
+{
+    let mut k: usize = 0;
+    for i in 0..p.verbs.len() {
+        let mut n: usize = 1;
+        match p.verbs[i] {
+            Verb::Move => b.byte(77),
+            Verb::Line => b.byte(76),
+            Verb::Curve => {
+                b.byte(67);
+                n = 3;
+            }
+            Verb::Close => {
+                b.byte(90);
+                n = 0;
+            }
+        }
+        for j in 0..n {
+            if k < p.points.len() {
+                if j > 0 {
+                    b.byte(32);
+                }
+                coordinate(&mut b, f64_to_bits(x + size * p.points[k].x), 6);
+                b.byte(32);
+                coordinate(&mut b, f64_to_bits(y - size * p.points[k].y), 6);
+            }
+            k = k +% 1;
+        }
+    }
+}

@@ -1,0 +1,393 @@
+// Checks of `ml_model_glm` and the modules beside it.
+//
+// The program prints small problems with everything that the package says about them.
+// `verify.py` finds the maximum of each likelihood by its own iteration with 60 digits, decides
+// by exact enumeration whether the data are separated, and compares every number.
+//
+// Without an argument only the first problems are printed, few enough for the interpreter.
+
+mod ml_check;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_gamma;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_model_basis;
+mod ml_model_columns;
+mod ml_model_deviance;
+mod ml_model_family;
+mod ml_model_frame;
+mod ml_model_glm;
+mod ml_model_irls;
+mod ml_model_likelihood;
+mod ml_model_limit;
+mod ml_model_predictor;
+mod ml_model_refine;
+mod ml_model_row;
+mod ml_model_separation;
+mod ml_model_solve;
+mod ml_model_statistics;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_vec;
+mod ml_vector;
+mod model_glm_data;
+mod model_glm_show;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, copied, zeros};
+use ml_model_deviance::Dispersion;
+use ml_model_family::{Family, Link};
+use ml_model_glm::{Glm, Options, defaults, fit, fit_weighted};
+use ml_random::seeded;
+use ml_vec::filled;
+use model_glm_data::{
+    design,
+    dummy,
+    flatten,
+    mix,
+    put,
+    quarters,
+    response,
+    second_plane,
+    set,
+    split,
+};
+use model_glm_show::show;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 8];
+    let given = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // -2 stands for a missing argument.
+    let done = all(&mut r, given != -2);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    usual(1)?;
+    separated()?;
+    if full {
+        for seed in 2..6u64 {
+            usual(seed)?;
+        }
+        others()?;
+        nearly()?;
+        sums()?;
+        refusals(&mut r)?;
+        large(&mut r)?;
+    }
+    Ok(())
+}
+
+fn with_link(family: Family, link: Link) -> Options {
+    let mut o = defaults(family);
+    o.link = link;
+    o
+}
+
+/// The four families with their usual links, and more.
+fn usual(seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed);
+    let none: Vec<f64> = vec_new();
+    let x = design(24, 3, &mut g)?;
+    let y = response(Family::Binomial, &x, 1, &mut g)?;
+    show("logit", seed, &x, &y, &none, &none, defaults(Family::Binomial))?;
+    let z = response(Family::Poisson, &x, 1, &mut g)?;
+    show("poisson", seed, &x, &z, &none, &none, defaults(Family::Poisson))?;
+    let v = response(Family::Gamma, &x, 1, &mut g)?;
+    show("gamma_log", seed, &x, &v, &none, &none, with_link(Family::Gamma, Link::Log))
+}
+
+/// Every pair of a family and a link, weights, offsets, dependent columns.
+fn others() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(20);
+    let none: Vec<f64> = vec_new();
+    let x = design(30, 3, &mut g)?;
+    let mut offset = filled(30, 0.0)?;
+    quarters(&mut offset, -0.5, &mut g);
+    let mut w = filled(30, 0.0)?;
+    quarters(&mut w, 0.0, &mut g);
+    let shares = response(Family::Binomial, &x, 12, &mut g)?;
+    let twelve = filled(30, 12.0)?;
+    let b = Family::Binomial;
+    show("trials_logit", 0, &x, &shares, &twelve, &offset, defaults(b))?;
+    show("trials_probit", 0, &x, &shares, &twelve, &none, with_link(b, Link::Probit))?;
+    show("trials_cloglog", 0, &x, &shares, &twelve, &none, with_link(b, Link::Cloglog))?;
+    show("trials_log", 0, &x, &shares, &twelve, &none, with_link(b, Link::Log))?;
+    show("trials_identity", 0, &x, &shares, &twelve, &none, with_link(b, Link::Identity))?;
+    let mut quasi = defaults(b);
+    quasi.dispersion = Dispersion::Pearson;
+    show("trials_quasi", 0, &x, &shares, &twelve, &none, quasi)?;
+    let counts = response(Family::Poisson, &x, 1, &mut g)?;
+    let c = Family::Poisson;
+    show("counts_offset", 0, &x, &counts, &w, &offset, defaults(c))?;
+    show("counts_sqrt", 0, &x, &counts, &none, &none, with_link(c, Link::Sqrt))?;
+    show("counts_identity", 0, &x, &counts, &none, &none, with_link(c, Link::Identity))?;
+    let sizes = response(Family::Gamma, &x, 1, &mut g)?;
+    let s = Family::Gamma;
+    show("gamma_inverse", 0, &x, &sizes, &w, &none, defaults(s))?;
+    show("gamma_identity", 0, &x, &sizes, &none, &none, with_link(s, Link::Identity))?;
+    show("gamma_offset", 0, &x, &sizes, &w, &offset, with_link(s, Link::Log))?;
+    let n = Family::Gaussian;
+    let plain = response(n, &x, 1, &mut g)?;
+    show("normal", 0, &x, &plain, &w, &offset, defaults(n))?;
+    let mut told = defaults(n);
+    told.dispersion = Dispersion::Known(2.5);
+    show("normal_known", 0, &x, &plain, &w, &none, told)?;
+    quasi = defaults(c);
+    quasi.dispersion = Dispersion::Known(1.5);
+    show("counts_known", 0, &x, &counts, &none, &none, quasi)?;
+    show("normal_log", 0, &x, &sizes, &none, &none, with_link(n, Link::Log))?;
+    // Columns that repeat, and a design without a constant.
+    let mut wide = design(30, 5, &mut g)?;
+    mix(&mut wide, 2, 1.0, 1);
+    mix(&mut wide, 4, 3.0, 0);
+    show("repeated", 0, &wide, &counts, &none, &none, defaults(c))?;
+    let mut bare = copied(&x)?;
+    mix(&mut bare, 0, 1.0, 1);
+    show("no_constant", 0, &bare, &counts, &none, &none, defaults(c))?;
+    show("no_constant", 1, &bare, &counts, &none, &offset, defaults(c))
+}
+
+// Separation
+
+fn separated() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(30);
+    let none: Vec<f64> = vec_new();
+    let b = defaults(Family::Binomial);
+    let x = design(16, 3, &mut g)?;
+    let y = split(&x, true, 0)?;
+    show("complete", 0, &x, &y, &none, &none, b)?;
+    show("complete", 1, &x, &y, &none, &none, with_link(Family::Binomial, Link::Probit))?;
+    show("complete", 2, &x, &y, &none, &none, with_link(Family::Binomial, Link::Cloglog))?;
+    // Eight observations on the plane, of both kinds.
+    let mut flat = design(20, 3, &mut g)?;
+    flatten(&mut flat, 8);
+    let z = split(&flat, false, 0)?;
+    show("quasi", 0, &flat, &z, &none, &none, b)?;
+    show("quasi", 1, &flat, &z, &none, &none, with_link(Family::Binomial, Link::Probit))?;
+    // One class only, and counts that are all 0.
+    let ones = filled(16, 1.0)?;
+    let zeros = filled(16, 0.0)?;
+    show("one_class", 0, &x, &ones, &none, &none, b)?;
+    show("one_class", 1, &x, &zeros, &none, &none, b)?;
+    show("no_counts", 0, &x, &zeros, &none, &none, defaults(Family::Poisson))?;
+    // Counts that are 0 wherever a dummy variable is 1.
+    let mut group = design(20, 3, &mut g)?;
+    dummy(&mut group, 5);
+    let mut counts = response(Family::Poisson, &group, 1, &mut g)?;
+    ml_vec::fill(&mut counts[0..min(5, counts.len())], 0.0);
+    show("empty_group", 0, &group, &counts, &none, &none, defaults(Family::Poisson))
+}
+
+fn min(a: usize, b: usize) -> usize
+    ensures result <= a && result <= b
+{
+    if a < b { a } else { b }
+}
+
+/// Data that a small move of one observation would separate, and separated data where the move
+/// goes the other way.
+fn nearly() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(40);
+    let none: Vec<f64> = vec_new();
+    let b = defaults(Family::Binomial);
+    let mut gap = 0.5;
+    for i in 0..8u64 {
+        let mut x = design(16, 2, &mut g)?;
+        let mut y = split(&x, true, 0)?;
+        // Two observations on the wrong sides of each other by `2 gap`.
+        put(&mut x, 0, 1, gap);
+        put(&mut x, 1, 1, -gap);
+        ml_vec::fill(&mut y[0..min(1, y.len())], 0.0);
+        set(&mut y, 1, 1.0);
+        show("overlap", i, &x, &y, &none, &none, b)?;
+        set(&mut y, 0, 1.0);
+        set(&mut y, 1, 0.0);
+        show("gap", i, &x, &y, &none, &none, b)?;
+        gap = 0.0625 * gap;
+    }
+    // Two separations, one inside the plane of the other.
+    let mut x = design(24, 3, &mut g)?;
+    flatten(&mut x, 10);
+    let mut y = split(&x, false, 0)?;
+    second_plane(&mut x, &mut y);
+    show("twice", 0, &x, &y, &none, &none, b)
+}
+
+// Dependent columns that rounding hides
+
+/// The six orders of the columns 1 to 3 behind a column of ones.
+const ORDERS: [usize; 24] = [
+    0,
+    1,
+    2,
+    3,
+    0,
+    1,
+    3,
+    2,
+    0,
+    2,
+    1,
+    3,
+    0,
+    2,
+    3,
+    1,
+    0,
+    3,
+    1,
+    2,
+    0,
+    3,
+    2,
+    1,
+];
+
+/// A small column, a large one and their sum in all orders. When the small one comes last, what is
+/// left of it is the rounding error of the large ones.
+fn sums() -> Result<(), Error>
+    uses io, alloc
+{
+    let orders = ORDERS;
+    let mut g = seeded(79);
+    let none: Vec<f64> = vec_new();
+    let mut z = design(24, 4, &mut g)?;
+    let counts = response(Family::Poisson, &z, 1, &mut g)?;
+    let kinds = response(Family::Binomial, &z, 1, &mut g)?;
+    mix(&mut z, 2, 4096.0, 2);
+    let small = ml_matrix::column(&z, 1)?;
+    let mut both = ml_matrix::column(&z, 2)?;
+    if both.len() == small.len() {
+        ml_vector::add_scaled(1.0, &small, &mut both);
+    }
+    ml_matrix_parts::put_column(&mut z, 3, &both)?;
+    for k in 0..6usize {
+        let x = ml_matrix_parts::take_columns(&z, &orders[4 * k..4 * k + 4])?;
+        show("sum_poisson", k as u64, &x, &counts, &none, &none, defaults(Family::Poisson))?;
+        show("sum_logit", k as u64, &x, &kinds, &none, &none, defaults(Family::Binomial))?;
+    }
+    Ok(())
+}
+
+// Errors
+
+fn refused(f: Result<Glm, Error>, want: Error) -> bool {
+    match f {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(50);
+    let x = design(6, 2, &mut g)?;
+    let none: Vec<f64> = vec_new();
+    let half = [0.5, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let two = [2.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let less = [-1.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let b = defaults(Family::Binomial);
+    let p = defaults(Family::Poisson);
+    let s = defaults(Family::Gamma);
+    r.expect("a share above 1", refused(fit(&x, &two, &b), Error::Domain));
+    r.expect("a negative count", refused(fit(&x, &less, &p), Error::Domain));
+    r.expect("a gamma response of 0", refused(fit(&x, &half, &s), Error::Domain));
+    let odd = with_link(Family::Poisson, Link::Logit);
+    r.expect("a link of another family", refused(fit(&x, &half, &odd), Error::Domain));
+    let mut never = b;
+    never.tolerance = 0.0;
+    r.expect("a tolerance of 0", refused(fit(&x, &half, &never), Error::Domain));
+    r.expect(
+        "a negative weight",
+        refused(fit_weighted(&x, &half, &less, &none, &b), Error::Domain),
+    );
+    let short = [1.0, 0.0];
+    r.expect("a short response", refused(fit(&x, &short, &b), Error::Shape));
+    r.expect("a short offset", refused(fit_weighted(&x, &half, &none, &short, &b), Error::Shape));
+    // A single iteration is not enough, and the record says so.
+    let mut few = b;
+    few.limit = 1;
+    let y = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    let once = fit(&x, &y, &few)?;
+    r.expect("one iteration does not converge", !once.converged && once.iterations == 1);
+    Ok(())
+}
+
+// Large problems
+
+/// The largest `|x_j^T (y - m)|` over `|x_j| |y - m|`, which is 0 at the maximum for a usual
+/// link.
+fn score(x: &Matrix, r: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let s = ml_matrix_product::multiply_transposed(&x, &r)?;
+    let norms = ml_matrix_columns::column_norms(&x)?;
+    let size = ml_vector::norm(&r);
+    let mut most = 0.0;
+    for j in 0..s.len() {
+        if j < norms.len() {
+            let v = f64_abs(s[j]) / (norms[j] * size);
+            most = if v > most || v != v { v } else { most };
+        }
+    }
+    Ok(most)
+}
+
+fn fitted(x: &Matrix, y: &[f64], o: Options) -> Result<Glm, Error>
+    uses alloc
+{
+    fit(&x, &y, &o)
+}
+
+fn large(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(60);
+    let x = design(5000, 8, &mut g)?;
+    let y = response(Family::Binomial, &x, 1, &mut g)?;
+    let f = fitted(&x, &y, defaults(Family::Binomial))?;
+    let v = score(&x, &f.residuals)?;
+    r.expect("a large logistic fit", f.converged && v < 1.0e-13);
+    let z = response(Family::Poisson, &x, 1, &mut g)?;
+    let h = fitted(&x, &z, defaults(Family::Poisson))?;
+    let v = score(&x, &h.residuals)?;
+    r.expect("a large Poisson fit", h.converged && v < 1.0e-13);
+    Ok(())
+}

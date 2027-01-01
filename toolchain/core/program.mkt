@@ -1,0 +1,347 @@
+// Store typed values in declaration order. Field names and fixed arities
+// come from the schema. Lists, strings, options and unions start with a
+// length, presence bit or variant ordinal. No JSON tokens survive decoding.
+use wire::Layout;
+use wire::Type;
+use wire::Rule;
+use wire::child;
+use std::json_object::index;
+use std::byte_index::compare;
+
+// A Core image can contain over a million short fragments. Copy only
+// the new bytes. A postcondition over old(out) on every append would
+// snapshot the entire prefix for each fragment in a checked build.
+fn put(out: &mut Vec<u8>, part: &[u8]) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut out,part.len()) { return None; }
+    vec_extend_from_slice(&mut out,&part);
+    Some(())
+}
+
+pub struct Program { root: usize, cells: Vec<u64>, strings: Vec<u8> }
+
+fn push(p: &mut Program, value: u64) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut p.cells,1) { return None; }
+    vec_push(&mut p.cells,value);
+    Some(())
+}
+
+fn variant(s: &Layout, r: Rule, label: &[u8], payload: bool) -> Option<usize> {
+    for i in r.first..r.end {
+        let k = s.slots[i];
+        if (k.id != 0) == payload && compare(&s.text[k.start..k.end],&label) == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn read(s: &Layout, ty: Type, d: &[u8], at: usize, p: &mut Program, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || at >= d.len() { return None; }
+    let r = s.rules[ty.id];
+    let inner = Type { id: ty.id, wrappers: ty.wrappers >> 2 };
+    if (ty.wrappers & 3) == wire::OPTIONAL {
+        if std::json::is_value(&d,at,b"null") { return push(&mut p,0); }
+        push(&mut p,1)?;
+        return read(&s,inner,&d,at,&mut p,fuel-1);
+    }
+    if (ty.wrappers & 3) == wire::LIST {
+        let rows = std::json_value::array_offsets(&d,at)?;
+        push(&mut p,rows.len() as u64)?;
+        for i in 0usize..rows.len() { read(&s,inner,&d,rows[i],&mut p,fuel-1)?; }
+    } else if r.form == wire::NUMBER {
+        let n = std::json_value::unsigned(&d,at)?;
+        if n > r.max { return None; }
+        push(&mut p,n)?;
+    } else if r.form == wire::BOOLEAN {
+        let b = std::json_value::boolean(&d,at)?;
+        push(&mut p,if b { 1u64 } else { 0u64 })?;
+    } else if r.form == wire::STRING {
+        let value = std::json_value::string(&d,at)?;
+        push(&mut p,value.len() as u64)?;
+        put(&mut p.strings,&value)?;
+    } else if r.form == wire::TUPLE {
+        let parts = std::json_value::array_offsets(&d,at)?;
+        if parts.len() > r.end-r.first { return None; }
+        for i in r.first..r.end {
+            let slot = s.slots[i];
+            if i-r.first < parts.len() {
+                read(&s,child(slot),&d,parts[i-r.first],&mut p,fuel-1)?;
+            } else if slot.omit { push(&mut p,0)?; }
+            else { return None; }
+        }
+    } else if r.form == wire::CHOICE && d[at] == 34 {
+        let label = std::json_value::string(&d,at)?;
+        let id = variant(&s,r,&label,false)?;
+        push(&mut p,(id-r.first) as u64)?;
+    } else if r.form == wire::CHOICE {
+        let table = index(&d,at)?;
+        if table.keys.len() != 1 { return None; }
+        let id = variant(&s,r,&table.names,true)?;
+        push(&mut p,(id-r.first) as u64)?;
+        read(&s,child(s.slots[id]),&d,table.keys[0].value,&mut p,fuel-1)?;
+    } else if r.form == wire::RECORD {
+        let table = index(&d,at)?;
+        let mut i = 0usize;
+        for j in r.first..r.end {
+            let slot = s.slots[j];
+            let mut present = false;
+            if i < table.keys.len() {
+                let a = table.keys[i].start;
+                let b = table.keys[i].end;
+                present = compare(&table.names[a..b],&s.text[slot.start..slot.end]) == 0;
+            }
+            if !present {
+                if !slot.omit { return None; }
+                push(&mut p,0)?;
+                continue;
+            }
+            let pos = table.keys[i].value;
+            i += 1;
+            let member = child(slot);
+            // EnumDef.payloads is absent when every arm is fieldless.
+            if slot.omit && member.wrappers == wire::LIST + (wire::LIST << 2) {
+                let arms = std::json_value::array_offsets(&d,pos)?;
+                let mut empty = true;
+                for k in 0usize..arms.len() {
+                    if !std::json::is_value(&d,arms[k],b"[]") { empty = false; break; }
+                }
+                if empty { push(&mut p,0)?; continue; }
+            }
+            read(&s,member,&d,pos,&mut p,fuel-1)?;
+        }
+        if i != table.keys.len() { return None; }
+    } else { return None; }
+    Some(())
+}
+
+pub fn decode(s: &Layout, root: Type, input: &[u8]) -> Option<Program> uses alloc {
+    let d = std::json_text::compact(&input)?;
+    let mut p = Program { root: root.id, cells: vec_new(), strings: vec_new() };
+    read(&s,root,&d,0,&mut p,256)?;
+    Some(p)
+}
+
+struct Cursor { cell: usize, byte: usize }
+
+fn take(p: &Program, c: &mut Cursor) -> Option<u64> {
+    if c.cell >= p.cells.len() { return None; }
+    let v = p.cells[c.cell];
+    c.cell += 1;
+    Some(v)
+}
+
+// Field and variant names are fixed ASCII identifiers in the schema.
+fn key(s: &Layout, id: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let k = s.slots[id];
+    put(&mut out,b"\"")?;
+    put(&mut out,&s.text[k.start..k.end])?;
+    put(&mut out,b"\"")
+}
+
+fn write(s: &Layout, ty: Type, p: &Program, c: &mut Cursor, out: &mut Vec<u8>, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let r = s.rules[ty.id];
+    let inner = Type { id: ty.id, wrappers: ty.wrappers >> 2 };
+    if (ty.wrappers & 3) == wire::OPTIONAL {
+        if take(&p,&mut c)? == 0 { put(&mut out,b"null")?; }
+        else { write(&s,inner,&p,&mut c,&mut out,fuel-1)?; }
+    } else if (ty.wrappers & 3) == wire::LIST {
+        let count = take(&p,&mut c)? as usize;
+        put(&mut out,b"[")?;
+        for i in 0usize..count {
+            if i > 0 { put(&mut out,b",")?; }
+            write(&s,inner,&p,&mut c,&mut out,fuel-1)?;
+        }
+        put(&mut out,b"]")?;
+    } else if r.form == wire::NUMBER {
+        let v = take(&p,&mut c)?;
+        let digits = std::decimal::digits(v)?;
+        put(&mut out,&digits)?;
+    } else if r.form == wire::BOOLEAN {
+        if take(&p,&mut c)? == 0 { put(&mut out,b"false")?; }
+        else { put(&mut out,b"true")?; }
+    } else if r.form == wire::STRING {
+        let n = take(&p,&mut c)? as usize;
+        if n > p.strings.len()-c.byte { return None; }
+        let encoded = std::json_string::encode(&p.strings[c.byte..c.byte+n])?;
+        put(&mut out,&encoded)?;
+        c.byte += n;
+    } else if r.form == wire::CHOICE {
+        let v = take(&p,&mut c)? as usize;
+        if v >= r.end-r.first { return None; }
+        let id = r.first+v;
+        let payload = child(s.slots[id]);
+        if payload.id == 0 { key(&s,id,&mut out)?; }
+        else {
+            put(&mut out,b"{")?;
+            key(&s,id,&mut out)?;
+            put(&mut out,b":")?;
+            write(&s,payload,&p,&mut c,&mut out,fuel-1)?;
+            put(&mut out,b"}")?;
+        }
+    } else {
+        let record = r.form == wire::RECORD;
+        if record { put(&mut out,b"{")?; } else { put(&mut out,b"[")?; }
+        let mut comma = false;
+        for i in r.first..r.end {
+            // Each default occupies a single zero cell, without children.
+            if s.slots[i].omit && c.cell < p.cells.len() && p.cells[c.cell] == 0 {
+                c.cell += 1;
+                continue;
+            }
+            if comma { put(&mut out,b",")?; }
+            comma = true;
+            if record { key(&s,i,&mut out)?; put(&mut out,b":")?; }
+            write(&s,child(s.slots[i]),&p,&mut c,&mut out,fuel-1)?;
+        }
+        if record { put(&mut out,b"}")?; } else { put(&mut out,b"]")?; }
+    }
+    Some(())
+}
+
+pub fn canonical(s: &Layout, root: Type, p: &Program) -> Option<Vec<u8>> uses alloc {
+    if root.id != p.root { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut c = Cursor { cell: 0, byte: 0 };
+    write(&s,root,&p,&mut c,&mut out,256)?;
+    if c.cell != p.cells.len() || c.byte != p.strings.len() { return None; }
+    Some(out)
+}
+
+pub fn same(a: &Program, b: &Program) -> bool {
+    if a.root != b.root || a.cells.len() != b.cells.len() || compare(&a.strings,&b.strings) != 0 { return false; }
+    for i in 0usize..a.cells.len() { if a.cells[i] != b.cells[i] { return false; } }
+    true
+}
+
+// Only the outer construct determines this classification. Operands of
+// older constructs can themselves contain features from the new profile.
+pub fn added(s: &Layout, name: &[u8], p: &Program) -> Option<bool> {
+    let ty = wire::named(&s,&name)?;
+    if ty.id != p.root || p.cells.len() == 0 { return None; }
+    let k = p.cells[0];
+    if std::bytes::equal(&name,b"Effect") {
+        return Some(!wire::tag(&s,ty,k,b"Io"));
+    }
+    if std::bytes::equal(&name,b"Intrinsic") {
+        if wire::tag(&s,ty,k,b"Host") {
+            let host = wire::named(&s,b"HostOp")?;
+            let first = 31u64;
+            if p.cells.len() != 2 || !wire::tag(&s,host,first,b"EnvGet") { return None; }
+            return Some(p.cells[1] >= first);
+        }
+        return Some(wire::tag(&s,ty,k,b"PrintBytes") || wire::tag(&s,ty,k,b"EprintBytes")
+            || wire::tag(&s,ty,k,b"PrintBigInt") || wire::tag(&s,ty,k,b"PrintBigUint")
+            || wire::tag(&s,ty,k,b"Heap") || wire::tag(&s,ty,k,b"Sync"));
+    }
+    if std::bytes::equal(&name,b"StmtKind") {
+        return Some(wire::tag(&s,ty,k,b"Break") || wire::tag(&s,ty,k,b"Continue")
+            || wire::tag(&s,ty,k,b"VariantCheck") || wire::tag(&s,ty,k,b"RangeCheck")
+            || wire::tag(&s,ty,k,b"Drop") || wire::tag(&s,ty,k,b"Spawn")
+            || wire::tag(&s,ty,k,b"WithLock"));
+    }
+    if std::bytes::equal(&name,b"Rvalue") {
+        // RvVariant starts with the number of field operands.
+        if wire::tag(&s,ty,k,b"Variant") { return Some(p.cells.len() > 1 && p.cells[1] != 0); }
+        return Some(wire::tag(&s,ty,k,b"Tag") || wire::tag(&s,ty,k,b"Unbox")
+            || wire::tag(&s,ty,k,b"Unpack"));
+    }
+    if std::bytes::equal(&name,b"Proj") {
+        return Some(wire::tag(&s,ty,k,b"Deref") || wire::tag(&s,ty,k,b"Variant")
+            || wire::tag(&s,ty,k,b"Range"));
+    }
+    if std::bytes::equal(&name,b"SpecKind") {
+        // SpecVariant has two indices before the payload count.
+        if wire::tag(&s,ty,k,b"Variant") { return Some(p.cells.len() > 3 && p.cells[3] != 0); }
+        return Some(wire::tag(&s,ty,k,b"BigBits") || wire::tag(&s,ty,k,b"MapEmpty")
+            || wire::tag(&s,ty,k,b"MapInsert") || wire::tag(&s,ty,k,b"MapRemove")
+            || wire::tag(&s,ty,k,b"MapGet") || wire::tag(&s,ty,k,b"MapDom")
+            || wire::tag(&s,ty,k,b"SetEmpty") || wire::tag(&s,ty,k,b"SetInsert")
+            || wire::tag(&s,ty,k,b"SetRemove") || wire::tag(&s,ty,k,b"SetContains")
+            || wire::tag(&s,ty,k,b"SetLen") || wire::tag(&s,ty,k,b"Tag")
+            || wire::tag(&s,ty,k,b"Capacity"));
+    }
+    None
+}
+
+// ConstVal::Int stores one IntTy ordinal followed by decimal text. Keep
+// the sign separate so that the full U128 range survives conversion.
+#[derive(Copy)]
+pub struct Integer { pub ty: u64, pub negative: bool, pub magnitude: u128 }
+
+pub fn as_integer(s: &Layout, p: &Program) -> Option<Integer> {
+    let ty = wire::named(&s,b"ConstVal")?;
+    if p.root != ty.id || p.cells.len() != 3 || !wire::tag(&s,ty,p.cells[0],b"Int")
+        || !std::decimal::is_canonical_integer(&p.strings) { return None; }
+    let negative = p.strings[0] == 45;
+    let first = if negative { 1usize } else { 0usize };
+    let n = std::decimal::parse_u128(&p.strings[first..p.strings.len()])?;
+    Some(Integer { ty: p.cells[1], negative: negative, magnitude: n })
+}
+
+pub fn as_signed(s: &Layout, p: &Program) -> Option<i128> {
+    let _int = as_integer(&s,&p)?;
+    std::decimal::canonical_i128(&p.strings)
+}
+
+// Construct a typed constant without going through a JSON value.
+pub fn integer(s: &Layout, v: Integer) -> Option<Program> uses alloc {
+    let t = wire::named(&s,b"IntTy")?;
+    let r = s.rules[t.id];
+    if v.ty >= (r.end-r.first) as u64 || (v.negative && v.magnitude == 0) { return None; }
+    let label = s.slots[r.first+v.ty as usize];
+    let signed = s.text[label.start] == 73;
+    if v.negative && !signed { return None; }
+    let mut bits = 64u32;
+    if !wire::tag(&s,t,v.ty,b"Usize") {
+        let n = std::decimal::parse_u64(&s.text[label.start+1..label.end])?;
+        if n == 0 || n > 128 { return None; }
+        bits = n as u32;
+    }
+    let mask = u128::MAX >> (128u32-bits);
+    let high = if signed { mask >> 1 } else { mask };
+    if v.magnitude > high && !(v.negative && v.magnitude == high+1) { return None; }
+    let root = wire::named(&s,b"ConstVal")?;
+    let id = variant(&s,s.rules[root.id],b"Int",true)?;
+    let mut text = std::byte_writer::writer();
+    if v.negative { std::byte_writer::put(&mut text,b"-"); }
+    std::byte_writer::number128(&mut text,v.magnitude);
+    let digits = std::byte_writer::finish(text)?;
+    let mut p = Program { root: root.id, cells: vec_new(), strings: digits };
+    push(&mut p,(id-s.rules[root.id].first) as u64)?;
+    push(&mut p,v.ty)?;
+    let size = p.strings.len();
+    push(&mut p,size as u64)?;
+    Some(p)
+}
+
+pub fn signed(s: &Layout, ty: u64, n: i128) -> Option<Program> uses alloc {
+    let mag = if n < 0 { (-(n+1)) as u128 + 1 } else { n as u128 };
+    integer(&s,Integer { ty: ty, negative: n < 0, magnitude: mag })
+}
+
+// In the normalized EnumDef a missing payload table and one with
+// exclusively fieldless arms have the same empty representation.
+pub fn has_payloads(s: &Layout, p: &Program) -> Option<bool> uses alloc {
+    let ty = wire::named(&s,b"EnumDef")?;
+    let d = canonical(&s,ty,&p)?;
+    Some(std::json::field(&d,0,b"payloads") < d.len())
+}
+
+pub fn payload(s: &Layout, p: &Program, arm: usize) -> Option<Vec<u8>> uses alloc {
+    let ty = wire::named(&s,b"EnumDef")?;
+    let d = canonical(&s,ty,&p)?;
+    let fields = std::json::field(&d,0,b"payloads");
+    let k = std::json::item(&d,fields,arm);
+    if k == d.len() { return std::bytes::copy(b"[]"); }
+    std::json_value::encoded(&d,k)
+}
+
+
+

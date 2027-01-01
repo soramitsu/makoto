@@ -11,13 +11,11 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
-import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
 import collected
 import order_gate
-from core_binding import checker_path, read_regular
 
 matched = collected.matched
 require = matched.require
@@ -41,6 +39,14 @@ BUILD = matched.Build(
 )
 
 
+def read_regular(path, reason):
+    """Read a regular file of at most 64 KiB. Refuse a link or a longer file."""
+    try:
+        return matched.mixes.native("path_controls", "file", path, "65536")
+    except ValueError as exc:
+        raise ValueError(reason) from exc
+
+
 def specialize(original):
     require(sha256(original).hexdigest() == collected.BUILD.source, "unexpected Makoto release")
     entry = b'__attribute__((visibility("default"))) mk_s3 makoto_'
@@ -57,7 +63,7 @@ def specialize(original):
 
 def kernel(evidence):
     path = evidence / "niuepay-machine/collected/kernel.c"
-    return specialize(read_regular(path, 65536, "invalid emitted C"))
+    return specialize(read_regular(path, "invalid emitted C"))
 
 
 def sanitize(evidence):
@@ -76,9 +82,8 @@ def sanitize(evidence):
 def rust_control(before, after, kind):
     """Compare retained links without executing either image."""
     driver = HERE.parents[3] / "formal/native/reconciliation/vector_control.sh"
-    tools = dict(os.environ, IMAGE=str(checker_path("image")),
-                 IMAGE_FIELDS=str(checker_path("reconciliation/image_fields")),
-                 VECTOR_CHECKS=str(checker_path("reconciliation/vector_checks")))
+    tools = dict(os.environ, **{key: matched.mixes.native("--path", name).decode().strip() for key, name in (
+        ("IMAGE", "image"), ("IMAGE_FIELDS", "image_fields"), ("VECTOR_CHECKS", "vector_checks"))})
     result = subprocess.run(["sh", driver, "--kind", kind, "--before", before, "--after", after],
                             capture_output=True, env=tools)
     require(result.returncode == 0, result.stderr.decode().strip() or "invalid Rust control")
@@ -96,9 +101,9 @@ def compare(evidence, study, *, prior_windows=None):
         for kind in ("slices", "chain"):
             before = evidence / "niuepay-collected" / kind / "measure"
             after = root / kind / "measure"
-            require(read_regular(root/kind/"kernel.c", 65536, "invalid grouped C") == source,
+            require(read_regular(root/kind/"kernel.c", "invalid grouped C") == source,
                     "different grouped source")
-            require(matched.mixes.arm.frame_bytes(after) == 1088, "unexpected nested frames")
+            require(int(matched.mixes.batch("frame", after)) == 1088, "unexpected nested frames")
             audit = rust_control(before, after, kind)
             require(audit["after"]["image_sha256"] == build["images"][kind]
                     and audit["after"]["rust_sha256"] == BUILD.rust[kind],
@@ -123,40 +128,18 @@ def consistent(study):
     return True
 
 
-def repeat_fresh(source, dest, images):
-    """Re-time only the two drivers just built and checked in this invocation."""
-    dest.mkdir(mode=0o700)
-    for kind in BUILD.text:
-        folder = dest/kind
-        folder.mkdir()
-        files = [*matched.inputs(kind, BUILD), "measure"]
-        if kind in ("edge", "threshold"):
-            files.append("checks.log" if kind == "edge" else "snapshots.csv")
-        for name in files:
-            path = source/kind/name
-            require(path.is_file() and not path.is_symlink(), "unexpected repeat input")
-            shutil.copy2(path, folder/name)
-        current = matched.image(folder, BUILD)
-        if kind in BUILD.rust:
-            require(current == images[kind], "changed timed driver")
-            subprocess.run(["codesign", "--verify", "--strict", folder/"measure"], check=True)
-    matched.boundaries(dest, BUILD)
-    matched.collect(dest, BUILD, samples=order_gate.STANDARD)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--emit", metavar="NEW_C", type=Path)
-    action.add_argument("--measure", metavar="NEW_STUDY", type=Path)
     action.add_argument("--replay", metavar="STUDY", type=Path)
     action.add_argument("--sanitize", action="store_true")
     parser.add_argument("--repeat", action="store_true",
                         help="include a second complete study on the same two binaries")
     args = parser.parse_args()
-    if args.repeat and not (args.measure or args.replay):
-        parser.error("--repeat requires --measure or --replay")
+    if args.repeat and not args.replay:
+        parser.error("--repeat requires --replay")
     if args.emit:
         source = kernel(args.evidence)
         with args.emit.open("xb") as out:
@@ -165,26 +148,12 @@ def main():
     if args.sanitize:
         print(json.dumps(sanitize(args.evidence), indent=2))
         return
-    study = args.measure or args.replay
-    roots = [study, study.with_name(study.name+"-rebuild")]
-    copies = [study.with_name(study.name+suffix) for suffix in ("-repeat", "-repeat-rebuild")]
-    if args.measure:
-        require(not any(p.exists() for p in roots + (copies if args.repeat else [])),
-                "use fresh study directories")
-        with TemporaryDirectory() as scratch:
-            path = Path(scratch)/"kernel.c"
-            path.write_bytes(kernel(args.evidence))
-            for dest in roots:
-                matched.measure(dest, args.evidence/"niuepay-valid-first", BUILD, path,
-                                samples=order_gate.STANDARD)
+    study = args.replay
     prior = set()
     report = compare(args.evidence, study, prior_windows=prior)
     passed = consistent(report)
     if args.repeat:
-        if args.measure:
-            for src, dest, build in zip(roots, copies, report["builds"], strict=True):
-                repeat_fresh(src, dest, build["images"])
-        other = compare(args.evidence, copies[0], prior_windows=prior)
+        other = compare(args.evidence, study.with_name(study.name+"-repeat"), prior_windows=prior)
         require(report["builds"] == other["builds"] and len(prior) == 72,
                 "unmatched replication")
         passed = passed and consistent(other)

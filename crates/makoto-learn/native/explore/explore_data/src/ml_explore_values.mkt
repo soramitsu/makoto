@@ -1,0 +1,240 @@
+use ml_buffer::Buffer;
+use ml_explore_day::time_of;
+use ml_explore_profile::Role;
+use ml_float_format::{plain, shortest};
+use ml_plot_date::number_of;
+use ml_real::is_infinite;
+use ml_random::{sample, seeded};
+use ml_sort::{argsort, sort};
+use ml_table::Values;
+use ml_table_group::ranked;
+use ml_texts::{append, none, span};
+use ml_vec::{filled, push};
+
+pub fn sampled(n: usize, most: usize, seed: u64) -> Result<Vec<usize>, Error> {
+    if n <= most {
+        let mut v: Vec<usize> = filled(n, 0usize)?;
+        count_up(&mut v);
+        return Ok(v);
+    }
+    let mut r = seeded(seed);
+    let mut v = sample(n, most, &mut r)?;
+    sort(&mut v)?;
+    Ok(v)
+}
+
+fn count_up(v: &mut [usize])
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        v[i] = i;
+    }
+}
+
+pub fn numbers(c: &Column, f: &Facts, rows: &[usize]) -> Result<Vec<f64>, Error> {
+    let mut v: Vec<f64> = vec_new();
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if i < c.valid.len() && c.valid[i] {
+            let x = number(&c.values, &f, i);
+            push(&mut v, if is_infinite(x) { f64_nan() } else { x })?;
+        } else {
+            push(&mut v, f64_nan())?;
+        }
+    }
+    Ok(v)
+}
+
+fn f64_nan() -> f64 {
+    f64_from_bits(0x7ff8000000000000)
+}
+
+fn number(v: &Values, f: &Facts, i: usize) -> f64 {
+    match v {
+        Values::Real(x) => if i < x.len() { x[i] } else { f64_nan() },
+        Values::Integer(x) => {
+            if i >= x.len() {
+                f64_nan()
+            } else if f.role == Role::Date {
+                written(x[i])
+            } else {
+                x[i] as% f64
+            }
+        }
+        Values::Boolean(x) => if i < x.len() && x[i] { 1.0 } else { 0.0 },
+        Values::Category(k) => {
+            if i < k.codes.len() { day(&k.labels, k.codes[i] as usize, &f) } else { f64_nan() }
+        }
+        Values::Text(t) => day(&t, i, &f),
+    }
+}
+
+/// The day of a number such as 20240131.
+fn written(x: i64) -> f64 {
+    if x < 10000101 || x > 99991231 {
+        return f64_nan();
+    }
+    number_of(x / 10000, x / 100 % 100, x % 100) as% f64
+}
+
+fn day(t: &Texts, i: usize, f: &Facts) -> f64 {
+    let x = span(&t, i);
+    if f.role != Role::Date || x.start > x.end || x.end > t.bytes.len() {
+        return f64_nan();
+    }
+    match time_of(&t.bytes[x.start..x.end], f.order) {
+        Some(s) => s as% f64 / 86400.0,
+        None => f64_nan(),
+    }
+}
+
+pub fn levels(c: &Column, rows: &[usize], most: usize, least: usize) -> Result<Levels, Error> {
+    let g = ranked(&c)?;
+    let n = g.firsts.len();
+    let mut counts: Vec<usize> = filled(n, 0usize)?;
+    tally(&mut counts, &g.codes, &c.valid, &rows);
+    let order = by_count(&counts)?;
+    let some = reaching(&counts, 1);
+    let common = reaching(&counts, least);
+    let room = if most < 2 { 2 } else { most };
+    // `alone` levels keep a place of their own. A single one beside them does too.
+    let mut alone = common;
+    if alone > room || alone == room && some > room {
+        alone = room - 1;
+    }
+    if some -% alone < 2 {
+        alone = some;
+    }
+    let mut l = Levels {
+        codes: vec_new(),
+        names: none(),
+        counts: vec_new(),
+        gathered: some -% alone,
+    };
+    let last = if some > alone { alone } else { 0 };
+    let mut place: Vec<usize> = filled(n, last)?;
+    kept(&mut l, &mut place, &c, &g.firsts, &counts, &order, alone)?;
+    if some > alone {
+        append(&mut l.names, "(others)")?;
+        let rest = beyond(&counts, &order, alone);
+        push(&mut l.counts, rest)?;
+    }
+    let absent = l.counts.len();
+    for k in 0..rows.len() {
+        let i = rows[k];
+        let mut code = absent;
+        if i < c.valid.len() && i < g.codes.len() && c.valid[i] && g.codes[i] < place.len() {
+            code = place[g.codes[i]];
+        }
+        push(&mut l.codes, code)?;
+    }
+    Ok(l)
+}
+
+/// How many counts are at least `least`, and at least 1.
+fn reaching(counts: &[usize], least: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..counts.len() {
+        if counts[i] > 0 && counts[i] >= least {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn tally(counts: &mut [usize], codes: &[usize], valid: &[bool], rows: &[usize]) {
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if i < codes.len() && i < valid.len() && valid[i] && codes[i] < counts.len() {
+            counts[codes[i]] = counts[codes[i]] +% 1;
+        }
+    }
+}
+
+/// The groups from the largest down.
+fn by_count(counts: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut key: Vec<usize> = vec_new();
+    for i in 0..counts.len() {
+        push(&mut key, 0xffffffffffffffff -% counts[i])?;
+    }
+    argsort(&key)
+}
+
+/// Give the first `alone` groups their names and places.
+fn kept(
+    l: &mut Levels,
+    place: &mut [usize],
+    c: &Column,
+    firsts: &[usize],
+    counts: &[usize],
+    order: &[usize],
+    alone: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..order.len() {
+        let g = order[k];
+        if k < alone && g < place.len() && g < firsts.len() && g < counts.len() {
+            place[g] = k;
+            push(&mut l.counts, counts[g])?;
+            let name = named(&c, firsts[g])?;
+            append(&mut l.names, &name)?;
+        }
+    }
+    Ok(())
+}
+
+/// The rows of the groups after the first `alone`.
+fn beyond(counts: &[usize], order: &[usize], alone: usize) -> usize {
+    let mut n: usize = 0;
+    for k in 0..order.len() {
+        if k >= alone && order[k] < counts.len() {
+            n = n +% counts[order[k]];
+        }
+    }
+    n
+}
+
+pub fn named(c: &Column, i: usize) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    match c.values {
+        Values::Real(x) => {
+            if i < x.len() {
+                let style = plain();
+                shortest(&mut b, f64_to_bits(x[i]), &style);
+            }
+        }
+        Values::Integer(x) => {
+            if i < x.len() {
+                b.sint(x[i]);
+            }
+        }
+        Values::Boolean(x) => {
+            if i < x.len() && x[i] {
+                b.text("true");
+            } else {
+                b.text("false");
+            }
+        }
+        Values::Category(k) => {
+            if i < k.codes.len() {
+                add_text(&mut b, &k.labels, k.codes[i] as usize);
+            }
+        }
+        Values::Text(t) => add_text(&mut b, &t, i),
+    }
+    b.finish()
+}
+
+fn add_text(b: &mut Buffer, t: &Texts, i: usize)
+    uses alloc
+{
+    let x = span(&t, i);
+    if x.start <= x.end && x.end <= t.bytes.len() {
+        b.text(&t.bytes[x.start..x.end]);
+    }
+}

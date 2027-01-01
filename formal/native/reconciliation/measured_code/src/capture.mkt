@@ -55,7 +55,9 @@ fn driver(main:&[u8], code:&[u8], counts:&mut Vec<u8>) -> Option<Vec<u8>> uses a
     if main.len() != 6256 { return None; }
     let entry = address(&code,6)?;
     if entry != 0x100003650 { return None; }
-    let setup = arm::handoff(&main[868..980],address(&code,5)?,address(&code,7)?)?;
+    let columns = address(&code,5)?;
+    let prefix = address(&code,7)?;
+    let setup = arm::handoff(&main[868..980],columns,prefix)?;
     let dispatch = arm::dispatch(&main[1376..1408])?;
     value(&mut counts,b"setup",setup)?;
     value(&mut counts,b"dispatch",dispatch)?;
@@ -64,7 +66,8 @@ fn driver(main:&[u8], code:&[u8], counts:&mut Vec<u8>) -> Option<Vec<u8>> uses a
     words(&mut out,b"setup",&main[868..980])?;
     words(&mut out,b"dispatch",&main[1376..1408])?;
     value(&mut out,b"vtable",0x10005c3a0)?;
-    value(&mut out,b"method",address(&code,9)?)?;
+    let method = address(&code,9)?;
+    value(&mut out,b"method",method)?;
     value(&mut out,b"return",0x100003bb0+32)?;
     object(&out)
 }
@@ -104,7 +107,9 @@ pub fn read(inputs:&[u8], code:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u8>>
     let full = body(&code,&doc,5,180)?;
     if full.len() != 720 { return None; }
     // The five words following RET belong to the unwind path.
-    let data = arm::columns(&full[0..700],start,address(&code,1)?,address(&code,3)?)?;
+    let byte = address(&code,1)?;
+    let word = address(&code,3)?;
+    let data = arm::columns(&full[0..700],start,byte,word)?;
     value(&mut out,b"start",start)?;
     words(&mut out,b"words",&full[0..700])?;
     member(&mut out,b"fields",&data)?;
@@ -135,12 +140,20 @@ pub fn request(record:&[u8], code:&[u8], doc:&[u8]) -> Option<Vec<u8>> {
     object(&out)
 }
 
+fn valid_orders(main:&[u8], doc:&[u8], image:&[u8]) -> bool uses alloc {
+    match orders(&main,&doc,&image) { Some(_) => true, None => false, }
+}
+
+fn valid_receipts(main:&[u8], doc:&[u8], image:&[u8]) -> bool uses alloc {
+    match receipts(&main,&doc,&image) { Some(_) => true, None => false, }
+}
+
 pub fn controls(edits:&[u8], code:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u8>> {
     if image.len() == 0 || edits.len() == 0 || std::json::count(&edits,0)? != 8 { return None; }
     let main = body(&code,&doc,6,1564)?;
-    layout::tables(&doc,&image,&code)?;
-    receipts(&main,&doc,&image)?;
-    orders(&main,&doc,&image)?;
+    let _tables = layout::tables(&doc,&image,&code)?;
+    if !valid_receipts(&main,&doc,&image) { return None; }
+    if !valid_orders(&main,&doc,&image) { return None; }
     let slot = 0x10005c3c8u64;
     let names = b"[\"Rust closure substituted\",\"missing method rebase\",\"conflicting binding\",\"arm order\",\"allocator\",\"allocation size\",\"receipt field\",\"receipt stride\"]";
     let mut out = writer();
@@ -171,7 +184,7 @@ pub fn controls(edits:&[u8], code:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u
             let mut candidate = copy(&image)?;
             if offset != 0x4a700 || changed != 1 || candidate.len() <= 0x4a700 { return None; }
             candidate[0x4a700] = candidate[0x4a700] ^ 1;
-            match orders(&main,&doc,&candidate) { Some(_) => { return None; }, None => (), }
+            if valid_orders(&main,&doc,&candidate) { return None; }
         } else if i == 4 {
             if offset != 0 || changed != 0 { return None; }
         } else {
@@ -183,7 +196,7 @@ pub fn controls(edits:&[u8], code:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u
             let mut candidate = copy(&main)?;
             let ok = std::little_endian::store32(&mut candidate,at,expected);
             if !ok { return None; }
-            match receipts(&candidate,&doc,&image) { Some(_) => { return None; }, None => (), }
+            if valid_receipts(&candidate,&doc,&image) { return None; }
         }
         if i != 0 { put(&mut out,b","); }
         put_json(&mut out,&edits,item(&edits,row,0))?;

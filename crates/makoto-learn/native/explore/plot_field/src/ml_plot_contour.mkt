@@ -1,0 +1,268 @@
+use ml_real::is_finite;
+use ml_vec::{filled, push};
+
+/// The places that a line can pass have numbers. With `n` nodes, `k` below `n` is the crossing of
+/// the side from node `k` to the one on its right, `n + k` that of the side from node `k` to the
+/// one above it, and `2 n + k` the node itself. A node at which two missing cells touch can be
+/// passed twice, and its second way out is stored at `3 n + k`.
+struct Links {
+    /// The number of the next place, or `4 n`.
+    next: Vec<usize>,
+    /// Whether another place leads here.
+    reached: Vec<bool>,
+    nodes: usize,
+    cols: usize,
+}
+
+pub fn level_lines(z: &[f64], rows: usize, cols: usize, level: f64) -> Result<Lines, Error> {
+    trace(&z, rows, cols, level, false)
+}
+
+pub fn level_regions(z: &[f64], rows: usize, cols: usize, level: f64) -> Result<Lines, Error> {
+    trace(&z, rows, cols, level, true)
+}
+
+fn trace(z: &[f64], rows: usize, cols: usize, level: f64, edges: bool) -> Result<Lines, Error>
+    uses alloc
+{
+    let size = ml_vec::product(rows, cols);
+    let Some(n) = size else {
+        return Err(Error::Limit);
+    };
+    if n != z.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = Lines { points: vec_new(), ends: vec_new(), closed: vec_new() };
+    if rows < 2 || cols < 2 || level != level {
+        return Ok(out);
+    }
+    if n > 0x0fffffffffffffff {
+        return Err(Error::Limit);
+    }
+    let whole = whole_cells(&z, rows, cols)?;
+    let mut links = Links {
+        next: filled(4 * n, 4 * n)?,
+        reached: filled(4 * n, false)?,
+        nodes: n,
+        cols: cols,
+    };
+    for row in 0..rows - 1 {
+        for col in 0..cols - 1 {
+            if is_set(&whole, row *% cols +% col) {
+                cell(&mut links, &z, &whole, row, col, level, edges);
+            }
+        }
+    }
+    collect(&mut links, &z, level, &mut out)?;
+    Ok(out)
+}
+
+/// For each node, whether it is the lower left corner of a cell with four finite corners.
+fn whole_cells(z: &[f64], rows: usize, cols: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..z.len() {
+        let last = cols == 0 || i % cols == cols - 1;
+        let up: usize = i +% cols;
+        let mut fine = !last && up +% 1 < z.len();
+        if fine {
+            fine = finite_at(&z, i)
+                && finite_at(&z, i +% 1)
+                && finite_at(&z, up)
+                && finite_at(&z, up +% 1);
+        }
+        push(&mut out, fine)?;
+    }
+    Ok(out)
+}
+
+fn finite_at(z: &[f64], i: usize) -> bool {
+    if i < z.len() { is_finite(z[i]) } else { false }
+}
+
+fn height(z: &[f64], i: usize) -> f64 {
+    if i < z.len() { z[i] } else { 0.0 }
+}
+
+fn is_set(flags: &[bool], i: usize) -> bool {
+    if i < flags.len() { flags[i] } else { false }
+}
+
+/// Add the parts of the lines within a cell and, for regions, along those of its sides at which no
+/// other cell lies.
+fn cell(
+    links: &mut Links,
+    z: &[f64],
+    whole: &[bool],
+    row: usize,
+    col: usize,
+    level: f64,
+    edges: bool,
+) {
+    let cols = links.cols;
+    let n = links.nodes;
+    let k: usize = row *% cols +% col;
+    // The corners and the crossings of the sides that begin at them, counter-clockwise.
+    let corners: [usize; 4] = [k, k +% 1, k +% cols +% 1, k +% cols];
+    let sides: [usize; 4] = [k, n +% k +% 1, k +% cols, n +% k];
+    let mut inside: [bool; 4] = [false; 4];
+    let mut count: usize = 0;
+    let mut middle: f64 = 0.0;
+    for i in 0..4usize {
+        let v = height(&z, corners[i]);
+        inside[i] = v >= level;
+        middle += v / 4.0;
+        if inside[i] {
+            count = count +% 1;
+        }
+    }
+    if count > 0 && count < 4 {
+        let saddle = count == 2 && inside[0] == inside[2];
+        // A line starts where the way around the cell leaves the region and leads to the next side
+        // where it returns, or to the one before if the corners inside are not connected.
+        let back = !saddle || middle < level;
+        for i in 0..4usize {
+            if inside[i] && !inside[(i + 1) % 4] {
+                let mut to: usize = i;
+                for step in 1..4usize {
+                    let j: usize = if back { (i + 4 - step) % 4 } else { (i + step) % 4 };
+                    if to == i && !inside[j] && inside[(j + 1) % 4] {
+                        to = j;
+                    }
+                }
+                link(&mut links, sides[i], sides[to % 4]);
+            }
+        }
+    }
+    if !edges {
+        return;
+    }
+    let below = row > 0 && is_set(&whole, k -% cols);
+    let right = is_set(&whole, k +% 1) && col +% 2 < cols;
+    let above = is_set(&whole, k +% cols);
+    let left = col > 0 && is_set(&whole, k -% 1);
+    let beside: [bool; 4] = [below, right, above, left];
+    for i in 0..4usize {
+        let j: usize = (i + 1) % 4;
+        if !beside[i] && (inside[i] || inside[j]) {
+            let from: usize = if inside[i] { 2 *% n +% corners[i] } else { sides[i] };
+            let to: usize = if inside[j] { 2 *% n +% corners[j] } else { sides[i] };
+            link(&mut links, from, to);
+        }
+    }
+}
+
+/// Let `from` lead to `to`.
+fn link(links: &mut Links, from: usize, to: usize) {
+    let n = links.nodes;
+    let none = links.next.len();
+    set_reached(&mut links.reached, to);
+    let taken = next_of(&links.next, from) < none;
+    // Only a node can be left twice.
+    set_next(&mut links.next, if taken { from +% n } else { from }, to);
+}
+
+fn set_reached(flags: &mut [bool], i: usize) {
+    if i < flags.len() {
+        flags[i] = true;
+    }
+}
+
+fn set_next(next: &mut [usize], i: usize, to: usize) {
+    if i < next.len() {
+        next[i] = to;
+    }
+}
+
+fn next_of(next: &[usize], i: usize) -> usize {
+    if i < next.len() { next[i] } else { next.len() }
+}
+
+/// Follow all links. Lines that are not closed come first.
+fn collect(links: &mut Links, z: &[f64], level: f64, out: &mut Lines) -> Result<(), Error>
+    uses alloc
+{
+    let total = links.next.len();
+    for pass in 0..2usize {
+        for i in 0..total {
+            if next_of(&links.next, i) < total && (pass == 1 || !is_set(&links.reached, i)) {
+                follow(&mut links, &z, level, i, &mut out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Follow the links from one place until they end or return, and remove them.
+fn follow(links: &mut Links, z: &[f64], level: f64, start: usize, out: &mut Lines) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let total = links.next.len();
+    let n = links.nodes;
+    let first = out.points.len();
+    let mut at = start;
+    // Links lead to a node by its first number, and never by the second.
+    let home: usize = if start >= 3 *% n { start -% n } else { start };
+    let mut closed = false;
+    for step in 0..total {
+        let p = position(&z, n, links.cols, at, level);
+        // Where the level is the value of a node, several crossings lie on it.
+        if !repeated(&out.points, first, p) {
+            push(&mut out.points, p)?;
+        }
+        let mut to = next_of(&links.next, at);
+        if to < total {
+            set_next(&mut links.next, at, total);
+        } else if at >= 2 *% n {
+            to = next_of(&links.next, at +% n);
+            set_next(&mut links.next, at +% n, total);
+        }
+        if to >= total {
+            break;
+        }
+        if to == home {
+            closed = true;
+            break;
+        }
+        at = to;
+    }
+    push(&mut out.ends, out.points.len())?;
+    push(&mut out.closed, closed)
+}
+
+/// Whether `p` is the last point of the line that begins at `first`.
+fn repeated(points: &[Point], first: usize, p: Point) -> bool {
+    let n = points.len();
+    n > first && n > 0 && points[n - 1].x == p.x && points[n - 1].y == p.y
+}
+
+/// The column and the row of a place.
+fn position(z: &[f64], n: usize, cols: usize, at: usize, level: f64) -> Point {
+    if n == 0 || cols == 0 {
+        return Point { x: 0.0, y: 0.0 };
+    }
+    let k: usize = at % n;
+    let x = (k % cols) as% f64;
+    let y = (k / cols) as% f64;
+    if at < n {
+        return Point { x: x + share(height(&z, k), height(&z, k +% 1), level), y: y };
+    }
+    if at < 2 *% n {
+        return Point { x: x, y: y + share(height(&z, k), height(&z, k +% cols), level) };
+    }
+    Point { x: x, y: y }
+}
+
+/// How far from `a` to `b` the level lies, from 0 to 1.
+fn share(a: f64, b: f64, level: f64) -> f64 {
+    // Halves cannot overflow.
+    let t = (level / 2.0 - a / 2.0) / (b / 2.0 - a / 2.0);
+    if !(t > 0.0) {
+        return 0.0;
+    }
+    if t > 1.0 { 1.0 } else { t }
+}

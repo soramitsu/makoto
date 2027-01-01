@@ -1,0 +1,177 @@
+use learn_failure::{made, plain};
+use learn_regression_basis::Column;
+use ml_error::Error;
+use ml_sort::argsort;
+
+const INFINITY: f64 = 1.0 / 0.0;
+
+/// The moments of the rows above the current interval and the ends of the projection.
+struct Sweep {
+    lo: i64,
+    hi: i64,
+    origin: i64,
+    n: f64,
+    // ||P h||^2 = a - 2tb + t^2 c, r.h = p - tq.
+    a: f64,
+    b: f64,
+    c: f64,
+    p: f64,
+    q: f64,
+    // The stationary point of the ratio.
+    point: f64,
+}
+
+/// The best threshold so far.
+struct Peak {
+    best: f64,
+    distance: f64,
+    answer: Option<Knot>,
+}
+
+impl Peak {
+    /// Near a perfect fit on large inputs, adjacent knots can have indistinguishable gains.
+    /// Prefer the one nearest the stationary point of the ratio.
+    fn consider(&mut self, s: &Sweep, t: i64) {
+        if t <= s.lo || t >= s.hi {
+            return;
+        }
+        let shift: f64 = (t -% s.origin) as% f64;
+        let norm: f64 = s.a + shift * (shift * s.c - 2.0 * s.b);
+        let span: f64 = (s.hi -% s.lo) as% f64;
+        if norm <= 1e-12 * span * span * s.n {
+            return;
+        }
+        let corr: f64 = s.p - shift * s.q;
+        let gain: f64 = corr * corr / norm;
+        let delta: f64 = f64_abs(s.point - shift);
+        let some = match self.answer {
+            Some(_) => true,
+            None => false,
+        };
+        if gain > self.best * (1.0 + 1e-12)
+            || (some && gain >= self.best * (1.0 - 1e-12) && delta < self.distance) {
+            self.distance = delta;
+            self.best = gain;
+            self.answer = Some(Knot { gain: gain, threshold: t });
+        }
+    }
+}
+
+/// Add one row to the projections of `u` and `v` on every column.
+fn gather(basis: &[Column], row: usize, x: f64, us: &mut [f64], vs: &mut [f64]) {
+    for k in 0..basis.len() {
+        if k < us.len() && k < vs.len() && row < basis[k].q.len() {
+            let c: f64 = basis[k].q[row];
+            us[k] = us[k] + x * c;
+            vs[k] = vs[k] + c;
+        }
+    }
+}
+
+pub fn knot(fit: &Fit, values: &[i64], best: f64, through_zero: bool) -> Result<
+    Option<Knot>,
+    Failure,
+> {
+    if values.len() == 0 {
+        return Ok(None);
+    }
+    let order = match argsort(&values) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut us = made(fit.basis.len(), 0.0)?;
+    let mut vs = made(fit.basis.len(), 0.0)?;
+    let found = swept(&fit, &values, &order, best, through_zero, &mut us, &mut vs);
+    Ok(found)
+}
+
+fn swept(
+    fit: &Fit,
+    values: &[i64],
+    order: &[usize],
+    best: f64,
+    through_zero: bool,
+    us: &mut [f64],
+    vs: &mut [f64],
+) -> Option<Knot> {
+    let size: usize = order.len();
+    if size == 0 {
+        return None;
+    }
+    if order[0] >= values.len() || order[size - 1] >= values.len() {
+        return None;
+    }
+    let lo: i64 = values[order[0]];
+    let hi: i64 = values[order[size - 1]];
+    if lo == hi {
+        return None;
+    }
+    let origin: i64 = (lo +% hi) / 2;
+    let n: f64 = size as% f64;
+    let mut peak = Peak { best: best, distance: INFINITY, answer: None };
+    let mut count: f64 = 0.0;
+    let mut sum: f64 = 0.0;
+    let mut squares: f64 = 0.0;
+    let mut p: f64 = 0.0;
+    let mut q: f64 = 0.0;
+    for step in 1..size {
+        let k: usize = size - step;
+        let row: usize = order[k];
+        let below: usize = order[k - 1];
+        if row >= values.len() || below >= values.len() || row >= fit.residual.len() {
+            return None;
+        }
+        let z: i64 = values[row];
+        let x: f64 = (z -% origin) as% f64;
+        let residual: f64 = fit.residual[row];
+        count = count + 1.0;
+        sum = sum + x;
+        squares = squares + x * x;
+        p = p + x * residual;
+        q = q + residual;
+        gather(&fit.basis, row, x, &mut us, &mut vs);
+        let prev: i64 = values[below];
+        if z == prev || (through_zero && (prev > 0 || z <= 0)) {
+            continue;
+        }
+        let mut a: f64 = squares - sum * sum / n;
+        let mut b: f64 = sum - sum * count / n;
+        let mut c: f64 = count - count * count / n;
+        for j in 0..us.len() {
+            if j < vs.len() {
+                let u: f64 = us[j];
+                let v: f64 = vs[j];
+                a = a - u * u;
+                b = b - u * v;
+                c = c - v * v;
+            }
+        }
+        let point: f64 = (p * b - q * a) / (p * c - q * b);
+        let s = Sweep {
+            lo: lo,
+            hi: hi,
+            origin: origin,
+            n: n,
+            a: a,
+            b: b,
+            c: c,
+            p: p,
+            q: q,
+            point: point,
+        };
+        if through_zero {
+            peak.consider(&s, 0);
+            return peak.answer;
+        }
+        peak.consider(&s, prev);
+        // The sole interior maximum, if present, is between these
+        // two integer knots. Only the endpoints can win otherwise.
+        if z -% prev > 1 && point > ((prev -% origin) as% f64) && point < x {
+            peak.consider(&s, origin +% (f64_floor(point) as% i64));
+            peak.consider(&s, origin +% (f64_ceil(point) as% i64));
+        }
+    }
+    peak.answer
+}

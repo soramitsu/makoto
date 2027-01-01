@@ -1,0 +1,55 @@
+// Stop models prefix the common network and decoder with four words:
+// output channel, comparison (<= or >=), operand kind and right operand.
+// Empty limits select the default budget. An explicit zero emits nothing.
+pub fn fit_graph(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                 edges: usize, hops: usize, width: usize, channels: usize,
+                 limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    sequence::train_graph(&graphs,&labels,&lengths,nodes,edges,hops,width,channels,sequence::STOP,&limits)
+}
+
+pub fn fit_tree(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                lengths: &[usize], width: usize, channels: usize,
+                limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    sequence::train_tree(&nodes,fields,links,&roots,&labels,&lengths,width,channels,sequence::STOP,&limits)
+}
+
+// Start a lazy reader. Discard any unconsumed rows on a failed reopen.
+pub fn open(input: &[u64], model: &[u64], limit: Option<usize>, state: &mut [u64]) -> bool uses alloc {
+    if state.len() != guard::STATE { return false; }
+    guard::close(&mut state);
+    if model.len() < sequence::STOP { return false; }
+    let mut ctx = [0u8;4];
+    let width = match sequence::encode(&input,&model[sequence::STOP..model.len()],&mut ctx) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    let start = model.len()-decoder::WORDS;
+    guard::new(&model[start..model.len()],&ctx[0..width],&model[0..sequence::STOP],
+               sequence::limit(limit),&mut state)
+}
+
+// The individual-row benchmark reserves its known byte count. The
+// stopping rule and budget alone determine the rows in both modes.
+pub fn predict(input: &[u64], model: &[u64], limit: Option<usize>,
+               bulk: bool, reserve: usize) -> Option<Vec<u8>> uses alloc {
+    if model.len() < sequence::STOP { return None; }
+    let mut ctx = [0u8;4];
+    let width = sequence::encode(&input,&model[sequence::STOP..model.len()],&mut ctx)?;
+    let start = model.len()-decoder::WORDS;
+    guard::generate(&model[start..model.len()],&ctx[0..width],&model[0..sequence::STOP],
+                    sequence::limit(limit),bulk,reserve)
+}
+
+// Read the channel count only after the encoder and decoder validate.
+pub fn predict_rows(input: &[u64], model: &[u64], limit: Option<usize>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let bytes = predict(&input,&model,limit,true,0)?;
+    let start = model.len()-decoder::WORDS;
+    emissions::rows(&bytes,model[start+1] as usize)
+}
+
+pub fn predict_forest(nodes: &[u64], roots: &[usize], model: &[u64], limits: &[usize],
+                      offsets: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    if model.len() != sequence::STOP+sequence::TREE+decoder::WORDS { return None; }
+    sequence::forest_outputs(&nodes,&roots,&model[sequence::STOP..model.len()],&mut offsets,
+                             &model[0..sequence::STOP],&limits)
+}

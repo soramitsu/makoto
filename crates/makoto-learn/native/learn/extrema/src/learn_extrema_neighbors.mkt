@@ -1,0 +1,87 @@
+use learn_extrema_heap::{dequeue, enqueue};
+use learn_extrema_key::{above, same};
+use learn_extrema_places::{holds, nowhere};
+use learn_failure::put;
+
+impl Above for Edge {
+    spec fn over(a: Edge, b: Edge) -> bool {
+        a.score.high > b.score.high
+            || (a.score.high == b.score.high && a.score.low > b.score.low)
+            || (a.score.high == b.score.high && a.score.low == b.score.low && a.order < b.order)
+    }
+    fn above(&self, other: &Edge) -> bool {
+        self.score.high > other.score.high
+            || (self.score.high == other.score.high && self.score.low > other.score.low)
+            || (self.score.high == other.score.high
+                && self.score.low == other.score.low
+                && self.order < other.order)
+    }
+}
+
+pub fn alone() -> Neighbors {
+    Neighbors { pending: vec_new(), seen: nowhere(), deferred: vec_new(), stride: 1, boundary: 0 }
+}
+
+pub fn boundary(stride: usize, remaining: usize) -> usize {
+    let mut s: usize = stride;
+    let mut stages: usize = 1;
+    while s > 1
+        invariant stages >= 1 && stages <= stride - s + 1 && s <= stride
+        decreases s
+    {
+        s = s / 4;
+        stages = stages + 1;
+    }
+    remaining - remaining / stages
+}
+
+pub fn start_stage(n: &mut Neighbors, stride: usize, remaining: usize) {
+    n.stride = stride;
+    n.boundary = boundary(stride, remaining);
+}
+
+pub fn spent(n: &Neighbors, remaining: usize) -> bool {
+    n.stride > 1 && (remaining <= n.boundary || n.pending.len() == 0)
+}
+
+fn restore(pending: &mut Vec<Edge>, deferred: &[Edge]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..deferred.len() {
+        enqueue(&mut pending, deferred[i])?;
+    }
+    Ok(())
+}
+
+pub fn narrow(n: &mut Neighbors, stride: usize, remaining: usize) -> Result<(), Failure> {
+    let deferred = mem_replace(&mut n.deferred, vec_new());
+    restore(&mut n.pending, &deferred)?;
+    start_stage(&mut n, stride, remaining);
+    Ok(())
+}
+
+/// The unread row at `stride` from `row`, on the left if there is one.
+fn unread(seen: &Places, len: usize, row: usize, stride: usize) -> Option<usize> {
+    if row >= stride && !holds(&seen, row - stride) {
+        return Some(row - stride);
+    }
+    if row < len && stride < len - row && !holds(&seen, row + stride) {
+        return Some(row + stride);
+    }
+    None
+}
+
+pub fn look(n: &mut Neighbors, len: usize) -> Result<Option<usize>, Failure> {
+    if n.pending.len() == 0 {
+        return Ok(None);
+    }
+    let first: Edge = n.pending[0];
+    if let Some(row) = unread(&n.seen, len, first.row, n.stride) {
+        return Ok(Some(row));
+    }
+    let gone = dequeue(&mut n.pending);
+    if n.stride > 1 {
+        put(&mut n.deferred, first)?;
+    }
+    Ok(None)
+}

@@ -1,0 +1,64 @@
+/// One changed file for the controls. An empty path changes nothing.
+pub struct Change {
+    pub path: Vec<u8>,
+    pub text: Vec<u8>,
+}
+
+/// The change that leaves every file as it is.
+pub fn unchanged() -> Change
+    ensures result.path.len() == 0 && result.text.len() == 0;
+
+example unchanged() == Change { path:[], text:[] };
+example unchanged() != Change { path:[97], text:[] };
+
+/// The lifted expressions in the order of the lifts of reviewed.txt.
+pub struct Facts {
+    pub keys: Vec<Vec<u8>>,
+    pub values: Vec<Vec<u8>>,
+}
+
+/// A file below root of at most 4 MiB, or the text of the change for the
+/// changed path.
+pub fn file(root: &[u8], path: &[u8], change: &Change) -> Option<Vec<u8>>
+    uses fs, alloc
+    ensures match result {
+        Some(data) => (data.len() <= 4194304 || data@ == change.text@)
+            && (path.len() == change.path.len() || root.len() > 0 && path.len() > 0),
+        None => true,
+    };
+
+example file(b"/r",b"a",Change { path:[97], text:[110,101,119] }) admits Some([110,101,119]);
+example file(b"",b"a",Change { path:[], text:[] }) admits None;
+example file(b"",b"a",Change { path:[], text:[] }) forbids Some([]);
+
+/// `text` with `before` replaced at each of exactly `times` places.
+pub fn replaced(text: &[u8], before: &[u8], after: &[u8], times: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => before.len() > 0 && (times == 0 ==> out.len() == text.len()), None => true, };
+
+example replaced(b"a-b-c",b"-",b"::",2) == Some([97,58,58,98,58,58,99]);
+example replaced(b"a-b-c",b"-",b"::",1) == None;
+example replaced(b"a-b-c",b"",b"x",0) == None;
+example replaced(b"a-b",b"+",b"",0) != Some([97,98]);
+
+/// Compare every item of reviewed.txt with the sources below root, one of
+/// them possibly changed, and return the lifted expressions. With `listing`
+/// the list is printed with the digests of the present text instead, and
+/// with `loud` the first difference is named.
+pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, loud: bool) -> Option<Facts>
+    uses fs, alloc, io
+    ensures match result { Some(f) => reviewed.len() > 0 && f.keys.len() == f.values.len(), None => true, };
+
+example compare(b"/r",b"file a\n",Change { path:[97], text:[] },false,false) admits Some(Facts { keys:[], values:[] });
+example compare(b"/r",b"",Change { path:[], text:[] },false,false) admits None;
+example compare(b"/r",b"",Change { path:[], text:[] },false,false) forbids Some(Facts { keys:[], values:[] });
+example compare(b"/r",b"file a\n",Change { path:[97], text:[] },false,false) forbids Some(Facts { keys:[[107]], values:[] });
+
+/// The k-th expression lifted for a key.
+pub fn value(facts: &Facts, key: &[u8], k: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => k < facts.keys.len() && k < facts.values.len(), None => true, };
+
+example value(Facts { keys:[[97],[98],[97]], values:[[49],[50],[51]] },b"a",1) == Some([51]);
+example value(Facts { keys:[[97],[98],[97]], values:[[49],[50],[51]] },b"a",2) == None;
+example value(Facts { keys:[[97],[98],[97]], values:[[49],[50],[51]] },b"a",3) != Some([51]);

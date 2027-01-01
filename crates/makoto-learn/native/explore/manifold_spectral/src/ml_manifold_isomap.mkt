@@ -1,0 +1,340 @@
+use ml_linalg::{negate, points_down};
+use ml_manifold::check;
+use ml_manifold_graph::joined;
+use ml_manifold_lanczos::{Effort, Extreme, Operator, largest};
+use ml_manifold_paths::paths;
+use ml_matrix::from_vec;
+use ml_real::EPSILON;
+use ml_sum::pairwise_sum;
+use ml_vec::{filled, product, push, row_fits};
+use ml_vector::all_finite;
+
+pub fn isomap_default() -> IsomapConfig {
+    IsomapConfig {
+        dims: 2,
+        reach: Reach::Nearest(10),
+        metric: Metric::Euclidean,
+        broken: Broken::Refuse,
+    }
+}
+
+/// `-J S J / 2`, where `d` holds the square roots of the elements of `S`.
+struct Centred {
+    d: Vec<f64>,
+    n: usize,
+}
+
+fn shift(x: &mut [f64], m: f64)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        x[i] = x[i] - m;
+    }
+}
+
+fn mean(x: &[f64]) -> f64 {
+    if x.len() == 0 { 0.0 } else { pairwise_sum(&x) / (x.len() as% f64) }
+}
+
+fn multiply(d: &[f64], n: usize, x: &[f64], y: &mut [f64])
+    requires x.len() == n && y.len() == n
+    ensures y.len() == old(y).len()
+{
+    if product(n, n) != Some(d.len()) {
+        return;
+    }
+    // `J x` as `x` less its mean `m`: the mean is taken off in the sum.
+    let m = mean(&x);
+    for i in 0..n
+        invariant y.len() == n && d.len() == n * n
+    {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        y[i] = -0.5 * weigh_centred(&d[i * n..i * n + n], &x, m);
+    }
+    let rest = mean(&y);
+    shift(&mut y, rest);
+}
+
+/// `sum d[j]^2 (x[j] - m)`.
+fn weigh_centred(d: &[f64], x: &[f64], m: f64) -> f64 {
+    let n = x.len();
+    if d.len() != n {
+        return 0.0;
+    }
+    let mut s: [f64; 8] = [0.0; 8];
+    let steps = n / 8;
+    for k in 0..steps {
+        let i = 8 * k;
+        add_centred(&mut s, &d[i..i + 8], &x[i..i + 8], m);
+    }
+    let mut t = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+    for i in 8 * steps..n {
+        t = t + d[i] * d[i] * (x[i] - m);
+    }
+    t
+}
+
+fn add_centred(s: &mut [f64], d: &[f64], x: &[f64], m: f64)
+    requires s.len() == 8 && d.len() == 8 && x.len() == 8
+{
+    for j in 0..8usize {
+        s[j] = s[j] + d[j] * d[j] * (x[j] - m);
+    }
+}
+
+impl Operator for Centred {
+    fn apply(&self, x: &[f64], y: &mut [f64]) -> Result<(), Error>
+        uses alloc
+    {
+        if x.len() != self.n || y.len() != self.n {
+            return Err(Error::Shape);
+        }
+        multiply(&self.d, self.n, &x, &mut y);
+        Ok(())
+    }
+}
+
+/// Write `sqrt(value)` times a vector into column `a`, with the sign rule applied.
+fn write_axis(v: &mut [f64], value: f64, a: usize, dims: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if points_down(&v) {
+        negate(&mut v);
+    }
+    let size = f64_sqrt(value);
+    for i in 0..v.len()
+        invariant out.len() == old(out).len()
+    {
+        let at = i *% dims +% a;
+        if at < out.len() {
+            out[at] = size * v[i];
+        }
+    }
+}
+
+fn axis(e: &Extreme, a: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let at = a *% n;
+    if at > e.vectors.len() || e.vectors.len() - at < n {
+        return Err(Error::Shape);
+    }
+    part(&e.vectors, at, n)
+}
+
+fn part(v: &[f64], at: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires at <= v.len() && v.len() - at >= n
+{
+    ml_vec::copied::<f64>(&v[at..at + n])
+}
+
+pub fn scaling(d: &Matrix, dims: usize, r: &mut Rng) -> Result<Scaling, Error> {
+    check(&d)?;
+    if d.rows != d.cols {
+        return Err(Error::Shape);
+    }
+    let own = Centred { d: ml_vec::copied::<f64>(&d.data)?, n: d.rows };
+    scaled(&own, dims, &mut r)
+}
+
+fn scaled(b: &Centred, dims: usize, r: &mut Rng) -> Result<Scaling, Error>
+    uses alloc
+{
+    let n = b.n;
+    let effort = Effort { tolerance: 1e-10, limit: 300, again: true };
+    let none: [f64; 0] = [];
+    let e = largest(&b, n, dims, &none, effort, &mut r)?;
+    let Some(size) = product(n, dims) else {
+        return Err(Error::Limit);
+    };
+    let mut y = filled(size, 0.0)?;
+    let mut values = filled(dims, 0.0)?;
+    let floor = if e.values.len() > 0 { e.values[0] * (n as% f64) * EPSILON } else { 0.0 };
+    for a in 0..e.values.len() {
+        let value = value_of(&e.values, a);
+        put(&mut values, a, value);
+        if value > floor && value > 0.0 {
+            let mut v = axis(&e, a, n)?;
+            write_axis(&mut v, value, a, dims, &mut y);
+        }
+    }
+    let points = from_vec(y, n, dims)?;
+    Ok(Scaling { points: points, values: values, products: e.products, converged: e.converged })
+}
+
+fn value_of(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+fn put(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Add the squares of the differences in column `a` to the squared distances from point `i` to
+/// the points before it.
+fn add_column(y: &[f64], dims: usize, a: usize, i: usize, squares: &mut [f64])
+    ensures squares.len() == old(squares).len()
+{
+    let own = i *% dims +% a;
+    if own >= y.len() {
+        return;
+    }
+    let at = y[own];
+    for j in 0..squares.len()
+        invariant squares.len() == old(squares).len()
+    {
+        let there = j *% dims +% a;
+        if there < y.len() {
+            let v = y[there] - at;
+            squares[j] = squares[j] + v * v;
+        }
+    }
+}
+
+/// Running sums over pairs of numbers less a centre each.
+#[derive(Copy)]
+struct Cross {
+    count: f64,
+    a: f64,
+    b: f64,
+    aa: f64,
+    bb: f64,
+    ab: f64,
+}
+
+fn no_cross() -> Cross {
+    Cross { count: 0.0, a: 0.0, b: 0.0, aa: 0.0, bb: 0.0, ab: 0.0 }
+}
+
+/// The sums over one row, for the path lengths `d` and the roots of `squares`.
+fn cross_row(d: &[f64], squares: &[f64], about_a: f64, about_b: f64) -> Cross {
+    let mut s = no_cross();
+    if d.len() != squares.len() {
+        return s;
+    }
+    for j in 0..d.len() {
+        let u = d[j] - about_a;
+        let v = f64_sqrt(squares[j]) - about_b;
+        s.a = s.a + u;
+        s.b = s.b + v;
+        s.aa = s.aa + u * u;
+        s.bb = s.bb + v * v;
+        s.ab = s.ab + u * v;
+    }
+    s.count = d.len() as% f64;
+    s
+}
+
+fn added(s: Cross, t: Cross) -> Cross {
+    Cross {
+        count: s.count + t.count,
+        a: s.a + t.a,
+        b: s.b + t.b,
+        aa: s.aa + t.aa,
+        bb: s.bb + t.bb,
+        ab: s.ab + t.ab,
+    }
+}
+
+/// The sums over all pairs for the first `axes` columns.
+fn cross(
+    d: &[f64],
+    n: usize,
+    y: &[f64],
+    dims: usize,
+    axes: usize,
+    about_a: f64,
+    about_b: f64,
+) -> Result<Cross, Error>
+    uses alloc
+{
+    let mut s = no_cross();
+    for i in 0..n {
+        let mut squares = filled(i, 0.0)?;
+        for a in 0..axes {
+            add_column(&y, dims, a, i, &mut squares);
+        }
+        let at = i *% n;
+        if at > d.len() || d.len() - at < i {
+            return Err(Error::Shape);
+        }
+        s = added(s, cross_row(&d[at..at + i], &squares, about_a, about_b));
+    }
+    Ok(s)
+}
+
+/// `1 - R^2` from two passes: the first finds the means, and the second the sums about them.
+fn unexplained(d: &[f64], n: usize, y: &[f64], dims: usize, axes: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let rough = cross(&d, n, &y, dims, axes, 0.0, 0.0)?;
+    let mean_a = rough.a / rough.count;
+    let mean_b = rough.b / rough.count;
+    let s = cross(&d, n, &y, dims, axes, mean_a, mean_b)?;
+    let ab = s.ab - s.a * s.b / s.count;
+    let aa = s.aa - s.a * s.a / s.count;
+    let bb = s.bb - s.b * s.b / s.count;
+    Ok(1.0 - ab / aa * (ab / bb))
+}
+
+pub fn residual_variances(d: &Matrix, y: &Matrix) -> Result<Vec<f64>, Error> {
+    if d.rows != d.cols || y.rows != d.rows {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<f64> = vec_new();
+    for a in 0..y.cols {
+        let v = unexplained(&d.data, d.rows, &y.data, y.cols, a + 1)?;
+        push(&mut out, v)?;
+    }
+    Ok(out)
+}
+
+pub fn isomap(x: &Matrix, c: &IsomapConfig, r: &mut Rng) -> Result<Isomap, Error> {
+    if c.dims == 0 {
+        return Err(Error::Domain);
+    }
+    let mut j = joined(&x, &c.metric, c.reach, c.broken)?;
+    let mut d = paths(&j.links)?;
+    if !all_finite(&d.data) {
+        return Err(Error::Domain);
+    }
+    let n = d.rows;
+    let whole = n == x.rows || n > 0;
+    let data = ml_matrix::take(&mut d);
+    let mut b = Centred { d: data, n: n };
+    let mut own = scaled(&b, c.dims, &mut r)?;
+    let lengths = mem_replace(&mut b.d, vec_new());
+    let table = from_vec(lengths, n, n)?;
+    let unexplained = residual_variances(&table, &own.points)?;
+    let rows = mem_replace(&mut j.rows, vec_new());
+    let kept = Parts { count: 0, part: vec_new(), sizes: vec_new() };
+    let parts = mem_replace(&mut j.parts, kept);
+    let nothing = Matrix { rows: 0, cols: 0, data: vec_new() };
+    let points = mem_replace(&mut own.points, nothing);
+    let values = mem_replace(&mut own.values, vec_new());
+    Ok(
+        Isomap {
+            embedding: Embedding {
+                points: points,
+                objective: vec_new(),
+                recorded: vec_new(),
+                iterations: own.products,
+                converged: own.converged && whole,
+            },
+            rows: rows,
+            parts: parts,
+            paths: table,
+            values: values,
+            residual_variances: unexplained,
+        },
+    )
+}

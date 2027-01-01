@@ -1,0 +1,95 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Principal components in the feature space of a kernel (Scholkopf, Smola and Muller).
+///
+/// A kernel `k(x, y)` is the inner product of the images of `x` and `y` in some space. With the
+/// table `K` of the kernel between all pairs of the `n` rows and `J = I - 1 1^T / n`, the centred
+/// table `J K J = V L V^T` belongs to the images less their mean. Component `k` has the scores
+/// `sqrt(l_k)` times column `k` of `V`, and the variance `l_k / (n - 1)`.
+///
+/// With the kernel `Linear` the scores are those of `ml_decompose` without scaling, up to the
+/// sign of each component. There are no loadings, so the leading score of every component is
+/// positive, by the rule of `ml_decompose`.
+
+/// `(gamma x.y + shift)^degree`.
+#[derive(Copy)]
+pub struct Power {
+    pub gamma: f64,
+    pub shift: f64,
+    pub degree: u32,
+}
+
+#[derive(Copy)]
+pub enum Kernel {
+    /// `x.y`.
+    Linear,
+    Polynomial(Power),
+    /// `exp(-gamma |x - y|^2)` for this `gamma`. A Gaussian of width `s` has `1 / (2 s^2)`.
+    Gaussian(f64),
+}
+
+pub struct KernelPca {
+    pub kernel: Kernel,
+    /// The rows of the fit, which the projection of new rows needs.
+    pub rows: Matrix,
+    /// The mean of each row of `K`, and the mean of all its elements.
+    pub means: Vec<f64>,
+    pub mean: f64,
+    /// `v_ik / sqrt(l_k)`: the scores of a row are its centred kernels with the rows of the fit
+    /// times these.
+    pub weights: Matrix,
+    /// A row for each row of the fit and a column for each component.
+    pub scores: Matrix,
+    /// The eigenvalues `l_k` of the components, the largest first, by `ml_eigen`. Their errors
+    /// are relative to the largest one. A component whose eigenvalue is `c` times the largest has
+    /// scores with a relative error of about `2^-53 / c`.
+    pub values: Vec<f64>,
+    /// `l_k / (n - 1)`.
+    pub variances: Vec<f64>,
+    /// The variances over `total_variance`.
+    pub ratios: Vec<f64>,
+    /// The variance of the images: the sum of the diagonal of `J K J` over `n - 1`.
+    pub total_variance: f64,
+    /// The number of eigenvalues above the level of rounding, `n 2^-50` times the largest.
+    pub rank: usize,
+    /// The smallest eigenvalue over the largest. It is below minus the level of rounding only
+    /// for a function that is not a kernel, as a polynomial with a negative shift can be.
+    pub least: f64,
+    /// The sweeps of the iteration for the eigenvalues.
+    pub iterations: usize,
+    /// False when that iteration stopped at its limit. Then the result is an approximation.
+    pub converged: bool,
+}
+
+pub spec fn kernel_pca_of(p: KernelPca, n: int, k: int) -> bool {
+    p.means.len() == n
+        && p.values.len() == k
+        && p.variances.len() == k
+        && p.ratios.len() == k
+        && shaped(p.weights, n, k)
+        && shaped(p.scores, n, k)
+}
+
+/// The table of the kernel between the rows of `x` and the rows of `y`.
+///
+/// `Error::Shape` when the columns differ in number. `Error::Domain` for an infinity or a NaN in
+/// the data or the result, for a Gaussian without a positive `gamma`, and for a polynomial of
+/// degree 0, without a positive `gamma` or with an infinite or NaN `shift`.
+pub fn table(kernel: Kernel, x: &Matrix, y: &Matrix) -> Result<Matrix, Error>
+    uses alloc;
+
+/// The analysis with at most `components` components, or all of them for 0.
+///
+/// The errors of `table`, and `Error::Domain` for less than two rows.
+pub fn fit(x: &Matrix, kernel: Kernel, components: usize) -> Result<KernelPca, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => kernel_pca_of(p, x.rows as int, p.values.len()),
+        Err(_) => true,
+    };
+
+/// The scores of new rows: `(k - means - (mean of k) + mean)` times `weights`, where `k` has the
+/// kernels of a new row with the rows of the fit. For the rows of the fit these are their scores.
+pub fn transform(p: &KernelPca, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

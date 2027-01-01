@@ -1,0 +1,269 @@
+// Run a case file. See toolchain/obligations/cases/rules2.cases for its form.
+use std::bytes::equal;
+use std::file_args::path_argument;
+use ob_case::Case;
+use ob_case::Tally;
+use ob_case::after_word;
+use ob_case::all_ids;
+use ob_case::assembled;
+use ob_case::begins;
+use ob_case::case_at;
+use ob_case::find_from;
+use ob_case::finish;
+use ob_case::first_case;
+use ob_case::holds;
+use ob_case::index_of;
+use ob_case::line_end;
+use ob_case::next_line;
+use ob_case::number;
+use ob_case::read_file;
+use ob_case::unescaped;
+use ob_case::word_stop;
+use ob_case::wrong;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_HINT;
+use ob_items::OB_ID;
+use ob_items::OB_ROW;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_ledger::LEDGER;
+use ob_ledger::LEDGER_AXIOM;
+use ob_term::cat;
+use ob_term::copy;
+use ob_world::World;
+use ob_world::name_text;
+
+// The classes of one item. An identity is the item, # and the rest.
+fn classes_of(w: &World, o: &Obligations, own: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for k in 0usize..o.list.len()/OB {
+        let text = name_text(&w,o.list[OB*k+OB_ID]);
+        if !begins(&text,0,&own) || text.len() <= own.len() || text[own.len()] != 35 { continue; }
+        if out.len() > 0 { cat(&mut out,b" "); }
+        ob_class::class_name(o.list[OB*k+OB_CLASS],&mut out);
+    }
+    out
+}
+
+// The hint of an assertion, from its address plus one. The names are those of the Core.
+fn hint_name(w: &World, hint: u64) -> Vec<u8> uses alloc {
+    if hint == 0 { return copy(b"none"); }
+    let k = image::tag(&w.p,hint-1);
+    if k == core_ids::HINT_AUTO { return copy(b"Auto"); }
+    if k == core_ids::HINT_ARITH { return copy(b"Arith"); }
+    if k == core_ids::HINT_BITS { return copy(b"Bits"); }
+    if k == core_ids::HINT_COMPUTE { return copy(b"Compute"); }
+    if k == core_ids::HINT_UNFOLD { return copy(b"Unfold"); }
+    copy(b"not a hint")
+}
+
+// One expectation about the obligations. False when it does not hold.
+fn check(w: &mut World, o: &Obligations, t: &[u8], at: usize, end: usize, found: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let first = after_word(&t,at,end);
+    if begins(&t,at,b"ids") {
+        let ids = all_ids(&w,&o);
+        cat(&mut found,&ids);
+        return Some(equal(&ids,&t[first..end]));
+    }
+    if begins(&t,at,b"classes ") {
+        let e = word_stop(&t,first,end);
+        let list = classes_of(&w,&o,&t[first..e]);
+        cat(&mut found,&list);
+        return Some(equal(&list,&t[after_word(&t,first,end)..end]));
+    }
+    if begins(&t,at,b"closed") {
+        // The assertions with a goal of a closed test.
+        let rows = ob_closed::rows(&mut w,&o)?;
+        for i in 0usize..rows.len()/ob_closed::ROW {
+            if rows[ob_closed::ROW*i] == 0 { continue; }
+            if found.len() > 0 { cat(&mut found,b" "); }
+            let id = name_text(&w,o.list[OB*i+OB_ID]);
+            cat(&mut found,&id);
+        }
+        return Some(equal(&found,&t[first..end]));
+    }
+    if begins(&t,at,b"defs ") || begins(&t,at,b"defs-lack ") {
+        let defs = ob_defs::defs_text(&mut w)?;
+        let want = unescaped(&t[first..end]);
+        cat(&mut found,&defs);
+        return Some(holds(&defs,&want) == begins(&t,at,b"defs "));
+    }
+    if begins(&t,at,b"ledger") {
+        let l = ob_ledger::ledger(&mut w);
+        for j in 0usize..l.width {
+            if j > 0 { cat(&mut found,b" "); }
+            if l.entries[LEDGER*j] == LEDGER_AXIOM { cat(&mut found,b"axiom "); } else { cat(&mut found,b"assume "); }
+            let id = name_text(&w,l.entries[LEDGER*j+1]);
+            cat(&mut found,&id);
+        }
+        return Some(equal(&found,&t[first..end]));
+    }
+    let e = word_stop(&t,first,end);
+    let k = index_of(&w,&o,&t[first..e]);
+    if k == o.list.len()/OB {
+        cat(&mut found,b"no such obligation among ");
+        let ids = all_ids(&w,&o);
+        cat(&mut found,&ids);
+        return Some(false);
+    }
+    let second = after_word(&t,first,end);
+    if begins(&t,at,b"depends ") {
+        let l = ob_ledger::ledger(&mut w);
+        let row = o.list[OB*k+OB_ROW] as usize;
+        for j in 0usize..l.width {
+            if row == 0 || l.sets[(row-1)*l.width+j] == 0 { continue; }
+            if found.len() > 0 { cat(&mut found,b" "); }
+            let id = name_text(&w,l.entries[LEDGER*j+1]);
+            cat(&mut found,&id);
+        }
+        return Some(equal(&found,&t[second..end]));
+    }
+    if begins(&t,at,b"what ") {
+        let text = name_text(&w,o.list[OB*k+OB_WHAT]);
+        cat(&mut found,&text);
+        return Some(holds(&text,&t[second..end]));
+    }
+    if begins(&t,at,b"hint ") {
+        let name = hint_name(&w,o.list[OB*k+OB_HINT]);
+        cat(&mut found,&name);
+        return Some(equal(&name,&t[second..end]));
+    }
+    let text = ob_goals::goal_statement(&mut w,&o,k)?;
+    cat(&mut found,&text);
+    let want = unescaped(&t[second..end]);
+    if begins(&t,at,b"is ") { return Some(std::byte_index::compare(&text,&want) == 0); }
+    if begins(&t,at,b"has ") { return Some(holds(&text,&want)); }
+    if begins(&t,at,b"lacks ") { return Some(!holds(&text,&t[second..end])); }
+    if begins(&t,at,b"ends ") {
+        let size = end-second;
+        return Some(text.len() >= size && begins(&text,text.len()-size,&t[second..end]));
+    }
+    if begins(&t,at,b"times ") {
+        let third = after_word(&t,second,end);
+        let mut count = 0u64;
+        let mut from = find_from(&text,&t[third..end],0);
+        while from <= text.len() { count += 1; from = find_from(&text,&t[third..end],from+(end-third)); }
+        return Some(count == number(&t[second..word_stop(&t,second,end)]));
+    }
+    cat(&mut found,b"an unknown expectation");
+    Some(false)
+}
+
+fn defined(w: &mut World) -> Option<()> uses alloc { let text = ob_defs::defs_text(&mut w)?; Some(()) }
+
+fn run_case(t: &[u8], c: &Case, core: &[u8], n: &mut Tally) -> Option<()> uses alloc,io {
+    let mut rules = 2u64;
+    if begins(&t,c.wants,b"rules 1") { rules = 1; }
+    let mut w = ob_world::load(&core,rules)?;
+    let mut good = false;
+    let mut o = Obligations { list: vec_new() };
+    let mut checked = false;
+    match ob_contract::check(&mut w) { Some(_) => { checked = true; }, None => {}, }
+    let mut filled = false;
+    if checked { match ob_items::fill(&mut w,&mut o) { Some(_) => { filled = true; }, None => {}, } }
+    // A program without definitions has no goals either.
+    if filled { match defined(&mut w) { Some(_) => { good = true; }, None => {}, } }
+    let mut at = c.wants;
+    while at < c.end {
+        let end = line_end(&t,at);
+        if end == at || begins(&t,at,b"rules ") { at = next_line(&t,at); continue; }
+        n.checks += 1;
+        let refuse = begins(&t,at,b"refuse ");
+        if refuse || !good {
+            let code = name_text(&w,w.code);
+            let text = name_text(&w,w.message);
+            let mut found: Vec<u8> = vec_new();
+            if good { cat(&mut found,b"the program was accepted"); }
+            else { cat(&mut found,&code); cat(&mut found,b" "); cat(&mut found,&text); }
+            let first = after_word(&t,at,end);
+            let second = after_word(&t,first,end);
+            let fits = refuse && !good && equal(&code,&t[first..word_stop(&t,first,end)]) && holds(&text,&t[second..end]);
+            if !fits { wrong(&c,&t,at,end,&found,&mut n); }
+            at = next_line(&t,at);
+            continue;
+        }
+        let mut found: Vec<u8> = vec_new();
+        let mut fits = false;
+        match check(&mut w,&o,&t,at,end,&mut found) { Some(yes) => { fits = yes; }, None => {}, }
+        if !fits { wrong(&c,&t,at,end,&found,&mut n); }
+        at = next_line(&t,at);
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let t = read_file(&path)?;
+    let mut n = Tally { cases: 0, checks: 0, failed: 0 };
+    let mut at = first_case(&t);
+    // The program of a case, or of the last one that had a program.
+    let mut from = 0usize;
+    let mut to = 0usize;
+    while at < t.len() {
+        let c = case_at(&t,at);
+        n.cases += 1;
+        if c.stop > c.program { from = c.program; to = c.stop; }
+        let mut done = false;
+        match one(&t,&c,from,to,&mut n) { Some(_) => { done = true; }, None => {}, }
+        if !done { wrong(&c,&t,c.title,line_end(&t,c.title),b"a program that could not be read",&mut n); }
+        at = c.end;
+    }
+    if !finish(&n) { return None; }
+    Some(())
+}
+fn one(t: &[u8], c: &Case, from: usize, to: usize, n: &mut Tally) -> Option<()> uses alloc,io {
+    let core = assembled(&t[from..to])?;
+    run_case(&t,&c,&core,&mut n)
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"cases: failed\n"); assert false; },
+    }
+}
+
+// The order in which definitions are printed, from tests in crates/ukehi/src/defs.rs.
+// Each row lists what one type needs.
+fn order_of(w: &mut World, rows: &[u64], ends: &[usize]) -> Option<Vec<u64>> uses alloc {
+    let mut r = ob_defs::new_rows();
+    let mut k = 0usize;
+    for i in 0usize..ends.len() {
+        while k < ends[i] { ob_term::push(&mut r.flat,rows[k]); k += 1; }
+        ob_defs::close_row(&mut r);
+    }
+    ob_defs::ready_order(&mut w,&r,b"types")
+}
+fn ordered(w: &mut World, rows: &[u64], ends: &[usize]) -> Option<()> uses alloc { let order = order_of(&mut w,&rows,&ends)?; Some(()) }
+fn refused_order(rows: &[u64], ends: &[usize], text: &[u8]) -> Option<()> uses alloc {
+    let mut w = ob_world::new_world(1)?;
+    let mut done = false;
+    match ordered(&mut w,&rows,&ends) { Some(_) => { done = true; }, None => {}, }
+    let code = name_text(&w,w.code);
+    let found = name_text(&w,w.message);
+    assert !done && w.span == 0 && equal(&code,b"U0004") && equal(&found,&text);
+    Some(())
+}
+fn order_cases() -> Option<()> uses alloc {
+    let mut w = ob_world::new_world(1)?;
+    // A lower index is looked at again, and a need of the type itself is no need.
+    let rows = [0u64, 1, 2, 2, 2];
+    let ends = [3usize, 4, 5, 5];
+    let order = order_of(&mut w,&rows,&ends)?;
+    assert order.len() == 4;
+    assert order[0] == 2 && order[1] == 1 && order[2] == 0 && order[3] == 3;
+    let none: Vec<usize> = vec_new();
+    let empty = order_of(&mut w,&rows,&none)?;
+    assert empty.len() == 0 && !w.failed;
+    // A cycle, and a type that does not exist.
+    let cycle = [0u64, 2, 1];
+    let places = [0usize, 2, 3];
+    refused_order(&cycle,&places,b"the types have no dependency-ready order (a cycle)")?;
+    let missing = [18446744073709551615u64];
+    let one = [1usize];
+    refused_order(&missing,&one,b"the types reference a missing declaration")?;
+    Some(())
+}
+#[test]
+fn order_test() uses alloc { match order_cases() { Some(_) => {}, None => { assert false; }, } }

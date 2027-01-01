@@ -1,0 +1,106 @@
+use ml_extended::{exactly, ln_extended, log1p_extended, negated, whole};
+use ml_ibeta::{beta_tail, share};
+use ml_real::INFINITY;
+use ml_sum::{pair_add, pair_div, pair_mul, two_product, two_sum};
+
+fn beta(x: f64, a: f64, b: f64, upper: bool) -> Tail {
+    if x >= 1.0 {
+        return whole(!upper);
+    }
+    beta_tail(a, b, share(exactly(x), two_sum(1.0, -x)), upper)
+}
+
+/// The F distribution with twice `a` and twice `b` degrees of freedom.
+fn fisher(x: f64, a: f64, b: f64, upper: bool) -> Tail {
+    beta_tail(a, b, share(two_product(a, x), exactly(b)), upper)
+}
+
+fn binomial(k: f64, n: u64, odds: f64, upper: bool) -> Tail {
+    let trials = n as% f64;
+    if k >= trials {
+        return whole(!upper);
+    }
+    beta_tail(k + 1.0, trials - k, share(exactly(odds), exactly(1.0)), !upper)
+}
+
+fn count(family: Family, at: [f64; 3], x: f64, upper: bool) -> Tail {
+    let k = f64_floor(x);
+    if k >= 9007199254740992.0 {
+        return whole(!upper);
+    }
+    let n = k as% u64;
+    match family {
+        Family::Binomial(trials) => binomial(k, trials, at[0], upper),
+        Family::Poisson => ml_negative_binomial::tail(n, INFINITY, at[0], upper),
+        Family::NegativeBinomial => ml_negative_binomial::tail(n, at[0], at[1], upper),
+        _ => ml_geometric::tail(n, 1.0 / (1.0 + at[0]), upper),
+    }
+}
+
+fn positive(family: Family, at: [f64; 3], x: f64, upper: bool) -> Tail {
+    match family {
+        Family::Exponential => ml_weibull::tail(x, 1.0, at[0], upper),
+        Family::Gamma => ml_gamma_distribution::tail(x, at[0], at[1] / at[0], upper),
+        Family::ChiSquared => ml_gamma_distribution::tail(x, 0.5 * at[0], 2.0, upper),
+        Family::InverseGaussian => ml_inverse_gaussian::tail(x, at[0], at[1], upper),
+        Family::Beta => beta(x, at[0], at[1], upper),
+        // Without a limit of the second number it is a gamma distribution.
+        _ => if at[1] > 1e100 {
+            ml_gamma_distribution::tail(x, 0.5 * at[0], 2.0 / at[0], upper)
+        } else {
+            fisher(x, 0.5 * at[0], 0.5 * at[1], upper)
+        },
+    }
+}
+
+pub fn tail(family: Family, at: [f64; 3], x: f64, upper: bool) -> Tail {
+    if f64_abs(x) == INFINITY {
+        return whole((x < 0.0) == upper);
+    }
+    match family {
+        Family::Normal => ml_student_scaled::tail(x, INFINITY, at[0], at[1], upper),
+        Family::LogNormal => ml_student_scaled::tail(x, INFINITY, at[0], at[1], upper),
+        Family::Student => ml_student_scaled::tail(x, at[2], at[0], at[1], upper),
+        Family::Logistic => ml_logistic::tail(x, at[0], at[1], upper),
+        Family::Gumbel => ml_gumbel::tail(x, at[0], at[1], upper),
+        Family::GumbelSmallest => ml_gumbel_smallest::tail(x, at[0], at[1], upper),
+        Family::Weibull => ml_gumbel_smallest::tail(x, at[0], at[1], upper),
+        Family::Cauchy => ml_cauchy::tail(x, at[0], at[1], upper),
+        Family::ExtremeValue => ml_extreme_value::tail(x, at[2], at[0], at[1], upper),
+        _ => if ml_fit_family::is_count(family) {
+            if x < 0.0 { whole(upper) } else { count(family, at, x, upper) }
+        } else if x <= 0.0 {
+            whole(upper)
+        } else {
+            positive(family, at, x, upper)
+        },
+    }
+}
+
+fn ln_of(t: Tail) -> Pair {
+    if !(t.factor.hi > 0.0) || t.log.hi == -INFINITY {
+        return exactly(-INFINITY);
+    }
+    pair_add(t.log, ln_extended(t.factor))
+}
+
+pub fn ln_between(family: Family, at: [f64; 3], low: f64, high: f64) -> Pair {
+    let below = ln_of(tail(family, at, low, false));
+    if below.hi == -INFINITY {
+        return ln_of(tail(family, at, high, false));
+    }
+    let above = ln_of(tail(family, at, high, true));
+    if above.hi == -INFINITY {
+        return ln_of(tail(family, at, low, true));
+    }
+    // The difference of the two smaller probabilities, which are those on the side of the
+    // interval away from the median.
+    let upper: bool = below.hi > -0.69;
+    let all = ln_of(tail(family, at, if upper { low } else { high }, upper));
+    let part = pair_add(if upper { above } else { below }, negated(all));
+    if !(part.hi < 0.0) {
+        return exactly(-INFINITY);
+    }
+    let rest = if part.hi < -700.0 { exactly(0.0) } else { ml_family_parts::power(part) };
+    pair_add(all, log1p_extended(negated(rest)))
+}

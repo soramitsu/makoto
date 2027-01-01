@@ -1,0 +1,87 @@
+use ml_error::Error;
+use ml_outlier::{Flagged, Side, covers};
+use ml_outlier_steps::Step;
+
+/// Tests for outliers in normal data: Grubbs' test for one, and the generalized extreme
+/// studentized deviate (ESD) procedure of Rosner for up to a given number of them.
+///
+/// Both rest on `R = max |x - mean| / s` with the sample standard deviation `s`, and on its
+/// critical value for `n` values at the level `alpha`,
+///
+///     (n - 1) t / sqrt(n (n - 2 + t^2)),
+///
+/// where `t` is exceeded with probability `alpha / (2 n)` by Student's t with `n - 2` degrees
+/// of freedom, from `ml_student::sf_quantile`. It is `alpha / n` when one side is tested. The
+/// bound is that of Bonferroni, so the level is at most `alpha`, and close to it.
+///
+/// Grubbs' test asks once. Two outliers near each other raise `s` so much that neither is found.
+/// The ESD procedure takes the most extreme value away, up to `most` times, and compares each `R`
+/// with the critical value for the values that were left. **The number of outliers is the
+/// largest `i` for which the `i`-th comparison succeeds**, whether or not earlier ones did.
+/// The values taken away in the first `i` steps are the outliers.
+///
+/// When all remaining values are equal the procedure stops, because none of them is extreme.
+/// For values equally far from the mean, and for equal values, the lowest row goes first.
+///
+/// The level is that of data which are normal apart from the outliers. For skewed data a flag
+/// says that the data are not normal, and no more. The critical values of the later steps are an
+/// approximation: `../outlier_tests` counts how often clean data are flagged.
+///
+/// Missing values and errors are treated as in `ml_outlier_single`. At least three values are
+/// needed, and `alpha` must be between 0 and 1.
+
+pub struct Deviates {
+    /// For `grubbs` the scores are the distances from the mean in standard deviations of all
+    /// values, and at most one row is flagged. For a test of one side the values on the other
+    /// side of the mean have the score 0.
+    ///
+    /// For `extreme_deviates` they are the same distances with the mean and the deviation of
+    /// the rows that were not flagged, and the threshold is the critical value for those rows.
+    /// The flags come from the steps. A row that is not flagged can have a score above the
+    /// threshold only when `full` holds.
+    pub flagged: Flagged,
+    /// The comparisons in their order.
+    pub steps: Vec<Step>,
+    /// As many outliers were found as were allowed, so there may be more.
+    pub full: bool,
+}
+
+/// How many outliers to allow when nothing better is known: a tenth of `n` values, at least 1
+/// and at most 100.
+pub fn usual_most(n: usize) -> usize
+    ensures result >= 1
+    ensures result <= 100;
+
+example usual_most(250) == 25;
+example usual_most(250) != 0;
+
+/// Grubbs' test.
+pub fn grubbs(xs: &[f64], side: Side, alpha: f64) -> Result<Deviates, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, xs.len()),
+        Err(_) => true,
+    };
+
+pub fn grubbs_present(xs: &[f64], side: Side, alpha: f64) -> Result<Deviates, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, xs.len()),
+        Err(_) => true,
+    };
+
+/// The generalized ESD procedure for at most `most` outliers. `Error::Domain` unless `most` is
+/// at least 1 and at most two less than the number of values.
+pub fn extreme_deviates(xs: &[f64], most: usize, alpha: f64) -> Result<Deviates, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, xs.len()),
+        Err(_) => true,
+    };
+
+pub fn extreme_deviates_present(xs: &[f64], most: usize, alpha: f64) -> Result<Deviates, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, xs.len()),
+        Err(_) => true,
+    };

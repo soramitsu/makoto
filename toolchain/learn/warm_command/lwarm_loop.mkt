@@ -1,0 +1,440 @@
+// The checked search that a warm start changes. It is recognized from the
+// binding that the function returns and the exit condition of its loop. The
+// proposals keep the guard, the updates and the proof annotations of the
+// source. The normal checker must admit each of them, with its first state.
+//
+// Interface
+//   parse(source, name, problem) -> Loop
+//                         the search in the public function with this name.
+//                         `problem` stays empty on success and has the whole
+//                         message of a refusal otherwise
+//   strategies(l) -> Vec<usize>
+//                         the ways to use a predictor, in the order of trial
+//   word(strategy)        its name in reports
+//   signature(l, name)    `fn name(...) -> T` for a predictor
+//   body(l, predictor, strategy)
+//                         the new body of the search with its braces
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use syn_ast::Ast;
+use syn_ast::get;
+
+pub const DIRECT: usize = 0;
+pub const BOUNDED: usize = 1;
+pub const GUARDED: usize = 2;
+pub const COLD_FIRST: usize = 3;
+
+pub struct Loop {
+    pub parameters: List,
+    pub candidate: Vec<u8>,
+    // The parameter that ends the search, and the condition as written.
+    pub target: Vec<u8>,
+    pub guard: Vec<u8>,
+    // From behind the name of the function to the end of its result type.
+    header: Vec<u8>,
+    // The body, where its candidate is initialized and declared.
+    source: Vec<u8>,
+    lo: usize, hi: usize, declared: usize,
+    projection: Vec<u8>
+}
+
+const SHAPE: [u8; 79] = b"warm start expects a mutable candidate, a while loop and the returned candidate";
+
+fn outer(a: &Ast, expression: usize) -> usize {
+    let mut e = expression;
+    while syn_ast::kind(&a,e) == syn_ast::PAREN { e = get(&a,e,syn_ast::OPERAND); }
+    e
+}
+
+// The text id of a plain name, or 0. Equal names have equal ids.
+fn variable(a: &Ast, expression: usize) -> usize {
+    let e = outer(&a,expression);
+    if syn_ast::kind(&a,e) != syn_ast::PATH || get(&a,e,syn_ast::PATH_PREFIX) != 0 { return 0; }
+    syn_ast::name(&a,get(&a,e,syn_ast::PATH_NAME))
+}
+
+// A code for each type with the operator `>`, or 0.
+fn ordered(a: &Ast, ty: usize) -> usize {
+    let kind = syn_ast::kind(&a,ty);
+    if kind == syn_ast::TY_INT { return get(&a,ty,syn_ast::TY_INT_TYPE); }
+    if kind != syn_ast::PATH || get(&a,ty,syn_ast::PATH_PREFIX) != 0 { return 0; }
+    let name = get(&a,ty,syn_ast::PATH_NAME);
+    if syn_ast::named(&a,name,b"BigInt") { return syn_ast::BIG_INT; }
+    if syn_ast::named(&a,name,b"BigUint") { return syn_ast::BIG_UINT; }
+    0
+}
+
+fn is_uint(a: &Ast, module: usize) -> bool {
+    syn_ast::named(&a,module,b"uint") || syn_ast::named(&a,module,b"std::uint")
+}
+
+fn uint_path(a: &Ast, path: usize) -> bool {
+    let module = get(&a,path,syn_ast::PATH_PREFIX);
+    module == 0 || is_uint(&a,module)
+}
+
+// The checked signature establishes which type this U256 is.
+fn is_integer(a: &Ast, ty: usize) -> bool {
+    if ordered(&a,ty) != 0 { return true; }
+    syn_ast::kind(&a,ty) == syn_ast::PATH && uint_path(&a,ty)
+        && syn_ast::named(&a,get(&a,ty,syn_ast::PATH_NAME),b"U256")
+}
+
+fn imports_lt(a: &Ast, items: usize) -> bool {
+    for i in 0usize..syn_ast::len(&a,items) {
+        let item = syn_ast::item(&a,items,i);
+        if syn_ast::kind(&a,item) != syn_ast::USE_ITEM { continue; }
+        if !is_uint(&a,get(&a,item,syn_ast::USE_MODULE)) { continue; }
+        let names = get(&a,item,syn_ast::USE_NAMES);
+        for k in 0usize..syn_ast::len(&a,names) {
+            if syn_ast::named(&a,syn_ast::item(&a,names,k),b"lt") { return true; }
+        }
+    }
+    false
+}
+
+fn is_lt(a: &Ast, path: usize, items: usize) -> bool {
+    syn_ast::named(&a,get(&a,path,syn_ast::PATH_NAME),b"lt") && uint_path(&a,path)
+        && (get(&a,path,syn_ast::PATH_PREFIX) != 0 || imports_lt(&a,items))
+}
+
+fn is_parameter(a: &Ast, parameters: usize, name: usize) -> bool {
+    for i in 0usize..syn_ast::len(&a,parameters) {
+        let one = syn_ast::item(&a,parameters,i);
+        if syn_ast::name(&a,get(&a,one,syn_ast::PARAM_NAME)) == name { return true; }
+    }
+    false
+}
+
+// The parameter that an expression names, or 0. A checked cast keeps the
+// value. A wrapping cast could change where the search stops.
+fn limit(a: &Ast, expression: usize, parameters: usize) -> usize {
+    let mut e = outer(&a,expression);
+    while syn_ast::kind(&a,e) == syn_ast::CAST && get(&a,e,syn_ast::CAST_WRAP) == 0 {
+        e = outer(&a,get(&a,e,syn_ast::CAST_EXPR));
+    }
+    let name = variable(&a,e);
+    if name != 0 && is_parameter(&a,parameters,name) { return name; }
+    0
+}
+
+const ABSENT: usize = 0;
+const READ: usize = 1;
+const UNSUPPORTED: usize = 2;
+
+fn either(x: usize, y: usize) -> usize { if x > y { x } else { y } }
+
+// Whether an expression reads the candidate. Only guards that read scalar
+// values are copied. A block can shadow the candidate, and a call with a
+// mutable argument can change it.
+fn reads(a: &Ast, expression: usize, candidate: usize) -> usize {
+    let e = outer(&a,expression);
+    let kind = syn_ast::kind(&a,e);
+    if kind == syn_ast::PATH {
+        if variable(&a,e) == candidate { return READ; }
+        return ABSENT;
+    }
+    if kind == syn_ast::INT || kind == syn_ast::INT_BOUND || kind == syn_ast::BOOL { return ABSENT; }
+    if kind == syn_ast::FIELD { return reads(&a,get(&a,e,syn_ast::BASE),candidate); }
+    if kind == syn_ast::CAST { return reads(&a,get(&a,e,syn_ast::CAST_EXPR),candidate); }
+    if kind == syn_ast::UNARY { return reads(&a,get(&a,e,syn_ast::UNARY_OPERAND),candidate); }
+    if kind == syn_ast::BINARY {
+        let left = reads(&a,get(&a,e,syn_ast::BINARY_LEFT),candidate);
+        let right = reads(&a,get(&a,e,syn_ast::BINARY_RIGHT),candidate);
+        return either(left,right);
+    }
+    if kind != syn_ast::CALL { return UNSUPPORTED; }
+    let mut found = ABSENT;
+    let args = get(&a,e,syn_ast::CALL_ARGS);
+    for i in 0usize..syn_ast::len(&a,args) {
+        let arg = syn_ast::item(&a,args,i);
+        if get(&a,arg,syn_ast::ARG_BORROW) == syn_ast::BORROW_MUT { return UNSUPPORTED; }
+        let one = reads(&a,get(&a,arg,syn_ast::ARG_EXPR),candidate);
+        found = either(found,one);
+    }
+    found
+}
+
+#[derive(Copy)]
+struct Pair { left: usize, right: usize }
+
+// The two sides of a guard, or 0 for another condition.
+fn sides(a: &Ast, condition: usize, items: usize) -> Pair {
+    let none = Pair { left: 0, right: 0 };
+    let e = outer(&a,condition);
+    let kind = syn_ast::kind(&a,e);
+    if kind == syn_ast::BINARY {
+        let op = get(&a,e,syn_ast::BINARY_OP);
+        if op != syn_ast::OP_GT && op != syn_ast::OP_LT { return none; }
+        return Pair { left: get(&a,e,syn_ast::BINARY_LEFT), right: get(&a,e,syn_ast::BINARY_RIGHT) };
+    }
+    if kind != syn_ast::CALL || get(&a,e,syn_ast::CALL_GENERICS) != 0 { return none; }
+    if !is_lt(&a,get(&a,e,syn_ast::CALL_CALLEE),items) { return none; }
+    let args = get(&a,e,syn_ast::CALL_ARGS);
+    if syn_ast::len(&a,args) != 2 { return none; }
+    let x = syn_ast::item(&a,args,0);
+    let y = syn_ast::item(&a,args,1);
+    if get(&a,x,syn_ast::ARG_BORROW) != syn_ast::BORROW_NONE
+        || get(&a,y,syn_ast::ARG_BORROW) != syn_ast::BORROW_NONE { return none; }
+    Pair { left: get(&a,x,syn_ast::ARG_EXPR), right: get(&a,y,syn_ast::ARG_EXPR) }
+}
+
+// The parameter on one side when the other side reads the candidate.
+fn threshold(a: &Ast, score: usize, bound: usize, candidate: usize, parameters: usize) -> usize {
+    let name = limit(&a,bound,parameters);
+    if name == 0 || reads(&a,score,candidate) != READ { return 0; }
+    name
+}
+
+fn public_function(a: &Ast, items: usize, name: &[u8]) -> usize {
+    for i in 0usize..syn_ast::len(&a,items) {
+        let item = syn_ast::item(&a,items,i);
+        if syn_ast::kind(&a,item) != syn_ast::FN_ITEM { continue; }
+        if get(&a,item,syn_ast::ITEM_PUB) == 0 || get(&a,item,syn_ast::ITEM_GENERICS) != 0 { continue; }
+        if syn_ast::named(&a,get(&a,item,syn_ast::ITEM_NAME),&name) { return item; }
+    }
+    0
+}
+
+// Parameters passed by value cannot change in Makoto. Without references the
+// limit stays the same even when the search changes other locals.
+fn integers(a: &Ast, function: usize) -> bool {
+    if !is_integer(&a,get(&a,function,syn_ast::FN_RET)) { return false; }
+    let parameters = get(&a,function,syn_ast::FN_PARAMS);
+    for i in 0usize..syn_ast::len(&a,parameters) {
+        let one = syn_ast::item(&a,parameters,i);
+        if get(&a,one,syn_ast::PARAM_GHOST) != 0
+            || !is_integer(&a,get(&a,one,syn_ast::PARAM_TYPE)) { return false; }
+    }
+    true
+}
+
+// Read the tokens up to the end of the loop, with all nested expressions. A
+// return, a break or `?` could leave it without the exit test.
+fn leaves_early(text: &[u8]) -> bool uses alloc {
+    let mut tree = syn_ast::ast();
+    let mut faults = diag::diagnostics();
+    let tokens = syn_lex::lex(&mut tree,&mut faults,&text,0);
+    for i in 0usize..syn_lex::count(&tokens) {
+        let kind = syn_lex::kind(&tokens,i);
+        if kind == syn_lex::KW_RETURN || kind == syn_lex::KW_BREAK || kind == syn_lex::P_QUESTION { return true; }
+    }
+    false
+}
+
+// Immutable declarations that hide neither a parameter nor the candidate.
+fn plain_setup(a: &Ast, statements: usize, count: usize, parameters: usize, candidate: usize) -> bool {
+    for i in 0usize..count {
+        let s = syn_ast::item(&a,statements,i);
+        if syn_ast::kind(&a,s) != syn_ast::LET || get(&a,s,syn_ast::LET_MUT) != 0 { return false; }
+        let name = syn_ast::name(&a,get(&a,s,syn_ast::LET_NAME));
+        if name == candidate || is_parameter(&a,parameters,name) { return false; }
+    }
+    true
+}
+
+fn has_type(a: &Ast, parameters: usize, name: usize, ty: usize) -> bool {
+    for i in 0usize..syn_ast::len(&a,parameters) {
+        let one = syn_ast::item(&a,parameters,i);
+        if syn_ast::name(&a,get(&a,one,syn_ast::PARAM_NAME)) == name
+            && ordered(&a,get(&a,one,syn_ast::PARAM_TYPE)) == ty { return true; }
+    }
+    false
+}
+
+fn put_name(out: &mut Vec<u8>, a: &Ast, name: usize) uses alloc { put(&mut out,&a.texts[name]); }
+
+// A loop often needs `candidate <= input` to subtract. Clamp a prediction to
+// such bounds only when they are parameters of the same ordered type. U256
+// is a record without `>`.
+fn project(out: &mut Vec<u8>, a: &Ast, clauses: usize, parameters: usize, candidate: usize, ty: usize) uses alloc {
+    if ty == 0 { return; }
+    for i in 0usize..syn_ast::len(&a,clauses) {
+        let clause = syn_ast::item(&a,clauses,i);
+        if syn_ast::kind(&a,clause) != syn_ast::INVARIANT { continue; }
+        let e = outer(&a,get(&a,clause,syn_ast::CLAUSE_EXPR));
+        if syn_ast::kind(&a,e) != syn_ast::BINARY { continue; }
+        let op = get(&a,e,syn_ast::BINARY_OP);
+        if op != syn_ast::OP_LE && op != syn_ast::OP_GE { continue; }
+        let left = variable(&a,get(&a,e,syn_ast::BINARY_LEFT));
+        let right = variable(&a,get(&a,e,syn_ast::BINARY_RIGHT));
+        if left == 0 || right == 0 { continue; }
+        let low = if op == syn_ast::OP_LE { left } else { right };
+        let high = if op == syn_ast::OP_LE { right } else { left };
+        if low != candidate && high != candidate { continue; }
+        let bound = if low == candidate { high } else { low };
+        if !has_type(&a,parameters,bound,ty) { continue; }
+        put(&mut out,b"\n    if ");
+        put_name(&mut out,&a,low);
+        put(&mut out,b" > ");
+        put_name(&mut out,&a,high);
+        put(&mut out,b" { ");
+        put_name(&mut out,&a,candidate);
+        put(&mut out,b" = ");
+        put_name(&mut out,&a,bound);
+        put(&mut out,b"; }");
+    }
+}
+
+pub fn empty() -> Loop uses alloc {
+    let names = cert_text::list();
+    Loop { parameters: names, candidate: vec_new(), target: vec_new(), guard: vec_new(), header: vec_new(),
+           source: vec_new(), lo: 0, hi: 0, declared: 0, projection: vec_new() }
+}
+
+fn put_span(out: &mut Vec<u8>, a: &Ast, source: &[u8], node: usize) uses alloc {
+    let lo = syn_ast::lo(&a,node);
+    let hi = syn_ast::hi(&a,node);
+    put(&mut out,&source[lo..hi]);
+}
+
+// The function is found. Read its body.
+fn body_of(l: &mut Loop, a: &Ast, source: &[u8], items: usize, function: usize, problem: &mut Vec<u8>) uses alloc {
+    let parameters = get(&a,function,syn_ast::FN_PARAMS);
+    let block = get(&a,function,syn_ast::FN_BODY);
+    if block == 0 { put(&mut problem,b"missing search body"); return; }
+    let statements = get(&a,block,syn_ast::BLOCK_STATEMENTS);
+    let mut count = syn_ast::len(&a,statements);
+    let mut returned = get(&a,block,syn_ast::BLOCK_TAIL);
+    if returned == 0 && count > 0 {
+        let last = syn_ast::item(&a,statements,count-1);
+        if syn_ast::kind(&a,last) == syn_ast::RETURN {
+            returned = get(&a,last,syn_ast::RETURN_VALUE);
+            count -= 1;
+        }
+    }
+    if returned == 0 || count < 2 { put(&mut problem,&SHAPE); return; }
+    let seed = syn_ast::item(&a,statements,count-2);
+    let search = syn_ast::item(&a,statements,count-1);
+    if syn_ast::kind(&a,seed) != syn_ast::LET || syn_ast::kind(&a,search) != syn_ast::WHILE {
+        put(&mut problem,&SHAPE);
+        return;
+    }
+    let candidate = syn_ast::name(&a,get(&a,seed,syn_ast::LET_NAME));
+    if get(&a,seed,syn_ast::LET_MUT) == 0 || variable(&a,returned) != candidate
+        || get(&a,search,syn_ast::WHILE_PATTERN) != 0 { put(&mut problem,&SHAPE); return; }
+    if is_parameter(&a,parameters,candidate) || !plain_setup(&a,statements,count-2,parameters,candidate) {
+        put(&mut problem,b"warm start permits only unshadowed immutable setup before the candidate");
+        return;
+    }
+    let start = syn_ast::lo(&a,block);
+    let end = syn_ast::hi(&a,search);
+    if leaves_early(&source[start..end]) {
+        put(&mut problem,b"warm start requires the while guard to be the only search exit");
+        return;
+    }
+    let condition = get(&a,search,syn_ast::WHILE_COND);
+    let both = sides(&a,condition,items);
+    let mut target = 0usize;
+    if both.left != 0 {
+        target = threshold(&a,both.left,both.right,candidate,parameters);
+        if target == 0 { target = threshold(&a,both.right,both.left,candidate,parameters); }
+    }
+    if target == 0 {
+        put(&mut problem,b"warm start expects a while guard comparing the candidate's score and a target parameter with >, < or uint::lt");
+        return;
+    }
+    let ty = ordered(&a,get(&a,function,syn_ast::FN_RET));
+    project(&mut l.projection,&a,get(&a,search,syn_ast::LOOP_CLAUSES),parameters,candidate,ty);
+    for i in 0usize..syn_ast::len(&a,parameters) {
+        let one = get(&a,syn_ast::item(&a,parameters,i),syn_ast::PARAM_NAME);
+        let name = syn_ast::name(&a,one);
+        cert_text::push(&mut l.parameters,&a.texts[name]);
+    }
+    put_name(&mut l.candidate,&a,candidate);
+    put_name(&mut l.target,&a,target);
+    put_span(&mut l.guard,&a,&source,condition);
+    let from = syn_ast::hi(&a,get(&a,function,syn_ast::ITEM_NAME));
+    let to = syn_ast::hi(&a,get(&a,function,syn_ast::FN_RET));
+    put(&mut l.header,&source[from..to]);
+    put_span(&mut l.source,&a,&source,block);
+    let first = get(&a,seed,syn_ast::LET_VALUE);
+    l.lo = syn_ast::lo(&a,first)-start;
+    l.hi = syn_ast::hi(&a,first)-start;
+    l.declared = syn_ast::hi(&a,seed)-start;
+}
+
+pub fn parse(source: &[u8], name: &[u8], problem: &mut Vec<u8>) -> Loop uses alloc {
+    let mut l = empty();
+    let mut parser = syn_parse::parser();
+    let mut readable = std::utf8::valid(&source);
+    let mut file = 0usize;
+    if readable {
+        file = syn_parse::parse(&mut parser,&source,0,syn_ast::ROLE_IMPL);
+        readable = diag::error_count(&parser.diags) == 0;
+    }
+    if !readable {
+        put(&mut problem,b"cannot parse implementation of ");
+        put(&mut problem,&name);
+        return l;
+    }
+    let items = get(&parser.tree,file,syn_ast::FILE_ITEMS);
+    let function = public_function(&parser.tree,items,&name);
+    if function == 0 { put(&mut problem,b"warm start requires a public non-generic function"); return l; }
+    if get(&parser.tree,function,syn_ast::FN_RET) == 0 {
+        put(&mut problem,b"warm start requires an integer result");
+        return l;
+    }
+    if !integers(&parser.tree,function) {
+        put(&mut problem,b"warm start requires by-value integer parameters and an integer result");
+        return l;
+    }
+    body_of(&mut l,&parser.tree,&source,items,function,&mut problem);
+    l
+}
+
+pub fn strategies(l: &Loop) -> Vec<usize> uses alloc {
+    let mut all: Vec<usize> = vec_new();
+    cert_text::cell(&mut all,DIRECT);
+    if l.projection.len() > 0 { cert_text::cell(&mut all,BOUNDED); }
+    cert_text::cell(&mut all,GUARDED);
+    cert_text::cell(&mut all,COLD_FIRST);
+    all
+}
+
+pub fn word(strategy: usize) -> Vec<u8> uses alloc { cert_text::word(b"direct bounded guarded cold-first",strategy) }
+
+pub fn signature(l: &Loop, name: &[u8]) -> Vec<u8> uses alloc { fill(b"fn {}{}",&name,&l.header,b"") }
+
+fn call(l: &Loop, predictor: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&predictor);
+    put(&mut out,b"(");
+    for i in 0usize..cert_text::entries(&l.parameters) {
+        if i > 0 { put(&mut out,b", "); }
+        let name = cert_text::entry(&l.parameters,i);
+        put(&mut out,&name);
+    }
+    put(&mut out,b")");
+    out
+}
+
+pub fn body(l: &Loop, predictor: &[u8], strategy: usize) -> Vec<u8> uses alloc {
+    let seed = call(&l,&predictor);
+    let mut out: Vec<u8> = vec_new();
+    let size = l.source.len();
+    if strategy == COLD_FIRST {
+        // No prediction when the first guess already meets this limit.
+        put(&mut out,&l.source[0..l.declared]);
+        let hit = fill(b"\n    if !({}) { return {}; }",&l.guard,&l.candidate,b"");
+        put(&mut out,&hit);
+        let next = fill(b"\n    {} = {};",&l.candidate,&seed,b"");
+        put(&mut out,&next);
+        put(&mut out,&l.projection);
+        put(&mut out,&l.source[l.declared..size]);
+        return out;
+    }
+    put(&mut out,&l.source[0..l.lo]);
+    put(&mut out,&seed);
+    put(&mut out,&l.source[l.hi..l.declared]);
+    if strategy != DIRECT { put(&mut out,&l.projection); }
+    if strategy == GUARDED {
+        // Even a hit has to establish every invariant of the loop. After a
+        // miss the search starts where it did before.
+        let back = fill(b"\n    if {} { {} = {}; }",&l.guard,&l.candidate,&l.source[l.lo..l.hi]);
+        put(&mut out,&back);
+    }
+    put(&mut out,&l.source[l.declared..size]);
+    out
+}

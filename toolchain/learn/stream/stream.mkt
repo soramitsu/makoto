@@ -1,0 +1,74 @@
+// A stream model prefixes a sequence model with [source, scale, bias].
+// The signed bias is stored in two's complement. No horizons means that
+// training may use only the raw input statistics or a constant count.
+pub fn fit_graph(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                 edges: usize, hops: usize, width: usize, channels: usize,
+                 horizons: &[usize]) -> Option<Vec<u64>> uses alloc {
+    sequence::train_graph(&graphs,&labels,&lengths,nodes,edges,hops,width,channels,sequence::COUNT,&horizons)
+}
+
+pub fn fit_tree(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                lengths: &[usize], width: usize, channels: usize,
+                horizons: &[usize]) -> Option<Vec<u64>> uses alloc {
+    sequence::train_tree(&nodes,fields,links,&roots,&labels,&lengths,width,channels,sequence::COUNT,&horizons)
+}
+
+// On success the state is independent of both input and model. The
+// caller can read a prefix using rows::next, then skip or collect the rest.
+pub fn open(input: &[u64], model: &[u64], horizon: Option<usize>,
+            state: &mut [u64]) -> Option<usize> uses alloc {
+    if state.len() != rows::STATE { return None; }
+    state[0] = 0;
+    state[1] = 0;
+    if model.len() < 3 { return None; }
+    let mut ctx = [0u8;4];
+    let width = sequence::encode(&input,&model[3..model.len()],&mut ctx)?;
+    let start = model.len()-decoder::WORDS;
+    let graph = start == 3+sequence::GRAPH;
+    let fields = if graph { model[3+357] as usize } else { model[3+140] as usize };
+    let links = if graph { 0usize } else { model[3+141] as usize };
+    let n = count::predict(&model[0..3],&input,fields,links,horizon)?;
+    if !rows::new(&model[start..model.len()],&ctx[0..width],n,&mut state) { return None; }
+    Some(n)
+}
+
+pub fn predict(input: &[u64], model: &[u64], horizon: Option<usize>,
+               bulk: bool) -> Option<Vec<u8>> uses alloc {
+    let mut state = [0u64;86];
+    open(&input,&model,horizon,&mut state)?;
+    rows::rest(&mut state,bulk)
+}
+
+// The count is exact. Reserve the table before decoding, then copy
+// each row once without materializing an intermediate flat buffer.
+pub fn predict_rows(input: &[u64], model: &[u64], horizon: Option<usize>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut state = [0u64;86];
+    let n = open(&input,&model,horizon,&mut state)?;
+    let channels = model[model.len()-decoder::WORDS+1] as usize;
+    let mut table: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut table,n) { return None; }
+    let mut bytes = [0u8;8];
+    for i in 0usize..n {
+        let mut row: Vec<u8> = vec_new();
+        if !vec_try_reserve(&mut row,channels) || !rows::next(&mut state,&mut bytes) { return None; }
+        vec_extend_from_slice(&mut row,&bytes[0..channels]);
+        vec_push(&mut table,row);
+    }
+    Some(table)
+}
+
+pub fn at(input: &[u64], model: &[u64], horizon: Option<usize>,
+          index: usize, out: &mut [u8]) -> Option<usize> uses alloc {
+    let mut state = [0u64;86];
+    let n = open(&input,&model,horizon,&mut state)?;
+    if !rows::nth(&mut state,index,&mut out) { return None; }
+    Some(n)
+}
+
+// Restart the count and decoder for every absolute root, even for an
+// empty span of output bytes. Offsets end with the total byte count.
+pub fn predict_forest(nodes: &[u64], roots: &[usize], model: &[u64], horizons: &[usize],
+                      offsets: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    if model.len() != 3+sequence::TREE+decoder::WORDS { return None; }
+    sequence::forest_outputs(&nodes,&roots,&model[3..model.len()],&mut offsets,&model[0..3],&horizons)
+}

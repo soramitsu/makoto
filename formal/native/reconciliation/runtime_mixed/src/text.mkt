@@ -1,0 +1,123 @@
+// Numbers and lines of the text exchanged with the compiled test.
+use std::bytes::copy;
+
+pub fn extend(out: &mut Vec<u8>, s: &[u8]) -> bool {
+    let before = out.len();
+    if s.len() > usize::MAX-before { return false; }
+    for i in 0usize..s.len() {
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return false; }
+        vec_push(&mut out,s[i]);
+    }
+    out.len() == before+s.len()
+}
+
+pub fn split(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..s.len()
+        invariant from <= i
+    {
+        if s[i] == 44 {
+            let part = copy(&s[from..i])?;
+            let ready = vec_try_reserve(&mut out,1);
+            if !ready { return None; }
+            vec_push(&mut out,part);
+            from = i+1;
+        }
+    }
+    let last = copy(&s[from..s.len()])?;
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,last);
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn digit(n: u8) -> u8 {
+    if n < 10 { 48+n } else if n < 16 { 87+n } else { 63 }
+}
+
+pub fn hexadecimal(out: &mut Vec<u8>, n: BigInt) -> bool {
+    let before = out.len();
+    let ready = vec_try_reserve(&mut out,2);
+    if !ready { return false; }
+    if n < 0 { vec_push(&mut out,45); }
+    if n == 0 { vec_push(&mut out,48); return out.len() > before; }
+    let mut words: Vec<u64> = vec_new();
+    let mut left = if n < 0 { -n } else { n };
+    let mut most = 0u64;
+    while left > 0
+        decreases left
+    {
+        let high = left/18446744073709551616;
+        let low = left-high*18446744073709551616;
+        if low < 0 || low > 18446744073709551615 || high >= left { return false; }
+        let ready = vec_try_reserve(&mut words,1);
+        if !ready { return false; }
+        most = low as u64;
+        vec_push(&mut words,most);
+        left = high;
+    }
+    let mut started = false;
+    let count = words.len();
+    for k in 0usize..count {
+        let at = count-(k+1);
+        if at >= words.len() { return false; }
+        let word = words[at];
+        for d in 0u32..16u32 {
+            let nibble = ((word >> (60-4*d)) & 15) as u8;
+            if nibble > 0 { started = true; }
+            if started {
+                let ready = vec_try_reserve(&mut out,1);
+                if !ready { return false; }
+                vec_push(&mut out,digit(nibble));
+            }
+        }
+    }
+    out.len() > before
+}
+
+fn value(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { c-48 } else if c >= 97 && c <= 102 { c-87 } else { 255 }
+}
+
+pub fn parse(s: &[u8]) -> Option<BigInt> {
+    let start = if s.len() > 0 && s[0] == 45 { 1usize } else { 0usize };
+    if start >= s.len() || s.len() > 4096 { return None; }
+    if s[start] == 48 && s.len() > 1 { return None; }
+    let mut n: BigInt = 0;
+    let mut part = 0u64;
+    let mut size = 0u32;
+    for i in start..s.len()
+        invariant size < 15
+    {
+        let d = value(s[i]);
+        if d > 15 { return None; }
+        part = ((part & 1152921504606846975) << 4) | (d as u64);
+        size += 1;
+        if size == 15 {
+            n = n*1152921504606846976+(part as BigInt);
+            part = 0;
+            size = 0;
+        }
+    }
+    if size > 0 && size < 15 {
+        let one: BigInt = 1;
+        n = n*(one << (4*size))+(part as BigInt);
+    }
+    Some(if start == 1 { -n } else { n })
+}
+
+pub fn line_end(s: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < s.len()
+        invariant at <= i
+        invariant at <= s.len() ==> i <= s.len()
+        decreases s.len()-i
+    {
+        if s[i] == 10 { return i; }
+        i += 1;
+    }
+    i
+}

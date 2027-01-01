@@ -1,0 +1,261 @@
+; Indexed inductive propositions. All recursive proofs are the unique
+; empty set, including the values of function-valued proof fields.
+; Labels and their recursive slots need not lie in a common universe.
+(def IPZero IFn (fn p V VEmpty))
+(def IPAllowed (-> V V Prop) (fn i V a V (IAdmit i a IPZero)))
+(def IPChild (-> V V V) (fn a V (IIndex a IPZero)))
+(def IPArgs (-> (-> V Prop) V Prop)
+  (fn X (-> V Prop) a V (Pi p V (-> (mem p (ISlots a)) (X (IPChild a p))))))
+(def IPClosed (-> (-> V Prop) Prop)
+  (fn X (-> V Prop) (Pi i V a V (-> (IPAllowed i a) (IPArgs X a) (X i)))))
+(def IPLeast (-> V Prop) (fn i V (Pi X (-> V Prop) (-> (IPClosed X) (X i)))))
+(def IPFamily (-> V V) (fn i V (VQTruth (IPLeast i))))
+(thm IPFormation (-> VTheory (Pi i V (mem (IPFamily i) VProp)))
+  (fn t VTheory i V (VQIsProp t (IPLeast i))))
+(thm IPZeroCode (-> VTheory (Pi a V (VEq (ICode a IPZero) VEmpty)))
+  (fn t VTheory a V (VZeroTrace t (ISlots a) IPZero
+    (fn p V hp (mem p (ISlots a)) (VRefl VEmpty)))))
+(thm IPLeastIn (IPClosed IPLeast)
+  (fn i V a V ha (IPAllowed i a) h (IPArgs IPLeast a) X (-> V Prop) k (IPClosed X)
+    (k i a ha (fn p V hp (mem p (ISlots a)) (h p hp X k)))))
+(thm IPConstructor
+  (-> VTheory (Pi i V a V (-> (IPAllowed i a)
+    (Pi p V (-> (mem p (ISlots a)) (mem VEmpty (IPFamily (IPChild a p)))))
+    (mem VEmpty (IPFamily i)))))
+  (fn t VTheory i V a V ha (IPAllowed i a)
+      b (Pi p V (-> (mem p (ISlots a)) (mem VEmpty (IPFamily (IPChild a p)))))
+    (VQIn t (IPLeast i)
+      (IPLeastIn i a ha (fn p V hp (mem p (ISlots a))
+        (VQOut t (IPLeast (IPChild a p)) VEmpty (b p hp)))))))
+(thm IPInduct
+  (Pi X (-> V Prop) (-> (Pi i V a V (-> (IPAllowed i a) (IPArgs IPLeast a) (IPArgs X a) (X i)))
+    (Pi i V (-> (IPLeast i) (X i)))))
+  (fn X (-> V Prop) k (Pi i V a V (-> (IPAllowed i a) (IPArgs IPLeast a) (IPArgs X a) (X i)))
+      i V h (IPLeast i)
+    (let Q (fn j V (And (IPLeast j) (X j)))
+      (right (IPLeast i) (X i)
+        (h Q (fn j V a V ha (IPAllowed j a) b (IPArgs Q a)
+          (let ib (fn p V hp (mem p (ISlots a))
+            (left (IPLeast (IPChild a p)) (X (IPChild a p)) (b p hp)))
+            (pair (IPLeast j) (X j) (IPLeastIn j a ha ib)
+              (k j a ha ib (fn p V hp (mem p (ISlots a))
+                (right (IPLeast (IPChild a p)) (X (IPChild a p)) (b p hp))))))))))))
+(type IPMethod (-> V V V V))
+(def IPCall (-> IPMethod V V IFn V)
+  (fn m IPMethod i V a V g IFn (m i a (ICode a g))))
+(def IPResults (-> IMot V IFn Prop)
+  (fn P IMot a V g IFn (Pi p V (-> (mem p (ISlots a))
+    (mem (g p) (P (IPChild a p) VEmpty))))))
+(def IPMethods (-> IMot IPMethod Prop)
+  (fn P IMot m IPMethod (Pi i V a V g IFn
+    (-> (IPAllowed i a) (IPArgs IPLeast a) (IPResults P a g)
+      (mem (IPCall m i a g) (P i VEmpty))))))
+(def IPSmall (-> IMot Prop)
+  (fn P IMot (Pi i V x V (-> (mem x (IPFamily i)) (mem (P i x) VProp)))))
+; Every motive in Prop admits elimination with no singleton restriction.
+(thm IPSmallAt
+  (-> VTheory (Pi P IMot m IPMethod (-> (IPSmall P) (IPMethods P m)
+    (Pi i V (-> (IPLeast i) (mem VEmpty (P i VEmpty)))))))
+  (fn t VTheory P IMot m IPMethod small (IPSmall P) k (IPMethods P m)
+    (IPInduct (fn j V (mem VEmpty (P j VEmpty)))
+      (fn i V a V ha (IPAllowed i a) ib (IPArgs IPLeast a)
+          ih (IPArgs (fn j V (mem VEmpty (P j VEmpty))) a)
+        (let w (IPCall m i a IPZero)
+        (let h (k i a IPZero ha ib ih)
+          (VMove w VEmpty (P i VEmpty)
+            (VProofEmpty t (P i VEmpty) w
+              (small i VEmpty (VQIn t (IPLeast i) (IPLeastIn i a ha ib))) h) h)))))))
+(thm IPSmallType
+  (-> VTheory (Pi P IMot m IPMethod (-> (IPSmall P) (IPMethods P m)
+    (Pi i V (mem VEmpty (VProd (IPFamily i) (P i)))))))
+  (fn t VTheory P IMot m IPMethod small (IPSmall P) k (IPMethods P m) i V
+    (VAllIn t (IPFamily i) (P i)
+      (fn x V hx (mem x (IPFamily i))
+        (VSym x VEmpty (VProofEmpty t (IPFamily i) x (IPFormation t i) hx)
+          (fn a V (mem VEmpty (P i a)))
+          (IPSmallAt t P m small k i (VQOut t (IPLeast i) x hx)))))))
+(thm IPSmallIota
+  (-> VTheory (Pi P IMot m IPMethod (-> (IPSmall P) (IPMethods P m)
+    (Pi i V a V (-> (IPAllowed i a) (IPArgs IPLeast a)
+      (VEq (VApp VEmpty VEmpty)
+        (IPCall m i a (fn p V (VApp VEmpty VEmpty)))))))))
+  (fn t VTheory P IMot m IPMethod small (IPSmall P) k (IPMethods P m)
+      i V a V ha (IPAllowed i a) ib (IPArgs IPLeast a)
+    (let g (fn p V (VApp VEmpty VEmpty))
+      (VTrans (VApp VEmpty VEmpty) VEmpty (IPCall m i a g) (VEmptyApp t VEmpty)
+        (VSym (IPCall m i a g) VEmpty
+          (VProofEmpty t (P i VEmpty) (IPCall m i a g)
+            (small i VEmpty (VQIn t (IPLeast i) (IPLeastIn i a ha ib)))
+            (k i a g ha ib (fn p V hp (mem p (ISlots a))
+              (VMove VEmpty (VApp VEmpty VEmpty) (P (IPChild a p) VEmpty)
+                (VSym (VApp VEmpty VEmpty) VEmpty (VEmptyApp t VEmpty))
+                (IPSmallAt t P m small k (IPChild a p) (ib p hp)))))))))))
+
+; Large elimination. For a single constructor the tag is fixed. For a
+; field record at index i, every entry is either a proof, or the
+; value of a projection from i. No uniqueness of recursor results is
+; assumed. The next lemma obtains uniqueness of the entire label from
+; these field conditions by extensionality.
+(type IPRecord (-> V V V))
+(def IPRecover (-> IFn IPRecord IPRecord Prop)
+  (fn keys IFn ty IPRecord read IPRecord
+    (Pi i V a V (-> (IPAllowed i a)
+      (And (mem a (VProd (keys i) (ty i)))
+        (Pi j V (-> (mem j (keys i))
+          (Or (mem (ty i j) VProp) (VEq (VApp a j) (read i j))))))))))
+(def IPFunctional Prop
+  (Pi i V a V b V (-> (IPAllowed i a) (IPAllowed i b) (VEq a b))))
+(thm IPFieldEq
+  (-> VTheory (Pi A V F IFn a V b V j V v V
+    (-> (mem a (VProd A F)) (mem b (VProd A F)) (mem j A)
+      (Or (mem (F j) VProp) (VEq (VApp a j) v))
+      (Or (mem (F j) VProp) (VEq (VApp b j) v))
+      (VEq (VApp a j) (VApp b j)))))
+  (fn t VTheory A V F IFn a V b V j V v V ha (mem a (VProd A F)) hb (mem b (VProd A F))
+      hj (mem j A) p (Or (mem (F j) VProp) (VEq (VApp a j) v))
+      q (Or (mem (F j) VProp) (VEq (VApp b j) v))
+    (let r (VEq (VApp a j) (VApp b j))
+    (let irr (fn prop (mem (F j) VProp)
+      (VIrrel t (F j) (VApp a j) (VApp b j) prop (VElim t A F a j ha hj) (VElim t A F b j hb hj)))
+      (p r irr (fn e (VEq (VApp a j) v)
+        (q r irr (fn d (VEq (VApp b j) v)
+          (VTrans (VApp a j) v (VApp b j) e (VSym (VApp b j) v d))))))))))
+(thm IPRecoverFunctional
+  (-> VTheory (Pi keys IFn ty IPRecord read IPRecord
+    (-> (IPRecover keys ty read) IPFunctional)))
+  (fn t VTheory keys IFn ty IPRecord read IPRecord h (IPRecover keys ty read)
+      i V a V b V ha (IPAllowed i a) hb (IPAllowed i b)
+    (let A (keys i)
+    (let F (ty i)
+    (let J (fn x V (Pi j V (-> (mem j A) (Or (mem (F j) VProp) (VEq (VApp x j) (read i j))))))
+      (h i a ha (VEq a b)
+        (fn ma (mem a (VProd A F)) fa (J a)
+          (h i b hb (VEq a b)
+            (fn mb (mem b (VProd A F)) fb (J b)
+              (let r (fn j V (VApp a j))
+              (let s (fn j V (VApp b j))
+                (VTrans a (VLam A r) b
+                  (VSym (VLam A r) a (VEta t A F a ma))
+                  (VTrans (VLam A r) (VLam A s) b
+                    (VLamCong t A A r s (VRefl A)
+                      (fn j V hj (mem j A)
+                        (IPFieldEq t A F a b j (read i j) ma mb hj (fa j hj) (fb j hj))))
+                    (VEta t A F b mb))))))))))))))
+; If two different constructors were allowed at the same index, a
+; graph on proofs could give different answers on the same empty set.
+; The functional-label requirement is used exactly in IPDeterministic.
+(def IPRecursive (-> IRel V IFn Prop)
+  (fn R IRel a V g IFn (Pi p V (-> (mem p (ISlots a)) (R (IPChild a p) (g p))))))
+(def IPRule (-> IPMethod IRel Prop)
+  (fn m IPMethod R IRel (Pi i V a V g IFn (-> (IPAllowed i a)
+    (IPRecursive R a g) (R i (IPCall m i a g))))))
+(def IPRun (-> IPMethod IRel)
+  (fn m IPMethod i V y V (Pi R IRel (-> (IPRule m R) (R i y)))))
+(thm IPRunIn (Pi m IPMethod (IPRule m (IPRun m)))
+  (fn m IPMethod i V a V g IFn ha (IPAllowed i a) b (IPRecursive (IPRun m) a g)
+      R IRel step (IPRule m R)
+    (step i a g ha (fn p V hp (mem p (ISlots a)) (b p hp R step)))))
+(def IPView (-> IPMethod IRel)
+  (fn m IPMethod i V y V (Pi q Prop (-> (Pi a V g IFn
+    (-> (IPAllowed i a) (IPRecursive (IPRun m) a g) (VEq y (IPCall m i a g)) q)) q))))
+(thm IPRunOut
+  (Pi m IPMethod i V y V (-> (IPRun m i y) (IPView m i y)))
+  (fn m IPMethod i V y V h (IPRun m i y)
+    (let X (fn j V x V (And (IPRun m j x) (IPView m j x)))
+      (right (IPRun m i y) (IPView m i y)
+        (h X (fn j V a V g IFn ha (IPAllowed j a) b (IPRecursive X a g)
+          (let r (fn p V hp (mem p (ISlots a))
+            (left (IPRun m (IPChild a p) (g p)) (IPView m (IPChild a p) (g p)) (b p hp)))
+          (let v (IPCall m j a g)
+            (pair (IPRun m j v) (IPView m j v) (IPRunIn m j a g ha r)
+              (fn q Prop k (Pi c V f IFn
+                (-> (IPAllowed j c) (IPRecursive (IPRun m) c f) (VEq v (IPCall m j c f)) q))
+                (k a g ha r (VRefl v))))))))))))
+(def IPUnique (-> IPMethod IRel)
+  (fn m IPMethod i V y V (Pi v V (-> (IPRun m i v) (VEq y v)))))
+(thm IPMatching
+  (-> VTheory (Pi m IPMethod i V a V f IFn g IFn
+    (-> (IPRecursive (IPUnique m) a f) (IPRecursive (IPRun m) a g)
+      (VEq (IPCall m i a f) (IPCall m i a g)))))
+  (fn t VTheory m IPMethod i V a V f IFn g IFn ih (IPRecursive (IPUnique m) a f)
+      b (IPRecursive (IPRun m) a g)
+    (VCong (m i a) (ICode a f) (ICode a g)
+      (VLamCong t (ISlots a) (ISlots a) f g (VRefl (ISlots a))
+        (fn p V hp (mem p (ISlots a)) (ih p hp (g p) (b p hp)))))))
+(thm IPDeterministic
+  (-> VTheory IPFunctional (Pi m IPMethod i V x V y V
+    (-> (IPRun m i x) (IPRun m i y) (VEq x y))))
+  (fn t VTheory same IPFunctional m IPMethod i V x V y V h (IPRun m i x)
+    (h (IPUnique m)
+      (fn j V a V f IFn ha (IPAllowed j a) ih (IPRecursive (IPUnique m) a f)
+          v V hv (IPRun m j v)
+        (IPRunOut m j v hv (VEq (IPCall m j a f) v)
+          (fn b V g IFn hb (IPAllowed j b) k (IPRecursive (IPRun m) b g) e (VEq v (IPCall m j b g))
+            (VTrans (IPCall m j a f) (IPCall m j b g) v
+              (same j a b ha hb (fn c V (-> (IPRecursive (IPRun m) c g)
+                (VEq (IPCall m j a f) (IPCall m j c g)))) (IPMatching t m j a f g ih) k)
+              (VSym v (IPCall m j b g) e))))) y)))
+(def IPValue (-> IMot IPMethod V V)
+  (fn P IMot m IPMethod i V (VUnion (VSep (P i VEmpty) (IPRun m i)))))
+(def IPTotalAt (-> IMot IPMethod V Prop)
+  (fn P IMot m IPMethod i V
+    (And (mem (IPValue P m i) (P i VEmpty)) (IPRun m i (IPValue P m i)))))
+(thm IPSelect
+  (-> VTheory IPFunctional (Pi P IMot m IPMethod i V x V
+    (-> (mem x (P i VEmpty)) (IPRun m i x) (IPTotalAt P m i))))
+  (fn t VTheory same IPFunctional P IMot m IPMethod i V x V hx (mem x (P i VEmpty)) r (IPRun m i x)
+    (let e (VSelect t (P i VEmpty) x (IPRun m i) hx r
+      (fn y V k (IPRun m i y) (IPDeterministic t same m i y x k r)))
+      (VSym (IPValue P m i) x e
+        (fn y V (And (mem y (P i VEmpty)) (IPRun m i y)))
+        (pair (mem x (P i VEmpty)) (IPRun m i x) hx r)))))
+(thm IPTotal
+  (-> VTheory IPFunctional (Pi P IMot m IPMethod (-> (IPMethods P m)
+    (Pi i V (-> (IPLeast i) (IPTotalAt P m i))))))
+  (fn t VTheory same IPFunctional P IMot m IPMethod k (IPMethods P m)
+    (IPInduct (IPTotalAt P m)
+      (fn i V a V ha (IPAllowed i a) ib (IPArgs IPLeast a) ih (IPArgs (IPTotalAt P m) a)
+        (let g (fn p V (IPValue P m (IPChild a p)))
+          (IPSelect t same P m i (IPCall m i a g)
+            (k i a g ha ib
+              (fn p V hp (mem p (ISlots a))
+                (left (mem (g p) (P (IPChild a p) VEmpty))
+                      (IPRun m (IPChild a p) (g p)) (ih p hp))))
+            (IPRunIn m i a g ha
+              (fn p V hp (mem p (ISlots a))
+                (right (mem (g p) (P (IPChild a p) VEmpty))
+                       (IPRun m (IPChild a p) (g p)) (ih p hp))))))))))
+(def IPRec (-> IMot IPMethod V V)
+  (fn P IMot m IPMethod i V (VLam (IPFamily i) (fn x V (IPValue P m i)))))
+(thm IPLargeType
+  (-> VTheory IPFunctional (Pi P IMot m IPMethod (-> (IPMethods P m)
+    (Pi i V (mem (IPRec P m i) (VProd (IPFamily i) (P i)))))))
+  (fn t VTheory same IPFunctional P IMot m IPMethod k (IPMethods P m) i V
+    (VIntro t (IPFamily i) (P i) (fn x V (IPValue P m i))
+      (fn x V hx (mem x (IPFamily i))
+        (VSym x VEmpty (VProofEmpty t (IPFamily i) x (IPFormation t i) hx)
+          (fn y V (mem (IPValue P m i) (P i y)))
+          (left (mem (IPValue P m i) (P i VEmpty)) (IPRun m i (IPValue P m i))
+            (IPTotal t same P m k i (VQOut t (IPLeast i) x hx))))))))
+(thm IPRecRun
+  (-> VTheory IPFunctional (Pi P IMot m IPMethod (-> (IPMethods P m)
+    (Pi i V (-> (IPLeast i) (IPRun m i (VApp (IPRec P m i) VEmpty)))))))
+  (fn t VTheory same IPFunctional P IMot m IPMethod k (IPMethods P m) i V h (IPLeast i)
+    (VSym (VApp (IPRec P m i) VEmpty) (IPValue P m i)
+      (VBeta t (IPFamily i) (fn x V (IPValue P m i)) VEmpty (VQIn t (IPLeast i) h))
+      (IPRun m i)
+      (right (mem (IPValue P m i) (P i VEmpty)) (IPRun m i (IPValue P m i))
+        (IPTotal t same P m k i h)))))
+(def IPCalls (-> IMot IPMethod V IFn)
+  (fn P IMot m IPMethod a V p V (VApp (IPRec P m (IPChild a p)) VEmpty)))
+(thm IPLargeIota
+  (-> VTheory IPFunctional (Pi P IMot m IPMethod (-> (IPMethods P m)
+    (Pi i V a V (-> (IPAllowed i a) (IPArgs IPLeast a)
+      (VEq (VApp (IPRec P m i) VEmpty)
+           (IPCall m i a (IPCalls P m a))))))))
+  (fn t VTheory same IPFunctional P IMot m IPMethod k (IPMethods P m) i V a V
+      ha (IPAllowed i a) ib (IPArgs IPLeast a)
+    (IPDeterministic t same m i (VApp (IPRec P m i) VEmpty) (IPCall m i a (IPCalls P m a))
+      (IPRecRun t same P m k i (IPLeastIn i a ha ib))
+      (IPRunIn m i a (IPCalls P m a) ha
+        (fn p V hp (mem p (ISlots a)) (IPRecRun t same P m k (IPChild a p) (ib p hp)))))))

@@ -1,0 +1,389 @@
+// Least squares over whole-number inputs, one column at a time. The columns
+// are centered and kept orthogonal, so another one costs a single pass. The
+// binary64 numbers only propose weights. Whole-number arithmetic scores
+// them the way the generated code runs.
+use real::add;
+use real::sub;
+use real::mul;
+use real::div;
+use real::lt;
+use real::le;
+use real::ge;
+use real::gt;
+use model::bits;
+use model::signed;
+
+const ONE: u64 = 0x3ff0000000000000;
+const TWO: u64 = 0x4000000000000000;
+const INFINITY: u64 = 0x7ff0000000000000;
+const UNDEFINED: u64 = 0x7ff8000000000000;
+// The numbers nearest 1e-12, 1e-10 and 1e-6.
+const SMALL: u64 = 0x3d719799812dea11;
+const PERFECT: u64 = 0x3ddb7cdfd9d7bdbb;
+const FRACTION: u64 = 0x3eb0c6f7a0b5ed8d;
+
+// Sixteen inputs and eight units.
+pub const COLUMNS: usize = 24;
+// At most this many rows are fitted at once.
+pub const ROWS: usize = 4096;
+// A constant term and one weight for each column.
+pub const WEIGHTS: usize = 25;
+
+pub struct Fit {
+    pub rows: usize,
+    pub features: usize,
+    pub rank: usize,
+    low: i64,
+    high: i64,
+    y: Vec<u64>,
+    // What the columns so far leave unexplained.
+    residual: Vec<u64>,
+    // For each column its place among the weights, its coefficient, its
+    // whole numbers, its orthogonal part and its row of the triangle.
+    slot: Vec<usize>,
+    coefficient: Vec<u64>,
+    pub raw: Vec<u64>,
+    q: Vec<u64>,
+    r: Vec<u64>,
+}
+
+pub fn whole(v: i64) -> u64 {
+    if v < 0 { real::neg(real::mag((-(v as i128)) as u128)) } else { real::mag(v as u128) }
+}
+
+// Drop the fraction, or round down or up. The caller stays far below 2^63.
+fn floor(a: u64) -> i64 {
+    let n = real::trunc(real::abs(a)) as i64;
+    if !lt(a, 0) { return n; }
+    if real::eq(whole(-n), a) { -n } else { -n - 1 }
+}
+fn ceiling(a: u64) -> i64 { -floor(real::neg(a)) }
+
+// Round half away from zero, and stop at the ends of the signed range.
+fn nearest(a: u64) -> i64 {
+    let size = real::trunc(real::abs(real::round(a)));
+    if lt(a, 0) { return if size > 9223372036854775807u128 { i64::MIN } else { -(size as i64) }; }
+    if size > 9223372036854775807u128 { i64::MAX } else { size as i64 }
+}
+
+fn dot(a: &[u64], b: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..a.len() { total = add(total, mul(a[i], b[i])); }
+    total
+}
+
+fn centered(values: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, values.len());
+    let mut total = 0u64;
+    for i in 0usize..values.len() {
+        let x = whole(signed(values[i]));
+        total = add(total, x);
+        vec_push(&mut out, x);
+    }
+    let mean = div(total, real::f(values.len()));
+    for i in 0usize..values.len() { out[i] = sub(out[i], mean); }
+    out
+}
+
+pub fn start(x: &[u64], y: &[u64], features: usize, low: i64, high: i64) -> Fit uses alloc {
+    let rows = y.len();
+    assert rows > 0 && rows <= ROWS && x.len() == rows * features;
+    let mut labels: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut labels, rows);
+    for i in 0usize..rows { vec_push(&mut labels, y[i]); }
+    let residual = centered(&y);
+    let slot: Vec<usize> = vec_new();
+    let coefficient: Vec<u64> = vec_new();
+    let raw: Vec<u64> = vec_new();
+    let q: Vec<u64> = vec_new();
+    let r: Vec<u64> = vec_new();
+    let mut s = Fit { rows: rows, features: features, rank: 0, low: low, high: high, y: labels, residual: residual, slot: slot, coefficient: coefficient, raw: raw, q: q, r: r };
+    let mut column: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut column, rows);
+    for i in 0usize..rows { vec_push(&mut column, 0u64); }
+    for j in 0usize..features {
+        for i in 0usize..rows { column[i] = x[i * features + j]; }
+        let added = grow(&mut s, &column, j);
+    }
+    s
+}
+
+// Add a column unless the others already determine it.
+pub fn grow(s: &mut Fit, raw: &[u64], slot: usize) -> bool uses alloc {
+    let n = s.rows;
+    let mut q = centered(&raw);
+    let scale = dot(&q, &q);
+    let mut r = [0u64; 24];
+    // Twice, so that nearly dependent columns stay orthogonal.
+    for again in 0usize..2 {
+        for k in 0usize..s.rank {
+            let d = dot(&q, &s.q[k * n..(k + 1) * n]);
+            r[k] = add(r[k], d);
+            for i in 0usize..n { q[i] = sub(q[i], mul(d, s.q[k * n + i])); }
+        }
+    }
+    let norm = real::sqrt(dot(&q, &q));
+    if le(norm, mul(real::sqrt(scale), SMALL)) { return false; }
+    r[s.rank] = norm;
+    for i in 0usize..n { q[i] = div(q[i], norm); }
+    let c = dot(&q, &s.residual);
+    assert vec_try_reserve(&mut s.q, n) && vec_try_reserve(&mut s.raw, n) && vec_try_reserve(&mut s.r, COLUMNS);
+    assert vec_try_reserve(&mut s.slot, 1) && vec_try_reserve(&mut s.coefficient, 1);
+    for i in 0usize..n {
+        s.residual[i] = sub(s.residual[i], mul(c, q[i]));
+        vec_push(&mut s.q, q[i]);
+        vec_push(&mut s.raw, raw[i]);
+    }
+    for k in 0usize..COLUMNS { vec_push(&mut s.r, r[k]); }
+    vec_push(&mut s.slot, slot);
+    vec_push(&mut s.coefficient, c);
+    s.rank += 1;
+    true
+}
+
+// Turn a projection on the orthogonal columns into weights of the originals.
+fn solve(s: &Fit, w: &mut [u64]) {
+    let mut j = s.rank;
+    while j > 0 {
+        j -= 1;
+        let one = div(w[j], s.r[j * COLUMNS + j]);
+        w[j] = one;
+        for i in 0usize..j { w[i] = sub(w[i], mul(one, s.r[j * COLUMNS + i])); }
+    }
+}
+
+// The squared error so far, or an infinite one once the fit is perfect.
+pub fn loss(s: &Fit) -> u64 {
+    let out = dot(&s.residual, &s.residual);
+    if lt(out, mul(PERFECT, real::f(s.rows))) { INFINITY } else { out }
+}
+pub fn done(loss: u64) -> bool { loss == INFINITY }
+pub fn least(loss: u64) -> u64 { mul(loss, SMALL) }
+pub fn enough(loss: u64, gain: u64) -> bool { ge(gain, mul(loss, sub(ONE, SMALL))) }
+
+// Projections z of the rows, sorted together with their row numbers.
+const MIDDLE: i64 = 1125899906842624;
+pub fn key(z: i64, row: usize) -> u64 { (((z + MIDDLE) as u64) << 12) | (row as u64) }
+fn projection(key: u64) -> i64 { ((key >> 12) as i64) - MIDDLE }
+
+// The best threshold t of a unit max(0, z - t), and how much it lowers the
+// squared error.
+#[derive(Copy)]
+pub struct Knot { pub found: bool, pub gain: u64, pub at: i64 }
+
+// The part of a sweep that stays the same between two neighboring rows. The
+// unit's squared length without the other columns is a - 2tb + ttc, and its
+// product with the residual is p - tq.
+#[derive(Copy)]
+struct Moments { a: u64, b: u64, c: u64, p: u64, q: u64, point: u64, floor: u64 }
+
+fn nearer(a: u64, b: u64) -> bool { a != UNDEFINED && b != UNDEFINED && a < b }
+
+// Try one threshold and keep it if it beats the best gain, or if it ties
+// and is nearer to the best real-valued threshold.
+fn consider(m: &Moments, best: &mut Knot, distance: &mut [u64], shift: i64, t: i64) {
+    let x = whole(shift);
+    let norm = add(m.a, mul(x, sub(mul(x, m.c), mul(TWO, m.b))));
+    if le(norm, m.floor) { return; }
+    let product = sub(m.p, mul(x, m.q));
+    let gain = div(mul(product, product), norm);
+    let away = if m.point == UNDEFINED || m.point == INFINITY { m.point } else { real::abs(sub(m.point, x)) };
+    let tied = best.found && ge(gain, mul(best.gain, sub(ONE, SMALL))) && nearer(away, distance[0]);
+    if gt(gain, mul(best.gain, add(ONE, SMALL))) || tied {
+        distance[0] = away;
+        best.found = true;
+        best.gain = gain;
+        best.at = t;
+    }
+}
+
+// One pass from the largest projection down finds the best threshold, also
+// between the rows. With `zero` only the threshold zero counts.
+pub fn knot(s: &Fit, keys: &[u64], least: u64, zero: bool) -> Knot {
+    let mut best = Knot { found: false, gain: least, at: 0 };
+    let n = keys.len();
+    let low = projection(keys[0]);
+    let high = projection(keys[n - 1]);
+    if low == high { return best; }
+    let rows = real::f(n);
+    let origin = (low + high) / 2;
+    let range = whole(high - low);
+    let cutoff = mul(mul(mul(SMALL, range), range), rows);
+    let mut distance = [INFINITY; 1];
+    let mut us = [0u64; 24];
+    let mut vs = [0u64; 24];
+    let mut sum = 0u64;
+    let mut squares = 0u64;
+    let mut p = 0u64;
+    let mut q = 0u64;
+    let mut i = n - 1;
+    while i > 0 {
+        let z = projection(keys[i]);
+        let row = (keys[i] & 4095) as usize;
+        let x = whole(z - origin);
+        sum = add(sum, x);
+        squares = add(squares, mul(x, x));
+        p = add(p, mul(x, s.residual[row]));
+        q = add(q, s.residual[row]);
+        for k in 0usize..s.rank {
+            let one = s.q[k * n + row];
+            us[k] = add(us[k], mul(x, one));
+            vs[k] = add(vs[k], one);
+        }
+        i -= 1;
+        let next = projection(keys[i]);
+        if z == next || (zero && (next > 0 || z <= 0)) { continue; }
+        let count = real::f(n - 1 - i);
+        let mut a = sub(squares, div(mul(sum, sum), rows));
+        let mut b = sub(sum, div(mul(sum, count), rows));
+        let mut c = sub(count, div(mul(count, count), rows));
+        for k in 0usize..s.rank {
+            a = sub(a, mul(us[k], us[k]));
+            b = sub(b, mul(us[k], vs[k]));
+            c = sub(c, mul(vs[k], vs[k]));
+        }
+        // The gain has one stationary point, unless the divisor is zero.
+        let top = sub(mul(p, b), mul(q, a));
+        let bottom = sub(mul(p, c), mul(q, b));
+        let point = if !real::eq(bottom, 0) { div(top, bottom) } else if real::eq(top, 0) { UNDEFINED } else { INFINITY };
+        let m = Moments { a: a, b: b, c: c, p: p, q: q, point: point, floor: cutoff };
+        if zero {
+            if low < 0 && high > 0 { consider(&m, &mut best, &mut distance, -origin, 0); }
+            return best;
+        }
+        if next > low { consider(&m, &mut best, &mut distance, next - origin, next); }
+        if z - next > 1 && !real::eq(bottom, 0) && gt(point, whole(next - origin)) && lt(point, x) {
+            let down = floor(point);
+            let up = ceiling(point);
+            if origin + down > low && origin + down < high { consider(&m, &mut best, &mut distance, down, origin + down); }
+            if origin + up > low && origin + up < high { consider(&m, &mut best, &mut distance, up, origin + up); }
+        }
+    }
+    best
+}
+
+// Divisors to try: small ones, common scales and the convergents of each
+// weight's continued fraction. The rest of the slice stays zero.
+fn divisors(weights: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, 136 + 40 * weights.len());
+    for d in 1usize..129 { vec_push(&mut out, d as u64); }
+    let scales = [255u64, 256, 257, 512, 1024, 4096, 65536, 1048576];
+    for i in 0usize..8 { vec_push(&mut out, scales[i]); }
+    for i in 0usize..weights.len() {
+        let size = real::abs(weights[i]);
+        let mut part = sub(size, real::mag(real::trunc(size)));
+        let mut before = 0i64;
+        let mut now = 1i64;
+        while ge(part, FRACTION) {
+            let turned = div(ONE, part);
+            let digit = real::trunc(turned);
+            let next = now * (digit as i64) + before;
+            if next > 1048576 { break; }
+            assert vec_try_reserve(&mut out, 1);
+            vec_push(&mut out, next as u64);
+            before = now;
+            now = next;
+            part = sub(turned, real::mag(digit));
+        }
+    }
+    heap::sort(&mut out);
+    out
+}
+
+// The weighted sum of one row.
+fn total(s: &Fit, w: &[i64], row: usize) -> i128 {
+    let mut out = 0i128;
+    for k in 0usize..s.rank { out += (w[k] as i128) * (signed(s.raw[k * s.rows + row]) as i128); }
+    out
+}
+
+// A bias, unless it is out of range.
+#[derive(Copy)]
+struct Bias { fits: bool, value: i64 }
+
+const FAR: i128 = 85070591730234615865843651857942052864;
+
+// Each output allows an interval of biases, because division drops the
+// fraction and the ends of the output range absorb the rest. Take the bias
+// nearest zero that suits every row, or balance the two worst misses.
+fn bias(s: &Fit, w: &[i64], divisor: i64) -> Bias {
+    let d = divisor as i128;
+    let mut low = -FAR;
+    let mut high = FAR;
+    for i in 0usize..s.rows {
+        let y = signed(s.y[i]);
+        let b = (y as i128) * d - total(&s, &w, i);
+        if y > s.low {
+            let least = if y > 0 { b } else { b - d + 1i128 };
+            if least > low { low = least; }
+        }
+        if y < s.high {
+            let most = if y < 0 { b } else { b + d - 1i128 };
+            if most < high { high = most; }
+        }
+    }
+    let mut out = 0i128;
+    if low > high { out = (low + high) / 2i128; }
+    else if low > 0i128 { out = low; }
+    else if high < 0i128 { out = high; }
+    let fits = out >= (i64::MIN as i128) && out <= (i64::MAX as i128);
+    Bias { fits: fits, value: if fits { out as i64 } else { 0 } }
+}
+
+// Round the fitted weights for each divisor and keep the first pair with
+// the least worst error, then the least total. `out` gets the bias and the
+// weights in their places. The result is the divisor, or zero.
+pub fn readout(s: &Fit, out: &mut [i64]) -> i64 uses alloc {
+    let mut fitted = [0u64; 24];
+    let mut shift = [0u64; 24];
+    let mut signs: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut signs, s.rows);
+    for i in 0usize..s.rows { let y = signed(s.y[i]); vec_push(&mut signs, bits(if y < 0 { -1i64 } else if y > 0 { 1 } else { 0 })); }
+    let sides = centered(&signs);
+    for k in 0usize..s.rank {
+        fitted[k] = s.coefficient[k];
+        shift[k] = dot(&s.q[k * s.rows..(k + 1) * s.rows], &sides);
+    }
+    solve(&s, &mut fitted);
+    solve(&s, &mut shift);
+    let tried = divisors(&fitted[0..s.rank]);
+    let mut chosen = 0i64;
+    let mut worst = i64::MAX;
+    let mut sum = i64::MAX;
+    let mut last = 0u64;
+    for t in 0usize..tried.len() {
+        if tried[t] == last { continue; }
+        last = tried[t];
+        let divisor = tried[t] as i64;
+        let d = whole(divisor);
+        // Division drops up to d - 1, on average half of it toward zero.
+        let mut w = [0i64; 24];
+        for k in 0usize..s.rank {
+            w[k] = nearest(add(mul(fitted[k], d), div(mul(shift[k], whole(divisor - 1)), TWO)));
+        }
+        let b = bias(&s, &w, divisor);
+        if !b.fits { continue; }
+        let mut most = 0i64;
+        let mut all = 0i64;
+        for i in 0usize..s.rows {
+            let value = (total(&s, &w, i) + (b.value as i128)) / (divisor as i128);
+            let y = if value < (s.low as i128) { s.low } else if value > (s.high as i128) { s.high } else { value as i64 };
+            let label = signed(s.y[i]);
+            let error = if y < label { label - y } else { y - label };
+            if error > most { most = error; }
+            all += error;
+        }
+        if most < worst || (most == worst && all < sum) {
+            worst = most;
+            sum = all;
+            chosen = divisor;
+            for k in 0usize..out.len() { out[k] = 0; }
+            out[0] = b.value;
+            for k in 0usize..s.rank { out[1 + s.slot[k]] = w[k]; }
+            if most == 0 { break; }
+        }
+    }
+    chosen
+}

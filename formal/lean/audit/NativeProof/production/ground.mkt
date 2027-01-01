@@ -1,0 +1,1004 @@
+// The production evaluator of closed terms, with both sides printed by the
+// production term printer.
+//   ground cases EXACT WORDS         closed expressions with their results.
+//                                    EXACT and WORDS are the Core of the
+//                                    packages that ../ground_source.sh makes
+//   ground raw                       the tree and the tagged result of the
+//                                    evaluator itself, for the Lean model
+//   ground package CORE DEFS TERMS   write the definitions of a package and
+//                                    the claims of nine of its examples
+// ../GroundCases.lean and ../RawGroundCases.lean hold the reviewed output.
+// The checks inside compare the evaluator with results computed here from
+// whole vectors and from the machine operators. A wrong result stops the run.
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::new_goal;
+use np_num::lit;
+use ob_bodies::Bodies;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_CLASS;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::DITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROP_C;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::call2;
+use ob_term::call3;
+use ob_term::call4;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::mk4;
+use ob_term::mk5;
+use ob_term::natural;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::text;
+use ob_term::var;
+use ob_world::World;
+use std::file_args::path_argument;
+
+const MIN: i128 = -170141183460469231731687303715884105728;
+const MAX: i128 = 170141183460469231731687303715884105727;
+// A program without items, for definitions that have no function.
+const EMPTY: [u8; 115] = b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[],\"fns\":[],\"lemmas\":[],\"package\":\"audit\",\"spec_fns\":[],\"types\":[]}";
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn complain(what: &[u8]) uses io {
+    eprint_bytes(b"ground: ");
+    eprint_bytes(&what);
+    eprint_bytes(b"\n");
+}
+
+fn load(path: &[u8]) -> Option<World> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    ob_world::load(&input, 2)
+}
+
+fn show(a: u64, t: &Terms) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let shown = text(a, &t);
+    match shown { Some(s) => { cat(&mut out, &s); }, None => { assert false; }, }
+    out
+}
+
+// ---- Closed terms ------------------------------------------------------------
+
+// The value of a closed term without definitions.
+fn closed(b: &Bodies, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut g = new_goal(a);
+    ob_ground::reduce(&b, &mut g, &mut t);
+    g.claim
+}
+
+fn expect(b: &Bodies, a: u64, wanted: u64, what: &[u8], t: &mut Terms) uses alloc, io {
+    let got = closed(&b, a, &mut t);
+    if got == wanted { return; }
+    complain(&what);
+    let source = show(a, &t);
+    let answer = show(got, &t);
+    eprint_bytes(&source);
+    eprint_bytes(b"\ngives ");
+    eprint_bytes(&answer);
+    eprint_bytes(b"\n");
+    assert false;
+}
+
+fn starts(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() { return false; }
+    for i in 0usize..prefix.len() { if s[i] != prefix[i] { return false; } }
+    true
+}
+
+fn row(source: &[u8], target: &[u8], how: &[u8]) uses io {
+    print_bytes(b"example : (");
+    print_bytes(&source);
+    print_bytes(b") = (");
+    print_bytes(&target);
+    print_bytes(b") := ");
+    print_bytes(&how);
+    print_bytes(b"\n");
+}
+
+fn observed(b: &Bodies, a: u64, t: &mut Terms) uses alloc, io {
+    let answer = closed(&b, a, &mut t);
+    if answer == a { complain(b"a closed term has no value"); assert false; }
+    let source = show(a, &t);
+    let target = show(answer, &t);
+    if starts(&source, b"Makoto.Seq.len (List.replicate") { row(&source, &target, b"by rw [Makoto.Seq.len, List.length_replicate]; decide"); return; }
+    if starts(&source, b"Makoto.Seq.get (List.replicate") { row(&source, &target, b"by rw [\xe2\x86\x90NativeProof.GroundValues.repeated_read]; decide"); return; }
+    row(&source, &target, b"by decide");
+}
+
+fn boolean(v: bool, t: &mut Terms) -> u64 uses alloc { leaf(if v { BTRUE } else { BFALSE }, &mut t) }
+
+fn word(name: &[u8], w: u64, signed: bool, x: i128, y: i128, t: &mut Terms) -> u64 uses alloc {
+    let width = natural(w, &mut t);
+    let sign = boolean(signed, &mut t);
+    let a = lit(x, &mut t);
+    let b = lit(y, &mut t);
+    call4(&name, width, sign, a, b, &mut t)
+}
+
+fn operator(i: usize) -> Vec<u8> uses alloc {
+    if i == 0 { return ob_term::copy(b"Makoto.band"); }
+    if i == 1 { return ob_term::copy(b"Makoto.bor"); }
+    ob_term::copy(b"Makoto.bxor")
+}
+
+// An equation in the context decides the claim.
+fn context(d: &ob_unfold::Definitions, encodings: bool, right: u64, expected: i128, positive: bool, t: &mut Terms) uses alloc, io {
+    let id = ob_term::binder(b"x", &mut t);
+    let x = var(id, &mut t);
+    let fact = eq(x, right, &mut t);
+    let value = lit(expected, &mut t);
+    let mut g = new_goal(eq(x, value, &mut t));
+    np_goal::add_binder(&mut g, id, leaf(INT_C, &mut t), np_goal::PLAIN);
+    push(&mut g.hyps, fact);
+    let mut progress = false;
+    if encodings { progress = ob_context::evaluate_encodings(&d, &mut g, &mut t); }
+    else { progress = ob_context::evaluate_context(&d, &mut g, &mut t); }
+    if !progress || kind(&t, g.claim) != (if positive { TRUE } else { FALSE }) { complain(b"unexpected value in a context"); assert false; }
+}
+
+// ---- Long vectors -------------------------------------------------------------
+
+// Elements are kept with 1000 added.
+const SHIFT: i128 = 1000;
+
+fn item_of(plain: &Vec<u64>, i: i128) -> i128 {
+    if i < 0 || i >= plain.len() as i128 { return 0; }
+    plain[i as usize] as i128 - SHIFT
+}
+
+fn written(s: u64, i: i128, x: i128, t: &mut Terms) -> u64 uses alloc {
+    let at = lit(i, &mut t);
+    let value = lit(x, &mut t);
+    call3(b"Makoto.Seq.update", s, at, value, &mut t)
+}
+
+fn read_back(b: &Bodies, s: u64, plain: &Vec<u64>, i: i128, t: &mut Terms) uses alloc, io {
+    let at = lit(i, &mut t);
+    let read = seq_get(s, at, &mut t);
+    let wanted = lit(item_of(&plain, i), &mut t);
+    expect(&b, read, wanted, b"an element of an edited vector is wrong", &mut t);
+}
+
+// Positions inside, at and beyond the ends of a vector with `end` elements.
+fn place(p: usize, a: i128, b: i128, end: i128) -> i128 {
+    if p == 0 { return -1; }
+    if p == 1 { return 0; }
+    if p == 2 { return a; }
+    if p == 3 { return b; }
+    if p == 4 { end - 1 } else { end }
+}
+
+// Compare the evaluator with whole vectors. This includes edits exactly at
+// the two storage thresholds and on either side of clipped slice endpoints.
+fn edited_buffers(b: &Bodies, t: &mut Terms) uses alloc, io {
+    let sizes = [4096usize, 4097usize, 8193usize, 65535usize];
+    for k in 0usize..4 {
+        let n = sizes[k];
+        let end = n as i128;
+        let mut plain: Vec<u64> = vec_new();
+        for i in 0usize..n { push(&mut plain, 993); }
+        let size = natural(n as u64, &mut t);
+        let fill = lit(-7, &mut t);
+        let mut s = call2(b"List.replicate", size, fill, &mut t);
+        let mut seed = 1729u64;
+        for j in 0usize..64 {
+            seed = seed *% 6364136223846793005u64 +% 1u64;
+            let i = if j == 0 { 0usize } else if j == 1 { n - 1 } else if j == 2 { n / 2 } else { ((seed >> 32) as usize) % n };
+            let x = if j % 11 == 4 { -7i128 } else { (j as i128) + 100 };
+            plain[i] = (x + SHIFT) as u64;
+            s = written(s, i as i128, x, &mut t);
+            for p in 0usize..6 { read_back(&b, s, &plain, place(p, i as i128, end / 2, end), &mut t); }
+        }
+        let m = n as i64;
+        let lows = [-9i64, m - 3, 1i64, 1i64, 17i64, m, m / 2];
+        let highs = [4i64, m + 1, 4096i64, 4097i64, m, 0i64, m / 2 + 5];
+        for r in 0usize..7 {
+            let lo = lit(lows[r] as i128, &mut t);
+            let hi = lit(highs[r] as i128, &mut t);
+            let part = call3(b"Makoto.Seq.subrange", s, lo, hi, &mut t);
+            let mut slice: Vec<u64> = vec_new();
+            for i in 0usize..n { if i as i64 >= lows[r] && (i as i64) < highs[r] { push(&mut slice, plain[i]); } }
+            let total = slice.len() as i128;
+            let size_of = seq_len(part, &mut t);
+            let wanted = lit(total, &mut t);
+            expect(&b, size_of, wanted, b"the length of a slice is wrong", &mut t);
+            for p in 0usize..6 { read_back(&b, part, &slice, place(p, 1, 2, total), &mut t); }
+        }
+        let first = written(s, 0, 1234, &mut t);
+        let restored = written(first, 0, item_of(&plain, 0), &mut t);
+        let same = eq(s, restored, &mut t);
+        let yes = leaf(TRUE, &mut t);
+        expect(&b, same, yes, b"a restored vector differs", &mut t);
+        let changed = eq(s, first, &mut t);
+        let no = leaf(FALSE, &mut t);
+        expect(&b, changed, no, b"a changed vector is equal", &mut t);
+    }
+}
+
+// ---- Machine words --------------------------------------------------------------
+
+fn word_cases(b: &Bodies, t: &mut Terms) uses alloc, io {
+    let xs = [0i64, -257i64, -1i64, 1i64, 128i64, 0i64];
+    let ys = [-129i64, 0i64, 127i64, 0i64];
+    let mut cases = 0u64;
+    for w in 0u64..65 {
+        for s in 0usize..2 {
+            for i in 0usize..6 {
+                for j in 0usize..4 {
+                    let m = 1u128 << (w as u32);
+                    let first = if i == 0 { MIN } else if i == 5 { MAX } else { xs[i] as i128 };
+                    let second = if j == 3 { MAX } else { ys[j] as i128 };
+                    let x = first as% u128;
+                    let y = second as% u128;
+                    for k in 0usize..3 {
+                        let raw = (if k == 0 { x & y } else if k == 1 { x | y } else { x ^ y }) % m;
+                        let negative = s == 1 && w > 0 && raw >= m / 2;
+                        let wanted = if negative { (raw as i128) - (m as i128) } else { raw as i128 };
+                        let name = operator(k);
+                        let source = word(&name, w, s == 1, first, second, &mut t);
+                        let answer = lit(wanted, &mut t);
+                        expect(&b, source, answer, b"a word operator is wrong", &mut t);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert cases == 9360;
+}
+
+// ---- Exact examples -----------------------------------------------------------------
+
+fn has_zeros(s: &[u8]) -> bool {
+    let mut n = 0usize;
+    for i in 0usize..s.len() { if s[i] == 48 { n += 1; if n == 59 { return true; } } else { n = 0; } }
+    false
+}
+
+fn has_number(s: &[u8], wanted: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + wanted.len() <= s.len() { if starts(&s[i..s.len()], &wanted) { return true; } i += 1; }
+    false
+}
+
+// The value of the claim of an example with the definitions of its program.
+fn computed(claims: &np_map::Table, d: &ob_unfold::Definitions, from: &Goal, t: &mut Terms) -> u64 uses alloc {
+    let mut g = copy_goal(&from);
+    ob_big::fold_example(&claims, &mut g, &mut t);
+    ob_ground::reduce(&d.bodies, &mut g, &mut t);
+    g.claim
+}
+
+fn exact_examples(w: &mut World) -> Option<()> uses alloc, io {
+    let o = ob_items::enumerate(&mut w)?;
+    let claims = ob_big::big_claims(&mut w, &o)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let none = ob_bodies::new_bodies(&mut w)?;
+    let one = lit(1, &mut w.t);
+    let trivial = eq(one, one, &mut w.t);
+    let mut refused = 0u64;
+    for k in 0usize..o.list.len() / OB {
+        if o.list[OB * k + OB_CLASS] != ob_class::EXAMPLE_CLASS { continue; }
+        if o.list[OB * k + OB_BINDERS] != 0 || o.list[OB * k + OB_FACTS] != 0 { return None; }
+        let claim = o.list[OB * k + OB_CLAIM];
+        let source = show(claim, &w.t);
+        // With a premise, or without the source example, only the bounded
+        // evaluator runs.
+        let bounded = closed(&none, claim, &mut w.t);
+        let mut g = new_goal(claim);
+        let whole = computed(&claims, &d, &g, &mut w.t);
+        push(&mut g.hyps, trivial);
+        let open = computed(&claims, &d, &g, &mut w.t);
+        if open != bounded { complain(b"a premise does not close the exact fold"); eprint_bytes(&source); return None; }
+        if !has_zeros(&source) { continue; }
+        if bounded != claim { complain(b"the bounded evaluator decided an exact claim"); eprint_bytes(&source); return None; }
+        if whole == claim { refused += 1; continue; }
+        if kind(&w.t, whole) != TRUE && kind(&w.t, whole) != FALSE { complain(b"an exact claim has no truth value"); return None; }
+        let target = show(whole, &w.t);
+        row(&source, &target, b"by decide +kernel");
+    }
+    if refused != 1 { complain(b"only the zero divisor is outside the fold"); return None; }
+    Some(())
+}
+
+// A claim about machine words must not reach the exact fold, even beside a
+// selected example and when its mathematical product leaves i128.
+fn word_examples(w: &mut World) -> Option<()> uses alloc, io {
+    let o = ob_items::enumerate(&mut w)?;
+    let claims = ob_big::big_claims(&mut w, &o)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let none = ob_bodies::new_bodies(&mut w)?;
+    let mut found = 0u64;
+    for k in 0usize..o.list.len() / OB {
+        if o.list[OB * k + OB_CLASS] != ob_class::EXAMPLE_CLASS { continue; }
+        let claim = o.list[OB * k + OB_CLAIM];
+        let source = show(claim, &w.t);
+        if !has_number(&source, b"170141183460469231731687303715884105728") { continue; }
+        found += 1;
+        let g = new_goal(claim);
+        let whole = computed(&claims, &d, &g, &mut w.t);
+        let bounded = closed(&none, claim, &mut w.t);
+        if whole != bounded || kind(&w.t, whole) == TRUE || kind(&w.t, whole) == FALSE { complain(b"a word claim reached the exact fold"); return None; }
+    }
+    if found != 2 { complain(b"expected one range claim and one contract claim"); return None; }
+    Some(())
+}
+
+// ---- All cases ----------------------------------------------------------------------
+
+fn list_of(xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut parts: Vec<u64> = vec_new();
+    push(&mut parts, leaf(INT_C, &mut t));
+    for i in 0usize..xs.len() { push(&mut parts, xs[i]); }
+    mk(LIST, &parts, &mut t)
+}
+
+fn list3(a: i128, b: i128, c: i128, t: &mut Terms) -> u64 uses alloc {
+    let xs = [lit(a, &mut t), lit(b, &mut t), lit(c, &mut t)];
+    list_of(&xs, &mut t)
+}
+
+fn unchanged(b: &Bodies, a: u64, t: &mut Terms) uses alloc, io { expect(&b, a, a, b"a term outside the evaluator has a value", &mut t); }
+
+fn cases(exact: &[u8], words: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut w = ob_world::load(&EMPTY, 2)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    edited_buffers(&d.bodies, &mut w.t);
+    let widths = [0u64, 1u64, 7u64, 8u64, 35u64, 64u64, 64u64];
+    let signs = [true, true, false, true, true, false, true];
+    let xs = [-1i64, 1i64, -3i64, 128i64, -3i64];
+    let ys = [1i64, 0i64, 34i64, 0i64, 42i64];
+    for k in 0usize..3 {
+        let name = operator(k);
+        for i in 0usize..7 {
+            let x = if i == 5 { MIN } else if i == 6 { 9223372036854775808i128 } else { xs[i] as i128 };
+            let y = if i == 5 { MAX } else if i == 6 { 15i128 } else { ys[i] as i128 };
+            let v1 = word(&name, widths[i], signs[i], x, y, &mut w.t); observed(&d.bodies, v1, &mut w.t);
+        }
+    }
+    word_cases(&d.bodies, &mut w.t);
+    let lefts = [-7i64, -7i64, 7i64, 7i64];
+    let rights = [-3i64, 3i64, -3i64, 0i64];
+    for i in 0usize..4 {
+        let x = lit(lefts[i] as i128, &mut w.t);
+        let y = lit(rights[i] as i128, &mut w.t);
+        let v2 = call2(b"Int.tdiv", x, y, &mut w.t);
+        observed(&d.bodies, v2, &mut w.t);
+        let v3 = call2(b"Int.tmod", x, y, &mut w.t);
+        observed(&d.bodies, v3, &mut w.t);
+        let v4 = infix(DIV, x, y, &mut w.t);
+        observed(&d.bodies, v4, &mut w.t);
+        let v5 = infix(MOD, x, y, &mut w.t);
+        observed(&d.bodies, v5, &mut w.t);
+    }
+    let powers = [-30i64, 0i64, 4i64, 126i64];
+    for i in 0usize..4 { let k = lit(powers[i] as i128, &mut w.t); let v6 = call1(b"Makoto.pow2", k, &mut w.t); observed(&d.bodies, v6, &mut w.t); }
+    let list = list3(7, 8, 9, &mut w.t);
+    let lows = [-9i64, 4i64, 1i64, 1i64];
+    let highs = [2i64, -1i64, 10i64, 1i64];
+    for i in 0usize..4 {
+        let lo = lit(lows[i] as i128, &mut w.t);
+        let hi = lit(highs[i] as i128, &mut w.t);
+        let v7 = call3(b"Makoto.Seq.subrange", list, lo, hi, &mut w.t);
+        observed(&d.bodies, v7, &mut w.t);
+    }
+    let offsets = [-9i64, 0i64, 2i64, 3i64, 0i64];
+    for i in 0usize..5 {
+        let place = if i == 4 { 1267650600228229401496703205376i128 } else { offsets[i] as i128 };
+        let at = lit(place, &mut w.t);
+        let v8 = seq_get(list, at, &mut w.t);
+        observed(&d.bodies, v8, &mut w.t);
+        let v9 = written(list, place, -8, &mut w.t);
+        observed(&d.bodies, v9, &mut w.t);
+    }
+    let last = lit(-1, &mut w.t);
+    let v10 = call2(b"Makoto.Seq.push", list, last, &mut w.t);
+    observed(&d.bodies, v10, &mut w.t);
+    let v11 = call2(b"Makoto.Seq.concat", list, list, &mut w.t);
+    observed(&d.bodies, v11, &mut w.t);
+    let sizes = [0u64, 3u64, 4095u64, 4096u64, 10000u64];
+    for i in 0usize..5 {
+        let n = natural(sizes[i], &mut w.t);
+        let fill = lit(-2, &mut w.t);
+        let rep = call2(b"List.replicate", n, fill, &mut w.t);
+        let v12 = seq_len(rep, &mut w.t);
+        observed(&d.bodies, v12, &mut w.t);
+        let end = sizes[i] as i64;
+        let places = [-1i64, end - 1, end];
+        for j in 0usize..3 { let at = lit(places[j] as i128, &mut w.t); let v13 = seq_get(rep, at, &mut w.t); observed(&d.bodies, v13, &mut w.t); }
+    }
+    for k in 0usize..2 {
+        let right = word(b"Makoto.bor", 8, true, 128, 0, &mut w.t);
+        context(&d, k == 1, right, -128, true, &mut w.t);
+        context(&d, k == 1, right, 128, false, &mut w.t);
+    }
+    let v14 = word(b"Makoto.bor", 65, false, 0, 1, &mut w.t);
+    unchanged(&d.bodies, v14, &mut w.t);
+    let top = lit(MAX, &mut w.t);
+    let bottom = lit(MIN, &mut w.t);
+    let one = lit(1, &mut w.t);
+    let v15 = infix(ADD, top, one, &mut w.t);
+    unchanged(&d.bodies, v15, &mut w.t);
+    let v16 = call2(b"Int.tmod", bottom, last, &mut w.t);
+    unchanged(&d.bodies, v16, &mut w.t);
+    let v17 = infix(DIV, bottom, last, &mut w.t);
+    unchanged(&d.bodies, v17, &mut w.t);
+    let large = lit(127, &mut w.t);
+    let v18 = call1(b"Makoto.pow2", large, &mut w.t);
+    unchanged(&d.bodies, v18, &mut w.t);
+    // Bounded integers have a false default outside the guard of an
+    // existential claim and a true one outside that of a universal claim.
+    let from = [2i64, 0i64, 0i64];
+    let to = [2i64, 3i64, 3i64];
+    let points = [0i64, 2i64, -1i64];
+    for a in 0usize..2 {
+        let all = a == 1;
+        for i in 0usize..3 {
+            let id = ob_term::binder(b"i", &mut w.t);
+            let x = var(id, &mut w.t);
+            let lo = lit(from[i] as i128, &mut w.t);
+            let hi = lit(to[i] as i128, &mut w.t);
+            let p = lit(points[i] as i128, &mut w.t);
+            let above = ob_term::le(lo, x, &mut w.t);
+            let below = ob_term::lt(x, hi, &mut w.t);
+            let range = ob_term::and(above, below, &mut w.t);
+            let predicate = if all { ob_term::le(x, p, &mut w.t) } else { eq(x, p, &mut w.t) };
+            let body = if all { ob_term::imp(range, predicate, &mut w.t) } else { ob_term::and(range, predicate, &mut w.t) };
+            let v19 = leaf(INT_C, &mut w.t);
+            let whole = mk3(if all { FORALL } else { EXISTS }, id, v19, body, &mut w.t);
+            let wanted = if i == 0 { all } else { i == 1 };
+            let answer = leaf(if wanted { TRUE } else { FALSE }, &mut w.t);
+            expect(&d.bodies, whole, answer, b"a bounded claim has a wrong value", &mut w.t);
+        }
+    }
+    let mut first = load(&exact)?;
+    exact_examples(&mut first)?;
+    let mut second = load(&words)?;
+    word_examples(&mut second)
+}
+
+// ---- The evaluator itself -------------------------------------------------------------
+
+fn put_kind(out: &mut Vec<u8>, c: u64, t: &Terms) uses alloc {
+    let k = kind(&t, c);
+    if k == INT_C { cat(&mut out, b".integer"); return; }
+    if k == BOOL_C { cat(&mut out, b".boolean"); return; }
+    if k == PROP_C { cat(&mut out, b".proposition"); return; }
+    if k == UNIT_C { cat(&mut out, b".unit"); return; }
+    if k == LIST_C && kind(&t, arg(&t, c, 0)) == INT_C { cat(&mut out, b".integers"); return; }
+    cat(&mut out, b".other");
+}
+
+fn put_word(out: &mut Vec<u8>, id: u64, t: &Terms) uses alloc {
+    let i = id as usize;
+    cat(&mut out, &t.names.bytes[t.names.starts[i]..t.names.starts[i + 1]]);
+}
+
+fn put_infix(out: &mut Vec<u8>, op: u64) uses alloc {
+    core_types::put_word(b"add sub mul div mod eq ne lt le gt ge and or imp iff", op, &mut out);
+}
+
+// The tree of a term. Binders are numbered from 1 in the order of creation;
+// `first` is the first one.
+fn put_raw(out: &mut Vec<u8>, a: u64, first: u64, fuel: usize, t: &Terms) uses alloc decreases fuel {
+    assert fuel > 0;
+    let k = kind(&t, a);
+    let n = count(&t, a);
+    if k == VAR { cat(&mut out, b"(.var "); cat_number(&mut out, arg(&t, a, 0) - first + 1); cat(&mut out, b")"); return; }
+    if k == CONST { cat(&mut out, b"(.const \""); put_word(&mut out, arg(&t, a, 0), &t); cat(&mut out, b"\")"); return; }
+    if k == INT { cat(&mut out, b"(.int ("); put_word(&mut out, arg(&t, a, 0), &t); cat(&mut out, b"))"); return; }
+    if k == NAT { cat(&mut out, b"(.nat ("); put_word(&mut out, arg(&t, a, 0), &t); cat(&mut out, b"))"); return; }
+    if k == TRUE { cat(&mut out, b"(.prop true)"); return; }
+    if k == FALSE { cat(&mut out, b"(.prop false)"); return; }
+    if k == BTRUE { cat(&mut out, b"(.bool true)"); return; }
+    if k == BFALSE { cat(&mut out, b"(.bool false)"); return; }
+    if k == UNIT { cat(&mut out, b".unit"); return; }
+    if k == APP || k == LIST {
+        if k == APP { cat(&mut out, b"(.app "); put_raw(&mut out, arg(&t, a, 0), first, fuel - 1, &t); }
+        else { cat(&mut out, b"(.list "); put_kind(&mut out, arg(&t, a, 0), &t); }
+        cat(&mut out, b" [");
+        for i in 1usize..n {
+            if i > 1 { cat(&mut out, b", "); }
+            put_raw(&mut out, arg(&t, a, i), first, fuel - 1, &t);
+        }
+        cat(&mut out, b"])");
+        return;
+    }
+    let mut from = 0usize;
+    if k == NOT { cat(&mut out, b"(.unary .notP"); }
+    else if k == BNOT { cat(&mut out, b"(.unary .notB"); }
+    else if k == NEG { cat(&mut out, b"(.unary .neg"); }
+    else if k == INFIX { cat(&mut out, b"(.infixOp ."); put_infix(&mut out, arg(&t, a, 0)); from = 1; }
+    else if k == LET {
+        cat(&mut out, b"(.letE ");
+        cat_number(&mut out, arg(&t, a, 0) - first + 1);
+        cat(&mut out, b" ");
+        put_kind(&mut out, arg(&t, a, 1), &t);
+        from = 2;
+    }
+    else if k == ITE { cat(&mut out, b"(.ite .ordinary"); }
+    else if k == CITE { cat(&mut out, b"(.ite (.typed "); put_kind(&mut out, arg(&t, a, 0), &t); cat(&mut out, b")"); from = 1; }
+    else if k == DITE { cat(&mut out, b"(.ite (.dependent "); cat_number(&mut out, arg(&t, a, 0) - first + 1); cat(&mut out, b")"); from = 1; }
+    else if k == CDITE {
+        cat(&mut out, b"(.ite (.typedDependent ");
+        put_kind(&mut out, arg(&t, a, 0), &t);
+        cat(&mut out, b" ");
+        cat_number(&mut out, arg(&t, a, 1) - first + 1);
+        cat(&mut out, b")");
+        from = 2;
+    }
+    else { cat(&mut out, b".unsupported"); return; }
+    for i in from..n { cat(&mut out, b" "); put_raw(&mut out, arg(&t, a, i), first, fuel - 1, &t); }
+    cat(&mut out, b")");
+}
+
+fn put_tagged(out: &mut Vec<u8>, a: u64, t: &Terms) uses alloc {
+    let k = kind(&t, a);
+    if k == INT { cat(&mut out, b"(.z ("); put_word(&mut out, arg(&t, a, 0), &t); cat(&mut out, b"))"); return; }
+    if k == NAT { cat(&mut out, b"(.n "); put_word(&mut out, arg(&t, a, 0), &t); cat(&mut out, b")"); return; }
+    if k == TRUE { cat(&mut out, b"(.p true)"); return; }
+    if k == FALSE { cat(&mut out, b"(.p false)"); return; }
+    if k == BTRUE { cat(&mut out, b"(.b true)"); return; }
+    if k == BFALSE { cat(&mut out, b"(.b false)"); return; }
+    if k == UNIT { cat(&mut out, b".unitValue"); return; }
+    if k == LIST && kind(&t, arg(&t, a, 0)) == INT_C {
+        cat(&mut out, b"(.xs [");
+        for i in 1usize..count(&t, a) {
+            if i > 1 { cat(&mut out, b","); }
+            let x = arg(&t, a, i);
+            if kind(&t, x) == INT { put_word(&mut out, arg(&t, x, 0), &t); } else { cat(&mut out, b"invalidElement"); }
+        }
+        cat(&mut out, b"])");
+        return;
+    }
+    cat(&mut out, b"outsideFragment");
+}
+
+struct Raw { first: u64, rows: u64 }
+
+// The value of a term when `id` stands for `value`, or 0. An `id` of 0 binds
+// nothing.
+fn evaluated(b: &Bodies, a: u64, id: u64, value: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut e = ob_ground::new_eval(1000000, 1024);
+    if id != 0 {
+        let v = ob_ground::run_closed(&mut e, &b, value, &mut t);
+        if v == 0 { return 0; }
+        ob_ground::learned(&mut e, id, v);
+    }
+    let v = ob_ground::run(&mut e, &b, a, &mut t);
+    if v == 0 { 0 } else { ob_ground::term_of(v, &mut t) }
+}
+
+fn record(r: &mut Raw, b: &Bodies, a: u64, id: u64, value: u64, t: &mut Terms) uses alloc, io {
+    let answer = evaluated(&b, a, id, value, &mut t);
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out, b"example : machine (evaluator (hostInstruction (2^64))) 14 ");
+    put_raw(&mut out, a, r.first, 64, &t);
+    if id == 0 { cat(&mut out, b" (fun _ => none) = "); }
+    else {
+        cat(&mut out, b" (assign (fun _ => none) ");
+        cat_number(&mut out, id - r.first + 1);
+        cat(&mut out, b" ");
+        put_tagged(&mut out, value, &t);
+        cat(&mut out, b") = ");
+    }
+    if answer == 0 { cat(&mut out, b"none"); } else { cat(&mut out, b"some "); put_tagged(&mut out, answer, &t); }
+    cat(&mut out, b" := by decide\n");
+    print_bytes(&out);
+    r.rows += 1;
+    if id == 0 && answer != 0 && (kind(&t, answer) == TRUE || kind(&t, answer) == FALSE) {
+        expect(&b, a, answer, b"the goal has another value than the evaluator", &mut t);
+    }
+}
+
+fn plain(r: &mut Raw, b: &Bodies, a: u64, t: &mut Terms) uses alloc, io { record(&mut r, &b, a, 0, 0, &mut t); }
+
+// A second check uses the production printer. It covers binder spellings and
+// the generated source operations independently of the tree above.
+fn printed(r: &mut Raw, b: &Bodies, a: u64, t: &mut Terms) uses alloc, io {
+    let answer = evaluated(&b, a, 0, 0, &mut t);
+    if answer == 0 { return; }
+    plain(&mut r, &b, a, &mut t);
+    let source = show(a, &t);
+    let target = show(answer, &t);
+    print_bytes(b"set_option linter.unusedVariables false in\n");
+    if starts(&source, b"Makoto.toBool") { row(&source, &target, b"by simp [Makoto.toBool]"); }
+    else { row(&source, &target, b"by first | decide | simp"); }
+}
+
+fn bind(id: u64, c: u64, a: u64, body: u64, t: &mut Terms) -> u64 uses alloc { let v1 = leaf(c, &mut t); mk4(LET, id, v1, a, body, &mut t) }
+
+fn raw() -> Option<()> uses alloc, io {
+    let mut w = ob_world::load(&EMPTY, 2)?;
+    let bodies = ob_bodies::new_bodies(&mut w)?;
+    print_bytes(b"-- Generated from actual Ukehi syntax and Eval::run; each expected value is observed independently.\n");
+    print_bytes(b"import audit.NativeProof.RawGroundReify\nopen NativeProof.RawGround\nset_option maxRecDepth 4096\nset_option maxHeartbeats 1000000\n");
+    raw_cases(&bodies, &mut w.t);
+    Some(())
+}
+
+fn raw_cases(b: &Bodies, t: &mut Terms) uses alloc, io {
+    let x = ob_term::binder(b"duplicateName", &mut t);
+    let y = ob_term::binder(b"duplicateName", &mut t);
+    let c = ob_term::witness(&mut t);
+    let mut r = Raw { first: x, rows: 0 };
+    let yes = leaf(TRUE, &mut t);
+    let no = leaf(FALSE, &mut t);
+    let on = leaf(BTRUE, &mut t);
+    let off = leaf(BFALSE, &mut t);
+    let hole = leaf(HOLE, &mut t);
+    let vx = var(x, &mut t);
+    let vy = var(y, &mut t);
+    let vc = var(c, &mut t);
+    let minus = ob_term::name(b"-1", &mut t);
+    let bottom = lit(MIN, &mut t);
+    let top = lit(MAX, &mut t);
+    let a1 = lit(1, &mut t);
+    let a2 = lit(2, &mut t);
+    let a3 = lit(3, &mut t);
+    let a4 = lit(4, &mut t);
+    let a5 = lit(5, &mut t);
+    let a6 = lit(6, &mut t);
+    let a7 = lit(7, &mut t);
+    let a8 = lit(8, &mut t);
+    let n1 = lit(-1, &mut t);
+    let n4 = lit(-4, &mut t);
+    let n5 = lit(-5, &mut t);
+    let n7 = lit(-7, &mut t);
+    let ints = leaf(INT_C, &mut t);
+    let bools = leaf(BOOL_C, &mut t);
+    plain(&mut r, &b, yes, &mut t);
+    plain(&mut r, &b, no, &mut t);
+    plain(&mut r, &b, on, &mut t);
+    plain(&mut r, &b, off, &mut t);
+    let v1 = leaf(UNIT, &mut t);
+    plain(&mut r, &b, v1, &mut t);
+    let v2 = lit(-72, &mut t);
+    plain(&mut r, &b, v2, &mut t);
+    let v3 = natural(7, &mut t);
+    plain(&mut r, &b, v3, &mut t);
+    plain(&mut r, &b, hole, &mut t);
+    plain(&mut r, &b, bottom, &mut t);
+    let v4 = mk1(NAT, minus, &mut t);
+    plain(&mut r, &b, v4, &mut t);
+    for op in 0u64..15 {
+        let v5 = infix(op, n7, a3, &mut t);
+        plain(&mut r, &b, v5, &mut t);
+        let v6 = infix(op, no, yes, &mut t);
+        plain(&mut r, &b, v6, &mut t);
+    }
+    let v7 = infix(ADD, top, a1, &mut t);
+    plain(&mut r, &b, v7, &mut t);
+    let v8 = mk1(NEG, bottom, &mut t);
+    plain(&mut r, &b, v8, &mut t);
+    let v9 = lit(32, &mut t);
+    let v10 = mk1(NEG, v9, &mut t);
+    plain(&mut r, &b, v10, &mut t);
+    let v11 = mk1(BNOT, off, &mut t);
+    plain(&mut r, &b, v11, &mut t);
+    let v12 = mk1(NOT, no, &mut t);
+    plain(&mut r, &b, v12, &mut t);
+    let v13 = mk1(NOT, off, &mut t);
+    plain(&mut r, &b, v13, &mut t);
+    let v14 = infix(EQ, yes, on, &mut t);
+    plain(&mut r, &b, v14, &mut t);
+    let v15 = infix(AND, no, hole, &mut t);
+    plain(&mut r, &b, v15, &mut t);
+    let v16 = infix(OR, yes, hole, &mut t);
+    plain(&mut r, &b, v16, &mut t);
+    let v17 = infix(IMP, no, hole, &mut t);
+    plain(&mut r, &b, v17, &mut t);
+    let v18 = infix(IMP, yes, hole, &mut t);
+    plain(&mut r, &b, v18, &mut t);
+    let v19 = infix(AND, off, hole, &mut t);
+    plain(&mut r, &b, v19, &mut t);
+    let v20 = mk3(ITE, yes, a3, hole, &mut t);
+    plain(&mut r, &b, v20, &mut t);
+    let v21 = mk4(CITE, bools, yes, a4, on, &mut t);
+    plain(&mut r, &b, v21, &mut t);
+    let v22 = mk3(ITE, on, a1, a2, &mut t);
+    plain(&mut r, &b, v22, &mut t);
+    let v23 = mk4(DITE, c, no, vc, a6, &mut t);
+    plain(&mut r, &b, v23, &mut t);
+    let v24 = mk5(CDITE, ints, c, yes, vc, a5, &mut t);
+    plain(&mut r, &b, v24, &mut t);
+    let v25 = lit(15, &mut t);
+    let v26 = mk5(CDITE, ints, c, yes, v25, a6, &mut t);
+    plain(&mut r, &b, v26, &mut t);
+    let v27 = bind(x, INT_C, a5, vx, &mut t);
+    plain(&mut r, &b, v27, &mut t);
+    let v28 = bind(x, PROP_C, on, vx, &mut t);
+    plain(&mut r, &b, v28, &mut t);
+    let shadow = bind(x, INT_C, a8, vx, &mut t);
+    let v29 = bind(x, INT_C, a5, shadow, &mut t);
+    plain(&mut r, &b, v29, &mut t);
+    let v30 = bind(x, INT_C, vx, vx, &mut t);
+    plain(&mut r, &b, v30, &mut t);
+    let second = bind(y, INT_C, vx, vy, &mut t);
+    let v31 = bind(x, INT_C, a6, second, &mut t);
+    plain(&mut r, &b, v31, &mut t);
+    let one = bind(x, INT_C, a1, vx, &mut t);
+    let four = bind(x, INT_C, a4, vx, &mut t);
+    let v32 = infix(ADD, one, vx, &mut t);
+    plain(&mut r, &b, v32, &mut t);
+    let v33 = infix(ADD, one, four, &mut t);
+    plain(&mut r, &b, v33, &mut t);
+    let numeral = [a1];
+    let v34 = ob_term::app(a3, &numeral, &mut t);
+    plain(&mut r, &b, v34, &mut t);
+    let v35 = call1(b"missing", a1, &mut t);
+    plain(&mut r, &b, v35, &mut t);
+    let nothing: Vec<u64> = vec_new();
+    let len_name = ob_term::cst(b"Makoto.Seq.len", &mut t);
+    let v36 = ob_term::app(len_name, &nothing, &mut t);
+    plain(&mut r, &b, v36, &mut t);
+    let v37 = call2(b"Int.tmod", n5, a3, &mut t);
+    plain(&mut r, &b, v37, &mut t);
+    let v38 = call2(b"Int.tdiv", n5, a3, &mut t);
+    plain(&mut r, &b, v38, &mut t);
+    let v39 = call1(b"decide", yes, &mut t);
+    plain(&mut r, &b, v39, &mut t);
+    let v40 = call1(b"Makoto.toBool", on, &mut t);
+    plain(&mut r, &b, v40, &mut t);
+    let v41 = lit(12, &mut t);
+    let v42 = call1(b"Makoto.pow2", v41, &mut t);
+    plain(&mut r, &b, v42, &mut t);
+    let wrong = [off];
+    let v43 = list_of(&wrong, &mut t);
+    plain(&mut r, &b, v43, &mut t);
+    let v44 = list_of(&nothing, &mut t);
+    plain(&mut r, &b, v44, &mut t);
+    let v45 = natural(3, &mut t);
+    let v46 = call2(b"List.replicate", v45, n4, &mut t);
+    plain(&mut r, &b, v46, &mut t);
+    let v47 = lit(-8, &mut t);
+    record(&mut r, &b, vx, x, v47, &mut t);
+    let v48 = lit(-8, &mut t);
+    record(&mut r, &b, vy, x, v48, &mut t);
+    let shifted = infix(SUB, vx, a5, &mut t);
+    let v49 = bind(y, INT_C, shifted, vy, &mut t);
+    record(&mut r, &b, v49, x, a3, &mut t);
+    let v50 = lit(0, &mut t);
+    let v51 = bind(x, INT_C, v50, vx, &mut t);
+    let v52 = lit(12, &mut t);
+    record(&mut r, &b, v51, x, v52, &mut t);
+    let n8 = natural(8, &mut t);
+    let n65 = natural(65, &mut t);
+    let mask = lit(130, &mut t);
+    for k in 0usize..3 {
+        let name = operator(k);
+        let v53 = call4(&name, n8, on, n1, mask, &mut t);
+        plain(&mut r, &b, v53, &mut t);
+        let v54 = call4(&name, a8, on, n1, mask, &mut t);
+        plain(&mut r, &b, v54, &mut t);
+        let v55 = call4(&name, n65, on, n1, mask, &mut t);
+        plain(&mut r, &b, v55, &mut t);
+    }
+    let local = ob_term::binder(b"inner", &mut t);
+    let c2 = ob_term::witness(&mut t);
+    let vl = var(local, &mut t);
+    let product = infix(MUL, vl, vx, &mut t);
+    let less_two = infix(SUB, vx, a2, &mut t);
+    let inner = bind(local, INT_C, less_two, product, &mut t);
+    let v56 = bind(x, INT_C, a7, inner, &mut t);
+    printed(&mut r, &b, v56, &mut t);
+    let five = bind(x, INT_C, a5, vx, &mut t);
+    let v57 = infix(EQ, five, a7, &mut t);
+    printed(&mut r, &b, v57, &mut t);
+    let v58 = mk3(ITE, no, n7, a3, &mut t);
+    printed(&mut r, &b, v58, &mut t);
+    let v59 = mk4(DITE, c2, yes, a5, a3, &mut t);
+    printed(&mut r, &b, v59, &mut t);
+    let v60 = mk4(CITE, ints, no, a7, a4, &mut t);
+    printed(&mut r, &b, v60, &mut t);
+    let v61 = mk5(CDITE, ints, c2, yes, n1, a8, &mut t);
+    printed(&mut r, &b, v61, &mut t);
+    let v62 = lit(-9, &mut t);
+    let less = infix(LT, v62, n7, &mut t);
+    let v63 = call1(b"Makoto.toBool", less, &mut t);
+    printed(&mut r, &b, v63, &mut t);
+    let v64 = word(b"Makoto.bxor", 7, true, -2, 19, &mut t);
+    printed(&mut r, &b, v64, &mut t);
+    let v65 = lit(18, &mut t);
+    let v66 = mk1(NEG, v65, &mut t);
+    printed(&mut r, &b, v66, &mut t);
+    let v67 = mk1(BNOT, on, &mut t);
+    printed(&mut r, &b, v67, &mut t);
+    let single = [lit(-42, &mut t)];
+    let short = list_of(&single, &mut t);
+    let v68 = seq_get(short, n4, &mut t);
+    printed(&mut r, &b, v68, &mut t);
+    let pair = [lit(17, &mut t), a3];
+    let two = list_of(&pair, &mut t);
+    let v69 = lit(9, &mut t);
+    let v70 = call3(b"Makoto.Seq.subrange", two, a1, v69, &mut t);
+    printed(&mut r, &b, v70, &mut t);
+    let parts = [a2, lit(9, &mut t)];
+    let s = list_of(&parts, &mut t);
+    let zero = lit(0, &mut t);
+    let v71 = seq_len(s, &mut t);
+    plain(&mut r, &b, v71, &mut t);
+    let v72 = seq_get(s, n1, &mut t);
+    plain(&mut r, &b, v72, &mut t);
+    let v73 = seq_get(s, a1, &mut t);
+    plain(&mut r, &b, v73, &mut t);
+    let v74 = call3(b"Makoto.Seq.update", s, zero, n5, &mut t);
+    plain(&mut r, &b, v74, &mut t);
+    let v75 = call3(b"Makoto.Seq.update", s, zero, on, &mut t);
+    plain(&mut r, &b, v75, &mut t);
+    let v76 = call3(b"Makoto.Seq.subrange", s, n7, a2, &mut t);
+    plain(&mut r, &b, v76, &mut t);
+    let v77 = call2(b"Makoto.Seq.push", s, a7, &mut t);
+    plain(&mut r, &b, v77, &mut t);
+    let v78 = call2(b"Makoto.Seq.concat", s, s, &mut t);
+    plain(&mut r, &b, v78, &mut t);
+}
+
+// ---- Examples of a package --------------------------------------------------------------
+
+fn codec(d: &ob_unfold::Definitions, name: &[u8], data: u64, compact: bool, value: i128, end: i128, t: &mut Terms) -> Option<()> uses alloc, io {
+    let prefix = is(&name, b"prefix");
+    let decoded = ob_term::binder(b"value", &mut t);
+    let next = ob_term::binder(b"endpos", &mut t);
+    let ints = leaf(INT_C, &mut t);
+    let module = ob_term::name(b"payload", &mut t);
+    let own = ob_term::name(&name, &mut t);
+    let head = ob_term::mk2(ob_term::SPECFN, module, own, &mut t);
+    let answer = var(decoded, &mut t);
+    let after = var(next, &mut t);
+    let mut args: Vec<u64> = vec_new();
+    push(&mut args, data);
+    push(&mut args, lit(0, &mut t));
+    if prefix { push(&mut args, after); push(&mut args, boolean(compact, &mut t)); }
+    push(&mut args, answer);
+    let premise = ob_term::app(head, &args, &mut t);
+    for k in 0usize..2 {
+        let wanted = lit(value + (k as i128), &mut t);
+        let mut claim = eq(answer, wanted, &mut t);
+        if prefix { let last = lit(end, &mut t); let at = eq(after, last, &mut t); claim = ob_term::and(at, claim, &mut t); }
+        let mut g = new_goal(claim);
+        np_goal::add_binder(&mut g, decoded, ints, np_goal::PLAIN);
+        if prefix { np_goal::add_binder(&mut g, next, ints, np_goal::PLAIN); }
+        push(&mut g.hyps, premise);
+        let progress = ob_context::evaluate_encodings(&d, &mut g, &mut t);
+        if !progress || kind(&t, g.claim) != (if k == 0 { TRUE } else { FALSE }) { complain(b"unexpected value of an encoding"); return None; }
+    }
+    Some(())
+}
+
+fn root(i: usize) -> Vec<u8> uses alloc {
+    if i == 0 { return ob_term::copy(b"sha2::@example1#d.example.2"); }
+    if i == 1 { return ob_term::copy(b"sha2::@example2#d.example.2"); }
+    if i == 2 { return ob_term::copy(b"sha512::@example2#d.example.2"); }
+    if i == 3 { return ob_term::copy(b"literal::@example1#d.example.2"); }
+    if i == 4 { return ob_term::copy(b"literal::@example2#d.example.2"); }
+    if i == 5 { return ob_term::copy(b"payload::@example11#d.example.2"); }
+    if i == 6 { return ob_term::copy(b"payload::@example12#d.example.2"); }
+    if i == 7 { return ob_term::copy(b"simdutf8::@example3#d.example.2"); }
+    ob_term::copy(b"simdutf8::@example4#d.example.2")
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses alloc, fs {
+    match std::fs::write_new(&path, &data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn package(core: &[u8], definitions: &[u8], terms: &[u8]) -> Option<()> uses alloc, fs, io {
+    // The rules of the released package, as `kamotsu` takes them from its
+    // manifest, are those of version 0.1.
+    let input = match std::file_snapshot::read(&core, 268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut w = ob_world::load(&input, 1)?;
+    let o = ob_items::enumerate(&mut w)?;
+    let claims = ob_big::big_claims(&mut w, &o)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let short = [lit(129, &mut w.t), lit(1, &mut w.t)];
+    let compact = list_of(&short, &mut w.t);
+    let mut long: Vec<u64> = vec_new();
+    push(&mut long, lit(7, &mut w.t));
+    push(&mut long, lit(1, &mut w.t));
+    for i in 0usize..6 { push(&mut long, lit(0, &mut w.t)); }
+    let fixed = list_of(&long, &mut w.t);
+    codec(&d, b"var_bytes", compact, true, 129, 2, &mut w.t)?;
+    codec(&d, b"prefix", compact, true, 129, 2, &mut w.t)?;
+    codec(&d, b"prefix", fixed, false, 263, 8, &mut w.t)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    save(&definitions, &defs)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..9 {
+        let wanted = root(i);
+        let mut found = 0u64;
+        for k in 0usize..o.list.len() / OB {
+            let id = ob_world::name_text(&w, o.list[OB * k + OB_ID]);
+            if !is(&id, &wanted) { continue; }
+            if o.list[OB * k + OB_BINDERS] != 0 || o.list[OB * k + OB_FACTS] != 0 { return None; }
+            found = o.list[OB * k + OB_CLAIM];
+            break;
+        }
+        if found == 0 { complain(b"a claim is missing"); eprint_bytes(&wanted); return None; }
+        let g = new_goal(found);
+        let good = computed(&claims, &d, &g, &mut w.t);
+        let opposite = new_goal(ob_term::not(found, &mut w.t));
+        let bad = computed(&claims, &d, &opposite, &mut w.t);
+        if kind(&w.t, good) != TRUE || kind(&w.t, bad) != FALSE { complain(b"a claim or its negation has a wrong value"); eprint_bytes(&wanted); return None; }
+        let source = show(found, &w.t);
+        cat(&mut out, b"-- ");
+        cat(&mut out, &wanted);
+        cat(&mut out, b"\ntheorem case");
+        cat_number(&mut out, i as u64);
+        cat(&mut out, b" : ");
+        cat(&mut out, &source);
+        cat(&mut out, b" := by\n  ground_check\n\n");
+    }
+    save(&terms, &out)
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    if is(&mode, b"raw") { return raw(); }
+    let first = path_argument(2)?;
+    let second = path_argument(3)?;
+    if is(&mode, b"cases") { return cases(&first, &second); }
+    let third = path_argument(4)?;
+    if is(&mode, b"package") { return package(&first, &second, &third); }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { complain(b"no observation of the evaluator"); 1 },
+    }
+}

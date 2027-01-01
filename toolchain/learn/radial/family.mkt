@@ -1,0 +1,67 @@
+// Fit and print one radial model.
+use rings::Area;
+use rings::Data;
+
+// The table reader needs exactly two inputs of one byte each.
+pub const FEATURES: usize = 2;
+pub const BITS: usize = 8;
+pub const OUTPUTS: usize = 1;
+
+// False when no center and degree explain the measurements with six cutoffs.
+pub fn write(area: Area, data: &Data, left: i64, bottom: i64) -> bool uses alloc, io {
+    if data.values.len() == 1 { report::constant(report::output(data.values[0])); return true; }
+    let pow = rings::powers();
+    let mut scratch = rings::numbers(data.points.len());
+    let axis = rings::fit(&pow, area, &data, &mut scratch);
+    if axis == rings::NONE { return false; }
+    let mut profile = rings::numbers(rings::STRIDE);
+    rings::describe(&pow, area, axis, &data.points, &mut scratch, &mut profile, 0);
+    let h = (rings::x_of(area, axis) as i64) + left;
+    let k = (rings::y_of(area, axis) as i64) + bottom;
+    let degree = (2 * (rings::row_of(area, axis) / rings::WIDTH) + 2) as u64;
+    let count = profile[rings::COUNT] as usize;
+    print_str("3 ");
+    print_int(h);
+    print_str(" ");
+    print_int(k);
+    print_str(" ");
+    print_uint(degree);
+    print_str(" ");
+    print_uint(count as u64);
+    for i in 0usize..count { print_str(" "); print_uint(profile[rings::LOW + i]); }
+    for i in 0usize..count + 1 { print_str(" "); print_int(value(&data, &profile, i)); }
+    print_str("\n\"model\":{\"family\":\"radial\",\"center\":[");
+    print_int(h);
+    print_str(",");
+    print_int(k);
+    print_str("],\"degree\":");
+    print_uint(degree);
+    print_str(",\"thresholds\":[");
+    for i in 0usize..count { if i > 0 { print_str(","); } print_uint(profile[rings::LOW + i]); }
+    print_str("],\"values\":[");
+    for i in 0usize..count + 1 { if i > 0 { print_str(","); } print_int(value(&data, &profile, i)); }
+    print_str("]}");
+    true
+}
+
+// The output of one interval, counted from the center.
+fn value(data: &Data, profile: &[u64], i: usize) -> i64 {
+    let class = if i == 0 { profile[rings::FIRST] } else { profile[rings::NEXT + i - 1] };
+    report::output(data.values[class as usize])
+}
+
+pub fn table(features: usize, sizes: &[usize], lows: &[u64], x: &[u64], outputs: &[u64]) -> bool uses alloc, io {
+    let points = report::packed(&x, &lows);
+    let mut data = rings::empty();
+    for i in 0usize..points.len() {
+        let point = points[i] as usize;
+        if !rings::push(&mut data, point % 256, point / 256, outputs[i]) {
+            report::fail(b"the examples have more than seven different outputs");
+            return false;
+        }
+    }
+    let area = Area { width: sizes[0], height: sizes[1], across: true };
+    if write(area, &data, report::output(lows[0]), report::output(lows[1])) { return true; }
+    report::fail(b"no rings in this family separate the examples with six cutoffs");
+    false
+}

@@ -1,0 +1,71 @@
+use ml_date::{date_of, quarter, week_date, weekday, year_day};
+use ml_date_moment::moment;
+use ml_vec::filled;
+
+/// The parts of a day.
+fn of_day(day: i64, p: Part) -> Result<i64, Error> {
+    let d = date_of(day)?;
+    let w = week_date(day)?;
+    Ok(
+        match p {
+            Part::Year => d.year as i64,
+            Part::Quarter => quarter(d.month) as i64,
+            Part::Month => d.month as i64,
+            Part::MonthDay => d.day as i64,
+            Part::YearDay => year_day(d) as i64,
+            Part::Week => w.week as i64,
+            Part::WeekYear => w.year,
+            _ => weekday(day) as i64,
+        },
+    )
+}
+
+pub fn part(m: Moment, p: Part) -> Result<i64, Error> {
+    if m.nano < 0 || m.nano >= 86400000000000 {
+        return Err(Error::Domain);
+    }
+    let day = of_day(m.day, p)?;
+    Ok(
+        match p {
+            Part::Hour => m.nano / 3600000000000,
+            Part::Minute => m.nano / 60000000000 % 60,
+            Part::Second => m.nano / 1000000000 % 60,
+            Part::Nano => m.nano % 1000000000,
+            _ => day,
+        },
+    )
+}
+
+pub fn parts(counts: &[i64], valid: &[bool], u: Unit, p: Part) -> Result<Vec<i64>, Error> {
+    if counts.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(counts.len(), 0i64)?;
+    let good = part_all(&counts, &valid, u, p, &mut out);
+    if !good {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+/// Fill `out` with the parts. False when an entry has none.
+fn part_all(counts: &[i64], valid: &[bool], u: Unit, p: Part, out: &mut [i64]) -> bool
+    requires counts.len() == valid.len() && out.len() == counts.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..counts.len()
+        invariant out.len() == old(out).len()
+    {
+        if valid[i] {
+            match part(moment(counts[i], u), p) {
+                Ok(n) => {
+                    out[i] = n;
+                }
+                Err(_) => {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

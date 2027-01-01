@@ -7,8 +7,10 @@ structure IndexedFact where
   left : Nat
   right : Nat
 
+/-- A fact of the walk has a relation that `normalize` returns, and it holds. The scan
+below relies on both. -/
 def IndexedFact.valid (value : Nat → Int) (f : IndexedFact) :=
-  holds f.relation (value f.left) (value f.right)
+  kept f.relation ∧ holds f.relation (value f.left) (value f.right)
 
 structure Bounds where
   lower : Option Int
@@ -41,7 +43,6 @@ private def addKnown (op : Relation) (c : Int) (b : Bounds) : Bounds :=
   | .weak => b.record c
   | .strict => b.record (min (2^127 - 1) (c + 1))
   | .nonzero => { b with nonzero := b.nonzero || c == 0 }
-  | .skip => b
 
 def Bounds.step (number : Nat → Option Int) (k : Nat) (b : Bounds) (f : IndexedFact) : Bounds := Id.run do
   let other ← if f.right == k then pure f.left
@@ -51,12 +52,11 @@ def Bounds.step (number : Nat → Option Int) (k : Nat) (b : Bounds) (f : Indexe
   return addKnown f.relation c b
 
 private theorem addKnown_sound (op : Relation) (x c : Int) (b : Bounds)
-    (hb : b.valid x) (row : holds op c x) : (addKnown op c b).valid x := by
-  cases op <;> simp only [holds, addKnown, boundAction] at *
+    (hb : b.valid x) (stored : kept op) (row : holds op c x) : (addKnown op c b).valid x := by
+  rcases kept_cases stored with rfl | rfl | rfl | rfl <;>
+    simp only [holds, addKnown, boundAction] at *
   · exact record_sound _ _ _ hb row
   · exact record_sound _ _ _ hb (strict_bound _ _ _ row)
-  · exact hb
-  · exact hb
   · exact record_sound _ _ _ hb (by omega)
   · refine ⟨hb.1, ?_⟩
     intro h
@@ -70,13 +70,15 @@ theorem step_sound (value : Nat → Int) (number : Nat → Option Int)
     (k : Nat) (b : Bounds) (f : IndexedFact) (hb : b.valid (value k))
     (hf : f.valid value) : (b.step number k f).valid (value k) := by
   rcases f with ⟨op, l, r⟩
+  obtain ⟨stored, hf⟩ := hf
+  change kept op at stored
   change holds op (value l) (value r) at hf
   by_cases right : r = k
   · subst r
     cases hn : number l with
     | none => simpa [Bounds.step, hn] using hb
     | some n =>
-      have h := addKnown_sound op (value k) n b hb (numbers l n hn ▸ hf)
+      have h := addKnown_sound op (value k) n b hb stored (numbers l n hn ▸ hf)
       cases op <;> simpa [Bounds.step, hn, addKnown] using h
   · by_cases left : l = k
     · subst l
@@ -87,7 +89,7 @@ theorem step_sound (value : Nat → Int) (number : Nat → Option Int)
         cases op <;> simp [Bounds.step, right, hn, addKnown, boundAction]
         all_goals first | exact hb | skip
         · exact record_sound _ _ _ hb (by simp [holds] at hf; omega)
-        · apply addKnown_sound .unequal _ n b hb
+        · apply addKnown_sound .unequal _ n b hb stored
           simp [holds] at *
           omega
     · cases op <;> simpa [Bounds.step, right, left] using hb

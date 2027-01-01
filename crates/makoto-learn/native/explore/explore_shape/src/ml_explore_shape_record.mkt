@@ -1,0 +1,313 @@
+use ml_buffer::Buffer;
+use ml_explore_cloud::Cloud;
+use ml_cluster_gap::Gap;
+use ml_explore_groups::{Clumps, Components, Groups, search};
+use ml_explore_peaks::{Peak, samples};
+use ml_explore_strange::{Odd, Strange, voters};
+use ml_matrix::{Matrix, row};
+use ml_outlier::describe;
+use ml_outlier_book::describe_state;
+use ml_real::is_nan;
+use ml_vec::push;
+
+/// The most rows and components that the file names.
+const NAMED: usize = 1000;
+const LOADED: usize = 10;
+
+pub fn shape_of(j: &mut Json, s: &Shape, names: &[Vec<u8>], rows: &[usize]) -> Result<(), Error> {
+    j.name("shape");
+    j.object();
+    j.name("peaks");
+    j.object();
+    j.whole_of("tests", s.peaks.len());
+    j.text_of("adjustment", "Benjamini-Hochberg");
+    j.whole_of("samples", samples(s.peaks.len()));
+    j.name("columns");
+    j.array();
+    for i in 0..s.peaks.len() {
+        peak(&mut j, &s.peaks[i], &names);
+    }
+    j.close();
+    j.close();
+    strange(&mut j, &s.strange, &names, &rows);
+    for i in 0..s.components.len() {
+        components(&mut j, &s.components[i], &s.wide, &names)?;
+    }
+    for i in 0..s.clumps.len() {
+        clumps(&mut j, &s.clumps[i], &s.fine, &names, &rows)?;
+    }
+    j.close();
+    Ok(())
+}
+
+fn called(j: &mut Json, names: &[Vec<u8>], field: usize)
+    uses alloc
+{
+    if field < names.len() {
+        j.text(&names[field]);
+    } else {
+        j.nothing();
+    }
+}
+
+fn axes(j: &mut Json, c: &Cloud, names: &[Vec<u8>])
+    uses alloc
+{
+    j.name("columns");
+    j.array();
+    for i in 0..c.fields.len() {
+        called(&mut j, &names, c.fields[i]);
+    }
+    j.close();
+    j.whole_of("rows_used", c.rows.len());
+}
+
+fn known(j: &mut Json, name: &[u8], x: f64)
+    uses alloc
+{
+    if !is_nan(x) {
+        j.real_of(&name, x);
+    }
+}
+
+fn peak(j: &mut Json, p: &Peak, names: &[Vec<u8>])
+    uses alloc
+{
+    j.object();
+    j.name("column");
+    called(&mut j, &names, p.field);
+    j.whole_of("rows", p.dip.count);
+    j.real_of("dip", p.dip.value);
+    j.real_of("low", p.dip.low);
+    j.real_of("high", p.dip.high);
+    j.real_of("p", p.chance);
+    j.real_of("p_adjusted", p.adjusted);
+    j.real_of("cut", p.parting.cut);
+    j.whole_of("lower_rows", p.parting.lower.count);
+    j.real_of("lower_median", p.parting.lower.median);
+    j.whole_of("upper_rows", p.parting.upper.count);
+    j.real_of("upper_median", p.parting.upper.median);
+    j.real_of("between", p.parting.between);
+    j.close();
+}
+
+/// The names of some columns, by their places among the fields.
+fn columns_of(j: &mut Json, name: &[u8], fields: &[usize], names: &[Vec<u8>])
+    uses alloc
+{
+    j.name(&name);
+    j.array();
+    for i in 0..fields.len() {
+        called(&mut j, &names, fields[i]);
+    }
+    j.close();
+}
+
+/// The rules have the numbers 1 to 7 here, as in the report.
+fn strange(j: &mut Json, s: &Strange, names: &[Vec<u8>], rows: &[usize])
+    uses alloc
+{
+    j.name("strange");
+    j.object();
+    columns_of(&mut j, "columns", &s.fields, &names);
+    j.name("rules");
+    j.array();
+    for i in 0..s.outcomes.len() {
+        rule(&mut j, &s, i, &names);
+    }
+    j.close();
+    j.name("rows_flagged");
+    j.array();
+    for k in 0..7usize {
+        j.whole(s.flagged[k]);
+    }
+    j.close();
+    j.whole_of("rows_with_a_flag", s.any);
+    j.whole_of("rules_with_a_vote", voters(&s));
+    known(&mut j, "level_of_deviates", s.level);
+    j.whole_of("infinite", s.infinite);
+    columns_of(&mut j, "columns_of_whole_rows", &s.whole, &names);
+    columns_of(&mut j, "columns_of_distance", &s.free, &names);
+    columns_of(&mut j, "columns_of_robust_distance", &s.spread, &names);
+    j.whole_of("complete_rows", s.complete);
+    j.flag_of("few_rows_for_robust_distance", s.few);
+    j.whole_of("most_rows_for_neighbours", s.near);
+    j.whole_of("stand_out", s.rows.len());
+    j.name("rows");
+    j.array();
+    for i in 0..s.rows.len() {
+        if i < NAMED {
+            odd(&mut j, s.rows[i], &names, &rows);
+        }
+    }
+    j.close();
+    j.close();
+}
+
+fn rule(j: &mut Json, s: &Strange, i: usize, names: &[Vec<u8>])
+    uses alloc
+{
+    if i >= s.outcomes.len() {
+        return;
+    }
+    let o = s.outcomes[i];
+    j.object();
+    j.whole_of("rule", o.number +% 1);
+    let mut b = Buffer::new();
+    describe(&mut b, o.rule);
+    j.text_of("name", &b.data);
+    if o.column < s.fields.len() {
+        j.name("column");
+        called(&mut j, &names, s.fields[o.column]);
+    }
+    let mut m = Buffer::new();
+    describe_state(&mut m, o.state);
+    j.text_of("state", &m.data);
+    known(&mut j, "threshold", o.threshold);
+    j.whole_of("flagged", o.flagged);
+    j.close();
+}
+
+fn odd(j: &mut Json, o: Odd, names: &[Vec<u8>], rows: &[usize])
+    uses alloc
+{
+    j.object();
+    j.whole_of("row", if o.row < rows.len() { rows[o.row] +% 1 } else { 0 });
+    j.whole_of("rules", o.rules);
+    j.name("marks");
+    j.array();
+    for k in 0..7usize {
+        j.flag(o.marks[k]);
+    }
+    j.close();
+    j.whole_of("columns", o.columns);
+    if o.columns > 0 {
+        j.name("column");
+        called(&mut j, &names, o.field);
+        known(&mut j, "value", o.value);
+    }
+    j.close();
+}
+
+/// The first `most` rows of a matrix.
+fn matrix(j: &mut Json, name: &[u8], m: &Matrix, most: usize) -> Result<(), Error>
+    uses alloc
+{
+    j.name(&name);
+    j.array();
+    for i in 0..m.rows {
+        if i < most {
+            let v = row(&m, i)?;
+            list(&mut j, &v);
+        }
+    }
+    j.close();
+    Ok(())
+}
+
+fn list(j: &mut Json, v: &[f64])
+    uses alloc
+{
+    j.array();
+    for i in 0..v.len() {
+        j.real(v[i]);
+    }
+    j.close();
+}
+
+fn components(j: &mut Json, c: &Components, on: &Cloud, names: &[Vec<u8>]) -> Result<(), Error>
+    uses alloc
+{
+    j.name("components");
+    j.object();
+    axes(&mut j, &on, &names);
+    j.whole_of("above_noise", c.noise.count);
+    j.whole_of("tables_of_noise", c.noise.repeats);
+    j.flag_of("converged", c.pca.converged && c.noise.converged);
+    j.reals_of("variances", &c.pca.variances);
+    j.reals_of("shares", &c.pca.ratios);
+    j.reals_of("running", &c.pca.running);
+    j.reals_of("limits", &c.noise.limits);
+    j.name("loadings");
+    j.array();
+    for k in 0..c.pca.loadings.cols {
+        if k < LOADED {
+            let v = ml_matrix::column(&c.pca.loadings, k)?;
+            list(&mut j, &v);
+        }
+    }
+    j.close();
+    j.close();
+    Ok(())
+}
+
+fn clumps(j: &mut Json, c: &Clumps, on: &Cloud, names: &[Vec<u8>], rows: &[usize]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    j.name("groups");
+    j.object();
+    axes(&mut j, &on, &names);
+    j.name("dips");
+    j.array();
+    for i in 0..c.dips.len() {
+        j.real(c.dips[i].value);
+    }
+    j.close();
+    j.reals_of("p_of_dips", &c.chances);
+    j.real_of("p", c.chance);
+    if let Some(h) = c.hopkins {
+        j.real_of("hopkins", h.statistic);
+        j.real_of("p_of_hopkins", h.p_value);
+        j.whole_of("rows_for_hopkins", h.sampled);
+    }
+    for i in 0..c.gaps.len() {
+        gaps(&mut j, &c.gaps[i], on.rows.len());
+    }
+    if c.groups.len() == 0 {
+        j.whole_of("count", 0);
+    }
+    for i in 0..c.groups.len() {
+        groups(&mut j, &c.groups[i], &on, &rows)?;
+    }
+    j.close();
+    Ok(())
+}
+
+fn gaps(j: &mut Json, g: &Gap, rows: usize)
+    uses alloc
+{
+    let o = search();
+    j.name("gap");
+    j.object();
+    j.whole_of("count", g.count);
+    j.reals_of("gaps", &g.gaps);
+    j.reals_of("errors", &g.errors);
+    j.reals_of("logs", &g.logs);
+    j.reals_of("references", &g.references);
+    j.whole_of("rows", if rows < o.gap_rows { rows } else { o.gap_rows });
+    j.whole_of("sets", o.gap_sets);
+    j.whole_of("runs", o.gap_runs);
+    j.close();
+}
+
+fn groups(j: &mut Json, g: &Groups, on: &Cloud, rows: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    j.whole_of("count", g.count);
+    j.reals_of("silhouettes", &g.silhouettes);
+    j.whole_of("rows_for_centres", g.drawn.len());
+    j.wholes_of("sizes", &g.sizes);
+    matrix(&mut j, "medians", &g.medians, g.count)?;
+    j.reals_of("between", &g.between);
+    let mut own: Vec<usize> = vec_new();
+    for i in 0..on.rows.len() {
+        let at = on.rows[i];
+        push(&mut own, if at < rows.len() { rows[at] +% 1 } else { 0 })?;
+    }
+    j.wholes_of("rows", &own);
+    j.wholes_of("labels", &g.labels);
+    Ok(())
+}

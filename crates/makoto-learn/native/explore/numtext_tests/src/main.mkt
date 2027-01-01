@@ -1,0 +1,1073 @@
+// Checks of `ml_numtext`. The hand-written ones run first. The rest writes tables of inputs
+// and outputs into the directory of argument 1, and `verify.py` recomputes every line with
+// Python's exact arithmetic. NUMTEXT_CASES sets the number of lines in each large table.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_parse;
+mod ml_float_powers;
+mod ml_random;
+mod ml_text;
+mod ml_ticks;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_float_bits::{
+    Class,
+    INFINITY,
+    LARGEST,
+    LEAST,
+    LEAST_NORMAL,
+    NAN,
+    ONE,
+    SIGN,
+    assemble,
+    classify,
+    from_int,
+    from_order,
+    from_uint,
+    is_finite,
+    is_nan,
+    is_negative,
+    less,
+    magnitude,
+    negated,
+    next_down,
+    next_up,
+    order,
+    split,
+    to_int,
+    width,
+};
+use ml_float_format::{
+    Style,
+    Words,
+    coordinate,
+    fixed,
+    general,
+    mantissa,
+    plain,
+    python,
+    scientific,
+    shifted,
+    shortest,
+    significant,
+    special,
+};
+use ml_float_digits::{leading, long_digits, ten};
+use ml_float_parse::{Token, from_decimal, parse_float, parse_float_at, parse_token};
+use ml_random::{Rng, below, next, seeded};
+use ml_text::{equal, find, parse_sint, parse_uint};
+use ml_ticks::{Notation, Scale, engineering, label, metric, places, prefix, scale};
+use ml_vec::{copied, extend};
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    check_bits(&mut r);
+    check_fixed(&mut r)?;
+    check_digits(&mut r)?;
+    check_parse(&mut r);
+    check_ticks(&mut r)?;
+    match argument(1) {
+        Ok(directory) => {
+            let count = cases();
+            tables(&directory, count)?;
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// The value of NUMTEXT_CASES, or 100000.
+fn cases() -> u64
+    uses env
+{
+    let mut text: [u8; 20] = [0; 20];
+    let n: i64 = os_env_get("NUMTEXT_CASES", &mut text);
+    if n < 1 || n > 20 {
+        return 100000;
+    }
+    match parse_uint(&text[0..n as usize]) {
+        Ok(count) => count,
+        Err(_) => 100000,
+    }
+}
+
+// Bits
+
+fn check_bits(r: &mut Report)
+    uses io
+{
+    r.expect("classify zero", classify(0) == Class::Zero && classify(SIGN) == Class::Zero);
+    r.expect(
+        "classify subnormal",
+        classify(LEAST) == Class::Subnormal && classify(LEAST_NORMAL - 1) == Class::Subnormal,
+    );
+    r.expect(
+        "classify normal",
+        classify(LEAST_NORMAL) == Class::Normal && classify(LARGEST) == Class::Normal,
+    );
+    r.expect("classify infinite", classify(0xfff0000000000000) == Class::Infinite);
+    r.expect(
+        "classify nan",
+        classify(NAN) == Class::Nan && classify(0xfff0000000000001) == Class::Nan,
+    );
+    r.expect("is_nan", is_nan(NAN) && !is_nan(INFINITY) && !is_nan(ONE));
+    r.expect("is_finite", is_finite(LARGEST) && !is_finite(INFINITY) && !is_finite(NAN));
+    r.expect(
+        "sign",
+        is_negative(SIGN) && !is_negative(LARGEST) && negated(ONE) == 0xbff0000000000000,
+    );
+    r.expect("magnitude", magnitude(0xffefffffffffffff) == LARGEST);
+    r.expect("next up", next_up(LARGEST) == INFINITY && next_up(INFINITY) == INFINITY);
+    r.expect(
+        "next up from below zero",
+        next_up(0x8000000000000001) == SIGN && next_up(SIGN) == LEAST,
+    );
+    r.expect("next up from minus infinity", next_up(0xfff0000000000000) == 0xffefffffffffffff);
+    r.expect("next down", next_down(LEAST) == 0 && next_down(0) == 0x8000000000000001);
+    r.expect("next down from infinity", next_down(INFINITY) == LARGEST);
+    r.expect("next down to minus infinity", next_down(0xffefffffffffffff) == 0xfff0000000000000);
+    r.expect("next of a nan", next_up(NAN) == NAN && next_down(NAN) == NAN);
+    r.expect("less with zeros", !less(SIGN, 0) && !less(0, SIGN) && less(0, LEAST));
+    r.expect(
+        "less with infinities",
+        less(0xfff0000000000000, 0xffefffffffffffff) && less(ONE, INFINITY),
+    );
+    r.expect("less with a nan", !less(NAN, ONE) && !less(ONE, NAN) && !less(NAN, NAN));
+    let chain: [u64; 10] = [
+        0xfff8000000000000,
+        0xfff0000000000000,
+        0xffefffffffffffff,
+        0x8000000000000001,
+        SIGN,
+        0,
+        LEAST,
+        LARGEST,
+        INFINITY,
+        NAN,
+    ];
+    let mut ordered = true;
+    for i in 0..9usize {
+        if order(chain[i]) >= order(chain[i + 1]) {
+            ordered = false;
+        }
+        if from_order(order(chain[i])) != chain[i] {
+            ordered = false;
+        }
+    }
+    r.expect("total order", ordered);
+    r.expect("width", width(0) == 0 && width(1) == 1 && width(u64::MAX) == 64);
+    let big = from_uint(u64::MAX);
+    r.expect("from_uint rounds up", big.bits == 0x43f0000000000000 && !big.exact);
+    let least = from_int(i64::MIN);
+    r.expect("from_int of the least", least.bits == 0xc3e0000000000000 && least.exact);
+    match to_int(0xc3e0000000000000) {
+        Some(w) => r.expect("to_int of the least", w.value == i64::MIN && w.exact),
+        None => r.expect("to_int of the least", false),
+    }
+    r.expect("to_int of 2^63", to_int(0x43e0000000000000) == None);
+    r.expect("to_int of a nan", to_int(NAN) == None);
+    match to_int(0x3fefffffffffffff) {
+        Some(w) => r.expect("to_int below one", w.value == 0 && !w.exact),
+        None => r.expect("to_int below one", false),
+    }
+}
+
+// Fixed notation
+
+fn check_fixed(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let p = python();
+    let q = plain();
+    let mut b = Buffer::new();
+    fixed(&mut b, 0x3fc0000000000000, 2, &p); // 0.125
+    b.byte(32);
+    fixed(&mut b, 0x3fd8000000000000, 2, &p); // 0.375
+    b.byte(32);
+    fixed(&mut b, 0xbf50624dd2f1a9fc, 2, &p); // -0.001
+    b.byte(32);
+    fixed(&mut b, 0xbf50624dd2f1a9fc, 2, &q);
+    b.byte(32);
+    fixed(&mut b, SIGN, 1, &p);
+    b.byte(32);
+    fixed(&mut b, 0x4059000000000000, 3, &p); // 100
+    b.byte(32);
+    fixed(&mut b, 0x4059000000000000, 3, &q);
+    b.byte(32);
+    fixed(&mut b, 0x44b52d02c7e14af6, 1, &q); // 1e23
+    let text = b.finish()?;
+    r.expect("fixed", equal(&text, "0.12 0.38 -0.00 0 -0.0 100.000 100 99999999999999991611392"));
+
+    let mut b = Buffer::new();
+    coordinate(&mut b, 0xc028cccccccccccd, 3);
+    let text = b.finish()?;
+    r.expect("coordinate", equal(&text, "-12.4"));
+
+    let mut b = Buffer::new();
+    let long = Style {
+        low: 0,
+        high: 0,
+        trim: true,
+        point: false,
+        zero_sign: false,
+        wide: false,
+        words: Words::Long,
+    };
+    let blank = Style {
+        low: 0,
+        high: 0,
+        trim: true,
+        point: false,
+        zero_sign: false,
+        wide: false,
+        words: Words::Blank,
+    };
+    fixed(&mut b, 0xfff0000000000000, 2, &p);
+    b.byte(32);
+    fixed(&mut b, 0xfff0000000000000, 2, &q);
+    b.byte(32);
+    fixed(&mut b, 0xfff0000000000000, 2, &long);
+    b.byte(32);
+    fixed(&mut b, NAN, 2, &p);
+    b.byte(32);
+    fixed(&mut b, 0xfff8000000000000, 2, &q);
+    fixed(&mut b, NAN, 2, &blank);
+    b.byte(32);
+    let was = special(&mut b, NAN, "n/a", "oo");
+    r.expect("special of a nan", was);
+    let was = special(&mut b, ONE, "n/a", "oo");
+    r.expect("special of a number", !was);
+    let text = b.finish()?;
+    r.expect("words", equal(&text, "-inf -Inf -Infinity nan NaN n/a"));
+    Ok(())
+}
+
+// Significant digits
+
+fn check_digits(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let p = python();
+    let q = plain();
+    let mut b = Buffer::new();
+    shortest(&mut b, 0x44b52d02c7e14af6, &p); // 1e23
+    b.byte(32);
+    shortest(&mut b, 0x3ee4f8b588e368f1, &p); // 1e-5
+    b.byte(32);
+    shortest(&mut b, 0x3ee4f8b588e368f1, &q);
+    b.byte(32);
+    shortest(&mut b, ONE, &p);
+    b.byte(32);
+    shortest(&mut b, SIGN, &p);
+    b.byte(32);
+    shortest(&mut b, SIGN, &q);
+    b.byte(32);
+    shortest(&mut b, INFINITY, &p);
+    let text = b.finish()?;
+    r.expect("shortest", equal(&text, "1e+23 1e-05 0.00001 1.0 -0.0 0 inf"));
+
+    let mut b = Buffer::new();
+    scientific(&mut b, 0, 3, &p);
+    b.byte(32);
+    scientific(&mut b, 0, 3, &q);
+    b.byte(32);
+    scientific(&mut b, 0x40fe240c9fbe76c9, 0, &q); // 123456.789
+    b.byte(32);
+    general(&mut b, 0x40fe240c9fbe76c9, 0, &q);
+    b.byte(32);
+    general(&mut b, 0x40fe240c9fbe76c9, 7, &q);
+    b.byte(32);
+    significant(&mut b, 0, 3, &q);
+    b.byte(32);
+    significant(&mut b, 0x3ff8000000000000, 25, &q);
+    let text = b.finish()?;
+    r.expect(
+        "digits",
+        equal(&text, "0.00e+00 0e0 1e5 1e5 123456.8 0.00 1.500000000000000000000000"),
+    );
+
+    // Absurd numbers of digits end at 1100.
+    let mut b = Buffer::new();
+    fixed(&mut b, ONE, usize::MAX, &p);
+    r.expect("the most decimals", b.data.len() == 1102);
+    scientific(&mut b, ONE, usize::MAX, &p);
+    r.expect("the most digits", b.data.len() == 1102 + 1105);
+    significant(&mut b, SIGN, usize::MAX, &p);
+    r.expect("the most digits of zero", b.data.len() == 1102 + 1105 + 1102);
+    shifted(&mut b, ONE, i32::MIN, 0, &p);
+    r.expect("the least exponent", b.data.len() == 1102 + 1105 + 1102 + 401);
+    coordinate(&mut b, ONE, usize::MAX);
+    general(&mut b, ONE, usize::MAX, &p);
+    r.expect("absurd precision", b.data.len() == 1102 + 1105 + 1102 + 401 + 2);
+
+    let mut b = Buffer::new();
+    let e = mantissa(&mut b, 0xc0cd4c0000000000, 0, &q); // -15000
+    r.expect("the exponent beside a mantissa", e == 4);
+    b.byte(32);
+    let e = mantissa(&mut b, NAN, 3, &q);
+    r.expect("the exponent of a nan", e == 0);
+    let text = b.finish()?;
+    r.expect("mantissa", equal(&text, "-1.5 NaN"));
+    Ok(())
+}
+
+// Parsing
+
+fn check_parse(r: &mut Report)
+    uses io
+{
+    r.expect("nothing", fails(parse_float(""), 0));
+    r.expect("only a sign", fails(parse_float("-"), 1));
+    r.expect("only a point", fails(parse_float("."), 0));
+    r.expect("rest after a number", fails(parse_float("1.5x"), 3));
+    r.expect("an exponent without digits", fails(parse_float("2e+"), 1));
+    r.expect("a space", fails(parse_float(" 1"), 0));
+    match parse_float_at("ab-2.5e1,", 2) {
+        Ok(p) => r.expect("a prefix", p.bits == 0xc039000000000000 && p.end == 8),
+        Err(_) => r.expect("a prefix", false),
+    }
+    r.expect("infinity", parse_float("-InFiNiTy") == Ok(0xfff0000000000000));
+    r.expect("inf", parse_float("+inf") == Ok(INFINITY));
+    r.expect("nan", parse_float("NaN") == Ok(NAN) && parse_float("-nan") == Ok(0xfff8000000000000));
+    r.expect("a longer word", fails(parse_float("infinite"), 3));
+    r.expect("an integer", parse_token("-42") == Ok(Token::Integer(-42)));
+    r.expect("the least", parse_token("-9223372036854775808") == Ok(Token::Integer(i64::MIN)));
+    r.expect(
+        "one more than the greatest",
+        parse_token("9223372036854775808") == Ok(Token::Large(0x43e0000000000000)),
+    );
+    r.expect(
+        "a wide integer",
+        parse_token("-100000000000000000000000") == Ok(Token::Large(0xc4b52d02c7e14af6)),
+    );
+    r.expect("a point makes a float", parse_token("1.0") == Ok(Token::Float(ONE)));
+    r.expect("an exponent makes a float", parse_token("1e0") == Ok(Token::Float(ONE)));
+    r.expect("a word is a float", parse_token("inf") == Ok(Token::Float(INFINITY)));
+    r.expect("no token", parse_token("12a") == Err(Error::Format(2)));
+}
+
+fn fails(x: Result<u64, Error>, at: usize) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => e == Error::Format(at),
+    }
+}
+
+// Ticks
+
+fn check_ticks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // 0.1 + 0.2, whose shortest digits are 0.30000000000000004.
+    let at = scale(0x3fd3333333333334, 0, 0x3ff8000000000000, Notation::Plain);
+    r.expect("the error of a sum", at == Scale { exponent: 0, places: 1 });
+    let at = scale(0x3fd5555555555555, 0, ONE, Notation::Plain);
+    r.expect("thirds", at == Scale { exponent: 0, places: 2 });
+    let at = scale(0x3fa999999999999a, 0x3f9999999999999a, ONE, Notation::Plain);
+    r.expect("a start between multiples", at == Scale { exponent: 0, places: 3 });
+    let at = scale(0x40f86a0000000000, 0, 0x412e848000000000, Notation::Prefix); // 1e5, 1e6
+    r.expect("a million", at == Scale { exponent: 6, places: 1 });
+    let at = scale(0x40f86a0000000000, 0, 0x412b774000000000, Notation::Prefix); // 9e5
+    r.expect("less than a million", at == Scale { exponent: 3, places: 0 });
+    let at = scale(0, ONE, ONE, Notation::Power);
+    r.expect("no step", at == Scale { exponent: 0, places: 0 });
+    let at = scale(NAN, NAN, INFINITY, Notation::Power);
+    r.expect("no axis", at == Scale { exponent: 0, places: 0 });
+    let at = scale(LEAST, 0, LARGEST, Notation::Plain);
+    r.expect("the widest axis", at == Scale { exponent: 0, places: 325 });
+    r.expect("places with a power", places(0x40c3880000000000, 0, 5) == 1);
+    r.expect("places below any", places(LEAST, 0, i32::MAX) == 400);
+
+    let mut b = Buffer::new();
+    let known = prefix(&mut b, -6);
+    let known_too = prefix(&mut b, 30);
+    let unknown = prefix(&mut b, 4);
+    let far = prefix(&mut b, 33);
+    r.expect("prefixes", known && known_too && !unknown && !far);
+    b.byte(32);
+    metric(&mut b, 0x410e848000000000, 3); // 250000
+    b.byte(32);
+    metric(&mut b, 0xbecbaeffaab38a04, 2); // about -3.3e-6
+    b.byte(32);
+    metric(&mut b, 0, 2);
+    b.byte(32);
+    metric(&mut b, 0x40dfffc000000000, 1); // 32767
+    b.byte(32);
+    metric(&mut b, 0x408f3c0000000000, 2); // 999.5
+    b.byte(32);
+    metric(&mut b, LARGEST, 3);
+    b.byte(32);
+    metric(&mut b, NAN, 3);
+    b.byte(32);
+    let at = Scale { exponent: 0, places: 2 };
+    label(&mut b, 0xbf50624dd2f1a9fc, &at);
+    b.byte(32);
+    let at = Scale { exponent: 4, places: 1 };
+    label(&mut b, 0x40cd4c0000000000, &at);
+    let text = b.finish()?;
+    r.expect("metric", equal(&text, "µQ 250k -3.3µ 0 33k 1k 180e306 NaN 0.00 1.5"));
+    let mut b = Buffer::new();
+    let e = engineering(&mut b, 0x40cd4c0000000000, 5);
+    let text = b.finish()?;
+    r.expect("engineering", e == 3 && equal(&text, "15"));
+    Ok(())
+}
+
+// Tables
+
+/// A finite number of kind `kind % 8`: any bits, coordinates of drawings, short binary
+/// fractions, which often lie halfway between two decimals, powers of two and their
+/// neighbours, and subnormals.
+fn number(g: &mut Rng, kind: u64) -> u64 {
+    let first = next(&mut g);
+    let bits = next(&mut g);
+    let sign: u64 = first & 0x8000000000000000;
+    let k: u64 = kind % 8;
+    if k <= 1 {
+        return finite(sign, bits);
+    }
+    if k <= 4 {
+        let e = below(&mut g, 28);
+        let x = assemble(sign != 0, bits >> 11, (e as% i32) -% 68);
+        return x.bits;
+    }
+    if k == 5 {
+        let e = below(&mut g, 14);
+        let x = assemble(sign != 0, bits >> 50, 0 -% (e as% i32));
+        return x.bits;
+    }
+    if k == 6 {
+        let e = below(&mut g, 2046);
+        let shift = below(&mut g, 3);
+        return finite(sign, (((e +% 1) <<% 52) +% shift) -% 1);
+    }
+    let size = below(&mut g, 52);
+    finite(sign, bits >> ((12 +% (size as% u32)) & 63))
+}
+
+fn finite(sign: u64, bits: u64) -> u64 {
+    let m: u64 = bits & 0x7fffffffffffffff;
+    if m >= 0x7ff0000000000000 {
+        return sign | (m & 0x7fdfffffffffffff);
+    }
+    sign | m
+}
+
+/// Write every table with `count` lines each.
+fn tables(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    fixed_table(&directory, count)?;
+    parse_table(&directory, count)?;
+    token_table(&directory, count / 4 + 1)?;
+    bits_table(&directory, count / 4 + 1)?;
+    shortest_table(&directory, count)?;
+    digits_table(&directory, count)?;
+    ticks_table(&directory, count / 4 + 1)
+}
+
+fn save(directory: &[u8], name: &[u8], b: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let bytes = b.finish()?;
+    let mut path = copied(&directory)?;
+    extend(&mut path, &name)?;
+    let n = write_file(&path, &bytes)?;
+    Ok(())
+}
+
+/// Lines of the bits, the decimals, `fixed` in Python's style and `coordinate`.
+fn fixed_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(101);
+    let p = python();
+    let mut b = Buffer::new();
+    for i in 0..count {
+        let x = number(&mut g, i);
+        let few = below(&mut g, 8);
+        let some = below(&mut g, 45);
+        let many = below(&mut g, 1101);
+        let places: u64 = if i % 512 == 0 { many } else { if i % 8 == 7 { some } else { few } };
+        b.hex(x, 16);
+        b.byte(32);
+        b.uint(places);
+        b.byte(32);
+        fixed(&mut b, x, places as% usize, &p);
+        b.byte(32);
+        coordinate(&mut b, x, places as% usize);
+        b.byte(10);
+    }
+    save(&directory, "/fixed.txt", b)
+}
+
+/// Append a random sequence of `count` digits.
+fn random_digits(b: &mut Buffer, g: &mut Rng, count: u64)
+    uses alloc
+{
+    for i in 0..count {
+        let d = below(&mut g, 10);
+        b.byte(48 +% (d as% u8));
+    }
+}
+
+/// Append the point halfway between a number and the next one, exactly or a digit off.
+fn halfway(b: &mut Buffer, x: u64, off: u64) -> Result<(), Error>
+    uses alloc
+{
+    let p = split(x);
+    let mut n: BigUint = (p.significand as BigUint) * 2BigUint + 1BigUint;
+    let mut scale: i32 = 0;
+    if p.exponent > 0 {
+        n = n << ((p.exponent - 1) as u32);
+    } else {
+        // 2^-k is 5^k / 10^k.
+        let k: u32 = (1 - p.exponent) as u32;
+        n = n * ten(k) >> k;
+        scale = p.exponent - 1;
+    }
+    if off > 0 {
+        n = n * 10BigUint + 1BigUint;
+        if off == 2 && n >= 2BigUint {
+            n = n - 2BigUint;
+        }
+        scale = scale - 1;
+    }
+    let text = long_digits(n, 1)?;
+    b.text(&text);
+    b.byte(101);
+    b.sint(scale as i64);
+    Ok(())
+}
+
+/// Lines of a number in some spelling and the bits that `parse_float` finds.
+fn parse_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(102);
+    let mut b = Buffer::new();
+    hard(&mut b, "0 -0 0e999999 1 10 1e22 1e23 9007199254740993 9007199254740992.99999 5e-324");
+    hard(&mut b, "2.2250738585072011e-308 2.2250738585072012e-308 2.2250738585072014e-308");
+    hard(&mut b, "1.7976931348623157e308 1.7976931348623158e308 1.7976931348623159e308 1e309");
+    hard(&mut b, "4.9e-324 2.4703282292062328e-324 2.4703282292062327e-324 2.5e-324 2e-324 1e-400");
+    hard(&mut b, "1e400 1e-400 1e100000 1e-100000 -1e99999999999999999999 1e-99999999999999999999");
+    hard(&mut b, "6929495644600919.5 3.7455744005952583e15 9.5e-2 8.98846567431158e307 0.1 .5 5.");
+    hard(&mut b, "0.000000000000000000000000000000000000000000000000000001 7.2057594037927933e16");
+    hard(&mut b, "179769313486231580793728971405303415079934132710037826936173778980444968292764");
+    for i in 0..count {
+        let mut text = Buffer::new();
+        spelling(&mut text, &mut g, i)?;
+        let bytes = text.finish()?;
+        line(&mut b, &bytes);
+    }
+    save(&directory, "/parse.txt", b)
+}
+
+/// One line for each word of `s`.
+fn hard(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let mut start: usize = 0;
+    for i in 0..s.len()
+        invariant start <= i
+    {
+        if s[i] == 32 {
+            line(&mut b, &s[start..i]);
+            start = i + 1;
+        }
+    }
+    line(&mut b, &s[start..s.len()]);
+}
+
+fn line(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    b.text(&s);
+    b.byte(32);
+    match parse_float(&s) {
+        Ok(x) => b.hex(x, 16),
+        Err(_) => b.text("error"),
+    }
+    b.byte(10);
+}
+
+/// Append a number for `parse_float`, of kind `kind % 8`: the 17 digits that identify a
+/// double (0, 1), a cell of a table (2, 3), a point halfway between two doubles, exactly or
+/// one digit off (4), its first 19 to 26 digits (5), any digits with a large exponent (6),
+/// and long runs of digits (7).
+fn spelling(b: &mut Buffer, g: &mut Rng, kind: u64) -> Result<(), Error>
+    uses alloc
+{
+    let k: u64 = kind % 8;
+    let pick = next(&mut g);
+    if pick & 1 == 1 {
+        b.byte(45);
+    }
+    if k <= 1 {
+        let x = number(&mut g, pick >> 8);
+        let p = split(x);
+        let d = leading(p.significand, p.exponent, 17);
+        b.uint(d.digits);
+        b.byte(101);
+        b.sint(d.exponent as i64);
+        return Ok(());
+    }
+    if k <= 3 {
+        random_digits(&mut b, &mut g, 1 +% ((pick >> 8) % 6));
+        b.byte(46);
+        random_digits(&mut b, &mut g, (pick >> 16) % 10);
+        return Ok(());
+    }
+    if k == 4 {
+        let x = number(&mut g, pick >> 8);
+        halfway(&mut b, x, (pick >> 16) % 3)?;
+        return Ok(());
+    }
+    if k == 5 {
+        let mut long = Buffer::new();
+        let x = number(&mut g, pick >> 8);
+        halfway(&mut long, x, 0)?;
+        let digits = long.finish()?;
+        // Cut the digits short and move the exponent, which starts after them.
+        let keep: usize = 19 + (((pick >> 16) % 8) as usize);
+        let end: usize = find(&digits, 101, 0);
+        if end <= keep {
+            b.text(&digits);
+            return Ok(());
+        }
+        b.text(&digits[0..keep]);
+        b.byte(101);
+        if end < digits.len() {
+            match parse_sint(&digits[end + 1..digits.len()]) {
+                Ok(e) => b.sint(e +% ((end - keep) as% i64)),
+                Err(_) => b.byte(48),
+            }
+        }
+        return Ok(());
+    }
+    if k == 6 {
+        random_digits(&mut b, &mut g, 1 +% ((pick >> 8) % 24));
+        if (pick >> 16) & 1 == 1 {
+            b.byte(46);
+            random_digits(&mut b, &mut g, (pick >> 20) % 24);
+        }
+        b.byte(if (pick >> 17) & 1 == 1 { 101 } else { 69 });
+        let e = below(&mut g, 700);
+        b.sint((e as% i64) -% 350);
+        return Ok(());
+    }
+    let most: u64 = if kind % 256 == 7 { 1500 } else { 60 };
+    let whole = below(&mut g, most);
+    let decimals = below(&mut g, most);
+    random_digits(&mut b, &mut g, 1 +% whole);
+    b.byte(46);
+    if (pick >> 18) & 3 == 0 {
+        b.repeat(48, (pick >> 24) as% usize % 400);
+    }
+    random_digits(&mut b, &mut g, decimals);
+    if (pick >> 16) & 1 == 1 {
+        b.byte(101);
+        let e = below(&mut g, 700);
+        b.sint((e as% i64) -% 350);
+    }
+    Ok(())
+}
+
+/// Lines of random text over the letters of numbers, the result of `parse_float_at` from its
+/// start, and that of `parse_token`.
+fn token_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(103);
+    let mut b = Buffer::new();
+    for i in 0..count {
+        let mut text = Buffer::new();
+        let size = below(&mut g, 24);
+        letters(&mut text, &mut g, size, i % 4);
+        let bytes = text.finish()?;
+        b.byte(39);
+        b.text(&bytes);
+        b.byte(32);
+        match parse_float_at(&bytes, 0) {
+            Ok(p) => {
+                b.hex(p.bits, 16);
+                b.byte(32);
+                b.uint(p.end as u64);
+            }
+            Err(e) => position(&mut b, e),
+        }
+        b.byte(32);
+        match parse_token(&bytes) {
+            Ok(t) => match t {
+                Token::Integer(n) => {
+                    b.text("integer ");
+                    b.sint(n);
+                }
+                Token::Large(x) => {
+                    b.text("large ");
+                    b.hex(x, 16);
+                }
+                Token::Float(x) => {
+                    b.text("float ");
+                    b.hex(x, 16);
+                }
+            },
+            Err(e) => position(&mut b, e),
+        }
+        b.byte(10);
+    }
+    save(&directory, "/tokens.txt", b)
+}
+
+fn position(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    match e {
+        Error::Format(at) => {
+            b.text("error ");
+            b.uint(at as u64);
+        }
+        _ => b.text("other 0"),
+    }
+}
+
+/// Append `count` letters. Kind 0 has digits only, so that wide integers are common.
+fn letters(b: &mut Buffer, g: &mut Rng, count: u64, kind: u64)
+    uses alloc
+{
+    let some: [u8; 24] = [
+        48,
+        49,
+        50,
+        53,
+        57,
+        48,
+        49,
+        50,
+        53,
+        57,
+        46,
+        46,
+        101,
+        69,
+        43,
+        45,
+        105,
+        110,
+        102,
+        97,
+        78,
+        73,
+        95,
+        44,
+    ];
+    let pick = below(&mut g, 14);
+    if pick == 0 {
+        b.byte(45);
+    }
+    if pick == 1 {
+        b.byte(43);
+    }
+    if pick == 2 && kind == 3 {
+        b.text("nan");
+    }
+    if pick == 3 && kind == 3 {
+        b.text("Infinity");
+    }
+    if pick == 4 && kind == 3 {
+        b.text("iNf");
+    }
+    let range: u64 = if kind == 0 { 5 } else { if kind == 1 { 16 } else { 24 } };
+    for i in 0..count {
+        let at = below(&mut g, range);
+        b.byte(some[at as usize]);
+    }
+}
+
+/// Lines that start with the name of a function of `ml_float_bits`.
+fn bits_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(104);
+    let mut b = Buffer::new();
+    for i in 0..count {
+        let pick = next(&mut g);
+        let some = next(&mut g);
+        let n: u64 = some >> ((pick % 64) as u32);
+        let e = below(&mut g, if i % 2 == 0 { 2400 } else { 200 });
+        let exponent: i32 = if i % 2 == 0 { (e as% i32) -% 1250 } else { (e as% i32) -% 100 };
+        let made = assemble(pick >> 63 == 1, n, exponent);
+        b.text("assemble ");
+        b.byte(if pick >> 63 == 1 { 45 } else { 43 });
+        b.byte(32);
+        b.uint(n);
+        b.byte(32);
+        b.sint(exponent as i64);
+        answer(&mut b, made.bits, made.exact);
+
+        b.text("from_uint ");
+        b.uint(n);
+        let made = from_uint(n);
+        answer(&mut b, made.bits, made.exact);
+
+        b.text("from_int ");
+        b.sint(some as% i64);
+        let made = from_int(some as% i64);
+        answer(&mut b, made.bits, made.exact);
+
+        // Numbers of up to 2^66, many with a fraction.
+        let power = below(&mut g, 80);
+        let near = assemble(pick >> 63 == 1, some >> 11, (power as% i32) -% 66);
+        let x: u64 = if i % 4 == 0 { some } else { near.bits };
+        b.text("to_int ");
+        b.hex(x, 16);
+        match to_int(x) {
+            Some(w) => {
+                b.byte(32);
+                b.sint(w.value);
+                answer(&mut b, 0, w.exact);
+            }
+            None => b.text(" none 0 0\n"),
+        }
+
+        b.text("next ");
+        let x = number(&mut g, i);
+        b.hex(x, 16);
+        b.byte(32);
+        b.hex(next_up(x), 16);
+        b.byte(32);
+        b.hex(next_down(x), 16);
+        b.byte(10);
+
+        let y = number(&mut g, i);
+        b.text("less ");
+        b.hex(x, 16);
+        b.byte(32);
+        b.hex(y, 16);
+        b.byte(32);
+        b.byte(if less(x, y) { 49 } else { 48 });
+        b.byte(if order(x) < order(y) { 49 } else { 48 });
+        b.byte(10);
+    }
+    save(&directory, "/bits.txt", b)
+}
+
+fn answer(b: &mut Buffer, x: u64, exact: bool)
+    uses alloc
+{
+    b.byte(32);
+    b.hex(x, 16);
+    b.byte(32);
+    b.byte(if exact { 49 } else { 48 });
+    b.byte(10);
+}
+
+/// Lines of the bits and `shortest` in both styles, then whether `parse_float` reads both back
+/// as the same bits. All powers of two and ten come first, with their neighbours, and then
+/// `count` patterns of any 64 bits.
+fn shortest_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(105);
+    let mut b = Buffer::new();
+    for e in 1..2047u64 {
+        around(&mut b, e <<% 52)?;
+    }
+    for k in 0..52u32 {
+        around(&mut b, 1u64 <<% k)?;
+    }
+    for q in -323..309i64 {
+        around(&mut b, from_decimal(1, q))?;
+    }
+    for i in 0..count {
+        let x = number(&mut g, 0);
+        shortest_line(&mut b, x)?;
+    }
+    for i in 0..count / 4 {
+        let x = number(&mut g, i);
+        shortest_line(&mut b, x)?;
+    }
+    save(&directory, "/shortest.txt", b)
+}
+
+fn around(b: &mut Buffer, x: u64) -> Result<(), Error>
+    uses alloc
+{
+    shortest_line(&mut b, next_down(x))?;
+    shortest_line(&mut b, x)?;
+    shortest_line(&mut b, next_up(x))
+}
+
+fn shortest_line(b: &mut Buffer, x: u64) -> Result<(), Error>
+    uses alloc
+{
+    b.hex(x, 16);
+    let mut text = Buffer::new();
+    let p = python();
+    shortest(&mut text, x, &p);
+    let first = text.finish()?;
+    let mut text = Buffer::new();
+    let p = plain();
+    shortest(&mut text, x, &p);
+    let second = text.finish()?;
+    b.byte(32);
+    b.text(&first);
+    b.byte(32);
+    b.text(&second);
+    b.byte(32);
+    // The plain style drops the sign of a zero.
+    let same = parse_float(&first) == Ok(x) && (parse_float(&second) == Ok(x) || x == SIGN);
+    b.byte(if same { 49 } else { 48 });
+    b.byte(10);
+    Ok(())
+}
+
+/// Lines of the bits, a number of digits, and `scientific`, `general` and `significant` in
+/// Python's style, then `scientific` and the two parts of `mantissa` in the plain style.
+fn digits_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(106);
+    let p = python();
+    let q = plain();
+    let mut b = Buffer::new();
+    for i in 0..count {
+        let x = number(&mut g, i);
+        let few = below(&mut g, 18);
+        let some = below(&mut g, 60);
+        let many = below(&mut g, 1000);
+        let n: u64 = if i % 512 == 0 { many } else { if i % 8 == 7 { some } else { few } };
+        let digits: usize = n as% usize;
+        b.hex(x, 16);
+        b.byte(32);
+        b.uint(n);
+        b.byte(32);
+        scientific(&mut b, x, digits, &p);
+        b.byte(32);
+        general(&mut b, x, digits, &p);
+        b.byte(32);
+        significant(&mut b, x, digits, &p);
+        b.byte(32);
+        scientific(&mut b, x, digits, &q);
+        b.byte(32);
+        let e = mantissa(&mut b, x, digits, &q);
+        b.byte(32);
+        b.sint(e as i64);
+        b.byte(10);
+    }
+    save(&directory, "/digits.txt", b)
+}
+
+/// Lines that start with the kind of the check: an `axis` with round numbers, `steps` of any
+/// size, and single numbers under `metric`.
+fn ticks_table(directory: &[u8], count: u64) -> Result<(), Error>
+    uses fs, alloc
+{
+    let rounds: [u64; 8] = [10, 20, 25, 50, 125, 100, 200, 500];
+    let mut g = seeded(107);
+    let mut b = Buffer::new();
+    for i in 0..count {
+        let which = below(&mut g, 8);
+        let step: u64 = rounds[which as usize];
+        let drawn = below(&mut g, if i % 2 == 0 { 28 } else { 600 });
+        let power: i64 = if i % 2 == 0 { (drawn as% i64) -% 14 } else { (drawn as% i64) -% 300 };
+        let start = below(&mut g, if i % 3 == 0 { 1000000 } else { 1000 });
+        let low: u64 = if i % 5 == 0 { 0 } else { start };
+        axis(&mut b, step, power, low, i % 3);
+        let x = number(&mut g, i);
+        steps(&mut b, x);
+        let digits = below(&mut g, if i % 16 == 0 { 40 } else { 7 });
+        b.text("metric ");
+        b.hex(x, 16);
+        b.byte(32);
+        b.uint(digits);
+        b.byte(32);
+        metric(&mut b, x, digits as% usize);
+        b.byte(32);
+        let e = engineering(&mut b, x, digits as% usize);
+        b.byte(32);
+        b.sint(e as i64);
+        b.byte(10);
+    }
+    save(&directory, "/ticks.txt", b)
+}
+
+/// The labels of `(low + k step) × 10^power` for `k` from 0 to 5.
+fn axis(b: &mut Buffer, step: u64, power: i64, low: u64, kind: u64)
+    uses alloc
+{
+    b.text("axis ");
+    b.uint(step);
+    b.byte(32);
+    b.sint(power);
+    b.byte(32);
+    b.uint(low);
+    b.byte(32);
+    b.uint(kind);
+    let notation: Notation = if kind == 0 {
+        Notation::Plain
+    } else {
+        if kind == 1 { Notation::Power } else { Notation::Prefix }
+    };
+    let last = from_decimal(low +% 5 *% step, power);
+    let at = scale(from_decimal(step, power), from_decimal(low, power), last, notation);
+    b.byte(32);
+    b.sint(at.exponent as i64);
+    b.byte(32);
+    b.uint(at.places as u64);
+    for k in 0..6u64 {
+        b.byte(32);
+        label(&mut b, from_decimal(low +% k *% step, power), &at);
+    }
+    b.byte(10);
+}
+
+/// The labels of the first multiples of any number.
+fn steps(b: &mut Buffer, step: u64)
+    uses alloc
+{
+    let p = split(step);
+    let last = assemble(false, p.significand *% 6, p.exponent);
+    let at = scale(step, 0, last.bits, Notation::Prefix);
+    b.text("steps ");
+    b.hex(step, 16);
+    b.byte(32);
+    b.sint(at.exponent as i64);
+    b.byte(32);
+    b.uint(at.places as u64);
+    for k in 1..7u64 {
+        let x = assemble(false, p.significand *% k, p.exponent);
+        b.byte(32);
+        b.hex(x.bits, 16);
+        b.byte(32);
+        label(&mut b, x.bits, &at);
+    }
+    b.byte(10);
+}

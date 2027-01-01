@@ -1,0 +1,111 @@
+// One run of the Lean profile over the goals of a program, step by step:
+// pv_scripts::plans, ln_toolchain::required, then the steps below. The
+// caller collects the problems of every step and decides what they mean:
+// after a native refusal they only add a note.
+//
+// Interface
+//   place()                        where a run works
+//   base(w, o, t, identity, definitions, d, goals, digests, at, keep, out)
+//                                  the replay base, with its directory
+//   search(w, o, p, t, b, carried, picked, at, again, retry)
+//                                  a result for each picked obligation
+//   settle(r, t, b, at, out)       the kernel is still the approved one. The
+//                                  directory of the base is gone after this
+//   status(list)                   the exit status for problems
+use cert_text::List;
+use cert_value::Doc;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use ln_base::Base;
+use ln_toolchain::Toolchain;
+use ob_items::Obligations;
+use ob_world::World;
+use pv_lean::Results;
+use pv_scripts::Plans;
+use src_object::Object;
+
+// The directory for bases, the store of accepted objects (empty for none),
+// the list of the scripts, the kernel that the user approved (empty without
+// --expect-plan), the digest of this build and how many processes search.
+pub struct Place { pub dir: Vec<u8>, pub store: Vec<u8>, pub list: Vec<u8>, pub approved: Vec<u8>, pub build: Vec<u8>, pub jobs: usize }
+
+pub fn place() -> Place uses alloc { Place { dir: vec_new(), store: vec_new(), list: vec_new(), approved: vec_new(), build: vec_new(), jobs: 1 } }
+
+const HOST: [u8; 53] = b"K0101 K0102 K0205 W0001 W0002 W0005 W0008 W0011 C0710";
+
+// 3 when only this machine is in the way.
+pub fn status(list: &Diagnostics) -> i32 uses alloc {
+    for i in 0usize..diag::count(&list) {
+        for k in 0usize..9 {
+            let code = cert_text::word(&HOST,k);
+            if diag::has_code(&list,i,&code) { return 3; }
+        }
+    }
+    1
+}
+
+// The digest that the base has to have, from the goals alone.
+fn expected(identity: &[u8], at: &Place, d: &Doc, goals: usize) -> Vec<u8> uses alloc {
+    let mut t = cert_value::new();
+    let tool = pv_lock::tool(&at.build,&identity,&mut t);
+    let mut r = cert_value::new();
+    let mut unused = diag::diagnostics();
+    let record = rel_profile::identity(&t,tool,&rel_profile::SANIWA,&mut r,&mut unused);
+    if record == cert_value::NONE { return vec_new(); }
+    rel_profile::base(&r,record,&t,tool,&d,goals)
+}
+
+// `goals` is the table of pv_goals in d, and `digests` has the goals.
+pub fn base(w: &mut World, o: &Obligations, t: &Toolchain, identity: &[u8], definitions: &[u8], d: &Doc, goals: usize, digests: &[u8], at: &Place, keep: usize, out: &mut Diagnostics) -> Base uses alloc,env,fs,time {
+    let m = match pv_kernel::modules(&mut w,&o,&definitions,&digests) { Some(made) => made, None => {
+        diag::error(&mut out,b"K0104",diag::generated(),b"the goals cannot be written for Lean");
+        return ln_base::missing();
+    }, };
+    let words = expected(&identity,&at,&d,goals);
+    pv_kernel::base(&mut w,&o,&m,&t,&at.dir,keep,&words,&mut out)
+}
+
+fn scripts_of(p: &Plans, picked: &[usize]) -> List uses alloc {
+    let mut out = cert_text::list();
+    for k in 0usize..picked.len() { let own = cert_text::entry(&p.scripts,picked[k]); cert_text::push(&mut out,&own); }
+    out
+}
+
+// The stale scripts that failed and have another script to try.
+fn unsettled(p: &Plans, w: &World, o: &Obligations, picked: &[usize], first: &Results, again: &mut Vec<usize>, scripts: &mut List) uses alloc {
+    for k in 0usize..picked.len() {
+        if first.kinds[k] == pv_lean::ACCEPTED { continue; }
+        let mut other: Vec<u8> = vec_new();
+        let there = pv_scripts::fallback(&w,&o,picked[k],&p,&mut other);
+        if !there { continue; }
+        cert_text::cell(&mut again,picked[k]);
+        cert_text::push(&mut scripts,&other);
+    }
+}
+
+// `again` replays each new object from the bytes that are kept. `retry`
+// gives a stale script that failed a second chance with the script of the
+// hint, which only a build does.
+pub fn search(w: &World, o: &Obligations, p: &Plans, t: &Toolchain, b: &Base, carried: &Object, picked: &[usize], at: &Place, again: bool, retry: bool) -> Results uses alloc,env,fs,time {
+    let scripts = scripts_of(&p,&picked);
+    let first = pv_kernel::attempt(&t,&b,&carried,&scripts,&picked,&at.store,again,at.jobs);
+    if !retry { return first; }
+    let mut left: Vec<usize> = vec_new();
+    let mut others = cert_text::list();
+    unsettled(&p,&w,&o,&picked,&first,&mut left,&mut others);
+    if left.len() == 0 { return first; }
+    let second = pv_kernel::attempt(&t,&b,&carried,&others,&left,&at.store,again,at.jobs);
+    let mut out = pv_lean::results();
+    let mut next = 0usize;
+    for k in 0usize..picked.len() {
+        if next < left.len() && left[next] == picked[k] { pv_lean::merge(&mut out,&second,next); next += 1; continue; }
+        pv_lean::merge(&mut out,&first,k);
+    }
+    out
+}
+
+pub fn settle(r: &Reporter, t: &Toolchain, b: &Base, at: &Place, out: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let good = pv_kernel::unchanged(&r,&t,&b,&at.approved,&mut out);
+    ln_process::remove(&b.directory);
+    good
+}

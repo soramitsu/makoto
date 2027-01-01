@@ -1,0 +1,361 @@
+// Learn one function of a package with the modules here and publish it.
+//   learn-package OPTION..
+// The options are those of `kamotsu learn`, and the package is in the working
+// directory. The program takes the models in the order of the library, as
+// `--selection static` does. It has no measurement, no comparison of all
+// inputs and no new functions, and refuses requests for them. It is a test
+// of these modules, and `kamotsu learn` has the loop for users.
+//
+// Status: 0, 1 for a refusal, 2 for wrong options.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use image::Image;
+use int_state::Exec;
+use lpkg_options::Options;
+use lpkg_snapshot::Version;
+use lref_trial::Origin;
+use src_object::Object;
+
+const MOST: usize = 16;
+const REJECTED: i32 = -1;
+
+struct Learned {
+    // A graph or a tree is in `f` with its inputs in `x`, and numbers are in
+    // `n`. The other one is empty.
+    structured: bool,
+    x: Exec,
+    f: lstr_fit::Fit,
+    n: lnum_fit::Fit
+}
+
+// The bodies in the order in which they are tried. `ranks` has `width`
+// numbers for each.
+struct Queue { ranks: Vec<usize>, width: usize, names: List, bodies: List, helpers: List }
+
+fn refuse(r: &mut Reporter, why: &[u8]) -> i32 uses alloc,io { cmd_report::refuse(&mut r,b"K0603",&why); 1 }
+
+// ---- Models --------------------------------------------------------------------
+
+fn nothing() -> lnum_fit::Fit uses alloc {
+    let shape = lnum_shape::shape();
+    let encoding = lnum_dynamic::plain();
+    let rows = lnum_rows::empty();
+    let labels = lnum_measure::labels();
+    let probes = lnum_measure::probes();
+    let heads = lnum_heads::heads();
+    let params = cert_text::list();
+    lnum_fit::Fit { shape: shape, encoding: encoding, rows: rows, labels: labels, probes: probes, heads: heads, params: params,
+        ranks: vec_new(), family: 0, error: 0, fold: false, exact: false }
+}
+
+fn numbers(p: &Image, teacher: usize, target: usize, a: &Options, params: &List, problem: &mut Vec<u8>) -> Option<Learned> uses alloc,env,fs,io {
+    let n = lnum_fit::train(&p,teacher,target,&a,&params,&mut problem)?;
+    let mut s = lstr_train::blank();
+    s.teacher = teacher;
+    let x = int_state::exec(&p);
+    let f = lstr_fit::start(&a,&s,lstr_train::form(&p,&s));
+    let made = Learned { structured: false, x: x, f: f, n: n };
+    Some(made)
+}
+
+fn learned(p: &Image, teacher: usize, target: usize, a: &Options, name: &[u8], params: &List, problem: &mut Vec<u8>) -> Option<Learned> uses alloc,env,fs,io {
+    let mut s = lstr_train::blank();
+    s.teacher = teacher;
+    let way = lstr_train::setting(&p,teacher,target,&name,&a,&mut s,&mut problem);
+    if way == lstr_train::REFUSED { return None; }
+    if way == lstr_train::ELSEWHERE { return numbers(&p,teacher,target,&a,&params,&mut problem); }
+    let mut x = int_state::exec(&p);
+    let mut f = lstr_fit::start(&a,&s,lstr_train::form(&p,&s));
+    if !lstr_train::train(&mut x,&p,&s,&a,&mut f,&mut problem) { return None; }
+    let empty = nothing();
+    let made = Learned { structured: true, x: x, f: f, n: empty };
+    Some(made)
+}
+
+fn add(q: &mut Queue, ranks: &[usize], name: &[u8], body: &[u8], helper: &[u8]) uses alloc {
+    if cert_text::entries(&q.names) == MOST { return; }
+    for i in 0usize..ranks.len() { core_types::append_index(&mut q.ranks,ranks[i]); }
+    cert_text::push(&mut q.names,&name);
+    cert_text::push(&mut q.bodies,&body);
+    cert_text::push(&mut q.helpers,&helper);
+}
+
+fn structured(l: &Learned, q: &mut Queue) uses alloc {
+    q.width = 1;
+    let list = lstr_fit::choices(&l.f,false);
+    for i in 0usize..list.len() {
+        let body = lstr_fit::body(&l.f,list[i],false);
+        let helper = lstr_fit::helper(&l.f,list[i]);
+        add(&mut q,&list[i..i+1],b"",&body,&helper);
+    }
+}
+
+// The shorter form of numbers does not depend on a measurement.
+fn numeric(l: &Learned, p: &Image, teacher: usize, target: usize, q: &mut Queue, problem: &mut Vec<u8>) -> bool uses alloc {
+    for i in 0usize..lnum_fit::choices(&l.n) {
+        let ranks = lnum_fit::choice(&l.n,i);
+        q.width = ranks.len();
+        let name = lnum_fit::optimization(&l.n,&ranks);
+        if name.len() > 0 {
+            let mut fast: Vec<u8> = vec_new();
+            if !lnum_fit::body(&l.n,&p,teacher,target,&ranks,true,&mut fast,&mut problem) { return false; }
+            add(&mut q,&ranks,&name,&fast,b"");
+        }
+        let mut plain: Vec<u8> = vec_new();
+        if !lnum_fit::body(&l.n,&p,teacher,target,&ranks,false,&mut plain,&mut problem) { return false; }
+        add(&mut q,&ranks,b"",&plain,b"");
+    }
+    true
+}
+
+fn model(d: &mut Doc, l: &Learned, ranks: &[usize]) -> usize uses alloc {
+    if l.structured { return lstr_fit::model(&mut d,&l.f,ranks[0]); }
+    lnum_fit::model(&mut d,&l.n,&ranks)
+}
+
+fn validation(d: &mut Doc, l: &Learned, p: &Image, target: usize, ranks: &[usize], problem: &mut Vec<u8>) -> usize uses alloc,io {
+    if !l.structured { return lnum_fit::validate(&mut d,&l.n,&p,target,&ranks,&mut problem); }
+    let mut x = int_state::exec(&p);
+    lstr_fit::validate(&mut d,&l.f,&l.x.h,&mut x,&p,target,ranks[0],&mut problem)
+}
+
+// ---- One version ----------------------------------------------------------------
+
+struct Checked { version: Version, tree: Vec<u8>, review: Vec<u8>, goals: lref_trial::Goals, facts: usize }
+
+fn judged(r: &mut Reporter, p: &Package, o: &Origin, l: &Learned, ranks: &[usize], carried: &Object, d: &mut Doc, g: &mut lref_trial::Goals, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io {
+    let i = match dr_build::image_of(&p.core) { Some(made) => made, None => { put(&mut problem,b"cannot read the checked program"); return NONE; }, };
+    let pair = lref_trial::same(&p,&i,&o,&mut problem);
+    if !pair.good { return NONE; }
+    if lref_trial::admit(&mut r,&p,&o.root,true,&carried,&mut g,&mut problem) != 0 { cert_text::reset(&mut problem,b""); return NONE; }
+    validation(&mut d,&l,&i,pair.second,&ranks,&mut problem)
+}
+
+fn checked(r: &mut Reporter, t: &mut Loaded, o: &Origin, base: &Version, whole: &[u8], l: &Learned, ranks: &[usize], carried: &Object, d: &mut Doc) -> Option<Checked> uses alloc,env,fs,io {
+    let mut c = lpkg_snapshot::changes();
+    lpkg_snapshot::change(&mut c,&o.path,&whole);
+    let mut list = diag::diagnostics();
+    let v = lpkg_snapshot::candidate(&mut t.g.files,&base,&c,&mut list);
+    if !v.good {
+        let nowhere = diag::sources();
+        cmd_report::diagnostics(&mut r,&list,&nowhere);
+        return None;
+    }
+    lpkg_snapshot::select(&mut t.g,o.node,&v);
+    let f = cmd_flags::flags();
+    let mut p = lref_trial::opened(&mut r,&f,&mut t,&carried)?;
+    let mut g = lref_trial::goals();
+    let mut problem: Vec<u8> = vec_new();
+    let facts = judged(&mut r,&p,&o,&l,&ranks,&carried,&mut d,&mut g,&mut problem);
+    if problem.len() > 0 { let _status = refuse(&mut r,&problem); }
+    let tree = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    let review = rel_review::candidate(&p.k,p.table);
+    lref_trial::release(&mut t,&mut p);
+    if facts == NONE { return None; }
+    let made = Checked { version: v, tree: tree, review: review, goals: g, facts: facts };
+    Some(made)
+}
+
+fn attempt(d: &mut Doc, list: usize, ranks: &[usize], name: &[u8], good: bool) uses alloc {
+    let one = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,one,b"accepted",good);
+    if name.len() == 0 { let none = cert_value::null(&mut d); cert_value::member(&mut d,one,b"optimization",none); }
+    else { cert_value::put_text(&mut d,one,b"optimization",&name); }
+    let all = cert_value::put_array(&mut d,one,b"ranks");
+    for i in 0usize..ranks.len() { let n = cert_value::integer(&mut d,ranks[i] as i64); cert_value::push(&mut d,all,n); }
+    cert_value::push(&mut d,list,one);
+}
+
+// ---- The report -----------------------------------------------------------------
+
+fn shown(d: &Doc, table: usize, name: &[u8]) -> Vec<u8> uses alloc { lbench_json::text(&d,find(&d,table,&name)) }
+
+fn tell(r: &Reporter, d: &Doc, o: &Origin, model: usize, facts: usize, out: &[u8]) uses alloc,io {
+    let mut words = fill(b"{} \xE2\x86\x92 {} using ",&o.item,&o.target,b"");
+    let family = cert_value::text(&d,find(&d,model,b"family"));
+    put(&mut words,&family);
+    let divisor = find(&d,model,b"divisor");
+    if divisor != NONE { let size = lbench_json::text(&d,divisor); put(&mut words,b" with divisor "); put(&mut words,&size); }
+    let exact = shown(&d,facts,b"exact");
+    let inputs = shown(&d,facts,b"inputs");
+    let most = shown(&d,facts,b"max_error");
+    let line = fill(b"\n{} exact out of {} inputs, maximum error {}. ",&exact,&inputs,&most);
+    put(&mut words,&line);
+    if cert_value::is_true(&d,find(&d,facts,b"exhaustive")) { put(&mut words,b"Exhaustive comparison."); }
+    else { put(&mut words,b"Measured on samples only. The proof covers the declared contract."); }
+    let before = shown(&d,facts,b"teacher_steps");
+    let after = shown(&d,facts,b"candidate_steps");
+    let last = fill(b"\nInterpreter steps on validation inputs: {} \xE2\x86\x92 {}.\nChecked package and learn.json written to {}\n",&before,&after,&out);
+    put(&mut words,&last);
+    cmd_report::text(&r,&words);
+}
+
+fn publish(r: &mut Reporter, t: &Loaded, o: &Origin, a: &Options, out: &[u8], d: &mut Doc, l: &Learned, c: &Checked, ranks: &[usize], attempts: usize, index: usize) -> i32 uses alloc,env,fs,io {
+    let root = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,root,b"schema",b"makoto.learn.v1");
+    cert_value::put_text(&mut d,root,b"item",&o.item);
+    cert_value::put_text(&mut d,root,b"as",&o.target);
+    let mut goal = cert_text::copy(b"latency");
+    if a.objective == lpkg_options::ACCURACY { cert_text::reset(&mut goal,b"accuracy"); }
+    if a.objective == lpkg_options::SIZE { cert_text::reset(&mut goal,b"size"); }
+    cert_value::put_text(&mut d,root,b"optimize",&goal);
+    cert_value::put_text(&mut d,root,b"selection",b"static");
+    let table = model(&mut d,&l,&ranks);
+    cert_value::member(&mut d,root,b"model",table);
+    cert_value::member(&mut d,root,b"attempts",attempts);
+    cert_value::put_integer(&mut d,root,b"selected_attempt",index as i64);
+    cert_value::put_text(&mut d,root,b"input_sources",&o.tree);
+    cert_value::put_text(&mut d,root,b"output_sources",&c.tree);
+    cert_value::put_text(&mut d,root,b"review_digest",&c.review);
+    cert_value::put_text(&mut d,root,b"teacher_model",&o.model);
+    let counts = cert_value::put_table(&mut d,root,b"proof");
+    cert_value::put_integer(&mut d,counts,b"obligations",c.goals.obligations as i64);
+    cert_value::put_integer(&mut d,counts,b"assumptions",c.goals.assumptions as i64);
+    cert_value::member(&mut d,root,b"validation",c.facts);
+    let mut report = lbench_json::pretty(&d,root);
+    cert_text::byte(&mut report,10);
+    let why = lpkg_publish::publish(&o.root,&out,&t.g.files,&c.version,&report,b"",b"");
+    if why.len() > 0 { let words = lpkg_publish::unpublished(&out,&why); return refuse(&mut r,&words); }
+    tell(&r,&d,&o,table,c.facts,&out);
+    0
+}
+
+// The status of the command, or REJECTED. Only the last version may say why
+// it was refused.
+fn turn(r: &mut Reporter, t: &mut Loaded, o: &Origin, a: &Options, out: &[u8], base: &Version, whole: &[u8], l: &Learned, q: &Queue, i: usize, carried: &Object, d: &mut Doc, attempts: usize) -> i32 uses alloc,env,fs,io {
+    let mut ranks: Vec<usize> = vec_new();
+    for k in i*q.width..(i+1)*q.width { core_types::append_index(&mut ranks,q.ranks[k]); }
+    let name = cert_text::entry(&q.names,i);
+    let mut own = cmd_report::reporter(false,false);
+    own.quiet = i+1 < cert_text::entries(&q.names);
+    let c = match checked(&mut own,&mut t,&o,&base,&whole,&l,&ranks,&carried,&mut d) { Some(made) => made, None => {
+        attempt(&mut d,attempts,&ranks,&name,false);
+        return REJECTED;
+    }, };
+    attempt(&mut d,attempts,&ranks,&name,true);
+    publish(&mut r,&t,&o,&a,&out,&mut d,&l,&c,&ranks,attempts,i)
+}
+
+fn explore(r: &mut Reporter, t: &mut Loaded, o: &Origin, a: &Options, out: &[u8], l: &Learned, q: &Queue, carried: &Object) -> i32 uses alloc,env,fs,io {
+    let text = match lref_trial::source(&t,&o) { Some(found) => found, None => { let words = fill(b"missing {}",&o.path,b"",b""); return refuse(&mut r,&words); }, };
+    let place = lpkg_body::find(&text,&a.target_module,&a.target);
+    if place.problem.len() > 0 { return refuse(&mut r,&place.problem); }
+    let base = lpkg_snapshot::whole(&t.g,o.node);
+    let mut d = cert_value::new();
+    let attempts = cert_value::array(&mut d);
+    let count = cert_text::entries(&q.names);
+    for i in 0usize..count {
+        let body = cert_text::entry(&q.bodies,i);
+        let helper = cert_text::entry(&q.helpers,i);
+        let whole = lpkg_body::replace(&text,&place,&body,&helper);
+        let code = turn(&mut r,&mut t,&o,&a,&out,&base,&whole,&l,&q,i,&carried,&mut d,attempts);
+        if code != REJECTED { return code; }
+        if i+1 < count { cmd_report::status(&r,b"Kamotsu",b"candidate rejected during verification"); }
+    }
+    1
+}
+
+// ---- The command ------------------------------------------------------------------
+
+// The teacher and the target.
+fn functions(p: &Image, a: &Options, o: &Origin, pair: &mut [usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    pair[1] = lcmp_load::function(&p,&o.target,&mut problem);
+    if problem.len() > 0 { return false; }
+    if std::bytes::equal(&o.item,&o.target) || !std::bytes::equal(&a.module,&a.target_module) {
+        put(&mut problem,b"choose two distinct functions in the same module owned by this package");
+        return false;
+    }
+    pair[0] = lcmp_load::function(&p,&o.item,&mut problem);
+    problem.len() == 0
+}
+
+fn names(p: &Image, fid: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    let f = image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),fid);
+    let params = image::get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..image::len(&p,params) {
+        let place = image::get(&p,image::item(&p,params,i),core_ids::PARAM_LOCAL) as usize;
+        let local = image::item(&p,image::get(&p,f,core_ids::FUNC_LOCALS),place);
+        let origin = image::payload(&p,image::get(&p,local,core_ids::LOCALDECL_ORIGIN));
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,image::get(&p,origin,core_ids::SOURCEORIGIN_NAME),&mut name);
+        cert_text::push(&mut out,&name);
+    }
+    out
+}
+
+fn learn(r: &mut Reporter, t: &mut Loaded, o: &mut Origin, a: &Options, out: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let f = cmd_flags::flags();
+    let mut p = match lref_trial::opened(&mut r,&f,&mut t,&carried) { Some(made) => made, None => { return 1; }, };
+    let mut g = lref_trial::goals();
+    if lref_trial::admit(&mut r,&p,&o.root,false,&carried,&mut g,&mut problem) != 0 { return 1; }
+    let i = match dr_build::image_of(&p.core) { Some(made) => made, None => { return refuse(&mut r,b"cannot read the checked program"); }, };
+    let mut pair = [0usize;2];
+    if !functions(&i,&a,&o,&mut pair,&mut problem) { return refuse(&mut r,&problem); }
+    let params = names(&i,pair[1]);
+    let l = match learned(&i,pair[0],pair[1],&a,&o.target,&params,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
+    let kept = lref_trial::original(&p,&i,&mut o,&mut problem);
+    if !kept.good { return refuse(&mut r,&problem); }
+    let mut q = Queue { ranks: vec_new(), width: 1, names: cert_text::list(), bodies: cert_text::list(), helpers: cert_text::list() };
+    if l.structured { structured(&l,&mut q); }
+    else if !numeric(&l,&i,pair[0],pair[1],&mut q,&mut problem) { return refuse(&mut r,&problem); }
+    lref_trial::release(&mut t,&mut p);
+    explore(&mut r,&mut t,&o,&a,&out,&l,&q,&carried)
+}
+
+fn start(r: &mut Reporter, root: &[u8], a: &Options, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut out = cert_text::copy(&a.out);
+    if out.len() == 0 { let place = lpkg_publish::destination(&root,&a.target_module,&a.target); put(&mut out,&place); }
+    let why = lpkg_publish::output_problem(&root,&out);
+    if why.len() > 0 { let words = lpkg_publish::invalid(&out,&why); return refuse(&mut r,&words); }
+    let mut t = cmd_graph::loaded();
+    let mut o = lref_trial::origin();
+    let f = cmd_flags::flags();
+    if !lcmp_load::read(&mut r,&root,&f,&mut t,&mut o) { return 1; }
+    if !lcmp_load::single(&t,&o) || t.lock != NONE { return refuse(&mut r,b"learn needs an editable standalone package without dependencies or a pinned generator"); }
+    let target = fill(b"{}::{}",&a.target_module,&a.target,b"");
+    if !lcmp_load::owns(&o,&target) { return refuse(&mut r,b"the target module must belong to this package"); }
+    let item = fill(b"{}::{}",&a.module,&a.item,b"");
+    let path = fill(b"src/{}.mkt",&a.target_module,b"",b"");
+    put(&mut o.item,&item);
+    put(&mut o.target,&target);
+    put(&mut o.path,&path);
+    learn(&mut r,&mut t,&mut o,&a,&out,&carried)
+}
+
+fn run() -> i32 uses alloc,env,fs,io,time {
+    let mut words = cert_text::list();
+    let mut i = 1usize;
+    while i < 64 decreases 64-i {
+        let mut buffer = [0u8;4096];
+        let n = os_arg(i,&mut buffer);
+        if n < 0 { break; }
+        cert_text::push(&mut words,&buffer[0..n as usize]);
+        i += 1;
+    }
+    let a = lpkg_options::parse(&words);
+    if a.problem.len() > 0 { cmd_help::usage(&a.problem); return 2; }
+    if a.native != lpkg_options::STATIC || a.equivalence.len() > 0 || a.all_inputs || a.warm_start || a.implicit || a.keys.len() > 0 {
+        cmd_help::usage(b"this program selects existing targets by --selection static only");
+        return 2;
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    let mut r = cmd_report::reporter(false,false);
+    if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return 1; }
+    let root = match host::canonical(b".") { Ok(p) => p, Err(_) => { return refuse(&mut r,b"cannot find the working directory"); }, };
+    start(&mut r,&root,&a,&carried)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let status = run();
+    if status != 0 { let _never = host_calls::sys_exit(status); }
+}

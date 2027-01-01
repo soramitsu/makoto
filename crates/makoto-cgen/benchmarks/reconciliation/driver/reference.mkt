@@ -1,0 +1,325 @@
+// Independent references over the receipt columns. Nothing here comes from
+// the measured kernel. Each variant keeps one validation order and one way
+// of storing the seven totals, matching the published comparison controls.
+use corpus::Columns;
+use corpus::Sums;
+
+pub const ORIGINAL: u64 = 0;
+pub const MATCHED: u64 = 1;
+pub const HEADROOM: u64 = 2;
+pub const LOCAL: u64 = 3;
+pub const DIFFERENCE: u64 = 4;
+pub const DELTA: u64 = 5;
+pub const VALID_FIRST: u64 = 6;
+
+#[derive(Copy)]
+pub struct Stop { pub accepted: usize, pub code: u8 }
+
+// The published rule table: conservation, known kind, then coordinates.
+pub fn original_code(k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u8 {
+    if (c as u128) + (w as u128) != (s as u128) { return 1; }
+    let hash = f & 1 != 0;
+    let assessed = f & 2 != 0;
+    let effective = f & 4 != 0;
+    let same = f & 8 != 0;
+    if k == 0 {
+        if !hash && !assessed && n == 0 && effective { return 0; }
+        return 2;
+    }
+    if k == 1 {
+        if hash && assessed && !effective && w == 0 && n > 0 && same && ac == n && af == c { return 0; }
+        return 3;
+    }
+    6
+}
+
+// A payment without a waiver needs no wide addition.
+fn payment_code(s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u8 {
+    if w != 0 {
+        if (c as u128) + (w as u128) != (s as u128) { return 1; }
+        return 3;
+    }
+    if s != c { return 1; }
+    if f & 2 != 0 && f & 1 != 0 && f & 4 == 0 && f & 8 != 0 && n > 0 && ac == n && af == c { return 0; }
+    3
+}
+
+fn maintenance_shape(n: u64, f: u8) -> bool { f & 1 == 0 && f & 2 == 0 && f & 4 != 0 && n == 0 }
+
+pub fn matched_code(k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u8 {
+    if k == 1 { return payment_code(s, c, w, n, ac, af, f); }
+    if (c as u128) + (w as u128) != (s as u128) { return 1; }
+    if k != 0 { return 6; }
+    if maintenance_shape(n, f) { return 0; }
+    2
+}
+
+// Only the maintenance test replaces the sum by a guarded difference.
+pub fn difference_code(k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u8 {
+    if k == 1 { return payment_code(s, c, w, n, ac, af, f); }
+    if k == 0 {
+        if c > s || s - c != w { return 1; }
+        if maintenance_shape(n, f) { return 0; }
+        return 2;
+    }
+    if (c as u128) + (w as u128) != (s as u128) { return 1; }
+    6
+}
+
+fn fits(total: u128, x: u64) -> bool { total <= 0xffffffffffffffffffffffffffffffff - (x as u128) }
+
+fn high(total: u128) -> u64 { (total >> 64) as u64 }
+
+fn credited(s: u64, c: u64) -> u64 {
+    if oracle::BROKEN { return s; }
+    c
+}
+
+// Add one accepted row with every counter and sum checked. Code 4 names a
+// counter and code 5 an amount. A refused row leaves the totals unchanged.
+fn commit(t: &mut Sums, k: u8, s: u64, c: u64, w: u64, n: u64) -> u8 {
+    if k == 0 {
+        if t.maintenance == 0xffffffffffffffff { return 4; }
+        let paid = credited(s, c);
+        if !fits(t.scheduled, s) || !fits(t.collected, paid) || !fits(t.waived, w) { return 5; }
+        t.maintenance += 1;
+        t.scheduled += s as u128;
+        t.collected += paid as u128;
+        t.waived += w as u128;
+        return 0;
+    }
+    if t.payments == 0xffffffffffffffff { return 4; }
+    if !fits(t.qualifying, n) || !fits(t.fees, c) { return 5; }
+    t.payments += 1;
+    t.qualifying += n as u128;
+    t.fees += c as u128;
+    0
+}
+
+// A u64 contribution can carry at most once. A batch of one kind can grow
+// a counter or high limb by at most its length.
+fn roomy(t: &Sums, len: usize) -> bool {
+    let limit = 0xffffffffffffffff - (len as u64);
+    t.maintenance <= limit && high(t.scheduled) <= limit && high(t.collected) <= limit
+        && high(t.waived) <= limit && t.payments <= limit && high(t.qualifying) <= limit
+        && high(t.fees) <= limit
+}
+
+// The deferred totals need a larger reserve in the maintenance sums.
+fn deferrable(t: &Sums, len: usize) -> bool {
+    if len > 65535 { return false; }
+    let limit = 0xffffffffffffffff - (len as u64);
+    let reserve = 0xfffffffffffdffffu64;
+    t.maintenance <= limit && high(t.scheduled) <= reserve && high(t.collected) <= reserve
+        && high(t.waived) <= reserve && t.payments <= limit && high(t.qualifying) <= limit
+        && high(t.fees) <= limit
+}
+
+fn checked(t: &mut Sums, which: u64, kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+           ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let len = kind.len();
+    for i in 0usize..len {
+        let mut code = 0u8;
+        if which == ORIGINAL { code = original_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]); }
+        else if which < DIFFERENCE { code = matched_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]); }
+        else { code = difference_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]); }
+        if code == 0 { code = commit(&mut t, kind[i], s[i], c[i], w[i], n[i]); }
+        if code != 0 { return Stop { accepted: i, code: code }; }
+    }
+    Stop { accepted: len, code: 0 }
+}
+
+// The original control. Keep its loop separate so that no selection for
+// another variant appears on its measured path.
+fn plain(t: &mut Sums, kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+         ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let len = kind.len();
+    for i in 0usize..len {
+        let mut code = original_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]);
+        if code == 0 { code = commit(&mut t, kind[i], s[i], c[i], w[i], n[i]); }
+        if code != 0 { return Stop { accepted: i, code: code }; }
+    }
+    Stop { accepted: len, code: 0 }
+}
+
+// One capacity test admits plain additions for the whole batch.
+fn spacious(t: &mut Sums, difference: bool, kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+            ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let len = kind.len();
+    for i in 0usize..len {
+        let mut code = 0u8;
+        if difference { code = difference_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]); }
+        else { code = matched_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]); }
+        if code != 0 { return Stop { accepted: i, code: code }; }
+        if kind[i] == 0 {
+            t.maintenance += 1;
+            t.scheduled += s[i] as u128;
+            t.collected += credited(s[i], c[i]) as u128;
+            t.waived += w[i] as u128;
+        } else {
+            t.payments += 1;
+            t.qualifying += n[i] as u128;
+            t.fees += c[i] as u128;
+        }
+    }
+    Stop { accepted: len, code: 0 }
+}
+
+// Derive the maintenance count and scheduled sum after the loop.
+fn deferred(t: &mut Sums, kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+            ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let len = kind.len();
+    let start = t.payments;
+    let mut collected = 0u128;
+    let mut waived = 0u128;
+    let mut out = Stop { accepted: len, code: 0 };
+    for i in 0usize..len {
+        let code = difference_code(kind[i], s[i], c[i], w[i], n[i], ac[i], af[i], f[i]);
+        if code != 0 {
+            out = Stop { accepted: i, code: code };
+            break;
+        }
+        if kind[i] == 0 {
+            collected += credited(s[i], c[i]) as u128;
+            waived += w[i] as u128;
+        } else {
+            t.payments += 1;
+            t.qualifying += n[i] as u128;
+            t.fees += c[i] as u128;
+        }
+    }
+    t.maintenance += (out.accepted as u64) - (t.payments - start);
+    t.scheduled += collected + waived;
+    t.collected += collected;
+    t.waived += waived;
+    out
+}
+
+// The sample selects a loop. It never establishes that a row is valid.
+pub fn mixed_kinds(kind: &[u8]) -> bool {
+    if kind.len() < 1024 { return false; }
+    let mut changes = 0u64;
+    for i in 0usize..256 {
+        if kind[i] != kind[i + 1] { changes += 1; }
+    }
+    changes >= 96
+}
+
+fn valid_payment(c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> bool {
+    f & 15 == 11 && n != 0 && w == 0 && ac == n && af == c
+}
+
+fn valid_maintenance(n: u64, f: u8) -> bool { f & 7 == 4 && n == 0 }
+
+fn unconserved(s: u64, c: u64, w: u64) -> bool { c > s || s - c != w }
+
+// Test the common valid shapes first. Name the refusal only afterwards.
+fn valid_first(t: &mut Sums, kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+               ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let len = kind.len();
+    let start = t.payments;
+    let mut collected = 0u128;
+    let mut waived = 0u128;
+    let mut out = Stop { accepted: len, code: 0 };
+    if mixed_kinds(&kind) {
+        for i in 0usize..len {
+            let k = kind[i];
+            let mut code = 0u8;
+            if unconserved(s[i], c[i], w[i]) { code = 1; }
+            else if k > 1 { code = 6; }
+            else {
+                let payment = k == 1;
+                let pay = valid_payment(c[i], w[i], n[i], ac[i], af[i], f[i]);
+                let upkeep = valid_maintenance(n[i], f[i]);
+                if payment != pay || payment == upkeep {
+                    code = 2;
+                    if payment { code = 3; }
+                }
+            }
+            if code != 0 {
+                out = Stop { accepted: i, code: code };
+                break;
+            }
+            t.payments += k as u64;
+            t.qualifying += n[i] as u128;
+            if k == 1 { t.fees += c[i] as u128; } else { collected += credited(s[i], c[i]) as u128; }
+            waived += w[i] as u128;
+        }
+    } else {
+        for i in 0usize..len {
+            let k = kind[i];
+            let mut code = 0u8;
+            if k == 0 {
+                if valid_maintenance(n[i], f[i]) && !unconserved(s[i], c[i], w[i]) {
+                    collected += credited(s[i], c[i]) as u128;
+                    waived += w[i] as u128;
+                } else if unconserved(s[i], c[i], w[i]) { code = 1; } else { code = 2; }
+            } else if k == 1 && valid_payment(c[i], w[i], n[i], ac[i], af[i], f[i]) && s[i] == c[i] {
+                t.payments += 1;
+                t.qualifying += n[i] as u128;
+                t.fees += c[i] as u128;
+            } else if unconserved(s[i], c[i], w[i]) { code = 1; }
+            else if k == 1 { code = 3; }
+            else { code = 6; }
+            if code != 0 {
+                out = Stop { accepted: i, code: code };
+                break;
+            }
+        }
+    }
+    t.maintenance += (out.accepted as u64) - (t.payments - start);
+    t.scheduled += collected + waived;
+    t.collected += collected;
+    t.waived += waived;
+    out
+}
+
+// One batch over eight columns of equal length.
+pub fn rows(t: &mut Sums, which: u64, kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+          ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let len = kind.len();
+    if which == ORIGINAL { return plain(&mut t, &kind, &s, &c, &w, &n, &ac, &af, &f); }
+    if which >= HEADROOM && which < DELTA && roomy(&t, len) {
+        return spacious(&mut t, which == DIFFERENCE, &kind, &s, &c, &w, &n, &ac, &af, &f);
+    }
+    if which >= DELTA && deferrable(&t, len) {
+        if which == DELTA { return deferred(&mut t, &kind, &s, &c, &w, &n, &ac, &af, &f); }
+        return valid_first(&mut t, &kind, &s, &c, &w, &n, &ac, &af, &f);
+    }
+    checked(&mut t, which, &kind, &s, &c, &w, &n, &ac, &af, &f)
+}
+
+// Rows lo..hi in order. The accepted prefix stays in the totals.
+pub fn record(which: u64, t: &mut Sums, c: &Columns, lo: usize, hi: usize) -> Stop {
+    if which < LOCAL {
+        return rows(&mut t, which, &c.kind[lo..hi], &c.scheduled[lo..hi], &c.collected[lo..hi],
+                    &c.waived[lo..hi], &c.count[lo..hi], &c.assessed_count[lo..hi],
+                    &c.assessed_fee[lo..hi], &c.flags[lo..hi]);
+    }
+    // Publish the prefix once, including when a later row was refused.
+    let mut local = corpus::snapshot(&t);
+    let out = rows(&mut local, which, &c.kind[lo..hi], &c.scheduled[lo..hi], &c.collected[lo..hi],
+                   &c.waived[lo..hi], &c.count[lo..hi], &c.assessed_count[lo..hi],
+                   &c.assessed_fee[lo..hi], &c.flags[lo..hi]);
+    corpus::store(&mut t, &local);
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    true
+}
+
+pub fn parse(text: &[u8]) -> Option<u64> {
+    if same(&text, b"original") { return Some(ORIGINAL); }
+    if same(&text, b"matched") { return Some(MATCHED); }
+    if same(&text, b"headroom") { return Some(HEADROOM); }
+    if same(&text, b"local") { return Some(LOCAL); }
+    if same(&text, b"difference") { return Some(DIFFERENCE); }
+    if same(&text, b"delta") { return Some(DELTA); }
+    if same(&text, b"valid-first") { return Some(VALID_FIRST); }
+    None
+}

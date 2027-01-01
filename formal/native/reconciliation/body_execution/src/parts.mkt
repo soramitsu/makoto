@@ -1,0 +1,247 @@
+use cases::Case;
+use cases::field;
+use cases::inner;
+use cases::profile;
+use execution::answer;
+use helpers::helper;
+use pairing::agree;
+use solver::simple;
+use std::bytes::copy;
+use std::bytes::equal;
+use terms::apply;
+use terms::bits;
+use terms::literal;
+use terms::refuse;
+use terms::relation;
+use terms::slice;
+use terms::sort;
+use terms::token;
+use terms::truth;
+use terms::value;
+use terms::variable;
+use terms::whole;
+
+fn demand(t: &mut Terms, good: bool, reason: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => good, None => true, }
+{
+    if good { return Some(()); }
+    let stopped = refuse(&mut t,&reason);
+    None
+}
+
+fn keep(list: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+pub fn transfers(i: usize) -> Option<Vec<u8>> {
+    if i == 0 { return copy(b"Mem_read"); }
+    if i == 1 { return copy(b"Mem_read__1"); }
+    if i == 2 { return copy(b"Mem_read__2"); }
+    if i == 3 { return copy(b"Mem_set"); }
+    if i == 4 { return copy(b"Mem_set__1"); }
+    if i == 5 { return copy(b"Mem_set__2"); }
+    if i == 6 { return copy(b"AArch64_MemSingle_read"); }
+    if i == 7 { return copy(b"AArch64_MemSingle_set"); }
+    None
+}
+
+pub fn controls(i: usize) -> Option<Vec<u8>> {
+    if i == 0 { return copy(b"NewAccDesc"); }
+    if i == 1 { return copy(b"CreateAccDescASIMD"); }
+    if i == 2 { return copy(b"CreateAccDescGPR"); }
+    if i == 3 { return copy(b"AlignmentEnforced"); }
+    if i == 4 { return copy(b"TranslationRegime"); }
+    if i == 5 { return copy(b"AArch64_UnalignedAccessFaults"); }
+    if i == 6 { return copy(b"_get_SCTLR_EL1_Type_A"); }
+    None
+}
+
+// The replies of all loads, the last one on top.
+fn assembled(t: &mut Terms, x: &Case) -> Option<usize> uses alloc {
+    let n = x.replies.len();
+    if n == 0 || n > 16 { return None; }
+    let mut out = x.replies[n-1];
+    for i in 1usize..n {
+        if n-1-i >= x.replies.len() { return None; }
+        let parts = [out,x.replies[n-1-i]];
+        out = apply(&mut t,b"concat",&parts,0,0)?;
+    }
+    Some(out)
+}
+
+pub fn transfer(t: &mut Terms, z: &mut Solver, lib: &Code, form: usize, size: usize, residue: usize)
+    -> Option<Transfer>
+{
+    let mut x = inner(&mut t,form,size,residue)?;
+    let first = if x.store { 3usize } else { 0usize };
+    let key = transfers(if x.joint { first+1 } else { first })?;
+    let mut args: Vec<usize> = vec_new();
+    keep(&mut args,x.address)?;
+    let bytes = whole(&mut t,size as BigInt)?;
+    keep(&mut args,bytes)?;
+    keep(&mut args,x.descriptor)?;
+    if x.joint {
+        let yes = truth(&mut t,true)?;
+        keep(&mut args,yes)?;
+    }
+    if x.store { keep(&mut args,x.word)?; }
+    let ran = answer(&mut t,&mut z,&mut x,&lib,&key,&args);
+    let id = match ran {
+        Some(id) => id,
+        None => {
+            if t.stop != 4 { return None; }
+            terms::resume(&mut t);
+            demand(&mut t,x.enforced && x.unaligned && x.parts.len() == 0,b"unexpected alignment abort")?;
+            let made = Transfer { aborted: true, parts: vec_new() };
+            return Some(made);
+        },
+    };
+    demand(&mut t,!(x.enforced && x.unaligned),b"missing alignment abort")?;
+    demand(&mut t,x.offset == size,b"incomplete single calls")?;
+    if x.store {
+        let zero = whole(&mut t,0)?;
+        let good = terms::same(&mut t,id,zero)?;
+        demand(&mut t,good,b"bad store return")?;
+    } else {
+        let all = assembled(&mut t,&x)?;
+        let r = relation(&mut t,0,id,all)?;
+        let done = simple(&mut z,&mut t,r)?;
+        let good = sort(&t,done) == 2 && value(&t,done) == Some(1);
+        demand(&mut t,good,b"wrong load assembly")?;
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..x.parts.len() {
+        if i >= x.parts.len() { return None; }
+        keep(&mut out,x.parts[i])?;
+    }
+    let made = Transfer { aborted: false, parts: out };
+    Some(made)
+}
+
+fn is(t: &Terms, x: &Case, record: usize, key: &[u8], kind: usize, n: BigInt) -> bool uses alloc {
+    match field(&t,&x,record,&key) {
+        Some(id) => sort(&t,id) == kind && value(&t,id) == Some(n),
+        None => false,
+    }
+}
+
+// Every field that is read below must have been written.
+fn complete(t: &mut Terms, x: &Case, record: usize) -> Option<()> uses alloc {
+    let names = std::byte_fields::split_words(b"acctype el read write pan tagchecked nontemporal rcw ls64 exclusive atomicop acqsc acqpc relsc")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if field(&t,&x,record,&names[i]) == None {
+            let stopped = terms::halt(&mut t,5);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn flagged(t: &Terms, x: &Case, record: usize, key: &[u8], on: bool) -> bool uses alloc {
+    is(&t,&x,record,&key,2,if on { 1 } else { 0 })
+}
+
+fn number_is(t: &Terms, x: &Case, record: usize, key: &[u8], n: BigInt) -> bool uses alloc {
+    match field(&t,&x,record,&key) {
+        Some(id) => (sort(&t,id) == 1 || sort(&t,id) == 2) && value(&t,id) == Some(n),
+        None => false,
+    }
+}
+
+// The control reads without an exceptional access flag. With enforcement
+// the descriptor is not read.
+fn expected(enforce: bool) -> Option<Vec<u8>> uses alloc {
+    if enforce {
+        return copy(b" AlignmentEnforced TranslationRegime ELIsInHost ELUsingAArch32 _get_SCTLR_EL1_Type_A");
+    }
+    copy(b" AlignmentEnforced TranslationRegime ELIsInHost ELUsingAArch32 _get_SCTLR_EL1_Type_A acctype rcw ls64 exclusive atomicop acqsc acqpc relsc")
+}
+
+// The controls of the retail run that decide the alignment behavior, by
+// name and value. SCTLR_EL1 is the last one.
+fn control(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let at = std::json::field(&doc,pos,&key);
+    if at >= doc.len() { return None; }
+    std::json_value::unsigned(&doc,at)
+}
+
+pub fn retail(t: &mut Terms, doc: &[u8], pos: usize) -> Option<usize> {
+    let names = std::byte_fields::split_words(b"EL nRW SM HCR_EL2 SCR_EL3 SCTLR_EL1")?;
+    let values = [0u64,0,0,2147483648,1281,818939909];
+    if names.len() != 6 { return None; }
+    let mut word = 0usize;
+    for i in 0usize..6 {
+        if i >= names.len() { return None; }
+        let found = control(&doc,pos,&names[i]);
+        demand(&mut t,found == Some(values[i]),b"unexpected retail alignment profile")?;
+        word = values[i] as usize;
+    }
+    demand(&mut t,word != 0 && word < 4294967296 && (word/2)%2 == 0,b"unexpected retail alignment profile")?;
+    Some(word)
+}
+
+// One ordinary descriptor and its alignment predicate.
+fn ordinary(t: &mut Terms, z: &mut Solver, lib: &Code, simd: bool, store: bool, hint: bool, tag: bool,
+            enforce: bool, op: usize, control: usize) -> Option<()> uses alloc,io
+{
+    if control >= 4294967296 { return None; }
+    let word = literal(&mut t,(control+if enforce { 2 } else { 0 }) as BigInt,64)?;
+    let mut x = profile(&mut t,word)?;
+    let mut args: Vec<usize> = vec_new();
+    let a = whole(&mut t,op as BigInt)?;
+    keep(&mut args,a)?;
+    let b = truth(&mut t,hint)?;
+    keep(&mut args,b)?;
+    if !simd {
+        let no = truth(&mut t,false)?;
+        keep(&mut args,no)?;
+    }
+    let c = truth(&mut t,tag)?;
+    keep(&mut args,c)?;
+    let key = if simd { copy(b"CreateAccDescASIMD")? } else { copy(b"CreateAccDescGPR")? };
+    let desc = answer(&mut t,&mut z,&mut x,&lib,&key,&args)?;
+    complete(&mut t,&x,desc)?;
+    let mut good = number_is(&t,&x,desc,b"acctype",if simd { 413 } else { 414 })
+        && number_is(&t,&x,desc,b"el",0) && flagged(&t,&x,desc,b"read",!store)
+        && flagged(&t,&x,desc,b"write",store) && flagged(&t,&x,desc,b"pan",true)
+        && flagged(&t,&x,desc,b"tagchecked",tag) && flagged(&t,&x,desc,b"nontemporal",hint);
+    good = good && flagged(&t,&x,desc,b"rcw",false) && flagged(&t,&x,desc,b"ls64",false)
+        && flagged(&t,&x,desc,b"exclusive",false) && flagged(&t,&x,desc,b"atomicop",false)
+        && flagged(&t,&x,desc,b"acqsc",false) && flagged(&t,&x,desc,b"acqpc",false)
+        && flagged(&t,&x,desc,b"relsc",false);
+    demand(&mut t,good,b"unexpected ordinary access descriptor")?;
+    let dropped = mem_replace(&mut x.path,vec_new());
+    let address = variable(&mut t,b"address",80)?;
+    let size = variable(&mut t,b"size",9)?;
+    let list = [desc,address,size];
+    let verdict = answer(&mut t,&mut z,&mut x,&lib,b"AArch64_UnalignedAccessFaults",&list)?;
+    let want = expected(enforce)?;
+    let same = sort(&t,verdict) == 2 && value(&t,verdict) == Some(if enforce { 1 } else { 0 });
+    demand(&mut t,same && equal(&x.path,&want),b"wrong ordinary alignment fault profile")
+}
+
+fn bit(i: usize, k: usize) -> bool { k != 0 && (i/k)%2 == 1 }
+
+pub fn accessor(t: &mut Terms, z: &mut Solver, lib: &Code) -> Option<()> {
+    let word = variable(&mut t,b"sctlr",80)?;
+    let mut x = profile(&mut t,word)?;
+    let record = token(&mut t,b"control")?;
+    let args = [record];
+    let got = answer(&mut t,&mut z,&mut x,&lib,b"_get_SCTLR_EL1_Type_A",&args)?;
+    let one = whole(&mut t,1)?;
+    let part = slice(&mut t,word,one,one)?;
+    let want = bits(&mut t,part,64)?;
+    agree(&mut t,&mut z,got,want,b"SCTLR_EL1.A")
+}
+
+pub fn constructor(t: &mut Terms, z: &mut Solver, lib: &Code, i: usize, load: usize, store: usize,
+                   control: usize) -> Option<()> {
+    if i >= 32 || lib.helpers.len() == 0 || (control/2)%2 != 0 { return None; }
+    let op = if bit(i,8) { store } else { load };
+    ordinary(&mut t,&mut z,&lib,bit(i,16),bit(i,8),bit(i,4),bit(i,2),bit(i,1),op,control)
+}

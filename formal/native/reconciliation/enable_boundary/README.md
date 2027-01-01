@@ -2,7 +2,7 @@
 
 The [Makoto reader](src/main.mkt) checks the input definitions, two
 register reads and the transfer to the architecture's exception handler.
-The [host](../operand_proofs.py) supplies the pinned Sail text and C spans.
+The [host](../operand_proofs.sh) supplies the pinned Sail text and C spans.
 It asks [the C parser](../helper_syntax/src/main.mkt) to resolve local
 jumps before passing the five statement lists to the reader.
 

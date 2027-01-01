@@ -1,27 +1,50 @@
-// Specialize Facts::split to a closed, typed double splice. The digest fixes
-// the rest of the recognizer, including conjuncts and snapshot selection.
+// Specialize add_split of np_prepare.mkt to a closed, typed double splice.
+// The digest fixes the rest of the rule: the conjuncts of the premises, both
+// ordered bounds, the selected half and the order of the steps.
 use std::bytes::append;
 use std::bytes::equal;
 use std::bytes::find;
 use std::sha256::hex;
 use change::replace;
 
-fn operands(expr: &[u8], prefix: &[u8], between: &[u8], suffix: &[u8]) -> Option<[u8; 2]> {
+// The bounds of the two parts have these names in the source.
+fn bound(name: &[u8]) -> u8 {
+    if equal(&name, b"from") {
+        return 97;
+    }
+    if equal(&name, b"to") {
+        return 98;
+    }
+    if equal(&name, b"next") {
+        return 99;
+    }
+    if equal(&name, b"end") {
+        return 100;
+    }
+    0
+}
+
+// The two bounds between a prefix and a suffix.
+fn operands(expr: &[u8], prefix: &[u8], suffix: &[u8]) -> Option<[u8; 2]> {
     let i = prefix.len();
     if i >= expr.len() || !equal(&expr[0..i], &prefix) {
         return None;
     }
-    let p = find(&expr, &between, i + 1);
-    if p != i + 1 || p >= expr.len() || between.len() >= expr.len() - p {
+    let comma = find(&expr, b",", i);
+    if comma <= i || comma >= expr.len() {
         return None;
     }
-    let j = p + between.len();
-    if !equal(&expr[j + 1..expr.len()], &suffix) {
+    let j = comma + 1;
+    if suffix.len() >= expr.len() - comma {
         return None;
     }
-    let x = expr[i];
-    let y = expr[j];
-    if x < 97 || x > 100 || y < 97 || y > 100 {
+    let stop = expr.len() - suffix.len();
+    if j >= stop || stop > expr.len() || !equal(&expr[stop..expr.len()], &suffix) {
+        return None;
+    }
+    let x = bound(&expr[i..comma]);
+    let y = bound(&expr[j..stop]);
+    if x == 0 || y == 0 {
         return None;
     }
     Some([x, y])
@@ -38,16 +61,24 @@ fn width(out: &mut Vec<u8>, side: &[u8], pair: [u8; 2]) -> bool
     a && b && c && d
 }
 
+// `ordered` and `following` name the comparisons that the text above the
+// guards builds, which the digest covers.
 fn guard(out: &mut Vec<u8>, expr: &[u8]) -> bool
     uses alloc
 {
-    if equal(&expr, b"self.same(a, &int(0))") {
+    if equal(&expr, b"equal(&p,from,zero,&t)") {
         return append(&mut out, b"same fs s.a .zero");
     }
-    if equal(&expr, b"self.linked(d, &seq_len(old.clone()))") {
+    if equal(&expr, b"linked(&p,end,size,&t)") {
         return append(&mut out, b"linked fs s.d (.len s.old)");
     }
-    match operands(&expr, b"self.linked(", b", ", b")") {
+    if equal(&expr, b"contains(&p.given,ordered)") {
+        return append(&mut out, b"decide (Fact.le s.a s.b ∈ fs)");
+    }
+    if equal(&expr, b"contains(&p.given,following)") {
+        return append(&mut out, b"decide (Fact.le s.c s.d ∈ fs)");
+    }
+    match operands(&expr, b"linked(&p,", b",&t)") {
         Some(x) => {
             let a = append(&mut out, b"linked fs s.");
             let tail = [x[0], 32, 115, 46, x[1]];
@@ -56,23 +87,13 @@ fn guard(out: &mut Vec<u8>, expr: &[u8]) -> bool
         },
         None => {},
     };
-    match operands(&expr, b"self.0.contains(&&le(", b".clone(), ", b".clone()))") {
-        Some(x) => {
-            let a = append(&mut out, b"decide (Fact.le s.");
-            let pair = [x[0], 32, 115, 46, x[1]];
-            let b = append(&mut out, &pair);
-            let c = append(&mut out, b" ∈ fs)");
-            return a && b && c;
-        },
-        None => {},
-    };
-    match operands(&expr, b"width(left, ", b", ", b")") {
+    match operands(&expr, b"has_width(&p,first,", b",&mut t)") {
         Some(x) => {
             return width(&mut out, b"left", x);
         },
         None => {},
     };
-    match operands(&expr, b"width(right, ", b", ", b")") {
+    match operands(&expr, b"has_width(&p,second,", b",&mut t)") {
         Some(x) => {
             return width(&mut out, b"right", x);
         },
@@ -81,18 +102,16 @@ fn guard(out: &mut Vec<u8>, expr: &[u8]) -> bool
     false
 }
 
-fn space(c: u8) -> bool {
-    c == 32 || (c >= 9 && c <= 13)
-}
-
+// The guards behind the scope test, up to the row of a selected split.
 fn window(src: &[u8]) -> Option<[usize; 2]> {
-    let pos = find(&src, b"if !p.closed(fact)", 0);
-    if pos >= src.len() || src.len() - pos < 18 {
+    let head = b"    if !closed(&p,f,&t)";
+    let pos = find(&src, &head, 0);
+    if pos >= src.len() || head.len() >= src.len() - pos || find(&src, &head, pos + 1) < src.len() {
         return None;
     }
-    let begin = pos + 18;
-    let end = find(&src, b"\n        {", begin);
-    if end >= src.len() || end < begin {
+    let begin = pos + head.len();
+    let end = find(&src, b"\n    let row = [", begin);
+    if end >= src.len() || end <= begin {
         return None;
     }
     Some([begin, end])
@@ -114,63 +133,80 @@ fn without(src: &[u8], i: usize, j: usize, replacement: &[u8]) -> Option<Vec<u8>
     Some(out)
 }
 
+// A guard opens a statement or continues one.
+const OPEN: usize = 0;
+const MORE: usize = 1;
+
+// The end of the last guard.
+fn guards_end(src: &[u8], span: [usize; 2]) -> Option<usize> {
+    let close = b" { return; }";
+    if span[1] >= src.len() || span[1] < close.len() || span[1] - close.len() <= span[0] {
+        return None;
+    }
+    let end = span[1] - close.len();
+    if !equal(&src[end..span[1]], &close) {
+        return None;
+    }
+    Some(end)
+}
+
+// The range and the place of the guard behind the separator at i. Guards
+// have no inner parentheses.
+fn next_guard(src: &[u8], i: usize, end: usize) -> Option<[usize; 3]> {
+    let more = b" || !";
+    let open = b" { return; }\n    if !";
+    if end > src.len() || i >= end {
+        return None;
+    }
+    let mut first = i;
+    let mut place = MORE;
+    if more.len() < end - i && equal(&src[i..i + more.len()], &more) {
+        first = i + more.len();
+    } else if open.len() < end - i && equal(&src[i..i + open.len()], &open) {
+        first = i + open.len();
+        place = OPEN;
+    } else {
+        return None;
+    }
+    let stop = find(&src, b")", first);
+    if stop <= first || stop >= end {
+        return None;
+    }
+    Some([first, stop + 1, place])
+}
+
 fn generate(src: &[u8]) -> Option<Vec<u8>>
     uses alloc
 {
     let span = window(&src)?;
     let shape = without(&src, span[0], span[1], b"")?;
     let digest = hex(&shape);
-    if !equal(&digest, b"28c4c1276935171c7fbd4e25e6aaf8ee61d4b99ba596226ed215ed8411261676") {
+    if !equal(&digest, b"064275ca79d654034f2cf0556bd6a690e9ddbe36f2a6cdc02f0529f7c51f2a57") {
         return None;
     }
     let mut out: Vec<u8> = vec_new();
     let first = append(
         &mut out,
-        b"-- Generated by splice_selection.py from Facts::split on a closed double splice.\nimport audit.NativeProof.SpliceSelection\n\nnamespace NativeProof.SpliceSelection\n\ndef production (fs : List Fact) (s : Split) : Bool :=\n  decide (Fact.write s ∈ fs)",
+        b"-- Generated from add_split in np_prepare.mkt on a closed double splice.\nimport audit.NativeProof.SpliceSelection\n\nnamespace NativeProof.SpliceSelection\n\ndef production (fs : List Fact) (s : Split) : Bool :=\n  decide (Fact.write s ∈ fs)",
     );
-    if !first || span[1] >= src.len() {
+    let end = guards_end(&src, span)?;
+    if !first || end > src.len() {
         return None;
     }
     let mut i = span[0];
-    while i < span[1]
-        decreases span[1] - i
+    while i < end
+        decreases end - i
     {
-        let end = find(&src, b"\n", i);
-        if end < i || end > span[1] {
-            return None;
-        }
-        let mut a = i;
-        let mut b = end;
-        i = end + 1;
-        while a < b
-            invariant b <= src.len()
-            decreases b - a
-        {
-            if !space(src[a]) {
-                break;
-            }
-            a += 1;
-        }
-        while b > a
-            invariant b <= src.len()
-            decreases b - a
-        {
-            if !space(src[b - 1]) {
-                break;
-            }
-            b -= 1;
-        }
-        if a == b && end == span[0] {
-            continue;
-        }
-        if a >= b || b > src.len() || b - a <= 4 || !equal(&src[a..a + 4], b"|| !") {
+        let g = next_guard(&src, i, end)?;
+        if g[0] <= i || g[0] >= g[1] || g[1] > end {
             return None;
         }
         let sep = append(&mut out, b" &&\n  ");
-        let ok = guard(&mut out, &src[a + 4..b]);
+        let ok = guard(&mut out, &src[g[0]..g[1]]);
         if !sep || !ok {
             return None;
         }
+        i = g[1];
     }
     let last = append(
         &mut out,
@@ -198,59 +234,79 @@ fn catches(src: &[u8], good: &[u8], before: &[u8], after: &[u8]) -> bool
     }
 }
 
+// Remove one guard so that the rest is a statement of the same form.
+fn dropped(src: &[u8], i: usize, g: [usize; 3], end: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    if i > g[0] || g[0] > g[1] || g[1] > end || end > src.len() {
+        return None;
+    }
+    let more = b" || !";
+    let paired = more.len() < end - g[1] && equal(&src[g[1]..g[1] + more.len()], &more);
+    if g[2] == OPEN && paired {
+        return without(&src, g[0], g[1] + more.len(), b"");
+    }
+    without(&src, i, g[1], b"")
+}
+
 fn controls(src: &[u8], good: &[u8]) -> Option<u64>
     uses alloc
 {
-    let a = catches(&src, &good, b"|| !self.linked(b, c)", b"|| !self.linked(b, b)");
-    let b = catches(&src, &good, b"|| !width(left, a, b)", b"|| !width(left, a, c)");
-    let c = catches(&src, &good, b"|| !width(right, c, d)", b"|| !width(left, c, d)");
-    let d = catches(
-        &src,
-        &good,
-        b"|| !self.0.contains(&&le(c.clone(), d.clone()))",
-        b"|| !self.0.contains(&&le(d.clone(), c.clone()))",
-    );
-    let e = catches(&src, &good, b"Op::And, a, b", b"Op::Or, a, b");
-    let f = catches(&src, &good, b"if !p.closed(t)", b"if false");
-    let g = catches(&src, &good, b"self.same(s, split.new)", b"self.same(s, split.old)");
-    if !a || !b || !c || !d || !e || !f || !g {
+    let a = catches(&src, &good, b"!linked(&p,to,next,&t)", b"!linked(&p,to,to,&t)");
+    let b = catches(&src, &good, b"!has_width(&p,first,from,to,&mut t)", b"!has_width(&p,first,from,next,&mut t)");
+    let c = catches(&src, &good, b"!has_width(&p,second,next,end,&mut t)", b"!has_width(&p,first,next,end,&mut t)");
+    let d = catches(&src, &good, b"!contains(&p.given,following)", b"!contains(&p.given,ordered)");
+    let e = catches(&src, &good, b"ob_term::le(next,end,&mut t)", b"ob_term::le(end,next,&mut t)");
+    let f = catches(&src, &good, b"if is_op(&t,a,AND) {", b"if is_op(&t,a,OR) {");
+    let g = catches(&src, &good, b"|| !closed(&p,a,&t) { return a; }", b"{ return a; }");
+    let h = catches(&src, &good, b"if equal(&p,s,new_list,&t) {", b"if equal(&p,s,list,&t) {");
+    if !a || !b || !c || !d || !e || !f || !g || !h {
         return None;
     }
-    // Also delete each required guard line separately.
+    // Also delete each required guard separately. The rest must still be
+    // read, so that it is the missing condition that changes the model.
     let span = window(&src)?;
+    let end = guards_end(&src, span)?;
+    if end > src.len() {
+        return None;
+    }
     let mut i = span[0];
-    let mut count = 7u64;
-    while i < span[1]
-        decreases span[1] - i
+    let mut count = 8u64;
+    while i < end
+        decreases end - i
     {
-        let end = find(&src, b"\n", i);
-        if end < i || end >= src.len() {
+        let row = next_guard(&src, i, end)?;
+        if row[1] <= i || row[1] > end || count == u64::MAX {
             return None;
         }
-        if find(&src, b"|| !", i) < end {
-            let caught = catches(&src, &good, &src[i..end + 1], b"");
-            if !caught || count == u64::MAX {
-                return None;
-            }
-            count += 1;
+        let bad = dropped(&src, i, row, end)?;
+        let lean = generate(&bad)?;
+        if equal(&lean, &good) {
+            return None;
         }
-        i = end + 1;
+        count += 1;
+        i = row[1];
+    }
+    if count != 15 {
+        return None;
     }
     Some(count)
 }
 
-pub fn splice(front: &[u8], split: &[u8], mutations: bool) -> bool {
-    if front.len() == 0 || split.len() == 0 {
+pub fn splice(prep: &[u8], prepare: &[u8], mutations: bool) -> bool {
+    if prep.len() == 0 || prepare.len() == 0 {
         return false;
     }
-    let a = find(&front, b"pub(super) fn conjuncts(", 0);
-    let b = find(&front, b"#[cfg(test)]", a);
-    if a >= b || b >= front.len() {
+    let a = find(&prep, b"pub fn closed(", 0);
+    let b = find(&prep, b"pub fn is_integer(", a);
+    let c = find(&prepare, b"// Whether a premise says that two terms are equal", 0);
+    let d = find(&prepare, b"// Apply a rule at every place", c);
+    if a >= b || b >= prep.len() || c >= d || d >= prepare.len() {
         return false;
     }
     let mut src: Vec<u8> = vec_new();
-    let one = append(&mut src, &front[a..b]);
-    let two = append(&mut src, &split);
+    let one = append(&mut src, &prep[a..b]);
+    let two = append(&mut src, &prepare[c..d]);
     if !one || !two {
         return false;
     }

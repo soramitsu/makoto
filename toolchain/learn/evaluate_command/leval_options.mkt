@@ -1,0 +1,93 @@
+// The options of `kamotsu learn --evaluate`.
+//
+// Interface
+//   read(args, o, problem)      false with the reason for a usage error
+//   Options                     the place of each value in the arguments, 0
+//                               for an option that is absent
+use cert_text::List;
+use cert_text::entry;
+use cert_text::put;
+
+pub struct Options {
+    pub item: usize, pub against: usize, pub model: usize, pub input: usize, pub inputs: usize,
+    // The limit is canonical digits, empty when there is none.
+    pub bounded: bool, pub limit: Vec<u8>
+}
+
+pub fn options() -> Options uses alloc {
+    Options { item: 0, against: 0, model: 0, input: 0, inputs: 0, bounded: false, limit: vec_new() }
+}
+
+fn is(words: &[u8], other: &[u8]) -> bool { std::bytes::equal(&words,&other) }
+
+fn say(problem: &mut Vec<u8>, template: &[u8], words: &[u8]) -> bool uses alloc {
+    let text = cert_text::fill(&template,&words,b"",b"");
+    put(&mut problem,&text);
+    false
+}
+
+fn identifier(words: &[u8]) -> bool {
+    if words.len() == 0 || cert_text::is_digit(words[0]) { return false; }
+    for i in 0usize..words.len() {
+        let b = words[i];
+        let letter = b >= 97 && b <= 122 || b >= 65 && b <= 90;
+        if !letter && !cert_text::is_digit(b) && b != 95 { return false; }
+    }
+    true
+}
+
+/// Whether the words name a function as MODULE::FN.
+pub fn qualified(words: &[u8]) -> bool {
+    let cut = std::bytes::find(&words,b"::",0);
+    if cut+2 > words.len() { return false; }
+    identifier(&words[0..cut]) && identifier(&words[cut+2..words.len()])
+}
+
+fn name(words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if qualified(&words) { return true; }
+    say(&mut problem,b"expected MODULE::FN, got `{}`",&words)
+}
+
+fn bound(words: &[u8], o: &mut Options) -> bool uses alloc {
+    o.bounded = leval_types::integer(&words,&mut o.limit) && o.limit[0] != 45;
+    o.bounded
+}
+
+// One option and the place of its value.
+fn take(flag: &[u8], words: &[u8], at: usize, o: &mut Options, problem: &mut Vec<u8>) -> bool uses alloc {
+    if is(&flag,b"--item") && o.item == 0 { o.item = at; return name(&words,&mut problem); }
+    if is(&flag,b"--as") && o.against == 0 { o.against = at; return name(&words,&mut problem); }
+    if is(&flag,b"--model") && o.model == 0 { o.model = at; return true; }
+    let unread = o.input == 0 && o.inputs == 0;
+    if is(&flag,b"--input") && unread { o.input = at; return true; }
+    if is(&flag,b"--inputs") && unread { o.inputs = at; return true; }
+    if is(&flag,b"--max-error") && !o.bounded {
+        if bound(&words,&mut o) { return true; }
+        return say(&mut problem,b"--max-error takes a nonnegative decimal integer",b"");
+    }
+    say(&mut problem,b"unexpected or repeated evaluation option `{}`",&flag)
+}
+
+pub fn read(args: &List, o: &mut Options, problem: &mut Vec<u8>) -> bool uses alloc {
+    let n = cert_text::entries(&args);
+    let mut evaluate = false;
+    let mut i = 0usize;
+    while i < n decreases n-i {
+        let flag = entry(&args,i);
+        i += 1;
+        if !evaluate && is(&flag,b"--evaluate") { evaluate = true; continue; }
+        if i == n { return say(&mut problem,b"expected a value after `{}`",&flag); }
+        let words = entry(&args,i);
+        if words.len() == 0 || words.len() > 1 && words[0] == 45 && words[1] == 45 {
+            return say(&mut problem,b"expected a value after `{}`",&flag);
+        }
+        if !take(&flag,&words,i,&mut o,&mut problem) { return false; }
+        i += 1;
+    }
+    if o.input == 0 && o.inputs == 0 { return say(&mut problem,b"--evaluate requires --input JSON_ROW or --inputs FILE",b""); }
+    if o.against == 0 && (o.model != 0 || o.bounded) {
+        return say(&mut problem,b"--model and --max-error compare with --as MODULE::FN",b"");
+    }
+    if o.item == 0 { return say(&mut problem,b"--evaluate requires --item MODULE::FN",b""); }
+    true
+}

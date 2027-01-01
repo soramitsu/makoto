@@ -1,0 +1,80 @@
+; The remainder calculation reuses its checked divisor and the
+; same arithmetic witness when changing heaps.
+(thm ZvRem
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI
+      S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi i BiI (R (S i) (T i)))
+          (R (ZcRem max x y S) (ZcRem max x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI
+      S (-> BiI CxCmd) T (-> BiI CxCmd)
+      step (Pi i BiI (ZvRel F G b ok end (S i) (T i)))
+    (let calc (CxCalc ZcMod x y)
+    (let fits (fn K (-> BiI CxCmd) (CxCheck (BiLe y max) (calc K)))
+    (let test (fn K (-> BiI CxCmd) (CxCheck (BiNe y BiZ) (fits K)))
+      (ZvCheck F G b ok end (BiLe x max) (test S) (test T)
+        (ZvCheck F G b ok end (BiNe y BiZ) (fits S) (fits T)
+          (ZvCheck F G b ok end (BiLe y max) (calc S) (calc T)
+            (ZvCalc F G b ok end ZcMod x y S T step)))))))))
+
+; Multiplication bypasses the division check on the zero factor.
+(thm ZvTimes
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI
+      S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi i BiI (R (S i) (T i)))
+          (R (ZcTimes max x y S) (ZcTimes max x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI
+      S (-> BiI CxCmd) T (-> BiI CxCmd)
+      step (Pi i BiI (ZvRel F G b ok end (S i) (T i)))
+    (let mul (CxCalc ZcMul x y)
+    (let bound (fn K (-> BiI CxCmd) q BiI (CxCheck (BiLe x q) (mul K)))
+    (let div (fn K (-> BiI CxCmd) (CxCalc ZcDiv max y (bound K)))
+    (let test (fn K (-> BiI CxCmd) (CxIf (BiEq y BiZ) (mul K) (div K)))
+    (let product (ZvCalc F G b ok end ZcMul x y S T step)
+      (ZvCheck F G b ok end (BiLe y max) (test S) (test T)
+        (ZvIf F G b ok end (BiEq y BiZ) (mul S) (mul T) (div S) (div T) product
+          (ZvCalc F G b ok end ZcDiv max y (bound S) (bound T)
+            (fn q BiI (ZvCheck F G b ok end (BiLe x q) (mul S) (mul T) product))))))))))))
+
+(thm ZvFold
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI a BiI L BiI i BiI x BiI
+      S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi j BiI (R (S j) (T j)))
+          (R (ZcFold max a L i x S) (ZcFold max a L i x T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI a BiI L BiI i BiI x BiI
+      S (-> BiI CxCmd) T (-> BiI CxCmd)
+      step (Pi j BiI (ZvRel F G b ok end (S j) (T j)))
+    (let add (fn K (-> BiI CxCmd) m BiI r BiI (CxAdd max m r K))
+    (let rem (fn K (-> BiI CxCmd) m BiI (ZcRem max x L (add K m)))
+      (ZvTimes F G b ok end max i a (rem S) (rem T)
+        (fn m BiI
+          (ZvRem F G b ok end max x L (add S m) (add T m)
+            (fn r BiI (ZvAdd F G b ok end max m r S T step)))))))))
+
+; Carry the budget selected by subtraction through both folds and
+; the final remainder. No heap access occurs before the continuation.
+(thm ZvHead
+  (Pi max BiI alpha BiI beta BiI L BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr G RwAddr fuel BiI ok CxEnd end CxEnd S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (-> (Pi q BiI b BiI (ZvRel F G b ok end (S q) (T q)))
+        (ZvRel F G fuel ok end
+          (ZcProgram max alpha beta L idx k x y S) (ZcProgram max alpha beta L idx k x y T))))
+  (fn max BiI alpha BiI beta BiI L BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr G RwAddr fuel BiI ok CxEnd end CxEnd S (-> BiI CxCmd) T (-> BiI CxCmd)
+      step (Pi q BiI b BiI (ZvRel F G b ok end (S q) (T q)))
+    (let last (fn K (-> BiI CxCmd) v BiI (ZcRem max v L K))
+    (let second (fn K (-> BiI CxCmd) u BiI (ZcFold max beta L u (idx y) (last K)))
+    (let index (ZcIndex max alpha beta L (idx k) (idx x) (idx y))
+    (let pay (fn K (-> BiI CxCmd) b BiI (CxPay b (index K)))
+    (let debit (fn K (-> BiI CxCmd) (CxSub max fuel Pk1 (pay K)))
+      (ZvIf F G fuel ok end (BiEq fuel BiZ) CxNone CxNone (debit S) (debit T)
+        (fn dead False dead)
+        (ZvSub F G fuel ok end max fuel Pk1 (pay S) (pay T)
+          (fn b BiI
+            (ZvFold F G b ok end max alpha L (idx k) (idx x) (second S) (second T)
+              (fn u BiI
+                (ZvFold F G b ok end max beta L u (idx y) (last S) (last T)
+                  (fn v BiI (ZvRem F G b ok end max v L S T
+                    (fn q BiI (step q b)))))))))))))))))

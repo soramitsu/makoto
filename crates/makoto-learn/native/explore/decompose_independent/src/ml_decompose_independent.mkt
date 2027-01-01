@@ -1,0 +1,249 @@
+use ml_arrange::{falling, ordered_rows, ordered_values, settle_columns};
+use ml_decompose_independent_step::climb;
+use ml_draw::fill_normal;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::{divide_columns, scale_columns};
+use ml_matrix_product::multiply;
+use ml_vec::{filled, push, row_fits};
+
+pub fn defaults() -> Config {
+    Config {
+        components: 0,
+        contrast: Contrast::LogCosh,
+        method: Method::Symmetric,
+        starts: 1,
+        tolerance: 1e-9,
+        limit: 1000,
+    }
+}
+
+/// What one start found.
+struct Found {
+    directions: Matrix,
+    each: Vec<f64>,
+    trace: Vec<f64>,
+    begins: Vec<usize>,
+    fall: f64,
+    iterations: usize,
+    converged: bool,
+    slope: f64,
+}
+
+fn drawn(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut w = zeros(rows, cols)?;
+    fill_normal(&mut w.data, &mut g);
+    Ok(w)
+}
+
+fn together(z: &Matrix, config: &Config, g: &mut Rng) -> Result<Found, Error>
+    uses alloc
+{
+    let k = z.cols;
+    let start = drawn(k, k, &mut g)?;
+    let none = zeros(k, 0)?;
+    let mut c = climb(&z, &start, &none, config.contrast, config.tolerance, config.limit)?;
+    let begins = filled(1, 0usize)?;
+    let directions = copied(&c.directions)?;
+    let each = mem_replace(&mut c.each, vec_new());
+    let trace = mem_replace(&mut c.objective, vec_new());
+    Ok(
+        Found {
+            directions: directions,
+            each: each,
+            trace: trace,
+            begins: begins,
+            fall: c.fall,
+            iterations: c.iterations,
+            converged: c.converged,
+            slope: c.slope,
+        },
+    )
+}
+
+fn append(to: &mut Vec<f64>, from: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..from.len() {
+        push(&mut to, from[i])?;
+    }
+    Ok(())
+}
+
+fn one_by_one(z: &Matrix, config: &Config, g: &mut Rng) -> Result<Found, Error>
+    uses alloc
+{
+    let k = z.cols;
+    let mut f = Found {
+        directions: zeros(k, 0)?,
+        each: vec_new(),
+        trace: vec_new(),
+        begins: vec_new(),
+        fall: 0.0,
+        iterations: 0,
+        converged: true,
+        slope: 0.0,
+    };
+    for _i in 0..k {
+        let start = drawn(k, 1, &mut g)?;
+        let c = climb(&z, &start, &f.directions, config.contrast, config.tolerance, config.limit)?;
+        let position = f.trace.len();
+        push(&mut f.begins, position)?;
+        append(&mut f.trace, &c.objective)?;
+        append(&mut f.each, &c.each)?;
+        f.fall = if c.fall > f.fall { c.fall } else { f.fall };
+        f.slope = if c.slope > f.slope { c.slope } else { f.slope };
+        f.iterations = f.iterations +% c.iterations;
+        f.converged = f.converged && c.converged;
+        let more = ml_matrix_parts::beside(&f.directions, &c.directions)?;
+        f.directions = more;
+    }
+    Ok(f)
+}
+
+fn found(z: &Matrix, config: &Config, g: &mut Rng) -> Result<Found, Error>
+    uses alloc
+{
+    match config.method {
+        Method::Symmetric => together(&z, &config, &mut g),
+        Method::Deflation => one_by_one(&z, &config, &mut g),
+    }
+}
+
+/// The columns of `m` in the order `order`.
+fn sorted(m: &Matrix, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let t = transposed(&m)?;
+    if !is_valid(&t) || order.len() != t.rows {
+        return Err(Error::Shape);
+    }
+    let rows = ordered_rows(&t.data, t.rows, t.cols, &order)?;
+    transposed(&rows)
+}
+
+struct Best {
+    found: Found,
+    finals: Vec<f64>,
+}
+
+fn best_of(z: &Matrix, config: &Config, g: &mut Rng) -> Result<Best, Error>
+    uses alloc
+{
+    let first = found(&z, &config, &mut g)?;
+    let mut most = ml_sum::sum(&first.each);
+    let mut finals: Vec<f64> = vec_new();
+    push(&mut finals, most)?;
+    let mut best = Best { found: first, finals: vec_new() };
+    for i in 0..config.starts {
+        if i > 0 {
+            let other = found(&z, &config, &mut g)?;
+            let end = ml_sum::sum(&other.each);
+            push(&mut finals, end)?;
+            if end > most {
+                most = end;
+                best.found = other;
+            }
+        }
+    }
+    best.finals = finals;
+    Ok(best)
+}
+
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Independent, Error> {
+    if config.starts == 0 {
+        return Err(Error::Limit);
+    }
+    if !(config.tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut o = ml_decompose::defaults();
+    o.population = true;
+    o.components = config.components;
+    let mut p = ml_decompose::fit(&x, &o)?;
+    if p.rank == 0 || config.components > p.rank {
+        return Err(Error::Domain);
+    }
+    let z = ml_decompose::whiten(&p, &p.scores)?;
+    let mut b = best_of(&z, &config, &mut g)?;
+    let order = falling(&b.found.each)?;
+    if order.len() != b.found.each.len() {
+        return Err(Error::Shape);
+    }
+    let each = ordered_values(&b.found.each, &order, 0)?;
+    let directions = sorted(&b.found.directions, &order)?;
+    // With `z = (x - mean) V / d` the sources are `z W`, and the data are `sources W^T d V^T`.
+    let sizes = roots(&p.variances)?;
+    let mut spread = copied(&p.loadings)?;
+    scale_columns(&mut spread, &sizes)?;
+    let mut mixing = multiply(&spread, &directions)?;
+    let mut narrow = copied(&p.loadings)?;
+    divide_columns(&mut narrow, &sizes)?;
+    let mut unmixing = multiply(&narrow, &directions)?;
+    let mut sources = multiply(&z, &directions)?;
+    // Both others follow the signs of the mixing table.
+    let mut other = ml_matrix_parts::stack(&unmixing, &sources)?;
+    settle_columns(&mut mixing, &mut other)?;
+    let k = other.cols;
+    unmixing = ml_matrix_parts::block(&other, 0, 0, x.cols, k)?;
+    sources = ml_matrix_parts::block(&other, x.cols, 0, x.rows, k)?;
+    let mean = mem_replace(&mut p.centring.centre, vec_new());
+    let trace = mem_replace(&mut b.found.trace, vec_new());
+    let begins = mem_replace(&mut b.found.begins, vec_new());
+    let finals = mem_replace(&mut b.finals, vec_new());
+    Ok(
+        Independent {
+            mean: mean,
+            sources: sources,
+            mixing: mixing,
+            unmixing: unmixing,
+            each: each,
+            objective: trace,
+            begins: begins,
+            fall: b.found.fall,
+            finals: finals,
+            iterations: b.found.iterations,
+            converged: b.found.converged && p.converged,
+            slope: b.found.slope,
+            rank: p.rank,
+        },
+    )
+}
+
+fn roots(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() {
+            out[i] = f64_sqrt(x[i]);
+        }
+    }
+    Ok(out)
+}
+
+fn subtract_rows(x: &mut [f64], rows: usize, cols: usize, mean: &[f64])
+    requires x.len() == rows * cols && mean.len() == cols
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        ml_vector::add_scaled(-1.0, &mean, &mut x[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn transform(f: &Independent, x: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) || x.cols != f.mean.len() {
+        return Err(Error::Shape);
+    }
+    let mut t = copied(&x)?;
+    if !is_valid(&t) || t.cols != f.mean.len() {
+        return Err(Error::Shape);
+    }
+    let (rows, cols) = (t.rows, t.cols);
+    subtract_rows(&mut t.data, rows, cols, &f.mean);
+    multiply(&t, &f.unmixing)
+}

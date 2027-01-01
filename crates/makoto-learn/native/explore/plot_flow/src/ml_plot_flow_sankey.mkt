@@ -1,0 +1,668 @@
+use ml_diagram::{Quad, Role, has_room, inside, level_spot};
+use ml_diagram_curve::{boxed, wave};
+use ml_diagram_ink::tinted;
+use ml_diagram_place::{crowd, take};
+use ml_diagram_text::{Type, small_type, title_type, trimmed};
+use ml_geometry::{Rect, level, point, quarter};
+use ml_label::{Anchor, Baseline};
+use ml_order_layers::{Layered, cut, longest};
+use ml_order_links::{nth, real, set, set_real};
+use ml_paint::{Rgba, outlined, pen};
+use ml_path::Path;
+use ml_plot_flow::{Arrange, band_color, thing_color, unit_of};
+use ml_plot_flow_names::{Most, Seat, name_beside, name_size};
+use ml_plot_flow_river::{Reach, River, river};
+use ml_plot_theme::hue;
+use ml_real::{max, min};
+use ml_sort::argsort;
+use ml_vec::{copied, filled, push};
+
+/// The least gap between two boxes, in sizes of the type.
+const GAP: f64 = 1.35;
+
+/// What both diagrams draw.
+struct Course {
+    names: Vec<Vec<u8>>,
+    /// The numbers of the things for the caller.
+    owners: Vec<usize>,
+    layers: Vec<usize>,
+    from: Vec<usize>,
+    to: Vec<usize>,
+    /// As parts of the largest flow.
+    sizes: Vec<f64>,
+    /// The colours of the things and of the flows.
+    marks: Vec<Rgba>,
+    inks: Vec<Rgba>,
+    /// The names of the columns, or nothing.
+    columns: Vec<Vec<u8>>,
+    unit: f64,
+}
+
+pub fn sankey(fonts: &[Loaded], f: &Flows, title: &[u8], o: &FlowOptions) -> Result<Sheet, Error> {
+    let unit = unit_of(&f)?;
+    let mut c = Course {
+        names: vec_new(),
+        owners: vec_new(),
+        layers: longest(f.names.len(), &f.from, &f.to, o.pulled)?,
+        from: vec_new(),
+        to: vec_new(),
+        sizes: vec_new(),
+        marks: vec_new(),
+        inks: vec_new(),
+        columns: vec_new(),
+        unit: unit,
+    };
+    for i in 0..f.names.len() {
+        push(&mut c.names, copied(&f.names[i])?)?;
+        push(&mut c.owners, i)?;
+        push(&mut c.marks, thing_color(&o, i))?;
+    }
+    for k in 0..f.sizes.len() {
+        if f.sizes[k] > 0.0 {
+            let a = nth(&f.from, k);
+            let b = nth(&f.to, k);
+            push(&mut c.from, a)?;
+            push(&mut c.to, b)?;
+            push(&mut c.sizes, f.sizes[k] / unit)?;
+            push(&mut c.inks, band_color(&o, a, b))?;
+        }
+    }
+    let used = used_only(&c)?;
+    drawn(&fonts, &used, &title, &o)
+}
+
+fn at_least_one(n: usize) -> usize
+    ensures result >= 1
+{
+    if n == 0 { 1 } else { n }
+}
+
+/// The code of a row, or the number of levels if it has none.
+fn code_of(c: &Category, row: usize) -> usize {
+    let k = nth(&c.codes, row);
+    if k < c.levels.len() { k } else { c.levels.len() }
+}
+
+pub fn alluvial(
+    fonts: &[Loaded],
+    columns: &[Category],
+    weights: &[f64],
+    by_: usize,
+    title: &[u8],
+    o: &FlowOptions,
+) -> Result<Sheet, Error> {
+    if columns.len() < 2 || by_ >= columns.len() {
+        return Err(Error::Shape);
+    }
+    let rows = columns[0].codes.len();
+    for c in 0..columns.len() {
+        if columns[c].codes.len() != rows {
+            return Err(Error::Shape);
+        }
+    }
+    if weights.len() > 0 && weights.len() != rows {
+        return Err(Error::Shape);
+    }
+    let mut most: f64 = 0.0;
+    for i in 0..rows {
+        let w = if i < weights.len() { weights[i] } else { 1.0 };
+        if !ml_real::is_finite(w) || w < 0.0 {
+            return Err(Error::Domain);
+        }
+        most = max(most, w);
+    }
+    if !(most > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut c = Course {
+        names: vec_new(),
+        owners: vec_new(),
+        layers: vec_new(),
+        from: vec_new(),
+        to: vec_new(),
+        sizes: vec_new(),
+        marks: vec_new(),
+        inks: vec_new(),
+        columns: vec_new(),
+        unit: most,
+    };
+    for l in 0..columns.len() {
+        push(&mut c.columns, copied(&columns[l].name)?)?;
+        add_levels(&mut c, &columns[l], l, l == by_, &o)?;
+    }
+    let mut first: usize = 0;
+    for l in 0..columns.len() {
+        let next: usize = first +% columns[l].levels.len() +% 1;
+        if l + 1 < columns.len() {
+            let some = Pair { first: first, next: next };
+            add_bands(
+                &mut c,
+                &columns[l],
+                &columns[l + 1],
+                &columns[by_],
+                some,
+                &weights,
+                most,
+                &o,
+            )?;
+        }
+        first = next;
+    }
+    let used = used_only(&c)?;
+    drawn(&fonts, &used, &title, &o)
+}
+
+/// Add a thing for each level of a column, and one for missing values. Things without rows are not drawn.
+fn add_levels(
+    c: &mut Course,
+    of: &Category,
+    layer: usize,
+    colored: bool,
+    o: &FlowOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..of.levels.len() {
+        add_owner(&mut c.owners)?;
+        push(&mut c.names, copied(&of.levels[i])?)?;
+        push(&mut c.layers, layer)?;
+        push(
+            &mut c.marks,
+            if colored { level_color(&o, i, of.levels.len(), 0.9) } else { plain_mark(&o) },
+        )?;
+    }
+    add_owner(&mut c.owners)?;
+    push(&mut c.names, word("missing")?)?;
+    push(&mut c.layers, layer)?;
+    push(&mut c.marks, tinted(&o.theme, o.theme.quiet, 0.5))
+}
+
+/// Add the next number.
+fn add_owner(v: &mut Vec<usize>) -> Result<(), Error>
+    uses alloc
+{
+    let n = v.len();
+    push(&mut v, n)
+}
+
+fn word(text: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    copied(&text)
+}
+
+fn plain_mark(o: &FlowOptions) -> Rgba {
+    tinted(&o.theme, o.theme.ink, 0.55)
+}
+
+fn level_color(o: &FlowOptions, level: usize, count: usize, w: f64) -> Rgba {
+    if level >= count {
+        return tinted(&o.theme, o.theme.quiet, 0.5 * w);
+    }
+    tinted(&o.theme, hue(&o.theme, level % at_least_one(o.theme.count)), w)
+}
+
+/// The numbers of the first things of two neighbouring columns.
+#[derive(Copy)]
+struct Pair {
+    first: usize,
+    next: usize,
+}
+
+/// Add a band for each combination of levels of two neighbouring columns and the colour that occurs.
+fn add_bands(
+    c: &mut Course,
+    a: &Category,
+    b: &Category,
+    color: &Category,
+    at: Pair,
+    weights: &[f64],
+    most: f64,
+    o: &FlowOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let wide: usize = b.levels.len() +% 1;
+    let deep: usize = color.levels.len() +% 1;
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..a.codes.len() {
+        let k: usize = (code_of(&a, i) *% wide +% code_of(&b, i)) *% deep +% code_of(&color, i);
+        push(&mut keys, k as u64)?;
+    }
+    let order = argsort(&keys)?;
+    let mut sum: f64 = 0.0;
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        sum += if weights.len() > 0 { real(&weights, i) / most } else { 1.0 };
+        let last = k + 1 == order.len() || key(&keys, nth(&order, k +% 1)) != key(&keys, i);
+        if last && sum > 0.0 {
+            push(&mut c.from, at.first +% code_of(&a, i))?;
+            push(&mut c.to, at.next +% code_of(&b, i))?;
+            push(&mut c.sizes, sum)?;
+            push(&mut c.inks, level_color(&o, code_of(&color, i), color.levels.len(), 0.42))?;
+        }
+        if last {
+            sum = 0.0;
+        }
+    }
+    Ok(())
+}
+
+fn key(keys: &[u64], i: usize) -> u64 {
+    if i < keys.len() { keys[i] } else { 0 }
+}
+
+/// The course without the things that no flow touches.
+fn used_only(c: &Course) -> Result<Course, Error>
+    uses alloc
+{
+    let n = c.names.len();
+    let mut marks = filled(n, 0usize)?;
+    for k in 0..c.from.len() {
+        set(&mut marks, c.from[k], 1);
+        set(&mut marks, nth(&c.to, k), 1);
+    }
+    let mut out = Course {
+        names: vec_new(),
+        owners: vec_new(),
+        layers: vec_new(),
+        from: vec_new(),
+        to: vec_new(),
+        sizes: copied(&c.sizes)?,
+        marks: vec_new(),
+        inks: vec_new(),
+        columns: vec_new(),
+        unit: c.unit,
+    };
+    let mut news = filled(n, 0usize)?;
+    for i in 0..n {
+        if nth(&marks, i) > 0 {
+            set(&mut news, i, out.names.len());
+            push(&mut out.names, copied(&c.names[i])?)?;
+            push(&mut out.owners, nth(&c.owners, i))?;
+            push(&mut out.layers, nth(&c.layers, i))?;
+            push(&mut out.marks, ink(&c.marks, i))?;
+        }
+    }
+    for k in 0..c.from.len() {
+        push(&mut out.from, nth(&news, c.from[k]))?;
+        push(&mut out.to, nth(&news, nth(&c.to, k)))?;
+        push(&mut out.inks, ink(&c.inks, k))?;
+    }
+    for l in 0..c.columns.len() {
+        push(&mut out.columns, copied(&c.columns[l])?)?;
+    }
+    Ok(out)
+}
+
+/// Draw a course on a new page.
+fn drawn(fonts: &[Loaded], c: &Course, title: &[u8], o: &FlowOptions) -> Result<Sheet, Error>
+    uses alloc
+{
+    let t = o.theme;
+    let mut s = Sheet::new(&t);
+    let mut area = ml_diagram_key::title(&mut s, &fonts, inside(&t), &title)?;
+    let g = cut(&c.layers, &c.from, &c.to)?;
+    let busy = in_use(&g)?;
+    let ty = small_type(&fonts, &t, o.markup);
+    if c.columns.len() > 0 {
+        area.bottom = area.bottom + 1.9 * t.size;
+    }
+    if !has_room(area) {
+        return Err(Error::Limit);
+    }
+    let floor = area.bottom;
+    // The room for the names and numbers of the first and the last column.
+    let most = 0.24 * (area.right - area.left);
+    let untangled = is_untangled(&o);
+    let mut r = river(&g, &c.sizes, area.top - area.bottom, GAP * ty.size, untangled)?;
+    // A name can be higher than its thing. At the upper and the lower end it gets room within the area. A lower scale makes the things
+    // a little lower, so this is done twice.
+    for round in 0..2u32 {
+        let past = overshoot(&fonts, ty, &g, &c, &r, &busy, area.top - area.bottom, most, &o)?;
+        area.top = area.top - past.high;
+        area.bottom = area.bottom + past.low;
+        if !has_room(area) {
+            return Err(Error::Limit);
+        }
+        if past.high + past.low > 0.0 {
+            r = river(&g, &c.sizes, area.top - area.bottom, GAP * ty.size, untangled)?;
+        }
+    }
+    let left = name_room(&fonts, ty, &g, &c, &r, &busy, 0, most, &o)?;
+    let right = name_room(&fonts, ty, &g, &c, &r, &busy, g.depth, most, &o)?;
+    let gap = 0.5 * ty.size;
+    area.left = area.left + (if left > 0.0 { left + gap } else { 0.0 });
+    area.right = area.right - (if right > 0.0 { right + gap } else { 0.0 });
+    if !has_room(area) || area.right - area.left < 3.0 * ty.size * (g.depth as% f64 + 1.0) {
+        return Err(Error::Limit);
+    }
+    let wide = min(1.3 * ty.size, 0.2 * (area.right - area.left) / (g.depth as% f64 + 1.0));
+    let p = Plot {
+        area: area,
+        floor: floor,
+        wide: wide,
+        step: if g.depth > 0 { (area.right - area.left - wide) / (g.depth as% f64) } else { 0.0 },
+    };
+    draw_bands(&mut s, &g, &c, &r, p)?;
+    draw_things(&mut s, &g, &c, &r, &busy, p);
+    name_columns(&mut s, &fonts, &c, p, o.markup)?;
+    draw_names(&mut s, &fonts, ty, &g, &c, &r, &busy, p, most, &o)?;
+    s.sound()?;
+    Ok(s)
+}
+
+/// Write the names of the columns below them. Each has the page up to nearly half way to its neighbours. The first and the last one move inward
+/// if they would leave the page.
+fn name_columns(s: &mut Sheet, fonts: &[Loaded], c: &Course, p: Plot, markup: bool) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let t = s.theme;
+    let mut ty = title_type(&fonts, &t);
+    ty.markup = markup;
+    let page = inside(&t);
+    let reach = 0.475 * p.step;
+    for l in 0..c.columns.len() {
+        if c.columns[l].len() > 0 {
+            let x = column_x(p, l) + 0.5 * p.wide;
+            let from = if l == 0 { page.left } else { x - reach };
+            let to = if l + 1 == c.columns.len() { page.right } else { x + reach };
+            let name = trimmed(&fonts, ty, &c.columns[l], to - from)?;
+            if name.cut {
+                s.unlabelled = true;
+            }
+            let half = 0.5 * name.label.width;
+            let spot = level_spot(
+                max(min(x, to - half), from + half),
+                p.floor - 0.6 * t.size,
+                Anchor::Center,
+                Baseline::Top,
+            );
+            s.write(Role::Axis, 0, &name.label, spot, t.ink)?;
+        }
+    }
+    Ok(())
+}
+
+/// How far names go beyond the upper and the lower end of the area.
+#[derive(Copy)]
+struct Past {
+    high: f64,
+    low: f64,
+}
+
+fn overshoot(
+    fonts: &[Loaded],
+    ty: Type,
+    g: &Layered,
+    c: &Course,
+    r: &River,
+    busy: &[usize],
+    high: f64,
+    most: f64,
+    o: &FlowOptions,
+) -> Result<Past, Error>
+    uses alloc
+{
+    let mut out = Past { high: 0.0, low: 0.0 };
+    for i in 0..c.names.len() {
+        if nth(&busy, i) > 0 {
+            let room = name_most(&r, ty, i, most);
+            let b = name_size(&fonts, ty, &c.names[i], total_of(&c, &r, i), room, &o)?;
+            let y = real(&r.middles, i);
+            out.high = max(out.high, 0.5 * b.high - y);
+            out.low = max(out.low, 0.5 * b.high - (high - y));
+        }
+    }
+    Ok(out)
+}
+
+fn is_untangled(o: &FlowOptions) -> bool {
+    match o.arrange {
+        Arrange::Untangled => true,
+        Arrange::Given => false,
+    }
+}
+
+/// The rectangle of the columns, the width of a thing, and the distance of the columns.
+#[derive(Copy)]
+struct Plot {
+    area: Rect,
+    /// Below it stand the names of the columns.
+    floor: f64,
+    wide: f64,
+    step: f64,
+}
+
+fn column_x(p: Plot, l: usize) -> f64 {
+    p.area.left + (l as% f64) * p.step
+}
+
+/// 1 for each thing that a flow touches, 2 more for one with a flow into it, and 4 more for one with a flow out of it.
+fn in_use(g: &Layered) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(g.count, 0usize)?;
+    for k in 0..g.from.len() {
+        let a = nth(&out, g.from[k]) | 5;
+        set(&mut out, g.from[k], a);
+        let b = nth(&out, nth(&g.to, k)) | 3;
+        set(&mut out, nth(&g.to, k), b);
+    }
+    Ok(out)
+}
+
+/// The total of the flows of thing `i`.
+fn total_of(c: &Course, r: &River, i: usize) -> f64 {
+    2.0 * real(&r.halves, i) / r.scale * c.unit
+}
+
+/// The most that the name and the number of thing `i` may take. Together they are not higher than its box and the least gap between boxes, so that
+/// they take no room from a neighbour.
+fn name_most(r: &River, ty: Type, i: usize, wide: f64) -> Most {
+    Most { wide: wide, high: 2.0 * real(&r.halves, i) + GAP * ty.size }
+}
+
+/// The width of the widest name in a layer with its number, up to `most`.
+fn name_room(
+    fonts: &[Loaded],
+    ty: Type,
+    g: &Layered,
+    c: &Course,
+    r: &River,
+    busy: &[usize],
+    l: usize,
+    most: f64,
+    o: &FlowOptions,
+) -> Result<f64, Error>
+    uses alloc
+{
+    let mut wide: f64 = 0.0;
+    for i in 0..c.names.len() {
+        if nth(&g.layers, i) == l && nth(&busy, i) > 0 {
+            let b = name_size(
+                &fonts,
+                ty,
+                &c.names[i],
+                total_of(&c, &r, i),
+                name_most(&r, ty, i, most),
+                &o,
+            )?;
+            wide = max(wide, b.wide);
+        }
+    }
+    Ok(wide)
+}
+
+/// Draw one band for each flow, the largest first.
+fn draw_bands(s: &mut Sheet, g: &Layered, c: &Course, r: &River, p: Plot) -> Result<(), Error>
+    uses alloc
+{
+    // The first piece of each flow.
+    let mut firsts = filled(c.sizes.len() +% 1, g.whole.len())?;
+    for back in 0..g.whole.len() {
+        let k = g.whole.len() - 1 - back;
+        set(&mut firsts, nth(&g.whole, k), k);
+    }
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..c.sizes.len() {
+        push(&mut keys, ml_real::order_key(0.0 - c.sizes[k]))?;
+    }
+    let order = argsort(&keys)?;
+    for at in 0..order.len() {
+        let k = order[at];
+        let first = nth(&firsts, k);
+        let mut path = Path::new();
+        band_path(&mut path, &g, &r.reaches, first, k, p);
+        let thick = piece(&r.reaches, first).thick;
+        s.scene.draw(&path, outlined(ink(&c.inks, k), pen(s.theme.paper, min(0.5, 0.15 * thick))));
+    }
+    Ok(())
+}
+
+fn ink(all: &[Rgba], k: usize) -> Rgba {
+    if k < all.len() { all[k] } else { ml_paint::grey(0.5) }
+}
+
+fn piece(all: &[Reach], k: usize) -> Reach {
+    if k < all.len() { all[k] } else { Reach { start: 0.0, end: 0.0, thick: 0.0 } }
+}
+
+/// The outline of a flow: along its upper edge to its end, and back along its lower edge. Where it passes a layer it runs level.
+fn band_path(path: &mut Path, g: &Layered, all: &[Reach], first: usize, link: usize, p: Plot)
+    uses alloc
+{
+    let mut count: usize = 0;
+    for k in 0..all.len() {
+        if first +% count >= g.whole.len() || nth(&g.whole, first +% count) != link {
+            break;
+        }
+        count = count +% 1;
+    }
+    let h = 0.5 * piece(&all, first).thick;
+    for j in 0..count {
+        let e = piece(&all, first +% j);
+        let l = nth(&g.layers, nth(&g.from, first +% j));
+        let x0 = column_x(p, l) + p.wide;
+        let x1 = column_x(p, l +% 1);
+        let y0 = p.area.top - e.start + h;
+        let y1 = p.area.top - e.end + h;
+        if j == 0 {
+            path.move_to(x0, y0);
+        } else {
+            path.line_to(x0, y0);
+        }
+        wave(&mut path, point(x0, y0), point(x1, y1), false);
+    }
+    for back in 0..count {
+        let j: usize = first +% (count - 1 - back);
+        let e = piece(&all, j);
+        let l = nth(&g.layers, nth(&g.from, j));
+        let x0 = column_x(p, l) + p.wide;
+        let x1 = column_x(p, l +% 1);
+        let y0 = p.area.top - e.start - h;
+        let y1 = p.area.top - e.end - h;
+        path.line_to(x1, y1);
+        wave(&mut path, point(x1, y1), point(x0, y0), false);
+    }
+    path.close();
+}
+
+fn thing_box(g: &Layered, r: &River, p: Plot, i: usize) -> Rect {
+    let x = column_x(p, nth(&g.layers, i));
+    let y = p.area.top - real(&r.middles, i);
+    let h = real(&r.halves, i);
+    Rect { left: x, bottom: y - h, right: x + p.wide, top: y + h }
+}
+
+fn draw_things(s: &mut Sheet, g: &Layered, c: &Course, r: &River, busy: &[usize], p: Plot)
+    uses alloc
+{
+    for i in 0..g.real {
+        if nth(&busy, i) > 0 {
+            let outline = boxed(thing_box(&g, &r, p, i));
+            s.scene.draw(&outline, ml_paint::fill(ink(&c.marks, i)));
+        }
+    }
+}
+
+/// Write the names, those of the largest things first.
+fn draw_names(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    g: &Layered,
+    c: &Course,
+    r: &River,
+    busy: &[usize],
+    p: Plot,
+    most: f64,
+    o: &FlowOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut page = crowd(
+        Rect { left: 0.0, bottom: 0.0, right: o.theme.width, top: o.theme.height },
+        10.0,
+    )?;
+    for k in 0..s.words.len() {
+        let q = s.words[k].quad;
+        take(&mut page, q, false)?;
+    }
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..g.real {
+        if nth(&busy, i) > 0 {
+            let b = thing_box(&g, &r, p, i);
+            take(&mut page, whole_of(b), false)?;
+        }
+        push(&mut keys, ml_real::order_key(0.0 - real(&r.halves, i)))?;
+    }
+    let order = argsort(&keys)?;
+    for at in 0..order.len() {
+        let i = nth(&order, at);
+        if i < c.names.len() && nth(&busy, i) > 0 {
+            let l = nth(&g.layers, i);
+            let outer = l == 0 || l == g.depth;
+            let wide = if outer { most } else { 0.9 * (p.step - p.wide) - 0.5 * ty.size };
+            let size = total_of(&c, &r, i);
+            // At the left of a thing nothing runs if no flow comes in.
+            let before = l == 0 || nth(&busy, i) & 2 == 0;
+            let b = thing_box(&g, &r, p, i);
+            let gap = 0.5 * ty.size;
+            let seat = Seat {
+                at: point(
+                    if before { b.left - gap } else { b.right + gap },
+                    0.5 * (b.bottom + b.top),
+                ),
+                out: quarter(if before { 2 } else { 0 }),
+                upward: false,
+            };
+            let room = name_most(&r, ty, i, wide);
+            name_beside(
+                &mut s,
+                &mut page,
+                &fonts,
+                ty,
+                &c.names[i],
+                size,
+                nth(&c.owners, i),
+                seat,
+                room,
+                &o,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn whole_of(b: Rect) -> Quad {
+    Quad {
+        corner: point(b.left, b.bottom),
+        width: b.right - b.left,
+        height: b.top - b.bottom,
+        turn: level(),
+    }
+}

@@ -1,263 +1,73 @@
-// Observe the two production gate methods through the constrained Rust
-// port types. Keep the operation check independent of the compiled tables.
-use change::replace;
-use rust_source::item;
-use rust_source::tokens;
-use rust_source::unique;
-use std::bytes::append;
-use std::bytes::find;
+// Observe the assignment and the propagation of a gate and the split of a
+// case by the branch expansion. The operation check in Lean is independent
+// of the tables that the compiled program prints.
+use pinned::choice;
+use pinned::copy;
+use pinned::input;
+use pinned::part;
+use pinned::reviewed;
 use std::bytes::equal;
+use std::bytes::find;
 use std::decimal::parse_u64;
-use std::fs::read;
-use std::sha256::hex;
+use std::source_text::unique;
 
-fn input(name: &[u8]) -> Option<Vec<u8>>
-    uses fs, alloc
-{
-    match read(&name, 16777216) {
-        Ok(data) => Some(data),
-        Err(_) => None,
-    }
-}
 fn at(s: &[u8], i: usize, prefix: &[u8]) -> bool {
     i <= s.len() && prefix.len() <= s.len() - i && equal(&s[i..i + prefix.len()], &prefix)
 }
-fn allowed(word: &[u8]) -> bool {
-    let list = b"if let Some None self known id value return true false changed push result match formulas Formula Constant Nonnegative Not And Or Iff a b decisive matches left right equal is_some assign splits push_back _ :: .. => == != && || ( ) [ ] { } . , ; = ! | ";
-    let mut i = 0usize;
-    while i < list.len()
-        decreases list.len() - i
-    {
-        let end = find(&list, b" ", i);
-        if end <= i || end >= list.len() {
-            return false;
-        }
-        if equal(&list[i..end], &word) {
-            return true;
-        }
-        i = end + 1;
-    }
-    false
-}
 
-fn validate(body: &[u8], assign: bool) -> Option<bool>
-    uses alloc
+// The observed functions read the known values of a gate and its operands
+// and write one of them, the two queues and nothing else. A case is copied
+// whole, and the parents of a gate have ascending numbers.
+fn review(source: &[u8]) -> Option<()>
+    uses alloc, io
 {
-    let s = tokens(&body)?;
-    let mut i = 0usize;
-    while i < s.len()
-        decreases s.len() - i
-    {
-        let j = find(&s, b" ", i);
-        if j <= i || j >= s.len() || !allowed(&s[i..j]) {
-            return None;
-        }
-        if assign && equal(&s[i..j], b"assign") {
-            return None;
-        }
-        if equal(&s[i..j], b"formulas") && !at(&s, j, b" [ id ] ") {
-            return None;
-        }
-        if equal(&s[i..j], b"self")
-            && !at(&s, j, b" . known ")
-            && !at(&s, j, b" . assign ")
-            && !at(&s, j, b" . splits ")
-            && !at(&s, j, b" . changed ") {
-            return None;
-        }
-        i = j + 1;
-    }
-    Some(true)
-}
-fn method(src: &[u8], signature: &[u8], assign: bool, out: &mut Vec<u8>) -> Option<bool>
-    uses alloc
-{
-    let span = item(&src, &signature)?;
-    if span[0] >= span[1] || span[1] > src.len() || signature.len() >= span[1] - span[0] {
+    let gates = part(&source, b"fn assign(", b"\nfn save(")?;
+    reviewed(&gates,
+        b"74ee5eeedc0d0c14ff90ccb1f057b5217ff0f836f2949d115b9ca8911801f77b")?;
+    let stack = part(&source, b"fn save(", b"\n// Give v and -v")?;
+    reviewed(&stack,
+        b"05554d529c8106ba431f0a9511c568cde9bcb6d666cab00c932b7bf9580496f9")?;
+    let parents = part(&source, b"fn parents(", b"\n// `pending` holds")?;
+    reviewed(&parents,
+        b"80918dd7bff818993d90aee8cf426e329af867d3b909e36ada871a524df0193c")?;
+    if !unique(&source, b"\nconst UNKNOWN: u64 = 2;\n") {
         return None;
     }
-    let i = span[0] + signature.len();
-    let checked = validate(&src[i..span[1] - 1], assign);
-    checked?;
-    let header = if assign {
-        append(&mut out, &signature)
-    } else {
-        append(&mut out, b"fn propagate(&mut self, id: Id, formulas: &Formulas) -> bool {")
-    };
-    let body = append(&mut out, &src[i..span[1]]);
-    if !header || !body {
-        return None;
-    }
-    Some(true)
+    Some(())
 }
 
-fn expect(src: &[u8], start: usize, word: &[u8]) -> Option<usize> {
-    let mut i = start;
-    while i < src.len()
-        decreases src.len() - i
-    {
-        let c = src[i];
-        if c != 32 && (c < 9 || c > 13) {
-            break;
-        }
-        i += 1;
-    }
-    if i > src.len() || word.len() > src.len() - i || !at(&src, i, &word) {
-        return None;
-    }
-    Some(i + word.len())
-}
-
-fn assignment(src: &[u8], start: usize) -> Option<usize> {
-    match expect(&src, start, b"first);") {
-        Some(i) => Some(i),
-        None => expect(&src, start, b"!first);"),
-    }
-}
-
-fn methods(src: &[u8], queue: bool) -> Option<Vec<u8>>
-    uses alloc
+fn decisions(source: &[u8], mutation: usize) -> Option<Vec<u8>>
+    uses alloc, io
 {
     let mut out: Vec<u8> = vec_new();
-    let start = append(&mut out, b"impl Case {\n");
-    let first = method(
-        &src,
-        b"fn assign(&mut self, id: Id, value: bool) -> bool {",
-        true,
-        &mut out,
-    );
-    first?;
-    let gap = append(&mut out, b"\n");
-    let second = method(
-        &src,
-        b"fn propagate(&mut self, id: Id, formulas: &[Formula]) -> bool {",
-        false,
-        &mut out,
-    );
-    second?;
-    let join = if queue { append(&mut out, b"}\n") } else { append(&mut out, b"\n}\n") };
-    if !start || !gap || !join {
+    let settle = part(&source, b"fn settle(", b"\nfn parents(")?;
+    let one = choice(&settle, b"for i in from..to+1 {\n            let gate = if i == from { id } else { s.parents[i-1] };",
+        b"for i in from..to {\n            let gate = s.parents[i];", b"visitSelf", mutation == 1, &mut out)?;
+    let two = choice(&one, b"push(&mut c.rows,positive);",
+        b"push(&mut c.rows,1-positive);", b"recordPolarity", mutation == 2, &mut out)?;
+    let three = choice(&two, b"if !propagate(&mut c,gate,&f) { return DEAD; }",
+        b"if propagate(&mut c,gate,&f) { return DEAD; }", b"propagateOnSuccess", mutation == 3, &mut out)?;
+    let four = choice(&three, b"if s.steps > MAX_STEPS {",
+        b"if s.steps >= MAX_STEPS {", b"allowLastStep", mutation == 4, &mut out)?;
+    reviewed(&four,
+        b"30c1c587f6014fccd7bfb145e6ca4b43a496c7a2134b9ab07eaf5d1ae9009b5a")?;
+    let first = b"pub fn expand(";
+    if !unique(&source, &first) {
         return None;
     }
-    let a = unique(&src, b"let mut other = case.clone();")?;
-    let b = find(&src, b"break;", a);
-    if b <= a || b >= src.len() {
-        return None;
-    }
-    let fork = expect(&src, a, b"let mut other = case.clone();")?;
-    let other = expect(&src, fork, b"other.assign(a,")?;
-    let other_end = assignment(&src, other)?;
-    let push = expect(&src, other_end, b"cases.push(other);")?;
-    let current = expect(&src, push, b"case.assign(a,")?;
-    let current_end = assignment(&src, current)?;
-    let end = expect(&src, current_end, b"break;")?;
-    if end < 6 || end - 6 != b {
-        return None;
-    }
-    let x = append(
-        &mut out,
-        b"fn fork(mut case: Case, a: Id, first: bool) -> (Case, Case) {let mut cases = Vec::new();",
-    );
-    let y = append(&mut out, &src[a..b]);
-    let z = append(&mut out, b"(case, cases.pop().unwrap())}");
-    if !x || !y || !z {
-        return None;
-    }
+    let expand = copy(&source, find(&source, &first, 0), source.len())?;
+    let five = choice(&expand, b"            save(&c,&mut stack);\n            cases += 1;\n",
+        b"            // The other case is dropped.\n", b"keepAlternative", mutation == 5, &mut out)?;
+    let six = choice(&five, b"        if !emit(&c,&f,&mut out,&mut t) { return false; }\n",
+        b"        // The rows of the case are dropped.\n", b"keepTerminal", mutation == 6, &mut out)?;
+    reviewed(&six,
+        b"471097d072b2df9227ac6df95cc781aa7f167e4366fdfeed2c2a3f2fcf2c3cf2")?;
     Some(out)
-}
-
-fn emit_methods(queue: bool, mutation: usize) -> Option<bool>
-    uses alloc, fs, io
-{
-    let src = input(b"lower.rs")?;
-    let mut code = methods(&src, queue)?;
-    if mutation == 1 {
-        code = replace(&code, b"self.assign(a, !value)", b"self.assign(a, value)")?;
-    }
-    if mutation == 2 {
-        code = replace(
-            &code,
-            b"self.assign(id, left == right)",
-            b"self.assign(id, left != right)",
-        )?;
-    }
-    if mutation == 3 {
-        code = replace(&code, b"other.assign(a, !first)", b"other.assign(a, first)")?;
-    }
-    print_bytes(&code);
-    Some(true)
-}
-
-// The queue probe restores just the append logs hidden in the finite
-// transfer probe. Both probes include the same extracted method bodies.
-fn twice(src: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let mut out: Vec<u8> = vec_new();
-    let mut p = 0usize;
-    for i in 0usize..2 {
-        let end = find(&src, &before, p);
-        if p > end || end >= src.len() || before.len() > src.len() - end {
-            return None;
-        }
-        let a = append(&mut out, &src[p..end]);
-        let b = append(&mut out, &after);
-        if !a || !b {
-            return None;
-        }
-        p = end + before.len();
-    }
-    if p > src.len() || find(&src, &before, p) < src.len() {
-        return None;
-    }
-    let ok = append(&mut out, &src[p..src.len()]);
-    if !ok {
-        return None;
-    }
-    Some(out)
-}
-fn queue_harness() -> Option<bool>
-    uses fs, alloc, io
-{
-    let mut src = input(b"worklist_ports.rs")?;
-    src = replace(&src, b"pub struct Changes;", b"pub struct Changes(Vec<Id>);")?;
-    src = replace(&src, b"pub struct Splits;", b"pub struct Splits(Vec<Id>);")?;
-    src = replace(
-        &src,
-        b"pub fn push(&mut self, _: Id) {}",
-        b"pub fn push(&mut self, id: Id) { self.0.push(id); }",
-    )?;
-    src = replace(
-        &src,
-        b"pub fn push_back(&mut self, _: Id) {}",
-        b"pub fn push_back(&mut self, id: Id) { self.0.push(id); }",
-    )?;
-    src = twice(
-        &src,
-        b"                    changed: Changes,",
-        b"                    changed: Changes(Vec::new()),",
-    )?;
-    src = twice(
-        &src,
-        b"                    splits: Splits,",
-        b"                    splits: Splits(Vec::new()),",
-    )?;
-    let a = unique(&src, b"let [x, y, z] = case.known")?;
-    let b = find(&src, b"row.push(", a);
-    let c = find(&src, b"\n", b);
-    if a >= b || b >= c || c >= src.len() {
-        return None;
-    }
-    print_bytes(&src[0..a]);
-    print_str(
-        "assert!(case.changed.0.len() <= 3);\n                    assert!(case.splits.0.len() <= 1 && case.splits.0.iter().all(|v| v.0 == 0));\n                    let packed = case.changed.0.iter().rev().fold(0, |c, id| 4*c+id.0+1);\n                    row.push(if ok { 2*packed+case.splits.0.len() } else { 0 });",
-    );
-    print_bytes(&src[c..src.len()]);
-    Some(true)
 }
 
 // Validate every value and dimension before emitting a table. One column
-// of each deliberately changed table supplies a Lean counterexample.
+// of each deliberately changed table supplies a Lean counterexample. Only a
+// changed copy may have a split that no case reached, which is 99.
 fn rows(s: &[u8], queue: bool, emit: bool, wanted: usize) -> Option<u64>
     uses io
 {
@@ -292,7 +102,7 @@ fn rows(s: &[u8], queue: bool, emit: bool, wanted: usize) -> Option<u64>
                 return None;
             }
             let n = parse_u64(&s[i..j])?;
-            if (row == 30 && n > 8) || (row < 30 && n > if queue { 127u64 } else { 27u64 }) {
+            if (row == 30 && emit && n > 8) || (row < 30 && n > if queue { 127u64 } else { 27u64 }) {
                 return None;
             }
             if row * 27 + col == wanted {
@@ -330,7 +140,10 @@ fn rows(s: &[u8], queue: bool, emit: bool, wanted: usize) -> Option<u64>
 fn transfers() -> Option<bool>
     uses io, alloc, fs
 {
-    let src = input(b"base")?;
+    let source = input(b"np_expand.mkt")?;
+    review(&source)?;
+    let shape = decisions(&source, 0)?;
+    let base = input(b"base")?;
     let neg = input(b"neg")?;
     let iff = input(b"iff")?;
     let split = input(b"fork")?;
@@ -338,9 +151,9 @@ fn transfers() -> Option<bool>
     let wrong_iff = rows(&iff, false, false, 29 * 27 + 12)?;
     let lost = rows(&split, false, false, 810)?;
     print_str(
-        "-- Generated from Case::assign and Case::propagate by worklist_table.py.\nnamespace NativeProof.Worklist\n\ndef transfers : Array (Array Nat) := #[\n",
+        "-- Generated by lowering.sh worklist_table from assign, propagate and expand in np_expand.mkt.\nnamespace NativeProof.Worklist\n\ndef transfers : Array (Array Nat) := #[\n",
     );
-    let valid = rows(&src, false, true, 0)?;
+    let valid = rows(&base, false, true, 0)?;
     print_str("def duplicatedFork : Nat := ");
     print_uint(lost);
     print_str("\ndef flippedNegation : Nat := ");
@@ -351,100 +164,42 @@ fn transfers() -> Option<bool>
     Some(true)
 }
 
-fn limit(src: &[u8], prefix: &[u8], name: &[u8]) -> Option<bool>
+fn limit(source: &[u8], prefix: &[u8], name: &[u8]) -> Option<()>
     uses alloc, io
 {
-    let p = unique(&src, &prefix)?;
-    if p >= src.len() || prefix.len() > src.len() - p {
+    if !unique(&source, &prefix) {
         return None;
     }
-    let a = p + prefix.len();
-    let b = find(&src, b";", a);
-    if b <= a || b >= src.len() {
+    let start = find(&source, &prefix, 0);
+    if start >= source.len() || prefix.len() > source.len() - start {
         return None;
     }
-    let mut digits: Vec<u8> = vec_new();
-    for i in a..b {
-        if i >= src.len() {
-            return None;
-        }
-        if src[i] == 95 {
-            continue;
-        }
-        let ok = append(&mut digits, &src[i..i + 1]);
-        if !ok {
-            return None;
-        }
-    }
+    let a = start + prefix.len();
+    let b = find(&source, b";", a);
+    let digits = copy(&source, a, b)?;
     let value = parse_u64(&digits)?;
     print_str("def ");
     print_bytes(&name);
     print_str(" : Nat := ");
     print_uint(value);
     println();
-    Some(true)
+    Some(())
 }
 
 fn scheduler(mutation: usize) -> Option<bool>
     uses fs, alloc, io
 {
-    let src = input(b"lower.rs")?;
-    let data = input(b"base")?;
-    let decisions = input(b"scheduler.tsv")?;
-    let start = unique(&src, b"    let mut cases = vec![initial];")?;
-    let end = find(&src, b"\n#[cfg(test)]", start);
-    if start >= end || end >= src.len() {
-        return None;
-    }
-    let mut shape: Vec<u8> = vec_new();
-    let ok = append(&mut shape, &src[start..end]);
-    if !ok {
-        return None;
-    }
-    let mut a = 0usize;
+    let source = input(b"np_expand.mkt")?;
+    let data = input(b"queues")?;
+    review(&source)?;
+    let choices = decisions(&source, mutation)?;
     print_str(
-        "-- Generated by scheduler.py from the actual loop and finite gate methods.\nnamespace NativeProof.SchedulerSource\n",
+        "-- Generated by lowering.sh scheduler from np_expand.mkt and its finite gate states.\nnamespace NativeProof.SchedulerSource\n",
     );
-    for index in 1usize..7 {
-        let b = find(&decisions, b"\t", a);
-        if b <= a || b >= decisions.len() {
-            return None;
-        }
-        let c = find(&decisions, b"\t", b + 1);
-        if c <= b + 1 || c >= decisions.len() {
-            return None;
-        }
-        let d = find(&decisions, b"\n", c + 1);
-        if d <= c + 1 || d >= decisions.len() {
-            return None;
-        }
-        if index == mutation {
-            shape = replace(&shape, &decisions[a..b], &decisions[b + 1..c])?;
-        }
-        let original = find(&shape, &decisions[a..b], 0) < shape.len();
-        let changed = find(&shape, &decisions[b + 1..c], 0) < shape.len();
-        if original == changed {
-            return None;
-        }
-        print_str("def ");
-        print_bytes(&decisions[c + 1..d]);
-        if original {
-            let one = unique(&shape, &decisions[a..b])?;
-            print_str(" : Bool := true\n");
-        } else {
-            shape = replace(&shape, &decisions[b + 1..c], &decisions[a..b])?;
-            print_str(" : Bool := false\n");
-        }
-        a = d + 1;
-    }
-    let digest = hex(&shape);
-    if a != decisions.len()
-        || !equal(&digest, b"068d789b8d678146d7d90305e8be12100d36796138177690d2fbaa482d6b4b0c") {
-        return None;
-    }
-    let r = limit(&src, b"const MAX_ROWS: usize = ", b"maxRows")?;
-    let s = limit(&src, b"const MAX_STEPS: usize = ", b"maxSteps")?;
-    let n = limit(&src, b"const MAX_BRANCHES: usize = ", b"maxBranches")?;
+    print_bytes(&choices);
+    limit(&source, b"\nconst MAX_ROWS: usize = ", b"maxRows")?;
+    limit(&source, b"\nconst MAX_STEPS: usize = ", b"maxSteps")?;
+    limit(&source, b"\npub const MAX_BRANCHES: usize = ", b"maxBranches")?;
     print_str("def queues : Array (Array Nat) := #[\n");
     let valid = rows(&data, true, true, 0)?;
     print_str("end NativeProof.SchedulerSource\n");
@@ -452,21 +207,10 @@ fn scheduler(mutation: usize) -> Option<bool>
 }
 
 pub fn worklist(mode: u64, mutation: usize) -> bool {
-    if mode > 4
-        || mutation > 6
-        || (mode == 0 && mutation > 3)
-        || (mode != 0 && mode != 4 && mutation != 0) {
+    if mode > 1 || mutation > 6 || (mode == 0 && mutation != 0) {
         return false;
     }
-    let done = if mode < 2 {
-        emit_methods(mode == 1, mutation)
-    } else if mode == 2 {
-        queue_harness()
-    } else if mode == 3 {
-        transfers()
-    } else {
-        scheduler(mutation)
-    };
+    let done = if mode == 0 { transfers() } else { scheduler(mutation) };
     match done {
         Some(ok) => ok,
         None => false,

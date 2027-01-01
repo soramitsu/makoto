@@ -1,0 +1,336 @@
+// What the builder knows while it reads a function: the names in scope,
+// the position in Core and the first reason to refuse the source.
+use core::Core;
+use core::NONE;
+use core::push;
+use lex::at;
+use lex::end;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use lex::skip;
+use number::number_type;
+
+// A positive literal whose type is still open.
+pub const OPEN: usize = 13;
+
+pub struct Scope {
+    // Seven words for each visible name: its offset, its local, whether the
+    // declaration has a type or is that of a range, the offset of the
+    // enclosing brace, the number of declarations without a type that its
+    // own type rests on, whether its value has been moved away, and whether
+    // it already had been when the innermost loop began.
+    pub names: Vec<u64>,
+    pub visible: usize,
+    // The offset of every token, in order, and the number of the token that
+    // closes a bracket, or NONE.
+    pub tokens: Vec<u64>,
+    pub closers: Vec<u64>,
+    // The seed's table of declarations, which its lookups take, and the
+    // answers of earlier lookups.
+    pub table: Vec<u64>,
+    pub known: Vec<u64>,
+    // The effects of each function in Core.
+    pub effects: Vec<u64>,
+    pub owner: usize,
+    // The offsets of the current function's name and of its module's name.
+    // The latter is the length of the source in the root module.
+    pub name: usize,
+    pub home: usize,
+    pub block: usize,
+    // The number of statements already in the block.
+    pub place: usize,
+    // The local that holds the last expression.
+    pub value: usize,
+    // The operand of the last literal without a suffix.
+    pub literal: usize,
+    // Nonzero when the last expression has a type that the seed chose
+    // without context: 1 for a negative literal, 2 for a shifted one.
+    pub loose: usize,
+    // The last place that was read, and what of it is meant.
+    pub path: usize,
+    pub part: usize,
+    // Whether a clause may refer to the result of the function.
+    pub answered: bool,
+    // The number of loops around the current statement, and the number of
+    // names outside the innermost one.
+    pub loops: usize,
+    pub outside: usize,
+    // The local that counts for the innermost loop, or NONE.
+    pub counter: usize,
+    pub at: usize,
+    pub why: usize,
+}
+
+pub fn open_scope(s: &[u8]) -> Scope uses alloc {
+    let mut b = Scope {
+        names: vec_new(), visible: 0, tokens: vec_new(), closers: vec_new(), table: vec_new(),
+        known: vec_new(), effects: vec_new(), owner: 0, name: 0, home: 0,
+        block: NONE, place: 0,
+        value: NONE, literal: NONE, loose: 0, path: NONE, part: 0, answered: false,
+        loops: 0, outside: 0, counter: NONE, at: NONE, why: 0,
+    };
+    let mut p: usize = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        push(&mut b.tokens, p);
+        push(&mut b.closers, NONE);
+        let step = next(&s, p);
+        if step <= p { return b; }
+        p = step;
+    }
+    match_brackets(&mut b, &s);
+    return b;
+}
+
+// Find the closing token of every bracket. Like the seed, treat a bracket
+// as open if a wrong one follows inside it or if it holds more than 128
+// levels of brackets with itself.
+fn match_brackets(b: &mut Scope, s: &[u8]) uses alloc {
+    let mut open: Vec<u64> = vec_new();
+    let mut levels: Vec<u64> = vec_new();
+    let mut top: usize = 0;
+    let count = b.tokens.len();
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let c = s[b.tokens[i] as usize];
+        if c == 40 || c == 91 || c == 123 {
+            core::put(&mut open, top, i);
+            core::put(&mut levels, top, 1);
+            top += 1;
+        } else if c == 41 || c == 93 || c == 125 {
+            if top == 0 { return; }
+            top -= 1;
+            let k = open[top] as usize;
+            let o = s[b.tokens[k] as usize];
+            // The codes of ( and ) differ by one, those of the others by two.
+            if (o == 40) != (c == 41) || (o == 91) != (c == 93) { return; }
+            let level = levels[top];
+            if level <= 128 { b.closers[k] = i as u64; }
+            if top > 0 && levels[top - 1] <= level { levels[top - 1] = level + 1; }
+        }
+        i += 1;
+    }
+}
+
+// The number of the first token at or after p.
+pub fn token_at(b: &Scope, p: usize) -> usize {
+    let mut low: usize = 0;
+    let mut high: usize = b.tokens.len();
+    while low < high
+        decreases high - low
+    {
+        let mid = low + (high - low) / 2;
+        if (b.tokens[mid] as usize) < p { low = mid + 1; } else { high = mid; }
+    }
+    return low;
+}
+
+// The offset of the token that closes the bracket at p, or the length of
+// the source.
+pub fn shut(b: &Scope, s: &[u8], p: usize) -> usize {
+    let i = token_at(&b, p);
+    if i >= b.tokens.len() || b.closers[i] == NONE as u64 { return s.len(); }
+    return b.tokens[b.closers[i] as usize] as usize;
+}
+
+// Keep the first refusal. Every failure returns zero.
+pub fn refuse(b: &mut Scope, p: usize, why: usize) -> usize {
+    if b.why == 0 {
+        b.at = p;
+        b.why = why;
+    }
+    return 0;
+}
+
+// The end of the last token before p, which starts a token or ends the
+// source. Core spans end here, while the seed's names use p itself.
+pub fn before(b: &Scope, s: &[u8], p: usize) -> usize {
+    let i = token_at(&b, p);
+    if i == 0 { return p; }
+    return end(&s, b.tokens[i - 1] as usize);
+}
+
+// A scalar type name, or zero.
+pub fn type_at(s: &[u8], p: usize) -> usize {
+    if at(&s, p, b"bool") { return core::BOOL; }
+    if at(&s, p, b"u8") { return core::U8; }
+    if at(&s, p, b"u16") { return core::U16; }
+    if at(&s, p, b"u32") { return core::U32; }
+    if at(&s, p, b"u64") { return core::U64; }
+    if at(&s, p, b"usize") { return core::USIZE; }
+    if at(&s, p, b"i8") { return core::I8; }
+    if at(&s, p, b"i16") { return core::I16; }
+    if at(&s, p, b"i32") { return core::I32; }
+    if at(&s, p, b"i64") { return core::I64; }
+    return 0;
+}
+
+// The type of a number token: that of its suffix, OPEN without one, or
+// zero if the token is malformed or outside the subset.
+pub fn literal_type(s: &[u8], p: usize) -> usize {
+    let code = number_type(&s, p);
+    if code == 9 { return OPEN; }
+    if code == 3 { return core::U8; }
+    if code == 27 { return core::U16; }
+    if code == 4 { return core::U32; }
+    if code == 5 { return core::U64; }
+    if code == 6 { return core::USIZE; }
+    if code == 60 { return core::I8; }
+    if code == 61 { return core::I16; }
+    if code == 28 { return core::I32; }
+    if code == 18 { return core::I64; }
+    return 0;
+}
+
+const NAME: usize = 7;
+
+pub fn visible(b: &Scope) -> usize { b.visible }
+pub fn name_token(b: &Scope, i: usize) -> usize { b.names[i * NAME] as usize }
+pub fn name_local(b: &Scope, i: usize) -> usize { b.names[i * NAME + 1] as usize }
+pub fn name_typed(b: &Scope, i: usize) -> bool { b.names[i * NAME + 2] == 1 }
+pub fn name_brace(b: &Scope, i: usize) -> usize { b.names[i * NAME + 3] as usize }
+pub fn name_depth(b: &Scope, i: usize) -> usize { b.names[i * NAME + 4] as usize }
+
+// Whether l is the local of a range, which the source cannot change.
+pub fn counts(b: &Scope, l: usize) -> bool {
+    let mut i = visible(&b);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if name_local(&b, i) == l { return b.names[i * NAME + 2] == 2; }
+    }
+    return false;
+}
+
+// Mark the name entered last as that of a range.
+pub fn set_counts(b: &mut Scope) {
+    let row = (b.visible - 1) * NAME + 2;
+    b.names[row] = 2;
+}
+
+// Whether an option still holds the value of a name. C has a pointer to it.
+pub fn name_lent(b: &Scope, i: usize) -> bool { b.names[i * NAME + 2] == 3 }
+
+// Mark the name entered last as such a value.
+pub fn set_lent(b: &mut Scope) {
+    let row = (b.visible - 1) * NAME + 2;
+    b.names[row] = 3;
+}
+
+pub fn name_held(b: &Scope, i: usize) -> bool { b.names[i * NAME + 6] == 1 }
+pub fn set_held(b: &mut Scope, i: usize, held: bool) {
+    let row = i * NAME + 6;
+    b.names[row] = if held { 1 } else { 0 };
+}
+
+pub fn name_gone(b: &Scope, i: usize) -> bool { b.names[i * NAME + 5] == 1 }
+// Whether the innermost name at p has given up its value.
+pub fn away(b: &Scope, s: &[u8], p: usize) -> bool {
+    let i = find_name(&b, &s, p);
+    return i != NONE && name_gone(&b, i);
+}
+pub fn set_gone(b: &mut Scope, i: usize, gone: bool) {
+    let row = i * NAME + 5;
+    b.names[row] = if gone { 1 } else { 0 };
+}
+
+pub fn enter_name(b: &mut Scope, token: usize, local: usize, typed: bool, brace: usize, depth: usize) uses alloc {
+    let row = b.visible * NAME;
+    core::put(&mut b.names, row, token);
+    core::put(&mut b.names, row + 1, local);
+    if typed { core::put(&mut b.names, row + 2, 1); } else { core::put(&mut b.names, row + 2, 0); }
+    core::put(&mut b.names, row + 3, brace);
+    core::put(&mut b.names, row + 4, depth);
+    core::put(&mut b.names, row + 5, 0);
+    core::put(&mut b.names, row + 6, 0);
+    b.visible += 1;
+}
+
+// Leave the scopes opened since the table had count names.
+pub fn forget(b: &mut Scope, count: usize) { b.visible = count; }
+
+// The innermost visible binding of the identifier at p, or NONE.
+pub fn find_name(b: &Scope, s: &[u8], p: usize) -> usize {
+    let mut i = visible(&b);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if same_token(&s, name_token(&b, i), p) { return i; }
+    }
+    return NONE;
+}
+
+// The local named at p, or NONE.
+pub fn find_local(b: &Scope, s: &[u8], p: usize) -> usize {
+    if !ident(&s, p) { return NONE; }
+    let i = find_name(&b, &s, p);
+    if i == NONE { return NONE; }
+    return name_local(&b, i);
+}
+
+// Reasons to refuse a source.
+pub const SYNTAX: usize = 1;
+pub const UNKNOWN: usize = 2;
+pub const MISMATCH: usize = 3;
+pub const OPERATOR: usize = 4;
+pub const RANGE: usize = 5;
+pub const SUFFIX: usize = 6;
+pub const ANNOTATE: usize = 7;
+pub const CLAUSE: usize = 8;
+pub const EFFECT: usize = 9;
+pub const NO_RESULT: usize = 10;
+pub const DEAD: usize = 11;
+pub const SHADOW: usize = 12;
+pub const FIXED: usize = 13;
+pub const TAIL: usize = 14;
+pub const DEPTH: usize = 15;
+pub const TWICE: usize = 16;
+pub const ENTRY: usize = 17;
+pub const TOKEN: usize = 18;
+pub const COUNT: usize = 19;
+pub const RESERVED: usize = 20;
+pub const ITEM: usize = 21;
+pub const TYPE: usize = 22;
+pub const LOAN: usize = 23;
+pub const OWNED: usize = 24;
+pub const MODULE: usize = 25;
+pub const CONSTANT: usize = 26;
+pub const PATTERN: usize = 27;
+pub const LOOP: usize = 28;
+
+pub fn explain(why: usize) uses io {
+    if why == UNKNOWN { eprint_bytes(b"undefined name"); }
+    else if why == MISMATCH { eprint_bytes(b"type mismatch"); }
+    else if why == OPERATOR { eprint_bytes(b"operation not supported at this type"); }
+    else if why == RANGE { eprint_bytes(b"literal out of range"); }
+    else if why == SUFFIX { eprint_bytes(b"literal needs a type suffix here"); }
+    else if why == ANNOTATE { eprint_bytes(b"let needs a type annotation"); }
+    else if why == CLAUSE { eprint_bytes(b"clause not supported"); }
+    else if why == EFFECT { eprint_bytes(b"call needs an effect that uses does not list"); }
+    else if why == NO_RESULT { eprint_bytes(b"a path ends without a result"); }
+    else if why == DEAD { eprint_bytes(b"unreachable statement"); }
+    else if why == SHADOW { eprint_bytes(b"shadowing not supported here"); }
+    else if why == FIXED { eprint_bytes(b"assignment to an immutable name"); }
+    else if why == TAIL { eprint_bytes(b"value without a semicolon in a statement"); }
+    else if why == DEPTH { eprint_bytes(b"nesting too deep"); }
+    else if why == TWICE { eprint_bytes(b"name declared twice or reserved"); }
+    else if why == ENTRY { eprint_bytes(b"main is missing or has an unsupported signature"); }
+    else if why == TOKEN { eprint_bytes(b"invalid token, comment or string"); }
+    else if why == COUNT { eprint_bytes(b"wrong number of arguments"); }
+    else if why == RESERVED { eprint_bytes(b"name is reserved"); }
+    else if why == ITEM { eprint_bytes(b"declaration not supported"); }
+    else if why == TYPE { eprint_bytes(b"type not supported here"); }
+    else if why == LOAN { eprint_bytes(b"reference not supported here"); }
+    else if why == OWNED { eprint_bytes(b"owned value not supported here"); }
+    else if why == MODULE { eprint_bytes(b"invalid module, import or companion"); }
+    else if why == CONSTANT { eprint_bytes(b"invalid constant"); }
+    else if why == PATTERN { eprint_bytes(b"pattern not supported here"); }
+    else if why == LOOP { eprint_bytes(b"not in a loop"); }
+    else { eprint_bytes(b"unsupported syntax"); }
+}

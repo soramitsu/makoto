@@ -1,0 +1,245 @@
+// Count before materializing any rows. A failed statistic or arithmetic
+// check must stay distinct from a successful zero-length prediction.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn literal(out: &mut Vec<u8>, value: u64) -> bool uses alloc {
+    append_decimal(&mut out,value) && append(&mut out,b"usize")
+}
+
+// The rule validator bounds the scale, forbids i64::MIN, and permits
+// scale zero only for nonnegative constants. In particular a negative
+// offset cannot rescue a product that already overflowed.
+fn scale(out: &mut Vec<u8>, rule: &[u64]) -> bool uses alloc {
+    if rule[0] == count::CONSTANT {
+        return append(&mut out,b"Some(") && literal(&mut out,rule[2]) && append(&mut out,b")\n}\n");
+    }
+    if rule[1] == 1 {
+        if !append(&mut out,b"let scaled = units;\n") { return false; }
+    } else if !append(&mut out,b"if units > usize::MAX / ") || !literal(&mut out,rule[1])
+        || !append(&mut out,b" { return None; }\nlet scaled = units * ")
+        || !literal(&mut out,rule[1]) || !append(&mut out,b";\n") { return false; }
+    let bias = rule[2] as% i64;
+    if bias == 0 { return append(&mut out,b"Some(scaled)\n}\n"); }
+    if bias < 0 {
+        return append(&mut out,b"let offset = ") && literal(&mut out,(-bias) as u64)
+            && append(&mut out,b";\nlet n = if scaled >= offset { scaled - offset } else { 0usize };\nSome(n)\n}\n");
+    }
+    append(&mut out,b"let offset = ") && literal(&mut out,rule[2])
+        && append(&mut out,b";\nif scaled > usize::MAX - offset { return None; }\nSome(scaled + offset)\n}\n")
+}
+
+fn start(out: &mut Vec<u8>, label: &[u8]) -> bool uses alloc {
+    append(&mut out,b"fn ") && append(&mut out,&label) && append(&mut out,b"_count(")
+}
+
+fn begin_sum(out: &mut Vec<u8>) -> bool uses alloc {
+    append(&mut out,b"let mut units = 0usize;\nlet mut i = 0usize;\nwhile i < rows\ninvariant i <= rows\ndecreases rows - i {\n")
+}
+
+fn end_sum(out: &mut Vec<u8>) -> bool uses alloc {
+    append(&mut out,b"if unit > usize::MAX - units { return None; }\nunits += unit;\ni += 1;\n}\n")
+}
+
+// The slice supplied to a tree decoder covers exactly one postorder
+// span. The encoder has already checked links and graph endpoints. Check
+// framing independently before traversing the selected raw column.
+pub fn packed(label: &[u8], rule: &[u64], fields: usize, links: usize)
+              -> Option<Vec<u8>> uses alloc {
+    if !loops::item(&label) || fields == 0 || links > 2 || fields > 16
+        || (links == 0 && fields > 8) || !count::valid(&rule,fields,links == 0) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if !start(&mut out,&label)
+        || !append(&mut out,b"input: &[u64], steps: Option<usize>) -> Option<usize> {\n") { return None; }
+    if links == 0 {
+        if !append(&mut out,b"if input.len() < 4 || input[0] == 0 || input[0] > 4096 || input[1] > 4096 { return None; }\nlet rows = input[0] as usize;\nlet edges = input[1] as usize;\nif input.len() != 4 + rows + 2*edges { return None; }\n") { return None; }
+    } else if !append(&mut out,b"let stride = ") || !literal(&mut out,(fields+links) as u64)
+        || !append(&mut out,b";\nif input.len() == 0 || input.len()%stride != 0 { return None; }\nlet rows = input.len()/stride;\n") {
+        return None;
+    }
+    if rule[0] == count::NODES {
+        if !append(&mut out,b"let units = rows;\n") { return None; }
+    } else if rule[0] == count::EDGES {
+        if !append(&mut out,b"let units = edges;\n") { return None; }
+    } else if rule[0] == count::HORIZON {
+        if !append(&mut out,b"let units = steps?;\n") { return None; }
+    } else if rule[0] >= count::FEATURE {
+        let index = rule[0]-count::FEATURE;
+        if !begin_sum(&mut out) { return None; }
+        if links == 0 {
+            if !append(&mut out,b"let unit = ((input[4+i] >> ") || !append_decimal(&mut out,8*index)
+                || !append(&mut out,b"u32) & 255u64) as usize;\n") { return None; }
+        } else if !append(&mut out,b"let x = input[i*stride + ") || !literal(&mut out,index)
+            || !append(&mut out,b"] as% i64;\nif x < 0 { return None; }\nlet unit = x as usize;\n") { return None; }
+        if !end_sum(&mut out) { return None; }
+    }
+    if !scale(&mut out,&rule) { return None; }
+    Some(out)
+}
+
+// Graph functions use one slice per node feature. The count needs
+// only src.len() from the edges. Endpoints belong to the graph encoder.
+pub fn columns(out: &mut Vec<u8>, fields: usize, steps: bool, declaration: bool)
+               -> bool uses alloc {
+    if fields == 0 || fields > 8 { return false; }
+    for i in 0usize..fields {
+        if (!declaration && !append(&mut out,b"&")) || !append(&mut out,b"v")
+            || !append_decimal(&mut out,i as u64) { return false; }
+        if declaration {
+            if !append(&mut out,b": &[u8], ") { return false; }
+        } else if !append(&mut out,b", ") { return false; }
+    }
+    if declaration {
+        return append(&mut out,b"src: &[u32]") && (!steps || append(&mut out,b", steps: usize"));
+    }
+    append(&mut out,b"&src") && (!steps || append(&mut out,b", steps"))
+}
+
+pub fn graph(label: &[u8], rule: &[u64], fields: usize) -> Option<Vec<u8>> uses alloc {
+    if !loops::item(&label) || fields == 0 || fields > 8 || !count::valid(&rule,fields,true) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if !start(&mut out,&label) || !columns(&mut out,fields,rule[0] == count::HORIZON,true)
+        || !append(&mut out,b") -> Option<usize> {\nlet rows = v0.len();\nif rows == 0 || rows > 4096 || src.len() > 4096") { return None; }
+    for i in 1usize..fields {
+        if !append(&mut out,b" || v") || !append_decimal(&mut out,i as u64)
+            || !append(&mut out,b".len() != rows") { return None; }
+    }
+    if !append(&mut out,b" { return None; }\n") { return None; }
+    if rule[0] == count::NODES {
+        if !append(&mut out,b"let units = rows;\n") { return None; }
+    } else if rule[0] == count::EDGES {
+        if !append(&mut out,b"let units = src.len();\n") { return None; }
+    } else if rule[0] == count::HORIZON {
+        if !append(&mut out,b"let units = steps;\n") { return None; }
+    } else if rule[0] >= count::FEATURE {
+        if !begin_sum(&mut out) || !append(&mut out,b"let unit = v")
+            || !append_decimal(&mut out,rule[0]-count::FEATURE)
+            || !append(&mut out,b"[i] as usize;\n") || !end_sum(&mut out) { return None; }
+    }
+    if !scale(&mut out,&rule) { return None; }
+    Some(out)
+}
+
+fn root(out: &mut Vec<u8>, ty: &[u8], steps: bool, declaration: bool) -> bool uses alloc {
+    if declaration {
+        return append(&mut out,b"node: &") && append(&mut out,&ty)
+            && (!steps || append(&mut out,b", steps: usize"));
+    }
+    append(&mut out,b"&node") && (!steps || append(&mut out,b", steps"))
+}
+
+pub fn tree(label: &[u8], rule: &[u64], ty: &[u8], names: &[Vec<u8>], kinds: &[u8])
+            -> Option<Vec<u8>> uses alloc {
+    if !loops::item(&label) || !source::name(&ty) || !subtrees::layout(&names,&kinds,&rule) {
+        return None;
+    }
+    let horizon = rule[0] == count::HORIZON;
+    let recursive = rule[0] == count::NODES || rule[0] >= count::FEATURE;
+    let mut out: Vec<u8> = vec_new();
+    if recursive {
+        let body = subtrees::helper(&label,&ty,&names,&kinds,&rule)?;
+        if !append(&mut out,&body) { return None; }
+    }
+    if !start(&mut out,&label) || !root(&mut out,&ty,horizon,true)
+        || !append(&mut out,b") -> Option<usize> {\n") { return None; }
+    if recursive && (!append(&mut out,b"let units = ") || !append(&mut out,&label)
+        || !append(&mut out,b"_size(&node, u64::MAX);\nif units == usize::MAX { return None; }\n")) {
+        return None;
+    }
+    if horizon && !append(&mut out,b"let units = steps;\n") { return None; }
+    if !scale(&mut out,&rule) { return None; }
+    Some(out)
+}
+
+// Nonempty ty selects a recursive record. Otherwise a positive field
+// count selects graph columns. Packed inputs include their own framing.
+pub fn inputs(out: &mut Vec<u8>, fields: usize, ty: &[u8], steps: bool, declaration: bool)
+          -> bool uses alloc {
+    if ty.len() > 0 { return source::name(&ty) && root(&mut out,&ty,steps,declaration); }
+    if fields > 0 { return columns(&mut out,fields,steps,declaration); }
+    if declaration { return append(&mut out,b"input: &[u64], steps: Option<usize>"); }
+    append(&mut out,b"&input, steps")
+}
+
+// Never let a missing horizon or arithmetic failure turn into a
+// successful prediction of an empty sequence.
+pub fn call(out: &mut Vec<u8>, label: &[u8], fields: usize, ty: &[u8], steps: bool,
+            fallible: bool) -> bool uses alloc {
+    loops::item(&label) && append(&mut out,b"let count = match ") && append(&mut out,&label)
+        && append(&mut out,b"_count(") && inputs(&mut out,fields,&ty,steps,false)
+        && append(&mut out,b") { Some(n) => n, None =>") && blocks::failure(&mut out,fallible)
+        && append(&mut out,b"};\n")
+}
+
+fn bind(out: &mut Vec<u8>, label: &[u8], model: &[u64], fields: usize, ty: &[u8],
+        steps: bool, array: bool, fallible: bool) -> Option<()> uses alloc {
+    if !loops::valid(&label,&model) { return None; }
+    if !append(&mut out,b"fn ") || !append(&mut out,&label) || !append(&mut out,b"(")
+        || !loops::context(&mut out,model[0] as usize) || !append(&mut out,b", ")
+        || !inputs(&mut out,fields,&ty,steps,true)
+        || !materialize::signature(&mut out,model[1] as usize,array,fallible)
+        || !call(&mut out,&label,fields,&ty,steps,fallible) || !affine::initial(&mut out,&model)
+        || !materialize::known(&mut out,&model,array,fallible,true,false) { return None; }
+    Some(())
+}
+
+pub fn packed_stream(label: &[u8], model: &[u64], rule: &[u64], fields: usize, links: usize,
+                     array: bool, fallible: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = packed(&label,&rule,fields,links)?;
+    bind(&mut out,&label,&model,0,b"",false,array,fallible)?;
+    Some(out)
+}
+
+pub fn graph_stream(label: &[u8], model: &[u64], rule: &[u64], fields: usize,
+                    array: bool, fallible: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = graph(&label,&rule,fields)?;
+    bind(&mut out,&label,&model,fields,b"",rule[0] == count::HORIZON,array,fallible)?;
+    Some(out)
+}
+
+pub fn tree_stream(label: &[u8], model: &[u64], rule: &[u64], ty: &[u8],
+                   names: &[Vec<u8>], kinds: &[u8], array: bool, fallible: bool)
+                   -> Option<Vec<u8>> uses alloc {
+    let mut out = tree(&label,&rule,&ty,&names,&kinds)?;
+    bind(&mut out,&label,&model,0,&ty,rule[0] == count::HORIZON,array,fallible)?;
+    Some(out)
+}
+
+pub struct Layout {
+    pub start: usize,
+    pub fields: usize,
+    pub links: usize,
+    pub edges: usize,
+}
+
+// Check the complete output of stream::fit_graph or stream::fit_tree,
+// including the encoder even when the readout ignores its context.
+pub fn layout(model: &[u64]) -> Option<Layout> uses alloc {
+    if model.len() < sequence::COUNT+decoder::WORDS { return None; }
+    let start = model.len()-decoder::WORDS;
+    let mut fields = 0usize;
+    let mut links = 0usize;
+    let mut edges = 0usize;
+    if start == sequence::COUNT+sequence::GRAPH {
+        if !encoder::graph_valid(&model[sequence::COUNT..start])
+            || model[sequence::COUNT+359] != model[start] { return None; }
+        fields = model[sequence::COUNT+357] as usize;
+        edges = model[sequence::COUNT+358] as usize;
+    } else {
+        if start != sequence::COUNT+sequence::TREE || !encoder::tree_valid(&model[sequence::COUNT..start])
+            || model[sequence::COUNT+142] != model[start] { return None; }
+        fields = model[sequence::COUNT+140] as usize;
+        links = model[sequence::COUNT+141] as usize;
+    }
+    if !decoder::valid_readouts(&model[start..model.len()],model[start] as usize)
+        || !count::valid(&model[0..sequence::COUNT],fields,links == 0) { return None; }
+    Some(Layout { start: start, fields: fields, links: links, edges: edges })
+}
+
+// The emitted function starts at the readout boundary, after encoding.
+pub fn fitted(label: &[u8], model: &[u64], array: bool, fallible: bool)
+              -> Option<Vec<u8>> uses alloc {
+    let shape = layout(&model)?;
+    packed_stream(&label,&model[shape.start..model.len()],&model[0..sequence::COUNT],
+                  shape.fields,shape.links,array,fallible)
+}

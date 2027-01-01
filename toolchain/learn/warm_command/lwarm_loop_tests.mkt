@@ -1,0 +1,218 @@
+// The searches of the unit tests of the original recognizer, with the texts
+// that they compare. The recorded sources of whole runs are in cases/.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::has;
+use cert_text::put;
+use std::byte_index::compare;
+
+fn search() -> Vec<u8> uses alloc {
+    let mut s = copy(b"pub fn y(input: u8, target: u8) -> u8 {\n    // return while = break? \xcf\x80\n");
+    put(&mut s,b"    let mut c: u8 = initial(input);\n    while ((target as i16) < (score(input, c) as i16))\n");
+    put(&mut s,b"        invariant c <= input\n        decreases input - c\n    {\n        c = c + 1;\n    }\n    return c;\n}");
+    s
+}
+
+fn at(s: &[u8], part: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i+part.len() <= s.len() {
+        if std::bytes::equal(&s[i..i+part.len()],&part) { return i; }
+        i += 1;
+    }
+    s.len()
+}
+
+fn swap(s: &[u8], part: &[u8], new: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    let mut i = at(&s,&part,0);
+    assert i < s.len();
+    while i < s.len() {
+        put(&mut out,&s[from..i]);
+        put(&mut out,&new);
+        from = i+part.len();
+        i = at(&s,&part,from);
+    }
+    put(&mut out,&s[from..s.len()]);
+    out
+}
+
+fn occurrences(s: &[u8], part: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = at(&s,&part,0);
+    while i < s.len() { n += 1; i = at(&s,&part,i+part.len()); }
+    n
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn parses(source: &[u8]) -> bool uses alloc {
+    let mut parser = syn_parse::parser();
+    let _file = syn_parse::parse(&mut parser,&source,0,syn_ast::ROLE_IMPL);
+    diag::error_count(&parser.diags) == 0
+}
+
+fn accepted(source: &[u8]) -> lwarm_loop::Loop uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let l = lwarm_loop::parse(&source,b"y",&mut problem);
+    assert problem.len() == 0;
+    assert is(&l.target,b"target");
+    l
+}
+
+fn refused(source: &[u8]) uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let _l = lwarm_loop::parse(&source,b"y",&mut problem);
+    assert problem.len() > 0;
+}
+
+fn refused_with(old_text: &[u8], new_text: &[u8]) uses alloc {
+    let s = search();
+    let changed = swap(&s,&old_text,&new_text);
+    refused(&changed);
+}
+
+fn complete(l: &lwarm_loop::Loop, body: &[u8]) -> Vec<u8> uses alloc {
+    let head = lwarm_loop::signature(&l,b"y_fast");
+    fill(b"{} {}",&head,&body,b"")
+}
+
+#[test]
+fn edits_only_the_selected_seed_and_reparses_all_strategies() uses alloc {
+    let s = search();
+    let l = accepted(&s);
+    let head = lwarm_loop::signature(&l,b"seed");
+    assert is(&head,b"fn seed(input: u8, target: u8) -> u8");
+    let all = lwarm_loop::strategies(&l);
+    assert all.len() == 4;
+    let guard = copy(b"((target as i16) < (score(input, c) as i16))");
+    assert is(&l.guard,&guard);
+    let tail = at(&s,b"while ((",0);
+    let open = at(&s,b"{",0);
+    for i in 0usize..all.len() {
+        let body = lwarm_loop::body(&l,b"seed",all[i]);
+        assert has(&body,b"seed(input, target)");
+        assert is(&body[body.len()-(s.len()-tail)..body.len()],&s[tail..s.len()]);
+        let whole = complete(&l,&body);
+        assert parses(&whole);
+        if all[i] == lwarm_loop::DIRECT {
+            let same = swap(&s[open..s.len()],b"initial(input)",b"seed(input, target)");
+            assert is(&body,&same);
+        } else if all[i] == lwarm_loop::BOUNDED {
+            assert has(&body,b"if c > input { c = input; }");
+        } else if all[i] == lwarm_loop::GUARDED {
+            assert occurrences(&body,b"return c;") == 1;
+            assert occurrences(&body,&guard) == 2;
+            let back = fill(b"if c > input { c = input; }\n    if {} { c = initial(input); }",&guard,b"",b"");
+            assert has(&body,&back);
+        } else {
+            let first = fill(b"initial(input);\n    if !({}) { return c; }\n    c = seed(input, target);\n    if c > input",&guard,b"",b"");
+            assert has(&body,&first);
+        }
+    }
+}
+
+#[test]
+fn recognizes_arithmetic_guards_and_implicit_returns() uses alloc {
+    let s = search();
+    let returned = swap(&s,b"return c;",b"(c)");
+    let source = swap(&returned,b"((target as i16) < (score(input, c) as i16))",b"(input as i16) - (c as i16) > (target as i16)");
+    let l = accepted(&source);
+    assert is(&l.candidate,b"c");
+}
+
+fn projected(ty: &[u8]) uses alloc {
+    let mut source = copy(b"pub fn y(input: {}, target: {}) -> {} {\n    let mut c = input;\n");
+    put(&mut source,b"    while c > target invariant c <= input decreases c - target {\n        c = c - 1;\n    }\n    c\n}");
+    let typed = swap(&source,b"{}",&ty);
+    let l = accepted(&typed);
+    let body = lwarm_loop::body(&l,b"seed",lwarm_loop::BOUNDED);
+    assert has(&body,b"let mut c = seed(input, target);\n    if c > input { c = input; }\n    while c > target");
+    let one = fill(b"input: {}",&ty,b"",b"");
+    let mixed = swap(&typed,&one,b"input: u32");
+    let other = accepted(&mixed);
+    let ways = lwarm_loop::strategies(&other);
+    assert ways.len() == 3;
+}
+
+#[test]
+fn projects_only_onto_the_same_ordered_integer_type() uses alloc {
+    projected(b"u64");
+    projected(b"u128");
+    projected(b"BigInt");
+    projected(b"BigUint");
+}
+
+fn wide() -> Vec<u8> uses alloc {
+    let mut s = copy(b"use std::uint;\n            pub fn y(input: uint::U256, target: uint::U256) -> uint::U256 {\n");
+    put(&mut s,b"                let mut c = input;\n                while uint::lt(target, objective(input, c))\n");
+    put(&mut s,b"                    invariant uint::value(c) <= uint::value(input)\n                    decreases c.hi + c.lo\n");
+    put(&mut s,b"                {\n                    c = target;\n                }\n                c\n            }");
+    s
+}
+
+fn keeps_words(source: &[u8]) uses alloc {
+    let l = accepted(&source);
+    let ways = lwarm_loop::strategies(&l);
+    // No projection, so no way to bound a prediction.
+    assert ways.len() == 3;
+    let mut head = copy(b"while ");
+    put(&mut head,&l.guard);
+    for i in 0usize..ways.len() {
+        let body = lwarm_loop::body(&l,b"seed",ways[i]);
+        assert has(&body,&head) && has(&body,b"seed(input, target)");
+        assert !has(&body,b"if c > input");
+        let whole = complete(&l,&body);
+        assert parses(&whole);
+    }
+}
+
+#[test]
+fn preserves_uint_comparisons_and_word_reads() uses alloc {
+    let s = wide();
+    keeps_words(&s);
+    // The original test also turns `std::uint` into `std::std::uint` in the
+    // import, which its own parser reads as another module.
+    let qualified = swap(&s,b"uint::",b"std::uint::");
+    keeps_words(&qualified);
+    let bare = swap(&s,b"uint::",b"");
+    let imported = swap(&bare,b"use std::uint;",b"use std::uint::{U256, lt, value};");
+    keeps_words(&imported);
+    let direct = swap(&s,b"target, objective(input, c)",b"c, target");
+    keeps_words(&direct);
+    let narrow = swap(&s,b"target: uint::U256",b"target: u128");
+    let word = swap(&narrow,b"uint::lt(target, objective(input, c))",b"c.lo > target");
+    keeps_words(&word);
+}
+
+fn refused_wide(part: &[u8], new: &[u8]) uses alloc {
+    let s = wide();
+    let changed = swap(&s,&part,&new);
+    refused(&changed);
+}
+
+#[test]
+fn refuses_other_comparisons_of_wide_integers() uses alloc {
+    refused_wide(b"uint::lt",b"custom::lt");
+    refused_wide(b"uint::lt",b"lt");
+    refused_wide(b"uint::lt",b"uint::other");
+    refused_wide(b"target, objective",b"&mut target, objective");
+    refused_wide(b"objective(input, c)",b"objective(input, &mut c)");
+    refused_wide(b"target, objective",b"uint::MAX, objective");
+}
+
+#[test]
+fn refuses_ambiguous_guards_bindings_and_early_exits() uses alloc {
+    refused_with(b"return c;",b"return input;");
+    refused_with(b"target: u8",b"target: &u8");
+    refused_with(b"target: u8",b"target: &mut u8");
+    refused_with(b"let mut c",b"let target = 3u8; let mut c");
+    refused_with(b"score(input, c)",b"score(input, input)");
+    refused_with(b"score(input, c)",b"score(input, &mut c)");
+    refused_with(b"score(input, c)",b"{ let c = 0u8; c }");
+    refused_with(b"target as i16",b"25i16");
+    refused_with(b"target as i16",b"target as% i16");
+    refused_with(b"c = c + 1;",b"if c == 1 { return c; } c = c + 1;");
+    refused_with(b"c = c + 1;",b"if c == 1 { break; } c = c + 1;");
+    refused_with(b"initial(input)",b"{ return input; }");
+}

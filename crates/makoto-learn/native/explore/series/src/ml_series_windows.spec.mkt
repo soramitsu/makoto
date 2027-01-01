@@ -1,0 +1,67 @@
+use ml_error::Error;
+use ml_series::Measure;
+
+/// Statistics of windows that move along a series, and of windows that grow.
+///
+/// Every result is the statistic of the values in its own window. It carries nothing along from
+/// the windows before, so there is no drift: `ml_series_parts` says how. Sums, means, variances,
+/// extremes and counts take a time that does not depend on the width of the window. Medians and
+/// quantiles take O(log n) for each step.
+///
+/// A gap in a window is left out. A window with fewer values than `least`, or too few for the
+/// statistic, gives a NaN. The same rule serves for the ends of the series, where a part of the
+/// window lies outside. The sum of no values, which `least` 0 allows, is 0. A count is never a
+/// NaN.
+
+/// Which steps a window of `w` steps covers for the step `i`.
+#[derive(Copy)]
+pub enum Side {
+    /// `i - w + 1` to `i`: nothing later than the step itself.
+    Back,
+    /// As many steps before `i` as after it. An even `w` takes one more before.
+    Middle,
+    /// `i` to `i + w - 1`.
+    Ahead,
+}
+
+#[derive(Copy)]
+pub struct Window {
+    pub width: usize,
+    pub side: Side,
+    /// The smallest number of values for a result.
+    pub least: usize,
+}
+
+/// The window of `width` steps that ends at each step and must be full: no gap in it, and no
+/// result for the first `width - 1` steps. Change the fields for other windows.
+pub fn window(width: usize) -> Window
+    ensures result.width == width
+    ensures result.least == width;
+
+example window(3) == Window { width: 3, side: Side::Back, least: 3 };
+example window(3) != Window { width: 3, side: Side::Back, least: 1 };
+
+/// One result for each step. `Error::Domain` for a window without steps and for a probability
+/// outside 0 to 1.
+pub fn rolling(xs: &[f64], w: Window, m: Measure) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    };
+
+/// The measure of all values up to each step. A gap repeats the result before it.
+pub fn expanding(xs: &[f64], least: usize, m: Measure) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    };
+
+/// The sum of all values up to each step, 0 before the first one that is present.
+pub fn cumulative(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    };

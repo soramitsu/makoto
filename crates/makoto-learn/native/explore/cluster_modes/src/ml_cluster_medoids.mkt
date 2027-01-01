@@ -1,0 +1,345 @@
+use ml_neighbors_pairs::{pair_count, pairwise};
+use ml_real::INFINITY;
+use ml_vec::{fill, filled, push};
+
+/// 2^-40, the part of the total that counts as nothing.
+const NOTHING: f64 = 9.094947017729282e-13;
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { usize::MAX }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { INFINITY }
+}
+
+fn set(xs: &mut [usize], i: usize, x: usize) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// Add `x` to element `i`.
+fn add(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = xs[i] + x;
+    }
+}
+
+/// The distances of row `i` to all rows.
+fn row_of(condensed: &[f64], rows: usize, i: usize, out: &mut [f64]) {
+    // Pair `(j, i)` is at `at`. The next row has `rows - j - 2` pairs between them.
+    let mut at = i -% 1;
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if j < i {
+            out[j] = number(&condensed, at);
+            at = at +% (rows -% j -% 2);
+        } else if j == i {
+            out[j] = 0.0;
+            // Pair `(i, i + 1)` follows the pairs of the lower rows.
+            at = at +% 1;
+        } else {
+            out[j] = number(&condensed, at);
+            at = at +% 1;
+        }
+    }
+}
+
+/// What the medoids are to each row.
+struct State {
+    rows: usize,
+    /// The rows that are medoids, and whether each row is one.
+    medoids: Vec<usize>,
+    taken: Vec<bool>,
+    /// For each row the place of its nearest medoid in `medoids`, the distance to it, and that to
+    /// the second nearest one.
+    near: Vec<usize>,
+    first: Vec<f64>,
+    second: Vec<f64>,
+    /// Room for the distances of a row, a number for each medoid and a number for each row.
+    distances: Vec<f64>,
+    changes: Vec<f64>,
+    values: Vec<f64>,
+}
+
+fn is_taken(s: &State, i: usize) -> bool {
+    i < s.taken.len() && s.taken[i]
+}
+
+/// How much the total falls when row `i` with these distances becomes one more medoid.
+fn gain(first: &[f64], distances: &[f64]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for j in 0..first.len() {
+        if j < distances.len() && distances[j] < first[j] {
+            sum = sum + (first[j] - distances[j]);
+        }
+    }
+    sum
+}
+
+fn least_of(xs: &[f64]) -> f64 {
+    let mut least = INFINITY;
+    for i in 0..xs.len() {
+        least = if xs[i] < least { xs[i] } else { least };
+    }
+    least
+}
+
+/// The first place with at most `limit`.
+fn first_below(xs: &[f64], limit: f64) -> usize {
+    for i in 0..xs.len() {
+        if xs[i] <= limit {
+            return i;
+        }
+    }
+    usize::MAX
+}
+
+/// The next medoid of the build.
+fn next_medoid(condensed: &[f64], s: &mut State) -> usize {
+    let none = s.medoids.len() == 0;
+    fill(&mut s.values, INFINITY);
+    for i in 0..s.rows {
+        if !is_taken(&s, i) {
+            row_of(&condensed, s.rows, i, &mut s.distances);
+            // Before the first medoid the least sum is wanted.
+            let value = if none {
+                ml_sum::sum(&s.distances)
+            } else {
+                0.0 - gain(&s.first, &s.distances)
+            };
+            put(&mut s.values, i, value);
+        }
+    }
+    let least = least_of(&s.values);
+    let total = if none { least } else { ml_sum::sum(&s.first) };
+    first_below(&s.values, least + NOTHING * total)
+}
+
+/// Look at medoid `c`, whose distances are in `distances`, for every row.
+fn offer(s: &mut State, c: usize) {
+    for j in 0..s.rows {
+        let d = number(&s.distances, j);
+        if d < number(&s.first, j) {
+            let before = number(&s.first, j);
+            put(&mut s.second, j, before);
+            put(&mut s.first, j, d);
+            set(&mut s.near, j, c);
+        } else if d < number(&s.second, j) {
+            put(&mut s.second, j, d);
+        }
+    }
+}
+
+/// Find the nearest medoids anew.
+fn look(condensed: &[f64], s: &mut State) {
+    fill(&mut s.first, INFINITY);
+    fill(&mut s.second, INFINITY);
+    fill(&mut s.near, usize::MAX);
+    for c in 0..s.medoids.len() {
+        let i = get(&s.medoids, c);
+        row_of(&condensed, s.rows, i, &mut s.distances);
+        offer(&mut s, c);
+    }
+}
+
+fn mark(taken: &mut [bool], i: usize, yes: bool) {
+    if i < taken.len() {
+        taken[i] = yes;
+    }
+}
+
+/// An exchange: medoid number `out` for the row `into`.
+#[derive(Copy)]
+struct Exchange {
+    into: usize,
+    out: usize,
+}
+
+/// Write how the total changes when row `into`, whose distances are in `s.distances`, takes the
+/// place of each medoid. `losses` is what the total rises by when a medoid only goes.
+fn weigh(s: &mut State, losses: &[f64]) {
+    for c in 0..s.changes.len() {
+        put(&mut s.changes, c, number(&losses, c));
+    }
+    let mut shared: f64 = 0.0;
+    for j in 0..s.rows {
+        let d = number(&s.distances, j);
+        let first = number(&s.first, j);
+        let second = number(&s.second, j);
+        if d < first {
+            shared = shared + (d - first);
+            add(&mut s.changes, get(&s.near, j), first - second);
+        } else if d < second {
+            add(&mut s.changes, get(&s.near, j), d - second);
+        }
+    }
+    for c in 0..s.changes.len() {
+        add(&mut s.changes, c, shared);
+    }
+}
+
+/// The best exchange when the total is `total`. All rows are medoids when there is none.
+fn best_exchange(condensed: &[f64], s: &mut State, total: f64) -> Result<Exchange, Error>
+    uses alloc
+{
+    let mut losses = filled(s.medoids.len(), 0.0)?;
+    for j in 0..s.rows {
+        add(&mut losses, get(&s.near, j), number(&s.second, j) - number(&s.first, j));
+    }
+    fill(&mut s.values, INFINITY);
+    for i in 0..s.rows {
+        if !is_taken(&s, i) {
+            row_of(&condensed, s.rows, i, &mut s.distances);
+            weigh(&mut s, &losses);
+            let least = least_of(&s.changes);
+            put(&mut s.values, i, least);
+        }
+    }
+    let limit = least_of(&s.values) + NOTHING * total;
+    let into = first_below(&s.values, limit);
+    let mut out: usize = usize::MAX;
+    if into < s.rows && !is_taken(&s, into) {
+        row_of(&condensed, s.rows, into, &mut s.distances);
+        weigh(&mut s, &losses);
+        for c in 0..s.changes.len() {
+            let lower = out == usize::MAX || get(&s.medoids, c) < get(&s.medoids, out);
+            if number(&s.changes, c) <= limit && lower {
+                out = c;
+            }
+        }
+    }
+    Ok(Exchange { into: into, out: out })
+}
+
+/// Put row `into` in place of medoid number `c`.
+fn exchange(s: &mut State, c: usize, into: usize) {
+    let before = get(&s.medoids, c);
+    mark(&mut s.taken, before, false);
+    mark(&mut s.taken, into, true);
+    set(&mut s.medoids, c, into);
+}
+
+fn begin(rows: usize, count: usize) -> Result<State, Error>
+    uses alloc
+{
+    let taken = filled(rows, false)?;
+    let near = filled(rows, usize::MAX)?;
+    let first = filled(rows, INFINITY)?;
+    let second = filled(rows, INFINITY)?;
+    let distances = filled(rows, 0.0)?;
+    let changes = filled(count, 0.0)?;
+    let values = filled(rows, 0.0)?;
+    Ok(
+        State {
+            rows: rows,
+            medoids: vec_new(),
+            taken: taken,
+            near: near,
+            first: first,
+            second: second,
+            distances: distances,
+            changes: changes,
+            values: values,
+        },
+    )
+}
+
+/// Whether all numbers are distances.
+fn are_distances(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if !(xs[i] >= 0.0 && xs[i] <= 1e150) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The medoids in rising order, and the labels.
+fn finish(condensed: &[f64], s: &mut State, swaps: usize, converged: bool) -> Result<Medoids, Error>
+    uses alloc
+{
+    let rising = ml_sort::argsort(&s.medoids)?;
+    let mut medoids: Vec<usize> = vec_new();
+    for c in 0..rising.len() {
+        push(&mut medoids, get(&s.medoids, get(&rising, c)))?;
+    }
+    let mut c: usize = 0;
+    let kept = ml_vec::copied(&medoids)?;
+    s.medoids = kept;
+    look(&condensed, &mut s);
+    for _s in 0..medoids.len() {
+        set(&mut s.near, get(&medoids, c), c);
+        c = c +% 1;
+    }
+    let labels = ml_vec::copied(&s.near)?;
+    let total = ml_sum::sum(&s.first);
+    let count = medoids.len();
+    Ok(
+        Medoids {
+            clusters: Clusters { labels: labels, count: count },
+            medoids: medoids,
+            total: total,
+            swaps: swaps,
+            converged: converged,
+        },
+    )
+}
+
+pub fn medoids_condensed(condensed: &[f64], rows: usize, count: usize, most: usize) -> Result<
+    Medoids,
+    Error,
+> {
+    if pair_count(rows) != Some(condensed.len()) {
+        return Err(Error::Shape);
+    }
+    if count == 0 || count > rows || !are_distances(&condensed) {
+        return Err(Error::Domain);
+    }
+    let mut s = begin(rows, count)?;
+    for c in 0..count {
+        let i = next_medoid(&condensed, &mut s);
+        push(&mut s.medoids, i)?;
+        mark(&mut s.taken, i, true);
+        row_of(&condensed, rows, i, &mut s.distances);
+        offer(&mut s, c);
+    }
+    let mut swaps: usize = 0;
+    let mut converged = count == 1;
+    let mut total = ml_sum::sum(&s.first);
+    for _t in 0..(if count == 1 { 0 } else { most }) {
+        let e = best_exchange(&condensed, &mut s, total)?;
+        if e.out == usize::MAX {
+            converged = true;
+            break;
+        }
+        let before = get(&s.medoids, e.out);
+        exchange(&mut s, e.out, e.into);
+        look(&condensed, &mut s);
+        let now = ml_sum::sum(&s.first);
+        if !(now < total - NOTHING * total) {
+            exchange(&mut s, e.out, before);
+            converged = true;
+            break;
+        }
+        total = now;
+        swaps = swaps +% 1;
+    }
+    finish(&condensed, &mut s, swaps, converged)
+}
+
+pub fn medoids(points: &Matrix, metric: &Metric, count: usize, most: usize) -> Result<
+    Medoids,
+    Error,
+> {
+    let condensed = pairwise(&points, &metric)?;
+    medoids_condensed(&condensed, points.rows, count, most)
+}

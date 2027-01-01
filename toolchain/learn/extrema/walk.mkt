@@ -1,0 +1,129 @@
+// Refine around the best readings at a stride that shrinks in stages. Ranks
+// stand in for measurements. Better readings go first, then earlier ones,
+// and each tries its left neighbor before its right.
+const ORDER: u64 = 4294967295;
+
+pub struct Walk {
+    len: usize,
+    pub step: usize,
+    edge: usize,
+    live: usize,
+    waiting: usize,
+    seen: Vec<usize>,
+    heap: Vec<u64>,
+    parked: Vec<u64>,
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+pub fn new(len: usize, cap: usize) -> Walk uses alloc {
+    assert (cap as u64) < ORDER && (len as u64) < ORDER;
+    let seen = draws::table(cap);
+    let heap = zeros(cap);
+    let parked = zeros(cap);
+    Walk { len: len, step: 1, edge: 0, live: 0, waiting: 0, seen: seen, heap: heap, parked: parked }
+}
+
+// Begin a stage with `left` calls to go. Every remaining stage of the
+// ordinary schedule gets an equal share of them. Readings that ran out of
+// neighbors at the last stride return to the queue.
+pub fn stage(w: &mut Walk, step: usize, left: usize) {
+    assert step > 0;
+    let mut stages = 1usize;
+    let mut rest = step;
+    while rest > 1 {
+        rest = rest / 4;
+        stages += 1;
+    }
+    w.step = step;
+    w.edge = left - left / stages;
+    for j in 0usize..w.waiting {
+        let key = w.parked[j];
+        let at = w.live;
+        heap::raise(&mut w.heap, at, key);
+        w.live = at + 1;
+    }
+    w.waiting = 0;
+}
+
+pub fn over(w: &Walk, left: usize) -> bool { w.step > 1 && (left <= w.edge || w.live == 0) }
+
+// The next stride of the ordinary schedule.
+pub fn quarter(step: usize) -> usize { if step < 8 { 1 } else { step / 4 } }
+
+fn unread(seen: &[usize], time: usize) -> bool {
+    let slot = draws::locate(&seen, time);
+    seen[slot] == 0
+}
+
+// Note reading i of the trace. No time may repeat.
+pub fn record(w: &mut Walk, i: usize, time: usize, score: u64) {
+    let slot = draws::locate(&w.seen, time);
+    assert w.seen[slot] == 0;
+    w.seen[slot] = time + 1;
+    let at = w.live;
+    heap::raise(&mut w.heap, at, (score << 32) | (ORDER - i as u64));
+    w.live = at + 1;
+}
+
+// An unread neighbor of the best eligible reading, or the length of the
+// recording once the stage is over.
+pub fn next(w: &mut Walk, trace: &[usize], left: usize) -> usize {
+    let step = w.step;
+    while !over(&w, left) {
+        assert w.live > 0;
+        let key = w.heap[0];
+        let near = trace[(ORDER - (key & ORDER)) as usize];
+        if near >= step && unread(&w.seen, near - step) { return near - step; }
+        if step < w.len - near && unread(&w.seen, near + step) { return near + step; }
+        let last = w.live - 1;
+        w.live = last;
+        heap::drop_root(&mut w.heap, last);
+        if step > 1 {
+            let at = w.waiting;
+            w.parked[at] = key;
+            w.waiting = at + 1;
+        }
+    }
+    w.len
+}
+
+pub fn score(minimum: bool, len: usize, rank: u64) -> u64 {
+    if minimum { len as u64 + 1 - rank } else { rank }
+}
+
+// The trace starts with `pilot` distinct times. Read them, spend the rest of
+// the trace on refinement from the given stride and return the best time.
+pub fn refine(minimum: bool, row: &[u64], pilot: usize, first: usize, trace: &mut [usize]) -> usize uses alloc {
+    let len = row.len();
+    let cap = trace.len();
+    assert pilot > 0 && pilot <= cap && cap <= len;
+    let refined = pilot < cap;
+    let mut w = new(len, if refined { cap } else { 0 });
+    let mut best = 0usize;
+    let mut top = 0u64;
+    for i in 0usize..cap {
+        let mut time = if i < pilot { trace[i] } else { len };
+        if i == pilot { stage(&mut w, first, cap - pilot); }
+        while time == len {
+            time = next(&mut w, &trace, cap - i);
+            if time == len {
+                let step = quarter(w.step);
+                stage(&mut w, step, cap - i);
+            }
+        }
+        trace[i] = time;
+        let s = score(minimum, len, row[time]);
+        if s > top {
+            top = s;
+            best = time;
+        }
+        if refined { record(&mut w, i, time, s); }
+    }
+    best
+}

@@ -1,0 +1,747 @@
+// The ordered obligations of a program: declarations, bodies and examples.
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::EXAMPLEARG_AFTER;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::EXAMPLE_POSITIVE;
+use core_ids::EXAMPLE_SPAN;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CONTRACT_CASES;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::FUNC_TRAIT_CONTRACT;
+use core_ids::HOSTOP_WIPE;
+use core_ids::INTRINSIC_HOST;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_DECREASES;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_PARAMS;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LEMMA_SPAN;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_NAME;
+use core_ids::REFINEDEF_PRED;
+use core_ids::REFINEDEF_SPAN;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::TRAITCONTRACT_ENSURES;
+use core_ids::TRAITCONTRACT_REQUIRES;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_UNIT;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_class::CLASSES;
+use ob_class::EXAMPLE_CLASS;
+use ob_class::IMPL_CONTRACT;
+use ob_class::LEMMA_CLASS;
+use ob_class::REFINEMENT;
+use ob_class::class_name;
+use ob_render::FUEL;
+use ob_render::carrier_of;
+use ob_render::datum;
+use ob_render::proposition;
+use ob_render::wf;
+use ob_state::DECL;
+use ob_state::DRAFT;
+use ob_state::END;
+use ob_state::Exec;
+use ob_state::State;
+use ob_state::THIS_FN;
+use ob_state::THIS_LEMMA;
+use ob_state::THIS_OTHER;
+use ob_state::again;
+use ob_state::alloc_at;
+use ob_state::env_of;
+use ob_state::fact;
+use ob_state::fork;
+use ob_state::local_ty;
+use ob_state::new_exec;
+use ob_state::new_state;
+use ob_state::open_binder;
+use ob_state::raise;
+use ob_state::say0;
+use ob_state::say1;
+use ob_state::say2;
+use ob_state::shaped;
+use ob_state::wf_fact;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::conj;
+use ob_term::conj_keep;
+use ob_term::copy;
+use ob_term::is_true;
+use ob_term::name;
+use ob_term::not;
+use ob_term::push;
+use ob_term::t2;
+use ob_term::var;
+use ob_wd::self_calls;
+use ob_wd::wd_top;
+use ob_world::World;
+use ob_world::copy_table;
+use ob_world::fail;
+use ob_world::name_text;
+use ob_world::program_text;
+use ob_world::shape;
+use ob_world::table;
+
+pub const REFINEMENT_ITEM: u64 = 0;
+pub const SPEC_ITEM: u64 = 1;
+pub const LEMMA_ITEM: u64 = 2;
+pub const AXIOM_ITEM: u64 = 3;
+pub const FUNCTION_ITEM: u64 = 4;
+pub const EXAMPLE_ITEM: u64 = 5;
+
+// An obligation: identity, class, item kind, row in the ledger plus one,
+// span, description, hint plus one, binders, facts, claim, site plus one.
+pub const OB: usize = 11;
+pub const OB_ID: usize = 0;
+pub const OB_CLASS: usize = 1;
+pub const OB_ITEM: usize = 2;
+pub const OB_ROW: usize = 3;
+pub const OB_SPAN: usize = 4;
+pub const OB_WHAT: usize = 5;
+pub const OB_HINT: usize = 6;
+pub const OB_BINDERS: usize = 7;
+pub const OB_FACTS: usize = 8;
+pub const OB_CLAIM: usize = 9;
+pub const OB_SITE: usize = 10;
+
+pub struct Obligations { pub list: Vec<u64> }
+
+fn plain_ident(w: &mut World, id: u64, what: &[u8], span: u64) -> Option<()> uses alloc {
+    let n = ob_world::ident(&mut w,id,&what,span)?;
+    Some(())
+}
+
+// The spelled name of an item, as an identity of the name table.
+fn spelled(w: &mut World, q: u64) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    core_types::put_name(&w.p,q,&mut text);
+    name(&text,&mut w.t)
+}
+
+fn item_name(w: &mut World, q: u64, span: u64) -> Option<u64> uses alloc {
+    let module = get(&w.p,q,QNAME_MODULE);
+    let own = get(&w.p,q,QNAME_NAME);
+    plain_ident(&mut w,module,b"module",span)?;
+    plain_ident(&mut w,own,b"item",span)?;
+    Some(spelled(&mut w,q))
+}
+
+fn callable_name(w: &mut World, q: u64, span: u64) -> Option<u64> uses alloc {
+    let own = get(&w.p,q,QNAME_NAME);
+    let text = program_text(&w,own);
+    if w.rules != 2 || ob_names::is_ident(&text) { return item_name(&mut w,q,span); }
+    let module = get(&w.p,q,QNAME_MODULE);
+    plain_ident(&mut w,module,b"module",span)?;
+    if !ob_names::is_canonical_item(&text) {
+        let mut m: Vec<u8> = vec_new();
+        cat(&mut m,b"function `");
+        cat(&mut m,&text);
+        cat(&mut m,b"` has neither an identifier nor a canonical instance name");
+        fail(&mut w,b"U0001",span,&m);
+        return None;
+    }
+    Some(spelled(&mut w,q))
+}
+
+pub fn example_name(w: &mut World, q: u64, span: u64) -> Option<u64> uses alloc {
+    let module = get(&w.p,q,QNAME_MODULE);
+    plain_ident(&mut w,module,b"module",span)?;
+    let text = program_text(&w,get(&w.p,q,QNAME_NAME));
+    let mut good = text.len() > 8 && std::bytes::equal(&text[0..8],b"@example") && text[8] != 48;
+    for i in 8usize..text.len() { if text[i] < 48 || text[i] > 57 { good = false; } }
+    if !good {
+        let mut m: Vec<u8> = vec_new();
+        cat(&mut m,b"example name `");
+        cat(&mut m,&text);
+        cat(&mut m,b"` is not `@example<k>`");
+        shape(&mut w,span,&m);
+        return None;
+    }
+    Some(spelled(&mut w,q))
+}
+
+// The state at the entry of an item. `params` holds local and mode pairs.
+fn entry_state(w: &mut World, x: &mut Exec, params: &[u64], span: u64) -> Option<State> uses alloc {
+    let mut st = new_state(&mut w,x.size);
+    let why = say0(&mut w,b"entry value");
+    let mut i = 0usize;
+    while i < params.len() {
+        let v = alloc_at(&mut w,&mut x,&mut st,params[i],0,why,span)?;
+        i += 2;
+    }
+    i = 0;
+    while i < params.len() {
+        let l = params[i];
+        let ty = local_ty(&mut w,&x,l,span)?;
+        let v = w.heap[st.cur+(l as usize)];
+        let origin = say1(&mut w,&x,b"well-formedness of parameter `%l`",l);
+        wf_fact(&mut w,&mut st,ty,v,origin,span)?;
+        i += 2;
+    }
+    x.entry = copy_table(&mut w,st.cur,x.size);
+    Some(st)
+}
+
+fn requires_text(w: &mut World, x: &Exec, j: usize) -> u64 uses alloc { say1(&mut w,&x,b"requires clause %d",(j+1) as u64) }
+
+fn assume_requires(w: &mut World, x: &Exec, st: &mut State, list: u64, checked: bool) -> Option<()> uses alloc {
+    for j in 0usize..len(&w.p,list) {
+        let prop = get(&w.p,item(&w.p,list,j),CLAUSE_PROP);
+        let mut env = env_of(&w,&x,&st);
+        if checked { wd_top(&mut w,&x,&mut st,&mut env,prop,DECL)?; }
+        let t = proposition(&mut w,&mut env,prop)?;
+        let origin = requires_text(&mut w,&x,j);
+        fact(&mut w,&mut st,t,origin);
+    }
+    Some(())
+}
+
+fn refinement_type(w: &mut World, r: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,r,REFINEDEF_SPAN);
+    let inner = get(&w.p,r,REFINEDEF_BASE);
+    let pred = get(&w.p,r,REFINEDEF_PRED);
+    let label = get(&w.p,r,REFINEDEF_NAME);
+    let mut x = new_exec(&mut w,0,THIS_OTHER,0);
+    let mut st = new_state(&mut w,0);
+    let c = carrier_of(&mut w,inner,span)?;
+    let spelling = say0(&mut w,b"self0");
+    let source = say1(&mut w,&x,b"an arbitrary value of the base of `%q`",label);
+    let b = open_binder(&mut w,&mut st,spelling,c,source);
+    let v = var(b,&mut w.t);
+    let origin = say0(&mut w,b"well-formedness of the base value");
+    wf_fact(&mut w,&mut st,inner,v,origin,span)?;
+    let mut env = ob_render::new_env();
+    env.self_val = v;
+    wd_top(&mut w,&x,&mut st,&mut env,pred,DECL)
+}
+
+// The declaration of a contract. `implementation` is the function whose
+// own contract must refine it, or 0.
+fn contract(w: &mut World, locals: u64, params: &[u64], ret: u64, needs: u64, gives: u64, measure: u64, implementation: u64, span: u64) -> Option<()> uses alloc {
+    let mut x = new_exec(&mut w,locals,THIS_OTHER,0);
+    let mut st = entry_state(&mut w,&mut x,&params,span)?;
+    assume_requires(&mut w,&x,&mut st,needs,true)?;
+    if implementation != 0 {
+        let own = get(&w.p,implementation,FUNC_REQUIRES);
+        let label = get(&w.p,implementation,FUNC_NAME);
+        for j in 0usize..len(&w.p,own) {
+            let c = item(&w.p,own,j);
+            let prop = get(&w.p,c,CLAUSE_PROP);
+            let at = get(&w.p,c,CLAUSE_SPAN);
+            let mut env = env_of(&w,&x,&st);
+            let claim = proposition(&mut w,&mut env,prop)?;
+            let what = say1(&mut w,&x,b"the trait precondition implies this requirement of `%q`",label);
+            raise(&mut w,&x,&st,DECL,IMPL_CONTRACT,at,what,claim);
+        }
+    }
+    let start = again(&st);
+    let mut out = fork(&mut w,&x,start);
+    let mut answer = 0u64;
+    if ret != 0 && tag(&w.p,ret) != TY_UNIT {
+        let c = carrier_of(&mut w,ret,span)?;
+        let spelling = say0(&mut w,b"r0");
+        let source = say0(&mut w,b"an arbitrary result");
+        let b = open_binder(&mut w,&mut out,spelling,c,source);
+        answer = var(b,&mut w.t);
+        let origin = say0(&mut w,b"well-formedness of the result");
+        wf_fact(&mut w,&mut out,ret,answer,origin,span)?;
+    }
+    let mut finals: Vec<u64> = vec_new();
+    let why = say0(&mut w,b"an arbitrary final referent");
+    let mut i = 0usize;
+    while i < params.len() {
+        let l = params[i];
+        if params[i+1] == PARAMMODE_REFMUT {
+            let v = alloc_at(&mut w,&mut x,&mut out,l,1,why,span)?;
+            let ty = local_ty(&mut w,&x,l,span)?;
+            let origin = say1(&mut w,&x,b"well-formedness of the final referent of `%l`",l);
+            wf_fact(&mut w,&mut out,ty,v,origin,span)?;
+            push(&mut finals,l);
+            push(&mut finals,v);
+        }
+        i += 2;
+    }
+    i = 0;
+    while i < finals.len() {
+        let l = finals[i];
+        let ty = local_ty(&mut w,&x,l,span)?;
+        if tag(&w.p,ty) == TY_SLICE {
+            let before = w.heap[x.entry+(l as usize)];
+            let kept = t2(b"(= (Makoto.Seq.len $0) (Makoto.Seq.len $1))",finals[i+1],before,&mut w.t);
+            let origin = say1(&mut w,&x,b"the final referent of `%l` keeps its entry length",l);
+            fact(&mut w,&mut out,kept,origin);
+        }
+        i += 2;
+    }
+    if implementation != 0 {
+        let own = get(&w.p,implementation,FUNC_ENSURES);
+        let label = get(&w.p,implementation,FUNC_NAME);
+        let mut inner = again(&out);
+        let mut env = env_of(&w,&x,&inner);
+        env.answer = answer;
+        for j in 0usize..len(&w.p,own) {
+            let prop = get(&w.p,item(&w.p,own,j),CLAUSE_PROP);
+            let t = proposition(&mut w,&mut env,prop)?;
+            let origin = say1(&mut w,&x,b"implementation ensures clause %d",(j+1) as u64);
+            fact(&mut w,&mut inner,t,origin);
+        }
+        for j in 0usize..len(&w.p,gives) {
+            let c = item(&w.p,gives,j);
+            let prop = get(&w.p,c,CLAUSE_PROP);
+            let at = get(&w.p,c,CLAUSE_SPAN);
+            let claim = proposition(&mut w,&mut env,prop)?;
+            let what = say1(&mut w,&x,b"the postcondition of `%q` implies this trait guarantee",label);
+            raise(&mut w,&x,&inner,DECL,IMPL_CONTRACT,at,what,claim);
+        }
+    }
+    for j in 0usize..len(&w.p,gives) {
+        let prop = get(&w.p,item(&w.p,gives,j),CLAUSE_PROP);
+        let mut env = env_of(&w,&x,&out);
+        env.answer = answer;
+        wd_top(&mut w,&x,&mut out,&mut env,prop,DECL)?;
+        let t = proposition(&mut w,&mut env,prop)?;
+        let origin = say1(&mut w,&x,b"ensures clause %d",(j+1) as u64);
+        fact(&mut w,&mut out,t,origin);
+    }
+    for j in 0usize..len(&w.p,measure) {
+        let m = item(&w.p,measure,j);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,m,DECL)?;
+    }
+    Some(())
+}
+
+// Parameters that are plain locals, as pairs of the value mode.
+fn value_params(p: &Image, list: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,list) { push(&mut out,item(&p,list,i)); push(&mut out,PARAMMODE_VALUE); }
+    out
+}
+
+fn spec_function(w: &mut World, id: u64, f: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let locals = get(&w.p,f,SPECFN_LOCALS);
+    let body = get(&w.p,f,SPECFN_BODY);
+    let ret = get(&w.p,f,SPECFN_RET);
+    let label = get(&w.p,f,SPECFN_NAME);
+    let needs = get(&w.p,f,SPECFN_REQUIRES);
+    let measure = get(&w.p,f,SPECFN_DECREASES);
+    let mut x = new_exec(&mut w,locals,THIS_OTHER,0);
+    let params = value_params(&w.p,get(&w.p,f,SPECFN_PARAMS));
+    let mut st = entry_state(&mut w,&mut x,&params,span)?;
+    assume_requires(&mut w,&x,&mut st,needs,true)?;
+    for j in 0usize..len(&w.p,measure) {
+        let m = item(&w.p,measure,j);
+        let mut env = env_of(&w,&x,&st);
+        wd_top(&mut w,&x,&mut st,&mut env,m,DECL)?;
+    }
+    let mut env = env_of(&w,&x,&st);
+    wd_top(&mut w,&x,&mut st,&mut env,body,DECL)?;
+    if get(&w.p,f,SPECFN_RECURSIVE) == 1 {
+        let mut tenv = env_of(&w,&x,&st);
+        self_calls(&mut w,&x,&mut st,&mut tenv,body,id,FUEL)?;
+    }
+    let v = datum(&mut w,&mut env,body)?;
+    let claim = wf(&mut w,ret,v,0,span,FUEL)?;
+    if !is_true(&w.t,claim) {
+        let what = say2(&mut w,&x,b"the result of `%q` is well-formed at `%t`",label,ret);
+        raise(&mut w,&x,&st,DECL,REFINEMENT,span,what,claim);
+    }
+    Some(())
+}
+
+fn lemma_item(w: &mut World, id: u64, l: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,l,LEMMA_SPAN);
+    let locals = get(&w.p,l,LEMMA_LOCALS);
+    let needs = get(&w.p,l,LEMMA_REQUIRES);
+    let gives = get(&w.p,l,LEMMA_ENSURES);
+    let measure = get(&w.p,l,LEMMA_DECREASES);
+    let label = get(&w.p,l,LEMMA_NAME);
+    let params = value_params(&w.p,get(&w.p,l,LEMMA_PARAMS));
+    contract(&mut w,locals,&params,0,needs,gives,measure,0,span)?;
+    let body = get(&w.p,l,LEMMA_BODY);
+    if body == 0 { return Some(()); }
+    let mut x = new_exec(&mut w,locals,THIS_LEMMA,id);
+    let mut st = entry_state(&mut w,&mut x,&params,span)?;
+    assume_requires(&mut w,&x,&mut st,needs,false)?;
+    ob_exec::steps(&mut w,&mut x,&mut st,body-1,FUEL)?;
+    let mut env = env_of(&w,&x,&st);
+    for j in 0usize..len(&w.p,gives) {
+        let c = item(&w.p,gives,j);
+        let prop = get(&w.p,c,CLAUSE_PROP);
+        let at = get(&w.p,c,CLAUSE_SPAN);
+        let claim = proposition(&mut w,&mut env,prop)?;
+        let what = say2(&mut w,&x,b"ensures clause %d of lemma `%q`",(j+1) as u64,label);
+        raise(&mut w,&x,&st,END,LEMMA_CLASS,at,what,claim);
+    }
+    Some(())
+}
+
+fn function_item(w: &mut World, id: u64, f: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,f,FUNC_SPAN);
+    let locals = get(&w.p,f,FUNC_LOCALS);
+    let ret = get(&w.p,f,FUNC_RET);
+    let needs = get(&w.p,f,FUNC_REQUIRES);
+    let gives = get(&w.p,f,FUNC_ENSURES);
+    let measure = get(&w.p,f,FUNC_DECREASES);
+    let list = get(&w.p,f,FUNC_PARAMS);
+    let mut params: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,list) {
+        let a = item(&w.p,list,i);
+        push(&mut params,get(&w.p,a,PARAM_LOCAL));
+        push(&mut params,get(&w.p,a,PARAM_MODE));
+    }
+    contract(&mut w,locals,&params,ret,needs,gives,measure,0,span)?;
+    let outer = get(&w.p,f,FUNC_TRAIT_CONTRACT);
+    if outer != 0 {
+        let outer_needs = get(&w.p,outer-1,TRAITCONTRACT_REQUIRES);
+        let outer_gives = get(&w.p,outer-1,TRAITCONTRACT_ENSURES);
+        contract(&mut w,locals,&params,ret,outer_needs,outer_gives,0,f,span)?;
+    }
+    let body = get(&w.p,f,FUNC_BODY);
+    if body == 0 { shape(&mut w,span,b"a function without a body"); return None; }
+    let mut x = new_exec(&mut w,locals,THIS_FN,id);
+    // A test has the states of its run on the contracts instead.
+    if w.contracts && get(&w.p,f,FUNC_TEST) == 0 { ob_exec::enable_models(&mut x); }
+    let mut st = entry_state(&mut w,&mut x,&params,span)?;
+    assume_requires(&mut w,&x,&mut st,needs,false)?;
+    let live = ob_exec::block(&mut w,&mut x,&mut st,body-1,FUEL)?;
+    if live {
+        let xs = [get(&w.p,f,FUNC_NAME)];
+        shaped(&mut w,&x,span,b"a path through `%q` ends without `return`",&xs);
+        return None;
+    }
+    Some(())
+}
+
+fn example_item(w: &mut World, e: u64) -> Option<()> uses alloc {
+    let span = get(&w.p,e,EXAMPLE_SPAN);
+    let args = get(&w.p,e,EXAMPLE_ARGS);
+    let outcome = get(&w.p,e,EXAMPLE_OUTCOME);
+    let callee = get(&w.p,e,EXAMPLE_CALLEE);
+    let f = ob_world::func(&mut w,callee,span)?;
+    let label = get(&w.p,f,FUNC_NAME);
+    let locals = get(&w.p,f,FUNC_LOCALS);
+    let params = get(&w.p,f,FUNC_PARAMS);
+    let ret = get(&w.p,f,FUNC_RET);
+    let mut x = new_exec(&mut w,locals,THIS_OTHER,0);
+    let mut st = new_state(&mut w,x.size);
+    let mut env = ob_render::new_env();
+    if len(&w.p,args) != len(&w.p,params) { shape(&mut w,span,b"example with the wrong number of arguments"); return None; }
+    for i in 0usize..len(&w.p,args) {
+        let a = item(&w.p,args,i);
+        let before = get(&w.p,a,EXAMPLEARG_BEFORE);
+        let after = get(&w.p,a,EXAMPLEARG_AFTER);
+        wd_top(&mut w,&x,&mut st,&mut env,before,DECL)?;
+        if after != 0 { wd_top(&mut w,&x,&mut st,&mut env,after-1,DECL)?; }
+    }
+    if outcome != 0 { wd_top(&mut w,&x,&mut st,&mut env,outcome-1,DECL)?; }
+    let first = table(&mut w,x.size);
+    let last = table(&mut w,x.size);
+    let mut parts: Vec<u64> = vec_new();
+    let mut referents: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,args) {
+        let a = item(&w.p,args,i);
+        let prm = item(&w.p,params,i);
+        let l = get(&w.p,prm,PARAM_LOCAL);
+        let ty = local_ty(&mut w,&x,l,span)?;
+        let before = get(&w.p,a,EXAMPLEARG_BEFORE);
+        let after = get(&w.p,a,EXAMPLEARG_AFTER);
+        let b = datum(&mut w,&mut env,before)?;
+        let good = wf(&mut w,ty,b,0,span,FUEL)?;
+        push(&mut parts,good);
+        w.heap[first+(l as usize)] = b;
+        w.heap[last+(l as usize)] = b;
+        if get(&w.p,prm,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        if after == 0 { shape(&mut w,span,b"`&mut` argument without an outcome"); return None; }
+        let o = datum(&mut w,&mut env,after-1)?;
+        let fits = wf(&mut w,ty,o,0,span,FUEL)?;
+        push(&mut referents,fits);
+        let bk = core_types::base_tag(&w.p,ty);
+        if bk == TY_ARRAY || bk == TY_SLICE { push(&mut referents,t2(b"(= (Makoto.Seq.len $0) (Makoto.Seq.len $1))",o,b,&mut w.t)); }
+        w.heap[last+(l as usize)] = o;
+    }
+    let mut answer = 0u64;
+    if outcome != 0 {
+        answer = datum(&mut w,&mut env,outcome-1)?;
+        let good = wf(&mut w,ret,answer,0,span,FUEL)?;
+        push(&mut parts,good);
+    }
+    for i in 0usize..referents.len() { push(&mut parts,referents[i]); }
+    let formed = conj(&parts,&mut w.t);
+    let formed_text = say1(&mut w,&x,b"example of `%q`: the arguments and outcome are well-formed",label);
+    raise(&mut w,&x,&st,DECL,EXAMPLE_CLASS,span,formed_text,formed);
+    let needs = get(&w.p,f,FUNC_REQUIRES);
+    let mut cenv = ob_render::scope(first,first,x.size);
+    for j in 0usize..len(&w.p,needs) {
+        let prop = get(&w.p,item(&w.p,needs,j),CLAUSE_PROP);
+        let claim = proposition(&mut w,&mut cenv,prop)?;
+        let what = say2(&mut w,&x,b"example of `%q`: requires clause %d holds",label,(j+1) as u64);
+        raise(&mut w,&x,&st,DECL,EXAMPLE_CLASS,span,what,claim);
+    }
+    let mut oenv = ob_render::scope(last,first,x.size);
+    oenv.answer = answer;
+    let gives = get(&w.p,f,FUNC_ENSURES);
+    let mut ens: Vec<u64> = vec_new();
+    for j in 0usize..len(&w.p,gives) {
+        let prop = get(&w.p,item(&w.p,gives,j),CLAUSE_PROP);
+        let t = proposition(&mut w,&mut oenv,prop)?;
+        push(&mut ens,t);
+    }
+    let mut claim = conj_keep(&ens,&mut w.t);
+    let mut what = 0u64;
+    if get(&w.p,e,EXAMPLE_POSITIVE) == 1 { what = say1(&mut w,&x,b"example of `%q`: the contract admits this outcome",label); }
+    else { what = say1(&mut w,&x,b"example of `%q`: the contract forbids this outcome",label); claim = not(claim,&mut w.t); }
+    raise(&mut w,&x,&st,DECL,EXAMPLE_CLASS,span,what,claim);
+    Some(())
+}
+
+// Number the drafts of an item and append them to the list.
+fn close_item(w: &mut World, o: &mut Obligations, marks: &mut Vec<u64>, named: u64, kind: u64, row: u64) -> Option<()> uses alloc {
+    let n = w.drafts.len()/DRAFT;
+    // A stable order by key: raise order within a key.
+    let mut order: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut order,n);
+    assert room;
+    for i in 0usize..n {
+        vec_push(&mut order,i);
+        let key = w.drafts[DRAFT*i];
+        let mut j = i;
+        while j > 0 && w.drafts[DRAFT*order[j-1]] > key { order[j] = order[j-1]; j -= 1; }
+        order[j] = i;
+    }
+    let mut decl: Vec<u64> = vec_new();
+    let mut site: Vec<u64> = vec_new();
+    for k in 0u64..CLASSES { push(&mut decl,0); push(&mut site,0); }
+    let mut last = 0u64;
+    let own = name_text(&w,named);
+    for i in 0usize..n {
+        let d = DRAFT*order[i];
+        let key = w.drafts[d];
+        let class = w.drafts[d+1] as usize;
+        let span = w.drafts[d+2];
+        if key != last { for k in 0usize..site.len() { site[k] = 0; } last = key; }
+        let mut count = 0u64;
+        let mut text = copy(&own);
+        if key == DECL || key == END {
+            decl[class] += 1;
+            count = decl[class];
+            cat(&mut text,b"#d.");
+        } else {
+            site[class] += 1;
+            count = site[class];
+            cat(&mut text,b"#s");
+            cat_number(&mut text,key-1);
+            cat(&mut text,b".");
+        }
+        class_name(class as u64,&mut text);
+        cat(&mut text,b".");
+        cat_number(&mut text,count);
+        let id = name(&text,&mut w.t);
+        while marks.len() <= id as usize { push(&mut marks,0); }
+        if marks[id as usize] != 0 {
+            let mut m: Vec<u8> = vec_new();
+            cat(&mut m,b"two obligations have the identity `");
+            cat(&mut m,&text);
+            cat(&mut m,b"`");
+            fail(&mut w,b"U0003",span,&m);
+            return None;
+        }
+        marks[id as usize] = 1;
+        let mut place_of = 0u64;
+        if key != DECL && key != END { place_of = key; }
+        let xs = [id, class as u64, kind, row, span, w.drafts[d+3], w.drafts[d+4], w.drafts[d+5], w.drafts[d+6], w.drafts[d+7], place_of];
+        let ok = vec_try_reserve(&mut o.list,OB);
+        assert ok;
+        vec_extend_from_slice(&mut o.list,&xs);
+    }
+    while w.drafts.len() > 0 { let end = w.drafts.len()-1; let gone = vec_remove(&mut w.drafts,end); }
+    Some(())
+}
+
+// Refuse what the rule set does not cover.
+pub fn admit(w: &mut World) -> Option<()> uses alloc {
+    if w.rules == 2 {
+        w.wide = true;
+        let used = ob_profile::first_02(&w.p);
+        w.wide = used.hit;
+        return ob_host::check(&mut w);
+    }
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let mut names: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,fns) {
+        let op = get(&w.p,item(&w.p,fns,i),FUNC_INTRINSIC);
+        if op == 0 || tag(&w.p,op-1) != INTRINSIC_HOST || payload(&w.p,op-1) == HOSTOP_WIPE { continue; }
+        let mut text: Vec<u8> = vec_new();
+        core_types::host_name(payload(&w.p,op-1),&mut text);
+        push(&mut names,name(&text,&mut w.t));
+    }
+    if names.len() > 0 {
+        let mut m: Vec<u8> = vec_new();
+        cat(&mut m,b"compiler proof rules are missing for external host operations: ");
+        sorted_names(&w,&names,&mut m);
+        fail(&mut w,b"U0006",0,&m);
+        return None;
+    }
+    let used = ob_profile::first_02(&w.p);
+    w.wide = used.hit;
+    if used.hit {
+        let mut m: Vec<u8> = vec_new();
+        cat(&mut m,&used.what);
+        cat(&mut m,b": not supported by rules version 1");
+        shape(&mut w,used.span,&m);
+        return None;
+    }
+    Some(())
+}
+
+// Distinct names in ascending order, separated by commas.
+fn sorted_names(w: &World, names: &[u64], out: &mut Vec<u8>) uses alloc {
+    let mut last = 0u64;
+    for round in 0usize..names.len() {
+        let mut best = 0u64;
+        for i in 0usize..names.len() {
+            if last != 0 && !before(&w,last,names[i]) { continue; }
+            if best == 0 || before(&w,names[i],best) { best = names[i]; }
+        }
+        if best == 0 { return; }
+        if last != 0 { cat(&mut out,b", "); }
+        let text = name_text(&w,best);
+        cat(&mut out,&text);
+        last = best;
+    }
+}
+fn before(w: &World, a: u64, b: u64) -> bool uses alloc {
+    let x = name_text(&w,a);
+    let y = name_text(&w,b);
+    std::byte_index::compare(&x,&y) < 0
+}
+
+pub fn enumerate(w: &mut World) -> Option<Obligations> uses alloc {
+    let mut o = Obligations { list: vec_new() };
+    fill(&mut w,&mut o)?;
+    Some(o)
+}
+
+// The same into a given list, for a caller that goes on after a refusal.
+pub fn fill(w: &mut World, o: &mut Obligations) -> Option<()> uses alloc {
+    admit(&mut w)?;
+    let root = w.p.root;
+    let types = get(&w.p,root,PROGRAM_TYPES);
+    let spec_fns = get(&w.p,root,PROGRAM_SPEC_FNS);
+    let lemmas = get(&w.p,root,PROGRAM_LEMMAS);
+    let fns = get(&w.p,root,PROGRAM_FNS);
+    let examples = get(&w.p,root,PROGRAM_EXAMPLES);
+    let nf = len(&w.p,fns);
+    for i in 0usize..nf {
+        let f = item(&w.p,fns,i);
+        if w.contracts || len(&w.p,get(&w.p,f,FUNC_CONTRACT_CASES)) == 0 { continue; }
+        let func_name = get(&w.p,f,FUNC_NAME);
+        let shown = spelled(&mut w,func_name);
+        w.item = shown;
+        let span = get(&w.p,f,FUNC_SPAN);
+        if w.rules != 2 { fail(&mut w,b"U0009",span,b"contract cases and models require rules 2"); }
+        else { fail(&mut w,b"U0009",span,b"the contract cases and models have not been checked"); }
+        return None;
+    }
+    let mut marks: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,types) {
+        let d = item(&w.p,types,i);
+        if tag(&w.p,d) != TYPEDEF_REFINE { continue; }
+        let r = payload(&w.p,d);
+        let label = get(&w.p,r,REFINEDEF_NAME);
+        let span = get(&w.p,r,REFINEDEF_SPAN);
+        let shown = spelled(&mut w,label);
+        w.item = shown;
+        let named = item_name(&mut w,label,span)?;
+        refinement_type(&mut w,r)?;
+        close_item(&mut w,&mut o,&mut marks,named,REFINEMENT_ITEM,0)?;
+    }
+    for i in 0usize..len(&w.p,spec_fns) {
+        let f = item(&w.p,spec_fns,i);
+        let label = get(&w.p,f,SPECFN_NAME);
+        let span = get(&w.p,f,SPECFN_SPAN);
+        let shown = spelled(&mut w,label);
+        w.item = shown;
+        let named = callable_name(&mut w,label,span)?;
+        spec_function(&mut w,i as u64,f)?;
+        close_item(&mut w,&mut o,&mut marks,named,SPEC_ITEM,0)?;
+    }
+    for i in 0usize..len(&w.p,lemmas) {
+        let l = item(&w.p,lemmas,i);
+        let label = get(&w.p,l,LEMMA_NAME);
+        let span = get(&w.p,l,LEMMA_SPAN);
+        let shown = spelled(&mut w,label);
+        w.item = shown;
+        let named = callable_name(&mut w,label,span)?;
+        lemma_item(&mut w,i as u64,l)?;
+        let assumed = get(&w.p,l,LEMMA_BODY) == 0;
+        let kind = if assumed { AXIOM_ITEM } else { LEMMA_ITEM };
+        let row = if assumed { 0u64 } else { (nf+i+1) as u64 };
+        close_item(&mut w,&mut o,&mut marks,named,kind,row)?;
+    }
+    for i in 0usize..nf {
+        let f = item(&w.p,fns,i);
+        if get(&w.p,f,FUNC_INTRINSIC) != 0 { continue; }
+        let label = get(&w.p,f,FUNC_NAME);
+        let span = get(&w.p,f,FUNC_SPAN);
+        let shown = spelled(&mut w,label);
+        w.item = shown;
+        let named = callable_name(&mut w,label,span)?;
+        function_item(&mut w,i as u64,f)?;
+        close_item(&mut w,&mut o,&mut marks,named,FUNCTION_ITEM,(i+1) as u64)?;
+    }
+    for i in 0usize..len(&w.p,examples) {
+        let e = item(&w.p,examples,i);
+        let label = get(&w.p,e,EXAMPLE_NAME);
+        let span = get(&w.p,e,EXAMPLE_SPAN);
+        let shown = spelled(&mut w,label);
+        w.item = shown;
+        let named = example_name(&mut w,label,span)?;
+        example_item(&mut w,e)?;
+        close_item(&mut w,&mut o,&mut marks,named,EXAMPLE_ITEM,0)?;
+    }
+    w.item = 0;
+    Some(())
+}

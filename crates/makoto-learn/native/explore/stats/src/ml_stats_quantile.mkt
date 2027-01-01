@@ -1,0 +1,389 @@
+use ml_real::{frexp, pair_ldexp, power_of_two};
+use ml_sort::sort_with;
+use ml_stats::{extent, noted, present};
+use ml_stats_order::{select, select_all};
+use ml_stats_sums::{larger, plain};
+use ml_sum::{Pair, fast_two_sum, pair_add, pair_div, pair_mul, two_product, two_sum};
+use ml_vec::{copied, filled};
+
+/// `2^-50`.
+const NEAR: f64 = 8.881784197001252e-16;
+
+pub fn method_number(number: usize) -> Option<Method> {
+    if number == 1 {
+        return Some(Method::Inverse);
+    }
+    if number == 2 {
+        return Some(Method::Averaged);
+    }
+    if number == 3 {
+        return Some(Method::Nearest);
+    }
+    if number == 4 {
+        return Some(Method::Interpolated);
+    }
+    if number == 5 {
+        return Some(Method::Hazen);
+    }
+    if number == 6 {
+        return Some(Method::Weibull);
+    }
+    if number == 7 {
+        return Some(Method::Linear);
+    }
+    if number == 8 {
+        return Some(Method::MedianUnbiased);
+    }
+    if number == 9 {
+        return Some(Method::NormalUnbiased);
+    }
+    None
+}
+
+/// Two places in the sorted data, counted from 0, and the weight of the second.
+struct Place {
+    lower: usize,
+    upper: usize,
+    weight: Pair,
+}
+
+/// The whole part of a number and the rest, `0 <= rest < 1`.
+struct Parts {
+    whole: f64,
+    rest: Pair,
+}
+
+fn parts(h: Pair) -> Parts {
+    let mut whole = f64_floor(h.hi);
+    if whole == h.hi && h.lo < 0.0 {
+        whole = whole - 1.0;
+    }
+    Parts { whole: whole, rest: fast_two_sum(h.hi - whole, h.lo) }
+}
+
+/// `h` as a whole number if it is as near to one as `near`.
+fn settled(h: Pair, near: f64) -> Pair {
+    let whole = f64_floor(h.hi + 0.5);
+    let gap = (h.hi - whole) + h.lo;
+    if f64_abs(gap) <= near { plain(whole) } else { h }
+}
+
+/// `a p + b`, where `b` is exact.
+fn line(a: f64, p: f64, b: f64) -> Pair {
+    pair_add(two_product(a, p), plain(b))
+}
+
+/// The position `h` of a method and the weight of the element after it.
+fn position(n: usize, p: f64, method: Method) -> Parts {
+    let size = n as% f64;
+    let near = NEAR * size * p;
+    match method {
+        Method::Inverse => {
+            let h = parts(settled(line(size, p, 0.0), near));
+            jump(h, 0.0)
+        }
+        Method::Averaged => {
+            let h = parts(settled(line(size, p, 0.0), near));
+            jump(h, 0.5)
+        }
+        Method::Nearest => {
+            let h = parts(settled(line(size, p, -0.5), near));
+            let half = h.whole * 0.5;
+            jump(h, if f64_floor(half) == half { 0.0 } else { 1.0 })
+        }
+        Method::Interpolated => parts(line(size, p, 0.0)),
+        Method::Hazen => parts(line(size, p, 0.5)),
+        Method::Weibull => parts(line(size + 1.0, p, 0.0)),
+        Method::Linear => parts(line(size - 1.0, p, 1.0)),
+        Method::MedianUnbiased => {
+            // (n + 1/3) p + 1/3 is ((3 n + 1) p + 1) / 3.
+            parts(pair_div(line(3.0 * size + 1.0, p, 1.0), plain(3.0)))
+        }
+        Method::NormalUnbiased => parts(line(size + 0.25, p, 0.375)),
+    }
+}
+
+/// The weight 1, or `at` when the position is whole.
+fn jump(h: Parts, at: f64) -> Parts {
+    let w = if h.rest.hi == 0.0 { at } else { 1.0 };
+    Parts { whole: h.whole, rest: plain(w) }
+}
+
+fn place(n: usize, p: f64, method: Method) -> Place
+    requires n > 0
+    ensures result.lower < n && result.upper < n
+{
+    let h = position(n, p, method);
+    // Position `j` is the index `j - 1`. Positions outside 1 to `n` stand for the nearest end.
+    if !(h.whole >= 1.0) {
+        return Place { lower: 0, upper: 0, weight: plain(0.0) };
+    }
+    let j: usize = h.whole as% usize;
+    if j == 0 || j >= n {
+        return Place { lower: n - 1, upper: n - 1, weight: plain(0.0) };
+    }
+    Place { lower: j - 1, upper: j, weight: h.rest }
+}
+
+/// `a + w (b - a)`, rounded once.
+fn between(a: f64, b: f64, w: Pair) -> f64 {
+    if a == b || w.hi == 0.0 {
+        return a;
+    }
+    // A weight just below 1 is the pair of 1 and a negative number.
+    if w.hi == 1.0 && w.lo == 0.0 {
+        return b;
+    }
+    let shift = scale(larger(a, b));
+    pair_ldexp(blend(a, b, w, power_of_two(0 -% shift)), shift)
+}
+
+/// The exponent of a unit in which differences do not overflow and products lose no bits.
+///
+/// `two_product` needs factors below 2^996, and the difference of two numbers can be twice the
+/// larger one. A unit of 2^64 is enough for that. A larger one would push small numbers out of
+/// the range, and beside a tiny weight they still matter.
+fn scale(largest: f64) -> i32 {
+    let k: i32 = frexp(largest).exponent;
+    if k > 995 {
+        return 64;
+    }
+    if k < -800 { if k < -1023 { -1023 } else { k } } else { 0 }
+}
+
+/// The larger magnitude of the two elements, of which one with the weight 0 does not count.
+fn reach(a: f64, b: f64, w: Pair) -> f64 {
+    if w.hi == 0.0 {
+        return f64_abs(a);
+    }
+    if w.hi == 1.0 && w.lo == 0.0 { f64_abs(b) } else { larger(a, b) }
+}
+
+/// `a + w (b - a)` times a power of two.
+fn blend(a: f64, b: f64, w: Pair, factor: f64) -> Pair {
+    // The other element may be too large for the unit.
+    if w.hi == 0.0 {
+        return plain(a * factor);
+    }
+    if w.hi == 1.0 && w.lo == 0.0 {
+        return plain(b * factor);
+    }
+    let from = a * factor;
+    let step = two_sum(b * factor, -from);
+    pair_add(plain(from), pair_mul(w, step))
+}
+
+fn valid(p: f64) -> bool {
+    p >= 0.0 && p <= 1.0
+}
+
+/// The smallest element.
+fn least(xs: &[f64]) -> f64
+    requires xs.len() > 0
+{
+    let mut m = xs[0];
+    for i in 0..xs.len() {
+        m = if xs[i] < m { xs[i] } else { m };
+    }
+    m
+}
+
+pub fn quantile_of_sorted(xs: &[f64], p: f64, method: Method) -> Result<f64, Error> {
+    if xs.len() == 0 || !valid(p) {
+        return Err(Error::Domain);
+    }
+    let q = place(xs.len(), p, method);
+    Ok(between(xs[q.lower], xs[q.upper], q.weight) + 0.0)
+}
+
+pub fn quantile_in_place(xs: &mut [f64], p: f64, method: Method) -> Result<f64, Error> {
+    if !valid(p) {
+        return Err(Error::Domain);
+    }
+    extent(&xs)?;
+    let n = xs.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let q = place(n, p, method);
+    let a = select(&mut xs, q.lower);
+    if q.upper <= q.lower || q.weight.hi == 0.0 {
+        return Ok(a + 0.0);
+    }
+    // The next element in order is the smallest of those after rank `lower`.
+    let b = least(&xs[q.upper..n]);
+    Ok(between(a, b, q.weight) + 0.0)
+}
+
+pub fn quantile(xs: &[f64], p: f64, method: Method) -> Result<f64, Error> {
+    let mut own = copied(&xs)?;
+    quantile_in_place(&mut own, p, method)
+}
+
+pub fn quantile_present(xs: &[f64], p: f64, method: Method) -> Result<Present, Error> {
+    let mut own = present(&xs)?;
+    let v = quantile_in_place(&mut own.values, p, method)?;
+    Ok(noted(v, &own))
+}
+
+fn all_valid(ps: &[f64]) -> bool {
+    let mut good = true;
+    for i in 0..ps.len() {
+        if !valid(ps[i]) {
+            good = false;
+        }
+    }
+    good
+}
+
+/// Both places of every quantile, one pair after the other.
+fn fill_ranks(n: usize, ps: &[f64], method: Method, ranks: &mut [usize])
+    requires n > 0
+    ensures ranks.len() == old(ranks).len()
+{
+    for i in 0..ps.len() {
+        let q = place(n, ps[i], method);
+        if i < ranks.len() / 2 {
+            ranks[2 * i] = q.lower;
+            ranks[2 * i + 1] = q.upper;
+        }
+    }
+}
+
+/// Keep one of each value in a sorted slice, at its front, and return how many there are.
+fn unique(a: &mut [usize]) -> usize
+    ensures result <= a.len()
+    ensures a.len() == old(a).len()
+{
+    let mut m: usize = 0;
+    for i in 0..a.len()
+        invariant m <= i
+    {
+        if m == 0 || a[m - 1] != a[i] {
+            a[m] = a[i];
+            m = m + 1;
+        }
+    }
+    m
+}
+
+/// The quantiles from data in which every place needed holds its element.
+fn read_places(xs: &[f64], ps: &[f64], method: Method, out: &mut [f64])
+    requires xs.len() > 0
+    ensures out.len() == old(out).len()
+{
+    for i in 0..ps.len() {
+        let q = place(xs.len(), ps[i], method);
+        if i < out.len() {
+            out[i] = between(xs[q.lower], xs[q.upper], q.weight) + 0.0;
+        }
+    }
+}
+
+pub fn quantiles_of_sorted(xs: &[f64], ps: &[f64], method: Method) -> Result<Vec<f64>, Error> {
+    if xs.len() == 0 || !all_valid(&ps) {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(ps.len(), 0.0)?;
+    read_places(&xs, &ps, method, &mut out);
+    Ok(out)
+}
+
+pub fn quantiles_in_place(xs: &mut [f64], ps: &[f64], method: Method) -> Result<Vec<f64>, Error> {
+    prepare(&mut xs, &ps, method)?;
+    // Every element that is read now is where a sort would put it.
+    quantiles_of_sorted(&xs, &ps, method)
+}
+
+/// Check the data and move the elements that the quantiles need.
+fn prepare(xs: &mut [f64], ps: &[f64], method: Method) -> Result<(), Error>
+    uses alloc
+    ensures xs.len() == old(xs).len()
+{
+    extent(&xs)?;
+    if xs.len() == 0 || !all_valid(&ps) {
+        return Err(Error::Domain);
+    }
+    if ps.len() > usize::MAX / 2 {
+        return Err(Error::Limit);
+    }
+    let mut ranks = filled(2 * ps.len(), 0usize)?;
+    let mut spare = filled(2 * ps.len(), 0usize)?;
+    arrange(&mut xs, &ps, method, &mut ranks, &mut spare);
+    Ok(())
+}
+
+/// Put every element that a quantile needs in its place.
+fn arrange(xs: &mut [f64], ps: &[f64], method: Method, ranks: &mut [usize], spare: &mut [usize])
+    requires xs.len() > 0 && spare.len() == ranks.len()
+    ensures xs.len() == old(xs).len()
+{
+    fill_ranks(xs.len(), &ps, method, &mut ranks);
+    sort_with(&mut ranks, &mut spare);
+    let m = unique(&mut ranks);
+    select_all(&mut xs, &ranks[0..m]);
+}
+
+pub fn quantiles(xs: &[f64], ps: &[f64], method: Method) -> Result<Vec<f64>, Error> {
+    let mut own = copied(&xs)?;
+    quantiles_in_place(&mut own, &ps, method)
+}
+
+pub fn quantiles_present(xs: &[f64], ps: &[f64], method: Method) -> Result<PresentValues, Error> {
+    let mut own = present(&xs)?;
+    let v = quantiles_in_place(&mut own.values, &ps, method)?;
+    Ok(PresentValues { values: v, used: own.used, missing: own.missing })
+}
+
+pub fn median(xs: &[f64]) -> Result<f64, Error> {
+    quantile(&xs, 0.5, Method::Averaged)
+}
+
+pub fn median_present(xs: &[f64]) -> Result<Present, Error> {
+    quantile_present(&xs, 0.5, Method::Averaged)
+}
+
+pub fn median_in_place(xs: &mut [f64]) -> Result<f64, Error> {
+    quantile_in_place(&mut xs, 0.5, Method::Averaged)
+}
+
+fn quartile_gap(xs: &mut [f64], method: Method) -> Result<f64, Error>
+    uses alloc
+{
+    let quarters = [0.25, 0.75];
+    prepare(&mut xs, &quarters, method)?;
+    let n = xs.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let p = place(n, 0.25, method);
+    let q = place(n, 0.75, method);
+    let first = reach(xs[p.lower], xs[p.upper], p.weight);
+    let second = reach(xs[q.lower], xs[q.upper], q.weight);
+    let shift = scale(larger(first, second));
+    let factor = power_of_two(0 -% shift);
+    let low = blend(xs[p.lower], xs[p.upper], p.weight, factor);
+    let high = blend(xs[q.lower], xs[q.upper], q.weight, factor);
+    Ok(pair_ldexp(pair_add(high, Pair { hi: -low.hi, lo: -low.lo }), shift) + 0.0)
+}
+
+pub fn interquartile_range(xs: &[f64], method: Method) -> Result<f64, Error> {
+    let mut own = copied(&xs)?;
+    quartile_gap(&mut own, method)
+}
+
+pub fn interquartile_range_present(xs: &[f64], method: Method) -> Result<Present, Error> {
+    let mut own = present(&xs)?;
+    let v = quartile_gap(&mut own.values, method)?;
+    Ok(noted(v, &own))
+}
+
+pub fn portion(n: usize, p: f64) -> usize {
+    if !(p > 0.0) {
+        return 0;
+    }
+    let size = n as% f64;
+    let h = parts(settled(line(size, p, 0.0), NEAR * size * p));
+    let k: usize = h.whole as% usize;
+    if k < n { k } else { n }
+}

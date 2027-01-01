@@ -1,0 +1,902 @@
+// What an obligation says, for people and for proof tools: source locations,
+// the explanation of one obligation, the request sent to a proof tool, the
+// map of generated names and the proof report. JSON members are in
+// ascending order of their names, without spaces.
+use std::bytes::equal;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_SPAN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_SPAN;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_SPAN;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_SPAN;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FILES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_PACKAGE;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::REFINEDEF_NAME;
+use core_ids::REFINEDEF_SPAN;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_SPAN;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::STRUCTDEF_SPAN;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_class::BOUNDS;
+use ob_class::DISJOINT;
+use ob_class::DIV_ZERO;
+use ob_class::EXAMPLE_CLASS;
+use ob_class::OVERFLOW;
+use ob_class::SHIFT;
+use ob_class::SPEC_WF;
+use ob_class::TERMINATION;
+use ob_class::VARIANT_CLASS;
+use ob_class::class_name;
+use ob_goals::quoted;
+use ob_items::AXIOM_ITEM;
+use ob_items::EXAMPLE_ITEM;
+use ob_items::FUNCTION_ITEM;
+use ob_items::LEMMA_ITEM;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_CLASS;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_items::OB_ITEM;
+use ob_items::OB_ROW;
+use ob_items::OB_SITE;
+use ob_items::OB_SPAN;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_items::REFINEMENT_ITEM;
+use ob_items::SPEC_ITEM;
+use ob_ledger::LEDGER;
+use ob_ledger::LEDGER_AXIOM;
+use ob_ledger::Ledger;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::copy;
+use ob_term::name;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+use ob_world::program_text;
+
+// The text of the source files and where each one starts.
+pub struct Sources { pub known: bool, text: Vec<u8>, starts: Vec<usize> }
+
+pub fn no_sources() -> Sources uses alloc { Sources { known: false, text: vec_new(), starts: vec_new() } }
+
+// Known sources from the joined text of all program files and the start of
+// each file, with the end of the text as the last start. Starts that do not
+// divide the text give unknown sources. The number of files is compared with
+// the program where a source is read.
+pub fn sources_from(text: &[u8], starts: &[usize]) -> Sources uses alloc {
+    let n = starts.len();
+    if n == 0 { return no_sources(); }
+    if starts[0] != 0 || starts[n-1] != text.len() { return no_sources(); }
+    for i in 1usize..n { if starts[i] < starts[i-1] { return no_sources(); } }
+    let own = copy(&text);
+    let mut places: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut places,n);
+    assert ok;
+    for i in 0usize..n { vec_push(&mut places,starts[i]); }
+    let s = Sources { known: true, text: own, starts: places };
+    s
+}
+// Whether there is a text for every file of the program.
+fn covers(w: &World, s: &Sources) -> bool { s.known && s.starts.len() == len(&w.p,get(&w.p,w.p.root,PROGRAM_FILES))+1 }
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,268435456) {
+        Ok(found) => found,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+pub fn load_sources(w: &World, root: &[u8], s: &mut Sources) -> Option<()> uses alloc,fs {
+    let files = get(&w.p,w.p.root,PROGRAM_FILES);
+    let ok = vec_try_reserve(&mut s.starts,len(&w.p,files)+1);
+    assert ok;
+    vec_push(&mut s.starts,0usize);
+    for i in 0usize..len(&w.p,files) {
+        let label = program_text(&w,item(&w.p,files,i));
+        let mut path = copy(&root);
+        cat(&mut path,b"/");
+        cat(&mut path,&label);
+        let text = read_file(&path)?;
+        cat(&mut s.text,&text);
+        let part = s.text.len();
+        vec_push(&mut s.starts,part);
+    }
+    s.known = true;
+    Some(())
+}
+
+fn placed(w: &World, span: u64) -> bool {
+    let files = get(&w.p,w.p.root,PROGRAM_FILES);
+    span != 0 && get(&w.p,span,SPAN_FILE) < len(&w.p,files) as u64
+}
+
+// The path, line and column of the start of a span, or the path and byte
+// offset when the sources are unknown. Columns count Unicode scalar values
+// from 1.
+pub fn location(w: &World, s: &Sources, span: u64, out: &mut Vec<u8>) uses alloc {
+    if !placed(&w,span) { cat(&mut out,b"<generated>"); return; }
+    let file = get(&w.p,span,SPAN_FILE) as usize;
+    let lo = get(&w.p,span,SPAN_LO);
+    let label = program_text(&w,item(&w.p,get(&w.p,w.p.root,PROGRAM_FILES),file));
+    cat(&mut out,&label);
+    if !covers(&w,&s) { cat(&mut out,b"@"); cat_number(&mut out,lo); return; }
+    let mut line = 1u64;
+    let mut col = 1u64;
+    let end = s.starts[file+1];
+    let mut i = s.starts[file];
+    let stop = i+(lo as usize);
+    while i < stop && i < end {
+        if s.text[i] == 10 { line += 1; col = 1; }
+        else if s.text[i] < 128 || s.text[i] >= 192 { col += 1; }
+        i += 1;
+    }
+    cat(&mut out,b":");
+    cat_number(&mut out,line);
+    cat(&mut out,b":");
+    cat_number(&mut out,col);
+}
+
+pub fn location_json(w: &World, s: &Sources, span: u64, out: &mut Vec<u8>) uses alloc {
+    if !placed(&w,span) { cat(&mut out,b"null"); return; }
+    let mut text: Vec<u8> = vec_new();
+    location(&w,&s,span,&mut text);
+    quoted(&mut out,&text);
+}
+
+// The digests that every goal digest covers.
+pub struct Seal { pub definitions: Vec<u8>, pub prelude: Vec<u8> }
+
+pub fn seal(defs: &[u8]) -> Option<Seal> uses alloc {
+    let d = ob_goals::digest_of(b"definitions",&defs)?;
+    let mut out = Seal { definitions: vec_new(), prelude: vec_new() };
+    cat(&mut out.definitions,&d);
+    ob_goals::prelude_digest(&mut out.prelude);
+    Some(out)
+}
+
+// The reports take the closed tests of makoto-linear/5 as two last arguments:
+// the digest of the program with its `sha256:` prefix, empty when the root
+// manifest does not ask for them, and the rows of ob_closed. These are the
+// arguments of np_base::closed_bindings.
+fn is_closed(core: &[u8], closed: &[u64], k: usize) -> bool { core.len() > 0 && ob_closed::ROW*k < closed.len() && closed[ob_closed::ROW*k] != 0 }
+
+// The statement of a closed test over the ordinary statement `text`.
+fn closed_statement(core: &[u8], id: &[u8], text: &[u8]) -> Vec<u8> uses alloc {
+    let mut both: Vec<u8> = vec_new();
+    ob_closed::statement(&mut both,&core,&id,&text);
+    both
+}
+fn put_closed_digest(c: &Seal, both: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let digest = ob_closed::statement_digest(&c.prelude,&c.definitions,&both)?;
+    cat(&mut out,b"sha256:");
+    cat(&mut out,&digest);
+    Some(())
+}
+
+fn put_goal_digest(w: &World, c: &Seal, text: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let digest = ob_goals::goal_digest(w.rules,&c.prelude,&c.definitions,&text)?;
+    cat(&mut out,b"sha256:");
+    cat(&mut out,&digest);
+    Some(())
+}
+
+// The family of a class of obligations (chapter 04, section 1.1).
+pub fn family(class: u64, out: &mut Vec<u8>) uses alloc {
+    if class == BOUNDS || class == VARIANT_CLASS || class == DISJOINT { cat(&mut out,b"memory_safety"); }
+    else if class == OVERFLOW || class == DIV_ZERO || class == SHIFT { cat(&mut out,b"arithmetic_safety"); }
+    else if class == TERMINATION { cat(&mut out,b"termination"); }
+    else if class == SPEC_WF { cat(&mut out,b"spec_wellformedness"); }
+    else if class == EXAMPLE_CLASS { cat(&mut out,b"specification_evidence"); }
+    else { cat(&mut out,b"functional_correctness"); }
+}
+
+fn item_kind(kind: u64, out: &mut Vec<u8>) uses alloc {
+    if kind == REFINEMENT_ITEM { cat(&mut out,b"refinement_type"); }
+    else if kind == SPEC_ITEM { cat(&mut out,b"spec_fn"); }
+    else if kind == LEMMA_ITEM { cat(&mut out,b"lemma"); }
+    else if kind == AXIOM_ITEM { cat(&mut out,b"axiom"); }
+    else if kind == FUNCTION_ITEM { cat(&mut out,b"function"); }
+    else { cat(&mut out,b"example"); }
+}
+
+// The item of an obligation is its identity up to the last `#`.
+pub fn owner(id: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = id.len();
+    while end > 0 && id[end-1] != 35 { end -= 1; }
+    if end == 0 { return copy(&id); }
+    copy(&id[0..end-1])
+}
+
+// The assumptions of a row, each introduced by `first` or `next`.
+pub fn row_words(w: &World, l: &Ledger, row: u64, first: &[u8], next: &[u8], out: &mut Vec<u8>) uses alloc {
+    if row == 0 { return; }
+    let mut any = false;
+    for k in 0usize..l.width {
+        if l.sets[((row-1) as usize)*l.width+k] == 0 { continue; }
+        if any { cat(&mut out,&next); } else { cat(&mut out,&first); }
+        any = true;
+        let id = name_text(&w,l.entries[LEDGER*k+1]);
+        cat(&mut out,&id);
+    }
+}
+
+pub fn row_json(w: &World, l: &Ledger, row: u64, out: &mut Vec<u8>) uses alloc {
+    cat(&mut out,b"[");
+    let mut any = false;
+    if row != 0 {
+        for k in 0usize..l.width {
+            if l.sets[((row-1) as usize)*l.width+k] == 0 { continue; }
+            if any { cat(&mut out,b","); }
+            any = true;
+            let id = name_text(&w,l.entries[LEDGER*k+1]);
+            quoted(&mut out,&id);
+        }
+    }
+    cat(&mut out,b"]");
+}
+
+fn assumed(l: &Ledger, row: u64) -> bool {
+    if row == 0 { return false; }
+    for k in 0usize..l.width { if l.sets[((row-1) as usize)*l.width+k] != 0 { return true; } }
+    false
+}
+
+// The binders of an obligation as printed name, carrier and source text, and
+// the origins of its facts.
+struct Scope { names: Vec<u64>, carriers: Vec<u64>, sources: Vec<u64>, origins: Vec<u64> }
+
+fn scope(w: &mut World, o: &Obligations, k: usize) -> Scope uses alloc {
+    let bs = ob_goals::oldest_first(&w,o.list[OB*k+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[OB*k+OB_FACTS]);
+    let mut ids: Vec<u64> = vec_new();
+    for i in 0usize..bs.len() { push(&mut ids,w.heap[(bs[i] as usize)+1]); }
+    let names = ob_term::printed_names(&ids,&mut w.t);
+    let mut out = Scope { names: names, carriers: vec_new(), sources: vec_new(), origins: vec_new() };
+    for i in 0usize..bs.len() {
+        let c = bs[i] as usize;
+        push(&mut out.carriers,w.heap[c+2]);
+        push(&mut out.sources,w.heap[c+3]);
+    }
+    for i in 0usize..hs.len() { push(&mut out.origins,w.heap[(hs[i] as usize)+2]); }
+    out
+}
+
+pub fn explain(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, k: usize, core: &[u8], closed: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let at = OB*k;
+    let text = ob_goals::goal_statement(&mut w,&o,k)?;
+    let v = scope(&mut w,&o,k);
+    let id = name_text(&w,o.list[at+OB_ID]);
+    let own = owner(&id);
+    let what = name_text(&w,o.list[at+OB_WHAT]);
+    let class = o.list[at+OB_CLASS];
+    let span = o.list[at+OB_SPAN];
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"obligation ");
+    cat(&mut out,&id);
+    cat(&mut out,b" (");
+    class_name(class,&mut out);
+    cat(&mut out,b", ");
+    family(class,&mut out);
+    cat(&mut out,b")\n  item: ");
+    cat(&mut out,&own);
+    if o.list[at+OB_SITE] != 0 { cat(&mut out,b", statement s"); cat_number(&mut out,o.list[at+OB_SITE]-1); }
+    cat(&mut out,b"\n");
+    if placed(&w,span) { cat(&mut out,b"  at: "); location(&w,&s,span,&mut out); cat(&mut out,b"\n"); }
+    cat(&mut out,b"  claim: ");
+    cat(&mut out,&what);
+    cat(&mut out,b"\n");
+    if assumed(&l,o.list[at+OB_ROW]) {
+        row_words(&w,&l,o.list[at+OB_ROW],b"  conditional on the assumption ledger: ",b", ",&mut out);
+        cat(&mut out,b"\n");
+    }
+    if v.names.len() > 0 { cat(&mut out,b"  variables:\n"); }
+    for i in 0usize..v.names.len() {
+        let label = name_text(&w,v.names[i]);
+        let carrier = ob_term::carrier_text(v.carriers[i],&w.t)?;
+        let source = name_text(&w,v.sources[i]);
+        cat(&mut out,b"    ");
+        cat(&mut out,&label);
+        cat(&mut out,b" : ");
+        cat(&mut out,&carrier);
+        cat(&mut out,b" — ");
+        cat(&mut out,&source);
+        cat(&mut out,b"\n");
+    }
+    if v.origins.len() > 0 { cat(&mut out,b"  facts in scope:\n"); }
+    for i in 0usize..v.origins.len() {
+        let origin = name_text(&w,v.origins[i]);
+        cat(&mut out,b"    h");
+        cat_number(&mut out,(i+1) as u64);
+        cat(&mut out,b": ");
+        cat(&mut out,&origin);
+        cat(&mut out,b"\n");
+    }
+    let plain = !is_closed(&core,&closed,k);
+    if !plain {
+        cat(&mut out,b"  closed-test goal under Ukehi rules ");
+        cat_number(&mut out,ob_closed::RULES);
+        cat(&mut out,b" (digest ");
+        let both = closed_statement(&core,&id,&text);
+        put_closed_digest(&c,&both,&mut out)?;
+        cat(&mut out,b")\n    Prove the modular statement below or reduce the complete test to a normal return\n");
+        cat(&mut out,b"    with this assertion true at every visit, including any repeated loop visits.\n");
+    }
+    if plain { cat(&mut out,b"  generated goal MakotoPkg.Goals.G"); } else { cat(&mut out,b"  modular goal MakotoPkg.Goals.G"); }
+    cat_number(&mut out,(k+1) as u64);
+    cat(&mut out,b" (digest ");
+    put_goal_digest(&w,&c,&text,&mut out)?;
+    if plain { cat(&mut out,b"):\n"); } else { cat(&mut out,b")\n"); }
+    cat(&mut out,b"    def G");
+    cat_number(&mut out,(k+1) as u64);
+    cat(&mut out,b" : Prop :=\n      ");
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] != 10 { continue; }
+        cat(&mut out,&text[from..i+1]);
+        cat(&mut out,b"      ");
+        from = i+1;
+    }
+    cat(&mut out,&text[from..text.len()]);
+    cat(&mut out,b"\n");
+    Some(out)
+}
+
+fn put_variables(w: &World, v: &Scope, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    for i in 0usize..v.names.len() {
+        let label = name_text(&w,v.names[i]);
+        let carrier = ob_term::carrier_text(v.carriers[i],&w.t)?;
+        let source = name_text(&w,v.sources[i]);
+        if i > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"{\"name\":");
+        quoted(&mut out,&label);
+        cat(&mut out,b",\"stands_for\":");
+        quoted(&mut out,&source);
+        cat(&mut out,b",\"type\":");
+        quoted(&mut out,&carrier);
+        cat(&mut out,b"}");
+    }
+    Some(())
+}
+
+fn put_facts(w: &World, v: &Scope, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..v.origins.len() {
+        let origin = name_text(&w,v.origins[i]);
+        if i > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"{\"name\":\"h");
+        cat_number(&mut out,(i+1) as u64);
+        cat(&mut out,b"\",\"origin\":");
+        quoted(&mut out,&origin);
+        cat(&mut out,b"}");
+    }
+}
+
+// The specification functions of a goal as module and name, in the order of
+// their first occurrence. A shared term is walked once: a second walk finds
+// nothing new.
+fn spec_functions(w: &World, o: &Obligations, k: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    let ok = vec_try_reserve(&mut seen,w.t.cells.len());
+    assert ok;
+    for i in 0usize..w.t.cells.len() { vec_push(&mut seen,false); }
+    let hs = ob_goals::oldest_first(&w,o.list[OB*k+OB_FACTS]);
+    let mut stack: Vec<u64> = vec_new();
+    push(&mut stack,o.list[OB*k+OB_CLAIM]);
+    let mut i = hs.len();
+    while i > 0 { i -= 1; push(&mut stack,w.heap[(hs[i] as usize)+1]); }
+    while stack.len() > 0 {
+        let last = stack.len()-1;
+        let a = vec_remove(&mut stack,last);
+        if seen[a as usize] { continue; }
+        seen[a as usize] = true;
+        let kd = ob_term::kind(&w.t,a);
+        let n = ob_term::count(&w.t,a);
+        if kd == ob_term::SPECFN {
+            let module = ob_term::arg(&w.t,a,0);
+            let own = ob_term::arg(&w.t,a,1);
+            let mut known = false;
+            let mut j = 0usize;
+            while j+1 < out.len() { if out[j] == module && out[j+1] == own { known = true; } j += 2; }
+            if !known { push(&mut out,module); push(&mut out,own); }
+            continue;
+        }
+        // The operands that are terms, last one first.
+        let mut first = n;
+        let mut step = 1usize;
+        if kd == ob_term::APP || kd == ob_term::NOT || kd == ob_term::NEG || kd == ob_term::BNOT || kd == ob_term::ITE { first = 0; }
+        else if kd == ob_term::INFIX || kd == ob_term::DITE || kd == ob_term::CITE || kd == ob_term::LIST { first = 1; }
+        else if kd == ob_term::FORALL || kd == ob_term::EXISTS || kd == ob_term::LET || kd == ob_term::CDITE { first = 2; }
+        else if kd == ob_term::MATCH || kd == ob_term::STRUCT || kd == ob_term::UPDATE { first = 2; step = 2; }
+        let mut j = n;
+        while j > first {
+            j -= 1;
+            if step == 2 && (j-first)%2 != 0 { continue; }
+            push(&mut stack,ob_term::arg(&w.t,a,j));
+        }
+        if kd == ob_term::PROJ || kd == ob_term::MATCH || kd == ob_term::UPDATE { push(&mut stack,ob_term::arg(&w.t,a,0)); }
+    }
+    out
+}
+
+// The definition that starts with `def m_M.sf_F ` up to the next empty line.
+fn definition(defs: &[u8], head: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut i = 0usize;
+    while i+head.len() <= defs.len() && !equal(&defs[i..i+head.len()],&head) { i += 1; }
+    if i+head.len() > defs.len() { cat(&mut out,b"null"); return; }
+    let mut end = i;
+    while end+1 < defs.len() && !(defs[end] == 10 && defs[end+1] == 10) { end += 1; }
+    if end+1 < defs.len() { end += 1; } else { end = defs.len(); }
+    quoted(&mut out,&defs[i..end]);
+}
+
+// The span of the item that raised an obligation, or 0.
+fn item_span(w: &World, kind: u64, own: &[u8]) -> u64 uses alloc {
+    let root = w.p.root;
+    let mut table = get(&w.p,root,PROGRAM_FNS);
+    let mut label = FUNC_NAME;
+    let mut span = FUNC_SPAN;
+    if kind == REFINEMENT_ITEM { table = get(&w.p,root,PROGRAM_TYPES); label = REFINEDEF_NAME; span = REFINEDEF_SPAN; }
+    else if kind == SPEC_ITEM { table = get(&w.p,root,PROGRAM_SPEC_FNS); label = SPECFN_NAME; span = SPECFN_SPAN; }
+    else if kind == LEMMA_ITEM || kind == AXIOM_ITEM { table = get(&w.p,root,PROGRAM_LEMMAS); label = LEMMA_NAME; span = LEMMA_SPAN; }
+    else if kind == EXAMPLE_ITEM { table = get(&w.p,root,PROGRAM_EXAMPLES); label = EXAMPLE_NAME; span = EXAMPLE_SPAN; }
+    for i in 0usize..len(&w.p,table) {
+        let mut d = item(&w.p,table,i);
+        if kind == REFINEMENT_ITEM {
+            if tag(&w.p,d) != TYPEDEF_REFINE { continue; }
+            d = payload(&w.p,d);
+        }
+        let mut text: Vec<u8> = vec_new();
+        core_types::put_name(&w.p,get(&w.p,d,label),&mut text);
+        if equal(&text,&own) { return get(&w.p,d,span); }
+    }
+    0
+}
+
+fn boundary(text: &[u8], at: usize) -> bool { at >= text.len() || text[at] < 128 || text[at] >= 192 }
+
+// The source of an item with the span of the claim between marks.
+fn marked(w: &World, s: &Sources, whole: u64, mark: u64, out: &mut Vec<u8>) uses alloc {
+    if !covers(&w,&s) || !placed(&w,whole) { cat(&mut out,b"null"); return; }
+    let file = get(&w.p,whole,SPAN_FILE) as usize;
+    let lo = get(&w.p,whole,SPAN_LO) as usize;
+    let hi = get(&w.p,whole,SPAN_HI) as usize;
+    let base = s.starts[file];
+    let size = s.starts[file+1]-base;
+    if lo > hi || hi > size { cat(&mut out,b"null"); return; }
+    let mut text: Vec<u8> = vec_new();
+    if placed(&w,mark) && get(&w.p,mark,SPAN_FILE) as usize == file {
+        let a = get(&w.p,mark,SPAN_LO) as usize;
+        let b = get(&w.p,mark,SPAN_HI) as usize;
+        if lo <= a && a <= b && b <= hi && boundary(&s.text,base+a) && boundary(&s.text,base+b) {
+            cat(&mut text,&s.text[base+lo..base+a]);
+            cat(&mut text,b"⟦");
+            cat(&mut text,&s.text[base+a..base+b]);
+            cat(&mut text,b"⟧");
+            cat(&mut text,&s.text[base+b..base+hi]);
+            quoted(&mut out,&text);
+            return;
+        }
+    }
+    quoted(&mut out,&s.text[base+lo..base+hi]);
+}
+
+// The request for a proof of one obligation. `residue` and `history` are
+// JSON values of the caller, `null` and `[]` when there are none.
+pub fn request(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, defs: &[u8], k: usize, residue: &[u8], history: &[u8], core: &[u8], closed: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let at = OB*k;
+    let text = ob_goals::goal_statement(&mut w,&o,k)?;
+    let v = scope(&mut w,&o,k);
+    let fns = spec_functions(&w,&o,k);
+    let id = name_text(&w,o.list[at+OB_ID]);
+    let own = owner(&id);
+    let what = name_text(&w,o.list[at+OB_WHAT]);
+    let class = o.list[at+OB_CLASS];
+    let span = o.list[at+OB_SPAN];
+    let whole = item_span(&w,o.list[at+OB_ITEM],&own);
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"goal\":{\"hypotheses\":[");
+    put_facts(&w,&v,&mut out);
+    let plain = !is_closed(&core,&closed,k);
+    let mut both: Vec<u8> = vec_new();
+    if plain {
+        cat(&mut out,b"],\"lean_name\":\"MakotoPkg.Goals.G");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b"\",\"statement\":");
+        quoted(&mut out,&text);
+    } else {
+        ob_closed::statement(&mut both,&core,&id,&text);
+        cat(&mut out,b"],\"lean_name\":null,\"modular\":{\"goal_digest\":\"");
+        put_goal_digest(&w,&c,&text,&mut out)?;
+        cat(&mut out,b"\",\"lean_name\":\"MakotoPkg.Goals.G");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b"\",\"statement\":");
+        quoted(&mut out,&text);
+        cat(&mut out,b",\"ukehi_rules\":");
+        cat_number(&mut out,w.rules);
+        cat(&mut out,b"},\"statement\":");
+        quoted(&mut out,&both);
+    }
+    cat(&mut out,b",\"variables\":[");
+    put_variables(&w,&v,&mut out)?;
+    cat(&mut out,b"]},\"history\":");
+    cat(&mut out,&history);
+    cat(&mut out,b",\"obligation\":{\"claim\":");
+    quoted(&mut out,&what);
+    cat(&mut out,b",\"class\":\"");
+    class_name(class,&mut out);
+    cat(&mut out,b"\",\"depends_on\":");
+    row_json(&w,&l,o.list[at+OB_ROW],&mut out);
+    cat(&mut out,b",\"family\":\"");
+    family(class,&mut out);
+    cat(&mut out,b"\",\"goal_digest\":\"");
+    if plain { put_goal_digest(&w,&c,&text,&mut out)?; } else { put_closed_digest(&c,&both,&mut out)?; }
+    cat(&mut out,b"\",\"id\":");
+    quoted(&mut out,&id);
+    cat(&mut out,b",\"item\":");
+    quoted(&mut out,&own);
+    cat(&mut out,b",\"location\":");
+    location_json(&w,&s,span,&mut out);
+    cat(&mut out,b",\"site\":");
+    if o.list[at+OB_SITE] == 0 { cat(&mut out,b"null"); } else { cat_number(&mut out,o.list[at+OB_SITE]-1); }
+    cat(&mut out,b"},\"protocol\":\"makoto.ai_request.v0\",\"residue\":");
+    cat(&mut out,&residue);
+    cat(&mut out,b",\"rules\":{\"assume_or_axiom_allowed\":false,\"ukehi_rules\":");
+    cat_number(&mut out,if plain { w.rules } else { ob_closed::RULES });
+    cat(&mut out,b"},\"source\":{\"item\":");
+    quoted(&mut out,&own);
+    cat(&mut out,b",\"location\":");
+    location_json(&w,&s,whole,&mut out);
+    cat(&mut out,b",\"text\":");
+    marked(&w,&s,whole,span,&mut out);
+    cat(&mut out,b"},\"spec_functions\":[");
+    let mut i = 0usize;
+    while i+1 < fns.len() {
+        let module = name_text(&w,fns[i]);
+        let named = name_text(&w,fns[i+1]);
+        let spelled = ob_term::spec_spelling(&named);
+        let mut lean: Vec<u8> = vec_new();
+        cat(&mut lean,b"m_");
+        cat(&mut lean,&module);
+        cat(&mut lean,b".sf_");
+        cat(&mut lean,&spelled);
+        let mut head: Vec<u8> = vec_new();
+        cat(&mut head,b"def ");
+        cat(&mut head,&lean);
+        cat(&mut head,b" ");
+        let mut source = copy(&module);
+        cat(&mut source,b"::");
+        cat(&mut source,&named);
+        if i > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"{\"definition\":");
+        definition(&defs,&head,&mut out);
+        cat(&mut out,b",\"lean\":\"MakotoPkg.");
+        cat(&mut out,&lean);
+        cat(&mut out,b"\",\"source\":");
+        quoted(&mut out,&source);
+        cat(&mut out,b"}");
+        i += 2;
+    }
+    cat(&mut out,b"]}");
+    Some(out)
+}
+
+fn put_pair(lean: &[u8], source: &[u8], any: bool, out: &mut Vec<u8>) uses alloc {
+    if any { cat(&mut out,b","); }
+    cat(&mut out,b"{\"lean\":");
+    quoted(&mut out,&lean);
+    cat(&mut out,b",\"source\":");
+    quoted(&mut out,&source);
+    cat(&mut out,b"}");
+}
+
+// Generated and source names of every type, field, variant and
+// specification function.
+fn globals(w: &mut World, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let types = get(&w.p,w.p.root,PROGRAM_TYPES);
+    let mut any = false;
+    for i in 0usize..len(&w.p,types) {
+        let def = item(&w.p,types,i);
+        if tag(&w.p,def) == TYPEDEF_REFINE { continue; }
+        let body = payload(&w.p,def);
+        let product = tag(&w.p,def) == TYPEDEF_STRUCT;
+        let mut span = get(&w.p,body,ENUMDEF_SPAN);
+        let mut q = get(&w.p,body,ENUMDEF_NAME);
+        let mut parts = get(&w.p,body,ENUMDEF_VARIANTS);
+        if product { span = get(&w.p,body,STRUCTDEF_SPAN); q = get(&w.p,body,STRUCTDEF_NAME); parts = get(&w.p,body,STRUCTDEF_FIELDS); }
+        let c = ob_world::named(&mut w,i as u64,span)?;
+        let base = ob_term::carrier_text(c,&w.t)?;
+        let mut source: Vec<u8> = vec_new();
+        core_types::put_name(&w.p,q,&mut source);
+        put_pair(&base,&source,any,&mut out);
+        any = true;
+        for j in 0usize..len(&w.p,parts) {
+            let mut lean = copy(&base);
+            let mut from = copy(&source);
+            if product {
+                let label = ob_world::field_name(&mut w,i as u64,j,span)?;
+                let named = name_text(&w,label);
+                let own = program_text(&w,get(&w.p,item(&w.p,parts,j),FIELDDEF_NAME));
+                cat(&mut lean,b".");
+                cat(&mut lean,&named);
+                cat(&mut from,b".");
+                cat(&mut from,&own);
+            } else {
+                let own = program_text(&w,item(&w.p,parts,j));
+                if !ob_names::is_ident(&own) { continue; }
+                cat(&mut lean,b".v_");
+                cat(&mut lean,&own);
+                cat(&mut from,b"::");
+                cat(&mut from,&own);
+            }
+            put_pair(&lean,&from,true,&mut out);
+        }
+    }
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let q = get(&w.p,item(&w.p,fns,i),SPECFN_NAME);
+        let module = program_text(&w,get(&w.p,q,QNAME_MODULE));
+        if !ob_names::is_ident(&module) { continue; }
+        let own = program_text(&w,get(&w.p,q,QNAME_NAME));
+        let spelled = ob_term::spec_spelling(&own);
+        let mut lean: Vec<u8> = vec_new();
+        cat(&mut lean,b"MakotoPkg.m_");
+        cat(&mut lean,&module);
+        cat(&mut lean,b".sf_");
+        cat(&mut lean,&spelled);
+        let mut source: Vec<u8> = vec_new();
+        core_types::put_name(&w.p,q,&mut source);
+        put_pair(&lean,&source,any,&mut out);
+        any = true;
+    }
+    Some(())
+}
+
+pub fn name_map(w: &mut World, o: &Obligations) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"globals\":[");
+    globals(&mut w,&mut out)?;
+    cat(&mut out,b"],\"goals\":[");
+    for k in 0usize..o.list.len()/OB {
+        let v = scope(&mut w,&o,k);
+        let id = name_text(&w,o.list[OB*k+OB_ID]);
+        if k > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"{\"binders\":[");
+        put_variables(&w,&v,&mut out)?;
+        cat(&mut out,b"],\"hypotheses\":[");
+        put_facts(&w,&v,&mut out);
+        cat(&mut out,b"],\"id\":");
+        quoted(&mut out,&id);
+        cat(&mut out,b",\"lean\":\"MakotoPkg.Goals.G");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b"\",\"number\":");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b"}");
+    }
+    cat(&mut out,b"]}");
+    Some(out)
+}
+
+pub const PROVED: usize = 0;
+pub const ASSUMED: usize = 1;
+pub const OPENED: usize = 2;
+pub const REFUTED: usize = 3;
+
+// The verdicts of a proof checker, a line for each obligation:
+//   accepted ID DIGEST [AXIOM,...]     open ID REASON     refuted ID
+// with a tab between the fields. The first line of an identity counts, and
+// an obligation without a line is open for lack of evidence.
+struct Row { status: usize, at: usize, end: usize }
+
+fn field_end(text: &[u8], from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i < end && text[i] != 9 { i += 1; }
+    i
+}
+
+fn verdict(text: &[u8], id: &[u8]) -> Option<Row> {
+    let mut at = 0usize;
+    while at < text.len() {
+        let mut end = at;
+        while end < text.len() && text[end] != 10 { end += 1; }
+        let a = field_end(&text,at,end);
+        if a == end { return None; }
+        let b = field_end(&text,a+1,end);
+        let mut rest = b;
+        if b < end { rest = b+1; }
+        if equal(&text[a+1..b],&id) {
+            if equal(&text[at..a],b"accepted") { return Some(Row { status: PROVED, at: rest, end: end }); }
+            if equal(&text[at..a],b"open") { return Some(Row { status: OPENED, at: rest, end: end }); }
+            if equal(&text[at..a],b"refuted") { return Some(Row { status: REFUTED, at: rest, end: end }); }
+            return None;
+        }
+        at = end+1;
+    }
+    Some(Row { status: OPENED, at: 0, end: 0 })
+}
+
+// `"assumed":A,"open":O,"proved":P,"refuted":R,"total":T`. The members of a
+// unit continue after its own `kind`, so the caller writes them in order.
+fn put_counts(c: &[u64], kind: &[u8], own: &[u8], out: &mut Vec<u8>) uses alloc {
+    cat(&mut out,b"{\"assumed\":");
+    cat_number(&mut out,c[ASSUMED]);
+    if kind.len() > 0 { cat(&mut out,b",\"kind\":"); quoted(&mut out,&kind); }
+    cat(&mut out,b",\"open\":");
+    cat_number(&mut out,c[OPENED]);
+    cat(&mut out,b",\"proved\":");
+    cat_number(&mut out,c[PROVED]);
+    cat(&mut out,b",\"refuted\":");
+    cat_number(&mut out,c[REFUTED]);
+    cat(&mut out,b",\"total\":");
+    cat_number(&mut out,c[PROVED]+c[ASSUMED]+c[OPENED]+c[REFUTED]);
+    if kind.len() > 0 { cat(&mut out,b",\"unit\":"); quoted(&mut out,&own); }
+    cat(&mut out,b"}");
+}
+
+// The members of the `axioms` list, given with commas between them.
+fn put_words(text: &[u8], out: &mut Vec<u8>) uses alloc {
+    cat(&mut out,b"[");
+    let mut from = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i < text.len() && text[i] != 44 { continue; }
+        if text.len() > 0 {
+            if from > 0 { cat(&mut out,b","); }
+            quoted(&mut out,&text[from..i]);
+        }
+        from = i+1;
+    }
+    cat(&mut out,b"]");
+}
+
+pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, verdicts: &[u8], core: &[u8], closed: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<u8> = vec_new();
+    let mut units: Vec<u8> = vec_new();
+    let mut totals = [0u64;4];
+    let mut part = [0u64;4];
+    let mut unit: Vec<u64> = vec_new();
+    push(&mut unit,0);
+    push(&mut unit,0);
+    let count = o.list.len()/OB;
+    for k in 0usize..count {
+        let at = OB*k;
+        let id = name_text(&w,o.list[at+OB_ID]);
+        let own = owner(&id);
+        let named = name(&own,&mut w.t);
+        if k > 0 && named+1 != unit[0] {
+            let before = name_text(&w,unit[0]-1);
+            let mut kind: Vec<u8> = vec_new();
+            item_kind(unit[1],&mut kind);
+            if units.len() > 0 { cat(&mut units,b","); }
+            put_counts(&part,&kind,&before,&mut units);
+            for j in 0usize..4 { part[j] = 0; }
+        }
+        if named+1 != unit[0] { unit[0] = named+1; unit[1] = o.list[at+OB_ITEM]; }
+        let r = verdict(&verdicts,&id)?;
+        let mut status = r.status;
+        if status == PROVED && assumed(&l,o.list[at+OB_ROW]) { status = ASSUMED; }
+        totals[status] += 1;
+        part[status] += 1;
+        let text = ob_goals::goal_statement(&mut w,&o,k)?;
+        let what = name_text(&w,o.list[at+OB_WHAT]);
+        if k > 0 { cat(&mut rows,b","); }
+        cat(&mut rows,b"{\"assumptions\":");
+        row_json(&w,&l,o.list[at+OB_ROW],&mut rows);
+        cat(&mut rows,b",\"axioms\":");
+        let mid = field_end(&verdicts,r.at,r.end);
+        if status <= ASSUMED && mid < r.end { put_words(&verdicts[mid+1..r.end],&mut rows); } else { cat(&mut rows,b"[]"); }
+        cat(&mut rows,b",\"evidence\":");
+        if status <= ASSUMED { quoted(&mut rows,&verdicts[r.at..mid]); } else { cat(&mut rows,b"null"); }
+        cat(&mut rows,b",\"family\":\"");
+        family(o.list[at+OB_CLASS],&mut rows);
+        cat(&mut rows,b"\",\"goal\":\"");
+        let plain = !is_closed(&core,&closed,k);
+        if plain { put_goal_digest(&w,&c,&text,&mut rows)?; }
+        else { let both = closed_statement(&core,&id,&text); put_closed_digest(&c,&both,&mut rows)?; }
+        cat(&mut rows,b"\",\"id\":");
+        quoted(&mut rows,&id);
+        cat(&mut rows,b",\"kind\":\"");
+        class_name(o.list[at+OB_CLASS],&mut rows);
+        cat(&mut rows,b"\",\"location\":");
+        location_json(&w,&s,o.list[at+OB_SPAN],&mut rows);
+        if !plain { cat(&mut rows,b",\"modular_goal_digest\":\""); put_goal_digest(&w,&c,&text,&mut rows)?; cat(&mut rows,b"\""); }
+        cat(&mut rows,b",\"reason\":");
+        if status != OPENED { cat(&mut rows,b"null"); }
+        else if r.end == 0 { cat(&mut rows,b"\"no_evidence\""); }
+        else {
+            let why = copy(&verdicts[r.at..r.end]);
+            if !equal(&why,b"no_evidence") && !equal(&why,b"rejected") && !equal(&why,b"inconclusive") { return None; }
+            quoted(&mut rows,&why);
+        }
+        cat(&mut rows,b",\"status\":\"");
+        if status == PROVED { cat(&mut rows,b"proved"); }
+        else if status == ASSUMED { cat(&mut rows,b"assumed"); }
+        else if status == OPENED { cat(&mut rows,b"open"); }
+        else { cat(&mut rows,b"refuted"); }
+        cat(&mut rows,b"\",\"title\":");
+        quoted(&mut rows,&what);
+        if core.len() > 0 { cat(&mut rows,b",\"ukehi_rules\":"); cat_number(&mut rows,if plain { w.rules } else { ob_closed::RULES }); }
+        cat(&mut rows,b"}");
+    }
+    if count > 0 {
+        let before = name_text(&w,unit[0]-1);
+        let mut kind: Vec<u8> = vec_new();
+        item_kind(unit[1],&mut kind);
+        if units.len() > 0 { cat(&mut units,b","); }
+        put_counts(&part,&kind,&before,&mut units);
+    }
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"assumptions\":[");
+    for k in 0usize..l.width {
+        let at = LEDGER*k;
+        let id = name_text(&w,l.entries[at+1]);
+        let text = name_text(&w,l.entries[at+3]);
+        if k > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"{\"id\":");
+        quoted(&mut out,&id);
+        if l.entries[at] == LEDGER_AXIOM { cat(&mut out,b",\"kind\":\"axiom\",\"location\":"); } else { cat(&mut out,b",\"kind\":\"assume\",\"location\":"); }
+        location_json(&w,&s,l.entries[at+2],&mut out);
+        cat(&mut out,b",\"statement\":");
+        quoted(&mut out,&text);
+        cat(&mut out,b"}");
+    }
+    cat(&mut out,b"],\"checkers\":[{\"definitions\":\"sha256:");
+    cat(&mut out,&c.definitions);
+    cat(&mut out,b"\",\"name\":\"ukehi\",\"prelude\":\"sha256:");
+    cat(&mut out,&c.prelude);
+    cat(&mut out,b"\",\"role\":\"generated goals\",\"rules\":");
+    cat_number(&mut out,if core.len() > 0 { ob_closed::RULES } else { w.rules });
+    cat(&mut out,b"}],\"obligations\":[");
+    cat(&mut out,&rows);
+    cat(&mut out,b"],\"provisional\":true,\"schema\":\"makoto.proof_report.v0\",\"subject\":{\"kind\":\"makoto_package\",\"name\":");
+    let package = program_text(&w,get(&w.p,w.p.root,PROGRAM_PACKAGE));
+    quoted(&mut out,&package);
+    cat(&mut out,b"},\"totals\":");
+    put_counts(&totals,b"",b"",&mut out);
+    cat(&mut out,b",\"units\":[");
+    cat(&mut out,&units);
+    cat(&mut out,b"]}");
+    Some(out)
+}
+
+#[test]
+fn sources_test() uses alloc {
+    let good = [0usize, 2, 2, 5];
+    let s = sources_from(b"ab\ncd",&good);
+    assert s.known && s.text.len() == 5 && s.starts.len() == 4 && s.starts[3] == 5;
+    let none: Vec<usize> = vec_new();
+    let empty = sources_from(b"ab",&none);
+    assert !empty.known;
+    let short = [0usize, 2];
+    let a = sources_from(b"abc",&short);
+    let late = [1usize, 3];
+    let b = sources_from(b"abc",&late);
+    let back = [0usize, 2, 1, 3];
+    let c = sources_from(b"abc",&back);
+    assert !a.known && !b.known && !c.known;
+}

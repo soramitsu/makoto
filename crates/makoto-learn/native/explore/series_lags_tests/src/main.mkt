@@ -1,0 +1,515 @@
+// Checks of `ml_series_lags`. With an argument the program runs its own checks: refusals, and how
+// often tests and bands are right on series drawn from known models. Without one it answers the
+// requests of `verify.py`.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_chi_squared;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_infer;
+mod ml_infer_names;
+mod ml_infer_tail;
+mod ml_normal;
+mod ml_random;
+mod ml_real;
+mod ml_series_cross;
+mod ml_series_partial;
+mod ml_series_portmanteau;
+mod ml_series_testing;
+mod ml_stats;
+mod ml_stats_autocorrelation;
+mod ml_stats_moments;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, normal};
+use ml_error::Error;
+use ml_infer::{Caution, Kind, Reference, Test};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_series_cross::{CrossCorrelation, cross_correlation};
+use ml_series_partial::{Partial, partial_autocorrelation, partial_from};
+use ml_series_portmanteau::{
+    Band,
+    Portmanteau,
+    band,
+    box_pierce,
+    box_pierce_test,
+    ljung_box,
+    ljung_box_by_lag,
+    ljung_box_test,
+    partial_band,
+};
+use ml_series_testing::{
+    Request,
+    at_end,
+    count_of,
+    number_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_number,
+    show_numbers,
+    show_result,
+    take_request,
+};
+use ml_stats_autocorrelation::autocorrelation_present;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        let done = answer(&mut b, &q);
+        match done {
+            Ok(_) => print_line(b)?,
+            Err(e) => {
+                let mut c = Buffer::new();
+                show_error(&mut c, e);
+                print_line(c)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Requests
+
+fn show_partial(b: &mut Buffer, p: &Partial)
+    uses alloc
+{
+    show_numbers(&mut b, &p.values);
+    show_numbers(&mut b, &p.weights);
+    show_number(&mut b, p.left);
+}
+
+fn show_test(b: &mut Buffer, t: Portmanteau)
+    uses alloc
+{
+    let v = [t.statistic, t.df, t.p_value, t.lags as% f64];
+    show_numbers(&mut b, &v);
+}
+
+fn show_cross(b: &mut Buffer, c: &CrossCorrelation) -> Result<(), Error>
+    uses alloc
+{
+    let mut places: Vec<f64> = vec_new();
+    for i in 0..c.lags.len() {
+        push(&mut places, c.lags[i] as% f64)?;
+    }
+    show_numbers(&mut b, &places);
+    show_numbers(&mut b, &c.values);
+    show_counts(&mut b, &c.pairs);
+    show_number(&mut b, c.first_mean);
+    show_number(&mut b, c.second_mean);
+    Ok(())
+}
+
+/// The name of the test is printed as the number 1 or 2, and another one as 0.
+fn show_shared(b: &mut Buffer, t: &Test)
+    uses alloc
+{
+    let name = match t.kind {
+        Kind::LjungBox => 1.0,
+        Kind::BoxPierce => 2.0,
+        _ => 0.0,
+    };
+    let reference = match t.reference {
+        Reference::ChiSquared => 1.0,
+        _ => 0.0,
+    };
+    let careful = match t.caution {
+        Caution::Clear => 0.0,
+        Caution::SmallSample => 1.0,
+        _ => 2.0,
+    };
+    let v = [name, t.statistic, t.df, t.p_value, t.ln_p, reference, careful];
+    show_numbers(&mut b, &v);
+    let n = [t.first, t.missing];
+    show_counts(&mut b, &n);
+}
+
+fn answer(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let c0 = count_of(&q, 0);
+    let c1 = count_of(&q, 1);
+    let which = q.which;
+    if which == 1 {
+        let p = partial_from(&q.first)?;
+        show_partial(&mut b, &p);
+        return Ok(());
+    }
+    if which == 2 {
+        let p = partial_autocorrelation(&q.first, c0)?;
+        show_partial(&mut b, &p);
+        return Ok(());
+    }
+    if which == 3 {
+        let c = cross_correlation(&q.first, &q.second, c0)?;
+        return show_cross(&mut b, &c);
+    }
+    let a = autocorrelation_present(&q.first, c0)?;
+    show_numbers(&mut b, &a.values);
+    show_counts(&mut b, &a.pairs);
+    if which == 4 {
+        show_test(&mut b, ljung_box(&a, c0, c1)?);
+        show_test(&mut b, box_pierce(&a, c0, c1)?);
+        let t = ljung_box_test(&a, c0, c1)?;
+        show_shared(&mut b, &t);
+        let t = box_pierce_test(&a, c0, c1)?;
+        show_shared(&mut b, &t);
+        return Ok(());
+    }
+    if which == 5 {
+        let v = ljung_box_by_lag(&a, c1);
+        show_result(&mut b, &v);
+        return Ok(());
+    }
+    let level = number_of(&q, 0);
+    let white = band(&a, level, Band::White);
+    show_result(&mut b, &white);
+    let other = band(&a, level, Band::Bartlett);
+    show_result(&mut b, &other);
+    show_number(&mut b, partial_band(a.used, level));
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0, 2.5];
+    let short = [1.0, 2.0];
+    let same = [2.0, 2.0, 2.0, 2.0, 2.0];
+    let gap = [1.0, NAN, 4.0, 3.0, 2.5];
+    let infinite = [1.0, 2.0, INFINITY, 3.0, 2.5];
+    let apart = [1.0, 2.0, NAN, NAN, NAN];
+    let none: [f64; 0] = [];
+    let not_one = [0.9, 0.5];
+    r.expect("no coefficients", code(partial_from(&none)) == 1);
+    r.expect("a first coefficient below 1", code(partial_from(&not_one)) == 1);
+    let bad = [1.0, NAN];
+    r.expect("a coefficient that is missing", code(partial_from(&bad)) == 1);
+    r.expect("constant values", code(partial_autocorrelation(&same, 2)) == 1);
+    r.expect("too many lags", code(partial_autocorrelation(&good, 5)) == 1);
+    r.expect("an infinity", code(partial_autocorrelation(&infinite, 2)) == 1);
+    r.expect("a gap", code(partial_autocorrelation(&gap, 2)) == 0);
+    r.expect("a lag without pairs", code(partial_autocorrelation(&apart, 3)) == 1);
+    r.expect("different lengths", code(cross_correlation(&good, &short, 1)) == 2);
+    r.expect("a constant series", code(cross_correlation(&good, &same, 1)) == 1);
+    r.expect("a constant series", code(cross_correlation(&same, &good, 1)) == 1);
+    r.expect("too many lags", code(cross_correlation(&good, &gap, 5)) == 1);
+    r.expect("an infinity", code(cross_correlation(&good, &infinite, 1)) == 1);
+    r.expect("no steps", code(cross_correlation(&none, &none, 0)) == 1);
+    let a = autocorrelation_present(&good, 3)?;
+    r.expect("no lags", code(ljung_box(&a, 0, 0)) == 1);
+    r.expect("lags beyond those given", code(ljung_box(&a, 4, 0)) == 1);
+    r.expect("nothing left to test", code(box_pierce(&a, 2, 2)) == 1);
+    r.expect("a level of 1", code(band(&a, 1.0, Band::White)) == 1);
+    r.expect("a level of NaN", code(band(&a, NAN, Band::Bartlett)) == 1);
+    let e = autocorrelation_present(&apart, 3)?;
+    r.expect("a lag without pairs", code(ljung_box(&e, 3, 0)) == 1);
+    Ok(())
+}
+
+// Known models
+
+/// Print a name and a share or another number with four decimals.
+fn tell(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(32);
+    b.fixed(f64_floor(x * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// A series with `x[i] = f x[i - 1] + g x[i - 2] + e[i] + s e[i - 1] + t e[i - 2]` for normal
+/// `e`, after 200 steps from zeros. Each value is missing with the probability `lost`.
+#[derive(Copy)]
+struct Model {
+    f: f64,
+    g: f64,
+    s: f64,
+    t: f64,
+    lost: f64,
+}
+
+fn simulate(n: usize, m: Model, r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut xs: Vec<f64> = vec_new();
+    let mut x1 = 0.0;
+    let mut x2 = 0.0;
+    let mut e1 = 0.0;
+    let mut e2 = 0.0;
+    for i in 0..n +% 200 {
+        let e = normal(&mut r);
+        let x = m.f * x1 + m.g * x2 + e + m.s * e1 + m.t * e2;
+        x2 = x1;
+        x1 = x;
+        e2 = e1;
+        e1 = e;
+        if i >= 200 {
+            let gone = chance(&mut r, m.lost);
+            push(&mut xs, if gone { NAN } else { x })?;
+        }
+    }
+    Ok(xs)
+}
+
+fn white(lost: f64) -> Model {
+    Model { f: 0.0, g: 0.0, s: 0.0, t: 0.0, lost: lost }
+}
+
+/// The shares of series without memory in which each test finds one at the level 0.05.
+fn sizes(r: &mut Report, n: usize, lost: f64, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(41 +% n as u64);
+    let mut newer: usize = 0;
+    let mut older: usize = 0;
+    for _k in 0..rounds {
+        let xs = simulate(n, white(lost), &mut g)?;
+        let a = autocorrelation_present(&xs, 10)?;
+        let p = ljung_box(&a, 10, 0)?;
+        let q = box_pierce(&a, 10, 0)?;
+        if p.p_value < 0.05 {
+            newer = newer +% 1;
+        }
+        if q.p_value < 0.05 {
+            older = older +% 1;
+        }
+    }
+    let share = newer as% f64 / rounds as% f64;
+    tell("  Ljung-Box below 0.05:", share)?;
+    tell("  Box-Pierce below 0.05:", older as% f64 / rounds as% f64)?;
+    // The approximation for large `n` finds too much in short series.
+    let most = if n < 100 { 0.09 } else { 0.065 };
+    r.expect("the level of the test of Ljung and Box", share > 0.035 && share < most);
+    Ok(())
+}
+
+/// The shares of the coefficients at the lags 3 to 12 within both bands, for a model whose
+/// autocorrelation is 0 there.
+fn coverage(r: &mut Report, m: Model, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(43);
+    let mut inside: usize = 0;
+    let mut within: usize = 0;
+    let mut all: usize = 0;
+    for _k in 0..rounds {
+        let xs = simulate(200, m, &mut g)?;
+        let a = autocorrelation_present(&xs, 12)?;
+        let w = band(&a, 0.95, Band::White)?;
+        let b = band(&a, 0.95, Band::Bartlett)?;
+        for k in 3..13usize {
+            if k < a.values.len() && k < w.len() && k < b.len() {
+                all = all +% 1;
+                if f64_abs(a.values[k]) <= w[k] {
+                    inside = inside +% 1;
+                }
+                if f64_abs(a.values[k]) <= b[k] {
+                    within = within +% 1;
+                }
+            }
+        }
+    }
+    let share = within as% f64 / all as% f64;
+    tell("  within the band of no memory:", inside as% f64 / all as% f64)?;
+    tell("  within the band of Bartlett:", share)?;
+    r.expect("the band of Bartlett", share > 0.93 && share < 0.975);
+    Ok(())
+}
+
+/// The coefficients of an autoregression of order 2 come back from a long series.
+fn orders(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(47);
+    let m = Model { f: 0.5, g: 0.3, s: 0.0, t: 0.0, lost: 0.0 };
+    let xs = simulate(100000, m, &mut g)?;
+    let p = partial_autocorrelation(&xs, 20)?;
+    let two = partial_autocorrelation(&xs, 2)?;
+    if p.values.len() != 21 || two.weights.len() != 2 {
+        r.expect("the lengths", false);
+        return Ok(());
+    }
+    tell("  weights of the last two values, 0.5 and 0.3:", two.weights[0])?;
+    tell("  ", two.weights[1])?;
+    tell("  share of the variance left, 0.4457:", two.left)?;
+    r.expect("the first weight", f64_abs(two.weights[0] - 0.5) < 0.012);
+    r.expect("the second weight", f64_abs(two.weights[1] - 0.3) < 0.012);
+    // (1 + g) (1 - g)^2 - f^2 (1 + g) over 1 - g.
+    r.expect("the variance left", f64_abs(two.left - 0.445714) < 0.012);
+    let limit = partial_band(xs.len(), 0.9999);
+    for k in 3..21usize {
+        r.expect("nothing beyond the order", f64_abs(p.values[k]) < limit);
+    }
+    Ok(())
+}
+
+/// A series that follows another one after 7 steps.
+fn following(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 2000;
+    let mut g = seeded(53);
+    let xs = simulate(n, white(0.05), &mut g)?;
+    let noise = simulate(n, white(0.05), &mut g)?;
+    let mut ys = filled(n, NAN)?;
+    follow(&xs, &noise, 7, &mut ys);
+    let c = cross_correlation(&xs, &ys, 20)?;
+    let back = cross_correlation(&ys, &xs, 20)?;
+    let mut best: usize = 0;
+    for j in 0..c.values.len() {
+        if c.values[j] > c.values[best % c.values.len()] {
+            best = j;
+        }
+    }
+    if best < c.lags.len() && best < c.values.len() {
+        r.expect("the first series leads by 7 steps", c.lags[best] == 7);
+        tell("  coefficient at the lag 7, 0.8944:", c.values[best])?;
+        r.expect("its size", f64_abs(c.values[best] - 0.894427) < 0.04);
+    }
+    let mut same = c.values.len() == back.values.len();
+    for j in 0..c.values.len() {
+        let k = c.values.len() - 1 - j;
+        same = same && k < back.values.len() && c.values[j] == back.values[k];
+    }
+    r.expect("the order of the series turns the lags around", same);
+    Ok(())
+}
+
+fn follow(xs: &[f64], noise: &[f64], lag: usize, ys: &mut [f64]) {
+    for i in 0..ys.len() {
+        if i >= lag && i < xs.len() && i < noise.len() {
+            ys[i] = xs[i - lag] + 0.5 * noise[i];
+        }
+    }
+}
+
+/// What the last value and the weight in `w` do not predict.
+fn errors_of(xs: &[f64], mean: f64, w: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut es: Vec<f64> = vec_new();
+    if w.len() == 1 {
+        for i in 0..xs.len() {
+            if i > 0 {
+                push(&mut es, xs[i] - mean - w[0] * (xs[i - 1] - mean))?;
+            }
+        }
+    }
+    Ok(es)
+}
+
+/// Residuals of a fitted autoregression, tested with and without the correction for the fit.
+fn residuals(r: &mut Report, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(59);
+    let m = Model { f: 0.6, g: 0.0, s: 0.0, t: 0.0, lost: 0.0 };
+    let mut with: usize = 0;
+    let mut without: usize = 0;
+    for _k in 0..rounds {
+        let xs = simulate(200, m, &mut g)?;
+        let p = partial_autocorrelation(&xs, 1)?;
+        let mean = ml_stats_moments::mean(&xs)?;
+        let es = errors_of(&xs, mean, &p.weights)?;
+        let a = autocorrelation_present(&es, 5)?;
+        if ljung_box(&a, 5, 1)?.p_value < 0.05 {
+            with = with +% 1;
+        }
+        if ljung_box(&a, 5, 0)?.p_value < 0.05 {
+            without = without +% 1;
+        }
+    }
+    let share = with as% f64 / rounds as% f64;
+    tell("  below 0.05 with fitted = 1:", share)?;
+    tell("  below 0.05 with fitted = 0:", without as% f64 / rounds as% f64)?;
+    r.expect("the level for residuals", share > 0.035 && share < 0.07);
+    Ok(())
+}
+
+fn title(text: &[u8])
+    uses io
+{
+    print_bytes(&text);
+    println();
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 20000;
+    refusals(&mut r)?;
+    title("independent normal values, n = 30, 10 lags, 20,000 series");
+    sizes(&mut r, 30, 0.0, rounds)?;
+    title("n = 100");
+    sizes(&mut r, 100, 0.0, rounds)?;
+    title("n = 500");
+    sizes(&mut r, 500, 0.0, rounds)?;
+    title("n = 200 with one value in five missing");
+    sizes(&mut r, 200, 0.2, rounds)?;
+    title("a moving average of order 2, n = 200, lags 3 to 12, 20,000 series");
+    let m = Model { f: 0.0, g: 0.0, s: 0.8, t: 0.5, lost: 0.0 };
+    coverage(&mut r, m, rounds)?;
+    title("the same with one value in five missing");
+    coverage(&mut r, Model { f: 0.0, g: 0.0, s: 0.8, t: 0.5, lost: 0.2 }, rounds)?;
+    title("residuals of a fitted autoregression, n = 200, 5 lags, 20,000 series");
+    residuals(&mut r, rounds)?;
+    title("an autoregression of order 2, n = 100,000");
+    orders(&mut r)?;
+    title("a series that follows another one");
+    following(&mut r)
+}

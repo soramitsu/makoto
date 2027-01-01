@@ -1,0 +1,79 @@
+use ml_error::Error;
+use ml_neighbors::{Links, linked};
+use ml_vec::within;
+
+/// Graphs of neighbours as the embeddings use them: their connected parts, and one weight for
+/// the two directions of an edge.
+///
+/// A graph is a `Links` on its own rows, as `ml_neighbors_graph` makes it. The field `distances`
+/// holds the weights of the edges, whatever they mean.
+
+/// The connected parts of a graph. An entry `(i, j)` connects its two ends in both directions.
+pub struct Parts {
+    /// The number of parts.
+    pub count: usize,
+    /// The part of each point. Parts are numbered from 0 in the order of their first points.
+    pub part: Vec<usize>,
+    /// The number of points in each part.
+    pub sizes: Vec<usize>,
+}
+
+/// The parts of `g`. `Error::Shape` when it is not a graph on its own rows.
+pub fn parts(g: &Links) -> Result<Parts, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.part.len() == g.offsets.len() - 1 && p.sizes.len() == p.count,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => within(p.part@, p.count as int),
+        Err(_) => true,
+    };
+
+/// The part with the most points, the first of equal ones. 0 when there are none.
+pub fn largest(sizes: &[usize]) -> usize
+    ensures sizes.len() > 0 ==> result < sizes.len();
+
+example largest([2, 5, 5]) == 1;
+example largest([2, 5, 5]) != 3;
+
+/// The points of part `which` in increasing order.
+pub fn members(p: &Parts, which: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => within(v@, p.part.len()),
+        Err(_) => true,
+    };
+
+example members(Parts { count: 2, part: [0, 1, 0], sizes: [2, 1] }, 0) == Ok([0, 2]);
+example members(Parts { count: 2, part: [0, 1, 0], sizes: [2, 1] }, 0) != Ok([0, 3]);
+
+/// The graph among the points `rows`, which are in increasing order. Point `t` of the result is
+/// `rows[t]`. An edge to a point that is not among them is left out.
+pub fn restricted(g: &Links, rows: &[usize]) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => linked(s, rows.len(), rows.len()),
+        Err(_) => true,
+    };
+
+/// How the weights `a` of `(i, j)` and `b` of `(j, i)` become one. A missing entry has the
+/// weight 0.
+#[derive(Copy)]
+pub enum Blend {
+    /// `(a + b) / 2`, for conditional probabilities.
+    Mean,
+    /// `(a + b) - a b`, the union of fuzzy sets. It is accurate to 4 units of 2^-53 for weights
+    /// from 0 to 1.
+    Fuzzy,
+}
+
+/// The symmetric graph with the blended weights: it has `(i, j)` when `g` has it or `(j, i)`,
+/// and both directions have the same bits. The lists of `g` need not be in order and those of
+/// the result are. `Error::Shape` when `g` is not a graph on its own rows.
+pub fn blended(g: &Links, how: Blend) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => linked(s, g.offsets.len() - 1, g.offsets.len() - 1),
+        Err(_) => true,
+    };

@@ -1,0 +1,427 @@
+// The relation between two executions, checked under every guard on which
+// both return. Without a plan the results have to be equal. A plan is a
+// refinement: predicates on the results and the mutable parameters, costs
+// that must not grow, a deadline, limits, and a strict gain somewhere.
+//
+// A gain counts only when one entry input shows it for every reply of an
+// opaque helper. See `eq_bdd::entry_witness`.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ZERO;
+use eq_bdd::Assigned;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_frame::Frames;
+use core_types::append;
+use core_types::put;
+use core_types::put_number;
+use core_types::put_name;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+
+// ---- Costs -----------------------------------------------------------------
+
+pub const STEPS: usize = 0;
+pub const BRANCHES: usize = 1;
+pub const WRITES: usize = 2;
+pub const NANOSECONDS: usize = 3;
+pub const MEMORY_BYTES: usize = 4;
+pub const ALLOCATIONS: usize = 5;
+pub const IO_BYTES: usize = 6;
+// The number of counters of one execution.
+pub const COUNTERS: usize = 7;
+
+pub struct Relation {
+    // Without a plan nothing below is used.
+    pub active: bool,
+    pub strict: bool,
+    pub contracts: bool,
+    // Counters that must not grow.
+    pub metrics: Vec<usize>,
+    pub has_deadline: bool,
+    pub deadline: u64,
+    // The function of each predicate on results, twice its identity plus one
+    // when it takes the inputs first.
+    pub predicates: Vec<u64>,
+    // The predicate for each parameter in the same form plus one, or 0.
+    pub states: Vec<u64>,
+    // With resources: the cost of a statement as counters, four numbers and
+    // a mark for each function, and for each counter a limit plus one or 0.
+    pub resources: bool,
+    pub statement: Vec<u64>,
+    pub known: Vec<u8>,
+    pub charges: Vec<u64>,
+    pub limited: Vec<u8>,
+    pub limits: Vec<u64>,
+    // The entry functions and the list of their inputs.
+    pub left: u64,
+    pub right: u64,
+    pub inputs: u64,
+    // Where a pair of returns was compared, where the candidate was better,
+    // and where only the original missed the deadline.
+    pub covered: usize,
+    pub improved: usize,
+    pub recovered: usize,
+    // The largest counters of both sides.
+    pub maximum: Vec<u64>,
+    // Why the comparison ended.
+    pub violated: bool,
+    pub violation: Vec<u8>,
+}
+
+// Exact comparison.
+pub fn exact() -> Relation uses alloc {
+    Relation { active: false, strict: false, contracts: false, metrics: vec_new(), has_deadline: false, deadline: 0, predicates: vec_new(),
+        states: vec_new(), resources: false, statement: vec_new(), known: vec_new(), charges: vec_new(), limited: vec_new(), limits: vec_new(),
+        left: 0, right: 0, inputs: 0, covered: ZERO, improved: ZERO, recovered: ZERO, maximum: vec_new(), violated: false, violation: vec_new() }
+}
+
+// Every violation ends the comparison, so there is only one.
+fn refuse(r: &mut Relation, text: &[u8]) uses alloc {
+    if r.violated { return; }
+    r.violated = true;
+    put(&mut r.violation,&text);
+}
+
+// Raise the resource counters at `at` by the four numbers at `from`. False
+// when one of them does not fit.
+fn raise(counters: &mut Vec<u64>, at: usize, more: &[u64], from: usize) -> bool {
+    for i in 0usize..4 {
+        if more[from+i] > u64::MAX-counters[at+i] { return false; }
+        counters[at+i] = counters[at+i]+more[from+i];
+    }
+    true
+}
+
+// Count one statement of an execution whose counters start at `at`.
+pub fn count(r: &mut Relation, p: &Image, stmt: u64, counters: &mut Vec<u64>, at: usize) -> Option<()> uses alloc {
+    let k = tag(&p,stmt);
+    if k == STMTKIND_GHOST { return Some(()); }
+    if k == STMTKIND_IF || k == STMTKIND_SWITCH || k == STMTKIND_WHILE { counters[at+BRANCHES] += 1; }
+    if k == STMTKIND_ASSIGN { counters[at+WRITES] += 1; }
+    counters[at+STEPS] += 1;
+    if !r.active || !r.resources { return Some(()); }
+    let mut fits = raise(&mut counters,at+NANOSECONDS,&r.statement,0);
+    if k == STMTKIND_CALL {
+        let id = payload(&p,get(&p,payload(&p,stmt),STMTCALL_CALLEE)) as usize;
+        if r.known[id] == 0 {
+            refuse(&mut r,b"missing resource costs for ");
+            put_name(&p,get(&p,eq_predicate::function(&p,id as u64),FUNC_NAME),&mut r.violation);
+            return None;
+        }
+        if fits { fits = raise(&mut counters,at+NANOSECONDS,&r.charges,4*id); }
+    }
+    if fits { return Some(()); }
+    refuse(&mut r,b"resource counter overflow");
+    None
+}
+
+fn metric_name(metric: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_word(b"Steps Branches Writes Nanoseconds MemoryBytes Allocations IoBytes",metric as u64,&mut out);
+    out
+}
+
+// ---- Witnesses -------------------------------------------------------------
+
+// The value of an input as JSON when exactly `bits` are one. Only inputs
+// are shown, never a reply of a helper or a state of a loop.
+fn decode(cx: &Checker, p: &Image, v: Value, bits: &[Assigned], out: &mut Vec<u8>, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    if v.kind == eq_value::UNIT { put(&mut out,b"null"); return Some(()); }
+    if v.kind == eq_value::INPUT { return decode_scalar(&p,v,&bits,&mut out); }
+    if v.kind == eq_value::PARTS {
+        put(&mut out,b"[");
+        for i in 0usize..eq_value::count(&cx,v.a) {
+            if i > 0 { put(&mut out,b","); }
+            decode(&cx,&p,eq_value::at(&cx,v.a,i),&bits,&mut out,fuel-1)?;
+        }
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if v.kind == eq_value::MAYBE {
+        let present = eq_bdd::assigned(&cx.bdd,v.a as usize,&bits)?;
+        if !present { put(&mut out,b"\"None\""); return Some(()); }
+        if v.b == 0 { return None; }
+        put(&mut out,b"{\"Some\":");
+        decode(&cx,&p,eq_value::at(&cx,v.b,0),&bits,&mut out,fuel-1)?;
+        put(&mut out,b"}");
+        return Some(());
+    }
+    if v.kind != eq_value::CHOICE { return None; }
+    for i in 0usize..eq_value::count(&cx,v.a) {
+        let selected = eq_bdd::assigned(&cx.bdd,eq_value::guard_at(&cx,v.a,i),&bits)?;
+        if selected {
+            put(&mut out,b"{\"fields\":");
+            decode(&cx,&p,parts(eq_value::fields_at(&cx,v.a,i)),&bits,&mut out,fuel-1)?;
+            put(&mut out,b",\"variant\":");
+            put_number(i as u64,&mut out);
+            put(&mut out,b"}");
+            return Some(());
+        }
+    }
+    None
+}
+
+fn parts(fields: u64) -> Value { Value { kind: eq_value::PARTS, a: fields, b: 0 } }
+
+// A number that fits neither i64 nor u64 is written as text.
+fn decode_scalar(p: &Image, v: Value, bits: &[Assigned], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut n = 0u128;
+    let one = 1u128;
+    for i in eq_bdd::first_of(&bits,v.a)..bits.len() {
+        if bits[i].slot != v.a { break; }
+        if bits[i].bit >= 128 { return None; }
+        n = n | (one << (bits[i].bit as u32));
+    }
+    if tag(&p,v.b) == TY_BOOL {
+        if n != 0 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        return Some(());
+    }
+    if tag(&p,v.b) != TY_INT { return None; }
+    let k = payload(&p,v.b);
+    let width = core_types::int_bits(k);
+    if core_types::int_signed(k) && ((n >> (width-1)) & 1) == 1 {
+        let mut mask = u128::MAX;
+        if width < 128 { mask = (one << width)-1; }
+        let size = ((n ^ mask) & mask)+1;
+        return number(size,true,9223372036854775808u128,&mut out);
+    }
+    number(n,false,if core_types::int_signed(k) { 9223372036854775807u128 } else { 18446744073709551615u128 },&mut out)
+}
+
+fn number(size: u128, negative: bool, most: u128, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if size > most { put(&mut out,b"\""); }
+    if negative { put(&mut out,b"-"); }
+    let mut digits = [0u8; 40];
+    let mut at = 40usize;
+    let mut left = size;
+    while at > 0
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48+(left%10) as u8;
+        left = left/10;
+        if left == 0 { break; }
+    }
+    put(&mut out,&digits[at..40]);
+    if size > most { put(&mut out,b"\""); }
+    Some(())
+}
+
+// The values in the list `inputs` as a JSON array.
+pub fn values(cx: &Checker, p: &Image, inputs: u64, bits: &[Assigned]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    decode(&cx,&p,parts(inputs),&bits,&mut out,eq_value::LEVELS)?;
+    Some(out)
+}
+
+// Find an input on which `bad` holds for every value of the coordinates from
+// `limit` on, and write it. A value that cannot be shown leaves no text.
+fn find_input(cx: &mut Checker, p: &Image, bad: usize, inputs: u64, limit: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let bits = eq_bdd::entry_witness(&mut cx.bdd,bad,limit)?;
+    let mut text: Vec<u8> = vec_new();
+    let shown = decode(&cx,&p,parts(inputs),&bits,&mut text,eq_value::LEVELS);
+    match shown { Some(_) => { put(&mut out,&text); }, None => {}, }
+    Some(())
+}
+
+// Add an input on which `bad` holds. The label says how much it means: an
+// input behind a summarized loop or a reply of a helper may not be real.
+pub fn explain(cx: &mut Checker, p: &Image, bad: usize, inputs: u64, out: &mut Vec<u8>) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let coordinates = cx.coordinates;
+    let concrete = find_input(&mut cx,&p,bad,inputs,coordinates,&mut text);
+    let mut opaque = false;
+    match concrete { Some(_) => {}, None => { opaque = true; }, }
+    if opaque { let _found = find_input(&mut cx,&p,bad,inputs,4294967295,&mut text); }
+    if text.len() == 0 { return; }
+    put(&mut out,b" (");
+    if cx.loops != 0 { put(&mut out,b"possible counterexample under loop abstraction"); }
+    else { if opaque { put(&mut out,b"possible counterexample under opaque replies"); } else { put(&mut out,b"counterexample"); } }
+    put(&mut out,b", inputs ");
+    put(&mut out,&text);
+    put(&mut out,b")");
+}
+
+// End the comparison with a text and an input on which `bad` holds.
+pub fn reject(r: &mut Relation, cx: &mut Checker, p: &Image, bad: usize, text: &[u8]) uses alloc {
+    refuse(&mut r,&text);
+    let inputs = r.inputs;
+    explain(&mut cx,&p,bad,inputs,&mut r.violation);
+}
+
+// ---- Comparison ------------------------------------------------------------
+
+// What a loop summary leaves out must not count as a gain.
+pub fn exclude(r: &mut Relation, cx: &mut Checker, impossible: usize) -> Option<()> uses alloc {
+    let covered = eq_bdd::or(&mut cx.bdd,r.covered,impossible)?;
+    r.covered = covered;
+    let improved = eq_bdd::or(&mut cx.bdd,r.improved,impossible)?;
+    r.improved = improved;
+    Some(())
+}
+
+// The arguments of a predicate: the inputs when it wants them, then a pair.
+pub fn arguments(cx: &mut Checker, inputs: u64, wanted: bool, x: Value, y: Value) -> Option<u64> uses alloc {
+    let mut items: Vec<u64> = vec_new();
+    if wanted {
+        let n = eq_value::count(&cx,inputs);
+        charge(&mut cx,n)?;
+        for i in 0usize..n { eq_value::put(&mut items,eq_value::at(&cx,inputs,i)); }
+    }
+    eq_value::put(&mut items,x);
+    eq_value::put(&mut items,y);
+    eq_value::list(&mut cx,&items)
+}
+
+// Where the candidate `y` is strictly better than the original `x`. Refused
+// when the relation fails anywhere in `live`. `predicate` is twice the
+// function plus one when it takes the inputs, and plus one again. 0 asks for equality.
+fn pair(r: &mut Relation, cx: &mut Checker, fs: &mut Frames, p: &Image, live: usize, x: Value, y: Value, predicate: u64, label: &[u8]) -> Option<usize> uses alloc {
+    if predicate == 0 {
+        let same = eq_value::equal_guard(&mut cx,&p,live,x,y)?;
+        if same == live { return Some(ZERO); }
+        let bad = eq_bdd::xor(&mut cx.bdd,live,same)?;
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text,&label);
+        put(&mut text,b" differs");
+        reject(&mut r,&mut cx,&p,bad,&text);
+        return None;
+    }
+    let id = (predicate-1)/2;
+    let wanted = (predicate-1)%2 == 1;
+    let inputs = r.inputs;
+    let args = arguments(&mut cx,inputs,wanted,x,y)?;
+    let accepted = eq_predicate::evaluate(&mut cx,&mut fs,&p,id,live,args)?;
+    if accepted != live {
+        let bad = eq_bdd::xor(&mut cx.bdd,live,accepted)?;
+        let mut text: Vec<u8> = vec_new();
+        put_name(&p,get(&p,eq_predicate::function(&p,id),FUNC_NAME),&mut text);
+        put(&mut text,b" rejects the ");
+        put(&mut text,&label);
+        put(&mut text,b" pair");
+        reject(&mut r,&mut cx,&p,bad,&text);
+        return None;
+    }
+    if !r.strict { return Some(ZERO); }
+    let mut items: Vec<u64> = vec_new();
+    let n = eq_value::count(&cx,args);
+    for i in 0usize..n-2 { eq_value::put(&mut items,eq_value::at(&cx,args,i)); }
+    eq_value::put(&mut items,y);
+    eq_value::put(&mut items,x);
+    let swapped = eq_value::list(&mut cx,&items)?;
+    let reverse = eq_predicate::evaluate(&mut cx,&mut fs,&p,id,live,swapped)?;
+    eq_bdd::xor(&mut cx.bdd,live,reverse)
+}
+
+fn reject_costs(r: &mut Relation, cx: &mut Checker, p: &Image, live: usize, old_cost: u64, new_cost: u64, metric: usize, limit: u64) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let name = metric_name(metric);
+    if limit != 0 {
+        put(&mut text,b"candidate ");
+        put(&mut text,&name);
+        put(&mut text,b" cost ");
+        put_number(new_cost,&mut text);
+        put(&mut text,b" exceeds ");
+        put_number(old_cost,&mut text);
+    } else {
+        put(&mut text,b"candidate increases ");
+        put(&mut text,&name);
+        put(&mut text,b" from ");
+        put_number(old_cost,&mut text);
+        put(&mut text,b" to ");
+        put_number(new_cost,&mut text);
+    }
+    reject(&mut r,&mut cx,&p,live,&text);
+}
+
+// Compare two returns under `live`. `returned` holds the two results and
+// `costs` the counters of the original and then of the candidate.
+pub fn compare(r: &mut Relation, cx: &mut Checker, fs: &mut Frames, p: &Image, live: usize, x: Value, y: Value, costs: &[u64], left: u64, right: u64) -> Option<()> uses alloc {
+    let old_steps = costs[STEPS];
+    let new_steps = costs[COUNTERS+STEPS];
+    if r.has_deadline {
+        if new_steps > r.deadline {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,b"candidate needs ");
+            put_number(new_steps,&mut text);
+            put(&mut text,b" Core steps, deadline is ");
+            put_number(r.deadline,&mut text);
+            put(&mut text,b" (original ");
+            put_number(old_steps,&mut text);
+            put(&mut text,b")");
+            reject(&mut r,&mut cx,&p,live,&text);
+            return None;
+        }
+        if old_steps > r.deadline {
+            let recovered = eq_bdd::or(&mut cx.bdd,r.recovered,live)?;
+            r.recovered = recovered;
+        }
+    }
+    if r.resources {
+        for i in NANOSECONDS..COUNTERS {
+            if r.limited[i] == 1 && costs[COUNTERS+i] > r.limits[i] {
+                let most = r.limits[i];
+                reject_costs(&mut r,&mut cx,&p,live,most,costs[COUNTERS+i],i,1);
+                return None;
+            }
+        }
+    }
+    let mut gain = ZERO;
+    for i in 0usize..r.metrics.len() {
+        let metric = r.metrics[i];
+        let before = costs[metric];
+        let after = costs[COUNTERS+metric];
+        if after > before {
+            reject_costs(&mut r,&mut cx,&p,live,before,after,metric,0);
+            return None;
+        }
+        if after < before { gain = live; }
+    }
+    if r.predicates.len() == 0 { pair(&mut r,&mut cx,&mut fs,&p,live,x,y,0,b"result")?; }
+    for i in 0usize..r.predicates.len() {
+        let predicate = r.predicates[i]+1;
+        let better = pair(&mut r,&mut cx,&mut fs,&p,live,x,y,predicate,b"result")?;
+        gain = eq_bdd::or(&mut cx.bdd,gain,better)?;
+    }
+    let params = get(&p,eq_predicate::function(&p,r.left),FUNC_PARAMS);
+    let others = get(&p,eq_predicate::function(&p,r.right),FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let param = item(&p,params,i);
+        if get(&p,param,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let u = eq_frame::read_local(&fs,left,get(&p,param,PARAM_LOCAL))?;
+        let v = eq_frame::read_local(&fs,right,get(&p,item(&p,others,i),PARAM_LOCAL))?;
+        let mut label: Vec<u8> = vec_new();
+        put(&mut label,b"mutable parameter ");
+        put_number(i as u64,&mut label);
+        let predicate = if i < r.states.len() { r.states[i] } else { 0u64 };
+        let better = pair(&mut r,&mut cx,&mut fs,&p,live,u,v,predicate,&label)?;
+        gain = eq_bdd::or(&mut cx.bdd,gain,better)?;
+    }
+    for i in 0usize..2*COUNTERS { if costs[i] > r.maximum[i] { r.maximum[i] = costs[i]; } }
+    let improved = eq_bdd::or(&mut cx.bdd,r.improved,gain)?;
+    r.improved = improved;
+    let covered = eq_bdd::or(&mut cx.bdd,r.covered,live)?;
+    r.covered = covered;
+    Some(())
+}

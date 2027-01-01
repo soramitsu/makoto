@@ -1,0 +1,192 @@
+// What the seeded generators of slices and vectors know of a function: the
+// places that the checks admit at one point of it, and the signatures.
+use gen_core::Place;
+use gen_core::cut;
+use gen_core::pl;
+use gen_core::put;
+use gen_core::same_place;
+use gen_kinds::K_CELLS;
+use gen_kinds::K_OPT;
+use gen_kinds::type_of;
+use gen_types::array;
+use gen_types::slice;
+use gen_types::vector;
+use gen_values::Dice;
+use gen_values::below;
+use gen_values::chance;
+use gen_values::one_of;
+
+// What a variable or a parameter holds: one value, an array of n, a slice or
+// a vector. The two lowest bits of a shape say which, then come the kind and n.
+pub const ONE: u64 = 0;
+pub const LINE: u64 = 1;
+pub const CUT: u64 = 2;
+pub const LIST: u64 = 3;
+pub fn shape(form: u64, k: u64, n: usize) -> u64 { form | (k << 2) | ((n as u64) << 8) }
+pub fn form(s: u64) -> u64 { s & 3 }
+pub fn kind(s: u64) -> u64 { (s >> 2) & 63 }
+pub fn shape_type(s: u64) -> u64 {
+    let t = type_of(kind(s));
+    if form(s) == LINE { return array(t,s >> 8); }
+    if form(s) == LIST { return vector(t); }
+    if form(s) == CUT { slice(t) } else { t }
+}
+// The kind of the parts of a container, or NO_KIND.
+pub const NO_KIND: u64 = 63;
+pub fn parts(s: u64) -> u64 {
+    if form(s) != ONE { return kind(s); }
+    if kind(s) == K_CELLS { K_OPT } else { NO_KIND }
+}
+
+pub const NOT: usize = 1000000;
+
+// Lists of places have WORDS words for each.
+const WORDS: usize = 10;
+pub struct Spots {
+    pub d: Dice,
+    pub slip: u64,
+    // The shape and mode of every parameter. Those of function f are the
+    // pairs from starts[f] to starts[f+1].
+    pub params: Vec<u64>,
+    pub starts: Vec<u64>,
+    pub me: usize,
+    // Containers, elements and other places that checks admit here.
+    pub spots: Vec<u64>,
+    pub shapes: Vec<u64>,
+    pub writable: Vec<u64>,
+    // Places with a checked payload.
+    pub full: Vec<u64>,
+    pub sizes: Vec<u64>,
+    pub flags: Vec<u64>,
+    pub names: u64,
+    pub loops: usize,
+    // The loans of the call that is being built.
+    pub used: Vec<u64>,
+    pub owned: Vec<u64>,
+}
+
+pub fn slips(g: &mut Spots) -> bool { let p = g.slip; chance(&mut g.d,p) }
+pub fn one_size(g: &mut Spots) -> u64 { one_of(&mut g.d,&g.sizes) }
+
+// ---- Lists of places ---------------------------------------------------------
+
+fn append_place(v: &mut Vec<u64>, p: Place) uses alloc {
+    put(&mut v,p.local);
+    put(&mut v,p.n as u64);
+    for k in 0usize..8 { put(&mut v,p.step[k]); }
+}
+fn listed(v: &[u64], k: usize) -> Place {
+    let mut p = pl(v[WORDS*k]);
+    p.n = v[WORDS*k+1] as usize;
+    for i in 0usize..8 { p.step[i] = v[WORDS*k+2+i]; }
+    p
+}
+fn holds_place(v: &[u64], p: Place) -> bool {
+    for k in 0usize..v.len()/WORDS { if same_place(listed(&v,k),p) { return true; } }
+    false
+}
+fn drop_listed(v: &mut Vec<u64>, k: usize) {
+    for i in WORDS*(k+1)..v.len() { let x = v[i]; v[i-WORDS] = x; }
+    let n = v.len();
+    cut(&mut v,n-WORDS);
+}
+fn copied(v: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for k in 0usize..v.len() { put(&mut out,v[k]); }
+    out
+}
+
+// The places that the checks admit.
+pub fn spot_count(g: &Spots) -> usize { g.shapes.len() }
+pub fn place_of(g: &Spots, i: usize) -> Place { listed(&g.spots,i) }
+pub fn admit(g: &mut Spots, p: Place, s: u64, writable: bool) uses alloc {
+    append_place(&mut g.spots,p);
+    put(&mut g.shapes,s);
+    put(&mut g.writable,if writable { 1u64 } else { 0u64 });
+}
+pub fn shorten(g: &mut Spots, n: usize) {
+    cut(&mut g.spots,WORDS*n);
+    cut(&mut g.shapes,n);
+    cut(&mut g.writable,n);
+}
+pub fn remove(g: &mut Spots, k: usize) {
+    drop_listed(&mut g.spots,k);
+    let s = vec_remove(&mut g.shapes,k);
+    let w = vec_remove(&mut g.writable,k);
+}
+// The spots at one point, to go back to.
+pub struct Saved { spots: Vec<u64>, shapes: Vec<u64>, writable: Vec<u64> }
+pub fn saved(g: &Spots) -> Saved uses alloc {
+    let spots = copied(&g.spots);
+    let shapes = copied(&g.shapes);
+    let writable = copied(&g.writable);
+    Saved { spots: spots, shapes: shapes, writable: writable }
+}
+// Go back to those spots that are whole variables or still there.
+pub fn restore(g: &mut Spots, s: &Saved) uses alloc {
+    let after = copied(&g.spots);
+    shorten(&mut g,0);
+    for k in 0usize..s.shapes.len() {
+        let p = listed(&s.spots,k);
+        if p.n == 0 || holds_place(&after,p) { admit(&mut g,p,s.shapes[k],s.writable[k] == 1); }
+    }
+}
+
+// The places whose payload is checked.
+pub fn full_count(g: &Spots) -> usize { g.full.len()/WORDS }
+pub fn full_place(g: &Spots, k: usize) -> Place { listed(&g.full,k) }
+pub fn is_full(g: &Spots, p: Place) -> bool { holds_place(&g.full,p) }
+pub fn remember(g: &mut Spots, p: Place) uses alloc { append_place(&mut g.full,p); }
+pub fn forget_all(g: &mut Spots) { cut(&mut g.full,0); }
+// Checked payloads that a write to p may end.
+pub fn forget(g: &mut Spots, p: Place) {
+    let mut k = full_count(&g);
+    while k > 0 { k -= 1; if g.full[WORDS*k] == p.local { drop_listed(&mut g.full,k); } }
+}
+pub fn full_places(g: &Spots) -> Vec<u64> uses alloc { copied(&g.full) }
+// Go back to an earlier list, and keep only what the later list also has.
+pub fn full_again(g: &mut Spots, list: &[u64]) uses alloc {
+    cut(&mut g.full,0);
+    for k in 0usize..list.len() { put(&mut g.full,list[k]); }
+}
+pub fn full_in(g: &mut Spots, list: &[u64]) {
+    let mut k = full_count(&g);
+    while k > 0 { k -= 1; if !holds_place(&list,full_place(&g,k)) { drop_listed(&mut g.full,k); } }
+}
+
+// The loans of the call that is being built.
+pub fn new_call(g: &mut Spots) { cut(&mut g.used,0); cut(&mut g.owned,0); }
+pub fn used_place(g: &Spots, k: usize) -> Place { listed(&g.used,k) }
+pub fn use_place(g: &mut Spots, p: Place, own: bool) uses alloc {
+    append_place(&mut g.used,p);
+    put(&mut g.owned,if own { 1u64 } else { 0u64 });
+}
+
+// ---- Functions ---------------------------------------------------------------
+
+pub fn nowhere(seed: u64) -> Spots uses alloc {
+    Spots { d: Dice { state: seed }, slip: 0, params: vec_new(), starts: vec_new(), me: 0, spots: vec_new(), shapes: vec_new(),
+        writable: vec_new(), full: vec_new(), sizes: vec_new(), flags: vec_new(), names: 0, loops: 0, used: vec_new(), owned: vec_new() }
+}
+// Forget what the last function had, for a new function `me`.
+pub fn enter(g: &mut Spots, me: usize) {
+    g.me = me;
+    shorten(&mut g,0);
+    forget_all(&mut g);
+    cut(&mut g.sizes,0);
+    cut(&mut g.flags,0);
+    g.names = 0;
+    g.loops = 0;
+}
+pub fn parameter(g: &mut Spots, s: u64, mode: u64) uses alloc { put(&mut g.params,s); put(&mut g.params,mode); }
+// The next parameters belong to a new function.
+pub fn new_function(g: &mut Spots) uses alloc { let start = g.params.len()/2; put(&mut g.starts,start as u64); }
+// One of the spots in `all`, or NOT. Later places are more specific and come
+// up more often.
+pub fn chosen(g: &mut Spots, all: &[u64]) -> usize {
+    let n = all.len();
+    if n == 0 { return NOT; }
+    let one = below(&mut g.d,n);
+    let two = below(&mut g.d,n);
+    all[n-1-(if one < two { one } else { two })] as usize
+}

@@ -1,0 +1,233 @@
+// Unequal prescribed sets, side A of order 19. Each mask is a row
+// of the full complement of A, including p and z. Labels:
+// q,q' = 0,1; F = 2..6; p,z = 7,8; R = 9..n-1; O = n..18.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn pos(m:usize)->usize {
+    let mut p=0usize;
+    let mut t=m;
+    while t>1 {p+=1;t=t>>1u32;}
+    p
+}
+fn size(m:usize)->usize {
+    let mut x=m;let mut n=0usize;
+    while x!=0 {x=x&(x-1);n+=1;}
+    n
+}
+fn add(g:&mut [usize],v:usize,w:usize){
+    g[v]=g[v]|bit(w);g[w]=g[w]|bit(v);
+}
+fn independent(g:&[usize],s:usize,k:usize)->bool {
+    if k==0 {return true;}
+    let mut p=s;
+    while size(p)>=k {
+        let v=p^(p&(p-1));p=p^v;
+        if independent(&g,p&(524287^g[pos(v)]),k-1) {return true;}
+    }
+    false
+}
+
+// Degree caps in the full complement. The R vertices have both p,z
+// as neighbors. Deleting either leaves degree at most eight.
+fn cap(i:usize,n:usize)->usize {
+    if i>=7 && i<n {return 9;}
+    8
+}
+fn edges(g:&[usize],s:usize)->usize {
+    let mut total=0usize;
+    let mut t=s;
+    while t!=0 {
+        let v=t^(t&(t-1));t=t^v;
+        total+=size(g[pos(v)]&t);
+    }
+    total
+}
+// Check generated instances before looking for the obstruction.
+fn valid(g:&[usize],n:usize)->bool {
+    if edges(&g,524287)!=74 || (g[7]&g[8])!=bit(n)-512 {return false;}
+    for i in 0usize..19 {
+        if (g[i]&bit(i))!=0 || size(g[i])>cap(i,n) {return false;}
+        for j in i+1..19 {
+            if ((g[i]&bit(j))==0)!=((g[j]&bit(i))==0) {return false;}
+            // Every triangle must consist of p,z and one vertex of R.
+            if (g[i]&bit(j))!=0 && (g[i]&g[j]&(524287^(bit(j+1)-1)))!=0 {
+                if i!=7 || j!=8 {return false;}
+            }
+        }
+    }
+    true
+}
+// Choose the two noncontacts to leave in A. The other eight must
+// induce a clique in A. Return 56 if no such eight exists.
+fn best(g:&[usize])->usize {
+    let mut answer=56usize;
+    for i in 9usize..19 {
+        for j in i+1..19 {
+            let remain=511usize|bit(i)|bit(j);
+            if edges(&g,524287^remain)!=0 {continue;}
+            let lost=edges(&g,remain);
+            if lost<answer {answer=lost;}
+        }
+    }
+    answer
+}
+fn study(g:&[usize],n:usize,out:&mut [usize]){
+    assert valid(&g,n);
+    out[0]+=1;
+    if independent(&g,524287,9) {return;}
+    out[1]+=1;
+    let loss=best(&g);
+    if loss>7 {out[2]+=1;return;}
+    out[3+loss]+=1;
+}
+// Spend the remaining degree shortfalls on O. Forbid shared neighbors
+// with any earlier adjacent vertex of O. Maintain symmetric row masks.
+fn assign(g:&mut [usize],n:usize,opts:&[usize],ends:&[usize],
+          i:usize,left:usize,avail:usize,out:&mut [usize]) {
+    if i==19 {
+        if left==0 {study(&g,n,&mut out);}
+        return;
+    }
+    let graph=g[i];
+    let high=8-size(graph);
+    let mut allowed=avail;
+    for j in n..i {
+        if (graph&bit(j))!=0 {allowed=allowed&(524287^g[j]);}
+    }
+    for loss in 0usize..left+1 {
+        if high<loss {break;}
+        let k=high-loss;
+        for t in ends[k]..ends[k+1] {
+            let s=opts[t];
+            if (s&allowed)!=s {continue;}
+            let mut todo=s;
+            let mut next=avail;
+            g[i]=graph|s;
+            while todo!=0 {
+                let v=todo^(todo&(todo-1));todo=todo^v;
+                let a=pos(v);g[a]=g[a]|bit(i);
+                if size(g[a])==cap(a,n) {next=next^v;}
+            }
+            assign(&mut g,n,&opts,&ends,i+1,left-loss,next,&mut out);
+            todo=s;
+            while todo!=0 {
+                let v=todo^(todo&(todo-1));todo=todo^v;
+                let a=pos(v);g[a]=g[a]^bit(i);
+            }
+            g[i]=graph;
+        }
+    }
+}
+// Make one list of possible outside neighborhoods for a vertex of O.
+// The table ends[k]..ends[k+1] selects masks of size k. Then try every
+// labeled graph on O within the budget, rejecting triangles.
+fn inside(base:&mut [usize],n:usize,m:usize,out:&mut [usize]) {
+    let mut options=[0usize;32768];
+    let mut ends=[0usize;10];
+    let mut total=0usize;
+    let budget=18-n-m;
+    for i in 0usize..9 {
+        ends[i]=total;
+        if i+budget<8 {continue;}
+        for s in 0usize..bit(n) {
+            if size(s)!=i {continue;}
+            let mut t=s;let mut ok=true;
+            while t!=0 {
+                let u=t^(t&(t-1));t=t^u;
+                if (base[pos(u)]&t)!=0 {ok=false;break;}
+            }
+            if ok {options[total]=s;total+=1;}
+        }
+    }
+    ends[9]=total;
+    let mut avail=bit(n)-1;
+    for i in 0usize..n {if size(base[i])==cap(i,n) {avail=avail^bit(i);}}
+    let order=19-n;
+    for x in 0usize..bit(order*(order-1)/2) {
+        let h=size(x);
+        if h>budget {continue;}
+        let mut z=0usize;let mut good=true;
+        for i in n..19 {base[i]=0;}
+        for i in n..19 {
+            for j in i+1..19 {
+                if (x&bit(z))!=0 {
+                    if (base[i]&base[j])!=0 {good=false;}
+                    add(&mut base,i,j);
+                }
+                z+=1;
+            }
+        }
+        if !good {continue;}
+        assign(&mut base,n,&options,&ends,n,budget-h,avail,&mut out);
+    }
+}
+// Order the vertices of R by nonincreasing masks of omitted edges to F.
+fn missing(g:&mut [usize],n:usize,v:usize,mask:usize,m:usize,out:&mut [usize]) {
+    if v==n {
+        inside(&mut g,n,m,&mut out);
+        return;
+    }
+    for end in 0usize..mask+1 {
+        let k=size(end);
+        if m+k>18-n {continue;}
+        let s=(31usize^end)*4;
+        g[v]=s|384;
+        for i in 2usize..7 {if (s&bit(i))!=0 {g[i]=g[i]|bit(v);}}
+        missing(&mut g,n,v+1,end,m+k,&mut out);
+        for i in 2usize..7 {if (s&bit(i))!=0 {g[i]=g[i]^bit(v);}}
+    }
+}
+fn main()->u8 uses io {
+    print_str("# r generated no_K9 remaining best_missing_0_to_7");println();
+    for n in 14usize..16 {
+        let mut g=[0usize;19];
+        let mut out=[0usize;11];
+        add(&mut g,7,0);add(&mut g,8,1);add(&mut g,7,8);
+        for i in 9usize..n {add(&mut g,7,i);add(&mut g,8,i);}
+        missing(&mut g,n,9,31,0,&mut out);
+        print_uint((n-9) as u64);
+        for i in 0usize..11 {print_str(" ");print_uint(out[i] as u64);}
+        println();
+        let mut sum=0usize;
+        for i in 3usize..11 {sum+=out[i];}
+        assert out[0]>out[1] && out[1]>0 && sum==out[1] && out[2]==0;
+    }
+    0
+}
+// Example with six common nonneighbors, no K9 and a qualifying eight.
+// No embedding or prescription is assumed for this test.
+fn six_case(g:&mut [usize]){
+    add(&mut g,7,0);add(&mut g,8,1);add(&mut g,7,8);
+    for i in 9usize..15 {
+        for j in 2usize..9 {add(&mut g,i,j);}
+        add(&mut g,i,17);add(&mut g,i,18);
+    }
+    for j in 0usize..7 {add(&mut g,15,j);add(&mut g,16,j);}
+    add(&mut g,17,0);add(&mut g,18,0);add(&mut g,18,1);
+}
+#[test]
+fn witness_controls(){
+    let mut g=[0usize;19];
+    six_case(&mut g);
+    assert valid(&g,15) && !independent(&g,524287,9);
+    assert independent(&g,524287,8) && best(&g)==6;
+    add(&mut g,1,17);
+    assert !valid(&g,15) && best(&g)==7;
+    add(&mut g,2,17);
+    assert best(&g)==8;
+    add(&mut g,9,15);
+    assert best(&g)==56;
+}
+#[test]
+fn clique_controls(){
+    let mut g=[0usize;19];
+    six_case(&mut g);
+    // Make vertex 0 complete in A to the eight vertices 9 through 16.
+    for i in 15usize..17 {
+        g[0]=g[0]^bit(i);g[i]=g[i]^bit(0);
+    }
+    assert independent(&g,524287,9);
+    let mut cycle=[0usize;19];
+    for v in 0usize..5 {add(&mut cycle,v,(v+1)%5);}
+    assert edges(&cycle,31)==5 && edges(&cycle,15)==3;
+    assert independent(&cycle,31,2) && !independent(&cycle,31,3);
+}

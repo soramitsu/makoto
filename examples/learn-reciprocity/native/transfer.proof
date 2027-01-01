@@ -1,0 +1,318 @@
+; The numeric equality test is both sound and complete. Split on the
+; sign of a gap, retaining the actual natural witness in each branch.
+(def TrDecision (-> Nat Nat Prop)
+  (fn a Nat b Nat (Pi Q Prop
+    (-> (-> (E a b) (E (CbMatches a b) 1) Q)
+        (-> (Not (E a b)) (E (CbMatches a b) 0) Q) Q))))
+(thm TrDiag (Pi a Nat (E (CbMatches a a) 1))
+  (fn a Nat
+    (let e (T (CbSub a a) (CbSub (add 0 a) a) 0
+              (C (fn x Nat (CbSub x a)) a (add 0 a) (S (add 0 a) a (plusLeft a)))
+              (subCancel 0 a))
+      (C (fn x Nat (CbIfZero x (CbIfZero x 1 0) 0)) (CbSub a a) 0 e))))
+(thm TrSame (Pi a Nat (TrDecision a a))
+  (fn a Nat Q Prop yes (-> (E a a) (E (CbMatches a a) 1) Q)
+       no (-> (Not (E a a)) (E (CbMatches a a) 0) Q)
+    (yes (R a) (TrDiag a))))
+(thm TrDiff (Pi a Nat b Nat
+    (-> (Not (E a b)) (E (CbMatches a b) 0) (TrDecision a b)))
+  (fn a Nat b Nat ne (Not (E a b)) eq (E (CbMatches a b) 0)
+      Q Prop yes (-> (E a b) (E (CbMatches a b) 1) Q)
+      no (-> (Not (E a b)) (E (CbMatches a b) 0) Q)
+    (no ne eq)))
+(thm TrIfZero (Pi a Nat (E (CbIfZero a 0 0) 0))
+  (cases (fn a Nat (E (CbIfZero a 0 0) 0)) (R 0) (fn a Nat (R 0))))
+(thm TrGap (Pi b Nat k Nat (Not (E (add (succ k) b) b)))
+  (fn b Nat k Nat e (E (add (succ k) b) b)
+    (posNotZero k (plusCancel (succ k) 0 b
+      (T (add (succ k) b) b (add 0 b) e (S (add 0 b) b (plusLeft b)))))))
+(thm TrAbove (Pi b Nat k Nat (TrDecision (add k b) b))
+  (fn b Nat
+    (cases (fn k Nat (TrDecision (add k b) b))
+      ((S (add 0 b) b (plusLeft b)) (fn v Nat (TrDecision v b)) (TrSame b))
+      (fn k Nat
+        (let a (add (succ k) b)
+          (TrDiff a b (TrGap b k)
+            (C (fn n Nat (CbIfZero n (CbIfZero (CbSub b a) 1 0) 0))
+              (CbSub a b) (succ k) (subCancel (succ k) b))))))))
+(thm TrBelow (Pi a Nat k Nat (TrDecision a (add k a)))
+  (fn a Nat
+    (cases (fn k Nat (TrDecision a (add k a)))
+      ((S (add 0 a) a (plusLeft a)) (TrDecision a) (TrSame a))
+      (fn k Nat
+        (let b (add (succ k) a)
+          (TrDiff a b (fn e (E a b) (TrGap a k (S a b e)))
+            (T (CbMatches a b) (CbIfZero (CbSub a b) 0 0) 0
+              (C (fn n Nat (CbIfZero (CbSub a b) (CbIfZero n 1 0) 0))
+                (CbSub b a) (succ k) (subCancel (succ k) a))
+              (TrIfZero (CbSub a b)))))))))
+(thm TrDec (Pi a Nat b Nat (TrDecision a b))
+  (fn a Nat b Nat
+    (diffCases a b (TrDecision a b)
+      (fn k Nat e (E a (add k b))
+        ((S a (add k b) e) (fn v Nat (TrDecision v b)) (TrAbove b k)))
+      (fn k Nat e (E b (add k a))
+        ((S b (add k a) e) (TrDecision a) (TrBelow a k))))))
+(thm TrHit (Pi a Nat b Nat (-> (E a b) (E (CbMatches a b) 1)))
+  (fn a Nat b Nat e (E a b)
+    (e (fn n Nat (E (CbMatches a n) 1)) (TrDiag a))))
+(thm TrMiss (Pi a Nat b Nat (-> (Not (E a b)) (E (CbMatches a b) 0)))
+  (fn a Nat b Nat ne (Not (E a b))
+    (TrDec a b (E (CbMatches a b) 0)
+      (fn e (E a b) h (E (CbMatches a b) 1) (absurd (E (CbMatches a b) 0) (ne e)))
+      (fn e (Not (E a b)) h (E (CbMatches a b) 0) h))))
+
+; Sum over the canonical representatives [0,n). The two lemmas below
+; count a single point and allow a disjoint union to be counted pointwise.
+(def TrSum (-> (-> Nat Nat) Nat Nat)
+  (fn f (-> Nat Nat) (rec (fn i Nat Nat) 0 (fn i Nat t Nat (add t (f i))))))
+(thm TrTop (Pi n Nat (Lt n (succ n)))
+  (fn n Nat
+    (gap n (succ n) 0 (C succ n (add 0 n) (S (add 0 n) n (plusLeft n))))))
+(thm TrNe (Pi i Nat n Nat (-> (Lt i n) (Not (E i n))))
+  (fn i Nat n Nat h (Lt i n) e (E i n)
+    (ltSelf n (e (fn k Nat (Lt k n)) h))))
+(thm TrSumZero
+  (Pi f (-> Nat Nat) n Nat
+    (-> (Pi i Nat (-> (Lt i n) (E (f i) 0))) (E (TrSum f n) 0)))
+  (fn f (-> Nat Nat)
+    (let below (fn n Nat (Pi i Nat (-> (Lt i n) (E (f i) 0))))
+    (ind (fn n Nat (-> (below n) (E (TrSum f n) 0)))
+      (fn h (below 0) (R 0))
+      (fn n Nat ih (-> (below n) (E (TrSum f n) 0)) h (below (succ n))
+        (plusZip (TrSum f n) (f n) 0 0
+          (ih (fn i Nat hi (Lt i n) (h i (ltMore i n hi))))
+          (h n (TrTop n))))))))
+(def TrDelta (-> Nat Nat Nat) (fn k Nat i Nat (CbMatches i k)))
+(thm TrCount (Pi k Nat j Nat (E (TrSum (TrDelta k) (succ (add j k))) 1))
+  (fn k Nat
+    (let f (TrDelta k)
+    (let one (fn n Nat (E (TrSum f (succ n)) 1))
+    (ind (fn j Nat (one (add j k)))
+      ((S (add 0 k) k (plusLeft k)) one
+        (plusZip (TrSum f k) (f k) 0 1
+          (TrSumZero f k (fn i Nat h (Lt i k) (TrMiss i k (TrNe i k h))))
+          (TrDiag k)))
+      (fn j Nat ih (one (add j k))
+        (let n (succ (add j k))
+          ((S (add (succ j) k) n (plusSucc j k)) one
+            (plusZip (TrSum f n) (f n) 1 0 ih
+              (TrMiss n k (fn e (E n k)
+                (TrNe k n (gap k n j (R n)) (S n k e)))))))))))))
+(thm TrDeltaCount (Pi k Nat n Nat (-> (Lt k n) (E (TrSum (TrDelta k) n) 1)))
+  (fn k Nat n Nat h (Lt k n)
+    (let one (fn t Nat (E (TrSum (TrDelta k) t) 1))
+      (h (one n) (fn j Nat e (E n (succ (add j k)))
+        ((S n (succ (add j k)) e) one (TrCount k j)))))))
+(thm TrInter (Pi a Nat b Nat c Nat d Nat
+    (E (add (add a b) (add c d)) (add (add a c) (add b d))))
+  (fn a Nat b Nat c Nat d Nat
+    (T (add (add a b) (add c d)) (add (add (add a b) c) d) (add (add a c) (add b d))
+      (S (add (add (add a b) c) d) (add (add a b) (add c d)) (plusAssoc (add a b) c d))
+      (T (add (add (add a b) c) d) (add (add (add a c) b) d) (add (add a c) (add b d))
+        (C (fn z Nat (add z d)) (add (add a b) c) (add (add a c) b) (plusSwap a b c))
+        (plusAssoc (add a c) b d)))))
+(thm TrSumPair
+  (Pi f (-> Nat Nat) g (-> Nat Nat) h (-> Nat Nat) n Nat
+    (-> (Pi i Nat (-> (Lt i n) (E (f i) (add (g i) (h i)))))
+        (E (TrSum f n) (add (TrSum g n) (TrSum h n)))))
+  (fn f (-> Nat Nat) g (-> Nat Nat) h (-> Nat Nat)
+    (let below (fn n Nat (Pi i Nat (-> (Lt i n) (E (f i) (add (g i) (h i))))))
+    (let goal (fn n Nat (E (TrSum f n) (add (TrSum g n) (TrSum h n))))
+    (ind (fn n Nat (-> (below n) (goal n)))
+      (fn e (below 0) (R 0))
+      (fn n Nat ih (-> (below n) (goal n)) e (below (succ n))
+        (let a (TrSum g n)
+        (let b (TrSum h n)
+          (T (TrSum f (succ n)) (add (add a b) (add (g n) (h n)))
+            (add (TrSum g (succ n)) (TrSum h (succ n)))
+            (plusZip (TrSum f n) (f n) (add a b) (add (g n) (h n))
+              (ih (fn i Nat hi (Lt i n) (e i (ltMore i n hi))))
+              (e n (TrTop n)))
+            (TrInter a b (g n) (h n)))))))))))
+
+; The abstract square-root predicate includes membership in the prime
+; subfield. For each numeric input i the natural multiple i is a witness.
+(def TrR (Pi p Nat h (Lt 0 p) (-> (Fin p) Prop))
+  (fn p Nat h (Lt 0 p)
+    (sqRoot (Fin p) (Reduce p h 0) (Reduce p h 1) (FAdd p h) (FMul p h))))
+(thm TrMake (Pi p Nat h (Lt 0 p) i Nat
+    (-> (ModEq p (mul i i) 3) (TrR p h (Reduce p h i))))
+  (fn p Nat h (Lt 0 p) i Nat e (ModEq p (mul i i) 3)
+    (let F (Fin p)
+    (let f (Reduce p h)
+    (let cast (sqCast F (f 0) (f 1) (FAdd p h))
+    (let t (FMul p h (f i) (f i))
+      (pair (sqNatural F cast (f i)) (Eq F t (cast 3))
+        (witness Nat (fn n Nat (Eq F (f i) (cast n))) i
+          (symm F (cast i) (f i) (finCast p h i)))
+        (trans F t (f (mul i i)) (cast 3)
+          (FTimes p h i i)
+          (trans F (f (mul i i)) (f 3) (cast 3)
+            (reduceEq p h (mul i i) 3 e)
+            (symm F (cast 3) (f 3) (finCast p h 3)))))))))))
+(thm TrRead (Pi p Nat h (Lt 0 p) i Nat
+    (-> (TrR p h (Reduce p h i)) (ModEq p (mul i i) 3)))
+  (fn p Nat h (Lt 0 p) i Nat root (TrR p h (Reduce p h i))
+    (let F (Fin p)
+    (let f (Reduce p h)
+    (let cast (sqCast F (f 0) (f 1) (FAdd p h))
+    (let t (FMul p h (f i) (f i))
+      (cong F Nat (Rep p) (f (mul i i)) (f 3)
+        (trans F (f (mul i i)) t (f 3)
+          (symm F t (f (mul i i)) (FTimes p h i i))
+          (trans F t (cast 3) (f 3)
+            (right (sqNatural F cast (f i)) (Eq F t (cast 3)) root)
+            (finCast p h 3))))))))))
+(thm TrYes (Pi p Nat h (Lt 0 p) i Nat
+    (-> (TrR p h (Reduce p h i)) (E (SquareRoot p i) 1)))
+  (fn p Nat h (Lt 0 p) i Nat root (TrR p h (Reduce p h i))
+    (TrHit (CbMod p (mul i i)) (CbMod p 3) (TrRead p h i root))))
+(thm TrNo (Pi p Nat h (Lt 0 p) i Nat
+    (-> (Not (TrR p h (Reduce p h i))) (E (SquareRoot p i) 0)))
+  (fn p Nat h (Lt 0 p) i Nat no (Not (TrR p h (Reduce p h i)))
+    (TrMiss (CbMod p (mul i i)) (CbMod p 3)
+      (fn e (ModEq p (mul i i) 3) (no (TrMake p h i e))))))
+(thm TrNone (Pi p Nat h (Lt 0 p)
+    (-> (sqNone (Fin p) (TrR p h)) (E (SquareRoots p) 0)))
+  (fn p Nat h (Lt 0 p) none (sqNone (Fin p) (TrR p h))
+    (TrSumZero (SquareRoot p) p
+      (fn i Nat hi (Lt i p) (TrNo p h i (none (Reduce p h i)))))))
+
+; Equality of field elements is equivalent to equality of representatives
+; for i below p. This bound matters when pulling back the two roots.
+(thm TrToFin (Pi p Nat h (Lt 0 p) i Nat hi (Lt i p) x (Fin p)
+    (-> (E i (Rep p x)) (Eq (Fin p) (Reduce p h i) x)))
+  (fn p Nat h (Lt 0 p) i Nat hi (Lt i p) x (Fin p) e (E i (Rep p x))
+    (finExt p (Reduce p h i) x (T (CbMod p i) i (Rep p x) (modSmall p i hi) e))))
+(thm TrFromFin (Pi p Nat h (Lt 0 p) i Nat hi (Lt i p) x (Fin p)
+    (-> (Eq (Fin p) (Reduce p h i) x) (E i (Rep p x))))
+  (fn p Nat h (Lt 0 p) i Nat hi (Lt i p) x (Fin p) e (Eq (Fin p) (Reduce p h i) x)
+    (T i (CbMod p i) (Rep p x)
+      (S (CbMod p i) i (modSmall p i hi))
+      (cong (Fin p) Nat (Rep p) (Reduce p h i) x e))))
+
+(def TrCover (Pi p Nat h (Lt 0 p) (-> (Fin p) (Fin p) Prop))
+  (fn p Nat h (Lt 0 p) x (Fin p) y (Fin p)
+    (Pi t (Fin p) (-> (TrR p h t) (Or (Eq (Fin p) t x) (Eq (Fin p) t y))))))
+(def TrPair (Pi p Nat h (Lt 0 p) (-> (Fin p) (Fin p) Prop))
+  (fn p Nat h (Lt 0 p) x (Fin p) y (Fin p)
+    (And (Not (Eq (Fin p) x y))
+      (And (TrR p h x) (And (TrR p h y) (TrCover p h x y))))))
+(thm TrPoint
+  (Pi p Nat h (Lt 0 p) x (Fin p) y (Fin p)
+      ne (Not (Eq (Fin p) x y)) rx (TrR p h x) ry (TrR p h y) cover (TrCover p h x y)
+      i Nat hi (Lt i p)
+    (E (SquareRoot p i) (add (TrDelta (Rep p x) i) (TrDelta (Rep p y) i))))
+  (fn p Nat h (Lt 0 p) x (Fin p) y (Fin p)
+      ne (Not (Eq (Fin p) x y)) rx (TrR p h x) ry (TrR p h y) cover (TrCover p h x y)
+      i Nat hi (Lt i p)
+    (let F (Fin p)
+    (let t (Reduce p h i)
+    (let a (Rep p x)
+    (let b (Rep p y)
+    (let u (CbMatches i a)
+    (let v (CbMatches i b)
+    (let goal (E (SquareRoot p i) (add u v))
+      (TrDec i a goal
+        (fn ex (E i a) one (E u 1)
+          (let xt (symm F t x (TrToFin p h i hi x ex))
+          (let zero (TrMiss i b
+            (fn ey (E i b) (ne (trans F x t y xt (TrToFin p h i hi y ey)))))
+            (T (SquareRoot p i) 1 (add u v)
+              (TrYes p h i (xt (TrR p h) rx))
+              (S (add u v) 1 (plusZip u v 1 0 one zero))))))
+        (fn nx (Not (E i a)) zero (E u 0)
+          (TrDec i b goal
+            (fn ey (E i b) one (E v 1)
+              (T (SquareRoot p i) 1 (add u v)
+                (TrYes p h i ((symm F t y (TrToFin p h i hi y ey)) (TrR p h) ry))
+                (S (add u v) 1 (plusZip u v 0 1 zero one))))
+            (fn ny (Not (E i b)) miss (E v 0)
+              (T (SquareRoot p i) 0 (add u v)
+                (TrNo p h i
+                  (fn r (TrR p h t)
+                    (cover t r False
+                      (fn e (Eq F t x) (nx (TrFromFin p h i hi x e)))
+                      (fn e (Eq F t y) (ny (TrFromFin p h i hi y e))))))
+                (S (add u v) 0 (plusZip u v 0 0 zero miss))))))))))))))))
+
+(thm TrTwo (Pi p Nat h (Lt 0 p)
+    (-> (sqTwo (Fin p) (TrR p h)) (E (SquareRoots p) 2)))
+  (fn p Nat h (Lt 0 p) two (sqTwo (Fin p) (TrR p h))
+    (let F (Fin p)
+    (let goal (E (SquareRoots p) 2)
+    (let root (TrR p h)
+    (two goal (fn x F rest (Exists F (TrPair p h x))
+      (rest goal (fn y F packed (TrPair p h x y)
+        (let cover (TrCover p h x y)
+        (let g (TrDelta (Rep p x))
+        (let k (TrDelta (Rep p y))
+        (packed goal
+          (fn ne (Not (Eq F x y)) tail (And (root x) (And (root y) cover))
+            (tail goal (fn rx (root x) both (And (root y) cover)
+              (both goal (fn ry (root y) all cover
+                (T (SquareRoots p) (add (TrSum g p) (TrSum k p)) 2
+                  (TrSumPair (SquareRoot p) g k p (TrPoint p h x y ne rx ry all))
+                  (plusZip (TrSum g p) (TrSum k p) 1 1
+                    (TrDeltaCount (Rep p x) p (repSmall p x))
+                    (TrDeltaCount (Rep p y) p (repSmall p y))))))))))))))))))))))
+
+; A decomposition p = 12*n + r determines the computed remainder once
+; r is itself fixed by reduction. Only the four small r need evaluation.
+(thm TrResidue (Pi p Nat r Nat
+    (-> (Residue p r) (E (CbMod 12 r) r) (E (CbMod 12 p) r)))
+  (fn p Nat r Nat hr (Residue p r) small (E (CbMod 12 r) r)
+    (let m (CbMod 12)
+      (hr (E (m p) r)
+        (fn n Nat e (E p (add (mul 12 n) r))
+          (let a (mul 12 n)
+          (let zero (T (m a) (m (mul n 12)) 0
+                      (C m a (mul n 12) (timesComm 12 n)) (modMultiple 12 n))
+            (T (m p) (m (add a r)) r (C m p (add a r) e)
+              (T (m (add a r)) (m (add 0 r)) r
+                (modAddRight 12 a 0 r zero)
+                (T (m (add 0 r)) (m r) r (C m (add 0 r) r (plusLeft r)) small))))))))))
+(def TrScore (-> Nat Nat)
+  (fn r Nat (mul 2 (add (CbMatches r 1) (CbMatches r 11)))))
+(thm TrRule (Pi p Nat n2 (Not (E p 2)) n3 (Not (E p 3)) r Nat
+    (-> (Residue p r) (E (CbMod 12 r) r) (E (SquareRule p) (TrScore r))))
+  (fn p Nat n2 (Not (E p 2)) n3 (Not (E p 3)) r Nat hr (Residue p r) small (E (CbMod 12 r) r)
+    (T (SquareRule p) (add 0 (TrScore r)) (TrScore r)
+      (plusZip (add (CbMatches p 2) (CbMatches p 3)) (TrScore (CbMod 12 p)) 0 (TrScore r)
+        (plusZip (CbMatches p 2) (CbMatches p 3) 0 0 (TrMiss p 2 n2) (TrMiss p 3 n3))
+        (C TrScore (CbMod 12 p) r (TrResidue p r hr small)))
+      (plusLeft (TrScore r)))))
+
+(thm TrExact (Pi p Nat hp (Prime p)
+    (let h (primePos p hp)
+      (-> (Not (E p 2)) (Not (E p 3))
+          (sqOutcome (Fin p) (Reduce p h 0) (Reduce p h 1) (FAdd p h) (FMul p h) p)
+          (SquareExact p))))
+  (fn p Nat hp (Prime p) n2 (Not (E p 2)) n3 (Not (E p 3))
+    (let h (primePos p hp)
+    (let F (Fin p)
+    (let a (Residue p 1)
+    (let b (Residue p 5)
+    (let c (Residue p 7)
+    (let d (Residue p 11)
+    (let pos (-> (Or a d) (sqTwo F (TrR p h)))
+    (let neg (-> (Or b c) (sqNone F (TrR p h)))
+    (let goal (SquareExact p)
+    (let rule (TrRule p n2 n3)
+    (let finish (fn r Nat hr (Residue p r) cnt (E (SquareRoots p) (TrScore r)) small (E (CbMod 12 r) r)
+      (T (SquareRoots p) (TrScore r) (SquareRule p) cnt
+        (S (SquareRule p) (TrScore r) (rule r hr small))))
+    (fn outcome (And pos neg)
+      (outcome goal (fn yes pos no neg
+        (let hit (fn e (Or a d) (TrTwo p h (yes e)))
+        (let miss (fn e (Or b c) (TrNone p h (no e)))
+          (primeResidues p hp n2 n3 goal
+            (fn e a (finish 1 e (hit (inl a d e)) (R 1)))
+            (fn rest (Or b (Or c d))
+              (rest goal
+                (fn e b (finish 5 e (miss (inl b c e)) (R 5)))
+                (fn tail (Or c d)
+                  (tail goal
+                    (fn e c (finish 7 e (miss (inr b c e)) (R 7)))
+                    (fn e d (finish 11 e (hit (inr a d e)) (R 11))))))))))))))))))))))))))

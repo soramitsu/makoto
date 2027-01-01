@@ -1,0 +1,599 @@
+// Search for 42-vertex graphs without forbidden 5-sets that do not come
+// from the graphs in diverse.csv. No start here uses one of them.
+//
+// A rotation turns blocks of k vertices and fixes the rest. Edges that it
+// carries to one another form an orbit and always share a colour.
+pub struct Orbits { ends: Vec<usize>, pub first: Vec<usize> }
+
+pub fn turn(k: usize, blocks: usize, v: usize) -> usize {
+    if v >= k*blocks { return v; }
+    let base = v/k*k;
+    base+(v-base+1)%k
+}
+
+pub fn orbits(n: usize, k: usize, blocks: usize) -> Orbits uses alloc {
+    assert k > 0 && k*blocks <= n && n <= 63;
+    let mut seen = [0u64;64];
+    let mut o = Orbits { ends: vec_new(), first: vec_new() };
+    assert vec_try_reserve(&mut o.ends,n*(n-1)/2) && vec_try_reserve(&mut o.first,n*(n-1)/2+1);
+    for u in 0usize..n {
+        for v in (u+1)..n {
+            if (seen[u] >> (v as u32)) & 1 != 0 { continue; }
+            vec_push(&mut o.first,o.ends.len());
+            let mut a = u;
+            let mut b = v;
+            while (seen[a] >> (b as u32)) & 1 == 0 {
+                seen[a] = seen[a] | (1u64 << (b as u32));
+                vec_push(&mut o.ends,64*a+b);
+                let x = turn(k,blocks,a);
+                let y = turn(k,blocks,b);
+                a = if x < y { x } else { y };
+                b = if x < y { y } else { x };
+            }
+        }
+    }
+    vec_push(&mut o.first,o.ends.len());
+    assert o.ends.len() == n*(n-1)/2;
+    o
+}
+
+pub fn colour(n: usize, o: &Orbits, rng: &mut [u64], adj: &mut [u64]) {
+    for i in 0usize..adj.len() { adj[i] = 0; }
+    for i in 0usize..(o.first.len()-1) {
+        if history::word(&mut rng) >> 63 == 0 { continue; }
+        for j in o.first[i]..o.first[i+1] {
+            let u = o.ends[j]/64;
+            let v = o.ends[j]%64;
+            adj[u] = adj[u] | (1u64 << (v as u32));
+            adj[v] = adj[v] | (1u64 << (u as u32));
+        }
+    }
+    assert direct::valid(n,&adj);
+}
+
+fn flip_orbit(rows: &mut [u64], o: &Orbits, i: usize) {
+    for j in o.first[i]..o.first[i+1] { flip::flip(&mut rows,o.ends[j]/64,o.ends[j]%64); }
+}
+
+// flip::tabu with a whole orbit recoloured in each step.
+pub fn tabu(n: usize, adj: &mut [u64], o: &Orbits, count: u64, steps: usize, rng: &mut [u64]) -> u64 {
+    let mut rows = [0u64;128];
+    let mut held = [0usize;2048];
+    flip::load(n,&adj,&mut rows);
+    let mut now = count as i64;
+    let mut best = now;
+    for step in 1usize..(steps+1) {
+        if best == 0 { break; }
+        let mut chosen = false;
+        let mut top = 0i64;
+        let mut ties = 0u64;
+        let mut at = 0usize;
+        for i in 0usize..(o.first.len()-1) {
+            let mut d = 0i64;
+            for j in o.first[i]..o.first[i+1] {
+                let u = o.ends[j]/64;
+                let v = o.ends[j]%64;
+                d += flip::delta(&rows,u,v);
+                flip::flip(&mut rows,u,v);
+            }
+            flip_orbit(&mut rows,&o,i);
+            if held[i] >= step && now+d >= best { continue; }
+            if !chosen || d < top {
+                chosen = true;
+                top = d;
+                ties = 0;
+            }
+            if d == top {
+                ties += 1;
+                if history::word(&mut rng)%ties == 0 { at = i; }
+            }
+        }
+        if !chosen { continue; }
+        flip_orbit(&mut rows,&o,at);
+        now += top;
+        assert now >= 0;
+        held[at] = step+8+((history::word(&mut rng)%16) as usize);
+        if now < best {
+            best = now;
+            for i in 0usize..n { adj[i] = rows[i]; }
+        }
+    }
+    best as u64
+}
+
+// Delete vertices, each time one that lies in the most forbidden 5-sets,
+// until none is left or the graph has goal vertices. Return the order.
+pub fn trim(n: usize, adj: &mut [u64], goal: usize) -> usize uses alloc {
+    let mut left = n;
+    let mut less = [0u64;64];
+    let mut most = 1u64;
+    while most > 0 && left > goal {
+        let bad = diverse::forbidden(left,&adj);
+        most = 0;
+        let mut gone = 0usize;
+        for v in 0usize..left {
+            let mut hits = 0u64;
+            for i in 0usize..bad.len() { hits += (bad[i] >> (v as u32)) & 1; }
+            if hits > most { most = hits; gone = v; }
+        }
+        if most > 0 {
+            direct::without(left,&adj,gone,&mut less);
+            for i in 0usize..64 { adj[i] = less[i]; }
+            left -= 1;
+        }
+    }
+    left
+}
+
+pub fn strip(n: usize, adj: &mut [u64]) -> usize uses alloc {
+    let left = trim(n,&mut adj,0);
+    assert direct::total(left,&adj) == Some(0u64);
+    left
+}
+
+// Climb from graphs without forbidden 5-sets to the order of the store top.
+// At each order, replace single vertices to visit up to width classes and
+// try every way to add a vertex. Return the highest order reached.
+fn rise(s: &mut diverse::Store, width: usize, top: &mut diverse::Store) -> usize uses alloc {
+    let at = s.n;
+    let mut up = diverse::store(at+1);
+    let mut i = 0usize;
+    let mut found = 0usize;
+    while i < s.keys.len() && i < width && up.keys.len() < width {
+        let mut graph = [0u64;64];
+        let mut next = [0u64;64];
+        for j in 0usize..at { graph[j] = s.rows[i*at+j]; }
+        let t = pairs::lists(at,&graph,diverse::LIMIT);
+        assert t.covered == 1u64 << (at as u32);
+        for j in 0usize..t.zero.len() {
+            if up.keys.len() >= width { break; }
+            diverse::grow(at,&graph,t.zero[j],&mut next);
+            assert direct::total(at+1,&next) == Some(0u64);
+            found += 1;
+            if at+1 == top.n { let p = diverse::keep(&mut top,&next,0); assert p.at < top.keys.len(); }
+            else { let p = diverse::keep(&mut up,&next,i); assert p.at < up.keys.len(); }
+        }
+        if found == 0 { diverse::expand(&mut s,i); }
+        i += 1;
+    }
+    if found == 0 { return at; }
+    if at+1 == top.n { return at+1; }
+    rise(&mut up,width,&mut top)
+}
+
+pub fn climb(n: usize, adj: &[u64], width: usize, top: &mut diverse::Store) -> usize uses alloc {
+    assert n < top.n && direct::total(n,&adj) == Some(0u64);
+    let mut s = diverse::store(n);
+    let p = diverse::keep(&mut s,&adj,0);
+    assert p.fresh;
+    rise(&mut s,width,&mut top)
+}
+
+
+// Replace single vertices without raising the number of forbidden 5-sets,
+// always from a class with the least number among those not yet tried. All
+// ways to add a vertex with at most one new forbidden 5-set are listed.
+// adj leaves as the best graph seen. Return its number, the classes tried
+// and the classes found. They are equal if no untried class was left.
+pub fn polish(n: usize, adj: &mut [u64], width: usize) -> [u64;3] uses alloc {
+    let mut s = diverse::store(n);
+    let mut counts: Vec<u64> = vec_new();
+    let mut open: Vec<bool> = vec_new();
+    let mut best = circulant::known(direct::total(n,&adj));
+    let p = diverse::keep(&mut s,&adj,0);
+    assert p.fresh && vec_try_reserve(&mut counts,1) && vec_try_reserve(&mut open,1);
+    vec_push(&mut counts,best);
+    vec_push(&mut open,true);
+    let mut tried = 0u64;
+    while tried < width as u64 {
+        if best == 0 { break; }
+        let mut at = s.keys.len();
+        for i in 0usize..s.keys.len() {
+            if open[i] && (at == s.keys.len() || counts[i] < counts[at]) { at = i; }
+        }
+        if at == s.keys.len() { break; }
+        open[at] = false;
+        tried += 1;
+        let now = counts[at];
+        let mut graph = [0u64;64];
+        let mut less = [0u64;64];
+        let mut next = [0u64;64];
+        for j in 0usize..n { graph[j] = s.rows[at*n+j]; }
+        let bad = diverse::forbidden(n,&graph);
+        assert bad.len() as u64 == now;
+        for w in 0usize..n {
+            let mut left = 0u64;
+            for i in 0usize..bad.len() { if (bad[i] >> (w as u32)) & 1 == 0 { left += 1; } }
+            direct::without(n,&graph,w,&mut less);
+            let t = pairs::lists(n-1,&less,diverse::LIMIT);
+            assert t.covered == 1u64 << ((n-1) as u32);
+            for j in 0usize..(t.zero.len()+t.one.len()) {
+                let clean = j < t.zero.len();
+                let total = if clean { left } else { left+1 };
+                if total > now { continue; }
+                let mask = if clean { t.zero[j] } else { t.one[j-t.zero.len()] };
+                diverse::grow(n-1,&less,mask,&mut next);
+                let q = diverse::keep(&mut s,&next,at);
+                if !q.fresh { continue; }
+                assert direct::total(n,&next) == Some(total);
+                assert vec_try_reserve(&mut counts,1) && vec_try_reserve(&mut open,1);
+                vec_push(&mut counts,total);
+                vec_push(&mut open,true);
+                if total < best {
+                    best = total;
+                    for i in 0usize..64 { adj[i] = next[i]; }
+                }
+            }
+        }
+    }
+    let found = s.keys.len() as u64;
+    [best,tried,found]
+}
+
+
+fn comma(x: u64) uses io { print_str(","); print_uint(x); }
+
+const RUNS: usize = 30;
+const PICKS: usize = 3;
+const INNER: usize = 300;
+const OUTER: usize = 1500;
+
+fn tag(count: u64, key: u64) uses io {
+    if count > 0 { return; }
+    if known::listed(key) { print_str("listed"); } else { print_str("new"); }
+}
+
+// Random new vertices up to order 42.
+fn pad(n: usize, adj: &mut [u64], rng: &mut [u64]) {
+    let mut next = [0u64;64];
+    for order in n..42 {
+        diverse::grow(order,&adj,history::word(&mut rng) >> ((64-order) as u32),&mut next);
+        for i in 0usize..64 { adj[i] = next[i]; }
+    }
+}
+
+// Symmetric search on n vertices, or every circulant with count zero if
+// k is zero. Then release the lowest classes on 42 vertices.
+fn arm(n: usize, k: usize, blocks: usize, ends: &mut diverse::Store, counts: &mut Vec<u64>) uses io, alloc {
+    let mut adj = [0u64;64];
+    let mut s = diverse::store(n);
+    let mut whole: Vec<u64> = vec_new();
+    if k > 0 {
+        let o = orbits(n,k,blocks);
+        for r in 0usize..RUNS {
+            let mut rng = [(8000000+10000*n+100*k+r) as u64];
+            colour(n,&o,&mut rng,&mut adj);
+            let first = circulant::known(direct::total(n,&adj));
+            let best = tabu(n,&mut adj,&o,first,INNER,&mut rng);
+            let p = diverse::keep(&mut s,&adj,r);
+            if p.fresh { assert vec_try_reserve(&mut whole,1); vec_push(&mut whole,best); }
+        }
+    } else {
+        let t = circulant::table(n);
+        for mask in 0usize..t.len() {
+            if circulant::known(circulant::count(n,&t,mask as u64)) != 0 { continue; }
+            if circulant::canonical(n,mask as u64) != mask as u64 { continue; }
+            direct::from_mask(n,mask as u64,&mut adj);
+            let p = diverse::keep(&mut s,&adj,0);
+            if p.fresh { assert vec_try_reserve(&mut whole,1); vec_push(&mut whole,0u64); }
+        }
+    }
+    for pick in 0usize..PICKS {
+        if pick >= whole.len() { continue; }
+        let mut at = 0usize;
+        for i in 0usize..whole.len() { if whole[i] < whole[at] { at = i; } }
+        let level = whole[at];
+        whole[at] = u64::MAX;
+        for r in 0usize..2 {
+            let mut rng = [(100*pick+r) as u64];
+            for i in 0usize..64 { adj[i] = 0; }
+            for i in 0usize..n { adj[i] = s.rows[n*at+i]; }
+            assert direct::total(n,&adj) == Some(level);
+            if n > 42 { let left = trim(n,&mut adj,42); assert left == 42; }
+            pad(n,&mut adj,&mut rng);
+            let start = circulant::known(direct::total(42,&adj));
+            let last = flip::tabu(42,&mut adj,start,OUTER,&mut rng);
+            assert direct::total(42,&adj) == Some(last);
+            let p = diverse::keep(&mut ends,&adj,n);
+            if p.fresh { assert vec_try_reserve(&mut counts,1); vec_push(&mut counts,last); }
+            print_uint(n as u64); comma(k as u64); comma(blocks as u64); comma(s.keys.len() as u64);
+            comma(level); comma(start); comma(last); comma(ends.keys[p.at]); print_str(",");
+            tag(last,ends.keys[p.at]); println();
+        }
+    }
+}
+
+// Every circulant on n vertices with count zero, up to vertex names and
+// colours. Count its one-vertex extensions, and at order 41 the classes
+// with count zero that replacing one vertex gives, itself included.
+fn perfect(n: usize) -> u64 uses io, alloc {
+    let mut adj = [0u64;64];
+    let mut s = diverse::store(n);
+    let t = circulant::table(n);
+    for mask in 0usize..t.len() {
+        if circulant::known(circulant::count(n,&t,mask as u64)) != 0 { continue; }
+        if circulant::canonical(n,mask as u64) != mask as u64 { continue; }
+        direct::from_mask(n,mask as u64,&mut adj);
+        let p = diverse::keep(&mut s,&adj,0);
+        assert p.at < s.keys.len();
+    }
+    let mut sum = 0u64;
+    for i in 0usize..s.keys.len() {
+        for j in 0usize..n { adj[j] = s.rows[n*i+j]; }
+        let found = pairs::lists(n,&adj,diverse::LIMIT);
+        assert found.covered == 1u64 << (n as u32);
+        print_uint(n as u64); comma(s.keys[i]); comma(found.zero.len() as u64); comma(found.one.len() as u64); print_str(",");
+        if n == 41 {
+            let mut near = diverse::store(n);
+            let p = diverse::keep(&mut near,&adj,0);
+            diverse::expand(&mut near,p.at);
+            print_uint(near.keys.len() as u64);
+        }
+        println();
+        sum += found.zero.len() as u64;
+    }
+    sum
+}
+
+// Rebuild the collection of diverse.csv. Different graphs can share a key,
+// so only a comparison with these rows shows that a graph is one of them.
+pub fn collection() -> diverse::Store uses alloc {
+    let mut s = diverse::store(42);
+    let mut adj = [0u64;64];
+    let mut less = [0u64;64];
+    pairs::recorded(&mut adj);
+    for v in 0usize..43 {
+        direct::without(43,&adj,v,&mut less);
+        if direct::total(42,&less) == Some(0u64) { let p = diverse::keep(&mut s,&less,0); assert p.at < 4; }
+    }
+    let mut i = 0usize;
+    while i < s.keys.len() {
+        assert known::listed(s.keys[i]);
+        diverse::expand(&mut s,i);
+        i += 1;
+    }
+    assert s.keys.len() == 280;
+    s
+}
+
+pub fn run() uses io, alloc {
+    let shapes = [42usize,1,0, 42,41,1, 42,21,2, 42,14,3, 42,7,6, 42,6,7, 43,21,2, 43,14,3,
+        44,22,2, 44,11,4, 45,15,3, 45,9,5, 48,24,2, 48,16,3, 48,12,4, 44,43,1, 37,0,0, 41,0,0];
+    let mut ends = diverse::store(42);
+    let mut counts: Vec<u64> = vec_new();
+    let mut top = diverse::store(42);
+    let mut adj = [0u64;64];
+    print_str("order,rotation,blocks,symmetric_classes,symmetric_count,start,released,key,status");
+    println();
+    for c in 0usize..18 { arm(shapes[3*c],shapes[3*c+1],shapes[3*c+2],&mut ends,&mut counts); }
+    print_str("key,released,best,tried,found,kept,climbed_to,classes_42");
+    println();
+    for pick in 0usize..6 {
+        let mut at = counts.len();
+        for i in 0usize..counts.len() {
+            if counts[i] == 0 { continue; }
+            if at == counts.len() || counts[i] < counts[at] { at = i; }
+        }
+        if at == counts.len() { break; }
+        for i in 0usize..42 { adj[i] = ends.rows[42*at+i]; }
+        print_uint(ends.keys[at]); comma(counts[at]);
+        counts[at] = u64::MAX;
+        let p = polish(42,&mut adj,60);
+        comma(p[0]); comma(p[1]); comma(p[2]);
+        let kept = strip(42,&mut adj);
+        let mut got = kept;
+        let before = top.keys.len();
+        if kept < 42 { got = climb(kept,&adj,20,&mut top); }
+        else { let q = diverse::keep(&mut top,&adj,0); assert q.at < top.keys.len(); }
+        comma(kept as u64); comma(got as u64); comma((top.keys.len()-before) as u64); println();
+    }
+    print_str("order,key,add_zero,add_one,classes_one_vertex_away");
+    println();
+    let grown = perfect(37)+perfect(41);
+    for i in 0usize..ends.keys.len() {
+        if counts[i] != 0 { continue; }
+        for j in 0usize..42 { adj[j] = ends.rows[42*i+j]; }
+        let q = diverse::keep(&mut top,&adj,0);
+        assert q.at < top.keys.len();
+    }
+    let mut base = collection();
+    let mut fresh = 0u64;
+    for i in 0usize..top.keys.len() {
+        for j in 0usize..42 { adj[j] = top.rows[42*i+j]; }
+        assert direct::total(42,&adj) == Some(0u64);
+        let q = diverse::keep(&mut base,&adj,0);
+        if !q.fresh { continue; }
+        fresh += 1;
+        let t = attach::solve(42,&adj);
+        print_str("# NEW vertices=42 key="); print_uint(top.keys[i]);
+        print_str(" add_zero="); print_uint(t.zero); print_str(" add_one="); print_uint(t.one);
+        diverse::show(42,&adj);
+    }
+    print_str("# perfect_42="); print_uint(top.keys.len() as u64);
+    print_str(" listed="); print_uint(top.keys.len() as u64-fresh);
+    print_str(" new="); print_uint(fresh);
+    print_str(" end_classes="); print_uint(ends.keys.len() as u64);
+    print_str(" circulant_extensions="); print_uint(grown);
+    println();
+}
+
+// Orbits split the edges, and a rotation maps each orbit to itself.
+#[test]
+fn orbits_are_closed_and_complete() uses alloc {
+    let shapes = [42usize,21,2,41, 42,14,3,63, 42,7,6,123, 42,1,0,861, 11,3,3,19, 9,4,2,10];
+    for c in 0usize..6 {
+        let n = shapes[4*c];
+        let k = shapes[4*c+1];
+        let blocks = shapes[4*c+2];
+        let o = orbits(n,k,blocks);
+        assert o.first.len()-1 == shapes[4*c+3];
+        let mut owner = [0usize;4096];
+        for i in 0usize..(o.first.len()-1) {
+            for j in o.first[i]..o.first[i+1] {
+                assert owner[o.ends[j]] == 0 && o.ends[j]/64 < o.ends[j]%64;
+                owner[o.ends[j]] = i+1;
+            }
+        }
+        for u in 0usize..n {
+            for v in (u+1)..n {
+                let x = turn(k,blocks,u);
+                let y = turn(k,blocks,v);
+                assert owner[64*u+v] > 0 && x != y;
+                assert owner[64*u+v] == if x < y { owner[64*x+y] } else { owner[64*y+x] };
+            }
+        }
+    }
+}
+
+// With blocks of one vertex the search is the plain one, step for step.
+#[test]
+fn trivial_symmetry_repeats_the_plain_search() uses alloc {
+    let o = orbits(20,1,0);
+    for r in 0u64..4 {
+        let mut rng = [r+3];
+        let mut a = [0u64;64];
+        let mut b = [0u64;64];
+        colour(20,&o,&mut rng,&mut a);
+        for i in 0usize..20 { a[i] = a[i] | (((1u64 << 9)-1)^((1u64 << (i as u32)) & ((1u64 << 9)-1))); }
+        for i in 0usize..20 { for j in 0usize..20 { if (a[i] >> (j as u32)) & 1 != 0 { a[j] = a[j] | (1u64 << (i as u32)); } } }
+        for i in 0usize..20 { a[i] = a[i] & (u64::MAX^(1u64 << (i as u32))); b[i] = a[i]; }
+        let first = circulant::known(direct::total(20,&a));
+        assert first > 100;
+        let mut left = [r+90];
+        let mut right = [r+90];
+        let x = tabu(20,&mut a,&o,first,3,&mut left);
+        let y = flip::tabu(20,&mut b,first,3,&mut right);
+        assert x == y && x < first && left[0] == right[0];
+        for i in 0usize..20 { assert a[i] == b[i]; }
+        assert direct::total(20,&a) == Some(x);
+    }
+}
+
+#[test]
+fn symmetric_search_keeps_the_symmetry_and_the_count() uses alloc {
+    let shapes = [7usize,4, 9,3, 13,2];
+    for c in 0usize..3 {
+        let k = shapes[2*c];
+        let blocks = shapes[2*c+1];
+        let o = orbits(30,k,blocks);
+        let mut rng = [17u64];
+        let mut adj = [0u64;64];
+        colour(30,&o,&mut rng,&mut adj);
+        let first = circulant::known(direct::total(30,&adj));
+        let best = tabu(30,&mut adj,&o,first,12,&mut rng);
+        assert best < first && direct::total(30,&adj) == Some(best);
+        for u in 0usize..30 {
+            for v in 0usize..30 {
+                let x = turn(k,blocks,u);
+                let y = turn(k,blocks,v);
+                assert (adj[u] >> (v as u32)) & 1 == (adj[x] >> (y as u32)) & 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn stripping_removes_every_forbidden_set() uses alloc {
+    let mut adj = [0u64;64];
+    for i in 0usize..9 { adj[i] = 511^(1u64 << (i as u32)); }
+    assert strip(9,&mut adj) == 4;
+    direct::paley(37,&mut adj);
+    assert strip(37,&mut adj) == 37;
+    pairs::recorded(&mut adj);
+    assert strip(43,&mut adj) == 42 && known::listed(diverse::key(42,&adj));
+}
+
+// Positive control for the whole repair. Two vertices are deleted from a
+// known graph, and the climb must return to order 42.
+#[test]
+fn a_climb_recovers_a_known_graph() uses alloc {
+    let mut adj = [0u64;64];
+    let mut less = [0u64;64];
+    pairs::recorded(&mut adj);
+    assert strip(43,&mut adj) == 42;
+    let whole = diverse::key(42,&adj);
+    direct::without(42,&adj,30,&mut less);
+    direct::without(41,&less,11,&mut adj);
+    let mut top = diverse::store(42);
+    assert climb(40,&adj,0,&mut top) == 40 && top.keys.len() == 0;
+    assert climb(40,&adj,50,&mut top) == 42;
+    let mut seen = false;
+    for i in 0usize..top.keys.len() {
+        assert known::listed(top.keys[i]);
+        if top.keys[i] == whole { seen = true; }
+    }
+    assert seen;
+}
+
+#[test]
+fn the_key_list_accepts_only_its_graphs() uses alloc {
+    let mut adj = [0u64;64];
+    let mut other = [0u64;64];
+    pairs::recorded(&mut adj);
+    assert strip(43,&mut adj) == 42;
+    for i in 0usize..42 {
+        for j in 0usize..42 {
+            if i != j && (adj[i] >> (j as u32)) & 1 == 0 {
+                other[(5*i+8)%42] = other[(5*i+8)%42] | (1u64 << (((5*j+8)%42) as u32));
+            }
+        }
+    }
+    assert direct::valid(42,&other) && known::listed(diverse::key(42,&other));
+    other[0] = other[0]^2;
+    other[1] = other[1]^1;
+    assert !known::listed(diverse::key(42,&other));
+    let o = orbits(42,1,0);
+    let mut rng = [3u64];
+    colour(42,&o,&mut rng,&mut other);
+    assert !known::listed(diverse::key(42,&other)) && !known::listed(0);
+}
+
+// One vertex of a known graph gets random edges. The exact descent must
+// undo the damage, and must leave a perfect graph alone.
+#[test]
+fn an_exact_descent_repairs_a_vertex() uses alloc {
+    let mut adj = [0u64;64];
+    let mut less = [0u64;64];
+    let mut next = [0u64;64];
+    pairs::recorded(&mut adj);
+    assert strip(43,&mut adj) == 42;
+    let same = polish(42,&mut adj,5);
+    assert same[0] == 0 && same[1] == 0 && same[2] == 1;
+    direct::without(42,&adj,19,&mut less);
+    diverse::grow(41,&less,0x15a5a5a5a5,&mut next);
+    let damage = circulant::known(direct::total(42,&next));
+    assert damage > 5;
+    let none = polish(42,&mut next,0);
+    assert none[0] == damage && none[1] == 0;
+    let done = polish(42,&mut next,1);
+    assert done[0] == 0 && done[1] == 1 && direct::total(42,&next) == Some(0u64);
+    assert known::listed(diverse::key(42,&next));
+}
+
+// Without a width limit, a climb of two orders finds exactly the graphs
+// that all assignments to two new vertices give.
+#[test]
+fn a_climb_matches_direct_enumeration() uses alloc {
+    let mut adj = [0u64;64];
+    let mut middle = [0u64;64];
+    let mut next = [0u64;64];
+    direct::from_mask(6,1,&mut adj);
+    let mut top = diverse::store(8);
+    assert climb(6,&adj,5000,&mut top) == 8;
+    let mut again = diverse::store(8);
+    for x in 0u64..64 {
+        diverse::grow(6,&adj,x,&mut middle);
+        if direct::total(7,&middle) != Some(0u64) { continue; }
+        for y in 0u64..128 {
+            diverse::grow(7,&middle,y,&mut next);
+            if direct::total(8,&next) != Some(0u64) { continue; }
+            let p = diverse::keep(&mut again,&next,0);
+            assert p.at < again.keys.len();
+        }
+    }
+    assert again.keys.len() > 50 && top.keys.len() == again.keys.len();
+    for i in 0usize..top.keys.len() {
+        let p = diverse::keep(&mut again,&top.rows[8*i..8*i+8],0);
+        assert !p.fresh;
+    }
+}

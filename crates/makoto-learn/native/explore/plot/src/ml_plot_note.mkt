@@ -1,0 +1,124 @@
+use ml_geometry::{Point, Rect};
+use ml_label::{Anchor, Baseline, font_for};
+use ml_markup::markup_in;
+use ml_paint::{outlined, pen};
+use ml_path::Path;
+use ml_plot_model::{Kind, Mark};
+use ml_plot_plan::{Role, Spot, Written, around, quad, spot_of, straight_spot, write};
+use ml_plot_theme::face;
+use ml_real::{clamp, max, min};
+use ml_shapes::arrow;
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The point of a note on the page, or a NaN where the plot does not show it.
+fn target(c: &Cell, marks: &[Mark], i: usize) -> Point {
+    let nowhere = Point { x: 0.0 / 0.0, y: 0.0 };
+    if i >= marks.len() || marks[i].panel != c.panel || marks[i].kind != Kind::Note {
+        return nowhere;
+    }
+    let p = spot_of(&c, number(&marks[i].x, 0), number(&marks[i].y, 0));
+    let r = c.plot;
+    let slack = 0.01;
+    if p.x >= r.left - slack
+        && p.x <= r.right + slack
+        && p.y >= r.bottom - slack
+        && p.y <= r.top + slack {
+        return p;
+    }
+    nowhere
+}
+
+/// Where the text of a note with an offset is anchored.
+fn moved(p: Point, dx: f64, dy: f64) -> Spot {
+    let anchor = if dx < 0.0 {
+        Anchor::Right
+    } else {
+        if dx == 0.0 && dy != 0.0 { Anchor::Center } else { Anchor::Left }
+    };
+    let steep = f64_abs(dy) > 0.6 * f64_abs(dx);
+    let baseline = if !steep {
+        Baseline::Middle
+    } else {
+        if dy > 0.0 { Baseline::Bottom } else { Baseline::Top }
+    };
+    straight_spot(p.x + dx, p.y + dy, anchor, baseline)
+}
+
+pub fn write_notes(c: &mut Cell, f: &Figure) -> Result<(), Error> {
+    let none: Vec<Loaded> = vec_new();
+    write_notes_in(&none, &mut c, &f)
+}
+
+pub fn write_notes_in(fonts: &[Loaded], c: &mut Cell, f: &Figure) -> Result<(), Error> {
+    let font = font_for(&fonts, face(&f.theme));
+    for i in 0..f.marks.len() {
+        let p = target(&c, &f.marks, i);
+        if p.x == p.x {
+            let label = markup_in(&fonts, font, f.theme.small, &f.marks[i].text)?;
+            let mut spot = moved(p, number(&f.marks[i].u, 0), number(&f.marks[i].v, 0));
+            let r = around(quad(&label, spot));
+            // Into the plot, the left and the upper end first.
+            let mut dx = min(c.plot.right - r.right, 0.0);
+            dx = max(dx, c.plot.left - r.left);
+            let mut dy = max(c.plot.bottom - r.bottom, 0.0);
+            dy = min(dy, c.plot.top - r.top);
+            spot.at = Point { x: spot.at.x + dx, y: spot.at.y + dy };
+            write(&mut c.texts, Role::Note, label, spot)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn draw_pointers(s: &mut Scene, f: &Figure, c: &Cell) {
+    let mut n: usize = 0;
+    let mut path = Path::new();
+    for i in 0..f.marks.len() {
+        let p = target(&c, &f.marks, i);
+        if p.x == p.x {
+            let r = note_box(&c.texts, n);
+            n = n +% 1;
+            let far = number(&f.marks[i].u, 0) != 0.0 || number(&f.marks[i].v, 0) != 0.0;
+            if far {
+                point_at(&mut path, r, p, f.theme.small, f.theme.marker);
+            }
+        }
+    }
+    s.draw(&path, outlined(f.theme.ink, pen(f.theme.ink, f.theme.axis)));
+}
+
+/// The box of the note with number `n`.
+fn note_box(texts: &[Written], n: usize) -> Rect {
+    let mut k: usize = 0;
+    for i in 0..texts.len() {
+        if texts[i].role == Role::Note {
+            if k == n {
+                return around(quad(&texts[i].label, texts[i].spot));
+            }
+            k = k +% 1;
+        }
+    }
+    Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }
+}
+
+/// Add an arrow from a box to a point, which it does not quite reach.
+fn point_at(path: &mut Path, r: Rect, p: Point, small: f64, marker: f64)
+    uses alloc
+{
+    let from = Point {
+        x: clamp(p.x, r.left - 0.2 * small, r.right + 0.2 * small),
+        y: clamp(p.y, r.bottom, r.top),
+    };
+    let dx = p.x - from.x;
+    let dy = p.y - from.y;
+    let long = f64_sqrt(dx * dx + dy * dy);
+    let short = marker / 2.0 + 0.2 * small;
+    if !(long > short + 0.5 * small) {
+        return;
+    }
+    let part = (long - short) / long;
+    let to = Point { x: from.x + part * dx, y: from.y + part * dy };
+    arrow(&mut path, from, to, 0.5 * small, 0.36 * small);
+}

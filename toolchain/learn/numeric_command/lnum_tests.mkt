@@ -1,0 +1,87 @@
+// Tests of the parts that need no package.
+use lnum_heads::Heads;
+use lpkg_options::Options;
+use write::Box;
+
+#[test]
+fn benchmark_cases_cover_both_sides_of_the_diagonal() uses alloc {
+    let rows = lnum_rows::picks(65536,256);
+    assert rows.len() == 256 && rows[0] == 0 && rows[255] == 65535;
+    let mut below = 0usize;
+    let mut above = 0usize;
+    for k in 0usize..256 {
+        if k > 0 { assert rows[k-1] < rows[k]; }
+        if rows[k]%256 < rows[k]/256 { below += 1; }
+        if rows[k]%256 > rows[k]/256 { above += 1; }
+    }
+    assert below > 80 && above > 80;
+    let few = lnum_rows::picks(12,64);
+    assert few.len() == 12;
+    for k in 0usize..12 { assert few[k] == k; }
+}
+
+fn says(text: &[u8], words: &[u8]) -> bool uses alloc {
+    let mut m = lnum_read::matrix();
+    let mut problem: Vec<u8> = vec_new();
+    let good = lnum_read::rows(&text,&mut m,&mut problem);
+    let mut all = cert_text::copy(b"--inputs expects a JSON array of integer rows: ");
+    cert_text::put(&mut all,&words);
+    !good && std::byte_index::compare(&problem,&all) == 0
+}
+
+// The messages are those of the released program for the same files.
+#[test]
+fn the_first_fault_of_a_table_has_its_place() uses alloc {
+    assert says(b"",b"EOF while parsing a value at line 1 column 0");
+    assert says(b"[1,2]",b"invalid type: integer `1`, expected a sequence at line 1 column 2");
+    assert says(b"[[1,2],[3,\"x\"]]",b"invalid type: string \"x\", expected i64 at line 1 column 13");
+    assert says(b"[[1,2],[3,9223372036854775808]]",b"invalid value: integer `9223372036854775808`, expected i64 at line 1 column 29");
+    assert says(b"[[1,2],[3,-0]]",b"invalid type: floating point `-0.0`, expected i64 at line 1 column 12");
+    assert says(b"[[1,2],[3,4],]",b"trailing comma at line 1 column 14");
+    assert says(b"[[1,2],[3,04]]",b"invalid number at line 1 column 12");
+    assert says(b"[[1,2],\n\n[3,4]",b"EOF while parsing a list at line 3 column 5");
+    assert says(b"[[1,2],[3,4]] x",b"trailing characters at line 1 column 15");
+}
+
+#[test]
+fn a_table_keeps_both_ends_of_a_signed_number() uses alloc {
+    let mut m = lnum_read::matrix();
+    let mut problem: Vec<u8> = vec_new();
+    assert lnum_read::rows(b" [ [ -9223372036854775808 , 9223372036854775807 ] , [ ] ] ",&mut m,&mut problem);
+    assert m.ends.len() == 2 && m.ends[0] == 2 && m.ends[1] == 2;
+    assert m.cells[0] == 9223372036854775808 && m.cells[1] == 9223372036854775807;
+    let text = lnum_rows::json(&m.cells,1);
+    assert std::byte_index::compare(&text,b"[[-9223372036854775808],[9223372036854775807]]") == 0;
+}
+
+// Lists of ranks with the least sum come first, and the first output has the
+// better model among lists with one sum.
+#[test]
+fn combinations_come_in_the_order_of_their_ranks() uses alloc {
+    let mut h = lnum_heads::heads();
+    h.outputs = 2;
+    core_types::append_index(&mut h.ranked_ends,3);
+    core_types::append_index(&mut h.ranked_ends,5);
+    let all = lnum_heads::choices(&h);
+    let wanted = [0usize,0,0,1,1,0,1,1,2,0,2,1];
+    assert all.len() == 12;
+    for i in 0usize..12 { assert all[i] == wanted[i]; }
+}
+
+#[test]
+fn a_list_of_combinations_ends_at_sixteen() uses alloc {
+    let mut h = lnum_heads::heads();
+    h.outputs = 1;
+    core_types::append_index(&mut h.ranked_ends,40);
+    let all = lnum_heads::choices(&h);
+    assert all.len() == 16;
+    for i in 0usize..16 { assert all[i] == i; }
+}
+
+#[test]
+fn an_attempt_without_a_model_is_empty() uses alloc {
+    let f = lnum_fit::none();
+    assert lnum_fit::outputs(&f) == 0 && f.ranks.len() == 0 && cert_text::entries(&f.params) == 0;
+    assert f.rows.cells.len() == 0 && f.labels.cells.len() == 0 && lnum_dynamic::count(&f.encoding) == 0;
+    assert !f.exact && !f.fold;
+}

@@ -27,7 +27,7 @@ def AllowedAction (m : α → Bool) (xs : List Int) : Action α → Prop
   | .gate g => Models m g
   | _ => True
 
-/-- The arithmetic projection of a successful Rust small step. A budget/type
+/-- The arithmetic projection of a successful small step. A budget/type
 error and an unassigned atom are excluded by the successful result. Parent
 queue, stale-split and budget bookkeeping on a continuing case act as next. -/
 def tick [DecidableEq α] (a : Action α) (s : List (CaseState α)) (bs : Branches) :

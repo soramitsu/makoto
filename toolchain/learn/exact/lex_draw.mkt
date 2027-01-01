@@ -1,0 +1,123 @@
+// The caller counts distinct, eligible rows. Attempts still consume the
+// stream when the interpreter skips an input or finds a cached answer.
+use domain::Axis;
+use sampler::Sampler;
+
+pub const HOLDOUT: usize = 64;
+
+pub struct Draw {
+    pub exhaustive: bool,
+    pub wanted: usize,
+    pub attempts: usize,
+    width: usize,
+    fresh: bool,
+    stream: Sampler,
+    initial: bool,
+    end: usize,
+}
+
+fn scale(anchors: &[BigInt]) -> Option<u64> {
+    let mut largest = 0usize;
+    for i in 0usize..anchors.len() {
+        let n = domain::bits(anchors[i]);
+        if n > largest { largest = n; }
+    }
+    if largest > (u32::MAX as usize)-64 { return None; }
+    Some(if largest < 960 { 1024u64 } else { (largest as u64)+64 })
+}
+
+// Cap the product at the enumeration limit. A later empty axis must
+// still be rejected even if an earlier one is unbounded.
+fn size(axes: &[Axis], limit: usize) -> Option<usize> {
+    if axes.len() == 0 || axes.len() > 16 { return None; }
+    let mut n = 1usize;
+    for j in 0usize..axes.len() {
+        let a = axes[j];
+        if sampler::is_empty(&a) { return None; }
+        if n == 0 { continue; }
+        match sampler::length(&a) {
+            None => { n = 0; },
+            Some(span) => {
+                if span > ((limit/n) as BigInt) { n = 0; }
+                else { n *= span as usize; }
+            },
+        }
+    }
+    Some(n)
+}
+
+pub fn training(axes: &[Axis], anchors: &[BigInt], samples: Option<usize>) -> Option<Draw> uses alloc {
+    let bits = scale(&anchors)?;
+    let limit = match samples { Some(n) => n, None => 1024usize, };
+    if limit < 2 || limit > 65536 { return None; }
+    let n = size(&axes,limit)?;
+    let wanted = if n != 0 { n } else if samples == None { 256usize } else { limit };
+    let draw = Draw { exhaustive: n != 0, wanted: wanted, attempts: if n != 0 { n } else { 16*wanted },
+                      width: axes.len(), fresh: false, stream: sampler::new(bits,0), initial: true, end: 0 };
+    Some(draw)
+}
+
+pub fn validation(axes: &[Axis], anchors: &[BigInt], round: usize) -> Option<Draw> uses alloc {
+    let bits = scale(&anchors)?;
+    if round == usize::MAX || size(&axes,0) == None { return None; }
+    let draw = Draw { exhaustive: false, wanted: HOLDOUT, attempts: 16*HOLDOUT, width: axes.len(),
+                      fresh: true, stream: sampler::new(bits,(round as u64)+1), initial: false, end: 0 };
+    Some(draw)
+}
+
+// Start with an empty stack and pass it with the same axes and anchors
+// on every call. Stop at the desired row count or the attempt limit.
+pub fn next(d: &mut Draw, axes: &[Axis], anchors: &[BigInt], accepted: usize, pending: &mut Vec<BigInt>)
+        -> Option<Vec<BigInt>> uses alloc {
+    let width = d.width;
+    if axes.len() != width || accepted >= d.wanted || d.attempts == 0 { return None; }
+    d.attempts -= 1;
+    if d.fresh { return sampler::row(&mut d.stream,&axes,&anchors); }
+    if d.initial {
+        if pending.len() != 0 { return None; }
+        if d.exhaustive {
+            if !vec_try_reserve(&mut pending,width) { return None; }
+            for j in 0usize..width { vec_push(&mut pending,axes[j].lo); }
+        } else {
+            let corners = sampler::corners(&axes)?;
+            if !vec_try_reserve(&mut pending,corners.len()) { return None; }
+            for j in 0usize..corners.len() { vec_push(&mut pending,corners[j]); }
+        }
+        d.initial = false;
+        d.end = pending.len();
+    }
+    let end = d.end;
+    if end > pending.len() || end%width != 0 || (d.exhaustive && end != width) { return None; }
+    if end > 0 {
+        let mut row: Vec<BigInt> = vec_new();
+        if !vec_try_reserve(&mut row,width) { return None; }
+        for j in 0usize..width { vec_push(&mut row,pending[end-width+j]); }
+        if d.exhaustive {
+            // The first coordinate changes fastest.
+            for j in 0usize..width {
+                if pending[j] < axes[j].hi {
+                    pending[j] += 1;
+                    break;
+                }
+                pending[j] = axes[j].lo;
+            }
+        } else {
+            d.end -= width;
+        }
+        return Some(row);
+    }
+    let row = sampler::row(&mut d.stream,&axes,&anchors)?;
+    if accepted < d.wanted/2 {
+        // The stack includes the center. Its second visit is a cache hit
+        // but counts against the limit for rare preconditions.
+        let local = sampler::stencil(&axes,&row)?;
+        let size = pending.len();
+        if size < local.len() && !vec_try_reserve(&mut pending,local.len()-size) { return None; }
+        for j in 0usize..local.len() {
+            if j < size { pending[j] = local[j]; }
+            else { vec_push(&mut pending,local[j]); }
+        }
+        d.end = local.len();
+    }
+    Some(row)
+}

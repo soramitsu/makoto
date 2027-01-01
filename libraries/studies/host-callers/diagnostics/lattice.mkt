@@ -1,0 +1,303 @@
+// Check the linked polynomial encodings, field transforms, ML-KEM-768 and
+// ML-DSA-65 against independent integer results and archived known answers.
+// packages: ml_kem ml_dsa module_lattice
+// append: mlkem768 mlkem768_access
+// append: mldsa65 mldsa65_access
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+const LIMIT: usize = 18446744073709551615;
+
+struct Totals {
+    encode: Calls,
+    decode: Calls,
+    reduced: Calls,
+    kem_transform: Calls,
+    dsa_transform: Calls,
+    compress: Calls,
+    decompress: Calls,
+    public_key: Calls,
+    encapsulate: Calls,
+    decapsulate: Calls,
+    verify: Calls,
+    verify_range: Calls,
+}
+
+// 256 little-endian words.
+fn words(raw: &[u8], out: &mut [u32; 256]) -> bool {
+    if raw.len() != 1024 { return false; }
+    for i in 0usize..256 {
+        out[i] = raw[4 * i] as u32 + raw[4 * i + 1] as u32 * 256
+            + raw[4 * i + 2] as u32 * 65536 + raw[4 * i + 3] as u32 * 16777216;
+    }
+    true
+}
+
+fn halves(raw: &[u32; 256], out: &mut [u16; 256]) -> bool {
+    let mut fits = true;
+    for i in 0usize..256 {
+        if raw[i] > 65535 { fits = false; } else { out[i] = raw[i] as u16; }
+    }
+    fits
+}
+
+fn same_halves(a: &[u16; 256], b: &[u16; 256]) -> bool {
+    let mut same = true;
+    for i in 0usize..256 { if a[i] != b[i] { same = false; } }
+    same
+}
+
+fn same_words(a: &[u32; 256], b: &[u32; 256]) -> bool {
+    let mut same = true;
+    for i in 0usize..256 { if a[i] != b[i] { same = false; } }
+    same
+}
+
+struct Packed {
+    width: u8,
+    size: usize,
+    values: [u16; 256],
+    residues: [u16; 256],
+    before: [u8; 519],
+    wire: [u8; 519],
+}
+
+// A refused call leaves the complete destination unchanged.
+fn encoded(calls: &mut Calls, p: &Packed, values: &[u16; 256], width: u8, at: usize, ok: bool) {
+    let mut out = p.before;
+    let answer = polynomial_encoding::encode(&values, width, &mut out[0..p.size], at);
+    let same = if ok { equal(&out, &p.wire) } else { equal(&out, &p.before) };
+    probe::record(&mut calls, answer == ok && same);
+}
+
+fn decoded(calls: &mut Calls, p: &Packed, width: u8, at: usize, ok: bool) {
+    let mut out = [0x5aa5u16; 256];
+    let start = [0x5aa5u16; 256];
+    let answer = polynomial_encoding::decode(&p.wire[0..p.size], at, width, &mut out);
+    let same = if ok { same_halves(&out, &p.values) } else { same_halves(&out, &start) };
+    probe::record(&mut calls, answer == ok && same);
+}
+
+fn residue(calls: &mut Calls, p: &Packed, at: usize, ok: bool) {
+    let mut out = [0x5aa5u16; 256];
+    let start = [0x5aa5u16; 256];
+    let answer = polynomial_encoding::decode12_mod_q(&p.wire[0..p.size], at, &mut out);
+    let same = if ok { same_halves(&out, &p.residues) } else { same_halves(&out, &start) };
+    probe::record(&mut calls, answer == ok && same);
+}
+
+fn packing(t: &mut Totals, width: u8, raw: &[u32; 256], packed: &[u8]) -> bool {
+    if width < 1 || width > 16 || packed.len() != 32 * width as usize { return false; }
+    let n = packed.len();
+    let mut p = Packed {
+        width: width, size: n + 7, values: [0u16; 256], residues: [0u16; 256],
+        before: [0xa5u8; 519], wire: [0xa5u8; 519],
+    };
+    if !halves(&raw, &mut p.values) { return false; }
+    for i in 0usize..256 { p.residues[i] = p.values[i] % 3329; }
+    for i in 0usize..3 {
+        p.before[i] = 0x5a;
+        p.wire[i] = 0x5a;
+    }
+    for i in 0usize..n {
+        p.before[3 + i] = 255 - packed[i];
+        p.wire[3 + i] = packed[i];
+    }
+    encoded(&mut t.encode, &p, &p.values, width, 3, true);
+    decoded(&mut t.decode, &p, width, 3, true);
+    if width == 12 { residue(&mut t.reduced, &p, 3, true); }
+    if width < 16 {
+        let mut bad = p.values;
+        bad[255] = 1u16 << (width as u32);
+        encoded(&mut t.encode, &p, &bad, width, 3, false);
+    }
+    let offsets: [usize; 4] = [8, LIMIT, 0, 0];
+    let widths: [u8; 4] = [width, width, 0, 17];
+    for i in 0usize..4 {
+        encoded(&mut t.encode, &p, &p.values, widths[i], offsets[i], false);
+        decoded(&mut t.decode, &p, widths[i], offsets[i], false);
+        if widths[i] == 12 { residue(&mut t.reduced, &p, offsets[i], false); }
+    }
+    true
+}
+
+fn transforms(t: &mut Totals, name: &[u8], raw: [u32; 256], turned: [u32; 256]) -> bool {
+    if equal(&name, b"mldsa65") {
+        let mut a = raw;
+        mldsa65::transformed(&mut a, false);
+        probe::record(&mut t.dsa_transform, same_words(&a, &turned));
+        let mut b = turned;
+        mldsa65::transformed(&mut b, true);
+        probe::record(&mut t.dsa_transform, same_words(&b, &raw));
+        return true;
+    }
+    let mut one = [0u16; 256];
+    let mut two = [0u16; 256];
+    if !equal(&name, b"mlkem768") || !halves(&raw, &mut one) || !halves(&turned, &mut two) { return false; }
+    let mut a = one;
+    mlkem768::transformed(&mut a, false);
+    probe::record(&mut t.kem_transform, same_halves(&a, &two));
+    let mut b = two;
+    mlkem768::transformed(&mut b, true);
+    probe::record(&mut t.kem_transform, same_halves(&b, &one));
+    true
+}
+
+fn rounding(t: &mut Totals, width: u8, down: bool, raw: &[u32; 256], target: &[u32; 256]) -> bool {
+    let mut value = [0u16; 256];
+    let mut want = [0u16; 256];
+    if width != 1 && width != 4 && width != 10 { return false; }
+    if !halves(&raw, &mut value) || !halves(&target, &mut want) { return false; }
+    if down {
+        mlkem768::compressed(&mut value, width);
+        probe::record(&mut t.compress, same_halves(&value, &want));
+    } else {
+        mlkem768::decompressed(&mut value, width);
+        probe::record(&mut t.decompress, same_halves(&value, &want));
+    }
+    true
+}
+
+fn known(t: &mut Totals, op: u64, data: &[u8], want: &[u8]) -> bool {
+    if op == 1 && data.len() == 64 && want.len() == 1184 {
+        let mut seed = [0u8; 64];
+        for i in 0usize..64 { seed[i] = data[i]; }
+        let mut out = [0u8; 1184];
+        for i in 0usize..1184 { out[i] = 255 - want[i]; }
+        let answer = mlkem768::public_key(&seed, &mut out);
+        probe::record(&mut t.public_key, answer && equal(&out, &want));
+        return true;
+    }
+    if op == 2 && data.len() == 1216 && (want.len() == 1 || want.len() == 1121) {
+        let ok = want.len() == 1121;
+        if (want[0] == 1) != ok || want[0] > 1 { return false; }
+        let mut key = [0u8; 1184];
+        for i in 0usize..1184 { key[i] = data[i]; }
+        let mut message = [0u8; 32];
+        for i in 0usize..32 { message[i] = data[1184 + i]; }
+        let mut ct = [0xa5u8; 1088];
+        let mut shared = [0x5au8; 32];
+        let mut want_ct = [0xa5u8; 1088];
+        let mut want_shared = [0x5au8; 32];
+        if ok {
+            for i in 0usize..1088 {
+                want_ct[i] = want[1 + i];
+                ct[i] = 255 - want_ct[i];
+            }
+            for i in 0usize..32 {
+                want_shared[i] = want[1089 + i];
+                shared[i] = 255 - want_shared[i];
+            }
+        }
+        let answer = mlkem768::encapsulate(&key, &message, &mut ct, &mut shared);
+        probe::record(&mut t.encapsulate, answer == ok && equal(&ct, &want_ct) && equal(&shared, &want_shared));
+        return true;
+    }
+    if op == 3 && data.len() == 1152 && want.len() == 32 {
+        let mut seed = [0u8; 64];
+        for i in 0usize..64 { seed[i] = data[i]; }
+        let mut ct = [0u8; 1088];
+        for i in 0usize..1088 { ct[i] = data[64 + i]; }
+        let mut out = [0u8; 32];
+        for i in 0usize..32 { out[i] = 255 - want[i]; }
+        let answer = mlkem768::decapsulate(&seed, &ct, &mut out);
+        probe::record(&mut t.decapsulate, answer && equal(&out, &want));
+        return true;
+    }
+    false
+}
+
+fn padded(before: &[u8], data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &before);
+    put(&mut out, &data);
+    put(&mut out, b"\x80\x80\x80\x80");
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+// The key and signature, then a counted context and a counted message.
+fn signature(t: &mut Totals, range: bool, valid: bool, first: &[u8], frame: &[u8]) -> bool uses alloc {
+    if first.len() != 5261 || frame.len() < 4 { return false; }
+    let mut key = [0u8; 1952];
+    for i in 0usize..1952 { key[i] = first[i]; }
+    let mut sig = [0u8; 3309];
+    for i in 0usize..3309 { sig[i] = first[1952 + i]; }
+    let n = frame[0] as usize + 256 * frame[1] as usize;
+    if n > frame.len() - 4 { return false; }
+    let size = frame[2 + n] as usize + 256 * frame[3 + n] as usize;
+    if size != frame.len() - 4 - n { return false; }
+    let context = 2 + n;
+    let body = 4 + n;
+    if range {
+        let data = padded(b"\x7f\x7f\x7f", &frame[body..frame.len()]);
+        if data.len() != size + 7 { return false; }
+        let answer = mldsa65::verify_range(&key, &data, 3, 3 + size, &frame[2..context], n, &sig);
+        probe::record(&mut t.verify_range, answer == valid);
+    } else {
+        let data = padded(b"", &frame[body..frame.len()]);
+        if data.len() != size + 4 { return false; }
+        let answer = mldsa65::verify(&key, &data, size, &frame[2..context], n, &sig);
+        probe::record(&mut t.verify, answer == valid);
+    }
+    true
+}
+
+fn row(t: &mut Totals, c: &mut Cases) -> bool uses alloc {
+    let kind = probe::token(&mut c);
+    let parameter = probe::token(&mut c);
+    let first = probe::octets(&mut c);
+    let second = probe::octets(&mut c);
+    if !probe::complete(&c) { return false; }
+    let mut a = [0u32; 256];
+    let mut b = [0u32; 256];
+    if equal(&kind, b"ntt") {
+        return words(&first, &mut a) && words(&second, &mut b) && transforms(&mut t, &parameter, a, b);
+    }
+    let parsed = canonical_u64(&parameter);
+    let n: u64 = match parsed { Some(v) => v, None => 99 };
+    if n > 16 { return false; }
+    if equal(&kind, b"bits") { return words(&first, &mut a) && packing(&mut t, n as u8, &a, &second); }
+    if equal(&kind, b"kem") { return known(&mut t, n, &first, &second); }
+    if equal(&kind, b"sig") { return n < 2 && signature(&mut t, false, n == 1, &first, &second); }
+    if equal(&kind, b"range") { return n < 2 && signature(&mut t, true, n == 1, &first, &second); }
+    let down = equal(&kind, b"compress");
+    if !down && !equal(&kind, b"decompress") { return false; }
+    words(&first, &mut a) && words(&second, &mut b) && rounding(&mut t, n as u8, down, &a, &b)
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        encode: probe::calls(), decode: probe::calls(), reduced: probe::calls(),
+        kem_transform: probe::calls(), dsa_transform: probe::calls(), compress: probe::calls(),
+        decompress: probe::calls(), public_key: probe::calls(), encapsulate: probe::calls(),
+        decapsulate: probe::calls(), verify: probe::calls(), verify_range: probe::calls(),
+    };
+    let mut cases = probe::cases(1048576);
+    while probe::more(&cases) {
+        if !row(&mut t, &mut cases) { probe::refuse(&mut cases); }
+    }
+    let a = probe::report(&t.dsa_transform, b"mldsa65::transform");
+    let b = probe::report(&t.verify, b"mldsa65::verify");
+    let c = probe::report(&t.verify_range, b"mldsa65::verify_range");
+    let d = probe::report(&t.compress, b"mlkem768::compress");
+    let e = probe::report(&t.decapsulate, b"mlkem768::decapsulate");
+    let f = probe::report(&t.decompress, b"mlkem768::decompress");
+    let g = probe::report(&t.encapsulate, b"mlkem768::encapsulate");
+    let h = probe::report(&t.public_key, b"mlkem768::public_key");
+    let i = probe::report(&t.kem_transform, b"mlkem768::transform");
+    let j = probe::report(&t.decode, b"polynomial_encoding::decode");
+    let k = probe::report(&t.reduced, b"polynomial_encoding::decode12_mod_q");
+    let l = probe::report(&t.encode, b"polynomial_encoding::encode");
+    probe::status(&cases, a && b && c && d && e && f && g && h && i && j && k && l)
+}

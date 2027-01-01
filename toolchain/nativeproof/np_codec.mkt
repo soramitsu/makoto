@@ -1,0 +1,98 @@
+// Two true observations of one canonical encoding at the same place have
+// the same value, and the same end when they carry one.
+use np_cases::is_closed;
+use np_goal::Goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::contains;
+use np_map::new_table;
+use np_map::set;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::SPECFN;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+const MOST: usize = 64;
+const UNSEEN: u64 = 0;
+const DIGITS: u64 = 1;
+const PREFIX: u64 = 2;
+const OTHER: u64 = 3;
+
+fn observations(a: u64, outer: &Table, out: &mut Vec<u64>, fuel: &mut usize, t: &Terms) uses alloc {
+    if fuel == 0 || out.len() >= MOST { return; }
+    fuel -= 1;
+    if is_op(&t,a,AND) {
+        observations(left(&t,a),&outer,&mut out,&mut fuel,&t);
+        observations(right(&t,a),&outer,&mut out,&mut fuel,&t);
+        return;
+    }
+    if kind(&t,a) != APP { return; }
+    if kind(&t,arg(&t,a,0)) != SPECFN { return; }
+    let n = count(&t,a)-1;
+    if (n == 3 || n == 5) && is_closed(a,&outer,256,&t) { push(&mut out,a); }
+}
+
+// The equation of argument i of two calls.
+fn same(a: u64, b: u64, i: usize, t: &mut Terms) -> u64 uses alloc {
+    let x = arg(&t,a,i+1);
+    let y = arg(&t,b,i+1);
+    if x == y { return leaf(TRUE,&mut t); }
+    eq(x,y,&mut t)
+}
+
+fn form(d: &Definitions, f: u64, n: usize, t: &mut Terms) -> u64 uses alloc {
+    if n == 3 { let radix = ob_footprint::radix_codec_radix(&d,f,&mut t); return if radix.good { DIGITS } else { OTHER }; }
+    let codec = ob_footprint::prefix_codec(&d,f,&mut t);
+    if codec != 0 { PREFIX } else { OTHER }
+}
+
+pub fn strengthen(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut calls: Vec<u64> = vec_new();
+    let mut fuel = 8192usize;
+    for i in 0usize..g.hyps.len() { observations(g.hyps[i],&outer,&mut calls,&mut fuel,&t); }
+    let mut forms = new_table();
+    let mut more: Vec<u64> = vec_new();
+    for i in 0usize..calls.len() {
+        let a = calls[i];
+        let f = arg(&t,a,0);
+        let n = count(&t,a)-1;
+        for j in 0usize..i {
+            let b = calls[j];
+            if arg(&t,b,0) != f || a == b || count(&t,b) != n+1 { continue; }
+            let mut shape = np_map::get(&forms,f);
+            if shape == UNSEEN { shape = form(&d,f,n,&mut t); set(&mut forms,f,shape); }
+            if shape == OTHER { continue; }
+            let list = same(a,b,0,&mut t);
+            let at = same(a,b,1,&mut t);
+            let mut input = and(list,at,&mut t);
+            let mut value = same(a,b,2,&mut t);
+            if shape == PREFIX {
+                let end = same(a,b,3,&mut t);
+                input = and(input,end,&mut t);
+                let last = same(a,b,4,&mut t);
+                value = and(value,last,&mut t);
+            }
+            let law = imp(input,value,&mut t);
+            if contains(&more,law) { continue; }
+            push(&mut more,law);
+            if more.len() >= MOST { return fail(&mut g,b"native proof limit: codec pairs",&mut t); }
+        }
+    }
+    if more.len() == 0 { return fail(&mut g,b"no matching positive canonical codec observations",&mut t); }
+    np_map::append(&mut g.hyps,&more);
+    true
+}

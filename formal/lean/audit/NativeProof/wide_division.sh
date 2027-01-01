@@ -30,23 +30,28 @@ if [[ -z ${WIDE_DIVISION:-} ]]; then
     WIDE_DIVISION=$work/reader/target/debug/wide_division
 elif [[ $WIDE_DIVISION != /* ]]; then WIDE_DIVISION=$PWD/$WIDE_DIVISION; fi
 
-# Resolve exactly the one .rlib for each crate in this offline build.
-(cd "$root" && cargo build --locked --offline --message-format=json \
-    -p makoto-front -p makoto-cgen) > "$work/cargo.jsonl"
-library() {
-    jq -ser --arg name "$1" '
-        [.[] | select(.reason=="compiler-artifact" and .target.name==$name)
-         | .filenames[] | select(endswith(".rlib"))]
-        | if length == 1 then .[0] else error("missing or ambiguous " + $name) end
-    ' "$work/cargo.jsonl"
-}
-front=$(library makoto_front)
-cgen=$(library makoto_cgen)
-rustc --edition=2021 -Dwarnings "$here/wide_division.rs" \
-    -L "dependency=${cgen%/*}/deps" --extern "makoto_front=$front" \
-    --extern "makoto_cgen=$cgen" -o "$work/observe"
+# Emit complete translation units through the compiler front end and the C
+# emitter. These are compiler observations only.
+. "$here/production/tools.sh"
+production_makotoc
+production_emitter
 cd "$work"
-./observe
+for ty in u128 i128; do
+    while read -r name expression; do
+        package=$work/packages/$ty-$name
+        production_package "$package" wide
+        printf 'fn probe(a: %s, b: %s) -> bool { %s }\nfn main() -> u8 { if probe(17, 3) { 1 } else { 0 } }\n' \
+            "$ty" "$ty" "$expression" > "$package/src/main.mkt"
+        "$MAKOTOC" emit-core --std "$root/std" "$package" > "$package/core"
+        "$CORE_EMIT_C" "$package/core" > "$ty-$name-Checked.c"
+        "$CORE_EMIT_C" "$package/core" --release > "$ty-$name-Release.c"
+    done <<'PROBES'
+none a == b
+div a / b == a
+rem a % b == a
+pair a / b == a % b
+PROBES
+done
 shopt -s dotglob nullglob
 units=(*.c)
 [[ ${#units[@]} == 16 ]] || { echo 'wrong translation unit inventory' >&2; exit 1; }

@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 CONFORMANCE = HERE.parent / "conformance"
 sys.path.insert(0, str(CONFORMANCE))
 from public_string_abi import ENTRIES, entry_indices, sha, write_json, writer_entries
-from strict_scalar import FLAGS, SANITIZE, SEED, SELFHOST, bind, bind_clocks, bind_observe, reference_source
+from strict_scalar import FLAGS, SANITIZE, SEED, TOOLCHAIN, bind, bind_clocks, bind_observe, reference_source
 
 DEFAULT_LENGTHS = (0, 8, 32, 118, 119, 120, 127, 128, 256, 1024, 4096, 16384, 65535)
 
@@ -25,7 +25,7 @@ def build_driver(stage, seed, *, ids=None, placement=None, check=False):
     """Compile the shared Makoto workload, varying only the loaded ABI and retained storage."""
     seed = seed.resolve(strict=True)
     framed = subprocess.check_output([
-        "sh", SELFHOST / "maintainer/reference-input.sh", HERE / "prevalidated.mkt", stage / "src",
+        "sh", TOOLCHAIN / "maintainer/reference-input.sh", HERE / "prevalidated.mkt", stage / "src",
         "bytes", "decimal", "little_endian", "utf8", "leb128", "--",
         "hooks", "timing", "typed_api", "typed_corpus", "typed_reference",
     ])

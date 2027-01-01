@@ -1,0 +1,100 @@
+use cmd_network::stops;
+use cmd_row::put_integer;
+use learn_failure::{closed, hushed, plain};
+use ml_buffer::Buffer;
+
+/// The rows of the first question about a run. Each further question has twice as many, since the
+/// first rows show most of the wrong candidates, and up to `MOST`, which the host allows.
+const FIRST: usize = 16;
+
+const MOST: usize = 4096;
+
+/// Ask the host about the rows of a run in order, until one has another answer than expected.
+fn decides(run: &[u8], channels: usize, context: &[u8], ends: bool) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let mut at: usize = 0;
+    let mut index: usize = 0;
+    let mut batch: usize = FIRST;
+    while at < run.len()
+        invariant at <= run.len()
+        decreases run.len() - at
+    {
+        let start = at;
+        let mut b = Buffer::new();
+        let mut count: usize = 0;
+        while count < batch && channels <= run.len() - at
+            invariant start <= at && at <= run.len()
+            decreases batch - count
+        {
+            b.text(&run[at..at + channels]);
+            b.text(&context);
+            put_integer(&mut b, (index +% count) as% i64, 8);
+            at = at + channels;
+            count = count + 1;
+        }
+        if at <= start {
+            return Ok(false);
+        }
+        let sent = closed(b)?;
+        let done = stops(count as u64, &sent);
+        let answers = match done {
+            Ok(x) => x,
+            Err(e) => {
+                return Err(plain(e));
+            }
+        };
+        if answers.len() != count {
+            return Ok(false);
+        }
+        for k in 0..answers.len() {
+            let last = at == run.len() && k +% 1 == count;
+            let wanted: u8 = if ends && last { 1 } else { 0 };
+            let own: u8 = if k < answers.len() { answers[k] } else { 2 };
+            if own != wanted {
+                return Ok(false);
+            }
+        }
+        index = index +% count;
+        batch = if batch < MOST { batch *% 2 } else { MOST };
+    }
+    Ok(true)
+}
+
+impl Judge for Function {
+    fn agrees(&mut self, run: &[u8], channels: usize, context: &[u8], ends: bool) -> Result<
+        bool,
+        Failure,
+    >
+        uses io, alloc
+    {
+        match self.width {
+            Some(n) => {
+                if context.len() < n {
+                    return Ok(false);
+                }
+                let done = decides(&run, channels, &context[..n], ends);
+                match done {
+                    Ok(x) => Ok(x),
+                    Err(e) => Err(hushed(e)),
+                }
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+example Function::agrees(
+    Function { width: None } => Function { width: None },
+    [5],
+    1,
+    [],
+    true,
+) == Ok(false);
+example Function::agrees(
+    Function { width: None } => Function { width: None },
+    [5],
+    1,
+    [],
+    true,
+) != Err(Failure { kind: Error::Memory, text: [65] });

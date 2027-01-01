@@ -12,7 +12,7 @@ if [[ -z ${LAYOUT_CASES:-} ]]; then
     "${KAMOTSU:-kamotsu}" --package "$work" build >&2
     export LAYOUT_CASES="$work/target/debug/layout_cases"
 fi
-bash "$here/check.sh" --release --store "$store" --export "$work/results"
+bash "$here/check.sh" --store "$store" --export "$work/results"
 cd "$work/results"
 shasum -a 256 -c - <<'SHA'
 ebf1ca6e0acb4ff5ef784e36fb1c21a053f7f3c369c8f9f6a7866bf6c2d4e4d6  ObservedLayouts.lean

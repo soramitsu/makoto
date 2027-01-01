@@ -1,0 +1,522 @@
+use learn_failure::{cloned, made, plain, put};
+use learn_model_int::middle;
+use learn_sample::{labels, table};
+use ml_error::Error;
+use ml_sort::argsort;
+use ml_vec::identity;
+
+/// The positions, with an error of the foundation packages as a failure.
+fn carried(r: Result<Vec<usize>, Error>) -> Result<Vec<usize>, Failure> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+// A cut sends the first `left` rows in the order of `feature` to the left.
+#[derive(Copy)]
+struct Cut {
+    feature: usize,
+    threshold: i64,
+    left: usize,
+}
+
+/// The best cut so far and its rank: the greater energy, then the more balanced sides.
+#[derive(Copy)]
+struct Best {
+    energy: i128,
+    balance: usize,
+    cut: Cut,
+}
+
+/// The greatest sum of labels in absolute value that the split scores support. Validated rows,
+/// at most 65536 labels between the least `i32` and the greatest `u32`, stay below 2^48.
+const LARGEST: i128 = 0x10000000000000;
+
+const GREATEST: i128 = 0x400000000000000000000000000000;
+
+fn square(value: i128) -> i128
+    requires -0x20000000000000 <= value && value <= 0x20000000000000
+    ensures 0 <= result && result <= 0x400000000000000000000000000
+{
+    value * value
+}
+
+/// `value^2 * 2^16 / count`, a fixed-point share of the squared sums.
+fn energy(value: i128, count: usize) -> i128
+    requires -0x20000000000000 <= value && value <= 0x20000000000000 && count > 0
+    ensures 0 <= result && result <= GREATEST
+{
+    let share: i128 = square(value) * 65536 / (count as i128);
+    // Division does not increase a positive number. The checker needs the test to know it.
+    if share < 0 || share > GREATEST {
+        return GREATEST;
+    }
+    share
+}
+
+/// The least and greatest of the labels that `order` selects, or `None` when it is empty or
+/// has a position outside `y`.
+fn extremes(y: &[i64], order: &[usize]) -> Option<(i64, i64)> {
+    if order.len() == 0 || order[0] >= y.len() {
+        return None;
+    }
+    let mut lo: i64 = y[order[0]];
+    let mut hi: i64 = lo;
+    for i in 0..order.len() {
+        if order[i] >= y.len() {
+            return None;
+        }
+        let v: i64 = y[order[i]];
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Column `feature` of the rows that `order` selects. False for a position outside the table.
+fn column(
+    x: &[i64],
+    rows: usize,
+    cols: usize,
+    order: &[usize],
+    feature: usize,
+    out: &mut [i64],
+) -> bool
+    requires x.len() == rows * cols && feature < cols && out.len() == order.len()
+{
+    for i in 0..order.len() {
+        let k: usize = order[i];
+        if k >= rows {
+            return false;
+        }
+        out[i] = x[k * cols + feature];
+    }
+    true
+}
+
+/// The entries of `values` that `order` selects. False for a position outside.
+fn gather(values: &[i64], order: &[usize], out: &mut [i64]) -> bool
+    requires out.len() == order.len()
+{
+    for i in 0..order.len() {
+        if order[i] >= values.len() {
+            return false;
+        }
+        out[i] = values[order[i]];
+    }
+    true
+}
+
+/// Sum of all values, or `None` when some prefix passes `LARGEST` in absolute value.
+fn total(values: &[i64]) -> Option<i128>
+    ensures match result {
+        Some(s) => -LARGEST <= s && s <= LARGEST,
+        None => true,
+    }
+{
+    let mut s: i128 = 0;
+    for i in 0..values.len()
+        invariant -LARGEST <= s && s <= LARGEST
+    {
+        s = s + (values[i] as i128);
+        if s > LARGEST || s < -LARGEST {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+/// Compare every cut of one feature with the best one so far. `keys` holds the feature and
+/// `values` the labels of the same rows, and `order` visits them in ascending order of the key.
+/// False for a position outside, or for a partial sum beyond `LARGEST`.
+fn sweep(
+    keys: &[i64],
+    values: &[i64],
+    order: &[usize],
+    all: i128,
+    feature: usize,
+    best: &mut Option<Best>,
+) -> bool
+    requires -LARGEST <= all && all <= LARGEST
+{
+    let n: usize = order.len();
+    if n == 0 {
+        return true;
+    }
+    let mut sum: i128 = 0;
+    for i in 1..n
+        invariant -LARGEST <= sum && sum <= LARGEST
+    {
+        let p: usize = order[i - 1];
+        let q: usize = order[i];
+        if p >= keys.len() || p >= values.len() || q >= keys.len() {
+            return false;
+        }
+        sum = sum + (values[p] as i128);
+        if sum > LARGEST || sum < -LARGEST {
+            return false;
+        }
+        if keys[p] == keys[q] {
+            continue;
+        }
+        let score: i128 = energy(sum, i) + energy(all - sum, n - i);
+        let balance: usize = if i < n - i { i } else { n - i };
+        let better = match best {
+            Some(b) => score > b.energy || (score == b.energy && balance > b.balance),
+            None => true,
+        };
+        if better {
+            let cut = Cut { feature: feature, threshold: middle(keys[p], keys[q]), left: i };
+            best = Some(Best { energy: score, balance: balance, cut: cut });
+        }
+    }
+    true
+}
+
+/// Put `order` in ascending order of one feature.
+fn arrange(x: &[i64], rows: usize, cols: usize, order: &mut [usize], feature: usize) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    requires x.len() == rows * cols && feature < cols
+{
+    let mut keys = made(order.len(), 0i64)?;
+    let inside = column(&x, rows, cols, &order, feature, &mut keys);
+    if !inside {
+        return Err(plain(Error::Shape));
+    }
+    let sorted = carried(argsort(&keys))?;
+    let before = cloned(&order)?;
+    permute(&before, &sorted, &mut order);
+    Ok(())
+}
+
+/// `to[i] = from[sorted[i]]` for three slices of one length.
+fn permute(from: &[usize], sorted: &[usize], to: &mut [usize]) {
+    for i in 0..sorted.len() {
+        if i < to.len() && sorted[i] < from.len() {
+            to[i] = from[sorted[i]];
+        }
+    }
+}
+
+// Minimizing within-child squared error is equivalent to maximizing
+// sum(left)^2/n_left + sum(right)^2/n_right. Break ties toward balanced
+// children. Even a zero-gain split can reveal interactions such as XOR.
+fn partition(x: &[i64], y: &[i64], cols: usize, order: &mut [usize]) -> Result<Option<Cut>, Failure>
+    uses alloc
+    requires x.len() == y.len() * cols
+{
+    let mut values = made(order.len(), 0i64)?;
+    let inside = gather(&y, &order, &mut values);
+    if !inside {
+        return Err(plain(Error::Shape));
+    }
+    let best = search(&x, y.len(), cols, &order, &values)?;
+    match best {
+        Some(b) => {
+            if b.cut.feature >= cols {
+                return Err(plain(Error::Shape));
+            }
+            arrange(&x, y.len(), cols, &mut order, b.cut.feature)?;
+            Ok(Some(b.cut))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The best cut over all features, or `None` when every feature is constant.
+fn search(x: &[i64], rows: usize, cols: usize, order: &[usize], values: &[i64]) -> Result<
+    Option<Best>,
+    Failure,
+>
+    uses alloc
+    requires x.len() == rows * cols
+{
+    let all = match total(&values) {
+        Some(s) => s,
+        None => {
+            return Err(plain(Error::Limit));
+        }
+    };
+    let mut best: Option<Best> = None;
+    for feature in 0..cols {
+        let mut keys = made(order.len(), 0i64)?;
+        let inside = column(&x, rows, cols, &order, feature, &mut keys);
+        if !inside {
+            return Err(plain(Error::Shape));
+        }
+        let sorted = carried(argsort(&keys))?;
+        let scored = sweep(&keys, &values, &sorted, all, feature, &mut best);
+        if !scored {
+            return Err(plain(Error::Limit));
+        }
+    }
+    Ok(best)
+}
+
+/// The first requested depth beyond `level`, for depths in ascending order.
+fn deeper(depths: &[usize], level: usize) -> usize
+    ensures result <= depths.len()
+{
+    for i in 0..depths.len() {
+        if depths[i] > level {
+            return i;
+        }
+    }
+    depths.len()
+}
+
+/// Append `count` trees that consist of one leaf.
+fn leaves(out: &mut Vec<Tree>, count: usize, y: i64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..count {
+        put(&mut out, Tree::constant(y)?)?;
+    }
+    Ok(())
+}
+
+/// The same single leaf at every depth.
+fn unsplit(count: usize, y: i64) -> Result<Vec<Tree>, Failure>
+    uses alloc
+{
+    let mut trees: Vec<Tree> = vec_new();
+    leaves(&mut trees, count, y)?;
+    Ok(trees)
+}
+
+// Grow once and prune at all requested depths. A midpoint leaf minimizes
+// the worst absolute error within its partition.
+fn grow(
+    x: &[i64],
+    y: &[i64],
+    cols: usize,
+    order: &mut [usize],
+    depths: &[usize],
+    level: usize,
+) -> Result<Vec<Tree>, Failure>
+    uses alloc
+    requires x.len() == y.len() * cols
+    decreases order.len()
+{
+    let (lo, hi) = match extremes(&y, &order) {
+        Some(r) => r,
+        None => {
+            return Err(plain(Error::Domain));
+        }
+    };
+    let leaf = middle(lo, hi);
+    let first = deeper(&depths, level);
+    if lo == hi || first == depths.len() {
+        return unsplit(depths.len(), leaf);
+    }
+    let found = partition(&x, &y, cols, &mut order)?;
+    let cut = match found {
+        Some(c) => c,
+        None => {
+            return unsplit(depths.len(), leaf);
+        }
+    };
+    let n: usize = order.len();
+    if cut.left == 0 || cut.left >= n || level >= MAX_DEPTH {
+        return Err(plain(Error::Limit));
+    }
+    let left = grow(&x, &y, cols, &mut order[0..cut.left], &depths[first..], level + 1)?;
+    let right = grow(&x, &y, cols, &mut order[cut.left..n], &depths[first..], level + 1)?;
+    joined(first, leaf, cut, &left, &right)
+}
+
+/// `first` single leaves, then the tree of each depth over its two sides. Equal sides need no
+/// split.
+fn joined(first: usize, leaf: i64, cut: Cut, left: &[Tree], right: &[Tree]) -> Result<
+    Vec<Tree>,
+    Failure,
+>
+    uses alloc
+{
+    if left.len() != right.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut trees: Vec<Tree> = vec_new();
+    leaves(&mut trees, first, leaf)?;
+    for k in 0..left.len() {
+        if left[k].same(&right[k]) {
+            put(&mut trees, left[k].copied()?)?;
+        } else {
+            put(&mut trees, Tree::split(cut.feature, cut.threshold, &left[k], &right[k])?)?;
+        }
+    }
+    Ok(trees)
+}
+
+pub fn path(rows: &[Sample], depths: &[usize]) -> Result<Vec<Tree>, Failure> {
+    if rows.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let trees = fitted(&rows, &depths)?;
+    if trees.len() != depths.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(trees)
+}
+
+fn fitted(rows: &[Sample], depths: &[usize]) -> Result<Vec<Tree>, Failure>
+    uses alloc
+    requires rows.len() > 0
+{
+    for i in 0..depths.len() {
+        if depths[i] > MAX_DEPTH {
+            return Err(plain(Error::Limit));
+        }
+    }
+    let cols: usize = rows[0].x.len();
+    let x = table(&rows, cols)?;
+    let y = labels(&rows)?;
+    let mut order = carried(identity(rows.len()))?;
+    let mut trees = grow(&x, &y, cols, &mut order, &depths, 0)?;
+    if cols == 1 && rows.len() <= 256 {
+        exact_last(&x, &y, &depths, &mut trees)?;
+    }
+    Ok(trees)
+}
+
+// Greedy splits can exhaust the depth budget early. For a complete
+// byte-sized univariate domain a balanced tree can represent any map.
+fn exact_last(x: &[i64], y: &[i64], depths: &[usize], trees: &mut [Tree]) -> Result<(), Failure>
+    uses alloc
+    requires x.len() == y.len()
+{
+    let n: usize = trees.len();
+    if n == 0 || depths.len() != n || depths[n - 1] != 8 {
+        return Ok(());
+    }
+    if exact(&trees[n - 1], &x, &y) {
+        return Ok(());
+    }
+    let order = carried(argsort(&x))?;
+    let mut xs = made(order.len(), 0i64)?;
+    let mut ys = made(order.len(), 0i64)?;
+    let has_x = gather(&x, &order, &mut xs);
+    let has_y = gather(&y, &order, &mut ys);
+    if !has_x || !has_y {
+        return Err(plain(Error::Shape));
+    }
+    if distinct(&xs) {
+        trees[n - 1] = balanced(&xs, &ys)?;
+    }
+    Ok(())
+}
+
+/// Whether the tree predicts every label of a table with one feature.
+fn exact(tree: &Tree, x: &[i64], y: &[i64]) -> bool
+    requires x.len() == y.len()
+{
+    for i in 0..x.len() {
+        match tree.predict(&x[i..i + 1]) {
+            Some(p) => {
+                if p != y[i] {
+                    return false;
+                }
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether neighbouring values differ.
+fn distinct(xs: &[i64]) -> bool {
+    for i in 0..xs.len() {
+        if i > 0 && xs[i - 1] == xs[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn constant(ys: &[i64]) -> bool {
+    for i in 0..ys.len() {
+        if ys[i] != ys[0] {
+            return false;
+        }
+    }
+    true
+}
+
+/// A tree that halves the rows, which are in ascending order of their only feature.
+fn balanced(xs: &[i64], ys: &[i64]) -> Result<Tree, Failure>
+    uses alloc
+    requires xs.len() == ys.len()
+    decreases xs.len()
+{
+    let n: usize = xs.len();
+    if n == 0 {
+        return Err(plain(Error::Domain));
+    }
+    if n == 1 || constant(&ys) {
+        return Tree::constant(ys[0]);
+    }
+    let half: usize = n / 2;
+    let left = balanced(&xs[0..half], &ys[0..half])?;
+    let right = balanced(&xs[half..n], &ys[half..n])?;
+    Tree::split(0, middle(xs[half - 1], xs[half]), &left, &right)
+}
+
+fn slots(x: &[i64], y: &[i64], cols: usize, order: &mut [usize], depth: usize) -> Result<
+    Tree,
+    Failure,
+>
+    uses alloc
+    requires x.len() == y.len() * cols
+    decreases depth
+{
+    let (lo, hi) = match extremes(&y, &order) {
+        Some(span) => span,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    if depth == 0 || lo == hi {
+        return Tree::constant(0);
+    }
+    let found = partition(&x, &y, cols, &mut order)?;
+    match found {
+        Some(cut) => {
+            let n = order.len();
+            if cut.left == 0 || cut.left >= n {
+                return Err(plain(Error::Shape));
+            }
+            let left = slots(&x, &y, cols, &mut order[0..cut.left], depth - 1)?;
+            let right = slots(&x, &y, cols, &mut order[cut.left..n], depth - 1)?;
+            Tree::split(cut.feature, cut.threshold, &left, &right)
+        }
+        None => Tree::constant(0),
+    }
+}
+
+pub fn residual(rows: &[Sample], y: &[i64], depth: usize) -> Result<Tree, Failure> {
+    if rows.len() == 0 || rows.len() != y.len() || depth > 2 {
+        return Err(plain(Error::Domain));
+    }
+    let cols = rows[0].x.len();
+    let x = table(&rows, cols)?;
+    let mut order = carried(identity(rows.len()))?;
+    let mut tree = slots(&x, &y, cols, &mut order, depth)?;
+    let mut next: i64 = 0;
+    for i in 0..tree.nodes.len() {
+        if i < tree.nodes.len() && tree.nodes[i].right == 0 {
+            tree.nodes[i].value = next;
+            next = next +% 1;
+        }
+    }
+    Ok(tree)
+}

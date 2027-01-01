@@ -1,0 +1,284 @@
+use learn_exact_integer::{bits, ceil, gcd, positive};
+use learn_exact_order::sorted;
+use learn_failure::{cloned, made, plain, put};
+use ml_error::Error;
+
+pub fn primitive(w: &mut [BigInt]) -> bool {
+    let mut g: BigInt = 0;
+    let mut lead: BigInt = 0;
+    for i in 0..w.len() {
+        g = gcd(g, w[i]);
+        if lead == 0 {
+            lead = w[i];
+        }
+    }
+    if g == 0 || w.len() == 0 {
+        return false;
+    }
+    let divisor: BigInt = if lead < 0 { -g } else { g };
+    if divisor == 0 {
+        return false;
+    }
+    for i in 0..w.len() {
+        w[i] = w[i] / divisor;
+    }
+    true
+}
+
+/// Weights and constant of an affine function.
+struct Line {
+    weights: Vec<BigInt>,
+    constant: BigInt,
+}
+
+/// The input of an affine term.
+fn axis(powers: &[u8]) -> usize {
+    for j in 0..powers.len() {
+        if powers[j] != 0 {
+            return j;
+        }
+    }
+    powers.len()
+}
+
+/// Add the terms of an affine `f`, times `scale`.
+fn add(w: &mut [BigInt], f: &Formula, scale: BigInt) -> Result<(), Failure> {
+    for i in 0..f.terms.len() {
+        let j = axis(&f.terms[i].0);
+        if j >= w.len() {
+            return Err(plain(Error::Shape));
+        }
+        w[j] = w[j] + f.terms[i].1 * scale;
+    }
+    Ok(())
+}
+
+/// Weights and constant of `p - q` scaled by both divisors.
+fn difference(p: &Formula, q: &Formula, arity: usize) -> Result<Line, Failure>
+    uses alloc
+{
+    let mut w = made(arity, 0BigInt)?;
+    add(&mut w, &p, q.divisor)?;
+    add(&mut w, &q, -p.divisor)?;
+    Ok(Line { weights: w, constant: p.constant * q.divisor - q.constant * p.divisor })
+}
+
+fn place(w: &mut [BigInt], i: usize, x: BigInt)
+    requires i < w.len()
+    ensures w.len() == old(w).len()
+{
+    w[i] = x;
+}
+
+/// The direction with a one at `i`, and `sign` at `j`.
+fn unit(arity: usize, i: usize, j: usize, sign: BigInt) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires i < arity && j < arity
+{
+    let mut w = made(arity, 0BigInt)?;
+    place(&mut w, j, sign);
+    place(&mut w, i, 1);
+    Ok(w)
+}
+
+fn price(w: &[BigInt]) -> BigInt {
+    let mut sum: BigInt = 0;
+    for i in 0..w.len() {
+        sum = sum + (bits(w[i]) as BigInt);
+    }
+    sum
+}
+
+/// Column `j` of some rows.
+fn column(rows: &[Vec<BigInt>], j: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..rows.len() {
+        if j >= rows[i].len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut out, rows[i][j])?;
+    }
+    Ok(out)
+}
+
+/// The rows by price and then by their weights in order.
+fn arranged(rows: &[Vec<BigInt>], arity: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    let mut prices: Vec<BigInt> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut order, i)?;
+        put(&mut prices, price(&rows[i]))?;
+    }
+    for k in 0..arity {
+        let keys = column(&rows, arity - 1 - k)?;
+        order = sorted(&order, &keys)?;
+    }
+    sorted(&order, &prices)
+}
+
+/// Whether `w` is a coordinate axis.
+fn is_axis(w: &[BigInt]) -> bool {
+    let mut ones: u8 = 0;
+    for i in 0..w.len() {
+        if w[i] != 0 {
+            if w[i] != 1 || ones != 0 {
+                return false;
+            }
+            ones = 1;
+        }
+    }
+    ones == 1
+}
+
+/// Append the differences and sums of pairs of inputs.
+fn pairs(all: &mut Vec<Vec<BigInt>>, arity: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..arity {
+        for j in i + 1..arity {
+            let apart = unit(arity, i, j, -1)?;
+            put(&mut all, apart)?;
+            let together = unit(arity, i, j, 1)?;
+            put(&mut all, together)?;
+        }
+    }
+    Ok(())
+}
+
+/// Append the directions in which two pieces change places, but no coordinate axis.
+fn exchanges(all: &mut Vec<Vec<BigInt>>, arity: usize, planes: &[Formula]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..planes.len() {
+        for j in i + 1..planes.len() {
+            let mut line = difference(&planes[i], &planes[j], arity)?;
+            let mut w = mem_replace(&mut line.weights, vec_new());
+            let some = primitive(&mut w);
+            if some && !is_axis(&w) {
+                put(&mut all, w)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Append the different rows of `rest` in the given order, in which equal ones are neighbors.
+fn append(all: &mut Vec<Vec<BigInt>>, rest: &[Vec<BigInt>], order: &[usize]) -> Result<(), Failure>
+    uses alloc
+    ensures all.len() >= old(all).len()
+{
+    for k in 0..order.len()
+        invariant all.len() >= old(all).len()
+    {
+        let i: usize = order[k];
+        let last: usize = if k == 0 { i } else { order[k - 1] };
+        if i >= rest.len() || last >= rest.len() {
+            return Err(plain(Error::Shape));
+        }
+        if k == 0 || !same(&rest[i], &rest[last]) {
+            let w = cloned(&rest[i])?;
+            put(&mut all, w)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn directions(arity: usize, planes: &[Formula]) -> Result<Vec<Vec<BigInt>>, Failure> {
+    let mut rest: Vec<Vec<BigInt>> = vec_new();
+    if arity <= 6 {
+        pairs(&mut rest, arity)?;
+    }
+    exchanges(&mut rest, arity, &planes)?;
+    let order = arranged(&rest, arity)?;
+    let mut all: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..arity
+        invariant all.len() == i
+    {
+        let w = unit(arity, i, i, 1)?;
+        put(&mut all, w)?;
+    }
+    append(&mut all, &rest, &order)?;
+    Ok(all)
+}
+
+fn same(a: &[BigInt], b: &[BigInt]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first nonzero entry, or the length.
+fn lead(w: &[BigInt]) -> usize {
+    for i in 0..w.len() {
+        if w[i] != 0 {
+            return i;
+        }
+    }
+    w.len()
+}
+
+/// `x` when it lies in `(low, high]`.
+fn inside(low: BigInt, high: BigInt, x: BigInt) -> Option<BigInt>
+    ensures match result {
+        Some(y) => low < y && y <= high,
+        None => true,
+    }
+{
+    if low < x && x <= high {
+        return Some(x);
+    }
+    None
+}
+
+/// The limit in the direction `w` at which `p` and `q` meet.
+fn meeting(w: &[BigInt], p: &Formula, q: &Formula) -> Result<Option<BigInt>, Failure>
+    uses alloc
+{
+    let line = difference(&p, &q, w.len())?;
+    let mut reduced = cloned(&line.weights)?;
+    let some = primitive(&mut reduced);
+    if !some || !same(&reduced, &w) {
+        return Ok(None);
+    }
+    let j = lead(&w);
+    if j >= w.len() || j >= line.weights.len() || w[j] == 0 {
+        return Ok(None);
+    }
+    let k: BigInt = line.weights[j] / w[j];
+    if k < 0 {
+        return Ok(Some(ceil(line.constant, positive(-k)?)));
+    }
+    Ok(Some(ceil(-line.constant, positive(k)?)))
+}
+
+pub fn crossing(w: &[BigInt], low: BigInt, high: BigInt, p: &Formula, q: &Formula) -> Result<
+    Option<BigInt>,
+    Failure,
+> {
+    if p.degree() > 1 || q.degree() > 1 {
+        return Ok(None);
+    }
+    let met = meeting(&w, &p, &q)?;
+    match met {
+        Some(x) => {
+            return Ok(inside(low, high, x));
+        }
+        None => {
+            return Ok(None);
+        }
+    }
+}
+
+pub fn middle(low: BigInt, high: BigInt) -> BigInt {
+    low + (high - low + 1) / 2
+}

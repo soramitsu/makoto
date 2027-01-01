@@ -1,0 +1,149 @@
+use core_value::Model;
+use core_value::Value;
+use core_value::Field;
+use core_value::blank_model;
+use core_value::concrete_model;
+use core_value::no_value;
+use core_value::no_word;
+use core_state::State;
+use core_state::empty_state;
+use word_terms::Word;
+
+/// A compact Core document with the offsets of its functions and types.
+pub struct Program {
+    pub doc: Vec<u8>,
+    pub fns: Vec<usize>,
+    pub types: Vec<usize>,
+}
+
+/// Read a Core document. Repeated object keys are rejected.
+pub fn program(raw: &[u8]) -> Option<Program> uses alloc
+    ensures match result { Some(p) => p.doc.len() > 0, None => true, };
+example program(b"") admits None;
+example program(b"") forbids Some(Program { doc:[],fns:[],types:[] });
+
+/// Number of bits of a scalar type. Bool and Unit have one bit.
+pub fn width(m: &mut Model, p: &Program, ty: usize) -> Option<u32> uses alloc
+    ensures match result { Some(n) => n > 0 && n <= 64, None => true, };
+example width(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0) admits None;
+example width(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0) forbids Some(0);
+
+/// Number of bits of a machine integer name such as "U16", or 0.
+pub fn integer_bits(doc: &[u8], name: usize) -> u32
+    ensures result <= 64;
+example integer_bits(b"\"U16\"",0) admits 16;
+example integer_bits(b"\"Bool\"",0) forbids 65;
+
+/// Whether the token is an integer type name that starts with I.
+pub fn is_signed(doc: &[u8], name: usize) -> bool
+    ensures result ==> name < doc.len();
+example is_signed(b"\"I8\"",0) admits true;
+example is_signed(b"",0) forbids true;
+
+/// Offsets of the field types of the struct selected by {"Struct":id}.
+pub fn members(p: &Program, ty: usize) -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(_) => ty < p.doc.len(), None => true, };
+example members(Program { doc:[],fns:[],types:[] },0) admits None;
+example members(Program { doc:[],fns:[],types:[] },0) forbids Some([]);
+
+/// Number of variants of the enumeration selected by {"Enum":id}.
+pub fn variants(p: &Program, ty: usize) -> Option<usize>
+    ensures match result { Some(_) => ty < p.doc.len(), None => true, };
+example variants(Program { doc:[],fns:[],types:[] },0) admits None;
+example variants(Program { doc:[],fns:[],types:[] },0) forbids Some(0);
+
+/// Refuse with a prefix and the value as Python prints it.
+pub fn refuse_value(m: &mut Model, prefix: &[u8], doc: &[u8], pos: usize) uses alloc
+    ensures m.concrete == old(m).concrete;
+example refuse_value(blank_model() => blank_model(),b"",b"",0);
+example refuse_value(blank_model() => concrete_model(),b"",b"",0) forbids ();
+
+/// Scalar fields of an indirect AAPCS64 aggregate. Padding has no field.
+#[derive(Copy)]
+pub struct Layout {
+    first: usize,
+    pub count: usize,
+    pub size: usize,
+    pub width: u32,
+}
+
+pub spec fn no_layout() -> Layout { layout_of(0) }
+pub spec fn layout_of(size: usize) -> Layout { Layout { first:0,count:0,size:size,width:0 } }
+
+/// A layout without fields.
+pub fn empty_layout() -> Layout
+    ensures result.count == 0 && result.size == 0;
+example empty_layout() admits no_layout();
+example empty_layout() forbids layout_of(8);
+
+pub fn field_at(m: &Model, l: &Layout, i: usize) -> Option<Field>
+    ensures match result { Some(_) => i < l.count, None => true, };
+example field_at(blank_model(),no_layout(),0) admits None;
+example field_at(blank_model(),no_layout(),0) forbids Some(Field { at:0,size:0,bits:0 });
+
+/// Lay out the struct selected by {"Struct":id}. Up to 16 bytes return
+/// in registers, where only two 64-bit fields are supported.
+pub fn layout(m: &mut Model, p: &Program, ty: usize) -> Option<Layout> uses alloc
+    ensures match result { Some(_) => ty < p.doc.len(), None => true, };
+example layout(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0) admits None;
+example layout(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0)
+    forbids Some(no_layout());
+
+/// How a function's results are compared. An option counts its 64-bit
+/// payload fields. A record is the final state of a mutable argument.
+#[derive(Copy)]
+pub struct Observer {
+    pub option: usize,
+    pub aggregated: bool,
+    pub aggregate: Layout,
+    pub recorded: bool,
+    pub record: Layout,
+}
+
+pub spec fn no_observer() -> Observer { observer_with(0,false) }
+pub spec fn observer_with(size: usize, recorded: bool) -> Observer {
+    Observer { option:0,aggregated:size > 0,aggregate:layout_of(size),
+               recorded:recorded,record:no_layout() }
+}
+
+/// The observer for a return type. Scalars and Unit need none.
+pub fn observer(m: &mut Model, p: &Program, ret: usize) -> Option<Observer> uses alloc
+    ensures match result { Some(o) => !o.recorded && !(o.aggregated && o.option != 0), None => true, };
+example observer(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0) admits Some(no_observer());
+example observer(blank_model() => blank_model(),Program { doc:[],fns:[],types:[] },0)
+    forbids Some(observer_with(0,true));
+
+/// Total observed bits, or 0 without an observer.
+pub fn observed_width(o: &Observer) -> u32
+    ensures o.option == 0 && !o.aggregated && !o.recorded ==> result == 0;
+example observed_width(no_observer()) admits 0;
+example observed_width(no_observer()) forbids 8;
+
+/// Give the callee an indirect return slot with arbitrary bytes.
+pub fn start(m: &mut Model, s: &mut State, o: &Observer) -> Option<()> uses alloc
+    ensures match result { Some(_) => (o.aggregated && o.aggregate.size > 16) ==> s.flow.slotted, None => true, };
+example start(blank_model() => blank_model(),empty_state() => empty_state(),no_observer()) admits Some(());
+example start(blank_model() => blank_model(),empty_state() => empty_state(),
+              observer_with(32,false)) admits None;
+example start(blank_model() => blank_model(),empty_state() => empty_state(),
+              observer_with(32,false)) forbids Some(());
+
+/// Join the fields of a Core tuple in declaration order.
+pub fn layout_source(m: &mut Model, l: &Layout, v: Value) -> Option<Word> uses alloc
+    ensures match result { Some(_) => v.tag == 3 && v.len == l.count, None => true, };
+example layout_source(blank_model() => blank_model(),no_layout(),no_value()) admits None;
+example layout_source(blank_model() => blank_model(),no_layout(),no_value())
+    forbids Some(no_word());
+
+/// Encode a Core Option with one byte of the final buffer. The byte's
+/// address is arbitrary, which compares the whole buffer.
+pub fn option_source(m: &mut Model, fields: usize, v: Value, memory: Value) -> Option<Word> uses alloc
+    ensures match result { Some(_) => v.tag == 4 || v.tag == 5, None => true, };
+example option_source(blank_model() => blank_model(),1,no_value(),no_value()) admits None;
+example option_source(blank_model() => blank_model(),1,no_value(),no_value()) forbids Some(no_word());
+
+/// The same encoding of the returned registers and slot.
+pub fn native(m: &mut Model, s: &mut State, o: &Observer) -> Option<Word> uses alloc
+    ensures match result { Some(_) => o.option != 0 || o.aggregated || o.recorded, None => true, };
+example native(blank_model() => blank_model(),empty_state() => empty_state(),no_observer()) admits None;
+example native(blank_model() => blank_model(),empty_state() => empty_state(),no_observer()) forbids Some(no_word());

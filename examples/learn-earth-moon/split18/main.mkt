@@ -1,0 +1,202 @@
+// See SPLIT18.md. Vertices 0..4 span a shortest odd cycle.
+// A complement row is a 15-bit neighborhood in the unique edge component.
+fn bit(i:usize)->usize {1usize<<(i as u32)}
+fn pop(src:usize)->usize {let mut x=src; let mut n=0usize; while x!=0 {x=x&(x-1);n+=1;}n}
+fn link(g:&mut [usize],i:usize,j:usize){
+    g[i]=g[i]|bit(j);
+    g[j]=g[j]|bit(i);
+}
+fn sevens(g:&[usize],k:usize,m:usize,free:usize,out:&mut [usize],n:&mut [usize])->bool{
+    if k==0{
+        if free!=0 {return false;}
+        out[n[0]]=m; n[0]+=1;return true;
+    }
+    let mut left=free;
+    while left!=0{
+        let b=left^(left&(left-1));
+        left=left^b;
+        if !sevens(&g,k-1,m|b,left&(32767^g[pop(b-1)]),&mut out,&mut n){return false;}
+    }
+    true
+}
+fn free(g:&[usize],m:usize)->bool{
+    let mut r=m;
+    while r!=0{
+        let b=r^(r&(r-1));r=r^b;
+        if (g[pop(b-1)]&r)!=0{return false;}
+    }
+    true
+}
+fn check(g:&[usize],e:usize,c:&mut [usize]) uses io{
+    assert e>=46 && e<=50;
+    for i in 0usize..15{let d=pop(g[i]); if d<2 || d>7{return;}}
+    c[0]+=1;
+    let mut masks=[0usize;6435];
+    let mut n=[0usize];
+    if !sevens(&g,7,0,32767,&mut masks,&mut n){return;}
+    c[1]+=1;
+    // Any independent seven can be joined to the universal hub.
+    // A single extra adjacency at x or y is available by moving xy.
+    for x in 0usize..15 {
+        let mut ok=true;
+        for i in 0usize..n[0]{
+            if (masks[i]&bit(x))==0 && pop(masks[i]&g[x])<2{ok=false;break;}
+        }
+        if !ok {continue;}
+        let mut subset=g[x];
+        while subset!=0{
+            let f=subset;subset=(subset-1)&g[x];
+            if pop(f)!=3{continue;}
+            let mut z=32767^f^bit(x);
+            let mut together=32767usize;
+            for j in 0usize..15{if (f&bit(j))!=0{together=together&(32767^g[j]);}}
+            // The remaining members of P and Q must miss F in H.
+            let available=z&together;
+            if pop(available)<53-e {continue;}
+            let mut good=true;
+            for i in 0usize..n[0]{
+                if (masks[i]&bit(x))==0 && (masks[i]&(g[x]^f))==0{good=false;break;}
+            }
+            if !good{continue;}
+            c[2]+=1;
+            while z!=0{
+                let m=z^(z&(z-1));z=z^m;
+                let row=g[pop(m-1)];
+                if pop(row&f)!=1{continue;}
+                let a=available&(32767^g[x]);
+                let mut p=a;
+                while true{
+                    let np=pop(p);
+                    if np<=4 && np+4>=53-e && free(&g,p){
+                        let hmiss=f|bit(x)|p;
+                        let mut valid=true;
+                        for i in 0usize..n[0]{if (masks[i]&hmiss)==0{valid=false;break;}}
+                        if valid{
+                            let b=(available^p)&(32767^row);
+                            let mut q=b;
+                            while true{
+                                if pop(q)+np==53-e && free(&g,q){
+                                    let ymiss=q|m|f;
+                                    let mut yes=true;
+                                    for i in 0usize..n[0]{
+                                        if pop(masks[i]&ymiss)<2 || (masks[i]&(q|m))==0 {yes=false;break;}
+                                    }
+                                    if yes{
+                                        c[3]+=1;
+                                        if c[3]<=3{
+                                            print_uint(e as u64);print_str(" x=");print_uint(x as u64);print_str(" f=");print_uint(f as u64);print_str(" m=");print_uint(m as u64);print_str(" p=");print_uint(p as u64);print_str(" q=");print_uint(q as u64);println();
+                                            for i in 0usize..15{print_uint(g[i] as u64);print_str(" ");}println();
+                                        }
+                                    }
+                                }
+                                if q==0{break;}q=(q-1)&b;
+                            }
+                        }
+                    }
+                    if p==0{break;}p=(p-1)&a;
+                }
+            }
+        }
+    }
+}
+// Delete any further subset of cross edges within the remaining budget.
+fn choose(g:&mut [usize],start:usize,extra:usize,c:&mut [usize]) uses io{
+    check(&g,46+extra,&mut c);
+    if extra==0{return;}
+    for i in start..25{
+        let a=5+i/5;
+        let b=10+i%5;
+        if (g[a]&bit(b))==0{continue;}
+        g[a]=g[a]^bit(b);g[b]=g[b]^bit(a);
+        choose(&mut g,i+1,extra-1,&mut c);
+        link(&mut g,a,b);
+    }
+}
+fn labels(i:usize,extra:usize,s:&mut [usize],c:&mut [usize]) uses io{
+    if i==10{
+        let mut g=[0usize;15];
+        for j in 0usize..5{link(&mut g,j,(j+1)%5);}
+        for j in 0usize..10{
+            for l in 0usize..5{if (s[j]&bit(l))!=0{link(&mut g,j+5,l);}}
+        }
+        for j in 0usize..5{
+            if pop(g[j])>7{return;}
+            for l in 5usize..10{if (s[j]&s[l])==0{link(&mut g,j+5,l+5);}}
+        }
+        choose(&mut g,0,extra,&mut c);
+        return;
+    }
+    let lo=if i==0{0usize}else if i==5{s[0]}else{s[i-1]};
+    for v in lo..32{
+        if (v&(v<<1u32))!=0 || (v&17)==17{continue;}
+        let mut cost=2-pop(v);
+        if i>=5{for j in 0usize..5{if (s[j]&v)!=0{cost+=1;}}}
+        if cost<=extra{s[i]=v;labels(i+1,extra-cost,&mut s,&mut c);}
+    }
+}
+// At 46 edges the second pentagon and the K2,3 can occur instead.
+// Record the primary cycle positions copied by the last five vertices.
+fn second(i:usize,s:&mut [usize],c:&mut [usize]) uses io{
+    if i<5{
+        let start=if i==0 || i==2{0usize}else{s[i-1]};
+        for v in start..5{
+            if i>=2{
+                let mut ok=true;
+                for j in 0usize..2{if (s[j]+1)%5!=v && (v+1)%5!=s[j]{ok=false;}}
+                if !ok{continue;}
+            }
+            s[i]=v;
+            second(i+1,&mut s,&mut c);
+        }
+        return;
+    }
+    let mut g=[0usize;15];
+    for j in 0usize..5{
+        let next=(j+1)%5;
+        link(&mut g,j,next);
+        link(&mut g,j+5,next+5);
+        link(&mut g,j+5,next);
+        link(&mut g,j,next+5);
+        let a=(s[j]+1)%5;
+        let b=(s[j]+4)%5;
+        link(&mut g,j+10,a);link(&mut g,j+10,b);
+        link(&mut g,j+10,a+5);link(&mut g,j+10,b+5);
+    }
+    for j in 10usize..12{for v in 12usize..15{link(&mut g,j,v);}}
+    check(&g,46,&mut c);
+}
+fn report(c:&[usize]) uses io{
+    for i in 0usize..4 {
+        if i>0 {print_str(" ");}
+        print_uint(c[i] as u64);
+    }
+    println();
+    assert c[0]>0 && c[1]>0 && c[3]==0;
+}
+fn main()->u8 uses io{
+    let mut s=[0usize;10];
+    let mut c=[0usize;4];
+    let mut d=[0usize;4];
+    second(0,&mut s,&mut d);
+    report(&d);
+    labels(0,4,&mut s,&mut c);
+    report(&c);
+    0
+}
+
+#[test]
+fn controls() uses io{
+    let mut g=[0usize;15];
+    let mut out=[0usize;6435];
+    let mut n=[0usize];
+    assert !sevens(&g,7,0,255,&mut out,&mut n);
+    link(&mut g,0,1);
+    n[0]=0;
+    assert sevens(&g,7,0,255,&mut out,&mut n);
+    assert n[0]==2 && out[0]==253 && out[1]==254;
+    assert free(&g,253) && !free(&g,255);
+    let mut c=[0usize;4];
+    let mut s=[0usize;10];
+    second(0,&mut s,&mut c);
+    assert c[1]>0 && c[3]==0;
+}

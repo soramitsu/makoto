@@ -4,14 +4,15 @@
 
 ## Run the pixel example
 
-Use a Mac with a working Metal device, Xcode Metal tools, Python 3.10 or later and the normal Makoto Rust prerequisites. From the Makoto repository, run
+Use a Mac with a working Metal device, Xcode Metal tools, Python 3.10 or later and the [prerequisites of the source build](../README.md#build-from-source). From the Makoto repository, run
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/metal-development"
-cargo build --locked --release -p makotoc -p kamotsu
-export MAKOTOC_METAL="$CARGO_TARGET_DIR/release/makotoc"
-out="$CARGO_TARGET_DIR/pixels"
-"$CARGO_TARGET_DIR/release/kamotsu" --package examples/metal-map/data build
+tools="$PWD/target/metal-development"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$tools"
+export MAKOTOC_METAL="$tools/bin/makotoc"
+out="$tools/pixels"
+"$tools/bin/kamotsu" --package examples/metal-map/data build
 examples/metal-map/data/target/debug/pixel_data "$out"
 "$MAKOTOC_METAL" emit-metal --release --item pixels::opaque examples/metal-map > "$out/pixels.metal"
 python3 -B tools/metal/autotune.py examples/metal-map \
@@ -19,7 +20,7 @@ python3 -B tools/metal/autotune.py examples/metal-map \
     --inputs "$out/pixels.bin" --reference "$out/expected.bin" --out "$out/run"
 ```
 
-The example packs three channels into an opaque ARGB pixel. The [Makoto generator](../examples/metal-map/data/src/main.mkt) writes 65,539 records so the last thread can have fewer items than its neighbors. It encodes the reference directly as four bytes per pixel. [Regression tests](../crates/kamotsu/tests/services_std/generators.rs) pin both files to the original Python output. The tuner reports the selected library, threadgroup width and items per thread. Read the full launch and evidence from `result.json` in the run directory. Launch the selected library's `mk_map` with `winner.threads` threads in groups of `winner.width`.
+The example packs three channels into an opaque ARGB pixel. The [Makoto generator](../examples/metal-map/data/src/main.mkt) writes 65,539 records so the last thread can have fewer items than its neighbors. It encodes the reference directly as four bytes per pixel. [Regression tests](../toolchain/package-tests/service-generators.sh) pin both files to the original Python output. The tuner reports the selected library, threadgroup width and items per thread. Read the full launch and evidence from `result.json` in the run directory. Launch the selected library's `mk_map` with `winner.threads` threads in groups of `winner.width`.
 
 ## Choose the interface
 
@@ -335,7 +336,8 @@ For small private arrays, expose the packing code to the same Metal compilation 
 ## Checks
 
 ```sh
-cargo test --locked --release -p makoto-cgen -p makotoc --lib --bins
+sh toolchain/check-tools.sh target/toolchain/makoto-seed cgen
+sh toolchain/commands/check.sh --program "$tools/bin/kamotsu" makotoc
 python3 -B -m unittest discover -s tools/metal
 ```
 

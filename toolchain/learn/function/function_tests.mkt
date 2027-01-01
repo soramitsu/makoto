@@ -1,0 +1,197 @@
+// Drive the learner directly, without the decoder choosing a projection
+// that could change which observations collide.
+#[test]
+fn dimensions_and_padding() uses alloc {
+    let mut tree: Vec<u64> = vec_new();
+    let mut one = [0u64,255u64 << 56,127u64 << 56,1];
+    assert rules::fit(&one[0..0],1,1,false,&mut tree) == None;
+    assert rules::fit(&one[0..3],1,1,false,&mut tree) == None;
+    assert rules::fit(&one,5,1,false,&mut tree) == None;
+    assert rules::fit(&one,1,0,false,&mut tree) == None;
+    assert rules::fit(&one,1,9,false,&mut tree) == None;
+    assert rules::fit(&one,0,1,false,&mut tree) == None;
+    one[1] += 1;
+    assert rules::fit(&one,1,1,false,&mut tree) == None;
+    one[1] -= 1;
+    one[3] = 2;
+    assert rules::fit(&one,1,1,false,&mut tree) == None;
+    assert tree.len() == 0;
+    one[3] = 1;
+    assert rules::fit(&one,1,1,true,&mut tree) == Some(true);
+    assert tree.len() == 5 && tree[0] == 1;
+    assert rules::fit(&one,1,1,false,&mut tree) == None;
+    assert tree.len() == 5 && tree[0] == 1;
+}
+
+// These fits never need a table. Both policies must select the same rule.
+fn same_symbolic_fit(data: &[u64], width: usize, channels: usize, tree: &[u64]) uses alloc {
+    let mut default_fit: Vec<u64> = vec_new();
+    assert rules::fit(&data,width,channels,false,&mut default_fit) == Some(true);
+    assert program::is_symbolic(&default_fit) && default_fit.len() == tree.len();
+    for i in 0usize..tree.len() { assert default_fit[i] == tree[i]; }
+}
+
+#[test]
+fn high_bit_and_equality() uses alloc {
+    let mut data = [0u64;8192];
+    let mut tests = [0u64;4];
+    for pass in 0usize..2 {
+        for i in 0usize..2048 {
+            let stop = if pass == 0 { (i&512) != 0 } else { i == 769 };
+            data[4*i] = i as u64;
+            data[4*i+3] = if stop { 1u64 } else { 0u64 };
+        }
+        let mut tree: Vec<u64> = vec_new();
+        assert rules::fit(&data,0,1,true,&mut tree) == Some(true);
+        same_symbolic_fit(&data,0,1,&tree);
+        assert program::any_of(&tree,&mut tests) == Some(1usize);
+        if pass == 0 { assert tests[0] == 9 && tests[1] == 9; }
+        else { assert tests[0] == 8 && tests[1] == 769; }
+    }
+}
+
+#[test]
+fn mixed_high_bit_and_context() uses alloc {
+    let positions = [0usize,1,511,512,513,1024,usize::MAX];
+    let mut data = [0u64;448];
+    for x in 0usize..16 {
+        for i in 0usize..7 {
+            let at = 4*(7*x+i);
+            data[at] = positions[i] as u64;
+            data[at+1] = 4u64 << 56;
+            data[at+2] = (x as u64) << 56;
+            if (x%2 == 1) != ((positions[i]&512) != 0) { data[at+3] = 1; }
+        }
+    }
+    let mut tree: Vec<u64> = vec_new();
+    assert rules::fit(&data,1,1,true,&mut tree) == Some(true);
+    same_symbolic_fit(&data,1,1,&tree);
+    let row = [4u8;1];
+    for x in 0usize..16 {
+        let ctx = [x as u8;1];
+        for i in 0usize..7 {
+            let expected = data[4*(7*x+i)+3] == 1;
+            assert program::evaluate(&tree,&row,&ctx,positions[i]) == Some(expected);
+        }
+    }
+}
+
+fn reverse_decisions(data: &mut [u64]) {
+    for i in 0usize..(data.len()/8) {
+        for j in 0usize..4 {
+            let right = data.len()-4-4*i+j;
+            let tmp = data[right];
+            data[right] = data[4*i+j];
+            data[4*i+j] = tmp;
+        }
+    }
+}
+
+#[test]
+fn learned_deadline_on_unseen_row_and_context() uses alloc {
+    let a = [0u64,0,4,0,4,128];
+    let b = [0u64,1,0,0,5,10];
+    let x = [0u64,0,0,2,6,2];
+    let mut data = [0u64;76];
+    for i in 0usize..6 {
+        let end = 65539+17*a[i]+41*b[i]+251*x[i];
+        let positions = [0u64,end-1,end];
+        for j in 0usize..3 {
+            let at = 12*i+4*j;
+            data[at] = positions[j];
+            data[at+1] = (a[i] << 56) | (b[i] << 48);
+            data[at+2] = x[i] << 56;
+            if j == 2 { data[at+3] = 1; }
+        }
+    }
+    let mut tree: Vec<u64> = vec_new();
+    assert rules::fit(&data[0..72],1,2,true,&mut tree) == Some(true);
+    let mut test = [0u64;4];
+    assert program::any_of(&tree,&mut test) == Some(1usize);
+    assert test[0] == 6 && test[1] == 65539;
+    assert test[2] == ((17u64 << 56) | (41u64 << 48)) && test[3] == (251u64 << 56);
+    let row = [255u8;2];
+    let ctx = [255u8];
+    let unseen = 65539usize+(17+41+251)*255;
+    assert program::evaluate(&tree,&row,&ctx,unseen-1) == Some(false);
+    assert program::evaluate(&tree,&row,&ctx,unseen) == Some(true);
+
+    reverse_decisions(&mut data[0..72]);
+    let mut copy: Vec<u64> = vec_new();
+    assert rules::fit(&data[0..72],1,2,true,&mut copy) == Some(true);
+    assert tree.len() == copy.len();
+    for i in 0usize..tree.len() { assert tree[i] == copy[i]; }
+    // The first reversed decision is a stop. Repeat it as a continuation.
+    for i in 0usize..3 { data[72+i] = data[i]; }
+    let mut conflict: Vec<u64> = vec_new();
+    assert rules::fit(&data,1,2,false,&mut conflict) == Some(false);
+}
+
+#[test]
+fn learned_residue_needs_distinct_periods() uses alloc {
+    let mut data: Vec<u64> = vec_new();
+    holdouts::examples(holdouts::PERIOD,&mut data);
+    let mut tree: Vec<u64> = vec_new();
+    assert rules::fit(&data,1,1,true,&mut tree) == Some(true);
+    let mut test = [0u64;4];
+    assert program::any_of(&tree,&mut test) == Some(1usize);
+    assert test[0] == 5 && test[1] == 8 && test[2] == 11 && test[3] == 5;
+    assert holdouts::verify(holdouts::PERIOD,&tree) == Some(());
+
+    // Only bytes 16 and 38 remain as positive observations in each copy.
+    let mut sparse = [0u64;2048];
+    let mut n = 0usize;
+    for pass in 0usize..4 {
+        for i in 0usize..128 {
+            if data[4*i+3] == 1 && 2*i > 40 { continue; }
+            for j in 0usize..4 { sparse[n+j] = data[4*i+j]; }
+            n += 4;
+        }
+    }
+    let mut repeated: Vec<u64> = vec_new();
+    assert rules::fit(&sparse[0..n],1,1,false,&mut repeated) == Some(true);
+    if program::any_of(&repeated,&mut test) == Some(1usize) {
+        assert test[0] != 5 || test[1] != 8 || test[2] != 11 || test[3] != 5;
+    }
+}
+
+#[test]
+fn table_keys_order_duplicates_and_conflicts() uses alloc {
+    let mut data = [0u64;8212];
+    let mut odd = [0u64;2048];
+    for i in 0usize..2048 {
+        odd[i] = odd[i/2] ^ ((i%2) as u64);
+        data[4*i] = i as u64;
+        data[4*i+3] = odd[i];
+    }
+    // Distinguish the last row and context bytes, the largest position
+    // and a duplicate positive. None can be inferred from the low byte.
+    let extra = [0u64,1,0,1, 0,0,1u64 << 32,1, u64::MAX,0,0,1, 1,0,0,1];
+    let n = 8192+extra.len();
+    for i in 0usize..extra.len() { data[8192+i] = extra[i]; }
+    let mut tree: Vec<u64> = vec_new();
+    assert rules::fit(&data[0..n],4,8,true,&mut tree) == Some(false);
+    assert tree.len() == 0;
+    assert rules::fit(&data[0..n],4,8,false,&mut tree) == Some(true);
+    assert tree.len() == 3+3*1027 && tree[0] == 10 && program::valid(&tree,4,8);
+    let row = [0u8;8];
+    let ctx = [0u8;4];
+    let other_row = [0u8,0,0,0,0,0,0,1];
+    let other_ctx = [0u8,0,0,1];
+    for i in 0usize..2048 {
+        assert program::evaluate(&tree,&row,&ctx,i) == Some(odd[i] == 1);
+    }
+    assert program::evaluate(&tree,&other_row,&ctx,0) == Some(true);
+    assert program::evaluate(&tree,&row,&other_ctx,0) == Some(true);
+    assert program::evaluate(&tree,&row,&ctx,usize::MAX) == Some(true);
+    assert program::evaluate(&tree,&row,&ctx,4096) == Some(false);
+    reverse_decisions(&mut data[0..n]);
+    let mut copy: Vec<u64> = vec_new();
+    assert rules::fit(&data[0..n],4,8,false,&mut copy) == Some(true);
+    assert tree.len() == copy.len();
+    for i in 0usize..tree.len() { assert tree[i] == copy[i]; }
+    data[n] = 1;
+    let mut conflict: Vec<u64> = vec_new();
+    assert rules::fit(&data,4,8,false,&mut conflict) == Some(false);
+    assert conflict.len() == 0;
+}

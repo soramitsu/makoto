@@ -1,0 +1,44 @@
+use ml_cluster::Clusters;
+use ml_cluster_condensed::Condensed;
+use ml_error::Error;
+use ml_neighbors::Index;
+
+/// Clusters of any density (HDBSCAN, Campello, Moulavi and Sander 2013).
+///
+/// 1. `ml_cluster_reach` finds the core distance of every row for `Plan.least` and the minimum
+///    spanning tree of the mutual reachability distances.
+/// 2. Its edges are the merges of a single linkage, which `ml_cluster_condensed` turns into a tree of
+///    clusters with at least `Plan.size` rows.
+/// 3. The most stable clusters are chosen (excess of mass). All rows outside are noise.
+///
+/// DBSCAN at the radius `r` finds the core rows that this linkage connects at height `r`. So
+/// this is DBSCAN at every radius at once, with a radius of its own for each cluster.
+///
+/// The result does not depend on the order of the rows, whatever distances are equal, except
+/// for the numbers of the clusters, which follow their lowest rows.
+#[derive(Copy)]
+pub struct Plan {
+    /// The least number of rows in a cluster, at least 2.
+    pub size: usize,
+    /// The number of rows, itself included, that must be near a row to make its place dense.
+    /// A larger number makes more rows noise.
+    pub least: usize,
+    /// Whether all rows may be one cluster. Then a choice always exists. Without this, data that
+    /// never fall apart have no cluster.
+    pub whole: bool,
+}
+
+pub struct Hdbscan {
+    pub clusters: Clusters,
+    /// How strongly each row belongs to its cluster, from 0 to 1. See `ml_cluster_condensed`.
+    pub strengths: Vec<f64>,
+    pub core_distances: Vec<f64>,
+    /// All clusters that were looked at, and the number that each cluster of `clusters` has there.
+    pub tree: Condensed,
+    pub numbers: Vec<usize>,
+}
+
+/// `Error::Domain` when `size` is below 2, when `least` is 0, and for no rows. With fewer rows than
+/// `least` all rows are noise.
+pub fn hdbscan(ix: &Index, plan: Plan) -> Result<Hdbscan, Error>
+    uses alloc;

@@ -1,0 +1,546 @@
+// Compare the diagnosis of a trial, which diagnostics/inspect.sh prints, with
+// the reviewed baselines of its goals and specification rules.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use proof_rows::is;
+use trial_export::Report;
+use trial_export::Trial;
+use trial_export::say;
+use trial_report::before;
+use trial_report::field;
+
+/// The part after the last tab
+fn last_field(line: &[u8]) -> Vec<u8> uses alloc {
+    let mut from = line.len();
+    while from > 0 && line[from - 1] != 9 { from -= 1; }
+    cert_text::copy(&line[from..line.len()])
+}
+
+fn split(words: &[u8], separator: u8) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut from = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] != separator { continue; }
+        cert_text::push(&mut out, &words[from..i]);
+        from = i + 1;
+    }
+    cert_text::push(&mut out, &words[from..words.len()]);
+    out
+}
+
+fn lines_of(text: &[u8]) -> List uses alloc {
+    if text.len() > 0 && text[text.len() - 1] == 10 { return split(&text[0..text.len() - 1], 10); }
+    split(&text, 10)
+}
+
+// UTF-8 whose only control characters are tabs and line ends. Another one can
+// look like a line end.
+fn is_table(text: &[u8]) -> bool uses alloc {
+    for i in 0usize..text.len() {
+        if text[i] < 32 && text[i] != 9 && text[i] != 10 || text[i] == 127 { return false; }
+    }
+    let problem = cert_json::utf8_problem(&text);
+    problem.len() == 0
+}
+
+// ---- The goals for inspect.sh -----------------------------------------------
+
+/// The name of the trial, then a line with the identity, class, digest and
+/// status of each goal
+pub fn goals(folder: &[u8], export: &[u8], closed: bool) -> bool uses alloc, fs, io {
+    let list = cert_files::join(&folder, b"sources.toml");
+    let profile = trial_export::profile_name(closed);
+    let t = match trial_export::trial(&list, &export, &profile) { Some(t) => t, None => { return false; } };
+    let mut out = cert_text::copy(&t.sources.name);
+    cert_text::byte(&mut out, 10);
+    for i in 0usize..trial_export::count(&t.report) {
+        let id = trial_export::id(&t.report, i);
+        let class = trial_export::class(&t.report, i);
+        let digest = trial_export::digest(&t.report, i);
+        let words = cert_text::fill(b"{}\t{}\t{}\t", &id, &class, &digest);
+        cert_text::put(&mut out, &words);
+        if trial_export::is_open(&t.report, i) { cert_text::put(&mut out, b"open\n"); } else { cert_text::put(&mut out, b"proved\n"); }
+    }
+    print_bytes(&out);
+    true
+}
+
+// ---- Baselines --------------------------------------------------------------
+
+/// A reviewed baseline. Its lists are sorted. Without modules it covers the
+/// whole program. A text is empty if the baseline does not have it.
+struct Baseline {
+    digest: Vec<u8>, functions: Vec<u8>, cases: Vec<u8>, total: Vec<u8>, scoped: bool, modules: List, open: List, unpaired: List,
+}
+
+/// The number below the name and the word after it, or nothing
+fn numbered(d: &Doc, root: usize, name: &[u8], word: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = cert_value::find(&d, root, &name);
+    if n == NONE || cert_value::kind(&d, n) != cert_value::INTEGER { return out; }
+    cert_text::signed(&mut out, cert_value::value(&d, n));
+    cert_text::byte(&mut out, 32);
+    cert_text::put(&mut out, &word);
+    out
+}
+
+fn text_of(d: &Doc, root: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let n = cert_value::find(&d, root, &name);
+    if n == NONE || cert_value::kind(&d, n) != cert_value::STRING { return vec_new(); }
+    cert_value::text(&d, n)
+}
+
+fn baseline(d: &Doc, root: usize, label: &[u8]) -> Option<Baseline> uses alloc, io {
+    if cert_value::kind(&d, root) != cert_value::TABLE {
+        say(b"{}: Expected a baseline", &label, b"", b"");
+        return None;
+    }
+    let mut modules = cert_text::list();
+    let mut open = cert_text::list();
+    let mut unpaired = cert_text::list();
+    let scope = cert_value::find(&d, root, b"modules");
+    let mut goals = cert_value::find(&d, root, b"open_goals");
+    if goals == NONE { goals = cert_value::find(&d, root, b"open_assertions"); }
+    if (scope != NONE && !trial_export::texts(&d, scope, &mut modules)) || !trial_export::texts(&d, goals, &mut open)
+        || !trial_export::texts(&d, cert_value::find(&d, root, b"unpaired"), &mut unpaired) {
+        say(b"{}: Expected the modules, open goals and unpaired functions of a baseline", &label, b"", b"");
+        return None;
+    }
+    let digest = text_of(&d, root, b"ordered_ids_and_classes");
+    let functions = numbered(&d, root, b"public_functions", b"public functions");
+    let total = numbered(&d, root, b"total", b"goals");
+    let tests = numbered(&d, root, b"tests", b"tests");
+    let examples = numbered(&d, root, b"examples", b"examples");
+    let mut cases: Vec<u8> = vec_new();
+    if tests.len() > 0 && examples.len() > 0 {
+        let both = cert_text::fill(b"{}\t{}", &tests, &examples, b"");
+        cert_text::put(&mut cases, &both);
+    }
+    let sorted_modules = cert_text::sorted(&modules);
+    let sorted_open = cert_text::sorted(&open);
+    let sorted_unpaired = cert_text::sorted(&unpaired);
+    let found = Baseline {
+        digest: digest, functions: functions, cases: cases, total: total, scoped: scope != NONE,
+        modules: sorted_modules, open: sorted_open, unpaired: sorted_unpaired,
+    };
+    Some(found)
+}
+
+fn read_baseline(folder: &[u8], file: &[u8]) -> Option<Baseline> uses alloc, fs, io {
+    let path = cert_text::fill(b"{}/diagnostics/{}", &folder, &file, b"");
+    let mut d = cert_value::new();
+    let root = proof_rows::read_json(&path, &mut d);
+    if root == NONE { return None; }
+    baseline(&d, root, &file)
+}
+
+// Whether every goal and function of the list is in one of the modules
+fn inside(l: &List, modules: &List, label: &[u8]) -> bool uses alloc, io {
+    for i in 0usize..cert_text::entries(&l) {
+        let id = cert_text::entry(&l, i);
+        if covers(&modules, &id) { continue; }
+        say(b"{}: {} is in no module of the baseline", &label, &id, b"");
+        return false;
+    }
+    true
+}
+
+fn covers(modules: &List, id: &[u8]) -> bool uses alloc {
+    if cert_text::entries(&modules) == 0 { return true; }
+    let module = before(&id, b"::");
+    trial_export::holds(&modules, &module)
+}
+
+/// The digest of the identities and classes in the order of the report
+fn ordered(r: &Report, modules: &List) -> Vec<u8> uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    for i in 0usize..trial_export::count(&r) {
+        let id = trial_export::id(&r, i);
+        if !covers(&modules, &id) { continue; }
+        let class = trial_export::class(&r, i);
+        cert_text::put(&mut words, &id);
+        cert_text::byte(&mut words, 9);
+        cert_text::put(&mut words, &class);
+        cert_text::byte(&mut words, 10);
+    }
+    let mut out: Vec<u8> = vec_new();
+    let hex = std::sha256::hex(&words);
+    cert_text::put(&mut out, &hex);
+    out
+}
+
+// A line with a missing specification rule of a function that may miss it
+fn is_allowed(fields: &List, unpaired: &List) -> bool uses alloc {
+    if cert_text::entries(&fields) != 3 || cert_text::compare_entry(&fields, 1, b"missing") != 0 { return false; }
+    if cert_text::compare_entry(&fields, 0, b"O0913") != 0 && cert_text::compare_entry(&fields, 0, b"O0914") != 0 { return false; }
+    let name = cert_text::entry(&fields, 2);
+    trial_export::holds(&unpaired, &name)
+}
+
+fn is_line(fields: &List, name: &[u8]) -> bool { cert_text::compare_entry(&fields, 0, &name) == 0 }
+
+/// Require the goals of the baseline. A goal that is proved since then is
+/// accepted, a new gap is not. open and unpaired are the allowed exceptions.
+fn matches(r: &Report, lines: &List, b: &Baseline, open: &List, unpaired: &List, linked: bool, label: &[u8]) -> bool uses alloc, io {
+    let digest = ordered(&r, &b.modules);
+    if !is(&digest, &b.digest) {
+        say(b"{}: Review the trial obligation IDs and classes", &label, b"", b"");
+        return false;
+    }
+    let mut good = true;
+    for k in 0usize..r.order.len() {
+        let i = r.order[k];
+        if !trial_export::is_open(&r, i) { continue; }
+        let id = trial_export::id(&r, i);
+        if !covers(&b.modules, &id) || trial_export::holds(&open, &id) { continue; }
+        say(b"{}: New open trial goal {}", &label, &id, b"");
+        good = false;
+    }
+    if !good { return false; }
+    let scoped = cert_text::entries(&b.modules) > 0;
+    let mut cases = cert_text::list();
+    for i in 1usize..cert_text::entries(&lines) {
+        let line = cert_text::entry(&lines, i);
+        let name = last_field(&line);
+        if scoped && !covers(&b.modules, &name) { continue; }
+        let fields = split(&line, 9);
+        if is_line(&fields, b"all cases") {
+            if cert_text::entries(&fields) < 3 { cert_text::push(&mut cases, b""); continue; }
+            let tests = cert_text::entry(&fields, 1);
+            let examples = cert_text::entry(&fields, 2);
+            let both = cert_text::fill(b"{}\t{}", &tests, &examples, b"");
+            cert_text::push(&mut cases, &both);
+        } else if !is_line(&fields, b"open items") && !is_allowed(&fields, &unpaired) {
+            say(b"{}: New trial specification gap: {}", &label, &line, b"");
+            return false;
+        }
+    }
+    if scoped { return true; }
+    let head = cert_text::entry(&lines, 0);
+    let functions = last_field(&head);
+    if b.functions.len() == 0 || !is(&functions, &b.functions) {
+        say(b"{}: Review the linked public function count", &label, b"", b"");
+        return false;
+    }
+    if linked { return true; }
+    if b.cases.len() == 0 || cert_text::entries(&cases) != 1 || cert_text::compare_entry(&cases, 0, &b.cases) != 0 {
+        say(b"{}: Review configuration case counts", &label, b"", b"");
+        return false;
+    }
+    true
+}
+
+fn add_all(from: &List, to: &mut List) uses alloc {
+    for i in 0usize..cert_text::entries(&from) {
+        let words = cert_text::entry(&from, i);
+        cert_text::push(&mut to, &words);
+    }
+}
+
+// The baseline of the whole program names no goal or function of a module that
+// has a baseline of its own.
+fn has_scoped(l: &List, modules: &List, label: &[u8]) -> bool uses alloc, io {
+    for i in 0usize..cert_text::entries(&l) {
+        let id = cert_text::entry(&l, i);
+        let module = before(&id, b"::");
+        if !trial_export::holds(&modules, &module) { continue; }
+        say(b"{}: Use the module baseline for {}", &label, &id, b"");
+        return true;
+    }
+    false
+}
+
+/// The baselines that cover the trial, all or the one with this name
+fn baseline_files(name: &[u8], wanted: &[u8]) -> Option<List> uses alloc, io {
+    let mut names = cert_text::list();
+    let mut files = cert_text::list();
+    if is(&name, b"iroha_config") {
+        cert_text::push(&mut names, b"configuration");
+        cert_text::push(&mut files, b"configuration.json");
+    } else if is(&name, b"iroha") || is(&name, b"iroha_p2p") {
+        cert_text::push(&mut names, b"records");
+        cert_text::push(&mut files, b"records.json");
+        cert_text::push(&mut names, b"consensus");
+        cert_text::push(&mut files, b"consensus.json");
+        let scopes = split(b"shared streams boundaries interfaces", 32);
+        for i in 0usize..cert_text::entries(&scopes) {
+            let scope = cert_text::entry(&scopes, i);
+            let file = cert_text::fill(b"{}-{}.json", &scope, &name, b"");
+            cert_text::push(&mut names, &scope);
+            cert_text::push(&mut files, &file);
+        }
+    } else { say(b"Unknown trial {}", &name, b"", b""); return None; }
+    if is(&wanted, b"all") { return Some(files); }
+    let mut one = cert_text::list();
+    for i in 0usize..cert_text::entries(&names) {
+        if cert_text::compare_entry(&names, i, &wanted) != 0 { continue; }
+        let file = cert_text::entry(&files, i);
+        cert_text::push(&mut one, &file);
+        return Some(one);
+    }
+    say(b"The {} baseline does not cover {}", &wanted, &name, b"");
+    None
+}
+
+/// The exceptions of all scopes of a program
+struct Scopes { modules: List, open: List, unpaired: List }
+
+fn no_scopes() -> Scopes uses alloc {
+    Scopes { modules: cert_text::list(), open: cert_text::list(), unpaired: cert_text::list() }
+}
+
+fn add_scope(b: &Baseline, all: &mut Scopes) uses alloc {
+    add_all(&b.modules, &mut all.modules);
+    add_all(&b.open, &mut all.open);
+    add_all(&b.unpaired, &mut all.unpaired);
+}
+
+// The rest of a linked program. It names no goal of a scope.
+fn read_rest(folder: &[u8], name: &[u8], modules: &List) -> Option<Baseline> uses alloc, fs, io {
+    let file = cert_text::fill(b"linked-{}.json", &name, b"", b"");
+    let b = match read_baseline(&folder, &file) { Some(b) => b, None => { return None; } };
+    if b.scoped {
+        say(b"{}: The linked inventory must cover every module", &file, b"", b"");
+        return None;
+    }
+    let scoped = cert_text::sorted(&modules);
+    if has_scoped(&b.open, &scoped, &file) || has_scoped(&b.unpaired, &scoped, &file) { return None; }
+    Some(b)
+}
+
+fn check_scopes(t: &Trial, lines: &List, folder: &[u8], wanted: &[u8]) -> bool uses alloc, fs, io {
+    let files = match baseline_files(&t.sources.name, &wanted) { Some(files) => files, None => { return false; } };
+    let mut all = no_scopes();
+    for i in 0usize..cert_text::entries(&files) {
+        let file = cert_text::entry(&files, i);
+        let label = cert_text::fill(b"{} {}", &t.sources.name, &file, b"");
+        let b = match read_baseline(&folder, &file) { Some(b) => b, None => { return false; } };
+        if !matches(&t.report, &lines, &b, &b.open, &b.unpaired, false, &label) { return false; }
+        add_scope(&b, &mut all);
+    }
+    if !is(&wanted, b"all") || is(&t.sources.name, b"iroha_config") { return true; }
+    // The whole program, with the exceptions of the scopes
+    let b = match read_rest(&folder, &t.sources.name, &all.modules) { Some(b) => b, None => { return false; } };
+    add_scope(&b, &mut all);
+    let open = cert_text::sorted(&all.open);
+    let unpaired = cert_text::sorted(&all.unpaired);
+    let label = cert_text::fill(b"{} linked-{}.json", &t.sources.name, &t.sources.name, b"");
+    matches(&t.report, &lines, &b, &open, &unpaired, true, &label)
+}
+
+fn is_hex(words: &[u8]) -> bool {
+    for i in 0usize..words.len() {
+        if !cert_text::is_digit(words[i]) && (words[i] < 97 || words[i] > 102) { return false; }
+    }
+    words.len() == 64
+}
+
+// The number of public functions is positive, and a program with tests of its
+// own counts them.
+fn has_counts(b: &Baseline, file: &[u8], cases: bool) -> bool uses io, alloc {
+    if b.functions.len() > 0 && b.functions[0] >= 49 && b.functions[0] <= 57 && (!cases || b.cases.len() > 0) { return true; }
+    say(b"{}: Expected the counts of the program", &file, b"", b"");
+    false
+}
+
+fn check_files(folder: &[u8], name: &[u8]) -> bool uses alloc, fs, io {
+    let files = match baseline_files(&name, b"all") { Some(files) => files, None => { return false; } };
+    let whole = is(&name, b"iroha_config");
+    let mut all = no_scopes();
+    for i in 0usize..cert_text::entries(&files) {
+        let file = cert_text::entry(&files, i);
+        let b = match read_baseline(&folder, &file) { Some(b) => b, None => { return false; } };
+        if !is_hex(&b.digest) || (!whole && cert_text::entries(&b.modules) == 0) || !proof_rows::distinct(&b.modules) {
+            say(b"{}: Expected a digest and distinct modules", &file, b"", b"");
+            return false;
+        }
+        if !inside(&b.open, &b.modules, &file) || !inside(&b.unpaired, &b.modules, &file) { return false; }
+        if whole && !has_counts(&b, &file, true) { return false; }
+        add_scope(&b, &mut all);
+    }
+    if !whole {
+        let file = cert_text::fill(b"linked-{}.json", &name, b"", b"");
+        let b = match read_rest(&folder, &name, &all.modules) { Some(b) => b, None => { return false; } };
+        if !is_hex(&b.digest) { say(b"{}: Expected a digest", &file, b"", b""); return false; }
+        if !has_counts(&b, &file, false) { return false; }
+        if !proof_rows::distinct(&b.open) { say(b"{}: Repeated goals", &file, b"", b""); return false; }
+        add_scope(&b, &mut all);
+    }
+    // No public function may go without a pair of examples.
+    if cert_text::entries(&all.unpaired) == 0 { return true; }
+    let first = cert_text::entry(&all.unpaired, 0);
+    say(b"{}: {} has no pair of examples", &name, &first, b"");
+    false
+}
+
+/// Whether the baselines of all trials belong together. No report is read.
+pub fn baselines(folder: &[u8]) -> bool uses alloc, fs, io {
+    check_files(&folder, b"iroha_config") && check_files(&folder, b"iroha") && check_files(&folder, b"iroha_p2p")
+}
+
+// The baseline of strengthened sources replaces all others: its program has no
+// open goal.
+fn check_contract(t: &Trial, lines: &List, b: &Baseline) -> bool uses alloc, io {
+    let mut own: Vec<u8> = vec_new();
+    trial_report::count(&mut own, b"", trial_export::count(&t.report));
+    cert_text::put(&mut own, b" goals");
+    if !is(&own, &b.total) {
+        say(b"Changed obligation count for {}", &t.sources.name, b"", b"");
+        return false;
+    }
+    let linked = !is(&t.sources.name, b"iroha_config");
+    matches(&t.report, &lines, &b, &b.open, &b.unpaired, linked, &t.sources.name)
+}
+
+fn check_baselines(t: &Trial, lines: &List, folder: &[u8], q: &Diagnosis) -> bool uses alloc, fs, io {
+    let path = cert_files::join(&folder, b"contracts/inventory.json");
+    let mut d = cert_value::new();
+    let root = proof_rows::read_json(&path, &mut d);
+    if root == NONE || cert_value::kind(&d, root) != cert_value::TABLE {
+        say(b"Expected the contracts of each trial in {}", &path, b"", b"");
+        return false;
+    }
+    let own = cert_value::find(&d, root, &t.sources.name);
+    if own != NONE && cert_value::kind(&d, own) != cert_value::TABLE {
+        say(b"Expected the contracts of {} in {}", &t.sources.name, &path, b"");
+        return false;
+    }
+    if !q.closed && own != NONE && proof_rows::names_text(&d, own, b"strengthened", &t.sources.tree) {
+        let b = match baseline(&d, own, &path) { Some(b) => b, None => { return false; } };
+        return check_contract(&t, &lines, &b);
+    }
+    if is(&q.baseline, b"contracts") {
+        say(b"Expected the strengthened /4 sources for {}", &t.sources.name, b"", b"");
+        return false;
+    }
+    check_scopes(&t, &lines, &folder, &q.baseline)
+}
+
+// ---- The diagnosis ----------------------------------------------------------
+
+/// Append a TSV row for each open goal with the kind and place that its line
+/// gives. The lines must name the open goals in the order of the report.
+fn put_open(out: &mut Vec<u8>, t: &Trial, places: &List) -> bool uses alloc {
+    let mut n = 0usize;
+    for i in 0usize..trial_export::count(&t.report) {
+        if !trial_export::is_open(&t.report, i) { continue; }
+        if n == cert_text::entries(&places) { return false; }
+        let line = cert_text::entry(&places, n);
+        n += 1;
+        let fields = split(&line, 9);
+        let id = trial_export::id(&t.report, i);
+        if cert_text::entries(&fields) != 4 || cert_text::compare_entry(&fields, 1, &id) != 0 { return false; }
+        field(&mut out, &t.sources.name, false);
+        if trial_report::in_root(&t, &id) { field(&mut out, b"root", false); } else { field(&mut out, b"dependency", false); }
+        for k in 2usize..4 { let words = cert_text::entry(&fields, k); field(&mut out, &words, false); }
+        let class = trial_export::class(&t.report, i);
+        let digest = trial_export::digest(&t.report, i);
+        let reason = trial_export::member(&t.report, i, b"open_reason");
+        field(&mut out, &class, false);
+        field(&mut out, &id, false);
+        field(&mut out, &digest, false);
+        field(&mut out, &reason, true);
+    }
+    n == cert_text::entries(&places)
+}
+
+/// How many functions miss each specification rule. The result is empty when
+/// none does.
+fn gaps(lines: &List, name: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let mut kinds = cert_text::list();
+    for i in 1usize..cert_text::entries(&lines) {
+        let line = cert_text::entry(&lines, i);
+        let fields = split(&line, 9);
+        if cert_text::entries(&fields) < 2 { say(b"Unknown diagnosis of {}: {}", &name, &line, b""); return None; }
+        if is_line(&fields, b"open items") || is_line(&fields, b"all cases") { continue; }
+        let code = cert_text::entry(&fields, 0);
+        let category = cert_text::entry(&fields, 1);
+        let kind = cert_text::fill(b"{} {}", &code, &category, b"");
+        cert_text::push(&mut kinds, &kind);
+    }
+    let sorted = cert_text::sorted(&kinds);
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < cert_text::entries(&sorted) {
+        let kind = cert_text::entry(&sorted, i);
+        let mut j = i + 1;
+        while j < cert_text::entries(&sorted) && cert_text::compare_entry(&sorted, j, &kind) == 0 { j += 1; }
+        let words = cert_text::fill(b"{} {} for ", &name, &kind, b"");
+        trial_report::count(&mut out, &words, j - i);
+        cert_text::put(&mut out, b" functions\n");
+        i = j;
+    }
+    Some(out)
+}
+
+/// What the command asks for. baseline is `none`, `all`, `contracts` or the
+/// name of one scope. places is empty without --open-goals.
+pub struct Diagnosis {
+    pub export: Vec<u8>, pub closed: bool, pub baseline: Vec<u8>, pub lines: Vec<u8>, pub gaps: Vec<u8>, pub places: Vec<u8>,
+}
+
+pub const REFUSED: usize = 0;
+pub const COMPLETE: usize = 1;
+pub const INCOMPLETE: usize = 2;
+
+/// Print the diagnosis and compare it with the baselines. The numbers of
+/// missing rules and the rows of the open goals go to new files.
+pub fn check(folder: &[u8], q: &Diagnosis) -> usize uses alloc, fs, io {
+    let list = cert_files::join(&folder, b"sources.toml");
+    let profile = trial_export::profile_name(q.closed);
+    let t = match trial_export::trial(&list, &q.export, &profile) { Some(t) => t, None => { return REFUSED; } };
+    let text = match proof_rows::read_file(&q.lines) { Some(text) => text, None => { return REFUSED; } };
+    let mut head = cert_text::copy(&t.sources.name);
+    trial_report::count(&mut head, b"\t", trial_export::count(&t.report));
+    cert_text::put(&mut head, b" goals\t");
+    if !proof_rows::begins(&text, 0, &head) || !is_table(&text) {
+        say(b"Wrong diagnostic inventory for {}", &t.sources.name, b"", b"");
+        return REFUSED;
+    }
+    let all = lines_of(&text);
+    let linked = is(&t.sources.name, b"iroha") || is(&t.sources.name, b"iroha_p2p");
+    let mut end = cert_text::entries(&all);
+    if linked {
+        end -= 1;
+        let summary = cert_text::entry(&all, end);
+        if !proof_rows::begins(&summary, 0, b"all outcomes\t") {
+            say(b"The examples of {} did not run", &t.sources.name, b"", b"");
+            return REFUSED;
+        }
+    }
+    let mut lines = cert_text::list();
+    let mut places = cert_text::list();
+    for i in 0usize..end {
+        let line = cert_text::entry(&all, i);
+        if q.places.len() > 0 && proof_rows::begins(&line, 0, b"open goal\t") { cert_text::push(&mut places, &line); }
+        else { cert_text::push(&mut lines, &line); }
+    }
+    if q.places.len() > 0 {
+        let mut rows: Vec<u8> = vec_new();
+        if !put_open(&mut rows, &t, &places) {
+            say(b"Wrong open goal inventory for {}", &t.sources.name, b"", b"");
+            return REFUSED;
+        }
+        if !trial_export::save(&q.places, &rows) { return REFUSED; }
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&lines) {
+        let line = cert_text::entry(&lines, i);
+        cert_text::put(&mut out, &line);
+        cert_text::byte(&mut out, 10);
+    }
+    if linked {
+        let summary = cert_text::entry(&all, end);
+        cert_text::put(&mut out, &summary);
+        cert_text::byte(&mut out, 10);
+    }
+    let words = cert_text::fill(b"{} proof profile {}\n", &t.sources.name, &profile, b"");
+    cert_text::put(&mut out, &words);
+    print_bytes(&out);
+    if !is(&q.baseline, b"none") && !check_baselines(&t, &lines, &folder, &q) { return REFUSED; }
+    let missing = match gaps(&lines, &t.sources.name) { Some(missing) => missing, None => { return REFUSED; } };
+    if !trial_export::save(&q.gaps, &missing) { return REFUSED; }
+    if missing.len() > 0 || trial_export::open_count(&t.report) > 0 { return INCOMPLETE; }
+    COMPLETE
+}

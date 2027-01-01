@@ -1,0 +1,161 @@
+use cmd_form::Words;
+use cmd_rows_emit::Rows;
+use learn_failure::Failure;
+use learn_sequence_decoder::{Decoder, Head};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Code that generates the rows of a sequence. Each row follows from the previous one, from the
+// position and from the context, which are the bytes of an encoder.
+
+/// Append a loop over the rows and the result. `count` is an expression for the number of rows.
+/// When it is empty, the first head of the decoder gives that number as a byte. The names of `w`
+/// have to include those of `name_rows`. With `optimize` the code depends on the form of the
+/// decoder. A decoder has at least one head for the first row.
+pub fn emit(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    decoder: &Decoder,
+    count: &[u8],
+    optimize: bool,
+) -> Result<(), Failure>
+    uses alloc
+    ensures decoder.initial.len() == 0 ==> is_err(result);
+
+example emit(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    Words { keys: [], values: [], full: false },
+    Rows { width: 1, array: false, fallible: false },
+    [],
+    Decoder {
+        length: Head { weights: [], bias: 0 },
+        initial: [Head { weights: [], bias: 0 }],
+        transition: [],
+    },
+    "n",
+    true,
+) admits Ok(());
+example emit(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    Words { keys: [], values: [], full: false },
+    Rows { width: 1, array: false, fallible: false },
+    [],
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    "n",
+    true,
+) forbids Ok(());
+
+/// Append the step from the row in the variables `current` to the next one. The position is the
+/// variable `{p}index`. With `wide` it can be greater than a byte.
+pub fn advance(
+    code: &mut Buffer,
+    w: &Words,
+    context: &[Vec<u8>],
+    decoder: &Decoder,
+    current: &[Vec<u8>],
+    wide: bool,
+) -> Result<(), Failure>
+    uses alloc
+    ensures current.len() == 0 ==> is_err(result);
+
+example advance(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    Words { keys: [], values: [], full: false },
+    [],
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [[97]],
+    true,
+) admits Ok(());
+example advance(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    Words { keys: [], values: [], full: false },
+    [],
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    true,
+) forbids Ok(());
+
+/// The values of these heads for the context. New names begin with `name` and end with the number
+/// of the head.
+pub fn values(code: &mut Buffer, name: &[u8], heads: &[Head], context: &[Vec<u8>]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+    ensures heads.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => false,
+        };
+
+example values(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    "x",
+    [],
+    [],
+) admits Ok([]);
+example values(
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+    "x",
+    [],
+    [],
+) forbids Err(Failure { kind: Error::Shape, text: [] });
+
+/// Whether the head adds a constant to its input `slot`. Repeating such a step and clipping each
+/// time is the same as clipping once.
+pub fn translation(h: &Head, slot: usize) -> bool
+    ensures h.weights.len() == 0 ==> result;
+
+example translation(Head { weights: [], bias: 1 }, 0) admits true;
+example translation(Head { weights: [], bias: 1 }, 0) forbids false;
+
+/// Whether the rows depend on the position alone. The first row has to agree with the step at
+/// position 0.
+pub fn position_only(d: &Decoder) -> bool
+    ensures d.initial.len() == 0 ==> result;
+
+example position_only(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) admits true;
+example position_only(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) forbids false;
+
+/// The second row, if the rows repeat with period two for every context. The first row is put into
+/// the step, and the result once more. No value on the way may need clipping.
+pub fn period_two(d: &Decoder) -> Result<Option<Vec<Head>>, Failure>
+    uses alloc
+    ensures d.initial.len() == 0
+        ==> match result {
+            Ok(v) => match v {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+example period_two(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) admits Ok(None);
+example period_two(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) forbids Ok(Some([]));
+
+/// Whether the step exchanges channels in pairs and adds the position to one of them. Then the
+/// first row and the parity of the position give every row.
+pub fn exchanges(d: &Decoder) -> Result<bool, Failure>
+    uses alloc
+    ensures d.initial.len() == 0
+        ==> match result {
+            Ok(x) => !x,
+            Err(_) => true,
+        };
+
+example exchanges(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) admits Ok(false);
+example exchanges(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) forbids Ok(true);

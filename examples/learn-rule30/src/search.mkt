@@ -1,0 +1,129 @@
+const WIDTH: usize = 4;
+
+pub struct Outcome {
+    pub rule: usize,
+    pub cost: usize,
+}
+
+pub fn shuffle(ids: &mut [usize], rng: &mut [u64]) {
+    let mut n = ids.len();
+    while n > 1 {
+        let i = (history::word(&mut rng)%(n as u64)) as usize;
+        n -= 1;
+        let temp = ids[i];
+        ids[i] = ids[n];
+        ids[n] = temp;
+    }
+}
+
+// Measure budget rules from ids. Learn sees stride, place, lag, lag mod
+// stride and the training costs it has paid for, never a held-out cell.
+// Without adaptive the order of ids is used. trace receives the rows.
+pub fn measured(x: &[u8], rules: &[usize], ids: &[usize], budget: usize, adaptive: bool,
+                trace: &mut Vec<usize>) -> Outcome uses alloc {
+    assert budget > 0 && budget <= ids.len();
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows, WIDTH*ids.len());
+    assert vec_try_reserve(&mut costs, budget);
+    assert vec_try_reserve(&mut trace, budget);
+    for i in 0usize..ids.len() {
+        let at = 3*ids[i];
+        vec_push(&mut rows, rules[at] as u128);
+        vec_push(&mut rows, rules[at+1] as u128);
+        vec_push(&mut rows, rules[at+2] as u128);
+        vec_push(&mut rows, (rules[at+2]%rules[at]) as u128);
+    }
+    let mut p = pool::new(&rows, WIDTH);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut winner = 0usize;
+    for i in 0usize..budget {
+        let mut row = i;
+        if adaptive {
+            match pool::next(&mut p, &rows, &costs, best, high) {
+                Some(id) => { row = id; }
+                None => { assert false; }
+            }
+        }
+        let at = 3*ids[row];
+        let cost = family::better(family::training(&x, rules[at], rules[at+1], rules[at+2])) as u128;
+        vec_push(&mut trace, row);
+        vec_push(&mut costs, cost);
+        if cost < costs[best] { best = i; }
+        if i == best { winner = row; }
+        if cost > high { high = cost; }
+    }
+    Outcome { rule: ids[winner], cost: costs[best] as usize }
+}
+
+#[test]
+fn learn_measures_distinct_rows() uses alloc {
+    let x = evolve::column(family::TRAIN);
+    let rules = family::list();
+    let mut ids: Vec<usize> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut ids, 200);
+    assert vec_try_reserve(&mut seen, 200);
+    for i in 0usize..200 {
+        vec_push(&mut ids, 171*i);
+        vec_push(&mut seen, 0usize);
+    }
+    let mut trace: Vec<usize> = vec_new();
+    let found = measured(&x, &rules, &ids, 200, true, &mut trace);
+    assert trace.len() == 200 && trace[0] == 0;
+    let mut low = family::TERMS;
+    for i in 0usize..200 {
+        let row = trace[i];
+        assert seen[row] == 0;
+        seen[row] = 1;
+        let at = 3*ids[i];
+        let cost = family::better(family::training(&x, rules[at], rules[at+1], rules[at+2]));
+        if cost < low { low = cost; }
+    }
+    // A complete search must return the exhaustive optimum.
+    assert found.cost == low;
+}
+
+#[test]
+fn learn_finds_a_planted_biased_progression() uses alloc {
+    // Make cells 1 mod 4 alive in nine of ten blocks.
+    let plain = evolve::column(family::TRAIN);
+    let mut x = evolve::column(family::TRAIN);
+    for k in 0usize..family::TRAIN/4 {
+        x[4*k+1] = if (7*k)%10 == 3 { 0u8 } else { 1u8 };
+    }
+    let rules = family::list();
+    let mut ids: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut ids, 300);
+    for i in 0usize..family::size() {
+        if rules[3*i] <= 24 && rules[3*i+2] == 0 { vec_push(&mut ids, i); }
+    }
+    assert ids.len() == 300;
+    let mut trace: Vec<usize> = vec_new();
+    let found = measured(&x, &rules, &ids, 48, true, &mut trace);
+    assert rules[3*found.rule]%4 == 0 && rules[3*found.rule+1]%4 == 1;
+    assert found.cost <= 200;
+    // The unchanged column offers nothing comparable in the whole pool.
+    let mut again: Vec<usize> = vec_new();
+    let control = measured(&plain, &rules, &ids, 300, true, &mut again);
+    assert control.cost > 400;
+}
+
+#[test]
+fn shuffles_are_seeded_permutations() uses alloc {
+    let mut a = [0usize,1,2,3,4,5,6,7,8,9];
+    let mut b = [0usize,1,2,3,4,5,6,7,8,9];
+    let mut first = [42u64];
+    let mut second = [42u64];
+    shuffle(&mut a, &mut first);
+    shuffle(&mut b, &mut second);
+    let mut sum = 0usize;
+    let mut moved = false;
+    for i in 0usize..10 {
+        assert a[i] == b[i];
+        sum += 1usize << (a[i] as u32);
+        if a[i] != i { moved = true; }
+    }
+    assert sum == 1023 && moved;
+}

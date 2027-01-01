@@ -1,0 +1,73 @@
+// The passes over a loaded package that need no function body, in the order
+// of the front end. The bodies and the final assembly follow them.
+use diag::Diagnostics;
+use fr_state::Env;
+use fr_state::cell;
+
+// Collect every name, then what instances and dispatch look up.
+pub fn names(e: &mut Env) uses alloc {
+    fr_env::collect(&mut e);
+    fr_sema::collect_records(&mut e);
+    fr_sema::check_traits(&mut e);
+    let methods = fr_sema::collect_methods(&mut e, 0);
+    fr_sema::check_supertraits(&mut e);
+    fr_sema::collect_generics(&mut e);
+}
+
+// Resolve every type.
+pub fn types(e: &mut Env) uses alloc {
+    let mut i = 0usize;
+    while i < e.types.len() { let done = fr_sema::force_type(&mut e, i, diag::generated()); i += 1; }
+    fr_sema::check_struct_recursion(&mut e);
+    fr_sema::check_derive_copy(&mut e);
+}
+
+// Resolve every signature. The predicates of refinements and the constants
+// come first.
+pub fn signatures(e: &mut Env) uses alloc {
+    let mut i = 0usize;
+    while i < e.fns.len() { let sig = fr_sema::force_fn_sig(&mut e, i); i += 1; }
+    i = 0;
+    while i < e.specs.len() {
+        if !fr_state::spec_template(&e, i) { let sig = fr_sema::force_spec_sig(&mut e, i); }
+        i += 1;
+    }
+    i = 0;
+    while i < e.lemmas.len() {
+        if !fr_state::lemma_template(&e, i) { let sig = fr_sema::force_lemma_sig(&mut e, i); }
+        i += 1;
+    }
+}
+
+fn code_of(list: &Diagnostics, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    diag::put_code(&mut out, &list, i);
+    out
+}
+// Whether record a comes after record b, by file, first byte and code.
+fn after(list: &Diagnostics, a: usize, b: usize) -> bool uses alloc {
+    let x = diag::place(&list, a);
+    let y = diag::place(&list, b);
+    if x.file != y.file { return x.file > y.file; }
+    if x.lo != y.lo { return x.lo > y.lo; }
+    let one = code_of(&list, a);
+    let two = code_of(&list, b);
+    std::byte_index::compare(&one, &two) > 0
+}
+// The order in which a package reports its errors. Equal ones keep their
+// order, and unlike diag::sort none is dropped.
+pub fn sorted(list: &Diagnostics) -> Diagnostics uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < diag::count(&list) {
+        cell(&mut order, i);
+        let mut at = i;
+        while at > 0 && after(&list, order[at - 1], i) { order[at] = order[at - 1]; at -= 1; }
+        order[at] = i;
+        i += 1;
+    }
+    let mut out = diag::diagnostics();
+    i = 0;
+    while i < order.len() { diag::copy_record(&mut out, &list, order[i]); i += 1; }
+    out
+}

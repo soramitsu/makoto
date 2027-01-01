@@ -1,0 +1,112 @@
+use ml_error::Error;
+use ml_infer::{Kind, Options, Test};
+use ml_matrix::{Matrix, shaped};
+use ml_survival_sample::Sample;
+use ml_survival_tally::Tally;
+use ml_survival_weighting::Weighting;
+
+/// Tests of whether groups have the same hazard, that is the same chance of the event at every
+/// time for those who have not had it yet.
+///
+/// At each time with an event the events of a group are compared with the number expected if all
+/// at risk then were alike. With strata this is done within each stratum and added up, so that
+/// strata may differ from each other. The tests hold for many events. They say little when the
+/// hazards cross.
+///
+/// Weights are counts of equal observations and must be whole numbers.
+
+/// The result of a comparison. Every list has a number for each level.
+pub struct Comparison {
+    pub test: Test,
+    /// The number of observations.
+    pub sizes: Vec<f64>,
+    /// The number of events.
+    pub observed: Vec<f64>,
+    /// The number of events expected if the groups were alike, whatever the weighting.
+    pub expected: Vec<f64>,
+    /// The weighted sum of observed less expected events. For `Weighting::LogRank` it is
+    /// `observed - expected`.
+    pub score: Vec<f64>,
+    /// The covariance of the scores, given the numbers at risk.
+    pub covariance: Matrix,
+}
+
+pub spec fn compared(c: Comparison, levels: int) -> bool {
+    c.sizes.len() == levels
+        && c.observed.len() == levels
+        && c.expected.len() == levels
+        && c.score.len() == levels
+        && shaped(c.covariance, levels, levels)
+}
+
+/// The log-rank test and its weighted forms for the groups `codes`, each below `levels`.
+///
+/// The kind of the test is `LogRank` for that weighting and `WeightedLogRank` for the others. The
+/// statistic is `u' V^-1 u` for the scores `u` and their covariance `V`, compared with the
+/// chi-squared distribution. Its degrees of freedom are the number of levels less the number of
+/// parts into which they fall when only levels that were at risk together are linked. That is one
+/// less than the number of levels, unless a level has nobody at risk at any event or strata or
+/// late entry keep levels apart.
+///
+/// For `LogRank` and two levels with observations the effect is the hazard ratio, and `estimate`
+/// holds it too, with the interval from `low` to `high`. It is the one-step
+/// estimate `exp((o - e) / v)` of the hazard of the first of them over that of the second, with
+/// the score `o - e` and variance `v` of the first (Peto). It is close to that of a proportional
+/// hazards model near 1, and too close to 1 for a large effect. `level` is that of the interval.
+///
+/// `first` is the number of rows used and `groups` the number of levels with observations.
+/// `caution` is `SmallExpected` when an expected number of events of these levels is below 1, or
+/// more than a fifth of them are below 5.
+///
+/// `strata` has a number for each row, equal within a stratum, or is empty. `Error::Shape` when
+/// lengths differ. `Error::Domain` for a code beyond `levels`, for a weight that is not a whole
+/// number, for a level that is not between 0 and 1, and when no two levels were ever at risk
+/// together at an event that not all of them had. `Error::Limit` when the weights add up to 2^53.
+pub fn compare(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+    level: f64,
+) -> Result<Comparison, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => compared(c, levels as int),
+        Err(_) => true,
+    };
+
+/// The test and the lists for sums that were counted already: `u' V^-1 u` against the chi-squared
+/// distribution, without an effect. `s` gives the number of rows used, and of the options the
+/// level counts. `Error::Domain` when no two levels can be compared.
+pub fn reported(kind: Kind, t: &Tally, s: &Sample, o: Options) -> Result<Comparison, Error>
+    uses alloc;
+
+/// The test for a trend over ordered groups, where `scores[g]` is the place of level `g`, such as
+/// a dose.
+///
+/// The statistic is `z = sum x u / sqrt(x' V x)` for the scores `x` of the levels, compared with
+/// the normal distribution. It is positive when the hazard rises with `x`, and `Greater` is the
+/// alternative that it does. For two levels with the scores 1 and 0 its square is the statistic of
+/// `compare`, so this is also the one-sided comparison of two groups.
+///
+/// For `LogRank` the effect, which is also `estimate` with the interval from `low` to `high`, is the
+/// one-step estimate `exp(sum x u / x' V x)` of the ratio by which the hazard changes when `x` rises
+/// by 1.
+///
+/// Of the options `alternative` and `level` count. The errors are those of `compare`, and
+/// `Error::Domain` also for a score that is not finite and when all levels at risk together have
+/// the same score.
+pub fn trend(
+    s: &Sample,
+    codes: &[usize],
+    scores: &[f64],
+    strata: &[usize],
+    weighting: Weighting,
+    o: Options,
+) -> Result<Comparison, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => compared(c, scores.len()),
+        Err(_) => true,
+    };

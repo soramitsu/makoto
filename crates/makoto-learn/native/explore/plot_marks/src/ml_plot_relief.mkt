@@ -1,0 +1,153 @@
+use ml_clip::clip_line;
+use ml_geometry::{Point, unmoved};
+use ml_paint::{Rule, fill, line};
+use ml_path::Path;
+use ml_plot_contour::{Lines, level_lines, level_regions};
+use ml_plot_maps::{Ramp, ramp, shade};
+use ml_plot_stage::{color_of, laid, pattern_of, width_of, x_at, y_at};
+use ml_plot_theme::ruled;
+use ml_real::{INFINITY, is_finite};
+use ml_vec::push;
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The page coordinates of the columns or rows of a grid.
+struct Nodes {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+fn nodes(m: &Mark, on: &Stage) -> Result<Nodes, Error>
+    uses alloc
+{
+    let mut out = Nodes { x: vec_new(), y: vec_new() };
+    if m.cols != m.x.len() || ml_vec::product(m.y.len(), m.x.len()) != Some(m.z.len()) {
+        return Err(Error::Shape);
+    }
+    for i in 0..m.x.len() {
+        push(&mut out.x, x_at(&on, m.x[i]))?;
+    }
+    for i in 0..m.y.len() {
+        push(&mut out.y, y_at(&on, m.y[i]))?;
+    }
+    Ok(out)
+}
+
+/// The values of a grid without those of nodes that have no place on the page, as on a logarithmic
+/// axis one at 0 has none. The cells around such a node are left out like those around a missing value.
+fn held(m: &Mark, n: &Nodes) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut k: usize = 0;
+    for i in 0..n.y.len() {
+        for j in 0..n.x.len() {
+            let there = is_finite(value_at(&n.x, j)) && is_finite(value_at(&n.y, i));
+            push(&mut out, if there { value_at(&m.z, k) } else { 0.0 / 0.0 })?;
+            k = k +% 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The value between the elements of `at` at a position with a fraction.
+fn between(at: &[f64], x: f64) -> f64 {
+    let i: usize = x as% usize;
+    let part = x - f64_floor(x);
+    let a = value_at(&at, i);
+    if part == 0.0 { a } else { a + part * (value_at(&at, i +% 1) - a) }
+}
+
+/// Line `i` of a set on the page.
+fn traced(lines: &Lines, i: usize, n: &Nodes, on: &Stage) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    if i >= lines.ends.len() {
+        return Ok(out);
+    }
+    let from: usize = if i == 0 { 0 } else { lines.ends[i - 1] };
+    let to: usize = lines.ends[i];
+    if from > to || to > lines.points.len() {
+        return Ok(out);
+    }
+    for k in from..to {
+        let p = point_of(&lines.points, k);
+        push(&mut out, laid(&on, between(&n.x, p.x), between(&n.y, p.y)))?;
+    }
+    Ok(out)
+}
+
+fn point_of(points: &[Point], i: usize) -> Point {
+    if i < points.len() { points[i] } else { Point { x: 0.0, y: 0.0 } }
+}
+
+pub fn draw_contours(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let n = nodes(&m, &on)?;
+    let r = ramp(&m, &on)?;
+    let plain = color_of(&m, &on, &t, 1.0);
+    let width = width_of(&m, 0.75 * t.line);
+    for i in 0..m.u.len() {
+        let lines = level_lines(&m.z, m.y.len(), m.x.len(), m.u[i])?;
+        let mut path = Path::new();
+        for k in 0..lines.ends.len() {
+            let mut at = traced(&lines, k, &n, &on)?;
+            if k < lines.closed.len() && lines.closed[k] && at.len() > 0 {
+                let first = point_of(&at, 0);
+                push(&mut at, first)?;
+            }
+            clip_line(&mut path, &at, on.plot);
+        }
+        let mut c = plain;
+        if m.look.mapped {
+            let own = shade(&r, m.u[i]);
+            if let Some(x) = own {
+                c = x;
+            }
+        }
+        s.draw(&path, line(ruled(c, width, pattern_of(&m, &on))));
+    }
+    Ok(())
+}
+
+pub fn draw_regions(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let n = nodes(&m, &on)?;
+    let r = ramp(&m, &on)?;
+    let mut frame = Path::new();
+    frame.rect(on.plot);
+    s.begin_clip(unmoved(), 1.0, &frame, Rule::NonZero);
+    let z = held(&m, &n)?;
+    // The whole grid has the first colour, and each level paints over the one below.
+    region(&mut s, &z, &on, &n, &r, 0, -INFINITY)?;
+    for i in 0..m.u.len() {
+        region(&mut s, &z, &on, &n, &r, i +% 1, m.u[i])?;
+    }
+    s.end();
+    Ok(())
+}
+
+/// Paint the region where the values are at least `level` in colour `k`.
+fn region(
+    s: &mut Scene,
+    z: &[f64],
+    on: &Stage,
+    n: &Nodes,
+    r: &Ramp,
+    k: usize,
+    level: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let lines = level_regions(&z, n.y.len(), n.x.len(), level)?;
+    let mut path = Path::new();
+    for i in 0..lines.ends.len() {
+        let at = traced(&lines, i, &n, &on)?;
+        path.polygon(&at);
+    }
+    if k < r.table.len() {
+        s.draw(&path, fill(r.table[k]));
+    }
+    Ok(())
+}

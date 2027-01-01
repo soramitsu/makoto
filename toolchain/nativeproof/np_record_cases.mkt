@@ -1,0 +1,553 @@
+// Goals about records and lists by cases, for the evidence of
+// makoto-linear/4-record-cases/1. The premises and the negated conclusion
+// stand together, and every case of them has to end in a contradiction. A
+// replacement comes from an equation among them, and the condition of a case
+// is a fact in that case only. A limit or an open case leaves the goal open.
+use np_constructor::is_declared;
+use np_constructor::literal_field;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::covered;
+use np_goal::fail;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::set;
+use np_term::F_CONCAT;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_PUSH;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::constant;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_big::arithmetic;
+use ob_big::compare;
+use ob_datatypes::Datatypes;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CONST;
+use ob_term::DITE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_unfold::Definitions;
+
+const MAX_NODES: usize = 256;
+const MAX_CASES: usize = 16;
+const MAX_STEPS: usize = 96;
+const MAX_FACTS: usize = 96;
+const MAX_FRESH: usize = 48;
+const MAX_VISITS: usize = 262144;
+
+struct Cases {
+    // The carriers of the goal variables and the chosen indices.
+    vars: Table,
+    fresh: usize,
+    visits: usize,
+    // The reason of a refusal, or 0 at a limit.
+    why: u64,
+}
+
+fn refuse(c: &mut Cases, text: &[u8], t: &mut Terms) -> bool uses alloc {
+    c.why = ob_term::name(&text,&mut t);
+    false
+}
+
+fn counted(a: u64, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == FORALL || k == EXISTS || k == LET || k == MATCH || k == DITE || k == CDITE || k == HOLE { return false; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if !counted(arg(&t,a,at),&mut room,&t) { return false; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    true
+}
+// At most MAX_NODES subterms and none that binds a variable.
+fn simple(a: u64, t: &Terms) -> bool {
+    let mut room = MAX_NODES;
+    counted(a,&mut room,&t)
+}
+
+fn occurs(a: u64, x: u64, t: &Terms) -> bool {
+    if a == x { return true; }
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if occurs(arg(&t,a,at),x,&t) { return true; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+// Add the parts of a fact, each once. False at a limit.
+fn flatten(a: u64, facts: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    if is_op(&t,a,AND) {
+        if !flatten(left(&t,a),&mut facts,&t) { return false; }
+        return flatten(right(&t,a),&mut facts,&t);
+    }
+    if kind(&t,a) == TRUE || contains(&facts,a) { return true; }
+    if facts.len() >= MAX_FACTS || !simple(a,&t) { return false; }
+    push(&mut facts,a);
+    true
+}
+
+fn holds(facts: &[u64], a: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) == TRUE { return true; }
+    if is_op(&t,a,AND) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if !holds(&facts,x,&mut t) { return false; }
+        return holds(&facts,y,&mut t);
+    }
+    if contains(&facts,a) { return true; }
+    if !is_op(&t,a,EQ) { return false; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    let turned = eq(y,x,&mut t);
+    contains(&facts,turned)
+}
+
+// ---- One step of simplification. 0 when no rule applies. ---------------------------
+
+fn truth(b: bool, t: &mut Terms) -> u64 uses alloc { if b { leaf(TRUE,&mut t) } else { leaf(FALSE,&mut t) } }
+
+fn equation(x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,x);
+    let m = kind(&t,y);
+    if k == INT && m == INT { return truth(false,&mut t); }
+    if (k == BTRUE && m == BFALSE) || (k == BFALSE && m == BTRUE) { return truth(false,&mut t); }
+    if k == LIST && m == LIST { return if count(&t,x) != count(&t,y) { truth(false,&mut t) } else { 0 }; }
+    if (k == BTRUE || k == BFALSE) && (m == VAR || m == APP) { return eq(y,x,&mut t); }
+    if (m == BTRUE || m == BFALSE) && applies(&t,x,1) == F_DECIDE {
+        let p = arg(&t,x,1);
+        return if m == BTRUE { p } else { ob_term::not(p,&mut t) };
+    }
+    0
+}
+
+fn connective(facts: &[u64], op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,x);
+    let m = kind(&t,y);
+    if op == IMP {
+        if k == FALSE || m == TRUE { return truth(true,&mut t); }
+        if holds(&facts,x,&mut t) { return y; }
+        let refuted = ob_term::not(y,&mut t);
+        return if contains(&facts,refuted) { ob_term::not(x,&mut t) } else { 0 };
+    }
+    if op == AND {
+        if k == FALSE || m == FALSE { return truth(false,&mut t); }
+        if holds(&facts,x,&mut t) { return y; }
+        return if holds(&facts,y,&mut t) { x } else { 0 };
+    }
+    if op == OR {
+        if k == FALSE { return y; }
+        if m == FALSE { return x; }
+        if holds(&facts,x,&mut t) { return truth(true,&mut t); }
+        return if holds(&facts,y,&mut t) { truth(true,&mut t) } else { 0 };
+    }
+    if op == IFF {
+        if k == TRUE { return y; }
+        return if k == FALSE { ob_term::not(y,&mut t) } else { 0 };
+    }
+    if k != INT || m != INT { return 0; }
+    if op == ADD { return arithmetic(ADD,x,y,&mut t); }
+    if op == LE || op == LT { let less = compare(x,y,&t) == 0; return truth(less,&mut t); }
+    0
+}
+
+fn negation(facts: &[u64], x: u64, t: &mut Terms) -> u64 uses alloc {
+    if holds(&facts,x,&mut t) { return truth(false,&mut t); }
+    if kind(&t,x) == FALSE { return truth(true,&mut t); }
+    if kind(&t,x) == NOT { return arg(&t,x,0); }
+    if !is_op(&t,x,IMP) { return 0; }
+    let p = left(&t,x);
+    let q = right(&t,x);
+    let other = ob_term::not(q,&mut t);
+    ob_term::and(p,other,&mut t)
+}
+
+fn projection(d: &Datatypes, base: u64, name: u64, t: &Terms) -> u64 {
+    let k = kind(&t,base);
+    if k == UPDATE { return if arg(&t,base,1) == name { arg(&t,base,2) } else { 0 }; }
+    if k != STRUCT { return 0; }
+    if is_declared(&d,base,&t) { literal_field(base,name,&t) } else { 0 }
+}
+
+fn application(facts: &[u64], d: &Datatypes, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let f = arg(&t,a,0);
+    if kind(&t,f) != CONST { return 0; }
+    let n = count(&t,a)-1;
+    let h = constant(&t,f);
+    if n == 1 {
+        let s = arg(&t,a,1);
+        if h == F_LEN {
+            if kind(&t,s) == LIST { let size = count(&t,s)-1; return num(size as u64,&mut t); }
+            if applies(&t,s,2) != F_PUSH { return 0; }
+            let xs = arg(&t,s,1);
+            let size = seq_len(xs,&mut t);
+            let one = num(1,&mut t);
+            return ob_term::infix(ADD,size,one,&mut t);
+        }
+        let helper = arg(&t,f,0);
+        return ob_datatypes::constructor_observation(&d,helper,s,&mut t);
+    }
+    if n != 2 { return 0; }
+    let s = arg(&t,a,1);
+    let i = arg(&t,a,2);
+    if h == F_CONCAT { return if kind(&t,s) == LIST && count(&t,s) == 1 { i } else { 0 }; }
+    if h != F_GET || applies(&t,s,2) != F_PUSH { return 0; }
+    let xs = arg(&t,s,1);
+    let size = seq_len(xs,&mut t);
+    if i == size { return arg(&t,s,2); }
+    let zero = num(0,&mut t);
+    let low = ob_term::le(zero,i,&mut t);
+    if !holds(&facts,low,&mut t) { return 0; }
+    let high = ob_term::lt(i,size,&mut t);
+    if !holds(&facts,high,&mut t) { return 0; }
+    ob_term::seq_get(xs,i,&mut t)
+}
+
+fn fold(facts: &[u64], d: &Datatypes, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if x == y && (op == EQ || op == LE) { return truth(true,&mut t); }
+        if x == y && op == LT { return truth(false,&mut t); }
+        if op == EQ { return equation(x,y,&mut t); }
+        return connective(&facts,op,x,y,&mut t);
+    }
+    if k == NOT { let x = arg(&t,a,0); return negation(&facts,x,&mut t); }
+    if k == BNOT {
+        let m = kind(&t,arg(&t,a,0));
+        if m == BTRUE { return leaf(BFALSE,&mut t); }
+        return if m == BFALSE { leaf(BTRUE,&mut t) } else { 0 };
+    }
+    let first = choice(k);
+    if first != NO_SLOT {
+        let g = arg(&t,a,first);
+        if holds(&facts,g,&mut t) { return arg(&t,a,first+1); }
+        return if kind(&t,g) == FALSE { arg(&t,a,first+2) } else { 0 };
+    }
+    if k == PROJ { return projection(&d,arg(&t,a,0),arg(&t,a,1),&t); }
+    if k == APP { return application(&facts,&d,a,&mut t); }
+    0
+}
+
+// Replace `from` by `to` and simplify, the parts first. Without facts only
+// the replacement. 0 at the limit.
+fn walk(c: &mut Cases, d: &Datatypes, facts: &[u64], from: u64, to: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if c.visits == 0 { return 0; }
+    c.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&mut c,&d,&facts,from,to,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    if b == from { return to; }
+    if facts.len() == 0 { return b; }
+    let v = fold(&facts,&d,b,&mut t);
+    if v == 0 { b } else { v }
+}
+
+// ---- Cases -----------------------------------------------------------------------------
+
+// Alternatives that cover every value of the variables. Those of a successor
+// follow from the integers. False when there is nothing to split.
+fn alternatives(c: &Cases, d: &Datatypes, facts: &[u64], out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    for i in 0usize..facts.len() {
+        if !is_op(&t,facts[i],IMP) { continue; }
+        let guard = left(&t,facts[i]);
+        if !is_op(&t,guard,EQ) { continue; }
+        let a = left(&t,guard);
+        if kind(&t,a) == VAR {
+            let own = get(&c.vars,arg(&t,a,0));
+            if own == 0 { continue; }
+            if kind(&t,own) != BOOL_C { continue; }
+            let yes = leaf(BTRUE,&mut t);
+            let no = leaf(BFALSE,&mut t);
+            push(&mut out,eq(a,yes,&mut t));
+            push(&mut out,eq(a,no,&mut t));
+            return true;
+        }
+        if kind(&t,a) != APP || count(&t,a) != 2 { continue; }
+        let f = arg(&t,a,0);
+        let x = arg(&t,a,1);
+        if kind(&t,f) != CONST || kind(&t,x) != VAR { continue; }
+        let own = get(&c.vars,arg(&t,x,0));
+        let name = arg(&t,f,0);
+        if own == 0 { continue; }
+        // The table has the number of the variants plus one.
+        if ob_datatypes::enum_tag(&d,own) != name || ob_datatypes::tag_variants(&d,name) != 3 { continue; }
+        for k in 0u64..2 { let n = num(k,&mut t); push(&mut out,eq(a,n,&mut t)); }
+        return true;
+    }
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    for j in 0usize..facts.len() {
+        if !is_op(&t,facts[j],LT) { continue; }
+        let i = left(&t,facts[j]);
+        let n = right(&t,facts[j]);
+        if kind(&t,i) != VAR { continue; }
+        let own = get(&c.vars,arg(&t,i,0));
+        if own == 0 { continue; }
+        if kind(&t,own) != INT_C { continue; }
+        if is_op(&t,n,ADD) {
+            let k = left(&t,n);
+            let last = right(&t,n);
+            let prior = ob_term::lt(i,k,&mut t);
+            if k != i && last == one && !contains(&facts,prior) {
+                push(&mut out,prior);
+                push(&mut out,eq(i,k,&mut t));
+                return true;
+            }
+        }
+        let low = ob_term::le(zero,i,&mut t);
+        if !holds(&facts,low,&mut t) { continue; }
+        for width in 0u64..5 {
+            let most = num(width,&mut t);
+            if n != most { continue; }
+            for k in 0u64..width { let v = num(k,&mut t); push(&mut out,eq(i,v,&mut t)); }
+            return true;
+        }
+    }
+    false
+}
+
+// The first equation of a variable, a projection, a length or a tag that
+// another fact still has, or 0.
+fn pivot(d: &Datatypes, facts: &[u64], t: &Terms) -> u64 {
+    for i in 0usize..facts.len() {
+        if !is_op(&t,facts[i],EQ) { continue; }
+        let a = left(&t,facts[i]);
+        let b = right(&t,facts[i]);
+        if np_term::head(&t,b) == F_DECIDE { continue; }
+        let k = kind(&t,a);
+        if k == APP {
+            let f = arg(&t,a,0);
+            if kind(&t,f) != CONST { continue; }
+            if constant(&t,f) != F_LEN && ob_datatypes::tag_variants(&d,arg(&t,f,0)) == 0 { continue; }
+        } else if k != VAR && k != PROJ { continue; }
+        if occurs(b,a,&t) { continue; }
+        for j in 0usize..facts.len() { if facts[j] != facts[i] && occurs(facts[j],a,&t) { return facts[i]; } }
+    }
+    0
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// Whether every case of the facts ends in a contradiction.
+fn eliminate(c: &mut Cases, d: &Datatypes, given: &[u64], budget: &mut usize, t: &mut Terms) -> bool uses alloc {
+    if budget == 0 { return false; }
+    budget -= 1;
+    let mut facts: Vec<u64> = vec_new();
+    np_map::append(&mut facts,&given);
+    for step in 0usize..MAX_STEPS {
+        let own = pivot(&d,&facts,&t);
+        let mut from = 0u64;
+        let mut to = 0u64;
+        if own != 0 { from = left(&t,own); to = right(&t,own); }
+        let mut next: Vec<u64> = vec_new();
+        for i in 0usize..facts.len() {
+            if facts[i] == own { if !flatten(own,&mut next,&t) { return false; } continue; }
+            let reduced = walk(&mut c,&d,&facts,from,to,facts[i],&mut t);
+            if reduced == 0 { return false; }
+            if kind(&t,reduced) == FALSE { return true; }
+            if !flatten(reduced,&mut next,&t) { return false; }
+        }
+        if same(&next,&facts) {
+            let mut choices: Vec<u64> = vec_new();
+            if !alternatives(&c,&d,&facts,&mut choices,&mut t) { return refuse(&mut c,b"open record case",&mut t); }
+            for i in 0usize..choices.len() {
+                // A case counts before a contradiction can end it.
+                if facts.len() >= MAX_FACTS || !simple(choices[i],&t) { return false; }
+                let mut child: Vec<u64> = vec_new();
+                push(&mut child,choices[i]);
+                np_map::append(&mut child,&facts);
+                if !eliminate(&mut c,&d,&child,&mut budget,&mut t) { return false; }
+            }
+            return true;
+        }
+        while facts.len() > 0 { let _gone = np_map::pop(&mut facts); }
+        np_map::append(&mut facts,&next);
+    }
+    false
+}
+
+// ---- The facts of a goal -----------------------------------------------------------------
+
+fn over_integers(q: u64, t: &Terms) -> bool { kind(&t,q) == FORALL && kind(&t,arg(&t,q,1)) == INT_C }
+
+// A premise for all integers at one index. 0 when it has no use, with
+// `good` false at a refusal.
+fn instance(c: &mut Cases, d: &Datatypes, q: u64, x: u64, good: &mut bool, t: &mut Terms) -> u64 uses alloc {
+    let b = arg(&t,q,0);
+    let body = arg(&t,q,2);
+    if get(&c.vars,b) != 0 { good = refuse(&mut c,b"index already in scope",&mut t); return 0; }
+    if !simple(body,&t) { return 0; }
+    let nothing: [u64;0] = [];
+    let v = ob_term::var(b,&mut t);
+    let out = walk(&mut c,&d,&nothing,v,x,body,&mut t);
+    if out == 0 { good = false; return 0; }
+    if covered(&c.vars,out,&t) { out } else { 0 }
+}
+
+// The integer variables at which a fact reads a list.
+fn find_indices(c: &Cases, a: u64, out: &mut Vec<u64>, t: &Terms) uses alloc {
+    if applies(&t,a,2) == F_GET {
+        let v = arg(&t,a,2);
+        if kind(&t,v) == VAR {
+            let own = get(&c.vars,arg(&t,v,0));
+            if own != 0 { if kind(&t,own) == INT_C && !contains(&out,v) { push(&mut out,v); } }
+        }
+    }
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        find_indices(&c,arg(&t,a,at),&mut out,&t);
+        i += 1;
+        at = slot(k,n,i);
+    }
+}
+
+fn facts_of(c: &mut Cases, d: &Datatypes, g: &Goal, facts: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let mut universals: Vec<u64> = vec_new();
+    let mut indices: Vec<u64> = vec_new();
+    let mut good = true;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if over_integers(h,&t) { push(&mut universals,h); continue; }
+        if is_op(&t,h,IMP) {
+            let q = left(&t,h);
+            let r = right(&t,h);
+            if over_integers(q,&t) && simple(r,&t) && covered(&c.vars,r,&t) {
+                // For (all i, P i) -> Q take an integer where P is false if Q
+                // is false, and any integer otherwise.
+                if c.fresh >= MAX_FRESH { return false; }
+                c.fresh += 1;
+                let b = ob_term::binder(b"index",&mut t);
+                let int_carrier = leaf(INT_C,&mut t);
+                set(&mut c.vars,b,int_carrier);
+                let x = ob_term::var(b,&mut t);
+                let p = instance(&mut c,&d,q,x,&mut good,&mut t);
+                if !good { return false; }
+                if p == 0 { continue; }
+                push(&mut indices,x);
+                let f = ob_term::imp(p,r,&mut t);
+                if !flatten(f,&mut facts,&t) { return false; }
+                continue;
+            }
+        }
+        // A premise without a rule is not used.
+        if simple(h,&t) && covered(&c.vars,h,&t) { if !flatten(h,&mut facts,&t) { return false; } }
+    }
+    let refuted = ob_term::not(g.claim,&mut t);
+    if !flatten(refuted,&mut facts,&t) { return false; }
+    if universals.len() == 0 { return true; }
+    for i in 0usize..facts.len() { find_indices(&c,facts[i],&mut indices,&t); }
+    for i in 0usize..universals.len() {
+        for j in 0usize..indices.len() {
+            let p = instance(&mut c,&d,universals[i],indices[j],&mut good,&mut t);
+            if !good { return false; }
+            if p == 0 { continue; }
+            if !flatten(p,&mut facts,&t) { return false; }
+        }
+    }
+    true
+}
+
+fn has_record(d: &Datatypes, g: &Goal) -> bool {
+    for i in 0usize..g.binders.len()/BIND { if ob_datatypes::record(&d,g.binders[BIND*i+1]) != 0 { return true; } }
+    false
+}
+
+// Replace a goal that the cases prove by a true one with its variables.
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > MAX_FACTS || !has_record(&d.bodies.types,&g) { return fail(&mut g,b"no bounded record context",&mut t); }
+    let mut own = copy_goal(&g);
+    if !np_open::open(&mut own,&mut t) { g.why = own.why; return false; }
+    let vars = np_goal::carriers(&own);
+    if !simple(own.claim,&t) || !covered(&vars,own.claim,&t) { return fail(&mut g,b"unsupported record claim",&mut t); }
+    let mut c = Cases { vars: vars, fresh: 0, visits: MAX_VISITS, why: 0 };
+    let mut facts: Vec<u64> = vec_new();
+    let mut ok = facts_of(&mut c,&d.bodies.types,&own,&mut facts,&mut t);
+    let mut budget = MAX_CASES;
+    if ok { ok = eliminate(&mut c,&d.bodies.types,&facts,&mut budget,&mut t); }
+    if !ok {
+        if c.why != 0 { g.why = c.why; return false; }
+        return fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t);
+    }
+    let mut next = new_goal(leaf(TRUE,&mut t));
+    np_map::append(&mut next.binders,&g.binders);
+    replace_goal(&mut g,&next);
+    true
+}

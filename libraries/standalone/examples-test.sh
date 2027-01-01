@@ -8,8 +8,8 @@ case $# in
     *) echo "usage: $0 --self-test | VERIFY_LIBRARIES EXTRACTED_KIT [ROOT]" >&2; exit 2 ;;
 esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
-src=$here/../../selfhost
-bin=${BIN:-target/selfhost}
+src=$here/../../toolchain
+bin=${BIN:-target/toolchain}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-proposals.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM

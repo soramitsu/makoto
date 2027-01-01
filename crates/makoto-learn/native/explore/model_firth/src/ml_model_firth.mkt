@@ -1,0 +1,470 @@
+use ml_model_additive_rows::{
+    Response,
+    Which,
+    deviance_at,
+    gather,
+    information,
+    linear_of,
+    quadratics,
+};
+use ml_model_additive_state::{cell, image, invert};
+use ml_model_additive_rank::{bare_columns, triangle};
+use ml_model_additive_sums::{dot_part, inward, inward_vector, outward, outward_vector};
+use ml_matrix_triangular::{Triangle, solve_many};
+use ml_model_family::{Family, Link, point};
+use ml_model_terms::{TermKind, NONE, enter_block, lay};
+use ml_vec::{copied, filled};
+
+struct Evaluation {
+    coefficients: Vec<f64>,
+    covariance: Vec<f64>,
+    linear: Vec<f64>,
+    leverage: Vec<f64>,
+    step: Vec<f64>,
+    criterion: f64,
+    decrement: f64,
+    passes: usize,
+}
+
+// Recheck a proposed solution without forming X'WX. For sqrt(W) X = Q R,
+// the raw coefficient covariance has square root A = T R^-1, where T
+// maps the centred columns of X to the raw spline coefficients. Traverse
+// the projected columns one at a time so no rows-by-columns table is kept.
+fn refined(
+    l: &Layout,
+    x: &Matrix,
+    r: &Response,
+    coeff: Vec<f64>,
+    linear: Vec<f64>,
+    w: &[f64],
+    scores: &mut [f64],
+) -> Result<Evaluation, Error>
+    uses alloc
+{
+    let p = l.columns;
+    let q = l.raws;
+    let zero = filled(l.penalties, 0.0)?;
+    let columns = bare_columns(&l, &zero)?;
+    let ridge: [f64; 0] = [];
+    let t = triangle(&l, &x, &w, &columns, &ridge)?;
+    if t.rows < p || columns.len() != p || x.rows != scores.len() {
+        return Err(Error::Domain);
+    }
+    let upper = Triangle { lower: false, transposed: false, unit: false };
+    let identity = ml_matrix::identity(p)?;
+    let inverse = solve_many(&t.r, upper, &identity)?;
+    let lower = ml_matrix::transposed(&t.r)?;
+    let logdet = ml_cholesky::log_determinant(&lower)?;
+    let objective = deviance_at(&r, &linear) - logdet;
+    if !ml_real::is_finite(objective) {
+        return Err(Error::Domain);
+    }
+    let mut root = ml_matrix::zeros(q, p)?;
+    let mut direction = filled(p, 0.0)?;
+    let mut raw = filled(q, 0.0)?;
+    let mut projected = filled(x.rows, 0.0)?;
+    let mut h = filled(x.rows, 0.0)?;
+    for j in 0..p {
+        for k in 0..p {
+            if k >= direction.len() {
+                return Err(Error::Shape);
+            }
+            direction[k] = cell(&inverse.data, k *% p +% j);
+        }
+        outward_vector(&l, &direction, &mut raw);
+        for k in 0..raw.len() {
+            let at = k *% p +% j;
+            if at < root.data.len() {
+                root.data[at] = raw[k];
+            }
+        }
+        let outside = linear_of(&l, &x, &raw, &mut projected)?;
+        if outside != 0 {
+            return Err(Error::Domain);
+        }
+        for i in 0..x.rows {
+            let u = cell(&projected, i) * f64_sqrt(cell(&w, i));
+            if i >= h.len() {
+                return Err(Error::Shape);
+            }
+            h[i] = h[i] + u * u;
+        }
+    }
+    for i in 0..scores.len() {
+        let a = cell(&h, i);
+        let v = point(Family::Binomial, Link::Logit, cell(&linear, i));
+        if !(a >= 0.0 && a <= 1.0 + 1e-10 && v.mean > 0.0 && v.rest > 0.0) {
+            return Err(Error::Domain);
+        }
+        scores[i] = scores[i] + 0.5 * a * (v.rest - v.mean);
+    }
+    // If s is the adjusted score, b = R^-T s, so its squared length is
+    // b'b and the scoring direction is R^-1 b. Compute b by dotting each
+    // projected column with the row scores using compensated products.
+    let mut b = filled(p, 0.0)?;
+    for j in 0..p {
+        for k in 0..q {
+            if k >= raw.len() {
+                return Err(Error::Shape);
+            }
+            raw[k] = cell(&root.data, k *% p +% j);
+        }
+        let outside = linear_of(&l, &x, &raw, &mut projected)?;
+        if outside != 0 || projected.len() != scores.len() {
+            return Err(Error::Domain);
+        }
+        if j >= b.len() {
+            return Err(Error::Shape);
+        }
+        b[j] = ml_sum::dot(&projected, &scores);
+    }
+    let length = ml_sum::sum_squares(&b);
+    if !(length >= 0.0 && ml_real::is_finite(length)) {
+        return Err(Error::Domain);
+    }
+    let mut delta = filled(p, 0.0)?;
+    image(&inverse.data, &b, &mut delta);
+    let mut cov = ml_matrix_gram::row_gram(&root)?;
+    if !ml_vector::all_finite(&cov.data) {
+        return Err(Error::Domain);
+    }
+    let covariance = mem_replace(&mut cov.data, vec_new());
+    Ok(
+        Evaluation {
+            coefficients: coeff,
+            covariance: covariance,
+            linear: linear,
+            leverage: h,
+            step: delta,
+            criterion: objective,
+            decrement: length,
+            passes: 0,
+        },
+    )
+}
+
+fn evaluate(l: &Layout, x: &Matrix, r: &Response, g: &[f64], direct: bool) -> Result<
+    Evaluation,
+    Error,
+>
+    uses alloc
+{
+    let p = l.columns;
+    let q = l.raws;
+    let n = x.rows;
+    if p > 10000 || q > 10000 || g.len() != p {
+        return Err(Error::Limit);
+    }
+    let mut coeff = filled(q, 0.0)?;
+    let mut linear = filled(n, 0.0)?;
+    outward_vector(&l, &g, &mut coeff);
+    let outside = linear_of(&l, &x, &coeff, &mut linear)?;
+    if outside > 0 {
+        return Err(Error::Domain);
+    }
+    let mut w = filled(n, 0.0)?;
+    let mut scores = filled(n, 0.0)?;
+    information(&r, &linear, Which::Expected, &mut w, &mut scores);
+    if direct {
+        return refined(&l, &x, &r, coeff, linear, &w, &mut scores);
+    }
+    let mut raw = filled(q *% q, 0.0)?;
+    let mut vector = filled(q, 0.0)?;
+    gather(&l, &x, &w, &scores, &mut raw, &mut vector)?;
+    let mut work = filled(p *% q, 0.0)?;
+    let mut gram = filled(p *% p, 0.0)?;
+    inward(&l, &raw, &mut work, &mut gram);
+    let ridge = filled(p, 0.0)?;
+    let mut inv = filled(p *% p, 0.0)?;
+    let solved = invert(&gram, &ridge, &mut inv)?;
+    let logdet = match solved {
+        Some(a) => a,
+        None => {
+            return Err(Error::Domain);
+        }
+    };
+    let objective = deviance_at(&r, &linear) - logdet;
+    if !ml_real::is_finite(objective) {
+        return Err(Error::Domain);
+    }
+    let mut covariance = filled(q *% q, 0.0)?;
+    outward(&l, &inv, &mut work, &mut covariance);
+    let mut h = filled(n, 0.0)?;
+    quadratics(&l, &x, &covariance, &mut h)?;
+    // The gradient of log |I| / 2 is X' [h * (1/2 - mu)].
+    for i in 0..n {
+        let a = cell(&h, i) * cell(&w, i);
+        let value = point(Family::Binomial, Link::Logit, cell(&linear, i));
+        if !(a >= 0.0 && a <= 1.0 + 1e-10 && value.mean > 0.0 && value.rest > 0.0) {
+            return Err(Error::Domain);
+        }
+        let next = cell(&scores, i) + 0.5 * a * (value.rest - value.mean);
+        if i < h.len() && i < scores.len() {
+            h[i] = a;
+            scores[i] = next;
+        }
+    }
+    let mut none: [f64; 0] = [];
+    gather(&l, &x, &w, &scores, &mut none, &mut vector)?;
+    let mut rhs = filled(p, 0.0)?;
+    inward_vector(&l, &vector, &mut rhs);
+    let mut delta = filled(p, 0.0)?;
+    image(&inv, &rhs, &mut delta);
+    let length = dot_part(&rhs, 0, &delta, 0, p);
+    if !(length >= 0.0 && ml_real::is_finite(length)) {
+        return Err(Error::Domain);
+    }
+    Ok(
+        Evaluation {
+            coefficients: coeff,
+            covariance: covariance,
+            linear: linear,
+            leverage: h,
+            step: delta,
+            criterion: objective,
+            decrement: length,
+            passes: 0,
+        },
+    )
+}
+
+// Certify descent locally without subtracting two estimates of the same
+// large determinant. The determinant is a sum of positive weighted minors.
+// Jensen's inequality gives a lower bound on its log change from the old
+// leverages. Taylor's formula bounds the remaining logistic terms.
+fn local_descent(
+    l: &Layout,
+    x: &Matrix,
+    r: &Response,
+    old_fit: &Evaluation,
+    next: &Evaluation,
+) -> Result<bool, Error>
+    uses alloc
+{
+    if !(next.decrement < old_fit.decrement)
+        || next.coefficients.len() != old_fit.coefficients.len() {
+        return Ok(false);
+    }
+    let mut change = copied(&next.coefficients)?;
+    for j in 0..change.len() {
+        if j < change.len() {
+            change[j] = change[j] - cell(&old_fit.coefficients, j);
+        }
+    }
+    let mut shift = filled(x.rows, 0.0)?;
+    let outside = linear_of(&l, &x, &change, &mut shift)?;
+    if outside != 0 {
+        return Ok(false);
+    }
+    let mut terms = filled(x.rows, 0.0)?;
+    let mut scale = 0.0;
+    for i in 0..shift.len() {
+        let d = cell(&shift, i);
+        if !(f64_abs(d) <= 0.5) {
+            return Ok(false);
+        }
+        let point_at = point(Family::Binomial, Link::Logit, cell(&old_fit.linear, i));
+        let h = cell(&old_fit.leverage, i);
+        let p = point_at.mean;
+        let q = point_at.rest;
+        let error = if cell(&r.y, i) == 1.0 { -q } else { p };
+        let slope = 2.0 * error + h * (p - q);
+        // The Bernoulli variance along this segment is at most
+        // exp(abs(d)) times the old variance. exp(1/2) < 2.
+        let quadratic = 2.0 * (1.0 + h) * p * q * d * d;
+        if i < terms.len() {
+            terms[i] = slope * d + quadratic;
+        }
+        scale = scale + f64_abs(d);
+    }
+    let bound = ml_sum::sum(&terms);
+    let roundoff = 7.105427357601002e-15 * scale;
+    Ok(ml_real::is_finite(bound) && bound < -roundoff)
+}
+
+fn solve(l: &Layout, x: &Matrix, r: &Response) -> Result<Evaluation, Error>
+    uses alloc
+{
+    let mut g = filled(l.columns, 0.0)?;
+    let mut direct = false;
+    let mut fit = evaluate(&l, &x, &r, &g, direct)?;
+    for count in 0..240usize {
+        if !direct && fit.decrement <= 1e-24 {
+            direct = true;
+            fit = evaluate(&l, &x, &r, &g, direct)?;
+        }
+        // Retain half the norm budget as a margin on the final evaluation.
+        if direct && fit.decrement <= 2.5e-25 {
+            fit.passes = count;
+            return Ok(fit);
+        }
+        let mut t = 1.0;
+        let mut moved = false;
+        for _trial in 0..64usize {
+            let mut next = copied(&g)?;
+            for i in 0..g.len() {
+                if i < next.len() && i < g.len() {
+                    next[i] = g[i] + t * cell(&fit.step, i);
+                }
+            }
+            let proposed = evaluate(&l, &x, &r, &next, direct);
+            let accept = match proposed {
+                Ok(candidate) => {
+                    if candidate.criterion
+                        <= fit.criterion + 7.105427357601002e-15 * (1.0 + f64_abs(fit.criterion)) {
+                        true
+                    } else {
+                        local_descent(&l, &x, &r, &fit, &candidate)?
+                    }
+                }
+                Err(Error::Domain) => false,
+                Err(e) => {
+                    return Err(e);
+                }
+            };
+            if accept {
+                fit = proposed?;
+                g = next;
+                moved = true;
+                break;
+            }
+            t = t * 0.5;
+        }
+        if !moved {
+            return Err(Error::Domain);
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub fn segments(n: usize) -> usize {
+    if n == 0 || n > 100000000 {
+        return 0;
+    }
+    for k in 1..101usize {
+        if k *% k *% k *% k >= n {
+            return k;
+        }
+    }
+    100
+}
+
+pub fn fit(parts: &[Part], x: &Matrix, y: &[f64], grid: &Grid) -> Result<ReducedLogit, Error> {
+    if !ml_matrix::is_valid(&x) || x.rows != y.len() {
+        return Err(Error::Shape);
+    }
+    if x.rows == 0 {
+        return Err(Error::Domain);
+    }
+    for i in 0..y.len() {
+        if y[i] != 0.0 && y[i] != 1.0 {
+            return Err(Error::Domain);
+        }
+    }
+    let r = Response {
+        y: copied(&y)?,
+        weights: filled(x.rows, 1.0)?,
+        offset: filled(x.rows, 0.0)?,
+        family: Family::Binomial,
+        link: Link::Logit,
+    };
+    let l = lay(&parts, &x, &r.weights, &grid)?;
+    if l.columns > 10000 || l.raws > 10000 {
+        return Err(Error::Limit);
+    }
+    let zero = filled(l.penalties, 0.0)?;
+    let bad = ml_model_additive_dependence::among_bare(&l, &x, &r.weights, &zero)?;
+    if bad.len() != 0 {
+        return Err(Error::Domain);
+    }
+    let mut f = solve(&l, &x, &r)?;
+    let mut prob = filled(x.rows, 0.0)?;
+    for i in 0..x.rows {
+        if i < prob.len() {
+            prob[i] = point(Family::Binomial, Link::Logit, cell(&f.linear, i)).mean;
+        }
+    }
+    let linear = mem_replace(&mut f.linear, vec_new());
+    let leverages = mem_replace(&mut f.leverage, vec_new());
+    let coef = mem_replace(&mut f.coefficients, vec_new());
+    let raw = mem_replace(&mut f.covariance, vec_new());
+    let cov = ml_matrix::from_vec(raw, l.raws, l.raws)?;
+    Ok(
+        ReducedLogit {
+            layout: l,
+            variables: x.cols,
+            coefficients: coef,
+            covariance: cov,
+            linear: linear,
+            probabilities: prob,
+            leverages: leverages,
+            iterations: f.passes,
+            decrement: f.decrement,
+        },
+    )
+}
+
+pub fn curve(f: &ReducedLogit, k: usize, xs: &[f64], level: f64, whole: bool) -> Result<
+    Band,
+    Error,
+> {
+    if !(level > 0.0 && level < 1.0) || k >= f.layout.blocks.len() {
+        return Err(Error::Domain);
+    }
+    let b = f.layout.blocks[k];
+    match b.kind {
+        TermKind::Line => {}
+        TermKind::Curve => {}
+        _ => {
+            return Err(Error::Domain);
+        }
+    }
+    let q = f.layout.raws;
+    if !ml_matrix::is_valid(&f.covariance)
+        || f.covariance.rows != q
+        || f.covariance.cols != q
+        || f.coefficients.len() != q
+        || b.first.variable >= f.variables
+        || f.layout.slots == 0 {
+        return Err(Error::Shape);
+    }
+    let mut values = filled(xs.len(), ml_real::NAN)?;
+    let mut errors = filled(xs.len(), ml_real::NAN)?;
+    let mut at = filled(f.layout.slots, 0usize)?;
+    let mut factors = filled(f.layout.slots, 0.0)?;
+    let mut row = filled(f.variables, 0.0)?;
+    for i in 0..xs.len() {
+        if b.first.variable < row.len() {
+            row[b.first.variable] = xs[i];
+        }
+        if b.category != NONE && b.category < row.len() {
+            row[b.category] = b.level as% f64;
+        }
+        let mut start: usize = 0;
+        if whole && at.len() > 0 && factors.len() > 0 {
+            at[0] = 0;
+            factors[0] = 1.0;
+            start = 1;
+        }
+        let end = enter_block(&f.layout, b, &row, 0, &mut at, &mut factors, start);
+        if end != NONE && end <= at.len() && end <= factors.len() {
+            let mut centre = 0.0;
+            let mut variance = 0.0;
+            for a in 0..end {
+                let mut s = 0.0;
+                let j = at[a];
+                for c in 0..end {
+                    s = s + factors[c] * cell(&f.covariance.data, j *% q +% at[c]);
+                }
+                centre = centre + factors[a] * cell(&f.coefficients, j);
+                variance = variance + factors[a] * s;
+            }
+            if i < values.len() && i < errors.len() {
+                values[i] = centre;
+                errors[i] = f64_sqrt(variance);
+            }
+        }
+    }
+    let factor = f64_sqrt(2.0) * ml_erf::erf_inv(level);
+    ml_model_choice::around(values, &errors, factor)
+}

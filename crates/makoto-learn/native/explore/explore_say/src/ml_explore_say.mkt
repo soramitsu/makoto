@@ -1,0 +1,1109 @@
+use ml_buffer::Buffer;
+use ml_explore_chances::{careful, name_caution};
+use ml_explore_copies::{Copy, Link};
+use ml_explore_fields::Field;
+use ml_explore_findings::Kind;
+use ml_explore_pairs::{Pair, Sort};
+use ml_explore_profile::Role;
+use ml_explore_strange::voters;
+use ml_explore_teller::Teller;
+use ml_explore_values::{levels, named};
+use ml_real::{is_nan, order_key};
+use ml_sort::argsort;
+use ml_stats_category::contingency_present;
+use ml_stats_quantile::median;
+use ml_table::Column;
+use ml_texts::span;
+use ml_vec::push;
+
+pub fn word_for(strength: f64, b: &mut Buffer) {
+    if strength >= 0.8 {
+        b.text("very strong");
+    } else if strength >= 0.5 {
+        b.text("strong");
+    } else if strength >= 0.3 {
+        b.text("moderate");
+    } else {
+        b.text("weak");
+    }
+}
+
+/// What a sentence is made from.
+struct Desk {
+    tell: Teller,
+    lead: Vec<u8>,
+    columns: Vec<usize>,
+}
+
+pub fn said(t: &Table, s: &Survey, notes: &[Notes], f: &Finding) -> Result<Said, Error> {
+    let mut d = Desk { tell: Teller::new(), lead: vec_new(), columns: vec_new() };
+    match f.kind {
+        Kind::Spoiled => spoiled(&mut d, &t, &notes, f.at)?,
+        Kind::Copied => {
+            if f.at < s.copies.len() {
+                copied(&mut d, &t, &s.copies[f.at])?;
+            }
+        }
+        Kind::Added => {
+            if f.at < s.sums.len() {
+                copied(&mut d, &t, &s.sums[f.at])?;
+            }
+        }
+        Kind::Carried => carried(&mut d, &t, &s, f.at)?,
+        Kind::Related => related(&mut d, &t, &s, f.at)?,
+        Kind::Gapped => gapped(&mut d, &t, &s, f.at)?,
+        Kind::Far => far(&mut d, &t, &s, f.at)?,
+        Kind::Repeated => repeated(&mut d, &t, f.at)?,
+        Kind::Missing => absent(&mut d, &t, &s, f.at)?,
+        Kind::Constant => constant(&mut d, &t, &s, f.at)?,
+        Kind::Together => together(&mut d, &t, &s, f.at)?,
+        Kind::Strange => strange(&mut d, &t, &s)?,
+        Kind::Grouped => grouped(&mut d, &t, &s)?,
+        Kind::Peaked => peaked(&mut d, &t, &s, f.at)?,
+        Kind::Condensed => condensed(&mut d, &t, &s)?,
+    }
+    let more = d.tell.taken()?;
+    let numbers = mem_replace(&mut d.tell.numbers, vec_new());
+    let lead = mem_replace(&mut d.lead, vec_new());
+    let columns = mem_replace(&mut d.columns, vec_new());
+    Ok(Said { lead: lead, more: more, numbers: numbers, columns: columns })
+}
+
+/// End the lead.
+fn turn(d: &mut Desk) -> Result<(), Error>
+    uses alloc
+{
+    d.lead = d.tell.taken()?;
+    Ok(())
+}
+
+fn about(d: &mut Desk, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut d.columns, c)
+}
+
+/// Say the name of column `c`.
+fn call(d: &mut Desk, t: &Table, c: usize)
+    uses alloc
+{
+    if c < t.columns.len() {
+        d.tell.column(&t.columns[c].name);
+    }
+}
+
+fn spoiled(d: &mut Desk, t: &Table, notes: &[Notes], c: usize) -> Result<(), Error>
+    uses alloc
+{
+    if c >= notes.len() || c >= t.columns.len() {
+        return Ok(());
+    }
+    let n = notes[c];
+    about(&mut d, c)?;
+    call(&mut d, &t, c);
+    d.tell.say(" is read as text because of ");
+    d.tell.counted("words", n.words, "cell");
+    d.tell.either(n.words == 1, " that is no number", " that are no numbers");
+    turn(&mut d)?;
+    d.tell.say("The other ");
+    d.tell.counted("numbers", n.numbers, "cell");
+    d.tell.say(" are numbers. The first that is none is in row ");
+    d.tell.count("first_row", n.first_word);
+    d.tell.say(" and holds ");
+    if n.first_word > 0 {
+        let cell = named(&t.columns[c], n.first_word - 1)?;
+        d.tell.cell(&cell);
+    }
+    d.tell.say(". If it stands for a missing value, name it with the option --missing.");
+    Ok(())
+}
+
+fn copied(d: &mut Desk, t: &Table, c: &Copy) -> Result<(), Error>
+    uses alloc
+{
+    about(&mut d, c.y)?;
+    about(&mut d, c.x)?;
+    call(&mut d, &t, c.y);
+    match c.link {
+        Link::Same => {
+            d.tell.say(" is a copy of ");
+            call(&mut d, &t, c.x);
+        }
+        Link::Line => {
+            d.tell.say(" is ");
+            d.tell.number("slope", c.slope);
+            d.tell.say(" times ");
+            call(&mut d, &t, c.x);
+            if c.offset != 0.0 {
+                d.tell.either(c.offset > 0.0, " plus ", " less ");
+                d.tell.number("offset_size", f64_abs(c.offset));
+            }
+        }
+        Link::Rising => {
+            d.tell.say(" puts the rows in the same order as ");
+            call(&mut d, &t, c.x);
+        }
+        Link::Falling => {
+            d.tell.say(" puts the rows in the opposite order of ");
+            call(&mut d, &t, c.x);
+        }
+        Link::Renamed => {
+            d.tell.say(" divides the rows into the same groups as ");
+            call(&mut d, &t, c.x);
+        }
+        Link::Sum => {
+            about(&mut d, c.z)?;
+            d.tell.say(" is the sum of ");
+            call(&mut d, &t, c.x);
+            d.tell.say(" and ");
+            call(&mut d, &t, c.z);
+        }
+        Link::Product => {
+            about(&mut d, c.z)?;
+            d.tell.say(" is the product of ");
+            call(&mut d, &t, c.x);
+            d.tell.say(" and ");
+            call(&mut d, &t, c.z);
+        }
+    }
+    turn(&mut d)?;
+    d.tell.say("This holds in all ");
+    d.tell.counted("rows", c.rows, "row");
+    let two = c.link == Link::Sum || c.link == Link::Product;
+    d.tell.either(two, " compared", " with a value");
+    if c.link == Link::Line || two {
+        d.tell.say(", to within ");
+        d.tell.number("largest_difference", c.worst);
+    }
+    d.tell.say(". The one says nothing that the ");
+    if two {
+        d.tell.say("others do not say, so their associations with it are not findings.");
+    } else {
+        d.tell.say("other does not say, so ");
+        call(&mut d, &t, c.y);
+        d.tell.say(" is left out of the search for associations.");
+    }
+    Ok(())
+}
+
+fn carried(d: &mut Desk, t: &Table, s: &Survey, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= s.weighed.len() || s.weighed[at].pair >= s.pairs.pairs.len() {
+        return Ok(());
+    }
+    let p = s.pairs.pairs[s.weighed[at].pair];
+    let k = s.weighed[at].carried;
+    pair_of(&mut d, &s, &p)?;
+    d.tell.say("The correlation of ");
+    call(&mut d, &t, column_of(&s, p.a));
+    d.tell.say(" and ");
+    call(&mut d, &t, column_of(&s, p.b));
+    d.tell.say(" rests on ");
+    d.tell.counted("carried_by", k, "row");
+    turn(&mut d)?;
+    d.tell.say("Pearson's r is ");
+    d.tell.coefficient("pearson", s.weighed[at].influence.all);
+    d.tell.say(" in ");
+    d.tell.counted("rows", s.weighed[at].influence.used, "row");
+    if k > 0 && k <= s.weighed[at].influence.without.len() {
+        let left = s.weighed[at].influence.without[k - 1];
+        if is_nan(left) {
+            d.tell.say(" and not defined without ");
+        } else {
+            d.tell.say(" and ");
+            d.tell.coefficient("pearson_without", left);
+            d.tell.say(" without ");
+        }
+    }
+    these(&mut d, &s.rows, &s.weighed[at].influence.rows, k);
+    d.tell.say(". Spearman's ρ, which uses only the order of the values, is ");
+    d.tell.coefficient("spearman", p.spearman);
+    d.tell.say(".");
+    Ok(())
+}
+
+/// Name the first `k` of some places in the sample as rows of the table. In the file they are `row_1`,
+/// `row_2` and so on.
+fn these(d: &mut Desk, rows: &[usize], places: &[usize], k: usize)
+    uses alloc
+{
+    d.tell.either(k == 1, "row ", "rows ");
+    for i in 0..places.len() {
+        if i < k && places[i] < rows.len() {
+            if i > 0 {
+                d.tell.either(i +% 1 == k, " and ", ", ");
+            }
+            let mut name = Buffer::new();
+            name.text("row_");
+            name.uint(i as u64 +% 1);
+            d.tell.count(&name.data, rows[places[i]] +% 1);
+        }
+    }
+}
+
+fn column_of(s: &Survey, field: usize) -> usize {
+    if field < s.fields.fields.len() { s.fields.fields[field].column } else { 0 }
+}
+
+/// Note the columns of a pair.
+fn pair_of(d: &mut Desk, s: &Survey, p: &Pair) -> Result<(), Error>
+    uses alloc
+{
+    about(&mut d, column_of(&s, p.a))?;
+    about(&mut d, column_of(&s, p.b))
+}
+
+fn strength(d: &mut Desk, x: f64)
+    uses alloc
+{
+    d.tell.say(", ");
+    word_for(x, &mut d.tell.text);
+    d.tell.say(")");
+}
+
+fn related(d: &mut Desk, t: &Table, s: &Survey, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= s.pairs.pairs.len() {
+        return Ok(());
+    }
+    let p = s.pairs.pairs[at];
+    pair_of(&mut d, &s, &p)?;
+    match p.sort {
+        Sort::Numbers => numbers(&mut d, &t, &s, at, &p),
+        Sort::Mixed => mixed(&mut d, &t, &s, &p),
+        Sort::Categories => categories(&mut d, &t, &s, &p),
+    }
+}
+
+/// Whether a relation is mostly one that turns.
+fn turning(p: &Pair) -> bool {
+    p.distance > 0.0 && f64_sqrt(p.distance) > f64_abs(p.spearman) + 0.1
+}
+
+fn numbers(d: &mut Desk, t: &Table, s: &Survey, at: usize, p: &Pair) -> Result<(), Error>
+    uses alloc
+{
+    let a = column_of(&s, p.a);
+    let b = column_of(&s, p.b);
+    let bent = turning(&p);
+    if !bent && p.spearman < 0.0 {
+        call(&mut d, &t, b);
+        d.tell.say(" is lower where ");
+        call(&mut d, &t, a);
+        d.tell.say(" is higher");
+    } else {
+        call(&mut d, &t, a);
+        d.tell.say(" and ");
+        call(&mut d, &t, b);
+        d.tell.either(bent, " go together, but not in one direction", " rise together");
+    }
+    if bent {
+        d.tell.say(" (distance correlation ");
+        d.tell.coefficient("distance_correlation", f64_sqrt(p.distance));
+    } else {
+        d.tell.say(" (Spearman's ρ = ");
+        d.tell.coefficient("spearman", p.spearman);
+    }
+    strength(&mut d, p.strength);
+    turn(&mut d)?;
+    if bent {
+        d.tell.say("The relation turns or bends: Spearman's ρ is only ");
+        d.tell.coefficient("spearman", p.spearman);
+    } else {
+        d.tell.say("95% interval ");
+        d.tell.coefficient("low", p.low);
+        d.tell.say(" to ");
+        d.tell.coefficient("high", p.high);
+    }
+    d.tell.say(", ");
+    evidence(&mut d, &p);
+    d.tell.say(" Pearson's r is ");
+    d.tell.coefficient("pearson", p.pearson);
+    weighed(&mut d, &s, at);
+    d.tell.say(".");
+    cautions(&mut d, &s, &p, t.rows);
+    Ok(())
+}
+
+/// Say what is left of a correlation without its most influential rows.
+fn weighed(d: &mut Desk, s: &Survey, at: usize)
+    uses alloc
+{
+    for i in 0..s.weighed.len() {
+        let k = s.weighed[i].influence.without.len();
+        if s.weighed[i].pair == at && k > 0 {
+            d.tell.say(", and ");
+            d.tell.coefficient("pearson_without", s.weighed[i].influence.without[k - 1]);
+            d.tell.say(" without the ");
+            d.tell.count("left_out", k);
+            d.tell.say(" rows that support it most");
+        }
+    }
+}
+
+/// The adjusted probability and the number of rows.
+fn evidence(d: &mut Desk, p: &Pair)
+    uses alloc
+{
+    d.tell.say("adjusted ");
+    d.tell.chance("adjusted", p.adjusted);
+    d.tell.say(", ");
+    d.tell.counted("rows", p.rows, "row");
+    d.tell.say(".");
+    d.tell.keep("chance", p.chance);
+    d.tell.keep("strength", p.strength);
+}
+
+/// What weakens a statement about a pair.
+fn cautions(d: &mut Desk, s: &Survey, p: &Pair, rows: usize)
+    uses alloc
+{
+    if p.rows < 30 {
+        d.tell.say(" So few rows leave much open.");
+    }
+    if p.rows < s.rows.len() / 2 {
+        d.tell.say(" Fewer than half of the rows have both values.");
+    }
+    if p.from_table {
+        d.tell.say(
+            " There are few rows or many ties, so the probability is that of the observed table, which is larger than that of the test.",
+        );
+    } else if careful(p.caution) {
+        let mut why = Buffer::new();
+        name_caution(&mut why, p.caution);
+        d.tell.say(" The probability of the test is approximate here: ");
+        d.tell.say(&why.data);
+        d.tell.say(".");
+    }
+}
+
+/// Where the levels of a category differ most in a number.
+#[derive(Copy)]
+struct Ends {
+    low: usize,
+    high: usize,
+    low_median: f64,
+    high_median: f64,
+}
+
+/// The levels with the smallest and the largest median among those with at least five numbers.
+fn ends(a: &Field, b: &Field) -> Result<Ends, Error>
+    uses alloc
+{
+    let none = f64_from_bits(0x7ff8000000000000);
+    let mut e = Ends { low: 0, high: 0, low_median: none, high_median: none };
+    for k in 0..a.levels {
+        let v = of_level(&a, &b, k)?;
+        if v.len() >= 5 {
+            let m = median(&v)?;
+            if is_nan(e.low_median) || m < e.low_median {
+                e.low = k;
+                e.low_median = m;
+            }
+            if is_nan(e.high_median) || m > e.high_median {
+                e.high = k;
+                e.high_median = m;
+            }
+        }
+    }
+    Ok(e)
+}
+
+/// The numbers of `b` in level `k` of `a`.
+fn of_level(a: &Field, b: &Field, k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..a.codes.len() {
+        if a.codes[i] == k && i < b.numbers.len() && !is_nan(b.numbers[i]) {
+            push(&mut v, b.numbers[i])?;
+        }
+    }
+    Ok(v)
+}
+
+/// Say the name of level `k` of a field.
+fn level(d: &mut Desk, t: &Table, s: &Survey, field: usize, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let c = column_of(&s, field);
+    if c >= t.columns.len() {
+        return Ok(());
+    }
+    let l = levels(&t.columns[c], &s.rows, s.level_count, s.level_rows)?;
+    let x = span(&l.names, k);
+    if x.start <= x.end && x.end <= l.names.bytes.len() {
+        d.tell.cell(&l.names.bytes[x.start..x.end]);
+    }
+    Ok(())
+}
+
+fn mixed(d: &mut Desk, t: &Table, s: &Survey, p: &Pair) -> Result<(), Error>
+    uses alloc
+{
+    call(&mut d, &t, column_of(&s, p.b));
+    d.tell.say(" differs between the levels of ");
+    call(&mut d, &t, column_of(&s, p.a));
+    d.tell.say(" (correlation ratio ");
+    d.tell.coefficient("ratio", p.ratio);
+    strength(&mut d, p.strength);
+    turn(&mut d)?;
+    if p.a < s.fields.fields.len() && p.b < s.fields.fields.len() {
+        let e = ends(&s.fields.fields[p.a], &s.fields.fields[p.b])?;
+        if e.low != e.high {
+            d.tell.say("The medians go from ");
+            median_of(&mut d, &t, &s, &p, "low_median", e.low_median);
+            d.tell.say(" for ");
+            level(&mut d, &t, &s, p.a, e.low)?;
+            d.tell.say(" to ");
+            median_of(&mut d, &t, &s, &p, "high_median", e.high_median);
+            d.tell.say(" for ");
+            level(&mut d, &t, &s, p.a, e.high)?;
+            d.tell.say(". ");
+        }
+    }
+    d.tell.say("Kruskal and Wallis: H = ");
+    d.tell.number("statistic", p.statistic);
+    d.tell.say(", ");
+    evidence(&mut d, &p);
+    cautions(&mut d, &s, &p, t.rows);
+    Ok(())
+}
+
+/// Say a number of a field in the way of its column: a day for a date.
+fn median_of(d: &mut Desk, t: &Table, s: &Survey, p: &Pair, name: &[u8], x: f64)
+    uses alloc
+{
+    let c = column_of(&s, p.b);
+    if c < s.profile.facts.len() && s.profile.facts[c].role == Role::Date {
+        d.tell.day(&name, x);
+    } else {
+        d.tell.number(&name, x);
+    }
+}
+
+/// The cell of a table of two categories that departs most from independence.
+#[derive(Copy)]
+struct Corner {
+    a: usize,
+    b: usize,
+    count: usize,
+    expected: f64,
+}
+
+fn corner(a: &Field, b: &Field) -> Result<Corner, Error>
+    uses alloc
+{
+    let mut best = Corner { a: 0, b: 0, count: 0, expected: 0.0 };
+    let mut most: f64 = 0.0;
+    let t = contingency_present(&a.codes, a.levels, &b.codes, b.levels)?;
+    let all = t.used as% f64;
+    for i in 0..t.row_totals.len() {
+        for j in 0..t.col_totals.len() {
+            let at = i *% t.cols +% j;
+            if i < t.row_totals.len() && at < t.counts.len() && all > 0.0 {
+                let e = t.row_totals[i] as% f64 * (t.col_totals[j] as% f64) / all;
+                let d = f64_abs(t.counts[at] as% f64 - e);
+                let far = if e > 0.0 { d / f64_sqrt(e) } else { 0.0 };
+                if far > most {
+                    most = far;
+                    best = Corner { a: i, b: j, count: t.counts[at], expected: e };
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Count the rows of one cell, and those that independence expects there.
+fn cell(a: &Field, b: &Field, i: usize, j: usize) -> Corner {
+    let mut both: usize = 0;
+    let mut first: usize = 0;
+    let mut second: usize = 0;
+    let mut all: usize = 0;
+    for k in 0..a.codes.len() {
+        if k < b.codes.len() && a.codes[k] < a.levels && b.codes[k] < b.levels {
+            all = all +% 1;
+            if a.codes[k] == i {
+                first = first +% 1;
+            }
+            if b.codes[k] == j {
+                second = second +% 1;
+            }
+            if a.codes[k] == i && b.codes[k] == j {
+                both = both +% 1;
+            }
+        }
+    }
+    let e = if all == 0 { 0.0 } else { first as% f64 * (second as% f64) / all as% f64 };
+    Corner { a: i, b: j, count: both, expected: e }
+}
+
+fn categories(d: &mut Desk, t: &Table, s: &Survey, p: &Pair) -> Result<(), Error>
+    uses alloc
+{
+    call(&mut d, &t, column_of(&s, p.a));
+    d.tell.say(" and ");
+    call(&mut d, &t, column_of(&s, p.b));
+    d.tell.say(" go together (Cramér's V = ");
+    d.tell.coefficient("cramer", p.cramer);
+    strength(&mut d, p.strength);
+    turn(&mut d)?;
+    if p.a < s.fields.fields.len() && p.b < s.fields.fields.len() {
+        let c = corner(&s.fields.fields[p.a], &s.fields.fields[p.b])?;
+        level(&mut d, &t, &s, p.a, c.a)?;
+        d.tell.say(" with ");
+        level(&mut d, &t, &s, p.b, c.b)?;
+        d.tell.say(" is there ");
+        d.tell.counted("together", c.count, "time");
+        d.tell.say(", and independent columns would give ");
+        d.tell.number("expected", c.expected);
+        d.tell.say(". ");
+    }
+    d.tell.say("χ^{2} = ");
+    d.tell.number("statistic", p.statistic);
+    d.tell.say(", ");
+    evidence(&mut d, &p);
+    cautions(&mut d, &s, &p, t.rows);
+    Ok(())
+}
+
+fn gapped(d: &mut Desk, t: &Table, s: &Survey, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= s.pairs.pairs.len() {
+        return Ok(());
+    }
+    let p = s.pairs.pairs[at];
+    if p.a >= s.fields.fields.len() || p.b >= s.fields.fields.len() {
+        return Ok(());
+    }
+    // The question about the gaps and the other variable.
+    let turned = !s.fields.fields[p.a].gap;
+    let g = if turned { p.b } else { p.a };
+    let o = if turned { p.a } else { p.b };
+    if g >= s.fields.fields.len() || o >= s.fields.fields.len() {
+        return Ok(());
+    }
+    about(&mut d, column_of(&s, g))?;
+    about(&mut d, column_of(&s, o))?;
+    call(&mut d, &t, column_of(&s, g));
+    if s.fields.fields[o].gap {
+        d.tell.say(" and ");
+        call(&mut d, &t, column_of(&s, o));
+        let c = cell(&s.fields.fields[g], &s.fields.fields[o], 1, 1);
+        let more = c.count as% f64 >= c.expected;
+        d.tell.either(more, " are missing in the same rows", " are missing in different rows");
+        d.tell.say(" (Cramér's V = ");
+        d.tell.coefficient("cramer", p.cramer);
+        strength(&mut d, p.strength);
+        turn(&mut d)?;
+        d.tell.say("Both are missing in ");
+        d.tell.counted("together", c.count, "row");
+        d.tell.say(", and gaps that have nothing to do with each other would meet in ");
+        d.tell.number("expected", c.expected);
+        d.tell.say(". ");
+    } else if s.fields.fields[o].numeric {
+        let there = of_level(&s.fields.fields[g], &s.fields.fields[o], 0)?;
+        let gone = of_level(&s.fields.fields[g], &s.fields.fields[o], 1)?;
+        if there.len() == 0 || gone.len() == 0 {
+            return Ok(());
+        }
+        let m = median(&there)?;
+        let n = median(&gone)?;
+        d.tell.say(" is missing more often where ");
+        call(&mut d, &t, column_of(&s, o));
+        if n == m {
+            d.tell.say(" differs");
+        } else {
+            d.tell.either(n > m, " is high", " is low");
+        }
+        d.tell.say(" (correlation ratio ");
+        d.tell.coefficient("ratio", p.ratio);
+        strength(&mut d, p.strength);
+        turn(&mut d)?;
+        d.tell.say("Where it is missing the median of ");
+        call(&mut d, &t, column_of(&s, o));
+        d.tell.say(" is ");
+        gap_median(&mut d, &t, &s, o, "median_missing", n);
+        d.tell.say(", and elsewhere ");
+        gap_median(&mut d, &t, &s, o, "median_present", m);
+        d.tell.say(". ");
+    } else {
+        d.tell.say(" is missing more often for some levels of ");
+        call(&mut d, &t, column_of(&s, o));
+        d.tell.say(" (Cramér's V = ");
+        d.tell.coefficient("cramer", p.cramer);
+        strength(&mut d, p.strength);
+        turn(&mut d)?;
+        shares(&mut d, &t, &s, g, o)?;
+    }
+    d.tell.say("The rows without gaps are thus not like the whole table. ");
+    sentence_evidence(&mut d, &p);
+    cautions(&mut d, &s, &p, t.rows);
+    Ok(())
+}
+
+fn sentence_evidence(d: &mut Desk, p: &Pair)
+    uses alloc
+{
+    d.tell.say("Adjusted ");
+    d.tell.chance("adjusted", p.adjusted);
+    d.tell.say(", ");
+    d.tell.counted("rows", p.rows, "row");
+    d.tell.say(".");
+    d.tell.keep("chance", p.chance);
+    d.tell.keep("strength", p.strength);
+}
+
+fn gap_median(d: &mut Desk, t: &Table, s: &Survey, o: usize, name: &[u8], x: f64)
+    uses alloc
+{
+    let c = column_of(&s, o);
+    if c < s.profile.facts.len() && s.profile.facts[c].role == Role::Date {
+        d.tell.day(&name, x);
+    } else {
+        d.tell.number(&name, x);
+    }
+}
+
+/// Say in which level of a category the largest and the smallest share of cells is missing.
+fn shares(d: &mut Desk, t: &Table, s: &Survey, g: usize, o: usize) -> Result<(), Error>
+    uses alloc
+    requires g < s.fields.fields.len() && o < s.fields.fields.len()
+{
+    let mut low: usize = 0;
+    let mut high: usize = 0;
+    let mut least: f64 = 2.0;
+    let mut most: f64 = -1.0;
+    for k in 0..s.fields.fields[o].levels {
+        let gone = cell(&s.fields.fields[g], &s.fields.fields[o], 1, k).count;
+        let there = cell(&s.fields.fields[g], &s.fields.fields[o], 0, k).count;
+        if gone +% there > 0 {
+            let share = gone as% f64 / (gone +% there) as% f64;
+            if share < least {
+                least = share;
+                low = k;
+            }
+            if share > most {
+                most = share;
+                high = k;
+            }
+        }
+    }
+    part(&mut d, &s, g, o, high, "most_missing");
+    d.tell.say(" of the cells are missing for ");
+    level(&mut d, &t, &s, o, high)?;
+    d.tell.say(", and ");
+    part(&mut d, &s, g, o, low, "least_missing");
+    d.tell.say(" for ");
+    level(&mut d, &t, &s, o, low)?;
+    d.tell.say(". ");
+    Ok(())
+}
+
+fn part(d: &mut Desk, s: &Survey, g: usize, o: usize, k: usize, name: &[u8])
+    uses alloc
+    requires g < s.fields.fields.len() && o < s.fields.fields.len()
+{
+    let gone = cell(&s.fields.fields[g], &s.fields.fields[o], 1, k).count;
+    let there = cell(&s.fields.fields[g], &s.fields.fields[o], 0, k).count;
+    d.tell.percent(&name, gone, gone +% there);
+}
+
+fn far(d: &mut Desk, t: &Table, s: &Survey, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    if c >= s.summaries.len() {
+        return Ok(());
+    }
+    about(&mut d, c)?;
+    let v = s.summaries[c];
+    d.tell.counted("far", v.far, "value");
+    d.tell.say(" of ");
+    call(&mut d, &t, c);
+    if is_nan(v.far_value) {
+        d.tell.say(" lie far from the rest");
+    } else {
+        // One value, or the same one again and again, such as -999.
+        d.tell.either(v.far == 1, " is ", " are ");
+        d.tell.number("far_value", v.far_value);
+        d.tell.say(", far from the rest");
+    }
+    turn(&mut d)?;
+    if v.far > 1 && !is_nan(v.far_value) {
+        d.tell.say(
+            "They are all alike, as if the number stood for a missing value. If so, name it with the option --missing. ",
+        );
+    }
+    d.tell.say("More than three interquartile ranges beyond the quartiles, among ");
+    d.tell.counted("rows", v.used, "value");
+    d.tell.say(". The mean is ");
+    d.tell.number("mean", v.mean);
+    d.tell.say(" and the median ");
+    d.tell.number("median", v.median);
+    d.tell.say(". The standard deviation is ");
+    d.tell.number("deviation", v.deviation);
+    d.tell.say(", and an estimate that such values do not move is ");
+    d.tell.number("robust_deviation", v.robust);
+    d.tell.say(".");
+    Ok(())
+}
+
+fn repeated(d: &mut Desk, t: &Table, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    d.tell.counted("repeated", n, "row");
+    d.tell.either(n == 1, " repeats an earlier one", " repeat earlier ones");
+    turn(&mut d)?;
+    d.tell.say("That is ");
+    d.tell.percent("share", n, t.rows);
+    d.tell.say(
+        " of the table, alike in every column. They count again in everything that follows.",
+    );
+    Ok(())
+}
+
+fn absent(d: &mut Desk, t: &Table, s: &Survey, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    if c >= s.profile.facts.len() {
+        return Ok(());
+    }
+    about(&mut d, c)?;
+    call(&mut d, &t, c);
+    let n = s.profile.facts[c].missing;
+    if n == t.rows {
+        d.tell.say(" has no value at all");
+        turn(&mut d)?;
+        d.tell.say("All ");
+        d.tell.counted("missing", n, "cell");
+        d.tell.say(" are missing.");
+        return Ok(());
+    }
+    d.tell.say(" has no value in ");
+    d.tell.percent("share", n, t.rows);
+    d.tell.say(" of the rows");
+    turn(&mut d)?;
+    d.tell.counted("missing", n, "cell");
+    d.tell.either(n == 1, " is", " are");
+    d.tell.say(" missing, and ");
+    d.tell.count("present", s.profile.facts[c].present);
+    d.tell.say(" are there.");
+    Ok(())
+}
+
+fn constant(d: &mut Desk, t: &Table, s: &Survey, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    if c >= s.profile.facts.len() || c >= t.columns.len() {
+        return Ok(());
+    }
+    about(&mut d, c)?;
+    let f = s.profile.facts[c];
+    call(&mut d, &t, c);
+    d.tell.say(" is ");
+    let l = levels(&t.columns[c], &s.rows, 2, 1)?;
+    let x = span(&l.names, 0);
+    if x.start <= x.end && x.end <= l.names.bytes.len() {
+        d.tell.cell(&l.names.bytes[x.start..x.end]);
+    }
+    if f.distinct == 1 {
+        d.tell.either(f.missing == 0, " in every row", " wherever it has a value");
+        turn(&mut d)?;
+        d.tell.say("It cannot tell ");
+        d.tell.counted("rows", f.present, "row");
+        d.tell.say(" apart.");
+        return Ok(());
+    }
+    d.tell.say(" in ");
+    d.tell.percent("share", f.heaviest, f.present);
+    d.tell.say(" of the rows with a value");
+    turn(&mut d)?;
+    d.tell.say("The other ");
+    d.tell.counted("others", f.present -% f.heaviest, "row");
+    d.tell.say(" hold ");
+    d.tell.counted("other_values", f.distinct -% 1, "other value");
+    d.tell.say(".");
+    Ok(())
+}
+
+/// The names of the columns of the first `most` of some fields, with commas and `and` before the last
+/// one. The rest are counted.
+fn names(d: &mut Desk, t: &Table, s: &Survey, fields: &[usize], most: usize)
+    uses alloc
+{
+    let all = fields.len();
+    for i in 0..fields.len() {
+        if i < most {
+            if i > 0 {
+                d.tell.either(i +% 1 == all, " and ", ", ");
+            }
+            call(&mut d, &t, column_of(&s, fields[i]));
+        }
+    }
+    if all > most {
+        d.tell.say(" and ");
+        d.tell.counted("others", all - most, "other column");
+    }
+}
+
+/// Columns that all go together.
+fn together(d: &mut Desk, t: &Table, s: &Survey, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= s.blocks.len() || s.blocks[at].pair >= s.pairs.pairs.len() {
+        return Ok(());
+    }
+    let n = s.blocks[at].fields.len();
+    for i in 0..n {
+        if i < s.blocks[at].fields.len() {
+            about(&mut d, column_of(&s, s.blocks[at].fields[i]))?;
+        }
+    }
+    names(&mut d, &t, &s, &s.blocks[at].fields, if n > 5 { 4 } else { 5 });
+    d.tell.say(" all go together (|ρ| from ");
+    d.tell.coefficient("least", s.blocks[at].least);
+    d.tell.say(" to ");
+    d.tell.coefficient("most", s.blocks[at].most);
+    strength(&mut d, s.blocks[at].least);
+    turn(&mut d)?;
+    let p = s.pairs.pairs[s.blocks[at].pair];
+    d.tell.say("Any two of the ");
+    d.tell.count("columns", n);
+    d.tell.say(" columns are a finding by Spearman's ρ, with an adjusted ");
+    d.tell.chance("adjusted", s.blocks[at].adjusted);
+    d.tell.say(" at most. The strongest pair is ");
+    call(&mut d, &t, column_of(&s, p.a));
+    d.tell.say(" and ");
+    call(&mut d, &t, column_of(&s, p.b));
+    d.tell.say(", from ");
+    d.tell.counted("rows", p.rows, "row");
+    d.tell.say(".");
+    let m = s.blocks[at].against.len();
+    if m > 0 && s.blocks[at].fields.len() > 0 {
+        d.tell.say(" ");
+        names(&mut d, &t, &s, &s.blocks[at].against, 5);
+        d.tell.either(m == 1, " is lower where ", " are lower where ");
+        call(&mut d, &t, column_of(&s, s.blocks[at].fields[0]));
+        d.tell.say(" is higher.");
+    }
+    Ok(())
+}
+
+/// Rows that several rules flag.
+fn strange(d: &mut Desk, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    let n = s.shape.strange.rows.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let some = if n > 5 { 5 } else { n };
+    let mut places: Vec<usize> = vec_new();
+    for i in 0..some {
+        if i < s.shape.strange.rows.len() {
+            push(&mut places, s.shape.strange.rows[i].row)?;
+        }
+    }
+    if n > some {
+        d.tell.counted("flagged", n, "row");
+        d.tell.say(" stand out from the others, most of all ");
+        these(&mut d, &s.rows, &places, some);
+    } else {
+        d.tell.either(n == 1, "One row stands", "Some rows stand");
+        d.tell.say(" out from the others: ");
+        these(&mut d, &s.rows, &places, some);
+    }
+    turn(&mut d)?;
+    let o = s.shape.strange.rows[0];
+    d.tell.say("Row ");
+    if o.row < s.rows.len() {
+        d.tell.count("first", s.rows[o.row] +% 1);
+    }
+    d.tell.say(" is flagged by ");
+    d.tell.count("rules", o.rules);
+    d.tell.say(" of the ");
+    d.tell.count("voters", voters(&s.shape.strange));
+    d.tell.say(" rules for outliers that could be used. ");
+    if o.columns == 0 {
+        d.tell.say("None of its numbers is rare by itself. They are rare together.");
+    } else {
+        d.tell.say("Its number ");
+        d.tell.number("value", o.value);
+        d.tell.say(" in ");
+        call(&mut d, &t, column_of(&s, o.field));
+        d.tell.say(" is far from the others");
+        if o.columns > 1 {
+            d.tell.say(", and so are numbers in ");
+            d.tell.counted("columns_too", o.columns -% 1, "more column");
+        }
+        d.tell.say(".");
+    }
+    if n > 3 && n > s.rows.len() / 50 {
+        d.tell.say(" So many may be the nature of a column, such as a long tail, and no mistakes.");
+    }
+    d.tell.say(" One flag means little: ");
+    d.tell.counted("any", s.shape.strange.any, "row");
+    d.tell.either(s.shape.strange.any == 1, " has", " have");
+    d.tell.say(" at least one.");
+    Ok(())
+}
+
+/// The places of the largest numbers, at most `most`, of equal ones the first.
+fn largest(v: &[f64], most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..v.len() {
+        push(&mut keys, order_key(0.0 - v[i]))?;
+    }
+    let order = argsort(&keys)?;
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        if k < most && k < order.len() {
+            push(&mut out, order[k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The names of the columns at some places among the fields of a cloud, which the finding is about.
+fn chosen(d: &mut Desk, t: &Table, s: &Survey, fields: &[usize], places: &[usize]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for k in 0..places.len() {
+        if places[k] < fields.len() {
+            if k > 0 {
+                d.tell.either(k +% 1 == places.len(), " and ", ", ");
+            }
+            let c = column_of(&s, fields[places[k]]);
+            about(&mut d, c)?;
+            call(&mut d, &t, c);
+        }
+    }
+    Ok(())
+}
+
+/// Groups of rows.
+fn grouped(d: &mut Desk, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    if s.shape.clumps.len() == 0 || s.shape.clumps[0].groups.len() == 0 {
+        return Ok(());
+    }
+    let n = s.shape.clumps[0].groups[0].sizes.len();
+    d.tell.say("The rows form ");
+    d.tell.counted("groups", n, "group");
+    d.tell.say(" of ");
+    for i in 0..n {
+        if i < s.shape.clumps[0].groups[0].sizes.len() {
+            if i > 0 {
+                d.tell.either(i +% 1 == n, " and ", ", ");
+            }
+            let mut name = Buffer::new();
+            name.text("size_");
+            name.uint(i as u64 +% 1);
+            d.tell.count(&name.data, s.shape.clumps[0].groups[0].sizes[i]);
+        }
+    }
+    d.tell.say(" rows");
+    let g = s.shape.clumps[0].groups[0].count;
+    if g >= 2 && g - 2 < s.shape.clumps[0].groups[0].silhouettes.len() {
+        d.tell.say(" (mean silhouette ");
+        d.tell.coefficient("silhouette", s.shape.clumps[0].groups[0].silhouettes[g - 2]);
+        d.tell.say(")");
+    }
+    turn(&mut d)?;
+    let order = largest(&s.shape.clumps[0].groups[0].between, 3)?;
+    d.tell.say("They differ most in ");
+    chosen(&mut d, &t, &s, &s.shape.fine.fields, &order)?;
+    d.tell.say(". The first components of ");
+    d.tell.counted("columns", s.shape.fine.fields.len(), "column");
+    d.tell.say(" do not all have a single peak: adjusted ");
+    d.tell.chance("adjusted", s.shape.clumps[0].chance);
+    d.tell.say(" by the dip test, ");
+    d.tell.counted("rows", s.shape.fine.rows.len(), "row");
+    d.tell.say(".");
+    if s.shape.clumps[0].gaps.len() > 0 {
+        let k = s.shape.clumps[0].gaps[0].count;
+        if k > 1 {
+            d.tell.say(" The gap statistic also speaks for groups: ");
+            d.tell.count("gap", k);
+            d.tell.say(".");
+        } else {
+            d.tell.say(" The gap statistic sees only one group, so they are not well apart.");
+        }
+    }
+    Ok(())
+}
+
+/// A column with more than one peak.
+fn peaked(d: &mut Desk, t: &Table, s: &Survey, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= s.shape.peaks.len() {
+        return Ok(());
+    }
+    let p = s.shape.peaks[at];
+    let c = column_of(&s, p.field);
+    about(&mut d, c)?;
+    call(&mut d, &t, c);
+    d.tell.say(" has more than one peak");
+    turn(&mut d)?;
+    d.tell.say("Cut in two where that leaves the least variance, ");
+    d.tell.counted("lower_rows", p.parting.lower.count, "value");
+    d.tell.say(" have the median ");
+    d.tell.number("lower_median", p.parting.lower.median);
+    d.tell.say(" and ");
+    d.tell.counted("upper_rows", p.parting.upper.count, "value");
+    d.tell.say(" the median ");
+    d.tell.number("upper_median", p.parting.upper.median);
+    d.tell.say(". The dip is ");
+    d.tell.number("dip", p.dip.value);
+    d.tell.say(", adjusted ");
+    d.tell.chance("adjusted", p.adjusted);
+    d.tell.say(".");
+    Ok(())
+}
+
+/// Few components that say much.
+fn condensed(d: &mut Desk, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    if s.shape.components.len() == 0 {
+        return Ok(());
+    }
+    let n = s.shape.components[0].noise.count;
+    d.tell.counted("components", n, "component");
+    d.tell.either(n == 1, " holds ", " hold ");
+    if n > 0 && n <= s.shape.components[0].pca.running.len() {
+        d.tell.portion("running_share", s.shape.components[0].pca.running[n - 1]);
+    }
+    d.tell.say(" of the variance of ");
+    d.tell.counted("columns", s.shape.wide.fields.len(), "column");
+    d.tell.say(" of numbers");
+    turn(&mut d)?;
+    d.tell.either(n == 1, "It varies", "They vary");
+    d.tell.say(
+        " more than the components of independent columns would. The largest weights in the first one are those of ",
+    );
+    let first = ml_matrix::column(&s.shape.components[0].pca.loadings, 0)?;
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..first.len() {
+        if i < first.len() {
+            push(&mut sizes, f64_abs(first[i]))?;
+        }
+    }
+    let order = largest(&sizes, 3)?;
+    chosen(&mut d, &t, &s, &s.shape.wide.fields, &order)?;
+    d.tell.say(". ");
+    d.tell.counted("rows", s.shape.wide.rows.len(), "row");
+    d.tell.say(" have all of these columns.");
+    Ok(())
+}

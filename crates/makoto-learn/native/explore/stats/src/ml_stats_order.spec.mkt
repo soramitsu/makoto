@@ -1,0 +1,63 @@
+use ml_error::Error;
+use ml_vec::within;
+
+/// Order statistics by selection, and sorting. Nothing here checks for NaN: the slices hold
+/// finite numbers, and a NaN leaves an unspecified order. The functions of `ml_stats_quantile`
+/// check their data.
+///
+/// Selection moves elements within the slice and allocates nothing. A pass over `n` elements
+/// divides them at a pivot, which is taken from a sorted sample of up to 127 of them at evenly
+/// spaced places. In 9,360 searches, over 13 shapes of the test data, nine ranks and 100 to
+/// 100,000 values, finding one rank visited 1.5 `n` elements on average. The most was 3.0 `n`
+/// from 1,000 values on and 6.5 `n` for 100 values, and no search took more than 12 passes. After
+/// 64 passes the rest is sorted by a heap, so no input takes more than about `64 n + n log2 n`
+/// steps. The choices depend on the data and not on chance.
+
+/// Move the element of rank `k` (counted from 0) to `xs[k]`, no larger element before it and no
+/// smaller one after it, and return it.
+pub fn select(xs: &mut [f64], k: usize) -> f64
+    requires k < xs.len()
+    ensures xs.len() == old(xs).len();
+
+/// `select` with another number of passes before the heap takes over. The result is the same. It
+/// is public so that the tests reach the heap.
+pub fn select_within(xs: &mut [f64], k: usize, passes: u32) -> f64
+    requires k < xs.len()
+    ensures xs.len() == old(xs).len();
+
+/// Move the element of every rank in `ranks` to its place as `select` does. The ranks must
+/// increase strictly and lie below `xs.len()`. For `m` ranks this takes about `log2 m` times the
+/// work of one, at most.
+pub fn select_all(xs: &mut [f64], ranks: &[usize])
+    ensures xs.len() == old(xs).len();
+
+/// Sort finite numbers in increasing order in place, by quicksort with the pivots of `select`.
+/// No allocation. Equal numbers cannot be told apart, except that zeros of both signs may stay
+/// mixed. Add 0 to every element first to make all zeros positive.
+pub fn sort(xs: &mut [f64])
+    ensures xs.len() == old(xs).len();
+
+/// `sort` with another depth of recursion before the heap takes over.
+pub fn sort_within(xs: &mut [f64], depth: u32)
+    ensures xs.len() == old(xs).len();
+
+/// A sorted copy of finite data, with positive zeros.
+pub fn sorted(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    };
+
+/// The indices that visit finite data in increasing order. Equal values, zeros of both signs
+/// among them, keep the order of their indices.
+pub fn order(xs: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, xs.len()),
+        Err(_) => true,
+    };

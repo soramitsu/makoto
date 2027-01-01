@@ -1,0 +1,181 @@
+// A guarded lookup that is learned from sorted keys: a stride predicts the
+// rank of a key. The prediction is answered only when it hits a key without
+// an equal neighbor. Everything else is left to the teacher.
+//
+// Interface
+//   train(p, teacher, target, o, params, problem) -> Fit
+//                         the stride for the keys of o.keys. None with the
+//                         reason of a refusal. For a target that does not
+//                         exist yet `target` is the teacher
+//   body(f)               the new body of the target. It names the two
+//                         parameters and calls the teacher. There is one
+//                         candidate, without a helper and without a variant
+//                         for the native compiler
+//   probes(f)             the queries of the comparison: every key of f.data
+//                         and both ends of u32, sorted and distinct
+//   measured(f)           the queries of a native measurement: the same ones
+//                         in the order of the keys, with repetitions
+//   model(d, f)           the `model` of the report
+//   validation(d, f, c)   its `validation`, for a comparison of llook_probe
+//   put_name(out, teacher, target, f), put_summary(out, f, c)
+//                         the lines of the command about them
+//
+// The keys that a comparison uses are the first PROBE_KEYS of the file, which
+// keeps the checked contracts small. The stride comes from all keys.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use lpkg_options::Options;
+use std::byte_index::compare;
+
+pub const PROBE_KEYS: usize = 32;
+const LARGEST: u64 = 4294967295;
+
+pub struct Fit {
+    pub divisor: u64,
+    // All keys, those without an equal one, and the ones whose rank the
+    // stride predicts.
+    pub keys: usize, pub unique: usize, pub hits: usize,
+    // The digest of the file.
+    pub source: Vec<u8>,
+    pub data: Vec<u64>,
+    code: Vec<u8>,
+}
+
+#[derive(Copy)]
+pub struct Comparison { pub queries: usize, pub teacher_steps: u64, pub candidate_steps: u64 }
+
+fn all_tied(keys: &[u64]) -> bool {
+    let n = keys.len();
+    for i in 0usize..n {
+        if (i == 0 || keys[i-1] != keys[i]) && (i+1 == n || keys[i+1] != keys[i]) { return false; }
+    }
+    true
+}
+
+fn fitted(keys: &[u64], problem: &mut Vec<u8>) -> Option<stride::Model> uses alloc {
+    match stride::fit(&keys) { Some(m) => { return Some(m); }, None => {}, }
+    if all_tied(&keys) { put(&mut problem,b"lookup fitting needs at least one observed rank"); }
+    else { put(&mut problem,b"no positive u32 stride predicts any observed rank"); }
+    None
+}
+
+// $ is the rank, # the keys, @ the wanted key, % the stride and ~ the teacher.
+const BODY: [u8; 264] = b"{\n    let $ = (@ / %) as usize;\n    if $ < #.len() && #[$] == @ {\n        // Let the original search choose between duplicates.\n        if ($ == 0 || #[$ - 1] != @) && ($ + 1 == #.len() || #[$ + 1] != @) {\n            return Some($);\n        }\n    }\n    ~(&#, @)\n}";
+
+// A parameter may have the name of the teacher, since a call names a function.
+fn drawn(template: &[u8], keys: &[u8], wanted: &[u8], teacher: &[u8], divisor: u64) -> Vec<u8> uses alloc {
+    let mut rank = cert_text::copy(b"k");
+    while compare(&rank,&keys) == 0 || compare(&rank,&wanted) == 0 || compare(&rank,&teacher) == 0 { cert_text::byte(&mut rank,95); }
+    let mut out: Vec<u8> = vec_new();
+    let mut from = 0usize;
+    for i in 0usize..template.len() {
+        let b = template[i];
+        if b != 36 && b != 35 && b != 64 && b != 37 && b != 126 { continue; }
+        put(&mut out,&template[from..i]);
+        from = i+1;
+        if b == 36 { put(&mut out,&rank); }
+        else if b == 35 { put(&mut out,&keys); }
+        else if b == 64 { put(&mut out,&wanted); }
+        else if b == 37 { cert_text::number(&mut out,divisor); }
+        else { put(&mut out,&teacher); }
+    }
+    put(&mut out,&template[from..template.len()]);
+    out
+}
+
+fn short_name(p: &Image, fid: usize) -> Vec<u8> uses alloc {
+    let name = image::get(&p,llook_signature::func(&p,fid),core_ids::FUNC_NAME);
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_text(&p,image::get(&p,name,core_ids::QNAME_NAME),&mut out);
+    out
+}
+
+pub fn train(p: &Image, teacher: usize, target: usize, o: &Options, params: &List, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    if problem.len() != 0 || !llook_signature::eligible(&p,target,&mut problem) || !llook_signature::eligible(&p,teacher,&mut problem)
+        || !llook_signature::same_contract(&p,teacher,target,&mut problem) { return None; }
+    let k = llook_keys::read(&o.keys,&mut problem)?;
+    let m = fitted(&k.values,&mut problem)?;
+    if cert_text::entries(&params) != 2 { put(&mut problem,b"a guarded lookup has two parameters"); return None; }
+    let keys = cert_text::entry(&params,0);
+    let wanted = cert_text::entry(&params,1);
+    let name = short_name(&p,teacher);
+    let code = drawn(&BODY,&keys,&wanted,&name,m.divisor);
+    let mut data: Vec<u64> = vec_new();
+    let n = if k.values.len() < PROBE_KEYS { k.values.len() } else { PROBE_KEYS };
+    for i in 0usize..n { core_types::append(&mut data,k.values[i]); }
+    let source = cert_text::copy(&k.digest);
+    Some(Fit { divisor: m.divisor, keys: k.values.len(), unique: m.unique, hits: m.hits, source: source, data: data, code: code })
+}
+
+pub fn body(f: &Fit) -> Vec<u8> uses alloc { cert_text::copy(&f.code) }
+
+pub fn probes(f: &Fit) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    core_types::append(&mut out,0);
+    for i in 0usize..f.data.len() { if f.data[i] > out[out.len()-1] { core_types::append(&mut out,f.data[i]); } }
+    if out[out.len()-1] < LARGEST { core_types::append(&mut out,LARGEST); }
+    out
+}
+
+pub fn measured(f: &Fit) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..f.data.len() { core_types::append(&mut out,f.data[i]); }
+    core_types::append(&mut out,0);
+    core_types::append(&mut out,LARGEST);
+    out
+}
+
+pub fn model(d: &mut Doc, f: &Fit) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,root,b"family",b"guarded-rank");
+    cert_value::put_integer(&mut d,root,b"divisor",f.divisor as i64);
+    cert_value::put_integer(&mut d,root,b"observations",f.unique as i64);
+    cert_value::put_text(&mut d,root,b"keys_digest",&f.source);
+    root
+}
+
+pub fn validation(d: &mut Doc, f: &Fit, c: &Comparison) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,root,b"inputs",f.keys as i64);
+    cert_value::put_integer(&mut d,root,b"direct_hits",f.hits as i64);
+    cert_value::put_integer(&mut d,root,b"probe_keys",f.data.len() as i64);
+    cert_value::put_integer(&mut d,root,b"probe_queries",c.queries as i64);
+    cert_value::put_integer(&mut d,root,b"teacher_steps",c.teacher_steps as i64);
+    cert_value::put_integer(&mut d,root,b"candidate_steps",c.candidate_steps as i64);
+    root
+}
+
+fn digits(n: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,n);
+    out
+}
+
+pub fn put_name(out: &mut Vec<u8>, teacher: &[u8], target: &[u8], f: &Fit) uses alloc {
+    let divisor = digits(f.divisor);
+    let words = fill(b"{} \xe2\x86\x92 {} using guarded-rank with divisor {}\n",&teacher,&target,&divisor);
+    put(&mut out,&words);
+}
+
+pub fn put_summary(out: &mut Vec<u8>, f: &Fit, c: &Comparison) uses alloc {
+    let hits = digits(f.hits as u64);
+    let keys = digits(f.keys as u64);
+    let first = fill(b"{} direct predictions out of {} training keys\n",&hits,&keys,b"");
+    put(&mut out,&first);
+    let queries = digits(c.queries as u64);
+    let prefix = digits(f.data.len() as u64);
+    let second = fill(b"Compared {} queries over the first {} keys. The proof covers the declared contract.\n",&queries,&prefix,b"");
+    put(&mut out,&second);
+    let before = digits(c.teacher_steps);
+    let after = digits(c.candidate_steps);
+    let third = fill(b"Interpreter steps on validation inputs: {} \xe2\x86\x92 {}.\n",&before,&after,b"");
+    put(&mut out,&third);
+}
+
+// The value of a model that an attempt does not have.
+pub fn none() -> Fit uses alloc {
+    Fit { divisor: 0, keys: 0, unique: 0, hits: 0, source: vec_new(), data: vec_new(), code: vec_new() }
+}

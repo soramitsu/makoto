@@ -1,0 +1,627 @@
+// Checks of `ml_select_table`.
+//
+//     select_table_tests DIRECTORY    check a few cases with known answers
+//     select_table_tests < REQUESTS   answer requests, which `verify.py` compares
+//
+// A request is its number, the count of its words and the words, each word a big-endian number of
+// eight bytes. The answer is the count of its words and the words.
+
+mod ml_check;
+mod ml_error;
+mod ml_matrix;
+mod ml_random;
+mod ml_select_design;
+mod ml_select_target;
+mod ml_table;
+mod ml_table_dense;
+mod ml_texts;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_random::{Rng, seeded};
+use ml_select_design::{Coding, Design, Encoder, Source, Unseen, design, encoder};
+use ml_select_target::{Classes, classes_at, numbers_at};
+use ml_table::{Column, Table, categories, fitted, integers, masked, real_column, sealed, texts};
+use ml_table_dense::Gaps;
+use ml_texts::{Texts, append, none, readable, span};
+use ml_vec::{filled, identity, push};
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 && serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The next word of the input, or `None` at its end.
+fn next_word() -> Option<u64>
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        match read_byte() {
+            Some(d) => {
+                b = (b <<% 8) | (d as u64);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    Some(b)
+}
+
+fn show_word(x: u64)
+    uses io
+{
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((x >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// Answer requests until the input ends. False when there was none.
+fn serve() -> bool
+    uses io, alloc
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match next_word() {
+            None => {
+                return any;
+            }
+            Some(op) => {
+                any = true;
+                let words = arguments();
+                match words {
+                    Ok(w) => respond(op, &w),
+                    Err(_) => show_word(0),
+                }
+            }
+        }
+    }
+    any
+}
+
+fn arguments() -> Result<Vec<u64>, Error>
+    uses io, alloc
+{
+    let mut w: Vec<u64> = vec_new();
+    match next_word() {
+        None => {}
+        Some(n) => {
+            for _i in 0..n {
+                match next_word() {
+                    Some(x) => push(&mut w, x)?,
+                    None => {
+                        return Ok(w);
+                    }
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn respond(op: u64, w: &[u64])
+    uses io, alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    let done = answer(op, &w, &mut out);
+    match done {
+        Ok(_) => {
+            show_word(out.len() as u64);
+            for i in 0..out.len() {
+                show_word(out[i]);
+            }
+        }
+        Err(_) => show_word(0),
+    }
+}
+
+fn answer(op: u64, w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let mut own = Words { w: ml_vec::copied(&w)?, at: 0 };
+    if op == 1 {
+        return of_encoder(&mut own, &mut out);
+    }
+    if op == 2 {
+        return of_target(&mut own, &mut out);
+    }
+    if op == 3 {
+        return timed(&mut own, &mut out);
+    }
+    Err(Error::Domain)
+}
+
+/// Words and the place of the next one.
+struct Words {
+    w: Vec<u64>,
+    at: usize,
+}
+
+impl Words {
+    /// The next word, or 0 past the end.
+    fn next(&mut self) -> u64 {
+        let i = self.at;
+        self.at = i +% 1;
+        if i < self.w.len() { self.w[i] } else { 0 }
+    }
+}
+
+/// A list of numbers with its length first.
+fn list(w: &mut Words) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let n = w.next();
+    for _i in 0..n {
+        let x = w.next();
+        push(&mut out, x as usize)?;
+    }
+    Ok(out)
+}
+
+/// Bytes with their number first.
+fn bytes(w: &mut Words) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let n = w.next();
+    for _i in 0..n {
+        let x = w.next();
+        push(&mut out, (x & 0xff) as u8)?;
+    }
+    Ok(out)
+}
+
+fn flags(w: &mut Words, n: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for _i in 0..n {
+        let x = w.next();
+        push(&mut out, x == 1)?;
+    }
+    Ok(out)
+}
+
+fn some_texts(w: &mut Words, n: usize) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut out = none();
+    for _i in 0..n
+        invariant readable(out)
+    {
+        let x = bytes(&mut w)?;
+        append(&mut out, &x)?;
+    }
+    Ok(out)
+}
+
+fn some_reals(w: &mut Words, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let x = w.next();
+        push(&mut out, f64_from_bits(x))?;
+    }
+    Ok(out)
+}
+
+fn some_integers(w: &mut Words, n: usize) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for _i in 0..n {
+        let x = w.next();
+        push(&mut out, x as% i64)?;
+    }
+    Ok(out)
+}
+
+fn some_codes(w: &mut Words, n: usize) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    for _i in 0..n {
+        let x = w.next();
+        push(&mut out, x as% u32)?;
+    }
+    Ok(out)
+}
+
+/// The cells of a column, all present.
+fn cells(w: &mut Words, kind: u64, name: &[u8], n: usize) -> Result<Column, Error>
+    uses alloc
+{
+    if kind == 0 {
+        let x = some_reals(&mut w, n)?;
+        return ml_table::reals(&name, x);
+    }
+    if kind == 1 {
+        let x = some_integers(&mut w, n)?;
+        return integers(&name, x);
+    }
+    if kind == 2 {
+        let x = flags(&mut w, n)?;
+        return ml_table::booleans(&name, x);
+    }
+    if kind == 3 {
+        let x = some_texts(&mut w, n)?;
+        return texts(&name, x);
+    }
+    let many = w.next();
+    let labels = some_texts(&mut w, many as usize)?;
+    let codes = some_codes(&mut w, n)?;
+    categories(&name, codes, labels)
+}
+
+/// Words: kind, name, a flag for each row, the cells.
+fn some_column(w: &mut Words, n: usize) -> Result<Column, Error>
+    uses alloc
+{
+    let kind = w.next();
+    let name = bytes(&mut w)?;
+    let present = flags(&mut w, n)?;
+    let c = cells(&mut w, kind, &name, n)?;
+    let whole = fitted(c, n)?;
+    masked(whole, &present)
+}
+
+/// Words: rows, number of columns, the columns.
+fn some_table(w: &mut Words) -> Result<Table, Error>
+    uses alloc
+{
+    let rows = w.next();
+    let cols = w.next();
+    let mut columns: Vec<Column> = vec_new();
+    for _j in 0..cols {
+        let c = some_column(&mut w, rows as usize)?;
+        push(&mut columns, c)?;
+    }
+    sealed(Table { rows: rows as usize, columns: columns })
+}
+
+fn coding_of(k: u64) -> Coding {
+    if k == 0 {
+        return Coding::OneHot;
+    }
+    if k == 1 { Coding::LessFirst } else { Coding::Ordinal }
+}
+
+fn unseen_of(k: u64) -> Unseen {
+    if k == 0 {
+        return Unseen::Refuse;
+    }
+    if k == 1 { Unseen::Other } else { Unseen::Missing }
+}
+
+fn gaps_of(k: u64) -> Gaps {
+    if k == 0 {
+        return Gaps::Refuse;
+    }
+    if k == 1 {
+        return Gaps::Drop;
+    }
+    if k == 2 {
+        return Gaps::Mean;
+    }
+    if k == 3 {
+        return Gaps::Median;
+    }
+    if k == 4 { Gaps::Fixed(-7.5) } else { Gaps::Keep }
+}
+
+fn code(e: Error) -> u64 {
+    match e {
+        Error::Shape => 1,
+        Error::Domain => 2,
+        Error::Limit => 3,
+        _ => 4,
+    }
+}
+
+fn put_sizes(out: &mut Vec<u64>, x: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as u64)?;
+    }
+    Ok(())
+}
+
+fn put_bytes(out: &mut Vec<u64>, x: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as u64)?;
+    }
+    Ok(())
+}
+
+fn put_names(out: &mut Vec<u64>, x: &Vec<Vec<u8>>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        put_bytes(&mut out, &x[i])?;
+    }
+    Ok(())
+}
+
+fn put_reals(out: &mut Vec<u64>, x: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, f64_to_bits(x[i]))?;
+    }
+    Ok(())
+}
+
+/// Each source as its column and its level plus 1, or 0 for none.
+fn put_sources(out: &mut Vec<u64>, x: &[Source]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i].column as u64)?;
+        let level = match x[i].level {
+            None => 0,
+            Some(l) => l as u64 +% 1,
+        };
+        push(&mut out, level)?;
+    }
+    Ok(())
+}
+
+fn put_texts(out: &mut Vec<u64>, t: &Texts) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, t.spans.len() as u64 +% 1)?;
+    for i in 0..t.spans.len() {
+        let at = span(&t, i);
+        put_bytes(&mut out, &t.bytes[at.start..at.end])?;
+    }
+    Ok(())
+}
+
+/// The levels of each chosen column: 0 for none, or their number plus 1 and the texts.
+fn put_levels(out: &mut Vec<u64>, e: &Encoder) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, e.levels.len() as u64)?;
+    for i in 0..e.levels.len() {
+        match e.levels[i] {
+            None => push(&mut out, 0)?,
+            Some(t) => put_texts(&mut out, &t)?,
+        }
+    }
+    Ok(())
+}
+
+fn put_design(out: &mut Vec<u64>, d: &Design) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, d.x.rows as u64)?;
+    push(&mut out, d.x.cols as u64)?;
+    put_reals(&mut out, &d.x.data)?;
+    put_sizes(&mut out, &d.kept)?;
+    push(&mut out, d.affected as u64)?;
+    put_sources(&mut out, &d.sources)?;
+    put_names(&mut out, &d.names)
+}
+
+/// Words: coding, unseen, gaps, chosen columns, rows to learn from, the table to learn from and the
+/// one to apply to.
+fn of_encoder(w: &mut Words, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let coding = w.next();
+    let unseen = w.next();
+    let gaps = w.next();
+    let columns = list(&mut w)?;
+    let rows = list(&mut w)?;
+    let from = some_table(&mut w)?;
+    let to = some_table(&mut w)?;
+    let made = encoder(&from, &columns, &rows, coding_of(coding), unseen_of(unseen));
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(e) => {
+            push(&mut out, 0)?;
+            put_sources(&mut out, &e.sources)?;
+            put_levels(&mut out, &e)?;
+            let done = e.apply(&to, gaps_of(gaps));
+            match done {
+                Err(f) => push(&mut out, code(f)),
+                Ok(d) => {
+                    push(&mut out, 0)?;
+                    put_design(&mut out, &d)
+                }
+            }
+        }
+    }
+}
+
+/// Words: rows, a table of one column.
+fn of_target(w: &mut Words, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let rows = list(&mut w)?;
+    let t = some_table(&mut w)?;
+    if t.columns.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let x = numbers_at(&t.columns[0], &rows);
+    match x {
+        Err(e) => push(&mut out, code(e))?,
+        Ok(v) => {
+            push(&mut out, 0)?;
+            put_reals(&mut out, &v)?;
+        }
+    }
+    let k = classes_at(&t.columns[0], &rows);
+    put_classes(k, &mut out)
+}
+
+fn put_classes(k: Result<Classes, Error>, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    match k {
+        Err(e) => push(&mut out, code(e)),
+        Ok(c) => {
+            push(&mut out, 0)?;
+            put_sizes(&mut out, &c.of)?;
+            put_names(&mut out, &c.names)
+        }
+    }
+}
+
+/// Words: whether to encode, rows. Four columns of numbers and a category with ten levels, of
+/// which one row in 16 has a missing cell.
+fn timed(w: &mut Words, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let encode = w.next();
+    let given = w.next();
+    let rows = given as usize;
+    let mut r = seeded(11);
+    let mut columns: Vec<Column> = vec_new();
+    for j in 0..4u32 {
+        let x = drawn(rows, j == 0, &mut r)?;
+        let c = ml_table::reals(b"x", x)?;
+        push(&mut columns, c)?;
+    }
+    let mut labels = none();
+    for l in 0..10u8 {
+        let name = [97 + l];
+        append(&mut labels, &name)?;
+    }
+    let codes = codes_drawn(rows, &mut r)?;
+    let k = ten(codes, labels)?;
+    push(&mut columns, k)?;
+    let t = sealed(Table { rows: rows, columns: columns })?;
+    if encode == 1 {
+        let all = identity(5)?;
+        let d = design(&t, &all, Gaps::Drop, Coding::OneHot)?;
+        push(&mut out, d.x.rows as u64)?;
+        return push(&mut out, d.x.cols as u64);
+    }
+    push(&mut out, t.rows as u64)
+}
+
+fn ten(codes: Vec<u32>, labels: Texts) -> Result<Column, Error>
+    uses alloc
+{
+    if !ml_texts::checked(&labels) {
+        return Err(Error::Shape);
+    }
+    categories(b"k", codes, labels)
+}
+
+fn drawn(n: usize, holes: bool, r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = ml_random::next(&mut r);
+        let x = if holes && u % 16 == 0 { 0.0 / 0.0 } else { (u >> 11) as% f64 };
+        push(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+fn codes_drawn(n: usize, r: &mut Rng) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    for _i in 0..n {
+        let u = ml_random::next(&mut r);
+        push(&mut out, (u % 10) as u32)?;
+    }
+    Ok(out)
+}
+
+/// A table with a number, a missing one, and colors of which `blue` is only in the last row.
+fn small() -> Result<Table, Error>
+    uses alloc
+{
+    let x = [1.5, 0.0 / 0.0, 3.0, 4.0];
+    let numbers = ml_table::reals(b"size", ml_vec::copied(&x)?)?;
+    let mut t = none();
+    append(&mut t, b"red")?;
+    append(&mut t, b"green")?;
+    append(&mut t, b"red")?;
+    append(&mut t, b"blue")?;
+    let colors = texts(b"color", t)?;
+    let mut columns: Vec<Column> = vec_new();
+    push(&mut columns, numbers)?;
+    push(&mut columns, colors)?;
+    sealed(Table { rows: 4, columns: columns })
+}
+
+/// The example of the README of `select`.
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let t = small()?;
+    let columns = [0usize, 1];
+    let train = [0usize, 1, 2];
+    let e = encoder(&t, &columns, &train, Coding::OneHot, Unseen::Other)?;
+    let d = e.apply(&t, Gaps::Drop)?;
+    let rows = [0usize, 2, 3];
+    r.expect("the row with a missing size is left out", equal_rows(&d.kept, &rows));
+    r.expect("a size, green and red", d.x.cols == 3);
+    let wanted = [1.5, 0.0, 1.0, 3.0, 0.0, 1.0, 4.0, 0.0, 0.0];
+    let mut equal = d.x.data.len() == 9;
+    for i in 0..9usize {
+        if i < d.x.data.len() && d.x.data[i] != wanted[i] {
+            equal = false;
+        }
+    }
+    r.expect("blue is neither green nor red", equal);
+    let refusing = encoder(&t, &columns, &train, Coding::OneHot, Unseen::Refuse)?;
+    let refused = refusing.apply(&t, Gaps::Drop);
+    r.expect("or it is refused", is_domain(&refused));
+    Ok(())
+}
+
+fn equal_rows(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_domain(x: &Result<Design, Error>) -> bool {
+    match x {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}

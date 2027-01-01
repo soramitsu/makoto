@@ -292,45 +292,52 @@ and a gateway assertion.
 
 ## Conformance
 
-`conformance/reference.py` implements both verifiers from the Rust code, using the
-standard library only. It gets its CBOR from `../ciborium/conformance/reference.py`.
-`conformance/compare.py` builds the Makoto driver in `conformance/` and compares decisions,
-outputs and refusal reasons.
+```sh
+sh libraries/webauthn/conformance/compare.sh    # from the repository root
+```
+
+`BIN` names the directory of the [self-hosted tools](../../toolchain/README.md) and
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer.
+
+The [reference](conformance/reference/src/rules.mkt) implements both verifiers from the Rust
+code and shares nothing with the library. It decodes CBOR with the
+[model](../ciborium/conformance/model/src/cbor_model.mkt) that the ciborium comparison uses.
+[compare.sh](conformance/compare.sh) builds the [driver](conformance/src/main.mkt) with and
+without the companion contracts and compares every line: decisions, outputs and refusal
+reasons. The digests in the script are those of the Python reference that this one replaced
+(`reference.py` and `compare.py` in this directory at revision `924fb0a69`, seed 20261218,
+`--count 3000`).
 
 Known answers come from two sources:
 - Every vector of the 8 unit tests in `webauthn.rs`, with the expected outcomes written
   down from the Rust assertions. Test 7, the strict CBOR test, runs in the ciborium harness.
 - The backend's WebAuthn vectors from `main_tests.rs`.
 
-    K=target/head-d5d61bd/kamotsu
-    $K --package libraries/webauthn/conformance build
-    python3.12 libraries/webauthn/conformance/compare.py --kamotsu $K --skip-build
-
-Last run (2026-12-18, seed 20261218, `--count 3000`):
-- 51262 records, 12977 accepted by the reference.
-- 0 failures and 0 refusals with a different reason.
-- All 63 known answers met.
+The reference fails if it disagrees with one of these 63 answers. Of the 51,262 records it
+accepts 12,924. (The Python script printed 12,977 for the same answers, because it also
+counted 53 signed messages whose hexadecimal form begins with 1.)
 
 Records by group:
 
-| Group | Records | Mismatches |
-| --- | --- | --- |
-| Gateway known answers (`gw`) | 46 | 0 |
-| Backend known answers (`be`) | 17 | 0 |
-| corpus-registration (gateway and 4 backend policies) | 15000 | 0 |
-| corpus-assertion | 15000 | 0 |
-| auth-data positions | 12000 | 0 |
-| flags (every byte under each policy) | 1280 | 0 |
-| counter | 216 | 0 |
-| stored keys | 252 | 0 |
-| client | 1500 | 0 |
-| transport | 15 | 0 |
-| attachment | 6 | 0 |
-| b64url | 5180 | 0 |
-| signed-message | 750 | 0 |
+| Group | Records |
+| --- | --- |
+| Gateway known answers (`gw`) | 46 |
+| Backend known answers (`be`) | 17 |
+| corpus-registration (gateway and 4 backend policies) | 15000 |
+| corpus-assertion | 15000 |
+| auth-data positions | 12000 |
+| flags (every byte under each policy) | 1280 |
+| counter | 216 |
+| stored keys | 252 |
+| client | 1500 |
+| transport | 15 |
+| attachment | 6 |
+| b64url | 5180 |
+| signed-message | 750 |
 
-A second run with seed 7 and `--count 6000` gave 100692 records, 0 failures and 0 reason
-differences.
+The frozen Rust compiler's build matched all of them on 2026-12-18. It also matched a second
+corpus of 100,692 records (seed 7, `--count 6000`). `compare.sh` runs only the default corpus
+above, not that second one.
 
 ## Verification
 

@@ -1,0 +1,122 @@
+use ml_matrix::zeros;
+use ml_matrix_cells::cell_fits;
+use ml_vec::{filled, pop, push};
+
+/// Give every column that `i` reaches the number `k`. `waiting` holds the columns whose neighbours
+/// have not been visited.
+fn spread(s: &[f64], n: usize, penalty: f64, i: usize, k: usize, of: &mut [usize]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    requires s.len() == n * n && of.len() == n && i < n
+    ensures of.len() == old(of).len()
+{
+    let mut waiting: Vec<usize> = vec_new();
+    push(&mut waiting, i)?;
+    of[i] = k;
+    for _t in 0..n
+        invariant of.len() == n
+    {
+        let next = pop(&mut waiting);
+        let a = match next {
+            Some(v) => v,
+            None => {
+                return Ok(());
+            }
+        };
+        for j in 0..n
+            invariant of.len() == n
+        {
+            if a < n && of[j] == n {
+                proof {
+                    cell_fits(a as int, j as int, n as int, n as int);
+                }
+                if f64_abs(s[a * n + j]) > penalty {
+                    of[j] = k;
+                    push(&mut waiting, j)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn groups(s: &[f64], n: usize, limit: f64) -> Result<Groups, Error> {
+    let mut of = filled(n, n)?;
+    let mut count: usize = 0;
+    for i in 0..n
+        invariant of.len() == n && count <= i
+    {
+        if of[i] == n {
+            spread(&s, n, limit, i, count, &mut of)?;
+            count = count + 1;
+        }
+    }
+    Ok(Groups { of: of, count: count })
+}
+
+pub fn members(of: &[usize], k: usize) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..of.len()
+        invariant out.len() <= i
+    {
+        if of[i] == k {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Write the rows and columns `at` of `a` to `out`.
+fn copy_part(a: &[f64], n: usize, at: &[usize], m: usize, out: &mut [f64])
+    requires a.len() == n * n && at.len() == m && out.len() == m * m
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m
+        invariant out.len() == m * m
+    {
+        for j in 0..m
+            invariant out.len() == m * m
+        {
+            let (u, v) = (at[i], at[j]);
+            if u < n && v < n {
+                proof {
+                    cell_fits(i as int, j as int, m as int, m as int);
+                    cell_fits(u as int, v as int, n as int, n as int);
+                }
+                out[i * m + j] = a[u * n + v];
+            }
+        }
+    }
+}
+
+pub fn part(a: &[f64], n: usize, at: &[usize]) -> Result<Matrix, Error> {
+    let m = at.len();
+    let mut out = zeros(m, m)?;
+    copy_part(&a, n, &at, m, &mut out.data);
+    proof {
+        assert shaped(out, m as int, m as int);
+    }
+    Ok(out)
+}
+
+pub fn put_part(a: &mut [f64], n: usize, at: &[usize], b: &[f64]) {
+    let m = at.len();
+    for i in 0..m
+        invariant a.len() == n * n
+    {
+        for j in 0..m
+            invariant a.len() == n * n
+        {
+            let (u, v) = (at[i], at[j]);
+            if u < n && v < n {
+                proof {
+                    cell_fits(i as int, j as int, m as int, m as int);
+                    cell_fits(u as int, v as int, n as int, n as int);
+                }
+                a[u * n + v] = b[i * m + j];
+            }
+        }
+    }
+}

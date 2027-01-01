@@ -1,0 +1,301 @@
+// Exercise the bounded caller against whole columns and time it against the caller that materializes every column first.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Rng;
+use corpus::Sums;
+use caller::Outcome;
+use caller::Source;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+const SEED: u64 = 0x0123456789abcdef;
+const LIMIT: usize = 65535;
+
+fn retail(n: usize, rows: &mut Vec<Receipt>) uses alloc {
+    let mut rng = corpus::seeded(SEED);
+    assert vec_try_reserve(&mut rows, n);
+    for i in 0usize..n { vec_push(&mut rows, corpus::retail(&mut rng)); }
+}
+
+// The columns of the older caller grow by doubling from their first push.
+fn grown(rows: &[Receipt]) -> Columns uses alloc {
+    let mut c = corpus::empty();
+    corpus::append(&mut c, &rows);
+    c
+}
+
+fn whole(which: u64, c: &Columns) -> Sums {
+    let n = c.kind.len();
+    let mut t = corpus::zero();
+    if which == caller::KERNEL {
+        let mut words = native::totals(&t);
+        let got = native::record_all(&mut words, &c, LIMIT);
+        assert got.accepted == n && got.code == 0;
+        return native::sums(&words);
+    }
+    let mut lo = 0usize;
+    while lo < n decreases n - lo {
+        let mut hi = n;
+        if n - lo > LIMIT { hi = lo + LIMIT; }
+        let got = reference::record(which, &mut t, &c, lo, hi);
+        assert got.accepted == hi - lo && got.code == 0;
+        lo = hi;
+    }
+    t
+}
+
+fn original(which: u64) -> Sums uses alloc {
+    let mut rows: Vec<Receipt> = vec_new();
+    retail(mix::ROWS, &mut rows);
+    let cols = grown(&rows);
+    whole(which, &cols)
+}
+
+fn stream(which: u64, n: usize) -> Sums uses alloc, io {
+    let mut from = caller::source(caller::RETAIL, SEED);
+    let mut t = corpus::zero();
+    let none: Vec<Receipt> = vec_new();
+    let got = caller::record(which, &mut t, &mut from, &none, n, LIMIT);
+    assert got.reserved && got.accepted == n && got.code == 0 && from.reads == n;
+    t
+}
+
+fn one(which: u64, rows: &[Receipt], width: usize, opening: &Sums, target: &Outcome, expected: &Sums) uses alloc, io {
+    let n = rows.len();
+    let mut from = caller::source(caller::SLICE, 1);
+    let mut t = corpus::snapshot(&opening);
+    let got = caller::record(which, &mut t, &mut from, &rows, n, width);
+    assert got.reserved && got.accepted == target.accepted && got.code == target.code;
+    assert corpus::same(&t, &expected);
+    let mut end = n;
+    if target.code == 7 { end = 0; }
+    if target.code != 7 && target.code != 0 {
+        let batch = target.accepted / width + 1;
+        if batch < n / width + 1 { end = batch * width; }
+        if end > n { end = n; }
+    }
+    assert from.reads == end;
+    if target.code != 0 && target.code != 7 {
+        // A retry at the returned position refuses the same row.
+        let mut again = caller::source(caller::SLICE, 1);
+        let left = n - target.accepted;
+        let retry = caller::record(which, &mut t, &mut again, &rows[target.accepted..n], left, width);
+        assert retry.reserved && retry.accepted == 0 && retry.code == target.code;
+        assert corpus::same(&t, &expected);
+    }
+}
+
+// The original checked loop over whole columns states the outcome.
+fn case(which: u64, rows: &[Receipt], width: usize, opening: &Sums, counts: &mut [u64]) uses alloc, io {
+    let n = rows.len();
+    let mut expected = corpus::snapshot(&opening);
+    let mut target = Outcome { accepted: 0, code: 7, reserved: true };
+    if width >= 1 && width <= LIMIT {
+        let cols = corpus::columns(&rows);
+        let got = reference::record(reference::ORIGINAL, &mut expected, &cols, 0, n);
+        target = Outcome { accepted: got.accepted, code: got.code, reserved: true };
+    }
+    one(caller::KERNEL, &rows, width, &opening, &target, &expected);
+    one(which, &rows, width, &opening, &target, &expected);
+    let code = target.code as usize;
+    counts[code] = counts[code] + 1;
+}
+
+fn random(rng: &mut Rng, n: usize, rows: &mut Vec<Receipt>) uses alloc {
+    assert vec_try_reserve(&mut rows, n);
+    for i in 0usize..n { vec_push(&mut rows, corpus::receipt(&mut rng)); }
+}
+
+fn same_kind(upkeep: bool) -> Receipt {
+    if upkeep { return corpus::maintenance(10, 7); }
+    corpus::payment(10, 1)
+}
+
+fn byte_capacity(v: &mut Vec<u8>) -> usize { let n = vec_capacity(&v); n }
+
+fn word_capacity(v: &mut Vec<u64>) -> usize { let n = vec_capacity(&v); n }
+
+fn payload(c: &mut Columns) -> usize {
+    let words = word_capacity(&mut c.scheduled) + word_capacity(&mut c.collected) + word_capacity(&mut c.waived)
+        + word_capacity(&mut c.count) + word_capacity(&mut c.assessed_count) + word_capacity(&mut c.assessed_fee);
+    byte_capacity(&mut c.kind) + byte_capacity(&mut c.flags) + 8 * words
+}
+
+pub fn exercise(which: u64) uses alloc, io {
+    let mut counts = [0u64; 8];
+    let zero = corpus::zero();
+    let mut rng = corpus::seeded(SEED);
+    let mut bytes = 0usize;
+    let sizes = [0usize, 1, 65534, 65535, 65536, 131069, 131070, 131071, 1000000];
+    for i in 0usize..9 {
+        let n = sizes[i];
+        let mut rows: Vec<Receipt> = vec_new();
+        retail(n, &mut rows);
+        if n == mix::ROWS {
+            let mut cols = grown(&rows);
+            bytes = payload(&mut cols);
+        }
+        case(which, &rows, LIMIT, &zero, &mut counts);
+        let got = stream(caller::KERNEL, n);
+        let want = corpus::prefix(&rows, n);
+        assert corpus::same(&got, &want);
+    }
+    let widths = [0usize, 1, 2, 3, 7, 31, 255, 256, 4096, 65535, 65536, 0xffffffffffffffff];
+    for i in 0usize..12 {
+        let none: Vec<Receipt> = vec_new();
+        case(which, &none, widths[i], &zero, &mut counts);
+        let mut some: Vec<Receipt> = vec_new();
+        random(&mut rng, 513, &mut some);
+        case(which, &some, widths[i], &zero, &mut counts);
+    }
+    let stops = [0usize, 1, 65534, 65535, 65536, 131069, 131070, 999999];
+    for i in 0usize..8 {
+        let stop = stops[i];
+        let n = if stop == 999999 { 1000000usize } else { 131073usize };
+        let mut ledger: Vec<Receipt> = vec_new();
+        retail(n, &mut ledger);
+        for kind in 0u64..2 {
+            for defect in 0u64..corpus::DEFECTS {
+                let mut bad = same_kind(kind == 0);
+                corpus::corrupt(&mut bad, defect);
+                ledger[stop] = bad;
+                let accepted = counts[0];
+                case(which, &ledger, LIMIT, &zero, &mut counts);
+                assert counts[0] == accepted;
+            }
+        }
+    }
+    // Every counter and amount at the first row of the second batch, after
+    // an actual preceding commit.
+    let chunks = [1usize, 31, 65535];
+    for i in 0usize..3 {
+        for field in 0u64..7 {
+            let upkeep = field < 4;
+            let mut pair: Vec<Receipt> = vec_new();
+            assert vec_try_reserve(&mut pair, chunks[i] + 1);
+            for j in 0usize..chunks[i] { vec_push(&mut pair, same_kind(!upkeep)); }
+            vec_push(&mut pair, same_kind(upkeep));
+            let mut opening = corpus::zero();
+            if field == 0 { opening.maintenance = corpus::MAX64; }
+            if field == 1 { opening.scheduled = corpus::MAX128; }
+            if field == 2 { opening.collected = corpus::MAX128; }
+            if field == 3 { opening.waived = corpus::MAX128; }
+            if field == 4 { opening.payments = corpus::MAX64; }
+            if field == 5 { opening.qualifying = corpus::MAX128; }
+            if field == 6 { opening.fees = corpus::MAX128; }
+            case(which, &pair, chunks[i], &opening, &mut counts);
+        }
+    }
+    // An extreme caller length allocates only one batch. Refusal on the
+    // first row bounds the rows read ahead.
+    let mut bad = corpus::payment(10, 1);
+    bad.count = 0;
+    let row = [bad];
+    let mut from = caller::source(caller::CONSTANT, 1);
+    let mut t = corpus::zero();
+    let huge = caller::record(caller::KERNEL, &mut t, &mut from, &row, 0xffffffffffffffff, 7);
+    assert huge.accepted == 0 && huge.code == 3 && from.reads == 7 && corpus::same(&t, &zero);
+    print_uint(bytes as u64);
+    print_str(" column bytes [");
+    for i in 0usize..8 {
+        if i != 0 { print_str(", "); }
+        print_uint(counts[i]);
+    }
+    print_str("]\n");
+}
+
+// The sixteen batches as the kernel receives them.
+pub fn columns() uses alloc, io {
+    let got = stream(caller::OBSERVED, mix::ROWS);
+    let mut rows: Vec<Receipt> = vec_new();
+    retail(mix::ROWS, &mut rows);
+    let want = corpus::prefix(&rows, mix::ROWS);
+    assert corpus::same(&got, &want);
+}
+
+// Nine payments in batches of four. The sixth is invalid. The four numbers
+// are the accepted rows, the code, the rows read and the payments recorded.
+pub fn fault() uses alloc, io {
+    let mut rows: Vec<Receipt> = vec_new();
+    assert vec_try_reserve(&mut rows, 9);
+    for i in 0usize..9 {
+        let mut r = corpus::payment(10, 1);
+        if i == 5 { r.count = 0; }
+        vec_push(&mut rows, r);
+    }
+    let mut from = caller::source(caller::SLICE, 1);
+    let mut t = corpus::zero();
+    let got = caller::record(caller::KERNEL, &mut t, &mut from, &rows, 9, 4);
+    let mut want = corpus::zero();
+    want.payments = t.payments;
+    want.qualifying = t.payments as u128;
+    want.fees = 10 * (t.payments as u128);
+    assert got.reserved && corpus::same(&t, &want);
+    print_uint(got.accepted as u64);
+    print_str(" ");
+    print_uint(got.code as u64);
+    print_str(" ");
+    print_uint(from.reads as u64);
+    print_str(" ");
+    print_uint(t.payments);
+    print_str("\n");
+}
+
+fn arm(k: u64, which: u64) -> Sums uses alloc, io {
+    if k == 0 { return original(caller::KERNEL); }
+    if k == 1 { return original(which); }
+    if k == 2 { return stream(caller::KERNEL, mix::ROWS); }
+    stream(which, mix::ROWS)
+}
+
+fn turn(i: usize) -> [u64; 4] {
+    if i % 4 == 0 { return [0, 1, 3, 2]; }
+    if i % 4 == 1 { return [1, 2, 0, 3]; }
+    if i % 4 == 2 { return [2, 3, 1, 0]; }
+    [3, 0, 2, 1]
+}
+
+fn row(out: &mut Writer, pair: usize, position: usize, k: u64, ns: u64, t: &Sums) uses alloc {
+    number(&mut out, pair as u64);
+    put(&mut out, b",retail,");
+    number(&mut out, position as u64);
+    if k == 0 { put(&mut out, b",old-makoto,"); }
+    if k == 1 { put(&mut out, b",old-reference,"); }
+    if k == 2 { put(&mut out, b",stream-makoto,"); }
+    if k == 3 { put(&mut out, b",stream-reference,"); }
+    number(&mut out, ns);
+    put(&mut out, b",1000000,");
+    mix::totals(&mut out, &t);
+    put(&mut out, b"\n");
+}
+
+// Each trial starts from the seed. The older caller also builds the typed
+// receipts and all columns inside its measured interval.
+pub fn time(pairs: usize, which: u64, elapsed: &[u8], cpu: &[u8]) uses alloc, fs, io {
+    let mut rows: Vec<Receipt> = vec_new();
+    retail(mix::ROWS, &mut rows);
+    let expected = corpus::prefix(&rows, mix::ROWS);
+    let mut wall = std::byte_writer::writer();
+    let mut thread = std::byte_writer::writer();
+    put(&mut wall, b"pair,case,order,arm,ns,rows,m,scheduled,collected,waived,p,qualifying,fees\n");
+    put(&mut thread, b"pair,case,order,arm,ns,rows,m,scheduled,collected,waived,p,qualifying,fees\n");
+    for i in 0usize..pairs + 4 {
+        let order = turn(i);
+        for position in 0usize..4 {
+            let before = native::thread_ns();
+            let start = native::wall_ns();
+            let got = arm(order[position], which);
+            let finish = native::wall_ns();
+            let after = native::thread_ns();
+            assert before > 0 && after > before && finish > start && corpus::same(&got, &expected);
+            if i >= 4 {
+                row(&mut wall, i - 4, position, order[position], finish - start, &got);
+                row(&mut thread, i - 4, position, order[position], after - before, &got);
+            }
+        }
+    }
+    let a = mix::save(&elapsed, &mut wall);
+    let b = mix::save(&cpu, &mut thread);
+    assert a && b;
+}

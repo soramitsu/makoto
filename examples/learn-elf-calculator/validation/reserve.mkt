@@ -1,0 +1,319 @@
+// Private synthetic study. No puzzle files, solver imports or feedback.
+const MAX: u64 = 1000000000000000000;
+
+// SplitMix64, explicitly wrapping the state and the mixer products.
+fn draw(state: &mut [u64]) -> u64 {
+    state[0] = state[0] +% 11400714819323198485;
+    let x = state[0];
+    let y = (x^(x>>30)) *% 13787848793156543929;
+    let z = (y^(y>>27)) *% 10723151780598845931;
+    z^(z>>31)
+}
+
+fn add(xs: &mut [u64], n: usize, x: u64) -> bool {
+    if x == 0 || x > MAX || n >= xs.len() { return false; }
+    let mut pos = n;
+    while pos > 0 && xs[pos-1] > x { pos -= 1; }
+    if pos > 0 && xs[pos-1] == x { return false; }
+    let mut j = n;
+    while j > pos { xs[j] = xs[j-1]; j -= 1; }
+    xs[pos] = x;
+    true
+}
+
+fn valid(bank: &[u64], xs: &[u64], cap: u64) -> bool {
+    if bank.len() == 0 || bank.len() > 48 || xs.len() < 32 ||
+       xs.len() > 120 || cap < 32 || cap > MAX { return false; }
+    for i in 0usize..bank.len() {
+        if bank[i] == 0 || bank[i] > cap { return false; }
+    }
+    for i in 0usize..xs.len() {
+        if xs[i] == 0 || xs[i] > cap || (i > 0 && xs[i-1] >= xs[i]) { return false; }
+    }
+    // One self-division and 31 additions give a base-32 table. The 12
+    // digits of each target use at most 11 further multiply-add pairs.
+    32+22*xs.len() <= 4096
+}
+
+// Private generated batch. Reuse only the common CSV and validation
+// helpers of validation/contest.mkt. Profiles and families are fresh.
+fn profile(id: usize) -> [usize;7] {
+    let z = (37*id+49)%80;
+    let f = z/10;
+    let r = z%10;
+    let sizes = [40usize,44,50,56,60,64,70,80,90,96];
+    let starts = [1usize,2,4,6,10,16,23,31,42,48];
+    [f,sizes[r],starts[(3*r+f)%10],(r+7*f)%10,(7*r+3*f)%10,(9*r+f)%10,(3*r+3*f)%10]
+}
+
+fn generate(id: usize, bank: &mut [u64], xs: &mut [u64]) -> Option<[u64;8]> {
+    if id >= 80 { return None; }
+    let p = profile(id);
+    let f = p[0];
+    let m = p[1];
+    let n = p[2];
+    if xs.len() < m || bank.len() < n { return None; }
+    let mut seed = [74268241994361519u64+316983462047*(id as u64)];
+    let numer = [5u64,8,11,13,17,19,21,22,23,29];
+    let denom = [4u64,5,7,8,11,13,16,17,19,23];
+    let other = [7u64,9,10,14,17,23,27,31,35,37];
+    let lower = [3u64,4,9,13,16,17,23,29,31,32];
+    let factor = [2u64,3,5,7,8,9,11,12,13,16];
+    let scales = [10000413800000u64,73308100000000,226230000000000,512799000000000,
+                  1554060000000000,4760830000000000,17913500000000000,
+                  82462800000000000,280669000000000000,923136000000000000];
+    let a = numer[p[3]];
+    let b = denom[p[3]];
+    let c = other[p[4]];
+    let d = lower[p[4]];
+    let k = factor[p[5]];
+    let scale = if f == 4 { MAX-draw(&mut seed)%1000000000000000 }
+                else { scales[p[6]]+draw(&mut seed)%(scales[p[6]]/40) };
+    let cell = scale/8500;
+    let mut gap = [0u64;5];
+    for i in 0usize..5 {
+        gap[i] = (1u64<<(i as u32))*cell+draw(&mut seed)%(cell/3);
+    }
+    let mut used = 0usize;
+    let mut z = [0u64;12];
+    for i in 0usize..m {
+        if f == 7 || used == m { break; }
+        let spread = scale/(4*a);
+        let q = spread+draw(&mut seed)%spread;
+        let x = b*q;
+        let y = a*q;
+        let mut len = 0usize;
+        if f == 0 {
+            // Opposite circulation of five offsets. The two paths
+            // share the same net displacement between their ends.
+            z[0] = x; z[1] = y;
+            for j in 0usize..4 {
+                z[2*j+2] = z[2*j]+gap[(i+j)%5];
+                z[2*j+3] = z[2*j+1]+gap[(i+3-j)%5];
+            }
+            len = 10;
+        } else if f == 1 {
+            // Five exact rational steps, with two integer-scaled
+            // branches and common translations on alternating ends.
+            let span = scale/(4*k*a*a*a*a*a);
+            let h = span+draw(&mut seed)%span;
+            z[0] = h*b*b*b*b*b;
+            for j in 1usize..6 { z[j] = z[j-1]/b*a; }
+            z[6] = z[1+i%3]*k;
+            z[7] = z[5-i%2]*k;
+            z[8] = z[(i%2)*5]+gap[0];
+            z[9] = z[6]+gap[1];
+            len = 10;
+        } else if f == 2 {
+            // A zigzag between two rational scales, with return
+            // paths passing through the same two translated gaps.
+            let span = scale/(16*a*a*c);
+            let h = span+draw(&mut seed)%span;
+            z[0] = b*b*d*h; z[1] = a*b*d*h;
+            z[2] = a*b*c*h; z[3] = a*a*c*h;
+            z[4] = z[0]+gap[0]; z[5] = z[3]+gap[0];
+            z[6] = z[4]+gap[1]; z[7] = z[5]+gap[1];
+            len = 8;
+        } else if f == 3 {
+            // Each pair of fractional images shares one offset.
+            // Add a different integer image to alternating centers.
+            let base = q/(3*k);
+            z[0] = b*base;
+            z[1] = a*base;
+            z[2] = z[0]+gap[i%3];
+            z[3] = z[1]+gap[i%3];
+            z[4] = k*z[i%2];
+            z[5] = z[4]+gap[(i+1)%3];
+            z[6] = k*z[3-i%2];
+            z[7] = z[6]+gap[(i+2)%3];
+            len = 8;
+        } else if f == 4 {
+            // Large exact pairs under the ceiling. Their two outer
+            // images use translated distances and reflected deficits.
+            let high = scale-128*cell-draw(&mut seed)%(64*cell);
+            z[0] = (high/a)*a; z[1] = (high/a)*b;
+            z[2] = z[0]+gap[0]; z[3] = z[1]-gap[1];
+            z[4] = scale-z[0]; z[5] = scale-z[2];
+            z[6] = z[4]*k; z[7] = z[5]*k;
+            len = 8;
+        } else if f == 5 {
+            // Splice exact, rounded and offset pairs. Perturb an
+            // interior link so its error propagates only on one side.
+            let base = q/(2*a);
+            z[0] = base*b*b; z[1] = base*b*a;
+            z[2] = base*a*a+1+draw(&mut seed)%97;
+            z[3] = z[2]+gap[0];
+            z[4] = z[0]+gap[1];
+            z[5] = z[1]+gap[1]+draw(&mut seed)%19;
+            len = 6;
+        } else {
+            // Pure addition. Each block walks around a translated
+            // three-dimensional cube with one corner missing.
+            let root = scale/4+draw(&mut seed)%(scale/2);
+            for t in 0usize..8 {
+                if t == (i+3)%8 { continue; }
+                let mut val = root;
+                for j in 0usize..3 {
+                    if (t&(1usize<<(j as u32))) != 0 { val += gap[j]; }
+                }
+                z[len] = val; len += 1;
+            }
+        }
+        if used+len > m { break; }
+        for j in 0usize..len {
+            if !add(&mut xs,used,z[j]) { return None; }
+            used += 1;
+        }
+    }
+    // Scattered control or remainders after the last whole block.
+    while used < m {
+        let val = scale/53+draw(&mut seed)%(scale/2);
+        if !add(&mut xs,used,val) { return None; }
+        used += 1;
+    }
+    let high = xs[m-1];
+    if high > scale { return None; }
+    let room = scale-high;
+    let bounds = [high,high+room/31,high+room/3,scale];
+    let cap = bounds[p[3]%4];
+    let mut count = 0usize;
+    if f < 7 && p[6] < 5 {
+        let init = [gap[0],gap[1],xs[m/3],k,b];
+        if !add(&mut bank,count,init[p[6]]) { return None; }
+        count += 1;
+    }
+    for j in 0usize..128 {
+        if count == n { break; }
+        if add(&mut bank,count,1+draw(&mut seed)%13271) { count += 1; }
+    }
+    if count != n || !valid(&bank[0..n],&xs[0..m],cap) { return None; }
+    for j in 1usize..n {
+        let h = (draw(&mut seed)%((j+1) as u64)) as usize;
+        let t = bank[h]; bank[h] = bank[j]; bank[j] = t;
+    }
+    Some([n as u64,m as u64,cap,a,b,k,gap[0],gap[1]])
+}
+fn numbers(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..80 {
+        match generate(k,&mut bank,&mut xs) {
+            None => { return 1; },
+            Some(row) => {
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                numbers(&bank[0..row[0] as usize]); print_str(",");
+                numbers(&xs[0..row[1] as usize]); print_str(",");
+                print_uint(row[2]); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 { let t = x%y; x = y; y = t; }
+    x
+}
+
+// An independent check over all pairs. A repeated gap would make
+// the unstructured control unsuitable, even if it occurred by chance.
+fn all_unique(xs: &[u64]) -> bool {
+    let mut prev = [0u64;4656];
+    let mut count = 0usize;
+    for j in 1usize..xs.len() {
+        for i in 0usize..j {
+            if !add(&mut prev,count,xs[j]-xs[i]) { return false; }
+            count += 1;
+        }
+    }
+    true
+}
+
+#[test]
+fn family_counts() {
+    let mut xs = [0u64;120];
+    let mut bank = [0u64;48];
+    let mut all = [0u64;5200];
+    let mut count = 0usize;
+    let mut profiles = [0usize;80];
+    for id in 0usize..80 {
+        let p = profile(id);
+        let f = p[0];
+        profiles[f*10+p[3]] += 1;
+        match generate(id,&mut bank,&mut xs) {
+            None => { assert false; },
+            Some(row) => {
+                let n = row[0] as usize;
+                let m = row[1] as usize;
+                assert n == p[2] && m == p[1];
+                assert valid(&bank[0..n],&xs[0..m],row[2]);
+                assert row[3] > row[4] && row[4] > 1 && gcd(row[3],row[4]) == 1;
+                assert row[5] > 1 && row[6] < row[7];
+                for i in 0usize..n {
+                    for j in 0usize..i { assert bank[i] != bank[j]; }
+                }
+                let mut rational = 0usize;
+                let mut integer = 0usize;
+                let mut d = 0usize;
+                let mut e = 0usize;
+                for i in 0usize..m {
+                    assert xs[i] > 4096 && add(&mut all,count,xs[i]);
+                    count += 1;
+                    for j in 0usize..i {
+                        let g = gcd(xs[i],xs[j]);
+                        let a = xs[i]/g;
+                        let b = xs[j]/g;
+                        if a == row[3] && b == row[4] { rational += 1; }
+                        if a == row[5] && b == 1 { integer += 1; }
+                        if xs[i]-xs[j] == row[6] { d += 1; }
+                        if xs[i]-xs[j] == row[7] { e += 1; }
+                        if f >= 6 { assert a > 64; }
+                    }
+                }
+                if f < 6 {
+                    assert rational >= m/10 && d >= 3 && e >= 3;
+                    if f == 1 { assert rational >= 5*(m/10); }
+                    if f == 1 || f == 3 || f == 4 { assert integer >= 2*(m/10); }
+                    if f == 4 { assert xs[m-1] > 970000000000000000; }
+                } else if f == 6 {
+                    assert d >= 3*(m/7) && e >= 3*(m/7);
+                } else { assert all_unique(&xs[0..m]); }
+            }
+        }
+    }
+    for i in 0usize..80 { assert profiles[i] == 1; }
+    assert count == all.len();
+}
+#[test]
+fn refusals() {
+    let test = [3u64,7,12,19];
+    assert all_unique(&test);
+    let equal_step = [7u64,14,21];
+    assert !all_unique(&equal_step);
+    let mut bank = [0u64;48];
+    let mut xs = [0u64;120];
+    assert generate(80,&mut bank,&mut xs) == None;
+    assert generate(2,&mut bank,&mut xs[0..31]) == None;
+    assert generate(5,&mut bank[0..0],&mut xs) == None;
+    assert !add(&mut xs,0,0) && !add(&mut xs,0,MAX+1);
+    assert add(&mut xs,0,3) && !add(&mut xs,1,3);
+    for i in 0usize..32 { xs[i] = (i+1) as u64; }
+    bank[0] = 1;
+    assert valid(&bank[0..1],&xs[0..32],32);
+    assert !valid(&bank[0..1],&xs[0..32],31);
+    xs[1] = xs[0]; assert !valid(&bank[0..1],&xs[0..32],32);
+}

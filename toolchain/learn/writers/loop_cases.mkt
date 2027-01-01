@@ -1,0 +1,259 @@
+// Emit exact reference rows from the independent, step-by-step evaluators.
+// The generated tests call the specialized code in a separate compilation.
+fn compare(label: &[u8], ctx: &[u8], limit: usize, expected: &[u8]) uses io {
+    print_str("#[test]\nfn replay_");
+    print_bytes(&label);
+    print_str("() uses alloc {\nlet actual = ");
+    print_bytes(&label);
+    print_str("(");
+    for i in 0usize..ctx.len() {
+        print_uint(ctx[i] as u64);
+        print_str(", ");
+    }
+    print_uint(limit as u64);
+    print_str(");\nassert actual.len() == ");
+    print_uint(expected.len() as u64);
+    print_str(";\n");
+    if expected.len() > 0 {
+        print_str("let expected = [");
+        for j in 0usize..expected.len() {
+            if j > 0 { print_str(","); }
+            print_uint(expected[j] as u64);
+            if j == 0 { print_str("u8"); }
+        }
+        print_str("];\nfor i in 0usize..expected.len() { assert actual[i] == expected[i]; }\n");
+    }
+    print_str("}\n");
+}
+
+fn reference(kind: usize, model: &[u64], rule: &[u64], ctx: &[u8], limit: usize)
+             -> Option<Vec<u8>> uses alloc {
+    if kind == loops::SIMPLE { return guard::generate(&model,&ctx,&rule,limit,false,0); }
+    if kind == loops::PREDICATE { return decision::generate(&model,&ctx,&rule,limit,false,0); }
+    program::generate(&model,&ctx,&rule,limit,false,0)
+}
+
+fn stopped(label: &[u8], model: &[u64], kind: usize, rule: &[u64], ctx: &[u8],
+           limit: usize, array: bool, optimize: bool) -> Option<()> uses alloc, io {
+    let code = loops::stopped(&label,&model,kind,&rule,b"",true,array,false,optimize)?;
+    print_bytes(&code);
+    if !array {
+        let expected = reference(kind,&model,&rule,&ctx,limit)?;
+        compare(&label,&ctx,limit,&expected);
+    }
+    Some(())
+}
+
+fn counted(label: &[u8], model: &[u64], ctx: &[u8], count: usize, array: bool)
+           -> Option<()> uses alloc, io {
+    let code = loops::counted(&label,&model,false,array,false,true)?;
+    print_bytes(&code);
+    if !array {
+        let expected = rows::collect(&model,&ctx,count,false)?;
+        compare(&label,&ctx,count,&expected);
+    }
+    Some(())
+}
+
+// Fit the decoder and the predicates independently. Include saturated
+// suffixes in the observations and exercise an unseen context on replay.
+fn trained(array: bool) -> Option<()> uses alloc, io {
+    let ctx = [2u8,5,7,9];
+    let labels = [2u8,1,0,0,0, 5,4,3,2,1, 7,6,5,4,3, 9,8,7,6,5];
+    let lengths = [5usize;4];
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    if fit::consider(&ctx,&labels,&lengths,1,1,&mut seen,&mut best,true) != Some(true)
+        || best.loss != 0 { return None; }
+    let mut bytes = [0u8;1024];
+    let mut data = [0u64;4096];
+    for i in 0usize..256 {
+        bytes[4*i] = i as u8;
+        if i == 3 { bytes[4*i+3] = 1; }
+    }
+    for i in 0usize..1024 {
+        data[4*i] = i as u64;
+        if (i & 256) != 0 { data[4*i+3] = 1; }
+    }
+    let mut eq: Vec<u64> = vec_new();
+    let mut high: Vec<u64> = vec_new();
+    if split::fit(&bytes,1,1,&mut eq) != Some(true)
+        || rules::fit(&data,1,1,true,&mut high) != Some(true) { return None; }
+    let input = [19u8];
+    stopped(b"to_three",&best.model,loops::PREDICATE,&eq,&input,63,array,true)?;
+    stopped(b"to_three_slow",&best.model,loops::PREDICATE,&eq,&input,63,array,false)?;
+    stopped(b"first_high",&best.model,loops::LEARNED,&high,&input,257,array,true)?;
+    stopped(b"first_high_slow",&best.model,loops::LEARNED,&high,&input,257,array,false)?;
+    let below = [0u64,0,0,3];
+    stopped(b"below",&best.model,loops::SIMPLE,&below,&input,63,array,true)?;
+    let def = loops::stopped(b"default_cap",&best.model,loops::PREDICATE,&eq,b"",false,array,false,true)?;
+    print_bytes(&def);
+    let fallible = loops::stopped(b"try_high",&best.model,loops::LEARNED,&high,b"",true,array,true,true)?;
+    print_bytes(&fallible);
+    let probe = loops::stopped(b"probe",&best.model,loops::CALLBACK,&eq[0..0],b"boundary",true,array,false,true)?;
+    print_str("fn boundary(r:u8, x:u8, k:usize) -> bool {\nlet end = if x == 0 { 0usize } else { 1022usize + (x as usize) };\nr == 0 && k == end\n}\n");
+    print_bytes(&probe);
+    let checked = loops::stopped(b"try_probe",&best.model,loops::CALLBACK,&eq[0..0],b"boundary",true,array,true,true)?;
+    print_bytes(&checked);
+    Some(())
+}
+
+fn periodic(array: bool) -> Option<()> uses alloc, io {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    let input = [9u8];
+    for c in 0usize..8 {
+        m[1] = (c+1) as u64;
+        m[16+14*c] = 256;
+        m[129+15*c] = 254;
+        m[141+14*c] = 510;
+        let mut label = std::bytes::copy(b"alternate")?;
+        if !std::bytes::append_decimal(&mut label,m[1]) { return None; }
+        counted(&label,&m,&input,19,array)?;
+    }
+    let fallible = loops::counted(b"try_eight",&m,false,array,true,true)?;
+    print_bytes(&fallible);
+    Some(())
+}
+
+fn byte_length(array: bool) -> Option<()> uses alloc, io {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 3;
+    m[2] = 256;
+    m[16] = 256;
+    m[31] = 256;
+    m[45] = 256;
+    m[132] = 256;
+    m[144] = 256;
+    m[147] = 256;
+    m[158] = 256;
+    let pairs = loops::counted(b"handoff",&m,true,array,false,true)?;
+    let simple = loops::counted(b"handoff_slow",&m,true,array,false,false)?;
+    let checked = loops::counted(b"try_handoff",&m,true,array,true,true)?;
+    print_bytes(&pairs);
+    print_bytes(&simple);
+    print_bytes(&checked);
+    // A different initial stamp invalidates the two-row projection.
+    // A signed length head here also exercises clipping in both directions.
+    m[31] = 255;
+    m[2] = 257;
+    m[3] = 254;
+    let fallback = loops::counted(b"recurrent",&m,true,array,false,true)?;
+    print_bytes(&fallback);
+    Some(())
+}
+
+pub fn run(array: bool) -> Option<()> uses alloc, io {
+    trained(array)?;
+    periodic(array)?;
+    byte_length(array)?;
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[16] = 256;
+    m[129] = 256;
+    let table = [10u64,1,1, 0,3u64 << 56,3u64 << 56, 9,4u64 << 56,4u64 << 56,
+                 256,4u64 << 56,4u64 << 56];
+    let four = [4u8];
+    stopped(b"terminal",&m,loops::LEARNED,&table,&four,260,array,true)?;
+    stopped(b"terminal_slow",&m,loops::LEARNED,&table,&four,260,array,false)?;
+    m[16] = 255;
+    m[129] = 255;
+    m[130] = 256;
+    counted(b"position",&m,&four,260,array)?;
+    // A nonzero initial byte prevents position-only lowering. The
+    // first transition sees 1 and the 256th sees 0.
+    m[29] = 456;
+    counted(b"wrap",&m,&four,258,array)?;
+    m[29] = 255;
+    let above = [0u64,1,2,0];
+    stopped(b"up_to_context",&m,loops::SIMPLE,&above,&four,90,array,true)?;
+    m[1] = 2;
+    m[16] = 256;
+    m[129] = 256;
+    m[130] = 255;
+    m[141] = 254;
+    m[144] = 256;
+    m[155] = 256;
+    let cross = [0u64,0,1,1];
+    let far = [255u8];
+    stopped(b"cross",&m,loops::SIMPLE,&cross,&far,130,array,true)?;
+    stopped(b"cross_slow",&m,loops::SIMPLE,&cross,&far,130,array,false)?;
+    m[141] = 252;
+    m[155] = 257;
+    counted(b"translations",&m,&far,33,array)?;
+    // Feedback swaps the old channels and consumes the low position byte.
+    m[129] = 255;
+    m[130] = 256;
+    m[131] = 256;
+    m[143] = 256;
+    m[144] = 255;
+    counted(b"feedback",&m,&far,30,array)?;
+    let generic = loops::counted(b"try_feedback",&m,false,array,true,false)?;
+    print_bytes(&generic);
+    m[129] = 255;
+    m[130] = 255;
+    m[131] = 255;
+    m[143] = 255;
+    m[141] = 255;
+    m[155] = 255;
+    m[0] = 4;
+    m[17] = 254;
+    m[18] = 257;
+    m[33] = 256;
+    m[133] = 256;
+    m[146] = 256;
+    let inputs = [55u8,90,100,26];
+    counted(b"swap",&m,&inputs,33,array)?;
+    if array { count_cases::typed()?; }
+    print_str("fn main() {}\n");
+    Some(())
+}
+
+fn rejected(label: &[u8], m: &[u64], kind: usize, rule: &[u64], path: &[u8]) -> bool uses alloc {
+    let code = loops::stopped(&label,&m,kind,&rule,&path,true,true,true,true);
+    match code { Some(_) => false, None => true, }
+}
+
+#[test]
+fn reject_malformed_guards_and_ambiguous_callbacks() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    let invalid = [0u64,0,2,1];
+    assert rejected(b"go",&m,loops::SIMPLE,&invalid,b"");
+    assert rejected(b"go",&m,loops::PREDICATE,&invalid,b"");
+    assert rejected(b"go",&m,loops::LEARNED,&invalid,b"");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid,b"stop");
+    assert rejected(b"go",&m,4,&invalid,b"");
+    assert rejected(b"go();",&m,loops::CALLBACK,&invalid[0..0],b"stop");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"stop()");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"pkg::fn");
+    assert rejected(b"main",&m,loops::CALLBACK,&invalid[0..0],b"stop");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"scratch_bytes");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"pkg::capacity");
+    assert !rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"go_rows");
+    m[129] = 256;
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"go_until");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"go_rows");
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"go");
+    assert !rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"guards::halt");
+    m[1] = 9;
+    assert rejected(b"go",&m,loops::CALLBACK,&invalid[0..0],b"stop");
+    assert rejected(b"go",&m[0..0],loops::CALLBACK,&invalid[0..0],b"stop");
+}
+
+#[test]
+fn only_byte_sequences_need_the_length_head() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    let builtin = loops::counted(b"vec_push",&m,true,false,false,true);
+    match builtin { Some(_) => { assert false; }, None => {}, }
+    m[2] = 258;
+    let predicted = loops::counted(b"predicted",&m,true,true,false,true);
+    match predicted { Some(_) => { assert false; }, None => {}, }
+    let explicit = loops::counted(b"explicit",&m,false,true,false,true);
+    match explicit { Some(_) => {}, None => { assert false; }, }
+}

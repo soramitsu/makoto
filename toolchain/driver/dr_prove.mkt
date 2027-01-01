@@ -1,0 +1,437 @@
+// The proofs of a loaded package. The proof program works in processes of
+// its own on the Core file and answers with a directory: the goals, one
+// outcome for each and the accepted evidence.
+//
+// Interface
+//   prepare(r, p)                 a directory with the inputs of the stages,
+//                                 empty after a report. The caller removes it
+//   compile(r, p, s, dir, root)   the one way into the back end. 0 when every
+//                                 obligation is proved without an assumption
+//                                 and the specification policy holds, or the
+//                                 exit status after every report
+//   prove(r, p, s, dir, root, a)  `kamotsu prove`
+//   observed(h, dir)              put what the store did into the history
+//   answer(r, p, s, dir, root, mode, name, stored, lean)
+//                                 one run for a release or a verification.
+//                                 Its answer is the directory dir/name. With
+//                                 `lean` the pinned Lean gives every verdict
+//   verified(.., mode, name, step, lean)
+//                                 the same for a step of a verification. Each
+//                                 error that refuses names it
+//   is_lean(p, asked)             whether the package proves with Lean when a
+//                                 command asked for this profile
+//
+// Files of the directory: core.json, build (the digest of this build),
+// sources/ (every file that Core names, as it was checked, and every proof
+// script), scripts (their list for the proof program) and proofs/.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use diag::Sources;
+use dr_load::Package;
+use dr_stage::Stages;
+use host::Command;
+
+const IO: [u8; 5] = b"K0002";
+const REFUSED: [u8; 5] = b"K0208";
+pub const STAGE: [u8; 11] = b"proof-stage";
+pub const KERNEL: [u8; 16] = b"kernel.core.json";
+
+fn at(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { src_object::below(&dir,&name) }
+
+pub fn is_lean(p: &Package, asked: usize) -> bool { asked == cmd_inputs::LEAN || asked == cmd_inputs::ANY && p.i.profile == cmd_inputs::LEAN }
+
+fn unwritten(r: &mut Reporter, path: &[u8], why: &[u8]) -> bool uses alloc,io {
+    let line = fill(b"cannot write the checked source {}: {}",&path,&why,b"");
+    cmd_report::refuse(&mut r,&IO,&line);
+    false
+}
+
+// One file below sources/, with its directories.
+fn placed(r: &mut Reporter, sources: &[u8], path: &[u8], text: &[u8]) -> bool uses alloc,env,fs,io {
+    let whole = at(&sources,&path);
+    let folder = rc_base::parent(&whole);
+    let made = host::create_directories(&folder);
+    if made < 0 { let why = host::message(made); return unwritten(&mut r,&path,&why); }
+    let rc = host::publish_below(&sources,&path,&text);
+    if rc < 0 { let why = cmd_report::unwritten(rc); return unwritten(&mut r,&path,&why); }
+    true
+}
+
+fn all_placed(r: &mut Reporter, dir: &[u8], src: &Sources) -> bool uses alloc,env,fs,io {
+    for i in 0usize..diag::source_count(&src) { if !placed(&mut r,&dir,&src.paths[i],&src.texts[i]) { return false; } }
+    true
+}
+
+// The place of a script among the captured files. Those of the package come
+// before those of the packages that it links. `mine` says which it was.
+fn captured(p: &Package, path: &[u8], mine: &mut bool) -> Option<usize> uses alloc {
+    let own = at(&p.i.root,&path);
+    match src_object::find(&p.t.g.files,&own) { Some(k) => { mine = true; return Some(k); }, None => {}, }
+    let linked = fr_package::closure(&p.t.g,p.node);
+    for i in 0usize..cert_text::entries(&linked) {
+        let name = cert_text::entry(&linked,i);
+        let place = at(&name,&path);
+        match src_object::find(&p.t.g.files,&place) { Some(k) => { return Some(k); }, None => {}, }
+    }
+    None
+}
+
+// The proof scripts and their list. Only the package that a command builds
+// from its own directory owns scripts that `prove` can write to.
+fn scripts(r: &mut Reporter, p: &Package, dir: &[u8], sources: &[u8]) -> bool uses alloc,env,fs,io {
+    let borrowed = cmd_graph::pin(&p.t,&p.i.root) != NONE;
+    let mut lines: Vec<u8> = vec_new();
+    let mut n = first(&p.k,find(&p.k,p.table,b"files"));
+    while n != NONE {
+        if cert_value::text_is(&p.k,find(&p.k,n,b"role"),b"script") {
+            let path = text(&p.k,find(&p.k,n,b"path"));
+            let mut mine = false;
+            let k = match captured(&p,&path,&mut mine) { Some(found) => found, None => {
+                let words = fill(b"the checked script {} is not among the captured files",&path,b"",b"");
+                cmd_report::refuse(&mut r,b"K0104",&words);
+                return false;
+            }, };
+            let bytes = src_object::contents(&p.t.g.files,k);
+            if !placed(&mut r,&sources,&path,&bytes) { return false; }
+            if mine && !borrowed { put(&mut lines,b"own "); } else { put(&mut lines,b"linked "); }
+            put(&mut lines,&path);
+            put(&mut lines,b"\n");
+        }
+        n = next(&p.k,n);
+    }
+    let list = at(&dir,b"scripts");
+    dr_stage::keep(&mut r,&list,&lines)
+}
+
+pub fn prepare(r: &mut Reporter, p: &Package) -> Vec<u8> uses alloc,env,fs,io {
+    let dir = dr_stage::apart(&mut r);
+    if dir.len() == 0 { return dir; }
+    let core = at(&dir,b"core.json");
+    let build = at(&dir,b"build");
+    let mut good = dr_stage::keep(&mut r,&core,&p.core);
+    // A digest is its kind, a colon and 64 digits. The file has the digits.
+    good = good && dr_stage::keep(&mut r,&build,&p.i.toolchain[p.i.toolchain.len()-64..p.i.toolchain.len()]);
+    let sources = at(&dir,b"sources");
+    if good { good = all_placed(&mut r,&sources,&p.e.src); }
+    if good { good = scripts(&mut r,&p,&dir,&sources); }
+    if good { return dir; }
+    dr_stage::remove(&dir);
+    vec_new()
+}
+
+fn option(c: &mut Command, name: &[u8], value: &[u8]) uses alloc {
+    let mut words = cert_text::copy(&name);
+    put(&mut words,&value);
+    host::arg(&mut c,&words);
+}
+
+// The kernel that --expect-plan approved. Only its gate measures one.
+fn approved(p: &Package) -> Vec<u8> uses alloc {
+    if p.tools.kernel != cmd_tools::MEASURED { return vec_new(); }
+    rc_base::member(&p.tools.d,p.tools.lean,b"build")
+}
+
+// What a run with the pinned Lean needs besides.
+fn second(c: &mut Command, p: &Package, dir: &[u8], root: &[u8], stored: bool) uses alloc,env {
+    let bases = at(&root,b"target/kamotsu/base");
+    option(&mut c,b"--lean=",&bases);
+    let list = at(&dir,b"scripts");
+    option(&mut c,b"--scripts=",&list);
+    let mut store: Vec<u8> = vec_new();
+    let mut origin: Vec<u8> = vec_new();
+    cmd_settings::lean_root(&root,&mut store,&mut origin);
+    if stored && store.len() > 0 { option(&mut c,b"--evidence=",&store); }
+    let kernel = approved(&p);
+    if kernel.len() > 0 { option(&mut c,b"--approved=",&kernel); }
+}
+
+// `name` is the directory of the answer. A verification never looks at the
+// store.
+fn stage(p: &Package, s: &Stages, r: &Reporter, dir: &[u8], name: &[u8], stored: bool) -> Command uses alloc,env {
+    let mut c = dr_stage::command(&s,&STAGE);
+    dr_stage::messages(&mut c,&r);
+    if r.classroom { host::arg(&mut c,b"--classroom"); }
+    let later = fr_package::language_02(&p.t.g,p.node);
+    if later { host::arg(&mut c,b"--rules=2"); } else { host::arg(&mut c,b"--rules=1"); }
+    let wanted = text(&p.k,find(&p.k,p.table,b"proof_profile"));
+    if p.i.closed { host::arg(&mut c,b"--closed-tests"); }
+    else if later && std::byte_index::compare(&wanted,&rel_profile::LINEAR_5) == 0 { host::arg(&mut c,b"--closed-tests=held"); }
+    let mut origin: Vec<u8> = vec_new();
+    let mut count: Vec<u8> = vec_new();
+    let most = cmd_settings::jobs(&mut origin);
+    cert_text::number(&mut count,most);
+    option(&mut c,b"--jobs=",&count);
+    let mut cache: Vec<u8> = vec_new();
+    cmd_settings::witness_root(&mut cache,&mut origin);
+    let store = cmd_settings::witness_store(&cache);
+    if stored && store.len() > 0 { option(&mut c,b"--store=",&store); }
+    option(&mut c,b"--package=",&p.i.root);
+    let sources = at(&dir,b"sources");
+    option(&mut c,b"--root=",&sources);
+    let made = at(&dir,&name);
+    option(&mut c,b"--output=",&made);
+    let bases = at(&dir,b"bases");
+    option(&mut c,b"--bases=",&bases);
+    c
+}
+
+fn inputs(c: &mut Command, s: &Stages, dir: &[u8]) uses alloc {
+    let kernel = dr_stage::part(&s,&KERNEL);
+    let build = at(&dir,b"build");
+    let core = at(&dir,b"core.json");
+    host::arg(&mut c,&kernel);
+    host::arg(&mut c,&build);
+    host::arg(&mut c,&core);
+}
+
+// A document that the proof program wrote. NONE after a report.
+pub fn read(r: &mut Reporter, dir: &[u8], name: &[u8], d: &mut Doc) -> usize uses alloc,env,fs,io {
+    let path = at(&dir,&name);
+    let bytes = match std::file_snapshot::read(&path,1073741824) { Ok(data) => data, Err(_) => {
+        let words = fill(b"the proof program left no {}",&name,b"",b"");
+        cmd_report::refuse(&mut r,b"K0101",&words);
+        return NONE;
+    }, };
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::read(&bytes,&mut d,&mut problem);
+    if root == NONE { let words = fill(b"{} of the proof program is not valid: {}",&name,&problem,b""); cmd_report::refuse(&mut r,b"K0101",&words); }
+    root
+}
+
+// What the package and each dependency ask of the compiler: its stage, the
+// kernel that replays the proofs and the effects of the sources. The answer
+// for this kernel in `list`.
+fn accepts(p: &Package, kernel: &[u8], list: &mut Diagnostics) uses alloc {
+    let stage = cert_text::word(&cert_names::STAGES,cert_names::TOOLCHAIN_STAGE);
+    let table = p.table;
+    let mut own = cert_verdict::reasons();
+    cert_verdict::compiler(&p.k,find(&p.k,table,b"policy"),&stage,&kernel,&p.k,find(&p.k,table,b"capabilities"),&mut own);
+    for i in 0usize..cert_verdict::count(&own) { cert_verdict::report(&own,i,b"",&mut list); }
+    let mut n = first(&p.k,find(&p.k,table,b"dependencies"));
+    while n != NONE {
+        let name = text(&p.k,find(&p.k,n,b"name"));
+        let prefix = fill(b"dependency `{}`: ",&name,b"",b"");
+        let mut some = cert_verdict::reasons();
+        cert_verdict::compiler(&p.k,find(&p.k,n,b"policy"),&stage,&kernel,&p.k,find(&p.k,n,b"capabilities"),&mut some);
+        for i in 0usize..cert_verdict::count(&some) { cert_verdict::report(&some,i,&prefix,&mut list); }
+        n = next(&p.k,n);
+    }
+}
+
+// The same for the proof program, which may still have another kernel to try.
+fn told(r: &mut Reporter, dir: &[u8], name: &[u8], list: &Diagnostics) -> bool uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let all = cert_value::array(&mut d);
+    for i in 0usize..diag::count(&list) {
+        let row = cert_value::table(&mut d);
+        let code = cert_report::code(&list,i);
+        let message = cert_report::message(&list,i);
+        cert_value::put_text(&mut d,row,b"code",&code);
+        cert_value::put_text(&mut d,row,b"message",&message);
+        let notes = cert_value::put_array(&mut d,row,b"notes");
+        for m in 0usize..diag::part_count(&list,i) {
+            let mut words: Vec<u8> = vec_new();
+            diag::put_part(&mut words,&list,i,m);
+            cert_value::push_text(&mut d,notes,&words);
+        }
+        cert_value::push(&mut d,all,row);
+    }
+    let words = cert_value::canonical(&d,all);
+    let path = at(&dir,&name);
+    dr_stage::keep(&mut r,&path,&words)
+}
+
+// Both kernels are asked before the first one runs. False when a refusal
+// could not be written.
+fn judged(r: &mut Reporter, p: &Package, dir: &[u8], native: &Diagnostics, c: &mut Command) -> bool uses alloc,env,fs,io {
+    if diag::count(&native) > 0 {
+        if !told(&mut r,&dir,b"refused",&native) { return false; }
+        let path = at(&dir,b"refused");
+        option(&mut c,b"--refused=",&path);
+    }
+    let mut lean = diag::diagnostics();
+    accepts(&p,&ln_toolchain::DISTRIBUTION,&mut lean);
+    if diag::count(&lean) == 0 { return true; }
+    if !told(&mut r,&dir,b"lean-refused",&lean) { return false; }
+    let path = at(&dir,b"lean-refused");
+    option(&mut c,b"--lean-refused=",&path);
+    true
+}
+
+// The rules of the package and of its dependencies for contracts and
+// examples, once every goal is proved.
+fn specified(r: &mut Reporter, p: &Package, dir: &[u8], k: &Doc, table: usize) -> i32 uses alloc,env,fs,io {
+    let mut g = cert_value::new();
+    let goals = read(&mut r,&dir,b"proofs/goals.json",&mut g);
+    if goals == NONE { return dr_stage::INFRASTRUCTURE; }
+    let mut core = rel_core::empty();
+    if !rel_core::open(&p.core,&mut core) { cmd_report::refuse(&mut r,b"K0101",b"the checked program cannot be read again"); return dr_stage::INFRASTRUCTURE; }
+    let mut e = cert_value::new();
+    let examples = rel_assemble::examples(&p.core,&core,&g,goals,rel_package::is_02(&k,table),&mut e);
+    let mut ids = cert_text::list();
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE { let id = text(&g,find(&g,n,b"id")); cert_text::push(&mut ids,&id); n = next(&g,n); }
+    let sorted = cert_text::sorted(&ids);
+    let mut reasons = cert_verdict::reasons();
+    rel_assemble::specification(&k,table,&e,examples,&sorted,&mut reasons);
+    if cert_verdict::count(&reasons) == 0 { return 0; }
+    let mut found = diag::diagnostics();
+    for i in 0usize..cert_verdict::count(&reasons) { cert_verdict::report(&reasons,i,b"",&mut found); }
+    cmd_report::diagnostics(&mut r,&found,&p.e.src);
+    cmd_report::refuse(&mut r,&REFUSED,b"compilation refused: the source specification policy did not pass");
+    1
+}
+
+fn ready(r: &mut Reporter, s: &Stages) -> bool uses alloc,io {
+    if s.problem.len() == 0 { return true; }
+    cmd_report::refuse(&mut r,b"K0101",&s.problem);
+    false
+}
+
+pub fn answer(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], mode: &[u8], name: &[u8], stored: bool, lean: bool) -> i32 uses alloc,env,fs,io {
+    answered(&mut r,&p,&s,&dir,&root,&mode,&name,b"",stored,lean)
+}
+
+pub fn verified(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], mode: &[u8], name: &[u8], step: &[u8], lean: bool) -> i32 uses alloc,env,fs,io {
+    answered(&mut r,&p,&s,&dir,&root,&mode,&name,&step,false,lean)
+}
+
+fn answered(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], mode: &[u8], name: &[u8], step: &[u8], stored: bool, lean: bool) -> i32 uses alloc,env,fs,io {
+    if !ready(&mut r,&s) { return dr_stage::INFRASTRUCTURE; }
+    let mut c = stage(&p,&s,&r,&dir,&name,stored);
+    if lean { second(&mut c,&p,&dir,&root,stored); }
+    host::arg(&mut c,&mode);
+    if step.len() > 0 { option(&mut c,b"--step=",&step); }
+    inputs(&mut c,&s,&dir);
+    dr_stage::report(&mut r,&s,&c,&STAGE)
+}
+
+pub fn compile(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8]) -> i32 uses alloc,env,fs,io {
+    if !ready(&mut r,&s) { return dr_stage::INFRASTRUCTURE; }
+    let lean = is_lean(&p,cmd_inputs::ANY);
+    let mut native = diag::diagnostics();
+    accepts(&p,&p.i.toolchain,&mut native);
+    if diag::count(&native) > 0 && !lean {
+        cmd_report::diagnostics(&mut r,&native,&p.e.src);
+        cmd_report::refuse(&mut r,&REFUSED,b"compilation refused: the required proofs could not all be established");
+        return 1;
+    }
+    let mut c = stage(&p,&s,&r,&dir,b"proofs",true);
+    if lean {
+        second(&mut c,&p,&dir,&root,true);
+        if !judged(&mut r,&p,&dir,&native,&mut c) { return 1; }
+    }
+    host::arg(&mut c,b"--compile");
+    inputs(&mut c,&s,&dir);
+    let code = dr_stage::report(&mut r,&s,&c,&STAGE);
+    if code != 0 { return code; }
+    specified(&mut r,&p,&dir,&p.k,p.table)
+}
+
+pub struct Asked { pub item: Vec<u8>, pub export: Vec<u8>, pub report: Vec<u8>, pub profile: usize }
+
+// `kamotsu prove`. The proof program also writes the lock, the report and
+// the requests. It has their places as the caller wrote them.
+pub fn prove(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], a: &Asked) -> i32 uses alloc,env,fs,io {
+    if !ready(&mut r,&s) { return dr_stage::INFRASTRUCTURE; }
+    let pins = at(&dir,b"pins.json");
+    let mut d = cert_value::new();
+    let trees = cert_value::table(&mut d);
+    let mut n = first(&p.k,find(&p.k,p.table,b"dependencies"));
+    while n != NONE {
+        let name = text(&p.k,find(&p.k,n,b"name"));
+        let tree = text(&p.k,find(&p.k,n,b"tree"));
+        cert_value::put_text(&mut d,trees,&name,&tree);
+        n = next(&p.k,n);
+    }
+    let words = cert_value::canonical(&d,trees);
+    if !dr_stage::keep(&mut r,&pins,&words) { return 1; }
+    let lock = at(&root,b"Kamotsu.lock");
+    let mut c = stage(&p,&s,&r,&dir,b"proofs",true);
+    if is_lean(&p,a.profile) {
+        second(&mut c,&p,&dir,&root,true);
+        option(&mut c,b"--sources=",&root);
+    }
+    option(&mut c,b"--lock=",&lock);
+    option(&mut c,b"--pins=",&pins);
+    if a.item.len() > 0 { option(&mut c,b"--item=",&a.item); }
+    if a.export.len() > 0 { option(&mut c,b"--export=",&a.export); }
+    if a.report.len() > 0 { option(&mut c,b"--report=",&a.report); }
+    inputs(&mut c,&s,&dir);
+    dr_stage::report(&mut r,&s,&c,&STAGE)
+}
+
+fn field(line: &[u8], at: usize) -> Vec<u8> uses alloc {
+    let mut from = 0usize;
+    let mut left = at;
+    for i in 0usize..line.len()+1 {
+        if i < line.len() && line[i] != 9 { continue; }
+        if left == 0 { return cert_text::copy(&line[from..i]); }
+        left -= 1;
+        from = i+1;
+    }
+    vec_new()
+}
+
+// A number of such a line.
+pub fn number_at(line: &[u8], at: usize) -> usize uses alloc {
+    let words = field(&line,at);
+    match cert_names::parse_decimal(&words) { Some(n) => n as usize, None => 0, }
+}
+
+// The file `uses` has a line for each goal: its identity, its key in the
+// store, what the store had, then stored, searched, the replays and the
+// microseconds that it took.
+// The last replay base that the proof program prepared, and whether Lean ran.
+fn based(h: &mut cmd_history::Execution, dir: &[u8]) uses alloc,fs {
+    let path = at(&dir,b"bases");
+    let all = match std::file_snapshot::read(&path,65536) { Ok(data) => data, Err(_) => { return; }, };
+    let mut from = 0usize;
+    for i in 0usize..all.len() {
+        if all[i] != 10 { continue; }
+        let kind = cert_text::word(&all[from..i],0);
+        let digest = cert_text::word(&all[from..i],1);
+        from = i+1;
+        cmd_history::input(&mut h,b"regenerated proof base",b"search",&digest);
+        if std::bytes::equal(&kind,b"lean") { cmd_history::lean(&mut h); }
+        cmd_history::enter(&mut h,b"search");
+    }
+}
+
+pub fn observed(h: &mut cmd_history::Execution, dir: &[u8]) uses alloc,env,fs {
+    based(&mut h,&dir);
+    let path = at(&dir,b"proofs/uses");
+    let all = match std::file_snapshot::read(&path,1073741824) { Ok(data) => data, Err(_) => { return; }, };
+    let mut cache: Vec<u8> = vec_new();
+    let mut origin: Vec<u8> = vec_new();
+    cmd_settings::witness_root(&mut cache,&mut origin);
+    let store = cmd_settings::witness_store(&cache);
+    cmd_history::search(&mut h,&store);
+    let mut from = 0usize;
+    for i in 0usize..all.len() {
+        if all[i] != 10 { continue; }
+        let line = cert_text::copy(&all[from..i]);
+        from = i+1;
+        let id = field(&line,0);
+        let hex = field(&line,1);
+        let key = fill(b"sha256:{}",&hex,b"",b"");
+        let mut had = field(&line,2);
+        // The history counts these two under their plural.
+        if std::bytes::equal(&had,b"hit") { put(&mut had,b"s"); }
+        if std::bytes::equal(&had,b"miss") { put(&mut had,b"es"); }
+        let stored = field(&line,3);
+        let searched = field(&line,4);
+        let replays = number_at(&line,5);
+        cmd_history::goal(&mut h,&id,&key,&had,stored.len() > 1,searched.len() > 1,replays);
+    }
+    cmd_history::enter(&mut h,b"search");
+    cmd_history::enter(&mut h,b"replay");
+}

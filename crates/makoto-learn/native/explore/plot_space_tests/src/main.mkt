@@ -1,0 +1,577 @@
+mod figures;
+mod ml_buffer;
+mod ml_check;
+mod ml_colormap;
+mod ml_draw;
+mod ml_eps;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label_fonts;
+mod ml_paint;
+mod ml_pow;
+mod ml_pdf;
+mod ml_plot_fonts;
+mod ml_plot_plan;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_real;
+mod ml_scene;
+mod ml_space;
+mod ml_space_add;
+mod ml_space_camera;
+mod ml_space_compose;
+mod ml_space_frame;
+mod ml_space_levels;
+mod ml_space_light;
+mod ml_space_room;
+mod ml_svg;
+mod ml_trig;
+mod ml_vec;
+mod records;
+
+use figures::{KINDS, figure, hills, ring, scattered, sized, steps};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_colormap::{Map, colors};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_font_face::Family;
+use ml_label_fonts::Loaded;
+use ml_paint::hex;
+use ml_plot_fonts::read_fonts;
+use ml_real::round;
+use ml_scene::Scene;
+use ml_space::Space;
+
+/// Draw figures in space, and write into the folder that argument 1 names what `verify.py` compares. Without a folder,
+/// print a few small results, for the comparison of the interpreter with native code. With `cells` or `points` as argument 2, draw
+/// only a surface with that many cells in a row, or that many points, which argument 3 gives. With the files of a family of fonts and of one for
+/// further signs as arguments 2 to 6, lay the labels out in them and write nothing else.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let folder = argument(1);
+    let what = argument(2);
+    let further = argument(6);
+    let done = match folder {
+        Ok(f) => match what {
+            Ok(w) => match further {
+                Ok(last) => lent(&f, &w, &last),
+                Err(_) => large(&f, &w),
+            },
+            Err(_) => all(&f),
+        },
+        Err(_) => few(),
+    };
+    if let Err(e) = done {
+        print_str("error ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    let named = names(&mut r);
+    if let Err(e) = named {
+        return status(e);
+    }
+    let checked = refusals(&mut r);
+    if let Err(e) = checked {
+        return status(e);
+    }
+    r.finish()
+}
+
+/// `folder/name`, `n` and `ending` as one path.
+fn path(folder: &[u8], name: &[u8], n: usize, ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.uint(n as u64);
+    b.text(&ending);
+    b.finish()
+}
+
+fn write_text(folder: &[u8], name: &[u8], b: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    let at = path(&folder, &name, 0, ".txt")?;
+    write_file(&at, &text)?;
+    Ok(())
+}
+
+fn svg(folder: &[u8], name: &[u8], n: usize, s: &Scene) -> Result<(), Error>
+    uses fs, alloc
+{
+    let o = ml_svg::options();
+    let d = ml_svg::write(&s, &o)?;
+    let at = path(&folder, &name, n, ".svg")?;
+    write_file(&at, &d.bytes)?;
+    Ok(())
+}
+
+/// Write a scene in all three formats.
+fn files(folder: &[u8], name: &[u8], n: usize, s: &Scene) -> Result<(), Error>
+    uses fs, alloc
+{
+    svg(&folder, &name, n, &s)?;
+    let p = ml_pdf::options();
+    let two = ml_pdf::write(&s, &p)?;
+    let at = path(&folder, &name, n, ".pdf")?;
+    write_file(&at, &two.bytes)?;
+    let e = ml_eps::options();
+    let three = ml_eps::write(&s, &e)?;
+    let to = path(&folder, &name, n, ".eps")?;
+    write_file(&to, &three.bytes)?;
+    Ok(())
+}
+
+fn eye_of(n: usize) -> f64 {
+    if n % 3 == 0 {
+        return 0.0;
+    }
+    if n % 3 == 1 { 3.0 } else { 1.5 }
+}
+
+/// The labels of figures from 24 by 13 directions, each from three distances.
+fn directions(b: &mut Buffer, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    for kind in 0..3usize {
+        for i in 0..24usize {
+            for j in 0..13usize {
+                for k in 0..3usize {
+                    let azimuth = 15.0 * i as% f64;
+                    let elevation = 15.0 * j as% f64 - 90.0;
+                    let eye = eye_of(k);
+                    one_direction(&mut b, &fonts, kind, azimuth, elevation, eye)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A box with numbers, one with long numbers and long names in a small rectangle, and one with names of categories.
+fn one_direction(
+    b: &mut Buffer,
+    fonts: &[Loaded],
+    kind: usize,
+    azimuth: f64,
+    elevation: f64,
+    eye: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    if kind == 2 {
+        let s = figure(4, azimuth, elevation, eye)?;
+        return records::labels(&mut b, &fonts, &s, kind, azimuth, elevation, eye);
+    }
+    let mut s = Space::new(if kind == 0 { sized(252.0, 187.2) } else { sized(200.0, 180.0) });
+    s.stand(azimuth, elevation);
+    if eye > 0.0 {
+        s.eye(eye);
+    }
+    if kind == 0 {
+        let x = [-1.0, 1.0];
+        let y = [0.0, 7.0];
+        let z = [3.0, 4.0];
+        s.scatter(&x, &y, &z);
+        s.labels("First", "Second", "Third");
+    } else {
+        let x = [1000.0, 1500.0];
+        let y = [-0.00125, 0.00375];
+        let z = [20000.0, 120000.0];
+        s.scatter(&x, &y, &z);
+        s.labels("Distance from the shore (m)", "Slope of the ground", "Inhabitants of the place");
+        s.title("A figure with a title");
+        s.values(&z);
+    }
+    records::labels(&mut b, &fonts, &s, kind, azimuth, elevation, eye)
+}
+
+/// A surface without light and edges, whose cells can be told apart in the file by their outlines.
+fn plain_surface(n: usize) -> Result<Space, Error>
+    uses alloc
+{
+    let mut s = Space::new(sized(252.0, 187.2));
+    let turns = [-60.0, 20.0, 135.0, -100.0, 200.0, 75.0];
+    let lifts = [30.0, 12.0, -25.0, 55.0, 5.0, 80.0];
+    s.stand(turns[n % 6], lifts[n % 6]);
+    let eye = eye_of(n);
+    if eye > 0.0 {
+        s.eye(eye);
+    }
+    if n % 4 == 3 {
+        let a = ring(1.0, 0.35, 0.0, 10, 18)?;
+        let b = ring(0.0, 0.8, 0.7, 9, 15)?;
+        s.sheet(&a.x, &a.y, &a.z, a.cols);
+        s.light(0.0);
+        s.edges(0.0, hex(0x000000));
+        s.sheet(&b.x, &b.y, &b.z, b.cols);
+        s.light(0.0);
+        s.edges(0.0, hex(0x000000));
+        return Ok(s);
+    }
+    let x = steps(-2.0, 2.0, 15)?;
+    let y = steps(-1.5, 2.0, 13)?;
+    let z = hills(n % 4, &x, &y, 0.0)?;
+    s.surface(&x, &y, &z);
+    s.light(0.0);
+    s.edges(0.0, hex(0x000000));
+    if n >= 12 {
+        let w = hills((n + 1) % 3, &x, &y, 0.3)?;
+        s.surface(&x, &y, &w);
+        s.light(0.0);
+        s.edges(0.0, hex(0x000000));
+    }
+    Ok(s)
+}
+
+/// Surfaces and clouds that are thinned, and those that just are not.
+fn thinned(b: &mut Buffer, folder: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let rows = [61usize, 41, 100];
+    let cols = [83usize, 21, 7];
+    let most = [500usize, 800, 599];
+    for i in 0..3usize {
+        let x = steps(-2.0, 2.0, cols[i])?;
+        let y = steps(-2.0, 2.0, rows[i])?;
+        let z = hills(i, &x, &y, 0.1)?;
+        let mut s = Space::new(sized(252.0, 187.2));
+        s.surface(&x, &y, &z);
+        s.at_most(most[i], 1000);
+        records::counts(&mut b, "thinned", &s)?;
+        let mut own = Buffer::new();
+        records::places(&mut own, &s)?;
+        let text = own.finish()?;
+        let at = path(&folder, "thinned", i, ".txt")?;
+        write_file(&at, &text)?;
+    }
+    for i in 0..3usize {
+        let n = [1000usize, 1001, 20000];
+        let g = scattered(20 + i as u64, n[i], 1.0)?;
+        let mut s = Space::new(sized(252.0, 187.2));
+        s.scatter(&g.x, &g.y, &g.z);
+        s.range(0, -0.9, 1.0);
+        s.at_most(20000, 1000);
+        records::counts(&mut b, "cloud", &s)?;
+        let mut own = Buffer::new();
+        records::places(&mut own, &s)?;
+        let text = own.finish()?;
+        let at = path(&folder, "cloud", i, ".txt")?;
+        write_file(&at, &text)?;
+        let drawn = s.drawn()?;
+        svg(&folder, "cloud", i, &drawn.scene)?;
+    }
+    Ok(())
+}
+
+/// A surface that is not painted, with areas of equal height on the floor and cuts on the walls. Two in three have a flat part at 0 or at 0.4,
+/// whose heights are off by less than 1e-12.
+fn shaded(n: usize) -> Result<Space, Error>
+    uses alloc
+{
+    let x = steps(-2.0, 2.0, 21)?;
+    let y = steps(-1.5, 2.0, 17)?;
+    let hill = hills(n % 3, &x, &y, 0.2)?;
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..hill.len() {
+        let noise = 1e-13 * ((i % 11 * 7 % 11) as% f64 - 5.0);
+        let flat = if n % 3 == 1 { 0.0 } else { 0.4 };
+        let far = i % 21 > 12 || i / 21 < 6;
+        let high = if i < hill.len() { hill[i] } else { 0.0 };
+        ml_vec::push(&mut z, if n % 3 > 0 && far { flat + noise } else { high })?;
+    }
+    let mut s = Space::new(sized(252.0, 187.2));
+    s.surface(&x, &y, &z);
+    s.map(Map::Lagoon);
+    s.fade(0.0);
+    s.edges(0.0, hex(0x000000));
+    if n % 2 == 0 {
+        s.floor_steps(4 + n % 5, true);
+    } else {
+        let levels = [-0.35, -0.05, 0.13, 0.31, 0.55];
+        s.floor_areas(&levels);
+    }
+    let across = [-1.93, 0.1, 1.2];
+    let along = [-0.4, 1.77];
+    s.wall_lines(&across, &along);
+    s.range(2, -3.0, 3.0);
+    let turns = [-60.0, 25.0, 130.0, 215.0];
+    let lifts = [40.0, -35.0, 70.0, 20.0, -65.0];
+    s.stand(turns[n % 4], lifts[n % 5]);
+    let eye = eye_of(n / 2);
+    if eye > 0.0 {
+        s.eye(eye);
+    }
+    Ok(s)
+}
+
+/// Shadows, the rule for levels, light, and surfaces whose colours stand for heights.
+fn readable(folder: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    let table = colors(Map::Lagoon, 256)?;
+    for i in 0..table.len() {
+        b.text("color ");
+        b.uint(round(255.0 * table[i].r) as% u64);
+        b.byte(32);
+        b.uint(round(255.0 * table[i].g) as% u64);
+        b.byte(32);
+        b.uint(round(255.0 * table[i].b) as% u64);
+        b.byte(10);
+    }
+    records::level_rules(&mut b, 11, 400, 6.0)?;
+    records::lights(&mut b, 12, 1000, 1.0)?;
+    write_text(&folder, "rules", b)?;
+    for i in 0..24usize {
+        let s = shaded(i)?;
+        let whole = s.scene()?;
+        svg(&folder, "shadow", i, &whole)?;
+        let mut own = Buffer::new();
+        records::shadows(&mut own, &s)?;
+        let text = own.finish()?;
+        let at = path(&folder, "shadow", i, ".txt")?;
+        write_file(&at, &text)?;
+    }
+    for i in 0..12usize {
+        let x = steps(-2.0, 2.0, 15)?;
+        let z = hills(i % 3, &x, &x, 0.3)?;
+        let mut s = Space::new(sized(252.0, 187.2));
+        s.surface(&x, &x, &z);
+        s.map(Map::Lagoon);
+        s.stand(30.0 * i as% f64 - 170.0, 32.0 * (i % 6) as% f64 - 80.0);
+        let whole = s.scene()?;
+        svg(&folder, "colored", i, &whole)?;
+        let mut own = Buffer::new();
+        records::places(&mut own, &s)?;
+        let text = own.finish()?;
+        let at = path(&folder, "colored", i, ".txt")?;
+        write_file(&at, &text)?;
+    }
+    Ok(())
+}
+
+fn all(folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut b = Buffer::new();
+    records::cameras(&mut b, 1, 4000, 0.5)?;
+    write_text(&folder, "cameras", b)?;
+    let mut l = Buffer::new();
+    let none: Vec<Loaded> = vec_new();
+    directions(&mut l, &none)?;
+    write_text(&folder, "labels", l)?;
+    let mut c = Buffer::new();
+    for i in 0..24usize {
+        let kind = i % KINDS;
+        let azimuth = 47.0 * i as% f64 - 300.0;
+        let elevation = 13.0 * i as% f64 - 150.0 - if i > 11 { 60.0 } else { 0.0 };
+        let lift = if elevation > 90.0 {
+            90.0
+        } else {
+            if elevation < -90.0 { -90.0 } else { elevation }
+        };
+        let s = figure(kind, azimuth, lift, eye_of(i))?;
+        let whole = s.scene()?;
+        files(&folder, "view", i, &whole)?;
+        records::counts(&mut c, "view", &s)?;
+        let more = figure(kind, azimuth + 360.0, lift, eye_of(i))?;
+        let turned = more.scene()?;
+        svg(&folder, "turned", i, &turned)?;
+        let less = figure(kind, azimuth - 1080.0, lift, eye_of(i))?;
+        let back = less.scene()?;
+        svg(&folder, "back", i, &back)?;
+    }
+    for i in 0..24usize {
+        let s = plain_surface(i)?;
+        let whole = s.scene()?;
+        svg(&folder, "surface", i, &whole)?;
+        records::counts(&mut c, "surface", &s)?;
+        let mut own = Buffer::new();
+        records::places(&mut own, &s)?;
+        let text = own.finish()?;
+        let at = path(&folder, "surface", i, ".txt")?;
+        write_file(&at, &text)?;
+    }
+    thinned(&mut c, &folder)?;
+    readable(&folder)?;
+    write_text(&folder, "reports", c)
+}
+
+/// The labels once more, in fonts that are read from files.
+fn lent(folder: &[u8], regular: &[u8], further: &[u8]) -> Result<(), Error>
+    uses env, fs, alloc
+{
+    let bold = argument(3)?;
+    let italic = argument(4)?;
+    let both = argument(5)?;
+    let fonts = read_fonts(Family::Helvetica, &regular, &bold, &italic, &both, &further)?;
+    let mut b = Buffer::new();
+    directions(&mut b, &fonts)?;
+    write_text(&folder, "lent", b)
+}
+
+/// The number that a text begins with.
+fn read_number(text: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..text.len() {
+        if text[i] >= 48 && text[i] <= 57 && n < 100000000 {
+            n = n * 10 + (text[i] - 48) as usize;
+        }
+    }
+    n
+}
+
+/// Draw a surface of `n` by `n` cells, or `n` points, and write it in all formats. With any argument 4 nothing is left out.
+fn large(folder: &[u8], what: &[u8]) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let given = argument(3)?;
+    let n = read_number(&given);
+    if n < 2 || n > 10000000 || what.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let whole = argument(4);
+    let mut s = Space::new(sized(252.0, 187.2));
+    if what[0] == 99 {
+        let x = steps(-2.0, 2.0, n + 1)?;
+        let z = hills(1, &x, &x, 0.0)?;
+        s.surface(&x, &x, &z);
+    } else {
+        let g = scattered(3, n, 1.0)?;
+        s.scatter(&g.x, &g.y, &g.z);
+    }
+    if let Ok(w) = whole {
+        s.at_most(100000000, 100000000);
+    }
+    let d = s.drawn()?;
+    files(&folder, &what, n, &d.scene)?;
+    let mut b = Buffer::new();
+    records::counts(&mut b, &what, &s)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+/// Small results of each kind on the standard output.
+fn few() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    records::cameras(&mut b, 5, 6, 0.5)?;
+    let none: Vec<Loaded> = vec_new();
+    one_direction(&mut b, &none, 1, 30.0, 45.0, 0.0)?;
+    let mut s = Space::new(sized(252.0, 187.2));
+    let x = steps(-2.0, 2.0, 5)?;
+    let z = hills(1, &x, &x, 0.0)?;
+    s.surface(&x, &x, &z);
+    s.eye(2.0);
+    let g = scattered(3, 5, 1.0)?;
+    s.scatter(&g.x, &g.y, &g.z);
+    s.line(&g.x, &g.y, &g.z);
+    records::counts(&mut b, "few", &s)?;
+    let whole = s.scene()?;
+    let o = ml_svg::options();
+    let d = ml_svg::write(&whole, &o)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    print_bytes(&d.bytes);
+    println();
+    Ok(())
+}
+
+fn is(r: Result<Scene, Error>, e: Error) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(x) => x == e,
+    }
+}
+
+/// The name of the colour bar.
+fn bar_name(s: &Space) -> usize {
+    if s.flat.panels.len() > 0 { s.flat.panels[0].values.len() } else { 99 }
+}
+
+/// When a colour bar has the name of the third axis.
+fn names(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = steps(0.0, 1.0, 5)?;
+    let z = hills(0, &x, &x, 0.0)?;
+    let mut a = Space::new(sized(252.0, 187.2));
+    a.labels("x", "y", "Depth");
+    r.expect("a bar has no name without a surface", bar_name(&a) == 0);
+    a.surface(&x, &x, &z);
+    r.expect("a bar for heights has the name of the third axis", bar_name(&a) == 5);
+    a.values(&z);
+    r.expect("a bar for other values has not", bar_name(&a) == 0);
+    a.values_label("Heat");
+    r.expect("a bar has the name that it is given", bar_name(&a) == 4);
+    let mut b = Space::new(sized(252.0, 187.2));
+    b.surface(&x, &x, &z);
+    b.labels("x", "y", "Depth");
+    r.expect("the name may follow the surface", bar_name(&b) == 5);
+    b.values_label("");
+    b.labels("x", "y", "Depths");
+    r.expect("an empty name stays", bar_name(&b) == 0);
+    Ok(())
+}
+
+/// What must not be drawn.
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let two = [0.0, 1.0];
+    let three = [0.0, 1.0, 2.0];
+    let mut a = Space::new(sized(252.0, 187.2));
+    a.scatter(&two, &two, &three);
+    r.expect("columns of different lengths are refused", is(a.scene(), Error::Shape));
+    let mut b = Space::new(sized(252.0, 187.2));
+    b.scatter(&two, &two, &two);
+    b.stand(0.0, 91.0);
+    r.expect("an elevation of 91 degrees is refused", is(b.scene(), Error::Domain));
+    let mut c = Space::new(sized(252.0, 187.2));
+    c.scatter(&two, &two, &two);
+    c.eye(1.4);
+    r.expect("an eye within the box is refused", is(c.scene(), Error::Domain));
+    let mut d = Space::new(sized(30.0, 30.0));
+    d.scatter(&two, &two, &two);
+    r.expect("a page without room is refused", is(d.scene(), Error::Limit));
+    let mut e = Space::new(sized(252.0, 187.2));
+    let x = steps(0.0, 1.0, 12)?;
+    let z = hills(0, &x, &x, 0.0)?;
+    e.surface(&x, &x, &z);
+    e.at_most(120, 1000);
+    r.expect("a surface that would be thinned is refused", is(e.scene(), Error::Limit));
+    e.at_most(121, 1000);
+    let fits = match e.scene() {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    r.expect("a surface of as many cells as allowed is drawn", fits);
+    let mut f = Space::new(sized(252.0, 187.2));
+    f.scatter(&x, &x, &x);
+    f.at_most(100, 11);
+    let many = match f.drawn() {
+        Ok(k) => k.report.covered == 0 && k.report.points == 12,
+        Err(_) => false,
+    };
+    r.expect("points that do not cover each other are all drawn", many);
+    let mut g = Space::new(sized(252.0, 187.2));
+    g.surface(&two, &two, &three);
+    r.expect("a surface with too few heights is refused", is(g.scene(), Error::Shape));
+    let mut h = Space::new(sized(252.0, 187.2));
+    h.stand(0.0 / 0.0, 0.0);
+    r.expect("an angle that is not a number is refused", is(h.scene(), Error::Domain));
+    Ok(())
+}

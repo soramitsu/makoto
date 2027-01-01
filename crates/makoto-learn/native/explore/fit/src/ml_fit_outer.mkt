@@ -1,0 +1,85 @@
+use ml_exp::exp;
+use ml_log::ln;
+
+/// Where a second derivative stands in `Terms::bend`.
+const PLACE: [usize; 9] = [0, 1, 2, 1, 3, 4, 2, 4, 5];
+
+/// Whether the parameters are a location and a scale of the numbers themselves.
+fn is_plain(family: Family) -> bool {
+    match family {
+        Family::Normal => true,
+        Family::Logistic => true,
+        Family::Gumbel => true,
+        Family::GumbelSmallest => true,
+        Family::Cauchy => true,
+        _ => false,
+    }
+}
+
+pub fn outer(family: Family, at: [f64; 3], centre: f64) -> [f64; 3] {
+    if is_plain(family) {
+        return [centre + at[0], at[1], 0.0];
+    }
+    match family {
+        Family::LogNormal => [ln(centre) + at[0], at[1], 0.0],
+        Family::Weibull => [1.0 / at[1], centre * exp(at[0]), 0.0],
+        Family::Student => [at[2], centre + at[0], at[1]],
+        Family::ExtremeValue => [at[2], centre + at[0], at[1]],
+        Family::Gamma => [at[0], at[1] / at[0], 0.0],
+        Family::Geometric => [1.0 / (1.0 + at[0]), 0.0, 0.0],
+        Family::Binomial(_) => [at[0] / (1.0 + at[0]), 0.0, 0.0],
+        _ => at,
+    }
+}
+
+pub fn inner(family: Family, p: [f64; 3], centre: f64) -> [f64; 3] {
+    if is_plain(family) {
+        return [p[0] - centre, p[1], 0.0];
+    }
+    match family {
+        Family::LogNormal => [p[0] - ln(centre), p[1], 0.0],
+        Family::Weibull => [ln(p[1] / centre), 1.0 / p[0], 0.0],
+        Family::Student => [p[1] - centre, p[2], p[0]],
+        Family::ExtremeValue => [p[1] - centre, p[2], p[0]],
+        Family::Gamma => [p[0], p[0] * p[1], 0.0],
+        Family::Geometric => [(1.0 - p[0]) / p[0], 0.0, 0.0],
+        Family::Binomial(_) => [p[0] / (1.0 - p[0]), 0.0, 0.0],
+        _ => p,
+    }
+}
+
+/// The derivatives of the parameters in the steps, by rows.
+fn slopes(family: Family, at: [f64; 3], centre: f64) -> [f64; 9] {
+    let p = outer(family, at, centre);
+    let s = at[1];
+    if is_plain(family) {
+        return [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0];
+    }
+    match family {
+        Family::LogNormal => [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0],
+        Family::Weibull => [0.0, -p[0], 0.0, p[1] * s, 0.0, 0.0, 0.0, 0.0, 0.0],
+        Family::Student => [0.0, 0.0, at[2], s, 0.0, 0.0, 0.0, s, 0.0],
+        Family::ExtremeValue => [0.0, 0.0, 1.0, s, 0.0, 0.0, 0.0, s, 0.0],
+        Family::Gamma => [p[0], 0.0, 0.0, -p[1], p[1], 0.0, 0.0, 0.0, 0.0],
+        Family::Geometric => [-p[0] * (1.0 - p[0]), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        Family::Binomial(_) => [p[0] / (1.0 + at[0]), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        _ => [at[0], 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+pub fn outer_covariance(family: Family, at: [f64; 3], centre: f64, c: [f64; 6]) -> [f64; 9] {
+    let s = slopes(family, at, centre);
+    let mut r: [f64; 9] = [0.0; 9];
+    for i in 0..3usize {
+        for j in 0..3usize {
+            let mut sum = 0.0;
+            for a in 0..3usize {
+                for b in 0..3usize {
+                    sum = sum + s[3 * i + a] * c[PLACE[3 * a + b]] * s[3 * j + b];
+                }
+            }
+            r[3 * i + j] = sum;
+        }
+    }
+    r
+}

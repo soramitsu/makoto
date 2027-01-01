@@ -1,0 +1,247 @@
+use ml_buffer::Buffer;
+use ml_float_format::{plain, shortest};
+use ml_fontfile_write::{put_u16, put_u32};
+
+/// The numbers of the first two strings behind the standard ones.
+const ADOBE: i64 = 391;
+const IDENTITY: i64 = 392;
+
+/// Where the parts of the table begin.
+#[derive(Copy)]
+struct Places {
+    names: usize,
+    select: usize,
+    glyphs: usize,
+    parts: usize,
+}
+
+pub fn write(name: &[u8], units: u16, sides: [i16; 4], glyphs: &Strings) -> Result<Vec<u8>, Error> {
+    let n = glyphs.ends.len();
+    if n == 0 || n > 65535 || units == 0 {
+        return Err(Error::Domain);
+    }
+    if glyphs.data.len() > 0x7000_0000 {
+        return Err(Error::Limit);
+    }
+    let mut b = Buffer::new();
+    // Version 1.0, the length of this head, and the longest position in the table.
+    b.text("\x01\x00\x04\x04");
+    put_one(&mut b, &name);
+    // The length of the dictionary does not depend on the places in it, so a first round with
+    // zeros tells where all lies.
+    let none = Places { names: 0, select: 0, glyphs: 0, parts: 0 };
+    let first = top(n, units, sides, none)?;
+    let start: usize = b.data.len() +% list_size(1, first.len());
+    let mut middle = Buffer::new();
+    put_strings(&mut middle)?;
+    // No subroutines.
+    put_u16(&mut middle, 0);
+    let names: usize = start +% middle.data.len();
+    put_names(&mut middle, n);
+    let select: usize = start +% middle.data.len();
+    // All glyphs belong to part 0.
+    middle.text("\x03\x00\x01\x00\x00\x00");
+    put_u16(&mut middle, n as u16);
+    let outlines: usize = start +% middle.data.len();
+    let parts: usize = outlines +% list_size(n, glyphs.data.len());
+    let places = Places { names: names, select: select, glyphs: outlines, parts: parts };
+    let dictionary = top(n, units, sides, places)?;
+    if dictionary.len() != first.len() {
+        return Err(Error::Shape);
+    }
+    put_one(&mut b, &dictionary);
+    let between = middle.finish()?;
+    b.text(&between);
+    put_list(&mut b, &glyphs.data, &glyphs.ends);
+    put_part(&mut b, parts)?;
+    b.finish()
+}
+
+/// The dictionary of the font.
+fn top(n: usize, units: u16, sides: [i16; 4], p: Places) -> Result<Vec<u8>, Error>
+    uses alloc
+    requires units > 0
+{
+    let mut b = Buffer::new();
+    // The characters are the numbers of the glyphs.
+    put_number(&mut b, ADOBE);
+    put_number(&mut b, IDENTITY);
+    put_number(&mut b, 0);
+    b.text("\x0c\x1e");
+    if units != 1000 {
+        put_matrix(&mut b, units)?;
+    }
+    for i in 0..4usize {
+        put_number(&mut b, sides[i] as i64);
+    }
+    b.byte(5);
+    put_number(&mut b, n as% i64);
+    b.text("\x0c\x22");
+    put_place(&mut b, p.names);
+    b.byte(15);
+    put_place(&mut b, p.select);
+    b.text("\x0c\x25");
+    put_place(&mut b, p.glyphs);
+    b.byte(17);
+    put_place(&mut b, p.parts);
+    b.text("\x0c\x24");
+    b.finish()
+}
+
+/// The one part of the font, whose private dictionary says that widths count from 0.
+fn put_part(b: &mut Buffer, parts: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut d = Buffer::new();
+    put_number(&mut d, 4);
+    put_place(&mut d, parts +% list_size(1, 7));
+    d.byte(18);
+    let dictionary = d.finish()?;
+    if dictionary.len() != 7 {
+        return Err(Error::Shape);
+    }
+    put_one(&mut b, &dictionary);
+    put_number(&mut b, 0);
+    b.byte(20);
+    put_number(&mut b, 0);
+    b.byte(21);
+    Ok(())
+}
+
+/// The matrix that makes the font size 1 of `units`.
+fn put_matrix(b: &mut Buffer, units: u16) -> Result<(), Error>
+    uses alloc
+    requires units > 0
+{
+    let mut t = Buffer::new();
+    let style = plain();
+    shortest(&mut t, f64_to_bits(1.0 / (units as f64)), &style);
+    let digits = t.finish()?;
+    put_real(&mut b, &digits);
+    put_number(&mut b, 0);
+    put_number(&mut b, 0);
+    put_real(&mut b, &digits);
+    put_number(&mut b, 0);
+    put_number(&mut b, 0);
+    b.text("\x0c\x07");
+    Ok(())
+}
+
+/// A decimal number with half a byte for each sign. It has digits and a point.
+fn put_real(b: &mut Buffer, digits: &[u8])
+    uses alloc
+{
+    b.byte(30);
+    let mut half: u8 = 0;
+    for i in 0..digits.len() {
+        let c = digits[i];
+        let sign: u8 = if c >= 48 && c <= 57 { c - 48 } else { 10 };
+        if i % 2 == 0 {
+            half = sign;
+        } else {
+            b.byte((half % 16) * 16 + sign % 16);
+        }
+    }
+    b.byte(if digits.len() % 2 == 0 { 0xff } else { (half % 16) * 16 + 15 });
+}
+
+/// A whole number in as few bytes as it needs.
+fn put_number(b: &mut Buffer, x: i64)
+    uses alloc
+{
+    if x >= -107 && x <= 107 {
+        b.byte((x + 139) as u8);
+    } else if x >= -32768 && x <= 32767 {
+        b.byte(28);
+        put_u16(&mut b, x as% u16);
+    } else {
+        b.byte(29);
+        put_u32(&mut b, x as% u32);
+    }
+}
+
+/// A position, always in five bytes.
+fn put_place(b: &mut Buffer, x: usize)
+    uses alloc
+{
+    b.byte(29);
+    put_u32(&mut b, x as% u32);
+}
+
+/// How many bytes the positions in a list of so many bytes take.
+fn width(size: usize) -> usize
+    ensures 1 <= result && result <= 4
+{
+    if size < 0xff {
+        return 1;
+    }
+    if size < 0xffff {
+        return 2;
+    }
+    if size < 0xffffff { 3 } else { 4 }
+}
+
+/// The bytes of a list with `count` strings of `size` bytes in all.
+fn list_size(count: usize, size: usize) -> usize {
+    3 +% (count +% 1) *% width(size) +% size
+}
+
+fn put_list(b: &mut Buffer, data: &[u8], ends: &[usize])
+    uses alloc
+{
+    let wide = width(data.len());
+    put_u16(&mut b, ends.len() as% u16);
+    b.byte(wide as u8);
+    put_position(&mut b, 1, wide);
+    for i in 0..ends.len() {
+        put_position(&mut b, ends[i] +% 1, wide);
+    }
+    b.text(&data);
+}
+
+/// A number in `wide` bytes, the highest first.
+fn put_position(b: &mut Buffer, x: usize, wide: usize)
+    uses alloc
+{
+    if wide > 3 {
+        b.byte((x / 0x1000000 % 256) as u8);
+    }
+    if wide > 2 {
+        b.byte((x / 0x10000 % 256) as u8);
+    }
+    if wide > 1 {
+        b.byte((x / 0x100 % 256) as u8);
+    }
+    b.byte((x % 256) as u8);
+}
+
+/// A list of one string.
+fn put_one(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let end: [usize; 1] = [s.len()];
+    put_list(&mut b, &s, &end);
+}
+
+fn put_strings(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let ends: [usize; 2] = [5, 13];
+    put_list(&mut b, "AdobeIdentity", &ends);
+    Ok(())
+}
+
+/// Glyph `i` is character `i`.
+fn put_names(b: &mut Buffer, n: usize)
+    uses alloc
+    requires 1 <= n && n <= 65535
+{
+    if n == 1 {
+        b.byte(0);
+        return;
+    }
+    // One range from character 1 on, and how many follow the first.
+    b.byte(2);
+    put_u16(&mut b, 1);
+    put_u16(&mut b, (n - 2) as u16);
+}

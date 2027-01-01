@@ -1,0 +1,430 @@
+// Test the public graph and forest interfaces with unseen inputs.
+fn train_size(input: &[u64], labels: &[u8], lengths: &[usize],
+              limits: &[usize]) -> Option<usize> uses alloc {
+    let model = stop::fit_graph(&input,&labels,&lengths,1,0,1,1,1,&limits)?;
+    Some(model.len())
+}
+
+fn learn(kind: usize) -> Option<Vec<u64>> uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;18];
+    let mut lengths = [0usize;18];
+    let mut limits = [0usize;18];
+    let n = teachers::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+    if kind == teachers::CROSSING {
+        return stop::fit_tree(&inputs,2,2,&roots[0..n],&labels,&lengths[0..n],2,2,&limits[0..n]);
+    }
+    stop::fit_graph(&inputs,&labels,&lengths[0..n],1,0,1,1,1,&limits[0..n])
+}
+
+fn same(row: &[u8], expected: &[u8]) -> bool {
+    if row.len() != expected.len() { return false; }
+    for i in 0usize..row.len() {
+        if row[i] != expected[i] { return false; }
+    }
+    true
+}
+
+fn grouped(input: &[u64], model: &[u64], limit: Option<usize>,
+           expected: &[u8], channels: usize) -> Option<()> uses alloc {
+    let table = stop::predict_rows(&input,&model,limit)?;
+    assert table.len()*channels == expected.len();
+    for i in 0usize..table.len() {
+        assert same(&table[i],&expected[i*channels..(i+1)*channels]);
+    }
+    Some(())
+}
+
+fn fit_capped(kind: usize, starts: &[u8], caps: &[usize]) -> Option<Vec<u64>> uses alloc {
+    let mut lengths = [0usize;7];
+    assert starts.len() == caps.len() && starts.len() <= lengths.len();
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0usize..starts.len() {
+        lengths[i] = teachers::append(kind,1,starts[i],0,caps[i],&mut graphs,&mut labels);
+    }
+    stop::fit_graph(&graphs,&labels,&lengths[0..starts.len()],1,0,1,1,1,&caps)
+}
+
+fn lazy_countdowns(model: &[u64]) -> Option<()> uses alloc {
+    assert model[0] == 0 && model[1] == 0 && model[2] == 0 && model[3] == 3;
+    assert stride(&model) == Some(1usize);
+    let caps = [0usize,1,7,usize::MAX];
+    let mut input = [1u64,1,0,0,0,0,0];
+    let mut state = [0u64;92];
+    let mut row = [0u8;1];
+    for x in 0usize..256 {
+        input[4] = x as u64;
+        for k in 0usize..caps.len() {
+            let flat = stop::predict(&input,&model,Some(caps[k]),true,0)?;
+            assert stop::open(&input,&model,Some(caps[k]),&mut state);
+            let mut value = x;
+            while value > 3 && x-value < caps[k] {
+                assert guard::next(&mut state,&mut row) && row[0] == value as u8;
+                assert flat[x-value] == row[0];
+                value -= 1;
+            }
+            assert flat.len() == x-value;
+            assert !guard::next(&mut state,&mut row) && !guard::next(&mut state,&mut row);
+            assert guard::remaining(&state) == 0;
+        }
+    }
+    Some(())
+}
+
+fn countdowns() -> Option<()> uses alloc {
+    let starts = [0u8,3,4,5,17,17,12];
+    let caps = [8usize,3,10,6,1,0,24];
+    let mut model = fit_capped(teachers::THRESHOLD,&starts,&caps)?;
+    lazy_countdowns(&model)?;
+    // Two loops at one vertex saturate the starting byte. The terminal
+    // three is checked before emission, leaving 255 down through four.
+    let repeated = [1u64,2,0,0,200,0,0,0,0];
+    let mut expected = [0u8;252];
+    for i in 0usize..252 { expected[i] = (255-i) as u8; }
+    grouped(&repeated,&model,None,&expected,1)?;
+    grouped(&repeated,&model,Some(7usize),&expected[0..7],1)?;
+
+    // The byte three repeats at position three. The next row depends
+    // on the position, so the first occurrence is not a cycle.
+    let start = model.len()-decoder::WORDS;
+    model[start+128] = 255;
+    model[start+129] = 255;
+    model[start+130] = 256;
+    model[start+141] = 255;
+    model[1] = 1;
+    model[3] = 254;
+    assert stride(&model) == None;
+    let mut input = [1u64,1,0,0,3,0,0];
+    let bytes = stop::predict(&input,&model,Some(usize::MAX),true,0)?;
+    assert bytes.len() == 254 && bytes[0] == 3;
+    for i in 1usize..254 { assert bytes[i] == i as u8; }
+    input[4] = 255;
+    let empty = stop::predict(&input,&model,None,true,0)?;
+    assert empty.len() == 0;
+    Some(())
+}
+
+fn missing_starts() -> Option<()> uses alloc {
+    // The only observed first byte is four. A constant initial head
+    // would incorrectly emit it on the other three inputs.
+    let graphs = [1u64,1,0,0,0,0,0, 1,1,0,0,2,0,0, 1,1,0,0,3,0,0, 1,1,0,0,4,0,0];
+    let labels = [4u8;1];
+    let lengths = [0usize,0,0,1];
+    let model = stop::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&lengths[0..0])?;
+    assert model.len() == sequence::STOP+sequence::GRAPH+decoder::WORDS;
+    assert model[model.len()-decoder::WORDS+16] == 256;
+    assert model[2] == 0 && model[3] == 3;
+    for i in 0usize..4 {
+        grouped(&graphs[7*i..7*i+7],&model,None,&labels[0..lengths[i]],1)?;
+    }
+    Some(())
+}
+
+#[test]
+fn graph_countdowns() uses alloc {
+    assert countdowns() == Some(());
+    assert missing_starts() == Some(());
+}
+
+fn censorship() -> Option<()> uses alloc {
+    let graphs = [1u64,1,0,0,3,0,0, 1,1,0,0,3,0,0];
+    let labels = [3u8;1];
+    let lengths = [0usize,1];
+    // Every endpoint is censored. Removing the limits instead gives
+    // incompatible natural endpoints for the very same initial row.
+    assert train_size(&graphs,&labels,&lengths,&lengths) == Some(0usize);
+    assert train_size(&graphs,&labels,&lengths,&lengths[0..0]) == Some(0usize);
+    let over = [0usize,0];
+    let short = [1usize,0];
+    assert train_size(&graphs,&labels,&lengths,&short) == None;
+    assert train_size(&graphs,&labels,&lengths,&short[0..1]) == None;
+    assert train_size(&graphs,&labels,&lengths,&over) == None;
+    assert train_size(&graphs,&labels,&lengths,&lengths[0..1]) == None;
+    let long = [4097usize;1];
+    let target = [1u8;4097];
+    let one = [1u64,1,0,0,1,0,0];
+    assert train_size(&one,&target,&long,&long[0..0]) == None;
+    let empty = stop::fit_graph(&graphs,&labels[0..0],&over,1,0,1,1,2,&lengths[0..0])?;
+    let unseen = [1u64,1,0,0,55,0,0];
+    let bytes = stop::predict(&unseen,&empty,None,true,0)?;
+    assert bytes.len() == 0;
+    grouped(&unseen,&empty,None,&labels[0..0],2)?;
+    Some(())
+}
+
+#[test]
+fn safety_limits_are_not_terminal_observations() uses alloc { assert censorship() == Some(()); }
+
+fn repeat_prefix(model: &[u64], x: u8) uses alloc {
+    let input = [1u64,1,0,0,x as u64,0,0];
+    let mut state = [0u64;92];
+    assert stop::open(&input,&model,Some(usize::MAX),&mut state);
+    let mut row = [0u8;1];
+    for i in 0usize..3 { assert guard::next(&mut state,&mut row) && row[0] == x; }
+    assert guard::remaining(&state) == usize::MAX-3;
+}
+
+fn cyclic() -> Option<()> uses alloc {
+    let starts = [0u8,1,2,5];
+    let caps = [1usize,2,3,5];
+    let original = fit_capped(teachers::REPEAT,&starts,&caps)?;
+    repeat_prefix(&original,11);
+    let model = learn(teachers::REPEAT)?;
+    check_repeat(&original)?;
+    check_repeat(&model)
+}
+
+fn check_repeat(model: &[u64]) -> Option<()> uses alloc {
+    assert stride(&model) == None;
+    let mut input = [1u64,1,0,0,250,0,0];
+    let bytes = stop::predict(&input,&model,None,true,0)?;
+    assert bytes.len() == 4096;
+    for i in 0usize..bytes.len() { assert bytes[i] == 250; }
+    repeat_prefix(&model,250);
+    assert budget(&input,&model) == None;
+    assert grouped(&input,&model,Some(usize::MAX),&bytes,1) == None;
+    input[4] = 3;
+    let many = stop::predict(&input,&model,Some(65537usize),true,0)?;
+    assert many.len() == 65537;
+    for i in 0usize..many.len() { assert many[i] == 3; }
+    input[4] = 5;
+    assert budget(&input,&model) == None;
+    input[4] = 0;
+    assert budget(&input,&model) == Some(0usize);
+    Some(())
+}
+
+fn budget(input: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let bytes = stop::predict(&input,&model,Some(usize::MAX),true,0)?;
+    Some(bytes.len())
+}
+
+#[test]
+fn unlimited_budget_can_still_stop_at_once() uses alloc { assert cyclic() == Some(()); }
+
+// The seven single-leaf examples for each rule are uncapped. Retain
+// the separate censored training set used by the study as a second fit.
+fn leaves(kind: usize, a: &[u8], b: &[u8], channels: usize) -> Option<Vec<u64>> uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let roots = [0usize,1,2,3,4,5,6];
+    let mut lengths = [0usize;7];
+    for i in 0usize..7 {
+        lengths[i] = teachers::append(kind,1,a[i],b[i],sequence::DEFAULT_LIMIT,&mut nodes,&mut labels);
+    }
+    let model = stop::fit_tree(&nodes,2,2,&roots,&labels,&lengths,2,channels,&lengths[0..0])?;
+    assert model.len() == sequence::STOP+sequence::TREE+decoder::WORDS;
+    Some(model)
+}
+
+fn crossing() -> Option<Vec<u64>> uses alloc {
+    let a = [1u8,3,7,11,250,255,0];
+    let b = [0u8,3,9,6,245,1,255];
+    leaves(teachers::CROSSING,&a,&b,2)
+}
+
+fn stride(model: &[u64]) -> Option<usize> {
+    let start = model.len()-decoder::WORDS;
+    guard::stride(&model[start..model.len()],&model[0..sequence::STOP])
+}
+
+fn check_crossing(out: &[u8], a: usize, b: usize) {
+    let steps = if a <= b { 0usize } else { (a-b+1)/2 };
+    assert out.len() == 2*steps;
+    for i in 0usize..steps {
+        assert out[i*2] == (a-i) as u8 && out[i*2+1] == (b+i) as u8;
+        assert out[i*2] > out[i*2+1];
+    }
+}
+
+fn all_pairs(model: &[u64]) -> Option<()> uses alloc {
+    assert model[0] == 0 && model[1] == 0 && model[2] == 1 && model[3] == 1;
+    assert stride(&model) == Some(2usize);
+    let m = u64::MAX;
+    let mut leaf = [0u64,0,m,m];
+    for a in 0usize..256 {
+        leaf[0] = a as u64;
+        for b in 0usize..256 {
+            leaf[1] = b as u64;
+            let out = stop::predict(&leaf,&model,None,true,0)?;
+            check_crossing(&out,a,b);
+        }
+    }
+    Some(())
+}
+
+fn crossings() -> Option<()> uses alloc {
+    let original = crossing()?;
+    let censored = learn(teachers::CROSSING)?;
+    all_pairs(&original)?;
+    all_pairs(&censored)
+}
+
+#[test]
+fn learned_crossing_for_all_byte_pairs() uses alloc { assert crossings() == Some(()); }
+
+fn context_endpoint() -> Option<()> uses alloc {
+    let a = [0u8,8,1,0,50,10,255];
+    let b = [5u8,3,3,11,59,11,255];
+    let model = leaves(teachers::ENDPOINT,&a,&b,1)?;
+    assert model[0] == 0 && model[1] == 1 && model[2] == 2 && model[3] == 1;
+    assert stride(&model) == Some(1usize);
+    let rising = [250u64,255,u64::MAX,u64::MAX];
+    let stopped = [20u64,18,u64::MAX,u64::MAX];
+    let expected = [250u8,251,252,253,254];
+    let out = stop::predict(&rising,&model,None,true,0)?;
+    assert same(&out,&expected);
+    let empty = stop::predict(&stopped,&model,None,true,0)?;
+    assert empty.len() == 0;
+    // Reopening must replace the cached endpoint even with rows left.
+    let mut state = [0u64;92];
+    let mut row = [0u8;1];
+    assert stop::open(&rising,&model,None,&mut state);
+    assert guard::next(&mut state,&mut row) && row[0] == 250;
+    assert stop::open(&stopped,&model,Some(usize::MAX),&mut state);
+    assert guard::remaining(&state) == usize::MAX;
+    assert !guard::next(&mut state,&mut row) && row[0] == 250;
+    assert guard::remaining(&state) == 0 && !guard::next(&mut state,&mut row);
+    Some(())
+}
+
+fn countdown_example() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,m,3,m,4,m,8,m,12,m];
+    let roots = [0usize,1,2,3,4];
+    let labels = [4u8, 8,7,6,5,4, 12,11,10,9,8,7,6,5,4];
+    let lengths = [0usize,0,1,5,9];
+    let model = stop::fit_tree(&nodes,1,1,&roots,&labels,&lengths,1,1,&lengths[0..0])?;
+    assert model.len() == sequence::STOP+sequence::TREE+decoder::WORDS;
+    assert model[0] == 0 && model[1] == 0 && model[2] == 0 && model[3] == 3;
+    let held = [7u64,m];
+    let expected = [7u8,6,5,4];
+    let full = stop::predict(&held,&model,None,true,0)?;
+    let capped = stop::predict(&held,&model,Some(2usize),true,0)?;
+    assert same(&full,&expected) && same(&capped,&expected[0..2]);
+    Some(())
+}
+
+#[test]
+fn tree_stops_at_a_constant_or_context_byte() uses alloc {
+    assert countdown_example() == Some(());
+    assert context_endpoint() == Some(());
+}
+
+// Every node contributes one, even after saturation. Only the first
+// node lacks a left child. Keep the input on the heap for the stack check.
+pub fn deep_chain() -> Option<()> uses alloc {
+    let model = crossing()?;
+    let depth = 262144usize;
+    let mut nodes: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut nodes,4*depth) { return None; }
+    for i in 0usize..depth {
+        let left = if i == 0 { u64::MAX } else { (i-1) as u64 };
+        vec_push(&mut nodes,1u64);
+        vec_push(&mut nodes,0u64);
+        vec_push(&mut nodes,left);
+        vec_push(&mut nodes,u64::MAX);
+    }
+    let out = stop::predict(&nodes,&model,None,true,0)?;
+    check_crossing(&out,255,0);
+    Some(())
+}
+
+#[test]
+fn deep_postorder_tree() uses alloc { assert deep_chain() == Some(()); }
+
+fn forest_size(nodes: &[u64], roots: &[usize], model: &[u64],
+               limits: &[usize]) -> Option<usize> uses alloc {
+    let mut offsets = [0usize;4];
+    let bytes = stop::predict_forest(&nodes,&roots,&model,&limits,&mut offsets[0..roots.len()+1])?;
+    Some(bytes.len())
+}
+
+fn flat_size(nodes: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let bytes = stop::predict(&nodes,&model,None,true,0)?;
+    Some(bytes.len())
+}
+
+fn resume_crossing(input: &[u64], model: &[u64], expected: &[u8]) -> Option<()> uses alloc {
+    let mut state = [0u64;92];
+    let mut row = [0u8;2];
+    assert stop::open(&input,&model,None,&mut state);
+    assert !guard::next(&mut state,&mut row[0..1]);
+    assert guard::remaining(&state) == sequence::DEFAULT_LIMIT;
+    assert guard::next(&mut state,&mut row) && same(&row,&expected[0..2]);
+    assert guard::remaining(&state) == sequence::DEFAULT_LIMIT-1;
+    let tail = guard::rest(&mut state,true,0)?;
+    assert same(&tail,&expected[2..expected.len()]);
+    assert guard::remaining(&state) == 0 && !guard::next(&mut state,&mut row);
+    assert !guard::next(&mut state,&mut row) && same(&row,&expected[0..2]);
+
+    // The cap counts accepted rows, including those read before rest.
+    assert stop::open(&input,&model,Some(2usize),&mut state);
+    assert guard::next(&mut state,&mut row) && same(&row,&expected[0..2]);
+    let capped = guard::rest(&mut state,false,2)?;
+    assert same(&capped,&expected[2..4]);
+    assert guard::remaining(&state) == 0 && !guard::next(&mut state,&mut row);
+    assert stop::open(&input,&model,Some(0usize),&mut state);
+    assert !guard::next(&mut state,&mut row);
+    Some(())
+}
+
+fn forest_limits(model: &mut [u64]) -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [7u64,1,m,m, 9,2,m,m, 3,5,1,m];
+    let roots = [0usize,2];
+    let limits = [1usize,10];
+    let mut offsets = [0usize;3];
+    let bytes = stop::predict_forest(&nodes,&roots,&model,&limits,&mut offsets)?;
+    assert offsets[0] == 0 && offsets[1] == 2 && offsets[2] == 8;
+    let expected = [7u8,1,12,7,11,8,10,9];
+    for i in 0usize..8 { assert bytes[i] == expected[i]; }
+    grouped(&nodes[0..4],&model,Some(1usize),&expected[0..2],2)?;
+    // The single-tree entry point needs one root and local child indices.
+    assert grouped(&nodes,&model,None,&expected,2) == None;
+    let second = [9u64,2,m,m, 3,5,0,m];
+    grouped(&second,&model,None,&expected[2..8],2)?;
+    resume_crossing(&second,&model,&expected[2..8])?;
+    assert forest_size(&nodes,&roots,&model,&limits[0..1]) == None;
+    let broken = [0usize,1,2];
+    assert forest_size(&nodes,&broken,&model,&limits[0..0]) == None;
+    let mut state = [0u64;92];
+    let mut row = [0u8;2];
+    assert stop::open(&second,&model,None,&mut state);
+    assert guard::next(&mut state,&mut row);
+    assert !stop::open(&nodes,&model,None,&mut state);
+    assert guard::remaining(&state) == 0 && !guard::next(&mut state,&mut row);
+    assert stop::open(&nodes[0..4],&model,None,&mut state);
+    // Reject a self-comparison, a missing channel and a missing context.
+    let operands = [1u64,0, 1,2, 2,2];
+    for i in 0usize..3 {
+        model[2] = operands[2*i];
+        model[3] = operands[2*i+1];
+        assert !guard::valid(&model[0..sequence::STOP],2,2);
+        assert stride(&model) == None;
+        assert !stop::open(&nodes[0..4],&model,None,&mut state);
+        assert guard::remaining(&state) == 0 && !guard::next(&mut state,&mut row);
+        assert budget(&nodes[0..4],&model) == None;
+        assert grouped(&nodes[0..4],&model,None,&expected,2) == None;
+    }
+    model[0] = u64::MAX;
+    assert flat_size(&nodes,&model) == None;
+    // Isolate the invalid channel from the operand and forest errors.
+    model[2] = 1;
+    model[3] = 1;
+    assert flat_size(&nodes[0..4],&model) == None;
+    assert forest_size(&nodes,&roots,&model,&limits) == None;
+    Some(())
+}
+
+fn forests() -> Option<()> uses alloc {
+    let mut original = crossing()?;
+    let mut censored = learn(teachers::CROSSING)?;
+    forest_limits(&mut original)?;
+    forest_limits(&mut censored)
+}
+
+#[test]
+fn forests_restart_with_independent_budgets() uses alloc { assert forests() == Some(()); }

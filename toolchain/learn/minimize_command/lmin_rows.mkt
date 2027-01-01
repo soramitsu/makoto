@@ -1,0 +1,313 @@
+// Coordinates that the command line and the candidate file give: their
+// types, the bounds of a box and the rows of a numeric pool. A search over
+// machine integers without a guide or a saved file reports every value that
+// it cannot use in one way. The exact search tells a value of the wrong kind
+// from one outside its type.
+//
+// Interface
+//   Domain, domain()                 what is searched
+//   types(d, p, fid, problem)        read the coordinates of the parameters
+//   ranges(d, out)                   the range of each coordinate
+//   limits(d, out)                   the bounds of --bounds, or none
+//   bounds(d, text, strict, problem) the box of --bounds, or of the types
+//   pool(d, rows, path, strict, problem)
+//                                    the rows of --inputs with their digest
+//   outcome(d, name)                 the range of the result
+//   digest(d, root)                  the digest of candidate rows
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_text::cell;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::kind;
+use domain::Axis;
+use image::Image;
+
+pub const BOX: usize = 0;
+pub const NUMERIC: usize = 1;
+pub const ENCODED: usize = 2;
+
+pub struct Domain {
+    pub form: usize,
+    // The type of each coordinate and the range of the result.
+    pub axes: Vec<u64>, pub output: Axis,
+    // The least and the greatest coordinates of --bounds as decimals. An
+    // open end has no digits.
+    low: List, high: List,
+    // The candidate rows have `width` numbers each. The numbers themselves
+    // are passed beside the domain.
+    pub width: usize, pub count: usize, pub digest: Vec<u8>,
+    // An encoded pool: its kind, features and their least values.
+    pub shape: Vec<u8>, pub names: List, pub least: Vec<i64>
+}
+
+pub fn domain() -> Domain uses alloc {
+    let nowhere = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    let low = cert_text::list();
+    let high = cert_text::list();
+    let names = cert_text::list();
+    Domain { form: BOX, axes: vec_new(), output: nowhere, low: low, high: high, width: 0, count: 0,
+        digest: vec_new(), shape: vec_new(), names: names, least: vec_new() }
+}
+
+pub fn keep(list: &mut Vec<BigInt>, x: BigInt) uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,x);
+}
+
+fn keep_axis(list: &mut Vec<Axis>, a: &Axis) uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,a);
+}
+
+// Read the ranges of the named types with the module that the search uses.
+fn named(names: &List, output: &[u8], out: &mut Vec<Axis>) -> Option<Axis> uses alloc {
+    let mut list: Vec<u8> = vec_new();
+    lmin_json::put_list(&mut list,&names);
+    let made = exact::layout(&list,&list,&output,&mut out)?;
+    Some(made.output)
+}
+
+// The range of a result that has to be an integer.
+pub fn outcome(d: &mut Domain, name: &[u8]) -> bool uses alloc {
+    let mut one = cert_text::list();
+    cert_text::push(&mut one,b"bool");
+    let mut unused: Vec<Axis> = vec_new();
+    match named(&one,&name,&mut unused) { Some(a) => { d.output = a; }, None => { return false; }, }
+    true
+}
+
+pub fn types(d: &mut Domain, p: &Image, fid: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !lmin_shape::signature(&p,fid,&mut problem) { return false; }
+    let made = lmin_shape::axes(&p,fid,&mut problem);
+    if problem.len() > 0 { return false; }
+    for i in 0usize..made.len() { core_types::append(&mut d.axes,made[i]); }
+    true
+}
+
+pub fn ranges(d: &Domain, out: &mut Vec<Axis>) uses alloc {
+    if d.axes.len() == 0 { return; }
+    let mut names = cert_text::list();
+    for i in 0usize..d.axes.len() {
+        let mut name: Vec<u8> = vec_new();
+        lmin_shape::axis_name(d.axes[i],&mut name);
+        cert_text::push(&mut names,&name);
+    }
+    let known = named(&names,b"i128",&mut out);
+    assert known != None;
+}
+
+pub fn limits(d: &Domain, out: &mut Vec<Axis>) uses alloc {
+    for i in 0usize..cert_text::entries(&d.low) {
+        let mut a = Axis { lo: 0, hi: 0, lower: false, upper: false };
+        let low = cert_text::entry(&d.low,i);
+        let high = cert_text::entry(&d.high,i);
+        match saved::decimal(&low) { Some(x) => { a.lo = x; a.lower = true; }, None => {}, }
+        match saved::decimal(&high) { Some(x) => { a.hi = x; a.upper = true; }, None => {}, }
+        keep_axis(&mut out,&a);
+    }
+}
+
+pub fn digits(x: BigInt) -> Vec<u8> uses alloc {
+    let mut out = std::byte_writer::writer();
+    let written = recorder::decimal(&mut out,x);
+    assert written != None;
+    let words = match std::byte_writer::finish(out) { Some(found) => found, None => { return vec_new(); }, };
+    cert_text::copy(&words[1..words.len()-1])
+}
+
+fn limit(d: &mut Domain, a: &Axis) uses alloc {
+    let mut low: Vec<u8> = vec_new();
+    let mut high: Vec<u8> = vec_new();
+    if a.lower { let x = digits(a.lo); put(&mut low,&x); }
+    if a.upper { let x = digits(a.hi); put(&mut high,&x); }
+    cert_text::push(&mut d.low,&low);
+    cert_text::push(&mut d.high,&high);
+}
+
+fn ordinal(i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,i as u64);
+    out
+}
+
+// The value as a decimal in its shortest form, or an empty text.
+fn plain(d: &Doc, n: usize, axis: u64, strict: bool) -> Vec<u8> uses alloc {
+    let k = kind(&d,n);
+    let mut out: Vec<u8> = vec_new();
+    if k == cert_value::BOOL && axis == lmin_shape::TRUTH {
+        if cert_value::is_true(&d,n) { put(&mut out,b"1"); } else { put(&mut out,b"0"); }
+    }
+    if k == cert_value::INTEGER { cert_text::signed(&mut out,cert_value::value(&d,n)); }
+    if k == cert_value::FLOAT { if lmin_json::unsigned(&d,n) != None { let digits = cert_value::text(&d,n); put(&mut out,&digits); } }
+    if k == cert_value::STRING {
+        let words = cert_value::text(&d,n);
+        // An unsigned 128-bit number has never been read with a minus sign.
+        if !strict && axis == core_ids::INTTY_U128 && words.len() > 0 && words[0] == 45 { return out; }
+        let digits = lmin_options::whole(&words);
+        put(&mut out,&digits);
+    }
+    out
+}
+
+fn coordinate(d: &Doc, n: usize, i: usize, axis: u64, range: &Axis, strict: bool, problem: &mut Vec<u8>) -> BigInt uses alloc {
+    let digits = plain(&d,n,axis,strict);
+    let mut value = 0BigInt;
+    let mut found = false;
+    match saved::decimal(&digits) { Some(x) => { value = x; found = true; }, None => {}, }
+    if found && saved::within(&range,value) { return value; }
+    let number = ordinal(i+1);
+    let mut name: Vec<u8> = vec_new();
+    lmin_shape::axis_name(axis,&mut name);
+    if found && strict {
+        let why = fill(b"coordinate {} is outside the range of {}",&number,&name,b"");
+        put(&mut problem,&why);
+        return 0;
+    }
+    let why = fill(b"coordinate {} needs an exact {} value, use decimal strings for large integers",&number,&name,b"");
+    put(&mut problem,&why);
+    0
+}
+
+fn counted(wanted: usize, given: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if wanted == given { return true; }
+    let a = ordinal(wanted);
+    let b = ordinal(given);
+    let why = fill(b"expected {} input coordinates, got {}",&a,&b,b"");
+    put(&mut problem,&why);
+    false
+}
+
+// The two sides of a machine box are read as rows, one after the other.
+fn machine(b: &mut Domain, d: &Doc, pairs: &[usize], problem: &mut Vec<u8>) uses alloc {
+    if !counted(b.axes.len(),pairs.len(),&mut problem) { return; }
+    let mut types: Vec<Axis> = vec_new();
+    ranges(&b,&mut types);
+    let mut ends: Vec<BigInt> = vec_new();
+    for side in 0usize..2 {
+        for i in 0usize..pairs.len() {
+            let range = types[i];
+            let x = coordinate(&d,cert_value::nth(&d,pairs[i],side),i,b.axes[i],&range,false,&mut problem);
+            if problem.len() > 0 { return; }
+            keep(&mut ends,x);
+        }
+    }
+    let n = pairs.len();
+    for i in 0usize..n {
+        if ends[i] > ends[n+i] { put(&mut problem,b"--bounds minimum exceeds maximum"); return; }
+        let a = Axis { lo: ends[i], hi: ends[n+i], lower: true, upper: true };
+        limit(&mut b,&a);
+    }
+}
+
+fn endpoint(d: &Doc, n: usize, i: usize, axis: u64, range: &Axis, problem: &mut Vec<u8>) -> BigInt uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let x = coordinate(&d,n,i,axis,&range,true,&mut why);
+    if why.len() > 0 { put(&mut problem,b"--bounds "); put(&mut problem,&why); }
+    x
+}
+
+// A missing end is the end of the type, which may be open.
+fn precise(b: &mut Domain, d: &Doc, pairs: &[usize], problem: &mut Vec<u8>) uses alloc {
+    if b.axes.len() != pairs.len() {
+        let n = ordinal(b.axes.len());
+        let why = fill(b"expected {} pairs in --bounds",&n,b"",b"");
+        put(&mut problem,&why);
+        return;
+    }
+    let mut types: Vec<Axis> = vec_new();
+    ranges(&b,&mut types);
+    for i in 0usize..pairs.len() {
+        let mut a = types[i];
+        let range = types[i];
+        let lo = cert_value::nth(&d,pairs[i],0);
+        let hi = cert_value::nth(&d,pairs[i],1);
+        if kind(&d,lo) != cert_value::NULL { let x = endpoint(&d,lo,i,b.axes[i],&range,&mut problem); a.lo = x; a.lower = true; }
+        if problem.len() > 0 { return; }
+        if kind(&d,hi) != cert_value::NULL { let x = endpoint(&d,hi,i,b.axes[i],&range,&mut problem); a.hi = x; a.upper = true; }
+        if problem.len() > 0 { return; }
+        if a.lower && a.upper && a.lo > a.hi { put(&mut problem,b"--bounds minimum exceeds maximum"); return; }
+        limit(&mut b,&a);
+    }
+}
+
+pub fn bounds(b: &mut Domain, text: &[u8], strict: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    if text.len() == 0 { return true; }
+    let mut d = cert_value::new();
+    let mut unused: Vec<u8> = vec_new();
+    let root = cert_json::any(&text,&mut d,&mut unused);
+    let pairs = cert_value::children(&d,root);
+    if strict { precise(&mut b,&d,&pairs,&mut problem); } else { machine(&mut b,&d,&pairs,&mut problem); }
+    problem.len() == 0
+}
+
+// The least row that repeats an earlier one, or the number of rows.
+fn repeated(keys: &List) -> usize uses alloc {
+    let order = cert_text::order(&keys);
+    let mut first = cert_text::entries(&keys);
+    for i in 1usize..order.len() {
+        let before = cert_text::entry(&keys,order[i-1]);
+        if cert_text::compare_entry(&keys,order[i],&before) == 0 && order[i] < first { first = order[i]; }
+    }
+    first
+}
+
+pub fn digest(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    lmin_json::put_value(&mut text,&d,root);
+    let sum = match std::makoto_digest::v1(b"source",&text) { Some(found) => found, None => { return vec_new(); }, };
+    sum
+}
+
+pub fn pool(b: &mut Domain, rows: &mut Vec<BigInt>, path: &[u8], strict: bool, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let root = lmin_json::rows(&path,&mut d,&mut problem);
+    if root == NONE { return false; }
+    let list = cert_value::children(&d,root);
+    let mut keys = cert_text::list();
+    let mut types: Vec<Axis> = vec_new();
+    ranges(&b,&mut types);
+    for i in 0usize..list.len() {
+        let here = ordinal(i);
+        if kind(&d,list[i]) != cert_value::ARRAY {
+            let why = fill(b"expected an array at input row {}",&here,b"",b"");
+            put(&mut problem,&why);
+            return false;
+        }
+        let cells = cert_value::children(&d,list[i]);
+        let mut why: Vec<u8> = vec_new();
+        let mut key = std::byte_writer::writer();
+        if counted(b.axes.len(),cells.len(),&mut why) {
+            for j in 0usize..cells.len() {
+                let range = types[j];
+                let x = coordinate(&d,cells[j],j,b.axes[j],&range,strict,&mut why);
+                if why.len() > 0 { break; }
+                keep(&mut rows,x);
+                let _shown = recorder::decimal(&mut key,x);
+            }
+        }
+        if why.len() > 0 {
+            let whole = fill(b"input row {}: {}",&here,&why,b"");
+            put(&mut problem,&whole);
+            return false;
+        }
+        let words = match std::byte_writer::finish(key) { Some(found) => found, None => { return false; }, };
+        cert_text::push(&mut keys,&words);
+    }
+    let again = repeated(&keys);
+    if again < list.len() {
+        let here = ordinal(again);
+        let why = fill(b"duplicate --inputs row {}",&here,b"",b"");
+        put(&mut problem,&why);
+        return false;
+    }
+    b.form = NUMERIC;
+    b.width = b.axes.len();
+    b.count = list.len();
+    let sum = digest(&d,root);
+    put(&mut b.digest,&sum);
+    true
+}

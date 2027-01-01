@@ -1,0 +1,85 @@
+use ml_extended::{Tail, exactly, rounded, times};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{pair_div, pair_sqrt, two_sum};
+use ml_vec::filled;
+
+pub fn factor(level: f64, residual_freedom: f64) -> f64 {
+    if !(level > 0.0 && level < 1.0) || !(residual_freedom > 0.0) {
+        return 0.0 / 0.0;
+    }
+    // The central area is the input. Forming (1 + level) / 2 can
+    // round it to one half or one even at a valid confidence level.
+    if level >= 0.5 {
+        // 1 - level is exact throughout this branch.
+        return ml_student::sf_quantile(0.5 * (1.0 - level), residual_freedom);
+    }
+    if residual_freedom == INFINITY {
+        if level < 1e-300 {
+            // sqrt(pi / 2) times the level. Dividing by two first
+            // can lose the last bit of a subnormal level.
+            return level * 1.2533141373155003;
+        }
+        let z = ml_erf::normal_quantile_middle(exactly(0.5 * level));
+        return z.hi + z.lo;
+    }
+    if !ml_igamma::shape(residual_freedom) {
+        return NAN;
+    }
+    // The squared Student quantile t satisfies
+    // I(df / (df + t^2), df / 2, 1 / 2) = 1 - level.
+    // Supply the smaller beta probability directly. Keep the odds
+    // df / t^2 in scaled form, as in ml_student::sf_quantile.
+    let df = residual_freedom;
+    let odds = ml_ibeta::beta_quantile(0.5 * df, 0.5, two_sum(1.0, -level), exactly(level), false);
+    if odds.factor.hi == INFINITY {
+        return 0.0;
+    }
+    if odds.factor.hi == 0.0 {
+        return INFINITY;
+    }
+    let root = pair_div(pair_sqrt(exactly(df)), pair_sqrt(odds.factor));
+    rounded(Tail { log: times(odds.log, -0.5), factor: root })
+}
+
+pub fn generalized(observations: usize, freedom: f64, squares: f64) -> f64 {
+    let n = observations as% f64;
+    let left = n - freedom;
+    if left > 0.0 { n * squares / left / left } else { 0.0 / 0.0 }
+}
+
+pub fn around(values: Vec<f64>, errors: &[f64], factor: f64) -> Result<Band, Error> {
+    let n = errors.len();
+    if values.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut low = filled(n, 0.0)?;
+    let mut high = filled(n, 0.0)?;
+    shifted(&values, &errors, -factor, &mut low);
+    shifted(&values, &errors, factor, &mut high);
+    joined(values, low, high, factor, n)
+}
+
+fn joined(values: Vec<f64>, low: Vec<f64>, high: Vec<f64>, factor: f64, n: usize) -> Result<
+    Band,
+    Error,
+>
+    ensures match result {
+        Ok(b) => b.values.len() == n && b.low.len() == n && b.high.len() == n,
+        Err(_) => true,
+    }
+{
+    if values.len() != n || low.len() != n || high.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(Band { values: values, low: low, high: high, factor: factor })
+}
+
+fn shifted(values: &[f64], errors: &[f64], factor: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < values.len() && i < errors.len() {
+            out[i] = values[i] + factor * errors[i];
+        }
+    }
+}

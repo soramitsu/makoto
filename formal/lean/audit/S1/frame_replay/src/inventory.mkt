@@ -83,21 +83,28 @@ fn list(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], entries: &[u
     Some(())
 }
 
-fn include(name: &[u8], rust: bool) -> bool {
-    if rust { return ends_with(&name,b".rs"); }
+// What a directory contributes: every Rust file of a crate, the modules of a
+// directory of the toolchain, or an audit package with its data.
+const CRATE: u64 = 0;
+const TOOLCHAIN: u64 = 1;
+const PACKAGE: u64 = 2;
+
+fn include(name: &[u8], kind: u64) -> bool {
+    if kind == CRATE { return ends_with(&name,b".rs"); }
+    if kind == TOOLCHAIN { return ends_with(&name,b".mkt") && find(&name,b"/",0) == name.len(); }
     if starts_with(&name,b"src/") { return ends_with(&name,b".mkt"); }
     if find(&name,b"/",0) < name.len() { return false; }
     equal(&name,b"Kamotsu.toml") || ends_with(&name,b".in") || ends_with(&name,b".sh")
         || ends_with(&name,b".txt") || ends_with(&name,b".json")
 }
 
-fn directory(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], rust: bool) -> Option<()> uses alloc,fs {
+fn directory(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], kind: u64) -> Option<()> uses alloc,fs {
     let dir = match join(&root,&prefix) { Ok(p) => p, Err(_) => { return None; }, };
     let paths = files(&dir,4096,32)?;
     let mut seen = false;
     for i in 0usize..paths.len() {
         if i >= paths.len() { return None; }
-        if include(&paths[i],rust) {
+        if include(&paths[i],kind) {
             let relative = render_two(b"@0@/@1@",&prefix,&paths[i])?;
             let ok = bind(&mut out,&root,&dest,&relative);
             ok?;
@@ -111,28 +118,31 @@ fn directory(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], rust: b
 fn sources(root: &[u8], dest: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> uses alloc,fs {
     let mut out = copy(b"{")?;
     let prefix = b"formal/lean/audit/NativeProof/";
-    let kernel = bind(&mut out,&root,&dest,b"crates/kamotsu/src/native_proof/kernel.rs");
-    kernel?;
-    let core = directory(&mut out,&root,&dest,b"crates/makoto-core/src",true);
-    core?;
-    let interp = directory(&mut out,&root,&dest,b"crates/makoto-interp/src",true);
-    interp?;
     if history {
+        let kernel = bind(&mut out,&root,&dest,b"crates/kamotsu/src/native_proof/kernel.rs");
+        kernel?;
+        let core = directory(&mut out,&root,&dest,b"crates/makoto-core/src",CRATE);
+        core?;
+        let interp = directory(&mut out,&root,&dest,b"crates/makoto-interp/src",CRATE);
+        interp?;
         let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.py runtime_frames.py runtime_rvalues.py runtime_entry.py runtime_refinement.py runtime_arithmetic.rs rust_lexical.py source_mutations.py CoreDecode.lean");
         ok?;
     } else {
-        let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.sh runtime_frames.sh runtime_rvalues.sh runtime_entry.sh runtime_refinement.sh runtime_arithmetic.rs run_mutations.sh CoreDecode.lean");
+        let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.sh runtime_frames.sh runtime_rvalues.sh runtime_entry.sh runtime_refinement.sh run_mutations.sh CoreDecode.lean");
         ok?;
-        let replay = directory(&mut out,&root,&dest,b"formal/lean/audit/S1/frame_replay",false);
+        let replay = directory(&mut out,&root,&dest,b"formal/lean/audit/S1/frame_replay",PACKAGE);
         replay?;
-        let packages = b"runtime_arithmetic runtime_frames runtime_rvalues runtime_refinement";
+        let reader = directory(&mut out,&root,&dest,b"formal/lean/audit/NativeProof/host_call",PACKAGE);
+        reader?;
+        // The directories in which host_call looks for a module.
+        let parts = b"interp nativeproof image obligations core base validate syntax front";
         let mut p = 0usize;
-        while p < packages.len()
-            decreases packages.len()-p
+        while p < parts.len()
+            decreases parts.len()-p
         {
-            let item = word(&packages,p)?;
-            let path = concat(&prefix,&packages[item.start..item.end])?;
-            let add = directory(&mut out,&root,&dest,&path,false);
+            let item = word(&parts,p)?;
+            let path = concat(b"toolchain/",&parts[item.start..item.end])?;
+            let add = directory(&mut out,&root,&dest,&path,TOOLCHAIN);
             add?;
             p = item.next;
         }
@@ -176,7 +186,7 @@ fn legacy_helpers(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
 }
 
 pub fn inputs(root: &[u8], dest: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> {
-    if root.len() == 0 || modules.len() != 43 || (history && dest.len() != 0) { return None; }
+    if root.len() == 0 || modules.len() != (if history { 43usize } else { 46usize }) || (history && dest.len() != 0) { return None; }
     let files = sources(&root,&dest,&modules,history)?;
     let tools = if history { legacy_helpers(&root)? } else { copy(b"{}")? };
     let driver = if history {

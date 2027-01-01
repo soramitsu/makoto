@@ -1,0 +1,291 @@
+// The state of one validation and its messages. A message is written from
+// a template. Each %x takes the next argument:
+//
+//   %n number            %s string identity     %q qualified name
+//   %t type              %F a type form (two arguments: tag and content)
+//   %e specification     %p place               %o operand
+//   %r value             %l local               %f function
+//   %k one statement     %b operation (Debug)   %y machine integer type
+//   %E effect    %K statement kind    %m parameter mode      %P a place prefix (three
+//   arguments: root, projection list, length)
+//   %i the item being checked (no argument)     %% a percent sign
+//
+// Locals in a template are named by the locals table in `locals`.
+use core_types::append;
+use core_types::display_form;
+use core_types::display_qualified;
+use core_types::effect_name;
+use core_types::int_name;
+use core_types::intrinsic_label;
+use core_types::put;
+use core_types::put_name;
+use core_types::put_number;
+use core_types::put_text;
+use core_types::put_word;
+use core_types::stmt_name;
+use val_print::put_fn;
+use val_print::put_local;
+use val_print::put_operand;
+use val_print::put_path;
+use val_print::put_place;
+use val_print::put_rvalue;
+use val_print::put_spec;
+use val_print::put_stmt;
+use image::Image;
+use image::get;
+use image::len;
+use core_ids::PROGRAM_FILES;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+
+// A set of numbers. reset forgets the members and keeps the storage.
+pub struct Set { keys: Vec<u64>, stamps: Vec<u64>, stamp: u64, used: usize }
+
+pub struct Check {
+    pub text: Vec<u8>,
+    // Five numbers for each diagnostic: code, span (0 for none), first and
+    // last byte of its message, and whether the message was cut.
+    pub diags: Vec<u64>,
+    // Set while a loop is brought to its fixpoint: nothing is reported.
+    pub quiet: bool,
+    start: usize,
+    names: Vec<u8>,
+    item: usize,
+    pub locals: u64,
+    // The effect of a scratch loan plus one, zero until it is needed.
+    pub scratch: u64,
+    // One set of KIND_ bits for each type definition (val_types).
+    pub kinds: Vec<u8>,
+    // Bound variables in scope as pairs of identity and type.
+    pub scope: Vec<u64>,
+    pub depth: usize,
+    // Binder identities of the current item, and a set for short use.
+    pub seen: Set,
+    pub once: Set,
+    // One byte for each local that is definitely initialized here.
+    pub init: Vec<u8>,
+    // Whether the program was refused for its depth.
+    pub deep: bool,
+}
+
+// How many calls a walk over nested blocks and proof steps may make inside
+// one another: one for a block of `if` or `switch`, two for a loop or a
+// block of proof steps. Source text has at most 64 levels.
+pub const WALK_CALLS: usize = 600;
+
+const LIMIT: usize = 240;
+
+fn cells(size: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let ok = vec_try_reserve(&mut out,size);
+    assert ok;
+    let mut left = size;
+    while left > 0 { vec_push(&mut out,0u64); left -= 1; }
+    out
+}
+
+fn new_set() -> Set uses alloc {
+    let keys = cells(64);
+    let stamps = cells(64);
+    Set { keys: keys, stamps: stamps, stamp: 1, used: 0 }
+}
+
+pub fn reset(s: &mut Set) { s.stamp += 1; s.used = 0; }
+
+fn slot(keys: &[u64], stamps: &[u64], stamp: u64, key: u64) -> usize {
+    let size = keys.len();
+    let mut at = (((key ^ (key >> 29)) *% 11400714819323198485) >> 17) as usize % size;
+    while stamps[at] == stamp && keys[at] != key { at = if at+1 == size { 0usize } else { at+1 }; }
+    at
+}
+
+// Add a member. False when it was there.
+pub fn insert(s: &mut Set, key: u64) -> bool uses alloc {
+    let at = slot(&s.keys,&s.stamps,s.stamp,key);
+    if s.stamps[at] == s.stamp { return false; }
+    s.keys[at] = key;
+    s.stamps[at] = s.stamp;
+    s.used += 1;
+    let size = s.keys.len();
+    if s.used*2 < size { return true; }
+    let mut keys = cells(size*2);
+    let mut stamps = cells(size*2);
+    for i in 0usize..size {
+        if s.stamps[i] != s.stamp { continue; }
+        let to = slot(&keys,&stamps,1,s.keys[i]);
+        keys[to] = s.keys[i];
+        stamps[to] = 1;
+    }
+    s.keys = keys;
+    s.stamps = stamps;
+    s.stamp = 1;
+    true
+}
+
+pub fn contains(s: &Set, key: u64) -> bool { s.stamps[slot(&s.keys,&s.stamps,s.stamp,key)] == s.stamp }
+
+pub fn begin() -> Check uses alloc {
+    let seen = new_set();
+    let once = new_set();
+    Check {
+        text: vec_new(), diags: vec_new(), quiet: false, start: 0, names: vec_new(), item: 0, locals: 0,
+        scratch: 0, kinds: vec_new(), scope: vec_new(), depth: 0, seen: seen, once: once, init: vec_new(), deep: false,
+    }
+}
+
+pub fn clean(v: &Check) -> bool { v.diags.len() == 0 }
+
+// Name %i freely, for messages about items without a locals table.
+pub fn title(v: &mut Check, text: &[u8]) uses alloc {
+    v.item = v.names.len();
+    put(&mut v.names,&text);
+    v.locals = 0;
+}
+
+// Name the item that %i and the locals table belong to.
+pub fn enter(p: &Image, v: &mut Check, name: u64, locals: u64) uses alloc {
+    v.item = v.names.len();
+    put_name(&p,name,&mut v.names);
+    v.locals = locals;
+}
+
+// ---- Messages --------------------------------------------------------------
+
+fn write(p: &Image, v: &mut Check, kind: u8, a: u64, b: u64) uses alloc {
+    let locals = v.locals;
+    if kind == 110 { put_number(a,&mut v.text); }
+    if kind == 115 { put_text(&p,a,&mut v.text); }
+    if kind == 113 { put_name(&p,a,&mut v.text); }
+    if kind == 116 { display_qualified(&p,a,&mut v.text); }
+    if kind == 70 && a == 98 {
+        put(&mut v.text,b"[u8; ");
+        put_number(b,&mut v.text);
+        put(&mut v.text,b"]");
+    } else if kind == 70 { display_form(&p,a,b,&mut v.text); }
+    if kind == 101 { put_spec(&p,locals,a,&mut v.text); }
+    if kind == 112 { put_place(&p,locals,a,&mut v.text); }
+    if kind == 111 { put_operand(&p,locals,a,&mut v.text); }
+    if kind == 114 { put_rvalue(&p,locals,a,&mut v.text); }
+    if kind == 108 { put_local(&p,locals,a,&mut v.text); }
+    if kind == 102 { put_fn(&p,a,&mut v.text); }
+    if kind == 107 { put_stmt(&p,locals,a,&mut v.text); }
+    if kind == 98 { intrinsic_label(&p,a,&mut v.text); }
+    if kind == 75 { stmt_name(a,&mut v.text); }
+    if kind == 69 { effect_name(a,&mut v.text); }
+    if kind == 109 { put_word(b"Value Ref RefMut Ghost",a,&mut v.text); }
+    if kind == 121 { int_name(a,&mut v.text); }
+    if kind == 37 { put(&mut v.text,b"%"); }
+    if kind == 105 {
+        let from = v.item;
+        let to = v.names.len();
+        put(&mut v.text,&v.names[from..to]);
+    }
+}
+
+// Append a filled template to the open message.
+pub fn say(p: &Image, v: &mut Check, text: &[u8], a: u64, b: u64, c: u64) uses alloc {
+    if v.quiet { return; }
+    let args: [u64; 5] = [a,b,c,0,0];
+    let mut next = 0usize;
+    let mut from = 0usize;
+    let mut at = 0usize;
+    while at < text.len() {
+        if text[at] != 37 { at += 1; continue; }
+        put(&mut v.text,&text[from..at]);
+        let kind = text[at+1];
+        if kind == 80 {
+            let locals = v.locals;
+            put_path(&p,locals,a,b,c as usize,&mut v.text);
+            next = 3;
+        } else { write(&p,&mut v,kind,args[next],args[next+1]); }
+        if kind == 70 { next += 2; } else if kind != 105 && kind != 37 && kind != 80 { next += 1; }
+        at += 2;
+        from = at;
+    }
+    put(&mut v.text,&text[from..text.len()]);
+}
+
+pub fn open(v: &mut Check, code: u64, span: u64) uses alloc {
+    if v.quiet { return; }
+    v.start = v.text.len();
+    append(&mut v.diags,code);
+    append(&mut v.diags,span);
+}
+
+// Finish a message and cut it after LIMIT characters.
+pub fn close(v: &mut Check) uses alloc {
+    if v.quiet { return; }
+    let from = v.start;
+    let mut end = v.text.len();
+    let mut chars = 0usize;
+    let mut cut = 0u64;
+    for i in from..v.text.len() {
+        if v.text[i] & 192 == 128 { continue; }
+        if chars == LIMIT { end = i; cut = 1; break; }
+        chars += 1;
+    }
+    append(&mut v.diags,from as u64);
+    append(&mut v.diags,end as u64);
+    append(&mut v.diags,cut);
+}
+
+pub fn err(p: &Image, v: &mut Check, code: u64, span: u64, text: &[u8], a: u64, b: u64, c: u64) uses alloc {
+    if v.quiet { return; }
+    open(&mut v,code,span);
+    say(&p,&mut v,&text,a,b,c);
+    close(&mut v);
+}
+
+// Refuse a program whose blocks or proof steps nest deeper than a walk can
+// follow. It is said once, also while other messages are held back.
+pub fn too_deep(p: &Image, v: &mut Check) uses alloc {
+    if v.deep { return; }
+    v.deep = true;
+    let quiet = v.quiet;
+    v.quiet = false;
+    err(&p,&mut v,900,0,b"%i: blocks, loops or proof steps nest too deep for the validator, which follows 600 calls",0,0,0);
+    v.quiet = quiet;
+}
+
+pub fn is_dummy(p: &Image, span: u64) -> bool { span == 0 || get(&p,span,SPAN_FILE) == 4294967295 }
+
+// Refuse a span outside the files of the program. The template names the
+// construct.
+pub fn span_ok(p: &Image, v: &mut Check, span: u64, what: &[u8], a: u64, b: u64) uses alloc {
+    if is_dummy(&p,span) { return; }
+    let file = get(&p,span,SPAN_FILE);
+    let lo = get(&p,span,SPAN_LO);
+    let hi = get(&p,span,SPAN_HI);
+    if file < len(&p,get(&p,p.root,PROGRAM_FILES)) as u64 && lo <= hi { return; }
+    open(&mut v,900,0);
+    say(&p,&mut v,&what,a,b,0);
+    say(&p,&mut v,b": span %n:%n..%n does not lie in a file of the program",file,lo,hi);
+    close(&mut v);
+}
+
+// One line for each diagnostic: error[E0903] file:lo..hi: message.
+pub fn render(p: &Image, v: &Check) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < v.diags.len() {
+        let span = v.diags[at+1];
+        put(&mut out,b"error[E0");
+        put_number(v.diags[at],&mut out);
+        put(&mut out,b"]");
+        if !is_dummy(&p,span) {
+            put(&mut out,b" ");
+            put_number(get(&p,span,SPAN_FILE),&mut out);
+            put(&mut out,b":");
+            put_number(get(&p,span,SPAN_LO),&mut out);
+            put(&mut out,b"..");
+            put_number(get(&p,span,SPAN_HI),&mut out);
+        }
+        put(&mut out,b": internal compiler error: ill-formed Core: ");
+        put(&mut out,&v.text[v.diags[at+2] as usize..v.diags[at+3] as usize]);
+        if v.diags[at+4] == 1 { put(&mut out,b"\xe2\x80\xa6"); }
+        put(&mut out,b"\n");
+        at += 5;
+    }
+    out
+}

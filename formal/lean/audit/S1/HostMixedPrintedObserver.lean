@@ -1,6 +1,6 @@
 import HostMixedPrinted
 
-/-! Read the exact ordered object fields emitted by real_goals.rs.
+/-! Read the exact ordered object fields emitted by observers/goals.mkt.
     Preserve the digest strings as data. Checking their connection to
     the original statement and receipt remains a separate operation. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Discharged.Binding.QuestionText

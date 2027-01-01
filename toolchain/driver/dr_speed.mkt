@@ -1,0 +1,610 @@
+// The report of `kamotsu build --explain-performance`. The first part shows
+// what the checked program asks for: its hints and the arrays that it copies,
+// before any optimization. The second part is what Apple clang says about one
+// more compile of the C that the build compiled. Neither part is a timing or
+// an input to a proof, a certificate or the program.
+//
+// Interface
+//   describe(k, ...)      the report as a table and as text
+//   report(r, k, ...)     print it for a build that has ended
+//   observed(p, ...)      the compiler's part, from its two record files
+//
+// `source` is the file with the generated C and `digest` the one that the
+// build gave it. A library has neither: both are empty, and its report has
+// the first part only. `runtime` says that the program needs the host
+// runtime. A compile that fails here leaves the build as it is,
+// and the report says why.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cg_types::Types;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use diag::Sources;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use rc_kept::Kept;
+use src_object::Object;
+
+pub struct Described { pub d: Doc, pub t: usize, pub words: Vec<u8> }
+
+const PASSED: [u8; 11] = b"--- !Passed";
+// The fields of a remark, one on each line, in the order of Fields.
+const KEYS: [u8; 31] = b"Pass:\nName:\nFunction:\n- Callee:";
+const OPTIMIZERS: [u8; 41] = b"loop-vectorize loop-unroll slp-vectorizer";
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn starts(s: &[u8], part: &[u8]) -> bool { s.len() >= part.len() && is(&s[0..part.len()],&part) }
+
+fn put_string(p: &Image, id: u64, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&p.bytes[p.starts[id as usize]..p.starts[(id as usize)+1]]);
+}
+
+fn function_name(p: &Image, f: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let q = get(&p,f,core_ids::FUNC_NAME);
+    put_string(&p,get(&p,q,core_ids::QNAME_MODULE),&mut out);
+    put(&mut out,b"::");
+    put_string(&p,get(&p,q,core_ids::QNAME_NAME),&mut out);
+    out
+}
+
+// ---- What the program asks for ---------------------------------------------
+
+fn place(p: &Image, files: &Sources, span: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let at = diag::span(get(&p,span,core_ids::SPAN_FILE) as usize,get(&p,span,core_ids::SPAN_LO) as usize,get(&p,span,core_ids::SPAN_HI) as usize);
+    diag::location(&mut out,&files,at);
+    out
+}
+
+// The size of an array of booleans or integers, or 0 for another type. An
+// array inside a larger value is not counted.
+fn array_size(p: &Image, ts: &mut Types, f: u64, local: u64) -> Option<u64> uses alloc {
+    let t = cg_types::local(&mut ts,&p,f,local);
+    if !cg_types::is(&ts,t,core_ids::TY_ARRAY) { return None; }
+    let inner = cg_types::inner(&ts,t);
+    let element = cg_types::base(&mut ts,&p,inner);
+    let n = cg_types::count(&ts,t);
+    if cg_types::is(&ts,element,core_ids::TY_BOOL) { return Some(n); }
+    if !cg_types::is(&ts,element,core_ids::TY_INT) { return None; }
+    Some(n*(cg_types::bits(cg_types::inner(&ts,element))/8))
+}
+
+fn copied(p: &Image, ts: &mut Types, files: &Sources, f: u64, s: u64, local: u64, operation: &[u8], d: &mut Doc, sites: usize) uses alloc {
+    let size = match array_size(&p,&mut ts,f,local) { Some(n) => n, None => { return; }, };
+    let where_at = place(&p,&files,cg_core::span(&p,s));
+    let row = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,row,b"bytes",size as i64);
+    cert_value::put_text(&mut d,row,b"location",&where_at);
+    cert_value::put_text(&mut d,row,b"operation",&operation);
+    cert_value::push(&mut d,sites,row);
+}
+
+// The copies of one statement, without those of the blocks inside it.
+fn statement(p: &Image, ts: &mut Types, files: &Sources, f: u64, s: u64, d: &mut Doc, sites: usize) uses alloc {
+    let k = cg_core::kind(&p,s);
+    if k == core_ids::STMTKIND_LET {
+        let read = cg_core::is_let(&p,s,core_ids::RVALUE_LOAD)
+            || (cg_core::is_let(&p,s,core_ids::RVALUE_USE) && cg_core::is_copy(&p,cg_core::rv(&p,s)));
+        if read { copied(&p,&mut ts,&files,f,s,cg_core::dst(&p,s),b"read",&mut d,sites); }
+        return;
+    }
+    if k == core_ids::STMTKIND_ASSIGN {
+        let from = get(&p,cg_core::part(&p,s),core_ids::STMTASSIGN_SRC);
+        if cg_core::is_copy(&p,from) { copied(&p,&mut ts,&files,f,s,payload(&p,from),b"assignment",&mut d,sites); }
+        return;
+    }
+    if k == core_ids::STMTKIND_CALL {
+        let args = cg_core::args(&p,s);
+        for i in 0usize..len(&p,args) {
+            let arg = item(&p,args,i);
+            if tag(&p,arg) != core_ids::ARG_VALUE { continue; }
+            let o = payload(&p,arg);
+            if cg_core::is_copy(&p,o) { copied(&p,&mut ts,&files,f,s,payload(&p,o),b"by-value argument",&mut d,sites); }
+        }
+        return;
+    }
+    if k == core_ids::STMTKIND_RETURN {
+        let value = get(&p,cg_core::part(&p,s),core_ids::STMTRETURN_VALUE);
+        if value != 0 && cg_core::is_copy(&p,value-1) { copied(&p,&mut ts,&files,f,s,payload(&p,value-1),b"return",&mut d,sites); }
+    }
+}
+
+fn cell(list: &mut Vec<u64>, at: usize, v: u64) uses alloc {
+    if at < list.len() { list[at] = v; return; }
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,v);
+}
+
+// Open a block above the first `depth` ones. The new depth.
+fn enter(open: &mut Vec<u64>, depth: usize, block: u64) -> usize uses alloc {
+    cell(&mut open,depth*2,block);
+    cell(&mut open,depth*2+1,0);
+    depth+1
+}
+
+// Look at every statement in source order. The number of loops with an
+// unroll request.
+fn walk(p: &Image, ts: &mut Types, files: &Sources, f: u64, d: &mut Doc, sites: usize) -> usize uses alloc {
+    // The open blocks, each with the next statement in it. The seed cannot
+    // shorten a list, so the depth is apart.
+    let mut open: Vec<u64> = vec_new();
+    let mut depth = 0usize;
+    let mut unrolls = 0usize;
+    depth = enter(&mut open,depth,cg_core::body(&p,f));
+    while depth > 0 {
+        let top = depth*2-2;
+        let block = open[top];
+        let at = open[top+1] as usize;
+        if at == len(&p,block) { depth -= 1; continue; }
+        open[top+1] = at as u64+1;
+        let s = item(&p,block,at);
+        statement(&p,&mut ts,&files,f,s,&mut d,sites);
+        let k = cg_core::kind(&p,s);
+        // The block that comes first is opened last.
+        if k == core_ids::STMTKIND_IF {
+            let r = cg_core::part(&p,s);
+            depth = enter(&mut open,depth,get(&p,r,core_ids::STMTIF_ELSE_BLOCK));
+            depth = enter(&mut open,depth,get(&p,r,core_ids::STMTIF_THEN_BLOCK));
+        }
+        if k == core_ids::STMTKIND_WHILE {
+            if get(&p,cg_core::part(&p,s),core_ids::STMTWHILE_UNROLL) == 1 { unrolls += 1; }
+            depth = enter(&mut open,depth,cg_core::loop_body(&p,s));
+            depth = enter(&mut open,depth,cg_core::head(&p,s));
+        }
+        if k == core_ids::STMTKIND_SWITCH {
+            let arms = get(&p,cg_core::part(&p,s),core_ids::STMTSWITCH_ARMS);
+            let mut i = len(&p,arms);
+            while i > 0 decreases i {
+                i -= 1;
+                depth = enter(&mut open,depth,get(&p,item(&p,arms,i),core_ids::SWITCHARM_BODY));
+            }
+        }
+    }
+    unrolls
+}
+
+// Core gives a library a main that no source has.
+fn functions(p: &Image, files: &Sources, library: bool, d: &mut Doc) -> usize uses alloc {
+    let mut ts = cg_types::types(&p);
+    let all = cert_value::array(&mut d);
+    let entry = get(&p,p.root,core_ids::PROGRAM_ENTRY);
+    for i in 0usize..cg_core::fn_count(&p) {
+        let f = cg_core::func(&p,i as u64);
+        if !cg_core::has_body(&p,f) || get(&p,f,core_ids::FUNC_TEST) == 1 { continue; }
+        if library && entry == i as u64+1 { continue; }
+        let name = function_name(&p,f);
+        let where_at = place(&p,&files,get(&p,f,core_ids::FUNC_SPAN));
+        let mut symbol = cert_text::copy(b"mk_fn");
+        number(&mut symbol,i as u64);
+        let row = cert_value::table(&mut d);
+        let sites = cert_value::array(&mut d);
+        let unrolls = walk(&p,&mut ts,&files,f,&mut d,sites);
+        cert_value::member(&mut d,row,b"array_copies",sites);
+        cert_value::put_flag(&mut d,row,b"inline_requested",get(&p,f,core_ids::FUNC_INLINE_ALWAYS) == 1);
+        cert_value::put_text(&mut d,row,b"location",&where_at);
+        cert_value::put_text(&mut d,row,b"name",&name);
+        cert_value::put_text(&mut d,row,b"symbol",&symbol);
+        cert_value::put_integer(&mut d,row,b"unroll_requests",unrolls as i64);
+        cert_value::push(&mut d,all,row);
+    }
+    all
+}
+
+// ---- What the compiler says ------------------------------------------------
+
+// The function with the number after a prefix, or none.
+fn numbered(p: &Image, digits: &[u8]) -> Option<u64> {
+    if digits.len() == 0 || digits.len() > 9 { return None; }
+    let mut n = 0u64;
+    for i in 0usize..digits.len() {
+        if !cert_text::is_digit(digits[i]) { return None; }
+        n = n*10+(digits[i]-48) as u64;
+    }
+    if n as usize >= cg_core::fn_count(&p) { return None; }
+    Some(n)
+}
+
+fn named(p: &Image, symbol: &[u8], prefix: &[u8], suffix: &[u8]) -> Vec<u8> uses alloc {
+    if !starts(&symbol,&prefix) { return vec_new(); }
+    let n = match numbered(&p,&symbol[prefix.len()..symbol.len()]) { Some(n) => n, None => { return vec_new(); }, };
+    let mut out = function_name(&p,cg_core::func(&p,n));
+    put(&mut out,&suffix);
+    out
+}
+
+// The source name of a generated symbol. Nothing for another one: a symbol
+// that is not known is never taken for a sign of anything.
+fn source_name(p: &Image, symbol: &[u8]) -> Vec<u8> uses alloc {
+    if is(&symbol,b"mk_entry") || is(&symbol,b"main") {
+        let entry = get(&p,p.root,core_ids::PROGRAM_ENTRY);
+        if entry == 0 || entry as usize > cg_core::fn_count(&p) { return vec_new(); }
+        let name = function_name(&p,cg_core::func(&p,entry-1));
+        return fill(b"{} [{} wrapper]",&name,&symbol,b"");
+    }
+    let task = named(&p,&symbol,b"mk_task_entry",b" [task entry]");
+    if task.len() > 0 { return task; }
+    let part = named(&p,&symbol,b"mk_project_fn",b" [projection]");
+    if part.len() > 0 { return part; }
+    let again = named(&p,&symbol,b"mk_reuse_fn",b" [reuse]");
+    if again.len() > 0 { return again; }
+    named(&p,&symbol,b"mk_fn",b"")
+}
+
+fn line_end(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 10 decreases s.len()-i { i += 1; }
+    i
+}
+
+fn blank(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+struct Piece { good: bool, from: usize, to: usize }
+
+// The part of a line between two tabs.
+fn column(s: &[u8], from: usize, to: usize, index: usize) -> Piece {
+    let mut left = index;
+    let mut start = from;
+    for i in from..to {
+        if s[i] != 9 { continue; }
+        if left == 0 { return Piece { good: true, from: start, to: i }; }
+        left -= 1;
+        start = i+1;
+    }
+    Piece { good: left == 0, from: start, to: to }
+}
+
+fn size_of(digits: &[u8]) -> Option<u64> {
+    if digits.len() == 0 || digits.len() > 18 { return None; }
+    let mut n = 0u64;
+    for i in 0usize..digits.len() {
+        if !cert_text::is_digit(digits[i]) { return None; }
+        n = n*10+(digits[i]-48) as u64;
+    }
+    Some(n)
+}
+
+// The stack frame of each function, the largest first. A line has the place
+// and the symbol, the size and the kind of storage.
+fn frames(p: &Image, usage: &[u8], d: &mut Doc) -> usize uses alloc {
+    let mut rows: Vec<usize> = vec_new();
+    let mut keys = cert_text::list();
+    let mut at = 0usize;
+    while at < usage.len() {
+        let end = line_end(&usage,at);
+        let mut stop = end;
+        if stop > at && end < usage.len() && usage[stop-1] == 13 { stop -= 1; }
+        let whole = column(&usage,at,stop,0);
+        let size = column(&usage,at,stop,1);
+        let storage = column(&usage,at,stop,2);
+        at = end+1;
+        if !size.good || !storage.good { continue; }
+        let mut from = whole.to;
+        while from > whole.from && usage[from-1] != 58 decreases from { from -= 1; }
+        let name = source_name(&p,&usage[from..whole.to]);
+        if name.len() == 0 { continue; }
+        let n = match size_of(&usage[size.from..size.to]) { Some(n) => n, None => { continue; }, };
+        let row = cert_value::table(&mut d);
+        cert_value::put_integer(&mut d,row,b"bytes",n as i64);
+        cert_value::put_text(&mut d,row,b"function",&name);
+        cert_value::put_text(&mut d,row,b"storage",&usage[storage.from..storage.to]);
+        cert_value::put_text(&mut d,row,b"symbol",&usage[from..whole.to]);
+        cert_text::cell(&mut rows,row);
+        let mut key: Vec<u8> = vec_new();
+        cert_text::fixed(&mut key,(1000000000000000000-n) as usize);
+        cert_text::push(&mut keys,&key);
+    }
+    // Frames of one size keep the order of the compiler.
+    let ranked = cert_text::order(&keys);
+    let out = cert_value::array(&mut d);
+    for i in 0usize..ranked.len() { cert_value::push(&mut d,out,rows[ranked[i]]); }
+    out
+}
+
+const PASS: usize = 0;
+const NAME: usize = 1;
+const FUNCTION: usize = 2;
+const CALLEE: usize = 3;
+
+// Where the fields of one remark are. An absent field starts at 0.
+#[derive(Copy)]
+struct Fields { from: [usize; 4], to: [usize; 4] }
+
+fn no_fields() -> Fields { Fields { from: [0usize; 4], to: [0usize; 4] } }
+
+// Take the field that a line has, unless an earlier line had it.
+fn field(s: &[u8], from: usize, to: usize, fields: &mut Fields) uses alloc {
+    let mut start = from;
+    while start < to && blank(s[start]) decreases to-start { start += 1; }
+    for i in 0usize..4 {
+        let word = cert_text::line(&KEYS,i);
+        if fields.from[i] != 0 || !starts(&s[start..to],&word) { continue; }
+        let mut a = start+word.len();
+        let mut b = to;
+        while a < b && blank(s[a]) decreases b-a { a += 1; }
+        while b > a && blank(s[b-1]) decreases b { b -= 1; }
+        fields.from[i] = a;
+        fields.to[i] = b;
+        return;
+    }
+}
+
+fn taken(s: &[u8], fields: &Fields, i: usize) -> Vec<u8> uses alloc { cert_text::copy(&s[fields.from[i]..fields.to[i]]) }
+
+fn pair(out: &mut List, a: &[u8], b: &[u8]) uses alloc {
+    let mut words = cert_text::copy(&a);
+    cert_text::byte(&mut words,0);
+    put(&mut words,&b);
+    cert_text::push(&mut out,&words);
+}
+
+// Record a remark that the compiler passed.
+fn remark(p: &Image, s: &[u8], fields: &Fields, inlined: &mut List, others: &mut List) uses alloc {
+    if fields.from[FUNCTION] == 0 || fields.from[PASS] == 0 || fields.from[NAME] == 0 { return; }
+    let symbol = taken(&s,&fields,FUNCTION);
+    let function = source_name(&p,&symbol);
+    if function.len() == 0 { return; }
+    let pass = taken(&s,&fields,PASS);
+    let name = taken(&s,&fields,NAME);
+    if is(&pass,b"inline") {
+        if fields.from[CALLEE] == 0 || !(is(&name,b"Inlined") || is(&name,b"AlwaysInline")) { return; }
+        let other = taken(&s,&fields,CALLEE);
+        let callee = source_name(&p,&other);
+        if callee.len() > 0 { pair(&mut inlined,&callee,&function); }
+        return;
+    }
+    let known = match cert_text::word_index(&OPTIMIZERS,&pass) { Some(_) => true, None => false, };
+    if known { pair(&mut others,&function,&name); }
+}
+
+// Read only the plain names of the optimization records. A document that has
+// another layout, a missed pass or an estimate is left out.
+fn remarks(p: &Image, s: &[u8], inlined: &mut List, others: &mut List) uses alloc {
+    let mut fields = no_fields();
+    // 0 before the first line of a document, 1 inside a passed one.
+    let mut state = 0usize;
+    let mut at = 0usize;
+    while at < s.len() {
+        let end = line_end(&s,at);
+        let mut start = at;
+        if at > 0 && starts(&s[at..end],b"...") {
+            if state == 1 { remark(&p,&s,&fields,&mut inlined,&mut others); }
+            fields = no_fields();
+            state = 0;
+            start = at+3;
+        }
+        at = end+1;
+        if state == 0 {
+            while start < end && blank(s[start]) decreases end-start { start += 1; }
+            if start < end { state = if end < s.len() && is(&s[start..end],&PASSED) { 1usize } else { 2usize }; }
+            continue;
+        }
+        if state == 1 { field(&s,start,end,&mut fields); }
+    }
+    if state == 1 { remark(&p,&s,&fields,&mut inlined,&mut others); }
+}
+
+// How often each pair occurs, in a table of tables.
+fn counted(pairs: &List, d: &mut Doc) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    let all = cert_text::sorted(&pairs);
+    let mut inner = NONE;
+    let mut before: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < cert_text::entries(&all) {
+        let words = cert_text::entry(&all,i);
+        let mut n = 1usize;
+        while i+n < cert_text::entries(&all) && cert_text::compare_entry(&all,i+n,&words) == 0 { n += 1; }
+        i += n;
+        let mut cut = 0usize;
+        while words[cut] != 0 { cut += 1; }
+        if inner == NONE || !is(&before,&words[0..cut]) { inner = cert_value::put_table(&mut d,out,&words[0..cut]); }
+        before = vec_new();
+        put(&mut before,&words[0..cut]);
+        cert_value::put_integer(&mut d,inner,&words[cut+1..words.len()],n as i64);
+    }
+    out
+}
+
+// Both parts of what the compiler says, from the text of its two files.
+pub fn observed(p: &Image, usage: &[u8], records: &[u8], d: &mut Doc) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    let all = frames(&p,&usage,&mut d);
+    cert_value::member(&mut d,out,b"frames",all);
+    let mut inlined = cert_text::list();
+    let mut others = cert_text::list();
+    remarks(&p,&records,&mut inlined,&mut others);
+    let one = counted(&inlined,&mut d);
+    cert_value::member(&mut d,out,b"inlined_into",one);
+    let two = counted(&others,&mut d);
+    cert_value::member(&mut d,out,b"optimizations",two);
+    out
+}
+
+// A program with the host runtime runs on stacks with probes.
+fn probed(p: &Image, release: bool, runtime: bool) -> bool uses alloc {
+    if !runtime || release { return runtime; }
+    let mut ts = cg_types::types(&p);
+    cg_profile::uses_02(&p,&mut ts)
+}
+
+// Compile in a directory of its own. NONE after an error in `list`.
+fn compiled(k: &mut Kept, carried: &Object, p: &Image, release: bool, runtime: bool, source: &[u8], digest: &[u8], work: &[u8], d: &mut Doc, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
+    let ready = rc_kept::planned(&mut k,false,release,0,&carried,&mut list);
+    if !ready.good { return NONE; }
+    let text = rc_base::read(&source,b"could not read the generated C of the build",&mut list);
+    if !text.good { return NONE; }
+    let own = cert_digest::of(b"generated-c",&text.data);
+    if !is(&own,&digest) { rc_base::fail(&mut list,&rc_base::BUILD,b"performance report source differs from the built translation unit"); return NONE; }
+    if !rc_macos::check_tools(&ready.d,ready.r,&mut list) { return NONE; }
+    let probes = probed(&p,release,runtime);
+    let stage = rc_base::stage(&work,&mut list);
+    if stage.len() == 0 { return NONE; }
+    let mut out = NONE;
+    if rc_macos::compile(&ready.d,ready.r,&stage,&text.data,probes,rc_macos::NO_SANITIZER,true,&mut list) {
+        let one = src_object::below(&stage,b"program.su");
+        let two = src_object::below(&stage,b"program.opt.yaml");
+        let usage = rc_base::read(&one,b"could not read compiler performance records",&mut list);
+        if usage.good {
+            let records = rc_base::read(&two,b"could not read compiler performance records",&mut list);
+            if records.good { out = observed(&p,&usage.data,&records.data,&mut d); }
+        }
+    }
+    rc_base::unstage(&stage);
+    out
+}
+
+// ---- The report ------------------------------------------------------------
+
+fn count(d: &Doc, t: usize, name: &[u8]) -> u64 { cert_value::value(&d,find(&d,t,&name)) as u64 }
+
+fn put_member(out: &mut Vec<u8>, d: &Doc, t: usize, name: &[u8]) uses alloc {
+    let words = text(&d,find(&d,t,&name));
+    put(&mut out,&words);
+}
+
+fn put_function(out: &mut Vec<u8>, d: &Doc, f: usize) uses alloc {
+    let inline = cert_value::is_true(&d,find(&d,f,b"inline_requested"));
+    let unrolls = count(&d,f,b"unroll_requests");
+    let sites = find(&d,f,b"array_copies");
+    if !inline && unrolls == 0 && cert_value::size(&d,sites) == 0 { return; }
+    put(&mut out,b"  ");
+    put_member(&mut out,&d,f,b"name");
+    put(&mut out,b"  ");
+    put_member(&mut out,&d,f,b"location");
+    put(&mut out,b"  (");
+    put_member(&mut out,&d,f,b"symbol");
+    put(&mut out,b")\n");
+    if inline { put(&mut out,b"    inline(always) requested for release\n"); }
+    if unrolls != 0 {
+        put(&mut out,b"    ");
+        number(&mut out,unrolls);
+        put(&mut out,b" loop unroll request(s) for release\n");
+    }
+    let mut c = first(&d,sites);
+    while c != NONE {
+        put(&mut out,b"    ");
+        number(&mut out,count(&d,c,b"bytes"));
+        put(&mut out,b" bytes, ");
+        put_member(&mut out,&d,c,b"operation");
+        put(&mut out,b" at ");
+        put_member(&mut out,&d,c,b"location");
+        put(&mut out,b"\n");
+        c = next(&d,c);
+    }
+}
+
+// Each pair of a table of tables, with words between its names.
+fn put_pairs(out: &mut Vec<u8>, d: &Doc, t: usize, between: &[u8]) uses alloc {
+    let mut a = first(&d,t);
+    while a != NONE {
+        let left = cert_value::key(&d,a);
+        let mut b = first(&d,a);
+        while b != NONE {
+            let right = cert_value::key(&d,b);
+            let line = fill(b"  {}{}{} (",&left,&between,&right);
+            put(&mut out,&line);
+            number(&mut out,cert_value::value(&d,b) as u64);
+            put(&mut out,b")\n");
+            b = next(&d,b);
+        }
+        a = next(&d,a);
+    }
+}
+
+fn human(d: &Doc, t: usize) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"Build performance for ");
+    put_member(&mut out,&d,t,b"package");
+    put(&mut out,b" (");
+    put_member(&mut out,&d,t,b"mode");
+    put(&mut out,b")\nSource hints and potential array copies before optimization. Sizes describe one visit to each site. The optimizer can remove copies.\n");
+    let mut f = first(&d,find(&d,t,b"functions"));
+    while f != NONE { put_function(&mut out,&d,f); f = next(&d,f); }
+    put_member(&mut out,&d,t,b"compiler_status");
+    put(&mut out,b"\n");
+    let compiler = find(&d,t,b"compiler");
+    if cert_value::kind(&d,compiler) != cert_value::TABLE { return out; }
+    put(&mut out,b"Stack frames in bytes, largest first (one frame per symbol, excluding callees)\n");
+    let mut c = first(&d,find(&d,compiler,b"frames"));
+    while c != NONE {
+        let mut size: Vec<u8> = vec_new();
+        number(&mut size,count(&d,c,b"bytes"));
+        put(&mut out,b"  ");
+        for i in size.len()..8 { put(&mut out,b" "); }
+        put(&mut out,&size);
+        put(&mut out,b"  ");
+        put_member(&mut out,&d,c,b"storage");
+        put(&mut out,b"  ");
+        put_member(&mut out,&d,c,b"function");
+        put(&mut out,b" (");
+        put_member(&mut out,&d,c,b"symbol");
+        put(&mut out,b")\n");
+        c = next(&d,c);
+    }
+    put(&mut out,b"Compiler decisions (reported sites)\n");
+    put_pairs(&mut out,&d,find(&d,compiler,b"inlined_into"),b" inlined into ");
+    put_pairs(&mut out,&d,find(&d,compiler,b"optimizations"),b"  ");
+    out
+}
+
+fn unavailable(list: &Diagnostics, files: &Sources) -> Vec<u8> uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    diag::render_all(&mut all,&list,&files);
+    let words = rc_base::trimmed(&all);
+    fill(b"Native report unavailable. {}",&words,b"",b"")
+}
+
+// `core` is the canonical text of the checked program, `files` its sources
+// in the order of their numbers, and `work` a directory of the build.
+pub fn describe(k: &mut Kept, carried: &Object, package: &[u8], core: &[u8], files: &Sources, release: bool, runtime: bool, source: &[u8], digest: &[u8], work: &[u8]) -> Option<Described> uses alloc,env,fs,time {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&core)?;
+    let library = source.len() == 0;
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let all = functions(&p,&files,library,&mut d);
+    let mut status: Vec<u8> = vec_new();
+    let mut compiler = NONE;
+    if library { put(&mut status,b"This source library gets native code when an executable uses it."); }
+    else if rc_target::native() != rc_target::MACOS_ARM64 { put(&mut status,b"This target has no native reporting support. Showing Core sites only."); }
+    else {
+        let mut list = diag::diagnostics();
+        compiler = compiled(&mut k,&carried,&p,release,runtime,&source,&digest,&work,&mut d,&mut list);
+        if compiler == NONE { let why = unavailable(&list,&files); put(&mut status,&why); }
+        else { put(&mut status,b"Apple Clang diagnostics from a separate compile of the same generated C."); }
+    }
+    if compiler == NONE { compiler = cert_value::null(&mut d); }
+    cert_value::member(&mut d,t,b"compiler",compiler);
+    cert_value::put_text(&mut d,t,b"compiler_status",&status);
+    cert_value::member(&mut d,t,b"functions",all);
+    let mode = rc_base::either(release,b"release",b"checked");
+    cert_value::put_text(&mut d,t,b"mode",&mode);
+    cert_value::put_text(&mut d,t,b"package",&package);
+    let words = human(&d,t);
+    let made = Described { d: d, t: t, words: words };
+    Some(made)
+}
+
+pub fn report(r: &mut Reporter, k: &mut Kept, carried: &Object, package: &[u8], core: &[u8], files: &Sources, release: bool, runtime: bool, source: &[u8], digest: &[u8], work: &[u8]) uses alloc,env,fs,io,time {
+    let mut made = match describe(&mut k,&carried,&package,&core,&files,release,runtime,&source,&digest,&work) {
+        Some(m) => m,
+        None => { cmd_report::refuse(&mut r,b"K0101",b"the checked program cannot be read again"); return; },
+    };
+    let t = made.t;
+    if r.json { cmd_report::record(&r,b"performance",&mut made.d,t); } else { cmd_report::text(&r,&made.words); }
+}

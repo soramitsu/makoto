@@ -1,0 +1,329 @@
+// The C text with the inputs, the expected results and the calls of a
+// benchmark, for the runner in runner.c. It follows a generated library
+// with the C types that it names.
+//
+// Interface
+//   generate(h, p, f, g, c, kind, out, problem)
+//                       append the text for the teacher f and the candidate
+//                       g. False with the reason when it cannot be written
+//   PLAIN               shared inputs and one expected result for each side
+//   STATE               both sides change their arguments in the same way,
+//                       which has been proved
+//   REFINED             each side has its own result and final state
+use cert_text::number;
+use cert_text::put;
+use image::Image;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use lbench_cases::Cases;
+use lbench_values::Storage;
+
+pub const PLAIN: usize = 0;
+pub const STATE: usize = 1;
+pub const REFINED: usize = 2;
+
+const LARGEST_CHECK: usize = 1048576;
+const LEVELS: usize = 64;
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+// Append a template. `$` stands for the word and `@` for the number.
+fn form(out: &mut Vec<u8>, template: &[u8], word: &[u8], n: u64) uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..template.len() {
+        if template[i] != 36 && template[i] != 64 { continue; }
+        put(&mut out,&template[from..i]);
+        if template[i] == 36 { put(&mut out,&word); } else { number(&mut out,n); }
+        from = i+1;
+    }
+    put(&mut out,&template[from..template.len()]);
+}
+
+// A path with one more field.
+fn below(path: &[u8], template: &[u8], n: u64) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&path);
+    form(&mut out,&template,b"",n);
+    out
+}
+
+// Compare the fields that a value has. Nested arrays use loops. Neither
+// padding nor an inactive payload is read.
+fn check(p: &Image, t: u64, path: &[u8], depth: usize, code: &mut Vec<u8>, problem: &mut Vec<u8>, left: usize) -> bool uses alloc decreases left {
+    if depth > LEVELS || code.len() > LARGEST_CHECK || left == 0 {
+        return fail(&mut problem,b"native benchmark comparison exceeds the size or nesting limit");
+    }
+    let k = tag(&p,t);
+    let inner = core_types::ty_child(&p,t);
+    if k == core_ids::TY_UNIT || k == core_ids::TY_ARRAY && core_types::ty_ordinal(&p,t) == 0 { return true; }
+    if k == core_ids::TY_BOOL || k == core_ids::TY_INT {
+        form(&mut code,b"if (a$ != b$) return 0;\n",&path,0);
+        return true;
+    }
+    if k == core_ids::TY_ARRAY {
+        form(&mut code,b"for (size_t j@=0;j@<",b"",depth as u64);
+        number(&mut code,core_types::ty_ordinal(&p,t));
+        form(&mut code,b";++j@) {\n",b"",depth as u64);
+        let next = below(&path,b".data[j@]",depth as u64);
+        if !check(&p,inner,&next,depth+1,&mut code,&mut problem,left-1) { return false; }
+        put(&mut code,b"}\n");
+        return true;
+    }
+    if k == core_ids::TY_STRUCT {
+        let fields = int_types::struct_fields(&p,payload(&p,t));
+        for i in 0usize..len(&p,fields) {
+            let next = below(&path,b".f@",i as u64);
+            if !check(&p,int_types::field_type(&p,fields,i),&next,depth+1,&mut code,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    if k == core_ids::TY_OPTION {
+        form(&mut code,b"if (a$.tag != b$.tag) return 0;\nif (a$.tag) {\n",&path,0);
+        let next = below(&path,b".value",0);
+        if !check(&p,inner,&next,depth+1,&mut code,&mut problem,left-1) { return false; }
+        put(&mut code,b"}\n");
+        return true;
+    }
+    if k != core_ids::TY_ENUM { return fail(&mut problem,b"native benchmarks need a plain result"); }
+    form(&mut code,b"if (a$.tag != b$.tag) return 0;\nswitch (a$.tag) {\n",&path,0);
+    for v in 0usize..int_types::variant_count(&p,payload(&p,t)) {
+        form(&mut code,b"case @:\n",b"",v as u64);
+        let list = int_types::variant_types(&p,payload(&p,t),v as u64);
+        let arm = below(&path,b".u.v@",v as u64);
+        for i in 0usize..len(&p,list) {
+            let next = below(&arm,b".f@",i as u64);
+            if !check(&p,item(&p,list,i),&next,depth+1,&mut code,&mut problem,left-1) { return false; }
+        }
+        put(&mut code,b"break;\n");
+    }
+    put(&mut code,b"default: return 0;\n}\n");
+    true
+}
+
+// ---- Results that own storage -----------------------------------------------
+
+// Rows of bytes need no more than one free. Capacities may differ, an empty
+// result may have no pointer, and the unused half of a Result is never read.
+fn vectors(kind: usize, equal: &mut Vec<u8>, cleanup: &mut Vec<u8>) uses alloc {
+    let mut path: Vec<u8> = vec_new();
+    if kind == lbench_types::FALLIBLE { put(&mut path,b".u.v0.f0"); put(&mut equal,b"if (a.tag || b.tag) return 0;"); }
+    put(&mut equal,b"\n");
+    form(&mut equal,b"        if (a$.len != b$.len || a$.len > a$.cap) return 0;\n",&path,0);
+    form(&mut equal,b"        if (a$.len && (!a$.ptr || memcmp(a$.ptr, b$.ptr,\n",&path,0);
+    form(&mut equal,b"            a$.len * sizeof(*a$.ptr)) != 0)) return 0;",&path,0);
+    put(&mut cleanup,b"#define LEARN_RELEASE_ROW(i) learn_release_vector(i)\n        static void learn_release_vector(size_t i) {\n            if (");
+    if kind == lbench_types::FALLIBLE { put(&mut cleanup,b"!learn_results[i].tag && "); }
+    form(&mut cleanup,b"learn_results[i]$.cap) free(learn_results[i]$.ptr);\n        }",&path,0);
+}
+
+// ---- Inputs and tables ------------------------------------------------------
+
+struct Parts {
+    members: Vec<u8>,
+    args: Vec<u8>,
+    state_check: Vec<u8>,
+    inputs: Vec<u8>,
+    teachers: Vec<u8>,
+    candidates: Vec<u8>,
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
+fn parameters(p: &Image, f: usize, state: bool, r: &mut Parts, problem: &mut Vec<u8>) -> bool uses alloc {
+    for j in 0usize..lbench_types::arity(&p,f) {
+        let ty = lbench_types::parameter(&p,f,j);
+        let mode = lbench_types::mode(&p,f,j);
+        let mut borrowed = mode == core_ids::PARAMMODE_REF;
+        if mode == core_ids::PARAMMODE_REFMUT && state {
+            let path = below(b"->",b"f@",j as u64);
+            if !check(&p,ty,&path,0,&mut r.state_check,&mut problem,LEVELS+2) { return false; }
+            borrowed = true;
+        } else if !borrowed && !(mode == core_ids::PARAMMODE_VALUE && lbench_types::copyable(&p,ty)) {
+            return fail(&mut problem,b"native benchmark inputs must be copyable values or shared loans");
+        }
+        put(&mut r.members,b"    ");
+        if !lbench_types::carrier(&p,ty,&mut r.members,&mut problem) { return false; }
+        form(&mut r.members,b" f@;\n",b"",j as u64);
+        if j > 0 { put(&mut r.args,b","); }
+        if borrowed { put(&mut r.args,b"&"); }
+        form(&mut r.args,b"learn_inputs[i].f@",b"",j as u64);
+    }
+    true
+}
+
+fn input(h: &Heap, p: &Image, f: usize, c: &Cases, row: usize, s: &mut Storage, out: &mut Vec<u8>) -> bool uses alloc {
+    put(&mut out,b"{");
+    for j in 0usize..c.arity {
+        if j > 0 { put(&mut out,b","); }
+        if !lbench_values::literal(&h,&p,&mut s,lbench_types::parameter(&p,f,j),lbench_cases::value(&c.args,row*c.arity+j),&mut out) { return false; }
+    }
+    put(&mut out,b"},\n");
+    true
+}
+
+fn answer(h: &Heap, p: &Image, f: usize, results: &[u64], row: usize, s: &mut Storage, out: &mut Vec<u8>) -> bool uses alloc {
+    if !lbench_values::literal(&h,&p,&mut s,lbench_types::returned(&p,f),lbench_cases::value(&results,row),&mut out) { return false; }
+    put(&mut out,b",\n");
+    true
+}
+
+// The final values of the exclusive loans of a row.
+fn final_state(h: &Heap, p: &Image, f: usize, after: &[u64], row: usize, s: &mut Storage, out: &mut Vec<u8>) -> bool uses alloc {
+    let n = lbench_types::arity(&p,f);
+    if after.len() < 2*n*(row+1) { return fail(&mut s.problem,b"wrong native benchmark post-state arity"); }
+    put(&mut out,b"{");
+    let mut more = false;
+    for j in 0usize..n {
+        let v = lbench_cases::value(&after,row*n+j);
+        if (lbench_types::mode(&p,f,j) == core_ids::PARAMMODE_REFMUT) != (v.t != 0) {
+            form(&mut s.problem,b"wrong native benchmark post-state for argument @",b"",j as u64);
+            return false;
+        }
+        if v.t == 0 { continue; }
+        if more { put(&mut out,b","); }
+        more = true;
+        form(&mut out,b".f@=",b"",j as u64);
+        if !lbench_values::literal(&h,&p,&mut s,lbench_types::parameter(&p,f,j),v,&mut out) { return false; }
+    }
+    if !more { put(&mut out,b"0"); }
+    put(&mut out,b"},\n");
+    true
+}
+
+fn tables(h: &Heap, p: &Image, f: usize, g: usize, c: &Cases, shared: bool, s: &mut Storage, r: &mut Parts) -> bool uses alloc {
+    if c.arity != lbench_types::arity(&p,f) || c.args.len() != c.arity*c.teacher.len() { return fail(&mut s.problem,b"wrong native benchmark arity"); }
+    for row in 0usize..lbench_cases::count(&c) {
+        if !input(&h,&p,f,&c,row,&mut s,&mut r.inputs) || !answer(&h,&p,f,&c.teacher,row,&mut s,&mut r.teachers) { return false; }
+        if !shared && !answer(&h,&p,g,&c.candidate,row,&mut s,&mut r.candidates) { return false; }
+        if c.state && !final_state(&h,&p,f,&c.teacher_after,row,&mut s,&mut r.left) { return false; }
+        if c.state && !shared && !final_state(&h,&p,f,&c.candidate_after,row,&mut s,&mut r.right) { return false; }
+    }
+    true
+}
+
+fn put_tables(out: &mut Vec<u8>, r: &Parts, state: bool, shared: bool) uses alloc {
+    if !state { form(&mut out,b"static learn_row learn_inputs[LEARN_ROWS] = { $ };\n",&r.inputs,0); return; }
+    form(&mut out,b"static const learn_row learn_initial[LEARN_ROWS] = { $ };\n",&r.inputs,0);
+    form(&mut out,b"static const learn_row learn_after[][LEARN_ROWS] = { { $ }",&r.left,0);
+    if !shared { form(&mut out,b", { $ }",&r.right,0); }
+    put(&mut out,b" };\n#ifndef LEARN_ABI\nstatic learn_row learn_inputs[LEARN_ROWS];\n#endif\n");
+    put(&mut out,b"static int learn_state_equal(const learn_row *a, const learn_row *b) { ");
+    put(&mut out,&r.state_check);
+    put(&mut out,b" return 1; }\n#define LEARN_RESET() memcpy(learn_inputs, learn_initial, sizeof(learn_inputs))\n");
+    put(&mut out,b"#define LEARN_STATE_EQUAL(i) learn_state_equal(&learn_inputs[i], &learn_after[");
+    if shared { put(&mut out,b"0"); } else { put(&mut out,b"side"); }
+    put(&mut out,b"][i])\n");
+}
+
+fn put_answers(out: &mut Vec<u8>, ret: &[u8], r: &Parts, shared: bool) uses alloc {
+    if shared {
+        form(&mut out,b"static const $ learn_answers[LEARN_ROWS] = { ",&ret,0);
+        put(&mut out,&r.teachers);
+        form(&mut out,b" };\nstatic const $ *const learn_expected[2] = { learn_answers, learn_answers };\n",&ret,0);
+        return;
+    }
+    form(&mut out,b"static const $ learn_expected[2][LEARN_ROWS] = {\n    { ",&ret,0);
+    put(&mut out,&r.teachers);
+    put(&mut out,b" },\n    { ");
+    put(&mut out,&r.candidates);
+    put(&mut out,b" }\n};\n");
+}
+
+// Changes of state and refinements use the public interface of the library.
+// A volatile pointer keeps the compiler from specializing the call for the
+// inputs of this text.
+fn put_functions(out: &mut Vec<u8>, p: &Image, f: usize, g: usize, args: &[u8], public: bool) uses alloc {
+    if !public {
+        form(&mut out,b"#define LEARN_TEACHER(i) mk_fn@(",b"",f as u64);
+        put(&mut out,&args);
+        put(&mut out,b")\n");
+        form(&mut out,b"#define LEARN_CANDIDATE(i) mk_fn@(",b"",g as u64);
+        put(&mut out,&args);
+        put(&mut out,b")\n");
+        return;
+    }
+    let mut left: Vec<u8> = vec_new();
+    let mut right: Vec<u8> = vec_new();
+    lbench_symbols::put_symbol(&p,f,&mut left);
+    lbench_symbols::put_symbol(&p,g,&mut right);
+    put(&mut out,b"#ifdef LEARN_ABI\n#define LEARN_LEFT_NAME \"");
+    put(&mut out,&left);
+    put(&mut out,b"\"\n#define LEARN_RIGHT_NAME \"");
+    put(&mut out,&right);
+    put(&mut out,b"\"\nstatic __typeof__(&");
+    put(&mut out,&left);
+    put(&mut out,b") learn_left;\nstatic __typeof__(&");
+    put(&mut out,&right);
+    put(&mut out,b") learn_right;\n#else\nstatic __typeof__(&");
+    put(&mut out,&left);
+    put(&mut out,b") volatile learn_left = &");
+    put(&mut out,&left);
+    put(&mut out,b";\nstatic __typeof__(&");
+    put(&mut out,&right);
+    put(&mut out,b") volatile learn_right = &");
+    put(&mut out,&right);
+    put(&mut out,b";\n#endif\n#define LEARN_APPLY(step, i) step(");
+    put(&mut out,&args);
+    put(&mut out,b")\n#define LEARN_TEACHER(i) learn_left(");
+    put(&mut out,&args);
+    put(&mut out,b")\n#define LEARN_CANDIDATE(i) learn_right(");
+    put(&mut out,&args);
+    put(&mut out,b")\n");
+}
+
+fn admitted(p: &Image, f: usize, g: usize, state: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    let ret = lbench_types::returned(&p,f);
+    let vector = lbench_types::rows(&p,ret);
+    if lbench_types::arity(&p,f) == 0 || !lbench_types::same_signature(&p,f,g) || !core_types::same_type(&p,ret,lbench_types::returned(&p,g))
+        || vector == 0 && !lbench_types::copyable(&p,ret) {
+        return fail(&mut problem,b"native benchmarks require matching signatures with a copyable or byte vector result");
+    }
+    if !state { return true; }
+    let mut copied = vector == 0 && lbench_types::mutable(&p,f);
+    for j in 0usize..lbench_types::arity(&p,f) { if !lbench_types::copyable(&p,lbench_types::parameter(&p,f,j)) { copied = false; } }
+    if !copied { return fail(&mut problem,b"native state benchmarks need mutable inputs and Copy types"); }
+    true
+}
+
+pub fn generate(h: &Heap, p: &Image, f: usize, g: usize, c: &Cases, kind: usize, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    // A proved pair has one table for both sides, which keeps its budget.
+    let shared = kind == STATE;
+    let state = c.state;
+    if !admitted(&p,f,g,state,&mut problem) { return false; }
+    let mut r = Parts { members: vec_new(), args: vec_new(), state_check: vec_new(), inputs: vec_new(), teachers: vec_new(), candidates: vec_new(), left: vec_new(), right: vec_new() };
+    if !parameters(&p,f,state,&mut r,&mut problem) { return false; }
+    let answer_type = lbench_types::returned(&p,f);
+    let mut ret: Vec<u8> = vec_new();
+    if !lbench_types::carrier(&p,answer_type,&mut ret,&mut problem) { return false; }
+    let mut equal: Vec<u8> = vec_new();
+    let mut cleanup: Vec<u8> = vec_new();
+    let vector = lbench_types::rows(&p,answer_type);
+    if vector != 0 { vectors(vector,&mut equal,&mut cleanup); }
+    else if kind == PLAIN && core_types::is_big(&p,answer_type) {
+        put(&mut equal,b"if (mk_big_cmp(a, b) != 0) return 0;");
+        put(&mut cleanup,b"#define LEARN_RELEASE_ROW(i) mk_big_release(learn_results[i])");
+    }
+    else if !check(&p,answer_type,b"",0,&mut equal,&mut problem,LEVELS+2) { return false; }
+    let mut s = lbench_values::storage();
+    if !tables(&h,&p,f,g,&c,shared,&mut s,&mut r) { put(&mut problem,&s.problem); return false; }
+    put(&mut out,b"\n#include <stdlib.h>\n#include <string.h>\n");
+    put(&mut out,&s.globals);
+    form(&mut out,b"\n#define LEARN_ROWS @\n",b"",lbench_cases::count(&c) as u64);
+    form(&mut out,b"#define LEARN_PAIRS @\n",b"",lbench_times::PAIRS as u64);
+    form(&mut out,b"#define LEARN_WARMUPS @\n",b"",lbench_times::WARMUP_PAIRS as u64);
+    form(&mut out,b"#define LEARN_CALL_LIMIT @\ntypedef struct {\n",b"",lbench_times::CALL_LIMIT);
+    put(&mut out,&r.members);
+    put(&mut out,b"} learn_row;\n");
+    put_tables(&mut out,&r,state,shared);
+    put_answers(&mut out,&ret,&r,shared);
+    form(&mut out,b"#ifdef LEARN_ABI\ntypedef $ learn_result;\n#else\nstatic $ learn_results[LEARN_ROWS];\n#endif\n",&ret,0);
+    form(&mut out,b"static int learn_equal($ a, $ b) { ",&ret,0);
+    put(&mut out,&equal);
+    put(&mut out,b" return 1; }\n");
+    put(&mut out,&cleanup);
+    put(&mut out,b"\n");
+    put_functions(&mut out,&p,f,g,&r.args,state || kind != PLAIN);
+    true
+}

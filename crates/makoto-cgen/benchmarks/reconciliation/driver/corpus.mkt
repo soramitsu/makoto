@@ -1,0 +1,332 @@
+// Synthetic receipts and their eight columns. Every draw follows the
+// original generator so that archived sums and prefixes still apply.
+pub const MONTH: u64 = 1793530800000;
+pub const MONTH_END: u64 = 1796122800000;
+pub const TTL: u64 = 60000;
+pub const DEFECTS: u64 = 13;
+pub const MAX64: u64 = 0xffffffffffffffff;
+pub const MAX128: u128 = 0xffffffffffffffffffffffffffffffff;
+
+pub struct Rng { pub state: u64 }
+
+// An absent assessment keeps zeros in its five fields. The flag alone
+// decides whether they exist, as the optional value did.
+#[derive(Copy)]
+pub struct Receipt {
+    pub account: u64,
+    pub payment: bool,
+    pub month: u64,
+    pub revision: u64,
+    pub scheduled: u64,
+    pub collected: u64,
+    pub waived: u64,
+    pub count: u64,
+    pub hash: bool,
+    pub effective: bool,
+    pub assessed: bool,
+    pub signed_account: u64,
+    pub signed_month: u64,
+    pub signed_revision: u64,
+    pub signed_count: u64,
+    pub signed_fee: u64,
+}
+
+pub struct Columns {
+    pub kind: Vec<u8>,
+    pub scheduled: Vec<u64>,
+    pub collected: Vec<u64>,
+    pub waived: Vec<u64>,
+    pub count: Vec<u64>,
+    pub assessed_count: Vec<u64>,
+    pub assessed_fee: Vec<u64>,
+    pub flags: Vec<u8>,
+}
+
+#[derive(Copy)]
+pub struct Sums {
+    pub maintenance: u64,
+    pub scheduled: u128,
+    pub collected: u128,
+    pub waived: u128,
+    pub payments: u64,
+    pub qualifying: u128,
+    pub fees: u128,
+}
+
+pub fn seeded(seed: u64) -> Rng { Rng { state: seed } }
+
+pub fn draw(rng: &mut Rng) -> u64 {
+    let a = rng.state ^ (rng.state >> 12);
+    let b = a ^ (a <<% 25);
+    let c = b ^ (b >> 27);
+    rng.state = c;
+    c *% 0x2545f4914f6cdd1d
+}
+
+fn amount(rng: &mut Rng) -> u64 {
+    let class = draw(&mut rng) % 4;
+    let x = draw(&mut rng);
+    if class == 0 { return x % 1000; }
+    if class == 1 { return x % 1000000000; }
+    if class == 2 { return x >> 2; }
+    MAX64 - x % 1000
+}
+
+pub fn maintenance(s: u64, c: u64) -> Receipt {
+    Receipt {
+        account: 7, payment: false, month: MONTH, revision: 1,
+        scheduled: s, collected: c, waived: s - c, count: 0,
+        hash: false, effective: true, assessed: false,
+        signed_account: 0, signed_month: 0, signed_revision: 0, signed_count: 0, signed_fee: 0,
+    }
+}
+
+pub fn payment(c: u64, n: u64) -> Receipt {
+    Receipt {
+        account: 7, payment: true, month: MONTH, revision: 1,
+        scheduled: c, collected: c, waived: 0, count: n,
+        hash: true, effective: false, assessed: true,
+        signed_account: 7, signed_month: MONTH, signed_revision: 1, signed_count: n, signed_fee: c,
+    }
+}
+
+// A valid receipt with amounts over the whole unsigned range.
+pub fn receipt(rng: &mut Rng) -> Receipt {
+    if draw(&mut rng) % 2 == 0 {
+        let s = amount(&mut rng);
+        let mut c = 0u64;
+        if s != 0 { c = draw(&mut rng) % s; }
+        if draw(&mut rng) % 8 == 0 { c = s; }
+        return maintenance(s, c);
+    }
+    let c = amount(&mut rng);
+    let n = 1 + draw(&mut rng) % 100;
+    payment(c, n)
+}
+
+pub fn upkeep(rng: &mut Rng) -> Receipt {
+    let choice = draw(&mut rng) % 5;
+    let mut s = 1000u64;
+    if choice == 0 { s = 100; }
+    if choice == 1 { s = 200; }
+    if choice == 2 { s = 300; }
+    if choice == 3 { s = 500; }
+    let mut c = s;
+    if draw(&mut rng) % 10 == 0 { c = draw(&mut rng) % s; }
+    maintenance(s, c)
+}
+
+pub fn fee(rng: &mut Rng) -> Receipt {
+    let n = 1 + draw(&mut rng) % 3;
+    let mut c = n * 10;
+    if draw(&mut rng) % 3 == 0 { c = 0; }
+    payment(c, n)
+}
+
+// Four in five receipts are payments. One maintenance receipt in ten
+// is partly or wholly waived.
+pub fn retail(rng: &mut Rng) -> Receipt {
+    if draw(&mut rng) % 5 == 0 { return upkeep(&mut rng); }
+    fee(&mut rng)
+}
+
+// The inverse of row() for kinds 0 and 1. The variant selects which
+// coordinate disagrees when bit 3 is clear.
+pub fn of_row(k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8, variant: u64) -> Receipt {
+    let mut r = Receipt {
+        account: 7, payment: k != 0, month: MONTH, revision: 1,
+        scheduled: s, collected: c, waived: w, count: n,
+        hash: f & 1 != 0, effective: f & 4 != 0, assessed: f & 2 != 0,
+        signed_account: 0, signed_month: 0, signed_revision: 0, signed_count: 0, signed_fee: 0,
+    };
+    if f & 2 != 0 {
+        r.signed_account = 7;
+        r.signed_month = MONTH;
+        r.signed_revision = 1;
+        r.signed_count = ac;
+        r.signed_fee = af;
+        if f & 8 == 0 {
+            let which = variant % 3;
+            if which == 0 { r.signed_account = 8; }
+            if which == 1 { r.signed_month = MONTH + 1; }
+            if which == 2 { r.signed_revision = 2; }
+        }
+    }
+    r
+}
+
+// One injected defect of the given class.
+pub fn corrupt(r: &mut Receipt, defect: u64) {
+    let d = defect % DEFECTS;
+    let pay = r.payment;
+    let signed = r.assessed;
+    if d == 0 { r.scheduled = r.scheduled +% 1; }
+    if d == 1 { r.collected = r.collected +% 1; }
+    if d == 2 { r.waived = r.waived +% 1; }
+    if d == 3 { r.hash = !pay; }
+    if d == 4 { r.effective = pay; }
+    if d == 5 { r.count = if pay { 0u64 } else { 1u64 }; }
+    if d == 6 {
+        if pay {
+            r.assessed = false;
+            r.signed_account = 0;
+            r.signed_month = 0;
+            r.signed_revision = 0;
+            r.signed_count = 0;
+            r.signed_fee = 0;
+        } else { r.scheduled = r.scheduled -% 1; }
+    }
+    if d == 7 {
+        if signed { r.signed_count += 1; } else {
+            r.assessed = true;
+            r.signed_account = 7;
+            r.signed_month = MONTH;
+            r.signed_revision = 1;
+            r.signed_count = 0;
+            r.signed_fee = 0;
+        }
+    }
+    if d == 8 { if signed { r.signed_fee = r.signed_fee ^ 1; } else { r.count += 1; } }
+    if d == 9 { if signed { r.signed_account = 8; } else { r.hash = true; } }
+    if d == 10 { if signed { r.signed_revision = 2; } else { r.effective = false; } }
+    if d == 11 { r.payment = !pay; }
+    if d == 12 { if signed { r.signed_month += 1; } else { r.count = MAX64; } }
+}
+
+pub fn flags(r: &Receipt) -> u8 {
+    let mut f = 0u8;
+    if r.hash { f = 1; }
+    if r.assessed {
+        f = f | 2;
+        if r.signed_account == r.account && r.signed_month == r.month && r.signed_revision == r.revision {
+            f = f | 8;
+        }
+    }
+    if r.effective { f = f | 4; }
+    f
+}
+
+pub fn empty() -> Columns uses alloc {
+    Columns {
+        kind: vec_new(), scheduled: vec_new(), collected: vec_new(), waived: vec_new(),
+        count: vec_new(), assessed_count: vec_new(), assessed_fee: vec_new(), flags: vec_new(),
+    }
+}
+
+// Match the original vectors' first allocation of eight bytes or four
+// words. The runtime doubles the capacity afterwards.
+pub fn byte(v: &mut Vec<u8>, x: u8) uses alloc {
+    if v.len() >= vec_capacity(&v) { assert vec_try_reserve(&mut v, 8); }
+    vec_push(&mut v, x);
+}
+
+pub fn word(v: &mut Vec<u64>, x: u64) uses alloc {
+    if v.len() >= vec_capacity(&v) { assert vec_try_reserve(&mut v, 4); }
+    vec_push(&mut v, x);
+}
+
+pub fn push(c: &mut Columns, r: &Receipt) uses alloc {
+    let k = if r.payment { 1u8 } else { 0u8 };
+    let f = flags(&r);
+    byte(&mut c.kind, k);
+    word(&mut c.scheduled, r.scheduled);
+    word(&mut c.collected, r.collected);
+    word(&mut c.waived, r.waived);
+    word(&mut c.count, r.count);
+    word(&mut c.assessed_count, r.signed_count);
+    word(&mut c.assessed_fee, r.signed_fee);
+    byte(&mut c.flags, f);
+}
+
+pub fn append(c: &mut Columns, rows: &[Receipt]) uses alloc {
+    for i in 0usize..rows.len() {
+        let r = rows[i];
+        push(&mut c, &r);
+    }
+}
+
+pub fn columns(rows: &[Receipt]) -> Columns uses alloc {
+    let n = rows.len();
+    let mut c = empty();
+    assert vec_try_reserve(&mut c.kind, n);
+    assert vec_try_reserve(&mut c.scheduled, n);
+    assert vec_try_reserve(&mut c.collected, n);
+    assert vec_try_reserve(&mut c.waived, n);
+    assert vec_try_reserve(&mut c.count, n);
+    assert vec_try_reserve(&mut c.assessed_count, n);
+    assert vec_try_reserve(&mut c.assessed_fee, n);
+    assert vec_try_reserve(&mut c.flags, n);
+    append(&mut c, &rows);
+    c
+}
+
+pub fn zero() -> Sums {
+    Sums { maintenance: 0, scheduled: 0, collected: 0, waived: 0, payments: 0, qualifying: 0, fees: 0 }
+}
+
+pub fn snapshot(t: &Sums) -> Sums {
+    Sums {
+        maintenance: t.maintenance, scheduled: t.scheduled, collected: t.collected, waived: t.waived,
+        payments: t.payments, qualifying: t.qualifying, fees: t.fees,
+    }
+}
+
+pub fn store(t: &mut Sums, from: &Sums) {
+    t.maintenance = from.maintenance;
+    t.scheduled = from.scheduled;
+    t.collected = from.collected;
+    t.waived = from.waived;
+    t.payments = from.payments;
+    t.qualifying = from.qualifying;
+    t.fees = from.fees;
+}
+
+pub fn same(a: &Sums, b: &Sums) -> bool {
+    a.maintenance == b.maintenance && a.scheduled == b.scheduled && a.collected == b.collected
+        && a.waived == b.waived && a.payments == b.payments && a.qualifying == b.qualifying
+        && a.fees == b.fees
+}
+
+// Totals of a prefix stated directly over the receipts. No validation
+// or batching shared with either implementation enters this reference.
+pub fn prefix(rows: &[Receipt], n: usize) -> Sums {
+    let mut t = zero();
+    for i in 0usize..n {
+        let r = rows[i];
+        if r.payment {
+            t.payments += 1;
+            t.qualifying += r.count as u128;
+            t.fees += r.collected as u128;
+        } else {
+            t.maintenance += 1;
+            t.scheduled += r.scheduled as u128;
+            t.collected += r.collected as u128;
+            t.waived += r.waived as u128;
+        }
+    }
+    t
+}
+
+#[test]
+fn generator() {
+    let mut rng = seeded(0x0123456789abcdef);
+    let mut t = zero();
+    let mut i = 0u64;
+    while i < 1000000 decreases 1000000 - i {
+        let r = retail(&mut rng);
+        if r.payment {
+            t.payments += 1;
+            t.qualifying += r.count as u128;
+            t.fees += r.collected as u128;
+        } else {
+            t.maintenance += 1;
+            t.scheduled += r.scheduled as u128;
+            t.collected += r.collected as u128;
+            t.waived += r.waived as u128;
+        }
+        i += 1;
+    }
+    // The archived retail totals.
+    assert t.maintenance == 199782 && t.scheduled == 83800600 && t.collected == 79651843;
+    assert t.waived == 4148757 && t.payments == 800218 && t.qualifying == 1599865 && t.fees == 10690050;
+}

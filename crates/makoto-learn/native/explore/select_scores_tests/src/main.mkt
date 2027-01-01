@@ -1,0 +1,645 @@
+// Checks of `ml_select_scores`.
+//
+//     select_scores_tests DIRECTORY    check a few cases with known answers
+//     select_scores_tests < REQUESTS   answer requests, which `verify.py` compares
+//
+// A request is its number, the count of its words and the words, each word a big-endian number of
+// eight bytes. The answer is the count of its words and the words. A result that can fail is two
+// words: 0 and the value, or a number for the error and 0.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_log;
+mod ml_matrix;
+mod ml_random;
+mod ml_real;
+mod ml_select_calibration;
+mod ml_select_classes;
+mod ml_select_confusion;
+mod ml_select_exact;
+mod ml_select_labels;
+mod ml_select_measure;
+mod ml_select_probability;
+mod ml_select_ranking;
+mod ml_select_regression;
+mod ml_sort;
+mod ml_sum;
+mod ml_vec;
+mod ml_vector;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, from_vec};
+use ml_random::{Rng, next, seeded};
+use ml_select_calibration::{Bins, calibration, calibration_error};
+use ml_select_classes::{
+    Average,
+    accuracy,
+    balanced_accuracy,
+    f_measure,
+    kappa,
+    matthews,
+    per_class,
+    precision,
+    recall,
+};
+use ml_select_confusion::{Confusion, Share, confusion, outcomes, shares, square};
+use ml_select_labels::{as_classes, at_least, is_class, most_likely};
+use ml_select_measure::{Measure, measure};
+use ml_select_probability::{brier, brier_classes, log_loss, log_loss_classes};
+use ml_select_ranking::{
+    Curve,
+    Cutoffs,
+    average_precision,
+    corners,
+    cutoffs,
+    even,
+    precision_recall_curve,
+    roc_area,
+    roc_curve,
+};
+use ml_select_regression::{
+    explained_variance,
+    mean_absolute_error,
+    mean_squared_error,
+    r_squared,
+    root_mean_squared_error,
+};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 && serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The next word of the input, or `None` at its end.
+fn next_word() -> Option<u64>
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        match read_byte() {
+            Some(d) => {
+                b = (b <<% 8) | (d as u64);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    Some(b)
+}
+
+fn show_word(x: u64)
+    uses io
+{
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((x >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// Answer requests until the input ends. False when there was none.
+fn serve() -> bool
+    uses io, alloc
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match next_word() {
+            None => {
+                return any;
+            }
+            Some(op) => {
+                any = true;
+                let words = arguments();
+                match words {
+                    Ok(w) => respond(op, &w),
+                    Err(_) => show_word(0),
+                }
+            }
+        }
+    }
+    any
+}
+
+fn arguments() -> Result<Vec<u64>, Error>
+    uses io, alloc
+{
+    let mut w: Vec<u64> = vec_new();
+    match next_word() {
+        None => {}
+        Some(n) => {
+            for _i in 0..n {
+                match next_word() {
+                    Some(x) => push(&mut w, x)?,
+                    None => {
+                        return Ok(w);
+                    }
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn respond(op: u64, w: &[u64])
+    uses io, alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    let done = answer(op, &w, &mut out);
+    match done {
+        Ok(_) => {
+            show_word(out.len() as u64);
+            for i in 0..out.len() {
+                show_word(out[i]);
+            }
+        }
+        Err(_) => show_word(0),
+    }
+}
+
+fn answer(op: u64, w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    if op == 1 {
+        return of_classes(&w, &mut out);
+    }
+    if op == 2 {
+        return of_ranking(&w, &mut out);
+    }
+    if op == 3 {
+        return of_probabilities(&w, &mut out);
+    }
+    if op == 4 {
+        return of_many_probabilities(&w, &mut out);
+    }
+    if op == 5 {
+        return of_numbers(&w, &mut out);
+    }
+    if op == 6 {
+        return of_measure(&w, &mut out);
+    }
+    if op == 7 {
+        return timed(&w, &mut out);
+    }
+    Err(Error::Domain)
+}
+
+/// Word `i`, or 0 past the end.
+fn at(w: &[u64], i: usize) -> u64 {
+    if i < w.len() { w[i] } else { 0 }
+}
+
+/// Words `from` to `from + n` as numbers below 2^64.
+fn sizes(w: &[u64], from: usize, n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut out, at(&w, from +% i) as usize)?;
+    }
+    Ok(out)
+}
+
+fn floats(w: &[u64], from: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, f64_from_bits(at(&w, from +% i)))?;
+    }
+    Ok(out)
+}
+
+fn truths(w: &[u64], from: usize, n: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..n {
+        push(&mut out, at(&w, from +% i) == 1)?;
+    }
+    Ok(out)
+}
+
+fn put(out: &mut Vec<u64>, x: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, f64_to_bits(x))
+}
+
+fn put_all(out: &mut Vec<u64>, x: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        put(&mut out, x[i])?;
+    }
+    Ok(())
+}
+
+fn put_counts(out: &mut Vec<u64>, x: &[u64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i])?;
+    }
+    Ok(())
+}
+
+fn code(e: Error) -> u64 {
+    match e {
+        Error::Shape => 1,
+        Error::Domain => 2,
+        Error::Limit => 3,
+        _ => 4,
+    }
+}
+
+/// A result as two words.
+fn put_result(out: &mut Vec<u64>, r: Result<f64, Error>) -> Result<(), Error>
+    uses alloc
+{
+    match r {
+        Ok(x) => {
+            push(&mut out, 0)?;
+            put(&mut out, x)
+        }
+        Err(e) => {
+            push(&mut out, code(e))?;
+            push(&mut out, 0)
+        }
+    }
+}
+
+/// Words: classes, beta, n, truth, predicted.
+fn of_classes(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let classes = at(&w, 0) as usize;
+    let n = at(&w, 2) as usize;
+    let truth = sizes(&w, 3, n)?;
+    let predicted = sizes(&w, 3 +% n, n)?;
+    let made = confusion(&truth, &predicted, classes);
+    match made {
+        Ok(c) => {
+            push(&mut out, 0)?;
+            class_scores(&c, f64_from_bits(at(&w, 1)), &mut out)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+fn class_scores(c: &Confusion, beta: f64, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+    requires square(c)
+{
+    put_counts(&mut out, &c.counts)?;
+    put(&mut out, accuracy(&c))?;
+    put(&mut out, balanced_accuracy(&c))?;
+    put(&mut out, matthews(&c))?;
+    put(&mut out, kappa(&c))?;
+    averages(&c, beta, Average::Micro, &mut out)?;
+    averages(&c, beta, Average::Macro, &mut out)?;
+    averages(&c, beta, Average::Weighted, &mut out)?;
+    for k in 0..c.classes {
+        averages(&c, beta, Average::Class(k), &mut out)?;
+        let o = outcomes(&c, k);
+        push(&mut out, o.true_positives)?;
+        push(&mut out, o.false_positives)?;
+        push(&mut out, o.false_negatives)?;
+        push(&mut out, o.true_negatives)?;
+    }
+    let p = per_class(&c)?;
+    put_all(&mut out, &p.precision)?;
+    put_all(&mut out, &p.recall)?;
+    put_all(&mut out, &p.f1)?;
+    put_counts(&mut out, &p.rows)?;
+    put_counts(&mut out, &p.predicted)?;
+    share_tables(&c, &mut out)
+}
+
+fn share_tables(c: &Confusion, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+    requires square(c)
+{
+    let a = shares(&c, Share::OfTruth)?;
+    put_all(&mut out, &a)?;
+    let b = shares(&c, Share::OfPredicted)?;
+    put_all(&mut out, &b)?;
+    let d = shares(&c, Share::OfAll)?;
+    put_all(&mut out, &d)
+}
+
+fn averages(c: &Confusion, beta: f64, over: Average, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    put(&mut out, precision(&c, over))?;
+    put(&mut out, recall(&c, over))?;
+    put(&mut out, f_measure(&c, beta, over))
+}
+
+/// Words: n, truth, scores.
+fn of_ranking(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let n = at(&w, 0) as usize;
+    let truth = truths(&w, 1, n)?;
+    let scores = floats(&w, 1 +% n, n)?;
+    put_result(&mut out, roc_area(&truth, &scores))?;
+    put_result(&mut out, average_precision(&truth, &scores))?;
+    let made = cutoffs(&truth, &scores);
+    match made {
+        Ok(c) => {
+            put_cutoffs(&c, &mut out)?;
+            let d = corners(&c)?;
+            put_cutoffs(&d, &mut out)?;
+            curves(&c, &mut out)?;
+            curves(&d, &mut out)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+fn put_cutoffs(c: &Cutoffs, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, 0)?;
+    put_all(&mut out, &c.at)?;
+    put_counts(&mut out, &c.true_positives)?;
+    put_counts(&mut out, &c.false_positives)?;
+    push(&mut out, c.positives)?;
+    push(&mut out, c.negatives)
+}
+
+fn curves(c: &Cutoffs, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+    requires even(c)
+{
+    put_curve(roc_curve(&c), &mut out)?;
+    put_curve(precision_recall_curve(&c), &mut out)
+}
+
+fn put_curve(r: Result<Curve, Error>, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    match r {
+        Ok(c) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &c.x)?;
+            put_all(&mut out, &c.y)?;
+            put_all(&mut out, &c.at)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Words: bins, n, truth, probabilities.
+fn of_probabilities(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let bins = at(&w, 0) as usize;
+    let n = at(&w, 1) as usize;
+    let truth = truths(&w, 2, n)?;
+    let p = floats(&w, 2 +% n, n)?;
+    put_result(&mut out, log_loss(&truth, &p))?;
+    put_result(&mut out, brier(&truth, &p))?;
+    put_calibration(&truth, &p, Bins::Width(bins), &mut out)?;
+    put_calibration(&truth, &p, Bins::Rows(bins), &mut out)
+}
+
+fn put_calibration(truth: &[bool], p: &[f64], bins: Bins, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let made = calibration(&truth, &p, bins);
+    match made {
+        Ok(c) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &c.low)?;
+            put_all(&mut out, &c.high)?;
+            put_counts(&mut out, &c.rows)?;
+            put_all(&mut out, &c.predicted)?;
+            put_all(&mut out, &c.observed)?;
+            put(&mut out, calibration_error(&c))
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Words: classes, n, truth, probabilities row by row.
+fn of_many_probabilities(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let classes = at(&w, 0) as usize;
+    let n = at(&w, 1) as usize;
+    let truth = sizes(&w, 2, n)?;
+    let p = floats(&w, 2 +% n, n *% classes)?;
+    let made = from_vec(p, n, classes);
+    match made {
+        Ok(m) => {
+            put_result(&mut out, log_loss_classes(&truth, &m))?;
+            put_result(&mut out, brier_classes(&truth, &m))?;
+            put_labels(&m, &mut out)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+fn put_labels(m: &Matrix, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let made = most_likely(&m);
+    match made {
+        Ok(v) => {
+            push(&mut out, 0)?;
+            put_sizes(&mut out, &v)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+fn put_sizes(out: &mut Vec<u64>, x: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as u64)?;
+    }
+    Ok(())
+}
+
+/// Words: n, truth, predicted.
+fn of_numbers(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let n = at(&w, 0) as usize;
+    let truth = floats(&w, 1, n)?;
+    let predicted = floats(&w, 1 +% n, n)?;
+    put_result(&mut out, mean_absolute_error(&truth, &predicted))?;
+    put_result(&mut out, mean_squared_error(&truth, &predicted))?;
+    put_result(&mut out, root_mean_squared_error(&truth, &predicted))?;
+    put_result(&mut out, r_squared(&truth, &predicted))?;
+    put_result(&mut out, explained_variance(&truth, &predicted))
+}
+
+/// The scores in the order of `Measure`.
+fn kind_of(k: u64) -> Measure {
+    if k == 0 {
+        return Measure::Accuracy;
+    }
+    if k == 1 {
+        return Measure::BalancedAccuracy;
+    }
+    if k == 2 {
+        return Measure::F1;
+    }
+    if k == 3 {
+        return Measure::MacroF1;
+    }
+    if k == 4 {
+        return Measure::Matthews;
+    }
+    if k == 5 {
+        return Measure::Kappa;
+    }
+    if k == 6 {
+        return Measure::LogLoss;
+    }
+    if k == 7 {
+        return Measure::Brier;
+    }
+    if k == 8 {
+        return Measure::RocArea;
+    }
+    if k == 9 {
+        return Measure::AveragePrecision;
+    }
+    if k == 10 {
+        return Measure::AbsoluteError;
+    }
+    if k == 11 {
+        return Measure::SquaredError;
+    }
+    if k == 12 {
+        return Measure::RootSquaredError;
+    }
+    if k == 13 {
+        return Measure::RSquared;
+    }
+    Measure::ExplainedVariance
+}
+
+/// Words: the number of the score, n, truth, predicted.
+fn of_measure(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let n = at(&w, 1) as usize;
+    let truth = floats(&w, 2, n)?;
+    let predicted = floats(&w, 2 +% n, n)?;
+    put_result(&mut out, measure(kind_of(at(&w, 0)), &truth, &predicted))
+}
+
+/// Rows for timing: the truth is 1 with a probability that rises with the score.
+fn draw(r: &mut Rng, truth: &mut [bool], scores: &mut [f64])
+    ensures truth.len() == old(truth).len()
+    ensures scores.len() == old(scores).len()
+{
+    for i in 0..truth.len()
+        invariant truth.len() == old(truth).len()
+        invariant scores.len() == old(scores).len()
+    {
+        let first = next(&mut r);
+        let second = next(&mut r);
+        let a = first >> 11;
+        let b = second >> 11;
+        truth[i] = b < a;
+        if i < scores.len() {
+            scores[i] = a as% f64 / 9007199254740992.0;
+        }
+    }
+}
+
+/// Words: what to time, n. The answer is one number.
+fn timed(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let what = at(&w, 0);
+    let n = at(&w, 1) as usize;
+    let mut r = seeded(1);
+    let mut truth = filled(n, false)?;
+    let mut scores = filled(n, 0.0)?;
+    draw(&mut r, &mut truth, &mut scores);
+    if what == 1 {
+        return put_result(&mut out, roc_area(&truth, &scores));
+    }
+    if what == 2 {
+        return put_result(&mut out, average_precision(&truth, &scores));
+    }
+    if what == 3 {
+        let c = cutoffs(&truth, &scores)?;
+        return push(&mut out, c.at.len() as u64);
+    }
+    if what == 4 {
+        return put_result(&mut out, log_loss(&truth, &scores));
+    }
+    if what == 5 {
+        return put_result(&mut out, r_squared(&scores, &scores));
+    }
+    if what == 6 {
+        let c = calibration(&truth, &scores, Bins::Rows(20))?;
+        return put(&mut out, calibration_error(&c));
+    }
+    push(&mut out, scores.len() as u64)
+}
+
+fn near(r: &mut Report, what: &[u8], x: Result<f64, Error>, y: f64)
+    uses io
+{
+    match x {
+        Ok(v) => r.expect(&what, v == y || (v != v && y != y)),
+        Err(_) => r.expect(&what, false),
+    }
+}
+
+/// Cases small enough to work out by hand.
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let truth: [usize; 6] = [0, 0, 1, 1, 2, 2];
+    let predicted: [usize; 6] = [0, 1, 1, 1, 2, 0];
+    let c = confusion(&truth, &predicted, 3)?;
+    r.expect("accuracy 4/6", accuracy(&c) == 4.0 / 6.0);
+    r.expect("precision of class 1 is 2/3", precision(&c, Average::Class(1)) == 2.0 / 3.0);
+    r.expect("recall of class 1 is 1", recall(&c, Average::Class(1)) == 1.0);
+    r.expect("no class 9", precision(&c, Average::Class(9)) != precision(&c, Average::Class(9)));
+    let scores: [f64; 4] = [0.1, 0.4, 0.4, 0.8];
+    let classes: [usize; 4] = [0, 0, 1, 1];
+    let member = is_class(&classes, 1)?;
+    // Of the four pairs three are won and one is tied.
+    near(&mut r, "ROC area 7/8", roc_area(&member, &scores), 0.875);
+    // Recall 1/2 at the precision 1, then the rest at 2/3.
+    near(&mut r, "average precision 5/6", average_precision(&member, &scores), 5.0 / 6.0);
+    let guessed = at_least(&scores, 0.4)?;
+    let back = as_classes(&member)?;
+    let d = confusion(&back, &guessed, 2)?;
+    r.expect("three of four at 0.4", accuracy(&d) == 0.75);
+    let y: [f64; 3] = [1.0, 2.0, 3.0];
+    let f: [f64; 3] = [1.0, 2.0, 5.0];
+    near(&mut r, "mean absolute error 2/3", mean_absolute_error(&y, &f), 2.0 / 3.0);
+    near(&mut r, "R squared -1", r_squared(&y, &f), -1.0);
+    Ok(())
+}

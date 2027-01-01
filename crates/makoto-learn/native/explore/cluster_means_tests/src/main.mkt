@@ -1,0 +1,568 @@
+// Checks of `ml_cluster_means`: the seeding, both kinds of steps and the choice between runs.
+//
+// The program records small data sets with the draws, the labels and the centres of every step in
+// `cases.txt`, which `verify.py` works out again. It compares the accelerated step with the plain
+// one after every step for 2,500 data sets itself, to the bit, and prints how many distances
+// each of them computed. Without a directory it prints a few cases for the interpreter.
+
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_buffer;
+mod ml_check;
+mod ml_cluster;
+mod ml_cluster_bounds;
+mod ml_cluster_centres;
+mod ml_cluster_frame;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_lanes;
+mod ml_cluster_lloyd;
+mod ml_cluster_means;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_seeds;
+mod ml_cluster_silhouette;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_text;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster_lloyd::{Walk, begin, step};
+use ml_cluster_means::{Means, Plan, fit, fit_from, fit_usual, predict};
+use ml_cluster_samples::{clumps, grid, pick, scattered};
+use ml_cluster_seeds::seeds;
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_matrix_parts::take_rows;
+use ml_random::{Rng, next, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled, push};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            cases(&mut b, 1200, 40)?;
+            twins(&mut r, 2500)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            symmetries(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            cases(&mut b, 12, 10)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+/// Fill `out` with random numbers below `n`.
+fn draw(out: &mut [usize], n: usize, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let x = pick(&mut g, n);
+        out[t] = x;
+    }
+}
+
+/// Rows of five kinds: whole numbers on a small grid, uniform numbers, clumps, clumps far from
+/// the origin, and a few rows many times over.
+fn data_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut owner = filled(rows, 0usize)?;
+    if i % 5 == 0 {
+        return grid(rows, cols, 4, &mut g);
+    }
+    if i % 5 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    if i % 5 == 4 {
+        let few = scattered(6, cols, &mut g)?;
+        let mut chosen = filled(rows, 0usize)?;
+        draw(&mut chosen, 6, &mut g);
+        return take_rows(&few, &chosen);
+    }
+    let mut m = clumps(rows, cols, 5, 1.0, &mut owner, &mut g)?;
+    if i % 5 == 3 {
+        let far = filled(cols, -1000000.0)?;
+        ml_matrix_columns::centre(&mut m, &far)?;
+    }
+    Ok(m)
+}
+
+fn cases(b: &mut Buffer, sets: usize, most: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(20261226);
+    for i in 0..sets {
+        case_of(&mut b, i, most, &mut g)?;
+    }
+    Ok(())
+}
+
+/// One data set. Three of four start from drawn rows, and the others from places that have
+/// nothing to do with the data, which leaves many clusters empty.
+fn case_of(b: &mut Buffer, i: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let extra = pick(&mut g, most);
+    let rows = extra +% 1;
+    let c = pick(&mut g, 3);
+    let cols = c +% 1;
+    let m = data_rows(i, rows, cols, &mut g)?;
+    let k = pick(&mut g, if rows < 7 { rows } else { 7 });
+    let groups = k +% 1;
+    let t = pick(&mut g, 4);
+    let trials = t +% 1;
+    b.text("case means\n");
+    count(&mut b, "cols", cols);
+    floats(&mut b, "rows", &m.data);
+    count(&mut b, "count", groups);
+    let mut start = scattered(groups, cols, &mut g)?;
+    if (i / 5) % 4 != 3 {
+        let mut again = g;
+        let chosen = seeds(&m, groups, trials, &mut g)?;
+        counts(&mut b, "seeds", &chosen);
+        count(&mut b, "trials", trials);
+        let first = pick(&mut again, rows);
+        count(&mut b, "first", first);
+        let mut u: Vec<f64> = vec_new();
+        for _s in 0..k *% trials {
+            let x = ml_draw::uniform(&mut again);
+            push(&mut u, x)?;
+        }
+        floats(&mut b, "draws", &u);
+        let one = next(&mut again);
+        let other = next(&mut g);
+        count(&mut b, "drawn_alike", if one == other { 1 } else { 0 });
+        start = take_rows(&m, &chosen)?;
+    }
+    floats(&mut b, "start", &start.data);
+    let mut w = begin(rows, &start, false)?;
+    let mut labels: Vec<usize> = vec_new();
+    let mut centres: Vec<f64> = vec_new();
+    let mut changes: Vec<usize> = vec_new();
+    for _s in 0..50usize {
+        let changed = step(&m.data, &mut w)?;
+        push(&mut changes, changed)?;
+        extend(&mut labels, &w.labels)?;
+        extend(&mut centres, &w.centres)?;
+        if changed == 0 {
+            break;
+        }
+    }
+    counts(&mut b, "changes", &changes);
+    counts(&mut b, "labels", &labels);
+    floats(&mut b, "centres", &centres);
+    let f = fit_from(&m, &start, 50, true)?;
+    counts(&mut b, "final", &f.clusters.labels);
+    counts(&mut b, "sizes", &f.sizes);
+    floats(&mut b, "final_centres", &f.centres.data);
+    let one = [f.inertia];
+    floats(&mut b, "inertia", &one);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+    Ok(())
+}
+
+// The accelerated step against the plain one
+
+/// What the comparison adds up.
+#[derive(Copy)]
+struct Tally {
+    steps: u64,
+    plain: u64,
+    bounded: u64,
+    equal: bool,
+}
+
+fn same_walks(a: &Walk, b: &Walk) -> bool {
+    same_counts(&a.labels, &b.labels)
+        && same_floats(&a.centres, &b.centres)
+        && same_counts(&a.sizes, &b.sizes)
+}
+
+fn compare(m: &Matrix, start: &Matrix, t: Tally) -> Result<Tally, Error>
+    uses alloc
+{
+    let mut a = begin(m.rows, &start, false)?;
+    let mut b = begin(m.rows, &start, true)?;
+    let mut steps: u64 = 0;
+    let mut equal: bool = t.equal;
+    for _s in 0..300usize {
+        let x = step(&m.data, &mut a)?;
+        let y = step(&m.data, &mut b)?;
+        steps = steps +% 1;
+        equal = equal && x == y && same_walks(&a, &b);
+        if x == 0 || !equal {
+            break;
+        }
+    }
+    Ok(
+        Tally {
+            steps: t.steps +% steps,
+            plain: t.plain +% a.evaluations,
+            bounded: t.bounded +% b.evaluations,
+            equal: equal,
+        },
+    )
+}
+
+fn say(name: &[u8], n: u64)
+    uses io
+{
+    print_bytes(&name);
+    print_str(": ");
+    print_uint(n);
+    println();
+}
+
+fn twins(r: &mut Report, sets: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(4242);
+    let mut t = Tally { steps: 0, plain: 0, bounded: 0, equal: true };
+    for i in 0..sets {
+        let extra = pick(&mut g, 300);
+        let rows = extra +% 1;
+        let c = pick(&mut g, 12);
+        let cols = c +% 1;
+        let mut m = data_rows(i, rows, cols, &mut g)?;
+        if i % 7 == 6 {
+            // Units in which the squares come near the ends of the range.
+            let large = ml_real::ldexp(1.0, if i % 2 == 0 { 440 } else { -460 });
+            let units = filled(cols, large)?;
+            ml_matrix_columns::scale_columns(&mut m, &units)?;
+        }
+        let k = pick(&mut g, if rows < 20 { rows } else { 20 });
+        let groups = k +% 1;
+        let mut start = scattered(groups, cols, &mut g)?;
+        if i % 11 != 3 {
+            let chosen = seeds(&m, groups, 1, &mut g)?;
+            start = take_rows(&m, &chosen)?;
+        }
+        t = compare(&m, &start, t)?;
+        if !t.equal {
+            say("the steps differ for data set", i as u64);
+            break;
+        }
+    }
+    r.expect("both kinds of steps give the same labels and centres", t.equal);
+    say("data sets", sets as u64);
+    say("steps", t.steps);
+    say("distances of the plain steps", t.plain);
+    say("distances of the steps with bounds", t.bounded);
+    Ok(())
+}
+
+// Refusals and special cases
+
+fn is_domain(x: Result<Means, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+fn plan(k: usize, runs: usize, steps: usize, trials: usize) -> Plan {
+    Plan { count: k, runs: runs, steps: steps, trials: trials, accelerated: true }
+}
+
+fn refused(r: &mut Report, name: &[u8], m: &Matrix, p: Plan)
+    uses io, alloc
+{
+    let mut g = seeded(1);
+    let found = fit(&m, p, &mut g);
+    r.expect(&name, is_domain(found));
+}
+
+fn column(xs: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    from_vec(copied(&xs)?, xs.len(), 1)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(3);
+    let m = scattered(4, 2, &mut g)?;
+    refused(&mut r, "k-means refuses no clusters", &m, plan(0, 1, 9, 1));
+    refused(&mut r, "k-means refuses more clusters than rows", &m, plan(5, 1, 9, 1));
+    refused(&mut r, "k-means refuses no runs", &m, plan(2, 0, 9, 1));
+    refused(&mut r, "k-means refuses no steps", &m, plan(2, 1, 0, 1));
+    refused(&mut r, "k-means refuses no trials", &m, plan(2, 1, 9, 0));
+    let bad: [f64; 4] = [0.0, NAN, 5.0, 6.0];
+    let with_nan = column(&bad)?;
+    refused(&mut r, "k-means refuses a NaN", &with_nan, plan(2, 1, 9, 1));
+    let endless: [f64; 4] = [0.0, INFINITY, 5.0, 6.0];
+    let with_infinity = column(&endless)?;
+    refused(&mut r, "k-means refuses infinity", &with_infinity, plan(2, 1, 9, 1));
+    let huge: [f64; 4] = [0.0, 1e151, 5.0, 6.0];
+    let with_huge = column(&huge)?;
+    refused(&mut r, "k-means refuses huge numbers", &with_huge, plan(2, 1, 9, 1));
+    let none = zeros(0, 2)?;
+    refused(&mut r, "k-means refuses no rows", &none, plan(1, 1, 9, 1));
+    let narrow = zeros(2, 1)?;
+    match fit_from(&m, &narrow, 9, true) {
+        Ok(_) => r.expect("k-means refuses centres of another width", false),
+        Err(e) => {
+            r.expect("k-means refuses centres of another width", status(e) == status(Error::Shape))
+        }
+    }
+    Ok(())
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(8);
+    // As many clusters as different rows.
+    let m = scattered(9, 3, &mut g)?;
+    let each = fit(&m, plan(9, 1, 300, 1), &mut g)?;
+    r.expect("a cluster for each row has the inertia 0", each.inertia == 0.0 && each.converged);
+    let ones = filled(9, 1usize)?;
+    r.expect("a cluster for each row has one row in each", same_counts(&each.sizes, &ones));
+    // One cluster.
+    let one = fit(&m, plan(1, 3, 300, 2), &mut g)?;
+    r.expect("one cluster ends after two steps", one.iterations == 2 && one.converged);
+    let mean = ml_matrix_columns::column_means(&m)?;
+    r.expect("one cluster has the mean", near(&one.centres.data, &mean, 1e-15));
+    r.expect("equal runs give the first one", one.run == 0 && one.inertias.len() == 3);
+    // One row.
+    let single = scattered(1, 2, &mut g)?;
+    let alone = fit_usual(&single, 1, &mut g)?;
+    r.expect("one row is its own centre", same_floats(&alone.centres.data, &single.data));
+    // Equal rows.
+    let flat = zeros(7, 2)?;
+    let same = fit(&flat, plan(3, 2, 300, 2), &mut g)?;
+    let sizes: [usize; 3] = [7, 0, 0];
+    r.expect("equal rows stay in the first cluster", same_counts(&same.sizes, &sizes));
+    r.expect("equal rows have the inertia 0", same.inertia == 0.0 && same.converged);
+    // No columns.
+    let empty = zeros(4, 0)?;
+    let nothing = fit(&empty, plan(2, 1, 300, 1), &mut g)?;
+    r.expect("rows without columns are equal", nothing.inertia == 0.0 && nothing.converged);
+    // Steps that run out.
+    let large = scattered(300, 2, &mut g)?;
+    let cut = fit(&large, plan(8, 1, 2, 1), &mut g)?;
+    r.expect("two steps are not enough", cut.iterations == 2 && !cut.converged);
+    // The runs of one call are the calls of one run each.
+    let mut whole = seeded(11);
+    let mut parts = seeded(11);
+    let all_runs = fit(&large, plan(8, 6, 300, 3), &mut whole)?;
+    let mut best: f64 = INFINITY;
+    let mut at: usize = 0;
+    let mut alike: bool = true;
+    for i in 0..6usize {
+        let part = fit(&large, plan(8, 1, 300, 3), &mut parts)?;
+        alike = alike && i < all_runs.inertias.len() && all_runs.inertias[i] == part.inertia;
+        if part.inertia < best {
+            best = part.inertia;
+            at = i;
+        }
+    }
+    r.expect("the runs draw in turn", alike);
+    r.expect("the best run is kept", all_runs.inertia == best && all_runs.run == at);
+    let again = predict(&all_runs.centres, &large)?;
+    r.expect(
+        "the labels of the rows are found again",
+        same_counts(&again, &all_runs.clusters.labels),
+    );
+    Ok(())
+}
+
+fn near(a: &[f64], b: &[f64], slack: f64) -> bool {
+    for i in 0..a.len() {
+        if i < b.len() && !(f64_abs(a[i] - b[i]) <= slack) {
+            return false;
+        }
+    }
+    a.len() == b.len()
+}
+
+/// The labels `x` for the rows in another order.
+fn picked(x: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// From given centres the order of the rows does not matter. Clusters that are well apart do not
+/// depend on the unit or the origin either.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(12);
+    let mut order_kept: bool = true;
+    let mut unit_kept: bool = true;
+    let mut origin_kept: bool = true;
+    for _i in 0..200u32 {
+        // Whole numbers have exact sums, so the means are the same bits in every order.
+        let m = grid(60, 2, 9, &mut g)?;
+        let start = scattered(5, 2, &mut g)?;
+        let f = fit_from(&m, &start, 300, true)?;
+        let order = ml_random::permutation(60, &mut g)?;
+        let m2 = take_rows(&m, &order)?;
+        let f2 = fit_from(&m2, &start, 300, true)?;
+        let mut x2 = filled(60, 0usize)?;
+        picked(&f.clusters.labels, &order, &mut x2);
+        order_kept = order_kept && same_counts(&x2, &f2.clusters.labels);
+        order_kept = order_kept && same_floats(&f.centres.data, &f2.centres.data);
+        let mut owner = filled(80, 0usize)?;
+        let c = clumps(80, 3, 4, 0.01, &mut owner, &mut g)?;
+        let chosen = seeds(&c, 4, 3, &mut g)?;
+        let from = take_rows(&c, &chosen)?;
+        let f3 = fit_from(&c, &from, 300, true)?;
+        let mut larger = ml_matrix::copied(&c)?;
+        let eight = filled(3, 8.0)?;
+        ml_matrix_columns::scale_columns(&mut larger, &eight)?;
+        let from4 = take_rows(&larger, &chosen)?;
+        let f4 = fit_from(&larger, &from4, 300, true)?;
+        unit_kept = unit_kept && same_counts(&f3.clusters.labels, &f4.clusters.labels);
+        unit_kept = unit_kept && f4.inertia == 64.0 * f3.inertia;
+        let mut far = ml_matrix::copied(&c)?;
+        let away = filled(3, 1000.0)?;
+        ml_matrix_columns::centre(&mut far, &away)?;
+        let from5 = take_rows(&far, &chosen)?;
+        let f5 = fit_from(&far, &from5, 300, true)?;
+        origin_kept = origin_kept && same_counts(&f3.clusters.labels, &f5.clusters.labels);
+        origin_kept = origin_kept && f64_abs(f5.inertia - f3.inertia) <= 1e-9 * f3.inertia;
+    }
+    r.expect("the clusters do not depend on the order of the rows", order_kept);
+    r.expect("the clusters do not depend on the unit", unit_kept);
+    r.expect("the clusters do not depend on the origin", origin_kept);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task, and the
+/// numbers of rows, columns and clusters.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let k = number(5)?;
+    let shape = number(6)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let mut m = zeros(0, 0)?;
+    if shape == 0 {
+        m = scattered(rows, cols, &mut g)?;
+    } else {
+        m = clumps(rows, cols, k, 4.0, &mut owner, &mut g)?;
+    }
+    if task == 0 {
+        println();
+        return Ok(());
+    }
+    let chosen = seeds(&m, k, 1, &mut g)?;
+    if task == 1 {
+        println();
+        return Ok(());
+    }
+    let start = take_rows(&m, &chosen)?;
+    let f = fit_from(&m, &start, 300, task == 3)?;
+    let mut b = Buffer::new();
+    let one = [f.inertia];
+    floats(&mut b, "inertia", &one);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "evaluations", f.evaluations as% usize);
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

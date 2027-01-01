@@ -1,0 +1,511 @@
+// Derive both the saved parameter types and the solver's scalar columns
+// from the same declarations. Emit the actual call in Makoto, so the
+// compiler checks the constructed values against the linked objective.
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::ident;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+#[derive(Copy)]
+pub struct Objective {
+    pub module_name: usize,
+    pub name: usize,
+    pub output: usize,
+    pub encoding: usize,
+}
+
+pub const NUMERIC: usize = 0;
+pub const SEQUENCE: usize = 1;
+pub const GRAPH: usize = 2;
+pub const SIGNED: usize = 3;
+pub const RECURSIVE: usize = 4;
+
+// Declaration positions distinguish a borrowed parameter from a local
+// binding of the same name when checking calls to len().
+#[derive(Copy)]
+struct Inputs {
+    encoding: usize,
+    bytes: usize,
+    src: usize,
+    dst: usize,
+}
+
+fn after_slice(s: &[u8], name: usize, i: usize, arg: usize, item: &[u8]) -> usize {
+    if !ident(&s,arg) || !at(&s,next(&s,arg),b":") { return s.len(); }
+    let ty = symbols::param_annotation(&s,arg);
+    let open = next(&s,ty);
+    let elem = next(&s,open);
+    let close = next(&s,elem);
+    if !at(&s,ty,b"&") || !at(&s,open,b"[") || !at(&s,elem,&item)
+        || !at(&s,close,b"]") || symbols::param_type(&s,name,i) == 0 { return s.len(); }
+    next(&s,close)
+}
+
+fn last(s: &[u8], stop: usize) -> bool {
+    at(&s,stop,b")") || (at(&s,stop,b",") && at(&s,next(&s,stop),b")"))
+}
+
+// Require the complete borrowed signature, including its closing delimiter.
+// Other declarations must pass the ordinary fixed-layout adapter.
+fn inputs(s: &[u8], name: usize) -> Inputs {
+    let fixed = Inputs { encoding: NUMERIC, bytes: s.len(), src: s.len(), dst: s.len() };
+    let bytes = next(&s,next(&s,name));
+    if ident(&s,bytes) && at(&s,next(&s,bytes),b":") {
+        let ty = symbols::param_annotation(&s,bytes);
+        if at(&s,ty,b"&") && at(&s,next(&s,ty),b"Node")
+            && last(&s,symbols::after_type(&s,ty)) && links::parameter(&s,name,symbols::param_type(&s,name,0)) {
+            return Inputs { encoding: RECURSIVE, bytes: bytes, src: s.len(), dst: s.len() };
+        }
+        let vector = symbols::type_code(b"&Vec<i8>",0);
+        if vector != 0 && symbols::param_type(&s,name,0) == vector
+            && last(&s,symbols::after_type(&s,ty)) {
+            return Inputs { encoding: SIGNED, bytes: bytes, src: s.len(), dst: s.len() };
+        }
+    }
+    let a = after_slice(&s,name,0,bytes,b"u8");
+    if last(&s,a) {
+        return Inputs { encoding: SEQUENCE, bytes: bytes, src: s.len(), dst: s.len() };
+    }
+    if !at(&s,a,b",") { return fixed; }
+    let src = next(&s,a);
+    let b = after_slice(&s,name,1,src,b"u32");
+    if !at(&s,b,b",") { return fixed; }
+    let dst = next(&s,b);
+    let c = after_slice(&s,name,2,dst,b"u32");
+    if !at(&s,c,b",") { return fixed; }
+    let root = next(&s,c);
+    let ty = symbols::param_annotation(&s,root);
+    if !ident(&s,root) || !at(&s,next(&s,root),b":") || !at(&s,ty,b"u32")
+        || !last(&s,next(&s,ty)) || symbols::param_type(&s,name,3) == 0 { return fixed; }
+    Inputs { encoding: GRAPH, bytes: bytes, src: src, dst: dst }
+}
+
+fn borrowed(s: &[u8], name: usize, args: &Inputs, receiver: usize) -> bool {
+    if !ident(&s,receiver) { return false; }
+    let arg = symbols::lookup(&s,name,receiver,receiver);
+    arg < s.len() && (arg == args.bytes || arg == args.src || arg == args.dst)
+}
+
+pub fn ordinary(s: &[u8], owner: usize, name: usize) -> bool {
+    let mut p = next(&s,owner);
+    let mut banned = false;
+    while p < name {
+        let step = next(&s,p);
+        if at(&s,p,b"partial") { banned = true; }
+        if at(&s,p,b"#") && at(&s,step,b"[") && at(&s,next(&s,step),b"test") { banned = true; }
+        if at(&s,p,b"fn") {
+            if step == name { return !banned; }
+            banned = false;
+        }
+        if tokens::opener(&s,p) { p = next(&s,tokens::closing(&s,p)); }
+        else { p = step; }
+    }
+    false
+}
+
+// Walk every branch of the local call graph. Permit only the zero-argument
+// length operation on a declared borrowed input, including in a loop invariant.
+fn local_calls(s: &[u8], owner: usize, root: usize) -> Option<Vec<usize>> uses alloc {
+    let empty = [0u64;1];
+    let mut queue: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut queue,1) { return None; }
+    vec_push(&mut queue,root);
+    let mut i = 0usize;
+    while i < queue.len() {
+        let name = queue[i];
+        if !ordinary(&s,owner,name) || symbols::function_effects(&empty[0..0],&s,name) != 0 {
+            return None;
+        }
+        let start = symbols::body_start(&s,name);
+        let close = tokens::body_close(&s,start);
+        if close == s.len() { return None; }
+        let args = inputs(&s,name);
+        let mut before = start;
+        let mut receiver = start;
+        let mut previous = start;
+        let mut p = next(&s,start);
+        while p < close {
+            let step = next(&s,p);
+            let length = args.encoding != NUMERIC && at(&s,previous,b".") && at(&s,p,b"len")
+                && at(&s,step,b"(") && at(&s,next(&s,step),b")")
+                && !at(&s,before,b".") && !at(&s,before,b"::") && borrowed(&s,name,&args,receiver);
+            if !length && at(&s,step,b"(") && ident(&s,p) {
+                if at(&s,previous,b".") || at(&s,previous,b"::") { return None; }
+                let called = symbols::find_fn(&empty[0..0],&s,p);
+                if called >= s.len() || !symbols::same_module(&empty[0..0],&s,root,called) { return None; }
+                let mut seen = false;
+                for j in 0usize..queue.len() {
+                    if queue[j] == called { seen = true; break; }
+                }
+                if !seen {
+                    if !vec_try_reserve(&mut queue,1) { return None; }
+                    vec_push(&mut queue,called);
+                }
+            }
+            before = receiver;
+            receiver = previous;
+            previous = p;
+            p = step;
+        }
+        i += 1;
+    }
+    Some(queue)
+}
+
+// Look up a public, sealed declaration in the validated companion stream.
+// Skip nested blocks and attributes, including any text in examples.
+pub fn resolve(s: &[u8], first: usize, path: &[u8]) -> Option<Objective> uses alloc {
+    let sep = end(&path,0);
+    let item = end(&path,sep);
+    if !ident(&path,0) || !at(&path,sep,b"::") || !ident(&path,item)
+        || end(&path,item) != path.len() { return None; }
+    let mut module_name = s.len();
+    let mut declaration = s.len();
+    let mut p = first;
+    while p < s.len() {
+        let step = next(&s,p);
+        if at(&s,p,b"#") && (at(&s,step,b"spec") || at(&s,step,b"proof")) {
+            let owner = next(&s,step);
+            module_name = s.len();
+            if at(&s,step,b"spec") && at(&s,owner,&path[0..sep]) { module_name = owner; }
+        }
+        if module_name < s.len() && at(&s,p,b"pub") && at(&s,step,b"fn") {
+            let name = next(&s,step);
+            if at(&s,name,&path[item..path.len()]) {
+                if declaration < s.len() { return None; }
+                declaration = name;
+            }
+        }
+        if tokens::opener(&s,p) { p = next(&s,tokens::closing(&s,p)); }
+        else { p = step; }
+    }
+    if declaration == s.len() { return None; }
+    let empty = [0u64;1];
+    let name = symbols::find_fn(&empty[0..0],&s,declaration);
+    if name >= first || !lex::same_token(&s,name,declaration) { return None; }
+    let owner = modules::declaration_module(&empty[0..0],&s,name);
+    if owner >= s.len() || !at(&s,owner,&path[0..sep]) { return None; }
+    let arrow = next(&s,tokens::closing(&s,next(&s,name)));
+    if !at(&s,arrow,b"->") { return None; }
+    let output = next(&s,arrow);
+    if !integer(&s,output) || !at(&s,next(&s,output),b"{") { return None; }
+    // No preconditions, effects or partial declarations in the companion.
+    let mut clause = symbols::clauses_start(&s,declaration);
+    if !at(&s,clause,b"ensures") { return None; }
+    while clause < s.len() && !at(&s,clause,b";") {
+        if at(&s,clause,b"requires") { return None; }
+        if tokens::opener(&s,clause) { clause = tokens::closing(&s,clause); }
+        clause = next(&s,clause);
+    }
+    if clause == s.len() { return None; }
+    let args = inputs(&s,name);
+    Some(Objective { module_name: owner, name: name, output: output, encoding: args.encoding })
+}
+
+pub fn integer(s: &[u8], p: usize) -> bool {
+    return (symbols::scalar_word(&s,p) != 0 && !at(&s,p,b"bool"))
+        || at(&s,p,b"i8") || at(&s,p,b"i16") || at(&s,p,b"BigInt") || at(&s,p,b"BigUint");
+}
+
+fn token(out: &mut Writer, s: &[u8], pos: usize) uses alloc {
+    put(&mut out,&s[pos..end(&s,pos)]);
+}
+
+pub fn path(out: &mut Writer, s: &[u8], f: &Objective) uses alloc {
+    token(&mut out,&s,f.module_name);
+    put(&mut out,b"::");
+    token(&mut out,&s,f.name);
+}
+
+// A shared borrow changes call syntax only. The observation format
+// records the underlying parameter type, including array length.
+fn display(out: &mut Writer, s: &[u8], ann: usize) -> Option<()> uses alloc {
+    if !at(&s,ann,b"[") {
+        token(&mut out,&s,ann);
+        return Some(());
+    }
+    let elem = next(&s,ann);
+    let width = symbols::array_len(&s,ann);
+    if width == 0 || width > 256 || !at(&s,next(&s,elem),b";") { return None; }
+    put(&mut out,b"[");
+    token(&mut out,&s,elem);
+    put(&mut out,b"; ");
+    number(&mut out,width);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Resolve Copy structs with the compiler's record identity and attribute
+// reader. Only a call inside the original module may use private fields.
+pub fn record(s: &[u8], ann: usize, inside: bool) -> Option<usize> {
+    let code = symbols::type_code(&s,ann);
+    if code < 100 || code-100 >= s.len() { return None; }
+    let name = code-100;
+    if !ident(&s,name) || !lex::same_token(&s,name,ann) { return None; }
+    let mut p = lex::skip(&s,0);
+    while p < name {
+        if at(&s,p,b"#") && symbols::record_name(&s,p) == name {
+            let tag = next(&s,p);
+            let public = next(&s,tokens::closing(&s,tag));
+            if !at(&s,next(&s,tag),b"derive") { return None; }
+            if inside && at(&s,public,b"struct") { return Some(name); }
+            if at(&s,public,b"pub") && at(&s,next(&s,public),b"struct") { return Some(name); }
+            return None;
+        }
+        p = next(&s,p);
+    }
+    None
+}
+
+pub fn field_name(s: &[u8], p: usize, inside: bool) -> Option<usize> {
+    if !inside && !at(&s,p,b"pub") { return None; }
+    let field = if at(&s,p,b"pub") { next(&s,p) } else { p };
+    if !ident(&s,field) || !at(&s,next(&s,field),b":") { return None; }
+    Some(field)
+}
+
+#[derive(Copy)]
+struct Cursor {
+    column: usize,
+    local: usize,
+    inside: bool,
+}
+
+fn local(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out,b"v");
+    number(&mut out,n as u64);
+}
+
+fn lower(s: &[u8], owner: usize, ann: usize, depth: usize, cursor: &mut Cursor,
+         columns: &mut Writer, code: &mut Writer) -> Option<usize> uses alloc {
+    if depth > 32 || cursor.column >= 256 || ann >= s.len() { return None; }
+    let id = cursor.local;
+    cursor.local += 1;
+    let mut value = writer();
+    let array = at(&s,ann,b"[");
+    if integer(&s,ann) || at(&s,ann,b"bool") {
+        if cursor.inside {
+            if cursor.column != 0 { put(&mut columns,b" "); }
+            token(&mut columns,&s,ann);
+        } else {
+            if cursor.column != 0 { put(&mut columns,b","); }
+            put(&mut columns,b"\\\"");
+            token(&mut columns,&s,ann);
+            put(&mut columns,b"\\\"");
+        }
+        put(&mut value,b"x[");
+        number(&mut value,cursor.column as u64);
+        put(&mut value,b"]");
+        if at(&s,ann,b"bool") { put(&mut value,b" != 0"); }
+        else if !at(&s,ann,b"BigInt") {
+            put(&mut value,b" as ");
+            token(&mut value,&s,ann);
+        }
+        cursor.column += 1;
+    } else if array {
+        let width = symbols::array_len(&s,ann);
+        if width == 0 || width > ((256usize-cursor.column) as u64) { return None; }
+        let elem = next(&s,ann);
+        put(&mut value,b"[");
+        for i in 0usize..(width as usize) {
+            let child = lower(&s,owner,elem,depth+1,&mut cursor,&mut columns,&mut code)?;
+            if i != 0 { put(&mut value,b","); }
+            local(&mut value,child);
+        }
+        put(&mut value,b"]");
+    } else {
+        let decl = record(&s,ann,cursor.inside)?;
+        if !cursor.inside {
+            token(&mut value,&s,owner);
+            put(&mut value,b"::");
+        }
+        token(&mut value,&s,decl);
+        put(&mut value,b" { ");
+        let mut p = next(&s,next(&s,decl));
+        let mut fields = 0usize;
+        while p < s.len() && !at(&s,p,b"}") {
+            let field = field_name(&s,p,cursor.inside)?;
+            let ty = symbols::param_annotation(&s,field);
+            let child = lower(&s,owner,ty,depth+1,&mut cursor,&mut columns,&mut code)?;
+            if fields > 0 { put(&mut value,b", "); }
+            token(&mut value,&s,field);
+            put(&mut value,b": ");
+            local(&mut value,child);
+            fields += 1;
+            p = symbols::after_type(&s,ty);
+            if at(&s,p,b",") { p = next(&s,p); }
+            else if !at(&s,p,b"}") { return None; }
+        }
+        if fields == 0 || p == s.len() { return None; }
+        put(&mut value,b" }");
+    }
+    let expr = finish(value)?;
+    put(&mut code,b"    let ");
+    local(&mut code,id);
+    if array {
+        put(&mut code,b": ");
+        display(&mut code,&s,ann)?;
+    }
+    put(&mut code,b" = ");
+    put(&mut code,&expr);
+    put(&mut code,b";\n");
+    Some(id)
+}
+
+// Keep compiler type identities, including the declaration position of
+// nominal records. A flattened list of scalar columns loses the borrow
+// mode, and the saved type spelling alone cannot distinguish modules.
+#[derive(Copy)]
+pub struct Parameter {
+    kind: usize,
+    shared: bool,
+    width: u64,
+}
+
+fn same_parameters(a: &[Parameter], b: &[Parameter]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i].kind != b[i].kind || a[i].shared != b[i].shared || a[i].width != b[i].width {
+            return false;
+        }
+    }
+    true
+}
+
+// Validate each local closure once, including guide-only entries. Emit
+// only pairs whose predictor cannot reach the objective, even indirectly.
+pub fn guides(s: &[u8], items: &[Objective], count: usize, params: &[Parameter],
+              starts: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"\npub fn attach(s: &mut Source, name: &[u8]) -> bool {\n");
+    for j in 0usize..items.len() {
+        let f = items[j];
+        let calls = local_calls(&s,f.module_name,f.name)?;
+        let mut opened = false;
+        for i in 0usize..count {
+            if f.encoding != items[i].encoding
+                || !same_parameters(&params[starts[i]..starts[i+1]],&params[starts[j]..starts[j+1]]) {
+                continue;
+            }
+            let mut reaches = false;
+            for k in 0usize..calls.len() {
+                if calls[k] == items[i].name { reaches = true; break; }
+            }
+            if reaches { continue; }
+            if !opened {
+                put(&mut out,b"    if equal(&name,b\"");
+                path(&mut out,&s,&f);
+                put(&mut out,b"\") {\n");
+                opened = true;
+            }
+            put(&mut out,b"        if s.item == ");
+            number(&mut out,i as u64);
+            put(&mut out,b" { s.guide = ");
+            number(&mut out,j as u64);
+            put(&mut out,b"; return true; }\n");
+        }
+        if opened { put(&mut out,b"        return false;\n    }\n"); }
+    }
+    put(&mut out,b"    false\n}\n");
+    Some(())
+}
+
+// Search emits the call from another module and saves its interface.
+// Evaluation inserts a bridge beside the selected definition, including
+// a private one. Both use the same order and conversion for every leaf.
+pub struct Arguments {
+    pub width: usize,
+    pub names: Vec<u8>,
+    pub columns: Vec<u8>,
+    pub bindings: Vec<u8>,
+    pub values: Vec<u8>,
+}
+
+pub fn arguments(s: &[u8], f: &Objective, inside: bool, params: &mut Vec<Parameter>) -> Option<Arguments> uses alloc {
+    let mut cursor = Cursor { column: 0, local: 0, inside: inside };
+    let mut inputs = writer();
+    let mut columns = writer();
+    let mut code = writer();
+    let mut args = writer();
+    let mut p = next(&s,next(&s,f.name));
+    let mut count = 0usize;
+    while p < s.len() && !at(&s,p,b")") {
+        let kind = symbols::param_type(&s,f.name,count);
+        if !ident(&s,p) || !at(&s,next(&s,p),b":") || kind == 0 {
+            return None;
+        }
+        let ty = symbols::param_annotation(&s,p);
+        let shared = at(&s,ty,b"&");
+        let ann = if shared { next(&s,ty) } else { ty };
+        if shared && (at(&s,ann,b"mut") || integer(&s,ann) || at(&s,ann,b"bool")) { return None; }
+        let id = lower(&s,f.module_name,ann,0,&mut cursor,&mut columns,&mut code)?;
+        let width = if at(&s,ann,b"[") { symbols::array_len(&s,ann) } else { 0u64 };
+        if !vec_try_reserve(&mut params,1) { return None; }
+        vec_push(&mut params,Parameter { kind: kind, shared: shared, width: width });
+        if count > 0 { put(&mut inputs,b","); put(&mut args,b","); }
+        put(&mut inputs,b"\\\"");
+        display(&mut inputs,&s,ann)?;
+        put(&mut inputs,b"\\\"");
+        if shared { put(&mut args,b"&"); }
+        local(&mut args,id);
+        count += 1;
+        p = symbols::after_type(&s,ty);
+        if at(&s,p,b",") { p = next(&s,p); }
+        else if !at(&s,p,b")") { return None; }
+    }
+    if cursor.column == 0 || p == s.len() { return None; }
+    let names = finish(inputs)?;
+    let types = finish(columns)?;
+    let bindings = finish(code)?;
+    let values = finish(args)?;
+    Some(Arguments { width: cursor.column, names: names, columns: types, bindings: bindings, values: values })
+}
+
+pub fn adapter(s: &[u8], f: &Objective, slot: usize, local: bool, params: &mut Vec<Parameter>,
+               out: &mut Writer) -> Option<()> uses alloc {
+    // Each nonnumeric encoding already fixes the full parameter list
+    // and passing modes. Only numeric items need an additional type key.
+    if f.encoding != NUMERIC {
+        put(&mut out,b"\nfn signature_");
+        number(&mut out,slot as u64);
+        put(&mut out,b"(axes: &mut Vec<Axis>) -> Option<exact::Signature> uses alloc {\n    exact::");
+        if f.encoding == GRAPH { put(&mut out,b"graph(b\""); }
+        else if f.encoding == RECURSIVE { put(&mut out,b"recursive_record(b\""); }
+        else if f.encoding == SIGNED { put(&mut out,b"signed_sequence(b\""); }
+        else { put(&mut out,b"byte_sequence(b\""); }
+        token(&mut out,&s,f.output);
+        put(&mut out,b"\",&mut axes)\n}\n");
+        return Some(());
+    }
+    let call = arguments(&s,&f,false,&mut params)?;
+    put(&mut out,b"\nfn signature_");
+    number(&mut out,slot as u64);
+    put(&mut out,b"(axes: &mut Vec<Axis>) -> Option<exact::Signature> uses alloc {\n    exact::layout(b\"[");
+    put(&mut out,&call.names);
+    put(&mut out,b"]\",b\"[");
+    put(&mut out,&call.columns);
+    put(&mut out,b"]\",b\"");
+    token(&mut out,&s,f.output);
+    put(&mut out,b"\",&mut axes)\n}\n\nfn eval_");
+    number(&mut out,slot as u64);
+    put(&mut out,b"(x: &[BigInt]) -> Option<BigInt> uses alloc {\n    if x.len() != ");
+    number(&mut out,call.width as u64);
+    put(&mut out,b" { return None; }\n");
+    put(&mut out,&call.bindings);
+    put(&mut out,b"    Some(");
+    if local {
+        token(&mut out,&s,f.module_name);
+        put(&mut out,b"::learn_probe_");
+        number(&mut out,slot as u64);
+    } else { path(&mut out,&s,&f); }
+    put(&mut out,b"(");
+    put(&mut out,&call.values);
+    put(&mut out,b")");
+    if !at(&s,f.output,b"BigInt") { put(&mut out,b" as BigInt"); }
+    put(&mut out,b")\n}\n");
+    Some(())
+}

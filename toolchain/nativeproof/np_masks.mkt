@@ -1,0 +1,197 @@
+// Exact identities of low masks, and remainders of a value in the range of
+// its divisor. When the range does not follow from the bounds, the goal
+// splits: one case has the range as a premise, the other one its negation.
+use np_cases::is_closed;
+use np_cases::tidy;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_num::rem;
+use np_num::value;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use np_words::two_to;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::INT;
+use ob_term::MOD;
+use ob_term::NAT;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::not;
+use ob_term::push;
+
+const MAX_VISITS: usize = 60000;
+const MAX_REMAINDERS: usize = 10;
+
+struct Pass {
+    outer: Table,
+    // The remainders that were met, each once.
+    found: Vec<u64>,
+    seen: Table,
+    // The remainder to replace by its dividend, or 0 to collect them.
+    apply: u64,
+    left: usize,
+    changed: bool,
+}
+
+// The number of the low bits that a mask n = 2^k - 1 keeps is k.
+fn is_low_mask(n: i128) -> bool {
+    let mut m = n+1;
+    while m > 1 && m % 2 == 0 { m = m/2; }
+    m == 1
+}
+
+// A bit operation with a literal as a remainder, or 0.
+fn masked(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let f = applies(&t,a,4);
+    if f != F_BAND && f != F_BOR && f != F_BXOR { return 0; }
+    if kind(&t,arg(&t,a,1)) != NAT { return 0; }
+    let w = value(&t,arg(&t,a,1));
+    if !w.good || w.v < 1 || w.v > 64 { return 0; }
+    let sign = kind(&t,arg(&t,a,2));
+    if sign != BTRUE && sign != BFALSE { return 0; }
+    let modulus = two_to(w.v as u64);
+    let mut other = arg(&t,a,3);
+    let mut mask = arg(&t,a,4);
+    if kind(&t,mask) != INT || !int_value(&t,mask).good {
+        let first = other;
+        other = mask;
+        mask = first;
+    }
+    let v = int_value(&t,mask);
+    if kind(&t,mask) != INT || !v.good { return 0; }
+    let n = rem(v.v,modulus);
+    if f == F_BAND {
+        if !is_low_mask(n) || (sign == BTRUE && n >= modulus/2) { return 0; }
+        if n == 0 { return lit(0,&mut t); }
+        let m = lit(n+1,&mut t);
+        return infix(MOD,other,m,&mut t);
+    }
+    if n != 0 || sign == BTRUE { return 0; }
+    let m = lit(modulus,&mut t);
+    infix(MOD,other,m,&mut t)
+}
+
+fn walk(p: &mut Pass, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 128 || p.left == 0 { return 0; }
+    p.left -= 1;
+    if p.apply == a { p.changed = true; return left(&t,a); }
+    let k = kind(&t,a);
+    let mut x = a;
+    if np_cases::plain(k) {
+        let mut xs = operands(&t,a);
+        // The head of a call stays.
+        let mut i = if k == APP { 1usize } else { 0usize };
+        while slot(k,xs.len(),i) != NO_SLOT {
+            let at = slot(k,xs.len(),i);
+            let y = walk(&mut p,xs[at],depth+1,&mut t);
+            if y == 0 { return 0; }
+            xs[at] = y;
+            i += 1;
+        }
+        x = mk(k,&xs,&mut t);
+    }
+    if k == APP {
+        let y = masked(x,&mut t);
+        if y != 0 { x = y; p.changed = true; }
+    }
+    if p.apply != 0 || p.found.len() >= MAX_REMAINDERS || get(&p.seen,x) != 0 || !is_op(&t,x,MOD) { return x; }
+    let m = right(&t,x);
+    let v = int_value(&t,m);
+    if kind(&t,m) != INT || !v.good || v.v <= 1 || !is_closed(left(&t,x),&p.outer,48,&t) { return x; }
+    set(&mut p.seen,x,1);
+    push(&mut p.found,x);
+    x
+}
+
+fn whole(p: &mut Pass, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let claim = walk(&mut p,g.claim,0,&mut t);
+    if claim == 0 { return fail(&mut g,b"native proof limit: word identity cases",&mut t); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let h = walk(&mut p,g.hyps[i],0,&mut t);
+        if h == 0 { return fail(&mut g,b"native proof limit: word identity cases",&mut t); }
+        g.hyps[i] = h;
+    }
+    true
+}
+fn new_pass(g: &Goal, apply: u64) -> Pass uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let seen = new_table();
+    let p = Pass { outer: outer, found: vec_new(), seen: seen, apply: apply, left: MAX_VISITS, changed: false };
+    p
+}
+
+pub fn goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if !tidy(&mut g,&mut t) { return false; }
+    let why = g.why;
+    if !ob_unfold::unfold(&r.d,&mut g,&mut t) { g.why = why; }
+    let mut scan = new_pass(&g,0);
+    if !whole(&mut scan,&mut g,&mut t) { return false; }
+    if scan.found.len() == 0 && !scan.changed { return fail(&mut g,b"no observed word identities",&mut t); }
+    // The goals of the last remainder start at `from`.
+    let mut all = new_goals();
+    add_goal(&mut all,&g);
+    let mut from = 0usize;
+    let mut splits = 0usize;
+    for i in 0usize..scan.found.len() {
+        let a = scan.found[i];
+        let n = left(&t,a);
+        let m = right(&t,a);
+        let zero = lit(0,&mut t);
+        let above = le(zero,n,&mut t);
+        let below = lt(n,m,&mut t);
+        let guard = and(above,below,&mut t);
+        let to = all.starts.len();
+        for k in from..to {
+            let mut p = goal_at(&all,k);
+            let claim = p.claim;
+            p.claim = guard;
+            let inside = np_ranges::establish(&p,&t);
+            p.claim = claim;
+            if !inside {
+                if splits >= 3 { add_goal(&mut all,&p); continue; }
+                let mut other = copy_goal(&p);
+                push(&mut other.hyps,not(guard,&mut t));
+                add_goal(&mut all,&other);
+                push(&mut p.hyps,guard);
+            }
+            let mut pass = new_pass(&p,a);
+            if !whole(&mut pass,&mut p,&mut t) { g.why = p.why; return false; }
+            add_goal(&mut all,&p);
+        }
+        let made = all.starts.len()-to;
+        if made > 8 { return fail(&mut g,b"native proof limit: word identity cases",&mut t); }
+        if made > 1 { splits += 1; }
+        from = to;
+    }
+    for k in from..all.starts.len() { let p = goal_at(&all,k); add_goal(&mut out,&p); }
+    true
+}

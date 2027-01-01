@@ -1,0 +1,467 @@
+// Fit through the public interface and compare held-out rollouts to
+// independent formulas. Every length here counts rows, not bytes.
+fn same(row: &[u8], expected: &[u8]) -> bool {
+    if row.len() != expected.len() { return false; }
+    for i in 0usize..row.len() {
+        if row[i] != expected[i] { return false; }
+    }
+    true
+}
+
+fn matches_rows(input: &[u64], model: &[u64], expected: &[u8], channels: usize) -> Option<bool> uses alloc {
+    let table = sequence::predict_rows(&input,&model)?;
+    if table.len()*channels != expected.len() { return Some(false); }
+    for i in 0usize..table.len() {
+        if !same(&table[i],&expected[i*channels..(i+1)*channels]) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn countdown(g: &[u64], model: &[u64], n: usize) -> Option<()> uses alloc {
+    let bytes = sequence::predict(&g,&model)?;
+    assert bytes.len() == n;
+    for i in 0usize..n { assert bytes[i] == (n-i) as u8; }
+    assert matches_rows(&g,&model,&bytes,1) == Some(true);
+    Some(())
+}
+
+fn countdown_model() -> Option<Vec<u64>> uses alloc {
+    let graphs = [2u64,0,0,0,3,7,
+                  2,1,0,0,0,4,65536,0,
+                  2,1,0,0,1,3,1,0,
+                  2,3,0,0,4,2,65536,0,65536,0,65537,0];
+    let lengths = [0usize,0,3,10];
+    let labels = [3u8,2,1, 10,9,8,7,6,5,4,3,2,1];
+    sequence::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1)
+}
+
+fn pooled_countdown() -> Option<()> uses alloc {
+    let model = countdown_model()?;
+    let base = sequence::GRAPH;
+    assert model.len() == base+decoder::WORDS;
+    assert model[base+2] == 256 && model[base+15] == 255;
+    assert model[base+16] == 256 && model[base+29] == 255;
+    assert model[base+128] == 255 && model[base+129] == 256;
+    assert model[base+130] == 255 && model[base+141] == 254;
+    let single = [1u64,1,0,0,19,0,0];
+    let isolated = [1u64,0,0,0,19];
+    let large = [2u64,3,0,0,141,3,65536,0,1,0,0,0];
+    countdown(&single,&model,19)?;
+    countdown(&isolated,&model,0)?;
+    countdown(&large,&model,255)?;
+    Some(())
+}
+
+#[test]
+fn grouped_countdowns_include_empty_and_saturated_lengths() uses alloc {
+    assert pooled_countdown() == Some(());
+}
+
+fn two_hops() -> Option<()> uses alloc {
+    // The chain and sink both pool to six after one hop. Only the
+    // chain has a sender at the second hop.
+    let graphs = [2u64,2,0,0,3,3,65536,0,65537,0,
+                  2,2,0,0,3,3,65536,0,65536,0,
+                  2,2,0,0,1,3,65536,0,65537,0,
+                  2,2,0,0,4,3,0,0,65536,0,
+                  2,0,0,0,0,0];
+    let lengths = [6usize,0,4,8,0];
+    let labels = [6u8,5,4,3,2,1, 4,3,2,1, 8,7,6,5,4,3,2,1];
+    let shallow = sequence::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1)?;
+    assert shallow.len() == 0;
+    let model = sequence::fit_graph(&graphs,&labels,&lengths,1,0,2,1,1)?;
+    assert model.len() == sequence::GRAPH+decoder::WORDS && model[360] == 2;
+    let chain = [2u64,2,0,0,7,3,65536,0,65537,0];
+    let loops = [2u64,2,0,0,3,2,0,0,0,0];
+    countdown(&chain,&model,10)?;
+    countdown(&loops,&model,12)?;
+    countdown(&graphs[10..20],&model,0)?;
+    Some(())
+}
+
+#[test]
+fn equal_pools_need_a_second_hop() uses alloc { assert two_hops() == Some(()); }
+
+fn weighted() -> Option<()> uses alloc {
+    let graphs = [2u64,1,0,0,3,0,65536,1, 2,1,0,0,3,0,65536,5,
+                  2,1,0,0,7,0,65536,2, 2,1,0,0,0,0,65536,0];
+    let lengths = [4usize,8,9,0];
+    let labels = [4u8,3,2,1, 8,7,6,5,4,3,2,1, 9,8,7,6,5,4,3,2,1];
+    let model = sequence::fit_graph(&graphs,&labels,&lengths,1,1,1,1,1)?;
+    assert model.len() == sequence::GRAPH+decoder::WORDS && model[32] == 256;
+    let base = sequence::GRAPH;
+    assert model[base+2] == 256 && model[base+16] == 256;
+    assert model[base+129] == 256 && model[base+141] == 254;
+    let g = [2u64,1,0,0,9,0,65536,19];
+    let large = [2u64,3,0,0,141,3,65536,0,1,0,0,0];
+    countdown(&g,&model,28)?;
+    countdown(&large,&model,255)?;
+    Some(())
+}
+
+#[test]
+fn weighted_edges_affect_the_countdown() uses alloc { assert weighted() == Some(()); }
+
+fn drift() -> Option<()> uses alloc {
+    // Two repeated readings make a decrement the best one-step fit.
+    // Its free rollout ends at one (error two), whereas 13-position
+    // ends at two and stays within one throughout the sequence.
+    let g = [2u64,1,0,0,12,0,65536,0];
+    let lengths = [12usize];
+    let labels = [12u8,11,10,10,9,8,7,7,6,5,4,3];
+    let mut x = [0u8;33];
+    for i in 0usize..11 {
+        x[3*i] = 12;
+        x[3*i+1] = labels[i];
+        x[3*i+2] = (i+1) as u8;
+    }
+    let mut first = [0u64;14];
+    assert heads::fit(&x,&labels[1..12],3,1,0,true,false,&mut first);
+    assert first[1] == 256 && first[13] == 254;
+    let model = sequence::fit_graph(&g,&labels,&lengths,1,0,1,1,1)?;
+    let base = sequence::GRAPH+128;
+    assert model.len() == sequence::GRAPH+decoder::WORDS;
+    assert model[base+1] == 255 && model[base+2] == 254;
+    let bytes = sequence::predict(&g,&model)?;
+    assert bytes.len() == 12 && bytes[0] == 12;
+    for i in 1usize..12 { assert bytes[i] == (13-i) as u8; }
+    Some(())
+}
+
+#[test]
+fn complete_rollout_rejects_drifting_feedback() uses alloc { assert drift() == Some(()); }
+
+fn duplicate_countdowns() -> Option<()> uses alloc {
+    // The same graph has two readings for the second byte. Check the
+    // maximum error across all three rollouts, including the longer one.
+    let graphs = [2u64,1,0,0,4,0,65536,0, 2,1,0,0,4,0,65536,0, 2,1,0,0,6,0,65536,0];
+    let lengths = [4usize,4,6];
+    let labels = [4u8,3,2,1, 4,4,2,1, 6,5,4,3,2,1];
+    let model = sequence::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1)?;
+    let mut at = 0usize;
+    let mut worst = 0u8;
+    for i in 0usize..lengths.len() {
+        let bytes = sequence::predict(&graphs[8*i..8*i+8],&model)?;
+        assert bytes.len() == lengths[i];
+        for j in 0usize..bytes.len() {
+            let a = bytes[j];
+            let b = labels[at];
+            let error = if a > b { a-b } else { b-a };
+            if error > worst { worst = error; }
+            at += 1;
+        }
+    }
+    assert at == labels.len() && worst == 1;
+    Some(())
+}
+
+#[test]
+fn conflicting_duplicate_graph_labels_stay_within_one_byte() uses alloc {
+    assert duplicate_countdowns() == Some(());
+}
+
+fn signed_length() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,0,m,m, 5,2,m,m, 6,2,m,m, 5,1,m,m, 10,4,m,m];
+    let roots = [0usize,1,2,3,4];
+    let lengths = [0usize,3,4,4,6];
+    let labels = [1u8,8,15, 1,9,17,25, 1,7,13,19, 1,15,29,43,57,71];
+    let model = sequence::fit_tree(&nodes,2,2,&roots,&labels,&lengths,2,1)?;
+    let base = sequence::TREE;
+    assert model.len() == base+decoder::WORDS;
+    assert model[base+2] == 256 && model[base+3] == 254 && model[base+15] == 255;
+    // Each transition adds both payloads to the previous byte.
+    for j in 0usize..3 { assert model[base+128+j] == 256; }
+    let leaf = [30u64,9,m,m];
+    let bytes = sequence::predict(&leaf,&model)?;
+    assert bytes.len() == 21;
+    for i in 0usize..21 {
+        let value = 1+39*i;
+        if value > 255 { assert bytes[i] == 255; }
+        else { assert bytes[i] == value as u8; }
+    }
+    let small = [1u64,6,m,m];
+    let empty = sequence::predict(&small,&model)?;
+    assert empty.len() == 0;
+    assert matches_rows(&leaf,&model,&bytes,1) == Some(true);
+    assert matches_rows(&small,&model,&empty,1) == Some(true);
+    Some(())
+}
+
+#[test]
+fn learns_signed_length_and_three_term_transition() uses alloc {
+    assert signed_length() == Some(());
+}
+
+fn empty_or_inconsistent() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,3,m,m, 0,3,m,m];
+    let roots = [0usize,1];
+    let none = [0usize,0];
+    let one = [0usize,1];
+    let bytes = [1u8;1];
+    let model = sequence::fit_tree(&nodes,2,2,&roots,&bytes[0..0],&none,1,8)?;
+    assert model.len() == sequence::TREE+decoder::WORDS;
+    let unseen = [20u64,90,m,m];
+    let empty = sequence::predict(&unseen,&model)?;
+    assert empty.len() == 0;
+    assert matches_rows(&unseen,&model,&empty,8) == Some(true);
+    let no_match = sequence::fit_tree(&nodes,2,2,&roots,&bytes,&one,1,1)?;
+    assert no_match.len() == 0;
+    Some(())
+}
+
+#[test]
+fn empty_sequences_have_a_model_but_inconsistent_lengths_do_not() uses alloc {
+    assert empty_or_inconsistent() == Some(());
+}
+
+fn alternating() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,0,m,m, 2,18,m,m, 6,5,m,m, 9,21,m,m, 8,11,m,m];
+    let roots = [0usize,1,2,3,4];
+    let lengths = [0usize,2,6,9,8];
+    let mut labels = [0u8;75];
+    let mut at = 0usize;
+    for j in 0usize..5 {
+        for i in 0usize..lengths[j] {
+            labels[at] = nodes[4*j+i%2] as u8;
+            labels[at+1] = nodes[4*j+1-i%2] as u8;
+            labels[at+2] = if i == 0 { 200u8 } else { i as u8 };
+            at += 3;
+        }
+    }
+    let model = sequence::fit_tree(&nodes,2,2,&roots,&labels,&lengths,2,3)?;
+    let base = sequence::TREE+128;
+    assert model.len() == sequence::TREE+decoder::WORDS;
+    assert model[base+3] == 256 && model[base+14+2] == 256 && model[base+28+5] == 256;
+    let leaf = [27u64,30,m,m];
+    let bytes = sequence::predict(&leaf,&model)?;
+    assert bytes.len() == 81 && bytes[2] == 200;
+    for i in 0usize..27 {
+        if i%2 == 0 { assert bytes[3*i] == 27 && bytes[3*i+1] == 30; }
+        else { assert bytes[3*i] == 30 && bytes[3*i+1] == 27; }
+        if i > 0 { assert bytes[3*i+2] == i as u8; }
+    }
+    assert matches_rows(&leaf,&model,&bytes,3) == Some(true);
+    Some(())
+}
+
+#[test]
+fn learns_position_and_swaps_previous_channels() uses alloc { assert alternating() == Some(()); }
+
+fn transfer_model() -> Option<Vec<u64>> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,2,m,m, 1,8,m,m, 4,1,m,m, 6,250,m,m, 3,10,m,m];
+    let roots = [0usize,1,2,3,4];
+    let lengths = [0usize,1,4,6,3];
+    let labels = [1u8,8, 4,1,3,2,2,3,1,4, 6,250,5,251,4,252,3,253,2,254,1,255,
+                  3,10,2,11,1,12];
+    sequence::fit_tree(&nodes,2,2,&roots,&labels,&lengths,2,2)
+}
+
+fn resets() -> Option<()> uses alloc {
+    let model = transfer_model()?;
+    let base = sequence::TREE+128;
+    assert model.len() == sequence::TREE+decoder::WORDS;
+    assert decoder::indexable(&model[sequence::TREE..model.len()]);
+    assert model[base+2] == 256 && model[base+13] == 254;
+    assert model[base+14+3] == 256 && model[base+14+13] == 256;
+    let m = u64::MAX;
+    let nodes = [4u64,254,m,m, 0,9,m,m, 1,2,m,m, 2,5,m,m, 4,14,2,3];
+    let roots = [0usize,1,4];
+    let mut offsets = [0usize;4];
+    let bytes = sequence::predict_forest(&nodes,&roots,&model,&mut offsets)?;
+    // The empty second tree still has its own range of bytes.
+    let expected = [4u8,254,3,255,2,255,1,255, 7,21,6,22,5,23,4,24,3,25,2,26,1,27];
+    assert offsets[0] == 0 && offsets[1] == 8 && offsets[2] == 8 && offsets[3] == 22;
+    assert bytes.len() == expected.len();
+    for i in 0usize..bytes.len() { assert bytes[i] == expected[i]; }
+    let leaf = [255u64,255,m,m];
+    let full = sequence::predict(&leaf,&model)?;
+    assert full.len() == 510;
+    for i in 0usize..255 { assert full[2*i] == (255-i) as u8 && full[2*i+1] == 255; }
+    assert matches_rows(&leaf,&model,&full,2) == Some(true);
+    let held = [16u64,19,m,m];
+    let mut transfer = [0u8;32];
+    for i in 0usize..16 {
+        transfer[2*i] = (16-i) as u8;
+        transfer[2*i+1] = (19+i) as u8;
+    }
+    assert matches_rows(&held,&model,&transfer,2) == Some(true);
+    Some(())
+}
+
+#[test]
+fn forest_resets_and_clips_each_channel() uses alloc { assert resets() == Some(()); }
+
+fn graph_input(g: &[u64], labels: &[u8], lengths: &[usize], hops: usize,
+               width: usize, channels: usize) -> Option<()> uses alloc {
+    let model = sequence::fit_graph(&g,&labels,&lengths,1,0,hops,width,channels)?;
+    Some(())
+}
+
+#[test]
+fn rejects_shapes_before_search() uses alloc {
+    let g = [2u64,1,0,0,1,2,65536,0];
+    let bad = [2u64,1,0,0,1,2,131072,0];
+    let one = [1usize;1];
+    let over = [256usize;1];
+    let labels = [1u8;256];
+    assert graph_input(&g,&labels,&over,1,1,1) == None;
+    assert graph_input(&g,&labels[0..0],&one,1,1,1) == None;
+    assert graph_input(&g,&labels[0..2],&one,1,1,1) == None;
+    assert graph_input(&bad,&labels[0..1],&one,1,1,1) == None;
+    assert graph_input(&g[0..7],&labels[0..1],&one,1,1,1) == None;
+    assert graph_input(&g,&labels[0..1],&one,0,1,1) == None;
+    assert graph_input(&g,&labels[0..1],&one,1,5,1) == None;
+    assert graph_input(&g,&labels[0..9],&one,1,1,9) == None;
+    let empty = [0usize;1];
+    let bad_edge = [2u64,1,0,0,3,8,131072,0];
+    assert graph_input(&bad_edge,&labels[0..0],&empty,1,1,1) == None;
+    assert graph_input(&g,&labels[0..0],&empty,0,1,1) == None;
+}
+
+fn predicts(nodes: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let bytes = sequence::predict(&nodes,&model)?;
+    Some(())
+}
+
+fn grouped(nodes: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let table = sequence::predict_rows(&nodes,&model)?;
+    Some(())
+}
+
+fn forest_input(nodes: &[u64], roots: &[usize], model: &[u64], offsets: &mut [usize]) -> Option<()> uses alloc {
+    let bytes = sequence::predict_forest(&nodes,&roots,&model,&mut offsets)?;
+    Some(())
+}
+
+fn tree_input(nodes: &[u64], roots: &[usize]) -> Option<()> uses alloc {
+    let labels = [0u8;1];
+    let lengths = [0usize;2];
+    let model = sequence::fit_tree(&nodes,2,2,&roots,&labels[0..0],&lengths,1,1)?;
+    Some(())
+}
+
+fn invalid_forest() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let mut nodes = [1u64,2,m,m, 4,4,m,m];
+    let roots = [0usize,1];
+    let mut offsets = [0usize;3];
+    let mut model = transfer_model()?;
+    assert predicts(&nodes[0..0],&model) == None && predicts(&nodes,&model) == None;
+    assert grouped(&nodes[0..0],&model) == None && grouped(&nodes,&model) == None;
+    assert forest_input(&nodes,&roots,&model,&mut offsets[0..2]) == None;
+    assert forest_input(&nodes,&roots,&model,&mut offsets) == Some(());
+    nodes[6] = 0;
+    nodes[7] = 0;
+    assert predicts(&nodes,&model) == None;
+    assert grouped(&nodes,&model) == None;
+    nodes[7] = m;
+    assert predicts(&nodes,&model) == Some(());
+    assert grouped(&nodes,&model) == Some(());
+    assert forest_input(&nodes,&roots,&model,&mut offsets) == None;
+    assert tree_input(&nodes,&roots) == None;
+    assert tree_input(&nodes,&roots[0..1]) == None;
+    assert predicts(&nodes,&model[0..sequence::TREE]) == None;
+    // Corrupt a trained model at the boundary between encoder and decoder.
+    model[sequence::TREE] = 1;
+    assert predicts(&nodes,&model) == None;
+    model[sequence::TREE] = 2;
+    model[104] = 256;
+    assert predicts(&nodes,&model) == None;
+    Some(())
+}
+
+#[test]
+fn rejects_inconsistent_forest_and_model_boundaries() uses alloc {
+    assert invalid_forest() == Some(());
+}
+
+fn countdown_bytes(dec: &[u64], ctx: &[u8]) -> Option<bool> uses alloc {
+    let bytes = decoder::predict(&dec,&ctx)?;
+    let expected = [4u8,3,2,1];
+    Some(same(&bytes,&expected))
+}
+
+fn invalid_heads() -> Option<()> uses alloc {
+    let g = [2u64,0,0,0,1,2];
+    let mut model = countdown_model()?;
+    let base = sequence::GRAPH;
+    let ctx = [4u8,2];
+    assert countdown_bytes(&model[base..model.len()],&ctx) == None;
+    assert countdown_bytes(&model[base..model.len()],&ctx[0..1]) == Some(true);
+    // All four refusals must occur even when the graph emits no rows.
+    assert grouped(&g,&model[0..model.len()-1]) == None;
+    model[base+141] = u64::MAX;
+    assert grouped(&g,&model) == None;
+    model[base+141] = 254;
+    model[base+16] = 2147483902;
+    assert grouped(&g,&model) == None;
+    model[base+16] = 256;
+    model[356] = 256;
+    assert grouped(&g,&model) == None;
+    Some(())
+}
+
+fn transfer_rows(nodes: &[u64], model: &[u64], a: usize, b: usize) -> Option<()> uses alloc {
+    let mut expected = [0u8;510];
+    for i in 0usize..a {
+        expected[2*i] = (a-i) as u8;
+        expected[2*i+1] = if b+i > 255 { 255u8 } else { (b+i) as u8 };
+    }
+    assert matches_rows(&nodes,&model,&expected[0..2*a],2) == Some(true);
+    Some(())
+}
+
+pub fn grouped_trees() -> Option<()> uses alloc {
+    let mut model = transfer_model()?;
+    let m = u64::MAX;
+    // Clip at each child before applying the signed parent payload.
+    let signed = [(-30i64) as% u64,400,m,m, 10,(-200i64) as% u64,m,0];
+    transfer_rows(&signed,&model,10,55)?;
+    let mut chain: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut chain,400000) { return None; }
+    for i in 0usize..100000 {
+        vec_push(&mut chain,1u64);
+        vec_push(&mut chain,0u64);
+        vec_push(&mut chain,if i == 0 { m } else { (i-1) as u64 });
+        vec_push(&mut chain,m);
+    }
+    transfer_rows(&chain,&model,255,0)?;
+    // Exercise a nonidentity payload projection on a single leaf.
+    model[0] = 254; model[1] = 256; model[16] = 257; model[17] = 253;
+    model[96] = 265; model[97] = 250;
+    let leaf = [4u64,7,m,m];
+    let roots = [0usize];
+    let mut offsets = [0usize;2];
+    let bytes = sequence::predict_forest(&leaf,&roots,&model,&mut offsets)?;
+    assert offsets[0] == 0 && offsets[1] == 26 && bytes.len() == 26;
+    for i in 0usize..13 {
+        assert bytes[2*i] == (13-i) as u8 && bytes[2*i+1] == i as u8;
+    }
+    transfer_rows(&leaf,&model,13,0)
+}
+
+#[test]
+fn grouped_inputs_and_readouts() uses alloc {
+    assert invalid_heads() == Some(());
+    assert grouped_trees() == Some(());
+}
+
+// Each training tree is a single leaf. A separate input should count
+// down from its payload, including the last row before termination.
+fn leaf_countdown() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,m, 1,m, 3,m, 6,m];
+    let roots = [0usize,1,2,3];
+    let lengths = [0usize,1,3,6];
+    let labels = [1u8, 3,2,1, 6,5,4,3,2,1];
+    let model = sequence::fit_tree(&nodes,1,1,&roots,&labels,&lengths,1,1)?;
+    let leaf = [5u64,m];
+    countdown(&leaf,&model,5)
+}
+
+#[test]
+fn predict_unseen_leaf() uses alloc { assert leaf_countdown() == Some(()); }

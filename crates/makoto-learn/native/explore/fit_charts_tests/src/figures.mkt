@@ -1,0 +1,319 @@
+use ml_charts_data::{Numbers, numbers};
+use ml_charts_record::record_numbers;
+use ml_charts_samples::holed;
+use ml_charts_spread::Spread;
+use ml_draw::uniform;
+use ml_fit::{fit, options};
+use ml_fit_charts::{densities, fit_chart_options, functions, probabilities, quantiles};
+use ml_fit_charts_rank::{candidates, sheet};
+use ml_fit_family::Family;
+use ml_fit_law::quantile;
+use ml_fit_rank::{CONTINUOUS, COUNTS, Ranking, rank};
+use ml_fit_result::Fit;
+use ml_fit_sample::exact_present;
+use ml_plot_theme::page;
+use ml_random::seeded;
+use ml_vec::push;
+
+/// `n` numbers from a distribution.
+fn planted(family: Family, p: [f64; 3], n: usize, seed: u64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let mut xs: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = uniform(&mut r);
+        push(&mut xs, quantile(family, p, u + 5.551115123125783e-17))?;
+    }
+    Ok(xs)
+}
+
+fn given(name: &[u8], xs: &[f64], b: &mut Buffer) -> Result<Numbers, Error>
+    uses alloc
+{
+    record_numbers(&mut b, "x", &xs);
+    numbers(&name, &xs)
+}
+
+/// The number that the reference has for a family. 0 for others.
+fn number_of(f: Family) -> f64 {
+    match f {
+        Family::Normal => 1.0,
+        Family::LogNormal => 2.0,
+        Family::Exponential => 3.0,
+        Family::Gamma => 4.0,
+        Family::Beta => 5.0,
+        Family::ChiSquared => 6.0,
+        Family::Student => 7.0,
+        Family::Fisher => 8.0,
+        Family::Uniform => 9.0,
+        Family::Poisson => 11.0,
+        _ => later_number(f),
+    }
+}
+
+fn later_number(f: Family) -> f64 {
+    match f {
+        Family::Weibull => 12.0,
+        Family::Logistic => 13.0,
+        Family::Laplace => 14.0,
+        Family::Gumbel => 15.0,
+        Family::GumbelSmallest => 16.0,
+        Family::Pareto => 17.0,
+        Family::Cauchy => 18.0,
+        Family::InverseGaussian => 19.0,
+        Family::ExtremeValue => 20.0,
+        Family::NegativeBinomial => 21.0,
+        Family::Geometric => 22.0,
+        _ => 0.0,
+    }
+}
+
+/// Record fits as rows of a number for the family and three parameters.
+fn record_fits(b: &mut Buffer, fits: &[Fit]) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..fits.len() {
+        push(&mut v, number_of(fits[i].family))?;
+        let p = fits[i].estimates;
+        push(&mut v, p[0])?;
+        push(&mut v, p[1])?;
+        push(&mut v, p[2])?;
+    }
+    record_numbers(&mut b, "fits", &v);
+    Ok(())
+}
+
+fn record_ranking(b: &mut Buffer, r: &Ranking) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..r.candidates.len() {
+        push(&mut v, r.candidates[i].difference)?;
+    }
+    record_numbers(&mut b, "differences", &v);
+    Ok(())
+}
+
+/// The fits of some families to a variable.
+fn fits_of(x: &Numbers, families: &[Family], b: &mut Buffer) -> Result<Vec<Fit>, Error>
+    uses alloc
+{
+    let s = exact_present(&x.values)?;
+    let mut v: Vec<Fit> = vec_new();
+    for i in 0..families.len() {
+        if i < families.len() {
+            let g = fit(families[i], &s, options())?;
+            push(&mut v, g)?;
+        }
+    }
+    record_fits(&mut b, &v)?;
+    Ok(v)
+}
+
+fn one_fit(x: &Numbers, family: Family, b: &mut Buffer) -> Result<Fit, Error>
+    uses alloc
+{
+    let s = exact_present(&x.values)?;
+    let g = fit(family, &s, options())?;
+    let one: [Fit; 1] = [g];
+    record_fits(&mut b, &one)?;
+    Ok(g)
+}
+
+/// Histograms with curves.
+fn curves(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = fit_chart_options();
+    match n {
+        0 => {
+            let full = planted(Family::Gamma, [2.5, 8.0, 0.0], 400, 1)?;
+            let xs = holed(&full, 20, 2)?;
+            let x = given("Rain on a wet day (mm)", &xs, &mut b)?;
+            let families = [Family::Gamma, Family::Weibull, Family::LogNormal];
+            let v = fits_of(&x, &families, &mut b)?;
+            densities(&x, &v, o)
+        }
+        1 => {
+            let xs = planted(Family::Cauchy, [10.0, 2.0, 0.0], 500, 3)?;
+            let x = given("Deviation (mV)", &xs, &mut b)?;
+            let families = [Family::Cauchy, Family::Student, Family::Normal];
+            let v = fits_of(&x, &families, &mut b)?;
+            densities(&x, &v, o)
+        }
+        2 => {
+            let xs = planted(Family::LogNormal, [3.0, 1.8, 0.0], 2000, 4)?;
+            let x = given("Concentration (ng mL^-1)", &xs, &mut b)?;
+            let families = [Family::LogNormal, Family::Gamma];
+            let v = fits_of(&x, &families, &mut b)?;
+            densities(&x, &v, o)
+        }
+        3 => {
+            let xs = planted(Family::NegativeBinomial, [3.0, 6.0, 0.0], 300, 5)?;
+            let x = given("Visits in a year", &xs, &mut b)?;
+            let families = [Family::NegativeBinomial, Family::Poisson];
+            let v = fits_of(&x, &families, &mut b)?;
+            densities(&x, &v, o)
+        }
+        4 => {
+            let xs = planted(Family::Gamma, [0.5, 3.0, 0.0], 250, 6)?;
+            let x = given("Waiting time (s)", &xs, &mut b)?;
+            let families = [Family::Gamma, Family::Exponential];
+            let v = fits_of(&x, &families, &mut b)?;
+            o.axis = Spread::Linear;
+            densities(&x, &v, o)
+        }
+        _ => {
+            let xs = planted(Family::Uniform, [20.0, 30.0, 0.0], 120, 7)?;
+            let x = given("Angle (degrees)", &xs, &mut b)?;
+            let families = [Family::Uniform, Family::Normal, Family::Laplace, Family::Pareto];
+            let v = fits_of(&x, &families, &mut b)?;
+            densities(&x, &v, o)
+        }
+    }
+}
+
+/// Distribution functions.
+fn steps(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let o = fit_chart_options();
+    match n {
+        6 => {
+            let xs = planted(Family::Gumbel, [30.0, 6.0, 0.0], 60, 8)?;
+            let x = given("Highest wind of a year (m/s)", &xs, &mut b)?;
+            let families = [Family::Gumbel, Family::Normal];
+            let v = fits_of(&x, &families, &mut b)?;
+            functions(&x, &v, o)
+        }
+        7 => {
+            let xs = planted(Family::NegativeBinomial, [3.0, 6.0, 0.0], 300, 5)?;
+            let x = given("Visits in a year", &xs, &mut b)?;
+            let families = [Family::NegativeBinomial, Family::Poisson];
+            let v = fits_of(&x, &families, &mut b)?;
+            functions(&x, &v, o)
+        }
+        8 => {
+            let xs = planted(Family::Cauchy, [10.0, 2.0, 0.0], 5000, 9)?;
+            let x = given("Deviation (mV)", &xs, &mut b)?;
+            let families = [Family::Cauchy, Family::Normal];
+            let v = fits_of(&x, &families, &mut b)?;
+            functions(&x, &v, o)
+        }
+        _ => {
+            let xs = planted(Family::LogNormal, [3.0, 1.8, 0.0], 150, 10)?;
+            let x = given("Concentration (ng mL^-1)", &xs, &mut b)?;
+            let families = [Family::LogNormal, Family::Weibull];
+            let v = fits_of(&x, &families, &mut b)?;
+            functions(&x, &v, o)
+        }
+    }
+}
+
+/// Plots of quantiles and probabilities for one family.
+fn beside(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = fit_chart_options();
+    match n {
+        10 => {
+            let xs = planted(Family::Gamma, [2.5, 8.0, 0.0], 150, 11)?;
+            let x = given("Rain on a wet day (mm)", &xs, &mut b)?;
+            let v = one_fit(&x, Family::Gamma, &mut b)?;
+            quantiles(&x, &v, o)
+        }
+        11 => {
+            let xs = planted(Family::Exponential, [4.0, 0.0, 0.0], 200, 12)?;
+            let x = given("Waiting time (s)", &xs, &mut b)?;
+            let v = one_fit(&x, Family::Normal, &mut b)?;
+            quantiles(&x, &v, o)
+        }
+        12 => {
+            let xs = planted(Family::LogNormal, [3.0, 1.8, 0.0], 3000, 13)?;
+            let x = given("Concentration (ng mL^-1)", &xs, &mut b)?;
+            let v = one_fit(&x, Family::LogNormal, &mut b)?;
+            quantiles(&x, &v, o)
+        }
+        13 => {
+            let xs = planted(Family::Poisson, [6.0, 0.0, 0.0], 200, 14)?;
+            let x = given("Calls in an hour", &xs, &mut b)?;
+            let v = one_fit(&x, Family::Poisson, &mut b)?;
+            quantiles(&x, &v, o)
+        }
+        14 => {
+            let xs = planted(Family::Logistic, [5.0, 1.0, 0.0], 120, 15)?;
+            let x = given("Score", &xs, &mut b)?;
+            let v = one_fit(&x, Family::Logistic, &mut b)?;
+            probabilities(&x, &v, o)
+        }
+        _ => {
+            let xs = planted(Family::Exponential, [4.0, 0.0, 0.0], 200, 12)?;
+            let x = given("Waiting time (s)", &xs, &mut b)?;
+            let v = one_fit(&x, Family::Normal, &mut b)?;
+            o.level = 0.0;
+            probabilities(&x, &v, o)
+        }
+    }
+}
+
+/// Rankings and whole pages.
+fn ranked(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = fit_chart_options();
+    let continuous = CONTINUOUS;
+    let counts = COUNTS;
+    if n == 16 {
+        let xs = planted(Family::Normal, [0.5, 1.0, 0.0], 200, 16)?;
+        let x = given("Change", &xs, &mut b)?;
+        let s = exact_present(&x.values)?;
+        let r = rank(&continuous, &s, options())?;
+        record_ranking(&mut b, &r)?;
+        return candidates(&r, o);
+    }
+    if n == 17 {
+        let xs = planted(Family::NegativeBinomial, [3.0, 6.0, 0.0], 300, 5)?;
+        let x = given("Visits in a year", &xs, &mut b)?;
+        let s = exact_present(&x.values)?;
+        let r = rank(&counts, &s, options())?;
+        record_ranking(&mut b, &r)?;
+        return candidates(&r, o);
+    }
+    o.theme = page();
+    if n == 18 {
+        let xs = planted(Family::Weibull, [1.8, 9.0, 0.0], 365, 17)?;
+        let x = given("Wind speed (m/s)", &xs, &mut b)?;
+        let s = exact_present(&x.values)?;
+        let r = rank(&continuous, &s, options())?;
+        record_ranking(&mut b, &r)?;
+        return sheet(&x, &r, 3, o);
+    }
+    if n == 19 {
+        let xs = planted(Family::NegativeBinomial, [3.0, 6.0, 0.0], 300, 5)?;
+        let x = given("Visits in a year", &xs, &mut b)?;
+        let s = exact_present(&x.values)?;
+        let r = rank(&counts, &s, options())?;
+        record_ranking(&mut b, &r)?;
+        return sheet(&x, &r, 3, o);
+    }
+    let xs = [0.0 / 0.0, 0.0 / 0.0];
+    let x = given("Empty", &xs, &mut b)?;
+    let none: Vec<Fit> = vec_new();
+    densities(&x, &none, fit_chart_options())
+}
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n < 6 {
+        curves(n, &mut b)
+    } else if n < 10 {
+        steps(n, &mut b)
+    } else if n < 16 {
+        beside(n, &mut b)
+    } else if n < COUNT {
+        ranked(n, &mut b)
+    } else {
+        Err(Error::Domain)
+    }
+}

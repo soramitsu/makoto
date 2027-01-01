@@ -14,28 +14,15 @@
 //! Beyond that, the bounded search can miss a consistent tree.
 //! Observational agreement on training
 //! decisions alone cannot establish how the predicate behaves elsewhere.
-//!
-//! ```
-//! use makoto_learn::sequence::predicate::{Decision,Predicate};
-//! let data=[[0,0],[0,1],[1,0],[1,1]];
-//! let samples=data.each_ref().map(|x|Decision{
-//!     row:x, context:&[], index:0, stop:x[0]!=x[1],
-//! });
-//! let guard=Predicate::fit(&samples).unwrap();
-//! assert_eq!(guard.evaluate(&[0,1],&[],0),Some(true));
-//! assert_eq!(guard.evaluate(&[1,1],&[],0),Some(false));
-//! ```
 pub use super::stop::{Rows, DEFAULT_LIMIT};
 use super::{
     check_graphs, check_labels, check_trees, encoder, graph_encoder, hidden_fold, hidden_graph,
-    stop::{rows, train::Search},
-    stream, tree_context, tree_encoder, Context, Decoder, Graph, Node, MAX_OUTPUTS, MAX_WIDTH,
+    stop::train::Search,
+    stream, tree_encoder, Context, Decoder, Graph, Node, MAX_OUTPUTS, MAX_WIDTH,
 };
 mod feedback;
 pub use feedback::{fit_graph_until, fit_tree_until, CustomFit};
 mod learn;
-#[cfg(test)]
-mod tests;
 
 /// Maximum number of decisions from root to leaf.
 pub const MAX_DEPTH: usize = 12;
@@ -156,13 +143,6 @@ impl Predicate {
             && check(self, width, channels, 0, &mut budget)
     }
 
-    /// Evaluate before emitting a row. Invalid references and oversized
-    /// trees return `None`, regardless of the path taken.
-    pub fn evaluate(&self, row: &[u8], context: &[u8], index: usize) -> Option<bool> {
-        self.valid(context.len(), row.len())
-            .then(|| self.fires(row, context, index as u8))
-    }
-
     pub(super) fn fires(&self, row: &[u8], context: &[u8], index: u8) -> bool {
         let mut p = self;
         loop {
@@ -271,24 +251,6 @@ impl Predicate {
     }
 }
 
-// Caller-supplied predicates may inspect the full index or keep state.
-// Never skip repeated decoder states when calling user code.
-fn custom<'a, F>(
-    d: &'a Decoder,
-    x: Context,
-    width: usize,
-    limit: Option<usize>,
-    mut stop: F,
-) -> impl Iterator<Item = stream::Row> + 'a
-where
-    F: FnMut(&[u8], &[u8], usize) -> bool + 'a,
-{
-    stream::Rows::new(d, &x[..width], limit.unwrap_or(DEFAULT_LIMIT))
-        .enumerate()
-        .take_while(move |(i, row)| !stop(row.as_ref(), &x[..width], *i))
-        .map(|(_, row)| row)
-}
-
 /// A graph encoder with clipped-sum pooling and a learned stop test.
 /// The decoder's byte-length head is unused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,39 +274,6 @@ impl GraphModel {
             .then(|| encoder::pool(net, g))
     }
 
-    /// Generate until the first stop or the safety limit.
-    pub fn stream(&self, g: &Graph, limit: Option<usize>) -> Option<Rows<'_>> {
-        let x = self.context(g)?;
-        Some(Rows::boolean(
-            &self.predicate,
-            &self.decoder,
-            &x[..self.network.node_weights.len()],
-            limit.unwrap_or(DEFAULT_LIMIT),
-        ))
-    }
-
-    /// Replace the learned decision with a callback for this prediction.
-    /// The arguments are current row, context and full zero-based index.
-    /// The safety limit is enforced even when the callback always returns false.
-    pub fn stream_until<'a, F>(
-        &'a self,
-        g: &Graph,
-        limit: Option<usize>,
-        stop: F,
-    ) -> Option<impl Iterator<Item = stream::Row> + 'a>
-    where
-        F: FnMut(&[u8], &[u8], usize) -> bool + 'a,
-    {
-        let x = self.context(g)?;
-        Some(custom(
-            &self.decoder,
-            x,
-            self.network.node_weights.len(),
-            limit,
-            stop,
-        ))
-    }
-
     /// Return accepted rows as contiguous bytes.
     pub fn predict_flat(&self, g: &Graph, limit: Option<usize>) -> Option<Vec<u8>> {
         let x = self.context(g)?;
@@ -353,10 +282,6 @@ impl GraphModel {
             &x[..self.network.node_weights.len()],
             limit.unwrap_or(DEFAULT_LIMIT),
         )
-    }
-
-    pub fn predict(&self, g: &Graph, limit: Option<usize>) -> Option<Vec<Vec<u8>>> {
-        rows(self.predict_flat(g, limit)?, self.decoder.initial.len())
     }
 }
 
@@ -375,60 +300,6 @@ impl TreeModel {
         tree_encoder(&self.network)
             && self.decoder.valid_readouts(w)
             && self.predicate.valid(w, self.decoder.initial.len())
-    }
-
-    fn context(&self, nodes: &[Node]) -> Option<Context> {
-        if !self.valid() {
-            return None;
-        }
-        tree_context(&self.network, nodes)
-    }
-
-    /// Generate until the first stop or the safety limit.
-    pub fn stream(&self, nodes: &[Node], limit: Option<usize>) -> Option<Rows<'_>> {
-        let x = self.context(nodes)?;
-        Some(Rows::boolean(
-            &self.predicate,
-            &self.decoder,
-            &x[..self.network.payload.len()],
-            limit.unwrap_or(DEFAULT_LIMIT),
-        ))
-    }
-
-    /// Replace the learned decision with a callback for this prediction.
-    /// The arguments are current row, context and full zero-based index.
-    /// The safety limit is enforced even when the callback always returns false.
-    pub fn stream_until<'a, F>(
-        &'a self,
-        nodes: &[Node],
-        limit: Option<usize>,
-        stop: F,
-    ) -> Option<impl Iterator<Item = stream::Row> + 'a>
-    where
-        F: FnMut(&[u8], &[u8], usize) -> bool + 'a,
-    {
-        let x = self.context(nodes)?;
-        Some(custom(
-            &self.decoder,
-            x,
-            self.network.payload.len(),
-            limit,
-            stop,
-        ))
-    }
-
-    /// Return accepted rows as contiguous bytes.
-    pub fn predict_flat(&self, nodes: &[Node], limit: Option<usize>) -> Option<Vec<u8>> {
-        let x = self.context(nodes)?;
-        self.predicate.generate(
-            &self.decoder,
-            &x[..self.network.payload.len()],
-            limit.unwrap_or(DEFAULT_LIMIT),
-        )
-    }
-
-    pub fn predict(&self, nodes: &[Node], limit: Option<usize>) -> Option<Vec<Vec<u8>>> {
-        rows(self.predict_flat(nodes, limit)?, self.decoder.initial.len())
     }
 
     /// Restart both the test and decoder for each consecutive tree.

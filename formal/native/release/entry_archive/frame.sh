@@ -20,7 +20,7 @@ checker=${MAKOTO_FRAME_CHECKS:-$(literal_build release/frame_checks)}
 archive "$2" prepared
 cp "$1" "$work/outer"
 leaf=$("$checker" archive "$work/outer")
-[[ $leaf = proofs-* ]]
+[[ $leaf = proofs-* ]] || exit 1
 frame=$(cd "$(dirname "$1")/$leaf" && pwd -P)
 inputs=$frame/inputs
 success=$frame/success
@@ -71,23 +71,23 @@ generated=$work/generated
 mkdir -p "$root" "$generated" "$work/origins" "$work/physical-cnf"
 jq -er 'to_entries[] | [.key,.value.object_sha256,.value.source_sha256] | @tsv' "$work/compiled" >"$work/list"
 while IFS=$'\t' read -r name object_hash source_hash; do
-    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
+    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || exit 1
     rel=${name//.//}
     dir=
     for folder in "${search[@]}"; do
-        if [[ -f $folder/$rel.olean ]] && "$suite" check-hash "$folder/$rel.olean" "$object_hash" >/dev/null 2>&1; then
+        if [[ -f $folder/$rel.olean ]] && confirm "$suite" check-hash "$folder/$rel.olean" "$object_hash" 2>/dev/null; then
             dir=$folder
             break
         fi
     done
-    [[ -n $dir ]]
+    [[ -n $dir ]] || exit 1
     target=$root/$rel
     mkdir -p "${target%/*}"
     cp "$dir/$rel.olean" "$target.olean"
     dirname "$dir/$rel.olean" >"$work/origins/$name"
     if [[ $dir = "$lib" ]]; then dir=$formal; fi
     cp "$dir/$rel.lean" "$target.lean"
-    "$suite" check-hash "$target.lean" "$source_hash" >/dev/null
+    confirm "$suite" check-hash "$target.lean" "$source_hash"
     case $name in
         audit.*|Makoto.*)
             mkdir -p "$generated/${rel%/*}"
@@ -140,7 +140,7 @@ for mode in seal_frame write_frame; do
         jq -ceS --rawfile audit "$native/core_axioms.lean.inc" '.+{$audit}' "$work/trace" >"$work/job"
         "$MAKOTO_TERM_PROJECTION" "$task" "$work/job" >"$work/packet"
         name=$(jq -er '.[0]' "$work/packet")
-        [[ $name =~ ^Frame(Seal|Copy)(Actions|Admission)$ ]]
+        [[ $name =~ ^Frame(Seal|Copy)(Actions|Admission)$ ]] || exit 1
         jq -ejr '.[1]' "$work/packet" >"$generated/$name.lean"
     done
 done
@@ -148,7 +148,7 @@ ln -s "$success" "$work/success-sources"
 ln -s "$writers" "$work/writer-sources"
 jq -er '.paths[].module' "$work/physical" >"$work/physical-list"
 while IFS= read -r name; do
-    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]]
+    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]] || exit 1
     origin=$(cat "$work/origins/$name")
     cp "$origin/problem.cnf" "$work/physical-cnf/$name"
 done <"$work/physical-list"

@@ -1,0 +1,134 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Binary decision trees as plain data: the fitted record, predictions, and the path of a row.
+///
+/// `ml_trees_cart` grows a single tree, `ml_trees_prune` cuts one back, and the packages
+/// `trees_forest` and `trees_boost` keep many of them. All of them use the record below.
+
+/// The column and the children of a leaf.
+pub const LEAF: usize = 18446744073709551615;
+
+/// A tree in flat vectors, one element for each node. Node 0 is the root, and a child has a
+/// higher number than its parent. A tree from `ml_trees_cart` is numbered in preorder: a
+/// parent, then everything to its left, then everything to its right.
+///
+/// A row goes left at a node when its value in column `feature` is at most `threshold`. A row
+/// whose value is missing (NaN) goes left when `missing_left` holds. A threshold of infinity
+/// divides the known values from the missing ones.
+pub struct Tree {
+    /// The number of columns of the data.
+    pub features: usize,
+    /// The number of values in a node: the number of classes, or 1.
+    pub outputs: usize,
+    /// The column that divides the node, or `LEAF`.
+    pub feature: Vec<usize>,
+    /// NaN in a leaf.
+    pub threshold: Vec<f64>,
+    pub missing_left: Vec<bool>,
+    /// The children, `LEAF` in a leaf.
+    pub left: Vec<usize>,
+    pub right: Vec<usize>,
+    /// The number of rows with a positive weight that reached the node when it was grown, and
+    /// the sum of their weights.
+    pub rows: Vec<usize>,
+    pub weight: Vec<f64>,
+    pub impurity: Vec<f64>,
+    /// How much the split of the node lowers the impurity of the whole tree, 0 in a leaf. The
+    /// impurity of a tree is the mean of that of its leaves, weighted by their weights.
+    pub decrease: Vec<f64>,
+    /// `outputs` numbers for each node: the proportions of the classes, or the mean.
+    pub value: Vec<f64>,
+}
+
+/// The vectors have one element for each node, `value` has `outputs`, and there is a node.
+pub spec fn even(t: Tree) -> bool {
+    t.feature.len() > 0
+        && t.threshold.len() == t.feature.len()
+        && t.missing_left.len() == t.feature.len()
+        && t.left.len() == t.feature.len()
+        && t.right.len() == t.feature.len()
+        && t.rows.len() == t.feature.len()
+        && t.weight.len() == t.feature.len()
+        && t.impurity.len() == t.feature.len()
+        && t.decrease.len() == t.feature.len()
+        && t.value.len() == t.feature.len() * t.outputs
+}
+
+/// Whether the lengths agree, for a tree that arrives without a proof of it.
+pub fn is_even(t: &Tree) -> bool
+    ensures result == even(t);
+
+/// The number of nodes, of leaves, and of splits on the longest path.
+pub fn nodes(t: &Tree) -> usize
+    ensures result == t.feature.len();
+pub fn leaves(t: &Tree) -> usize
+    ensures result <= t.feature.len();
+pub fn depth(t: &Tree) -> Result<usize, Error>
+    uses alloc;
+
+/// The leaf that a row reaches. A row that is too short stops where its value is asked for,
+/// and in a damaged tree the walk stops at a node whose child has no higher number.
+pub fn leaf_of(t: &Tree, row: &[f64]) -> usize
+    ensures t.feature.len() > 0 ==> result < t.feature.len();
+
+/// The leaf of each row of `x`. `Error::Shape` when `x` has not as many columns as the data
+/// that the tree was grown on, or the tree is not `even`. This is so in every function below.
+pub fn reached(t: &Tree, x: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == x.rows,
+        Err(_) => true,
+    };
+
+/// The values of the leaf of each row: a column for each class with its proportion among the
+/// training rows of the leaf, or one column with their mean.
+pub fn predict(t: &Tree, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, x.rows as int, t.outputs as int),
+        Err(_) => true,
+    };
+
+/// Add the values of the leaf of each row to that row of `sums`, a table of `x.rows` rows and
+/// `t.outputs` columns.
+pub fn add_values(t: &Tree, x: &Matrix, sums: &mut [f64]) -> Result<(), Error>
+    ensures sums.len() == old(sums).len();
+
+/// The column with the largest element in each row, the lowest one among equals. This turns
+/// proportions into classes. `Error::Domain` for a matrix without columns.
+pub fn largest(p: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == p.rows,
+        Err(_) => true,
+    };
+
+/// One decision on the way of a row from the root.
+#[derive(Copy)]
+pub struct Step {
+    pub node: usize,
+    pub feature: usize,
+    /// The value of the row in that column, NaN when it is missing.
+    pub value: f64,
+    pub threshold: f64,
+    pub left: bool,
+}
+
+/// The decisions that lead a row to its leaf, from the root on. A tree of one leaf has none.
+pub fn path(t: &Tree, row: &[f64]) -> Result<Vec<Step>, Error>
+    uses alloc;
+
+/// For each column, the sum of `decrease` over the nodes that it divides, added in the order
+/// of the nodes. The importances of all columns add up to the impurity of the root less that
+/// of the tree. A column that no node uses has exactly 0. `normalize` makes the sum 1.
+pub fn importance(t: &Tree) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == t.features,
+        Err(_) => true,
+    };
+
+/// Divide numbers that are not negative by their compensated sum. Zeros stay zeros.
+pub fn normalize(x: &mut [f64])
+    ensures x.len() == old(x).len();

@@ -1,0 +1,269 @@
+// A predicate that is false: its body gives an existential with a new
+// witness, and the context refutes that. Only the parts of conjunctions are
+// taken. A disjunction stays whole. The same file has two rules for
+// contracts that a positive predicate builds.
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_map::append;
+use np_map::contains;
+use np_map::pop;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::settled;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::NOT;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::push;
+
+// Give the variables under a Boolean negation their known values.
+fn flags(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 1usize..3 {
+            let a = arg(&t,h,side);
+            let b = kind(&t,arg(&t,h,3-side));
+            if kind(&t,a) != BNOT || (b != BTRUE && b != BFALSE) { continue; }
+            let v = arg(&t,a,0);
+            if kind(&t,v) != VAR { continue; }
+            let value = leaf(if b == BTRUE { BFALSE } else { BTRUE },&mut t);
+            push(&mut facts,eq(v,value,&mut t));
+            break;
+        }
+    }
+    if !np_cases::simplify(&mut g,&facts,&mut t) { return false; }
+    np_context::simplify(&mut g,&mut t)
+}
+
+fn follows(g: &Goal, t: &mut Terms) -> bool uses alloc { np_ranges::establish(&g,&t) || np_congruence::ordered(&g,&mut t) }
+
+// The parts of a body with the first existential opened. False without one
+// and at a limit.
+fn opened(r: &Rules, g: &mut Goal, body: u64, t: &mut Terms) -> bool uses alloc {
+    let mut pending: Vec<u64> = vec_new();
+    let mut depths: Vec<u64> = vec_new();
+    push(&mut pending,body);
+    push(&mut depths,0);
+    let mut found = false;
+    let mut steps = 0usize;
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        let depth = pop(&mut depths);
+        steps += 1;
+        if steps > 96 || depth > 16 || g.hyps.len() > 256 { return false; }
+        if is_op(&t,a,AND) {
+            push(&mut pending,right(&t,a));
+            push(&mut depths,depth+1);
+            push(&mut pending,left(&t,a));
+            push(&mut depths,depth+1);
+            continue;
+        }
+        if kind(&t,a) == EXISTS && !found {
+            let index = g.hyps.len();
+            push(&mut g.hyps,a);
+            if !ob_equations::open_existential(&mut g,index,&mut t) { return false; }
+            let inner = pop(&mut g.hyps);
+            push(&mut pending,inner);
+            push(&mut depths,depth+1);
+            found = true;
+            continue;
+        }
+        if kind(&t,a) == APP {
+            let mut why = 0u64;
+            let next = ob_unfold::unfold_head(&r.d,a,&mut why,&mut t);
+            if why != 0 { return false; }
+            if next != 0 { push(&mut pending,next); push(&mut depths,depth+1); continue; }
+        }
+        push(&mut g.hyps,a);
+    }
+    found
+}
+
+// Add the digits of words in the equations, when their condition holds.
+fn digits(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let n = g.hyps.len();
+    for i in 0usize..n {
+        if !is_op(&t,g.hyps[i],EQ) { continue; }
+        let facts = np_word_fields::facts(g.hyps[i],&mut t);
+        for j in 0usize..facts.len() {
+            let a = facts[j];
+            if !is_op(&t,a,IMP) { continue; }
+            let value = right(&t,a);
+            if !is_op(&t,value,EQ) { continue; }
+            let mut scope = copy_goal(&g);
+            scope.claim = left(&t,a);
+            if np_ranges::establish(&scope,&t) && !contains(&g.hyps,value) { push(&mut g.hyps,value); }
+            if g.hyps.len() > 256 { return false; }
+        }
+    }
+    true
+}
+
+pub fn matrices(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,from.claim) != NOT { return false; }
+    let mut why = 0u64;
+    let candidate = arg(&t,from.claim,0);
+    let body = ob_unfold::unfold_head(&r.d,candidate,&mut why,&mut t);
+    if why != 0 || body == 0 { return false; }
+    without(&r,&from,body,&mut out,&mut t)
+}
+
+// The rows of the goal that nothing satisfies the opened body.
+pub fn without(r: &Rules, from: &Goal, body: u64, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if from.hyps.len() > 196 || binder_count(&from) > 256 { return false; }
+    let mut g = copy_goal(&from);
+    g.claim = leaf(FALSE,&mut t);
+    if !opened(&r,&mut g,body,&mut t) { return false; }
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut g,&none,&mut t) { return false; }
+    np_compute::compute(&r,&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    if follows(&g,&mut t) { return settled(&mut out); }
+    let mut first = no_branches();
+    if np_arithmetic_classes::matrices(&r.d,&g,true,&mut first,&mut t) { add_branches(&mut out,&first); return true; }
+    if !flags(&mut g,&mut t) { return false; }
+    np_radix::project(&r.d,&mut g,&mut t);
+    if !digits(&mut g,&mut t) { return false; }
+    if np_congruence::ordered(&g,&mut t) || np_ranges::establish(&g,&t) { return settled(&mut out); }
+    let mut last = no_branches();
+    if !np_arithmetic_classes::matrices(&r.d,&g,true,&mut last,&mut t) { return false; }
+    add_branches(&mut out,&last);
+    true
+}
+
+// Every part of a conclusion for itself.
+fn conjuncts(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut pending: Vec<u64> = vec_new();
+    push(&mut pending,g.claim);
+    let mut rows = no_branches();
+    let mut n = 0usize;
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        n += 1;
+        if n > 80 { return false; }
+        if is_op(&t,a,AND) { push(&mut pending,right(&t,a)); push(&mut pending,left(&t,a)); continue; }
+        g.claim = a;
+        if np_congruence::ordered(&g,&mut t) || np_ranges::establish(&g,&t) { if branch_count(&rows) == 0 { let done = settled(&mut rows); } }
+        else if kind(&t,a) == FORALL {
+            let mut own = copy_goal(&g);
+            if !np_frames::matrices(&r,&mut own,&mut rows,&mut t) { return false; }
+        } else if !np_arithmetic_classes::matrices(&r.d,&g,true,&mut rows,&mut t) { return false; }
+        if branch_count(&rows) > 64 { return false; }
+    }
+    add_branches(&mut out,&rows);
+    true
+}
+
+// A contract for all values of a field at the value that a case has. False
+// when a premise has no instance at its variable or for more than sixteen.
+pub fn payloads(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut more: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if kind(&t,h) != FORALL { continue; }
+        let id = arg(&t,h,0);
+        let c = arg(&t,h,1);
+        let body = arg(&t,h,2);
+        if !is_op(&t,body,IMP) { continue; }
+        let guard = left(&t,body);
+        if !is_op(&t,guard,EQ) { continue; }
+        for side in 1usize..3 {
+            let p = arg(&t,guard,3-side);
+            if !is_var(&t,arg(&t,guard,side),id) || kind(&t,p) != VAR { continue; }
+            let x = arg(&t,p,0);
+            let mut known = false;
+            for k in 0usize..binder_count(&g) { if g.binders[BIND*k] == x && g.binders[BIND*k+1] == c { known = true; } }
+            if !known { continue; }
+            let mut f = ob_copy::new_fuel(8192);
+            let part1 = right(&t,body); let own = ob_equations::instantiate_scoped(&g,id,c,part1,x,&mut f,&mut t);
+            if own == 0 { return false; }
+            push(&mut more,own);
+            if more.len() > 16 { return false; }
+        }
+    }
+    append(&mut g.hyps,&more);
+    more.len() > 0
+}
+
+pub fn contract(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if from.hyps.len() > 128 || binder_count(&from) > 192 || (kind(&t,from.claim) != APP && !is_op(&t,from.claim,AND)) { return false; }
+    let mut g = copy_goal(&from);
+    if !payloads(&mut g,&mut t) { return false; }
+    if !np_predicates::expose(&r.d,&mut g,&mut t) { return false; }
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut g,&none,&mut t) { return false; }
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    conjuncts(&r,&mut g,&mut out,&mut t)
+}
+
+// The conditions of a conclusion about a call. Each of them needs a proof
+// before the conclusion joins the context.
+fn conditions(r: &Rules, g: &Goal, all: u64, done: &mut Vec<u64>, rows: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut pending: Vec<u64> = vec_new();
+    push(&mut pending,all);
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        if is_op(&t,a,AND) { push(&mut pending,left(&t,a)); push(&mut pending,right(&t,a)); continue; }
+        if contains(&done,a) { continue; }
+        push(&mut done,a);
+        let mut part = copy_goal(&g);
+        part.claim = a;
+        if follows(&part,&mut t) { continue; }
+        if !np_arithmetic_classes::matrices(&r.d,&part,true,&mut rows,&mut t) { return false; }
+        if branch_count(&rows) > 96 { return false; }
+    }
+    true
+}
+
+pub fn construction(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,from.claim) != APP && !is_op(&t,from.claim,EQ) && !is_op(&t,from.claim,AND) { return false; }
+    let mut marked = false;
+    for i in 0usize..from.hyps.len() { if kind(&t,from.hyps[i]) == APP && count(&t,from.hyps[i]) == 7 { marked = true; } }
+    if from.hyps.len() > 192 || !marked { return false; }
+    let mut g = copy_goal(&from);
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    if !flags(&mut g,&mut t) { return false; }
+    if !np_predicates::expose(&r.d,&mut g,&mut t) { return false; }
+    let none: Vec<u64> = vec_new();
+    if !np_cases::simplify(&mut g,&none,&mut t) { return false; }
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    let rules = np_radix::construction(&r.d,&g,&mut t);
+    if rules.len() == 0 { return false; }
+    let mut rows = no_branches();
+    let mut done: Vec<u64> = vec_new();
+    for i in 0usize..rules.len() {
+        let part2 = left(&t,rules[i]); if !conditions(&r,&g,part2,&mut done,&mut rows,&mut t) { return false; }
+        push(&mut g.hyps,right(&t,rules[i]));
+    }
+    let mut rest = no_branches();
+    if !conjuncts(&r,&mut g,&mut rest,&mut t) { return false; }
+    if branch_count(&rows)+branch_count(&rest) > 128 { return false; }
+    add_branches(&mut out,&rows);
+    add_branches(&mut out,&rest);
+    true
+}

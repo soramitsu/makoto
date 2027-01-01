@@ -21,7 +21,7 @@ effect or the next reference state.
 The six pairs of instruction bodies account for **323 of 971 sites**,
 258 distinct requests and 464 normal paths per side. The path count
 includes both pair-packing orders and the split route for every general
-pair. The [source reader](memory_sources.py) keeps the original address
+pair. The [source reader](body_execution/src/paths.mkt) keeps the original address
 adds, 64-bit masks, source register indices, bit ranges, concatenation
 order, exact load reply indices and SP writeback. It projects each side
 before comparing either one with the retail access plan.
@@ -55,7 +55,7 @@ The endianness guard comes after the joint read or before the joint store.
   register identifiers, shifts zero and three, and both projections.
   Lean proves the low-slice and zero-suffix result equals the plan's
   64-bit displacement for every register file.
-* The [helper reader](memory_single.py) runs the four entry points,
+* The [helper reader](body_execution/src/parts.mkt) runs the four entry points,
   `Mem_read__2`, `Mem_set__2` and both unnumbered
   `AArch64_MemSingle` wrappers. It stops at
   `AArch64_MemSingle_{read,set}__1`. For every residue modulo 16 it
@@ -78,8 +78,10 @@ The endianness guard comes after the joint read or before the joint store.
   `AArch64_UnalignedAccessFaults`, `AlignmentEnforced` and
   `TranslationRegime` on the EL0 profile. It checks the Sail bitfield
   and compares the generated C accessor with bit one for a symbolic
-  64-bit word. The [retail controls](regenerated_run.py) set
-  `SCTLR_EL1 = 0x30d00805`, with `A` clear. The ordinary descriptors
+  64-bit word. The controls that [sail_packets](sail_packets/README.md)
+  writes for the retail run must have `SCTLR_EL1 = 0x30d00805`, with `A`
+  clear, and the [expected](body_execution/src/parts.mkt) exception level and
+  hypervisor controls. The ordinary descriptors
   have all seven exceptional access flags clear. The reader checks
   the ordered field reads and the resulting Boolean on both sides.
 * Repeating all 2,560 helper cases with `A` set reaches
@@ -87,7 +89,7 @@ The endianness guard comes after the joint read or before the joint store.
   transfer in 1,824 cases. The other 736 retain their normal partition.
   A token follows the original descriptor through by-value calls and
   distinguishes it from its class alone. These additional checks run
-  in Python. The Lean input contains the same normal partitions as before.
+  outside Lean. The Lean input contains the same normal partitions as before.
 * The [alignment check](memory_helpers/README.md) follows `IsAligned__1`,
   `AllInAlignedQuantity`, their alignment and slice helpers and the
   generated integer division path. Its 288 cases comprise 96 Sail
@@ -142,9 +144,13 @@ The 48 new dependency reports have SHA-256
 Their only dependencies reported as axioms are subsets of `propext`,
 `Quot.sound` and `Classical.choice`.
 
-To regenerate the programs, use the [pinned source checkout, snapshot
-and Python environment](carry-body.md#reproduction) with Z3 5.5.0.
-The source directory also needs `builtins.sail`. The previous
+To regenerate the programs, use the [pinned source checkout and
+snapshot](carry-body.md#reproduction) with Z3 5.5.0. The
+[projection driver](memory_sources.sh) needs jq and no Python. The source
+directory also needs `v8_base.sail`, `builtins.sail` and `prelude.sail`.
+Both the projection and the guard checks run this profile on the unedited
+sources before anything else.
+Set `Z3` to select another solver executable. The previous
 archive supplies `arm64/observations.json`. Regeneration always runs the
 changed-input checks. This command compares the resulting source bundle
 with the bytes used in the first replay.
@@ -154,7 +160,7 @@ PYTHON="$py" sh "$d/memory_calls.sh" --archive "$bundle" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot" \
   --out "$work/generated" --sources-only
 cmp "$memory/memory-calls.json" "$work/generated/memory-calls.json"
-PYTHON="$py" sh "$d/memory_controls.sh" --guards --archive "$bundle" \
+sh "$d/memory_controls.sh" --guards --archive "$bundle" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot"
 ```
 

@@ -1,0 +1,202 @@
+// What a Linux loader would do with a program, and what a compiled unit
+// imports. The release verifier builds the whole file again and compares
+// its digest.
+//
+// Interface
+//   object(image, machine, abi)    imports of a relocatable object. `abi` is
+//                                  the text of rt_abi.h, or nothing without
+//                                  the host runtime.
+//   program(image, machine)        the layout of a static program
+// Both answer with what is wrong, or nothing.
+use rc_base::is;
+use rc_base::starts;
+
+pub const X86_64: usize = 62;
+pub const AARCH64: usize = 183;
+
+const PROGRAM_HEADER: usize = 56;
+const SECTION_HEADER: usize = 64;
+const SYMBOL: usize = 24;
+const LOAD: u64 = 1;
+const DYNAMIC: u64 = 2;
+const INTERPRETER: u64 = 3;
+const STACK: u64 = 0x6474e551;
+// NOTE, PHDR, TLS, GNU_EH_FRAME, GNU_RELRO and GNU_PROPERTY.
+const OTHERS: [u64; 6] = [4, 6, 7, 0x6474e550, 0x6474e552, 0x6474e553];
+
+const IMPORTS: [u8; 91] = b"exit stdin stdout stderr memcpy memmove memset calloc free fwrite fflush fputs fgetc ferror";
+// The portable CRC routines can select a PCLMUL implementation.
+const X86_IMPORTS: [u8; 48] = b"__cpu_model __cpu_indicator_init __cpu_features2";
+const RESULTS: [u8; 30] = b"void uint64_t int64_t uint32_t";
+
+fn why(words: &[u8]) -> Vec<u8> uses alloc { cert_text::copy(&words) }
+
+// A little-endian number of `size` bytes. The caller checked the bounds.
+fn field(image: &[u8], at: usize, size: usize) -> u64 {
+    let mut value = 0u64;
+    let mut i = size;
+    while i > 0 decreases i { i -= 1; value = (value << 8) | image[at+i] as u64; }
+    value
+}
+
+// Whether `size` bytes at an offset of the file lie inside it.
+fn inside(image: &[u8], offset: u64, size: u64) -> bool {
+    let all = image.len() as u64;
+    offset <= all && size <= all-offset
+}
+
+fn is_elf(image: &[u8]) -> bool {
+    starts(&image,b"\x7fELF\x02\x01\x01")
+}
+
+// Only the functions that the embedded header declares can extend the
+// imports of the generated object. No other library is linked that could
+// supply them.
+fn declared(abi: &[u8], name: &[u8]) -> bool uses alloc {
+    if !starts(&name,b"mk_") { return false; }
+    let mut i = 0usize;
+    while i < abi.len() decreases abi.len()-i {
+        let start = i;
+        while i < abi.len() && abi[i] != 10 decreases abi.len()-i { i += 1; }
+        let mut end = start;
+        while end < i && abi[end] != 40 decreases i-end { end += 1; }
+        let mut space = start;
+        while space < end && abi[space] != 32 decreases end-space { space += 1; }
+        if end < i && space < end {
+            let mut from = space+1;
+            while from < end && abi[from] == 42 decreases end-from { from += 1; }
+            if is(&abi[from..end],&name) {
+                match cert_text::word_index(&RESULTS,&abi[start..space]) { Some(_) => { return true; }, None => {}, }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn allowed(name: &[u8], machine: usize, abi: &[u8]) -> bool uses alloc {
+    match cert_text::word_index(&IMPORTS,&name) { Some(_) => { return true; }, None => {}, }
+    if machine == X86_64 {
+        match cert_text::word_index(&X86_IMPORTS,&name) { Some(_) => { return true; }, None => {}, }
+    }
+    abi.len() > 0 && declared(&abi,&name)
+}
+
+// A static link resolves references to the C library inside the finished
+// image, so the compiler's object is read before the link, while they are
+// still visible.
+pub fn object(image: &[u8], machine: usize, abi: &[u8]) -> Vec<u8> uses alloc {
+    if image.len() < 64 { return why(b"truncated ELF object"); }
+    let known = machine == X86_64 || machine == AARCH64;
+    if !is_elf(&image) || !known || field(&image,18,2) != machine as u64 || field(&image,16,2) != 1 || field(&image,58,2) != SECTION_HEADER as u64 {
+        return why(b"expected a relocatable ELF64 object for the selected target");
+    }
+    let count = field(&image,60,2) as usize;
+    if !inside(&image,field(&image,40,8),(count*SECTION_HEADER) as u64) { return why(b"ELF header table exceeds file bounds"); }
+    let sections = field(&image,40,8) as usize;
+    let mut table = 0usize;
+    let mut tables = 0usize;
+    for i in 0usize..count {
+        let at = sections+i*SECTION_HEADER;
+        if field(&image,at+4,4) == 2 { if tables == 0 { table = at; } tables += 1; }
+    }
+    if tables == 0 { return why(b"missing ELF symbol table"); }
+    if tables > 1 || field(&image,table+56,8) != SYMBOL as u64 { return why(b"unexpected ELF symbol table"); }
+    let index = field(&image,table+40,4) as usize;
+    if index >= count { return why(b"missing ELF symbol string table"); }
+    let names = sections+index*SECTION_HEADER;
+    if field(&image,names+4,4) != 3 { return why(b"missing ELF symbol string table"); }
+    if !inside(&image,field(&image,names+24,8),field(&image,names+32,8)) { return why(b"ELF section exceeds file bounds"); }
+    if !inside(&image,field(&image,table+24,8),field(&image,table+32,8)) { return why(b"ELF section exceeds file bounds"); }
+    let strings = field(&image,names+24,8) as usize;
+    let last = strings+field(&image,names+32,8) as usize;
+    let symbols = field(&image,table+24,8) as usize;
+    let size = field(&image,table+32,8) as usize;
+    if size < SYMBOL || size % SYMBOL != 0 { return why(b"malformed ELF symbol table"); }
+    for i in 0usize..SYMBOL { if image[symbols+i] != 0 { return why(b"malformed ELF symbol table"); } }
+    for i in 1usize..size/SYMBOL {
+        let at = symbols+i*SYMBOL;
+        if field(&image,at+6,2) != 0 { continue; }
+        let offset = field(&image,at,4) as usize;
+        if offset > last-strings { return why(b"invalid ELF symbol name offset"); }
+        let start = strings+offset;
+        let mut end = start;
+        while end < last && image[end] != 0 decreases last-end { end += 1; }
+        if end == last { return why(b"unterminated ELF symbol name"); }
+        if !allowed(&image[start..end],machine,&abi) { return why(b"generated Linux object references an unsupported external symbol"); }
+    }
+    why(b"")
+}
+
+struct Seen { end: u64, entry: bool, stack: bool }
+
+// One loaded segment. `s.end` is where the one before it ended.
+fn load(image: &[u8], at: usize, machine: usize, entry: u64, s: &mut Seen) -> bool {
+    let arm = machine == AARCH64;
+    // The largest page that the linker recipe names. ARM64 Linux can map the
+    // same image with pages of 4, 16 or 64 KiB.
+    let page = if arm { 65536u64 } else { 4096u64 };
+    let flags = field(&image,at+4,4);
+    let offset = field(&image,at+8,8);
+    let address = field(&image,at+16,8);
+    let stored = field(&image,at+32,8);
+    let size = field(&image,at+40,8);
+    let align = field(&image,at+48,8);
+    if stored > size || flags < 4 || flags > 6 { return false; }
+    if align < page || align & (align-1) != 0 { return false; }
+    if address % align != offset % align || address-address%page < s.end { return false; }
+    s.end = address+size;
+    // The whole first instruction must come from the file.
+    let first = if arm { 4u64 } else { 1u64 };
+    if flags == 5 && entry >= address && entry-address <= stored && stored-(entry-address) >= first { s.entry = true; }
+    true
+}
+
+pub fn program(image: &[u8], machine: usize) -> Vec<u8> uses alloc {
+    if image.len() < 64 { return why(b"truncated ELF header"); }
+    let system = image[7] == 0 || image[7] == 3;
+    if !is_elf(&image) || !system || image[8] != 0 || field(&image,16,2) != 2 || field(&image,20,4) != 1 || field(&image,48,4) != 0 || field(&image,52,2) != 64 {
+        return why(b"expected a little-endian ELF64 Linux executable");
+    }
+    let known = machine == X86_64 || machine == AARCH64;
+    if !known || field(&image,18,2) != machine as u64 { return why(b"ELF machine differs from the selected release target"); }
+    let count = field(&image,56,2) as usize;
+    if field(&image,32,8) != 64 || field(&image,54,2) != PROGRAM_HEADER as u64 || count == 0 || count*PROGRAM_HEADER > 65536 {
+        return why(b"invalid ELF program header table");
+    }
+    let entry = field(&image,24,8);
+    if machine == AARCH64 && entry % 4 != 0 { return why(b"unaligned AArch64 entry point"); }
+    if !inside(&image,64,(count*PROGRAM_HEADER) as u64) { return why(b"ELF header table exceeds file bounds"); }
+    let mut s = Seen { end: 0, entry: false, stack: false };
+    for i in 0usize..count {
+        let at = 64+i*PROGRAM_HEADER;
+        let kind = field(&image,at,4);
+        let stored = field(&image,at+32,8);
+        if !inside(&image,field(&image,at+8,8),stored) { return why(b"ELF segment exceeds file bounds"); }
+        if kind == LOAD {
+            if field(&image,at+40,8) > 18446744073709551615-field(&image,at+16,8) { return why(b"ELF load address overflow"); }
+            if !load(&image,at,machine,entry,&mut s) { return why(b"invalid or overlapping ELF load segment"); }
+        } else if kind == DYNAMIC || kind == INTERPRETER {
+            return why(b"release ELF requests dynamic linking");
+        } else if kind == STACK {
+            if s.stack || field(&image,at+4,4) != 6 || stored != 0 { return why(b"invalid or executable ELF stack"); }
+            s.stack = true;
+        } else if kind != 0 {
+            let mut known_kind = false;
+            for k in 0usize..6 { if OTHERS[k] == kind { known_kind = true; } }
+            if !known_kind { return why(b"unsupported ELF program header"); }
+        }
+    }
+    if !s.entry || !s.stack { return why(b"ELF needs a file-backed entry point and a non-executable stack"); }
+    let sections = field(&image,40,8);
+    let number = field(&image,60,2);
+    let names = field(&image,62,2);
+    if sections == 0 && number == 0 && names == 0 { return why(b""); }
+    if sections < 64 || number == 0 || names >= number || field(&image,58,2) != SECTION_HEADER as u64 { return why(b"invalid ELF section header table"); }
+    if !inside(&image,sections,number*SECTION_HEADER as u64) { return why(b"ELF header table exceeds file bounds"); }
+    for i in 0usize..number as usize {
+        let kind = field(&image,sections as usize+i*SECTION_HEADER+4,4);
+        if kind == 6 || kind == 11 { return why(b"release ELF contains a dynamic section or dynamic symbols"); }
+    }
+    why(b"")
+}

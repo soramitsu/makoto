@@ -1,0 +1,71 @@
+// Independent validation streams for unsigned scalar coordinates. Every
+// column consumes one draw, including bits and absent option payloads.
+pub const TRAIN: u64 = 0x243f6a8885a308d3;
+pub const RANDOM: u64 = 0x13198a2e03707344;
+pub const BOUNDARY: u64 = 0xa4093822299f31d0;
+
+fn draw(state: &mut u64) -> u64 {
+    state = state +% 0x9e3779b97f4a7c15;
+    let a = (state ^ (state >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+pub fn limit(width: usize) -> u64 {
+    assert width >= 1 && width <= 64;
+    u64::MAX >> ((64-width) as u32)
+}
+
+fn sample(x: u64, width: usize, boundary: bool) -> u64 {
+    let max = limit(width);
+    if !boundary || width == 1 { return x & max; }
+    let high = 1u64 << ((width-1) as u32);
+    let mask = 0x5555555555555555u64 & max;
+    let edges = [0u64,1,high-1,high,max-1,max,mask,max^mask];
+    edges[(x&7) as usize]
+}
+
+// The layout supplies tag and exclusive end pairs for optional values.
+pub fn row(widths: &[usize], options: &[usize], state: &mut u64, boundary: bool,
+           values: &mut [u64]) -> bool {
+    if values.len() != widths.len() || values.len() == 0 || options.len()%2 != 0 { return false; }
+    for i in 0usize..widths.len() {
+        if widths[i] == 0 || widths[i] > 64 { return false; }
+    }
+    for i in 0usize..(options.len()/2) {
+        let tag = options[2*i];
+        let end = options[2*i+1];
+        if tag >= widths.len() || widths[tag] != 1 || end <= tag+1 || end > widths.len() { return false; }
+    }
+    for i in 0usize..widths.len() { values[i] = sample(draw(&mut state), widths[i], boundary); }
+    for i in 0usize..(options.len()/2) {
+        let tag = options[2*i];
+        if values[tag] == 0 {
+            for j in (tag+1)..options[2*i+1] { values[j] = 0; }
+        }
+    }
+    true
+}
+
+#[test]
+fn optional_values_keep_the_draw_order() {
+    let widths = [1usize,8,1,64,16];
+    let options = [2usize,4,0,4];
+    let mut plain = [0u64;5];
+    let mut masked = [0u64;5];
+    let mut a = TRAIN;
+    let mut b = TRAIN;
+    for i in 0usize..64 {
+        assert row(&widths, &options[0..0], &mut a, false, &mut plain);
+        assert row(&widths, &options, &mut b, false, &mut masked);
+        if plain[2] == 0 { plain[3] = 0; }
+        if plain[0] == 0 { for j in 1usize..4 { plain[j] = 0; } }
+        for j in 0usize..5 { assert plain[j] == masked[j]; }
+        assert a == b;
+    }
+    assert !row(&widths, &options[1..4], &mut a, true, &mut plain);
+    assert !row(&widths, &options[0..2], &mut a, true, &mut plain[0..3]);
+    let wrong = [1usize,4];
+    assert !row(&widths, &wrong, &mut a, true, &mut plain);
+    assert a == b;
+}

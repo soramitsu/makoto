@@ -1,0 +1,185 @@
+use ml_infer_spread::{common_unit, spread, spread_of_distances};
+use ml_real::power_of_two;
+use ml_stats::extent;
+use ml_stats_order::select;
+use ml_stats_sums::{ZERO, collect, difference, number, settled};
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+use ml_vec::{filled, push};
+
+/// Whether observation `i` has both parts.
+fn whole(code: usize, levels: usize, y: f64) -> bool {
+    code < levels && y == y
+}
+
+/// Count the numbers of each level. False for a code or a gap that is not allowed.
+fn tally(codes: &[usize], levels: usize, ys: &[f64], gaps: bool, sizes: &mut [usize]) -> bool
+    ensures sizes.len() == old(sizes).len()
+{
+    for i in 0..codes.len() {
+        let g = codes[i];
+        let y = if i < ys.len() { ys[i] } else { 0.0 };
+        if g > levels {
+            return false;
+        }
+        if whole(g, levels, y) {
+            if g < sizes.len() {
+                sizes[g] = sizes[g] +% 1;
+            }
+        } else {
+            if !gaps {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Turn the sizes into the first place of each level, and list the first places of the levels
+/// that occur, with the end of the last.
+fn begin(sizes: &mut [usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures sizes.len() == old(sizes).len()
+{
+    let mut starts: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    for g in 0..sizes.len()
+        invariant sizes.len() == old(sizes).len()
+    {
+        let n = sizes[g];
+        sizes[g] = at;
+        if n > 0 {
+            push(&mut starts, at)?;
+        }
+        at = at +% n;
+    }
+    push(&mut starts, at)?;
+    Ok(starts)
+}
+
+fn place(codes: &[usize], levels: usize, ys: &[f64], next: &mut [usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..codes.len() {
+        let g = codes[i];
+        if i < ys.len() && whole(g, levels, ys[i]) && g < next.len() {
+            let at = next[g];
+            if at < out.len() {
+                out[at] = ys[i];
+                next[g] = at +% 1;
+            }
+        }
+    }
+}
+
+fn last(v: &[usize]) -> usize {
+    if v.len() == 0 { 0 } else { v[v.len() - 1] }
+}
+
+pub fn grouped(codes: &[usize], levels: usize, ys: &[f64], gaps: bool) -> Result<Grouped, Error> {
+    if codes.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut next = filled(levels, 0usize)?;
+    let good = tally(&codes, levels, &ys, gaps, &mut next);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let starts = begin(&mut next)?;
+    let used = last(&starts);
+    let mut values = filled(used, 0.0)?;
+    place(&codes, levels, &ys, &mut next, &mut values);
+    let e = extent(&values)?;
+    let groups = starts.len() -% 1;
+    Ok(
+        Grouped {
+            values: values,
+            starts: starts,
+            groups: groups,
+            missing: ys.len() -% used,
+            exponent: common_unit(e, 0.0),
+        },
+    )
+}
+
+/// The middle of a sample as an exact pair.
+fn middle(xs: &mut [f64]) -> Pair
+    ensures xs.len() == old(xs).len()
+{
+    let n = xs.len();
+    if n == 0 {
+        return ZERO;
+    }
+    let h = n / 2;
+    let upper = select(&mut xs, h);
+    if n % 2 == 1 || h == 0 {
+        return Pair { hi: upper, lo: 0.0 };
+    }
+    let mut lower = xs[0];
+    for i in 0..h {
+        if xs[i] > lower {
+            lower = xs[i];
+        }
+    }
+    let s = two_sum(0.5 * lower, 0.5 * upper);
+    s
+}
+
+fn one(xs: &mut [f64], factor: f64, about: About) -> Spread
+    ensures xs.len() == old(xs).len()
+{
+    match about {
+        About::Nothing => spread(&xs, factor),
+        About::Mean => {
+            let c = spread(&xs, factor).mean;
+            spread_of_distances(&xs, factor, c)
+        }
+        About::Median => {
+            let m = middle(&mut xs);
+            let c = Pair { hi: factor * m.hi, lo: factor * m.lo };
+            spread_of_distances(&xs, factor, c)
+        }
+    }
+}
+
+fn each(values: &mut [f64], starts: &[usize], factor: f64, about: About) -> Result<
+    Vec<Spread>,
+    Error,
+>
+    uses alloc
+{
+    let mut out: Vec<Spread> = vec_new();
+    for g in 0..starts.len() {
+        let lo = starts[g];
+        let hi = if g + 1 < starts.len() { starts[g + 1] } else { lo };
+        if lo < hi && hi <= values.len() {
+            let s = one(&mut values[lo..hi], factor, about);
+            push(&mut out, s)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn spreads(g: &mut Grouped, about: About) -> Result<Vec<Spread>, Error> {
+    if g.starts.len() < 2 {
+        return Err(Error::Domain);
+    }
+    each(&mut g.values, &g.starts, power_of_two(0 -% g.exponent), about)
+}
+
+pub fn parts(s: &[Spread]) -> Parts {
+    let mut sum = ZERO;
+    let mut used: usize = 0;
+    for g in 0..s.len() {
+        collect(&mut sum, pair_mul(number(s[g].size), s[g].mean));
+        used = used +% s[g].size;
+    }
+    let mean = pair_div(settled(sum), number(used));
+    let mut between = ZERO;
+    let mut within = ZERO;
+    for g in 0..s.len() {
+        let d = difference(s[g].mean, mean);
+        collect(&mut between, pair_mul(number(s[g].size), pair_mul(d, d)));
+        within = pair_add(within, s[g].squares);
+    }
+    Parts { between: settled(between), within: within, used: used }
+}

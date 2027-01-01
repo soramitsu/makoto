@@ -1,0 +1,309 @@
+; The input is an immutable byte stream. Index comparisons are on
+; natural positions. The abstract scan counter starts at zero and
+; advances in lockstep with the word cursor. All numeral specifications
+; below are fixed independently of the projected source guards.
+(def BlTab BiI (BiS (BlP8 BiZ)))
+(def BlNL BiI (BiS BlTab))
+(def BlCR BiI (BiS (BiS (BiS BlNL))))
+(def BlSpace BiI (BlP8 (BlP8 (BlP8 (BlP8 BiZ)))))
+(def BlOpen BiI (BlP8 BlSpace))
+(def BlClose BiI (BiS BlOpen))
+(def BlMark BiI (BlP8 (BlP8 (BiS (BiS BlClose)))))
+(def BlTilde BiI (BlP64 (BiS (BiS (BiS BlMark)))))
+(def BlLimit BiI (BlP64 (BlP64 BlSpace)))
+(def BlBlank (-> BiI Prop) (fn v BiI
+  (Or (BiEq v BlSpace) (Or (BiEq v BlTab) (Or (BiEq v BlNL) (BiEq v BlCR))))))
+(def BlDelimiter (-> BiI Prop) (fn v BiI
+  (Or (BiLe v BlSpace) (Or (BiEq v BlOpen) (Or (BiEq v BlClose) (BiEq v BlMark))))))
+(def BlVisible (-> BiI Prop) (fn v BiI (And (BiNe v BlMark) (Not (BlBlank v)))))
+(def BlNewline (-> BiI Prop) (fn v BiI (BiEq v BlNL)))
+(def BlBounds (-> BiI BiI BiI Prop)
+  (fn z BiI i BiI j BiI (And (BiLe i j) (BiLe j z))))
+(thm BlBefore (Pi i BiI j BiI (-> (BiLt i j) (BiLe i j)))
+  (fn i BiI j BiI (BiTrans i (BiS i) j (BiNext i i (BiSelf i)))))
+(thm BlEndBound
+  (Pi s ByteStream z BiI i BiI p (-> BiI Prop) (-> (BlEnd s z i p) (BiLe i z)))
+  (fn s ByteStream z BiI i BiI p (-> BiI Prop) test (BlEnd s z i p)
+    (test (BiLe i z)
+      (fn e (BiEq i z) (e (BiLe i) (BiSelf i)))
+      (fn h (And (BiLt i z) (p (s i))) (BlBefore i z (left (BiLt i z) (p (s i)) h))))))
+
+; Every byte in the half-open interval can be inspected by an
+; induction starting at its first position. No gap is permitted.
+(def BlInterval (-> ByteStream BiI BiI (-> BiI Prop) Prop)
+  (fn s ByteStream i BiI j BiI p (-> BiI Prop)
+    (Pi R (-> BiI Prop) (-> (R j)
+      (Pi k BiI (-> (BiLt k j) (p (s k)) (R (BiS k)) (R k))) (R i)))))
+(def BlNotNL (-> BiI Prop) (fn v BiI (BiNe v BlNL)))
+(def BlLine (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI
+    (And (BlBounds z i j) (And (BlInterval s i j BlNotNL) (BlEnd s z j BlNewline)))))
+(def BlCommentLoop (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI (Pi R (-> BiI Prop)
+    (-> (-> (BlEnd s z j (fn v BiI (BiEq v BlLF))) (R j))
+        (Pi k BiI (-> (BiLt k z) (BiNe (s k) BlLF) (R (BiS k)) (R k))) (R i)))))
+(thm BlCommentSound
+  (Pi s ByteStream z BiI i BiI j BiI (-> (BlComment s z i j) (BlLine s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI run (BlComment s z i j)
+    (let end (BlEnd s z j BlNewline)
+    (right (BiLe i z) (BlCommentLoop s z i j) run (fn k BiI (BlLine s z k j))
+      (fn stop end
+        (pair (BlBounds z j j) (And (BlInterval s j j BlNotNL) end)
+          (pair (BiLe j j) (BiLe j z) (BiSelf j) (BlEndBound s z j BlNewline stop))
+          (pair (BlInterval s j j BlNotNL) end
+            (fn R (-> BiI Prop) last (R j)
+              step (Pi k BiI (-> (BiLt k j) (BlNotNL (s k)) (R (BiS k)) (R k))) last) stop)))
+      (fn k BiI lt (BiLt k z) byte (BiNe (s k) BlLF) next (BlLine s z (BiS k) j)
+        (next (BlLine s z k j)
+          (fn bounds (BlBounds z (BiS k) j) rest (And (BlInterval s (BiS k) j BlNotNL) end)
+            (let shorter (left (BiLt k j) (BiLe j z) bounds)
+              (pair (BlBounds z k j) (And (BlInterval s k j BlNotNL) end)
+                (pair (BiLe k j) (BiLe j z) (BlBefore k j shorter) (right (BiLt k j) (BiLe j z) bounds))
+                (pair (BlInterval s k j BlNotNL) end
+                  (fn R (-> BiI Prop) last (R j)
+                      step (Pi a BiI (-> (BiLt a j) (BlNotNL (s a)) (R (BiS a)) (R a)))
+                    (step k shorter byte
+                      (left (BlInterval s (BiS k) j BlNotNL) end rest R last step)))
+                  (right (BlInterval s (BiS k) j BlNotNL) end rest)))))))))))
+
+; Independent grammar of complete skipped pieces. A comment starts
+; at a semicolon and reaches exactly the next LF or the input limit.
+; Parentheses can occur only inside such a comment, never as blanks.
+(def BlTrivia (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI (Pi P (-> BiI Prop)
+    (-> (P j)
+        (Pi k BiI (-> (BiLt k j) (BlBlank (s k)) (P (BiS k)) (P k)))
+        (Pi k BiI m BiI (-> (BiLt k z) (BiEq (s k) BlMark) (BlLine s z k m) (P m) (P k)))
+        (P i)))))
+(def BlSkipped (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI
+    (And (BlBounds z i j) (And (BlTrivia s z i j) (BlEnd s z j BlVisible)))))
+(def BlSkipLoop (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI (Pi R (-> BiI Prop)
+    (-> (-> (BlEnd s z j BlHalt) (R j))
+        (Pi k BiI m BiI (-> (BiLt k z) (BiEq (s k) BlSemi) (BlComment s z k m) (R m) (R k)))
+        (Pi k BiI (-> (BiLt k z) (BiNe (s k) BlSemi) (BlWhite (s k)) (R (BiS k)) (R k)))
+        (R i)))))
+(thm BlSkipSound
+  (Pi s ByteStream z BiI i BiI j BiI (-> (BlSkip s z i j) (BlSkipped s z i j)))
+  (fn s ByteStream z BiI i BiI j BiI run (BlSkip s z i j)
+    (let end (BlEnd s z j BlVisible) (let pieces (fn k BiI (BlTrivia s z k j))
+    (let white (fn P (-> BiI Prop) (Pi k BiI (-> (BiLt k j) (BlBlank (s k)) (P (BiS k)) (P k))))
+    (let comment (fn P (-> BiI Prop) (Pi k BiI m BiI
+      (-> (BiLt k z) (BiEq (s k) BlMark) (BlLine s z k m) (P m) (P k))))
+    (right (BiLe i z) (BlSkipLoop s z i j) run (fn k BiI (BlSkipped s z k j))
+      (fn stop end
+        (pair (BlBounds z j j) (And (pieces j) end)
+          (pair (BiLe j j) (BiLe j z) (BiSelf j) (BlEndBound s z j BlVisible stop))
+          (pair (pieces j) end (fn P (-> BiI Prop) last (P j) w (white P) c (comment P) last) stop)))
+      (fn k BiI m BiI lt (BiLt k z) marker (BiEq (s k) BlSemi)
+          sub (BlComment s z k m) next (BlSkipped s z m j)
+        (next (BlSkipped s z k j)
+          (fn bounds (BlBounds z m j) rest (And (pieces m) end)
+            (let line (BlCommentSound s z k m sub)
+            (let before (left (BiLe k m) (BiLe m z)
+              (left (BlBounds z k m) (And (BlInterval s k m BlNotNL) (BlEnd s z m BlNewline)) line))
+              (pair (BlBounds z k j) (And (pieces k) end)
+                (pair (BiLe k j) (BiLe j z) (BiTrans k m j before (left (BiLe m j) (BiLe j z) bounds))
+                  (right (BiLe m j) (BiLe j z) bounds))
+                (pair (pieces k) end
+                  (fn P (-> BiI Prop) last (P j) w (white P) c (comment P)
+                    (c k m lt marker line (left (pieces m) end rest P last w c)))
+                  (right (pieces m) end rest))))))))
+      (fn k BiI lt (BiLt k z) notMark (BiNe (s k) BlSemi) blank (BlWhite (s k))
+          next (BlSkipped s z (BiS k) j)
+        (next (BlSkipped s z k j)
+          (fn bounds (BlBounds z (BiS k) j) rest (And (pieces (BiS k)) end)
+            (let before (left (BiLt k j) (BiLe j z) bounds)
+              (pair (BlBounds z k j) (And (pieces k) end)
+                (pair (BiLe k j) (BiLe j z) (BlBefore k j before) (right (BiLt k j) (BiLe j z) bounds))
+                (pair (pieces k) end
+                  (fn P (-> BiI Prop) last (P j) w (white P) c (comment P)
+                    (w k before blank (left (pieces (BiS k)) end rest P last w c)))
+                  (right (pieces (BiS k)) end rest))))))))))))))
+(thm BlSkipBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BlSkip s z i j) (And (BiLe i j) (BiLe j z)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI run (BlSkip s z i j)
+    (left (BlBounds z i j) (And (BlTrivia s z i j) (BlEnd s z j BlVisible))
+      (BlSkipSound s z i j run))))
+
+; The two accept return paths account for the prior trivia scan.
+; A failed accept has not consumed the inspected byte.
+(def BlAccepted (-> ByteStream BiI BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI t BiI j BiI
+    (Pi p Prop (-> (Pi k BiI (-> (BlSkipped s z i k) (BiLt k z)
+      (BiEq (s k) t) (BiEq (BiS k) j) p)) p))))
+(thm BlAcceptSound
+  (Pi s ByteStream z BiI i BiI t BiI j BiI
+    (-> (BlAccept s z i t j) (BlAccepted s z i t j)))
+  (fn s ByteStream z BiI i BiI t BiI j BiI run (BlAccept s z i t j)
+      p Prop use (Pi k BiI (-> (BlSkipped s z i k) (BiLt k z)
+        (BiEq (s k) t) (BiEq (BiS k) j) p))
+    (run p (fn k BiI scan (BlSkip s z i k) lt (BiLt k z) hit (BiEq (s k) t)
+               inc (BiEq (BiS k) j)
+             (use k (BlSkipSound s z i k scan) lt hit inc)))))
+(thm BlRejectSound
+  (Pi s ByteStream z BiI i BiI t BiI j BiI
+    (-> (BlReject s z i t j) (And (BlSkipped s z i j)
+      (Or (BiEq j z) (And (BiLt j z) (BiNe (s j) t))))))
+  (fn s ByteStream z BiI i BiI t BiI j BiI run (BlReject s z i t j)
+    (let no (BlEnd s z j (fn v BiI (BiNe v t)))
+      (pair (BlSkipped s z i j) no
+        (BlSkipSound s z i j (left (BlSkip s z i j) no run))
+        (right (BlSkip s z i j) no run)))))
+(thm BlAcceptBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI t BiI j BiI
+    (-> (BlAccept s z i t j) (And (BiLt i j) (BiLe j z)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI t BiI j BiI run (BlAccept s z i t j)
+    (run (And (BiLt i j) (BiLe j z))
+      (fn k BiI scan (BlSkip s z i k) lt (BiLt k z) hit (BiEq (s k) t)
+          inc (BiEq (BiS k) j)
+        (inc (fn u BiI (And (BiLt i u) (BiLe u z)))
+          (pair (BiLt i (BiS k)) (BiLe (BiS k) z)
+            (BiUp i k (left (BiLe i k) (BiLe k z) (BlSkipBounds inj sep s z i k scan))) lt))))))
+
+; A spelling is a consecutive byte interval. Prove properties by
+; descending from the last cursor and its final count. Each backwards
+; step removes exactly one byte and decrements the count by one. Thus
+; the upper bound at the end applies to the exact length, starting at 0.
+(def BlChar (-> BiI Prop) (fn v BiI (And (Not (BlDelimiter v)) (BiLe v BlTilde))))
+(def BlSpelling (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream i BiI n BiI j BiI
+    (Pi P (-> BiI BiI Prop) (-> (Pi len BiI (-> (BiLe len BlLimit) (P j len)))
+      (Pi k BiI a BiI (-> (BiLt k j) (BlChar (s k)) (P (BiS k) (BiS a)) (P k a))) (P i n)))))
+(def BlCount (-> BiI BiI BiI Prop)
+  (fn j BiI k BiI n BiI (Or (BiLe n BlLimit) (BiNe j k))))
+(def BlRest (-> ByteStream BiI BiI BiI BiI Prop)
+  (fn s ByteStream z BiI j BiI k BiI n BiI
+    (And (BiLe k j) (And (BlEnd s z j BlDelimiter)
+      (-> (BlCount j k n) (BlSpelling s k n j))))))
+(thm BlBodySound
+  (Pi s ByteStream z BiI i BiI j BiI (-> (BlBody s z i j) (BlRest s z j i BiZ)))
+  (fn s ByteStream z BiI i BiI j BiI run (BlBody s z i j)
+    (let end (BlEnd s z j BlDelimiter)
+    (let tail (fn k BiI n BiI (-> (BlCount j k n) (BlSpelling s k n j)))
+    (let step (fn P (-> BiI BiI Prop)
+      (Pi k BiI a BiI (-> (BiLt k j) (BlChar (s k)) (P (BiS k) (BiS a)) (P k a))))
+    (run (BlRest s z j)
+      (fn n BiI stop end
+        (pair (BiLe j j) (And end (tail j n)) (BiSelf j)
+          (pair end (tail j n) stop
+            (fn seed (BlCount j j n) P (-> BiI BiI Prop)
+                last (Pi len BiI (-> (BiLe len BlLimit) (P j len))) more (step P)
+              (seed (P j n) (last n) (fn diff (BiNe j j) (diff (BiRefl j) (P j n))))))))
+      (fn k BiI n BiI lt (BiLt k z) take (BlTake (s k) n)
+          next (BlRest s z j (BiS k) (BiS n))
+        (let ok (Not (BlDelimiter (s k))) (let upper (BiLe (s k) BlTilde)
+        (let good (right ok (And upper (BiLt n BlLimit)) take)
+        (next (BlRest s z j k n)
+          (fn before (BiLt k j) rest (And end (tail (BiS k) (BiS n)))
+            (pair (BiLe k j) (And end (tail k n)) (BlBefore k j before)
+              (pair end (tail k n) (left end (tail (BiS k) (BiS n)) rest)
+                (fn seed (BlCount j k n) P (-> BiI BiI Prop)
+                    last (Pi len BiI (-> (BiLe len BlLimit) (P j len))) more (step P)
+                  (more k n before
+                    (pair ok upper (left ok (And upper (BiLt n BlLimit)) take)
+                      (left upper (BiLt n BlLimit) good))
+                    (right end (tail (BiS k) (BiS n)) rest
+                      (inl (BiLe (BiS n) BlLimit) (BiNe j (BiS k))
+                        (right upper (BiLt n BlLimit) good)) P last more)))))))))))))))))
+(thm BlProper
+  (Pi i BiI j BiI (-> (BiLe i j) (BiNe j i) (BiLt i j)))
+  (fn i BiI j BiI le (BiLe i j)
+    (let strict (fn k BiI (-> (BiNe k i) (BiLt i k)))
+      (right (BiLe i j) (strict j)
+        (le (fn k BiI (And (BiLe i k) (strict k)))
+          (pair (BiLe i i) (strict i) (BiSelf i)
+            (fn ne (BiNe i i) (ne (BiRefl i) (BiLt i i))))
+          (fn k BiI ih (And (BiLe i k) (strict k))
+            (let prev (left (BiLe i k) (strict k) ih)
+              (pair (BiLe i (BiS k)) (strict (BiS k)) (BiNext i k prev)
+                (fn ne (BiNe (BiS k) i) (BiUp i k prev))))))))))
+(def BlToken (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI a BiI j BiI
+    (And (BiLt a j) (And (BlSpelling s a BiZ j) (BlEnd s z j BlDelimiter)))))
+(thm BlWordSound
+  (Pi s ByteStream z BiI i BiI a BiI j BiI
+    (-> (BlWord s z i a j) (And (BlSkipped s z i a) (BlToken s z a j))))
+  (fn s ByteStream z BiI i BiI a BiI j BiI run (BlWord s z i a j)
+    (let end (BlEnd s z j BlDelimiter) (let spell (BlSpelling s a BiZ j)
+    (let G (And (BlSkipped s z i a) (BlToken s z a j))
+      (run G (fn scan (BlSkip s z i a) rest (And (BlBody s z a j) (BiNe j a))
+        (rest G (fn body (BlBody s z a j) ne (BiNe j a)
+          (BlBodySound s z a j body G
+            (fn le (BiLe a j) ok (And end (-> (BlCount j a BiZ) spell))
+              (pair (BlSkipped s z i a) (BlToken s z a j) (BlSkipSound s z i a scan)
+                (pair (BiLt a j) (And spell end) (BlProper a j le ne)
+                  (pair spell end
+                    (right end (-> (BlCount j a BiZ) spell) ok
+                      (inr (BiLe BiZ BlLimit) (BiNe j a) ne))
+                    (left end (-> (BlCount j a BiZ) spell) ok)))))))))))))))
+(thm BlWordBounds
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI a BiI j BiI
+    (-> (BlWord s z i a j) (And (BiLe i a) (And (BiLt a j) (BiLe j z))))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI a BiI j BiI run (BlWord s z i a j)
+    (let G (And (BiLe i a) (And (BiLt a j) (BiLe j z)))
+      (BlWordSound s z i a j run G
+        (fn skipped (BlSkipped s z i a) token (BlToken s z a j)
+          (let bounds (left (BlBounds z i a) (And (BlTrivia s z i a) (BlEnd s z a BlVisible)) skipped)
+          (let end (BlEnd s z j BlDelimiter) (let spell (BlSpelling s a BiZ j)
+            (pair (BiLe i a) (And (BiLt a j) (BiLe j z))
+              (left (BiLe i a) (BiLe a z) bounds)
+              (pair (BiLt a j) (BiLe j z)
+                (left (BiLt a j) (And spell end) token)
+                (BlEndBound s z j BlDelimiter (right spell end
+                  (right (BiLt a j) (And spell end) token)))))))))))))
+(thm BlWordChars
+  (Pi s ByteStream z BiI i BiI a BiI j BiI
+    (-> (BlWord s z i a j) (BlInterval s a j BlChar)))
+  (fn s ByteStream z BiI i BiI a BiI j BiI run (BlWord s z i a j)
+      P (-> BiI Prop) done (P j)
+      more (Pi k BiI (-> (BiLt k j) (BlChar (s k)) (P (BiS k)) (P k)))
+    (let token (right (BlSkipped s z i a) (BlToken s z a j) (BlWordSound s z i a j run))
+    (let end (BlEnd s z j BlDelimiter) (let spell (BlSpelling s a BiZ j)
+      (left spell end (right (BiLt a j) (And spell end) token)
+        (fn k BiI n BiI (P k)) (fn len BiI bound (BiLe len BlLimit) done)
+        (fn k BiI n BiI (more k))))))))
+
+; A token beginning at a nontrivia cursor cannot be skipped even
+; when a later byte might itself start a comment.
+(thm BlSkipStops
+  (Pi s ByteStream z BiI i BiI j BiI
+    (-> (BlSkip s z i j) (BlVisible (s i)) (BiEq i j)))
+  (fn s ByteStream z BiI i BiI j BiI scan (BlSkip s z i j)
+    (let pieces (left (BlTrivia s z i j) (BlEnd s z j BlVisible)
+      (right (BlBounds z i j) (And (BlTrivia s z i j) (BlEnd s z j BlVisible))
+        (BlSkipSound s z i j scan)))
+    (let P (fn k BiI (-> (BlVisible (s k)) (BiEq k j)))
+      (pieces P (fn v (BlVisible (s j)) (BiRefl j))
+        (fn k BiI lt (BiLt k j) blank (BlBlank (s k)) next (P (BiS k)) v (BlVisible (s k))
+          (right (BiNe (s k) BlMark) (Not (BlBlank (s k))) v blank (BiEq k j)))
+        (fn k BiI m BiI lt (BiLt k z) marker (BiEq (s k) BlMark)
+            line (BlLine s z k m) next (P m) v (BlVisible (s k))
+          (left (BiNe (s k) BlMark) (Not (BlBlank (s k))) v marker (BiEq k j))))))))
+
+; Distance is specified without bytes or lexical predicates. Both
+; positions start at (a,0) and advance simultaneously to (j,len).
+(def BlDistance (-> BiI BiI BiI Prop)
+  (fn a BiI j BiI len BiI (Pi P (-> BiI BiI Prop)
+    (-> (P a BiZ) (Pi i BiI n BiI (-> (P i n) (P (BiS i) (BiS n)))) (P j len)))))
+(def BlSized (-> BiI BiI Prop)
+  (fn a BiI j BiI (Pi p Prop
+    (-> (Pi len BiI (-> (BlDistance a j len) (BiLe len BlLimit) p)) p))))
+(thm BlWordSize
+  (Pi s ByteStream z BiI i BiI a BiI j BiI
+    (-> (BlWord s z i a j) (BlSized a j)))
+  (fn s ByteStream z BiI i BiI a BiI j BiI run (BlWord s z i a j)
+      p Prop use (Pi len BiI (-> (BlDistance a j len) (BiLe len BlLimit) p))
+    (let token (right (BlSkipped s z i a) (BlToken s z a j) (BlWordSound s z i a j run))
+    (let end (BlEnd s z j BlDelimiter) (let spell (BlSpelling s a BiZ j)
+    (let more (fn P (-> BiI BiI Prop) (Pi k BiI n BiI (-> (P k n) (P (BiS k) (BiS n)))))
+      (left spell end (right (BiLt a j) (And spell end) token)
+        (fn k BiI n BiI (-> (BlDistance a k n) p))
+        (fn len BiI bound (BiLe len BlLimit) d (BlDistance a j len) (use len d bound))
+        (fn k BiI n BiI lt (BiLt k j) v (BlChar (s k))
+            next (-> (BlDistance a (BiS k) (BiS n)) p) d (BlDistance a k n)
+          (next (fn P (-> BiI BiI Prop) init (P a BiZ) step (more P)
+            (step k n (d P init step)))))
+        (fn P (-> BiI BiI Prop) init (P a BiZ) step (more P) init))))))))

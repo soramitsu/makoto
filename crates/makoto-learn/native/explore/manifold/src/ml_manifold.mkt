@@ -1,0 +1,226 @@
+use ml_draw::fill_normal;
+use ml_linalg::rank_tolerance;
+use ml_matrix::{assemble, copied, from_vec, is_valid, zeros};
+use ml_matrix_columns::{centre, column_means};
+use ml_matrix_parts::take_columns;
+use ml_matrix_product::multiply;
+use ml_vec::{filled, product, row_fits};
+use ml_vector::{all_finite, scale};
+
+/// The least smaller side of a table for which only the leading directions are computed.
+const WIDE: usize = 500;
+
+/// What a component gets that the data do not have, relative to the first one.
+const FAINT: f64 = 0.01;
+
+pub fn check(x: &Matrix) -> Result<(), Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn centred(y: &mut Matrix) -> Result<(), Error> {
+    if y.rows == 0 {
+        return Ok(());
+    }
+    let means = column_means(&y)?;
+    centre(&mut y, &means)
+}
+
+/// The leading directions of the rows as columns, with their singular values.
+struct Axes {
+    directions: Matrix,
+    values: Vec<f64>,
+}
+
+fn nothing() -> Matrix {
+    Matrix { rows: 0, cols: 0, data: vec_new() }
+}
+
+fn axes(x: &Matrix, dims: usize, r: &mut Rng) -> Result<Axes, Error>
+    uses alloc
+{
+    if x.rows > WIDE && x.cols > WIDE && dims <= WIDE {
+        let mut top = ml_svd_top::decompose(&x, dims, 1e-6, 50, &mut r)?;
+        let values = mem_replace(&mut top.values, vec_new());
+        let directions = mem_replace(&mut top.v, nothing());
+        return Ok(Axes { directions: directions, values: values });
+    }
+    let mut s = ml_svd::decompose(&x)?;
+    let values = mem_replace(&mut s.values, vec_new());
+    let directions = mem_replace(&mut s.v, nothing());
+    Ok(Axes { directions: directions, values: values })
+}
+
+/// How many of the leading `dims` components the data have.
+fn present(values: &[f64], tolerance: f64, dims: usize) -> usize
+    ensures result <= dims
+{
+    let rank = ml_svd::rank(&values, tolerance);
+    if rank < dims { rank } else { dims }
+}
+
+/// The components `0` to `rank - 1` of every row, in a table of `dims` columns. The others
+/// are 0.
+fn project(x: &Matrix, a: &Axes, rank: usize, dims: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let which = ml_vec::identity(rank)?;
+    let some = take_columns(&a.directions, &which)?;
+    let y = multiply(&x, &some)?;
+    let Some(n) = product(x.rows, dims) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(n, 0.0)?;
+    widen(&y.data, rank, &mut out, dims, x.rows);
+    Ok(out)
+}
+
+/// Copy the rows of a table of `from` columns to the front of those of a table of `to` columns.
+fn widen(y: &[f64], from: usize, out: &mut [f64], to: usize, rows: usize)
+    ensures out.len() == old(out).len()
+{
+    if from > to {
+        return;
+    }
+    for i in 0..rows
+        invariant out.len() == old(out).len()
+    {
+        for j in 0..from
+            invariant out.len() == old(out).len()
+        {
+            let here = i *% from +% j;
+            let there = i *% to +% j;
+            if here < y.len() && there < out.len() {
+                out[there] = y[here];
+            }
+        }
+    }
+}
+
+/// The mean square of column 0, whose mean is 0 but for rounding.
+fn first_square(y: &[f64], rows: usize, dims: usize) -> f64
+    requires y.len() == rows * dims
+{
+    let mut s = 0.0;
+    if dims == 0 {
+        return s;
+    }
+    for i in 0..rows {
+        let v = y[i * dims];
+        s = s + v * v;
+    }
+    s / (rows as% f64)
+}
+
+/// Fill the columns from `rank` on with normal numbers times `size`, row by row.
+fn fill_missing(y: &mut [f64], rows: usize, dims: usize, rank: usize, size: f64, r: &mut Rng)
+    requires y.len() == rows * dims && rank <= dims
+    ensures y.len() == old(y).len()
+{
+    for i in 0..rows
+        invariant y.len() == rows * dims
+    {
+        proof {
+            row_fits(i as int, rows as int, dims as int);
+        }
+        fill_scaled(&mut y[i * dims + rank..i * dims + dims], size, &mut r);
+    }
+}
+
+fn fill_scaled(y: &mut [f64], size: f64, r: &mut Rng)
+    ensures y.len() == old(y).len()
+{
+    fill_normal(&mut y, &mut r);
+    scale(size, &mut y);
+}
+
+/// The components of centred rows.
+fn components(x: &Matrix, dims: usize, spread: f64, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(y) => shaped(y, x.rows as int, dims as int),
+        Err(_) => true,
+    }
+{
+    let a = axes(&x, dims, &mut r)?;
+    let rank = present(&a.values, rank_tolerance(x.rows, x.cols), dims);
+    let mut y = project(&x, &a, rank, dims)?;
+    finish(&mut y, x.rows, dims, rank, spread, &mut r)?;
+    from_vec(y, x.rows, dims)
+}
+
+fn finish(y: &mut [f64], rows: usize, dims: usize, rank: usize, spread: f64, r: &mut Rng) -> Result<
+    (),
+    Error,
+>
+    ensures y.len() == old(y).len()
+{
+    if product(rows, dims) != Some(y.len()) || rank > dims {
+        return Err(Error::Shape);
+    }
+    let size = f64_sqrt(first_square(&y, rows, dims));
+    if size > 0.0 {
+        scale(spread / size, &mut y);
+    }
+    if rank < dims {
+        fill_missing(&mut y, rows, dims, rank, FAINT * spread, &mut r);
+    }
+    if !all_finite(&y) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn principal(x: &Matrix, dims: usize, spread: f64, r: &mut Rng) -> Result<Matrix, Error> {
+    check(&x)?;
+    if x.rows == 0 || dims == 0 {
+        return zeros(x.rows, dims);
+    }
+    let mut c = copied(&x)?;
+    centred(&mut c)?;
+    if c.rows != x.rows {
+        return Err(Error::Shape);
+    }
+    components(&c, dims, spread, &mut r)
+}
+
+pub fn random(rows: usize, dims: usize, spread: f64, r: &mut Rng) -> Result<Matrix, Error> {
+    match product(rows, dims) {
+        Some(n) => {
+            let mut y = filled(n, 0.0)?;
+            fill_scaled(&mut y, spread, &mut r);
+            Ok(assemble(y, rows, dims))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn begin(x: &Matrix, how: &Start, dims: usize, spread: f64, r: &mut Rng) -> Result<
+    Matrix,
+    Error,
+> {
+    match how {
+        Start::Principal => principal(&x, dims, spread, &mut r),
+        Start::Random => random(x.rows, dims, spread, &mut r),
+        Start::Given(m) => given(&m, x.rows, dims),
+    }
+}
+
+fn given(m: &Matrix, rows: usize, dims: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(y) => shaped(y, rows as int, dims as int),
+        Err(_) => true,
+    }
+{
+    check(&m)?;
+    if m.rows != rows || m.cols != dims {
+        return Err(Error::Shape);
+    }
+    copied(&m)
+}

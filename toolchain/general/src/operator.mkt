@@ -1,0 +1,173 @@
+use arena::get;
+use arena::put;
+use tree::blame;
+use agree::type_of;
+use agree::give;
+
+// The types of operators and conversions. Executable operators need two
+// operands of one type. A specification lifts each operand to `int`.
+
+fn ordered(kind: usize) -> bool {
+    return kind == 60 || kind == 62 || kind == scanner::LESS_EQ || kind == scanner::MORE_EQ;
+}
+
+fn logical(kind: usize) -> bool {
+    return kind == scanner::AND_AND || kind == scanner::OR_OR || kind == scanner::IMPLIES || kind == scanner::IFF;
+}
+
+fn shift(kind: usize) -> bool {
+    return kind == scanner::SHIFT_LEFT || kind == scanner::SHIFT_RIGHT || kind == scanner::WRAP_SHIFT;
+}
+
+fn exact(kind: usize) -> bool {
+    return kind == 43 || kind == 45 || kind == 42 || kind == 47 || kind == 37;
+}
+
+// The operator inside an assignment such as `+=`, or zero.
+pub fn compound(kind: usize) -> usize {
+    if kind == scanner::ADD_EQ { return 43; }
+    if kind == scanner::SUB_EQ { return 45; }
+    if kind == scanner::MUL_EQ { return 42; }
+    if kind == scanner::DIV_EQ { return 47; }
+    if kind == scanner::REM_EQ { return 37; }
+    if kind == scanner::AND_EQ { return 38; }
+    if kind == scanner::OR_EQ { return 124; }
+    if kind == scanner::XOR_EQ { return 94; }
+    if kind == scanner::SHL_EQ { return scanner::SHIFT_LEFT; }
+    if kind == scanner::SHR_EQ { return scanner::SHIFT_RIGHT; }
+    return 0;
+}
+
+fn base_of(m: &[usize], n: usize) -> usize { return types::base(&m, type_of(&m, n)); }
+
+fn never(m: &[usize], n: usize) -> bool { return types::tag(&m, type_of(&m, n)) == types::NEVER; }
+
+// Two operands of one type. The common type is the base of a refinement.
+fn same(m: &mut [usize], n: usize, left: usize, right: usize) -> usize {
+    if never(&m, right) { return base_of(&m, left); }
+    let a: usize = base_of(&m, left);
+    let b: usize = base_of(&m, right);
+    let fine: bool = types::unify(&mut m, a, b, 4096);
+    if !fine { blame(&mut m, faults::MISMATCH, n); }
+    return a;
+}
+
+// Equality in a specification compares integers of any types.
+fn alike(m: &mut [usize], n: usize, left: usize, right: usize) {
+    let a: usize = base_of(&m, left);
+    let b: usize = base_of(&m, right);
+    if types::whole(&m, a) && types::whole(&m, b) && !types::open(&m, a) && !types::open(&m, b) { return; }
+    let fine: bool = agree::fits(&mut m, a, b, true);
+    if !fine { blame(&mut m, faults::MISMATCH, n); }
+}
+
+// One comparison. `n` is the node to blame.
+pub fn compare(m: &mut Vec<usize>, n: usize, kind: usize, left: usize, right: usize) {
+    let logic: bool = mode::logic(&m, n);
+    if !logic {
+        let t: usize = same(&mut m, n, left, right);
+        if ordered(kind) && !types::whole(&m, t) && types::base_tag(&m, t) != types::F64 { blame(&mut m, faults::OPERAND, n); }
+        return;
+    }
+    if !ordered(kind) { alike(&mut m, n, left, right); return; }
+    if !types::whole(&m, type_of(&m, left)) || !types::whole(&m, type_of(&m, right)) { blame(&mut m, faults::OPERAND, n); }
+}
+
+fn arithmetic(m: &mut Vec<usize>, n: usize, kind: usize, left: usize, right: usize) uses alloc {
+    if mode::logic(&m, n) && exact(kind) {
+        if !types::whole(&m, type_of(&m, left)) || !types::whole(&m, type_of(&m, right)) { blame(&mut m, faults::OPERAND, n); }
+        give(&mut m, n, types::INT);
+        return;
+    }
+    if shift(kind) {
+        agree::want_scalar(&mut m, right, types::U32);
+        let t: usize = base_of(&m, left);
+        if !types::whole(&m, t) { blame(&mut m, faults::OPERAND, n); }
+        put(&mut m, n, tree::TYPE, t);
+        return;
+    }
+    let t: usize = same(&mut m, n, left, right);
+    let real: bool = types::base_tag(&m, t) == types::F64 && exact(kind) && kind != 37;
+    if !types::whole(&m, t) && !real { blame(&mut m, faults::OPERAND, n); }
+    put(&mut m, n, tree::TYPE, t);
+}
+
+pub fn combine(m: &mut Vec<usize>, n: usize, kind: usize, left: usize, right: usize) {
+    if logical(kind) {
+        if !mode::logic(&m, n) && (kind == scanner::IMPLIES || kind == scanner::IFF) { blame(&mut m, faults::SPEC_ONLY, n); }
+        agree::want_scalar(&mut m, left, types::BOOL);
+        agree::want_scalar(&mut m, right, types::BOOL);
+        give(&mut m, n, types::BOOL);
+        return;
+    }
+    if expression::comparison(kind) {
+        compare(&mut m, n, kind, left, right);
+        give(&mut m, n, types::BOOL);
+        return;
+    }
+    arithmetic(&mut m, n, kind, left, right);
+}
+
+// `a < b <= c` compares each operand with the one before it.
+pub fn chain(m: &mut Vec<usize>, n: usize) {
+    let mut left: usize = tree::first(&m, n);
+    let mut link: usize = tree::next(&m, left);
+    let mut fuel: usize = 256;
+    if !mode::logic(&m, n) { blame(&mut m, faults::COMPARISON, n); }
+    while link != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let right: usize = tree::first(&m, link);
+        let kind: usize = get(&m, link, tree::A);
+        compare(&mut m, link, kind, left, right);
+        left = right;
+        link = tree::next(&m, link);
+    }
+    give(&mut m, n, types::BOOL);
+}
+
+// A minus sign in front of a number belongs to the number.
+pub fn negative(m: &[usize], n: usize) -> bool {
+    let inner: usize = tree::first(&m, n);
+    let kind: usize = tree::kind(&m, inner);
+    return get(&m, n, tree::A) == 45 && get(&m, inner, tree::NOTE) == 0 && (kind == tree::NUMBER || kind == tree::FLOAT);
+}
+
+pub fn unary(m: &mut Vec<usize>, n: usize) {
+    let inner: usize = tree::first(&m, n);
+    let kind: usize = get(&m, n, tree::A);
+    let t: usize = base_of(&m, inner);
+    let tag: usize = get(&m, t, types::TAG);
+    if tag == types::NEVER { give(&mut m, n, types::NEVER); return; }
+    put(&mut m, n, tree::TYPE, t);
+    if kind == 33 {
+        if tag != types::BOOL && !types::whole(&m, t) { blame(&mut m, faults::OPERAND, n); }
+        return;
+    }
+    if tag == types::F64 {
+        if mode::logic(&m, n) { blame(&mut m, faults::OPERAND, n); }
+        return;
+    }
+    if !types::whole(&m, t) { blame(&mut m, faults::OPERAND, n); }
+    if mode::logic(&m, n) && !negative(&m, n) { give(&mut m, n, types::INT); }
+}
+
+// A conversion names its target. The settled source is looked at later.
+pub fn cast(m: &mut Vec<usize>, n: usize) {
+    let inner: usize = tree::first(&m, n);
+    let place: usize = tree::next(&m, inner);
+    let t: usize = resolve::of(&mut m, place, false, 4096);
+    let tag: usize = types::tag(&m, t);
+    let logic: bool = mode::logic(&m, n);
+    let wraps: bool = get(&m, n, tree::A) == 1;
+    let source: usize = types::base_tag(&m, type_of(&m, inner));
+    let real: bool = source == types::F64 && wraps && types::machine(tag) && !logic;
+    let mut fine: bool = types::machine(tag);
+    if tag == types::BIGINT || tag == types::BIGUINT { fine = !logic && !wraps; }
+    if tag == types::F64 { fine = !logic; }
+    if tag == types::INT || tag == types::NAT { fine = logic && !wraps; }
+    if !fine { blame(&mut m, faults::KIND, place); }
+    if !types::whole(&m, type_of(&m, inner)) && !real && source != types::NEVER { blame(&mut m, faults::OPERAND, n); }
+    put(&mut m, n, tree::TYPE, t);
+}

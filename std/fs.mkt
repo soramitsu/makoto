@@ -1,4 +1,16 @@
-use std::bytes::append;
+// Append a block to a buffer of a known size. The length test states the
+// result for the proof. It never fails. A lemma about the concatenation
+// or a postcondition with old(data) would copy the buffer for each block.
+fn extend(data: &mut Vec<u8>, block: &[u8], size: usize) -> bool
+    uses alloc
+    requires data.len() == size
+    ensures result ==> data.len() == size + block.len()
+{
+    let room = vec_try_reserve(&mut data, block.len());
+    if !room { return false; }
+    vec_extend_from_slice(&mut data, &block);
+    data.len() >= size && data.len() - size == block.len()
+}
 
 // A full buffer is not EOF. Probe again even when the input exactly
 // reaches the limit. The caller closes the handle on every return path.
@@ -26,7 +38,8 @@ fn read_stream(h: i64, limit: usize) -> Result<Vec<u8>, i64>
         if n > limit - data.len() {
             return Err(-27);
         }
-        let saved = append(&mut data, &buf[0..n]);
+        let size = data.len();
+        let saved = extend(&mut data, &buf[0..n], size);
         if !saved {
             return Err(-12);
         }

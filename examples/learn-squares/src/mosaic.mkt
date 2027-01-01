@@ -1,0 +1,315 @@
+use geometry::W;
+use geometry::D;
+use geometry::H;
+use geometry::Strip;
+use geometry::SCALE;
+
+#[derive(Copy)]
+pub struct Block {
+    pub tilted: usize, pub p: Strip, pub w: usize, pub h: usize, pub bonus: usize, pub delta: u64
+}
+
+fn max(a: usize, b: usize) -> usize { if a > b { a } else { b } }
+
+fn record(p: Strip, w: usize, best: &mut [Strip]) {
+    let n = geometry::capacity(p) as usize;
+    if n <= w*w { return; }
+    let r = n-w*w;
+    assert r < best.len();
+    if best[r].side == 0 || p.side < best[r].side { best[r] = p; }
+}
+
+fn pieces(w: usize, h: usize, out: &mut Vec<Block>) uses alloc {
+    let mut best: Vec<Strip> = vec_new();
+    assert vec_try_reserve(&mut best,64);
+    for i in 0usize..64 { vec_push(&mut best,geometry::empty()); }
+    let q = (w-h) as u64;
+    let m = w as u64;
+    let short = h as u64;
+    for a in 2u64..short+2 {
+        for b in 1u64..a+1 {
+            if a+b+q > 2*m { continue; }
+            let width = (2*m-a-b-q)*W;
+            for delta in 0u64..2 {
+                let t = width/(2*D)+1+delta;
+                for option in 0usize..6 {
+                    let mut p = geometry::plan(m,a,b+q,t,option);
+                    if p.side < m*W { continue; }
+                    p.top = q;
+                    p.b = b;
+                    p.side += (p.first+p.side+D)%2;
+                    if p.side >= (m+1)*SCALE { continue; }
+                    for c in 1u64..short+2 {
+                        if a+c > m+2 || b+c > short+2 { continue; }
+                        p.c = c;
+                        for d in 1u64..short+3-a {
+                            if b+d > m+2 || c+d+q > 2*m { continue; }
+                            p.d = d;
+                            record(p,w,&mut best);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut upper = W;
+    for i in 0usize..63 {
+        let r = 63-i;
+        let p = best[r];
+        if p.side == 0 { continue; }
+        let delta = p.side-m*W;
+        if delta >= upper { continue; }
+        upper = delta;
+        assert vec_try_reserve(&mut out,1);
+        vec_push(&mut out,Block { tilted: 0, p: p, w: w, h: h, bonus: r, delta: delta });
+    }
+}
+
+fn push(x: u64, y: u64, r: u64, out: &mut [u64], count: usize) -> usize {
+    if count*3 >= out.len() { return count; }
+    out[3*count] = x;
+    out[3*count+1] = y;
+    out[3*count+2] = r;
+    count+1
+}
+
+fn fill(x: u64, y: u64, w: usize, h: usize, out: &mut [u64], at: usize) -> usize {
+    let mut count = at;
+    for i in 0usize..w {
+        for j in 0usize..h {
+            count = push(x+(i as u64)*W+H,y+(j as u64)*W+H,H,&mut out,count);
+        }
+    }
+    count
+}
+
+// For each number of blocks and nominal width, height and surplus,
+// retain one chain minimizing its largest margin. A link owns no
+// geometry. It points back into the immutable preceding generation.
+#[derive(Copy)]
+pub struct Link {
+    pub x: usize, pub y: usize, pub bonus: usize, pub delta: u64,
+    pub prev: usize, pub code: usize
+}
+
+#[derive(Copy)]
+pub struct Plan { pub last: usize, pub count: usize, pub delta: u64 }
+
+fn add(chain: &mut Vec<Link>, p: Link) uses alloc {
+    assert vec_try_reserve(&mut chain,1);
+    vec_push(&mut chain,p);
+}
+
+// A gap in either direction suffices to separate two consecutive
+// blocks. Otherwise discard the leading upright corner of the second.
+fn offer(p: Link, id: usize, n: usize, best: &mut [Plan]) {
+    let mut k = max(p.x,p.y);
+    while k <= 31 {
+        let gaps = 2*k-p.x-p.y;
+        let lost = if gaps < n-1 { n-1-gaps } else { 0usize };
+        assert p.bonus > lost && p.bonus-lost <= 2*k;
+        let size = k*k+p.bonus-lost;
+        let at = if size > 1000 { 1000usize } else { size };
+        if best[at].delta > p.delta {
+            best[at] = Plan { last: id, count: n, delta: p.delta };
+        }
+        if lost == 0 { break; }
+        k += 1;
+    }
+}
+
+pub fn prepare(angles: &[ladder::Layout], out: &mut Vec<Block>, chain: &mut Vec<Link>, best: &mut Vec<Plan>) uses alloc {
+    let none = Plan { last: 0, count: 0, delta: W };
+    assert vec_try_reserve(&mut best,1001);
+    for i in 0usize..1001 { vec_push(&mut best,none); }
+    let mut all: Vec<Block> = vec_new();
+    for w in 2usize..32 {
+        for h in 2usize..w+1 { pieces(w,h,&mut all); }
+    }
+    assert vec_try_reserve(&mut out,all.len());
+    for i in 0usize..all.len() {
+        let p = all[i];
+        let mut skip = false;
+        for j in 0usize..out.len() {
+            let b = out[j];
+            if b.w <= p.w && b.h <= p.h && b.delta <= p.delta && b.bonus >= p.bonus {
+                skip = true; break;
+            }
+        }
+        if !skip { vec_push(&mut out,p); }
+    }
+    assert vec_try_reserve(&mut out,angles.len());
+    for i in 0usize..angles.len() {
+        let t = angles[i];
+        if t.c == 0 { continue; }
+        // Either turn the patch clockwise (SE at the origin), or
+        // leave it alone if it already has an upright SW corner.
+        let w = if t.a == 0 { t.h } else { t.w };
+        let h = if t.a == 0 { t.w } else { t.h };
+        vec_push(&mut out,Block { tilted: i+1, p: geometry::empty(), w: w, h: h,
+            bonus: ladder::bonus(i), delta: t.margin });
+    }
+    let mut index: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut index,65536);
+    for i in 0usize..65536 { vec_push(&mut index,0usize); }
+    add(&mut chain,Link { x: 0, y: 0, bonus: 0, delta: 0, prev: 0, code: 0 });
+    let mut begin = 0usize;
+    // Each block occupies at least two units in both directions.
+    for n in 1usize..16 {
+        let end = chain.len();
+        if end == begin { break; }
+        for i in begin..end {
+            let p = chain[i];
+            for j in 0usize..out.len() {
+                let b = out[j];
+                if p.x+p.y+b.w+b.h > 62 { continue; }
+                let delta = if p.delta >= b.delta { p.delta } else { b.delta };
+                let bonus = p.bonus+b.bonus;
+                for t in 0usize..2 {
+                    if t == 1 && (n == 1 || b.w == b.h) { continue; }
+                    if t == 1 && b.tilted > 0 && angles[b.tilted-1].a == 0 { continue; }
+                    let x = p.x+(if t == 0 { b.w } else { b.h });
+                    let y = p.y+(if t == 0 { b.h } else { b.w });
+                    if x > 31 || y > 31 { continue; }
+                    assert bonus < 64;
+                    let at = (x*32+y)*64+bonus;
+                    let prior_id = index[at];
+                    if prior_id >= end && chain[prior_id].delta <= delta { continue; }
+                    let next = Link { x: x, y: y, bonus: bonus, delta: delta, prev: i, code: j*2+t };
+                    if prior_id < end {
+                        index[at] = chain.len();
+                        add(&mut chain,next);
+                    } else { chain[prior_id] = next; }
+                }
+            }
+        }
+        for i in end..chain.len() { offer(chain[i],i,n,&mut best); }
+        begin = end;
+    }
+    // Reuse the same chain at larger sides or drop surplus cells.
+    for k in 2usize..32 {
+        for i in 0usize..2*k {
+            let r = 2*k-i;
+            let size = k*k+r;
+            if size > 1000 { continue; }
+            if r <= 2*k-2 {
+                let prior = best[(k-1)*(k-1)+r];
+                if prior.delta < best[size].delta { best[size] = prior; }
+            }
+            if r < 2*k && size < 1000 && best[size+1].delta < best[size].delta {
+                best[size] = best[size+1];
+            }
+        }
+    }
+}
+
+fn emit(angles: &[ladder::Layout], b: Block, x: u64, y: u64, t: usize, drop: bool, out: &mut [u64], at: usize) -> usize {
+    let mut cells = [0u64;3264];
+    if b.tilted > 0 {
+        let p = angles[b.tilted-1];
+        let n = ladder::patch(p,b.bonus,&mut cells);
+        let mut count = at;
+        let mut removed = false;
+        let turn = t == 1 || p.a == 0;
+        for j in 0usize..n {
+            let xx = if !turn { cells[3*j] } else { cells[3*j+1] };
+            let yy = if !turn { cells[3*j+1] } else { (p.w as u64)*W+b.delta-cells[3*j] };
+            if drop && xx == H && yy == H && cells[3*j+2] == H {
+                assert !removed;
+                removed = true; continue;
+            }
+            count = push(x+xx,y+yy,cells[3*j+2],&mut out,count);
+        }
+        assert removed == drop;
+        return count;
+    }
+    let n = b.w*b.w+b.bonus;
+    geometry::construct(b.p,&mut cells[0..3*n]);
+    let start = b.w*(b.w-b.h);
+    assert cells[3*start] == H && cells[3*start+1] == H && cells[3*start+2] == H;
+    let mut count = at;
+    for i in start..n {
+        if drop && i == start { continue; }
+        count = push(x+cells[3*i+t],y+cells[3*i+1-t],cells[3*i+2],&mut out,count);
+    }
+    count
+}
+
+#[derive(Copy)]
+struct Slot { x: u64, y: u64, w: usize, h: usize }
+
+// A separator is a zero-height or zero-width slot. The two off-diagonal
+// grids for every pair of slots have the same nominal sizes as their
+// Cartesian products. Shift only the coordinate on the later slot.
+fn append(slots: &mut [Slot], n: usize, w: usize, h: usize) {
+    let s = slots[n];
+    slots[n] = Slot { x: s.x, y: s.y, w: w, h: h };
+    slots[n+1] = Slot { x: s.x+(w as u64)*W, y: s.y+(h as u64)*W, w: 0, h: 0 };
+}
+
+pub fn improve(angles: &[ladder::Layout], k: usize, p: Plan, blocks: &[Block], chain: &[Link], cells: &mut [u64], incumbent: u64) -> u64 {
+    let side = (k as u64)*W+p.delta;
+    if side+8 >= incumbent { return incumbent; }
+    let mut gaps = [k-chain[p.last].x,k-chain[p.last].y];
+    let mut slots = [Slot { x: 0, y: 0, w: 0, h: 0 };34];
+    let mut n = 0usize;
+    let mut at = 0usize;
+    let mut id = p.last;
+    for i in 0usize..p.count {
+        let link = chain[id];
+        let b = blocks[link.code/2];
+        let t = link.code%2;
+        let drop = i > 0 && gaps[0]+gaps[1] == 0;
+        if i > 0 && !drop {
+            if gaps[0] > 0 { append(&mut slots,n,1,0); gaps[0] -= 1; }
+            else { append(&mut slots,n,0,1); gaps[1] -= 1; }
+            n += 1;
+        }
+        at = emit(&angles,b,slots[n].x,slots[n].y,t,drop,&mut cells,at);
+        if t == 0 { append(&mut slots,n,b.w,b.h); }
+        else { append(&mut slots,n,b.h,b.w); }
+        n += 1;
+        id = link.prev;
+    }
+    assert id == 0;
+    append(&mut slots,n,gaps[0],0);
+    append(&mut slots,n+1,0,gaps[1]);
+    n += 2;
+    assert slots[n].x == (k as u64)*W && slots[n].y == (k as u64)*W;
+    for i in 0usize..n {
+        for j in 0usize..i {
+            let a = slots[j];
+            let b = slots[i];
+            at = fill(a.x,b.y+p.delta,a.w,b.h,&mut cells,at);
+            at = fill(b.x+p.delta,a.y,b.w,a.h,&mut cells,at);
+        }
+    }
+    assert at*3 == cells.len();
+    assert geometry::valid(&cells,at,side);
+    side
+}
+
+#[test]
+fn chain_controls() uses alloc {
+    let angles: Vec<ladder::Layout> = vec_new();
+    let mut blocks: Vec<Block> = vec_new();
+    pieces(2,2,&mut blocks);
+    assert blocks.len() == 1 && blocks[0].bonus == 1;
+    let mut links: Vec<Link> = vec_new();
+    let delta = blocks[0].delta;
+    for i in 0usize..4 {
+        let prev = if i == 0 { 0usize } else { i-1 };
+        add(&mut links,Link { x: 2*i, y: 2*i, bonus: i, delta: delta, prev: prev, code: 0 });
+    }
+    let p = Plan { last: 2, count: 2, delta: delta };
+    let mut cells = [0u64;156];
+    let short = improve(&angles,4,p,&blocks,&links,&mut cells[0..51],5*SCALE);
+    assert short == 4*W+D+1 && geometry::valid(&cells[0..51],17,short);
+    let wide = improve(&angles,5,p,&blocks,&links,&mut cells[0..81],6*SCALE);
+    assert wide == 5*W+D+1 && geometry::valid(&cells[0..81],27,wide);
+    let three = Plan { last: 3, count: 3, delta: delta };
+    let side = improve(&angles,7,three,&blocks,&links,&mut cells,8*SCALE);
+    assert side == 7*W+D+1 && geometry::valid(&cells,52,side);
+    cells[3] = cells[0]; cells[4] = cells[1];
+    assert !geometry::valid(&cells,52,side);
+}

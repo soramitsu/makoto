@@ -1,0 +1,675 @@
+// Shared graph reader for canonical 3.1.0 exports. This is a parser,
+// not a proof checker. Use scope and the semantic passes on identical
+// bytes. On any failure discard the whole graph and its level tables.
+use levelread::Cursor;
+use levelread::Mapping;
+use levelread::number;
+use levelread::take;
+use universe::Levels;
+
+// tag 1 sort (level), 2 bound (index), 3 const (name, levels start/count),
+// 4 Pi and 5 lambda (domain, body, label), 6 app (fn, arg),
+// 7 let (type, value, body), 8 projection (target, typeName, index),
+// 9 nat and 10 string literal (bytes start/len, excluding quotes).
+// Level ids in terms and levels refer to universe::Levels.
+#[derive(Copy)]
+pub struct Term {
+    pub tag: usize,
+    pub x: usize,
+    pub y: usize,
+    pub z: usize,
+}
+
+// Names have a numeric suffix in start, or a string in bytes[start..]
+// stored exactly as escaped on the wire. Declaration 0 means undeclared.
+#[derive(Copy)]
+pub struct Name {
+    pub parent: usize,
+    pub start: usize,
+    pub len: usize,
+    pub decl: usize,
+    pub num: bool,
+    link: usize,
+}
+
+#[derive(Copy)]
+pub struct Rule {
+    pub ctor: usize,
+    pub nfields: usize,
+    pub rhs: usize,
+}
+
+#[derive(Copy)]
+pub struct Block {
+    pub first: usize,
+    pub nctors: usize,
+    pub nrecs: usize,
+    pub ntypes: usize,
+}
+
+// Decl tags follow scope.mkt. first/count refer to params. all/nall
+// and ctors/nctors refer to members. parent is the constructor's family
+// name and order is its zero-based position. Quotient kinds are encoded
+// as 1 type, 2 ctor, 3 lift, 4 ind.
+#[derive(Copy)]
+pub struct Decl {
+    pub tag: usize,
+    pub name: usize,
+    pub first: usize,
+    pub count: usize,
+    pub ty: usize,
+    pub value: usize,
+    pub group: usize,
+    pub nparams: usize,
+    pub nindices: usize,
+    pub nfields: usize,
+    pub nmotives: usize,
+    pub nminors: usize,
+    pub nested: usize,
+    pub order: usize,
+    pub parent: usize,
+    pub all: usize,
+    pub nall: usize,
+    pub ctors: usize,
+    pub nctors: usize,
+    pub rules: usize,
+    pub nrules: usize,
+    pub recursive: bool,
+    pub reflexive: bool,
+    pub k: bool,
+    pub quot: usize,
+}
+
+pub struct Graph {
+    pub terms: Vec<usize>,
+    pub levels: Vec<usize>,
+    pub decls: Vec<usize>,
+    pub params: Vec<usize>,
+    pub names: Vec<usize>,
+    pub bytes: Vec<u8>,
+    pub members: Vec<usize>,
+    pub blocks: Vec<usize>,
+    pub rules: Vec<usize>,
+    pub buckets: Vec<usize>,
+    pub line: usize,
+}
+
+
+fn blank(tag: usize, group: usize) -> Decl {
+    Decl { tag: tag, name: 0, first: 0, count: 0, ty: 0, value: 0, group: group,
+        nparams: 0, nindices: 0, nfields: 0, nmotives: 0, nminors: 0, nested: 0,
+        order: 0, parent: 0, all: 0, nall: 0, ctors: 0, nctors: 0, rules: 0,
+        nrules: 0, recursive: false, reflexive: false, k: false, quot: 0 }
+}
+
+const BUCKETS: usize = 131071;
+
+// Reject noncanonical escape spellings and malformed or overlong UTF-8.
+// The supported escapes denote control bytes, quote or backslash. Other
+// Unicode characters must be represented by their literal UTF-8 bytes.
+fn string(s: &[u8], p: &mut Cursor) -> Option<usize> {
+    if !take(&s,&mut p,b"\"") { return None; }
+    let start = p.at;
+    while p.at < s.len() {
+        let c = s[p.at];
+        p.at += 1;
+        if c == 34 { return Some(p.at-start-1); }
+        if c < 32 { return None; }
+        if c == 92 {
+            if p.at >= s.len() { return None; }
+            let e = s[p.at];
+            p.at += 1;
+            if e != 34 && e != 92 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 { return None; }
+        } else if c >= 128 {
+            if c < 194 || c >= 245 { return None; }
+            let bytes = if c < 224 { 1usize } else if c < 240 { 2usize } else { 3usize };
+            if bytes > s.len()-p.at { return None; }
+            let next = s[p.at];
+            if (c == 224 && next < 160) || (c == 237 && next > 159)
+                || (c == 240 && next < 144) || (c == 244 && next > 143) { return None; }
+            for i in 0usize..bytes {
+                let b = s[p.at];
+                if b < 128 || b > 191 { return None; }
+                p.at += 1;
+            }
+        }
+    }
+    None
+}
+
+fn store(g: &mut Graph, s: &[u8], p: &mut Cursor) -> Option<usize> uses alloc {
+    let start = p.at+1;
+    let len = string(&s,&mut p)?;
+    if g.bytes.len()+len > 134217728 || !vec_try_reserve(&mut g.bytes,len) { return None; }
+    for i in 0usize..len { vec_push(&mut g.bytes,s[start+i]); }
+    Some(len)
+}
+
+pub fn same_bytes(g: &Graph, a: usize, b: usize, n: usize) -> bool {
+    if a > g.bytes.len() || b > g.bytes.len() || n > g.bytes.len()-a || n > g.bytes.len()-b { return false; }
+    for i in 0usize..n {
+        if g.bytes[a+i] != g.bytes[b+i] { return false; }
+    }
+    true
+}
+
+fn read_name(g: &mut Graph, s: &[u8], p: &mut Cursor) -> Option<()> uses alloc {
+    let id = number(&s,&mut p)?;
+    if id != names(&g) || id > 2000000 { return None; }
+    let mut slot = Name { parent: 0, start: 0, len: 0, decl: 0, num: false, link: 0 };
+    if take(&s,&mut p,b",\"num\":{\"i\":") {
+        slot.num = true;
+        slot.start = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"pre\":") { return None; }
+        slot.parent = number(&s,&mut p)?;
+    } else {
+        if !take(&s,&mut p,b",\"str\":{\"pre\":") { return None; }
+        slot.parent = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"str\":") { return None; }
+        slot.start = g.bytes.len();
+        slot.len = store(&mut g,&s,&mut p)?;
+    }
+    if slot.parent >= id || !take(&s,&mut p,b"}}") { return None; }
+    let mut h = slot.parent;
+    if slot.num { h = h*257 + slot.start; }
+    for i in 0usize..slot.len { h = (h*257+(g.bytes[slot.start+i] as usize))%BUCKETS; }
+    h = h%BUCKETS;
+    slot.link = g.buckets[h];
+    let mut previous = slot.link;
+    let mut count = 0usize;
+    while previous != 0 {
+        if count >= 512 { return None; }
+        count += 1;
+        let other = name(&g,previous);
+        if slot.parent == other.parent && slot.num == other.num && slot.len == other.len {
+            if slot.num {
+                if slot.start == other.start { return None; }
+            } else if same_bytes(&g,slot.start,other.start,slot.len) { return None; }
+        }
+        previous = other.link;
+    }
+    g.buckets[h] = id;
+    push_name(&mut g,&slot)?;
+    Some(())
+}
+
+// Keep record vectors flat, as required by the pinned self-hosted seed.
+pub fn terms(g: &Graph) -> usize { g.terms.len()/4 }
+pub fn names(g: &Graph) -> usize { g.names.len()/6 }
+pub fn blocks(g: &Graph) -> usize { g.blocks.len()/4 }
+pub fn rules(g: &Graph) -> usize { g.rules.len()/3 }
+pub fn decls(g: &Graph) -> usize { g.decls.len()/25 }
+
+pub fn term(g: &Graph, id: usize) -> Term {
+    let i = id*4;
+    Term { tag: g.terms[i], x: g.terms[i+1], y: g.terms[i+2], z: g.terms[i+3] }
+}
+pub fn name(g: &Graph, id: usize) -> Name {
+    let i = id*6;
+    Name { parent: g.names[i], start: g.names[i+1], len: g.names[i+2],
+           decl: g.names[i+3], num: g.names[i+4] == 1, link: g.names[i+5] }
+}
+pub fn block(g: &Graph, id: usize) -> Block {
+    let i = id*4;
+    Block { first: g.blocks[i], nctors: g.blocks[i+1], nrecs: g.blocks[i+2], ntypes: g.blocks[i+3] }
+}
+pub fn rule(g: &Graph, id: usize) -> Rule {
+    let i = id*3;
+    Rule { ctor: g.rules[i], nfields: g.rules[i+1], rhs: g.rules[i+2] }
+}
+pub fn decl(g: &Graph, id: usize) -> Decl {
+    let i = id*25;
+    Decl { tag: g.decls[i], name: g.decls[i+1], first: g.decls[i+2], count: g.decls[i+3],
+           ty: g.decls[i+4], value: g.decls[i+5], group: g.decls[i+6], nparams: g.decls[i+7],
+           nindices: g.decls[i+8], nfields: g.decls[i+9], nmotives: g.decls[i+10],
+           nminors: g.decls[i+11], nested: g.decls[i+12], order: g.decls[i+13],
+           parent: g.decls[i+14], all: g.decls[i+15], nall: g.decls[i+16],
+           ctors: g.decls[i+17], nctors: g.decls[i+18], rules: g.decls[i+19],
+           nrules: g.decls[i+20], recursive: g.decls[i+21] == 1, reflexive: g.decls[i+22] == 1,
+           k: g.decls[i+23] == 1, quot: g.decls[i+24] }
+}
+fn push_name(g: &mut Graph, n: &Name) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut g.names,6) { return None; }
+    vec_push(&mut g.names,n.parent);
+    vec_push(&mut g.names,n.start);
+    vec_push(&mut g.names,n.len);
+    vec_push(&mut g.names,n.decl);
+    vec_push(&mut g.names,if n.num { 1usize } else { 0usize });
+    vec_push(&mut g.names,n.link);
+    Some(())
+}
+fn push_decl(g: &mut Graph, d: &Decl) -> Option<()> uses alloc {
+    if decls(&g) >= 2000001 || !vec_try_reserve(&mut g.decls,25) { return None; }
+    vec_push(&mut g.decls,d.tag);
+    vec_push(&mut g.decls,d.name);
+    vec_push(&mut g.decls,d.first);
+    vec_push(&mut g.decls,d.count);
+    vec_push(&mut g.decls,d.ty);
+    vec_push(&mut g.decls,d.value);
+    vec_push(&mut g.decls,d.group);
+    vec_push(&mut g.decls,d.nparams);
+    vec_push(&mut g.decls,d.nindices);
+    vec_push(&mut g.decls,d.nfields);
+    vec_push(&mut g.decls,d.nmotives);
+    vec_push(&mut g.decls,d.nminors);
+    vec_push(&mut g.decls,d.nested);
+    vec_push(&mut g.decls,d.order);
+    vec_push(&mut g.decls,d.parent);
+    vec_push(&mut g.decls,d.all);
+    vec_push(&mut g.decls,d.nall);
+    vec_push(&mut g.decls,d.ctors);
+    vec_push(&mut g.decls,d.nctors);
+    vec_push(&mut g.decls,d.rules);
+    vec_push(&mut g.decls,d.nrules);
+    vec_push(&mut g.decls,if d.recursive { 1usize } else { 0usize });
+    vec_push(&mut g.decls,if d.reflexive { 1usize } else { 0usize });
+    vec_push(&mut g.decls,if d.k { 1usize } else { 0usize });
+    vec_push(&mut g.decls,d.quot);
+    Some(())
+}
+pub fn initialize(g: &mut Graph) -> Option<()> uses alloc {
+    if g.names.len() != 0 || g.terms.len() != 0 || g.decls.len() != 0
+        || g.levels.len() != 0 || g.params.len() != 0 || g.blocks.len() != 0
+        || g.members.len() != 0 || g.rules.len() != 0 || g.buckets.len() != 0
+        || g.bytes.len() != 0 || g.line != 0
+        || !vec_try_reserve(&mut g.buckets,BUCKETS) || !vec_try_reserve(&mut g.blocks,4) { return None; }
+    for i in 0usize..BUCKETS { vec_push(&mut g.buckets,0); }
+    let no_name = Name { parent: 0, start: 0, len: 0, decl: 0, num: false, link: 0 };
+    let no_decl = blank(0,0);
+    push_name(&mut g,&no_name)?;
+    push_decl(&mut g,&no_decl)?;
+    for i in 0usize..4 { vec_push(&mut g.blocks,0); }
+    Some(())
+}
+
+fn boolean(s: &[u8], p: &mut Cursor) -> Option<bool> {
+    if take(&s,&mut p,b"true") { return Some(true); }
+    if take(&s,&mut p,b"false") { return Some(false); }
+    None
+}
+
+fn ref_id(s: &[u8], p: &mut Cursor, limit: usize) -> Option<usize> {
+    let id = number(&s,&mut p)?;
+    if id >= limit { return None; }
+    Some(id)
+}
+
+fn named(s: &[u8], p: &mut Cursor, limit: usize) -> Option<usize> {
+    let id = ref_id(&s,&mut p,limit)?;
+    if id == 0 { return None; }
+    Some(id)
+}
+
+fn binder(g: &Graph, s: &[u8], p: &mut Cursor, tag: usize) -> Option<Term> {
+    if tag == 7 {
+        if !take(&s,&mut p,b"{\"body\":") { return None; }
+    } else {
+        if !take(&s,&mut p,b"{\"binderInfo\":") { return None; }
+        if !take(&s,&mut p,b"\"default\"") && !take(&s,&mut p,b"\"implicit\"")
+            && !take(&s,&mut p,b"\"instImplicit\"") && !take(&s,&mut p,b"\"strictImplicit\"") { return None; }
+        if !take(&s,&mut p,b",\"body\":") { return None; }
+    }
+    let body = ref_id(&s,&mut p,terms(&g))?;
+    if !take(&s,&mut p,b",\"name\":") { return None; }
+    let label = ref_id(&s,&mut p,names(&g))?;
+    if tag == 7 {
+        if !take(&s,&mut p,b",\"nondep\":") { return None; }
+        let nondep = boolean(&s,&mut p)?;
+    }
+    if !take(&s,&mut p,b",\"type\":") { return None; }
+    let ty = ref_id(&s,&mut p,terms(&g))?;
+    let mut t = Term { tag: tag, x: ty, y: body, z: label };
+    if tag == 7 {
+        if !take(&s,&mut p,b",\"value\":") { return None; }
+        t.y = ref_id(&s,&mut p,terms(&g))?;
+        t.z = body;
+    }
+    if !take(&s,&mut p,b"}") { return None; }
+    Some(t)
+}
+
+fn level(s: &[u8], p: &mut Cursor, map: &Mapping) -> Option<usize> {
+    let raw = number(&s,&mut p)?;
+    levelread::lookup(&map,raw)
+}
+
+fn expr(g: &mut Graph, s: &[u8], p: &mut Cursor, map: &Mapping) -> Option<Term> uses alloc {
+    let mut t = Term { tag: 0, x: 0, y: 0, z: 0 };
+    let next = terms(&g);
+    if take(&s,&mut p,b"{\"ie\":") {
+        let index = number(&s,&mut p)?;
+        if index != next { return None; }
+        if take(&s,&mut p,b",\"sort\":") {
+            t.tag = 1;
+            t.x = level(&s,&mut p,&map)?;
+        } else if take(&s,&mut p,b",\"lam\":") {
+            return binder(&g,&s,&mut p,5);
+        } else if take(&s,&mut p,b",\"letE\":") {
+            return binder(&g,&s,&mut p,7);
+        } else if take(&s,&mut p,b",\"proj\":{\"idx\":") {
+            t.tag = 8;
+            t.z = number(&s,&mut p)?;
+            if !take(&s,&mut p,b",\"struct\":") { return None; }
+            t.x = ref_id(&s,&mut p,next)?;
+            if !take(&s,&mut p,b",\"typeName\":") { return None; }
+            t.y = named(&s,&mut p,names(&g))?;
+            if !take(&s,&mut p,b"}") { return None; }
+        } else {
+            if take(&s,&mut p,b",\"natVal\":") { t.tag = 9; }
+            else if take(&s,&mut p,b",\"strVal\":") { t.tag = 10; }
+            else { return None; }
+            t.x = g.bytes.len();
+            t.y = store(&mut g,&s,&mut p)?;
+            if t.tag == 9 {
+                if t.y == 0 || (t.y > 1 && g.bytes[t.x] == 48) { return None; }
+                for j in 0usize..t.y {
+                    let b = g.bytes[t.x+j];
+                    if b < 48 || b > 57 { return None; }
+                }
+            }
+        }
+        return Some(t);
+    }
+    if take(&s,&mut p,b"{\"app\":{\"arg\":") {
+        t.tag = 6;
+        t.y = ref_id(&s,&mut p,next)?;
+        if !take(&s,&mut p,b",\"fn\":") { return None; }
+        t.x = ref_id(&s,&mut p,next)?;
+        if !take(&s,&mut p,b"}") { return None; }
+    } else if take(&s,&mut p,b"{\"bvar\":") {
+        t.tag = 2;
+        t.x = number(&s,&mut p)?;
+    } else if take(&s,&mut p,b"{\"const\":{\"name\":") {
+        t.tag = 3;
+        t.x = named(&s,&mut p,names(&g))?;
+        if !take(&s,&mut p,b",\"us\":[") { return None; }
+        t.y = g.levels.len();
+        if !take(&s,&mut p,b"]") {
+            while true {
+                let id = level(&s,&mut p,&map)?;
+                if t.z >= 31 || g.levels.len() >= 64000000 || !vec_try_reserve(&mut g.levels,1) { return None; }
+                vec_push(&mut g.levels,id);
+                t.z += 1;
+                if take(&s,&mut p,b"]") { break; }
+                if !take(&s,&mut p,b",") { return None; }
+            }
+        }
+        if !take(&s,&mut p,b"}") { return None; }
+    } else if take(&s,&mut p,b"{\"forallE\":") {
+        let pi = binder(&g,&s,&mut p,4)?;
+        t = pi;
+    } else { return None; }
+    if !take(&s,&mut p,b",\"ie\":") { return None; }
+    let id = number(&s,&mut p)?;
+    if id != next { return None; }
+    Some(t)
+}
+
+fn list(s: &[u8], p: &mut Cursor, limit: usize, out: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let at = out.len();
+    if take(&s,&mut p,b"]") { return Some(0usize); }
+    while true {
+        let id = named(&s,&mut p,limit)?;
+        if out.len() >= 4000000 || !vec_try_reserve(&mut out,1) { return None; }
+        vec_push(&mut out,id);
+        if take(&s,&mut p,b"]") { break; }
+        if !take(&s,&mut p,b",") { return None; }
+    }
+    Some(out.len()-at)
+}
+
+fn read_rules(g: &mut Graph, s: &[u8], p: &mut Cursor) -> Option<()> uses alloc {
+    if !take(&s,&mut p,b",\"rules\":[") { return None; }
+    if take(&s,&mut p,b"]") { return Some(()); }
+    while true {
+        if !take(&s,&mut p,b"{\"ctor\":") { return None; }
+        let ctor = named(&s,&mut p,names(&g))?;
+        if !take(&s,&mut p,b",\"nfields\":") { return None; }
+        let fields = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"rhs\":") { return None; }
+        let rhs = ref_id(&s,&mut p,terms(&g))?;
+        if !take(&s,&mut p,b"}") || rules(&g) >= 2000000 || !vec_try_reserve(&mut g.rules,3) { return None; }
+        vec_push(&mut g.rules,ctor);
+        vec_push(&mut g.rules,fields);
+        vec_push(&mut g.rules,rhs);
+        if take(&s,&mut p,b"]") { return Some(()); }
+        if !take(&s,&mut p,b",") { return None; }
+    }
+    None
+}
+
+fn declaration(g: &mut Graph, s: &[u8], p: &mut Cursor, kind: usize, group: usize) -> Option<()> uses alloc {
+    let mut d = blank(kind,group);
+    let limit = names(&g);
+    if kind == 1 {
+        if !take(&s,&mut p,b"{\"isUnsafe\":false") { return None; }
+    } else if kind == 2 {
+        if !take(&s,&mut p,b"{\"kind\":") { return None; }
+        if take(&s,&mut p,b"\"type\"") { d.quot = 1; }
+        else if take(&s,&mut p,b"\"ctor\"") { d.quot = 2; }
+        else if take(&s,&mut p,b"\"lift\"") { d.quot = 3; }
+        else if take(&s,&mut p,b"\"ind\"") { d.quot = 4; }
+        else { return None; }
+    } else if kind == 6 {
+        if !take(&s,&mut p,b"{\"cidx\":") { return None; }
+        d.order = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"induct\":") { return None; }
+        d.parent = named(&s,&mut p,limit)?;
+        if !take(&s,&mut p,b",\"isUnsafe\":false") { return None; }
+    } else {
+        if !take(&s,&mut p,b"{\"all\":[") { return None; }
+        d.all = g.members.len();
+        d.nall = list(&s,&mut p,limit,&mut g.members)?;
+        if kind == 3 {
+            if !take(&s,&mut p,b",\"hints\":") { return None; }
+            if take(&s,&mut p,b"{\"regular\":") {
+                let weight = number(&s,&mut p)?;
+                if !take(&s,&mut p,b"}") { return None; }
+            } else if !take(&s,&mut p,b"\"abbrev\"") && !take(&s,&mut p,b"\"opaque\"") { return None; }
+        }
+        if kind == 8 {
+            if !take(&s,&mut p,b",\"ctors\":[") { return None; }
+            d.ctors = g.members.len();
+            d.nctors = list(&s,&mut p,limit,&mut g.members)?;
+            if !take(&s,&mut p,b",\"isRec\":") { return None; }
+            d.recursive = boolean(&s,&mut p)?;
+            if !take(&s,&mut p,b",\"isReflexive\":") { return None; }
+            d.reflexive = boolean(&s,&mut p)?;
+        }
+        if (kind == 4 || kind >= 7) && !take(&s,&mut p,b",\"isUnsafe\":false") { return None; }
+        if kind == 7 {
+            if !take(&s,&mut p,b",\"k\":") { return None; }
+            d.k = boolean(&s,&mut p)?;
+        }
+    }
+    if !take(&s,&mut p,b",\"levelParams\":[") { return None; }
+    d.first = g.params.len();
+    d.count = list(&s,&mut p,limit,&mut g.params)?;
+    if d.count > 31 || !take(&s,&mut p,b",\"name\":") { return None; }
+    for i in 0usize..d.count {
+        for j in 0usize..i {
+            if g.params[d.first+i] == g.params[d.first+j] { return None; }
+        }
+    }
+    d.name = named(&s,&mut p,limit)?;
+    if g.names[d.name*6+3] != 0 { return None; }
+    if kind == 6 {
+        if !take(&s,&mut p,b",\"numFields\":") { return None; }
+        d.nfields = number(&s,&mut p)?;
+    } else if kind >= 7 {
+        if !take(&s,&mut p,b",\"numIndices\":") { return None; }
+        d.nindices = number(&s,&mut p)?;
+        if kind == 8 {
+            if !take(&s,&mut p,b",\"numNested\":") { return None; }
+            d.nested = number(&s,&mut p)?;
+        } else {
+            if !take(&s,&mut p,b",\"numMinors\":") { return None; }
+            d.nminors = number(&s,&mut p)?;
+            if !take(&s,&mut p,b",\"numMotives\":") { return None; }
+            d.nmotives = number(&s,&mut p)?;
+        }
+    }
+    if kind >= 6 {
+        if !take(&s,&mut p,b",\"numParams\":") { return None; }
+        d.nparams = number(&s,&mut p)?;
+    }
+    if kind == 7 {
+        d.rules = rules(&g);
+        read_rules(&mut g,&s,&mut p)?;
+        d.nrules = rules(&g)-d.rules;
+    }
+    if kind == 3 && !take(&s,&mut p,b",\"safety\":\"safe\"") { return None; }
+    if !take(&s,&mut p,b",\"type\":") { return None; }
+    d.ty = ref_id(&s,&mut p,terms(&g))?;
+    if kind >= 3 && kind <= 5 {
+        if !take(&s,&mut p,b",\"value\":") { return None; }
+        d.value = ref_id(&s,&mut p,terms(&g))?;
+    }
+    if !take(&s,&mut p,b"}") { return None; }
+    let id = decls(&g);
+    g.names[d.name*6+3] = id;
+    push_decl(&mut g,&d)
+}
+
+fn group(g: &mut Graph, s: &[u8], p: &mut Cursor, kind: usize, id: usize) -> Option<usize> uses alloc {
+    if take(&s,&mut p,b"]") { return Some(0usize); }
+    let at = decls(&g);
+    while true {
+        declaration(&mut g,&s,&mut p,kind,id)?;
+        if take(&s,&mut p,b"]") { break; }
+        if !take(&s,&mut p,b",") { return None; }
+    }
+    Some(decls(&g)-at)
+}
+
+pub fn record(g: &mut Graph, s: &[u8], map: &mut Mapping, l: &mut Levels) -> Option<()> uses alloc {
+    if names(&g) == 0 || g.buckets.len() != BUCKETS || s.len() < 8 || s.len() > 4096 { return None; }
+    let mut p = Cursor { at: 0 };
+    if take(&s,&mut p,b"{\"in\":") {
+        read_name(&mut g,&s,&mut p)?;
+        if p.at != s.len() { return None; }
+        return Some(());
+    }
+    if take(&s,&mut p,b"{\"il\":") {
+        if !levelread::record(&mut map,&mut l,names(&g)-1,&s) { return None; }
+        return Some(());
+    }
+    if take(&s,&mut p,b"{\"inductive\":{\"ctors\":[") {
+        let id = blocks(&g);
+        let start = decls(&g);
+        let nc = group(&mut g,&s,&mut p,6,id)?;
+        if !take(&s,&mut p,b",\"recs\":[") { return None; }
+        let nr = group(&mut g,&s,&mut p,7,id)?;
+        if !take(&s,&mut p,b",\"types\":[") { return None; }
+        let nt = group(&mut g,&s,&mut p,8,id)?;
+        if nt == 0 || !take(&s,&mut p,b"}") || !vec_try_reserve(&mut g.blocks,4) { return None; }
+        vec_push(&mut g.blocks,start);
+        vec_push(&mut g.blocks,nc);
+        vec_push(&mut g.blocks,nr);
+        vec_push(&mut g.blocks,nt);
+    } else {
+        let mut kind = 0usize;
+        if take(&s,&mut p,b"{\"axiom\":") { kind = 1; }
+        else if take(&s,&mut p,b"{\"quot\":") { kind = 2; }
+        else if take(&s,&mut p,b"{\"def\":") { kind = 3; }
+        else if take(&s,&mut p,b"{\"opaque\":") { kind = 4; }
+        else if take(&s,&mut p,b"{\"thm\":") { kind = 5; }
+        if kind != 0 {
+            declaration(&mut g,&s,&mut p,kind,0)?;
+        } else {
+            let t = expr(&mut g,&s,&mut p,&map)?;
+            if terms(&g) >= 25000000 || !vec_try_reserve(&mut g.terms,4) { return None; }
+            vec_push(&mut g.terms,t.tag);
+            vec_push(&mut g.terms,t.x);
+            vec_push(&mut g.terms,t.y);
+            vec_push(&mut g.terms,t.z);
+        }
+    }
+    if !take(&s,&mut p,b"}") || p.at != s.len() { return None; }
+    Some(())
+}
+
+pub fn read(fd: i64, g: &mut Graph, map: &mut Mapping, l: &mut Levels) -> Option<()> uses fs, alloc {
+    if levelread::size(&map) != 1 { return None; }
+    initialize(&mut g)?;
+    let mut chunk = [0u8;32768];
+    let mut line = [0u8;4096];
+    let mut used = 0usize;
+    while true {
+        let got = os_read(fd,&mut chunk,0,32768);
+        if got < 0 { return None; }
+        if got == 0 { break; }
+        let n = got as usize;
+        let mut pos = 0usize;
+        while pos < n {
+            let first = pos;
+            while pos < n && chunk[pos] != 10 { pos += 1; }
+            let width = pos-first;
+            if width > line.len()-used { return None; }
+            for i in 0usize..width { line[used+i] = chunk[first+i]; }
+            used += width;
+            if pos < n {
+                g.line += 1;
+                if g.line == 1 {
+                    let mut p = Cursor { at: 0 };
+                    if !take(&line[0..used],&mut p,b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}")
+                        || p.at != used { return None; }
+                } else {
+                    record(&mut g,&line[0..used],&mut map,&mut l)?;
+                }
+                used = 0;
+                pos += 1;
+            }
+        }
+    }
+    if used != 0 || decls(&g) == 1 { return None; }
+    for i in 0usize..terms(&g) {
+        let t = term(&g,i);
+        if t.tag == 3 {
+            let n = name(&g,t.x);
+            if n.decl == 0 || g.decls[25*n.decl+3] != t.z { return None; }
+        } else if t.tag == 8 {
+            let n = name(&g,t.y);
+            if n.decl == 0 || g.decls[25*n.decl] != 8 { return None; }
+        }
+    }
+    Some(())
+}
+
+// Source declarations are appended only after the external graph has
+// been read. They have fresh ids, no universes and no inductive metadata.
+// Keep their names outside the import table. An external identifier can
+// never resolve to a name added by a source file.
+pub fn imported(g: &Graph, parent: usize, s: &[u8]) -> Option<usize> {
+    if s.len() == 0 { return None; }
+    let mut h = parent;
+    for i in 0usize..s.len() { h = (h*257+(s[i] as usize))%BUCKETS; }
+    let mut id = g.buckets[h];
+    while id != 0 {
+        let a = name(&g,id);
+        if !a.num && a.parent == parent && a.len == s.len() {
+            let mut ok = true;
+            for i in 0usize..s.len() { if g.bytes[a.start+i] != s[i] { ok = false; } }
+            if ok { return Some(id); }
+        }
+        id = a.link;
+    }
+    None
+}
+
+pub fn define(g: &mut Graph, s: &[u8], ty: usize, body: usize, sealed: bool) -> Option<usize> uses alloc {
+    let id = names(&g);
+    let start = g.bytes.len();
+    if id > 2000000 || ty >= terms(&g) || body >= terms(&g)
+        || !vec_try_reserve(&mut g.bytes,s.len()+1) { return None; }
+    vec_push(&mut g.bytes,36u8);
+    for i in 0usize..s.len() { vec_push(&mut g.bytes,s[i]); }
+    let label = Name { parent: 0, start: start, len: s.len()+1, decl: decls(&g), num: false, link: 0 };
+    push_name(&mut g,&label)?;
+    let mut d = blank(if sealed { 5usize } else { 3usize },0);
+    d.name = id;
+    d.ty = ty;
+    d.value = body;
+    push_decl(&mut g,&d)?;
+    Some(id)
+}

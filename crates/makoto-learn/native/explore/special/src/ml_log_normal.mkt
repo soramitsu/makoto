@@ -1,0 +1,67 @@
+use ml_erf::normal_tail;
+use ml_extended::{Tail, exactly, ln_extended, logarithm, over, rounded, whole};
+use ml_igamma::shape;
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+
+fn valid(mu: f64, sigma: f64) -> bool {
+    f64_abs(mu) <= 1e100 && shape(sigma)
+}
+
+/// `(ln x - mu) / sigma` for finite `x > 0`.
+fn standard(x: f64, mu: f64, sigma: f64) -> Pair {
+    pair_div(pair_add(ln_extended(exactly(x)), exactly(-mu)), exactly(sigma))
+}
+
+fn density(x: f64, mu: f64, sigma: f64) -> Tail {
+    if x <= 0.0 || x == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    over(over(ml_normal::density(standard(x, mu, sigma)), sigma), x)
+}
+
+fn tail(x: f64, mu: f64, sigma: f64, upper: bool) -> f64 {
+    if x != x || !valid(mu, sigma) {
+        return NAN;
+    }
+    if x <= 0.0 || x == INFINITY {
+        return rounded(whole((x <= 0.0) == upper));
+    }
+    rounded(normal_tail(standard(x, mu, sigma), upper))
+}
+
+pub fn pdf(x: f64, mu: f64, sigma: f64) -> f64 {
+    if x != x || !valid(mu, sigma) { NAN } else { rounded(density(x, mu, sigma)) }
+}
+
+pub fn ln_pdf(x: f64, mu: f64, sigma: f64) -> f64 {
+    if x != x || !valid(mu, sigma) { NAN } else { logarithm(density(x, mu, sigma)) }
+}
+
+pub fn cdf(x: f64, mu: f64, sigma: f64) -> f64 {
+    tail(x, mu, sigma, false)
+}
+
+pub fn sf(x: f64, mu: f64, sigma: f64) -> f64 {
+    tail(x, mu, sigma, true)
+}
+
+/// `e^(mu + s z)` for the `z` with the probability `q` above it.
+fn either_quantile(q: f64, mu: f64, sigma: f64, s: f64) -> f64 {
+    if !(valid(mu, sigma) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 {
+        return if (q == 0.0) == (s > 0.0) { INFINITY } else { 0.0 };
+    }
+    let z = pair_mul(ml_normal::extended_sf_quantile(q), exactly(s));
+    rounded(Tail { log: pair_add(exactly(mu), z), factor: exactly(1.0) })
+}
+
+pub fn quantile(p: f64, mu: f64, sigma: f64) -> f64 {
+    either_quantile(p, mu, sigma, -sigma)
+}
+
+pub fn sf_quantile(q: f64, mu: f64, sigma: f64) -> f64 {
+    either_quantile(q, mu, sigma, sigma)
+}

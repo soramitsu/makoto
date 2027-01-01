@@ -1,0 +1,331 @@
+// Two triangulations. T keeps 2--3. Removing 0--1 in Q exposes
+// 0--3--1--4. The color classes are {0,1,2}, {3,4} and singletons,
+// with one additional pair {5,6} when the order is thirteen.
+const W: usize = 13;
+const SIDE: usize = 169;
+
+fn word(rng: &mut [u64]) -> u64 {
+    let state = rng[0] +% 0x9e3779b97f4a7c15;
+    rng[0] = state;
+    let a = (state ^ (state >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+fn face(t: &mut [usize], p: usize, x: usize, y: usize, z: usize) {
+    t[p+W*x+y] = z+1;
+    t[p+W*y+z] = x+1;
+    t[p+W*z+x] = y+1;
+}
+
+fn start(t: &mut [usize], n: usize) {
+    for i in 0usize..2*SIDE { t[i] = 0; }
+    for p in 0usize..2 {
+        let x = if p == 0 { 5usize } else { 3usize };
+        for i in 0usize..n-2 {
+            let j = (i+1)%(n-2);
+            let a = if i < x { i } else { i+2 };
+            let b = if j < x { j } else { j+2 };
+            face(&mut t,p*SIDE,x,a,b);
+            face(&mut t,p*SIDE,x+1,b,a);
+        }
+    }
+}
+
+fn keep(p: usize, x: usize, y: usize) -> bool {
+    if p == 0 { return (x == 2 && y == 3) || (x == 3 && y == 2); }
+    (x < 2 && (y < 2 || y == 3 || y == 4)) || (y < 2 && (x == 3 || x == 4))
+}
+
+fn conflict(n: usize, p: usize, x: usize, y: usize) -> usize {
+    if (x < 3 && y < 3 && (p == 0 || x == 2 || y == 2)) ||
+       (x+y == 7 && x >= 3 && y >= 3) ||
+       (n == 13 && x+y == 11 && x >= 5 && y >= 5) { return 1; }
+    0
+}
+
+fn penalty(t: &[usize], n: usize, p: usize, x: usize, y: usize) -> usize {
+    let overlap = if t[SIDE-p+x*W+y] != 0 { 1usize } else { 0usize };
+    overlap+conflict(n,p,x,y)
+}
+
+fn search(t: &mut [usize], n: usize, seed: u64) -> usize {
+    let mut rng = [seed];
+    start(&mut t,n);
+    let mut cost = 0usize;
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if t[W*i+j] != 0 { cost += penalty(&t,n,0,i,j); }
+            if t[SIDE+W*i+j] != 0 { cost += conflict(n,SIDE,i,j); }
+        }
+    }
+    let mut minimum = cost;
+    for step in 0usize..150000 {
+        let v = (word(&mut rng) % ((2*n*n) as u64)) as usize;
+        let p = v/(n*n)*SIDE;
+        let x = (v/n)%n;
+        let y = v%n;
+        if t[p+W*x+y] == 0 || keep(p,x,y) { continue; }
+        let a = t[p+W*x+y]-1;
+        let b = t[p+W*y+x]-1;
+        if t[p+W*a+b] != 0 { continue; }
+        let loses = penalty(&t,n,p,x,y);
+        let gains = penalty(&t,n,p,a,b);
+        if gains > loses {
+            let heat = 1+(149999-step)*100/150000;
+            if word(&mut rng)%50000 >= ((heat*heat/(gains-loses)) as u64) { continue; }
+        }
+        t[p+W*x+y] = 0;
+        t[p+W*y+x] = 0;
+        face(&mut t,p,a,x,b);
+        face(&mut t,p,b,y,a);
+        cost = cost+gains-loses;
+        if cost < minimum { minimum = cost; }
+        if cost == 0 { break; }
+    }
+    minimum
+}
+
+fn sphere(t: &[usize], n: usize) -> bool {
+    let mut arcs = 0usize;
+    let mut reached = [0usize;13];
+    reached[0] = 1;
+    for x in 0usize..n {
+        let mut degree = 0usize;
+        let mut first = n;
+        for y in 0usize..n {
+            if t[x*W+y] == 0 { continue; }
+            let z = t[x*W+y]-1;
+            if x == y || z >= n || z == x || z == y || t[y*W+x] == 0 ||
+               t[y*W+z] != x+1 || t[z*W+x] != y+1 { return false; }
+            degree += 1;
+            first = y;
+        }
+        if degree < 3 { return false; }
+        arcs += degree;
+        let mut y = first;
+        for j in 0usize..degree {
+            if t[x*W+y] == 0 || t[x*W+y] > n { return false; }
+            y = t[x*W+y]-1;
+            if y == first && j+1 != degree { return false; }
+        }
+        if y != first { return false; }
+    }
+    for turn in 0usize..n {
+        for x in 0usize..n {
+            for y in 0usize..n {
+                if reached[x] == 1 && t[x*W+y] != 0 { reached[y] = 1; }
+            }
+        }
+    }
+    for x in 0usize..n { if reached[x] == 0 { return false; } }
+    arcs == 6*n-12
+}
+
+fn valid(t: &[usize], n: usize) -> bool {
+    if n < 12 || n > 13 || t.len() != 2*SIDE { return false; }
+    if !sphere(&t[0..SIDE],n) || !sphere(&t[SIDE..2*SIDE],n) { return false; }
+    if t[2*W+3] == 0 || t[SIDE+1] != 4 || t[SIDE+W] != 5 { return false; }
+    let labels = [0usize,0,0,1,1,2,2,3,4,5,6,7,8];
+    for i in 0usize..n {
+        for j in 0usize..i {
+            let e = W*i+j;
+            if t[e] != 0 && t[SIDE+e] != 0 { return false; }
+            if (t[e] != 0 || t[SIDE+e] != 0) && i != 1 && labels[i] == labels[j] {
+                if n == 13 || i != 6 || j != 5 { return false; }
+            }
+        }
+    }
+    true
+}
+
+// The same two exterior patches as ../small/main.mkt, attached to a
+// smaller host. A bit at position j identifies neighbor j in its row.
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn attach(g: &mut [u64], patch: &[u64], outer: &[usize]) {
+    for i in 0usize..patch.len() {
+        let x = if i < 10 { i+13 } else { outer[i-10] };
+        for j in 0usize..patch.len() {
+            let y = if j < 10 { j+13 } else { outer[j-10] };
+            if (patch[i] & bit(j)) != 0 { g[x] = g[x] | bit(y); }
+        }
+    }
+}
+
+fn layers(a: &mut [u64], b: &mut [u64]) {
+    let mut t = [0usize;338];
+    assert search(&mut t,13,1) == 0 && valid(&t,13);
+    for i in 0usize..13 {
+        for j in 0usize..13 {
+            if t[i*W+j] != 0 { a[i] = a[i] | bit(j); }
+            if t[SIDE+i*W+j] != 0 { b[i] = b[i] | bit(j); }
+        }
+    }
+    let x = [560u64,3520,392,404,937,3025,3362,2366,766,305,2114,1250];
+    let y = [6606u64,45,9843,3107,9220,1038,645,4673,6145,12484,14396,5385,12161,5652];
+    let ab = [2usize,3];
+    let quad = [0usize,3,1,4];
+    attach(&mut a,&x,&ab);
+    attach(&mut b,&y,&quad);
+    b[0] = b[0] ^ bit(1);
+    b[1] = b[1] ^ bit(0);
+}
+
+fn alternate(a: &[u64], b: &[u64], colors: &mut [usize], i: usize, used: usize) -> bool {
+    if i == 23 { return used == 9; }
+    let mut taken = 0u64;
+    for j in 0usize..i {
+        if ((a[i]|b[i])&bit(j)) != 0 { taken = taken | bit(colors[j]); }
+    }
+    for c in 0usize..9 {
+        if c > used { break; }
+        if (taken&bit(c)) != 0 { continue; }
+        colors[i] = c;
+        let next = if used == c { used+1 } else { used };
+        if alternate(&a,&b,&mut colors,i+1,next) { return true; }
+    }
+    false
+}
+
+fn connected(g: &[u64], mask: u64) -> bool {
+    if mask == 0 { return false; }
+    let mut seen = mask ^ (mask & (mask-1));
+    while seen != mask {
+        let prior = seen;
+        for v in 0usize..23 {
+            if (seen&bit(v)) != 0 { seen = seen | (g[v]&mask); }
+        }
+        if prior == seen { return false; }
+    }
+    true
+}
+
+fn line(name: &[u8], labels: &[usize]) uses io {
+    print_bytes(&name);
+    for i in 0usize..labels.len() { print_str(" "); print_uint(labels[i] as u64); }
+    println();
+}
+
+// Propose each nonseparating triangle as a face, then check its
+// incidences and all links before accepting the two spheres.
+fn output(graph: &[u64], first: bool, emit: bool) -> bool uses io {
+    let mut g = [0u64;23];
+    let full = bit(23)-1;
+    if graph.len() != 23 { return false; }
+    for i in 0usize..23 {
+        g[i] = graph[i];
+        if g[i] > full || (g[i]&bit(i)) != 0 { return false; }
+        for j in i+1..23 {
+            if ((g[i]&bit(j)) != 0) != ((graph[j]&bit(i)) != 0) { return false; }
+            if emit && (g[i]&bit(j)) != 0 {
+                let pair = [i,j];
+                line(b"edge",&pair);
+            }
+        }
+    }
+    if first {
+        if (g[10]&bit(14)) != 0 { return false; }
+        g[10] = g[10] | bit(14);
+        g[14] = g[14] | bit(10);
+        if emit { print_str("temporary 10 14\n"); }
+    }
+    if !connected(&g,full) { return false; }
+    let mut arcs = 0usize;
+    for i in 0usize..23 {
+        let mut ring = [0u64;23];
+        for j in 0usize..23 {
+            if (g[i]&bit(j)) == 0 { continue; }
+            arcs += 1;
+            let mut count = 0usize;
+            for k in 0usize..23 {
+                if (g[i]&g[j]&bit(k)) == 0 || !connected(&g,full^bit(i)^bit(j)^bit(k)) { continue; }
+                count += 1;
+                ring[j] = ring[j] | bit(k);
+                if emit && i < j && j < k {
+                    let triple = [i,j,k];
+                    line(b"face",&triple);
+                }
+            }
+            if count != 2 { return false; }
+        }
+        if !connected(&ring,g[i]) { return false; }
+    }
+    arcs == 126
+}
+
+fn proper(a: &[u64], b: &[u64], labels: &[usize]) -> bool {
+    let mut used = 0u64;
+    for i in 0usize..labels.len() {
+        if labels[i] >= 9 { return false; }
+        used = used | bit(labels[i]);
+        for j in 0usize..i {
+            if ((a[i]|b[i])&bit(j)) != 0 && labels[i] == labels[j] { return false; }
+        }
+    }
+    used == 511
+}
+
+fn verify(a: &[u64], b: &[u64], labels: &[usize]) -> bool uses io {
+    if labels.len() != 13 || !output(&a,true,false) || !output(&b,false,false) { return false; }
+    if !proper(&a,&b,&labels) || (b[10]&bit(14)) != 0 { return false; }
+    let host = bit(13)-1;
+    let mut arcs = 0usize;
+    let cycle = [14usize,17,19,16,22];
+    for i in 0usize..23 {
+        if (a[i]&b[i]) != 0 { return false; }
+        let g = a[i]|b[i];
+        let mut banned = 0u64;
+        let mut count = 0usize;
+        for j in 0usize..13 {
+            if (g&bit(j)) != 0 { banned = banned | bit(labels[j]); count += 1; }
+        }
+        if i < 13 { arcs += count; continue; }
+        if banned != 3 || count != 2 { return false; }
+        let mut missing = 0u64;
+        for j in 0usize..5 {
+            if cycle[j] == i { missing = bit(cycle[(j+1)%5])|bit(cycle[(j+4)%5]); }
+        }
+        if (g&((bit(23)-1)^host)) != ((bit(23)-1)^host^bit(i)^missing) { return false; }
+    }
+    arcs == 130
+}
+
+fn main() uses io {
+    let mut a = [0u64;23];
+    let mut b = [0u64;23];
+    let mut colors = [0usize;23];
+    let fixed = [0usize,0,0,1,1,2,2,3,4,5,6,7,8];
+    layers(&mut a,&mut b);
+    assert verify(&a,&b,&fixed);
+    assert alternate(&a,&b,&mut colors,0,0) && proper(&a,&b,&colors);
+    print_str("vertices 23\nhost 13\n");
+    line(b"fixed",&fixed);
+    line(b"alternate",&colors);
+    print_str("layer 1\n");
+    assert output(&a,true,true);
+    print_str("layer 2\n");
+    assert output(&b,false,true);
+}
+
+#[test]
+fn witness_and_mutations() uses io {
+    let mut a = [0u64;23];
+    let mut b = [0u64;23];
+    let mut colors = [0usize;23];
+    let mut fixed = [0usize,0,0,1,1,2,2,3,4,5,6,7,8];
+    layers(&mut a,&mut b);
+    assert verify(&a,&b,&fixed);
+    assert alternate(&a,&b,&mut colors,0,0) && proper(&a,&b,&colors);
+    colors[2] = colors[3];
+    assert !proper(&a,&b,&colors);
+    fixed[2] = 1;
+    assert !verify(&a,&b,&fixed);
+    fixed[2] = 0;
+    b[0] = b[0] | bit(1);
+    assert !verify(&a,&b,&fixed);
+    let mut t = [0usize;338];
+    assert search(&mut t,13,1) == 0 && valid(&t,13);
+    t[SIDE+1] = 0;
+    assert !valid(&t,13);
+}

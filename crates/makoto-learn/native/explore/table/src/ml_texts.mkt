@@ -1,0 +1,153 @@
+use ml_text::{before, equal, fits};
+use ml_vec::{copied, extend, filled, push};
+
+pub fn none() -> Texts {
+    Texts { bytes: vec_new(), spans: vec_new() }
+}
+
+pub fn span(t: &Texts, i: usize) -> Span {
+    if i < t.spans.len() {
+        let at = t.spans[i];
+        if at.start <= at.end && at.end <= t.bytes.len() {
+            return at;
+        }
+    }
+    Span { start: 0, end: 0 }
+}
+
+pub fn same(a: &Texts, i: usize, b: &Texts, j: usize) -> bool {
+    let x = span(&a, i);
+    let y = span(&b, j);
+    let length: usize = x.end - x.start;
+    if length != y.end - y.start {
+        return false;
+    }
+    if length == 0 {
+        return true;
+    }
+    equal(&a.bytes[x.start..x.end], &b.bytes[y.start..y.end])
+}
+
+pub fn append(t: &mut Texts, s: &[u8]) -> Result<(), Error> {
+    let start: usize = t.bytes.len();
+    extend(&mut t.bytes, &s)?;
+    let at = Span { start: start, end: t.bytes.len() };
+    ghost let earlier = t.spans@;
+    proof {
+        if inside(earlier, start as int) {
+            inside_grown(earlier, start as int, t.bytes.len());
+        }
+    }
+    let done = push(&mut t.spans, at);
+    match done {
+        Ok(_) => {
+            proof {
+                if inside(earlier, start as int) {
+                    inside_pushed(t.spans@, earlier, at, t.bytes.len());
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn checked(t: &Texts) -> bool {
+    for i in 0..t.spans.len()
+        invariant forall |k in 0..i| fits(t.spans[k], t.bytes.len())
+    {
+        let at = t.spans[i];
+        if at.start > at.end || at.end > t.bytes.len() {
+            return false;
+        }
+        assert fits(t.spans[i], t.bytes.len());
+    }
+    true
+}
+
+pub fn precedes(t: &Texts, i: usize, j: usize) -> bool {
+    if i == j {
+        return false;
+    }
+    let x = span(&t, i);
+    let y = span(&t, j);
+    before(&t.bytes[x.start..x.end], &t.bytes[y.start..y.end])
+}
+
+/// Store the places of the texts that `order` names.
+fn places(t: &Texts, order: &[usize], out: &mut [Span])
+    requires out.len() == order.len()
+    ensures out.len() == old(out).len()
+    ensures inside(out@, t.bytes.len())
+{
+    for i in 0..order.len()
+        invariant out.len() == old(out).len()
+        invariant forall |k in 0..i| fits(out[k], t.bytes.len())
+    {
+        let at = span(&t, order[i]);
+        ghost let before = out@;
+        proof {
+            fits_stored(before, i as int, at, t.bytes.len());
+        }
+        out[i] = at;
+    }
+}
+
+fn joined(bytes: Vec<u8>, spans: Vec<Span>) -> Texts
+    requires inside(spans@, bytes.len())
+    ensures readable(result)
+    ensures result.spans.len() == spans.len()
+{
+    Texts { bytes: bytes, spans: spans }
+}
+
+/// The number of bytes that `order` names, or `limit` when there are more.
+fn volume(t: &Texts, order: &[usize], limit: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..order.len()
+        invariant n <= limit
+    {
+        let at = span(&t, order[i]);
+        let length: usize = at.end - at.start;
+        if length >= limit - n {
+            return limit;
+        }
+        n = n + length;
+    }
+    n
+}
+
+/// `picked` with a block of its own for the texts.
+fn collected(t: &Texts, order: &[usize]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => readable(r),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.spans.len() == order.len(),
+        Err(_) => true,
+    }
+{
+    let mut r = none();
+    for i in 0..order.len()
+        invariant readable(r)
+        invariant r.spans.len() == i
+    {
+        let at = span(&t, order[i]);
+        append(&mut r, &t.bytes[at.start..at.end])?;
+    }
+    Ok(r)
+}
+
+pub fn picked(t: &Texts, order: &[usize]) -> Result<Texts, Error> {
+    // Few texts out of a large block are copied, so that they do not keep the block alive.
+    let half: usize = t.bytes.len() / 2;
+    if volume(&t, &order, half) < half {
+        return collected(&t, &order);
+    }
+    let bytes = copied(&t.bytes)?;
+    let mut spans = filled(order.len(), Span { start: 0, end: 0 })?;
+    places(&t, &order, &mut spans);
+    Ok(joined(bytes, spans))
+}

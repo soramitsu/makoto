@@ -1,0 +1,137 @@
+; The packed lookup and theorem gate run before the request appends
+; its own name and declaration. The graph arrays, packed table, term
+; arena and query log cross the same command boundary. No signature
+; or archive action is supplied to this trace.
+(type GqState (-> BiI JwMem BiI JwMem BiI PlTable BiI MsState Prop MjQueries Prop))
+(def GqStep (-> ByteStream BiI AjEncode JwIndex RwAddr BiI MsDecode MsState PtRead PaNode GqState Prop)
+  (fn s ByteStream z BiI encode AjEncode idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode P GqState
+    (Pi u BiI h BiI b BiI c BiI e BiI v BiI name MdName count Prop Q MjQueries
+        A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+        V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+        x MsWord W MsState B JwMem E JwMem
+      (-> (P u A n D r C size S count Q)
+          (PqReadHeader s z u h b c name) (Not (PkJointBuiltin name))
+          (PlRows C size V) (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+          (AjParse s z atom graph PfDepth PfMode c e C size S a L used U)
+          (BiLt (idx id) n) (BiEq (JgTags idx A D id) MaFive)
+          (PzCst graph id U x W) (BlAccept s z e PfClose v)
+          (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x) (JgPayload d W Y a x)
+          (P v B (BiS n) E (BiS r) L used W (MjCount count MdTrue) (MjAlso Q (encode name) id (d W a)))))))
+(def GqLoop (-> ByteStream BiI BiI AjEncode JwIndex RwAddr BiI MsDecode MsState PtRead PaNode
+               JwMem BiI JwMem BiI PlTable BiI MsState Prop JwMem BiI JwMem BiI PlTable BiI MsState
+               Prop MjQueries Prop)
+  (fn s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI C PlTable size BiI W MsState count Prop
+      F JwMem nf BiI G JwMem rf BiI L PlTable used BiI Z MsState after Prop Q MjQueries
+    (Pi P GqState (-> (P low I i K j C size W count MjNone)
+      (GqStep s z encode idx word cap d Y atom graph P)
+      (Pi g Prop (-> (Pi last BiI (-> (P last F nf G rf L used Z after Q) (BdStop s z last) g)) g))))))
+
+; Both indirections of the old theorem lookup survive all later
+; appends. The bound on the declaration index follows from the
+; layout of the pre-command name vector.
+(thm GqGate
+  (Pi word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI F JwMem G JwMem id MsWord
+    (-> (JgLayout word idx A n r) (JgCarry A n D r F G) (BiLt (idx id) n)
+        (BiEq (JgTags idx A D id) MaFive) (BiEq (JgTags idx F G id) MaFive)))
+  (fn word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI F JwMem G JwMem id MsWord
+      layout (JgLayout word idx A n r) keep (JgCarry A n D r F G) live (BiLt (idx id) n)
+      five (BiEq (JgTags idx A D id) MaFive)
+    (layout (BiEq (JgTags idx F G id) MaFive)
+      (fn nn (BiNat n) nr (BiNat r) pos (BiLt BiZ r) names (JwRange word idx n)
+          rows (JwRange word idx r) links (JgLinks idx A n r)
+        (JgRetain idx A n D r F G id links keep live (fn k BiI (BiEq k MaFive)) five)))))
+
+; Before the final skip, the claim records the entire AjStep fold
+; specialized to the eventual graph, with its initial and current
+; signatures chosen by the corresponding interval of the archive.
+(def GqClaim (-> ByteStream BiI BiI AjEncode JwIndex MsDecode PtRead PaNode
+                PlTable BiI MsState Prop BiI PlTable BiI MsState Prop MjQueries GfClaim)
+  (fn s ByteStream low BiI z BiI encode AjEncode idx JwIndex d MsDecode atom PtRead graph PaNode
+      C PlTable size BiI W MsState count Prop u BiI L PlTable used BiI S MsState p Prop Q MjQueries
+      F JwMem G JwMem H KsTable T KsTable
+    (Pi P AjState (-> (P low C size W H count MjNone)
+      (AjStep s z encode (JgTags idx F G) d atom graph P) (P u L used S T p Q)))))
+(def GqTrack (-> ByteStream BiI BiI AjEncode JwIndex RwAddr MsDecode MsState PtRead PaNode
+                JwMem BiI JwMem BiI PlTable BiI MsState Prop GqState)
+  (fn s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr d MsDecode Y MsState
+      atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI C PlTable size BiI W MsState count Prop
+      u BiI A JwMem n BiI D JwMem r BiI L PlTable used BiI S MsState p Prop Q MjQueries
+    (GfTrack word idx d Y I i K j A n D r
+      (GqClaim s low z encode idx d atom graph C size W count u L used S p Q))))
+(thm GqAdvance
+  (-> BiInj BiSep (Pi s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState count Prop
+    (-> (BiNat j) (JgRoom word idx cap) (McDecode d Y)
+        (GqStep s z encode idx word cap d Y atom graph
+          (GqTrack s low z encode idx word d Y atom graph I i K j C size W count)))))
+  (fn inj BiInj sep BiSep s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState count Prop nj (BiNat j) room (JgRoom word idx cap) dec (McDecode d Y)
+      u BiI h BiI b BiI c BiI e BiI v BiI name MdName p Prop Q MjQueries
+      A JwMem n BiI D JwMem r BiI M PlTable k BiI S MsState
+      V PlStack id MsWord src Prop bit Prop a MsWord L PlTable used BiI U MsState
+      x MsWord Z MsState B JwMem E JwMem
+      prev (GqTrack s low z encode idx word d Y atom graph I i K j C size W count u A n D r M k S p Q)
+      header (PqReadHeader s z u h b c name) fresh (Not (PkJointBuiltin name))
+      rows (PlRows M k V) lookup (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+      parse (AjParse s z atom graph PfDepth PfMode c e M k S a L used U)
+      live (BiLt (idx id) n) five (BiEq (JgTags idx A D id) MaFive)
+      emit (PzCst graph id U x Z) close (BlAccept s z e PfClose v)
+      write (JgWrite word cap A n D r B E (MjSeal False MdTrue) a x) payload (JgPayload d Z Y a x)
+    (let claim (GqClaim s low z encode idx d atom graph C size W count)
+    (let flag (MjSeal False MdTrue)
+      (GfAdvance inj sep word idx d Y I i K j A n D r B E cap flag a x Z
+        (claim u M k S p Q) (claim v L used Z (MjCount p MdTrue) (MjAlso Q (encode name) id (d Z a)))
+        nj room dec prev write payload
+        (fn F JwMem G JwMem H KsTable R KsTable T KsTable
+            layout (JgLayout word idx A n r) keep (JgCarry A n D r F G)
+            before (claim u M k S p Q F G H R)
+            record (JpRecord R flag (d Z) a x T (JgTags idx F G (JwId word n r)))
+            P AjState start (P low C size W H count MjNone)
+            step (AjStep s z encode (JgTags idx F G) d atom graph P)
+          (let tag (JgTags idx F G (JwId word n r))
+            (step u h b c e v name R p Q M k S V id src bit a L used U x Z T
+              (before P start step) header fresh rows lookup parse
+              (GqGate word idx A n D r F G id layout keep live five) emit close
+              (right (MaClass flag tag) (MaRecord R flag (d Z) a x T)
+                (JpWrite R flag (d Z) a x T tag record))))))))))
+
+(thm GqProject
+  (-> BiInj BiSep (Pi s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState count Prop F JwMem nf BiI G JwMem rf BiI
+      L PlTable used BiI Z MsState after Prop Q MjQueries
+    (-> (JgRoom word idx cap) (McDecode d Y) (JgLayout word idx I i j)
+        (GqLoop s low z encode idx word cap d Y atom graph I i K j C size W count F nf G rf L used Z after Q)
+        (GfTrack word idx d Y I i K j F nf G rf
+          (fn names JwMem decl JwMem H KsTable T KsTable
+            (AjLoop s low z encode (JgTags idx names decl) d atom graph C size W H count L used Z T after Q))))))
+  (fn inj BiInj sep BiSep s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState count Prop F JwMem nf BiI G JwMem rf BiI
+      L PlTable used BiI Z MsState after Prop Q MjQueries
+      room (JgRoom word idx cap) dec (McDecode d Y) layout (JgLayout word idx I i j)
+      loop (GqLoop s low z encode idx word cap d Y atom graph I i K j C size W count F nf G rf L used Z after Q)
+    (let claim (GqClaim s low z encode idx d atom graph C size W count)
+    (let track (GqTrack s low z encode idx word d Y atom graph I i K j C size W count)
+    (let end (fn names JwMem decl JwMem H KsTable T KsTable
+               (AjLoop s low z encode (JgTags idx names decl) d atom graph C size W H count L used Z T after Q))
+    (let nj (layout (BiNat j) (fn ni (BiNat i) nat (BiNat j) pos (BiLt BiZ j)
+              fnm (JwRange word idx i) fd (JwRange word idx j) links (JgLinks idx I i j) nat))
+      (loop track
+        (GfStart inj sep word idx d Y I i K j (claim low C size W count MjNone) layout
+          (fn names JwMem decl JwMem H KsTable P AjState begin (P low C size W H count MjNone)
+              step (AjStep s z encode (JgTags idx names decl) d atom graph P) begin))
+        (GqAdvance inj sep s low z encode idx word cap d Y atom graph I i K j C size W count nj room dec)
+        (GfTrack word idx d Y I i K j F nf G rf end)
+        (fn last BiI done (track last F nf G rf L used Z after Q) stop (BdStop s z last)
+          (GfMap word idx d Y I i K j F nf G rf (claim last L used Z after Q) end done
+            (fn names JwMem decl JwMem H KsTable T KsTable
+                body (claim last L used Z after Q names decl H T)
+                P AjState begin (P low C size W H count MjNone)
+                step (AjStep s z encode (JgTags idx names decl) d atom graph P)
+                g Prop give (Pi v BiI (-> (P v L used Z T after Q) (BdStop s z v) g))
+              (give last (body P begin step) stop)))))))))))

@@ -1,0 +1,299 @@
+// Refinement that starts with distant neighbors. A uniform pilot finds
+// promising readings. The remaining calls visit their neighbors at a stride
+// that shrinks by four until adjacent rows are compared.
+use cohort::Cohort;
+
+const PILOTS: [usize; 5] = [6, 4, 2, 1, 7];
+const STARTS: [usize; 7] = [0, 10, 20, 40, 80, 160, 320];
+pub const SHARES: usize = 5;
+pub const LEVELS: usize = 7;
+pub const CANDIDATES: usize = 35;
+// Training seeds stay apart from the evaluation seeds, which start at zero.
+const FIRST_SEED: u64 = 1000;
+const TRAINING: usize = 24;
+
+// The pilot's share of the budget in eighths and the starting distance:
+// 2^level rows, or a time from STARTS in milliseconds. Only rows go past
+// the last of STARTS.
+#[derive(Copy)]
+pub struct Schedule { pub eighths: usize, pub level: usize }
+
+pub fn candidate(index: usize) -> Schedule {
+    Schedule { eighths: PILOTS[index % SHARES], level: index / SHARES }
+}
+
+// Ordinary refinement of adjacent rows after a pilot of three quarters.
+pub fn refined() -> Schedule { Schedule { eighths: 6, level: 0 } }
+
+// An untrained control: a quarter, then 80 ms or 16 rows.
+pub fn fixed() -> Schedule { Schedule { eighths: 2, level: 4 } }
+
+// Round to the nearest sample. A rate of zero counts rows instead.
+pub fn stride(s: Schedule, hz: usize) -> usize {
+    if hz == 0 { return 1usize << (s.level as u32); }
+    let rows = (hz * STARTS[s.level] + 500) / 1000;
+    if rows == 0 { 1 } else { rows }
+}
+
+pub fn show(s: Schedule, hz: usize) uses io {
+    print_uint(s.eighths as u64);
+    print_str("/8-");
+    if hz == 0 {
+        print_uint(stride(s, 0) as u64);
+        print_str("rows");
+    } else {
+        print_uint(STARTS[s.level] as u64);
+        print_str("ms");
+    }
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+// Fill trace with distinct times and return the first best one. The pilot
+// draws a share of them uniformly. The rest refine around the best readings.
+pub fn probe(minimum: bool, row: &[u64], eighths: usize, first: usize, seed: u64, trace: &mut [usize]) -> usize uses alloc {
+    let cap = trace.len();
+    let pilot = (cap * eighths + 7) / 8;
+    let mut order = draws::new(row.len(), pilot, seed);
+    for i in 0usize..pilot { trace[i] = draws::next(&mut order); }
+    walk::refine(minimum, &row, pilot, first, &mut trace)
+}
+
+// The mean gap over recordings from..to, as a share of each recording's
+// range, for every candidate that fits in out. A constant recording has no
+// gap.
+pub fn measure(c: &Cohort, from: usize, to: usize, hz: usize, minimum: bool, budget: usize, out: &mut [u64]) uses alloc {
+    assert from < to && out.len() % SHARES == 0 && (hz == 0 || out.len() <= CANDIDATES);
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, budget);
+    for i in 0usize..budget { vec_push(&mut trace, 0usize); }
+    for i in 0usize..out.len() { out[i] = 0; }
+    for r in from..to {
+        let base = c.starts[r];
+        let end = c.starts[r + 1];
+        let t = score::truth(&c, r, minimum);
+        if t.span != 0 && budget < end - base {
+            for i in 0usize..out.len() {
+                let s = candidate(i);
+                let first = stride(s, hz);
+                let mut sum = 0u64;
+                for k in 0usize..TRAINING {
+                    let best = probe(minimum, &c.ranks[base..end], s.eighths, first, FIRST_SEED + k as u64, &mut trace);
+                    let gap = real::abs(real::sub(t.optimum, c.values[base + best]));
+                    sum = real::add(sum, real::div(gap, t.span));
+                }
+                out[i] = real::add(out[i], real::div(sum, real::f(TRAINING)));
+            }
+        }
+    }
+    for i in 0usize..out.len() { out[i] = real::div(out[i], real::f(to - from)); }
+}
+
+// The candidate with the lowest total loss over the listed groups, among
+// the first `levels` distances. Ties keep the earlier, simpler schedule.
+// Each group has one row of `width` losses.
+pub fn select(losses: &[u64], width: usize, groups: &[usize], levels: usize) -> Schedule {
+    assert groups.len() > 0 && levels > 0 && levels * SHARES <= width;
+    let mut best = 0usize;
+    let mut least = 0u64;
+    for i in 0usize..levels * SHARES {
+        let mut sum = 0u64;
+        for g in 0usize..groups.len() { sum = real::add(sum, losses[groups[g] * width + i]); }
+        if i == 0 || real::lt(sum, least) {
+            least = sum;
+            best = i;
+        }
+    }
+    candidate(best)
+}
+
+// Give a set of groups one vote by averaging their losses into out.
+pub fn mean(losses: &[u64], out: &mut [u64]) {
+    let width = out.len();
+    let count = losses.len() / width;
+    assert count > 0 && count * width == losses.len();
+    for i in 0usize..width {
+        let mut sum = 0u64;
+        for g in 0usize..count { sum = real::add(sum, losses[g * width + i]); }
+        out[i] = real::div(sum, real::f(count));
+    }
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+#[test]
+fn every_stride_reads_the_whole_budget_once() uses alloc {
+    let lens = [1usize, 2, 6, 15, 32, 37, 700];
+    let steps = [1usize, 2, 4, 16, 64, 343597384, 9223372036854775808];
+    let budgets = [1usize, 3, 9, 16, 38];
+    for a in 0usize..7 { for b in 0usize..7 { for d in 0usize..5 { for side in 0usize..2 {
+        let len = lens[a];
+        let mut row = zeros(len);
+        for i in 0usize..len { row[i] = (i + 1) as u64; }
+        let cap = if budgets[d] < len { budgets[d] } else { len };
+        let mut trace = blank(cap);
+        let best = probe(side == 0, &row, 2, steps[b], 55, &mut trace);
+        let mut seen = zeros(len);
+        let mut low = len;
+        let mut high = 0usize;
+        for i in 0usize..cap {
+            let t = trace[i];
+            assert seen[t] == 0;
+            seen[t] = 1;
+            if t < low { low = t; }
+            if t > high { high = t; }
+        }
+        assert best == if side == 0 { low } else { high };
+    } } } }
+}
+
+#[test]
+fn stages_divide_the_stride_by_four_around_the_best_reading() uses alloc {
+    // The first reading wins every comparison, so each stage starts there.
+    let len = 4096usize;
+    let mut found = false;
+    let mut seed = 0u64;
+    while !found {
+        let mut order = draws::new(len, 4, seed);
+        let t = draws::next(&mut order);
+        found = t > 32 && t < 4064;
+        for i in 0usize..3 {
+            let other = draws::next(&mut order);
+            let away = if other > t { other - t } else { t - other };
+            found = found && away > 32;
+        }
+        if found {
+            let mut row = zeros(len);
+            for i in 0usize..len { row[i] = 1; }
+            row[t] = 2;
+            let mut fast = blank(16);
+            let mut slow = blank(16);
+            assert stride(fixed(), 200) == 16 && stride(fixed(), 50) == 4;
+            assert probe(false, &row, 2, 16, seed, &mut fast) == t;
+            assert probe(false, &row, 2, 4, seed, &mut slow) == t;
+            for i in 0usize..4 { assert fast[i] == slow[i]; }
+            assert fast[4] == t - 16 && fast[5] == t + 16 && fast[8] == t - 4 && fast[12] == t - 1;
+            assert slow[4] == t - 4 && slow[10] == t - 1;
+        }
+        seed += 1;
+    }
+}
+
+#[test]
+fn adjacent_refinement_matches_the_ordinary_search() uses alloc {
+    let mut row = zeros(233);
+    for i in 0usize..233 { row[i] = 1 + ((i * i + 5 * i) % 97) as u64; }
+    for budget in 1usize..80 { for side in 0usize..2 {
+        let mut p = search::policy(side == 0, budget - budget / 4, budget, 42);
+        p.limit = 234;
+        let mut a = blank(budget);
+        let mut b = blank(budget);
+        let r = search::run(&row, 0, 233, p, &mut a);
+        assert probe(side == 0, &row, 6, 1, 42, &mut b) == r.time;
+        for i in 0usize..budget { assert a[i] == b[i]; }
+    } }
+}
+
+#[test]
+fn schedules_convert_time_to_rows() {
+    for level in 0usize..LEVELS {
+        let s = Schedule { eighths: 6, level: level };
+        assert stride(s, 0) == stride(s, 200);
+    }
+    let last = candidate(34);
+    assert last.eighths == 7 && last.level == 6 && stride(last, 50) == 16 && stride(last, 160) == 51;
+    assert stride(candidate(5), 50) == 1 && stride(candidate(0), 50) == 1;
+    // 10 ms is 1.6 samples at 160 Hz and 0.4 at 40 Hz.
+    assert stride(candidate(5), 160) == 2 && stride(candidate(5), 40) == 1;
+}
+
+#[test]
+fn groups_vote_equally_and_ties_stay_simple() uses alloc {
+    let mut losses = zeros(3 * CANDIDATES);
+    let both = [0usize, 2];
+    let tie = select(&losses, CANDIDATES, &both, LEVELS);
+    assert tie.eighths == 6 && tie.level == 0;
+    for i in 0usize..3 * CANDIDATES { losses[i] = real::frac(4, 5); }
+    losses[1] = real::frac(1, 5);
+    losses[SHARES + 2] = real::frac(1, 20);
+    // The middle group is not listed.
+    losses[CANDIDATES + 9] = 0;
+    let wide = select(&losses, CANDIDATES, &both, LEVELS);
+    let near = select(&losses, CANDIDATES, &both, 1);
+    assert wide.eighths == 2 && wide.level == 1 && near.eighths == 4 && near.level == 0;
+}
+
+#[test]
+fn domain_means_can_change_the_choice() uses alloc {
+    // Three groups prefer adjacent rows. One group in a second domain
+    // prefers two rows strongly enough to win once the domains weigh alike.
+    let mut losses = zeros(4 * CANDIDATES);
+    for i in 0usize..4 * CANDIDATES { losses[i] = real::f(1); }
+    for g in 0usize..3 {
+        losses[g * CANDIDATES] = 0;
+        losses[g * CANDIDATES + SHARES] = real::frac(1, 4);
+    }
+    losses[3 * CANDIDATES] = real::frac(1, 2);
+    losses[3 * CANDIDATES + SHARES] = 0;
+    let all = [0usize, 1, 2, 3];
+    let pooled = select(&losses, CANDIDATES, &all, LEVELS);
+    let mut domains = zeros(2 * CANDIDATES);
+    mean(&losses[0..3 * CANDIDATES], &mut domains[0..CANDIDATES]);
+    mean(&losses[3 * CANDIDATES..4 * CANDIDATES], &mut domains[CANDIDATES..2 * CANDIDATES]);
+    let pair = [0usize, 1];
+    let balanced = select(&domains, CANDIDATES, &pair, LEVELS);
+    assert pooled.level == 0 && balanced.level == 1;
+}
+
+#[test]
+fn losses_match_direct_searches() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut text, 8000);
+    for r in 0usize..3 {
+        vec_push(&mut text, 65 + r as u8);
+        for i in 0usize..600 {
+            assert vec_try_reserve(&mut text, 4);
+            vec_push(&mut text, 44);
+            if r == 2 { vec_push(&mut text, 55); }
+            else {
+                vec_push(&mut text, 48 + ((i * i + r) % 9) as u8);
+                vec_push(&mut text, 48 + ((i * 7 + r) % 10) as u8);
+            }
+        }
+        assert vec_try_reserve(&mut text, 1);
+        vec_push(&mut text, 10);
+    }
+    let c = cohort::read(&text, 3, 1);
+    assert c.count == 3;
+    let mut pair = zeros(CANDIDATES);
+    let mut one = zeros(CANDIDATES);
+    let mut two = zeros(CANDIDATES);
+    measure(&c, 0, 1, 0, true, 9, &mut one);
+    measure(&c, 1, 2, 0, true, 9, &mut two);
+    measure(&c, 0, 2, 0, true, 9, &mut pair);
+    let mut some = false;
+    for i in 0usize..CANDIDATES {
+        assert pair[i] == real::div(real::add(one[i], two[i]), real::f(2));
+        if one[i] != 0 { some = true; }
+    }
+    assert some;
+    // A wider grid keeps the first losses. At 200 Hz time and rows agree.
+    let mut wide = zeros(12 * SHARES);
+    measure(&c, 0, 2, 0, true, 9, &mut wide);
+    measure(&c, 0, 2, 200, true, 9, &mut one);
+    for i in 0usize..CANDIDATES { assert wide[i] == pair[i] && one[i] == pair[i]; }
+    // Constant recordings and complete scans lose nothing.
+    measure(&c, 2, 3, 0, true, 9, &mut one);
+    measure(&c, 0, 1, 0, true, 600, &mut two);
+    for i in 0usize..CANDIDATES { assert one[i] == 0 && two[i] == 0; }
+}

@@ -1,0 +1,173 @@
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn clip(x: i64) -> u8 {
+    if x < 0 { return 0; }
+    if x > 255 { return 255; }
+    x as u8
+}
+
+// A negative coefficient exchanges the low and high endpoints.
+// Clip each signed sum only after every channel has contributed.
+fn bounds(net: &[u64], row: usize, bias: usize, state: &[u8], out: &mut [u8]) {
+    let mut lo = (net[bias] as i64)-255;
+    let mut hi = lo;
+    for j in 0usize..(net[359] as usize) {
+        let w = (net[row+j] as i64)-255;
+        let a = w*(state[2*j] as i64);
+        let b = w*(state[2*j+1] as i64);
+        if a < b { lo += a; hi += b; }
+        else { lo += b; hi += a; }
+    }
+    out[0] = clip(lo);
+    out[1] = clip(hi);
+}
+
+// With no incoming messages, only self weights can carry uncertainty
+// between layers. All channels in a layer must read the same intervals.
+pub fn isolated(net: &[u64]) -> Option<u8> {
+    if !network::valid(&net) { return None; }
+    let width = net[359] as usize;
+    let mut state = [0u8,255,0,255,0,255,0,255];
+    let mut next = [0u8;8];
+    for layer in 0usize..(net[360] as usize) {
+        let at = 64+36*layer;
+        for i in 0usize..width {
+            bounds(&net,at+4*i,at+32+i,&state,&mut next[2*i..2*i+2]);
+        }
+        for j in 0usize..(2*width) { state[j] = next[j]; }
+    }
+    bounds(&net,352,356,&state,&mut next[0..2]);
+    if next[0] == next[1] { return Some(next[0]); }
+    None
+}
+
+fn uses_self(net: &[u64], layer: usize) -> bool {
+    let width = net[359] as usize;
+    for i in 0usize..width {
+        for j in 0usize..width {
+            if net[64+36*layer+4*i+j] != 255 { return true; }
+        }
+    }
+    false
+}
+
+pub fn gatherable(net: &[u64]) -> bool {
+    network::valid(&net) && net[360] == 2 && !uses_self(&net,1)
+}
+
+fn begin(out: &mut Vec<u8>, width: usize, sum: &[u8], edge: &[u8]) -> bool uses alloc {
+    for c in 0usize..width {
+        if !append(&mut out,b"let mut ") || !append(&mut out,&sum)
+            || !append_decimal(&mut out,c as u64) || !append(&mut out,b" = 0u32;\n") { return false; }
+    }
+    if !append(&mut out,b"let mut ") || !append(&mut out,&edge) || !append(&mut out,b" = 0usize;\nwhile ")
+        || !append(&mut out,&edge) || !append(&mut out,b" < src.len()\ninvariant ")
+        || !append(&mut out,&edge) || !append(&mut out,b" <= src.len()\n") { return false; }
+    for c in 0usize..width {
+        if !append(&mut out,b"invariant ") || !append(&mut out,&sum) || !append_decimal(&mut out,c as u64)
+            || !append(&mut out,b" <= 255 * ") || !append(&mut out,&edge) || !append(&mut out,b"\n") {
+            return false;
+        }
+    }
+    append(&mut out,b"decreases src.len() - ") && append(&mut out,&edge) && append(&mut out,b" {\n")
+}
+
+fn finish(out: &mut Vec<u8>, width: usize, sum: &[u8], message: &[u8], edge: &[u8]) -> bool uses alloc {
+    for c in 0usize..width {
+        if !append(&mut out,&sum) || !append_decimal(&mut out,c as u64) || !append(&mut out,b" += ")
+            || !append(&mut out,&message) || !append_decimal(&mut out,c as u64)
+            || !append(&mut out,b" as u32;\n") { return false; }
+    }
+    append(&mut out,b"}\n") && append(&mut out,&edge) && append(&mut out,b" += 1;\n}\n")
+}
+
+// The caller has checked all endpoints. Gather each root sender's
+// first-layer state independently, including parallel edges and loops.
+// The second layer needs only incoming totals, never the root's state.
+pub fn gather(out: &mut Vec<u8>, net: &[u64]) -> bool uses alloc {
+    if !gatherable(&net) { return false; }
+    let width = net[359] as usize;
+    append(&mut out,b"if src.len() <= 16 {\n")
+        && begin(&mut out,width,b"g_total",b"g_outer")
+        && append(&mut out,b"if dst[g_outer] == root {\nlet g_sender = src[g_outer] as usize;\n")
+        && begin(&mut out,width,b"g_in",b"g_inner")
+        && append(&mut out,b"if (dst[g_inner] as usize) == g_sender {\nlet g_index = src[g_inner] as usize;\n")
+        && graph_math::project(&mut out,&net,b"g_index",b"g_source")
+        && graph_math::message(&mut out,&net,b"g_inner",b"g_source",b"g_msg")
+        && finish(&mut out,width,b"g_in",b"g_msg",b"g_inner")
+        && (!uses_self(&net,0) || graph_math::project(&mut out,&net,b"g_sender",b"g_own"))
+        && graph_math::update(&mut out,&net,0,b"g_own",b"g_in",b"g_state")
+        && graph_math::message(&mut out,&net,b"g_outer",b"g_state",b"g_post")
+        && finish(&mut out,width,b"g_total",b"g_post",b"g_outer")
+        && graph_math::update(&mut out,&net,1,b"g_unused",b"g_total",b"g_final")
+        && graph_math::outputs(&mut out,&net,b"g_final",b"g_y")
+        && append(&mut out,b"return g_y0;\n}\n")
+}
+
+fn two_hops(net: &mut [u64]) {
+    net[357] = 2; net[358] = 0; net[359] = 2; net[360] = 2;
+    net[0] = 256; net[9] = 256;
+    net[80] = 256; net[85] = 256;
+    net[116] = 256; net[121] = 256;
+    net[352] = 256;
+}
+
+#[test]
+fn isolated_bias_and_signed_saturation() {
+    let mut m = [255u64;361];
+    two_hops(&mut m);
+    m[96] = 286; m[97] = 252;
+    m[104] = 257; m[105] = 256;
+    m[352] = 255; m[353] = 256;
+    assert isolated(&m) == Some(62u8);
+    m[65] = 256;
+    assert isolated(&m) == None;
+    m[353] = 254; m[356] = 300;
+    assert isolated(&m) == Some(0u8);
+    m[353] = 257; m[356] = 486;
+    assert isolated(&m) == Some(255u8);
+}
+
+#[test]
+fn a_delay_line_forgets_isolated_inputs_after_two_hops() {
+    let mut m = [255u64;361];
+    two_hops(&mut m);
+    m[353] = 256;
+    for k in 0usize..2 {
+        m[68+36*k] = 256;
+        m[85+36*k] = 255;
+    }
+    assert isolated(&m) == Some(0u8);
+    m[360] = 1;
+    assert isolated(&m) == None;
+}
+
+#[test]
+fn two_hop_gather_requires_an_incoming_only_second_layer() uses alloc {
+    let mut m = [255u64;361];
+    two_hops(&mut m);
+    m[358] = 2;
+    m[32] = 256; m[33] = 254; m[40] = 256;
+    m[68] = 256; m[84] = 254; m[117] = 254;
+    m[356] = 295;
+    let mut out: Vec<u8> = vec_new();
+    assert gatherable(&m) && gather(&mut out,&m);
+    assert std::bytes::starts_with(&out,b"if src.len() <= 16 {\n");
+    assert std::bytes::occurrences(&out,b"while g_") == 2;
+    assert std::bytes::ends_with(&out,b"return g_y0;\n}\n");
+    m[101] = 256;
+    let mut rejected: Vec<u8> = vec_new();
+    assert !gatherable(&m) && !gather(&mut rejected,&m) && rejected.len() == 0;
+    m[101] = 255;
+    m[360] = 1;
+    assert !gatherable(&m);
+    m[360] = 3;
+    assert !gatherable(&m);
+    m[360] = 2;
+    m[69] = 252;
+    assert !gatherable(&m) && isolated(&m) == None;
+    m[69] = 254; m[357] = 0;
+    assert !gatherable(&m) && isolated(&m) == None;
+    assert !gatherable(&m[0..0]) && isolated(&m[0..360]) == None;
+}

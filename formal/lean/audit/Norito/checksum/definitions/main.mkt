@@ -1,0 +1,162 @@
+// Print the Lean definitions that the obligation generator makes from a
+// package.
+//   definitions STD PACKAGE
+// STD is the directory of the standard library. The front end of
+// toolchain/front checks the package and its dependencies, and
+// toolchain/obligations writes the definitions. Nothing is proved here: the
+// caller gives the definitions to Lean, which proves its own theorems about
+// them.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use src_object::Object;
+use std::file_args::path_argument;
+
+const USAGE: [u8; 35] = b"usage: definitions STD PACKAGE_ROOT";
+
+fn refuse(r: &mut Reporter, words: &[u8]) -> bool uses alloc, io { cmd_report::refuse(&mut r, b"K0003", &words); false }
+
+// The files of the standard library under the names of rc_archive.
+fn library(from: &[u8], problem: &mut Vec<u8>) -> Object uses alloc, env, fs {
+    let mut out = src_object::empty();
+    let found = src_object::read_tree(&from, &mut problem);
+    let mut i = 0usize;
+    while i < src_object::files(&found) {
+        let name = src_object::name(&found, i);
+        let data = src_object::contents(&found, i);
+        let path = src_object::below(b"std", &name);
+        src_object::add(&mut out, &path, &data, false);
+        i += 1;
+    }
+    out
+}
+
+fn said(w: &ob_world::World) -> Vec<u8> uses alloc {
+    let mut words = cert_text::copy(b"the obligation generator refused the program: ");
+    let code = ob_world::name_text(&w, w.code);
+    let message = ob_world::name_text(&w, w.message);
+    if code.len() > 0 { put(&mut words, &code); put(&mut words, b": "); }
+    put(&mut words, &message);
+    words
+}
+
+// The text of Defs.lean, after the checks that every caller of the
+// generator makes.
+fn generated(w: &mut ob_world::World, out: &mut Vec<u8>) -> Option<()> uses alloc, io {
+    ob_contract::check(&mut w)?;
+    let _items = ob_items::enumerate(&mut w)?;
+    let made = ob_defs::defs_text(&mut w)?;
+    put(&mut out, &made);
+    Some(())
+}
+
+// Print the definitions of a checked program. False after a report.
+fn definitions(r: &mut Reporter, core: &[u8], rules: u64) -> bool uses alloc, io {
+    let mut w = match ob_world::load(&core, rules) {
+        Some(found) => found,
+        None => { return refuse(&mut r, b"the generator cannot read the Core program"); },
+    };
+    let mut out: Vec<u8> = vec_new();
+    let mut good = false;
+    match generated(&mut w, &mut out) {
+        Some(_) => { good = true; },
+        None => {},
+    }
+    if good && !w.failed && out.len() > 0 {
+        print_bytes(&out);
+        return true;
+    }
+    let words = said(&w);
+    refuse(&mut r, &words)
+}
+
+// Check one package of the graph and print the definitions of the last.
+fn package(r: &mut Reporter, t: &Loaded, name: &[u8], carried: &Object, needed: &List, last: bool, findings: &mut [usize]) -> Option<bool> uses alloc, io {
+    let n = src_graph::node(&t.g, &name);
+    let problem = cmd_generate::check_node(&t, n, &name);
+    if problem.len() > 0 { return Some(refuse(&mut r, &problem)); }
+    let later = fr_package::language_02(&t.g, n);
+    let mut e = fr_state::env(later)?;
+    let mut list = diag::diagnostics();
+    let mut kept = fr_package::kept();
+    let good = fr_package::check_kept(&t.g, n, &carried, &needed, &mut e, &mut list, &mut kept);
+    if !good {
+        let files = fr_strict::logical(&t.g, &name, &e.src);
+        cmd_report::diagnostics(&mut r, &list, &files);
+        return Some(false);
+    }
+    if cert_value::is_true(&t.g.d, cmd_graph::of_manifest(&t, n, b"strict_dependencies")) {
+        let mut own = diag::diagnostics();
+        let count = fr_strict::check(&t.g, n, cmd_graph::pin(&t, &name) != NONE, &mut e, &mut own);
+        if count > 0 {
+            findings[0] += count;
+            let files = fr_strict::logical(&t.g, &name, &e.src);
+            cmd_report::diagnostics(&mut r, &own, &files);
+        }
+    }
+    if !last { return Some(true); }
+    if findings[0] > 0 { return Some(false); }
+    let core = fr_program::core_json(&e)?;
+    let mut rules = 1u64;
+    if later { rules = 2; }
+    Some(definitions(&mut r, &core, rules))
+}
+
+fn run(r: &mut Reporter, std: &[u8], root: &[u8]) -> Option<bool> uses alloc, env, fs, io, time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = library(&std, &mut problem);
+    if problem.len() > 0 { return Some(refuse(&mut r, &problem)); }
+    let mut t = cmd_graph::loaded();
+    let mut asked = cert_value::new();
+    let none = cert_value::array(&mut asked);
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let known = cmd_graph::load(&root, &asked, none, &mut t, &mut list, &mut files);
+    cmd_report::diagnostics(&mut r, &list, &files);
+    if !known { return Some(false); }
+    let needed = cmd_needs::carried_modules(&t.g, &carried);
+    // Dependencies come before the packages that use them.
+    let mut findings = [0usize; 1];
+    let mut c = first(&t.g.d, t.g.order);
+    while c != NONE {
+        let name = text(&t.g.d, c);
+        c = next(&t.g.d, c);
+        let good = package(&mut r, &t, &name, &carried, &needed, c == NONE, &mut findings)?;
+        if !good { return Some(false); }
+    }
+    Some(true)
+}
+
+fn leave(status: i32) uses env, io { let _never = host_calls::sys_exit(status); }
+
+// The two names on the command line and what they lead to. None for another
+// command line.
+fn answer() -> Option<bool> uses alloc, env, fs, io, time {
+    let std = path_argument(1)?;
+    let root = path_argument(2)?;
+    let mut last = [0u8; 1];
+    if std.len() == 0 || root.len() == 0 || os_arg(3, &mut last) != -2 { return None; }
+    let mut r = cmd_report::reporter(false, false);
+    match run(&mut r, &std, &root) {
+        Some(done) => { return Some(done); },
+        None => {},
+    }
+    Some(refuse(&mut r, b"the front end ran out of memory"))
+}
+
+fn main() uses alloc, env, fs, io, time {
+    match answer() {
+        Some(good) => { if !good { leave(1); } },
+        None => {
+            eprint_bytes(&USAGE);
+            eprint_bytes(b"\n");
+            leave(2);
+        },
+    }
+}

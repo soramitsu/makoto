@@ -1,0 +1,247 @@
+// Translate kernel.mkt's straight-line rec_type constructor to a KT
+// expression. Retain each index as KTop weakened by KUp, so the proof
+// checker must validate the meaning of every lookup. Only the successful
+// path is relevant. Unknown constructs, dangling references and open
+// outputs fail before any bytes are printed.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+struct Sites { body: usize, atom: usize, synth: usize }
+
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    if !matches(&s,&mut p,b"const SORT:usize=1; const BOUND:usize=2; const LOCAL:usize=3;")
+        || !matches(&s,&mut p,b"const NAT:usize=4; const LIT:usize=5; const SUCC:usize=6;")
+        || !matches(&s,&mut p,b"const REC:usize=7; const PI:usize=8; const LAM:usize=9;")
+        || !matches(&s,&mut p,b"const APP:usize=10; const LET:usize=11; const SEALED:usize=12;")
+        || !matches(&s,&mut p,b"const PRIM:usize=13;") { return None; }
+    let mut depth = 0usize;
+    let mut a = Sites { body: 0, atom: 0, synth: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"rec_type") {
+                if a.body != 0 { return None; }
+                a.body = p.at;
+            } else if same(&s[i..p.at],b"atom") {
+                if a.atom != 0 { return None; }
+                a.atom = p.at;
+            } else if same(&s[i..p.at],b"synth") {
+                if a.synth != 0 { return None; }
+                a.synth = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.body == 0 || a.atom == 0 || a.synth == 0 { return None; }
+    Some(a)
+}
+// Check the dispatch prefixes through the REC branches. These checks
+// connect the parameter u to the two named motive sorts. They do not
+// establish the cache, parser or arena invariants.
+fn dispatch(s: &[u8], a: &Sites) -> bool {
+    let mut p = Scan { at: a.atom };
+    let mut q = Scan { at: a.synth };
+    matches(&s,&mut p,b"(s:&[u8],p:&Reader,a:&mut Arena,name:&[u8])->Option<usize> uses alloc {")
+        && matches(&s,&mut p,b"let id=primitive(&name); if id!=0{return node(&mut a,PRIM,id,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"Prop\"){return node(&mut a,SORT,0,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"Type\"){return node(&mut a,SORT,1,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"Type1\"){return node(&mut a,SORT,2,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"Type2\"){return node(&mut a,SORT,3,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"Nat\"){return node(&mut a,NAT,0,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"succ\"){return node(&mut a,SUCC,0,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"ind\"){return node(&mut a,REC,0,0);}")
+        && matches(&s,&mut p,b"if same(&name,b\"rec\"){return node(&mut a,REC,1,0);}")
+        && matches(&s,&mut q,b"(a:&mut Arena,t:usize,depth:usize)->Option<usize> uses alloc {")
+        && matches(&s,&mut q,b"if depth>2048||a.budget==0||a.data[t+3]!=0{return None;}a.budget-=1;")
+        && matches(&s,&mut q,b"if a.data[t+6]!=0{return Some(a.data[t+6]);}")
+        && matches(&s,&mut q,b"let k=tag(&a,t);let x=first(&a,t);let y=second(&a,t);let mut out=0usize;")
+        && matches(&s,&mut q,b"if k==SORT{if x>=128{return None;} let s=node(&mut a,SORT,x+1,0)?;out=s;}")
+        && matches(&s,&mut q,b"else if k==LOCAL||k==SEALED{out=y;}")
+        && matches(&s,&mut q,b"else if k==PRIM{if x==0||x>a.rules.len(){return None;}out=a.rules[x-1];}")
+        && matches(&s,&mut q,b"else if k==NAT{let s=node(&mut a,SORT,1,0)?;out=s;}")
+        && matches(&s,&mut q,b"else if k==LIT{let s=node(&mut a,NAT,0,0)?;out=s;}")
+        && matches(&s,&mut q,b"else if k==SUCC{let n=node(&mut a,NAT,0,0)?;let s=node(&mut a,PI,n,n)?;out=s;}")
+        && matches(&s,&mut q,b"else if k==REC{let s=rec_type(&mut a,x)?;out=s;}")
+}
+const SORT: usize = 1;
+const BOUND: usize = 2;
+const NAT: usize = 4;
+const LIT: usize = 5;
+const SUCC: usize = 6;
+const PI: usize = 8;
+const APP: usize = 10;
+fn tag(s: &[u8]) -> usize {
+    if same(&s,b"SORT") { return SORT; }
+    if same(&s,b"BOUND") { return BOUND; }
+    if same(&s,b"NAT") { return NAT; }
+    if same(&s,b"LIT") { return LIT; }
+    if same(&s,b"SUCC") { return SUCC; }
+    if same(&s,b"PI") { return PI; }
+    if same(&s,b"APP") { return APP; }
+    0
+}
+struct Dag {
+    n: usize, start: [usize;64], end: [usize;64], kind: [usize;64],
+    x: [usize;64], y: [usize;64], loose: [usize;64], cost: [usize;64],
+}
+fn lookup(s: &[u8], d: &Dag, name: &[u8]) -> usize {
+    for i in 0usize..d.n {
+        if same(&s[d.start[i]..d.end[i]],&name) { return i; }
+    }
+    d.n
+}
+fn small(s: &[u8]) -> Option<usize> {
+    if s.len() > 2 || (s.len() == 2 && s[0] == 48) { return None; }
+    let mut n = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] < 48 || s[i] > 57 { return None; }
+        n = 10*n+((s[i]-48) as usize);
+    }
+    if n >= 64 { return None; }
+    Some(n)
+}
+fn row(s: &[u8], p: &mut Scan, d: &mut Dag) -> Option<()> {
+    if !matches(&s,&mut p,b"node(&mut a,") { return None; }
+    let k = token(&s,&mut p)?;
+    let kind = tag(&s[k..p.at]);
+    if kind == 0 || !matches(&s,&mut p,b",") { return None; }
+    let a = token(&s,&mut p)?;
+    let b = p.at;
+    if !matches(&s,&mut p,b",") { return None; }
+    let c = token(&s,&mut p)?;
+    let e = p.at;
+    if !matches(&s,&mut p,b")") { return None; }
+    let i = d.n;
+    d.kind[i] = kind;
+    d.cost[i] = 1;
+    if kind == PI || kind == APP {
+        let x = lookup(&s,&d,&s[a..b]);
+        let y = lookup(&s,&d,&s[c..e]);
+        if x == i || y == i { return None; }
+        d.x[i] = x;
+        d.y[i] = y;
+        let mut loose = d.loose[y];
+        if kind == PI && loose > 0 { loose -= 1; }
+        if d.loose[x] > loose { loose = d.loose[x]; }
+        d.loose[i] = loose;
+        // Count unfolded nodes to bound emission in the face of sharing.
+        d.cost[i] += d.cost[x]+d.cost[y];
+        if d.cost[i] > 4096 { return None; }
+    } else {
+        if !same(&s[c..e],b"0") { return None; }
+        if kind == SORT && same(&s[a..b],b"u") {
+            d.x[i] = 64;
+        } else {
+            let x = small(&s[a..b])?;
+            if (kind == NAT || kind == SUCC) && x != 0 { return None; }
+            if kind == BOUND { d.loose[i] = x+1; }
+            d.x[i] = x;
+            d.cost[i] += x;
+        }
+    }
+    d.n += 1;
+    Some(())
+}
+fn load(s: &[u8], d: &mut Dag) -> Option<usize> {
+    let a = locate(&s)?;
+    if !dispatch(&s,&a) { return None; }
+    let mut p = Scan { at: a.body };
+    if !matches(&s,&mut p,b"(a:&mut Arena,u:usize)->Option<usize> uses alloc {") { return None; }
+    while d.n < 64 {
+        let i = d.n;
+        if !matches(&s,&mut p,b"let") {
+            row(&s,&mut p,&mut d)?;
+            if !matches(&s,&mut p,b"}") || d.loose[i] != 0 { return None; }
+            return Some(i);
+        }
+        let n = token(&s,&mut p)?;
+        if s[n] < 97 || s[n] > 122 || same(&s[n..p.at],b"a") || same(&s[n..p.at],b"u")
+            || same(&s[n..p.at],b"node") || lookup(&s,&d,&s[n..p.at]) != i { return None; }
+        d.start[i] = n;
+        d.end[i] = p.at;
+        if !matches(&s,&mut p,b"=") { return None; }
+        row(&s,&mut p,&mut d)?;
+        if !matches(&s,&mut p,b"?;") { return None; }
+    }
+    None
+}
+fn emit(d: &Dag, i: usize) uses io {
+    let k = d.kind[i];
+    let x = d.x[i];
+    if k == PI || k == APP {
+        if k == PI { print_str("(KPi "); } else { print_str("(KApp "); }
+        emit(&d,x);
+        print_str(" ");
+        emit(&d,d.y[i]);
+        print_str(")");
+    } else if k == BOUND {
+        for j in 0usize..x { print_str("(KUp "); }
+        print_str("KTop");
+        for j in 0usize..x { print_str(")"); }
+    } else if k == SORT {
+        if x == 64 { print_str("(KSort u)"); }
+        else {
+            print_str("(KSort ");
+            for j in 0usize..x { print_str("(UvSucc "); }
+            print_str("UvZero");
+            for j in 0usize..x { print_str(")"); }
+            print_str(")");
+        }
+    } else if k == NAT { print_str("(BqConst VNat)"); }
+    else if k == SUCC { print_str("(BqConst VSucc)"); }
+    else {
+        print_str("(BqConst ");
+        for j in 0usize..x { print_str("(VNext "); }
+        print_str("VEmpty");
+        for j in 0usize..x { print_str(")"); }
+        print_str(")");
+    }
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut d = Dag { n: 0, start: [0usize;64], end: [0usize;64], kind: [0usize;64],
+        x: [0usize;64], y: [0usize;64], loose: [0usize;64], cost: [0usize;64] };
+    let mut root = 0usize;
+    match load(&s,&mut d) {
+        None => { return 1; },
+        Some(i) => { root = i; },
+    }
+    print_str("(def RcSyntax (-> UvCut KT) (fn u UvCut ");
+    emit(&d,root);
+    print_str("))\n");
+    0
+}
+
+#[test]
+fn bound_index_and_unknown_child() {
+    let mut d = Dag { n: 0, start: [0usize;64], end: [0usize;64], kind: [0usize;64],
+        x: [0usize;64], y: [0usize;64], loose: [0usize;64], cost: [0usize;64] };
+    let mut p = Scan { at: 0 };
+    assert row(b"node(&mut a,BOUND,3,0)",&mut p,&mut d) == Some(());
+    assert d.loose[0] == 4;
+    p.at = 0;
+    assert row(b"node(&mut a,APP,missing,missing)",&mut p,&mut d) == None;
+    assert d.n == 1;
+}

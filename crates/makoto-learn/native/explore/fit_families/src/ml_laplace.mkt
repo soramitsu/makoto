@@ -1,0 +1,74 @@
+use ml_extended::{complement, exactly, ln_extended, logarithm, negated, over, rounded};
+use ml_family_parts::{is_place, located, standard};
+use ml_real::{INFINITY, NAN};
+use ml_sum::Pair;
+
+fn valid(location: f64, scale: f64) -> bool {
+    is_place(location) && ml_igamma::shape(scale)
+}
+
+/// `e^-|z| / 2`.
+fn halved(z: Pair) -> Tail {
+    Tail { log: if z.hi < 0.0 { z } else { negated(z) }, factor: exactly(0.5) }
+}
+
+pub fn density(x: f64, location: f64, scale: f64) -> Tail {
+    over(halved(standard(x, location, scale)), scale)
+}
+
+pub fn tail(x: f64, location: f64, scale: f64, upper: bool) -> Tail {
+    let z = standard(x, location, scale);
+    let t = halved(z);
+    if (z.hi > 0.0) == upper { t } else { complement(t) }
+}
+
+pub fn pdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(density(x, location, scale)) }
+}
+
+pub fn ln_pdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { logarithm(density(x, location, scale)) }
+}
+
+pub fn cdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(tail(x, location, scale, false)) }
+}
+
+pub fn sf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(tail(x, location, scale, true)) }
+}
+
+/// The logarithm of twice the smaller of `p` and `1 - p`. Both are exact.
+fn depth(p: f64) -> Pair {
+    ln_extended(exactly(2.0 * (if p <= 0.5 { p } else { 1.0 - p })))
+}
+
+pub fn quantile(p: f64, location: f64, scale: f64) -> f64 {
+    if !(valid(location, scale) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    if p == 0.0 || p == 1.0 {
+        return if p == 0.0 { -INFINITY } else { INFINITY };
+    }
+    let l = depth(p);
+    located(location, scale, if p <= 0.5 { l } else { negated(l) })
+}
+
+pub fn sf_quantile(q: f64, location: f64, scale: f64) -> f64 {
+    if !(valid(location, scale) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 {
+        return if q == 0.0 { INFINITY } else { -INFINITY };
+    }
+    let l = depth(q);
+    located(location, scale, if q <= 0.5 { negated(l) } else { l })
+}
+
+pub fn mean(location: f64, scale: f64) -> f64 {
+    if valid(location, scale) { location } else { NAN }
+}
+
+pub fn variance(location: f64, scale: f64) -> f64 {
+    if valid(location, scale) { 2.0 * (scale * scale) } else { NAN }
+}

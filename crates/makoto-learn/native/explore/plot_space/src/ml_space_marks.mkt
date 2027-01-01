@@ -1,0 +1,161 @@
+use ml_buffer::Buffer;
+use ml_float_format::shortest;
+use ml_label::{font_for, plain_in};
+use ml_markup::{markup_in, signed};
+use ml_plot::Axis;
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::Range;
+use ml_plot_steps::Held;
+use ml_plot_theme::{Theme, face};
+use ml_plot_ticker::ticks_in;
+use ml_plot_ticks::{mark, unmarked};
+use ml_real::max;
+use ml_space_room::axis_map;
+
+fn range_of(r: &Room, axis: usize) -> Range {
+    if axis < 3 { r.ranges[axis] } else { Range { low: 0.0, high: 1.0 } }
+}
+
+/// The room for labels along an axis that is seen with the length `whole`, of which `part` counts.
+fn ruler(t: &Theme, r: &Room, axis: usize, part: f64, whole: f64, across: bool) -> Ruler {
+    let m = axis_map(&r, axis);
+    let pitch = if across { 4.5 * t.small } else { 3.2 * t.small };
+    Ruler {
+        scale: m.scale,
+        length: part,
+        across: across,
+        face: face(&t),
+        size: t.small,
+        gap: if across { 0.8 * t.small } else { 0.35 * t.small },
+        pitch: max(pitch * part / whole, 1.0),
+    }
+}
+
+/// Labels at chosen places, or at those of categories.
+fn chosen(fonts: &[Loaded], t: &Theme, a: &Axis, range: Range) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut out = unmarked(range);
+    if a.names.len() > 0 {
+        for i in 0..a.names.len() {
+            let x = i as% f64;
+            if x >= range.low && x <= range.high {
+                let l = markup_in(&fonts, font_for(&fonts, face(&t)), t.small, &a.names[i])?;
+                mark(&mut out, x, l)?;
+            }
+        }
+        return Ok(out);
+    }
+    for i in 0..a.ticks.len() {
+        let x = a.ticks[i];
+        if x >= range.low && x <= range.high {
+            let text = written(x)?;
+            let l = plain_in(&fonts, font_for(&fonts, face(&t)), t.small, &text, false)?;
+            mark(&mut out, x, l)?;
+        }
+    }
+    Ok(out)
+}
+
+/// A number with as few digits as tell it from others, and a true minus sign.
+fn written(x: f64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let style = ml_float_format::plain();
+    shortest(&mut b, f64_to_bits(x), &style);
+    let mut c = Buffer::new();
+    signed(&mut c, &b.data);
+    c.finish()
+}
+
+fn marks_of(
+    fonts: &[Loaded],
+    t: &Theme,
+    a: &Axis,
+    r: &Room,
+    axis: usize,
+    wide: f64,
+    high: f64,
+) -> Result<Ticks, Error>
+    uses alloc
+{
+    let range = range_of(&r, axis);
+    if a.names.len() > 0 || a.chosen {
+        return chosen(&fonts, &t, &a, range);
+    }
+    let whole = f64_sqrt(wide * wide + high * high);
+    if !(whole > 1.5 * t.small) {
+        return Ok(unmarked(range));
+    }
+    let held = Held { low: true, high: true };
+    if !(high > 1.0) {
+        let one = ruler(&t, &r, axis, wide, whole, true);
+        return ticks_in(&fonts, range, held, &one);
+    }
+    let two = ruler(&t, &r, axis, high, whole, false);
+    let up = ticks_in(&fonts, range, held, &two)?;
+    if !(wide > 1.0) {
+        return Ok(up);
+    }
+    let one = ruler(&t, &r, axis, wide, whole, true);
+    let across = ticks_in(&fonts, range, held, &one)?;
+    if across.ticks.len() >= up.ticks.len() { Ok(across) } else { Ok(up) }
+}
+
+pub fn marking(fonts: &[Loaded], s: &Space, r: &Room, axis: usize, wide: f64, high: f64) -> Result<
+    Ticks,
+    Error,
+> {
+    if s.flat.panels.len() == 0 || s.high.panels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let t = s.flat.theme;
+    match axis {
+        0 => marks_of(&fonts, &t, &s.flat.panels[0].x, &r, 0, wide, high),
+        1 => marks_of(&fonts, &t, &s.flat.panels[0].y, &r, 1, wide, high),
+        _ => marks_of(&fonts, &t, &s.high.panels[0].y, &r, 2, wide, high),
+    }
+}
+
+/// Append a power of ten to a name.
+fn powered(label: &[u8], power: i32) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&label);
+    if power != 0 {
+        if label.len() > 0 {
+            b.text(" (");
+        }
+        b.text("\\times 10^{");
+        b.sint(power as i64);
+        b.byte(125);
+        if label.len() > 0 {
+            b.byte(41);
+        }
+    }
+    b.finish()
+}
+
+pub fn name_of(s: &Space, axis: usize, power: i32) -> Result<Vec<u8>, Error> {
+    if s.flat.panels.len() == 0 || s.high.panels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    match axis {
+        0 => powered(&s.flat.panels[0].x.label, power),
+        1 => powered(&s.flat.panels[0].y.label, power),
+        _ => powered(&s.high.panels[0].y.label, power),
+    }
+}
+
+pub fn is_named(s: &Space, axis: usize) -> bool {
+    if s.flat.panels.len() == 0 || s.high.panels.len() == 0 {
+        return false;
+    }
+    match axis {
+        0 => s.flat.panels[0].x.names.len() > 0,
+        1 => s.flat.panels[0].y.names.len() > 0,
+        _ => s.high.panels[0].y.names.len() > 0,
+    }
+}

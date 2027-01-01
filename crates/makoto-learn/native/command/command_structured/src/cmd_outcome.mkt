@@ -1,0 +1,558 @@
+use cmd_items::size;
+use cmd_row::{integer, outcome};
+use cmd_table::least;
+use cmd_type::{after_head, definition, holds, home, need, prefix, put_contents, says};
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use learn_failure::{closed, cloned, described, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_text::{Span, equal};
+
+/// The greatest number of vertices.
+const VERTICES: usize = 4096;
+
+/// The first node of the type inside a type of this kind, as in `["vec", T]`.
+fn inside(v: &Value, k: usize, kind: &[u8]) -> Option<usize> {
+    let head = after_head(k);
+    if tag(&v, k) == 7 && says(&v, head, &kind) { Some(after(&v, head)) } else { None }
+}
+
+/// The length of the array of bytes at node `k`.
+fn bytes(v: &Value, k: usize) -> Option<usize> {
+    match inside(&v, k, "array") {
+        Some(item) => {
+            if !says(&v, item, "u8") {
+                return None;
+            }
+            match unsigned(&v, after(&v, item)) {
+                Some(n) => if n <= 4294967295 { Some(n as usize) } else { None },
+                None => None,
+            }
+        }
+        None => None,
+    }
+}
+
+fn vector(v: &Value, k: usize, fallible: bool) -> Option<Rows> {
+    let item = match inside(&v, k, "vec") {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let single = says(&v, item, "u8");
+    let mut width: usize = 1;
+    if !single {
+        width = match bytes(&v, item) {
+            Some(n) => n,
+            None => 0,
+        };
+    }
+    if width < 1 || width > 8 {
+        return None;
+    }
+    Some(Rows { width: width, array: !single, fallible: fallible })
+}
+
+/// The text at the entry `key` of node `d`.
+fn entry(v: &Value, d: usize, key: &[u8]) -> Option<Span> {
+    match field(&v, d, &key) {
+        Some(k) => contents(&v, k),
+        None => None,
+    }
+}
+
+fn states(v: &Value, d: usize, key: &[u8], text: &[u8]) -> bool {
+    match field(&v, d, &key) {
+        Some(k) => says(&v, k, &text),
+        None => false,
+    }
+}
+
+/// Whether the type defined at node `d` is in the prelude.
+fn known(v: &Value, d: usize) -> bool {
+    match entry(&v, d, "name") {
+        Some(x) => x.start <= x.end
+            && x.end <= v.bytes.len()
+            && x.end - x.start >= 9
+            && equal(&v.bytes[x.start..x.start + 9], "prelude::"),
+        None => false,
+    }
+}
+
+/// Whether the variant at node `k` has this name and a single payload, whose node is the result.
+fn variant(v: &Value, k: usize, name: &[u8]) -> Option<usize> {
+    let label = after_head(k);
+    let list = after(&v, label);
+    if says(&v, label, &name) && tag(&v, list) == 7 && count(&v, list) == 1 {
+        Some(after_head(list))
+    } else {
+        None
+    }
+}
+
+/// The success of the `Result` with `AllocError` that is defined at node `d`.
+fn success(v: &Value, types: usize, d: usize) -> Option<usize> {
+    if !known(&v, d) || !states(&v, d, "origin", "instance") {
+        return None;
+    }
+    let list = match field(&v, d, "variants") {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    if count(&v, list) != 2 {
+        return None;
+    }
+    let first = after_head(list);
+    let bad = match variant(&v, after(&v, first), "Err") {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    if inside(&v, bad, "struct") == None {
+        return None;
+    }
+    match definition(&v, types, after_head(bad)) {
+        Some(e) => {
+            let empty = match field(&v, e, "fields") {
+                Some(k) => count(&v, k) == 0,
+                None => false,
+            };
+            if !empty || !states(&v, e, "name", "prelude::AllocError") {
+                return None;
+            }
+        }
+        None => {
+            return None;
+        }
+    }
+    variant(&v, first, "Ok")
+}
+
+/// The rows of the type at node `k`.
+fn listed(v: &Value, types: usize, k: usize) -> Option<Rows> {
+    if inside(&v, k, "enum") == None {
+        return vector(&v, k, false);
+    }
+    match definition(&v, types, after_head(k)) {
+        Some(d) => match success(&v, types, d) {
+            Some(own) => vector(&v, own, true),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pub fn owned(v: &Value) -> Option<Rows> {
+    if v.nodes.len() == 0 {
+        return None;
+    }
+    let f = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    match field(&v, f, "result") {
+        Some(k) => match field(&v, f, "types") {
+            Some(types) => listed(&v, types, k),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Whether the type defined at node `d` stands in the module of the function at node `f`.
+fn local(v: &Value, f: usize, d: usize) -> bool {
+    let own = home(&v, f);
+    match entry(&v, d, "name") {
+        Some(x) => {
+            if x.start > x.end
+                || x.end > v.bytes.len()
+                || own.start > own.end
+                || own.end > v.bytes.len() {
+                return false;
+            }
+            let split = prefix(&v.bytes[x.start..x.end]);
+            split <= x.end - x.start
+                && equal(&v.bytes[own.start..own.end], &v.bytes[x.start..x.start + split])
+        }
+        None => false,
+    }
+}
+
+/// The name of the type defined at node `d`, without its module.
+fn type_name(v: &Value, f: usize, d: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    cmd_type::put_type_name(&v, d, home(&v, f), &mut b);
+    closed(b)
+}
+
+/// A record whose fields are bytes, or with `rooted` false arrays of bytes of one length.
+fn record(v: &Value, f: usize, d: usize, rooted: bool) -> Result<Option<Layout>, Failure>
+    uses alloc
+{
+    if !local(&v, f, d)
+        || !holds(&v, d, "copy", true)
+        || !holds(&v, d, "linear", false)
+        || !states(&v, d, "origin", "declared") {
+        return Ok(None);
+    }
+    let list = match field(&v, d, "fields") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let width = count(&v, list);
+    if width < 1 || width > 8 {
+        return Ok(None);
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut capacity: Option<usize> = None;
+    let mut at = after_head(list);
+    for i in 0..width {
+        let label = after_head(at);
+        let kind = after(&v, label);
+        if rooted {
+            if !says(&v, kind, "u8") {
+                return Ok(None);
+            }
+        } else {
+            let own = bytes(&v, kind);
+            if own == None || i > 0 && own != capacity {
+                return Ok(None);
+            }
+            capacity = own;
+        }
+        let mut name = Buffer::new();
+        put_contents(&v, label, &mut name);
+        let name = closed(name)?;
+        put(&mut names, name)?;
+        at = after(&v, at);
+    }
+    let ty = type_name(&v, f, d)?;
+    let r = Record { ty: ty, fields: names };
+    Ok(Some(Layout { capacity: capacity, width: width, record: Some(r), rows: None }))
+}
+
+fn sized(l: &Layout) -> bool {
+    match l.capacity {
+        Some(n) => n >= 1 && n <= VERTICES,
+        None => true,
+    }
+}
+
+pub fn layout(v: &Value, rooted: bool) -> Result<Option<Layout>, Failure> {
+    let f = need(&v, 0, "function")?;
+    let k = need(&v, f, "result")?;
+    let types = need(&v, f, "types")?;
+    if !rooted {
+        match listed(&v, types, k) {
+            Some(r) => {
+                let l = Layout { capacity: None, width: r.width, record: None, rows: Some(r) };
+                return Ok(Some(l));
+            }
+            None => {}
+        }
+    }
+    if inside(&v, k, "struct") != None {
+        let made = match definition(&v, types, after_head(k)) {
+            Some(d) => record(&v, f, d, rooted)?,
+            None => None,
+        };
+        return Ok(
+            match made {
+                Some(l) => if sized(&l) { Some(l) } else { None },
+                None => None,
+            },
+        );
+    }
+    let n = match bytes(&v, k) {
+        Some(n) => n,
+        None => {
+            return Ok(None);
+        }
+    };
+    Ok(
+        if rooted {
+            if n >= 1 && n <= 8 {
+                Some(Layout { capacity: None, width: n, record: None, rows: None })
+            } else {
+                None
+            }
+        } else if n >= 1 && n <= VERTICES {
+            Some(Layout { capacity: Some(n), width: 1, record: None, rows: None })
+        } else {
+            None
+        },
+    )
+}
+
+pub fn places(l: &Layout) -> Option<usize> {
+    if l.capacity != None {
+        return l.capacity;
+    }
+    match l.rows {
+        Some(_) => Some(VERTICES),
+        None => None,
+    }
+}
+
+pub fn volume(l: &Layout, nodes: usize) -> usize {
+    match places(&l) {
+        Some(_) => l.width *% nodes,
+        None => l.width,
+    }
+}
+
+/// A refusal of a result.
+fn refused(row: usize, text: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("observation ");
+    b.uint(row as u64);
+    b.text(": ");
+    b.text(&text);
+    described(Error::Domain, b)
+}
+
+/// Append the bytes from `from` up to `to`.
+fn put_bytes(s: &[u8], from: usize, to: usize, out: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    if from > to || to > s.len() {
+        return Err(plain(Error::Shape));
+    }
+    for i in from..to
+        invariant to <= s.len()
+    {
+        put(&mut out, s[i] as i64)?;
+    }
+    Ok(())
+}
+
+/// The number in four bytes.
+fn number(s: &[u8], at: usize) -> Result<usize, Failure> {
+    if at > s.len() || s.len() - at < 4 {
+        return Err(plain(Error::Shape));
+    }
+    let n = integer(&s, at, 4, false);
+    if n < 0 || n > 4294967295 {
+        return Err(plain(Error::Shape));
+    }
+    Ok(n as usize)
+}
+
+/// Read a vector at `at`. The result is the place after it.
+fn rows(
+    s: &[u8],
+    at: usize,
+    row: usize,
+    nodes: usize,
+    r: Rows,
+    how: Extent,
+    labels: &mut Vec<i64>,
+    lengths: &mut Vec<usize>,
+) -> Result<usize, Failure>
+    uses alloc
+{
+    let mut at = at;
+    if r.fallible {
+        let kind = number(&s, at)?;
+        if kind != 0 {
+            let e = refused(row, "node output allocation failed");
+            return Err(e);
+        }
+        at = at +% 4;
+    }
+    let n = number(&s, at)?;
+    at = at +% 4;
+    let free = match how {
+        Extent::Vertices => {
+            if n != nodes {
+                let mut b = Buffer::new();
+                b.text("expected ");
+                b.uint(nodes as u64);
+                b.text(" node outputs, got ");
+                b.uint(n as u64);
+                let text = closed(b)?;
+                let e = refused(row, &text);
+                return Err(e);
+            }
+            false
+        }
+        Extent::Copies => {
+            if n > nodes *% 4 {
+                let e = refused(row, "learned lengths allow at most four rows per node");
+                return Err(e);
+            }
+            true
+        }
+        Extent::Free => true,
+    };
+    let size = n *% r.width;
+    put_bytes(&s, at, at +% size, &mut labels)?;
+    if free {
+        put(&mut lengths, size)?;
+    }
+    Ok(at +% size)
+}
+
+/// Read `width` arrays with an entry for each vertex. The labels stand vertex by vertex.
+fn arrays(
+    s: &[u8],
+    at: usize,
+    row: usize,
+    nodes: usize,
+    width: usize,
+    capacity: usize,
+    out: &mut Vec<i64>,
+) -> Result<usize, Failure>
+    uses alloc
+{
+    let end = at +% width *% capacity;
+    if width > 8 || capacity > VERTICES || end > s.len() || end < at || nodes > capacity {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..nodes {
+        for c in 0..width
+            invariant i < nodes
+        {
+            let k = at +% c *% capacity +% i;
+            let x: u8 = if k < s.len() { s[k] } else { 0 };
+            put(&mut out, x as i64)?;
+        }
+    }
+    for c in 0..width {
+        for i in nodes..capacity
+            invariant nodes <= capacity
+        {
+            let k = at +% c *% capacity +% i;
+            if k < s.len() && s[k] != 0 {
+                let e = refused(row, "unused per-node output rows must be zero");
+                return Err(e);
+            }
+        }
+    }
+    Ok(end)
+}
+
+/// Read one result at `at`.
+fn result_at(
+    s: &[u8],
+    at: usize,
+    row: usize,
+    nodes: usize,
+    l: &Option<Layout>,
+    how: Reading,
+    labels: &mut Vec<i64>,
+    lengths: &mut Vec<usize>,
+) -> Result<usize, Failure>
+    uses alloc
+{
+    match how {
+        Reading::Integer(t) => {
+            let n = size(t);
+            let to = at +% n;
+            if to > s.len() || to < at {
+                return Err(plain(Error::Shape));
+            }
+            put(&mut labels, integer(&s, at, n, least(t) < 0))?;
+            Ok(to)
+        }
+        Reading::Bytes(extent) => match l {
+            Some(own) => match own.rows {
+                Some(r) => rows(&s, at, row, nodes, r, extent, &mut labels, &mut lengths),
+                None => match own.capacity {
+                    Some(c) => arrays(&s, at, row, nodes, own.width, c, &mut labels),
+                    None => {
+                        let to = at +% own.width;
+                        put_bytes(&s, at, to, &mut labels)?;
+                        Ok(to)
+                    }
+                },
+            },
+            None => Err(plain(Error::Shape)),
+        },
+    }
+}
+
+pub fn read(
+    answer: &[u8],
+    name: &[u8],
+    first: usize,
+    nodes: &[usize],
+    l: &Option<Layout>,
+    how: Reading,
+    seen: &mut Seen,
+) -> Result<(), Failure> {
+    // The interpreter would copy a field that is lent for each row.
+    let mut labels = mem_replace(&mut seen.labels, vec_new());
+    let mut lengths = mem_replace(&mut seen.lengths, vec_new());
+    let mut steps = seen.steps;
+    let mut at: usize = 0;
+    for i in 0..nodes.len() {
+        let x = match outcome(&answer, at, 0) {
+            Some(x) => x,
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        };
+        if !x.clean {
+            let mut b = Buffer::new();
+            b.text(&name);
+            b.text(" failed on observation ");
+            b.uint((first +% i) as u64);
+            let e = described(Error::Domain, b);
+            return Err(e);
+        }
+        steps = steps +% x.steps;
+        at = result_at(
+            &answer,
+            x.at.end,
+            first +% i,
+            nodes[i],
+            &l,
+            how,
+            &mut labels,
+            &mut lengths,
+        )?;
+    }
+    seen.labels = labels;
+    seen.lengths = lengths;
+    seen.steps = steps;
+    Ok(())
+}
+
+pub fn twin(r: &Option<Record>) -> Result<Option<Record>, Failure> {
+    match r {
+        Some(own) => {
+            let ty = cloned::<u8>(&own.ty)?;
+            let fields = cmd_form::copied(&own.fields)?;
+            Ok(Some(Record { ty: ty, fields: fields }))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn root_layout(l: &Option<Layout>) -> Result<Option<Layout>, Failure> {
+    match l {
+        Some(own) => {
+            let record = twin(&own.record)?;
+            let x = Layout {
+                capacity: own.capacity,
+                width: own.width,
+                record: record,
+                rows: own.rows,
+            };
+            Ok(Some(x))
+        }
+        None => Ok(None),
+    }
+}

@@ -1,0 +1,208 @@
+// Alternate the center 0,1,0,1,... for times 0 through 63.
+// Bit i of each half is the initial cell at distance i+1.
+const WALL: u64 = 0xaaaaaaaaaaaaaaaa;
+
+fn samples(right: u64) -> u64 {
+    let mut row = right;
+    let mut word = 0u64;
+    for j in 0u32..32 {
+        word = word | ((row&1) << (2*j));
+        let next = (row <<% 1) ^ (row | (row >> 1));
+        row = ((next <<% 1) | 1) ^ (next | (next >> 1));
+    }
+    // A live right neighbor at even time forces it dead two steps later.
+    assert (word & (word >> 2)) == 0;
+    word
+}
+
+// Temporal columns, earliest time first. In the first step any unknown
+// odd-time samples are masked out by WALL. The low bit of each recovered
+// column fixes exactly one initial cell to the left of the center.
+fn forced(trace: u64) -> u64 {
+    let mut r = trace;
+    let mut c = WALL;
+    let mut left = 0u64;
+    for i in 0u32..63 {
+        let l = (c >> 1) ^ (c | r);
+        left = left | ((l&1) << i);
+        r = c;
+        c = l;
+    }
+    left
+}
+
+fn mask(width: usize) -> u64 { (1u64 << (width as u32))-1 }
+
+fn length(left: u64, width: usize) -> usize {
+    let mut i = width;
+    while i < 63 && ((left >> (i as u32))&1) == 0 { i += 1; }
+    i+1
+}
+
+// Unforced forward simulation. Center bit 63 has its full backward
+// cone available on both sides, even at t = 63.
+fn direct(left: u64, right: u64) -> usize {
+    let mut row = (right as u128) << 64;
+    for i in 0u32..63 {
+        row = row | ((((left >> i)&1) as u128) << (62-i));
+    }
+    for t in 0usize..64 {
+        if ((row >> 63)&1) != (t%2) as u128 { return t; }
+        row = (row <<% 1) ^ (row | (row >> 1));
+    }
+    64
+}
+
+// Exact maximum among rows centered on zero supported in [-w,w],
+// unless the horizon is reached. Verify each best completion directly.
+fn finite(w: usize) -> [u64;4] {
+    assert w <= 20;
+    let mut best = [0u64;4];
+    for right in 0u64..mask(w)+1 {
+        let left = forced(samples(right));
+        let n = length(left,w) as u64;
+        if n > best[0] {
+            best[0] = n;
+            best[1] = left & mask(w);
+            best[2] = right;
+            best[3] = 0;
+        }
+        if n == best[0] { best[3] += 1; }
+    }
+    assert direct(best[1],best[2]) == best[0] as usize;
+    best
+}
+
+// Relax the right half to all binary words without adjacent ones.
+// Overcounting realizable words still gives a valid necessary condition.
+fn visit(trace: u64, at: u32, end: u32, stats: &mut [u64]) {
+    if at >= end {
+        let mut x = forced(trace) & mask((2*end-1) as usize);
+        let mut width = 0u64;
+        while x != 0 { x = x >> 1; width += 1; }
+        stats[0] += 1;
+        if width < stats[1] { stats[1] = width; stats[2] = trace; stats[3] = 0; }
+        if width == stats[1] { stats[3] += 1; }
+        return;
+    }
+    visit(trace,at+1,end,&mut stats);
+    visit(trace | (1u64 << (2*at)),at+2,end,&mut stats);
+}
+
+// Track the six cells immediately right of the center. The exterior
+// signal at cell seven is unrestricted at both steps of each pair.
+fn transitions() -> [u64;64] {
+    let mut table = [0u64;64];
+    for s in 0usize..64 {
+        for edge in 0u64..4 {
+            let x = (s as u64) | ((edge&1) << 6);
+            let y = (((x << 1) ^ (x | (x >> 1)))&63) | ((edge >> 1) << 6);
+            let z = (((y << 1) | 1) ^ (y | (y >> 1)))&63;
+            table[s] = table[s] | (1u64 << (z as u32));
+        }
+    }
+    table
+}
+
+fn follow(states: u64, symbol: u64, table: &[u64]) -> u64 {
+    let mut next = 0u64;
+    let mut i = symbol;
+    while i < 64 {
+        if (states & (1u64 << (i as u32))) != 0 { next = next | table[i as usize]; }
+        i += 2;
+    }
+    next
+}
+
+fn constrained(trace: u64, at: u32, end: u32, states: u64, table: &[u64], stats: &mut [u64]) {
+    if at == end {
+        assert (trace & (trace >> 2)) == 0;
+        visit(trace,at,end,&mut stats);
+        return;
+    }
+    for bit in 0u64..2 {
+        let next = follow(states,bit,&table);
+        if next != 0 {
+            constrained(trace | (bit << (2*at)),at+1,end,next,&table,&mut stats);
+        }
+    }
+}
+
+fn show(n: u64, data: &[u64]) uses io {
+    print_uint(n);
+    for i in 0usize..4 { print_str(","); print_uint(data[i]); }
+    println();
+}
+
+pub fn run() uses io {
+    print_str("radius,best_length_capped_64,left,right,attaining_right_halves\n");
+    for w in 0usize..21 {
+        let best = finite(w);
+        show(w as u64,&best);
+    }
+    print_str("length,relaxed_words,min_left_radius,one_trace,attaining_words\n");
+    for h in 1u32..9 {
+        let mut stats = [0u64,64,0,0];
+        visit(0,0,4*h,&mut stats);
+        show((8*h) as u64,&stats);
+    }
+    let table = transitions();
+    print_str("length,six_cell_words,min_left_radius,one_trace,attaining_words\n");
+    for h in 1u32..9 {
+        let mut stats = [0u64,64,0,0];
+        constrained(0,0,4*h,u64::MAX,&table,&mut stats);
+        show((8*h) as u64,&stats);
+    }
+}
+
+#[test]
+fn brute_small_seeds() {
+    for w in 0usize..7 {
+        let mut maximum = 0usize;
+        for r in 0u64..mask(w)+1 {
+            let required = forced(samples(r));
+            assert direct(required,r) == 64;
+            for left in 0u64..mask(w)+1 {
+                let n = direct(left,r);
+                assert n == length(required ^ left,0);
+                if n > maximum { maximum = n; }
+            }
+        }
+        let summary = finite(w);
+        assert summary[0] == maximum as u64;
+    }
+}
+
+#[test]
+fn relaxed_words_and_faults() {
+    let mut stats = [0u64,64,0,0];
+    visit(0,0,8,&mut stats);
+    assert stats[0] == 55;
+    let right = 19u64;
+    let trace = samples(right);
+    assert forced(trace) == forced(trace ^ WALL);
+    let left = forced(trace);
+    for i in 0u32..63 { assert direct(left ^ (1u64 << i),right) == (i+1) as usize; }
+}
+
+#[test]
+fn six_cell_control() {
+    let table = transitions();
+    assert follow(0,0,&table) == 0;
+    assert follow(follow(u64::MAX,1,&table),1,&table) == 0;
+    let mut seen = [false;32];
+    let mut count = 0u64;
+    for r in 0u64..4096 {
+        let trace = samples(r);
+        let mut states = u64::MAX;
+        for j in 0u32..32 {
+            states = follow(states,(trace >> (2*j))&1,&table);
+            assert states != 0;
+        }
+        let index = (trace&31) as usize;
+        if !seen[index] { seen[index] = true; count += 1; }
+    }
+    let mut stats = [0u64,64,0,0];
+    constrained(0,0,3,u64::MAX,&table,&mut stats);
+    assert stats[0] == count;
+}

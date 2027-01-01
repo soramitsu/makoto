@@ -1,0 +1,169 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_neighbors_metric::Metric;
+use ml_neighbors_store::{Store, stored};
+use ml_neighbors_tree::{Tree, fits};
+use ml_vec::within;
+
+/// Exact nearest neighbours of the rows of a matrix.
+///
+/// `build` prepares the points once, and the queries after it can be many. The distance is the
+/// number that `distance` gives for two rows. The answers are defined by those numbers alone:
+/// candidates are ordered by distance, and equal distances by row number, lowest first. A
+/// neighbour is therefore the same, and its distance has the same bits, whichever `Method`
+/// found it. Points that repeat each other are different candidates with equal distances.
+///
+/// Points and queries must have finite coordinates. `Error::Domain` stands for a coordinate or
+/// a parameter outside the domain and `Error::Shape` for sizes that do not go together. A
+/// matrix without columns has points that are all 0 from each other.
+
+/// How `build` arranges the points.
+#[derive(Copy)]
+pub enum Method {
+    /// Compare every query with every point.
+    Brute,
+    /// Put the points into a k-d tree, a tree of boxes, and look only into the boxes that can
+    /// hold an answer.
+    KdTree,
+    /// Put the points into a tree of balls. In all measurements with 2000 points or more, brute
+    /// force or the k-d tree was as fast or faster.
+    BallTree,
+}
+
+/// The method to use for `points` points in `dims` columns when nothing else is known of them:
+/// brute force for fewer than 1000 points or no columns, and the k-d tree for the rest, with
+/// every metric. The answers are the same for each. README.md has the measurements behind this.
+pub fn choose(points: usize, dims: usize, metric: &Metric) -> Method;
+
+/// Points that are ready for queries.
+pub struct Index {
+    pub metric: Metric,
+    pub method: Method,
+    pub store: Store,
+    /// Without nodes for `Brute`.
+    pub tree: Tree,
+}
+
+/// The parts of `ix` have the sizes that the searches need.
+pub spec fn built(ix: Index) -> bool {
+    stored(ix.store) && fits(ix.tree, ix.store.dims as int)
+}
+
+/// The answers to queries for the `k` nearest points. The neighbours of query `i` are
+/// `indices[i * k]` to `indices[i * k + k - 1]` by increasing distance, and `distances` holds
+/// their distances at the same places.
+pub struct Nearest {
+    /// The number of queries.
+    pub rows: usize,
+    pub k: usize,
+    pub indices: Vec<usize>,
+    pub distances: Vec<f64>,
+}
+
+/// `r` answers `rows` queries, and every index is below `points`.
+pub spec fn answers(r: Nearest, rows: int, points: int) -> bool {
+    r.rows == rows
+        && r.indices.len() == r.rows * r.k
+        && r.distances.len() == r.rows * r.k
+        && within(r.indices@, points)
+}
+
+/// Lists of different lengths, one for each row, as a compressed sparse matrix stores them. The
+/// list of row `i` is at the places `offsets[i]` to `offsets[i + 1]` of `indices` and of
+/// `distances`.
+pub struct Links {
+    pub offsets: Vec<usize>,
+    pub indices: Vec<usize>,
+    pub distances: Vec<f64>,
+}
+
+/// `l` has a list for each of `rows` rows, and every index is below `points`.
+pub spec fn linked(l: Links, rows: int, points: int) -> bool {
+    l.offsets.len() == rows + 1
+        && l.distances.len() == l.indices.len()
+        && within(l.indices@, points)
+        && (forall |i in 0..rows| l.offsets[i] <= l.offsets[i + 1])
+        && (forall |i in 0..rows + 1| l.offsets[i] <= l.indices.len())
+}
+
+/// Whether `l` is `linked` for its own number of rows, for lists that come without a proof.
+pub fn is_linked(l: &Links, points: usize) -> bool
+    ensures result ==> l.offsets.len() > 0
+    ensures result ==> linked(l, l.offsets.len() - 1, points as int);
+
+/// Lists from their parts. `Error::Shape` when the lengths do not agree, and `Error::Limit` when
+/// an index is not below `points` or the offsets go down or beyond the end.
+pub fn link(
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
+    distances: Vec<f64>,
+    rows: usize,
+    points: usize,
+) -> Result<Links, Error>
+    ensures match result {
+        Ok(l) => linked(l, rows as int, points as int),
+        Err(_) => true,
+    };
+
+/// The distance between two rows of equal length.
+pub fn distance(x: &[f64], y: &[f64], metric: &Metric) -> Result<f64, Error>
+    uses alloc;
+
+/// The distance from each row of `x` to each row of `y`, a matrix with a row for each row of
+/// `x`. `ml_neighbors_pairs::pairwise` computes the distances within one set of rows.
+pub fn distances(x: &Matrix, y: &Matrix, metric: &Metric) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => shaped(d, x.rows as int, y.rows as int),
+        Err(_) => true,
+    };
+
+/// Prepare the rows of `points`. There may be none.
+pub fn build(points: &Matrix, metric: &Metric, method: Method) -> Result<Index, Error>
+    uses alloc
+    ensures match result {
+        Ok(ix) => built(ix),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(ix) => ix.store.count == points.rows && ix.store.dims == points.cols,
+        Err(_) => true,
+    };
+
+/// The `k` nearest points to each row of `queries`. When there are fewer than `k` points, the
+/// answers have as many neighbours as there are points, and `k` of the result says so.
+pub fn nearest(ix: &Index, queries: &Matrix, k: usize) -> Result<Nearest, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => answers(r, queries.rows as int, ix.store.count as int),
+        Err(_) => true,
+    };
+
+/// The `k` nearest points to each point. With `own`, a point is a neighbour of itself, at
+/// distance 0. It then comes first unless a copy of it has a lower row number, and with `k` or
+/// more such copies it is not in its own list. Without `own`, the row itself is left out and
+/// its copies are not, and there are at most `points - 1` neighbours.
+pub fn nearest_own(ix: &Index, k: usize, own: bool) -> Result<Nearest, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => answers(r, ix.store.count as int, ix.store.count as int),
+        Err(_) => true,
+    };
+
+/// The points at most `radius` from each row of `queries`, by increasing distance. The radius
+/// is not negative and may be infinite. Memory grows with the number of neighbours, up to the
+/// number of points for each query.
+pub fn around(ix: &Index, queries: &Matrix, radius: f64) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => linked(l, queries.rows as int, ix.store.count as int),
+        Err(_) => true,
+    };
+
+/// The points at most `radius` from each point, with `own` as in `nearest_own`.
+pub fn around_own(ix: &Index, radius: f64, own: bool) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => linked(l, ix.store.count as int, ix.store.count as int),
+        Err(_) => true,
+    };

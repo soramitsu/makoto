@@ -1,0 +1,80 @@
+use ml_draw::{normal, uniform};
+use ml_model_choice::Smoothing;
+use ml_model_isotonic::Direction;
+use ml_model_local::{LocalKernel, Width};
+use ml_random::seeded;
+use ml_vec::filled;
+use smooth_data::{Truth, planted};
+use smooth_show::show_numbers;
+
+fn spline(xs: &[f64], ys: &[f64], c: Smoothing) -> Result<f64, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let f = ml_model_smooth::fit(&xs, &ys, &none, c)?;
+    Ok(f.statistics.variance)
+}
+
+fn penalized(xs: &[f64], ys: &[f64], c: Smoothing) -> Result<f64, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let o = ml_model_penalized::Options { segments: 40, degree: 3, order: 2, choice: c };
+    let f = ml_model_penalized::fit(&xs, &ys, &none, &o)?;
+    Ok(f.statistics.variance)
+}
+
+fn local(xs: &[f64], ys: &[f64], w: Width) -> Result<f64, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let o = ml_model_local::Options { degree: 1, kernel: LocalKernel::Epanechnikov, width: w };
+    let f = ml_model_local::fit(&xs, &ys, &none, &o)?;
+    Ok(f.statistics.variance)
+}
+
+fn isotonic(xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let f = ml_model_isotonic::fit(&xs, &ys, &none, Direction::Rising)?;
+    Ok(f.residual_squares)
+}
+
+pub fn bench(kind: usize, rows: usize, noise: f64) -> Result<(), Error> {
+    let mut g = seeded(rows as u64);
+    let mut xs = filled(rows, 0.0)?;
+    let mut ys = filled(rows, 0.0)?;
+    for i in 0..rows {
+        let x = uniform(&mut g);
+        let e = normal(&mut g);
+        if i < xs.len() && i < ys.len() {
+            xs[i] = x;
+            ys[i] = planted(Truth::Bend, x) + noise * e;
+        }
+    }
+    let mut out = 0.0;
+    if kind == 0 {
+        out = spline(&xs, &ys, Smoothing::Likelihood)?;
+    }
+    if kind == 1 {
+        out = spline(&xs, &ys, Smoothing::Penalty(1e-5 * (rows as% f64)))?;
+    }
+    if kind == 2 {
+        out = penalized(&xs, &ys, Smoothing::Likelihood)?;
+    }
+    if kind == 3 {
+        out = penalized(&xs, &ys, Smoothing::LeaveOneOut)?;
+    }
+    if kind == 4 {
+        out = local(&xs, &ys, Width::LeaveOneOut)?;
+    }
+    if kind == 5 {
+        out = local(&xs, &ys, Width::Fixed(0.05))?;
+    }
+    if kind == 6 {
+        out = isotonic(&xs, &ys)?;
+    }
+    let line = [kind as% f64, rows as% f64, out];
+    show_numbers("bench", &line)
+}

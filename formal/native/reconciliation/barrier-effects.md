@@ -66,7 +66,7 @@ exception propagation, changed alias and cleared nXS.
 
 ## Native observations
 
-The [boot harness](terminal_boot.py) ran the complete repaired and
+The [boot harness](terminal_boot.sh) ran the complete repaired and
 no-fold objects in separate processes. A64 runs from reset. The other
 modes use the same 12-instruction setup and exception return to
 `0x1000` with IT clear, once per NZCV combination. Each build gave
@@ -81,9 +81,9 @@ Use `packet` for the preceding Sail qualification, `arm` for the
 dispatch qualification's `arm64` directory and `root` for the new
 qualification. All three paths should be absolute. See the
 [compiler guide](runtime-reads.md) for the two object builds. The
-saved check uses the checkout's Kamotsu and Makotoc. The Python
-3.12 launcher runs the shared C parser, stages inputs, and starts the
-requested processes. Makoto checks the [C definitions](barrier_group/src/parts.mkt),
+saved check uses the checkout's Kamotsu and Makotoc, or the readers
+in the folder named by `PROOF_READERS`. The shell launcher stages
+inputs and starts the requested processes. Makoto checks the [C definitions](barrier_group/src/parts.mkt),
 [projection](barrier_group/src/emission.mkt), [observations](barrier_group/src/reset.mkt)
 and [report](barrier_group/src/claims.mkt). Offline replay does not
 start Lean or an emulator. The fresh run needs the matching objects, Lean tools, Apple
@@ -92,9 +92,9 @@ Clang and GMP. Use an empty destination path.
 ```sh
 d=formal/native/reconciliation
 sh "$d/barrier_group/test.sh"
-python3.12 -OBS "$d/terminal_boot.py" --barriers --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --barriers --packet "$packet" --arm "$arm" \
   --archive "$root/barrier"
-python3.12 -OBS "$d/terminal_boot.py" --barriers --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --barriers --packet "$packet" --arm "$arm" \
   --objects "$fixed_object" "$nofold_object" --lean-bin "$leanbin" \
   --gmp "$gmp" --jobs 2 --out "$work/barrier"
 ```

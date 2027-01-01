@@ -1,0 +1,199 @@
+use ml_buffer::Buffer;
+use ml_text::{Span, equal, parse_sint, split};
+use ml_vec::copied;
+use ml_zip::{Archive, Bounds, Defect, Wrong, extract, open, sound};
+use pieces::{put_hex, put_part, put_pieces};
+use ml_zip_write::{Zip, add, zip};
+
+/// A line of a request, and where its words are.
+struct Line {
+    text: Vec<u8>,
+    words: Vec<Span>,
+}
+
+fn word(l: &Line, i: usize) -> Span
+    ensures result.start <= result.end && result.end <= l.text.len()
+{
+    if i >= l.words.len() {
+        return Span { start: 0, end: 0 };
+    }
+    let at = l.words[i];
+    if at.start > at.end || at.end > l.text.len() {
+        return Span { start: 0, end: 0 };
+    }
+    at
+}
+
+/// Word `i` as a number, or 0.
+fn number(l: &Line, i: usize) -> usize {
+    let at = word(&l, i);
+    match parse_sint(&l.text[at.start..at.end]) {
+        Ok(n) => if n > 0 { n as usize } else { 0 },
+        Err(_) => 0,
+    }
+}
+
+fn is_word(l: &Line, i: usize, name: &[u8]) -> bool {
+    let at = word(&l, i);
+    equal(&l.text[at.start..at.end], &name)
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97 { b -% 87 } else { b -% 48 }
+}
+
+/// Word `i` from hexadecimal. A `-` stands for no bytes.
+fn bytes(l: &Line, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = word(&l, i);
+    let mut b = Buffer::new();
+    let mut k: usize = at.start;
+    while k < at.end && at.end - k >= 2 && at.end <= l.text.len()
+        decreases at.end - k
+    {
+        b.byte(nibble(l.text[k]) *% 16 +% nibble(l.text[k + 1]));
+        k = k + 2;
+    }
+    b.finish()
+}
+
+pub fn answers(requests: &[u8]) -> Result<Vec<u8>, Error> {
+    if requests.len() == 0 {
+        return Ok(vec_new());
+    }
+    let lines = split(&requests, 10)?;
+    let mut b = Buffer::new();
+    for i in 0..lines.len() {
+        let at = if i < lines.len() { lines[i] } else { Span { start: 0, end: 0 } };
+        if at.start < at.end && at.end <= requests.len() {
+            let line = copied::<u8>(&requests[at.start..at.end])?;
+            let words = split(&line, 32)?;
+            let l = Line { text: line, words: words };
+            answer(&mut b, &l)?;
+            b.byte(10);
+        }
+    }
+    b.finish()
+}
+
+fn answer(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    if l.words.len() < 2 {
+        return Err(Error::Shape);
+    }
+    if is_word(&l, 0, "make") {
+        return put_made(&mut b, &l);
+    }
+    let data = bytes(&l, l.words.len() - 1)?;
+    if is_word(&l, 0, "zip") {
+        let most = Bounds { entries: number(&l, 1), size: number(&l, 2), total: number(&l, 3) };
+        put_archive(&mut b, &data, most);
+        return Ok(());
+    }
+    if is_word(&l, 0, "escape") {
+        let mut out = Buffer::new();
+        ml_xml::put_escaped(&mut out, &data);
+        let text = out.finish()?;
+        put_hex(&mut b, &text);
+        return Ok(());
+    }
+    put_pieces(&mut b, &l.text, &l.words[1..l.words.len() - 1], &data)
+}
+
+fn put_defect(b: &mut Buffer, d: Defect)
+    uses alloc
+{
+    b.text("fault ");
+    b.uint(archive_reason(d.what));
+    b.text(" ");
+    b.uint(d.position as u64);
+    b.text(" ");
+    b.uint(d.entry as u64);
+}
+
+fn archive_reason(w: Wrong) -> u64 {
+    match w {
+        Wrong::Nothing => 0,
+        Wrong::NoEnd => 1,
+        Wrong::Header => 2,
+        Wrong::Many => 3,
+        Wrong::Name => 4,
+        Wrong::Twice => 5,
+        Wrong::Overlap => 6,
+        Wrong::Encrypted => 7,
+        Wrong::Method => 8,
+        Wrong::Volumes => 9,
+        Wrong::Large => 10,
+        Wrong::Data => 11,
+        Wrong::Checksum => 12,
+        Wrong::Absent => 13,
+    }
+}
+
+fn put_archive(b: &mut Buffer, data: &[u8], most: Bounds)
+    uses alloc
+{
+    let mut d = sound();
+    let opened = open(&data, most, &mut d);
+    match opened {
+        Ok(a) => {
+            b.text("ok");
+            let mut own = a;
+            for i in 0..own.entries.len() {
+                put_entry(&mut b, &mut own, &data, i);
+            }
+        }
+        Err(_) => put_defect(&mut b, d),
+    }
+}
+
+fn put_entry(b: &mut Buffer, a: &mut Archive, data: &[u8], i: usize)
+    uses alloc
+{
+    if i >= a.entries.len() {
+        return;
+    }
+    let e = a.entries[i];
+    b.text(" ");
+    put_part(&mut b, &data, e.name);
+    b.text(":");
+    b.uint(e.size as u64);
+    if e.deflated {
+        b.text(":1:");
+    } else {
+        b.text(":0:");
+    }
+    let mut d = sound();
+    let made = extract(&mut a, &data, i, &mut d);
+    match made {
+        Ok(bytes) => put_hex(&mut b, &bytes),
+        Err(_) => {
+            b.text("!");
+            b.uint(archive_reason(d.what));
+            b.text(",");
+            b.uint(d.position as u64);
+            b.text(",");
+            b.uint(d.entry as u64);
+        }
+    }
+}
+
+fn put_made(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    let mut z: Zip = zip();
+    for k in 0..(l.words.len() -% 1) / 2 {
+        let name = bytes(&l, 2 *% k +% 1)?;
+        let data = bytes(&l, 2 *% k +% 2)?;
+        let done = add(&mut z, &name, &data);
+        if let Err(_) = done {
+            b.text("refused");
+            return Ok(());
+        }
+    }
+    let all = ml_zip_write::finish(z)?;
+    put_hex(&mut b, &all);
+    Ok(())
+}

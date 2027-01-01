@@ -1,0 +1,105 @@
+use learn_minimize_block_model::Place;
+
+// The schedule of the projection search and the answers of its reviews. Rust keeps the names
+// below as constants of `Projection`.
+
+/// The number of axes in the first group of a sweep.
+pub const BLOCK: usize = 8;
+
+/// The rows before the first complete block has been fitted: three corners, a block, two trials.
+pub const FITTED: usize = 13;
+
+pub const WINDOW: usize = 64;
+pub const EXTENDED: usize = 72;
+pub const EARLY_CHECK: usize = 96;
+pub const RECHECK: usize = 128;
+pub const THIRD_WINDOW: usize = 192;
+pub const RECOVERY: usize = 256;
+pub const DELAYED: usize = 384;
+
+/// The rows of a batch and the center fitted to them.
+pub const WIDTH: usize = 17;
+
+/// Finish the batch that spans the 256-call review before regrouping.
+pub const REVIEW_BATCH: usize = 12;
+
+/// Reserve the end of the first window for a provisional move. Three batches cost `3 * 17`
+/// calls, with one center left unmeasured.
+pub const PREVIEW_BATCH: usize = 3;
+pub const PREVIEW_ROWS: usize = 13;
+
+/// A cycle of balanced directions: Rust `Directions::Balanced`. The first radius of the probes
+/// and the first stride of the fitted steps are in thousandths of a span, so that the reviews
+/// need no floats. Every one of the Rust literals is such a number, and dividing by 1000 gives
+/// the same float. `period` is the number of batches before the signs repeat.
+#[derive(Copy)]
+pub struct Cycle {
+    pub radius: u32,
+    pub stride: u32,
+    pub period: usize,
+}
+
+pub const RECOVERY_DIRECTIONS: Cycle = Cycle { radius: 45, stride: 140, period: 16 };
+pub const REGROUP: Cycle = Cycle { radius: 35, stride: 120, period: 16 };
+pub const HALF_CYCLE: Cycle = Cycle { radius: 35, stride: 125, period: 32 };
+pub const WIDE_HALF_CYCLE: Cycle = Cycle { radius: 40, stride: 140, period: 32 };
+pub const LONG_CYCLE: Cycle = Cycle { radius: 35, stride: 140, period: 64 };
+pub const DELAYED_REGROUP: Cycle = Cycle { radius: 40, stride: 120, period: 64 };
+
+/// The constant `LOCAL` of Rust `Projection::start_delayed`.
+pub const LOCAL: Cycle = Cycle { radius: 35, stride: 120, period: 32 };
+
+/// A number of rows or batches. The bound keeps every position that a review computes in range.
+pub type Position = usize where self <= 0x1000000000000;
+
+/// What a review knows about the projection besides the costs.
+#[derive(Copy)]
+pub struct State {
+    /// The first row of the projection search.
+    pub start: Position,
+    /// The number of complete batches.
+    pub batch: Position,
+    /// Whether the provisional move in the fourth batch is still to come.
+    pub preview: bool,
+    /// Whether a center was left unmeasured and its call saved for a later blend: Rust
+    /// `blend_after.is_some()`.
+    pub deferred: bool,
+}
+
+/// The answer of a review that changes the search: a new center, or none to keep the present
+/// one, and a new cycle.
+#[derive(Copy)]
+pub struct Change {
+    pub center: Option<Place>,
+    pub cycle: Cycle,
+}
+
+/// Keep the center.
+pub fn turned(cycle: Cycle) -> Option<Change>
+    ensures result == Some(Change { center: None, cycle: cycle });
+
+example turned(Cycle { radius: 35, stride: 120, period: 16 }) == Some(Change {
+    center: None,
+    cycle: Cycle { radius: 35, stride: 120, period: 16 },
+});
+example turned(Cycle { radius: 35, stride: 120, period: 16 }) != None;
+
+/// Return to the measured row `row`.
+pub fn moved(row: usize, cycle: Cycle) -> Option<Change>
+    ensures result != None;
+
+example moved(5, Cycle { radius: 35, stride: 120, period: 16 }) == Some(Change {
+    center: Some(Place { from: 5, to: 5, halvings: 0 }),
+    cycle: Cycle { radius: 35, stride: 120, period: 16 },
+});
+example moved(5, Cycle { radius: 35, stride: 120, period: 16 }) != None;
+
+/// Move to the middle of two measured rows.
+pub fn halfway(from: usize, to: usize, cycle: Cycle) -> Option<Change>
+    ensures result != None;
+
+example halfway(5, 0, Cycle { radius: 35, stride: 120, period: 16 }) == Some(Change {
+    center: Some(Place { from: 5, to: 0, halvings: 1 }),
+    cycle: Cycle { radius: 35, stride: 120, period: 16 },
+});
+example halfway(5, 0, Cycle { radius: 35, stride: 120, period: 16 }) != None;

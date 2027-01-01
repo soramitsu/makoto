@@ -1,0 +1,104 @@
+use ml_depend_weight::{Rule, Target};
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Covariance matrices for tables with few rows for each column.
+///
+/// The estimate is `(1 - w) S + w T`, where `S` is the sample covariance with the divisor `n - 1`
+/// and `T` a target with few parameters (`ml_depend_weight`). The sample covariance of `p` columns
+/// has at most the rank `n - 1`, and long before that point its large eigenvalues are too large and
+/// the small ones too small. Moving it toward the target takes the eigenvalues of `Identity`
+/// toward each other, and with a weight above 0 the estimate is positive definite, unless all
+/// columns are constant. For the other targets that needs a variance above 0 in every column, and
+/// for `Correlation` a mean correlation above `-1 / (p - 1)`.
+///
+/// `standardized` divides every column by its standard deviation first and multiplies the result
+/// again. The weight does not depend on the units of the columns then, and the target of `Identity`
+/// is that of `Diagonal`, with a slightly different estimate of the weight. The deviations are taken as known, which the derivation
+/// of the weight does not cover. Without it, columns with large numbers decide the weight.
+///
+/// `f_present` leaves out the rows in which a value is missing. `ml_depend_pairwise` uses every
+/// pair of values instead.
+#[derive(Copy)]
+pub struct Shrinkage {
+    pub target: Target,
+    pub rule: Rule,
+    pub standardized: bool,
+}
+
+/// `Identity`, `LedoitWolf`, and the units of the data.
+pub fn shrinkage_default() -> Shrinkage;
+
+/// The extreme eigenvalues of a symmetric matrix.
+#[derive(Copy)]
+pub struct Spectrum {
+    pub least: f64,
+    pub largest: f64,
+    /// The largest eigenvalue over the least. Infinite when the least one is at most `p 2^-52`
+    /// times the largest, which is what rounding leaves of 0. 1 for a matrix without columns.
+    pub condition: f64,
+    /// Whether the iteration for the eigenvalues ended.
+    pub converged: bool,
+}
+
+pub struct Covariance {
+    pub values: Matrix,
+    pub means: Vec<f64>,
+    /// The weight `w` of the target, from 0 to 1.
+    pub shrinkage: f64,
+    /// The estimate of the weight before it was held between 0 and 1.
+    pub wanted: f64,
+    /// The mean variance for `Identity`, in the squared units of the data unless `standardized`, and
+    /// the mean correlation for `Correlation`. 0 for `Diagonal`.
+    pub level: f64,
+    pub spectrum: Spectrum,
+    /// The rows that were used and those with a missing value.
+    pub used: usize,
+    pub missing: usize,
+}
+
+pub spec fn covers(c: Covariance, cols: int) -> bool {
+    shaped(c.values, cols, cols) && c.means.len() == cols
+}
+
+/// The covariance of the columns of `x`. It is symmetric to the bit.
+///
+/// `Error::Domain` for an infinity or a NaN, for fewer than two rows, for a result above the largest
+/// number, for the options that `ml_depend_weight::weight` refuses, and with `standardized` for a
+/// constant column. `Error::Shape` for a matrix that is not valid.
+pub fn covariance(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => covers(c, x.cols as int),
+        Err(_) => true,
+    };
+
+pub fn covariance_present(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => covers(c, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The same estimate for the columns divided by their standard deviations, whatever `standardized`
+/// says. The diagonal is 1, and no units can make it overflow. For `Fixed(0.0)` this is the matrix
+/// of Pearson's correlations. `ml_stats_correlation` gives that one with smaller rounding errors and
+/// takes longer: seven times as long for 100 columns with 100,000 rows.
+pub fn correlation(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => covers(c, x.cols as int),
+        Err(_) => true,
+    };
+
+pub fn correlation_present(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => covers(c, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The extreme eigenvalues of a symmetric matrix by `ml_eigen::values`, which reads the elements on
+/// and below the diagonal. The errors are a small multiple of `2^-53` times the largest one.
+pub fn spectrum(a: &Matrix) -> Result<Spectrum, Error>
+    uses alloc;

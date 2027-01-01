@@ -1,0 +1,285 @@
+use learn_failure::{described, hushed, made, plain, put};
+use learn_geometry::validate;
+use learn_geometry_blend::{Neighbors, View, dot, normalize, priority};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+const NEGATIVE_INFINITY: f64 = -1.0 / 0.0;
+
+pub fn probe<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<
+    Trace,
+    Failure,
+> {
+    let none = learn_geometry::Trace { indices: vec_new(), labels: vec_new() };
+    let done = resumed(&rows, budget, &mut teacher, none);
+    quiet(done)
+}
+
+pub fn resume<T: Teacher>(
+    rows: &[Vec<i64>],
+    budget: usize,
+    teacher: &mut T,
+    prefix: learn_geometry::Trace,
+) -> Result<Trace, Failure> {
+    let done = resumed(&rows, budget, &mut teacher, prefix);
+    quiet(done)
+}
+
+fn quiet(r: Result<Trace, Failure>) -> Result<Trace, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match r {
+        Ok(t) => Ok(t),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+/// The state of a search between two queries.
+struct Search {
+    pool: Vec<Vec<f64>>,
+    /// How many features vary, and 1 when none does.
+    axes: usize,
+    views: Vec<View>,
+    seen: Vec<bool>,
+    near: Vec<Neighbors>,
+    indices: Vec<usize>,
+    labels: Vec<Vec<i64>>,
+    scaled: Vec<Vec<f64>>,
+}
+
+/// The features that vary in the pool.
+fn varying(pool: &[Vec<f64>], width: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..width {
+        let mut some = false;
+        for i in 0..pool.len() {
+            if j < pool[i].len() {
+                if pool[i][j] != 0.0 {
+                    some = true;
+                    break;
+                }
+            }
+        }
+        if some {
+            put(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+fn view(geometry: Geometry, weight: f64) -> View {
+    View { geometry: geometry, weight: weight, knots: vec_new() }
+}
+
+fn start(axes: &[usize]) -> Result<Vec<View>, Failure>
+    uses alloc
+{
+    let mut views: Vec<View> = vec_new();
+    if axes.len() == 0 {
+        put(&mut views, view(Geometry::Joint, 1.0))?;
+        return Ok(views);
+    }
+    if axes.len() == 1 {
+        put(&mut views, view(Geometry::Axis(axes[0]), 1.0))?;
+        return Ok(views);
+    }
+    put(&mut views, view(Geometry::Joint, 1.0 / 3.0))?;
+    put(&mut views, view(Geometry::Projection(vec_new()), 1.0 / 3.0))?;
+    let share: f64 = 1.0 / ((3 *% axes.len()) as% f64);
+    for k in 0..axes.len() {
+        put(&mut views, view(Geometry::Axis(axes[k]), share))?;
+    }
+    Ok(views)
+}
+
+fn uneven(index: usize) -> Failure
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("expected consistent 1..=8 outputs at pool row ");
+    text.uint(index as u64);
+    described(Error::Shape, text)
+}
+
+/// The squared distance of two rows.
+fn square(x: &[f64], y: &[f64]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..x.len() {
+        if i < y.len() {
+            sum = sum + (x[i] - y[i]) * (x[i] - y[i]);
+        }
+    }
+    sum
+}
+
+impl Search {
+    /// The next row to measure.
+    fn choose(&self, slot: usize) -> usize {
+        let mut best: f64 = NEGATIVE_INFINITY;
+        let mut next: usize = 0;
+        for i in 0..self.pool.len() {
+            if i < self.seen.len() && i < self.near.len() {
+                if self.seen[i] {
+                    continue;
+                }
+                let distance: f64 = self.near[i].distance / (self.axes as% f64);
+                let score: f64 = if slot == 0 {
+                    -dot(&self.pool[i], &self.pool[i])
+                } else if slot == 1 || slot % 8 == 7 {
+                    distance
+                } else {
+                    priority(&self.views, &self.pool[i], self.near[i], &self.scaled, distance)
+                };
+                if score > best {
+                    best = score;
+                    next = i;
+                }
+            }
+        }
+        next
+    }
+
+    fn record(&mut self, index: usize, label: Vec<i64>) -> Result<(), Failure>
+        uses alloc
+    {
+        let width: usize = label.len();
+        if width == 0 || width > 8 {
+            return Err(uneven(index));
+        }
+        if self.labels.len() > 0 {
+            if self.labels[0].len() != width {
+                return Err(uneven(index));
+            }
+        }
+        if index >= self.seen.len() {
+            return Err(plain(Error::Shape));
+        }
+        self.seen[index] = true;
+        put(&mut self.indices, index)?;
+        put(&mut self.labels, label)?;
+        self.scaled = normalize(&self.labels)?;
+        Ok(())
+    }
+
+    /// The mean squared error of the old interpolation of one view on the last label.
+    fn missed(&self, k: usize, index: usize) -> f64 {
+        let size: usize = self.scaled.len();
+        if size == 0 || k >= self.views.len() || index >= self.pool.len() {
+            return 0.0;
+        }
+        if index >= self.near.len() {
+            return 0.0;
+        }
+        let blend = self.views[k].predict(&self.pool[index], self.near[index]);
+        let mut sum: f64 = -0.0;
+        for j in 0..self.scaled[size - 1].len() {
+            let error: f64 = blend.moments(&self.scaled, j).first - self.scaled[size - 1][j];
+            sum = sum + error * error;
+        }
+        sum / (self.scaled[size - 1].len() as% f64)
+    }
+
+    // Evaluate the old interpolation against the new label. Only the
+    // common output scale includes this label. Refresh knots afterwards.
+    fn weigh(&mut self, index: usize) {
+        let mut total: f64 = 0.0;
+        for k in 0..self.views.len() {
+            let mse = self.missed(k, index);
+            if k < self.views.len() {
+                self.views[k].weight = self.views[k].weight / (1.0 + 4.0 * mse);
+                total = total + self.views[k].weight;
+            }
+        }
+        for k in 0..self.views.len() {
+            if k < self.views.len() {
+                self.views[k].weight = self.views[k].weight / total;
+            }
+        }
+    }
+
+    fn refresh(&mut self) -> Result<(), Failure>
+        uses alloc
+    {
+        for k in 0..self.views.len() {
+            if k < self.views.len() {
+                self.views[k].refresh(&self.pool, &self.indices, &self.scaled)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Offer the last measurement to all rows that are not measured yet.
+    fn approach(&mut self, index: usize, slot: usize) {
+        for i in 0..self.pool.len() {
+            if i < self.pool.len() && i < self.seen.len() && index < self.pool.len() {
+                if !self.seen[i] && i < self.near.len() {
+                    let distance = square(&self.pool[i], &self.pool[index]);
+                    self.near[i].insert(distance, slot);
+                }
+            }
+        }
+    }
+}
+
+fn resumed<T: Teacher>(
+    rows: &[Vec<i64>],
+    budget: usize,
+    teacher: &mut T,
+    prefix: learn_geometry::Trace,
+) -> Result<Trace, Failure>
+    uses io, alloc
+{
+    validate(&rows, budget)?;
+    let mut past = prefix;
+    let pool = normalize(&rows)?;
+    let axes = varying(&pool, rows[0].len())?;
+    let mut search = Search {
+        pool: pool,
+        axes: if axes.len() > 1 { axes.len() } else { 1 },
+        views: start(&axes)?,
+        seen: made(rows.len(), false)?,
+        near: made(rows.len(), Neighbors::none())?,
+        indices: vec_new(),
+        labels: vec_new(),
+        scaled: vec_new(),
+    };
+    for slot in 0..budget {
+        let known = slot < past.indices.len() && slot < past.labels.len();
+        let index: usize = if known { past.indices[slot] } else { search.choose(slot) };
+        let mut label: Vec<i64> = vec_new();
+        if known {
+            label = mem_replace(&mut past.labels[slot], vec_new());
+        } else {
+            label = teacher.measure(index)?;
+        }
+        search.record(index, label)?;
+        if slot > 0 {
+            search.weigh(index);
+        }
+        search.refresh()?;
+        search.approach(index, slot);
+    }
+    finished(search)
+}
+
+fn finished(search: Search) -> Result<Trace, Failure>
+    uses alloc
+{
+    let mut last = search;
+    let indices = mem_replace(&mut last.indices, vec_new());
+    let labels = mem_replace(&mut last.labels, vec_new());
+    let mut views: Vec<(Geometry, f64)> = vec_new();
+    for k in 0..last.views.len() {
+        if k < last.views.len() {
+            let geometry = mem_replace(&mut last.views[k].geometry, Geometry::Joint);
+            put(&mut views, (geometry, last.views[k].weight))?;
+        }
+    }
+    let samples = learn_geometry::Trace { indices: indices, labels: labels };
+    Ok(Trace { samples: samples, views: views })
+}

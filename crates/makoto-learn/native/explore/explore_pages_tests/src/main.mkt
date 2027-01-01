@@ -1,0 +1,361 @@
+mod ml_base64;
+mod ml_bits;
+mod ml_bounds;
+mod ml_buffer;
+mod ml_clip;
+mod ml_codes;
+mod ml_color;
+mod ml_colormap;
+mod ml_crc;
+mod ml_decode;
+mod ml_deflate;
+mod ml_eps;
+mod ml_eps_canvas;
+mod ml_eps_comment;
+mod ml_eps_data;
+mod ml_eps_field;
+mod ml_eps_head;
+mod ml_eps_image;
+mod ml_eps_ink;
+mod ml_eps_marks;
+mod ml_eps_page;
+mod ml_eps_press;
+mod ml_eps_reach;
+mod ml_eps_shape;
+mod ml_eps_survey;
+mod ml_error;
+mod ml_exp;
+mod ml_explore_book;
+mod ml_explore_grid;
+mod ml_explore_marked;
+mod ml_explore_onto;
+mod ml_explore_sheets;
+mod ml_explore_web;
+mod ml_explore_words;
+mod ml_files;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_powers;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_fontfile;
+mod ml_fontfile_bytes;
+mod ml_fontfile_cff;
+mod ml_fontfile_characters;
+mod ml_fontfile_charstring;
+mod ml_fontfile_container;
+mod ml_fontfile_cubic;
+mod ml_fontfile_glyf;
+mod ml_fontfile_metrics;
+mod ml_fontfile_names;
+mod ml_fontfile_outline;
+mod ml_fontfile_pairs;
+mod ml_fontfile_pdf;
+mod ml_fontfile_quadratic;
+mod ml_fontfile_stack;
+mod ml_fontfile_strokes;
+mod ml_fontfile_subset;
+mod ml_fontfile_svg;
+mod ml_fontfile_type1;
+mod ml_fontfile_used;
+mod ml_fontfile_whole;
+mod ml_fontfile_write;
+mod ml_geometry;
+mod ml_huffman;
+mod ml_hyper;
+mod ml_inflate;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_log;
+mod ml_markup;
+mod ml_match;
+mod ml_paint;
+mod ml_palette;
+mod ml_path;
+mod ml_pdf;
+mod ml_pdf_canvas;
+mod ml_pdf_file;
+mod ml_pdf_image;
+mod ml_pdf_page;
+mod ml_pdf_press;
+mod ml_pdf_resource;
+mod ml_pdf_style;
+mod ml_plot;
+mod ml_plot_date;
+mod ml_plot_model;
+mod ml_plot_names;
+mod ml_plot_ruler;
+mod ml_plot_scale;
+mod ml_plot_theme;
+mod ml_plot_ticks;
+mod ml_png;
+mod ml_pow;
+mod ml_random;
+mod ml_reader;
+mod ml_real;
+mod ml_sample_data;
+mod ml_sample_figure;
+mod ml_sample_forms;
+mod ml_sample_marks;
+mod ml_sample_paint;
+mod ml_sample_rules;
+mod ml_sample_texts;
+mod ml_sample_type;
+mod ml_samples;
+mod ml_scene;
+mod ml_shapes;
+mod ml_sign_names;
+mod ml_simplify;
+mod ml_sort;
+mod ml_sum;
+mod ml_svg;
+mod ml_svg_press;
+mod ml_svg_text;
+mod ml_swatches;
+mod ml_symbols;
+mod ml_text;
+mod ml_trig;
+mod ml_typeface;
+mod ml_vec;
+mod ml_zlib;
+
+use ml_buffer::Buffer;
+use ml_error::{Error, status};
+use ml_explore_book::{Book, File, bound};
+use ml_explore_grid::Grid;
+use ml_explore_onto::place;
+use ml_explore_sheets::a4;
+use ml_explore_words::{bold, chance, cited, count, counted, decimals, number, percent};
+use ml_files::{argument, write_file};
+use ml_scene::Scene;
+
+/// Write a report of invented contents into the directory named by the argument, with figures,
+/// tables that need more than a page, and names that break other programs. Beside it goes every
+/// sample scene twice, by itself and placed on a larger sheet, so that `verify.py` can compare
+/// the two pictures.
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let done = work();
+    match done {
+        Ok(_) => {
+            print_str("written");
+            println();
+            0
+        }
+        Err(e) => {
+            print_str("failed ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+/// The sample with the deepest groups.
+const DEEP: usize = 26;
+
+fn work() -> Result<(), Error>
+    uses alloc, env, fs
+{
+    let folder = argument(1)?;
+    let front = findings()?;
+    let body = chapters()?;
+    let made = bound(&front, &body, "Report <of> \"tests\" & more", "Invented contents")?;
+    save(&folder, "report.pdf", &made.pdf)?;
+    save(&folder, "report.html", &made.html)?;
+    figures(&folder, &body.files)?;
+    for n in 0..27usize {
+        let done = pair(&folder, n);
+        match done {
+            // Scene 26 has as many groups inside each other as a scene may have, so that it cannot
+            // go into another one.
+            Ok(_) => {
+                if n == DEEP {
+                    return Err(Error::Domain);
+                }
+            }
+            Err(e) => {
+                if n != DEEP || e != Error::Limit {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the files of the figures. Their names begin with `figures/`, and this program makes no
+/// directory, so the stroke becomes a hyphen.
+fn figures(folder: &[u8], files: &[File]) -> Result<(), Error>
+    uses alloc, fs
+{
+    for i in 0..files.len() {
+        let mut b = Buffer::new();
+        flat(&mut b, &files[i].name);
+        let name = b.finish()?;
+        save(&folder, &name, &files[i].bytes)?;
+    }
+    Ok(())
+}
+
+fn flat(b: &mut Buffer, name: &[u8])
+    uses alloc
+{
+    for i in 0..name.len() {
+        b.byte(if name[i] == 47 { 45 } else { name[i] });
+    }
+}
+
+fn save(folder: &[u8], name: &[u8], bytes: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    let path = b.finish()?;
+    let n = write_file(&path, &bytes)?;
+    Ok(())
+}
+
+/// Write sample `n` by itself and placed 30 points to the right and 50 up.
+fn pair(folder: &[u8], n: usize) -> Result<(), Error>
+    uses alloc, fs
+{
+    let s = ml_samples::build(n)?;
+    let p = s.page();
+    let mut sheet = Scene::new(p.width + 60.0, p.height + 100.0);
+    if let Some(color) = p.background {
+        sheet.background(color);
+    }
+    place(&mut sheet, &s, 30.0, 50.0, 1.0)?;
+    let options = ml_pdf::options();
+    let one = ml_pdf::write(&s, &options)?;
+    let two = ml_pdf::write(&sheet, &options)?;
+    let mut a = Buffer::new();
+    a.text("alone-");
+    a.padded(n as u64, 2);
+    a.text(".pdf");
+    let alone = a.finish()?;
+    save(&folder, &alone, &one.bytes)?;
+    let mut c = Buffer::new();
+    c.text("placed-");
+    c.padded(n as u64, 2);
+    c.text(".pdf");
+    let placed = c.finish()?;
+    save(&folder, &placed, &two.bytes)
+}
+
+fn findings() -> Result<Book, Error>
+    uses alloc
+{
+    let mut f = Book::new(a4(), 1, "Report of tests");
+    f.chapter("What stands out", "findings");
+    f.text(
+        "The table has \\bf{1,204 rows} and 17 columns. This paragraph is long enough to need several lines, so that the breaks at spaces, the leading and the right margin can be looked at, with a raised part, 1.5×10^{-7}, and a lowered one, x_{max}, in the middle of a line.",
+    );
+    for i in 0..9usize {
+        let mut a = Buffer::new();
+        bold(&mut a, "height_cm");
+        a.text(" and ");
+        bold(&mut a, "weight & <mass>");
+        a.text(" rise together (Spearman's ρ = ");
+        decimals(&mut a, 0.8312, 2);
+        a.text(")");
+        let lead = a.finish()?;
+        let mut m = Buffer::new();
+        m.text("95% interval 0.79 to 0.87 from ");
+        counted(&mut m, 1204, "row");
+        m.text(", adjusted p ");
+        chance(&mut m, 1.234e-19);
+        m.text(". The association holds without the ten most influential rows.");
+        let more = m.finish()?;
+        f.finding(i + 1, &lead, &more, "relations", 2);
+    }
+    f.close();
+    Ok(f)
+}
+
+fn chapters() -> Result<Book, Error>
+    uses alloc
+{
+    let mut b = Book::new(a4(), 2, "Report of tests");
+    b.chapter("Associations", "relations");
+    b.text("One line.");
+    b.section("A table with a wide column", "wide");
+    let g = wide()?;
+    b.table(&g);
+    b.remark("A remark in small type that says how the numbers above were rounded.");
+    b.section("A list", "list");
+    b.item("The first item is short.");
+    b.item(
+        "The second one is long enough to go over the end of the line, so that its second line has to begin below the first letter and not below the dot in front of it.",
+    );
+    b.section("Figures", "figures");
+    let s = ml_samples::build(0)?;
+    b.figure("first", &s, "Figure 1. The first sample.");
+    let t = ml_samples::build(1)?;
+    b.figure("second", &t, "Figure 2. The second sample, with \\it{slanted} words in its caption.");
+    b.chapter("Many rows", "many");
+    let h = long()?;
+    b.table(&h);
+    b.close();
+    Ok(b)
+}
+
+fn wide() -> Result<Grid, Error>
+    uses alloc
+{
+    let mut g = Grid::new();
+    g.column("Column", false);
+    g.column("Notes", false);
+    g.column("Rows", true);
+    g.column("Share", true);
+    let mut n = Buffer::new();
+    bold(&mut n, "a\\_{name}^with $signs");
+    g.cell_from(n);
+    g.cell(
+        "Text that needs more than one line because it says at length what was found in the column and why it was not read as numbers, and then goes on for a while.",
+    );
+    g.cell("1,204");
+    let mut p = Buffer::new();
+    percent(&mut p, 1, 100000);
+    g.cell_from(p);
+    let mut c = Buffer::new();
+    cited(&mut c, "a_word_without_any_space_that_is_far_longer_than_it_ought_to_be");
+    g.cell_from(c);
+    g.cell("Zoë, 東京, and −3");
+    let mut k = Buffer::new();
+    count(&mut k, 1234567);
+    g.cell_from(k);
+    let mut x = Buffer::new();
+    number(&mut x, -0.000012345);
+    g.cell_from(x);
+    Ok(g)
+}
+
+fn long() -> Result<Grid, Error>
+    uses alloc
+{
+    let mut g = Grid::new();
+    g.column("Row", true);
+    g.column("Square root", true);
+    g.column("Millions", true);
+    for i in 0..150usize {
+        let mut a = Buffer::new();
+        a.uint(i as u64);
+        g.cell_from(a);
+        let mut b = Buffer::new();
+        number(&mut b, f64_sqrt(i as% f64));
+        g.cell_from(b);
+        let mut c = Buffer::new();
+        number(&mut c, i as% f64 * 1234567.0);
+        g.cell_from(c);
+    }
+    Ok(g)
+}

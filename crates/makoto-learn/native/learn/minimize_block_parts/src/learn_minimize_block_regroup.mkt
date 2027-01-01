@@ -1,0 +1,439 @@
+use learn_minimize_block_costs::{
+    at,
+    back,
+    below,
+    high,
+    is_last,
+    less,
+    low,
+    max,
+    min,
+    twice,
+    widest,
+};
+use learn_minimize_block_cycles::{
+    BLOCK,
+    DELAYED_REGROUP,
+    FITTED,
+    HALF_CYCLE,
+    LONG_CYCLE,
+    PREVIEW_BATCH,
+    RECHECK,
+    RECOVERY_DIRECTIONS,
+    REGROUP,
+    WIDTH,
+    halfway,
+    moved,
+    turned,
+};
+use learn_minimize_block_model::midpoint;
+use learn_minimize_block_table::PROBES;
+
+/// The least cost of the 16 probes before row `end`.
+fn least_before(costs: &[u128], end: usize) -> u128 {
+    low(&costs, back(end, PROBES), end)
+}
+
+/// How many of the 16 probes before row `end` beat the midpoint of the box.
+fn wins_before(costs: &[u128], end: usize) -> usize
+    ensures result <= 16
+{
+    below(&costs, back(end, PROBES), end, at(&costs, 0))
+}
+
+pub fn regroup_pair(costs: &[u128], s: State, best: usize) -> Option<Change> {
+    if costs.len() == 0 {
+        return None;
+    }
+    let last: usize = back(costs.len(), 1);
+    let first: usize = s.start + PROBES;
+    let center: u128 = at(&costs, 0);
+    let fit: u128 = at(&costs, last);
+    let second_low: u128 = least_before(&costs, last);
+    let support: usize = wins_before(&costs, first);
+    let next: usize = wins_before(&costs, last);
+    // Despite more than twice the support, the second probes all lost to the first probe winner.
+    // If their fit recovered only partway, return to the much stronger local winner.
+    if s.preview && best < s.start && fit < second_low && support >= 2 {
+        let first_low: u128 = least_before(&costs, first);
+        if next > 2 * support && next < PROBES / 2 && fit > first_low {
+            if first_low > midpoint(center, at(&costs, best)) {
+                return moved(best, DELAYED_REGROUP);
+            }
+        }
+    }
+    if fit <= second_low {
+        return None;
+    }
+    // If every trial lost to the midpoint, discard the drift and restart near the measured winner
+    // with a longer sign cycle.
+    if support == 0 && next == 0 && low(&costs, s.start, costs.len()) > center {
+        return moved(best, LONG_CYCLE);
+    }
+    // Require a second probe to corroborate a lone record, and leave denser batches to the
+    // ordinary fit review.
+    if support + next != 2 || best < back(last, PROBES) || fit >= center {
+        return None;
+    }
+    let cycle = Cycle { radius: 35, stride: 125, period: 32 };
+    // Keep the first measured center. After two measured fits, move halfway back toward the
+    // incumbent.
+    if s.preview { turned(cycle) } else { halfway(last, best, cycle) }
+}
+
+pub fn regroup_rising_fits(costs: &[u128], s: State, best: usize) -> Option<Change> {
+    if s.deferred || costs.len() == 0 || costs.len() != s.start + s.batch * WIDTH {
+        return None;
+    }
+    let first: usize = s.start + PROBES;
+    let count: usize = wins_before(&costs, first);
+    let provisional: bool = s.batch == PREVIEW_BATCH + 1;
+    if count > 1 || provisional != (count != 0) {
+        return None;
+    }
+    let second: usize = first + PROBES + (if provisional { 0 } else { 1 });
+    let third: usize = second + WIDTH;
+    let u: u128 = at(&costs, second);
+    let v: u128 = at(&costs, third);
+    if u >= at(&costs, 0) || v >= u || wins_before(&costs, second) != count {
+        return None;
+    }
+    if provisional && at(&costs, back(costs.len(), 1)) >= v {
+        return None;
+    }
+    if least_before(&costs, third) <= v {
+        return None;
+    }
+    // A tie leaves the earlier incumbent in place. Both batches must lose to the local winner and
+    // the second fitted center.
+    let recent: usize = back(s.start, BLOCK);
+    let prior: u128 = low(&costs, recent, s.start);
+    let limit: u128 = max(prior, u);
+    if low(&costs, 0, recent) <= prior || least_before(&costs, first) <= limit {
+        return None;
+    }
+    if least_before(&costs, second) <= limit {
+        return None;
+    }
+    moved(best, LONG_CYCLE)
+}
+
+pub fn regroup_winning_preview(
+    costs: &[u128],
+    s: State,
+    best: usize,
+    follower: usize,
+) -> Option<Change> {
+    if costs.len() == 0 {
+        return None;
+    }
+    // Flat partial contrasts can skip the preview. Check that the next probe really followed the
+    // extra measurement at call 128.
+    if s.deferred || best != RECHECK - 1 || follower != RECHECK {
+        return None;
+    }
+    let prior: u128 = low(&costs, 0, s.start);
+    let first: u128 = least_before(&costs, s.start + PROBES);
+    if first >= at(&costs, 0) || first <= prior {
+        return None;
+    }
+    // The first center was provisional. The second and third centers were measured after their
+    // respective full batches.
+    let second: usize = s.start + 2 * PROBES;
+    let third: usize = second + WIDTH;
+    let last: usize = back(costs.len(), 1);
+    let b: u128 = least_before(&costs, second);
+    let u: u128 = at(&costs, second);
+    let v: u128 = at(&costs, third);
+    let fit: u128 = at(&costs, last);
+    let probes: u128 = least_before(&costs, third);
+    // The second fit beat the local winner, then both the fit and the best probe fell back. When
+    // the fourth fit recovers but trails its preview, retain half the move from the preview.
+    if fit < u && u < prior && prior < v && v < b && b < probes {
+        return halfway(best, last, DELAYED_REGROUP);
+    }
+    if fit < b && b < v && v < u && u < prior && u < probes {
+        return moved(best, Cycle { radius: 40, stride: 120, period: 16 });
+    }
+    None
+}
+
+pub fn regroup_sparse(costs: &[u128], s: State, best: usize) -> Option<Change> {
+    if costs.len() == 0 {
+        return None;
+    }
+    let first: usize = s.start + PROBES;
+    let wins: usize = wins_before(&costs, first);
+    if wins == 0 || wins >= PROBES / 4 {
+        return None;
+    }
+    let a: u128 = least_before(&costs, first);
+    let provisional: bool = a > low(&costs, 0, s.start);
+    let second: usize = first + PROBES + (if provisional { 0 } else { 1 });
+    let third: usize = second + PROBES + (if s.deferred { 0 } else { 1 });
+    let b: u128 = least_before(&costs, second);
+    let c: u128 = least_before(&costs, third);
+    let fit: u128 = at(&costs, third);
+    if fit <= c {
+        return None;
+    }
+    if s.deferred {
+        return sparse_deferred(&costs, s, best, provisional, a, b, fit);
+    }
+    if b <= a {
+        return None;
+    }
+    let u: u128 = at(&costs, second);
+    if u <= b || u <= fit {
+        return None;
+    }
+    if provisional {
+        // With three worsening winners and no new record, move halfway back to the incumbent.
+        if c <= b || best >= s.start {
+            return None;
+        }
+        return halfway(back(costs.len(), 1), best, REGROUP);
+    }
+    // After a measured reversal, keep a winning fourth fit.
+    if u <= at(&costs, first) || !is_last(&costs, best) {
+        return None;
+    }
+    turned(REGROUP)
+}
+
+/// `regroup_sparse` after a deferred center. `a` and `b` are the best probes of the first two
+/// batches and `fit` is the cost of the third center.
+fn sparse_deferred(
+    costs: &[u128],
+    s: State,
+    best: usize,
+    provisional: bool,
+    a: u128,
+    b: u128,
+    fit: u128,
+) -> Option<Change> {
+    if !provisional {
+        return None;
+    }
+    if b <= a {
+        // After two deferred centers the probe winners can keep improving while the measured fits
+        // slip backwards. Split the distance to the still-unbeaten local winner.
+        let last: usize = back(costs.len(), 1);
+        if best < s.start && b < a && fit < b && at(&costs, last) > fit {
+            return halfway(last, best, REGROUP);
+        }
+        return None;
+    }
+    // Both centers were deferred and the entire second batch lost to the midpoint. Keep the
+    // scheduled blend.
+    if b <= at(&costs, 0) {
+        return None;
+    }
+    if best < s.start {
+        return turned(RECOVERY_DIRECTIONS);
+    }
+    // The third fit beat the first probes despite losing to its own. Keep a fourth fit that
+    // confirms a new record.
+    if fit < a && is_last(&costs, best) {
+        return turned(HALF_CYCLE);
+    }
+    None
+}
+
+pub fn confirm_sparse(costs: &[u128], s: State, best: usize) -> Option<Change> {
+    if !is_last(&costs, best) || costs.len() != s.start + s.batch * WIDTH {
+        return None;
+    }
+    let previous: usize = back(best, WIDTH);
+    if low(&costs, 0, previous) <= at(&costs, previous) {
+        return None;
+    }
+    let first: usize = s.start + PROBES;
+    if wins_before(&costs, first) != 1 {
+        return None;
+    }
+    // The only cost below the midpoint is also the least.
+    let winner: u128 = least_before(&costs, first);
+    if low(&costs, 0, s.start) <= winner || least_before(&costs, first + WIDTH) <= winner {
+        return None;
+    }
+    turned(DELAYED_REGROUP)
+}
+
+/// The first three batches of a search whose first center was provisional.
+#[derive(Copy)]
+struct Provisional {
+    prior: u128,
+    /// The best probe of each batch.
+    a: u128,
+    b: u128,
+    c: u128,
+    /// The costs of the second and third centers.
+    u: u128,
+    v: u128,
+    /// How many probes of each batch beat the midpoint of the box.
+    first: usize,
+    second: usize,
+    third: usize,
+}
+
+pub fn regroup_preview(costs: &[u128], s: State, best: usize, half: usize) -> Option<Change> {
+    let eighth: bool = s.batch == PROBES / 2;
+    let sixth: bool = s.batch == 2 * PREVIEW_BATCH;
+    let late: bool = s.batch >= 4 && s.batch - 4 == half;
+    if costs.len() == 0 || (!eighth && !sixth && s.batch != half && !late) {
+        return None;
+    }
+    let center: u128 = at(&costs, 0);
+    let first: usize = s.start + PROBES;
+    let second: usize = first + PROBES;
+    let third: usize = second + WIDTH;
+    let p = Provisional {
+        prior: low(&costs, 0, s.start),
+        a: least_before(&costs, first),
+        b: least_before(&costs, second),
+        c: least_before(&costs, third),
+        u: at(&costs, second),
+        v: at(&costs, third),
+        first: wins_before(&costs, first),
+        second: wins_before(&costs, second),
+        third: wins_before(&costs, third),
+    };
+    if p.a >= center || p.a <= p.prior {
+        return None;
+    }
+    if sixth {
+        // A center that beat every batch winner was followed by one that lost to all of them.
+        // Check that the local winner still stands after twice as many batches before changing
+        // direction.
+        if best < s.start && p.u < min(min(p.a, p.b), p.c) && p.v > max(max(p.a, p.b), p.c) {
+            return turned(REGROUP);
+        }
+        return None;
+    }
+    if eighth {
+        let whole: bool = costs.len() == s.start + s.batch * WIDTH && is_last(&costs, best);
+        if whole && recovered(p) {
+            return turned(HALF_CYCLE);
+        }
+        return None;
+    }
+    if p.u >= center || p.v >= center || p.first >= PROBES / 2 {
+        return None;
+    }
+    let initial: u128 = low(&costs, 0, 3);
+    let peak: u128 = widest(&costs, 3, 3 + BLOCK, initial);
+    let joint: u128 = min(at(&costs, 3 + BLOCK), at(&costs, 4 + BLOCK));
+    let strong: bool = less(initial, joint) > peak;
+    if s.batch > half {
+        if !strong || !is_last(&costs, best) {
+            return None;
+        }
+        return established(p, center);
+    }
+    // Despite improving centers, few probes initially beat the midpoint. Wait until half a probe
+    // per axis to reassess them.
+    if p.v >= p.u || p.first >= PROBES / 4 {
+        return None;
+    }
+    let turn: bool = if strong { weakened(p) } else { reversing(&costs) };
+    if turn { turned(REGROUP) } else { None }
+}
+
+/// The second fit beat its probes but fell short of the incumbent. The third set a record despite
+/// fewer useful probes and a weaker probe winner. Wait for a new record on a full fit before
+/// keeping it and changing directions.
+fn recovered(p: Provisional) -> bool {
+    if p.first >= PROBES / 4 || p.third >= p.second || p.b >= min(p.a, p.c) {
+        return false;
+    }
+    p.u < p.b && p.u > p.prior && p.v < p.prior
+}
+
+/// Give a sparse start four more full batches to establish a record. Keep that measured center
+/// when changing the signs.
+fn established(p: Provisional, center: u128) -> Option<Change> {
+    if p.third < p.second {
+        return None;
+    }
+    // A single useful first probe led to a winning third fit.
+    if p.first == 1 && p.v < min(min(p.prior, p.u), min(p.b, p.c)) {
+        return turned(Cycle { radius: 30, stride: 120, period: 16 });
+    }
+    // The second fit gave back over half the best probe's gain. Its successor lost to the first
+    // probe winner even as the third batch retained at least as many useful directions.
+    if p.c > p.b && p.u > midpoint(center, p.b) && p.v > p.a {
+        return turned(Cycle { radius: 40, stride: 125, period: 64 });
+    }
+    None
+}
+
+/// Watch for a weaker second batch with few good probes and no winning center, or a third-batch
+/// reversal after a majority of the second batch improved on the midpoint.
+fn weakened(p: Provisional) -> bool {
+    if p.b > p.a && p.third < PROBES / 2 && p.v > p.prior {
+        return true;
+    }
+    p.c > p.b && p.second > PROBES / 2
+}
+
+/// With a weak joint fit, wait for a sustained reversal. The last four centers come after the
+/// provisional batch, so each is measured and exactly one complete batch apart.
+fn reversing(costs: &[u128]) -> bool {
+    let last: usize = back(costs.len(), 1);
+    for k in 0..PREVIEW_BATCH {
+        let newer: usize = back(last, k * WIDTH);
+        if at(&costs, newer) <= at(&costs, back(newer, WIDTH)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn review_fit(costs: &[u128], s: State) -> Verdict {
+    if costs.len() == 0 {
+        return Verdict::Random;
+    }
+    let third: usize = back(costs.len(), 1);
+    let second: usize = back(third, WIDTH);
+    let first_probe: u128 = least_before(&costs, s.start + PROBES);
+    let second_probe: u128 = least_before(&costs, second);
+    let third_probe: u128 = least_before(&costs, third);
+    let u: u128 = at(&costs, second);
+    let v: u128 = at(&costs, third);
+    if third_probe >= second_probe || second_probe >= first_probe || v <= third_probe {
+        return Verdict::Random;
+    }
+    let center: u128 = at(&costs, 0);
+    let prior: u128 = low(&costs, 0, s.start);
+    if u < prior {
+        // The second fit won, but the third gave back over half the gain.
+        let strongest: u128 = min(u, third_probe);
+        if v > u && v > low(&costs, 0, second) && v > midpoint(center, strongest) {
+            return Verdict::AfterReview;
+        }
+        return Verdict::Random;
+    }
+    if first_probe < center && third_probe < prior && wins_before(&costs, second) <= PROBES / 4 {
+        // Only a few probes improve the midpoint. A new winner is weak if its gain is less than
+        // half the early local cost range.
+        let range: u128 = less(high(&costs, FITTED, s.start), low(&costs, FITTED, s.start));
+        if twice(less(center, third_probe)) < range {
+            return Verdict::AfterPreview;
+        }
+    }
+    Verdict::Random
+}
+
+pub fn defer_second(costs: &[u128], s: State, second: usize) -> bool {
+    let n: usize = costs.len();
+    if n == 0 {
+        return false;
+    }
+    let winner: u128 = low(&costs, 0, s.start);
+    let first: usize = s.start + PROBES;
+    if least_before(&costs, first) <= winner || low(&costs, second, n) <= winner {
+        return false;
+    }
+    below(&costs, second, n, at(&costs, 0)) < wins_before(&costs, first)
+}

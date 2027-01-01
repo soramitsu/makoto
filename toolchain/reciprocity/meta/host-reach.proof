@@ -1,0 +1,81 @@
+; Every modeled driver result on the input itself can be reached by
+; the read loop. In particular the successful traces need no assumed
+; supply of buffer histories, even when len equals the inclusive limit.
+(def HnAt (-> ByteStream BiI HiState BiI Prop)
+  (fn s ByteStream max BiI P HiState i BiI
+    (Pi cap BiI (-> (HvValid i cap max) (P i s i cap)))))
+(thm HnMore
+  (Pi s ByteStream len BiI i BiI
+    (-> (BiLt i len) (HiInput s len i (s i) False False)))
+  (fn s ByteStream len BiI i BiI lt (BiLt i len)
+    (let body (And (BiLt i len) (BiEq (s i) (s i)))
+    (let no (fn e False e)
+      (pair (HiChar s len i (s i) False False) (Or (Not False) (HcEnd False))
+        (inl (And (Not False) body) (And False (Or (BiEq i len) False))
+          (pair (Not False) body no (pair (BiLt i len) (BiEq (s i) (s i)) lt (BiRefl (s i)))))
+        (inl (Not False) (HcEnd False) no))))))
+(thm HnBack
+  (-> BiInj BiSep (Pi s ByteStream len BiI limit BiI max BiI P HiState
+    (-> (BiNat len) (BiLe len limit) (BiLe len max)
+        (HiStep s len limit max P) (HnAt s max P len) (HnAt s max P BiZ))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI limit BiI max BiI P HiState
+      nat (BiNat len) bound (BiLe len limit) space (BiLe len max)
+      step (HiStep s len limit max P) last (HnAt s max P len)
+    (let at (HnAt s max P)
+    (let back (fn i BiI (-> (BiLe i len) (at i) (at BiZ)))
+    (let Q (fn i BiI (And (BiNat i) (back i)))
+      (right (BiNat len) (back len)
+        (nat Q
+          (pair (BiNat BiZ) (back BiZ) (BiSelf BiZ) (fn le (BiLe BiZ len) a (at BiZ) a))
+          (fn i BiI prev (Q i)
+            (prev (Q (BiS i)) (fn ni (BiNat i) ih (back i)
+              (pair (BiNat (BiS i)) (back (BiS i)) (PdNextNat i ni)
+                (fn lt (BiLt i len) next (at (BiS i))
+                  (ih (BbWeak i len lt)
+                    (fn cap BiI valid (HvValid i cap max)
+                      (step i s i cap (s i) False False (HnMore s len i lt)
+                        (fn e False e) (BiTrans (BiS i) len limit lt bound)
+                        (HnAppend inj sep s i cap max (P (BiS i)) ni valid
+                          (BiTrans (BiS i) len max lt space) next))))))))))
+        (BiSelf len) last))))))
+(thm HnEnd
+  (Pi s ByteStream len BiI (HiInput s len len BiZ MdTrue False))
+  (fn s ByteStream len BiI
+    (let more (And (Not MdTrue) (And (BiLt len len) (BiEq (s len) BiZ)))
+    (let end (And MdTrue (Or (BiEq len len) False))
+      (pair (HiChar s len len BiZ MdTrue False) (Or (Not MdTrue) (HcEnd False))
+        (inr more end (pair MdTrue (Or (BiEq len len) False) (fn e False e)
+          (inl (BiEq len len) False (BiRefl len))))
+        (inr (Not MdTrue) (HcEnd False) (fn e False e)))))))
+(thm HnView
+  (-> BiInj BiSep (Pi s ByteStream len BiI run HiRun code BiI
+    (-> (BiNat len) (run s len code) (HiView s len run code))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI run HiRun code BiI
+      nat (BiNat len) ok (run s len code)
+    (let read (Pi p Prop (-> (Pi buf ByteStream (-> (run buf BiZ code) p)) p))
+    (let empty (And (BiEq len BiZ) read) (let full (And (BiNe len BiZ) (run s len code))
+      (RwSplit BiZ len nat (HiView s len run code)
+        (fn eq (BiEq BiZ len)
+          (let rev (BiSym BiZ len eq)
+            (inl empty full (pair (BiEq len BiZ) read rev
+              (fn p Prop use (Pi buf ByteStream (-> (run buf BiZ code) p))
+                (use s (rev (fn k BiI (run s k code)) ok)))))))
+        (fn lt (BiLt BiZ len)
+          (inr empty full (pair (BiNe len BiZ) (run s len code)
+            (fn eq (BiEq len BiZ) (BiDifferent inj sep BiZ len nat lt (BiSym len BiZ eq)))
+            ok)))))))))
+(thm HnRead
+  (-> BiInj BiSep (Pi s ByteStream len BiI limit BiI max BiI run HiRun code BiI
+    (-> (BiNat len) (BiLe len limit) (BiLe len max) (run s len code)
+        (HiLoop s len limit max run code BiZ s BiZ BiZ))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI limit BiI max BiI run HiRun code BiI
+      nat (BiNat len) bound (BiLe len limit) fits (BiLe len max) called (run s len code)
+      P HiState exit (HiExit s len run code P)
+      fail (HiFail s len limit max code P) step (HiStep s len limit max P)
+    (HnBack inj sep s len limit max P nat bound fits step
+      (fn cap BiI valid (HvValid len cap max)
+        (exit len s len cap BiZ MdTrue False (HnEnd s len)
+          (fn no (HcSome MdTrue) (no (fn e False e)))
+          (HnView inj sep s len run code nat called)))
+      BiZ (pair (BiLe BiZ BiZ) (BiLe BiZ max) (BiSelf BiZ)
+        (BiTrans BiZ len max nat fits)))))

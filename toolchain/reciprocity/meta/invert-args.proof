@@ -1,0 +1,129 @@
+; Eliminate the first action of the argument loop. A later step
+; receives the original remainder at the new cursor, with its head
+; already extended on the left. The count changes by one.
+(def IjClose (-> ByteStream BiI PsSpine Prop)
+  (fn s ByteStream z BiI X PsSpine
+    (Pi c BiI k BiI h KT e BiI
+      (-> (BlAccept s z k BlClose e) (BiNe c BiZ) (X c k h e h)))))
+(def IjMore (-> ByteStream BiI PsTree BiI PaCtx PsSpine PsSpine Prop)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx Q PsSpine X PsSpine
+    (Pi c BiI k BiI h KT u BiI v BiI a KT e BiI b KT
+      (-> (BlReject s z k BlClose u) (BiLt c BpCap) (R (BiS d) L BiZ u v a)
+          (Q (BiS c) v (KApp h a) e b) (X c k h e b)))))
+(thm IjEnd
+  (Pi s ByteStream z BiI R PsTree d BiI L PaCtx
+    (IjClose s z (PsArgs s z R d L)))
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx c BiI k BiI h KT e BiI
+      hit (BlAccept s z k BlClose e) nonzero (BiNe c BiZ)
+      X PsSpine stop (IjClose s z X) more (IjMore s z R d L X X)
+    (stop c k h e hit nonzero)))
+(thm IjExtend
+  (Pi s ByteStream z BiI R PsTree d BiI L PaCtx
+    (IjMore s z R d L (PsArgs s z R d L) (PsArgs s z R d L)))
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx c BiI k BiI h KT u BiI v BiI a KT e BiI b KT
+      miss (BlReject s z k BlClose u) count (BiLt c BpCap) child (R (BiS d) L BiZ u v a)
+      rest (PsArgs s z R d L (BiS c) v (KApp h a) e b)
+      X PsSpine stop (IjClose s z X) more (IjMore s z R d L X X)
+    (more c k h u v a e b miss count child (rest X stop more))))
+(thm IjPeel
+  (Pi s ByteStream z BiI R PsTree d BiI L PaCtx n BiI i BiI x KT j BiI y KT
+    (-> (PsArgs s z R d L n i x j y)
+        (Pi X PsSpine (-> (IjClose s z X) (IjMore s z R d L (PsArgs s z R d L) X)
+          (X n i x j y)))))
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx n BiI i BiI x KT j BiI y KT
+      args (PsArgs s z R d L n i x j y) X PsSpine stop (IjClose s z X)
+      more (IjMore s z R d L (PsArgs s z R d L) X)
+    (let Q (PsArgs s z R d L)
+    (let both (fn c BiI k BiI h KT e BiI b KT (And (Q c k h e b) (X c k h e b)))
+      (right (Q n i x j y) (X n i x j y)
+        (args both
+          (fn c BiI k BiI h KT e BiI hit (BlAccept s z k BlClose e) nonzero (BiNe c BiZ)
+            (pair (Q c k h e h) (X c k h e h)
+              (IjEnd s z R d L c k h e hit nonzero) (stop c k h e hit nonzero)))
+          (fn c BiI k BiI h KT u BiI v BiI a KT e BiI b KT miss (BlReject s z k BlClose u)
+              count (BiLt c BpCap) child (R (BiS d) L BiZ u v a)
+              next (both (BiS c) v (KApp h a) e b)
+            (let rest (left (Q (BiS c) v (KApp h a) e b) (X (BiS c) v (KApp h a) e b) next)
+              (pair (Q c k h e b) (X c k h e b)
+                (IjExtend s z R d L c k h u v a e b miss count child rest)
+                (more c k h u v a e b miss count child rest))))))))))
+
+; An actual closing parenthesis at the cursor stops the loop and
+; consumes exactly one byte. A failed test there is contradictory.
+(thm IjStop
+  (-> BiInj BiSep (Pi s ByteStream z BiI A PaLeaf d BiI L PaCtx c BiI j BiI x KT e BiI y KT
+    (-> (BiNat z) (BpHit s z j BlClose)
+        (PsArgs s z (PsSyntax s z PkKey A) d L c j x e y)
+        (And (BiEq (BiS j) e) (McSame x y)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI A PaLeaf d BiI L PaCtx c BiI j BiI x KT e BiI y KT
+      nz (BiNat z) close (BpHit s z j BlClose)
+      args (PsArgs s z (PsSyntax s z PkKey A) d L c j x e y)
+    (let R (PsSyntax s z PkKey A)
+    (let focus (fn k BiI yes (BpHit s z k BlClose)
+      (ItAt s z k (BiSym (s k) BlClose (right (BiLt k z) (BiEq (s k) BlClose) yes)
+        BlVisible (IyClose inj sep))))
+    (let end (fn k BiI h KT f BiI b KT (And (BiEq (BiS k) f) (McSame h b)))
+      (IjPeel s z R d L c j x e y args
+        (fn n BiI k BiI h KT f BiI b KT (-> (BpHit s z k BlClose) (end k h f b)))
+        (fn n BiI k BiI h KT f BiI accept (BlAccept s z k BlClose f)
+            count (BiNe n BiZ) yes (BpHit s z k BlClose)
+          (pair (BiEq (BiS k) f) (McSame h h)
+            (right (BiEq (s k) BlClose) (BiEq (BiS k) f)
+              (ItAccept s z k k BlClose f (focus k yes) accept)) (BqRefl h)))
+        (fn n BiI k BiI h KT u BiI v BiI a KT f BiI b KT miss (BlReject s z k BlClose u)
+            count (BiLt n BpCap) child (R (BiS d) L BiZ u v a)
+            rest (PsArgs s z R d L (BiS n) v (KApp h a) f b) yes (BpHit s z k BlClose)
+          (ItConflict inj sep s z k BlClose nz yes
+            (right (BiEq k u) (BpMiss s z k BlClose)
+              (ItReject s z k k BlClose u (focus k yes) miss)) (end k h f b)))
+        close))))))
+
+; At a visible argument, the only possible successful branch is
+; another child. Restore its entry cursor to the visible position.
+(def IjNext (-> ByteStream BiI PsTree BiI PaCtx PsSpine)
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx c BiI i BiI h KT e BiI b KT
+    (Pi p Prop (-> (Pi v BiI a KT
+      (-> (R (BiS d) L BiZ i v a) (PsArgs s z R d L (BiS c) v (KApp h a) e b) p)) p))))
+(thm IjTake
+  (Pi s ByteStream z BiI R PsTree d BiI L PaCtx n BiI k BiI i BiI x KT j BiI y KT
+    (-> (ImLead s i) (ItFocus s z k i) (PsArgs s z R d L n k x j y)
+        (IjNext s z R d L n i x j y)))
+  (fn s ByteStream z BiI R PsTree d BiI L PaCtx n BiI k BiI i BiI x KT j BiI y KT
+      lead (ImLead s i) at (ItFocus s z k i) args (PsArgs s z R d L n k x j y)
+    (let next (IjNext s z R d L)
+    (let no (right (BlVisible (s i)) (BiNe (s i) BlClose) lead)
+      (IjPeel s z R d L n k x j y args
+        (fn c BiI l BiI h KT e BiI b KT (-> (ItFocus s z l i) (next c i h e b)))
+        (fn c BiI l BiI h KT e BiI hit (BlAccept s z l BlClose e)
+            nonzero (BiNe c BiZ) focus (ItFocus s z l i)
+          (no (left (BiEq (s i) BlClose) (BiEq (BiS i) e)
+            (ItAccept s z l i BlClose e focus hit)) (next c i h e h)))
+        (fn c BiI l BiI h KT u BiI v BiI a KT e BiI b KT miss (BlReject s z l BlClose u)
+            limit (BiLt c BpCap) child (R (BiS d) L BiZ u v a)
+            rest (PsArgs s z R d L (BiS c) v (KApp h a) e b) focus (ItFocus s z l i)
+            p Prop give (Pi w BiI t KT
+              (-> (R (BiS d) L BiZ i w t) (PsArgs s z R d L (BiS c) w (KApp h t) e b) p))
+          (let eq (left (BiEq i u) (BpMiss s z i BlClose) (ItReject s z l i BlClose u focus miss))
+            (give v a (BiSym i u eq (fn r BiI (R (BiS d) L BiZ r v a)) child) rest)))
+        at)))))
+(thm IjStep
+  (-> BiInj BiSep (Pi s ByteStream z BiI A PaLeaf d BiI L PaCtx c BiI k BiI i BiI j BiI
+      x KT y KT e BiI b KT
+    (-> (ItFocus s z k i) (ImTerm A L y s z i j)
+        (PsArgs s z (PsSyntax s z PkKey A) d L c k x e b)
+        (PsArgs s z (PsSyntax s z PkKey A) d L (BiS c) j (KApp x y) e b))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI A PaLeaf d BiI L PaCtx c BiI k BiI i BiI j BiI
+      x KT y KT e BiI b KT at (ItFocus s z k i) term (ImTerm A L y s z i j)
+      args (PsArgs s z (PsSyntax s z PkKey A) d L c k x e b)
+    (let R (PsSyntax s z PkKey A)
+    (let after (fn v BiI a KT (PsArgs s z R d L (BiS c) v (KApp x a) e b))
+      (term (after j y)
+        (fn head (ImHead s z i j) predict (ImRead A L BiZ y s z i j)
+          (let lead (ImFirst inj sep s z i j head)
+          (let see (left (BlVisible (s i)) (BiNe (s i) BlClose) lead)
+            (IjTake s z R d L c k i x e b lead at args (after j y)
+              (fn v BiI a KT child (R (BiS d) L BiZ i v a) rest (after v a)
+                (predict (BiS d) i v a (ItAt s z i see) child (after j y)
+                  (fn end (BiEq j v) value (McSame y a)
+                    (McReverse y a value (after j)
+                      (BiSym j v end (fn w BiI (after w a)) rest))))))))))))))

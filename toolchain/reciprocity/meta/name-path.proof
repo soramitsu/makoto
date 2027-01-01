@@ -1,0 +1,127 @@
+
+; Physical histories contain no stack, spelling witnesses, logical
+; tables, or name environments. At a declaration boundary the parser
+; has checked that the active count agrees with the global count.
+(type NtBase (-> RwAddr BiI Prop))
+(type NtState (-> RwAddr BiI BiI Prop))
+(def NtBegin (-> NtBase Prop)
+  (fn R NtBase (Pi F RwAddr (R F BiZ))))
+(def NtInstall (-> NpAdd NtBase Prop)
+  (fn put NpAdd R NtBase
+    (Pi F RwAddr n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+      (-> (R F n) (BiNat a) (BiLe a b) (put F n a b x role H next) (R H next)))))
+(def NtBalanced (-> NpAdd NtBase Prop)
+  (fn put NpAdd R NtBase
+    (Pi F RwAddr n BiI H RwAddr (-> (R F n) (NbCalls put F n H n) (R H n)))))
+(def NtPrefix (-> NpAdd NtBase)
+  (fn put NpAdd F RwAddr n BiI
+    (Pi R NtBase (-> (NtBegin R) (NtInstall put R) (NtBalanced put R) (R F n)))))
+(def NtEnter (-> NpAdd NtState Prop)
+  (fn put NpAdd R NtState
+    (Pi F RwAddr n BiI (-> (NtPrefix put F n) (R F n n)))))
+(def NtOpen (-> NpAdd NtState Prop)
+  (fn put NpAdd R NtState
+    (Pi F RwAddr g BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+      (-> (R F g n) (BiNat a) (BiLe a b) (put F n a b x role H next) (R H g next)))))
+(def NtReturn (-> NpAdd NtState Prop)
+  (fn put NpAdd R NtState
+    (Pi F RwAddr g BiI n BiI H RwAddr m BiI (-> (R F g n) (NbCalls put F n H m) (R H g m)))))
+(def NtPath (-> NpAdd NtState)
+  (fn put NpAdd F RwAddr g BiI n BiI
+    (Pi R NtState (-> (NtEnter put R) (NtOpen put R) (NtReturn put R) (R F g n)))))
+
+
+; Introduction rules for synchronized histories, used only to
+; construct witnesses. The physical induction never assumes NpSound.
+(thm NtStart
+  (Pi put NpAdd test NrTest s ByteStream (NpStart (NpTrack put test s)))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr A PlTable R NpState start (NpStart R)
+      decl (NpDecl put test s R) bind (NpBind put test s R) back (NpBack put test s R)
+    (start F A)))
+(thm NtDeclare
+  (Pi put NpAdd test NrTest s ByteStream (NpDecl put test s (NpTrack put test s)))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI A PlTable V PlStack N MdNames
+      a BiI b BiI name MdName x MsWord role Prop H RwAddr next BiI
+      prior (NpTrack put test s F n n A V N PaEmpty) na (BiNat a) range (BnSlice s a b name)
+      write (put F n a b x role H next)
+      R NpState start (NpStart R) decl (NpDecl put test s R) bind (NpBind put test s R) back (NpBack put test s R)
+    (decl F n A V N a b name x role H next (prior R start decl bind back) na range write)))
+(thm NtPush
+  (Pi put NpAdd test NrTest s ByteStream (NpBind put test s (NpTrack put test s)))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx
+      a BiI b BiI name MdName x MsWord role Prop H RwAddr next BiI
+      prior (NpTrack put test s F g n A V N L) na (BiNat a) range (BnSlice s a b name)
+      write (put F n a b x role H next)
+      R NpState start (NpStart R) decl (NpDecl put test s R) bind (NpBind put test s R) back (NpBack put test s R)
+    (bind F g n A V N L a b name x role H next (prior R start decl bind back) na range write)))
+(thm NtPop
+  (Pi put NpAdd test NrTest s ByteStream (NpBack put test s (NpTrack put test s)))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx
+      H RwAddr m BiI B PlTable prior (NpTrack put test s F g n A V N L)
+      calls (NpCalls put test s F n A H m B)
+      R NpState start (NpStart R) decl (NpDecl put test s R) bind (NpBind put test s R) back (NpBack put test s R)
+    (back F g n A V N L H m B (prior R start decl bind back) calls)))
+
+
+(def NtGlobals (-> NpAdd NrTest ByteStream NtBase)
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI
+    (Pi p Prop (-> (Pi A PlTable V PlStack N MdNames
+      (-> (NpTrack put test s F n n A V N PaEmpty) p)) p))))
+(def NtActive (-> NpAdd NrTest ByteStream NtState)
+  (fn put NpAdd test NrTest s ByteStream F RwAddr g BiI n BiI
+    (Pi p Prop (-> (Pi A PlTable V PlStack N MdNames L PaCtx
+      (-> (NpTrack put test s F g n A V N L) p)) p))))
+(thm NtGlobalLift
+  (Pi put NpAdd test NrTest s ByteStream F RwAddr n BiI
+    (-> (NtPrefix put F n)
+      (Pi p Prop (-> (Pi A PlTable V PlStack N MdNames
+        (-> (NpTrack put test s F n n A V N PaEmpty) p)) p))))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr n BiI trace (NtPrefix put F n)
+    (let R (NtGlobals put test s)
+    (let T (NpTrack put test s)
+      (trace R
+        (fn G RwAddr p Prop use (Pi A PlTable V PlStack N MdNames (-> (T G BiZ BiZ A V N PaEmpty) p))
+          (let empty (fn i BiI c PlCell False)
+            (use empty PlEmpty MdEmpty (NtStart put test s G empty))))
+        (fn G RwAddr k BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI prev (R G k)
+            na (BiNat a) le (BiLe a b) raw (put G k a b x role H next)
+            p Prop use (Pi B PlTable W PlStack M MdNames (-> (T H next next B W M PaEmpty) p))
+          (prev p (fn A PlTable V PlStack N MdNames past (T G k k A V N PaEmpty)
+            (BnTotal s a b le p (fn name MdName slice (BnSlice s a b name)
+              (let c (NrGlobal test s a b x role)
+                (use (PlWrite A k c) (c V) (MdNew N name x role)
+                  (NtDeclare put test s G k A V N a b name x role H next past na slice raw))))))))
+        (fn G RwAddr k BiI H RwAddr prev (R G k) raw (NbCalls put G k H k)
+            p Prop use (Pi B PlTable W PlStack M MdNames (-> (T H k k B W M PaEmpty) p))
+          (prev p (fn A PlTable V PlStack N MdNames past (T G k k A V N PaEmpty)
+            (NbLift put test s G k H k A raw p (fn B PlTable calls (NpCalls put test s G k A H k B)
+              (use B V N (NtPop put test s G k k A V N PaEmpty H k B past calls))))))))))))
+
+(thm NtLift
+  (Pi put NpAdd test NrTest s ByteStream F RwAddr g BiI n BiI
+    (-> (NtPath put F g n)
+      (Pi p Prop (-> (Pi A PlTable V PlStack N MdNames L PaCtx
+        (-> (NpTrack put test s F g n A V N L) p)) p))))
+  (fn put NpAdd test NrTest s ByteStream F RwAddr g BiI n BiI trace (NtPath put F g n)
+    (let R (NtActive put test s)
+    (let T (NpTrack put test s)
+      (trace R
+        (fn G RwAddr k BiI top (NtPrefix put G k)
+            p Prop use (Pi A PlTable V PlStack N MdNames L PaCtx (-> (T G k k A V N L) p))
+          (NtGlobalLift put test s G k top p
+            (fn A PlTable V PlStack N MdNames past (T G k k A V N PaEmpty)
+              (use A V N PaEmpty past))))
+        (fn G RwAddr h BiI k BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI prev (R G h k)
+            na (BiNat a) le (BiLe a b) raw (put G k a b x role H next)
+            p Prop use (Pi B PlTable W PlStack M MdNames K PaCtx (-> (T H h next B W M K) p))
+          (prev p (fn A PlTable V PlStack N MdNames L PaCtx past (T G h k A V N L)
+            (BnTotal s a b le p (fn name MdName slice (BnSlice s a b name)
+              (let c (NrBind test s a b)
+                (use (PlWrite A k c) (c V) N (PaPush L name)
+                  (NtPush put test s G h k A V N L a b name x role H next past na slice raw))))))))
+        (fn G RwAddr h BiI k BiI H RwAddr m BiI prev (R G h k) raw (NbCalls put G k H m)
+            p Prop use (Pi B PlTable W PlStack M MdNames K PaCtx (-> (T H h m B W M K) p))
+          (prev p (fn A PlTable V PlStack N MdNames L PaCtx past (T G h k A V N L)
+            (NbLift put test s G k H m A raw p (fn B PlTable calls (NpCalls put test s G k A H m B)
+              (use B V N L (NtPop put test s G h k A V N L H m B past calls))))))))))))
+

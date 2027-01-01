@@ -1,0 +1,256 @@
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{Links, around, build, linked, nearest_own};
+use ml_real::{INFINITY, NAN};
+use ml_stats_sums::{ZERO, collect, number, plain, settled};
+use ml_sum::{Pair, pair_div};
+use ml_vec::{filled, row_fits};
+
+/// The sum over a neighbourhood and its size.
+#[derive(Copy)]
+struct Total {
+    sum: Pair,
+    count: usize,
+}
+
+pub fn last_ones(
+    ds: &[f64],
+    n: usize,
+    wide: usize,
+    k: usize,
+    reach: &mut [f64],
+    tied: &mut [bool],
+) {
+    for i in 0..n
+        invariant reach.len() == n
+        invariant tied.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, wide as int);
+        }
+        let d = ds[i * wide + (k - 1)];
+        reach[i] = d;
+        tied[i] = k < wide && ds[i * wide + (wide - 1)] == d;
+    }
+}
+
+pub fn all_finite(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if !(xs[i] < INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The distance of each row to neighbour `k`, and whether another row is as far.
+struct Rims {
+    reach: Vec<f64>,
+    tied: Vec<bool>,
+}
+
+fn rims(r: &Nearest, n: usize, k: usize) -> Result<Rims, Error>
+    uses alloc
+    requires answers(r, n as int, n as int) && 0 < k && k <= r.k
+    ensures match result {
+        Ok(v) => v.reach.len() == n && v.tied.len() == n,
+        Err(_) => true,
+    }
+{
+    let mut reach = filled(n, 0.0)?;
+    let mut tied = filled(n, false)?;
+    last_ones(&r.distances, n, r.k, k, &mut reach, &mut tied);
+    if !all_finite(&reach) {
+        return Err(Error::Domain);
+    }
+    Ok(Rims { reach: reach, tied: tied })
+}
+
+fn assembled(ix: Index, r: Nearest, parts: Rims, n: usize, k: usize) -> Near
+    requires built(ix) && ix.store.count == n && answers(r, n as int, n as int)
+    requires parts.reach.len() == n && parts.tied.len() == n && 0 < k && k <= r.k
+    ensures ready(result, n as int, k as int)
+{
+    let mut own = parts;
+    let reach = mem_replace(&mut own.reach, vec_new());
+    let tied = mem_replace(&mut own.tied, vec_new());
+    Near { index: ix, k: k, nearest: r, reach: reach, tied: tied }
+}
+
+/// The neighbours `r` of the `n` rows of an index, with what the factor needs of them.
+fn surveyed(ix: Index, r: Nearest, n: usize, k: usize) -> Result<Near, Error>
+    uses alloc
+    requires built(ix) && ix.store.count == n && answers(r, n as int, n as int) && 0 < k
+    ensures match result {
+        Ok(v) => ready(v, n as int, k as int),
+        Err(_) => true,
+    }
+{
+    if r.k < k {
+        return Err(Error::Shape);
+    }
+    match rims(&r, n, k) {
+        Ok(parts) => Ok(assembled(ix, r, parts, n, k)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn near(x: &Matrix, k: usize, metric: &Metric, how: Method, n: usize) -> Result<Near, Error> {
+    if k == 0 || k >= n {
+        return Err(Error::Domain);
+    }
+    let ix = build(&x, &metric, how)?;
+    match nearest_own(&ix, k + 1, false) {
+        Ok(r) => surveyed(ix, r, n, k),
+        Err(e) => Err(e),
+    }
+}
+
+/// The reachability distances of a row from its neighbours, without the row `own` itself.
+fn reach_sum(indices: &[usize], distances: &[f64], own: usize, reach: &[f64]) -> Total {
+    let mut s = ZERO;
+    let mut n: usize = 0;
+    if indices.len() == distances.len() {
+        for j in 0..indices.len() {
+            let o = indices[j];
+            if o != own && o < reach.len() {
+                let d = distances[j];
+                let far = if d < reach[o] { reach[o] } else { d };
+                collect(&mut s, plain(far));
+                n = n +% 1;
+            }
+        }
+    }
+    Total { sum: settled(s), count: n }
+}
+
+/// `m / other`, where equal densities have the quotient 1 also when they are infinite.
+fn quotient(m: f64, other: f64) -> f64 {
+    if other == 0.0 {
+        return if m == 0.0 { 1.0 } else { INFINITY };
+    }
+    m / other
+}
+
+/// The sum of `m[own] / m[o]` over the neighbours. An infinite term makes the sum infinite.
+fn quotient_sum(indices: &[usize], own: usize, m: &[f64]) -> Total {
+    let mut s = ZERO;
+    let mut n: usize = 0;
+    let mut wild = false;
+    if own < m.len() {
+        for j in 0..indices.len() {
+            let o = indices[j];
+            if o != own && o < m.len() {
+                let q = quotient(m[own], m[o]);
+                if q < INFINITY {
+                    collect(&mut s, plain(q));
+                } else {
+                    wild = true;
+                }
+                n = n +% 1;
+            }
+        }
+    }
+    Total { sum: if wild { Pair { hi: INFINITY, lo: 0.0 } } else { settled(s) }, count: n }
+}
+
+/// The mean, rounded once.
+fn mean(t: Total) -> f64 {
+    if t.count == 0 {
+        return NAN;
+    }
+    if !(t.sum.hi < INFINITY) {
+        return INFINITY;
+    }
+    pair_div(t.sum, number(t.count)).hi
+}
+
+/// All rows up to `radius` from row `i`, itself among them.
+fn within_reach(v: &Near, x: &Matrix, i: usize, radius: f64) -> Result<Links, Error>
+    uses alloc
+    requires built(v.index)
+    ensures match result {
+        Ok(l) => l.distances.len() == l.indices.len(),
+        Err(_) => true,
+    }
+{
+    let one = [i];
+    let q = take_rows(&x, &one)?;
+    around(&v.index, &q, radius)
+}
+
+/// The mean reachability distances and the sizes of the neighbourhoods.
+fn fill_means(v: &Near, x: &Matrix, m: &mut [f64], sizes: &mut [usize]) -> Result<(), Error>
+    uses alloc
+    requires built(v.index) && answers(v.nearest, x.rows as int, x.rows as int)
+    requires v.reach.len() == x.rows && v.tied.len() == x.rows && v.k <= v.nearest.k
+    requires m.len() == x.rows && sizes.len() == x.rows
+    ensures m.len() == old(m).len()
+    ensures sizes.len() == old(sizes).len()
+{
+    let n = x.rows;
+    let wide = v.nearest.k;
+    for i in 0..n
+        invariant m.len() == n
+        invariant sizes.len() == n
+    {
+        let mut t = Total { sum: ZERO, count: 0 };
+        if v.tied[i] {
+            let l = within_reach(&v, &x, i, v.reach[i])?;
+            t = reach_sum(&l.indices, &l.distances, i, &v.reach);
+        } else {
+            proof {
+                row_fits(i as int, n as int, wide as int);
+            }
+            let at = i * wide;
+            let to = at + v.k;
+            t = reach_sum(&v.nearest.indices[at..to], &v.nearest.distances[at..to], i, &v.reach);
+        }
+        m[i] = mean(t);
+        sizes[i] = t.count;
+    }
+    Ok(())
+}
+
+fn fill_factors(v: &Near, x: &Matrix, m: &[f64], out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires built(v.index) && answers(v.nearest, x.rows as int, x.rows as int)
+    requires v.reach.len() == x.rows && v.tied.len() == x.rows && v.k <= v.nearest.k
+    requires m.len() == x.rows && out.len() == x.rows
+    ensures out.len() == old(out).len()
+{
+    let n = x.rows;
+    let wide = v.nearest.k;
+    for i in 0..n
+        invariant out.len() == n
+    {
+        let mut t = Total { sum: ZERO, count: 0 };
+        if v.tied[i] {
+            let l = within_reach(&v, &x, i, v.reach[i])?;
+            t = quotient_sum(&l.indices, i, &m);
+        } else {
+            proof {
+                row_fits(i as int, n as int, wide as int);
+            }
+            let at = i * wide;
+            t = quotient_sum(&v.nearest.indices[at..at + v.k], i, &m);
+        }
+        out[i] = mean(t);
+    }
+    Ok(())
+}
+
+pub fn means_of(v: &Near, x: &Matrix) -> Result<Means, Error> {
+    let mut m = filled(x.rows, 0.0)?;
+    let mut sizes = filled(x.rows, 0usize)?;
+    fill_means(&v, &x, &mut m, &mut sizes)?;
+    if !all_finite(&m) {
+        return Err(Error::Domain);
+    }
+    Ok(Means { values: m, sizes: sizes })
+}
+
+pub fn scores_of(v: &Near, x: &Matrix, m: &[f64]) -> Result<Vec<f64>, Error> {
+    let mut scores = filled(x.rows, 0.0)?;
+    fill_factors(&v, &x, &m, &mut scores)?;
+    Ok(scores)
+}

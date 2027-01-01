@@ -1,0 +1,231 @@
+// vec_try_reserve in the production interpreter against independent rows.
+//   reserve CORE ROWS   CORE is the program reserve_audit/elements.mkt, a row
+//       is `LEN CAP ADD DENIED OK CAP_AFTER BYTES WIDTH`. The number of rows
+//       is printed when every one agrees.
+// Each row prepares the frame of the intrinsic at the element type of that
+// width, 0 standing for one larger than the byte budget, and executes it with
+// an allocation oracle that grants everything or refuses the first request.
+// The five changed copies of int_builtin must each differ in some row.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_state::Exec;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+
+const COPIES: usize = 6;
+const FIRST: u64 = 0;
+
+struct Header { len: u64, cap: u64 }
+// The intrinsic of one element type. `found` lists the three numbers of each.
+struct Site { fid: u64, func: u64, intrinsic: u64 }
+fn site(found: &[u64], k: usize) -> Site { Site { fid: found[3 * k], func: found[3 * k + 1], intrinsic: found[3 * k + 2] } }
+
+fn text(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    match std::file_snapshot::read(&path, 268435456) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn decoded(input: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    let p = image::decode(&s, ty, &input)?;
+    let again = image::encode(&s, ty, &p, p.root)?;
+    if !equal(&again, &input) { return None; }
+    Some(p)
+}
+
+fn sites(p: &Image, widths: &mut Vec<u64>, found: &mut Vec<u64>) -> Option<()> uses alloc {
+    let mut m = int_types::layouts(&p);
+    let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p, fns) {
+        let func = item(&p, fns, i);
+        let intrinsic = get(&p, func, core_ids::FUNC_INTRINSIC);
+        if intrinsic == 0 || tag(&p, intrinsic - 1) != core_ids::INTRINSIC_HEAP
+            || payload(&p, intrinsic - 1) != core_ids::HEAPOP_VECTRYRESERVE { continue; }
+        let vector = int_types::strip(&p, get(&p, item(&p, get(&p, func, core_ids::FUNC_LOCALS), 0), core_ids::LOCALDECL_TY));
+        if tag(&p, vector) != core_ids::TY_VEC { return None; }
+        let width = int_builtin::stride(&p, &mut m, core_types::ty_child(&p, vector));
+        let room = vec_try_reserve(&mut widths, 1);
+        assert room;
+        vec_push(&mut widths, width);
+        let more = vec_try_reserve(&mut found, 3);
+        assert more;
+        vec_push(&mut found, i as u64);
+        vec_push(&mut found, func);
+        vec_push(&mut found, intrinsic - 1);
+    }
+    // Every width of the rows has one site.
+    let wanted = [1u64, 2, 3, 8, 24, 48, 72, 0];
+    if widths.len() != 8 { return None; }
+    for k in 0usize..8 {
+        let mut n = 0u8;
+        for i in 0usize..8 { if widths[i] == wanted[k] { n += 1; } }
+        if n != 1 { return None; }
+    }
+    Some(())
+}
+
+fn execute(copy: usize, x: &mut Exec, p: &Image, frame: u64, s: &Site) -> u64 uses alloc, io {
+    if copy == 0 { return int_builtin::run(&mut x, &p, frame, s.func, s.intrinsic); }
+    if copy == 1 { return changed_1::run(&mut x, &p, frame, s.func, s.intrinsic); }
+    if copy == 2 { return changed_2::run(&mut x, &p, frame, s.func, s.intrinsic); }
+    if copy == 3 { return changed_3::run(&mut x, &p, frame, s.func, s.intrinsic); }
+    if copy == 4 { return changed_4::run(&mut x, &p, frame, s.func, s.intrinsic); }
+    changed_5::run(&mut x, &p, frame, s.func, s.intrinsic)
+}
+
+// The vector of the frame afterwards, None when the call did not finish.
+fn reserve(copy: usize, x: &mut Exec, p: &Image, s: &Site, before: &Header, add: u64, after: &mut Header) -> Option<bool>
+    uses alloc, io
+{
+    let frame = int_state::new_frame(&mut x, &p, s.fid);
+    let c = int_state::slots_of(frame);
+    // A new vector has no block.
+    let mut d = 0u64;
+    if before.len != 0 || before.cap != 0 {
+        d = int_heap::block(&mut x.h, 4, before.len);
+        x.h.cells[(d as usize) + int_heap::EXTRA] = before.cap;
+    }
+    x.h.cells[c] = int_heap::VECTOR;
+    x.h.cells[c + 1] = d;
+    let count = int_heap::number(core_ids::INTTY_USIZE, add);
+    x.h.cells[c + 2] = count.t;
+    x.h.cells[c + 3] = count.d;
+    let how = execute(copy, &mut x, &p, frame, &s);
+    if how != int_builtin::FINISHED || x.stop != int_state::RUNNING { return None; }
+    if x.returned.t != int_heap::BOOL || x.h.cells[c] != int_heap::VECTOR { return None; }
+    let ok = x.returned.d == 1;
+    let v = x.h.cells[c + 1];
+    after.len = int_heap::len(&x.h, v) as u64;
+    after.cap = x.h.cells[(v as usize) + int_heap::EXTRA];
+    // The header of a row can count elements that no block holds.
+    if v != 0 { x.h.cells[(v as usize) + int_heap::LEN] = 0; }
+    int_heap::release(&mut x.h, int_heap::V { t: int_heap::ARRAY, d: frame });
+    Some(ok)
+}
+
+fn agrees(copy: usize, x: &mut Exec, p: &Image, found: &[u64], widths: &[u64], row: &[u64]) -> Option<bool> uses alloc, io {
+    let mut k = 0usize;
+    while k < widths.len() && widths[k] != row[7] { k += 1; }
+    if k == widths.len() || row[3] > 1 || row[4] > 1 { return None; }
+    x.alloc_mode = int_state::NEVER_FAILS;
+    if row[3] == 1 { x.alloc_mode = int_state::FAILS_AT; }
+    x.alloc_number = FIRST;
+    x.allocations = 0;
+    let s = site(&found, k);
+    let before = Header { len: row[0], cap: row[1] };
+    let mut after = Header { len: 0, cap: 0 };
+    let ok = reserve(copy, &mut x, &p, &s, &before, row[2], &mut after)?;
+    let mut answer = 0u64;
+    if ok { answer = 1; }
+    let mut asked = 0u64;
+    if row[6] != 0 { asked = 1; }
+    Some(answer == row[4] && after.len == row[0] && after.cap == row[5] && x.allocations == asked)
+}
+
+// The list of refused positions fails attempts 0 and 2 and permits 1, which
+// the single position would refuse. Neither a refusal for the size nor a fit
+// consumes the next answer.
+fn oracle(x: &mut Exec, p: &Image, found: &[u64], widths: &[u64]) -> Option<bool> uses alloc, io {
+    let mut k = 0usize;
+    while k < widths.len() && widths[k] != 1 { k += 1; }
+    if k == widths.len() { return None; }
+    x.alloc_mode = int_state::FAILS_AT_THESE;
+    x.alloc_number = 1;
+    int_heap::widen(&mut x.alloc_positions, 2);
+    x.alloc_positions[0] = 0;
+    x.alloc_positions[1] = 2;
+    x.allocations = 0;
+    let adds = [u64::MAX, 1, 1, 1, 4611686018427387904, 2];
+    let oks = [false, false, true, true, false, false];
+    let caps = [1u64, 1, 2, 2, 2, 2];
+    let attempts = [0u64, 1, 2, 2, 2, 3];
+    let mut cap = 1u64;
+    let s = site(&found, k);
+    for i in 0usize..6 {
+        let before = Header { len: 1, cap: cap };
+        let mut after = Header { len: 0, cap: 0 };
+        let ok = reserve(0, &mut x, &p, &s, &before, adds[i], &mut after)?;
+        if ok != oks[i] || after.len != 1 || after.cap != caps[i] || x.allocations != attempts[i] { return Some(false); }
+        cap = after.cap;
+    }
+    Some(true)
+}
+
+fn fields(data: &[u8], out: &mut [u64]) -> Option<()> {
+    let mut at = 0usize;
+    for i in 0usize..8 {
+        let w = word(&data, at)?;
+        let n = parse_u64(&data[w.start..w.end])?;
+        out[i] = n;
+        at = w.next;
+    }
+    match word(&data, at) { Some(_) => { return None; }, None => (), };
+    Some(())
+}
+
+fn compare(copy: usize, x: &mut Exec, p: &Image, found: &[u64], widths: &[u64], rows: &[u8]) -> Option<u64> uses alloc, io {
+    let mut at = 0usize;
+    let mut n = 0u64;
+    let mut row = [0u64; 8];
+    while at < rows.len() {
+        let s = line(&rows, at)?;
+        fields(&rows[at..s.end], &mut row)?;
+        let same = agrees(copy, &mut x, &p, &found, &widths, &row)?;
+        if !same {
+            if copy == 0 {
+                eprint_bytes(b"reserve: the interpreter differs at ");
+                eprint_bytes(&rows[at..s.end]);
+                eprint_bytes(b"\n");
+                return None;
+            }
+            return Some(n);
+        }
+        n += 1;
+        at = s.next;
+    }
+    if copy == 0 { return Some(n); }
+    eprint_bytes(b"reserve: a changed copy agrees with every row\n");
+    None
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let path = path_argument(1)?;
+    let list = path_argument(2)?;
+    let core = text(&path)?;
+    let rows = text(&list)?;
+    let p = decoded(&core)?;
+    let mut message: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p, &mut message) { eprint_bytes(&message); return None; }
+    let mut widths: Vec<u64> = vec_new();
+    let mut found: Vec<u64> = vec_new();
+    sites(&p, &mut widths, &mut found)?;
+    let mut x = int_state::exec(&p);
+    x.stop = int_state::RUNNING;
+    let fine = oracle(&mut x, &p, &found, &widths)?;
+    if !fine { eprint_bytes(b"reserve: the allocation oracle answered out of order\n"); return None; }
+    let n = compare(0, &mut x, &p, &found, &widths, &rows)?;
+    for copy in 1usize..COPIES { let _at = compare(copy, &mut x, &p, &found, &widths, &rows)?; }
+    let mut out: Vec<u8> = vec_new();
+    let done = append_decimal(&mut out, n);
+    assert done;
+    let ended = append(&mut out, b"\n");
+    assert ended;
+    print_bytes(&out);
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"reserve: no comparison of the reservation rows\n"); 1 },
+    }
+}

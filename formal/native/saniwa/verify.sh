@@ -33,7 +33,7 @@ absolute() {
 }
 family=scalar
 package=$root/libraries/norito
-verifier=$root/target/release/kamotsu
+verifier=${KAMOTSU:-kamotsu}
 policy='' reviews='' image='' core='' ofuda='' evidence=''
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -68,6 +68,8 @@ if [ -n "$policy$reviews" ]; then
     [ -n "$policy" ] && [ -n "$reviews" ] || bad
     set -- --policy "$policy" --reviews "$reviews"
 fi
+
+case $verifier in */*) verifier=$(realpath "$verifier") ;; esac
 
 tmp=$(mktemp -d)
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)

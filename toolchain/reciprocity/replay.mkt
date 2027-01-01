@@ -1,0 +1,97 @@
+// Standalone mathematical replay, profile makoto-prime-laws/1. No learner,
+// sampler or fitting code is linked here. The two declarations on stdin
+// are the requested goal, then the goal embedded in the proof.
+mod wire;
+mod lift;
+mod action;
+mod cubic;
+mod classes;
+mod pentagonal;
+
+fn quadratic(goal: &wire::Laws) -> bool uses io {
+    let mut f = [0i64; 4];
+    let mut h = [0i64; 4];
+    if !wire::row(b"monic4 ", &mut f) || !wire::row(b"image ", &mut h) { return false; }
+    let m = goal.square[1] as usize;
+    let counts = goal.counts;
+    lift::check(goal.square[0], m, &counts[0..m], &f, &h)
+}
+
+fn exceptional(goal: &wire::Laws, d: usize) -> bool uses io {
+    let mut counts = [0i64; 3];
+    if !wire::row(b"exceptional ", &mut counts) { return false; }
+    let primes = [2usize,3,d];
+    for i in 0usize..3 {
+        let p = primes[i];
+        let roots = cubic::roots(goal.cubic[0], goal.cubic[1], p);
+        let coefficient = pentagonal::small(p, d);
+        if counts[i] != roots || goal.eta[2]*coefficient+goal.eta[3] != roots { return false; }
+    }
+    true
+}
+
+// Complete case split on arithmetic Frobenius. A rotation fixes K,
+// a reflection interchanges its two embeddings. For a split prime its
+// two Artin symbols are inverse rotations. Inverting the generator of
+// C3 changes neither this pair nor the number of fixed points.
+fn compare(goal: &wire::Laws, symbols: &classes::Symbols, weights: &[i64]) -> bool uses io {
+    let mut even = [0i64; 3];
+    let mut odd = [0i64; 3];
+    if !wire::row(b"rotations ", &mut even) || !wire::row(b"reflections ", &mut odd) {
+        return false;
+    }
+    for t in 0usize..3 {
+        // Each Euler term accounts for four independent signs. Each
+        // principal ideal has two generators because d > 4. An inert p
+        // cannot occur with valuation one in an ideal norm.
+        for index in 0usize..9 {
+            if !symbols.possible[index] { continue; }
+            let sum = classes::signed_ideals(t, index/3, index%3, &weights);
+            if 4*even[t] != 2*sum { return false; }
+        }
+        if odd[t] != 0 || action::fixed(t) != goal.eta[2]*even[t]+goal.eta[3]
+            || action::fixed(t+3) != goal.eta[2]*odd[t]+goal.eta[3] { return false; }
+    }
+    true
+}
+
+fn cubic_law(goal: &wire::Laws) -> Option<()> uses io {
+    let mut q = [0i64; 1];
+    let mut bad = [0i64; 3];
+    let mut generator = [0i64; 2];
+    let mut substitution = [0i64; 2];
+    let mut weights = [0i64; 4];
+    if !wire::row(b"irreducible ", &mut q) || !wire::row(b"ramification ", &mut bad)
+        || !wire::row(b"principal ", &mut generator)
+        || !wire::row(b"pentagonal ", &mut substitution)
+        || !wire::row(b"weights ", &mut weights) { return None; }
+    let field = cubic::unramified(goal.cubic[0], goal.cubic[1], q[0], &bad)?;
+    let d = field.d;
+    if goal.eta[0] != 1 || goal.eta[1] != d as i64 || (1+d)%24 != 0 { return None; }
+    let symbols = classes::artin(&field, generator[0], generator[1])?;
+    if !pentagonal::weights(d, substitution[0], substitution[1], &weights)
+        || !exceptional(&goal, d) || !compare(&goal, &symbols, &weights) { return None; }
+    Some(())
+}
+
+fn replay() -> Option<()> uses io {
+    let expected = wire::laws()?;
+    // A NUL supplied by the caller separates the two files. A proof
+    // must never be able to finish a truncated statement.
+    if read_byte() != Some(0u8) { return None; }
+    let claimed = wire::laws()?;
+    if expected != claimed || !quadratic(&expected) { return None; }
+    cubic_law(&expected)?;
+    if !wire::literal(b"end\n") || read_byte() != None { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses io {
+    if replay() == None {
+        eprint_bytes(b"makoto-prime-laws/1: open goal or invalid evidence\n");
+        return 1;
+    }
+    print_str("makoto-prime-laws/1: two all-prime derivations accepted\n");
+    print_str("Rules: finite fields, quadratic ideals, unramified Artin reciprocity, Euler pentagonal theorem\n");
+    0
+}

@@ -1,0 +1,57 @@
+; Reuse the product, the remainder and their checked sum in order.
+(thm ZgFold
+  (Pi h RwAddr b BiI ok CxEnd max BiI a BiI L BiI i BiI x BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+    (-> (Pi z BiI (ZgMap h b ok (from z) (to z)))
+        (ZgMap h b ok (ZcFold max a L i x from) (ZcFold max a L i x to))))
+  (fn h RwAddr b BiI ok CxEnd max BiI a BiI L BiI i BiI x BiI
+      from (-> BiI CxCmd) to (-> BiI CxCmd)
+      change (Pi z BiI (ZgMap h b ok (from z) (to z)))
+    (let add (fn k (-> BiI CxCmd) m BiI r BiI (CxAdd max m r k))
+    (let rem (fn k (-> BiI CxCmd) m BiI (ZcRem max x L (add k m)))
+      (ZgTimes h b ok max i a (rem from) (rem to)
+        (fn m BiI
+          (ZgRem h b ok max x L (add from m) (add to m)
+            (fn r BiI (ZgAdd h b ok max m r from to change)))))))))
+
+; The debit is part of the witness. Reuse it without assuming that
+; subtraction is total or that a predecessor is unique.
+(thm ZgCharge
+  (Pi h RwAddr b BiI ok CxEnd max BiI old CxCmd new CxCmd
+    (-> (Pi c BiI (ZgMap h c ok old new))
+        (ZgMap h b ok (ZcCharge max old) (ZcCharge max new))))
+  (fn h RwAddr b BiI ok CxEnd max BiI old CxCmd new CxCmd
+      change (Pi c BiI (ZgMap h c ok old new))
+      run (CxOk (ZcCharge max old) h b ok)
+    (let pay (fn body CxCmd c BiI (CxPay c body))
+    (let sub (fn body CxCmd (CxSub max b Pk1 (pay body)))
+      (CxBypass (BiEq b BiZ) (sub old) h b ok run (CxOk (ZcCharge max new) h b ok)
+        (fn nz (BiNe b BiZ) debit (CxOk (sub old) h b ok)
+          (CxOkNo (BiEq b BiZ) CxNone (sub new) h b ok nz
+            (CxMinus max b Pk1 (pay old) h b ok debit (CxOk (sub new) h b ok)
+              (fn c BiI fits (BiLe b max) enough (BiLe Pk1 b)
+                  sum (PdPlus c Pk1 b) next (CxOk old h c ok)
+                (CxOkSub max b Pk1 c (pay new) h b ok fits enough sum
+                  (change c next)))))))))))
+
+; The continuation sees exactly the original bucket and post-debit
+; budget. No assumptions about the search itself enter this step.
+(thm ZgProgram
+  (Pi max BiI a BiI e BiI L BiI idx JwIndex k MsWord x MsWord y MsWord
+      from (-> BiI CxCmd) to (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (Pi q BiI c BiI (-> (CxOk (from q) h c ok) (CxOk (to q) h c ok)))
+        (CxOk (ZcProgram max a e L idx k x y from) h b ok)
+        (CxOk (ZcProgram max a e L idx k x y to) h b ok)))
+  (fn max BiI a BiI e BiI L BiI idx JwIndex k MsWord x MsWord y MsWord
+      from (-> BiI CxCmd) to (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      change (Pi q BiI c BiI (-> (CxOk (from q) h c ok) (CxOk (to q) h c ok)))
+    (let last (fn next (-> BiI CxCmd) v BiI (ZcRem max v L next))
+    (let second (fn next (-> BiI CxCmd) u BiI (ZcFold max e L u (idx y) (last next)))
+    (let index (ZcIndex max a e L (idx k) (idx x) (idx y))
+      (ZgCharge h b ok max (index from) (index to)
+        (fn c BiI
+          (ZgFold h c ok max a L (idx k) (idx x) (second from) (second to)
+            (fn u BiI
+              (ZgFold h c ok max e L u (idx y) (last from) (last to)
+                (fn v BiI
+                  (ZgRem h c ok max v L from to (fn q BiI (change q c))))))))))))))

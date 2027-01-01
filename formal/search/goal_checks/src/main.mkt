@@ -116,11 +116,11 @@ fn write_sample(out: &[u8], label: &[u8], text: &[u8]) -> Option<()> uses fs,all
     save(&dest,&text)
 }
 
-// Preserve the ordinal among all one-hash raw strings, including strings
-// which are skipped because they contain no function or use format braces.
-fn rust(out: &[u8], prefix: &[u8], name: &[u8], text: &[u8]) -> Option<()> uses fs,alloc {
-    if name.len() <= 3 || !ends_with(&name,b".rs") { return None; }
-    let flat = std::source_text::replace_all(&name[0..name.len()-3],b"/",b"-")?;
+// Preserve the ordinal among all programs between r#" and "#, including
+// those which are skipped because they contain no function or use {{.
+fn stored(out: &[u8], prefix: &[u8], name: &[u8], text: &[u8]) -> Option<()> uses fs,alloc {
+    if name.len() <= 4 || !ends_with(&name,b".txt") { return None; }
+    let flat = std::source_text::replace_all(&name[0..name.len()-4],b"/",b"-")?;
     let stem = concat(&prefix,&flat)?;
     let mut at = 0usize;
     let mut n = 0usize;
@@ -150,19 +150,22 @@ fn sample(out: &[u8], file: &[u8]) -> Option<()> uses fs,alloc {
     if equal(&file,b"formal/search/boundary_goals.mkt") {
         return write_sample(&out,b"target-boundaries",&text);
     }
+    if equal(&file,b"formal/search/goal_checks/rare_goals.mkt") {
+        return write_sample(&out,b"target-rare",&text);
+    }
     if starts_with(&file,b"formal/search/targets/") {
         let stem = std::path::file_stem(&file)?;
         let label = concat(b"target-",&stem)?;
         return write_sample(&out,&label,&text);
     }
-    let a = b"crates/kamotsu/src/native_proof/";
-    let b = b"crates/ukehi/src/";
-    let c = b"crates/kamotsu/tests/";
+    let a = b"formal/search/samples/native-proof/";
+    let b = b"formal/search/samples/ukehi/";
+    let c = b"formal/search/samples/kamotsu-tests/";
     let start = if starts_with(&file,&a) { a.len() } else if starts_with(&file,&b) { b.len() }
                 else if starts_with(&file,&c) { c.len() } else { return None; };
     if start >= file.len() { return None; }
-    if starts_with(&file,&c) { return rust(&out,b"tests-",&file[start..file.len()],&text); }
-    rust(&out,b"rules-",&file[start..file.len()],&text)
+    if starts_with(&file,&c) { return stored(&out,b"tests-",&file[start..file.len()],&text); }
+    stored(&out,b"rules-",&file[start..file.len()],&text)
 }
 
 fn samples(list: &[u8], out: &[u8]) -> Option<()> uses fs,alloc {
@@ -333,26 +336,6 @@ fn check_parts(doc: &[u8], g: &Groups, files: &[Vec<u8>], codes: &[u8], workers:
     let text = finish(out)?;
     eprint_bytes(&text);
     Some(false)
-}
-
-fn harness(records: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let rows = array_offsets(&records,0)?;
-    let mut path: Vec<u8> = vec_new();
-    for i in 0usize..rows.len() {
-        if i >= rows.len() { return None; }
-        let p = rows[i];
-        let at = field(&records,p,b"executable");
-        if at >= records.len() || records[at] == 110 { continue; }
-        let target = field(&records,p,b"target");
-        let name = string(&records,field(&records,target,b"name"))?;
-        if equal(&name,b"goal_claims") {
-            if path.len() != 0 { return None; }
-            path = string(&records,at)?;
-            if path.len() == 0 || find(&path,b"\n",0) != path.len() || find(&path,b"\x00",0) != path.len() { return None; }
-        }
-    }
-    if path.len() == 0 { return None; }
-    Some(path)
 }
 
 struct Tally {
@@ -757,12 +740,6 @@ fn run() -> Option<u8> uses fs,env,alloc,io {
         let more = argument(5,u64::MAX)?;
         let target = path_argument(6)?;
         return publish(&plain,&trials,n,more,&target);
-    }
-    if equal(&cmd,b"harness") && last(3) {
-        let doc = records(2)?;
-        let file = harness(&doc)?;
-        print_bytes(&file);
-        return Some(0);
     }
     if equal(&cmd,b"plan") && last(2) {
         let text = edits::plan(31)?;

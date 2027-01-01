@@ -1,0 +1,86 @@
+// Messages between the search and the process that runs the interpreter.
+// The records of the search are copied from place to place, and the state of
+// an interpreter cannot be. It therefore stays in a child process that is
+// started once, before the search. The local stream carries bytes only. A
+// child that dies closes it, which ends the search with a refusal.
+//
+// Interface
+//   Child, start()                    process 0 in the child, less than 0 on
+//                                     failure, and the stream to the other side
+//   send(h, words), receive(h)        one message with its length before it
+//   stop(child)                       the status of the child
+//   leave()                           end the child
+//   abandon()                         end the search at once, without a write
+//
+// L/big/bind.sh connects the four operations of the child to posix.h.
+
+fn childstart(channel: &mut [u64]) -> i64 uses net { -1 }
+fn childwait(pid: i64) -> i64 uses net { -1 }
+fn childexit(code: i64) -> i64 uses net { -1 }
+fn childreset() -> i64 uses net { -1 }
+
+const MOST: u64 = 1073741824;
+
+#[derive(Copy)]
+pub struct Child { pub process: i64, pub stream: i64 }
+
+pub fn start() -> Child uses net {
+    let mut channel = [0u64;1];
+    let pid = childstart(&mut channel);
+    Child { process: pid, stream: channel[0] as i64 }
+}
+
+fn write(h: i64, data: &[u8]) -> bool uses net {
+    let mut done = 0usize;
+    while done < data.len() decreases data.len()-done {
+        let n = os_send(h,&data,done,data.len()-done,u64::MAX);
+        if n <= 0 || n as usize > data.len()-done { return false; }
+        done += n as usize;
+    }
+    true
+}
+
+pub fn send(h: i64, words: &[u8]) -> bool uses net {
+    let mut size = [0u8;8];
+    if words.len() as u64 > MOST || !std::little_endian::store64(&mut size,0,words.len() as u64) { return false; }
+    write(h,&size) && write(h,&words)
+}
+
+// None when the other side has ended.
+pub fn receive(h: i64) -> Option<Vec<u8>> uses alloc,net {
+    let mut size = [0u8;8];
+    let mut got = 0usize;
+    while got < 8 decreases 8-got {
+        let n = os_recv(h,&mut size,got,8-got,u64::MAX);
+        if n <= 0 || n as usize > 8-got { return None; }
+        got += n as usize;
+    }
+    let wanted = std::little_endian::load64(&size,0);
+    if wanted > MOST { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut part = [0u8;4096];
+    while (out.len() as u64) < wanted {
+        let left = (wanted as usize)-out.len();
+        let width = if left < 4096 { left } else { 4096usize };
+        let n = os_recv(h,&mut part,0,width,u64::MAX);
+        if n <= 0 || n as usize > width || !std::bytes::append(&mut out,&part[0..n as usize]) { return None; }
+    }
+    Some(out)
+}
+
+pub fn stop(c: Child) -> i64 uses net {
+    let _closed = os_net_close(c.stream);
+    childwait(c.process)
+}
+
+pub fn abandon() uses net {
+    let _left = childexit(1);
+    assert false;
+}
+
+pub fn leave() uses net {
+    // Nothing of the search is alive in the child, so its numbers can go.
+    let _reset = childreset();
+    let _left = childexit(0);
+    assert false;
+}

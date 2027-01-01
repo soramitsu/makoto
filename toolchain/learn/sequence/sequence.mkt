@@ -1,0 +1,251 @@
+use fit::Best;
+
+// A model is an identity-readout graph (397 words) or tree (144 words)
+// followed by a decoder (240 words). A separate count or stopping rule
+// precedes this suffix. An empty vector means no proposed model matched
+// the lengths. Invalid input or allocation failure returns None.
+pub const GRAPH: usize = 397;
+pub const TREE: usize = 144;
+pub const COUNT: usize = 3;
+pub const STOP: usize = 4;
+pub const DEFAULT_LIMIT: usize = 4096;
+
+pub fn limit(value: Option<usize>) -> usize {
+    match value {
+        Some(n) => n,
+        None => DEFAULT_LIMIT,
+    }
+}
+
+// A row budget equal to the observed length censors the next state.
+// It supplies no evidence for termination. An overrun is invalid even
+// when all the other examples were censored.
+fn prepare(inputs: &[u64], spans: &[usize], lengths: &[usize], bounds: &[usize],
+           fields: usize, links: usize, rule: &mut [u64]) -> Option<bool> {
+    if rule.len() == 0 { return Some(true); }
+    if bounds.len() != 0 && bounds.len() != lengths.len() { return None; }
+    if rule.len() == COUNT {
+        return Some(count::learn(&inputs,&spans,&lengths,&bounds,fields,links,&mut rule));
+    }
+    let mut terminal_seen = false;
+    for i in 0usize..lengths.len() {
+        let cap = if bounds.len() == 0 { DEFAULT_LIMIT } else { bounds[i] };
+        if lengths[i] > cap { return None; }
+        if lengths[i] < cap { terminal_seen = true; }
+    }
+    Some(terminal_seen)
+}
+
+fn consider(ctx: &[u8], labels: &[u8], lengths: &[usize], width: usize, channels: usize,
+            seen: &mut Vec<u8>, best: &mut Best, bounds: &[usize], rule: &mut [u64])
+            -> Option<bool> uses alloc {
+    if rule.len() == STOP {
+        return terminal::consider(&ctx,&labels,&lengths,width,channels,&mut seen,&mut best,&bounds,&mut rule);
+    }
+    fit::consider(&ctx,&labels,&lengths,width,channels,&mut seen,&mut best,rule.len() == COUNT)
+}
+
+fn finish(net: &[u64], best: &Best, rule: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if best.loss == u128::MAX { return Some(out); }
+    if !vec_try_reserve(&mut out,rule.len()+net.len()+decoder::WORDS) { return None; }
+    for i in 0usize..rule.len() { vec_push(&mut out,rule[i]); }
+    for i in 0usize..net.len() { vec_push(&mut out,net[i]); }
+    for i in 0usize..decoder::WORDS { vec_push(&mut out,best.model[i]); }
+    Some(out)
+}
+
+pub fn index(graphs: &[u64], nodes: usize, edges: usize, starts: &mut [usize]) -> bool {
+    let mut at = 0usize;
+    let mut volume = 0usize;
+    for i in 0usize..starts.len() {
+        if graphs.len()-at < 4 || graphs[at] > 4096 || graphs[at+1] > 4096 { return false; }
+        let end = at+data::length(&graphs,at);
+        if end > graphs.len() || !data::valid(&graphs[at..end],nodes,edges) { return false; }
+        volume += (graphs[at] as usize)+(graphs[at+1] as usize);
+        if volume > 262144 { return false; }
+        starts[i] = at;
+        at = end;
+    }
+    at == graphs.len()
+}
+
+// Each start was checked by index against these packed graphs.
+pub fn graph_contexts(graphs: &[u64], starts: &[usize], net: &[u64],
+                      width: usize, ctx: &mut [u8]) -> bool uses alloc {
+    for i in 0usize..starts.len() {
+        let start = starts[i];
+        let end = start+data::length(&graphs,start);
+        if !encoder::pool(&graphs[start..end],&net,&mut ctx[i*width..(i+1)*width]) { return false; }
+    }
+    true
+}
+
+pub fn fit_graph(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                 edges: usize, hops: usize, width: usize, channels: usize) -> Option<Vec<u64>> uses alloc {
+    let empty = [0usize;1];
+    train_graph(&graphs,&labels,&lengths,nodes,edges,hops,width,channels,0,&empty[0..0])
+}
+
+pub fn train_graph(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                   edges: usize, hops: usize, width: usize, channels: usize,
+                   words: usize, bounds: &[usize]) -> Option<Vec<u64>> uses alloc {
+    if words != COUNT && words != STOP && (words != 0 || bounds.len() != 0) { return None; }
+    let n = lengths.len();
+    if n > 4096 || hops == 0 || hops > 8 || !fit::valid(&lengths,labels.len(),width,channels,words != 0) {
+        return None;
+    }
+    let mut starts = [0usize;4096];
+    if !index(&graphs,nodes,edges,&mut starts[0..n]) { return None; }
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut rule = [0u64;4];
+    let ready = prepare(&graphs,&starts[0..n],&lengths,&bounds,nodes,0,&mut rule[0..words])?;
+    if !ready { return Some(vec_new()); }
+    let mut winner = [0u64;397];
+    let mut net = [0u64;397];
+    let mut ctx = [0u8;16384];
+    let mut proposal = 0usize;
+    while encoder::graph(proposal,nodes,edges,width,hops,&mut net) {
+        if !graph_contexts(&graphs,&starts[0..n],&net,width,&mut ctx[0..n*width]) { return None; }
+        let better = consider(&ctx[0..n*width],&labels,&lengths,width,channels,
+                              &mut seen,&mut best,&bounds,&mut rule[0..words])?;
+        if better {
+            for i in 0usize..GRAPH { winner[i] = net[i]; }
+            if best.loss == 0 { break; }
+        }
+        proposal += 1;
+    }
+    finish(&winner,&best,&rule[0..words])
+}
+
+pub fn fit_tree(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                lengths: &[usize], width: usize, channels: usize) -> Option<Vec<u64>> uses alloc {
+    let empty = [0usize;1];
+    train_tree(&nodes,fields,links,&roots,&labels,&lengths,width,channels,0,&empty[0..0])
+}
+
+pub fn train_tree(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                  lengths: &[usize], width: usize, channels: usize,
+                  words: usize, bounds: &[usize]) -> Option<Vec<u64>> uses alloc {
+    if words != COUNT && words != STOP && (words != 0 || bounds.len() != 0) { return None; }
+    if fields == 0 || fields > 16 || links == 0 || links > 2 || roots.len() != lengths.len()
+        || nodes.len() > 65536*(fields+links) || !fit::valid(&lengths,labels.len(),width,channels,words != 0) {
+        return None;
+    }
+    let mut seen: Vec<u8> = vec_new();
+    let mut ctx: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut ctx,roots.len()*width) { return None; }
+    for i in 0usize..(roots.len()*width) { vec_push(&mut ctx,0u8); }
+    let mut best = fit::empty();
+    let mut rule = [0u64;4];
+    let mut winner = [0u64;144];
+    let mut net = [0u64;144];
+    let mut proposal = 0usize;
+    while encoder::tree(proposal,fields,links,width,&mut net) {
+        if !encoder::contexts(&nodes,&roots,&net,&mut ctx) { return None; }
+        if proposal == 0 {
+            let ready = prepare(&nodes,&roots,&lengths,&bounds,fields,links,&mut rule[0..words])?;
+            if !ready { return Some(vec_new()); }
+        }
+        let better = consider(&ctx,&labels,&lengths,width,channels,
+                              &mut seen,&mut best,&bounds,&mut rule[0..words])?;
+        if better {
+            for i in 0usize..TREE { winner[i] = net[i]; }
+            if best.loss == 0 { break; }
+        }
+        proposal += 1;
+    }
+    finish(&winner,&best,&rule[0..words])
+}
+
+// Validate the model suffix and topology even for empty predictions.
+pub fn encode(input: &[u64], model: &[u64], ctx: &mut [u8]) -> Option<usize> uses alloc {
+    if ctx.len() != 4 { return None; }
+    if model.len() == GRAPH+decoder::WORDS {
+        if model[359] == 0 || model[359] > 4 { return None; }
+        let width = model[359] as usize;
+        if !encoder::pool(&input,&model[0..GRAPH],&mut ctx[0..width]) { return None; }
+        return Some(width);
+    }
+    if model.len() != TREE+decoder::WORDS || model[140] == 0 || model[140] > 16
+        || model[141] == 0 || model[141] > 2 || model[142] == 0 || model[142] > 4 { return None; }
+    let stride = (model[140] as usize)+(model[141] as usize);
+    let width = model[142] as usize;
+    if input.len() < stride { return None; }
+    let mut root = [0usize;1];
+    root[0] = input.len()/stride-1;
+    if !encoder::contexts(&input,&root,&model[0..TREE],&mut ctx[0..width]) { return None; }
+    Some(width)
+}
+
+pub fn predict(input: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut ctx = [0u8;4];
+    let width = encode(&input,&model,&mut ctx)?;
+    let start = model.len()-decoder::WORDS;
+    if !decoder::valid(&model[start..model.len()],width) { return None; }
+    decoder::generate(&model[start..model.len()],&ctx[0..width])
+}
+
+// The decoder validates its length head and channel count in predict.
+pub fn predict_rows(input: &[u64], model: &[u64]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let bytes = predict(&input,&model)?;
+    let start = model.len()-decoder::WORDS;
+    emissions::rows(&bytes,model[start+1] as usize)
+}
+
+// The offsets include a final sentinel. Two identical adjacent offsets
+// preserve an empty sequence in a forest with nonempty neighbors.
+pub fn predict_forest(nodes: &[u64], roots: &[usize], model: &[u64],
+                      offsets: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    let unused = [0usize;1];
+    forest_outputs(&nodes,&roots,&model,&mut offsets,&model[0..0],&unused[0..0])
+}
+
+fn bound_at(bounds: &[usize], i: usize) -> Option<usize> {
+    if bounds.len() == 0 { return None; }
+    Some(bounds[i])
+}
+
+fn forest_bytes(model: &[u64], ctx: &[u8], input: &[u64], rule: &[u64],
+                bound: Option<usize>) -> Option<Vec<u8>> uses alloc {
+    if rule.len() == 0 { return decoder::generate(&model[TREE..model.len()],&ctx); }
+    if rule.len() == STOP {
+        return guard::generate(&model[TREE..model.len()],&ctx,&rule,limit(bound),true,0);
+    }
+    let n = count::predict(&rule,&input,model[140] as usize,model[141] as usize,bound)?;
+    rows::collect(&model[TREE..model.len()],&ctx,n,true)
+}
+
+pub fn forest_outputs(nodes: &[u64], roots: &[usize], model: &[u64], offsets: &mut [usize],
+                      rule: &[u64], bounds: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if bounds.len() != 0 && bounds.len() != roots.len() { return None; }
+    if model.len() != TREE+decoder::WORDS || offsets.len() != roots.len()+1
+        || !encoder::tree_valid(&model[0..TREE]) || roots.len() > nodes.len() { return None; }
+    let width = model[142] as usize;
+    let fields = model[140] as usize;
+    let links = model[141] as usize;
+    if rule.len() == 0 {
+        if bounds.len() != 0 || !decoder::valid(&model[TREE..model.len()],width) { return None; }
+    } else if rule.len() == STOP {
+        if !decoder::valid_readouts(&model[TREE..model.len()],width)
+            || !guard::valid(&rule,width,model[TREE+1] as usize) { return None; }
+    } else if !count::valid(&rule,fields,false) { return None; }
+    let mut ctx: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut ctx,roots.len()*width) { return None; }
+    for i in 0usize..(roots.len()*width) { vec_push(&mut ctx,0u8); }
+    if !encoder::contexts(&nodes,&roots,&model[0..TREE],&mut ctx) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..roots.len() {
+        offsets[i] = out.len();
+        let end = (roots[i]+1)*(fields+links);
+        let bound = bound_at(&bounds,i);
+        let bytes = forest_bytes(&model,&ctx[i*width..(i+1)*width],&nodes[start..end],&rule,bound)?;
+        if bytes.len() > usize::MAX/2-out.len() || !vec_try_reserve(&mut out,bytes.len()) { return None; }
+        vec_extend_from_slice(&mut out,&bytes);
+        start = end;
+    }
+    offsets[roots.len()] = out.len();
+    Some(out)
+}

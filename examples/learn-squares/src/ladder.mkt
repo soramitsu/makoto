@@ -1,0 +1,782 @@
+use geometry::H;
+use geometry::W;
+use geometry::SCALE;
+
+#[derive(Copy)]
+pub struct Layout {
+    pub code: u64, pub w: usize, pub h: usize,
+    pub a: usize, pub b: usize, pub c: usize, pub d: usize,
+    pub omit: u64, pub steps: u64, pub margin: u64
+}
+
+fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn abs(a: i64) -> i64 { if a < 0 { -a } else { a } }
+fn up(a: i64, b: i64) -> i64 { if a <= 0 { a/b } else { (a+b-1)/b } }
+
+fn put(x: u64, y: u64, r: u64, out: &mut [u64], n: usize) {
+    out[3*n] = x; out[3*n+1] = y; out[3*n+2] = r;
+}
+
+fn base(t: Layout, out: &mut [u64]) -> usize {
+    let mut n = 0usize;
+    let w = (t.w as u64)*W+t.margin;
+    let h = (t.h as u64)*W+t.margin;
+    let corners = [t.a,t.b,t.c,t.d];
+    for l in 0usize..4 {
+        for i in 0usize..corners[l] {
+            for j in 0usize..corners[l]-i {
+                let x = H+(i as u64)*W;
+                let y = H+(j as u64)*W;
+                let xx = if l == 1 || l == 2 { w-x } else { x };
+                let yy = if l == 1 || l == 3 { h-y } else { y };
+                put(xx,yy,H,&mut out,n); n += 1;
+            }
+        }
+    }
+    n
+}
+
+// At fixed normal coordinate u keep the lowest available y, rounding
+// x down. Jump past an upright obstacle only if its padded tests fail.
+// The independent checker uses the serialized centers and true angle.
+fn stack(t: Layout, u: i64, f: angle::Frame, w: i64, h: i64, start: usize, n: usize, out: &mut [u64], code: u64) -> usize {
+    let c = f.c as i64;
+    let s = f.s as i64;
+    let r = (c+s)/2;
+    let q = c*c+s*s;
+    let cut = q/2+(H as i64)*(c+s);
+    let box_side = r+H as i64;
+    let mut y = max(r,up(u-c*(w-r),s));
+    let mut last = min(h-r,(u-r*c)/s);
+    let wide = t.w >= 9 || t.h >= 9;
+    // In each long corner keep the row outside the solid triangle.
+    // This conservative offset also covers the floor used for x.
+    let flexible = t.omit != 0;
+    if wide || flexible {
+        let off = if flexible { 1i64 } else { 0i64 };
+        let hi = w-(t.c as i64-off)*(W as i64)-c;
+        let lo = (t.d as i64-off)*(W as i64)-h+c;
+        y = max(y,up(u-c*hi,c+s));
+        last = min(last,(u-c*(lo+1))/(c+s));
+    }
+    let short = (t.a*(t.a+1)+t.b*(t.b+1))/2;
+    let limit = if flexible { short+12 } else if wide { short+6 } else { start };
+    let mut count = n;
+    while y <= last {
+        let x = (u-s*y)/c;
+        let mut advance = 0i64;
+        for i in 0usize..limit {
+            let mut j = i;
+            if (wide || flexible) && i >= short {
+                // Check three nearby columns on each exposed diagonal.
+                // With removals also check the next diagonal inwards.
+                let se = (i-short)%6 < 3;
+                let len = if se { t.c } else { t.d };
+                let distance = if se { w-x } else { x };
+                let col = distance/(W as i64)+(((i-short)%3) as i64)-1;
+                if col < 0 || col >= len as i64 { continue; }
+                let b = col as usize;
+                let skip = if se { 0usize } else { t.c*(t.c+1)/2 };
+                j = short+skip+(b+1)*(2*len-b)/2-1;
+                if i-short >= 6 {
+                    if b+1 >= len { continue; }
+                    j -= 1;
+                } else if flexible && t.omit & edge_bit(se,b) != 0 { continue; }
+            }
+            let dx = x-out[3*j] as i64;
+            let dy = y-out[3*j+1] as i64;
+            if abs(dx) >= box_side || abs(dy) >= box_side || abs(c*dx+s*dy) >= cut-c { continue; }
+            let v = c*dy-s*dx;
+            if abs(v) >= cut-c { continue; }
+            let step = min(min(box_side-dy,up((box_side+dx)*c,s)),up((cut-v)*c,q));
+            advance = max(step,advance);
+        }
+        if advance == 0 {
+            put(x as u64,y as u64,code,&mut out,count);
+            count += 1;
+            y += c;
+        } else { y += advance; }
+    }
+    count
+}
+
+// For each attainable number of cells, save the first possible next
+// normal coordinate and the count before that row. Drop surplus cells
+// during reconstruction. Leave room for a full band through side 31.
+fn rowtotal(t: Layout, f: angle::Frame, w: i64, h: i64, n: usize, out: &mut [u64],
+    steps: u64, need: usize, code: u64, rebuild: bool) -> usize {
+    let first = (f.c+f.s)*(f.c+f.s)/2;
+    let last = f.c*(w as u64)+f.s*(h as u64)-first;
+    let q = f.c*f.c+f.s*f.s;
+    assert steps > 0 && need < 1088;
+    let mut next = [0u64;1088];
+    let mut prev = [0usize;1088];
+    let mut best = 0usize;
+    for p in 0u64..((last-first)*steps/q)+1 {
+        let u = first+p*q/steps;
+        let cnt = stack(t,u as i64,f,w,h,n,n,&mut out,code)-n;
+        if cnt == 0 { continue; }
+        let mut before = best;
+        while before > 0 && next[before] > u { before -= 1; }
+        if before+cnt > best {
+            for j in best+1..before+cnt+1 { next[j] = u+q; prev[j] = before; }
+            best = before+cnt;
+            if best >= need { break; }
+        }
+    }
+    if rebuild && best >= need {
+        // A row spans at most 32 units in y, with pitch above
+        // 0.707, so a temporary 48-cell gap keeps writes separate.
+        let mut at = need;
+        while at > 0 {
+            let z = stack(t,(next[at]-q) as i64,f,w,h,n,n,&mut out,code);
+            let added = at-prev[at];
+            assert z >= n+added && added <= 48;
+            for j in 0usize..3*added {
+                out[3*(n+need-at)+j+144] = out[3*n+j];
+            }
+            at = prev[at];
+        }
+        for j in 0usize..3*need { out[3*n+j] = out[3*n+j+144]; }
+    }
+    best
+}
+
+fn attempt(t: Layout, f: angle::Frame, steps: u64, out: &mut [u64]) -> usize {
+    let w = t.w;
+    let h = t.h;
+    let side = (w as u64)*W+t.margin;
+    let height = (h as u64)*W+t.margin;
+    let n = base(t,&mut out);
+    let k = if w > h { w } else { h };
+    let count = rowtotal(t,f,side as i64,height as i64,n,&mut out,steps,w*h+2*k+omitted(t.omit)-n,t.code,false);
+    n+count
+}
+
+fn one(p: Layout, f: angle::Frame, best: &mut [u64], out: &mut [u64]) uses io {
+    let k = if p.w > p.h { p.w } else { p.h };
+    let mut t = p;
+    let mut i = k*2;
+    if k*k+i > 1000 { i = 1000-k*k; }
+    let mut test = false;
+    while i > 0 {
+        let a = best[k*k+i];
+        if a < 3000 { break; }
+        t.margin = a-1000;
+        let n = attempt(t,f,if test { 64u64 } else { 20u64 },&mut out);
+        if n <= t.w*t.h { break; }
+        let r = n-t.w*t.h;
+        if r < i { i = r; test = true; continue; }
+        let mut lo = 0u64;
+        while t.margin > lo+2 {
+            let mut c = t;
+            c.margin = (t.margin+lo)/2;
+            if attempt(c,f,96,&mut out) >= t.w*t.h+i { t = c; }
+            else { lo = c.margin; }
+        }
+        if k >= 9 {
+            let z = refine([i as u64,t.w as u64,t.h as u64,t.a as u64,t.b as u64,
+                t.c as u64,t.d as u64,t.code,t.margin],&mut out);
+            print_uint(z.code); print_str(" "); print_uint(z.steps); print_str(" ");
+            print_uint(z.margin); print_str(" ");
+        }
+        print_uint((k*k+i) as u64); print_str(" ");
+        print_uint(t.w as u64); if k >= 9 { print_str(" "); } print_uint(t.h as u64); print_str(" ");
+        print_uint(t.a as u64); print_uint(t.b as u64); if k >= 9 { print_str(" "); }
+        print_uint(t.c as u64); if k >= 9 { print_str(" "); } print_uint(t.d as u64);
+        print_str(" "); print_uint(t.code);print_str(" "); print_uint(t.margin); print_str(" "); print_uint(a); println();
+        for b in k..32 {
+            for j in 1usize..i+1 {
+                let z = b*b+j;
+                if z <= 1000 && best[z] > t.margin { best[z] = t.margin; }
+            }
+        }
+        i -= 1;
+    }
+}
+
+// Print candidate improvements to the input portfolio. This coarse
+// search estimates row counts. Only prepare + improve + valid can
+// turn a candidate into checked coordinates.
+pub fn discover(sides: &[u64], wide: bool) uses io {
+    let mut out = [0u64;3264];
+    let mut best = [0u64;1001];
+    for k in 2usize..32 {
+        for j in 1usize..2*k+1 {
+            let z = k*k+j;
+            if z <= 1000 {
+                let a = if sides[z] == 0 { (k as u64+1)*SCALE } else { sides[z]/SCALE };
+                if a > (k as u64)*W { best[z] = a-(k as u64)*W; }
+            }
+        }
+    }
+    let low = if wide { 9usize } else { 2usize };
+    let high = if wide { 32usize } else { 9usize };
+    let slack = if wide { 1usize } else { 2usize };
+    let angles = if wide { 12u64 } else { 19u64 };
+    let pitch = if wide { 48000u64 } else { 35000u64 };
+    for k in low..high {
+        let width = if wide { k-1 } else { 2usize };
+        let height = if wide { k-2 } else { 2usize };
+        for theta in 0u64..angles {
+            let code = 1785398-theta*pitch;
+            let f = angle::frame(code);
+            for w in width..k+1 {
+                for h in height..k+1 {
+                    if w < k && h < k { continue; }
+                    let small = if w > h { h } else { w };
+                    let limit = if wide { 4usize } else { small+1 };
+                    for a in 0usize..limit {
+                        for b in 0usize..a+1 {
+                            if 2*a > k+2+b || a+b > w+h-2 { continue; }
+                            for c in 0usize..small+1 {
+                                if a+c > w || b+c > h || (a+c+slack < w && b+c+slack < h) { continue; }
+                                for d in 0usize..small+1 {
+                                    if a+d > h || b+d > w || c+d > w+h-2 || (a+d+slack < h && b+d+slack < w) { continue; }
+                                    let t = Layout { omit: 0, code: code, w: w, h: h, a: a, b: b,
+                                        c: c, d: d, steps: 0, margin: 0 };
+                                    one(t,f,&mut best,&mut out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Seeds from --discover on the --rectangles export. Each row is
+// (surplus, width, height, SW, NE, SE, NW, angle code, margin).
+// Only reproducible geometries enter the portfolio.
+fn seed(i: usize) -> [u64;9] {
+    if i == 0 { return [2u64,3,2,1,1,1,1,1715398,892193]; }
+    if i == 1 { return [3u64,4,4,1,1,2,3,1785398,889111]; }
+    if i == 2 { return [2u64,4,4,0,0,2,3,1470398,824485]; }
+    if i == 3 { return [4u64,5,5,1,0,2,3,1330398,960079]; }
+    if i == 4 { return [3u64,5,6,0,0,4,4,1435398,822984]; }
+    if i == 5 { return [5u64,7,7,1,1,5,6,1785398,886964]; }
+    if i == 6 { return [1u64,7,7,2,1,4,5,1645398,603429]; }
+    if i == 7 { return [4u64,6,7,0,0,5,5,1470398,824487]; }
+    if i == 8 { return [6u64,7,7,2,0,3,4,1225398,976989]; }
+    if i == 9 { return [5u64,8,8,0,0,6,7,1505398,843306]; }
+    if i == 10 { return [4u64,8,8,3,2,3,3,1330398,819041]; }
+    if i == 11 { return [7u64,8,8,2,0,4,4,1190398,971353]; }
+    if i == 12 { return [4u64,5,4,0,0,2,2,1365398,964767]; }
+    if i == 13 { return [5u64,8,8,1,0,6,7,1610398,847933]; }
+    if i == 14 { return [6u64,7,6,1,1,3,3,1225398,981279]; }
+    [7u64,8,8,2,0,5,6,1260398,996166]
+}
+
+// --wide on --staggered. The fields are n, width, height, SW, NE,
+// SE, NW, refined angle, row divisions, and refined margin.
+// Reconstruct every row from scratch and check its geometry.
+const WIDE_COUNT: usize = 93;
+
+fn wide_seed(i: usize) -> [u64;10] {
+    if i == 0 { return [87u64,9,8,0,0,7,7,1607270,768,846943]; }
+    if i == 1 { return [87u64,9,8,0,0,7,7,1607270,768,846943]; }
+    if i == 2 { return [106u64,9,10,1,1,8,8,1476382,768,824919]; }
+    if i == 3 { return [106u64,10,10,1,0,8,9,1444007,768,823184]; }
+    if i == 4 { return [129u64,11,11,1,0,9,10,1550821,768,898885]; }
+    if i == 5 { return [152u64,12,11,0,0,10,10,1607270,768,846943]; }
+    if i == 6 { return [146u64,12,12,2,1,9,10,1643539,768,600089]; }
+    if i == 7 { return [152u64,12,11,0,0,10,10,1607270,768,846943]; }
+    if i == 8 { return [151u64,11,12,1,0,10,10,1432270,768,822937]; }
+    if i == 9 { return [152u64,12,12,1,0,10,11,1501382,768,838216]; }
+    if i == 10 { return [151u64,11,12,0,0,10,10,1439507,768,823065]; }
+    if i == 11 { return [153u64,12,12,1,0,10,10,1349526,768,897078]; }
+    if i == 12 { return [171u64,12,13,2,2,10,10,1701350,768,595295]; }
+    if i == 13 { return [171u64,13,12,2,2,10,10,1636007,768,586452]; }
+    if i == 14 { return [177u64,12,13,1,1,11,11,1469100,768,824398]; }
+    if i == 15 { return [177u64,13,13,1,0,11,12,1444491,768,823200]; }
+    if i == 16 { return [206u64,14,14,1,0,12,13,1534600,768,879479]; }
+    if i == 17 { return [235u64,15,14,0,0,13,13,1607270,768,846944]; }
+    if i == 18 { return [235u64,15,14,0,0,13,13,1607270,768,846944]; }
+    if i == 19 { return [236u64,15,15,1,1,13,14,1548664,768,896331]; }
+    if i == 20 { return [236u64,15,15,1,0,14,13,1548725,768,896407]; }
+    if i == 21 { return [234u64,14,15,1,0,13,13,1432270,768,822937]; }
+    if i == 22 { return [235u64,15,15,1,0,13,14,1493837,768,828551]; }
+    if i == 23 { return [234u64,14,15,0,0,13,13,1440882,768,823099]; }
+    if i == 24 { return [266u64,15,16,1,1,14,14,1464661,768,824117]; }
+    if i == 25 { return [267u64,16,16,1,0,15,14,1509539,768,848530]; }
+    if i == 26 { return [266u64,16,16,1,0,14,15,1444523,768,823203]; }
+    if i == 27 { return [292u64,17,17,2,1,14,15,1643539,768,600093]; }
+    if i == 28 { return [300u64,16,17,0,0,15,15,1491648,768,826265]; }
+    if i == 29 { return [327u64,18,17,2,2,15,15,1637350,768,588917]; }
+    if i == 30 { return [337u64,18,18,1,0,16,17,1543023,768,889629]; }
+    if i == 31 { return [335u64,17,18,1,0,16,16,1434741,768,822972]; }
+    if i == 32 { return [336u64,18,18,1,0,16,17,1486286,768,825755]; }
+    if i == 33 { return [335u64,17,18,0,0,16,16,1441773,768,823123]; }
+    if i == 34 { return [373u64,18,19,1,1,17,17,1461523,768,823935]; }
+    if i == 35 { return [374u64,19,19,1,0,18,17,1502350,768,839438]; }
+    if i == 36 { return [373u64,19,19,1,0,17,18,1444725,768,823209]; }
+    if i == 37 { return [413u64,19,20,0,0,18,18,1483584,768,825513]; }
+    if i == 38 { return [405u64,19,20,2,1,16,17,1450427,768,646814]; }
+    if i == 39 { return [405u64,19,20,2,2,16,17,1447270,768,646581]; }
+    if i == 40 { return [444u64,21,20,1,1,18,18,1634898,768,569763]; }
+    if i == 41 { return [455u64,21,20,0,0,19,19,1608270,768,847201]; }
+    if i == 42 { return [444u64,21,20,1,1,18,18,1634898,768,569763]; }
+    if i == 43 { return [455u64,21,20,0,0,19,19,1608270,768,847201]; }
+    if i == 44 { return [455u64,20,21,0,0,19,19,1491911,768,826287]; }
+    if i == 45 { return [454u64,20,21,1,0,19,19,1436475,768,823002]; }
+    if i == 46 { return [454u64,20,21,0,0,19,19,1442382,768,823139]; }
+    if i == 47 { return [500u64,22,22,1,0,20,21,1538398,768,884071]; }
+    if i == 48 { return [498u64,21,22,1,1,20,20,1459273,768,823814]; }
+    if i == 49 { return [499u64,22,22,1,0,20,21,1501600,768,838484]; }
+    if i == 50 { return [499u64,22,22,1,0,21,20,1496741,768,832279]; }
+    if i == 51 { return [498u64,22,22,1,0,20,21,1444882,768,823212]; }
+    if i == 52 { return [533u64,23,22,2,2,20,20,1638100,768,590280]; }
+    if i == 53 { return [532u64,22,23,1,1,20,20,1577709,768,562558]; }
+    if i == 54 { return [545u64,23,23,1,0,21,22,1506680,768,844927]; }
+    if i == 55 { return [535u64,22,23,2,1,19,20,1449866,768,646769]; }
+    if i == 56 { return [535u64,22,23,2,2,19,20,1446850,768,646552]; }
+    if i == 57 { return [592u64,24,23,0,0,22,22,1607270,768,846943]; }
+    if i == 58 { return [592u64,24,23,0,0,22,22,1607270,768,846943]; }
+    if i == 59 { return [592u64,24,24,1,0,23,22,1607270,768,846943]; }
+    if i == 60 { return [592u64,23,24,0,0,22,22,1484834,768,825625]; }
+    if i == 61 { return [591u64,23,24,1,0,22,22,1437709,768,823027]; }
+    if i == 62 { return [591u64,23,24,0,0,22,22,1442818,768,823153]; }
+    if i == 63 { return [641u64,24,25,1,1,23,23,1457491,768,823722]; }
+    if i == 64 { return [642u64,25,25,1,0,23,24,1496475,768,831936]; }
+    if i == 65 { return [641u64,25,25,1,0,23,24,1444975,768,823215]; }
+    if i == 66 { return [680u64,26,25,1,1,23,23,1638270,768,570405]; }
+    if i == 67 { return [680u64,26,25,1,1,23,23,1638270,768,570405]; }
+    if i == 68 { return [695u64,26,26,1,0,24,25,1544366,768,891220]; }
+    if i == 69 { return [694u64,26,26,1,0,24,25,1500975,768,837697]; }
+    if i == 70 { return [683u64,25,26,2,1,22,23,1449475,768,646739]; }
+    if i == 71 { return [683u64,25,26,2,2,22,23,1446677,768,646538]; }
+    if i == 72 { return [747u64,26,27,0,0,25,25,1479648,768,825179]; }
+    if i == 73 { return [746u64,26,27,1,0,25,25,1438648,768,823048]; }
+    if i == 74 { return [746u64,26,27,0,0,25,25,1443148,768,823161]; }
+    if i == 75 { return [748u64,26,27,1,1,24,25,1307177,768,871036]; }
+    if i == 76 { return [748u64,26,27,1,1,25,24,1307132,768,871035]; }
+    if i == 77 { return [789u64,28,27,2,2,25,25,1638818,768,591562]; }
+    if i == 78 { return [788u64,27,28,1,1,25,25,1587523,768,563303]; }
+    if i == 79 { return [803u64,27,28,1,0,26,26,1495584,768,830797]; }
+    if i == 80 { return [802u64,27,28,1,1,26,26,1455943,768,823648]; }
+    if i == 81 { return [802u64,27,28,0,0,26,26,1447959,768,823316]; }
+    if i == 82 { return [861u64,29,29,1,0,27,28,1496241,768,831655]; }
+    if i == 83 { return [922u64,30,30,1,0,28,29,1540539,768,886641]; }
+    if i == 84 { return [919u64,29,30,1,0,28,28,1439414,768,823064]; }
+    if i == 85 { return [919u64,29,30,0,0,28,28,1443411,768,823168]; }
+    if i == 86 { return [966u64,31,30,1,1,28,28,1639584,768,570659]; }
+    if i == 87 { return [966u64,31,30,1,1,28,28,1639584,768,570659]; }
+    if i == 88 { return [982u64,30,31,0,0,29,29,1495350,768,830497]; }
+    if i == 89 { return [981u64,30,31,1,1,29,29,1454757,768,823592]; }
+    if i == 90 { return [981u64,30,31,0,0,29,29,1447709,768,823306]; }
+    if i == 91 { return [983u64,30,31,1,1,28,29,1306116,768,871004]; }
+    if i == 92 { return [983u64,30,31,1,1,29,28,1306116,768,871004]; }
+    assert false;
+    [0u64;10]
+}
+
+fn wide_plan(i: usize) -> Layout {
+    let a = wide_seed(i);
+    return Layout { omit: 0, code: a[7], w: a[1] as usize, h: a[2] as usize,
+        a: a[3] as usize, b: a[4] as usize, c: a[5] as usize, d: a[6] as usize,
+        steps: a[8], margin: a[9] };
+}
+
+fn refine(a: [u64;9], out: &mut [u64]) -> Layout {
+    adjust(a,0,&mut out)
+}
+
+fn adjust(a: [u64;9], cut: u64, out: &mut [u64]) -> Layout {
+    let mut t = Layout { omit: cut, code: a[7], w: a[1] as usize, h: a[2] as usize,
+        a: a[3] as usize, b: a[4] as usize, c: a[5] as usize, d: a[6] as usize,
+        steps: 96, margin: a[8] };
+    let need = t.w*t.h+(a[0] as usize)+omitted(cut);
+    let mut ok = false;
+    let stages = [96u64,20,64,288,1152,8];
+    for j in 0usize..stages.len() {
+        if attempt(t,angle::frame(t.code),stages[j],&mut out) >= need {
+            t.steps = stages[j]; ok = true; break;
+        }
+    }
+    assert ok;
+    let widths = [7000u64,1000,125,16];
+    for level in 0usize..4 {
+        let width = widths[level];
+        let center = t.code;
+        let steps = if level < 2 { 192u64 } else { 768u64 };
+        for i in 0u64..17 {
+            let mut c = t;
+            c.steps = steps;
+            c.code = center+width*i-8*width;
+            if c.code <= angle::OFFSET || c.code > angle::TOP { continue; }
+            let f = angle::frame(c.code);
+            c.margin -= 1;
+            if attempt(c,f,steps,&mut out) < need { continue; }
+            let mut lo = if c.margin < 100000 { 0u64 } else { c.margin-100000 };
+            while c.margin > lo+1 {
+                let mut q = c;
+                q.margin = (c.margin+lo)/2;
+                if attempt(q,f,steps,&mut out) >= need { c = q; }
+                else { lo = q.margin; }
+            }
+            t = c;
+        }
+    }
+    t
+}
+
+pub fn patch(t: Layout, extra: usize, out: &mut [u64]) -> usize {
+    let f = angle::frame(t.code);
+    let w = (t.w as u64)*W+t.margin;
+    let h = (t.h as u64)*W+t.margin;
+    let start = base(t,&mut out);
+    let at = t.w*t.h+extra;
+    let remove = omitted(t.omit);
+    let count = rowtotal(t,f,w as i64,h as i64,start,&mut out,t.steps,at+remove-start,t.code,true);
+    assert count+start >= at+remove;
+    if remove > 0 {
+        let mut next = 0usize;
+        let mut index = 0usize;
+        let corners = [t.a,t.b,t.c,t.d];
+        for l in 0usize..4 {
+            for i in 0usize..corners[l] {
+                for j in 0usize..corners[l]-i {
+                    if l < 2 || i+j+1 < corners[l] || t.omit & edge_bit(l == 2,i) == 0 {
+                        for z in 0usize..3 { out[3*next+z] = out[3*index+z]; }
+                        next += 1;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        assert next+remove == start && index == start;
+        for j in 0usize..3*(at-next) { out[3*next+j] = out[3*start+j]; }
+    }
+    at
+}
+
+pub fn bonus(i: usize) -> usize {
+    if i < 16 { return seed(i)[0] as usize; }
+    if i >= 16+WIDE_COUNT { return rim_seed(i-16-WIDE_COUNT)[0] as usize; }
+    let a = wide_seed(i-16);
+    let k = if a[1] > a[2] { a[1] } else { a[2] };
+    (a[0]-k*k) as usize
+}
+
+fn fill(t: Layout, extra: usize, k: usize, out: &mut [u64]) -> usize {
+    let mut at = patch(t,extra,&mut out);
+    for i in 0usize..k {
+        for j in 0usize..k {
+            if i < t.w && j < t.h { continue; }
+            let x = (i as u64)*W+H+(if i < t.w { 0u64 } else { t.margin });
+            let y = (j as u64)*W+H+(if j < t.h { 0u64 } else { t.margin });
+            put(x,y,H,&mut out,at);
+            at += 1;
+        }
+    }
+    at
+}
+
+pub fn prepare(plans: &mut Vec<Layout>, wide: bool, trim: bool) uses alloc {
+    let mut cells = [0u64;3264];
+    let count = if trim { 16+WIDE_COUNT+RIM_COUNT } else if wide { 16+WIDE_COUNT } else { 16usize };
+    assert vec_try_reserve(&mut plans,count);
+    for i in 0usize..count {
+        let t = if i < 16 { refine(seed(i),&mut cells) }
+            else if i < 16+WIDE_COUNT { wide_plan(i-16) }
+            else { rim_plan(i-16-WIDE_COUNT) };
+        let k = if t.w > t.h { t.w } else { t.h };
+        let n = fill(t,bonus(i),k,&mut cells);
+        assert geometry::valid(&cells[0..3*n],n,(k as u64)*W+t.margin);
+        vec_push(&mut plans,t);
+    }
+}
+
+pub fn improve(plans: &[Layout], k: usize, extra: usize, out: &mut [u64], initial: u64) -> u64 {
+    let mut winner = plans.len();
+    let mut side = initial;
+    for i in 0usize..plans.len() {
+        let t = plans[i];
+        if t.w > k || t.h > k || bonus(i) < extra { continue; }
+        let length = (k as u64)*W+t.margin;
+        if length+8 < side { winner = i; side = length; }
+    }
+    if winner < plans.len() {
+        let n = fill(plans[winner],extra,k,&mut out);
+        assert n == k*k+extra;
+    }
+    side
+}
+
+#[test]
+fn rotated_eleven() {
+    let mut cells = [0u64;3264];
+    let t = refine(seed(0),&mut cells);
+    assert 3*W+t.margin < 3900000;
+    assert fill(t,2,3,&mut cells) == 11;
+    assert geometry::valid(&cells[0..33],11,3*W+t.margin);
+    cells[0] = cells[3]; cells[1] = cells[4];
+    assert !geometry::valid(&cells[0..33],11,3*W+t.margin);
+}
+
+#[test]
+fn wide_portfolio() {
+    let mut cells = [0u64;3264];
+    let x = wide_plan(0);
+    let t = refine([6u64,9,8,0,0,7,7,1641398,856512],&mut cells);
+    assert t.margin == x.margin && t.code == x.code && t.steps == x.steps;
+    let n = fill(t,bonus(16),9,&mut cells);
+    assert n == 87 && geometry::valid(&cells[0..3*n],n,9*W+t.margin);
+    let last = wide_plan(WIDE_COUNT-1);
+    let count = fill(last,bonus(WIDE_COUNT+15),31,&mut cells);
+    let side = 31*W+last.margin;
+    assert count == 983 && geometry::valid(&cells[0..3*count],count,side);
+    assert !geometry::valid(&cells[0..3*count],count,side-1);
+}
+
+// The high bit selects the two-diagonal obstacle test. Bits 0..30
+// encode missing SE boundary cells and 31..61 encode NW cells.
+const FLEX: u64 = 9223372036854775808;
+
+fn edge_bit(se: bool, i: usize) -> u64 {
+    let j = if se { i } else { i+31 };
+    1u64 << (j as u32)
+}
+
+fn omitted(mask: u64) -> usize {
+    let mut x = mask & (FLEX-1);
+    let mut n = 0usize;
+    while x > 0 { n += 1; x = x & (x-1); }
+    n
+}
+
+#[derive(Copy)]
+struct Choice { cut: u64, value: usize }
+
+// At most two boundary cells per long corner can influence a row.
+// Successive center projections are (C+S)W apart. The blocked
+// interval has length q+(C+S)W, less than twice this separation.
+fn active(t: Layout, f: angle::Frame, u: u64, cells: &[u64]) -> u64 {
+    let mut touched = 0u64;
+    let mut start = (t.a*(t.a+1)+t.b*(t.b+1))/2;
+    let limit = (f.c*f.c+f.s*f.s)/2+H*(f.c+f.s);
+    for side in 0usize..2 {
+        let len = if side == 0 { t.c } else { t.d };
+        for i in 0usize..len {
+            start += len-i;
+            let v = f.c*cells[3*start-3]+f.s*cells[3*start-2];
+            if v < u+limit && u < v+limit { touched = touched | edge_bit(side == 0,i); }
+        }
+    }
+    assert omitted(touched) <= 4;
+    touched
+}
+
+// Given the cells to delete in the current window, retain the most
+// profitable compatible prefix. Deleted cells that leave the window
+// never re-enter. The full mask is carried for reconstruction.
+fn predecessor(rows: &[Choice], shared: u64, selection: u64, add: usize) -> Choice {
+    let mut best = Choice { cut: 0, value: 0 };
+    for j in 0usize..rows.len() {
+        let p = rows[j];
+        if (p.cut ^ selection) & shared != 0 { continue; }
+        let value = p.value+add-omitted(selection & (u64::MAX ^ p.cut));
+        if value > best.value { best = Choice { cut: p.cut|selection, value: value }; }
+    }
+    assert best.value > 0;
+    best
+}
+
+fn select(t: Layout, cells: &mut [u64]) -> Choice {
+    let f = angle::frame(t.code);
+    let steps = t.steps as usize;
+    assert steps >= 1 && steps <= 32 && t.c > 0 && t.d > 0;
+    assert t.c <= 31 && t.d <= 31 && t.w <= 31 && t.h <= 31;
+    let w = (t.w as u64)*W+t.margin;
+    let h = (t.h as u64)*W+t.margin;
+    let start = base(t,&mut cells);
+    let first = (f.c+f.s)*(f.c+f.s)/2;
+    let last = f.c*w+f.s*h-first;
+    let q = f.c*f.c+f.s*f.s;
+    let empty = Choice { cut: 0, value: start };
+    let mut choices = [empty;544];
+    let mut lengths = [1usize;34];
+    let mut windows = [0u64;34];
+    let mut best = empty;
+    let mut plan = t;
+    let end = ((last-first)*t.steps/q) as usize;
+    for p in 0usize..end+1 {
+        let u = first+((p as u64)*q)/t.steps;
+        let live = active(t,f,u,&cells);
+        let mut set = live;
+        let at = p%(steps+1);
+        let skip = if p > 0 { (p-1)%(steps+1) } else { 33usize };
+        let take = if p >= steps { (p-steps)%(steps+1) } else { 33usize };
+        let mut i = 0usize;
+        while true {
+            plan.omit = FLEX | set;
+            let n = stack(plan,u as i64,f,w as i64,h as i64,start,start,&mut cells,t.code)-start;
+            let a = predecessor(&choices[16*skip..16*skip+lengths[skip]],live & windows[skip],set,0);
+            let b = predecessor(&choices[16*take..16*take+lengths[take]],live & windows[take],set,n);
+            let pick = if a.value >= b.value { a } else { b };
+            if pick.value > best.value { best = pick; }
+            choices[16*at+i] = pick;
+            i += 1;
+            if set == 0 { break; }
+            set = (set-1)&live;
+        }
+        lengths[at] = i;
+        windows[at] = live;
+    }
+    best
+}
+
+pub fn boundary(sides: &[u64]) uses io {
+    let mut cells = [0u64;3264];
+    let mut best = [0u64;1001];
+    for k in 3usize..32 {
+        for j in 1usize..2*k+1 {
+            let z = k*k+j;
+            if z <= 1000 {
+                let a = if sides[z] == 0 { (k as u64+1)*SCALE } else { sides[z]/SCALE };
+                if a > (k as u64)*W { best[z] = a-(k as u64)*W; }
+            }
+        }
+    }
+    let mut index = 0usize;
+    let mut tries = 0u64;
+    for k in 4usize..32 {
+        for w in k-1..k+1 {
+            for h in k-1..k+1 {
+                if w < k && h < k { continue; }
+                for a in 0usize..3 {
+                    for b in 0usize..a+1 {
+                        let c = if w-a < h-b { w-a } else { h-b };
+                        let d = if h-a < w-b { h-a } else { w-b };
+                        if c+d > w+h-2 { continue; }
+                        for theta in 0u64..27 {
+                            let code = 1785398-22000*theta;
+                            let mut t = Layout { omit: FLEX, code: code, w: w, h: h, a: a, b: b,
+                                c: c, d: d, steps: 8, margin: 0 };
+                            let mut r = if k*k+2*k > 1000 { 1000-k*k } else { 2*k };
+                            while r > 0 {
+                                let v = best[k*k+r];
+                                if v < 1000 { break; }
+                                t.margin = v-500;
+                                let p = select(t,&mut cells);
+                                tries += 1;
+                                if p.value <= w*h { break; }
+                                if p.value < w*h+r { r = p.value-w*h; continue; }
+                                t.omit = FLEX | p.cut;
+                                if k*k+r+omitted(p.cut) > 1040 { break; }
+                                let z = adjust([r as u64,w as u64,h as u64,a as u64,b as u64,c as u64,
+                                    d as u64,t.code,t.margin],t.omit,&mut cells);
+                                let n = fill(z,r,k,&mut cells);
+                                assert n == k*k+r && geometry::valid(&cells[0..3*n],n,(k as u64)*W+z.margin);
+                                let data_row = [r as u64,w as u64,h as u64,a as u64,b as u64,c as u64,
+                                    d as u64,z.code,z.margin,p.cut,z.steps];
+                                print_str("    if i == ");print_uint(index as u64);print_str(" { return [");
+                                for j in 0usize..11 {
+                                    if j > 0 { print_str(","); }
+                                    print_uint(data_row[j]);
+                                    if j == 0 { print_str("u64"); }
+                                }
+                                print_str("]; }");println();
+                                index += 1;
+                                for i in k..32 {
+                                    for j in 1usize..r+1 {
+                                        let m = i*i+j;
+                                        if m <= 1000 && z.margin < best[m] { best[m] = z.margin; }
+                                    }
+                                }
+                                r -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    print_str("// trials=");print_uint(tries);println();
+}
+
+// Output of --boundary on the earlier --prior-wide export.
+// Extra cells, w,h,a,b,c,d, angle code, margin, missing cells, divisions.
+const RIM_COUNT: usize = 28;
+fn rim_seed(i: usize) -> [u64;11] {
+    if i == 0 { return [5u64,7,7,1,0,6,6,1654270,860528,120259084344,768]; }
+    if i == 1 { return [6u64,8,8,1,0,7,7,1349526,897078,272730423423,768]; }
+    if i == 2 { return [5u64,9,9,1,0,8,8,1424148,822885,547608330240,768]; }
+    if i == 3 { return [7u64,10,10,1,0,9,9,1622632,851056,962072674808,768]; }
+    if i == 4 { return [8u64,11,10,1,0,10,9,1738100,892146,122406568863,768]; }
+    if i == 5 { return [10u64,13,13,1,1,12,12,1750270,900015,1990717343975,768]; }
+    if i == 6 { return [9u64,13,13,1,1,12,12,1518632,859914,4095,768]; }
+    if i == 7 { return [2u64,15,15,2,1,13,13,1594270,563934,8191,768]; }
+    if i == 8 { return [13u64,17,17,1,1,16,16,1735539,896924,34757022902055,768]; }
+    if i == 9 { return [11u64,17,17,1,1,16,16,1471007,824527,65535,768]; }
+    if i == 10 { return [3u64,19,20,1,1,18,18,1610286,565816,562947806199807,768]; }
+    if i == 11 { return [14u64,20,20,1,0,19,19,1508164,875796,4295491583,768]; }
+    if i == 12 { return [13u64,20,20,1,0,19,19,1467302,824280,1125897759358976,768]; }
+    if i == 13 { return [14u64,20,20,1,1,19,19,1519850,861406,1125897759358976,768]; }
+    if i == 14 { return [17u64,23,23,1,0,22,22,1738100,892146,8136371016902457,768]; }
+    if i == 15 { return [15u64,23,23,1,0,22,22,1464661,824117,9007197107257344,768]; }
+    if i == 16 { return [17u64,24,24,1,0,23,23,1518209,859372,18014396361998336,768]; }
+    if i == 17 { return [4u64,24,25,1,1,23,23,1617616,566861,18014396370386943,768]; }
+    if i == 18 { return [17u64,25,26,1,0,24,25,1468148,824335,72057591890444288,768]; }
+    if i == 19 { return [19u64,27,27,1,0,26,26,1511680,851221,144115185928372224,768]; }
+    if i == 20 { return [21u64,27,27,1,0,26,26,1325116,905900,144115185995481087,768]; }
+    if i == 21 { return [21u64,27,27,1,1,26,26,1735805,896976,32542230674906343,768]; }
+    if i == 22 { return [21u64,28,28,1,0,27,27,1738100,892146,260337950265763641,768]; }
+    if i == 23 { return [20u64,28,28,1,0,27,27,1521039,878611,4429185023,768]; }
+    if i == 24 { return [5u64,29,30,1,1,28,28,1622289,567584,576460750424375295,768]; }
+    if i == 25 { return [23u64,30,29,1,0,29,28,1746052,895817,65084283287401375,768]; }
+    if i == 26 { return [20u64,30,30,1,0,29,29,1469459,824422,536870911,768]; }
+    if i == 27 { return [22u64,31,31,1,0,30,30,1514725,855035,1073741823,768]; }
+    assert false;
+    [0u64;11]
+}
+
+fn rim_plan(i: usize) -> Layout {
+    let a = rim_seed(i);
+    Layout { omit: FLEX|a[9], code: a[7], w: a[1] as usize, h: a[2] as usize,
+        a: a[3] as usize, b: a[4] as usize, c: a[5] as usize, d: a[6] as usize,
+        steps: a[10], margin: a[8] }
+}
+
+#[test]
+fn missing_cells_are_replaced() {
+    let mut cells = [0u64;3264];
+    let t = rim_plan(0);
+    assert omitted(t.omit) == 6;
+    let n = fill(t,5,7,&mut cells);
+    let side = 7*W+t.margin;
+    assert n == 54 && geometry::valid(&cells[0..3*n],n,side);
+    assert !geometry::valid(&cells[0..3*n],n,side-1);
+    for i in 0usize..3 { cells[3*n-3+i] = cells[i]; }
+    assert !geometry::valid(&cells[0..3*n],n,side);
+}
+
+// For the small box enumerate all 64 global choices of which boundary
+// cells to keep. Each fixed mask uses the earlier row-spacing recurrence.
+#[test]
+fn omitted_edge_controls() {
+    let rows = [Choice { cut: 0, value: 12 }, Choice { cut: 1, value: 9 }];
+    assert predecessor(&rows,1,1,2).value == 11;
+    assert predecessor(&rows,0,1,2).value == 13;
+    let mut cells = [0u64;3264];
+    let codes = [1350000u64,1620398,1785398];
+    for i in 0usize..3 {
+        let code = codes[i];
+        for steps in 2u64..6 {
+            let mut t = Layout { omit: FLEX, code: code, w: 4, h: 4, a: 1, b: 0,
+                c: 3, d: 3, steps: steps, margin: 893000 };
+            let p = select(t,&mut cells);
+            let mut best = 0usize;
+            for mask in 0u64..64 {
+                t.omit = FLEX|(mask&7)|((mask>>3u32)<<31u32);
+                let n = attempt(t,angle::frame(code),steps,&mut cells)-omitted(t.omit);
+                if n > best { best = n; }
+            }
+            assert p.value == best;
+            t.omit = FLEX|p.cut;
+            assert attempt(t,angle::frame(code),steps,&mut cells) == best+omitted(t.omit);
+        }
+    }
+}

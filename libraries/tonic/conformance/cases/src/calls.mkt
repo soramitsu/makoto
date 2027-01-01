@@ -1,0 +1,330 @@
+// The calls of one driver against the main port of server.js.
+use run::CODE;
+use run::DETAILS;
+use run::FRESH;
+use run::H2;
+use run::LENGTH;
+use run::MS;
+use run::OK;
+use run::REFUSED;
+use run::Reply;
+use run::Run;
+use run::SENT;
+use run::append;
+use run::append_number;
+use run::call;
+use run::call_as;
+use run::check;
+use run::echoed;
+use run::failed;
+use run::mark;
+use run::unsent;
+use run::wait;
+
+const PROTOCOL: i64 = 2;
+const STATUS: i64 = 1;
+const TRANSPORT: i64 = 3;
+const TIMEOUT: i64 = 4;
+const LOCAL: i64 = 5;
+
+/// An echo of five octets. `fresh` is 1 for a new connection, 0 for one in
+/// use and 2 for either.
+fn echo(r: &mut Run, path: &[u8], length: u64, fresh: i64, name: &[u8]) uses io, alloc {
+    let reply = call_as(&mut r, &path, length, 10000, 4194304, 1, 0);
+    let good = echoed(&reply, length);
+    check(&mut r, &name, good && (fresh == 2 || reply.v[FRESH] == fresh), &reply);
+}
+
+/// A call that must fail with this kind and code.
+fn fails(r: &mut Run, path: &[u8], kind: i64, code: i64, name: &[u8]) uses io, alloc {
+    let reply = call(&mut r, &path);
+    let good = failed(&reply, kind, code);
+    check(&mut r, &name, good, &reply);
+}
+
+/// As `fails` with a decoded grpc-message.
+fn explains(r: &mut Run, path: &[u8], code: i64, message: &[u8], name: &[u8]) uses io, alloc {
+    let reply = call(&mut r, &path);
+    let good = failed(&reply, STATUS, code);
+    let same = std::bytes::equal(&reply.message, &message);
+    check(&mut r, &name, good && same, &reply);
+}
+
+fn numbered(before: &[u8], n: u64, after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &before);
+    append_number(&mut out, n);
+    append(&mut out, &after);
+    return out;
+}
+
+fn sizes(r: &mut Run) uses io, alloc {
+    echo(&mut r, b"echo", 5, 1, b"echo 5 octets (connects)");
+    echo(&mut r, b"echo", 0, 0, b"echo empty message (reuses)");
+    echo(&mut r, b"echo", 1048576, 0, b"echo 1 MiB (send flow control)");
+    echo(&mut r, b"chunked", 3000, 2, b"echo 3000 in 1-octet DATA");
+    let big = call(&mut r, b"big.4194304");
+    check(&mut r, b"4 MiB response (recv windows)", big.v[OK] == 1 && big.v[LENGTH] == 4194304, &big);
+    echo(&mut r, b"identity", 5, 2, b"grpc-encoding identity accepted");
+}
+
+/// The value of a field in `te=..;ct=..;timeout=..;auth=..;authority=..`.
+fn value(text: &[u8], field: &[u8]) -> [usize; 2] {
+    let size = text.len();
+    let mut from: usize = 0;
+    while from < size
+        decreases size - from
+    {
+        let mut end = from;
+        while end < size && text[end] != 59
+            decreases size - end
+        {
+            end += 1;
+        }
+        let start = from + field.len();
+        if start <= end {
+            let same = std::bytes::equal(&text[from..start], &field);
+            if same { return [start, end]; }
+        }
+        from = end + 1;
+    }
+    [size, size]
+}
+
+fn has(text: &[u8], field: &[u8], want: &[u8]) -> bool {
+    let at = value(&text, &field);
+    let same = std::bytes::equal(&text[at[0]..at[1]], &want);
+    same
+}
+
+/// A grpc-timeout above 1500 ms and at most 3000 ms.
+fn soon(text: &[u8]) -> bool {
+    let at = value(&text, b"timeout=");
+    if at[1] < at[0] + 2 { return false; }
+    let last = at[1] - 1;
+    let unit: u64 = if text[last] == 83 { 1000000000 } else if text[last] == 109 { 1000000 }
+        else if text[last] == 117 { 1000 } else if text[last] == 110 { 1 } else { 0 };
+    let number = std::decimal::parse_u64(&text[at[0]..last]);
+    match number {
+        Some(n) => {
+            if n > 99999999 { return false; }
+            let ns = n * unit;
+            ns > 1500000000 && ns <= 3000000000
+        }
+        None => false,
+    }
+}
+
+fn metadata(r: &mut Run) uses io, alloc {
+    let all = call_as(&mut r, b"meta", 5, 3000, 4194304, 1, 10);
+    let authority = numbered(b"localhost:", r.port, b"");
+    let te = has(&all.message, b"te=", b"trailers");
+    let kind = has(&all.message, b"ct=", b"application/grpc");
+    let auth = has(&all.message, b"auth=", b"Bearer aaaaaaaaaa");
+    let host = has(&all.message, b"authority=", &authority);
+    let time = soon(&all.message);
+    check(&mut r, b"request metadata, grpc-timeout", all.v[OK] == 1 && te && kind && auth && host && time, &all);
+    let untimed = call_as(&mut r, b"meta", 5, 3000, 4194304, 0, 0);
+    let none = has(&untimed.message, b"timeout=", b"-");
+    let bare = has(&untimed.message, b"auth=", b"-");
+    check(&mut r, b"no grpc-timeout when not timed", untimed.v[OK] == 1 && none && bare, &untimed);
+    let endless = call_as(&mut r, b"meta", 5, 0, 4194304, 1, 0);
+    let absent = has(&endless.message, b"timeout=", b"-");
+    check(&mut r, b"no grpc-timeout without deadline", endless.v[OK] == 1 && absent, &endless);
+}
+
+fn statuses(r: &mut Run) uses io, alloc {
+    for code in 1u64..17 {
+        let path = numbered(b"status.", code, b"");
+        let name = numbered(b"trailers-only grpc-status ", code, b"");
+        let message = numbered(b"fail ", code, b" caf\xc3\xa9");
+        let reply = call(&mut r, &path);
+        let good = failed(&reply, STATUS, code as i64);
+        let same = std::bytes::equal(&reply.message, &message);
+        check(&mut r, &name, good && same && reply.v[SENT] == 1, &reply);
+    }
+    fails(&mut r, b"okonly", PROTOCOL, 13, b"trailers-only grpc-status 0");
+    explains(&mut r, b"after.3", 3, b"after 3", b"status after message");
+    explains(&mut r, b"rawmsg.caf%C3%A9", 9, b"caf\xc3\xa9", b"grpc-message UTF-8");
+    fails(&mut r, b"rawmsg.%FF", PROTOCOL, 2, b"grpc-message %FF (not UTF-8)");
+    fails(&mut r, b"rawmsg.%E2%82", PROTOCOL, 2, b"grpc-message truncated UTF-8");
+    explains(&mut r, b"rawmsg.a%zz", 9, b"a%zz", b"grpc-message bad percent kept");
+    let details = call(&mut r, b"details");
+    let good = failed(&details, STATUS, 6);
+    check(&mut r, b"details decoded", good && details.v[DETAILS] == 38, &details);
+    fails(&mut r, b"baddetails", PROTOCOL, 13, b"details not base64");
+    fails(&mut r, b"nosuch", STATUS, 12, b"unknown method (server 12)");
+}
+
+fn plain_http(r: &mut Run, http: u64, code: i64) uses io, alloc {
+    let path = numbered(b"http.", http, b"");
+    let name = numbered(b"HTTP ", http, b" without grpc-status");
+    fails(&mut r, &path, PROTOCOL, code, &name);
+}
+
+fn malformed(r: &mut Run) uses io, alloc {
+    fails(&mut r, b"nostatus", PROTOCOL, 2, b"trailers without grpc-status");
+    fails(&mut r, b"badstatus.abc", PROTOCOL, 2, b"grpc-status abc");
+    fails(&mut r, b"badstatus.17", PROTOCOL, 2, b"grpc-status 17");
+    fails(&mut r, b"badstatus.00", PROTOCOL, 2, b"grpc-status 00");
+    fails(&mut r, b"notrailers", PROTOCOL, 2, b"no trailers (END_STREAM on DATA)");
+    fails(&mut r, b"empty200", PROTOCOL, 2, b"200 HEADERS END_STREAM only");
+    plain_http(&mut r, 400, 13);
+    plain_http(&mut r, 401, 16);
+    plain_http(&mut r, 403, 7);
+    plain_http(&mut r, 404, 12);
+    plain_http(&mut r, 429, 14);
+    plain_http(&mut r, 500, 2);
+    plain_http(&mut r, 502, 14);
+    plain_http(&mut r, 503, 14);
+    plain_http(&mut r, 504, 14);
+    fails(&mut r, b"compressed", PROTOCOL, 13, b"compressed flag, no encoding");
+    fails(&mut r, b"badflag", PROTOCOL, 13, b"flag 2");
+    fails(&mut r, b"gzip", PROTOCOL, 12, b"grpc-encoding gzip");
+    fails(&mut r, b"two", PROTOCOL, 13, b"two messages");
+    fails(&mut r, b"partial", PROTOCOL, 13, b"partial message");
+    fails(&mut r, b"nomsg", PROTOCOL, 13, b"status 0 without message");
+}
+
+fn limits(r: &mut Run) uses io, alloc {
+    let over = call_as(&mut r, b"big.2000", 5, 10000, 1000, 1, 0);
+    let refused = failed(&over, PROTOCOL, 11);
+    check(&mut r, b"response over limit", refused, &over);
+    let exact = call_as(&mut r, b"big.2000", 5, 10000, 2000, 1, 0);
+    check(&mut r, b"response at limit", exact.v[OK] == 1 && exact.v[LENGTH] == 2000, &exact);
+    let huge = call_as(&mut r, b"announce.2147483647", 5, 10000, 16777216, 1, 0);
+    let early = failed(&huge, PROTOCOL, 11);
+    check(&mut r, b"announced 2^31-1", early, &huge);
+    let long = call_as(&mut r, b"echo", 16777217, 10000, 4194304, 1, 0);
+    unsent(&mut r);
+    let local = failed(&long, LOCAL, 11);
+    check(&mut r, b"request over max_send", local && long.v[SENT] == 0, &long);
+    echo(&mut r, b"echo", 5, 2, b"echo after size failures");
+}
+
+fn deadlines(r: &mut Run) uses io, alloc {
+    let slow = call_as(&mut r, b"slow.300", 5, 5000, 4194304, 1, 0);
+    check(&mut r, b"slow 300 ms within 5 s", slow.v[OK] == 1 && slow.v[MS] >= 290, &slow);
+    let late = call_as(&mut r, b"slow.3000", 5, 400, 4194304, 1, 0);
+    let ended = failed(&late, TIMEOUT, 4);
+    check(&mut r, b"slow 3 s, deadline 400 ms", ended && late.v[SENT] == 1 && late.v[MS] >= 350 && late.v[MS] <= 2000, &late);
+    echo(&mut r, b"echo", 5, 0, b"connection kept after timeout");
+    mark(&mut r);
+    let silent = call_as(&mut r, b"stall", 5, 400, 4194304, 1, 0);
+    let first = failed(&silent, TIMEOUT, 4);
+    check(&mut r, b"stalled (no headers)", first && silent.v[SENT] == 1, &silent);
+    let half = call_as(&mut r, b"stallbody", 5, 400, 4194304, 1, 0);
+    let second = failed(&half, TIMEOUT, 4);
+    check(&mut r, b"stalled after headers", second && half.v[SENT] == 1, &half);
+    echo(&mut r, b"echo", 5, 0, b"echo after stalls");
+    mark(&mut r);
+}
+
+/// A reset with the HTTP/2 error code that the driver must report.
+fn reset(r: &mut Run, path: &[u8], code: i64, h2: i64, name: &[u8]) uses io, alloc {
+    let reply = call(&mut r, &path);
+    let good = failed(&reply, PROTOCOL, code);
+    check(&mut r, &name, good && reply.v[H2] == h2, &reply);
+}
+
+fn resets(r: &mut Run) uses io, alloc {
+    let refused = call(&mut r, b"reset.7");
+    let good = failed(&refused, PROTOCOL, 14);
+    check(&mut r, b"RST REFUSED_STREAM", good && refused.v[REFUSED] == 1 && refused.v[H2] == 7, &refused);
+    reset(&mut r, b"reset.2", 13, 2, b"RST INTERNAL_ERROR");
+    reset(&mut r, b"reset.8", 1, 8, b"RST CANCEL before headers");
+    fails(&mut r, b"reset.11", PROTOCOL, 8, b"RST ENHANCE_YOUR_CALM");
+    fails(&mut r, b"reset.0", PROTOCOL, 13, b"RST NO_ERROR before headers");
+    reset(&mut r, b"resetafter.0", 2, 0, b"RST NO_ERROR after headers");
+    reset(&mut r, b"resetmid", 13, 0, b"RST NO_ERROR mid-message");
+    reset(&mut r, b"resetafter.2", 13, 2, b"RST INTERNAL after headers");
+    fails(&mut r, b"endempty", PROTOCOL, 2, b"empty END_STREAM after headers");
+    fails(&mut r, b"endprefix", PROTOCOL, 2, b"END_STREAM after prefix only");
+    fails(&mut r, b"endcut.3", PROTOCOL, 13, b"END_STREAM mid-prefix");
+    fails(&mut r, b"endcut.7", PROTOCOL, 13, b"END_STREAM mid-message");
+    echo(&mut r, b"echo", 5, 0, b"echo after resets");
+    mark(&mut r);
+}
+
+/// The server ends the connection. The next call opens a new one.
+fn reconnects(r: &mut Run) uses io, alloc {
+    echo(&mut r, b"goaway", 5, 2, b"echo then GOAWAY");
+    wait(&mut r, 300);
+    echo(&mut r, b"echo", 5, 1, b"reconnect after GOAWAY");
+    let below = call(&mut r, b"refuse");
+    check(&mut r, b"GOAWAY below our stream",
+        below.v[OK] == 0 && below.v[REFUSED] == 1 && below.v[SENT] == 1 && below.v[CODE] == 13, &below);
+    wait(&mut r, 300);
+    echo(&mut r, b"echo", 5, 1, b"reconnect after refusing GOAWAY");
+    let before = call(&mut r, b"dropbefore");
+    let first = failed(&before, TRANSPORT, 2);
+    check(&mut r, b"drop before response", first && before.v[SENT] == 1, &before);
+    echo(&mut r, b"echo", 5, 1, b"reconnect after drop");
+    let middle = call(&mut r, b"dropafter");
+    let second = failed(&middle, TRANSPORT, 2);
+    check(&mut r, b"drop mid-response", second && middle.v[SENT] == 1, &middle);
+    echo(&mut r, b"echo", 5, 1, b"reconnect after mid drop");
+    let gone = call(&mut r, b"destroy");
+    check(&mut r, b"session destroyed mid-call",
+        gone.v[OK] == 0 && gone.v[SENT] == 1 && (gone.v[CODE] == 2 || gone.v[CODE] == 13), &gone);
+    echo(&mut r, b"echo", 5, 1, b"reconnect after destroy");
+}
+
+pub fn cases(r: &mut Run) uses io, alloc {
+    sizes(&mut r);
+    metadata(&mut r);
+    statuses(&mut r);
+    malformed(&mut r);
+    limits(&mut r);
+    deadlines(&mut r);
+    resets(&mut r);
+    reconnects(&mut r);
+}
+
+/// The driver could not connect, so nothing was sent.
+fn not_connected(reply: &Reply) -> bool {
+    let good = failed(&reply, TRANSPORT, 14);
+    let sent = reply.v[SENT];
+    good && sent == 0
+}
+
+/// One call from a driver with its own target. Return false for an unknown
+/// name.
+pub fn single(r: &mut Run, list: &[u8]) -> bool uses io, alloc {
+    let bound = std::bytes::equal(&list, b"stall-deadline");
+    let endless = std::bytes::equal(&list, b"stall-connect");
+    let timeout: u64 = if bound { 1000 } else if endless { 0 } else { 10000 };
+    let reply = call_as(&mut r, b"echo", 5, timeout, 4194304, 1, 0);
+    let good = echoed(&reply, 5);
+    let lost = not_connected(&reply);
+    let ms = reply.v[MS];
+    if bound {
+        let ended = failed(&reply, TIMEOUT, 4);
+        check(&mut r, b"handshake stalls, call deadline", ended && reply.v[SENT] == 0 && ms >= 900 && ms <= 3000, &reply);
+        return true;
+    }
+    if endless {
+        check(&mut r, b"handshake stalls, connect timeout", lost && ms >= 4500 && ms <= 8000, &reply);
+        return true;
+    }
+    let closed = std::bytes::equal(&list, b"closed-port");
+    if closed { check(&mut r, b"connection refused", lost && reply.v[FRESH] == 1, &reply); return true; }
+    let authority = std::bytes::equal(&list, b"wrong-ca");
+    if authority { check(&mut r, b"server not trusted", lost, &reply); return true; }
+    let name = std::bytes::equal(&list, b"wrong-name");
+    if name { check(&mut r, b"server name mismatch", lost, &reply); return true; }
+    let address = std::bytes::equal(&list, b"ip-name");
+    if address { check(&mut r, b"IP address SAN", good, &reply); return true; }
+    let pin = std::bytes::equal(&list, b"wrong-pin");
+    if pin { check(&mut r, b"pin mismatch", lost, &reply); return true; }
+    let pinless = std::bytes::equal(&list, b"no-pins");
+    if pinless { check(&mut r, b"no pins configured", good, &reply); return true; }
+    let anonymous = std::bytes::equal(&list, b"no-client-certificate");
+    if anonymous {
+        check(&mut r, b"server requires client cert", reply.v[OK] == 0 && (reply.v[CODE] == 2 || reply.v[CODE] == 14), &reply);
+        return true;
+    }
+    let protocol = std::bytes::equal(&list, b"alpn");
+    if protocol { check(&mut r, b"no ALPN h2", lost, &reply); return true; }
+    false
+}

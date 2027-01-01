@@ -1,0 +1,386 @@
+use arena::get;
+use arena::global;
+use arena::set_global;
+use arena::put;
+use arena::take;
+use tree::blame;
+use agree::type_of;
+
+// Constants are evaluated by the compiler. A value is a record of a sign and
+// a magnitude of 128 bits, and a truth value is zero or one. An operation
+// that would fail at run time makes the constant an error.
+
+pub const NEGATIVE: usize = 0;
+pub const LOW: usize = 1;
+pub const HIGH: usize = 2;
+const VALUE_SIZE: usize = 3;
+// The mark of a constant whose value is being computed.
+const BUSY: usize = 1;
+// Parts of constants can stand for each other many times over.
+const MOST_STEPS: usize = 16777216;
+
+pub fn magnitude(m: &[usize], v: usize) -> u128 {
+    return ((get(&m, v, HIGH) as u128) <<% 64) | (get(&m, v, LOW) as u128);
+}
+
+fn record(m: &mut Vec<usize>, value: u128, negative: bool) -> usize uses alloc {
+    let made: usize = take(&mut m, VALUE_SIZE);
+    put(&mut m, made, NEGATIVE, if negative && value != 0 { 1 } else { 0 });
+    put(&mut m, made, LOW, value as% usize);
+    put(&mut m, made, HIGH, (value >> 64) as% usize);
+    return made;
+}
+
+fn truth(m: &mut Vec<usize>, value: bool) -> usize uses alloc {
+    return record(&mut m, if value { 1 } else { 0 }, false);
+}
+
+// A result that has to fit its type.
+fn fitted(m: &mut Vec<usize>, n: usize, value: u128, negative: bool, tag: usize) -> usize uses alloc {
+    if tag == types::INT { return record(&mut m, value, negative); }
+    let mut most: u128 = types::limit(tag);
+    if negative && value != 0 {
+        if types::signed(tag) { most = most +% 1; } else { most = 0; }
+    }
+    if value > most { blame(&mut m, faults::RANGE, n); return 0; }
+    return record(&mut m, value, negative);
+}
+
+// The low bits of a value, read as a value of the type.
+fn wrapped(m: &mut Vec<usize>, value: u128, negative: bool, tag: usize) -> usize uses alloc {
+    let width: usize = types::width(tag);
+    let mut bits: u128 = if negative { 0 -% value } else { value };
+    let mut half: u128 = 170141183460469231731687303715884105728;
+    if width < 128 && width > 0 {
+        let whole: u128 = 1 <<% (width as u32);
+        bits = bits % (if whole == 0 { 1 } else { whole });
+        half = whole / 2;
+    }
+    if !types::signed(tag) || bits < half { return record(&mut m, bits, false); }
+    let mut distance: u128 = 0 -% bits;
+    if width < 128 { distance = half +% half -% bits; }
+    return record(&mut m, distance, true);
+}
+
+// A result of more than 128 bits. In a specification it is a number like any
+// other, which the compiler does not compute.
+fn beyond(m: &mut [usize], n: usize, tag: usize) -> usize {
+    if tag != types::INT { blame(&mut m, faults::RANGE, n); }
+    return 0;
+}
+
+fn added(m: &mut Vec<usize>, n: usize, a: usize, b: usize, turned: bool, tag: usize) -> usize uses alloc {
+    let x: u128 = magnitude(&m, a);
+    let y: u128 = magnitude(&m, b);
+    let minus: bool = get(&m, a, NEGATIVE) == 1;
+    let other: bool = (get(&m, b, NEGATIVE) == 1) != turned;
+    if minus == other {
+        if x +% y < x { return beyond(&mut m, n, tag); }
+        return fitted(&mut m, n, x +% y, minus, tag);
+    }
+    if x >= y { return fitted(&mut m, n, x -% y, minus, tag); }
+    return fitted(&mut m, n, y -% x, other, tag);
+}
+
+fn multiplied(m: &mut Vec<usize>, n: usize, a: usize, b: usize, tag: usize) -> usize uses alloc {
+    let x: u128 = magnitude(&m, a);
+    let y: u128 = magnitude(&m, b);
+    let negative: bool = get(&m, a, NEGATIVE) != get(&m, b, NEGATIVE);
+    if y != 0 && x > 340282366920938463463374607431768211455 / y { return beyond(&mut m, n, tag); }
+    return fitted(&mut m, n, x *% y, negative, tag);
+}
+
+fn divided(m: &mut Vec<usize>, n: usize, a: usize, b: usize, rest: bool, tag: usize) -> usize uses alloc {
+    let x: u128 = magnitude(&m, a);
+    let y: u128 = magnitude(&m, b);
+    let negative: bool = get(&m, a, NEGATIVE) != get(&m, b, NEGATIVE);
+    if y == 0 { blame(&mut m, faults::RANGE, n); return 0; }
+    // The remainder of the least value by -1 fails like the quotient.
+    let quotient: usize = fitted(&mut m, n, x / y, negative, tag);
+    if !rest || quotient == 0 { return quotient; }
+    let part1: bool = get(&m, a, NEGATIVE) == 1;
+    return record(&mut m, x % y, part1);
+}
+
+fn power(count: usize) -> u128 {
+    if count >= 128 { return 0; }
+    return 1 <<% (count as u32);
+}
+
+fn shifted(m: &mut Vec<usize>, n: usize, a: usize, b: usize, kind: usize, tag: usize) -> usize uses alloc {
+    let x: u128 = magnitude(&m, a);
+    let count: usize = get(&m, b, LOW);
+    let negative: bool = get(&m, a, NEGATIVE) == 1;
+    let factor: u128 = power(count);
+    if count >= types::width(tag) || factor == 0 { blame(&mut m, faults::RANGE, n); return 0; }
+    if kind == scanner::SHIFT_RIGHT {
+        let mut quotient: u128 = x / factor;
+        if negative && x % factor != 0 { quotient = quotient +% 1; }
+        return record(&mut m, quotient, negative);
+    }
+    if kind == scanner::WRAP_SHIFT { return wrapped(&mut m, x *% factor, negative, tag); }
+    if x > 340282366920938463463374607431768211455 / factor { blame(&mut m, faults::RANGE, n); return 0; }
+    return fitted(&mut m, n, x *% factor, negative, tag);
+}
+
+fn pattern(m: &[usize], v: usize) -> u128 {
+    if get(&m, v, NEGATIVE) == 1 { return 0 -% magnitude(&m, v); }
+    return magnitude(&m, v);
+}
+
+// Whether `a` is below `b`.
+fn below(m: &[usize], a: usize, b: usize) -> bool {
+    let minus: bool = get(&m, a, NEGATIVE) == 1;
+    if minus != (get(&m, b, NEGATIVE) == 1) { return minus; }
+    if minus { return magnitude(&m, a) > magnitude(&m, b); }
+    return magnitude(&m, a) < magnitude(&m, b);
+}
+
+fn compared(m: &mut Vec<usize>, kind: usize, a: usize, b: usize) -> usize uses alloc {
+    let less: bool = below(&m, a, b);
+    let more: bool = below(&m, b, a);
+    if kind == scanner::EQ_EQ { return truth(&mut m, !less && !more); }
+    if kind == scanner::NOT_EQ { return truth(&mut m, less || more); }
+    if kind == 60 { return truth(&mut m, less); }
+    if kind == 62 { return truth(&mut m, more); }
+    if kind == scanner::LESS_EQ { return truth(&mut m, !more); }
+    return truth(&mut m, !less);
+}
+
+// The operators of a specification that differ from those of a program. Its
+// numbers have no bounds. Zero is a value that is not computed.
+fn stated(m: &mut Vec<usize>, n: usize, kind: usize, a: usize, b: usize) -> usize uses alloc {
+    let minus: bool = get(&m, a, NEGATIVE) == 1 || get(&m, b, NEGATIVE) == 1;
+    if kind == scanner::IFF { return compared(&mut m, scanner::EQ_EQ, a, b); }
+    if kind == 43 { return added(&mut m, n, a, b, false, types::INT); }
+    if kind == 45 { return added(&mut m, n, a, b, true, types::INT); }
+    if kind == 42 { return multiplied(&mut m, n, a, b, types::INT); }
+    if minus || magnitude(&m, b) == 0 { return 0; }
+    if kind == 47 { return divided(&mut m, n, a, b, false, types::INT); }
+    if kind == 37 { return divided(&mut m, n, a, b, true, types::INT); }
+    return 0;
+}
+
+fn binary(m: &mut Vec<usize>, n: usize, kind: usize, a: usize, b: usize) -> usize uses alloc {
+    let tag: usize = types::base_tag(&m, type_of(&m, tree::first(&m, n)));
+    if expression::comparison(kind) { return compared(&mut m, kind, a, b); }
+    let bits: bool = types::machine(tag) && (kind == 38 || kind == 124 || kind == 94);
+    if mode::logic(&m, n) && !bits { return stated(&mut m, n, kind, a, b); }
+    if kind == 43 { return added(&mut m, n, a, b, false, tag); }
+    if kind == 45 { return added(&mut m, n, a, b, true, tag); }
+    if kind == 42 { return multiplied(&mut m, n, a, b, tag); }
+    if kind == 47 { return divided(&mut m, n, a, b, false, tag); }
+    if kind == 37 { return divided(&mut m, n, a, b, true, tag); }
+    if kind == scanner::SHIFT_LEFT || kind == scanner::SHIFT_RIGHT || kind == scanner::WRAP_SHIFT { return shifted(&mut m, n, a, b, kind, tag); }
+    let x: u128 = pattern(&m, a);
+    let y: u128 = pattern(&m, b);
+    if kind == 38 { return wrapped(&mut m, x & y, false, tag); }
+    if kind == 124 { return wrapped(&mut m, x | y, false, tag); }
+    if kind == 94 { return wrapped(&mut m, x ^ y, false, tag); }
+    if kind == scanner::WRAP_ADD { return wrapped(&mut m, x +% y, false, tag); }
+    if kind == scanner::WRAP_SUB { return wrapped(&mut m, x -% y, false, tag); }
+    if kind == scanner::WRAP_MUL { return wrapped(&mut m, x *% y, false, tag); }
+    return 0;
+}
+
+fn unary(m: &mut Vec<usize>, n: usize, a: usize) -> usize uses alloc {
+    let tag: usize = types::base_tag(&m, type_of(&m, n));
+    let value: u128 = magnitude(&m, a);
+    let negative: bool = get(&m, a, NEGATIVE) == 1;
+    if get(&m, n, tree::A) == 45 { return fitted(&mut m, n, value, !negative, tag); }
+    if tag == types::BOOL { return truth(&mut m, value == 0); }
+    if !types::machine(tag) { return 0; }
+    let part1: u128 = !pattern(&m, a);
+    return wrapped(&mut m, part1, false, tag);
+}
+
+fn limit(m: &mut Vec<usize>, tag: usize, most: bool) -> usize uses alloc {
+    let value: u128 = types::limit(tag);
+    if most { return record(&mut m, value, false); }
+    if types::signed(tag) { return record(&mut m, value +% 1, true); }
+    return record(&mut m, 0, false);
+}
+
+fn converted(m: &mut Vec<usize>, n: usize, a: usize) -> usize uses alloc {
+    let tag: usize = types::base_tag(&m, type_of(&m, n));
+    let value: u128 = magnitude(&m, a);
+    let negative: bool = get(&m, a, NEGATIVE) == 1;
+    if tag == types::INT { return record(&mut m, value, negative); }
+    if !types::machine(tag) { return 0; }
+    if get(&m, n, tree::A) == 1 { return wrapped(&mut m, value, negative, tag); }
+    return fitted(&mut m, n, value, negative, tag);
+}
+
+// Whether the compiler can compute a value of this type.
+pub fn scalar(m: &[usize], t: usize) -> bool {
+    let tag: usize = types::base_tag(&m, t);
+    return tag == types::BOOL || types::machine(tag) || tag == types::INT || tag == types::NAT;
+}
+
+fn nth(m: &[usize], list: usize, position: u128) -> usize {
+    let mut child: usize = tree::first(&m, list);
+    let mut left: u128 = position;
+    let mut fuel: usize = m.len();
+    while child != 0 && left > 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        left = left - 1;
+        child = tree::next(&m, child);
+    }
+    return child;
+}
+
+fn member(m: &[usize], list: usize, wanted: usize) -> usize {
+    let mut child: usize = tree::second(&m, list);
+    let mut fuel: usize = m.len();
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, child, tree::INFO) == wanted { return tree::first(&m, child); }
+        child = tree::next(&m, child);
+    }
+    return 0;
+}
+
+// The length of an array.
+fn size(m: &[usize], n: usize) -> usize {
+    let t: usize = types::base(&m, type_of(&m, n));
+    if get(&m, t, types::TAG) != types::ARRAY { return 0; }
+    return get(&m, types::resolve(&m, get(&m, t, types::B)), types::A);
+}
+
+// The part of the expression `whole` that `n` names, or zero. `position` is
+// the value of an index.
+fn part(m: &mut [usize], n: usize, whole: usize, position: usize) -> usize {
+    let kind: usize = tree::kind(&m, n);
+    let made: usize = tree::kind(&m, whole);
+    let info: usize = get(&m, n, tree::INFO);
+    if kind == tree::FIELD && made == tree::RECORD { return member(&m, whole, info); }
+    if kind == tree::ELEMENT && made == tree::TUPLE { return nth(&m, whole, info as u128); }
+    if position == 0 { return 0; }
+    if magnitude(&m, position) >= (size(&m, whole) as u128) { blame(&mut m, faults::RANGE, n); return 0; }
+    if made == tree::REPEAT { return tree::first(&m, whole); }
+    return nth(&m, whole, magnitude(&m, position));
+}
+
+// The value of an expression without parts to compute, or zero.
+fn plain(m: &mut Vec<usize>, n: usize) -> usize uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    let first: usize = tree::first(&m, n);
+    if kind == tree::NUMBER {
+        let digits: usize = get(&m, get(&m, n, tree::A), scanner::NAME);
+        let size: u128 = literal::value(&m, digits);
+        let below: bool = get(&m, n, tree::B) == 1;
+        return record(&mut m, size, below);
+    }
+    if kind == tree::BOOL {
+        let set: bool = get(&m, n, tree::A) == 1;
+        return truth(&mut m, set);
+    }
+    if kind == tree::NAME && get(&m, n, tree::SORT) == meaning::LIMIT {
+        let tag: usize = types::base_tag(&m, type_of(&m, n));
+        let upper: bool = get(&m, n, tree::D) == 1;
+        return limit(&mut m, tag, upper);
+    }
+    if kind == tree::METHOD && types::base_tag(&m, type_of(&m, first)) == types::ARRAY && get(&m, get(&m, n, tree::INFO), call::SORT) == meaning::BUILT_IN {
+        let length: u128 = size(&m, first) as u128;
+        return record(&mut m, length, false);
+    }
+    return 0;
+}
+
+// What an expression stands for: its value or, with `whole` set, the
+// expression that builds the record, tuple or array. Zero when the compiler
+// does not know it. A failing operation is recorded as a fault.
+pub fn known(m: &mut Vec<usize>, n: usize, whole: bool, fuel: usize) -> usize {
+    let steps: usize = global(&m, arena::STEPS);
+    set_global(&mut m, arena::STEPS, steps +% 1);
+    if fuel == 0 || steps > MOST_STEPS || arena::failed(&m) || (!whole && !scalar(&m, type_of(&m, n))) { return 0; }
+    let kind: usize = tree::kind(&m, n);
+    let first: usize = tree::first(&m, n);
+    if kind == tree::BLOCK || kind == tree::EVALUATE { return known(&mut m, first, whole, fuel - 1); }
+    if kind == tree::NAME && get(&m, n, tree::SORT) == meaning::CONSTANT {
+        let target: usize = get(&m, n, tree::D);
+        let given: usize = tree::second(&m, get(&m, target, names::NODE));
+        if whole { return known(&mut m, given, true, fuel - 1); }
+        let before: usize = get(&m, target, names::VALUE);
+        if before == BUSY { blame(&mut m, faults::CYCLE, n); return 0; }
+        if before != 0 { return before; }
+        put(&mut m, target, names::VALUE, BUSY);
+        let found: usize = known(&mut m, given, false, fuel - 1);
+        put(&mut m, target, names::VALUE, found);
+        return found;
+    }
+    if kind == tree::NAME && get(&m, n, tree::SORT) == meaning::LOCAL {
+        let subject: usize = global(&m, arena::SUBJECT);
+        return known(&mut m, subject, whole, fuel - 1);
+    }
+    if kind == tree::FIELD || kind == tree::ELEMENT || kind == tree::INDEX {
+        let owner: usize = known(&mut m, first, true, fuel - 1);
+        let made: usize = tree::kind(&m, owner);
+        let mut position: usize = 0;
+        if kind == tree::INDEX && (made == tree::ARRAY || made == tree::REPEAT) {
+            let index: usize = tree::next(&m, first);
+            position = known(&mut m, index, false, fuel - 1);
+        }
+        let chosen: usize = part(&mut m, n, owner, position);
+        if chosen == 0 { return 0; }
+        return known(&mut m, chosen, whole, fuel - 1);
+    }
+    if kind == tree::IF {
+        let condition: usize = known(&mut m, first, false, fuel - 1);
+        if condition == 0 { return 0; }
+        let way: usize = if get(&m, condition, LOW) == 1 { tree::second(&m, n) } else { tree::third(&m, n) };
+        return known(&mut m, way, whole, fuel - 1);
+    }
+    if whole { return n; }
+    if kind == tree::UNARY && operator::negative(&m, n) { return known(&mut m, first, false, fuel - 1); }
+    if kind != tree::BINARY && kind != tree::UNARY && kind != tree::CAST && kind != tree::CHAIN { return plain(&mut m, n); }
+    let a: usize = known(&mut m, first, false, fuel - 1);
+    if a == 0 { return 0; }
+    if kind == tree::UNARY { return unary(&mut m, n, a); }
+    if kind == tree::CAST { return converted(&mut m, n, a); }
+    let set: bool = get(&m, a, LOW) == 1;
+    let operation: usize = get(&m, n, tree::A);
+    let second: usize = tree::next(&m, first);
+    if kind == tree::CHAIN {
+        let mut link: usize = second;
+        let mut left: usize = a;
+        let mut links: usize = m.len();
+        while link != 0 && links > 0
+            decreases links
+        {
+            links = links - 1;
+            let operand: usize = tree::first(&m, link);
+            let right: usize = known(&mut m, operand, false, fuel - 1);
+            if right == 0 { return 0; }
+            let step: usize = get(&m, link, tree::A);
+            let holds: usize = compared(&mut m, step, left, right);
+            if get(&m, holds, LOW) == 0 { return holds; }
+            left = right;
+            link = tree::next(&m, link);
+        }
+        return truth(&mut m, true);
+    }
+    if operation == scanner::AND_AND && !set { return a; }
+    if operation == scanner::OR_OR && set { return a; }
+    if operation == scanner::IMPLIES && !set { return truth(&mut m, true); }
+    let b: usize = known(&mut m, second, false, fuel - 1);
+    if b == 0 || operation == scanner::AND_AND || operation == scanner::OR_OR || operation == scanner::IMPLIES { return b; }
+    return binary(&mut m, n, operation, a, b);
+}
+
+pub fn value(m: &mut Vec<usize>, n: usize) -> usize { return known(&mut m, n, false, 256); }
+
+// The expression that builds the record, tuple or array that `n` stands for.
+pub fn aggregate(m: &mut Vec<usize>, n: usize) -> usize { return known(&mut m, n, true, 256); }
+
+// The way that a decision takes, or zero.
+pub fn chosen(m: &mut Vec<usize>, n: usize) -> usize {
+    let condition: usize = tree::first(&m, n);
+    let a: usize = value(&mut m, condition);
+    if a == 0 { return 0; }
+    return if get(&m, a, LOW) == 1 { tree::second(&m, n) } else { tree::third(&m, n) };
+}

@@ -1,0 +1,611 @@
+use ml_series_turns::{all_turns, turn};
+use ml_vec::{copied, filled, push};
+
+/// Larger prime factors are left to the convolution.
+const LARGEST_PRIME: usize = 100;
+
+/// The factors of `n`: fours, at most one 2, and odd primes in increasing order. Empty when one is
+/// too large.
+fn factors_of(n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut rest = n;
+    for _k in 0..64u32 {
+        if rest % 4 != 0 || rest == 0 {
+            break;
+        }
+        push(&mut out, 4)?;
+        rest = rest / 4;
+    }
+    if rest % 2 == 0 {
+        push(&mut out, 2)?;
+        rest = rest / 2;
+    }
+    for q in 1..LARGEST_PRIME / 2 {
+        // Composite numbers do not divide what is left.
+        let p = 2 * q + 1;
+        for _k in 0..64u32 {
+            if rest % p != 0 {
+                break;
+            }
+            push(&mut out, p)?;
+            rest = rest / p;
+        }
+    }
+    if rest != 1 {
+        return Ok(vec_new());
+    }
+    Ok(out)
+}
+
+/// Four or fewer rows of `count` elements each, at these places.
+#[derive(Copy)]
+struct Rows {
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    count: usize,
+}
+
+fn rows(first: usize, step: usize, count: usize) -> Rows {
+    Rows { a: first, b: first +% step, c: first +% 2 *% step, d: first +% 3 *% step, count: count }
+}
+
+fn fits(r: Rows, n: usize) -> bool
+    ensures result ==> r.count <= n
+    ensures result ==> r.a <= n - r.count && r.b <= n - r.count
+    ensures result ==> r.c <= n - r.count && r.d <= n - r.count
+{
+    if r.count > n {
+        return false;
+    }
+    let room = n - r.count;
+    if r.a > room || r.b > room {
+        return false;
+    }
+    if r.c > room || r.d > room {
+        return false;
+    }
+    true
+}
+
+/// A complex number.
+#[derive(Copy)]
+struct Point {
+    re: f64,
+    im: f64,
+}
+
+/// `exp(-2 pi i k / size)`.
+fn turned(t: &Turns, k: usize) -> Point {
+    if k < t.cos.len() && k < t.sin.len() {
+        Point { re: t.cos[k], im: 0.0 - t.sin[k] }
+    } else {
+        Point { re: 1.0, im: 0.0 }
+    }
+}
+
+fn store(xs: &mut [f64], i: usize, x: f64)
+    requires i < xs.len()
+    ensures xs.len() == old(xs).len()
+{
+    xs[i] = x;
+}
+
+/// Transforms of four elements: from the rows `r` of `(xr, xi)`, turned by `u`, `v` and `w`, to the
+/// rows `s` of `(yr, yi)`.
+fn by_four(
+    xr: &[f64],
+    xi: &[f64],
+    r: Rows,
+    u: Point,
+    v: Point,
+    w: Point,
+    yr: &mut [f64],
+    yi: &mut [f64],
+    s: Rows,
+)
+    ensures yr.len() == old(yr).len()
+    ensures yi.len() == old(yi).len()
+{
+    let n = xr.len();
+    if xi.len() != n || yr.len() != n || yi.len() != n || s.count != r.count {
+        return;
+    }
+    if !fits(r, n) || !fits(s, n) {
+        return;
+    }
+    for j in 0..r.count
+        invariant yr.len() == n
+        invariant yi.len() == n
+    {
+        let ar = xr[r.a + j];
+        let ai = xi[r.a + j];
+        let br = xr[r.b + j] * u.re - xi[r.b + j] * u.im;
+        let bi = xr[r.b + j] * u.im + xi[r.b + j] * u.re;
+        let cr = xr[r.c + j] * v.re - xi[r.c + j] * v.im;
+        let ci = xr[r.c + j] * v.im + xi[r.c + j] * v.re;
+        let dr = xr[r.d + j] * w.re - xi[r.d + j] * w.im;
+        let di = xr[r.d + j] * w.im + xi[r.d + j] * w.re;
+        let pr = ar + cr;
+        let pi = ai + ci;
+        let qr = ar - cr;
+        let qi = ai - ci;
+        let tr = br + dr;
+        let ti = bi + di;
+        let mr = br - dr;
+        let mi = bi - di;
+        store(&mut yr, s.a + j, pr + tr);
+        store(&mut yi, s.a + j, pi + ti);
+        store(&mut yr, s.b + j, qr + mi);
+        store(&mut yi, s.b + j, qi - mr);
+        store(&mut yr, s.c + j, pr - tr);
+        store(&mut yi, s.c + j, pi - ti);
+        store(&mut yr, s.d + j, qr - mi);
+        store(&mut yi, s.d + j, qi + mr);
+    }
+}
+
+/// Transforms of two elements, turned by `u`.
+fn by_two(xr: &[f64], xi: &[f64], r: Rows, u: Point, yr: &mut [f64], yi: &mut [f64], s: Rows)
+    ensures yr.len() == old(yr).len()
+    ensures yi.len() == old(yi).len()
+{
+    let n = xr.len();
+    if xi.len() != n || yr.len() != n || yi.len() != n || s.count != r.count {
+        return;
+    }
+    if !fits(r, n) || !fits(s, n) {
+        return;
+    }
+    for j in 0..r.count
+        invariant yr.len() == n
+        invariant yi.len() == n
+    {
+        let ar = xr[r.a + j];
+        let ai = xi[r.a + j];
+        let br = xr[r.b + j] * u.re - xi[r.b + j] * u.im;
+        let bi = xr[r.b + j] * u.im + xi[r.b + j] * u.re;
+        store(&mut yr, s.a + j, ar + br);
+        store(&mut yi, s.a + j, ai + bi);
+        store(&mut yr, s.b + j, ar - br);
+        store(&mut yi, s.b + j, ai - bi);
+    }
+}
+
+/// The sums and the differences of the elements `s` and `p - s` of one transform.
+struct Folded {
+    sum_re: Vec<f64>,
+    sum_im: Vec<f64>,
+    less_re: Vec<f64>,
+    less_im: Vec<f64>,
+}
+
+fn folded(half: usize) -> Result<Folded, Error>
+    uses alloc
+{
+    Ok(
+        Folded {
+            sum_re: filled(half, 0.0)?,
+            sum_im: filled(half, 0.0)?,
+            less_re: filled(half, 0.0)?,
+            less_im: filled(half, 0.0)?,
+        },
+    )
+}
+
+/// Where the elements of one transform of an odd length `p` are: the first at `from` and the others
+/// `stride` apart, going to `to` and `apart` apart. `turn` is the place of the first turn in the
+/// table and `part` that of one `p`-th of a turn.
+#[derive(Copy)]
+struct Odd {
+    p: usize,
+    from: usize,
+    stride: usize,
+    to: usize,
+    apart: usize,
+    turn: usize,
+    part: usize,
+}
+
+fn value(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn turned_value(xr: &[f64], xi: &[f64], t: &Turns, o: Odd, s: usize) -> Point {
+    let i = o.from +% s *% o.stride;
+    let u = turned(&t, s *% o.turn);
+    let re = value(&xr, i);
+    let im = value(&xi, i);
+    Point { re: re * u.re - im * u.im, im: re * u.im + im * u.re }
+}
+
+/// Fold the elements into sums and differences, and return the sum of all elements.
+fn fold(
+    xr: &[f64],
+    xi: &[f64],
+    t: &Turns,
+    o: Odd,
+    ar: &mut [f64],
+    ai: &mut [f64],
+    br: &mut [f64],
+    bi: &mut [f64],
+) -> Point {
+    let mut re = value(&xr, o.from);
+    let mut im = value(&xi, o.from);
+    for k in 0..ar.len() {
+        let a = turned_value(&xr, &xi, &t, o, k +% 1);
+        let b = turned_value(&xr, &xi, &t, o, o.p -% 1 -% k);
+        ar[k] = a.re + b.re;
+        re = re + ar[k];
+        if k < ai.len() && k < br.len() && k < bi.len() {
+            ai[k] = a.im + b.im;
+            br[k] = a.re - b.re;
+            bi[k] = a.im - b.im;
+            im = im + ai[k];
+        }
+    }
+    Point { re: re, im: im }
+}
+
+/// The parts of the elements `q` and `p - q` of the result that they share: the cosines with the sums
+/// in `even` and the sines with the differences in `odd`.
+#[derive(Copy)]
+struct Halves {
+    even: Point,
+    odd: Point,
+}
+
+fn halves(t: &Turns, o: Odd, q: usize, ar: &[f64], ai: &[f64], br: &[f64], bi: &[f64]) -> Halves {
+    let mut er = 0.0;
+    let mut ei = 0.0;
+    let mut dr = 0.0;
+    let mut di = 0.0;
+    let n = ar.len();
+    if ai.len() == n && br.len() == n && bi.len() == n {
+        let mut place: usize = 0;
+        for k in 0..n {
+            place = place +% q;
+            if place >= o.p {
+                place = place -% o.p;
+            }
+            let u = turned(&t, place *% o.part);
+            er = er + ar[k] * u.re;
+            ei = ei + ai[k] * u.re;
+            dr = dr - bi[k] * u.im;
+            di = di + br[k] * u.im;
+        }
+    }
+    Halves { even: Point { re: er, im: ei }, odd: Point { re: dr, im: di } }
+}
+
+/// One transform of an odd length.
+fn by_odd(xr: &[f64], xi: &[f64], t: &Turns, o: Odd, f: &mut Folded, yr: &mut [f64], yi: &mut [f64])
+    ensures yr.len() == old(yr).len()
+    ensures yi.len() == old(yi).len()
+{
+    let all = fold(&xr, &xi, &t, o, &mut f.sum_re, &mut f.sum_im, &mut f.less_re, &mut f.less_im);
+    let re = value(&xr, o.from);
+    let im = value(&xi, o.from);
+    put(&mut yr, o.to, all.re);
+    put(&mut yi, o.to, all.im);
+    for k in 0..o.p / 2
+        invariant yr.len() == old(yr).len()
+        invariant yi.len() == old(yi).len()
+    {
+        let q = k +% 1;
+        let h = halves(&t, o, q, &f.sum_re, &f.sum_im, &f.less_re, &f.less_im);
+        let near = o.to +% q *% o.apart;
+        let far = o.to +% (o.p -% q) *% o.apart;
+        put(&mut yr, near, (re + h.even.re) + h.odd.re);
+        put(&mut yi, near, (im + h.even.im) + h.odd.im);
+        put(&mut yr, far, (re + h.even.re) - h.odd.re);
+        put(&mut yi, far, (im + h.even.im) - h.odd.im);
+    }
+}
+
+/// Transforms of the length `done` become transforms of the length `p done`. Element `k` of the
+/// transform of the values `j, j + left, j + 2 left ..` is at `k left + j`, for `left = n / done`.
+fn step(
+    xr: &[f64],
+    xi: &[f64],
+    t: &Turns,
+    p: usize,
+    done: usize,
+    f: &mut Folded,
+    yr: &mut [f64],
+    yi: &mut [f64],
+)
+    requires p > 0 && done > 0
+    ensures yr.len() == old(yr).len()
+    ensures yi.len() == old(yi).len()
+{
+    let left = xr.len() / done;
+    let count = left / p;
+    for k in 0..done
+        invariant yr.len() == old(yr).len()
+        invariant yi.len() == old(yi).len()
+    {
+        let from = k *% left;
+        let to = k *% count;
+        let turn = k *% count;
+        if p == 4 {
+            by_four(
+                &xr,
+                &xi,
+                rows(from, count, count),
+                turned(&t, turn),
+                turned(&t, 2 *% turn),
+                turned(&t, 3 *% turn),
+                &mut yr,
+                &mut yi,
+                rows(to, done *% count, count),
+            );
+        } else {
+            if p == 2 {
+                let mut a = rows(from, count, count);
+                let mut b = rows(to, done *% count, count);
+                a.c = 0;
+                a.d = 0;
+                b.c = 0;
+                b.d = 0;
+                by_two(&xr, &xi, a, turned(&t, turn), &mut yr, &mut yi, b);
+            } else {
+                for j in 0..count
+                    invariant yr.len() == old(yr).len()
+                    invariant yi.len() == old(yi).len()
+                {
+                    let o = Odd {
+                        p: p,
+                        from: from +% j,
+                        stride: count,
+                        to: to +% j,
+                        apart: done *% count,
+                        turn: turn,
+                        part: t.cos.len() / p,
+                    };
+                    by_odd(&xr, &xi, &t, o, &mut f, &mut yr, &mut yi);
+                }
+            }
+        }
+    }
+}
+
+/// Transform by all factors, forth and back between two pairs of slices. The result is in the first
+/// pair when the answer is true.
+fn run(
+    t: &Turns,
+    factors: &[usize],
+    ar: &mut [f64],
+    ai: &mut [f64],
+    br: &mut [f64],
+    bi: &mut [f64],
+) -> Result<bool, Error>
+    uses alloc
+    ensures ar.len() == old(ar).len() && ai.len() == old(ai).len()
+    ensures br.len() == old(br).len() && bi.len() == old(bi).len()
+{
+    let mut done: usize = 1;
+    let mut first = true;
+    for i in 0..factors.len()
+        invariant done > 0
+        invariant ar.len() == old(ar).len() && ai.len() == old(ai).len()
+        invariant br.len() == old(br).len() && bi.len() == old(bi).len()
+    {
+        let p = factors[i];
+        if p == 0 {
+            return Err(Error::Domain);
+        }
+        let mut f = folded(if p == 4 { 0 } else { p / 2 })?;
+        if first {
+            step(&ar, &ai, &t, p, done, &mut f, &mut br, &mut bi);
+        } else {
+            step(&br, &bi, &t, p, done, &mut f, &mut ar, &mut ai);
+        }
+        first = !first;
+        done = done *% p;
+        if done == 0 {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(first)
+}
+
+/// The transform of a length that has the given factors, in place of `re` and `im`.
+fn transformed(t: &Turns, factors: &[usize], own: Complex) -> Result<Complex, Error>
+    uses alloc
+{
+    let mut a = own;
+    let mut b = Complex { re: filled(a.re.len(), 0.0)?, im: filled(a.im.len(), 0.0)? };
+    let first = run(&t, &factors, &mut a.re, &mut a.im, &mut b.re, &mut b.im)?;
+    if first { Ok(a) } else { Ok(b) }
+}
+
+fn no_turns() -> Turns
+    uses alloc
+{
+    Turns { cos: vec_new(), sin: vec_new() }
+}
+
+/// `exp(-pi i j^2 / n)` for all `j`, from the remainder of `j^2` by `2 n`.
+fn chirps(cos: &mut [f64], sin: &mut [f64])
+    ensures cos.len() == old(cos).len()
+    ensures sin.len() == old(sin).len()
+{
+    let n = cos.len();
+    let double = 2 *% n;
+    if n == 0 || double == 0 {
+        return;
+    }
+    let mut square: usize = 0;
+    for j in 0..n {
+        let t = turn(square, double);
+        cos[j] = t.cos;
+        if j < sin.len() {
+            sin[j] = t.sin;
+        }
+        // (j + 1)^2 = j^2 + 2 j + 1. All terms are below 2^33.
+        square = (square +% 2 *% j +% 1) % double;
+    }
+}
+
+/// The conjugate chirp around place 0 of a circle.
+fn wind(c: &Turns, re: &mut [f64], im: &mut [f64])
+    ensures re.len() == old(re).len()
+    ensures im.len() == old(im).len()
+{
+    let m = re.len();
+    for j in 0..c.cos.len() {
+        let x = value(&c.cos, j);
+        let y = value(&c.sin, j);
+        put(&mut re, j, x);
+        put(&mut im, j, y);
+        if j > 0 {
+            put(&mut re, m -% j, x);
+            put(&mut im, m -% j, y);
+        }
+    }
+}
+
+fn chirp_of(n: usize) -> Result<Turns, Error>
+    uses alloc
+{
+    let mut cos = filled(n, 0.0)?;
+    let mut sin = filled(n, 0.0)?;
+    chirps(&mut cos, &mut sin);
+    Ok(Turns { cos: cos, sin: sin })
+}
+
+pub fn plan(n: usize) -> Result<Plan, Error> {
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    if n > 2147483648 {
+        return Err(Error::Limit);
+    }
+    let factors = factors_of(n)?;
+    if n == 1 || factors.len() > 0 {
+        return Ok(
+            Plan {
+                n: n,
+                size: n,
+                factors: factors,
+                turns: all_turns(n)?,
+                chirp: no_turns(),
+                filter: Complex { re: vec_new(), im: vec_new() },
+            },
+        );
+    }
+    let mut size: usize = 1;
+    for _k in 0..40u32 {
+        if size >= 2 * n - 1 {
+            break;
+        }
+        size = 2 *% size;
+    }
+    let own = factors_of(size)?;
+    let turns = all_turns(size)?;
+    let chirp = chirp_of(n)?;
+    let mut re = filled(size, 0.0)?;
+    let mut im = filled(size, 0.0)?;
+    wind(&chirp, &mut re, &mut im);
+    let filter = transformed(&turns, &own, Complex { re: re, im: im })?;
+    Ok(Plan { n: n, size: size, factors: own, turns: turns, chirp: chirp, filter: filter })
+}
+
+/// `out = x c` for the conjugate `c` of the chirp in `t`, times `factor`.
+fn times_chirp(xr: &[f64], xi: &[f64], t: &Turns, factor: f64, re: &mut [f64], im: &mut [f64])
+    ensures re.len() == old(re).len()
+    ensures im.len() == old(im).len()
+{
+    for j in 0..t.cos.len() {
+        let u = turned(&t, j);
+        let x = factor * value(&xr, j);
+        let y = factor * value(&xi, j);
+        put(&mut re, j, x * u.re - y * u.im);
+        put(&mut im, j, x * u.im + y * u.re);
+    }
+}
+
+/// `(xr, xi) = (xr, xi) (fr, fi)`, with the real and the imaginary part exchanged.
+fn times_filter(xr: &mut [f64], xi: &mut [f64], fr: &[f64], fi: &[f64])
+    ensures xr.len() == old(xr).len()
+    ensures xi.len() == old(xi).len()
+{
+    let n = xr.len();
+    if xi.len() != n || fr.len() != n || fi.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let re = xr[j] * fr[j] - xi[j] * fi[j];
+        let im = xr[j] * fi[j] + xi[j] * fr[j];
+        xr[j] = im;
+        xi[j] = re;
+    }
+}
+
+fn convolved(p: &Plan, re: &[f64], im: &[f64]) -> Result<Complex, Error>
+    uses alloc
+{
+    let mut a = filled(p.size, 0.0)?;
+    let mut b = filled(p.size, 0.0)?;
+    times_chirp(&re, &im, &p.chirp, 1.0, &mut a, &mut b);
+    let mut c = transformed(&p.turns, &p.factors, Complex { re: a, im: b })?;
+    times_filter(&mut c.re, &mut c.im, &p.filter.re, &p.filter.im);
+    // The exchange of the parts before and after turns the transform into its inverse.
+    let d = transformed(&p.turns, &p.factors, c)?;
+    let mut x = filled(p.n, 0.0)?;
+    let mut y = filled(p.n, 0.0)?;
+    times_chirp(&d.im, &d.re, &p.chirp, 1.0 / p.size as% f64, &mut x, &mut y);
+    Ok(Complex { re: x, im: y })
+}
+
+pub fn transform(p: &Plan, re: &[f64], im: &[f64]) -> Result<Complex, Error> {
+    if re.len() != p.n || im.len() != p.n {
+        return Err(Error::Shape);
+    }
+    if p.size == p.n {
+        return transformed(&p.turns, &p.factors, Complex { re: copied(&re)?, im: copied(&im)? });
+    }
+    convolved(&p, &re, &im)
+}
+
+fn divide(xs: &mut [f64], n: f64) {
+    for i in 0..xs.len() {
+        xs[i] = xs[i] / n;
+    }
+}
+
+pub fn inverse_transform(p: &Plan, re: &[f64], im: &[f64]) -> Result<Complex, Error> {
+    let mut c = transform(&p, &im, &re)?;
+    divide(&mut c.re, p.n as% f64);
+    divide(&mut c.im, p.n as% f64);
+    let mut other = mem_replace(&mut c.re, vec_new());
+    let own = mem_replace(&mut c.im, vec_new());
+    Ok(Complex { re: own, im: other })
+}
+
+pub fn fourier(re: &[f64], im: &[f64]) -> Result<Complex, Error> {
+    let p = plan(re.len())?;
+    transform(&p, &re, &im)
+}
+
+pub fn inverse_fourier(re: &[f64], im: &[f64]) -> Result<Complex, Error> {
+    let p = plan(re.len())?;
+    inverse_transform(&p, &re, &im)
+}
+
+pub fn fourier_real(xs: &[f64]) -> Result<Complex, Error> {
+    let none = filled(xs.len(), 0.0)?;
+    fourier(&xs, &none)
+}

@@ -1,0 +1,185 @@
+// Adapt the count learners to recordings with unrelated physical scales.
+// Only the order of probes uses rank codes. Results are scored in the
+// original units, so differences inside one code still matter.
+use cohort::Cohort;
+use lag::Ties;
+
+pub const UNIFORM: usize = 0;
+pub const STRATIFIED: usize = 1;
+pub const REFINED: usize = 2;
+pub const REGION: usize = 3;
+pub const LAG: usize = 4;
+pub const COMBINED: usize = 5;
+pub const TIEBREAK: usize = 6;
+pub const METHODS: usize = 7;
+
+pub struct Model {
+    pub minimum: bool,
+    pub region: Ties,
+    pub ranked: Vec<u64>,
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+pub fn show(method: usize) uses io {
+    if method == UNIFORM { print_str("uniform"); }
+    else if method == STRATIFIED { print_str("stratified"); }
+    else if method == REFINED { print_str("refined"); }
+    else if method == REGION { print_str("region"); }
+    else if method == LAG { print_str("lag"); }
+    else if method == COMBINED { print_str("combined"); }
+    else { print_str("tiebreak"); }
+}
+
+// Code every reading against its own whole recording.
+pub fn codes(c: &Cohort, minimum: bool) -> Vec<u64> uses alloc {
+    let mut out = zeros(c.ranks.len());
+    for r in 0usize..c.count {
+        let base = c.starts[r];
+        let end = c.starts[r + 1];
+        let len = end - base;
+        let mut table: Vec<u64> = vec_new();
+        if score::rank_counts(&c.ranks[base..end], &mut table) {
+            // Visit the best ranks first. As in lag::code, only strictly
+            // better samples count, so assign a code before adding the ties.
+            let mut better = 0u64;
+            for i in 0usize..len {
+                let slot = if minimum { i } else { len - 1 - i };
+                let count = table[slot];
+                if count > 0 {
+                    let rank = 200 * better / (len as u64);
+                    table[slot] = if minimum { 4 + rank } else { 251 - rank };
+                    better += count;
+                }
+            }
+            for i in base..end { out[i] = table[(c.ranks[i] - 1) as usize]; }
+        } else {
+            for i in base..end { out[i] = lag::code(minimum, &table, c.ranks[i]); }
+        }
+    }
+    out
+}
+
+// Learn from whole recordings. Only the listed rows are read.
+pub fn fit(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize]) -> Model uses alloc {
+    let mut mask = zeros(region::MOST);
+    let mut ranked = zeros(lag::CELLS);
+    let feature = region::fit(minimum, &codes, &starts, &rows, &mut mask);
+    lag::fit(minimum, &codes, &starts, &rows, &mut ranked);
+    let region = Ties { on: true, feature: feature, mask: mask };
+    Model { minimum: minimum, region: region, ranked: ranked }
+}
+
+// Fill trace with the distinct times read by one search of a new recording.
+// Its ranks stand in for the measurements, which enter only through
+// comparisons between readings already in the trace.
+pub fn probe(m: &Model, method: usize, row: &[u64], seed: u64, trace: &mut [usize]) uses alloc {
+    let len = row.len();
+    let budget = trace.len();
+    let pilot = budget - budget / 4;
+    if method <= REFINED {
+        let mut p = search::policy(m.minimum, if method == REFINED { pilot } else { budget }, budget, seed);
+        p.limit = len as u64 + 1;
+        if method == STRATIFIED { p.order = search::BLOCKS; }
+        let r = search::run(&row, 0, len, p, &mut trace);
+        assert r.calls == budget;
+        return;
+    }
+    if method == REGION {
+        region::draw(m.region.feature, &m.region.mask, len, budget, seed, &mut trace);
+        return;
+    }
+    if method == COMBINED {
+        region::draw(m.region.feature, &m.region.mask, len, pilot, seed, &mut trace[0..pilot]);
+    } else {
+        let mut order = draws::new(len, pilot, seed);
+        for i in 0usize..pilot { trace[i] = draws::next(&mut order); }
+    }
+    let mut sorted = zeros(pilot);
+    for i in 0usize..pilot { sorted[i] = row[trace[i]]; }
+    heap::sort(&mut sorted);
+    if method == TIEBREAK { lag::follow(m.minimum, &m.ranked, &row, pilot, &sorted, &mut trace, &m.region); }
+    else {
+        let plain = lag::untied();
+        lag::follow(m.minimum, &m.ranked, &row, pilot, &sorted, &mut trace, &plain);
+    }
+}
+
+// Tied readings around zero in recordings of different lengths.
+fn synthetic(minimum: bool) -> Model uses alloc {
+    let starts = [0usize, 1025, 2396];
+    let mut ranks = zeros(2396);
+    for i in 0usize..1025 { ranks[i] = 1 + ((i * i + i) % 113) as u64; }
+    for i in 0usize..1371 { ranks[1025 + i] = 1 + ((i * i + 5 * i) % 113) as u64; }
+    let mut coded = zeros(2396);
+    for r in 0usize..2 {
+        let len = starts[r + 1] - starts[r];
+        let mut sorted = zeros(len);
+        for i in 0usize..len { sorted[i] = ranks[starts[r] + i]; }
+        heap::sort(&mut sorted);
+        for i in 0usize..len { coded[starts[r] + i] = lag::code(minimum, &sorted, ranks[starts[r] + i]); }
+    }
+    let rows = [0usize, 1];
+    fit(minimum, &coded, &starts, &rows)
+}
+
+fn times(m: &Model, method: usize, row: &[u64], budget: usize) -> Vec<usize> uses alloc {
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, budget);
+    for i in 0usize..budget { vec_push(&mut trace, 0usize); }
+    probe(&m, method, &row, 37, &mut trace);
+    trace
+}
+
+fn agree(a: &[usize], b: &[usize], n: usize) -> bool {
+    for i in 0usize..n { if a[i] != b[i] { return false; } }
+    true
+}
+
+#[test]
+fn every_pilot_is_charged_once_and_matches_its_baseline() uses alloc {
+    let mut row = zeros(2049);
+    for i in 0usize..2049 { row[i] = 1 + ((i * i + 19 * i) % 113) as u64; }
+    for side in 0usize..2 {
+        let m = synthetic(side == 0);
+        for size in 0usize..3 {
+            let budget = if size == 0 { 64usize } else if size == 1 { 256 } else { 512 };
+            let pilot = budget * 3 / 4;
+            let uniform = times(&m, UNIFORM, &row, pilot);
+            let regional = times(&m, REGION, &row, pilot);
+            for method in 0usize..METHODS {
+                let trace = times(&m, method, &row, budget);
+                let mut seen = zeros(2049);
+                for i in 0usize..budget {
+                    assert seen[trace[i]] == 0;
+                    seen[trace[i]] = 1;
+                }
+                if method == REFINED || method == LAG || method == TIEBREAK { assert agree(&trace, &uniform, pilot); }
+                if method == COMBINED { assert agree(&trace, &regional, pilot); }
+            }
+        }
+    }
+}
+
+#[test]
+fn units_and_unread_extremes_never_change_the_order() uses alloc {
+    let mut row = zeros(2029);
+    for i in 0usize..2029 { row[i] = 1 + ((i * i + 11 * i) % 113) as u64; }
+    for side in 0usize..2 {
+        let m = synthetic(side == 0);
+        for method in 0usize..METHODS {
+            let before = times(&m, method, &row, 64);
+            // Stretch the scale and replace everything unread.
+            let mut changed = zeros(2029);
+            for i in 0usize..2029 { changed[i] = if i % 2 == 0 { 2029u64 } else { 1 }; }
+            for i in 0usize..64 { changed[before[i]] = 3 + 7 * row[before[i]]; }
+            let after = times(&m, method, &changed, 64);
+            assert agree(&before, &after, 64);
+        }
+    }
+}

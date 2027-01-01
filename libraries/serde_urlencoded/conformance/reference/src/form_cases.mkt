@@ -1,0 +1,559 @@
+// The cases of query and form decoding and of Accept-Language.
+use draws::Random;
+use draws::below;
+use draws::chance;
+use draws::choose;
+use draws::choose_some;
+use draws::fraction;
+use draws::sample;
+use forms::Schema;
+use lists::add;
+use lists::add_byte;
+use lists::add_number;
+use lists::count;
+use lists::item;
+use run::Run;
+
+const PAIRS: u8 = 1;
+const SCALARS: u8 = 2;
+const TYPED: u8 = 3;
+const LANGUAGES: u8 = 5;
+
+// ---- One case ----
+
+fn pairs(run: &mut Run, input: &[u8]) uses io, alloc {
+    if run.action == run::RECORDS { run::record(PAIRS, &input); }
+    if run.action == run::ANSWERS {
+        let mut line: Vec<u8> = vec_new();
+        forms::pairs_line(&mut line, &input);
+        run::answer(&line);
+    }
+}
+
+fn scalars(run: &mut Run, input: &[u8]) uses io, alloc {
+    if run.action == run::RECORDS { run::record(SCALARS, &input); }
+    if run.action == run::ANSWERS {
+        let mut line: Vec<u8> = vec_new();
+        forms::scalars_line(&mut line, &input);
+        run::answer(&line);
+    }
+}
+
+fn typed(run: &mut Run, schema: &Schema, input: &[u8]) uses io, alloc {
+    if run.action == run::RECORDS {
+        let payload = forms::typed_payload(&schema, &input);
+        run::record(TYPED, &payload);
+    }
+    if run.action == run::ANSWERS {
+        let mut line: Vec<u8> = vec_new();
+        forms::typed_line(&mut line, &schema, &input);
+        run::answer(&line);
+    }
+}
+
+fn languages_line(selected: bool, chosen: &[u8], header: &[u8]) -> Vec<u8> uses alloc {
+    let mut line: Vec<u8> = vec_new();
+    let first = if selected { language::tag(&chosen) } else { 0 };
+    let gateway = language::gateway(&header);
+    let negotiated = language::negotiated(first, &header);
+    let tag = language::tag(&header);
+    add(&mut line, b"L ");
+    add_number(&mut line, gateway as u64);
+    add_byte(&mut line, 32);
+    add_number(&mut line, negotiated as u64);
+    add_byte(&mut line, 32);
+    add_number(&mut line, tag as u64);
+    line
+}
+
+fn languages(run: &mut Run, selected: bool, chosen: &[u8], header: &[u8]) uses io, alloc {
+    if run.action == run::RECORDS {
+        let mut payload: Vec<u8> = vec_new();
+        if selected { add_byte(&mut payload, 1); } else { add_byte(&mut payload, 0); }
+        add_byte(&mut payload, 0);
+        add_byte(&mut payload, chosen.len() as u8);
+        add(&mut payload, &chosen);
+        add(&mut payload, &header);
+        run::record(LANGUAGES, &payload);
+    }
+    if run.action == run::ANSWERS {
+        let line = languages_line(selected, &chosen, &header);
+        run::answer(&line);
+    }
+}
+
+// ---- Known answers ----
+
+fn known_pairs(run: &mut Run, input: &[u8], want: &[u8]) uses io, alloc {
+    pairs(&mut run, &input);
+    if run.action == run::KNOWN {
+        let mut line: Vec<u8> = vec_new();
+        forms::pairs_line(&mut line, &input);
+        run::check(&mut run, &line, &want);
+    }
+}
+
+fn known_scalars(run: &mut Run, input: &[u8], want: &[u8]) uses io, alloc {
+    scalars(&mut run, &input);
+    if run.action == run::KNOWN {
+        let mut line: Vec<u8> = vec_new();
+        forms::scalars_line(&mut line, &input);
+        run::check(&mut run, &line, &want);
+    }
+}
+
+/// The struct is built from the values, or refused with the message.
+fn known_typed(run: &mut Run, frame: u8, fields: &[u8], input: &[u8], built: bool, want: &[u8]) uses io, alloc {
+    let own = schema(frame, false, &fields);
+    typed(&mut run, &own, &input);
+    if run.action == run::KNOWN {
+        let mut line: Vec<u8> = vec_new();
+        forms::typed_line(&mut line, &own, &input);
+        let mut expected: Vec<u8> = vec_new();
+        if built {
+            add(&mut expected, b"D OK");
+            add(&mut expected, &want);
+        } else {
+            add(&mut expected, b"D ERR ");
+            lists::add_hex(&mut expected, &want);
+        }
+        run::check(&mut run, &line, &expected);
+    }
+}
+
+fn known_languages(run: &mut Run, selected: bool, chosen: &[u8], header: &[u8], want: &[u8]) uses io, alloc {
+    languages(&mut run, selected, &chosen, &header);
+    if run.action == run::KNOWN {
+        let line = languages_line(selected, &chosen, &header);
+        run::check(&mut run, &line, &want);
+    }
+}
+
+/// From the documentation and tests of form_urlencoded, serde_urlencoded,
+/// actix-web, Rust and the services.
+fn known(run: &mut Run) uses io, alloc {
+    known_pairs(&mut run, b"%23first=%25try%25", b"P 0,8,9,18,236669727374,2574727925");
+    known_pairs(&mut run, b"cheese=comt%C3%A9", b"P 0,6,7,17,636865657365,636f6d74c3a9");
+    known_pairs(&mut run, b"", b"P");
+    known_pairs(&mut run, b"&", b"P");
+    known_pairs(&mut run, b"&&", b"P");
+    known_typed(&mut run, 0, b"first:1 last:1", b"first=23&last=42", true, b" 23 42");
+    known_typed(&mut run, 0, b"first:1? last:1?", b"first=23&last=42", true, b" 23 42");
+    known_typed(&mut run, 0, b"one:7A,B,C two:7A,B,C three:7A,B,C", b"one=A&two=B&three=C", true, b" 0 1 2");
+    known_typed(&mut run, 1, b"id:0", b"", false, b"Query deserialize error: missing field `id`");
+    known_typed(&mut run, 1, b"id:0", b"id=test", true, b" s74657374");
+    known_typed(&mut run, 1, b"doc_id:0?", b"doc_id=a&doc_id=b", false, b"Query deserialize error: duplicate field `doc_id`");
+    known_scalars(&mut run, b"", b"S 1:0 1:0 1:0 1:0 1:0 1:0 1:0 1:0 2");
+    known_scalars(&mut run, b"%2D", b"S 2:0 2:0 2:0 2:0 2:0 2:0 2:0 2:0 2");
+    known_scalars(&mut run, b"%2D128", b"S 2:0 2:0 2:0 2:0 0:-128 0:-128 0:-128 0:-128 2");
+    known_scalars(&mut run, b"18446744073709551616", b"S 3:0 3:0 3:0 3:0 3:0 3:0 3:0 3:0 2");
+    known_scalars(&mut run, b"true", b"S 2:0 2:0 2:0 2:0 2:0 2:0 2:0 2:0 1");
+    known_languages(&mut run, false, b"", b"ja;q=0.9, niu;q=0.9", b"L 2 2 0");
+    known_languages(&mut run, false, b"", b"de, niu-NU;q=0.001, ja;q=0", b"L 1 1 0");
+    known_languages(&mut run, false, b"", b"en;q=0, *;q=0.9, ja;q=0.1", b"L 0 1 0");
+    known_languages(&mut run, false, b"", b"de, niu;q=0, ja;q=0", b"L 0 0 0");
+    known_languages(&mut run, false, b"", b"niu;q=0.999, JA-jp", b"L 2 2 0");
+}
+
+/// The headers in the tests of the gateway (i18n.rs) and of the FI services
+/// (locale.rs). The tests give the first or the second number.
+fn negotiation(run: &mut Run) uses io, alloc {
+    known_languages(&mut run, false, b"", b"ja;q=0.9, niu;q=0.9", b"L 2 2 0");
+    known_languages(&mut run, false, b"", b"de, niu-NU;q=0.001, ja;q=0", b"L 1 1 0");
+    known_languages(&mut run, false, b"", b"en;q=0, *;q=0.9, ja;q=0.1", b"L 0 1 0");
+    known_languages(&mut run, false, b"", b"de, niu;q=0, ja;q=0", b"L 0 0 0");
+    known_languages(&mut run, false, b"", b"niu;q=0.999, JA-jp", b"L 2 2 0");
+    known_languages(&mut run, true, b"niu-NU", b"ja", b"L 2 1 3");
+    known_languages(&mut run, true, b"JA-jp", b"en", b"L 0 2 1");
+    known_languages(&mut run, true, b"fr", b"ja;q=0.4, niu-NU;q=0.9", b"L 1 1 0");
+    known_languages(&mut run, true, b"niu-", b"ja", b"L 2 2 3");
+    known_languages(&mut run, false, b"", b"ja;q=0.8, niu;q=0.8", b"L 2 2 0");
+    known_languages(&mut run, false, b"", b"de, niu;q=0, ja;q=0.2", b"L 2 2 0");
+    known_languages(&mut run, false, b"", b"en;q=0, *;q=0.9, ja;q=0.1", b"L 0 1 0");
+    known_languages(&mut run, false, b"", b"zh, *;q=0.1", b"L 0 0 0");
+    known_languages(&mut run, false, b"", b"de", b"L 0 0 0");
+    known_languages(&mut run, false, b"", b"", b"L 0 0 0");
+}
+
+// ---- Random parts ----
+
+/// randint(0, most) pieces of a query. The longest has 12 bytes, so 40 of them
+/// can pass the limit of 400 bytes.
+fn query(r: &mut Random, most: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    choose_some(&mut out, &mut r, b"a|b|=|&|+|%|%2|%41|%4|%zz|%2B|%2b|%26|%3D|%25|;|#|?|%C3%A9|%E2%82|%FF|%F0%9F%98%80|\xc3\xa9|\xff|\xe2\x82| |\t|0|9|limit|cursor|%00|%7F|%80", most);
+    if out.len() <= 400 { return out; }
+    let mut kept: Vec<u8> = vec_new();
+    add(&mut kept, &out[0..400]);
+    kept
+}
+
+/// Add the text without ampersands, and with `equals` for each equals sign.
+fn add_part(out: &mut Vec<u8>, text: &[u8], equals: &[u8]) uses alloc {
+    for i in 0usize..text.len() {
+        if text[i] == 61 { add(&mut out, &equals); }
+        else if text[i] != 38 { add_byte(&mut out, text[i]); }
+    }
+}
+
+fn add_bound(out: &mut Vec<u8>, index: usize) uses alloc {
+    let list = b"255|256|65535|65536|4294967295|4294967296|18446744073709551615|18446744073709551616|127|128|32767|32768|2147483647|2147483648|9223372036854775807|9223372036854775808|99999999999999999999999";
+    let at = item(&list, 124, index);
+    add(&mut out, &list[at.start..at.end]);
+}
+
+const BOUNDS: usize = 17;
+
+fn number(r: &mut Random) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let kind = fraction(&mut r);
+    if kind < draws::P35 {
+        let bound = below(&mut r, BOUNDS);
+        let mut tail: Vec<u8> = vec_new();
+        choose(&mut out, &mut r, b"||%2D|%2B|-|+|%2d");
+        choose(&mut tail, &mut r, b"|||0|x|%FF| ");
+        choose(&mut out, &mut r, b"||0|00");
+        add_bound(&mut out, bound);
+        add(&mut out, &tail);
+    } else if kind < draws::P45 {
+        choose(&mut out, &mut r, b"true|false|True|tru%65|%74rue|fals|false |1||t|FALSE|tr%75e|tru+e");
+    } else {
+        choose_some(&mut out, &mut r, b"0|1|2|5|9|%30|%39|%2B|%2D|+|-|%2b|%2d| |a|%|%FF|\xc3\xa9|e|.|_|%3|0x", 25);
+    }
+    out
+}
+
+/// Add a spelling of the text that decodes to it: some bytes as escapes, and a
+/// plus for some spaces.
+fn add_spelling(out: &mut Vec<u8>, r: &mut Random, text: &[u8]) uses alloc {
+    for i in 0usize..text.len() {
+        let c = text[i];
+        let kind = fraction(&mut r);
+        if c == 32 && kind < draws::P50 {
+            add_byte(&mut out, 43);
+        } else if kind < draws::P15 || c == 38 || c == 61 || c == 43 || c == 37 || c == 35 {
+            let capital = chance(&mut r, draws::P50);
+            let mut hex: Vec<u8> = vec_new();
+            let one = [c];
+            lists::add_hex(&mut hex, &one);
+            add_byte(&mut out, 37);
+            for k in 0usize..2 {
+                let digit = if capital && hex[k] > 96 { hex[k] - 32 } else { hex[k] };
+                add_byte(&mut out, digit);
+            }
+        } else {
+            add_byte(&mut out, c);
+        }
+    }
+}
+
+fn letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// The variant in small letters, with an X, without its last byte, with a
+/// space, or with a capital only at the start of each word.
+fn near_variant(way: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if way == 3 { add_byte(&mut out, 32); }
+    for i in 0usize..name.len() {
+        let mut c = name[i];
+        let inside = i > 0 && letter(name[i - 1]);
+        if (way == 0 || (way == 4 && inside)) && c >= 65 && c <= 90 { c += 32; }
+        if way == 4 && !inside && c >= 97 && c <= 122 { c -= 32; }
+        if way != 2 || i + 1 < name.len() { add_byte(&mut out, c); }
+    }
+    if way == 1 { add_byte(&mut out, 88); }
+    out
+}
+
+fn add_enum(out: &mut Vec<u8>, r: &mut Random, variants: &[u8]) uses alloc {
+    let kind = fraction(&mut r);
+    let n = count(&variants, 44);
+    if n > 0 && kind < draws::P75 {
+        let which = below(&mut r, n);
+        let at = item(&variants, 44, which);
+        if kind < draws::P60 {
+            add_spelling(&mut out, &mut r, &variants[at.start..at.end]);
+            return;
+        }
+        let way = below(&mut r, 5);
+        let name = near_variant(way, &variants[at.start..at.end]);
+        add_spelling(&mut out, &mut r, &name);
+        return;
+    }
+    let text = query(&mut r, 5);
+    add_part(&mut out, &text, b"");
+}
+
+/// Add a value for a field, mostly one of its kind.
+fn add_field_value(out: &mut Vec<u8>, r: &mut Random, kind: u8, variants: &[u8]) uses alloc {
+    if kind == forms::ENUM {
+        add_enum(&mut out, &mut r, &variants);
+        return;
+    }
+    let part = fraction(&mut r);
+    if kind == 0 {
+        if part >= draws::P10 {
+            let text = query(&mut r, 6);
+            add_part(&mut out, &text, b"%3D");
+        }
+        return;
+    }
+    let text = number(&mut r);
+    add(&mut out, &text);
+}
+
+/// Add a key for the field: its name, or a near one.
+fn add_key(out: &mut Vec<u8>, r: &mut Random, name: &[u8]) uses alloc {
+    let right = chance(&mut r, draws::P85);
+    if right {
+        add_spelling(&mut out, &mut r, &name);
+        return;
+    }
+    let way = below(&mut r, 4);
+    let mut key: Vec<u8> = vec_new();
+    if way == 2 { add_byte(&mut key, 32); }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        let capital = way == 0 && c >= 97 && c <= 122;
+        let changed = if capital { c - 32 } else { c };
+        add_byte(&mut key, changed);
+    }
+    if way == 1 { add_byte(&mut key, 115); }
+    if way == 3 { add(&mut key, b"\xc3\xa9"); }
+    add_spelling(&mut out, &mut r, &key);
+}
+
+/// Up to seven parts: a field, an unknown key, or a part with no key and value.
+fn typed_input(r: &mut Random, fields: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = count(&fields, 32);
+    let parts = below(&mut r, 8);
+    for i in 0usize..parts {
+        if i > 0 { add_byte(&mut out, 38); }
+        let kind = fraction(&mut r);
+        if kind >= draws::P85 {
+            choose(&mut out, &mut r, b"|&|=|==|%FF|+");
+        } else {
+            let mut value: Vec<u8> = vec_new();
+            if n > 0 && kind < draws::P70 {
+                let which = below(&mut r, n);
+                let f = forms::field(&fields, which);
+                add_key(&mut out, &mut r, &fields[f.name.start..f.name.end]);
+                add_field_value(&mut value, &mut r, f.kind, &fields[f.variants.start..f.variants.end]);
+            } else {
+                let mut key: Vec<u8> = vec_new();
+                choose(&mut key, &mut r, b"unknown|x|LIMIT||\xc3\xa9|a b");
+                add_spelling(&mut out, &mut r, &key);
+                let text = query(&mut r, 4);
+                add_part(&mut value, &text, b"=");
+            }
+            let bare = chance(&mut r, draws::P10);
+            if !bare {
+                add_byte(&mut out, 61);
+                add(&mut out, &value);
+            }
+        }
+    }
+    out
+}
+
+/// Add the items of a list that sample(list, n) takes, with the separator
+/// between them.
+fn add_sample(out: &mut Vec<u8>, r: &mut Random, list: &[u8], n: usize) uses alloc {
+    let mut chosen = [0usize; 4];
+    let size = count(&list, 124);
+    sample(&mut r, size, &mut chosen[0..n]);
+    for i in 0usize..n {
+        if i > 0 { add_byte(&mut out, 44); }
+        let at = item(&list, 124, chosen[i]);
+        add(&mut out, &list[at.start..at.end]);
+    }
+}
+
+/// Up to six fields of any kind.
+fn random_schema(r: &mut Random) -> Schema uses alloc {
+    let names = b"a|b|c|id|limit|cursor|status|x_y|Ab|from|to|q";
+    let n = below(&mut r, 7);
+    let mut chosen = [0usize; 6];
+    sample(&mut r, 12, &mut chosen[0..n]);
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        if i > 0 { add_byte(&mut fields, 32); }
+        let at = item(&names, 124, chosen[i]);
+        add(&mut fields, &names[at.start..at.end]);
+        add_byte(&mut fields, 58);
+        let kind = below(&mut r, 9);
+        let mut variants: Vec<u8> = vec_new();
+        if kind == 8 {
+            let size = below(&mut r, 5);
+            add_sample(&mut variants, &mut r, b"A|B|C|PENDING|DONE|x", size);
+        }
+        let digit = if kind == 0 { 48u8 } else { 47 + kind as u8 };
+        add_byte(&mut fields, digit);
+        let optional = chance(&mut r, draws::P60);
+        if optional { add_byte(&mut fields, 63); }
+        add(&mut fields, &variants);
+    }
+    let frame = below(&mut r, 3) as u8;
+    let deny = chance(&mut r, draws::P40);
+    return Schema { frame: frame, deny_unknown: deny, fields: fields };
+}
+
+fn header(r: &mut Random) -> Vec<u8> uses alloc {
+    let mut items: Vec<u8> = vec_new();
+    let n = below(&mut r, 7);
+    for i in 0usize..n {
+        if i > 0 { add_byte(&mut items, 124); }
+        choose(&mut items, &mut r, b"en|EN|en-US|niu|niu-NU|NIU|ja|ja-JP|JA-jp|*|de|fr-CH|zh-Hant-TW|i-klingon|x-private|en-|n1u||ja;|*-x|en-GB-oed|ja\xc3\xa9|qaa|sgn-BE-FR");
+        choose(&mut items, &mut r, b"|;q=1|;q=0|;q=0.5|;q=0.9|;q=0.999|;q=0.001|;Q=0.8|; q=0.7|;q=0.251|;q=0.253|;q=1.0|;q=1.001|;q=-0|;q=.5|;q=1e-1|;q=nan|;q=0.1234|;q=|;x=1|; q = 0.5|;q=0.5;q=0.4|;q=+0.3|;q=5e-1");
+    }
+    let mut separator: Vec<u8> = vec_new();
+    choose(&mut separator, &mut r, b", |,| , |,,|\t,");
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..items.len() {
+        if items[i] == 124 { add(&mut out, &separator); } else { add_byte(&mut out, items[i]); }
+    }
+    let hidden = chance(&mut r, draws::P05);
+    if hidden { choose(&mut out, &mut r, b"\x01|\x7f|\xc3\xa9|\n"); }
+    out
+}
+
+// ---- All cases ----
+
+fn pair_cases(run: &mut Run, r: &mut Random, scale: usize) uses io, alloc {
+    for i in 0usize..3000 * scale {
+        let input = query(&mut r, 40);
+        pairs(&mut run, &input);
+    }
+    for i in 0usize..256 {
+        let byte = [i as u8];
+        let mut hex: Vec<u8> = vec_new();
+        lists::add_hex(&mut hex, &byte);
+        let mut raw: Vec<u8> = vec_new();
+        add(&mut raw, b"k=");
+        add(&mut raw, &byte);
+        add_byte(&mut raw, 38);
+        add(&mut raw, &byte);
+        add(&mut raw, b"=v");
+        pairs(&mut run, &raw);
+        let mut escaped: Vec<u8> = vec_new();
+        add_byte(&mut escaped, 37);
+        for k in 0usize..2 {
+            let digit = if hex[k] > 96 { hex[k] - 32 } else { hex[k] };
+            add_byte(&mut escaped, digit);
+        }
+        add(&mut escaped, b"=%");
+        add(&mut escaped, &hex);
+        pairs(&mut run, &escaped);
+    }
+    // The longest input, one byte more, and the longest without a pair.
+    let mut long: Vec<u8> = vec_new();
+    add(&mut long, b"a=");
+    for i in 2usize..forms::MAX_INPUT { add_byte(&mut long, 120); }
+    pairs(&mut run, &long);
+    add_byte(&mut long, 120);
+    pairs(&mut run, &long);
+    let mut empty: Vec<u8> = vec_new();
+    for i in 0usize..forms::MAX_INPUT { add_byte(&mut empty, 38); }
+    pairs(&mut run, &empty);
+}
+
+fn scalar_cases(run: &mut Run, r: &mut Random, scale: usize) uses io, alloc {
+    for i in 0usize..3000 * scale {
+        let input = number(&mut r);
+        scalars(&mut run, &input);
+    }
+    let signs = b"|%2D|%2B|-|+";
+    for i in 0usize..BOUNDS {
+        for k in 0usize..5 {
+            let mut input: Vec<u8> = vec_new();
+            let at = item(&signs, 124, k);
+            add(&mut input, &signs[at.start..at.end]);
+            add_bound(&mut input, i);
+            scalars(&mut run, &input);
+        }
+    }
+}
+
+fn schema(frame: u8, deny: bool, fields: &[u8]) -> Schema uses alloc {
+    let mut kept: Vec<u8> = vec_new();
+    add(&mut kept, &fields);
+    return Schema { frame: frame, deny_unknown: deny, fields: kept };
+}
+
+/// Random inputs for a struct of a service, and none in each frame.
+fn service(run: &mut Run, r: &mut Random, scale: usize, frame: u8, deny: bool, fields: &[u8]) uses io, alloc {
+    let own = schema(frame, deny, &fields);
+    for i in 0usize..300 * scale {
+        let input = typed_input(&mut r, &fields);
+        typed(&mut run, &own, &input);
+    }
+    for other in 0u8..3 {
+        let framed = schema(other, deny, &fields);
+        typed(&mut run, &framed, b"");
+    }
+}
+
+/// The structs in the order of the services: AuditQuery, ContextQuery,
+/// DeviceEnrollmentStatusQuery, AppleOAuthCallbackQuery as a query and as a
+/// form, AdminActionEvidenceTemplateQuery, ListMultisigSignerKeysQuery,
+/// MultisigSignerKeyStatusQuery, ListSubmissionsQuery, ListRecoveryQuery,
+/// ListAuditEventsQuery and DecryptStreamQuery.
+fn services(run: &mut Run, r: &mut Random, scale: usize) uses io, alloc {
+    service(&mut run, &mut r, scale, 1, false, b"dataspace_id:0? request_id:0? correlation_id:0? actor_id:0? action:0? resource_type:0? resource_id:0? from:0? to:0? cursor:0? limit:1? format:0?");
+    service(&mut run, &mut r, scale, 1, true, b"public_key_hex:0 signing_key_id:0");
+    service(&mut run, &mut r, scale, 1, true, b"device_id:0 client_app:0");
+    service(&mut run, &mut r, scale, 1, false, b"code:0? state:0? error:0? error_description:0?");
+    service(&mut run, &mut r, scale, 2, false, b"code:0? state:0? error:0? error_description:0?");
+    service(&mut run, &mut r, scale, 1, false, b"multisig_account_id:0?");
+    service(&mut run, &mut r, scale, 1, false, b"multisig_account_id:0");
+    service(&mut run, &mut r, scale, 1, false, b"multisig_account_id:0 public_key:0");
+    service(&mut run, &mut r, scale, 1, false, b"status:7?PENDING,APPROVED,REJECTED cursor:0? limit:1?");
+    service(&mut run, &mut r, scale, 1, false, b"status:7?PENDING_FI_SIGN,PENDING_NIUE_COSIGN,COMPLETED,REJECTED cursor:0? limit:1?");
+    service(&mut run, &mut r, scale, 1, false, b"cursor:0? limit:1?");
+    service(&mut run, &mut r, scale, 1, false, b"doc_id:0?");
+}
+
+fn typed_cases(run: &mut Run, r: &mut Random, scale: usize) uses io, alloc {
+    services(&mut run, &mut r, scale);
+    for i in 0usize..3000 * scale {
+        let any = random_schema(&mut r);
+        let input = typed_input(&mut r, &any.fields);
+        typed(&mut run, &any, &input);
+    }
+    // Longer than the longest input.
+    let audit = schema(1, false, b"dataspace_id:0? request_id:0? correlation_id:0? actor_id:0? action:0? resource_type:0? resource_id:0? from:0? to:0? cursor:0? limit:1? format:0?");
+    let mut long: Vec<u8> = vec_new();
+    add(&mut long, b"limit=");
+    for i in 0usize..forms::MAX_INPUT { add_byte(&mut long, 57); }
+    typed(&mut run, &audit, &long);
+}
+
+fn language_cases(run: &mut Run, r: &mut Random, scale: usize) uses io, alloc {
+    let tags = b"en|niu-NU| ja |fr|niu-|JA|\xe3\x80\x80ja|*|";
+    for i in 0usize..3000 * scale {
+        // The first two of eleven choices are no tag.
+        let which = below(&mut r, 11);
+        let mut chosen: Vec<u8> = vec_new();
+        if which > 1 {
+            let at = item(&tags, 124, which - 2);
+            add(&mut chosen, &tags[at.start..at.end]);
+        }
+        let text = header(&mut r);
+        languages(&mut run, which > 1, &chosen, &text);
+    }
+    negotiation(&mut run);
+}
+
+pub fn all(run: &mut Run, seed: u32, scale: usize) uses io, alloc {
+    known(&mut run);
+    if run.action == run::KNOWN {
+        negotiation(&mut run);
+        return;
+    }
+    let mut r = draws::random(seed);
+    pair_cases(&mut run, &mut r, scale);
+    scalar_cases(&mut run, &mut r, scale);
+    typed_cases(&mut run, &mut r, scale);
+    language_cases(&mut run, &mut r, scale);
+}

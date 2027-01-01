@@ -1,0 +1,489 @@
+use ml_matrix::{assemble, copied, is_valid};
+use ml_real::{frexp, power_of_two};
+use ml_sum::{Pair, pair_div, sum, total, two_product, two_sum};
+use ml_vec::{filled, row_fits};
+use ml_vector::all_finite;
+
+/// Lower `low` and raise `high` to take in a row.
+fn widen(low: &mut [f64], high: &mut [f64], x: &[f64])
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    let n = x.len();
+    if low.len() != n || high.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let v = x[j];
+        low[j] = if v < low[j] { v } else { low[j] };
+        high[j] = if v > high[j] { v } else { high[j] };
+    }
+}
+
+fn extents(x: &[f64], rows: usize, cols: usize, low: &mut [f64], high: &mut [f64])
+    requires x.len() == rows * cols && low.len() == cols && high.len() == cols
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        widen(&mut low, &mut high, &x[i * cols..i * cols + cols]);
+    }
+}
+
+/// Add a row to the running sums `hi + lo`.
+fn add_row(hi: &mut [f64], lo: &mut [f64], x: &[f64])
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let n = x.len();
+    if hi.len() != n || lo.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let t = two_sum(hi[j], x[j]);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + t.lo;
+    }
+}
+
+fn add_rows(x: &[f64], rows: usize, cols: usize, hi: &mut [f64], lo: &mut [f64])
+    requires x.len() == rows * cols && hi.len() == cols && lo.len() == cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        add_row(&mut hi, &mut lo, &x[i * cols..i * cols + cols]);
+    }
+}
+
+/// Turn the sums into means. The mean of equal values is that value.
+fn settle_means(hi: &mut [f64], lo: &mut [f64], low: &[f64], high: &[f64], rows: usize)
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let n = hi.len();
+    if lo.len() != n || low.len() != n || high.len() != n {
+        return;
+    }
+    for j in 0..n {
+        if low[j] == high[j] {
+            hi[j] = low[j];
+            lo[j] = 0.0;
+        } else {
+            let s = two_sum(hi[j], lo[j]);
+            let m = pair_div(s, Pair { hi: rows as% f64, lo: 0.0 });
+            hi[j] = m.hi;
+            lo[j] = m.lo;
+        }
+    }
+}
+
+/// `x[j] = (x[j] - centre[j]) - rest[j]`.
+fn subtract(x: &mut [f64], centre: &[f64], rest: &[f64])
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    if centre.len() != n || rest.len() != n {
+        return;
+    }
+    for j in 0..n {
+        x[j] = (x[j] - centre[j]) - rest[j];
+    }
+}
+
+fn subtract_rows(x: &mut [f64], rows: usize, cols: usize, centre: &[f64], rest: &[f64])
+    requires x.len() == rows * cols && centre.len() == cols && rest.len() == cols
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        subtract(&mut x[i * cols..i * cols + cols], &centre, &rest);
+    }
+}
+
+fn divide(x: &mut [f64], scale: &[f64])
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    if scale.len() != n {
+        return;
+    }
+    for j in 0..n {
+        x[j] = x[j] / scale[j];
+    }
+}
+
+fn divide_rows(x: &mut [f64], rows: usize, cols: usize, scale: &[f64])
+    requires x.len() == rows * cols && scale.len() == cols
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        divide(&mut x[i * cols..i * cols + cols], &scale);
+    }
+}
+
+/// `2^-e` for a number with the exponent `e`, and at most `2^1000`.
+fn inverse_unit(x: f64) -> f64 {
+    let e = frexp(x).exponent;
+    power_of_two(if e < -1000 { 1000 } else { 0 -% e })
+}
+
+/// For each column the power of two that brings its largest magnitude after centring to about
+/// 1, so that no square overflows or loses digits. 0 for a column of zeros.
+fn units(low: &[f64], high: &[f64], centre: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    if low.len() != n || high.len() != n || centre.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let a = f64_abs(low[j] - centre[j]);
+        let b = f64_abs(high[j] - centre[j]);
+        let most = if a > b { a } else { b };
+        out[j] = if most > 0.0 { inverse_unit(most) } else { 0.0 };
+    }
+}
+
+/// Add the squares of `unit * x` to the running sums.
+fn add_squares(hi: &mut [f64], lo: &mut [f64], x: &[f64], unit: &[f64])
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let n = x.len();
+    if hi.len() != n || lo.len() != n || unit.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let d = x[j] * unit[j];
+        let p = two_product(d, d);
+        let t = two_sum(hi[j], p.hi);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + (t.lo + p.lo);
+    }
+}
+
+fn square_rows(x: &[f64], rows: usize, cols: usize, unit: &[f64], hi: &mut [f64], lo: &mut [f64])
+    requires x.len() == rows * cols && hi.len() == cols && lo.len() == cols && unit.len() == cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        add_squares(&mut hi, &mut lo, &x[i * cols..i * cols + cols], &unit);
+    }
+}
+
+/// From the sums of squares `hi + lo` in units of `1 / unit^2`: the standard deviations when
+/// `scaled` is true, and the variances of the columns after the division by `scale`. The number
+/// of columns of zeros.
+fn spreads(
+    hi: &[f64],
+    lo: &[f64],
+    unit: &[f64],
+    divisor: f64,
+    scaled: bool,
+    scale: &mut [f64],
+    spread: &mut [f64],
+) -> usize
+    ensures scale.len() == old(scale).len()
+    ensures spread.len() == old(spread).len()
+{
+    let n = hi.len();
+    let mut none: usize = 0;
+    if lo.len() != n || unit.len() != n || scale.len() != n || spread.len() != n {
+        return none;
+    }
+    for j in 0..n {
+        if unit[j] == 0.0 {
+            none = none +% 1;
+        } else {
+            let v = total(Pair { hi: hi[j], lo: lo[j] }) / divisor;
+            if scaled {
+                scale[j] = f64_sqrt(v) / unit[j];
+                spread[j] = 1.0;
+            } else {
+                spread[j] = v / unit[j] / unit[j];
+            }
+        }
+    }
+    none
+}
+
+/// The parts of a preparation while they are filled.
+struct Work {
+    centring: Centring,
+    spread: Vec<f64>,
+    low: Vec<f64>,
+    high: Vec<f64>,
+}
+
+spec fn work_for(w: Work, cols: int) -> bool {
+    centring_of(w.centring, cols)
+        && w.spread.len() == cols
+        && w.low.len() == cols
+        && w.high.len() == cols
+}
+
+/// `w`, if its parts have `cols` numbers each.
+fn sized(w: Work, cols: usize) -> Result<Work, Error>
+    ensures match result {
+        Ok(v) => work_for(v, cols as int),
+        Err(_) => true,
+    }
+{
+    if w.centring.centre.len() != cols || w.centring.rest.len() != cols {
+        return Err(Error::Shape);
+    }
+    if w.centring.scale.len() != cols || w.spread.len() != cols {
+        return Err(Error::Shape);
+    }
+    if w.low.len() != cols || w.high.len() != cols {
+        return Err(Error::Shape);
+    }
+    Ok(w)
+}
+
+/// Means of 0, scales of 1 and empty extents.
+fn work(cols: usize) -> Result<Work, Error>
+    uses alloc
+    ensures match result {
+        Ok(w) => work_for(w, cols as int),
+        Err(_) => true,
+    }
+{
+    let centre = filled(cols, 0.0)?;
+    let rest = filled(cols, 0.0)?;
+    let scale = filled(cols, 1.0)?;
+    let spread = filled(cols, 0.0)?;
+    let low = filled(cols, 1.0 / 0.0)?;
+    let high = filled(cols, -1.0 / 0.0)?;
+    let centring = Centring { centre: centre, rest: rest, scale: scale };
+    sized(Work { centring: centring, spread: spread, low: low, high: high }, cols)
+}
+
+/// Centre the copy `t` of the data in place and fill the means and extents.
+fn centre_table(
+    t: &mut [f64],
+    rows: usize,
+    cols: usize,
+    centred: bool,
+    centre: &mut [f64],
+    rest: &mut [f64],
+    low: &mut [f64],
+    high: &mut [f64],
+)
+    requires t.len() == rows * cols && centre.len() == cols && rest.len() == cols
+    requires low.len() == cols && high.len() == cols
+    ensures t.len() == old(t).len()
+    ensures centre.len() == old(centre).len()
+    ensures rest.len() == old(rest).len()
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    extents(&t, rows, cols, &mut low, &mut high);
+    if centred {
+        add_rows(&t, rows, cols, &mut centre, &mut rest);
+        settle_means(&mut centre, &mut rest, &low, &high, rows);
+        subtract_rows(&mut t, rows, cols, &centre, &rest);
+    }
+}
+
+/// Measure the centred table and scale it in place. The number of columns of zeros.
+fn scale_table(
+    t: &mut [f64],
+    rows: usize,
+    cols: usize,
+    unit: &[f64],
+    divisor: f64,
+    scaled: bool,
+    scale: &mut [f64],
+    spread: &mut [f64],
+) -> Result<usize, Error>
+    uses alloc
+    requires t.len() == rows * cols && unit.len() == cols && scale.len() == cols
+    requires spread.len() == cols
+    ensures t.len() == old(t).len()
+    ensures scale.len() == old(scale).len()
+    ensures spread.len() == old(spread).len()
+{
+    let mut hi = filled(cols, 0.0)?;
+    let mut lo = filled(cols, 0.0)?;
+    square_rows(&t, rows, cols, &unit, &mut hi, &mut lo);
+    let none = spreads(&hi, &lo, &unit, divisor, scaled, &mut scale, &mut spread);
+    if scaled {
+        divide_rows(&mut t, rows, cols, &scale);
+    }
+    Ok(none)
+}
+
+/// Fill `w` and change the table. The number of columns of zeros.
+fn fill_work(
+    t: &mut [f64],
+    rows: usize,
+    cols: usize,
+    centre: bool,
+    scale: bool,
+    divisor: f64,
+    w: &mut Work,
+) -> Result<usize, Error>
+    uses alloc
+    requires t.len() == rows * cols && work_for(w, cols as int)
+    ensures t.len() == old(t).len()
+    ensures work_for(w, cols as int)
+{
+    centre_table(
+        &mut t,
+        rows,
+        cols,
+        centre,
+        &mut w.centring.centre,
+        &mut w.centring.rest,
+        &mut w.low,
+        &mut w.high,
+    );
+    let mut unit = filled(cols, 0.0)?;
+    units(&w.low, &w.high, &w.centring.centre, &mut unit);
+    scale_table(&mut t, rows, cols, &unit, divisor, scale, &mut w.centring.scale, &mut w.spread)
+}
+
+fn finished(t: Vec<f64>, w: Work, constant: usize, rows: usize, cols: usize) -> Result<
+    Prepared,
+    Error,
+>
+    requires t.len() == rows * cols && work_for(w, cols as int)
+    ensures match result {
+        Ok(p) => prepared_for(p, rows as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let all = sum(&w.spread);
+    if !all_finite(&t) || !all_finite(&w.centring.centre) || !all_finite(&w.centring.scale) {
+        return Err(Error::Domain);
+    }
+    if all - all != 0.0 {
+        return Err(Error::Domain);
+    }
+    let table = assemble(t, rows, cols);
+    let mut own = w;
+    let centring = mem_replace(&mut own.centring, nothing());
+    let spread = mem_replace(&mut own.spread, vec_new());
+    Ok(
+        Prepared {
+            table: table,
+            centring: centring,
+            spread: spread,
+            total: all,
+            constant: constant,
+        },
+    )
+}
+
+pub fn nothing() -> Centring {
+    Centring { centre: vec_new(), rest: vec_new(), scale: vec_new() }
+}
+
+pub fn prepare(x: &Matrix, centre: bool, scale: bool, divisor: f64) -> Result<Prepared, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if x.rows == 0 || !(divisor > 0.0) || !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut t = ml_vec::copied::<f64>(&x.data)?;
+    let mut w = work(x.cols)?;
+    let constant = fill_work(&mut t, x.rows, x.cols, centre, scale, divisor, &mut w)?;
+    if t.len() != x.data.len() {
+        return Err(Error::Shape);
+    }
+    finished(t, w, constant, x.rows, x.cols)
+}
+
+/// Whether there are numbers for `cols` columns.
+fn fits(c: &Centring, cols: usize) -> bool
+    ensures result ==> centring_of(c, cols as int)
+{
+    c.centre.len() == cols && c.rest.len() == cols && c.scale.len() == cols
+}
+
+fn apply_rows(t: &mut [f64], rows: usize, cols: usize, centre: &[f64], rest: &[f64], scale: &[f64])
+    requires t.len() == rows * cols && centre.len() == cols && rest.len() == cols
+    requires scale.len() == cols
+    ensures t.len() == old(t).len()
+{
+    subtract_rows(&mut t, rows, cols, &centre, &rest);
+    divide_rows(&mut t, rows, cols, &scale);
+}
+
+pub fn apply(c: &Centring, x: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) || !fits(&c, x.cols) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut t = copied(&x)?;
+    apply_rows(&mut t.data, x.rows, x.cols, &c.centre, &c.rest, &c.scale);
+    proof {
+        assert shaped(t, x.rows as int, x.cols as int);
+    }
+    Ok(t)
+}
+
+/// `t[j] = (t[j] * scale[j] + rest[j]) + centre[j]`.
+fn put_back(t: &mut [f64], centre: &[f64], rest: &[f64], scale: &[f64])
+    ensures t.len() == old(t).len()
+{
+    let n = t.len();
+    if centre.len() != n || rest.len() != n || scale.len() != n {
+        return;
+    }
+    for j in 0..n {
+        t[j] = (t[j] * scale[j] + rest[j]) + centre[j];
+    }
+}
+
+fn restore_rows(
+    t: &mut [f64],
+    rows: usize,
+    cols: usize,
+    centre: &[f64],
+    rest: &[f64],
+    scale: &[f64],
+)
+    requires t.len() == rows * cols && centre.len() == cols && rest.len() == cols
+    requires scale.len() == cols
+    ensures t.len() == old(t).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        put_back(&mut t[i * cols..i * cols + cols], &centre, &rest, &scale);
+    }
+}
+
+pub fn restore(c: &Centring, t: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&t) || !fits(&c, t.cols) {
+        return Err(Error::Shape);
+    }
+    let mut x = copied(&t)?;
+    restore_rows(&mut x.data, t.rows, t.cols, &c.centre, &c.rest, &c.scale);
+    proof {
+        assert shaped(x, t.rows as int, t.cols as int);
+    }
+    Ok(x)
+}

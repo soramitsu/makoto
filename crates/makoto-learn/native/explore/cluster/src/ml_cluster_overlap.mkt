@@ -1,0 +1,191 @@
+use ml_cluster::is_labelling;
+use ml_sort::sort;
+use ml_vec::{filled, product, push};
+
+fn count(v: &mut [usize], i: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = v[i] +% 1;
+    }
+}
+
+/// Write the pair of labels of each row without noise as one number, and count the sizes.
+/// The result is how many there are.
+fn pair_up(
+    a: &[usize],
+    b: &[usize],
+    keys: &mut [usize],
+    first_sizes: &mut [usize],
+    second_sizes: &mut [usize],
+) -> usize
+    requires a.len() == b.len() && keys.len() == a.len()
+    ensures keys.len() == old(keys).len()
+    ensures first_sizes.len() == old(first_sizes).len()
+    ensures second_sizes.len() == old(second_sizes).len()
+    ensures result <= keys.len()
+{
+    let rows = first_sizes.len();
+    let cols = second_sizes.len();
+    let mut n: usize = 0;
+    for i in 0..a.len()
+        invariant n <= i
+        invariant keys.len() == a.len()
+        invariant first_sizes.len() == old(first_sizes).len()
+        invariant second_sizes.len() == old(second_sizes).len()
+    {
+        let x = a[i];
+        let y = b[i];
+        if x < rows && y < cols {
+            keys[n] = x *% cols +% y;
+            n = n + 1;
+            count(&mut first_sizes, x);
+            count(&mut second_sizes, y);
+        }
+    }
+    n
+}
+
+/// The end of the run of equal keys that begins at `from`.
+fn run_end(keys: &[usize], from: usize) -> usize
+    requires from < keys.len()
+    ensures from < result && result <= keys.len()
+{
+    let mut to: usize = from + 1;
+    while to < keys.len() && keys[to] == keys[from]
+        invariant from < to && to <= keys.len()
+        decreases keys.len() - to
+    {
+        to = to + 1;
+    }
+    to
+}
+
+/// The cells in three lists of equal length.
+struct Cells {
+    first: Vec<usize>,
+    second: Vec<usize>,
+    common: Vec<usize>,
+}
+
+/// A cell for each run of equal keys.
+fn cells(keys: &[usize], cols: usize) -> Result<Cells, Error>
+    uses alloc
+    requires cols > 0
+{
+    let mut first: Vec<usize> = vec_new();
+    let mut second: Vec<usize> = vec_new();
+    let mut common: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    while at < keys.len()
+        invariant at <= keys.len()
+        decreases keys.len() - at
+    {
+        let to = run_end(&keys, at);
+        push(&mut first, keys[at] / cols)?;
+        push(&mut second, keys[at] % cols)?;
+        push(&mut common, to - at)?;
+        at = to;
+    }
+    Ok(Cells { first: first, second: second, common: common })
+}
+
+/// Sort the first `n` keys and collect their cells.
+fn collect(keys: &mut [usize], n: usize, cols: usize) -> Result<Cells, Error>
+    uses alloc
+    requires n <= keys.len()
+{
+    if cols == 0 {
+        return Ok(Cells { first: vec_new(), second: vec_new(), common: vec_new() });
+    }
+    sort::<usize>(&mut keys[0..n])?;
+    cells(&keys[0..n], cols)
+}
+
+fn joined(
+    c: Cells,
+    first_sizes: Vec<usize>,
+    second_sizes: Vec<usize>,
+    used: usize,
+    left_out: usize,
+) -> Overlap
+    ensures result.first_sizes.len() == first_sizes.len()
+    ensures result.second_sizes.len() == second_sizes.len()
+{
+    let mut own = c;
+    let first = mem_replace(&mut own.first, vec_new());
+    let second = mem_replace(&mut own.second, vec_new());
+    let common = mem_replace(&mut own.common, vec_new());
+    Overlap {
+        first: first,
+        second: second,
+        common: common,
+        first_sizes: first_sizes,
+        second_sizes: second_sizes,
+        used: used,
+        left_out: left_out,
+    }
+}
+
+/// `overlap` for labels that are known to be good.
+fn tabulated(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Result<Overlap, Error>
+    uses alloc
+    requires a.len() == b.len()
+    ensures match result {
+        Ok(t) => t.first_sizes.len() == a_count && t.second_sizes.len() == b_count,
+        Err(_) => true,
+    }
+{
+    let mut first_sizes = filled(a_count, 0usize)?;
+    let mut second_sizes = filled(b_count, 0usize)?;
+    let mut keys = filled(a.len(), 0usize)?;
+    let used = pair_up(&a, &b, &mut keys, &mut first_sizes, &mut second_sizes);
+    let c = collect(&mut keys, used, b_count)?;
+    Ok(joined(c, first_sizes, second_sizes, used, a.len() - used))
+}
+
+/// Whether the labels can be compared.
+fn refusal(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Option<Error>
+    ensures match result {
+        Some(_) => true,
+        None => a.len() == b.len(),
+    }
+{
+    if a.len() != b.len() {
+        return Some(Error::Shape);
+    }
+    if a.len() > MOST || product(a_count, b_count) == None {
+        return Some(Error::Limit);
+    }
+    if !is_labelling(&a, a_count) || !is_labelling(&b, b_count) {
+        return Some(Error::Domain);
+    }
+    None
+}
+
+pub fn overlap(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Result<Overlap, Error> {
+    match refusal(&a, a_count, &b, b_count) {
+        Some(e) => Err(e),
+        None => tabulated(&a, a_count, &b, b_count),
+    }
+}
+
+/// How many sizes are not 0.
+fn occupied(sizes: &[usize]) -> usize
+    ensures result <= sizes.len()
+{
+    let mut n: usize = 0;
+    for i in 0..sizes.len()
+        invariant n <= i
+    {
+        if sizes[i] > 0 {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+pub fn same_partition(t: &Overlap) -> bool {
+    let cells = t.common.len();
+    occupied(&t.first_sizes) == cells && occupied(&t.second_sizes) == cells
+}

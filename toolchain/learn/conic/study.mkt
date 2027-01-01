@@ -1,0 +1,359 @@
+// Compare the conic learner with the earlier geometry learner on known
+// boundaries. Each search ends before its prefixes are scored, and the
+// samplers see one zero or one for each point they ask for.
+//
+// By default four byte grids and 92 grids of 32 by 32 are scored at several
+// probe limits. --holdout uses 32 other byte grids. --paths prints every
+// prefix and its fitted curve on the four packaged examples.
+mod curve;
+mod report;
+mod heap;
+mod real;
+mod forms;
+mod cuts;
+mod views;
+mod tree;
+use curve::Cut;
+use curve::Search;
+use forms::Form;
+use tree::Node;
+
+const CAPS: [usize; 11] = [8, 9, 10, 11, 12, 16, 20, 24, 32, 48, 64];
+const BYTE_CAPS: [usize; 9] = [16, 20, 24, 28, 32, 36, 40, 48, 64];
+
+const ACTIVE: usize = 0;
+const FIT_ONLY: usize = 1;
+const PREVIOUS: usize = 2;
+
+// The label is one where a*u*u + b*u*v + c*v*v exceeds `over`, with u and v
+// measured from (h, k). A band also needs the score to stay below `under`,
+// and a fourth power adds the squares of both squares. A spike is one point.
+#[derive(Copy)]
+struct Shape { h: i64, k: i64, a: i64, b: i64, c: i64, over: i64, band: i64, kind: usize, flip: bool }
+
+const QUADRATIC: usize = 0;
+const BAND: usize = 1;
+const FOURTH: usize = 2;
+const SPIKE: usize = 3;
+
+fn shape(h: i64, k: i64, a: i64, b: i64, c: i64, over: i64) -> Shape {
+    Shape { h: h, k: k, a: a, b: b, c: c, over: over, band: 0, kind: QUADRATIC, flip: false }
+}
+
+fn turned(s: Shape, flip: bool) -> Shape {
+    Shape { h: s.h, k: s.k, a: s.a, b: s.b, c: s.c, over: s.over, band: s.band, kind: s.kind, flip: flip }
+}
+
+fn special(h: i64, k: i64, over: i64, band: i64, kind: usize) -> Shape {
+    Shape { h: h, k: k, a: 1, b: 0, c: 1, over: over, band: band, kind: kind, flip: false }
+}
+
+fn label(s: &Shape, x: i64, y: i64) -> u64 {
+    let u = x - s.h;
+    let v = y - s.k;
+    let score = s.a * u * u + s.b * u * v + s.c * v * v;
+    let mut inside = score > s.over;
+    if s.kind == BAND { inside = score >= s.over && score <= s.band; }
+    if s.kind == FOURTH { inside = u * u * u * u + v * v * v * v > s.over; }
+    if s.kind == SPIKE { inside = u == 0 && v == 0; }
+    if inside != s.flip { 1 } else { 0 }
+}
+
+// Small grids list y fastest and byte grids x fastest, the two orders in
+// which the earlier learner and the package command listed their pools.
+fn pool(side: usize, out: &mut Vec<u64>) uses alloc {
+    assert vec_try_reserve(&mut out, side * side);
+    for i in 0usize..side * side {
+        vec_push(&mut out, if side == 256 { i as u64 } else { curve::pack(i / side, i % side) });
+    }
+}
+
+fn numbers(count: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn mark(s: &Shape, points: &[u64], labels: &mut [u64]) {
+    for i in 0usize..points.len() { labels[i] = label(&s, (points[i] % 256) as i64, (points[i] / 256) as i64); }
+}
+
+// The measured points and their labels, in order.
+fn gather(points: &[u64], labels: &[u64], order: &[usize], count: usize, x: &mut Vec<u64>, y: &mut Vec<u64>) uses alloc {
+    assert vec_try_reserve(&mut x, count) && vec_try_reserve(&mut y, count);
+    for i in 0usize..count {
+        vec_push(&mut x, points[order[i]]);
+        vec_push(&mut y, labels[order[i]]);
+    }
+}
+
+fn wrong_curve(points: &[u64], labels: &[u64], cut: &Cut) -> usize {
+    if cut.kind == curve::NO_FIT { return curve::NONE; }
+    let mut wrong = 0usize;
+    for i in 0usize..points.len() { if curve::predict(&cut, points[i]) != labels[i] { wrong += 1; } }
+    wrong
+}
+
+// The geometry learner takes rows of shifted values.
+fn rows(points: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, 2 * points.len());
+    for i in 0usize..points.len() {
+        vec_push(&mut out, report::encoded((points[i] % 256) as i64));
+        vec_push(&mut out, report::encoded((points[i] / 256) as i64));
+    }
+    out
+}
+
+fn wrong_tree(points: &[u64], labels: &[u64], x: &[u64], y: &[u64]) -> usize uses alloc {
+    let mut forms: Vec<Form> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let measured = rows(&x);
+    if !tree::fit(&measured, 2, &y, &mut forms, &mut nodes) { return curve::NONE; }
+    let pool = rows(&points);
+    let mut wrong = 0usize;
+    for i in 0usize..points.len() { if tree::predict(&forms, &nodes, &pool, 2 * i) != labels[i] { wrong += 1; } }
+    wrong
+}
+
+fn score(side: usize, points: &[u64], labels: &[u64], order: &[usize], count: usize, policy: usize) -> usize uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    gather(&points, &labels, &order, count, &mut x, &mut y);
+    if policy == PREVIOUS { return wrong_tree(&points, &labels, &x, &y); }
+    let lead = curve::lead(count);
+    let cut = curve::fit(side, side, &x, &y, lead);
+    wrong_curve(&points, &labels, &cut)
+}
+
+fn comma() uses io { print_str(","); }
+
+fn row(name: &[u8], id: usize, side: usize, policy: usize, cap: usize, count: usize) uses io {
+    print_bytes(&name);
+    comma();
+    print_uint(id as u64);
+    comma();
+    print_uint(side as u64);
+    if policy == ACTIVE { print_str(",active,"); }
+    else if policy == FIT_ONLY { print_str(",fit_only,"); }
+    else { print_str(",previous,"); }
+    print_uint(cap as u64);
+    comma();
+    print_uint(count as u64);
+}
+
+fn tail(remaining: usize, wrong: usize) uses io {
+    if remaining != curve::NONE { print_uint(remaining as u64); }
+    comma();
+    if wrong != curve::NONE { print_uint(wrong as u64); }
+    print_str("\n");
+}
+
+fn cap_at(side: usize, i: usize) -> usize { if side == 256 { BYTE_CAPS[i] } else { CAPS[i] } }
+
+fn active(name: &[u8], id: usize, side: usize, points: &[u64], labels: &[u64], known: bool) uses alloc, io {
+    let mut s = curve::start(side, side, &points, 64);
+    while s.stop == curve::ASKING {
+        let at = s.next;
+        curve::tell(&mut s, labels[at]);
+    }
+    let total = s.order.len();
+    let caps = if side == 256 { 9usize } else { 11 };
+    let mut last = 0usize;
+    let mut wrong = curve::NONE;
+    for i in 0usize..caps {
+        let cap = cap_at(side, i);
+        let count = if cap < total { cap } else { total };
+        let ended = count == total;
+        if count != last { wrong = score(side, &points, &labels, &s.order, count, ACTIVE); }
+        last = count;
+        // Agreement holds within the family. Only a boundary outside it
+        // may still be wrong somewhere.
+        if ended && s.stop == curve::AGREEMENT && known { assert wrong == 0; }
+        row(&name, id, side, ACTIVE, cap, count);
+        if !ended || s.stop == curve::BUDGET { print_str(",budget,"); }
+        else if s.stop == curve::AGREEMENT { print_str(",agreement,"); }
+        else { print_str(",infeasible,"); }
+        tail(if s.stop == curve::INFEASIBLE { curve::NONE } else { s.remaining[count - 1] }, wrong);
+    }
+}
+
+// Ask as the geometry learner does, and return why it stopped.
+fn previous(points: &[u64], labels: &[u64], order: &mut Vec<usize>) -> usize uses alloc {
+    let pool = rows(&points);
+    let mut s = cuts::start(&pool, 2, 64);
+    while s.stop == cuts::ASKING {
+        let answer = labels[s.next];
+        cuts::tell(&mut s, &pool, answer);
+    }
+    assert vec_try_reserve(&mut order, 64);
+    if s.stop != cuts::INTERPOLATION {
+        for i in 0usize..s.order.len() { vec_push(&mut order, s.order[i]); }
+        return s.stop;
+    }
+    let mut v = views::resume(&pool, 2, 64, &s.order, &s.outputs);
+    while v.next != forms::NONE {
+        let answer = labels[v.next];
+        views::tell(&mut v, answer);
+    }
+    for i in 0usize..v.order.len() { vec_push(&mut order, v.order[i]); }
+    s.stop
+}
+
+fn earlier(name: &[u8], id: usize, side: usize, points: &[u64], labels: &[u64]) uses alloc, io {
+    let mut order: Vec<usize> = vec_new();
+    let stop = previous(&points, &labels, &mut order);
+    let total = order.len();
+    let mut last = 0usize;
+    let mut wrong = [0usize; 3];
+    for i in 0usize..11 {
+        let cap = cap_at(side, i);
+        let count = if cap < total { cap } else { total };
+        for policy in 1usize..3 {
+            if count != last { wrong[policy] = score(side, &points, &labels, &order, count, policy); }
+            row(&name, id, side, policy, cap, count);
+            if count != total || stop == cuts::BUDGET { print_str(",budget,"); }
+            else if stop == cuts::AGREEMENT { print_str(",agreement,"); }
+            else { print_str(",interpolation,"); }
+            tail(curve::NONE, wrong[policy]);
+        }
+        last = count;
+    }
+}
+
+// Every prefix with at least two probes and the curve fitted to it.
+fn path(name: &[u8], points: &[u64], labels: &[u64]) uses alloc, io {
+    let mut s = curve::start(256, 256, &points, 64);
+    while s.stop == curve::ASKING {
+        let at = s.next;
+        curve::tell(&mut s, labels[at]);
+    }
+    for count in 2usize..s.order.len() + 1 {
+        let mut x: Vec<u64> = vec_new();
+        let mut y: Vec<u64> = vec_new();
+        gather(&points, &labels, &s.order, count, &mut x, &mut y);
+        let lead = curve::lead(count);
+        let cut = curve::fit(256, 256, &x, &y, lead);
+        assert cut.kind == curve::CONIC;
+        print_bytes(&name);
+        comma();
+        print_uint(count as u64);
+        comma();
+        print_uint(x[count - 1] % 256);
+        comma();
+        print_uint(x[count - 1] / 256);
+        comma();
+        print_int(cut.x);
+        comma();
+        print_int(cut.y);
+        comma();
+        print_int(cut.a);
+        comma();
+        print_int(cut.b);
+        comma();
+        print_int(cut.c);
+        comma();
+        print_int(cut.threshold);
+        comma();
+        print_uint(cut.below);
+        comma();
+        print_uint(cut.above);
+        comma();
+        print_uint(wrong_curve(&points, &labels, &cut) as u64);
+        print_str("\n");
+    }
+}
+
+const GRID: usize = 0;
+const HOLDOUT: usize = 1;
+const PATHS: usize = 2;
+
+// One pool serves every grid of the same size.
+struct Bench { side: usize, points: Vec<u64>, labels: Vec<u64>, paths: bool }
+
+fn bench(side: usize, paths: bool) -> Bench uses alloc {
+    let mut points: Vec<u64> = vec_new();
+    pool(side, &mut points);
+    let labels = numbers(side * side);
+    Bench { side: side, points: points, labels: labels, paths: paths }
+}
+
+fn check(b: &mut Bench, name: &[u8], id: usize, s: Shape) uses alloc, io {
+    mark(&s, &b.points, &mut b.labels);
+    if b.paths { path(&name, &b.points, &b.labels); return; }
+    active(&name, id, b.side, &b.points, &b.labels, s.kind == QUADRATIC);
+    if b.side != 256 { earlier(&name, id, b.side, &b.points, &b.labels); }
+}
+
+fn holdout(b: &mut Bench) uses alloc, io {
+    for i in 0usize..8 {
+        let j = i as i64;
+        let h = 33 + (61 * j + 14) % 189;
+        let k = 33 + (107 * j + 96) % 189;
+        let r = 27 + (43 * j + 21) % 67;
+        let odd = i % 2 == 1;
+        check(&mut b, b"circle", i, turned(shape(h, k, 1, 0, 1, r * r), odd));
+        check(&mut b, b"oval", i, turned(shape(h, k, 2, 0, 3, r * r), odd));
+        check(&mut b, b"cross", i, turned(shape(h, k, 3, -2, 1, r * r), odd));
+        check(&mut b, b"indefinite", i, turned(shape(h, k, 2, 1, -2, r * (j - 3) * 11), odd));
+    }
+}
+
+fn examples(b: &mut Bench) uses alloc, io {
+    check(&mut b, b"disk", 0, shape(113, 137, 1, 0, 1, 4489));
+    check(&mut b, b"ellipse", 0, shape(144, 99, 1, 0, 3, 6889));
+    check(&mut b, b"rotated", 0, shape(101, 146, 2, 1, 1, 6241));
+    check(&mut b, b"saddle", 0, shape(117, 131, 0, 1, 0, 2304));
+}
+
+fn small(b: &mut Bench) uses alloc, io {
+    for i in 0usize..15 {
+        let r = (i as i64) + 1;
+        check(&mut b, b"centered", i, shape(15, 15, 1, 0, 1, r * r));
+    }
+    for i in 0usize..16 {
+        let j = i as i64;
+        let h = 5 + 7 * j % 22;
+        let k = 5 + 13 * j % 22;
+        let r = 4 + 7 * j % 10;
+        check(&mut b, b"shifted", i, shape(h, k, 1, 0, 1, r * r));
+        check(&mut b, b"axis_ellipse", i, turned(shape(h, k, 1, 0, 2 + j % 3, r * r), true));
+        check(&mut b, b"tilted", i, shape(h, k, 2 + j % 2, 1 - 2 * (j % 2), 2, r * r));
+        check(&mut b, b"hyperbola", i, shape(h, k, 0, 1, 0, 3 * j - 20));
+    }
+    for i in 0usize..6 {
+        let r = (i as i64) + 6;
+        check(&mut b, b"ring", i, special(15, 15, (r - 2) * (r - 2), r * r, BAND));
+        check(&mut b, b"power4", i, special(15, 15, r * r * r * r, 0, FOURTH));
+    }
+    check(&mut b, b"spike", 0, special(7, 17, 0, 0, SPIKE));
+}
+
+fn mode() -> usize uses env {
+    let mut arg = [0u8; 16];
+    let n = os_arg(1, &mut arg);
+    if n == -2 { return GRID; }
+    let mut extra = [0u8; 1];
+    if n <= 0 || os_arg(2, &mut extra) != -2 { return curve::NONE; }
+    if std::bytes::equal(&arg[0..n as usize], b"--holdout") { return HOLDOUT; }
+    if std::bytes::equal(&arg[0..n as usize], b"--paths") { return PATHS; }
+    curve::NONE
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let wanted = mode();
+    if wanted == curve::NONE {
+        eprint_bytes(b"usage: study [--holdout | --paths]\n");
+        return 2;
+    }
+    if wanted == PATHS { print_str("family,queries,last_x,last_y,h,k,a,b,c,threshold,below,above,errors\n"); }
+    else { print_str("family,id,side,policy,cap,queries,stop,centers,errors\n"); }
+    let mut bytes = bench(256, wanted == PATHS);
+    if wanted == HOLDOUT { holdout(&mut bytes); return 0; }
+    examples(&mut bytes);
+    if wanted == PATHS { return 0; }
+    let mut grid = bench(32, false);
+    small(&mut grid);
+    0
+}

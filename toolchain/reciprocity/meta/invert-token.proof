@@ -1,0 +1,48 @@
+; Once a delimiter or the end of the input follows a spelling,
+; all successful scans return exactly its span and its byte-list name.
+(def ItScan (-> ByteStream BiI BiI BiI MdName Prop)
+  (fn s ByteStream z BiI i BiI j BiI n MdName
+    (Pi a BiI b BiI (-> (BlWord s z i a b)
+      (And (BiEq i a) (And (BiEq j b) (Pi m MdName (-> (BnSlice s a b m) (BiSame n m)))))))))
+(def ItToken (-> ByteStream BiI BiI BiI MdName Prop)
+  (fn s ByteStream z BiI i BiI j BiI n MdName
+    (And (IyLetter (s i)) (And (BiLt i j) (ItScan s z i j n)))))
+(thm ItScanned
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI n MdName
+    (-> (BiNat i) (BiNat z) (IyLetter (s i)) (BiLt i j)
+        (BlInterval s i j IwPlain) (BnSlice s i j n) (BlEnd s z j BlDelimiter)
+        (ItToken s z i j n))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI n MdName
+      ni (BiNat i) nz (BiNat z) head (IyLetter (s i)) lt (BiLt i j)
+      all (BlInterval s i j IwPlain) text (BnSlice s i j n) end (BlEnd s z j BlDelimiter)
+    (let visible (left (BlVisible (s i)) (IwPlain (s i)) head)
+    (let scan (ItScan s z i j n)
+      (pair (IyLetter (s i)) (And (BiLt i j) scan) head
+        (pair (BiLt i j) scan lt
+          (fn a BiI b BiI word (BlWord s z i a b)
+            (let start (IzStill s z i a visible
+              (left (BlSkip s z i a) (And (BlBody s z a b) (BiNe b a)) word))
+            (let stop (IwEnd inj sep s z i j b ni nz all end
+              (BiSym i a start (fn k BiI (BlWord s z i k b)) word))
+            (let same (Pi m MdName (-> (BnSlice s a b m) (BiSame n m)))
+              (pair (BiEq i a) (And (BiEq j b) same) start
+                (pair (BiEq j b) same stop
+                  (fn m MdName slice (BnSlice s a b m)
+                    (BnUnique inj sep s i j n m ni text
+                      (BiSym j b stop (fn k BiI (BnSlice s i k m))
+                        (BiSym i a start (fn k BiI (BnSlice s k b m)) slice))))))))))))))))
+(def ItBoundary (-> IlText Prop)
+  (fn t IlText (Pi s ByteStream i BiI z BiI (-> (t s i z) (BlEnd s z i BlDelimiter)))))
+(thm ItEof (ItBoundary IlEnd)
+  (fn s ByteStream i BiI z BiI (inl (BiEq i z) (And (BiLt i z) (BlDelimiter (s i))))))
+(thm ItRead
+  (-> BiInj BiSep (Pi w IbWord n MdName s ByteStream i BiI z BiI t IlText
+    (-> (ItSpells w n) (ItBoundary t) (BiNat i) (BiNat z) (w t s i z)
+      (Pi p Prop (-> (Pi j BiI (-> (ItToken s z i j n) (t s j z) p)) p)))))
+  (fn inj BiInj sep BiSep w IbWord n MdName s ByteStream i BiI z BiI t IlText
+      spell (ItSpells w n) bound (ItBoundary t) ni (BiNat i) nz (BiNat z)
+      obs (w t s i z) p Prop give (Pi j BiI (-> (ItToken s z i j n) (t s j z) p))
+    (spell s i z t obs p
+      (fn j BiI head (IyLetter (s i)) lt (BiLt i j) all (BlInterval s i j IwPlain)
+          slice (BnSlice s i j n) rest (t s j z)
+        (give j (ItScanned inj sep s z i j n ni nz head lt all slice (bound s j z rest)) rest)))))

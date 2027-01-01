@@ -1,0 +1,96 @@
+use ml_count_search::{done, search, told};
+use ml_extended::{exactly, log1p_extended, logarithm, negated, rounded, whole};
+use ml_family_parts::{arrival, survival};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_div, pair_mul, two_sum};
+
+const TWO_53: u64 = 9007199254740992;
+
+/// The bound keeps `sf(2^53)` below e^-900, so that no count above 2^53 matters.
+fn valid(p: f64) -> bool {
+    p >= 1e-13 && p <= 1.0
+}
+
+/// `-k ln(1 - p)`.
+fn hazard(k: u64, p: f64) -> Pair {
+    let n: f64 = k as% f64;
+    pair_mul(negated(log1p_extended(exactly(-p))), exactly(n))
+}
+
+pub fn mass(k: u64, p: f64) -> Tail {
+    if k == 0 {
+        return Tail { log: exactly(0.0), factor: exactly(p) };
+    }
+    if p == 1.0 || k > TWO_53 {
+        return whole(false);
+    }
+    Tail { log: negated(hazard(k, p)), factor: exactly(p) }
+}
+
+pub fn tail(k: u64, p: f64, upper: bool) -> Tail {
+    if p == 1.0 || k >= TWO_53 {
+        return whole(!upper);
+    }
+    let t = hazard(k + 1, p);
+    if upper { survival(t) } else { arrival(t, exactly(0.0)) }
+}
+
+pub fn pmf(k: u64, p: f64) -> f64 {
+    if valid(p) { rounded(mass(k, p)) } else { NAN }
+}
+
+pub fn ln_pmf(k: u64, p: f64) -> f64 {
+    if valid(p) { logarithm(mass(k, p)) } else { NAN }
+}
+
+pub fn cdf(k: u64, p: f64) -> f64 {
+    if valid(p) { rounded(tail(k, p, false)) } else { NAN }
+}
+
+pub fn sf(k: u64, p: f64) -> f64 {
+    if valid(p) { rounded(tail(k, p, true)) } else { NAN }
+}
+
+/// The least `k` whose tail is on the right side of `q`.
+fn least(q: f64, p: f64, upper: bool) -> f64 {
+    if !(valid(p) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 || p == 1.0 {
+        return if p < 1.0 && (q == 0.0) == upper { INFINITY } else { 0.0 };
+    }
+    let depth = if upper { ml_log::ln(q) } else { ml_log::log1p(-q) };
+    let mut s = search(depth / ml_log::log1p(-p) - 1.0, TWO_53 as f64);
+    for _step in 0..120u32 {
+        if done(s) {
+            break;
+        }
+        let t = rounded(tail(s.at as% u64, p, upper));
+        s = told(s, if upper { t <= q } else { t >= q });
+    }
+    s.at
+}
+
+pub fn quantile(q: f64, p: f64) -> f64 {
+    least(q, p, false)
+}
+
+pub fn sf_quantile(q: f64, p: f64) -> f64 {
+    least(q, p, true)
+}
+
+pub fn mean(p: f64) -> f64 {
+    if !valid(p) {
+        return NAN;
+    }
+    let m = pair_div(two_sum(1.0, -p), exactly(p));
+    m.hi + m.lo
+}
+
+pub fn variance(p: f64) -> f64 {
+    if !valid(p) {
+        return NAN;
+    }
+    let v = pair_div(pair_div(two_sum(1.0, -p), exactly(p)), exactly(p));
+    v.hi + v.lo
+}

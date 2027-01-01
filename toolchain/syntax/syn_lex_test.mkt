@@ -1,0 +1,141 @@
+// The length limit of byte strings, which counts decoded bytes.
+use syn_codes::put;
+
+fn string(piece: &[u8], n: usize, tail: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"b\"");
+    for i in 0usize..n { put(&mut out, &piece); }
+    put(&mut out, &tail);
+    out
+}
+
+// The text is one bad token with one diagnostic.
+fn refused(text: &[u8], code: &[u8]) uses alloc {
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &text, 1);
+    assert diag::count(&list) == 1 && diag::has_code(&list, 0, &code);
+    assert syn_lex::kind(&t, 0) == syn_lex::ERROR && syn_lex::hi(&t, 0) == text.len();
+}
+
+#[test]
+fn the_first_error_after_the_limit_wins() uses alloc {
+    let long = string(b"\xf0\x9f\x8c\xb1", 65536, b"\\xFF\\n\"");
+    refused(&long, b"E0010");
+    let escape = string(b"\xf0\x9f\x8c\xb1", 65536, b"\\xFF\\n\\q\\xQQ\"");
+    refused(&escape, b"E0008");
+    // The label is at the first bad escape.
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &escape, 1);
+    assert syn_lex::count(&t) == 2;
+    let mut files = diag::sources();
+    let _ = diag::add_source(&mut files, b"x", b"");
+    let id = diag::add_source(&mut files, b"y", &escape);
+    assert id == 1;
+    let mut json: Vec<u8> = vec_new();
+    diag::write_json(&mut json, &list, 0, &files, b"");
+    // After `b`, the quote, 65536 scalars and two escapes of six characters.
+    let part = b"\"labels\":[{\"location\":{\"column\":65545,";
+    let mut found = false;
+    for i in 0usize..json.len() - part.len() {
+        let mut k = 0usize;
+        while k < part.len() && json[i + k] == part[k] { k += 1; }
+        if k == part.len() { found = true; }
+    }
+    assert found;
+    let open = string(b"\xf0\x9f\x8c\xb1", 65536, b"\\xFF\\n\\q");
+    refused(&open, b"E0007");
+}
+
+#[test]
+fn the_limit_counts_decoded_bytes() uses alloc {
+    let text = string(b"a", 65534, b"\\xFF\"");
+    let mut tree = syn_ast::ast();
+    let mut list = diag::diagnostics();
+    let t = syn_lex::lex(&mut tree, &mut list, &text, 0);
+    assert diag::count(&list) == 0 && syn_lex::kind(&t, 0) == syn_lex::BYTES;
+    let bytes = syn_codes::text_of(&tree, syn_lex::text(&t, 0));
+    assert bytes.len() == 65535 && bytes[65534] == 255;
+    let long = string(b"a", 65534, b"\xc3\xa9\"");
+    refused(&long, b"E0010");
+}
+
+// The kind of the longest symbol that the text starts with.
+fn longest(text: &[u8]) -> usize uses alloc {
+    let mut best = 0usize;
+    let mut size = 0usize;
+    for kind in syn_lex::P_IFF..syn_lex::P_AS_WRAP {
+        let mut word: Vec<u8> = vec_new();
+        syn_lex::spell(&mut word, kind);
+        if word.len() <= size || word.len() > text.len() { continue; }
+        let mut same = true;
+        for i in 0usize..word.len() { if word[i] != text[i] { same = false; } }
+        if same { best = kind; size = word.len(); }
+    }
+    best
+}
+
+// Every symbol followed by every other one. `//` and `/*` begin comments.
+#[test]
+fn the_longest_symbol_wins() uses alloc {
+    let mut pairs = 0usize;
+    for first in syn_lex::P_IFF..syn_lex::P_AS_WRAP {
+        for second in syn_lex::P_IFF..syn_lex::P_AS_WRAP {
+            let mut text: Vec<u8> = vec_new();
+            syn_lex::spell(&mut text, first);
+            let own = text.len();
+            assert own > 0;
+            syn_lex::spell(&mut text, second);
+            if text[0] == 47 && (text[1] == 47 || text[1] == 42) { continue; }
+            let mut tree = syn_ast::ast();
+            let mut list = diag::diagnostics();
+            let t = syn_lex::lex(&mut tree, &mut list, &text, 0);
+            let kind = syn_lex::kind(&t, 0);
+            assert diag::count(&list) == 0 && kind == longest(&text);
+            assert syn_lex::hi(&t, 0) >= own;
+            pairs += 1;
+        }
+    }
+    assert pairs == 54 * 54 - 5;
+}
+
+fn decimal(value: u128) -> Vec<u8> uses alloc {
+    let names: [u8; 10] = b"0123456789";
+    let mut unit = 1u128;
+    while value / unit > 9 { unit = unit * 10; }
+    let mut out: Vec<u8> = vec_new();
+    while unit > 0 {
+        let d = (value / unit % 10) as usize;
+        put(&mut out, &names[d..d + 1]);
+        unit = unit / 10;
+    }
+    out
+}
+
+// Every beginning of the digits against machine arithmetic.
+fn converted(prefix: &[u8], digits: &[u8], radix: u128) uses alloc {
+    let mut value = 0u128;
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, &prefix);
+    for i in 0usize..digits.len() {
+        let c = digits[i];
+        put(&mut text, &digits[i..i + 1]);
+        let digit = if c >= 97 { c - 87 } else { c - 48 };
+        value = value * radix + digit as u128;
+        let mut tree = syn_ast::ast();
+        let mut list = diag::diagnostics();
+        let t = syn_lex::lex(&mut tree, &mut list, &text, 0);
+        assert diag::count(&list) == 0 && syn_lex::kind(&t, 0) == syn_lex::NUMBER;
+        let wanted = decimal(value);
+        assert syn_ast::text_is(&tree, syn_lex::text(&t, 0), &wanted);
+    }
+}
+
+#[test]
+fn numbers_of_every_length_are_converted() uses alloc {
+    converted(b"0x", b"f0e1d2c3b4a5968778695a4b3c2d1e0f", 16);
+    converted(b"0o", b"3777777777777777777777777777777777777777", 8);
+    converted(b"0b", b"10101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010", 2);
+    converted(b"", b"340282366920938463463374607431768211455", 10);
+}

@@ -1,0 +1,170 @@
+r#"pub fn derive_twice(sk: [u8; 32]) -> i64 {
+    let mut a: [u8; 32] = [0u8; 32];
+    let mut b: [u8; 32] = [20u8; 32];
+    let alias = sk;
+    let r1: i64 = os_x25519_public(&sk, &mut a);
+    let r2: i64 = os_x25519_public(&alias, &mut b);
+    if r1 >= 0 && r2 >= 0 {
+        assert a == b;
+    }
+    r1
+}
+"#
+r#"pub fn derive_twice(sk: [u8; 32]) -> i64
+    ensures (-4095 <= result && result <= -1) || result == 32;
+
+example derive_twice([1u8; 32]) == 32;
+example derive_twice([1u8; 32]) != 31;
+"#
+r#"
+fn keep(l: &mut [u8], r: &mut [u8])
+    ensures l@ == old(l)@ && r@ == old(r)@
+{}
+fn check_halves(v: &mut [u8], m: usize)
+    requires m <= v.len()
+    ensures v@.subrange(0, m) == old(v)@.subrange(0, m)
+    ensures v@.subrange(m, v.len()) == old(v)@.subrange(m, old(v).len())
+{
+    keep(&mut v[0..m], &mut v[m..v.len()]);
+}
+"#
+r#"#[derive(Copy)]
+struct Buffer { bytes: [u8; 65535] }
+
+spec fn last_byte(s: Buffer, left: int) -> int
+    requires 0 <= left && left <= 3
+    decreases left
+{
+    if left == 0 { s.bytes[65534] as int }
+    else {
+        last_byte(Buffer { bytes: s.bytes.update(65535 - left, 17u8) }, left - 1)
+    }
+}
+fn check_bytes() {
+    assert last_byte(Buffer { bytes: [5u8; 65535] }, 3) == 17;
+}
+"#
+r#"
+fn sample() -> u8 { 7 }
+fn flag() -> bool { false }
+#[test]
+fn check_sample() {
+    let x = sample();
+    assert x == 7;
+    let b = flag();
+    if b { assert false; }
+    assert true;
+}
+"#
+r#"
+#[contract_cases("(2) => (7)", "(3) => (7)")]
+fn sample(x: u8) -> u8 { 7 }
+#[contract_cases("(0) => ((),1)", "(1) => ((),2)")]
+fn advance(x: &mut u8) { if x < 2 { x = x + 1; } }
+#[test]
+fn check_sample() {
+    let x = sample(2);
+    assert x == 7;
+    if x != 7 { assert false; }
+    let mut y: u8 = 0;
+    let mut i: u8 = 0;
+    while i < 2
+        invariant i <= 2
+        decreases 2 - i
+    {
+        advance(&mut y);
+        assert y == 1 || y == 2;
+        i = i + 1;
+    }
+}
+"#
+r#"#[contract_cases("([1;2]) => (1)")]
+fn read(data: [u8; 2]) -> u8 { data[0] }
+#[test] fn reads() { let x = read([1, 1]); assert x == 1; }
+"#
+r#"
+fn choose(x: u8) -> u8 { if x == 254 { return 1; } x }
+fn apply(x: &mut u8) -> u8 {
+    let v = choose(x);
+    x = v;
+    9
+}
+"#
+r#"
+#[test]
+fn sample() {
+    let mut x: u8 = 42;
+    let y = apply(&mut x);
+    assert x == 42 && y == 9;
+}
+"#
+r#"
+fn inc(x: u32) -> u32 requires x < 1000 { x + 1 }
+fn advance(x: &mut u32) -> u32 requires x < 1000 {
+    if x == 0 { x = 17; return 9; }
+    let before = x;
+    x = inc(x);
+    before
+}
+"#
+r#"
+fn wrapper(x: &mut u32) -> u32
+    requires x < 1000
+    ensures old(x) == 0 ==> result == 9 && x == 17
+    ensures old(x) != 0 ==> result == old(x) && x == old(x) + 1
+{
+    advance(&mut x)
+}
+fn inspect(x: u32) requires x < 1000 {
+    let mut v = x;
+    let y = advance(&mut v);
+    if x > 0 {
+        assert y == x;
+        assert v == x + 1;
+    }
+}
+fn chain(x: u32) requires x > 0 && x < 999 {
+    let mut v = x;
+    advance(&mut v);
+    let again = advance(&mut v);
+    assert again == x + 1 && v == x + 2;
+}
+fn guarded(x: u32, active: bool) requires active ==> (x > 0 && x < 1000) {
+    let mut v = x;
+    if active { advance(&mut v); }
+    assert (active ==> v == x + 1) && (!active ==> v == x);
+}
+"#
+r#"
+fn incomplete(x: u8, slot: &mut u8) -> u8
+    ensures result == 1 || result == old(slot)
+{
+    many(x, &mut slot)
+}
+fn compare(x: u8, y: u8, a: &mut u8, b: &mut u8)
+    requires x == y && a == b
+{
+    let u = many(x, &mut a);
+    let v = many(y, &mut b);
+    assert u == v && a == b;
+}
+"#
+r#"
+fn take(a: &mut [u8]) requires a.len() > 0 {}
+fn test(q: &mut Vec<u8>) requires q.len() == 6 { take(&mut q[2..4]); }
+"#
+r#"
+struct Row { bytes: [u8; 6], flag: u8 }
+struct Pair { left: Row, right: Row }
+fn put(a: &mut [u8], b: &mut u8, c: &mut u8, d: &[u8])
+    requires a.len() > 0
+    requires d.len() > 0
+{
+    a[0] = d[0];
+    b = 8;
+    c = 9;
+}
+fn fan(p: &mut Pair) {
+    put(&mut p.left.bytes[0..2], &mut p.left.bytes[2], &mut p.right.flag, &p.right.bytes[0..2]);
+}
+"#

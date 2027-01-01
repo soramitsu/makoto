@@ -1,0 +1,121 @@
+// A prediction can answer only when it identifies a unique match.
+// Leave misses and the choice among equal keys to the original search.
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn identifier(name: &[u8]) -> bool {
+    lex::ident(&name,0) && lex::end(&name,0) == name.len()
+}
+
+pub fn body(data: &[u8], target: &[u8], teacher: &[u8], divisor: u64)
+    -> Option<Vec<u8>> uses alloc {
+    if divisor == 0 || divisor > 4294967295
+        || !identifier(&data) || !identifier(&target) || !identifier(&teacher)
+        || equal(&data,&target) || equal(&data,&teacher) || equal(&target,&teacher) {
+        return None;
+    }
+    // At most three of these four prefixes can already be bound.
+    let slots = b"k___";
+    for n in 1usize..5 {
+        if !equal(&slots[0..n],&data) && !equal(&slots[0..n],&target)
+            && !equal(&slots[0..n],&teacher) {
+            return render(&data,&target,&teacher,divisor,&slots[0..n]);
+        }
+    }
+    None
+}
+
+fn render(data: &[u8], target: &[u8], teacher: &[u8], divisor: u64, k: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\n    let ");
+    put(&mut out,&k);
+    put(&mut out,b" = (");
+    put(&mut out,&target);
+    put(&mut out,b" / ");
+    number(&mut out,divisor);
+    put(&mut out,b") as usize;\n    if ");
+    put(&mut out,&k);
+    put(&mut out,b" < ");
+    put(&mut out,&data);
+    put(&mut out,b".len() && ");
+    put(&mut out,&data);
+    put(&mut out,b"[");
+    put(&mut out,&k);
+    put(&mut out,b"] == ");
+    put(&mut out,&target);
+    put(&mut out,b" {\n        // Let the original search choose between duplicates.\n        if (");
+    put(&mut out,&k);
+    put(&mut out,b" == 0 || ");
+    put(&mut out,&data);
+    put(&mut out,b"[");
+    put(&mut out,&k);
+    put(&mut out,b" - 1] != ");
+    put(&mut out,&target);
+    put(&mut out,b") && (");
+    put(&mut out,&k);
+    put(&mut out,b" + 1 == ");
+    put(&mut out,&data);
+    put(&mut out,b".len() || ");
+    put(&mut out,&data);
+    put(&mut out,b"[");
+    put(&mut out,&k);
+    put(&mut out,b" + 1] != ");
+    put(&mut out,&target);
+    put(&mut out,b") {\n            return Some(");
+    put(&mut out,&k);
+    put(&mut out,b");\n        }\n    }\n    ");
+    put(&mut out,&teacher);
+    put(&mut out,b"(&");
+    put(&mut out,&data);
+    put(&mut out,b", ");
+    put(&mut out,&target);
+    put(&mut out,b")\n}");
+    finish(out)
+}
+
+#[test]
+fn both_neighbor_checks_short_circuit() uses alloc {
+    let expected = b"{\n    let k = (target / 1000) as usize;\n    if k < data.len() && data[k] == target {\n        // Let the original search choose between duplicates.\n        if (k == 0 || data[k - 1] != target) && (k + 1 == data.len() || data[k + 1] != target) {\n            return Some(k);\n        }\n    }\n    binary_search(&data, target)\n}";
+    let produced = body(b"data",b"target",b"binary_search",1000);
+    match produced {
+        Some(code) => { assert equal(&code,&expected); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn slot_preserves_all_three_bindings() uses alloc {
+    let expected = b"{\n    let k___ = (k_ / 4294967295) as usize;\n    if k___ < k.len() && k[k___] == k_ {\n        // Let the original search choose between duplicates.\n        if (k___ == 0 || k[k___ - 1] != k_) && (k___ + 1 == k.len() || k[k___ + 1] != k_) {\n            return Some(k___);\n        }\n    }\n    k__(&k, k_)\n}";
+    let produced = body(b"k",b"k_",b"k__",4294967295);
+    match produced {
+        Some(code) => { assert equal(&code,&expected); },
+        None => { assert false; },
+    }
+}
+
+fn refused(data: &[u8], target: &[u8], teacher: &[u8], divisor: u64) -> bool uses alloc {
+    let produced = body(&data,&target,&teacher,divisor);
+    match produced { Some(_) => false, None => true, }
+}
+
+#[test]
+fn reject_invalid_or_ambiguous_names_and_divisors() uses alloc {
+    assert refused(b"xs",b"q",b"search",0);
+    assert refused(b"xs",b"q",b"search",4294967296);
+    assert refused(b"xs",b"xs",b"search",1);
+    assert refused(b"xs",b"q",b"xs",1);
+    assert refused(b"xs",b"q",b"q",1);
+    assert refused(b"",b"q",b"search",1);
+    assert refused(b"xs",b"3q",b"search",1);
+    assert refused(b"_",b"q",b"search",1);
+    assert refused(b"xs",b"return",b"search",1);
+    assert refused(b"xs",b"q",b"module::search",1);
+    assert refused(b"xs[0]",b"q",b"search",1);
+    assert refused(b"xs",b"q); } //",b"search",1);
+    assert refused(b"xs",b"q",b"search\n",1);
+    assert !refused(b"_xs2",b"q",b"k",1);
+}

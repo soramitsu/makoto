@@ -1,0 +1,2683 @@
+// Checks of `ml_linalg`. Each factorization that works in blocks is compared with plain loops,
+// written here as the definition reads, and must give the same bits. Residuals are measured on
+// families of matrices with sums as accurate as twice the precision, and the largest of each
+// kind is printed. The program also prints small matrices with their results, and `verify.py`
+// compares those with exact arithmetic.
+//
+// With an argument the program also runs the large sizes. Without one it stays small enough
+// for the interpreter.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_tridiagonal;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_check::Report;
+use ml_eigen::Eigen;
+use ml_error::Error;
+use ml_least_squares::Fit;
+use ml_linalg::rank_tolerance;
+use ml_lu::Lu;
+use ml_matrix::{Matrix, assemble, copied, from_vec, identity, is_valid, shaped, transposed, zeros};
+use ml_matrix_cells::{cell_fits, swap_rows};
+use ml_matrix_product::multiply;
+use ml_qr::Qr;
+use ml_random::{Rng, next, seeded};
+use ml_sum::{Pair, accumulate_product, total};
+use ml_svd::Svd;
+use ml_svd_top::Top;
+use ml_vec::{filled, push, row_fits};
+use ml_vector::{add_scaled, all_finite, largest_abs, norm};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    // The argument is only a sign, but a path that does not fit would be an error.
+    let mut text: [u8; 1024] = [0; 1024];
+    let length = os_arg(1, &mut text);
+    let full = length != MISSING;
+    let mut r = Report::new();
+    r.expect("the argument can be read", length >= 0 || length == MISSING);
+    if full {
+        print_str("sizes: small and large");
+    } else {
+        print_str("sizes: small only, because there is no argument");
+    }
+    println();
+    let done = all(&mut r, full);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// What `os_arg` returns when there is no such argument.
+const MISSING: i64 = -2;
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut w = Worst {
+        lu: unseen(),
+        solve: 0.0,
+        many: 0.0,
+        inverse: 0.0,
+        cholesky: unseen(),
+        spd: 0.0,
+        qr: unseen(),
+        orthogonal: unseen(),
+        whole: unseen(),
+        gradient: 0.0,
+        exact: 0.0,
+        no_worse: 0.0,
+        cut: 0.0,
+    };
+    let small = [1usize, 2, 3, 5, 8, 13];
+    let large = [31usize, 32, 33, 63, 64, 65, 66, 100, 128, 129, 200];
+    let few = if full { small.len() } else { 4 };
+    for i in 0..few {
+        lu_checks(&mut r, &mut w, small[i])?;
+        cholesky_checks(&mut r, &mut w, small[i])?;
+    }
+    if full {
+        for i in 0..large.len() {
+            lu_checks(&mut r, &mut w, large[i])?;
+            cholesky_checks(&mut r, &mut w, large[i])?;
+        }
+    }
+    let small_rows = [1usize, 5, 1, 6, 4, 13, 8];
+    let small_cols = [1usize, 1, 5, 4, 6, 8, 13];
+    let few_rows = if full { small_rows.len() } else { 5 };
+    for i in 0..few_rows {
+        qr_checks(&mut r, &mut w, small_rows[i], small_cols[i])?;
+    }
+    if full {
+        let rows = [40usize, 33, 100, 65, 200, 50, 129, 200, 500];
+        let cols = [33usize, 40, 64, 65, 50, 200, 97, 200, 20];
+        for i in 0..rows.len() {
+            qr_checks(&mut r, &mut w, rows[i], cols[i])?;
+        }
+    }
+    worst(&mut r, &w);
+    lu_edges(&mut r)?;
+    cholesky_edges(&mut r)?;
+    qr_edges(&mut r)?;
+    fit_checks(&mut r)?;
+    fit_edges(&mut r)?;
+    dependent_checks(&mut r)?;
+    eigen_all(&mut r, full)?;
+    eigen_edges(&mut r)?;
+    svd_all(&mut r, full)?;
+    svd_edges(&mut r)?;
+    ties(&mut r)?;
+    if full {
+        rank_checks(&mut r)?;
+    }
+    // The interpreter takes minutes for the larger tables, so without an argument each list ends
+    // early. The tables that are left are the same.
+    tables(if full { 10 } else { 7 })?;
+    qr_tables()?;
+    fit_tables()?;
+    eigen_tables(if full { 5 } else { 3 })?;
+    svd_tables(if full { 6 } else { 4 })?;
+    bidiagonal_tables(if full { 6 } else { 2 })
+}
+
+/// The largest residual of each kind, in units of 2^-53 and relative to the norms.
+struct Worst {
+    lu: Sized,
+    solve: f64,
+    many: f64,
+    inverse: f64,
+    cholesky: Sized,
+    spd: f64,
+    qr: Sized,
+    orthogonal: Sized,
+    whole: Sized,
+    gradient: f64,
+    exact: f64,
+    no_worse: f64,
+    cut: f64,
+}
+
+fn worst(r: &mut Report, w: &Worst)
+    uses io
+{
+    sized(&mut r, "LU, |P A - L U| / (n |A|)", &w.lu, 2.0);
+    measured(&mut r, "LU solve, |b - A x| / (|A| |x|)", w.solve, 8.0);
+    measured(&mut r, "LU solve_many, the same", w.many, 8.0);
+    measured(&mut r, "LU inverse, |I - A X| / (n |A| |X|)", w.inverse, 2.0);
+    sized(&mut r, "Cholesky, |A - L L^T| / (n |A|)", &w.cholesky, 4.0);
+    measured(&mut r, "Cholesky solve, |b - A x| / (|A| |x|)", w.spd, 8.0);
+    sized(&mut r, "QR, |A P - Q R| / (n |A|)", &w.qr, 4.0);
+    sized(&mut r, "QR, |Q^T Q - I| / n", &w.orthogonal, 4.0);
+    sized(&mut r, "QR, the square Q applied and undone, |Q^T Q - I| / n", &w.whole, 8.0);
+    measured(&mut r, "least squares, |A^T (b - A x)| / (|A^T| (|b| + |A| |x|))", w.gradient, 64.0);
+    measured(&mut r, "least squares of A x0, |A x0 - A x| / (|A| |x|)", w.exact, 64.0);
+    measured(
+        &mut r,
+        "least squares of A x0, excess of |A x0 - A x| / what it may be, all columns kept",
+        w.no_worse,
+        1.0,
+    );
+    measured(&mut r, "least squares of A x0, the same with columns dropped", w.cut, 1.0);
+}
+
+/// Print a measurement and check it against a bound. `verify.py` turns the bits into decimals.
+fn measured(r: &mut Report, name: &[u8], value: f64, bound: f64)
+    uses io
+{
+    measured_as(&mut r, &name, "", value, bound);
+}
+
+fn measured_as(r: &mut Report, name: &[u8], class: &[u8], value: f64, bound: f64)
+    uses io
+{
+    print_str("measure ");
+    print_uint(f64_to_bits(value));
+    print_str(" ");
+    print_uint(f64_to_bits(bound));
+    print_str(" ");
+    print_bytes(&name);
+    print_bytes(&class);
+    println();
+    r.expect(&name, value <= bound);
+}
+
+/// The largest value of a measure for matrices of up to 13, up to 100 and more rows or columns,
+/// each divided by the larger of the two. -1 when there was none.
+struct Sized {
+    small: f64,
+    middle: f64,
+    large: f64,
+}
+
+fn unseen() -> Sized {
+    Sized { small: -1.0, middle: -1.0, large: -1.0 }
+}
+
+fn note(worst: &mut Sized, rows: usize, cols: usize, x: f64) {
+    let size = if rows < cols { cols } else { rows };
+    let share = x / size as% f64;
+    if size <= 13 {
+        raise(&mut worst.small, share);
+    } else if size <= 100 {
+        raise(&mut worst.middle, share);
+    } else {
+        raise(&mut worst.large, share);
+    }
+}
+
+fn sized(r: &mut Report, name: &[u8], w: &Sized, bound: f64)
+    uses io
+{
+    one_size(&mut r, &name, ", size to 13", w.small, bound);
+    one_size(&mut r, &name, ", size to 100", w.middle, bound);
+    one_size(&mut r, &name, ", size to 500", w.large, bound);
+}
+
+fn one_size(r: &mut Report, name: &[u8], class: &[u8], value: f64, bound: f64)
+    uses io
+{
+    if value != -1.0 {
+        measured_as(&mut r, &name, &class, value, bound);
+    }
+}
+
+fn raise(worst: &mut f64, x: f64) {
+    if x > worst || x != x {
+        worst = x;
+    }
+}
+
+// Inputs
+
+/// 2^-53.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+/// A number in -0.5 to 0.5 with 53 random bits.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * UNIT - 0.5
+}
+
+fn draw(v: &mut [f64], g: &mut Rng) {
+    for i in 0..v.len() {
+        let x = noise(&mut g);
+        v[i] = x;
+    }
+}
+
+fn random_vector(n: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    let mut v = filled(n, 0.0)?;
+    draw(&mut v, &mut g);
+    Ok(v)
+}
+
+fn random_matrix(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let mut m = zeros(rows, cols)?;
+    draw(&mut m.data, &mut g);
+    proof {
+        assert shaped(m, rows as int, cols as int);
+    }
+    Ok(m)
+}
+
+/// The kinds of test matrices.
+const RANDOM: u32 = 0;
+const HILBERT: u32 = 1;
+const VANDERMONDE: u32 = 2;
+const GRADED: u32 = 3;
+const DEPENDENT: u32 = 4;
+const TINY: u32 = 5;
+const HUGE: u32 = 6;
+const KINDS: u32 = 7;
+
+/// Element `(i, j)` of a matrix of the given kind, where `x` is a random number.
+fn element(kind: u32, i: usize, j: usize, rows: usize, x: f64) -> f64 {
+    if kind == HILBERT {
+        return 1.0 / (i +% j +% 1) as% f64;
+    }
+    if kind == VANDERMONDE {
+        return ml_real::powi((i +% 1) as% f64 / rows as% f64, (j % 100) as i32);
+    }
+    if kind == GRADED {
+        // Rows and columns fall by factors of 8 and 4.
+        return ml_real::ldexp(x, -(3 * (i % 50) as i32 + 2 * (j % 50) as i32));
+    }
+    if kind == TINY {
+        return ml_real::ldexp(x, -500);
+    }
+    if kind == HUGE {
+        return ml_real::ldexp(x, 500);
+    }
+    x
+}
+
+fn fill_kind(a: &mut [f64], rows: usize, cols: usize, kind: u32, g: &mut Rng)
+    requires a.len() == rows * cols
+{
+    for i in 0..rows {
+        for j in 0..cols {
+            let x = noise(&mut g);
+            a[i * cols + j] = element(kind, i, j, rows, x);
+        }
+    }
+}
+
+/// Make every column from the middle on the sum of two columns of the first half.
+fn make_dependent(a: &mut [f64], rows: usize, cols: usize)
+    requires a.len() == rows * cols
+{
+    let half = cols - cols / 2;
+    if half == 0 {
+        return;
+    }
+    for i in 0..rows {
+        for j in half..cols {
+            let p = (j - half) % half;
+            let q = (j - half + 1) % half;
+            proof {
+                cell_fits(i as int, p as int, rows as int, cols as int);
+                cell_fits(i as int, q as int, rows as int, cols as int);
+                cell_fits(i as int, j as int, rows as int, cols as int);
+            }
+            a[i * cols + j] = a[i * cols + p] + a[i * cols + q];
+        }
+    }
+}
+
+fn made(kind: u32, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let mut m = zeros(rows, cols)?;
+    fill_kind(&mut m.data, rows, cols, kind, &mut g);
+    if kind == DEPENDENT {
+        make_dependent(&mut m.data, rows, cols);
+    }
+    proof {
+        assert shaped(m, rows as int, cols as int);
+    }
+    Ok(m)
+}
+
+// Comparisons
+
+/// Whether two vectors hold the same bits.
+fn same(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `b - a x`, summed as if with twice the precision.
+fn left_over(b: f64, a: &[f64], x: &[f64]) -> f64
+    requires a.len() == x.len()
+{
+    let mut s = Pair { hi: b, lo: 0.0 };
+    for j in 0..x.len() {
+        accumulate_product(&mut s, -a[j], x[j]);
+    }
+    total(s)
+}
+
+/// The largest row sum of `|C - A B|`, where `b` holds the transpose of `B`.
+fn largest_error(c: &[f64], a: &[f64], b: &[f64], n: usize, k: usize, p: usize) -> f64
+    requires c.len() == n * p && a.len() == n * k && b.len() == p * k
+{
+    let mut most = 0.0;
+    for i in 0..n {
+        let mut sum = 0.0;
+        for j in 0..p {
+            proof {
+                row_fits(i as int, n as int, k as int);
+                row_fits(j as int, p as int, k as int);
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            let e = left_over(c[i * p + j], &a[i * k..i * k + k], &b[j * k..j * k + k]);
+            sum = sum + f64_abs(e);
+        }
+        raise(&mut most, sum);
+    }
+    most
+}
+
+/// The largest row sum of `|C - A B|` for matrices of fitting shapes, infinite for others.
+fn product_error(c: &Matrix, a: &Matrix, b: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let t = transposed(&b)?;
+    let (n, k, p) = (c.rows, a.cols, c.cols);
+    if !is_valid(&c) || !is_valid(&a) || a.rows != n || b.rows != k || b.cols != p {
+        return Ok(1.0 / 0.0);
+    }
+    if t.rows != p || t.cols != k || t.data.len() != b.data.len() {
+        return Ok(1.0 / 0.0);
+    }
+    Ok(largest_error_of(&c, &a, &t, n, k, p))
+}
+
+fn largest_error_of(c: &Matrix, a: &Matrix, t: &Matrix, n: usize, k: usize, p: usize) -> f64 {
+    if !is_valid(&c) || !is_valid(&a) || !is_valid(&t) {
+        return 1.0 / 0.0;
+    }
+    if c.rows != n || c.cols != p || a.rows != n || a.cols != k || t.rows != p || t.cols != k {
+        return 1.0 / 0.0;
+    }
+    largest_error(&c.data, &a.data, &t.data, n, k, p)
+}
+
+/// The largest element of `b - A x` relative to the largest row sum of `A` times the largest
+/// element of `x`, in units of 2^-53.
+fn residual(a: &Matrix, x: &[f64], b: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut most = 0.0;
+    if !is_valid(&a) || a.cols != x.len() || a.rows != b.len() {
+        return Ok(1.0 / 0.0);
+    }
+    let size = ml_matrix_columns::norm_infinity(&a)?;
+    residual_of(&a.data, a.rows, a.cols, &x, &b, &mut most);
+    Ok(ratio(most, size * largest_abs(&x)))
+}
+
+fn residual_of(a: &[f64], rows: usize, cols: usize, x: &[f64], b: &[f64], most: &mut f64)
+    requires a.len() == rows * cols && x.len() == cols && b.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let e = left_over(b[i], &a[i * cols..i * cols + cols], &x);
+        raise(&mut most, f64_abs(e));
+    }
+}
+
+/// `error / size` in units of 2^-53, and 0 for an error of 0.
+fn ratio(error: f64, size: f64) -> f64 {
+    if error == 0.0 { 0.0 } else { error / size / UNIT }
+}
+
+// LU
+
+/// LU with partial pivoting, one column at a time from the formula for its elements.
+fn plain_lu(a: &mut [f64], n: usize, order: &mut [usize])
+    requires a.len() == n * n && order.len() == n
+{
+    for j in 0..n {
+        for i in 0..n {
+            let end = if i < j { i } else { j };
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let mut s = a[i * n + j];
+            for l in 0..end {
+                proof {
+                    cell_fits(i as int, l as int, n as int, n as int);
+                    cell_fits(l as int, j as int, n as int, n as int);
+                }
+                s = s + (-a[i * n + l]) * a[l * n + j];
+            }
+            a[i * n + j] = s;
+        }
+        plain_pivot(&mut a, n, &mut order, j);
+    }
+}
+
+fn plain_pivot(a: &mut [f64], n: usize, order: &mut [usize], j: usize)
+    requires a.len() == n * n && order.len() == n && j < n
+{
+    let mut p = j;
+    for i in j + 1..n
+        invariant p < n
+    {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+            cell_fits(p as int, j as int, n as int, n as int);
+        }
+        if f64_abs(a[i * n + j]) > f64_abs(a[p * n + j]) {
+            p = i;
+        }
+    }
+    swap_rows(&mut a, n, n, j, p);
+    let t = order[j];
+    order[j] = order[p];
+    order[p] = t;
+    let pivot = a[j * n + j];
+    if pivot != 0.0 {
+        for i in j + 1..n {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            a[i * n + j] = a[i * n + j] / pivot;
+        }
+    }
+}
+
+fn same_order(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Split the factors, and take the rows of `a` in their order.
+fn split(f: &[f64], n: usize, l: &mut [f64], u: &mut [f64])
+    requires f.len() == n * n && l.len() == n * n && u.len() == n * n
+{
+    for i in 0..n {
+        for j in 0..n {
+            let v = f[i * n + j];
+            if j < i {
+                l[i * n + j] = v;
+            } else {
+                u[i * n + j] = v;
+            }
+        }
+        l[i * n + i] = 1.0;
+    }
+}
+
+fn lu_error(a: &Matrix, f: &Lu) -> Result<f64, Error>
+    uses alloc
+{
+    let n = a.rows;
+    let pa = ml_matrix_parts::take_rows(&a, &f.order)?;
+    let mut l = zeros(n, n)?;
+    let mut u = zeros(n, n)?;
+    if !is_valid(&f.factors) || f.factors.rows != n || f.factors.cols != n {
+        return Ok(1.0 / 0.0);
+    }
+    split(&f.factors.data, n, &mut l.data, &mut u.data);
+    let e = product_error(&pa, &l, &u)?;
+    let size = ml_matrix_columns::norm_infinity(&a)?;
+    Ok(ratio(e, size))
+}
+
+/// Solutions with one matrix, by every route.
+fn lu_solutions(r: &mut Report, w: &mut Worst, a: &Matrix, f: &Lu, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = a.rows;
+    let b = random_vector(n, &mut g)?;
+    let x = ml_lu::solve_anyway(&f, &b)?;
+    let e = residual(&a, &x, &b)?;
+    raise(&mut w.solve, e);
+    if f.reciprocal_condition < UNIT {
+        r.expect("refused", refused(ml_lu::solve(&f, &b), Error::Domain));
+        return Ok(());
+    }
+    let y = ml_lu::solve(&f, &b)?;
+    r.expect("solve", same(&x, &y));
+    let t = transposed(&a)?;
+    let z = ml_lu::solve_transposed(&f, &b)?;
+    let e2 = residual(&t, &z, &b)?;
+    raise(&mut w.solve, e2);
+    let c = random_matrix(n, 3, &mut g)?;
+    let m = ml_lu::solve_many(&f, &c)?;
+    for j in 0..3usize {
+        let right = ml_matrix::column(&c, j)?;
+        let left = ml_matrix::column(&m, j)?;
+        let e3 = residual(&a, &left, &right)?;
+        raise(&mut w.many, e3);
+    }
+    let inverse = ml_lu::inverse(&f)?;
+    let one = identity(n)?;
+    let e4 = product_error(&one, &a, &inverse)?;
+    let sizes = ml_matrix_columns::norm_infinity(&a)? * ml_matrix_columns::norm_infinity(&inverse)?;
+    raise(&mut w.inverse, ratio(e4, sizes) / n as% f64);
+    let better = ml_lu::solve_refined(&a, &f, &b)?;
+    r.expect("refined", better.converged || f.reciprocal_condition < 64.0 * UNIT);
+    Ok(())
+}
+
+fn lu_checks(r: &mut Report, w: &mut Worst, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(n as u64);
+    for kind in 0..KINDS {
+        let a = made(kind, n, n, &mut g)?;
+        let f = ml_lu::factor(&a)?;
+        let mut plain = copied(&a)?;
+        let mut order = ml_vec::identity(n)?;
+        plain_lu(&mut plain.data, n, &mut order);
+        r.expect("LU as the plain loops", same(&plain.data, &f.factors.data));
+        r.expect("LU order", same_order(&order, &f.order));
+        let e = lu_error(&a, &f)?;
+        note(&mut w.lu, n, n, e);
+        if f.reciprocal_condition > 0.0 {
+            lu_solutions(&mut r, &mut w, &a, &f, &mut g)?;
+        }
+    }
+    Ok(())
+}
+
+fn refused(v: Result<Vec<f64>, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn refused_matrix(v: Result<Matrix, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn refused_lu(v: Result<Lu, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn from(values: &[f64], rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    ml_matrix::from_vec(ml_vec::copied(&values)?, rows, cols)
+}
+
+/// The matrix with the rows `a b` and `c d`.
+fn two(a: f64, b: f64, c: f64, d: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let v = [a, b, c, d];
+    from(&v, 2, 2)
+}
+
+const INFINITY: f64 = 1.0 / 0.0;
+const NAN: f64 = 0.0 / 0.0;
+
+fn lu_edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let empty = zeros(0, 0)?;
+    let f = ml_lu::factor(&empty)?;
+    let d = ml_lu::determinant(&f)?;
+    r.expect("determinant of nothing", d.sign == 1.0 && d.value == 1.0 && d.log_magnitude == 0.0);
+    let nothing: Vec<f64> = vec_new();
+    let x = ml_lu::solve(&f, &nothing)?;
+    r.expect("solution of nothing", x.len() == 0);
+    // The third row is the sum of the first two.
+    let s = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 7.0, 9.0];
+    let singular = from(&s, 3, 3)?;
+    let g = ml_lu::factor(&singular)?;
+    let b = [1.0, 2.0, 3.0];
+    r.expect("singular", g.reciprocal_condition < UNIT);
+    r.expect("singular solve", refused(ml_lu::solve(&g, &b), Error::Domain));
+    let zero = zeros(3, 3)?;
+    let h = ml_lu::factor(&zero)?;
+    let dz = ml_lu::determinant(&h)?;
+    r.expect("zero", dz.sign == 0.0 && dz.value == 0.0 && dz.log_magnitude == -INFINITY);
+    r.expect("zero anyway", refused(ml_lu::solve_anyway(&h, &b), Error::Domain));
+    r.expect("zero inverse", refused_matrix(ml_lu::inverse(&h), Error::Domain));
+    let n = two(1.0, NAN, 0.0, 1.0)?;
+    r.expect("NaN", refused_lu(ml_lu::factor(&n), Error::Domain));
+    let i = two(1.0, INFINITY, 0.0, 1.0)?;
+    r.expect("infinity", refused_lu(ml_lu::factor(&i), Error::Domain));
+    let wide = zeros(2, 3)?;
+    r.expect("not square", refused_lu(ml_lu::factor(&wide), Error::Shape));
+    r.expect("short", refused(ml_lu::solve(&g, &b[0..2]), Error::Domain));
+    r.expect("short anyway", refused(ml_lu::solve_anyway(&h, &b[0..2]), Error::Shape));
+    // The elimination doubles 1.7e308.
+    let o = two(1.0, 1.7e308, -1.0, 1.7e308)?;
+    r.expect("overflow", refused_lu(ml_lu::factor(&o), Error::Domain));
+    // Its determinant is 2^1000 squared.
+    let big = two(1.0715086071862673e301, 0.0, 0.0, 1.0715086071862673e301)?;
+    let fb = ml_lu::factor(&big)?;
+    let db = ml_lu::determinant(&fb)?;
+    r.expect("large determinant", db.value == INFINITY && db.sign == 1.0);
+    r.expect("its logarithm", f64_abs(db.log_magnitude - 2000.0 * 0.6931471805599453) < 1e-12);
+    // Exchanged rows of the identity.
+    let e = two(0.0, 1.0, 1.0, 0.0)?;
+    let fe = ml_lu::factor(&e)?;
+    let de = ml_lu::determinant(&fe)?;
+    r.expect("odd order", de.sign == -1.0 && de.value == -1.0);
+    // Equal magnitudes: the first row stays.
+    let t = two(1.0, 2.0, -1.0, 5.0)?;
+    let ft = ml_lu::factor(&t)?;
+    r.expect("tie", ft.order.len() == 2 && ft.order[0] == 0);
+    Ok(())
+}
+
+// Cholesky
+
+/// A positive definite matrix of a kind: `G^T G` plus a small multiple of the identity, or the
+/// Hilbert matrix, or a graded one.
+fn definite(kind: u32, n: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let plain = kind == RANDOM || kind == TINY || kind == HUGE || kind == GRADED;
+    let part = made(if plain { RANDOM } else { kind }, n, n, &mut g)?;
+    let mut m = ml_matrix_gram::gram(&part)?;
+    finish_definite(&mut m.data, n, kind);
+    proof {
+        assert shaped(m, n as int, n as int);
+    }
+    Ok(m)
+}
+
+fn finish_definite(a: &mut [f64], n: usize, kind: u32)
+    requires a.len() == n * n
+{
+    let mut top = 0.0;
+    for i in 0..n {
+        raise(&mut top, a[i * n + i]);
+    }
+    for i in 0..n {
+        for j in 0..n {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let mut v = a[i * n + j];
+            if i == j {
+                v = v + top * n as% f64 * 1.4551915228366852e-11;
+            }
+            if kind == GRADED {
+                v = ml_real::ldexp(v, -(4 * ((i % 60) as i32 + (j % 60) as i32)));
+            }
+            if kind == TINY {
+                v = ml_real::ldexp(v, -500);
+            }
+            if kind == HUGE {
+                v = ml_real::ldexp(v, 500);
+            }
+            a[i * n + j] = v;
+        }
+    }
+}
+
+/// Cholesky row by row from the formula. False at a pivot that is not positive.
+fn plain_cholesky(a: &mut [f64], n: usize) -> bool
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        for j in 0..i + 1 {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let mut s = a[i * n + j];
+            for l in 0..j {
+                proof {
+                    cell_fits(i as int, l as int, n as int, n as int);
+                    cell_fits(j as int, l as int, n as int, n as int);
+                }
+                s = s + (-a[i * n + l]) * a[j * n + l];
+            }
+            if i == j {
+                if !(s > 0.0) {
+                    return false;
+                }
+                a[i * n + j] = f64_sqrt(s);
+            } else {
+                a[i * n + j] = s / a[j * n + j];
+            }
+        }
+        for j in i + 1..n {
+            a[i * n + j] = 0.0;
+        }
+    }
+    true
+}
+
+fn cholesky_checks(r: &mut Report, w: &mut Worst, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1000 +% n as u64);
+    for kind in 0..KINDS {
+        let a = definite(kind, n, &mut g)?;
+        let l = ml_cholesky::factor(&a)?;
+        let mut plain = copied(&a)?;
+        let fine = plain_cholesky(&mut plain.data, n);
+        r.expect("Cholesky as the plain loops", fine && same(&plain.data, &l.data));
+        let t = transposed(&l)?;
+        let e = product_error(&a, &l, &t)?;
+        let size = ml_matrix_columns::norm_infinity(&a)?;
+        note(&mut w.cholesky, n, n, ratio(e, size));
+        let b = random_vector(n, &mut g)?;
+        let x = ml_cholesky::solve(&l, &b)?;
+        let e1 = residual(&a, &x, &b)?;
+        raise(&mut w.spd, e1);
+        let one = from(&b, n, 1)?;
+        let many = ml_cholesky::solve_many(&l, &one)?;
+        let e2 = residual(&a, &many.data, &b)?;
+        raise(&mut w.spd, e2);
+        let inverse = ml_cholesky::inverse(&l)?;
+        let skew = ml_linalg::asymmetry(&inverse)?;
+        r.expect("symmetric inverse", skew == 0.0);
+        pivoted_checks(&mut r, &mut w, &a, n)?;
+    }
+    Ok(())
+}
+
+/// The rows and columns of a square matrix in another order.
+fn reordered(a: &Matrix, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let rows = ml_matrix_parts::take_rows(&a, &order)?;
+    ml_matrix_parts::take_columns(&rows, &order)
+}
+
+fn pivoted_checks(r: &mut Report, w: &mut Worst, a: &Matrix, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let f = ml_cholesky_pivoted::factor(&a, 0.0)?;
+    let mut plain = reordered(&a, &f.order)?;
+    let size = ml_matrix_columns::norm_infinity(&plain)?;
+    let t = transposed(&f.lower)?;
+    let e = product_error(&plain, &f.lower, &t)?;
+    note(&mut w.cholesky, n, n, ratio(e, size));
+    if f.rank == n && is_valid(&plain) && plain.rows == n && plain.cols == n {
+        let fine = plain_cholesky(&mut plain.data, n);
+        r.expect("pivoted as the plain loops", fine && same(&plain.data, &f.lower.data));
+    }
+    // The diagonal of the factor falls, up to rounding, by the choice of the pivots.
+    let d = ml_matrix::diagonal_of(&f.lower)?;
+    r.expect("falling pivots", falling(&d));
+    Ok(())
+}
+
+fn falling(d: &[f64]) -> bool {
+    if d.len() == 0 {
+        return true;
+    }
+    for i in 1..d.len() {
+        if !(d[i] <= d[i - 1]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn refused_pivoted(v: Result<ml_cholesky_pivoted::Pivoted, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn cholesky_edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let empty = zeros(0, 0)?;
+    let l = ml_cholesky::factor(&empty)?;
+    r.expect("factor of nothing", l.rows == 0);
+    r.expect("logarithm of nothing", ml_cholesky::log_determinant(&l)? == 0.0);
+    let indefinite = two(1.0, 2.0, 2.0, 1.0)?;
+    r.expect("indefinite", refused_matrix(ml_cholesky::factor(&indefinite), Error::Domain));
+    r.expect(
+        "indefinite with pivots",
+        refused_pivoted(ml_cholesky_pivoted::factor(&indefinite, 0.0), Error::Domain),
+    );
+    let negative = two(1.0, 0.0, 0.0, -1.0)?;
+    r.expect("negative", refused_matrix(ml_cholesky::factor(&negative), Error::Domain));
+    r.expect(
+        "negative with pivots",
+        refused_pivoted(ml_cholesky_pivoted::factor(&negative, 1e-10), Error::Domain),
+    );
+    // Its second variable is three times the first.
+    let dependent = two(1.0, 3.0, 3.0, 9.0)?;
+    r.expect("dependent", refused_matrix(ml_cholesky::factor(&dependent), Error::Domain));
+    let f = ml_cholesky_pivoted::factor(&dependent, rank_tolerance(2, 2))?;
+    r.expect("rank 1", f.rank == 1 && f.remainder == 0.0 && f.lower.cols == 1);
+    r.expect("larger first", f.order.len() == 2 && f.order[0] == 1);
+    let zero = zeros(3, 3)?;
+    let z = ml_cholesky_pivoted::factor(&zero, rank_tolerance(3, 3))?;
+    r.expect("rank 0", z.rank == 0 && z.lower.rows == 3 && z.lower.cols == 0);
+    r.expect("zero", refused_matrix(ml_cholesky::factor(&zero), Error::Domain));
+    let bad = two(1.0, 0.0, NAN, 1.0)?;
+    r.expect("NaN", refused_matrix(ml_cholesky::factor(&bad), Error::Domain));
+    r.expect(
+        "NaN with pivots",
+        refused_pivoted(ml_cholesky_pivoted::factor(&bad, 0.0), Error::Domain),
+    );
+    r.expect("tolerance", refused_pivoted(ml_cholesky_pivoted::factor(&zero, NAN), Error::Domain));
+    let wide = zeros(2, 3)?;
+    r.expect("not square", refused_matrix(ml_cholesky::factor(&wide), Error::Shape));
+    // The units of the variables do not matter: a diagonal from 1e-300 to 1e300.
+    let units = two(1e-300, 0.5, 0.0, 1e300)?;
+    let u = ml_cholesky::factor(&units)?;
+    r.expect("units", u.data.len() == 4 && all_finite(&u.data));
+    // A Gram matrix of 8 rows has rank 8.
+    let mut g = seeded(77);
+    let part = random_matrix(8, 20, &mut g)?;
+    let gram = ml_matrix_gram::gram(&part)?;
+    let p = ml_cholesky_pivoted::factor(&gram, rank_tolerance(20, 20))?;
+    r.expect("rank 8", p.rank == 8 && p.remainder < 1e-14);
+    let t = transposed(&p.lower)?;
+    let turned = reordered(&gram, &p.order)?;
+    let e = product_error(&turned, &p.lower, &t)?;
+    r.expect("rank 8 product", e < 1e-14);
+    Ok(())
+}
+
+// QR and least squares
+
+/// The largest element of `Q^T Q - I`.
+fn orthogonality(q: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let t = transposed(&q)?;
+    let one = identity(q.cols)?;
+    product_error(&one, &t, &q)
+}
+
+fn qr_errors(r: &mut Report, w: &mut Worst, a: &Matrix, f: &Qr) -> Result<(), Error>
+    uses io, alloc
+{
+    let turned = ml_matrix_parts::take_columns(&a, &f.order)?;
+    let q = ml_qr::thin_q(&f)?;
+    let u = ml_qr::upper(&f)?;
+    let e = product_error(&turned, &q, &u)?;
+    note(&mut w.qr, a.rows, a.cols, ratio(e, ml_matrix_columns::norm_infinity(&a)?));
+    let o = orthogonality(&q)?;
+    note(&mut w.orthogonal, a.rows, a.cols, ratio(o, 1.0));
+    let d = ml_matrix::diagonal_of(&u)?;
+    r.expect("positive diagonal", not_negative(&d));
+    // The same `Q` from the reflections, without forming it. The identity gives the columns.
+    let one = identity(a.rows)?;
+    let whole = ml_qr::multiply(&f, &one)?;
+    r.expect("thin Q", starts_with(&whole, &q));
+    let back = ml_qr::multiply_transposed(&f, &whole)?;
+    let e2 = row_distance(&back, &one)?;
+    note(&mut w.whole, a.rows, a.cols, ratio(e2, 1.0));
+    Ok(())
+}
+
+fn distance(a: &Matrix, b: &Matrix) -> f64 {
+    let mut most = 0.0;
+    if a.data.len() != b.data.len() {
+        return INFINITY;
+    }
+    largest_difference(&a.data, &b.data, &mut most);
+    most
+}
+
+/// The largest row sum of `|A - B|`.
+fn row_distance(a: &Matrix, b: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let one = identity(b.cols)?;
+    product_error(&a, &b, &one)
+}
+
+fn largest_difference(a: &[f64], b: &[f64], most: &mut f64)
+    requires a.len() == b.len()
+{
+    for i in 0..a.len() {
+        raise(&mut most, f64_abs(a[i] - b[i]));
+    }
+}
+
+fn not_negative(d: &[f64]) -> bool {
+    for i in 0..d.len() {
+        if !(d[i] >= 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the first columns of `a` are `b`, with either sign of a zero.
+fn starts_with(a: &Matrix, b: &Matrix) -> bool {
+    if !is_valid(&a) || !is_valid(&b) || a.rows != b.rows || a.cols < b.cols {
+        return false;
+    }
+    starts_with_of(&a.data, a.cols, &b.data, b.cols, a.rows)
+}
+
+fn starts_with_of(a: &[f64], a_cols: usize, b: &[f64], b_cols: usize, rows: usize) -> bool
+    requires a.len() == rows * a_cols && b.len() == rows * b_cols && b_cols <= a_cols
+{
+    for i in 0..rows {
+        for j in 0..b_cols {
+            proof {
+                cell_fits(i as int, j as int, rows as int, a_cols as int);
+                cell_fits(i as int, j as int, rows as int, b_cols as int);
+            }
+            if a[i * a_cols + j] != b[i * b_cols + j] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `b - A x` for the first column of `x`.
+fn residual_vector(a: &Matrix, x: &[f64], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = ml_vec::copied(&b)?;
+    if is_valid(&a) && a.cols == x.len() && a.rows == b.len() {
+        residual_into(&a.data, a.rows, a.cols, &x, &mut out);
+    }
+    Ok(out)
+}
+
+fn residual_into(a: &[f64], rows: usize, cols: usize, x: &[f64], out: &mut [f64])
+    requires a.len() == rows * cols && x.len() == cols && out.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = left_over(out[i], &a[i * cols..i * cols + cols], &x);
+    }
+}
+
+/// The residual of a least squares solution is orthogonal to the columns, and a right side
+/// that is a combination of the columns is met.
+///
+/// `clear` says that the rank is beyond doubt. Then no solution is longer than another.
+fn fit_quality(r: &mut Report, w: &mut Worst, a: &Matrix, clear: bool, g: &mut Rng) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let tolerance = rank_tolerance(a.rows, a.cols);
+    let b = random_vector(a.rows, &mut g)?;
+    let f = ml_least_squares::fit_vector(&a, &b, tolerance)?;
+    let e = residual_vector(&a, &f.x.data, &b)?;
+    let t = transposed(&a)?;
+    let nothing = filled(a.cols, 0.0)?;
+    let slope = residual_vector(&t, &e, &nothing)?;
+    let size = ml_matrix_columns::norm_infinity(&t)? * largest_abs(&b);
+    // An error of the solution moves the residual by the rounding of `A x`.
+    let moved = ml_matrix_columns::norm_infinity(&t)?
+        * ml_matrix_columns::norm_infinity(&a)?
+        * largest_abs(&f.x.data);
+    raise(&mut w.gradient, ratio(largest_abs(&slope), size + moved));
+    let length = norm(&e);
+    r.expect(
+        "residual norm",
+        f.residuals.len() == 1
+            && f64_abs(f.residuals[0] - length)
+                <= 64.0
+                    * UNIT
+                    * (norm(&b) + ml_matrix_columns::norm_frobenius(&a) * norm(&f.x.data)),
+    );
+    let x0 = random_vector(a.cols, &mut g)?;
+    let met = ml_matrix_product::multiply_vector(&a, &x0)?;
+    let h = ml_least_squares::fit_vector(&a, &met, tolerance)?;
+    let e2 = residual(&a, &h.x.data, &met)?;
+    raise(&mut w.exact, e2);
+    r.expect("shorter", !clear || norm(&h.x.data) <= norm(&x0) * (1.0 + 1e-9));
+    let more = excess(&a, &h, &x0, &met)?;
+    if h.dropped > 0.0 {
+        raise(&mut w.cut, more);
+    } else {
+        raise(&mut w.no_worse, more);
+    }
+    Ok(())
+}
+
+/// How much larger the residual of the fit `h` is than that of `x0`, relative to what the
+/// choice of the rank and rounding can cost. This holds whatever the rank.
+///
+/// With `D` for the part of `Q R` below the first `rank` rows, `x0` solves the problem without
+/// `D` up to its own residual, and the fit solves it best. So the residual of the fit is at most
+/// that of `x0` plus `|D| (|x0| + |x|)`. The columns of `D` are at most `dropped` in the units in
+/// which every column of `A` has a norm from 1/2 to 1, so `|D|` is at most `2 dropped |A|`.
+/// Rounding adds `2^-53 (|A| |x| + |b|)` times the larger side of `A`.
+fn excess(a: &Matrix, h: &Fit, x0: &[f64], b: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let left = residual_vector(&a, &h.x.data, &b)?;
+    let start = residual_vector(&a, &x0, &b)?;
+    let ours = norm(&left);
+    let theirs = norm(&start);
+    let size = ml_matrix_columns::norm_frobenius(&a);
+    let cut = 2.0 * h.dropped * size * (norm(&x0) + norm(&h.x.data));
+    let rounding = UNIT * (size * norm(&h.x.data) + norm(&b));
+    if ours <= theirs {
+        return Ok(0.0);
+    }
+    let side = if a.rows < a.cols { a.cols } else { a.rows };
+    Ok((ours - theirs) / (cut + side as% f64 * rounding))
+}
+
+fn qr_checks(r: &mut Report, w: &mut Worst, rows: usize, cols: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(2000 +% (rows *% 1000 +% cols) as u64);
+    for kind in 0..KINDS {
+        let a = made(kind, rows, cols, &mut g)?;
+        let f = ml_qr::factor(&a)?;
+        qr_errors(&mut r, &mut w, &a, &f)?;
+        let p = ml_qr::factor_pivoted(&a)?;
+        qr_errors(&mut r, &mut w, &a, &p)?;
+        let u = ml_qr::upper(&p)?;
+        let d = ml_matrix::diagonal_of(&u)?;
+        r.expect("pivots fall", nearly_falling(&d));
+        fit_quality(&mut r, &mut w, &a, kind == RANDOM || kind == DEPENDENT, &mut g)?;
+    }
+    Ok(())
+}
+
+fn nearly_falling(d: &[f64]) -> bool {
+    if d.len() == 0 {
+        return true;
+    }
+    for i in 1..d.len() {
+        if !(d[i] <= d[i - 1] * (1.0 + 1e-9) + d[0] * 1e-15) {
+            return false;
+        }
+    }
+    true
+}
+
+fn refused_qr(v: Result<Qr, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn qr_edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [0usize, 0, 3];
+    let widths = [0usize, 3, 0];
+    for i in 0..sizes.len() {
+        let a = zeros(sizes[i], widths[i])?;
+        let f = ml_qr::factor(&a)?;
+        let p = ml_qr::factor_pivoted(&a)?;
+        let q = ml_qr::thin_q(&f)?;
+        let u = ml_qr::upper(&p)?;
+        r.expect(
+            "empty QR",
+            q.rows == sizes[i] && q.cols == 0 && u.rows == 0 && u.cols == widths[i],
+        );
+        r.expect("empty rank", ml_qr::rank(&p, 0.0)? == 0);
+    }
+    let bad = two(1.0, NAN, 0.0, 1.0)?;
+    r.expect("NaN", refused_qr(ml_qr::factor(&bad), Error::Domain));
+    r.expect("NaN with pivots", refused_qr(ml_qr::factor_pivoted(&bad), Error::Domain));
+    let big = two(1.7e308, 0.0, 1.7e308, 0.0)?;
+    r.expect("overflow", refused_qr(ml_qr::factor(&big), Error::Domain));
+    let v = [3.0, 0.0, 4.0, 0.0, 0.0, 0.0];
+    let half = from(&v, 3, 2)?;
+    let f = ml_qr::factor(&half)?;
+    let b = [1.0, 2.0, 3.0];
+    r.expect("zero column", !ml_qr::independent(&f)?);
+    r.expect("zero column solve", refused(ml_qr::solve(&f, &b), Error::Domain));
+    r.expect("zero column inverse", refused_matrix(ml_qr::gram_inverse(&f), Error::Domain));
+    r.expect("short", refused(ml_qr::solve(&f, &b[0..2]), Error::Shape));
+    r.expect("rank 1", ml_qr::rank(&f, 0.0)? == 1);
+    let wide = zeros(2, 3)?;
+    let g = ml_qr::factor(&wide)?;
+    r.expect("wide", refused(ml_qr::solve(&g, &b[0..2]), Error::Domain));
+    r.expect("wide inverse", refused_matrix(ml_qr::gram_inverse(&g), Error::Domain));
+    // Units of 1e-200 and 1e200 do not make a column dependent.
+    let units = two(1e-200, 2e200, 3e-200, 5e200)?;
+    let h = ml_qr::factor(&units)?;
+    r.expect("units", ml_qr::independent(&h)?);
+    Ok(())
+}
+
+/// Every column of `b` alone gives the bits of all of them together.
+fn fit_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(31);
+    let a = random_matrix(12, 5, &mut g)?;
+    let b = random_matrix(12, 3, &mut g)?;
+    let together = ml_least_squares::fit(&a, &b, 0.0)?;
+    let f = ml_qr::factor(&a)?;
+    let many = ml_qr::solve_many(&f, &b)?;
+    for j in 0..3usize {
+        let c = ml_matrix::column(&b, j)?;
+        let alone = ml_least_squares::fit_vector(&a, &c, 0.0)?;
+        let x = ml_matrix::column(&together.x, j)?;
+        r.expect("one right side", same(&x, &alone.x.data));
+        let y = ml_qr::solve(&f, &c)?;
+        let z = ml_matrix::column(&many, j)?;
+        r.expect("one right side by QR", same(&y, &z));
+        r.expect("close solutions", distance_of(&x, &y) < 1e-13);
+    }
+    // The rank does not depend on the units, and neither does the fit.
+    let mut scaled = copied(&a)?;
+    let factors = [1e-20, 1.0, 1e15, 1e-150, 1e100];
+    ml_matrix_columns::scale_columns(&mut scaled, &factors)?;
+    let c = ml_matrix::column(&b, 0)?;
+    let s = ml_least_squares::fit_vector(&scaled, &c, rank_tolerance(12, 5))?;
+    r.expect("rank with units", s.rank == 5);
+    let p = ml_matrix_product::multiply_vector(&scaled, &s.x.data)?;
+    let first = ml_matrix::column(&together.x, 0)?;
+    let q = ml_matrix_product::multiply_vector(&a, &first)?;
+    r.expect("fit with units", distance_of(&p, &q) < 1e-13);
+    Ok(())
+}
+
+/// Whole numbers in three columns, of which the last is the sum of the others and the second is
+/// large beside the first.
+fn sums_of_two(rows: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _row in 0..rows {
+        let small = noise(&mut g);
+        let large = noise(&mut g);
+        let a = f64_floor(8.0 * small);
+        let b = f64_floor(8192.0 * large);
+        push(&mut v, a)?;
+        push(&mut v, b)?;
+        push(&mut v, a + b)?;
+    }
+    from_vec(v, rows, 3)
+}
+
+/// The six orders of three columns.
+const ORDERS: [usize; 18] = [0, 1, 2, 0, 2, 1, 1, 0, 2, 1, 2, 0, 2, 0, 1, 2, 1, 0];
+
+/// `ml_qr` and `ml_least_squares` refuse dependent columns in every order.
+fn dependent_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let orders = ORDERS;
+    let mut g = seeded(79);
+    for t in 0..40usize {
+        let rows = 3 + t % 6;
+        let x = sums_of_two(rows, &mut g)?;
+        let b = filled(rows, 1.0)?;
+        for k in 0..6usize {
+            let y = ml_matrix_parts::take_columns(&x, &orders[3 * k..3 * k + 3])?;
+            let f = ml_qr::factor(&y)?;
+            r.expect("dependent in any order", !ml_qr::independent(&f)?);
+            r.expect("dependent solve", refused(ml_qr::solve(&f, &b), Error::Domain));
+            r.expect("dependent inverse", refused_matrix(ml_qr::gram_inverse(&f), Error::Domain));
+            let p = ml_qr::factor_pivoted(&y)?;
+            r.expect("dependent with pivots", !ml_qr::independent(&p)?);
+            let s = ml_least_squares::fit_vector(&y, &b, rank_tolerance(rows, 3))?;
+            r.expect("rank 2 in any order", s.rank == 2);
+        }
+    }
+    sized_checks(&mut r)?;
+    near_checks(&mut r, &mut g)
+}
+
+fn cell(m: &Matrix, i: usize, j: usize) -> f64 {
+    match ml_matrix::get(&m, i, j) {
+        Some(x) => x,
+        None => 0.0,
+    }
+}
+
+/// Three columns with the spread 1 around `mean` and near it: `a`, `b` and either their rounded sum
+/// or a column of its own.
+fn shifted(rows: usize, mean: f64, summed: bool, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let x = random_matrix(rows, 3, &mut g)?;
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..rows {
+        let a = mean + cell(&x, i, 0);
+        let b = 0.7 * mean + cell(&x, i, 1);
+        ml_vec::push(&mut v, a)?;
+        ml_vec::push(&mut v, b)?;
+        ml_vec::push(&mut v, if summed { a + b } else { mean + cell(&x, i, 2) })?;
+    }
+    from_vec(v, rows, 3)
+}
+
+/// Centred columns, judged by their norms alone and by those from before.
+fn sized_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let orders = ORDERS;
+    let mut g = seeded(101);
+    let mut mean = 100.0;
+    let mut missed: usize = 0;
+    for t in 0..40usize {
+        let summed = t % 2 == 0;
+        let x = shifted(30, mean, summed, &mut g)?;
+        if !summed {
+            // 10^2 to 10^10.
+            mean = if mean > 1e9 { 100.0 } else { 100.0 * mean };
+        }
+        for k in 0..6usize {
+            let mut y = ml_matrix_parts::take_columns(&x, &orders[3 * k..3 * k + 3])?;
+            let sizes = ml_matrix_columns::column_norms(&y)?;
+            let means = ml_matrix_columns::column_means(&y)?;
+            ml_matrix_columns::centre(&mut y, &means)?;
+            let f = ml_qr::factor(&y)?;
+            let p = ml_qr::factor_pivoted(&y)?;
+            let one = ml_qr::independent_sized(&f, &sizes)?;
+            let two = ml_qr::independent_sized(&p, &sizes)?;
+            r.expect("sizes from before centring", one == !summed);
+            r.expect("the same with pivots", two == !summed);
+            let plain = ml_qr::independent(&f)?;
+            if summed && plain {
+                missed = missed +% 1;
+            }
+            let zero = [0.0, 0.0, 0.0];
+            r.expect("sizes of 0", ml_qr::independent_sized(&f, &zero)? == plain);
+        }
+    }
+    r.expect("the centred columns do not show it", missed >= 60);
+    let few = [1.0, 1.0];
+    let below = [1.0, -1.0, 1.0];
+    let endless = [1.0, INFINITY, 1.0];
+    let x = shifted(30, 1.0, false, &mut g)?;
+    let f = ml_qr::factor(&x)?;
+    r.expect("a size for each column", !is_answer(ml_qr::independent_sized(&f, &few)));
+    r.expect("no size below 0", !is_answer(ml_qr::independent_sized(&f, &below)));
+    r.expect("no infinite size", !is_answer(ml_qr::independent_sized(&f, &endless)));
+    Ok(())
+}
+
+fn is_answer(b: Result<bool, Error>) -> bool {
+    match b {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Two columns that differ by a share of `2^-k` are independent until rounding hides the
+/// difference.
+fn near_checks(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = random_matrix(8, 2, &mut g)?;
+    let a = ml_matrix::column(&x, 0)?;
+    let b = ml_matrix::column(&x, 1)?;
+    let first = from_vec(ml_vec::copied(&a)?, 8, 1)?;
+    for k in 0..61i32 {
+        let mut c = ml_vec::copied(&a)?;
+        if c.len() == b.len() {
+            add_scaled(ml_real::ldexp(1.0, -k), &b, &mut c);
+        }
+        let second = from_vec(c, 8, 1)?;
+        let near = ml_matrix_parts::beside(&first, &second)?;
+        let f = ml_qr::factor(&near)?;
+        let fine = ml_qr::independent(&f)?;
+        if k <= 44 {
+            r.expect("near columns", fine);
+        }
+        if k >= 56 {
+            r.expect("equal columns", !fine);
+        }
+    }
+    // The norm of the second column is above the largest number.
+    let top = two(1.0, 1.5e308, 0.0, 1.5e308)?;
+    let t = ml_qr::factor(&top)?;
+    r.expect("a column near the largest number", ml_qr::independent(&t)?);
+    Ok(())
+}
+
+fn distance_of(a: &[f64], b: &[f64]) -> f64 {
+    let mut most = 0.0;
+    if a.len() != b.len() {
+        return INFINITY;
+    }
+    largest_difference(&a, &b, &mut most);
+    most
+}
+
+fn refused_fit(v: Result<Fit, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn fit_edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let b = [1.0, 2.0, 2.0];
+    let zero = zeros(3, 2)?;
+    let f = ml_least_squares::fit_vector(&zero, &b, 0.0)?;
+    r.expect("rank 0", f.rank == 0 && largest_abs(&f.x.data) == 0.0 && f.x.rows == 2);
+    r.expect("residual at rank 0", f.residuals.len() == 1 && f.residuals[0] == 3.0);
+    let none = zeros(0, 2)?;
+    let e = ml_least_squares::fit_vector(&none, &b[0..0], 0.0)?;
+    r.expect("no rows", e.rank == 0 && e.x.rows == 2 && e.residuals.len() == 1);
+    let thin = zeros(3, 0)?;
+    let t = ml_least_squares::fit_vector(&thin, &b, 0.0)?;
+    r.expect("no columns", t.rank == 0 && t.x.rows == 0 && t.residuals.len() == 1);
+    r.expect(
+        "rows differ",
+        refused_fit(ml_least_squares::fit_vector(&zero, &b[0..2], 0.0), Error::Shape),
+    );
+    r.expect(
+        "bad tolerance",
+        refused_fit(ml_least_squares::fit_vector(&zero, &b, NAN), Error::Domain),
+    );
+    r.expect(
+        "negative tolerance",
+        refused_fit(ml_least_squares::fit_vector(&zero, &b, -1.0), Error::Domain),
+    );
+    let n = [1.0, NAN, 2.0];
+    r.expect(
+        "NaN on the right",
+        refused_fit(ml_least_squares::fit_vector(&zero, &n, 0.0), Error::Domain),
+    );
+    // Two equal columns share the coefficient.
+    let v = [1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let twice = from(&v, 3, 2)?;
+    let d = ml_least_squares::fit_vector(&twice, &b, rank_tolerance(3, 2))?;
+    let half = [0.5, 0.5];
+    r.expect("equal columns", d.rank == 1 && d.dropped < 1e-15);
+    r.expect("shared", distance_of(&d.x.data, &half) < 1e-15);
+    Ok(())
+}
+
+// Eigenvalues
+
+/// Copy the triangle below the diagonal over the one above it.
+fn mirror(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        for j in 0..i {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(j as int, i as int, n as int, n as int);
+            }
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+}
+
+fn mirrored(m: Matrix, n: usize) -> Matrix
+    requires shaped(m, n as int, n as int)
+    ensures shaped(result, n as int, n as int)
+{
+    let mut out = m;
+    mirror(&mut out.data, n);
+    out
+}
+
+/// More kinds of symmetric matrices, with eigenvalues that are chosen.
+const SPREAD: u32 = 7;
+const REPEATED: u32 = 8;
+const SHAPES: u32 = 9;
+
+/// Values from 1 down to 1e-15 in equal ratios, or three values over and over.
+fn chosen(kind: u32, values: &mut [f64]) {
+    let n = values.len();
+    for i in 0..n {
+        values[i] = if kind == SPREAD {
+            ml_pow::pow(10.0, -15.0 * i as% f64 / (if n > 1 { n - 1 } else { 1 }) as% f64)
+        } else if i % 3 == 0 {
+            1.0
+        } else if i % 3 == 1 {
+            -0.5
+        } else {
+            0.25
+        };
+    }
+}
+
+fn random_orthogonal(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let a = random_matrix(rows, cols, &mut g)?;
+    let f = ml_qr::factor(&a)?;
+    ml_qr::thin_q(&f)
+}
+
+/// `Q D Q^T` for a random orthogonal `Q`.
+fn with_eigenvalues(values: &[f64], g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let q = random_orthogonal(values.len(), values.len(), &mut g)?;
+    let mut left = copied(&q)?;
+    ml_matrix_columns::scale_columns(&mut left, &values)?;
+    let t = transposed(&q)?;
+    multiply(&left, &t)
+}
+
+fn symmetric(kind: u32, n: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    if kind == SPREAD || kind == REPEATED {
+        let mut values = filled(n, 0.0)?;
+        chosen(kind, &mut values);
+        let m = with_eigenvalues(&values, &mut g)?;
+        if !is_valid(&m) || m.rows != n || m.cols != n {
+            return Err(Error::Shape);
+        }
+        return Ok(mirrored(m, n));
+    }
+    if kind == DEPENDENT {
+        let part = made(kind, n, n, &mut g)?;
+        return ml_matrix_gram::gram(&part);
+    }
+    let m = made(kind, n, n, &mut g)?;
+    Ok(mirrored(m, n))
+}
+
+struct Spectrum {
+    product: Sized,
+    orthogonal: Sized,
+    jacobi: Sized,
+    jacobi_orthogonal: Sized,
+    apart: f64,
+    iterations: f64,
+    sweeps: f64,
+    singular: f64,
+    /// The off-diagonal norm that Jacobi's method leaves, over the square root of the size.
+    beside: f64,
+    /// The number of matrices that took 0, 1, 2 and so on sweeps of Jacobi's method.
+    counts: [usize; 32],
+}
+
+/// Whether every column follows the sign rule.
+fn settled(v: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let t = transposed(&v)?;
+    for j in 0..t.rows {
+        let column = ml_matrix::row(&t, j)?;
+        if ml_linalg::points_down(&column) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `|A - V D V^T|` relative to `|A|`.
+fn eigen_error(a: &Matrix, e: &Eigen) -> Result<f64, Error>
+    uses alloc
+{
+    let mut left = copied(&e.vectors)?;
+    ml_matrix_columns::scale_columns(&mut left, &e.values)?;
+    let t = transposed(&e.vectors)?;
+    let error = product_error(&a, &left, &t)?;
+    Ok(ratio(error, ml_matrix_columns::norm_infinity(&a)?))
+}
+
+/// Every check of the eigenvalues. The result is the sweeps of Jacobi's method.
+fn eigen_checks(r: &mut Report, w: &mut Spectrum, a: &Matrix) -> Result<usize, Error>
+    uses io, alloc
+{
+    let e = ml_eigen::decompose(&a)?;
+    note(&mut w.product, a.rows, a.cols, eigen_error(&a, &e)?);
+    note(&mut w.orthogonal, a.rows, a.cols, ratio(orthogonality(&e.vectors)?, 1.0));
+    r.expect("eigenvalues converged", e.converged);
+    r.expect("eigenvalues fall", falling(&e.values));
+    r.expect("signs of eigenvectors", settled(&e.vectors)?);
+    let v = ml_eigen::values(&a)?;
+    r.expect("eigenvalues alone", same(&v.values, &e.values) && v.iterations == e.iterations);
+    raise(&mut w.iterations, e.iterations as% f64 / a.rows as% f64);
+    let j = ml_jacobi::decompose(&a)?;
+    note(&mut w.jacobi, a.rows, a.cols, eigen_error(&a, &j)?);
+    note(&mut w.jacobi_orthogonal, a.rows, a.cols, ratio(orthogonality(&j.vectors)?, 1.0));
+    r.expect("Jacobi converged", j.converged);
+    r.expect("Jacobi falls", falling(&j.values));
+    r.expect("signs by Jacobi", settled(&j.vectors)?);
+    raise(&mut w.apart, ratio(distance_of(&j.values, &e.values), largest_abs(&j.values)));
+    raise(&mut w.sweeps, j.iterations as% f64);
+    raise(&mut w.beside, ratio(j.off_diagonal, f64_sqrt(a.rows as% f64)));
+    r.expect("nothing left beside the eigenvalues", e.off_diagonal == 0.0);
+    count_sweeps(&mut w.counts, j.iterations);
+    Ok(j.iterations)
+}
+
+fn count_sweeps(counts: &mut [usize], sweeps: usize) {
+    if sweeps < counts.len() {
+        counts[sweeps] = counts[sweeps] +% 1;
+    }
+}
+
+/// How often each number of sweeps occurred, from 0 on.
+fn print_counts(counts: &[usize])
+    uses io
+{
+    print_str("sweeps by Jacobi, matrices with 0, 1, 2 ...:");
+    for i in 0..counts.len() {
+        print_str(" ");
+        print_uint(counts[i] as u64);
+    }
+    println();
+}
+
+fn eigen_size(r: &mut Report, w: &mut Spectrum, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(7000 +% n as u64);
+    for kind in 0..SHAPES {
+        let a = symmetric(kind, n, &mut g)?;
+        let sweeps = eigen_checks(&mut r, &mut w, &a)?;
+        if kind == HILBERT || kind == VANDERMONDE || kind == GRADED {
+            raise(&mut w.singular, sweeps as% f64);
+        }
+    }
+    let a = definite(GRADED, n, &mut g)?;
+    eigen_checks(&mut r, &mut w, &a)?;
+    Ok(())
+}
+
+fn eigen_all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut w = Spectrum {
+        product: unseen(),
+        orthogonal: unseen(),
+        jacobi: unseen(),
+        jacobi_orthogonal: unseen(),
+        apart: 0.0,
+        iterations: 0.0,
+        sweeps: 0.0,
+        singular: 0.0,
+        beside: 0.0,
+        counts: [0; 32],
+    };
+    let small = [1usize, 2, 3, 6, 11];
+    let few = if full { small.len() } else { 3 };
+    for i in 0..few {
+        eigen_size(&mut r, &mut w, small[i])?;
+    }
+    if full {
+        let large = [33usize, 34, 64, 65, 100, 129, 200];
+        for i in 0..large.len() {
+            eigen_size(&mut r, &mut w, large[i])?;
+        }
+    }
+    sized(&mut r, "eigenvalues, |A - V D V^T| / (n |A|)", &w.product, 8.0);
+    sized(&mut r, "eigenvalues, |V^T V - I| / n", &w.orthogonal, 8.0);
+    sized(&mut r, "Jacobi, |A - V D V^T| / (n |A|)", &w.jacobi, 8.0);
+    sized(&mut r, "Jacobi, |V^T V - I| / n", &w.jacobi_orthogonal, 8.0);
+    measured(&mut r, "eigenvalues, largest distance from Jacobi / |A|", w.apart, 64.0);
+    measured(&mut r, "eigenvalues, sweeps per eigenvalue", w.iterations, 3.0);
+    measured(&mut r, "Jacobi, sweeps", w.sweeps, 16.0);
+    measured(&mut r, "Jacobi, sweeps for matrices singular to working precision", w.singular, 10.0);
+    measured(&mut r, "Jacobi, elements beside the diagonal / (n^0.5 |A|)", w.beside, 4.0);
+    print_counts(&w.counts);
+    Ok(())
+}
+
+fn refused_eigen(v: Result<Eigen, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn refused_values(v: Result<ml_eigen::Values, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn scaled_by(x: &mut [f64], exponent: i32) {
+    for i in 0..x.len() {
+        x[i] = ml_real::ldexp(x[i], exponent);
+    }
+}
+
+fn eigen_edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none = zeros(0, 0)?;
+    let e = ml_eigen::decompose(&none)?;
+    let v = ml_eigen::values(&none)?;
+    let j = ml_jacobi::decompose(&none)?;
+    r.expect("no eigenvalues", e.values.len() == 0 && v.values.len() == 0 && j.values.len() == 0);
+    let wide = zeros(2, 3)?;
+    r.expect("wide", refused_eigen(ml_eigen::decompose(&wide), Error::Shape));
+    r.expect("wide values", refused_values(ml_eigen::values(&wide), Error::Shape));
+    r.expect("wide Jacobi", refused_eigen(ml_jacobi::decompose(&wide), Error::Shape));
+    let bad = two(1.0, 0.0, NAN, 1.0)?;
+    r.expect("NaN", refused_eigen(ml_eigen::decompose(&bad), Error::Domain));
+    r.expect("NaN values", refused_values(ml_eigen::values(&bad), Error::Domain));
+    r.expect("NaN Jacobi", refused_eigen(ml_jacobi::decompose(&bad), Error::Domain));
+    let big = two(1.7e308, 0.0, 1.7e308, 1.7e308)?;
+    r.expect("overflow", refused_eigen(ml_eigen::decompose(&big), Error::Domain));
+    r.expect("overflow Jacobi", refused_eigen(ml_jacobi::decompose(&big), Error::Domain));
+    // The part above the diagonal is not read.
+    let above = two(2.0, NAN, 1.0, 2.0)?;
+    let known = [3.0, 1.0];
+    let f = ml_eigen::decompose(&above)?;
+    let k = ml_jacobi::decompose(&above)?;
+    r.expect("below the diagonal", distance_of(&f.values, &known) <= 8.0 * UNIT);
+    r.expect("below the diagonal, Jacobi", distance_of(&k.values, &known) <= 8.0 * UNIT);
+    // Zeros, and the identity: nothing to do.
+    let zero = zeros(3, 3)?;
+    let one = identity(3)?;
+    let z = ml_eigen::decompose(&zero)?;
+    let i = ml_eigen::decompose(&one)?;
+    let ones = [1.0, 1.0, 1.0];
+    r.expect("zeros", largest_abs(&z.values) == 0.0 && same(&z.vectors.data, &one.data));
+    r.expect("identity", same(&i.values, &ones) && same(&i.vectors.data, &one.data));
+    // A power of two changes the exponents of the eigenvalues and nothing else.
+    let mut g = seeded(77);
+    let a = symmetric(RANDOM, 9, &mut g)?;
+    let shifts = [-900i32, -1, 700];
+    for q in 0..shifts.len() {
+        let mut b = copied(&a)?;
+        scaled_by(&mut b.data, shifts[q]);
+        let before = ml_eigen::decompose(&a)?;
+        let mut after = ml_eigen::decompose(&b)?;
+        scaled_by(&mut after.values, -shifts[q]);
+        r.expect("scaled values", same(&before.values, &after.values));
+        r.expect("scaled vectors", same(&before.vectors.data, &after.vectors.data));
+        let mut turned = ml_jacobi::decompose(&b)?;
+        scaled_by(&mut turned.values, -shifts[q]);
+        let plain = ml_jacobi::decompose(&a)?;
+        r.expect("scaled Jacobi", same(&plain.values, &turned.values));
+    }
+    Ok(())
+}
+
+// Singular values
+
+/// `U D V^T` for random orthonormal columns and the values that `chosen` gives.
+fn with_values(kind: u32, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let k = ml_linalg::least(rows, cols);
+    let mut values = filled(k, 0.0)?;
+    chosen(kind, &mut values);
+    let mut u = random_orthogonal(rows, k, &mut g)?;
+    let v = random_orthogonal(cols, k, &mut g)?;
+    ml_matrix_columns::scale_columns(&mut u, &values)?;
+    let t = transposed(&v)?;
+    multiply(&u, &t)
+}
+
+fn rectangle(kind: u32, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    if kind == SPREAD || kind == REPEATED {
+        return with_values(kind, rows, cols, &mut g);
+    }
+    made(kind, rows, cols, &mut g)
+}
+
+struct Singular {
+    product: Sized,
+    left: Sized,
+    right: Sized,
+    inverse: f64,
+    iterations: f64,
+    top: f64,
+    top_steps: f64,
+}
+
+/// `|A - U D V^T|` relative to `|A|`.
+fn svd_error(a: &Matrix, s: &Svd) -> Result<f64, Error>
+    uses alloc
+{
+    let mut left = copied(&s.u)?;
+    ml_matrix_columns::scale_columns(&mut left, &s.values)?;
+    let t = transposed(&s.v)?;
+    let error = product_error(&a, &left, &t)?;
+    Ok(ratio(error, ml_matrix_columns::norm_infinity(&a)?))
+}
+
+fn svd_checks(r: &mut Report, w: &mut Singular, a: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    let s = ml_svd::decompose(&a)?;
+    let k = ml_linalg::least(a.rows, a.cols);
+    r.expect("thin", s.u.cols == k && s.v.cols == k && s.values.len() == k);
+    note(&mut w.product, a.rows, a.cols, svd_error(&a, &s)?);
+    note(&mut w.left, a.rows, a.cols, ratio(orthogonality(&s.u)?, 1.0));
+    note(&mut w.right, a.rows, a.cols, ratio(orthogonality(&s.v)?, 1.0));
+    r.expect("singular values converged", s.converged && s.off_diagonal == 0.0);
+    r.expect("singular values fall", falling(&s.values) && not_negative(&s.values));
+    r.expect("signs of singular vectors", settled(&s.v)?);
+    let v = ml_svd::values(&a)?;
+    r.expect("singular values alone", same(&v.values, &s.values) && v.iterations == s.iterations);
+    raise(&mut w.iterations, s.iterations as% f64 / k as% f64);
+    if a.rows != a.cols {
+        let t = transposed(&a)?;
+        let u = ml_svd::values(&t)?;
+        r.expect("singular values of the transpose", same(&u.values, &s.values));
+    }
+    // `A X A = A` for the inverse `X`. The errors of `X` grow with its norm.
+    let x = ml_svd::pseudo_inverse(&a, 1e-10)?;
+    let p = multiply(&a, &x)?;
+    let error = product_error(&a, &p, &a)?;
+    let size = ml_matrix_columns::norm_infinity(&a)?;
+    let grown = 1.0 + size * ml_matrix_columns::norm_infinity(&x)?;
+    let left_out = left_out_of(&s.values, 1e-10);
+    raise(&mut w.inverse, ratio(error, size * grown + left_out / UNIT));
+    Ok(())
+}
+
+/// The largest value that `pseudo_inverse` takes as zero.
+fn left_out_of(values: &[f64], tolerance: f64) -> f64 {
+    let k = ml_svd::rank(&values, tolerance);
+    if k < values.len() { values[k] } else { 0.0 }
+}
+
+fn svd_size(r: &mut Report, w: &mut Singular, rows: usize, cols: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(9000 +% (rows *% 1000 +% cols) as u64);
+    for kind in 0..SHAPES {
+        let a = rectangle(kind, rows, cols, &mut g)?;
+        svd_checks(&mut r, &mut w, &a)?;
+        if rows > 2 && cols > 2 && (kind == SPREAD || kind == VANDERMONDE || kind == HILBERT) {
+            top_checks(&mut r, &mut w, &a, 3)?;
+        }
+    }
+    Ok(())
+}
+
+fn top_checks(r: &mut Report, w: &mut Singular, a: &Matrix, count: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let all = ml_svd::values(&a)?;
+    let mut g = seeded(5);
+    let t = ml_svd_top::decompose(&a, count, 1e-12, 50, &mut g)?;
+    r.expect("top values converged", t.converged && t.residual <= 1e-12);
+    raise(&mut w.top_steps, t.iterations as% f64);
+    note(&mut w.left, a.rows, a.cols, ratio(orthogonality(&t.u)?, 1.0));
+    note(&mut w.right, a.rows, a.cols, ratio(orthogonality(&t.v)?, 1.0));
+    r.expect("signs of the top vectors", settled(&t.v)?);
+    if count <= all.values.len() && count > 0 {
+        let off = distance_of(&t.values, &all.values[0..count]);
+        raise(&mut w.top, ratio(off, all.values[0]));
+    }
+    let mut again = seeded(5);
+    let u = ml_svd_top::decompose(&a, count, 1e-12, 50, &mut again)?;
+    r.expect("the same start", same(&t.v.data, &u.v.data) && same(&t.values, &u.values));
+    Ok(())
+}
+
+fn svd_all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut w = Singular {
+        product: unseen(),
+        left: unseen(),
+        right: unseen(),
+        inverse: 0.0,
+        iterations: 0.0,
+        top: 0.0,
+        top_steps: 0.0,
+    };
+    let rows = [1usize, 5, 1, 2, 6, 4, 8];
+    let cols = [1usize, 1, 5, 2, 4, 6, 8];
+    let few = if full { rows.len() } else { 5 };
+    for i in 0..few {
+        svd_size(&mut r, &mut w, rows[i], cols[i])?;
+    }
+    if full {
+        let more_rows = [40usize, 33, 65, 200, 50, 129, 200, 500];
+        let more_cols = [33usize, 40, 65, 50, 200, 97, 200, 20];
+        for i in 0..more_rows.len() {
+            svd_size(&mut r, &mut w, more_rows[i], more_cols[i])?;
+        }
+    }
+    sized(&mut r, "SVD, |A - U D V^T| / (n |A|)", &w.product, 8.0);
+    sized(&mut r, "SVD, |U^T U - I| / n", &w.left, 8.0);
+    sized(&mut r, "SVD, |V^T V - I| / n", &w.right, 8.0);
+    measured(&mut r, "pseudo-inverse, |A - A X A| / (|A| (1 + |A| |X|))", w.inverse, 64.0);
+    measured(&mut r, "SVD, sweeps per value", w.iterations, 4.0);
+    measured(&mut r, "top values, distance from the SVD / |A|", w.top, 64.0);
+    measured(&mut r, "top values, steps", w.top_steps, 20.0);
+    Ok(())
+}
+
+fn refused_svd(v: Result<Svd, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn refused_top(v: Result<Top, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+/// The largest norm of `A v - s u`, relative to the largest value.
+fn largest_miss(a: &Matrix, t: &Top) -> Result<f64, Error>
+    uses alloc
+{
+    let us = transposed(&t.u)?;
+    let vs = transposed(&t.v)?;
+    let mut most = 0.0;
+    for i in 0..t.values.len() {
+        let u = ml_matrix::row(&us, i)?;
+        let v = ml_matrix::row(&vs, i)?;
+        let mut b = ml_vec::copied(&u)?;
+        ml_vector::scale(t.values[i], &mut b);
+        let e = residual_vector(&a, &v, &b)?;
+        raise(&mut most, norm(&e) / t.values[0]);
+    }
+    Ok(most)
+}
+
+fn svd_edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [0usize, 0, 3];
+    let widths = [0usize, 3, 0];
+    let mut g = seeded(1);
+    for i in 0..sizes.len() {
+        let a = zeros(sizes[i], widths[i])?;
+        let s = ml_svd::decompose(&a)?;
+        let v = ml_svd::values(&a)?;
+        r.expect("empty SVD", s.values.len() == 0 && v.values.len() == 0 && s.converged);
+        r.expect("empty sides", s.u.rows == sizes[i] && s.v.rows == widths[i] && s.u.cols == 0);
+        let x = ml_svd::pseudo_inverse(&a, 0.0)?;
+        r.expect("empty inverse", x.rows == widths[i] && x.cols == sizes[i]);
+        let t = ml_svd_top::decompose(&a, 0, 0.0, 1, &mut g)?;
+        r.expect("no top values", t.values.len() == 0 && t.converged && t.v.rows == widths[i]);
+    }
+    let bad = two(1.0, NAN, 0.0, 1.0)?;
+    r.expect("NaN", refused_svd(ml_svd::decompose(&bad), Error::Domain));
+    r.expect("NaN values", refused_values(ml_svd::values(&bad), Error::Domain));
+    r.expect("NaN inverse", refused_matrix(ml_svd::pseudo_inverse(&bad, 0.0), Error::Domain));
+    let nan_top = ml_svd_top::decompose(&bad, 1, 0.0, 1, &mut g);
+    r.expect("NaN top", refused_top(nan_top, Error::Domain));
+    let big = two(1.7e308, 1.7e308, 1.7e308, 1.7e308)?;
+    r.expect("overflow", refused_svd(ml_svd::decompose(&big), Error::Domain));
+    let small = two(1e-310, 0.0, 0.0, 1e-310)?;
+    r.expect(
+        "inverse overflow",
+        refused_matrix(ml_svd::pseudo_inverse(&small, 0.0), Error::Domain),
+    );
+    r.expect("bad tolerance", refused_matrix(ml_svd::pseudo_inverse(&small, NAN), Error::Domain));
+    let wide = zeros(2, 3)?;
+    let many = ml_svd_top::decompose(&wide, 3, 0.0, 1, &mut g);
+    r.expect("too many", refused_top(many, Error::Shape));
+    let never = ml_svd_top::decompose(&wide, 1, 0.0, 0, &mut g);
+    r.expect("no steps", refused_top(never, Error::Limit));
+    let odd = ml_svd_top::decompose(&wide, 1, -1.0, 1, &mut g);
+    r.expect("negative tolerance", refused_top(odd, Error::Domain));
+    // Zeros: every value is zero, the vectors are still orthonormal, and the inverse is zero.
+    let z = ml_svd::decompose(&wide)?;
+    r.expect("zeros", largest_abs(&z.values) == 0.0 && z.values.len() == 2);
+    r.expect("orthonormal beside zeros", orthogonality(&z.v)? <= 8.0 * UNIT);
+    let x = ml_svd::pseudo_inverse(&wide, 0.0)?;
+    r.expect("inverse of zeros", x.rows == 3 && x.cols == 2 && largest_abs(&x.data) == 0.0);
+    r.expect("rank of zeros", ml_svd::rank(&z.values, 0.0) == 0);
+    let falls = [4.0, 2.0, 1e-20, 0.0];
+    r.expect("rank", ml_svd::rank(&falls, 1e-15) == 2 && ml_svd::rank(&falls, 0.0) == 3);
+    let one = identity(3)?;
+    let ones = [1.0, 1.0, 1.0];
+    let i = ml_svd::decompose(&one)?;
+    r.expect("identity", same(&i.values, &ones) && distance(&i.v, &one) == 0.0);
+    // A limit of one step is reported.
+    let flat = made(RANDOM, 30, 20, &mut g)?;
+    let early = ml_svd_top::decompose(&flat, 2, 1e-12, 1, &mut g)?;
+    r.expect("stopped early", !early.converged && early.residual > 1e-12 && early.iterations == 1);
+    let five = ml_svd_top::decompose(&flat, 5, 1e-12, 1, &mut g)?;
+    let miss = largest_miss(&flat, &five)?;
+    r.expect("residual of the top values", f64_abs(miss - five.residual) <= 1e-12);
+    // A power of two changes the exponents of the values and nothing else.
+    let a = made(RANDOM, 7, 5, &mut g)?;
+    let before = ml_svd::decompose(&a)?;
+    let shifts = [-900i32, -1, 700];
+    for q in 0..shifts.len() {
+        let mut b = copied(&a)?;
+        scaled_by(&mut b.data, shifts[q]);
+        let mut after = ml_svd::decompose(&b)?;
+        scaled_by(&mut after.values, -shifts[q]);
+        r.expect("scaled singular values", same(&before.values, &after.values));
+        r.expect("scaled left vectors", same(&before.u.data, &after.u.data));
+        r.expect("scaled right vectors", same(&before.v.data, &after.v.data));
+    }
+    Ok(())
+}
+
+// Ties
+
+/// Which of equal candidates counts is part of the results.
+fn ties(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let equal = two(1.0, 2.0, -1.0, 3.0)?;
+    let f = ml_lu::factor(&equal)?;
+    let kept = [0usize, 1, 2];
+    r.expect("first pivot of LU", same_order(&f.order, &kept[0..2]));
+    let one = identity(3)?;
+    let p = ml_cholesky_pivoted::factor(&one, 0.0)?;
+    r.expect("first pivot of Cholesky", same_order(&p.order, &kept));
+    let q = ml_qr::factor_pivoted(&one)?;
+    r.expect("first pivot of QR", same_order(&q.order, &kept));
+    let e = ml_eigen::decompose(&one)?;
+    r.expect("order of equal eigenvalues", same(&e.vectors.data, &one.data));
+    // The first element within 2^-20 of the largest magnitude decides the sign.
+    let down = [-1.0, 1.0];
+    let up = [1.0, -1.0];
+    let later = [0.5, -1.0, 1.0];
+    let near = [-1.0, 1.000000001];
+    let far = [-0.999, 1.0];
+    r.expect("sign, first of equal", ml_linalg::points_down(&down) && !ml_linalg::points_down(&up));
+    r.expect("sign, not the first", ml_linalg::points_down(&later));
+    r.expect("sign, nearly equal", ml_linalg::points_down(&near) && !ml_linalg::points_down(&far));
+    r.expect("sign of nothing", !ml_linalg::points_down(&down[0..0]));
+    Ok(())
+}
+
+// Ranks that are known because of the way a matrix is made
+
+/// The matrices of one family and how often each routine reported another rank.
+struct Ranks {
+    cases: usize,
+    pivoted: f64,
+    scaled: f64,
+    singular: f64,
+    cholesky: f64,
+    /// The least singular value that must count and the largest one that must not, relative to the
+    /// tolerance times the first.
+    kept: f64,
+    dropped: f64,
+}
+
+fn no_ranks() -> Ranks {
+    Ranks {
+        cases: 0,
+        pivoted: 0.0,
+        scaled: 0.0,
+        singular: 0.0,
+        cholesky: 0.0,
+        kept: 1.0 / 0.0,
+        dropped: 0.0,
+    }
+}
+
+fn miscounted(wrong: &mut f64, found: usize, rank: usize) {
+    if found != rank {
+        wrong = wrong + 1.0;
+    }
+}
+
+/// Powers of two from `2^-30` to `2^30`.
+fn draw_units(units: &mut [f64], g: &mut Rng) {
+    for j in 0..units.len() {
+        let x = next(&mut g);
+        units[j] = ml_real::ldexp(1.0, (x % 61) as i32 - 30);
+    }
+}
+
+/// Turn pairs of rows of the `n` by `m` table `t` until all have the same norm. This changes no
+/// singular value.
+fn level_rows(t: &mut [f64], n: usize, m: usize)
+    requires t.len() == n * m
+    ensures t.len() == old(t).len()
+{
+    for step in 0..n {
+        let mut low = 1.0 / 0.0;
+        let mut high = 0.0;
+        let mut total = 0.0;
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        for k in 0..n
+            invariant t.len() == n * m && i < n && j < n
+        {
+            proof {
+                row_fits(k as int, n as int, m as int);
+            }
+            let size = ml_vector::dot(&t[k * m..k * m + m], &t[k * m..k * m + m]);
+            total = total + size;
+            if size < low {
+                low = size;
+                i = k;
+            }
+            if size > high {
+                high = size;
+                j = k;
+            }
+        }
+        let level = total / n as% f64;
+        if high <= level || low >= level || i == j {
+            return;
+        }
+        proof {
+            row_fits(i as int, n as int, m as int);
+            row_fits(j as int, n as int, m as int);
+        }
+        let both = ml_vector::dot(&t[i * m..i * m + m], &t[j * m..j * m + m]);
+        let root = f64_sqrt(both * both + (high - level) * (level - low));
+        let q = if both >= 0.0 { -(both + root) } else { root - both };
+        let z = (low - level) / q;
+        let c = 1.0 / f64_sqrt(1.0 + z * z);
+        turn_pair(&mut t, n, m, i, j, c, z * c);
+    }
+}
+
+/// Row `i` becomes `c` times itself plus `s` times row `j`, and row `j` the opposite.
+fn turn_pair(t: &mut [f64], n: usize, m: usize, i: usize, j: usize, c: f64, s: f64)
+    requires t.len() == n * m && i < n && j < n
+    ensures t.len() == old(t).len()
+{
+    for l in 0..m {
+        proof {
+            cell_fits(i as int, l as int, n as int, m as int);
+            cell_fits(j as int, l as int, n as int, m as int);
+        }
+        let x = t[i * m + l];
+        let y = t[j * m + l];
+        t[i * m + l] = c * x + s * y;
+        t[j * m + l] = c * y - s * x;
+    }
+}
+
+/// A matrix with the singular values of `a` whose columns all have the same norm. Least squares
+/// scales the columns, and this keeps the singular values apart when it does.
+fn levelled(a: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut t = transposed(&a)?;
+    if is_valid(&t) {
+        level_rows(&mut t.data, t.rows, t.cols);
+    }
+    transposed(&t)
+}
+
+/// Compare every reported rank of `a`, and that of the semidefinite matrix `s`, with `rank`.
+/// Least squares gets `level`, which has the singular values of `a`.
+fn rank_case(
+    w: &mut Ranks,
+    a: &Matrix,
+    level: &Matrix,
+    s: &Matrix,
+    rank: usize,
+    tolerance: f64,
+    square: f64,
+    g: &mut Rng,
+) -> Result<(), Error>
+    uses alloc
+{
+    w.cases = w.cases +% 1;
+    let f = ml_qr::factor_pivoted(&a)?;
+    miscounted(&mut w.pivoted, ml_qr::rank(&f, tolerance)?, rank);
+    // The fit does not depend on the units of the columns.
+    let mut units = filled(a.cols, 0.0)?;
+    draw_units(&mut units, &mut g);
+    let mut b = copied(&level)?;
+    ml_matrix_columns::scale_columns(&mut b, &units)?;
+    let right = random_vector(a.rows, &mut g)?;
+    let h = ml_least_squares::fit_vector(&b, &right, tolerance)?;
+    miscounted(&mut w.scaled, h.rank, rank);
+    let v = ml_svd::values(&a)?;
+    miscounted(&mut w.singular, ml_svd::rank(&v.values, tolerance), rank);
+    if rank > 0 && rank <= v.values.len() {
+        let limit = tolerance * v.values[0];
+        if v.values[rank - 1] / limit < w.kept {
+            w.kept = v.values[rank - 1] / limit;
+        }
+        if rank < v.values.len() {
+            raise(&mut w.dropped, v.values[rank] / limit);
+        }
+    }
+    let l = ml_cholesky_pivoted::factor(&s, square)?;
+    miscounted(&mut w.cholesky, l.rank, rank);
+    Ok(())
+}
+
+/// Random factors with `rank` columns and rows. Their product has this rank, and so has the Gram
+/// matrix of the second one.
+fn product_of_rank(w: &mut Ranks, rows: usize, cols: usize, rank: usize, g: &mut Rng) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let left = random_matrix(rows, rank, &mut g)?;
+    let right = random_matrix(rank, cols, &mut g)?;
+    let a = multiply(&left, &right)?;
+    let s = ml_matrix_gram::gram(&right)?;
+    rank_case(
+        &mut w,
+        &a,
+        &a,
+        &s,
+        rank,
+        rank_tolerance(rows, cols),
+        rank_tolerance(cols, cols),
+        &mut g,
+    )
+}
+
+/// Columns that are orthonormal up to rounding.
+fn orthonormal(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let a = random_matrix(rows, cols, &mut g)?;
+    let f = ml_qr::factor(&a)?;
+    ml_qr::thin_q(&f)
+}
+
+/// `rank` values that fall evenly in their logarithm from 1 to `kept`, and then others from
+/// `dropped` down to a tenth of that.
+fn gapped(values: &mut [f64], rank: usize, kept: f64, dropped: f64) {
+    let n = values.len();
+    for i in 0..n {
+        if i < rank {
+            let share = if rank < 2 { 0.0 } else { i as% f64 / (rank - 1) as% f64 };
+            values[i] = ml_pow::pow(kept, share);
+        } else {
+            values[i] = dropped * ml_pow::pow(0.1, (i - rank) as% f64 / n as% f64);
+        }
+    }
+}
+
+/// `U D V^T` for `D` with the diagonal `values`.
+fn composed(u: &Matrix, values: &[f64], v: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut left = copied(&u)?;
+    ml_matrix_columns::scale_columns(&mut left, &values)?;
+    let t = transposed(&v)?;
+    multiply(&left, &t)
+}
+
+/// A matrix whose singular values are at least `GAP` times the tolerance or at most the tolerance
+/// divided by `GAP`, and a semidefinite one whose eigenvalues are at least `10 n` times the limit
+/// for its diagonal or at most that divided by `GAP`. After `k` steps of Cholesky the largest
+/// diagonal element is at least eigenvalue `k + 1` divided by `n`, so the first ones must count.
+fn gap_of_rank(
+    w: &mut Ranks,
+    rows: usize,
+    cols: usize,
+    rank: usize,
+    tolerance: f64,
+    g: &mut Rng,
+) -> Result<(), Error>
+    uses alloc
+{
+    let k = ml_linalg::least(rows, cols);
+    let mut values = filled(k, 0.0)?;
+    let u = orthonormal(rows, k, &mut g)?;
+    let v = orthonormal(cols, k, &mut g)?;
+    gapped(&mut values, rank, GAP * tolerance, tolerance / GAP);
+    let a = composed(&u, &values, &v)?;
+    gapped(&mut values, rank, 10.0 * cols as% f64 * tolerance, tolerance / GAP);
+    let s = composed(&v, &values, &v)?;
+    let diagonal = ml_matrix::diagonal_of(&s)?;
+    let top = largest_abs(&diagonal);
+    let level = levelled(&a)?;
+    rank_case(&mut w, &a, &level, &s, rank, tolerance, tolerance / top, &mut g)
+}
+
+fn rank_size(p: &mut Ranks, q: &mut Ranks, rows: usize, cols: usize, times: u32) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let k = ml_linalg::least(rows, cols);
+    let ranks = [1usize, 2, k / 4, k / 2, k -% 1, k];
+    let tolerances = [1e-4, 1e-8, 1e-12];
+    let mut g = seeded(6000 +% (rows *% 1000 +% cols) as u64);
+    for i in 0..ranks.len() {
+        let rank = ranks[i];
+        if rank > 0 && rank <= k && (i == 0 || rank > ranks[i - 1]) {
+            for time in 0..times {
+                product_of_rank(&mut p, rows, cols, rank, &mut g)?;
+            }
+            for j in 0..tolerances.len() {
+                gap_of_rank(&mut q, rows, cols, rank, tolerances[j], &mut g)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How far the singular values keep from the tolerance on both sides.
+const GAP: f64 = 100.0;
+
+fn print_ranks(r: &mut Report, family: &[u8], w: &Ranks)
+    uses io
+{
+    print_str("ranks, ");
+    print_bytes(&family);
+    print_str(": ");
+    print_uint(w.cases as u64);
+    print_str(" matrices");
+    println();
+    measured_as(&mut r, "wrong ranks by QR with pivots, ", &family, w.pivoted, 0.0);
+    measured_as(&mut r, "wrong ranks by least squares, ", &family, w.scaled, 0.0);
+    measured_as(&mut r, "wrong ranks by singular values, ", &family, w.singular, 0.0);
+    measured_as(&mut r, "wrong ranks by Cholesky with pivots, ", &family, w.cholesky, 0.0);
+    measured_as(&mut r, "tolerance / least value that counts, ", &family, 1.0 / w.kept, 0.5);
+    measured_as(&mut r, "largest value that does not / tolerance, ", &family, w.dropped, 0.5);
+}
+
+fn rank_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut p = no_ranks();
+    let mut q = no_ranks();
+    let rows = [6usize, 13, 40, 64, 65, 129, 200, 50, 500, 20];
+    let cols = [4usize, 13, 33, 100, 65, 97, 200, 200, 20, 500];
+    for i in 0..rows.len() {
+        rank_size(&mut p, &mut q, rows[i], cols[i], 5)?;
+    }
+    print_ranks(&mut r, "products of random factors", &p);
+    print_ranks(&mut r, "singular values with a gap", &q);
+    Ok(())
+}
+
+// Tables for `verify.py`: a matrix as its name, sizes and bits, then the results for it.
+
+fn numbers(values: &[f64])
+    uses io
+{
+    for i in 0..values.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(values[i]));
+    }
+    println();
+}
+
+fn table(name: &[u8], rows: usize, cols: usize, values: &[f64])
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(rows as u64);
+    print_str(" ");
+    print_uint(cols as u64);
+    numbers(&values);
+}
+
+fn matrix_table(name: &[u8], m: &Matrix)
+    uses io
+{
+    table(&name, m.rows, m.cols, &m.data);
+}
+
+/// The matrices of the tables for square systems.
+fn tables(count: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let kinds = [RANDOM, RANDOM, RANDOM, HILBERT, HILBERT, VANDERMONDE, GRADED, TINY, HUGE, RANDOM];
+    let sizes = [1usize, 2, 6, 4, 10, 8, 10, 7, 7, 12];
+    let mut g = seeded(4242);
+    for q in 0..ml_linalg::least(count, kinds.len()) {
+        let n = sizes[q];
+        let a = made(kinds[q], n, n, &mut g)?;
+        lu_table(&a, &mut g)?;
+        let s = definite(kinds[q], n, &mut g)?;
+        cholesky_table(&s, &mut g)?;
+    }
+    Ok(())
+}
+
+fn lu_table(a: &Matrix, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = a.rows;
+    let f = ml_lu::factor(&a)?;
+    let b = random_vector(n, &mut g)?;
+    matrix_table("square", &a);
+    table("right", n, 1, &b);
+    let x = ml_lu::solve_anyway(&f, &b)?;
+    table("lu.solve", n, 1, &x);
+    let z = ml_lu::solve_transposed(&f, &b)?;
+    table("lu.transposed", n, 1, &z);
+    let y = ml_lu::solve_refined(&a, &f, &b)?;
+    table("lu.refined", n, 1, &y.x);
+    let inverse = ml_lu::inverse(&f)?;
+    matrix_table("lu.inverse", &inverse);
+    let d = ml_lu::determinant(&f)?;
+    let ds = [d.sign, d.log_magnitude, d.value];
+    table("lu.determinant", 3, 1, &ds);
+    let rc = [f.reciprocal_condition];
+    table("lu.condition", 1, 1, &rc);
+    Ok(())
+}
+
+fn cholesky_table(a: &Matrix, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = a.rows;
+    let l = ml_cholesky::factor(&a)?;
+    let b = random_vector(n, &mut g)?;
+    matrix_table("definite", &a);
+    table("right", n, 1, &b);
+    let x = ml_cholesky::solve(&l, &b)?;
+    table("cholesky.solve", n, 1, &x);
+    let inverse = ml_cholesky::inverse(&l)?;
+    matrix_table("cholesky.inverse", &inverse);
+    let d = [ml_cholesky::log_determinant(&l)?, ml_cholesky::reciprocal_condition(&a, &l)?];
+    table("cholesky.scalars", 2, 1, &d);
+    Ok(())
+}
+
+fn indices(name: &[u8], values: &[usize])
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(values.len() as u64);
+    print_str(" 1");
+    for i in 0..values.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(values[i] as% f64));
+    }
+    println();
+}
+
+/// Factors of which Python computes every bit again.
+fn qr_tables() -> Result<(), Error>
+    uses io, alloc
+{
+    let kinds = [RANDOM, RANDOM, HILBERT, GRADED, RANDOM, RANDOM, TINY, HUGE];
+    let rows = [1usize, 7, 6, 9, 5, 40, 6, 6];
+    let cols = [1usize, 4, 6, 5, 8, 35, 3, 3];
+    let mut g = seeded(515);
+    for q in 0..kinds.len() {
+        let a = made(kinds[q], rows[q], cols[q], &mut g)?;
+        matrix_table("rectangle", &a);
+        let f = ml_qr::factor(&a)?;
+        matrix_table("qr.factors", &f.factors);
+        matrix_table("qr.blocks", &f.blocks);
+        let p = ml_qr::factor_pivoted(&a)?;
+        indices("qr.order", &p.order);
+        matrix_table("qr.pivoted", &p.factors);
+    }
+    Ok(())
+}
+
+/// Round to 20 bits after the point, so that sums of a few elements are exact.
+fn coarsen(a: &mut [f64]) {
+    for i in 0..a.len() {
+        a[i] = f64_floor(a[i] * 1048576.0) / 1048576.0;
+    }
+}
+
+/// Least squares problems whose solutions Python computes exactly.
+fn fit_tables() -> Result<(), Error>
+    uses io, alloc
+{
+    let kinds = [
+        RANDOM,
+        RANDOM,
+        HILBERT,
+        VANDERMONDE,
+        DEPENDENT,
+        DEPENDENT,
+        DEPENDENT,
+        RANDOM,
+        TINY,
+    ];
+    let rows = [1usize, 9, 8, 12, 9, 5, 7, 4, 8];
+    let cols = [1usize, 4, 5, 6, 6, 9, 7, 7, 3];
+    let mut g = seeded(616);
+    for q in 0..kinds.len() {
+        let (m, n) = (rows[q], cols[q]);
+        let mut a = made(RANDOM, m, n, &mut g)?;
+        if kinds[q] == DEPENDENT {
+            coarsen(&mut a.data);
+            if a.data.len() == m * n {
+                dependent_columns(&mut a, m, n);
+            }
+        } else if kinds[q] != RANDOM {
+            let other = made(kinds[q], m, n, &mut g)?;
+            a = other;
+        }
+        let b = random_vector(m, &mut g)?;
+        matrix_table("rectangle", &a);
+        table("right", m, 1, &b);
+        let f = ml_least_squares::fit_vector(&a, &b, rank_tolerance(m, n))?;
+        table("fit.x", n, 1, &f.x.data);
+        table("fit.residual", 1, 1, &f.residuals);
+        let rank = [f.rank];
+        indices("fit.rank", &rank);
+        if f.rank == n {
+            let h = ml_qr::factor(&a)?;
+            let inverse = ml_qr::gram_inverse(&h)?;
+            matrix_table("qr.inverse", &inverse);
+        }
+    }
+    Ok(())
+}
+
+fn dependent_columns(a: &mut Matrix, m: usize, n: usize) {
+    if a.data.len() > 0 && is_valid(&a) && a.rows == m && a.cols == n {
+        make_dependent(&mut a.data, m, n);
+    }
+}
+
+/// Symmetric matrices of which Python finds the eigenvalues in 60 digits.
+fn eigen_tables(count: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(818);
+    let sizes = [1usize, 2, 5, 8, 12];
+    for q in 0..ml_linalg::least(count, sizes.len()) {
+        for kind in 0..SHAPES {
+            if q == 0 || kind != HILBERT || sizes[q] == 8 {
+                let a = symmetric(kind, sizes[q], &mut g)?;
+                eigen_table(&a)?;
+            }
+        }
+        let a = definite(GRADED, sizes[q], &mut g)?;
+        eigen_table(&a)?;
+    }
+    Ok(())
+}
+
+fn eigen_table(a: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    matrix_table("symmetric", &a);
+    let e = ml_eigen::decompose(&a)?;
+    table("eigen.values", 1, a.rows, &e.values);
+    matrix_table("eigen.vectors", &e.vectors);
+    let j = ml_jacobi::decompose(&a)?;
+    table("jacobi.values", 1, a.rows, &j.values);
+    matrix_table("jacobi.vectors", &j.vectors);
+    Ok(())
+}
+
+/// Matrices of which Python finds the singular values in 80 digits, and the exact inverse.
+fn svd_tables(count: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows = [1usize, 2, 7, 4, 9, 12];
+    let cols = [1usize, 2, 4, 7, 9, 6];
+    let mut g = seeded(929);
+    for q in 0..ml_linalg::least(count, rows.len()) {
+        let (m, n) = (rows[q], cols[q]);
+        for kind in 0..SHAPES {
+            let mut a = rectangle(if kind == DEPENDENT { RANDOM } else { kind }, m, n, &mut g)?;
+            if kind == DEPENDENT {
+                coarsen(&mut a.data);
+                dependent_columns(&mut a, m, n);
+            }
+            svd_table(&a, kind)?;
+        }
+    }
+    Ok(())
+}
+
+fn svd_table(a: &Matrix, kind: u32) -> Result<(), Error>
+    uses io, alloc
+{
+    matrix_table("rectangle", &a);
+    let s = ml_svd::decompose(&a)?;
+    table("svd.values", 1, s.values.len(), &s.values);
+    matrix_table("svd.u", &s.u);
+    matrix_table("svd.v", &s.v);
+    if kind == RANDOM || kind == DEPENDENT || kind == TINY || kind == HUGE {
+        let x = ml_svd::pseudo_inverse(&a, 1e-13)?;
+        matrix_table("svd.inverse", &x);
+    }
+    Ok(())
+}
+
+/// Graded bidiagonal matrices, whose small singular values are certain.
+fn bidiagonal_tables(count: u32) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(303);
+    for q in 0..count {
+        let n = 10usize;
+        let mut d = random_vector(n, &mut g)?;
+        let mut e = random_vector(n, &mut g)?;
+        grade(&mut d, q);
+        grade(&mut e, q);
+        table("bidiagonal.d", 1, n, &d);
+        table("bidiagonal.e", 1, n, &e);
+        run_bidiagonal(&mut d, &mut e)?;
+        table("bidiagonal.values", 1, n, &d);
+    }
+    Ok(())
+}
+
+/// `e` has one element more than needed.
+fn run_bidiagonal(d: &mut [f64], e: &mut [f64]) -> Result<(), Error>
+    uses alloc
+{
+    if d.len() == 0 || e.len() != d.len() {
+        return Err(Error::Shape);
+    }
+    values_with(&mut d, &mut e)
+}
+
+fn values_with(d: &mut [f64], e: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires d.len() > 0 && e.len() == d.len()
+{
+    let mut none: [f64; 0] = [];
+    let mut also: [f64; 0] = [];
+    let last = d.len() - 1;
+    only_values(&mut d, &mut e[0..last], &mut none, &mut also)
+}
+
+fn only_values(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires e.len() + 1 == d.len() && u.len() == 0 && v.len() == 0
+{
+    let progress = ml_bidiagonal::diagonalize(&mut d, &mut e, &mut u, 0, &mut v, 0)?;
+    if progress.converged { Ok(()) } else { Err(Error::Limit) }
+}
+
+/// Multiply the elements by powers of two that fall, rise or fall and rise.
+fn grade(x: &mut [f64], kind: u32) {
+    let n = x.len();
+    for i in 0..n {
+        let k = (i % 1000) as i32;
+        let e = if kind == 0 {
+            0
+        } else if kind == 1 {
+            -8 * k
+        } else if kind == 2 {
+            8 * k - 72
+        } else if kind == 3 {
+            if k % 2 == 0 { 0 } else { -40 }
+        } else if kind == 4 {
+            -20 * k
+        } else if k < 5 {
+            -10 * k
+        } else {
+            -10 * (9 - (k % 10))
+        };
+        x[i] = ml_real::ldexp(x[i], e);
+    }
+}

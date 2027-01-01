@@ -1,0 +1,328 @@
+use learn_minimize_big_envelope::{Interval, Lowest, Plane, below, lowest};
+use learn_minimize_big_int::{abs, bits, clamp, max, min, nth};
+use learn_minimize_big_newton::newton;
+use learn_minimize_big_path::raise;
+use learn_minimize_big_run::{inside, input, known, probe, range, reach, value};
+use learn_minimize_big_shared::{add, draw, lost, same};
+use learn_minimize_big_types::Observation;
+
+fn put(x: &mut [BigInt], j: usize, y: BigInt)
+    ensures x.len() == old(x).len()
+{
+    if j < x.len() {
+        x[j] = y;
+    }
+}
+
+/// The coordinates of `x` along the axes.
+fn part(x: &[BigInt], axes: &[usize]) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..axes.len() {
+        add(&mut out, nth(&x, axes[i]))?;
+    }
+    Ok(out)
+}
+
+/// Replace the coordinates of `x` along the axes.
+fn put_part(x: &mut Vec<BigInt>, axes: &[usize], t: &[BigInt]) {
+    for i in 0..axes.len() {
+        put(&mut x, axes[i], nth(&t, i));
+    }
+}
+
+/// A plane through unit differences. Exactly on a ridge they would mix two sides, so step off it.
+fn tangent<O: Objective>(r: &mut Run, o: &mut O, center: &[BigInt], axes: &[usize]) -> Result<
+    Plane,
+    Halt,
+>
+    uses io, alloc
+{
+    let mut at = same(&center)?;
+    for i in 0..axes.len() {
+        let j: usize = axes[i];
+        let w = range(&r, j)?;
+        let u: u64 = draw(&mut r.rng);
+        let off: BigInt = (u % 61 + 3) as BigInt;
+        let t: BigInt = nth(&at, j);
+        let x: BigInt = if t + off < w.hi { t + off } else { t - off };
+        put(&mut at, j, clamp(x, w.lo, w.hi));
+    }
+    let first = same(&at)?;
+    let k = probe(&mut r, &mut o, first)?;
+    let base = value(&r, k)?;
+    let mut slope: Vec<BigInt> = vec_new();
+    for i in 0..axes.len() {
+        let j: usize = axes[i];
+        let w = range(&r, j)?;
+        let up: bool = nth(&at, j) < w.hi;
+        let mut x = same(&at)?;
+        raise(&mut x, j, if up { 1 } else { -1 })?;
+        let m = probe(&mut r, &mut o, x)?;
+        let y = value(&r, m)?;
+        add(&mut slope, if up { y - base } else { base - y })?;
+    }
+    let place = part(&at, &axes)?;
+    Ok(Plane { at: place, value: base, slope: slope })
+}
+
+/// The last axis with the largest slope.
+fn steepest(p: &Plane) -> usize {
+    let mut best: usize = 0;
+    let mut most: BigInt = 0;
+    for i in 0..p.slope.len() {
+        let g: BigInt = abs(p.slope[i]);
+        if g >= most {
+            most = g;
+            best = i;
+        }
+    }
+    best
+}
+
+/// A straight piece has no second difference. Test the steepest axis.
+fn is_straight<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    p: &Plane,
+    axes: &[usize],
+    origin: &[BigInt],
+) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let i: usize = steepest(&p);
+    if i >= axes.len() {
+        return Err(lost());
+    }
+    let mut at = same(&p.at)?;
+    let w = range(&r, axes[i])?;
+    let up: bool = nth(&at, i) < w.hi;
+    raise(&mut at, i, if up { 2 } else { -2 })?;
+    let mut x = same(&origin)?;
+    put_part(&mut x, &axes, &at);
+    if !inside(&r.bounds, &x) {
+        return Ok(true);
+    }
+    let k = probe(&mut r, &mut o, x)?;
+    let y = value(&r, k)?;
+    Ok(y == below(&p, &at))
+}
+
+fn contains(axes: &[usize], j: usize) -> bool {
+    for i in 0..axes.len() {
+        if axes[i] == j {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `x` differs from `origin` along the axes only.
+fn related(x: &[BigInt], axes: &[usize], origin: &[BigInt]) -> bool {
+    for j in 0..x.len() {
+        if x[j] != nth(&origin, j) && !contains(&axes, j) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The measurements that differ from `origin` along the axes only, by their coordinates there.
+fn slice_of(rows: &[Observation], axes: &[usize], origin: &[BigInt]) -> Result<
+    Vec<Observation>,
+    Halt,
+>
+    uses alloc
+{
+    let mut out: Vec<Observation> = vec_new();
+    for i in 0..rows.len() {
+        if related(&rows[i].input, &axes, &origin) {
+            let x = part(&rows[i].input, &axes)?;
+            add(&mut out, Observation { input: x, value: rows[i].value, index: None })?;
+        }
+    }
+    Ok(out)
+}
+
+fn supports(p: &Plane, rows: &[Observation]) -> bool {
+    for i in 0..rows.len() {
+        if below(&p, &rows[i].input) > rows[i].value {
+            return false;
+        }
+    }
+    true
+}
+
+/// The planes that no measurement lies below.
+fn kept(planes: &[Plane], rows: &[Observation]) -> Result<Vec<Plane>, Halt>
+    uses alloc
+{
+    let mut out: Vec<Plane> = vec_new();
+    for i in 0..planes.len() {
+        if supports(&planes[i], &rows) {
+            let at = same(&planes[i].at)?;
+            let slope = same(&planes[i].slope)?;
+            add(&mut out, Plane { at: at, value: planes[i].value, slope: slope })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The legal box within `radius` of the origin.
+fn region(r: &Run, axes: &[usize], origin: &[BigInt], radius: BigInt) -> Result<Vec<Interval>, Halt>
+    uses alloc
+{
+    let mut out: Vec<Interval> = vec_new();
+    for i in 0..axes.len() {
+        let w = range(&r, axes[i])?;
+        let t: BigInt = nth(&origin, axes[i]);
+        add(&mut out, Interval { lo: max(w.lo, t - radius), hi: min(w.hi, t + radius) })?;
+    }
+    Ok(out)
+}
+
+/// Whether `x` touches a limit of the model rather than of the domain.
+fn at_edge(r: &Run, axes: &[usize], box: &[Interval], x: &[BigInt]) -> bool {
+    for i in 0..axes.len() {
+        if i < box.len() && axes[i] < r.bounds.len() {
+            let w: Interval = box[i];
+            let t: BigInt = nth(&x, i);
+            let (lo, hi) = r.bounds[axes[i]];
+            if (t == w.lo && lo != Some(w.lo)) || (t == w.hi && hi != Some(w.hi)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn close(p: &Plane, axes: &[usize], center: &[BigInt]) -> bool {
+    for i in 0..axes.len() {
+        if bits(nth(&center, axes[i]) - nth(&p.at, i)) >= 8 {
+            return false;
+        }
+    }
+    true
+}
+
+fn any_close(planes: &[Plane], axes: &[usize], center: &[BigInt]) -> bool {
+    for i in 0..planes.len() {
+        if close(&planes[i], &axes, &center) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where the envelope of the planes leads.
+#[derive(Copy)]
+enum Verdict {
+    /// The best measurement is a minimum of a convex objective.
+    Reached,
+    /// The planes have no lowest point.
+    Stuck,
+    /// `center` is the next place to look.
+    Moved,
+}
+
+/// Put the lowest point of the envelope into `center`. Widen the box while that point lies on an
+/// edge that the domain does not have.
+fn aim(
+    r: &Run,
+    planes: &[Plane],
+    axes: &[usize],
+    origin: &[BigInt],
+    radius: &mut BigInt,
+    center: &mut Vec<BigInt>,
+) -> Result<Verdict, Halt>
+    uses alloc
+{
+    let mut grow: u32 = 4;
+    let y = value(&r, r.best)?;
+    for _ in 0..u64::MAX {
+        let box = region(&r, &axes, &origin, radius)?;
+        let found = lowest(&planes, &box)?;
+        let low: Lowest = match found {
+            Some(l) => l,
+            None => {
+                return Ok(Verdict::Stuck);
+            }
+        };
+        let edge: bool = at_edge(&r, &axes, &box, &low.x);
+        put_part(&mut center, &axes, &low.x);
+        if edge && planes.len() > axes.len() && bits(radius) <= reach(&r) {
+            radius = radius << grow;
+            grow = if grow < 2048 { grow * 2 } else { 4096 };
+            continue;
+        }
+        return Ok(if !edge && y <= low.bound { Verdict::Reached } else { Verdict::Moved });
+    }
+    Err(lost())
+}
+
+fn widest(offsets: &[BigInt]) -> BigInt {
+    let mut most: BigInt = 0;
+    for i in 0..offsets.len() {
+        most = max(most, abs(offsets[i]));
+    }
+    most
+}
+
+pub fn planes<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    start: usize,
+    axes: &[usize],
+    offsets: &[BigInt],
+) -> Result<bool, Halt> {
+    if axes.len() == 0 {
+        return Ok(false);
+    }
+    let origin = input(&r, r.best)?;
+    let mut radius: BigInt = widest(&offsets) + 1;
+    let mut all: Vec<Plane> = vec_new();
+    let mut misses: usize = 0;
+    let mut center = same(&origin)?;
+    for _ in 0..8 *% axes.len() {
+        let plane = tangent(&mut r, &mut o, &center, &axes)?;
+        if all.len() == 0 && misses == 0 {
+            let flat = is_straight(&mut r, &mut o, &plane, &axes, &origin)?;
+            if !flat {
+                newton(&mut r, &mut o, start, &axes)?;
+                return Ok(false);
+            }
+        }
+        add(&mut all, plane)?;
+        let count: usize = all.len();
+        let rows = slice_of(&r.observations, &axes, &origin)?;
+        all = kept(&all, &rows)?;
+        // A few mixed tangents are bad luck. More show a concave part.
+        misses = misses +% (count -% all.len());
+        if misses > 2 {
+            return Ok(false);
+        }
+        if all.len() < count {
+            continue;
+        }
+        let verdict = aim(&r, &all, &axes, &origin, &mut radius, &mut center)?;
+        match verdict {
+            Verdict::Reached => {
+                return Ok(true);
+            }
+            Verdict::Stuck => {
+                return Ok(false);
+            }
+            Verdict::Moved => {}
+        }
+        // Return to a point near an earlier tangent only for its value.
+        if any_close(&all, &axes, &center) {
+            if known(&r, &center) != None {
+                return Ok(false);
+            }
+            let x = same(&center)?;
+            probe(&mut r, &mut o, x)?;
+        }
+    }
+    Ok(false)
+}

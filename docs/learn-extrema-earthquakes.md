@@ -1,6 +1,6 @@
 # Searching for extrema on unseen earthquakes
 
-The [earthquake benchmark](../selfhost/learn/extrema/earthquakes.mkt)
+The [earthquake benchmark](../toolchain/learn/extrema/earthquakes.mkt)
 tests whether a learned search can find an extreme in a new earthquake
 without knowing when the strongest shaking starts. It optimizes the
 three-component acceleration norm in cm/s². The
@@ -99,7 +99,7 @@ real-time alerting.
 
 ### Fitting the schedule
 
-The [staged search](../selfhost/learn/extrema/staged.mkt) scores 35
+The [staged search](../toolchain/learn/extrema/staged.mkt) scores 35
 schedules per budget and direction. Each schedule uses a uniform sample
 without replacement for 1, 2, 4, 6 or 7 eighths of the budget, rounded
 up. The remaining probes start at a stride of one sample or a time
@@ -133,33 +133,17 @@ returns the best original measurement. Only exhaustion certifies it.
 
 For example, on the New Zealand records the 256-read model takes 64
 uniform readings followed by 64 probes each at strides 16, 4 and 1.
-The Rust library offers the same model through the API below until its
-port. Supply a training group per event and a read callback for the unseen
-record.
-
-```rust
-use makoto_learn::extrema::{
-    Direction, series::multiscale::{Model, TrainingGroup},
-};
-
-fn peak(
-    past: &[Vec<(u32, &[f64])>],
-    hz: u32,
-    new: &[f64],
-) -> Result<(usize, f64), String> {
-    let seeds: Vec<_> = (1000..1024).collect();
-    let groups = past.iter()
-        .map(|event| TrainingGroup::measure(Direction::Max, 256, event, &seeds))
-        .collect::<Result<Vec<_>, _>>()?;
-    let model = Model::fit(&groups.iter().collect::<Vec<_>>())?;
-    let report = model.search(new.len(), hz, Some(42), |i| Ok(((), new[i])))?;
-    Ok((report.best.index, report.best.value))
-}
-```
+The [`earthquakes`](../toolchain/learn/extrema/earthquakes.mkt) program
+shows how to fit such a schedule. `staged::measure` scores every candidate
+on one group of past recordings. `staged::select` picks the schedule with
+the lowest mean loss over the listed groups and `staged::probe` searches a
+new recording of ranks. To query a device, take the times after the pilot
+from the [`walk`](../toolchain/learn/extrema/walk.mkt) module. Give it one
+score at a time. Scores must be below 2³², which fits 32-bit samples.
 
 ## Reproduce offline
 
-Run from the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+Run from the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust)
 and Python 3. The source guides give the archive details and commands to
 rebuild the extracts online.
 
@@ -170,16 +154,16 @@ do
 done
 mkdir -p target/extrema
 work=$(mktemp -d)
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/earthquakes" earthquakes
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/earthquakes" earthquakes
 "$work/earthquakes" crates/makoto-learn/examples/extrema/data > target/extrema/earthquakes.csv
-sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/studies-check.sh target/toolchain/makoto-seed
 report=crates/makoto-learn/examples/extrema/earthquakes.py
 python3 -B "$report" < target/extrema/earthquakes.csv > target/extrema/earthquake-summary.csv
 python3 -B "$report" --events < target/extrema/earthquakes.csv > target/extrema/earthquake-events.csv
 ```
 
 The 4,620 station rows summarize 466,620 test searches. Each method uses
-seeds 0–100. The [scorer](../selfhost/learn/extrema/score.mkt)
+seeds 0–100. The [scorer](../toolchain/learn/extrema/score.mkt)
 checks every trial for duplicate reads and exact budget use. It compares
 the best paid measurement with a separate exhaustive reference. Both
 exact and 1% tail hits include cutoff ties. The station log gives native

@@ -1,0 +1,77 @@
+use ml_model_family::Family;
+use ml_model_terms::Grid;
+use ml_vec::filled;
+
+fn finite(a: &Band) -> Result<(), Error> {
+    let n = a.values.len();
+    if a.low.len() != n || a.high.len() != n {
+        return Err(Error::Shape);
+    }
+    if !(a.factor > 0.0 && ml_real::is_finite(a.factor)) {
+        return Err(Error::Domain);
+    }
+    for i in 0..n {
+        if i < a.low.len() && i < a.high.len() && i < a.values.len() {
+            let l = a.low[i];
+            let u = a.high[i];
+            let v = a.values[i];
+            if !(ml_real::is_finite(l) && ml_real::is_finite(u) && l <= v && v <= u) {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn enclosing(a: &Band, b: &Band) -> Result<Limits, Error> {
+    let n = a.values.len();
+    if b.values.len() != n {
+        return Err(Error::Shape);
+    }
+    finite(&a)?;
+    finite(&b)?;
+    let mut low = filled(n, 0.0)?;
+    let mut high = filled(n, 0.0)?;
+    for i in 0..n {
+        if i < a.low.len() && i < b.low.len() && i < low.len() {
+            low[i] = if a.low[i] < b.low[i] { a.low[i] } else { b.low[i] };
+        }
+        if i < a.high.len() && i < b.high.len() && i < high.len() {
+            high[i] = if a.high[i] > b.high[i] { a.high[i] } else { b.high[i] };
+        }
+    }
+    if low.len() != a.values.len() || high.len() != a.values.len() {
+        return Err(Error::Shape);
+    }
+    Ok(Limits { low: low, high: high })
+}
+
+pub fn logit(parts: &[Part], x: &Matrix, y: &[f64], k: usize, xs: &[f64], level: f64) -> Result<
+    Comparison,
+    Error,
+> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let opts = ml_model_additive::defaults(Family::Binomial);
+    let empty: [f64; 0] = [];
+    let mut fitted = ml_model_additive::fit(&parts, &x, &y, &empty, &empty, &empty, &opts)?;
+    let smooth = ml_model_additive::curve(&fitted, k, &xs, level, false)?;
+    let grid = Grid { segments: ml_model_firth::segments(x.rows), sides: 2, degree: 3, order: 2 };
+    let reduced = ml_model_firth::fit(&parts, &x, &y, &grid)?;
+    let fixed = ml_model_firth::curve(&reduced, k, &xs, level, false)?;
+    let limits = enclosing(&smooth, &fixed)?;
+    let penalties = mem_replace(&mut fitted.penalties, vec_new());
+    Ok(
+        Comparison {
+            smooth: smooth,
+            fixed: fixed,
+            limits: limits,
+            settled: fitted.statistics.settled,
+            converged: fitted.statistics.converged,
+            penalties: penalties,
+            iterations: reduced.iterations,
+            decrement: reduced.decrement,
+        },
+    )
+}

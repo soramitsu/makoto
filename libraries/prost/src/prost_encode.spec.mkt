@@ -33,17 +33,39 @@ pub spec fn len_header_size(number: u32, n: int) -> int {
     }
 }
 
-/// The total varint size of the first `n` values of `s`.
-pub spec fn varints_size(s: Seq<u64>, n: int) -> int
-    decreases n
+/// How many of `n` values `varints_sum` adds first, and how many after that.
+pub spec fn first_half(n: int) -> int {
+    n - n / 2
+}
+
+pub spec fn last_half(n: int) -> int {
+    n / 2
+}
+
+/// The total varint size of `s[lo..hi)`, added by halves, so that evaluating it needs a
+/// depth of only the logarithm of the length.
+pub spec fn varints_sum(s: Seq<u64>, lo: int, hi: int) -> int
+    decreases hi - lo
 {
-    if n <= 0 {
+    if hi <= lo {
         0
-    } else if n > s.len() {
+    } else if lo < 0 || hi > s.len() {
         0
+    } else if last_half(hi - lo) >= 1 {
+        if first_half(hi - lo) >= 1 {
+            let left: int = varints_sum(s, lo, hi - last_half(hi - lo));
+            left + varints_sum(s, lo + first_half(hi - lo), hi)
+        } else {
+            0
+        }
     } else {
-        varints_size(s, n - 1) + varint_len(s[n - 1])
+        varint_len(s[lo])
     }
+}
+
+/// The total varint size of the first `n` values of `s`.
+pub spec fn varints_size(s: Seq<u64>, n: int) -> int {
+    varints_sum(s, 0, n)
 }
 
 /// The prefix `[0, n)` of `after` is the whole of `before`.
@@ -88,6 +110,37 @@ pub fn len_field_len(number: u32, n: usize) -> usize
 example len_field_len(1, 0) == 2;
 example len_field_len(1, 300) == 303;
 example len_field_len(1, 300) != 302;
+
+/// The definition of `varints_sum` on two values or more, split at `c`. The function is
+/// empty: it exists for its contract, which regular builds do not evaluate as they do a
+/// lemma called from a `proof` block.
+fn halves(values: &[u64], lo: usize, c: usize, hi: usize)
+    requires lo < c && c < hi && hi <= values.len()
+    requires c == hi - last_half(hi - lo) && c == lo + first_half(hi - lo)
+    ensures varints_sum(values@, lo as int, hi as int)
+        == varints_sum(values@, lo as int, c as int) + varints_sum(values@, c as int, hi as int);
+
+/// Where `varints_sum` splits `values[lo..hi)`.
+fn split(values: &[u64], lo: usize, hi: usize) -> usize
+    requires lo < hi && hi <= values.len() && hi - lo >= 2
+    ensures lo < result && result < hi
+    ensures result == hi - last_half(hi - lo) && result == lo + first_half(hi - lo)
+    ensures varints_sum(values@, lo as int, hi as int)
+        == varints_sum(values@, lo as int, result as int) + varints_sum(values@, result as int, hi as int);
+
+/// The varint size of `values[lo]`, as `varints_sum` counts it.
+fn size_one(values: &[u64], lo: usize) -> usize
+    requires lo < values.len()
+    ensures result == varint_len(values[lo])
+    ensures 1 <= result && result <= 10
+    ensures result == varints_sum(values@, lo as int, lo + 1);
+
+/// The total varint size of `values[lo..hi)`.
+fn sum_run(values: &[u64], lo: usize, hi: usize) -> usize
+    requires lo < hi && hi <= values.len() && values.len() <= 461168601842738790
+    ensures result == varints_sum(values@, lo as int, hi as int)
+    ensures result <= (hi - lo) * 10
+    decreases hi - lo;
 
 /// The payload size of a packed run of varints.
 pub fn packed_varints_len(values: &[u64]) -> usize
@@ -152,6 +205,25 @@ pub fn put_len_header(out: &mut [u8], at: usize, number: u32, n: usize) -> usize
 example put_len_header([0, 0, 0] => [10, 172, 2], 0, 1, 300) == 3;
 example put_len_header([0, 0, 0] => [10, 172, 2], 0, 1, 300) != 2;
 
+/// Copies `src[from..from + n)` to `out[to..to + n)`, halving the range until one byte is
+/// left.
+fn copy_run(out: &mut [u8], to: usize, src: &[u8], from: usize, n: usize)
+    requires n > 0 && to <= out.len() && n <= out.len() - to
+    requires from <= src.len() && n <= src.len() - from
+    ensures out.len() == old(out).len()
+    ensures forall |j in to..to + n| out[j] == src[from + (j - to)]
+    ensures forall |j in 0..to| out[j] == old(out)[j]
+    ensures forall |j in to + n..out.len()| out[j] == old(out)[j]
+    decreases n;
+
+/// `copy_run` for any length.
+fn copy_range(out: &mut [u8], to: usize, src: &[u8], from: usize, n: usize)
+    requires to <= out.len() && n <= out.len() - to
+    requires from <= src.len() && n <= src.len() - from
+    ensures out.len() == old(out).len()
+    ensures forall |i in 0..n| out[to + i] == src[from + i]
+    ensures forall |i in 0..out.len()| (i < to || i >= to + n) ==> out[i] == old(out)[i];
+
 /// Writes a length-delimited field whose payload is `src[start..end)`.
 pub fn put_len_field(out: &mut [u8], at: usize, number: u32, src: &[u8], start: usize, end: usize) -> usize
     requires 1 <= number && number <= 536870911
@@ -165,6 +237,28 @@ pub fn put_len_field(out: &mut [u8], at: usize, number: u32, src: &[u8], start: 
 example put_len_field([0, 0, 0, 0] => [18, 2, 104, 105], 0, 2, [120, 104, 105], 1, 3) == 4;
 example put_len_field([0, 0] => [10, 0], 0, 1, [7], 0, 0) == 2;
 example put_len_field([0, 0, 0, 0] => [18, 2, 104, 105], 0, 2, [120, 104, 105], 1, 3) != 3;
+
+/// Writes the varint of `v` at `out[at..]`, touching no other byte.
+fn put_one(out: &mut [u8], at: usize, v: u64) -> usize
+    requires at <= out.len() && varint_len(v) <= out.len() - at
+    ensures out.len() == old(out).len()
+    ensures result == at + varint_len(v)
+    ensures forall |j in 0..at| out[j] == old(out)[j]
+    ensures forall |j in result..out.len()| out[j] == old(out)[j];
+
+/// Writes the varints of `values[lo..hi)` at `out[at..]`, leaving out any that do not
+/// fit.
+fn put_run(out: &mut [u8], at: usize, values: &[u64], lo: usize, hi: usize) -> usize
+    requires lo < hi && hi <= values.len() && values.len() <= 461168601842738790
+    requires at <= out.len()
+    ensures out.len() == old(out).len()
+    ensures varints_sum(values@, lo as int, hi as int) >= 0
+    ensures at + varints_sum(values@, lo as int, hi as int) <= out.len()
+        ==> result == at + varints_sum(values@, lo as int, hi as int)
+    ensures at <= result && result <= out.len()
+    ensures forall |j in 0..at| out[j] == old(out)[j]
+    ensures forall |j in result..out.len()| out[j] == old(out)[j]
+    decreases hi - lo;
 
 /// Writes a packed repeated varint field (`repeated uint64`, `int64`, `bool`, ... in
 /// proto3). An empty run writes nothing, as `prost` does.

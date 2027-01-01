@@ -1,0 +1,180 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_model_basis::{Basis, based};
+use ml_model_deviance::{Dispersion, Statistics};
+use ml_model_family::{Family, Link};
+
+/// Generalized linear models: a response from the normal, binomial, Poisson or gamma family
+/// whose mean depends on a sum of predictors through a link.
+///
+/// The coefficients maximize the likelihood. `ml_model_irls` finds them by Fisher scoring with
+/// a QR factorization in each step, and halves steps that raise the deviance. The columns that
+/// depend on others are found first, as `ml_model_linear` does.
+///
+/// For some data no finite coefficients are best: a predictor that tells all successes from all
+/// failures makes its coefficient grow without end. `ml_model_separation` detects this, and the
+/// record says so and holds the limit of the fit: infinite coefficients where they grow for
+/// ever, the finite limits of the others, fitted means of exactly 0 or 1 where they tend to
+/// that, and the limit of the deviance.
+
+#[derive(Copy)]
+pub struct Options {
+    pub family: Family,
+    pub link: Link,
+    pub dispersion: Dispersion,
+    /// The fit ends when a step would change no coefficient by more than this share of its
+    /// standard error. That step is still taken, so for the usual links the error that is left
+    /// is about the square of this.
+    pub tolerance: f64,
+    /// The most iterations. For separated data it holds for each of the fits in turn.
+    pub limit: usize,
+    /// As in `ml_model_linear::Options::tolerance`.
+    pub dependence: Option<f64>,
+}
+
+/// The usual link and dispersion of the family, the tolerance 1e-10 and at most 100 iterations.
+pub fn defaults(family: Family) -> Options;
+
+#[derive(Copy)]
+pub enum Separation {
+    /// A finite maximum exists, or the fit has not converged and found no direction.
+    Absent,
+    /// Some observations are fitted exactly in the limit and others are not.
+    Quasi,
+    /// Every observation is fitted exactly in the limit.
+    Complete,
+}
+
+/// A fitted model for `n` observations and `p` columns. All numbers are in the units of the
+/// caller.
+pub struct Glm {
+    /// `p` coefficients. NaN for a column that depends on others, and also for one that the
+    /// observations left by a separation do not determine. Infinite when the likelihood rises
+    /// for ever along it.
+    pub coefficients: Vec<f64>,
+    /// `p` standard errors: the square roots of `phi (X^T W X)^-1` on its diagonal, for the
+    /// working weights at the estimates. NaN where the coefficient is not finite. With a
+    /// separation they are those of the fit of the observations that are left.
+    pub errors: Vec<f64>,
+    /// `coefficients / errors`. Under the hypothesis that a coefficient is 0 it has about a
+    /// normal distribution with a dispersion that is not estimated, and Student's distribution
+    /// is usual otherwise (Wald).
+    pub ratios: Vec<f64>,
+    /// The columns of the design that are not combinations of columns before them, in order.
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    /// Row `i` gives column `aliased[i]` from the columns in `kept`.
+    pub aliases: Matrix,
+    /// The last fit, which gives the predictions. Without a separation it has the same columns
+    /// and coefficients as above.
+    pub basis: Basis,
+    /// `phi G G^T`, a row and a column for each of `basis.kept`.
+    pub covariance: Matrix,
+    /// The linear predictors with the offset, `n` numbers, infinite where the mean tends to a
+    /// bound.
+    pub linear: Vec<f64>,
+    /// The fitted means.
+    pub fitted: Vec<f64>,
+    /// `y - fitted`.
+    pub residuals: Vec<f64>,
+    /// `sqrt(w) (y - m) / sqrt(V(m))`.
+    pub pearson: Vec<f64>,
+    /// The square roots of the weighted deviances of the observations, with the signs of the
+    /// residuals. Their squares add up to the deviance.
+    pub deviances: Vec<f64>,
+    /// The diagonal of the matrix that projects on the columns with the working weights. Their
+    /// sum is the number of `basis.kept`.
+    pub leverage: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub family: Family,
+    pub link: Link,
+    pub statistics: Statistics,
+    pub separation: Separation,
+    /// Whether the last step was within the tolerance. Without it the numbers are those of the
+    /// last iteration and not of the maximum.
+    pub converged: bool,
+    pub iterations: usize,
+    /// How often a step was halved.
+    pub halvings: usize,
+}
+
+/// The lengths of `f` belong to `n` observations and `p` columns.
+pub spec fn sized(f: Glm, n: int, p: int) -> bool {
+    f.coefficients.len() == p
+        && f.errors.len() == p
+        && f.ratios.len() == p
+        && based(f.basis, p)
+        && shaped(f.covariance, f.basis.kept.len(), f.basis.kept.len())
+        && f.linear.len() == n
+        && f.fitted.len() == n
+        && f.residuals.len() == n
+        && f.pearson.len() == n
+        && f.deviances.len() == n
+        && f.leverage.len() == n
+        && f.weights.len() == n
+}
+
+pub fn is_sized(f: &Glm) -> bool
+    ensures result == sized(f, f.weights.len(), f.coefficients.len());
+
+/// Fit `y` with the columns of `x`, with weights 1 and no offset.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN, without
+/// observations, for a response that the family does not have, for a link that does not suit the
+/// family, for a tolerance that is not positive, and when no coefficients were found to start
+/// from. The last can happen only with the links `Identity`, `Inverse` and `Sqrt`, and `Log`
+/// for `Binomial`.
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Glm, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => sized(f, x.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// `fit` with weights and an offset, each with `n` numbers or empty.
+///
+/// The variance of observation `i` is `phi V(m) / weights[i]`. For `Binomial` the weight is the
+/// number of trials behind the share `y`. The offset is added to the linear predictor, for a
+/// count usually the logarithm of its exposure. An observation of weight 0 has a fitted mean
+/// and residuals and takes no part in anything else.
+pub fn fit_weighted(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    options: &Options,
+) -> Result<Glm, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => sized(f, x.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// Predictions, with a number for each row of the new design.
+pub struct Prediction {
+    /// The linear predictor with the offset. Infinite for a row that a direction of separation
+    /// moves.
+    pub linear: Vec<f64>,
+    /// The standard error of `linear`, NaN for an infinite one. An interval for the mean is
+    /// best made here and then taken through the link.
+    pub linear_error: Vec<f64>,
+    /// The mean of the response.
+    pub mean: Vec<f64>,
+    /// The standard error of the mean to first order: that of `linear` times the derivative of
+    /// the mean.
+    pub mean_error: Vec<f64>,
+    /// The number of rows that the data do not determine, whose numbers are NaN.
+    pub undetermined: usize,
+}
+
+/// Predict for the rows of `x`. `offset` has a number for each row or is empty.
+pub fn predict(f: &Glm, x: &Matrix, offset: &[f64]) -> Result<Prediction, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.linear.len() == x.rows && p.linear_error.len() == x.rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.mean.len() == x.rows && p.mean_error.len() == x.rows,
+        Err(_) => true,
+    };

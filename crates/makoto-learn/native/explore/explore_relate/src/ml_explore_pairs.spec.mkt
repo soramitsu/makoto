@@ -1,0 +1,111 @@
+use ml_error::Error;
+use ml_explore_fields::{Field, Fields};
+use ml_infer::{Caution, Kind, Reference, Test};
+use ml_table::Table;
+
+/// Every pair of variables with its measures of association and one test.
+
+#[derive(Copy)]
+pub enum Sort {
+    /// Two numbers.
+    Numbers,
+    /// Two categories.
+    Categories,
+    /// A category and a number, in this order.
+    Mixed,
+}
+
+/// What was found about two fields, by their positions. A measure that does not belong to the sort
+/// of the pair, or is not defined for its values, is NaN.
+#[derive(Copy)]
+pub struct Pair {
+    pub a: usize,
+    pub b: usize,
+    pub sort: Sort,
+    /// The rows in which both have a value.
+    pub rows: usize,
+    /// The correlation of Pearson, that of Spearman, and an interval around the second.
+    pub pearson: f64,
+    pub spearman: f64,
+    pub low: f64,
+    pub high: f64,
+    /// The bias-corrected squared distance correlation of the ranks, and the rows it is from. It
+    /// answers to relations that rise and fall, and can be below 0.
+    pub distance: f64,
+    pub distance_rows: usize,
+    /// The correlation ratio of the number in the levels of the category, and the same after the
+    /// share that independent data would show is taken off, `1 - (1 - ratio^2) (n - 1) / (n - k)`
+    /// and at least 0, as a root.
+    pub ratio: f64,
+    pub ratio_corrected: f64,
+    /// Cramér's V with the correction of Bergsma.
+    pub cramer: f64,
+    /// The statistic of Kruskal and Wallis or of Pearson, with its degrees of freedom.
+    pub statistic: f64,
+    pub freedom: f64,
+    /// The probability of the test, before and after the adjustment for all pairs. For two numbers it is
+    /// twice the smaller one of the two after it, and that of Spearman's test alone when there is no
+    /// distance correlation.
+    pub chance: f64,
+    pub adjusted: f64,
+    /// What the package `infer` says: which test this is, its probability and the logarithm of it, the
+    /// distribution, and what the test says about its own probability.
+    pub test: Kind,
+    pub tested: f64,
+    pub ln_tested: f64,
+    pub reference: Reference,
+    pub caution: Caution,
+    /// The probability of the distance correlation.
+    pub of_distance: f64,
+    /// Whether the probability is that of the table of the two variables, because the
+    /// approximation stated less (`ml_explore_chances::of_table`).
+    pub from_table: bool,
+    /// How strong the association is on one scale for all sorts, from 0 to 1. Of two numbers the
+    /// larger of `|spearman|` and the root of `distance`. Of a number and a category the root of
+    /// `(statistic - k + 1) / (rows - k)`, which is the corrected ratio of the ranks. Of two
+    /// categories `cramer`.
+    pub strength: f64,
+}
+
+/// Put the answer of a test into a pair.
+pub fn answered(p: &mut Pair, t: &Test);
+
+#[derive(Copy)]
+pub struct Effort {
+    /// The largest number of rows for the distance correlation of a pair.
+    pub rows: usize,
+    /// The largest product of rows and pairs for it. With more pairs, fewer rows are used, and with
+    /// fewer than 100 rows left it is not computed at all.
+    pub work: usize,
+    /// The least number of rows in which both variables have a value.
+    pub least: usize,
+    /// Where the generator starts that draws the rows.
+    pub seed: u64,
+}
+
+/// 20,000 rows, 40 million, 10 rows, and 1.
+pub fn effort() -> Effort
+    ensures result.least > 0;
+
+example effort() == Effort { rows: 20000, work: 40000000, least: 10, seed: 1 };
+example effort() != Effort { rows: 20000, work: 40000000, least: 0, seed: 1 };
+
+pub struct Pairs {
+    pub pairs: Vec<Pair>,
+    /// How many pairs have a test, which is the number that the adjustment is for.
+    pub tests: usize,
+    /// Pairs with too few rows in common, or with a variable that does not vary in them.
+    pub untested: usize,
+    /// The rows for the distance correlation, or 0 when it was not computed.
+    pub distance_rows: usize,
+}
+
+/// Measure and test every pair of fields. Two questions about gaps are a pair too. A column is not
+/// paired with the question about its own gaps.
+pub fn pairs(f: &Fields, rows: usize, o: &Effort) -> Result<Pairs, Error>
+    uses alloc;
+
+/// The test and the measures of one pair without the adjustment. `chance` is NaN when there is no
+/// test.
+pub fn measured(a: &Field, b: &Field, o: &Effort) -> Result<Pair, Error>
+    uses alloc;

@@ -1,0 +1,175 @@
+// The operator dispatch of np_lower.mkt over symbols. ../../observer.sh
+// appends the functions truth_value, compare, integers and binary of a copy
+// of that module. The rows and the gates below are text, so the dispatch can
+// see no coefficient. It can ask whether an input is constant and read the
+// head of an input, and a question about a computed row stops the program.
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::OR;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::cat;
+
+const NOTHING: u64 = 0;
+const INTEGER: u64 = 1;
+const BOOLEAN: u64 = 2;
+const PROPOSITION: u64 = 3;
+const SEQUENCE: u64 = 4;
+#[derive(Copy)]
+struct Value { kind: u64, a: u64, b: u64 }
+
+const CONJUNCTION: u64 = 11;
+const DISJUNCTION: u64 = 12;
+const EQUIVALENCE: u64 = 13;
+const ROW_ADD: u64 = 21;
+const ROW_SUB: u64 = 22;
+const NO_ROW: u64 = 18446744073709551615;
+const LEFT_HEAD: i128 = 1000000007;
+const RIGHT_HEAD: i128 = 1000000009;
+
+// Row 0 and gate 0 are the left input, row 1 and gate 1 the right input.
+// The text of row k is rows[row_at[k]..row_at[k+1]].
+struct Lower { rows: Vec<u8>, row_at: Vec<u64>, gates: Vec<u8>, gate_at: Vec<u64>, left: bool, right: bool }
+
+fn hold(list: &mut Vec<u8>, at: &mut Vec<u64>, text: &[u8]) -> u64 uses alloc {
+    cat(&mut list,&text);
+    ob_term::push(&mut at,list.len() as u64);
+    (at.len()-2) as u64
+}
+fn row_text(s: &Lower, a: u64) -> Vec<u8> uses alloc {
+    let k = a as usize;
+    ob_term::copy(&s.rows[s.row_at[k] as usize..s.row_at[k+1] as usize])
+}
+fn gate_text(s: &Lower, a: u64) -> Vec<u8> uses alloc {
+    let k = a as usize;
+    ob_term::copy(&s.gates[s.gate_at[k] as usize..s.gate_at[k+1] as usize])
+}
+fn two(head: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"(.");
+    cat(&mut out,&head);
+    cat(&mut out,b" ");
+    cat(&mut out,&a);
+    if b.len() > 0 { cat(&mut out,b" "); cat(&mut out,&b); }
+    cat(&mut out,b")");
+    out
+}
+fn refusal() -> Value { Value { kind: NOTHING, a: 0, b: 0 } }
+fn unsupported(s: &mut Lower, message: &[u8], t: &mut Terms) -> Value { refusal() }
+fn ill_sorted(s: &mut Lower, t: &mut Terms) -> Value { refusal() }
+fn overflow(s: &mut Lower, t: &mut Terms) -> Value { refusal() }
+
+fn is_constant(s: &Lower, row: u64) -> bool {
+    assert row < 2;
+    if row == 0 { s.left } else { s.right }
+}
+fn at(s: &Lower, row: u64, i: usize) -> i128 {
+    assert row < 2 && i == 0;
+    if row == 0 { LEFT_HEAD } else { RIGHT_HEAD }
+}
+fn combine(s: &mut Lower, a: u64, b: u64, op: u64) -> u64 uses alloc {
+    assert op == ROW_ADD || op == ROW_SUB;
+    let x = row_text(&s,a);
+    let y = row_text(&s,b);
+    let mut name: Vec<u8> = vec_new();
+    if op == ROW_ADD { cat(&mut name,b"add"); } else { cat(&mut name,b"sub"); }
+    let text = two(&name,&x,&y);
+    hold(&mut s.rows,&mut s.row_at,&text)
+}
+fn scale(s: &mut Lower, a: u64, n: i128) -> u64 uses alloc {
+    let mut factor: Vec<u8> = vec_new();
+    if n == LEFT_HEAD { cat(&mut factor,b".leftHead"); }
+    else if n == RIGHT_HEAD { cat(&mut factor,b".rightHead"); }
+    else {
+        cat(&mut factor,b"(.literal (");
+        if n < 0 { cat(&mut factor,b"-"); }
+        let m = np_num::magnitude(n);
+        assert m < 1000;
+        ob_term::cat_number(&mut factor,m as u64);
+        cat(&mut factor,b"))");
+    }
+    let x = row_text(&s,a);
+    let text = two(b"scale",&factor,&x);
+    hold(&mut s.rows,&mut s.row_at,&text)
+}
+fn nonnegative(s: &mut Lower, row: u64) -> u64 uses alloc {
+    let x = row_text(&s,row);
+    let text = two(b"nonnegative",&x,b"");
+    hold(&mut s.gates,&mut s.gate_at,&text)
+}
+fn negate(s: &mut Lower, a: u64) -> u64 uses alloc {
+    let x = gate_text(&s,a);
+    let text = two(b"neg",&x,b"");
+    hold(&mut s.gates,&mut s.gate_at,&text)
+}
+fn gate(s: &mut Lower, k: u64, a: u64, b: u64) -> u64 uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    if k == CONJUNCTION { cat(&mut name,b"both"); }
+    if k == DISJUNCTION { cat(&mut name,b"either"); }
+    if k == EQUIVALENCE { cat(&mut name,b"iff"); }
+    assert name.len() > 0;
+    let x = gate_text(&s,a);
+    let y = gate_text(&s,b);
+    let text = two(&name,&x,&y);
+    hold(&mut s.gates,&mut s.gate_at,&text)
+}
+
+fn inputs(x: bool, y: bool) -> Lower uses alloc {
+    let mut s = Lower { rows: vec_new(), row_at: vec_new(), gates: vec_new(), gate_at: vec_new(), left: x, right: y };
+    ob_term::push(&mut s.row_at,0);
+    ob_term::push(&mut s.gate_at,0);
+    let _a = hold(&mut s.rows,&mut s.row_at,b".left");
+    let _b = hold(&mut s.rows,&mut s.row_at,b".right");
+    let _c = hold(&mut s.gates,&mut s.gate_at,b".left");
+    let _d = hold(&mut s.gates,&mut s.gate_at,b".right");
+    s
+}
+fn operand_of(k: u64, side: u64) -> Value {
+    let kind = if k == 0 { INTEGER } else if k == 1 { BOOLEAN } else { PROPOSITION };
+    Value { kind: kind, a: side, b: 0 }
+}
+
+fn line(op: u64, i: usize, a: u64, b: u64, x: bool, y: bool, t: &mut Terms) uses alloc, io {
+    let mut s = inputs(x,y);
+    let v = binary(&mut s,op,operand_of(a,0),operand_of(b,1),&mut t);
+    let mut out: Vec<u8> = vec_new();
+    ob_term::cat_number(&mut out,i as u64);
+    cat(&mut out,b",");
+    ob_term::cat_number(&mut out,a);
+    cat(&mut out,b",");
+    ob_term::cat_number(&mut out,b);
+    if x { cat(&mut out,b",true"); } else { cat(&mut out,b",false"); }
+    if y { cat(&mut out,b",true,"); } else { cat(&mut out,b",false,"); }
+    if v.kind == NOTHING { cat(&mut out,b".reject"); }
+    if v.kind == INTEGER { let r = row_text(&s,v.a); cat(&mut out,b".num "); cat(&mut out,&r); }
+    if v.kind == BOOLEAN { let r = gate_text(&s,v.a); cat(&mut out,b".bool "); cat(&mut out,&r); }
+    if v.kind == PROPOSITION { let r = gate_text(&s,v.a); cat(&mut out,b".prop "); cat(&mut out,&r); }
+    assert v.kind <= PROPOSITION;
+    cat(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn table() -> Option<bool> uses alloc, io {
+    let mut t = ob_term::new_terms()?;
+    let ops = [ADD, SUB, MUL, DIV, MOD, EQ, NE, LT, LE, GT, GE, AND, OR, IMP, IFF];
+    for i in 0usize..15 {
+        for a in 0u64..3 { for b in 0u64..3 { for k in 0usize..4 { line(ops[i],i,a,b,k >= 2,k == 1 || k == 3,&mut t); } } }
+    }
+    Some(true)
+}
+pub fn dispatches() -> bool uses alloc, io {
+    let done = table();
+    match done { Some(ok) => ok, None => false, }
+}
+

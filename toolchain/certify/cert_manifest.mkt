@@ -1,0 +1,615 @@
+// Kamotsu.toml, the package manifest (kotowari/05-toolchain.md sections 3,
+// 5.2 and 11.1). Every problem in the text is reported, in source order.
+//
+// Interface
+//   read(text, file, list, out) -> root   the model, or NONE after reports
+//   is_02(text)                           its language, reporting nothing
+//   check_toolchain(m, root, file, running, list) -> bool
+//   runtime(m, root)                      the runtime configuration of a build
+//   has_capability(m, root, name)
+//
+// The model is one table of canonical JSON values:
+//
+//   name, version, edition, toolchain     strings
+//   language                              "0.1.0" or "0.2.0"
+//   proof_profile                         string or null
+//   strict_dependencies                   Boolean
+//   dependencies                          {name: {path} or {registry, version}}
+//   public_dependencies                   array of names
+//   library                               array of modules or null
+//   generator                             {tool, tool_sha256, inputs,
+//                                         inputs_sha256, outputs} or null
+//   verification                          the keys that were given, by value
+//   capabilities                          array of granted effects
+//   runtime                               {max_handles, task_stack_kib,
+//                                         workers} or null
+//
+// Arrays and tables are sorted by name. The nodes of `toolchain` and of each
+// dependency keep their source ranges, for diagnostics of later steps.
+//
+// `language` is 0.1.0 for a version that this toolchain does not build. The
+// 0.1 rules then apply, and check_toolchain refuses the version.
+
+use cert_schema::Reader;
+use cert_schema::at_key;
+use cert_schema::check_keys;
+use cert_schema::invalid;
+use cert_schema::is_flag;
+use cert_schema::is_text;
+use cert_schema::key_error;
+use cert_schema::missing;
+use cert_schema::required_text;
+use cert_schema::value_error;
+use cert_text::fill;
+use cert_text::word_index;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use diag::Diagnostics;
+
+const TABLES_01: [u8; 74] = b"package toolchain dependencies library verification capabilities generator";
+const TABLES_02: [u8; 82] = b"package toolchain dependencies library verification capabilities generator runtime";
+const PROFILES_01: [u8; 58] = b"makoto-linear/1 makoto-linear/2 makoto-linear/3 saniwa/0.1";
+const PROFILES_02: [u8; 42] = b"makoto-linear/4 makoto-linear/5 saniwa/0.2";
+const REQUIRED: [u8; 73] = b"memory_safety arithmetic_safety functional_correctness concurrency_safety";
+const VERIFICATION: [u8; 139] = b"memory_safety arithmetic_safety functional_correctness concurrency_safety verified_dependencies verified_codegen allow_unproven_assumptions";
+const RUNTIME: [u8; 34] = b"workers task_stack_kib max_handles";
+const GENERATOR: [u8; 45] = b"tool tool_sha256 inputs inputs_sha256 outputs";
+
+fn is_one_of(table: &[u8], name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    match word_index(&table,&name) { Some(_) => true, None => false, }
+}
+
+fn is_table(r: &Reader, n: usize) -> bool { n != NONE && cert_value::kind(&r.doc,n) == cert_value::TABLE }
+
+// The member of a table, if the table is there and is one.
+fn within(r: &Reader, table: usize, name: &[u8]) -> usize {
+    if is_table(&r,table) { find(&r.doc,table,&name) } else { NONE }
+}
+
+// A valid name moves to the model. NONE stands for a value already reported.
+fn put_name(r: &Reader, n: usize, out: &mut Doc, root: usize, name: &[u8]) uses alloc {
+    if n == NONE { return; }
+    let words = cert_value::text(&r.doc,n);
+    cert_value::put_text(&mut out,root,&name,&words);
+}
+
+fn declared(r: &Reader, root: usize) -> bool uses alloc {
+    let n = within(&r,within(&r,root,b"toolchain"),b"makoto");
+    cert_value::text_is(&r.doc,n,b"0.2.0")
+}
+
+fn package(r: &mut Reader, root: usize, out: &mut Doc, model: usize) uses alloc {
+    let t = find(&r.doc,root,b"package");
+    if t == NONE { missing(&mut r,NONE,b"table `[package]` in Kamotsu.toml"); return; }
+    if !is_table(&r,t) { return; }
+    check_keys(&mut r,t,b"name version edition strict_dependencies",b"[package]");
+    let strict = find(&r.doc,t,b"strict_dependencies");
+    if strict == NONE { cert_value::put_flag(&mut out,model,b"strict_dependencies",false); }
+    else if is_flag(&mut r,strict,b"package.strict_dependencies") {
+        let v = cert_value::is_true(&r.doc,strict);
+        cert_value::put_flag(&mut out,model,b"strict_dependencies",v);
+    }
+    let name = required_text(&mut r,t,b"package",b"name");
+    if name != NONE {
+        let words = cert_value::text(&r.doc,name);
+        if !cert_names::is_package_name(&words) {
+            invalid(&mut r,name,b"package",b"name",b"a package name is an ASCII letter followed by ASCII letters, digits, `_` or `-`, at most 64 bytes");
+        }
+        put_name(&r,name,&mut out,model,b"name");
+    }
+    let version = required_text(&mut r,t,b"package",b"version");
+    if version != NONE {
+        let words = cert_value::text(&r.doc,version);
+        if !cert_names::is_version(&words) { invalid(&mut r,version,b"package",b"version",b"a version is `MAJOR.MINOR.PATCH`"); }
+        put_name(&r,version,&mut out,model,b"version");
+    }
+    let edition = required_text(&mut r,t,b"package",b"edition");
+    if edition != NONE {
+        if !cert_value::text_is(&r.doc,edition,&cert_names::EDITION) {
+            invalid(&mut r,edition,b"package",b"edition",b"unknown edition; the only edition is \"2027\"");
+        }
+        put_name(&r,edition,&mut out,model,b"edition");
+    }
+}
+
+// A profile of the manifest's own language. A 0.1 profile belongs to the 0.1
+// toolchain, so a 0.2 package that names one gets its own code.
+fn check_profile(r: &mut Reader, n: usize, is_02: bool) uses alloc {
+    let name = cert_value::text(&r.doc,n);
+    if is_02 {
+        if is_one_of(&PROFILES_02,&name) { return; }
+        if is_one_of(&PROFILES_01,&name) {
+            let words = fill(b"proof profile `{}` belongs to the 0.1 toolchain; a `makoto = \"0.2.0\"` package selects `makoto-linear/4`, `makoto-linear/5` or `saniwa/0.2` (D-193)",&name,b"",b"");
+            value_error(&mut r,&cert_codes::PROFILE_01_REQUESTED,n,&words);
+            return;
+        }
+        let words = fill(b"unknown proof profile `{}` (expected `makoto-linear/4`, `makoto-linear/5` or `saniwa/0.2`)",&name,b"",b"");
+        value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+        return;
+    }
+    if is_one_of(&PROFILES_01,&name) { return; }
+    if is_one_of(&PROFILES_02,&name) {
+        let words = fill(b"proof profile `{}` belongs to the 0.2 language; it needs `makoto = \"0.2.0\"` (this package names 0.1.0)",&name,b"",b"");
+        value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+        return;
+    }
+    let words = fill(b"unknown proof profile `{}` (expected `makoto-linear/3`, `makoto-linear/2`, `makoto-linear/1` or `saniwa/0.1`)",&name,b"",b"");
+    value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+}
+
+fn toolchain(r: &mut Reader, root: usize, out: &mut Doc, model: usize, is_02: bool) uses alloc {
+    let t = find(&r.doc,root,b"toolchain");
+    if t == NONE { missing(&mut r,NONE,b"table `[toolchain]` in Kamotsu.toml"); return; }
+    if !is_table(&r,t) { return; }
+    check_keys(&mut r,t,b"makoto proof_profile",b"[toolchain]");
+    let version = required_text(&mut r,t,b"toolchain",b"makoto");
+    if version != NONE {
+        let words = cert_value::text(&r.doc,version);
+        if !cert_names::is_version(&words) { invalid(&mut r,version,b"toolchain",b"makoto",b"a toolchain version is `MAJOR.MINOR.PATCH`"); }
+        put_name(&r,version,&mut out,model,b"toolchain");
+        let place = cert_schema::at_value(&r,version);
+        let made = find(&out,model,b"toolchain");
+        cert_value::put(&mut out,made,cert_value::LO,place.lo);
+        cert_value::put(&mut out,made,cert_value::HI,place.hi);
+    }
+    let profile = find(&r.doc,t,b"proof_profile");
+    if profile != NONE && is_text(&mut r,profile,b"toolchain.proof_profile") {
+        check_profile(&mut r,profile,is_02);
+        put_name(&r,profile,&mut out,model,b"proof_profile");
+    }
+}
+
+// Whether a dependency is public. strict is NONE when strict_dependencies
+// itself was wrong, and nothing more is said about it then.
+fn is_public(r: &mut Reader, n: usize, dependency: &[u8], strict: usize, out: &Doc) -> bool uses alloc {
+    let context = fill(b"dependencies.{}.visibility",&dependency,b"",b"");
+    if !is_text(&mut r,n,&context) { return false; }
+    let public = cert_value::text_is(&r.doc,n,b"public");
+    if !public && !cert_value::text_is(&r.doc,n,b"private") {
+        let value = cert_value::text(&r.doc,n);
+        let mut shown: Vec<u8> = vec_new();
+        cert_text::put_escaped(&mut shown,&value);
+        let words = fill(b"`{}` is \"public\" or \"private\", found \"{}\"",&context,&shown,b"");
+        value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+        return false;
+    }
+    if strict == NONE { return false; }
+    if !cert_value::is_true(&out,strict) {
+        let words = fill(b"`{}` has no effect unless `[package] strict_dependencies = true`; set that, or remove `visibility`",&context,b"",b"");
+        key_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+        return false;
+    }
+    public
+}
+
+fn is_local_path(s: &[u8]) -> bool {
+    if s.len() == 0 || s[0] == 47 { return false; }
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = cert_text::scalar(&s,i);
+        if cert_text::is_control(c) || c == 58 || c == 92 { return false; }
+        i += cert_text::scalar_size(&s,i);
+    }
+    true
+}
+
+fn dependency(r: &mut Reader, n: usize, out: &mut Doc, made: usize) uses alloc {
+    let path = find(&r.doc,n,b"path");
+    if path != NONE {
+        check_keys(&mut r,n,b"path visibility",b"local dependency");
+        if !is_text(&mut r,path,b"dependency path") { return; }
+        let words = cert_value::text(&r.doc,path);
+        if !is_local_path(&words) { value_error(&mut r,&cert_codes::INVALID_VALUE,path,b"expected a relative local directory"); }
+        cert_value::put_text(&mut out,made,b"path",&words);
+        return;
+    }
+    let name = cert_value::key(&r.doc,n);
+    let context = fill(b"dependencies.{}",&name,b"",b"");
+    check_keys(&mut r,n,b"registry version visibility",&context);
+    let registry = required_text(&mut r,n,&context,b"registry");
+    if registry != NONE {
+        let words = cert_value::text(&r.doc,registry);
+        if !cert_names::is_package_name(&words) { invalid(&mut r,registry,&context,b"registry",b"expected a registry name"); }
+        cert_value::put_text(&mut out,made,b"registry",&words);
+    }
+    let version = required_text(&mut r,n,&context,b"version");
+    if version != NONE {
+        let words = cert_value::text(&r.doc,version);
+        let mut range = cert_semver::range();
+        let problem = cert_semver::parse(&words,&mut range);
+        if problem.len() > 0 { invalid(&mut r,version,&context,b"version",&problem); }
+        cert_value::put_text(&mut out,made,b"version",&words);
+    }
+}
+
+fn dependencies(r: &mut Reader, root: usize, out: &mut Doc, model: usize) uses alloc {
+    let all = cert_value::put_table(&mut out,model,b"dependencies");
+    let public = cert_value::put_array(&mut out,model,b"public_dependencies");
+    let t = find(&r.doc,root,b"dependencies");
+    if !is_table(&r,t) { return; }
+    // Absent when strict_dependencies was not a Boolean. A package without
+    // a [package] table is not strict.
+    let mut strict = find(&out,model,b"strict_dependencies");
+    if strict == NONE && within(&r,find(&r.doc,root,b"package"),b"strict_dependencies") == NONE {
+        strict = cert_value::boolean(&mut out,false);
+    }
+    let mut n = first(&r.doc,t);
+    while n != NONE {
+        let after = next(&r.doc,n);
+        if !is_table(&r,n) {
+            value_error(&mut r,&cert_codes::UNSUPPORTED,n,b"dependencies require a table with a path or with a registry and version range");
+            n = after;
+            continue;
+        }
+        let name = cert_value::key(&r.doc,n);
+        if !cert_names::is_package_name(&name) { key_error(&mut r,&cert_codes::INVALID_VALUE,n,b"invalid dependency package name"); }
+        let made = cert_value::put_table(&mut out,all,&name);
+        let place = at_key(&r,n);
+        cert_value::put(&mut out,made,cert_value::KEY_LO,place.lo);
+        cert_value::put(&mut out,made,cert_value::KEY_HI,place.hi);
+        let visibility = find(&r.doc,n,b"visibility");
+        if visibility != NONE && is_public(&mut r,visibility,&name,strict,&out) {
+            cert_value::push_text(&mut out,public,&name);
+        }
+        dependency(&mut r,n,&mut out,made);
+        n = after;
+    }
+    cert_value::sort_texts(&mut out,public);
+}
+
+fn library(r: &mut Reader, root: usize, out: &mut Doc, model: usize) uses alloc {
+    let t = find(&r.doc,root,b"library");
+    if !is_table(&r,t) { return; }
+    check_keys(&mut r,t,b"modules",b"[library]");
+    let list = find(&r.doc,t,b"modules");
+    if list == NONE { missing(&mut r,t,b"`modules` in [library]"); return; }
+    if !cert_schema::texts(&mut r,list,b"library.modules") { return; }
+    let made = cert_value::put_array(&mut out,model,b"library");
+    let mut n = first(&r.doc,list);
+    while n != NONE {
+        let name = cert_value::text(&r.doc,n);
+        let lower = lowered(&name);
+        if !cert_names::is_identifier(&name) || std::bytes::equal(&lower,b"main") || cert_value::has_text(&out,made,&name) {
+            let words = fill(b"invalid or repeated library module `{}`",&name,b"",b"");
+            value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+        } else { cert_value::push_text(&mut out,made,&name); }
+        n = next(&r.doc,n);
+    }
+    if cert_value::size(&out,made) == 0 {
+        value_error(&mut r,&cert_codes::INVALID_VALUE,list,b"a source library must declare at least one module");
+    }
+    cert_value::sort_texts(&mut out,made);
+}
+
+/// ASCII letters in lower case.
+pub fn lowered(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..s.len() {
+        let b = s[i];
+        cert_text::byte(&mut out,if b >= 65 && b <= 90 { b+32 } else { b });
+    }
+    out
+}
+
+fn is_generator_path(s: &[u8]) -> bool {
+    let mut start = 0usize;
+    for i in 0usize..s.len()+1 {
+        if i < s.len() && s[i] != 47 {
+            let b = s[i];
+            if !cert_text::is_digit(b) && !cert_text::is_letter(b) && b != 46 && b != 45 && b != 95 { return false; }
+            continue;
+        }
+        if i == start || s[start] == 46 { return false; }
+        start = i+1;
+    }
+    true
+}
+
+fn check_generator_path(s: &[u8]) -> Vec<u8> uses alloc {
+    if is_generator_path(&s) { return vec_new(); }
+    fill(b"invalid generator path `{}`: expected a package-relative path with ordinary ASCII components",&s,b"",b"")
+}
+
+fn is_raw_digest(s: &[u8]) -> bool {
+    if s.len() != 64 { return false; }
+    for i in 0usize..64 { if !cert_text::is_digit(s[i]) && (s[i] < 97 || s[i] > 102) { return false; } }
+    true
+}
+
+fn generator_text(r: &mut Reader, t: usize, name: &[u8], is_path: bool, out: &mut Doc, made: usize) -> bool uses alloc {
+    let n = required_text(&mut r,t,b"generator",&name);
+    if n == NONE { return false; }
+    let words = cert_value::text(&r.doc,n);
+    if is_path {
+        let problem = check_generator_path(&words);
+        if problem.len() > 0 { invalid(&mut r,n,b"generator",&name,&problem); return false; }
+    } else if !is_raw_digest(&words) {
+        invalid(&mut r,n,b"generator",&name,b"expected 64 lowercase hex digits for a raw SHA-256");
+        return false;
+    }
+    cert_value::put_text(&mut out,made,&name,&words);
+    true
+}
+
+fn generator_paths(r: &mut Reader, t: usize, name: &[u8], outputs: bool, out: &mut Doc, made: usize) -> bool uses alloc {
+    let list = find(&r.doc,t,&name);
+    if list == NONE {
+        let what = fill(b"`{}` in [generator]",&name,b"",b"");
+        missing(&mut r,t,&what);
+        return false;
+    }
+    let context = fill(b"generator.{}",&name,b"",b"");
+    if !cert_schema::texts(&mut r,list,&context) { return false; }
+    let all = cert_value::put_array(&mut out,made,&name);
+    let mut n = first(&r.doc,list);
+    while n != NONE {
+        let path = cert_value::text(&r.doc,n);
+        let problem = check_generator_path(&path);
+        if problem.len() > 0 { value_error(&mut r,&cert_codes::INVALID_VALUE,n,&problem); }
+        else if outputs && cert_names::module_source(&path) == 0 {
+            let words = fill(b"generator output `{}` must be a module, spec or proof source under src/",&path,b"",b"");
+            value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+        }
+        cert_value::push_text(&mut out,all,&path);
+        n = next(&r.doc,n);
+    }
+    if outputs && cert_value::size(&out,all) == 0 {
+        value_error(&mut r,&cert_codes::INVALID_VALUE,list,b"a generator must declare at least one output");
+    }
+    cert_value::sort_texts(&mut out,all);
+    true
+}
+
+// One file must not be both read and written, whatever the letter case.
+fn unique_path(r: &mut Reader, t: usize, used: &mut Doc, seen: usize, path: &[u8]) uses alloc {
+    let lower = lowered(&path);
+    if cert_value::has_text(&used,seen,&lower) {
+        let words = fill(b"overlapping generator paths at `{}`",&path,b"",b"");
+        value_error(&mut r,&cert_codes::INVALID_VALUE,t,&words);
+    } else { cert_value::push_text(&mut used,seen,&lower); }
+}
+
+fn unique_paths(r: &mut Reader, t: usize, used: &mut Doc, seen: usize, out: &Doc, list: usize) uses alloc {
+    let mut n = first(&out,list);
+    while n != NONE {
+        let path = cert_value::text(&out,n);
+        unique_path(&mut r,t,&mut used,seen,&path);
+        n = next(&out,n);
+    }
+}
+
+fn generator(r: &mut Reader, root: usize, out: &mut Doc, model: usize) uses alloc {
+    let t = find(&r.doc,root,b"generator");
+    if !is_table(&r,t) { return; }
+    check_keys(&mut r,t,&GENERATOR,b"[generator]");
+    let made = cert_value::put_table(&mut out,model,b"generator");
+    let mut whole = generator_text(&mut r,t,b"tool",true,&mut out,made);
+    let tool_pin = generator_text(&mut r,t,b"tool_sha256",false,&mut out,made);
+    let input_pin = generator_text(&mut r,t,b"inputs_sha256",false,&mut out,made);
+    let inputs = generator_paths(&mut r,t,b"inputs",false,&mut out,made);
+    let outputs = generator_paths(&mut r,t,b"outputs",true,&mut out,made);
+    whole = whole && tool_pin && input_pin && inputs && outputs;
+    if !whole { return; }
+    let mut used = cert_value::new();
+    let seen = cert_value::array(&mut used);
+    let tool = cert_value::text(&out,find(&out,made,b"tool"));
+    unique_path(&mut r,t,&mut used,seen,&tool);
+    unique_paths(&mut r,t,&mut used,seen,&out,find(&out,made,b"inputs"));
+    unique_paths(&mut r,t,&mut used,seen,&out,find(&out,made,b"outputs"));
+}
+
+fn verification(r: &mut Reader, root: usize, out: &mut Doc, model: usize) uses alloc {
+    let made = cert_value::put_table(&mut out,model,b"verification");
+    let t = find(&r.doc,root,b"verification");
+    if !is_table(&r,t) { return; }
+    check_keys(&mut r,t,&VERIFICATION,b"[verification]");
+    let mut n = first(&r.doc,t);
+    while n != NONE {
+        let name = cert_value::key(&r.doc,n);
+        let context = fill(b"verification.{}",&name,b"",b"");
+        if is_one_of(&REQUIRED,&name) {
+            if is_text(&mut r,n,&context) {
+                if cert_value::text_is(&r.doc,n,b"required") { cert_value::put_text(&mut out,made,&name,b"required"); }
+                else {
+                    let value = cert_value::text(&r.doc,n);
+                    let mut shown: Vec<u8> = vec_new();
+                    cert_text::put_escaped(&mut shown,&value);
+                    let words = fill(b"`{}` accepts only \"required\" in 0.1, found \"{}\"",&name,&shown,b"");
+                    value_error(&mut r,&cert_codes::INVALID_VALUE,n,&words);
+                }
+            }
+        } else if is_one_of(&VERIFICATION,&name) && is_flag(&mut r,n,&context) {
+            let v = cert_value::is_true(&r.doc,n);
+            if !v && cert_value::key_is(&r.doc,n,b"verified_dependencies") {
+                value_error(&mut r,&cert_codes::INVALID_VALUE,n,b"`verified_dependencies = false` is rejected: the dependency closure is always re-checked");
+            } else { cert_value::put_flag(&mut out,made,&name,v); }
+        }
+        n = next(&r.doc,n);
+    }
+}
+
+fn unknown_capability(r: &mut Reader, n: usize, name: &[u8], is_02: bool) uses alloc {
+    if is_02 {
+        if is_one_of(&cert_names::FUTURE_02,&name) {
+            let words = fill(b"capability `{}` is not supported in 0.2",&name,b"",b"");
+            key_error(&mut r,&cert_codes::UNSUPPORTED,n,&words);
+            return;
+        }
+        let words = fill(b"unknown capability `{}` in [capabilities]; 0.2 has `io alloc fs net time rand env thread`",&name,b"",b"");
+        key_error(&mut r,&cert_codes::UNKNOWN_CAPABILITY,n,&words);
+        return;
+    }
+    if is_one_of(&cert_names::FUTURE_01,&name) {
+        let words = fill(b"capability `{}` is not supported in 0.1",&name,b"",b"");
+        key_error(&mut r,&cert_codes::UNSUPPORTED,n,&words);
+        return;
+    }
+    let words = fill(b"unknown capability `{}` in [capabilities]; 0.1 has only `io`",&name,b"",b"");
+    key_error(&mut r,&cert_codes::UNKNOWN_KEY,n,&words);
+}
+
+fn capabilities(r: &mut Reader, root: usize, out: &mut Doc, model: usize, is_02: bool) uses alloc {
+    let made = cert_value::put_array(&mut out,model,b"capabilities");
+    let t = find(&r.doc,root,b"capabilities");
+    if !is_table(&r,t) { return; }
+    let mut n = first(&r.doc,t);
+    while n != NONE {
+        let name = cert_value::key(&r.doc,n);
+        let known = if is_02 { is_one_of(&cert_names::CAPABILITIES,&name) } else { cert_value::key_is(&r.doc,n,b"io") };
+        if known {
+            let context = fill(b"capabilities.{}",&name,b"",b"");
+            if is_flag(&mut r,n,&context) && cert_value::is_true(&r.doc,n) { cert_value::push_text(&mut out,made,&name); }
+        } else { unknown_capability(&mut r,n,&name,is_02); }
+        n = next(&r.doc,n);
+    }
+    cert_value::sort_texts(&mut out,made);
+}
+
+pub fn has_capability(m: &Doc, root: usize, name: &[u8]) -> bool {
+    cert_value::has_text(&m,find(&m,root,b"capabilities"),&name)
+}
+
+// Whether the granted effects need the host runtime.
+fn has_host(m: &Doc, root: usize) -> bool {
+    let mut n = first(&m,find(&m,root,b"capabilities"));
+    while n != NONE {
+        if !cert_value::text_is(&m,n,b"io") && !cert_value::text_is(&m,n,b"alloc") { return true; }
+        n = next(&m,n);
+    }
+    false
+}
+
+fn put_runtime(out: &mut Doc, made: usize, workers: u32, stack: u32, handles: u32) uses alloc {
+    cert_value::put_integer(&mut out,made,b"max_handles",handles as i64);
+    cert_value::put_integer(&mut out,made,b"task_stack_kib",stack as i64);
+    cert_value::put_integer(&mut out,made,b"workers",workers as i64);
+}
+
+// An integer of [runtime] within its range, or the default after a report.
+fn runtime_value(r: &mut Reader, t: usize, name: &[u8], low: i64, high: i64, default: i64, threads: bool) -> u32
+    uses alloc
+{
+    let n = find(&r.doc,t,&name);
+    if n == NONE { return default as u32; }
+    if !threads && !cert_value::key_is(&r.doc,n,b"max_handles") {
+        let words = fill(b"`runtime.{}` configures tasks and needs the `thread` capability",&name,b"",b"");
+        key_error(&mut r,&cert_codes::RUNTIME_TABLE,n,&words);
+    }
+    let context = fill(b"runtime.{}",&name,b"",b"");
+    if !cert_schema::is_integer(&mut r,n,&context) { return default as u32; }
+    let v = cert_value::value(&r.doc,n);
+    if v >= low && v <= high { return v as u32; }
+    let mut limits: Vec<u8> = vec_new();
+    cert_text::signed(&mut limits,low);
+    cert_text::put(&mut limits,b"..=");
+    cert_text::signed(&mut limits,high);
+    let mut shown: Vec<u8> = vec_new();
+    cert_text::signed(&mut shown,v);
+    let words = fill(b"`runtime.{}` is {}, found {}",&name,&limits,&shown);
+    value_error(&mut r,&cert_codes::RUNTIME_TABLE,n,&words);
+    default as u32
+}
+
+fn runtime_table(r: &mut Reader, root: usize, out: &mut Doc, model: usize) uses alloc {
+    let t = find(&r.doc,root,b"runtime");
+    if !is_table(&r,t) { return; }
+    let mut n = first(&r.doc,t);
+    while n != NONE {
+        let name = cert_value::key(&r.doc,n);
+        if !is_one_of(&RUNTIME,&name) {
+            let words = fill(b"unknown key `{}` in [runtime]; expected `workers`, `task_stack_kib` or `max_handles`",&name,b"",b"");
+            key_error(&mut r,&cert_codes::RUNTIME_TABLE,n,&words);
+        }
+        n = next(&r.doc,n);
+    }
+    if find(&out,model,b"library") != NONE {
+        key_error(&mut r,&cert_codes::RUNTIME_TABLE,t,b"a source library has no `[runtime]`: the host runtime is configured by the binary that links it");
+    } else if !has_host(&out,model) {
+        key_error(&mut r,&cert_codes::RUNTIME_TABLE,t,b"`[runtime]` configures the host runtime of a binary with `thread` or a host effect (`env`, `fs`, `net`, `rand`, `time`), and this package is granted none");
+    }
+    let threads = has_capability(&out,model,b"thread");
+    let workers = runtime_value(&mut r,t,b"workers",0,4294967295,0,threads);
+    let stack = runtime_value(&mut r,t,b"task_stack_kib",64,8192,256,threads);
+    let handles = runtime_value(&mut r,t,b"max_handles",128,16777216,65536,threads);
+    let made = cert_value::put_table(&mut out,model,b"runtime");
+    put_runtime(&mut out,made,workers,stack,handles);
+}
+
+// Name the optional parts that the manifest leaves out.
+fn put_absent(out: &mut Doc, model: usize, name: &[u8]) uses alloc {
+    if find(&out,model,&name) != NONE { return; }
+    let n = cert_value::null(&mut out);
+    cert_value::member(&mut out,model,&name,n);
+}
+
+pub fn read(source: &[u8], file: usize, list: &mut Diagnostics, out: &mut Doc) -> usize uses alloc {
+    let mut r = cert_schema::reader(file);
+    let root = cert_schema::open(&mut r,&source,b"Kamotsu.toml");
+    if root == NONE { cert_report::finish(&mut list,&r.list); return NONE; }
+    let model = cert_value::table(&mut out);
+    let is_02 = declared(&r,root);
+    let mut n = first(&r.doc,root);
+    while n != NONE {
+        let name = cert_value::key(&r.doc,n);
+        let known = if is_02 { is_one_of(&TABLES_02,&name) } else { is_one_of(&TABLES_01,&name) };
+        if known { cert_schema::is_table(&mut r,n,&name); }
+        else {
+            let words = fill(b"unknown table `[{}]` in Kamotsu.toml",&name,b"",b"");
+            key_error(&mut r,&cert_codes::UNKNOWN_TABLE,n,&words);
+        }
+        n = next(&r.doc,n);
+    }
+    let language = cert_text::word(&cert_names::LANGUAGES,if is_02 { 1usize } else { 0usize });
+    cert_value::put_text(&mut out,model,b"language",&language);
+    package(&mut r,root,&mut out,model);
+    toolchain(&mut r,root,&mut out,model,is_02);
+    dependencies(&mut r,root,&mut out,model);
+    library(&mut r,root,&mut out,model);
+    generator(&mut r,root,&mut out,model);
+    verification(&mut r,root,&mut out,model);
+    capabilities(&mut r,root,&mut out,model,is_02);
+    if is_02 { runtime_table(&mut r,root,&mut out,model); }
+    if diag::count(&r.list) > 0 { cert_report::finish(&mut list,&r.list); return NONE; }
+    put_absent(&mut out,model,b"proof_profile");
+    put_absent(&mut out,model,b"library");
+    put_absent(&mut out,model,b"generator");
+    put_absent(&mut out,model,b"runtime");
+    model
+}
+
+/// The language that a manifest names, for reading a package's other files
+/// when the manifest itself has errors. Anything unreadable is 0.1.
+pub fn is_02(source: &[u8]) -> bool uses alloc {
+    let mut r = cert_schema::reader(0);
+    let root = cert_schema::open(&mut r,&source,b"Kamotsu.toml");
+    root != NONE && declared(&r,root)
+}
+
+/// A toolchain builds its own version and, when it builds one of the known
+/// languages, all of them.
+pub fn check_toolchain(m: &Doc, root: usize, file: usize, running: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let n = find(&m,root,b"toolchain");
+    if cert_value::text_is(&m,n,&running) { return true; }
+    let wanted = cert_value::text(&m,n);
+    if is_one_of(&cert_names::LANGUAGES,&running) && is_one_of(&cert_names::LANGUAGES,&wanted) { return true; }
+    let words = fill(b"the package requires Makoto toolchain {}, but this is toolchain {}",&wanted,&running,b"");
+    let place = diag::span(file,cert_value::get(&m,n,cert_value::LO),cert_value::get(&m,n,cert_value::HI));
+    diag::error(&mut list,&cert_codes::TOOLCHAIN_MISMATCH,place,&words);
+    false
+}
+
+/// The runtime configuration of the build, as a new table in the model, or
+/// NONE for a package that links no host runtime.
+pub fn runtime(m: &mut Doc, root: usize) -> usize uses alloc {
+    if !cert_value::text_is(&m,find(&m,root,b"language"),b"0.2.0") { return NONE; }
+    if cert_value::kind(&m,find(&m,root,b"library")) != cert_value::NULL || !has_host(&m,root) { return NONE; }
+    let given = find(&m,root,b"runtime");
+    if cert_value::kind(&m,given) == cert_value::TABLE { return given; }
+    let made = cert_value::table(&mut m);
+    put_runtime(&mut m,made,0,256,65536);
+    made
+}

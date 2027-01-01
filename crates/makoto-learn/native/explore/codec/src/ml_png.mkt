@@ -1,0 +1,439 @@
+use ml_palette::{Palette, color_at, gather, index_of};
+use ml_png_note::{put_chunk, put_note};
+use ml_vec::{filled, product, row_fits};
+
+/// The largest length and side that the format can state.
+const MOST: usize = 2147483647;
+
+/// The longest text. A byte of it takes at most three in the file.
+const LONGEST: usize = 268435456;
+
+pub fn channels(color: Color) -> usize {
+    match color {
+        Color::Grey => 1,
+        Color::Rgb => 3,
+        Color::Rgba => 4,
+    }
+}
+
+pub fn options() -> Options {
+    Options { level: Level::Default, density: 0, palette: true }
+}
+
+pub fn density(dpi: u32) -> u32 {
+    let n: u64 = ((dpi as u64) * 10000 + 127) / 254;
+    if n > 2147483647 {
+        return 2147483647;
+    }
+    n as u32
+}
+
+pub fn encode(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+) -> Result<Vec<u8>, Error> {
+    encode_titled(&pixels, width, height, color, &options, "", "")
+}
+
+pub fn encode_titled(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+    title: &[u8],
+    about: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut out = Buffer::new();
+    append_titled(&mut out, &pixels, width, height, color, &options, &title, &about)?;
+    out.finish()
+}
+
+pub fn append(
+    out: &mut Buffer,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+) -> Result<(), Error> {
+    append_titled(&mut out, &pixels, width, height, color, &options, "", "")
+}
+
+pub fn append_titled(
+    out: &mut Buffer,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color: Color,
+    options: &Options,
+    title: &[u8],
+    about: &[u8],
+) -> Result<(), Error> {
+    if width == 0 || height == 0 || width > MOST || height > MOST {
+        return Err(Error::Domain);
+    }
+    let bytes = channels(color);
+    let stride: usize = width * bytes;
+    match product(height, stride) {
+        Some(n) => {
+            if n != pixels.len() {
+                return Err(Error::Shape);
+            }
+        }
+        None => {
+            return Err(Error::Shape);
+        }
+    }
+    if title.len() > LONGEST || about.len() > LONGEST {
+        return Err(Error::Limit);
+    }
+    let mut notes = Buffer::new();
+    put_note(&mut notes, "Title", &title);
+    put_note(&mut notes, "Description", &about);
+    draw(&mut out, &pixels, width, height, stride, color, &options, &notes)
+}
+
+/// `append` for sizes that agree, with the chunks in `notes`.
+fn draw(
+    out: &mut Buffer,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    color: Color,
+    options: &Options,
+    notes: &Buffer,
+) -> Result<(), Error>
+    uses alloc
+    requires pixels.len() == height * stride && 1 <= stride && stride <= 4 * MOST
+    requires 1 <= width && width <= MOST && 1 <= height && height <= MOST
+    ensures out.data.len() >= old(out).data.len()
+{
+    let bytes = channels(color);
+    let plain = filtered(&pixels, height, stride, bytes, options.level)?;
+    let mut kind: u8 = match color {
+        Color::Grey => 0,
+        Color::Rgb => 2,
+        Color::Rgba => 6,
+    };
+    let mut depth: u8 = 8;
+    let mut colors = Buffer::new();
+    let mut alphas = Buffer::new();
+    let mut data = plain;
+    if options.palette {
+        let found = gather(&pixels, bytes);
+        match found {
+            Some(p) => {
+                let bits = depth_of(p.count);
+                let small = indexed(&pixels, stride, bytes, &p, bits, options.level)?;
+                tables(&p, &mut colors, &mut alphas);
+                // A chunk takes 12 bytes besides its data.
+                let extra: usize = 12
+                    +% colors.data.len()
+                    +% (if alphas.data.len() > 0 { 12 +% alphas.data.len() } else { 0 });
+                if small.len() +% extra < data.len() {
+                    data = small;
+                    kind = 3;
+                    depth = bits;
+                }
+            }
+            None => {}
+        }
+    }
+    if data.len() > MOST {
+        return Err(Error::Limit);
+    }
+    write(
+        &mut out,
+        width as u32,
+        height as u32,
+        kind,
+        depth,
+        options.density,
+        &notes,
+        &colors,
+        &alphas,
+        &data,
+    )
+}
+
+/// Write the chunks around the compressed `data`.
+fn write(
+    out: &mut Buffer,
+    width: u32,
+    height: u32,
+    kind: u8,
+    depth: u8,
+    density: u32,
+    notes: &Buffer,
+    colors: &Buffer,
+    alphas: &Buffer,
+    data: &[u8],
+) -> Result<(), Error>
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    if notes.full || colors.full || alphas.full {
+        return Err(Error::Memory);
+    }
+    let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    out.text(&signature);
+    let w = big(width);
+    let h = big(height);
+    // Compression method 0, filter method 0, no interlacing.
+    let head: [u8; 13] = [w[0], w[1], w[2], w[3], h[0], h[1], h[2], h[3], depth, kind, 0, 0, 0];
+    put_chunk(&mut out, "IHDR", &head);
+    if density > 0 {
+        let d = big(if density < 2147483647 { density } else { 2147483647 });
+        let unit: [u8; 9] = [d[0], d[1], d[2], d[3], d[0], d[1], d[2], d[3], 1];
+        put_chunk(&mut out, "pHYs", &unit);
+    }
+    out.text(&notes.data);
+    if kind == 3 {
+        put_chunk(&mut out, "PLTE", &colors.data);
+        if alphas.data.len() > 0 {
+            put_chunk(&mut out, "tRNS", &alphas.data);
+        }
+    }
+    put_chunk(&mut out, "IDAT", &data);
+    put_chunk(&mut out, "IEND", "");
+    if out.full {
+        return Err(Error::Memory);
+    }
+    Ok(())
+}
+
+/// The bytes of `n`, the highest first.
+fn big(n: u32) -> [u8; 4] {
+    [(n >> 24) as u8, (n >> 16) as% u8, (n >> 8) as% u8, n as% u8]
+}
+
+// Filters
+
+/// The compressed rows, each behind the number of its filter.
+fn filtered(pixels: &[u8], rows: usize, stride: usize, back: usize, level: Level) -> Result<
+    Vec<u8>,
+    Error,
+>
+    uses alloc
+    requires pixels.len() == rows * stride && 1 <= stride && stride <= 4 * MOST
+    requires 1 <= rows && rows <= MOST
+{
+    let blank = filled(stride, 0u8)?;
+    let whole = product(rows, stride + 1);
+    match whole {
+        Some(n) => {
+            let mut all = filled(n, 0u8)?;
+            filter_rows(&pixels, rows, stride, back, &blank, stride + 1, &mut all);
+            ml_zlib::compress(&all, level)
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+fn filter_rows(
+    pixels: &[u8],
+    rows: usize,
+    stride: usize,
+    back: usize,
+    blank: &[u8],
+    wide: usize,
+    all: &mut [u8],
+)
+    requires pixels.len() == rows * stride && all.len() == rows * wide
+    requires blank.len() == stride && wide == stride + 1
+{
+    for y in 0..rows
+        invariant all.len() == rows * wide
+    {
+        proof {
+            row_fits(y as int, rows as int, stride as int);
+            row_fits(y as int, rows as int, wide as int);
+        }
+        let at: usize = y * stride;
+        let to: usize = y * wide;
+        if y == 0 {
+            filter_row(&pixels[at..at + stride], &blank, back, &mut all[to..to + wide]);
+        } else {
+            filter_row(
+                &pixels[at..at + stride],
+                &pixels[at - stride..at],
+                back,
+                &mut all[to..to + wide],
+            );
+        }
+    }
+}
+
+/// Write the number of the best filter for `row` and the filtered row.
+fn filter_row(row: &[u8], above: &[u8], back: usize, out: &mut [u8])
+    requires above.len() == row.len() && out.len() == row.len() + 1
+{
+    let filter = best(&row, &above, back);
+    out[0] = filter;
+    for i in 0..row.len()
+        invariant out.len() == row.len() + 1
+    {
+        let a: u8 = if i >= back { row[i - back] } else { 0 };
+        let c: u8 = if i >= back { above[i - back] } else { 0 };
+        out[i + 1] = row[i] -% predicted(filter, a, above[i], c);
+    }
+}
+
+/// What a filter expects from the bytes to the left, above, and above to the left.
+fn predicted(filter: u8, a: u8, b: u8, c: u8) -> u8 {
+    if filter == 0 {
+        return 0;
+    }
+    if filter == 1 {
+        return a;
+    }
+    if filter == 2 {
+        return b;
+    }
+    if filter == 3 {
+        return (((a as u32) + (b as u32)) / 2) as u8;
+    }
+    paeth(a, b, c)
+}
+
+/// The neighbour closest to `a + b - c`, with ties in the order `a`, `b`, `c`.
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let pa = apart(b as i32, c as i32);
+    let pb = apart(a as i32, c as i32);
+    let pc = apart((a as i32) + (b as i32), 2 * (c as i32));
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc { b } else { c }
+}
+
+fn apart(x: i32, y: i32) -> i32
+    requires 0 <= x && x <= 510 && 0 <= y && y <= 510
+{
+    if x < y { y - x } else { x - y }
+}
+
+/// The filter whose output has the smallest sum of absolute values as signed bytes. Ties go to
+/// the lower number.
+fn best(row: &[u8], above: &[u8], back: usize) -> u8
+    requires above.len() == row.len()
+    ensures result <= 4
+{
+    let mut sums: [u64; 5] = [0; 5];
+    for i in 0..row.len() {
+        let x: u8 = row[i];
+        let a: u8 = if i >= back { row[i - back] } else { 0 };
+        let b: u8 = above[i];
+        let c: u8 = if i >= back { above[i - back] } else { 0 };
+        for f in 0..5u8 {
+            let d: u8 = x -% predicted(f, a, b, c);
+            sums[f as usize] = sums[f as usize] +% ((if d < 128 { d } else { 0 -% d }) as u64);
+        }
+    }
+    let mut chosen: u8 = 0;
+    for f in 1..5u8
+        invariant chosen <= 4
+    {
+        if sums[f as usize] < sums[chosen as usize] {
+            chosen = f;
+        }
+    }
+    chosen
+}
+
+// Palettes
+
+/// The smallest number of bits that holds every index.
+fn depth_of(count: usize) -> u8
+    ensures result == 1 || result == 2 || result == 4 || result == 8
+{
+    if count <= 2 {
+        return 1;
+    }
+    if count <= 4 {
+        return 2;
+    }
+    if count <= 16 { 4 } else { 8 }
+}
+
+/// The compressed rows of indices of `depth` bits, the first pixel in the highest bits.
+fn indexed(
+    pixels: &[u8],
+    stride: usize,
+    bytes: usize,
+    p: &Palette,
+    depth: u8,
+    level: Level,
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    requires 1 <= stride && (bytes == 1 || bytes == 3 || bytes == 4)
+    requires depth == 1 || depth == 2 || depth == 4 || depth == 8
+{
+    let mut b = Buffer::new();
+    for y in 0..pixels.len() / stride {
+        proof {
+            row_fits(y as int, (pixels.len() / stride) as int, stride as int);
+        }
+        let at: usize = y * stride;
+        b.byte(0);
+        pack(&mut b, &pixels[at..at + stride], bytes, &p, depth);
+    }
+    let all = b.finish()?;
+    ml_zlib::compress(&all, level)
+}
+
+fn pack(b: &mut Buffer, row: &[u8], bytes: usize, p: &Palette, depth: u8)
+    uses alloc
+    requires bytes == 1 || bytes == 3 || bytes == 4
+    requires depth == 1 || depth == 2 || depth == 4 || depth == 8
+{
+    let n: usize = row.len() / bytes;
+    let mut last: u32 = 0;
+    let mut index: u32 = 0;
+    let mut waiting: u32 = 0;
+    let mut used: u32 = 0;
+    for x in 0..n
+        invariant used < 8
+    {
+        proof {
+            row_fits(x as int, n as int, bytes as int);
+        }
+        let color = color_at(&row, x * bytes, bytes);
+        if x == 0 || color != last {
+            index = index_of(&p, color) as u32;
+            last = color;
+        }
+        waiting = (waiting <<% (depth as u32)) | index;
+        used = used + (depth as u32);
+        if used >= 8 {
+            b.byte(waiting as% u8);
+            waiting = 0;
+            used = 0;
+        }
+    }
+    if used > 0 {
+        b.byte((waiting <<% (8 - used)) as% u8);
+    }
+}
+
+/// The data of the chunks PLTE and tRNS. The second lists alpha up to the last colour that is
+/// not opaque.
+fn tables(p: &Palette, colors: &mut Buffer, alphas: &mut Buffer)
+    uses alloc
+    requires p.count <= 256
+{
+    for i in 0..p.count {
+        let c: u32 = p.colors[i];
+        colors.byte((c >> 16) as% u8);
+        colors.byte((c >> 8) as% u8);
+        colors.byte(c as% u8);
+        if (c >> 24) < 255 {
+            alphas.byte((c >> 24) as u8);
+        }
+    }
+}

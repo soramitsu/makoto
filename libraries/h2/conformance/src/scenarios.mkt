@@ -1,0 +1,309 @@
+// Scripted exchanges: responses, header blocks in parts, flow control and
+// control frames.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use client::capacity;
+use client::flush;
+use talk::Talk;
+use talk::answer;
+use talk::events_of;
+use talk::expect;
+use talk::faultless;
+use talk::frame;
+use talk::fresh;
+use talk::open;
+use talk::respond;
+use talk::send;
+use talk::words;
+use lists::add;
+use lists::built;
+
+/// A gRPC message with these bytes.
+fn message(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"\0\0\0\0");
+    let size = [text.len() as u8];
+    put(&mut out, &size);
+    put(&mut out, &text);
+    built(&mut out)
+}
+
+pub fn exchange(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::EXCHANGE);
+    let first = open(&mut r, &k, &mut t, false);
+    let third = open(&mut r, &k, &mut t, false);
+    check(&mut r, t.kind, first == 1 && third == 3, b"the stream numbers");
+    let hello = message(b"hello");
+    let mut reply = send(&mut r, &k, &mut t, first, &hello, true);
+    check(&mut r, t.kind, reply.code == conn::SENT && reply.sent == 10, b"the message was not sent");
+    reply = send(&mut r, &k, &mut t, first, b"more", false);
+    check(&mut r, t.kind, reply.code == conn::SEND_INVALID, b"DATA after the end");
+    let fields = answer();
+    let head = respond(&k, &mut t, first, &fields, false);
+    let got = events_of(&mut r, &k, &mut t, &head);
+    let want = events::full(events::HEADERS, 1, false, &fields);
+    expect(&mut r, &t, &got, &want, b"the response");
+    let okay = message(b"ok");
+    let data = frame(frames::DATA, 0, first, &okay);
+    let got_data = events_of(&mut r, &k, &mut t, &data);
+    let want_data = events::full(events::DATA, 1, false, &okay);
+    expect(&mut r, &t, &got_data, &want_data, b"the DATA");
+    let trailer = talk::trailer();
+    let tail = respond(&k, &mut t, first, &trailer, true);
+    let got_tail = events_of(&mut r, &k, &mut t, &tail);
+    let want_tail = events::full(events::TRAILERS, 1, true, &trailer);
+    expect(&mut r, &t, &got_tail, &want_tail, b"the trailers");
+    check(&mut r, t.kind, capacity(&t.client, first) == 0, b"the window of a closed stream");
+    check(&mut r, t.kind, capacity(&t.client, third) == 65525, b"the window of an open stream");
+    failure_at_once(&mut r, &k, &mut t, third);
+    interim(&mut r, &k, &mut t);
+    flush(&mut r, &k, &mut t.client);
+    faultless(&mut r, &t);
+}
+
+/// A gRPC error: only one header block.
+fn failure_at_once(r: &mut Report, k: &Coder, t: &mut Talk, stream: u32) uses io, alloc {
+    let fields = answer();
+    let status = talk::with(&fields, b"grpc-status", b"13");
+    let only = talk::with(&status, b"grpc-message", b"boom");
+    let head = respond(&k, &mut t, stream, &only, true);
+    let got = events_of(&mut r, &k, &mut t, &head);
+    let want = events::full(events::HEADERS, stream, true, &only);
+    expect(&mut r, &t, &got, &want, b"an error without a message");
+}
+
+/// An interim response, then one with padding and a priority.
+fn interim(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let stream = open(&mut r, &k, &mut t, true);
+    let mut list = writer();
+    add(&mut list, b":status", b"103");
+    add(&mut list, b"link", b"</a>");
+    let early = built(&mut list);
+    let head = respond(&k, &mut t, stream, &early, false);
+    let got = events_of(&mut r, &k, &mut t, &head);
+    let none = events::one(events::NONE, 0, 0);
+    expect(&mut r, &t, &got, &none, b"an interim response");
+    let fields = answer();
+    let block = talk::block(&k, &mut t, &fields);
+    let mut padded = writer();
+    put(&mut padded, b"\x03\0\0\0\x01\x10");
+    put(&mut padded, &block);
+    put(&mut padded, b"\0\0\0");
+    let payload = built(&mut padded);
+    let next = frame(frames::HEADERS, frames::END_HEADERS | frames::PADDED | frames::WITH_PRIORITY, stream, &payload);
+    let got_next = events_of(&mut r, &k, &mut t, &next);
+    let want_next = events::full(events::HEADERS, stream, false, &fields);
+    expect(&mut r, &t, &got_next, &want_next, b"a padded response");
+    let data = frame(frames::DATA, frames::PADDED | frames::END_STREAM, stream, b"\x02abc\0\0");
+    let got_data = events_of(&mut r, &k, &mut t, &data);
+    let want_data = events::full(events::DATA, stream, true, b"abc");
+    expect(&mut r, &t, &got_data, &want_data, b"padded DATA");
+}
+
+/// Write a header block in frames that end at the given places.
+fn cut(out: &mut Writer, stream: u32, block: &[u8], cuts: &[usize]) uses alloc {
+    for i in 1usize..cuts.len() {
+        let kind = if i == 1 { frames::HEADERS } else { frames::CONTINUATION };
+        let flags = if i == cuts.len() - 1 { frames::END_HEADERS } else { 0 };
+        frames::write(&mut out, kind, flags, stream, &block[cuts[i - 1]..cuts[i]]);
+    }
+}
+
+pub fn continuation(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::CONTINUATION);
+    let stream = open(&mut r, &k, &mut t, true);
+    let mut list = writer();
+    let first = answer();
+    put(&mut list, &first);
+    let letters = std::bytes::repeat(118, 300);
+    let long: Vec<u8> = match letters { Some(v) => v, None => { return; } };
+    for i in 0usize..20 {
+        let mut name = writer();
+        put(&mut name, b"x-long-");
+        std::byte_writer::number(&mut name, i as u64);
+        let text = built(&mut name);
+        add(&mut list, &text, &long);
+    }
+    let fields = built(&mut list);
+    let block = talk::block(&k, &mut t, &fields);
+    let cuts = [0usize, 7, 1000, 4000, block.len()];
+    let mut parts = writer();
+    cut(&mut parts, stream, &block, &cuts);
+    let data = built(&mut parts);
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, 3);
+    events::add(&mut wanted, events::HEADERS, stream, 0, false, &fields);
+    let want = built(&mut wanted);
+    expect(&mut r, &t, &got, &want, b"a response in four frames");
+    single_bytes(&mut r, &k, &mut t);
+    long_request(&mut r, &k, &mut t);
+    flush(&mut r, &k, &mut t.client);
+    faultless(&mut r, &t);
+}
+
+/// One byte of the header block in each frame.
+fn single_bytes(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let stream = open(&mut r, &k, &mut t, true);
+    let fields = answer();
+    let block = talk::block(&k, &mut t, &fields);
+    let mut parts = writer();
+    for i in 0usize..block.len() {
+        let kind = if i == 0 { frames::HEADERS } else { frames::CONTINUATION };
+        let flags = if i == block.len() - 1 { frames::END_HEADERS } else { 0 };
+        frames::write(&mut parts, kind, flags, stream, &block[i..i + 1]);
+    }
+    let data = built(&mut parts);
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, block.len() - 1);
+    events::add(&mut wanted, events::HEADERS, stream, 0, false, &fields);
+    let want = built(&mut wanted);
+    expect(&mut r, &t, &got, &want, b"a response in single bytes");
+}
+
+/// The client must split a header block above the frame size. The Huffman
+/// code does not shorten this value.
+fn long_request(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let value = talk::copies(193, 40000);
+    let base = talk::request();
+    let fields = talk::with(&base, b"x-big", &value);
+    let reply = client::request(&mut r, &k, &mut t.client, &fields, true, client::ROOM);
+    let a = frames::read(&t.client.output, 0);
+    let b = frames::read(&t.client.output, a.end);
+    let c = frames::read(&t.client.output, b.end);
+    let kinds = a.kind == frames::HEADERS && b.kind == frames::CONTINUATION && c.kind == frames::CONTINUATION;
+    let sizes = a.end - a.start <= 16384 && b.end - b.start <= 16384 && c.end - c.start <= 16384;
+    check(&mut r, t.kind, reply.code == conn::SENT && a.ok && b.ok && c.ok && kinds && sizes
+        && c.end == t.client.output.len(), b"the frames of a long request");
+}
+
+/// Whether the output raises the windows of the connection and of the stream
+/// once by `size`, and no others. Stream 0 stands for the connection alone.
+fn raised(t: &Talk, start: usize, stream: u32, size: u32) -> bool {
+    let mut connection = false;
+    let mut own = stream == 0;
+    let mut f = frames::read(&t.client.output, start);
+    while f.ok
+        decreases t.client.output.len() - f.start
+    {
+        if f.kind == frames::WINDOW {
+            if frames::word(&t.client.output, f.start) != size { return false; }
+            if f.stream == 0 && !connection { connection = true; }
+            else if f.stream == stream && !own { own = true; }
+            else { return false; }
+        }
+        f = frames::read(&t.client.output, f.end);
+    }
+    connection && own
+}
+
+pub fn flow(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::FLOW);
+    let stream = open(&mut r, &k, &mut t, false);
+    let fields = answer();
+    let head = respond(&k, &mut t, stream, &fields, false);
+    let started = events_of(&mut r, &k, &mut t, &head);
+    // No update before half of a window is used. Then both are refilled.
+    let some = talk::copies(0, 10000);
+    let part = frame(frames::DATA, 0, stream, &some);
+    let read = events_of(&mut r, &k, &mut t, &part);
+    flush(&mut r, &k, &mut t.client);
+    check(&mut r, t.kind, t.client.output.len() == 0, b"an early update");
+    let whole = talk::copies(0, 16384);
+    let two = talk::repeated(2, frames::DATA, stream, &whole);
+    let read_two = events_of(&mut r, &k, &mut t, &two);
+    flush(&mut r, &k, &mut t.client);
+    check(&mut r, t.kind, raised(&t, 0, stream, 42768), b"the window updates");
+    blocked(&mut r, &k, &mut t, stream);
+    flush(&mut r, &k, &mut t.client);
+    faultless(&mut r, &t);
+    // The first flush raises a connection window above the default.
+    let mut large = talk::talk(&mut r, t.kind, 65535, 1048576);
+    flush(&mut r, &k, &mut large.client);
+    check(&mut r, large.kind, raised(&large, 24, 0, 1048576 - 65535), b"the first window update");
+}
+
+/// Send until the window is used, then with every kind of change to it.
+fn blocked(r: &mut Report, k: &Coder, t: &mut Talk, stream: u32) uses io, alloc {
+    let mut body: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut body, 102400);
+    if !room { return; }
+    for i in 0usize..102400 { vec_push(&mut body, (i % 256) as u8); }
+    let mut sent: usize = 0;
+    let mut largest: usize = 0;
+    let mut reply = send(&mut r, &k, &mut t, stream, &body, true);
+    while reply.code == conn::SENT && sent < body.len()
+        decreases body.len() - sent
+    {
+        sent += reply.sent;
+        if reply.sent > largest { largest = reply.sent; }
+        reply = send(&mut r, &k, &mut t, stream, &body[sent..body.len()], true);
+    }
+    check(&mut r, t.kind, reply.code == conn::SEND_BLOCKED && sent == 65535 && largest == 16384, b"the frames up to the window");
+    check(&mut r, t.kind, capacity(&t.client, stream) == 0, b"a used window");
+    let mut both = writer();
+    let connection = words(50000, b"");
+    let own = words(30000, b"");
+    frames::write(&mut both, frames::WINDOW, 0, 0, &connection);
+    frames::write(&mut both, frames::WINDOW, 0, stream, &own);
+    let data = built(&mut both);
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let mut wanted = writer();
+    events::note(&mut wanted, events::WINDOW, 0, 0);
+    events::note(&mut wanted, events::WINDOW, stream, 0);
+    let want = built(&mut wanted);
+    expect(&mut r, &t, &got, &want, b"two window updates");
+    check(&mut r, t.kind, capacity(&t.client, stream) == 30000, b"a raised window");
+    reply = client::send(&mut r, &k, &mut t.client, stream, &body[sent..body.len()], true, 1009);
+    check(&mut r, t.kind, reply.code == conn::SENT && reply.sent == 1000, b"DATA in little room");
+    sent += reply.sent;
+    // The initial window moves those of open streams, even below zero.
+    let less = talk::set(4, 1000);
+    let got_less = events_of(&mut r, &k, &mut t, &less);
+    let one = events::one(events::SETTINGS, 0, 0);
+    expect(&mut r, &t, &got_less, &one, b"a smaller initial window");
+    check(&mut r, t.kind, capacity(&t.client, stream) == 0, b"a window below zero");
+    let mut payload = writer();
+    talk::setting(&mut payload, 4, 200000);
+    talk::setting(&mut payload, 5, 20000);
+    let values = built(&mut payload);
+    let more = frame(frames::SETTINGS, 0, 0, &values);
+    let got_more = events_of(&mut r, &k, &mut t, &more);
+    // The connection has 50000 - 1000 left and the stream more.
+    check(&mut r, t.kind, capacity(&t.client, stream) == 49000, b"a larger initial window");
+    reply = send(&mut r, &k, &mut t, stream, &body[sent..body.len()], true);
+    check(&mut r, t.kind, reply.code == conn::SENT && reply.sent == 20000, b"a larger frame");
+}
+
+/// Bytes fed one at a time give the same events as whole frames.
+pub fn single_feeds(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::PARTIAL);
+    let stream = open(&mut r, &k, &mut t, true);
+    let fields = answer();
+    let trailer = talk::trailer();
+    let mut text = writer();
+    let head = respond(&k, &mut t, stream, &fields, false);
+    put(&mut text, &head);
+    frames::write(&mut text, frames::DATA, 0, stream, b"hello");
+    let tail = respond(&k, &mut t, stream, &trailer, true);
+    put(&mut text, &tail);
+    let data = built(&mut text);
+    let mut found = writer();
+    for i in 0usize..data.len() {
+        let got = events_of(&mut r, &k, &mut t, &data[i..i + 1]);
+        put(&mut found, &got);
+    }
+    let all = built(&mut found);
+    let mut wanted = writer();
+    events::add(&mut wanted, events::HEADERS, stream, 0, false, &fields);
+    events::add(&mut wanted, events::DATA, stream, 0, false, b"hello");
+    events::add(&mut wanted, events::TRAILERS, stream, 0, true, &trailer);
+    let want = built(&mut wanted);
+    expect(&mut r, &t, &all, &want, b"events from single bytes");
+}

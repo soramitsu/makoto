@@ -1,0 +1,147 @@
+; A successful sort query supplies an inferred type and a conversion
+; to the requested sort. Eliminate this intermediate type in R.
+(thm KxpRead
+  (Pi R KRel E KRel (-> (KConv R E)
+    (Pi g KG a KT i UvCut (-> (MlReadSort (R g) (E g) a i) (R g a (KSort i))))))
+  (fn R KRel E KRel conv (KConv R E) g KG a KT i UvCut
+      read (MlReadSort (R g) (E g) a i)
+    (read (R g a (KSort i)) (fn ty KT (conv g a ty (KSort i))))))
+
+; KForm needs finite representatives. Bounded cuts may be
+; noncanonical, so transport both inputs to finite levels and the
+; resulting product back to the level returned by the program.
+(thm KxpProduct
+  (Pi R KRel E KRel (-> (KForm R) (KConv R E) (KLevelEq E)
+    (Pi g KG a KT b KT i UvCut j UvCut k UvCut
+      (-> (UvBounded i) (UvBounded j) (UvSame k (UvIMax i j))
+          (R g a (KSort i)) (R (KBind g a) b (KSort j))
+          (R g (KPi a b) (KSort k))))))
+  (fn R KRel E KRel form (KForm R) conv (KConv R E) level (KLevelEq E)
+      g KG a KT b KT i UvCut j UvCut k UvCut bi (UvBounded i) bj (UvBounded j)
+      eq (UvSame k (UvIMax i j)) dom (R g a (KSort i)) cod (R (KBind g a) b (KSort j))
+    (let G (R g (KPi a b) (KSort k)) (let ctx (KBind g a)
+      (bi G (fn x UvCut fx (UvFinite x) ex (UvSame i x)
+        (bj G (fn y UvCut fy (UvFinite y) ey (UvSame j y)
+          (let m (UvIMax x y)
+            (conv g (KPi a b) (KSort m) (KSort k)
+              (form g a b x y fx fy
+                (conv g a (KSort i) (KSort x) dom (level g i x ex))
+                (conv ctx b (KSort j) (KSort y) cod (level ctx j y ey)))
+              (level g m k
+                (UvReverse k m (UvTrans k (UvIMax i j) m eq (UvIMaxEq i j x y ex ey))))))))))))))
+
+; Discharge the fresh-local premise separately at each parameter.
+; Opening gives subject conversion. For codomains the type itself
+; is a sort, which is stable under explicit substitution.
+(thm KxpFamily
+  (Pi R KRel E KRel
+    (-> (KConv R E) (KxSubject R E) (KxFresh R) (KxOpen E) (KxSort E)
+      (Pi g KG a KT b KT j UvCut t MlCod
+        (-> (MlClosed a) (MlLocalSort R E g a t)
+          (MlEach MfGraphOpen b (fn v V x KT (t v x j)))
+          (R (KBind g a) b (KSort j))))))
+  (fn R KRel E KRel conv (KConv R E) subject (KxSubject R E) fresh (KxFresh R)
+      open (KxOpen E) sort (KxSort E) g KG a KT b KT j UvCut t MlCod
+      closed (MlClosed a) local (MlLocalSort R E g a t)
+      each (MlEach MfGraphOpen b (fn v V x KT (t v x j)))
+    (fresh g a b (KSort j) closed
+      (fn v V hyp (R g (BqConst v) a)
+        (let c (BqConst v)
+          (each v (R g (KSub b c) (KSub (KSort j) c))
+            (fn x KT op (MfGraphOpen b c x) result (t v x j)
+              (conv g (KSub b c) (KSort j) (KSub (KSort j) c)
+                (subject g x (KSub b c) (KSort j)
+                  (KxpRead R E conv g x j (local v hyp x j result))
+                  (open g b c x op))
+                (sort g j c)))))))))
+
+; For lambdas the recursive inference returns a type y at the
+; chosen local. Closing that same local relates y to the proposed
+; codomain after substitution. No equality between different
+; choices of inference witness is needed.
+(thm KxpBody
+  (Pi R KRel E KRel
+    (-> (KConv R E) (KxSubject R E) (KxFresh R) (KxOpen E) (KxClose E)
+      (Pi g KG a KT u KT b KT t MlUnder
+        (-> (MlClosed a) (MlLocalType R g a t)
+          (MlEach MfGraphOpen u (MlAbstract t MlGraphClose b))
+          (R (KBind g a) u b)))))
+  (fn R KRel E KRel conv (KConv R E) subject (KxSubject R E) fresh (KxFresh R)
+      open (KxOpen E) close (KxClose E) g KG a KT u KT b KT t MlUnder
+      closed (MlClosed a) local (MlLocalType R g a t)
+      each (MlEach MfGraphOpen u (MlAbstract t MlGraphClose b))
+    (fresh g a u b closed
+      (fn v V hyp (R g (BqConst v) a)
+        (let c (BqConst v) (let G (R g (KSub u c) (KSub b c))
+          (each v G
+            (fn x KT op (MfGraphOpen u c x) result (MlAbstract t MlGraphClose b v x)
+              (result G (fn y KT inferred (t v x y) cl (MlGraphClose v y b)
+                (conv g (KSub u c) y (KSub b c)
+                  (subject g x (KSub u c) y (local v hyp x y inferred) (open g u c x op))
+                  (close g v y b cl))))))))))))
+
+(thm KxpArchive
+  (Pi R KRel E KRel
+    (-> (KForm R) (KConv R E) (KLevelEq E) (KxSubject R E) (KxFresh R) (KxOpen E) (KxSort E)
+        (MlForm MlArchivePi R E)))
+  (fn R KRel E KRel form (KForm R) conv (KConv R E) level (KLevelEq E)
+      subject (KxSubject R E) fresh (KxFresh R) open (KxOpen E) sort (KxSort E)
+      g KG t MlCod a KT b KT i UvCut j UvCut k UvCut
+      closed (MlClosed a) bi (UvBounded i) bj (UvBounded j) local (MlLocalSort R E g a t)
+      run (MlArchivePi (MlReadSort (R g) (E g)) t MfGraphOpen a b i j k)
+    (let F (MlEach MfGraphOpen b (fn v V x KT (t v x j)))
+    (let L (UvSame k (UvIMax i j)) (let G (R g (KPi a b) (KSort k))
+      (run G (fn dom (MlReadSort (R g) (E g) a i) rest (And F L)
+        (rest G (fn each F eq L
+          (KxpProduct R E form conv level g a b i j k bi bj eq
+            (KxpRead R E conv g a i dom)
+            (KxpFamily R E conv subject fresh open sort g a b j t closed local each)))))))))))
+; The scalar level selection in the small kernel implements imax.
+(thm KxpSmall
+  (Pi R KRel E KRel (-> (MlForm MlArchivePi R E) (MlForm MlSmallPi R E)))
+  (fn R KRel E KRel archive (MlForm MlArchivePi R E)
+      g KG t MlCod a KT b KT i UvCut j UvCut k UvCut
+      closed (MlClosed a) bi (UvBounded i) bj (UvBounded j) local (MlLocalSort R E g a t)
+      run (MlSmallPi (MlReadSort (R g) (E g)) t MfGraphOpen a b i j k)
+    (let F (MlEach MfGraphOpen b (fn v V x KT (t v x j)))
+    (let D (MlReadSort (R g) (E g) a i) (let M (UvSame k (UvIMax i j))
+    (let L (MlSelect i j i j k) (let rest (right D (And F L) run)
+      (archive g t a b i j k closed bi bj local
+        (pair D (And F M) (left D (And F L) run)
+          (pair F M (left F L rest) (MlLevel i j k bj (right F L rest))))))))))))
+(thm KxpLambda
+  (Pi R KRel E KRel
+    (-> (KIntro R) (KConv R E) (KxSubject R E) (KxFresh R) (KxOpen E) (KxClose E)
+        (MlIntro MlSmallLam R E)))
+  (fn R KRel E KRel intro (KIntro R) conv (KConv R E)
+      subject (KxSubject R E) fresh (KxFresh R) open (KxOpen E) close (KxClose E)
+      g KG t MlUnder a KT u KT i UvCut b KT z KT
+      closed (MlClosed a) local (MlLocalType R g a t)
+      run (MlSmallLam (MlReadSort (R g) (E g)) t MfGraphOpen MlGraphClose a u i b z)
+    (let F (MlEach MfGraphOpen u (MlAbstract t MlGraphClose b))
+    (let L (BsEq (KPi a b) z) (let G (R g (KLam a u) z)
+      (run G (fn dom (MlReadSort (R g) (E g) a i) rest (And F L)
+        (rest G (fn each F eq L
+          (eq (R g (KLam a u))
+            (intro g a u b i
+              (KxpRead R E conv g a i dom)
+              (KxpBody R E conv subject fresh open close g a u b t closed local each))))))))))))
+; Both projected lambda branches have identical open/close premises.
+(thm KxBinders
+  (Pi D KSig R KRel E KRel (-> (KxRules D R E) (MlBinders R E)))
+  (fn D KSig R KRel E KRel rules (KxRules D R E)
+    (rules (MlBinders R E)
+      (fn core (KRules D R E) subject (KxSubject R E) fresh (KxFresh R)
+          first (KxOpening E) second (KxClosing E) sort (KxSort E) lift (KxLift E)
+        (core (MlBinders R E)
+          (fn use (KUse D R) var (KLookup R) up (KShift R) asc (KAscend R)
+              form (KForm R) intro (KIntro R) elim (KElim R) local (KLocal R)
+              conv (KConv R E) refl (KRefl E) sym (KSym E) trans (KTrans E)
+              level (KLevelEq E) pi (KCong KPi E) lam (KCong KLam E) app (KApplyCong E)
+              beta (KBeta R E) zeta (KZeta E) eta (KEta R E) irrel (KIrrel R E)
+            (let prod (KxpArchive R E form conv level subject fresh (KxFromOpen E first) sort)
+            (let fnTy (KxpLambda R E intro conv subject fresh (KxFromOpen E first) (KxFromClose E second))
+              (pair (And (MlForm MlSmallPi R E) (MlForm MlArchivePi R E))
+                    (And (MlIntro MlSmallLam R E) (MlIntro MlArchiveLam R E))
+                (pair (MlForm MlSmallPi R E) (MlForm MlArchivePi R E) (KxpSmall R E prod) prod)
+                (pair (MlIntro MlSmallLam R E) (MlIntro MlArchiveLam R E) fnTy fnTy))))))))))

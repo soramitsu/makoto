@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_geometry::Rect;
+
+/// Flat pieces of a drawing in space, given where they appear on the page.
+
+/// A point on the page and how near it is: `x` rightward, `y` upward, and `z` toward the reader, all
+/// in points. The map from space to these coordinates must take lines to lines and planes to planes.
+/// Both the parallel and the perspective projection of `ml_space_camera` do.
+#[derive(Copy)]
+pub struct Place {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// The number of no facet.
+pub const NOBODY: usize = 1000000000000;
+
+/// The most corners of a facet that a caller may add.
+pub const MOST: usize = 16;
+
+/// Facets narrower than this on the page, in points, are seen from their edge and left out.
+pub const EDGE_ON: f64 = 1e-5;
+
+/// A flat and convex piece.
+#[derive(Copy)]
+pub struct Facet {
+    /// Its corners are `corners[first..first + count]` of its `Facets`, in either sense. A facet of
+    /// which nothing is left has none.
+    pub first: usize,
+    pub count: usize,
+    /// The number that the caller gave, which the parts of a cut facet keep.
+    pub source: usize,
+    /// The facet that is painted right before or after this one if the order allows it, so that a
+    /// caller can draw both as one outline, or `NOBODY`.
+    pub mate: usize,
+    /// Bit `i` is set where the side from corner `i` to the next one is a side of the given facet
+    /// that the caller has flagged, and not one that a cut has made.
+    pub sides: u32,
+    /// Whether what lies behind shows through.
+    pub clear: bool,
+    /// Its plane, `z = at.z + a (x - at.x) + b (y - at.y)`. Parts keep the plane of the whole.
+    pub at: Place,
+    pub a: f64,
+    pub b: f64,
+    /// The area on the page, positive for corners in counter-clockwise order.
+    pub area: f64,
+    pub bounds: Rect,
+}
+
+/// Facets that hide each other.
+pub struct Facets {
+    pub corners: Vec<Place>,
+    pub all: Vec<Facet>,
+}
+
+pub fn place(x: f64, y: f64, z: f64) -> Place
+    ensures result.x == x && result.y == y && result.z == z;
+
+pub fn no_facets() -> Facets
+    ensures result.corners.len() == 0 && result.all.len() == 0;
+
+/// Add a facet with 3 to `MOST` corners. It must be flat and convex, which is not checked: the plane
+/// is that of the mean corner and the mean normal. The result is false for one that is seen from its
+/// edge, which is not added.
+///
+/// `Error::Shape` for another number of corners, and `Error::Domain` for a coordinate that is not a
+/// number up to a million in magnitude.
+pub fn add(f: &mut Facets, corners: &[Place], source: usize, sides: u32, clear: bool) -> Result<
+    bool,
+    Error,
+>
+    uses alloc;
+
+/// Make the last two facets mates, unless they cover each other: they are the halves of an outline
+/// with four corners that was cut along a diagonal. Nothing happens to other facets.
+pub fn join_last(f: &mut Facets);
+
+/// Facet `i`, or an empty one beyond the end.
+pub fn facet_at(all: &[Facet], i: usize) -> Facet;
+
+/// Corner `i`, or the origin beyond the end.
+pub fn corner_at(corners: &[Place], i: usize) -> Place;
+
+/// How near the plane of a facet is at a point of the page.
+pub fn depth(f: &Facet, x: f64, y: f64) -> f64;
+
+/// The outline of corners, with the plane, the sides and the mate of `like`. `None` for one that is
+/// seen from its edge, or that has fewer than three corners.
+pub fn part(corners: &[Place], first: usize, like: &Facet, sides: u32) -> Option<Facet>;

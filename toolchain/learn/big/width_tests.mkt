@@ -1,0 +1,226 @@
+// Single-axis searches, signed outputs, bounds and continued descent.
+use domain::Axis;
+
+fn distance(center: BigInt, floor: BigInt, factor: BigInt, power: usize) -> score::Source {
+    let mut s = score::new(score::DISTANCE);
+    s.a = center;
+    s.b = floor;
+    s.c = factor;
+    s.power = power;
+    s
+}
+
+#[test]
+fn a_nonzero_target_guides_the_first_extrapolation() uses alloc, time, io {
+    // The loss function in examples/learn-bigint has its minimum at
+    // -CENTER. Two probes suffice to predict that point from its target.
+    let center = -((1BigInt << 200)+17);
+    let floor = (1BigInt << 128)+7;
+    let bounds = [box_checks::open()];
+    let mut obs: Vec<BigInt> = vec_new();
+    let s = distance(center,floor,1,1);
+    let r = box_checks::exercise(s,&bounds,32,Some(floor),None,&mut obs);
+    assert r.stop == run::TARGET && r.calls == 3;
+    assert run::input(&r,&obs,2,0) == center && run::value(&r,&obs,2) == floor;
+}
+
+#[test]
+fn exact_costs_and_locations_across_wide_boxes() uses alloc, time, io {
+    let offset = 1BigInt << 2048;
+    let lo = -(1BigInt << 512);
+    let hi = 1BigInt << 640;
+    let bounds = [box_checks::closed(lo,hi)];
+    for i in 0usize..4 {
+        let mut center = lo+1;
+        if i == 1 { center = -(1BigInt << 255)+7; }
+        if i == 2 { center = (1BigInt << 621)-89; }
+        if i == 3 { center = hi-1; }
+        let mut obs: Vec<BigInt> = vec_new();
+        let s = distance(center,offset,7,1);
+        let r = box_checks::exercise(s,&bounds,4,Some(offset),None,&mut obs);
+        assert r.stop == run::TARGET && run::input(&r,&obs,r.best,0) == center;
+        assert run::value(&r,&obs,r.best) == offset;
+    }
+}
+
+#[test]
+fn open_intervals_extrapolate_then_check_the_suggestion() uses alloc, time, io {
+    let center = (1BigInt << 301)+123;
+    for mode in 0usize..3 {
+        let bounds = [Axis { lo: 0, hi: 0, lower: mode == 1, upper: mode == 2 }];
+        let goal = if mode == 1 { center } else { -center };
+        for power in 1usize..3 {
+            let mut obs: Vec<BigInt> = vec_new();
+            let s = distance(goal,0,1,power);
+            let r = box_checks::exercise(s,&bounds,5,None,Some(0BigInt),&mut obs);
+            assert r.stop == run::LOWER_BOUND && run::input(&r,&obs,r.best,0) == goal;
+            assert run::value(&r,&obs,r.best) == 0;
+        }
+    }
+}
+
+#[test]
+fn negative_outputs_work_without_a_type_floor() uses alloc, time, io {
+    let center = (1BigInt << 285)+37;
+    let floor = -(1BigInt << 490);
+    let bounds = [box_checks::open()];
+    let s = distance(center,floor,1,1);
+    let mut all: Vec<BigInt> = vec_new();
+    let full = box_checks::exercise(s,&bounds,64,Some(floor),None,&mut all);
+    assert full.stop == run::TARGET && run::input(&full,&all,full.best,0) == center;
+    assert run::value(&full,&all,full.best) == floor;
+    for k in 0usize..2 {
+        let budget = if k == 0 { 2usize } else { 64usize };
+        let mut obs: Vec<BigInt> = vec_new();
+        let r = box_checks::exercise(s,&bounds,budget,Some(floor),None,&mut obs);
+        if k == 0 { assert r.calls == 2; }
+        else {
+            assert r.calls == full.calls && r.best == full.best && r.stop == full.stop;
+            assert run::steps(&r,&bounds,&obs,0) == run::steps(&full,&bounds,&all,0);
+            assert !r.guided && r.evaluations == 0;
+        }
+        for j in 0usize..obs.len() { assert obs[j] == all[j]; }
+    }
+    let mut obs: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(score::new(score::LINEAR),&bounds,8,None,None,&mut obs);
+    assert r.stop == run::BUDGET && run::value(&r,&obs,r.best) < 0;
+}
+
+#[test]
+fn mixed_domains_and_pinned_fields() uses alloc, time, io {
+    let mut s = score::new(score::PINNED);
+    s.a = (1BigInt << 305)+1;
+    let fixed = -(1BigInt << 704);
+    let nonnegative = Axis { lo: 0, hi: 0, lower: true, upper: false };
+    let bounds = [nonnegative,box_checks::closed(fixed,fixed),box_checks::closed(-20,3)];
+    let mut obs: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(s,&bounds,16,Some(0BigInt),None,&mut obs);
+    assert r.stop == run::TARGET && run::input(&r,&obs,r.best,0) == s.a;
+    assert run::input(&r,&obs,r.best,1) == fixed && run::input(&r,&obs,r.best,2) == -13;
+}
+
+#[test]
+fn invalid_domains_and_failed_measurements_abort() uses alloc, time, io {
+    let s = score::new(score::FAILURE);
+    let empty: Vec<Axis> = vec_new();
+    let bounds = [box_checks::open()];
+    let backwards = [box_checks::closed(4,3)];
+    let mut obs: Vec<BigInt> = vec_new();
+    let none = boxes::minimize(s,&empty,2,None,None,&mut obs);
+    let zero = boxes::minimize(s,&bounds,0,None,None,&mut obs);
+    let bad = boxes::minimize(s,&backwards,1,None,None,&mut obs);
+    assert none.stop == run::INVALID && zero.stop == run::INVALID && bad.stop == run::INVALID;
+    assert none.source.calls == 0 && zero.source.calls == 0 && bad.source.calls == 0;
+    assert obs.len() == 0;
+    let r = boxes::minimize(s,&bounds,2,None,None,&mut obs);
+    assert r.stop == run::FAILED && r.source.calls == 1 && r.calls == 0;
+    assert std::bytes::equal(&r.source.error,b"failed");
+    assert r.journal.measurements == 0 && obs.len() == 0;
+}
+
+#[test]
+fn unknown_floors_cost_a_few_calls_at_any_width() uses alloc, time, io {
+    let widths = [8usize,64,1024,16384];
+    let powers = [1usize,2,4];
+    let bounds = [box_checks::open()];
+    for i in 0usize..widths.len() {
+        let bits = widths[i];
+        let center = (1BigInt << (bits as u32))*5/7+3;
+        for level in 0usize..3 {
+            let mut floor = 0BigInt;
+            if level == 1 { floor = (1BigInt << ((bits*2) as u32))+5; }
+            if level == 2 { floor = -(1BigInt << ((bits/2) as u32)); }
+            for p in 0usize..powers.len() {
+                if bits > 1024 && powers[p] == 4 { continue; }
+                for sign in 0usize..2 {
+                    let goal = if sign == 0 { center } else { -center };
+                    let s = distance(goal,floor,3,powers[p]);
+                    let mut obs: Vec<BigInt> = vec_new();
+                    let r = box_checks::exercise(s,&bounds,12,None,None,&mut obs);
+                    assert r.best < 8 && run::value(&r,&obs,r.best) == floor;
+                    assert run::input(&r,&obs,r.best,0) == goal;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bounds_hold_at_any_width() uses alloc, time, io {
+    let far = 1BigInt << 16384;
+    for mode in 0usize..2 {
+        let mut a = Axis { lo: far, hi: 0, lower: true, upper: false };
+        let mut b = Axis { lo: 0, hi: -far, lower: false, upper: true };
+        if mode == 1 {
+            a = box_checks::closed(-far,far);
+            b = box_checks::closed(far-5,far);
+        }
+        let bounds = [a,b];
+        let mut obs: Vec<BigInt> = vec_new();
+        let r = box_checks::exercise(score::new(score::SLOPE),&bounds,60,None,None,&mut obs);
+        assert run::input(&r,&obs,r.best,0) == a.lo;
+        assert run::input(&r,&obs,r.best,1) == b.hi;
+        assert !run::descent(&r,&bounds,&obs);
+    }
+}
+
+// Count magnitude bits separately from the solver's reach calculation.
+fn width(value: BigInt) -> usize {
+    let mut v = if value < 0 { -value } else { value };
+    let mut n = 0usize;
+    while (v >> 1024) != 0 { v = v >> 1024; n += 1024; }
+    while (v >> 32) != 0 { v = v >> 32; n += 32; }
+    let mut tail = v as u64;
+    while tail != 0 { tail = tail >> 1; n += 1; }
+    n
+}
+
+#[test]
+fn endless_descents_stop_at_the_budget_with_bounded_growth() uses alloc, time, io {
+    let bounds = [box_checks::open()];
+    for mode in 0usize..2 {
+        let mut s = score::new(score::CUBIC);
+        if mode == 1 { s.kind = score::LINEAR; s.a = 7; }
+        let mut obs: Vec<BigInt> = vec_new();
+        let r = box_checks::exercise(s,&bounds,80,None,None,&mut obs);
+        assert r.stop == run::BUDGET && r.calls == 80;
+        let mut widest = 64usize;
+        let mut loudest = 0usize;
+        for i in 0usize..r.calls {
+            let bits = width(run::input(&r,&obs,i,0));
+            let mut free = widest+256;
+            if widest < 65536 {
+                free = widest + (if widest < 4096 { widest } else { 4096usize });
+            }
+            let gain = if loudest+64 < 65536 { loudest+64 } else { 65536usize };
+            let limit = if free > gain { free } else { gain };
+            assert bits <= limit+1;
+            if bits > widest { widest = bits; }
+            let cost = width(run::value(&r,&obs,i));
+            if cost > loudest { loudest = cost; }
+        }
+        assert run::descent(&r,&bounds,&obs) && run::steps(&r,&bounds,&obs,0) >= 4;
+    }
+    let far = 1BigInt << 9000;
+    let mut obs: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(distance(far,0,1,1),&bounds,80,None,None,&mut obs);
+    assert run::input(&r,&obs,r.best,0) == far && !run::descent(&r,&bounds,&obs);
+}
+
+fn farthest(budget: usize) -> usize uses alloc, time, io {
+    let bounds = [Axis { lo: 0, hi: 0, lower: true, upper: false }];
+    let mut obs: Vec<BigInt> = vec_new();
+    let r = box_checks::exercise(score::new(score::FLAT),&bounds,budget,None,None,&mut obs);
+    assert r.stop == run::BUDGET && r.calls == budget && !run::descent(&r,&bounds,&obs);
+    let mut high = 0usize;
+    for i in 0usize..r.calls {
+        let bits = width(run::input(&r,&obs,i,0));
+        if bits > high { high = bits; }
+    }
+    high
+}
+
+#[test]
+fn exploration_scales_keep_growing_on_open_sides() uses alloc, time, io {
+    assert farthest(100) < farthest(400);
+}

@@ -5,7 +5,7 @@ import audit.NativeProof.RawGroundInfix
 namespace NativeProof.CountdownGuardKeys
 open Descent RawGround DirectFormula
 
-/-- Projection of the Rust symbol vector. Unsupported symbols keep their
+/-- Projection of the symbol vector. Unsupported symbols keep their
 slots so all retained indices address the original vector. -/
 inductive Symbol where
   | var (binder : Nat) | integer (z : Int) | length (base : Nat)
@@ -198,7 +198,7 @@ structure Observation where
   positive : List Triple
   negative : List Triple
 
-/-- Compare the successful Rust walk and both assume calls, including the
+/-- Compare the successful walk and both assume calls, including the
 order and original operand indices of each normalized fact. -/
 def agrees (types : Types) (o : Observation) : Bool :=
   match matchGuard types o.nodes o.nodes.length o.root o.term with
@@ -222,7 +222,7 @@ theorem observed_facts (types : Types) (o : Observation) (env : Env) (v : Nat �
     change (fact.relation,fact.left,fact.right) = (r,a,b) at ident
     simp only [Prod.mk.injEq] at ident
     obtain ⟨rfl,rfl,rfl⟩ := ident
-    exact scoped_facts _ _ _ _ _ g _ _ _ bound linked p taken fact inside
+    exact (scoped_facts _ _ _ _ _ g _ _ _ bound linked p taken fact inside).2
 
 private def sampleTypes : Types
   | 2 => some .integer | 5 => some .integers | _ => none

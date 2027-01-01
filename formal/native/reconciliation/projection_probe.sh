@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Restrict all compilation and execution to a private, pinned source
-# closure. The measured image and retained reports are inspected as data.
+# A fresh run compiles only the pinned kernel.c and the Makoto driver. The
+# measured image and retained reports are inspected as data.
 source "$(dirname "${BASH_SOURCE[0]}")/reservation_host.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/measured_sources.sh"
 
@@ -14,9 +14,7 @@ projection_init() {
 }
 
 projection_sources() {
-    local stage=$1 bench=$here/../../../crates/makoto-cgen/benchmarks/reconciliation
-    mkdir "$work/$stage"
-    "$PROJECTION_INPUTS" sources "$stage" "$work/original" "$bench" "$here" "$work/$stage" >"$work/hashes"
+    "$PROJECTION_INPUTS" sources "$1" "$work/original" >"$work/hashes"
 }
 
 projection_code() {
@@ -43,18 +41,14 @@ projection_report() {
 }
 
 projection_execute() {
-    local stage=$1
-    measured_compile "$work/$stage" projection_run.rs project -D warnings
-    if [[ $stage == bridge ]]; then
-        projection_code observer "$work/$stage/project"
-        cmp "$work/bridge.normalized" "$work/observer.normalized"
-    else
-        projection_code lifetime "$work/$stage/project"
-    fi
+    local requests=releases
+    if [[ $1 == bridge ]]; then requests=calls; fi
+    measured_compile "$work/original" observe --observe
     "$reader" inputs >"$work/stdin"
     "$reader" outputs >"$work/stdout"
-    "$work/$stage/project" <"$work/stdin" >"$work/actual"
+    "$work/original/observe" "$requests" "$work/stdin" >"$work/actual"
     cmp "$work/stdout" "$work/actual"
+    fresh_record "$work/report" "$work/actual" "$work/original/kernel.o" >"$work/fresh"
 }
 
 projection_labels() {
@@ -128,6 +122,6 @@ projection_observe() {
         if [[ $result == labels ]]; then cat "$work/labels"; return; fi
         "$PROJECTION_INPUTS" summary "$stage-controls" "$work/labels"
     fi
-    if [[ $mode == output ]]; then (set -C; cat "$work/report" >"$path"); fi
+    if [[ $mode == output ]]; then (set -C; cat "$work/fresh" >"$path"); fi
     "$PROJECTION_INPUTS" summary "$stage" "$work/prediction"
 }

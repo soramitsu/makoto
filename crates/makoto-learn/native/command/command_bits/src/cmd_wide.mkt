@@ -1,0 +1,5303 @@
+use cmd_host::{Contents, finish};
+use learn_induction_program::{Checks, Coverage, Ranked, Program, Step, Op, Ranking};
+use learn_induction_operators::{BinOp, IntTy};
+use learn_interventions_index::Index;
+use ml_set::Slot;
+use cmd_interface::seal;
+use cmd_layout::{Layout, draw, layout, names, put_row};
+use cmd_row::{integer, outcome};
+use cmd_sha256::{add_bytes, put_digits, started};
+use cmd_shape::declared;
+use cmd_steps::{Body, fail, formatted, put_built, put_count, reason, stop};
+use cmd_teach::{compare, teach};
+use cmd_trials::{Cases, Compared, Fitted, Measured, Proposal, put_score, settle};
+use cmd_type::{after_head, need, put_contents};
+use cmd_value::{after, count, put_bool, put_key, put_map, put_text};
+use cmd_wide_model::{put_record_family, put_record_model};
+use learn_bit_tree::Forest;
+use learn_config::Architecture;
+use learn_failure::{Failure, cloned, made, closed, hushed, plain, put, refuse};
+use learn_interventions::{Teacher, limit};
+use learn_wide::{Model, Report};
+use ml_buffer::Buffer;
+use ml_vec::extend;
+
+/// The starts of the three streams of rows. The last two belong to the validation only.
+const TRAIN: u64 = 2611923443488327891;
+const RANDOM: u64 = 1376283091369227076;
+const BOUNDARY: u64 = 11820040416388919760;
+const RANDOM_ROWS: usize = 4096;
+const BOUNDARY_ROWS: usize = 512;
+/// The most numbers in one request, and the most rows.
+const NUMBERS: usize = 131072;
+const BATCH: usize = 256;
+
+#[derive(Copy)]
+enum Method {
+    Automatic,
+    BitTree,
+    Discover,
+    Representation,
+    Induce(Ranking, Checks, usize),
+    Memory,
+}
+
+fn method(o: &Options) -> Method {
+    match o.policy {
+        Policy::Discover => Method::Discover,
+        Policy::Representation => Method::Representation,
+        Policy::Induce => {
+            let ranking = match o.ranking {
+                Some(r) => r,
+                None => Ranking::Size,
+            };
+            let mode = match o.counterexamples {
+                Some(c) => c,
+                None => Checks::Off,
+            };
+            let cap = match o.probe_limit {
+                Some(n) => n,
+                None => 65536usize,
+            };
+            Method::Induce(ranking, mode, cap)
+        }
+        Policy::Memory => Method::Memory,
+        Policy::Numeric => if o.structure == Structure::BitTree {
+            Method::BitTree
+        } else {
+            Method::Automatic
+        },
+    }
+}
+
+pub fn suits(o: &Options, v: &Value) -> bool {
+    if o.max_error > 0 {
+        return false;
+    }
+    let plain_family = match o.architecture {
+        Some(a) => a == Architecture::Auto,
+        None => true,
+    };
+    let adaptive = match o.hidden {
+        Hidden::Adaptive => true,
+        _ => false,
+    };
+    if o.structure != Structure::Auto
+        || o.policy != Policy::Numeric
+        || o.length != Length::Aligned
+        || !plain_family
+        || !adaptive
+        || o.probes != None
+        || o.hops != None
+        || o.samples == None {
+        return false;
+    }
+    match declared(&v) {
+        Ok(_) => {
+            return false;
+        }
+        Err(_) => {}
+    }
+    match layout(&v) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// The number of rows in one request.
+fn batch(l: &Layout) -> usize
+    ensures result >= 1 && result <= 256
+{
+    if l.widths.len() == 0 {
+        return BATCH;
+    }
+    let n = NUMBERS / l.widths.len();
+    if n < 1 { 1 } else if n > BATCH { BATCH } else { n }
+}
+
+/// Whether the rows of a search fit in memory. `packed` is for the learners that keep every bit
+/// of them.
+fn fits(l: &Layout, samples: usize, packed: bool) -> bool {
+    if samples < 2 || samples > 65536 {
+        return false;
+    }
+    let mut bits: u64 = 0;
+    for i in 0..l.widths.len() {
+        bits = bits +% l.widths[i] as u64;
+    }
+    let words = (samples as u64 + 63) / 64;
+    if words == 0 || packed && (bits > 131072 || bits > 8388608 / words) {
+        return false;
+    }
+    l.widths.len() <= 33554432 / samples
+}
+
+/// The results in the answer of the host.
+fn results(answer: &[u8], from: usize, rows: usize, bits: u32, steps: &mut u64) -> Result<
+    Vec<u64>,
+    Failure,
+>
+    uses alloc
+{
+    let size: usize = if bits == 64 {
+        8
+    } else if bits == 32 {
+        4
+    } else if bits == 16 {
+        2
+    } else {
+        1
+    };
+    let mut out: Vec<u64> = vec_new();
+    let mut at = from;
+    for i in 0..rows {
+        let x = match outcome(&answer, at, size) {
+            Some(x) => x,
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        };
+        if !x.clean {
+            let e = refuse(Error::Domain, "wide record learning requires clean interpreter runs");
+            return Err(e);
+        }
+        put(&mut out, integer(&answer, x.at.start, size, false) as% u64)?;
+        steps = steps +% x.steps;
+        at = x.at.end;
+    }
+    Ok(out)
+}
+
+/// Ask the teacher for the results on these rows.
+fn labelled(l: &Layout, rows: &[Vec<u64>]) -> Result<Vec<u64>, Failure>
+    uses io, alloc
+{
+    let mut sent: Vec<u8> = vec_new();
+    for i in 0..rows.len() {
+        put_row(&l, &rows[i], &mut sent)?;
+    }
+    let done = teach(rows.len() as u64, &sent);
+    let answer = match done {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut steps: u64 = 0;
+    results(&answer, 0, rows.len(), l.answer, &mut steps)
+}
+
+/// The teacher, for the learners that choose further rows on their own.
+struct Asked {
+    layout: Option<Layout>,
+}
+
+fn single(l: &Layout, row: &[u64]) -> Result<u64, Failure>
+    uses io, alloc
+{
+    let mut sent: Vec<u8> = vec_new();
+    put_row(&l, &row, &mut sent)?;
+    let done = teach(1, &sent);
+    let answer = match done {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut steps: u64 = 0;
+    let found = results(&answer, 0, 1, l.answer, &mut steps)?;
+    if found.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    Ok(found[0])
+}
+
+impl Teacher for Asked {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        let done = match self.layout {
+            Some(l) => single(&l, &row),
+            None => Err(plain(Error::Shape)),
+        };
+        match done {
+            Ok(y) => Ok(y),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}
+
+example Asked::answer(Asked { layout: None } => Asked { layout: None }, [3]) == Ok(4);
+example Asked::answer(Asked { layout: None } => Asked { layout: None }, [3]) != Err(
+    Failure { kind: Error::Memory, text: [7] },
+);
+
+// A training row and a later observation share the same index. Only the
+// latter consumes the query budget, and only once after Option padding.
+fn traced(l: &Layout, row: &[u64]) -> Result<(u64, u64), Failure>
+    uses io, alloc
+{
+    let mut sent: Vec<u8> = vec_new();
+    put_row(&l, &row, &mut sent)?;
+    let answer = match cmd_teach::comparison(&sent) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    if answer.len() < 8 {
+        return Err(plain(Error::Shape));
+    }
+    let at = answer.len() - 8;
+    let mut steps: u64 = 0;
+    let found = results(&answer[0..at], 0, 1, l.answer, &mut steps)?;
+    if found.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let label = found[0];
+    let mut value: u64 = 0;
+    for i in 0..8usize {
+        if at +% i >= answer.len() {
+            return Err(plain(Error::Shape));
+        }
+        value = value | ((answer[at +% i] as u64) <<% ((i * 8) as u32));
+    }
+    Ok((label, value))
+}
+
+struct Study {
+    raw: bool,
+    allowance: usize,
+    revisit: usize,
+    halted: bool,
+    mode: Checks,
+    traces: Vec<u64>,
+    request: bool,
+    last: usize,
+    hits: Vec<usize>,
+    wrong: bool,
+    new_hits: usize,
+    layout: Layout,
+    index: Index,
+    labels: Vec<u64>,
+    initial: usize,
+    capacity: usize,
+    different: bool,
+    shifts: Vec<u32>,
+}
+
+impl Study {
+    fn calls(&self) -> usize {
+        if self.initial > self.labels.len() { 0 } else { self.labels.len() - self.initial }
+    }
+
+    fn budget(&self, cap: usize) -> usize {
+        let used = self.calls();
+        if self.capacity < used {
+            return 0;
+        }
+        let n = self.capacity - used;
+        if n > cap { cap } else { n }
+    }
+
+    fn remember(&mut self, row: &[u64], y: u64) -> Result<(), Failure>
+        uses alloc
+    {
+        let slot = self.index.insert(&row)?;
+        match slot {
+            Slot::Added(i) => {
+                if self.labels.len() != i {
+                    return Err(plain(Error::Shape));
+                }
+                put(&mut self.traces, 0u64)?;
+                put(&mut self.labels, y)
+            }
+            Slot::Found(i) => {
+                if i >= self.labels.len() || self.labels[i] != y {
+                    return Err(refuse(Error::Domain, "inconsistent whole-value observations"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn ask_row(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        match self.index.find(&row) {
+            Some(i) => {
+                if i >= self.labels.len() {
+                    return Err(plain(Error::Shape));
+                }
+                self.last = i;
+                return Ok(self.labels[i]);
+            }
+            None => {}
+        }
+        if self.calls() >= self.capacity {
+            return Err(
+                refuse(
+                    Error::Limit,
+                    "counterexamples exceeded the teacher query or storage budget",
+                ),
+            );
+        }
+        let pair = if self.mode == Checks::Feedback || self.request {
+            traced(&self.layout, &row)?
+        } else {
+            let value = single(&self.layout, &row)?;
+            (value, 0u64)
+        };
+        let y = pair.0;
+        self.last = self.labels.len();
+        if y > limit(self.layout.answer) {
+            return Err(refuse(Error::Domain, "counterexample exceeded the result type"));
+        }
+        self.remember(&row, y)?;
+        if self.last >= self.traces.len() {
+            return Err(plain(Error::Shape));
+        }
+        self.traces[self.last] = pair.1;
+        Ok(y)
+    }
+
+    fn visit(&mut self, p: &Program, raw: &[u64], shift: u32) -> Result<(), Failure>
+        uses io, alloc
+    {
+        let mut row = cloned::<u64>(&raw)?;
+        if self.mode != Checks::Boundary && !self.raw {
+            normalize(&self.layout, &mut row);
+        }
+        let prior = self.calls();
+        let y = self.ask_row(&row)?;
+        self.wrong = p.predict(&row)? != Some(y);
+        if self.wrong {
+            if self.calls() > prior {
+                self.new_hits = self.new_hits +% 1;
+            }
+            if self.hits.len() <= 4 {
+                let mut fresh = true;
+                for j in 0..self.hits.len() {
+                    if self.hits[j] == self.last {
+                        fresh = false;
+                    }
+                }
+                if fresh {
+                    let id = self.last;
+                    put(&mut self.hits, id)?;
+                }
+            }
+            self.different = true;
+            if shift > 1 {
+                for i in 0..self.shifts.len() {
+                    if self.shifts[i] == shift {
+                        return Ok(());
+                    }
+                }
+                put(&mut self.shifts, shift)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn normalize(l: &Layout, row: &mut [u64]) {
+    for i in 0..l.ends.len() {
+        if i < row.len() && row[i] == 0 && i < l.ends[i] && l.ends[i] <= row.len() {
+            for j in i..l.ends[i] {
+                if j < row.len() {
+                    row[j] = 0;
+                }
+            }
+        }
+    }
+}
+
+struct Observed {
+    study: Option<Study>,
+}
+
+impl Teacher for Observed {
+    fn answer(&mut self, raw: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        let mut row = match cloned::<u64>(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(hushed(e));
+            }
+        };
+        let observed = mem_replace(&mut self.study, None);
+        let mut study = match observed {
+            Some(s) => s,
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        };
+        normalize(&study.layout, &mut row);
+        let y = study.ask_row(&row);
+        let empty = mem_replace(&mut self.study, Some(study));
+        match y {
+            Ok(v) => Ok(v),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}
+
+example Observed::answer(Observed { study: None } => Observed { study: None }, [3]) == Ok(4);
+example Observed::answer(Observed { study: None } => Observed { study: None }, [3]) != Err(
+    Failure { kind: Error::Memory, text: [7] },
+);
+
+fn edge(w: u32, k: usize) -> u64 {
+    let top = limit(w);
+    if w == 0 || w > 64 {
+        return 0;
+    }
+    let high = 1u64 <<% (w - 1);
+    let pattern = 6148914691236517205u64 & top;
+    if k == 0 {
+        0
+    } else if k == 1 {
+        top
+    } else if k == 2 {
+        1
+    } else if k == 3 {
+        high
+    } else if k == 4 {
+        high -% 1
+    } else if k == 5 {
+        top -% 1
+    } else if k == 6 {
+        pattern
+    } else {
+        top ^ pattern
+    }
+}
+
+fn single_edge(w: u32, round: usize) -> u64 {
+    if round < 7 {
+        return edge(w, round + 1);
+    }
+    if round < 21 {
+        let shifts: [u64; 14] = [2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65];
+        return shifts[round - 7] & limit(w);
+    }
+    if round >= 149 {
+        return 0;
+    }
+    let bit = round - 21;
+    (1u64 <<% ((bit / 2) as u32)) -% ((bit % 2) as u64)
+}
+
+fn erase(row: &mut [u64]) {
+    for i in 0..row.len() {
+        row[i] = 0;
+    }
+}
+
+// Try one context and an edge prefix quadratic in the field count.
+// Complete the deferred sweeps through the same cache.
+fn staged_probes(mode: Checks, widths: &[u32], count: usize) -> bool {
+    if mode != Checks::Bit || count < 2 || widths.len() < 2 || widths.len() > 6 {
+        return false;
+    }
+    for i in 0..widths.len() {
+        if widths[i] < 16 {
+            return false;
+        }
+    }
+    true
+}
+
+fn boundary_cases(
+    s: &mut Study,
+    p: &Program,
+    widths: &[u32],
+    rows: &[Vec<u64>],
+    staged: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = widths.len();
+    let contexts = if staged { 1usize } else { rows.len() };
+    let cap = if staged { 24usize *% n *% n } else { 4096usize };
+    let mut left = s.budget(cap);
+    if n == 0 || left == 0 {
+        return Ok(());
+    }
+    let mut row = made(n, 0u64)?;
+    for k in 0..10usize {
+        for i in 0..n {
+            if i >= row.len() {
+                return Err(plain(Error::Shape));
+            }
+            row[i] = edge(widths[i], if k < 8 { k } else { (i +% k) % 2 });
+        }
+        s.visit(&p, &row, 0)?;
+        if left <= 1 {
+            return Ok(());
+        }
+        left -= 1;
+    }
+    let distances = n / 2;
+    let mut rounds: usize = 149;
+    if 25 *% distances > rounds {
+        rounds = 25 *% distances;
+    }
+    if 3 *% contexts > rounds {
+        rounds = 3 *% contexts;
+    }
+    for round in 0..rounds {
+        for i in 0..n {
+            if i >= row.len() {
+                return Err(plain(Error::Shape));
+            }
+            let w = widths[i];
+            if round < 21 + 2 * (w as usize) {
+                erase(&mut row);
+                if i >= row.len() {
+                    return Err(plain(Error::Shape));
+                }
+                row[i] = single_edge(w, round);
+                s.visit(&p, &row, 0)?;
+                if left <= 1 {
+                    return Ok(());
+                }
+                left -= 1;
+            }
+            if distances > 0 && round < 25 *% distances {
+                let d = 1 +% round % distances;
+                let j = (i +% d) % n;
+                if d *% 2 != n || i < j {
+                    let pair = round / distances;
+                    erase(&mut row);
+                    if i >= row.len() || j >= row.len() || j >= widths.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[i] = edge(w, 1 + pair % 5);
+                    if j >= row.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[j] = edge(widths[j], 1 +% pair / 5);
+                    s.visit(&p, &row, 0)?;
+                    if left <= 1 {
+                        return Ok(());
+                    }
+                    left -= 1;
+                }
+            }
+            let r = round / 3;
+            if r < contexts && r < rows.len() && i < rows[r].len() {
+                let x = rows[r][i];
+                if round % 3 == 0 {
+                    erase(&mut row);
+                    if i >= row.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[i] = x;
+                } else {
+                    row = cloned::<u64>(&rows[r])?;
+                    if i >= row.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[i] = (if round % 3 == 1 { x -% 1 } else { x +% 1 }) & limit(w);
+                }
+                s.visit(&p, &row, 0)?;
+                if left <= 1 {
+                    return Ok(());
+                }
+                left -= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn related_cases(
+    s: &mut Study,
+    p: &Program,
+    widths: &[u32],
+    rows: &[Vec<u64>],
+    staged: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = widths.len();
+    let mut left = s.budget(1024);
+    if n < 2 || left == 0 {
+        return Ok(());
+    }
+    for r in 0..rows.len() {
+        if r >= 8 || staged && r > 0 {
+            break;
+        }
+        let mut row = cloned::<u64>(&rows[r])?;
+        for d in 1..n {
+            for i in 0..n {
+                let j = (i +% d) % n;
+                if i >= rows[r].len() || j >= rows[r].len() || j >= widths.len() || j >= row.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let x = rows[r][i];
+                let direct: [u64; 6] = [x, x -% 1, x +% 1, !x, 0u64 -% x, x ^ 1];
+                for h in 0..18usize {
+                    let mut shift: u32 = 0;
+                    let mut v = x;
+                    if h < 6 {
+                        v = direct[h];
+                    } else {
+                        shift = 1u32 <<% (((h - 6) / 2) as u32);
+                        if shift >= widths[i] || shift >= 64 {
+                            break;
+                        }
+                        v = if h % 2 == 0 { x >> shift } else { x <<% shift };
+                    }
+                    if j >= row.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[j] = v & limit(widths[j]);
+                    s.visit(&p, &row, shift)?;
+                    if left <= 1 {
+                        return Ok(());
+                    }
+                    left -= 1;
+                }
+                if j >= row.len() {
+                    return Err(plain(Error::Shape));
+                }
+                row[j] = rows[r][j];
+            }
+        }
+    }
+    Ok(())
+}
+
+// Stop multiplying as soon as the domain no longer fits. This also bounds
+// the zero-based grid index for rollback-free mixed radix enumeration.
+fn volume(widths: &[u32], side: usize, cap: usize) -> usize {
+    let mut n: usize = 1;
+    for i in 0..widths.len() {
+        let radix = if widths[i] == 1 { 2usize } else { side };
+        if radix == 0 || n > cap / radix {
+            return 0;
+        }
+        n = n *% radix;
+    }
+    n
+}
+
+fn compact_side(widths: &[u32], cap: usize) -> usize {
+    if widths.len() == 0 || widths.len() > 16 || volume(&widths, 2, cap) == 0 {
+        return 0;
+    }
+    let mut all_flags = true;
+    let mut high = cap;
+    for i in 0..widths.len() {
+        if widths[i] > 1 {
+            all_flags = false;
+        }
+        if widths[i] == 8 && high > 256 {
+            high = 256;
+        }
+    }
+    if all_flags || high < 2 {
+        return 0;
+    }
+    let mut side: usize = 2;
+    while side < high
+        decreases high - side
+        invariant side <= high
+    {
+        let gap = high - side;
+        let mid = high - gap / 2;
+        if mid <= side || mid > high {
+            return 0;
+        }
+        if volume(&widths, mid, cap) == 0 {
+            high = mid - 1;
+        } else {
+            side = mid;
+        }
+    }
+    side
+}
+
+fn grid(s: &mut Study, widths: &[u32], side: usize, count: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut row = made(widths.len(), 0u64)?;
+    for k in 0..count {
+        let mut index = k;
+        for f in 0..widths.len() {
+            let j = widths.len() - 1 - f;
+            if j >= row.len() {
+                return Err(plain(Error::Shape));
+            }
+            let w = widths[j];
+            if side == 0 && w >= 64 {
+                return Err(plain(Error::Shape));
+            }
+            let radix = if side == 0 { 1usize <<% w } else if w == 1 { 2usize } else { side };
+            if radix == 0 {
+                return Err(plain(Error::Shape));
+            }
+            row[j] = (index % radix) as u64;
+            index = index / radix;
+        }
+        let y = s.ask_row(&row)?;
+    }
+    Ok(())
+}
+
+fn row_at(s: &Study, i: usize) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..s.layout.widths.len() {
+        put(&mut row, s.index.word(i, j))?;
+    }
+    Ok(row)
+}
+
+fn precedes(s: &Study, i: usize, j: usize) -> bool {
+    for k in 0..s.layout.widths.len() {
+        let x = s.index.word(i, k);
+        let y = s.index.word(j, k);
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+// Fold distinct discrepancies in lexicographic input order, independent
+// of the hash table layout and the order in which probes were attempted.
+fn discrepancies(s: &Study, p: &Program) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut ids: Vec<usize> = vec_new();
+    if s.initial > s.labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    for i in s.initial..s.labels.len() {
+        let row = row_at(&s, i)?;
+        if p.predict(&row)? != Some(s.labels[i]) {
+            put(&mut ids, i)?;
+            if ids.len() <= 4 {
+                let mut at = ids.len();
+                while at > 1
+                    decreases at
+                {
+                    if at > ids.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    if !precedes(&s, i, ids[at - 2]) {
+                        break;
+                    }
+                    ids[at - 1] = ids[at - 2];
+                    if at > ids.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    ids[at - 2] = i;
+                    at -= 1;
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn separated(s: &Study, ids: &[usize], side: usize) -> bool {
+    if side < 3 {
+        return false;
+    }
+    for f in 0..s.layout.widths.len() {
+        if s.layout.widths[f] == 1 {
+            return false;
+        }
+    }
+    for i in 0..ids.len() {
+        for f in 0..s.layout.widths.len() {
+            let v = s.index.word(ids[i], f);
+            if v == 0 || v >= (side - 1) as u64 {
+                return false;
+            }
+        }
+        for j in 0..i {
+            let mut apart = false;
+            for f in 0..s.layout.widths.len() {
+                let x = s.index.word(ids[i], f);
+                let y = s.index.word(ids[j], f);
+                let diff = if x < y { y - x } else { x - y };
+                if diff > 1 {
+                    apart = true;
+                    break;
+                }
+            }
+            if !apart {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn instruction(
+    p: &mut Program,
+    op: Op,
+    width: u32,
+    n: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> Result<usize, Failure>
+    uses alloc
+{
+    let mut args: Vec<usize> = vec_new();
+    if n > 0 {
+        put(&mut args, a)?;
+    }
+    if n > 1 {
+        put(&mut args, b)?;
+    }
+    if n > 2 {
+        put(&mut args, c)?;
+    }
+    let id = p.code.len();
+    put(&mut p.code, Step { op: op, width: width, args: args })?;
+    Ok(id)
+}
+
+fn point(p: &mut Program, s: &Study, i: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if p.code.len() == 0 || i >= s.labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    let base = p.code.len() - 1;
+    let mut guard: usize = 0;
+    for j in 0..s.layout.widths.len() {
+        let w = s.layout.widths[j];
+        let ty = match learn_induction_operators::integer(w) {
+            Some(t) => t,
+            None => IntTy::U8,
+        };
+        let field = instruction(&mut p, Op::Field(j), w, 0, 0, 0, 0)?;
+        let value = instruction(&mut p, Op::Literal(s.index.word(i, j)), w, 0, 0, 0, 0)?;
+        let eq = instruction(&mut p, Op::Binary(BinOp::Eq, ty), 1, 2, field, value, 0)?;
+        if j == 0 {
+            guard = eq;
+        } else {
+            let no = instruction(&mut p, Op::Literal(0), 1, 0, 0, 0, 0)?;
+            guard = instruction(&mut p, Op::If, 1, 3, guard, eq, no)?;
+        }
+    }
+    let y = instruction(&mut p, Op::Literal(s.labels[i]), s.layout.answer, 0, 0, 0, 0)?;
+    let last = instruction(&mut p, Op::If, s.layout.answer, 3, guard, y, base)?;
+    Ok(())
+}
+
+fn all_agree(p: &Program, s: &Study) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..s.labels.len() {
+        let row = row_at(&s, i)?;
+        if p.predict(&row)? != Some(s.labels[i]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// The reference appends the BTreeMap entries to the input order. Sort
+// indexes instead of copying every field at every merge level.
+fn order_extra(s: &Study) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut ids: Vec<usize> = vec_new();
+    if s.initial > s.labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    for i in s.initial..s.labels.len() {
+        put(&mut ids, i)?;
+    }
+    let n = ids.len();
+    if n > 131072 {
+        return Err(plain(Error::Limit));
+    }
+    let mut tmp = made(n, 0usize)?;
+    let mut span: usize = 1;
+    for level in 0..17usize {
+        if span >= n {
+            break;
+        }
+        if span == 0 || span >= 131072 {
+            return Err(plain(Error::Limit));
+        }
+        let stride = span * 2;
+        if stride == 0 {
+            return Err(plain(Error::Limit));
+        }
+        for part in 0..(n / stride +% 1) {
+            let lo = part *% stride;
+            if lo >= n {
+                break;
+            }
+            let mid = if lo +% span < n { lo +% span } else { n };
+            let hi = if lo +% stride < n { lo +% stride } else { n };
+            if lo > mid || mid > hi {
+                return Err(plain(Error::Shape));
+            }
+            let mut a = lo;
+            let mut b = mid;
+            for k in lo..hi {
+                if k >= tmp.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let mut left = b >= hi;
+                if !left && a < mid {
+                    if a >= ids.len() || b >= ids.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    left = precedes(&s, ids[a], ids[b]);
+                }
+                if left {
+                    if a >= ids.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    tmp[k] = ids[a];
+                    a += 1;
+                } else {
+                    if b >= ids.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    tmp[k] = ids[b];
+                    b += 1;
+                }
+            }
+        }
+        let before = mem_replace(&mut ids, tmp);
+        tmp = before;
+        span = stride;
+    }
+    Ok(ids)
+}
+
+fn rebuild(
+    s: &Study,
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    prior: learn_induction_program::Stats,
+) -> Result<Ranked, Failure>
+    uses alloc
+{
+    let order = order_extra(&s)?;
+    let count = rows.len() +% order.len();
+    if count == 0 || count < rows.len() || s.layout.widths.len() > 33554432 / count {
+        return Err(
+            refuse(
+                Error::Limit,
+                "counterexample refinement exceeded the observation memory budget",
+            ),
+        );
+    }
+    let mut records: Vec<Vec<u64>> = vec_new();
+    let mut answers = cloned::<u64>(&labels)?;
+    for i in 0..rows.len() {
+        put(&mut records, cloned::<u64>(&rows[i])?)?;
+    }
+    for k in 0..order.len() {
+        if k >= order.len() {
+            return Err(plain(Error::Shape));
+        }
+        let id = order[k];
+        if id >= s.labels.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut records, row_at(&s, id)?)?;
+        put(&mut answers, s.labels[id])?;
+    }
+    learn_induction::refit(
+        &records,
+        &s.layout.widths,
+        &answers,
+        s.layout.answer,
+        &s.shifts,
+        s.calls(),
+        prior,
+    )
+}
+
+fn regular(widths: &[u32]) -> bool {
+    if widths.len() > 6 || widths.len() == 0 {
+        return false;
+    }
+    for i in 0..widths.len() {
+        if widths[i] <= 1 || widths[i] > 64 {
+            return false;
+        }
+    }
+    true
+}
+
+// Every valid neighbour, including all diagonals, must agree with the
+// unmodified program. Charge attempts even if a label was cached.
+fn isolated(s: &mut Study, p: &Program, widths: &[u32], ids: &[usize], budget: usize) -> Result<
+    bool,
+    Failure,
+>
+    uses io, alloc
+{
+    if ids.len() == 0 || ids.len() > 4 || !regular(&widths) {
+        return Ok(false);
+    }
+    let mut combinations: usize = 1;
+    for j in 0..widths.len() {
+        combinations = combinations *% 3;
+    }
+    let mut left = budget;
+    for r in 0..ids.len() {
+        let mut row = row_at(&s, ids[r])?;
+        for index in 0..combinations {
+            let mut code = index;
+            let mut changed = false;
+            let mut valid = true;
+            for j in 0..widths.len() {
+                let x = s.index.word(ids[r], j);
+                if j >= row.len() {
+                    return Err(plain(Error::Shape));
+                }
+                if code % 3 == 0 {
+                    if x == 0 {
+                        valid = false;
+                        break;
+                    }
+                    row[j] = x - 1;
+                    changed = true;
+                } else if code % 3 == 2 {
+                    if x >= limit(widths[j]) {
+                        valid = false;
+                        break;
+                    }
+                    row[j] = x +% 1;
+                    changed = true;
+                } else {
+                    row[j] = x;
+                }
+                code = code / 3;
+            }
+            if !valid || !changed {
+                continue;
+            }
+            if left == 0 {
+                return Ok(false);
+            }
+            s.visit(&p, &row, 0)?;
+            if s.wrong {
+                return Ok(false);
+            }
+            left -= 1;
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Copy)]
+struct Interval {
+    axis: usize,
+    low: u64,
+    high: u64,
+    label: u64,
+}
+
+fn matches_label(s: &Study, y: u64) -> bool {
+    s.last < s.labels.len() && s.labels[s.last] == y
+}
+
+// Keep the inside endpoint fixed on a known mismatch. Use a bounded
+// bisection even when the two endpoints span the entire u64 domain.
+fn endpoint(s: &mut Study, p: &Program, base: &[u64], axis: usize, end: u64, label: u64) -> Result<
+    u64,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut row = cloned::<u64>(&base)?;
+    if axis >= base.len() || axis >= row.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut a = base[axis];
+    let mut b = end;
+    row[axis] = b;
+    s.visit(&p, &row, 0)?;
+    if s.wrong && matches_label(&s, label) {
+        return Ok(b);
+    }
+    for step in 0..64usize {
+        let x = if a <= b { a } else { b };
+        let gap = if a <= b { b - a } else { a - b };
+        if gap <= 1 {
+            break;
+        }
+        let mid = x +% gap / 2;
+        if axis >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        row[axis] = mid;
+        s.visit(&p, &row, 0)?;
+        if s.wrong && matches_label(&s, label) {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    Ok(a)
+}
+
+fn has_row(contexts: &[Vec<u64>], row: &[u64]) -> bool {
+    for r in 0..contexts.len() {
+        if contexts[r].len() != row.len() {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..row.len() {
+            if j >= contexts[r].len() || contexts[r][j] != row[j] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+fn interval(
+    s: &mut Study,
+    p: &Program,
+    rows: &[Vec<u64>],
+    id: usize,
+    axis: usize,
+    w: u32,
+) -> Result<Option<Interval>, Failure>
+    uses io, alloc
+{
+    if id >= s.labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    let y = s.labels[id];
+    let base = row_at(&s, id)?;
+    if axis >= base.len() {
+        return Err(plain(Error::Shape));
+    }
+    let fixed = base[axis];
+    let mut contexts: Vec<Vec<u64>> = vec_new();
+    put(&mut contexts, cloned::<u64>(&base)?)?;
+    for k in 0..rows.len() {
+        if k >= 8 || contexts.len() >= 8 {
+            break;
+        }
+        let mut row = cloned::<u64>(&rows[k])?;
+        if axis >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        row[axis] = fixed;
+        if !has_row(&contexts, &row) {
+            s.visit(&p, &row, 0)?;
+            if !s.wrong || !matches_label(&s, y) {
+                return Ok(None);
+            }
+            put(&mut contexts, row)?;
+        }
+    }
+    if contexts.len() == 1 && base.len() > 1 {
+        return Ok(None);
+    }
+    let top = limit(w);
+    let lo = endpoint(&mut s, &p, &base, axis, 0, y)?;
+    let hi = endpoint(&mut s, &p, &base, axis, top, y)?;
+    if lo > hi {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..contexts.len() {
+        if i >= contexts.len() {
+            return Err(plain(Error::Shape));
+        }
+        let mut row = cloned::<u64>(&contexts[i])?;
+        let tests: [u64; 5] = [lo, lo +% (hi - lo) / 2, hi, lo -% 1, hi +% 1];
+        for k in 0..5usize {
+            if k == 3 && lo == 0 || k == 4 && hi >= top {
+                continue;
+            }
+            if axis >= row.len() {
+                return Err(plain(Error::Shape));
+            }
+            row[axis] = tests[k];
+            s.visit(&p, &row, 0)?;
+            if k < 3 {
+                if !matches_label(&s, y) {
+                    return Ok(None);
+                }
+            } else if s.wrong {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(Interval { axis: axis, low: lo, high: hi, label: y }))
+}
+
+// Construct a candidate on separate storage. Discarding a failed guard
+// must leave the original program intact for subsequent candidates.
+fn duplicate(p: &Program) -> Result<Program, Failure>
+    uses alloc
+{
+    let mut code: Vec<Step> = vec_new();
+    for i in 0..p.code.len() {
+        let args = cloned::<usize>(&p.code[i].args)?;
+        put(&mut code, Step { op: p.code[i].op, width: p.code[i].width, args: args })?;
+    }
+    let mut rounds: Vec<learn_induction_program::Round> = vec_new();
+    for i in 0..p.rounds.len() {
+        put(&mut rounds, p.rounds[i])?;
+    }
+    Ok(Program { code: code, queries: p.queries, rounds: rounds })
+}
+
+fn threshold(p: &mut Program, x: usize, w: u32, op: BinOp, bound: u64) -> Result<usize, Failure>
+    uses alloc
+{
+    let t = match learn_induction_operators::integer(w) {
+        Some(ty) => ty,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    let v = instruction(&mut p, Op::Literal(bound), w, 0, 0, 0, 0)?;
+    instruction(&mut p, Op::Binary(op, t), 1, 2, x, v, 0)
+}
+
+fn ranged(original: &Program, s: &Study, span: Interval) -> Result<Option<Program>, Failure>
+    uses alloc
+{
+    let mut p = duplicate(&original)?;
+    if p.code.len() == 0 || span.axis >= s.layout.widths.len() {
+        return Err(plain(Error::Shape));
+    }
+    let base = p.code.len() - 1;
+    let w = s.layout.widths[span.axis];
+    let out = s.layout.answer;
+    let x = instruction(&mut p, Op::Field(span.axis), w, 0, 0, 0, 0)?;
+    let mut guard: usize = 0;
+    if span.low == span.high {
+        guard = threshold(&mut p, x, w, BinOp::Eq, span.low)?;
+    } else if span.low == 0 {
+        guard = threshold(&mut p, x, w, BinOp::Le, span.high)?;
+    } else if span.high == limit(w) {
+        guard = threshold(&mut p, x, w, BinOp::Ge, span.low)?;
+    } else {
+        let lower = threshold(&mut p, x, w, BinOp::Ge, span.low)?;
+        let upper = threshold(&mut p, x, w, BinOp::Le, span.high)?;
+        let no = instruction(&mut p, Op::Literal(0), 1, 0, 0, 0, 0)?;
+        guard = instruction(&mut p, Op::If, 1, 3, lower, upper, no)?;
+    }
+    let yes = instruction(&mut p, Op::Literal(span.label), out, 0, 0, 0, 0)?;
+    let last = instruction(&mut p, Op::If, out, 3, guard, yes, base)?;
+    if all_agree(&p, &s)? {
+        return Ok(Some(p));
+    }
+    Ok(None)
+}
+// SplitMix64 is used only to permute bins and choose offsets inside them.
+fn scatter(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) *% 13787848793156543929u64;
+    let b = (a ^ (a >> 27)) *% 10723151780598845931u64;
+    b ^ (b >> 31)
+}
+
+fn stratum(sample: u64, j: usize, w: u32) -> u64 {
+    if w == 0 || w > 64 {
+        return 0;
+    }
+    let key = scatter((j as u64) +% 1);
+    let mut order: u64 = 0;
+    let mut x = sample;
+    for k in 0..12usize {
+        order = (order <<% 1) | (x & 1);
+        x = x >> 1;
+    }
+    let bin = (order *% (key | 1)) +% (key >> 32);
+    let offset = scatter(key ^ sample) >> 12;
+    ((bin <<% 52) | offset) >> (64 - w)
+}
+
+fn moved(x: u64, src: u32, dst: u32, k: u32, right: bool) -> u64 {
+    if k >= 64 {
+        return 0;
+    }
+    let y = if right { x >> k } else { (x <<% k) & limit(src) };
+    y & limit(dst)
+}
+
+fn cap_at(n: usize, cap: usize) -> usize {
+    if n < cap { n } else { cap }
+}
+
+fn shift_anchors(
+    s: &mut Study,
+    p: &Program,
+    widths: &[u32],
+    rows: &[Vec<u64>],
+    anchor: &[u64],
+    base: &[u64],
+    src: usize,
+    dst: usize,
+    k: u32,
+    right: bool,
+    left: usize,
+) -> Result<usize, Failure>
+    uses io, alloc
+{
+    if src >= base.len() || src >= widths.len() || dst >= widths.len() || k >= 64 {
+        return Err(plain(Error::Shape));
+    }
+    let mut x = base[src];
+    let bit = if right { k } else { 0u32 };
+    let count = cap_at(left, 8);
+    for n in 0..count {
+        let mut row = if n < rows.len() {
+            cloned::<u64>(&rows[n])?
+        } else {
+            cloned::<u64>(&anchor)?
+        };
+        x = x +% 11400714819323198485u64;
+        if bit >= 64 || src >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        let word = (x & limit(widths[src]) & !(1u64 <<% bit)) | (((n as u64) & 1) <<% bit);
+        row[src] = word;
+        if dst >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        row[dst] = moved(word, widths[src], widths[dst], k, right);
+        s.visit(&p, &row, k)?;
+    }
+    if count > left {
+        return Err(plain(Error::Shape));
+    }
+    Ok(left - count)
+}
+
+// Spend only the bounded number of attempts on candidate shifts. On
+// disagreement, distinguish a shift from its inverse with fresh anchors.
+fn try_shifts(
+    s: &mut Study,
+    p: &Program,
+    widths: &[u32],
+    rows: &[Vec<u64>],
+    budget: usize,
+) -> Result<usize, Failure>
+    uses io, alloc
+{
+    let mut words: Vec<usize> = vec_new();
+    let mut anchor: Vec<u64> = vec_new();
+    let mut longest: u32 = 0;
+    for i in 0..widths.len() {
+        let w = widths[i];
+        if w == 0 || w > 64 {
+            return Err(plain(Error::Shape));
+        }
+        if w > 1 {
+            put(&mut words, i)?;
+        }
+        if w > longest {
+            longest = w;
+        }
+        put(&mut anchor, stratum(0, i, w) | 1 | (1u64 <<% (w - 1)))?;
+    }
+    let mut left = budget;
+    let mut attempts: usize = 2048;
+    let n = words.len();
+    if n < 2 || longest <= 3 {
+        return Ok(left);
+    }
+    let bases = cap_at(rows.len(), 3);
+    for distance in 3..(longest as usize) {
+        let k = distance as% u32;
+        if k == 0 || k >= 64 || (k & (k - 1)) == 0 {
+            continue;
+        }
+        for d in 1..n {
+            for at in 0..n {
+                let to = (at +% d) % n;
+                if at >= words.len() || to >= words.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let i = words[at];
+                let j = words[to];
+                if i >= widths.len() || j >= widths.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let src = widths[i];
+                let dst = widths[j];
+                if k >= src {
+                    continue;
+                }
+                for dir in 0..2usize {
+                    let right = dir == 0;
+                    if !right && k >= dst {
+                        continue;
+                    }
+                    for b in 0..(bases +% 1) {
+                        if left == 0 || attempts == 0 {
+                            return Ok(left);
+                        }
+                        attempts -= 1;
+                        let base = if b < bases && b < rows.len() {
+                            cloned::<u64>(&rows[b])?
+                        } else {
+                            cloned::<u64>(&anchor)?
+                        };
+                        if i >= base.len() || j >= base.len() {
+                            return Err(plain(Error::Shape));
+                        }
+                        let x = base[i];
+                        let y = moved(x, src, dst, k, right);
+                        if y == 0 || y == base[j] {
+                            continue;
+                        }
+                        let mut row = cloned::<u64>(&base)?;
+                        if j >= row.len() {
+                            return Err(plain(Error::Shape));
+                        }
+                        row[j] = y;
+                        left -= 1;
+                        s.visit(&p, &row, k)?;
+                        if !s.wrong {
+                            continue;
+                        }
+                        left = shift_anchors(
+                            &mut s,
+                            &p,
+                            &widths,
+                            &rows,
+                            &anchor,
+                            &base,
+                            i,
+                            j,
+                            k,
+                            right,
+                            left,
+                        )?;
+                        if src == dst && k < 64 {
+                            let inverse = if right { y <<% k } else { y >> k };
+                            if inverse == x {
+                                left = shift_anchors(
+                                    &mut s,
+                                    &p,
+                                    &widths,
+                                    &rows,
+                                    &anchor,
+                                    &base,
+                                    j,
+                                    i,
+                                    k,
+                                    !right,
+                                    left,
+                                )?;
+                            }
+                        }
+                        return Ok(left);
+                    }
+                }
+            }
+        }
+    }
+    Ok(left)
+}
+
+fn distinct_word(values: &mut Vec<u64>, v: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..values.len() {
+        if values[i] == v {
+            return Ok(());
+        }
+    }
+    put(&mut values, v)
+}
+
+fn probe_axis(w: u32, high: bool) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    let max = limit(w);
+    if high {
+        for i in 0..65usize {
+            if (i as u64) > max {
+                break;
+            }
+            put(&mut out, max - (i as u64))?;
+        }
+    } else {
+        for i in 0..(w as usize) {
+            if i >= 64 || w > 64 {
+                return Err(plain(Error::Shape));
+            }
+            let bit = w -% 1 -% (i as% u32);
+            if bit >= 64 {
+                return Err(plain(Error::Shape));
+            }
+            let v = 1u64 <<% bit;
+            distinct_word(&mut out, v)?;
+            distinct_word(&mut out, v -% 1)?;
+            if v < max {
+                distinct_word(&mut out, v +% 1)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// A diagonal traversal spreads short prefixes across fields. Retain only
+// the axes for distinct widths, even for very wide records.
+fn cross_axes(
+    s: &mut Study,
+    p: &Program,
+    widths: &[u32],
+    high: bool,
+    budget: usize,
+    extra: usize,
+) -> Result<usize, Failure>
+    uses io, alloc
+{
+    let n = widths.len();
+    if n == 0 || budget == 0 {
+        return Ok(0);
+    }
+    let mut row = made(n, 0u64)?;
+    let mut axes: Vec<Vec<u64>> = vec_new();
+    let mut longest: usize = 0;
+    for w in 0..65usize {
+        let mut used = false;
+        for j in 0..n {
+            if widths[j] == w as u32 {
+                used = true;
+                break;
+            }
+        }
+        let mut axis: Vec<u64> = vec_new();
+        if used {
+            axis = probe_axis(w as u32, high)?;
+        }
+        if axis.len() > longest {
+            longest = axis.len();
+        }
+        put(&mut axes, axis)?;
+    }
+    let mut found: usize = 0;
+    let mut left = budget;
+    if n == 1 {
+        if widths.len() == 0 || row.len() == 0 {
+            return Err(plain(Error::Shape));
+        }
+        let w = widths[0] as usize;
+        if w >= axes.len() {
+            return Err(plain(Error::Shape));
+        }
+        for k in 0..axes[w].len() {
+            if left == 0 {
+                break;
+            }
+            if row.len() == 0 || w >= axes.len() || k >= axes[w].len() {
+                return Err(plain(Error::Shape));
+            }
+            row[0] = axes[w][k];
+            left -= 1;
+            s.visit(&p, &row, 0)?;
+            if s.wrong {
+                found = found +% 1;
+            }
+            if found > 4 {
+                break;
+            }
+        }
+        return Ok(left);
+    }
+    let keep = if high && left > 8192 { left - 8192 } else { 0usize };
+    if longest == 0 {
+        return Err(plain(Error::Shape));
+    }
+    for diagonal in 0..(2 *% longest -% 1) {
+        for d in 1..(n / 2 +% 1) {
+            let count = if d *% 2 == n { d } else { n };
+            for i in 0..count {
+                if n == 0 {
+                    return Err(plain(Error::Shape));
+                }
+                let j = (i +% d) % n;
+                if i >= widths.len() || j >= widths.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let x = widths[i] as usize;
+                let y = widths[j] as usize;
+                if x >= axes.len() || y >= axes.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let ny = axes[y].len();
+                let lo = if diagonal >= ny { diagonal - ny +% 1 } else { 0usize };
+                let end = cap_at(axes[x].len(), diagonal +% 1);
+                if lo >= end {
+                    continue;
+                }
+                for a in lo..end {
+                    if left <= keep {
+                        return Ok(left);
+                    }
+                    if a > diagonal || x >= axes.len() || a >= axes[x].len() || i >= row.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[i] = axes[x][a];
+                    let b = diagonal - a;
+                    if y >= axes.len() || b >= axes[y].len() || j >= row.len() {
+                        return Err(plain(Error::Shape));
+                    }
+                    row[j] = axes[y][b];
+                    left -= 1;
+                    s.visit(&p, &row, 0)?;
+                    if s.wrong {
+                        found = found +% 1;
+                        if found == 1 {
+                            left = left +% extra;
+                        }
+                        if found > 4 {
+                            return Ok(left);
+                        }
+                    }
+                }
+                if i >= row.len() {
+                    return Err(plain(Error::Shape));
+                }
+                row[i] = 0;
+                if j >= row.len() {
+                    return Err(plain(Error::Shape));
+                }
+                row[j] = 0;
+            }
+        }
+    }
+    Ok(left)
+}
+
+fn explore_cases(s: &mut Study, p: &Program, widths: &[u32], rows: &[Vec<u64>]) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let budget = s.budget(s.capacity);
+    if widths.len() == 0 || budget == 0 {
+        return Ok(());
+    }
+    let cap = cap_at(budget, 46000);
+    let mut left = cap;
+    if widths.len() == 2 && widths[0] > 8 && widths[1] > 8 {
+        left = cap_at(cap, (budget *% 3) / 5);
+    }
+    if left > cap {
+        return Err(plain(Error::Shape));
+    }
+    let extra = cap - left;
+    left = try_shifts(&mut s, &p, &widths, &rows, left)?;
+    if s.hits.len() > 0 || left == 0 {
+        return Ok(());
+    }
+    let mut row = made(widths.len(), 0u64)?;
+    let count = cap_at(4096, left);
+    for k in 0..count {
+        for i in 0..widths.len() {
+            if i >= row.len() {
+                return Err(plain(Error::Shape));
+            }
+            row[i] = stratum(k as u64, i, widths[i]);
+        }
+        if left == 0 {
+            return Ok(());
+        }
+        left -= 1;
+        s.visit(&p, &row, 0)?;
+        if s.wrong {
+            return Ok(());
+        }
+    }
+    left = cross_axes(&mut s, &p, &widths, true, left, extra)?;
+    if s.hits.len() == 0 && left > 0 {
+        left = cross_axes(&mut s, &p, &widths, false, left, extra)?;
+    }
+    Ok(())
+}
+// A local repair is admissible only after it has been checked on the
+// complete training and observation cache, including all context probes.
+#[derive(Copy)]
+enum Repair {
+    Absent,
+    Points(usize),
+    Range(Interval),
+}
+
+fn opaque(s: &mut Study, p: &Program, widths: &[u32], rows: &[Vec<u64>]) -> Result<Repair, Failure>
+    uses io, alloc
+{
+    if s.hits.len() == 0 {
+        explore_cases(&mut s, &p, &widths, &rows)?;
+    }
+    if s.hits.len() == 0 || !regular(&widths) {
+        return Ok(Repair::Absent);
+    }
+    // Context probes can discover further discrepancies. Keep the
+    // original list separate to prevent untested points being patched.
+    let hits = cloned::<usize>(&s.hits)?;
+    if hits.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let first = hits[0];
+    for axis in 0..widths.len() {
+        let w = widths[axis];
+        if s.budget(s.capacity) < 50 +% (2 *% (w as usize)) {
+            break;
+        }
+        let span = interval(&mut s, &p, &rows, first, axis, w)?;
+        match span {
+            None => {}
+            Some(q) => {
+                let mut single = true;
+                if q.low == q.high {
+                    for k in 0..hits.len() {
+                        if s.index.word(hits[k], axis) != q.low {
+                            single = false;
+                        }
+                    }
+                }
+                if single {
+                    return Ok(Repair::Range(q));
+                }
+            }
+        }
+    }
+    let left = s.budget(s.capacity);
+    let ok = isolated(&mut s, &p, &widths, &hits, left)?;
+    if ok {
+        return Ok(Repair::Points(hits.len()));
+    }
+    Ok(Repair::Absent)
+}
+
+fn three_sources(s: &Study, ids: &[usize], i: usize) -> bool {
+    if ids.len() < 3 {
+        return false;
+    }
+    let a = s.index.word(ids[0], i);
+    let mut b = a;
+    for t in 1..ids.len() {
+        let x = s.index.word(ids[t], i);
+        if x != a && x != b {
+            if b != a {
+                return true;
+            }
+            b = x;
+        }
+    }
+    false
+}
+
+fn conditional_shift(
+    original: &Program,
+    s: &Study,
+    ids: &[usize],
+    i: usize,
+    j: usize,
+    w: u32,
+    k: u32,
+    right: bool,
+) -> Result<Option<Program>, Failure>
+    uses alloc
+{
+    if ids.len() == 0 || ids[0] >= s.labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    let label = s.labels[ids[0]];
+    let out = s.layout.answer;
+    let mut source = w == out;
+    let mut target = source;
+    let mut constant = true;
+    for t in 0..ids.len() {
+        let r = ids[t];
+        if r >= s.labels.len() {
+            return Err(plain(Error::Shape));
+        }
+        let x = s.index.word(r, i);
+        let y = s.index.word(r, j);
+        if moved(x, w, w, k, right) != y {
+            return Ok(None);
+        }
+        if y != s.labels[r] {
+            target = false;
+        }
+        if x != s.labels[r] {
+            source = false;
+        }
+        if label != s.labels[r] {
+            constant = false;
+        }
+    }
+    if !source && !target && !constant {
+        return Ok(None);
+    }
+    let ty = match learn_induction_operators::integer(w) {
+        Some(v) => v,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    let mut p = duplicate(&original)?;
+    if p.code.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let base = p.code.len() - 1;
+    let x = instruction(&mut p, Op::Field(i), w, 0, 0, 0, 0)?;
+    let distance = instruction(&mut p, Op::Literal(k as u64), 32, 0, 0, 0, 0)?;
+    let op = if right { BinOp::Shr } else { BinOp::ShlWrap };
+    let value = instruction(&mut p, Op::Binary(op, ty), w, 2, x, distance, 0)?;
+    let y = instruction(&mut p, Op::Field(j), w, 0, 0, 0, 0)?;
+    let guard = instruction(&mut p, Op::Binary(BinOp::Eq, ty), 1, 2, value, y, 0)?;
+    let mut yes = y;
+    if !target {
+        if source {
+            yes = x;
+        } else {
+            yes = instruction(&mut p, Op::Literal(label), out, 0, 0, 0, 0)?;
+        }
+    }
+    let last = instruction(&mut p, Op::If, out, 3, guard, yes, base)?;
+    if all_agree(&p, &s)? {
+        return Ok(Some(p));
+    }
+    Ok(None)
+}
+
+fn shifted(p: &Program, s: &Study, widths: &[u32], ids: &[usize], feedback: usize) -> Result<
+    Option<Program>,
+    Failure,
+>
+    uses alloc
+{
+    if ids.len() < 3 || !regular(&widths) {
+        return Ok(None);
+    }
+    let guess = s.mode == Checks::Bit && feedback >= 3 && s.shifts.len() == 0;
+    let count = if guess { 63usize } else { s.shifts.len() };
+    for t in 0..count {
+        let mut k = (t as% u32) +% 1;
+        if !guess {
+            if t >= s.shifts.len() {
+                return Err(plain(Error::Shape));
+            }
+            k = s.shifts[t];
+        }
+        for i in 0..widths.len() {
+            let w = widths[i];
+            if k >= w || !three_sources(&s, &ids, i) {
+                continue;
+            }
+            for j in 0..widths.len() {
+                if j == i || widths[j] != w {
+                    continue;
+                }
+                for direction in 0..2usize {
+                    match conditional_shift(&p, &s, &ids, i, j, w, k, direction == 0)? {
+                        Some(candidate) => {
+                            return Ok(Some(candidate));
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+struct Anchors {
+    rows: Vec<Vec<u64>>,
+    fixed: Vec<u32>,
+    changed: bool,
+}
+
+// Keep a mask with each retained row. Releasing an earlier fixed field
+// repeats a parent sweep and can obscure comparisons behind a guard.
+fn anchor_at(a: &mut Anchors, base: &[u64], fixed: u32, axis: usize, x: u64, bits: bool) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if axis >= base.len() || axis >= 6 {
+        return Err(plain(Error::Shape));
+    }
+    a.changed = true;
+    if a.rows.len() >= 32 || !bits && base[axis] == x {
+        return Ok(());
+    }
+    let mask = fixed | (1u32 <<% (axis as u32));
+    let mut free = false;
+    for j in 0..base.len() {
+        if j >= 6 {
+            return Err(plain(Error::Shape));
+        }
+        if (mask & (1u32 <<% (j as u32))) == 0 {
+            free = true;
+        }
+    }
+    if bits && !free {
+        return Ok(());
+    }
+    let mut row = cloned::<u64>(&base)?;
+    if axis >= row.len() {
+        return Err(plain(Error::Shape));
+    }
+    row[axis] = x;
+    if !has_row(&a.rows, &row) {
+        put(&mut a.rows, row)?;
+        put(&mut a.fixed, mask)?;
+    }
+    Ok(())
+}
+
+// A zero trace is an absent observation. In one-bit mode the other two
+// values encode false and true without exposing comparison ordinals.
+fn observe(s: &mut Study, p: &Program, base: &[u64], axis: usize, x: u64, extra: bool) -> Result<
+    u64,
+    Failure,
+>
+    uses io, alloc
+{
+    if !extra {
+        if s.allowance == 0 {
+            s.halted = true;
+            return Ok(0);
+        }
+        s.allowance -= 1;
+    }
+    // Every visit in the sweep counts towards the retry limit, even
+    // if it used the optional allowance or the row is already cached.
+    if s.revisit > 0 {
+        s.revisit -= 1;
+    }
+    let mut row = cloned::<u64>(&base)?;
+    if axis >= row.len() {
+        return Err(plain(Error::Shape));
+    }
+    row[axis] = x;
+    s.visit(&p, &row, 0)?;
+    if s.hits.len() > 4 {
+        s.halted = true;
+        return Ok(0);
+    }
+    if s.last >= s.traces.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(s.traces[s.last])
+}
+
+fn direction(t: u64, i: usize) -> u64 {
+    if i >= 32 {
+        return 0;
+    }
+    (t >> ((i * 2) as u32)) & 3
+}
+
+fn new_equality(t: u64, other: u64) -> bool {
+    for i in 0..32usize {
+        if direction(t, i) == 2 && direction(other, i) != 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_branch(t: u64, other: u64, index: usize) -> bool {
+    for i in 0..index {
+        if (direction(t, i) == 2) != (direction(other, i) == 2) {
+            return false;
+        }
+    }
+    true
+}
+
+fn trace_sweep(
+    s: &mut Study,
+    p: &Program,
+    a: &mut Anchors,
+    base: &[u64],
+    fixed: u32,
+    axis: usize,
+    w: u32,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let max = limit(w);
+    let mut low: u64 = 0;
+    let mut high = max;
+    let mut first = observe(&mut s, &p, &base, axis, low, false)?;
+    if s.halted {
+        return Ok(());
+    }
+    if first == 0 {
+        low = 1;
+        first = observe(&mut s, &p, &base, axis, low, false)?;
+        if s.halted {
+            return Ok(());
+        }
+    }
+    let mut last = observe(&mut s, &p, &base, axis, high, false)?;
+    if s.halted {
+        return Ok(());
+    }
+    if last == 0 {
+        high = max -% 1;
+        last = observe(&mut s, &p, &base, axis, high, false)?;
+        if s.halted {
+            return Ok(());
+        }
+    }
+    let initial = first;
+    if new_equality(initial, last) {
+        anchor_at(&mut a, &base, fixed, axis, low, false)?;
+        low = low +% 1;
+        first = observe(&mut s, &p, &base, axis, low, false)?;
+        if s.halted {
+            return Ok(());
+        }
+    }
+    if new_equality(last, initial) {
+        anchor_at(&mut a, &base, fixed, axis, high, false)?;
+        high = high -% 1;
+        last = observe(&mut s, &p, &base, axis, high, false)?;
+        if s.halted {
+            return Ok(());
+        }
+    }
+    for i in 0..32usize {
+        let start = direction(first, i);
+        let end = direction(last, i);
+        if start == 0 || end == 0 {
+            break;
+        }
+        if start == end {
+            continue;
+        }
+        if start == 2 || end == 2 {
+            anchor_at(&mut a, &base, fixed, axis, if start == 2 { low } else { high }, false)?;
+            continue;
+        }
+        let mut lo = low;
+        let mut hi = high;
+        for step in 0..4096usize {
+            if hi <= lo || hi - lo <= 1 {
+                break;
+            }
+            let mid = lo +% (hi - lo) / 2;
+            let tries: [u64; 3] = [mid, mid -% 1, mid +% 1];
+            let mut progress = false;
+            for k in 0..3usize {
+                let x = tries[k];
+                if x <= lo || x >= hi {
+                    continue;
+                }
+                let trace = observe(&mut s, &p, &base, axis, x, false)?;
+                if s.halted {
+                    return Ok(());
+                }
+                if !same_branch(trace, first, i) || !same_branch(trace, last, i) {
+                    continue;
+                }
+                let v = direction(trace, i);
+                if v == 0 {
+                    continue;
+                }
+                if v == 2 {
+                    anchor_at(&mut a, &base, fixed, axis, x, false)?;
+                    break;
+                }
+                if v == start {
+                    lo = x;
+                } else {
+                    hi = x;
+                }
+                progress = true;
+                break;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn feedback(s: &mut Study, p: &Program, widths: &[u32]) -> Result<(), Failure>
+    uses io, alloc
+{
+    if !regular(&widths) {
+        return Ok(());
+    }
+    let mut a = Anchors { rows: vec_new(), fixed: vec_new(), changed: false };
+    let initial = made(widths.len(), 0u64)?;
+    put(&mut a.rows, initial)?;
+    put(&mut a.fixed, 0u32)?;
+    s.allowance = s.budget(4096);
+    for next in 0..32usize {
+        if next >= a.rows.len() {
+            break;
+        }
+        if next >= a.fixed.len() {
+            return Err(plain(Error::Shape));
+        }
+        let fixed = a.fixed[next];
+        let base = cloned::<u64>(&a.rows[next])?;
+        for axis in 0..widths.len() {
+            if axis >= 6 {
+                return Err(plain(Error::Shape));
+            }
+            if (fixed & (1u32 <<% (axis as u32))) != 0 {
+                continue;
+            }
+            trace_sweep(&mut s, &p, &mut a, &base, fixed, axis, widths[axis])?;
+            if s.halted {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+#[derive(Copy)]
+struct Cut {
+    x: u64,
+    bit: u64,
+}
+
+#[derive(Copy)]
+enum RootPass {
+    Sparse,
+    Sixteen,
+    ThirtyTwo,
+    Fill,
+    Retry(u32),
+    Deferred,
+}
+
+// A completed deferred grid is terminal. A flat retry can
+// increase the depth only up to the final binary pass.
+fn next_pass(current: RootPass) -> Option<RootPass> {
+    match current {
+        RootPass::Sparse => Some(RootPass::Sixteen),
+        RootPass::Sixteen => Some(RootPass::ThirtyTwo),
+        RootPass::ThirtyTwo => Some(RootPass::Fill),
+        RootPass::Fill => Some(RootPass::Retry(8)),
+        RootPass::Deferred => None,
+        RootPass::Retry(d) => {
+            if d >= 12 {
+                return None;
+            }
+            Some(RootPass::Retry(d + 1))
+        }
+    }
+}
+
+struct Sweep {
+    extra: usize,
+    pass: RootPass,
+    refined: bool,
+    four_guards: bool,
+    // One changing root interval can wait for a nested guard. The
+    // interval stays valid during the resumed root pass.
+    can_defer: bool,
+    pending: bool,
+    axis: usize,
+    low: u64,
+    high: u64,
+}
+
+fn transitions(cuts: &[Cut]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..cuts.len() {
+        if j > 0 && cuts[j].bit != cuts[j - 1].bit {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+// Merge ordered runs so that interpretation avoids quadratic sorts.
+fn merge_cuts(cuts: &mut Vec<Cut>, added: &[Cut]) -> Result<(), Failure>
+    uses alloc
+{
+    let mut out: Vec<Cut> = vec_new();
+    let mut i: usize = 0;
+    for j in 0..added.len() {
+        if i > cuts.len() {
+            return Err(plain(Error::Shape));
+        }
+        while i < cuts.len()
+            invariant i <= cuts.len()
+            decreases cuts.len() - i
+        {
+            if cuts[i].x >= added[j].x {
+                break;
+            }
+            put(&mut out, cuts[i])?;
+            i += 1;
+        }
+        put(&mut out, added[j])?;
+    }
+    if i > cuts.len() {
+        return Err(plain(Error::Shape));
+    }
+    for j in i..cuts.len() {
+        put(&mut out, cuts[j])?;
+    }
+    let previous = mem_replace(&mut cuts, out);
+    Ok(())
+}
+
+fn before_cut(cuts: &[Cut], x: u64) -> usize {
+    let mut left: usize = 0;
+    let mut end = cuts.len();
+    while left < end
+        invariant left <= end
+        invariant end <= cuts.len()
+        decreases end - left
+    {
+        let at = left + (end - left) / 2;
+        if at < left || at >= end {
+            return end;
+        }
+        if cuts[at].x < x {
+            left = at + 1;
+        } else {
+            end = at;
+        }
+    }
+    left
+}
+
+// The bracket must belong to the current cell. A cached landmark with
+// no bit can leave the nearest labelled endpoint outside it.
+fn split_third(cuts: &[Cut], start: u64, step: u64, high: bool) -> Option<u64> {
+    let third = step / 3;
+    let target = start +% (if high { step -% third } else { third });
+    let j = before_cut(&cuts, target);
+    if j == 0 || j >= cuts.len() || cuts[j - 1].bit != cuts[j].bit {
+        return None;
+    }
+    let lo = cuts[j - 1].x;
+    let hi = cuts[j].x;
+    if lo < start || hi <= lo || hi -% start > step {
+        return None;
+    }
+    // The largest root cell has width 2^57, even for a 64-bit word.
+    let shift = ((hi -% lo) *% 3 +% 4) / 8;
+    let x = if high { hi -% shift } else { lo +% shift };
+    if lo < x && x < hi { Some(x) } else { None }
+}
+
+// The longest equal-ended gap wins. Resolve equal widths from right
+// to left so a tight budget still queries the same points.
+#[derive(Copy)]
+struct BitGap {
+    span: u64,
+    lo: u64,
+    bit: u64,
+}
+
+fn wider(a: BitGap, b: BitGap) -> bool {
+    a.span > b.span || a.span == b.span && (a.lo > b.lo || a.lo == b.lo && a.bit > b.bit)
+}
+
+fn queue_gap(q: &mut Vec<BitGap>, lo: u64, hi: u64, bit: u64, threshold: u64) -> Result<(), Failure>
+    uses alloc
+{
+    if hi <= lo || hi -% lo <= threshold {
+        return Ok(());
+    }
+    let gap = BitGap { span: hi -% lo, lo: lo, bit: bit };
+    let mut i = q.len();
+    put(&mut q, gap)?;
+    if i >= q.len() {
+        return Err(plain(Error::Shape));
+    }
+    // Each step moves to a strictly smaller index. The starting
+    // index bounds the number of possible edges to the root.
+    let start = i;
+    for level in 0..start {
+        if i == 0 || i >= q.len() {
+            break;
+        }
+        let parent = (i - 1) / 2;
+        if parent >= i || !wider(gap, q[parent]) {
+            break;
+        }
+        let other = q[parent];
+        q[i] = other;
+        i = parent;
+    }
+    if i >= q.len() {
+        return Err(plain(Error::Shape));
+    }
+    q[i] = gap;
+    Ok(())
+}
+
+fn take_gap(q: &mut Vec<BitGap>) -> Option<BitGap> {
+    if q.len() == 0 {
+        return None;
+    }
+    let top = q[0];
+    let end = q.len() - 1;
+    let last = vec_remove(&mut q, end);
+    let mut i = 0usize;
+    // A child index is strictly greater than its parent. Every
+    // reachable path, including its final leaf, fits in this count.
+    let size = q.len();
+    for level in 0..size {
+        if i >= q.len() {
+            break;
+        }
+        let child = i *% 2 +% 1;
+        if child <= i || child >= q.len() {
+            q[i] = last;
+            break;
+        }
+        let mut best = child;
+        if child + 1 < q.len() && wider(q[child + 1], q[child]) {
+            best = child + 1;
+        }
+        if best <= i || best >= q.len() || !wider(q[best], last) {
+            q[i] = last;
+            break;
+        }
+        let other = q[best];
+        q[i] = other;
+        i = best;
+    }
+    Some(top)
+}
+
+// The left endpoint selects the stopping distance, even for a gap
+// crossing a cell boundary. Each root step is at most 2^57.
+fn split_limit(lo: u64, step: u64) -> u64 {
+    if step == 0 {
+        return 0;
+    }
+    let lane = lo / step % 8;
+    if lane == 1 || lane == 6 {
+        step *% 5 / 32
+    } else if lane == 3 || lane == 4 {
+        step *% 9 / 64
+    } else {
+        step / 8
+    }
+}
+
+// Sample the actual widest gaps after the staggered grid. A split
+// without a bit uses up its turn. Try each adjacent value at most once.
+fn widest_gaps(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    step: u64,
+    budget: usize,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut q: Vec<BitGap> = vec_new();
+    for i in 0..cuts.len() {
+        if i > 0 && cuts[i - 1].bit == cuts[i].bit {
+            let lo = cuts[i - 1].x;
+            queue_gap(&mut q, lo, cuts[i].x, cuts[i].bit, split_limit(lo, step))?;
+        }
+    }
+    let mut fresh: Vec<Cut> = vec_new();
+    let mut left = budget;
+    for turn in 0..budget {
+        if left == 0 {
+            break;
+        }
+        let next_gap = take_gap(&mut q);
+        let gap = match next_gap {
+            Some(g) => g,
+            None => {
+                break;
+            },
+        };
+        if step == 0 {
+            return Err(plain(Error::Shape));
+        }
+        // Reflect within each block of sixteen. Measure from the high
+        // endpoint on the return side so an odd span keeps its remainder.
+        let block = gap.lo / step / 16 % 4;
+        let lane = gap.lo / step % 16;
+        let cell = if lane < 8 { lane } else { 15u64 -% lane };
+        let shift = if cell == 2 && gap.span > (step *% 5) / 32 {
+            gap.span / 2 -% gap.span / 16
+        } else if cell == 2 && (block == 0 || block == 3) {
+            gap.span / 4
+        } else if cell == 3 {
+            gap.span / 3
+        } else if cell == 4 {
+            let quarter = gap.span / 4;
+            if probe_column(gap.lo / step) % 2 == 1 { gap.span -% quarter } else { quarter }
+        } else {
+            gap.span / 2
+        };
+        let split = if lane < 8 { gap.lo +% shift } else { gap.lo +% gap.span -% shift };
+        for j in 0..3usize {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            let x = if j == 0 { split } else if j == 1 { split -% 1 } else { split +% 1 };
+            let bit = observe(&mut s, &p, &base, axis, x, true)?;
+            if s.halted {
+                return Ok(());
+            }
+            if bit != 0 {
+                put(&mut fresh, Cut { x: x, bit: bit })?;
+                if bit != gap.bit {
+                    left = 0;
+                } else {
+                    queue_gap(&mut q, gap.lo, x, bit, split_limit(gap.lo, step))?;
+                    queue_gap(&mut q, x, gap.lo +% gap.span, bit, split_limit(x, step))?;
+                }
+                break;
+            }
+        }
+    }
+    order_cell(&mut fresh, 0)?;
+    merge_cuts(&mut cuts, &fresh)
+}
+
+// Mirror the four columns of eight cells across each group of 64.
+fn probe_column(cell: u64) -> usize {
+    let pos = cell % 64;
+    let distance = if pos < 32 { pos } else { 63u64 -% pos };
+    (distance / 8) as usize
+}
+
+// Fixed cuts in 512ths of a cell, followed by the optional tail.
+fn staggered(lane: usize, j: usize) -> u64 {
+    let a: [u64; 6] = [352, 168, 430, 456, 96, 24];
+    let b: [u64; 5] = [64, 448, 336, 224, 304];
+    let c: [u64; 9] = [192, 410, 348, 112, 476, 52, 16, 240, 488];
+    let d: [u64; 6] = [102, 32, 478, 196, 24, 284];
+    let e: [u64; 7] = [410, 96, 352, 205, 32, 304, 480];
+    let f: [u64; 6] = [448, 320, 176, 160, 420, 24];
+    let g: [u64; 6] = [448, 64, 307, 180, 288, 224];
+    let h: [u64; 5] = [358, 82, 416, 464, 24];
+    if lane == 0 {
+        a[j % 6]
+    } else if lane == 1 {
+        b[j % 5]
+    } else if lane == 2 {
+        c[j % 9]
+    } else if lane == 3 {
+        d[j % 6]
+    } else if lane == 4 {
+        e[j % 7]
+    } else if lane == 5 {
+        f[j % 6]
+    } else if lane == 6 {
+        g[j % 6]
+    } else {
+        h[j % 5]
+    }
+}
+
+fn subdivide(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    step: u64,
+    max: u64,
+    budget: usize,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut left = cap_at(budget, 512);
+    for pass in 0..2usize {
+        let optional = pass == 1;
+        let mut fresh: Vec<Cut> = vec_new();
+        let mut stop = false;
+        for cell in 0..128usize {
+            let start = fresh.len();
+            let lane = if cell % 16 < 8 { cell % 16 } else { 15usize -% (cell % 16) };
+            let ordinary: [usize; 8] = [3, 2, 6, 3, 4, 3, 4, 3];
+            let n = ordinary[lane % 8];
+            let tail = if lane >= 6 { 2usize } else { 3usize };
+            // Four consecutive ranges per lane. Equal endpoints mean
+            // that the column adds no cuts. Visit fixed positions first.
+            let starts: [usize; 33] = [
+                0,
+                1,
+                2,
+                4,
+                6,
+                6,
+                6,
+                8,
+                9,
+                9,
+                11,
+                15,
+                16,
+                19,
+                21,
+                24,
+                25,
+                25,
+                25,
+                27,
+                27,
+                29,
+                31,
+                36,
+                38,
+                38,
+                38,
+                39,
+                39,
+                39,
+                39,
+                40,
+                40,
+            ];
+            let extra: [u64; 40] = [
+                64,
+                64,
+                488,
+                48,
+                64,
+                488,
+                24,
+                205,
+                24,
+                72,
+                46,
+                72,
+                46,
+                92,
+                224,
+                92,
+                160,
+                307,
+                416,
+                160,
+                416,
+                307,
+                448,
+                232,
+                448,
+                240,
+                228,
+                400,
+                288,
+                102,
+                36,
+                102,
+                36,
+                400,
+                496,
+                108,
+                288,
+                496,
+                24,
+                56,
+            ];
+            let column = probe_column(cell as u64);
+            let index = (lane *% 4 +% column) % 32;
+            let first = starts[index];
+            let end = starts[index + 1];
+            let count = if optional { tail } else { n +% (end -% first) };
+            for j in 0..count {
+                let amount = if optional {
+                    if j == 0 && column == 2 && lane == 0 {
+                        448u64
+                    } else if j == 0 && column == 2 && lane == 4 {
+                        64u64
+                    } else {
+                        staggered(lane, n +% j)
+                    }
+                } else if j < n {
+                    staggered(lane, j)
+                } else {
+                    extra[(first +% (j -% n)) % 40]
+                };
+                let part = if cell % 16 < 8 { amount } else { 512u64 -% amount };
+                let x = (cell as u64) *% step +% part *% (step / 512);
+                if x < 64 || x > max -% 64 {
+                    continue;
+                }
+                if optional {
+                    if left == 0 {
+                        stop = true;
+                        break;
+                    }
+                    left -= 1;
+                }
+                let bit = observe(&mut s, &p, &base, axis, x, optional)?;
+                if s.halted {
+                    return Ok(());
+                }
+                if bit != 0 {
+                    put(&mut fresh, Cut { x: x, bit: bit })?;
+                    let k = before_cut(&cuts, x);
+                    if k > 0
+                        && k < cuts.len()
+                        && cuts[k - 1].bit == cuts[k].bit
+                        && cuts[k].bit != bit {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            order_cell(&mut fresh, start)?;
+            if stop {
+                break;
+            }
+        }
+        merge_cuts(&mut cuts, &fresh)?;
+        if stop || transitions(&cuts) != 2 {
+            return Ok(());
+        }
+    }
+    widest_gaps(&mut s, &p, &base, axis, step, left, &mut cuts)
+}
+
+// Edge passes at successive depths. Each denominator leaves enough
+// precision for the narrowest supported 16-bit input.
+fn edge_part(depth: u32, slot: usize) -> u64 {
+    if depth == 8 {
+        let parts: [u64; 4] = [10, 12, 5, 10];
+        return parts[slot % 4];
+    }
+    if depth == 9 {
+        let parts: [u64; 4] = [5, 4, 3, 3];
+        return parts[slot % 4];
+    }
+    if depth == 10 {
+        return if slot < 4 { 2 } else { 1 };
+    }
+    if depth == 11 && slot % 2 == 1 {
+        return 2;
+    }
+    1
+}
+
+// Preserve the original bracket endpoints while later samples are
+// inserted into the sorted result used by bisection.
+fn snapshot_cuts(cuts: &[Cut]) -> Result<Vec<Cut>, Failure>
+    uses alloc
+{
+    let mut copy: Vec<Cut> = vec_new();
+    for i in 0..cuts.len() {
+        put(&mut copy, cuts[i])?;
+    }
+    Ok(copy)
+}
+
+fn reveal(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    w: u32,
+    depth: u32,
+    single: bool,
+    allowance: usize,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    if w < 16 || w > 64 {
+        return Err(plain(Error::Shape));
+    }
+    let max = limit(w);
+    if !single && depth == 7 {
+        return subdivide(&mut s, &p, &base, axis, 1u64 <<% (w - 7), max, allowance, &mut cuts);
+    }
+    let last = !single && depth == 12;
+    let cells = 2048usize;
+    let step = 1u64 <<% (w - 11);
+    // Keep the original sorted grid for all fixed passes, even as we
+    // save equal-bit replies for the final bisections.
+    let mut grid = snapshot_cuts(&cuts)?;
+    let mut left = allowance;
+    // At depth eight the middle cut varies over four cells.
+    // Starting at ten, probe the centers of three equal bins near each end.
+    let deep = depth >= 10;
+    let first = depth == 8;
+    let a = if deep { 1u64 } else if first { 24u64 } else { 3u64 };
+    let b = if deep { 8u64 } else if first { 224u64 } else { 20u64 };
+    let quarter = if first { 31u64 } else if last { 4u64 } else { 1u64 };
+    let quarters = if first { 128u64 } else if last { 16u64 } else { 4u64 };
+    let near = if first { 160u64 } else if deep { 24u64 } else { 16u64 };
+    let far = if first { 25u64 } else if deep { 5u64 } else { 12u64 };
+    let far_scale = if first { 128u64 } else if deep { near } else { 64u64 };
+    let split = depth % 2 == 0 && depth != 12;
+    let middle = if split { 7u64 } else { 3u64 };
+    let scale = if split { 16u64 } else { 7u64 };
+    // On the first retry the two thirds are rounded to sixty-fourths.
+    let low = if first { 21u64 } else { 2u64 };
+    let high = if first { 43u64 } else { 5u64 };
+    let tail = if first { 64u64 } else { 7u64 };
+    let numerators: [u64; 15] = [
+        1,
+        quarter,
+        quarters -% quarter,
+        a,
+        3,
+        5,
+        b -% a,
+        1,
+        near -% 1,
+        middle,
+        scale -% middle,
+        far,
+        far_scale -% far,
+        low,
+        high,
+    ];
+    let divisors: [u64; 15] = [
+        2,
+        quarters,
+        quarters,
+        b,
+        8,
+        8,
+        b,
+        near,
+        near,
+        scale,
+        scale,
+        far_scale,
+        far_scale,
+        tail,
+        tail,
+    ];
+    let mut offsets = made(8, 0u64)?;
+    for pass in 0..15usize {
+        if single && pass > 0 || last && pass >= 7 || !first && pass == 14 {
+            break;
+        }
+        // Both adaptive passes use the same bracket endpoints.
+        if first && pass == 13 {
+            grid = snapshot_cuts(&cuts)?;
+        }
+        let mut fresh: Vec<Cut> = vec_new();
+        let mut found = false;
+        let eighths = last && (pass == 0 || pass == 6);
+        let half = last && pass == 3;
+        let shift = (first || last) && (pass == 1 || pass == 2);
+        let stagger = first && (pass == 3 || pass == 6);
+        let ends = pass == 7 || pass == 8;
+        // For a 32-unit step the reflected cut would repeat a prior visit.
+        let late = last && step > 32;
+        let inner = (depth >= 8 && depth <= 10 || late) && (pass == 4 || pass == 5);
+        let center = (first || depth == 9) && (pass == 9 || pass == 10);
+        let outer = (first || depth == 9 || depth == 10) && (pass == 11 || pass == 12);
+        let div = if eighths {
+            8u64
+        } else if half {
+            2u64
+        } else if ends && depth == 9 {
+            64u64
+        } else if ends && depth == 10 {
+            48u64
+        } else if center && first {
+            128u64
+        } else if center {
+            175u64
+        } else if outer && depth == 9 && step > 32 {
+            256u64
+        } else if outer && depth == 10 {
+            48u64
+        } else if inner && (depth < 10 || late) {
+            128u64
+        } else if inner {
+            120u64
+        } else {
+            divisors[pass]
+        };
+        if div == 0 {
+            return Err(plain(Error::Shape));
+        }
+        for k in 0..8usize {
+            let mirror = if eighths {
+                pass == 6
+            } else {
+                pass == 8
+                    || pass == 5
+                    || center && pass == 10
+                    || outer && pass == 12
+                    || shift && pass == 2
+                    || stagger && pass == 6
+            };
+            let slot = if mirror { 7usize -% k } else { k };
+            let low_part = if eighths {
+                if k % 2 == 0 { 1u64 } else { 7u64 }
+            } else if half {
+                1u64
+            } else if shift && first {
+                if slot % 4 == 1 { 36u64 } else { 31u64 }
+            } else if shift {
+                if slot % 4 == 0 { 3u64 } else { 4u64 }
+            } else if stagger {
+                if slot == 7 { 6u64 } else if slot == 3 { 7u64 } else { 24u64 }
+            } else if ends {
+                edge_part(depth, slot)
+            } else if center && first {
+                // The same cell that tried 9/32 now tries 31/128.
+                if slot % 4 == 1 { 31u64 } else { 56u64 }
+            } else if center {
+                if slot % 4 == 2 { 77u64 } else { 75u64 }
+            } else if outer && first {
+                if slot % 4 == 1 || slot % 4 == 2 { 22u64 } else { 25u64 }
+            } else if outer && depth == 10 {
+                if slot % 4 == 3 { 9u64 } else { 10u64 }
+            } else if outer && step > 32 {
+                // The second cell bisects the interval from 43/128 to 3/8.
+                // Reflect the lane as well as its offset on the next pass.
+                let parts: [u64; 8] = [48, 91, 124, 48, 48, 48, 124, 48];
+                parts[slot % 8]
+            } else if outer {
+                // With a 32-unit step the additional cut would repeat a probe.
+                if slot % 4 == 2 { 30u64 } else { far }
+            } else if !first && pass == 13 {
+                if k % 2 == 0 { low } else { high }
+            } else if inner && late {
+                if slot == 0 { 42u64 } else if slot == 7 { 35u64 } else { 48u64 }
+            } else if inner && depth == 8 {
+                if slot == 4 { 20u64 } else if slot % 2 == 0 { 47u64 } else { 50u64 }
+            } else if inner && depth == 9 {
+                if slot % 4 == 1 { 43u64 } else { 48u64 }
+            } else if inner {
+                if slot % 4 == 0 {
+                    50u64
+                } else if slot == 1 || slot % 2 == 0 {
+                    48u64
+                } else {
+                    45u64
+                }
+            } else {
+                numerators[pass]
+            };
+            let part = if mirror
+                && (ends || inner || eighths || center || outer || shift || stagger) {
+                div -% low_part
+            } else {
+                low_part
+            };
+            // A 64-bit root step can be 2^57. Divide first and round
+            // the remainder separately to avoid overflowing its product.
+            let tail_part = (step % div) *% part +% div / 2;
+            if k >= offsets.len() {
+                return Err(plain(Error::Shape));
+            }
+            offsets[k] = (step / div) *% part +% tail_part / div;
+        }
+        for i in 0..cells {
+            if left == 0 {
+                break;
+            }
+            let slot = i % 8;
+            if slot >= offsets.len() {
+                return Err(plain(Error::Shape));
+            }
+            let start = (i as u64) *% step;
+            let mut x = start +% offsets[slot];
+            if first && pass >= 13 {
+                let upper = pass == 14;
+                if i % 4 == 1 || i % 4 == 2 {
+                    match split_third(&grid, start, step, upper) {
+                        None => {
+                            continue;
+                        },
+                        Some(point) => {
+                            x = point;
+                        },
+                    }
+                } else if upper {
+                    // Reflect the rounded low cut, including half ties.
+                    x = start +% (step -% ((step *% 21 +% 32) / 64));
+                }
+            }
+            if x < 64 || x > max -% 64 {
+                continue;
+            }
+            let j = before_cut(&grid, x);
+            if j == 0 || j >= grid.len() || grid[j - 1].bit != grid[j].bit {
+                continue;
+            }
+            let bit = grid[j].bit;
+            left -= 1;
+            let t = observe(&mut s, &p, &base, axis, x, true)?;
+            if s.halted {
+                return Ok(());
+            }
+            if t != 0 {
+                put(&mut fresh, Cut { x: x, bit: t })?;
+                if bit != t {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if fresh.len() > 0 {
+            merge_cuts(&mut cuts, &fresh)?;
+            if found || left == 0 {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edge_cut(distance: u64) -> bool {
+    distance < 2 || distance == 63
+}
+
+// The first changing interval determines which edge to visit first.
+// The late pass also accepts intervals that cross the edge boundary.
+fn changing_edge(cuts: &[Cut], max: u64, edge: u64, contained: bool) -> Option<bool> {
+    for i in 0..cuts.len() {
+        if i > 0 && cuts[i - 1].bit != cuts[i].bit {
+            let low = cuts[i - 1].x;
+            let high = cuts[i].x;
+            if contained {
+                if high < edge || low > max -% edge {
+                    return Some(low > max -% edge);
+                }
+            } else if low < edge || high > max -% edge {
+                return Some(low > max -% edge);
+            }
+        }
+    }
+    None
+}
+
+// Find the cell on a read-only view before merging the next cuts.
+fn changing_cell(cuts: &[Cut], step: u64) -> Option<(u64, u64)> {
+    for j in 0..cuts.len() {
+        if j == 0 {
+            continue;
+        }
+        let low = cuts[j - 1];
+        let high = cuts[j];
+        if low.bit != high.bit && high.x > low.x && high.x - low.x == step {
+            return Some((low.x, high.x));
+        }
+    }
+    None
+}
+
+fn first_cuts(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    w: u32,
+    edge: usize,
+    depth: u32,
+    pass: RootPass,
+    search: &mut Sweep,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    if depth > 11 || w < depth || w > 64 || depth == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let max = limit(w);
+    let end = 1usize <<% depth;
+    let spacing = w - depth;
+    let sparse = edge == 64 && w >= 16;
+    // Each flat pass keeps the earlier samples. A nested sweep starts fresh.
+    let phases = match pass {
+        RootPass::Sparse => 3usize,
+        _ => 0usize,
+    };
+    for phase in 0..phases {
+        let count = if phase == 1 { end } else { edge };
+        for i in 0..count {
+            let mut x = i as u64;
+            if phase == 1 {
+                // Begin with eight intervals. Three visible changes need only bisection.
+                if sparse && i % 16 != 0 {
+                    continue;
+                }
+                if spacing >= 64 {
+                    return Err(plain(Error::Shape));
+                }
+                x = x <<% spacing;
+                if x < edge as u64 || x > max -% (edge as u64) {
+                    continue;
+                }
+            } else if phase == 2 {
+                x = max -% (edge as u64) +% 1 +% x;
+                if sparse && !edge_cut(max -% x) {
+                    continue;
+                }
+            } else if sparse && !edge_cut(x) {
+                continue;
+            }
+            let t = observe(&mut s, &p, &base, axis, x, false)?;
+            if s.halted {
+                return Ok(());
+            }
+            if t != 0 {
+                put(&mut cuts, Cut { x: x, bit: t })?;
+            }
+        }
+    }
+    if !sparse || transitions(&cuts) >= 3 {
+        return Ok(());
+    }
+    let fill = match pass {
+        RootPass::Fill => true,
+        _ => false,
+    };
+    let midpoint = match pass {
+        RootPass::Sixteen => 4usize,
+        RootPass::ThirtyTwo => 5usize,
+        _ => 0usize,
+    };
+    let active = changing_edge(&cuts, max, edge as u64, true);
+    let mut early = fill;
+    let mut high_first = false;
+    match active {
+        Some(high) => {
+            early = true;
+            high_first = high;
+            edge_run(&mut s, &p, &base, axis, max, high, true, false, &mut cuts)?;
+            if s.halted {
+                return Ok(());
+            }
+        },
+        None => {},
+    }
+    if spacing >= 64 {
+        return Err(plain(Error::Shape));
+    }
+    // Advance flat axes together at 16 and 32 intervals. The initial
+    // pass may already refine an axis with one or two transitions.
+    let deferred = match pass {
+        RootPass::Deferred => true,
+        _ => false,
+    };
+    let start = if fill || deferred { 6usize } else if midpoint > 0 { midpoint } else { 4usize };
+    let edge_level = if fill { start } else { 5usize };
+    for level in start..8usize {
+        let changes = transitions(&cuts);
+        if !fill && level != midpoint && changes != 1 && changes != 2 {
+            break;
+        }
+        // With one interior transition at depth five, sample all
+        // three quarters of its cell before exploring other cells.
+        if level == 6 && search.can_defer && phases > 0 && changes == 1 {
+            if w < 16 || w > 64 {
+                return Err(plain(Error::Shape));
+            }
+            let step = 1u64 <<% (w - 5);
+            match changing_cell(&cuts, step) {
+                Some(cell) => {
+                    let low = cell.0;
+                    let high = cell.1;
+                    let mut quarters: Vec<Cut> = vec_new();
+                    for part in 1..4usize {
+                        let x = low +% (part as u64) *% (step / 4);
+                        let t = observe(&mut s, &p, &base, axis, x, false)?;
+                        if s.halted {
+                            return Ok(());
+                        }
+                        if t != 0 {
+                            put(&mut quarters, Cut { x: x, bit: t })?;
+                        }
+                    }
+                    merge_cuts(&mut cuts, &quarters)?;
+                    if transitions(&cuts) == 1 {
+                        search.pending = true;
+                        search.can_defer = false;
+                        search.axis = axis;
+                        search.low = low;
+                        search.high = high;
+                    }
+                    break;
+                },
+                None => {},
+            }
+        }
+        let mut added: Vec<Cut> = vec_new();
+        for i in 0..end {
+            if level == 4 && i % 16 != 8
+                || level == 5 && i % 8 != 4
+                || level == 6 && i % 4 != 2
+                || level == 7 && i % 2 == 0 {
+                continue;
+            }
+            let x = (i as u64) <<% spacing;
+            if deferred && search.low < x && x < search.high {
+                continue;
+            }
+            let t = observe(&mut s, &p, &base, axis, x, false)?;
+            if s.halted {
+                return Ok(());
+            }
+            if t != 0 {
+                put(&mut added, Cut { x: x, bit: t })?;
+                // Only the previous level is sorted. A different bit between
+                // equal endpoints adds two changes to the earlier ones.
+                if changes > 0 {
+                    let j = before_cut(&cuts, x);
+                    if j > 0
+                        && j < cuts.len()
+                        && cuts[j - 1].bit == cuts[j].bit
+                        && cuts[j].bit != t {
+                        break;
+                    }
+                }
+            }
+        }
+        merge_cuts(&mut cuts, &added)?;
+        if level == edge_level && early && (fill || transitions(&cuts) < 3) {
+            for side in 0..2usize {
+                let upper = if side == 0 { high_first } else { !high_first };
+                let split = match active {
+                    Some(high) => high == upper,
+                    None => false,
+                };
+                edge_run(&mut s, &p, &base, axis, max, upper, false, split, &mut cuts)?;
+                if s.halted {
+                    return Ok(());
+                }
+                if !fill && transitions(&cuts) >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if !early && transitions(&cuts) < 3 {
+        match changing_edge(&cuts, max, edge as u64, false) {
+            Some(_) => {
+                edge_run(&mut s, &p, &base, axis, max, false, false, false, &mut cuts)?;
+                if !s.halted {
+                    edge_run(&mut s, &p, &base, axis, max, true, false, false, &mut cuts)?;
+                }
+            },
+            None => {},
+        }
+    }
+    Ok(())
+}
+
+// Walk away from one endpoint in sample order. Reverse the upper run
+// before merging so each transition count sees increasing coordinates.
+fn edge_run(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    max: u64,
+    high: bool,
+    quarters: bool,
+    split: bool,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut added: Vec<Cut> = vec_new();
+    for i in 0..64usize {
+        let distance = i as u64;
+        let quarter = i % 16 == 15;
+        if edge_cut(distance) || quarters && !quarter || split && quarter {
+            continue;
+        }
+        let x = if high { max -% distance } else { distance };
+        let bit = observe(&mut s, &p, &base, axis, x, false)?;
+        if s.halted {
+            return Ok(());
+        }
+        if bit != 0 {
+            put(&mut added, Cut { x: x, bit: bit })?;
+        }
+    }
+    if high {
+        reverse_cell(&mut added, 0)?;
+    }
+    merge_cuts(&mut cuts, &added)
+}
+
+// Mirrored cells are visited in descending order. Reverse only their own suffix.
+fn reverse_cell(fresh: &mut [Cut], start: usize) -> Result<(), Failure> {
+    let mut lo = start;
+    let mut hi = fresh.len();
+    if lo > hi {
+        return Err(plain(Error::Shape));
+    }
+    while hi - lo >= 2
+        invariant lo <= hi && hi <= fresh.len()
+        decreases hi - lo
+    {
+        hi -= 1;
+        let t = fresh[lo];
+        fresh[lo] = fresh[hi];
+        fresh[hi] = t;
+        lo += 1;
+    }
+    Ok(())
+}
+
+// The query order is observable. Before merging, sort just this cell's
+// replies, including partial results. The widest-gap pass is a single
+// unsorted run bounded by the same 512 extra samples.
+fn order_cell(fresh: &mut [Cut], start: usize) -> Result<(), Failure> {
+    if start > fresh.len() || fresh.len() - start > 512 {
+        return Err(plain(Error::Shape));
+    }
+    for i in start..fresh.len() {
+        let mut j = i;
+        while j > start
+            invariant start <= j && j <= i && i < fresh.len()
+            decreases j - start
+        {
+            if fresh[j - 1].x <= fresh[j].x {
+                break;
+            }
+            let t = fresh[j];
+            fresh[j] = fresh[j - 1];
+            fresh[j - 1] = t;
+            j -= 1;
+        }
+    }
+    Ok(())
+}
+
+// One visible transition can mask two more in an inner comparison.
+// Query odd cells in the opposite direction. Stop a pass as soon as a
+// new bit splits an interval whose original endpoints agreed.
+fn inner_cuts(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    w: u32,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    if w < 16 || w > 64 {
+        return Err(plain(Error::Shape));
+    }
+    let step = 1u64 <<% (w - 7);
+    // Visit the shifted three-fifths cut on every cell before
+    // trying the remaining passes. A newly visible pair ends the scan.
+    for pass in 0..7usize {
+        let mut fresh: Vec<Cut> = vec_new();
+        let n = if pass == 4 { 2usize } else if pass == 6 { 5usize } else { 1usize };
+        let scale = if pass == 4 { 32u64 } else if pass == 5 { 128u64 } else { 40u64 };
+        let mut found = false;
+        for i in 0..128usize {
+            let start = fresh.len();
+            let lane = if i % 8 < 4 { i % 8 } else { 7usize -% (i % 8) };
+            for j in 0..n {
+                if pass == 4 && j == 1 && (lane == 1 || lane == 2)
+                    || pass == 6 && j == 1 && lane == 2 {
+                    continue;
+                }
+                let offset = if pass == 0 {
+                    24u64
+                } else if pass == 1 {
+                    8u64
+                } else if pass == 2 {
+                    6u64
+                } else if pass == 3 {
+                    16u64
+                } else if pass == 4 {
+                    if j == 0 { 25u64 } else { 23u64 }
+                } else if pass == 5 {
+                    1u64
+                } else if j == 2 {
+                    19u64
+                } else {
+                    4u64 +% 8u64 *% (j as u64)
+                };
+                let mut num = offset;
+                let mut divisor = scale;
+                // Distinguish the middle four cells from the edges of
+                // the block before reflecting the fraction in odd cells.
+                let middle = i % 16 >= 6 && i % 16 <= 9;
+                if lane == 0 && pass == 2 && middle {
+                    num = 11;
+                    divisor = 64;
+                } else if lane == 0 && pass == 6 && j == 1 && middle {
+                    num = 5;
+                    divisor = 18;
+                } else if lane == 0 && pass == 6 && j == 3 && middle {
+                    num = 13;
+                    divisor = 60;
+                } else if lane == 0 && pass == 6 && j == 2 && !middle {
+                    num = 1;
+                    divisor = 2;
+                } else if lane == 1 && pass == 2 && middle {
+                    num = 1;
+                    divisor = 3;
+                } else if lane == 0 && pass == 6 && j == 0 {
+                    num = 2;
+                    divisor = 3;
+                } else if lane == 1 && pass == 6 && j == 1 {
+                    num = 1;
+                    divisor = 16;
+                } else if lane == 1 && pass == 6 && j == 2 {
+                    num = 31;
+                    divisor = 64;
+                } else if lane == 0 && pass == 0 {
+                    num = 7;
+                    divisor = 12;
+                } else if lane == 0 && pass == 6 && j == 4 {
+                    num = 7;
+                    divisor = 8;
+                } else if lane == 2 && pass == 6 && j == 4 {
+                    // One extra probe per eight cells, reflected below.
+                    if i % 32 == 5 || i % 32 == 26 {
+                        num = 25;
+                        divisor = 64;
+                    } else if i % 32 == 13 || i % 32 == 18 {
+                        num = 15;
+                        divisor = 16;
+                    } else {
+                        continue;
+                    }
+                } else if lane == 2 && pass == 6 && j == 3 {
+                    num = 3;
+                    divisor = 4;
+                } else if lane == 1 && pass == 6 && j == 4 {
+                    num = 5;
+                    divisor = 6;
+                } else if lane == 1 && pass == 5 {
+                    num = 63;
+                    divisor = 64;
+                } else if lane == 2 && pass == 5 {
+                    num = 9;
+                    divisor = 16;
+                } else if lane == 2 && pass == 1 {
+                    num = 1;
+                    divisor = 4;
+                } else if lane == 2 && pass == 0 {
+                    num = 29;
+                    divisor = 48;
+                } else if lane == 3 && pass == 1 {
+                    num = 6;
+                    divisor = 25;
+                } else if lane == 3 && pass == 6 && j == 2 {
+                    // The middle cells take opposite sides of the midpoint.
+                    num = 11;
+                    divisor = 24;
+                } else if lane == 3 && pass == 4 && j == 1 {
+                    num = 205;
+                    divisor = 256;
+                }
+                let part = if i % 2 == 0 { num } else { divisor -% num };
+                if divisor == 0 {
+                    return Err(plain(Error::Shape));
+                }
+                // A 64-bit grid step times 205 can overflow. Preserve the
+                // floor by scaling the quotient and remainder separately.
+                let delta = (step / divisor) *% part +% ((step % divisor) *% part) / divisor;
+                let x = (i as u64) *% step +% delta;
+                let t = observe(&mut s, &p, &base, axis, x, false)?;
+                if s.halted {
+                    return Ok(());
+                }
+                if t != 0 {
+                    put(&mut fresh, Cut { x: x, bit: t })?;
+                    let k = before_cut(&cuts, x);
+                    if k > 0
+                        && k < cuts.len()
+                        && cuts[k - 1].bit == cuts[k].bit
+                        && cuts[k].bit != t {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            order_cell(&mut fresh, start)?;
+            if found {
+                break;
+            }
+        }
+        merge_cuts(&mut cuts, &fresh)?;
+        if transitions(&cuts) != 1 {
+            return Ok(());
+        }
+    }
+    // The two central lanes use the same sorted grid. Keep any
+    // newly revealed transition for the final bisection.
+    let mut fresh: Vec<Cut> = vec_new();
+    for i in 0..128usize {
+        if i % 8 == 3 || i % 8 == 4 {
+            let start = (i as u64) *% step;
+            match split_third(&cuts, start, step, i % 2 == 1) {
+                None => {},
+                Some(x) => {
+                    let bit = observe(&mut s, &p, &base, axis, x, false)?;
+                    if s.halted {
+                        return Ok(());
+                    }
+                    if bit != 0 {
+                        put(&mut fresh, Cut { x: x, bit: bit })?;
+                        let k = before_cut(&cuts, x);
+                        if k > 0
+                            && k < cuts.len()
+                            && cuts[k - 1].bit == cuts[k].bit
+                            && cuts[k].bit != bit {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    merge_cuts(&mut cuts, &fresh)
+}
+
+fn refine_cuts(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    w: u32,
+    root: bool,
+    single: bool,
+    near: bool,
+    search: &mut Sweep,
+    cuts: &mut Vec<Cut>,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // With four changes on one axis and none on the other, probe just
+    // the endpoints of a non-edge nested guard. Two cuts can give at
+    // most one change, so this non-singleton path needs no refinement.
+    if !root && !single && search.four_guards && w >= 16 && !near {
+        let endpoints: [u64; 2] = [0, limit(w)];
+        for side in 0..2usize {
+            let mut x = endpoints[side];
+            let mut t = observe(&mut s, &p, &base, axis, x, false)?;
+            if s.halted {
+                return Ok(());
+            }
+            if t == 0 {
+                // Cached training labels need not carry a comparison bit.
+                x = x ^ 1;
+                t = observe(&mut s, &p, &base, axis, x, false)?;
+                if s.halted {
+                    return Ok(());
+                }
+            }
+            if t != 0 {
+                put(&mut cuts, Cut { x: x, bit: t })?;
+            }
+        }
+        return Ok(());
+    }
+    let edge = if root { 64usize } else { 2usize };
+    let pass = if root { search.pass } else { RootPass::Sparse };
+    let depth = if root {
+        match pass {
+            RootPass::Retry(d) => d,
+            _ => 7u32,
+        }
+    } else if single {
+        3u32
+    } else {
+        2u32
+    };
+    let retry = root && depth > 7;
+    if !retry && (root || cuts.len() == 0) {
+        first_cuts(&mut s, &p, &base, axis, w, edge, depth, pass, &mut search, &mut cuts)?;
+        if s.halted {
+            return Ok(());
+        }
+    }
+    if !root && search.pending && single && transitions(&cuts) == 1 {
+        return Ok(());
+    }
+    if search.refined || w < 16 {
+        return Ok(());
+    }
+    let optional = retry && depth >= 11;
+    if optional {
+        let cost = if depth == 12 { 4096usize } else { 1024usize };
+        if search.extra < cost {
+            return Ok(());
+        }
+        search.extra -= cost;
+    }
+    let max = limit(w);
+    let begin = if retry { depth as usize } else { (depth as usize) +% 1 };
+    if begin > 12 {
+        return Err(plain(Error::Shape));
+    }
+    let short = root && !retry && transitions(&cuts) == 2;
+    let end = if short { 10usize } else if depth == 12 { 13usize } else { 12usize };
+    if begin > end {
+        return Err(plain(Error::Shape));
+    }
+    for level in begin..end {
+        let parts = if level == 12 { 2usize } else { 1usize };
+        if level != depth as usize {
+            let changes = transitions(&cuts);
+            if changes != 2 && !(single && changes == 1) {
+                break;
+            }
+            search.refined = true;
+            if !root && changes == 1 && level > 7 {
+                inner_cuts(&mut s, &p, &base, axis, w, &mut cuts)?;
+                if s.halted {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        if level == 0 || level > 12 || w < 16 || w > 64 {
+            return Err(plain(Error::Shape));
+        }
+        let shift = w -% (level as% u32) +% 1;
+        if shift >= 64 {
+            return Err(plain(Error::Shape));
+        }
+        let step = 1u64 <<% shift;
+        let mut fresh: Vec<Cut> = vec_new();
+        let cells = 1usize <<% ((level - 1) as u32);
+        let mut found = false;
+        // A real bracket always has a nonzero right endpoint index.
+        let mut revealed = 0usize;
+        for i in 0..cells {
+            // The neighboring landmarks already bracket these quarters
+            // in the short pass. Skip both directions of the reflection.
+            if short && level == 9 && (i % 32 == 5 || i % 32 == 9 || i % 32 == 22 || i % 32 == 26) {
+                continue;
+            }
+            for part in 0..parts {
+                let offset = if level == 12 {
+                    // Offset the two extreme cells of each eight-cell block.
+                    let num = if part == 0 {
+                        if i % 8 == 6 {
+                            if i / 8 % 8 == 0 { 11u64 } else { 7u64 }
+                        } else if i % 8 != 7 {
+                            10u64
+                        } else if i / 8 % 4 == 0 {
+                            3u64
+                        } else {
+                            2u64
+                        }
+                    } else if i % 8 == 0 {
+                        if i / 8 % 4 == 3 { 29u64 } else { 30u64 }
+                    } else if i % 8 == 1 {
+                        if i / 8 % 8 == 7 { 21u64 } else { 25u64 }
+                    } else {
+                        22u64
+                    };
+                    (step / 32) *% num
+                } else if short && level == 9 && (i % 32 == 2 || i % 32 == 14 || i % 32 == 18) {
+                    (step / 32) *% 18
+                } else if short && level == 9 && (i % 32 == 13 || i % 32 == 17 || i % 32 == 29) {
+                    (step / 32) *% 14
+                } else {
+                    step / 2
+                };
+                let x = (i as u64) *% step +% offset;
+                if x < edge as u64 || x > max -% (edge as u64) {
+                    continue;
+                }
+                let t = observe(&mut s, &p, &base, axis, x, optional)?;
+                if s.halted {
+                    return Ok(());
+                }
+                if t != 0 {
+                    put(&mut fresh, Cut { x: x, bit: t })?;
+                    // The bracket is computed on the grid before this level.
+                    let j = before_cut(&cuts, x);
+                    if j > 0
+                        && j < cuts.len()
+                        && cuts[j - 1].bit == cuts[j].bit
+                        && cuts[j].bit != t {
+                        // A retry needs two distinct brackets. The final
+                        // two samples in a cell may split the same one.
+                        if level != depth as usize || revealed != 0 && revealed != j {
+                            found = true;
+                            break;
+                        }
+                        revealed = j;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        merge_cuts(&mut cuts, &fresh)?;
+    }
+    let changes = transitions(&cuts);
+    if root && (search.refined || optional) && (changes == 2 || single && changes == 1) {
+        search.refined = true;
+        reveal(&mut s, &p, &base, axis, w, depth, changes == 1, search.extra, &mut cuts)?;
+    }
+    Ok(())
+}
+
+// A small fixed coordinate makes a small nested guard more likely.
+fn near_word_edge(base: &[u64], widths: &[u32], fixed: u32) -> bool {
+    for k in 0..widths.len() {
+        if k >= base.len() || k >= 6 {
+            return false;
+        }
+        if widths[k] >= 16 && (fixed & (1u32 <<% (k as u32))) != 0 {
+            let max = limit(widths[k]);
+            if base[k] <= 65 || max -% base[k] <= 65 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn bit_changes(
+    s: &mut Study,
+    p: &Program,
+    base: &[u64],
+    axis: usize,
+    fixed: u32,
+    w: u32,
+    near: bool,
+    search: &Sweep,
+    cuts: &[Cut],
+    a: &mut Anchors,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..cuts.len() {
+        if i == 0 {
+            continue;
+        }
+        let start = cuts[i - 1].bit;
+        if cuts[i].bit == start {
+            continue;
+        }
+        let mut lo = cuts[i - 1].x;
+        let mut hi = cuts[i].x;
+        if fixed == 0 && lo >= search.low && hi <= search.high {
+            match search.pass {
+                RootPass::Deferred => {
+                    continue;
+                },
+                _ => {},
+            }
+        }
+        if near && w >= 16 {
+            let pivot = if lo < 65 { 65u64 } else { limit(w) -% 65 };
+            if lo < pivot && pivot < hi {
+                let bit = observe(&mut s, &p, &base, axis, pivot, false)?;
+                if s.halted {
+                    return Ok(());
+                }
+                // A training row can lack a comparison bit. In that case
+                // keep the original bracket for ordinary bisection.
+                if bit != 0 {
+                    if bit == start {
+                        lo = pivot;
+                    } else {
+                        hi = pivot;
+                    }
+                }
+            }
+        }
+        for step in 0..4096usize {
+            if hi <= lo || hi - lo <= 1 {
+                break;
+            }
+            let mid = lo +% (hi - lo) / 2;
+            let tries: [u64; 3] = [mid, mid -% 1, mid +% 1];
+            let mut progress = false;
+            for k in 0..3usize {
+                let x = tries[k];
+                if x <= lo || x >= hi {
+                    continue;
+                }
+                let bit = observe(&mut s, &p, &base, axis, x, false)?;
+                if s.halted {
+                    return Ok(());
+                }
+                if bit == 0 {
+                    anchor_at(&mut a, &base, fixed, axis, x, true)?;
+                    continue;
+                }
+                if bit == start {
+                    lo = x;
+                } else {
+                    hi = x;
+                }
+                progress = true;
+                break;
+            }
+            if !progress {
+                break;
+            }
+        }
+        anchor_at(&mut a, &base, fixed, axis, lo, true)?;
+        anchor_at(&mut a, &base, fixed, axis, hi, true)?;
+    }
+    Ok(())
+}
+
+fn bit_feedback(s: &mut Study, p: &Program, widths: &[u32], attempts: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    if !regular(&widths) {
+        return Ok(());
+    }
+    let early = s.hits.len() > 0;
+    let mut a = Anchors { rows: vec_new(), fixed: vec_new(), changed: false };
+    let mut origin: Vec<u64> = vec_new();
+    let mut roots: Vec<Vec<Cut>> = vec_new();
+    for i in 0..widths.len() {
+        put(&mut origin, limit(widths[i]) / 7)?;
+        let cuts: Vec<Cut> = vec_new();
+        put(&mut roots, cuts)?;
+    }
+    put(&mut a.rows, origin)?;
+    put(&mut a.fixed, 0u32)?;
+    let available = s.budget(attempts);
+    s.allowance = cap_at(available, 4096);
+    s.halted = false;
+    if s.allowance > available {
+        return Err(plain(Error::Shape));
+    }
+    let mut search = Sweep {
+        extra: cap_at(available - s.allowance, 30720),
+        pass: RootPass::Sparse,
+        refined: false,
+        four_guards: false,
+        can_defer: !early && widths.len() == 2 && s.allowance == 4096,
+        pending: false,
+        axis: 0,
+        low: 0,
+        high: 0,
+    };
+    let first_hits = s.new_hits;
+    let mut resume: usize = 0;
+    let mut saved: Vec<Cut> = vec_new();
+    let mut next: usize = 0;
+    // 32 anchors, eight flat passes and at most one deferred pair.
+    for round in 0..42usize {
+        if next >= a.rows.len() {
+            break;
+        }
+        if next >= a.fixed.len() {
+            return Err(plain(Error::Shape));
+        }
+        let fixed = a.fixed[next];
+        let base = cloned::<u64>(&a.rows[next])?;
+        let root = fixed == 0;
+        let near = near_word_edge(&base, &widths, fixed);
+        let seen = s.new_hits;
+        let sparse = match search.pass {
+            RootPass::Sparse => true,
+            _ => false,
+        };
+        a.changed = false;
+        next = next +% 1;
+        for axis in 0..widths.len() {
+            if axis >= 6 || axis >= roots.len() {
+                return Err(plain(Error::Shape));
+            }
+            let w = widths[axis];
+            if (fixed & (1u32 <<% (axis as u32))) != 0 || root && !sparse && w < 16 {
+                continue;
+            }
+            if root && axis != search.axis {
+                match search.pass {
+                    RootPass::Deferred => {
+                        continue;
+                    },
+                    _ => {},
+                }
+            }
+            let resumed = resume != 0 && resume == next;
+            let single = if root {
+                early
+            } else if resumed {
+                a.rows.len() <= 5
+            } else {
+                a.rows.len() <= 3
+            };
+            let mut cuts: Vec<Cut> = vec_new();
+            if root {
+                cuts = mem_replace(&mut roots[axis], vec_new());
+            } else if resumed {
+                cuts = mem_replace(&mut saved, vec_new());
+                resume = 0;
+            }
+            refine_cuts(&mut s, &p, &base, axis, w, root, single, near, &mut search, &mut cuts)?;
+            if s.halted {
+                return Ok(());
+            }
+            if !root && single && search.pending && transitions(&cuts) == 1 {
+                // Resume the outer grid before refining a lone inner
+                // transition. Both entries preserve their fixed masks.
+                if a.rows.len() == 0 {
+                    return Err(plain(Error::Shape));
+                }
+                search.pending = false;
+                search.pass = RootPass::Deferred;
+                let first = cloned::<u64>(&a.rows[0])?;
+                put(&mut a.rows, first)?;
+                put(&mut a.fixed, 0u32)?;
+                let later = cloned::<u64>(&base)?;
+                put(&mut a.rows, later)?;
+                put(&mut a.fixed, fixed)?;
+                resume = a.rows.len();
+                saved = mem_replace(&mut cuts, vec_new());
+                continue;
+            }
+            bit_changes(&mut s, &p, &base, axis, fixed, w, near, &search, &cuts, &mut a)?;
+            if s.halted {
+                return Ok(());
+            }
+            if root {
+                if axis >= roots.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let retry = match search.pass {
+                    RootPass::Retry(_) => true,
+                    _ => false,
+                };
+                let follow = retry && transitions(&cuts) >= 4;
+                roots[axis] = cuts;
+                if follow {
+                    break;
+                }
+            }
+        }
+        if root && a.changed && widths.len() == 2 {
+            if roots.len() != 2 {
+                return Err(plain(Error::Shape));
+            }
+            let left = transitions(&roots[0]);
+            let right = transitions(&roots[1]);
+            search.four_guards = left == 4 && right == 0 || left == 0 && right == 4;
+        }
+        // Only fresh disagreements count. A label already in the
+        // cache cannot suppress the remaining outer probes.
+        if next == a.rows.len() && search.pending && s.new_hits -% first_hits < 3 {
+            if a.rows.len() == 0 {
+                return Err(plain(Error::Shape));
+            }
+            search.pending = false;
+            search.pass = RootPass::Deferred;
+            let first = cloned::<u64>(&a.rows[0])?;
+            put(&mut a.rows, first)?;
+            put(&mut a.fixed, 0u32)?;
+        }
+        if next == a.rows.len() && root && !a.changed && s.new_hits == seen {
+            match next_pass(search.pass) {
+                Some(pass) => {
+                    search.pass = pass;
+                },
+                None => {
+                    return Ok(());
+                },
+            }
+            next = 0;
+        }
+    }
+    Ok(())
+}
+/// Report the first incompatible value even if the rest of the array is malformed.
+/// Each preceding scalar contributes exactly one node.
+fn probe_shape(bytes: &[u8], data: &Value, b: &mut Buffer) -> bool
+    uses alloc
+{
+    if data.nodes.len() == 0 {
+        return true;
+    }
+    if cmd_value::tag(&data, 0) != 7 {
+        cmd_table::wrong(&bytes, &data, 0, cmd_rows::beginning(&bytes), "a sequence", &mut b);
+        return false;
+    }
+    for k in 1..data.nodes.len() {
+        if cmd_value::unsigned(&data, k) == None {
+            let at = cmd_table::entry_at(&bytes, cmd_rows::beginning(&bytes), k - 1);
+            cmd_rows::refused(&bytes, &data, k, at, "u64", &mut b);
+            return false;
+        }
+    }
+    true
+}
+
+fn probe_file(path: &[u8]) -> Result<Vec<u64>, Failure>
+    uses io, alloc
+{
+    let contents = match cmd_host::read(&path, 4096) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let bytes = match contents {
+        Contents::Bytes(v) => v,
+        Contents::Over => {
+            return Err(refuse(Error::Limit, "--probe-values exceeds 4 KiB"));
+        }
+        Contents::Failed(cause) => {
+            let mut b = Buffer::new();
+            b.text("cannot read --probe-values ");
+            b.text(&path);
+            b.text(": ");
+            b.text(&cause);
+            return Err(learn_failure::described(Error::Domain, b));
+        }
+    };
+    let data = match cmd_json::parse(&bytes, 4097) {
+        Ok(v) => v,
+        Err(why) => {
+            let mut b = Buffer::new();
+            b.text("--probe-values requires a JSON array of u64 values: ");
+            let prefix = cmd_json::start(&bytes, 4097);
+            let fine = probe_shape(&bytes, &prefix.value, &mut b);
+            if fine {
+                cmd_json::explain(&bytes, why, &mut b);
+            }
+            return Err(learn_failure::described(Error::Domain, b));
+        }
+    };
+    let mut b = Buffer::new();
+    b.text("--probe-values requires a JSON array of u64 values: ");
+    let fine = probe_shape(&bytes, &data, &mut b);
+    if !fine {
+        return Err(learn_failure::described(Error::Domain, b));
+    }
+    let n = count(&data, 0);
+    let mut out: Vec<u64> = vec_new();
+    let mut k: usize = 1;
+    for i in 0..n {
+        let x = match cmd_value::unsigned(&data, k) {
+            Some(v) => v,
+            None => {
+                return Err(
+                    refuse(Error::Domain, "--probe-values requires a JSON array of u64 values"),
+                );
+            }
+        };
+        if n <= 64 {
+            distinct_word(&mut out, x)?;
+        }
+        k = after(&data, k);
+    }
+    if n == 0 || n > 64 || n != out.len() {
+        return Err(refuse(Error::Domain, "--probe-values requires 1 to 64 distinct u64 values"));
+    }
+    Ok(out)
+}
+
+// Candidate order is observable. Exclude values outside each field's
+// domain, then use mixed radix order, with the last field varying fastest.
+fn combinations(s: &mut Study, p: &Program, widths: &[u32], values: &[u64]) -> Result<
+    Repair,
+    Failure,
+>
+    uses io, alloc
+{
+    let budget = s.budget(s.capacity);
+    if values.len() == 0 || widths.len() == 0 || widths.len() > 6 || budget == 0 {
+        return Ok(Repair::Absent);
+    }
+    let mut axes: Vec<Vec<u64>> = vec_new();
+    let mut product: usize = 1;
+    for j in 0..widths.len() {
+        let mut axis: Vec<u64> = vec_new();
+        let w = widths[j];
+        if w == 1 {
+            put(&mut axis, 0u64)?;
+            put(&mut axis, 1u64)?;
+        } else {
+            for i in 0..values.len() {
+                if values[i] > 0 && values[i] <= limit(w) {
+                    put(&mut axis, values[i])?;
+                }
+            }
+            if axis.len() < 64 {
+                put(&mut axis, 0u64)?;
+            }
+        }
+        product = cap_at(product *% axis.len(), 4096);
+        put(&mut axes, axis)?;
+    }
+    let attempts = cap_at(product, budget);
+    let mut row = made(widths.len(), 0u64)?;
+    for i in 0..attempts {
+        let mut index = i;
+        for k in 0..widths.len() {
+            let j = widths.len() - k - 1;
+            if j >= axes.len() || j >= row.len() {
+                return Err(plain(Error::Shape));
+            }
+            let radix = axes[j].len();
+            if radix == 0 {
+                return Err(plain(Error::Shape));
+            }
+            let at = index % radix;
+            if at >= axes[j].len() {
+                return Err(plain(Error::Shape));
+            }
+            row[j] = axes[j][at];
+            index = index / radix;
+        }
+        s.visit(&p, &row, 0)?;
+    }
+    let hits = cloned::<usize>(&s.hits)?;
+    if attempts > budget {
+        return Err(plain(Error::Shape));
+    }
+    let ok = isolated(&mut s, &p, &widths, &hits, budget - attempts)?;
+    if ok {
+        return Ok(Repair::Points(hits.len()));
+    }
+    Ok(Repair::Absent)
+}
+#[derive(Copy)]
+struct Known {
+    width: u32,
+    word: u64,
+}
+
+#[derive(Copy)]
+struct Binding {
+    local: u64,
+    value: Known,
+    parent: usize,
+}
+
+fn resolve(bindings: &[Binding], live: usize, tag: u64, value: u64) -> Option<Known> {
+    if tag == 8 || tag == 16 || tag == 32 || tag == 64 {
+        return Some(Known { width: tag as% u32, word: value });
+    }
+    if tag != 1 {
+        return None;
+    }
+    let mut at = live;
+    while at > 0
+        decreases at
+    {
+        if at > bindings.len() {
+            return None;
+        }
+        let b = bindings[at - 1];
+        if b.local == value {
+            return Some(b.value);
+        }
+        if b.parent >= at {
+            return None;
+        }
+        at = b.parent;
+    }
+    None
+}
+
+fn constant_value(
+    tag: u64,
+    a: Option<Known>,
+    b: Option<Known>,
+    dest: u64,
+    wrap: u64,
+) -> Option<Known> {
+    let x = a?;
+    if tag == 3 {
+        return Some(x);
+    }
+    if tag == 4 {
+        if dest != 8 && dest != 16 && dest != 32 && dest != 64 {
+            return None;
+        }
+        let width = dest as% u32;
+        if wrap == 0 && x.word > limit(width) {
+            return None;
+        }
+        return Some(Known { width: width, word: x.word & limit(width) });
+    }
+    if tag == 5 {
+        return Some(Known { width: x.width, word: !x.word & limit(x.width) });
+    }
+    if tag < 10 || tag > 23 {
+        return None;
+    }
+    let ops: [BinOp; 14] = [
+        BinOp::Add,
+        BinOp::Sub,
+        BinOp::Mul,
+        BinOp::AddWrap,
+        BinOp::SubWrap,
+        BinOp::MulWrap,
+        BinOp::Div,
+        BinOp::Rem,
+        BinOp::Shl,
+        BinOp::ShlWrap,
+        BinOp::Shr,
+        BinOp::BitAnd,
+        BinOp::BitOr,
+        BinOp::BitXor,
+    ];
+    let i = (tag - 10) as usize;
+    if i >= 14 {
+        return None;
+    }
+    let ty = learn_induction_operators::integer(x.width)?;
+    let y = b?;
+    let answer = learn_induction_program::apply(
+        Op::Binary(ops[i], ty),
+        x.width,
+        Some(x.word),
+        Some(y.word),
+        None,
+    )?;
+    Some(Known { width: x.width, word: answer })
+}
+
+fn little_word(bytes: &[u8], offset: usize) -> Result<u64, Failure> {
+    let mut n: u64 = 0;
+    for i in 0..8usize {
+        let at = offset +% i;
+        if at < offset || at >= bytes.len() {
+            return Err(plain(Error::Shape));
+        }
+        n = n | ((bytes[at] as u64) <<% ((i * 8) as u32));
+    }
+    Ok(n)
+}
+
+fn suggested(values: &mut Vec<u64>, known: Option<Known>) -> Result<(), Failure>
+    uses alloc
+{
+    if values.len() >= 32 {
+        return Ok(());
+    }
+    match known {
+        Some(k) => distinct_word(&mut values, k.word),
+        None => Ok(()),
+    }
+}
+
+// Constant propagation is scoped to the given executable block. On exit
+// restore its incoming bindings so facts never leak across sibling arms.
+fn comparison_values() -> Result<Vec<u64>, Failure>
+    uses io, alloc
+{
+    let bytes = match cmd_teach::guidance() {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    if bytes.len() % 48 != 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut bindings: Vec<Binding> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    let mut parents: [usize; 64] = [0; 64];
+    let mut depth: usize = 0;
+    let mut live: usize = 0;
+    for i in 0..(bytes.len() / 48) {
+        let at = i *% 48;
+        let tag = little_word(&bytes, at)?;
+        if tag == 1 {
+            if depth >= 64 {
+                return Err(plain(Error::Shape));
+            }
+            parents[depth] = live;
+            depth += 1;
+            continue;
+        }
+        if depth == 0 || depth > 64 {
+            return Err(plain(Error::Shape));
+        }
+        if tag == 2 {
+            depth -= 1;
+            live = parents[depth];
+            continue;
+        }
+        let dst = little_word(&bytes, at +% 8)?;
+        let left = little_word(&bytes, at +% 16)?;
+        let x = little_word(&bytes, at +% 24)?;
+        let right = little_word(&bytes, at +% 32)?;
+        let y = little_word(&bytes, at +% 40)?;
+        let a = resolve(&bindings, live, left, x);
+        let b = resolve(&bindings, live, right, y);
+        if tag == 6 || tag >= 24 && tag <= 29 {
+            suggested(&mut values, a)?;
+            if tag != 6 {
+                suggested(&mut values, b)?;
+            }
+        } else if dst != u64::MAX {
+            match constant_value(tag, a, b, right, y) {
+                Some(v) => {
+                    put(&mut bindings, Binding { local: dst, value: v, parent: live })?;
+                    live = bindings.len();
+                }
+                None => {}
+            }
+        }
+    }
+    if depth != 0 {
+        return Err(plain(Error::Shape));
+    }
+    Ok(values)
+}
+fn checked_fit(
+    l: &Layout,
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    rank: Ranking,
+    mode: Checks,
+    cap: usize,
+    values: &[u64],
+) -> Result<Ranked, Failure>
+    uses io, alloc
+{
+    let mut bits: usize = 0;
+    for i in 0..l.widths.len() {
+        if bits <= 16 {
+            bits = bits + l.widths[i] as usize;
+        }
+    }
+    if mode == Checks::Exhaustive && bits > 16 {
+        return Err(
+            refuse(
+                Error::Domain,
+                "exhaustive counterexamples require at most 16 input bits (work=0, candidates=0, peak_classes=0, rounds=0, fallbacks=0, queries=0, checked=0, found=0)",
+            ),
+        );
+    }
+    if l.widths.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let max_rows: usize = 16777216 / l.widths.len();
+    let mut start = Study {
+        layout: copied(&l)?,
+        index: Index::new(),
+        labels: vec_new(),
+        raw: false,
+        allowance: 0,
+        revisit: 4096,
+        halted: false,
+        mode: mode,
+        traces: vec_new(),
+        request: false,
+        last: 0,
+        hits: vec_new(),
+        wrong: false,
+        new_hits: 0,
+        initial: 0,
+        capacity: if cap < max_rows { cap } else { max_rows },
+        different: false,
+        shifts: vec_new(),
+    };
+    for i in 0..rows.len() {
+        if i >= labels.len() {
+            return Err(plain(Error::Shape));
+        }
+        start.remember(&rows[i], labels[i])?;
+    }
+    start.initial = start.labels.len();
+    let mut teacher = Observed { study: Some(start) };
+    let mut chosen = learn_induction::ranked(
+        &rows,
+        &l.widths,
+        &labels,
+        l.answer,
+        rank,
+        &mut teacher,
+    )?;
+    let observed = mem_replace(&mut teacher.study, None);
+    let mut study = match observed {
+        Some(s) => s,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    let mut report = Coverage {
+        mode: mode,
+        checked: 0,
+        queries: 0,
+        found: 0,
+        exhaustive: false,
+        grid_side: 0,
+        corrections: 0,
+        refits: 0,
+        feedback_queries: 0,
+        feedback_found: 0,
+        opaque_queries: 0,
+        opaque_found: 0,
+        range_guards: 0,
+        shift_guards: 0,
+        query_limit: cap,
+        guidance_values: 0,
+        guided_queries: 0,
+        guided_found: 0,
+        value_queries: 0,
+        value_found: 0,
+    };
+    let prior = study.calls();
+    let mut side: usize = 0;
+    let explore = mode == Checks::Opaque || mode == Checks::Feedback || mode == Checks::Bit;
+    let mut repair = Repair::Absent;
+    let enumerate = mode != Checks::Boundary && bits <= 16;
+    if enumerate {
+        grid(&mut study, &l.widths, 0, 1usize <<% (bits as% u32))?;
+    } else {
+        let staged = staged_probes(mode, &l.widths, rows.len());
+        boundary_cases(&mut study, &chosen.program, &l.widths, &rows, staged)?;
+        if mode != Checks::Boundary {
+            related_cases(&mut study, &chosen.program, &l.widths, &rows, staged)?;
+            // A common relationship can produce many misses. Check the
+            // other contexts before spending the bit budget.
+            let deferred = staged && !study.different;
+            if staged && study.different {
+                boundary_cases(&mut study, &chosen.program, &l.widths, &rows, false)?;
+                related_cases(&mut study, &chosen.program, &l.widths, &rows, false)?;
+            }
+            if study.hits.len() <= 4 && mode == Checks::Guided {
+                let candidates = comparison_values()?;
+                let before = study.calls();
+                let found = study.new_hits;
+                report.guidance_values = candidates.len();
+                repair = combinations(&mut study, &chosen.program, &l.widths, &candidates)?;
+                report.guided_queries = study.calls() -% before;
+                report.guided_found = study.new_hits -% found;
+            } else if study.hits.len() <= 4 && values.len() > 0 {
+                let before = study.calls();
+                let found = study.new_hits;
+                repair = combinations(&mut study, &chosen.program, &l.widths, &values)?;
+                report.value_queries = study.calls() -% before;
+                report.value_found = study.new_hits -% found;
+            }
+            if (mode == Checks::Bit || mode == Checks::Feedback) && study.hits.len() <= 4 {
+                let start_calls = study.calls();
+                let start_hits = study.new_hits;
+                study.raw = true;
+                if mode == Checks::Bit {
+                    study.request = true;
+                    let attempts = study.capacity;
+                    bit_feedback(&mut study, &chosen.program, &l.widths, attempts)?;
+                    study.request = false;
+                } else {
+                    feedback(&mut study, &chosen.program, &l.widths)?;
+                }
+                study.raw = false;
+                report.feedback_queries = study.calls() -% start_calls;
+                report.feedback_found = study.new_hits -% start_hits;
+            }
+            // A label-only miss can still be waiting at a training neighbour.
+            // Only four bit discoveries can fill the correction budget here.
+            let full = report.feedback_found == 4 && study.hits.len() <= 4;
+            if deferred && !full {
+                // A deferred probe can find a guard that the first sweep
+                // reached too. Compare the label again even on a cache hit.
+                let prior_difference = study.different;
+                study.different = false;
+                boundary_cases(&mut study, &chosen.program, &l.widths, &rows, false)?;
+                related_cases(&mut study, &chosen.program, &l.widths, &rows, false)?;
+                let late_hit = study.different;
+                study.different = prior_difference || late_hit;
+                let attempts = study.budget(study.revisit);
+                if late_hit && study.hits.len() <= 2 && attempts > 0 {
+                    let before = study.calls();
+                    let found = study.new_hits;
+                    study.raw = true;
+                    study.request = true;
+                    bit_feedback(&mut study, &chosen.program, &l.widths, attempts)?;
+                    study.request = false;
+                    study.raw = false;
+                    report.feedback_queries = report.feedback_queries +% (study.calls() -% before);
+                    report.feedback_found = report.feedback_found +% (study.new_hits -% found);
+                }
+            }
+            let needs_local = match repair {
+                Repair::Absent => true,
+                _ => false,
+            };
+            if explore && needs_local {
+                let before = study.calls();
+                let found = study.new_hits;
+                repair = opaque(&mut study, &chosen.program, &l.widths, &rows)?;
+                report.opaque_queries = study.calls() -% before;
+                report.opaque_found = study.new_hits -% found;
+            }
+            if !study.different {
+                let left = study.budget(cap);
+                side = compact_side(&l.widths, left);
+                if side > 0 {
+                    grid(&mut study, &l.widths, side, volume(&l.widths, side, left))?;
+                }
+            }
+        }
+    }
+    let calls = study.calls();
+    if calls < prior {
+        return Err(plain(Error::Shape));
+    }
+    let checked = study.labels.len();
+    let exhaustive = enumerate || bits <= 16 && checked == 1usize <<% (bits as% u32);
+    let ids = discrepancies(&study, &chosen.program)?;
+    let mut corrected: usize = 0;
+    let mut refits: usize = 0;
+    if ids.len() > 0 {
+        let mut points = false;
+        match repair {
+            Repair::Points(n) => {
+                points = n == ids.len();
+            }
+            Repair::Range(q) => {
+                match ranged(&chosen.program, &study, q)? {
+                    Some(program) => {
+                        chosen.program = program;
+                        report.range_guards = 1;
+                    }
+                    None => {}
+                }
+            }
+            Repair::Absent => {}
+        }
+        if explore && report.range_guards == 0 {
+            match shifted(&chosen.program, &study, &l.widths, &ids, report.feedback_found)? {
+                Some(program) => {
+                    chosen.program = program;
+                    report.shift_guards = 1;
+                }
+                None => {}
+            }
+        }
+        if report.range_guards > 0 || report.shift_guards > 0 {
+            // Both guarded paths already checked every retained label.
+        } else if bits >= 8
+            && ids.len() <= 4
+            && (exhaustive || points || separated(&study, &ids, side)) {
+            for i in 0..ids.len() {
+                if i >= ids.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let id = ids[i];
+                point(&mut chosen.program, &study, id)?;
+            }
+            if !all_agree(&chosen.program, &study)? {
+                return Err(refuse(Error::Domain, "counterexample correction failed verification"));
+            }
+            corrected = ids.len();
+        } else {
+            chosen = rebuild(&study, &rows, &labels, chosen.stats)?;
+            refits = 1;
+        }
+    }
+    chosen.program.queries = calls;
+    report.checked = checked;
+    report.queries = calls - prior;
+    report.found = ids.len();
+    report.exhaustive = exhaustive;
+    report.grid_side = side;
+    report.corrections = corrected;
+    report.refits = refits;
+    if values.len() > 0 {
+        let mut bytes: Vec<u8> = vec_new();
+        words(&values, &mut bytes)?;
+        let mut digest = Buffer::new();
+        digest.text("sha256:");
+        cmd_sha256::put_hash("", &bytes, &mut digest);
+        chosen.probe_digest = closed(digest)?;
+        chosen.probe_count = values.len();
+    }
+    chosen.coverage = Some(report);
+    Ok(chosen)
+}
+
+fn copied(l: &Layout) -> Result<Layout, Failure>
+    uses alloc
+{
+    let widths = learn_failure::cloned::<u32>(&l.widths)?;
+    let ends = learn_failure::cloned::<usize>(&l.ends)?;
+    Ok(Layout { widths: widths, ends: ends, answer: l.answer })
+}
+
+/// A fitted model, and the search that found it if there was one.
+struct Learned {
+    model: Model,
+    search: Option<Report>,
+}
+
+/// The model and the report of a search. Neither can be moved out of the pair, so both are
+/// exchanged for empty ones.
+fn taken(pair: (Model, Report)) -> Learned {
+    let mut pair = pair;
+    let model = mem_replace(&mut pair.0, Model::BitTree(Forest { trees: vec_new() }));
+    let blank = Report {
+        training_rows: 0,
+        validation_rows: 0,
+        numeric_columns: vec_new(),
+        trials: vec_new(),
+        selected: 0,
+    };
+    let report = mem_replace(&mut pair.1, blank);
+    Learned { model: model, search: Some(report) }
+}
+
+fn fitted(
+    l: &Layout,
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    how: Method,
+    objective: Objective,
+    values: &[u64],
+) -> Result<Learned, Failure>
+    uses io, alloc
+{
+    let bits = l.answer;
+    let own = copied(&l)?;
+    let mut teacher = Asked { layout: Some(own) };
+    let model = match how {
+        Method::Automatic => {
+            let done = learn_wide::search(&rows, &l.widths, &labels, bits, objective);
+            return match done {
+                Ok(pair) => Ok(taken(pair)),
+                Err(e) => Err(e),
+            };
+        }
+        Method::BitTree => {
+            let f = learn_bit_tree::fit(&rows, &l.widths, &labels, bits)?;
+            Model::BitTree(f)
+        }
+        Method::Discover => {
+            let g = learn_discover::learn(&rows, &l.widths, &labels, bits)?;
+            Model::Graph(g)
+        }
+        Method::Representation => {
+            let m = learn_representation::learn(&rows, &l.widths, &labels, bits, &mut teacher)?;
+            Model::Expansion(m)
+        }
+        Method::Induce(ranking, mode, cap) => {
+            if mode == Checks::Off {
+                let m = learn_induction::ranked(
+                    &rows,
+                    &l.widths,
+                    &labels,
+                    bits,
+                    ranking,
+                    &mut teacher,
+                )?;
+                Model::Ranked(m)
+            } else {
+                let m = checked_fit(&l, &rows, &labels, ranking, mode, cap, &values)?;
+                Model::Ranked(m)
+            }
+        }
+        Method::Memory => {
+            let m = learn_memory::learn(&rows, &l.widths, &labels, bits, &mut teacher)?;
+            Model::Memory(m)
+        }
+    };
+    Ok(Learned { model: model, search: None })
+}
+
+/// Draw the rows, ask for their results and learn from them.
+fn trained(l: &Layout, samples: usize, how: Method, objective: Objective, values: &[u64]) -> Result<
+    Learned,
+    Failure,
+>
+    uses io, alloc
+{
+    let packed = match how {
+        Method::Representation => false,
+        Method::Induce(_, _, _) => false,
+        Method::Memory => false,
+        _ => true,
+    };
+    if !fits(&l, samples, packed) {
+        let e = refuse(
+            Error::Limit,
+            "wide record learning exceeds the input or sample budget; reduce --samples",
+        );
+        return Err(e);
+    }
+    let mut state = TRAIN;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..samples {
+        let row = draw(&l, &mut state, false)?;
+        put(&mut rows, row)?;
+    }
+    let size = batch(&l);
+    let mut labels: Vec<u64> = vec_new();
+    let mut from: usize = 0;
+    let all = rows.len();
+    while from < all
+        invariant from <= all && all == rows.len() && size >= 1 && size <= 256
+        decreases all - from
+    {
+        let to: usize = if all - from > size { from + size } else { all };
+        let some = labelled(&l, &rows[from..to])?;
+        learn_failure::join::<u64>(&mut labels, &some)?;
+        from = to;
+    }
+    fitted(&l, &rows, &labels, how, objective, &values)
+}
+
+/// All that a report and a body need.
+struct Wide {
+    layout: Layout,
+    found: Learned,
+    /// The rows that were drawn for the fit.
+    samples: usize,
+    /// The names of the columns in the report and in a body.
+    names: Vec<Vec<u8>>,
+    code: Vec<Vec<u8>>,
+    /// A start for local names that no parameter has.
+    prefix: Vec<u8>,
+    proved: bool,
+}
+
+fn begins(s: &[u8], start: &[u8]) -> bool {
+    if s.len() < start.len() {
+        return false;
+    }
+    for i in 0..start.len()
+        invariant start.len() <= s.len()
+    {
+        if s[i] != start[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The names of the parameters.
+fn parameters(v: &Value) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let f = need(&v, 0, "function")?;
+    let params = need(&v, f, "params")?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = after_head(params);
+    for i in 0..count(&v, params) {
+        let label = need(&v, at, "name")?;
+        let mut b = Buffer::new();
+        put_contents(&v, label, &mut b);
+        let name = closed(b)?;
+        put(&mut out, name)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+fn prefix(names: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut longest: usize = 0;
+    for i in 0..names.len() {
+        if names[i].len() > longest {
+            longest = names[i].len();
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("learn");
+    // A start that is longer than every name is free.
+    for turn in 0..longest {
+        let mut taken = false;
+        for i in 0..names.len() {
+            taken = taken || begins(&names[i], &b.data);
+        }
+        if taken {
+            b.byte(95);
+        }
+    }
+    closed(b)
+}
+
+/// Learn a model and collect what its body and its report need.
+fn prepared(path: &[u8], o: &Options, v: &Value, proved: bool) -> Result<Wide, Failure>
+    uses io, alloc
+{
+    let l = layout(&v)?;
+    let how = method(&o);
+    let samples: usize = match o.samples {
+        Some(n) => if n <= 65536 { n as usize } else { 0 },
+        None => 0,
+    };
+    let mut values: Vec<u64> = vec_new();
+    if o.probe_values > 0 {
+        values = probe_file(&path)?;
+    }
+    let found = trained(&l, samples, how, o.objective, &values)?;
+    let plain_names = names(&v, false)?;
+    let code = names(&v, true)?;
+    let given = parameters(&v)?;
+    let start = prefix(&given)?;
+    Ok(
+        Wide {
+            layout: l,
+            found: found,
+            samples: samples,
+            names: plain_names,
+            code: code,
+            prefix: start,
+            proved: proved,
+        },
+    )
+}
+
+pub fn records(path: &[u8], o: &Options, job: Option<Job>, task: Task) -> Result<(), Error> {
+    let done = match job {
+        Some(j) => learned(&path, &o, &j, task),
+        None => Err(Error::Io(-5)),
+    };
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(cmd_host::broken(e)),
+    }
+}
+
+fn learned(path: &[u8], o: &Options, j: &Job, task: Task) -> Result<(), Error>
+    uses io, alloc
+{
+    if o.native == Some(true) {
+        let shaped = layout(&j.described);
+        return match shaped {
+            Ok(_) => fail("wide records do not support --selection native"),
+            Err(f) => stop(f),
+        };
+    }
+    let made = prepared(&path, &o, &j.described, task.proved);
+    let w = match made {
+        Ok(w) => w,
+        Err(f) => {
+            if f.kind == Error::Io(-5) {
+                return Err(Error::Io(-5));
+            }
+            return stop(f);
+        }
+    };
+    let mut task = task;
+    task.native = false;
+    let sealed = seal(&j.package, task)?;
+    match sealed {
+        Some(own) => {
+            let tried = Tried { fit: Some(w) };
+            settle(&own, &j.path, &tried)
+        }
+        None => Ok(()),
+    }
+}
+
+/// The value of a numeric model over the columns that it reads.
+fn scalars(
+    w: &Wide,
+    model: &learn_model::Model,
+    columns: &[usize],
+    inputs: &[learn_sample::Bounds],
+    output: learn_sample::Bounds,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut features: Vec<Vec<u8>> = vec_new();
+    for i in 0..columns.len() {
+        let j = columns[i];
+        if j >= w.code.len() || j >= w.layout.widths.len() {
+            return Err(plain(Error::Shape));
+        }
+        let mut b = Buffer::new();
+        if w.layout.widths[j] == 1 {
+            b.text("(if ");
+            b.text(&w.code[j]);
+            b.text(" { 1i64 } else { 0i64 })");
+        } else {
+            b.byte(40);
+            b.text(&w.code[j]);
+            b.text(" as i64)");
+        }
+        let one = closed(b)?;
+        put(&mut features, one)?;
+    }
+    let made = learn_emit::emit(&model, &features, &inputs, output, &w.prefix)?;
+    match made {
+        Some(x) => {
+            let mut b = Buffer::new();
+            b.text(&x.statements);
+            b.byte(40);
+            b.text(&x.value);
+            b.text(") as u");
+            b.uint(w.layout.answer as u64);
+            closed(b)
+        }
+        None => {
+            let e = refuse(Error::Domain, "cannot safely emit this wide-record model");
+            Err(e)
+        }
+    }
+}
+
+fn expression(w: &Wide) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    match w.found.model {
+        Model::Numeric { model, columns, inputs, output } => scalars(
+            &w,
+            &model,
+            &columns,
+            &inputs,
+            output,
+        ),
+        Model::BitTree(f) => f.expression(&w.code, &w.layout.widths),
+        Model::Graph(g) => learn_discover_emit::expression(
+            &g.tables,
+            &g.nodes,
+            &g.outputs,
+            &w.code,
+            &w.layout.widths,
+        ),
+        Model::Expansion(m) => m.expression(&w.code, &w.layout.widths),
+        Model::Program(m) => m.expression(&w.code),
+        Model::Ranked(m) => m.program.expression(&w.code),
+        Model::Memory(m) => learn_memory_render::expression(
+            &m.axes,
+            m.output,
+            &m.blocks,
+            m.root,
+            m.base,
+            &w.code,
+        ),
+    }
+}
+
+fn written(w: &Wide) -> Result<Body, Error>
+    uses io, alloc
+{
+    let made = expression(&w);
+    let text = match made {
+        Ok(s) => s,
+        Err(f) => {
+            return Ok(Body::Bad(f));
+        }
+    };
+    let mut b = Buffer::new();
+    b.text("fn candidate() {\n");
+    b.text(&text);
+    b.text("\n}");
+    let code = b.finish()?;
+    formatted(&code, "could not format the record expression")
+}
+
+/// The sums of a comparison.
+struct Sum {
+    teacher: u64,
+    candidate: u64,
+    rows: u64,
+}
+
+/// A panel of rows for a comparison.
+#[derive(Copy)]
+struct Panel {
+    seed: u64,
+    rows: usize,
+    boundary: bool,
+}
+
+/// The entries of the three panels in a report.
+struct Panels {
+    training: Buffer,
+    random: Buffer,
+    boundary: Buffer,
+}
+
+fn put_answer(x: Option<u64>, b: &mut Buffer)
+    uses alloc
+{
+    match x {
+        Some(y) => {
+            b.text("Some(");
+            b.uint(y);
+            b.byte(41);
+        }
+        None => b.text("None"),
+    }
+}
+
+/// Compare some rows of a panel. The first of them is number `from`.
+fn some(
+    w: &Wide,
+    number: u64,
+    rows: &[Vec<u64>],
+    from: usize,
+    panel: &[u8],
+    sum: &mut Sum,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut sent: Vec<u8> = vec_new();
+    for i in 0..rows.len() {
+        put_row(&w.layout, &rows[i], &mut sent)?;
+    }
+    let done = compare(number, rows.len() as u64, &sent);
+    let answer = match done {
+        Ok(x) => x,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let bits = w.layout.answer;
+    let expected = results(&answer.teacher, 0, rows.len(), bits, &mut sum.teacher)?;
+    let actual = results(&answer.candidate, 0, rows.len(), bits, &mut sum.candidate)?;
+    if expected.len() != rows.len() || actual.len() != rows.len() {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..rows.len()
+        invariant expected.len() == rows.len() && actual.len() == rows.len()
+    {
+        let predicted = w.found.model.predict(&rows[i])?;
+        if predicted != Some(expected[i]) || actual[i] != expected[i] {
+            let mut b = Buffer::new();
+            b.text("wide record ");
+            b.text(&panel);
+            b.text(" row ");
+            b.uint((from +% i) as u64);
+            b.text(": teacher ");
+            b.uint(expected[i]);
+            b.text(", model ");
+            put_answer(predicted, &mut b);
+            b.text(", emitted ");
+            b.uint(actual[i]);
+            return Err(reason(b));
+        }
+    }
+    sum.rows = sum.rows +% rows.len() as u64;
+    Ok(())
+}
+
+/// Compare a whole panel. The rows are drawn again, a batch at a time, so that a report over many
+/// wide rows does not need all of them at once.
+fn compared_panel(w: &Wide, number: u64, p: Panel, name: &[u8], sum: &mut Sum) -> Result<
+    Buffer,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut state = p.seed;
+    let size = batch(&w.layout);
+    let mut digest = started();
+    let mut from: usize = 0;
+    while from < p.rows
+        invariant from <= p.rows && size >= 1 && size <= 256
+        decreases p.rows - from
+    {
+        let n: usize = if p.rows - from > size { size } else { p.rows - from };
+        let mut rows: Vec<Vec<u64>> = vec_new();
+        let mut bytes: Vec<u8> = vec_new();
+        for i in 0..n {
+            let row = draw(&w.layout, &mut state, p.boundary)?;
+            words(&row, &mut bytes)?;
+            put(&mut rows, row)?;
+        }
+        let kept = add_bytes(&mut digest, &bytes);
+        match kept {
+            Ok(_) => {}
+            Err(e) => {
+                return Err(plain(e));
+            }
+        }
+        some(&w, number, &rows, from, &name, &mut sum)?;
+        from = from + n;
+    }
+    let mut own = Buffer::new();
+    own.text("sha256:");
+    put_digits(&digest, &mut own);
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_count(&mut b, "exact", p.rows as u64);
+    put_count(&mut b, "inputs", p.rows as u64);
+    put_key(&mut b, "rows_digest");
+    put_built(&own, &mut b);
+    put_count(&mut b, "seed", p.seed);
+    Ok(b)
+}
+
+/// Append the numbers of a row, eight bytes each with the low one first.
+fn words(row: &[u64], out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..row.len() {
+        let mut left = row[i];
+        for part in 0..8u32 {
+            put(&mut out, (left & 255) as u8)?;
+            left = left >> 8;
+        }
+    }
+    Ok(())
+}
+
+fn panels(w: &Wide, number: u64, sum: &mut Sum) -> Result<Panels, Failure>
+    uses io, alloc
+{
+    let training = compared_panel(
+        &w,
+        number,
+        Panel { seed: TRAIN, rows: w.samples, boundary: false },
+        "training",
+        &mut sum,
+    )?;
+    let random = compared_panel(
+        &w,
+        number,
+        Panel { seed: RANDOM, rows: RANDOM_ROWS, boundary: false },
+        "random_holdout",
+        &mut sum,
+    )?;
+    let boundary = compared_panel(
+        &w,
+        number,
+        Panel { seed: BOUNDARY, rows: BOUNDARY_ROWS, boundary: true },
+        "boundary_holdout",
+        &mut sum,
+    )?;
+    Ok(Panels { training: training, random: random, boundary: boundary })
+}
+
+fn put_part(b: &mut Buffer, key: &[u8], part: &Buffer)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    b.text(&part.data);
+    if part.full {
+        b.full = true;
+    }
+}
+
+fn put_validation(p: &Panels, sum: &Sum, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 11);
+    put_part(&mut b, "boundary_holdout", &p.boundary);
+    put_count(&mut b, "candidate_steps", sum.candidate);
+    put_count(&mut b, "exact", sum.rows);
+    put_key(&mut b, "exhaustive");
+    put_bool(&mut b, false);
+    put_count(&mut b, "inputs", sum.rows);
+    put_count(&mut b, "max_error", 0);
+    put_part(&mut b, "random_holdout", &p.random);
+    put_key(&mut b, "sampling");
+    put_text(&mut b, "generated");
+    put_count(&mut b, "teacher_steps", sum.teacher);
+    put_count(&mut b, "total_error", 0);
+    put_part(&mut b, "training", &p.training);
+}
+
+fn compared(w: &Wide, number: u64) -> Result<Compared, Error>
+    uses io, alloc
+{
+    let mut sum = Sum { teacher: 0, candidate: 0, rows: 0 };
+    let done = panels(&w, number, &mut sum);
+    let own = match done {
+        Ok(x) => x,
+        Err(f) => {
+            if f.kind == Error::Io(-5) {
+                return Err(Error::Io(-5));
+            }
+            return Ok(Compared::Bad(f));
+        }
+    };
+    let mut b = Buffer::new();
+    put_validation(&own, &sum, &mut b);
+    let validation = b.finish()?;
+    let mut b = Buffer::new();
+    put_score(&mut b, sum.rows, sum.rows, 0, false, w.proved);
+    let text = b.finish()?;
+    Ok(
+        Compared::Fine(
+            Measured {
+                validation: validation,
+                text: text,
+                teacher_steps: sum.teacher,
+                steps: sum.candidate,
+            },
+        ),
+    )
+}
+
+/// What the trials ask. There is always a fit.
+struct Tried {
+    fit: Option<Wide>,
+}
+
+impl Fitted for Tried {
+    fn count(&self) -> usize {
+        match self.fit {
+            Some(n) => { 1 }
+            None => 0,
+        }
+    }
+
+    fn propose(&self, i: usize) -> Result<Proposal, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = written(&n);
+                match made {
+                    Ok(x) => match x {
+                        Body::Text(text) => {
+                            return Ok(Proposal::Text { body: text, helper: vec_new() });
+                        }
+                        Body::Bad(f) => {
+                            return Ok(Proposal::Bad(f));
+                        }
+                    },
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Err(Error::Io(-5)),
+        }
+    }
+
+    fn measure(&self, i: usize, number: u64) -> Result<Compared, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = compared(&n, number);
+                match made {
+                    Ok(x) => {
+                        return Ok(x);
+                    }
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Err(Error::Io(-5)),
+        }
+    }
+
+    fn cases(&self) -> Result<Option<Cases>, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => { Ok(None) }
+            None => Ok(None),
+        }
+    }
+
+    fn put_choice(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                put_key(&mut b, "optimization");
+                cmd_value::put_null(&mut b);
+                put_key(&mut b, "ranks");
+                cmd_value::put_list(&mut b, 0);
+            }
+            None => {},
+        }
+    }
+
+    fn put_model(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                put_record_model(
+                    &n.layout,
+                    &n.names,
+                    &n.found.model,
+                    &n.found.search,
+                    n.samples,
+                    &mut b,
+                );
+            }
+            None => {},
+        }
+    }
+
+    fn put_family(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                put_record_family(&n.found.model, &n.found.search, &mut b);
+            }
+            None => {},
+        }
+    }
+}
+
+example Tried::count(Tried { fit: None }) == 0;
+example Tried::count(Tried { fit: None }) != 17;
+example Tried::propose(Tried { fit: None }, 0) == Err(Error::Io(-5));
+example Tried::propose(Tried { fit: None }, 0) != Err(Error::Shape);
+example Tried::measure(Tried { fit: None }, 0, 0) == Err(Error::Io(-5));
+example Tried::measure(Tried { fit: None }, 0, 0) != Err(Error::Shape);
+example Tried::cases(Tried { fit: None }) == Ok(None);
+example Tried::cases(Tried { fit: None }) != Err(Error::Shape);
+example Tried::put_choice(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_choice(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Tried::put_model(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_model(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Tried::put_family(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_family(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();

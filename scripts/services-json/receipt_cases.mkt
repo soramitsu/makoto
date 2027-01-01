@@ -1,0 +1,467 @@
+// The typed receipt cases, derived from a historical Niue receipt. The bytes
+// that both writers must give come from the receipt's own text. The program
+// only sorts its members and never decodes a value for them.
+use reply_text::Span;
+use reply_text::is;
+use reply_text::put;
+use reply_text::number;
+use std::json::end;
+
+// Browser-safe integers are a writer constraint, narrower than the u64 reader.
+const SAFE: u64 = 9007199254740991;
+
+// Where the four parts of a case start in the text, one after the other, and
+// where they end. A case that the reader refuses has no body. The writer must
+// write the wanted bytes for the body, or refuse with the error.
+#[derive(Copy)]
+pub struct Row { pub label: usize, pub document: usize, pub body: usize, pub wanted: usize, pub end: usize, pub error: usize }
+// Six cells for each row.
+pub struct Cases { pub text: Vec<u8>, cells: Vec<usize> }
+
+#[derive(Copy)]
+struct Item { name: usize, name_end: usize, value: usize, value_end: usize }
+// Four cells for each item.
+struct Object { text: Vec<u8>, cells: Vec<usize> }
+
+pub fn no_cases() -> Cases uses alloc { Cases { text: vec_new(), cells: vec_new() } }
+
+pub fn count(c: &Cases) -> usize { c.cells.len() / 6 }
+
+pub fn row(c: &Cases, i: usize) -> Row {
+    let at = 6 * i;
+    Row { label: c.cells[at], document: c.cells[at + 1], body: c.cells[at + 2], wanted: c.cells[at + 3],
+          end: c.cells[at + 4], error: c.cells[at + 5] }
+}
+
+fn cell(cells: &mut Vec<usize>, value: usize) uses alloc {
+    let ready = vec_try_reserve(&mut cells, 1);
+    assert ready;
+    vec_push(&mut cells, value);
+}
+
+pub fn add(c: &mut Cases, label: &[u8], document: &[u8], body: &[u8], wanted: &[u8], error: usize) uses alloc {
+    cell(&mut c.cells, c.text.len());
+    put(&mut c.text, &label);
+    cell(&mut c.cells, c.text.len());
+    put(&mut c.text, &document);
+    cell(&mut c.cells, c.text.len());
+    put(&mut c.text, &body);
+    cell(&mut c.cells, c.text.len());
+    put(&mut c.text, &wanted);
+    cell(&mut c.cells, c.text.len());
+    cell(&mut c.cells, error);
+}
+
+// ---- Objects ----------------------------------------------------------------
+
+// Append a member. The name has its quotes and the value its exact spelling.
+fn member(o: &mut Object, name: &[u8], value: &[u8]) uses alloc {
+    cell(&mut o.cells, o.text.len());
+    put(&mut o.text, &name);
+    cell(&mut o.cells, o.text.len());
+    cell(&mut o.cells, o.text.len());
+    put(&mut o.text, &value);
+    cell(&mut o.cells, o.text.len());
+}
+
+fn members(o: &Object) -> usize { o.cells.len() / 4 }
+
+fn item(o: &Object, i: usize) -> Item {
+    let at = 4 * i;
+    Item { name: o.cells[at], name_end: o.cells[at + 1], value: o.cells[at + 2], value_end: o.cells[at + 3] }
+}
+
+// The members of the object at the start of text, with their exact spelling.
+fn read(text: &[u8], o: &mut Object) -> bool uses alloc {
+    if text.len() < 2 || text[0] != 123 || end(&text, 0) != text.len() { return false; }
+    let found = match std::json_value::member_offsets(&text, 0) {
+        Some(offsets) => offsets,
+        None => { return false; },
+    };
+    for i in 0usize..found.len() {
+        member(&mut o, &text[found[i].key..found[i].value - 1], &text[found[i].value..found[i].limit]);
+    }
+    true
+}
+
+fn is_integer(o: &Object, at: usize) -> bool {
+    let first = o.text[o.cells[4 * at + 2]];
+    48 <= first && first <= 57
+}
+
+fn copy_members(o: &Object, out: &mut Object) uses alloc {
+    for i in 0usize..members(&o) {
+        let m = item(&o, i);
+        member(&mut out, &o.text[m.name..m.name_end], &o.text[m.value..m.value_end]);
+    }
+}
+
+fn set(o: &mut Object, at: usize, value: &[u8]) uses alloc {
+    o.cells[4 * at + 2] = o.text.len();
+    put(&mut o.text, &value);
+    o.cells[4 * at + 3] = o.text.len();
+}
+
+fn put_member(o: &Object, at: usize, first: bool, out: &mut Vec<u8>) uses alloc {
+    let m = item(&o, at);
+    if !first { put(&mut out, b","); }
+    put(&mut out, &o.text[m.name..m.name_end]);
+    put(&mut out, b":");
+    put(&mut out, &o.text[m.value..m.value_end]);
+}
+
+// The object, and after the member AT an EXTRA text if it has one. With DROP
+// the member itself is absent.
+fn changed(o: &Object, at: usize, drop: bool, extra: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"{");
+    let mut first = true;
+    for i in 0usize..members(&o) {
+        if i != at || !drop {
+            put_member(&o, i, first, &mut out);
+            first = false;
+        }
+        if i == at && extra.len() > 0 {
+            if !first { put(&mut out, b","); }
+            put(&mut out, &extra);
+            first = false;
+        }
+    }
+    put(&mut out, b"}");
+}
+
+fn pack(o: &Object, out: &mut Vec<u8>) uses alloc { changed(&o, 0, false, b"", &mut out); }
+
+fn reversed(o: &Object, out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"{");
+    for i in 0usize..members(&o) { put_member(&o, members(&o) - 1 - i, i == 0, &mut out); }
+    put(&mut out, b"}");
+}
+
+fn name_order(o: &Object, a: usize, b: usize) -> i32 {
+    let x = item(&o, a);
+    let y = item(&o, b);
+    // Without the quotes, which would sort before a longer name.
+    std::byte_index::compare(&o.text[x.name + 1..x.name_end - 1], &o.text[y.name + 1..y.name_end - 1])
+}
+
+// The members by the bytes of their names. The names have no escapes and differ.
+fn canonical(o: &Object, out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"{");
+    for rank in 0usize..members(&o) {
+        let mut found = false;
+        for i in 0usize..members(&o) {
+            let mut before = 0usize;
+            for j in 0usize..members(&o) { if name_order(&o, j, i) < 0 { before += 1; } }
+            if before == rank && !found {
+                put_member(&o, i, rank == 0, &mut out);
+                found = true;
+            }
+        }
+        assert found;
+    }
+    put(&mut out, b"}");
+}
+
+// ---- Cases ------------------------------------------------------------------
+
+struct Receipt { whole: Object, payload: Object, base: Span }
+
+fn no_object() -> Object uses alloc { Object { text: vec_new(), cells: vec_new() } }
+
+// Strings must have the spelling of a compact writer, integers no sign.
+fn plain_text(name: &[u8], value: &[u8]) -> bool uses alloc {
+    for i in 0usize..name.len() { if name[i] == 92 || name[i] >= 127 { return false; } }
+    if name.len() < 3 { return false; }
+    if value[0] != 34 {
+        match std::decimal::canonical_u64(&value) { Some(n) => { return true; }, None => { return false; }, }
+    }
+    let words = match std::json_string::decode(&value) { Some(found) => found, None => { return false; }, };
+    let again = match std::json_string::encode(&words) { Some(found) => found, None => { return false; }, };
+    is(&again, &value)
+}
+
+fn plain(o: &Object, at: usize) -> bool uses alloc {
+    let m = item(&o, at);
+    plain_text(&o.text[m.name..m.name_end], &o.text[m.value..m.value_end])
+}
+
+fn find(o: &Object, name: &[u8]) -> Option<usize> {
+    for i in 0usize..members(&o) {
+        let m = item(&o, i);
+        if is(&o.text[m.name + 1..m.name_end - 1], &name) { return Some(i); }
+    }
+    None
+}
+
+fn distinct(o: &Object) -> bool {
+    for i in 0usize..members(&o) {
+        for j in 0usize..i { if name_order(&o, i, j) == 0 { return false; } }
+    }
+    true
+}
+
+// A compact object with the two members of the envelope, the payload among them,
+// and 20 members in the payload.
+fn load(raw: &[u8], r: &mut Receipt) -> bool uses alloc {
+    let same = match std::json_text::compact(&raw) { Some(found) => found, None => { return false; }, };
+    if !is(&same, &raw) { return false; }
+    if !read(&raw, &mut r.whole) || members(&r.whole) != 2 { return false; }
+    let at = match find(&r.whole, b"payload") { Some(i) => i, None => { return false; }, };
+    if !plain(&r.whole, 1 - at) || is_integer(&r.whole, 1 - at) { return false; }
+    let place = item(&r.whole, at);
+    let mut base: Vec<u8> = vec_new();
+    put(&mut base, &r.whole.text[place.value..place.value_end]);
+    if !read(&base, &mut r.payload) || members(&r.payload) != 20 { return false; }
+    for i in 0usize..20 { if !plain(&r.payload, i) { return false; } }
+    if !distinct(&r.whole) || !distinct(&r.payload) || std::bytes::occurrences(&raw, &base) != 1 { return false; }
+    let start = std::bytes::find(&raw, &base, 0);
+    r.base = Span { start: start, end: start + base.len() };
+    true
+}
+
+// The receipt with another payload.
+fn envelope(raw: &[u8], r: &Receipt, body: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out, &raw[0..r.base.start]);
+    put(&mut out, &body);
+    put(&mut out, &raw[r.base.end..raw.len()]);
+}
+
+// A case whose payload reaches the writer.
+fn write(c: &mut Cases, raw: &[u8], r: &Receipt, label: &[u8], body: &[u8], values: &Object, error: usize) uses alloc {
+    let mut document: Vec<u8> = vec_new();
+    let mut wanted: Vec<u8> = vec_new();
+    envelope(&raw, &r, &body, &mut document);
+    if error == 0 { canonical(&values, &mut wanted); }
+    add(&mut c, &label, &document, &body, &wanted, error);
+}
+
+// The JSON name with its first letter as a \u escape.
+fn escaped_name(name: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"\"\\u");
+    let ok = std::hex::append_padded_u64(&mut out, name[1] as u64, 4);
+    assert ok;
+    put(&mut out, &name[2..name.len()]);
+}
+
+fn written_cases(c: &mut Cases, raw: &[u8], r: &Receipt) -> bool uses alloc {
+    let mut base: Vec<u8> = vec_new();
+    pack(&r.payload, &mut base);
+    write(&mut c, &raw, &r, b"historical", &base, &r.payload, 0);
+    let mut backwards: Vec<u8> = vec_new();
+    reversed(&r.payload, &mut backwards);
+    write(&mut c, &raw, &r, b"reversed", &backwards, &r.payload, 0);
+
+    // Only this spelling has whitespace and escapes for all but ASCII.
+    let ascii = match std::json_order::compact_ascii(&base) { Some(text) => text, None => { return false; }, };
+    let tall = match std::json_text::indented(&ascii, 2) { Some(text) => text, None => { return false; }, };
+    write(&mut c, &raw, &r, b"whitespace", &tall, &r.payload, 0);
+
+    let schema = match find(&r.payload, b"schema") { Some(i) => i, None => { return false; }, };
+    let m = item(&r.payload, schema);
+    let mut renamed: Vec<u8> = vec_new();
+    put(&mut renamed, b"\"sch\\u0065ma\":");
+    put(&mut renamed, &r.payload.text[m.value..m.value_end]);
+    let mut spelled: Vec<u8> = vec_new();
+    changed(&r.payload, schema, true, &renamed, &mut spelled);
+    write(&mut c, &raw, &r, b"escaped key", &spelled, &r.payload, 0);
+
+    // U+00E9, a space, U+10000, a line end, U+0000, a quote and a backslash.
+    let origin = match find(&r.payload, b"verifier_origin") { Some(i) => i, None => { return false; }, };
+    let mut unicode = no_object();
+    copy_members(&r.payload, &mut unicode);
+    set(&mut unicode, origin, b"\"\xc3\xa9 \xf0\x90\x80\x80\\n\\u0000\\\"\\\\\"");
+    let mut body: Vec<u8> = vec_new();
+    pack(&unicode, &mut body);
+    write(&mut c, &raw, &r, b"unicode", &body, &unicode, 0);
+
+    let network = match find(&r.payload, b"network_id") { Some(i) => i, None => { return false; }, };
+    let mut accents = no_object();
+    copy_members(&r.payload, &mut accents);
+    set(&mut accents, network, b"\"\xc3\xa9 \xf0\x90\x80\x80\"");
+    let mut direct: Vec<u8> = vec_new();
+    pack(&accents, &mut direct);
+    let escapes = match std::json_order::compact_ascii(&direct) { Some(text) => text, None => { return false; }, };
+    let wide = match std::json_text::spaced(&escapes) { Some(text) => text, None => { return false; }, };
+    write(&mut c, &raw, &r, b"escaped unicode", &wide, &accents, 0);
+
+    let bounds = [0u64, SAFE];
+    for b in 0usize..2 {
+        let mut digits: Vec<u8> = vec_new();
+        number(&mut digits, bounds[b]);
+        let mut label: Vec<u8> = vec_new();
+        put(&mut label, b"all integers ");
+        put(&mut label, &digits);
+        let mut same = no_object();
+        copy_members(&r.payload, &mut same);
+        for i in 0usize..members(&same) { if is_integer(&r.payload, i) { set(&mut same, i, &digits); } }
+        let mut all: Vec<u8> = vec_new();
+        pack(&same, &mut all);
+        write(&mut c, &raw, &r, &label, &all, &same, 0);
+    }
+    true
+}
+
+// A case that the reader refuses, in the envelope or in the payload.
+fn refuse(c: &mut Cases, raw: &[u8], r: &Receipt, inner: bool, name: &[u8], change: &[u8], text: &[u8], error: usize) uses alloc {
+    let mut label: Vec<u8> = vec_new();
+    if inner { put(&mut label, b"payload."); } else { put(&mut label, b"envelope."); }
+    put(&mut label, &name);
+    put(&mut label, &change);
+    let mut document: Vec<u8> = vec_new();
+    if inner { envelope(&raw, &r, &text, &mut document); } else { put(&mut document, &text); }
+    add(&mut c, &label, &document, b"", b"", error);
+}
+
+fn integer_cases(c: &mut Cases, raw: &[u8], r: &Receipt, at: usize, name: &[u8]) uses alloc {
+    let limits = [0u64, SAFE, SAFE + 1, 18446744073709551615];
+    for i in 0usize..4 {
+        let mut digits: Vec<u8> = vec_new();
+        number(&mut digits, limits[i]);
+        let mut label: Vec<u8> = vec_new();
+        put(&mut label, &name);
+        put(&mut label, b".");
+        put(&mut label, &digits);
+        let mut values = no_object();
+        copy_members(&r.payload, &mut values);
+        set(&mut values, at, &digits);
+        let mut body: Vec<u8> = vec_new();
+        pack(&values, &mut body);
+        let error = if limits[i] > SAFE { 13usize } else { 0usize };
+        write(&mut c, &raw, &r, &label, &body, &values, error);
+    }
+    // The u64 reader reports overflow as ERR_FLOAT. The receipt driver rejects
+    // a leading minus before calling the reader.
+    let tokens = b"18446744073709551616\n-1\n-0\n1.5\n1.0\n1e1\n";
+    let errors = [14usize, 13, 13, 14, 14, 14];
+    let mut found: Vec<Span> = vec_new();
+    let whole = reply_text::lines(&tokens, &mut found);
+    assert whole && found.len() == errors.len();
+    for i in 0usize..errors.len() {
+        let mut token: Vec<u8> = vec_new();
+        put(&mut token, &tokens[found[i].start..found[i].end]);
+        let mut change: Vec<u8> = vec_new();
+        put(&mut change, b".");
+        put(&mut change, &token);
+        let mut values = no_object();
+        copy_members(&r.payload, &mut values);
+        set(&mut values, at, &token);
+        let mut body: Vec<u8> = vec_new();
+        pack(&values, &mut body);
+        refuse(&mut c, &raw, &r, true, &name, &change, &body, errors[i]);
+    }
+}
+
+// The changes of one member, whose name has quotes in TOKEN and none in NAME.
+fn member_cases(c: &mut Cases, raw: &[u8], r: &Receipt, inner: bool, o: &Object, at: usize, token: &[u8], name: &[u8], value: &[u8])
+    uses alloc
+{
+    let mut missing: Vec<u8> = vec_new();
+    changed(&o, at, true, b"", &mut missing);
+    refuse(&mut c, &raw, &r, inner, &name, b".missing", &missing, 17);
+
+    let mut null: Vec<u8> = vec_new();
+    put(&mut null, &token);
+    put(&mut null, b":null");
+    let mut wrong: Vec<u8> = vec_new();
+    changed(&o, at, true, &null, &mut wrong);
+    refuse(&mut c, &raw, &r, inner, &name, b".wrong_type", &wrong, 12);
+
+    let mut literal: Vec<u8> = vec_new();
+    put(&mut literal, &token);
+    put(&mut literal, b":");
+    put(&mut literal, &value);
+    let mut twice: Vec<u8> = vec_new();
+    changed(&o, at, false, &literal, &mut twice);
+    refuse(&mut c, &raw, &r, inner, &name, b".duplicate.literal", &twice, 15);
+
+    let mut escaped: Vec<u8> = vec_new();
+    escaped_name(&token, &mut escaped);
+    put(&mut escaped, b":");
+    put(&mut escaped, &value);
+    let mut again: Vec<u8> = vec_new();
+    changed(&o, at, false, &escaped, &mut again);
+    refuse(&mut c, &raw, &r, inner, &name, b".duplicate.escaped", &again, 15);
+
+    if inner && is_integer(&o, at) { integer_cases(&mut c, &raw, &r, at, &name); }
+}
+
+fn refused_cases(c: &mut Cases, raw: &[u8], r: &Receipt, inner: bool) uses alloc {
+    let mut o = no_object();
+    if inner { copy_members(&r.payload, &mut o); } else { copy_members(&r.whole, &mut o); }
+    let last = members(&o) - 1;
+    let mut unknown: Vec<u8> = vec_new();
+    changed(&o, last, false, b"\"extra\":null", &mut unknown);
+    refuse(&mut c, &raw, &r, inner, b"", b"unknown", &unknown, 16);
+    for i in 0usize..members(&o) {
+        let m = item(&o, i);
+        member_cases(&mut c, &raw, &r, inner, &o, i, &o.text[m.name..m.name_end], &o.text[m.name + 1..m.name_end - 1],
+                     &o.text[m.value..m.value_end]);
+    }
+}
+
+// The 150 cases of a receipt. False if its layout is not the expected one.
+pub fn derive(raw: &[u8], c: &mut Cases) -> bool uses alloc {
+    let mut r = Receipt { whole: no_object(), payload: no_object(), base: Span { start: 0, end: 0 } };
+    if !load(&raw, &mut r) || !written_cases(&mut c, &raw, &r) { return false; }
+    add(&mut c, b"truncated envelope", &raw[0..raw.len() - 1], b"", b"", 3);
+    let mut trailing: Vec<u8> = vec_new();
+    put(&mut trailing, &raw);
+    put(&mut trailing, b" null");
+    add(&mut c, b"trailing data", &trailing, b"", b"", 10);
+    refused_cases(&mut c, &raw, &r, false);
+    refused_cases(&mut c, &raw, &r, true);
+    true
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+// A receipt with the members of the historical one and other values.
+fn sample(out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"{\"payload\":{\"schema\":\"s\",\"nonce_hex\":\"00\",\"verifier_public_key_hex\":\"01\",\"verifier_origin\":\"o\",\"network_id\":\"n\",\"genesis_hash_hex\":\"02\",\"policy_chain_genesis_hash_hex\":\"03\",\"checkpoint_height\":4,\"checkpoint_context_id_hex\":\"05\",\"trusted_checkpoint_sha256_hex\":\"06\",\"ledger_finalised_height\":7,\"ledger_context_id_hex\":\"08\",\"ledger_block_hash_hex\":\"09\",\"full_checkpoint_sha256_hex\":\"0a\",\"proof_evidence_sha256_hex\":\"0b\",\"projection_sha256_hex\":\"0c\",\"policy_version\":13,\"policy_hash_hex\":\"0e\",\"issued_at_ms\":15,\"expires_at_ms\":16},\"signature_b64\":\"c2ln\"}");
+}
+
+#[test]
+fn receipt_inventory() uses alloc {
+    let mut raw: Vec<u8> = vec_new();
+    sample(&mut raw);
+    let mut c = no_cases();
+    assert derive(&raw, &mut c);
+    assert count(&c) == 150;
+    let mut written = 0usize;
+    let mut range = 0usize;
+    for i in 0usize..count(&c) {
+        let r = row(&c, i);
+        if r.body == r.wanted { assert r.error != 0; }
+        else if r.error == 0 { written += 1; }
+        else { assert r.error == 13; range += 1; }
+        for j in 0usize..i {
+            let s = row(&c, j);
+            assert !is(&c.text[r.label..r.document], &c.text[s.label..s.document]);
+            assert !is(&c.text[r.document..r.body], &c.text[s.document..s.body]);
+        }
+    }
+    assert written == 18 && range == 10;
+    let first = row(&c, 0);
+    assert is(&c.text[first.document..first.body], &raw);
+    // A prefix sorts before the longer name.
+    assert std::bytes::starts_with(&c.text[first.wanted..first.end], b"{\"checkpoint_context_id_hex\":\"05\",\"checkpoint_height\":4,\"expires_at_ms\":16,");
+}
+
+#[test]
+fn other_layouts() uses alloc {
+    let mut c = no_cases();
+    assert !derive(b"", &mut c);
+    assert !derive(b"{}", &mut c);
+    assert !derive(b"{\"payload\":{},\"signature_b64\":\"\"}", &mut c);
+    let mut raw: Vec<u8> = vec_new();
+    sample(&mut raw);
+    let mut longer: Vec<u8> = vec_new();
+    put(&mut longer, &raw);
+    put(&mut longer, b"\n");
+    assert !derive(&longer, &mut c);
+    let mut fewer: Vec<u8> = vec_new();
+    put(&mut fewer, b"{\"payload\":{");
+    put(&mut fewer, &raw[25..raw.len()]);
+    assert !derive(&fewer, &mut c);
+    assert count(&c) == 0;
+}

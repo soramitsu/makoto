@@ -1,0 +1,233 @@
+use ml_font_data::CODES;
+
+pub fn decode(s: &[u8], at: usize) -> Result<Decoded, Error> {
+    let a: u8 = s[at];
+    if a < 0x80 {
+        return Ok(Decoded { scalar: a as u32, next: at + 1 });
+    }
+    // Below 0xC2 are the continuation bytes and two that only start encodings of ASCII.
+    if a < 0xC2 || a > 0xF4 {
+        return Err(Error::Format(at));
+    }
+    if a < 0xE0 {
+        return two(&s, at);
+    }
+    if a < 0xF0 {
+        return three(&s, at);
+    }
+    four(&s, at)
+}
+
+/// Whether `s[i]` is a continuation byte.
+fn more(s: &[u8], i: usize) -> bool
+    ensures result == continues(s@, i as int)
+{
+    i < s.len() && 128 <= s[i] && s[i] < 192
+}
+
+/// Decode two bytes.
+fn two(s: &[u8], at: usize) -> Result<Decoded, Error>
+    requires at < s.len() && 0xC2 <= s[at] && s[at] < 0xE0
+    ensures match result {
+        Ok(d) => d.next == at + 2 && d.next <= s.len() && 0x80 <= d.scalar && d.scalar < 0x800,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => encodes(s@, at as int, d.next as int, d.scalar as int),
+        Err(_) => true,
+    }
+{
+    if !more(&s, at + 1) {
+        return Err(Error::Format(at));
+    }
+    let a: u32 = (s[at] - 192) as u32;
+    let b: u32 = (s[at + 1] - 128) as u32;
+    Ok(Decoded { scalar: a * 64 + b, next: at + 2 })
+}
+
+/// Decode three bytes.
+fn three(s: &[u8], at: usize) -> Result<Decoded, Error>
+    requires at < s.len() && 0xE0 <= s[at] && s[at] < 0xF0
+    ensures match result {
+        Ok(d) => d.next == at + 3
+            && d.next <= s.len()
+            && d.scalar < 0x10000
+            && (d.scalar < 0xD800 || 0xDFFF < d.scalar),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => encodes(s@, at as int, d.next as int, d.scalar as int),
+        Err(_) => true,
+    }
+{
+    if !more(&s, at + 1) || !more(&s, at + 2) {
+        return Err(Error::Format(at));
+    }
+    let a: u32 = (s[at] - 224) as u32;
+    let b: u32 = (s[at + 1] - 128) as u32;
+    let c: u32 = (s[at + 2] - 128) as u32;
+    let scalar: u32 = a * 4096 + b * 64 + c;
+    if scalar < 0x800 || (0xD800 <= scalar && scalar <= 0xDFFF) {
+        return Err(Error::Format(at));
+    }
+    Ok(Decoded { scalar: scalar, next: at + 3 })
+}
+
+/// Decode four bytes.
+fn four(s: &[u8], at: usize) -> Result<Decoded, Error>
+    requires at < s.len() && 0xF0 <= s[at] && s[at] <= 0xF4
+    ensures match result {
+        Ok(d) => d.next == at + 4
+            && d.next <= s.len()
+            && 0x10000 <= d.scalar
+            && d.scalar <= 0x10FFFF,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => encodes(s@, at as int, d.next as int, d.scalar as int),
+        Err(_) => true,
+    }
+{
+    if !more(&s, at + 1) {
+        return Err(Error::Format(at));
+    }
+    if !more(&s, at + 2) {
+        return Err(Error::Format(at));
+    }
+    if !more(&s, at + 3) {
+        return Err(Error::Format(at));
+    }
+    let a: u32 = (s[at] - 240) as u32;
+    let b: u32 = (s[at + 1] - 128) as u32;
+    let c: u32 = (s[at + 2] - 128) as u32;
+    let d: u32 = (s[at + 3] - 128) as u32;
+    let scalar: u32 = a * 262144 + b * 4096 + c * 64 + d;
+    if scalar < 0x10000 || scalar > 0x10FFFF {
+        return Err(Error::Format(at));
+    }
+    Ok(Decoded { scalar: scalar, next: at + 4 })
+}
+
+pub fn glyph(face: Face, scalar: u32) -> Glyph {
+    if scalar < 32 || scalar > 0xFFFF {
+        return Glyph::Missing;
+    }
+    let both: u32 = codes(scalar);
+    let text: u8 = (both / 256) as u8;
+    let symbol: u8 = (both % 256) as u8;
+    if text >= 32 && face != Face::Symbol {
+        return Glyph::Text(text);
+    }
+    if symbol >= 32 {
+        return Glyph::Symbol(symbol);
+    }
+    Glyph::Missing
+}
+
+/// The two codes of a character in `CODES`, or 0 for a character that is not there.
+fn codes(scalar: u32) -> u32
+    ensures result < 65536
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = CODES.len();
+    while lo < hi
+        invariant lo <= hi
+        invariant hi <= CODES.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        let entry: u32 = CODES[mid];
+        if entry / 65536 == scalar {
+            return entry % 65536;
+        }
+        if entry / 65536 < scalar {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    0
+}
+
+pub fn drawn(face: Face, scalar: u32) -> Drawn {
+    match glyph(face, scalar) {
+        Glyph::Text(code) => Drawn { face: face, code: code, missing: false },
+        Glyph::Symbol(code) => Drawn { face: Face::Symbol, code: code, missing: false },
+        Glyph::Missing => Drawn { face: face, code: 63, missing: true },
+    }
+}
+
+pub fn put_win_ansi(b: &mut Buffer, from: usize, to: usize) {
+    for code in from..to
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte(47);
+        put_glyph(&mut b, code);
+        b.byte(if code % 8 == 7 { 10 } else { 32 });
+    }
+}
+
+/// Append the glyph name of one code.
+fn put_glyph(b: &mut Buffer, code: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let k: usize = code % 32;
+    match code / 32 {
+        1 => put_word(
+            &mut b,
+            "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question",
+            k,
+        ),
+        2 => put_word(
+            &mut b,
+            "at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore",
+            k,
+        ),
+        3 => put_word(
+            &mut b,
+            "grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde .notdef",
+            k,
+        ),
+        4 => put_word(
+            &mut b,
+            "Euro .notdef quotesinglbase florin quotedblbase ellipsis dagger daggerdbl circumflex perthousand Scaron guilsinglleft OE .notdef Zcaron .notdef .notdef quoteleft quoteright quotedblleft quotedblright bullet endash emdash tilde trademark scaron guilsinglright oe .notdef zcaron Ydieresis",
+            k,
+        ),
+        5 => put_word(
+            &mut b,
+            "space exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior threesuperior acute mu paragraph periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown",
+            k,
+        ),
+        6 => put_word(
+            &mut b,
+            "Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls",
+            k,
+        ),
+        7 => put_word(
+            &mut b,
+            "agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis",
+            k,
+        ),
+        _ => b.text(".notdef"),
+    }
+}
+
+/// Append word `k` of words that are separated by single spaces.
+fn put_word(b: &mut Buffer, words: &[u8], k: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut seen: usize = 0;
+    for i in 0..words.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if words[i] == 32 {
+            seen = seen +% 1;
+        } else {
+            if seen == k {
+                b.byte(words[i]);
+            }
+        }
+    }
+}

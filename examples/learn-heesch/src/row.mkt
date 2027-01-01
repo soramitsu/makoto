@@ -1,0 +1,168 @@
+// The --plain-more mode. --matched-more lists one tile with three coronas, a
+// row of five hexagons with bumps and dents. Search it again with more steps,
+// then study its plain shapes from scratch as --plain does.
+//
+// A study allows holes only one corona past the depth it has reached. Where
+// a cover with holes gets that far, the shape stays open. So search on with
+// holes for the plain shapes of the row, and for the two that --plain leaves
+// open that way.
+const CELLS: usize = 5;
+const STEPS: usize = 100000;
+const FOUR: usize = 4;
+// Coronas of the two tiles from --plain.
+const PAIR: usize = 2;
+
+// The marks as --matched-more and --plain print them, six per cell of a row.
+fn tile(text: &[u8], n: usize, marks: &mut [usize]) -> u128 {
+    assert text.len() == 6*n;
+    let mut key = 0u128;
+    for i in 0usize..n { key = key | ((i as u128) << ((8*i) as u32)); }
+    for i in 0usize..6*n {
+        marks[i] = if text[i] == 98 { marked::BUMP } else if text[i] == 100 { marked::DENT }
+                   else { marked::INNER };
+    }
+    key
+}
+
+pub fn listed(marks: &mut [usize]) -> u128 { tile(b".ddddb.dd.bb.dd.bb.dd.bbbdd.bb", CELLS, &mut marks) }
+
+// Two rows of four hexagons. The first is left open with 16 cells per
+// hexagon and the second with 25, both with bumps and dents as listed.
+pub fn left(second: bool, marks: &mut [usize]) -> u128 {
+    if second { tile(b".dddbb.dd.bb.dd.bbddd.bb", FOUR, &mut marks) }
+    else { tile(b".ddddb.dd.bb.dd.bbbdd.bb", FOUR, &mut marks) }
+}
+
+pub fn scale(second: bool) -> usize { if second { realize::LARGE } else { realize::MEDIUM } }
+
+pub struct Deeper {
+    // Covers with holes: how the next depth ended, the depth and the steps.
+    pub holes: usize,
+    pub holes_deep: usize,
+    pub holes_steps: usize,
+    // The same for patches without holes.
+    pub disks: usize,
+    pub disks_deep: usize,
+    pub disks_steps: usize,
+    // Bounds on the corona number. The upper one needs an exhausted search.
+    pub least: usize,
+    pub most: usize,
+    pub bounded: bool,
+}
+
+// The shape has a replayed patch with the given number of coronas. No
+// exhausted search may stop before it. Only the search that allows holes can
+// rule out a tiling.
+pub fn deeper(shape: &[usize], replayed: usize, steps: usize) -> Deeper uses alloc {
+    let mut q = level::new(&shape, matching::CAP, steps, false);
+    let holes = level::run(&mut q);
+    let mut d = level::new(&shape, matching::CAP, steps, true);
+    let disks = level::run(&mut d);
+    let mut r = Deeper { holes: holes, holes_deep: q.deep, holes_steps: q.nodes, disks: disks,
+                         disks_deep: d.deep, disks_steps: d.nodes, least: replayed, most: 0,
+                         bounded: false };
+    if d.deep > 0 {
+        let cells = wide::placed(&d.patch[0..d.kept]);
+        assert check::covered(&shape, &cells, d.deep) && !check::covered(&shape, &cells, d.deep+1);
+    }
+    if d.deep > r.least { r.least = d.deep; }
+    if holes == corona::EXHAUSTED { r.most = q.deep; r.bounded = true; }
+    if disks == corona::EXHAUSTED && (!r.bounded || d.deep < r.most) { r.most = d.deep; r.bounded = true; }
+    if r.bounded { assert r.least <= r.most; }
+    r
+}
+
+fn show(shape: &[usize], replayed: usize, r: &Deeper) uses io, alloc {
+    print_str("deeper");
+    matching::comma(shape.len()/2); matching::comma(wide::spans(&shape)); matching::comma(replayed);
+    matching::name(r.holes); matching::comma(r.holes_deep); matching::comma(r.holes_steps);
+    matching::name(r.disks); matching::comma(r.disks_deep); matching::comma(r.disks_steps);
+    matching::comma(r.least);
+    if r.bounded { matching::comma(r.most); } else { print_str(",unknown"); }
+    if r.holes == corona::EXHAUSTED { print_str(",no_tiling\nshape,"); } else { print_str(",open\nshape,"); }
+    plain::draw(&shape);
+    println();
+}
+
+pub fn report() uses io, alloc {
+    let mut f = marked::new();
+    let mut given = [0usize; 60];
+    let mut marks = [0usize; 60];
+    let key = listed(&mut given);
+    let p = edges::probe(&mut f, key, CELLS, &given, edges::PAIRS, STEPS, matching::CAP);
+    let mut bumps = 0usize;
+    let mut dents = 0usize;
+    for e in 0usize..6*CELLS {
+        if given[e] == marked::BUMP { bumps += 1; }
+        if given[e] == marked::DENT { dents += 1; }
+    }
+    print_str("family,cells,coronas,next_depth,tile\n");
+    matching::title(edges::PAIRS);
+    matching::comma(CELLS); matching::comma(p.depth); matching::name(p.outcome); print_str(",");
+    matching::draw(key, CELLS, &given);
+    print_str("\nsteps"); matching::comma(p.steps);
+    if f.loose { print_str(",loose_cover,yes"); } else { print_str(",loose_cover,no"); }
+    print_str(",bumps"); matching::comma(bumps);
+    print_str(",dents"); matching::comma(dents);
+    print_str("\nkind,scale,swapped,replayed_coronas,");
+    plain::heading();
+    println();
+    let mut list: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    // Shapes without a tiling, and those of them that stay open to the end.
+    let mut bare: Vec<usize> = vec_new();
+    let mut open: Vec<usize> = vec_new();
+    for swap in 0usize..2 {
+        for e in 0usize..6*CELLS { marks[e] = if swap == 1 { plain::swapped(given[e]) } else { given[e] }; }
+        let turned = marked::described(key, CELLS, &marks);
+        for size in 0usize..realize::SCALES {
+            if !realize::fits(size, edges::PAIRS) { continue; }
+            let shape = realize::plain(&turned, size);
+            print_str("plain");
+            plain::scale_name(size);
+            matching::comma(swap);
+            if !wide::allowed(&shape) { print_str(",outside_limits\n"); continue; }
+            if plain::stored(&list, &ends, &shape) { print_str(",repeated\n"); continue; }
+            plain::store(&mut list, &mut ends, &shape);
+            assert plain::converted(&mut f, key, CELLS, &marks, edges::PAIRS, p.depth, size, &shape);
+            matching::comma(p.depth);
+            print_str(",");
+            let r = plain::study(&shape, 1, plain::COPIES, matching::CAP);
+            plain::line(&shape, &r);
+            println();
+            plain::shown(&shape, &r);
+            if r.copies == 0 {
+                assert vec_try_reserve(&mut bare, 1);
+                vec_push(&mut bare, ends.len()-1);
+            }
+        }
+    }
+    print_str("kind,cells,spans,replayed_coronas,holes_next_depth,holes_coronas,holes_steps,");
+    print_str("disks_next_depth,disks_coronas,disks_steps,coronas_from,coronas_to,verdict\n");
+    for i in 0usize..bare.len() {
+        let k = bare[i];
+        let from = if k == 0 { 0usize } else { ends[k-1] };
+        let r = deeper(&list[from..ends[k]], p.depth, STEPS);
+        show(&list[from..ends[k]], p.depth, &r);
+        if r.holes != corona::EXHAUSTED {
+            assert vec_try_reserve(&mut open, 1);
+            vec_push(&mut open, k);
+        }
+    }
+    for i in 0usize..2 {
+        let other = left(i == 1, &mut marks);
+        let turned = marked::described(other, FOUR, &marks);
+        let size = scale(i == 1);
+        let shape = realize::plain(&turned, size);
+        assert wide::allowed(&shape) && !plain::stored(&list, &ends, &shape);
+        plain::store(&mut list, &mut ends, &shape);
+        assert plain::converted(&mut f, other, FOUR, &marks, edges::PAIRS, PAIR, size, &shape);
+        let r = deeper(&shape, PAIR, STEPS);
+        show(&shape, PAIR, &r);
+        if r.holes != corona::EXHAUSTED {
+            assert vec_try_reserve(&mut open, 1);
+            vec_push(&mut open, ends.len()-1);
+        }
+    }
+    plain::rounds(&list, &ends, &open);
+}

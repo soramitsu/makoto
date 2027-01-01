@@ -12,11 +12,13 @@ sh formal/lean/audit/S1/real_goals.sh --work "$NEW" \
   --suite acceptance --makotoc "$MAKOTOC" --declarations --print-controls --require-all
 ```
 
-The shell runs the original Rust and Lean observers in private trees.
-`s1_comparison` prepares the shared printer fragments and service sources,
-checks every library pin before and after fresh Core emission and hashes
-the actual observer inputs. The original Rust generator and the Lean
-generator remain independent. [s1_goals](../s1_goals/README.md) checks
+The shell runs the [observer](../../lean/audit/S1/observers/goals.mkt) of the
+Makoto modules and the Lean observer in private trees. The first one prints
+each obligation itself (`s1_lines.mkt` beside it), and the shell records the
+digests of its sources in the member `rust` of the report. `s1_comparison`
+prepares the Lean printer and the service sources, checks every library pin
+before and after fresh Core emission and hashes the Lean inputs. The
+production generator and the Lean generator remain independent. [s1_goals](../s1_goals/README.md) checks
 each ordered transcript, including refusals, example identifiers and
 lemma laws. A body contributes only after a complete match. The final
 report binds any requested release packets to one target and build.

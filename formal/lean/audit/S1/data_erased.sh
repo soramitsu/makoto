@@ -157,17 +157,7 @@ edit invalid ghostarms 14
 edit changed ghostmatch 8
 "$erased" snapshot "$logs/cores" >"$logs/inputs"
 
-src=$work/source
-mkdir -p "$src/formal/lean/Makoto"
-cp "$root/Cargo.toml" "$root/Cargo.lock" "$src/"
-cp "$root/formal/lean/Makoto/Prelude.lean" "$root/formal/lean/Makoto/V2.lean" "$src/formal/lean/Makoto/"
-tar -cf "$work/input.tar" --exclude .git --exclude target -C "$root" crates std
-tar -xf "$work/input.tar" -C "$src"
-rm "$work/input.tar"
-examples=$src/crates/ukehi/examples
-mkdir -p "$examples"
-cp "$here/data_erased.rs" "$examples/data_erased.rs"
-"$erased" rust "$here/data_goal.rs" >"$examples/erased_printer.inc"
+sh "$here/observers/goals.sh" "$root" "$work/source" "$work/observe" >"$logs/sources"
 
 core_path() {
     case "$1" in
@@ -175,16 +165,13 @@ core_path() {
         *) printf '%s/%s.json\n' "$work" "$1" ;;
     esac
 }
-(
-    cd "$src"
-    export CARGO_TARGET_DIR="$src/target"
-    while read -r input slots; do
-        file=$(core_path "$input")
-        # Only unsigned slot lists emitted by the checker are split.
-        # shellcheck disable=SC2086
-        cargo run -q --locked --offline -j "$jobs" -p ukehi --example data_erased -- "$file" $slots </dev/null
-    done <"$logs/slots"
-) >"$logs/production"
+while read -r input slots; do
+    file=$(core_path "$input")
+    # Only unsigned slot lists emitted by the checker are split.
+    # shellcheck disable=SC2086
+    "$work/observe" bodies "$file" $slots </dev/null
+done <"$logs/slots" >"$logs/production"
+sh "$here/observers/freeze.sh" check "$root" "$work/source" >&2
 
 export LEAN_PATH="$work" LEAN_NUM_THREADS=1
 while read -r probe inputs; do

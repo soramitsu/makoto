@@ -1,0 +1,105 @@
+// Check a C unit before a compiler sees it. A build accepts C text from its
+// caller, so only what the back end itself writes may pass: fixed includes,
+// ASCII text, octal escapes and a few builtins. A directive, a pragma or
+// inline assembly could name further inputs of the compiler.
+//
+// The back end's own preludes at the start of a unit may use more. They are
+// recognized by their exact bytes and set aside.
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::starts;
+
+const HEADERS: [u8; 82] = b"dispatch/dispatch.h limits.h stdbool.h stddef.h stdint.h stdio.h stdlib.h string.h";
+const BUILTINS: [u8; 83] = b"__builtin_mul_overflow __builtin_memcpy __builtin_memmove __builtin_memset __FILE__";
+// The only declarations with an attribute outside the preludes.
+// The files between the CRC tables and the big integer switch, in order.
+const LATER: [u8; 136] = b"crc16.c\nsha256.c\nsha256/byte_pair.c\nstream_prefix.h\nunroll.h\nchecked_product.h\nchecked_sum.h\nowned_stdin\nlocal_declarations\nwide_prelude";
+const INLINE: [u8; 45] = b"static inline __attribute__((always_inline)) ";
+const CLEARING: [u8; 81] = b"static __attribute__((noinline, disable_tail_calls, zero_call_used_regs(\"all\"))) ";
+
+fn skip(source: &[u8], at: usize, part: &[u8]) -> usize {
+    if starts(&source[at..source.len()],&part) { at+part.len() } else { at }
+}
+
+fn skip_file(source: &[u8], at: usize, name: &[u8]) -> usize uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    cg_files::add(&mut words,&name);
+    skip(&source,at,&words)
+}
+
+// Where the text after the preludes begins. Each has one slot, in the order
+// in which cg_program writes them.
+fn preludes(source: &[u8]) -> usize uses alloc {
+    let first = skip_file(&source,0,b"header");
+    if first == 0 || first == source.len() || source[first] != 10 { return 0; }
+    let mut at = skip_file(&source,first+1,b"utf8.c");
+    at = skip(&source,at,b"\n");
+    let crc = skip_file(&source,at,b"crc64.c");
+    if crc > at { at = skip_file(&source,crc,b"copy_crc.c"); }
+    for i in 0usize..10 { let name = cert_text::line(&LATER,i); at = skip_file(&source,at,&name); }
+    at = skip(&source,at,b"#define MK_BIG_SHARED 1\n");
+    at = skip_file(&source,at,b"bigint.h");
+    at = skip_file(&source,at,b"atomic_prelude");
+    at = skip_file(&source,at,b"clear_registers_guard");
+    at = skip(&source,at,b"\n");
+    at = skip_file(&source,at,b"interleave_target");
+    skip_file(&source,at,b"parallel.c")
+}
+
+fn listed(table: &[u8], name: &[u8]) -> bool { match cert_text::word_index(&table,&name) { Some(_) => true, None => false, } }
+
+// Only `#include <NAME>` of a known header.
+fn directive(line: &[u8]) -> bool uses alloc {
+    let text = rc_base::trimmed(&line);
+    let n = text.len();
+    if n < 12 || !starts(&text,b"#include <") || text[n-1] != 62 { return false; }
+    listed(&HEADERS,&text[10..n-1])
+}
+
+fn is_octal(b: u8) -> bool { b >= 48 && b <= 55 }
+
+fn bytes_pass(s: &[u8], from: usize) -> bool {
+    let mut i = from;
+    while i < s.len() decreases s.len()-i {
+        let b = s[i];
+        if b == 92 && (s.len()-i < 4 || !is_octal(s[i+1]) || !is_octal(s[i+2]) || !is_octal(s[i+3])) { return false; }
+        if (b < 32 && b != 10 && b != 9) || b == 127 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn words_pass(line: &[u8]) -> bool {
+    let mut i = if starts(&line,&INLINE) { INLINE.len() } else if starts(&line,&CLEARING) { CLEARING.len() } else { 0usize };
+    while i < line.len() decreases line.len()-i {
+        let start = i;
+        while i < line.len() && (cert_text::is_letter(line[i]) || cert_text::is_digit(line[i]) || line[i] == 95) decreases line.len()-i { i += 1; }
+        if i == start { i += 1; continue; }
+        if is(&line[start..i],b"asm") || is(&line[start..i],b"_Pragma") { return false; }
+        if starts(&line[start..i],b"__") && !listed(&BUILTINS,&line[start..i]) { return false; }
+    }
+    true
+}
+
+fn passes(source: &[u8]) -> bool uses alloc {
+    for i in 0usize..source.len() { if source[i] > 127 { return false; } }
+    // Trigraphs and digraphs spell a directive without its sign.
+    if cert_text::has(&source,b"\x3f\x3f") || cert_text::has(&source,b"%:") { return false; }
+    let from = preludes(&source);
+    if !bytes_pass(&source,from) { return false; }
+    let mut at = from;
+    while at < source.len() decreases source.len()-at {
+        let mut end = at;
+        let mut sign = false;
+        while end < source.len() && source[end] != 10 decreases source.len()-end { if source[end] == 35 { sign = true; } end += 1; }
+        if sign && !directive(&source[at..end]) { return false; }
+        if !words_pass(&source[at..end]) { return false; }
+        at = end+1;
+    }
+    true
+}
+
+pub fn check(source: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    if passes(&source) { return true; }
+    rc_base::fail(&mut list,&rc_base::BUILD,b"unsupported compiler input in generated C")
+}

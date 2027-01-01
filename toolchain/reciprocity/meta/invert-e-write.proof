@@ -1,0 +1,48 @@
+; Lift a prefix copy and the last eight physical cells to a row write.
+; The old layout recovers the index of each previously live handle.
+(thm EzWrite
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      n BiI F RwAddr G RwAddr S MsState U MsState r RwRow
+    (-> (JfStride at IaEight) (JwRange word idx (at n BiZ))
+        (JwRange word idx (at (BiS n) BiZ))
+        (DzRange raw key flag word at n F S)
+        (DzRange raw key flag word at (BiS n) G U)
+        (Pi q BiI (-> (BiLt q (at n BiZ)) (McWordEq (F q) (G q))))
+        (RwSame (FwPack (FvSlice at G n)) r)
+        (RwWrite (DzMemory raw idx) S U (FvAddr word at n) r)))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      n BiI F RwAddr G RwAddr S MsState U MsState r RwRow
+      stride (JfStride at IaEight) before (JwRange word idx (at n BiZ))
+      after (JwRange word idx (at (BiS n) BiZ))
+      src (DzRange raw key flag word at n F S)
+      dst (DzRange raw key flag word at (BiS n) G U)
+      copy (Pi q BiI (-> (BiLt q (at n BiZ)) (McWordEq (F q) (G q))))
+      last (RwSame (FwPack (FvSlice at G n)) r)
+    (let m (DzMemory raw idx) (let addr (FvAddr word at)
+    (let N (BiS n)
+    (let keep (fn j MsWord (RwSame (m U j) (m S j)))
+    (let prior (Pi j MsWord (-> (McLive S j) (keep j)))
+    (let wrote (RwSame (m U (addr n)) r)
+    (let result (And prior wrote)
+      (src result
+        (fn layout (RwLayout S addr n)
+            reads (Pi q BiI (-> (BiLt q (at n BiZ)) (McWordEq (raw S q) (F q))))
+            fields (Pi i BiI (-> (BiLt i n) (DzFields key flag word at F S i)))
+          (dst result
+            (fn updated (RwLayout U addr N)
+                out (Pi q BiI (-> (BiLt q (at N BiZ)) (McWordEq (raw U q) (G q))))
+                fresh (Pi i BiI (-> (BiLt i N) (DzFields key flag word at G U i)))
+              (let packed (fn i BiI live (BiLt i N)
+                    (DzPacked raw idx word at N U G i stride after live out))
+                (pair prior wrote
+                  (fn j MsWord live (McLive S j)
+                    (mp (McLive S j) (RwBefore addr n j) (layout j) live (keep j)
+                      (fn i BiI lt (BiLt i n) eq (McWordEq (addr i) j)
+                        (let old (m S (addr i))
+                        (let back (fn row RwRow (RwSame row old))
+                        (let start (DzPacked raw idx word at n S F i stride before lt reads)
+                        (let same (EzPrior at n F G i stride lt copy back (start back (FwId old)))
+                          (eq keep
+                            (fn P RwTest yes (P (m U (addr i)))
+                              (same P (packed i (BiNext (BiS i) n lt) P yes)))))))))))
+                  (last (RwSame (m U (addr n))) (packed n (BiSelf N))))))))))))))))))

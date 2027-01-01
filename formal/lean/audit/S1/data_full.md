@@ -63,7 +63,7 @@ instances.
   shift for all operands.
 
 `computeSound` and `performSound` assume that literal array lengths are
-below 2^64 and variant numbers below 2^32. The Rust field types ensure the
+below 2^64 and variant numbers below 2^32. The field types of the interpreter in Rust ensured the
 bound for repeat counts and variant numbers. An array literal stores a list of
 operands, so its bound follows from the size of memory. The Lean syntax uses
 unbounded numbers.
@@ -72,7 +72,7 @@ The proofs use at most `propext`, `Classical.choice` and `Quot.sound`.
 
 ## What is tested
 
-[data_full.rs](data_full.rs) builds programs with the production builders,
+The [observer](../../../native/raw_runs/observe/run_full.mkt) builds the [programs](../../../native/raw_runs/observe/full.txt),
 validates them and runs the unmodified interpreter. [DataFullVM](DataFullVM.lean)
 decodes the same Core bytes and compares the returned value or fault class,
 the fault site and the step count.
@@ -101,7 +101,7 @@ Lean's answer for them is printed for information. They never count as
 agreement. Several of them succeed in Lean, because this interpreter does
 not repeat the validator's static checks.
 
-These comparisons are finite tests. They do not prove that the Rust code
+These comparisons are finite tests. They do not prove that the interpreter
 implements the Lean definitions.
 
 ## Controls
@@ -112,7 +112,7 @@ cast, a lost box, a copied box, a box retired twice, the wrong arm and
 exchanged arm bodies, a reversed range and a row that is taken but kept. Every module before the named theorem must still
 compile, and every error must lie inside that theorem.
 
-Six changes to the Rust interpreter must fail the comparison. A seventh
+Six changes to the interpreter must fail the comparison. A seventh
 control exchanges two arm bodies in recorded Core. For every recorded run the
 comparison also rejects a changed answer and a changed step count, except
 that a step-limit result has no answer to change.
@@ -122,50 +122,48 @@ that a step-limit result has no answer to change.
 * Calls, intrinsics, loans and reference parameters. [data_call](data_call.md)
   and [data_loan](data_loan.md) add them.
 * Contracts and ghost locals. A ghost statement has no effect here, as in the
-  Rust interpreter when it does not check contracts. Only the [static harness](data_static.md) runs one, `Assert`.
+  interpreter when it does not check contracts. Only the [static harness](data_static.md) runs one, `Assert`.
 * `Vec`, `Shared`, box allocation, byte strings and other heap operations
 * `Spawn`, `WithLock`, atomics, tasks and scheduling
 * Console input, output and other host effects
 * Static preservation. No theorem says that a program accepted by the
   validator never reaches `invalid`.
-* The Rust interpreter, validator and compiler themselves
+* The interpreter, validator and compiler themselves
 
 A reached operation from the first four groups is rejected as `invalid`. It
 cannot produce a successful answer.
 
 ## Reproduction
 
-Use Kamotsu built from this checkout. A fresh run also needs Cargo with
-the locked dependencies cached, Lean 4.30.0 and `leanchecker`. Start at
-the repository root. For the original December 23 report, supply the
-matching pre-merge sources and packet.
+Build Kamotsu and `makoto-seed` from this checkout. `KAMOTSU` names the first,
+`MAKOTO_TOOLS` the directory of the second (`target/toolchain`). A fresh run also needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 audit=formal/lean/audit/S1/data_full.sh
-sh "$audit" --sources "$original" --archive "$packet"
-```
-
-The first committed snapshot that includes this driver is `7013f4fc`.
-It already includes changes to the validator and Lean schema. Use
-`--snapshot` to export that revision and reproduce its separate report.
-
-```sh
 work=$(mktemp -d)
-sh "$audit" --snapshot --work "$work/full" --jobs 2
-sh "$audit" --snapshot --archive "$work/full"
+sh "$audit" --work "$work/full" --jobs 2
+sh "$audit" --archive "$work/full"
 ```
 
-`--work` runs the Rust interpreter in a private tree, checks 35 Lean
+`--work` builds the [observer](../../../native/raw_runs/observe/run_full.mkt) from the modules of the
+interpreter and the validator, runs the [97 programs](../../../native/raw_runs/observe/full.txt), checks 35 Lean
 modules and their assumptions, compares the executions and runs every
 control. `--archive` uses Makoto alone to check sources, observations,
 scalar arithmetic, totals and the report digest. It reads the proof
-and mutation logs from that report. The original and snapshot identities
-are checked separately.
+and mutation logs from that report.
 
-| Source | Report SHA-256 |
+| Record | Report SHA-256 |
 | --- | --- |
-| December 23 archive | `8938dca50b7c307f9efd9844e13429ebb79bdf5a85010a2d4802f2635ebc4509` |
-| December 25 snapshot | `dabb8c10235ccf4f8b0643ed3c3eb214866e3863f7ff78522ee03273f872cafb` |
+| Interpreter in Makoto | `30332a0377ef4dbe8732e612a0cc91566b24f559ee8127219c52fa7b140161b7` |
+| December 23, in Rust | `8938dca50b7c307f9efd9844e13429ebb79bdf5a85010a2d4802f2635ebc4509` |
+| December 25 snapshot, in Rust | `dabb8c10235ccf4f8b0643ed3c3eb214866e3863f7ff78522ee03273f872cafb` |
 
-The December 25 comparison reproduced the former driver's report byte
-for byte. The December 23 packet was unavailable for that comparison.
+The reader accepts only the first digest. It covers everything in
+the report except the digests of the observer's own modules. The sources of
+the snapshot, including the observer in Rust, are in Git revision `7013f4fc`. The
+numbers of programs, runs, steps, scalar rows and rejected changes are the
+ones published for the former records. The new observations and Lean messages
+give exactly the digest of the snapshot when the report has the old form, the
+source digests and the 1,587 audited theorems of that revision, and
+the list of source files that the [control report](RAW-SEMANTICS.md) describes.

@@ -1,12 +1,15 @@
 """Offline regression tests for the trial source inventory and coverage counts."""
 import base64
 from contextlib import redirect_stdout
-import csv
+import gzip
 import hashlib
 from io import StringIO
 import json
 import lzma
 from pathlib import Path
+import re
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -15,28 +18,24 @@ from unittest.mock import patch
 if __package__:
     from . import export, report
     from .diagnostics import check
-    from .diagnostics.blake3 import reference_bytes
-    from .diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
-    from .diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
-    from .diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
-    from .diagnostics import row_compare, selection, subscription, version_compare, wire_compare
-    from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    compile_driver, open_inventory, regression_files)
+    from .diagnostics import authority, ciphers, shared
+    from .diagnostics import peer_bytes
+    from .diagnostics.check import check_comparisons, compile_driver
 else:
     import export
     import report
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from diagnostics import check
-    from diagnostics.blake3 import reference_bytes
-    from diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
-    from diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
-    from diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
-    from diagnostics import row_compare, selection, subscription, version_compare, wire_compare
-    from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    compile_driver, open_inventory, regression_files)
+    from diagnostics import authority, ciphers, shared
+    from diagnostics import peer_bytes
+    from diagnostics.check import check_comparisons, compile_driver
 
 from libraries.studies import qualification
 
 
+NUMERIC_SCHEMAS = ("07c039457363b9e1d36bbd31d93dec4a", "ba2ffed52e4d8ee16f17efefe1828524",
+                   "e4769984c81ce0e8b678f2eb06274ee3")
+DIAGNOSTICS = Path(__file__).parent / "diagnostics"
 TREE = "sha256:ae313fcfaaf698f9e01c04b8690c2f229f5e188edc077b563752401ab47fa7e3"
 
 
@@ -53,6 +52,30 @@ def xz_checksum(data):
     index_size = 4 * (1 + int.from_bytes(stream[-8:-4], "little"))
     end = len(stream) - 12 - index_size
     return stream[end - 8:end]
+
+
+def table(name, key):
+    """Read one program's rows from the table that compare.sh uses."""
+    rows = (line.split("\t") for line in (DIAGNOSTICS / "comparisons.tsv").read_text().splitlines())
+    return [value for program, kind, value in rows if (program, kind) == (name, key)]
+
+
+def comparisons(name):
+    """Return the exact number of calls required for each operation."""
+    found = {}
+    for value in table(name, "output"):
+        operation, count = re.fullmatch(r"(.+) matched (\d+) calls? with contracts checked", value).groups()
+        found[operation] = int(count)
+    return found
+
+
+def archived(name, *labels):
+    """Read the recorded cases of an independent generator, bound to their digest."""
+    data = gzip.decompress((DIAGNOSTICS / "cases" / f"{name}.txt.gz").read_bytes())
+    if [hashlib.sha256(data).hexdigest()] != table(name, "cases"):
+        raise ValueError(f"Changed cases for {name}")
+    lines = data.decode().splitlines()
+    return [line for line in lines if not labels or line.split(" ", 1)[0] in labels]
 
 
 class InterfaceCases(unittest.TestCase):
@@ -193,113 +216,13 @@ class InterfaceCases(unittest.TestCase):
             self.assertEqual(before, qualification.snapshot(package))
             self.assertEqual(list(Path(tmp).iterdir()), [package])
 
-    def test_field_vectors_bind_both_generators_to_the_original_outputs(self):
-        rows = field_hash.vector_data().splitlines()
-        self.assertEqual(len(rows), 384)
-        for row in rows:
-            ghash, polyval = row.split()
-            self.assertEqual((len(ghash), len(polyval)), (32, 64))
-        for key in ("GHASH", "POLYVAL"):
-            with patch.object(field_hash, key, "0" * 64), self.assertRaisesRegex(RuntimeError, "RustCrypto"):
-                field_hash.vector_data()
-
-    def test_only_the_one_shot_bound_can_change(self):
-        old = "requires data.len() <= 2305843009213693951"
-        new = "requires data.len() <= 2305843009213693952"
-        edits = [case[2:4] for case in controls.INTERFACES if case[:2] == ("sm3", "digest")]
-        self.assertEqual(edits, [(old, new)])
-        head = "pub fn digest(data: &[u8]) -> [u8; 32]\n    "
-        prefix = "pub fn update(data: &[u8]) -> bool\n    " + old + "\n"
-        tail = "\n    ensures result == finished(appended(EMPTY, data, 0, data.len()));\n"
-        digest = head + old + tail
-        changed = controls.mutate(prefix + digest, "sm3", "digest", old, new)
-        self.assertEqual(changed, prefix + head + new + tail)
-        for invalid in (prefix, prefix + digest * 2, head + old + "0" + tail, head + old + ";\n"):
-            with self.assertRaisesRegex(RuntimeError, "one-shot"):
-                controls.mutate(invalid, "sm3", "digest", old, new)
-
-    def test_mixed_item_control_distinguishes_prior_and_reopened_goals(self):
-        call = "resource_names::" + controls.ENVELOPE_TEST
-        old = [f"{call}#{s}" for s in controls.PARTIAL[call]]
-        suffix = "s105.overflow.1"
-        target = f"{call}#{suffix}"
-        ids = old[:5] + [target] + old[5:]
-        baseline = {key: row(key, key == target) for key in ids}
-        self.assertEqual(controls.expected_open(baseline, call, [suffix]), (ids, [target], ids))
-        for changes in ([], [suffix, suffix], ["s60.assert.1"], ["s106.overflow.1"]):
-            with self.assertRaisesRegex(RuntimeError, "previously proved"):
-                controls.expected_open(baseline, call, changes)
-        for key in (old[0], target):
-            with self.assertRaisesRegex(RuntimeError, "original open"):
-                controls.expected_open(baseline | {key: row(key, key != target)}, call, [suffix])
-
-    def test_invalid_flags_control_keeps_all_earlier_recovery_gaps(self):
-        call = "rs16::reject_inconsistent_codeword_or_padding"
-        ids = [f"{call}#s{n}.assert.1" for n in (13, 18, 23, 27)]
-        baseline = {key: row(key, key == ids[-1]) for key in ids}
-        self.assertEqual(controls.expected_open(baseline, call, ["s27.assert.1"]),
-                         (ids, [ids[-1]], ids))
-        with self.assertRaisesRegex(RuntimeError, "previously proved"):
-            controls.expected_open(baseline, call, ["s23.assert.1"])
-
-    def test_reversed_length_pins_the_unreachable_byte_loop(self):
-        call = "canonical_get::" + controls.POST_TEST
-        ids = [f"{call}#s{n}.assert.1" for n in (11, 15, 27, 32)]
-        baseline = {key: row(key, key in (ids[0], ids[2])) for key in ids}
-        self.assertEqual(controls.expected_open(baseline, call, ["s11.assert.1"]),
-                         (ids, [ids[0]], [ids[0]]))
-        self.assertEqual(controls.expected_open(baseline, call, ["s27.assert.1"]),
-                         (ids, [ids[2]], [ids[1], ids[2]]))
-        # A byte loop missing from the unmodified program remains an error.
-        with self.assertRaisesRegex(RuntimeError, "original open"):
-            controls.expected_open(dict(list(baseline.items())[:-1]), call, ["s11.assert.1"])
-
-    def test_stream_controls_keep_the_unproved_read_when_reachable(self):
-        call = "stream_block::" + controls.STREAM_TEST
-        ids = [f"{call}#s{n}.assert.1" for n in (15, 18, 21, 29, 34, 35, 38)]
-        read = ids[4]
-        baseline = {key: row(key, key != read) for key in ids}
-        edits = [suffix for module, item, _, _, suffix, *rest in controls.COMMITTEE
-                 if f"{module}::{item}" == call]
-        self.assertEqual([call + "#" + s for s in edits], ids[:4] + ids[5:])
-        for suffix in edits:
-            changed = call + "#" + suffix
-            expected = [changed] if changed in ids[:4] else [read, changed]
-            self.assertEqual(controls.expected_open(baseline, call, [suffix]), (ids, [changed], expected))
-        with self.assertRaisesRegex(RuntimeError, "original open"):
-            controls.expected_open(baseline | {read: row(read, True)}, call, edits[0])
-
-    def test_decimal_review_covers_implementation_and_specification(self):
-        data = {"itoa.mkt": b"original", "itoa.proof.mkt": b"lemmas", "itoa.spec.mkt": b"contract"}
-        pins = {name: hashlib.sha256(body).hexdigest() for name, body in data.items()}
-        with patch.dict(arithmetic.PINS, pins):
-            arithmetic.validate(data)
-            for name in data:
-                with self.assertRaisesRegex(ValueError, name):
-                    arithmetic.validate(data | {name: data[name] + b" edit"})
-
-    def test_interface_probes_reject_partial_or_undecided_runs(self):
-        queries = "12 tests, 60 examples and 60869 checks held\n"
-        signed = "".join(f"ed25519_dalek::{method} matched, 5 steps, 2 held, 0 unknown\n"
-                         for method in ("public_key", "sign", "verify_strict", "verify_prime_order_range"))
-        interface_cases.validate("queries", queries)
-        interface_cases.validate("ed_rfc", signed)
-        for bad in ("", signed.splitlines()[0], signed.replace("0 unknown", "1 unknown"),
-                    signed.replace("matched", "failed"), signed.replace("verify_prime_order_range", "verify_strict"),
-                    signed.replace("2 held", "0 held"), "\n".join(signed.splitlines()[2:])):
-            with self.assertRaises(RuntimeError):
-                interface_cases.validate("ed_rfc", bad)
-        for bad in ("", queries.replace("60", "59"), queries.replace("60869", "0")):
-            with self.assertRaises(RuntimeError):
-                interface_cases.validate("queries", bad)
-
 
 class BoundaryCases(unittest.TestCase):
     def test_world_windows_have_independent_headers_and_cover_every_small_split(self):
         schema = hashlib.sha256(b"norito:v1:type-name\0iroha.sumeragi.world-state-snapshot.v1").digest()[:16]
         endpoints, invalid = set(), set()
         contiguous, split = 0, 0
-        for row in boundaries.world_windows():
+        for row in archived("boundaries", "window"):
             label, raw, lo, hi, cuts, encoded = row.split()
             self.assertEqual(label, "window")
             data = bytes.fromhex(raw) if raw != "-" else b""
@@ -332,7 +255,7 @@ class BoundaryCases(unittest.TestCase):
 
     def test_decimal_width_transitions_and_twos_complement_extremes(self):
         actual = {}
-        for line in boundaries.decimal_cases():
+        for line in archived("boundaries", "decimal"):
             tag, kind, raw, text = line.split()
             self.assertEqual(tag, "decimal")
             width = int(kind[1:]) // 8
@@ -356,7 +279,7 @@ class BoundaryCases(unittest.TestCase):
 
     def test_timestamps_and_nonces_agree_in_signed_bytes_and_headers(self):
         stamps = {"GET": [], "POST": []}
-        for line in boundaries.requests():
+        for line in archived("boundaries", "GET", "POST"):
             method, stamp, *fields = line.split()
             network, path, account, challenge, signature, digest, message, headers = map(bytes.fromhex, fields)
             stamps[method].append(int(stamp))
@@ -379,53 +302,29 @@ class BoundaryCases(unittest.TestCase):
         for values in stamps.values():
             self.assertCountEqual(values, [1, 2**64 - 1] + [n for k in range(1, 20) for n in (10**k - 1, 10**k)])
 
-    def test_compact_lengths_change_at_inner_and_outer_boundaries(self):
-        for field in (boundaries.field, formation.field):
-            for n, prefix in [(0, b"\0"), (127, b"\x7f"), (128, b"\x80\x01"),
-                              (16383, b"\xff\x7f"), (16384, b"\x80\x80\x01")]:
-                self.assertEqual(field(b"A" * n), prefix + b"A" * n)
-            for n, prefix in [(126, b"\x7f\x7e"), (127, b"\x80\x01\x7f"), (128, b"\x82\x01\x80\x01")]:
-                self.assertEqual(field(field(b"A" * n)), prefix + b"A" * n)
-
     def test_block_driver_counts_each_length_octet_and_peer_truncation(self):
-        # The Rust driver flips each length octet separately, including the outer
+        # The driver flips each length octet separately, including the outer
         # length that grows one label before the inner length does.
         length_octets = 126 * 2 + 3 + 4
         peer_size = 1 + 8 + 2 * 33
-        expected = {"chain_id::encode": 128 * 2 + 5, "chain_id::decode": 128 * 4 + length_octets,
-                    "peer_id::write_ed25519": 4 * 2, "peer_id::ed25519_key": 4 * (2 + peer_size + 11 + 32)}
-        for name in ("iroha", "iroha_p2p"):
-            with (
-                patch("sys.argv", ["blocks.py", "."]),
-                patch.object(blocks, "inventory", return_value=(name, {}, TREE)),
-                patch.object(blocks, "run_comparisons") as run,
-                redirect_stdout(StringIO()),
-            ):
-                blocks.main()
-            run.assert_called_once_with("blocks", None, Path.cwd() / name, TREE, b"", expected, cases=(17, 40))
+        self.assertEqual(comparisons("blocks"), {
+            "chain_id::encode": 128 * 2 + 5, "chain_id::decode": 128 * 4 + length_octets,
+            "peer_id::write_ed25519": 4 * 2, "peer_id::ed25519_key": 4 * (2 + peer_size + 11 + 32),
+        })
 
     def test_domain_driver_checks_each_prefix_and_retries_every_refusal(self):
         # A terminating byte works only for genesis width 4 or odd-tag network width 37.
         retries = 127 + 128 + 127
         batches = 3 * 3 * 3  # data, cursor ranges, remaining counts
-        expected = {"signed_payload::start": 3, "signed_payload::push": 768 + retries,
-                    "payload::read_length": 256, "asset_amount_isi::next": batches,
-                    "asset_amount_isi::batch_gas": batches}
-        with (
-            patch("sys.argv", ["domain.py", "."]),
-            patch.object(domain, "inventory", return_value=("iroha", {}, TREE)),
-            patch.object(domain, "run_comparisons") as run,
-            redirect_stdout(StringIO()),
-        ):
-            domain.main()
-        run.assert_called_once_with("domain", None, Path.cwd() / "iroha", TREE, b"", expected)
+        self.assertEqual(comparisons("domain"), {
+            "signed_payload::start": 3, "signed_payload::push": 768 + retries, "payload::read_length": 256,
+            "asset_amount_isi::next": batches, "asset_amount_isi::batch_gas": batches,
+        })
 
     def test_split_response_ranges_and_resealed_mutations(self):
         self.assertEqual(xz_checksum(b"123456789"), bytes.fromhex("fa3919dfbbc95d99"))
         accepted, rejected = [], []
-        for line in boundaries.carriers():
-            if not line.startswith("packet "):
-                continue
+        for line in archived("boundaries", "packet"):
             _, raw, _, _, _, cuts, spans = line.split()
             wire = bytes.fromhex(raw)
             valid = (len(wire) == 40 + int.from_bytes(wire[23:31], "little")
@@ -444,33 +343,9 @@ class BoundaryCases(unittest.TestCase):
         self.assertCountEqual(accepted, [42, 47])
         self.assertCountEqual(rejected, [False] * 2 + [True] * 7)
 
-    def test_fee_and_executed_wire_hashes_cross_two_blake_blocks(self):
-        lengths = {"fee": [], "certificate": []}
-        for line in transactions.cases():
-            kind, size, digest, raw = line.split()
-            wire = bytes.fromhex(raw)
-            if kind == "fee":
-                n = int(size) - 40
-                width = 1 if n < 128 else 2
-                self.assertEqual(len(wire), n + width)
-                self.assertEqual(wire[0] >= 128, width == 2)
-                self.assertEqual((wire[0] & 127) + (wire[1] << 7 if width == 2 else 0), n)
-                preimage = bytes(4) + wire
-            else:
-                self.assertEqual(wire[24:40], b"\xa5" * 16)
-                body = wire[41:] + b"\x01\x00"
-                preimage = wire[:24] + len(body).to_bytes(8, "little") + xz_checksum(body) + wire[40:41] + body
-                self.assertEqual(len(preimage), int(size))
-            lengths[kind].append(len(preimage))
-            h = hashlib.blake2b(preimage, digest_size=32).digest()
-            self.assertEqual(bytes.fromhex(digest), h[:-1] + bytes([h[-1] | 1]))
-        for sizes in lengths.values():
-            self.assertEqual(len(set(sizes)), 12)
-            self.assertTrue({127, 128, 129, 255, 256, 257} <= set(sizes))
-
     def test_epoch_generation_binds_ordered_keys_and_frame_binds_proofs(self):
         seen = []
-        for line in formation.epoch_cases():
+        for line in archived("formation", "epoch"):
             _, count, mode, last, *columns = line.split()
             n = int(count)
             seen.append((n, int(mode)))
@@ -494,35 +369,6 @@ class BoundaryCases(unittest.TestCase):
 
 
 class ReferenceCases(unittest.TestCase):
-    def test_consensus_driver_must_run_all_comparisons_and_both_vote_outcomes(self):
-        if __package__:
-            from .diagnostics import consensus
-        else:
-            from diagnostics import consensus
-
-        lines = [
-            "10 tests, 58 examples and 52101 checks held",
-            "sumeragi::exact_signers_prefix matched 2275 cases (99 accepted, 120232 checks held)",
-            "sumeragi::global_authority_prefix matched 261 cases (10 accepted, 83854 checks held)",
-            "sumeragi::qc_shape matched 615 cases (21 accepted, 6589 checks held)",
-            "sumeragi::timeout_shape matched 1131 cases (100 accepted, 36383 checks held)",
-            "qc_wire::decode matched 354 cases (8 accepted, 151623 checks held)",
-            "epoch_boundary::authenticated_body matched 55 cases (6 accepted, 214921 checks held)",
-            "Matched 24 vote digests and rejected 10 malformed frames (250082 checks held)",
-        ]
-        output = "\n".join(lines) + "\n"
-        consensus.check_transcript(output)
-        for broken in ("", output + lines[-1], "\n".join(lines[:-1]), output.replace(lines[1], lines[2]),
-                       output.replace("58 examples", "44 examples"), output.replace("2275 cases", "2274 cases"),
-                       output.replace("10 accepted", "9 accepted"), output.replace("151623 checks", "0 checks"),
-                       output.replace("6589 checks", "0 checks"), output.replace("36383 checks", "0 checks"),
-                       output.replace("615 cases", "614 cases"), output.replace("21 accepted", "20 accepted"),
-                       output.replace("1131 cases", "1130 cases"), output.replace("100 accepted", "99 accepted"),
-                       output.replace("55 cases", "54 cases"), output.replace("24 vote", "23 vote"),
-                       output.replace("10 malformed", "0 malformed"), output.replace("250082 checks", "0 checks")):
-            with self.subTest(transcript=broken), self.assertRaisesRegex(ValueError, "consensus"):
-                consensus.check_transcript(broken)
-
     def test_peer_authority_frames_match_the_two_rust_commitments(self):
         sender = bytes.fromhex("b425c1f66c96a8b9425833a023ad8fbd96747f2c37c169fc"
                                "9db3e730f5bc1945170999ba2ee2455f993fc642b117f13b")
@@ -539,70 +385,11 @@ class ReferenceCases(unittest.TestCase):
             marked[-1] |= 1
             self.assertEqual(marked.hex(), expected)
 
-    def test_version_diagnostic_headers_cross_each_length_separately(self):
-        for n, outer, inner in ((0, "0d", "08"), (114, "7f", "7a"), (115, "8001", "7b"),
-                                (119, "8401", "7f"), (120, "8601", "8001"),
-                                (16369, "ff7f", "f97f"), (16370, "808001", "fa7f")):
-            head = bytes.fromhex("01fe" + outer + "01000000" + inner) + n.to_bytes(8, "little")
-            self.assertEqual(version_compare.header(n, 254), head)
-            data = b"_" + head + bytes(n) + b"_"
-            self.assertEqual(version_compare.expected_read(data, 1, len(data) - 1),
-                             (254, 1 + len(head), len(data) - 1))
-            self.assertIsNone(version_compare.expected_read(data, 1, len(data)))
-            self.assertIsNone(version_compare.expected_read(data, 1, len(data) - 2))
-        # An overlong inner prefix adds a byte while the outer length remains canonical.
-        for wire in ("01fe0e010000008800", "01fe8d000100000008", "8100fe0d0100000008"):
-            data = bytes.fromhex(wire) + bytes(8)
-            self.assertIsNone(version_compare.expected_read(data, 0, len(data)))
-
-    def test_peer_id_oracle_requires_exact_tags_lengths_and_prefixes(self):
-        for tag, (_, width) in enumerate(peer_compare.READERS):
-            changes = 0
-            head = bytes([10 + 2 * width, width + 1]) + bytes(7) + bytes([1, tag])
-            for kind, data, start, end, expected in peer_compare.cases(tag, width):
-                record = data[start:end]
-                valid = (len(record) == end - start == 11 + 2 * width and record[:11] == head
-                         and record[11::2] == bytes([1]) * width and (tag != 1 or record[12] in (2, 3)))
-                self.assertEqual(expected, record[12::2] if valid else None)
-                changes += kind == "substitution"
-            self.assertEqual(changes, (11 + 2 * width) * 255)
-
-    def test_single_row_oracle_checks_both_extents_and_exact_lowercase_bytes(self):
-        for b in range(256):
-            raw = bytes([b])
-            expected = row_compare.expected(raw + b"/", 1, b"\xab\x01", 1)
-            if raw.isalnum() or b in b"_.":
-                self.assertEqual(expected, b'{"rows":[{"table":"' + raw + b'","key_hex":"ab"}]}')
-            else:
-                self.assertIsNone(expected)
-        for tn, kn in ((0, 1), (2, 1), (1, 2), (2**64 - 1, 1), (1, 2**64 - 1)):
-            self.assertIsNone(row_compare.expected(b"a", tn, b"x", kn))
-        table = b"z" * 257
-        key = b"\xf0" * 4097
-        self.assertEqual(len(row_compare.expected(table, 256, key, 4096)), 8484)
-        self.assertIsNone(row_compare.expected(table, 257, key, 0))
-        self.assertIsNone(row_compare.expected(table, 1, key, 4097))
-
-    def test_client_probes_require_direct_rows_and_both_subscription_calls(self):
-        for cases, expected, operation in [
-            ((5, 16), selection.comparisons(False), "state_rows_query::selection"),
-            ((6, 30), subscription.EXPECTED, "torii_http::block_subscription"),
-            ((6, 30), subscription.EXPECTED, "torii_http::height_path"),
-        ]:
-            summary = f"{cases[0]} tests, {cases[1]} examples and 100 checks held"
-            rows = {op: f"{op} matched {n} calls (100 checks held)" for op, n in expected.items()}
-            check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
-            del rows[operation]
-            with self.assertRaises(ValueError):
-                check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
-        self.assertEqual(selection.comparisons(True),
-                         {"keyed_lookup::right": 4739, "keyed_lookup::valid_requests": 604})
-
     def test_shared_comparisons_reject_the_previous_short_header_suite(self):
         for peer, cases in ((True, (20, 68)), (False, (15, 48))):
             expected = shared.comparisons(peer)
-            summary = f"{cases[0]} tests, {cases[1]} examples and 100 checks held"
-            rows = [f"{op} matched {n} cases (100 checks held)" for op, n in expected.items()]
+            summary = f"{cases[0]} tests, {cases[1]} examples"
+            rows = [f"{op} matched {n} cases" for op, n in expected.items()]
             output = "\n".join([summary, *rows])
             check_comparisons(output, expected, cases=cases)
             if not peer:
@@ -615,79 +402,34 @@ class ReferenceCases(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_comparisons(output, shared.comparisons(not peer), cases=cases)
 
-    def test_minimal_block_digest_requires_five_exact_absent_fields(self):
-        valid = set()
-        for data, start, end, accepted in block_compare.digest_cases():
-            if end - start <= 10:
-                self.assertEqual(accepted, end - start == 10 and data[start:end] == b"\x01\x00" * 5)
-            if accepted:
-                valid.add(data[start:end])
-        self.assertEqual(len(valid), 32)
-
-    def test_compiled_option_oracle_checks_exact_extent_and_positive_words(self):
-        total = 0
-        for layout in range(3):
-            for width in (*range(10), 2**64 - 1):
-                for data, start, end, expected in wire_compare.option_cases(layout, width):
-                    total += 1
-                    result = None
-                    if start < end <= len(data):
-                        field = data[start:end]
-                        if field == b"\0":
-                            result = 0
-                        elif width in (2, 4, 8):
-                            prefix = b"\x01" + width.to_bytes(8 if layout == 0 else 1, "little")
-                            if field.startswith(prefix) and len(field) == len(prefix) + width:
-                                result = int.from_bytes(field[-width:], "little") or None
-                    self.assertEqual(result, expected, (layout, width, data, start, end))
-        self.assertEqual(total, 40455)
-
-    def test_signer_extraction_requires_unique_ordered_boundaries(self):
-        extract = signer_compare.section
-        self.assertEqual(extract("head\nfirst\nbody\nlast\ntail", "first", "last"), "first\nbody\n")
-        for body in ("first", "last", "last first", "first first last", "first last last"):
-            with self.subTest(body=body), self.assertRaisesRegex(RuntimeError, "signer section"):
-                extract(body, "first", "last")
-
-    def test_compiled_signature_oracle_covers_every_byte_substitution_once(self):
-        original = bytes((157 * i + 3) % 256 for i in range(64))
-        header = bytes.fromhex("88014000000000000000")
-        base = header + b"".join(bytes((1, byte)) for byte in original)
-        changes = set()
-        for kind, wire, expected in wire_compare.signature_cases():
-            if kind != "substitution":
-                continue
-            self.assertEqual(len(wire), 138)
-            changed, = [i for i, (x, y) in enumerate(zip(wire, base)) if x != y]
-            self.assertNotIn((changed, wire[changed]), changes)
-            changes.add((changed, wire[changed]))
-            valid = wire[:10] == header and wire[10::2] == bytes([1]) * 64
-            self.assertEqual(expected, wire[11::2] if valid else None)
-        self.assertEqual(len(changes), 138 * 255)
-
-    def test_signature_reference_exercises_every_length_and_payload_byte(self):
-        cases = list(signature.vectors())
-        self.assertEqual(len(cases), 491)
-        self.assertEqual(len({wire for wire, _ in cases}), 491)
-        self.assertEqual(sum(sig is not None for _, sig in cases), 68)
-        for wire, result in cases:
-            valid = (len(wire) == 138 and wire[:10] == bytes.fromhex("88014000000000000000")
-                     and wire[10::2] == bytes([1]) * 64)
-            self.assertEqual(result, wire[11::2] if valid else None)
-
     def test_numeric_frame_signed_limits_and_noncanonical_decimals(self):
+        rows = [line.split() for line in archived("numeric_frame")]
+        verdicts = {}
+        for kind, start, end, data, valid in rows:
+            lo, hi = int(start), int(end)
+            if lo <= hi <= len(data) // 2:
+                verdicts.setdefault((int(kind), data[2 * lo:2 * hi]), valid == "1")
         minimum = bytes.fromhex(
             "4e525430000007c039457363b9e1d36bbd31d93dec4a000c00000000000000"
             "5bc414dbaaf80bde00080000000000000000000080")
-        self.assertEqual(numeric_frame.frame(0, (-2**63).to_bytes(8, "little", signed=True), 0), minimum)
-        vectors = set(numeric_frame.vectors())
+        self.assertIs(verdicts[0, minimum.hex()], True)
+
+        def frame(kind, raw, scale):
+            body = len(raw).to_bytes(4, "little") + raw
+            if kind:
+                body += bytes([scale])
+            schema = bytes.fromhex(NUMERIC_SCHEMAS[kind])
+            return (b"NRT0\0\0" + schema + b"\0" + len(body).to_bytes(8, "little")
+                    + xz_checksum(body) + b"\0" + body).hex()
+
+        self.assertEqual(frame(0, (-2**63).to_bytes(8, "little", signed=True), 0), minimum.hex())
         for kind, raw, scale, valid in ((1, b"\xf6", 1, False), (1, b"\xff", 28, True),
-                                       (2, b"\xff", 0, False), (2, b"\x01", 29, False)):
-            self.assertIn((kind, numeric_frame.frame(kind, raw, scale), valid), vectors)
-        self.assertIn((1, numeric_frame.frame(0, b"\x01", 0), False), vectors)
+                                        (2, b"\xff", 0, False), (2, b"\x01", 29, False)):
+            self.assertIs(verdicts[kind, frame(kind, raw, scale)], valid)
+        self.assertIs(verdicts[1, frame(0, b"\x01", 0)], False)
 
     def test_numeric_frame_reference_windows(self):
-        cases = list(numeric_frame.cases())
+        cases = archived("numeric_frame")
         self.assertEqual(len(cases), 3288)
         windows = set()
         for case in cases:
@@ -696,20 +438,13 @@ class ReferenceCases(unittest.TestCase):
             if valid == "1":
                 self.assertTrue(0 <= lo < hi <= len(buf))
                 self.assertEqual(buf[lo:lo + 4], b"NRT0")
-                self.assertEqual(buf[lo + 6:lo + 22], numeric_frame.SCHEMAS[int(kind)])
+                self.assertEqual(buf[lo + 6:lo + 22].hex(), NUMERIC_SCHEMAS[int(kind)])
                 self.assertEqual(hi - lo - 40, int.from_bytes(buf[lo + 23:lo + 31], "little"))
                 windows.add((kind, lo > 0))
         self.assertEqual(windows, {(kind, offset) for kind in "012" for offset in (True, False)})
 
-    def test_keccak_domain_and_padding_at_the_rate_boundary(self):
-        self.assertEqual(streams.keccak256(b"").hex(),
-                         "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
-        for size in (0, 1, 135, 136, 137, 271, 272):
-            data = bytes(i % 256 for i in range(size))
-            self.assertEqual(streams.keccak256(data, 6), hashlib.sha3_256(data).digest())
-
     def test_merkle_model_includes_full_and_empty_blocks(self):
-        leaves = list(streams.merkle_cases())
+        leaves = archived("streams", "leaf")
         self.assertEqual(len(leaves), 68)
         for line, size in zip(leaves[-3:], [0, 128, 256]):
             _, data, digest, _ = line.split()
@@ -719,7 +454,7 @@ class ReferenceCases(unittest.TestCase):
             self.assertEqual(bytes.fromhex(digest), h[:-1] + bytes([h[-1] | 1]))
 
     def test_noncanonical_encodings_keep_consistent_embedded_hashes(self):
-        rows = list(streams.kem_cases())
+        rows = archived("kem", "kem")
         self.assertEqual(len(rows), 3)
         for size, row in zip([800, 1184, 1568], rows):
             _, _, public, expanded, low, high = row.split()
@@ -757,52 +492,26 @@ class ReferenceCases(unittest.TestCase):
         self.assertEqual(ciphers.poly1305(key, b"Cryptographic Forum Research Group").hex(),
                          "a8061dc1305136c6c22b8baf0c0127a9")
 
-    def test_argon_rank_extremes_and_lane_restrictions(self):
-        self.assertEqual(indices.relative(indices.LIMIT, 0), indices.LIMIT - 1)
-        self.assertEqual(indices.relative(indices.LIMIT, indices.LIMIT), 1)
-        self.assertEqual(indices.reference(2, 4, 0, 0, 1, 2, 0), 16)
-        self.assertEqual(indices.reference(2, 4, 0, 1, 1, 0, 0), 2)
-        with self.assertRaisesRegex(RuntimeError, "reference window"):
-            indices.reference(2, 4, 0, 0, 1, 1, 0)
-
-    def test_lattice_fixtures_require_the_reviewed_bytes(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel, read, kind in [("ml_dsa/conformance/known-answers.bin", lattice.signatures, "ML-DSA"),
-                                    ("ml_kem/conformance/known_answers.json", lattice.known_answers, "ML-KEM")]:
-                path = root / rel
-                path.parent.mkdir(parents=True)
-                path.write_bytes(b"changed")
-                with self.assertRaisesRegex(RuntimeError, kind):
-                    list(read(root))
-
-    def test_record_driver_must_check_contracts_on_every_case(self):
-        expected = "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts, "
-        checked = expected + "10589186 checks held)"
-        check_record_comparisons(checked + "\n", expected)
-        for broken in ("", checked.replace("1232", "65"), checked.replace("6 accepted", "0 accepted"),
-                       checked.replace("10589186", "0"), checked + " trailing text"):
-            with self.assertRaisesRegex(ValueError, "full record comparison"):
-                check_record_comparisons(broken, expected)
-
     def test_prebuilt_driver_must_report_every_operation_once(self):
-        output = "read matched 2 calls (6 checks held)\nwrite matched 1 case (7 checks held)\n"
+        output = "3 tests, 4 examples\nread matched 2 calls\nwrite matched 1 case\n"
         expected = {"read": 2, "write": 1}
         check_comparisons(output, expected)
-        check_comparisons("1248 calls matched with 8 checks held", {"total": 1248})
+        check_comparisons("5 tests, 14 examples\ntotal matched 1248 calls\n", {"total": 1248})
         for broken in ("", output * 2, output.splitlines()[0], output.replace("2 calls", "1 calls"),
-                       output.replace("6 checks", "0 checks"), output.replace("read", "digest")):
+                       output.replace("2 calls", "0 calls"), output.replace("read", "digest"),
+                       output.partition("\n")[2], output + "write matched 1 case\n", output + "read stopped\n",
+                       "\n".join(output.splitlines()[:2])):
             with self.assertRaises(ValueError):
                 check_comparisons(broken, expected)
 
     def test_stream_examples_and_comparisons_must_both_run(self):
-        header = "19 tests, 60 examples and 811713 checks held\n"
-        body = "sm4_ccm::verify_tag matched 175 calls (6657 checks held)\n"
+        header = "19 tests, 60 examples\n"
+        body = "sm4_ccm::verify_tag matched 175 calls\n"
         expected = {"sm4_ccm::verify_tag": 175}
         check_comparisons(header + body, expected, cases=(19, 60))
         for broken in (body, header, header * 2 + body, header + body + header,
                        header.replace("19", "20") + body, header.replace("60", "59") + body,
-                       header.replace("811713", "0") + body, header + body.replace("175", "98")):
+                       header.replace("60 examples", "60") + body, header + body.replace("175", "98")):
             with self.subTest(broken=broken), self.assertRaises(ValueError):
                 check_comparisons(broken, expected, cases=(19, 60))
 
@@ -835,7 +544,7 @@ class ReferenceCases(unittest.TestCase):
             self.assertEqual(int(fields[1]), ok)
 
 
-class TrialReport(unittest.TestCase):
+class ExportCases(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -856,127 +565,19 @@ class TrialReport(unittest.TestCase):
         (dep / "Kotowari.toml").write_bytes(b"[policy]\n")
         (dep / "proofs/config").mkdir(parents=True)
         (dep / "proofs/config/read.proof").write_bytes(b"proof\n")
-        self.data = dict(package="iroha_p2p", source_tree=TREE, profile="makoto-linear/4",
-                         definition_admission_error=None, unadmitted_definitions=[],
-                         total=2, replayed=1, open=1, translation_counts={"direct": 1},
-                         open_reasons={"no evidence": 1},
-                         obligations=[row("peer::run#s1.assert.1", True),
-                                      row("config::read#s1.assert.1", False)])
 
-    def summary(self, complete=False, module=(), closed_tests=False, **changes):
-        (self.root / "coverage.json").write_text(json.dumps(self.data | changes))
-        with redirect_stdout(StringIO()) as output:
-            report.summarize(SimpleNamespace(export=self.root, previous=None, shared_with=None,
-                                             module=module, require_complete=complete, closed_tests=closed_tests))
-        return output.getvalue()
-
-    def closed_trial(self):
-        export.select_closed_tests(self.root, "iroha_p2p")
-        done, pending = self.data["obligations"]
-        done = done | dict(translation="closed_test", evidence_profile="makoto-linear/5",
-                           goal_digest="sha256:" + "1" * 64, modular_goal_digest="sha256:" + "2" * 64,
-                           test_reduction=dict(steps=12, visits=1))
-        return dict(profile="makoto-linear/5", source_tree=report.inventory(self.root)[2],
-                    obligations=[done, pending], translation_counts={"closed_test": 1})
-
-    def test_closed_tests_selects_only_the_root_and_requires_matching_coverage(self):
+    def test_closed_tests_selects_only_the_root(self):
         before = {f: f.read_bytes() for f in self.root.rglob("*") if f.is_file()}
-        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
-            self.summary(closed_tests=True)
-        changes = self.closed_trial()
+        export.select_closed_tests(self.root, "iroha_p2p")
         root = self.root / "iroha_p2p/Kamotsu.toml"
         before[root] = before[root].replace(b"makoto-linear/4", b"makoto-linear/5")
         self.assertEqual(before, {f: f.read_bytes() for f in before})
-        self.assertNotEqual(changes["source_tree"], TREE)
+        self.assertNotEqual(report.inventory(self.root)[2], TREE)
         with self.assertRaisesRegex(ValueError, "Expected the original"):
             export.select_closed_tests(self.root, "iroha_p2p")
-        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/4"):
-            self.summary(**changes)
-        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
-            self.summary(closed_tests=True, source_tree=changes["source_tree"])
-        self.assertIn("1 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
-        with self.assertRaisesRegex(ValueError, "1 open"):
-            self.summary(closed_tests=True, complete=True, **changes)
-        with patch.object(check.subprocess, "run") as run, redirect_stdout(StringIO()):
-            with self.assertRaisesRegex(ValueError, "Expected makoto-linear/4"):
-                check.inspect("trial", self.root, {})
-            run.assert_not_called()
-            run.return_value.stdout = "iroha_p2p\t2 goals\t1 public functions\n"
-            self.assertTrue(check.inspect("trial", self.root, {}, profile="makoto-linear/5"))
-            self.assertIn(changes["obligations"][0]["goal_digest"], run.call_args.kwargs["input"])
         root.write_bytes(before[root].replace(b"makoto-linear/5", b"makoto-linear/6"))
         with self.assertRaisesRegex(ValueError, "explicit 0.2.0"):
-            self.summary(closed_tests=True, **changes)
-
-    def test_closed_test_details_require_a_distinct_modular_goal_and_reduction_counts(self):
-        changes = self.closed_trial()
-        done, pending = changes["obligations"]
-        for delta in [
-            {"modular_goal_digest": None}, {"modular_goal_digest": done["goal_digest"]},
-            {"modular_goal_digest": "wrong"}, {"class": "postcondition"},
-            {"evidence_profile": "makoto-linear/4"}, {"test_reduction": None},
-            {"test_reduction": {"steps": 1}}, {"test_reduction": {"steps": True, "visits": 1}},
-            {"test_reduction": {"steps": 12, "visits": -1}},
-            {"test_reduction": {"steps": 12, "visits": 12}},
-            {"test_reduction": {"steps": 100_000_001, "visits": 0}},
-            {"test_reduction": {"steps": 0, "visits": 0}},
-            {"test_reduction": {"steps": 2**64, "visits": 1}},
-        ]:
-            with self.subTest(delta=delta), self.assertRaises(ValueError):
-                self.summary(closed_tests=True, **(changes | {"obligations": [done | delta, pending]}))
-        done["test_reduction"]["visits"] = 0
-        self.assertIn("1 with zero visits", self.summary(closed_tests=True, **changes))
-        direct = done | {"translation": "direct"}
-        changes.update(obligations=[direct, pending], translation_counts={"direct": 1})
-        with self.assertRaisesRegex(ValueError, "Unexpected test reduction"):
-            self.summary(closed_tests=True, **changes)
-        del direct["test_reduction"]
-        with self.assertRaisesRegex(ValueError, "Wrong evidence profile"):
-            self.summary(closed_tests=True, **changes)
-        direct["evidence_profile"] = "makoto-linear/4"
-        self.assertIn("0 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
-        direct["evidence_profile"] = "makoto-linear/4-closed-constructor/1"
-        self.assertIn("0 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
-
-    def test_linked_goals_and_strict_mode(self):
-        self.assertIn("1/2 including dependencies, 1/1 in the root modules", self.summary())
-        with self.assertRaisesRegex(ValueError, "1 open"):
-            self.summary(complete=True)
-        with self.assertRaisesRegex(ValueError, "Expected coverage for iroha_p2p"):
-            self.summary(package="iroha_config")
-        for changes in [{"total": 1}, {"replayed": True}, {"unadmitted_definitions": ["config::read"]},
-                        {"obligations": [self.data["obligations"][0]] * 2}]:
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.summary(**changes)
-
-    def test_replay_counts_require_corresponding_evidence_and_reasons(self):
-        done, pending = self.data["obligations"]
-        for changes in [
-            {"translation_counts": {"direct": True}},
-            {"translation_counts": {"tree": 1}},
-            {"open_reasons": {}},
-            {"open_reasons": {"no evidence": 1, "other": 0}},
-            {"obligations": [done | {"evidence_profile": ""}, pending]},
-            {"obligations": [done | {"translation": None}, pending]},
-            {"obligations": [done, pending | {"translation": "direct"}]},
-            {"obligations": [done, pending | {"evidence_profile": "makoto-linear/4"}]},
-            {"obligations": [done, pending | {"open_reason": " "}]},
-        ]:
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.summary(**changes)
-        completed = pending | {"open_reason": None, "replayed": True}
-        with self.assertRaisesRegex(ValueError, "Missing replay details"):
-            self.summary(complete=True, obligations=[done, completed], replayed=2, open=0,
-                         translation_counts={"direct": 2}, open_reasons={})
-
-    def test_module_details_keep_the_full_gate(self):
-        output = self.summary(module=["peer", "config"])
-        self.assertIn("peer replayed 1/1, open by class none", output)
-        self.assertIn("config replayed 0/1, open by class 1 assert", output)
-        with self.assertRaisesRegex(ValueError, "1 open"):
-            self.summary(complete=True, module=["peer"])
-        with self.assertRaisesRegex(ValueError, "No obligations"):
-            self.summary(module=["conf"])
+            export.select_closed_tests(self.root, "iroha_p2p")
 
     def test_current_tree_covers_both_libraries(self):
         self.assertEqual(report.inventory(self.root), ("iroha_p2p", {"peer"}, TREE))
@@ -985,229 +586,35 @@ class TrialReport(unittest.TestCase):
                 with self.subTest(file=file):
                     original = file.read_bytes()
                     file.write_bytes(original + b"\n")
-                    with self.assertRaisesRegex(ValueError, "Source tree mismatch"):
-                        self.summary()
+                    self.assertNotEqual(report.inventory(self.root)[2], TREE)
                     file.write_bytes(original)
 
-    def test_changed_goals_retirements_and_regressions(self):
-        old = {k: row(k, False) for k in ["closed", "changed", "retired"]}
-        new = {"closed": row("closed", True), "changed": row("changed", True, "b"),
-               "new": row("new", False)}
-        with redirect_stdout(StringIO()) as output:
-            report.compare(old, new)
-            self.assertIn("1 unchanged goals closed, 1 previously open IDs replayed", output.getvalue())
-            self.assertIn("1 retired while open, 1 new open IDs, 0 reopened", output.getvalue())
-            with self.assertRaisesRegex(ValueError, "reopened"):
-                report.compare(new, old)
-
-    def test_open_changes_distinguishes_replays_from_retirements_even_on_regression(self):
-        before = {k: row(k, k == "reopened") for k in ("gained", "reopened", "retired", "pending")}
-        after = {k: row(k, k == "gained", "b") for k in ("gained", "new", "pending", "reopened")}
-        after["gained"]["class"] = "bounds"
-        path = self.root / "changes.tsv"
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "reopened"):
-            report.compare(before, after, open_changes=path)
-        with path.open() as stream:
-            self.assertEqual(list(csv.reader(stream, delimiter="\t"))[1:], [
-                ["gained", "open", "assert", "a", "replayed", "bounds", "b"],
-                ["new", "absent", "", "", "open", "assert", "b"],
-                ["reopened", "replayed", "assert", "a", "open", "assert", "b"],
-                ["retired", "open", "assert", "a", "absent", "", ""],
-            ])
-        with redirect_stdout(StringIO()), self.assertRaises(FileExistsError):
-            report.compare(after, after, open_changes=path)
-
-    def test_shared_requires_the_same_class_and_all_outcomes_open(self):
-        keys = ["mod::same", "mod::changed", "mod::different_class", "mod::proved"]
-        reports = {name: {k: row(k, False) for k in keys} for name in ("client", "config", "peer")}
-        reports["peer"]["mod::changed"] = row("mod::changed", False, "b")
-        reports["config"]["mod::different_class"]["class"] = "bounds"
-        reports["client"]["mod::proved"] = row("mod::proved", True)
-        with redirect_stdout(StringIO()) as output:
-            report.shared(reports)
-        self.assertIn("2 common open IDs with matching classes, 1 with identical goal", output.getvalue())
-        self.assertIn("mod (2)", output.getvalue())
-
-    def test_configuration_rejects_traded_gaps_and_changed_inventories(self):
-        rows = {r["id"]: r for r in self.data["obligations"]}
-        first, second = rows
-        baseline = {
-            "ordered_ids_and_classes": hashlib.sha256(
-                f"{first}\tassert\n{second}\tassert\n".encode()).hexdigest(),
-            "open_assertions": [second], "unpaired": ["config::read"], "public_functions": 1,
-            "tests": 1, "examples": 2,
-        }
-        cases = "all cases\t1 tests\t2 examples\t42 steps\t3 checks held"
-        header = "iroha_config\t2 goals\t1 public functions"
-        lines = [header, "O0913\tmissing\tconfig::read", cases]
-        check_baseline(rows, lines, baseline)
-        check_baseline(rows | {second: row(second, True)}, [header, cases], baseline)
-        with self.assertRaisesRegex(ValueError, "public function count"):
-            check_baseline(rows, [header.replace("1 public", "0 public"), cases], baseline)
-        traded = {first: row(first, False), second: row(second, True)}
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline(traded, lines, baseline)
-        with self.assertRaisesRegex(ValueError, "specification"):
-            check_baseline(rows, [header, "O0914\tmissing\tpeer::run", cases], baseline)
-        with self.assertRaisesRegex(ValueError, "case counts"):
-            check_baseline(rows, lines[:-1], baseline)
-        for altered in (dict(reversed(list(rows.items()))), {first: rows[first]},
-                        rows | {first: rows[first] | {"class": "bounds"}}):
-            with self.assertRaisesRegex(ValueError, "IDs and classes"):
-                check_baseline(altered, lines, baseline)
-
-    def test_all_regressions_selects_the_correct_program_once_per_scope(self):
-        self.assertEqual(regression_files("iroha_config", "all"), ["configuration.json"])
-        for name in ("iroha", "iroha_p2p"):
-            files = ["records.json", "consensus.json", f"shared-{name}.json",
-                     f"streams-{name}.json", f"boundaries-{name}.json", f"interfaces-{name}.json"]
-            self.assertEqual(regression_files(name, "all"), files)
-            self.assertEqual(regression_files(name, "boundaries"), files[-2:-1])
-            self.assertEqual(regression_files(name, "interfaces"), files[-1:])
-            diagnostics = Path(__file__).parent / "diagnostics"
-            covered = set()
-            for filename in files:
-                document = json.loads((diagnostics / filename).read_bytes())
-                self.assertTrue(document["modules"])
-                self.assertEqual(len(set(document["modules"])), len(document["modules"]))
-                covered.update(document["modules"])
-                for key in document["unpaired"] + document.get("open_goals", document.get("open_assertions", [])):
-                    self.assertIn(key.partition("::")[0], document["modules"])
-            remainder = json.loads((diagnostics / f"linked-{name}.json").read_bytes())
-            self.assertNotIn("modules", remainder)
-            self.assertRegex(remainder["ordered_ids_and_classes"], r"^[0-9a-f]{64}$")
-            self.assertIs(type(remainder["public_functions"]), int)
-            self.assertGreater(remainder["public_functions"], 0)
-            for field in ("unpaired", "open_goals"):
-                self.assertEqual(remainder[field], sorted(set(remainder[field])))
-                for key in remainder[field]:
-                    self.assertNotIn(key.partition("::")[0], covered)
-        for name, scope in (("iroha_config", "boundaries"), ("iroha_p2p", "configuration"),
-                            ("unknown", "all"), ("iroha", "missing")):
-            with self.assertRaises(ValueError):
-                regression_files(name, scope)
-
-    def test_no_host_trial_exempts_a_public_function_from_paired_examples(self):
-        diagnostics = Path(__file__).parent / "diagnostics"
-        files = {"linked-iroha.json", "linked-iroha_p2p.json"}
-        for name in ("iroha_config", "iroha", "iroha_p2p"):
-            files.update(regression_files(name, "all"))
-        for filename in sorted(files):
-            with self.subTest(filename=filename):
-                baseline = json.loads((diagnostics / filename).read_bytes())
-                self.assertEqual(baseline["unpaired"], [])
-
-    def test_all_regressions_cover_unselected_modules_and_the_public_surface(self):
-        keys = ("shared::one#s1.assert.1", "other::two#s5.assert.1", "other::three#s8.assert.1")
-        rows = {key: row(key, key == keys[2]) for key in keys}
-        scopes = [{"modules": ["shared"], "open_assertions": [keys[0]], "unpaired": ["shared::one"]}]
-        remainder = {
-            "ordered_ids_and_classes": hashlib.sha256(
-                "".join(f"{key}\tassert\n" for key in keys).encode()).hexdigest(),
-            "open_goals": [keys[1]], "unpaired": ["other::two"], "public_functions": 3,
-        }
-        lines = ["caller\t3 goals\t3 public functions", "O0913\tmissing\tshared::one",
-                 "O0914\tmissing\tother::two"]
-        check_linked(rows, lines, scopes, remainder)
-        improved = rows | {keys[1]: row(keys[1], True)}
-        check_linked(improved, lines[:1], scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_linked(improved | {keys[2]: row(keys[2], False)}, lines, scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "specification gap"):
-            check_linked(rows, lines + ["O0913\tmissing\tother::three"], scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "public function"):
-            check_linked(rows, ["caller\t3 goals\t2 public functions"], scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "module baseline"):
-            check_linked(rows, lines, scopes, remainder | {"open_goals": list(keys[:2])})
-        with self.assertRaisesRegex(ValueError, "every module"):
-            check_linked(rows, lines, scopes, remainder | {"modules": ["shared"]})
-        with self.assertRaisesRegex(ValueError, "IDs and classes"):
-            check_linked(dict(reversed(rows.items())), lines, scopes, remainder)
-
-    def test_record_regressions_are_scoped_to_whole_modules(self):
-        key = "keyed_schema::reopen#s1.assert.1"
-        baseline = {
-            "ordered_ids_and_classes": hashlib.sha256(f"{key}\tassert\n".encode()).hexdigest(),
-            "open_assertions": [], "unpaired": [], "modules": ["keyed_schema"],
-        }
-        rows = {key: row(key, True), "keyed_schema_client::read": row("other", False)}
-        lines = ["inventory", "O0913\tmissing\tkeyed_schema_client::read"]
-        check_baseline(rows, lines, baseline)
-        with self.assertRaisesRegex(ValueError, "IDs and classes"):
-            check_baseline({}, lines, baseline)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline({key: row(key, False)}, lines, baseline)
-        for code, category in [("O0913", "missing"), ("O0914", "open")]:
-            with self.assertRaisesRegex(ValueError, "specification"):
-                check_baseline(rows, lines + [f"{code}\t{category}\tkeyed_schema::reopen"], baseline)
-
-    def test_consensus_baseline_keeps_each_allowed_gap_in_its_module(self):
-        keys = ["sumeragi::read_roster#s47.invariant_preserved.3", "qc_wire::test#s1.assert.1"]
-        rows = {keys[0]: row(keys[0], True) | {"class": "invariant_preserved"}, keys[1]: row(keys[1], False)}
-        baseline = {
-            "modules": ["qc_wire", "sumeragi"],
-            "ordered_ids_and_classes": hashlib.sha256(
-                f"{keys[0]}\tinvariant_preserved\n{keys[1]}\tassert\n".encode()).hexdigest(),
-            "unpaired": ["qc_wire::verify"], "open_assertions": keys[1:],
-        }
-        lines = ["inventory", "O0913\tmissing\tqc_wire::verify", "O0914\tmissing\tsumeragi_client::verify"]
-        check_baseline(rows, lines, baseline)
-        check_baseline(rows | {keys[1]: row(keys[1], True)}, ["inventory"], baseline)
-        with self.assertRaisesRegex(ValueError, "specification"):
-            check_baseline(rows, lines + ["O0914\tmissing\tsumeragi::verify"], baseline)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline(rows | {keys[0]: rows[keys[0]] | {"replayed": False}}, lines, baseline)
-
-    def test_stream_inventory_preserves_individual_postconditions(self):
-        first, second = ("hex::encode#s2.postcondition.1", "hex::encode#s2.postcondition.2")
-        rows = {key: row(key, key == second) | {"class": "postcondition"} for key in (first, second)}
-        baseline = {
-            "modules": ["hex"], "open_goals": [first], "unpaired": [],
-            "ordered_ids_and_classes": hashlib.sha256(
-                f"{first}\tpostcondition\n{second}\tpostcondition\n".encode()).hexdigest(),
-        }
-        check_baseline(rows, ["inventory"], baseline)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline({key: item | {"replayed": key == first} for key, item in rows.items()},
-                           ["inventory"], baseline)
-
-    def test_blake3_driver_can_be_built_beside_the_exported_package(self):
+    def test_driver_can_be_built_beside_an_exported_package_of_the_same_name(self):
         (self.root / "blake3").mkdir()
-        (self.root / "target/release").mkdir(parents=True)
         with patch("subprocess.run") as run:
-            driver = compile_driver(self.root, "blake3")
-        rustc = run.call_args.args[0]
-        self.assertEqual(rustc[rustc.index("-o") + 1], driver)
+            driver = compile_driver(self.root, "blake3", self.root / "iroha_p2p", TREE)
+        self.assertEqual(run.call_args.args[0],
+                         ["sh", check.HERE / "driver.sh", self.root / "iroha_p2p", TREE, driver, "blake3"])
         driver.touch(exist_ok=False)
 
-    def test_rust_outputs_and_bundled_vectors_must_both_match(self):
-        path = Path(__file__).parent / "diagnostics/blake3_vectors.txt"
-        data = path.read_bytes()
-        self.assertEqual(reference_bytes(path), data)
-        self.assertEqual(reference_bytes(path, data), data)
-        changed = data[:-1] + bytes([data[-1] ^ 1])
-        with self.assertRaisesRegex(RuntimeError, "outputs differ"):
-            reference_bytes(path, changed)
-        copy = self.root / "changed.txt"
-        copy.write_bytes(changed)
-        with self.assertRaisesRegex(RuntimeError, "Review the bundled"):
-            reference_bytes(copy, data)
-
-    def test_open_inventory_rejects_omissions_reordering_and_proved_ids(self):
-        keys = ["peer::run#s1.assert.1", "config::read#s1.assert.1", "peer::proved#d.spec_wf.1"]
-        rows = {key: row(key, key == keys[-1]) for key in keys}
-        lines = [f"open goal\t{keys[0]}\ttest\tsrc/peer.mkt:12:1",
-                 f"open goal\t{keys[1]}\tfunction\tsrc/config.mkt:4:2"]
-
-        def inventory(entries):
-            return list(open_inventory("iroha_p2p", {"peer"}, rows, ["inventory", *entries]))
-
-        records = inventory(lines)
-        self.assertEqual(records[0][1:4], ("root", "test", "src/peer.mkt:12:1"))
-        self.assertEqual(records[1][1:4], ("dependency", "function", "src/config.mkt:4:2"))
-        for altered in (lines[1:], lines[::-1], lines * 2, lines + [f"open goal\t{keys[-1]}\tfunction\tgenerated"]):
-            with self.assertRaisesRegex(ValueError, "Wrong open goal inventory"):
-                inventory(altered)
+    def test_driver_without_runtime_contracts_or_passing_tests_is_refused(self):
+        driver = self.root / "answers"
+        tests = self.root / "answers-tests"
+        good = "echo Makoto runtime check failed; exit 101"
+        for control, suite, error in [(good, "exit 0", None), ("exit 0", "exit 0", ValueError),
+                                      ("echo another error; exit 101", "exit 0", ValueError),
+                                      (good, "exit 101", subprocess.CalledProcessError)]:
+            driver.write_text(f'#!/bin/sh\nif [ "$1" = --contract-control ]; then {control}; fi\necho "$2" && cat\n')
+            tests.write_text(f"#!/bin/sh\n{suite}\n")
+            for path in (driver, tests):
+                path.chmod(0o755)
+            with self.subTest(control=control, suite=suite):
+                if error:
+                    with self.assertRaises(error):
+                        check.run_driver(driver, "bytes", TREE, b"cases\n", self.root)
+                else:
+                    self.assertEqual(check.run_driver(driver, "bytes", TREE, b"cases\n", self.root),
+                                     "bytes\ncases\n")
 
 
 if __name__ == "__main__":

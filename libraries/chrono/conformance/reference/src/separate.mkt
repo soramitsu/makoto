@@ -1,0 +1,216 @@
+// These parsers know nothing about kinds of errors. A position of STOP means
+// that the text was refused.
+use calendar::NS;
+use calendar::SECS_MIN;
+use calendar::SECS_MAX;
+use calendar::YEAR_MIN;
+use calendar::YEAR_MAX;
+use calendar::valid_date;
+use calendar::days_from_civil;
+use chrono::STRICT;
+use chrono::RELAXED;
+
+const STOP: usize = usize::MAX;
+// Longer than every text.
+const ANY: usize = 1000;
+
+// A position after an item and the value of the item.
+#[derive(Copy)]
+struct Item {
+    end: usize,
+    value: i64,
+}
+
+fn no_item() -> Item { Item { end: STOP, value: 0 } }
+
+fn no() -> Reading { Reading { kind: 1, a: 0, b: 0, c: 0 } }
+
+fn equals(s: &[u8], i: usize, byte: u8) -> bool { i < s.len() && s[i] == byte }
+
+fn between(s: &[u8], i: usize, low: u8, high: u8) -> bool { i < s.len() && s[i] >= low && s[i] <= high }
+
+// The size of a character with the Unicode property White_Space, by its bytes.
+fn space(s: &[u8], i: usize) -> usize {
+    if between(&s, i, 9, 13) || equals(&s, i, 32) { return 1; }
+    if equals(&s, i, 0xc2) && (equals(&s, i + 1, 0x85) || equals(&s, i + 1, 0xa0)) { return 2; }
+    if equals(&s, i, 0xe1) && equals(&s, i + 1, 0x9a) && equals(&s, i + 2, 0x80) { return 3; }
+    if equals(&s, i, 0xe3) && equals(&s, i + 1, 0x80) && equals(&s, i + 2, 0x80) { return 3; }
+    if !equals(&s, i, 0xe2) { return 0; }
+    if equals(&s, i + 1, 0x81) && equals(&s, i + 2, 0x9f) { return 3; }
+    if !equals(&s, i + 1, 0x80) { return 0; }
+    if between(&s, i + 2, 0x80, 0x8a) || between(&s, i + 2, 0xa8, 0xa9) || equals(&s, i + 2, 0xaf) { return 3; }
+    0
+}
+
+fn after_space(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while space(&s, i) > 0
+        decreases s.len() + 1 - i
+    {
+        i += space(&s, i);
+    }
+    i
+}
+
+// Digits from a position, at most a number of them. A large value stops at
+// 10^18, which no field allows.
+fn digits(s: &[u8], from: usize, most: usize) -> Item {
+    let mut i = from;
+    let mut value: i64 = 0;
+    while i - from < most && between(&s, i, 48, 57)
+        decreases s.len() + 1 - i
+    {
+        if value < 100000000000000000 { value = value * 10 + (s[i] - 48) as i64; } else { value = 1000000000000000000; }
+        i += 1;
+    }
+    if i == from { return no_item(); }
+    Item { end: i, value: value }
+}
+
+fn year(s: &[u8]) -> Item {
+    let i = after_space(&s, 0);
+    if !equals(&s, i, 43) && !equals(&s, i, 45) { return digits(&s, i, 4); }
+    let size = digits(&s, i + 1, ANY);
+    if equals(&s, i, 45) { return Item { end: size.end, value: 0 - size.value }; }
+    size
+}
+
+// One or two digits after a byte, with spaces around the byte if they are
+// allowed. The digits may always have spaces before them.
+fn part(s: &[u8], from: usize, byte: u8, spaced: bool) -> Item {
+    if from == STOP { return no_item(); }
+    let i = if spaced { after_space(&s, from) } else { from };
+    if !equals(&s, i, byte) { return no_item(); }
+    digits(&s, after_space(&s, i + 1), 2)
+}
+
+// The digits after a point, as nanoseconds. No point is 0.
+fn fraction(s: &[u8], from: usize) -> Item {
+    if from == STOP || !equals(&s, from, 46) { return Item { end: from, value: 0 }; }
+    let first = digits(&s, from + 1, 9);
+    if first.end == STOP { return no_item(); }
+    let mut value = first.value;
+    let mut size = first.end - from - 1;
+    while size < 9
+        decreases 9 - size
+    {
+        value = value * 10;
+        size += 1;
+    }
+    let rest = digits(&s, first.end, ANY);
+    if rest.end == STOP { return Item { end: first.end, value: value }; }
+    Item { end: rest.end, value: value }
+}
+
+// An offset in minutes.
+fn offset(s: &[u8], from: usize, relaxed: bool) -> Item {
+    if equals(&s, from, 90) || equals(&s, from, 122) { return Item { end: from + 1, value: 0 }; }
+    let mut i = from + 1;
+    if equals(&s, from, 0xe2) && equals(&s, from + 1, 0x88) && equals(&s, from + 2, 0x92) { i = from + 3; }
+    else if !equals(&s, from, 43) && !equals(&s, from, 45) { return no_item(); }
+    if !between(&s, i, 48, 57) || !between(&s, i + 1, 48, 57) { return no_item(); }
+    let hours = digits(&s, i, 2);
+    i += 2;
+    if !relaxed {
+        if !equals(&s, i, 58) { return no_item(); }
+        i += 1;
+    }
+    while relaxed && (equals(&s, i, 58) || space(&s, i) > 0)
+        decreases s.len() + 1 - i
+    {
+        if equals(&s, i, 58) { i += 1; } else { i += space(&s, i); }
+    }
+    if !between(&s, i, 48, 53) || !between(&s, i + 1, 48, 57) { return no_item(); }
+    let minutes = digits(&s, i, 2);
+    let total = hours.value * 60 + minutes.value;
+    let value = if equals(&s, from, 43) { total } else { 0 - total };
+    Item { end: i + 2, value: value }
+}
+
+fn date_reading(y: i64, m: i64, d: i64) -> Reading {
+    if y < YEAR_MIN || y > YEAR_MAX || !valid_date(y, m, d) { return no(); }
+    Reading { kind: 0, a: y, b: m, c: d }
+}
+
+// The time holds the hour, the minute, the second and the nanoseconds.
+fn instant(date: Reading, time: &[i64], minutes: i64) -> Reading {
+    if date.kind != 0 || time[0] > 23 || time[1] > 59 || time[2] > 60 { return no(); }
+    if minutes < -1439 || minutes > 1439 { return no(); }
+    let leap = time[2] == 60;
+    let second = if leap { 59 } else { time[2] };
+    let nanos = if leap { time[3] + NS } else { time[3] };
+    let secs = days_from_civil(date.a, date.b, date.c) * 86400 + time[0] * 3600 + time[1] * 60 + second - 60 * minutes;
+    if secs < SECS_MIN || secs > SECS_MAX { return no(); }
+    Reading { kind: 0, a: secs, b: nanos, c: minutes }
+}
+
+// Fixed columns: yyyy-mm-ddThh:mm:ss.
+fn strict(s: &[u8]) -> Reading {
+    if s.len() < 19 { return no(); }
+    let shape = b"dddd-dd-ddTdd:dd:dd";
+    for i in 0usize..19 {
+        if shape[i] == 100 {
+            if !between(&s, i, 48, 57) { return no(); }
+        } else if i == 10 {
+            if s[10] != 84 && s[10] != 116 && s[10] != 32 { return no(); }
+        } else if s[i] != shape[i] {
+            return no();
+        }
+    }
+    let y = digits(&s, 0, 4);
+    let m = digits(&s, 5, 2);
+    let d = digits(&s, 8, 2);
+    let hour = digits(&s, 11, 2);
+    let minute = digits(&s, 14, 2);
+    let second = digits(&s, 17, 2);
+    let nanos = fraction(&s, 19);
+    if nanos.end == STOP { return no(); }
+    let shift = offset(&s, nanos.end, false);
+    if shift.end != s.len() { return no(); }
+    let mut time = [0i64; 4];
+    time[0] = hour.value;
+    time[1] = minute.value;
+    time[2] = second.value;
+    time[3] = nanos.value;
+    let date = date_reading(y.value, m.value, d.value);
+    instant(date, &time, shift.value)
+}
+
+fn relaxed(s: &[u8]) -> Reading {
+    let y = year(&s);
+    let m = part(&s, y.end, 45, true);
+    let d = part(&s, m.end, 45, true);
+    if d.end == STOP { return no(); }
+    if !equals(&s, d.end, 84) && !equals(&s, d.end, 116) && !equals(&s, d.end, 32) { return no(); }
+    let hour = digits(&s, after_space(&s, d.end + 1), 2);
+    let minute = part(&s, hour.end, 58, true);
+    let second = part(&s, minute.end, 58, true);
+    let nanos = fraction(&s, second.end);
+    if nanos.end == STOP { return no(); }
+    let i = after_space(&s, nanos.end);
+    let named = (equals(&s, i, 85) || equals(&s, i, 117)) && (equals(&s, i + 1, 84) || equals(&s, i + 1, 116)) && (equals(&s, i + 2, 67) || equals(&s, i + 2, 99));
+    let shift = if named { Item { end: i + 3, value: 0 } } else { offset(&s, i, true) };
+    if shift.end == STOP { return no(); }
+    if after_space(&s, shift.end) != s.len() { return no(); }
+    let mut time = [0i64; 4];
+    time[0] = hour.value;
+    time[1] = minute.value;
+    time[2] = second.value;
+    time[3] = nanos.value;
+    let date = date_reading(y.value, m.value, d.value);
+    instant(date, &time, shift.value)
+}
+
+fn plain_date(s: &[u8]) -> Reading {
+    let y = year(&s);
+    let m = part(&s, y.end, 45, false);
+    let d = part(&s, m.end, 45, false);
+    if d.end != s.len() { return no(); }
+    date_reading(y.value, m.value, d.value)
+}
+
+pub fn read(text: &[u8], entry: usize) -> Reading {
+    if entry == STRICT { return strict(&text); }
+    if entry == RELAXED { return relaxed(&text); }
+    plain_date(&text)
+}

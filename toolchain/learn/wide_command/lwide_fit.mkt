@@ -1,0 +1,222 @@
+// Models for functions with many inputs, or with inputs that the numeric
+// learners cannot read: every unsigned scalar of the parameters is a column.
+//
+// Interface
+//   applies(p, teacher) -> bool          whether its signature has columns
+//   automatic(p, teacher, target, o) -> bool
+//        Whether a request without a method belongs here. True does not mean
+//        that a fit exists: call `train`, and refuse when it refuses
+//   train(p, teacher, target, o, params, problem) -> Option<Fit>
+//        One fitted candidate with its source text. None is a refusal with
+//        its reason in `problem`, never a layout for another learner
+//   choices(f) -> usize                  always one
+//   f.body                               its source, braces included
+//   validate(p, teacher, candidate, f, d, problem) -> usize
+//        The member `validation`, or NONE. `p` is the program after emission
+//   model(f, d) -> usize                 the member `model`
+//   MEASURED                             the refusal of --selection native
+//        without a method. With one the fit is made, and its measurement is
+//        refused with UNMEASURED. Without --selection the attempts are static
+//
+// `params` are the names of the target's parameters in its source.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use lpkg_options::Options;
+use lwide_layout::Layout;
+use lwide_model::Model;
+
+pub const MEASURED: [u8; 46] = b"wide records do not support --selection native";
+pub const UNMEASURED: [u8; 33] = b"wide records use static selection";
+
+pub struct Fit { pub layout: Layout, pub model: Model, pub samples: usize, pub body: Vec<u8> }
+
+pub fn applies(p: &Image, teacher: usize) -> bool uses alloc {
+    let mut l = lwide_layout::layout();
+    let mut ignored: Vec<u8> = vec_new();
+    lwide_layout::read(&p,teacher,teacher,&mut l,&mut ignored)
+}
+
+pub fn automatic(p: &Image, teacher: usize, target: usize, o: &Options) -> bool uses alloc {
+    if o.structure != lpkg_options::AUTO || (o.architecture != lpkg_options::NONE && o.architecture != lpkg_options::ANY) || o.max_error != 0
+        || o.sampling != lpkg_options::GENERATED || o.output_length != lpkg_options::ALIGNED || o.hidden != lpkg_options::WIDEN
+        || o.probes != lpkg_options::NONE || o.hops != lpkg_options::NONE || o.policy != 0 { return false; }
+    let mut ignored: Vec<u8> = vec_new();
+    let mut shape = lnum_shape::shape();
+    if lnum_shape::read(&p,teacher,target,false,&mut shape,&mut ignored) { return false; }
+    let mut l = lwide_layout::layout();
+    let mut why: Vec<u8> = vec_new();
+    lwide_layout::read(&p,teacher,target,&mut l,&mut why)
+}
+
+fn kind(o: &Options) -> usize {
+    if o.policy == lpkg_options::DISCOVER { return lwide_model::GRAPH; }
+    if o.policy == lpkg_options::REPRESENTATION { return lwide_model::EXPANSION; }
+    if o.policy == lpkg_options::INDUCE { return lwide_model::PROGRAM; }
+    if o.policy == lpkg_options::MEMORY { return lwide_model::MEMORY; }
+    if o.structure == lpkg_options::BIT_TREE { return lwide_model::TREES; }
+    lwide_model::AUTOMATIC
+}
+
+fn objective(o: &Options) -> usize {
+    if o.objective == lpkg_options::ACCURACY { return lwide_search::ACCURACY; }
+    if o.objective == lpkg_options::SIZE { return lwide_search::SIZE; }
+    lwide_search::LATENCY
+}
+
+fn same_names(l: &Layout, params: &List) -> bool uses alloc {
+    if entries(&params) != entries(&l.params) { return false; }
+    for i in 0usize..entries(&params) {
+        let name = entry(&params,i);
+        if cert_text::compare_entry(&l.params,i,&name) != 0 { return false; }
+    }
+    true
+}
+
+fn labels(p: &Image, teacher: usize, l: &Layout, rows: &[u64], out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut t = match lwide_teacher::start(&p,teacher,&mut problem) { Some(t) => t, None => { return false; }, };
+    let n = l.widths.len();
+    for i in 0usize..rows.len()/n {
+        match lwide_teacher::query(&p,&mut t,&rows[i*n..(i+1)*n]) {
+            Some(y) => { core_types::append(&mut out,y); },
+            None => { put(&mut problem,&t.problem); return false; },
+        }
+    }
+    true
+}
+
+// One model of each kind. The other places of the record are empty, and the
+// compiler takes no record apart that only one branch fills.
+fn grown(l: &Layout, rows: &[u64], ys: &[u64], problem: &mut Vec<u8>) -> Option<Model> uses alloc {
+    let mut bits = lwide_forest::empty();
+    let code = lwide_forest::fit(&rows,&l.widths,&ys,l.output,&mut bits);
+    if code != 0 { lwide_texts::tree(code,&mut problem); return None; }
+    let search = lwide_model::unsearched();
+    let graph = lwide_graph::empty();
+    let expansion = lwide_expand_model::empty(l.output);
+    let memory = lwide_memory_model::empty(l.output);
+    let program = lwide_program::empty();
+    let m = Model { kind: lwide_model::TREES, bits: bits, search: search, graph: graph, expansion: expansion, memory: memory, program: program };
+    Some(m)
+}
+
+fn wired(l: &Layout, rows: &[u64], ys: &[u64], problem: &mut Vec<u8>) -> Option<Model> uses alloc {
+    let mut graph = lwide_graph::empty();
+    let code = lwide_graph::fit(&rows,&l.widths,&ys,l.output,&mut graph);
+    if code != 0 { lwide_texts::graph(code,&mut problem); return None; }
+    let bits = lwide_forest::empty();
+    let search = lwide_model::unsearched();
+    let expansion = lwide_expand_model::empty(l.output);
+    let memory = lwide_memory_model::empty(l.output);
+    let program = lwide_program::empty();
+    let m = Model { kind: lwide_model::GRAPH, bits: bits, search: search, graph: graph, expansion: expansion, memory: memory, program: program };
+    Some(m)
+}
+
+fn searched(l: &Layout, rows: &[u64], ys: &[u64], goal: usize, problem: &mut Vec<u8>) -> Option<Model> uses alloc {
+    let mut code = 0usize;
+    let search = match lwide_selection::fit(&rows,&l.widths,&ys,l.output,goal,&mut code) {
+        Some(s) => s,
+        None => { lwide_texts::search(code,&mut problem); return None; },
+    };
+    let bits = lwide_forest::empty();
+    let graph = lwide_graph::empty();
+    let expansion = lwide_expand_model::empty(l.output);
+    let memory = lwide_memory_model::empty(l.output);
+    let program = lwide_program::empty();
+    let m = Model { kind: lwide_model::AUTOMATIC, bits: bits, search: search, graph: graph, expansion: expansion, memory: memory, program: program };
+    Some(m)
+}
+
+fn expanded(p: &Image, teacher: usize, l: &Layout, rows: &[u64], ys: &[u64], problem: &mut Vec<u8>) -> Option<Model> uses alloc,io {
+    let mut t = lwide_teacher::start(&p,teacher,&mut problem)?;
+    let expansion = match lwide_expand::learn(&rows,&l.widths,&ys,l.output,&p,&mut t) {
+        Some(m) => m,
+        None => {
+            // Every other end is an intermediate value that left the range.
+            lwide_teacher::stop(&mut t,b"numeric expansion exceeds i128");
+            put(&mut problem,&t.problem);
+            return None;
+        },
+    };
+    let bits = lwide_forest::empty();
+    let search = lwide_model::unsearched();
+    let graph = lwide_graph::empty();
+    let memory = lwide_memory_model::empty(l.output);
+    let program = lwide_program::empty();
+    let m = Model { kind: lwide_model::EXPANSION, bits: bits, search: search, graph: graph, expansion: expansion, memory: memory, program: program };
+    Some(m)
+}
+
+fn remembered(p: &Image, teacher: usize, l: &Layout, rows: &[u64], ys: &[u64], problem: &mut Vec<u8>) -> Option<Model> uses alloc,io {
+    let mut t = lwide_teacher::start(&p,teacher,&mut problem)?;
+    let mut info = lwide_memory::report();
+    let memory = match lwide_memory::learn(&rows,&l.widths,&ys,l.output,&p,&mut t,&mut info) {
+        Some(m) => m,
+        None => {
+            put(&mut problem,&t.problem);
+            lwide_texts::memory(info.status,&mut problem);
+            return None;
+        },
+    };
+    let bits = lwide_forest::empty();
+    let search = lwide_model::unsearched();
+    let graph = lwide_graph::empty();
+    let expansion = lwide_expand_model::empty(l.output);
+    let program = lwide_program::empty();
+    let m = Model { kind: lwide_model::MEMORY, bits: bits, search: search, graph: graph, expansion: expansion, memory: memory, program: program };
+    Some(m)
+}
+
+fn induced(p: &Image, teacher: usize, l: &Layout, rows: &[u64], ys: &[u64], o: &Options, values: &[u64], problem: &mut Vec<u8>) -> Option<Model> uses alloc,io {
+    let program = lwide_program::learn(&p,teacher,&l,&rows,&ys,&o,&values,&mut problem)?;
+    let bits = lwide_forest::empty();
+    let search = lwide_model::unsearched();
+    let graph = lwide_graph::empty();
+    let expansion = lwide_expand_model::empty(l.output);
+    let memory = lwide_memory_model::empty(l.output);
+    let m = Model { kind: lwide_model::PROGRAM, bits: bits, search: search, graph: graph, expansion: expansion, memory: memory, program: program };
+    Some(m)
+}
+
+fn fit(p: &Image, teacher: usize, l: &Layout, rows: &[u64], ys: &[u64], kind: usize, o: &Options, values: &[u64], problem: &mut Vec<u8>) -> Option<Model> uses alloc,io {
+    if kind == lwide_model::TREES { return grown(&l,&rows,&ys,&mut problem); }
+    if kind == lwide_model::GRAPH { return wired(&l,&rows,&ys,&mut problem); }
+    if kind == lwide_model::EXPANSION { return expanded(&p,teacher,&l,&rows,&ys,&mut problem); }
+    if kind == lwide_model::MEMORY { return remembered(&p,teacher,&l,&rows,&ys,&mut problem); }
+    if kind == lwide_model::PROGRAM { return induced(&p,teacher,&l,&rows,&ys,&o,&values,&mut problem); }
+    searched(&l,&rows,&ys,objective(&o),&mut problem)
+}
+
+pub fn train(p: &Image, teacher: usize, target: usize, o: &Options, params: &List, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    let mut values: Vec<u64> = vec_new();
+    if !lwide_program::given(&o,&mut values,&mut problem) { return None; }
+    let mut l = lwide_layout::layout();
+    if !lwide_layout::read(&p,teacher,target,&mut l,&mut problem) { return None; }
+    let how = kind(&o);
+    if how == lwide_model::AUTOMATIC && o.native == lpkg_options::NATIVE { put(&mut problem,&MEASURED); return None; }
+    if o.sampling != lpkg_options::GENERATED || o.max_error != 0 { put(&mut problem,b"wide records require --samples N and --max-error 0"); return None; }
+    let packed = how == lwide_model::AUTOMATIC || how == lwide_model::TREES || how == lwide_model::GRAPH;
+    if !lwide_layout::budget(&l,o.samples,packed,&mut problem) { return None; }
+    let rows = lwide_rows::training(&l,o.samples);
+    let mut ys: Vec<u64> = vec_new();
+    if !labels(&p,teacher,&l,&rows,&mut ys,&mut problem) { return None; }
+    let m = fit(&p,teacher,&l,&rows,&ys,how,&o,&values,&mut problem)?;
+    if !same_names(&l,&params) { put(&mut problem,b"wide record parameter names changed during emission"); return None; }
+    let code = lwide_model::expression(&m,&l,&mut problem)?;
+    let mut text: Vec<u8> = vec_new();
+    if !lstr_body::body(&code,&mut text) { put(&mut problem,b"could not format the record expression"); return None; }
+    let f = Fit { layout: l, model: m, samples: o.samples, body: text };
+    Some(f)
+}
+
+pub fn choices(f: &Fit) -> usize { if f.body.len() > 0 { 1 } else { 0 } }
+
+pub fn validate(p: &Image, teacher: usize, candidate: usize, f: &Fit, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,io {
+    lwide_validate::validate(&p,teacher,candidate,&f.model,&f.layout,f.samples,&mut d,&mut problem)
+}
+
+pub fn model(f: &Fit, d: &mut Doc) -> usize uses alloc { lwide_report::model(&mut d,&f.model,&f.layout,f.samples) }

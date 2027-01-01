@@ -1,0 +1,403 @@
+use ml_fontfile_bytes::{holds, search16, u16_at, u32_at, u8_at};
+use ml_vec::push;
+
+/// Operators of dictionaries. Those of two bytes, 12 and another, count from 256.
+const PRIVATE: u32 = 18;
+const SUBROUTINES: u32 = 19;
+const NAMES: u32 = 15;
+const CHARSTRINGS: u32 = 17;
+const KIND: u32 = 256 + 6;
+const KEYED: u32 = 256 + 30;
+const PARTS: u32 = 256 + 36;
+const SELECT: u32 = 256 + 37;
+
+/// The largest position that is accepted. Sums of a few positions stay far below 2^64.
+const FAR: usize = 0xffffffff;
+
+/// A list without entries that ends at `at`.
+fn empty(at: usize) -> List {
+    List { count: 0, size: 1, offsets: 0, base: 0, end: at as% u32 }
+}
+
+/// A position of `size` bytes.
+fn offset(t: &[u8], at: usize, size: u8) -> usize
+    ensures result <= 0xffffffff
+{
+    match size {
+        1 => u8_at(&t, at) as usize,
+        2 => u16_at(&t, at) as usize,
+        3 => (u32_at(&t, at) / 256) as usize,
+        _ => u32_at(&t, at) as usize,
+    }
+}
+
+/// Read the head of the list at `at` and see that its positions and its last byte are in the
+/// table.
+fn list_at(t: &[u8], at: usize) -> Result<List, Error> {
+    if at > FAR || !holds(&t, at, 2) {
+        return Err(Error::Format(at));
+    }
+    let count = u16_at(&t, at) as usize;
+    if count == 0 {
+        return Ok(empty(at + 2));
+    }
+    let size = u8_at(&t, at + 2);
+    if size < 1 || size > 4 {
+        return Err(Error::Format(at + 2));
+    }
+    let offsets: usize = at + 3;
+    let width: usize = (count + 1) * (size as usize);
+    // Three-byte positions are read with the byte behind them, which the strings provide.
+    let base: usize = offsets + width - 1;
+    let last = offset(&t, offsets + width - (size as usize), size);
+    if last < 1 || !holds(&t, offsets, width) || !holds(&t, base, last) {
+        return Err(Error::Format(at));
+    }
+    let end: usize = base + last;
+    if end > FAR {
+        return Err(Error::Format(at));
+    }
+    Ok(
+        List {
+            count: count as u32,
+            size: size,
+            offsets: offsets as% u32,
+            base: base as% u32,
+            end: end as u32,
+        },
+    )
+}
+
+pub fn item(t: &[u8], list: &List, i: usize) -> Option<Cut> {
+    if i >= (list.count as usize) {
+        return None;
+    }
+    let size = list.size as usize;
+    let at: usize = (list.offsets as usize) + size * i;
+    let from: usize = (list.base as usize) + offset(&t, at, list.size);
+    let to: usize = (list.base as usize) + offset(&t, at + size, list.size);
+    if from > to || to > t.len() {
+        return None;
+    }
+    Some(Cut { from: from, to: to })
+}
+
+/// The last two operands of an operator, the first of them 0 when there is one only.
+#[derive(Copy)]
+struct Entry {
+    found: bool,
+    before: i64,
+    last: i64,
+}
+
+/// A whole number in a dictionary or a charstring, and the bytes that it takes. 0 bytes mean
+/// that there is no such number at `at`.
+#[derive(Copy)]
+struct Number {
+    value: i64,
+    size: usize,
+}
+
+/// Read an operand of a dictionary. A real number counts as 0, since no entry that is read here
+/// has any.
+fn operand(t: &[u8], at: usize, to: usize) -> Number
+    requires at < to && to <= t.len()
+    ensures result.size <= to - at
+{
+    let b = t[at] as i64;
+    let mut n = Number { value: 0, size: 0 };
+    if b == 28 {
+        n = Number { value: ml_fontfile_bytes::i16_at(&t, at + 1) as i64, size: 3 };
+    } else if b == 29 {
+        n = Number { value: wrapped(u32_at(&t, at + 1)), size: 5 };
+    } else if b == 30 {
+        n = Number { value: 0, size: real(&t[at..to]) };
+    } else if b >= 32 && b <= 246 {
+        n = Number { value: b - 139, size: 1 };
+    } else if b >= 247 && b <= 250 {
+        n = Number { value: (b - 247) * 256 + (u8_at(&t, at + 1) as i64) + 108, size: 2 };
+    } else if b >= 251 && b <= 254 {
+        n = Number { value: (251 - b) * 256 - (u8_at(&t, at + 1) as i64) - 108, size: 2 };
+    }
+    if n.size > to - at {
+        n.size = 0;
+    }
+    n
+}
+
+/// 32 bits as a number with a sign.
+fn wrapped(x: u32) -> i64 {
+    if x < 0x80000000 { x as i64 } else { (x as i64) - 0x100000000 }
+}
+
+/// The bytes of a real number at the beginning of `t`. Its last half-byte is 15.
+fn real(t: &[u8]) -> usize {
+    if t.len() == 0 {
+        return 0;
+    }
+    for i in 1..t.len() {
+        if t[i] % 16 == 15 || t[i] / 16 == 15 {
+            return i + 1;
+        }
+    }
+    0
+}
+
+/// Look for an operator in a dictionary. `Error::Format` when it is malformed before that.
+fn look(t: &[u8], d: Cut, wanted: u32) -> Result<Entry, Error> {
+    let mut at = d.from;
+    let mut e = Entry { found: false, before: 0, last: 0 };
+    if d.to > t.len() {
+        return Err(Error::Format(d.from));
+    }
+    while at < d.to
+        decreases d.to - at
+    {
+        let b = t[at] as u32;
+        if b > 21 {
+            let n = operand(&t, at, d.to);
+            if n.size == 0 {
+                return Err(Error::Format(at));
+            }
+            e.before = e.last;
+            e.last = n.value;
+            at = at + n.size;
+        } else {
+            let mut code = b;
+            at = at + 1;
+            if b == 12 && at < d.to {
+                code = 256 + (t[at] as u32);
+                at = at + 1;
+            }
+            if code == wanted {
+                e.found = true;
+                return Ok(e);
+            }
+            e = Entry { found: false, before: 0, last: 0 };
+        }
+    }
+    Ok(e)
+}
+
+/// The position that an operator of a dictionary states, or 0 without that operator.
+fn position(t: &[u8], d: Cut, wanted: u32) -> Result<usize, Error>
+    ensures match result {
+        Ok(at) => at <= FAR,
+        Err(_) => true,
+    }
+{
+    let e = look(&t, d, wanted)?;
+    if !e.found {
+        return Ok(0);
+    }
+    if e.last <= 0 || e.last > 0xffffffff {
+        return Err(Error::Format(d.from));
+    }
+    Ok(e.last as usize)
+}
+
+/// The subroutines of the font or the part of a font with the dictionary `d`.
+fn own_list(t: &[u8], d: Cut) -> Result<List, Error> {
+    let e = look(&t, d, PRIVATE)?;
+    if !e.found || e.before == 0 {
+        return Ok(empty(0));
+    }
+    if e.before < 0 || e.last < 0 || e.before > 0xffffffff || e.last > 0xffffffff {
+        return Err(Error::Format(d.from));
+    }
+    let from = e.last as usize;
+    let size = e.before as usize;
+    if !holds(&t, from, size) {
+        return Err(Error::Format(d.from));
+    }
+    let more = position(&t, Cut { from: from, to: from + size }, SUBROUTINES)?;
+    if more == 0 {
+        return Ok(empty(0));
+    }
+    list_at(&t, from + more)
+}
+
+pub fn structure(t: &[u8]) -> Result<Cff, Error> {
+    if t.len() < 4 || t[0] != 1 {
+        return Err(Error::Format(0));
+    }
+    let names = list_at(&t, t[2] as usize)?;
+    let tops = list_at(&t, names.end as usize)?;
+    let strings = list_at(&t, tops.end as usize)?;
+    let common = list_at(&t, strings.end as usize)?;
+    let Some(top) = item(&t, &tops, 0) else {
+        return Err(Error::Format(names.end as usize));
+    };
+    let kind = look(&t, top, KIND)?;
+    if kind.found && kind.last != 2 {
+        return Err(Error::Format(top.from));
+    }
+    let glyphs = list_at(&t, position(&t, top, CHARSTRINGS)?)?;
+    let mut own: Vec<List> = vec_new();
+    let keyed = look(&t, top, KEYED)?;
+    let mut select: usize = 0;
+    if keyed.found {
+        select = position(&t, top, SELECT)?;
+        let parts = list_at(&t, position(&t, top, PARTS)?)?;
+        if select == 0 || parts.count > MOST_FONTS || !selects(&t, select, glyphs.count) {
+            return Err(Error::Format(top.from));
+        }
+        add_parts(&t, &parts, &mut own)?;
+    } else {
+        push(&mut own, own_list(&t, top)?)?;
+    }
+    if glyphs.count == 0 {
+        return Err(Error::Format(top.from));
+    }
+    let names = look(&t, top, NAMES)?;
+    let order: i64 = if names.last > 0 && names.last <= 0xffffffff { names.last } else { 0 };
+    Ok(
+        Cff {
+            glyphs: glyphs,
+            common: common,
+            own: own,
+            select: select as% u32,
+            names: order as u32,
+        },
+    )
+}
+
+fn add_parts(t: &[u8], parts: &List, own: &mut Vec<List>) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..parts.count {
+        let Some(d) = item(&t, &parts, i as usize) else {
+            return Err(Error::Format(parts.offsets as usize));
+        };
+        push(&mut own, own_list(&t, d)?)?;
+    }
+    Ok(())
+}
+
+/// Whether the list at `at` with the part of each glyph lies in the table.
+fn selects(t: &[u8], at: usize, glyphs: u32) -> bool
+    requires at <= FAR
+{
+    match u8_at(&t, at) {
+        0 => holds(&t, at, 1 + (glyphs as usize)),
+        3 => holds(&t, at, 5 + 3 * (u16_at(&t, at + 1) as usize)),
+        _ => false,
+    }
+}
+
+pub fn part_of(t: &[u8], f: &Cff, g: u16) -> usize {
+    if f.select == 0 {
+        return 0;
+    }
+    let at = f.select as usize;
+    if u8_at(&t, at) == 0 {
+        return u8_at(&t, at + 1 + (g as usize)) as usize;
+    }
+    // Ranges by their first glyph. The one before the first that begins behind `g` has it.
+    let n = u16_at(&t, at + 1) as usize;
+    let next = search16(&t, at + 3, 3, n, (g as u32) + 1);
+    if next == 0 {
+        return 0;
+    }
+    u8_at(&t, at + 5 + 3 * (next - 1)) as usize
+}
+
+pub fn named(t: &[u8], f: &Cff, name: u16) -> u16 {
+    if name == 0 || f.select != 0 || f.glyphs.count < 2 {
+        return 0;
+    }
+    if f.names < 3 {
+        let known = f.names == 0 && name <= 228 && (name as u32) < f.glyphs.count;
+        return if known { name } else { 0 };
+    }
+    let at = f.names as usize;
+    let form = u8_at(&t, at);
+    if form == 0 {
+        for g in 1..f.glyphs.count {
+            if u16_at(&t, at + 2 * (g as usize) - 1) == name {
+                return (g % 65536) as u16;
+            }
+        }
+        return 0;
+    }
+    // Ranges of names that follow each other: the first, and how many come after it.
+    let size: usize = if form == 1 { 3 } else { 4 };
+    let mut g: u32 = 1;
+    for i in 0..65536usize {
+        if g >= f.glyphs.count {
+            return 0;
+        }
+        let first = u16_at(&t, at + 1 + size * i);
+        let more: u16 = if form == 1 {
+            u8_at(&t, at + 3 + size * i) as u16
+        } else {
+            u16_at(&t, at + 3 + size * i)
+        };
+        if name >= first && name - first <= more {
+            let found = g +% ((name - first) as u32);
+            return if found < f.glyphs.count { (found % 65536) as u16 } else { 0 };
+        }
+        g = g +% (more as u32) +% 1;
+    }
+    0
+}
+
+pub fn standard(code: i64) -> u16 {
+    if code < 32 || code > 251 {
+        return 0;
+    }
+    if code <= 126 {
+        return (code - 31) as u16;
+    }
+    if code >= 161 && code <= 175 {
+        return (code - 65) as u16;
+    }
+    // From here on the names follow each other, but the codes have gaps.
+    let codes: [u8; 39] = [
+        177,
+        178,
+        179,
+        180,
+        182,
+        183,
+        184,
+        185,
+        186,
+        187,
+        188,
+        189,
+        191,
+        193,
+        194,
+        195,
+        196,
+        197,
+        198,
+        199,
+        200,
+        202,
+        203,
+        205,
+        206,
+        207,
+        208,
+        225,
+        227,
+        232,
+        233,
+        234,
+        235,
+        241,
+        245,
+        248,
+        249,
+        250,
+        251,
+    ];
+    for i in 0..39usize {
+        if codes[i] as i64 == code {
+            return 111 + (i as u16);
+        }
+    }
+    0
+}

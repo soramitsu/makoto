@@ -1,0 +1,288 @@
+use ml_decompose_svd::head;
+use ml_eigen::decompose;
+use ml_exp::exp;
+use ml_linalg::least;
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_columns::{divide_columns, scale_columns};
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_sum::sum;
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, distance_squared, dot, largest_abs};
+
+/// The unit roundoff times 8.
+const LEVEL: f64 = 8.881784197001252e-16;
+
+// The kernels
+
+fn allowed(kernel: Kernel) -> bool {
+    match kernel {
+        Kernel::Linear => true,
+        Kernel::Gaussian(gamma) => gamma > 0.0 && gamma < ml_real::INFINITY,
+        Kernel::Polynomial(p) => p.degree >= 1
+            && p.gamma > 0.0
+            && p.gamma < ml_real::INFINITY
+            && f64_abs(p.shift) < ml_real::INFINITY,
+    }
+}
+
+/// `x^n` by repeated squaring.
+fn raised(x: f64, n: u32) -> f64 {
+    let mut out = 1.0;
+    let mut square = x;
+    let mut left = n;
+    for _i in 0..32u32 {
+        if left & 1 == 1 {
+            out = out * square;
+        }
+        left = left >> 1;
+        if left > 0 {
+            square = square * square;
+        }
+    }
+    out
+}
+
+fn value(kernel: Kernel, x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    match kernel {
+        Kernel::Linear => dot(&x, &y),
+        Kernel::Gaussian(gamma) => exp(-gamma * distance_squared(&x, &y)),
+        Kernel::Polynomial(p) => raised(p.gamma * dot(&x, &y) + p.shift, p.degree),
+    }
+}
+
+/// The kernels of `x` with every row of `y`.
+fn fill_row(kernel: Kernel, x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64])
+    requires y.len() == rows * cols && x.len() == cols && out.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for j in 0..rows {
+        proof {
+            row_fits(j as int, rows as int, cols as int);
+        }
+        out[j] = value(kernel, &x, &y[j * cols..j * cols + cols]);
+    }
+}
+
+fn fill_table(
+    kernel: Kernel,
+    x: &[f64],
+    n: usize,
+    y: &[f64],
+    m: usize,
+    cols: usize,
+    out: &mut [f64],
+)
+    requires x.len() == n * cols && y.len() == m * cols && out.len() == n * m
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, cols as int);
+            row_fits(i as int, n as int, m as int);
+        }
+        fill_row(kernel, &x[i * cols..i * cols + cols], &y, m, cols, &mut out[i * m..i * m + m]);
+    }
+}
+
+pub fn table(kernel: Kernel, x: &Matrix, y: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&x) || !is_valid(&y) || x.cols != y.cols {
+        return Err(Error::Shape);
+    }
+    if !allowed(kernel) || !all_finite(&x.data) || !all_finite(&y.data) {
+        return Err(Error::Domain);
+    }
+    let mut out = zeros(x.rows, y.rows)?;
+    if !is_valid(&out) || out.rows != x.rows || out.cols != y.rows {
+        return Err(Error::Shape);
+    }
+    fill_table(kernel, &x.data, x.rows, &y.data, y.rows, x.cols, &mut out.data);
+    if !all_finite(&out.data) {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+// Centring
+
+fn row_means(k: &[f64], rows: usize, cols: usize, means: &mut [f64])
+    requires k.len() == rows * cols && means.len() == rows
+    ensures means.len() == old(means).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        means[i] = sum(&k[i * cols..i * cols + cols]) / (cols as% f64);
+    }
+}
+
+/// `row[j] = (row[j] - own) - (means[j] - mean)`.
+fn centre_row(row: &mut [f64], means: &[f64], own: f64, mean: f64)
+    ensures row.len() == old(row).len()
+{
+    let n = row.len();
+    if means.len() != n {
+        return;
+    }
+    for j in 0..n {
+        row[j] = (row[j] - own) - (means[j] - mean);
+    }
+}
+
+fn centre_rows(k: &mut [f64], rows: usize, cols: usize, own: &[f64], means: &[f64], mean: f64)
+    requires k.len() == rows * cols && own.len() == rows
+    ensures k.len() == old(k).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        centre_row(&mut k[i * cols..i * cols + cols], &means, own[i], mean);
+    }
+}
+
+fn means_of(k: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == k.rows,
+        Err(_) => true,
+    }
+{
+    let mut own = filled(k.rows, 0.0)?;
+    if !is_valid(&k) || own.len() != k.rows {
+        return Err(Error::Shape);
+    }
+    row_means(&k.data, k.rows, k.cols, &mut own);
+    if own.len() != k.rows {
+        return Err(Error::Shape);
+    }
+    Ok(own)
+}
+
+/// Centre `k`, whose rows have the means `own`, with the means of the fit.
+fn centred(k: Matrix, own: &[f64], means: &[f64], mean: f64) -> Result<Matrix, Error> {
+    let mut c = k;
+    let (rows, cols) = (c.rows, c.cols);
+    if !is_valid(&c) || own.len() != rows || means.len() != cols {
+        return Err(Error::Shape);
+    }
+    centre_rows(&mut c.data, rows, cols, &own, &means, mean);
+    Ok(c)
+}
+
+// The analysis
+
+fn trace(k: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let d = ml_matrix::diagonal_of(&k)?;
+    Ok(sum(&d))
+}
+
+/// The number of values above the level of rounding.
+fn count_above(values: &[f64], level: f64) -> usize {
+    let mut n = 0usize;
+    for i in 0..values.len() {
+        if values[i] > level {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Fill the square roots of the values, and the values over `divisor` and over `all`.
+fn describe(values: &[f64], divisor: f64, all: f64, roots: &mut [f64], v: &mut [f64], r: &mut [f64])
+    ensures roots.len() == old(roots).len()
+    ensures v.len() == old(v).len()
+    ensures r.len() == old(r).len()
+{
+    let n = values.len();
+    if roots.len() != n || v.len() != n || r.len() != n {
+        return;
+    }
+    for k in 0..n {
+        roots[k] = f64_sqrt(values[k]);
+        v[k] = values[k] / divisor;
+        r[k] = values[k] / all;
+    }
+}
+
+fn smallest_share(values: &[f64]) -> f64 {
+    let n = values.len();
+    if n > 0 && values[0] > 0.0 { values[n - 1] / values[0] } else { 0.0 }
+}
+
+fn analysed(x: &Matrix, kernel: Kernel, components: usize) -> Result<KernelPca, Error>
+    uses alloc
+{
+    let n = x.rows;
+    let k = table(kernel, &x, &x)?;
+    let means = means_of(&k)?;
+    let mean = sum(&means) / (n as% f64);
+    let c = centred(k, &means, &means, mean)?;
+    let all = trace(&c)?;
+    let e = decompose(&c)?;
+    let level = LEVEL * (n as% f64) * largest_abs(&e.values);
+    let rank = count_above(&e.values, level);
+    let some = if components == 0 { rank } else { least(components, rank) };
+    let count = least(some, e.values.len());
+    let values = head(&e.values, count)?;
+    let mut roots = filled(count, 0.0)?;
+    let mut variances = filled(count, 0.0)?;
+    let mut ratios = filled(count, 0.0)?;
+    describe(&values, (n -% 1) as% f64, all, &mut roots, &mut variances, &mut ratios);
+    let mut weights = block(&e.vectors, 0, 0, n, count)?;
+    let mut scores = copied(&weights)?;
+    scale_columns(&mut scores, &roots)?;
+    divide_columns(&mut weights, &roots)?;
+    let rows = copied(&x)?;
+    Ok(
+        KernelPca {
+            kernel: kernel,
+            rows: rows,
+            means: means,
+            mean: mean,
+            weights: weights,
+            scores: scores,
+            values: values,
+            variances: variances,
+            ratios: ratios,
+            total_variance: all / ((n -% 1) as% f64),
+            rank: rank,
+            least: smallest_share(&e.values),
+            iterations: e.iterations,
+            converged: e.converged,
+        },
+    )
+}
+
+fn fits(m: &Matrix, n: usize, k: usize) -> bool
+    ensures result ==> shaped(m, n as int, k as int)
+{
+    is_valid(&m) && m.rows == n && m.cols == k
+}
+
+pub fn fit(x: &Matrix, kernel: Kernel, components: usize) -> Result<KernelPca, Error> {
+    if x.rows < 2 {
+        return Err(Error::Domain);
+    }
+    let p = analysed(&x, kernel, components)?;
+    let k = p.values.len();
+    if !fits(&p.weights, x.rows, k) || !fits(&p.scores, x.rows, k) {
+        return Err(Error::Shape);
+    }
+    if p.means.len() != x.rows || p.variances.len() != k || p.ratios.len() != k {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}
+
+pub fn transform(p: &KernelPca, x: &Matrix) -> Result<Matrix, Error> {
+    let k = table(p.kernel, &x, &p.rows)?;
+    let own = means_of(&k)?;
+    let c = centred(k, &own, &p.means, p.mean)?;
+    multiply(&c, &p.weights)
+}

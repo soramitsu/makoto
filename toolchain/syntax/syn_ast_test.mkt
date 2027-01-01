@@ -1,0 +1,67 @@
+// The arena by itself: references, lists, optional fields and texts.
+use syn_ast::Ast;
+
+#[test]
+fn nodes_lists_and_optional_fields_read_back() uses alloc {
+    let mut a = syn_ast::ast();
+    let x = syn_ast::intern(&mut a, b"x");
+    let left = syn_ast::node1(&mut a, syn_ast::IDENT, diag::span(3, 10, 11), x);
+    let path = syn_ast::node2(&mut a, syn_ast::PATH, diag::span(3, 10, 11), 0, left);
+    let place = diag::span(3, 10, 4294967295);
+    let sum = syn_ast::node4(&mut a, syn_ast::BINARY, place, path, path, syn_ast::OP_ADD, syn_ast::pack(12, 13));
+    assert syn_ast::kind(&a, sum) == syn_ast::BINARY && syn_ast::file(&a, sum) == 3;
+    assert syn_ast::lo(&a, sum) == 10 && syn_ast::hi(&a, sum) == 4294967295;
+    let at = syn_ast::span_field(&a, sum, syn_ast::BINARY_AT);
+    assert at.file == 3 && at.lo == 12 && at.hi == 13;
+    assert syn_ast::get(&a, path, syn_ast::PATH_PREFIX) == 0;
+    let mut stack: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut stack, 3);
+    assert room;
+    vec_push(&mut stack, left);
+    vec_push(&mut stack, path);
+    vec_push(&mut stack, sum);
+    let two = syn_ast::list(&mut a, &stack, 1);
+    assert syn_ast::len(&a, two) == 2 && syn_ast::item(&a, two, 0) == path && syn_ast::item(&a, two, 1) == sum;
+    let none = syn_ast::list(&mut a, &stack, 3);
+    assert none == 0 && syn_ast::len(&a, none) == 0;
+    assert sum < syn_ast::size(&a);
+}
+
+fn enter(a: &mut Ast, value: usize) -> usize uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut text, 3);
+    assert room;
+    vec_push(&mut text, (value % 251) as u8);
+    vec_push(&mut text, (value / 251) as u8);
+    vec_push(&mut text, 0);
+    syn_ast::intern(&mut a, &text)
+}
+
+#[test]
+fn equal_texts_have_equal_ids() uses alloc {
+    let mut a = syn_ast::ast();
+    let empty = syn_ast::intern(&mut a, b"");
+    assert empty == 0;
+    let mut round = 0usize;
+    while round < 2 {
+        let mut i = 0usize;
+        while i < 5000 {
+            let id = enter(&mut a, i);
+            assert id == syn_ast::WORDS + 1 + i;
+            i += 1;
+        }
+        round += 1;
+    }
+}
+
+#[test]
+fn operator_levels_follow_the_specification() {
+    assert syn_ast::op_level(syn_ast::OP_IFF) == 2 && syn_ast::op_level(syn_ast::OP_IMPLIES) == 3;
+    assert syn_ast::op_level(syn_ast::OP_OR) == 4 && syn_ast::op_level(syn_ast::OP_AND) == 5;
+    assert syn_ast::op_level(syn_ast::OP_EQ) == 6 && syn_ast::op_level(syn_ast::OP_GE) == 6;
+    assert syn_ast::op_level(syn_ast::OP_BIT_OR) == 7 && syn_ast::op_level(syn_ast::OP_BIT_XOR) == 8;
+    assert syn_ast::op_level(syn_ast::OP_BIT_AND) == 9 && syn_ast::op_level(syn_ast::OP_SHL) == 10;
+    assert syn_ast::op_level(syn_ast::OP_SHL_WRAP) == 10 && syn_ast::op_level(syn_ast::OP_ADD) == 11;
+    assert syn_ast::op_level(syn_ast::OP_SUB_WRAP) == 11 && syn_ast::op_level(syn_ast::OP_MUL) == 12;
+    assert syn_ast::op_level(syn_ast::OP_MUL_WRAP) == 12;
+}

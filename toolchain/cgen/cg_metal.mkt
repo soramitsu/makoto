@@ -1,0 +1,1214 @@
+// Release lowering for independent Metal work items. The input is a proved
+// Core program. The device interface has unsigned values and fixed arrays of
+// one thread. Generated names use Core numbers.
+//
+// Small counting loops need literal indices before the Metal optimizer decides
+// whether thread arrays can be promoted, so they are written out here.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_text::Text;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::lit;
+use cg_text::named;
+use cg_text::num;
+use cg_text::put;
+use cg_text::puts;
+use cg_text::put_num;
+use cg_unit::has;
+use cg_unit::push;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_TEST;
+use core_ids::FUNC_TRAIT_CONTRACT;
+use core_ids::INTTY_I128;
+use core_ids::INTTY_I16;
+use core_ids::INTTY_I32;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_I8;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_U16;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PROJ_INDEX;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::TY_ARRAY;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_MATHSET;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SEQ;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_ids::UNOP_BITNOT;
+use core_ids::UNOP_NEG;
+
+// How a rotation of a 64-bit word is written. A mixed policy chooses by the
+// distance.
+pub const VECTOR: u64 = 0;
+pub const NATIVE: u64 = 1;
+pub const SWIZZLE: u64 = 2;
+pub const SCALAR: u64 = 3;
+pub const MIXED: u64 = 4;
+
+#[derive(Copy)]
+pub struct Policy {
+    pub rotation: u64,
+    // For a mixed rotation, how a turn by one bit, by half a word and by any
+    // other distance is written. A turn by a whole word never changes.
+    pub single: u64,
+    pub half: u64,
+    pub other: u64,
+    // Iterations or calls that are interleaved, or 1.
+    pub interleave: usize,
+    pub group: usize,
+}
+
+fn plain(rotation: u64) -> Policy {
+    Policy { rotation: rotation, single: VECTOR, half: VECTOR, other: VECTOR, interleave: 1, group: 1 }
+}
+fn mixed(single: u64, half: u64, other: u64) -> Policy {
+    Policy { rotation: MIXED, single: single, half: half, other: other, interleave: 1, group: 1 }
+}
+fn schedule(interleave: usize, group: usize) -> Policy {
+    Policy { rotation: VECTOR, single: VECTOR, half: VECTOR, other: VECTOR, interleave: interleave, group: group }
+}
+
+// The policy with this name. The driver profiles these names.
+pub fn policy(name: &[u8]) -> Option<Policy> {
+    if std::bytes::equal(&name,b"default") { return Some(plain(VECTOR)); }
+    if std::bytes::equal(&name,b"native") { return Some(plain(NATIVE)); }
+    if std::bytes::equal(&name,b"swizzle") { return Some(plain(SWIZZLE)); }
+    if std::bytes::equal(&name,b"scalar") { return Some(plain(SCALAR)); }
+    if std::bytes::equal(&name,b"interleave2") { return Some(schedule(2,1)); }
+    if std::bytes::equal(&name,b"interleave4") { return Some(schedule(4,1)); }
+    if std::bytes::equal(&name,b"calls2") { return Some(schedule(1,2)); }
+    if std::bytes::equal(&name,b"calls4") { return Some(schedule(1,4)); }
+    if std::bytes::equal(&name,b"funnel_single") { return Some(mixed(SCALAR,VECTOR,VECTOR)); }
+    if std::bytes::equal(&name,b"funnel_half") { return Some(mixed(VECTOR,SCALAR,VECTOR)); }
+    if std::bytes::equal(&name,b"funnel_other") { return Some(mixed(VECTOR,VECTOR,SCALAR)); }
+    if std::bytes::equal(&name,b"funnel_single_half") { return Some(mixed(SCALAR,SCALAR,VECTOR)); }
+    if std::bytes::equal(&name,b"funnel_single_other") { return Some(mixed(SCALAR,VECTOR,SCALAR)); }
+    if std::bytes::equal(&name,b"funnel_half_other") { return Some(mixed(VECTOR,SCALAR,SCALAR)); }
+    if std::bytes::equal(&name,b"funnel_all") { return Some(mixed(SCALAR,SCALAR,SCALAR)); }
+    if std::bytes::equal(&name,b"shuffle_half") { return Some(mixed(VECTOR,SWIZZLE,VECTOR)); }
+    if std::bytes::equal(&name,b"shuffle_half_single") { return Some(mixed(SCALAR,SWIZZLE,VECTOR)); }
+    if std::bytes::equal(&name,b"shuffle_half_other") { return Some(mixed(VECTOR,SWIZZLE,SCALAR)); }
+    if std::bytes::equal(&name,b"shuffle_half_both") { return Some(mixed(SCALAR,SWIZZLE,SCALAR)); }
+    None
+}
+
+// How a turn to the right by this distance is written.
+fn for_distance(c: Policy, right: u32) -> u64 {
+    if c.rotation != MIXED { return c.rotation; }
+    let r = right % 32;
+    if r == 0 { return VECTOR; }
+    if r == 16 { return c.half; }
+    if r == 1 || r == 31 { return c.single; }
+    c.other
+}
+
+// One entry point and the functions it calls.
+pub struct Module {
+    pub t: Text,
+    // The device functions in dependency order.
+    pub source: Vec<u8>,
+    // Executable Core statements with calls expanded. Every written copy of
+    // a loop body counts.
+    pub ops: u64,
+    pub message: Vec<u8>,
+    unroll: bool,
+    policy: Policy,
+    entry: u64,
+    visiting: Vec<u64>,
+    // Finished functions: number, batch and count.
+    costs: Vec<u64>,
+}
+
+// The function that is being written.
+struct Work {
+    f: u64,
+    code: Vec<u8>,
+    depth: usize,
+    ops: u64,
+    // Callees, each with its batch.
+    calls: Vec<u64>,
+    batch: usize,
+    // Which locals have a copy in each lane of an interleaved loop.
+    renamed: Vec<u64>,
+    lane: usize,
+    group: usize,
+}
+
+// ---- Text ------------------------------------------------------------------
+
+fn line(w: &mut Work, t: &Text, s: u64) uses alloc {
+    for i in 0usize..w.depth { put(&mut w.code,b"    "); }
+    puts(&mut w.code,&t,s);
+    put(&mut w.code,b"\n");
+}
+fn text(w: &mut Work, s: &[u8]) uses alloc {
+    for i in 0usize..w.depth { put(&mut w.code,b"    "); }
+    put(&mut w.code,&s);
+    put(&mut w.code,b"\n");
+}
+
+fn put_string(p: &Image, id: u64, out: &mut Vec<u8>) uses alloc {
+    let k = id as usize;
+    put(&mut out,&p.bytes[p.starts[k]..p.starts[k+1]]);
+}
+fn put_name(p: &Image, f: u64, out: &mut Vec<u8>) uses alloc {
+    let q = get(&p,f,FUNC_NAME);
+    put_string(&p,get(&p,q,QNAME_MODULE),&mut out);
+    put(&mut out,b"::");
+    put_string(&p,get(&p,q,QNAME_NAME),&mut out);
+}
+
+// Begin the message of a failure in function f.
+fn blame(p: &Image, m: &mut Module, f: u64) uses alloc {
+    put_name(&p,f,&mut m.message);
+    put(&mut m.message,b": ");
+}
+fn refuse(p: &Image, m: &mut Module, f: u64, why: &[u8]) uses alloc {
+    blame(&p,&mut m,f);
+    put(&mut m.message,&why);
+}
+
+// ---- Types -----------------------------------------------------------------
+
+// A type as the driver prints it in a refusal.
+fn put_type(p: &Image, ty: u64, out: &mut Vec<u8>, fuel: usize) uses alloc decreases fuel {
+    assert fuel > 0;
+    let k = tag(&p,ty);
+    if k == TY_UNIT { put(&mut out,b"Unit"); return; }
+    if k == TY_BOOL { put(&mut out,b"Bool"); return; }
+    if k == TY_MATHINT { put(&mut out,b"MathInt"); return; }
+    if k == TY_MATHNAT { put(&mut out,b"MathNat"); return; }
+    if k == TY_BIGINT { put(&mut out,b"BigInt"); return; }
+    if k == TY_BIGUINT { put(&mut out,b"BigUint"); return; }
+    let v = payload(&p,ty);
+    if k == TY_INT { put(&mut out,b"Int("); put_int(v,&mut out); put(&mut out,b")"); return; }
+    if k == TY_STRUCT { put(&mut out,b"Struct(TypeId("); put_num(&mut out,v); put(&mut out,b"))"); return; }
+    if k == TY_ENUM { put(&mut out,b"Enum(TypeId("); put_num(&mut out,v); put(&mut out,b"))"); return; }
+    if k == TY_REFINED { put(&mut out,b"Refined(TypeId("); put_num(&mut out,v); put(&mut out,b"))"); return; }
+    if k == TY_ARRAY {
+        put(&mut out,b"Array(");
+        put_type(&p,get(&p,v,ARRAYTY_0),&mut out,fuel-1);
+        put(&mut out,b", ");
+        put_num(&mut out,get(&p,v,ARRAYTY_1));
+        put(&mut out,b")");
+        return;
+    }
+    if k == TY_MATHMAP {
+        put(&mut out,b"MathMap(");
+        put_type(&p,get(&p,v,MAPTY_0),&mut out,fuel-1);
+        put(&mut out,b", ");
+        put_type(&p,get(&p,v,MAPTY_1),&mut out,fuel-1);
+        put(&mut out,b")");
+        return;
+    }
+    if k == TY_SLICE { put(&mut out,b"Slice("); }
+    else if k == TY_OPTION { put(&mut out,b"Option("); }
+    else if k == TY_SEQ { put(&mut out,b"Seq("); }
+    else if k == TY_BOX { put(&mut out,b"Box("); }
+    else if k == TY_VEC { put(&mut out,b"Vec("); }
+    else if k == TY_SHARED { put(&mut out,b"Shared("); }
+    else if k == TY_MUTEX { put(&mut out,b"Mutex("); }
+    else if k == TY_ATOMIC { put(&mut out,b"Atomic("); }
+    else if k == TY_TASK { put(&mut out,b"Task("); }
+    else { assert k == TY_MATHSET; put(&mut out,b"MathSet("); }
+    put_type(&p,v,&mut out,fuel-1);
+    put(&mut out,b")");
+}
+
+fn put_int(i: u64, out: &mut Vec<u8>) uses alloc {
+    if i == INTTY_U8 { put(&mut out,b"U8"); }
+    else if i == INTTY_U16 { put(&mut out,b"U16"); }
+    else if i == INTTY_U32 { put(&mut out,b"U32"); }
+    else if i == INTTY_U64 { put(&mut out,b"U64"); }
+    else if i == INTTY_USIZE { put(&mut out,b"Usize"); }
+    else if i == INTTY_I8 { put(&mut out,b"I8"); }
+    else if i == INTTY_I16 { put(&mut out,b"I16"); }
+    else if i == INTTY_I32 { put(&mut out,b"I32"); }
+    else if i == INTTY_I64 { put(&mut out,b"I64"); }
+    else if i == INTTY_U128 { put(&mut out,b"U128"); }
+    else { assert i == INTTY_I128; put(&mut out,b"I128"); }
+}
+
+// The device type of a machine integer.
+fn machine(p: &Image, m: &mut Module, f: u64, i: u64) -> Option<u64> uses alloc {
+    if i == INTTY_U8 { return Some(lit(&mut m.t,b"uchar")); }
+    if i == INTTY_U16 { return Some(lit(&mut m.t,b"ushort")); }
+    if i == INTTY_U32 { return Some(lit(&mut m.t,b"uint")); }
+    if i == INTTY_U64 || i == INTTY_USIZE { return Some(lit(&mut m.t,b"ulong")); }
+    refuse(&p,&mut m,f,b"unsupported Metal scalar type Int(");
+    put_int(i,&mut m.message);
+    put(&mut m.message,b")");
+    None
+}
+
+// The device type of a scalar.
+pub fn scalar(p: &Image, m: &mut Module, f: u64, ty: u64) -> Option<u64> uses alloc {
+    let k = tag(&p,ty);
+    if k == TY_BOOL { return Some(lit(&mut m.t,b"bool")); }
+    if k == TY_INT { return machine(&p,&mut m,f,payload(&p,ty)); }
+    refuse(&p,&mut m,f,b"unsupported Metal scalar type ");
+    put_type(&p,ty,&mut m.message,256);
+    None
+}
+
+// The device type of a parameter, or of its elements.
+pub fn parameter(p: &Image, m: &mut Module, f: u64, i: usize) -> Option<u64> uses alloc {
+    let mode = cg_core::param_mode(&p,f,i);
+    let ty = cg_core::local_type(&p,f,cg_core::param_local(&p,f,i));
+    if mode == PARAMMODE_VALUE { return scalar(&p,&mut m,f,ty); }
+    if (mode != PARAMMODE_REF && mode != PARAMMODE_REFMUT) || array_size(&p,ty) == 0 {
+        blame(&p,&mut m,f);
+        put_name(&p,f,&mut m.message);
+        put(&mut m.message,b" needs scalar values or fixed array references");
+        return None;
+    }
+    scalar(&p,&mut m,f,get(&p,payload(&p,ty),ARRAYTY_0))
+}
+// The length of an array type, or 0 for any other type.
+pub fn array_size(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != TY_ARRAY { return 0; }
+    get(&p,payload(&p,ty),ARRAYTY_1)
+}
+fn is_array(p: &Image, f: u64, id: u64) -> bool { tag(&p,cg_core::local_type(&p,f,id)) == TY_ARRAY }
+
+// ---- Expressions -----------------------------------------------------------
+
+fn name(m: &mut Module, w: &Work, id: u64) -> u64 uses alloc {
+    if w.lane == 0 || (w.batch == 1 && w.renamed[id as usize] == 0) { return named(&mut m.t,b"v",id); }
+    let lane = num(&mut m.t,w.lane as u64);
+    let slot = num(&mut m.t,id);
+    f2(&mut m.t,b"l#_v#",lane,slot)
+}
+
+fn place(p: &Image, m: &mut Module, w: &Work, at: u64) -> Option<u64> uses alloc {
+    if !cg_core::is_whole(&p,at) && !cg_core::is_indexed(&p,at) {
+        refuse(&p,&mut m,w.f,b"unsupported Metal projection");
+        return None;
+    }
+    let root = name(&mut m,&w,cg_core::place_local(&p,at));
+    if cg_core::is_whole(&p,at) { return Some(root); }
+    let slot = name(&mut m,&w,payload(&p,item(&p,cg_core::projections(&p,at),0)));
+    Some(f2(&mut m.t,b"#[#]",root,slot))
+}
+
+fn operand(p: &Image, m: &mut Module, w: &Work, o: u64) -> Option<u64> uses alloc {
+    if cg_core::is_copy(&p,o) { return Some(name(&mut m,&w,payload(&p,o))); }
+    if cg_core::is_const(&p,o) {
+        let c = payload(&p,o);
+        if tag(&p,c) == CONSTVAL_BOOL { return Some(cg_text::either(&mut m.t,payload(&p,c) == 1,b"true",b"false")); }
+        if tag(&p,c) == CONSTVAL_INT {
+            let ty = machine(&p,&mut m,w.f,cg_core::int_type(&p,o))?;
+            let n = match cg_core::int_value(&p,o) { Some(n) => n, None => -1, };
+            if n < 0 || n > 18446744073709551615 {
+                refuse(&p,&mut m,w.f,b"expected an unsigned literal");
+                return None;
+            }
+            let digits = num(&mut m.t,n as u64);
+            return Some(f2(&mut m.t,b"#(#ul)",ty,digits));
+        }
+    }
+    refuse(&p,&mut m,w.f,b"unsupported Metal operand");
+    None
+}
+
+fn symbol(op: u64, out: &mut Text) -> u64 uses alloc {
+    if op == BINOP_ADD || op == BINOP_ADDWRAP { return lit(&mut out,b"+"); }
+    if op == BINOP_SUB || op == BINOP_SUBWRAP { return lit(&mut out,b"-"); }
+    if op == BINOP_MUL || op == BINOP_MULWRAP { return lit(&mut out,b"*"); }
+    if op == BINOP_DIV { return lit(&mut out,b"/"); }
+    if op == BINOP_REM { return lit(&mut out,b"%"); }
+    if op == BINOP_SHL || op == BINOP_SHLWRAP { return lit(&mut out,b"<<"); }
+    if op == BINOP_SHR { return lit(&mut out,b">>"); }
+    if op == BINOP_BITAND { return lit(&mut out,b"&"); }
+    if op == BINOP_BITOR { return lit(&mut out,b"|"); }
+    if op == BINOP_BITXOR { return lit(&mut out,b"^"); }
+    if op == BINOP_EQ { return lit(&mut out,b"=="); }
+    if op == BINOP_NE { return lit(&mut out,b"!="); }
+    if op == BINOP_LT { return lit(&mut out,b"<"); }
+    if op == BINOP_LE { return lit(&mut out,b"<="); }
+    if op == BINOP_GT { return lit(&mut out,b">"); }
+    lit(&mut out,b">=")
+}
+
+// The value of a right-hand side with this tag and payload.
+fn eval(p: &Image, m: &mut Module, w: &Work, k: u64, v: u64) -> Option<u64> uses alloc {
+    if k == RVALUE_USE { return operand(&p,&mut m,&w,v); }
+    if k == RVALUE_LOAD { return place(&p,&mut m,&w,v); }
+    if k == RVALUE_LEN && cg_core::is_whole(&p,v) {
+        let ty = cg_core::local_type(&p,w.f,cg_core::place_local(&p,v));
+        if tag(&p,ty) != TY_ARRAY {
+            refuse(&p,&mut m,w.f,b"Metal length requires a fixed array");
+            return None;
+        }
+        let n = num(&mut m.t,array_size(&p,ty));
+        return Some(f1(&mut m.t,b"#ul",n));
+    }
+    if k == RVALUE_CAST {
+        let ty = machine(&p,&mut m,w.f,get(&p,v,RVCAST_TO))?;
+        let from = operand(&p,&mut m,&w,get(&p,v,RVCAST_ARG))?;
+        return Some(f2(&mut m.t,b"#(#)",ty,from));
+    }
+    if k == RVALUE_UNARY {
+        let op = get(&p,v,RVUNARY_OP);
+        if op == UNOP_NEG {
+            refuse(&p,&mut m,w.f,b"signed negation is unsupported on Metal");
+            return None;
+        }
+        let from = operand(&p,&mut m,&w,get(&p,v,RVUNARY_ARG))?;
+        if op == UNOP_BITNOT { return Some(f1(&mut m.t,b"~#",from)); }
+        return Some(f1(&mut m.t,b"!#",from));
+    }
+    if k == RVALUE_BINARY {
+        let a = get(&p,v,RVBINARY_LHS);
+        // Core compares arrays by value. An infix Metal comparison would
+        // compare the two thread pointers instead.
+        if cg_core::is_copy(&p,a) && is_array(&p,w.f,payload(&p,a)) {
+            refuse(&p,&mut m,w.f,b"array comparison is unsupported on Metal");
+            return None;
+        }
+        // Prevent integer promotion to signed int, notably for the product of
+        // two ushort values. Assignment narrows back to the declared width.
+        let small = is_small(&p,w.f,a);
+        let plain_left = operand(&p,&mut m,&w,a)?;
+        let left = if small { f1(&mut m.t,b"uint(#)",plain_left) } else { plain_left };
+        let right = operand(&p,&mut m,&w,get(&p,v,RVBINARY_RHS))?;
+        let op = symbol(get(&p,v,RVBINARY_OP),&mut m.t);
+        return Some(f3(&mut m.t,b"# # #",left,op,right));
+    }
+    refuse(&p,&mut m,w.f,b"unsupported Metal expression");
+    None
+}
+
+fn is_small(p: &Image, f: u64, o: u64) -> bool {
+    if cg_core::is_copy(&p,o) {
+        let ty = cg_core::local_type(&p,f,payload(&p,o));
+        return tag(&p,ty) == TY_INT && (payload(&p,ty) == INTTY_U8 || payload(&p,ty) == INTTY_U16);
+    }
+    cg_core::is_int(&p,o) && (cg_core::int_type(&p,o) == INTTY_U8 || cg_core::int_type(&p,o) == INTTY_U16)
+}
+
+// ---- Rotations -------------------------------------------------------------
+
+// A shift by a constant distance between 1 and 63, or a zero distance.
+#[derive(Copy)]
+struct Shift { dst: u64, op: u64, from: u64, distance: u32 }
+
+fn shift(p: &Image, s: u64) -> Shift {
+    let none = Shift { dst: 0, op: 0, from: 0, distance: 0 };
+    if !cg_core::is_let(&p,s,RVALUE_BINARY) || !cg_core::is_copy(&p,cg_core::lhs(&p,s)) { return none; }
+    let n = match cg_core::int_value(&p,cg_core::rhs(&p,s)) { Some(n) => n, None => 0, };
+    if n < 1 || n > 63 { return none; }
+    Shift { dst: cg_core::dst(&p,s), op: cg_core::binop(&p,s), from: payload(&p,cg_core::lhs(&p,s)), distance: n as u32 }
+}
+
+// The rotation that a statement completes, or 0. The two statements before it
+// are complementary shifts of one unsigned 64-bit value. Only the combined
+// value is replaced, as either shift can have other users.
+fn rotation(p: &Image, m: &mut Module, w: &Work, list: u64, from: usize, pos: usize) -> u64 uses alloc {
+    let s = item(&p,list,pos);
+    if m.policy.rotation == NATIVE || pos < from+2 || !cg_core::is_binary(&p,s,BINOP_BITOR)
+        || !cg_core::is_copy(&p,cg_core::lhs(&p,s)) || !cg_core::is_copy(&p,cg_core::rhs(&p,s)) { return 0; }
+    let lo = payload(&p,cg_core::lhs(&p,s));
+    let hi = payload(&p,cg_core::rhs(&p,s));
+    let a = shift(&p,item(&p,list,pos-2));
+    let b = shift(&p,item(&p,list,pos-1));
+    if a.distance == 0 || b.distance == 0 || a.distance+b.distance != 64 || a.from != b.from
+        || a.from == a.dst || a.from == b.dst || a.dst == b.dst { return 0; }
+    if !(a.dst == lo && b.dst == hi) && !(a.dst == hi && b.dst == lo) { return 0; }
+    let ty = cg_core::local_type(&p,w.f,a.from);
+    if !cg_core::is_int_type(&p,ty,INTTY_U64) && !cg_core::is_int_type(&p,ty,INTTY_USIZE) { return 0; }
+    let a_left = a.op == BINOP_SHL || a.op == BINOP_SHLWRAP;
+    let b_left = b.op == BINOP_SHL || b.op == BINOP_SHLWRAP;
+    let mut right = 0u32;
+    if a.op == BINOP_SHR && b_left { right = a.distance; }
+    if b.op == BINOP_SHR && a_left { right = b.distance; }
+    if right == 0 { return 0; }
+    let form = for_distance(m.policy,right);
+    let value = name(&mut m,&w,a.from);
+    turn(&mut m.t,value,right,form)
+}
+
+fn turn(t: &mut Text, value: u64, right: u32, form: u64) -> u64 uses alloc {
+    // Apple GPUs are little-endian. For a right turn of 16 bits the second
+    // halfword becomes the new least significant one.
+    if form == SWIZZLE && right % 16 == 0 {
+        if right == 16 { return f1(&mut t,b"as_type<ulong>(as_type<ushort4>(#).yzwx)",value); }
+        if right == 32 { return f1(&mut t,b"as_type<ulong>(as_type<ushort4>(#).zwxy)",value); }
+        return f1(&mut t,b"as_type<ulong>(as_type<ushort4>(#).wxyz)",value);
+    }
+    // A half turn just swaps the words. Never shift a 32-bit word by 32.
+    let words = f1(&mut t,b"as_type<uint2>(#)",value);
+    let r = right % 32;
+    let down = num(&mut t,r as u64);
+    let up = num(&mut t,(32-r) as u64);
+    if form == SCALAR {
+        let x = f1(&mut t,b"#.x",words);
+        let y = f1(&mut t,b"#.y",words);
+        let lo = if right >= 32 { y } else { x };
+        let hi = if right >= 32 { x } else { y };
+        if r == 0 { return f2(&mut t,b"as_type<ulong>(uint2(#, #))",lo,hi); }
+        let first = f4(&mut t,b"(# >> #) | (# << #)",lo,down,hi,up);
+        let second = f4(&mut t,b"(# >> #) | (# << #)",hi,down,lo,up);
+        return f2(&mut t,b"as_type<ulong>(uint2(#, #))",first,second);
+    }
+    let swap = f1(&mut t,b"#.yx",words);
+    let low = if right >= 32 { swap } else { words };
+    let high = if right >= 32 { words } else { swap };
+    if r == 0 { return f1(&mut t,b"as_type<ulong>(#)",low); }
+    f4(&mut t,b"as_type<ulong>((# >> #) | (# << #))",low,down,high,up)
+}
+
+// ---- Loops -----------------------------------------------------------------
+
+const MAX_TRIPS: i128 = 8;
+const MAX_EXPANDED: usize = 512;
+
+// The constant that a statement stores in local `index`, or 0.
+fn first_value(p: &Image, s: u64, index: u64) -> u64 {
+    if cg_core::is_let(&p,s,RVALUE_USE) {
+        let v = cg_core::rv(&p,s);
+        if cg_core::dst(&p,s) == index && cg_core::is_const(&p,v) { return v; }
+        return 0;
+    }
+    if cg_core::kind(&p,s) != STMTKIND_ASSIGN { return 0; }
+    let r = cg_core::part(&p,s);
+    let v = get(&p,r,STMTASSIGN_SRC);
+    if !cg_core::is_root(&p,get(&p,r,STMTASSIGN_PLACE),index) || !cg_core::is_const(&p,v) { return 0; }
+    v
+}
+
+// How often the loop at `list[pos]` runs when it counts a few steps up to a
+// constant and its body has no jump, call, nested loop or array constructor.
+// Any other loop gives 0.
+fn trips(p: &Image, f: u64, list: u64, from: usize, pos: usize) -> usize {
+    let s = item(&p,list,pos);
+    let head = cg_core::head(&p,s);
+    if len(&p,head) != 1 { return 0; }
+    let test = item(&p,head,0);
+    if !cg_core::is_binary(&p,test,BINOP_LT) || !cg_core::is_copy(&p,cg_core::lhs(&p,test)) { return 0; }
+    let index = payload(&p,cg_core::lhs(&p,test));
+    let ty = cg_core::local_type(&p,f,index);
+    if tag(&p,ty) != TY_INT || cg_types::signed(payload(&p,ty)) { return 0; }
+    let d = cg_core::dst(&p,test);
+    if d == index || !cg_core::copies(&p,cg_core::cond(&p,s),d) { return 0; }
+    let mut i = pos;
+    while i > from && cg_core::is_ghost_stmt(&p,item(&p,list,i-1)) { i -= 1; }
+    if i == from { return 0; }
+    let start = first_value(&p,item(&p,list,i-1),index);
+    if start == 0 { return 0; }
+    let low = match cg_core::int_value(&p,start) { Some(n) => n, None => { return 0; }, };
+    let high = match cg_core::int_value(&p,cg_core::rhs(&p,test)) { Some(n) => n, None => { return 0; }, };
+    if low < 0 || high <= low || high-low > MAX_TRIPS { return 0; }
+    let count = (high-low) as usize;
+    let body = cg_core::loop_body(&p,s);
+    if len(&p,body) > MAX_EXPANDED/count { return 0; }
+    let stop = cg_range::before_unit(&p,body,len(&p,body),index,payload(&p,ty));
+    if stop == 0 { return 0; }
+    for k in 0usize..stop-1 {
+        let one = item(&p,body,k);
+        let kind = cg_core::kind(&p,one);
+        if kind == STMTKIND_GHOST { continue; }
+        if kind == STMTKIND_LET || kind == STMTKIND_BOUNDSCHECK {
+            let local = target(&p,one);
+            if local == index || is_array(&p,f,local) { return 0; }
+        } else if kind == STMTKIND_ASSIGN {
+            let to = get(&p,cg_core::part(&p,one),STMTASSIGN_PLACE);
+            let local = cg_core::place_local(&p,to);
+            if local == index || (cg_core::is_whole(&p,to) && is_array(&p,f,local)) { return 0; }
+        } else { return 0; }
+    }
+    count
+}
+
+// The destination of a Let or a bounds check.
+fn target(p: &Image, s: u64) -> u64 {
+    if cg_core::kind(&p,s) == STMTKIND_LET { return cg_core::dst(&p,s); }
+    get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST)
+}
+
+// What the independent iterations of a loop need. `trips` has found the
+// index, the number of steps and the single update before. Every access to
+// memory must be at the current position, even a read, so that equal array
+// arguments stay safe.
+struct Plan { good: bool, index: u64, end: usize, temporaries: Vec<u64> }
+
+fn is_readable(p: &Image, f: u64, written: &[u64], temps: &[u64], id: u64) -> bool {
+    !is_array(&p,f,id) && (written[id as usize] == 0 || temps[id as usize] == 1)
+}
+fn is_input(p: &Image, f: u64, written: &[u64], temps: &[u64], o: u64) -> bool {
+    if cg_core::is_copy(&p,o) { return is_readable(&p,f,&written,&temps,payload(&p,o)); }
+    cg_core::is_const(&p,o)
+}
+fn is_current(p: &Image, indices: &[u64], at: u64) -> bool {
+    cg_core::is_indexed(&p,at) && indices[payload(&p,item(&p,cg_core::projections(&p,at),0)) as usize] == 1
+}
+
+fn plan(p: &Image, f: u64, s: u64) -> Plan uses alloc {
+    let mut out = Plan { good: false, index: 0, end: 0, temporaries: vec_new() };
+    let test = item(&p,cg_core::head(&p,s),0);
+    let index = payload(&p,cg_core::lhs(&p,test));
+    let body = cg_core::loop_body(&p,s);
+    let stop = cg_range::before_unit(&p,body,len(&p,body),index,payload(&p,cg_core::local_type(&p,f,index)));
+    if stop == 0 { return out; }
+    let n = cg_core::local_count(&p,f);
+    // No value of the head or of the update may be read, and every written
+    // scalar must have a definition in the same iteration.
+    let mut written: Vec<u64> = vec_new();
+    cg_unit::zeros(&mut written,n);
+    written[cg_core::dst(&p,test) as usize] = 1;
+    for i in 0usize..len(&p,body) {
+        let one = item(&p,body,i);
+        let kind = cg_core::kind(&p,one);
+        if kind == STMTKIND_LET || kind == STMTKIND_BOUNDSCHECK {
+            let local = target(&p,one);
+            if local == index || written[local as usize] == 1 { return out; }
+            written[local as usize] = 1;
+        } else if kind == STMTKIND_ASSIGN {
+            let to = get(&p,cg_core::part(&p,one),STMTASSIGN_PLACE);
+            if cg_core::is_whole(&p,to) && cg_core::place_local(&p,to) != index { return out; }
+        } else if kind != STMTKIND_GHOST { return out; }
+    }
+    cg_unit::zeros(&mut out.temporaries,n);
+    let mut indices: Vec<u64> = vec_new();
+    cg_unit::zeros(&mut indices,n);
+    let mut stores = false;
+    let mut arithmetic = false;
+    for i in 0usize..stop-1 {
+        let one = item(&p,body,i);
+        let kind = cg_core::kind(&p,one);
+        if kind == STMTKIND_GHOST { continue; }
+        let r = cg_core::part(&p,one);
+        if kind == STMTKIND_BOUNDSCHECK {
+            if !cg_core::copies(&p,get(&p,r,STMTBOUNDSCHECK_INDEX),index)
+                || !cg_core::is_whole(&p,get(&p,r,STMTBOUNDSCHECK_PLACE)) { return out; }
+            let local = target(&p,one);
+            indices[local as usize] = 1;
+            out.temporaries[local as usize] = 1;
+        } else if kind == STMTKIND_LET {
+            let k = tag(&p,get(&p,r,core_ids::STMTLET_RV));
+            let v = cg_core::rv(&p,one);
+            let mut fine = false;
+            if k == RVALUE_LOAD {
+                if cg_core::is_whole(&p,v) { fine = is_readable(&p,f,&written,&out.temporaries,cg_core::place_local(&p,v)); }
+                else { fine = is_current(&p,&indices,v); }
+            } else if k == RVALUE_USE { fine = is_input(&p,f,&written,&out.temporaries,v); }
+            else if k == RVALUE_UNARY { fine = is_input(&p,f,&written,&out.temporaries,get(&p,v,RVUNARY_ARG)); }
+            else if k == RVALUE_CAST { fine = is_input(&p,f,&written,&out.temporaries,get(&p,v,RVCAST_ARG)); }
+            else if k == RVALUE_BINARY {
+                arithmetic = true;
+                fine = is_input(&p,f,&written,&out.temporaries,get(&p,v,RVBINARY_LHS))
+                    && is_input(&p,f,&written,&out.temporaries,get(&p,v,RVBINARY_RHS));
+            }
+            if !fine { return out; }
+            out.temporaries[target(&p,one) as usize] = 1;
+        } else {
+            if kind != STMTKIND_ASSIGN || !is_current(&p,&indices,get(&p,r,STMTASSIGN_PLACE))
+                || !is_input(&p,f,&written,&out.temporaries,get(&p,r,STMTASSIGN_SRC)) { return out; }
+            stores = true;
+        }
+    }
+    out.temporaries[index as usize] = 1;
+    out.index = index;
+    out.end = stop-1;
+    out.good = arithmetic && stores;
+    out
+}
+
+// Write a counting loop with several iterations side by side. The order in
+// one iteration and the operations stay the same. Gives false for a loop that
+// does not qualify.
+fn interleave(p: &Image, m: &mut Module, w: &mut Work, s: u64, n: usize) -> Option<bool> uses alloc {
+    let width = m.policy.interleave;
+    if n % width != 0 { return Some(false); }
+    let q = plan(&p,w.f,s);
+    if !q.good { return Some(false); }
+    let head = cg_core::head(&p,s);
+    let body = cg_core::loop_body(&p,s);
+    let size = len(&p,body);
+    for i in 0usize..q.temporaries.len() { w.renamed[i] = q.temporaries[i]; }
+    text(&mut w,b"{");
+    w.depth += 1;
+    for lane in 1usize..width {
+        w.lane = lane;
+        for i in 0usize..q.temporaries.len() {
+            if q.temporaries[i] == 0 { continue; }
+            let ty = scalar(&p,&mut m,w.f,cg_core::local_type(&p,w.f,i as u64))?;
+            let var = name(&mut m,&w,i as u64);
+            let declaration = f2(&mut m.t,b"# #;",ty,var);
+            line(&mut w,&m.t,declaration);
+        }
+    }
+    w.lane = 0;
+    for round in 0usize..n/width {
+        // Capture the cursor before each update. The last iteration uses the
+        // original locals, so that values read later are kept.
+        for lane in 1usize..width {
+            block(&p,&mut m,&mut w,head,0,len(&p,head))?;
+            w.lane = lane;
+            let snapshot = name(&mut m,&w,q.index);
+            w.lane = 0;
+            let cursor = name(&mut m,&w,q.index);
+            let copied = f2(&mut m.t,b"# = #;",snapshot,cursor);
+            line(&mut w,&m.t,copied);
+            block(&p,&mut m,&mut w,body,q.end,size)?;
+        }
+        block(&p,&mut m,&mut w,head,0,len(&p,head))?;
+        for pos in 0usize..q.end {
+            for k in 1usize..width+1 {
+                w.lane = k % width;
+                statement(&p,&mut m,&mut w,body,0,q.end,pos)?;
+            }
+        }
+        w.lane = 0;
+        block(&p,&mut m,&mut w,body,q.end,size)?;
+    }
+    block(&p,&mut m,&mut w,head,0,len(&p,head))?;
+    w.depth -= 1;
+    text(&mut w,b"}");
+    for i in 0usize..w.renamed.len() { w.renamed[i] = 0; }
+    Some(true)
+}
+
+// ---- Calls -----------------------------------------------------------------
+
+fn is_simple(p: &Image, f: u64, s: u64) -> bool {
+    let kind = cg_core::kind(&p,s);
+    if kind == STMTKIND_LET || kind == STMTKIND_GHOST || kind == STMTKIND_BOUNDSCHECK { return true; }
+    if kind != STMTKIND_ASSIGN { return false; }
+    let to = get(&p,cg_core::part(&p,s),STMTASSIGN_PLACE);
+    !cg_core::is_whole(&p,to) || !is_array(&p,f,cg_core::place_local(&p,to))
+}
+
+// Whether a procedure has only straight work and short counting loops.
+fn is_straight(p: &Image, f: u64) -> bool {
+    if !cg_core::has_body(&p,f) || tag(&p,get(&p,f,FUNC_RET)) != TY_UNIT { return false; }
+    for i in cg_core::param_count(&p,f)..cg_core::local_count(&p,f) {
+        if !cg_core::is_ghost(&p,f,i as u64) && is_array(&p,f,i as u64) { return false; }
+    }
+    let list = cg_core::body(&p,f);
+    for i in 0usize..len(&p,list) {
+        let s = item(&p,list,i);
+        let kind = cg_core::kind(&p,s);
+        if kind == STMTKIND_WHILE {
+            if trips(&p,f,list,0,i) == 0 { return false; }
+            let body = cg_core::loop_body(&p,s);
+            for k in 0usize..len(&p,body) { if !is_simple(&p,f,item(&p,body,k)) { return false; } }
+        } else if kind == STMTKIND_RETURN && get(&p,cg_core::part(&p,s),STMTRETURN_VALUE) == 0 {
+            if i+1 != len(&p,list) { return false; }
+        } else if !is_simple(&p,f,s) { return false; }
+    }
+    true
+}
+
+// Join a full group of calls of one procedure, or leave the first call as it
+// is. This function must own every array that the group changes. Distinct
+// local arrays cannot alias each other or a parameter. Reads may repeat.
+fn call_group(p: &Image, m: &mut Module, w: &mut Work, list: u64, pos: usize, to: usize) -> bool uses alloc {
+    let width = w.group;
+    if to-pos < width || !cg_core::is_call(&p,item(&p,list,pos)) { return false; }
+    let id = cg_core::callee(&p,item(&p,list,pos));
+    let g = cg_core::func(&p,id);
+    if cg_core::param_count(&p,g) > 64/width || !is_straight(&p,g) { return false; }
+    let mut reads: Vec<u64> = vec_new();
+    let mut writes: Vec<u64> = vec_new();
+    let mut roots: Vec<u64> = vec_new();
+    for k in pos..pos+width {
+        let s = item(&p,list,k);
+        if !cg_core::is_call(&p,s) || cg_core::call_dst(&p,s) != 0 || cg_core::callee(&p,s) != id { return false; }
+        let list_of = cg_core::args(&p,s);
+        for i in 0usize..len(&p,list_of) {
+            let a = item(&p,list_of,i);
+            if !cg_core::is_loan(&p,a) || !cg_core::is_whole(&p,payload(&p,a)) { return false; }
+            let root = cg_core::place_local(&p,payload(&p,a));
+            if tag(&p,a) == ARG_MUT {
+                if root < cg_core::param_count(&p,w.f) as u64 || has(&reads,root) || has(&writes,root) { return false; }
+                push(&mut writes,root);
+            } else {
+                if has(&writes,root) { return false; }
+                push(&mut reads,root);
+            }
+            push(&mut roots,root);
+        }
+    }
+    if writes.len() == 0 { return false; }
+    w.ops += width as u64;
+    push(&mut w.calls,id);
+    push(&mut w.calls,width as u64);
+    let mut args: Vec<u8> = vec_new();
+    for i in 0usize..roots.len() {
+        if i != 0 { put(&mut args,b", "); }
+        let var = name(&mut m,&w,roots[i]);
+        puts(&mut args,&m.t,var);
+    }
+    let batch = num(&mut m.t,width as u64);
+    let slot = num(&mut m.t,id);
+    let joined = lit(&mut m.t,&args);
+    let call = f3(&mut m.t,b"mk_batch#_#(#);",batch,slot,joined);
+    line(&mut w,&m.t,call);
+    true
+}
+
+fn call(p: &Image, m: &mut Module, w: &mut Work, s: u64) -> Option<()> uses alloc {
+    let list = cg_core::args(&p,s);
+    let mut args: Vec<u8> = vec_new();
+    for i in 0usize..len(&p,list) {
+        let a = item(&p,list,i);
+        if i != 0 { put(&mut args,b", "); }
+        if tag(&p,a) == ARG_VALUE {
+            let value = operand(&p,&mut m,&w,payload(&p,a))?;
+            puts(&mut args,&m.t,value);
+        } else if (tag(&p,a) == ARG_MUT || tag(&p,a) == ARG_SHARED) && cg_core::is_whole(&p,payload(&p,a)) {
+            let root = name(&mut m,&w,cg_core::place_local(&p,payload(&p,a)));
+            puts(&mut args,&m.t,root);
+        } else {
+            refuse(&p,&mut m,w.f,b"unsupported Metal argument");
+            return None;
+        }
+    }
+    let id = cg_core::callee(&p,s);
+    push(&mut w.calls,id);
+    push(&mut w.calls,1);
+    let slot = num(&mut m.t,id);
+    let joined = lit(&mut m.t,&args);
+    let dst = cg_core::call_dst(&p,s);
+    if dst == 0 {
+        let plain_call = f2(&mut m.t,b"mk_device_#(#);",slot,joined);
+        line(&mut w,&m.t,plain_call);
+        return Some(());
+    }
+    let to = num(&mut m.t,dst-1);
+    let assigned = f3(&mut m.t,b"v# = mk_device_#(#);",to,slot,joined);
+    line(&mut w,&m.t,assigned);
+    Some(())
+}
+
+// ---- Statements ------------------------------------------------------------
+
+// Fill the array `dst` of n elements from a right-hand side.
+fn init_array(p: &Image, m: &mut Module, w: &mut Work, dst: u64, k: u64, v: u64, n: u64) -> Option<()> uses alloc {
+    let var = named(&mut m.t,b"v",dst);
+    if k == RVALUE_ARRAY {
+        for i in 0usize..len(&p,v) {
+            let value = operand(&p,&mut m,&w,item(&p,v,i))?;
+            let at = num(&mut m.t,i as u64);
+            let store = f3(&mut m.t,b"#[#] = #;",var,at,value);
+            line(&mut w,&m.t,store);
+        }
+        return Some(());
+    }
+    let copy = k == RVALUE_LOAD || k == RVALUE_USE;
+    if !copy && k != RVALUE_REPEAT {
+        refuse(&p,&mut m,w.f,b"unsupported Metal array initializer");
+        return None;
+    }
+    let value = if copy { eval(&p,&mut m,&w,k,v)? } else { operand(&p,&mut m,&w,get(&p,v,RVREPEAT_ELEM))? };
+    if n <= 8 {
+        for i in 0u64..n {
+            let at = num(&mut m.t,i);
+            let element = if copy { f2(&mut m.t,b"#[#]",value,at) } else { value };
+            let store = f3(&mut m.t,b"#[#] = #;",var,at,element);
+            line(&mut w,&m.t,store);
+        }
+        return Some(());
+    }
+    if m.unroll && n <= 64 { text(&mut w,b"#pragma unroll"); }
+    let size = num(&mut m.t,n);
+    let element = if copy { f1(&mut m.t,b"#[j]",value) } else { value };
+    let fill = f3(&mut m.t,b"for (uint j = 0u; j < #u; ++j) #[j] = #;",size,var,element);
+    line(&mut w,&m.t,fill);
+    Some(())
+}
+
+// The statements `list[from..to]` of a block.
+fn block(p: &Image, m: &mut Module, w: &mut Work, list: u64, from: usize, to: usize) -> Option<()> uses alloc {
+    let mut pos = from;
+    while pos < to {
+        if w.group > 1 && call_group(&p,&mut m,&mut w,list,pos,to) { pos += w.group; continue; }
+        let kind = cg_core::kind(&p,item(&p,list,pos));
+        // A batched procedure has only straight work and short loops. Write
+        // a loop once, with the bodies of all lanes at each index. The one
+        // final return ends the whole batch.
+        if w.batch > 1 && (kind == STMTKIND_WHILE || kind == STMTKIND_RETURN) {
+            w.ops += (w.batch-1) as u64;
+            statement(&p,&mut m,&mut w,list,from,to,pos)?;
+        } else {
+            for lane in 0usize..w.batch {
+                w.lane = lane;
+                statement(&p,&mut m,&mut w,list,from,to,pos)?;
+            }
+            w.lane = 0;
+        }
+        pos += 1;
+    }
+    Some(())
+}
+
+// The statement `list[pos]` of the block `list[from..to]`.
+fn statement(p: &Image, m: &mut Module, w: &mut Work, list: u64, from: usize, to: usize, pos: usize) -> Option<()> uses alloc {
+    let s = item(&p,list,pos);
+    let kind = cg_core::kind(&p,s);
+    if kind == STMTKIND_GHOST { return Some(()); }
+    w.ops += 1;
+    if kind == STMTKIND_UNREACHABLE {
+        refuse(&p,&mut m,w.f,b"unsupported Metal statement Unreachable");
+        return None;
+    }
+    let r = cg_core::part(&p,s);
+    if kind == STMTKIND_LET {
+        let dst = cg_core::dst(&p,s);
+        let k = tag(&p,get(&p,r,core_ids::STMTLET_RV));
+        let v = cg_core::rv(&p,s);
+        let ty = cg_core::local_type(&p,w.f,dst);
+        if tag(&p,ty) == TY_ARRAY { return init_array(&p,&mut m,&mut w,dst,k,v,array_size(&p,ty)); }
+        let turned = rotation(&p,&mut m,&w,list,from,pos);
+        let var = name(&mut m,&w,dst);
+        let value = if turned == 0 { eval(&p,&mut m,&w,k,v)? } else { turned };
+        let bound = f2(&mut m.t,b"# = #;",var,value);
+        line(&mut w,&m.t,bound);
+        return Some(());
+    }
+    if kind == STMTKIND_BOUNDSCHECK {
+        // The proof removes the fault path. Still take a snapshot of the
+        // index before the right-hand side is evaluated.
+        let var = name(&mut m,&w,get(&p,r,STMTBOUNDSCHECK_DST));
+        let index = operand(&p,&mut m,&w,get(&p,r,STMTBOUNDSCHECK_INDEX))?;
+        let checked = f2(&mut m.t,b"# = #;",var,index);
+        line(&mut w,&m.t,checked);
+        return Some(());
+    }
+    if kind == STMTKIND_ASSIGN {
+        let at = get(&p,r,STMTASSIGN_PLACE);
+        let src = get(&p,r,STMTASSIGN_SRC);
+        let local = cg_core::place_local(&p,at);
+        if cg_core::is_whole(&p,at) && is_array(&p,w.f,local) {
+            let n = array_size(&p,cg_core::local_type(&p,w.f,local));
+            return init_array(&p,&mut m,&mut w,local,RVALUE_USE,src,n);
+        }
+        let left = place(&p,&mut m,&w,at)?;
+        let right = operand(&p,&mut m,&w,src)?;
+        let store = f2(&mut m.t,b"# = #;",left,right);
+        line(&mut w,&m.t,store);
+        return Some(());
+    }
+    if kind == STMTKIND_CALL { return call(&p,&mut m,&mut w,s); }
+    if kind == STMTKIND_IF { return branch(&p,&mut m,&mut w,r); }
+    if kind == STMTKIND_WHILE { return repeat(&p,&mut m,&mut w,list,from,pos); }
+    if kind == STMTKIND_BREAK && get(&p,r,LOOPJUMP_DEPTH) == 0 { text(&mut w,b"break;"); return Some(()); }
+    if kind == STMTKIND_CONTINUE && get(&p,r,LOOPJUMP_DEPTH) == 0 { text(&mut w,b"continue;"); return Some(()); }
+    if kind == STMTKIND_RETURN {
+        let given = get(&p,r,STMTRETURN_VALUE);
+        if given == 0 { text(&mut w,b"return;"); return Some(()); }
+        let value = operand(&p,&mut m,&w,given-1)?;
+        let leave = f1(&mut m.t,b"return #;",value);
+        line(&mut w,&m.t,leave);
+        return Some(());
+    }
+    refuse(&p,&mut m,w.f,b"unsupported Metal statement ");
+    if kind == STMTKIND_BREAK { put(&mut m.message,b"Break"); }
+    else if kind == STMTKIND_CONTINUE { put(&mut m.message,b"Continue"); }
+    else if kind == STMTKIND_SWITCH { put(&mut m.message,b"Switch"); }
+    else if kind == STMTKIND_VARIANTCHECK { put(&mut m.message,b"VariantCheck"); }
+    else if kind == STMTKIND_RANGECHECK { put(&mut m.message,b"RangeCheck"); }
+    else if kind == STMTKIND_DROP { put(&mut m.message,b"Drop"); }
+    else if kind == STMTKIND_SPAWN { put(&mut m.message,b"Spawn"); }
+    else { put(&mut m.message,b"WithLock"); }
+    None
+}
+
+fn branch(p: &Image, m: &mut Module, w: &mut Work, r: u64) -> Option<()> uses alloc {
+    let cond = operand(&p,&mut m,&w,get(&p,r,STMTIF_COND))?;
+    let open = f1(&mut m.t,b"if (#) {",cond);
+    line(&mut w,&m.t,open);
+    let first = get(&p,r,STMTIF_THEN_BLOCK);
+    let second = get(&p,r,STMTIF_ELSE_BLOCK);
+    w.depth += 1;
+    block(&p,&mut m,&mut w,first,0,len(&p,first))?;
+    w.depth -= 1;
+    if len(&p,second) != 0 {
+        text(&mut w,b"} else {");
+        w.depth += 1;
+        block(&p,&mut m,&mut w,second,0,len(&p,second))?;
+        w.depth -= 1;
+    }
+    text(&mut w,b"}");
+    Some(())
+}
+
+fn repeat(p: &Image, m: &mut Module, w: &mut Work, list: u64, from: usize, pos: usize) -> Option<()> uses alloc {
+    let s = item(&p,list,pos);
+    let head = cg_core::head(&p,s);
+    let body = cg_core::loop_body(&p,s);
+    let n = trips(&p,w.f,list,from,pos);
+    if n != 0 {
+        if m.policy.interleave > 1 {
+            let done = interleave(&p,&mut m,&mut w,s,n)?;
+            if done { return Some(()); }
+        }
+        // Include each update and the final test. The cursor may still be
+        // read after the loop.
+        for i in 0usize..n {
+            block(&p,&mut m,&mut w,head,0,len(&p,head))?;
+            block(&p,&mut m,&mut w,body,0,len(&p,body))?;
+        }
+        return block(&p,&mut m,&mut w,head,0,len(&p,head));
+    }
+    if m.unroll { text(&mut w,b"#pragma unroll"); }
+    text(&mut w,b"for (;;) {");
+    w.depth += 1;
+    block(&p,&mut m,&mut w,head,0,len(&p,head))?;
+    let cond = operand(&p,&mut m,&w,cg_core::cond(&p,s))?;
+    let leave = f1(&mut m.t,b"if (!(#)) break;",cond);
+    line(&mut w,&m.t,leave);
+    block(&p,&mut m,&mut w,body,0,len(&p,body))?;
+    w.depth -= 1;
+    text(&mut w,b"}");
+    Some(())
+}
+
+// ---- Functions -------------------------------------------------------------
+
+fn render(p: &Image, m: &mut Module, w: &mut Work, title: u64) -> Option<()> uses alloc {
+    let f = w.f;
+    if get(&p,f,FUNC_PARTIAL) == 1 || len(&p,cg_core::effects(&p,f)) != 0 || cg_core::intrinsic(&p,f) != 0 {
+        refuse(&p,&mut m,f,b"Metal requires total, effect-free functions");
+        return None;
+    }
+    let count = cg_core::param_count(&p,f);
+    // Every type is checked before the first name is made.
+    for i in 0usize..count { let checked = parameter(&p,&mut m,f,i)?; }
+    let mut args: Vec<u8> = vec_new();
+    for lane in 0usize..w.batch {
+        w.lane = lane;
+        for i in 0usize..count {
+            let var = name(&mut m,&w,cg_core::param_local(&p,f,i));
+            let ty = parameter(&p,&mut m,f,i)?;
+            if lane+i != 0 { put(&mut args,b", "); }
+            let mode = cg_core::param_mode(&p,f,i);
+            if mode != PARAMMODE_VALUE { put(&mut args,b"thread "); }
+            if mode == PARAMMODE_REF { put(&mut args,b"const "); }
+            puts(&mut args,&m.t,ty);
+            if mode == PARAMMODE_VALUE { put(&mut args,b" "); } else { put(&mut args,b" *"); }
+            puts(&mut args,&m.t,var);
+        }
+    }
+    w.lane = 0;
+    let given = get(&p,f,FUNC_RET);
+    let ret = if tag(&p,given) == TY_UNIT { lit(&mut m.t,b"void") } else { scalar(&p,&mut m,f,given)? };
+    let joined = lit(&mut m.t,&args);
+    let open = f3(&mut m.t,b"static inline __attribute__((always_inline)) # #(#) {",ret,title,joined);
+    line(&mut w,&m.t,open);
+    w.depth += 1;
+    // Core can initialize one temporary in both arms of a branch. Declare
+    // locals once and keep the assignments at their places.
+    for lane in 0usize..w.batch {
+        w.lane = lane;
+        for i in count..cg_core::local_count(&p,f) {
+            let id = i as u64;
+            if cg_core::is_ghost(&p,f,id) { continue; }
+            let var = name(&mut m,&w,id);
+            let ty = cg_core::local_type(&p,f,id);
+            let n = array_size(&p,ty);
+            if n != 0 {
+                let element = scalar(&p,&mut m,f,get(&p,payload(&p,ty),ARRAYTY_0))?;
+                let size = num(&mut m.t,n);
+                let array = f3(&mut m.t,b"# #[#];",element,var,size);
+                line(&mut w,&m.t,array);
+            } else {
+                let one = scalar(&p,&mut m,f,ty)?;
+                let slot = f2(&mut m.t,b"# #;",one,var);
+                line(&mut w,&m.t,slot);
+            }
+        }
+    }
+    w.lane = 0;
+    if !cg_core::has_body(&p,f) {
+        refuse(&p,&mut m,f,b"missing function body");
+        return None;
+    }
+    let body = cg_core::body(&p,f);
+    block(&p,&mut m,&mut w,body,0,len(&p,body))?;
+    w.depth -= 1;
+    text(&mut w,b"}");
+    Some(())
+}
+
+// Write a function after everything it calls. Gives its statement count.
+fn emit(p: &Image, m: &mut Module, id: u64, batch: usize) -> Option<u64> uses alloc {
+    let mut i = 0usize;
+    while i < m.costs.len() {
+        if m.costs[i] == id && m.costs[i+1] == batch as u64 { return Some(m.costs[i+2]); }
+        i += 3;
+    }
+    if has(&m.visiting,id) { put(&mut m.message,b"Metal does not support recursion"); return None; }
+    push(&mut m.visiting,id);
+    if m.visiting.len() > 128 { put(&mut m.message,b"Metal call chain exceeds 128 functions"); return None; }
+    let f = cg_core::func(&p,id);
+    let group = if batch == 1 { m.policy.group } else { 1usize };
+    let mut w = Work {
+        f: f, code: vec_new(), depth: 0, ops: 0, calls: vec_new(), batch: batch, renamed: vec_new(), lane: 0, group: group,
+    };
+    cg_unit::zeros(&mut w.renamed,cg_core::local_count(&p,f));
+    let slot = num(&mut m.t,id);
+    let lanes = num(&mut m.t,batch as u64);
+    let title = if batch > 1 { f2(&mut m.t,b"mk_batch#_#",lanes,slot) }
+        else if id == m.entry { lit(&mut m.t,b"mk_entry") }
+        else { f1(&mut m.t,b"mk_device_#",slot) };
+    render(&p,&mut m,&mut w,title)?;
+    let mut k = 0usize;
+    while k < w.calls.len() {
+        let callee = w.calls[k];
+        let width = w.calls[k+1] as usize;
+        let more = emit(&p,&mut m,callee,width)?;
+        w.ops = if more > u64::MAX-w.ops { u64::MAX } else { w.ops+more };
+        k += 2;
+    }
+    cg_unit::pop(&mut m.visiting);
+    push(&mut m.costs,id);
+    push(&mut m.costs,batch as u64);
+    push(&mut m.costs,w.ops);
+    put(&mut m.source,&w.code);
+    Some(w.ops)
+}
+
+fn has_name(p: &Image, f: u64, item_name: &[u8]) -> bool uses alloc {
+    let mut full: Vec<u8> = vec_new();
+    put_name(&p,f,&mut full);
+    std::bytes::equal(&full,&item_name)
+}
+
+// The number plus one of the public function with this name, or 0.
+pub fn find(p: &Image, item_name: &[u8]) -> u64 uses alloc {
+    for i in 0usize..cg_core::fn_count(&p) {
+        let f = cg_core::func(&p,i as u64);
+        if get(&p,f,FUNC_PUBLIC) == 1 && get(&p,f,FUNC_TEST) == 0 && has_name(&p,f,&item_name) { return i as u64+1; }
+    }
+    0
+}
+
+pub fn module(entry: u64, unroll: bool, choice: Policy) -> Module uses alloc {
+    Module {
+        t: cg_text::text(), source: vec_new(), ops: 0, message: vec_new(), unroll: unroll, policy: choice,
+        entry: entry, visiting: vec_new(), costs: vec_new(),
+    }
+}
+
+// Write one public function as `mk_entry`, after its callees. The whole
+// package must be proved, as for a release in C. Work items may start in any
+// order, so the entry point cannot expect anything from its caller. A refusal
+// leaves its reason in `message`.
+pub fn lower(p: &Image, m: &mut Module) -> bool uses alloc {
+    let f = cg_core::func(&p,m.entry);
+    if len(&p,get(&p,f,FUNC_REQUIRES)) != 0 || get(&p,f,FUNC_TRAIT_CONTRACT) != 0 {
+        put(&mut m.message,b"Metal entry point requires unconditional input validity");
+        return false;
+    }
+    let entry = m.entry;
+    let count = match emit(&p,&mut m,entry,1) { Some(n) => n, None => { return false; }, };
+    m.ops = count;
+    true
+}

@@ -166,14 +166,15 @@ fell from eight to seven.
 
 ## Search at equal budgets
 
-The [Rust driver](../crates/makoto-learn/examples/induction_ranking.rs)
+The [Makoto study](../toolchain/learn/induction/study.mkt)
 includes the [original twelve tasks](learn-ranking.md#equal-budget-search),
 three guarded byte functions, five 32-bit or 64-bit compositions and
 `xor_half`. It uses identical 64-row observations with counterexample
 generation off. Each policy makes the same 98 intervention calls across
 the suite. Every successful fit agrees with the entire unseen test grid.
 The driver checks deterministic counters across three rotated runs.
-The previous adaptive implementation used the same driver and budgets.
+The previous adaptive results are historical. The current check reproduces
+the size, learned and adaptive rows at both budgets.
 
 | Work limit per task | Ranking | Solved | Candidates | Peak classes | Total work | Exact unseen predictions |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -229,12 +230,21 @@ fit.
 
 ## Generated counterexamples on wide inputs
 
-The [wide stress test](../crates/makoto-learn/examples/counterexamples.rs)
+The [external teacher interface](learn-ranking.md#checking-a-fit-with-an-external-teacher)
+also works with small, mixed-width training sets. The [grid tests](../toolchain/learn/induction/grid_tests.mkt)
+start one fit with four byte pairs, including a duplicate. The learner
+asks for 65,533 new labels, corrects two points and agrees on all 65,536
+pairs. A separate 32-bit and 64-bit pair test finds the exception at
+`(83, 169)` and misses the one at `(8123, 9654)` outside its grid.
+That fit reports partial coverage.
+
+The [wide stress test](../toolchain/learn/induction/wide.mkt)
 hides effects from 64 training rows. It holds adaptive ranking fixed
-and runs each teacher on two widths (32 and 64) and four seeds. Every
-mode gets its training and probe labels from the Makoto interpreter.
-The driver independently checks those labels and every panel answer
-against Rust. Only guided mode can inspect the teacher's checked Core.
+and runs each teacher on two widths (32 and 64) and four seeds. The
+driver evaluates a [checked graph](../toolchain/learn/induction/comparisons.mkt)
+for each teacher. It compares every training, probe and panel label with
+both the typed Makoto teacher and an [independent reference](../toolchain/learn/induction/pairs.mkt).
+Only guided mode can inspect static comparison operands.
 The independent panel is never supplied to the learner. The
 original panel has 5,123 targeted pairs including equal values, neighbors,
 extrema, an interior point and independently generated pairs. Two new
@@ -292,8 +302,10 @@ the same answers as it would for ordinary XOR. Increasing the sampling
 budget by a small factor cannot reliably distinguish the two.
 
 With `--counterexamples guided`, the
-[collector](../crates/makoto-learn/src/induction/comparisons.rs) extracts
-the two comparison values from the checked function. The probe generator
+[Kamotsu collector](../crates/makoto-learn/src/induction/comparisons.rs)
+extracts the two comparison values from the checked function.
+The [Makoto collector](learn-ranking.md#reading-comparison-values-from-stored-core)
+can also read these operands from a stored Core image. The probe generator
 tries each compatible value and zero on both axes. Every label still comes
 from executing the teacher. The generator checks all eight neighbors
 around the exceptional point before allowing a full-record equality
@@ -352,11 +364,19 @@ previous outcomes, including 22/22 with adaptive ranking and auto.
 
 ## Black-box probes for opaque teachers
 
-The [Rust benchmark](../crates/makoto-learn/examples/counterexamples.rs)
+The [exploration stream](../toolchain/learn/induction/exploration.mkt)
+proposes shifts, stratified samples and pairs of values near the word
+limits and powers of two. Each proposal consumes allowance even when
+the caller already has its label. The [neighbor checks](../toolchain/learn/induction/hints.mkt)
+cross up to 64 suggested values per axis, then check the immediate
+neighbors of each discrepancy. A disagreement at a diagonal neighbor
+also rules out a point repair.
+
+The [Makoto benchmark](../toolchain/learn/induction/multiple.mkt)
 runs ten configurations on the same 96 tasks. It retains the original 56
 and adds five families at two widths and four seeds, with independent
 random streams. The learner sees 64 training rows and a callback.
-Only the guided comparison receives checked Core. The list experiments
+Only guided probes can inspect the teacher's comparison constants. The list experiments
 supply an unlabelled vocabulary. Feedback gets runtime comparison
 orderings along with labels. A discovery means
 the first expression disagreed with at least one additional observation.
@@ -503,7 +523,17 @@ checks with comparison feedback.
 
 ### Multiple isolated exceptions
 
-The `--multiple` suite compares builds `bf5d612f` and `49d20d88` on 32
+The [Makoto driver](../toolchain/learn/induction/multiple.mkt) runs
+`--multiple`, `--multiple --bit`, `--fresh` and `--parity-case`. It builds
+a [typed graph](../toolchain/learn/induction/comparisons.mkt) for each
+teacher and checks the word widths, guard operands and branch types.
+Guided search collects constants from comparisons in this graph.
+Full feedback records operand orderings only at comparisons reached
+during execution. For a one-bit request the teacher reduces those
+orderings before caching the answer. The scoring panel also checks
+the graph against separate typed functions and a coordinate lookup.
+
+The original `--multiple` study compared builds `bf5d612f` and `49d20d88` on 32
 additional teachers. Each agrees with XOR on the 64 training rows
 and changes a different output bit at each of three or
 four isolated pairs. The four families run at two widths on four seeds.
@@ -593,7 +623,7 @@ proof obligations open on 12. Reproduce this comparison with
 `adaptive.py --multiple --controls --trials 1 --probe-trials 1`, selecting
 the `multi_wide`, `shared` and `mixed` families from its report.
 
-The [paired-teacher audit](../crates/makoto-learn/examples/counterexamples/labels.rs)
+The [paired-teacher audit](../toolchain/learn/induction/labels.mkt)
 holds every exceptional input fixed and permutes which output bits flip
 there. It preserves the boundary answer in the mixed family. Each side
 gets its own fresh fit with the same 64 training inputs, an empty
@@ -601,6 +631,9 @@ vocabulary and a scalar callback. The audit compares the full ordered
 sequence of inputs and answers, search counters and emitted expressions.
 It separately spends any unused calls on distinct blind probes, without
 changing the expression. Scoring uses the original panel after both runs.
+The [Makoto teachers](../toolchain/learn/induction/pairs.mkt) use separate
+`u32` and `u64` functions. A coordinate lookup checks their answers on
+every request and every panel row.
 
 At both limits, changing the 72 hidden answers left the training labels,
 all queries and responses, counters and generated expressions identical
@@ -699,6 +732,14 @@ validation results and proof counts. All 126 equal-budget search results
 and counters matched. The compiler builds include unrelated standard
 library changes. The Rust comparison used the same driver and teacher
 dependencies with both versions of the learner.
+
+The [self-hosted reports](../toolchain/learn/induction/wide.txt) reproduce
+all four updated call totals. Enabling `--bit` leaves the 960 original
+rows unchanged and adds 96 passing parity rows. The current schedule
+uses 186,755 calls and 100,019 bits. Replaying the earlier schedule
+reproduced the historical 186,759 calls and 100,021 bits. Only three
+parity rows changed, for the 32-bit `power_pair` seeds 73 and 5197 and
+the 64-bit `wide_pair` seed 8279.
 
 ### One bit of comparison feedback
 
@@ -859,7 +900,7 @@ first coordinate fixed allowed the learner to find its second coordinate.
 Only labels supplied the four corrected answers. The teacher interface,
 training data, query allowance and correction checks stayed the same.
 
-The Rust `--parity-case` comparison uses 64 training rows. All 5,175
+The `--parity-case` comparison uses 64 training rows. All 5,175
 panel checks must agree. Guided search has access to checked Core.
 None of the configurations takes an input vocabulary.
 
@@ -889,6 +930,16 @@ search.
 | **Parity with midpoint retry** | **512/512** | **1,664/1,664** | **911,841** |
 | Full orderings | 512/512 | 1,664/1,664 | 584,046 |
 | Guided | 512/512 | 1,664/1,664 | 483,968 |
+
+At `7c7a4a633`, the [one-bit sweep](../toolchain/learn/induction/bit_sweep.mkt)
+used 509,485 calls and 149,201 bits on the same 512 teachers. The
+[revised schedule](#six-hidden-pairs-and-a-shorter-sweep) used
+[509,112 calls and 148,828 bits](../toolchain/learn/induction/multiple.txt).
+Only three parity rows changed. The 32-bit seeds 2004 and 2017 saved
+62 and 207 calls respectively. The 64-bit seed 2029 saved 104 calls.
+Full feedback reproduced the 584,046 calls above. Both policies passed
+all 2,643,456 checks. The parity replay of seed 2049 used 1,173 calls
+and 1,036 bits. The earlier tables retain their original build results.
 
 #### Compiled preview for the missed teacher
 
@@ -4478,6 +4529,36 @@ measure agreement on the tested inputs.
 
 ### Recovering eleven hidden pairs
 
+#### Earlier Makoto replay at `7c7a4a633`
+
+The [Makoto study](../toolchain/learn/induction/multiple.mkt) advanced each
+coordinate stream across both widths before selecting a focused panel.
+The eleven teachers missed by build `8081edca` passed in both modes.
+The `--eighteen-eleven` replay used 71,562 calls and 66,193 bits for
+parity and 12,587 calls and 37,890 orderings for full feedback.
+
+| Panels | Checks per policy | Parity exact | Parity calls | Full feedback exact | Full feedback calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paired and held through the eighteenth validation | 302,553,984 | 58,624/58,624 | 87,929,280 | 58,624/58,624 | 66,810,031 |
+| Nineteenth holdout and validation | 14,532,864 | 2,813/2,816 | 4,227,670 | 2,816/2,816 | 3,207,901 |
+
+Each of the three parity misses in `--nineteen-holdout` left two
+incorrect predictions. They occurred at 64-bit seeds 130023 and
+131079 and 32-bit seed 131024. All three used four isolated guards.
+The historical report retains these failures. Read it with
+`git show 7c7a4a633:selfhost/learn/induction/archive.txt`.
+These checks measure agreement on the panels. They do not qualify
+source proofs or releases.
+
+The table counts each panel once. It excludes the 111 focused replays
+and the separate wide, multiple and fresh controls. Adding back the
+99,283, 36,505 and 584,046 full-feedback calls for those controls
+recovers the [earlier 67,529,865-call total](#query-costs-across-59264-panels)
+through the eighteenth validation. Later schedules changed parity costs
+and recovered the three misses.
+
+#### How the probes recovered the eleven teachers
+
 The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
 recovered all eleven teachers missed by build `8081edca`. On each
 teacher, two comparisons changed between adjacent probes, so the
@@ -5388,6 +5469,40 @@ Locked rebuilds reproduced the executable, Ofuda and lock bytes.
 Verification covers the declared contracts. Accuracy measures
 agreement on the tested inputs.
 
+### Replaying the archived panels in Makoto
+
+The [Makoto study](../toolchain/learn/induction/multiple.mkt) replays the
+archived teachers with the current search schedule. It advances each
+coordinate stream across both widths before selecting a focused panel.
+All 80 sweeps, the wide controls and the 544 generated teachers
+reproduced the combined totals above.
+
+| Measure | 70,528 panels |
+| --- | ---: |
+| Exact with parity | 70,521 |
+| Parity calls | 103,326,208 |
+| Exact with full feedback | 70,528 |
+| Full feedback calls | 80,362,333 |
+| Comparison orderings | 238,488,006 |
+
+The three misses from `--nineteen-holdout`, the three from the
+twentieth sets and the six from the twenty-first all pass in both
+modes. The parity costs below use the current schedule. The sections
+introducing `--nineteen-three` and `--twenty-three` measured earlier
+schedules, so their parity totals differ. Feedback costs agree with
+all three sections.
+
+| Replay | Parity calls | Parity bits | Feedback calls | Orderings |
+| --- | ---: | ---: | ---: | ---: |
+| `--nineteen-three` | 21,912 | 21,496 | 3,985 | 16,588 |
+| `--twenty-three` | 31,950 | 30,704 | 3,305 | 10,385 |
+| `--twenty-one-six` | 38,734 | 37,897 | 8,807 | 36,779 |
+
+Seven teachers in the twenty-second sets remain unresolved with
+parity. The [per-suite results](../toolchain/learn/induction/archive.txt)
+retain these failures. These checks measure agreement on the panels.
+They do not qualify source proofs or releases.
+
 ### Native comparison with and without known IDs
 
 The updated `--wide` driver ran 440 learning commands. It tested 17
@@ -5670,8 +5785,35 @@ the artifact, Ofuda and lock byte for byte in a locked rebuild.
 
 ## Reproduce
 
-Run from the repository root with Python 3 and Clang. The Rust drivers
-emit CSV. The Python report includes raw timings, diagnostics, search
+Run the induction studies from the repository root with a
+[bootstrapped seed](../toolchain/README.md#start-without-rust).
+
+```sh
+sh toolchain/learn/induction/check.sh target/toolchain/makoto-seed > search.csv
+sh toolchain/learn/induction/labels-check.sh target/toolchain/makoto-seed > labels.csv
+sh toolchain/learn/induction/multiple-check.sh target/toolchain/makoto-seed
+```
+
+The last check includes five representative sweeps. Append `--archive`
+after the seed path to run all 80 sweeps in four processes. The full
+check compares both rows of each of 123 focused replays with their
+parent panels. It excludes these replays when checking the
+[combined results](#query-costs-across-70528-panels). See the
+[expected counts and CSV checksums](../toolchain/learn/induction/archive.txt).
+
+For individual reports, choose an unused output path for the executable.
+
+```sh
+sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed counterexamples target/multiple-study
+target/multiple-study > wide.csv
+target/multiple-study --bit > wide-bit.csv
+target/multiple-study --multiple > multiple.csv
+target/multiple-study --multiple --bit > multiple-bit.csv
+target/multiple-study --fresh > fresh.csv
+target/multiple-study --parity-case > parity-case.csv
+```
+
+The CLI comparison uses Python 3 and Clang. Its report includes raw timings, diagnostics, search
 counters, coverage, proof counts and native comparisons. Omit
 `--controls` for the induction-only comparison. Use `--jobs 1` for serial
 timings. To include the two previous adaptive rows add
@@ -5686,32 +5828,32 @@ driver runs ten configurations including comparison feedback, the larger
 budget and vocabulary controls. For the 960-command `--multiple`
 comparison, add `--previous /path/to/bf5d612f/kamotsu` to the command
 below. It repeats opaque, guided and feedback search with the previous
-compiler. The Rust comparison uses the same `--multiple` driver with
-each version of the learner.
+compiler. The historical comparison ran the original `--multiple` driver
+with each version of the learner.
 
-Add `--bit` to the Rust wide driver for the parity mode, or run
-`--multiple --bit` for parity and three alternative signals. With
+Use `--bit` for parity on the wide panels and `--multiple --bit` for
+parity and three alternative signals on the multiple-exception panels. With
 `adaptive.py`, add `--bit` to `--multiple`, `--wide` or `--opaque`.
 The `--multiple --bit` report includes `hard_summary` for the 24
 teachers outside the near-maximum family. To include discovery,
 memory, representation and bit trees in a separate one-trial run,
 add `--controls` and set both trial counts to one.
 
-The Rust `--fresh` run compares parity and full orderings on the 512
+The Makoto `--fresh` run compares parity and full orderings on the 512
 additional teachers. `--parity-case` selects the original miss after
 generating the same sequence of hidden coordinates. For the CLI
 comparison, add `--previous /path/to/434bd3ac/kamotsu` to reproduce the
 old parity failure. The driver checks that the old preview misses all
 four special cases.
 
-Use `--paired` for all 64 cancellation stress tests and `--held` for
+Use the Makoto driver's `--paired` for the 64 cancellation stress tests and `--held` for
 the 1,024 further teachers. Both compare one bit against full orderings.
 `--cancellations` selects the 14 misses from build `ec014a29` and runs
 the other controls too. The CLI driver independently generates those
 teachers. Give it `--previous /path/to/ec014a29/kamotsu` to check the
 previous failure counts as well as the new results.
 
-The Rust driver's `--stress` and `--stress-held` options replay the
+The Makoto driver's `--stress` and `--stress-held` options replay the
 next 128 paired and 1,024 mixed teachers. Both drivers accept
 `--close-pairs` to select the two 64-bit misses from `--stress` and
 `--two` for the 64 two-exception controls. For these last two CLI runs,
@@ -5724,8 +5866,7 @@ Use `--tight-stress` and `--tight-held` for the next 128 paired and
 from `--tight-stress` and `--random-two` for two independently placed
 exceptions per teacher. To repeat the comparison with `84bde429`,
 add `--previous /path/to/84bde429/kamotsu` to the CLI commands for
-`--tight`, `--two` and `--random-two`. For the Rust comparison, run the
-same driver with each version of the learner.
+`--tight`, `--two` and `--random-two`.
 
 Use `--extra` and `--blind` to replay the streams starting at seeds
 12001 and 15001 respectively. Each includes 256 two-exception teachers,
@@ -5737,45 +5878,43 @@ CLI commands for `--three`, `--wide --bit` and `--opaque --bit`.
 Use `--follow` and `--holdout` for the two later sets, starting at
 18001 and 21001. Both drivers accept `--new-three` for their three
 misses. Compare with the previous parity implementation by passing
-`--previous /path/to/0a28d13c/kamotsu` to the CLI. For the Rust
-comparison use the same driver with both versions of the learner.
+`--previous /path/to/0a28d13c/kamotsu` to the CLI.
 `--extended` and `--unseen` repeat the layouts with fresh streams
 starting at 24001 and 27001 respectively.
 
 Use `--holdout-three` in either driver to replay the misses from
 `--unseen`. Add `--previous /path/to/02decfe1/kamotsu` to the CLI
-command to compare the old search. The Rust example takes
+command to compare the old search. The Makoto driver takes
 `--validation` for the two development sets starting at 30001 and
 33001. Use `--reserve` for 1,408 teachers starting at 36001.
 
 Use `--shared-case` in either driver to replay the shared guard at
 seed 38125. Add `--previous /path/to/42800e84/kamotsu` to the CLI
-command to include the earlier parity search. The Rust driver takes
+command to include the earlier parity search. The Makoto driver takes
 `--guard-holdout` for the development set starting at 39001 and
 `--guard-test` for the independent set starting at 42001. Both have
 1,408 teachers.
 
 Use `--guard-three` in either driver for the three 32-bit misses
 from those two sets. Pass `--previous /path/to/e834f261/kamotsu`
-to the CLI to include the previous parity search. For the Rust
-comparison, run the same driver with both learners. The Rust
-example takes `--trio-holdout` for 1,408 teachers starting at 45001.
+to the CLI to include the previous parity search. The Makoto
+driver takes `--trio-holdout` for 1,408 teachers starting at 45001.
 
 Use `--trio-six` in either driver to replay the six misses from
 `--trio-holdout`. Pass `--previous /path/to/574f1db6/kamotsu` to
-compare the previous CLI. The Rust driver takes `--six-holdout`
+compare the previous CLI. The Makoto driver takes `--six-holdout`
 for the 1,408 new teachers starting at 48001. Use the same driver
 and dependencies with each version of the learner.
 
 Use `--six-three` in either driver to replay the three misses from
 `--six-holdout`. Pass `--previous /path/to/db2ac048/kamotsu` to
-the CLI for the previous parity search. The Rust driver also takes
+the CLI for the previous parity search. The Makoto driver also takes
 `--next-holdout` and `--next-validation` for sets of 1,408 teachers
 starting at 51001 and 54001 respectively.
 
 Use `--next-seven` in either driver for the seven misses from those
 two sets. Pass `--previous /path/to/f899bc6d/kamotsu` to the CLI
-for the previous search. The Rust driver accepts `--seven-holdout`
+for the previous search. The Makoto driver accepts `--seven-holdout`
 and `--seven-validation` for two new sets of 1,408 teachers starting
 at 57001 and 60001. The six stream seeds for each set are the first
 64 bits of SHA-256 of the UTF-8 string `Makoto Learn holdout BASE LAYOUT`
@@ -5785,32 +5924,32 @@ with base 57000 or 60000 and layout `two`, `paired`, `wide`, `shared`,
 Use `--seven-eight` in either driver for the eight misses from
 `--seven-holdout` and `--seven-validation`. Pass
 `--previous /path/to/76e4b7ee/kamotsu` to the CLI for the previous
-search. The Rust driver accepts `--eight-holdout` and
+search. The Makoto driver accepts `--eight-holdout` and
 `--eight-validation` for two separate sets of 1,408 teachers.
 They use the same stream recipe with bases 63000 and 66000.
 
 Use `--eight-one` in either driver to replay the 32-bit shared guard
 at seed 65042. Pass `--previous /path/to/b66fd234/kamotsu` to the CLI
-for the previous search. The Rust driver accepts `--nine-holdout`
+for the previous search. The Makoto driver accepts `--nine-holdout`
 and `--nine-validation` for two more sets of 1,408 teachers using
 the same stream recipe with bases 69000 and 72000.
 
 Use `--nine-six` in either driver to replay the six misses from those
 two sets. Pass `--previous /path/to/aa546156/kamotsu` to the CLI for
-the previous search. The Rust driver accepts `--ten-holdout` and
+the previous search. The Makoto driver accepts `--ten-holdout` and
 `--ten-validation` for two more sets of 1,408 teachers using the
 same stream recipe with bases 75000 and 78000.
 
 Use `--ten-eight` in either driver to replay the eight misses from
 those two sets. Pass `--previous /path/to/b69e8a33/kamotsu` to the CLI
-for the previous search. The Rust driver accepts `--eleven-holdout`
+for the previous search. The Makoto driver accepts `--eleven-holdout`
 and `--eleven-validation` for two more sets of 1,408 teachers using
 the same stream recipe with bases 81000 and 84000.
 
 Use `--eleven-five` for the five misses on the first of those sets.
 Use `--twelve-five` for five more from `--twelve-holdout`. Both
 drivers accept these flags. Pass `--previous /path/to/b84408d7/kamotsu`
-to the CLI to replay the earlier sweep on both groups. The Rust
+to the CLI to replay the earlier sweep on both groups. The Makoto
 driver uses the same recipe for `--twelve-holdout` and
 `--twelve-validation` (87000 and 90000) and for `--thirteen-holdout`
 and `--thirteen-validation` (93000 and 96000). Each set has 1,408
@@ -5818,82 +5957,63 @@ teachers. The final two sets were held back during development.
 
 Both drivers accept `--thirteen-three` to replay the three misses from
 those last two sets. For a matched CLI comparison add
-`--previous /path/to/e7979053/kamotsu`. The Rust driver also accepts
+`--previous /path/to/e7979053/kamotsu`. The Makoto driver also accepts
 `--fourteen-holdout` and `--fourteen-validation`. They use the same
 stream recipe with bases 99000 and 102000 and 1,408 teachers each.
 
 Replay the five misses with `--fourteen-five` in either driver.
 For a matched CLI comparison, add `--previous /path/to/dab38c77/kamotsu`.
-The Rust driver uses bases 105000 and 108000 for `--fifteen-holdout`
-and `--fifteen-validation`, each with 1,408 teachers. Use `--bit`
-with the default wide suite and with `--multiple` to include parity.
+The Makoto driver uses bases 105000 and 108000 for `--fifteen-holdout`
+and `--fifteen-validation`, each with 1,408 teachers.
 
 Both drivers accept `--fifteen-two` for the two misses on those
 sets. For a matched CLI comparison add `--previous /path/to/e2031a00/kamotsu`.
-In the Rust driver `--sixteen-holdout` and `--sixteen-validation`
+In the Makoto driver `--sixteen-holdout` and `--sixteen-validation`
 use bases 111000 and 114000, respectively. Each contains 1,408
 teachers from the same six-stream recipe.
 
 Use `--sixteen-five` in either driver for the five misses on those
 sets. Pass `--previous /path/to/583ac54c/kamotsu` to the CLI to
-compare the previous sweep. The Rust driver also accepts
+compare the previous sweep. The Makoto driver also accepts
 `--seventeen-holdout` and `--seventeen-validation`. They use the same
 stream recipe with bases 117000 and 120000, each with 1,408 teachers.
 
 Use `--seventeen-five` in either driver for the five misses on those
 sets. Pass `--previous /path/to/ecfebf23/kamotsu` to the CLI to compare
-the previous sweep. The Rust driver accepts `--eighteen-holdout` and
+the previous sweep. The Makoto driver accepts `--eighteen-holdout` and
 `--eighteen-validation` for two more sets of 1,408 teachers each.
 They use bases 123000 and 126000 and the same six layouts.
 
 Use `--eighteen-eleven` in either driver for the eleven misses on
 those sets. Add `--previous /path/to/8081edca/kamotsu` to compare
-the two CLI versions. The Rust example accepts `--nineteen-holdout`
+the two CLI versions. The Makoto driver accepts `--nineteen-holdout`
 and `--nineteen-validation` for two further sets of 1,408 teachers
 using bases 129000 and 132000 and the same six layouts.
 
 Use `--nineteen-three` in either driver for the three misses on
 those sets. Add `--previous /path/to/14fb2769/kamotsu` to compare
-the two CLI versions. The Rust example accepts `--twenty-holdout`
+the two CLI versions. The Makoto driver accepts `--twenty-holdout`
 and `--twenty-validation` for two further sets of 1,408 teachers
 using bases 135000 and 138000 and the same six layouts.
 
 Use `--twenty-three` in either driver for the three misses on
 those sets. Add `--previous /path/to/40f83d47/kamotsu` to compare
-the two CLI versions. The Rust example accepts `--twenty-one-holdout`
+the two CLI versions. The Makoto driver accepts `--twenty-one-holdout`
 and `--twenty-one-validation` for two further sets of 1,408 teachers
 using bases 141000 and 144000 and the same six layouts.
 
 Use `--twenty-one-six` in either driver for the six misses on
 those sets. Add `--previous /path/to/a4e4f17a/kamotsu` for the
-CLI comparison. The Rust example accepts `--twenty-two-holdout`
+CLI comparison. The Makoto driver accepts `--twenty-two-holdout`
 and `--twenty-two-validation` for two further sets of 1,408
 teachers using bases 147000 and 150000 and the same six layouts.
 
+Generate all 80 CSV files with the Makoto executable built above.
+
 ```sh
-cargo run --release --locked -p makoto-learn --example induction_ranking > search.csv
-cargo run --release --locked -p makoto-learn --example counterexamples > wide.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --multiple > multiple.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --audit-labels > labels.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --bit > wide-bit.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --multiple --bit > multiple-bit.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --fresh > fresh.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --parity-case > parity-case.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --paired > paired.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --held > held.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --cancellations > cancellations.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --stress > stress.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --stress-held > stress-held.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --close-pairs > close-pairs.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --two > two.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --tight > tight.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --tight-stress > tight-stress.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --tight-held > tight-held.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --random-two > random-two.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --three > three.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --extra > extra.csv
-cargo run --release --locked -p makoto-learn --example counterexamples -- --blind > blind.csv
-for suite in new-three follow holdout extended unseen holdout-three validation reserve \
+for suite in paired held cancellations stress stress-held close-pairs two \
+             tight tight-stress tight-held random-two extra blind three follow \
+             holdout new-three extended unseen holdout-three validation reserve \
              shared-case guard-holdout guard-test guard-three trio-holdout \
              trio-six six-holdout six-three next-holdout next-validation \
              next-seven seven-holdout seven-validation seven-eight \
@@ -5912,11 +6032,15 @@ for suite in new-three follow holdout extended unseen holdout-three validation r
              twenty-one-holdout twenty-one-validation twenty-one-six \
              twenty-two-holdout twenty-two-validation
 do
-  cargo run --release --locked -p makoto-learn --example counterexamples -- "--$suite" > "$suite.csv"
+  target/multiple-study "--$suite" > "$suite.csv"
 done
-cargo build --release --locked -p kamotsu -p makotoc \
-  --config 'profile.release.package.kamotsu.opt-level=1'
-bin="${CARGO_TARGET_DIR:-target}/release"
+```
+
+For the separate CLI comparison, set `bin` to the directory containing
+`kamotsu` and `makotoc` from the build under study. Kamotsu must support
+`learn --induce --ranking adaptive` and the counterexample modes below.
+
+```sh
 for suite in eleven-five twelve-five thirteen-three fourteen-five fifteen-two sixteen-five seventeen-five eighteen-eleven nineteen-three twenty-three twenty-one-six
 do
   python3 -B examples/learn-general/adaptive.py "--$suite" --controls \

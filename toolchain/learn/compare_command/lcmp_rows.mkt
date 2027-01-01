@@ -1,0 +1,61 @@
+// The result types with owned rows: Vec<u8> or Vec<[u8; N]> for N from 1 to
+// 8, by itself or in the prelude's Result with AllocError.
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_NAME;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+const CHANNELS: u64 = 8;
+
+// `fallible` is the number of the enumeration plus one, or 0.
+#[derive(Copy)]
+pub struct Rows { pub width: usize, pub array: bool, pub fallible: u64 }
+
+fn prelude(p: &Image, name: u64) -> bool { image::is_text(&p,get(&p,name,QNAME_MODULE),b"prelude") }
+
+// T of Result<T, AllocError>, or 0.
+fn good(p: &Image, id: u64) -> u64 {
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != core_ids::TYPEDEF_ENUM { return 0; }
+    let e = payload(&p,def);
+    let names = get(&p,e,ENUMDEF_VARIANTS);
+    if get(&p,e,ENUMDEF_ORIGIN) != core_ids::TYPEORIGIN_INSTANCE+1 || !prelude(&p,get(&p,e,ENUMDEF_NAME)) || len(&p,names) != 2
+        || !image::is_text(&p,item(&p,names,0),b"Ok") || !image::is_text(&p,item(&p,names,1),b"Err") { return 0; }
+    let first = core_types::payload_list(&p,e,0);
+    let second = core_types::payload_list(&p,e,1);
+    if len(&p,first) != 1 || len(&p,second) != 1 || tag(&p,item(&p,second,0)) != core_ids::TY_STRUCT { return 0; }
+    let error = core_types::type_def(&p,payload(&p,item(&p,second,0)));
+    if tag(&p,error) != core_ids::TYPEDEF_STRUCT { return 0; }
+    let s = payload(&p,error);
+    let name = get(&p,s,STRUCTDEF_NAME);
+    if !prelude(&p,name) || !image::is_text(&p,get(&p,name,QNAME_NAME),b"AllocError") || len(&p,get(&p,s,STRUCTDEF_FIELDS)) != 0 { return 0; }
+    item(&p,first,0)
+}
+
+pub fn read(p: &Image, ty: u64) -> Option<Rows> {
+    let mut t = ty;
+    let mut outcome = 0u64;
+    if tag(&p,ty) == core_ids::TY_ENUM {
+        t = good(&p,payload(&p,ty));
+        outcome = payload(&p,ty)+1;
+        if t == 0 { return None; }
+    }
+    if tag(&p,t) != core_ids::TY_VEC { return None; }
+    let row = payload(&p,t);
+    if core_types::is_int(&p,row,core_ids::INTTY_U8) { return Some(Rows { width: 1, array: false, fallible: outcome }); }
+    if tag(&p,row) != core_ids::TY_ARRAY { return None; }
+    let n = core_types::ty_ordinal(&p,row);
+    if !core_types::is_int(&p,core_types::ty_child(&p,row),core_ids::INTTY_U8) || n < 1 || n > CHANNELS { return None; }
+    Some(Rows { width: n as usize, array: true, fallible: outcome })
+}
+
+pub fn owned(p: &Image, ty: u64) -> bool { match read(&p,ty) { Some(r) => true, None => false } }

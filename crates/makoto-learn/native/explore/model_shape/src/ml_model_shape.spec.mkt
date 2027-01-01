@@ -1,0 +1,77 @@
+use ml_error::Error;
+use ml_model_choice::{Band, Smoothing, Place};
+use ml_model_penalized::Penalized;
+use ml_model_shape_basis::CurveShape;
+
+/// Smooth curves that must rise, fall, or bend one way only.
+///
+/// The curve is a penalized spline as in `ml_model_penalized`, with the condition that its
+/// coefficients have the shape. Then the curve has it everywhere, between the observations too: the
+/// slope of a curve of B-splines is a sum of B-splines with the differences of the coefficients. For
+/// the slope of a spline of the degree 2 and the bending of one of the degree 3 this loses nothing.
+/// For the slope of one of the degree 3 the condition on the coefficients is a little stronger than
+/// that on the curve.
+///
+/// Among the curves with the shape the fit makes `sum w (y - f(x))^2 + penalty R(c)` least, with the
+/// penalty that the curve without the condition has. This is the curve with the shape that is
+/// nearest to that curve in the norm of the problem, and `ml_model_cone` finds it exactly.
+///
+/// The problem needs a finite penalty. Where the best one is infinite, the penalty is the one that
+/// leaves the curve 0.0001 effective degrees of freedom more than an infinite one does.
+
+#[derive(Copy)]
+pub struct Options {
+    pub segments: usize,
+    pub degree: usize,
+    pub order: usize,
+    /// How the penalty is chosen, for the curve without the condition.
+    pub choice: Smoothing,
+}
+
+/// 20 segments, the degree 3, differences of order 2 and `Smoothing::Likelihood`.
+pub fn defaults() -> Options;
+
+pub struct Shaped {
+    pub shape: CurveShape,
+    /// The curve without the condition.
+    pub plain: Penalized,
+    /// The coefficients of the curve with the shape.
+    pub coefficients: Vec<f64>,
+    /// For each element `z` of `ml_model_shape_basis` whether it is held at 0, and its multiplier:
+    /// half the rate at which the least sum grows with it. The multiplier is 0 for an element that
+    /// is not held and not negative for one that is.
+    pub held: Vec<bool>,
+    pub multipliers: Vec<f64>,
+    /// The curve at each row of the data, and `y` minus that.
+    pub fitted: Vec<f64>,
+    pub residuals: Vec<f64>,
+    /// The effective degrees of freedom when the elements at 0 are taken as given.
+    pub freedom: f64,
+    /// `sum w r^2`.
+    pub residual_squares: f64,
+    /// The square root of the sum of `w` times the squared distance from the curve without the
+    /// condition over the residual variance. Below about 2 the data do not speak against the
+    /// shape.
+    pub distance: f64,
+}
+
+/// Fit the curve. The arguments and the errors are those of `ml_model_penalized::fit`, which also says
+/// what the least penalty is.
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], shape: CurveShape, o: &Options) -> Result<
+    Shaped,
+    Error,
+>
+    uses alloc;
+
+/// The curve at `x`, without standard errors, which are NaN. NaN outside the range.
+pub fn at(c: &Shaped, x: f64) -> Place;
+
+/// The curve at each of `xs` with limits of this level.
+///
+/// The limits are quantiles of `draws` curves with the shape. Each is drawn from the Bayesian
+/// distribution of the curve without the condition, a normal one, and taken to the nearest curve
+/// with the shape (Lin and Dunson). So no curve outside the condition takes part, and the limits
+/// are not symmetric about the curve. `Error::Domain` for fewer than 20 draws or a level outside 0
+/// to 1. The same `seed` gives the same limits.
+pub fn band(c: &Shaped, xs: &[f64], level: f64, draws: usize, seed: u64) -> Result<Band, Error>
+    uses alloc;

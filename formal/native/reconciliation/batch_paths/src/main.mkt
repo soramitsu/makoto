@@ -1,0 +1,87 @@
+mod edits;
+mod observer;
+mod selectors;
+mod queries;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn start_argument(index: usize) -> Option<i64> uses alloc,env {
+    let text = path_argument(index)?;
+    if equal(&text,b"all") { return Some(-1); }
+    let start = std::decimal::canonical_u64(&text)?;
+    if start > 4096 { return None; }
+    Some(start as i64)
+}
+
+fn changed(raw: &[u8], pc: usize, word: u32, mask: bool) -> Option<Vec<u8>> uses alloc {
+    if mask { return edits::altered(&raw,pc,word); }
+    edits::replaced(&raw,pc,word)
+}
+
+// Modes that answer with one text. The others print while they run.
+fn answer(mode: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    if equal(&mode,b"edits") { return edits::table(&raw); }
+    if equal(&mode,b"edit") || equal(&mode,b"replace") {
+        let pc = argument(3,65536)?;
+        let word = argument(4,4294967295)?;
+        return changed(&raw,pc as usize,word as u32,equal(&mode,b"edit"));
+    }
+    if equal(&mode,b"quote") { return observer::quoted(&raw); }
+    if equal(&mode,b"field") {
+        let key = path_argument(3)?;
+        return observer::field(&raw,&key);
+    }
+    if equal(&mode,b"size") {
+        let count = observer::size(&raw)?;
+        return std::decimal::digits(count as u64);
+    }
+    if equal(&mode,b"spaced") { return std::json_text::spaced(&raw); }
+    if equal(&mode,b"indented") { return std::json_text::indented(&raw,2); }
+    None
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"row") {
+        let doc = selectors::row()?;
+        print_bytes(&doc);
+        return Some(());
+    }
+    if equal(&mode,b"operators") {
+        let doc = selectors::operators()?;
+        print_bytes(&doc);
+        return Some(());
+    }
+    let raw = read_argument(2,16777216)?;
+    if equal(&mode,b"formulas") { return queries::formulas(&raw); }
+    if equal(&mode,b"reached") { return queries::report(&raw,b"",true); }
+    if equal(&mode,b"report") {
+        let version = path_argument(3)?;
+        return queries::report(&raw,&version,false);
+    }
+    if equal(&mode,b"script") {
+        let only = start_argument(3)?;
+        let timeout = argument(4,18446744073709551615)?;
+        return queries::script(&raw,timeout,only);
+    }
+    if equal(&mode,b"circuit") {
+        let only = start_argument(3)?;
+        let index = argument(4,65536)?;
+        return queries::circuit(&raw,index as usize,only);
+    }
+    if equal(&mode,b"sample") || equal(&mode,b"sample-circuit") {
+        let layout = read_argument(3,65536)?;
+        return selectors::sample(&raw,&layout,equal(&mode,b"sample"));
+    }
+    if equal(&mode,b"observe") { return observer::observe(&raw); }
+    let text = answer(&mode,&raw)?;
+    print_bytes(&text);
+    if equal(&mode,b"size") || equal(&mode,b"spaced") || equal(&mode,b"indented") { println(); }
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

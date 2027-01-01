@@ -1,0 +1,452 @@
+// The document model behind manifests, locks, policies and Ofudas: a tree of
+// JSON or TOML values in one arena. Nodes refer to each other by index and
+// to their text by range, so a whole document is three flat vectors.
+//
+// Interface
+//   Doc, new                                      the arena
+//   NULL BOOL INTEGER STRING ARRAY TABLE          node kinds
+//   FLOAT DATETIME                                kept to report, or by
+//                                                 cert_json::any with its text
+//   null, boolean, integer, string, array, table  add a detached node
+//   push, member, set                             attach a child
+//   put_text, put_flag, put_integer, put_table,   add a member in one step
+//   put_array, push_text
+//   kind, first, next, size, nth, value, is_true  walk and read
+//   find, at                                      a member, or a dotted path
+//   remove, replace                               detach, or overwrite
+//   text_is, key_is, text, key, same              look at contents
+//   compare_text, compare_keys                    order by bytes
+//   members, last_members, children, refill       lists of nodes
+//   text_order, repeated, has_text, sort_texts    lists of strings
+//   repeated_key                                  a table that is no record
+//   canonical, put_canonical                      canonical JSON (section 6.1)
+//   graft                                         deep copy between arenas
+//   get, put                                      one cell of a node
+//
+// NONE is the index of no node. Children keep insertion order. Canonical
+// JSON sorts members by the UTF-8 bytes of their keys. It has no floats,
+// date-times or repeated keys, and writing one aborts. cert_json::read, its
+// parse and the TOML readers refuse them first. Only cert_json::any lets a
+// float and a repeated key through: graft keeps both, same compares them, and
+// its callers write such a value themselves.
+
+use cert_text::byte;
+use cert_text::cell;
+use std::byte_index::compare;
+
+pub const NONE: usize = 18446744073709551615;
+pub const NULL: usize = 0;
+pub const BOOL: usize = 1;
+pub const INTEGER: usize = 2;
+pub const STRING: usize = 3;
+pub const ARRAY: usize = 4;
+pub const TABLE: usize = 5;
+pub const FLOAT: usize = 6;
+pub const DATETIME: usize = 7;
+// Deeper than any document that a reader accepts.
+const DEPTH: usize = 1024;
+
+// Cells of one node. The text of a string and the key of a member are ranges
+// of the pool. KEY_LO to HI are source ranges, with NONE for no range.
+const ROW: usize = 14;
+pub const KIND: usize = 0;
+pub const TEXT: usize = 1;
+pub const TEXT_END: usize = 2;
+pub const KEY: usize = 3;
+pub const KEY_END: usize = 4;
+pub const KEY_LO: usize = 5;
+pub const KEY_HI: usize = 6;
+pub const LO: usize = 7;
+pub const HI: usize = 8;
+const FIRST: usize = 9;
+const LAST: usize = 10;
+const NEXT: usize = 11;
+const SIZE: usize = 12;
+// How a TOML table was introduced. Unused in JSON.
+pub const ORIGIN: usize = 13;
+
+pub struct Doc { cells: Vec<usize>, values: Vec<i64>, pub pool: Vec<u8> }
+
+pub fn new() -> Doc uses alloc { Doc { cells: vec_new(), values: vec_new(), pool: vec_new() } }
+
+pub fn get(d: &Doc, n: usize, c: usize) -> usize { d.cells[n*ROW+c] }
+pub fn put(d: &mut Doc, n: usize, c: usize, v: usize) { d.cells[n*ROW+c] = v; }
+
+pub fn other(d: &mut Doc, kind: usize, value: i64) -> usize uses alloc {
+    let n = d.values.len();
+    let room = vec_try_reserve(&mut d.values,1);
+    assert room;
+    vec_push(&mut d.values,value);
+    for i in 0usize..ROW {
+        let v = if i == KIND { kind } else if (i >= KEY_LO && i <= NEXT) { NONE } else { 0usize };
+        cell(&mut d.cells,v);
+    }
+    n
+}
+
+pub fn null(d: &mut Doc) -> usize uses alloc { other(&mut d,NULL,0) }
+pub fn boolean(d: &mut Doc, value: bool) -> usize uses alloc { other(&mut d,BOOL,if value { 1i64 } else { 0i64 }) }
+pub fn integer(d: &mut Doc, value: i64) -> usize uses alloc { other(&mut d,INTEGER,value) }
+pub fn array(d: &mut Doc) -> usize uses alloc { other(&mut d,ARRAY,0) }
+pub fn table(d: &mut Doc) -> usize uses alloc { other(&mut d,TABLE,0) }
+
+pub fn string(d: &mut Doc, words: &[u8]) -> usize uses alloc {
+    let n = other(&mut d,STRING,0);
+    d.cells[n*ROW+TEXT] = d.pool.len();
+    cert_text::put(&mut d.pool,&words);
+    d.cells[n*ROW+TEXT_END] = d.pool.len();
+    n
+}
+
+/// Attach child as the last element or member of parent.
+pub fn push(d: &mut Doc, parent: usize, child: usize) {
+    let last = get(&d,parent,LAST);
+    if last == NONE { d.cells[parent*ROW+FIRST] = child; } else { d.cells[last*ROW+NEXT] = child; }
+    d.cells[parent*ROW+LAST] = child;
+    d.cells[parent*ROW+SIZE] = get(&d,parent,SIZE)+1;
+    d.cells[child*ROW+NEXT] = NONE;
+}
+
+pub fn member(d: &mut Doc, parent: usize, name: &[u8], child: usize) uses alloc {
+    d.cells[child*ROW+KEY] = d.pool.len();
+    cert_text::put(&mut d.pool,&name);
+    d.cells[child*ROW+KEY_END] = d.pool.len();
+    push(&mut d,parent,child);
+}
+
+pub fn put_text(d: &mut Doc, parent: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = string(&mut d,&words);
+    member(&mut d,parent,&name,n);
+}
+
+pub fn put_flag(d: &mut Doc, parent: usize, name: &[u8], v: bool) uses alloc {
+    let n = boolean(&mut d,v);
+    member(&mut d,parent,&name,n);
+}
+
+pub fn put_integer(d: &mut Doc, parent: usize, name: &[u8], v: i64) uses alloc {
+    let n = integer(&mut d,v);
+    member(&mut d,parent,&name,n);
+}
+
+pub fn put_table(d: &mut Doc, parent: usize, name: &[u8]) -> usize uses alloc {
+    let n = table(&mut d);
+    member(&mut d,parent,&name,n);
+    n
+}
+
+pub fn put_array(d: &mut Doc, parent: usize, name: &[u8]) -> usize uses alloc {
+    let n = array(&mut d);
+    member(&mut d,parent,&name,n);
+    n
+}
+
+pub fn push_text(d: &mut Doc, parent: usize, words: &[u8]) uses alloc {
+    let n = string(&mut d,&words);
+    push(&mut d,parent,n);
+}
+
+pub fn count(d: &Doc) -> usize { d.values.len() }
+pub fn kind(d: &Doc, n: usize) -> usize { get(&d,n,KIND) }
+pub fn first(d: &Doc, n: usize) -> usize { get(&d,n,FIRST) }
+pub fn last(d: &Doc, n: usize) -> usize { get(&d,n,LAST) }
+pub fn next(d: &Doc, n: usize) -> usize { get(&d,n,NEXT) }
+pub fn size(d: &Doc, n: usize) -> usize { get(&d,n,SIZE) }
+pub fn value(d: &Doc, n: usize) -> i64 { d.values[n] }
+pub fn is_true(d: &Doc, n: usize) -> bool { n != NONE && kind(&d,n) == BOOL && d.values[n] == 1 }
+
+pub fn nth(d: &Doc, n: usize, index: usize) -> usize {
+    let mut c = first(&d,n);
+    for i in 0usize..index { if c == NONE { return NONE; } c = next(&d,c); }
+    c
+}
+
+fn range_is(d: &Doc, a: usize, b: usize, words: &[u8]) -> bool {
+    b-a == words.len() && compare(&d.pool[a..b],&words) == 0
+}
+
+pub fn key_is(d: &Doc, n: usize, name: &[u8]) -> bool { range_is(&d,get(&d,n,KEY),get(&d,n,KEY_END),&name) }
+
+pub fn text_is(d: &Doc, n: usize, words: &[u8]) -> bool {
+    n != NONE && kind(&d,n) == STRING && range_is(&d,get(&d,n,TEXT),get(&d,n,TEXT_END),&words)
+}
+
+pub fn key(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    cert_text::copy(&d.pool[get(&d,n,KEY)..get(&d,n,KEY_END)])
+}
+
+/// The contents of a string node, or empty text for anything else.
+pub fn text(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if n == NONE { return vec_new(); }
+    cert_text::copy(&d.pool[get(&d,n,TEXT)..get(&d,n,TEXT_END)])
+}
+
+/// Order the texts of two string nodes by their bytes.
+pub fn compare_text(a: &Doc, i: usize, b: &Doc, j: usize) -> i32 {
+    compare(&a.pool[get(&a,i,TEXT)..get(&a,i,TEXT_END)],&b.pool[get(&b,j,TEXT)..get(&b,j,TEXT_END)])
+}
+
+/// Order two members by the bytes of their names.
+pub fn compare_keys(a: &Doc, i: usize, b: &Doc, j: usize) -> i32 {
+    compare(&a.pool[get(&a,i,KEY)..get(&a,i,KEY_END)],&b.pool[get(&b,j,KEY)..get(&b,j,KEY_END)])
+}
+
+/// The children of a node in document order.
+pub fn children(d: &Doc, n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if n == NONE { return out; }
+    let mut c = first(&d,n);
+    while c != NONE {
+        cell(&mut out,c);
+        c = next(&d,c);
+    }
+    out
+}
+
+/// Give an array exactly these elements.
+pub fn refill(d: &mut Doc, list: usize, nodes: &[usize]) {
+    d.cells[list*ROW+FIRST] = NONE;
+    d.cells[list*ROW+LAST] = NONE;
+    d.cells[list*ROW+SIZE] = 0;
+    for i in 0usize..nodes.len() { push(&mut d,list,nodes[i]); }
+}
+
+pub fn find(d: &Doc, parent: usize, name: &[u8]) -> usize {
+    if parent == NONE || kind(&d,parent) != TABLE { return NONE; }
+    let mut c = first(&d,parent);
+    while c != NONE {
+        if key_is(&d,c,&name) { return c; }
+        c = next(&d,c);
+    }
+    NONE
+}
+
+/// Follow a path of member names and array indices separated by dots.
+pub fn at(d: &Doc, root: usize, path: &[u8]) -> usize {
+    let mut n = root;
+    let mut start = 0usize;
+    if path.len() == 0 { return n; }
+    for i in 0usize..path.len()+1 {
+        if i < path.len() && path[i] != 46 { continue; }
+        if n == NONE { return NONE; }
+        if kind(&d,n) == ARRAY {
+            let mut index = 0usize;
+            for j in start..i { index = index*10+((path[j]-48) as usize); }
+            n = nth(&d,n,index);
+        } else { n = find(&d,n,&path[start..i]); }
+        start = i+1;
+    }
+    n
+}
+
+/// Whether an array has a string element with this text.
+pub fn has_text(d: &Doc, list: usize, words: &[u8]) -> bool {
+    if list == NONE { return false; }
+    let mut c = first(&d,list);
+    while c != NONE {
+        if text_is(&d,c,&words) { return true; }
+        c = next(&d,c);
+    }
+    false
+}
+
+/// The indices of these string nodes in the order of their texts. Equal ones
+/// keep their order.
+pub fn text_order(d: &Doc, nodes: &[usize]) -> Vec<usize> uses alloc { ranked(&d,&nodes,TEXT) }
+
+// Order nodes by the text, or by the key, that starts at this cell.
+fn ranked(d: &Doc, nodes: &[usize], start: usize) -> Vec<usize> uses alloc {
+    let mut starts: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0usize..nodes.len() {
+        cell(&mut starts,get(&d,nodes[i],start));
+        cell(&mut ends,get(&d,nodes[i],start+1));
+    }
+    cert_text::ranks(&d.pool,&starts,&ends)
+}
+
+/// The indices of the strings that repeat an earlier one, in text order.
+pub fn repeated(d: &Doc, nodes: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut ascending = true;
+    for i in 1usize..nodes.len() { if compare_text(&d,nodes[i-1],&d,nodes[i]) >= 0 { ascending = false; } }
+    if ascending { return out; }
+    let order = text_order(&d,&nodes);
+    for i in 1usize..order.len() {
+        if compare_text(&d,nodes[order[i-1]],&d,nodes[order[i]]) == 0 { cell(&mut out,order[i]); }
+    }
+    out
+}
+
+/// The member of a table that repeats the key of an earlier one, or NONE.
+pub fn repeated_key(d: &Doc, n: usize) -> usize uses alloc {
+    let nodes = children(&d,n);
+    let order = ranked(&d,&nodes,KEY);
+    let mut found = NONE;
+    for i in 1usize..order.len() {
+        if compare_keys(&d,nodes[order[i-1]],&d,nodes[order[i]]) == 0 && nodes[order[i]] < found { found = nodes[order[i]]; }
+    }
+    found
+}
+
+/// Put the string elements of an array in ascending order.
+pub fn sort_texts(d: &mut Doc, list: usize) uses alloc {
+    let nodes = children(&d,list);
+    let order = text_order(&d,&nodes);
+    let mut placed: Vec<usize> = vec_new();
+    for i in 0usize..order.len() { cell(&mut placed,nodes[order[i]]); }
+    refill(&mut d,list,&placed);
+}
+
+pub fn remove(d: &mut Doc, parent: usize, child: usize) {
+    let mut before = NONE;
+    let mut c = first(&d,parent);
+    while c != NONE && c != child {
+        before = c;
+        c = next(&d,c);
+    }
+    if c == NONE { return; }
+    let after = next(&d,c);
+    if before == NONE { d.cells[parent*ROW+FIRST] = after; } else { d.cells[before*ROW+NEXT] = after; }
+    if last(&d,parent) == c { d.cells[parent*ROW+LAST] = before; }
+    d.cells[parent*ROW+SIZE] = size(&d,parent)-1;
+    d.cells[c*ROW+NEXT] = NONE;
+}
+
+/// Give node n the contents of node m. The key and position of n stay.
+pub fn replace(d: &mut Doc, n: usize, m: usize) {
+    d.values[n] = d.values[m];
+    for c in 0usize..ROW {
+        if (c >= KEY && c <= HI) || c == NEXT { continue; }
+        d.cells[n*ROW+c] = get(&d,m,c);
+    }
+}
+
+/// Set a member, replacing the contents of one that exists.
+pub fn set(d: &mut Doc, parent: usize, name: &[u8], child: usize) uses alloc {
+    let was = find(&d,parent,&name);
+    if was == NONE { member(&mut d,parent,&name,child); } else { replace(&mut d,was,child); }
+}
+
+fn copy(d: &mut Doc, from: &Doc, n: usize, depth: usize) -> usize uses alloc decreases depth {
+    assert depth > 0;
+    let made = other(&mut d,kind(&from,n),value(&from,n));
+    if kind(&from,n) == STRING || kind(&from,n) == FLOAT {
+        d.cells[made*ROW+TEXT] = d.pool.len();
+        cert_text::put(&mut d.pool,&from.pool[get(&from,n,TEXT)..get(&from,n,TEXT_END)]);
+        d.cells[made*ROW+TEXT_END] = d.pool.len();
+    }
+    let mut c = first(&from,n);
+    while c != NONE {
+        let child = copy(&mut d,&from,c,depth-1);
+        if kind(&from,n) == TABLE { member(&mut d,made,&from.pool[get(&from,c,KEY)..get(&from,c,KEY_END)],child); }
+        else { push(&mut d,made,child); }
+        c = next(&from,c);
+    }
+    made
+}
+
+/// Copy the value at n of another document. The copy has no parent.
+pub fn graft(d: &mut Doc, from: &Doc, n: usize) -> usize uses alloc { copy(&mut d,&from,n,DEPTH) }
+
+/// The members of a table in ascending order of their names.
+pub fn members(d: &Doc, n: usize) -> Vec<usize> uses alloc {
+    let all = last_members(&d,n);
+    // A repeated key has no canonical form.
+    assert n == NONE || all.len() == size(&d,n);
+    all
+}
+
+/// The same for a table that may repeat keys: the last member of each name.
+/// The elements of an array stay in their order.
+pub fn last_members(d: &Doc, n: usize) -> Vec<usize> uses alloc {
+    let nodes = children(&d,n);
+    let mut ascending = true;
+    if n == NONE || kind(&d,n) != TABLE { return nodes; }
+    for i in 1usize..nodes.len() { if compare_keys(&d,nodes[i-1],&d,nodes[i]) >= 0 { ascending = false; } }
+    if ascending { return nodes; }
+    let order = ranked(&d,&nodes,KEY);
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..order.len() {
+        if i+1 < order.len() && compare_keys(&d,nodes[order[i]],&d,nodes[order[i+1]]) == 0 { continue; }
+        cell(&mut out,nodes[order[i]]);
+    }
+    out
+}
+
+fn write(out: &mut Vec<u8>, d: &Doc, n: usize, depth: usize) uses alloc decreases depth {
+    assert depth > 0;
+    let k = kind(&d,n);
+    if k == NULL { cert_text::put(&mut out,b"null"); }
+    else if k == BOOL { if is_true(&d,n) { cert_text::put(&mut out,b"true"); } else { cert_text::put(&mut out,b"false"); } }
+    else if k == INTEGER { cert_text::signed(&mut out,value(&d,n)); }
+    else if k == STRING { diag::put_json_string(&mut out,&d.pool[get(&d,n,TEXT)..get(&d,n,TEXT_END)]); }
+    else if k == ARRAY {
+        byte(&mut out,91);
+        let mut c = first(&d,n);
+        while c != NONE {
+            if c != first(&d,n) { byte(&mut out,44); }
+            write(&mut out,&d,c,depth-1);
+            c = next(&d,c);
+        }
+        byte(&mut out,93);
+    } else {
+        assert k == TABLE;
+        let all = members(&d,n);
+        byte(&mut out,123);
+        for i in 0usize..all.len() {
+            if i > 0 { byte(&mut out,44); }
+            let c = all[i];
+            diag::put_json_string(&mut out,&d.pool[get(&d,c,KEY)..get(&d,c,KEY_END)]);
+            byte(&mut out,58);
+            write(&mut out,&d,c,depth-1);
+        }
+        byte(&mut out,125);
+    }
+}
+
+pub fn put_canonical(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc { write(&mut out,&d,n,DEPTH); }
+
+pub fn canonical(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    write(&mut out,&d,n,DEPTH);
+    out
+}
+
+// Numbers that are no signed 64-bit integers have the shortest text that
+// reads back, so equal ones have equal texts but for the sign of zero. Without
+// a text, as from TOML, the value is not known and equals nothing.
+fn same_number(a: &Doc, i: usize, b: &Doc, j: usize) -> bool uses alloc {
+    let x = text(&a,i);
+    let y = text(&b,j);
+    let zero = b"0.0";
+    let x_zero = compare(&x,&zero) == 0 || compare(&x,b"-0.0") == 0;
+    let y_zero = compare(&y,&zero) == 0 || compare(&y,b"-0.0") == 0;
+    x.len() > 0 && (compare(&x,&y) == 0 || x_zero && y_zero)
+}
+
+fn equal(a: &Doc, i: usize, b: &Doc, j: usize, depth: usize) -> bool uses alloc decreases depth {
+    assert depth > 0;
+    let k = kind(&a,i);
+    if k != kind(&b,j) { return false; }
+    if k == NULL { return true; }
+    if k == BOOL || k == INTEGER { return value(&a,i) == value(&b,j); }
+    if k == STRING { return compare_text(&a,i,&b,j) == 0; }
+    if k == FLOAT { return same_number(&a,i,&b,j); }
+    if k == DATETIME { return false; }
+    let x = last_members(&a,i);
+    let y = last_members(&b,j);
+    if x.len() != y.len() { return false; }
+    for n in 0usize..x.len() {
+        if k == TABLE && compare_keys(&a,x[n],&b,y[n]) != 0 { return false; }
+        if !equal(&a,x[n],&b,y[n],depth-1) { return false; }
+    }
+    true
+}
+
+/// Equal values, wherever they are and in whatever member order. Of a
+/// repeated key the last member counts.
+pub fn same(a: &Doc, i: usize, b: &Doc, j: usize) -> bool uses alloc {
+    if i == NONE || j == NONE { return i == j; }
+    equal(&a,i,&b,j,DEPTH)
+}

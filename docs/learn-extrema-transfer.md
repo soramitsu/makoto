@@ -1,6 +1,6 @@
 # Do learned extrema searches generalize to new recordings?
 
-The [Makoto benchmark](../selfhost/learn/extrema/transfer.mkt)
+The [Makoto benchmark](../toolchain/learn/extrema/transfer.mkt)
 fits the [regional and lag models](learn-extrema.md#learning-time-offsets)
 and compares them with adaptive refinement at equal read budgets.
 It uses 663,689 observations from 53 recordings. The three recordings in
@@ -117,9 +117,9 @@ Every seed starts a fresh search.
 | `combined` | Spend 75% using the regional sampler, then apply the lag model. |
 | `tiebreak` | Start like `lag` and use learned regions to break ties between offset proposals. |
 
-The [benchmark adapter](../selfhost/learn/extrema/learned.mkt) joins the
-[region](../selfhost/learn/extrema/region.mkt) and
-[lag](../selfhost/learn/extrema/lag.mkt) models. It uses ranks because
+The [benchmark adapter](../toolchain/learn/extrema/learned.mkt) joins the
+[region](../toolchain/learn/extrema/region.mkt) and
+[lag](../toolchain/learn/extrema/lag.mkt) models. It uses ranks because
 the learners take sensor counts and the physical scales differ across
 recordings. For each training row, let `r` be the
 integer part of 200 times the fraction of values strictly better than
@@ -142,7 +142,7 @@ score the full-precision best value including differences within a bin.
 ## Reproduce offline
 
 From the repository root with a
-[bootstrapped seed](../selfhost/README.md#start-without-rust) and Python 3, run
+[bootstrapped seed](../toolchain/README.md#start-without-rust) and Python 3, run
 
 ```sh
 for file in crates/makoto-learn/examples/extrema/data/*/cohort/refresh.py
@@ -151,16 +151,16 @@ do
 done
 mkdir -p target/extrema
 work=$(mktemp -d)
-sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/transfer" transfer
+sh toolchain/learn/extrema/build.sh target/toolchain/makoto-seed "$work/transfer" transfer
 "$work/transfer" crates/makoto-learn/examples/extrema/data > target/extrema/transfer.csv
-sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
+sh toolchain/learn/extrema/studies-check.sh target/toolchain/makoto-seed
 report=crates/makoto-learn/examples/extrema/transfer.py
 python3 -B "$report" < target/extrema/transfer.csv > target/extrema/transfer-summary.csv
 python3 -B "$report" --overview < target/extrema/transfer.csv > target/extrema/transfer-overview.csv
 ```
 
 Add `kepler`, `eeg` or `parkfield` after the data folder to run one domain.
-The [check](../selfhost/learn/extrema/studies-check.sh) compares both result
+The [check](../toolchain/learn/extrema/studies-check.sh) compares both result
 tables on this page and refuses damaged recordings. It covers the earthquake,
 multiscale, cross-domain and stride studies too.
 

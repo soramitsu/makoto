@@ -1,0 +1,133 @@
+use ml_real::{NAN, pair_ldexp, power_of_two};
+use ml_stats::present;
+use ml_stats_moments::centre;
+use ml_stats_sums::{ZERO, collect, deviation, number, settled};
+use ml_sum::{Pair, pair_div, pair_mul, pair_sqrt, two_product};
+use ml_vec::{filled, push};
+
+/// The differences of a series from its mean in the unit `2^exponent`, 0 for a gap.
+struct Centred {
+    high: Vec<f64>,
+    low: Vec<f64>,
+    mean: f64,
+    /// The mean of the squares.
+    variance: Pair,
+}
+
+fn centre_all(xs: &[f64], mean: Pair, factor: f64, high: &mut [f64], low: &mut [f64])
+    ensures high.len() == old(high).len()
+    ensures low.len() == old(low).len()
+{
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] && i < high.len() && i < low.len() {
+            let d = deviation(factor * xs[i], mean);
+            high[i] = d.hi;
+            low[i] = d.lo;
+        }
+    }
+}
+
+/// The sum of the products of `(a, b)[i]` and `(c, d)[i]`, two series of pairs.
+fn products(a: &[f64], b: &[f64], c: &[f64], d: &[f64]) -> Pair {
+    let n = a.len();
+    let mut s = ZERO;
+    if b.len() == n && c.len() == n && d.len() == n {
+        for i in 0..n {
+            let p = two_product(a[i], c[i]);
+            collect(&mut s, Pair { hi: p.hi, lo: p.lo + (a[i] * d[i] + b[i] * c[i]) });
+        }
+    }
+    settled(s)
+}
+
+fn centred(xs: &[f64]) -> Result<Centred, Error>
+    uses alloc
+{
+    let p = present(&xs)?;
+    let c = centre(&p.values)?;
+    if c.low == c.high {
+        return Err(Error::Domain);
+    }
+    let mut high = filled(xs.len(), 0.0)?;
+    let mut low = filled(xs.len(), 0.0)?;
+    centre_all(&xs, c.mean, power_of_two(0 -% c.exponent), &mut high, &mut low);
+    let v = pair_div(products(&high, &low, &high, &low), number(p.used));
+    Ok(Centred { high: high, low: low, mean: pair_ldexp(c.mean, c.exponent) + 0.0, variance: v })
+}
+
+/// How many steps have a value in both.
+fn both(xs: &[f64], ys: &[f64]) -> usize {
+    let mut c: usize = 0;
+    if xs.len() == ys.len() {
+        for i in 0..xs.len() {
+            if xs[i] == xs[i] && ys[i] == ys[i] {
+                c = c +% 1;
+            }
+        }
+    }
+    c
+}
+
+/// The coefficient of `x[i]` and `y[i + k]`. `size` is the product of the two deviations.
+fn coefficient(x: &Centred, y: &Centred, k: usize, pairs: usize, size: Pair) -> f64 {
+    let n = x.high.len();
+    if pairs == 0 || k > n || x.low.len() != n || y.high.len() != n || y.low.len() != n {
+        return NAN;
+    }
+    let s = products_apart(&x.high, &x.low, &y.high, &y.low, k);
+    let q = pair_div(pair_div(s, number(pairs +% k)), size);
+    q.hi + q.lo + 0.0
+}
+
+fn products_apart(a: &[f64], b: &[f64], c: &[f64], d: &[f64], k: usize) -> Pair {
+    let n = a.len();
+    if k > n || b.len() != n || c.len() != n || d.len() != n {
+        return ZERO;
+    }
+    products(&a[0..n - k], &b[0..n - k], &c[k..n], &d[k..n])
+}
+
+fn both_apart(xs: &[f64], ys: &[f64], k: usize) -> usize {
+    let n = xs.len();
+    if k > n || ys.len() != n {
+        return 0;
+    }
+    both(&xs[0..n - k], &ys[k..n])
+}
+
+pub fn cross_correlation(xs: &[f64], ys: &[f64], lags: usize) -> Result<CrossCorrelation, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let x = centred(&xs)?;
+    let y = centred(&ys)?;
+    if lags >= xs.len() {
+        return Err(Error::Domain);
+    }
+    let size = pair_mul(pair_sqrt(x.variance), pair_sqrt(y.variance));
+    let mut places: Vec<i64> = vec_new();
+    let mut values: Vec<f64> = vec_new();
+    let mut pairs: Vec<usize> = vec_new();
+    for j in 0..lags {
+        let k = lags - j;
+        let p = both_apart(&ys, &xs, k);
+        push(&mut places, 0 -% (k as% i64))?;
+        push(&mut values, coefficient(&y, &x, k, p, size))?;
+        push(&mut pairs, p)?;
+    }
+    for k in 0..lags + 1 {
+        let p = both_apart(&xs, &ys, k);
+        push(&mut places, k as% i64)?;
+        push(&mut values, coefficient(&x, &y, k, p, size))?;
+        push(&mut pairs, p)?;
+    }
+    Ok(
+        CrossCorrelation {
+            lags: places,
+            values: values,
+            pairs: pairs,
+            first_mean: x.mean,
+            second_mean: y.mean,
+        },
+    )
+}
